@@ -277,7 +277,7 @@ export default class Files extends View {
       sortBy: savedSort?.by === "name" || savedSort?.by === "size" ? savedSort.by : "mtime",
       sortDir: savedSort?.dir === "asc" ? "asc" : "desc",
       collapsed: new Set(), index: docs.EMPTY_INDEX, syncing: false, error: null,
-      rev: 0, memoKey: null, memoView: null,
+      rev: 0, countsKey: null, countsMemo: null, memoKey: null, memoView: null,
       favs: readStore(DOC_KEYS.favs, {}), recents: readStore(DOC_KEYS.recent, {}),
       input: InputState.new({ placeholder: "筛选文档名或路径…" }),
       scroll: VirtualListScrollHandle.new(),
@@ -394,18 +394,24 @@ export default class Files extends View {
     const d = this.doc, pk = this.docProjKey();
     const key = `${d.rev}\0${d.cat}\0${d.query}\0${d.sortBy}\0${d.sortDir}\0${pk}`;
     if (d.memoKey === key && d.memoView) return d.memoView;
-    const favList = this.docFavList(pk), recentList = this.docRecentList(pk);
-    const counts = docs.computeViewCounts(d.index, { favList, recentList });
+    const cKey = `${d.rev}\0${pk}`;
+    if (d.countsKey !== cKey || !d.countsMemo) {
+      const favList = this.docFavList(pk), recentList = this.docRecentList(pk);
+      const counts = docs.computeViewCounts(d.index, { favList, recentList });
+      d.countsKey = cKey;
+      d.countsMemo = { counts, favList, favSet: new Set(favList), recentList };
+    }
+    const { counts, favList, favSet, recentList } = d.countsMemo;
     const plan = docs.buildDocRowPlan(d.index, {
       category: d.cat, query: d.query, sortBy: d.sortBy, sortDir: d.sortDir,
       collapsed: d.collapsed, favList, recentList,
     });
     d.memoKey = key;
-    d.memoView = { counts, plan, favSet: new Set(favList), recentList };
+    d.memoView = { counts, plan, favSet, recentList };
     return d.memoView;
   }
 
-  async prewarmDocview(cwd, items) {
+  async prewarmDocview(cx, cwd, items) {
   if (!cwd || !Array.isArray(items) || !items.length) return;
   const fast = [], office = [];
   for (let i = 0; i < items.length && (fast.length < 16 || office.length < 8); i++) {
@@ -430,7 +436,7 @@ export default class Files extends View {
     const node = await findNodeBin();
     if (!node) return;
     await exec("sh", ["-c", 'mkdir -p "$4" && nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "boot-docview", node, `${appHome()}/mods/docview/docview-daemon.mjs`, sf, root], { timeout: 4000 }).catch(() => {});
-    for (let i = 0; i < 20 && !st; i++) { await exec("sh", ["-c", "sleep 0.08"], { timeout: 1000 }).catch(() => {}); st = await readLive(); }
+    for (let i = 0; i < 20 && !st; i++) { await cx.sleep(80); st = await readLive(); }
   }
   if (!st) return;
   await fetch(`http://127.0.0.1:${st.port}/prewarm`, {
@@ -487,7 +493,7 @@ export default class Files extends View {
         const nextIdx = await entry.inFlight;
         entry.index = nextIdx; entry.scannedAt = Date.now();
         if (this.current(context)) { this.doc.index = nextIdx; this.doc.error = null; this.doc.rev++; }
-        if (!on && nextIdx.items.length) this.prewarmDocview(cwd, nextIdx.items).catch(() => {});
+        if (!on && nextIdx.items.length) this.prewarmDocview(cx, cwd, nextIdx.items).catch(() => {});
       } catch (e) {
         if (this.current(context) && !this.doc.index.items.length) this.doc.error = String(e?.message ?? e);
       } finally {

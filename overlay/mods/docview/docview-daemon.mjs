@@ -7,7 +7,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { parseDelimitedBuffer, parseXlsxBuffer } from "./ooxml.mjs";
+import { openXlsxWorkbook, parseDelimitedBuffer } from "./ooxml.mjs";
 import {
   CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS,
   MAC_FONTS_TAG, macFonts, needsRegistryWrite, sheetsFromHtml, sizeFromBytes,
@@ -174,25 +174,48 @@ async function renderPdfPage(pdf, key, page = 1) {
 }
 
 async function cacheImage(local, ext, key) {
-  const toPng = async () => {
-    const out = path.join(cacheDir, `${key}.img.png`);
+  return dedupe(`img:${key}:${ext}`, async () => {
+    const toPng = async () => {
+      const out = path.join(cacheDir, `${key}.img.png`);
+      if (!exists(out)) {
+        await fsp.mkdir(cacheDir, { recursive: true });
+        const tmp = `${out}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
+        let ok = false;
+        if (SIPS) { try { await execFileAsync(SIPS, ["-s", "format", "png", local, "--out", tmp], { timeout: 20000 }); ok = exists(tmp) && fs.statSync(tmp).size > 0; } catch {} }
+        if (!ok && MAGICK) { await execFileAsync(MAGICK, [`${local}[0]`, tmp], { timeout: 20000 }); ok = exists(tmp) && fs.statSync(tmp).size > 0; }
+        if (!ok) { await fsp.rm(tmp, { force: true }).catch(() => {}); throw new Error("Cannot convert image"); }
+        await fsp.rename(tmp, out);
+      }
+      const sz = sizeFromBytes(await fsp.readFile(out), "png");
+      return sz?.width > 0 ? { path: out, ext: "png", width: sz.width, height: sz.height } : null;
+    };
+    if (CONVERT_IMAGES.has(ext)) return toPng();
+    const out = path.join(cacheDir, `${key}.img.${ext}`);
     if (!exists(out)) {
       await fsp.mkdir(cacheDir, { recursive: true });
-      const tmp = `${out}.tmp.${process.pid}`;
-      let ok = false;
-      if (SIPS) { try { await execFileAsync(SIPS, ["-s", "format", "png", local, "--out", tmp], { timeout: 20000 }); ok = exists(tmp) && fs.statSync(tmp).size > 0; } catch {} }
-      if (!ok && MAGICK) { await execFileAsync(MAGICK, [`${local}[0]`, tmp], { timeout: 20000 }); ok = exists(tmp) && fs.statSync(tmp).size > 0; }
-      if (!ok) { await fsp.rm(tmp, { force: true }).catch(() => {}); throw new Error("Cannot convert image"); }
+      const tmp = `${out}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
+      await fsp.copyFile(local, tmp);
       await fsp.rename(tmp, out);
     }
-    const sz = sizeFromBytes(await fsp.readFile(out), "png");
-    return sz?.width > 0 ? { path: out, ext: "png", width: sz.width, height: sz.height } : null;
-  };
-  if (CONVERT_IMAGES.has(ext)) return toPng();
-  const out = path.join(cacheDir, `${key}.img.${ext}`);
-  if (!exists(out)) { await fsp.mkdir(cacheDir, { recursive: true }); await fsp.copyFile(local, out); }
-  const sz = sizeFromBytes(await fsp.readFile(out), ext);
-  return sz?.width > 0 ? { path: out, ext, width: sz.width, height: sz.height } : toPng();
+    const sz = sizeFromBytes(await fsp.readFile(out), ext);
+    return sz?.width > 0 ? { path: out, ext, width: sz.width, height: sz.height } : toPng();
+  });
+}
+
+const memCache = new Map();
+const MEM_CACHE_MAX = 64;
+function memGet(k) {
+  const hit = memCache.get(k);
+  if (!hit) return null;
+  if (hit.checkPath && !exists(hit.checkPath)) { memCache.delete(k); return null; }
+  memCache.delete(k); memCache.set(k, hit);
+  return hit.value;
+}
+function memSet(k, value, checkPath = null) {
+  memCache.delete(k);
+  memCache.set(k, { value, checkPath });
+  if (memCache.size > MEM_CACHE_MAX) memCache.delete(memCache.keys().next().value);
+  return value;
 }
 
 async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = null, isPrewarm = false } = {}) {
@@ -200,6 +223,9 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
   if (!st || !st.isFile()) throw new Error("File not found");
   const ext = extOf(filePath);
   const key = keyOverride || keyOf(filePath, st);
+  const memKey = `${key}:s${sheetIdx}:p${page}`;
+  const cached = memGet(memKey);
+  if (cached) return cached;
   await fsp.mkdir(cacheDir, { recursive: true });
 
   if (FAST_SHEETS.has(ext)) {
@@ -210,16 +236,17 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
     } else {
       try {
         const buf = await fsp.readFile(filePath);
-        data = parseXlsxBuffer(buf, sheetIdx);
+        const wb = openXlsxWorkbook(buf);
+        data = wb.parseSheet(sheetIdx);
         await atomicWrite(out, JSON.stringify(data));
-        // Background pre-parse sheets 1..min(N, 8) when opening sheet 0 interactively
-        if (!isPrewarm && sheetIdx === 0 && data.sheets.length > 1) {
-          const maxPre = Math.min(data.sheets.length, 8);
+        // Background pre-parse sheets 1..min(N, 8) reusing parsed ZIP/sharedStrings/styles!
+        if (!isPrewarm && sheetIdx === 0 && wb.sheetCount > 1) {
+          const maxPre = Math.min(wb.sheetCount, 8);
           setImmediate(async () => {
             for (let i = 1; i < maxPre; i++) {
               const sOut = path.join(cacheDir, `${key}.v2.s${i}.json`);
               if (exists(sOut)) continue;
-              try { await atomicWrite(sOut, JSON.stringify(parseXlsxBuffer(buf, i))); } catch { break; }
+              try { await atomicWrite(sOut, JSON.stringify(wb.parseSheet(i))); } catch { break; }
             }
           });
         }
@@ -227,13 +254,14 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
         const htmlPath = await officeTo(filePath, ext, key, "html");
         const parsed = sheetsFromHtml(await fsp.readFile(htmlPath, "utf8"));
         if (parsed.length) {
-          return { state: "ready", kind: "sheet", sheets: parsed.map((s, i) => ({ name: s.name, index: i })), loaded: Object.fromEntries(parsed.map((s, i) => [i, s])), sheet: 0, local: filePath, key, ext, size: st.size, lazy: false };
+          return memSet(memKey, { state: "ready", kind: "sheet", sheets: parsed.map((s, i) => ({ name: s.name, index: i })), loaded: Object.fromEntries(parsed.map((s, i) => [i, s])), sheet: 0, local: filePath, key, ext, size: st.size, lazy: false }, htmlPath);
         }
         const pdf = await officeTo(filePath, ext, key, "pdf");
-        return { state: "ready", kind: "pages", size: st.size, ...(await renderPdfPage(pdf, key, 1)) };
+        const pg = await renderPdfPage(pdf, key, 1);
+        return memSet(memKey, { state: "ready", kind: "pages", size: st.size, ...pg }, pg.path);
       }
     }
-    return { state: "ready", kind: "sheet", sheets: data.sheets, loaded: { [sheetIdx]: data.active }, sheet: sheetIdx, local: filePath, key, ext, size: st.size, lazy: true };
+    return memSet(memKey, { state: "ready", kind: "sheet", sheets: data.sheets, loaded: { [sheetIdx]: data.active }, sheet: sheetIdx, local: filePath, key, ext, size: st.size, lazy: true }, out);
   }
 
   if (DELIMITED.has(ext)) {
@@ -244,7 +272,7 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
       data = parseDelimitedBuffer(await fsp.readFile(filePath), path.basename(filePath), ext === "tsv" ? "\t" : null);
       await atomicWrite(out, JSON.stringify(data));
     }
-    return { state: "ready", kind: "sheet", sheets: data.sheets, loaded: { 0: data.active }, sheet: 0, local: filePath, key, ext, size: st.size, lazy: false };
+    return memSet(memKey, { state: "ready", kind: "sheet", sheets: data.sheets, loaded: { 0: data.active }, sheet: 0, local: filePath, key, ext, size: st.size, lazy: false }, out);
   }
 
   if (LEGACY_SHEETS.has(ext)) {
@@ -258,16 +286,17 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
     }
     if (!parsed?.length) {
       const pdf = await officeTo(filePath, ext, key, "pdf");
-      return { state: "ready", kind: "pages", size: st.size, ...(await renderPdfPage(pdf, key, 1)) };
+      const pg = await renderPdfPage(pdf, key, 1);
+      return memSet(memKey, { state: "ready", kind: "pages", size: st.size, ...pg }, pg.path);
     }
-    return { state: "ready", kind: "sheet", sheets: parsed.map((s, i) => ({ name: s.name, index: i })), loaded: Object.fromEntries(parsed.map((s, i) => [i, s])), sheet: 0, local: filePath, key, ext, size: st.size, lazy: false };
+    return memSet(memKey, { state: "ready", kind: "sheet", sheets: parsed.map((s, i) => ({ name: s.name, index: i })), loaded: Object.fromEntries(parsed.map((s, i) => [i, s])), sheet: 0, local: filePath, key, ext, size: st.size, lazy: false }, out);
   }
 
   if (IMAGES.has(ext)) {
     if (st.size > IMAGE_LIMIT) throw new Error("Image exceeds 32 MB");
     const res = await cacheImage(filePath, ext, key);
     if (!res || Math.max(res.width, res.height) > IMAGE_SIDE) throw new Error("Cannot read image");
-    return { state: "ready", kind: "image", size: st.size, ...res };
+    return memSet(memKey, { state: "ready", kind: "image", size: st.size, ...res }, res.path);
   }
 
   if (ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext)) {
@@ -276,7 +305,7 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
     if (!isPrewarm && pg.pages > 1 && pg.page === 1) {
       setImmediate(() => { renderPdfPage(pdf, key, 2).catch(() => {}); });
     }
-    return { state: "ready", kind: "pages", size: st.size, ...pg };
+    return memSet(memKey, { state: "ready", kind: "pages", size: st.size, ...pg }, pg.path);
   }
 
   throw new Error(`Unsupported daemon format: .${ext}`);
@@ -333,16 +362,35 @@ function shutdown(code = 0) {
 process.on("SIGTERM", () => shutdown(0));
 process.on("SIGINT", () => shutdown(0));
 
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const readJson = (req) => new Promise((resolve, reject) => {
-  let body = "";
-  req.on("data", (c) => { body += c; if (body.length > 2 * 1024 * 1024) reject(new Error("Payload too large")); });
-  req.on("end", () => { try { resolve(body ? JSON.parse(body) : {}); } catch (e) { reject(e); } });
-  req.on("error", reject);
+  const chunks = [];
+  let size = 0, done = false;
+  req.on("data", (c) => {
+    if (done) return;
+    size += c.length;
+    if (size > MAX_BODY_BYTES) {
+      done = true;
+      req.destroy();
+      reject(Object.assign(new Error("Payload too large"), { statusCode: 413 }));
+      return;
+    }
+    chunks.push(c);
+  });
+  req.on("end", () => {
+    if (done) return;
+    done = true;
+    const body = Buffer.concat(chunks).toString("utf8");
+    try { resolve(body ? JSON.parse(body) : {}); }
+    catch { reject(Object.assign(new Error("Invalid JSON body"), { statusCode: 400 })); }
+  });
+  req.on("error", (e) => { if (!done) { done = true; reject(e); } });
 });
 
 const server = http.createServer(async (req, res) => {
   touchIdle();
   const send = (code, obj) => {
+    if (res.writableEnded) return;
     res.writeHead(code, { "Content-Type": "application/json" });
     res.end(JSON.stringify(obj));
   };
@@ -384,15 +432,28 @@ const server = http.createServer(async (req, res) => {
     }
     send(404, { error: "Not found" });
   } catch (e) {
-    send(500, { error: String(e?.message ?? e) });
+    const code = Number.isInteger(e?.statusCode) ? e.statusCode : 500;
+    send(code, { error: String(e?.message ?? e) });
   }
 });
+
+async function hasLiveSiblingDaemon() {
+  try {
+    const st = JSON.parse(await fsp.readFile(stateFile, "utf8"));
+    if (st?.v !== 1 || !st.pid || !st.port || !st.token || st.pid === process.pid) return false;
+    process.kill(st.pid, 0);
+    const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token }, signal: AbortSignal.timeout(800) });
+    return r.ok;
+  } catch { return false; }
+}
+
+if (await hasLiveSiblingDaemon()) process.exit(0);
 
 server.listen(0, "127.0.0.1", async () => {
   const { port } = server.address();
   await fsp.mkdir(path.dirname(stateFile), { recursive: true });
   await fsp.mkdir(cacheDir, { recursive: true });
-  const tmp = `${stateFile}.tmp.${process.pid}`;
+  const tmp = `${stateFile}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
   await fsp.writeFile(tmp, JSON.stringify({ v: 1, pid: process.pid, port, token }), { mode: 0o600 });
   await fsp.rename(tmp, stateFile);
   touchIdle();

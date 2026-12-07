@@ -28,7 +28,7 @@ Usage:
 Options:
   --install-deps   Install Homebrew runtime dependencies (node, ripgrep, poppler, imagemagick, libreoffice, hopback)
   --dry-run        Validate source & print planned actions without modifying target
-  --skip-tests     Skip running the 62 property tests after install
+  --skip-tests     Skip running the property & contract test suites after install
   --target <dir>   Target Herdr config dir (default: ${HERDR_APP_HOME:-$HOME/.config/herdr-app})
 EOF
       exit 0

@@ -306,6 +306,20 @@ export function computeViewCounts(index, { favList = null, recentList = null } =
   return { ...base, fav, recent };
 }
 
+function reverseTieRuns(seq, sameKey) {
+  const n = seq.length;
+  let i = 0;
+  while (i < n) {
+    let j = i + 1;
+    while (j < n && sameKey(seq[i], seq[j])) j++;
+    if (j - i > 1) {
+      let l = i, r = j - 1;
+      while (l < r) { const t = seq[l]; seq[l] = seq[r]; seq[r] = t; l++; r--; }
+    }
+    i = j;
+  }
+}
+
 export function buildDocRowPlan(index, { category = "all", query = "", sortBy = "mtime", sortDir = "desc", collapsed = null, favList = null, recentList = null } = {}) {
   const groupCounts = new Int32Array(6);
   const items = index?.items;
@@ -314,47 +328,73 @@ export function buildDocRowPlan(index, { category = "all", query = "", sortBy = 
   const q = String(query ?? "").trim().toLowerCase(), terms = q ? q.split(/\s+/).filter(Boolean) : [];
   const asc = sortDir === "asc";
 
-  // Helper to iterate base pre-sorted index sequence in O(N) with ZERO Array.sort()!
+  // Helper to compare two item indices identically to sortComparator(sortBy, sortDir)
+  const makeIdxCmp = () => {
+    const { _pl: pl, _nl: nl } = ensureLowerCache(index);
+    const mul = asc ? 1 : -1;
+    if (sortBy === "name") return (a, b) => mul * cmpStr(nl[a], nl[b]) || cmpStr(pl[a], pl[b]);
+    if (sortBy === "size") return (a, b) => (items[a][3] !== items[b][3] ? (items[a][3] < items[b][3] ? -mul : mul) : cmpStr(nl[a], nl[b]) || cmpStr(pl[a], pl[b]));
+    return (a, b) => (items[a][2] !== items[b][2] ? (items[a][2] < items[b][2] ? -mul : mul) : cmpStr(nl[a], nl[b]) || cmpStr(pl[a], pl[b]));
+  };
+
+  // Helper to iterate base pre-sorted index sequence in O(N) with ZERO Array.sort() and exact tie-breaking!
   const getBaseOrder = () => {
     const seq = new Int32Array(n);
     if (sortBy === "name") {
       const src = index.byName;
       if (asc) for (let i = 0; i < n; i++) seq[i] = src[i];
-      else for (let i = 0; i < n; i++) seq[i] = src[n - 1 - i];
+      else {
+        for (let i = 0; i < n; i++) seq[i] = src[n - 1 - i];
+        const { _nl: nl } = ensureLowerCache(index);
+        reverseTieRuns(seq, (a, b) => nl[a] === nl[b]);
+      }
     } else if (sortBy === "size") {
       const src = index.bySize;
       if (!asc) for (let i = 0; i < n; i++) seq[i] = src[i];
-      else for (let i = 0; i < n; i++) seq[i] = src[n - 1 - i];
+      else {
+        for (let i = 0; i < n; i++) seq[i] = src[n - 1 - i];
+        reverseTieRuns(seq, (a, b) => items[a][3] === items[b][3]);
+      }
     } else {
       if (!asc) for (let i = 0; i < n; i++) seq[i] = i;
-      else for (let i = 0; i < n; i++) seq[i] = n - 1 - i;
+      else {
+        for (let i = 0; i < n; i++) seq[i] = n - 1 - i;
+        reverseTieRuns(seq, (a, b) => items[a][2] === items[b][2]);
+      }
     }
     return seq;
   };
 
   let candidates = null, recentFallback = false;
   if (category === "fav") {
-    const p2i = getPathToIdx(index), want = new Set();
-    if (Array.isArray(favList)) for (const p of favList) { const idx = p2i.get(p); if (idx !== undefined) want.add(idx); }
-    if (want.size === 0) return { codes: new Int32Array(0), groupCounts, totalMatches: 0, recentFallback: false };
-    const base = getBaseOrder(), out = [];
-    for (let i = 0; i < n; i++) if (want.has(base[i])) out.push(base[i]);
-    candidates = Int32Array.from(out);
-  } else if (category === "recent") {
     const p2i = getPathToIdx(index), seen = new Set(), out = [];
-    if (Array.isArray(recentList)) {
-      for (const r of recentList) {
-        const idx = p2i.get(r?.path);
+    if (Array.isArray(favList)) {
+      for (let i = 0; i < favList.length; i++) {
+        const idx = p2i.get(favList[i]);
         if (idx !== undefined && !seen.has(idx)) { seen.add(idx); out.push(idx); }
       }
     }
-    if (out.length === 0) {
+    if (out.length === 0) return { codes: new Int32Array(0), groupCounts, totalMatches: 0, recentFallback: false };
+    out.sort(makeIdxCmp());
+    candidates = Int32Array.from(out);
+  } else if (category === "recent") {
+    const p2i = getPathToIdx(index), seen = new Set(), entries = [];
+    if (Array.isArray(recentList)) {
+      for (let i = 0; i < recentList.length; i++) {
+        const r = recentList[i], idx = p2i.get(r?.path);
+        if (idx !== undefined && !seen.has(idx)) { seen.add(idx); entries.push({ idx, at: finiteNonNeg(r.at) }); }
+      }
+    }
+    const cmp = makeIdxCmp();
+    if (entries.length === 0) {
       recentFallback = true;
-      const take = Math.min(n, RECENT_FALLBACK_LIMIT);
-      candidates = new Int32Array(take);
-      for (let i = 0; i < take; i++) candidates[i] = i; // items already mtime DESC!
-    } else {
+      const take = Math.min(n, RECENT_FALLBACK_LIMIT), out = new Array(take);
+      for (let i = 0; i < take; i++) out[i] = i; // top N by mtime DESC
+      if (!(sortBy === "mtime" && !asc)) out.sort(cmp);
       candidates = Int32Array.from(out);
+    } else {
+      entries.sort((a, b) => (b.at - a.at) || cmp(a.idx, b.idx));
+      candidates = Int32Array.from(entries, (e) => e.idx);
     }
   } else if (category !== "all") {
     const targetCi = CAT_TO_CI[category];

@@ -643,7 +643,7 @@ export default class FileEditor extends View {
           const info = await previews.stamp(path, on).catch(() => null);
           if (!current()) return;
           if (info) d.info = info;
-          result = await previews.readTextPreview("html", path, on, text, { useDraft: plan.useDraft, info, force });
+          result = await previews.readTextPreview("html", path, on, text, { useDraft: plan.useDraft, info, force, sleep: (ms) => cx.sleep(ms) });
         } else {
           if (d.readonly) throw new Error(d.readonly);
           result = await previews.readTextPreview(kind, path, on, text);
@@ -1302,7 +1302,7 @@ export default class FileEditor extends View {
     if (name === "open-browser" && d?.kind === "html") {
       const { path, on } = d;
       return cx.spawn(async cx => {
-        try { cx.open_url(await previews.openBrowser(path, on)); }
+        try { cx.open_url(await previews.openBrowser(path, on, (ms) => cx.sleep(ms))); }
         catch (e) { notify({ title: "Couldn't open the HTML file", body: String(e.message ?? e), level: "error" }); }
       });
     }

@@ -168,6 +168,7 @@ export function nameError(name) {
   if (/[\x00-\x1f\x7f~^:?*[\\]/.test(name)) return "A name can't contain ~ ^ : ? * [ or \\";
   if (name.startsWith("-")) return "A name can't start with a dash";
   if (name.startsWith("/") || name.endsWith("/") || name.includes("//")) return "A slash can't be first, last or doubled";
-  if (name.includes("..") || name.endsWith(".") || name.endsWith(".lock") || name.includes("@{")) return "git doesn't allow that name";
+  if (name === "@") return "git doesn't allow that name";
+  if (name.includes("..") || name.endsWith(".") || name.includes("@{") || /(?:^|\/)\./.test(name) || /(?:^|\/)[^/]*\.lock(?:\/|$)/.test(name)) return "git doesn't allow that name";
   return null;
 }

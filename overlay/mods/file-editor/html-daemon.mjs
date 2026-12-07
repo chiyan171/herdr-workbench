@@ -43,7 +43,7 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
       const wsUrl = await new Promise((res, rej) => { let buf = ""; const tm = setTimeout(() => rej(new Error("Chrome startup timed out")), 15000); chromeProc.stderr.on("data", (d) => { buf += d; const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/); if (m) { clearTimeout(tm); res(m[1]); } }); chromeProc.on("exit", (c) => { clearTimeout(tm); cdp = null; rej(new Error(`Chrome exited (${c})`)); }); });
       const ws = new WebSocket(wsUrl); await new Promise((res, rej) => { ws.addEventListener("open", res, { once: true }); ws.addEventListener("error", () => rej(new Error("CDP WS failed")), { once: true }); });
       let mid = 0; const pend = new Map(), subs = new Set();
-      ws.addEventListener("message", (ev) => { const m = JSON.parse(ev.data); if (m.id && pend.has(m.id)) { const p = pend.get(m.id); pend.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); } else for (const fn of [...subs]) fn(m); });
+      ws.addEventListener("message", (ev) => { let m; try { m = JSON.parse(ev.data); } catch { return; } if (m.id && pend.has(m.id)) { const p = pend.get(m.id); pend.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); } else for (const fn of [...subs]) fn(m); });
       ws.addEventListener("close", () => { cdp = null; for (const p of pend.values()) p.rej(new Error("CDP closed")); pend.clear(); });
       const send = (method, params = {}, sid) => new Promise((res, rej) => { const i = ++mid; pend.set(i, { res, rej }); ws.send(JSON.stringify(sid ? { id: i, method, params, sessionId: sid } : { id: i, method, params })); });
       const { targetId } = await send("Target.createTarget", { url: "about:blank" }), { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
@@ -52,14 +52,33 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
     })().finally(() => { cdpBoot = null; });
     return cdpBoot;
   }
+  const MAX_SESSIONS = 64;
   const makeSession = (filePath, machine, draft, staticMode) => {
     const file = machine ? filePath : fs.realpathSync(filePath), root = projectRoot(file, machine), sid = randomBytes(12).toString("hex"), tok = randomBytes(16).toString("hex");
     const rel = path.posix.relative(root, file).split("/").map(encodeURIComponent).join("/");
     sessions.set(sid, { file, root, machine: machine || "", draft: draft ?? null, staticMode, tok, exp: Date.now() + (staticMode ? 60000 : 900000) });
+    if (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
     return { sid, url: `http://${host}/s/${sid}/${rel}?__herdr_preview=${tok}` };
   };
-  const readBody = (req) => new Promise((res, rej) => { let s = ""; req.on("data", (c) => { s += c; if (s.length > MAX_BYTES) rej(new Error("Body too large")); }); req.on("end", () => res(s ? JSON.parse(s) : {})); req.on("error", rej); });
-  const json = (res, code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
+  const readBody = (req) => new Promise((res, rej) => {
+    const chunks = [];
+    let size = 0, done = false;
+    req.on("data", (c) => {
+      if (done) return;
+      size += c.length;
+      if (size > MAX_BYTES) { done = true; req.destroy(); rej(Object.assign(new Error("Body too large"), { statusCode: 413 })); return; }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      if (done) return;
+      done = true;
+      const s = Buffer.concat(chunks).toString("utf8");
+      try { res(s ? JSON.parse(s) : {}); }
+      catch { rej(Object.assign(new Error("Invalid JSON body"), { statusCode: 400 })); }
+    });
+    req.on("error", (e) => { if (!done) { done = true; rej(e); } });
+  });
+  const json = (res, code, obj) => { if (res.writableEnded) return; res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
   const srv = http.createServer(async (req, res) => {
     lastAt = Date.now(); const u = new URL(req.url, `http://${host}`);
     if (req.headers.host !== host) { res.writeHead(404); return res.end(); }
@@ -88,18 +107,24 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
             await c.send("Page.navigate", { url }, c.sessionId); await dcl;
             const ev = await c.send("Runtime.evaluate", { awaitPromise: true, expression: "new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(Math.max(document.documentElement?.scrollHeight||0,document.body?.scrollHeight||0)))))" }, c.sessionId);
             const height = clampHtmlHeight(ev?.result?.value), { data } = await c.send("Page.captureScreenshot", { format: "jpeg", quality: 90, clip: { x: 0, y: 0, width: w, height, scale: 1 } }, c.sessionId);
-            const tmp = `${body.outPath}.tmp.${process.pid}`; fs.writeFileSync(tmp, Buffer.from(data, "base64")); fs.renameSync(tmp, body.outPath);
+            fs.mkdirSync(path.dirname(body.outPath), { recursive: true });
+            const tmp = `${body.outPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`; fs.writeFileSync(tmp, Buffer.from(data, "base64")); fs.renameSync(tmp, body.outPath);
             return { width: w, height };
           } finally { sessions.delete(sid); }
         });
         return json(res, 200, out);
       }
       res.writeHead(404); res.end();
-    } catch (e) { json(res, 500, { error: String(e?.message ?? e) }); }
+    } catch (e) { json(res, Number.isInteger(e?.statusCode) ? e.statusCode : 500, { error: String(e?.message ?? e) }); }
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   const port = srv.address().port; host = `127.0.0.1:${port}`;
-  if (stateFile) { fs.mkdirSync(path.dirname(stateFile), { recursive: true }); fs.writeFileSync(stateFile, JSON.stringify({ port, token, pid: process.pid, v: 3 }), { mode: 0o600 }); }
+  if (stateFile) {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    const tmp = `${stateFile}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+    fs.writeFileSync(tmp, JSON.stringify({ port, token, pid: process.pid, v: 3 }), { mode: 0o600 });
+    fs.renameSync(tmp, stateFile);
+  }
   const timer = setInterval(() => { const now = Date.now(); for (const [k, v] of sessions) if (v.exp < now) sessions.delete(k); if (now - lastAt > idleMs) close(); }, 30000);
   timer.unref();
   const close = () => { clearInterval(timer); killChrome(); srv.close(); if (stateFile) try { fs.unlinkSync(stateFile); } catch {} };

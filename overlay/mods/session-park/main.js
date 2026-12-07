@@ -9,9 +9,10 @@
 import { View, div } from "gpui-kit";
 import {
   spaces, panes, terminals, machines, focused, run, exec, hc, appHome,
-  checking, nextCommand, notify,
+  checking, nextCommand, notify, readTextFile, writeTextFile,
 } from "herdr";
 import * as fs from "fs/promises";
+import { AGENT_NAMES, cleanTitle, isAgentPane, isAgentTerminal, isShellWrapped } from "./core.js";
 
 const DATA_DIR = "data/session-park";
 const AUTO_FILE = `${DATA_DIR}/auto-names.json`;
@@ -24,68 +25,12 @@ const NODE_CANDIDATES = [
   "node",
 ];
 
-const SHELL_NAMES = new Set(["zsh", "bash", "fish", "sh", "nu", "tcsh", "dash", "ksh", "csh"]);
-const AGENT_NAMES = new Set(["agy", "antigravity", "claude", "codex", "opencode", "pi", "gemini", "cursor", "agent", "kimi", "kiro-cli", "goose", "grok", "crush", "vibe"]);
-const GENERIC_TITLES = new Set([
-  "", "~", "terminal", "shell", "zsh", "bash", "fish", "sh",
-  "agy", "antigravity", "antigravity cli",
-  "claude", "claude code", "codex", "openai codex",
-  "opencode", "pi", "gemini", "gemini cli", "cursor", "agent",
-]);
-
-function cleanTitle(raw, progName, cwd) {
-  let s = String(raw ?? "").trim();
-  if (!s) return null;
-  s = s.replace(/^[\u2800-\u28ff\u25cc\u25cb\u25cf\u2713\u2714\u26a0\s]+/, "");
-  s = s.replace(/^(?:π\s*-\s*|OC\s*\|\s*|✳\s*)/, "").trim();
-  if (!s) return null;
-  const low = s.toLowerCase();
-  if (GENERIC_TITLES.has(low)) return null;
-  if (progName && low === String(progName).toLowerCase()) return null;
-  if (/^(?:~|\/|[A-Za-z]:\\)/.test(s)) return null;
-  if (/^[^\s@]+@[^\s:]+(?::.*)?$/.test(s)) return null;
-  if (/^(?:[a-z0-9_-]+\/)?t[0-9a-z]{1,4}$/i.test(s)) return null;
-  if (/^\d+$/.test(s)) return null;
-  if (cwd) {
-    const base = cwd.replace(/\/+$/, "").split("/").pop();
-    if (base && low === base.toLowerCase()) return null;
-  }
-  return s.length > 64 ? s.slice(0, 63) + "…" : s;
-}
-
-function isAgentPane(p) {
-  if (!p || !p.terminal || p.mod) return false;
-  if (p.program?.shell) return false;
-  if (p.status) return true;
-  if (p.program?.agent) return true;
-  const key = String(p.program?.key ?? "").toLowerCase();
-  return AGENT_NAMES.has(key);
-}
-
-function isShellWrapped(term) {
-  if (!term || term.state !== "live") return false;
-  const argv0 = String((term.argv ?? [])[0] ?? "");
-  const base0 = argv0.split("/").pop().replace(/^-/, "").toLowerCase();
-  if (SHELL_NAMES.has(base0)) return true;
-  const fgPid = term.foreground?.pid;
-  const pPid = term.pid;
-  return Boolean(fgPid && pPid && fgPid !== pPid);
-}
-
-function isAgentTerminal(term, pane) {
-  if (!term || term.state !== "live") return false;
-  const fgName = String(term.foreground?.name ?? "").toLowerCase();
-  if (fgName && SHELL_NAMES.has(fgName)) return false;
-  if (fgName && AGENT_NAMES.has(fgName)) return true;
-  if (term.status && !term.program?.shell) return true;
-  if (pane && isAgentPane(pane)) return true;
-  return false;
-}
-
 export default class SessionPark extends View {
   init(_props, cx) {
     this.autoNamed = {};
     this.lastSnapJson = "";
+    this.lastAutoRaw = null;
+    this.lastSnapRaw = null;
     this.skipClosePark = false;
     this.quitting = false;
     this.loaded = false;
@@ -119,27 +64,45 @@ export default class SessionPark extends View {
     return `${appHome()}/${rel}`;
   }
 
-  async loadAutoNames() {
+  async writeJsonAtomic(relPath, obj, cacheKey) {
+    const abs = this.dataPath(relPath);
+    const next = JSON.stringify(obj, null, 2) + "\n";
+    await fs.mkdir(this.dataPath(DATA_DIR), { recursive: true });
     try {
-      const raw = await fs.readFile(this.dataPath(AUTO_FILE), "utf8");
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") this.autoNamed = parsed;
+      await writeTextFile(abs, next, this[cacheKey] ?? null);
+      this[cacheKey] = next;
     } catch {
       try {
-        const cached = localStorage.getItem("session-park.autoNamed");
-        if (cached) this.autoNamed = JSON.parse(cached) || {};
-      } catch {}
+        const cur = await readTextFile(abs);
+        await writeTextFile(abs, next, cur);
+        this[cacheKey] = next;
+      } catch {
+        await fs.writeFile(abs, next, "utf8").catch(() => {});
+      }
     }
+  }
+
+  async loadAutoNames() {
+    try {
+      const raw = await readTextFile(this.dataPath(AUTO_FILE));
+      if (raw !== null) {
+        this.lastAutoRaw = raw;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") this.autoNamed = parsed;
+        return;
+      }
+    } catch {}
+    try {
+      const cached = localStorage.getItem("session-park.autoNamed");
+      if (cached) this.autoNamed = JSON.parse(cached) || {};
+    } catch {}
   }
 
   async saveAutoNames() {
     try {
       localStorage.setItem("session-park.autoNamed", JSON.stringify(this.autoNamed));
     } catch {}
-    try {
-      await fs.mkdir(this.dataPath(DATA_DIR), { recursive: true });
-      await fs.writeFile(this.dataPath(AUTO_FILE), JSON.stringify(this.autoNamed, null, 2) + "\n", "utf8");
-    } catch {}
+    await this.writeJsonAtomic(AUTO_FILE, this.autoNamed, "lastAutoRaw").catch(() => {});
   }
 
   buildSnapshot() {
@@ -249,12 +212,7 @@ export default class SessionPark extends View {
       if (titlesChanged || snapChanged) {
         cx.spawn(async () => {
           if (titlesChanged) await this.saveAutoNames();
-          if (snapChanged) {
-            try {
-              await fs.mkdir(this.dataPath(DATA_DIR), { recursive: true });
-              await fs.writeFile(this.dataPath(SNAPSHOT_FILE), JSON.stringify(snap, null, 2) + "\n", "utf8");
-            } catch {}
-          }
+          if (snapChanged) await this.writeJsonAtomic(SNAPSHOT_FILE, snap, "lastSnapRaw").catch(() => {});
         });
       }
     } finally {
@@ -290,9 +248,8 @@ export default class SessionPark extends View {
     try {
       this.syncTitles();
       const snap = this.buildSnapshot();
-      await fs.mkdir(this.dataPath(DATA_DIR), { recursive: true });
-      await fs.writeFile(this.dataPath(AUTO_FILE), JSON.stringify(this.autoNamed, null, 2) + "\n", "utf8").catch(() => {});
-      await fs.writeFile(this.dataPath(SNAPSHOT_FILE), JSON.stringify(snap, null, 2) + "\n", "utf8");
+      await this.writeJsonAtomic(AUTO_FILE, this.autoNamed, "lastAutoRaw").catch(() => {});
+      await this.writeJsonAtomic(SNAPSHOT_FILE, snap, "lastSnapRaw").catch(() => {});
       await this.spawnDetachedPark("quit").catch(() => {});
     } finally {
       run("app.quit");

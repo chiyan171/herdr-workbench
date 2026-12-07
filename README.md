@@ -1,7 +1,7 @@
 # Herdr Workbench (`herdr-workbench`)
 
 > **All-in-One Herdr Desktop Extension Suite & One-Command Installer**
-> 一套开箱即用、面向高频多项目与 AI Agent 协作的 **[Herdr Desktop](https://herdr.dev)** 全栈增强扩展包：涵盖 **24 个扩展/自研 Mod**、精简布局、全格式文档直出预览、100x 异步文档索引、独立顶层文件/Git 标签页、Git 树状视图与分支/Tag/贮藏管理、Session Park 优雅退出恢复以及 **62 项自动化性质测试**。
+> 一套开箱即用、面向高频多项目与 AI Agent 协作的 **[Herdr Desktop](https://herdr.dev)** 全栈增强扩展包：涵盖 **23 个扩展/自研 Mod**、精简布局、全格式文档直出预览、异步文档索引、独立顶层文件/Git 标签页、Git 树状视图与分支/Tag/贮藏管理、Session Park 优雅退出恢复以及 **11 套自动化性质与契约测试**。
 >
 > 任何新 Mac 装完原生 Herdr 后，**一行命令即可 100% 恢复到位**。
 
@@ -13,7 +13,7 @@
 # 1. 新电脑推荐（自动通过 Homebrew 安装 node / ripgrep / poppler / imagemagick / libreoffice / hopback）
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash -s -- --install-deps
 
-# 2. 依赖已装齐时，仅安装/恢复全部 24 个 Mod + 布局 + 快捷键 + 设置
+# 2. 依赖已装齐时，仅安装/恢复全部 23 个 Mod + 布局 + 快捷键 + 设置
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash
 
 # 3. 预演检查（仅校验环境与清单，不修改任何文件）
@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/inst
 - 自动把原有 `layouts/herdr-powertools.json`、`keys.json`、`settings.json` 备份到 `~/.config/herdr-app/data/herdr-recovery/pre-install-<timestamp>/`。
 - 自动赋予后台守护与工具脚本可执行权限（`park.mjs`、`docview-daemon.mjs`、`doc-index.mjs`、`html-daemon.mjs`）。
 - 自动探测本机 `node` 路径（兼容 Homebrew、nvm 等自定义安装路径）并注入 `session-park`。
-- 安装后自动对核心 Mod 运行 `herdr-app check`、跑完 **62 项性质测试** 并输出 `herdr-app status`（支持 `--skip-tests`、`--target <dir>` 参数）。
+- 安装后自动对核心 Mod 运行 `herdr-app check`、跑完全部性质与契约测试并输出 `herdr-app status`（支持 `--skip-tests`、`--target <dir>` 参数）。
 
 ---
 
@@ -135,11 +135,11 @@ curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/inst
 
 ---
 
-## 包含的 24 个扩展与自研 Mod 清单
+## 包含的 23 个扩展与自研 Mod 清单
 
 | 套件 | 数量 | 协议 | Mod 列表 |
 | :--- | :---: | :---: | :--- |
-| **Power Tools（深度改造版）** | 19 | Apache-2.0 | `file-explorer`（+Docs 100x）、`file-editor`（+HTML守护/MD规范）、`git-panel`（+树状/Ref管理）、`tabs-names`（+独立标签/隐藏Editor）、`go-to-file`、`editor-links`、`project-search`、`git-diff`、`spaces-sidebar`、`mark-agents-unread`、`side-names`、`pane-names`、`back-and-forward`、`agent-usage`、`quick-actions`、`hide-names`、`toast-names`、`powertools-settings`、`spotify-mini`（源码保留未挂载） |
+| **Power Tools（深度改造版）** | 18 | Apache-2.0 | `file-explorer`（+Docs 100x）、`file-editor`（+HTML守护/MD规范）、`git-panel`（+树状/Ref管理）、`tabs-names`（+独立标签/隐藏Editor）、`go-to-file`、`editor-links`、`project-search`、`git-diff`、`spaces-sidebar`、`mark-agents-unread`、`side-names`、`pane-names`、`back-and-forward`、`agent-usage`、`quick-actions`、`hide-names`、`toast-names`、`powertools-settings` |
 | **DocView（自研）** | 2 | Apache-2.0 | `docview`（常驻渲染守护 + OOXML + 表格/图片/PDF 直出）、`docview-slots`（跨 Mod 路由桥接） |
 | **Hopback** | 2 | MIT | `hopback`（跨 Agent 会话搜索）、`hopback-continue`（目录最新会话一键续接） |
 | **Session Park（自研）** | 1 | Apache-2.0 | `session-park`（0px 标题同步 + `Cmd+Q` 停车 + `Cmd+Alt+Q` 留后台 + `Ctrl+Cmd+R` 原位恢复） |
@@ -168,7 +168,7 @@ curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/inst
 
 | 依赖工具 | 是否必需 | 解锁能力 |
 | :--- | :---: | :--- |
-| **`node` (>= 20)** | 必需 | `docview-daemon.mjs`、`doc-index.mjs`、`html-daemon.mjs`、`session-park/park.mjs` 与 62 项测试 |
+| **`node` (>= 20)** | 必需 | `docview-daemon.mjs`、`doc-index.mjs`、`html-daemon.mjs`、`session-park/park.mjs` 与全部性质/契约测试 |
 | **`ripgrep` (`rg`)** | 推荐 | `Files → Docs` 极速文档索引、`Go to File`、`Project Search` |
 | **`libreoffice` (`soffice`)** | 推荐 | Word / PPT / RTF / ODT / 旧版 Excel / HWP 转 PDF 高保真直出 |
 | **`poppler` (`pdftoppm`)** | 推荐 | PDF / Office 页面 2160px 高清 PNG 渲染与第 2 页预取 |
@@ -179,10 +179,10 @@ curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/inst
 
 ## 质量保障、隐私门禁与日常维护
 
-本仓库内置 **7 套 62 项性质测试**与**强制隐私/密钥扫描门禁**（每次 Push / PR 均由 GitHub Actions CI 自动验证）：
+本仓库内置 **11 套性质与契约测试**与**强制隐私/密钥扫描门禁**（每次 Push / PR 均由 GitHub Actions CI 自动验证）：
 
 ```bash
-# 运行全部 7 套 62 项性质测试
+# 运行全部性质与契约测试
 node --test tests/*.property.test.mjs
 
 # 运行隐私与密钥扫描门禁（拦截本机路径、用户名、内网 IP 与各类 Token）
@@ -192,19 +192,23 @@ node scripts/check-privacy.mjs
 bash scripts/sync-from-local.sh
 ```
 
-| 测试套件 | 用例数 | 覆盖的不变量与核心逻辑 |
-| :--- | :---: | :--- |
-| `tests/docview.property.test.mjs` | 20 | OOXML / CSV / PPTX 解析、路径安全、并发去重、`soffice` 锁回退、真实 `docview-daemon.mjs` 鉴权与热渲染 |
-| `tests/file-explorer-docs.property.test.mjs` | 9 | 6 分类归类、`Int32Array` 零排序等价性、收藏/最近计数、SWR 冷却与 `doc-index.mjs` 原子缓存 |
-| `tests/html-preview.property.test.mjs` | 10 | `html-daemon.mjs` 鉴权、并发快照渲染、路径隔离与缓存目录安全 |
-| `tests/html-live-browser.property.test.mjs` | 5 | HTML 实时浏览器路由、参数安全与标签页认领 |
-| `tests/markdown-normalize.property.test.mjs` | 6 | 围栏代码块零改写、GFM 表格/CJK 规范化幂等性 |
-| `tests/tab-tools.property.test.mjs` | 7 | 每 Space 单例工具标签、防双击重复、`O(P)` 窗格索引（500 窗格 `< 2ms`） |
-| `tests/git-tree.property.test.mjs` | 6 | Changes 树状构建、单子目录路径压缩与 `collectDirKeys` 一键展开/收起 |
+| 测试套件 | 覆盖的不变量与核心逻辑 |
+| :--- | :--- |
+| `tests/docview.property.test.mjs` | OOXML / CSV / PPTX 解析、路径安全、并发去重、`soffice` 锁回退、真实 `docview-daemon.mjs` 鉴权与热渲染 |
+| `tests/file-explorer-docs.property.test.mjs` | 6 分类归类、`Int32Array` 零排序等价性、收藏/最近计数、SWR 冷却与 `doc-index.mjs` 原子缓存 |
+| `tests/html-preview.property.test.mjs` | `html-daemon.mjs` 鉴权、并发快照渲染、路径隔离与缓存目录安全 |
+| `tests/html-live-browser.property.test.mjs` | HTML 实时浏览器路由、参数安全与标签页认领 |
+| `tests/markdown-normalize.property.test.mjs` | 围栏代码块零改写、GFM 表格/CJK 规范化幂等性 |
+| `tests/tab-tools.property.test.mjs` | 每 Space 单例工具标签、防双击重复、`O(P)` 窗格索引（500 窗格 `< 2ms`） |
+| `tests/git-tree.property.test.mjs` | Changes 树状构建、单子目录路径压缩与 `collectDirKeys` 一键展开/收起 |
+| `tests/session-park.property.test.mjs` | 标题净化、护壳安全不变量（绝不向裸 Shell 发 `ctrl+d`）、OSC/CSI 恢复指令提取、Hopback 防碰撞与 PID 锁回收 |
+| `tests/git-refs.property.test.mjs` | `nameError` 与真实 `git check-ref-format` 差分预言机校验、`parseStatus`/`parseLog`/`parseRefs` 往返不变量 |
+| `tests/invariants-counterexamples.property.test.mjs` | 全部 16 项隐式不变量反例回归（`buildDocRowPlan` 并列次序、`walkFallback` 过滤、ZIP 炸弹上限、守护进程 400/500 不误杀与热缓存） |
+| `tests/repo-contracts.property.test.mjs` | CI 契约门禁：23 Mod 语法与隔离校验、10 组共享助手字节一致性、扩展名单一真源、`keys.json` 与 `README.md` 零漂移 |
 
 ---
 
 ## 开源协议与致谢（License & Credits）
 
 - 本仓库基于 **Apache License 2.0** 开源，详见 [`LICENSE`](./LICENSE)。
-- 全部上游项目归属、修改声明与内嵌 MIT 组件版权详见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)（致谢 `stefanoginella/herdr-powertools`、`avgvi/herdr-hopback`、`PostHog`、`Material Extensions`、`Douglas Cunha` 与 `Jeff Arese`）。
+- 全部上游项目归属、修改声明与内嵌 MIT 组件版权详见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)（致谢 `stefanoginella/herdr-powertools`、`avgvi/herdr-hopback`、`PostHog`、`Material Extensions` 与 `Douglas Cunha`）。

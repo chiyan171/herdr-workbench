@@ -77,20 +77,28 @@ async function findNode() {
 async function readLiveDaemon() {
   try { const st = JSON.parse(await readFile(daemonStateFile(), "utf8")); if (st?.v !== 3 || !st.port || !st.token) return null; const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-herdr-token": st.token } }); return r.ok ? st : null; } catch { return null; }
 }
-async function ensureDaemon() {
+const shouldRetryDaemon = (e) => !(e && typeof e.httpStatus === "number" && e.httpStatus !== 401 && e.httpStatus !== 403);
+async function ensureDaemon(sleepFn = null) {
   const live = await readLiveDaemon(); if (live) return live;
   if (!daemonBoot) daemonBoot = (async () => {
     const node = await findNode(), sf = daemonStateFile(); await mkdir(cacheRoot(), { recursive: true });
     await exec("sh", ["-c", 'nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "start-html-daemon", node, `${appHome()}/mods/file-editor/html-daemon.mjs`, sf, home()], { timeout: 5000 });
-    for (let i = 0; i < 40; i++) { const ok = await readLiveDaemon(); if (ok) return ok; await new Promise((r) => exec("sh", ["-c", "sleep 0.08"], { timeout: 1000 }).then(r, r)); }
+    for (let i = 0; i < 40; i++) { const ok = await readLiveDaemon(); if (ok) return ok; if (sleepFn) await sleepFn(80); else await new Promise((r) => exec("sh", ["-c", "sleep 0.08"], { timeout: 1000 }).then(r, r)); }
     throw new Error("HTML preview daemon failed to start");
   })().finally(() => { daemonBoot = null; });
   return daemonBoot;
 }
-async function daemonPost(ep, payload, retry = true) {
-  const st = await ensureDaemon();
-  try { const r = await fetch(`http://127.0.0.1:${st.port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": st.token }, body: JSON.stringify(payload) }); const d = await r.json(); if (!r.ok) throw new Error(d?.error || `HTML preview HTTP ${r.status}`); return d; }
-  catch (e) { if (retry) { await unlink(daemonStateFile()).catch(() => {}); return daemonPost(ep, payload, false); } throw e; }
+async function daemonPost(ep, payload, retry = true, sleepFn = null) {
+  const st = await ensureDaemon(sleepFn);
+  try {
+    const r = await fetch(`http://127.0.0.1:${st.port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": st.token }, body: JSON.stringify(payload) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { const err = new Error(d?.error || `HTML preview HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
+    return d;
+  } catch (e) {
+    if (retry && shouldRetryDaemon(e)) { await unlink(daemonStateFile()).catch(() => {}); return daemonPost(ep, payload, false, sleepFn); }
+    throw e;
+  }
 }
 export async function readTextPreview(kind, p, on, text, opts = {}) {
   if (kind === "svg") { const dir = await directory(); try { const f = `${dir}/image.svg`; await writeFile(f, text); return { dir, asset: asset(f), ...svgDimensions(text) }; } catch (e) { await discard(dir); throw e; } }
@@ -100,11 +108,11 @@ export async function readTextPreview(kind, p, on, text, opts = {}) {
   const cache = htmlCacheDir(), imgPath = `${cache}/${key}.jpg`, metaPath = `${cache}/${key}.json`;
   if (!opts.force && (await exists(imgPath)) && (await exists(metaPath))) return { dir: null, asset: asset(imgPath), key, ...JSON.parse(await readFile(metaPath, "utf8")) };
   await mkdir(cache, { recursive: true });
-  const dim = await daemonPost("/snapshot", { path: p, on: on ?? "", draft, outPath: imgPath, width: HTML_WIDTH });
+  const dim = await daemonPost("/snapshot", { path: p, on: on ?? "", draft, outPath: imgPath, width: HTML_WIDTH }, true, opts.sleep ?? null);
   await writeFile(metaPath, JSON.stringify(dim)).catch(() => {});
   return { dir: null, asset: asset(imgPath), key, ...dim };
 }
-export async function openBrowser(p, on) { return (await daemonPost("/browse", { path: p, on: on ?? "" })).url; }
+export async function openBrowser(p, on, sleepFn = null) { return (await daemonPost("/browse", { path: p, on: on ?? "" }, true, sleepFn)).url; }
 export async function readLargeText(p, on, limit = 16 * 1024 * 1024) {
   if (!on) {
     const raw = await readFile(p, "utf8");

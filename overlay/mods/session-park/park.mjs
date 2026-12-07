@@ -1,12 +1,19 @@
 #!/usr/bin/env node
 // Detached quit helper for Session Park.
 // Waits until Herdr GUI truly exits (never acts on layout.switch, mod reload, or app.restart),
-// gracefully returns all local shell-wrapped agent terminals back to zsh without ever closing tabs,
-// captures exact resume commands (from terminal output + hopback fallback), and saves parked.json.
+// gracefully returns all local shell-wrapped agent terminals back to zsh in parallel without ever closing tabs,
+// captures exact resume commands (from terminal output + hopback fallback), and saves parked.json atomically.
 
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import {
+  isBackAtShell, isSafeAgentTarget, matchFromHopback, parseArgs, parseResumeFromScreen,
+} from "./core.js";
+
+const execFileAsync = promisify(execFile);
 
 const EXTRA_PATH = [
   `${process.env.HOME || ""}/.local/bin`,
@@ -20,31 +27,8 @@ const ENV = {
 };
 delete ENV.HC_SCOPE;
 
-const SHELLS = new Set(["zsh", "bash", "fish", "sh", "nu", "tcsh", "dash", "ksh", "csh"]);
-const AGENTS = new Set(["agy", "antigravity", "claude", "codex", "opencode", "pi", "gemini", "cursor", "agent", "kimi", "kiro-cli", "goose", "grok", "crush", "vibe"]);
-
-const BOOLEAN_FLAGS = new Set(["detach"]);
-
-function parseArgs(argv) {
-  const out = {};
-  for (let i = 0; i < argv.length; i++) {
-    const cur = argv[i];
-    if (!cur.startsWith("--")) continue;
-    const key = cur.slice(2);
-    if (BOOLEAN_FLAGS.has(key) || i + 1 >= argv.length || argv[i + 1].startsWith("--")) {
-      out[key] = true;
-    } else {
-      out[key] = argv[++i];
-    }
-  }
-  return out;
-}
-
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function log(msg) {
-  console.log(`[${new Date().toISOString()}] ${msg}`);
-}
+const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
 
 function runCmd(bin, args, timeout = 8000, env = ENV) {
   const r = spawnSync(bin, args, { encoding: "utf8", timeout, env });
@@ -55,148 +39,108 @@ function runCmd(bin, args, timeout = 8000, env = ENV) {
   };
 }
 
-function isHerdrRunning(appHome) {
-  const env = appHome ? { ...ENV, HERDR_APP_HOME: appHome } : ENV;
-  const st = runCmd("herdr-app", ["status"], 2000, env);
-  if (st.code === 0) return true;
-  const pg = runCmd("pgrep", ["-f", "Herdr\\.app/Contents/MacOS/Herdr"], 2000);
-  if (pg.code === 0 && pg.stdout.trim()) return true;
-  return false;
+async function runCmdAsync(bin, args, timeout = 8000, env = ENV) {
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, args, { encoding: "utf8", timeout, env, maxBuffer: 8 * 1024 * 1024 });
+    return { code: 0, stdout: stdout || "", stderr: stderr || "" };
+  } catch (e) {
+    return {
+      code: typeof e?.code === "number" ? e.code : (e?.code === "ENOENT" ? 127 : 1),
+      stdout: String(e?.stdout || ""),
+      stderr: String(e?.stderr || e?.message || ""),
+    };
+  }
 }
 
-function hcGet(address) {
-  const r = runCmd("hc", ["get", address, "--json"], 4000);
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return e?.code === "EPERM"; }
+}
+
+export function acquireLock(lockDir, { staleMs = 60000, pid = process.pid } = {}) {
+  fs.mkdirSync(path.dirname(lockDir), { recursive: true });
+  const pidFile = path.join(lockDir, "pid");
+  const tryCreate = () => {
+    fs.mkdirSync(lockDir);
+    fs.writeFileSync(pidFile, `${pid}\n`, "utf8");
+    return true;
+  };
+  try {
+    return tryCreate();
+  } catch (e) {
+    if (e?.code !== "EEXIST") return false;
+    let stale = false;
+    try {
+      const holderPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      if (holderPid > 0 && !isPidAlive(holderPid)) stale = true;
+    } catch {}
+    if (!stale) {
+      try {
+        const st = fs.statSync(lockDir);
+        if (Date.now() - st.mtimeMs > staleMs) stale = true;
+      } catch { stale = true; }
+    }
+    if (!stale) return false;
+    try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+    try { return tryCreate(); } catch { return false; }
+  }
+}
+
+export function releaseLock(lockDir) {
+  try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+}
+
+async function isHerdrRunning(appHome) {
+  const env = appHome ? { ...ENV, HERDR_APP_HOME: appHome } : ENV;
+  const st = await runCmdAsync("herdr-app", ["status"], 2000, env);
+  if (st.code === 0) return true;
+  const pg = await runCmdAsync("pgrep", ["-f", "Herdr\\.app/Contents/MacOS/Herdr"], 2000);
+  return pg.code === 0 && Boolean(pg.stdout.trim());
+}
+
+async function hcGet(address) {
+  const r = await runCmdAsync("hc", ["get", address, "--json"], 4000);
   if (r.code !== 0) return null;
   try { return JSON.parse(r.stdout); } catch { return null; }
 }
 
-function hcRead(address, lines = 25) {
-  const r = runCmd("hc", ["read", address, "--lines", String(lines)], 4000);
+async function hcRead(address, lines = 25) {
+  const r = await runCmdAsync("hc", ["read", address, "--lines", String(lines)], 4000);
   return r.code === 0 ? r.stdout : "";
-}
-
-function isBackAtShell(info) {
-  if (!info || info.state !== "live") return true;
-  const fgName = String(info.foreground?.name ?? "").toLowerCase();
-  if (fgName && SHELLS.has(fgName)) return true;
-  if (!fgName && !info.status) return true;
-  return false;
-}
-
-function isSafeAgentTarget(info) {
-  if (!info || info.state !== "live") return false;
-  const argv0 = String((info.argv ?? [])[0] ?? "").split("/").pop().replace(/^-/, "").toLowerCase();
-  const hasShell = SHELLS.has(argv0) || (info.foreground?.pid && info.pid && info.foreground.pid !== info.pid);
-  if (!hasShell) return false;
-  const fgName = String(info.foreground?.name ?? "").toLowerCase();
-  if (!fgName || SHELLS.has(fgName)) return false;
-  if (info.foreground?.pid && info.pid && info.foreground.pid === info.pid) return false;
-  return AGENTS.has(fgName) || Boolean(info.status);
-}
-
-function shellQuote(a) {
-  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(a) ? a : `'${String(a).replace(/'/g, `'\\''`)}'`;
-}
-
-function normalizeResumeCmd(cmd) {
-  if (!cmd) return null;
-  let c = cmd.trim();
-  if (/^codex\s+resume\b/.test(c) && !c.includes("--no-daemon")) {
-    c = c.replace(/^codex\s+/, "codex --no-daemon ");
-  }
-  return c;
-}
-
-function parseResumeFromScreen(screen) {
-  if (!screen) return null;
-  const clean = screen.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
-  const patterns = [
-    /\bagy\s+(?:--conversation(?:=|\s+)|--resume(?:=|\s+)|-r\s+)[A-Za-z0-9_-]{8,}\b/g,
-    /\bclaude\s+(?:--dangerously-skip-permissions\s+)?--resume\s+[A-Za-z0-9_-]{8,}\b/g,
-    /\bcodex\s+(?:--no-daemon\s+)?resume\s+[A-Za-z0-9_-]{8,}\b/g,
-    /\bopencode\s+(?:[^\n]*\s+)?--session\s+[A-Za-z0-9_-]{6,}\b/g,
-    /\bpi\s+--session\s+\S+/g,
-    /\bgemini\s+--resume\s+[A-Za-z0-9_-]{6,}\b/g,
-  ];
-  let best = null;
-  for (const re of patterns) {
-    const matches = clean.match(re);
-    if (matches && matches.length) best = matches[matches.length - 1];
-  }
-  return normalizeResumeCmd(best);
-}
-
-function normalizeAgentKey(app, fgName) {
-  const s = String(app || fgName || "").toLowerCase();
-  if (s.includes("antigravity") || s === "agy") return "antigravity";
-  if (s.includes("claude")) return "claude";
-  if (s.includes("codex")) return "codex";
-  if (s.includes("opencode")) return "opencode";
-  if (s === "pi") return "pi";
-  if (s.includes("gemini")) return "gemini";
-  if (s.includes("cursor") || s === "agent") return "cursor";
-  return s;
 }
 
 function loadHopbackSessions() {
   const r = runCmd("hb", ["--json", "--limit", "80"], 10000);
   if (r.code !== 0) return [];
-  try {
-    return JSON.parse(r.stdout).sessions || [];
-  } catch {
-    return [];
-  }
-}
-
-function matchFromHopback(sessions, entry) {
-  if (!sessions.length) return null;
-  const wantAgent = normalizeAgentKey(entry.app, entry.fgName);
-  const wantDir = (entry.cwd || "").replace(/\/+$/, "");
-  const wantTitle = (entry.title || "").trim().toLowerCase();
-
-  const pool = sessions.filter((s) => {
-    if (wantAgent && s.agent && s.agent !== wantAgent) return false;
-    if (wantDir && s.directory && s.directory.replace(/\/+$/, "") !== wantDir) return false;
-    return true;
-  });
-  if (!pool.length) return null;
-
-  const exact = wantTitle && pool.find((s) => (s.title || "").trim().toLowerCase() === wantTitle);
-  const partial = !exact && wantTitle && pool.find((s) => {
-    const t = (s.title || "").trim().toLowerCase();
-    return t && (t.includes(wantTitle) || wantTitle.includes(t));
-  });
-  const picked = exact || partial || pool[0];
-  if (!picked || !Array.isArray(picked.resume_command) || !picked.resume_command.length) return null;
-  const argv = picked.resume_command.map(String);
-  if (argv[0] === "codex" && !argv.includes("--no-daemon")) argv.splice(1, 0, "--no-daemon");
-  return argv.map(shellQuote).join(" ");
+  try { return JSON.parse(r.stdout).sessions || []; }
+  catch { return []; }
 }
 
 async function exitAgentGracefully(address) {
-  let info = hcGet(address);
+  let info = await hcGet(address);
   if (!isSafeAgentTarget(info)) return { exited: isBackAtShell(info), skipped: true, reason: "not-shell-wrapped-agent" };
 
   const fgName = String(info.foreground?.name ?? "").toLowerCase();
   const isWorking = info.status?.state === "working";
 
   if (isWorking) {
-    runCmd("hc", ["keys", address, "esc"], 3000);
+    await runCmdAsync("hc", ["keys", address, "esc"], 3000);
     await sleep(150);
-    info = hcGet(address);
+    info = await hcGet(address);
     if (isSafeAgentTarget(info)) {
-      runCmd("hc", ["keys", address, "ctrl+c"], 3000);
+      await runCmdAsync("hc", ["keys", address, "ctrl+c"], 3000);
       await sleep(700);
     }
   }
 
   // Re-verify before EVERY keystroke: never send ctrl+d to zsh!
   const sendIfAgent = async (key, waitMs) => {
-    info = hcGet(address);
+    info = await hcGet(address);
     if (!isSafeAgentTarget(info)) return isBackAtShell(info);
-    runCmd("hc", ["keys", address, key], 3000);
+    await runCmdAsync("hc", ["keys", address, key], 3000);
     await sleep(waitMs);
-    info = hcGet(address);
+    info = await hcGet(address);
     return isBackAtShell(info);
   };
 
@@ -205,28 +149,28 @@ async function exitAgentGracefully(address) {
   if (await sendIfAgent("ctrl+c", 250)) return { exited: true, method: "ctrl+c#1" };
   if (await sendIfAgent("ctrl+c", 900)) return { exited: true, method: "ctrl+c#2" };
 
-  info = hcGet(address);
+  info = await hcGet(address);
   if (isSafeAgentTarget(info) && info.foreground?.pid && info.foreground.pid !== info.pid) {
     const targetPid = info.foreground.pid;
     try { process.kill(targetPid, "SIGINT"); } catch {}
     await sleep(700);
-    info = hcGet(address);
+    info = await hcGet(address);
     if (isBackAtShell(info)) return { exited: true, method: "SIGINT" };
     if (isSafeAgentTarget(info) && info.foreground?.pid === targetPid) {
       try { process.kill(targetPid, "SIGTERM"); } catch {}
       await sleep(900);
-      info = hcGet(address);
+      info = await hcGet(address);
       if (isBackAtShell(info)) return { exited: true, method: "SIGTERM" };
     }
   }
 
   await sleep(400);
-  info = hcGet(address);
+  info = await hcGet(address);
   return { exited: isBackAtShell(info), method: fgName || "timeout" };
 }
 
-function discoverLiveLocalAgents() {
-  const r = runCmd("hc", ["ls", "--json"], 5000);
+async function discoverLiveLocalAgents() {
+  const r = await runCmdAsync("hc", ["ls", "--json"], 5000);
   if (r.code !== 0) return [];
   let list = [];
   try {
@@ -234,11 +178,10 @@ function discoverLiveLocalAgents() {
     list = Array.isArray(d) ? d : (d.terminals || []);
   } catch { return []; }
 
+  const addrs = list.map((item) => item?.address).filter((a) => a && !String(a).includes("/"));
+  const details = await Promise.all(addrs.map(async (addr) => ({ addr, g: await hcGet(addr) })));
   const out = [];
-  for (const item of list) {
-    const addr = item.address;
-    if (!addr || String(addr).includes("/")) continue;
-    const g = hcGet(addr);
+  for (const { addr, g } of details) {
     if (!g || !g.labels?.["herdr.space"]) continue;
     if (!isSafeAgentTarget(g)) continue;
     out.push({
@@ -261,7 +204,7 @@ function readJson(file, fallback) {
 
 function writeJsonAtomic(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp.${process.pid}`;
+  const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf8");
   fs.renameSync(tmp, file);
 }
@@ -297,9 +240,9 @@ async function main() {
     const addr = args["test-terminal"];
     const res = await exitAgentGracefully(addr);
     await sleep(500);
-    const screen = hcRead(addr, 25);
+    const screen = await hcRead(addr, 25);
     const resumeCmd = parseResumeFromScreen(screen);
-    const after = hcGet(addr);
+    const after = await hcGet(addr);
     console.log(JSON.stringify({
       address: addr,
       ...res,
@@ -311,20 +254,9 @@ async function main() {
     return;
   }
 
-  fs.mkdirSync(path.dirname(lockDir), { recursive: true });
-  try {
-    fs.mkdirSync(lockDir);
-  } catch {
-    try {
-      const st = fs.statSync(lockDir);
-      if (Date.now() - st.mtimeMs > 60000) {
-        fs.rmdirSync(lockDir);
-        fs.mkdirSync(lockDir);
-      } else {
-        log(`lock held, skipping duplicate (${mode})`);
-        return;
-      }
-    } catch { return; }
+  if (!acquireLock(lockDir)) {
+    log(`lock held, skipping duplicate (${mode})`);
+    return;
   }
 
   try {
@@ -333,14 +265,14 @@ async function main() {
     let exited = false;
     for (let i = 0; i < maxPolls; i++) {
       await sleep(250);
-      if (!isHerdrRunning(appHome)) { exited = true; break; }
+      if (!(await isHerdrRunning(appHome))) { exited = true; break; }
     }
     if (!exited) {
       log("Herdr still running (layout switch or reload), aborting.");
       return;
     }
     await sleep(recheckMs);
-    if (isHerdrRunning(appHome)) {
+    if (await isHerdrRunning(appHome)) {
       log("Herdr came back (app.restart/update), aborting.");
       return;
     }
@@ -351,7 +283,7 @@ async function main() {
     for (const e of snap.entries || []) {
       if (e?.address) byAddr.set(e.address, e);
     }
-    for (const live of discoverLiveLocalAgents()) {
+    for (const live of await discoverLiveLocalAgents()) {
       const prev = byAddr.get(live.address);
       byAddr.set(live.address, { ...(prev || {}), ...live, pane: prev?.pane || null });
     }
@@ -374,15 +306,19 @@ async function main() {
     }));
 
     await sleep(600);
+    const screens = await Promise.all(results.map(async ({ entry, res }) => (
+      res.skipped && !res.exited ? "" : await hcRead(entry.address, 25)
+    )));
     let hbSessions = null;
+    const usedHopback = new Set();
 
-    for (const { entry, res } of results) {
+    for (let i = 0; i < results.length; i++) {
+      const { entry, res } = results[i];
       if (res.skipped && !res.exited) continue;
-      const screen = hcRead(entry.address, 25);
-      let resumeCommand = parseResumeFromScreen(screen);
+      let resumeCommand = parseResumeFromScreen(screens[i]);
       if (!resumeCommand) {
         if (hbSessions === null) hbSessions = loadHopbackSessions();
-        resumeCommand = matchFromHopback(hbSessions, entry);
+        resumeCommand = matchFromHopback(hbSessions, entry, usedHopback);
       }
       if (!resumeCommand) continue;
 
@@ -406,11 +342,13 @@ async function main() {
     writeJsonAtomic(parkedFile, parked);
     log(`done. parked=${targets.length}`);
   } finally {
-    try { fs.rmdirSync(lockDir); } catch {}
+    releaseLock(lockDir);
   }
 }
 
-main().catch((e) => {
-  log(`fatal: ${e?.stack || e}`);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((e) => {
+    log(`fatal: ${e?.stack || e}`);
+    process.exit(1);
+  });
+}

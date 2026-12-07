@@ -70,7 +70,7 @@ export default class DocView extends View {
     const alive = () => this.token === token && this.file === source;
     cx.spawn(async (cx) => {
       if (!on) { const st = await statFile(null, path).catch(() => null); if (alive() && st && !st.dir) this.fileStamp = { size: st.size, mtime: st.mtime }; }
-      await loadPreview(source, { alive, update: (next) => this.apply(next, source, alive, cx) });
+      await loadPreview(source, { alive, update: (next) => this.apply(next, source, alive, cx), sleep: (ms) => cx.sleep(ms) });
     });
   }
   prefetchNext(p, token, cx) {
@@ -116,7 +116,7 @@ export default class DocView extends View {
     const token = this.token; this.status = `Loading ${p.sheets[idx].name}…`; cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const data = await loadXlsxSheet(p.local, p.key, idx);
+        const data = await loadXlsxSheet(p.local, p.key, idx, (ms) => cx.sleep(ms));
         if (this.token !== token || this.preview.kind !== "sheet") return;
         this.preview = { ...this.preview, loaded: { ...this.preview.loaded, [idx]: data.active }, sheet: idx }; this.sheet.top(); this.sheetTabs.scroll_to_item(idx);
       } catch (e) { if (this.token === token) notify({ title: "docview", body: e?.message || String(e), level: "error" }); }

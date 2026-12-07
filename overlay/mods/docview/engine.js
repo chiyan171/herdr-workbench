@@ -5,7 +5,7 @@ import { mkdir, readFile, readdir, writeFile } from "fs/promises";
 import { appHome, exec, home, readTextFile } from "herdr";
 import {
   CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MAC_FONTS_TAG, MARKDOWN, NATIVE_IMAGES,
-  address, columnName, createDedupe, createPool, extractErrorLine, macFonts, needsRegistryWrite, parseDelimited, sheetsFromHtml, sizeFromBytes,
+  address, columnName, createDedupe, createPool, extractErrorLine, macFonts, needsRegistryWrite, parseDelimited, sheetsFromHtml, shouldRetryDaemonError, sizeFromBytes,
 } from "./core.js";
 export { address, columnName, CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MARKDOWN, NATIVE_IMAGES, sizeFromBytes };
 
@@ -236,7 +236,7 @@ async function readLiveDaemon() {
     return r.ok ? st : null;
   } catch { return null; }
 }
-async function ensureDaemon() {
+async function ensureDaemon(sleepFn = null) {
   const live = await readLiveDaemon();
   if (live) return live;
   if (!daemonBoot) daemonBoot = (async () => {
@@ -248,34 +248,39 @@ async function ensureDaemon() {
     for (let i = 0; i < 40; i++) {
       const ok = await readLiveDaemon();
       if (ok) return ok;
-      await runSh("sleep 0.05", [], { timeout: 1000 }).catch(() => {});
+      if (sleepFn) await sleepFn(50);
+      else await runSh("sleep 0.05", [], { timeout: 1000 }).catch(() => {});
     }
     throw new Error("docview-daemon failed to start");
   })().finally(() => { daemonBoot = null; });
   return daemonBoot;
 }
-async function daemonPost(ep, payload, retry = true) {
-  const st = await ensureDaemon();
+async function daemonPost(ep, payload, retry = true, sleepFn = null) {
+  const st = await ensureDaemon(sleepFn);
   try {
     const r = await fetch(`http://127.0.0.1:${st.port}${ep}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-docview-token": st.token },
       body: JSON.stringify(payload),
     });
-    const d = await r.json();
-    if (!r.ok) throw new Error(d?.error || `docview-daemon HTTP ${r.status}`);
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const err = new Error(d?.error || `docview-daemon HTTP ${r.status}`);
+      err.httpStatus = r.status;
+      throw err;
+    }
     return d;
   } catch (e) {
-    if (retry) { await rmPath(daemonStateFile()); return daemonPost(ep, payload, false); }
+    if (retry && shouldRetryDaemonError(e)) { await rmPath(daemonStateFile()); return daemonPost(ep, payload, false, sleepFn); }
     throw e;
   }
 }
 
-export async function loadXlsxSheet(local, key, sheetIdx = 0) {
+export async function loadXlsxSheet(local, key, sheetIdx = 0, sleepFn = null) {
   const out = `${dataDir("cache")}/${key}.v2.s${sheetIdx}.json`;
   if (await pathExists(out)) return JSON.parse(await readFile(out, "utf8"));
   try {
-    const res = await daemonPost("/open", { path: local, sheetIdx, keyOverride: key });
+    const res = await daemonPost("/open", { path: local, sheetIdx, keyOverride: key }, true, sleepFn);
     if (res?.kind === "sheet" && res.loaded?.[sheetIdx]) return { sheets: res.sheets, active: res.loaded[sheetIdx] };
   } catch {}
   const { node } = await findTools(); if (!node) throw new Error("Node.js not found for fast XLSX");
@@ -304,13 +309,13 @@ export async function pagesOf(local, ext, key, stat, alive = null) {
   const pdf = await officeToPdf(local, ext, key, alive);
   return { state: "ready", kind: "pages", size: stat.size, ...(await pageOf(pdf, key, 1)) };
 }
-export async function loadPreview(source, { alive, update }) {
+export async function loadPreview(source, { alive, update, sleep = null }) {
   try {
     const ext = extension(source.path);
     // Ultra-fast warm daemon path for local files (0 stat shell spawn, 0 cold node/soffice, direct final render!)
     if (!source.on && isDaemonHandled(ext)) {
       try {
-        const res = await daemonPost("/open", { path: source.path, sheetIdx: 0, page: 1 });
+        const res = await daemonPost("/open", { path: source.path, sheetIdx: 0, page: 1 }, true, sleep);
         if (!alive()) return;
         if (res?.state === "ready") {
           if (res.kind === "pages" && res.pages > 0) rememberPage(res.key, res.page, res.pages, res.path, res.width, res.height);
@@ -327,7 +332,7 @@ export async function loadPreview(source, { alive, update }) {
     // Also accelerate downloaded remote files via warm daemon
     if (source.on && isDaemonHandled(ext)) {
       try {
-        const res = await daemonPost("/open", { path: local, sheetIdx: 0, page: 1, keyOverride: key });
+        const res = await daemonPost("/open", { path: local, sheetIdx: 0, page: 1, keyOverride: key }, true, sleep);
         if (!alive()) return;
         if (res?.state === "ready") {
           if (res.kind === "pages" && res.pages > 0) rememberPage(res.key, res.page, res.pages, res.path, res.width, res.height);

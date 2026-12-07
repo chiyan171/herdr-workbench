@@ -1,27 +1,35 @@
 // Off-thread Node/V8 background document indexer for Herdr file-explorer Docs view.
 // Usage: node doc-index.mjs <rootDir> <outJsonPath> [maxDocs]
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { CAT_IDS, DOC_CATEGORIES, IGNORE_DIRS as IGNORE_LIST } from "./docs.js";
 
-const CAT_IDS = ["md", "office", "sheet", "html", "pdf", "image"];
-const IGNORE_DIRS = new Set([".git", "node_modules", ".venv", "venv", "target", "dist", "build", ".next", "__pycache__", ".cache", ".Trash", ".obsidian"]);
-const EXT_TO_CI = new Map([
-  ...["md", "markdown", "mdx"].map((e) => [e, 0]),
-  ...["doc", "docx", "docm", "dot", "dotx", "rtf", "odt", "ppt", "pptx", "pptm", "pps", "ppsx", "odp", "hwp", "hwpx", "hml"].map((e) => [e, 1]),
-  ...["xls", "xlsx", "xlsm", "xlsb", "ods", "csv", "tsv"].map((e) => [e, 2]),
-  ...["html", "htm"].map((e) => [e, 3]),
-  ["pdf", 4],
-  ...["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "icns", "heic", "heif", "avif", "tif", "tiff"].map((e) => [e, 5]),
-]);
+const IGNORE_DIRS = new Set(IGNORE_LIST);
+const EXT_TO_CI = new Map();
+for (const c of DOC_CATEGORIES) {
+  if (!c.exts) continue;
+  const ci = CAT_IDS.indexOf(c.id);
+  if (ci >= 0) for (const e of c.exts) EXT_TO_CI.set(e, ci);
+}
+export { CAT_IDS, IGNORE_DIRS, EXT_TO_CI };
 
 const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const findRg = () => ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "rg"].find((p) => p === "rg" || fs.existsSync(p));
 
-function walkFallback(rootDir, out, limit) {
+const matchDocCi = (name) => {
+  if (!name || name.startsWith("~$")) return undefined;
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) return undefined;
+  return EXT_TO_CI.get(name.slice(dot + 1).toLowerCase());
+};
+
+export function walkFallback(rootDir, out, maxDocs) {
   const stack = [""];
-  while (stack.length && out.length < limit) {
+  const cap = Math.max(1, Number(maxDocs) || 10000);
+  while (stack.length && out.length < cap) {
     const rel = stack.pop();
     const abs = rel ? path.join(rootDir, rel) : rootDir;
     let ents;
@@ -29,17 +37,16 @@ function walkFallback(rootDir, out, limit) {
     for (const e of ents) {
       if (e.isDirectory()) {
         if (!IGNORE_DIRS.has(e.name)) stack.push(rel ? `${rel}/${e.name}` : e.name);
-      } else if (e.isFile() && !e.name.startsWith("~$")) {
+      } else if (e.isFile() && matchDocCi(e.name) !== undefined) {
         out.push(rel ? `${rel}/${e.name}` : e.name);
-        if (out.length >= limit) break;
+        if (out.length >= cap) break;
       }
     }
   }
 }
 
-export function indexDirectorySync(rootDir, maxDocs = 10000) {
-  const limit = Math.max(1, Number(maxDocs) || 10000);
-  const rgBin = findRg();
+function collectCandidatePaths(rootDir, statCap, { forceFallback = false } = {}) {
+  const rgBin = forceFallback ? null : findRg();
   let rawPaths = null;
   if (rgBin) {
     const args = [
@@ -56,14 +63,11 @@ export function indexDirectorySync(rootDir, maxDocs = 10000) {
   }
   if (!rawPaths) {
     rawPaths = [];
-    walkFallback(rootDir, rawPaths, limit * 4);
+    walkFallback(rootDir, rawPaths, statCap + 1);
   }
-
   const seen = new Set();
-  const rows = [];
-  const counts = { all: 0, md: 0, office: 0, sheet: 0, html: 0, pdf: 0, image: 0 };
-  let truncated = false;
-
+  const candidates = [];
+  let overflowed = false;
   for (let i = 0; i < rawPaths.length; i++) {
     let p = rawPaths[i];
     if (!p) continue;
@@ -71,40 +75,81 @@ export function indexDirectorySync(rootDir, maxDocs = 10000) {
     if (!p || seen.has(p)) continue;
     const slash = p.lastIndexOf("/");
     const name = slash >= 0 ? p.slice(slash + 1) : p;
-    if (!name || name.startsWith("~$")) continue;
-    const dot = name.lastIndexOf(".");
-    if (dot <= 0 || dot === name.length - 1) continue;
-    const ci = EXT_TO_CI.get(name.slice(dot + 1).toLowerCase());
+    const ci = matchDocCi(name);
     if (ci === undefined) continue;
-    if (rows.length >= limit) { truncated = true; break; }
-    let mtime = 0, size = 0;
-    try {
-      const st = fs.statSync(path.join(rootDir, p));
-      if (!st.isFile()) continue;
-      mtime = Number.isFinite(st.mtimeMs) && st.mtimeMs >= 0 ? Math.floor(st.mtimeMs / 1000) : 0;
-      size = Number.isFinite(st.size) && st.size >= 0 ? st.size : 0;
-    } catch { continue; }
+    if (candidates.length >= statCap) { overflowed = true; break; }
     seen.add(p);
-    rows.push({ p, ci, mtime, size, nl: name.toLowerCase(), pl: p.toLowerCase() });
-    counts.all++;
-    counts[CAT_IDS[ci]]++;
+    candidates.push({ p, name, ci });
   }
+  return { candidates, overflowed };
+}
 
+function finalizeRows(rows, limit, overflowed) {
   // Primary order: mtime DESC, nameLower ASC, pathLower ASC
   rows.sort((a, b) => (a.mtime !== b.mtime ? (a.mtime < b.mtime ? 1 : -1) : cmpStr(a.nl, b.nl) || cmpStr(a.pl, b.pl)));
-  const idxs = rows.map((_, i) => i);
-  const byName = idxs.slice().sort((i, j) => cmpStr(rows[i].nl, rows[j].nl) || cmpStr(rows[i].pl, rows[j].pl));
-  const bySize = idxs.slice().sort((i, j) => (rows[i].size !== rows[j].size ? (rows[i].size < rows[j].size ? 1 : -1) : cmpStr(rows[i].nl, rows[j].nl) || cmpStr(rows[i].pl, rows[j].pl)));
+  const truncated = overflowed || rows.length > limit;
+  const kept = rows.length > limit ? rows.slice(0, limit) : rows;
+  const counts = { all: 0, md: 0, office: 0, sheet: 0, html: 0, pdf: 0, image: 0 };
+  for (let i = 0; i < kept.length; i++) {
+    counts.all++;
+    counts[CAT_IDS[kept[i].ci]]++;
+  }
+  const idxs = kept.map((_, i) => i);
+  const byName = idxs.slice().sort((i, j) => cmpStr(kept[i].nl, kept[j].nl) || cmpStr(kept[i].pl, kept[j].pl));
+  const bySize = idxs.slice().sort((i, j) => (kept[i].size !== kept[j].size ? (kept[i].size < kept[j].size ? 1 : -1) : cmpStr(kept[i].nl, kept[j].nl) || cmpStr(kept[i].pl, kept[j].pl)));
 
   return {
     v: 2,
     ts: Date.now(),
     truncated,
     counts,
-    items: rows.map((r) => [r.p, r.ci, r.mtime, r.size]),
+    items: kept.map((r) => [r.p, r.ci, r.mtime, r.size]),
     byName,
     bySize,
   };
+}
+
+export function indexDirectorySync(rootDir, maxDocs = 10000, opts = {}) {
+  const limit = Math.max(1, Number(maxDocs) || 10000);
+  const statCap = Math.max(limit * 5, 50000);
+  const { candidates, overflowed } = collectCandidatePaths(rootDir, statCap, opts);
+  const rows = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const { p, name, ci } = candidates[i];
+    try {
+      const st = fs.statSync(path.join(rootDir, p));
+      if (!st.isFile()) continue;
+      const mtime = Number.isFinite(st.mtimeMs) && st.mtimeMs >= 0 ? Math.floor(st.mtimeMs / 1000) : 0;
+      const size = Number.isFinite(st.size) && st.size >= 0 ? st.size : 0;
+      rows.push({ p, ci, mtime, size, nl: name.toLowerCase(), pl: p.toLowerCase() });
+    } catch {}
+  }
+  return finalizeRows(rows, limit, overflowed);
+}
+
+export async function indexDirectoryAsync(rootDir, maxDocs = 10000, opts = {}) {
+  const limit = Math.max(1, Number(maxDocs) || 10000);
+  const statCap = Math.max(limit * 5, 50000);
+  const { candidates, overflowed } = collectCandidatePaths(rootDir, statCap, opts);
+  const rows = [];
+  const concurrency = 64;
+  let cursor = 0;
+  async function worker() {
+    while (cursor < candidates.length) {
+      const idx = cursor++;
+      const { p, name, ci } = candidates[idx];
+      try {
+        const st = await fsp.stat(path.join(rootDir, p));
+        if (!st.isFile()) continue;
+        const mtime = Number.isFinite(st.mtimeMs) && st.mtimeMs >= 0 ? Math.floor(st.mtimeMs / 1000) : 0;
+        const size = Number.isFinite(st.size) && st.size >= 0 ? st.size : 0;
+        rows.push({ p, ci, mtime, size, nl: name.toLowerCase(), pl: p.toLowerCase() });
+      } catch {}
+    }
+  }
+  const nWorkers = Math.min(concurrency, candidates.length);
+  await Promise.all(Array.from({ length: nWorkers }, worker));
+  return finalizeRows(rows, limit, overflowed);
 }
 
 function pruneCacheDir(dir, maxFiles = 30) {
@@ -121,10 +166,10 @@ function pruneCacheDir(dir, maxFiles = 30) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , rootDir, outJsonPath, maxArg] = process.argv;
   if (!rootDir || !outJsonPath) { process.exit(2); }
-  const data = indexDirectorySync(rootDir, Number(maxArg) || 10000);
+  const data = await indexDirectoryAsync(rootDir, Number(maxArg) || 10000);
   const dir = path.dirname(outJsonPath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${outJsonPath}.tmp.${process.pid}`;
+  const tmp = `${outJsonPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
   fs.writeFileSync(tmp, JSON.stringify(data), "utf8");
   fs.renameSync(tmp, outJsonPath);
   pruneCacheDir(dir, 30);

@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "fs";
 import { inflateRawSync } from "zlib";
 import { pathToFileURL } from "url";
 
-export const MAX_ROWS = 50000, MAX_COLS = 200;
+export const MAX_ROWS = 50000, MAX_COLS = 200, MAX_ENTRY_BYTES = 64 * 1024 * 1024;
 const CJK = /[\u2e80-\u9fff\uf900-\ufaff\ufe30-\ufe6f\uff00-\uffef\uac00-\ud7af]/;
 const ENT = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
 const DATE_FMTS = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47]);
@@ -89,8 +89,9 @@ export function extractEntry(buf, map, name) {
   if (e.method !== 0 && e.method !== 8) throw new Error(`Unsupported ZIP compression method ${e.method}`);
   const start = e.localOff + 30 + buf.readUInt16LE(e.localOff + 26) + buf.readUInt16LE(e.localOff + 28);
   if (start + e.compSize > buf.length) return null;
+  if (e.method === 0 && e.compSize > MAX_ENTRY_BYTES) throw new Error("ZIP entry exceeds size limit");
   const slice = buf.subarray(start, start + e.compSize);
-  return (e.method === 8 ? inflateRawSync(slice) : slice).toString("utf8");
+  return (e.method === 8 ? inflateRawSync(slice, { maxOutputLength: MAX_ENTRY_BYTES }) : slice).toString("utf8");
 }
 
 const attrExact = (tag, name) => {
@@ -155,7 +156,7 @@ function parseSharedStrings(xml) {
 }
 const parseCellRef = (ref) => { const m = /^([A-Za-z]+)(\d+)$/.exec(String(ref ?? "").trim()); return m ? { r: Number(m[2]) - 1, c: colIndex(m[1]) } : null; };
 
-export function parseXlsxBuffer(buf, sheetIdx = 0) {
+export function openXlsxWorkbook(buf) {
   const map = readZipIndex(buf), wbXml = extractEntry(buf, map, "xl/workbook.xml");
   if (!wbXml) throw new Error("Missing xl/workbook.xml");
   const is1904 = /^(?:1|true)$/i.test(attr(wbXml.match(RE_WBPR)?.[0] ?? "", "date1904") ?? "");
@@ -165,63 +166,73 @@ export function parseXlsxBuffer(buf, sheetIdx = 0) {
     meta.push({ name, index: meta.length, target: rid && rels.has(rid) ? resolveZipPath("xl/workbook.xml", rels.get(rid)) : `xl/worksheets/sheet${meta.length + 1}.xml` });
   }
   if (!meta.length) throw new Error("No sheets in workbook");
-  const idx = Math.max(0, Math.min(sheetIdx, meta.length - 1));
   const shared = parseSharedStrings(extractEntry(buf, map, "xl/sharedStrings.xml"));
   const dateStyles = parseDateStyles(extractEntry(buf, map, "xl/styles.xml"));
-  const wsXml = extractEntry(buf, map, meta[idx].target) ?? "", rows = [];
-  let maxCols = 0;
-  for (const rm of wsXml.matchAll(RE_ROW)) {
-    const rAttr = Number(attrExact(rm[1], "r")), rIdx = rAttr > 0 ? rAttr - 1 : rows.length;
-    if (rIdx >= MAX_ROWS) break;
-    while (rows.length <= rIdx) rows.push([]);
-    if (!rm[2]) continue;
-    const row = rows[rIdx];
-    for (const cm of rm[2].matchAll(RE_CELL)) {
-      const ref = attrExact(cm[1], "r"), cIdx = ref ? colIndex(ref) : row.length;
-      if (cIdx >= MAX_COLS) continue;
-      while (row.length <= cIdx) row.push(null);
-      const t = attrExact(cm[1], "t") ?? "", s = Number(attrExact(cm[1], "s")), body = cm[2] ?? "";
-      const fM = body ? body.match(RE_F) : null, vM = body ? body.match(RE_V) : null;
-      const formula = fM && fM[1].trim() ? `=${decodeXml(fM[1].trim())}` : undefined;
-      let text = "";
-      if (t === "inlineStr") {
-        const clean = body.includes("rPh") ? body.replace(RE_RPH, "") : body;
-        for (const tm of clean.matchAll(RE_T)) text += decodeXml(tm[1]);
-      } else if (vM) {
-        const raw = decodeXml(vM[1]);
-        text = t === "s" ? (shared[Number(raw)] ?? "")
-          : t === "b" ? (raw === "1" ? "TRUE" : "FALSE")
-          : (t === "str" || t === "e") ? raw
-          : ((!t || t === "n") && dateStyles.has(s) ? formatExcelDate(raw, is1904) : raw);
-      }
-      const num = (!t || t === "n") && !dateStyles.has(s) && text !== "" && /^-?[\d,.]+%?$/.test(text.trim());
-      if (text || formula) row[cIdx] = { text, ...(num ? { align: "right" } : {}), ...(formula ? { formula } : {}) };
-      maxCols = Math.max(maxCols, cIdx + 1);
-    }
-  }
-  for (const mm of wsXml.matchAll(RE_MERGE)) {
-    const parts = mm[1].split(":").map(parseCellRef);
-    const a = parts[0], b = parts[1] ?? a;
-    if (!a || !b || a.r >= MAX_ROWS || a.c >= MAX_COLS) continue;
-    const r2 = Math.min(b.r, MAX_ROWS - 1), c2 = Math.min(b.c, MAX_COLS - 1);
-    while (rows.length <= r2) rows.push([]);
-    for (let r = a.r; r <= r2; r++) {
-      while (rows[r].length <= c2) rows[r].push(null);
-      for (let c = a.c; c <= c2; c++) {
-        rows[r][c] = r === a.r && c === a.c ? { ...(rows[r][c] ?? { text: "" }), span: [r2 - a.r + 1, c2 - a.c + 1] } : { cover: r > a.r ? "row" : "col" };
+  const sheets = meta.map(({ name, index }) => ({ name, index }));
+
+  function parseSheet(sheetIdx = 0) {
+    const idx = Math.max(0, Math.min(sheetIdx, meta.length - 1));
+    const wsXml = extractEntry(buf, map, meta[idx].target) ?? "", rows = [];
+    let maxCols = 0;
+    for (const rm of wsXml.matchAll(RE_ROW)) {
+      const rAttr = Number(attrExact(rm[1], "r")), rIdx = rAttr > 0 ? rAttr - 1 : rows.length;
+      if (rIdx >= MAX_ROWS) break;
+      while (rows.length <= rIdx) rows.push([]);
+      if (!rm[2]) continue;
+      const row = rows[rIdx];
+      for (const cm of rm[2].matchAll(RE_CELL)) {
+        const ref = attrExact(cm[1], "r"), cIdx = ref ? colIndex(ref) : row.length;
+        if (cIdx >= MAX_COLS) continue;
+        while (row.length <= cIdx) row.push(null);
+        const t = attrExact(cm[1], "t") ?? "", s = Number(attrExact(cm[1], "s")), body = cm[2] ?? "";
+        const fM = body ? body.match(RE_F) : null, vM = body ? body.match(RE_V) : null;
+        const formula = fM && fM[1].trim() ? `=${decodeXml(fM[1].trim())}` : undefined;
+        let text = "";
+        if (t === "inlineStr") {
+          const clean = body.includes("rPh") ? body.replace(RE_RPH, "") : body;
+          for (const tm of clean.matchAll(RE_T)) text += decodeXml(tm[1]);
+        } else if (vM) {
+          const raw = decodeXml(vM[1]);
+          text = t === "s" ? (shared[Number(raw)] ?? "")
+            : t === "b" ? (raw === "1" ? "TRUE" : "FALSE")
+            : (t === "str" || t === "e") ? raw
+            : ((!t || t === "n") && dateStyles.has(s) ? formatExcelDate(raw, is1904) : raw);
+        }
+        const num = (!t || t === "n") && !dateStyles.has(s) && text !== "" && /^-?[\d,.]+%?$/.test(text.trim());
+        if (text || formula) row[cIdx] = { text, ...(num ? { align: "right" } : {}), ...(formula ? { formula } : {}) };
+        maxCols = Math.max(maxCols, cIdx + 1);
       }
     }
-    maxCols = Math.max(maxCols, c2 + 1);
-  }
-  const widths = Array.from({ length: Math.max(maxCols, 1) }, (_, c) => {
-    let l = 4;
-    for (let r = 0; r < Math.min(rows.length, 100); r++) {
-      const cell = rows[r]?.[c];
-      if (cell && !cell.cover && (cell.span?.[1] ?? 1) === 1) l = Math.max(l, Math.min(40, displayWidth(cell.text)));
+    for (const mm of wsXml.matchAll(RE_MERGE)) {
+      const parts = mm[1].split(":").map(parseCellRef);
+      const a = parts[0], b = parts[1] ?? a;
+      if (!a || !b || a.r >= MAX_ROWS || a.c >= MAX_COLS) continue;
+      const r2 = Math.min(b.r, MAX_ROWS - 1), c2 = Math.min(b.c, MAX_COLS - 1);
+      while (rows.length <= r2) rows.push([]);
+      for (let r = a.r; r <= r2; r++) {
+        while (rows[r].length <= c2) rows[r].push(null);
+        for (let c = a.c; c <= c2; c++) {
+          rows[r][c] = r === a.r && c === a.c ? { ...(rows[r][c] ?? { text: "" }), span: [r2 - a.r + 1, c2 - a.c + 1] } : { cover: r > a.r ? "row" : "col" };
+        }
+      }
+      maxCols = Math.max(maxCols, c2 + 1);
     }
-    return Math.max(40, Math.min(360, l * 8 + 18));
-  });
-  return { sheets: meta.map(({ name, index }) => ({ name, index })), sheet: idx, active: { name: meta[idx].name, rows, widths } };
+    const widths = Array.from({ length: Math.max(maxCols, 1) }, (_, c) => {
+      let l = 4;
+      for (let r = 0; r < Math.min(rows.length, 100); r++) {
+        const cell = rows[r]?.[c];
+        if (cell && !cell.cover && (cell.span?.[1] ?? 1) === 1) l = Math.max(l, Math.min(40, displayWidth(cell.text)));
+      }
+      return Math.max(40, Math.min(360, l * 8 + 18));
+    });
+    return { sheets, sheet: idx, active: { name: meta[idx].name, rows, widths } };
+  }
+
+  return { sheets, sheetCount: meta.length, parseSheet };
+}
+
+export function parseXlsxBuffer(buf, sheetIdx = 0) {
+  return openXlsxWorkbook(buf).parseSheet(sheetIdx);
 }
 
 function decodeTextBuffer(buf) {
