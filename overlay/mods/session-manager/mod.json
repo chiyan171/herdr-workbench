@@ -1,0 +1,25 @@
+{
+  "place": "none",
+  "title": "Sessions",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Sessions: Open Panel",
+      "command": "tabs-names.toggle-sessions",
+      "group": "Sessions",
+      "words": "session history resume orca agent cli"
+    },
+    {
+      "title": "Sessions: Open Full Workspace Tab",
+      "command": "tabs-names.toggle-sessions-tab",
+      "group": "Sessions",
+      "words": "sessions workspace tab projects"
+    },
+    {
+      "title": "Sessions: Refresh All CLI Sessions",
+      "command": "session-manager.refresh",
+      "group": "Sessions",
+      "words": "reload sync sessions"
+    }
+  ]
+}

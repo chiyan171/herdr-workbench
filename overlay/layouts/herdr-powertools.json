@@ -411,6 +411,13 @@
                               }
                             }
                           }
+                        },
+                        {
+                          "id": "sessions",
+                          "type": "block",
+                          "content": {
+                            "mod": "session-manager"
+                          }
                         }
                       ]
                     }

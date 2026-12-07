@@ -120,6 +120,7 @@ rsync -a --exclude=".DS_Store" "$OVERLAY_DIR/" "$TARGET/"
 
 for script in \
   "$TARGET/mods/session-park/park.mjs" \
+  "$TARGET/mods/session-manager/session-index.mjs" \
   "$TARGET/mods/docview/docview-daemon.mjs" \
   "$TARGET/mods/file-explorer/doc-index.mjs" \
   "$TARGET/mods/file-editor/html-daemon.mjs"; do
@@ -145,7 +146,7 @@ rm -f "$TARGET/layout.error"
 
 if command -v herdr-app >/dev/null 2>&1; then
   echo "==> Running herdr-app check on core customized mods..."
-  for m in file-explorer docview docview-slots file-editor git-panel tabs-names go-to-file editor-links project-search session-park agent-usage; do
+  for m in file-explorer docview docview-slots file-editor git-panel tabs-names go-to-file editor-links project-search session-park session-manager agent-usage; do
     [ -d "$TARGET/mods/$m" ] && herdr-app check "$TARGET/mods/$m"
   done
   echo "==> Current herdr-app status:"

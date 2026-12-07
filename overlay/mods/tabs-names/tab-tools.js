@@ -3,6 +3,7 @@
 export const TOOL_SPEC = {
   editor: { name: "Editor", mod: "file-editor" },
   git: { name: "Git", mod: "git-panel" },
+  sessions: { name: "Sessions", mod: "session-manager" },
 };
 export const PENDING_CREATE_MS = 400;
 export const PENDING_CLAIM_MS = 10000;
@@ -94,6 +95,9 @@ export function decideToolAction({
   let props;
   if (kind === "editor") {
     props = { workspace: space.id };
+  } else if (kind === "sessions") {
+    const { cwd } = resolveSpaceFolder(space, allPanes, focus);
+    props = { standalone: true, bare: true, space: space.id, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };
   } else {
     const { cwd, on } = resolveSpaceFolder(space, allPanes, focus);
     props = { standalone: true, bare: true, space: space.id, on, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };

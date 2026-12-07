@@ -23,6 +23,8 @@
     "cmd-p": "mod.open:picker",
     "cmd-o": "mod.open:go-to-file",
     "cmd-shift-e": "tabs-names.toggle-editor",
+    "cmd-shift-s": "tabs-names.toggle-sessions",
+    "ctrl-cmd-s": "tabs-names.toggle-sessions-tab",
     "ctrl-cmd-g": "tabs-names.toggle-git",
     "alt-q": "mod.open:quick-actions",
     "cmd-shift-p": "app.palette",
