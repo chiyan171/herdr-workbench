@@ -1,0 +1,25 @@
+{
+  "place": "none",
+  "title": "Browser",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Browser: Open Annotator Panel",
+      "command": "tabs-names.toggle-browser",
+      "group": "Browser",
+      "words": "browser html web annotate inspect screenshot fix agent"
+    },
+    {
+      "title": "Browser: Open Full Workspace Tab",
+      "command": "tabs-names.toggle-browser-tab",
+      "group": "Browser",
+      "words": "browser workspace tab annotate"
+    },
+    {
+      "title": "Browser: Refresh Live Tabs",
+      "command": "browser-annotator.refresh",
+      "group": "Browser",
+      "words": "reload browser cdp tabs"
+    }
+  ]
+}

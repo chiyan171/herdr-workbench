@@ -1,0 +1,319 @@
+// Herdr Browser Annotator Panel & Workspace:
+// - Launches any URL or local HTML inside Herdr's terminal-browser tab & auto-injects Shadow-DOM Element/Screenshot Annotator
+// - Lists live browser tabs with 1-click Inject Annotator / Capture Screenshot
+// - Stores annotation history and supports 1-click re-send to any Herdr Agent terminal
+
+import { View, div, svg } from "gpui-kit";
+import {
+  v_flex, h_flex, Input, InputState, Scrollbar,
+  v_virtual_list, VirtualListScrollHandle,
+} from "gpui-base";
+import {
+  appHome, checking, exec, focused, home, nextCommand, notify, props, run, settings, spaces, theme,
+} from "herdr";
+import { mkdir, readFile, unlink } from "fs/promises";
+import { normalizeTargetUrl } from "./annotator-core.js";
+
+const WIDE_MIN = 760;
+const LEFT_W = 380;
+const TAB_ROW_H = 62;
+const HIST_ROW_H = 74;
+const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
+
+const dataRoot = () => `${appHome()}/data/browser-annotator`;
+const stateFile = () => `${dataRoot()}/daemon.json`;
+const daemonScript = () => `${appHome()}/mods/browser-annotator/annotator-daemon.mjs`;
+
+let cachedNode = null;
+async function findNode() {
+  if (cachedNode) return cachedNode;
+  const r = await exec(
+    "sh",
+    ["-c", 'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; exit 1', "ba-node", home()],
+    { timeout: 3000 },
+  ).catch(() => null);
+  cachedNode = r?.code === 0 ? r.stdout.trim() : null;
+  return cachedNode;
+}
+
+async function readLiveDaemon() {
+  try {
+    const st = JSON.parse(await readFile(stateFile(), "utf8"));
+    if (st?.v !== 1 || !st.port || !st.token) return null;
+    const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-annotator-token": st.token } });
+    return r.ok ? st : null;
+  } catch { return null; }
+}
+
+let bootPromise = null;
+async function ensureDaemon(sleepFn) {
+  const live = await readLiveDaemon();
+  if (live) return live;
+  if (!bootPromise) {
+    bootPromise = (async () => {
+      const node = await findNode();
+      if (!node) throw new Error("未找到 Node.js，无法启动 Browser Annotator 守护进程");
+      await mkdir(dataRoot(), { recursive: true });
+      await exec(
+        "sh",
+        ["-c", 'nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "ba-boot", node, daemonScript(), stateFile(), dataRoot()],
+        { timeout: 5000 },
+      );
+      for (let i = 0; i < 40; i++) {
+        const ok = await readLiveDaemon();
+        if (ok) return ok;
+        if (sleepFn) await sleepFn(60);
+      }
+      throw new Error("annotator-daemon 启动超时");
+    })().finally(() => { bootPromise = null; });
+  }
+  return bootPromise;
+}
+
+async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
+  const st = await ensureDaemon(sleepFn);
+  try {
+    const init = { method, headers: { "x-annotator-token": st.token } };
+    if (method === "POST") { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(payload ?? {}); }
+    const r = await fetch(`http://127.0.0.1:${st.port}${ep}`, init);
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { const err = new Error(d?.error || `HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
+    return d;
+  } catch (e) {
+    if (retry && (!e?.httpStatus || e.httpStatus === 401)) {
+      await unlink(stateFile()).catch(() => {});
+      return daemonReq(method, ep, payload, false, sleepFn);
+    }
+    throw e;
+  }
+}
+
+export default class BrowserAnnotator extends View {
+  init(_props, cx) {
+    const p = props() ?? {};
+    this.standalone = Boolean(p.standalone);
+    this.handle = cx.focus_handle();
+    this.tabsScroll = VirtualListScrollHandle.new();
+    this.histScroll = VirtualListScrollHandle.new();
+    this.size = null;
+    this.tabs = [];
+    this.agents = [];
+    this.history = [];
+    this.selectedAgent = "";
+    this.loading = false;
+    this.error = null;
+    this.urlInput = InputState.new({ placeholder: "输入网址 (http://localhost:3000) 或本地 HTML 路径，回车打开并标注…" });
+    this.urlInput.on("submit", (_e, cx) => this.launchAndAnnotate(cx));
+
+    if (checking()) return;
+    this.refresh(cx);
+    cx.timer.every(6000, (cx) => this.refresh(cx, { silent: true }));
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "refresh") this.refresh(cx);
+        else if (cmd === "attach-active") this.attachTab(null, cx);
+      }
+    });
+  }
+
+  refresh(cx, { silent = false } = {}) {
+    if (checking()) return;
+    cx.spawn(async (cx) => {
+      if (!silent) { this.loading = true; this.error = null; cx.notify(); }
+      try {
+        const [tRes, aRes, hRes] = await Promise.all([
+          daemonReq("GET", "/tabs", null, true, (ms) => cx.sleep(ms)),
+          daemonReq("GET", "/agents", null, true, (ms) => cx.sleep(ms)),
+          daemonReq("GET", "/history?limit=40", null, true, (ms) => cx.sleep(ms)),
+        ]);
+        this.tabs = Array.isArray(tRes?.tabs) ? tRes.tabs : [];
+        this.agents = Array.isArray(aRes?.agents) ? aRes.agents : [];
+        this.history = Array.isArray(hRes?.history) ? hRes.history : [];
+        if (!this.selectedAgent && this.agents[0]) this.selectedAgent = this.agents[0].terminal;
+        this.error = null;
+      } catch (e) {
+        if (!silent) this.error = String(e?.message ?? e);
+      } finally {
+        this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  launchAndAnnotate(cx, rawTarget = null) {
+    const sp = (spaces() ?? []).find((s) => s.active);
+    const cwd = focused()?.cwd || sp?.folder || home();
+    const norm = normalizeTargetUrl(rawTarget ?? this.urlInput.value(), cwd);
+    if (!norm) return;
+    const tabName = norm.target.replace(/^https?:\/\//, "").slice(0, 32);
+    cx.spawn(async (cx) => {
+      const tbOk = await exec("test", ["-x", "/opt/homebrew/bin/terminal-browser"], { timeout: 2000 }).then((r) => r.code === 0, () => false);
+      if (tbOk) {
+        run("tab.new", {
+          name: `🌐 ${tabName}`,
+          space: sp?.id,
+          argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", norm.target],
+        });
+        // Wait briefly for terminal-browser CDP target to appear, then auto-inject annotator overlay
+        for (let i = 0; i < 16; i++) {
+          await cx.sleep(450);
+          try {
+            const res = await daemonReq("POST", "/attach", { urlMatch: norm.target.replace(/^https?:\/\//, "").split("/")[0] }, true, (ms) => cx.sleep(ms));
+            if (res?.ok) {
+              notify({ title: "已挂载元素与截图标注条", body: res.title || res.url, level: "info", timeout: 2500 });
+              this.refresh(cx, { silent: true });
+              return;
+            }
+          } catch {}
+        }
+        this.refresh(cx, { silent: true });
+      } else {
+        const st = await ensureDaemon((ms) => cx.sleep(ms));
+        cx.open_url(`http://127.0.0.1:${st.port}/workbench?tok=${st.token}`);
+      }
+    });
+  }
+
+  attachTab(tab, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const res = await daemonReq("POST", "/attach", { targetId: tab?.id || "" }, true, (ms) => cx.sleep(ms));
+        notify({ title: "标注模式已开启", body: `已在「${res.title || res.url}」注入元素选取与截图标注工具条`, level: "info", timeout: 2600 });
+        this.refresh(cx, { silent: true });
+      } catch (e) {
+        notify({ title: "开启标注失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  captureTab(tab, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const res = await daemonReq("POST", "/capture", { targetId: tab?.id || "" }, true, (ms) => cx.sleep(ms));
+        notify({ title: "高清截图已保存", body: res.screenshotPath, level: "info", timeout: 3000 });
+        cx.write_to_clipboard(res.screenshotPath);
+      } catch (e) {
+        notify({ title: "截图失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  resendHistory(rec, cx) {
+    const term = this.selectedAgent || rec.terminal || this.agents[0]?.terminal;
+    if (!term) {
+      notify({ title: "未找到可用 Agent 终端", body: "请先在当前工作区打开一个 Agent 标签页", level: "warning" });
+      return;
+    }
+    cx.spawn(async (cx) => {
+      try {
+        await daemonReq("POST", "/submit", {
+          terminal: term,
+          url: rec.url,
+          title: rec.title,
+          screenshotPath: rec.screenshotPath,
+          globalNote: rec.globalNote || rec.prompt,
+          annotations: [],
+        }, true, (ms) => cx.sleep(ms));
+        notify({ title: "已重新发送给 Agent", body: `目标终端: ${term}`, level: "info", timeout: 2200 });
+      } catch (e) {
+        notify({ title: "重发失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  render(cx) {
+    const t = theme();
+    const zoom = Number(settings()?.zoom) || 1;
+    const wide = (this.size?.width ?? 0) / zoom;
+    const isWide = wide >= WIDE_MIN;
+
+    const btn = (id, label, fn, { accent = false } = {}) => h_flex().id(id).h(22).px(8).flex_none().items_center().rounded(5).cursor_pointer().text_size(11)
+      .when(accent, (e) => e.bg(t.solid).text_color(t.solid_foreground).font_medium())
+      .when(!accent, (e) => e.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_click((_e, cx) => fn(cx))
+      .child(label);
+
+    const header = h_flex().flex_none().h(36).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(svg("mods/browser-annotator/browser.svg").size(14).flex_none().text_color(t.accent))
+      .child(div().font_semibold().text_size(13).child("网页 / HTML 标注"))
+      .child(div().flex_none().px(6).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(`${this.tabs.length} 标签`))
+      .child(div().flex_1())
+      .child(btn("ba-ref", this.loading ? "…" : "↻ 刷新", (cx) => this.refresh(cx)))
+      .when(!this.standalone, (e) => e.child(btn("ba-wide", "↗ 宽屏", () => run("tabs-names.open-browser-tab"))));
+
+    const launchBar = h_flex().flex_none().h(38).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().flex_1().min_w(0).h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+        .child(Input.new(this.urlInput).flex_1().min_w(0).text_size(12).text_color(t.foreground)))
+      .child(btn("ba-go", "打开并标注", (cx) => this.launchAndAnnotate(cx), { accent: true }));
+
+    const tabsPane = v_flex()
+      .when(isWide, (e) => e.flex_none().w(LEFT_W).h_full().border_r(1).border_color(t.border))
+      .when(!isWide, (e) => e.flex_1().h_full())
+      .min_w(0).min_h(0).overflow_hidden()
+      .child(h_flex().flex_none().h(28).px(10).items_center().border_b(1).border_color(t.border)
+        .child(div().text_size(11).font_semibold().text_color(t.dim).child("运行中的浏览器标签 (CDP)")))
+      .child(this.error
+        ? div().flex_1().p(12).text_size(12).text_color(t.ansi1).child(this.error)
+        : this.tabs.length === 0
+          ? v_flex().flex_1().p(14).gap(6)
+            .child(div().text_size(12).font_medium().text_color(t.muted).child("暂无运行中的 Browser 标签"))
+            .child(div().text_size(11).text_color(t.dim).child("在上方输入网址（如 localhost:3000）或本地 HTML 路径，或在编辑器打开 HTML 后点击「🎯 标注并修复」。"))
+          : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+            .child(div().absolute().inset_0()
+              .child(v_virtual_list("ba-tabs-vlist", this.tabs.length, TAB_ROW_H, (i) => this.tabs[i].id, (range) => {
+                const out = [];
+                for (let i = range.start; i < Math.min(this.tabs.length, range.end); i++) {
+                  const tb = this.tabs[i];
+                  out.push(v_flex().w_full().min_w(0).h(TAB_ROW_H).flex_none().px(10).py(6).gap(4).border_b(1).border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover))
+                    .child(h_flex().w_full().min_w(0).gap(6).items_center()
+                      .when(tb.attached, (e) => e.child(div().flex_none().w(7).h(7).rounded(4).bg(t.ansi2)))
+                      .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(tb.title || tb.url))
+                      .child(div().flex_none().px(6).h(18).flex().items_center().rounded(4).bg(tb.attached ? tint(t.ansi2, "22") : tint(t.accent, "22")).text_size(10).text_color(tb.attached ? t.ansi2 : t.accent).child(tb.attached ? "🎯 已挂载" : "点击标注")))
+                    .child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(tb.url)));
+                }
+                return out;
+              }).track_scroll(this.tabsScroll).size_full()
+                .on_item_click((id, cx) => { const tb = this.tabs.find((x) => x.id === id); if (tb) this.attachTab(tb, cx); })
+                .on_item_secondary_click((id, cx) => { const tb = this.tabs.find((x) => x.id === id); if (tb) this.captureTab(tb, cx); })))
+            .child(Scrollbar.vertical("ba-tabs-vlist").viewport_from_layout().absolute().inset_0()));
+
+    const histPane = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
+      .child(h_flex().flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+        .child(div().text_size(11).font_semibold().text_color(t.dim).child(`最近标注提交记录 (${this.history.length})`)))
+      .child(this.history.length === 0
+        ? div().flex_1().p(14).text_size(11.5).text_color(t.dim).child("在页面中点选元素或截图标注并提交给 Agent 后，记录将展示在此处，支持一键重发或复制。")
+        : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+          .child(div().absolute().inset_0()
+            .child(v_virtual_list("ba-hist-vlist", this.history.length, HIST_ROW_H, (i) => this.history[i].id, (range) => {
+              const out = [];
+              for (let i = range.start; i < Math.min(this.history.length, range.end); i++) {
+                const h = this.history[i];
+                out.push(v_flex().w_full().min_w(0).h(HIST_ROW_H).flex_none().px(10).py(6).gap(3).border_b(1).border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover))
+                  .child(h_flex().w_full().min_w(0).gap(6).items_center()
+                    .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(h.title || h.url || "标注记录"))
+                    .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "20")).text_size(10).text_color(t.accent).child(`${h.count || 0} 项`))
+                    .child(div().flex_none().text_size(10).text_color(t.dim).child("点击重发 / 右键复制")))
+                  .child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(h.globalNote || h.url || ""))
+                  .when(Boolean(h.screenshotPath), (e) => e.child(div().w_full().min_w(0).truncate().text_size(10).text_color(t.dim).child(`截图: ${h.screenshotPath}`))));
+              }
+              return out;
+            }).track_scroll(this.histScroll).size_full()
+              .on_item_click((id, cx) => { const h = this.history.find((x) => x.id === id); if (h) this.resendHistory(h, cx); })
+              .on_item_secondary_click((id, cx) => { const h = this.history.find((x) => x.id === id); if (h) { cx.write_to_clipboard(h.prompt || ""); notify({ title: "已复制标注修复 Prompt", level: "info", timeout: 1800 }); } })))
+          .child(Scrollbar.vertical("ba-hist-vlist").viewport_from_layout().absolute().inset_0()));
+
+    return v_flex().id("browser-annotator").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
+      .track_focus(this.handle)
+      .on_size_change((size, cx) => {
+        if (this.size?.width === size.width && this.size?.height === size.height) return;
+        this.size = size;
+        cx.notify();
+      })
+      .child(header)
+      .child(launchBar)
+      .child(isWide
+        ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch().overflow_hidden().child(tabsPane).child(histPane)
+        : tabsPane);
+  }
+}

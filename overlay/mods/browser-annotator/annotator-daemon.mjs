@@ -1,0 +1,394 @@
+#!/usr/bin/env node
+// Persistent Herdr Browser Annotator Daemon:
+// - Discovers live terminal-browser CDP tabs via node:sqlite (readOnly)
+// - Injects Shadow-DOM Element Picker + Screenshot Canvas Annotator via CDP Runtime.addBinding (bypasses CSP/CORS)
+// - Captures HiDPI PNGs, prunes old captures (>100), and dispatches structured fix prompts to Herdr Agents via hc send/put
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  buildFixPrompt, discoverDbRoots, normalizeAnnotation, parseAgentTerminals,
+} from "./annotator-core.js";
+import { OVERLAY_SCRIPT } from "./annotator-overlay.js";
+
+const HOME = os.homedir();
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_CAPTURES = 100;
+const MAX_HISTORY = 100;
+
+const EXTRA_PATH = [
+  path.join(HOME, ".local/bin"),
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
+  path.dirname(process.execPath),
+].filter(Boolean);
+const CHILD_ENV = { ...process.env, PATH: [...EXTRA_PATH, process.env.PATH || ""].filter(Boolean).join(":") };
+
+function findDbFiles(homeDir = HOME) {
+  const out = [];
+  for (const root of discoverDbRoots(homeDir)) {
+    let entries = [];
+    try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || !ent.name.startsWith("terminal-browser")) continue;
+      const db = path.join(root, ent.name, "terminal-browser.db");
+      if (fs.existsSync(db)) out.push(db);
+    }
+  }
+  return out;
+}
+
+async function discoverCdpPorts(homeDir = HOME) {
+  const ports = new Set();
+  let sqliteMod = null;
+  try { sqliteMod = await import("node:sqlite"); } catch { return []; }
+  for (const dbFile of findDbFiles(homeDir)) {
+    let db = null;
+    try {
+      db = new sqliteMod.DatabaseSync(dbFile, { readOnly: true });
+      const rows = db.prepare("SELECT pid, cdp_port FROM instances WHERE cdp_port IS NOT NULL").all();
+      for (const r of rows) {
+        const pid = Number(r.pid), port = Number(r.cdp_port);
+        if (!port || port < 1024 || port > 65535) continue;
+        try { process.kill(pid, 0); ports.add(port); } catch {}
+      }
+    } catch {} finally {
+      try { db?.close(); } catch {}
+    }
+  }
+  return [...ports];
+}
+
+async function listCdpTargets(homeDir = HOME) {
+  const ports = await discoverCdpPorts(homeDir);
+  const targets = [];
+  await Promise.all(ports.map(async (port) => {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) });
+      if (!r.ok) return;
+      const arr = await r.json();
+      for (const t of Array.isArray(arr) ? arr : []) {
+        if (t.type !== "page" || !t.webSocketDebuggerUrl) continue;
+        if (String(t.url || "").startsWith("devtools://")) continue;
+        targets.push({
+          id: String(t.id),
+          cdpPort: port,
+          title: String(t.title || t.url || "Untitled"),
+          url: String(t.url || ""),
+          wsUrl: String(t.webSocketDebuggerUrl),
+        });
+      }
+    } catch {}
+  }));
+  return targets;
+}
+
+function listLiveAgents() {
+  const r = spawnSync("herdr-app", ["ls"], { encoding: "utf8", env: CHILD_ENV, timeout: 4000 });
+  if (r.status === 0 && r.stdout) {
+    try { return parseAgentTerminals(JSON.parse(r.stdout)); } catch {}
+  }
+  return [];
+}
+
+function saveBase64Png(capturesDir, base64OrDataUrl) {
+  const raw = String(base64OrDataUrl ?? "").replace(/^data:image\/\w+;base64,/, "").trim();
+  if (!raw) return "";
+  fs.mkdirSync(capturesDir, { recursive: true });
+  const file = path.join(capturesDir, `annot-${Date.now()}-${crypto.randomBytes(3).toString("hex")}.png`);
+  const tmp = `${file}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, Buffer.from(raw, "base64"));
+  fs.renameSync(tmp, file);
+  // Prune old captures beyond MAX_CAPTURES
+  try {
+    const files = fs.readdirSync(capturesDir)
+      .filter((f) => f.endsWith(".png"))
+      .map((f) => ({ f, mt: fs.statSync(path.join(capturesDir, f)).mtimeMs }))
+      .sort((a, b) => b.mt - a.mt);
+    for (const old of files.slice(MAX_CAPTURES)) {
+      try { fs.unlinkSync(path.join(capturesDir, old.f)); } catch {}
+    }
+  } catch {}
+  return file;
+}
+
+function dispatchToAgent(terminal, prompt, screenshotPath) {
+  const tm = String(terminal ?? "").trim();
+  if (!tm) throw new Error("未选择目标 Agent 终端");
+  let finalScreenshot = screenshotPath;
+  if (tm.includes("/") && screenshotPath && fs.existsSync(screenshotPath)) {
+    const putRes = spawnSync("hc", ["put", tm, screenshotPath], { encoding: "utf8", env: CHILD_ENV, timeout: 15000 });
+    if (putRes.status === 0 && putRes.stdout.trim()) {
+      finalScreenshot = putRes.stdout.trim().split(/\r?\n/).pop().trim();
+    }
+  }
+  const finalPrompt = finalScreenshot && finalScreenshot !== screenshotPath
+    ? prompt.replace(screenshotPath, finalScreenshot)
+    : prompt;
+  const r = spawnSync("hc", ["send", tm, finalPrompt], { encoding: "utf8", env: CHILD_ENV, timeout: 10000 });
+  if (r.status !== 0) throw new Error((r.stderr || r.stdout || `hc send failed (${r.status})`).trim());
+  return { terminal: tm, screenshotPath: finalScreenshot };
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0, done = false;
+    req.on("data", (c) => {
+      if (done) return;
+      size += c.length;
+      if (size > MAX_BODY_BYTES) { done = true; req.destroy(); reject(Object.assign(new Error("Payload too large"), { statusCode: 413 })); return; }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      if (done) return;
+      done = true;
+      const s = Buffer.concat(chunks).toString("utf8");
+      try { resolve(s ? JSON.parse(s) : {}); }
+      catch { reject(Object.assign(new Error("Invalid JSON body"), { statusCode: 400 })); }
+    });
+    req.on("error", (e) => { if (!done) { done = true; reject(e); } });
+  });
+}
+
+function fallbackWorkbenchHtml(token) {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/><title>Herdr Browser Annotator</title>
+<style>body{font-family:-apple-system,sans-serif;margin:0;padding:20px;background:#f8fafc;color:#0f172a}
+.card{max-width:780px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:18px}
+textarea,input,select{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px;margin:6px 0 12px;font-size:13px}
+button{padding:8px 14px;border-radius:7px;border:none;background:#0f172a;color:#fff;cursor:pointer;font-size:13px}</style></head>
+<body><div class="card"><h2>Herdr 独立网页标注工作台 (Fallback)</h2>
+<p>当前未检测到运行中的 terminal-browser，可直接粘贴 URL/本地 HTML 路径与修改说明发给 Herdr Agent。</p>
+<label>页面 URL / 文件路径</label><input id="u" placeholder="http://localhost:3000 或 /path/to/index.html"/>
+<label>目标 Agent 终端</label><select id="ag"></select>
+<label>修改说明</label><textarea id="note" rows="5" placeholder="描述需要修复的 UI 或功能问题…"></textarea>
+<button id="go">提交给 Agent 修复</button><div id="st" style="margin-top:10px;font-size:12px;color:#2563eb"></div>
+</div><script>
+const tok=${JSON.stringify(token)};
+fetch('/agents',{headers:{'x-annotator-token':tok}}).then(r=>r.json()).then(d=>{
+  document.getElementById('ag').innerHTML=(d.agents||[]).map(a=>'<option value="'+a.terminal+'">'+a.label+'</option>').join('');
+});
+document.getElementById('go').onclick=async()=>{
+  const r=await fetch('/submit',{method:'POST',headers:{'Content-Type':'application/json','x-annotator-token':tok},
+    body:JSON.stringify({terminal:document.getElementById('ag').value,url:document.getElementById('u').value,globalNote:document.getElementById('note').value,annotations:[]})});
+  const d=await r.json();document.getElementById('st').textContent=r.ok?'已发送: '+d.terminal:'失败: '+d.error;
+};</script></body></html>`;
+}
+
+export async function createAnnotatorDaemon({ stateFile, dataRoot, homeDir = HOME } = {}) {
+  const capturesDir = path.join(dataRoot, "captures");
+  const historyFile = path.join(dataRoot, "history.jsonl");
+  fs.mkdirSync(capturesDir, { recursive: true });
+
+  const token = crypto.randomBytes(24).toString("hex");
+  const attached = new Map(); // targetId -> { ws, send, close }
+
+  function appendHistory(rec) {
+    let lines = [];
+    try { lines = fs.readFileSync(historyFile, "utf8").split("\n").filter(Boolean); } catch {}
+    lines.push(JSON.stringify(rec));
+    if (lines.length > MAX_HISTORY) lines = lines.slice(-MAX_HISTORY);
+    const tmp = `${historyFile}.tmp.${process.pid}.${crypto.randomBytes(3).toString("hex")}`;
+    fs.writeFileSync(tmp, lines.join("\n") + "\n", "utf8");
+    fs.renameSync(tmp, historyFile);
+  }
+
+  function readHistory(limit = 30) {
+    try {
+      return fs.readFileSync(historyFile, "utf8").split("\n").filter(Boolean).slice(-limit).reverse().map((l) => JSON.parse(l));
+    } catch { return []; }
+  }
+
+  function handleSubmit(body, { skipDispatch = false } = {}) {
+    const annotations = (Array.isArray(body.annotations) ? body.annotations : []).map((a, i) => normalizeAnnotation(a, i));
+    const screenshotPath = body.screenshotBase64 ? saveBase64Png(capturesDir, body.screenshotBase64) : String(body.screenshotPath || "");
+    const localPath = String(body.url || "").startsWith("file://")
+      ? decodeURIComponent(String(body.url).replace(/^file:\/\//, ""))
+      : String(body.localPath || "");
+    const prompt = buildFixPrompt({
+      url: String(body.url || ""),
+      localPath,
+      title: String(body.title || ""),
+      viewport: body.viewport || null,
+      screenshotPath,
+      annotations,
+      globalNote: String(body.globalNote || ""),
+    });
+    let dispatched = null;
+    if (!skipDispatch && body.terminal) {
+      dispatched = dispatchToAgent(body.terminal, prompt, screenshotPath);
+    }
+    const rec = {
+      id: `ann_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`,
+      ts: Date.now(),
+      url: String(body.url || ""),
+      title: String(body.title || ""),
+      screenshotPath: dispatched?.screenshotPath || screenshotPath,
+      count: annotations.length,
+      terminal: dispatched?.terminal || String(body.terminal || ""),
+      globalNote: String(body.globalNote || ""),
+      prompt,
+    };
+    appendHistory(rec);
+    return rec;
+  }
+
+  async function attachTarget(target) {
+    const prev = attached.get(target.id);
+    if (prev && prev.ws.readyState === 1) {
+      await prev.send("Runtime.evaluate", { expression: "window.__herdrAnnotatorToggle?.(true)" }).catch(() => {});
+      return { attached: true, targetId: target.id };
+    }
+    const ws = new WebSocket(target.wsUrl);
+    await new Promise((res, rej) => {
+      const tm = setTimeout(() => rej(new Error("CDP connect timeout")), 6000);
+      ws.addEventListener("open", () => { clearTimeout(tm); res(); }, { once: true });
+      ws.addEventListener("error", () => { clearTimeout(tm); rej(new Error("CDP WebSocket error")); }, { once: true });
+    });
+    let mid = 0;
+    const pend = new Map();
+    const send = (method, params = {}) => new Promise((res, rej) => {
+      const id = ++mid;
+      pend.set(id, { res, rej });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    ws.addEventListener("message", async (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.id && pend.has(msg.id)) {
+        const p = pend.get(msg.id); pend.delete(msg.id);
+        msg.error ? p.rej(new Error(msg.error.message)) : p.res(msg.result);
+        return;
+      }
+      if (msg.method === "Runtime.bindingCalled" && msg.params?.name === "__herdrAnnotatorBridge") {
+        let req;
+        try { req = JSON.parse(msg.params.payload); } catch { return; }
+        const reply = (data, error = null) => send("Runtime.evaluate", {
+          expression: `window.__herdrAnnotatorReply?.(${JSON.stringify(JSON.stringify({ reqId: req.reqId, data, error }))})`,
+        }).catch(() => {});
+        try {
+          if (req.action === "list_agents") {
+            await reply(listLiveAgents());
+          } else if (req.action === "capture_viewport") {
+            const cap = await send("Page.captureScreenshot", { format: "png" });
+            await reply({ dataUrl: `data:image/png;base64,${cap.data}` });
+          } else if (req.action === "submit_to_agent") {
+            const rec = handleSubmit(req.payload || {});
+            await reply(rec);
+          } else {
+            await reply(null, `Unknown action: ${req.action}`);
+          }
+        } catch (e) {
+          await reply(null, String(e?.message ?? e));
+        }
+      }
+    });
+    ws.addEventListener("close", () => attached.delete(target.id));
+
+    await send("Runtime.enable");
+    await send("Page.enable");
+    await send("Runtime.addBinding", { name: "__herdrAnnotatorBridge" });
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: OVERLAY_SCRIPT });
+    await send("Runtime.evaluate", { expression: OVERLAY_SCRIPT });
+
+    attached.set(target.id, { ws, send, close: () => { try { ws.close(); } catch {} } });
+    return { attached: true, targetId: target.id };
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const sendJson = (code, obj) => {
+      if (res.writableEnded) return;
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "GET" && u.pathname === "/workbench") {
+      if (u.searchParams.get("tok") !== token) { res.writeHead(401); return res.end("Unauthorized"); }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end(fallbackWorkbenchHtml(token));
+    }
+    if (req.headers["x-annotator-token"] !== token) return sendJson(401, { error: "Unauthorized" });
+    try {
+      if (req.method === "GET" && u.pathname === "/health") {
+        return sendJson(200, { ok: true, pid: process.pid, attached: attached.size });
+      }
+      if (req.method === "GET" && u.pathname === "/tabs") {
+        const tabs = (await listCdpTargets(homeDir)).map((t) => ({ ...t, attached: attached.has(t.id) }));
+        return sendJson(200, { ok: true, tabs });
+      }
+      if (req.method === "GET" && u.pathname === "/agents") {
+        return sendJson(200, { ok: true, agents: listLiveAgents() });
+      }
+      if (req.method === "GET" && u.pathname === "/history") {
+        return sendJson(200, { ok: true, history: readHistory(Number(u.searchParams.get("limit")) || 30) });
+      }
+      const body = req.method === "POST" ? await readJsonBody(req) : {};
+      if (req.method === "POST" && u.pathname === "/attach") {
+        const tabs = await listCdpTargets(homeDir);
+        const target = tabs.find((t) => t.id === body.targetId)
+          ?? (body.urlMatch ? tabs.find((t) => t.url.includes(body.urlMatch)) : null)
+          ?? tabs[0];
+        if (!target) return sendJson(404, { error: "未找到运行中的浏览器标签页，请先打开网页或 HTML" });
+        const out = await attachTarget(target);
+        return sendJson(200, { ok: true, ...out, url: target.url, title: target.title });
+      }
+      if (req.method === "POST" && u.pathname === "/capture") {
+        const tabs = await listCdpTargets(homeDir);
+        const target = tabs.find((t) => t.id === body.targetId) ?? tabs[0];
+        if (!target) return sendJson(404, { error: "未找到可截图的浏览器标签页" });
+        await attachTarget(target);
+        const sess = attached.get(target.id);
+        const cap = await sess.send("Page.captureScreenshot", { format: "png" });
+        const screenshotPath = saveBase64Png(capturesDir, cap.data);
+        return sendJson(200, { ok: true, screenshotPath, url: target.url, title: target.title });
+      }
+      if (req.method === "POST" && u.pathname === "/submit") {
+        const rec = handleSubmit(body, { skipDispatch: Boolean(body.dryRun) });
+        return sendJson(200, { ok: true, record: rec });
+      }
+      if (req.method === "POST" && u.pathname === "/shutdown") {
+        sendJson(200, { ok: true });
+        setTimeout(() => close(true), 10);
+        return;
+      }
+      sendJson(404, { error: "Not found" });
+    } catch (e) {
+      sendJson(Number.isInteger(e?.statusCode) ? e.statusCode : 500, { error: String(e?.message ?? e) });
+    }
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address();
+  if (stateFile) {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    const tmp = `${stateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+    fs.writeFileSync(tmp, JSON.stringify({ v: 1, pid: process.pid, port, token }), { mode: 0o600 });
+    fs.renameSync(tmp, stateFile);
+  }
+
+  const close = (exitProc = false) => {
+    for (const s of attached.values()) s.close();
+    attached.clear();
+    try { server.close(); } catch {}
+    if (stateFile) try {
+      const cur = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      if (cur?.pid === process.pid) fs.unlinkSync(stateFile);
+    } catch {}
+    if (exitProc) process.exit(0);
+  };
+
+  return { port, token, host: `127.0.0.1:${port}`, close };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [, , stateFile, dataRoot] = process.argv;
+  if (!stateFile || !dataRoot) process.exit(2);
+  const d = await createAnnotatorDaemon({ stateFile, dataRoot });
+  process.on("SIGTERM", () => d.close(true));
+  process.on("SIGINT", () => d.close(true));
+}

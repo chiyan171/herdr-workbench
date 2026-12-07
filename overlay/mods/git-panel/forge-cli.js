@@ -1,0 +1,258 @@
+// Unified GitHub (gh) & GitLab (glab) CLI bridge with 30s SWR cache, dedupe, and hc agent dispatch.
+import { exec, hc, spaces, panes } from "herdr";
+import {
+  buildForgeAgentPrompt, classifyForgeError, detectRemotes,
+  normalizeGithubPr, normalizeGitlabMr,
+} from "./forge-core.js";
+
+const TTL_MS = 30000;
+const TIMEOUT = 25000;
+
+const cache = new Map();
+const inFlight = new Map();
+const binCache = { gh: null, glab: null };
+
+async function findBin(name, on) {
+  if (!on && binCache[name]) return binCache[name];
+  if (on) return name;
+  for (const p of [`/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`, name]) {
+    const r = await exec(p, ["--version"], { timeout: 3000 }).catch(() => null);
+    if (r?.code === 0) { binCache[name] = p; return p; }
+  }
+  return name;
+}
+
+async function runCli(provider, args, { cwd, on, timeout = TIMEOUT } = {}) {
+  const bin = await findBin(provider === "gitlab" ? "glab" : "gh", on);
+  const r = await exec(bin, args, { cwd, on, timeout }).catch((e) => ({ code: 127, stdout: "", stderr: String(e?.message ?? e) }));
+  if (r.code !== 0) {
+    const err = classifyForgeError(r.stderr || r.stdout, r.code, provider);
+    throw Object.assign(new Error(err.message), { kind: err.kind, code: r.code });
+  }
+  return r.stdout || "";
+}
+
+function cached(key, fn, force = false) {
+  const hit = cache.get(key);
+  if (!force && hit && Date.now() - hit.at < TTL_MS) return Promise.resolve(hit.val);
+  if (inFlight.has(key)) return inFlight.get(key);
+  const p = fn().then((val) => {
+    cache.set(key, { val, at: Date.now() });
+    if (cache.size > 120) cache.delete(cache.keys().next().value);
+    return val;
+  }).finally(() => inFlight.delete(key));
+  inFlight.set(key, p);
+  return p;
+}
+
+export function clearForgeCache(prefix = "") {
+  for (const k of cache.keys()) if (!prefix || k.startsWith(prefix)) cache.delete(k);
+}
+
+export async function readRemotes(cwd, on) {
+  if (!cwd) return { all: [], github: null, gitlab: null };
+  return cached(`rem:${on ?? ""}:${cwd}`, async () => {
+    const r = await exec("git", ["remote", "-v"], { cwd, on, timeout: 6000 }).catch(() => ({ code: 1, stdout: "" }));
+    return detectRemotes(r.code === 0 ? r.stdout : "");
+  });
+}
+
+export async function readMe(provider, { cwd, on } = {}) {
+  return cached(`me:${provider}:${on ?? ""}`, async () => {
+    try {
+      if (provider === "github") {
+        const out = await runCli("github", ["api", "user", "--jq", ".login"], { cwd, on, timeout: 8000 });
+        return out.trim();
+      }
+      const out = await runCli("gitlab", ["api", "user"], { cwd, on, timeout: 8000 });
+      const u = JSON.parse(out || "{}");
+      return String(u.username || u.name || "");
+    } catch { return ""; }
+  });
+}
+
+export async function listItems(provider, { cwd, on, repo = "", state = "open", force = false } = {}) {
+  const key = `list:${provider}:${on ?? ""}:${repo || cwd}:${state}`;
+  return cached(key, async () => {
+    if (provider === "github") {
+      const fields = "number,title,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,additions,deletions,changedFiles,mergeable,statusCheckRollup";
+      const args = ["pr", "list", "--state", state, "--limit", "50", "--json", fields];
+      if (repo) args.push("--repo", repo);
+      const raw = JSON.parse((await runCli("github", args, { cwd, on })) || "[]");
+      return (Array.isArray(raw) ? raw : []).map(normalizeGithubPr);
+    }
+    const args = ["mr", "list", "-F", "json", "--per-page", "50"];
+    if (state === "merged") args.push("--merged");
+    else if (state === "closed") args.push("--closed");
+    else if (state === "all") args.push("--all");
+    if (repo) args.push("-R", repo);
+    const raw = JSON.parse((await runCli("gitlab", args, { cwd, on })) || "[]");
+    return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
+  }, force);
+}
+
+export async function viewItem(provider, number, { cwd, on, repo = "", force = false } = {}) {
+  const key = `view:${provider}:${on ?? ""}:${repo || cwd}:${number}`;
+  return cached(key, async () => {
+    if (provider === "github") {
+      const fields = "number,title,body,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,reviews,files,commits,additions,deletions,changedFiles,mergeable,statusCheckRollup";
+      const args = ["pr", "view", String(number), "--json", fields];
+      if (repo) args.push("--repo", repo);
+      const raw = JSON.parse((await runCli("github", args, { cwd, on })) || "{}");
+      return normalizeGithubPr(raw);
+    }
+    const args = ["mr", "view", String(number), "--comments", "-F", "json"];
+    if (repo) args.push("-R", repo);
+    const raw = JSON.parse((await runCli("gitlab", args, { cwd, on })) || "{}");
+    return normalizeGitlabMr(raw);
+  }, force);
+}
+
+export async function readItemDiff(provider, number, { cwd, on, repo = "" } = {}) {
+  if (provider === "github") {
+    const args = ["pr", "diff", String(number), "--color=never"];
+    if (repo) args.push("--repo", repo);
+    return runCli("github", args, { cwd, on, timeout: 30000 });
+  }
+  const args = ["mr", "diff", String(number), "--color=never"];
+  if (repo) args.push("-R", repo);
+  return runCli("gitlab", args, { cwd, on, timeout: 30000 });
+}
+
+export async function checkoutItem(provider, number, { cwd, on, repo = "" } = {}) {
+  if (provider === "github") {
+    const args = ["pr", "checkout", String(number)];
+    if (repo) args.push("--repo", repo);
+    return runCli("github", args, { cwd, on, timeout: 45000 });
+  }
+  const args = ["mr", "checkout", String(number)];
+  if (repo) args.push("-R", repo);
+  return runCli("gitlab", args, { cwd, on, timeout: 45000 });
+}
+
+export async function commentItem(provider, number, body, { cwd, on, repo = "" } = {}) {
+  const text = String(body ?? "").trim();
+  if (!text) throw new Error("评论内容不能为空");
+  if (provider === "github") {
+    const args = ["pr", "comment", String(number), "--body", text];
+    if (repo) args.push("--repo", repo);
+    const out = await runCli("github", args, { cwd, on });
+    clearForgeCache(`view:github:`);
+    return out;
+  }
+  const args = ["mr", "note", String(number), "-m", text];
+  if (repo) args.push("-R", repo);
+  const out = await runCli("gitlab", args, { cwd, on });
+  clearForgeCache(`view:gitlab:`);
+  return out;
+}
+
+export async function reviewItem(provider, number, { action = "approve", body = "" } = {}, { cwd, on, repo = "" } = {}) {
+  if (provider === "github") {
+    const args = ["pr", "review", String(number)];
+    if (action === "approve") args.push("--approve");
+    else if (action === "request-changes") args.push("--request-changes");
+    else args.push("--comment");
+    if (body.trim()) args.push("--body", body.trim());
+    if (repo) args.push("--repo", repo);
+    const out = await runCli("github", args, { cwd, on });
+    clearForgeCache("list:github:"); clearForgeCache("view:github:");
+    return out;
+  }
+  const sub = action === "revoke" ? "revoke" : "approve";
+  const args = ["mr", sub, String(number)];
+  if (repo) args.push("-R", repo);
+  const out = await runCli("gitlab", args, { cwd, on });
+  if (body.trim()) await commentItem("gitlab", number, body.trim(), { cwd, on, repo });
+  clearForgeCache("list:gitlab:"); clearForgeCache("view:gitlab:");
+  return out;
+}
+
+export async function mergeItem(provider, number, { method = "merge", deleteBranch = false } = {}, { cwd, on, repo = "" } = {}) {
+  if (provider === "github") {
+    const args = ["pr", "merge", String(number), method === "squash" ? "--squash" : method === "rebase" ? "--rebase" : "--merge"];
+    if (deleteBranch) args.push("--delete-branch");
+    if (repo) args.push("--repo", repo);
+    const out = await runCli("github", args, { cwd, on, timeout: 45000 });
+    clearForgeCache("list:github:"); clearForgeCache("view:github:");
+    return out;
+  }
+  const args = ["mr", "merge", String(number), "--yes"];
+  if (method === "squash") args.push("--squash");
+  else if (method === "rebase") args.push("--rebase");
+  if (deleteBranch) args.push("--remove-source-branch");
+  if (repo) args.push("-R", repo);
+  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000 });
+  clearForgeCache("list:gitlab:"); clearForgeCache("view:gitlab:");
+  return out;
+}
+
+export async function updateBranch(provider, number, { cwd, on, repo = "" } = {}) {
+  if (provider === "github") {
+    const args = ["pr", "update-branch", String(number)];
+    if (repo) args.push("--repo", repo);
+    return runCli("github", args, { cwd, on, timeout: 45000 });
+  }
+  const args = ["mr", "rebase", String(number)];
+  if (repo) args.push("-R", repo);
+  return runCli("gitlab", args, { cwd, on, timeout: 45000 });
+}
+
+export async function setDraftState(provider, number, makeDraft, { cwd, on, repo = "" } = {}) {
+  if (provider === "github") {
+    const args = ["pr", "ready", String(number)];
+    if (makeDraft) args.push("--undo");
+    if (repo) args.push("--repo", repo);
+    const out = await runCli("github", args, { cwd, on });
+    clearForgeCache("list:github:"); clearForgeCache("view:github:");
+    return out;
+  }
+  const args = ["mr", "update", String(number), makeDraft ? "--draft" : "--ready"];
+  if (repo) args.push("-R", repo);
+  const out = await runCli("gitlab", args, { cwd, on });
+  clearForgeCache("list:gitlab:"); clearForgeCache("view:gitlab:");
+  return out;
+}
+
+export async function setCloseState(provider, number, close, { cwd, on, repo = "" } = {}) {
+  const args = [provider === "gitlab" ? "mr" : "pr", close ? "close" : "reopen", String(number)];
+  if (repo) args.push(provider === "gitlab" ? "-R" : "--repo", repo);
+  const out = await runCli(provider, args, { cwd, on });
+  clearForgeCache(`list:${provider}:`); clearForgeCache(`view:${provider}:`);
+  return out;
+}
+
+export async function createItem(provider, { title, body = "", base = "", draft = false } = {}, { cwd, on, repo = "" } = {}) {
+  if (!String(title ?? "").trim()) throw new Error("标题不能为空");
+  if (provider === "github") {
+    const args = ["pr", "create", "--title", title.trim(), "--body", body.trim()];
+    if (base.trim()) args.push("--base", base.trim());
+    if (draft) args.push("--draft");
+    if (repo) args.push("--repo", repo);
+    const out = await runCli("github", args, { cwd, on, timeout: 45000 });
+    clearForgeCache("list:github:");
+    return out.trim();
+  }
+  const args = ["mr", "create", "--title", title.trim(), "--description", body.trim(), "--yes"];
+  if (base.trim()) args.push("--target-branch", base.trim());
+  if (draft) args.push("--draft");
+  if (repo) args.push("-R", repo);
+  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000 });
+  clearForgeCache("list:gitlab:");
+  return out.trim();
+}
+
+export async function sendItemToActiveAgent(item, { intent = "review", failedLog = "", repoPath = "" } = {}) {
+  const sp = (spaces() ?? []).find((s) => s.active);
+  const tabIds = new Set((sp?.tabs ?? []).map((t) => t.id));
+  const allPanes = panes() ?? [];
+  const target = allPanes.find((p) => p.terminal && tabIds.has(p.tab) && p.program?.agent)
+    ?? allPanes.find((p) => p.terminal && tabIds.has(p.tab))
+    ?? allPanes.find((p) => p.terminal && p.program?.agent)
+    ?? allPanes.find((p) => p.terminal);
+  if (!target?.terminal) throw new Error("当前工作区未找到可用的 Agent 终端，请先打开一个 Agent 标签页");
+  const prompt = buildForgeAgentPrompt(item, { intent, failedLog, repoPath });
+  const r = await hc(["send", String(target.terminal), prompt]);
+  if (r.code !== 0) throw new Error((r.stderr || r.stdout || "hc send 失败").trim());
+  return target;
+}

@@ -1,0 +1,399 @@
+// Reusable Orca-style GitHub PR & GitLab MR management workspace for git-panel.
+import { div } from "gpui-kit";
+import {
+  v_flex, h_flex, Input, InputState, Textarea, TextareaState,
+  Scrollbar, v_virtual_list, VirtualListScrollHandle,
+} from "gpui-base";
+import { notify } from "herdr";
+import { filterForgeItems, formatShortAge } from "./forge-core.js";
+import * as forge from "./forge-cli.js";
+
+const ROW_H = 68;
+const LIST_W = 340;
+const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
+
+export class ForgeController {
+  constructor(provider) {
+    this.provider = provider; // "github" | "gitlab"
+    this.scroll = VirtualListScrollHandle.new();
+    this.state = "open"; // open | merged | closed | all
+    this.role = "all"; // all | authored | review | assigned | draft
+    this.query = "";
+    this.repoOverride = "";
+    this.me = "";
+    this.items = [];
+    this.loading = false;
+    this.error = null;
+    this.selectedNum = null;
+    this.detail = null;
+    this.detailLoading = false;
+    this.subTab = "overview"; // overview | files | ci | commits
+    this.creating = false;
+    this.mergeConfirm = false;
+    this.mergeMethod = "merge";
+    this.mergeDeleteBranch = false;
+    this.busy = null;
+    this.diffPreview = "";
+    this.loadedKey = "";
+
+    this.searchInput = InputState.new({ placeholder: provider === "gitlab" ? "搜索 !MR 标题/作者/分支…" : "搜索 #PR 标题/作者/分支…" });
+    this.repoInput = InputState.new({ placeholder: provider === "gitlab" ? "自定义仓库（如 group/project 或 host/group/project）" : "自定义仓库（如 owner/repo）" });
+    this.commentInput = TextareaState.new({ placeholder: "输入评论或评审意见…", rows: 3 });
+    this.createTitle = InputState.new({ placeholder: provider === "gitlab" ? "MR 标题…" : "PR 标题…" });
+    this.createBase = InputState.new({ placeholder: "目标分支（留空使用默认分支）" });
+    this.createBody = TextareaState.new({ placeholder: "描述本次改动背景、方案与验证结果…", rows: 5 });
+    this.createDraft = false;
+
+    this.searchInput.on("change", (_e, cx) => { this.query = this.searchInput.value(); this.scroll.scroll_to_item(0); cx.notify(); });
+    this.repoInput.on("submit", (_e, cx) => { this.repoOverride = this.repoInput.value().trim(); this.load(this.lastCtx, cx, { force: true }); });
+  }
+
+  effectiveRepo(ctx) {
+    if (this.repoOverride) return this.repoOverride;
+    const rem = this.provider === "gitlab" ? ctx?.remotes?.gitlab : ctx?.remotes?.github;
+    return rem?.spec || "";
+  }
+
+  ensureLoaded(ctx, cx) {
+    this.lastCtx = ctx;
+    const repo = this.effectiveRepo(ctx);
+    const key = `${ctx?.root ?? ""}\0${ctx?.on ?? ""}\0${repo}\0${this.state}`;
+    if (this.loadedKey === key) return;
+    this.loadedKey = key;
+    this.load(ctx, cx, { force: false });
+  }
+
+  load(ctx, cx, { force = false } = {}) {
+    if (!ctx?.root) return;
+    this.lastCtx = ctx;
+    const repo = this.effectiveRepo(ctx);
+    const label = this.provider === "gitlab" ? "GitLab MR" : "GitHub PR";
+    this.loading = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const [me, items] = await Promise.all([
+          forge.readMe(this.provider, { cwd: ctx.root, on: ctx.on }),
+          forge.listItems(this.provider, { cwd: ctx.root, on: ctx.on, repo, state: this.state, force }),
+        ]);
+        this.me = me;
+        this.items = items;
+        this.error = null;
+        if (this.selectedNum && !items.some((x) => x.number === this.selectedNum)) {
+          this.selectedNum = items[0]?.number ?? null;
+          this.detail = null;
+        }
+        if (!this.selectedNum && items.length > 0) this.selectedNum = items[0].number;
+        if (this.selectedNum) this.loadDetail(ctx, this.selectedNum, cx, { force });
+      } catch (e) {
+        this.error = { kind: e?.kind || "error", message: String(e?.message ?? e) };
+        if (force) notify({ title: `加载 ${label} 失败`, body: this.error.message, level: "warning" });
+      } finally {
+        this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  loadDetail(ctx, num, cx, { force = false } = {}) {
+    if (!ctx?.root || !num) return;
+    this.selectedNum = num;
+    this.creating = false;
+    this.mergeConfirm = false;
+    this.diffPreview = "";
+    this.detailLoading = true;
+    cx.notify();
+    const repo = this.effectiveRepo(ctx);
+    cx.spawn(async (cx) => {
+      try {
+        const d = await forge.viewItem(this.provider, num, { cwd: ctx.root, on: ctx.on, repo, force });
+        if (this.selectedNum === num) this.detail = d;
+      } catch (e) {
+        if (this.selectedNum === num) notify({ title: "加载详情失败", body: String(e?.message ?? e), level: "error" });
+      } finally {
+        if (this.selectedNum === num) this.detailLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  runAction(ctx, label, fn, cx, { reloadList = false, reloadDetail = false, refreshGit = false } = {}) {
+    if (this.busy) return;
+    this.busy = label;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await fn();
+        notify({ title: `${label} 成功`, level: "info", timeout: 2200 });
+        if (reloadList) this.load(ctx, cx, { force: true });
+        else if (reloadDetail && this.selectedNum) this.loadDetail(ctx, this.selectedNum, cx, { force: true });
+        if (refreshGit) ctx.onGitChanged?.(cx);
+      } catch (e) {
+        notify({ title: `${label} 失败`, body: String(e?.message ?? e), level: "error" });
+      } finally {
+        this.busy = null;
+        cx.notify();
+      }
+    });
+  }
+
+  render(t, ctx, isWide, cx) {
+    this.ensureLoaded(ctx, cx);
+    const repo = this.effectiveRepo(ctx);
+    const isGl = this.provider === "gitlab";
+    const kindName = isGl ? "MR" : "PR";
+    const filtered = filterForgeItems(this.items, { role: this.role, query: this.query, me: this.me });
+    const selItem = (this.detail && this.detail.number === this.selectedNum ? this.detail : null)
+      ?? this.items.find((x) => x.number === this.selectedNum) ?? null;
+
+    const pill = (id, label, on, fn, count = null) => h_flex().id(id).h(21).px(7).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10.5)
+      .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+      .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_click((_e, cx) => { fn(cx); cx.notify(); })
+      .child(label)
+      .when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
+
+    const actBtn = (id, label, fn, { accent = false, danger = false, off = false } = {}) =>
+      h_flex().id(id).h(23).px(8).flex_none().items_center().rounded(5).text_size(11)
+        .when(accent, (e) => e.bg(t.solid).text_color(t.solid_foreground).font_medium())
+        .when(!accent && danger, (e) => e.bg(t.raised).text_color(t.ansi1))
+        .when(!accent && !danger, (e) => e.bg(t.raised).text_color(t.foreground))
+        .when(off || Boolean(this.busy), (e) => e.opacity(0.5))
+        .when(!off && !this.busy, (e) => e.cursor_pointer().hover((s) => s.bg(accent ? t.accent : t.hover)))
+        .on_click((_e, cx) => { if (!off && !this.busy) fn(cx); })
+        .child(label);
+
+    const ciDot = (st) => !st ? null : div().flex_none().w(7).h(7).rounded(4).bg(st === "pass" ? t.ansi2 : st === "fail" ? t.ansi1 : t.blocked);
+
+    // Left list pane
+    const listPane = v_flex()
+      .when(isWide, (e) => e.flex_none().w(LIST_W).h_full().border_r(1).border_color(t.border))
+      .when(!isWide, (e) => e.flex_1().h_full())
+      .min_w(0).min_h(0).overflow_hidden()
+      // Toolbar: repo + refresh + create
+      .child(h_flex().flex_none().h(32).px(8).gap(4).items_center().border_b(1).border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).h(22).px(6).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
+          .child(Input.new(this.searchInput).flex_1().min_w(0).text_size(11).text_color(t.foreground)))
+        .child(actBtn(`fg-${this.provider}-new`, `+ ${kindName}`, () => {
+          this.creating = true;
+          this.createTitle.set_value(ctx.branch ? `${ctx.branch}` : "");
+          this.createBody.set_value("");
+        }, { accent: true }))
+        .child(actBtn(`fg-${this.provider}-ref`, this.loading ? "…" : "↻", (cx) => this.load(ctx, cx, { force: true }))))
+      // State filter strip
+      .child(h_flex().flex_none().px(8).py(4).gap(2).border_b(1).border_color(t.border)
+        .child(pill(`fg-${this.provider}-st-open`, "Open", this.state === "open", (cx) => { this.state = "open"; this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
+        .child(pill(`fg-${this.provider}-st-merged`, "Merged", this.state === "merged", (cx) => { this.state = "merged"; this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
+        .child(pill(`fg-${this.provider}-st-closed`, "Closed", this.state === "closed", (cx) => { this.state = "closed"; this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
+        .child(pill(`fg-${this.provider}-st-all`, "All", this.state === "all", (cx) => { this.state = "all"; this.loadedKey = ""; this.load(ctx, cx, { force: false }); })))
+      // Role filter strip (fixed height so Taffy never starves v_virtual_list below)
+      .child(h_flex().flex_none().h(28).px(8).gap(2).items_center().overflow_hidden().border_b(1).border_color(t.border)
+        .child(pill(`fg-${this.provider}-rl-all`, "全部", this.role === "all", () => { this.role = "all"; }, filtered.length))
+        .child(pill(`fg-${this.provider}-rl-me`, "我创建", this.role === "authored", () => { this.role = "authored"; }))
+        .child(pill(`fg-${this.provider}-rl-rev`, "待评审", this.role === "review", () => { this.role = "review"; }))
+        .child(pill(`fg-${this.provider}-rl-asg`, "指派给我", this.role === "assigned", () => { this.role = "assigned"; }))
+        .child(pill(`fg-${this.provider}-rl-dft`, "Draft", this.role === "draft", () => { this.role = "draft"; })))
+      // Repo override bar (shown when no matching remote or user wants custom repo)
+      .when(!repo || Boolean(this.error), (e) => e.child(h_flex().flex_none().px(8).py(5).gap(4).items_center().border_b(1).border_color(t.border).bg(tint(t.raised, "66"))
+        .child(h_flex().flex_1().min_w(0).h(22).px(6).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
+          .child(Input.new(this.repoInput).flex_1().min_w(0).text_size(11).text_color(t.foreground)))
+        .child(actBtn(`fg-${this.provider}-go`, "加载", (cx) => { this.repoOverride = this.repoInput.value().trim(); this.load(ctx, cx, { force: true }); }))))
+      // List body
+      .child(this.error
+        ? v_flex().flex_1().p(12).gap(8)
+          .child(div().text_size(12).font_semibold().text_color(t.ansi1).child(`${isGl ? "GitLab" : "GitHub"} 连接/读取异常`))
+          .child(div().text_size(11.5).text_color(t.muted).child(this.error.message))
+          .child(h_flex().gap(6).child(actBtn(`fg-${this.provider}-retry`, "↻ 重试", (cx) => this.load(ctx, cx, { force: true }), { accent: true })))
+        : filtered.length === 0
+          ? div().flex_1().p(14).text_size(12).text_color(t.dim).child(this.loading ? `正在加载 ${kindName} 列表…` : `当前筛选下没有 ${kindName}`)
+          : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+            .child(div().absolute().inset_0()
+              .child(v_virtual_list(`fg-vlist-${this.provider}`, filtered.length, ROW_H, (i) => filtered[i].key, (range) => {
+                const out = [];
+                for (let i = range.start; i < Math.min(filtered.length, range.end); i++) {
+                  const it = filtered[i], sel = it.number === this.selectedNum && !this.creating;
+                  out.push(v_flex().w_full().min_w(0).h(ROW_H).flex_none().px(10).py(7).gap(3).border_b(1).border_color(t.border).cursor_pointer()
+                    .when(sel, (e) => e.bg(t.selected))
+                    .when(!sel, (e) => e.hover((s) => s.bg(t.hover)))
+                    .child(h_flex().w_full().min_w(0).gap(5).items_center()
+                      .when(Boolean(it.ciState), (e) => e.child(ciDot(it.ciState)))
+                      .child(div().flex_none().text_size(11).font_semibold().text_color(t.accent).child(it.refLabel))
+                      .when(it.draft, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.dim).child("Draft")))
+                      .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(it.title))
+                      .child(div().flex_none().text_size(10).text_color(t.dim).child(formatShortAge(it.updatedAt))))
+                    .child(h_flex().w_full().min_w(0).gap(6).items_center()
+                      .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(`${it.author} · ${it.sourceBranch} → ${it.targetBranch}`))
+                      .when(it.hasConflicts, (e) => e.child(div().flex_none().text_size(9.5).text_color(t.ansi1).child("冲突")))
+                      .when(it.reviewState === "approved", (e) => e.child(div().flex_none().text_size(9.5).text_color(t.ansi2).child("✓ 已批准")))
+                      .when(it.reviewState === "changes_requested", (e) => e.child(div().flex_none().text_size(9.5).text_color(t.ansi1).child("需修改")))
+                      .when(it.commentsCount > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`💬${it.commentsCount}`)))));
+                }
+                return out;
+              }).track_scroll(this.scroll).size_full().on_item_click((key, cx) => {
+                const it = filtered.find((x) => x.key === key);
+                if (it) this.loadDetail(ctx, it.number, cx);
+              })))
+            .child(Scrollbar.vertical(`fg-vlist-${this.provider}`).viewport_from_layout().absolute().inset_0()));
+
+    // Right pane: Create form OR Selected PR/MR detail
+    let rightPane;
+    if (this.creating) {
+      rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
+        .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(10)
+          .child(h_flex().flex_none().gap(8).items_center()
+            .child(div().font_semibold().text_size(13.5).child(`新建 ${isGl ? "GitLab MR" : "GitHub PR"}`))
+            .child(div().text_size(11).text_color(t.dim).child(ctx.branch ? `源分支: ${ctx.branch}` : ""))
+            .child(div().flex_1())
+            .child(actBtn(`fg-cr-cancel-${this.provider}`, "取消", () => { this.creating = false; }))
+            .child(actBtn(`fg-cr-submit-${this.provider}`, this.busy || `提交 ${kindName}`, (cx) => {
+              this.runAction(ctx, `创建 ${kindName}`, async () => {
+                await forge.createItem(this.provider, {
+                  title: this.createTitle.value(),
+                  body: this.createBody.value(),
+                  base: this.createBase.value(),
+                  draft: this.createDraft,
+                }, { cwd: ctx.root, on: ctx.on, repo });
+                this.creating = false;
+              }, cx, { reloadList: true });
+            }, { accent: true })))
+          .child(v_flex().flex_none().gap(4)
+            .child(div().text_size(11).text_color(t.muted).child("标题"))
+            .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+              .child(Input.new(this.createTitle).flex_1().min_w(0).text_size(12).text_color(t.foreground))))
+          .child(h_flex().flex_none().gap(8).items_center()
+            .child(h_flex().flex_1().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+              .child(Input.new(this.createBase).flex_1().min_w(0).text_size(12).text_color(t.foreground)))
+            .child(pill(`fg-cr-draft-${this.provider}`, this.createDraft ? "Draft: 开" : "Draft: 关", this.createDraft, () => { this.createDraft = !this.createDraft; })))
+          .child(v_flex().flex_none().gap(4)
+            .child(div().text_size(11).text_color(t.muted).child("描述 (Markdown)"))
+            .child(Textarea.new(this.createBody).w_full().h(160).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground))))
+        .child(Scrollbar.vertical(`fg-create-${this.provider}`).absolute().inset_0());
+    } else if (!selItem) {
+      rightPane = v_flex().flex_1().h_full().min_w(0).min_h(0).p(16).gap(6)
+        .child(div().text_size(13).font_semibold().child(`${isGl ? "GitLab MR" : "GitHub PR"} 工作台`))
+        .child(div().text_size(12).text_color(t.muted).child(repo ? `当前仓库: ${repo}。从左侧选择一条 ${kindName} 查看详情、审批、合并或交给 Agent 处理。` : `未检测到当前目录的 ${isGl ? "GitLab" : "GitHub"} remote，可在左侧输入自定义仓库路径或点击「+ ${kindName}」。`));
+    } else {
+      const it = selItem;
+      const bodyScroll = div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+        .child(v_flex().id(`fg-det-${this.provider}-${this.subTab}`).absolute().inset_0().overflow_y_scroll().p(12).gap(10)
+          .when(this.subTab === "overview", (e) => e
+            .child(v_flex().flex_none().p(10).gap(4).rounded(7).bg(tint(t.raised, "66")).border_1().border_color(t.border)
+              .child(div().text_size(11).font_semibold().text_color(t.muted).child("描述"))
+              .child(div().text_size(12).text_color(t.foreground).child(it.body || "(无描述)")))
+            .child(v_flex().flex_none().gap(6)
+              .child(div().text_size(11).font_semibold().text_color(t.muted).child(`讨论与评审 (${it.discussions?.length ?? 0})`))
+              .children((it.discussions ?? []).map((cm, idx) =>
+                v_flex().id(`fg-cm-${idx}`).flex_none().p(8).gap(3).rounded(6).bg(t.raised).border_1().border_color(t.border)
+                  .child(h_flex().gap(6).items_center()
+                    .child(div().text_size(11).font_semibold().text_color(t.foreground).child(`@${cm.author}`))
+                    .when(Boolean(cm.reviewState), (x) => x.child(div().px(4).rounded(3).bg(tint(t.accent, "22")).text_size(9.5).text_color(t.accent).child(cm.reviewState)))
+                    .child(div().text_size(10).text_color(t.dim).child(formatShortAge(cm.createdAt))))
+                  .child(div().text_size(11.5).text_color(t.foreground).child(cm.body.slice(0, 1200))))))
+            .child(v_flex().flex_none().gap(6)
+              .child(Textarea.new(this.commentInput).w_full().h(64).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground))
+              .child(h_flex().gap(6)
+                .child(actBtn(`fg-send-cm-${it.key}`, "发表评论", (cx) => {
+                  const text = this.commentInput.value();
+                  this.runAction(ctx, "发表评论", async () => {
+                    await forge.commentItem(this.provider, it.number, text, { cwd: ctx.root, on: ctx.on, repo });
+                    this.commentInput.set_value("");
+                  }, cx, { reloadDetail: true });
+                }, { accent: true }))
+                .child(actBtn(`fg-rev-ap-${it.key}`, "✓ Approve", (cx) => {
+                  const text = this.commentInput.value();
+                  this.runAction(ctx, "Approve", async () => {
+                    await forge.reviewItem(this.provider, it.number, { action: "approve", body: text }, { cwd: ctx.root, on: ctx.on, repo });
+                    this.commentInput.set_value("");
+                  }, cx, { reloadList: true, reloadDetail: true });
+                }))
+                .when(!isGl, (x) => x.child(actBtn(`fg-rev-rc-${it.key}`, "Request Changes", (cx) => {
+                  const text = this.commentInput.value() || "Please address the feedback.";
+                  this.runAction(ctx, "Request Changes", async () => {
+                    await forge.reviewItem(this.provider, it.number, { action: "request-changes", body: text }, { cwd: ctx.root, on: ctx.on, repo });
+                    this.commentInput.set_value("");
+                  }, cx, { reloadList: true, reloadDetail: true });
+                }, { danger: true }))))))
+          .when(this.subTab === "files", (e) => e
+            .child(h_flex().flex_none().gap(8).items_center()
+              .child(div().text_size(11.5).text_color(t.muted).child(`变更文件 (${it.files?.length ?? it.changedFiles ?? 0})`))
+              .child(actBtn(`fg-load-diff-${it.key}`, "加载完整 Patch Diff", (cx) => {
+                this.runAction(ctx, "读取 Diff", async () => {
+                  this.diffPreview = (await forge.readItemDiff(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo })).slice(0, 16000);
+                }, cx);
+              })))
+            .children((it.files ?? []).map((f, idx) =>
+              h_flex().id(`fg-fl-${idx}`).flex_none().h(24).px(8).gap(8).items_center().rounded(5).bg(tint(t.raised, "44"))
+                .child(div().flex_none().w(14).text_size(11).font_semibold().text_color(f.mark === "A" ? t.ansi2 : f.mark === "D" ? t.ansi1 : t.blocked).child(f.mark))
+                .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(f.path))
+                .when(f.add > 0, (x) => x.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
+                .when(f.del > 0, (x) => x.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)))))
+            .when(Boolean(this.diffPreview), (x) => x.child(div().flex_none().p(8).rounded(6).bg(t.raised).text_size(11).text_color(t.foreground).child(this.diffPreview))))
+          .when(this.subTab === "ci", (e) => e
+            .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`CI / Pipeline 检查 (${it.checks?.length ?? 0})`))
+            .children((it.checks ?? []).length === 0
+              ? [div().flex_none().text_size(12).text_color(t.dim).child("暂无 CI 检查记录")]
+              : (it.checks ?? []).map((c, idx) =>
+                h_flex().id(`fg-ci-${idx}`).flex_none().h(28).px(8).gap(8).items_center().rounded(5).bg(t.raised)
+                  .child(ciDot(c.state) || div().w(7).h(7).rounded(4).bg(t.dim))
+                  .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(c.name))
+                  .child(div().flex_none().text_size(10.5).text_color(c.state === "fail" ? t.ansi1 : c.state === "pass" ? t.ansi2 : t.muted).child(c.state))
+                  .when(Boolean(c.url), (x) => x.child(actBtn(`fg-ci-open-${idx}`, "打开", (_cx) => cx.open_url(c.url)))))))
+          .when(this.subTab === "commits", (e) => e
+            .children((it.commits ?? []).length === 0
+              ? [div().flex_none().text_size(12).text_color(t.dim).child("暂无提交记录")]
+              : (it.commits ?? []).map((c, idx) =>
+                h_flex().id(`fg-cmt-${idx}`).flex_none().h(26).px(8).gap(8).items_center().rounded(5).bg(tint(t.raised, "44"))
+                  .child(div().flex_none().text_size(10.5).text_color(t.accent).child(String(c.sha).slice(0, 7)))
+                  .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(c.subject))
+                  .child(div().flex_none().text_size(10).text_color(t.dim).child(c.author))))))
+        .child(Scrollbar.vertical(`fg-det-${this.provider}-${this.subTab}`).absolute().inset_0());
+
+      rightPane = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
+        // Detail header
+        .child(v_flex().flex_none().px(12).py(8).gap(6).border_b(1).border_color(t.border)
+          .child(h_flex().gap(6).items_center()
+            .when(!isWide, (e) => e.child(actBtn(`fg-back-${it.key}`, "← 列表", () => { this.selectedNum = null; })))
+            .child(div().flex_none().font_semibold().text_size(13).text_color(t.accent).child(it.refLabel))
+            .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(13).child(it.title))
+            .when(this.detailLoading, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child("同步中…"))))
+          .child(div().text_size(11).text_color(t.muted).child(`${it.author} · ${it.sourceBranch} → ${it.targetBranch} · 状态: ${it.state}${it.draft ? " (Draft)" : ""}${it.hasConflicts ? " · 存在冲突" : ""}`))
+          // Action toolbar
+          .child(h_flex().gap(4).flex_wrap()
+            .child(actBtn(`fg-co-${it.key}`, "Checkout", (cx) => this.runAction(ctx, "Checkout", () => forge.checkoutItem(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo }), cx, { refreshGit: true })))
+            .when(it.state === "open", (e) => e
+              .child(actBtn(`fg-mg-${it.key}`, "Merge…", () => { this.mergeConfirm = !this.mergeConfirm; }, { accent: true }))
+              .child(actBtn(`fg-rb-${it.key}`, isGl ? "Rebase" : "更新分支", (cx) => this.runAction(ctx, "更新分支", () => forge.updateBranch(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo }), cx, { reloadDetail: true })))
+              .child(actBtn(`fg-dr-${it.key}`, it.draft ? "标为 Ready" : "转为 Draft", (cx) => this.runAction(ctx, "切换 Draft", () => forge.setDraftState(this.provider, it.number, !it.draft, { cwd: ctx.root, on: ctx.on, repo }), cx, { reloadList: true, reloadDetail: true })))
+              .child(actBtn(`fg-cl-${it.key}`, "关闭", (cx) => this.runAction(ctx, `关闭 ${kindName}`, () => forge.setCloseState(this.provider, it.number, true, { cwd: ctx.root, on: ctx.on, repo }), cx, { reloadList: true }), { danger: true })))
+            .when(it.state === "closed", (e) => e
+              .child(actBtn(`fg-ro-${it.key}`, "重新打开", (cx) => this.runAction(ctx, `重开 ${kindName}`, () => forge.setCloseState(this.provider, it.number, false, { cwd: ctx.root, on: ctx.on, repo }), cx, { reloadList: true }))))
+            .when(Boolean(it.url), (e) => e.child(actBtn(`fg-web-${it.key}`, "浏览器打开", () => cx.open_url(it.url))))
+            .child(actBtn(`fg-ag-rev-${it.key}`, "🤖 交 Agent Review", (cx) => this.runAction(ctx, "发送给 Agent", () => forge.sendItemToActiveAgent(it, { intent: "review", repoPath: repo }), cx)))
+            .when(it.ciState === "fail", (e) => e.child(actBtn(`fg-ag-ci-${it.key}`, "🤖 交 Agent 修 CI", (cx) => this.runAction(ctx, "发送 CI 修复给 Agent", () => forge.sendItemToActiveAgent(it, { intent: "fix-ci", repoPath: repo }), cx), { danger: true }))))
+          // Inline merge confirmation bar
+          .when(this.mergeConfirm, (e) => e.child(h_flex().p(8).gap(6).items_center().flex_wrap().rounded(6).bg(tint(t.accent, "18")).border_1().border_color(tint(t.accent, "55"))
+            .child(div().text_size(11).font_semibold().child("确认合并策略:"))
+            .child(pill(`fg-mm-m`, "Merge", this.mergeMethod === "merge", () => { this.mergeMethod = "merge"; }))
+            .child(pill(`fg-mm-s`, "Squash", this.mergeMethod === "squash", () => { this.mergeMethod = "squash"; }))
+            .child(pill(`fg-mm-r`, "Rebase", this.mergeMethod === "rebase", () => { this.mergeMethod = "rebase"; }))
+            .child(pill(`fg-mm-d`, this.mergeDeleteBranch ? "删源分支: 是" : "删源分支: 否", this.mergeDeleteBranch, () => { this.mergeDeleteBranch = !this.mergeDeleteBranch; }))
+            .child(actBtn(`fg-mm-ok`, "确认合并", (cx) => this.runAction(ctx, "合并", async () => {
+              await forge.mergeItem(this.provider, it.number, { method: this.mergeMethod, deleteBranch: this.mergeDeleteBranch }, { cwd: ctx.root, on: ctx.on, repo });
+              this.mergeConfirm = false;
+            }, cx, { reloadList: true, refreshGit: true }), { accent: true }))
+            .child(actBtn(`fg-mm-no`, "取消", () => { this.mergeConfirm = false; })))))
+        // Sub-tabs bar
+        .child(h_flex().flex_none().px(10).py(5).gap(4).border_b(1).border_color(t.border)
+          .child(pill(`fg-sub-ov`, "概览与讨论", this.subTab === "overview", () => { this.subTab = "overview"; }, it.discussions?.length ?? 0))
+          .child(pill(`fg-sub-fl`, "变更文件", this.subTab === "files", () => { this.subTab = "files"; }, it.files?.length || it.changedFiles || 0))
+          .child(pill(`fg-sub-ci`, "CI / Pipelines", this.subTab === "ci", () => { this.subTab = "ci"; }, it.checks?.length ?? 0))
+          .child(pill(`fg-sub-cm`, "Commits", this.subTab === "commits", () => { this.subTab = "commits"; }, it.commits?.length ?? 0)))
+        .child(bodyScroll);
+    }
+
+    return isWide
+      ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch().overflow_hidden().child(listPane).child(rightPane)
+      : (this.creating || this.selectedNum ? rightPane : listPane);
+  }
+}

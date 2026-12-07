@@ -425,6 +425,13 @@
                           "content": {
                             "mod": "scheduler"
                           }
+                        },
+                        {
+                          "id": "browser",
+                          "type": "block",
+                          "content": {
+                            "mod": "browser-annotator"
+                          }
                         }
                       ]
                     }

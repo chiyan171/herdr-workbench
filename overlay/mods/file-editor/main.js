@@ -1600,8 +1600,15 @@ export default class FileEditor extends View {
       }
     }
     if (d?.kind === "html") {
-      if (!d.on && !spaces().find(s => s.active)?.machine) out.push(this.button(t, `fe-live-tab-${k}`, "Live Tab",
-        "Open this HTML file as a live interactive browser tab in Herdr", does("open-live-tab")));
+      if (!d.on && !spaces().find(s => s.active)?.machine) {
+        out.push(this.button(t, `fe-live-tab-${k}`, "Live Tab",
+          "Open this HTML file as a live interactive browser tab in Herdr", does("open-live-tab")));
+        out.push(this.button(t, `fe-annotate-${k}`, "🎯 标注修复",
+          "打开实时网页并挂载元素/截图标注工具条，一键提交给 Agent 修复", (cx) => {
+            this.command("open-live-tab", cx);
+            cx.spawn(async (cx) => { await cx.sleep(900); run("browser-annotator.attach-active"); });
+          }));
+      }
       out.push(this.button(t, `fe-browser-${k}`, "Open in Browser",
         "Open the saved HTML file and its project assets in your browser", does("open-browser")));
     }

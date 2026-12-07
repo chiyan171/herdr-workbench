@@ -27,6 +27,8 @@
     "ctrl-cmd-s": "tabs-names.toggle-sessions-tab",
     "cmd-shift-t": "tabs-names.toggle-scheduler",
     "ctrl-cmd-t": "tabs-names.toggle-scheduler-tab",
+    "cmd-shift-b": "tabs-names.toggle-browser",
+    "ctrl-cmd-b": "tabs-names.toggle-browser-tab",
     "ctrl-cmd-g": "tabs-names.toggle-git",
     "alt-q": "mod.open:quick-actions",
     "cmd-shift-p": "app.palette",

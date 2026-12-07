@@ -123,6 +123,7 @@ for script in \
   "$TARGET/mods/session-manager/session-index.mjs" \
   "$TARGET/mods/scheduler/scheduler-daemon.mjs" \
   "$TARGET/mods/scheduler/sched-cli.mjs" \
+  "$TARGET/mods/browser-annotator/annotator-daemon.mjs" \
   "$TARGET/mods/docview/docview-daemon.mjs" \
   "$TARGET/mods/file-explorer/doc-index.mjs" \
   "$TARGET/mods/file-editor/html-daemon.mjs"; do
@@ -148,7 +149,7 @@ rm -f "$TARGET/layout.error"
 
 if command -v herdr-app >/dev/null 2>&1; then
   echo "==> Running herdr-app check on core customized mods..."
-  for m in file-explorer docview docview-slots file-editor git-panel tabs-names go-to-file editor-links project-search session-park session-manager scheduler agent-usage; do
+  for m in file-explorer docview docview-slots file-editor git-panel tabs-names go-to-file editor-links project-search session-park session-manager scheduler browser-annotator agent-usage; do
     [ -d "$TARGET/mods/$m" ] && herdr-app check "$TARGET/mods/$m"
   done
   echo "==> Current herdr-app status:"

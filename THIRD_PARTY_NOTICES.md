@@ -26,6 +26,6 @@
 
 ## 4. Original Modules in This Repository (Apache-2.0)
 - `overlay/mods/docview` & `overlay/mods/docview-slots`: Warm-daemon Office/PDF/spreadsheet/image direct-render engine (`docview-daemon.mjs`, `ooxml.mjs`, `engine.js`, `core.js`, `sheetview.js`, `viewer.js`)
-- `overlay/mods/session-park`, `overlay/mods/session-manager` & `overlay/mods/scheduler`: Zero-pixel tab title sync, configurable `Cmd+Q` graceful agent parking (`park.mjs`), `Ctrl+Cmd+R` resume, Orca-style unified multi-CLI Session Manager (`session-index.mjs`), and Claude-style single-session Scheduler (`schedule-engine.js`, `scheduler-daemon.mjs`, `sched-cli.mjs`)
-- `tests/`: 14 property-based & contract test suites
+- `overlay/mods/session-park`, `overlay/mods/session-manager`, `overlay/mods/scheduler` & `overlay/mods/browser-annotator`: Zero-pixel tab title sync, configurable `Cmd+Q` graceful agent parking (`park.mjs`), `Ctrl+Cmd+R` resume, Orca-style unified multi-CLI Session Manager (`session-index.mjs`), Claude-style single-session Scheduler (`schedule-engine.js`, `scheduler-daemon.mjs`, `sched-cli.mjs`), and live Browser/HTML Element & Screenshot Annotator (`annotator-daemon.mjs`, `annotator-overlay.js`)
+- `tests/`: 17 property-based & contract test suites
 - `install.sh`, `scripts/sync-from-local.sh`, `scripts/check-privacy.mjs`

@@ -24,6 +24,7 @@ const WIDE_MIN = 760;
 const LEFT_W = 376;
 const CARD_H = 88;
 const RUN_ROW_H = 66;
+const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
 const dataRoot = () => `${appHome()}/data/scheduler`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
@@ -513,12 +514,6 @@ export default class SchedulerView extends View {
       ? { text: "运行中", color: t.accent }
       : (statusMap[job.lastStatus] || { text: "待执行", color: t.dim });
 
-    const btn = (id, label, tip, fn, color = t.muted) => h_flex().id(id).h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer()
-      .text_size(10).text_color(color).hover((x) => x.bg(t.selected).text_color(color === t.ansi1 ? t.ansi1 : t.foreground)).tooltip(tip)
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); })
-      .child(label);
-
     const sidShort = job.sessionId ? job.sessionId.slice(0, 8) : null;
     const sessLabel = job.sessionMode === "ephemeral"
       ? "无痕模式"
@@ -528,20 +523,16 @@ export default class SchedulerView extends View {
           ? `会话 ${sidShort} · ${job.turnsInSession || 0}轮`
           : "单一会话 · 待首轮";
 
-    return v_flex().id(`sc-job-${job.id}`).w(rowW > 0 ? rowW : "auto").max_w_full().min_w(0).h(CARD_H).flex_none()
-      .px(10).py(7).gap(4).rounded(7).cursor_pointer().border_b(1).border_color(t.border)
-      .when(sel, (e) => e.bg(t.selected + "88"))
+    return v_flex().w_full().min_w(0).h(CARD_H).flex_none()
+      .px(10).py(8).gap(5).rounded(7).cursor_pointer().border_b(1).border_color(t.border)
+      .when(sel, (e) => e.bg(tint(t.selected, "88")))
       .when(!sel, (e) => e.hover((x) => x.bg(t.hover)))
-      .on_click((_e, cx) => this.loadRuns(job.id, cx))
-      // Row 1: enable pill + name + agent + status + countdown
+      // Row 1: enable badge + agent + name + status + countdown
       .child(h_flex().w_full().min_w(0).gap(5).items_center()
-        .child(h_flex().id(`sc-en-${job.id}`).flex_none().h(17).px(5).items_center().rounded(4).cursor_pointer()
-          .bg(job.enabled ? t.ansi2 + "22" : t.raised).text_size(9.5).font_semibold().text_color(job.enabled ? t.ansi2 : t.dim)
-          .tooltip(job.enabled ? "点击暂停" : "点击启用")
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => { cx.stop_propagation(); this.toggleJob(job, cx); })
+        .child(h_flex().flex_none().h(17).px(5).items_center().rounded(4)
+          .bg(job.enabled ? tint(t.ansi2, "22") : t.raised).text_size(9.5).font_semibold().text_color(job.enabled ? t.ansi2 : t.dim)
           .child(job.enabled ? "开" : "停"))
-        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(badgeColor + "20").text_size(9.5).font_medium().text_color(badgeColor).child(info.badge))
+        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(9.5).font_medium().text_color(badgeColor).child(info.badge))
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(job.enabled ? t.foreground : t.dim).child(job.name))
         .child(div().flex_none().text_size(10).text_color(st.color).child(st.text))
         .child(div().flex_none().text_size(10).text_color(t.muted).child(job.enabled ? formatCountdown(job.nextRunAt) : "已暂停")))
@@ -550,17 +541,8 @@ export default class SchedulerView extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(describeSchedule(job.schedule)))
         .child(div().flex_none().px(5).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(baseName(job.cwd)))
         .child(div().flex_none().text_size(9.5).text_color(sidShort ? t.accent : t.dim).child(sessLabel)))
-      // Row 3: quick actions
-      .child(h_flex().w_full().min_w(0).gap(2).items_center()
-        .child(btn(`sc-run-${job.id}`, job.running ? "■ 停止" : "▶ 运行", job.running ? "停止当前执行" : "立即在绑定会话中执行一次", (cx) => this.runOrStopJob(job, cx), job.running ? t.ansi1 : t.ansi2))
-        .when(job.agent !== "shell" && job.sessionMode !== "ephemeral", (e) =>
-          e.child(btn(`sc-open-${job.id}`, "💬 打开会话", "在 Herdr 标签中直接打开该定时任务的持久会话", (cx) => this.openJobSession(job, cx), t.accent)))
-        .when(Boolean(job.sessionId), (e) =>
-          e.child(btn(`sc-rst-${job.id}`, "↻ 重置", "归档旧会话并在下次执行时开启新会话", (cx) => this.resetSession(job, cx))))
-        .child(btn(`sc-log-${job.id}`, "日志", "查看运行记录与输出", (cx) => this.loadRuns(job.id, cx)))
-        .child(btn(`sc-ed-${job.id}`, "编辑", "编辑定时规则与提示词", (cx) => this.openEditJob(job, cx)))
-        .child(div().flex_1())
-        .child(btn(`sc-del-${job.id}`, "删除", "删除此定时任务", (cx) => this.deleteJob(job, cx), t.ansi1)));
+      // Row 3: last summary
+      .child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(job.lastSummary || "点击查看详情、运行、重置会话或编辑"));
   }
 
   editorPane(t, isWide) {
@@ -570,7 +552,7 @@ export default class SchedulerView extends View {
     const previewRuns = validErr ? [] : computeNextRuns(sched, Date.now(), 5);
 
     const pill = (id, label, on, fn) => h_flex().id(id).h(22).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
-      .when(on, (e) => e.bg(t.accent + "26").text_color(t.accent).font_medium().border_1().border_color(t.accent + "66"))
+      .when(on, (e) => e.bg(tint(t.accent, "26")).text_color(t.accent).font_medium().border_1().border_color(tint(t.accent, "66")))
       .when(!on, (e) => e.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => { fn(); cx.notify(); })
       .child(label);
@@ -586,7 +568,8 @@ export default class SchedulerView extends View {
       this.draft.daysOfWeek = [...s].sort((a, b) => a - b);
     };
 
-    return v_flex().flex_1().min_w(0).min_h(0).overflow_y_scroll().p(12).gap(10)
+    return div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
+      .child(v_flex().id("sc-editor-scroll").absolute().inset_0().overflow_y_scroll().p(12).gap(10)
       // Top bar
       .child(h_flex().flex_none().gap(8).items_center()
         .when(!isWide, (e) => e.child(pill("sc-ed-back", "← 返回", false, () => { this.view = "list"; })))
@@ -617,7 +600,7 @@ export default class SchedulerView extends View {
           .children(SESSION_MODES.map((m) => pill(`sc-sm-${m.id}`, m.label, this.draft.sessionMode === m.id, () => { this.draft.sessionMode = m.id; })))
           .child(pill("sc-yolo", this.draft.yolo ? "自动放行权限: 开" : "自动放行权限: 关", this.draft.yolo, () => { this.draft.yolo = !this.draft.yolo; }))))
       // Schedule mode selector
-      .child(v_flex().flex_none().gap(6).p(10).rounded(8).bg(t.raised + "88").border_1().border_color(t.border)
+      .child(v_flex().flex_none().gap(6).p(10).rounded(8).bg(tint(t.raised, "88")).border_1().border_color(t.border)
         .child(label("调度时间设定（支持非连续时段、多时刻、自定义星期/日期、Cron）"))
         .child(h_flex().gap(4).flex_wrap()
           .child(pill("sc-m-win", "多时段+步长", mode === "windows", () => { this.draft.mode = "windows"; }))
@@ -661,31 +644,38 @@ export default class SchedulerView extends View {
       // Advanced: precheck + maxTurns
       .child(h_flex().flex_none().gap(8)
         .child(v_flex().flex_1().min_w(0).gap(3).child(label("前置条件 Shell（可选，非0则跳过本次）")).child(inputBox(this.edPrecheck)))
-        .child(v_flex().w(130).gap(3).child(label("满 N 轮自动归档")).child(inputBox(this.edMaxTurns))));
+        .child(v_flex().w(130).gap(3).child(label("满 N 轮自动归档")).child(inputBox(this.edMaxTurns)))))
+      .child(Scrollbar.vertical("sc-editor-scroll").absolute().inset_0());
   }
 
   runsPane(t, isWide) {
     const job = this.jobs.find((j) => j.id === this.selectedId) || this.jobs[0];
     if (!job) {
-      return v_flex().flex_1().p(16).gap(8)
+      return v_flex().flex_1().h_full().min_w(0).min_h(0).p(16).gap(8)
         .child(div().text_size(13).font_semibold().child("暂无定时任务"))
         .child(div().text_size(12).text_color(t.muted).child("点击右上角「+ 新建」创建第一个定时任务。所有运行默认复用单一持久会话，不污染会话列表。"));
     }
     const statusColor = (s) => s === "ok" ? t.ansi2 : s === "error" ? t.ansi1 : t.muted;
 
-    return v_flex().flex_1().min_w(0).min_h(0)
+    return v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
       .child(h_flex().flex_none().h(36).px(12).gap(6).items_center().border_b(1).border_color(t.border)
         .when(!isWide, (e) => e.child(h_flex().id("sc-rn-back").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
           .on_click((_e, cx) => { this.view = "list"; cx.notify(); }).child("← 返回")))
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12.5).child(`${job.name} · 运行记录`))
-        .when(job.agent !== "shell" && Boolean(job.sessionId), (e) => e.child(h_flex().id("sc-rn-open").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.accent + "22").text_size(11).text_color(t.accent)
-          .on_click((_e, cx) => this.openJobSession(job, cx)).child("💬 打开持久会话")))
+        .child(h_flex().id("sc-rn-tog").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(job.enabled ? tint(t.ansi2, "22") : t.raised).text_size(11).text_color(job.enabled ? t.ansi2 : t.muted)
+          .on_click((_e, cx) => this.toggleJob(job, cx)).child(job.enabled ? "已启用" : "已暂停"))
+        .when(job.agent !== "shell" && Boolean(job.sessionId), (e) => e.child(h_flex().id("sc-rn-open").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(tint(t.accent, "22")).text_size(11).text_color(t.accent)
+          .on_click((_e, cx) => this.openJobSession(job, cx)).child("💬 打开会话")))
+        .when(Boolean(job.sessionId), (e) => e.child(h_flex().id("sc-rn-rst").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
+          .on_click((_e, cx) => this.resetSession(job, cx)).child("↻ 重置")))
         .child(h_flex().id("sc-rn-edit").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
           .on_click((_e, cx) => this.openEditJob(job, cx)).child("✎ 编辑"))
-        .child(h_flex().id("sc-rn-run").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.ansi2 + "22").text_size(11).text_color(t.ansi2)
-          .on_click((_e, cx) => this.runOrStopJob(job, cx)).child(job.running ? "■ 停止" : "▶ 立即运行")))
+        .child(h_flex().id("sc-rn-run").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(tint(t.ansi2, "22")).text_size(11).text_color(t.ansi2)
+          .on_click((_e, cx) => this.runOrStopJob(job, cx)).child(job.running ? "■ 停止" : "▶ 立即运行"))
+        .child(h_flex().id("sc-rn-del").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.ansi1)
+          .on_click((_e, cx) => this.deleteJob(job, cx)).child("删除")))
       // Summary strip
-      .child(v_flex().flex_none().px(12).py(8).gap(3).border_b(1).border_color(t.border).bg(t.raised + "55")
+      .child(v_flex().flex_none().px(12).py(8).gap(3).border_b(1).border_color(t.border).bg(tint(t.raised, "55"))
         .child(div().text_size(11).text_color(t.muted).child(`调度: ${describeSchedule(job.schedule)}  |  目录: ${job.cwd || "~"}`))
         .child(div().text_size(11).text_color(t.dim).child(`绑定会话: ${job.sessionId || "尚未创建"}  |  当前会话轮数: ${job.turnsInSession || 0}  |  累计运行: ${job.runCount || 0} 次`))
         .when((job.nextRuns || []).length > 0, (e) => e.child(div().text_size(10.5).text_color(t.accent)
@@ -695,22 +685,23 @@ export default class SchedulerView extends View {
         ? div().flex_1().p(14).text_size(12).text_color(t.dim).child("正在加载运行记录…")
         : this.runs.length === 0
           ? div().flex_1().p(14).text_size(12).text_color(t.dim).child("还没有运行记录，点击「▶ 立即运行」测试一次。")
-          : div().flex_1().min_h(0).relative()
-            .child(v_virtual_list("sc-runs-vlist", this.runs.length, RUN_ROW_H, (i) => `${this.runs[i].ts}-${i}`, (range) => {
-              const out = [];
-              for (let i = range.start; i < Math.min(this.runs.length, range.end); i++) {
-                const r = this.runs[i];
-                out.push(v_flex().id(`sc-r-${i}`).w_full().min_w(0).h(RUN_ROW_H).flex_none().px(12).py(6).gap(3).border_b(1).border_color(t.border)
-                  .child(h_flex().gap(8).items_center()
-                    .child(div().flex_none().text_size(11).font_semibold().text_color(statusColor(r.status)).child(r.status === "ok" ? "● 成功" : r.status === "error" ? "● 失败" : `○ ${r.status}`))
-                    .child(div().flex_none().text_size(10.5).text_color(t.muted).child(formatRunTime(r.ts)))
-                    .child(div().flex_none().text_size(10).text_color(t.dim).child(`${((r.durationMs || 0) / 1000).toFixed(1)}s`))
-                    .when(r.manual, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.dim).child("手动")))
-                    .when(Boolean(r.sessionId), (e) => e.child(div().flex_none().text_size(10).text_color(t.accent).child(`#${r.sessionId.slice(0, 8)}`))))
-                  .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.foreground).child(r.summary || "(无输出)")));
-              }
-              return out;
-            }).track_scroll(this.runsScroll).size_full())
+          : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+            .child(div().absolute().inset_0()
+              .child(v_virtual_list("sc-runs-vlist", this.runs.length, RUN_ROW_H, (i) => `${this.runs[i].ts}-${i}`, (range) => {
+                const out = [];
+                for (let i = range.start; i < Math.min(this.runs.length, range.end); i++) {
+                  const r = this.runs[i];
+                  out.push(v_flex().w_full().min_w(0).h(RUN_ROW_H).flex_none().px(12).py(6).gap(3).border_b(1).border_color(t.border)
+                    .child(h_flex().gap(8).items_center()
+                      .child(div().flex_none().text_size(11).font_semibold().text_color(statusColor(r.status)).child(r.status === "ok" ? "● 成功" : r.status === "error" ? "● 失败" : `○ ${r.status}`))
+                      .child(div().flex_none().text_size(10.5).text_color(t.muted).child(formatRunTime(r.ts)))
+                      .child(div().flex_none().text_size(10).text_color(t.dim).child(`${((r.durationMs || 0) / 1000).toFixed(1)}s`))
+                      .when(r.manual, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.dim).child("手动")))
+                      .when(Boolean(r.sessionId), (e) => e.child(div().flex_none().text_size(10).text_color(t.accent).child(`#${r.sessionId.slice(0, 8)}`))))
+                    .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.foreground).child(r.summary || "(无输出)")));
+                }
+                return out;
+              }).track_scroll(this.runsScroll).size_full()))
             .child(Scrollbar.vertical("sc-runs-vlist").viewport_from_layout().absolute().inset_0()));
   }
 
@@ -736,7 +727,7 @@ export default class SchedulerView extends View {
       .child(div().flex_none().px(6).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(`${activeCount}/${this.jobs.length}`))
       .child(div().flex_1())
       .when(Boolean(this.launchAgent?.supported), (e) => e.child(h_flex().id("sc-la").h(22).px(7).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
-        .bg(laOn ? t.ansi2 + "1f" : t.raised).text_size(10.5).text_color(laOn ? t.ansi2 : t.muted)
+        .bg(laOn ? tint(t.ansi2, "1f") : t.raised).text_size(10.5).text_color(laOn ? t.ansi2 : t.muted)
         .tooltip("macOS LaunchAgent：开启后关闭 Herdr 窗口或重启电脑仍自动运行定时任务")
         .on_click((_e, cx) => this.toggleLaunchAgent(cx))
         .child(div().w(6).h(6).rounded(3).bg(laOn ? t.ansi2 : t.dim))
@@ -750,7 +741,7 @@ export default class SchedulerView extends View {
         .on_click(() => run("tabs-names.open-scheduler-tab")).child("↗ 宽屏")));
 
     const listW = isWide ? LEFT_W : Math.max(240, wide - 4);
-    const listPane = v_flex().when(isWide, (e) => e.flex_none().w(LEFT_W).border_r(1).border_color(t.border)).when(!isWide, (e) => e.flex_1()).min_w(0).min_h(0)
+    const listPane = v_flex().when(isWide, (e) => e.flex_none().w(LEFT_W).h_full().border_r(1).border_color(t.border)).when(!isWide, (e) => e.flex_1().h_full()).min_w(0).min_h(0).overflow_hidden()
       .child(h_flex().flex_none().px(8).py(5).gap(4).border_b(1).border_color(t.border)
         .child(pill("sc-sc-all", "全部任务", this.scope === "all", () => { this.scope = "all"; try { localStorage.setItem("sched.scope", "all"); } catch {} }, this.jobs.length))
         .child(pill("sc-sc-prj", "当前项目", this.scope === "project", () => { this.scope = "project"; try { localStorage.setItem("sched.scope", "project"); } catch {} })))
@@ -760,27 +751,32 @@ export default class SchedulerView extends View {
           ? v_flex().flex_1().p(16).gap(6)
             .child(div().text_size(12.5).font_medium().text_color(t.muted).child("暂无定时任务"))
             .child(div().text_size(11).text_color(t.dim).child("支持单一持久会话、非连续多时段、自定义星期/日期与 Cron，点击「+ 新建」开始。"))
-          : div().flex_1().min_h(0).relative()
-            .child(v_virtual_list("sc-jobs-vlist", list.length, CARD_H, (i) => list[i].id, (range) => {
-              const out = [];
-              for (let i = range.start; i < Math.min(list.length, range.end); i++) {
-                out.push(this.jobCard(t, list[i], listW - 6));
-              }
-              return out;
-            }).track_scroll(this.listScroll).size_full())
+          : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+            .child(div().absolute().inset_0()
+              .child(v_virtual_list("sc-jobs-vlist", list.length, CARD_H, (i) => list[i].id, (range) => {
+                const out = [];
+                for (let i = range.start; i < Math.min(list.length, range.end); i++) {
+                  out.push(this.jobCard(t, list[i], listW - 6));
+                }
+                return out;
+              }).track_scroll(this.listScroll).size_full().on_item_click((id, cx) => this.loadRuns(id, cx))))
             .child(Scrollbar.vertical("sc-jobs-vlist").viewport_from_layout().absolute().inset_0()));
 
     const rightPane = this.view === "edit" ? this.editorPane(t, isWide) : this.runsPane(t, isWide);
 
     return v_flex().id("scheduler").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
-      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .on_size_change((size, cx) => {
+        if (this.size?.width === size.width && this.size?.height === size.height) return;
+        this.size = size;
+        cx.notify();
+      })
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.view !== "list") { this.view = "list"; cx.stop_propagation(); cx.notify(); }
       })
       .child(header)
       .child(isWide
-        ? h_flex().flex_1().min_w(0).min_h(0).child(listPane).child(rightPane)
+        ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch().child(listPane).child(rightPane)
         : (this.view === "edit" ? this.editorPane(t, false) : this.view === "runs" ? this.runsPane(t, false) : listPane));
   }
 }

@@ -21,6 +21,7 @@ const ROW_H = 52;
 const PROJ_ROW_H = 30;
 const WIDE_MIN = 760;
 const LEFT_W = 272;
+const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
 const cacheState = (globalThis[CACHE_KEY] ??= { sessions: [], ts: 0, source: "", inFlight: null, diskLoaded: false });
 
@@ -351,30 +352,29 @@ export default class SessionManager extends View {
     return val;
   }
 
-  sessionRow(t, row, rowW) {
+  sessionRow(t, row) {
     if (row.type === "section") {
-      return h_flex().id(row.key).w(rowW > 0 ? rowW : "auto").max_w_full().min_w(0).h(ROW_H).flex_none().px(10).pt(12).items_center().gap(6)
+      return h_flex().w_full().min_w(0).h(ROW_H).flex_none().px(10).pt(12).items_center().gap(6)
         .child(div().text_size(11).font_semibold().text_color(row.id === "live" ? t.ansi2 : t.dim).child(row.label.toUpperCase()))
         .child(div().px(5).h(16).flex().items_center().rounded(8).bg(t.raised).text_size(10).text_color(t.muted).child(String(row.count)))
         .child(div().flex_1().h(1).bg(t.border));
     }
 
     if (row.type === "project") {
-      return h_flex().id(row.key).w(rowW > 0 ? rowW : "auto").max_w_full().min_w(0).h(ROW_H).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
-        .tooltip(row.dir).hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { this.toggleFold(row.foldKey); cx.notify(); })
+      return h_flex().w_full().min_w(0).h(ROW_H).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
         .child(svg(CHROME(row.collapsed ? "chevron-right" : "chevron-down")).size(12).flex_none().text_color(t.dim))
         .child(svg(CHROME("folder")).size(14).flex_none().text_color(row.isCurrent ? t.accent : t.muted))
         .child(v_flex().flex_1().min_w(0).gap(1)
           .child(h_flex().gap(5).items_center()
             .child(div().min_w(0).truncate().text_size(12.5).font_medium().text_color(t.foreground).child(row.name))
-            .when(row.isCurrent, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.accent + "22").text_size(9.5).text_color(t.accent).child("当前")))
+            .when(row.isCurrent, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "22")).text_size(9.5).text_color(t.accent).child("当前")))
             .when(row.liveCount > 0, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.ansi2))))
           .child(div().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(row.tidy)))
         .child(div().flex_none().px(6).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(String(row.count)));
     }
 
-    const s = row.session, meta = agentMeta(s.agent), hot = this.hotKey === row.key;
+    const s = row.session, meta = agentMeta(s.agent);
     const { name: projName, tidy } = projectLabel(s.directory, home());
     const badgeColor = t[meta.colorKey] ?? t.muted;
     const actBtn = (id, label, tip, fn, danger = false) => h_flex().id(id).h(18).px(5).flex_none().items_center().rounded(4).cursor_pointer()
@@ -383,34 +383,25 @@ export default class SessionManager extends View {
       .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); })
       .child(label);
 
-    return h_flex().id(row.key).w(rowW > 0 ? rowW : "auto").max_w_full().min_w(0).overflow_hidden().h(ROW_H).flex_none()
+    return h_flex().w_full().min_w(0).overflow_hidden().h(ROW_H).flex_none()
       .pl(row.indent ? 20 : 8).pr(8).gap(8).items_center().rounded(7).cursor_pointer()
-      .tooltip(`${s.title}\n${s.directory}\n${shellJoin(s.resume_command)}`)
-      .when(row.live, (e) => e.bg(t.ansi2 + "10"))
+      .when(row.live, (e) => e.bg(tint(t.ansi2, "10")))
       .hover((x) => x.bg(t.hover))
-      .on_hover((h, cx) => { if (h) this.hotKey = row.key; else if (this.hotKey === row.key) this.hotKey = null; cx.notify(); })
-      .on_click((_e, cx) => this.openSession(s, cx))
       .child(v_flex().flex_1().min_w(0).gap(3)
         // Line 1: status dot + agent badge + title + time
         .child(h_flex().w_full().min_w(0).gap(5).items_center()
-          .when(row.live, (e) => e.child(div().flex_none().w(7).h(7).rounded(4).bg(t.ansi2).tooltip("运行中 · 点击直跳标签")))
-          .when(!row.live && s.parked, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.blocked).tooltip("已停靠休眠")))
+          .when(row.live, (e) => e.child(div().flex_none().w(7).h(7).rounded(4).bg(t.ansi2)))
+          .when(!row.live && s.parked, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.blocked)))
           .when(Boolean(s.pinned), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("★")))
-          .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(badgeColor + "20").text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
+          .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(s.title || s.id))
           .child(div().flex_none().text_size(10.5).text_color(t.dim).child(formatRelativeTime(s.timestamp))))
-        // Line 2: project + msg count + hover actions
+        // Line 2: project + msg count + quick actions
         .child(h_flex().w_full().min_w(0).gap(6).items_center()
           .child(div().flex_shrink(1).min_w(0).truncate().text_size(10.5).text_color(t.muted).child(projName))
           .when(Boolean(tidy && tidy !== projName), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(tidy)))
           .when(!tidy || tidy === projName, (e) => e.child(div().flex_1()))
-          .when(!hot && s.message_count > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`${s.message_count} 条`)))
-          .when(hot, (e) => e
-            .child(actBtn(`sm-pin-${row.key}`, s.pinned ? "取消置顶" : "置顶", "置顶 / 取消置顶", (cx) => this.togglePin(s, cx)))
-            .child(actBtn(`sm-ren-${row.key}`, "重命名", "重命名会话", (cx) => this.startRename(s, cx)))
-            .child(actBtn(`sm-frk-${row.key}`, "Fork", "Fork 新会话并打开", (cx) => this.forkSession(s, cx)))
-            .child(actBtn(`sm-cpy-${row.key}`, "复制", "复制恢复命令", (cx) => { cx.write_to_clipboard(shellJoin(s.resume_command)); notify({ title: "已复制恢复命令", body: shellJoin(s.resume_command), level: "info", timeout: 2000 }); }))
-            .child(actBtn(`sm-hid-${row.key}`, s.hidden ? "恢复" : "隐藏", s.hidden ? "取消隐藏" : "隐藏该会话", (cx) => this.toggleHide(s, cx), !s.hidden)))));
+          .when(s.message_count > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`${s.message_count} 条`)))));
   }
 
   projectSidebar(t, plan, projectDir) {
@@ -429,7 +420,7 @@ export default class SessionManager extends View {
         .child(div().flex_none().px(5).h(16).flex().items_center().rounded(8).bg(t.raised).text_size(10).text_color(t.dim).child(String(count)));
     };
 
-    return v_flex().flex_none().w(LEFT_W).h_full().min_h(0).border_r(1).border_color(t.border)
+    return v_flex().flex_none().w(LEFT_W).h_full().min_h(0).overflow_hidden().border_r(1).border_color(t.border)
       .child(v_flex().flex_none().p(8).gap(2).border_b(1).border_color(t.border)
         .child(bucketRow("__ALL__", "全部会话", stats.total))
         .when(Boolean(projectDir), (e) => e.child(bucketRow("__CURRENT__", "当前项目", stats.projectTotal, t.accent)))
@@ -439,22 +430,27 @@ export default class SessionManager extends View {
         .child(div().flex_none().text_size(11).font_semibold().text_color(t.dim).child(`项目 (${plan.projectFacets.length})`))
         .child(h_flex().flex_1().min_w(0).h(22).px(6).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
           .child(Input.new(this.projInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))))
-      .child(div().flex_1().min_h(0).relative()
-        .child(v_virtual_list("sm-proj-vlist", projects.length, PROJ_ROW_H, (i) => projects[i].dir, (range) => {
-          const out = [];
-          for (let i = range.start; i < Math.min(projects.length, range.end); i++) {
-            const p = projects[i], on = this.selectedProject === p.dir;
-            out.push(h_flex().id(`sm-p-${p.dir}`).w(LEFT_W - 8).max_w_full().min_w(0).h(PROJ_ROW_H).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer().tooltip(p.dir)
-              .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
-              .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-              .on_click((_e, cx) => { this.selectedProject = p.dir; this.planCache = null; this.scroll.scroll_to_item(0); cx.notify(); })
-              .child(svg(CHROME("folder")).size(12).flex_none().text_color(p.isCurrent ? t.accent : t.dim))
-              .child(div().flex_1().min_w(0).truncate().text_size(12).child(p.name))
-              .when(p.liveCount > 0, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.ansi2)))
-              .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(p.count))));
-          }
-          return out;
-        }).track_scroll(this.projScroll).size_full())
+      .child(div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+        .child(div().absolute().inset_0()
+          .child(v_virtual_list("sm-proj-vlist", projects.length, PROJ_ROW_H, (i) => projects[i].dir, (range) => {
+            const out = [];
+            for (let i = range.start; i < Math.min(projects.length, range.end); i++) {
+              const p = projects[i], on = this.selectedProject === p.dir;
+              out.push(h_flex().w_full().min_w(0).h(PROJ_ROW_H).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
+                .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+                .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+                .child(svg(CHROME("folder")).size(12).flex_none().text_color(p.isCurrent ? t.accent : t.dim))
+                .child(div().flex_1().min_w(0).truncate().text_size(12).child(p.name))
+                .when(p.liveCount > 0, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.ansi2)))
+                .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(p.count))));
+            }
+            return out;
+          }).track_scroll(this.projScroll).size_full().on_item_click((dir, cx) => {
+            this.selectedProject = dir;
+            this.planCache = null;
+            this.scroll.scroll_to_item(0);
+            cx.notify();
+          })))
         .child(Scrollbar.vertical("sm-proj-vlist").viewport_from_layout().absolute().inset_0()));
   }
 
@@ -477,7 +473,7 @@ export default class SessionManager extends View {
       .child(svg("mods/session-manager/sessions.svg").size(14).flex_none().text_color(t.accent))
       .child(div().font_semibold().text_size(13).child("会话管理"))
       .child(div().flex_none().px(6).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(`${stats.filteredTotal}/${stats.total}`))
-      .when(stats.liveTotal > 0, (e) => e.child(h_flex().flex_none().px(6).h(18).gap(4).items_center().rounded(9).bg(t.ansi2 + "1a").text_size(10.5).text_color(t.ansi2)
+      .when(stats.liveTotal > 0, (e) => e.child(h_flex().flex_none().px(6).h(18).gap(4).items_center().rounded(9).bg(tint(t.ansi2, "1a")).text_size(10.5).text_color(t.ansi2)
         .child(div().w(6).h(6).rounded(3).bg(t.ansi2)).child(`${stats.liveTotal} 运行中`)))
       .child(div().flex_1())
       .child(h_flex().id("sm-refresh").h(24).px(6).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("立即重新扫描全部 Agent CLI 会话")
@@ -488,9 +484,9 @@ export default class SessionManager extends View {
         .on_click(() => run("tabs-names.open-sessions-tab"))
         .child("↗ 宽屏")));
 
-    const mainRowW = this.scroll?.viewport_size?.().width || (isWide ? Math.max(300, wide - LEFT_W - 8) : Math.max(240, wide - 8));
+    const mainRowW = isWide ? Math.max(300, wide - LEFT_W - 8) : Math.max(240, wide - 8);
 
-    const mainCol = v_flex().flex_1().min_w(0).min_h(0)
+    const mainCol = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
       // Narrow mode scope switcher
       .when(!isWide, (e) => e.child(h_flex().flex_none().px(8).py(5).gap(3).border_b(1).border_color(t.border)
         .child(pill("sm-sc-proj", "当前项目", this.scope === "project", () => this.setScope("project"), stats.projectTotal))
@@ -505,8 +501,8 @@ export default class SessionManager extends View {
             .on_click((_e, cx) => { this.input.set_value(""); this.query = ""; this.planCache = null; cx.notify(); }).child("✕"))))
         .child(pill("sm-f-live", "仅运行中", this.onlyLive, () => { this.onlyLive = !this.onlyLive; this.planCache = null; }))
         .child(pill("sm-f-hid", this.includeHidden ? "含隐藏" : "隐藏", this.includeHidden, (cx) => { this.includeHidden = !this.includeHidden; this.ensureLoaded(cx, { force: true }); })))
-      // Dynamic Agent CLI filter bar
-      .child(h_flex().flex_none().px(8).py(5).gap(3).flex_wrap().border_b(1).border_color(t.border)
+      // Dynamic Agent CLI filter bar (fixed height so Taffy never starves v_virtual_list below)
+      .child(h_flex().flex_none().h(30).px(8).gap(3).items_center().overflow_hidden().border_b(1).border_color(t.border)
         .child(pill("sm-ag-all", "全部 CLI", !this.agentFilter, () => { this.agentFilter = null; this.planCache = null; }))
         .children(agentFacets.map((a) => pill(`sm-ag-${a.id}`, a.badge, this.agentFilter === a.id, () => {
           this.agentFilter = this.agentFilter === a.id ? null : a.id;
@@ -524,25 +520,35 @@ export default class SessionManager extends View {
         ? div().flex_1().p(14).text_size(12).text_color(t.ansi1).child(this.error)
         : rows.length === 0
           ? div().flex_1().p(14).text_size(12).text_color(t.dim).child(this.syncing ? "正在加载全部 Agent CLI 会话…" : "当前筛选条件下没有会话")
-          : div().flex_1().min_h(0).relative()
-            .child(v_virtual_list("sm-vlist", rows.length, ROW_H, (i) => rows[i].key, (range) => {
-              const out = [];
-              for (let i = range.start; i < Math.min(rows.length, range.end); i++) {
-                out.push(this.sessionRow(t, rows[i], mainRowW));
-              }
-              return out;
-            }).track_scroll(this.scroll).size_full())
+          : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+            .child(div().absolute().inset_0()
+              .child(v_virtual_list("sm-vlist", rows.length, ROW_H, (i) => rows[i].key, (range) => {
+                const out = [];
+                for (let i = range.start; i < Math.min(rows.length, range.end); i++) {
+                  out.push(this.sessionRow(t, rows[i]));
+                }
+                return out;
+              }).track_scroll(this.scroll).size_full().on_item_click((key, cx) => {
+                const row = rows.find((r) => r.key === key);
+                if (!row) return;
+                if (row.type === "project") { this.toggleFold(row.foldKey); cx.notify(); }
+                else if (row.type === "session") this.openSession(row.session, cx);
+              })))
             .child(Scrollbar.vertical("sm-vlist").viewport_from_layout().absolute().inset_0()));
 
     return v_flex().id("session-manager").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
-      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .on_size_change((size, cx) => {
+        if (this.size?.width === size.width && this.size?.height === size.height) return;
+        this.size = size;
+        cx.notify();
+      })
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.renaming) { this.renaming = null; cx.stop_propagation(); cx.notify(); }
       })
       .child(header)
       .child(isWide
-        ? h_flex().flex_1().min_w(0).min_h(0)
+        ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch()
           .child(this.projectSidebar(t, plan, projectDir))
           .child(mainCol)
         : mainCol);

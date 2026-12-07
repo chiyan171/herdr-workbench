@@ -1,0 +1,326 @@
+// Zero-dependency GitHub PR & GitLab MR pure domain engine for git-panel.
+// - Parses SSH/HTTPS/SCP remote URLs (GitHub, GHE, GitLab.com, self-hosted GitLab nested subgroups)
+// - Normalizes gh & glab JSON payloads into a single unified model
+// - O(N) role/state/search filtering & structured Agent prompt builder
+
+export function parseRemoteUrl(rawUrl) {
+  const s = String(rawUrl ?? "").trim().replace(/\.git\/?$/i, "").replace(/\/+$/, "");
+  if (!s) return null;
+
+  let host = "", repoPath = "";
+  // HTTPS / HTTP / SSH scheme: https://host[:port]/group/sub/repo or ssh://git@host[:port]/group/repo
+  const urlMatch = /^(?:https?|ssh):\/\/(?:[^/@]+@)?([^/:]+)(?::\d+)?\/(.+)$/i.exec(s);
+  if (urlMatch) {
+    host = urlMatch[1].toLowerCase();
+    repoPath = urlMatch[2].replace(/^\/+|\/+$/g, "");
+  } else {
+    // SCP-like SSH: git@host:group/sub/repo
+    const scpMatch = /^(?:[^/@]+@)?([^:/\s]+):(.+)$/.exec(s);
+    if (!scpMatch) return null;
+    host = scpMatch[1].toLowerCase();
+    repoPath = scpMatch[2].replace(/^\/+|\/+$/g, "");
+  }
+
+  if (!host || !repoPath || !repoPath.includes("/")) return null;
+  let provider = null;
+  if (host === "github.com" || host.includes("github")) provider = "github";
+  else if (host === "gitlab.com" || host.includes("gitlab")) provider = "gitlab";
+  else return null;
+
+  // GitLab SSH hosts sometimes use gitlab-shell.<domain> while API/web is gitlab.<domain>
+  const webHost = provider === "gitlab" ? host.replace(/^gitlab-shell\./, "gitlab.") : host;
+  return {
+    provider,
+    host: webHost,
+    repoPath,
+    spec: webHost === "github.com" || webHost === "gitlab.com" ? repoPath : `${webHost}/${repoPath}`,
+    webUrl: `https://${webHost}/${repoPath}`,
+  };
+}
+
+export function detectRemotes(remoteVerboseText) {
+  const seen = new Set();
+  const list = [];
+  for (const line of String(remoteVerboseText ?? "").split(/\r?\n/)) {
+    const m = /^(\S+)\s+(\S+)\s+\((fetch|push)\)$/.exec(line.trim());
+    if (!m) continue;
+    const [, name, url] = m;
+    const parsed = parseRemoteUrl(url);
+    if (!parsed) continue;
+    const key = `${name}\0${parsed.provider}\0${parsed.host}\0${parsed.repoPath}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push({ remote: name, ...parsed });
+  }
+  const pick = (provider) => {
+    const matches = list.filter((r) => r.provider === provider);
+    if (!matches.length) return null;
+    return matches.find((r) => r.remote === "origin")
+      ?? matches.find((r) => r.remote === "upstream")
+      ?? matches[0];
+  };
+  return { all: list, github: pick("github"), gitlab: pick("gitlab") };
+}
+
+const CI_ORDER = ["fail", "running", "pass"];
+const worseCi = (a, b) => (!a ? b : !b ? a : CI_ORDER.indexOf(a) <= CI_ORDER.indexOf(b) ? a : b);
+
+function mapCheckState(status, conclusion) {
+  const s = String(status ?? "").toLowerCase();
+  const c = String(conclusion ?? "").toLowerCase();
+  if (["failure", "failed", "error", "timed_out", "cancelled", "canceled", "action_required", "startup_failure"].includes(c || s)) return "fail";
+  if (["in_progress", "queued", "pending", "waiting", "running", "created", "preparing", "requested", "expected"].includes(s) && !c) return "running";
+  if (["success", "passed"].includes(c || s)) return "pass";
+  return null;
+}
+
+export function normalizeGithubPr(raw) {
+  const p = raw && typeof raw === "object" ? raw : {};
+  let ciState = null;
+  const checks = [];
+  for (const c of p.statusCheckRollup ?? []) {
+    const st = mapCheckState(c.status ?? c.state, c.conclusion);
+    ciState = worseCi(ciState, st);
+    checks.push({
+      name: c.workflowName ? `${c.workflowName} / ${c.name || c.context || "job"}` : (c.name || c.context || "Check"),
+      state: st || "neutral",
+      url: c.detailsUrl || c.targetUrl || "",
+      id: c.databaseId ? String(c.databaseId) : null,
+    });
+  }
+  const dec = String(p.reviewDecision ?? "").toUpperCase();
+  const reviewState = dec === "APPROVED" ? "approved" : dec === "CHANGES_REQUESTED" ? "changes_requested" : dec === "REVIEW_REQUIRED" ? "pending" : "none";
+  const stRaw = String(p.state ?? "OPEN").toUpperCase();
+  const state = stRaw === "MERGED" ? "merged" : stRaw === "CLOSED" ? "closed" : "open";
+  const reviewers = (p.reviewRequests ?? []).map((r) => r.login || r.name || r.slug).filter(Boolean);
+  const assignees = (p.assignees ?? []).map((a) => a.login || a.name).filter(Boolean);
+  const labels = (p.labels ?? []).map((l) => (typeof l === "string" ? l : l.name)).filter(Boolean);
+  const commentsCount = Array.isArray(p.comments) ? p.comments.length : (Number(p.comments?.totalCount ?? p.commentsCount) || 0);
+  const discussions = Array.isArray(p.comments)
+    ? p.comments.map((cm) => ({
+      id: String(cm.id ?? cm.url ?? ""),
+      author: cm.author?.login || "unknown",
+      body: String(cm.body ?? ""),
+      createdAt: cm.createdAt || "",
+      kind: "comment",
+    }))
+    : [];
+  if (Array.isArray(p.reviews)) {
+    for (const rv of p.reviews) {
+      if (!rv.body && (!rv.state || rv.state === "COMMENTED")) continue;
+      discussions.push({
+        id: String(rv.id ?? rv.submittedAt ?? ""),
+        author: rv.author?.login || "reviewer",
+        body: String(rv.body || `[${rv.state}]`),
+        createdAt: rv.submittedAt || "",
+        kind: "review",
+        reviewState: rv.state,
+      });
+    }
+  }
+  discussions.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+
+  const files = Array.isArray(p.files)
+    ? p.files.map((f) => ({
+      path: f.path,
+      add: Number(f.additions) || 0,
+      del: Number(f.deletions) || 0,
+      mark: f.additions && !f.deletions ? "A" : !f.additions && f.deletions ? "D" : "M",
+    }))
+    : [];
+  const commits = Array.isArray(p.commits)
+    ? p.commits.map((c) => ({
+      sha: c.oid || "",
+      subject: c.messageHeadline || String(c.messageBody || "").split("\n")[0] || "",
+      author: c.authors?.[0]?.login || c.authors?.[0]?.name || "",
+      time: c.committedDate || "",
+    }))
+    : [];
+
+  return {
+    provider: "github",
+    number: Number(p.number) || 0,
+    key: `gh-${p.number}`,
+    refLabel: `#${p.number}`,
+    title: String(p.title ?? ""),
+    body: String(p.body ?? ""),
+    state,
+    draft: Boolean(p.isDraft),
+    sourceBranch: String(p.headRefName ?? ""),
+    targetBranch: String(p.baseRefName ?? ""),
+    author: p.author?.login || p.author?.name || "unknown",
+    updatedAt: p.updatedAt || p.createdAt || "",
+    url: String(p.url ?? ""),
+    ciState,
+    reviewState,
+    commentsCount,
+    additions: Number(p.additions) || 0,
+    deletions: Number(p.deletions) || 0,
+    changedFiles: Number(p.changedFiles) || files.length,
+    hasConflicts: String(p.mergeable ?? "").toUpperCase() === "CONFLICTING",
+    labels,
+    reviewers,
+    assignees,
+    checks,
+    discussions,
+    files,
+    commits,
+  };
+}
+
+export function normalizeGitlabMr(raw) {
+  const m = raw && typeof raw === "object" ? raw : {};
+  const stRaw = String(m.state ?? "opened").toLowerCase();
+  const state = stRaw === "merged" ? "merged" : stRaw === "closed" ? "closed" : "open";
+  const pipeStatus = m.head_pipeline?.status || m.pipeline?.status || "";
+  const ciState = mapCheckState(pipeStatus, pipeStatus);
+  const checks = [];
+  if (m.head_pipeline || m.pipeline) {
+    const hp = m.head_pipeline || m.pipeline;
+    checks.push({
+      name: `Pipeline #${hp.id ?? ""}`,
+      state: ciState || "neutral",
+      url: hp.web_url || "",
+      id: hp.id ? String(hp.id) : null,
+    });
+  }
+  const reviewers = (m.reviewers ?? []).map((r) => r.username || r.name).filter(Boolean);
+  const assignees = (m.assignees ?? (m.assignee ? [m.assignee] : [])).map((a) => a.username || a.name).filter(Boolean);
+  const labels = Array.isArray(m.labels) ? m.labels.map((l) => (typeof l === "string" ? l : l.name)).filter(Boolean) : [];
+  const discussions = Array.isArray(m.notes)
+    ? m.notes.filter((n) => !n.system).map((n) => ({
+      id: String(n.id ?? ""),
+      author: n.author?.username || n.author?.name || "unknown",
+      body: String(n.body ?? ""),
+      createdAt: n.created_at || "",
+      kind: n.type === "DiffNote" ? "review" : "comment",
+      resolved: Boolean(n.resolved),
+    }))
+    : [];
+  const files = Array.isArray(m.changes)
+    ? m.changes.map((c) => ({
+      path: c.new_path || c.old_path || "",
+      add: 0,
+      del: 0,
+      mark: c.new_file ? "A" : c.deleted_file ? "D" : c.renamed_file ? "R" : "M",
+      diff: c.diff || "",
+    }))
+    : [];
+  const commits = Array.isArray(m.commits)
+    ? m.commits.map((c) => ({
+      sha: c.id || c.short_id || "",
+      subject: c.title || "",
+      author: c.author_name || "",
+      time: c.committed_date || c.created_at || "",
+    }))
+    : [];
+
+  const reviewState = m.approved ? "approved" : (reviewers.length ? "pending" : "none");
+  return {
+    provider: "gitlab",
+    number: Number(m.iid) || 0,
+    key: `gl-${m.iid}`,
+    refLabel: `!${m.iid}`,
+    title: String(m.title ?? ""),
+    body: String(m.description ?? ""),
+    state,
+    draft: Boolean(m.draft || m.work_in_progress || /^(?:Draft:|WIP:)/i.test(String(m.title ?? ""))),
+    sourceBranch: String(m.source_branch ?? ""),
+    targetBranch: String(m.target_branch ?? ""),
+    author: m.author?.username || m.author?.name || "unknown",
+    updatedAt: m.updated_at || m.created_at || "",
+    url: String(m.web_url ?? ""),
+    ciState,
+    reviewState,
+    commentsCount: Number(m.user_notes_count) || discussions.length,
+    additions: 0,
+    deletions: 0,
+    changedFiles: Number(m.changes_count) || files.length,
+    hasConflicts: Boolean(m.has_conflicts),
+    labels,
+    reviewers,
+    assignees,
+    checks,
+    discussions,
+    files,
+    commits,
+  };
+}
+
+export function filterForgeItems(items, { role = "all", query = "", me = "" } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const q = String(query ?? "").trim().toLowerCase();
+  const u = String(me ?? "").trim().toLowerCase();
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    if (role === "draft" && !it.draft) continue;
+    if (role === "authored" && u && String(it.author).toLowerCase() !== u) continue;
+    if (role === "review" && u && !(it.reviewers ?? []).some((r) => String(r).toLowerCase() === u)) continue;
+    if (role === "assigned" && u && !(it.assignees ?? []).some((a) => String(a).toLowerCase() === u)) continue;
+    if (q) {
+      const hay = `${it.refLabel} ${it.number} ${it.title} ${it.author} ${it.sourceBranch} ${it.targetBranch} ${(it.labels ?? []).join(" ")}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+    }
+    out.push(it);
+  }
+  return out;
+}
+
+export function classifyForgeError(stderr, code, provider) {
+  const s = String(stderr ?? "").trim();
+  const low = s.toLowerCase();
+  const bin = provider === "gitlab" ? "glab" : "gh";
+  if (code === 127 || low.includes("command not found") || low.includes("enoent")) {
+    return { kind: "not-installed", message: `未安装 ${bin} CLI，请先安装：brew install ${bin}` };
+  }
+  if (low.includes("not logged") || low.includes("401") || low.includes("authentication") || low.includes("auth login") || low.includes("could not authenticate") || low.includes("invalid token")) {
+    return { kind: "not-authenticated", message: `${bin} 未认证或 Token 失效，请在终端运行 \`${bin} auth login\`` };
+  }
+  if (low.includes("eof") || low.includes("no such host") || low.includes("connection refused") || low.includes("timed out") || low.includes("dial tcp") || low.includes("tls")) {
+    return { kind: "network-unreachable", message: `无法连接远端服务（${s.split("\n")[0].slice(0, 120)}），请检查 VPN / 代理后重试` };
+  }
+  if (low.includes("not a git repository") || low.includes("no git remotes") || low.includes("could not resolve to a repository") || low.includes("404")) {
+    return { kind: "not-configured", message: `当前仓库未匹配到 ${provider === "gitlab" ? "GitLab" : "GitHub"} 项目，可在上方手动输入仓库路径` };
+  }
+  return { kind: "error", message: s.split("\n").filter(Boolean).slice(-2).join(" | ").slice(0, 220) || `${bin} 执行失败 (exit ${code})` };
+}
+
+export function buildForgeAgentPrompt(item, { intent = "review", failedLog = "", repoPath = "" } = {}) {
+  if (!item) return "";
+  const kind = item.provider === "gitlab" ? "GitLab MR" : "GitHub PR";
+  const header = [
+    `请处理以下 ${kind}：`,
+    `- 编号: ${item.refLabel} (${item.title})`,
+    repoPath ? `- 仓库: ${repoPath}` : null,
+    item.url ? `- 链接: ${item.url}` : null,
+    `- 分支: ${item.sourceBranch} -> ${item.targetBranch}`,
+    `- 作者: ${item.author} | 状态: ${item.state}${item.draft ? " (Draft)" : ""}${item.hasConflicts ? " | 存在合并冲突" : ""}`,
+  ].filter(Boolean);
+
+  if (intent === "fix-ci") {
+    header.push("", "## 任务目标", "定位并修复此 PR/MR 失败的 CI/Pipeline 检查，跑通本地对应测试后说明根因与修改。");
+    if (failedLog) header.push("", "## 失败日志摘要", "```", String(failedLog).slice(0, 3000), "```");
+  } else if (intent === "address-comments") {
+    header.push("", "## 任务目标", "逐条核查并解决以下评审意见，给出每条的修改说明。");
+    const comments = (item.discussions ?? []).slice(-10).map((d, i) => `${i + 1}. @${d.author}: ${d.body.slice(0, 300)}`);
+    if (comments.length) header.push("", "## 近期讨论/评审意见", ...comments);
+  } else {
+    header.push("", "## 任务目标", "对该 PR/MR 进行全面 Code Review：检查正确性、边界条件、性能、安全隐患与回归风险，并按严重级别列出可执行修改建议。");
+    if (item.files?.length) {
+      header.push("", `## 变更文件 (${item.files.length})`, ...item.files.slice(0, 25).map((f) => `- [${f.mark}] ${f.path} (+${f.add}/-${f.del})`));
+    }
+  }
+  return header.join("\n");
+}
+
+export function formatShortAge(iso) {
+  const ts = Date.parse(String(iso ?? ""));
+  if (!Number.isFinite(ts)) return "";
+  const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  if (diff < 2592000) return `${Math.floor(diff / 86400)}d`;
+  return `${Math.floor(diff / 2592000)}mo`;
+}

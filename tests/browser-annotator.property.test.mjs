@@ -1,0 +1,122 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  buildFixPrompt,
+  discoverDbRoots,
+  normalizeAnnotation,
+  normalizeTargetUrl,
+  parseAgentTerminals,
+} from "../overlay/mods/browser-annotator/annotator-core.js";
+import { createAnnotatorDaemon } from "../overlay/mods/browser-annotator/annotator-daemon.mjs";
+
+const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+
+test("BA1: normalizeTargetUrl handles URLs, localhost ports, bare domains, and relative/absolute HTML files", () => {
+  assert.deepEqual(normalizeTargetUrl("https://example.com/a"), { kind: "url", target: "https://example.com/a" });
+  assert.deepEqual(normalizeTargetUrl("localhost:3000/app"), { kind: "url", target: "http://localhost:3000/app" });
+  assert.deepEqual(normalizeTargetUrl(":5173"), { kind: "url", target: "http://localhost:5173" });
+  assert.deepEqual(normalizeTargetUrl("./index.html", "/work/demo"), { kind: "file", target: "/work/demo/index.html" });
+  assert.deepEqual(normalizeTargetUrl("/tmp/report.html"), { kind: "file", target: "/tmp/report.html" });
+  assert.equal(normalizeTargetUrl("   "), null);
+});
+
+test("BA2: buildFixPrompt & parseAgentTerminals format structured Agent prompts and prioritize active space agents", () => {
+  const ann = normalizeAnnotation({
+    kind: "element",
+    selector: "button.submit-btn",
+    tag: "button",
+    text: "Submit",
+    component: "CheckoutForm",
+    rect: { x: 100, y: 200, width: 120, height: 36 },
+    styles: { color: "rgb(255, 255, 255)", padding: "8px 12px" },
+    outerHtml: '<button class="submit-btn">Submit</button>',
+    comment: "右对齐改为居中对齐",
+  }, 0);
+  const prompt = buildFixPrompt({
+    url: "http://localhost:3000/checkout",
+    title: "Checkout",
+    viewport: { width: 1440, height: 900 },
+    screenshotPath: "/tmp/annot-1.png",
+    annotations: [ann],
+    globalNote: "整体按钮高度统一为 40px",
+  });
+  assert.ok(prompt.includes("/tmp/annot-1.png"));
+  assert.ok(prompt.includes("button.submit-btn"));
+  assert.ok(prompt.includes("CheckoutForm"));
+  assert.ok(prompt.includes("右对齐改为居中对齐"));
+  assert.ok(prompt.includes("整体按钮高度统一为 40px"));
+
+  const agents = parseAgentTerminals({
+    spaces: [
+      { id: "s1", name: "Other", active: false, tabs: [{ id: "t1", name: "Shell", active: true, terminals: [{ terminal: "t1", app: "zsh" }] }] },
+      { id: "s2", name: "Current", active: true, tabs: [{ id: "t2", name: "Claude", active: true, terminals: [{ terminal: "t2", app: "claude" }] }] },
+    ],
+  });
+  assert.equal(agents[0].terminal, "t2");
+  assert.equal(agents[0].isAgent, true);
+  assert.ok(discoverDbRoots("/tmp/home").length >= 3);
+});
+
+test("BA3: real annotator-daemon enforces 401 auth, 400 malformed JSON, PNG save, history persistence & fallback workbench", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ba-test-"));
+  const stateFile = path.join(tmp, "daemon.json");
+  const daemon = await createAnnotatorDaemon({ stateFile, dataRoot: tmp, homeDir: tmp });
+
+  const req = async (method, ep, body, tok = daemon.token) => {
+    const r = await fetch(`http://${daemon.host}${ep}`, {
+      method,
+      headers: {
+        ...(tok ? { "x-annotator-token": tok } : {}),
+        ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
+      },
+      body: method === "POST" ? (typeof body === "string" ? body : JSON.stringify(body)) : undefined,
+    });
+    const text = await r.text();
+    let data = {};
+    try { data = JSON.parse(text); } catch { data = { raw: text }; }
+    return { status: r.status, data };
+  };
+
+  try {
+    // 1. Auth
+    assert.equal((await req("GET", "/health", null, "bad")).status, 401);
+    assert.equal((await req("GET", "/health")).status, 200);
+
+    // 2. Malformed JSON -> 400
+    assert.equal((await req("POST", "/submit", "{broken")).status, 400);
+
+    // 3. Dry-run submit saves PNG & history JSONL
+    const sub = await req("POST", "/submit", {
+      dryRun: true,
+      url: "http://localhost:3000",
+      title: "Demo App",
+      globalNote: "修复标题溢出",
+      screenshotBase64: `data:image/png;base64,${TINY_PNG_B64}`,
+      annotations: [{ kind: "element", selector: "h1.hero", tag: "h1", comment: "截断加省略号" }],
+    });
+    assert.equal(sub.status, 200);
+    assert.equal(sub.data.ok, true);
+    assert.ok(fs.existsSync(sub.data.record.screenshotPath), "annotated PNG must be saved to disk");
+    assert.equal(sub.data.record.count, 1);
+
+    // 4. History endpoint returns saved record
+    const hist = await req("GET", "/history?limit=10");
+    assert.equal(hist.status, 200);
+    assert.equal(hist.data.history.length, 1);
+    assert.equal(hist.data.history[0].title, "Demo App");
+
+    // 5. Fallback workbench requires token and serves zero-CDN HTML
+    assert.equal((await req("GET", "/workbench?tok=wrong", null, null)).status, 401);
+    const wb = await req("GET", `/workbench?tok=${daemon.token}`, null, null);
+    assert.equal(wb.status, 200);
+    assert.ok(wb.data.raw.includes("Herdr 独立网页标注工作台"));
+    assert.ok(!wb.data.raw.includes("https://cdn"), "workbench must have zero external CDN");
+  } finally {
+    daemon.close(false);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
