@@ -1,0 +1,522 @@
+#!/usr/bin/env node
+// Persistent Herdr Scheduler Daemon:
+// - Single-session execution across Claude, Antigravity (agy), Codex, OpenCode, Pi, and Shell
+// - Supports non-contiguous time windows, multi-times, weekdays/monthdays, intervals, one-shot, cron
+// - Precheck gate, overlap protection, missed-run grace window, atomic jobs.json & JSONL run history
+// - Optional macOS LaunchAgent (~/Library/LaunchAgents/dev.herdr.workbench.scheduler.plist)
+
+import http from "node:http";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  buildRunSpec, computeNextRuns, extractSessionIdFromOutput, matchesSchedule,
+  normalizeJob, validateSchedule,
+} from "./schedule-engine.js";
+
+const HOME = os.homedir();
+const EXTRA_PATH = [
+  path.join(HOME, ".local/bin"),
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
+  path.join(HOME, ".cargo/bin"),
+  path.dirname(process.execPath),
+].filter(Boolean);
+const CHILD_ENV = {
+  ...process.env,
+  PATH: [...EXTRA_PATH, process.env.PATH || ""].filter(Boolean).join(":"),
+};
+delete CHILD_ENV.HC_SCOPE;
+
+const LAUNCHAGENT_LABEL = "dev.herdr.workbench.scheduler";
+const LAUNCHAGENT_PLIST = path.join(HOME, "Library/LaunchAgents", `${LAUNCHAGENT_LABEL}.plist`);
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_RUNS_PER_JOB = 100;
+
+function atomicWriteJson(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, file);
+}
+
+function readJsonSafe(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); }
+  catch { return fallback; }
+}
+
+function xmlEsc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function buildPlistXml({ nodeBin, daemonScript, stateFile, dataRoot }) {
+  const logOut = path.join(dataRoot, "daemon.log");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LAUNCHAGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${xmlEsc(nodeBin)}</string>
+    <string>${xmlEsc(daemonScript)}</string>
+    <string>${xmlEsc(stateFile)}</string>
+    <string>${xmlEsc(dataRoot)}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${xmlEsc(logOut)}</string>
+  <key>StandardErrorPath</key>
+  <string>${xmlEsc(logOut)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${xmlEsc(CHILD_ENV.PATH)}</string>
+    <key>HOME</key>
+    <string>${xmlEsc(HOME)}</string>
+  </dict>
+</dict>
+</plist>
+`;
+}
+
+export function getLaunchAgentStatus() {
+  if (process.platform !== "darwin") return { supported: false, installed: false, loaded: false, plist: LAUNCHAGENT_PLIST };
+  const installed = fs.existsSync(LAUNCHAGENT_PLIST);
+  let loaded = false;
+  if (installed) {
+    const uid = process.getuid?.() ?? 501;
+    const r = spawnSync("launchctl", ["print", `gui/${uid}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 3000 });
+    loaded = r.status === 0;
+  }
+  return { supported: true, installed, loaded, plist: LAUNCHAGENT_PLIST };
+}
+
+export function setLaunchAgentEnabled(enabled, { stateFile, dataRoot, daemonScript }) {
+  if (process.platform !== "darwin") throw new Error("LaunchAgent is only supported on macOS");
+  const uid = process.getuid?.() ?? 501;
+  const domain = `gui/${uid}`;
+  if (!enabled) {
+    spawnSync("launchctl", ["bootout", `${domain}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 5000 });
+    try { fs.unlinkSync(LAUNCHAGENT_PLIST); } catch {}
+    return getLaunchAgentStatus();
+  }
+  fs.mkdirSync(path.dirname(LAUNCHAGENT_PLIST), { recursive: true });
+  const xml = buildPlistXml({ nodeBin: process.execPath, daemonScript, stateFile, dataRoot });
+  const tmp = `${LAUNCHAGENT_PLIST}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, xml, "utf8");
+  fs.renameSync(tmp, LAUNCHAGENT_PLIST);
+  spawnSync("launchctl", ["bootout", `${domain}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 5000 });
+  const r = spawnSync("launchctl", ["bootstrap", domain, LAUNCHAGENT_PLIST], { encoding: "utf8", timeout: 5000 });
+  if (r.status !== 0) {
+    // Fallback to legacy load -w if bootstrap fails in some launchd contexts
+    const r2 = spawnSync("launchctl", ["load", "-w", LAUNCHAGENT_PLIST], { encoding: "utf8", timeout: 5000 });
+    if (r2.status !== 0) throw new Error((r.stderr || r2.stderr || "launchctl failed").trim());
+  }
+  return getLaunchAgentStatus();
+}
+
+function summarizeOutput(stdout, stderr) {
+  const txt = String(stdout || "").trim();
+  // Try to pull result text from Claude/AGY JSON output
+  if (txt.startsWith("{")) {
+    try {
+      const obj = JSON.parse(txt);
+      const res = obj.result || obj.response || obj.text || obj.message;
+      if (typeof res === "string" && res.trim()) return res.trim().slice(0, 320);
+    } catch {}
+  }
+  const lines = `${stdout || ""}\n${stderr || ""}`.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return (lines.slice(-3).join(" | ") || "").slice(0, 320);
+}
+
+function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    let stdout = "", stderr = "", killed = false, done = false;
+    let proc;
+    try {
+      proc = spawn(bin, args, { cwd: cwd || HOME, env: CHILD_ENV, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (e) {
+      return resolve({ code: 127, stdout: "", stderr: String(e?.message ?? e), timedOut: false, durationMs: 0 });
+    }
+    onProc?.(proc);
+    const limit = 256 * 1024;
+    proc.stdout.on("data", (d) => { if (stdout.length < limit) stdout += d.toString("utf8"); });
+    proc.stderr.on("data", (d) => { if (stderr.length < limit) stderr += d.toString("utf8"); });
+    const tm = setTimeout(() => {
+      killed = true;
+      try { proc.kill("SIGTERM"); } catch {}
+      setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, 3000);
+    }, timeoutMs);
+    const finish = (code, errMsg = "") => {
+      if (done) return;
+      done = true;
+      clearTimeout(tm);
+      onProc?.(null);
+      resolve({ code: code ?? 1, stdout, stderr: errMsg ? `${stderr}\n${errMsg}`.trim() : stderr, timedOut: killed, durationMs: Date.now() - started });
+    };
+    proc.on("error", (e) => finish(127, String(e?.message ?? e)));
+    proc.on("close", (code) => finish(code));
+  });
+}
+
+export async function createSchedulerDaemon({
+  stateFile,
+  dataRoot,
+  tickMs = 10000,
+  daemonScript = fileURLToPath(import.meta.url),
+  disableTick = false,
+} = {}) {
+  const jobsFile = path.join(dataRoot, "jobs.json");
+  const runsDir = path.join(dataRoot, "runs");
+  fs.mkdirSync(runsDir, { recursive: true });
+
+  const token = crypto.randomBytes(24).toString("hex");
+  let jobs = (readJsonSafe(jobsFile, { jobs: [] }).jobs || []).map(normalizeJob);
+  const running = new Map(); // jobId -> { proc, startedAt, queued }
+
+  const saveJobs = () => atomicWriteJson(jobsFile, { v: 1, updatedAt: Date.now(), jobs });
+
+  function runLogFile(jobId) {
+    return path.join(runsDir, `${jobId.replace(/[^A-Za-z0-9_-]/g, "_")}.jsonl`);
+  }
+
+  function appendRun(jobId, record) {
+    const file = runLogFile(jobId);
+    fs.mkdirSync(runsDir, { recursive: true });
+    let lines = [];
+    try { lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean); } catch {}
+    lines.push(JSON.stringify(record));
+    if (lines.length > MAX_RUNS_PER_JOB) lines = lines.slice(-MAX_RUNS_PER_JOB);
+    const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(3).toString("hex")}`;
+    fs.writeFileSync(tmp, lines.join("\n") + "\n", "utf8");
+    fs.renameSync(tmp, file);
+  }
+
+  function readRuns(jobId, limit = 30) {
+    try {
+      const lines = fs.readFileSync(runLogFile(jobId), "utf8").split("\n").filter(Boolean);
+      return lines.slice(-limit).reverse().map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    } catch { return []; }
+  }
+
+  async function executeJob(jobId, { manual = false } = {}) {
+    const job = jobs.find((j) => j.id === jobId);
+    if (!job) return { ok: false, error: "Job not found" };
+
+    if (running.has(jobId)) {
+      if (job.overlapPolicy === "queue" && !running.get(jobId).queued) {
+        running.get(jobId).queued = true;
+        return { ok: true, status: "queued" };
+      }
+      const rec = { ts: Date.now(), status: "skipped_overlap", durationMs: 0, manual, sessionId: job.sessionId, summary: "上一轮仍在运行，已跳过并发重叠" };
+      appendRun(jobId, rec);
+      return { ok: true, status: "skipped_overlap" };
+    }
+
+    const runState = { proc: null, startedAt: Date.now(), queued: false };
+    running.set(jobId, runState);
+
+    try {
+      // Optional precheck (skipped on manual run for easy testing)
+      if (!manual && job.precheck) {
+        const pc = await runSpawnCapture("sh", ["-c", job.precheck], {
+          cwd: job.cwd || HOME,
+          timeoutMs: 60000,
+          onProc: (p) => { runState.proc = p; },
+        });
+        if (pc.code !== 0) {
+          const rec = { ts: Date.now(), status: "skipped_precheck", durationMs: pc.durationMs, manual, sessionId: job.sessionId, summary: summarizeOutput(pc.stdout, pc.stderr) || `precheck exit ${pc.code}` };
+          job.lastRunAt = rec.ts; job.lastStatus = rec.status; job.lastSummary = rec.summary; job.lastDurationMs = rec.durationMs;
+          saveJobs();
+          appendRun(jobId, rec);
+          return { ok: true, status: "skipped_precheck" };
+        }
+      }
+
+      // Optional auto-rollover after maxTurnsPerSession (auto-hides old session in hb so list stays clean)
+      if (job.sessionMode === "single-session" && job.maxTurnsPerSession > 0 && job.turnsInSession >= job.maxTurnsPerSession && job.sessionId) {
+        try { spawnSync("hb", ["hide", `${job.agent}:${job.sessionId}`], { env: CHILD_ENV, timeout: 4000 }); } catch {}
+        job.sessionId = null;
+        job.sessionInitialized = false;
+        job.turnsInSession = 0;
+      }
+
+      // Pre-allocate deterministic UUID for Claude / Pi first run
+      if (job.sessionMode === "single-session" && !job.sessionId && (job.agent === "claude" || job.agent === "pi")) {
+        job.sessionId = crypto.randomUUID();
+        job.sessionInitialized = false;
+        saveJobs();
+      }
+
+      let res;
+      if (job.sessionMode === "live-terminal" && job.agent !== "shell") {
+        // Reuse live Herdr terminal via `hc send`
+        let addr = job.liveTerminal;
+        let alive = false;
+        if (addr) {
+          const g = spawnSync("hc", ["get", addr, "--json"], { encoding: "utf8", env: CHILD_ENV, timeout: 4000 });
+          if (g.status === 0) {
+            try { alive = JSON.parse(g.stdout)?.state === "live"; } catch {}
+          }
+        }
+        if (!alive) {
+          const st = spawnSync("hc", ["start", "--cwd", job.cwd || HOME, "--name", `[定时] ${job.name}`, "--", job.agent === "antigravity" ? "agy" : job.agent], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
+          if (st.status === 0) {
+            try { addr = JSON.parse(st.stdout)?.address || st.stdout.trim(); } catch { addr = st.stdout.trim(); }
+            job.liveTerminal = addr || null;
+          }
+        }
+        if (!addr) {
+          res = { code: 1, stdout: "", stderr: "Failed to acquire live hc terminal", timedOut: false, durationMs: 0 };
+        } else {
+          res = await runSpawnCapture("hc", ["send", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 15000, onProc: (p) => { runState.proc = p; } });
+        }
+      } else {
+        const spec = buildRunSpec(job);
+        res = await runSpawnCapture(spec.bin, spec.args, {
+          cwd: job.cwd || HOME,
+          timeoutMs: (job.timeoutSec || 600) * 1000,
+          onProc: (p) => { runState.proc = p; },
+        });
+        if (spec.captureSession && res.code === 0) {
+          const captured = extractSessionIdFromOutput(job.agent, res.stdout, res.stderr);
+          if (captured) job.sessionId = captured;
+          if (job.sessionId) {
+            job.sessionInitialized = true;
+            job.turnsInSession = (job.turnsInSession || 0) + 1;
+          }
+        }
+      }
+
+      const status = res.timedOut ? "timeout" : res.code === 0 ? "ok" : "error";
+      const summary = summarizeOutput(res.stdout, res.stderr) || (status === "ok" ? "执行完成" : `exit ${res.code}`);
+      const rec = {
+        ts: Date.now(),
+        status,
+        code: res.code,
+        durationMs: res.durationMs,
+        manual,
+        sessionId: job.sessionId,
+        summary,
+      };
+      job.lastRunAt = rec.ts;
+      job.lastStatus = status;
+      job.lastSummary = summary;
+      job.lastDurationMs = res.durationMs;
+      job.runCount = (job.runCount || 0) + 1;
+      if (job.schedule?.mode === "once" && status === "ok") job.enabled = false;
+      saveJobs();
+      appendRun(jobId, rec);
+      return { ok: status === "ok", status, record: rec };
+    } finally {
+      const shouldReRun = runState.queued;
+      running.delete(jobId);
+      if (shouldReRun) setImmediate(() => { executeJob(jobId, { manual: false }).catch(() => {}); });
+    }
+  }
+
+  function tick() {
+    const now = Date.now();
+    const curSlot = Math.floor(now / 60000);
+    let dirty = false;
+    for (const job of jobs) {
+      if (!job.enabled) continue;
+      if (job.lastTriggeredSlot >= curSlot) continue;
+      const curDate = new Date(curSlot * 60000);
+      let due = matchesSchedule(job.schedule, curDate);
+      // Missed-run grace window after Mac sleep/wake
+      if (!due && job.missedRunGraceMinutes > 0 && job.lastTriggeredSlot > 0) {
+        const fromSlot = Math.max(job.lastTriggeredSlot + 1, curSlot - job.missedRunGraceMinutes);
+        for (let s = curSlot - 1; s >= fromSlot; s--) {
+          if (matchesSchedule(job.schedule, new Date(s * 60000))) { due = true; break; }
+        }
+      }
+      if (due) {
+        job.lastTriggeredSlot = curSlot;
+        dirty = true;
+        executeJob(job.id, { manual: false }).catch(() => {});
+      }
+    }
+    if (dirty) saveJobs();
+  }
+
+  const readJsonBody = (req) => new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0, done = false;
+    req.on("data", (c) => {
+      if (done) return;
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        done = true; req.destroy();
+        reject(Object.assign(new Error("Payload too large"), { statusCode: 413 }));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      if (done) return;
+      done = true;
+      const s = Buffer.concat(chunks).toString("utf8");
+      try { resolve(s ? JSON.parse(s) : {}); }
+      catch { reject(Object.assign(new Error("Invalid JSON body"), { statusCode: 400 })); }
+    });
+    req.on("error", (e) => { if (!done) { done = true; reject(e); } });
+  });
+
+  const enrichJob = (j) => {
+    const nextRuns = j.enabled ? computeNextRuns(j.schedule, Date.now(), 5) : [];
+    return { ...j, running: running.has(j.id), nextRuns, nextRunAt: nextRuns[0] ?? null };
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const send = (code, obj) => {
+      if (res.writableEnded) return;
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    if (req.headers["x-sched-token"] !== token) return send(401, { error: "Unauthorized" });
+    try {
+      const u = new URL(req.url, "http://127.0.0.1");
+      if (req.method === "GET" && u.pathname === "/health") {
+        return send(200, { ok: true, pid: process.pid, jobs: jobs.length, running: running.size, launchAgent: getLaunchAgentStatus() });
+      }
+      if (req.method === "GET" && u.pathname === "/jobs") {
+        return send(200, { ok: true, jobs: jobs.map(enrichJob), launchAgent: getLaunchAgentStatus() });
+      }
+      if (req.method === "GET" && u.pathname === "/launchagent") {
+        return send(200, { ok: true, launchAgent: getLaunchAgentStatus() });
+      }
+      const body = req.method === "POST" ? await readJsonBody(req) : {};
+      if (req.method === "POST" && u.pathname === "/shutdown") {
+        send(200, { ok: true });
+        setTimeout(() => close(true), 10);
+        return;
+      }
+      if (req.method === "POST" && u.pathname === "/launchagent") {
+        const status = setLaunchAgentEnabled(Boolean(body.enabled), { stateFile, dataRoot, daemonScript });
+        return send(200, { ok: true, launchAgent: status });
+      }
+      if (req.method === "POST" && u.pathname === "/jobs/save") {
+        const err = validateSchedule(body.schedule);
+        if (err) return send(400, { error: err });
+        if (!String(body.prompt ?? "").trim()) return send(400, { error: "Prompt 不能为空" });
+        const idx = jobs.findIndex((j) => j.id === body.id);
+        const existing = idx >= 0 ? jobs[idx] : null;
+        const merged = normalizeJob({ ...(existing || {}), ...body, id: existing?.id || body.id });
+        if (idx >= 0) jobs[idx] = merged;
+        else jobs.unshift(merged);
+        saveJobs();
+        return send(200, { ok: true, job: enrichJob(merged) });
+      }
+      if (req.method === "POST" && u.pathname === "/jobs/toggle") {
+        const job = jobs.find((j) => j.id === body.id);
+        if (!job) return send(404, { error: "Job not found" });
+        job.enabled = typeof body.enabled === "boolean" ? body.enabled : !job.enabled;
+        job.updatedAt = Date.now();
+        saveJobs();
+        return send(200, { ok: true, job: enrichJob(job) });
+      }
+      if (req.method === "POST" && u.pathname === "/jobs/delete") {
+        const idx = jobs.findIndex((j) => j.id === body.id);
+        if (idx < 0) return send(404, { error: "Job not found" });
+        const rs = running.get(body.id);
+        if (rs?.proc) try { rs.proc.kill("SIGTERM"); } catch {}
+        jobs.splice(idx, 1);
+        saveJobs();
+        return send(200, { ok: true });
+      }
+      if (req.method === "POST" && u.pathname === "/jobs/reset-session") {
+        const job = jobs.find((j) => j.id === body.id);
+        if (!job) return send(404, { error: "Job not found" });
+        if (job.sessionId && body.hideOld !== false) {
+          try { spawnSync("hb", ["hide", `${job.agent}:${job.sessionId}`], { env: CHILD_ENV, timeout: 4000 }); } catch {}
+        }
+        job.sessionId = null;
+        job.sessionInitialized = false;
+        job.liveTerminal = null;
+        job.turnsInSession = 0;
+        job.updatedAt = Date.now();
+        saveJobs();
+        return send(200, { ok: true, job: enrichJob(job) });
+      }
+      if (req.method === "POST" && u.pathname === "/jobs/run") {
+        const job = jobs.find((j) => j.id === body.id);
+        if (!job) return send(404, { error: "Job not found" });
+        if (body.wait) {
+          const out = await executeJob(job.id, { manual: body.respectPrecheck ? false : true });
+          return send(200, { ...out, job: enrichJob(job) });
+        }
+        executeJob(job.id, { manual: true }).catch(() => {});
+        return send(200, { ok: true, status: "started", job: enrichJob(job) });
+      }
+      if (req.method === "POST" && u.pathname === "/jobs/stop") {
+        const rs = running.get(body.id);
+        if (rs?.proc) {
+          try { rs.proc.kill("SIGTERM"); } catch {}
+          setTimeout(() => { try { rs.proc?.kill("SIGKILL"); } catch {} }, 2000);
+        }
+        return send(200, { ok: true });
+      }
+      if (req.method === "POST" && u.pathname === "/jobs/runs") {
+        return send(200, { ok: true, runs: readRuns(String(body.id || ""), Number(body.limit) || 30) });
+      }
+      send(404, { error: "Not found" });
+    } catch (e) {
+      send(Number.isInteger(e?.statusCode) ? e.statusCode : 500, { error: String(e?.message ?? e) });
+    }
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address();
+  if (stateFile) {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    const tmp = `${stateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+    fs.writeFileSync(tmp, JSON.stringify({ v: 1, pid: process.pid, port, token }), { mode: 0o600 });
+    fs.renameSync(tmp, stateFile);
+  }
+
+  const timer = disableTick ? null : setInterval(tick, tickMs);
+  timer?.unref?.();
+
+  const close = (exitProc = false) => {
+    if (timer) clearInterval(timer);
+    for (const rs of running.values()) try { rs.proc?.kill("SIGTERM"); } catch {}
+    try { server.close(); } catch {}
+    if (stateFile) try {
+      const cur = readJsonSafe(stateFile, null);
+      if (cur?.pid === process.pid) fs.unlinkSync(stateFile);
+    } catch {}
+    if (exitProc) process.exit(0);
+  };
+
+  return { port, token, host: `127.0.0.1:${port}`, executeJob, tick, close };
+}
+
+async function hasLiveSibling(stateFile) {
+  try {
+    const st = JSON.parse(await fsp.readFile(stateFile, "utf8"));
+    if (st?.v !== 1 || !st.pid || !st.port || !st.token || st.pid === process.pid) return false;
+    process.kill(st.pid, 0);
+    const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-sched-token": st.token }, signal: AbortSignal.timeout(800) });
+    return r.ok;
+  } catch { return false; }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [, , stateFile, dataRoot] = process.argv;
+  if (!stateFile || !dataRoot) process.exit(2);
+  if (await hasLiveSibling(stateFile)) process.exit(0);
+  const d = await createSchedulerDaemon({ stateFile, dataRoot });
+  process.on("SIGTERM", () => d.close(true));
+  process.on("SIGINT", () => d.close(true));
+}

@@ -1,0 +1,25 @@
+{
+  "place": "none",
+  "title": "Scheduler",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Scheduler: Open Panel",
+      "command": "tabs-names.toggle-scheduler",
+      "group": "Scheduler",
+      "words": "cron schedule automation timer"
+    },
+    {
+      "title": "Scheduler: Open Full Workspace Tab",
+      "command": "tabs-names.toggle-scheduler-tab",
+      "group": "Scheduler",
+      "words": "schedule automation workspace"
+    },
+    {
+      "title": "Scheduler: Refresh Jobs",
+      "command": "scheduler.refresh",
+      "group": "Scheduler",
+      "words": "reload schedule"
+    }
+  ]
+}

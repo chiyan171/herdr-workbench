@@ -418,6 +418,13 @@
                           "content": {
                             "mod": "session-manager"
                           }
+                        },
+                        {
+                          "id": "scheduler",
+                          "type": "block",
+                          "content": {
+                            "mod": "scheduler"
+                          }
                         }
                       ]
                     }

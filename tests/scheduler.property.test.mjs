@@ -1,0 +1,283 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  buildInteractiveResumeArgv,
+  buildRunSpec,
+  computeNextRuns,
+  describeSchedule,
+  extractSessionIdFromOutput,
+  matchesSchedule,
+  parseCronExpr,
+  parseDaysOfMonthText,
+  parseTimesText,
+  parseWindowsText,
+  validateSchedule,
+} from "../overlay/mods/scheduler/schedule-engine.js";
+import { createSchedulerDaemon } from "../overlay/mods/scheduler/scheduler-daemon.mjs";
+
+test("SC1: non-contiguous windows + extraTimes + non-contiguous weekdays strictly skip gaps", () => {
+  const sched = {
+    mode: "windows",
+    daysOfWeek: [1, 3, 5], // Mon, Wed, Fri
+    windows: parseWindowsText("09:00-11:30, 13:30-18:00"),
+    everyMinutes: 30,
+    extraTimes: parseTimesText("20:30"),
+  };
+  assert.equal(validateSchedule(sched), null);
+  assert.deepEqual(sched.windows, [
+    { start: "09:00", end: "11:30" },
+    { start: "13:30", end: "18:00" },
+  ]);
+
+  // Monday 2026-12-07 08:50 local time
+  const start = new Date(2026, 11, 7, 8, 50, 0, 0).getTime();
+  const runs = computeNextRuns(sched, start, 20);
+  assert.equal(runs.length, 20);
+
+  for (let i = 0; i < runs.length; i++) {
+    if (i > 0) assert.ok(runs[i] > runs[i - 1], "runs must be strictly monotonic");
+    const d = new Date(runs[i]);
+    assert.ok([1, 3, 5].includes(d.getDay()), `must only run Mon/Wed/Fri, got day=${d.getDay()}`);
+    const mins = d.getHours() * 60 + d.getMinutes();
+    const inWin1 = mins >= 540 && mins <= 690 && (mins - 540) % 30 === 0;
+    const inWin2 = mins >= 810 && mins <= 1080 && (mins - 810) % 30 === 0;
+    const isExtra = mins === 20 * 60 + 30;
+    assert.ok(inWin1 || inWin2 || isExtra, `unexpected trigger minute ${d.getHours()}:${d.getMinutes()}`);
+    assert.equal(matchesSchedule(sched, d), true);
+  }
+
+  // First 6 triggers on Mon morning: 09:00..11:30; 7th jumps over lunch to 13:30
+  const seventh = new Date(runs[6]);
+  assert.equal(seventh.getHours(), 13);
+  assert.equal(seventh.getMinutes(), 30);
+
+  // 17th trigger (index 16) is extraTime 20:30 on Monday; 18th jumps over Tuesday to Wednesday 09:00
+  const extra = new Date(runs[16]);
+  assert.equal(extra.getDay(), 1);
+  assert.equal(extra.getHours(), 20);
+  assert.equal(extra.getMinutes(), 30);
+
+  const wedFirst = new Date(runs[17]);
+  assert.equal(wedFirst.getDay(), 3);
+  assert.equal(wedFirst.getHours(), 9);
+  assert.equal(wedFirst.getMinutes(), 0);
+});
+
+test("SC2: times (non-contiguous daysOfMonth), interval, once, multi-line cron & validation", () => {
+  // Multi-times on specific days of month across month boundary
+  const domSched = {
+    mode: "times",
+    daysOfWeek: [],
+    daysOfMonth: parseDaysOfMonthText("1, 15, 28"),
+    times: parseTimesText("09:00, 18:30"),
+  };
+  assert.equal(validateSchedule(domSched), null);
+  const start = new Date(2026, 0, 27, 23, 0, 0, 0).getTime(); // Jan 27 23:00
+  const domRuns = computeNextRuns(domSched, start, 4);
+  assert.equal(domRuns.length, 4);
+  assert.deepEqual(
+    domRuns.map((t) => { const d = new Date(t); return `${d.getMonth() + 1}-${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; }),
+    ["1-28 9:00", "1-28 18:30", "2-1 9:00", "2-1 18:30"],
+  );
+
+  // Multi-line cron union
+  const cronSched = { mode: "cron", expr: "0 9 * * 1-5\n30 20 * * 1,3,5" };
+  assert.equal(validateSchedule(cronSched), null);
+  assert.equal(parseCronExpr(cronSched.expr).length, 2);
+  const monStart = new Date(2026, 11, 7, 8, 0, 0, 0).getTime();
+  const cronRuns = computeNextRuns(cronSched, monStart, 4);
+  assert.deepEqual(
+    cronRuns.map((t) => { const d = new Date(t); return `${d.getDay()}@${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`; }),
+    ["1@9:00", "1@20:30", "2@9:00", "3@9:00"],
+  );
+
+  // Interval
+  const intSched = { mode: "interval", everyMinutes: 45, daysOfWeek: [0, 1, 2, 3, 4, 5, 6] };
+  assert.equal(validateSchedule(intSched), null);
+  const intRuns = computeNextRuns(intSched, monStart, 3);
+  assert.equal(intRuns[1] - intRuns[0], 45 * 60000);
+  assert.equal(intRuns[2] - intRuns[1], 45 * 60000);
+
+  // Once
+  const futureOnce = { mode: "once", at: "2027-01-02 10:15" };
+  assert.equal(validateSchedule(futureOnce), null);
+  assert.equal(computeNextRuns(futureOnce, monStart, 5).length, 1);
+
+  // Validation rejects invalid schedules
+  assert.ok(validateSchedule({ mode: "windows", daysOfWeek: [], windows: [] }));
+  assert.ok(validateSchedule({ mode: "cron", expr: "invalid cron" }));
+  assert.ok(validateSchedule({ mode: "once", at: "not-a-date" }));
+  assert.ok(describeSchedule(domSched).includes("1,15,28"));
+});
+
+test("SC3: buildRunSpec enforces single-session across all 5 CLIs + extractSessionIdFromOutput", () => {
+  // Claude: first run uses --session-id, second run uses --resume
+  const c1 = buildRunSpec({
+    agent: "claude", sessionMode: "single-session", sessionId: "11111111-1111-4111-8111-111111111111",
+    sessionInitialized: false, yolo: true, prompt: "check PRs",
+  });
+  assert.equal(c1.bin, "claude");
+  assert.ok(c1.args.includes("--session-id"));
+  assert.ok(!c1.args.includes("--resume"));
+  assert.ok(c1.args.includes("--dangerously-skip-permissions"));
+
+  const c2 = buildRunSpec({
+    agent: "claude", sessionMode: "single-session", sessionId: "11111111-1111-4111-8111-111111111111",
+    sessionInitialized: true, yolo: true, prompt: "check PRs again",
+  });
+  assert.ok(c2.args.includes("--resume"));
+  assert.ok(!c2.args.includes("--session-id"));
+
+  // Claude ephemeral: --no-session-persistence
+  const cEph = buildRunSpec({ agent: "claude", sessionMode: "ephemeral", prompt: "one-off" });
+  assert.ok(cEph.args.includes("--no-session-persistence"));
+
+  // Antigravity (agy): --conversation on reuse
+  const agy2 = buildRunSpec({
+    agent: "antigravity", sessionMode: "single-session", sessionId: "conv-abcdef12",
+    sessionInitialized: true, yolo: true, prompt: "audit",
+  });
+  assert.equal(agy2.bin, "agy");
+  assert.ok(agy2.args.includes("--conversation"));
+  assert.ok(agy2.args.includes("conv-abcdef12"));
+
+  // Codex: exec --json first, exec resume --json <id> second
+  const cx1 = buildRunSpec({ agent: "codex", sessionMode: "single-session", sessionId: null, sessionInitialized: false, prompt: "p1" });
+  assert.equal(cx1.bin, "codex");
+  assert.deepEqual(cx1.args.slice(0, 2), ["exec", "--json"]);
+  const cx2 = buildRunSpec({ agent: "codex", sessionMode: "single-session", sessionId: "thr_12345678", sessionInitialized: true, prompt: "p2" });
+  assert.deepEqual(cx2.args.slice(0, 3), ["exec", "resume", "--json"]);
+  assert.ok(cx2.args.includes("thr_12345678"));
+
+  // OpenCode & Pi
+  const oc2 = buildRunSpec({ agent: "opencode", sessionMode: "single-session", sessionId: "ses_abc12345", sessionInitialized: true, prompt: "p" });
+  assert.equal(oc2.bin, "opencode");
+  assert.ok(oc2.args.includes("--session"));
+  const pi1 = buildRunSpec({ agent: "pi", sessionMode: "single-session", sessionId: "pi_abc12345", sessionInitialized: false, name: "daily", prompt: "p" });
+  assert.equal(pi1.bin, "pi");
+  assert.ok(pi1.args.includes("--session-id"));
+
+  // Session ID extraction from JSON, NDJSON, and banner text
+  assert.equal(extractSessionIdFromOutput("claude", '{"type":"result","session_id":"uuid-12345678","result":"ok"}'), "uuid-12345678");
+  assert.equal(extractSessionIdFromOutput("codex", '{"type":"thread.started","thread_id":"thr_98765432"}\n{"type":"turn.completed"}'), "thr_98765432");
+  assert.equal(extractSessionIdFromOutput("antigravity", '{"conversation_id":"conv-deadbeef"}'), "conv-deadbeef");
+  assert.equal(extractSessionIdFromOutput("opencode", '{"part":{"sessionID":"ses_feed1234"}}'), "ses_feed1234");
+});
+
+test("SC4: buildInteractiveResumeArgv wraps in login zsh with safe quoting & codex --no-daemon", () => {
+  const argvCodex = buildInteractiveResumeArgv({ agent: "codex", sessionId: "thr_12345678", yolo: true });
+  assert.equal(argvCodex[0], "/bin/zsh");
+  assert.equal(argvCodex[1], "-ilc");
+  assert.ok(argvCodex[2].includes("codex --no-daemon"));
+  assert.ok(argvCodex[2].includes("resume thr_12345678"));
+  assert.ok(argvCodex[2].endsWith("; exec /bin/zsh -il"));
+
+  const argvOc = buildInteractiveResumeArgv({ agent: "opencode", sessionId: "ses_123456", cwd: "/tmp/my dir's/proj" });
+  assert.ok(argvOc[2].includes("'/tmp/my dir'\\''s/proj'"));
+
+  assert.deepEqual(buildInteractiveResumeArgv({ agent: "shell", sessionId: "x" }), []);
+  assert.deepEqual(buildInteractiveResumeArgv({ agent: "claude", sessionId: null }), []);
+});
+
+test("SC5: real scheduler-daemon e2e auth, 400 validation, shell run, precheck skip, overlap skip & reset-session", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sched-test-"));
+  const stateFile = path.join(tmp, "daemon.json");
+  const daemon = await createSchedulerDaemon({ stateFile, dataRoot: tmp, disableTick: true });
+
+  const req = async (method, ep, body, tok = daemon.token) => {
+    const r = await fetch(`http://${daemon.host}${ep}`, {
+      method,
+      headers: {
+        ...(tok ? { "x-sched-token": tok } : {}),
+        ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
+      },
+      body: method === "POST" ? (typeof body === "string" ? body : JSON.stringify(body)) : undefined,
+    });
+    return { status: r.status, data: await r.json().catch(() => ({})) };
+  };
+
+  try {
+    // 1. Auth enforcement
+    assert.equal((await req("GET", "/health", null, "wrong")).status, 401);
+    const health = await req("GET", "/health");
+    assert.equal(health.status, 200);
+    assert.equal(health.data.ok, true);
+
+    // 2. Malformed JSON -> 400
+    assert.equal((await req("POST", "/jobs/save", "{bad json")).status, 400);
+
+    // 3. Invalid schedule -> 400
+    const badSched = await req("POST", "/jobs/save", {
+      name: "bad", prompt: "echo hi", agent: "shell",
+      schedule: { mode: "cron", expr: "not valid" },
+    });
+    assert.equal(badSched.status, 400);
+
+    // 4. Save valid shell job & run with wait
+    const saved = await req("POST", "/jobs/save", {
+      name: "shell-smoke",
+      cwd: tmp,
+      agent: "shell",
+      prompt: "echo SCHED_OK_42",
+      schedule: { mode: "interval", everyMinutes: 30, daysOfWeek: [0, 1, 2, 3, 4, 5, 6] },
+    });
+    assert.equal(saved.status, 200);
+    const jobId = saved.data.job.id;
+
+    const runRes = await req("POST", "/jobs/run", { id: jobId, wait: true });
+    assert.equal(runRes.status, 200);
+    assert.equal(runRes.data.status, "ok");
+    assert.ok(runRes.data.record.summary.includes("SCHED_OK_42"));
+
+    // 5. Run history persisted in JSONL
+    const runsRes = await req("POST", "/jobs/runs", { id: jobId, limit: 10 });
+    assert.equal(runsRes.status, 200);
+    assert.equal(runsRes.data.runs.length, 1);
+    assert.equal(runsRes.data.runs[0].status, "ok");
+
+    // 6. Precheck failure skips cleanly when respectPrecheck=true
+    await req("POST", "/jobs/save", {
+      id: jobId,
+      name: "shell-smoke",
+      cwd: tmp,
+      agent: "shell",
+      precheck: "exit 1",
+      prompt: "echo SHOULD_NOT_RUN",
+      schedule: { mode: "interval", everyMinutes: 30, daysOfWeek: [0, 1, 2, 3, 4, 5, 6] },
+    });
+    const skipped = await req("POST", "/jobs/run", { id: jobId, wait: true, respectPrecheck: true });
+    assert.equal(skipped.data.status, "skipped_precheck");
+
+    // 7. Concurrent overlap skip
+    const slowSaved = await req("POST", "/jobs/save", {
+      name: "slow-job",
+      cwd: tmp,
+      agent: "shell",
+      prompt: "sleep 0.4; echo SLOW_DONE",
+      schedule: { mode: "interval", everyMinutes: 30, daysOfWeek: [0, 1, 2, 3, 4, 5, 6] },
+    });
+    const slowId = slowSaved.data.job.id;
+    const p1 = daemon.executeJob(slowId, { manual: true });
+    const p2 = daemon.executeJob(slowId, { manual: true });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, "ok");
+    assert.equal(r2.status, "skipped_overlap");
+
+    // 8. Reset session clears sessionId & turnsInSession
+    const rst = await req("POST", "/jobs/reset-session", { id: jobId, hideOld: false });
+    assert.equal(rst.status, 200);
+    assert.equal(rst.data.job.sessionId, null);
+    assert.equal(rst.data.job.turnsInSession, 0);
+
+    // 9. jobs.json exists on disk and is valid JSON
+    const disk = JSON.parse(fs.readFileSync(path.join(tmp, "jobs.json"), "utf8"));
+    assert.equal(disk.jobs.length, 2);
+  } finally {
+    daemon.close(false);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

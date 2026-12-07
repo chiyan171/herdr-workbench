@@ -58,7 +58,7 @@ function savedPanels() {
 
 // names: each toolbar button's width with its label (its padding, icon, gap and text at 12.5 px),
 // and with only its icon, so the squeeze makes room for Power Tools' extra buttons.
-const TOOL_WIDTH = { browser: 122, editor: 71, files: 64, search: 78, sessions: 68, git: 54, changes: 86 };
+const TOOL_WIDTH = { browser: 122, editor: 71, files: 64, search: 78, sessions: 68, scheduler: 68, git: 54, changes: 86 };
 const TOOL_ICON_WIDTH = 32;
 const EDITOR_GAP = 4;
 // names: how far (px at zoom 1) the pointer moves with a tab held before it is a drag, so a plain
@@ -95,6 +95,10 @@ export default class Tabs extends View {
           this.togglePanel("sessions", cx);
         } else if (command === "toggle-sessions-tab" || command === "open-sessions-tab") {
           this.openToolTab("sessions", command === "open-sessions-tab" ? "open" : "toggle", cx);
+        } else if (command === "toggle-scheduler") {
+          this.togglePanel("scheduler", cx);
+        } else if (command === "toggle-scheduler-tab" || command === "open-scheduler-tab") {
+          this.openToolTab("scheduler", command === "open-scheduler-tab" ? "open" : "toggle", cx);
         } else if (this.hasEditor && (command === "toggle-editor" || command === "open-editor")) {
           this.openToolTab("editor", command === "open-editor" ? "open" : "toggle", cx);
         }
@@ -119,6 +123,9 @@ export default class Tabs extends View {
     } else if (kind === "sessions" && (dec.action === "select" || dec.action === "create")) {
       const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
       if (shownPanel(panel, body) === "sessions") this.choosePanel(space, null, cx);
+    } else if (kind === "scheduler" && (dec.action === "select" || dec.action === "create")) {
+      const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
+      if (shownPanel(panel, body) === "scheduler") this.choosePanel(space, null, cx);
     }
     if (dec.action === "select" || dec.action === "return") run("tab.select", { id: dec.tabId });
     else if (dec.action === "focus") {
@@ -384,7 +391,12 @@ export default class Tabs extends View {
     // and Editor (with File Editor installed and a tab selected) toggles a pane left of Files.
     const search = findNode(body, "search")?.content?.mod === "project-search";
     const hasSessions = findNode(body, "sessions")?.content?.mod === "session-manager";
-    const panelAllowed = hasSessions && !enabled.includes("sessions") ? [...enabled, "sessions"] : enabled;
+    const hasScheduler = findNode(body, "scheduler")?.content?.mod === "scheduler";
+    const panelAllowed = [
+      ...enabled,
+      ...(hasSessions && !enabled.includes("sessions") ? ["sessions"] : []),
+      ...(hasScheduler && !enabled.includes("scheduler") ? ["scheduler"] : []),
+    ];
     const git = findNode(body, "changes")?.content?.mod === "git-panel";
     const gitOpen = Boolean(git && selected && selectedPanes.some(p => p.mod === "git-panel"));
     const activeHtml = selected ? tabTools.activeHtmlForTab(fileTabs, selected) : null;
@@ -393,6 +405,7 @@ export default class Tabs extends View {
       enabled.includes("files") && "files",
       search && "search",
       hasSessions && "sessions",
+      hasScheduler && "scheduler",
       enabled.includes("changes") && (git ? "git" : "changes"),
     ].filter(Boolean);
     const windows = w?.platform === "windows";
@@ -544,6 +557,7 @@ export default class Tabs extends View {
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && search, el => el.child(panelButton("search", "Search", "mods/workspace-chrome/search.svg")))
         .when(panelIcons && hasSessions, el => el.child(panelButton("sessions", "会话", "mods/session-manager/sessions.svg")))
+        .when(panelIcons && hasScheduler, el => el.child(panelButton("scheduler", "定时", "mods/scheduler/scheduler.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(git
           ? toolButton("panel-changes", "Git", "mods/changes/changes.svg", gitOpen,
             (_e, cx) => this.openToolTab("git", "toggle", cx), gitOpen ? "Return from Git tab" : "Open Git in tab")

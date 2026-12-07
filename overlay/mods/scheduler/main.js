@@ -1,0 +1,786 @@
+// Herdr Scheduled Tasks (Orca + Claude-style Single-Session Scheduler).
+// - Persistent single-session execution across Claude, Antigravity (agy), Codex, OpenCode, Pi, and Shell.
+// - Non-contiguous time windows, multi-times, non-contiguous weekdays/month-days, intervals, one-shot, cron.
+// - Live Next 5 Runs preview, run history, one-click open bound session, and macOS LaunchAgent toggle.
+
+import { View, div, svg } from "gpui-kit";
+import {
+  v_flex, h_flex, Input, InputState, Textarea, TextareaState,
+  Scrollbar, v_virtual_list, VirtualListScrollHandle,
+} from "gpui-base";
+import {
+  appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, settings, spaces, terminals, theme,
+} from "herdr";
+import { mkdir, readFile, unlink } from "fs/promises";
+import {
+  AGENT_OPTIONS, SCHEDULE_PRESETS, SESSION_MODES, WEEKDAY_LABELS,
+  agentInfo, buildInteractiveResumeArgv, computeNextRuns, describeSchedule,
+  formatCountdown, formatRunTime, parseDaysOfMonthText, parseTimesText,
+  parseWindowsText, validateSchedule,
+} from "./schedule-engine.js";
+
+const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
+const WIDE_MIN = 760;
+const LEFT_W = 376;
+const CARD_H = 88;
+const RUN_ROW_H = 66;
+
+const dataRoot = () => `${appHome()}/data/scheduler`;
+const stateFile = () => `${dataRoot()}/daemon.json`;
+const daemonScript = () => `${appHome()}/mods/scheduler/scheduler-daemon.mjs`;
+
+let cachedNode = null;
+async function findNode() {
+  if (cachedNode) return cachedNode;
+  const r = await exec(
+    "sh",
+    ["-c", 'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; exit 1', "sched-node", home()],
+    { timeout: 3000 },
+  ).catch(() => null);
+  cachedNode = r?.code === 0 ? r.stdout.trim() : null;
+  return cachedNode;
+}
+
+function shouldRetryDaemonError(e) {
+  const code = e?.httpStatus;
+  return !code || code === 401;
+}
+
+async function readLiveDaemon() {
+  try {
+    const st = JSON.parse(await readFile(stateFile(), "utf8"));
+    if (st?.v !== 1 || !st.port || !st.token) return null;
+    const r = await fetch(`http://127.0.0.1:${st.port}/health`, {
+      headers: { "x-sched-token": st.token },
+    });
+    return r.ok ? st : null;
+  } catch { return null; }
+}
+
+let daemonBoot = null;
+async function ensureDaemon(sleepFn) {
+  const live = await readLiveDaemon();
+  if (live) return live;
+  if (!daemonBoot) {
+    daemonBoot = (async () => {
+      const node = await findNode();
+      if (!node) throw new Error("未找到 Node.js，无法启动定时任务守护进程");
+      await mkdir(dataRoot(), { recursive: true });
+      await exec(
+        "sh",
+        ["-c", 'nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "sched-boot", node, daemonScript(), stateFile(), dataRoot()],
+        { timeout: 5000 },
+      );
+      for (let i = 0; i < 40; i++) {
+        const ok = await readLiveDaemon();
+        if (ok) return ok;
+        if (sleepFn) await sleepFn(60);
+      }
+      throw new Error("scheduler-daemon 启动超时");
+    })().finally(() => { daemonBoot = null; });
+  }
+  return daemonBoot;
+}
+
+async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
+  const st = await ensureDaemon(sleepFn);
+  try {
+    const init = {
+      method,
+      headers: { "x-sched-token": st.token },
+    };
+    if (method === "POST") {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(payload ?? {});
+    }
+    const r = await fetch(`http://127.0.0.1:${st.port}${ep}`, init);
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const err = new Error(d?.error || `HTTP ${r.status}`);
+      err.httpStatus = r.status;
+      throw err;
+    }
+    return d;
+  } catch (e) {
+    if (retry && shouldRetryDaemonError(e)) {
+      await unlink(stateFile()).catch(() => {});
+      return daemonReq(method, ep, payload, false, sleepFn);
+    }
+    throw e;
+  }
+}
+
+function normalizeDir(p) {
+  return String(p ?? "").trim().replace(/\/+$/, "");
+}
+
+function baseName(p) {
+  const clean = normalizeDir(p);
+  if (!clean) return "~";
+  return clean.split("/").filter(Boolean).pop() || clean;
+}
+
+function activeSpaceFolder() {
+  const sp = (spaces() ?? []).find((s) => s.active);
+  if (sp && !sp.machine && sp.folder) return sp.folder;
+  const f = focused();
+  return f?.cwd || "";
+}
+
+function spaceForDir(dir) {
+  const target = normalizeDir(dir);
+  let best = null;
+  for (const sp of spaces() ?? []) {
+    if (sp.machine || !sp.folder) continue;
+    const f = normalizeDir(sp.folder);
+    if (target === f || target.startsWith(f + "/")) {
+      if (!best || f.length > normalizeDir(best.folder).length) best = sp;
+    }
+  }
+  return best;
+}
+
+function findLiveTerminalForJob(job) {
+  const terms = terminals() ?? [];
+  for (const tm of terms) {
+    if (job.liveTerminal && (tm.address === job.liveTerminal || tm.id === job.liveTerminal)) return tm;
+    if (job.sessionId) {
+      const hay = `${tm.command ?? ""} ${(tm.argv ?? []).join(" ")} ${tm.title ?? ""}`;
+      if (hay.includes(job.sessionId)) return tm;
+    }
+  }
+  return null;
+}
+
+function jumpToTerminal(term) {
+  const addr = String(term.address ?? term.id ?? "");
+  const pane = (panes() ?? []).find((p) => p.terminal && (p.terminal === addr || addr.endsWith("/" + p.terminal)));
+  if (pane) {
+    const sp = (spaces() ?? []).find((s) => (s.tabs ?? []).some((tb) => tb.id === pane.tab));
+    if (sp) run("space.select", { id: sp.id });
+    run("tab.select", { id: pane.tab });
+    run("pane.focus", { pane: pane.pane });
+  } else {
+    run("pane.focus", { terminal: addr });
+  }
+}
+
+function defaultOnceString() {
+  const d = new Date(Date.now() + 30 * 60000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export default class SchedulerView extends View {
+  init(_props, cx) {
+    const p = props() ?? {};
+    this.standalone = Boolean(p.standalone);
+    this.handle = cx.focus_handle();
+    this.listScroll = VirtualListScrollHandle.new();
+    this.runsScroll = VirtualListScrollHandle.new();
+    this.size = null;
+
+    this.jobs = [];
+    this.launchAgent = { supported: false, installed: false, loaded: false };
+    this.loading = false;
+    this.error = null;
+    this.scope = localStorage.getItem("sched.scope") || "all"; // "project" | "all"
+    if (this.scope !== "project" && this.scope !== "all") this.scope = "all";
+
+    this.view = "list"; // "list" | "edit" | "runs"
+    this.selectedId = null;
+    this.runs = [];
+    this.runsLoading = false;
+
+    // Editor form state
+    this.draft = null;
+    this.edName = InputState.new({ placeholder: "例如：每日 PR 巡检 / 晨报汇总" });
+    this.edCwd = InputState.new({ placeholder: "项目目录绝对路径（留空则使用家目录）" });
+    this.edWindows = InputState.new({ placeholder: "09:00-11:30, 13:30-18:00" });
+    this.edStep = InputState.new({ placeholder: "30" });
+    this.edExtra = InputState.new({ placeholder: "可选额外时刻，如 20:30, 22:00" });
+    this.edTimes = InputState.new({ placeholder: "09:00, 14:30, 20:00" });
+    this.edDom = InputState.new({ placeholder: "可选：每月几号，如 1, 15, 28（留空按星期）" });
+    this.edOnce = InputState.new({ placeholder: "YYYY-MM-DD HH:mm" });
+    this.edCron = TextareaState.new({ placeholder: "每行一条 5 段 Cron，如：\n0,30 9-11,14-18 * * 1,3,5", rows: 2 });
+    this.edPrompt = TextareaState.new({ placeholder: "定时执行时发送给 Agent 的提示词（同一会话将持续保留上下文）…", rows: 4 });
+    this.edPrecheck = InputState.new({ placeholder: "可选前置检查 Shell 命令（退出 0 才运行，非 0 跳过）" });
+    this.edMaxTurns = InputState.new({ placeholder: "0（永不轮换）" });
+
+    for (const st of [this.edWindows, this.edStep, this.edExtra, this.edTimes, this.edDom, this.edOnce, this.edCron]) {
+      st.on("change", (_e, cx) => cx.notify());
+    }
+
+    if (checking()) return;
+
+    this.refresh(cx);
+    cx.timer.every(5000, (cx) => this.refresh(cx, { silent: true }));
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "refresh") this.refresh(cx);
+        else if (cmd === "new") this.openNewEditor(cx);
+      }
+    });
+  }
+
+  refresh(cx, { silent = false } = {}) {
+    if (checking()) return;
+    cx.spawn(async (cx) => {
+      if (!silent) { this.loading = true; this.error = null; cx.notify(); }
+      try {
+        const res = await daemonReq("GET", "/jobs", null, true, (ms) => cx.sleep(ms));
+        this.jobs = Array.isArray(res?.jobs) ? res.jobs : [];
+        if (res?.launchAgent) this.launchAgent = res.launchAgent;
+        this.error = null;
+        if (this.selectedId && !this.jobs.some((j) => j.id === this.selectedId)) {
+          this.selectedId = this.jobs[0]?.id ?? null;
+        }
+      } catch (e) {
+        if (!silent || !this.jobs.length) this.error = String(e?.message ?? e);
+      } finally {
+        this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  loadRuns(jobId, cx) {
+    this.selectedId = jobId;
+    this.view = "runs";
+    this.runsLoading = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await daemonReq("POST", "/jobs/runs", { id: jobId, limit: 50 }, true, (ms) => cx.sleep(ms));
+        if (this.selectedId === jobId) this.runs = Array.isArray(res?.runs) ? res.runs : [];
+      } catch (e) {
+        notify({ title: "读取运行日志失败", body: String(e?.message ?? e), level: "error" });
+      } finally {
+        this.runsLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  applyScheduleToInputs(sched) {
+    const s = sched || SCHEDULE_PRESETS[0].schedule;
+    this.draft.mode = s.mode || "windows";
+    this.draft.daysOfWeek = Array.isArray(s.daysOfWeek) ? [...s.daysOfWeek] : [1, 2, 3, 4, 5];
+    this.edWindows.set_value((s.windows || []).map((w) => `${w.start}-${w.end}`).join(", "));
+    this.edStep.set_value(String(s.everyMinutes || 30));
+    this.edExtra.set_value((s.extraTimes || []).join(", "));
+    this.edTimes.set_value((s.times || ["09:00"]).join(", "));
+    this.edDom.set_value((s.daysOfMonth || []).join(", "));
+    this.edOnce.set_value(s.at || defaultOnceString());
+    this.edCron.set_value(s.expr || "0,30 9-11,14-18 * * 1,3,5");
+  }
+
+  openNewEditor(cx) {
+    this.draft = {
+      id: null,
+      agent: "claude",
+      sessionMode: "single-session",
+      yolo: true,
+      mode: "windows",
+      daysOfWeek: [1, 2, 3, 4, 5],
+    };
+    this.edName.set_value("");
+    this.edCwd.set_value(activeSpaceFolder() || home());
+    this.edPrompt.set_value("");
+    this.edPrecheck.set_value("");
+    this.edMaxTurns.set_value("0");
+    this.applyScheduleToInputs(SCHEDULE_PRESETS[0].schedule);
+    this.view = "edit";
+    this.edName.focus();
+    cx.notify();
+  }
+
+  openEditJob(job, cx) {
+    if (!job) return;
+    this.selectedId = job.id;
+    this.draft = {
+      id: job.id,
+      agent: job.agent || "claude",
+      sessionMode: job.sessionMode || "single-session",
+      yolo: job.yolo !== false,
+      mode: job.schedule?.mode || "windows",
+      daysOfWeek: Array.isArray(job.schedule?.daysOfWeek) ? [...job.schedule.daysOfWeek] : [1, 2, 3, 4, 5],
+    };
+    this.edName.set_value(job.name || "");
+    this.edCwd.set_value(job.cwd || "");
+    this.edPrompt.set_value(job.prompt || "");
+    this.edPrecheck.set_value(job.precheck || "");
+    this.edMaxTurns.set_value(String(job.maxTurnsPerSession || 0));
+    this.applyScheduleToInputs(job.schedule);
+    this.view = "edit";
+    cx.notify();
+  }
+
+  buildDraftSchedule() {
+    if (!this.draft) return SCHEDULE_PRESETS[0].schedule;
+    const mode = this.draft.mode;
+    const daysOfWeek = [...new Set(this.draft.daysOfWeek)].sort((a, b) => a - b);
+    if (mode === "windows") {
+      return {
+        mode: "windows",
+        daysOfWeek,
+        windows: parseWindowsText(this.edWindows.value()),
+        everyMinutes: Number(this.edStep.value().trim()) || 30,
+        extraTimes: parseTimesText(this.edExtra.value()),
+      };
+    }
+    if (mode === "times") {
+      return {
+        mode: "times",
+        daysOfWeek,
+        daysOfMonth: parseDaysOfMonthText(this.edDom.value()),
+        times: parseTimesText(this.edTimes.value()),
+      };
+    }
+    if (mode === "interval") {
+      return {
+        mode: "interval",
+        everyMinutes: Number(this.edStep.value().trim()) || 30,
+        daysOfWeek,
+      };
+    }
+    if (mode === "once") {
+      return { mode: "once", at: this.edOnce.value().trim() };
+    }
+    return { mode: "cron", expr: this.edCron.value().trim() };
+  }
+
+  saveDraft(cx) {
+    if (!this.draft) return;
+    const schedule = this.buildDraftSchedule();
+    const err = validateSchedule(schedule);
+    if (err) {
+      notify({ title: "调度配置无效", body: err, level: "warning" });
+      return;
+    }
+    const prompt = this.edPrompt.value().trim();
+    if (!prompt) {
+      notify({ title: "Prompt 不能为空", body: "请输入定时任务要发送给 Agent 的提示词。", level: "warning" });
+      return;
+    }
+    const payload = {
+      id: this.draft.id || undefined,
+      name: this.edName.value().trim() || "未命名定时任务",
+      cwd: this.edCwd.value().trim(),
+      agent: this.draft.agent,
+      sessionMode: this.draft.sessionMode,
+      yolo: this.draft.yolo,
+      maxTurnsPerSession: Math.max(0, Number(this.edMaxTurns.value().trim()) || 0),
+      prompt,
+      precheck: this.edPrecheck.value().trim(),
+      schedule,
+    };
+    cx.spawn(async (cx) => {
+      try {
+        const res = await daemonReq("POST", "/jobs/save", payload, true, (ms) => cx.sleep(ms));
+        this.selectedId = res?.job?.id ?? this.selectedId;
+        this.view = "list";
+        notify({ title: "已保存定时任务", body: payload.name, level: "info", timeout: 2200 });
+        this.refresh(cx);
+      } catch (e) {
+        notify({ title: "保存失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  toggleJob(job, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        await daemonReq("POST", "/jobs/toggle", { id: job.id }, true, (ms) => cx.sleep(ms));
+        this.refresh(cx, { silent: true });
+      } catch (e) {
+        notify({ title: "切换状态失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  runOrStopJob(job, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        if (job.running) {
+          await daemonReq("POST", "/jobs/stop", { id: job.id }, true, (ms) => cx.sleep(ms));
+          notify({ title: "已发送停止信号", body: job.name, level: "info", timeout: 2000 });
+        } else {
+          await daemonReq("POST", "/jobs/run", { id: job.id }, true, (ms) => cx.sleep(ms));
+          notify({ title: "已触发立即执行", body: `${job.name}（同一会话内执行）`, level: "info", timeout: 2200 });
+        }
+        this.refresh(cx, { silent: true });
+      } catch (e) {
+        notify({ title: "执行失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  resetSession(job, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        await daemonReq("POST", "/jobs/reset-session", { id: job.id, hideOld: true }, true, (ms) => cx.sleep(ms));
+        notify({ title: "已重置绑定会话", body: `${job.name} 下次执行将开启新会话，旧会话已自动归档隐藏。`, level: "info", timeout: 2600 });
+        this.refresh(cx, { silent: true });
+      } catch (e) {
+        notify({ title: "重置会话失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  deleteJob(job, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        await daemonReq("POST", "/jobs/delete", { id: job.id }, true, (ms) => cx.sleep(ms));
+        if (this.selectedId === job.id) { this.selectedId = null; this.view = "list"; }
+        this.refresh(cx, { silent: true });
+      } catch (e) {
+        notify({ title: "删除失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  toggleLaunchAgent(cx) {
+    const next = !(this.launchAgent?.installed && this.launchAgent?.loaded);
+    cx.spawn(async (cx) => {
+      try {
+        const res = await daemonReq("POST", "/launchagent", { enabled: next }, true, (ms) => cx.sleep(ms));
+        if (res?.launchAgent) this.launchAgent = res.launchAgent;
+        notify({
+          title: next ? "已开启后台常驻自启" : "已关闭后台常驻自启",
+          body: next ? "关闭 Herdr 窗口或重启 Mac 后定时任务仍会照常执行。" : "仅在 Herdr 运行期间执行定时任务。",
+          level: "info",
+          timeout: 3000,
+        });
+        cx.notify();
+      } catch (e) {
+        notify({ title: "LaunchAgent 切换失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  openJobSession(job, cx) {
+    const live = findLiveTerminalForJob(job);
+    if (live) {
+      jumpToTerminal(live);
+      return;
+    }
+    if (!job.sessionId) {
+      notify({ title: "尚未建立持久会话", body: "请先点击「运行」执行一次，系统会自动绑定持久会话。", level: "warning" });
+      return;
+    }
+    const argv = buildInteractiveResumeArgv(job);
+    if (!argv.length) {
+      notify({ title: "不支持交互打开", body: `${job.agent} 任务无交互会话可恢复，请查看运行日志。`, level: "info" });
+      return;
+    }
+    const dir = normalizeDir(job.cwd) || home();
+    const name = `[定时] ${job.name}`.slice(0, 44);
+    const sp = spaceForDir(dir);
+    if (sp) {
+      run("space.select", { id: sp.id });
+      run("tab.new", { space: sp.id, folder: dir, argv, name });
+    } else {
+      const curSp = (spaces() ?? []).find((s) => s.active && !s.machine);
+      if (curSp) run("tab.new", { space: curSp.id, folder: dir, argv, name });
+      else run("space.new", { folder: dir, argv, tab: name });
+    }
+    cx.notify();
+  }
+
+  filteredJobs() {
+    if (this.scope !== "project") return this.jobs;
+    const cur = normalizeDir(activeSpaceFolder());
+    if (!cur) return this.jobs;
+    return this.jobs.filter((j) => {
+      const jc = normalizeDir(j.cwd);
+      return jc && (jc === cur || jc.startsWith(cur + "/") || cur.startsWith(jc + "/"));
+    });
+  }
+
+  jobCard(t, job, rowW) {
+    const info = agentInfo(job.agent);
+    const badgeColor = t[info.colorKey] ?? t.muted;
+    const sel = this.selectedId === job.id;
+    const statusMap = {
+      ok: { text: "成功", color: t.ansi2 },
+      error: { text: "失败", color: t.ansi1 },
+      skipped_precheck: { text: "预检跳过", color: t.muted },
+      skipped_overlap: { text: "重叠跳过", color: t.blocked },
+    };
+    const st = job.running
+      ? { text: "运行中", color: t.accent }
+      : (statusMap[job.lastStatus] || { text: "待执行", color: t.dim });
+
+    const btn = (id, label, tip, fn, color = t.muted) => h_flex().id(id).h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer()
+      .text_size(10).text_color(color).hover((x) => x.bg(t.selected).text_color(color === t.ansi1 ? t.ansi1 : t.foreground)).tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); })
+      .child(label);
+
+    const sidShort = job.sessionId ? job.sessionId.slice(0, 8) : null;
+    const sessLabel = job.sessionMode === "ephemeral"
+      ? "无痕模式"
+      : job.sessionMode === "live-terminal"
+        ? "实时终端"
+        : sidShort
+          ? `会话 ${sidShort} · ${job.turnsInSession || 0}轮`
+          : "单一会话 · 待首轮";
+
+    return v_flex().id(`sc-job-${job.id}`).w(rowW > 0 ? rowW : "auto").max_w_full().min_w(0).h(CARD_H).flex_none()
+      .px(10).py(7).gap(4).rounded(7).cursor_pointer().border_b(1).border_color(t.border)
+      .when(sel, (e) => e.bg(t.selected + "88"))
+      .when(!sel, (e) => e.hover((x) => x.bg(t.hover)))
+      .on_click((_e, cx) => this.loadRuns(job.id, cx))
+      // Row 1: enable pill + name + agent + status + countdown
+      .child(h_flex().w_full().min_w(0).gap(5).items_center()
+        .child(h_flex().id(`sc-en-${job.id}`).flex_none().h(17).px(5).items_center().rounded(4).cursor_pointer()
+          .bg(job.enabled ? t.ansi2 + "22" : t.raised).text_size(9.5).font_semibold().text_color(job.enabled ? t.ansi2 : t.dim)
+          .tooltip(job.enabled ? "点击暂停" : "点击启用")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); this.toggleJob(job, cx); })
+          .child(job.enabled ? "开" : "停"))
+        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(badgeColor + "20").text_size(9.5).font_medium().text_color(badgeColor).child(info.badge))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(job.enabled ? t.foreground : t.dim).child(job.name))
+        .child(div().flex_none().text_size(10).text_color(st.color).child(st.text))
+        .child(div().flex_none().text_size(10).text_color(t.muted).child(job.enabled ? formatCountdown(job.nextRunAt) : "已暂停")))
+      // Row 2: schedule + project + bound session
+      .child(h_flex().w_full().min_w(0).gap(6).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(describeSchedule(job.schedule)))
+        .child(div().flex_none().px(5).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(baseName(job.cwd)))
+        .child(div().flex_none().text_size(9.5).text_color(sidShort ? t.accent : t.dim).child(sessLabel)))
+      // Row 3: quick actions
+      .child(h_flex().w_full().min_w(0).gap(2).items_center()
+        .child(btn(`sc-run-${job.id}`, job.running ? "■ 停止" : "▶ 运行", job.running ? "停止当前执行" : "立即在绑定会话中执行一次", (cx) => this.runOrStopJob(job, cx), job.running ? t.ansi1 : t.ansi2))
+        .when(job.agent !== "shell" && job.sessionMode !== "ephemeral", (e) =>
+          e.child(btn(`sc-open-${job.id}`, "💬 打开会话", "在 Herdr 标签中直接打开该定时任务的持久会话", (cx) => this.openJobSession(job, cx), t.accent)))
+        .when(Boolean(job.sessionId), (e) =>
+          e.child(btn(`sc-rst-${job.id}`, "↻ 重置", "归档旧会话并在下次执行时开启新会话", (cx) => this.resetSession(job, cx))))
+        .child(btn(`sc-log-${job.id}`, "日志", "查看运行记录与输出", (cx) => this.loadRuns(job.id, cx)))
+        .child(btn(`sc-ed-${job.id}`, "编辑", "编辑定时规则与提示词", (cx) => this.openEditJob(job, cx)))
+        .child(div().flex_1())
+        .child(btn(`sc-del-${job.id}`, "删除", "删除此定时任务", (cx) => this.deleteJob(job, cx), t.ansi1)));
+  }
+
+  editorPane(t, isWide) {
+    if (!this.draft) return div().flex_1().p(16).text_size(12).text_color(t.dim).child("点击「+ 新建」创建定时任务，或从左侧选择任务。");
+    const sched = this.buildDraftSchedule();
+    const validErr = validateSchedule(sched);
+    const previewRuns = validErr ? [] : computeNextRuns(sched, Date.now(), 5);
+
+    const pill = (id, label, on, fn) => h_flex().id(id).h(22).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+      .when(on, (e) => e.bg(t.accent + "26").text_color(t.accent).font_medium().border_1().border_color(t.accent + "66"))
+      .when(!on, (e) => e.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_click((_e, cx) => { fn(); cx.notify(); })
+      .child(label);
+
+    const label = (txt) => div().text_size(11).font_medium().text_color(t.muted).child(txt);
+    const inputBox = (st) => h_flex().h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+      .child(Input.new(st).flex_1().min_w(0).text_size(12).text_color(t.foreground));
+
+    const mode = this.draft.mode;
+    const toggleDay = (d) => {
+      const s = new Set(this.draft.daysOfWeek);
+      if (s.has(d)) s.delete(d); else s.add(d);
+      this.draft.daysOfWeek = [...s].sort((a, b) => a - b);
+    };
+
+    return v_flex().flex_1().min_w(0).min_h(0).overflow_y_scroll().p(12).gap(10)
+      // Top bar
+      .child(h_flex().flex_none().gap(8).items_center()
+        .when(!isWide, (e) => e.child(pill("sc-ed-back", "← 返回", false, () => { this.view = "list"; })))
+        .child(div().font_semibold().text_size(13).child(this.draft.id ? "编辑定时任务" : "新建定时任务"))
+        .child(div().flex_1())
+        .child(pill("sc-ed-cancel", "取消", false, () => { this.view = "list"; }))
+        .child(h_flex().id("sc-ed-save").h(24).px(12).flex_none().items_center().rounded(6).cursor_pointer()
+          .bg(t.accent).text_size(11.5).font_semibold().text_color(t.background)
+          .on_click((_e, cx) => this.saveDraft(cx))
+          .child("保存任务")))
+      // Presets
+      .child(v_flex().flex_none().gap(4)
+        .child(label("快捷模板（一键填充）"))
+        .child(h_flex().gap(4).flex_wrap()
+          .children(SCHEDULE_PRESETS.map((pr) => pill(`sc-pr-${pr.id}`, pr.label, false, () => this.applyScheduleToInputs(pr.schedule))))))
+      // Name & CWD
+      .child(v_flex().flex_none().gap(4).child(label("任务名称")).child(inputBox(this.edName)))
+      .child(v_flex().flex_none().gap(4).child(label("工作目录（项目路径）")).child(inputBox(this.edCwd)))
+      // Agent selector
+      .child(v_flex().flex_none().gap(4)
+        .child(label("执行 Agent CLI"))
+        .child(h_flex().gap(4).flex_wrap()
+          .children(AGENT_OPTIONS.map((a) => pill(`sc-ag-${a.id}`, a.label, this.draft.agent === a.id, () => { this.draft.agent = a.id; })))))
+      // Session mode + YOLO + maxTurns
+      .child(v_flex().flex_none().gap(4)
+        .child(label("会话策略（推荐「单一持久会话」，绝不污染会话列表）"))
+        .child(h_flex().gap(4).flex_wrap()
+          .children(SESSION_MODES.map((m) => pill(`sc-sm-${m.id}`, m.label, this.draft.sessionMode === m.id, () => { this.draft.sessionMode = m.id; })))
+          .child(pill("sc-yolo", this.draft.yolo ? "自动放行权限: 开" : "自动放行权限: 关", this.draft.yolo, () => { this.draft.yolo = !this.draft.yolo; }))))
+      // Schedule mode selector
+      .child(v_flex().flex_none().gap(6).p(10).rounded(8).bg(t.raised + "88").border_1().border_color(t.border)
+        .child(label("调度时间设定（支持非连续时段、多时刻、自定义星期/日期、Cron）"))
+        .child(h_flex().gap(4).flex_wrap()
+          .child(pill("sc-m-win", "多时段+步长", mode === "windows", () => { this.draft.mode = "windows"; }))
+          .child(pill("sc-m-tim", "多时刻", mode === "times", () => { this.draft.mode = "times"; }))
+          .child(pill("sc-m-int", "固定间隔", mode === "interval", () => { this.draft.mode = "interval"; }))
+          .child(pill("sc-m-one", "一次性", mode === "once", () => { this.draft.mode = "once"; }))
+          .child(pill("sc-m-crn", "Cron 表达式", mode === "cron", () => { this.draft.mode = "cron"; })))
+        // Weekday selector for windows / times / interval
+        .when(mode === "windows" || mode === "times" || mode === "interval", (e) => e.child(v_flex().gap(4)
+          .child(h_flex().gap(4).items_center().flex_wrap()
+            .child(div().text_size(10.5).text_color(t.dim).child("星期:"))
+            .children(WEEKDAY_LABELS.map((w, idx) => pill(`sc-wd-${idx}`, `周${w}`, this.draft.daysOfWeek.includes(idx), () => toggleDay(idx))))
+            .child(pill("sc-wd-wk", "工作日", false, () => { this.draft.daysOfWeek = [1, 2, 3, 4, 5]; }))
+            .child(pill("sc-wd-all", "每天", false, () => { this.draft.daysOfWeek = [0, 1, 2, 3, 4, 5, 6]; })))))
+        // Mode-specific fields
+        .when(mode === "windows", (e) => e
+          .child(v_flex().gap(3).child(label("非连续时间段（逗号分隔，如 09:00-11:30, 13:30-18:00）")).child(inputBox(this.edWindows)))
+          .child(h_flex().gap(8)
+            .child(v_flex().w(120).gap(3).child(label("步长(分钟)")).child(inputBox(this.edStep)))
+            .child(v_flex().flex_1().min_w(0).gap(3).child(label("额外触发时刻（可选，如 20:30）")).child(inputBox(this.edExtra)))))
+        .when(mode === "times", (e) => e
+          .child(v_flex().gap(3).child(label("多个时刻（逗号分隔，如 09:00, 14:30, 20:00）")).child(inputBox(this.edTimes)))
+          .child(v_flex().gap(3).child(label("每月指定日期（可选，如 1, 15, 28；留空则按上方星期）")).child(inputBox(this.edDom))))
+        .when(mode === "interval", (e) => e
+          .child(v_flex().w(160).gap(3).child(label("每隔 N 分钟执行一次")).child(inputBox(this.edStep))))
+        .when(mode === "once", (e) => e
+          .child(v_flex().gap(3).child(label("指定执行时间（YYYY-MM-DD HH:mm）")).child(inputBox(this.edOnce))))
+        .when(mode === "cron", (e) => e
+          .child(v_flex().gap(3).child(label("5 段 Cron（支持多行取并集）"))
+            .child(Textarea.new(this.edCron).w_full().h(52).p(6).rounded(6).bg(t.background).border_1().border_color(t.border).text_size(11.5).text_color(t.foreground))))
+        // Live Next 5 Runs preview
+        .child(v_flex().gap(3).p(8).rounded(6).bg(t.background).border_1().border_color(validErr ? t.ansi1 : t.border)
+          .child(div().text_size(10.5).font_semibold().text_color(validErr ? t.ansi1 : t.ansi2)
+            .child(validErr ? `配置错误: ${validErr}` : `接下来 5 次触发预览 (${describeSchedule(sched)})`))
+          .when(!validErr && previewRuns.length > 0, (e) => e.child(h_flex().gap(6).flex_wrap()
+            .children(previewRuns.map((ts, i) => div().px(6).py(2).rounded(4).bg(t.raised).text_size(10.5).text_color(i === 0 ? t.foreground : t.muted).child(`${i + 1}. ${formatRunTime(ts)}`)))))))
+      // Prompt
+      .child(v_flex().flex_none().gap(4)
+        .child(label("任务提示词 (Prompt)"))
+        .child(Textarea.new(this.edPrompt).w_full().h(96).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground)))
+      // Advanced: precheck + maxTurns
+      .child(h_flex().flex_none().gap(8)
+        .child(v_flex().flex_1().min_w(0).gap(3).child(label("前置条件 Shell（可选，非0则跳过本次）")).child(inputBox(this.edPrecheck)))
+        .child(v_flex().w(130).gap(3).child(label("满 N 轮自动归档")).child(inputBox(this.edMaxTurns))));
+  }
+
+  runsPane(t, isWide) {
+    const job = this.jobs.find((j) => j.id === this.selectedId) || this.jobs[0];
+    if (!job) {
+      return v_flex().flex_1().p(16).gap(8)
+        .child(div().text_size(13).font_semibold().child("暂无定时任务"))
+        .child(div().text_size(12).text_color(t.muted).child("点击右上角「+ 新建」创建第一个定时任务。所有运行默认复用单一持久会话，不污染会话列表。"));
+    }
+    const statusColor = (s) => s === "ok" ? t.ansi2 : s === "error" ? t.ansi1 : t.muted;
+
+    return v_flex().flex_1().min_w(0).min_h(0)
+      .child(h_flex().flex_none().h(36).px(12).gap(6).items_center().border_b(1).border_color(t.border)
+        .when(!isWide, (e) => e.child(h_flex().id("sc-rn-back").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
+          .on_click((_e, cx) => { this.view = "list"; cx.notify(); }).child("← 返回")))
+        .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12.5).child(`${job.name} · 运行记录`))
+        .when(job.agent !== "shell" && Boolean(job.sessionId), (e) => e.child(h_flex().id("sc-rn-open").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.accent + "22").text_size(11).text_color(t.accent)
+          .on_click((_e, cx) => this.openJobSession(job, cx)).child("💬 打开持久会话")))
+        .child(h_flex().id("sc-rn-edit").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
+          .on_click((_e, cx) => this.openEditJob(job, cx)).child("✎ 编辑"))
+        .child(h_flex().id("sc-rn-run").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.ansi2 + "22").text_size(11).text_color(t.ansi2)
+          .on_click((_e, cx) => this.runOrStopJob(job, cx)).child(job.running ? "■ 停止" : "▶ 立即运行")))
+      // Summary strip
+      .child(v_flex().flex_none().px(12).py(8).gap(3).border_b(1).border_color(t.border).bg(t.raised + "55")
+        .child(div().text_size(11).text_color(t.muted).child(`调度: ${describeSchedule(job.schedule)}  |  目录: ${job.cwd || "~"}`))
+        .child(div().text_size(11).text_color(t.dim).child(`绑定会话: ${job.sessionId || "尚未创建"}  |  当前会话轮数: ${job.turnsInSession || 0}  |  累计运行: ${job.runCount || 0} 次`))
+        .when((job.nextRuns || []).length > 0, (e) => e.child(div().text_size(10.5).text_color(t.accent)
+          .child(`下次触发: ${job.nextRuns.slice(0, 3).map(formatRunTime).join("  ·  ")}`))))
+      // Runs list
+      .child(this.runsLoading
+        ? div().flex_1().p(14).text_size(12).text_color(t.dim).child("正在加载运行记录…")
+        : this.runs.length === 0
+          ? div().flex_1().p(14).text_size(12).text_color(t.dim).child("还没有运行记录，点击「▶ 立即运行」测试一次。")
+          : div().flex_1().min_h(0).relative()
+            .child(v_virtual_list("sc-runs-vlist", this.runs.length, RUN_ROW_H, (i) => `${this.runs[i].ts}-${i}`, (range) => {
+              const out = [];
+              for (let i = range.start; i < Math.min(this.runs.length, range.end); i++) {
+                const r = this.runs[i];
+                out.push(v_flex().id(`sc-r-${i}`).w_full().min_w(0).h(RUN_ROW_H).flex_none().px(12).py(6).gap(3).border_b(1).border_color(t.border)
+                  .child(h_flex().gap(8).items_center()
+                    .child(div().flex_none().text_size(11).font_semibold().text_color(statusColor(r.status)).child(r.status === "ok" ? "● 成功" : r.status === "error" ? "● 失败" : `○ ${r.status}`))
+                    .child(div().flex_none().text_size(10.5).text_color(t.muted).child(formatRunTime(r.ts)))
+                    .child(div().flex_none().text_size(10).text_color(t.dim).child(`${((r.durationMs || 0) / 1000).toFixed(1)}s`))
+                    .when(r.manual, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.dim).child("手动")))
+                    .when(Boolean(r.sessionId), (e) => e.child(div().flex_none().text_size(10).text_color(t.accent).child(`#${r.sessionId.slice(0, 8)}`))))
+                  .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.foreground).child(r.summary || "(无输出)")));
+              }
+              return out;
+            }).track_scroll(this.runsScroll).size_full())
+            .child(Scrollbar.vertical("sc-runs-vlist").viewport_from_layout().absolute().inset_0()));
+  }
+
+  render(cx) {
+    const t = theme();
+    const zoom = Number(settings()?.zoom) || 1;
+    const wide = (this.size?.width ?? 0) / zoom;
+    const isWide = wide >= WIDE_MIN;
+    const list = this.filteredJobs();
+    const activeCount = this.jobs.filter((j) => j.enabled).length;
+    const laOn = Boolean(this.launchAgent?.installed && this.launchAgent?.loaded);
+
+    const pill = (id, label, on, fn, count = null) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+      .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+      .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_click((_e, cx) => { fn(cx); cx.notify(); })
+      .child(label)
+      .when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
+
+    const header = h_flex().flex_none().h(36).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(svg("mods/scheduler/scheduler.svg").size(14).flex_none().text_color(t.accent))
+      .child(div().font_semibold().text_size(13).child("定时任务"))
+      .child(div().flex_none().px(6).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(`${activeCount}/${this.jobs.length}`))
+      .child(div().flex_1())
+      .when(Boolean(this.launchAgent?.supported), (e) => e.child(h_flex().id("sc-la").h(22).px(7).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
+        .bg(laOn ? t.ansi2 + "1f" : t.raised).text_size(10.5).text_color(laOn ? t.ansi2 : t.muted)
+        .tooltip("macOS LaunchAgent：开启后关闭 Herdr 窗口或重启电脑仍自动运行定时任务")
+        .on_click((_e, cx) => this.toggleLaunchAgent(cx))
+        .child(div().w(6).h(6).rounded(3).bg(laOn ? t.ansi2 : t.dim))
+        .child(laOn ? "后台自启: 开" : "后台自启: 关")))
+      .child(h_flex().id("sc-new").h(23).px(8).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+        .on_click((_e, cx) => this.openNewEditor(cx)).child("+ 新建"))
+      .child(h_flex().id("sc-ref").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.refresh(cx)).child(this.loading ? svg(CHROME("spinner")).size(12).spin(900) : "↻"))
+      .when(!this.standalone, (e) => e.child(h_flex().id("sc-wide").h(23).px(7).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("在宽屏独立标签页打开（左右双栏编辑与日志）")
+        .on_click(() => run("tabs-names.open-scheduler-tab")).child("↗ 宽屏")));
+
+    const listW = isWide ? LEFT_W : Math.max(240, wide - 4);
+    const listPane = v_flex().when(isWide, (e) => e.flex_none().w(LEFT_W).border_r(1).border_color(t.border)).when(!isWide, (e) => e.flex_1()).min_w(0).min_h(0)
+      .child(h_flex().flex_none().px(8).py(5).gap(4).border_b(1).border_color(t.border)
+        .child(pill("sc-sc-all", "全部任务", this.scope === "all", () => { this.scope = "all"; try { localStorage.setItem("sched.scope", "all"); } catch {} }, this.jobs.length))
+        .child(pill("sc-sc-prj", "当前项目", this.scope === "project", () => { this.scope = "project"; try { localStorage.setItem("sched.scope", "project"); } catch {} })))
+      .child(this.error && !this.jobs.length
+        ? div().flex_1().p(14).text_size(12).text_color(t.ansi1).child(this.error)
+        : list.length === 0
+          ? v_flex().flex_1().p(16).gap(6)
+            .child(div().text_size(12.5).font_medium().text_color(t.muted).child("暂无定时任务"))
+            .child(div().text_size(11).text_color(t.dim).child("支持单一持久会话、非连续多时段、自定义星期/日期与 Cron，点击「+ 新建」开始。"))
+          : div().flex_1().min_h(0).relative()
+            .child(v_virtual_list("sc-jobs-vlist", list.length, CARD_H, (i) => list[i].id, (range) => {
+              const out = [];
+              for (let i = range.start; i < Math.min(list.length, range.end); i++) {
+                out.push(this.jobCard(t, list[i], listW - 6));
+              }
+              return out;
+            }).track_scroll(this.listScroll).size_full())
+            .child(Scrollbar.vertical("sc-jobs-vlist").viewport_from_layout().absolute().inset_0()));
+
+    const rightPane = this.view === "edit" ? this.editorPane(t, isWide) : this.runsPane(t, isWide);
+
+    return v_flex().id("scheduler").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
+      .track_focus(this.handle)
+      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" && this.view !== "list") { this.view = "list"; cx.stop_propagation(); cx.notify(); }
+      })
+      .child(header)
+      .child(isWide
+        ? h_flex().flex_1().min_w(0).min_h(0).child(listPane).child(rightPane)
+        : (this.view === "edit" ? this.editorPane(t, false) : this.view === "runs" ? this.runsPane(t, false) : listPane));
+  }
+}

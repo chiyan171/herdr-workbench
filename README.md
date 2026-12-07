@@ -1,7 +1,7 @@
 # Herdr Workbench (`herdr-workbench`)
 
 > **All-in-One Herdr Desktop Extension Suite & One-Command Installer**
-> 一套开箱即用、面向高频多项目与 AI Agent 协作的 **[Herdr Desktop](https://herdr.dev)** 全栈增强扩展包：涵盖 **24 个扩展/自研 Mod**、精简布局、全格式文档直出预览、异步文档索引、独立顶层文件/Git/会话标签页、Orca 风格统一会话管理、JetBrains 风格 Git 工作台、Session Park 优雅退出恢复以及 **13 套自动化性质与契约测试**。
+> 一套开箱即用、面向高频多项目与 AI Agent 协作的 **[Herdr Desktop](https://herdr.dev)** 全栈增强扩展包：涵盖 **25 个扩展/自研 Mod**、精简布局、全格式文档直出预览、异步文档索引、独立顶层文件/Git/会话/定时任务标签页、Orca 风格统一会话管理、Claude 风格单一持久会话定时任务、JetBrains 风格 Git 工作台、Session Park 优雅退出恢复以及 **14 套自动化性质与契约测试**。
 >
 > 任何新 Mac 装完原生 Herdr 后，**一行命令即可 100% 恢复到位**。
 
@@ -13,7 +13,7 @@
 # 1. 新电脑推荐（自动通过 Homebrew 安装 node / ripgrep / poppler / imagemagick / libreoffice / hopback）
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash -s -- --install-deps
 
-# 2. 依赖已装齐时，仅安装/恢复全部 24 个 Mod + 布局 + 快捷键 + 设置
+# 2. 依赖已装齐时，仅安装/恢复全部 25 个 Mod + 布局 + 快捷键 + 设置
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash
 
 # 3. 预演检查（仅校验环境与清单，不修改任何文件）
@@ -135,14 +135,14 @@ curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/inst
 
 ---
 
-## 包含的 24 个扩展与自研 Mod 清单
+## 包含的 25 个扩展与自研 Mod 清单
 
 | 套件 | 数量 | 协议 | Mod 列表 |
 | :--- | :---: | :---: | :--- |
-| **Power Tools（深度改造版）** | 18 | Apache-2.0 | `file-explorer`（+Docs 100x）、`file-editor`（+HTML守护/MD规范）、`git-panel`（+JetBrains 分支树/完整 Git 操作）、`tabs-names`（+独立标签/隐藏Editor/会话入口）、`go-to-file`、`editor-links`、`project-search`、`git-diff`、`spaces-sidebar`、`mark-agents-unread`、`side-names`、`pane-names`、`back-and-forward`、`agent-usage`、`quick-actions`、`hide-names`、`toast-names`、`powertools-settings`（+Session Park 开关） |
+| **Power Tools（深度改造版）** | 18 | Apache-2.0 | `file-explorer`（+Docs 100x）、`file-editor`（+HTML守护/MD规范）、`git-panel`（+JetBrains 分支树/完整 Git 操作）、`tabs-names`（+独立标签/隐藏Editor/会话与定时入口）、`go-to-file`、`editor-links`、`project-search`、`git-diff`、`spaces-sidebar`、`mark-agents-unread`、`side-names`、`pane-names`、`back-and-forward`、`agent-usage`、`quick-actions`、`hide-names`、`toast-names`、`powertools-settings`（+Session Park 开关） |
 | **DocView（自研）** | 2 | Apache-2.0 | `docview`（常驻渲染守护 + OOXML + 表格/图片/PDF 直出）、`docview-slots`（跨 Mod 路由桥接） |
 | **Hopback** | 2 | MIT | `hopback`（跨 Agent 会话搜索）、`hopback-continue`（目录最新会话一键续接） |
-| **Session Park & Manager（自研）** | 2 | Apache-2.0 | `session-park`（0px 标题同步 + `Cmd+Q` 停车开关 + `Ctrl+Cmd+R` 原位恢复）、`session-manager`（Orca 风格统一会话管理面板 + 宽屏双栏工作台 + 点击直开标签恢复 CLI 会话） |
+| **Session & Scheduler（自研）** | 3 | Apache-2.0 | `session-park`（0px 标题同步 + `Cmd+Q` 停车开关 + `Ctrl+Cmd+R` 原位恢复）、`session-manager`（Orca 风格统一会话管理面板 + 宽屏双栏工作台）、`scheduler`（Claude 风格单一持久会话定时任务 + 非连续多时段/多时刻/Cron + macOS LaunchAgent 后台自启） |
 
 ---
 
@@ -154,6 +154,7 @@ curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/inst
 | **留守后台** | `Cmd+Alt+Q` | 仅关闭桌面窗口，后台 Agent 继续运行（适合手机端续连） |
 | **原位恢复** | `Ctrl+Cmd+R` | 在当前焦点 `zsh` 窗格一键恢复停靠的 Agent 会话 |
 | **历史会话** | `Cmd+Shift+S` / `Ctrl+Cmd+S` / `Cmd+Shift+R` / `Cmd+Shift+.` | 打开右侧 Orca 风格会话面板 / 宽屏双栏会话标签 / Hopback 弹窗 / 秒速续接当前目录最新会话 |
+| **定时任务** | `Cmd+Shift+T` / `Ctrl+Cmd+T` | 打开右侧定时任务面板 / 宽屏双栏定时任务工作台（单一持久会话 + 非连续时段 + LaunchAgent） |
 | **Git 工作台** | `Ctrl+Cmd+G` | 打开 / 切换当前工作区独立顶层 `Git` 标签页 |
 | **文件与搜索** | `Cmd+O` / `Cmd+Shift+F` | Go to File 文件名直达 / 全项目正则搜索替换（`F4` / `Shift+F4` 跳命中） |
 | **编辑器** | `Cmd+S` / `Cmd+Shift+V` / `Cmd+\` | 保存 / 切换 Markdown 预览 / 编辑器左右分栏 |
@@ -179,7 +180,7 @@ curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/inst
 
 ## 质量保障、隐私门禁与日常维护
 
-本仓库内置 **11 套性质与契约测试**与**强制隐私/密钥扫描门禁**（每次 Push / PR 均由 GitHub Actions CI 自动验证）：
+本仓库内置 **14 套性质与契约测试**与**强制隐私/密钥扫描门禁**（每次 Push / PR 均由 GitHub Actions CI 自动验证）：
 
 ```bash
 # 运行全部性质与契约测试
@@ -206,7 +207,8 @@ bash scripts/sync-from-local.sh
 | `tests/invariants-counterexamples.property.test.mjs` | 全部 16 项隐式不变量反例回归（`buildDocRowPlan` 并列次序、`walkFallback` 过滤、ZIP 炸弹上限、守护进程 400/500 不误杀与热缓存） |
 | `tests/git-refs-tree.property.test.mjs` | JetBrains 风格分支前缀树折叠、搜索自动展开、2,000 refs 性能与提交历史 BFS 过滤 |
 | `tests/session-manager.property.test.mjs` | Orca 风格统一会话管理：目录边界匹配、Shell 包装恢复命令、运行中终端识别与 2,000 会话性能 |
-| `tests/repo-contracts.property.test.mjs` | CI 契约门禁：24 Mod 语法与隔离校验、10 组共享助手字节一致性、扩展名单一真源、`keys.json` 与 `README.md` 零漂移 |
+| `tests/scheduler.property.test.mjs` | 定时任务引擎与守护进程：非连续时段/多时刻/间隔/一次性/Cron 计算、5 大 CLI 单一持久会话命令、守护鉴权/预检/重叠防重入与原子落盘 |
+| `tests/repo-contracts.property.test.mjs` | CI 契约门禁：25 Mod 语法与隔离校验、10 组共享助手字节一致性、扩展名单一真源、`keys.json` 与 `README.md` 零漂移 |
 
 ---
 
