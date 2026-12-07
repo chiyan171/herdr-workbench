@@ -1,0 +1,399 @@
+// Warm persistent DocView daemon: in-memory ooxml.mjs + warm soffice IPC + Poppler + background /prewarm queue.
+// Usage: node docview-daemon.mjs <stateFile> <dataRoot>
+import http from "node:http";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import crypto from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { parseDelimitedBuffer, parseXlsxBuffer } from "./ooxml.mjs";
+import {
+  CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS,
+  MAC_FONTS_TAG, macFonts, needsRegistryWrite, sheetsFromHtml, sizeFromBytes,
+} from "./core.js";
+
+const execFileAsync = promisify(execFile);
+const [, , stateFile, dataRoot] = process.argv;
+if (!stateFile || !dataRoot) process.exit(2);
+
+const cacheDir = path.join(dataRoot, "cache");
+const loDir = path.join(dataRoot, "libreoffice");
+const loProfile = path.join(loDir, "profile");
+const loFonts = path.join(loDir, "fonts.conf");
+const PAGE_SIDE = 2160, IMAGE_LIMIT = 32 * 1024 * 1024, IMAGE_SIDE = 16384, PREWARM_MAX_BYTES = 15 * 1024 * 1024;
+const IDLE_MS = 20 * 60 * 1000;
+const CJK_LOCALE = `<?xml version="1.0" encoding="UTF-8"?>\n<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n<item oor:path="/org.openoffice.Office.Linguistic/General"><prop oor:name="DefaultLocale_CJK" oor:op="fuse"><value>zh-CN</value></prop></item>\n</oor:items>\n`;
+
+const pickBin = (list) => list.find((p) => p && fs.existsSync(p)) ?? null;
+const SOFFICE = pickBin(["/Applications/LibreOffice.app/Contents/MacOS/soffice", "/opt/homebrew/bin/soffice", "/usr/local/bin/soffice"]);
+const PDFTOPPM = pickBin(["/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm"]);
+const PDFINFO = pickBin(["/opt/homebrew/bin/pdfinfo", "/usr/local/bin/pdfinfo"]);
+const SIPS = pickBin(["/usr/bin/sips"]);
+const MAGICK = pickBin(["/opt/homebrew/bin/magick", "/usr/local/bin/magick"]);
+
+const extOf = (p) => { const b = path.basename(p), i = b.lastIndexOf("."); return i > 0 ? b.slice(i + 1).toLowerCase() : ""; };
+const keyOf = (p, st) => crypto.createHash("sha256").update(`\0${p}\0${st.size}\0${Math.floor(st.mtimeMs / 1000)}`).digest("hex").slice(0, 32);
+const exists = (p) => fs.existsSync(p);
+const atomicWrite = async (dst, data) => {
+  await fsp.mkdir(path.dirname(dst), { recursive: true });
+  const tmp = `${dst}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
+  await fsp.writeFile(tmp, data);
+  await fsp.rename(tmp, dst);
+};
+
+// Serial LibreOffice queue + warm persistent soffice IPC instance
+let loTail = Promise.resolve();
+let warmLoProc = null;
+let warmLoReadyAt = 0;
+let loSetupDone = false;
+const pipeName = `herdr-docview-${crypto.createHash("sha256").update(loProfile).digest("hex").slice(0, 10)}`;
+
+async function ensureLoSetup() {
+  if (loSetupDone || !SOFFICE) return;
+  loSetupDone = true;
+  const userDir = path.join(loProfile, "user");
+  await fsp.mkdir(userDir, { recursive: true });
+  const reg = path.join(userDir, "registrymodifications.xcu");
+  if (needsRegistryWrite(await fsp.readFile(reg, "utf8").catch(() => ""))) await fsp.writeFile(reg, CJK_LOCALE);
+  if (!(await fsp.readFile(loFonts, "utf8").catch(() => "")).includes(MAC_FONTS_TAG)) {
+    let assets = [];
+    try {
+      const base = "/System/Library/AssetsV2";
+      assets = fs.readdirSync(base).filter((d) => d.startsWith("com_apple_MobileAsset_Font")).map((d) => path.join(base, d));
+    } catch {}
+    await fsp.writeFile(loFonts, macFonts(loDir, SOFFICE, assets));
+  }
+}
+
+function ensureWarmSoffice() {
+  if (!SOFFICE || (warmLoProc && !warmLoProc.killed && warmLoProc.exitCode === null)) return;
+  try {
+    warmLoProc = spawn(SOFFICE, [
+      `-env:UserInstallation=file://${loProfile}`,
+      "--headless", "--norestore", "--nologo", "--nodefault", "--nofirststartwizard",
+      `--accept=pipe,name=${pipeName};urp;`,
+    ], {
+      stdio: "ignore",
+      env: { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", FONTCONFIG_FILE: loFonts },
+    });
+    warmLoReadyAt = Date.now() + 1800;
+    warmLoProc.on("exit", () => { warmLoProc = null; warmLoReadyAt = 0; });
+    warmLoProc.unref();
+  } catch { warmLoProc = null; warmLoReadyAt = 0; }
+}
+
+const inFlight = new Map();
+function dedupe(k, fn) {
+  if (!inFlight.has(k)) {
+    const p = Promise.resolve().then(fn).finally(() => { if (inFlight.get(k) === p) inFlight.delete(k); });
+    inFlight.set(k, p);
+  }
+  return inFlight.get(k);
+}
+
+function runLoQueued(fn) {
+  const next = loTail.then(fn, fn);
+  loTail = next.catch(() => {});
+  return next;
+}
+
+async function officeTo(input, ext, key, target) {
+  const out = path.join(cacheDir, `${key}.office.${target}`);
+  if (exists(out)) return out;
+  return dedupe(`lo:${out}`, () => runLoQueued(async () => {
+    if (exists(out)) return out;
+    if (!SOFFICE) throw new Error("LibreOffice not installed");
+    await ensureLoSetup();
+    await fsp.mkdir(cacheDir, { recursive: true });
+    const work = path.join(cacheDir, `${key}.work.${process.pid}`);
+    await fsp.rm(work, { recursive: true, force: true });
+    await fsp.mkdir(work, { recursive: true });
+    try {
+      const staged = path.join(work, `doc.${ext}`);
+      await fsp.copyFile(input, staged);
+      const isSheet = FAST_SHEETS.has(ext) || LEGACY_SHEETS.has(ext);
+      const filter = target === "html" ? "html" : isSheet ? 'pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"}}' : "pdf";
+      const env = { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", FONTCONFIG_FILE: loFonts };
+      const built = path.join(work, `doc.${target}`);
+      // Wait if warm soffice is still booting, then convert via warm IPC profile; fall back to isolated profile if locked
+      if (warmLoProc && Date.now() < warmLoReadyAt) {
+        await new Promise((r) => setTimeout(r, Math.min(1800, warmLoReadyAt - Date.now())));
+      }
+      await execFileAsync(SOFFICE, [
+        `-env:UserInstallation=file://${loProfile}`,
+        "--headless", "--norestore", "--nologo", "--convert-to", filter, "--outdir", work, staged,
+      ], { timeout: 180000, env }).catch(() => {});
+      if (!exists(built)) {
+        const fbProf = path.join(work, "prof");
+        await execFileAsync(SOFFICE, [
+          `-env:UserInstallation=file://${fbProf}`,
+          "--headless", "--norestore", "--nologo", "--convert-to", filter, "--outdir", work, staged,
+        ], { timeout: 180000, env });
+      }
+      if (!exists(built)) throw new Error("LibreOffice conversion produced no output");
+      await fsp.rename(built, out);
+      // Warm up persistent soffice AFTER profile is initialized so subsequent conversions reuse warm IPC!
+      ensureWarmSoffice();
+      return out;
+    } finally {
+      await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
+    }
+  }));
+}
+
+async function renderPdfPage(pdf, key, page = 1) {
+  const pagesFile = path.join(cacheDir, `${key}.pages`);
+  let total = Number((await fsp.readFile(pagesFile, "utf8").catch(() => "")).trim()) || 0;
+  let target = total > 0 ? Math.max(1, Math.min(page, total)) : Math.max(1, page);
+  const pngPath = path.join(cacheDir, `${key}.p${target}.png`);
+  if (total > 0 && exists(pngPath)) {
+    const sz = sizeFromBytes(await fsp.readFile(pngPath), "png");
+    if (sz?.width > 0) return { pdf, key, path: pngPath, page: target, pages: total, width: sz.width, height: sz.height };
+  }
+  return dedupe(`pdf:${key}:${target}`, async () => {
+    await fsp.mkdir(cacheDir, { recursive: true });
+    if (!(total > 0)) {
+      if (!PDFINFO || !PDFTOPPM) throw new Error("Poppler (pdfinfo/pdftoppm) not installed");
+      const info = await execFileAsync(PDFINFO, [pdf], { timeout: 30000 });
+      const m = /^Pages:\s+(\d+)/m.exec(info.stdout);
+      total = Number(m?.[1] || 0);
+      if (!(total > 0)) throw new Error("Invalid PDF page count");
+      await atomicWrite(pagesFile, String(total));
+    }
+    target = Math.max(1, Math.min(page, total));
+    const finalPng = path.join(cacheDir, `${key}.p${target}.png`);
+    if (!exists(finalPng)) {
+      const prefix = finalPng.slice(0, -4);
+      await execFileAsync(PDFTOPPM, ["-png", "-cropbox", "-aa", "yes", "-aaVector", "yes", "-f", String(target), "-l", String(target), "-scale-to", String(PAGE_SIDE), "-singlefile", pdf, prefix], { timeout: 60000 });
+    }
+    const sz = sizeFromBytes(await fsp.readFile(finalPng), "png");
+    if (!sz?.width) throw new Error("Failed to read rendered page PNG");
+    return { pdf, key, path: finalPng, page: target, pages: total, width: sz.width, height: sz.height };
+  });
+}
+
+async function cacheImage(local, ext, key) {
+  const toPng = async () => {
+    const out = path.join(cacheDir, `${key}.img.png`);
+    if (!exists(out)) {
+      await fsp.mkdir(cacheDir, { recursive: true });
+      const tmp = `${out}.tmp.${process.pid}`;
+      let ok = false;
+      if (SIPS) { try { await execFileAsync(SIPS, ["-s", "format", "png", local, "--out", tmp], { timeout: 20000 }); ok = exists(tmp) && fs.statSync(tmp).size > 0; } catch {} }
+      if (!ok && MAGICK) { await execFileAsync(MAGICK, [`${local}[0]`, tmp], { timeout: 20000 }); ok = exists(tmp) && fs.statSync(tmp).size > 0; }
+      if (!ok) { await fsp.rm(tmp, { force: true }).catch(() => {}); throw new Error("Cannot convert image"); }
+      await fsp.rename(tmp, out);
+    }
+    const sz = sizeFromBytes(await fsp.readFile(out), "png");
+    return sz?.width > 0 ? { path: out, ext: "png", width: sz.width, height: sz.height } : null;
+  };
+  if (CONVERT_IMAGES.has(ext)) return toPng();
+  const out = path.join(cacheDir, `${key}.img.${ext}`);
+  if (!exists(out)) { await fsp.mkdir(cacheDir, { recursive: true }); await fsp.copyFile(local, out); }
+  const sz = sizeFromBytes(await fsp.readFile(out), ext);
+  return sz?.width > 0 ? { path: out, ext, width: sz.width, height: sz.height } : toPng();
+}
+
+async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = null, isPrewarm = false } = {}) {
+  const st = await fsp.stat(filePath).catch(() => null);
+  if (!st || !st.isFile()) throw new Error("File not found");
+  const ext = extOf(filePath);
+  const key = keyOverride || keyOf(filePath, st);
+  await fsp.mkdir(cacheDir, { recursive: true });
+
+  if (FAST_SHEETS.has(ext)) {
+    const out = path.join(cacheDir, `${key}.v2.s${sheetIdx}.json`);
+    let data = null;
+    if (exists(out)) {
+      data = JSON.parse(await fsp.readFile(out, "utf8"));
+    } else {
+      try {
+        const buf = await fsp.readFile(filePath);
+        data = parseXlsxBuffer(buf, sheetIdx);
+        await atomicWrite(out, JSON.stringify(data));
+        // Background pre-parse sheets 1..min(N, 8) when opening sheet 0 interactively
+        if (!isPrewarm && sheetIdx === 0 && data.sheets.length > 1) {
+          const maxPre = Math.min(data.sheets.length, 8);
+          setImmediate(async () => {
+            for (let i = 1; i < maxPre; i++) {
+              const sOut = path.join(cacheDir, `${key}.v2.s${i}.json`);
+              if (exists(sOut)) continue;
+              try { await atomicWrite(sOut, JSON.stringify(parseXlsxBuffer(buf, i))); } catch { break; }
+            }
+          });
+        }
+      } catch {
+        const htmlPath = await officeTo(filePath, ext, key, "html");
+        const parsed = sheetsFromHtml(await fsp.readFile(htmlPath, "utf8"));
+        if (parsed.length) {
+          return { state: "ready", kind: "sheet", sheets: parsed.map((s, i) => ({ name: s.name, index: i })), loaded: Object.fromEntries(parsed.map((s, i) => [i, s])), sheet: 0, local: filePath, key, ext, size: st.size, lazy: false };
+        }
+        const pdf = await officeTo(filePath, ext, key, "pdf");
+        return { state: "ready", kind: "pages", size: st.size, ...(await renderPdfPage(pdf, key, 1)) };
+      }
+    }
+    return { state: "ready", kind: "sheet", sheets: data.sheets, loaded: { [sheetIdx]: data.active }, sheet: sheetIdx, local: filePath, key, ext, size: st.size, lazy: true };
+  }
+
+  if (DELIMITED.has(ext)) {
+    const out = path.join(cacheDir, `${key}.delim.json`);
+    let data;
+    if (exists(out)) data = JSON.parse(await fsp.readFile(out, "utf8"));
+    else {
+      data = parseDelimitedBuffer(await fsp.readFile(filePath), path.basename(filePath), ext === "tsv" ? "\t" : null);
+      await atomicWrite(out, JSON.stringify(data));
+    }
+    return { state: "ready", kind: "sheet", sheets: data.sheets, loaded: { 0: data.active }, sheet: 0, local: filePath, key, ext, size: st.size, lazy: false };
+  }
+
+  if (LEGACY_SHEETS.has(ext)) {
+    const out = path.join(cacheDir, `${key}.legacy.json`);
+    let parsed;
+    if (exists(out)) parsed = JSON.parse(await fsp.readFile(out, "utf8"));
+    else {
+      const htmlPath = await officeTo(filePath, ext, key, "html");
+      parsed = sheetsFromHtml(await fsp.readFile(htmlPath, "utf8"));
+      if (parsed.length) await atomicWrite(out, JSON.stringify(parsed));
+    }
+    if (!parsed?.length) {
+      const pdf = await officeTo(filePath, ext, key, "pdf");
+      return { state: "ready", kind: "pages", size: st.size, ...(await renderPdfPage(pdf, key, 1)) };
+    }
+    return { state: "ready", kind: "sheet", sheets: parsed.map((s, i) => ({ name: s.name, index: i })), loaded: Object.fromEntries(parsed.map((s, i) => [i, s])), sheet: 0, local: filePath, key, ext, size: st.size, lazy: false };
+  }
+
+  if (IMAGES.has(ext)) {
+    if (st.size > IMAGE_LIMIT) throw new Error("Image exceeds 32 MB");
+    const res = await cacheImage(filePath, ext, key);
+    if (!res || Math.max(res.width, res.height) > IMAGE_SIDE) throw new Error("Cannot read image");
+    return { state: "ready", kind: "image", size: st.size, ...res };
+  }
+
+  if (ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext)) {
+    const pdf = ext === "pdf" ? filePath : await officeTo(filePath, ext, key, "pdf");
+    const pg = await renderPdfPage(pdf, key, page);
+    if (!isPrewarm && pg.pages > 1 && pg.page === 1) {
+      setImmediate(() => { renderPdfPage(pdf, key, 2).catch(() => {}); });
+    }
+    return { state: "ready", kind: "pages", size: st.size, ...pg };
+  }
+
+  throw new Error(`Unsupported daemon format: .${ext}`);
+}
+
+// Low-priority background prewarm queue (preempted by interactive /open)
+let activeInteractive = 0;
+let prewarmRunning = false;
+const prewarmQueue = [];
+const prewarmSeen = new Set();
+
+function isAlreadyCached(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size === 0 || st.size > PREWARM_MAX_BYTES) return true;
+    const ext = extOf(filePath), key = keyOf(filePath, st);
+    if (FAST_SHEETS.has(ext)) return exists(path.join(cacheDir, `${key}.v2.s0.json`));
+    if (DELIMITED.has(ext)) return exists(path.join(cacheDir, `${key}.delim.json`));
+    if (LEGACY_SHEETS.has(ext)) return exists(path.join(cacheDir, `${key}.legacy.json`));
+    if (ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext)) return exists(path.join(cacheDir, `${key}.p1.png`)) && exists(path.join(cacheDir, `${key}.pages`));
+    return true;
+  } catch { return true; }
+}
+
+async function pumpPrewarm() {
+  if (prewarmRunning) return;
+  prewarmRunning = true;
+  try {
+    while (prewarmQueue.length > 0) {
+      if (activeInteractive > 0) { await new Promise((r) => setTimeout(r, 150)); continue; }
+      const p = prewarmQueue.shift();
+      prewarmSeen.delete(p);
+      if (isAlreadyCached(p)) continue;
+      try { await openDocument(p, { sheetIdx: 0, page: 1, isPrewarm: true }); } catch {}
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  } finally { prewarmRunning = false; }
+}
+
+const token = crypto.randomBytes(24).toString("hex");
+let idleTimer = null;
+const touchIdle = () => {
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => shutdown(0), IDLE_MS);
+  idleTimer.unref?.();
+};
+
+function shutdown(code = 0) {
+  try { if (warmLoProc && !warmLoProc.killed) warmLoProc.kill("SIGTERM"); } catch {}
+  try { fs.unlinkSync(stateFile); } catch {}
+  try { server.close(); } catch {}
+  process.exit(code);
+}
+process.on("SIGTERM", () => shutdown(0));
+process.on("SIGINT", () => shutdown(0));
+
+const readJson = (req) => new Promise((resolve, reject) => {
+  let body = "";
+  req.on("data", (c) => { body += c; if (body.length > 2 * 1024 * 1024) reject(new Error("Payload too large")); });
+  req.on("end", () => { try { resolve(body ? JSON.parse(body) : {}); } catch (e) { reject(e); } });
+  req.on("error", reject);
+});
+
+const server = http.createServer(async (req, res) => {
+  touchIdle();
+  const send = (code, obj) => {
+    res.writeHead(code, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(obj));
+  };
+  if (req.headers["x-docview-token"] !== token) return send(401, { error: "Unauthorized" });
+  try {
+    if (req.method === "GET" && req.url === "/health") {
+      return send(200, { ok: true, pid: process.pid, warmLo: Boolean(warmLoProc), queued: prewarmQueue.length });
+    }
+    if (req.method === "POST" && req.url === "/shutdown") {
+      send(200, { ok: true });
+      setTimeout(() => shutdown(0), 10);
+      return;
+    }
+    if (req.method === "POST" && req.url === "/open") {
+      const body = await readJson(req);
+      if (typeof body.path !== "string" || !body.path) return send(400, { error: "Missing path" });
+      activeInteractive++;
+      try {
+        const result = await openDocument(body.path, {
+          sheetIdx: Number(body.sheetIdx) || 0,
+          page: Number(body.page) || 1,
+          keyOverride: typeof body.keyOverride === "string" && body.keyOverride ? body.keyOverride : null,
+        });
+        return send(200, result);
+      } finally { activeInteractive--; }
+    }
+    if (req.method === "POST" && req.url === "/prewarm") {
+      const body = await readJson(req);
+      const list = Array.isArray(body.paths) ? body.paths.slice(0, 24) : [];
+      let queued = 0;
+      for (const p of list) {
+        if (typeof p !== "string" || !p || prewarmSeen.has(p) || isAlreadyCached(p)) continue;
+        prewarmSeen.add(p);
+        prewarmQueue.push(p);
+        queued++;
+      }
+      if (queued > 0) pumpPrewarm();
+      return send(200, { ok: true, queued });
+    }
+    send(404, { error: "Not found" });
+  } catch (e) {
+    send(500, { error: String(e?.message ?? e) });
+  }
+});
+
+server.listen(0, "127.0.0.1", async () => {
+  const { port } = server.address();
+  await fsp.mkdir(path.dirname(stateFile), { recursive: true });
+  await fsp.mkdir(cacheDir, { recursive: true });
+  const tmp = `${stateFile}.tmp.${process.pid}`;
+  await fsp.writeFile(tmp, JSON.stringify({ v: 1, pid: process.pid, port, token }), { mode: 0o600 });
+  await fsp.rename(tmp, stateFile);
+  touchIdle();
+});

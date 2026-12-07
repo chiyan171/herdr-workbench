@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install ripgrep for Docs indexer tests
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Privacy & Secret Gate
+        run: node scripts/check-privacy.mjs
+
+      - name: Validate JSON & JS syntax
+        run: |
+          node -e '
+          const fs = require("fs"), path = require("path");
+          const { execFileSync } = require("child_process");
+          function walk(d) {
+            for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+              const p = path.join(d, e.name);
+              if (e.isDirectory()) walk(p);
+              else if (e.name.endsWith(".json")) JSON.parse(fs.readFileSync(p, "utf8"));
+              else if (e.name.endsWith(".js") || e.name.endsWith(".mjs")) execFileSync(process.execPath, ["--check", p]);
+            }
+          }
+          walk("overlay");
+          walk("scripts");
+          console.log("All JSON/JS/MJS syntax checks passed.");
+          '
+
+      - name: Run Property Tests (62 tests)
+        run: node --test tests/*.property.test.mjs

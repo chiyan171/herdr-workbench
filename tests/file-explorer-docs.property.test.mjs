@@ -1,0 +1,379 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import {
+  DOC_CATEGORIES,
+  DOCVIEW_EXT,
+  SOURCE_EDITABLE_EXT,
+  MAX_DOCS,
+  RECENT_FALLBACK_LIMIT,
+  MIN_DIRTY_COOLDOWN_MS,
+  STALE_TTL_MS,
+  docCategory,
+  parseDocList,
+  countByCategory,
+  sortComparator,
+  filterAndScoreDocs,
+  buildDocRows,
+  formatSize,
+  formatRelativeTime,
+  toggleFav,
+  recordRecent,
+  remapFavs,
+  pruneFavs,
+  remapRecents,
+  pruneRecents,
+  trimProjectStore,
+  scanDocuments,
+  normalizeIndex,
+  buildIndexFromItems,
+  computeViewCounts,
+  buildDocRowPlan,
+  rowKey,
+  rowMeta,
+  shouldRefreshIndex,
+} from "../overlay/mods/file-explorer/docs.js";
+import { indexDirectorySync } from "../overlay/mods/file-explorer/doc-index.mjs";
+import {
+  DOCVIEW_EXT as CORE_DOCVIEW_EXT,
+  FAST_SHEETS,
+  LEGACY_SHEETS,
+  DELIMITED,
+  FAST_DOCS,
+  LEGACY_OFFICE,
+  IMAGES,
+} from "../overlay/mods/docview/core.js";
+
+const execFileAsync = promisify(execFile);
+
+async function nodeExec(bin, args, opts = {}) {
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, args, {
+      cwd: opts.cwd,
+      timeout: opts.timeout ?? 10000,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    return { code: 0, stdout, stderr };
+  } catch (err) {
+    return {
+      code: typeof err.code === "number" ? err.code : 1,
+      stdout: String(err.stdout ?? ""),
+      stderr: String(err.stderr ?? err.message ?? ""),
+    };
+  }
+}
+
+// I1: Classification totality, pairwise disjointness, case-insensitivity, Office lock & non-doc rejection
+test("D1 [I1]: docCategory is total & pairwise disjoint across all 6 categories and rejects non-docs & Office locks", () => {
+  const seenExts = new Set();
+  for (const cat of DOC_CATEGORIES) {
+    if (!cat.exts) continue;
+    for (const ext of cat.exts) {
+      assert.ok(!seenExts.has(ext), `duplicate extension ${ext} across categories`);
+      seenExts.add(ext);
+      assert.equal(docCategory(`dir/file.${ext}`), cat.id);
+      assert.equal(docCategory(`DIR/FILE.${ext.toUpperCase()}`), cat.id);
+    }
+  }
+  for (const bad of ["src/main.js", "a.ts", "b.py", "c.json", "Makefile", ".gitignore", "dir/", "~$Report.xlsx", "a/~$Draft.docx", ""]) {
+    assert.equal(docCategory(bad), null, `non-doc ${bad} must map to null`);
+  }
+});
+
+// I2: Conservation invariant + fav/recent intersection prevents stale deleted-file counts
+test("D2 [I2]: countByCategory satisfies conservation and intersects favSet/recentList with existing docs", () => {
+  const exts = ["md", "docx", "pptx", "xlsx", "csv", "html", "pdf", "png", "svg", "heic", "js", "py"];
+  let seed = 42;
+  const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 0x100000000);
+  const lines = [];
+  for (let i = 0; i < 600; i++) {
+    const ext = exts[Math.floor(rand() * exts.length)];
+    lines.push(`${1700000000 + i}\t${i * 100}\t./dir${i % 13}/file_${i}.${ext}`);
+  }
+  const { items } = parseDocList(lines.join("\0"));
+  // Include deleted ghost paths in favSet & recentList — must NOT inflate counts!
+  const favSet = new Set([items[0].path, items[1].path, "deleted/ghost.md", "gone/old.xlsx"]);
+  const recentList = [{ path: items[2].path, at: 500 }, { path: "deleted/ghost.pdf", at: 900 }];
+  const counts = countByCategory(items, { favSet, recentList });
+  assert.equal(counts.all, items.length);
+  assert.equal(counts.md + counts.office + counts.sheet + counts.html + counts.pdf + counts.image, counts.all);
+  assert.equal(counts.fav, 2, "deleted favs must not inflate fav count");
+  assert.equal(counts.recent, 1, "deleted recents must not inflate recent count");
+
+  // Empty recentList falls back to min(items.length, RECENT_FALLBACK_LIMIT)
+  const fallbackCounts = countByCategory(items, { favSet: new Set(), recentList: [] });
+  assert.equal(fallbackCounts.recent, Math.min(items.length, RECENT_FALLBACK_LIMIT));
+});
+
+// I3 & I9: NUL-delimited metadata parsing with special characters + unique virtual list keys
+test("D3 [I3/I9]: parseDocList handles NUL records with CJK/spaces/quotes/newlines and buildDocRows guarantees unique keys", () => {
+  const special = [
+    "1765000100\t4096\t./notes/设计 方案 (v2).md",
+    "1765000100\t4096\t././notes/设计 方案 (v2).md", // duplicate
+    "1765000200\t81920\treports/2026 '财报' & 预算.xlsx",
+    "1765000300\t1200\toutputs/line1\nline2.html", // embedded newline preserved by NUL delimiter!
+    "1765000400\t500\tsrc/ignored.js",
+    "1765000500\t500\t~$lock.docx",
+  ].join("\0");
+
+  const { items, truncated } = parseDocList(special, 100);
+  assert.equal(truncated, false);
+  assert.equal(items.length, 3);
+  const xl = items.find((x) => x.ext === "xlsx");
+  assert.equal(xl.mtime, 1765000200);
+  assert.equal(xl.size, 81920);
+  assert.ok(items.some((x) => x.path === "outputs/line1\nline2.html"));
+
+  for (const category of ["all", "fav", "recent", "md", "sheet"]) {
+    const rows = buildDocRows(items, {
+      category,
+      favSet: new Set([xl.path]),
+      recentList: [{ path: xl.path, at: 1000 }],
+      collapsed: new Set(["md"]),
+    });
+    const keys = rows.map((r) => r.key);
+    assert.equal(new Set(keys).size, keys.length, `duplicate keys in category=${category}`);
+  }
+});
+
+// I4: Strict weak ordering (antisymmetry, transitivity, determinism, NaN-safety) across all sort modes
+test("D4 [I4]: sortComparator is antisymmetric, transitive, deterministic, and NaN-safe across all sortBy x sortDir", () => {
+  let seed = 99;
+  const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 0x100000000);
+  const items = Array.from({ length: 60 }, (_, i) => ({
+    path: `d${i % 5}/doc_${i % 15}_${i}.md`,
+    name: `doc_${i % 15}_${i}.md`,
+    nameLower: `doc_${i % 15}_${i}.md`,
+    pathLower: `d${i % 5}/doc_${i % 15}_${i}.md`,
+    mtime: i % 10 === 0 ? 0 : Math.floor(rand() * 1000000),
+    size: i % 7 === 0 ? 0 : Math.floor(rand() * 500000),
+  }));
+  for (const by of ["mtime", "name", "size"]) {
+    for (const dir of ["asc", "desc"]) {
+      const cmp = sortComparator(by, dir);
+      const sorted = items.slice().sort(cmp);
+      for (let i = 0; i < sorted.length; i++) {
+        assert.equal(cmp(sorted[i], sorted[i]), 0);
+        for (let j = i + 1; j < sorted.length; j++) {
+          const ab = cmp(sorted[i], sorted[j]);
+          const ba = cmp(sorted[j], sorted[i]);
+          assert.ok(Number.isFinite(ab) && ab < 0, `total order broken for ${by}/${dir}`);
+          assert.equal(ab, -ba, `antisymmetry broken for ${by}/${dir}`);
+        }
+      }
+    }
+  }
+});
+
+// I5: 100% Format Opening Completeness — ZERO dead extensions!
+test("D5 [I5]: every extension in DOC_CATEGORIES has an explicit working opener & docview handler (zero dead formats)", () => {
+  assert.equal(DOCVIEW_EXT.source, CORE_DOCVIEW_EXT.source, "file-explorer and docview DOCVIEW_EXT must stay in sync");
+  const docviewHandled = (ext) =>
+    ext === "pdf" || FAST_SHEETS.has(ext) || LEGACY_SHEETS.has(ext) || DELIMITED.has(ext) || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext) || IMAGES.has(ext);
+
+  for (const cat of DOC_CATEGORIES) {
+    if (!cat.exts) continue;
+    for (const ext of cat.exts) {
+      const sample = `dir/test.${ext}`;
+      if (cat.id === "md") {
+        assert.ok(!DOCVIEW_EXT.test(sample), `md ext .${ext} must route to file-editor`);
+      } else if (cat.id === "html") {
+        assert.ok(!DOCVIEW_EXT.test(sample), `html ext .${ext} must route to terminal-browser`);
+        assert.ok(SOURCE_EDITABLE_EXT.test(sample), `html ext .${ext} must allow Open Source in Editor`);
+      } else {
+        assert.ok(DOCVIEW_EXT.test(sample), `${cat.id} ext .${ext} must route to docview`);
+        assert.ok(docviewHandled(ext), `${cat.id} ext .${ext} must be handled in docview/engine.js (no Binary fallback!)`);
+      }
+    }
+  }
+  // SVG, CSV, TSV, HTML must all support Open Source in Editor
+  for (const ext of ["html", "htm", "csv", "tsv", "svg"]) {
+    assert.ok(SOURCE_EDITABLE_EXT.test(`a.${ext}`));
+  }
+});
+
+// I7: Favorites & Recents coherence on toggle, rename (file & parent dir), trash, and LRU cap
+test("D6 [I7]: favorites & recents maintain coherence across toggle, file/folder rename, trash, and LRU caps", () => {
+  let favs = [];
+  favs = toggleFav(favs, "notes/a.md");
+  favs = toggleFav(favs, "notes/b.xlsx");
+  assert.deepEqual(favs, ["notes/b.xlsx", "notes/a.md"]);
+  favs = toggleFav(favs, "notes/a.md");
+  assert.deepEqual(favs, ["notes/b.xlsx"]);
+  favs = toggleFav(favs, "docs/sub/spec.pdf");
+
+  // Folder rename remaps nested paths cleanly without duplicates
+  favs = remapFavs(favs, "docs", "archive/docs");
+  assert.ok(favs.includes("archive/docs/sub/spec.pdf"));
+  assert.ok(!favs.includes("docs/sub/spec.pdf"));
+
+  // Trash folder prunes all nested paths
+  favs = pruneFavs(favs, "archive");
+  assert.deepEqual(favs, ["notes/b.xlsx"]);
+
+  // Recents deduplication, ordering, rename & prune
+  let rec = [];
+  rec = recordRecent(rec, "a.md", 100);
+  rec = recordRecent(rec, "b/c.pdf", 200);
+  rec = recordRecent(rec, "a.md", 300);
+  assert.deepEqual(rec.map((r) => [r.path, r.at]), [["a.md", 300], ["b/c.pdf", 200]]);
+  rec = remapRecents(rec, "b", "x");
+  assert.equal(rec[1].path, "x/c.pdf");
+  rec = pruneRecents(rec, "x");
+  assert.equal(rec.length, 1);
+
+  // Project store LRU cap
+  const big = {};
+  for (let i = 0; i < 60; i++) big[`p${i}`] = [i];
+  const trimmed = trimProjectStore(big, 40);
+  assert.equal(Object.keys(trimmed).length, 40);
+  assert.ok("p59" in trimmed && !("p0" in trimmed));
+
+  // Metadata formatters
+  assert.equal(formatSize(0), "0 B");
+  assert.equal(formatSize(1536), "1.5 KB");
+  assert.equal(formatSize(5 * 1024 * 1024), "5.0 MB");
+  assert.equal(formatRelativeTime(1000, 1020 * 1000), "刚刚");
+  assert.equal(formatRelativeTime(1000, (1000 + 300) * 1000), "5分钟前");
+  assert.equal(formatRelativeTime(0, 1000 * 1000), "");
+});
+
+// Performance & Synthetic Workspace Benchmarks (100x faster verification)
+test("D7 [Perf]: 8,000-doc sort+filter < 40 ms and synthetic multi-dir workspace scan < 500 ms with mtime/size", async () => {
+  const catExts = DOC_CATEGORIES.filter((c) => c.exts).map((c) => c.exts[0]);
+  const bigRecs = [];
+  for (let i = 0; i < 8000; i++) {
+    bigRecs.push(`${1760000000 + i}\t${1024 + (i % 50000)}\tprojects/area_${i % 25}/report_${i}.${catExts[i % catExts.length]}`);
+  }
+  const { items } = parseDocList(bigRecs.join("\0"), MAX_DOCS);
+  assert.equal(items.length, 8000);
+
+  const t0 = performance.now();
+  const rows = buildDocRows(items, { category: "all", query: "report_77", sortBy: "mtime", sortDir: "desc" });
+  const dt = performance.now() - t0;
+  assert.ok(rows.length > 0);
+  assert.ok(dt < 40, `8,000-doc filter+sort took ${dt.toFixed(1)} ms (limit 40 ms)`);
+
+  // Synthetic workspace with 300 documents across 10 nested directories
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-docs-ws-"));
+  try {
+    for (let d = 0; d < 10; d++) {
+      const sub = path.join(ws, `group_${d}`);
+      fs.mkdirSync(sub, { recursive: true });
+      for (let i = 0; i < 30; i++) {
+        const ext = catExts[(d * 30 + i) % catExts.length];
+        fs.writeFileSync(path.join(sub, `doc_${d}_${i}.${ext}`), `sample ${d}-${i}`);
+      }
+    }
+    const s0 = performance.now();
+    const recScan = await scanDocuments(ws, null, nodeExec);
+    const sdt = performance.now() - s0;
+    assert.equal(recScan.items.length, 300);
+    assert.ok(recScan.items.filter((x) => x.mtime > 0).length / recScan.items.length > 0.99, "expected >99% mtime populated");
+    assert.ok(sdt < 500, `workspace scan took ${sdt.toFixed(1)} ms (limit 500 ms)`);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+
+  // Empty 0-match scan (rg exit 1) must NOT throw
+  const empty = await scanDocuments("/tmp", null, async () => ({ code: 1, stdout: "", stderr: "" }));
+  assert.equal(empty.items.length, 0);
+});
+
+// I10 & I13: SWR cooldown policy blocks reload storms on clicks/watches, deduplicates inFlight, allows explicit force
+test("D8 [I10/I13]: shouldRefreshIndex enforces SWR cooldown, deduplicates inFlight, and never reloads on normal clicks", () => {
+  const now = 1_000_000;
+  // Unscanned entry refreshes once
+  assert.equal(shouldRefreshIndex({ index: { ts: 0 }, scannedAt: 0, inFlight: null }, now), true);
+  // In-flight deduplicates everything including force
+  assert.equal(shouldRefreshIndex({ index: { ts: now }, scannedAt: now, inFlight: Promise.resolve() }, now, { force: true }), false);
+  // Fresh cache: normal click (force=false, dirty=false) NEVER refreshes
+  assert.equal(shouldRefreshIndex({ index: { ts: now - 5000 }, scannedAt: now - 5000, inFlight: null }, now), false);
+  // Watcher jitter within 15s cooldown NEVER triggers rescan
+  assert.equal(shouldRefreshIndex({ index: { ts: now - 5000 }, scannedAt: now - 5000, inFlight: null }, now, { dirty: true }), false);
+  // Watcher after 15s cooldown allows quiet background refresh
+  assert.equal(shouldRefreshIndex({ index: { ts: now - MIN_DIRTY_COOLDOWN_MS }, scannedAt: now - MIN_DIRTY_COOLDOWN_MS, inFlight: null }, now, { dirty: true }), true);
+  // Stale TTL after 120s allows quiet background refresh
+  assert.equal(shouldRefreshIndex({ index: { ts: now - STALE_TTL_MS }, scannedAt: now - STALE_TTL_MS, inFlight: null }, now), true);
+  // Explicit force (↻ button) always refreshes when not inFlight
+  assert.equal(shouldRefreshIndex({ index: { ts: now - 100 }, scannedAt: now - 100, inFlight: null }, now, { force: true }), true);
+});
+
+// I11 & I12: Off-thread doc-index.mjs CLI + Int32Array zero-sort buildDocRowPlan < 8 ms with unique keys
+test("D9 [I11/I12]: doc-index.mjs writes atomic v2 cache and buildDocRowPlan switches docs in <8 ms with unique keys", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "doc-index-test-"));
+  const ws = path.join(tmp, "ws");
+  const catExts = DOC_CATEGORIES.filter((c) => c.exts).map((c) => c.exts[0]);
+  try {
+    for (let d = 0; d < 12; d++) {
+      const sub = path.join(ws, `dir_${d}`);
+      fs.mkdirSync(sub, { recursive: true });
+      for (let i = 0; i < 30; i++) {
+        const ext = catExts[(d * 30 + i) % catExts.length];
+        fs.writeFileSync(path.join(sub, `item_${d}_${i}.${ext}`), "x".repeat(50 + i));
+      }
+    }
+    const outJson = path.join(tmp, "workstation.json");
+    const docIndexScript = fileURLToPath(new URL("../overlay/mods/file-explorer/doc-index.mjs", import.meta.url));
+    const r = await nodeExec(process.execPath, [
+      docIndexScript,
+      ws,
+      outJson,
+      String(MAX_DOCS),
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+    const parsed = normalizeIndex(JSON.parse(fs.readFileSync(outJson, "utf8")));
+    assert.equal(parsed.items.length, 360);
+    assert.equal(parsed.counts.all, parsed.items.length);
+    assert.equal(parsed.byName.length, parsed.items.length);
+    assert.equal(parsed.bySize.length, parsed.items.length);
+
+    // O(fav+recent) computeViewCounts (< 5 ms)
+    const favList = [parsed.items[0][0], parsed.items[1][0], "nonexistent/ghost.md"];
+    const recentList = [{ path: parsed.items[2][0], at: Date.now() }];
+    const c0 = performance.now();
+    const vc = computeViewCounts(parsed, { favList, recentList });
+    const cdt = performance.now() - c0;
+    assert.equal(vc.fav, 2);
+    assert.equal(vc.recent, 1);
+    assert.ok(cdt < 5, `computeViewCounts took ${cdt.toFixed(2)} ms`);
+
+    // Zero-sort switching across sort modes & categories must be < 8 ms each!
+    for (const [category, sortBy, sortDir] of [
+      ["all", "mtime", "desc"],
+      ["all", "mtime", "asc"],
+      ["all", "name", "asc"],
+      ["all", "size", "desc"],
+      ["md", "name", "asc"],
+      ["sheet", "mtime", "desc"],
+      ["fav", "mtime", "desc"],
+      ["recent", "mtime", "desc"],
+    ]) {
+      const t0 = performance.now();
+      const plan = buildDocRowPlan(parsed, { category, sortBy, sortDir, favList, recentList });
+      const dt = performance.now() - t0;
+      assert.ok(plan.codes instanceof Int32Array);
+      assert.ok(dt < 8, `switch (${category}/${sortBy}/${sortDir}) took ${dt.toFixed(2)} ms`);
+      const sampleKeys = new Set();
+      for (let i = 0; i < Math.min(plan.codes.length, 500); i++) {
+        const k = rowKey(parsed, plan.codes[i]);
+        assert.ok(!sampleKeys.has(k), `duplicate key ${k}`);
+        sampleKeys.add(k);
+        const m = rowMeta(parsed, plan.codes[i]);
+        assert.ok(m.type === "group" || (m.type === "file" && m.name.length > 0));
+      }
+    }
+
+    // In-process indexDirectorySync matches buildIndexFromItems counts
+    const recDirect = indexDirectorySync(ws, MAX_DOCS);
+    assert.equal(recDirect.items.length, 360);
+    assert.equal(recDirect.counts.all, recDirect.items.length);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,28 @@
+{
+  "place": "none",
+  "title": "Spaces Sidebar",
+  "cloned_from": {
+    "name": "spaces",
+    "version": "0.1.16"
+  },
+  "palette": [
+    {
+      "title": "New Folder",
+      "command": "spaces-sidebar.new-folder",
+      "group": "Spaces",
+      "words": "folder group"
+    },
+    {
+      "title": "Fold All Folders",
+      "command": "spaces-sidebar.fold-all",
+      "group": "Spaces",
+      "words": "collapse folders"
+    },
+    {
+      "title": "Unfold All Folders",
+      "command": "spaces-sidebar.unfold-all",
+      "group": "Spaces",
+      "words": "expand folders"
+    }
+  ]
+}

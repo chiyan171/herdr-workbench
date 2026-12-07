@@ -1,0 +1,133 @@
+// Pure, zero-dependency toolbar tool-tab state machine & O(P) pane indexing for tabs-names.
+
+export const TOOL_SPEC = {
+  editor: { name: "Editor", mod: "file-editor" },
+  git: { name: "Git", mod: "git-panel" },
+};
+export const PENDING_CREATE_MS = 400;
+export const PENDING_CLAIM_MS = 10000;
+
+export const isHtml = (p) => /\.html?$/i.test(String(p ?? ""));
+
+export function activeHtmlForTab(fileTabs, tabId) {
+  if (!tabId || !fileTabs || typeof fileTabs !== "object") return null;
+  for (const [k, tid] of Object.entries(fileTabs)) {
+    if (tid !== tabId) continue;
+    const parts = k.split("\n");
+    if (parts.length === 3 && parts[1] === "html-browser" && parts[2]) return { path: parts[2], on: null };
+    if (parts.length >= 4 && parts[1] === "file-editor") {
+      const path = parts.slice(3).join("\n");
+      if (isHtml(path)) return { path, on: parts[2] || null };
+    }
+  }
+  return null;
+}
+
+export function indexPanesByTab(allPanes) {
+  const map = new Map();
+  if (!Array.isArray(allPanes)) return map;
+  for (let i = 0; i < allPanes.length; i++) {
+    const p = allPanes[i];
+    if (!p?.tab) continue;
+    let list = map.get(p.tab);
+    if (!list) { list = []; map.set(p.tab, list); }
+    list.push(p);
+  }
+  return map;
+}
+
+export function resolveSpaceFolder(space, allPanes, focus) {
+  const panesArr = Array.isArray(allPanes) ? allPanes : [];
+  const pane = focus?.pane ? panesArr.find((p) => p.pane === focus.pane) : null;
+  const on = focus?.pane === null
+    ? (focus.terminal?.includes("/") ? focus.terminal.split("/")[0] : null)
+    : (space?.machine ?? null);
+  let cwd = (!pane?.mod && pane?.cwd) || focus?.cwd || null;
+  if (!cwd) {
+    const tabId = pane?.tab ?? focus?.tab ?? null;
+    const spaceTabs = new Set((space?.tabs ?? []).map((t) => t.id));
+    const term = panesArr.find((p) => p.terminal && p.cwd && p.tab === tabId)
+      ?? panesArr.find((p) => p.terminal && p.cwd && spaceTabs.has(p.tab));
+    cwd = term?.cwd ?? space?.folder ?? null;
+  }
+  return { cwd, on: on ?? null };
+}
+
+export function findToolTab(kind, space, panesByTab, fileTabs, toolTabs) {
+  const spec = TOOL_SPEC[kind];
+  if (!spec || !space || !Array.isArray(space.tabs) || space.tabs.length === 0) return null;
+  const tabSet = new Set(space.tabs.map((t) => t.id));
+  const fileTabIds = new Set(Object.values(fileTabs ?? {}));
+  const key = `${space.id}\n${kind}`;
+  const tracked = toolTabs?.[key];
+  if (tracked && tabSet.has(tracked)) {
+    const tp = panesByTab?.get(tracked) ?? [];
+    if (tp.length === 0 || tp.some((p) => p.mod === spec.mod)) return tracked;
+  }
+  for (let i = 0; i < space.tabs.length; i++) {
+    const tid = space.tabs[i].id;
+    if (kind === "editor" && fileTabIds.has(tid)) continue;
+    const tp = panesByTab?.get(tid);
+    if (tp && tp.some((p) => p.mod === spec.mod)) return tid;
+  }
+  return null;
+}
+
+export function decideToolAction({
+  kind, space, selectedTabId, panesByTab, allPanes, focus, fileTabs, toolTabs,
+  lastReturnTab = null, command = "toggle", now = Date.now(), pendingCreate = null,
+}) {
+  const spec = TOOL_SPEC[kind];
+  if (!spec || !space || !Array.isArray(space.tabs)) return { action: "noop" };
+  const existing = findToolTab(kind, space, panesByTab, fileTabs, toolTabs);
+  if (existing) {
+    if (existing !== selectedTabId) return { action: "select", tabId: existing };
+    if (command === "open") return { action: "focus", tabId: existing };
+    const back = (lastReturnTab && lastReturnTab !== existing && space.tabs.some((t) => t.id === lastReturnTab))
+      ? lastReturnTab
+      : (space.tabs.find((t) => t.id !== existing)?.id ?? null);
+    return back ? { action: "return", tabId: back } : { action: "noop" };
+  }
+  if (pendingCreate && pendingCreate.space === space.id && pendingCreate.kind === kind && now - (pendingCreate.at ?? 0) < PENDING_CREATE_MS) {
+    return { action: "noop" };
+  }
+  let props;
+  if (kind === "editor") {
+    props = { workspace: space.id };
+  } else {
+    const { cwd, on } = resolveSpaceFolder(space, allPanes, focus);
+    props = { standalone: true, bare: true, space: space.id, on, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };
+  }
+  return {
+    action: "create",
+    key: `${space.id}\n${kind}`,
+    name: spec.name,
+    mod: spec.mod,
+    props,
+    before: space.tabs.map((t) => t.id),
+  };
+}
+
+export function claimPendingTab(pending, allSpaces, space, currentMap, now = Date.now()) {
+  if (!pending) return { claimed: false, expired: false, nextMap: null, tabId: null };
+  if (now - (pending.at ?? 0) > PENDING_CLAIM_MS) return { claimed: false, expired: true, nextMap: null, tabId: null };
+  if (!space || pending.space !== space.id) return { claimed: false, expired: false, nextMap: null, tabId: null };
+  const shown = space.tabs ?? [];
+  const before = new Set(pending.before ?? []);
+  const created = shown.find((t) => !before.has(t.id) && t.name === pending.name) ?? shown.find((t) => !before.has(t.id));
+  if (!created) return { claimed: false, expired: false, nextMap: null, tabId: null };
+  const valid = new Set((allSpaces ?? []).flatMap((s) => (s.tabs ?? []).map((t) => t.id)));
+  const nextMap = {};
+  for (const [k, tid] of Object.entries(currentMap ?? {})) if (valid.has(tid)) nextMap[k] = tid;
+  nextMap[pending.key] = created.id;
+  return { claimed: true, expired: false, nextMap, tabId: created.id };
+}
+
+export function isStandaloneGitVisible(standalone, activeSpace, allPanes, ownTabId = null) {
+  if (!standalone) return null;
+  if (!activeSpace) return false;
+  const activeTab = activeSpace.tabs?.find((t) => t.active)?.id;
+  if (!activeTab) return false;
+  if (ownTabId) return activeTab === ownTabId;
+  return Array.isArray(allPanes) && allPanes.some((p) => p.tab === activeTab && p.mod === "git-panel");
+}

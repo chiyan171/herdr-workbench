@@ -1,0 +1,441 @@
+// Pure document manager engine: classification, NUL-safe rg+perl metadata scan, sort, favorites, recents, and virtual row builder.
+
+export const MAX_DOCS = 10000, RECENT_FALLBACK_LIMIT = 30, MAX_FAVS = 200, MAX_RECENTS = 50, MAX_PROJECTS = 40;
+export const MIN_DIRTY_COOLDOWN_MS = 15000, STALE_TTL_MS = 120000;
+const SCAN_TIMEOUT_MS = 10000;
+export const CAT_IDS = ["md", "office", "sheet", "html", "pdf", "image"];
+export const CAT_LABELS = ["Markdown", "Word / PPT", "Excel / CSV", "HTML 网页", "PDF", "图片"];
+const CAT_TO_CI = Object.fromEntries(CAT_IDS.map((id, i) => [id, i]));
+export const EMPTY_INDEX = Object.freeze({
+  v: 2, ts: 0, truncated: false,
+  counts: Object.freeze({ all: 0, md: 0, office: 0, sheet: 0, html: 0, pdf: 0, image: 0 }),
+  items: Object.freeze([]), byName: Object.freeze([]), bySize: Object.freeze([]),
+});
+
+export const DOC_CATEGORIES = [
+  { id: "all", label: "全部", groupLabel: "全部文档", exts: null },
+  { id: "md", label: "MD", groupLabel: "Markdown", exts: ["md", "markdown", "mdx"] },
+  { id: "office", label: "Office", groupLabel: "Word / PPT", exts: ["doc", "docx", "docm", "dot", "dotx", "rtf", "odt", "ppt", "pptx", "pptm", "pps", "ppsx", "odp", "hwp", "hwpx", "hml"] },
+  { id: "sheet", label: "表格", groupLabel: "Excel / CSV", exts: ["xls", "xlsx", "xlsm", "xlsb", "ods", "csv", "tsv"] },
+  { id: "html", label: "HTML", groupLabel: "HTML 网页", exts: ["html", "htm"] },
+  { id: "pdf", label: "PDF", groupLabel: "PDF", exts: ["pdf"] },
+  { id: "image", label: "图片", groupLabel: "图片", exts: ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "icns", "heic", "heif", "avif", "tif", "tiff"] },
+];
+
+export const DOCVIEW_EXT = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|pdf|png|jpe?g|gif|webp|svg|bmp|ico|icns|hei[cf]|avif|tiff?)$/i;
+export const SOURCE_EDITABLE_EXT = /\.(html?|csv|tsv|svg)$/i;
+export const isDocViewFile = (p) => DOCVIEW_EXT.test(String(p ?? ""));
+
+export const IGNORE_DIRS = [".git", "node_modules", ".venv", "venv", "target", "dist", "build", ".next", "__pycache__", ".cache", ".Trash", ".obsidian"];
+
+const EXT_TO_CAT = new Map(), ALL_DOC_EXTS = [];
+for (const c of DOC_CATEGORIES) if (c.exts) for (const e of c.exts) { EXT_TO_CAT.set(e, c.id); ALL_DOC_EXTS.push(e); }
+
+export function docCategory(relPath) {
+  if (typeof relPath !== "string" || !relPath) return null;
+  const clean = relPath.replace(/\/+$/, ""), slash = clean.lastIndexOf("/"), base = slash >= 0 ? clean.slice(slash + 1) : clean;
+  if (!base || base.startsWith("~$")) return null;
+  const dot = base.lastIndexOf(".");
+  return dot > 0 && dot < base.length - 1 ? (EXT_TO_CAT.get(base.slice(dot + 1).toLowerCase()) ?? null) : null;
+}
+
+const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const cmpNamePath = (a, b) => cmpStr(a.nameLower, b.nameLower) || cmpStr(a.pathLower, b.pathLower);
+const finiteNonNeg = (v) => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : 0; };
+
+export function sortComparator(sortBy = "mtime", sortDir = "desc") {
+  const mul = sortDir === "asc" ? 1 : -1;
+  if (sortBy === "name") return (a, b) => mul * cmpStr(a.nameLower, b.nameLower) || cmpStr(a.pathLower, b.pathLower);
+  if (sortBy === "size") return (a, b) => (a.size !== b.size ? (a.size < b.size ? -mul : mul) : cmpNamePath(a, b));
+  return (a, b) => (a.mtime !== b.mtime ? (a.mtime < b.mtime ? -mul : mul) : cmpNamePath(a, b));
+}
+
+export function parseDocList(stdout, maxDocs = MAX_DOCS) {
+  const seen = new Set(), items = [];
+  let truncated = false;
+  if (typeof stdout === "string" && stdout.length > 0) {
+    const records = stdout.includes("\0") ? stdout.split("\0") : stdout.split(/\r?\n/);
+    for (let i = 0; i < records.length; i++) {
+      let rec = records[i];
+      if (!rec) continue;
+      if (!stdout.includes("\0")) rec = rec.replace(/\r$/, "");
+      let mtime = 0, size = 0, p = rec;
+      const t1 = rec.indexOf("\t"), t2 = t1 >= 0 ? rec.indexOf("\t", t1 + 1) : -1;
+      if (t1 > 0 && t2 > t1 + 1 && /^\d+$/.test(rec.slice(0, t1)) && /^\d+$/.test(rec.slice(t1 + 1, t2))) {
+        mtime = finiteNonNeg(rec.slice(0, t1));
+        size = finiteNonNeg(rec.slice(t1 + 1, t2));
+        p = rec.slice(t2 + 1);
+      }
+      while (p.startsWith("./")) p = p.slice(2);
+      if (!p || seen.has(p)) continue;
+      const cat = docCategory(p);
+      if (!cat) continue;
+      if (items.length >= maxDocs) { truncated = true; break; }
+      seen.add(p);
+      const slash = p.lastIndexOf("/"), name = slash >= 0 ? p.slice(slash + 1) : p, dir = slash >= 0 ? p.slice(0, slash) : "";
+      const dot = name.lastIndexOf("."), ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+      items.push({ path: p, name, dir, ext, cat, mtime, size, nameLower: name.toLowerCase(), pathLower: p.toLowerCase() });
+    }
+  }
+  items.sort(cmpNamePath);
+  return { items, truncated };
+}
+
+export function countByCategory(items, { favSet = null, recentList = null } = {}) {
+  const counts = { all: 0, fav: 0, recent: 0, md: 0, office: 0, sheet: 0, html: 0, pdf: 0, image: 0 };
+  if (!Array.isArray(items) || items.length === 0) return counts;
+  const existing = new Set();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i], c = it?.cat;
+    if (!c || c === "all" || !Object.prototype.hasOwnProperty.call(counts, c)) continue;
+    counts[c]++; counts.all++; existing.add(it.path);
+    if (favSet?.has(it.path)) counts.fav++;
+  }
+  if (Array.isArray(recentList) && recentList.length) {
+    const seen = new Set();
+    for (const r of recentList) if (r?.path && existing.has(r.path) && !seen.has(r.path)) { seen.add(r.path); counts.recent++; }
+  }
+  if (counts.recent === 0 && counts.all > 0) counts.recent = Math.min(counts.all, RECENT_FALLBACK_LIMIT);
+  return counts;
+}
+
+export function filterAndScoreDocs(items, { category = "all", query = "", sortBy = "mtime", sortDir = "desc", favSet = null, recentList = null } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const q = String(query ?? "").trim().toLowerCase(), terms = q ? q.split(/\s+/).filter(Boolean) : [];
+  const cmp = sortComparator(sortBy, sortDir);
+  let pool = items, openedAt = null;
+  if (category === "fav") {
+    pool = favSet?.size ? items.filter((it) => favSet.has(it.path)) : [];
+  } else if (category === "recent") {
+    openedAt = new Map();
+    if (Array.isArray(recentList)) for (const r of recentList) if (r?.path && !openedAt.has(r.path)) openedAt.set(r.path, finiteNonNeg(r.at));
+    const opened = openedAt.size ? items.filter((it) => openedAt.has(it.path)) : [];
+    pool = opened.length ? opened : items.slice().sort(sortComparator("mtime", "desc")).slice(0, RECENT_FALLBACK_LIMIT);
+    if (!opened.length) openedAt = null;
+  } else if (category !== "all") {
+    pool = items.filter((it) => it.cat === category);
+  }
+  const order = openedAt ? (a, b) => (openedAt.get(b.path) - openedAt.get(a.path)) || cmp(a, b) : cmp;
+  if (terms.length === 0) return pool.slice().sort(order);
+  const scored = [];
+  for (let i = 0; i < pool.length; i++) {
+    const it = pool[i];
+    let ok = true, allInName = true, anyInName = false;
+    for (let j = 0; j < terms.length; j++) {
+      if (!it.pathLower.includes(terms[j])) { ok = false; break; }
+      if (it.nameLower.includes(terms[j])) anyInName = true; else allInName = false;
+    }
+    if (!ok) continue;
+    const score = it.nameLower === q ? 0 : it.nameLower.startsWith(q) ? 1 : allInName ? 2 : anyInName ? 3 : 4;
+    scored.push({ it, score });
+  }
+  scored.sort((a, b) => a.score - b.score || order(a.it, b.it));
+  return scored.map((e) => e.it);
+}
+
+export function buildDocRows(items, opts = {}) {
+  const { category = "all", query = "", collapsed = null } = opts;
+  const matched = filterAndScoreDocs(items, opts);
+  if (matched.length === 0) return [];
+  if (category !== "all") return matched.map((item) => ({ key: `f:${item.path}`, type: "file", item }));
+  const hasQuery = String(query ?? "").trim().length > 0;
+  const buckets = new Map();
+  for (const c of DOC_CATEGORIES) if (c.id !== "all") buckets.set(c.id, []);
+  for (let i = 0; i < matched.length; i++) buckets.get(matched[i].cat)?.push(matched[i]);
+  const rows = [];
+  for (const c of DOC_CATEGORIES) {
+    if (c.id === "all") continue;
+    const list = buckets.get(c.id);
+    if (!list?.length) continue;
+    const isCollapsed = hasQuery ? false : Boolean(collapsed?.has(c.id));
+    rows.push({ key: `g:${c.id}`, type: "group", id: c.id, label: c.groupLabel, count: list.length, collapsed: isCollapsed });
+    if (!isCollapsed) for (let i = 0; i < list.length; i++) rows.push({ key: `f:${list[i].path}`, type: "file", item: list[i] });
+  }
+  return rows;
+}
+
+export const formatSize = (b) => {
+  const n = finiteNonNeg(b);
+  if (n < 1024) return `${n} B`;
+  const u = ["KB", "MB", "GB"];
+  let v = n / 1024, i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${u[i]}`;
+};
+
+export function formatRelativeTime(mtimeSec, nowMs = Date.now()) {
+  const s = finiteNonNeg(mtimeSec);
+  if (!(s > 0)) return "";
+  const diff = Math.max(0, Math.floor(nowMs / 1000) - s);
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}小时前`;
+  if (diff < 86400 * 7) return `${Math.floor(diff / 86400)}天前`;
+  const d = new Date(s * 1000), now = new Date(nowMs);
+  const mm = String(d.getMonth() + 1).padStart(2, "0"), dd = String(d.getDate()).padStart(2, "0");
+  return d.getFullYear() === now.getFullYear() ? `${mm}-${dd}` : `${d.getFullYear()}-${mm}-${dd}`;
+}
+
+export const remapPath = (p, from, to) => (p === from ? to : p.startsWith(`${from}/`) ? `${to}${p.slice(from.length)}` : p);
+export const prunePath = (p, target) => p === target || p.startsWith(`${target}/`);
+export const toggleFav = (list, path, max = MAX_FAVS) => {
+  const cur = Array.isArray(list) ? list.filter((x) => typeof x === "string") : [];
+  return cur.includes(path) ? cur.filter((x) => x !== path) : [path, ...cur].slice(0, max);
+};
+export const recordRecent = (list, path, at = Date.now(), max = MAX_RECENTS) => {
+  const cur = Array.isArray(list) ? list.filter((x) => x && typeof x.path === "string" && x.path !== path) : [];
+  return [{ path, at: finiteNonNeg(at) }, ...cur].slice(0, max);
+};
+export const remapFavs = (list, from, to) => [...new Set((list ?? []).map((p) => remapPath(p, from, to)))];
+export const pruneFavs = (list, target) => (list ?? []).filter((p) => !prunePath(p, target));
+export const remapRecents = (list, from, to) => {
+  const seen = new Set(), out = [];
+  for (const r of list ?? []) { const p = remapPath(r.path, from, to); if (!seen.has(p)) { seen.add(p); out.push({ ...r, path: p }); } }
+  return out;
+};
+export const pruneRecents = (list, target) => (list ?? []).filter((r) => !prunePath(r.path, target));
+export function trimProjectStore(obj, maxProjects = MAX_PROJECTS) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  const keys = Object.keys(obj);
+  if (keys.length <= maxProjects) return obj;
+  const out = {};
+  for (const k of keys.slice(keys.length - maxProjects)) out[k] = obj[k];
+  return out;
+}
+
+export function buildScanCommand(maxDocs = MAX_DOCS) {
+  const limit = Math.max(1, Number(maxDocs) || MAX_DOCS) + 1;
+  const rgEx = IGNORE_DIRS.map((d) => `--glob '!${d}'`).join(" ");
+  const rgExt = ALL_DOC_EXTS.map((e) => `--iglob '*.${e}'`).join(" ");
+  const findPrune = IGNORE_DIRS.map((d) => `-name '${d}'`).join(" -o ");
+  const perl = `perl -0ne 'my @s=stat($_); if(@s){ print "$s[9]\\t$s[7]\\t$_\\0"; last if ++$n >= ${limit}; }'`;
+  return [
+    'PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"',
+    "if command -v rg >/dev/null 2>&1; then",
+    `  if command -v perl >/dev/null 2>&1; then rg --files --hidden --no-ignore -0 ${rgEx} --glob '!~$*' ${rgExt} . 2>/dev/null | ${perl}`,
+    `  else rg --files --hidden --no-ignore ${rgEx} --glob '!~$*' ${rgExt} . 2>/dev/null | head -n ${limit}; fi`,
+    "else",
+    `  if command -v perl >/dev/null 2>&1; then find . \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' -print0 2>/dev/null | perl -0ne 'my @s=stat($_); if(@s){ print "$s[9]\\t$s[7]\\t$_\\0"; last if ++$n >= 50000; }'`,
+    `  else find . \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' -print 2>/dev/null | head -n 50000; fi`,
+    "fi",
+  ].join("\n");
+}
+
+export async function scanDocuments(root, on, execFn, maxDocs = MAX_DOCS) {
+  if (!root) return { items: [], truncated: false };
+  const res = await execFn("sh", ["-c", buildScanCommand(maxDocs), "file-explorer-docs"], { cwd: root, on: on ?? null, timeout: SCAN_TIMEOUT_MS });
+  const code = res?.code ?? 0, stdout = String(res?.stdout ?? ""), stderr = String(res?.stderr ?? "").trim();
+  if (code !== 0 && !(code === 1 && !stderr) && !(code === 141 && stdout.length > 0)) {
+    throw new Error(stderr || `Document scan failed (exit ${code})`);
+  }
+  return parseDocList(stdout, maxDocs);
+}
+
+// --- v2 Compact Pre-Indexed Layer (Zero-Sort Int32Array Projection + O(fav+recent) Counts + SWR) ---
+
+export function normalizeIndex(raw) {
+  if (!raw || raw.v !== 2 || !Array.isArray(raw.items)) return EMPTY_INDEX;
+  const n = raw.items.length;
+  const byName = Array.isArray(raw.byName) && raw.byName.length === n ? raw.byName : Array.from({ length: n }, (_, i) => i);
+  const bySize = Array.isArray(raw.bySize) && raw.bySize.length === n ? raw.bySize : Array.from({ length: n }, (_, i) => i);
+  const c = raw.counts ?? {};
+  return {
+    v: 2,
+    ts: finiteNonNeg(raw.ts),
+    truncated: Boolean(raw.truncated),
+    counts: {
+      all: finiteNonNeg(c.all ?? n), md: finiteNonNeg(c.md), office: finiteNonNeg(c.office),
+      sheet: finiteNonNeg(c.sheet), html: finiteNonNeg(c.html), pdf: finiteNonNeg(c.pdf), image: finiteNonNeg(c.image),
+    },
+    items: raw.items,
+    byName,
+    bySize,
+  };
+}
+
+export function buildIndexFromItems(items, truncated = false) {
+  if (!Array.isArray(items) || items.length === 0) return EMPTY_INDEX;
+  const sorted = items.slice().sort(sortComparator("mtime", "desc"));
+  const counts = { all: sorted.length, md: 0, office: 0, sheet: 0, html: 0, pdf: 0, image: 0 };
+  const compact = new Array(sorted.length);
+  for (let i = 0; i < sorted.length; i++) {
+    const it = sorted[i], ci = CAT_TO_CI[it.cat] ?? 0;
+    counts[CAT_IDS[ci]]++;
+    compact[i] = [it.path, ci, finiteNonNeg(it.mtime), finiteNonNeg(it.size)];
+  }
+  const idxs = sorted.map((_, i) => i);
+  const byName = idxs.slice().sort((i, j) => cmpNamePath(sorted[i], sorted[j]));
+  const bySize = idxs.slice().sort((i, j) => (sorted[i].size !== sorted[j].size ? (sorted[i].size < sorted[j].size ? 1 : -1) : cmpNamePath(sorted[i], sorted[j])));
+  return { v: 2, ts: Date.now(), truncated: Boolean(truncated), counts, items: compact, byName, bySize };
+}
+
+function getPathToIdx(index) {
+  if (index._p2i) return index._p2i;
+  const m = new Map(), arr = index.items;
+  for (let i = 0; i < arr.length; i++) m.set(arr[i][0], i);
+  if (!Object.isFrozen(index)) index._p2i = m;
+  return m;
+}
+
+function ensureLowerCache(index) {
+  if (index._pl && index._nl) return index;
+  const arr = index.items, n = arr.length, pl = new Array(n), nl = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = arr[i][0], sl = p.lastIndexOf("/");
+    pl[i] = p.toLowerCase();
+    nl[i] = (sl >= 0 ? p.slice(sl + 1) : p).toLowerCase();
+  }
+  if (!Object.isFrozen(index)) { index._pl = pl; index._nl = nl; }
+  return { _pl: pl, _nl: nl };
+}
+
+export function computeViewCounts(index, { favList = null, recentList = null } = {}) {
+  const base = index?.counts ?? EMPTY_INDEX.counts;
+  if (!index?.items?.length) return { ...EMPTY_INDEX.counts, fav: 0, recent: 0 };
+  const p2i = getPathToIdx(index);
+  let fav = 0, recent = 0;
+  if (Array.isArray(favList) && favList.length) {
+    const seen = new Set();
+    for (let i = 0; i < favList.length; i++) { const p = favList[i]; if (p && !seen.has(p) && p2i.has(p)) { seen.add(p); fav++; } }
+  }
+  if (Array.isArray(recentList) && recentList.length) {
+    const seen = new Set();
+    for (let i = 0; i < recentList.length; i++) { const p = recentList[i]?.path; if (p && !seen.has(p) && p2i.has(p)) { seen.add(p); recent++; } }
+  }
+  if (recent === 0 && base.all > 0) recent = Math.min(base.all, RECENT_FALLBACK_LIMIT);
+  return { ...base, fav, recent };
+}
+
+export function buildDocRowPlan(index, { category = "all", query = "", sortBy = "mtime", sortDir = "desc", collapsed = null, favList = null, recentList = null } = {}) {
+  const groupCounts = new Int32Array(6);
+  const items = index?.items;
+  if (!items || items.length === 0) return { codes: new Int32Array(0), groupCounts, totalMatches: 0, recentFallback: false };
+  const n = items.length;
+  const q = String(query ?? "").trim().toLowerCase(), terms = q ? q.split(/\s+/).filter(Boolean) : [];
+  const asc = sortDir === "asc";
+
+  // Helper to iterate base pre-sorted index sequence in O(N) with ZERO Array.sort()!
+  const getBaseOrder = () => {
+    const seq = new Int32Array(n);
+    if (sortBy === "name") {
+      const src = index.byName;
+      if (asc) for (let i = 0; i < n; i++) seq[i] = src[i];
+      else for (let i = 0; i < n; i++) seq[i] = src[n - 1 - i];
+    } else if (sortBy === "size") {
+      const src = index.bySize;
+      if (!asc) for (let i = 0; i < n; i++) seq[i] = src[i];
+      else for (let i = 0; i < n; i++) seq[i] = src[n - 1 - i];
+    } else {
+      if (!asc) for (let i = 0; i < n; i++) seq[i] = i;
+      else for (let i = 0; i < n; i++) seq[i] = n - 1 - i;
+    }
+    return seq;
+  };
+
+  let candidates = null, recentFallback = false;
+  if (category === "fav") {
+    const p2i = getPathToIdx(index), want = new Set();
+    if (Array.isArray(favList)) for (const p of favList) { const idx = p2i.get(p); if (idx !== undefined) want.add(idx); }
+    if (want.size === 0) return { codes: new Int32Array(0), groupCounts, totalMatches: 0, recentFallback: false };
+    const base = getBaseOrder(), out = [];
+    for (let i = 0; i < n; i++) if (want.has(base[i])) out.push(base[i]);
+    candidates = Int32Array.from(out);
+  } else if (category === "recent") {
+    const p2i = getPathToIdx(index), seen = new Set(), out = [];
+    if (Array.isArray(recentList)) {
+      for (const r of recentList) {
+        const idx = p2i.get(r?.path);
+        if (idx !== undefined && !seen.has(idx)) { seen.add(idx); out.push(idx); }
+      }
+    }
+    if (out.length === 0) {
+      recentFallback = true;
+      const take = Math.min(n, RECENT_FALLBACK_LIMIT);
+      candidates = new Int32Array(take);
+      for (let i = 0; i < take; i++) candidates[i] = i; // items already mtime DESC!
+    } else {
+      candidates = Int32Array.from(out);
+    }
+  } else if (category !== "all") {
+    const targetCi = CAT_TO_CI[category];
+    if (targetCi === undefined) return { codes: new Int32Array(0), groupCounts, totalMatches: 0, recentFallback: false };
+    const base = getBaseOrder(), out = [];
+    for (let i = 0; i < n; i++) { const idx = base[i]; if (items[idx][1] === targetCi) out.push(idx); }
+    candidates = Int32Array.from(out);
+  } else {
+    candidates = getBaseOrder();
+  }
+
+  // Filter by query using 5-bucket counting sort (ZERO Array.sort(), preserves base order!)
+  if (terms.length > 0) {
+    const { _pl: pl, _nl: nl } = ensureLowerCache(index);
+    const s0 = [], s1 = [], s2 = [], s3 = [], s4 = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const idx = candidates[i], p = pl[idx], nm = nl[idx];
+      let ok = true, allInName = true, anyInName = false;
+      for (let j = 0; j < terms.length; j++) {
+        if (!p.includes(terms[j])) { ok = false; break; }
+        if (nm.includes(terms[j])) anyInName = true; else allInName = false;
+      }
+      if (!ok) continue;
+      if (nm === q) s0.push(idx);
+      else if (nm.startsWith(q)) s1.push(idx);
+      else if (allInName) s2.push(idx);
+      else if (anyInName) s3.push(idx);
+      else s4.push(idx);
+    }
+    const total = s0.length + s1.length + s2.length + s3.length + s4.length;
+    const next = new Int32Array(total);
+    let k = 0;
+    for (const b of [s0, s1, s2, s3, s4]) for (let i = 0; i < b.length; i++) next[k++] = b[i];
+    candidates = next;
+  }
+
+  const totalMatches = candidates.length;
+  if (totalMatches === 0 || category !== "all") {
+    return { codes: candidates, groupCounts, totalMatches, recentFallback };
+  }
+
+  // Group into 6 disjoint buckets in a single O(N) pass
+  const buckets = [[], [], [], [], [], []];
+  for (let i = 0; i < candidates.length; i++) {
+    const idx = candidates[i], ci = items[idx][1];
+    if (ci >= 0 && ci < 6) buckets[ci].push(idx);
+  }
+  const hasQuery = terms.length > 0;
+  let rowLen = 0;
+  for (let ci = 0; ci < 6; ci++) {
+    const len = buckets[ci].length;
+    groupCounts[ci] = len;
+    if (!len) continue;
+    rowLen++; // group header
+    if (hasQuery || !collapsed?.has(CAT_IDS[ci])) rowLen += len;
+  }
+  const codes = new Int32Array(rowLen);
+  let k = 0;
+  for (let ci = 0; ci < 6; ci++) {
+    const b = buckets[ci];
+    if (!b.length) continue;
+    codes[k++] = -(ci + 1);
+    if (hasQuery || !collapsed?.has(CAT_IDS[ci])) {
+      for (let i = 0; i < b.length; i++) codes[k++] = b[i];
+    }
+  }
+  return { codes, groupCounts, totalMatches, recentFallback };
+}
+
+export const rowKey = (index, code) => (code < 0 ? `g:${CAT_IDS[-code - 1]}` : `f:${index.items[code][0]}`);
+export function rowMeta(index, code) {
+  if (code < 0) { const ci = -code - 1; return { type: "group", ci, id: CAT_IDS[ci], label: CAT_LABELS[ci] }; }
+  const it = index.items[code], path = it[0], sl = path.lastIndexOf("/");
+  return { type: "file", path, name: sl >= 0 ? path.slice(sl + 1) : path, dir: sl >= 0 ? path.slice(0, sl) : "", ci: it[1], mtime: it[2], size: it[3] };
+}
+
+export function shouldRefreshIndex(entry, now = Date.now(), { force = false, dirty = false } = {}) {
+  if (entry?.inFlight) return false;
+  if (force) return true;
+  const ts = entry?.scannedAt || entry?.index?.ts || 0;
+  if (!(ts > 0)) return true;
+  const age = Math.max(0, now - ts);
+  return dirty ? age >= MIN_DIRTY_COOLDOWN_MS : age >= STALE_TTL_MS;
+}

@@ -1,0 +1,1211 @@
+// A lazy file browser for the focused pane's folder. A click on a file opens it in the tab's
+// editor, a pane beside the terminals (the `file-editor` mod). The file that editor shows is
+// highlighted, or the closed folder it is in.
+// Each entry has its file type's icon; what its repository ignores is faded, and a folder with
+// changes inside has a dot. Right-click an entry for its diff or external apps, to rename it,
+// duplicate it, move it to the Trash or make a new file or folder by it (menu.js). Right-click
+// the header or the room under the list for the project and the folder shown.
+// Drag an entry onto a folder, or under the list for the top folder, to move it, or onto a
+// terminal to paste its path there: its name follows the pointer (Herdr's own file drag).
+// Files dropped from Finder, pasted from the clipboard or picked (the menu's "Add Files…") are
+// copied in.
+// The header's lens, and a folder's "Find in Folder…", go to the Search panel (`project-search`).
+// The key command `file-explorer.undo` takes back the last move, rename or Trash.
+// Modified from Herdr's `files` mod (version 0.1.16, Apache-2.0): see NOTICE at the repository root.
+import { createHash } from "crypto";
+import { readFile } from "fs/promises";
+import { View, div, svg, image } from "gpui-kit";
+import { v_flex, h_flex, ScrollHandle, InputState, Input, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
+import { appHome, spaces, panes, focused, exec, watchFolder, pickFiles, theme, settings, window, props, layout, openOverlay, notify, nextCommand, keys, checking, run, shared, setShared } from "herdr";
+import Menu, { any } from "./menu.js";
+import Naming from "./naming.js";
+import Confirm from "./confirm.js";
+import { fileIcon, folderIcon } from "./icons.js";
+import * as ops from "./ops.js";
+import * as docs from "./docs.js";
+import { formatShortcut } from "./shortcut.js";
+
+const MOD = "file-explorer";
+const DOC_ROW_H = 38;
+const DOC_KEYS = { mode: "file-explorer.viewMode", sort: "file-explorer.docSort", favs: "file-explorer.docFavs", recent: "file-explorer.docRecent" };
+const readStore = (k, fb) => { try { const v = localStorage.getItem(k); return v === null ? fb : JSON.parse(v); } catch { return fb; } };
+const writeStore = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+const docsCache = globalThis[Symbol.for("file-explorer.docsCache.v2")] ??= new Map();
+const treeCache = globalThis[Symbol.for("file-explorer.treeCache.v1")] ??= new Map();
+const lruSet = (map, k, v, max = 20) => { map.delete(k); map.set(k, v); if (map.size > max) map.delete(map.keys().next().value); };
+const docCachePath = (pk) => `${appHome()}/data/file-explorer/docs-cache/${createHash("sha256").update(pk).digest("hex").slice(0, 16)}.json`;
+async function findNodeBin() {
+  const cached = globalThis[Symbol.for("file-explorer.nodeBin.v1")];
+  if (cached !== undefined) return cached;
+  const r = await exec("sh", ["-c", 'PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; command -v node 2>/dev/null || true'], { timeout: 2000 }).catch(() => null);
+  const bin = r?.code === 0 ? r.stdout.trim() || null : null;
+  globalThis[Symbol.for("file-explorer.nodeBin.v1")] = bin;
+  return bin;
+}
+// The mod that shows a file, one pane a tab, and what it reads in shared state (its header).
+const EDITOR = "file-editor";
+const DOCVIEW = "docview";
+// The Search panel, which its own command shows.
+const SEARCH = "project-search";
+const CLEAR = "#00000000";
+// How far the pointer goes from where it was pressed before the press is a drag, in window
+// pixels: where Herdr's own drag begins too.
+const DRAG_FROM = 2;
+// The header's height with its border: under it, the pointer is over the list. Bare (in the
+// sheet, as Herdr 0.1.19 draws its own Files there) it is 32 and has no border.
+const HEAD = 43, BARE_HEAD = 32;
+// How long the last change can be taken back. The key for it works wherever the keyboard is,
+// so one pressed by habit, long after, must find nothing.
+const UNDO_FOR = 5 * 60000;
+
+// Whether this mod's block in the layout is inside the `sheet`, where Herdr 0.1.19 draws its own
+// Files bare (`props: { bare: true }`). This one takes no new props: views with the same props
+// share `localStorage`. One walk of the layout a draw, and only from `render()`.
+function inSheet() {
+  const walk = (node, inside) => {
+    if (!node || typeof node !== "object") return null;
+    const here = inside || node.id === "sheet";
+    if (node.content?.mod === MOD) return here;
+    for (const child of node.children ?? []) {
+      const found = walk(child, here);
+      if (found !== null) return found;
+    }
+    return null;
+  };
+  return walk(layout(), false) === true;
+}
+
+// What a folder shows for the changes inside it: the one kind they all are, a conflict if there
+// is one, else "M".
+const mix = (a, b) => (!a || a === b ? b : a === "U" || b === "U" ? "U" : "M");
+const markColor = (t, mark) => (mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked);
+
+// What went wrong, as a toast's title.
+function failed(r) {
+  if (r.op === "clip") return "Couldn't copy it to the clipboard";
+  if (r.op === "trash") return "Couldn't move it to the Trash";
+  if (r.op === "copy") return "Couldn't duplicate it";
+  if (r.op === "make") return `Couldn't create the ${r.dir ? "folder" : "file"}`;
+  if (r.op === "restore") return "Couldn't put it back";
+  const what = ops.parent(r.from) === ops.parent(r.to) ? "rename" : "move";
+  return r.undo ? `Couldn't undo the ${what}` : `Couldn't ${what} it`;
+}
+
+// The request that takes `r` back, once it has been done (`done`: what ops.perform said), or null.
+function reverse(r, done) {
+  if (r.undo) return null;
+  if (r.op === "move") return { op: "move", root: r.root, on: r.on, from: r.to, to: r.from, undo: true };
+  if (r.op === "trash" && done.trashed) return { op: "restore", root: r.root, on: r.on, trashed: done.trashed, to: r.from, undo: true };
+  return null;
+}
+
+// The key bound to an action, when there is one, as Herdr's own labels write it
+// ("cmd-z": "⌘Z" on a Mac, "Super Z" elsewhere).
+function keyOf(action) {
+  const bound = keys().find(k => k.action === action && !k.keys.includes(" "));
+  return bound ? formatShortcut(bound.keys, window()?.platform === "macos") : null;
+}
+// The key bound to undo: said after a drop.
+const undoKey = () => keyOf(`${MOD}.undo`);
+
+// A mod pane (the editor) is in no folder: while one has the focus, the panel goes on showing
+// the folder of the terminal that had it before, in that tab. With nothing held (a reload of
+// the mod empties `held`, and a tab can come back with its mod pane focused) it is the tab's
+// first terminal's, else the space's first terminal's. The space's `folder` is the last
+// resort: it is where the space was made, often another project.
+const held = new Map(), lastSpaceLoc = new Map();
+function terminalFolder(space, tab) {
+  const all = panes().filter(p => p.terminal && p.cwd), tabs = new Set((space?.tabs ?? []).map(t => t.id));
+  return (all.find(p => p.tab === tab) ?? all.find(p => tabs.has(p.tab)))?.cwd ?? null;
+}
+function location() {
+  const space = spaces().find(s => s.active), f = focused();
+  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+  if (pane?.mod) {
+    const keep = held.get(pane.tab) ?? lastSpaceLoc.get(space?.id);
+    if (keep) return keep;
+  }
+  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+  const at = { cwd: pane?.cwd || f?.cwd || terminalFolder(space, pane?.tab ?? f?.tab) || space?.folder, on, space: space?.id };
+  if (pane && !pane.mod) { held.set(pane.tab, at); if (space?.id) lastSpaceLoc.set(space.id, at); }
+  return at;
+}
+const key = () => JSON.stringify(location());
+const PER_FOLDER = 500, TOTAL = 5000;
+
+async function directory(path, on) {
+  const windowsDirectory = async () => {
+    // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
+    // Links keep directory attributes even when dangling; check their target.
+    // Other reparse points (OneDrive's folders) have no LinkType and are folders.
+    // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
+    const script = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+      & { param($p)
+        @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object {
+          $dir = $_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))
+          @{ name=$_.Name; dir=$dir; gitMarker=($dir -and (Test-Path -LiteralPath (Join-Path $_.FullName '.git'))) }
+        }) | ConvertTo-Json -Compress
+      } '${path.replace(/['‘’‚‛]/g, "$&$&")}'`;
+    const r = await exec("powershell", ["-NoProfile", "-Command", script], { on });
+    if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+    const result = JSON.parse(r.stdout || "[]");
+    return Array.isArray(result) ? result : [result];
+  };
+  if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory();
+  const script = `n=0
+    for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+      [ -e "$p" ] || [ -L "$p" ] || continue
+      name=\${p##*/}
+      [ "$name" = .git ] && continue
+      kind=f
+      if [ -d "$p" ]; then
+        kind=d
+        if [ -d "$p/.git" ] || [ -f "$p/.git" ]; then kind=g; fi
+      fi
+      printf "%s\\0%s\\0" "$kind" "$name"
+      n=$((n+1)); [ "$n" -gt 500 ] && break
+    done
+    test -d "$1"`;
+  let r;
+  try { r = await exec("sh", ["-c", script, "files", path], { on }); }
+  catch (e) {
+    if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory();
+    throw e;
+  }
+  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+  const fields = r.stdout.split("\0"), out = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] !== "f", gitMarker: fields[i] === "g" });
+  return out;
+}
+
+async function gitRoot(cwd, on, atRoot = false) {
+  const args = ["rev-parse", "--show-toplevel"];
+  if (atRoot) args.push("--show-prefix");
+  const r = await exec("git", args, { cwd, on }).catch(() => null);
+  if (r?.code !== 0) return null;
+  // Check for an empty prefix: a directory with a stray .git can resolve to its parent repo.
+  const end = atRoot ? /\r?\n\r?\n$/ : /\r?\n$/;
+  return end.test(r.stdout) ? r.stdout.replace(end, "") : null;
+}
+
+// One git scan of a repository at a time, shared by every copy of this panel (as Herdr's own
+// Files and Changes share theirs, from 0.1.18). A scan that took long is reused for longer: a
+// folder watch waits until `watchAt`, a poll until `pollAt`. While the window isn't active none
+// starts, unless `allowInactive`.
+// The key is this mod's own: its scan lists what git ignores too (`--ignored=matching`), which
+// Herdr's (`herdr.repoStatus.v2`) doesn't. Made once, and found again after a reload.
+const scans = globalThis[Symbol.for("file-explorer.repoStatus.v1")] ??= new Map();
+
+async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
+  const repo = JSON.stringify([on, root]), now = Date.now();
+  for (const [key, scan] of scans) {
+    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
+  }
+  while (current()) {
+    let scan = scans.get(repo);
+    const pending = scan && !scan.pollAt && !scan.task.is_done();
+    const reusable = scan?.status?.code === 0 && Date.now() < scan.pollAt
+      && (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
+    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
+      if (!allowInactive && window()?.active === false) return null;
+      const next = {};
+      next.task = cx.spawn(async cx => {
+        await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
+        if (!allowInactive && window()?.active === false) return;
+        next.started = Date.now();
+        try {
+          // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would see it.
+          // An ignored folder is listed alone ("!! node_modules/"), not file by file.
+          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching"], { cwd: root, on });
+        } catch (error) {
+          next.error = error;
+        } finally {
+          const finished = Date.now(), duration = finished - next.started;
+          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
+          next.watchAt = finished + delay;
+          next.pollAt = finished + Math.max(10000, delay);
+          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
+        }
+      });
+      scans.set(repo, next);
+      scan = next;
+    }
+    // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
+    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
+    if (!current()) return null;
+    if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
+    return scan;
+  }
+  return null;
+}
+
+function gitMarks(status, root, checkout = root) {
+  const marks = {}, changed = {}, ignored = new Set();
+  let marked = 0, rootMark;
+  if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean)) {
+    const xy = entry.slice(0, 2), relative = entry.slice(3), path = ops.under(root, relative);
+    if (xy === "!!") { if (ignored.size < TOTAL) ignored.add(path.replace(/\/$/, "")); }
+    else if (marked++ < TOTAL) {
+      const mark = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
+      marks[path] = { mark, path: relative, group: xy[1] === " " ? "staged" : "unstaged" };
+      rootMark = mix(rootMark, mark);
+      for (let dir = ops.parent(path); dir.length > root.length; dir = ops.parent(dir)) changed[dir] = mix(changed[dir], mark);
+    }
+  }
+  return { checkout, marks, changed, ignored, rootMark };
+}
+
+const EMPTY_GIT = gitMarks(null);
+
+export default class Files extends View {
+  init(_props, cx) {
+    // Opened by itself as a popup or a dialog: the menu, the name prompt, the Trash question.
+    const p = props();
+    const Other = p?.menu ? Menu : p?.naming ? Naming : p?.confirm ? Confirm : null;
+    if (Other) {
+      this.other = new Other();
+      this.other.init(cx);
+      return;
+    }
+    this.handle = cx.focus_handle();
+    this.scroll = ScrollHandle.new();
+    const savedMode = (() => { try { return localStorage.getItem(DOC_KEYS.mode); } catch { return null; } })();
+    const savedSort = readStore(DOC_KEYS.sort, null);
+    this.doc = {
+      mode: savedMode === "docs" || savedMode === '"docs"' ? "docs" : "tree",
+      cat: "all", query: "", rawQuery: "", qTurn: 0, focused: false,
+      sortBy: savedSort?.by === "name" || savedSort?.by === "size" ? savedSort.by : "mtime",
+      sortDir: savedSort?.dir === "asc" ? "asc" : "desc",
+      collapsed: new Set(), index: docs.EMPTY_INDEX, syncing: false, error: null,
+      rev: 0, memoKey: null, memoView: null,
+      favs: readStore(DOC_KEYS.favs, {}), recents: readStore(DOC_KEYS.recent, {}),
+      input: InputState.new({ placeholder: "筛选文档名或路径…" }),
+      scroll: VirtualListScrollHandle.new(),
+    };
+    this.doc.input.on("change", (_e, cx) => {
+      const val = this.doc.input.value();
+      this.doc.rawQuery = val;
+      const qTurn = ++this.doc.qTurn;
+      if (this.doc.index.items.length <= 500) {
+        this.doc.query = val; this.doc.scroll.scroll_to_item(0); cx.notify();
+      } else {
+        cx.notify();
+        cx.timer.after(60, cx => {
+          if (this.doc.qTurn !== qTurn) return;
+          this.doc.query = this.doc.rawQuery; this.doc.scroll.scroll_to_item(0); cx.notify();
+        });
+      }
+    });
+    this.doc.input.on("submit", () => {
+      const { plan } = this.getDocView();
+      for (let i = 0; i < plan.codes.length; i++) if (plan.codes[i] >= 0) { this.open(this.doc.index.items[plan.codes[i]][0]); break; }
+    });
+    this.doc.input.on("focus", (_e, cx) => { this.doc.focused = true; cx.notify(); });
+    this.doc.input.on("blur", (_e, cx) => { this.doc.focused = false; cx.notify(); });
+    this.tree = [];
+    this.cursor = null;
+    this.saved = new Map();
+    this.entries = new Map(); this.folders = new Set(); this.pending = new Set();
+    this.git = EMPTY_GIT;
+    this.nestedGit = new Map(); // status for expanded checkouts, by their tree path
+    this.inIgnored = false; // the folder shown is itself inside an ignored one
+    this.top = null; // the repo's top folder, null outside a repo
+    // The entry pressed: { path, name, dir, x, y } (where, in the window). Once the pointer has
+    // left that spot it is `moving`; `out`: the pointer is outside the panel now (follow()).
+    this.drag = null;
+    this.over = null; // where it would land: { dir } (a folder's path, "" for the top), null: nowhere
+    this.last = null; // the request that takes back the last move, rename or Trash, or null
+    this.lastAt = 0; // when it was done
+    this.turn = 0; // counts the changes begun, so that one ending late doesn't speak for the last
+    this.refresh(cx);
+    // Background work: not in a check, which would leave the timer and the loop stranded.
+    if (checking()) return;
+    cx.timer.every(500, cx => this.refreshIfDue(cx));
+    cx.spawn(async cx => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "undo") this.undo(cx);
+        if (command === "focus") { this.handle.focus(); cx.notify(); }
+        if (command === "reveal") this.reveal(cx);
+      }
+    });
+  }
+
+  close() {
+    if (this.other) return;
+    this.doc.input?.release?.();
+    this.doc.scroll?.release?.();
+    this.scroll?.release?.();
+  }
+
+  docProjKey(root = this.root, on = this.on) { return `${on ?? ""}\n${root ?? ""}`; }
+  docFavList(pk = this.docProjKey()) { return this.doc.favs[pk] ?? []; }
+  docFavSet(pk = this.docProjKey()) { return new Set(this.docFavList(pk)); }
+  docRecentList(pk = this.docProjKey()) { return this.doc.recents[pk] ?? []; }
+  isDocFav(path) { return Boolean(path && this.docFavList().includes(path)); }
+
+  toggleDocFav(path, root = this.root, on = this.on) {
+    const pk = this.docProjKey(root, on);
+    this.doc.favs = docs.trimProjectStore({ ...this.doc.favs, [pk]: docs.toggleFav(this.docFavList(pk), path) });
+    writeStore(DOC_KEYS.favs, this.doc.favs);
+    this.doc.rev++;
+  }
+
+  touchDocRecent(path) {
+    if (!this.root || !docs.docCategory(path)) return;
+    const pk = this.docProjKey();
+    this.doc.recents = docs.trimProjectStore({ ...this.doc.recents, [pk]: docs.recordRecent(this.docRecentList(pk), path) });
+    writeStore(DOC_KEYS.recent, this.doc.recents);
+    this.doc.rev++;
+  }
+
+  syncDocPaths(op, from, to) {
+    const pk = this.docProjKey();
+    const nextFav = op === "move" ? docs.remapFavs(this.docFavList(pk), from, to) : docs.pruneFavs(this.docFavList(pk), from);
+    const nextRec = op === "move" ? docs.remapRecents(this.docRecentList(pk), from, to) : docs.pruneRecents(this.docRecentList(pk), from);
+    this.doc.favs = docs.trimProjectStore({ ...this.doc.favs, [pk]: nextFav });
+    this.doc.recents = docs.trimProjectStore({ ...this.doc.recents, [pk]: nextRec });
+    writeStore(DOC_KEYS.favs, this.doc.favs);
+    writeStore(DOC_KEYS.recent, this.doc.recents);
+    this.doc.rev++;
+  }
+
+  setViewMode(mode, cx) {
+    if (mode !== "tree" && mode !== "docs") return;
+    this.doc.mode = mode;
+    try { localStorage.setItem(DOC_KEYS.mode, mode); } catch {}
+    if (mode === "docs") {
+      const entry = this.root ? docsCache.get(this.docProjKey()) : null;
+      if (entry?.index?.items?.length && this.doc.index !== entry.index) { this.doc.index = entry.index; this.doc.rev++; }
+      this.ensureDocs(cx, { force: false, dirty: false });
+    }
+    cx.notify();
+  }
+
+  setDocSort(by, cx) {
+    this.doc.sortDir = this.doc.sortBy === by ? (this.doc.sortDir === "desc" ? "asc" : "desc") : (by === "name" ? "asc" : "desc");
+    this.doc.sortBy = by;
+    writeStore(DOC_KEYS.sort, { by: this.doc.sortBy, dir: this.doc.sortDir });
+    this.doc.scroll.scroll_to_item(0);
+    cx.notify();
+  }
+
+  getDocView() {
+    const d = this.doc, pk = this.docProjKey();
+    const key = `${d.rev}\0${d.cat}\0${d.query}\0${d.sortBy}\0${d.sortDir}\0${pk}`;
+    if (d.memoKey === key && d.memoView) return d.memoView;
+    const favList = this.docFavList(pk), recentList = this.docRecentList(pk);
+    const counts = docs.computeViewCounts(d.index, { favList, recentList });
+    const plan = docs.buildDocRowPlan(d.index, {
+      category: d.cat, query: d.query, sortBy: d.sortBy, sortDir: d.sortDir,
+      collapsed: d.collapsed, favList, recentList,
+    });
+    d.memoKey = key;
+    d.memoView = { counts, plan, favSet: new Set(favList), recentList };
+    return d.memoView;
+  }
+
+  async prewarmDocview(cwd, items) {
+  if (!cwd || !Array.isArray(items) || !items.length) return;
+  const fast = [], office = [];
+  for (let i = 0; i < items.length && (fast.length < 16 || office.length < 8); i++) {
+    const [rel, ci, , sz] = items[i];
+    if (!(sz > 0 && sz <= 15 * 1024 * 1024)) continue;
+    if ((ci === 2 || ci === 4) && fast.length < 16) fast.push(ops.under(cwd, rel));
+    else if (ci === 1 && office.length < 8) office.push(ops.under(cwd, rel));
+  }
+  const paths = [...fast, ...office];
+  if (!paths.length) return;
+  const sf = `${appHome()}/data/docview/daemon.json`, root = `${appHome()}/data/docview`;
+  const readLive = async () => {
+    try {
+      const st = JSON.parse(await readFile(sf, "utf8"));
+      if (st?.v !== 1 || !st.port || !st.token) return null;
+      const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } });
+      return r.ok ? st : null;
+    } catch { return null; }
+  };
+  let st = await readLive();
+  if (!st) {
+    const node = await findNodeBin();
+    if (!node) return;
+    await exec("sh", ["-c", 'mkdir -p "$4" && nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "boot-docview", node, `${appHome()}/mods/docview/docview-daemon.mjs`, sf, root], { timeout: 4000 }).catch(() => {});
+    for (let i = 0; i < 20 && !st; i++) { await exec("sh", ["-c", "sleep 0.08"], { timeout: 1000 }).catch(() => {}); st = await readLive(); }
+  }
+  if (!st) return;
+  await fetch(`http://127.0.0.1:${st.port}/prewarm`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-docview-token": st.token },
+    body: JSON.stringify({ paths }),
+  }).catch(() => {});
+}
+
+  // Strictly asynchronous, non-blocking, SWR + two-tier cache (globalThis + disk JSON).
+  // NEVER calls cx.notify() synchronously (safe when scheduled from render()/refresh()).
+  ensureDocs(cx, { force = false, dirty = false, silent = false } = {}) {
+    if (checking() || !this.context?.cwd) return;
+    const context = this.context, { cwd, on } = context, pk = this.docProjKey(cwd, on);
+    let entry = docsCache.get(pk);
+    if (!entry) { entry = { index: docs.EMPTY_INDEX, scannedAt: 0, inFlight: null, diskLoaded: false }; lruSet(docsCache, pk, entry, 20); }
+    if (entry.index !== docs.EMPTY_INDEX && this.doc.index !== entry.index) { this.doc.index = entry.index; this.doc.rev++; }
+    cx.spawn(async cx => {
+      await cx.sleep(0); // strictly outside any render() draw!
+      if (!this.current(context)) return;
+      // Tier 2: fast native disk cache hydration (<5ms) on first access in this process
+      if (!on && !entry.diskLoaded) {
+        entry.diskLoaded = true;
+        try {
+          const raw = JSON.parse(await readFile(docCachePath(pk), "utf8"));
+          const idx = docs.normalizeIndex(raw);
+          if (idx.items.length && !entry.index.items.length) {
+            entry.index = idx; entry.scannedAt = idx.ts || Date.now();
+            if (this.current(context)) {
+              this.doc.index = idx; this.doc.error = null; this.doc.rev++;
+              if (!silent && this.doc.mode === "docs") cx.notify();
+            }
+          }
+        } catch {}
+      }
+      if (!this.current(context)) return;
+      if (!docs.shouldRefreshIndex(entry, Date.now(), { force, dirty })) return;
+      if (!entry.inFlight) {
+        entry.inFlight = (async () => {
+          const node = !on ? await findNodeBin() : null;
+          if (!on && node) {
+            const outFile = docCachePath(pk);
+            const r = await exec(node, [`${appHome()}/mods/file-explorer/doc-index.mjs`, cwd, outFile, String(docs.MAX_DOCS)], { timeout: 15000 });
+            if (r.code !== 0) throw new Error(r.stderr?.trim() || `doc-index failed (exit ${r.code})`);
+            return docs.normalizeIndex(JSON.parse(await readFile(outFile, "utf8")));
+          }
+          const scanned = await docs.scanDocuments(cwd, on, exec);
+          return docs.buildIndexFromItems(scanned.items, scanned.truncated);
+        })().finally(() => { entry.inFlight = null; });
+      }
+      this.doc.syncing = true; this.doc.error = null;
+      if (!silent && this.doc.mode === "docs") cx.notify();
+      try {
+        const nextIdx = await entry.inFlight;
+        entry.index = nextIdx; entry.scannedAt = Date.now();
+        if (this.current(context)) { this.doc.index = nextIdx; this.doc.error = null; this.doc.rev++; }
+        if (!on && nextIdx.items.length) this.prewarmDocview(cwd, nextIdx.items).catch(() => {});
+      } catch (e) {
+        if (this.current(context) && !this.doc.index.items.length) this.doc.error = String(e?.message ?? e);
+      } finally {
+        if (this.current(context)) {
+          this.doc.syncing = Boolean(entry.inFlight);
+          if (!silent && this.doc.mode === "docs") cx.notify();
+        }
+      }
+    });
+  }
+
+  openFullTextSearch() {
+    setShared("project-search.ask", { query: this.doc.query.trim(), folder: this.root, on: this.on ?? null, at: Date.now() });
+    run(`${SEARCH}.open`);
+  }
+
+  // Refreshes when it is time to: the window came back to the front after something changed,
+  // the folder changed and the last scan's wait is over, or the poll is due. Never while the
+  // window isn't active, or while a load runs.
+  refreshIfDue(cx) {
+    const active = window()?.active !== false, context = this.context;
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (!context) return;
+    if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
+    if (!active || this.loading) return;
+    const now = Date.now();
+    if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
+  }
+
+  // Watches the folder shown (here only), for as long as it is shown: the watch is the
+  // context's, and cancelled when another folder is shown.
+  watchRoot(root, context, cx) {
+    if (context.on || context.watch?.root === root) return;
+    context.watch?.pending?.cancel();
+    const watch = { root };
+    context.watch = watch;
+    cx.spawn(async cx => {
+      try {
+        while (this.context === context && context.watch === watch) {
+          watch.pending = watchFolder(root);
+          const paths = await watch.pending;
+          // A cancelled watch answers with nothing.
+          if (paths.length && context.watch === watch && this.current(context)) {
+            context.dirtyAt = Date.now() + 1;
+            this.refreshIfDue(cx);
+          }
+        }
+      } catch {
+        if (context.watch === watch) context.watch = null;
+      }
+    });
+  }
+
+  current(context) {
+    return this.context === context && key() === context.key;
+  }
+
+  async loadFolder(path, context) {
+    const { on, cwd: root } = context;
+    const cwd = path ? ops.under(root, path) : root;
+    const entries = await directory(cwd, on);
+    for (const entry of entries) {
+      if (!entry.gitMarker) continue;
+      if (!this.current(context) || (path && !this.folders.has(path))) return;
+      entry.repo = await gitRoot(ops.under(cwd, entry.name), on, true);
+    }
+    if (!this.current(context) || (path && !this.folders.has(path))) return;
+    const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
+    this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
+    if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
+  }
+
+  entry(path) {
+    const name = ops.base(path);
+    return this.entries.get(ops.parent(path))?.find(entry => entry.name === name);
+  }
+
+  // `force`: this panel just changed a file (act(), bring()). The scan is then made after the
+  // change, also while the window isn't active.
+  refresh(cx, force = false) {
+    const { cwd, on } = location(), next = key();
+    const visiting = next !== this.context?.key;
+    if (visiting) {
+      if (this.context) {
+        this.saved.set(this.context.key, { folders: this.folders });
+        // At most 64 folders can have a watch waiting: the one no longer shown lets go.
+        this.context.watch?.pending?.cancel();
+      }
+      this.cursor = this.scrollTo = null;
+      const saved = this.saved.get(next), cachedTree = treeCache.get(next);
+      this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on;
+      this.entries = cachedTree ? new Map(cachedTree.entries) : new Map();
+      this.folders = new Set(saved?.folders);
+      this.pending = new Set();
+      this.git = cachedTree?.git ?? EMPTY_GIT;
+      this.nestedGit = cachedTree ? new Map(cachedTree.nestedGit) : new Map();
+      this.error = null; this.limited = false;
+      this.inIgnored = Boolean(cachedTree?.inIgnored); this.top = cachedTree?.top ?? null;
+      this.drag = null; this.over = null;
+      // What undo takes back is of the folder that was shown.
+      this.last = null;
+      this.loading = false; this.again = false;
+      const pk = this.docProjKey(cwd, on), cachedDocs = cwd ? docsCache.get(pk) : null;
+      this.doc.index = cachedDocs?.index ?? docs.EMPTY_INDEX;
+      this.doc.syncing = Boolean(cachedDocs?.inFlight);
+      this.doc.error = null; this.doc.rev++;
+    }
+    const context = this.context;
+    const now = Date.now();
+    if (!cwd) {
+      context.catchUp = false;
+      context.dirtyAt = 0;
+      context.pollAt = now + 10000;
+      return;
+    }
+    // A change that lands while a load runs (a move just made) is read by one more load, forced
+    // if any of the asks was.
+    if (this.loading) { this.again = this.again === "force" || force ? "force" : true; return; }
+    if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
+    const request = {
+      after: visiting ? now + 1 : context.dirtyAt,
+      visiting,
+      urgent: force || visiting || context.catchUp,
+      allowInactive: force || visiting,
+    };
+    context.catchUp = false;
+    context.pollAt = context.watchAt = now + 10000;
+    // The scan, the watch and the git calls run for real: not in a check.
+    if (checking()) return;
+    this.loading = true;
+    this.limited = false;
+    cx.spawn(async cx => {
+      try {
+        this.watchRoot(cwd, context, cx);
+        const dirtyAtListing = context.dirtyAt;
+        for (const path of ["", ...this.folders]) {
+          if (!this.current(context)) return;
+          // Moved or put in the Trash since the load began: there is nothing to list.
+          if (path && !this.folders.has(path)) continue;
+          await this.loadFolder(path, context);
+        }
+        const root = await gitRoot(cwd, on);
+        if (!this.current(context)) return;
+        const repos = new Map();
+        if (root) repos.set("", root);
+        for (const path of this.folders) {
+          const repo = this.entry(path)?.repo;
+          if (repo) repos.set(path, repo);
+        }
+        const nestedGit = new Map();
+        let git = EMPTY_GIT, watchAt = Infinity, pollAt = Infinity, deferredWatchAt = Infinity;
+        let covered = dirtyAtListing;
+        for (const [path, repo] of repos) {
+          const scan = await repoStatus(repo, on, request, cx, () => this.context === context);
+          if (!scan || !this.current(context)) return;
+          const { status, started } = scan;
+          pollAt = Math.min(pollAt, scan.pollAt);
+          watchAt = Math.min(watchAt, scan.watchAt);
+          covered = Math.min(covered, started);
+          if (dirtyAtListing > started) deferredWatchAt = Math.min(deferredWatchAt, scan.watchAt);
+          // The scan reused began before what had to be seen: one more, at the next tick.
+          if (request.urgent && request.after > started) context.catchUp = true;
+          if (path) nestedGit.set(path, gitMarks(status, ops.under(cwd, path), repo));
+          else git = gitMarks(status, root);
+        }
+        // Retry a watch that reused an older scan when that repository's cooldown ends.
+        context.watchAt = Number.isFinite(deferredWatchAt) ? deferredWatchAt : Number.isFinite(watchAt) ? watchAt : Date.now();
+        context.pollAt = Number.isFinite(pollAt) ? pollAt : Date.now() + 10000;
+        if (context.dirtyAt <= covered) context.dirtyAt = 0;
+        this.git = git; this.nestedGit = nestedGit; this.top = root; this.error = null;
+        this.inIgnored = [...git.ignored].some(path => ops.within(cwd, path));
+        lruSet(treeCache, context.key, { entries: new Map(this.entries), git, nestedGit: new Map(nestedGit), top: root, inIgnored: this.inIgnored }, 20);
+        if (this.doc.mode === "tree" && !docsCache.get(this.docProjKey(cwd, on))?.index?.items?.length) {
+          cx.timer.after(300, cx => { if (this.current(context)) this.ensureDocs(cx, { silent: true }); });
+        }
+      } catch (e) { if (this.current(context)) this.error = String(e); }
+      finally {
+        if (this.context === context) {
+          this.loading = false;
+          if (this.again) { const forced = this.again === "force"; this.again = false; this.refresh(cx, forced); }
+        }
+        cx.notify();
+      }
+    });
+    if (this.doc.mode === "docs") this.ensureDocs(cx, { force: false, dirty: !visiting && Boolean(force || context.dirtyAt) });
+  }
+
+  // The menu is this mod again, as a popup (menu.js). No entry means the project alone.
+  menu(entry) {
+    if (!this.root) return;
+    const project = this.top ?? this.root;
+    const m = {
+      root: this.root, on: this.on, path: entry?.path ?? null, dir: Boolean(entry?.dir),
+      project, repo: this.top, tab: focused()?.tab ?? null, diff: entry?.diff ?? null,
+      fav: Boolean(entry && !entry.dir && this.isDocFav(entry.path)),
+      isDoc: Boolean(entry && !entry.dir && docs.docCategory(entry.path)),
+    };
+    // A popup is as tall as its items; height is only the most.
+    if (any(m)) openOverlay({ mod: MOD, kind: "popup", width: 236, height: 620, props: { menu: m } });
+  }
+
+  // Runs what the menu, a dialog or a drop asked for (ops.js), then shows what became of it.
+  act(r, cx) {
+    if (r.op === "fav") { this.toggleDocFav(r.path, r.root, r.on); cx.notify(); return; }
+    if (r.op === "add" || r.op === "paste" || r.op === "pick") return this.bring(r, cx);
+    // These change no file: the tree, and what undo takes back, stay as they are.
+    const quiet = r.op === "open" || r.op === "clip";
+    // While a change runs there is nothing to take back: not the one before it either, which
+    // is no longer the last. If it fails, and nothing else began meanwhile, that one is again.
+    const before = this.last, turn = quiet ? this.turn : ++this.turn;
+    if (!quiet) this.last = null;
+    cx.spawn(async cx => {
+      const done = await ops.perform(r);
+      if (done.error) {
+        notify({ title: done.title ?? failed(r), body: done.error, level: "error" });
+        if (!quiet && !r.undo && turn === this.turn) this.last = before;
+      }
+      else if (r.op === "clip") notify({ title: `Copied “${ops.base(r.from)}”`, body: "Paste it in Finder, or in a folder here" });
+      else if (!quiet) {
+        if (r.root === this.root && (r.on ?? null) === (this.on ?? null)) {
+          if (r.op === "move") this.moved(r.from, r.to); else if (r.op === "trash") this.gone(r.from);
+          else if (r.op === "make") this.made(r.to, Boolean(r.dir));
+        }
+        // The editor goes on with a file it has open under its new name.
+        if (r.op === "move") setShared(`${EDITOR}.moved`, { from: ops.under(r.root, r.from), to: ops.under(r.root, r.to), on: r.on ?? null, at: Date.now() });
+        // Only the last thing done can be taken back: after a duplicate, nothing can.
+        if (turn === this.turn) { this.last = reverse(r, done); this.lastAt = Date.now(); }
+        // A new file is made to be written: it opens in the editor.
+        if (r.op === "make" && !r.dir && r.root === this.root && (r.on ?? null) === (this.on ?? null)) this.open(r.to);
+        const where = ops.parent(r.to ?? "") || ops.base(r.root), name = ops.base(r.to ?? "");
+        // A drop is easy to make by accident: say where the entry went. An undo says what it did.
+        if (r.dropped) notify({ title: `Moved “${name}”`, body: [`to ${where}`, undoKey() && `${undoKey()} to undo`].filter(Boolean).join(" · ") });
+        else if (r.op === "restore") notify({ title: `Put “${name}” back`, body: `in ${where}` });
+        else if (r.undo && ops.parent(r.from) === ops.parent(r.to)) notify({ title: `Renamed “${ops.base(r.from)}” back`, body: `to “${name}”` });
+        else if (r.undo) notify({ title: `Moved “${name}” back`, body: `to ${where}` });
+      }
+      if (!quiet) this.refresh(cx, true);
+      cx.notify();
+    });
+  }
+
+  // Copies files from elsewhere on this Mac into the folder `r.to`: the ones dropped from Finder
+  // (`r.sources`), the ones on the clipboard ("paste"), or the ones picked in the system's file
+  // picker ("pick"). Each keeps its name, and is refused if taken.
+  bring(r, cx) {
+    cx.spawn(async cx => {
+      let sources = r.sources ?? [];
+      if (r.op === "paste") {
+        const got = await ops.clipboardFiles();
+        if (got.error) return notify({ title: "Couldn't paste", body: got.error, level: "error" });
+        if (!got.paths.length) return notify({ title: "Nothing to paste", body: "The clipboard holds no files: copy some in Finder first" });
+        sources = got.paths;
+      }
+      if (r.op === "pick") {
+        // A request is taken while the panel draws: the picker opens once that is over.
+        await cx.sleep(0);
+        let got;
+        try { got = await pickFiles({ prompt: "Add", multiple: true }); }
+        catch (e) { return notify({ title: "Couldn't add files", body: String(e?.message ?? e), level: "error" }); }
+        // Cancelled.
+        if (!got?.length) return;
+        sources = got;
+      }
+      const made = [], missed = [];
+      // As in act(): nothing to take back while this runs, nor after it unless it all failed.
+      const before = this.last, turn = ++this.turn;
+      this.last = null;
+      for (const source of sources) {
+        const done = await ops.perform({ op: "add", root: r.root, on: r.on, to: r.to, source });
+        if (done.error) missed.push({ name: ops.base(source), error: done.error }); else made.push(done.name);
+      }
+      if (made.length) {
+        // The folder that took them opens, so they are seen.
+        if (r.to && r.root === this.root && (r.on ?? null) === (this.on ?? null)) this.folders.add(r.to);
+        notify({ title: made.length === 1 ? `Copied “${made[0]}”` : `Copied ${made.length} items`, body: `to ${r.to || ops.base(r.root)}` });
+      }
+      else if (turn === this.turn) this.last = before;
+      if (missed.length) notify({ title: missed.length === 1 ? `Couldn't copy “${missed[0].name}”` : `Couldn't copy ${missed.length} items`, body: missed[0].error, level: "error" });
+      this.refresh(cx, true);
+      cx.notify();
+    });
+  }
+
+  // Files dragged in from outside the app were let go over the folder `to`.
+  dropped(paths, to, cx) {
+    this.drag = null;
+    this.over = null;
+    this.act({ op: "add", root: this.root, on: this.on, to, sources: paths }, cx);
+  }
+
+  // Takes back the last move, rename or Trash, once.
+  undo(cx) {
+    const r = this.last;
+    this.last = null;
+    if (r && Date.now() - this.lastAt < UNDO_FOR) this.act(r, cx);
+  }
+
+  // No drag is under way, whatever was pressed before.
+  still(cx) {
+    if (!this.drag && !this.over) return;
+    this.drag = null;
+    this.over = null;
+    cx.notify();
+  }
+
+  // An entry has a new path: what was open in it stays open, and it shows in its new place
+  // at once (the reload that follows only confirms it).
+  moved(from, to) {
+    const swap = path => path === from ? to : path.startsWith(from + "/") ? to + path.slice(from.length) : path;
+    if (this.cursor) this.cursor = swap(this.cursor);
+    const entry = this.take(from);
+    this.folders = new Set([...this.folders].map(swap));
+    this.entries = new Map([...this.entries].map(([path, list]) => [swap(path), list]));
+    const list = this.entries.get(ops.parent(to));
+    if (entry && list) {
+      list.push({ ...entry, name: ops.base(to) });
+      list.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+    }
+    this.syncDocPaths("move", from, to);
+  }
+
+  // A new entry: the folder it is in opens, so it is seen, and it shows there at once.
+  made(path, dir) {
+    const into = ops.parent(path), list = this.entries.get(into);
+    if (into) this.folders.add(into);
+    if (list && !list.some(e => e.name === ops.base(path))) {
+      list.push({ name: ops.base(path), dir });
+      list.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+    }
+  }
+
+  gone(path) {
+    if (this.cursor && ops.within(this.cursor, path)) this.cursor = ops.parent(path);
+    this.take(path);
+    for (const folder of [...this.folders]) if (ops.within(folder, path)) { this.folders.delete(folder); this.entries.delete(folder); }
+    this.syncDocPaths("gone", path);
+  }
+
+  // Takes an entry out of its folder's list, and returns it.
+  take(path) {
+    const list = this.entries.get(ops.parent(path)), at = list?.findIndex(e => e.name === ops.base(path)) ?? -1;
+    return at < 0 ? null : list.splice(at, 1)[0];
+  }
+
+  // A drag is over `dir`. It can land there unless it is where the entry already is, or inside itself.
+  aim(dir, cx) {
+    const d = this.drag;
+    const next = d && dir !== null && dir !== ops.parent(d.path) && !(d.dir && ops.within(dir, d.path)) ? dir : null;
+    if (next === (this.over?.dir ?? null)) return;
+    this.over = next === null ? null : { dir: next };
+    cx.notify();
+  }
+
+  // The button went up: a drop where the drag was aimed, else a click on what was pressed.
+  release(cx, path, clickCount, alt = false) {
+    const d = this.drag, o = this.over;
+    this.drag = null;
+    this.over = null;
+    if (d && o) {
+      const to = ops.join(o.dir, d.name);
+      this.act({ op: "move", root: this.root, on: this.on, from: d.path, to, dropped: true }, cx);
+    } else if (d && !d.moving && d.path === path) {
+      if (d.dir) this.toggle(path, cx);
+      // With Alt the file opens on the editor's other side, to stay.
+      else this.open(path, clickCount === 1 && !alt, alt);
+    }
+    cx.notify();
+  }
+
+  toggle(path, cx) {
+    if (this.folders.has(path)) {
+      for (const folder of [...this.folders]) if (folder === path || folder.startsWith(path + "/")) {
+        this.folders.delete(folder);
+        this.entries.delete(folder);
+      }
+    } else {
+      this.folders.add(path);
+      if (this.entry(path)?.repo) this.refresh(cx);
+      else if (!this.entries.has(path) && !this.pending.has(path)) {
+        const context = this.context;
+        this.pending.add(path);
+        cx.spawn(async cx => {
+          try { await this.loadFolder(path, context); }
+          catch (e) { if (this.current(context)) this.error = String(e); }
+          finally { if (this.context === context) this.pending.delete(path); cx.notify(); }
+        });
+      }
+    }
+    cx.notify();
+  }
+
+  // Shows a file in the tab's editor: a pane of the `file-editor` mod, split in beside the
+  // focused pane when the tab has none yet. The editor takes the file from shared state.
+  // `aside`: on the editor's other side, which it makes when it has one side only.
+  open(path, temporary = false, aside = false) {
+    if (!this.root) return;
+    this.touchDocRecent(path);
+    const abs = ops.under(this.root, path);
+    if (aside) {
+      ops.openPane(EDITOR, focused()?.tab, { path: abs, on: this.on ?? null, temporary: false, aside: true });
+      return;
+    }
+    ops.openFileTab(docs.isDocViewFile(path) ? DOCVIEW : EDITOR, { path: abs, on: this.on ?? null });
+  }
+
+  // The row that stands for the file the tab's editor shows (its `file-editor.shown`): the
+  // file's own, or the closed folder it is in, the topmost one. A path under the folder shown,
+  // or null: the tab has no editor, the editor no file, or the file is not under this folder.
+  activeFile() {
+    const tab = focused()?.tab, s = tab ? shared(`${EDITOR}.shown`)?.[tab] : null;
+    if (!this.root || typeof s?.path !== "string" || (s.on ?? null) !== (this.on ?? null)) return null;
+    const prefix = this.root.replace(/\/+$/, "") + "/";
+    if (!s.path.startsWith(prefix)) return null;
+    // An editor that went without a word (a crash) left its file behind.
+    if (!panes().some(p => p.tab === tab && p.mod === EDITOR)) return null;
+    return s.path.slice(prefix.length);
+  }
+
+  shown(path) {
+    if (!path) return null;
+    for (let at = path.indexOf("/"); at >= 0; at = path.indexOf("/", at + 1)) {
+      if (!this.folders.has(path.slice(0, at))) return path.slice(0, at);
+    }
+    return path;
+  }
+
+  reveal(cx) {
+    const path = this.activeFile();
+    if (!path) return notify({ title: "Cannot reveal this file", body: "The active editor file must be inside the folder shown in Files." });
+    if (this.doc.mode === "docs") { this.doc.mode = "tree"; try { localStorage.setItem(DOC_KEYS.mode, "tree"); } catch {} }
+    for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) this.folders.add(path.slice(0, i));
+    this.handle.focus();
+    this.cursor = this.scrollTo = path;
+    this.refresh(cx, true);
+    cx.notify();
+  }
+
+  treeKey(e, cx) {
+    if (this.doc.mode === "docs" || this.doc.focused) return;
+    if (!this.handle.is_focused() || Object.values(e.modifiers ?? {}).some(Boolean)) return;
+    const at = this.tree.indexOf(this.cursor), path = this.tree[at];
+    let next = path;
+    if (e.key === "escape") {
+      const pane = focused()?.pane;
+      if (pane) {
+        run("pane.focus", { pane });
+        if (panes().some(p => p.pane === pane && p.mod === EDITOR)) run("file-editor.focus");
+      }
+    } else if (!this.tree.length) return;
+    else if (e.key === "down" || e.key === "up") {
+      next = this.tree[Math.max(0, Math.min(this.tree.length - 1, at + (e.key === "down" ? 1 : -1)))];
+    } else if (e.key === "left") {
+      if (this.folders.has(path)) this.toggle(path, cx);
+      else if (path) next = ops.parent(path) || path;
+    } else if (e.key === "right" || e.key === "enter") {
+      if (this.entry(path ?? "")?.dir) {
+        if (e.key === "enter" || !this.folders.has(path)) this.toggle(path, cx);
+        else if (ops.parent(this.tree[at + 1] ?? "") === path) next = this.tree[at + 1];
+      } else if (path && e.key === "enter") this.open(path);
+    } else return;
+    if (next) { this.cursor = next; this.scroll.scroll_to_item(this.tree.indexOf(next)); }
+    cx.stop_propagation();
+    cx.notify();
+  }
+
+  // `s`: what every row needs. { dark, parent: the folder's name, ignored: it is inside an
+  // ignored folder, git: marks from the enclosing repo, shown: the row to highlight (shown()) }
+  rows(prefix, depth, out, t, s) {
+    if (out.length >= TOTAL || depth > 40) return out;
+    const d = this.drag, aim = this.over?.dir ?? null;
+    for (const entry of this.entries.get(prefix) ?? []) {
+      if (out.length >= TOTAL) break;
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path);
+      const absolute = ops.under(this.root, path);
+      const git = s.git, nested = entry.repo && open ? this.nestedGit.get(path) : null;
+      const change = git.marks[absolute];
+      // A folder's own mark (a submodule) counts as a change inside it.
+      let mark = (entry.dir ? git.changed[absolute] : null) ?? change?.mark;
+      if (nested?.rootMark) mark = mix(mark, nested.rootMark);
+      const ignored = s.ignored || git.ignored.has(absolute);
+      const icon = entry.dir ? folderIcon(entry.name, s.parent, open, s.dark) : fileIcon(entry.name, s.parent, s.dark);
+      // A drop goes into the folder the pointer is on, or the one the file under it is in.
+      const into = entry.dir ? path : prefix;
+      const target = aim !== null && aim !== "" && ops.within(path, aim);
+      this.tree.push(path);
+      out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer()
+        .when(target, el => el.bg(path === aim ? t.selected : t.hover))
+        .when(!target && path === s.highlight, el => el.bg(t.selected))
+        .when(!target && path !== s.highlight, el => el.hover(st => st.bg(t.hover)))
+        .when(Boolean(d?.moving) && !d.out && d.path === path, el => el.opacity(0.5))
+        // Herdr's file drag: the name follows the pointer, and a terminal takes it as a path.
+        // The move within the list is this panel's own, on the same press.
+        .drag_paths([absolute], { on: this.on ?? null })
+        // Drawn again at once: from that draw on, the panel watches the window (follow(), ended()).
+        .on_mouse_down("left", (e, cx) => { this.cursor = path; this.scrollTo = null; this.handle.focus(); this.drag = { path, name: entry.name, dir: entry.dir, x: e.position.x, y: e.position.y }; this.over = null; cx.notify(); })
+        .on_mouse_move((e, cx) => { if (this.drag) { this.stir(e, cx); this.aim(into, cx); } })
+        // The drop is on this row, wherever the last move was seen. A drop from Finder never
+        // gets here: on_drop runs first, and stops the release.
+        .on_mouse_up("left", (e, cx) => { this.aim(into, cx); this.release(cx, path, e.click_count, Boolean(e.modifiers?.alt)); })
+        .on_mouse_down("right", () => {
+          const diff = !entry.dir && change ? { root: git.checkout, path: change.path, group: change.group } : null;
+          this.menu({ path, dir: entry.dir, diff });
+        })
+        .on_drop((e, cx) => this.dropped(e.paths, into, cx))
+        .child(entry.dir ? svg(`mods/file-explorer/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
+        .child(image(icon).size(16).flex_none().when(ignored, el => el.opacity(0.45)))
+        .child(div().flex_1().min_w(0).truncate().text_color(ignored ? t.dim : t.foreground).child(entry.name))
+        .when(Boolean(entry.repo) && ignored, el => el.child(div().id(`repo-${path}`).size(14).flex_none()
+          .tooltip("Nested Git repository · ignored by the enclosing repository")
+          .child(image("mods/file-explorer/icons/git.svg").size(14))))
+        // A file says what happened to it; a folder only that something inside changed.
+        .when(Boolean(mark), el => el.child(entry.dir ? div().size(7).mx(1).flex_none().rounded(4).bg(markColor(t, mark)) : div().text_size(11).text_color(markColor(t, mark)).child(mark))));
+      if (entry.dir && open) this.rows(path, depth + 1, out, t, { ...s, parent: entry.name, ignored: !entry.repo && ignored, git: entry.repo ? nested ?? EMPTY_GIT : git });
+    }
+    return out;
+  }
+
+  // The room under the list: a drop there goes to the top folder. Right-click: the project.
+  tail() {
+    return div().id("files-tail").flex_1().min_h(24)
+      // A press here drags nothing: it also ends a drag whose release was never seen.
+      .on_mouse_down("left", () => { this.drag = null; this.over = null; })
+      .on_mouse_move((e, cx) => { if (this.drag) { this.stir(e, cx); this.aim("", cx); } })
+      .on_mouse_up("left", (_e, cx) => { this.aim("", cx); this.release(cx); })
+      // Taken here, not left to the list around it: a drop from Finder is a release too, and this
+      // element's own on_drop runs before its on_mouse_up, and stops it.
+      .on_drop((e, cx) => this.dropped(e.paths, "", cx))
+      .on_mouse_down("right", () => this.menu());
+  }
+
+  // The pointer moved, anywhere in the window, with an entry pressed: on_window_mouse_move on
+  // the panel's root, so `e.local_position` is against the panel's box (both in window pixels).
+  // Only what is drawn follows from where it is: outside the panel, or over its header, nothing
+  // is aimed at; outside, nothing is faded. The drag itself goes on, and may come back.
+  follow(e, cx) {
+    const d = this.drag;
+    if (!d) return;
+    // No button held: the release was never seen (the drag went out of the window and ended
+    // there, where Herdr hears nothing more of it). What is left of it must not be a drop.
+    if (e.pressed_button !== "left") return this.still(cx);
+    this.stir(e, cx);
+    const l = e.local_position, b = e.bounds;
+    const out = l.x < 0 || l.y < 0 || l.x >= b.width || l.y >= b.height;
+    // The header is in the panel's pixels: at a zoom, the window has more of them.
+    if (out || l.y < (this.bare ? BARE_HEAD : HEAD) * (Number(settings()?.zoom) || 1)) this.aim(null, cx);
+    if (out !== Boolean(d.out)) { d.out = out; cx.notify(); }
+  }
+
+  // The left button went up, anywhere in the window: every drag of this panel ends with it.
+  // Herdr's window observers run between GPUI's capture and bubble phases, so this comes before
+  // the handlers of the same release in the panel: a row's or the tail's on_mouse_up, which drop
+  // or click (release()), and an on_drop, which takes a drop from Finder (dropped()) and stops
+  // the release there. Ending the drag here would take it from them. So it ends once the release
+  // has been through them, a step later, unless one of them ended it, or a new press began
+  // another.
+  ended(cx) {
+    const d = this.drag;
+    if (d) cx.timer.after(0, cx => { if (this.drag === d) this.still(cx); });
+  }
+
+  // The pointer moved with an entry pressed: far enough from the press, the drag is `moving`,
+  // and the entry is faded.
+  stir(e, cx) {
+    const d = this.drag;
+    if (!d.moving && Math.hypot(e.position.x - d.x, e.position.y - d.y) > DRAG_FROM) { d.moving = true; cx.notify(); }
+  }
+
+  renderDocs(t, active, dark, cx) {
+    const d = this.doc, idx = d.index;
+    const { counts, plan, favSet } = this.getDocView();
+    const codes = plan.codes, rootName = this.root?.split(/[\\/]/).pop() ?? "", now = Date.now();
+    const pill = (id, text, on, onClick) => h_flex().id(id).h(22).px(7).items_center().rounded(6).border_1().cursor_pointer().text_size(11)
+      .when(on, el => el.bg(t.selected).border_color(t.accent).text_color(t.foreground).font_medium())
+      .when(!on, el => el.bg(t.raised).border_color(t.border).text_color(t.muted).hover(st => st.bg(t.hover)))
+      .on_click(onClick).child(text);
+    const chipSpecs = [{ id: "all", label: "全部" }, { id: "fav", label: "★" }, { id: "recent", label: "最近" }, ...docs.DOC_CATEGORIES.slice(1)];
+    const chips = chipSpecs.filter(c => c.id === "all" || c.id === "fav" || c.id === "recent" || (counts[c.id] ?? 0) > 0 || d.cat === c.id)
+      .map(c => pill(`docs-cat-${c.id}`, `${c.label} ${counts[c.id] ?? 0}`, d.cat === c.id, (_e, cx) => { d.cat = c.id; d.scroll.scroll_to_item(0); cx.notify(); }));
+    const sorts = [["mtime", "时间"], ["name", "名称"], ["size", "大小"]].map(([id, label]) =>
+      pill(`docs-sort-${id}`, d.sortBy === id ? `${label}${d.sortDir === "desc" ? "↓" : "↑"}` : label, d.sortBy === id, (_e, cx) => this.setDocSort(id, cx)));
+    const renderCode = (code) => {
+      const m = docs.rowMeta(idx, code);
+      if (m.type === "group") {
+        const collapsed = d.query.trim() ? false : d.collapsed.has(m.id);
+        return h_flex().h(DOC_ROW_H).w_full().px(8).pt(4).gap(6).items_center().rounded(6).cursor_pointer().hover(st => st.bg(t.hover))
+          .child(svg(`mods/file-explorer/chevron-${collapsed ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.muted).child(m.label))
+          .child(div().px(6).py(1).rounded(10).bg(t.raised).text_size(10.5).text_color(t.dim).flex_none().child(String(plan.groupCounts[m.ci] ?? 0)));
+      }
+      const abs = this.root ? ops.under(this.root, m.path) : m.path;
+      const mark = this.git.marks[abs]?.mark ?? null, ignored = this.inIgnored || this.git.ignored.has(abs);
+      const icon = fileIcon(m.name, m.dir ? m.dir.slice(m.dir.lastIndexOf("/") + 1) : rootName, dark);
+      const meta = [m.dir || ".", docs.formatRelativeTime(m.mtime, now), m.size > 0 ? docs.formatSize(m.size) : ""].filter(Boolean).join(" · ");
+      return h_flex().h(DOC_ROW_H).w_full().px(8).gap(7).items_center().rounded(6).cursor_pointer()
+        .when(m.path === active, el => el.bg(t.selected)).when(m.path !== active, el => el.hover(st => st.bg(t.hover)))
+        .child(image(icon).size(16).flex_none().when(ignored, el => el.opacity(0.45)))
+        .child(v_flex().flex_1().min_w(0).justify_center()
+          .child(div().truncate().text_size(12.5).text_color(ignored ? t.dim : t.foreground).child(m.name))
+          .child(div().truncate().text_size(10.5).text_color(t.dim).child(meta)))
+        .when(favSet.has(m.path), el => el.child(div().flex_none().text_size(11).text_color(t.accent).child("★")))
+        .when(Boolean(mark), el => el.child(div().flex_none().text_size(11).text_color(markColor(t, mark)).child(mark)));
+    };
+    const emptyText = d.error || (d.syncing && !idx.items.length ? "正在后台索引项目文档…" : d.cat === "fav" && !d.query.trim() ? "暂无收藏文档（右键文档可收藏）" : d.query.trim() ? "未找到匹配的文档" : this.root ? "当前目录未发现文档" : "No folder");
+    const statusText = d.syncing && idx.items.length ? "同步中…" : d.cat === "recent" && plan.recentFallback ? "按最近修改" : `${counts.all} 份`;
+    return v_flex().id("files-docs").flex_1().min_h(0).overflow_hidden()
+      .child(h_flex().px(8).pt(7).pb(5).gap(5).items_center().flex_none()
+        .child(Input.new(d.input).h(26).flex_1().min_w(0).px(8).rounded(6).border_1().border_color(d.focused ? t.accent : t.border).bg(t.background).text_size(12).text_color(t.foreground))
+        .when(Boolean(d.rawQuery), el => el.child(h_flex().id("docs-clear").size(24).flex_none().items_center().justify_center().rounded(6).cursor_pointer().text_size(13).text_color(t.muted).hover(st => st.bg(t.hover)).tooltip("清空筛选")
+          .on_click((_e, cx) => { d.qTurn++; d.input.set_value(""); d.rawQuery = d.query = ""; d.scroll.scroll_to_item(0); cx.notify(); }).child("×")))
+        .child(h_flex().id("docs-fulltext").h(26).px(7).flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border).cursor_pointer().text_size(11).text_color(t.muted).hover(st => st.bg(t.hover)).tooltip("在 Search 面板中全文搜索当前关键词").on_click(() => this.openFullTextSearch()).child("全文"))
+        .child(h_flex().id("docs-refresh").size(26).flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border).cursor_pointer().text_size(12).text_color(t.muted).hover(st => st.bg(t.hover)).tooltip("重新扫描项目文档").on_click((_e, cx) => this.ensureDocs(cx, { force: true })).child("↻")))
+      .child(h_flex().px(8).pb(5).gap(4).items_center().flex_none().children(sorts)
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(10.5).text_color(t.dim).child(statusText)))
+      .child(h_flex().px(8).pb(6).gap(4).flex_wrap().flex_none().border_b(1).border_color(t.border).children(chips))
+      .child(codes.length > 0
+        ? v_flex().relative().flex_1().min_h(0).p(4)
+          .child(v_virtual_list("files-docs-list", codes.length, DOC_ROW_H, i => docs.rowKey(idx, codes[i]), range => { const out = []; for (let i = range.start; i < range.end; i++) out.push(renderCode(codes[i])); return out; })
+            .track_scroll(d.scroll).size_full()
+            .on_item_click((k, cx) => { if (k.startsWith("g:")) { const id = k.slice(2); d.collapsed.has(id) ? d.collapsed.delete(id) : d.collapsed.add(id); d.rev++; cx.notify(); } else if (k.startsWith("f:")) this.open(k.slice(2)); })
+            .on_item_secondary_click((k) => { if (!k.startsWith("f:") || !this.root) return; const path = k.slice(2), ch = this.git.marks[ops.under(this.root, path)]; this.menu({ path, dir: false, diff: ch ? { root: this.git.checkout, path: ch.path, group: ch.group } : null }); }))
+          .child(Scrollbar.vertical("files-docs-list").absolute().inset_0())
+        : v_flex().flex_1().min_h(0).p(12).child(div().text_size(12).text_color(t.dim).child(emptyText)))
+      .when(idx.truncated, el => el.child(div().px(10).py(4).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim).child(`最多展示 ${docs.MAX_DOCS.toLocaleString()} 个文档`)));
+  }
+
+  render(cx) {
+    if (this.other) return this.other.render(cx);
+    if (key() !== this.context?.key) this.refresh(cx);
+    else this.refreshIfDue(cx);
+    // A menu or a dialog left something to do. Taken in a task: only one copy gets it.
+    // Waits one step first, in its own scope and outside the draw: act() notifies. A second render
+    // meanwhile finds nothing to take.
+    if (ops.waiting()) cx.spawn(async cx => { await cx.sleep(0); const r = ops.take(); if (r) this.act(r, cx); });
+    const t = theme();
+    const dark = settings().dark !== false;
+    const active = this.activeFile(), shown = this.shown(active);
+    const reveal = shared("file-explorer.reveal");
+    // Begun in the draw: the task waits `cx.sleep(0)` first, out of the draw and still this
+    // panel. Not `await null`, whose continuation can run under another mod (one job queue).
+    if (reveal && reveal.tab === focused()?.tab) cx.spawn(async cx => {
+      await cx.sleep(0);
+      if (shared("file-explorer.reveal")?.at !== reveal.at) return;
+      setShared("file-explorer.reveal", null);
+      if (Date.now() - reveal.at < 10000 && focused()?.tab === reveal.tab &&
+          shared("file-editor.shown")?.[reveal.tab]?.path === reveal.path &&
+          (this.on ?? null) === reveal.on) this.reveal(cx);
+    });
+    const isDocs = this.doc.mode === "docs";
+    let list = [];
+    if (!isDocs) {
+      this.tree = [];
+      const highlight = this.handle.is_focused() ? this.cursor ?? shown ?? this.entries.get("")?.[0]?.name : shown;
+      list = this.rows("", 0, [], t, { dark, parent: this.root?.split("/").pop(), ignored: this.inIgnored, git: this.git, highlight });
+      if (this.scrollTo) {
+        const index = this.tree.indexOf(this.scrollTo);
+        if (index >= 0) { this.scroll.scroll_to_item(index); this.scrollTo = null; }
+        else if (!this.loading) {
+          this.scrollTo = null;
+          cx.spawn(async cx => { await cx.sleep(0); notify({ title: "File is outside the visible tree", body: this.error || "The file is missing or the folder listing reached its limit." }); });
+        }
+      }
+      if (!this.scrollTo && !this.tree.includes(this.cursor)) this.cursor = this.tree.includes(shown) ? shown : this.tree[0] ?? null;
+    }
+    // Bare in the sheet, as Herdr's own Files: no frame of its own, a 32 px header with no line.
+    // A window (`props().overlay`) is never in the sheet; `props().bare` says so outright.
+    const p = props(), bare = this.bare = p?.bare === true || (!p?.overlay && inSheet());
+    return v_flex().id("files").track_focus(this.handle).on_key_down((e, cx) => this.treeKey(e, cx)).size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+      // Only while an entry is pressed: every move in the window is a call into the script.
+      .when(Boolean(this.drag), el => el
+        .on_window_mouse_move((e, cx) => this.follow(e, cx))
+        .on_window_mouse_up("left", (_e, cx) => this.ended(cx)))
+      // A release is not always seen (outside the window), and a drag left behind would turn a
+      // later release into a drop. So every press that is not the one that began the drag ends
+      // it too: here (a row's own press comes first, and is this very event), and anywhere else
+      // in the window. A window can be pressed with no move seen before it (back from another
+      // Space), so this stays beside follow()'s.
+      .on_mouse_down("left", (e, cx) => { const d = this.drag; if (d && (d.x !== e.position.x || d.y !== e.position.y)) this.still(cx); })
+      .on_mouse_down_out((_e, cx) => this.still(cx))
+      .child(h_flex().id("files-head").h(bare ? BARE_HEAD : 42).flex_none().px(10).gap(6).items_center()
+        .when(bare, el => el.text_size(12.5))
+        .when(!bare, el => el.border_b(1).border_color(t.border))
+        .on_mouse_down("right", () => this.menu())
+        .child(h_flex().p(2).rounded(7).bg(t.raised).gap(2).flex_none()
+          .child(h_flex().id("files-mode-tree").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+            .when(!isDocs, el => el.bg(t.selected).text_color(t.foreground).font_semibold())
+            .when(isDocs, el => el.text_color(t.muted).hover(st => st.bg(t.hover)))
+            .tooltip("文件树视图")
+            .on_click((_e, cx) => this.setViewMode("tree", cx))
+            .child("Files"))
+          .child(h_flex().id("files-mode-docs").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+            .when(isDocs, el => el.bg(t.selected).text_color(t.foreground).font_semibold())
+            .when(!isDocs, el => el.text_color(t.muted).hover(st => st.bg(t.hover)))
+            .tooltip("文档归类与搜索")
+            .on_click((_e, cx) => this.setViewMode("docs", cx))
+            .child("Docs")))
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11.5).text_color(t.dim).child(this.root?.split(/[\\/]/).pop() ?? ""))
+        .when(Boolean(active), el => el.child(h_flex().id("files-reveal").size(24).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
+          .hover(st => st.bg(t.hover)).tooltip("Reveal active file in Files").on_click((_e, cx) => this.reveal(cx))
+          .child(svg("mods/file-explorer/reveal.svg").size(15).text_color(t.muted))))
+        // To the Search panel, which takes this one's place.
+        .child(h_flex().id("files-search").size(24).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
+          .hover(st => st.bg(t.hover))
+          .tooltip(keyOf(`${SEARCH}.open`) ? `Search in the project (${keyOf(`${SEARCH}.open`)})` : "Search in the project")
+          .on_click(() => run(`${SEARCH}.open`))
+          .child(svg("mods/workspace-chrome/search.svg").size(15).flex_none().text_color(t.muted))))
+      .child(isDocs
+        ? this.renderDocs(t, active, dark, cx)
+        : v_flex().id("files-tree").track_scroll(this.scroll).flex_1().min_h(0).overflow_y_scrollbar().p(5).border_1().border_color(this.over?.dir === "" ? t.accent : CLEAR).rounded_b(10)
+          // A release here that no row took (the padding) ends the drag at once; ended() would a
+          // step later, once it watches the window (the draw after the press).
+          .on_mouse_up("left", (_e, cx) => this.still(cx))
+          // From Finder, anywhere a row didn't take it: the top folder.
+          .on_drop((e, cx) => this.dropped(e.paths, "", cx))
+          .children(list)
+          .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
+          .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))
+          .child(this.tail()));
+  }
+}

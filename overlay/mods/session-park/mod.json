@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "Session Park",
+  "palette": [
+    { "title": "Session Park: Quit & Stop All Agents", "command": "session-park.quit", "words": "quit exit stop agents park" },
+    { "title": "Session Park: Quit Window Only (Keep Agents)", "command": "session-park.quit-keep", "words": "quit keep background phone" },
+    { "title": "Session Park: Resume Tab Session", "command": "session-park.resume", "words": "resume restore session agent" }
+  ]
+}

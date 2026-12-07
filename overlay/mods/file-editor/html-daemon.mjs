@@ -1,0 +1,110 @@
+// Warm persistent headless Chrome CDP + loopback server for instant HTML snapshots and Open in Browser.
+import http from "http"; import fs from "fs"; import path from "path"; import os from "os";
+import { randomBytes } from "crypto"; import { execFileSync, spawn } from "child_process"; import { pathToFileURL } from "url";
+import { HTML_WIDTH, MAX_BYTES, buildHtmlCsp, clampHtmlHeight, resolveProjectPath } from "./preview-core.js";
+const REMOTE_LIMIT = 8 * 1024 * 1024 - 1, READ_REMOTE = 'root=$(realpath -- "$1") && file=$(realpath -- "$2") || exit 1; case "$file" in "${root%/}/"*) ;; *) exit 1 ;; esac; [ -f "$file" ] && head -c "$3" "$file"';
+const MIME = { ".html": "text/html", ".htm": "text/html", ".css": "text/css", ".js": "application/javascript", ".mjs": "application/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf" };
+const rootCache = new Map();
+export function createSerialQueue() { let t = Promise.resolve(); return (fn) => { const p = t.then(fn, fn); t = p.catch(() => {}); return p; }; }
+function findChrome(homeDir) {
+  for (const d of ["/Applications", path.join(homeDir, "Applications")]) for (const n of ["Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge"]) { const p = path.join(d, `${n}.app/Contents/MacOS/${n}`); if (fs.existsSync(p)) return p; }
+  for (const n of ["google-chrome", "chromium", "chromium-browser", "msedge"]) { try { const p = execFileSync("which", [n], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); if (p) return p; } catch {} }
+  throw new Error("Install Chrome or Chromium for HTML previews");
+}
+function projectRoot(filePath, machine) {
+  const dir = machine ? path.posix.dirname(filePath) : path.dirname(fs.realpathSync(filePath)), k = `${machine}\0${dir}`;
+  if (rootCache.has(k)) return rootCache.get(k);
+  let root = dir;
+  try {
+    const cmd = machine ? ["hc", ["exec", "--on", machine, "--timeout", "4", "--", "git", "-C", dir, "rev-parse", "--show-toplevel"]] : ["git", ["-C", dir, "rev-parse", "--show-toplevel"]];
+    const out = execFileSync(cmd[0], cmd[1], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    if (out && (dir === out || dir.startsWith(out + "/"))) root = out;
+  } catch {}
+  rootCache.set(k, root); if (rootCache.size > 200) rootCache.delete(rootCache.keys().next().value); return root;
+}
+function readAsset(sess, rel) {
+  const target = resolveProjectPath(sess.root, rel); if (!target) return null;
+  if (sess.draft !== null && target === sess.file) return Buffer.from(sess.draft, "utf8");
+  if (sess.machine) { const b = execFileSync("hc", ["exec", "--on", sess.machine, "--timeout", "8", "--", "sh", "-c", READ_REMOTE, "html-preview", sess.root, target, String(REMOTE_LIMIT + 1)], { maxBuffer: REMOTE_LIMIT + 4096, stdio: ["ignore", "pipe", "ignore"] }); return b.length <= REMOTE_LIMIT ? b : null; }
+  const real = fs.realpathSync(target);
+  if (real !== sess.root && !real.startsWith(sess.root + "/")) return null;
+  const st = fs.statSync(real); return st.isFile() && st.size <= MAX_BYTES ? fs.readFileSync(real) : null;
+}
+export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idleMs = 600000 }) {
+  const token = randomBytes(24).toString("hex"), sessions = new Map(), serial = createSerialQueue();
+  let lastAt = Date.now(), cdp = null, cdpBoot = null, chromeProc = null, profileDir = null, host = "";
+  const killChrome = () => { try { cdp?.ws.close(); } catch {} cdp = null; try { chromeProc?.kill("SIGKILL"); } catch {} chromeProc = null; if (profileDir) { try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {} profileDir = null; } };
+  async function ensureCdp() {
+    if (cdp && cdp.ws.readyState === 1) return cdp;
+    if (cdpBoot) return cdpBoot;
+    cdpBoot = (async () => {
+      killChrome(); profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-cdp-"));
+      chromeProc = spawn(findChrome(homeDir), ["--headless=new", `--user-data-dir=${profileDir}`, "--remote-debugging-port=0", "--no-first-run", "--disable-extensions", "--no-proxy-server", "--hide-scrollbars", "--disable-background-networking", "--disable-sync", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+      const wsUrl = await new Promise((res, rej) => { let buf = ""; const tm = setTimeout(() => rej(new Error("Chrome startup timed out")), 15000); chromeProc.stderr.on("data", (d) => { buf += d; const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/); if (m) { clearTimeout(tm); res(m[1]); } }); chromeProc.on("exit", (c) => { clearTimeout(tm); cdp = null; rej(new Error(`Chrome exited (${c})`)); }); });
+      const ws = new WebSocket(wsUrl); await new Promise((res, rej) => { ws.addEventListener("open", res, { once: true }); ws.addEventListener("error", () => rej(new Error("CDP WS failed")), { once: true }); });
+      let mid = 0; const pend = new Map(), subs = new Set();
+      ws.addEventListener("message", (ev) => { const m = JSON.parse(ev.data); if (m.id && pend.has(m.id)) { const p = pend.get(m.id); pend.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); } else for (const fn of [...subs]) fn(m); });
+      ws.addEventListener("close", () => { cdp = null; for (const p of pend.values()) p.rej(new Error("CDP closed")); pend.clear(); });
+      const send = (method, params = {}, sid) => new Promise((res, rej) => { const i = ++mid; pend.set(i, { res, rej }); ws.send(JSON.stringify(sid ? { id: i, method, params, sessionId: sid } : { id: i, method, params })); });
+      const { targetId } = await send("Target.createTarget", { url: "about:blank" }), { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+      await send("Page.enable", {}, sessionId); await send("Network.enable", {}, sessionId); await send("Network.setBlockedURLs", { urls: ["https://*"] }, sessionId);
+      cdp = { ws, send, sessionId, subs }; return cdp;
+    })().finally(() => { cdpBoot = null; });
+    return cdpBoot;
+  }
+  const makeSession = (filePath, machine, draft, staticMode) => {
+    const file = machine ? filePath : fs.realpathSync(filePath), root = projectRoot(file, machine), sid = randomBytes(12).toString("hex"), tok = randomBytes(16).toString("hex");
+    const rel = path.posix.relative(root, file).split("/").map(encodeURIComponent).join("/");
+    sessions.set(sid, { file, root, machine: machine || "", draft: draft ?? null, staticMode, tok, exp: Date.now() + (staticMode ? 60000 : 900000) });
+    return { sid, url: `http://${host}/s/${sid}/${rel}?__herdr_preview=${tok}` };
+  };
+  const readBody = (req) => new Promise((res, rej) => { let s = ""; req.on("data", (c) => { s += c; if (s.length > MAX_BYTES) rej(new Error("Body too large")); }); req.on("end", () => res(s ? JSON.parse(s) : {})); req.on("error", rej); });
+  const json = (res, code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
+  const srv = http.createServer(async (req, res) => {
+    lastAt = Date.now(); const u = new URL(req.url, `http://${host}`);
+    if (req.headers.host !== host) { res.writeHead(404); return res.end(); }
+    if (u.pathname.startsWith("/s/")) {
+      const m = /^\/s\/([a-f0-9]+)\/(.+)$/.exec(u.pathname), sess = m && sessions.get(m[1]), ticket = sess && u.searchParams.get("__herdr_preview") === sess.tok;
+      const ok = sess && (ticket || (req.headers.cookie ?? "").split(";").map((c) => c.trim()).includes(`herdr_${m[1]}=${sess.tok}`));
+      let data; if (ok) try { data = readAsset(sess, decodeURIComponent(m[2])); } catch { data = null; }
+      if (!data) { res.writeHead(404); return res.end(); }
+      const ext = path.extname(m[2]).toLowerCase(), hdr = { "Content-Type": (MIME[ext] ?? "application/octet-stream") + (ext === ".html" || ext === ".htm" ? "; charset=utf-8" : ""), "Content-Length": data.length, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+      if (ticket) hdr["Set-Cookie"] = `herdr_${m[1]}=${sess.tok}; Path=/s/${m[1]}/; HttpOnly; SameSite=Strict`;
+      const csp = buildHtmlCsp(sess.staticMode); if (csp) hdr["Content-Security-Policy"] = csp;
+      res.writeHead(200, hdr); return res.end(data);
+    }
+    if (req.headers["x-herdr-token"] !== token) { res.writeHead(403); return res.end(); }
+    try {
+      if (req.method === "GET" && u.pathname === "/health") return json(res, 200, { ok: true, pid: process.pid });
+      const body = await readBody(req);
+      if (req.method === "POST" && u.pathname === "/browse") return json(res, 200, { url: makeSession(body.path, body.on, null, false).url });
+      if (req.method === "POST" && u.pathname === "/snapshot") {
+        const out = await serial(async () => {
+          const w = Number(body.width) || HTML_WIDTH, { sid, url } = makeSession(body.path, body.on, body.draft, true);
+          try {
+            const c = await ensureCdp();
+            await c.send("Emulation.setDeviceMetricsOverride", { width: w, height: 1440, deviceScaleFactor: 2, mobile: false }, c.sessionId);
+            const dcl = new Promise((r) => { const tm = setTimeout(() => { c.subs.delete(fn); r(); }, 12000); const fn = (ev) => { if (ev.sessionId === c.sessionId && ev.method === "Page.domContentEventFired") { clearTimeout(tm); c.subs.delete(fn); r(); } }; c.subs.add(fn); });
+            await c.send("Page.navigate", { url }, c.sessionId); await dcl;
+            const ev = await c.send("Runtime.evaluate", { awaitPromise: true, expression: "new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(Math.max(document.documentElement?.scrollHeight||0,document.body?.scrollHeight||0)))))" }, c.sessionId);
+            const height = clampHtmlHeight(ev?.result?.value), { data } = await c.send("Page.captureScreenshot", { format: "jpeg", quality: 90, clip: { x: 0, y: 0, width: w, height, scale: 1 } }, c.sessionId);
+            const tmp = `${body.outPath}.tmp.${process.pid}`; fs.writeFileSync(tmp, Buffer.from(data, "base64")); fs.renameSync(tmp, body.outPath);
+            return { width: w, height };
+          } finally { sessions.delete(sid); }
+        });
+        return json(res, 200, out);
+      }
+      res.writeHead(404); res.end();
+    } catch (e) { json(res, 500, { error: String(e?.message ?? e) }); }
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port; host = `127.0.0.1:${port}`;
+  if (stateFile) { fs.mkdirSync(path.dirname(stateFile), { recursive: true }); fs.writeFileSync(stateFile, JSON.stringify({ port, token, pid: process.pid, v: 3 }), { mode: 0o600 }); }
+  const timer = setInterval(() => { const now = Date.now(); for (const [k, v] of sessions) if (v.exp < now) sessions.delete(k); if (now - lastAt > idleMs) close(); }, 30000);
+  timer.unref();
+  const close = () => { clearInterval(timer); killChrome(); srv.close(); if (stateFile) try { fs.unlinkSync(stateFile); } catch {} };
+  return { port, token, host, close };
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  createHtmlDaemon({ stateFile: process.argv[2], homeDir: process.argv[3] }).then((d) => { const bye = () => { d.close(); process.exit(0); }; process.on("SIGTERM", bye); process.on("SIGINT", bye); }).catch((e) => { console.error(e); process.exit(1); });
+}
