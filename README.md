@@ -1,76 +1,210 @@
 # Herdr Workbench (`herdr-workbench`)
 
-An all-in-one, performance-engineered extension suite and one-command installer for **[Herdr Desktop](https://herdr.dev)** (built on `herdr-powertools`, `herdr-hopback`, plus original `docview`, `session-park`, 100x Docs indexer, and Git tree/ref management).
-
-一套开箱即用的 **Herdr Desktop 全栈扩展与深度优化合集**：涵盖 24 个扩展/自研 Mod、精简布局、快捷键与 7 套 62 项性质测试。任何新 Mac 装完原生 Herdr 后，**一行命令即可完整恢复到位**。
+> **All-in-One Herdr Desktop Extension Suite & One-Command Installer**
+> 一套开箱即用、面向高频多项目与 AI Agent 协作的 **[Herdr Desktop](https://herdr.dev)** 全栈增强扩展包：涵盖 **24 个扩展/自研 Mod**、精简布局、全格式文档直出预览、100x 异步文档索引、独立顶层文件/Git 标签页、Git 树状视图与分支/Tag/贮藏管理、Session Park 优雅退出恢复以及 **62 项自动化性质测试**。
+>
+> 任何新 Mac 装完原生 Herdr 后，**一行命令即可 100% 恢复到位**。
 
 ---
 
-## One-Command Install / 一键换机恢复
+## 一键安装 / 换机恢复（One-Command Install）
 
 ```bash
-# 新电脑（自动通过 Homebrew 安装 node / ripgrep / poppler / imagemagick / libreoffice / hopback）
+# 1. 新电脑推荐（自动通过 Homebrew 安装 node / ripgrep / poppler / imagemagick / libreoffice / hopback）
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash -s -- --install-deps
 
-# 若依赖已安装，仅恢复扩展与配置
+# 2. 依赖已装齐时，仅安装/恢复全部 24 个 Mod + 布局 + 快捷键 + 设置
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash
 
-# 预演检查（不修改任何文件）
+# 3. 预演检查（仅校验环境与清单，不修改任何文件）
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash -s -- --dry-run
 ```
 
-安装完成后，在 Herdr 内按 `Cmd+Shift+L` 选择 **`herdr-powertools`** 布局即可生效。脚本会自动在 `~/.config/herdr-app/data/herdr-recovery/pre-install-<timestamp>/` 留存安装前备份。
+安装完成后，在 Herdr 内按 **`Cmd+Shift+L`** 选择 **`herdr-powertools`** 布局即可生效。
+
+**安装脚本内置保障**：
+- 自动把原有 `layouts/herdr-powertools.json`、`keys.json`、`settings.json` 备份到 `~/.config/herdr-app/data/herdr-recovery/pre-install-<timestamp>/`。
+- 自动赋予后台守护与工具脚本可执行权限（`park.mjs`、`docview-daemon.mjs`、`doc-index.mjs`、`html-daemon.mjs`）。
+- 自动探测本机 `node` 路径（兼容 Homebrew、nvm 等自定义安装路径）并注入 `session-park`。
+- 安装后自动对核心 Mod 运行 `herdr-app check`、跑完 **62 项性质测试** 并输出 `herdr-app status`（支持 `--skip-tests`、`--target <dir>` 参数）。
 
 ---
 
-## Key Enhancements / 核心改造亮点
+## 支持的完整能力详解（Capabilities）
 
-| 模块 | 能力与优化 | 核心文件 |
+### 1. `Files → Docs` 文档管理视图（100x 异步缓存架构）
+在右侧 Files 面板内原生提供 `Files | Docs` 双视图切换，专门解决多格式文档查找慢、切视图卡顿、阻塞文件树的问题：
+
+- **6 大文档自动分类（覆盖 44 种常见扩展名）**：
+  | 分类标签 | 支持扩展名 |
+  | :--- | :--- |
+  | **MD (Markdown)** | `.md`, `.markdown`, `.mdx` |
+  | **Office (Word / PPT)** | `.doc`, `.docx`, `.docm`, `.dot`, `.dotx`, `.rtf`, `.odt`, `.ppt`, `.pptx`, `.pptm`, `.pps`, `.ppsx`, `.odp`, `.hwp`, `.hwpx`, `.hml` |
+  | **表格 (Excel / CSV)** | `.xls`, `.xlsx`, `.xlsm`, `.xlsb`, `.ods`, `.csv`, `.tsv` |
+  | **HTML 网页** | `.html`, `.htm` |
+  | **PDF** | `.pdf` |
+  | **图片** | `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.bmp`, `.ico`, `.icns`, `.heic`, `.heif`, `.avif`, `.tif`, `.tiff` |
+- **完整文档管理功能**：
+  - **收藏夹（`★ 收藏`）**：支持文件右键「收藏文档 / 取消收藏」，最多 200 条持久化。
+  - **最近文档（`最近`）**：自动记录最近打开文档与时间，支持无记录时的最近修改兜底列表。
+  - **多维排序与瞬时搜索**：支持按 `修改时间 / 文件名 / 文件大小` 正倒序切换 + 60ms 防抖关键词过滤，自动忽略 `.git`、`node_modules`、`.venv`、`dist`、`build` 等构建目录及 `~$` Office 临时锁文件。
+- **100x 异步性能与零阻塞设计**：
+  - **离线程索引器（`doc-index.mjs`）**：由 Node/V8 子进程执行 `rg + stat`，原子落盘 v2 预排序 JSON 缓存（预存 `mtime / name / size` 索引与各分类 `counts`）。
+  - **零排序切换**：视图切换使用 `Int32Array` 行规划（`buildDocRowPlan`）与 `O(fav+recent)` 计数，万级文档切换分类/排序 `< 8ms`。
+  - **SWR 缓存策略**：`globalThis` 内存级 `treeCache` + `docsCache` + 磁盘 JSON 缓存；15s dirty 防抖冷却、120s TTL 后台静默刷新、300ms 空闲预热；严格异步调度彻底根治同步 `cx.notify()` 引起的 `No files` 卡死。
+
+---
+
+### 2. `DocView v2` 全格式文档直出渲染引擎（零草稿闪烁）
+告别「先闪一屏潦草占位文字、再慢半拍出真实内容」的割裂体验，点击任意文档直接呈现最终高清渲染结果：
+
+- **常驻本地渲染守护（`docview-daemon.mjs`）**：
+  - 仅监听 `127.0.0.1` + 每次启动生成随机 `x-docview-token` 鉴权，空闲 20 分钟自动退出释放内存。
+  - **Priority 0 用户抢占**：前台打开文档请求自动抢占后台 `/prewarm` 低优预热队列。
+  - **常驻预热 `soffice` IPC + 锁冲突隔离回退**：避免每次冷启 LibreOffice；并发锁冲突时自动切入独立临时 Profile 绝不 500 报错。
+  - **Poppler 2160px 高清页直出 + 页 2 后台预取**：首屏即清晰成图，翻页零等待。
+  - **内存态 OOXML 表格解析（`ooxml.mjs`）**：支持多 Sheet 切换 + 后台预解析 Sheet 1–8，支持合并单元格、公式提示、中文列宽对齐、UTF-8 BOM / UTF-16LE / 多行引号 CSV/TSV 自动分隔符识别。
+- **按格式的渲染链路路由**：
+  | 文档类型 | 扩展名 | 渲染引擎与缓存策略 |
+  | :--- | :--- | :--- |
+  | **现代电子表格** | `xlsx`, `xlsm` | 内存态 OOXML 解析 + 原生 `SheetView` 表格控件（支持多 Sheet 预解析与快速切换） |
+  | **分隔文本表格** | `csv`, `tsv` | 自动编码与分隔符探测 + 原生 `SheetView`，同时支持切换源码编辑 |
+  | **Word / PPT / 旧版表格 / 韩文文档 / PDF** | `doc`, `docx`, `docm`, `dot`, `dotx`, `rtf`, `odt`, `ppt`, `pptx`, `pptm`, `pps`, `ppsx`, `odp`, `xls`, `xlsb`, `ods`, `hwp`, `hwpx`, `hml`, `pdf` | 常驻 `docview-daemon.mjs`（温热 `soffice` → PDF → Poppler 2160px PNG 页直出 + 页 2 预取 + 内容寻址磁盘缓存） |
+  | **原生直出图片** | `png`, `jpg`, `jpeg`, `gif`, `webp`, `bmp`, `svg` | 原生解码与尺寸自适应缩放（SVG 兼容单引号 `viewBox`） |
+  | **自动转码图片** | `ico`, `icns`, `heic`, `heif`, `avif`, `tif`, `tiff` | macOS `sips` / ImageMagick `magick` 自动转内容寻址 PNG 缓存直出 |
+- **全入口统一路由**：`file-explorer`、`go-to-file`、`editor-links`、`git-panel` 共享同一份 `DOCVIEW_EXT`，无论从哪点击文档都走一致的渲染体验。
+
+---
+
+### 3. `File Editor` 嵌入式编辑器、HTML 实时预览与 Markdown 规范化
+- **独立顶层文件标签页**：点击代码、Markdown 或 HTML 文件直接在顶层新标签页打开，支持多标签与分栏对比（`Cmd+\`）。
+- **HTML 实时预览守护（`html-daemon.mjs`）**：支持本地 HTML 实时快照预览、ticket 鉴权与源码/预览一键切换（`html / htm / csv / tsv / svg` 均支持源码编辑）。
+- **Markdown 渲染规范化（`markdown-normalize.js`）**：幂等修复 GFM 表格粘连、空单元格、单元格内 `<br>` 与 CJK 混排格式，同时严格保护 ```` ``` ```` / `~~~` 围栏代码块不被改写。
+- **完整编辑快捷键**：保存（`Cmd+S`）、查找替换（`Cmd+F` / `Cmd+Alt+F`）、Markdown 实时预览（`Cmd+Shift+V`）、加粗/斜体/代码/链接快捷插入、行上下移动与 Git 改动跳转（`Alt+F3`）。
+
+---
+
+### 4. 顶栏精简与独立顶层标签页（`Tabs Bar` & 工作区导航）
+- **隐藏右上角冗余 `Editor` 按钮**：释放 `+75px` 顶部标签栏宽度，避免侧栏面板与标签页心智冲突。
+- **统一顶层标签页模型**：点击 `Files` 中的任意文档或点击右上角 `Git` 按钮，均以**独立顶层标签页**打开。
+- **每 Space 单例防重入**：`tabs-names/tab-tools.js` 保证每个工作区最多存在一个独立 `Git` 标签页，拦截快速双击重复创建；再次点击自动跳回上一个工作标签页；采用 `O(P)` `indexPanesByTab` 索引与内存 `savedPanels` 缓存，500 窗格布局查询 `< 2ms`。
+- **完整导航生态**：
+  - `Spaces Sidebar`：侧栏单层可折叠工作区文件夹、拖拽排序、彩色徽标与异常 Git 分支提示。
+  - `Back & Forward`：Slack 式 Space / Tab 浏览历史前进后退（`Cmd+Shift+Left / Right`）。
+  - `Go to File`（`Cmd+O`）：基于 `ripgrep` 的瞬时文件名与 `file:line` 行号跳转。
+  - `Project Search`（`Cmd+Shift+F`）：全项目正则检索与批量替换（遵守 `.gitignore`，`F4 / Shift+F4` 跳命中）。
+  - `Editor Links`：`Cmd+点击` 终端输出中的文件路径直接在编辑/预览标签中打开。
+
+---
+
+### 5. 增强版 `Git Panel` + `Git Diff`（树状目录与全量分支/Tag/贮藏管理）
+- **Changes 树状 / 平铺双视图（`tree.js`）**：
+  - 默认以**项目文件夹树状结构**展示改动，支持一键切换 `树状 | 平铺`。
+  - **单子目录路径压缩**（例如 `src/components/ui` 折叠为单层节点，减少无意义展开层级）。
+  - **一键展开 / 一键收起**（`collectDirKeys`），支持目录行悬停批量 `Stage / Unstage` 整个目录。
+- **完整分支 / Tags / 贮藏管理（`naming.js` & `main.js`）**：
+  - 顶栏直达 **`+分支`**、**`+Tag`**、**`贮藏(N)`**（支持自定义命名 Stash 弹窗）。
+  - 支持 **`Graph | 分支·标签·贮藏`** 双视图切换，行内直接执行 `切换 / 推送 / 应用 / 弹出 / 删除` 操作。
+- **独立标签页可见性修复**：`shows()` 在 standalone 模式下按当前激活标签判定，消除侧栏折叠时的白屏。
+- **AI 一键生成 Commit 说明（`write.js`）**：按需携带 Diff 与历史风格调用本机 `claude` / `codex` CLI 生成提交信息（默认零后台调用）。
+- **文件级并排差异（`Git Diff`）**：联动查看工作区暂存/未暂存、单 Commit、双提交 Compare、分支对比与 Stash Diff。
+
+---
+
+### 6. `Session Park` + `Hopback`（优雅退出停靠与跨 Agent 会话续接）
+- **0px 隐形常驻 `Session Park`**：
+  - **自动标题同步**：每 2 秒将有意义的 Agent 动态标题同步到未手动命名的标签页，过滤 spinner / 路径 / 裸 ID，严格保护手动 `F2` 重命名。
+  - **`Cmd+Q` 优雅停靠省内存**：通过 Node 原生 `setsid(2)` 脱离进程组，双阶段确认（8s 轮询 + 1.8s 复核，免疫布局切换与热重载）后，逐键护壳把本地有壳 Agent（`agy`、`claude`、`codex`、`opencode`、`pi`、`gemini`）退回 `zsh`，**完整保留全部 Spaces、Tabs、标签名与工作目录**（绝不误关 `zsh` 标签，跳过远程 SSH 终端）。
+  - **双源捕获恢复指令**：结合 `hc read` 屏显正则与 `hb`（Hopback）索引兜底，原子落盘 `byPane / byTerminal / byTab` 三重索引。
+  - **`Cmd+Alt+Q` 留守模式**：仅关闭桌面 GUI 窗口，保留后台 `herdr-core` 中的 Agent 供手机端 Herdr 续连。
+  - **`Ctrl+Cmd+R` 原位一键恢复**：重开 Herdr 后聚焦任意标签按快捷键即在原 `zsh` 窗格续连会话，无记录自动打开 Hopback 兜底。
+- **`Hopback` 跨 Agent 历史检索**：
+  - `Cmd+Shift+R`：全文检索 Claude / Codex / Antigravity / OpenCode / Pi 历史会话，支持 `agent:` / `dir:` / `date:` 过滤与 `Ctrl+O` 置顶/重命名/Fork。
+  - `Cmd+Shift+.`：无弹窗秒速续接当前焦点目录最新一次 Agent 会话。
+
+---
+
+### 7. 界面精简与效率工具
+- **清爽无冗余布局（`herdr-powertools.json`）**：
+  - 移除右下角 `spotify-status` 按钮与 `options.spotify_mini`（消除无 Spotify 时的空弹窗并彻底停止后台 `osascript` 轮询）。
+  - 移除侧边栏左上角 `usage-side` 占位区（让 `Spaces` 直接顶格展示；原 `Agent Usage` 详细 Token/费用/热力图弹窗完整保留，随时按 **`Cmd+Shift+U`** 打开）。
+- **内置实用工具**：
+  - `Quick Actions`（`Alt+Q`）：状态栏一键脚本器与常用构建/巡检命令管理。
+  - `Hide Names`（`Cmd+Shift+H`）：录屏/演示一键脱敏（自动替换工作区、机器名、分支与通知内容，重启自动恢复）。
+  - `Power Tools Settings`：统一配置外部打开应用、脚本目录与采集选项。
+
+---
+
+## 包含的 24 个扩展与自研 Mod 清单
+
+| 套件 | 数量 | 协议 | Mod 列表 |
+| :--- | :---: | :---: | :--- |
+| **Power Tools（深度改造版）** | 19 | Apache-2.0 | `file-explorer`（+Docs 100x）、`file-editor`（+HTML守护/MD规范）、`git-panel`（+树状/Ref管理）、`tabs-names`（+独立标签/隐藏Editor）、`go-to-file`、`editor-links`、`project-search`、`git-diff`、`spaces-sidebar`、`mark-agents-unread`、`side-names`、`pane-names`、`back-and-forward`、`agent-usage`、`quick-actions`、`hide-names`、`toast-names`、`powertools-settings`、`spotify-mini`（源码保留未挂载） |
+| **DocView（自研）** | 2 | Apache-2.0 | `docview`（常驻渲染守护 + OOXML + 表格/图片/PDF 直出）、`docview-slots`（跨 Mod 路由桥接） |
+| **Hopback** | 2 | MIT | `hopback`（跨 Agent 会话搜索）、`hopback-continue`（目录最新会话一键续接） |
+| **Session Park（自研）** | 1 | Apache-2.0 | `session-park`（0px 标题同步 + `Cmd+Q` 停车 + `Cmd+Alt+Q` 留后台 + `Ctrl+Cmd+R` 原位恢复） |
+
+---
+
+## 核心快捷键速查
+
+| 场景 | 快捷键 | 功能说明 |
 | :--- | :--- | :--- |
-| **Files → Docs 100x 缓存** | 6 分类（MD / Office / 表格 / HTML / PDF / 图片）+ `★ 收藏` + `最近` + 右键收藏；离线程 `doc-index.mjs`（`rg + stat` 预排 v2 JSON 缓存）、`Int32Array` 零排序、SWR 刷新（15s 冷却 / 120s TTL）、300ms 空闲预热与 `globalThis` 内存缓存，根治同步 `cx.notify()` 导致的 `No files` 卡死 | `overlay/mods/file-explorer/{doc-index.mjs,docs.js,main.js,menu.js}` |
-| **DocView v2 常驻守护直出** | `doc/docx/rtf/pptx/xlsx/csv/pdf/hwp/hwpx/hml` 与非常规图片（`sips`/`magick` 内容寻址 PNG 缓存）直出最终高清渲染，彻底消除草稿占位文本闪烁；常驻 `docview-daemon.mjs`（随机 token 鉴权、内存 `ooxml.mjs` + Sheet 1–8 预解析、温热 `soffice` IPC + 锁冲突隔离回退、Poppler 2160px + 页 2 预取、Priority 0 用户抢占、20 分钟空闲退出） | `overlay/mods/docview/*`, `overlay/mods/docview-slots/*` |
-| **HTML 预览与 MD 规范化** | `file-editor` 独立顶层文件标签、本地 `html-daemon.mjs` 实时预览守护与 `markdown-normalize.js` 幂等表格/CJK 规范化 | `overlay/mods/file-editor/{html-daemon.mjs,preview-core.js,preview.js,markdown-normalize.js}` |
-| **顶栏精简 + 独立标签页** | 隐藏右上角冗余 `Editor` 按钮（释放 `+75px` 标签栏宽度）；`Git` 与文件点击均以每 Space 单例独立顶层标签页打开，`O(P)` `indexPanesByTab` 索引 | `overlay/mods/tabs-names/{tab-tools.js,main.js}` |
-| **Git 树状视图 + 全量 Ref 管理** | Changes 支持 `树状 \| 平铺` 切换（默认树状、单子目录路径压缩、一键展开/收起、目录悬停 Stage/Unstage）；顶栏 `+分支` / `+Tag` / `贮藏(N)`、命名 Stash 弹窗与 `Graph \| 分支·标签·贮藏` 行内操作 | `overlay/mods/git-panel/{tree.js,naming.js,main.js}` |
-| **Session Park 优雅退出恢复** | 0px 常驻：2s 自动同步 Agent 标题（保护手动 F2 命名）；`Cmd+Q` 原生 `setsid` 脱离进程组逐键护壳停靠本地 Agent、保留全部 Spaces/Tabs/zsh；`Cmd+Alt+Q` 保留后台给手机端；`Ctrl+Cmd+R` 原位恢复 | `overlay/mods/session-park/{main.js,park.mjs}` |
-| **界面与布局精简** | 从 `herdr-powertools.json` 移除右下角 `spotify-status`（及 `options.spotify_mini`，停止后台 `osascript` 轮询）与侧边栏左上角 `usage-side` 占位区（`Spaces` 顶格展示，`Cmd+Shift+U` 保留完整 `Agent Usage` 弹窗） | `overlay/layouts/herdr-powertools.json` |
+| **退出与恢复** | `Cmd+Q` | 优雅停掉全部本地有壳 Agent，保留 Spaces/Tabs/标题/zsh 并保存恢复指令 |
+| **留守后台** | `Cmd+Alt+Q` | 仅关闭桌面窗口，后台 Agent 继续运行（适合手机端续连） |
+| **原位恢复** | `Ctrl+Cmd+R` | 在当前焦点 `zsh` 窗格一键恢复停靠的 Agent 会话 |
+| **历史会话** | `Cmd+Shift+R` / `Cmd+Shift+.` | 打开 Hopback 跨 Agent 检索 / 秒速续接当前目录最新会话 |
+| **Git 工作台** | `Ctrl+Cmd+G` | 打开 / 切换当前工作区独立顶层 `Git` 标签页 |
+| **文件与搜索** | `Cmd+O` / `Cmd+Shift+F` | Go to File 文件名直达 / 全项目正则搜索替换（`F4` / `Shift+F4` 跳命中） |
+| **编辑器** | `Cmd+S` / `Cmd+Shift+V` / `Cmd+\` | 保存 / 切换 Markdown 预览 / 编辑器左右分栏 |
+| **导航与隐私** | `Cmd+Shift+Left / Right` / `Cmd+Shift+H` | 浏览历史后退前进 / 一键隐私脱敏（Hide Names） |
+| **用量与布局** | `Cmd+Shift+U` / `Cmd+Shift+L` / `Alt+Q` | 打开 Agent Usage 仪表盘 / 切换布局 / 打开 Quick Actions |
 
 ---
 
-## Included Mods (24)
+## 外部依赖与对应解锁能力
 
-- **Power Tools (19, Apache-2.0, customized)**: `agent-usage`, `back-and-forward`, `editor-links`, `file-editor`, `file-explorer`, `git-diff`, `git-panel`, `go-to-file`, `hide-names`, `mark-agents-unread`, `pane-names`, `powertools-settings`, `project-search`, `quick-actions`, `side-names`, `spaces-sidebar`, `spotify-mini`, `tabs-names`, `toast-names`
-- **DocView (2, original)**: `docview`, `docview-slots`
-- **Hopback (2, MIT)**: `hopback`, `hopback-continue`
-- **Session Park (1, original)**: `session-park`
+运行 `install.sh --install-deps` 会自动通过 Homebrew 安装全部推荐依赖；缺少某项可选依赖时仅影响对应单项能力，其余功能正常降级运行：
+
+| 依赖工具 | 是否必需 | 解锁能力 |
+| :--- | :---: | :--- |
+| **`node` (>= 20)** | 必需 | `docview-daemon.mjs`、`doc-index.mjs`、`html-daemon.mjs`、`session-park/park.mjs` 与 62 项测试 |
+| **`ripgrep` (`rg`)** | 推荐 | `Files → Docs` 极速文档索引、`Go to File`、`Project Search` |
+| **`libreoffice` (`soffice`)** | 推荐 | Word / PPT / RTF / ODT / 旧版 Excel / HWP 转 PDF 高保真直出 |
+| **`poppler` (`pdftoppm`)** | 推荐 | PDF / Office 页面 2160px 高清 PNG 渲染与第 2 页预取 |
+| **`sips` (macOS 内置) / `imagemagick`** | 可选 | `heic / heif / avif / ico / icns / tif / tiff` 非常规图片自动转码预览 |
+| **`hopback` (`hb`)** | 可选 | `Cmd+Shift+R` 跨 Agent 会话搜索、`Cmd+Shift+.` 续接与 Session Park 双源捕获兜底 |
 
 ---
 
-## Development, Testing & Maintenance / 后续扩展维护
+## 质量保障、隐私门禁与日常维护
+
+本仓库内置 **7 套 62 项性质测试**与**强制隐私/密钥扫描门禁**（每次 Push / PR 均由 GitHub Actions CI 自动验证）：
 
 ```bash
-# 1. 运行全部 7 套 62 项性质测试
+# 运行全部 7 套 62 项性质测试
 node --test tests/*.property.test.mjs
 
-# 2. 运行强制隐私与密钥扫描门禁（CI 同步执行）
+# 运行隐私与密钥扫描门禁（拦截本机路径、用户名、内网 IP 与各类 Token）
 node scripts/check-privacy.mjs
 
-# 3. 本机 ~/.config/herdr-app 改完后，自动脱敏同步回仓库并跑全量校验
+# 在本机 ~/.config/herdr-app 调试完新功能后，自动脱敏同步回本仓库并跑全量校验
 bash scripts/sync-from-local.sh
 ```
 
-### Property Test Suites (62 Tests)
-- `tests/docview.property.test.mjs` (20) — OOXML/CSV/PPTX/images/daemon auth, preemption & warm render
-- `tests/file-explorer-docs.property.test.mjs` (9) — 6-category classification, `Int32Array` zero-sort, SWR cooldown & `doc-index.mjs`
-- `tests/html-preview.property.test.mjs` (10) — HTML preview daemon auth, concurrency & path safety
-- `tests/html-live-browser.property.test.mjs` (5) — Live HTML browser routing & tab claiming
-- `tests/markdown-normalize.property.test.mjs` (6) — Fenced code preservation & idempotent GFM table normalization
-- `tests/tab-tools.property.test.mjs` (7) — Per-space singleton tool tabs & `O(P)` pane indexing
-- `tests/git-tree.property.test.mjs` (6) — Change tree compaction & one-click expand/collapse (`collectDirKeys`)
+| 测试套件 | 用例数 | 覆盖的不变量与核心逻辑 |
+| :--- | :---: | :--- |
+| `tests/docview.property.test.mjs` | 20 | OOXML / CSV / PPTX 解析、路径安全、并发去重、`soffice` 锁回退、真实 `docview-daemon.mjs` 鉴权与热渲染 |
+| `tests/file-explorer-docs.property.test.mjs` | 9 | 6 分类归类、`Int32Array` 零排序等价性、收藏/最近计数、SWR 冷却与 `doc-index.mjs` 原子缓存 |
+| `tests/html-preview.property.test.mjs` | 10 | `html-daemon.mjs` 鉴权、并发快照渲染、路径隔离与缓存目录安全 |
+| `tests/html-live-browser.property.test.mjs` | 5 | HTML 实时浏览器路由、参数安全与标签页认领 |
+| `tests/markdown-normalize.property.test.mjs` | 6 | 围栏代码块零改写、GFM 表格/CJK 规范化幂等性 |
+| `tests/tab-tools.property.test.mjs` | 7 | 每 Space 单例工具标签、防双击重复、`O(P)` 窗格索引（500 窗格 `< 2ms`） |
+| `tests/git-tree.property.test.mjs` | 6 | Changes 树状构建、单子目录路径压缩与 `collectDirKeys` 一键展开/收起 |
 
 ---
 
-## Credits & License
+## 开源协议与致谢（License & Credits）
 
-Licensed under the **Apache License 2.0** (see [`LICENSE`](./LICENSE)).
-Upstream attributions and embedded MIT licenses are documented in [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
+- 本仓库基于 **Apache License 2.0** 开源，详见 [`LICENSE`](./LICENSE)。
+- 全部上游项目归属、修改声明与内嵌 MIT 组件版权详见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)（致谢 `stefanoginella/herdr-powertools`、`avgvi/herdr-hopback`、`PostHog`、`Material Extensions`、`Douglas Cunha` 与 `Jeff Arese`）。
