@@ -1,14 +1,17 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, TextareaState } from "gpui-base";
 import { appHome, checking, closeOverlay, pickFolder, props, readTextFile, settings, shared, setShared, theme, window, writeTextFile } from "herdr";
+import * as fs from "fs/promises";
 import * as apps from "./apps.js";
 import { button, caption, card, heading, icon, input, row, toggle } from "./ui.js";
 
 const FILE = "external-apps.json";
 const DIR = "quick-actions.scriptDir", TIMEOUT = "quick-actions.timeoutMin";
 const COLLECT_DEVCONTAINERS = "agent-usage.collectDevcontainers";
+const SESSION_PARK_ENABLED = "session-park.enabled";
+const SESSION_PARK_SETTINGS = "data/session-park/settings.json";
 const DEFAULT_DIR = "~/.config/herdr-app/data/quick-actions/scripts";
-const sections = { apps: ["External Apps", "layers"], quick: ["Quick Actions", "terminal"], usage: ["Agent Usage", "usage"] };
+const sections = { apps: ["External Apps", "layers"], quick: ["Quick Actions", "terminal"], usage: ["Agent Usage", "usage"], park: ["Session Park", "terminal"] };
 const osNames = { macos: "macOS", linux: "Linux", windows: "Windows" };
 const message = err => String(err?.message ?? err);
 const effectiveTimeout = () => Number(shared(TIMEOUT)) > 0 ? Number(shared(TIMEOUT)) : 30;
@@ -40,6 +43,15 @@ export default class PowerToolsSettings extends View {
         this.error = "";
         this.reset = false;
       } catch (e) { this.doc = null; this.error = message(e); }
+      if (typeof shared(SESSION_PARK_ENABLED) !== "boolean") {
+        try {
+          const raw = await readTextFile(`${appHome()}/${SESSION_PARK_SETTINGS}`);
+          if (raw !== null) {
+            const parsed = JSON.parse(raw);
+            if (typeof parsed?.enabled === "boolean") setShared(SESSION_PARK_ENABLED, parsed.enabled);
+          }
+        } catch {}
+      }
       this.busy = false;
       cx.notify();
     });
@@ -193,6 +205,27 @@ export default class PowerToolsSettings extends View {
         () => setShared(COLLECT_DEVCONTAINERS, shared(COLLECT_DEVCONTAINERS) === false)))]);
   }
 
+  sessionPark(t) {
+    const on = shared(SESSION_PARK_ENABLED) !== false;
+    const flip = (cx) => {
+      const next = shared(SESSION_PARK_ENABLED) === false;
+      setShared(SESSION_PARK_ENABLED, next);
+      try { localStorage.setItem(SESSION_PARK_ENABLED, String(next)); } catch {}
+      cx.spawn(async () => {
+        try {
+          const abs = `${appHome()}/${SESSION_PARK_SETTINGS}`;
+          await fs.mkdir(`${appHome()}/data/session-park`, { recursive: true });
+          const cur = await readTextFile(abs);
+          await writeTextFile(abs, JSON.stringify({ enabled: next }, null, 2) + "\n", cur);
+        } catch {}
+      });
+      cx.notify();
+    };
+    return card(t, [row(t, "Cmd+Q 退出时自动停靠本地 Agent",
+      "开启后，按 Cmd+Q 会脱离进程组优雅退回全部本地 Agent 到 zsh 并保存恢复指令（释放内存，保留 Spaces/Tabs）；关闭后，Cmd+Q 仅关闭窗口，后台 Agent 继续运行。也可随时用 Cmd+Alt+Q 临时留守后台。",
+      toggle(t, "session-park-enabled", on ? "关闭 Cmd+Q 自动停靠 Agent" : "开启 Cmd+Q 自动停靠 Agent", on, flip))]);
+  }
+
   render() {
     const t = theme();
     // Herdr 0.1.19's Settings: as tall as 620 px or 85% of the window, and a
@@ -215,6 +248,7 @@ export default class PowerToolsSettings extends View {
         .child(button(t, "close-settings", "Close settings", () => closeOverlay(this.overlay), "x")));
     if (this.section === "quick") body.child(this.quick(t));
     else if (this.section === "usage") body.child(this.usage(t));
+    else if (this.section === "park") body.child(this.sessionPark(t));
     else {
       if (this.error) body.child(card(t, [row(t, "External apps could not be saved or loaded", this.error,
         button(t, "reload-apps", "Reload", cx => this.load(cx)))]));

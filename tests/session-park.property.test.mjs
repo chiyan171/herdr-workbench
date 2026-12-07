@@ -8,7 +8,9 @@ import {
   AGENT_NAMES,
   SHELL_NAMES,
   cleanTitle,
+  decideQuitAction,
   isBackAtShell,
+  isParkEnabled,
   isSafeAgentTarget,
   matchFromHopback,
   normalizeAgentKey,
@@ -156,4 +158,26 @@ test("SP6 [CE-14]: acquireLock blocks live holder and immediately reclaims dead-
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// SP7: Session Park Cmd+Q toggle switch (isParkEnabled & decideQuitAction) across all combinations
+test("SP7: isParkEnabled defaults true and decideQuitAction respects toggle across quit, quit-keep, and close", () => {
+  assert.equal(isParkEnabled(undefined, undefined), true);
+  assert.equal(isParkEnabled(undefined, false), false);
+  assert.equal(isParkEnabled(undefined, true), true);
+  assert.equal(isParkEnabled(false, true), false);
+  assert.equal(isParkEnabled(true, false), true);
+
+  // Cmd+Q with toggle ON -> parks and quits; with toggle OFF -> quits without parking
+  assert.deepEqual(decideQuitAction({ mode: "quit", enabled: true }), { park: true, quit: true });
+  assert.deepEqual(decideQuitAction({ mode: "quit", enabled: false }), { park: false, quit: true });
+
+  // Cmd+Alt+Q always quits without parking regardless of toggle
+  assert.deepEqual(decideQuitAction({ mode: "quit-keep", enabled: true }), { park: false, quit: true });
+  assert.deepEqual(decideQuitAction({ mode: "quit-keep", enabled: false }), { park: false, quit: true });
+
+  // Window close respects both enabled and skipClosePark
+  assert.deepEqual(decideQuitAction({ mode: "close", enabled: true, skipClosePark: false }), { park: true, quit: false });
+  assert.deepEqual(decideQuitAction({ mode: "close", enabled: false, skipClosePark: false }), { park: false, quit: false });
+  assert.deepEqual(decideQuitAction({ mode: "close", enabled: true, skipClosePark: true }), { park: false, quit: false });
 });

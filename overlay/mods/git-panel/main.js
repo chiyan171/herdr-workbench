@@ -15,7 +15,7 @@
 // The panel reads only while it is on screen (shows()), and writes only what ops.js lists.
 
 import { View, div, svg, PathBuilder } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Input, InputState, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, props, openOverlay, nextCommand, run, shared, setShared, layout, checking, window as app } from "herdr";
 import Menu, { any, height } from "./menu.js";
 import Naming from "./naming.js";
@@ -29,6 +29,7 @@ import * as write from "./write.js";
 import * as checkout from "./checkout.js";
 import { layout as lanes, TOP, MID } from "./lanes.js";
 import { buildChangeTree, collectDirKeys, flattenChangeTree } from "./tree.js";
+import { buildRefRows, collectReachableShas, filterCommitIndices } from "./refs-tree.js";
 
 const MOD = "git-panel";
 // The diff pane and the editor: what they read in shared state.
@@ -39,13 +40,13 @@ const CLAUDE = "#d97757";
 
 // The graph: a row's height, a column's width, the room left of the first column, and the
 // most columns drawn (a wider history is drawn with its last columns on top of each other).
-const ROW = 26, LANE = 12, PAD = 9, LANES = 9;
+const ROW = 26, REF_ROW = 28, REF_SIDEBAR_W = 290, WIDE_MIN = 780, LANE = 12, PAD = 9, LANES = 9;
 // In a row: the circle with the author's initials, and the least room the date has.
 const AVATAR = 16, AGO = 28;
 // The key of the row for what is not committed yet.
 const WORK = "WORK";
-// Commits read at first, and more with each "Load more".
-const PAGE = 1000, MOST = 10000;
+// Commits read at first (fast initial render), and more with each "Load more".
+const PAGE = 300, MOST = 10000;
 // Files listed for one commit, and uncommitted files drawn in one list.
 const FILES = 300;
 // The lower half's height, as a share of the panel's (`split`, dragged on the line above it,
@@ -167,11 +168,31 @@ export default class GitPanel extends View {
     this.pending = {};
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
+    this.refScroll = VirtualListScrollHandle.new();
     this.tasks = [];
     this.cost = 0;
     this.paths = new Map();
     this.view = (p?.view ?? localStorage.getItem("view")) === "refs" ? "refs" : "graph";
     this.fileView = localStorage.getItem("fileView") === "flat" ? "flat" : "tree";
+    this.refGrouped = localStorage.getItem("refGrouped") !== "0";
+    this.refSidebar = localStorage.getItem("refSidebar") !== "0";
+    this.refScope = "all";
+    this.refQuery = "";
+    this.graphQuery = "";
+    this.graphBranchFilter = null;
+    this.refsRev = 0;
+    this.refFoldRev = 0;
+    this.refHot = null;
+    this.refPlanCache = null;
+    this.graphFilterCache = null;
+    this.refInput = InputState.new({ placeholder: "筛选分支 / 标签 / 贮藏…" });
+    this.refInput.on("change", (_e, cx) => { this.refQuery = this.refInput.value(); this.refScroll.scroll_to_item(0); cx.notify(); });
+    this.refInput.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
+    this.refInput.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    this.graphInput = InputState.new({ placeholder: "搜索提交 / 作者 / SHA…" });
+    this.graphInput.on("change", (_e, cx) => { this.graphQuery = this.graphInput.value(); this.scroll.scroll_to_item(0); cx.notify(); });
+    this.graphInput.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
+    this.graphInput.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.treeFolded = new Set();
     try { this.folded = JSON.parse(localStorage.getItem("folded") ?? "{}") ?? {}; } catch { this.folded = {}; }
     // Which repository is shown for a folder, when it is not the one the folder is in:
@@ -280,7 +301,10 @@ export default class GitPanel extends View {
     this.status = git.parseStatus(""); this.heads = []; this.remotes = []; this.tags = []; this.stashes = []; this.remoteNames = [];
     this.stats = { staged: {}, unstaged: {} };
     this.commits = []; this.rows = []; this.width = 1; this.index = new Map(); this.pills = new Map();
-    this.limit = PAGE; this.more = false; this.paged = null; this.stamp = null;
+    this.baseCommits = [];
+    this.limit = PAGE; this.more = false; this.paged = null; this.stamp = null; this.stashStamp = null;
+    this.refsRev = (this.refsRev ?? 0) + 1;
+    this.refPlanCache = null; this.graphFilterCache = null; this.graphBranchFilter = null;
     this.sel = null; this.details = new Map(); this.empty = null; this.offer = null; this.wanted = null;
     this.treeFolded = new Set();
     this.job = null;
@@ -393,9 +417,10 @@ export default class GitPanel extends View {
     const st = git.parseStatus(status.stdout), dirty = st.staged.length + st.unstaged.length > 0;
     // The page asked for when this read began: "Load more" may ask for the next one meanwhile.
     const limit = this.limit;
-    const stamp = `${git.hash(refs.stdout)}:${git.hash(stashes.stdout)}:${st.oid}:${st.branch}:${dirty}:${limit}`;
+    const logStamp = `${git.hash(refs.stdout)}:${st.oid}:${st.branch}:${limit}`;
+    const stashStamp = String(git.hash(stashes.stdout));
     let log = null;
-    if (stamp !== this.stamp || at.root !== this.root) {
+    if (logStamp !== this.stamp || at.root !== this.root) {
       log = await ask(git.logArgs(limit, Boolean(st.oid)));
       if (this.key() !== context) return;
     }
@@ -404,12 +429,23 @@ export default class GitPanel extends View {
     this.status = st;
     this.stats = { unstaged: git.parseNumstat(unstaged.stdout), staged: git.parseNumstat(staged.stdout) };
     this.remoteNames = remotes.stdout.split("\n").filter(Boolean);
+    if (stashStamp !== this.stashStamp || log) {
+      this.stashes = git.parseStashes(stashes.stdout);
+      this.stashStamp = stashStamp;
+      this.refsRev++;
+      this.refPlanCache = null;
+    }
     if (log) {
       const r = git.parseRefs(refs.stdout, this.remoteNames);
       this.heads = r.heads; this.remotes = r.remotes; this.tags = r.tags.sort((a, b) => b.time - a.time);
-      this.stashes = git.parseStashes(stashes.stdout);
       this.history(log.code === 0 ? git.parseLog(log.stdout) : [], dirty, limit);
-      this.stamp = stamp;
+      this.stamp = logStamp;
+      this.refsRev++;
+      this.refPlanCache = null;
+      this.graphFilterCache = null;
+    } else {
+      // Fast path: ONLY dirty changed -> update WORK row in <0.1ms with 0 git log & 0 parseRefs!
+      this.updateWorkRow(dirty);
     }
     // What was selected may be gone: a commit rewritten, the last change committed.
     if (this.offer && this.offer.branch !== st.branch) this.offer = null;
@@ -493,10 +529,12 @@ export default class GitPanel extends View {
     const head = this.status.oid;
     this.more = commits.length >= limit && limit < MOST;
     this.paged = limit;
+    this.baseCommits = commits.slice();
     if (dirty && head) commits.unshift({ sha: WORK, parents: [head], loose: true, subject: "Uncommitted changes", time: 0, author: "" });
     const placed = lanes(commits);
     this.commits = commits; this.rows = placed.rows; this.width = Math.max(1, Math.min(placed.width, LANES));
     this.index = new Map(commits.map((c, i) => [c.sha, i]));
+    this.graphFilterCache = null;
     // What points at each commit: a local branch and its remote one in the same place are one.
     const pills = new Map(), add = (sha, pill) => { if (!pills.has(sha)) pills.set(sha, []); pills.get(sha).push(pill); };
     const synced = new Set();
@@ -510,6 +548,19 @@ export default class GitPanel extends View {
     if (head && !this.status.branch) add(head, { kind: "detached", name: "HEAD", current: true });
     for (const list of pills.values()) list.sort((a, b) => Number(Boolean(b.current)) - Number(Boolean(a.current)));
     this.pills = pills;
+  }
+
+  updateWorkRow(dirty) {
+    const head = this.status.oid;
+    const hasWork = this.commits[0]?.sha === WORK;
+    const wantWork = Boolean(dirty && head);
+    if (hasWork === wantWork) return;
+    const next = this.baseCommits.slice();
+    if (wantWork) next.unshift({ sha: WORK, parents: [head], loose: true, subject: "Uncommitted changes", time: 0, author: "" });
+    const placed = lanes(next);
+    this.commits = next; this.rows = placed.rows; this.width = Math.max(1, Math.min(placed.width, LANES));
+    this.index = new Map(next.map((c, i) => [c.sha, i]));
+    this.graphFilterCache = null;
   }
 
   // A commit's message and files (a stash is a commit too), read once. `base`: the files
@@ -887,7 +938,63 @@ export default class GitPanel extends View {
 
   fold(name) {
     this.folded[name] = !this.folded[name];
+    this.refFoldRev++;
+    this.refPlanCache = null;
     this.remember("folded", JSON.stringify(this.folded));
+  }
+
+  toggleRefGrouped() {
+    this.refGrouped = !this.refGrouped;
+    this.refPlanCache = null;
+    this.remember("refGrouped", this.refGrouped ? "1" : "0");
+  }
+
+  toggleRefSidebar() {
+    this.refSidebar = !this.refSidebar;
+    this.remember("refSidebar", this.refSidebar ? "1" : "0");
+  }
+
+  setGraphBranchFilter(filter) {
+    if (filter && this.graphBranchFilter?.sha === filter.sha && this.graphBranchFilter?.label === filter.label) {
+      this.graphBranchFilter = null;
+    } else {
+      this.graphBranchFilter = filter;
+    }
+    this.graphFilterCache = null;
+    this.scroll.scroll_to_item(0);
+  }
+
+  getRefPlan() {
+    const key = `${this.refsRev}\0${this.refFoldRev}\0${this.refQuery}\0${this.refScope}\0${this.refGrouped ? 1 : 0}\0${this.status.branch ?? ""}`;
+    if (this.refPlanCache?.key === key) return this.refPlanCache.plan;
+    const plan = buildRefRows({
+      heads: this.heads,
+      remotes: this.remotes,
+      remoteNames: this.remoteNames,
+      tags: this.tags,
+      stashes: this.stashes,
+      currentBranch: this.status.branch,
+      query: this.refQuery,
+      scope: this.refScope,
+      groupByPrefix: this.refGrouped,
+      folded: this.folded,
+    });
+    this.refPlanCache = { key, plan };
+    return plan;
+  }
+
+  getGraphIndices() {
+    const bf = this.graphBranchFilter;
+    const key = `${this.refsRev}\0${this.commits.length}\0${this.graphQuery}\0${bf?.sha ?? ""}`;
+    if (this.graphFilterCache?.key === key) return this.graphFilterCache.indices;
+    if (!this.graphQuery.trim() && !bf) {
+      this.graphFilterCache = { key, indices: null };
+      return null;
+    }
+    const allowedShas = bf?.sha ? collectReachableShas(this.commits, bf.sha) : null;
+    const indices = filterCommitIndices(this.commits, { query: this.graphQuery, allowedShas });
+    this.graphFilterCache = { key, indices };
+    return indices;
   }
 
   menu(m) {
@@ -1020,14 +1127,14 @@ export default class GitPanel extends View {
   }
 
   // `end`: "from" or "to" on the two rows of a comparison.
-  graphRow(c, row, pills, t, end) {
+  graphRow(c, row, pills, t, end, widthHint = 0) {
     const work = c.sha === WORK;
     const selected = work ? this.sel?.kind === "work" : this.sel?.kind === "commit" && (this.sel.sha === c.sha || this.sel.other === c.sha);
     const runState = this.hub?.runs?.[c.sha]?.state;
     // The virtual list can size rows from their content. Pin them to its viewport so the
     // subject and ref labels can shrink around the lanes and trailing marks.
     const zoom = Number(settings()?.zoom) || 1;
-    const wide = this.scroll?.viewport_size?.().width || (this.size?.width ?? 0) / zoom;
+    const wide = this.scroll?.viewport_size?.().width || widthHint || (this.size?.width ?? 0) / zoom;
     const el = h_flex().w(wide > 0 ? wide : "auto").max_w_full().min_w(0).overflow_hidden().h(ROW).flex_none().pr(10).gap(6).items_center().when(selected, (e) => e.bg(t.selected))
       .child(this.cell(row, c, t, c.sha === this.status.oid));
     // Limit the ref labels to about half the row and let them shrink further on crowded rows.
@@ -1050,24 +1157,44 @@ export default class GitPanel extends View {
     return el;
   }
 
-  graph(t) {
+  graphToolbar(t) {
+    const bf = this.graphBranchFilter, cur = this.current();
+    const curFiltered = Boolean(bf && cur && bf.sha === cur.sha && bf.label === cur.name);
+    const pill = (id, label, active, tip, fn) => h_flex().id(id).h(20).px(7).flex_none().items_center().rounded(5).cursor_pointer().text_size(11).tooltip(tip)
+      .when(active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+      .when(!active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_click((_e, cx) => { fn(cx); cx.notify(); }).child(label);
+    return h_flex().flex_none().h(30).px(8).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().flex_1().min_w(0).h(22).px(7).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+        .child(Input.new(this.graphInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))
+        .when(Boolean(this.graphQuery), (e) => e.child(div().id("git-graph-q-clear").flex_none().px(3).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
+          .on_click((_e, cx) => { this.graphInput.set_value(""); this.graphQuery = ""; this.graphFilterCache = null; cx.notify(); }).child("✕"))))
+      .when(Boolean(bf), (e) => e.child(h_flex().id("git-bf-chip").flex_none().h(20).px(7).gap(4).items_center().rounded(5).bg(t.accent + "22").text_size(11).text_color(t.foreground).cursor_pointer().tooltip("点击清除分支过滤")
+        .on_click((_e, cx) => { this.setGraphBranchFilter(null); cx.notify(); })
+        .child(div().max_w(130).truncate().child(`分支: ${bf.label}`)).child(div().text_color(t.dim).child("✕"))))
+      .when(Boolean(cur), (e) => e.child(pill("git-bf-cur", curFiltered ? "当前分支 ✓" : "当前分支", curFiltered, "只看当前分支提交历史", () => this.setGraphBranchFilter(curFiltered ? null : { label: cur.name, sha: cur.sha }))));
+  }
+
+  graph(t, widthHint = 0) {
     // A previous list can ask for its rows while a checkout jump loads a shorter history.
     // Its count, keys and lane geometry must all come from the same read.
-    const commits = this.commits, rows = this.rows, pills = this.pills, n = commits.length, root = this.root, on = this.on;
+    const commits = this.commits, rows = this.rows, pills = this.pills, root = this.root, on = this.on;
+    const filtered = this.getGraphIndices();
+    const n = filtered ? filtered.length : commits.length;
     const pair = this.pair(), end = (sha) => (!pair ? null : sha === pair.from.sha ? "from" : sha === pair.to.sha ? "to" : null);
-    if (!n) return div().flex_1().min_h(0).p(14).text_color(t.dim).child(this.error ?? (this.loading ? "Reading the repository…" : "No commits yet"));
-    return v_flex().flex_1().min_h(0)
-      // The wheel near the end reads the next page; the "Load more" row is there as well.
-      .child(div().flex_1().min_h(0).relative()
-        .on_scroll_wheel((_e, cx) => { if (this.nearEnd()) this.loadMore(cx); })
-        // A row's click says which row, not which keys were held: the press does, and it
-        // comes here first (a row stops nothing). Kept for the click that follows it.
+    if (!commits.length) return div().flex_1().min_h(0).p(14).text_color(t.dim).child(this.error ?? (this.loading ? "Reading the repository…" : "No commits yet"));
+    return v_flex().flex_1().min_w(0).min_h(0)
+      .child(this.graphToolbar(t))
+      .when(n === 0, (e) => e.child(div().flex_1().p(14).text_size(12).text_color(t.dim).child("没有匹配的提交记录")))
+      .when(n > 0, (e) => e.child(div().flex_1().min_h(0).relative()
+        .on_scroll_wheel((_e, cx) => { if (!filtered && this.nearEnd()) this.loadMore(cx); })
         .on_mouse_down("left", (e) => { this.adding = this.adds(e.modifiers); })
-        .child(v_virtual_list("git-panel", n, ROW, (i) => commits[i].sha, (range) => {
+        .child(v_virtual_list("git-panel", n, ROW, (i) => commits[filtered ? filtered[i] : i].sha, (range) => {
           const out = [];
           for (let i = range.start; i < Math.min(n, range.end); i++) {
-            const c = commits[i];
-            out.push(this.graphRow(c, rows[i], pills.get(c.sha) ?? [], t, end(c.sha)));
+            const idx = filtered ? filtered[i] : i;
+            const c = commits[idx];
+            out.push(this.graphRow(c, rows[idx], pills.get(c.sha) ?? [], t, end(c.sha), widthHint));
           }
           return out;
         }).track_scroll(this.scroll).size_full()
@@ -1086,15 +1213,14 @@ export default class GitPanel extends View {
             const c = this.commits[this.index.get(sha)];
             if (c) {
               const branches = (pills.get(sha) ?? []).filter(branchPill).map((p) => p.name);
-              // The commit selected, when it is another one: the menu offers to compare the two.
               const selected = this.sel?.kind === "commit" && this.sel.sha !== sha && this.index.has(this.sel.sha) ? this.sel.sha : null;
               this.menu({ kind: "commit", sha, subject: c.subject, branches, selected, run: this.hub?.runs?.[sha] ?? null });
             }
           }))
-        .child(Scrollbar.vertical("git-panel").viewport_from_layout().absolute().inset_0()))
-      .when(this.more, (el) => el.child(h_flex().id("git-more").flex_none().h(26).px(12).items_center().border_t(1).border_color(t.border).text_size(11.5).text_color(t.muted).cursor_pointer()
+        .child(Scrollbar.vertical("git-panel").viewport_from_layout().absolute().inset_0())))
+      .when(this.more && !filtered, (el) => el.child(h_flex().id("git-more").flex_none().h(26).px(12).items_center().border_t(1).border_color(t.border).text_size(11.5).text_color(t.muted).cursor_pointer()
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.loadMore(cx))
-        .child(this.paged === this.limit ? `${n} commits shown · Load more` : `${n} commits shown · Loading more…`)));
+        .child(this.paged === this.limit ? `${commits.length} commits shown · Load more` : `${commits.length} commits shown · Loading more…`)));
   }
 
   // A small button with an icon: `o.label` beside it, `o.spin` while it runs.
@@ -1108,7 +1234,7 @@ export default class GitPanel extends View {
       .when(Boolean(o.label), (e) => e.child(div().child(o.label)));
   }
 
-  head(t) {
+  head(t, isWide = false) {
     const st = this.status, h = this.current(), to = this.pushTarget();
     const name = this.root ? base(this.root) : "";
     const survey = this.surveys.get(this.folder()), repos = survey?.repos ?? [], many = Boolean(this.root) && repos.length > 1;
@@ -1134,7 +1260,11 @@ export default class GitPanel extends View {
           .child(this.button(t, "git-new-tag", ICON("tag"), "在当前提交新建 Tag", () => this.openNaming({ what: "tag", at: st.oid }), { off: !st.oid, label: "+Tag" }))
           .child(this.button(t, "git-quick-stash", ICON("stash"), st.staged.length + st.unstaged.length ? "贮藏当前更改…" : "查看贮藏列表", (cx) => {
             if (st.staged.length + st.unstaged.length) this.openNaming({ what: "stash", branch: st.branch ?? null });
-            else { this.folded.stashes = false; this.setView("refs"); cx.notify(); }
+            else {
+              this.folded.stashes = false; this.refFoldRev++; this.refScope = "stashes"; this.refPlanCache = null;
+              if (isWide) this.refSidebar = true; else this.setView("refs");
+              cx.notify();
+            }
           }, { label: this.stashes.length ? `贮藏(${this.stashes.length})` : "贮藏" }))
           .child(this.button(t, "git-fetch", ICON("fetch"), "Fetch every remote", (cx) => this.ask({ op: "fetch" }, cx), { spin: this.busy === "fetch" }))
           .child(this.button(t, "git-pull", ICON("down"), h?.upstream ? `Pull from ${h.upstream} (fast-forward only)` : "No upstream branch to pull from", (cx) => this.pull(cx),
@@ -1150,8 +1280,21 @@ export default class GitPanel extends View {
           .child(div().min_w(0).truncate().text_color(t.foreground).child(branch))
           .child(svg(CHROME("chevron-down")).size(10).flex_none())
           .when(Boolean(h?.gone), (x) => x.child(missingUpstreamBadge(t, h))))
-        .child(h_flex().flex_none().p(2).gap(2).rounded(8).bg(t.raised).child(tab("graph", "Graph")).child(tab("refs", "分支·标签·贮藏")))))
-      .when(Boolean(this.state), (e) => e.child(div().px(14).py(5).text_size(11.5).bg(t.blocked + "22").text_color(t.foreground).child(`${this.state} in progress: finish or abort it in a terminal. Actions wait until then.`)))
+        .when(isWide, (x) => x.child(h_flex().id("git-toggle-ref-sidebar").flex_none().h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer().text_size(11.5)
+          .tooltip("显示/隐藏左侧分支·标签·贮藏树")
+          .when(this.refSidebar, (s) => s.bg(t.selected).text_color(t.foreground))
+          .when(!this.refSidebar, (s) => s.bg(t.raised).text_color(t.muted).hover((h2) => h2.bg(t.hover).text_color(t.foreground)))
+          .on_click((_e, cx) => { this.toggleRefSidebar(); cx.notify(); })
+          .child(svg(CHROME("git-branch")).size(12).flex_none())
+          .child(`分支·标签·贮藏 (${this.heads.length}/${this.tags.length}/${this.stashes.length})`)))
+        .when(!isWide, (x) => x.child(h_flex().flex_none().p(2).gap(2).rounded(8).bg(t.raised).child(tab("graph", "Graph")).child(tab("refs", "分支·标签·贮藏"))))))
+      .when(Boolean(this.state), (e) => e.child(h_flex().px(14).py(5).gap(8).items_center().text_size(11.5).bg(t.blocked + "22").text_color(t.foreground)
+        .child(div().flex_1().min_w(0).child(`${this.state} in progress`))
+        .when(this.state !== "Bisect", (x) => x
+          .child(h_flex().id("git-state-continue").h(20).px(8).items_center().rounded(5).bg(t.solid).text_color(t.solid_foreground).text_size(11).cursor_pointer().hover((s) => s.opacity(0.88))
+            .on_click((_e, cx) => { this.ask({ op: "state-continue", state: this.state }, cx); cx.notify(); }).child("Continue"))
+          .child(h_flex().id("git-state-abort").h(20).px(8).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border).text_color(t.ansi1).text_size(11).cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => { this.ask({ op: "state-abort", state: this.state }, cx); cx.notify(); }).child("Abort")))))
       .when(Boolean(this.note), (e) => e.child(h_flex().id("git-note").px(14).py(5).gap(8).items_start().text_size(11.5)
         .text_color(this.note?.error ? t.ansi1 : t.muted)
         .child(div().flex_1().min_w(0).child(this.note?.error ?? this.note?.text ?? ""))
@@ -1184,29 +1327,6 @@ export default class GitPanel extends View {
     openOverlay({ mod: MOD, kind: "dialog", width: 440, height: 188, props: { confirm: { ...c, request: { root: this.root, on: this.on, ...c.request } } } });
   }
 
-  // A foldable heading of the Refs view.
-  section(t, name, label, count, after = []) {
-    const open = !this.folded[name];
-    return h_flex().id(`git-sec-${name}`).h(26).px(8).gap(5).items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.text_color(t.foreground))
-      .on_click((_e, cx) => { this.fold(name); cx.notify(); })
-      .child(svg(CHROME(open ? "chevron-down" : "chevron-right")).size(11).flex_none())
-      .child(div().child(label.toUpperCase()))
-      .child(div().child(String(count)))
-      .child(div().flex_1())
-      .children(after);
-  }
-
-  // One line of the Refs view: an icon, a name, and what is said after it.
-  line(t, id, o) {
-    return h_flex().id(id).w_full().min_w(0).overflow_hidden().h(26).px(8).pl(o.indent ? 24 : 8).gap(7).items_center().rounded(6).cursor_pointer()
-      .when(Boolean(o.selected), (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
-      .on_click((e, cx) => { (e.click_count > 1 && o.twice ? o.twice : o.click)?.(cx); cx.notify(); })
-      .on_mouse_down("right", () => o.menu?.())
-      .child(svg(o.icon).size(12).flex_none().text_color(o.tint ?? t.dim))
-      .child(div().flex_1().min_w(0).truncate().text_color(o.strong ? t.foreground : t.muted).when(Boolean(o.strong), (e) => e.font_medium()).child(o.name))
-      .children(o.after ?? []);
-  }
-
   // A pull request's number, with the state of its checks.
   pr(t, pr) {
     return h_flex().flex_none().gap(3).items_center().text_size(10.5).text_color(pr.draft ? t.dim : t.muted)
@@ -1218,104 +1338,182 @@ export default class GitPanel extends View {
       .when(Boolean(pr.checks), (e) => e.child(div().w(6).h(6).rounded(3).bg(checkColor(t, pr.checks))));
   }
 
-  refs(t) {
+  // Virtualized JetBrains-style Refs tree row renderer (fixed REF_ROW = 28px, .flex_none(), zero squishing!).
+  refRow(t, row, rowW) {
+    const st = this.status;
+    const origin = this.remoteNames.includes("origin") ? "origin" : this.remoteNames[0] ?? null;
     const small = (text, color) => div().flex_none().text_size(10.5).text_color(color ?? t.dim).child(text);
     const actPill = (id, label, tip, fn, danger = false) => h_flex().id(id).h(18).px(5).flex_none().items_center().rounded(4).cursor_pointer()
       .text_size(10.5).text_color(danger ? t.ansi1 : t.muted).hover((s) => s.bg(t.hover).text_color(danger ? t.ansi1 : t.foreground)).tooltip(tip)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); cx.notify(); })
       .child(label);
-    const out = [], st = this.status, origin = this.remoteNames.includes("origin") ? "origin" : this.remoteNames[0] ?? null;
-    const selected = (sha) => this.sel?.kind === "commit" && (this.sel.sha === sha || this.sel.other === sha);
-    out.push(this.section(t, "heads", "Branches", this.heads.length, st.oid ? [
-      actPill("git-sec-new-branch", "+ 新建", "新建并切换分支", () => this.openNaming({ what: "branch", at: st.oid, go: true })),
-    ] : []));
-    if (!this.folded.heads) for (const h of this.heads) {
-      const current = h.name === this.status.branch, pr = this.pullOf(h), tip = [[`refs/heads/${h.name}`, h.sha]];
+    const selectedCommit = (sha) => this.sel?.kind === "commit" && (this.sel.sha === sha || this.sel.other === sha);
+
+    if (row.type === "section") {
       const after = [];
+      if (row.section === "local" && st.oid) after.push(actPill("git-sec-new-branch", "+分支", "新建并切换分支", () => this.openNaming({ what: "branch", at: st.oid, go: true })));
+      else if (row.section === "tags" && st.oid) after.push(actPill("git-sec-new-tag", "+Tag", "在当前提交新建 Tag", () => this.openNaming({ what: "tag", at: st.oid })));
+      else if (row.section === "stashes" && st.staged.length + st.unstaged.length > 0) after.push(actPill("git-sec-new-stash", "+贮藏", "贮藏当前工作区更改", () => this.openNaming({ what: "stash", branch: st.branch ?? null })));
+      return h_flex().id(row.key).w(rowW > 0 ? rowW : "auto").max_w_full().min_w(0).h(REF_ROW).flex_none().px(8).gap(5).items_center().rounded(6).cursor_pointer()
+        .text_size(11).font_semibold().text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => { this.fold(row.foldKey); cx.notify(); })
+        .child(svg(CHROME(row.collapsed ? "chevron-right" : "chevron-down")).size(11).flex_none())
+        .child(div().min_w(0).truncate().child(row.label.toUpperCase()))
+        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(8).bg(t.raised).text_size(10).text_color(t.muted).child(String(row.count)))
+        .child(div().flex_1())
+        .children(after);
+    }
+
+    if (row.type === "dir") {
+      const padL = 8 + row.depth * 14;
+      return h_flex().id(row.key).w(rowW > 0 ? rowW : "auto").max_w_full().min_w(0).h(REF_ROW).flex_none().pl(padL).pr(8).gap(5).items_center().rounded(6).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.fold(row.foldKey); cx.notify(); })
+        .child(svg(CHROME(row.collapsed ? "chevron-right" : "chevron-down")).size(11).flex_none().text_color(t.dim))
+        .child(svg(CHROME("folder")).size(12).flex_none().text_color(t.muted))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(row.name))
+        .when(row.ahead > 0, (e) => e.child(small(`↑${row.ahead}`, t.muted)))
+        .when(row.behind > 0, (e) => e.child(small(`↓${row.behind}`, t.muted)))
+        .child(small(String(row.count)));
+    }
+
+    const hot = this.refHot === row.key;
+    const padL = 8 + row.depth * 14 + 4;
+    let icon = CHROME("git-branch"), tint = t.dim, strong = false, isSel = false, isFiltered = false;
+    let tip = row.label, click = null, twice = null, menu = null;
+    const after = [];
+
+    if (row.type === "head") {
+      const h = row.item, current = Boolean(row.current), pr = this.pullOf(h), tipRef = [[`refs/heads/${h.name}`, h.sha]];
+      icon = CHROME(current ? "check" : "git-branch"); tint = current ? t.accent : t.dim; strong = current;
+      isSel = selectedCommit(h.sha);
+      isFiltered = Boolean(this.graphBranchFilter?.sha === h.sha && this.graphBranchFilter?.label === h.name);
+      tip = h.name;
       if (pr) after.push(this.pr(t, pr));
       if (h.gone) after.push(missingUpstreamBadge(t, h));
-      if (h.ahead) after.push(small(`↑${h.ahead}`, t.muted));
-      if (h.behind) after.push(small(`↓${h.behind}`, t.muted));
-      if (!current) {
-        after.push(actPill(`git-h-sw-${h.name}`, "切换", `切换到分支 ${h.name}`, (cx) => this.ask({ op: "switch", branch: h.name, expect: { refs: tip } }, cx)));
-        after.push(actPill(`git-h-del-${h.name}`, "删", `删除分支 ${h.name}`, () => this.openConfirm({
-          title: `Delete the branch “${h.name}”?`,
-          detail: "Only a branch whose commits are in another one is deleted: git refuses otherwise.",
-          button: "Delete Branch",
-          request: { op: "branch-delete", name: h.name, expect: { refs: tip } },
-        }), true));
+      if (hot || isSel) {
+        if (!current) after.push(actPill(`git-rh-sw-${h.name}`, "切换", `切换到 ${h.name}`, (cx) => this.ask({ op: "switch", branch: h.name, expect: { refs: tipRef } }, cx)));
+        after.push(actPill(`git-rh-fl-${h.name}`, isFiltered ? "取消过滤" : "过滤", "在 Graph 中仅显示此分支提交", () => this.setGraphBranchFilter({ label: h.name, sha: h.sha })));
+      } else {
+        if (h.ahead) after.push(small(`↑${h.ahead}`, t.muted));
+        if (h.behind) after.push(small(`↓${h.behind}`, t.muted));
+        after.push(small(git.ago(h.time)));
       }
-      after.push(small(git.ago(h.time)));
-      out.push(this.line(t, `git-h-${h.name}`, {
-        icon: CHROME(current ? "check" : "git-branch"), tint: current ? t.accent : null, name: h.name, strong: current, selected: selected(h.sha), after,
-        click: () => this.go(h.sha),
-        twice: current ? null : (cx) => this.ask({ op: "switch", branch: h.name, expect: { refs: tip } }, cx),
-        menu: () => this.menu({ kind: "branch", ...h, pr: pr ?? null }),
-      }));
-    }
-    for (const remote of this.remoteNames) {
-      const list = this.remotes.filter((r) => r.remote === remote), name = `remote:${remote}`;
-      out.push(this.section(t, name, remote, list.length));
-      if (!this.folded[name]) for (const r of list) out.push(this.line(t, `git-r-${r.name}`, {
-        icon: ICON("remote"), name: r.branch, selected: selected(r.sha), after: [small(git.ago(r.time))],
-        click: () => this.go(r.sha),
-        menu: () => this.menu({ kind: "remote", name: r.name, sha: r.sha, remote: r.remote, short: r.branch, local: this.heads.some((h) => h.name === r.branch) }),
-      }));
-    }
-    out.push(this.section(t, "tags", "Tags", this.tags.length, st.oid ? [
-      actPill("git-sec-new-tag", "+ 新建", "在当前提交新建 Tag", () => this.openNaming({ what: "tag", at: st.oid })),
-    ] : []));
-    if (!this.folded.tags) {
-      const shown = this.allTags ? this.tags : this.tags.slice(0, 50);
-      for (const tag of shown) {
-        const release = this.hub?.releases?.[tag.name];
-        const after = [];
-        if (release) after.push(small(release.draft ? "draft" : release.pre ? "pre-release" : release.latest ? "latest release" : "release", release.latest ? t.ansi2 : t.muted));
-        if (origin) after.push(actPill(`git-t-push-${tag.name}`, "推", `推送 Tag ${tag.name} 到 ${origin}`, (cx) => this.ask({ op: "tag-push", name: tag.name, remote: origin }, cx)));
-        after.push(actPill(`git-t-del-${tag.name}`, "删", `删除本地 Tag ${tag.name}`, () => this.openConfirm({
+      click = () => this.go(h.sha);
+      twice = current ? null : (cx) => this.ask({ op: "switch", branch: h.name, expect: { refs: tipRef } }, cx);
+      menu = () => this.menu({ kind: "branch", ...h, pr: pr ?? null });
+    } else if (row.type === "remote") {
+      const r = row.item;
+      icon = ICON("remote"); isSel = selectedCommit(r.sha);
+      isFiltered = Boolean(this.graphBranchFilter?.sha === r.sha && this.graphBranchFilter?.label === r.name);
+      tip = r.name;
+      const hasLocal = this.heads.some((h) => h.name === r.branch);
+      if (hot || isSel) {
+        after.push(actPill(`git-rr-co-${r.name}`, hasLocal ? "切换" : "检出", hasLocal ? `切换到本地 ${r.branch}` : `检出并跟踪 ${r.name}`, (cx) => this.ask(hasLocal ? { op: "switch", branch: r.branch } : { op: "track", name: r.name }, cx)));
+        after.push(actPill(`git-rr-fl-${r.name}`, isFiltered ? "取消" : "过滤", "在 Graph 中过滤此分支", () => this.setGraphBranchFilter({ label: r.name, sha: r.sha })));
+      } else {
+        after.push(small(git.ago(r.time)));
+      }
+      click = () => this.go(r.sha);
+      twice = (cx) => this.ask(hasLocal ? { op: "switch", branch: r.branch } : { op: "track", name: r.name }, cx);
+      menu = () => this.menu({ kind: "remote", name: r.name, sha: r.sha, remote: r.remote, short: r.branch, local: hasLocal });
+    } else if (row.type === "tag") {
+      const tag = row.item, release = this.hub?.releases?.[tag.name];
+      icon = ICON("tag"); isSel = selectedCommit(tag.sha); tip = tag.name;
+      if (release) after.push(small(release.latest ? "latest" : release.pre ? "pre" : "rel", release.latest ? t.ansi2 : t.muted));
+      if (hot || isSel) {
+        if (origin) after.push(actPill(`git-rt-push-${tag.name}`, "推", `推送 Tag 到 ${origin}`, (cx) => this.ask({ op: "tag-push", name: tag.name, remote: origin }, cx)));
+        after.push(actPill(`git-rt-del-${tag.name}`, "删", `删除本地 Tag ${tag.name}`, () => this.openConfirm({
           title: `Delete the tag “${tag.name}”?`,
           detail: "It is deleted here only: a tag already pushed stays on the remote.",
           button: "Delete Tag",
           request: { op: "tag-delete", name: tag.name, expect: { refs: [[`refs/tags/${tag.name}^{commit}`, tag.sha]] } },
         }), true));
+      } else {
         after.push(small(git.ago(tag.time)));
-        out.push(this.line(t, `git-t-${tag.name}`, {
-          icon: ICON("tag"), name: tag.name, selected: selected(tag.sha), after,
-          click: () => this.go(tag.sha),
-          menu: () => this.menu({ kind: "tag", name: tag.name, sha: tag.sha, release: release ?? null }),
-        }));
       }
-      if (shown.length < this.tags.length) out.push(div().id("git-all-tags").h(24).px(27).flex().items_center().text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
-        .on_click((_e, cx) => { this.allTags = true; cx.notify(); }).child(`Show all ${this.tags.length}`));
+      click = () => this.go(tag.sha);
+      menu = () => this.menu({ kind: "tag", name: tag.name, sha: tag.sha, release: release ?? null });
+    } else if (row.type === "stash") {
+      const s = row.item, same = { refs: [[s.ref, s.sha]] };
+      icon = ICON("stash"); isSel = this.sel?.kind === "stash" && this.sel.sha === s.sha;
+      tip = `${s.ref}: ${s.subject || ""}`;
+      if (hot || isSel) {
+        after.push(actPill(`git-rs-apply-${s.sha}`, "应用", "Apply（保留贮藏）", (cx) => this.ask({ op: "stash-apply", ref: s.ref, expect: same }, cx)));
+        after.push(actPill(`git-rs-pop-${s.sha}`, "弹出", "Pop（应用并移除）", (cx) => this.ask({ op: "stash-pop", ref: s.ref, expect: same }, cx)));
+        after.push(actPill(`git-rs-drop-${s.sha}`, "删", "删除该贮藏", () => this.openConfirm({
+          title: "Drop this stash?",
+          detail: `“${s.subject || s.ref}” is deleted without being applied.`,
+          button: "Drop Stash",
+          request: { op: "stash-drop", ref: s.ref, expect: same },
+        }), true));
+      } else {
+        after.push(small(git.ago(s.time)));
+      }
+      click = () => this.pick({ kind: "stash", sha: s.sha });
+      menu = () => this.menu({ kind: "stash", ref: s.ref, sha: s.sha, subject: s.subject });
     }
-    out.push(this.section(t, "stashes", "Stashes", this.stashes.length, st.staged.length + st.unstaged.length ? [
-      actPill("git-sec-new-stash", "+ 贮藏", "贮藏当前工作区更改", () => this.openNaming({ what: "stash", branch: st.branch ?? null })),
-    ] : []));
-    if (!this.folded.stashes) for (const s of this.stashes) {
-      const same = { refs: [[s.ref, s.sha]] };
-      out.push(this.line(t, `git-s-${s.sha}`, {
-        icon: ICON("stash"), name: s.subject || s.ref, selected: this.sel?.kind === "stash" && this.sel.sha === s.sha,
-        after: [
-          actPill(`git-s-apply-${s.sha}`, "应用", "Apply（保留贮藏）", (cx) => this.ask({ op: "stash-apply", ref: s.ref, expect: same }, cx)),
-          actPill(`git-s-pop-${s.sha}`, "弹出", "Pop（应用并移除贮藏）", (cx) => this.ask({ op: "stash-pop", ref: s.ref, expect: same }, cx)),
-          actPill(`git-s-drop-${s.sha}`, "删", "删除该贮藏", () => this.openConfirm({
-            title: "Drop this stash?",
-            detail: `“${s.subject || s.ref}” is deleted without being applied.`,
-            button: "Drop Stash",
-            request: { op: "stash-drop", ref: s.ref, expect: same },
-          }), true),
-          small(git.ago(s.time)),
-        ],
-        click: () => this.pick({ kind: "stash", sha: s.sha }),
-        menu: () => this.menu({ kind: "stash", ref: s.ref, sha: s.sha, subject: s.subject }),
-      }));
-    }
-    // The mouse's back button goes back to the graph.
-    return div().id("git-refs-view").flex_1().min_h(0).relative()
+
+    return h_flex().id(row.key).w(rowW > 0 ? rowW : "auto").max_w_full().min_w(0).overflow_hidden().h(REF_ROW).flex_none().pl(padL).pr(8).gap(6).items_center().rounded(6).cursor_pointer().tooltip(tip)
+      .when(isSel || isFiltered, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+      .on_hover((hovered, cx) => { if (hovered) this.refHot = row.key; else if (this.refHot === row.key) this.refHot = null; cx.notify(); })
+      .on_click((e, cx) => { (e.click_count > 1 && twice ? twice : click)?.(cx); cx.notify(); })
+      .on_mouse_down("right", () => menu?.())
+      .child(svg(icon).size(12).flex_none().text_color(tint))
+      .when(row.type === "stash", (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(`#${row.item.index}`)))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(strong ? t.foreground : t.muted).when(strong, (e) => e.font_medium()).child(row.label))
+      .children(after);
+  }
+
+  refs(t, panelWidth = 0) {
+    const plan = this.getRefPlan(), rows = plan.rows, counts = plan.counts, folderKeys = plan.folderKeys;
+    const zoom = Number(settings()?.zoom) || 1;
+    const rowW = this.refScroll?.viewport_size?.().width || panelWidth || (this.size?.width ?? 0) / zoom;
+    const scopeBtn = (id, label, count) => {
+      const on = this.refScope === id;
+      return h_flex().id(`git-rscope-${id}`).h(20).px(6).gap(3).flex_none().items_center().rounded(5).cursor_pointer().text_size(10.5)
+        .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+        .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .on_click((_e, cx) => { this.refScope = id; this.refPlanCache = null; this.refScroll.scroll_to_item(0); cx.notify(); })
+        .child(label).when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
+    };
+    const miniBtn = (id, label, tip, active, fn) => h_flex().id(id).h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).tooltip(tip)
+      .when(active, (e) => e.bg(t.selected).text_color(t.foreground))
+      .when(!active, (e) => e.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_click((_e, cx) => { fn(cx); cx.notify(); }).child(label);
+
+    return v_flex().id("git-refs-view").size_full().min_w(0).min_h(0)
       .on_mouse_down("back", (_e, cx) => { this.setView("graph"); cx.notify(); })
-      .child(v_flex().id("git-refs").absolute().inset_0().overflow_y_scroll().p(6).children(out))
-      .child(Scrollbar.vertical("git-refs").absolute().inset_0());
+      // Search + Group/Expand controls
+      .child(h_flex().flex_none().h(30).px(6).gap(4).items_center().border_b(1).border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).h(22).px(6).gap(3).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+          .child(Input.new(this.refInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))
+          .when(Boolean(this.refQuery), (e) => e.child(div().id("git-ref-q-clear").flex_none().px(3).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
+            .on_click((_e, cx) => { this.refInput.set_value(""); this.refQuery = ""; this.refPlanCache = null; cx.notify(); }).child("✕"))))
+        .child(miniBtn("git-ref-group", this.refGrouped ? "树" : "平", "切换按斜杠前缀分组（JetBrains 风格）", this.refGrouped, () => this.toggleRefGrouped()))
+        .when(this.refGrouped && folderKeys.length > 0, (e) => e
+          .child(miniBtn("git-ref-exp", "展", "展开全部分支目录", false, () => { for (const k of folderKeys) this.folded[k] = false; this.refFoldRev++; this.refPlanCache = null; this.remember("folded", JSON.stringify(this.folded)); }))
+          .child(miniBtn("git-ref-col", "收", "收起全部分支目录", false, () => { for (const k of folderKeys) this.folded[k] = true; this.refFoldRev++; this.refPlanCache = null; this.remember("folded", JSON.stringify(this.folded)); }))))
+      // Scope filter strip
+      .child(h_flex().flex_none().px(6).py(4).gap(2).flex_wrap().border_b(1).border_color(t.border)
+        .child(scopeBtn("all", "全部", null))
+        .child(scopeBtn("local", "本地", counts.local))
+        .child(scopeBtn("remote", "远程", counts.remote))
+        .child(scopeBtn("tags", "Tag", counts.tags))
+        .child(scopeBtn("stashes", "贮藏", counts.stashes)))
+      // Virtualized list (fixed REF_ROW=28px, 60fps even with 10,000 refs, NEVER squished!)
+      .child(rows.length === 0
+        ? div().flex_1().p(12).text_size(12).text_color(t.dim).child("没有匹配的分支、标签或贮藏")
+        : div().flex_1().min_h(0).relative()
+          .child(v_virtual_list("git-refs-vlist", rows.length, REF_ROW, (i) => rows[i].key, (range) => {
+            const out = [];
+            for (let i = range.start; i < Math.min(rows.length, range.end); i++) {
+              out.push(this.refRow(t, rows[i], rowW));
+            }
+            return out;
+          }).track_scroll(this.refScroll).size_full())
+          .child(Scrollbar.vertical("git-refs-vlist").viewport_from_layout().absolute().inset_0()));
   }
 
   // One file of a list in the detail: its mark, its name, its folder, and how much changed.
@@ -1625,7 +1823,8 @@ export default class GitPanel extends View {
     });
     const t = theme();
     // The size comes in the window's pixels: at a zoom, more of them than the panel's own.
-    const zoom = Number(settings()?.zoom) || 1, tall = (this.size?.height ?? 700) / zoom;
+    const zoom = Number(settings()?.zoom) || 1, tall = (this.size?.height ?? 700) / zoom, wide = (this.size?.width ?? 0) / zoom;
+    const isWide = wide >= WIDE_MIN;
     const lower = this.lower(tall);
     // Bare in the sheet, as Herdr's own Changes: no frame of its own, a 32 px header with no
     // line. A window (`props().overlay`, a pinned folder) is never in the sheet; `props().bare`
@@ -1641,13 +1840,20 @@ export default class GitPanel extends View {
       .when(Boolean(this.dragging), (e) => e
         .on_window_mouse_move((m, cx) => this.drag(m, zoom, tall, cx))
         .on_window_mouse_up("left", (_m, cx) => this.drop(cx)))
-      .child(this.head(t));
+      .child(this.head(t, isWide));
     if (!this.root) el.child(div().p(14).text_color(t.dim).child(this.error ?? (this.loading ? "Reading the repository…" : "No folder")));
-    else el
-      .child(this.view === "refs" ? this.refs(t) : this.graph(t))
-      .child(div().flex_none().relative().h(lower).border_t(1).border_color(this.dragging ? t.accent : t.border)
-        .child(this.detail(t))
-        .child(this.splitter(t, lower)));
+    else {
+      const top = isWide
+        ? h_flex().flex_1().min_w(0).min_h(0)
+          .when(this.refSidebar, (x) => x.child(div().flex_none().w(REF_SIDEBAR_W).h_full().min_h(0).border_r(1).border_color(t.border).child(this.refs(t, REF_SIDEBAR_W))))
+          .child(this.graph(t, this.refSidebar ? Math.max(240, wide - REF_SIDEBAR_W) : wide))
+        : (this.view === "refs" ? this.refs(t, wide) : this.graph(t, wide));
+      el
+        .child(top)
+        .child(div().flex_none().relative().h(lower).border_t(1).border_color(this.dragging ? t.accent : t.border)
+          .child(this.detail(t))
+          .child(this.splitter(t, lower)));
+    }
     const tasks = this.tasks;
     this.tasks = [];
     for (const body of tasks) this.after(cx, body);

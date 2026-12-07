@@ -4,6 +4,7 @@
   "palette": [
     { "title": "Session Park: Quit & Stop All Agents", "command": "session-park.quit", "words": "quit exit stop agents park" },
     { "title": "Session Park: Quit Window Only (Keep Agents)", "command": "session-park.quit-keep", "words": "quit keep background phone" },
-    { "title": "Session Park: Resume Tab Session", "command": "session-park.resume", "words": "resume restore session agent" }
+    { "title": "Session Park: Resume Tab Session", "command": "session-park.resume", "words": "resume restore session agent" },
+    { "title": "Session Park: Toggle Auto-Park on Cmd+Q", "command": "session-park.toggle", "words": "toggle switch enable disable cmd+q quit park" }
   ]
 }

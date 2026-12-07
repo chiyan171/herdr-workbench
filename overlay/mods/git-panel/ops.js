@@ -93,8 +93,9 @@ export async function around(root, on) {
   return out;
 }
 
-// The ops that only look, or change nothing but what a remote already has.
-const HARMLESS = new Set(["fetch"]);
+// The ops that only look, or resolve an in-progress merge/rebase/cherry-pick/revert state.
+const HARMLESS = new Set(["fetch", "state-abort", "state-continue"]);
+const STATE_CMD = { Merge: "merge", Rebase: "rebase", "Cherry-pick": "cherry-pick", Revert: "revert" };
 
 // Why a request can't run now: a message, or null.
 async function refused(r, git) {
@@ -164,9 +165,29 @@ export async function perform(r) {
       case "branch-delete": {
         const result = await write(["branch", "-d", "--", r.name]);
         if (result.code !== 0 && result.stderr.includes("not fully merged")) {
-          return { error: `“${r.name}” has commits that are in no other branch. To delete it anyway: git branch -D ${r.name}` };
+          return { error: `“${r.name}” has commits that are in no other branch. Right-click → Force Delete (-D) to delete anyway.` };
         }
         return done(result, "The branch could not be deleted");
+      }
+      case "branch-force-delete": return done(await write(["branch", "-D", "--", r.name]), "The branch could not be deleted");
+      case "branch-rename": return done(await write(["branch", "-m", "--", r.oldName, r.name]), "The branch could not be renamed");
+      case "remote-delete": return done(await net(["push", r.remote, "--delete", r.branch]), "The remote branch could not be deleted");
+      case "merge": return done(await write(["merge", "--no-edit", r.ref]), "The merge failed");
+      case "rebase": return done(await write(["rebase", r.ref]), "The rebase failed");
+      case "cherry-pick": return done(await write(["cherry-pick", r.sha]), "Cherry-pick failed");
+      case "revert": return done(await write(["revert", "--no-edit", r.sha]), "Revert failed");
+      case "reset-soft": return done(await write(["reset", "--soft", r.sha]), "Soft reset failed");
+      case "reset-mixed": return done(await write(["reset", "--mixed", r.sha]), "Mixed reset failed");
+      case "stash-branch": return done(await write(["stash", "branch", r.name, r.ref]), "Could not create branch from stash");
+      case "state-abort": {
+        const cmd = STATE_CMD[r.state];
+        if (!cmd) return { error: `Cannot abort ${r.state || "operation"} from here` };
+        return done(await write([cmd, "--abort"]), `Could not abort ${r.state}`);
+      }
+      case "state-continue": {
+        const cmd = STATE_CMD[r.state];
+        if (!cmd) return { error: `Cannot continue ${r.state || "operation"} from here` };
+        return done(await exec("git", ["-c", "core.editor=true", cmd, "--continue"], { ...at, timeout: LONG }), `Could not continue ${r.state}`);
       }
       case "tag": return done(await write(["tag", "--", r.name, r.at]), "The tag could not be made");
       case "tag-delete": return done(await write(["tag", "-d", "--", r.name]), "The tag could not be deleted");

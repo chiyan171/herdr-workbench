@@ -9,15 +9,19 @@
 import { View, div } from "gpui-kit";
 import {
   spaces, panes, terminals, machines, focused, run, exec, hc, appHome,
-  checking, nextCommand, notify, readTextFile, writeTextFile,
+  checking, nextCommand, notify, readTextFile, shared, setShared, writeTextFile,
 } from "herdr";
 import * as fs from "fs/promises";
-import { AGENT_NAMES, cleanTitle, isAgentPane, isAgentTerminal, isShellWrapped } from "./core.js";
+import {
+  AGENT_NAMES, SESSION_PARK_ENABLED_KEY, cleanTitle, decideQuitAction,
+  isAgentPane, isAgentTerminal, isParkEnabled, isShellWrapped,
+} from "./core.js";
 
 const DATA_DIR = "data/session-park";
 const AUTO_FILE = `${DATA_DIR}/auto-names.json`;
 const SNAPSHOT_FILE = `${DATA_DIR}/snapshot.json`;
 const PARKED_FILE = `${DATA_DIR}/parked.json`;
+const SETTINGS_FILE = `${DATA_DIR}/settings.json`;
 const MOD_SCRIPT = "mods/session-park/park.mjs";
 const NODE_CANDIDATES = [
   "/opt/homebrew/bin/node",
@@ -31,6 +35,8 @@ export default class SessionPark extends View {
     this.lastSnapJson = "";
     this.lastAutoRaw = null;
     this.lastSnapRaw = null;
+    this.lastSettingsRaw = null;
+    this.parkEnabled = true;
     this.skipClosePark = false;
     this.quitting = false;
     this.loaded = false;
@@ -39,13 +45,14 @@ export default class SessionPark extends View {
     if (checking()) return;
 
     cx.spawn(async (cx) => {
-      await this.loadAutoNames();
+      await Promise.all([this.loadAutoNames(), this.loadSettings()]);
       this.loaded = true;
       this.syncAll(cx);
     });
 
     cx.timer.every(2000, (cx) => {
       if (!this.loaded || this.quitting) return;
+      this.syncEnabledFromShared(cx);
       this.syncAll(cx);
     });
 
@@ -55,6 +62,7 @@ export default class SessionPark extends View {
         if (cmd === "quit") await this.handleQuit();
         else if (cmd === "quit-keep") this.handleQuitKeep();
         else if (cmd === "resume") await this.handleResume();
+        else if (cmd === "toggle") await this.handleToggle();
         else if (cmd === "test-launch") await this.spawnDetachedPark("test", ["--wait-ms", "500", "--recheck-ms", "100"]);
       }
     });
@@ -96,6 +104,59 @@ export default class SessionPark extends View {
       const cached = localStorage.getItem("session-park.autoNamed");
       if (cached) this.autoNamed = JSON.parse(cached) || {};
     } catch {}
+  }
+
+  async loadSettings() {
+    let fileVal;
+    try {
+      const raw = await readTextFile(this.dataPath(SETTINGS_FILE));
+      if (raw !== null) {
+        this.lastSettingsRaw = raw;
+        const parsed = JSON.parse(raw);
+        if (typeof parsed?.enabled === "boolean") fileVal = parsed.enabled;
+      }
+    } catch {}
+    if (fileVal === undefined) {
+      try {
+        const ls = localStorage.getItem(SESSION_PARK_ENABLED_KEY);
+        if (ls === "false" || ls === "0") fileVal = false;
+        else if (ls === "true" || ls === "1") fileVal = true;
+      } catch {}
+    }
+    const sh = shared(SESSION_PARK_ENABLED_KEY);
+    this.parkEnabled = isParkEnabled(sh, fileVal);
+    if (typeof sh !== "boolean") setShared(SESSION_PARK_ENABLED_KEY, this.parkEnabled);
+  }
+
+  async persistEnabled(val) {
+    this.parkEnabled = Boolean(val);
+    setShared(SESSION_PARK_ENABLED_KEY, this.parkEnabled);
+    try { localStorage.setItem(SESSION_PARK_ENABLED_KEY, String(this.parkEnabled)); } catch {}
+    await this.writeJsonAtomic(SETTINGS_FILE, { enabled: this.parkEnabled }, "lastSettingsRaw").catch(() => {});
+  }
+
+  syncEnabledFromShared(cx) {
+    const sh = shared(SESSION_PARK_ENABLED_KEY);
+    if (typeof sh === "boolean" && sh !== this.parkEnabled) {
+      this.parkEnabled = sh;
+      try { localStorage.setItem(SESSION_PARK_ENABLED_KEY, String(sh)); } catch {}
+      cx.spawn(async () => { await this.writeJsonAtomic(SETTINGS_FILE, { enabled: sh }, "lastSettingsRaw").catch(() => {}); });
+    }
+  }
+
+  currentEnabled() {
+    return isParkEnabled(shared(SESSION_PARK_ENABLED_KEY), this.parkEnabled);
+  }
+
+  async handleToggle() {
+    const next = !this.currentEnabled();
+    await this.persistEnabled(next);
+    notify({
+      title: "Session Park",
+      body: next ? "已开启：Cmd+Q 退出时将优雅停靠全部本地 Agent" : "已关闭：Cmd+Q 仅关闭窗口，保留后台 Agent 运行",
+      level: "info",
+      timeout: 3000,
+    });
   }
 
   async saveAutoNames() {
@@ -245,6 +306,11 @@ export default class SessionPark extends View {
     if (this.quitting) return;
     this.quitting = true;
     this.skipClosePark = true;
+    const dec = decideQuitAction({ mode: "quit", enabled: this.currentEnabled() });
+    if (!dec.park) {
+      run("app.quit");
+      return;
+    }
     try {
       this.syncTitles();
       const snap = this.buildSnapshot();
@@ -301,7 +367,9 @@ export default class SessionPark extends View {
   }
 
   async close(_cx) {
-    if (checking() || this.skipClosePark) return;
+    if (checking()) return;
+    const dec = decideQuitAction({ mode: "close", enabled: this.currentEnabled(), skipClosePark: this.skipClosePark });
+    if (!dec.park) return;
     await this.spawnDetachedPark("close").catch(() => {});
   }
 

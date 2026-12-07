@@ -1,5 +1,19 @@
 // Pure, zero-dependency Session Park core (shared by QuickJS main.js, Node park.mjs, and property tests).
 
+export const SESSION_PARK_ENABLED_KEY = "session-park.enabled";
+
+export function isParkEnabled(sharedVal, fileVal) {
+  if (typeof sharedVal === "boolean") return sharedVal;
+  if (typeof fileVal === "boolean") return fileVal;
+  return true;
+}
+
+export function decideQuitAction({ mode = "quit", enabled = true, skipClosePark = false } = {}) {
+  if (mode === "quit-keep") return { park: false, quit: true };
+  if (mode === "close") return { park: Boolean(enabled && !skipClosePark), quit: false };
+  return { park: Boolean(enabled), quit: true };
+}
+
 export const SHELL_NAMES = new Set(["zsh", "bash", "fish", "sh", "nu", "tcsh", "dash", "ksh", "csh"]);
 export const AGENT_NAMES = new Set([
   "agy", "antigravity", "claude", "codex", "opencode", "pi", "gemini",

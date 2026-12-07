@@ -82,6 +82,28 @@ function rows(m) {
     // At the commit HEAD is on, a new branch can be switched to without touching a file.
     out.push({ label: "New Branch Here…", icon: "branch", rule: true, act: naming({ what: "branch", at: m.sha, go: m.sha === m.head }) });
     out.push({ label: "New Tag Here…", icon: "tag", act: naming({ what: "tag", at: m.sha }) });
+    out.push({ label: "Cherry-pick Commit", icon: "commit", rule: true, act: ask({ op: "cherry-pick", sha: m.sha, expect: here }) });
+    out.push({ label: "Revert Commit", icon: "discard", act: ask({ op: "revert", sha: m.sha, expect: here }) });
+    if (m.sha !== m.head) {
+      out.push({
+        label: "Reset Current Branch Here (Soft)…", icon: "discard",
+        act: confirm({
+          title: `Soft reset to ${short(m.sha)}?`,
+          detail: "Moves HEAD to this commit while keeping all later changes staged.",
+          button: "Soft Reset",
+          request: { ...at, op: "reset-soft", sha: m.sha, expect: here },
+        }),
+      });
+      out.push({
+        label: "Reset Current Branch Here (Mixed)…", icon: "discard",
+        act: confirm({
+          title: `Mixed reset to ${short(m.sha)}?`,
+          detail: "Moves HEAD to this commit and keeps all later changes unstaged in the working tree.",
+          button: "Mixed Reset",
+          request: { ...at, op: "reset-mixed", sha: m.sha, expect: here },
+        }),
+      });
+    }
     if (m.hub) out.push(web("Open Commit on GitHub", `${m.hub}/commit/${m.sha}`, true));
     if (m.run?.state === "fail" && m.run.id) out.push({ label: "Show Failed Step…", icon: "graph", act: ask({ op: "failure", run: m.run }) });
     if (m.run) out.push(web(`Open Workflow Run (${m.run.name})`, m.run.url, !m.hub));
@@ -89,7 +111,13 @@ function rows(m) {
     const current = m.name === m.branch, tip = [[`refs/heads/${m.name}`, m.sha]];
     out.push({ section: m.name });
     if (m.checkedOut) out.push({ label: "Go to Open Checkout", icon: "open", act: ask({ op: "open-checkout", branch: m.name }) });
-    if (!current) out.push({ label: "Switch to Branch", icon: "check", act: ask({ op: "switch", branch: m.name, expect: { refs: tip } }) });
+    if (!current) {
+      out.push({ label: "Switch to Branch", icon: "check", act: ask({ op: "switch", branch: m.name, expect: { refs: tip } }) });
+      if (m.branch) {
+        out.push({ label: `Merge into “${m.branch}”`, icon: "graph", act: ask({ op: "merge", ref: m.name, expect: { ...here, refs: tip } }) });
+        out.push({ label: `Rebase “${m.branch}” onto`, icon: "graph", act: ask({ op: "rebase", ref: m.name, expect: { ...here, refs: tip } }) });
+      }
+    }
     if (m.upstream && !m.gone) {
       if (current) out.push({ label: `Pull from ${m.upstream}`, icon: "down", act: ask({ op: "pull", expect: here }) });
       else if (m.behind > 0 && m.ahead === 0 && m.remote && m.remoteBranch) {
@@ -103,26 +131,51 @@ function rows(m) {
     }
     out.push(inGraph(true), review("refs/heads/" + m.name));
     out.push({ label: "New Branch from Here…", icon: "branch", act: naming({ what: "branch", at: m.sha, go: current }) });
+    out.push({ label: "Rename Branch…", icon: "edit", act: naming({ what: "rename", oldName: m.name, expect: { refs: tip } }) });
     out.push(copy("Copy Name", m.name));
     if (m.pr) out.push(web(`Open Pull Request #${m.pr.number}`, m.pr.url, true));
     if (m.pr?.failure?.id) out.push({ label: "Show Failed Step…", icon: "graph", act: ask({ op: "failure", run: m.pr.failure }) });
-    if (!current) out.push({
-      label: "Delete Branch…", icon: "trash", rule: true,
-      act: confirm({
-        title: `Delete the branch “${m.name}”?`,
-        detail: "Only a branch whose commits are in another one is deleted: git refuses otherwise. Nothing on a remote is touched.",
-        button: "Delete Branch",
-        request: { ...at, op: "branch-delete", name: m.name, expect: { refs: tip } },
-      }),
-    });
+    if (!current) {
+      out.push({
+        label: "Delete Branch…", icon: "trash", rule: true,
+        act: confirm({
+          title: `Delete the branch “${m.name}”?`,
+          detail: "Only a branch whose commits are in another one is deleted: git refuses otherwise. Nothing on a remote is touched.",
+          button: "Delete Branch",
+          request: { ...at, op: "branch-delete", name: m.name, expect: { refs: tip } },
+        }),
+      });
+      out.push({
+        label: "Force Delete Branch (-D)…", icon: "trash",
+        act: confirm({
+          title: `Force delete “${m.name}”?`,
+          detail: "Deletes this local branch even if it has unmerged commits. Nothing on a remote is touched.",
+          button: "Force Delete",
+          request: { ...at, op: "branch-force-delete", name: m.name, expect: { refs: tip } },
+        }),
+      });
+    }
   } else if (m.kind === "remote") {
     out.push({ section: m.name });
     out.push(m.local
       ? { label: `Switch to “${m.short}”`, icon: "check", act: ask({ op: "switch", branch: m.short }) }
-      : { label: `Switch to It as “${m.short}”`, icon: "check", act: ask({ op: "track", name: m.name }) });
+      : { label: `Checkout & Track as “${m.short}”`, icon: "check", act: ask({ op: "track", name: m.name }) });
+    if (m.branch) {
+      out.push({ label: `Merge into “${m.branch}”`, icon: "graph", act: ask({ op: "merge", ref: m.name, expect: here }) });
+      out.push({ label: `Rebase “${m.branch}” onto`, icon: "graph", act: ask({ op: "rebase", ref: m.name, expect: here }) });
+    }
     out.push(inGraph(true), review("refs/remotes/" + m.name));
     out.push(copy("Copy Name", m.name));
     if (m.hub && m.remote === "origin") out.push(web("Open Branch on GitHub", `${m.hub}/tree/${m.short.split("/").map(encodeURIComponent).join("/")}`, true));
+    out.push({
+      label: "Delete Remote Branch…", icon: "trash", rule: true,
+      act: confirm({
+        title: `Delete remote branch “${m.name}”?`,
+        detail: `Runs git push ${m.remote} --delete ${m.short}. This removes the branch on the remote server.`,
+        button: "Delete Remote",
+        request: { ...at, op: "remote-delete", remote: m.remote, branch: m.short },
+      }),
+    });
   } else if (m.kind === "tag") {
     out.push({ section: m.name });
     out.push(inGraph());
@@ -143,7 +196,8 @@ function rows(m) {
     const same = { refs: [[m.ref, m.sha]] };
     out.push({ section: m.subject || m.ref });
     out.push({ label: "Apply", icon: "down", act: ask({ op: "stash-apply", ref: m.ref, expect: same }) });
-    out.push({ label: "Apply and Drop", icon: "down", act: ask({ op: "stash-pop", ref: m.ref, expect: same }) });
+    out.push({ label: "Apply and Drop (Pop)", icon: "down", act: ask({ op: "stash-pop", ref: m.ref, expect: same }) });
+    out.push({ label: "Create Branch from Stash…", icon: "branch", act: naming({ what: "stash-branch", ref: m.ref, expect: same }) });
     out.push({
       label: "Drop Stash…", icon: "trash", rule: true,
       act: confirm({
