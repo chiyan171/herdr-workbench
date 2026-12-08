@@ -254,7 +254,7 @@ export async function createAnnotatorDaemon({
   async function attachTarget(target, { expand = false } = {}) {
     const prev = attached.get(target.id);
     if (prev && prev.ws.readyState === 1) {
-      const check = await prev.send("Runtime.evaluate", { expression: `window.__herdrAnnotatorVersion === ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
+      const check = await prev.send("Runtime.evaluate", { expression: `(window.__herdrAnnotatorMountedVersion || 0) >= ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
       if (!check?.result?.value) {
         await prev.send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
       }
@@ -367,7 +367,7 @@ export async function createAnnotatorDaemon({
   async function attachChildFrameTarget(target) {
     const prev = attachedFrames.get(target.id);
     if (prev && prev.ws.readyState === 1) {
-      const check = await prev.send("Runtime.evaluate", { expression: `window.__herdrChildPickerVersion === ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
+      const check = await prev.send("Runtime.evaluate", { expression: `(window.__herdrChildPickerVersion || 0) >= ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
       if (!check?.result?.value) {
         await prev.send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
       }
@@ -483,6 +483,7 @@ export async function createAnnotatorDaemon({
         const matchText = String(body.urlMatch || "");
         const titleText = String(body.titleMatch || "");
         const decodedMatch = (() => { try { return decodeURIComponent(matchText); } catch { return matchText; } })();
+        const hasHint = Boolean(body.targetId || matchText || titleText);
         const target = tabs.find((t) => t.id === body.targetId)
           ?? (matchText ? tabs.find((t) => {
             const uStr = String(t.url || "");
@@ -493,7 +494,7 @@ export async function createAnnotatorDaemon({
             const tt = String(t.title || "");
             return tt && (tt.includes(titleText) || titleText.includes(tt));
           }) : null)
-          ?? tabs[0];
+          ?? (hasHint ? null : tabs[0]);
         if (!target) return sendJson(404, { error: "未找到运行中的浏览器标签页，请先打开网页或 HTML" });
         if (mode === "hide") {
           hiddenTargets.add(target.id);
@@ -596,6 +597,28 @@ function installLaunchAgent({ stateFile, dataRoot, daemonScript }) {
   return { supported: true, installed: true, plist: LAUNCHAGENT_PLIST };
 }
 
+function terminatePreviousDaemons(stateFile) {
+  const seen = new Set([process.pid]);
+  try {
+    const prev = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const oldPid = Number(prev?.pid);
+    if (oldPid && !seen.has(oldPid)) {
+      seen.add(oldPid);
+      try { process.kill(oldPid, "SIGTERM"); } catch {}
+    }
+  } catch {}
+  try {
+    const r = spawnSync("pgrep", ["-f", "browser-annotator/annotator-daemon.mjs"], { encoding: "utf8", timeout: 2000 });
+    for (const line of String(r.stdout || "").split(/\r?\n/)) {
+      const pid = Number(line.trim());
+      if (pid && !seen.has(pid)) {
+        seen.add(pid);
+        try { process.kill(pid, "SIGTERM"); } catch {}
+      }
+    }
+  } catch {}
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , arg1, arg2, arg3] = process.argv;
   if (arg1 === "--install-launchagent" && arg2 && arg3) {
@@ -604,6 +627,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   const stateFile = arg1, dataRoot = arg2;
   if (!stateFile || !dataRoot) process.exit(2);
+  terminatePreviousDaemons(stateFile);
   const d = await createAnnotatorDaemon({ stateFile, dataRoot });
   process.on("SIGTERM", () => d.close(true));
   process.on("SIGINT", () => d.close(true));

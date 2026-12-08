@@ -123,12 +123,13 @@ test("BA3: real annotator-daemon enforces 401 auth, 400 malformed JSON, PNG save
     const vis = await req("POST", "/visibility", { mode: "hide", urlMatch: "nonexistent-page.html" });
     assert.equal(vis.status, 404);
 
-    // 7. Embedded overlay exposes close pill, Alt+A shortcut, visibility API, and history bridge
+    // 7. Embedded overlay uses single clean right panel (no duplicate fab-wrap or bottom bar), Alt+A shortcut, visibility API, and history bridge
     const overlaySrc = fs.readFileSync(
       path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/browser-annotator/annotator-overlay.js"),
       "utf8",
     );
-    assert.ok(overlaySrc.includes("fab-close"), "embedded pill must include close (×) button");
+    assert.ok(!overlaySrc.includes("fab-wrap") && !overlaySrc.includes('class="bar"'), "must not render duplicate bottom-right fab-wrap or bottom floating bar");
+    assert.ok(overlaySrc.includes('class="pmode"'), "mode switcher must live cleanly inside right-side panel");
     assert.ok(overlaySrc.includes('ev.code === "KeyA"'), "embedded overlay must support Alt+A shortcut");
     assert.ok(overlaySrc.includes("__herdrAnnotatorSetVisibility"), "embedded overlay must expose visibility API");
     assert.ok(overlaySrc.includes("list_history") && overlaySrc.includes("resend_history"), "embedded overlay must support history tab & resend");
@@ -156,20 +157,23 @@ test("BA4: LAN IPs normalize to http://, online URLs normalize to https://, and 
   const hint = extractWebMatchHint(null, [{ url: "https://www.baidu.com", title: "百度一下，你就知道" }], { name: "百度一下" });
   assert.equal(hint.urlMatch, "https://www.baidu.com");
   assert.equal(hint.titleMatch, "百度一下，你就知道");
+
+  const hintExplicit = extractWebMatchHint(null, [{ title: "手册" }], { name: "🌐 127.0.0.1:3425/a/short" }, "http://127.0.0.1:3425/a/fullid12345/");
+  assert.equal(hintExplicit.urlMatch, "http://127.0.0.1:3425/a/fullid12345/");
 });
 
 test("BA5: annotator-overlay works under CSP-blocked <style> via adoptedStyleSheets, starts collapsed, and never force-opens on re-inject", async () => {
   const { OVERLAY_SCRIPT, CHILD_FRAME_PICKER_SCRIPT, OVERLAY_VERSION } = await import("../overlay/mods/browser-annotator/annotator-overlay.js");
-  assert.ok(OVERLAY_VERSION >= 4, `expected OVERLAY_VERSION >= 4, got ${OVERLAY_VERSION}`);
+  assert.ok(OVERLAY_VERSION >= 5, `expected OVERLAY_VERSION >= 5, got ${OVERLAY_VERSION}`);
   assert.ok(typeof CHILD_FRAME_PICKER_SCRIPT === "string" && CHILD_FRAME_PICKER_SCRIPT.includes("__herdrChildPick"), "must export CHILD_FRAME_PICKER_SCRIPT");
-  // Verify CSP-proof adoptedStyleSheets + :host CSS isolation + explicit inline display + zero window.prompt + idempotent guard
+  // Verify CSP-proof adoptedStyleSheets + :host CSS isolation + single-panel explicit inline display + anti-downgrade guard
   assert.ok(OVERLAY_SCRIPT.includes("adoptedStyleSheets"), "must use adoptedStyleSheets");
   assert.ok(OVERLAY_SCRIPT.includes("all: initial !important"), "must isolate :host CSS so http/https pages render identically to file://");
+  assert.ok(OVERLAY_SCRIPT.includes("> VERSION") && CHILD_FRAME_PICKER_SCRIPT.includes("> VERSION"), "must guard against downgrade by stale daemons");
   assert.ok(OVERLAY_SCRIPT.includes("sheet.replaceSync(CSS_TEXT)"), "must populate CSSStyleSheet synchronously");
   assert.ok(OVERLAY_SCRIPT.includes('panelEl.style.display = showPanel ? "flex" : "none"'), "must toggle panel via explicit style.display");
-  assert.ok(OVERLAY_SCRIPT.includes('barEl.style.display = showPanel ? "flex" : "none"'), "must toggle bar via explicit style.display");
-  assert.ok(OVERLAY_SCRIPT.includes('fabWrap.style.display = !state.hidden && !state.open ? "inline-flex" : "none"'), "must toggle fabWrap via explicit style.display");
   assert.ok(OVERLAY_SCRIPT.includes('canvasWrap.style.display = state.canvasOpen ? "flex" : "none"'), "must toggle canvasWrap via explicit style.display");
+  assert.ok(!OVERLAY_SCRIPT.includes("fab-wrap") && !OVERLAY_SCRIPT.includes('class="bar"'), "must not render duplicate FAB or bottom floating bar");
   assert.ok(OVERLAY_SCRIPT.includes("deepElementFromPoint") && OVERLAY_SCRIPT.includes("bindSameOriginIframe") && OVERLAY_SCRIPT.includes("ev.source"), "must pierce Shadow DOM, same-origin iframes, & OOPIF iframes");
   assert.ok(OVERLAY_SCRIPT.includes("pointerdown") && CHILD_FRAME_PICKER_SCRIPT.includes("__herdrSameOriginBound"), "must suppress pointerdown in inspect mode and avoid double-binding same-origin frames");
   assert.ok(OVERLAY_SCRIPT.includes("ArrowUp") && CHILD_FRAME_PICKER_SCRIPT.includes("ArrowUp"), "must support ↑↓ hierarchy slicing in both top & child frames");

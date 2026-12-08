@@ -90,8 +90,11 @@ const overlaySrc = fs.readFileSync(path.join(REPO_ROOT, overlayRel), "utf8");
 if (!overlaySrc.includes("adoptedStyleSheets")) {
   fail(overlayRel, 1, "LINT-OVERLAY-1", "Overlay must use adoptedStyleSheets (inline <style> is blocked by sandbox/strict CSP)");
 }
-if (!overlaySrc.includes("panelEl.style.display") || !overlaySrc.includes("fabWrap.style.display")) {
-  fail(overlayRel, 1, "LINT-OVERLAY-1", "Overlay must control visibility via explicit style.display (never rely solely on CSS .hidden class)");
+if (!overlaySrc.includes("panelEl.style.display") || overlaySrc.includes("fab-wrap") || overlaySrc.includes('class="bar"')) {
+  fail(overlayRel, 1, "LINT-OVERLAY-1", "Overlay must use single-panel explicit style.display without duplicate floating .fab-wrap pill or bottom .bar toolbar");
+}
+if (!overlaySrc.includes("> VERSION") || !overlaySrc.includes("window !== window.top")) {
+  fail(overlayRel, 1, "LINT-OVERLAY-1", "Overlay must enforce anti-downgrade (> VERSION) and top-frame-only (window !== window.top) guards");
 }
 if (/\bwindow\.(?:prompt|alert)\s*\(/.test(overlaySrc)) {
   fail(overlayRel, 1, "LINT-OVERLAY-1", "Overlay must not call window.prompt/window.alert (blocked in sandboxed Electron pages)");

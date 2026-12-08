@@ -83,8 +83,8 @@ export function isWebTab(selectedTabId, selectedPanes, fileTabs, selectedTab = n
   return false;
 }
 
-export function extractWebMatchHint(activeHtml, selectedPanes, selectedTab = null) {
-  let urlMatch = activeHtml?.path ? activeHtml.path.split("/").pop() : "";
+export function extractWebMatchHint(activeHtml, selectedPanes, selectedTab = null, activeWebUrl = null) {
+  let urlMatch = activeHtml?.path ? activeHtml.path.split("/").pop() : (typeof activeWebUrl === "string" && activeWebUrl.trim() ? activeWebUrl.trim() : "");
   let titleMatch = "";
   if (Array.isArray(selectedPanes)) {
     for (let i = 0; i < selectedPanes.length; i++) {

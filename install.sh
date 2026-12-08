@@ -146,10 +146,11 @@ if [ -n "$NODE_BIN" ] && [ "$NODE_BIN" != "/opt/homebrew/bin/node" ] && [ "$NODE
 fi
 
 rm -f "$TARGET/layout.error"
+pkill -f "browser-annotator/annotator-daemon.mjs" 2>/dev/null || true
 
 if command -v herdr-app >/dev/null 2>&1; then
   echo "==> Running herdr-app check on core customized mods..."
-  for m in file-explorer docview docview-slots file-editor git-panel tabs-names go-to-file editor-links project-search session-park session-manager scheduler browser-annotator agent-usage; do
+  for m in file-explorer docview docview-slots file-editor git-panel tabs-names pane-names go-to-file editor-links project-search session-park session-manager scheduler browser-annotator agent-usage; do
     [ -d "$TARGET/mods/$m" ] && herdr-app check "$TARGET/mods/$m"
   done
   echo "==> Current herdr-app status:"

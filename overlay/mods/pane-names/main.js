@@ -87,7 +87,7 @@ function terminalHistoryTarget(bottom) {
 export default class Pane extends View {
   init() {
     this.hovered = false;
-    this.annotatorHiddenTabs = new Set();
+    this.annotatorOpenTabs = new Set();
     this._annBooting = null;
     this._annAutoStarted = false;
   }
@@ -171,13 +171,13 @@ export default class Pane extends View {
     return this._annBooting;
   }
 
-  toggleWebAnnotator(tabId, paneHtml, paneObj, tabObj, cx) {
+  toggleWebAnnotator(tabId, paneHtml, paneWebUrl, paneObj, tabObj, cx) {
     if (!tabId) return;
-    const nextOn = this.annotatorHiddenTabs.has(tabId);
-    if (nextOn) this.annotatorHiddenTabs.delete(tabId);
-    else this.annotatorHiddenTabs.add(tabId);
+    const nextOn = !this.annotatorOpenTabs.has(tabId);
+    if (nextOn) this.annotatorOpenTabs.add(tabId);
+    else this.annotatorOpenTabs.delete(tabId);
     cx.notify();
-    const { urlMatch, titleMatch } = tabTools.extractWebMatchHint(paneHtml, [paneObj], tabObj);
+    const { urlMatch, titleMatch } = tabTools.extractWebMatchHint(paneHtml, [paneObj], tabObj, paneWebUrl);
     cx.spawn(async (cx) => {
       try {
         const st = await this.ensureAnnotatorDaemon(cx);
@@ -189,13 +189,10 @@ export default class Pane extends View {
         });
         const d = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(d?.error || `HTTP ${r.status}`);
-        notify({
-          title: nextOn ? "已开启网页标注" : "已关闭本页标注",
-          body: nextOn ? "可在页面内点选元素（↑↓切换层级）或截图涂鸦提交给 Agent" : "按 ⌥A / Alt+A 或再次点击按钮可随时恢复",
-          level: "info",
-          timeout: 2200,
-        });
       } catch (e) {
+        if (nextOn) this.annotatorOpenTabs.delete(tabId);
+        else this.annotatorOpenTabs.add(tabId);
+        cx.notify();
         notify({ title: "切换网页标注失败", body: String(e?.message ?? e), level: "error" });
       }
     });
@@ -258,7 +255,7 @@ export default class Pane extends View {
       this._annAutoStarted = true;
       cx.spawn(async (cx) => { await cx.sleep(0); await this.ensureAnnotatorDaemon(cx); });
     }
-    const annOn = isWeb && !this.annotatorHiddenTabs.has(p.tab);
+    const annOn = isWeb && this.annotatorOpenTabs.has(p.tab);
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
@@ -297,8 +294,8 @@ export default class Pane extends View {
         .child(this.actionPill(t, `open-external-web-${pane}`, "外部打开", "mods/file-explorer/open.svg", false,
           `用外部默认浏览器打开 ${paneWebUrl}`, (_e, cx) => cx.open_url(paneWebUrl))))
       .when(isWeb, el => el
-        .child(this.actionPill(t, `toggle-web-annotator-${pane}`, annOn ? "标注: 开" : "标注: 关", "mods/browser-annotator/browser.svg", annOn,
-          annOn ? "关闭当前页标注浮层" : "打开当前页元素与截图标注", (_e, cx) => this.toggleWebAnnotator(p.tab, paneHtml, p, tabObj, cx))))
+        .child(this.actionPill(t, `toggle-web-annotator-${pane}`, annOn ? "标注中" : "标注", "mods/browser-annotator/browser.svg", annOn,
+          annOn ? "关闭当前页标注面板" : "打开当前页元素与截图标注", (_e, cx) => this.toggleWebAnnotator(p.tab, paneHtml, paneWebUrl, p, tabObj, cx))))
       .when(this.hovered, el => el
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
         .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))

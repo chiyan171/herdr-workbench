@@ -1,11 +1,19 @@
 // Self-contained Shadow-DOM Annotator Overlay v2 injected via CDP Runtime.addBinding.
 // CSP/sandbox-proof: uses adoptedStyleSheets (works even when <style> tags are blocked) + explicit inline display/pointer-events.
 
-export const OVERLAY_VERSION = 4;
+export const OVERLAY_VERSION = 6;
 
 export const OVERLAY_SCRIPT = `(() => {
   const VERSION = ${OVERLAY_VERSION};
   const HOST_ID = "__herdr_annotator_host";
+  if (window !== window.top) {
+    try { window.__herdrAnnotatorCleanup?.(); } catch {}
+    try { document.querySelectorAll("#" + HOST_ID).forEach((el) => el.remove()); } catch {}
+    return "child-frame-skip";
+  }
+  if ((window.__herdrAnnotatorMountedVersion || 0) > VERSION) {
+    return "newer-version-mounted";
+  }
   if (window.__herdrAnnotatorMountedVersion === VERSION && document.querySelectorAll("#" + HOST_ID).length === 1) {
     return "already-loaded";
   }
@@ -16,20 +24,15 @@ export const OVERLAY_SCRIPT = `(() => {
     .hover-box { position:fixed; pointer-events:none; border:2px solid #2563eb; background:rgba(37,99,235,0.10); border-radius:4px; transition:all 35ms ease-out; }
     .hover-tag { position:absolute; top:-22px; left:0; background:#0f172a; color:#fff; font-size:11px; padding:2px 6px; border-radius:4px; white-space:nowrap; max-width:340px; overflow:hidden; text-overflow:ellipsis; }
     .pin { position:fixed; pointer-events:auto; width:22px; height:22px; margin:-11px 0 0 -11px; border-radius:11px; background:#ef4444; color:#fff; font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:center; box-shadow:0 2px 8px rgba(0,0,0,0.28); cursor:pointer; border:2px solid #fff; }
-    .fab-wrap { position:fixed; bottom:16px; right:96px; pointer-events:auto; display:inline-flex; align-items:center; border-radius:999px; background:#0f172a; color:#fff; border:1px solid #334155; box-shadow:0 6px 20px rgba(15,23,42,0.26); opacity:0.92; transition:opacity 120ms; overflow:hidden; }
-    .fab-wrap:hover { opacity:1; }
-    .fab-main { border:none; background:transparent; color:#fff; padding:7px 11px 7px 13px; cursor:pointer; font-size:12px; font-weight:600; display:inline-flex; align-items:center; gap:5px; }
-    .fab-close { border:none; border-left:1px solid #334155; background:transparent; color:#94a3b8; padding:7px 10px 7px 8px; cursor:pointer; font-size:13px; line-height:1; }
-    .fab-close:hover { color:#fff; background:rgba(255,255,255,0.10); }
-    .panel { position:fixed; top:14px; right:14px; width:344px; max-height:calc(100vh - 96px); pointer-events:auto; flex-direction:column; background:#ffffff; color:#0f172a; border:1px solid #cbd5e1; border-radius:12px; box-shadow:0 12px 32px rgba(15,23,42,0.18); overflow:hidden; }
+    .panel { position:fixed; top:14px; right:14px; width:344px; max-height:calc(100vh - 28px); pointer-events:auto; flex-direction:column; background:#ffffff; color:#0f172a; border:1px solid #cbd5e1; border-radius:12px; box-shadow:0 12px 32px rgba(15,23,42,0.18); overflow:hidden; }
     .phead { padding:9px 11px; border-bottom:1px solid #e2e8f0; display:flex; align-items:center; justify-content:space-between; font-weight:600; font-size:12.5px; background:#f8fafc; gap:6px; }
+    .pmode { padding:7px 10px; border-bottom:1px solid #e2e8f0; display:flex; align-items:center; gap:6px; background:#ffffff; }
     .row { display:flex; align-items:center; gap:5px; }
     .plist, .hlist { overflow:auto; padding:8px; flex-direction:column; gap:8px; max-height:360px; }
     .card { border:1px solid #e2e8f0; border-radius:8px; padding:8px; background:#f8fafc; display:flex; flex-direction:column; gap:5px; }
     .card textarea { width:100%; min-height:46px; border:1px solid #cbd5e1; border-radius:6px; padding:6px; font-size:12px; resize:vertical; background:#fff; color:#0f172a; }
     .pfoot { padding:9px 10px; border-top:1px solid #e2e8f0; flex-direction:column; gap:6px; background:#f8fafc; }
     .pfoot select, .pfoot textarea { width:100%; border:1px solid #cbd5e1; border-radius:6px; padding:6px 8px; font-size:12px; background:#fff; color:#0f172a; }
-    .bar { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); pointer-events:auto; align-items:center; gap:6px; padding:6px 10px; background:#ffffff; color:#0f172a; border:1px solid #cbd5e1; border-radius:12px; box-shadow:0 10px 30px rgba(15,23,42,0.18); font-size:12px; }
     .btn { border:1px solid #e2e8f0; background:#f8fafc; color:#0f172a; padding:5px 9px; border-radius:7px; cursor:pointer; font-size:12px; font-weight:500; white-space:nowrap; }
     .btn:hover { background:#e2e8f0; }
     .btn.sm { padding:3px 7px; font-size:11px; }
@@ -221,11 +224,7 @@ export const OVERLAY_SCRIPT = `(() => {
     const wrap = document.createElement("div");
     wrap.innerHTML = \`
       <div class="hover-box" style="display:none;pointer-events:none;"><div class="hover-tag"></div></div>
-      <div class="pins" style="display:block;"></div>
-      <div class="fab-wrap" style="display:inline-flex;position:fixed;bottom:16px;right:96px;pointer-events:auto;">
-        <button class="fab-main" data-act="expand" title="展开元素与截图标注 (⌥A / Alt+A)">🎯 标注</button>
-        <button class="fab-close" data-act="hide" title="隐藏标注胶囊 (按 ⌥A / Alt+A 恢复)">×</button>
-      </div>
+      <div class="pins" style="display:none;"></div>
       <div class="panel" style="display:none;position:fixed;top:14px;right:14px;pointer-events:auto;">
         <div class="phead">
           <div class="row">
@@ -233,11 +232,15 @@ export const OVERLAY_SCRIPT = `(() => {
             <button class="vtab" data-view="history">历史</button>
           </div>
           <div class="row">
-            <button class="btn sm" data-act="close">收起</button>
-            <button class="btn sm danger" data-act="hide" title="隐藏胶囊，按 ⌥A / Alt+A 恢复">关闭</button>
+            <button class="btn sm danger" data-act="hide" title="关闭标注面板 (Esc / ⌥A)">关闭</button>
           </div>
         </div>
-        <div class="plist" style="display:flex;"><div class="empty">点击页面任意元素添加标注，或点击下方「截图标注」涂鸦。</div></div>
+        <div class="pmode">
+          <button class="btn sm on" data-mode="inspect" style="flex:1;">🎯 选元素</button>
+          <button class="btn sm" data-act="capture" style="flex:1;">✏️ 截图标注</button>
+          <button class="btn sm" data-mode="idle" style="flex:1;">👆 浏览</button>
+        </div>
+        <div class="plist" style="display:flex;"><div class="empty">点击页面任意元素添加标注（↑↓ 切层级），或点击「截图标注」涂鸦。</div></div>
         <div class="hlist" style="display:none;"></div>
         <div class="pfoot" style="display:flex;">
           <select class="agent-sel"><option value="">正在加载 Herdr Agent…</option></select>
@@ -269,19 +272,13 @@ export const OVERLAY_SCRIPT = `(() => {
           </div>
         </div>
       </div>
-      <div class="bar" style="display:none;position:fixed;bottom:16px;left:50%;transform:translateX(-50%);pointer-events:auto;">
-        <button class="btn on" data-mode="inspect">🎯 选元素</button>
-        <button class="btn" data-act="capture">✏️ 截图标注</button>
-        <button class="btn" data-mode="idle">👆 正常浏览</button>
-        <button class="btn primary" data-act="submit">🤖 发给 Agent</button>
-      </div>
     \`;
     while (wrap.firstChild) root.appendChild(wrap.firstChild);
     document.documentElement.appendChild(host);
 
     const q = (s) => root.querySelector(s);
     const hoverBox = q(".hover-box"), hoverTag = q(".hover-tag"), pinsEl = q(".pins");
-    const fabWrap = q(".fab-wrap"), panelEl = q(".panel"), barEl = q(".bar");
+    const panelEl = q(".panel");
     const listEl = q(".plist"), histEl = q(".hlist"), footEl = q(".pfoot");
     const cntEl = q(".cnt"), agentSel = q(".agent-sel"), globalNote = q(".global-note"), statusEl = q(".status");
     const canvasWrap = q(".canvas-wrap"), canvas = q(".draw-canvas"), ctx = canvas.getContext?.("2d");
@@ -311,9 +308,7 @@ export const OVERLAY_SCRIPT = `(() => {
     function applyVisibility() {
       const showPanel = !state.hidden && state.open;
       panelEl.style.display = showPanel ? "flex" : "none";
-      barEl.style.display = showPanel ? "flex" : "none";
-      pinsEl.style.display = state.hidden ? "none" : "block";
-      fabWrap.style.display = !state.hidden && !state.open ? "inline-flex" : "none";
+      pinsEl.style.display = showPanel && !state.canvasOpen ? "block" : "none";
       canvasWrap.style.display = state.canvasOpen ? "flex" : "none";
       if (!showPanel || state.canvasOpen) { hoverBox.style.display = "none"; hoverState = null; }
       syncChildFrames();
@@ -587,7 +582,10 @@ export const OVERLAY_SCRIPT = `(() => {
       }
       let subDoc = null, subWin = null;
       try { subDoc = frameEl.contentDocument; subWin = frameEl.contentWindow; } catch { return; }
-      if (!subDoc || !subWin || boundSameOriginDocs.has(subDoc)) return;
+      if (!subDoc || !subWin) return;
+      try { subWin.__herdrAnnotatorCleanup?.(); } catch {}
+      try { subDoc.querySelectorAll("#" + HOST_ID).forEach((el) => el.remove()); } catch {}
+      if (boundSameOriginDocs.has(subDoc)) return;
       boundSameOriginDocs.add(subDoc);
       try { subWin.__herdrSameOriginBound = VERSION; } catch {}
 
@@ -823,12 +821,15 @@ export const OVERLAY_SCRIPT = `(() => {
     };
     document.addEventListener("DOMContentLoaded", () => { mount(); }, preAc ? { once: true, signal: preAc.signal } : { once: true });
   }
-  return "injected-v4";
+  return "injected-v6";
 })();`;
 
 export const CHILD_FRAME_PICKER_SCRIPT = `(() => {
   const VERSION = ${OVERLAY_VERSION};
   if (window === window.top) return "top-frame-skip";
+  try { window.__herdrAnnotatorCleanup?.(); } catch {}
+  try { document.querySelectorAll("#__herdr_annotator_host").forEach((el) => el.remove()); } catch {}
+  if ((window.__herdrChildPickerVersion || 0) > VERSION) return "newer-child-mounted";
   if (window.__herdrSameOriginBound === VERSION) return "same-origin-handled";
   if (window.__herdrChildPickerVersion === VERSION) {
     try { window.top.postMessage({ __herdrChildPick: "hello" }, "*"); } catch {}
