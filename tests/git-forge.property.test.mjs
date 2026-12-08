@@ -10,10 +10,16 @@ import {
   detectRemotes,
   extractLocalForgeDefaults,
   filterForgeItems,
+  filterForgeRepos,
   normalizeForgeConfig,
   normalizeGithubPr,
+  normalizeGithubRepo,
   normalizeGitlabMr,
+  normalizeGitlabRepo,
   parseRemoteUrl,
+  resolveForgeRepoTarget,
+  resolveSelectedItem,
+  shortRepoName,
 } from "../overlay/mods/git-panel/forge-core.js";
 import {
   buildModelCatalog,
@@ -280,4 +286,119 @@ test("GF7: extractLocalForgeDefaults parses Magpie MCP + glab/gh configs cleanly
       assert.ok(!/:\s*await\s+[^\n;]+\n?\s*\)\s*\.catch\s*\(/.test(src), `${modName}/${f} has (cond ? await ... : await ...).catch() precedence bug`);
     }
   }
+});
+
+// GF9: Cross-repo PR/MR selection uniqueness (clicking !2 in repo B must NEVER highlight !2 in repo A or C)
+test("GF9: cross-repo PR/MR selection is strictly 1-to-1 by composite key and all actions propagate itemRepo", () => {
+  const repos = [
+    "gitlab.example.com/team/repo-a",
+    "gitlab.example.com/team/repo-b",
+    "gitlab.example.com/team/repo-c",
+    "gitlab.example.com/dept/sub/repo-d",
+    "gitlab.example.com/dept/sub/repo-e",
+  ];
+  const mrs = [];
+  for (const r of repos) {
+    for (const iid of [1, 2, 3, 9, 10]) {
+      mrs.push(normalizeGitlabMr({
+        iid,
+        id: mrs.length + 1000,
+        title: `MR !${iid} in ${r}`,
+        state: "opened",
+        source_branch: `feat-${iid}`,
+        target_branch: "main",
+        author: { username: "dev" },
+        web_url: `https://${r}/-/merge_requests/${iid}`,
+      }));
+    }
+  }
+  // All keys must be strictly unique even with 5x colliding !2 numbers
+  const keys = mrs.map((x) => x.key);
+  assert.equal(new Set(keys).size, mrs.length, "every cross-repo MR must have a globally unique key");
+
+  // Selecting !2 in repo-b must match strictly 1 item and NEVER repo-a or repo-c
+  const target = mrs.find((x) => x.repo === "gitlab.example.com/team/repo-b" && x.number === 2);
+  assert.ok(target);
+  const selectedMatches = mrs.filter((x) => x.key === target.key);
+  assert.equal(selectedMatches.length, 1, "strictly 1 row may be highlighted");
+  assert.equal(resolveSelectedItem(mrs, target.key, null)?.repo, "gitlab.example.com/team/repo-b");
+  // Stale detail with same number from another repo MUST NOT match target.key
+  const wrongDetail = mrs.find((x) => x.repo === "gitlab.example.com/team/repo-a" && x.number === 2);
+  assert.equal(resolveSelectedItem(mrs, target.key, wrongDetail)?.repo, "gitlab.example.com/team/repo-b");
+
+  // Static contract on pr-view.js: zero selectedNum, uses selectedKey, propagates itemRepo to every action
+  const prSrc = fs.readFileSync(path.resolve("overlay/mods/git-panel/pr-view.js"), "utf8");
+  assert.ok(!prSrc.includes("selectedNum"), "pr-view.js must never use selectedNum (causes multi-highlight on cross-repo colliding numbers)");
+  assert.ok(prSrc.includes("this.selectedKey") && prSrc.includes("resolveSelectedItem("), "pr-view.js must use selectedKey & resolveSelectedItem");
+  for (const call of [
+    "forge.commentItem(",
+    "forge.reviewItem(",
+    "forge.readItemDiff(",
+    "forge.checkoutItem(",
+    "forge.mergeItem(",
+    "forge.updateBranch(",
+    "forge.setDraftState(",
+    "forge.setCloseState(",
+    "forge.sendItemToActiveAgent(",
+  ]) {
+    const idxs = [...prSrc.matchAll(new RegExp(call.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"))].map((m) => m.index);
+    assert.ok(idxs.length > 0, `expected ${call} in pr-view.js`);
+    for (const idx of idxs) {
+      const slice = prSrc.slice(idx, idx + 220);
+      assert.ok(slice.includes("itemRepo"), `${call} at offset ${idx} must pass itemRepo (not outer repo)`);
+    }
+  }
+});
+
+// GF10: Repo selector target resolution (default = current repo), repo normalizers & 1,000-repo filter speed
+test("GF10: resolveForgeRepoTarget defaults to current repo, supports All Repos & picked repo, and filters 1,000 repos in <10ms", () => {
+  // Default with current remote -> current repo
+  const t1 = resolveForgeRepoTarget({ repoMode: "current", currentRemoteSpec: "org/app" });
+  assert.equal(t1.mode, "current");
+  assert.equal(t1.repo, "org/app");
+  assert.equal(t1.isCrossRepo, false);
+  assert.equal(t1.hasCurrentRemote, true);
+
+  // Explicit switch to all repos
+  const t2 = resolveForgeRepoTarget({ repoMode: "all", currentRemoteSpec: "org/app" });
+  assert.equal(t2.mode, "all");
+  assert.equal(t2.repo, "");
+  assert.equal(t2.isCrossRepo, true);
+
+  // Explicit switch to picked repo
+  const t3 = resolveForgeRepoTarget({ repoMode: "repo", selectedRepo: "gitlab.example.com/dept/sub/sdk", currentRemoteSpec: "gitlab.example.com/dept/app" });
+  assert.equal(t3.mode, "repo");
+  assert.equal(t3.repo, "gitlab.example.com/dept/sub/sdk");
+  assert.equal(t3.label, "dept/sub/sdk");
+  assert.equal(shortRepoName("gitlab.example.com/dept/sub/sdk"), "dept/sub/sdk");
+
+  // No current remote and no cfgRepo -> graceful cross-repo fallback
+  const t4 = resolveForgeRepoTarget({ repoMode: "current", currentRemoteSpec: "", cfgRepo: "" });
+  assert.equal(t4.mode, "all");
+  assert.equal(t4.isCrossRepo, true);
+  assert.equal(t4.hasCurrentRemote, false);
+
+  // Repo normalizers & 1,000-repo search performance
+  const ghRepos = Array.from({ length: 500 }, (_, i) => normalizeGithubRepo({
+    full_name: `acme/service-${i}`,
+    private: i % 2 === 0,
+    default_branch: "main",
+    pushed_at: "2026-12-08T00:00:00Z",
+    html_url: `https://github.com/acme/service-${i}`,
+  }));
+  const glRepos = Array.from({ length: 500 }, (_, i) => normalizeGitlabRepo({
+    path_with_namespace: `dept/sub/project-${i}`,
+    visibility: "internal",
+    default_branch: "develop",
+    last_activity_at: "2026-12-08T00:00:00Z",
+    web_url: `https://gitlab.example.org/dept/sub/project-${i}`,
+  }, "gitlab.example.org"));
+  assert.equal(glRepos[0].spec, "gitlab.example.org/dept/sub/project-0");
+
+  const allRepos = [...ghRepos, ...glRepos];
+  const t0 = performance.now();
+  const hits = filterForgeRepos(allRepos, "sub project-42");
+  const dt = performance.now() - t0;
+  assert.ok(hits.some((r) => r.fullName === "dept/sub/project-42"));
+  assert.ok(dt < 10, `filterForgeRepos(1000) took ${dt.toFixed(2)}ms (budget <10ms)`);
 });

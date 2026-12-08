@@ -65,9 +65,8 @@ function fit() {
   ROW = Math.round(SIZE * (20 / 12));
   NUMBER = Math.round(SIZE * (44 / 12));
 }
-// The list of files: its width, the most files drawn, and the pane's width under which it
-// is left out.
-const LIST = 250, FILES = 500, NARROW = 700;
+// The list of files: its width, row height, and the pane's width under which it is left out.
+const LIST = 250, FILE_ROW = 25, NARROW = 700, LARGE_FILE_BYTES = 2 * 1024 * 1024;
 // Side by side by itself only in a pane at least this wide.
 const WIDE = 900;
 // Lines around a change, and "all of them" for the whole file.
@@ -107,6 +106,7 @@ export default class GitDiff extends View {
     this.pending = {};
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
+    this.fileScroll = VirtualListScrollHandle.new();
     this.seen = 0; this.req = null; this.groups = []; this.cur = null; this.doc = null; this.whole = false;
     this.mode = ["split", "unified"].includes(localStorage.getItem("mode")) ? localStorage.getItem("mode") : "auto";
     this.wrap = localStorage.getItem("wrap") !== "false";
@@ -298,8 +298,19 @@ export default class GitDiff extends View {
     let parsed, raw;
     try {
       if (s.kind === "work" && f.mark === "U") {
-        raw = await readTextFile(`${req.root}/${f.path}`, { on: req.on });
-        parsed = raw === null ? { note: "This file can't be shown (too large, or gone)" } : raw.includes("\0") ? { binary: true, hunks: [] } : diff.added(raw);
+        const fullPath = `${req.root}/${f.path}`;
+        const sz = await exec("sh", ["-c", 'stat -f%z "$1" 2>/dev/null || stat -c%s "$1" 2>/dev/null || echo 0', "gd-sz", fullPath], { on: req.on, timeout: 3000 }).catch(() => ({ stdout: "0" }));
+        const bytes = Number(String(sz?.stdout ?? "0").trim()) || 0;
+        if (bytes > LARGE_FILE_BYTES) {
+          const headRes = await exec("head", ["-c", "262144", fullPath], { on: req.on, timeout: 5000 }).catch(() => null);
+          raw = headRes?.code === 0 ? headRes.stdout : null;
+          parsed = raw === null ? { note: `大文件 (${(bytes / 1048576).toFixed(1)} MB) 无法预览` }
+            : raw.includes("\0") ? { binary: true, hunks: [] }
+              : { ...diff.added(raw), cut: true };
+        } else {
+          raw = await readTextFile(fullPath, { on: req.on });
+          parsed = raw === null ? { note: "This file can't be shown (too large, or gone)" } : raw.includes("\0") ? { binary: true, hunks: [] } : diff.added(raw);
+        }
       } else if (cur.group === "untracked") {
         const r = await this.gitOf(req, ["show", `${s.sha}^3:${f.path}`]);
         raw = r.stdout;
@@ -715,27 +726,43 @@ export default class GitDiff extends View {
   }
 
   list(t) {
-    const out = [];
-    let n = 0;
+    const rows = [];
     for (const g of this.groups) {
-      if (this.groups.length > 1 || g.id !== "files") out.push(div().h(24).flex_none().px(8).flex().items_center().text_size(11).text_color(t.dim).child(`${g.label.toUpperCase()} · ${g.files.length}`));
-      for (const f of g.files) {
-        if (++n > FILES) break;
-        const file = { ...f, group: g.id }, on = this.cur?.path === f.path && this.cur?.group === g.id, viewed = this.isViewed(file);
-        out.push(h_flex().id(`gd-f-${g.id}-${n}`).h(25).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer().tooltip(f.path)
-          .when(on, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { this.select(file, cx); this.handle.focus(); cx.notify(); })
-          .child(viewed ? svg(CHROME("check")).size(11).flex_none().text_color(t.ansi2) : div().w(11).flex_none())
-          .child(div().w(10).flex_none().text_size(11).text_color(markColor(t, f.mark)).child(f.mark))
-          .child(div().flex_none().max_w(150).truncate().text_color(viewed ? t.muted : t.foreground).child(base(f.path)))
-          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(parent(f.path)))
-          .child(this.counts(t, f)));
+      if (this.groups.length > 1 || g.id !== "files") {
+        rows.push({ kind: "hdr", key: `hdr:${g.id}`, label: `${g.label.toUpperCase()} · ${g.files.length}` });
+      }
+      for (let i = 0; i < g.files.length; i++) {
+        const f = g.files[i];
+        rows.push({ kind: "file", key: `f:${g.id}:${f.path}`, file: { ...f, group: g.id } });
       }
     }
-    if (n > FILES) out.push(div().px(8).h(22).text_size(11).text_color(t.dim).child(`and ${n - FILES} more`));
-    return div().w(LIST).flex_none().h_full().relative().border_r(1).border_color(t.border)
-      .child(v_flex().id("gd-files").absolute().inset_0().overflow_y_scroll().p(6).children(out))
-      .child(Scrollbar.vertical("gd-files").absolute().inset_0());
+    return div().w(LIST).flex_none().h_full().min_h(0).relative().overflow_hidden().border_r(1).border_color(t.border)
+      .child(div().absolute().inset_0()
+        .child(v_virtual_list("gd-files-vlist", rows.length, FILE_ROW, (i) => rows[i].key, (range) => {
+          const out = [];
+          for (let i = range.start; i < Math.min(rows.length, range.end); i++) {
+            const r = rows[i];
+            if (r.kind === "hdr") {
+              out.push(div().w_full().h(FILE_ROW).flex_none().px(8).flex().items_center().text_size(11).text_color(t.dim).child(r.label));
+            } else {
+              const file = r.file;
+              const on = this.cur?.path === file.path && this.cur?.group === file.group;
+              const viewed = this.isViewed(file);
+              out.push(h_flex().w_full().min_w(0).h(FILE_ROW).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
+                .when(on, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+                .child(viewed ? svg(CHROME("check")).size(11).flex_none().text_color(t.ansi2) : div().w(11).flex_none())
+                .child(div().w(10).flex_none().text_size(11).text_color(markColor(t, file.mark)).child(file.mark))
+                .child(div().flex_none().max_w(130).truncate().text_color(viewed ? t.muted : t.foreground).child(base(file.path)))
+                .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(parent(file.path)))
+                .child(this.counts(t, file)));
+            }
+          }
+          return out;
+        }).track_scroll(this.fileScroll).size_full().on_item_click((key, cx) => {
+          const r = rows.find((x) => x.key === key);
+          if (r?.kind === "file") { this.select(r.file, cx); this.handle.focus(); cx.notify(); }
+        })))
+      .child(Scrollbar.vertical("gd-files-vlist").viewport_from_layout().absolute().inset_0());
   }
 
   counts(t, file) {

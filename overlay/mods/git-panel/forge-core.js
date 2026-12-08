@@ -147,7 +147,7 @@ export function normalizeGithubPr(raw) {
   return {
     provider: "github",
     number: Number(p.number) || 0,
-    key: repo ? `gh-${repo}-${p.number}` : `gh-${p.number}`,
+    key: repo ? `gh-${repo}-${p.number}` : (urlStr ? `gh-${urlStr}` : `gh-${p.number}`),
     repo,
     refLabel: `#${p.number}`,
     title: String(p.title ?? ""),
@@ -236,7 +236,7 @@ export function normalizeGitlabMr(raw) {
   return {
     provider: "gitlab",
     number: Number(m.iid) || 0,
-    key: repo ? `gl-${repo}-${m.iid}` : `gl-${m.iid}`,
+    key: repo ? `gl-${repo}-${m.iid}` : (m.id ? `gl-id-${m.id}` : `gl-${m.iid}`),
     repo,
     refLabel: `!${m.iid}`,
     title: String(m.title ?? ""),
@@ -433,4 +433,101 @@ export function formatShortAge(iso) {
   if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
   if (diff < 2592000) return `${Math.floor(diff / 86400)}d`;
   return `${Math.floor(diff / 2592000)}mo`;
+}
+
+export function shortRepoName(repo) {
+  const s = String(repo ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  if (!s) return "";
+  const parts = s.split("/").filter(Boolean);
+  if (parts.length >= 3 && parts[0].includes(".")) return parts.slice(1).join("/");
+  return parts.join("/");
+}
+
+export function resolveSelectedItem(items, selectedKey, detail = null) {
+  if (!selectedKey) return null;
+  if (detail && detail.key === selectedKey) return detail;
+  if (!Array.isArray(items)) return null;
+  for (let i = 0; i < items.length; i++) {
+    if (items[i]?.key === selectedKey) return items[i];
+  }
+  return null;
+}
+
+export function normalizeGithubRepo(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const fullName = String(r.full_name || r.nameWithOwner || r.name || "").trim();
+  const name = String(r.name || fullName.split("/").pop() || "").trim();
+  return {
+    key: `gh-repo-${fullName}`,
+    provider: "github",
+    spec: fullName,
+    fullName,
+    name,
+    visibility: (r.private || r.isPrivate) ? "private" : "public",
+    defaultBranch: String(r.default_branch || r.defaultBranchRef?.name || "main"),
+    updatedAt: String(r.pushed_at || r.pushedAt || r.updated_at || r.updatedAt || ""),
+    url: String(r.html_url || r.url || ""),
+    archived: Boolean(r.archived || r.isArchived),
+  };
+}
+
+export function normalizeGitlabRepo(raw, host = "") {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const fullName = String(r.path_with_namespace || r.pathWithNamespace || r.name || "").trim();
+  const webUrl = String(r.web_url || r.url || "");
+  let h = String(host ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase();
+  if (!h && webUrl) {
+    const m = /^https?:\/\/([^/]+)/i.exec(webUrl);
+    if (m?.[1]) h = m[1].toLowerCase();
+  }
+  const spec = (!h || h === "gitlab.com") ? fullName : `${h}/${fullName}`;
+  return {
+    key: `gl-repo-${spec}`,
+    provider: "gitlab",
+    spec,
+    fullName,
+    name: String(r.name || fullName.split("/").pop() || "").trim(),
+    visibility: String(r.visibility || "private"),
+    defaultBranch: String(r.default_branch || "main"),
+    updatedAt: String(r.last_activity_at || r.updated_at || ""),
+    url: webUrl,
+    archived: Boolean(r.archived),
+  };
+}
+
+export function resolveForgeRepoTarget({ repoMode = "current", selectedRepo = "", currentRemoteSpec = "", cfgRepo = "" } = {}) {
+  const cur = String(currentRemoteSpec ?? "").trim();
+  const sel = String(selectedRepo ?? "").trim();
+  const cfg = String(cfgRepo ?? "").trim();
+  if (repoMode === "repo" && sel) {
+    return { mode: "repo", repo: sel, label: shortRepoName(sel), hasCurrentRemote: Boolean(cur), isCrossRepo: false };
+  }
+  if (repoMode === "all") {
+    return { mode: "all", repo: "", label: "全部仓库", hasCurrentRemote: Boolean(cur), isCrossRepo: true };
+  }
+  if (cur) {
+    return { mode: "current", repo: cur, label: shortRepoName(cur), hasCurrentRemote: true, isCrossRepo: false };
+  }
+  if (cfg) {
+    return { mode: "repo", repo: cfg, label: shortRepoName(cfg), hasCurrentRemote: false, isCrossRepo: false };
+  }
+  return { mode: "all", repo: "", label: "全部仓库", hasCurrentRemote: false, isCrossRepo: true };
+}
+
+export function filterForgeRepos(repos, query = "") {
+  const list = Array.isArray(repos) ? repos : [];
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return list;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    const hay = `${r.fullName ?? ""} ${r.spec ?? ""} ${r.defaultBranch ?? ""}`.toLowerCase();
+    let ok = true;
+    for (let j = 0; j < tokens.length; j++) {
+      if (!hay.includes(tokens[j])) { ok = false; break; }
+    }
+    if (ok) out.push(r);
+  }
+  return out;
 }

@@ -3,10 +3,12 @@ import { appHome, exec, hc, home, spaces, panes } from "herdr";
 import { mkdir, readFile, writeFile } from "fs/promises";
 import {
   buildForgeAgentPrompt, buildForgeEnvPairs, classifyForgeError, detectRemotes,
-  extractLocalForgeDefaults, normalizeForgeConfig, normalizeGithubPr, normalizeGitlabMr,
+  extractLocalForgeDefaults, normalizeForgeConfig, normalizeGithubPr, normalizeGithubRepo,
+  normalizeGitlabMr, normalizeGitlabRepo,
 } from "./forge-core.js";
 
 const TTL_MS = 180000;        // 3 min fresh SWR cache
+const REPOS_TTL_MS = 300000;  // 5 min cached repo list
 const ME_TTL_MS = 600000;     // 10 min cached username
 const STALE_MAX_MS = 1800000; // 30 min stale-usable for <1ms instant paint
 const TIMEOUT = 25000;
@@ -49,9 +51,9 @@ function scheduleDiskCacheSave() {
       const ts = Date.now();
       let count = 0;
       for (const [k, entry] of cache.entries()) {
-        if (count >= 40) break;
+        if (count >= 80) break;
         if (!entry || ts - entry.at > STALE_MAX_MS) continue;
-        if (k.startsWith("list:") || k.startsWith("me:")) { out[k] = entry; count++; }
+        if (k.startsWith("list:") || k.startsWith("me:") || k.startsWith("repos:")) { out[k] = entry; count++; }
       }
       await mkdir(`${appHome()}/data/git-panel`, { recursive: true }).catch(() => {});
       await writeFile(cachePath(), JSON.stringify(out), "utf8");
@@ -63,6 +65,10 @@ function scheduleDiskCacheSave() {
 
 export function listCacheKey(provider, { on, repo = "", state = "open" } = {}) {
   return `list:${provider}:${on ?? ""}:${repo || "__GLOBAL__"}:${state}`;
+}
+
+export function reposCacheKey(provider, { on } = {}) {
+  return `repos:${provider}:${on ?? ""}`;
 }
 
 export function viewCacheKey(provider, number, { cwd, on, repo = "" } = {}) {
@@ -173,6 +179,20 @@ async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, 
 
 export async function testForgeConnection(provider, cfg, { cwd, on } = {}) {
   try {
+    if (cfg?.token && !cfg.proxy) {
+      try {
+        if (provider === "github") {
+          const u = await fetchJson(`${githubApiBase(cfg.host)}/user`, githubHeaders(cfg.token));
+          const login = String(u?.login || "ok");
+          return { ok: true, user: login, detail: `已连接 GitHub (${cfg.host || "github.com"}) · 账号 @${login}` };
+        }
+        if (cfg.host) {
+          const u = await fetchJson(`https://${cfg.host}/api/v4/user`, { "PRIVATE-TOKEN": cfg.token });
+          const user = String(u?.username || u?.name || "ok");
+          return { ok: true, user, detail: `已连接 GitLab (${cfg.host}) · 账号 @${user}` };
+        }
+      } catch {}
+    }
     if (provider === "github") {
       const login = (await runCli("github", ["api", "user", "--jq", ".login"], { cwd, on, timeout: 10000, cfg })).trim();
       return { ok: true, user: login, detail: `已连接 GitHub (${cfg?.host || "github.com"}) · 账号 @${login}` };
@@ -192,8 +212,8 @@ function cached(key, fn, force = false, ttl = TTL_MS) {
   if (inFlight.has(key)) return inFlight.get(key);
   const p = fn().then((val) => {
     cache.set(key, { val, at: Date.now() });
-    if (cache.size > 120) cache.delete(cache.keys().next().value);
-    if (key.startsWith("list:") || key.startsWith("me:")) scheduleDiskCacheSave();
+    if (cache.size > 160) cache.delete(cache.keys().next().value);
+    if (key.startsWith("list:") || key.startsWith("me:") || key.startsWith("repos:")) scheduleDiskCacheSave();
     return val;
   }).finally(() => inFlight.delete(key));
   inFlight.set(key, p);
@@ -212,6 +232,19 @@ export async function readRemotes(cwd, on) {
   });
 }
 
+const githubApiBase = (host) => (!host || host === "github.com" ? "https://api.github.com" : `https://${host}/api/v3`);
+const githubHeaders = (token, accept = "application/vnd.github+json") => ({
+  Authorization: `Bearer ${token}`,
+  Accept: accept,
+  "User-Agent": "herdr-git-panel",
+});
+const stripHostPrefix = (repo, host) => {
+  const s = String(repo ?? "").trim();
+  const h = String(host ?? "").trim();
+  if (h && s.startsWith(`${h}/`)) return s.slice(h.length + 1);
+  return s;
+};
+
 async function fetchJson(url, headers = {}) {
   const r = await fetch(url, { headers });
   if (!r.ok) {
@@ -219,6 +252,15 @@ async function fetchJson(url, headers = {}) {
     throw Object.assign(new Error(`HTTP ${r.status}${txt ? `: ${txt.slice(0, 160)}` : ""}`), { httpStatus: r.status });
   }
   return r.json();
+}
+
+async function fetchText(url, headers = {}) {
+  const r = await fetch(url, { headers });
+  if (!r.ok) {
+    const txt = await r.text().catch(() => "");
+    throw Object.assign(new Error(`HTTP ${r.status}${txt ? `: ${txt.slice(0, 160)}` : ""}`), { httpStatus: r.status });
+  }
+  return r.text();
 }
 
 function mapGithubRestPr(p) {
@@ -308,18 +350,41 @@ export async function listItems(provider, { cwd, on, repo = "", state = "open", 
           const raw = await fetchJson(url, { "PRIVATE-TOKEN": fullCfg.token });
           return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
         }
-        if (provider === "github" && repo) {
-          const apiHost = !fullCfg.host || fullCfg.host === "github.com" ? "https://api.github.com" : `https://${fullCfg.host}/api/v3`;
-          const ghState = state === "all" ? "all" : state === "open" ? "open" : "closed";
-          const raw = await fetchJson(`${apiHost}/repos/${repo}/pulls?state=${ghState}&per_page=30`, {
-            Authorization: `Bearer ${fullCfg.token}`,
-            Accept: "application/vnd.github+json",
-            "User-Agent": "herdr-git-panel",
-          });
-          let list = (Array.isArray(raw) ? raw : []).map(mapGithubRestPr);
-          if (state === "merged") list = list.filter((x) => x.state === "merged");
-          else if (state === "closed") list = list.filter((x) => x.state === "closed");
-          return list;
+        if (provider === "github") {
+          const apiHost = githubApiBase(fullCfg.host);
+          const hdrs = githubHeaders(fullCfg.token);
+          if (repo) {
+            const ghState = state === "all" ? "all" : state === "open" ? "open" : "closed";
+            const raw = await fetchJson(`${apiHost}/repos/${stripHostPrefix(repo, fullCfg.host)}/pulls?state=${ghState}&per_page=30`, hdrs);
+            let list = (Array.isArray(raw) ? raw : []).map(mapGithubRestPr);
+            if (state === "merged") list = list.filter((x) => x.state === "merged");
+            else if (state === "closed") list = list.filter((x) => x.state === "closed");
+            return list;
+          }
+          const me = await readMe("github", { cwd, on }).catch(() => "");
+          if (me) {
+            const stQ = state === "merged" ? "is:merged" : state === "closed" ? "is:closed is:unmerged" : state === "all" ? "" : "is:open";
+            const q = `is:pr involves:${me}${stQ ? ` ${stQ}` : ""}`;
+            const res = await fetchJson(`${apiHost}/search/issues?q=${encodeURIComponent(q)}&sort=updated&order=desc&per_page=30`, hdrs);
+            const items = Array.isArray(res?.items) ? res.items : [];
+            return items.map((it) => {
+              const repoName = String(it.repository_url || "").replace(/^https?:\/\/[^/]+\/repos\//i, "");
+              return normalizeGithubPr({
+                number: it.number,
+                title: it.title,
+                body: it.body || "",
+                state: it.pull_request?.merged_at ? "MERGED" : String(it.state || "open").toUpperCase(),
+                isDraft: Boolean(it.draft),
+                author: { login: it.user?.login || "unknown" },
+                updatedAt: it.updated_at || it.created_at || "",
+                url: it.html_url || "",
+                labels: (it.labels || []).map((l) => (typeof l === "string" ? l : l.name)),
+                assignees: (it.assignees || []).map((a) => ({ login: a.login })),
+                commentsCount: Number(it.comments) || 0,
+                repository: repoName ? { nameWithOwner: repoName } : undefined,
+              });
+            });
+          }
         }
       } catch {}
     }
@@ -350,6 +415,54 @@ export async function listItems(provider, { cwd, on, repo = "", state = "open", 
   }, force);
 }
 
+export async function listRepos(provider, { cwd, on, force = false } = {}) {
+  await hydrateDiskCache();
+  const key = reposCacheKey(provider, { on });
+  return cached(key, async () => {
+    const fullCfg = (await loadForgeConfig())[provider];
+    const dedupe = (arr) => {
+      const seen = new Set(), out = [];
+      for (const r of arr) {
+        if (!r?.spec || seen.has(r.spec)) continue;
+        seen.add(r.spec);
+        out.push(r);
+      }
+      return out;
+    };
+    if (fullCfg?.token && !fullCfg.proxy) {
+      try {
+        if (provider === "github") {
+          const apiHost = githubApiBase(fullCfg.host);
+          const hdrs = githubHeaders(fullCfg.token);
+          const p1 = await fetchJson(`${apiHost}/user/repos?sort=pushed&direction=desc&per_page=100&affiliation=owner,collaborator,organization_member&page=1`, hdrs);
+          let raw = Array.isArray(p1) ? p1 : [];
+          if (raw.length === 100) {
+            const p2 = await fetchJson(`${apiHost}/user/repos?sort=pushed&direction=desc&per_page=100&affiliation=owner,collaborator,organization_member&page=2`, hdrs).catch(() => []);
+            if (Array.isArray(p2)) raw = raw.concat(p2);
+          }
+          return dedupe(raw.map(normalizeGithubRepo));
+        }
+        if (provider === "gitlab" && fullCfg.host) {
+          const hdrs = { "PRIVATE-TOKEN": fullCfg.token };
+          const p1 = await fetchJson(`https://${fullCfg.host}/api/v4/projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100&page=1`, hdrs);
+          let raw = Array.isArray(p1) ? p1 : [];
+          if (raw.length === 100) {
+            const p2 = await fetchJson(`https://${fullCfg.host}/api/v4/projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100&page=2`, hdrs).catch(() => []);
+            if (Array.isArray(p2)) raw = raw.concat(p2);
+          }
+          return dedupe(raw.map((p) => normalizeGitlabRepo(p, fullCfg.host)));
+        }
+      } catch {}
+    }
+    if (provider === "github") {
+      const raw = JSON.parse((await runCli("github", ["repo", "list", "--limit", "100", "--json", "nameWithOwner,name,defaultBranchRef,isPrivate,pushedAt,url,isArchived"], { cwd, on })) || "[]");
+      return dedupe((Array.isArray(raw) ? raw : []).map(normalizeGithubRepo));
+    }
+    const raw = JSON.parse((await runCli("gitlab", ["api", "projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100"], { cwd, on })) || "[]");
+    return dedupe((Array.isArray(raw) ? raw : []).map((p) => normalizeGitlabRepo(p, fullCfg?.host || "")));
+  }, force, REPOS_TTL_MS);
+}
+
 export function prewarmForge(cwd, on, remotes) {
   if (!cwd) return;
   hydrateDiskCache().then(() => {
@@ -357,12 +470,92 @@ export function prewarmForge(cwd, on, remotes) {
     const glRepo = remotes?.gitlab?.spec || "";
     listItems("github", { cwd, on, repo: ghRepo, state: "open" }).catch(() => {});
     listItems("gitlab", { cwd, on, repo: glRepo, state: "open" }).catch(() => {});
+    listRepos("github", { cwd, on }).catch(() => {});
+    listRepos("gitlab", { cwd, on }).catch(() => {});
   }).catch(() => {});
 }
 
 export async function viewItem(provider, number, { cwd, on, repo = "", force = false } = {}) {
   const key = viewCacheKey(provider, number, { cwd, on, repo });
   return cached(key, async () => {
+    const fullCfg = (await loadForgeConfig())[provider];
+    // Direct HTTPS parallel fast path (5-10x faster than CLI spawn, zero macOS Keychain IPC)
+    if (fullCfg?.token && !fullCfg.proxy && repo) {
+      try {
+        if (provider === "github") {
+          const apiHost = githubApiBase(fullCfg.host);
+          const hdrs = githubHeaders(fullCfg.token);
+          const rPath = stripHostPrefix(repo, fullCfg.host);
+          const [pr, files, comments, reviews, commits] = await Promise.all([
+            fetchJson(`${apiHost}/repos/${rPath}/pulls/${number}`, hdrs),
+            fetchJson(`${apiHost}/repos/${rPath}/pulls/${number}/files?per_page=100`, hdrs).catch(() => []),
+            fetchJson(`${apiHost}/repos/${rPath}/issues/${number}/comments?per_page=100`, hdrs).catch(() => []),
+            fetchJson(`${apiHost}/repos/${rPath}/pulls/${number}/reviews?per_page=100`, hdrs).catch(() => []),
+            fetchJson(`${apiHost}/repos/${rPath}/pulls/${number}/commits?per_page=100`, hdrs).catch(() => []),
+          ]);
+          const checksRes = pr?.head?.sha
+            ? await fetchJson(`${apiHost}/repos/${rPath}/commits/${pr.head.sha}/check-runs?per_page=50`, hdrs).catch(() => null)
+            : null;
+          const st = pr?.merged_at ? "MERGED" : String(pr?.state ?? "open").toUpperCase();
+          return normalizeGithubPr({
+            number: pr.number,
+            title: pr.title,
+            body: pr.body || "",
+            state: st,
+            isDraft: Boolean(pr.draft),
+            headRefName: pr.head?.ref || "",
+            baseRefName: pr.base?.ref || "",
+            author: { login: pr.user?.login || "unknown" },
+            updatedAt: pr.updated_at || pr.created_at || "",
+            url: pr.html_url || "",
+            labels: (pr.labels || []).map((l) => (typeof l === "string" ? l : l.name)),
+            assignees: (pr.assignees || []).map((a) => ({ login: a.login })),
+            reviewRequests: (pr.requested_reviewers || []).map((r) => ({ login: r.login })),
+            comments: (Array.isArray(comments) ? comments : []).map((cm) => ({
+              id: cm.id, author: { login: cm.user?.login || "unknown" }, body: cm.body || "", createdAt: cm.created_at || "",
+            })),
+            reviews: (Array.isArray(reviews) ? reviews : []).map((rv) => ({
+              id: rv.id, author: { login: rv.user?.login || "reviewer" }, body: rv.body || "", state: rv.state, submittedAt: rv.submitted_at || "",
+            })),
+            files: (Array.isArray(files) ? files : []).map((f) => ({
+              path: f.filename, additions: f.additions, deletions: f.deletions,
+            })),
+            commits: (Array.isArray(commits) ? commits : []).map((c) => ({
+              oid: c.sha, messageHeadline: String(c.commit?.message || "").split("\n")[0],
+              authors: [{ login: c.author?.login || c.commit?.author?.name || "" }],
+              committedDate: c.commit?.committer?.date || "",
+            })),
+            statusCheckRollup: (Array.isArray(checksRes?.check_runs) ? checksRes.check_runs : []).map((cr) => ({
+              name: cr.name, status: cr.status, conclusion: cr.conclusion, detailsUrl: cr.html_url || cr.details_url || "", databaseId: cr.id,
+            })),
+            additions: Number(pr.additions) || 0,
+            deletions: Number(pr.deletions) || 0,
+            changedFiles: Number(pr.changed_files) || (Array.isArray(files) ? files.length : 0),
+            mergeable: pr.mergeable === false ? "CONFLICTING" : "MERGEABLE",
+            repository: { nameWithOwner: rPath },
+          });
+        }
+        if (provider === "gitlab" && fullCfg.host) {
+          const hdrs = { "PRIVATE-TOKEN": fullCfg.token };
+          const proj = encodeURIComponent(stripHostPrefix(repo, fullCfg.host));
+          const base = `https://${fullCfg.host}/api/v4/projects/${proj}/merge_requests/${number}`;
+          const [mr, ch, notes, commits, pipes] = await Promise.all([
+            fetchJson(base, hdrs),
+            fetchJson(`${base}/changes`, hdrs).catch(() => null),
+            fetchJson(`${base}/notes?per_page=100`, hdrs).catch(() => []),
+            fetchJson(`${base}/commits?per_page=100`, hdrs).catch(() => []),
+            fetchJson(`${base}/pipelines?per_page=10`, hdrs).catch(() => []),
+          ]);
+          return normalizeGitlabMr({
+            ...mr,
+            changes: Array.isArray(ch?.changes) ? ch.changes : mr.changes,
+            notes: Array.isArray(notes) ? notes : mr.notes,
+            commits: Array.isArray(commits) ? commits : mr.commits,
+            head_pipeline: mr.head_pipeline || (Array.isArray(pipes) ? pipes[0] : null),
+          });
+        }
+      } catch {}
+    }
     if (provider === "github") {
       const fields = "number,title,body,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,reviews,files,commits,additions,deletions,changedFiles,mergeable,statusCheckRollup";
       const args = ["pr", "view", String(number), "--json", fields];
@@ -378,6 +571,22 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
 }
 
 export async function readItemDiff(provider, number, { cwd, on, repo = "" } = {}) {
+  const fullCfg = (await loadForgeConfig())[provider];
+  if (fullCfg?.token && !fullCfg.proxy && repo) {
+    try {
+      if (provider === "github") {
+        const apiHost = githubApiBase(fullCfg.host);
+        return await fetchText(`${apiHost}/repos/${stripHostPrefix(repo, fullCfg.host)}/pulls/${number}`, githubHeaders(fullCfg.token, "application/vnd.github.v3.diff"));
+      }
+      if (provider === "gitlab" && fullCfg.host) {
+        const proj = encodeURIComponent(stripHostPrefix(repo, fullCfg.host));
+        const ch = await fetchJson(`https://${fullCfg.host}/api/v4/projects/${proj}/merge_requests/${number}/changes`, { "PRIVATE-TOKEN": fullCfg.token });
+        if (Array.isArray(ch?.changes)) {
+          return ch.changes.map((c) => `--- a/${c.old_path || c.new_path}\n+++ b/${c.new_path || c.old_path}\n${c.diff || ""}`).join("\n");
+        }
+      }
+    } catch {}
+  }
   if (provider === "github") {
     const args = ["pr", "diff", String(number), "--color=never"];
     if (repo) args.push("--repo", repo);

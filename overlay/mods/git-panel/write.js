@@ -84,18 +84,25 @@ export async function gather({ root, on, staged, head, fresh, read }) {
   const range = staged ? ["--cached"] : head ? ["HEAD"] : [];
   const plain = ["--no-ext-diff", "--no-textconv", "--no-color"];
   const [stat, diff, log] = await Promise.all([
-    git(["diff", ...plain, "--stat=100", ...range]),
+    git(["diff", ...plain, "--stat=100,80", ...range]),
     git(["diff", ...plain, ...range]),
     head ? git(["log", "--no-merges", `-n${EARLIER}`, "--format=%s%n%b%x1e"]) : Promise.resolve({ code: 0, stdout: "" }),
   ]);
   if (diff.code !== 0) return { error: diff.stderr.trim() || "git diff failed" };
   // Files git doesn't have yet are in no diff: their text is read, as far as it is text.
+  // Cap at 40 untracked files so 50,000 untracked build files never stall AI commit generation.
   let added = "", room = FILES_MOST;
-  for (const path of staged ? [] : fresh) {
+  const freshList = staged ? [] : (Array.isArray(fresh) ? fresh : []);
+  const freshCap = Math.min(freshList.length, 40);
+  for (let i = 0; i < freshCap; i++) {
+    const path = freshList[i];
     let text = null;
     if (room > 0) text = await read(`${root}/${path}`).catch(() => null);
     if (text === null || text.includes("\0")) added += `--- new file: ${path} (not shown)\n`;
     else { const part = cut(text, Math.min(FILE_MOST, room)); room -= part.length; added += `--- new file: ${path}\n${part}\n`; }
+  }
+  if (freshList.length > freshCap) {
+    added += `--- ... and ${freshList.length - freshCap} more untracked files\n`;
   }
   const earlier = log.stdout.split("\x1e").map((m) => m.trim()).filter(Boolean)
     .map((m) => { const [subject, ...body] = m.split("\n"); const rest = body.join("\n").trim(); return rest ? `${subject}\n\n${cut(rest, BODY_MOST)}` : subject; });

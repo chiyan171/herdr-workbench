@@ -5,6 +5,36 @@ const cmpName = (a, b) => {
   return al < bl ? -1 : al > bl ? 1 : a < b ? -1 : a > b ? 1 : 0;
 };
 
+export function collectNodePaths(node, stageableOnly = false) {
+  if (!node) return [];
+  const cacheField = stageableOnly ? "_stagePaths" : "_paths";
+  if (node[cacheField]) return node[cacheField];
+  const out = [];
+  const stack = [node];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (cur.files) {
+      for (let i = 0; i < cur.files.length; i++) {
+        const f = cur.files[i].file;
+        if (!stageableOnly || f.mark !== "!") out.push(f.path);
+      }
+    }
+    if (cur.dirs) {
+      for (let i = cur.dirs.length - 1; i >= 0; i--) stack.push(cur.dirs[i]);
+    }
+  }
+  node[cacheField] = out;
+  return out;
+}
+
+function attachLazyPaths(obj, node) {
+  Object.defineProperties(obj, {
+    paths: { enumerable: true, get() { return collectNodePaths(node, false); } },
+    stagePaths: { enumerable: true, get() { return collectNodePaths(node, true); } },
+  });
+  return obj;
+}
+
 function sortAndCompact(node) {
   const dirs = [];
   for (const child of node.dirs.values()) {
@@ -16,36 +46,36 @@ function sortAndCompact(node) {
   // Compact single-child empty directory chains (e.g. src/components/ui)
   if (node.path && files.length === 0 && dirs.length === 1) {
     const only = dirs[0];
-    return {
+    const compacted = {
       type: "dir",
       name: `${node.name}/${only.name}`,
       path: only.path,
       dirs: only.dirs,
       files: only.files,
       fileCount: only.fileCount,
+      stageableCount: only.stageableCount,
       add: only.add,
       del: only.del,
-      paths: only.paths,
-      stagePaths: only.stagePaths,
     };
+    return attachLazyPaths(compacted, compacted);
   }
 
-  let fileCount = files.length, add = 0, del = 0;
-  const paths = [], stagePaths = [];
-  for (const d of dirs) {
+  let fileCount = files.length, stageableCount = 0, add = 0, del = 0;
+  for (let i = 0; i < dirs.length; i++) {
+    const d = dirs[i];
     fileCount += d.fileCount;
+    stageableCount += d.stageableCount;
     add += d.add;
     del += d.del;
-    for (const p of d.paths) paths.push(p);
-    for (const p of d.stagePaths) stagePaths.push(p);
   }
-  for (const f of files) {
-    add += f.file.add > 0 ? f.file.add : 0;
-    del += f.file.del > 0 ? f.file.del : 0;
-    paths.push(f.file.path);
-    if (f.file.mark !== "!") stagePaths.push(f.file.path);
+  for (let i = 0; i < files.length; i++) {
+    const ff = files[i].file;
+    if (ff.add > 0) add += ff.add;
+    if (ff.del > 0) del += ff.del;
+    if (ff.mark !== "!") stageableCount++;
   }
-  return { type: "dir", name: node.name, path: node.path, dirs, files, fileCount, add, del, paths, stagePaths };
+  const built = { type: "dir", name: node.name, path: node.path, dirs, files, fileCount, stageableCount, add, del };
+  return attachLazyPaths(built, built);
 }
 
 export function buildChangeTree(files) {
@@ -85,7 +115,7 @@ export function flattenChangeTree(nodes, collapsedSet = null, scopePrefix = "") 
       if (n.type === "dir") {
         const key = `d:${scopePrefix}${n.path}`;
         const collapsed = Boolean(collapsedSet?.has(key));
-        out.push({
+        out.push(attachLazyPaths({
           type: "dir",
           key,
           path: n.path,
@@ -93,11 +123,10 @@ export function flattenChangeTree(nodes, collapsedSet = null, scopePrefix = "") 
           depth,
           collapsed,
           fileCount: n.fileCount,
+          stageableCount: n.stageableCount ?? n.fileCount,
           add: n.add,
           del: n.del,
-          paths: n.paths,
-          stagePaths: n.stagePaths,
-        });
+        }, n));
         if (!collapsed) {
           if (n.dirs.length) walk(n.dirs, depth + 1);
           if (n.files.length) walk(n.files, depth + 1);

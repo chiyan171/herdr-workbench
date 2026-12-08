@@ -4,8 +4,9 @@
 // Nothing here touches the app, so it runs under `node`: test a change to it there, against
 // what a real `git diff` prints.
 
-// The most lines of one file's diff that are kept, and the longest line.
-export const MOST = 6000, LONG = 2000;
+// The most lines of one file's diff that are kept, the longest line, and the max raw bytes
+// scanned before stopping (prevents O(fileSize) split() stalls on 20MB-100MB diffs).
+export const MOST = 6000, LONG = 2000, MAX_PARSE_BYTES = 2 * 1024 * 1024;
 
 // Text draws a tab as nothing: each is padded to the next 4-column stop.
 export const untab = (text) => (text.includes("\t") ? text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4)) : text);
@@ -13,11 +14,19 @@ export const showLine = (text) => untab(text.length > LONG ? `${text.slice(0, LO
 
 // A file's diff as git prints it: { hunks, binary, cut }. A hunk is { old, next (the line
 // numbers it starts at), note (what git says after the @@), lines: [{ kind: " " | "+" | "-",
-// text }] }. `cut`: the diff was longer than MOST lines.
+// text }] }. `cut`: the diff was longer than MOST lines or MAX_PARSE_BYTES.
 export function parse(text, originals = false, capture = false) {
   const out = { hunks: [], binary: false, cut: false, conflict: false, oldBlob: null, header: [] };
-  let hunk = null, count = 0;
-  for (const line of text.split("\n")) {
+  if (!text) return out;
+  const len = text.length;
+  let hunk = null, count = 0, pos = 0;
+  while (pos <= len) {
+    if (pos >= MAX_PARSE_BYTES) { out.cut = true; break; }
+    let end = text.indexOf("\n", pos);
+    const hasNl = end >= 0;
+    if (!hasNl) end = len;
+    const line = text.slice(pos, end);
+    pos = hasNl ? end + 1 : len + 1;
     // A file with Windows line ends: the \r is not something to show.
     const raw = line.endsWith("\r") ? line.slice(0, -1) : line;
     // A file in conflict is compared with both sides at once: not a diff this can draw.
@@ -49,11 +58,26 @@ export function parse(text, originals = false, capture = false) {
   return out;
 }
 
-// A file git doesn't have yet, as one hunk of added lines.
+// A file git doesn't have yet, as one hunk of added lines (streaming indexOf scan).
 export function added(text) {
-  const all = text.replace(/\r?\n$/, "").split(/\r?\n/);
-  const lines = all.slice(0, MOST).map((l) => ({ kind: "+", text: showLine(l) }));
-  return { hunks: text ? [{ old: 0, oldCount: 0, next: 1, nextCount: all.length, note: "", lines }] : [], binary: false, cut: all.length > MOST };
+  if (!text) return { hunks: [], binary: false, cut: false };
+  let len = text.length;
+  if (len > 0 && text.charCodeAt(len - 1) === 10) {
+    len--;
+    if (len > 0 && text.charCodeAt(len - 1) === 13) len--;
+  }
+  const lines = [];
+  let pos = 0, cut = false;
+  while (pos <= len) {
+    if (lines.length >= MOST || pos >= MAX_PARSE_BYTES) { cut = true; break; }
+    let end = text.indexOf("\n", pos);
+    if (end < 0 || end > len) end = len;
+    const rawEnd = end > pos && text.charCodeAt(end - 1) === 13 ? end - 1 : end;
+    lines.push({ kind: "+", text: showLine(text.slice(pos, rawEnd)) });
+    if (end >= len) break;
+    pos = end + 1;
+  }
+  return { hunks: [{ old: 0, oldCount: 0, next: 1, nextCount: lines.length, note: "", lines }], binary: false, cut };
 }
 
 // Use the patch Git printed, including tabs, CRLF and the missing-newline marker.

@@ -142,6 +142,29 @@ function discardCollision(deleted, entries, ignoreCase) {
   return null;
 }
 
+// Split large path lists into safe argv chunks to prevent macOS/Linux E2BIG (ARG_MAX) crashes
+// when staging or unstaging 10,000-50,000+ files at once.
+export function chunkPaths(paths, maxBytes = 64000, maxCount = 500) {
+  if (!Array.isArray(paths) || paths.length === 0) return [];
+  const chunks = [];
+  let cur = [], bytes = 0;
+  for (let i = 0; i < paths.length; i++) {
+    const p = String(paths[i] ?? "");
+    if (!p) continue;
+    // Conservative UTF-8 byte estimate (3 bytes per UTF-16 code unit + null terminator)
+    const pBytes = p.length * 3 + 1;
+    if (cur.length > 0 && (cur.length >= maxCount || bytes + pBytes > maxBytes)) {
+      chunks.push(cur);
+      cur = [];
+      bytes = 0;
+    }
+    cur.push(p);
+    bytes += pBytes;
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks;
+}
+
 // Runs a request. Resolves with { error }, or with {} or { note } (something to say).
 export async function perform(r) {
   const at = { cwd: r.root, on: r.on };
@@ -200,9 +223,23 @@ export async function perform(r) {
       case "stash-apply": return done(await write(["stash", "apply", r.ref]), "The stash could not be applied");
       case "stash-pop": return done(await write(["stash", "pop", r.ref]), "The stash could not be applied");
       case "stash-drop": return done(await write(["stash", "drop", r.ref]), "The stash could not be dropped");
-      case "stage": return done(await write(r.paths?.length ? ["add", "-A", "--", ...r.paths] : ["add", "-A"]), "It could not be staged");
+      case "stage": {
+        if (!r.paths?.length) return done(await write(["add", "-A"]), "It could not be staged");
+        for (const batch of chunkPaths(r.paths)) {
+          const res = await write(["add", "-A", "--", ...batch]);
+          if (res.code !== 0) return done(res, "It could not be staged");
+        }
+        return {};
+      }
       // `reset` and not `restore --staged`: it also works before the first commit.
-      case "unstage": return done(await write(r.paths?.length ? ["reset", "-q", "--", ...r.paths] : ["reset", "-q"]), "It could not be unstaged");
+      case "unstage": {
+        if (!r.paths?.length) return done(await write(["reset", "-q"]), "It could not be unstaged");
+        for (const batch of chunkPaths(r.paths)) {
+          const res = await write(["reset", "-q", "--", ...batch]);
+          if (res.code !== 0) return done(res, "It could not be unstaged");
+        }
+        return {};
+      }
       case "discard": {
         // Nothing is thrown away: the file's changes become a stash, which can be applied
         // again. All of them, what is staged too: the file is as the last commit has it. Not
