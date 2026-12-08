@@ -7,7 +7,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { openXlsxWorkbook, parseDelimitedBuffer } from "./ooxml.mjs";
+import { openXlsxWorkbook, parseDelimitedBuffer, parseDocxBuffer, parsePptxBuffer } from "./ooxml.mjs";
 import {
   CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS,
   MAC_FONTS_TAG, macFonts, needsRegistryWrite, sheetsFromHtml, sizeFromBytes,
@@ -311,6 +311,81 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
   throw new Error(`Unsupported daemon format: .${ext}`);
 }
 
+const FAST_INSTANT_EXTS = new Set(["docx", "docm", "pptx", "pptm", "ppsx", "rtf"]);
+
+function parseRtfBuffer(buf) {
+  const raw = buf.toString("latin1");
+  let out = "", depth = 0, skipDepth = -1;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "{") {
+      depth++;
+      const ahead = raw.slice(i + 1, i + 24);
+      if (skipDepth < 0 && /^\\(?:\*|fonttbl|colortbl|stylesheet|info|pict|object|header|footer|listtable|listoverridetable)\b/.test(ahead)) {
+        skipDepth = depth;
+      }
+      continue;
+    }
+    if (ch === "}") {
+      if (depth === skipDepth) skipDepth = -1;
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (skipDepth >= 0) continue;
+    if (ch === "\\") {
+      const next = raw[i + 1];
+      if (!next) break;
+      if (next === "\\" || next === "{" || next === "}") { out += next; i++; continue; }
+      if (next === "~") { out += " "; i++; continue; }
+      if (next === "'" && /^[0-9a-fA-F]{2}$/.test(raw.slice(i + 2, i + 4))) {
+        const b = parseInt(raw.slice(i + 2, i + 4), 16);
+        out += b >= 32 && b < 127 ? String.fromCharCode(b) : "";
+        i += 3;
+        continue;
+      }
+      const m = /^\\([a-zA-Z]+)(-?\d+)?[ ]?/.exec(raw.slice(i));
+      if (m) {
+        const word = m[1], param = m[2] != null ? Number(m[2]) : null;
+        if (word === "par" || word === "line") out += "\n\n";
+        else if (word === "tab") out += "\t";
+        else if (word === "u" && param != null) {
+          const cp = param < 0 ? param + 65536 : param;
+          if (cp > 0 && cp <= 0x10ffff) out += String.fromCodePoint(cp);
+          i += m[0].length - 1;
+          if (raw[i + 1] === "?") i++;
+          continue;
+        }
+        i += m[0].length - 1;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (ch !== "\r" && ch !== "\n") out += ch;
+  }
+  return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim() || "(Empty RTF document)";
+}
+
+async function fastPreviewDocument(filePath, { keyOverride = null } = {}) {
+  const st = await fsp.stat(filePath).catch(() => null);
+  if (!st || !st.isFile()) throw new Error("File not found");
+  const ext = extOf(filePath);
+  if (!FAST_INSTANT_EXTS.has(ext)) return { state: "unsupported" };
+  const key = keyOverride || keyOf(filePath, st);
+  // If exact page 1 is already cached, skip fast text preview so /open returns exact pages immediately.
+  if (exists(path.join(cacheDir, `${key}.p1.png`)) && exists(path.join(cacheDir, `${key}.pages`))) {
+    return { state: "cached" };
+  }
+  const fastKey = `fast:${key}`;
+  const hit = memGet(fastKey);
+  if (hit) return hit;
+  const buf = await fsp.readFile(filePath);
+  const text = ext === "rtf" ? parseRtfBuffer(buf)
+    : (ext === "pptx" || ext === "pptm" || ext === "ppsx") ? parsePptxBuffer(buf)
+    : parseDocxBuffer(buf);
+  return memSet(fastKey, { state: "ready", kind: "markdown", fast: true, upgrading: true, text, key, size: st.size });
+}
+
 // Low-priority background prewarm queue (preempted by interactive /open)
 let activeInteractive = 0;
 let prewarmRunning = false;
@@ -347,6 +422,7 @@ async function pumpPrewarm() {
 
 const token = crypto.randomBytes(24).toString("hex");
 let idleTimer = null;
+let warmBootTimer = null;
 const touchIdle = () => {
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = setTimeout(() => shutdown(0), IDLE_MS);
@@ -354,6 +430,7 @@ const touchIdle = () => {
 };
 
 function shutdown(code = 0) {
+  if (warmBootTimer) { clearTimeout(warmBootTimer); warmBootTimer = null; }
   try { if (warmLoProc && !warmLoProc.killed) warmLoProc.kill("SIGTERM"); } catch {}
   try { fs.unlinkSync(stateFile); } catch {}
   try { server.close(); } catch {}
@@ -403,6 +480,14 @@ const server = http.createServer(async (req, res) => {
       send(200, { ok: true });
       setTimeout(() => shutdown(0), 10);
       return;
+    }
+    if (req.method === "POST" && req.url === "/fast") {
+      const body = await readJson(req);
+      if (typeof body.path !== "string" || !body.path) return send(400, { error: "Missing path" });
+      const result = await fastPreviewDocument(body.path, {
+        keyOverride: typeof body.keyOverride === "string" && body.keyOverride ? body.keyOverride : null,
+      });
+      return send(200, result);
     }
     if (req.method === "POST" && req.url === "/open") {
       const body = await readJson(req);
@@ -457,4 +542,11 @@ server.listen(0, "127.0.0.1", async () => {
   await fsp.writeFile(tmp, JSON.stringify({ v: 1, pid: process.pid, port, token }), { mode: 0o600 });
   await fsp.rename(tmp, stateFile);
   touchIdle();
+  if (SOFFICE && !process.env.DOCVIEW_NO_EAGER_LO) {
+    warmBootTimer = setTimeout(() => {
+      warmBootTimer = null;
+      ensureLoSetup().then(() => ensureWarmSoffice()).catch(() => {});
+    }, 2500);
+    warmBootTimer.unref?.();
+  }
 });

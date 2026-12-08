@@ -531,3 +531,109 @@ export function filterForgeRepos(repos, query = "") {
   }
   return out;
 }
+
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "tif", "tiff", "heic", "avif"]);
+const DOC_EXTS = new Set(["pdf", "doc", "docx", "docm", "dotx", "rtf", "odt", "xls", "xlsx", "xlsm", "xlsb", "ods", "ppt", "pptx", "pptm", "ppsx", "odp", "csv", "tsv", "hwp", "hwpx"]);
+const HTML_EXTS = new Set(["html", "htm"]);
+const TEXT_EXTS = new Set(["md", "markdown", "txt", "json", "yaml", "yml", "xml", "log", "diff", "patch", "sql", "sh", "bash", "zsh", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "rs", "go", "java", "c", "cc", "cpp", "h", "hpp", "css", "scss", "toml", "ini", "conf", "env"]);
+const MEDIA_EXTS = new Set(["mp4", "mov", "webm", "m4v", "mp3", "wav", "m4a", "ogg"]);
+const ARCHIVE_EXTS = new Set(["zip", "tar", "gz", "tgz", "7z", "rar"]);
+
+export function normalizeForgeMarkdown(text) {
+  let s = String(text ?? "").replace(/\r\n?/g, "\n");
+  if (!s.trim()) return "";
+  // Convert HTML <img> tags to Markdown image syntax
+  s = s.replace(/<img\b[^>]*>/gi, (tag) => {
+    const src = /\bsrc=["']([^"']+)["']/i.exec(tag)?.[1] ?? "";
+    const alt = /\balt=["']([^"']*)["']/i.exec(tag)?.[1] ?? "";
+    return src ? `![${alt || "image"}](${src})` : "";
+  });
+  // Convert <a href="...">label</a> to Markdown links
+  s = s.replace(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href, label) => {
+    const clean = String(label ?? "").replace(/<[^>]+>/g, "").trim() || href;
+    return `[${clean}](${href})`;
+  });
+  // Convert <br> and <details>/<summary> cleanly
+  s = s.replace(/<br\s*\/?>/gi, "\n");
+  s = s.replace(/<summary[^>]*>([\s\S]*?)<\/summary>/gi, (_m, inner) => `\n**${String(inner ?? "").replace(/<[^>]+>/g, "").trim()}**\n`);
+  s = s.replace(/<\/?details[^>]*>/gi, "\n");
+  return s.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function classifyAttachmentExt(ext, isImgSyntax, url) {
+  if (IMAGE_EXTS.has(ext)) return "image";
+  if (DOC_EXTS.has(ext)) return "doc";
+  if (HTML_EXTS.has(ext)) return "html";
+  if (TEXT_EXTS.has(ext)) return "text";
+  if (MEDIA_EXTS.has(ext)) return "media";
+  if (ARCHIVE_EXTS.has(ext)) return "archive";
+  if (isImgSyntax || /user-attachments\/assets\//i.test(url)) return "image";
+  return "";
+}
+
+function resolveAttachmentUrl(rawUrl, { provider = "", host = "", repo = "", webUrl = "" } = {}) {
+  const u = String(rawUrl ?? "").trim().replace(/^<|>$/g, "");
+  if (!u || /^(?:mailto:|javascript:|data:|#)/i.test(u)) return "";
+  if (/^https?:\/\//i.test(u)) return u;
+  // Derive origin and repo path from webUrl or host/repo
+  let origin = "";
+  let repoPath = String(repo ?? "").trim().replace(/^\/+|\/+$/g, "");
+  const wm = /^(https?:\/\/[^/]+)/i.exec(String(webUrl ?? ""));
+  if (wm) origin = wm[1];
+  else if (host) origin = `https://${String(host).replace(/^https?:\/\//i, "").replace(/\/.*$/, "")}`;
+  else if (provider === "github") origin = "https://github.com";
+  else if (provider === "gitlab") origin = "https://gitlab.com";
+  if (!origin) return "";
+  const hostBare = origin.replace(/^https?:\/\//i, "");
+  if (repoPath.startsWith(`${hostBare}/`)) repoPath = repoPath.slice(hostBare.length + 1);
+  if (u.startsWith("//")) return `https:${u}`;
+  if (u.startsWith("/uploads/")) {
+    return repoPath ? `${origin}/${repoPath}${u}` : `${origin}${u}`;
+  }
+  if (u.startsWith("/")) return `${origin}${u}`;
+  return repoPath ? `${origin}/${repoPath}/${u}` : `${origin}/${u}`;
+}
+
+export function extractForgeAttachments(markdown, ctx = {}) {
+  const s = String(markdown ?? "");
+  if (!s) return [];
+  const found = [];
+  const seen = new Set();
+  const add = (rawUrl, label, isImgSyntax) => {
+    const url = resolveAttachmentUrl(rawUrl, ctx);
+    if (!url || seen.has(url)) return;
+    const cleanPath = url.split(/[?#]/)[0];
+    const base = (() => { try { return decodeURIComponent(cleanPath.split("/").filter(Boolean).pop() || ""); } catch { return cleanPath.split("/").filter(Boolean).pop() || ""; } })();
+    const dot = base.lastIndexOf(".");
+    const ext = dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
+    const kind = classifyAttachmentExt(ext, isImgSyntax, url);
+    const isForgeUpload = /\/uploads\/|user-attachments\/files\/|user-attachments\/assets\//i.test(url);
+    if (!kind && !isForgeUpload) return;
+    seen.add(url);
+    const name = (label && !/^https?:\/\//i.test(label) && label.length <= 80 ? label : base) || "attachment";
+    found.push({
+      url,
+      rawUrl: String(rawUrl ?? ""),
+      name,
+      ext: ext || (kind === "image" ? "png" : ""),
+      kind: kind || "doc",
+      isImage: (kind || "") === "image",
+    });
+  };
+  // 1. Markdown images ![alt](url)
+  for (const m of s.matchAll(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g)) add(m[2], m[1], true);
+  // 2. HTML <img src="...">
+  for (const m of s.matchAll(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)) {
+    const alt = /\balt=["']([^"']*)["']/i.exec(m[0])?.[1] ?? "";
+    add(m[1], alt, true);
+  }
+  // 3. Markdown links [label](url) (excluding images already matched)
+  for (const m of s.matchAll(/(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g)) add(m[2], m[1], false);
+  // 4. HTML <a href="...">label</a>
+  for (const m of s.matchAll(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+    add(m[1], String(m[2] ?? "").replace(/<[^>]+>/g, "").trim(), false);
+  }
+  // 5. Bare URLs with attachment extensions or forge upload paths
+  for (const m of s.matchAll(/(?<![("'=])(https?:\/\/[^\s<>)"']+)/gi)) add(m[1], "", false);
+  return found;
+}

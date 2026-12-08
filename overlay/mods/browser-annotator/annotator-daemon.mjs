@@ -275,6 +275,16 @@ export async function createAnnotatorDaemon({
         msg.error ? p.rej(new Error(msg.error.message)) : p.res(msg.result);
         return;
       }
+      if (msg.method === "Page.frameNavigated" && !msg.params?.frame?.parentId) {
+        if (!hiddenTargets.has(target.id)) {
+          setTimeout(() => {
+            if (ws.readyState === 1 && !hiddenTargets.has(target.id)) {
+              send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
+            }
+          }, 120);
+        }
+        return;
+      }
       if (msg.method === "Runtime.bindingCalled" && msg.params?.name === "__herdrAnnotatorBridge") {
         let req;
         try { req = JSON.parse(msg.params.payload); } catch { return; }
@@ -370,8 +380,11 @@ export async function createAnnotatorDaemon({
       const body = req.method === "POST" ? await readJsonBody(req) : {};
       if (req.method === "POST" && u.pathname === "/attach") {
         const tabs = await listCdpTargets(homeDir);
+        const matchUrl = String(body.urlMatch || "");
+        const matchTitle = String(body.titleMatch || "");
         const target = tabs.find((t) => t.id === body.targetId)
-          ?? (body.urlMatch ? tabs.find((t) => t.url.includes(body.urlMatch)) : null)
+          ?? (matchUrl ? tabs.find((t) => String(t.url || "").includes(matchUrl)) : null)
+          ?? (matchTitle ? tabs.find((t) => String(t.title || "").includes(matchTitle)) : null)
           ?? tabs[0];
         if (!target) return sendJson(404, { error: "未找到运行中的浏览器标签页，请先打开网页或 HTML" });
         hiddenTargets.delete(target.id);
@@ -385,6 +398,7 @@ export async function createAnnotatorDaemon({
         }
         const tabs = await listCdpTargets(homeDir);
         const matchText = String(body.urlMatch || "");
+        const titleText = String(body.titleMatch || "");
         const decodedMatch = (() => { try { return decodeURIComponent(matchText); } catch { return matchText; } })();
         const target = tabs.find((t) => t.id === body.targetId)
           ?? (matchText ? tabs.find((t) => {
@@ -392,6 +406,7 @@ export async function createAnnotatorDaemon({
             const dUrl = (() => { try { return decodeURIComponent(uStr); } catch { return uStr; } })();
             return uStr.includes(matchText) || dUrl.includes(decodedMatch) || String(t.title || "").includes(decodedMatch);
           }) : null)
+          ?? (titleText ? tabs.find((t) => String(t.title || "").includes(titleText)) : null)
           ?? tabs[0];
         if (!target) return sendJson(404, { error: "未找到运行中的浏览器标签页，请先打开网页或 HTML" });
         if (mode === "hide") {

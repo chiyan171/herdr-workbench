@@ -8,6 +8,7 @@ import {
   detectLiveSessionIds,
   isDirMatch,
   mergeParkedSessions,
+  prepareSessions,
 } from "../overlay/mods/session-manager/core.js";
 import { collectSessions } from "../overlay/mods/session-manager/session-index.mjs";
 
@@ -154,4 +155,47 @@ test("SM6: session-index.mjs collectSessions returns valid v2 schema and core en
   const shown = buildSessionRows({ sessions: mixed, liveIds: new Set(), scope: "project", projectDir: "/home/dev/proj-a", homeDir: "/home/dev", showSubagents: true, nowMs: now });
   assert.equal(shown.stats.total, 2);
   assert.equal(shown.stats.filteredTotal, 2);
+});
+
+// SM7: 50ms QuickJS render-budget stress test (2000 sessions + 40 terminals -> <15ms)
+test("SM7: prepareSessions + O(T) detectLiveSessionIds + buildSessionRows stay well under 50ms budget for 2000 sessions", () => {
+  const homeDir = "/home/dev";
+  const agents = ["claude", "antigravity", "codex", "opencode", "pi"];
+  const hb = Array.from({ length: 2000 }, (_, i) => ({
+    id: `sess-${String(i).padStart(5, "0")}`,
+    agent: agents[i % agents.length],
+    title: `Feature task #${i} performance verification`,
+    directory: `${homeDir}/proj-${i % 20}`,
+    timestamp: new Date(Date.UTC(2026, 11, 8, 0, 0, 0) - i * 60000).toISOString(),
+    is_subagent: i % 7 === 0,
+    resume_command: [agents[i % agents.length], "--resume", `sess-${String(i).padStart(5, "0")}`],
+  }));
+  const terms = Array.from({ length: 40 }, (_, i) => ({
+    command: `claude --resume sess-${String(i * 10).padStart(5, "0")}`,
+    foreground: { argv: ["claude", "--resume", `sess-${String(i * 10).padStart(5, "0")}`] },
+    argv: ["claude", "--resume", `sess-${String(i * 10).padStart(5, "0")}`],
+    title: `Live tab ${i}`,
+  }));
+
+  const prepared = prepareSessions(hb, null, homeDir);
+  const knownIdSet = new Set(prepared.map((s) => s.id));
+  const live = detectLiveSessionIds(terms, knownIdSet);
+  const facets = buildProjectFacets(prepared, live, homeDir);
+
+  const t0 = performance.now();
+  const live2 = detectLiveSessionIds(terms, knownIdSet);
+  const plan = buildSessionRows({
+    sessions: prepared,
+    liveIds: live2,
+    scope: "all",
+    agent: "claude",
+    query: "performance",
+    homeDir,
+    projectFacetsOverride: facets,
+    nowMs: Date.UTC(2026, 11, 8, 1, 0, 0),
+  });
+  const dt = performance.now() - t0;
+  assert.equal(live2.size, 40);
+  assert.ok(plan.rows.length > 0);
+  assert.ok(dt < 25, `2000-session render plan took ${dt.toFixed(2)}ms (budget <25ms)`);
 });

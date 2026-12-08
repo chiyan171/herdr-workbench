@@ -21,6 +21,7 @@ export default class DocView extends View {
     this.tab = p.tab ?? null; this.standalone = !this.tab && Boolean(p.file); this.ownTab = null; this.ownTabKey = null; this.lastOpenAt = 0; this.token = 0; this.reloadSeq = 0;
     this.file = null; this.fileStamp = null; this.preview = { state: "idle" };
     this.fastBackup = null; this.exactBackup = null; this.preferFast = false; this.table = null;
+    this._mdSrc = null; this._mdNorm = "";
     this.viewer = new Viewer(copies++); this.viewer.onFlip = (dir, cx) => this.turn(dir, cx);
     this.strip = { box: null, key: null, thumbs: null, scroll: ScrollHandle.new(), go: (n, cx) => this.go(n, cx) };
     this.focus = cx.focus_handle(); this.sheet = new SheetView(); this.sheetTabs = ScrollHandle.new(); this.agent = { terminal: null };
@@ -236,11 +237,14 @@ export default class DocView extends View {
     const body = p.state === "idle" ? div().flex_1().p(16).text_color(t.dim).child("Click any Office, PDF, or CSV file in Files to preview.")
       : p.state === "loading" ? div().flex_1().p(14).text_color(t.dim).child(`${p.label ?? "Loading"}…`)
       : p.state === "error" ? v_flex().flex_1().p(14).gap(10).items_start().text_color(t.dim).child(div().child(p.message)).child(this.btn("dv-open-err", "Open in default app", (cx) => this.act("open", cx), t))
-      : p.kind === "markdown" ? v_flex().flex_1().min_h(0).child(div().id("docview-md-wrap").flex_1().min_h(0).overflow_y_scrollbar().px(28).py(22).child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(TextView.markdown("docview-md", normalizeMarkdownForPreview(p.text)).selectable(true)))))
+      : p.kind === "markdown" ? (() => {
+        if (this._mdSrc !== p.text) { this._mdSrc = p.text; this._mdNorm = normalizeMarkdownForPreview(p.text); }
+        return v_flex().flex_1().min_h(0).child(div().id("docview-md-wrap").flex_1().min_h(0).overflow_y_scrollbar().px(28).py(22).child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(TextView.markdown("docview-md", this._mdNorm).selectable(true)))))
         .when(Boolean(p.fast || this.exactBackup), (el) => el.child(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
           .child(div().flex_1().text_color(t.dim).child(p.upgrading ? "Instant Preview · Rendering exact pages…" : "Fast Text Preview"))
           .when(Boolean(this.exactBackup), (b) => b.child(this.btn("dv-exact", "Exact Pages", (cx) => this.act("exact", cx), t, true)))
-          .child(this.btn("dv-agent-md", "Ask agent", (cx) => this.act("agent", cx), t))))
+          .child(this.btn("dv-agent-md", "Ask agent", (cx) => this.act("agent", cx), t))));
+      })()
       : p.kind === "text" ? (this.code ? Editor.new(this.code).flex_1().min_h(0) : div().flex_1())
       : p.kind === "sheet" ? this.renderSheet(p, t) : this.renderPages(p, t);
     return v_flex().id("docview").track_focus(this.focus).size_full().min_h(0).rounded(10).overflow_hidden()

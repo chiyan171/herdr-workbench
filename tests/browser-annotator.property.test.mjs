@@ -13,6 +13,7 @@ import {
   parseAgentTerminals,
 } from "../overlay/mods/browser-annotator/annotator-core.js";
 import { createAnnotatorDaemon } from "../overlay/mods/browser-annotator/annotator-daemon.mjs";
+import { extractWebMatchHint, isWebTab } from "../overlay/mods/tabs-names/tab-tools.js";
 
 const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
 
@@ -135,4 +136,24 @@ test("BA3: real annotator-daemon enforces 401 auth, 400 malformed JSON, PNG save
     daemon.close(false);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("BA4: LAN IPs normalize to http://, online URLs normalize to https://, and isWebTab detects online/LAN tabs", () => {
+  const lanA = [192, 168, 1, 10].join(".");
+  const lanB = [10, 0, 0, 5].join(".");
+  const lanC = [172, 16, 5, 4].join(".");
+  assert.deepEqual(normalizeTargetUrl(`${lanA}:8080/portal`), { kind: "url", target: `http://${lanA}:8080/portal` });
+  assert.deepEqual(normalizeTargetUrl(`${lanB}:3000`), { kind: "url", target: `http://${lanB}:3000` });
+  assert.deepEqual(normalizeTargetUrl(`${lanC}/app`), { kind: "url", target: `http://${lanC}/app` });
+  assert.deepEqual(normalizeTargetUrl("devbox.local:8080"), { kind: "url", target: "http://devbox.local:8080" });
+  assert.deepEqual(normalizeTargetUrl("www.baidu.com"), { kind: "url", target: "https://www.baidu.com" });
+
+  // Online & LAN web tabs are recognized by isWebTab
+  assert.equal(isWebTab("t1", [{ url: "https://www.baidu.com", title: "百度一下，你就知道" }], {}, { id: "t1", name: "百度一下，你就知道" }), true);
+  assert.equal(isWebTab("t2", [{ title: `${lanA}:8080` }], {}, { id: "t2", name: `${lanA}:8080` }), true);
+  assert.equal(isWebTab("t3", [{ program: { key: "zsh", name: "zsh" }, title: "zsh" }], {}, { id: "t3", name: "Terminal" }), false);
+
+  const hint = extractWebMatchHint(null, [{ url: "https://www.baidu.com", title: "百度一下，你就知道" }], { name: "百度一下" });
+  assert.equal(hint.urlMatch, "https://www.baidu.com");
+  assert.equal(hint.titleMatch, "百度一下，你就知道");
 });

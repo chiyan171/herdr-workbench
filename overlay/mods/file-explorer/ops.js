@@ -38,10 +38,9 @@ const pendingOpens = new Map();
 const OPEN_DEDUPE_MS = 1200;
 
 // Open a local HTML file in its own dedicated top-level terminal-browser tab (deduplicated per space).
-export async function openHtmlBrowserTab({ path, on = null }) {
+export function openHtmlBrowserTab({ path, on = null }) {
   const sp = spaces().find(s => s.active);
-  if (liveHtmlAvail === null) liveHtmlAvail = await exec("test", ["-x", BROWSER_BIN], { timeout: 1500 }).then(r => r.code === 0, () => false);
-  if (on || sp?.machine || !liveHtmlAvail) { openFileTab("file-editor", { path, on, forceEditor: true }); return; }
+  if (on || sp?.machine || liveHtmlAvail === false) { openFileTab("file-editor", { path, on, forceEditor: true }); return; }
   const key = `${sp?.id ?? ""}\nhtml-browser\n${path}`;
   const existing = shared("herdr.fileTabs")?.[key];
   if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
@@ -52,6 +51,9 @@ export async function openHtmlBrowserTab({ path, on = null }) {
   pendingOpens.set(key, Date.now());
   setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
   run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", BROWSER_BIN, "open", path] });
+  if (liveHtmlAvail === null) {
+    exec("test", ["-x", BROWSER_BIN], { timeout: 1500 }).then((r) => { liveHtmlAvail = r.code === 0; }, () => { liveHtmlAvail = false; });
+  }
 }
 
 // Open a file in its own dedicated top-level Herdr tab (deduplicated per space).

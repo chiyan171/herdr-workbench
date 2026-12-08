@@ -88,33 +88,45 @@ function argvRunsSession(argv, id) {
   return false;
 }
 
-// Scan live Herdr terminals and map sessionId -> terminal for instant live detection & jump-to-tab.
+// Scan live Herdr terminals and map sessionId -> terminal in O(T * avg_argv) instead of O(T * S).
+// Eliminates 40,000+ scans per render frame that caused 50ms QuickJS `interrupted` errors.
 export function detectLiveSessionIds(terminalsList, knownIds = null) {
   const live = new Map();
   if (!Array.isArray(terminalsList) || !terminalsList.length) return live;
-  const idList = knownIds ? [...knownIds] : null;
+  const knownSet = knownIds ? (knownIds instanceof Set ? knownIds : new Set(knownIds)) : null;
   for (let i = 0; i < terminalsList.length; i++) {
     const t = terminalsList[i];
     if (!t || (t.state && t.state !== "live")) continue;
-    const front = Array.isArray(t.foreground?.argv) ? t.foreground.argv.map(String) : [];
-    const argv = Array.isArray(t.argv) ? t.argv.map(String) : [];
+    const front = Array.isArray(t.foreground?.argv) ? t.foreground.argv : null;
+    const argv = Array.isArray(t.argv) ? t.argv : null;
     const checkArgv = (arr) => {
-      if (!arr.length) return;
-      if (idList) {
-        for (let k = 0; k < idList.length; k++) {
-          const id = idList[k];
-          if (!live.has(id) && argvRunsSession(arr, id)) live.set(id, t);
+      if (!arr || !arr.length) return;
+      const hasFork = arr.includes("--fork-session");
+      if (knownSet) {
+        for (let j = 0; j < arr.length; j++) {
+          const tok = String(arr[j] ?? "");
+          if (!tok) continue;
+          if (knownSet.has(tok)) {
+            if (hasFork && j > 0 && arr[j - 1] === "--resume") continue;
+            if (!live.has(tok)) live.set(tok, t);
+          } else {
+            const eq = tok.indexOf("=");
+            if (eq > 0) {
+              const val = tok.slice(eq + 1);
+              if (knownSet.has(val) && !live.has(val)) live.set(val, t);
+            }
+          }
         }
         return;
       }
-      // Heuristic extraction of session IDs following known flags
       for (let j = 0; j < arr.length; j++) {
-        const cur = arr[j];
+        const cur = String(arr[j] ?? "");
         if ((cur === "--resume" || cur === "--conversation" || cur === "--session" || cur === "resume" || cur === "-r") && arr[j + 1]) {
-          const id = arr[j + 1];
-          if (!(cur === "--resume" && arr.includes("--fork-session"))) live.set(id, t);
-        } else if (/^--(?:resume|conversation|session)=(.+)$/.test(cur)) {
-          live.set(cur.split("=")[1], t);
+          const id = String(arr[j + 1]);
+          if (!(cur === "--resume" && hasFork)) live.set(id, t);
+        } else if (cur.startsWith("--resume=") || cur.startsWith("--conversation=") || cur.startsWith("--session=")) {
+          const val = cur.slice(cur.indexOf("=") + 1);
+          if (val) live.set(val, t);
         }
       }
     };
@@ -171,6 +183,24 @@ export function mergeParkedSessions(hbSessions, parkedDb) {
   return list;
 }
 
+// Pre-compute normalized directory, project label, timestamp, and lowercase search haystack
+// ONCE on async data load so render() does zero per-session regexes or string allocations.
+export function prepareSessions(hbSessions, parkedDb, homeDir = "") {
+  const list = mergeParkedSessions(hbSessions, parkedDb);
+  const h = normalizeDir(homeDir);
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    const normDir = normalizeDir(s.directory) || "(Unknown)";
+    const { name, tidy } = projectLabel(normDir, h);
+    s._normDir = normDir;
+    s._projName = name;
+    s._projTidy = tidy;
+    s._tsMs = parseSessionTimeMs(s);
+    s._searchHay = `${s.title ?? ""} ${s.original_title ?? ""} ${s.directory ?? ""} ${name} ${s.agent ?? ""} ${agentMeta(s.agent).label} ${s.id ?? ""}`.toLowerCase();
+  }
+  return list;
+}
+
 export function buildAgentFacets(sessions) {
   const map = new Map();
   for (let i = 0; i < sessions.length; i++) {
@@ -187,17 +217,18 @@ export function buildProjectFacets(sessions, liveIds = null, activeProjectDir = 
   const activeNorm = normalizeDir(activeProjectDir);
   for (let i = 0; i < sessions.length; i++) {
     const s = sessions[i];
-    const dir = normalizeDir(s.directory) || "(Unknown)";
+    const dir = s._normDir || normalizeDir(s.directory) || "(Unknown)";
     let f = map.get(dir);
     if (!f) {
-      const { name, tidy } = projectLabel(dir, homeDir);
+      const name = s._projName ?? projectLabel(dir, homeDir).name;
+      const tidy = s._projTidy ?? projectLabel(dir, homeDir).tidy;
       f = { dir, name, tidy, count: 0, liveCount: 0, pinnedCount: 0, latestMs: 0, isCurrent: Boolean(activeNorm && isDirMatch(dir, activeNorm, homeDir)) };
       map.set(dir, f);
     }
     f.count++;
     if (liveIds?.has(s.id)) f.liveCount++;
     if (s.pinned) f.pinnedCount++;
-    const ts = parseSessionTimeMs(s);
+    const ts = s._tsMs ?? parseSessionTimeMs(s);
     if (ts > f.latestMs) f.latestMs = ts;
   }
   return [...map.values()].sort((a, b) => {
@@ -214,8 +245,7 @@ function tokenize(q) {
 
 function matchesSession(s, tokens, homeDir) {
   if (!tokens.length) return true;
-  const { name } = projectLabel(s.directory, homeDir);
-  const hay = `${s.title ?? ""} ${s.original_title ?? ""} ${s.directory ?? ""} ${name} ${s.agent ?? ""} ${agentMeta(s.agent).label} ${s.id ?? ""}`.toLowerCase();
+  const hay = s._searchHay ?? `${s.title ?? ""} ${s.original_title ?? ""} ${s.directory ?? ""} ${projectLabel(s.directory, homeDir).name} ${s.agent ?? ""} ${agentMeta(s.agent).label} ${s.id ?? ""}`.toLowerCase();
   for (let i = 0; i < tokens.length; i++) {
     if (!hay.includes(tokens[i])) return false;
   }
@@ -236,6 +266,7 @@ export function buildSessionRows({
   foldedProjects = null,
   homeDir = "",
   nowMs = Date.now(),
+  projectFacetsOverride = null,
 } = {}) {
   const tokens = tokenize(query);
   const searching = tokens.length > 0;
@@ -270,7 +301,7 @@ export function buildSessionRows({
   }
 
   const agentFacets = buildAgentFacets(scoped);
-  const projectFacets = buildProjectFacets(visiblePool, liveSet, projectDir, homeDir);
+  const projectFacets = Array.isArray(projectFacetsOverride) ? projectFacetsOverride : buildProjectFacets(visiblePool, liveSet, projectDir, homeDir);
 
   const filtered = scoped.filter((s) => {
     if (agentFilter && s.agent !== agentFilter) return false;
@@ -285,7 +316,7 @@ export function buildSessionRows({
     if (al !== bl) return bl - al;
     const ap = a.pinned ? 1 : 0, bp = b.pinned ? 1 : 0;
     if (ap !== bp) return bp - ap;
-    return parseSessionTimeMs(b) - parseSessionTimeMs(a);
+    return (b._tsMs ?? parseSessionTimeMs(b)) - (a._tsMs ?? parseSessionTimeMs(a));
   });
 
   const rows = [];

@@ -26,22 +26,54 @@ export function activeHtmlForTab(fileTabs, tabId) {
   return null;
 }
 
-export function isWebTab(selectedTabId, selectedPanes, fileTabs) {
+const WEB_URL_RE = /(?:https?:\/\/|localhost:\d+|127\.0\.0\.1(?::\d+)?|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|www\.[a-z0-9-]+\.[a-z]{2,})/i;
+
+export function isWebTab(selectedTabId, selectedPanes, fileTabs, selectedTab = null) {
   if (!selectedTabId) return false;
   if (activeHtmlForTab(fileTabs, selectedTabId)) return true;
+  if (selectedTab && typeof selectedTab.name === "string" && (selectedTab.name.startsWith("🌐 ") || WEB_URL_RE.test(selectedTab.name))) return true;
   if (!Array.isArray(selectedPanes)) return false;
   for (let i = 0; i < selectedPanes.length; i++) {
     const p = selectedPanes[i];
     if (!p) continue;
     const key = String(p.program?.key ?? "").toLowerCase();
     const name = String(p.program?.name ?? "").toLowerCase();
-    if (key.includes("terminal-browser") || name.includes("terminal-browser")) return true;
+    const mod = String(p.mod ?? "").toLowerCase();
+    if (key.includes("terminal-browser") || name.includes("terminal-browser") || key === "browser" || mod === "browser" || mod === "webview") return true;
+    if (typeof p.url === "string" && p.url.trim()) return true;
     const argv = Array.isArray(p.argv) ? p.argv.join(" ") : "";
     const fgArgv = Array.isArray(p.foreground?.argv) ? p.foreground.argv.join(" ") : "";
     if (argv.includes("terminal-browser") || fgArgv.includes("terminal-browser")) return true;
-    if (typeof p.title === "string" && p.title.startsWith("🌐 ")) return true;
+    if (typeof p.title === "string" && (p.title.startsWith("🌐 ") || WEB_URL_RE.test(p.title))) return true;
   }
   return false;
+}
+
+export function extractWebMatchHint(activeHtml, selectedPanes, selectedTab = null) {
+  let urlMatch = activeHtml?.path ? activeHtml.path.split("/").pop() : "";
+  let titleMatch = "";
+  if (Array.isArray(selectedPanes)) {
+    for (let i = 0; i < selectedPanes.length; i++) {
+      const p = selectedPanes[i];
+      if (!p) continue;
+      if (!urlMatch && typeof p.url === "string" && p.url.trim()) urlMatch = p.url.trim();
+      const argStr = [
+        ...(Array.isArray(p.argv) ? p.argv : []),
+        ...(Array.isArray(p.foreground?.argv) ? p.foreground.argv : []),
+      ].join(" ");
+      if (!urlMatch) {
+        const m = WEB_URL_RE.exec(argStr);
+        if (m) urlMatch = m[0];
+      }
+      if (!titleMatch && typeof p.title === "string" && p.title.trim()) {
+        titleMatch = p.title.replace(/^🌐\s*/, "").trim();
+      }
+    }
+  }
+  if (!titleMatch && typeof selectedTab?.name === "string" && selectedTab.name.trim()) {
+    titleMatch = selectedTab.name.replace(/^🌐\s*/, "").trim();
+  }
+  return { urlMatch, titleMatch };
 }
 
 export function indexPanesByTab(allPanes) {

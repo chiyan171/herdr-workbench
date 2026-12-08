@@ -734,3 +734,47 @@ export async function sendItemToActiveAgent(item, { intent = "review", failedLog
   if (r.code !== 0) throw new Error((r.stderr || r.stdout || "hc send 失败").trim());
   return target;
 }
+
+function hashShort(str) {
+  let h = 2166136261;
+  const s = String(str ?? "");
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function safeAttachName(name, ext) {
+  let base = String(name ?? "file").replace(/[\\/:*?"<>|\r\n]+/g, "_").replace(/^\.+/, "").slice(0, 64) || "file";
+  if (ext && !base.toLowerCase().endsWith(`.${ext.toLowerCase()}`)) base = `${base}.${ext}`;
+  return base;
+}
+
+export async function downloadForgeAttachment(provider, attachment, { cwd, on } = {}) {
+  const url = String(attachment?.url ?? "").trim();
+  if (!/^https?:\/\//i.test(url)) throw new Error("无效的附件地址");
+  const fullCfg = (await loadForgeConfig())[provider] ?? {};
+  const dir = `${appHome()}/data/git-panel/attachments`;
+  const fileName = `${hashShort(url)}-${safeAttachName(attachment.name, attachment.ext)}`;
+  const localPath = `${dir}/${fileName}`;
+  const relPath = `data/git-panel/attachments/${fileName}`;
+  const exists = await exec("test", ["-s", localPath], { timeout: 1500 }).catch(() => null);
+  if (exists?.code === 0) return { localPath, relPath };
+
+  await mkdir(dir, { recursive: true }).catch(() => {});
+  const urlHost = (/^https?:\/\/([^/:]+)/i.exec(url)?.[1] ?? "").toLowerCase();
+  const cfgHost = String(fullCfg.host || (provider === "github" ? "github.com" : "")).toLowerCase();
+  const sameHost = Boolean(urlHost && cfgHost && (urlHost === cfgHost || (provider === "github" && (urlHost === "github.com" || urlHost === "api.github.com" || urlHost === "raw.githubusercontent.com"))));
+  const args = ["-fsSL", "--max-time", "30", "-o", `${localPath}.tmp`];
+  if (sameHost && fullCfg.token) {
+    if (provider === "gitlab") args.push("-H", `PRIVATE-TOKEN: ${fullCfg.token}`);
+    else args.push("-H", `Authorization: Bearer ${fullCfg.token}`);
+  }
+  if (fullCfg.proxy) args.push("--proxy", fullCfg.proxy);
+  args.push(url);
+  const r = await exec("curl", args, { cwd: home(), timeout: 35000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+  if (r.code !== 0) {
+    await exec("rm", ["-f", `${localPath}.tmp`], { timeout: 1500 }).catch(() => {});
+    throw new Error((r.stderr || `下载附件失败 (exit ${r.code})`).trim().slice(0, 180));
+  }
+  await exec("mv", ["-f", `${localPath}.tmp`, localPath], { timeout: 2000 });
+  return { localPath, relPath };
+}

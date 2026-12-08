@@ -3,6 +3,12 @@ const DEFAULT = "default", REVEAL = "reveal";
 export const labels = { macos: "Reveal in Finder", windows: "Show in File Explorer", linux: "Show in File Manager" };
 const code = { command: "code", args: ["{repo}", "{path}"], at: ["{repo}", "--goto", "{path}:{line}:{column}"] };
 export const presets = {
+  "codebuddy-cn": { id: "codebuddy-cn", label: "CodeBuddy CN", targets: ["file", "folder"], launch: {
+    macos: [{ bundle: "com.tencent.codebuddycn", name: "CodeBuddy CN" }],
+  } },
+  "ego-lite": { id: "ego-lite", label: "ego lite", targets: ["file", "folder"], launch: {
+    macos: [{ bundle: "com.citrolabs.ego.lite", name: "ego lite" }],
+  } },
   vscode: { id: "vscode", label: "VS Code", targets: ["file", "folder"], launch: {
     macos: [code, { bundle: "com.microsoft.VSCode", name: "Visual Studio Code", repo: true }], linux: [code], windows: [code],
   } },
@@ -13,7 +19,8 @@ export const presets = {
     macos: [{ bundle: "com.apple.TextEdit", name: "TextEdit" }],
   } },
 };
-export const defaults = Object.values(presets);
+export const defaultPresetIds = ["codebuddy-cn", "ego-lite"];
+export const defaults = defaultPresetIds.map((id) => presets[id]);
 
 const words = (list) => Array.isArray(list) && list.every((s) => typeof s === "string" && s.length > 0);
 
@@ -35,7 +42,9 @@ export function config(text) {
     if (!launch || typeof launch !== "object" || !Object.keys(launch).length) throw new Error(`${id} needs a launch entry for at least one OS`);
     const plans = Object.entries(launch).map(([os, spec]) => {
       if (!Object.hasOwn(labels, os) || !spec) throw new Error(`${id} has an invalid launch platform`);
-      if (os === "macos" && typeof spec.bundle === "string" && spec.bundle && !spec.command) return [os, [{ bundle: spec.bundle }]];
+      if (os === "macos" && typeof spec.bundle === "string" && spec.bundle && !spec.command) {
+        return [os, [{ bundle: spec.bundle, ...(typeof spec.name === "string" && spec.name.trim() ? { name: spec.name.trim() } : {}) }]];
+      }
       if (typeof spec.command !== "string" || !spec.command.trim() || !words(spec.args) || (spec.at !== undefined && !words(spec.at))) throw new Error(`${id} needs a command and an arguments array for ${os}`);
       return [os, [{ command: spec.command, args: spec.args, at: spec.at }]];
     });

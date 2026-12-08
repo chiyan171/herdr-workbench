@@ -269,6 +269,8 @@ export default class Files extends View {
     }
     this.handle = cx.focus_handle();
     this.scroll = ScrollHandle.new();
+    this.treeScroll = VirtualListScrollHandle.new();
+    this.treePlanCache = null;
     const savedMode = (() => { try { return localStorage.getItem(DOC_KEYS.mode); } catch { return null; } })();
     const savedSort = readStore(DOC_KEYS.sort, null);
     this.doc = {
@@ -960,56 +962,46 @@ export default class Files extends View {
     cx.notify();
   }
 
-  // `s`: what every row needs. { dark, parent: the folder's name, ignored: it is inside an
-  // ignored folder, git: marks from the enclosing repo, shown: the row to highlight (shown()) }
-  rows(prefix, depth, out, t, s) {
-    if (out.length >= TOTAL || depth > 40) return out;
-    const d = this.drag, aim = this.over?.dir ?? null;
-    for (const entry of this.entries.get(prefix) ?? []) {
-      if (out.length >= TOTAL) break;
-      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path);
-      const absolute = ops.under(this.root, path);
-      const git = s.git, nested = entry.repo && open ? this.nestedGit.get(path) : null;
-      const change = git.marks[absolute];
-      // A folder's own mark (a submodule) counts as a change inside it.
-      let mark = (entry.dir ? git.changed[absolute] : null) ?? change?.mark;
-      if (nested?.rootMark) mark = mix(mark, nested.rootMark);
-      const ignored = s.ignored || git.ignored.has(absolute);
-      const icon = entry.dir ? folderIcon(entry.name, s.parent, open, s.dark) : fileIcon(entry.name, s.parent, s.dark);
-      // A drop goes into the folder the pointer is on, or the one the file under it is in.
-      const into = entry.dir ? path : prefix;
-      const target = aim !== null && aim !== "" && ops.within(path, aim);
-      this.tree.push(path);
-      out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer()
-        .when(target, el => el.bg(path === aim ? t.selected : t.hover))
-        .when(!target && path === s.highlight, el => el.bg(t.selected))
-        .when(!target && path !== s.highlight, el => el.hover(st => st.bg(t.hover)))
-        .when(Boolean(d?.moving) && !d.out && d.path === path, el => el.opacity(0.5))
-        // Herdr's file drag: the name follows the pointer, and a terminal takes it as a path.
-        // The move within the list is this panel's own, on the same press.
-        .drag_paths([absolute], { on: this.on ?? null })
-        // Drawn again at once: from that draw on, the panel watches the window (follow(), ended()).
-        .on_mouse_down("left", (e, cx) => { this.cursor = path; this.scrollTo = null; this.handle.focus(); this.drag = { path, name: entry.name, dir: entry.dir, x: e.position.x, y: e.position.y }; this.over = null; cx.notify(); })
-        .on_mouse_move((e, cx) => { if (this.drag) { this.stir(e, cx); this.aim(into, cx); } })
-        // The drop is on this row, wherever the last move was seen. A drop from Finder never
-        // gets here: on_drop runs first, and stops the release.
-        .on_mouse_up("left", (e, cx) => { this.aim(into, cx); this.release(cx, path, e.click_count, Boolean(e.modifiers?.alt)); })
-        .on_mouse_down("right", () => {
-          const diff = !entry.dir && change ? { root: git.checkout, path: change.path, group: change.group } : null;
-          this.menu({ path, dir: entry.dir, diff });
-        })
-        .on_drop((e, cx) => this.dropped(e.paths, into, cx))
-        .child(entry.dir ? svg(`mods/file-explorer/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
-        .child(image(icon).size(16).flex_none().when(ignored, el => el.opacity(0.45)))
-        .child(div().flex_1().min_w(0).truncate().text_color(ignored ? t.dim : t.foreground).child(entry.name))
-        .when(Boolean(entry.repo) && ignored, el => el.child(div().id(`repo-${path}`).size(14).flex_none()
-          .tooltip("Nested Git repository · ignored by the enclosing repository")
-          .child(image("mods/file-explorer/icons/git.svg").size(14))))
-        // A file says what happened to it; a folder only that something inside changed.
-        .when(Boolean(mark), el => el.child(entry.dir ? div().size(7).mx(1).flex_none().rounded(4).bg(markColor(t, mark)) : div().text_size(11).text_color(markColor(t, mark)).child(mark))));
-      if (entry.dir && open) this.rows(path, depth + 1, out, t, { ...s, parent: entry.name, ignored: !entry.repo && ignored, git: entry.repo ? nested ?? EMPTY_GIT : git });
-    }
+  // Memoized flat tree rows for virtualized Files view (prevents 50ms QuickJS `interrupted` on large repos).
+  flatTreeRows(dark) {
+    const out = [];
+    const walk = (prefix, depth, parentName, ignoredParent, git) => {
+      if (out.length >= TOTAL || depth > 40) return;
+      const list = this.entries.get(prefix);
+      if (!list) return;
+      for (let i = 0; i < list.length; i++) {
+        if (out.length >= TOTAL) break;
+        const entry = list[i];
+        const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const open = this.folders.has(path);
+        const absolute = ops.under(this.root, path);
+        const nested = entry.repo && open ? this.nestedGit.get(path) : null;
+        const change = git.marks[absolute];
+        let mark = (entry.dir ? git.changed[absolute] : null) ?? change?.mark;
+        if (nested?.rootMark) mark = mix(mark, nested.rootMark);
+        const ignored = ignoredParent || git.ignored.has(absolute);
+        const icon = entry.dir ? folderIcon(entry.name, parentName, open, dark) : fileIcon(entry.name, parentName, dark);
+        out.push({ path, entry, depth, open, absolute, change, mark, ignored, icon, git, into: entry.dir ? path : prefix });
+        if (entry.dir && open) {
+          walk(path, depth + 1, entry.name, !entry.repo && ignored, entry.repo ? nested ?? EMPTY_GIT : git);
+        }
+      }
+    };
+    walk("", 0, this.root?.split("/").pop(), this.inIgnored, this.git);
     return out;
+  }
+
+  renderTreeRow(t, r, highlight) {
+    const { path, entry, depth, open, ignored, icon, mark } = r;
+    const isSel = path === highlight;
+    return h_flex().w_full().min_w(0).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer()
+      .when(isSel, el => el.bg(t.selected))
+      .when(!isSel, el => el.hover(st => st.bg(t.hover)))
+      .child(entry.dir ? svg(`mods/file-explorer/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
+      .child(image(icon).size(16).flex_none().when(ignored, el => el.opacity(0.45)))
+      .child(div().flex_1().min_w(0).truncate().text_color(ignored ? t.dim : t.foreground).child(entry.name))
+      .when(Boolean(entry.repo) && ignored, el => el.child(div().size(14).flex_none().child(image("mods/file-explorer/icons/git.svg").size(14))))
+      .when(Boolean(mark), el => el.child(entry.dir ? div().size(7).mx(1).flex_none().rounded(4).bg(markColor(t, mark)) : div().text_size(11).text_color(markColor(t, mark)).child(mark)));
   }
 
   // The room under the list: a drop there goes to the top folder. Right-click: the project.
@@ -1110,12 +1102,13 @@ export default class Files extends View {
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(10.5).text_color(t.dim).child(statusText)))
       .child(h_flex().px(8).pb(6).gap(4).flex_wrap().flex_none().border_b(1).border_color(t.border).children(chips))
       .child(codes.length > 0
-        ? v_flex().relative().flex_1().min_h(0).p(4)
-          .child(v_virtual_list("files-docs-list", codes.length, DOC_ROW_H, i => docs.rowKey(idx, codes[i]), range => { const out = []; for (let i = range.start; i < range.end; i++) out.push(renderCode(codes[i])); return out; })
-            .track_scroll(d.scroll).size_full()
-            .on_item_click((k, cx) => { if (k.startsWith("g:")) { const id = k.slice(2); d.collapsed.has(id) ? d.collapsed.delete(id) : d.collapsed.add(id); d.rev++; cx.notify(); } else if (k.startsWith("f:")) this.open(k.slice(2)); })
-            .on_item_secondary_click((k) => { if (!k.startsWith("f:") || !this.root) return; const path = k.slice(2), ch = this.git.marks[ops.under(this.root, path)]; this.menu({ path, dir: false, diff: ch ? { root: this.git.checkout, path: ch.path, group: ch.group } : null }); }))
-          .child(Scrollbar.vertical("files-docs-list").absolute().inset_0())
+        ? div().relative().flex_1().w_full().min_h(0).overflow_hidden()
+          .child(div().absolute().inset_0().p(4)
+            .child(v_virtual_list("files-docs-list", codes.length, DOC_ROW_H, i => docs.rowKey(idx, codes[i]), range => { const out = []; for (let i = range.start; i < range.end; i++) out.push(renderCode(codes[i])); return out; })
+              .track_scroll(d.scroll).size_full()
+              .on_item_click((k, cx) => { if (k.startsWith("g:")) { const id = k.slice(2); d.collapsed.has(id) ? d.collapsed.delete(id) : d.collapsed.add(id); d.rev++; cx.notify(); } else if (k.startsWith("f:")) this.open(k.slice(2)); })
+              .on_item_secondary_click((k) => { if (!k.startsWith("f:") || !this.root) return; const path = k.slice(2), ch = this.git.marks[ops.under(this.root, path)]; this.menu({ path, dir: false, diff: ch ? { root: this.git.checkout, path: ch.path, group: ch.group } : null }); })))
+          .child(Scrollbar.vertical("files-docs-list").viewport_from_layout().absolute().inset_0())
         : v_flex().flex_1().min_h(0).p(12).child(div().text_size(12).text_color(t.dim).child(emptyText)))
       .when(idx.truncated, el => el.child(div().px(10).py(4).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim).child(`最多展示 ${docs.MAX_DOCS.toLocaleString()} 个文档`)));
   }
@@ -1153,14 +1146,14 @@ export default class Files extends View {
       });
     }
     const isDocs = this.doc.mode === "docs";
-    let list = [];
+    let treeRows = [], treeHighlight = shown;
     if (!isDocs) {
-      this.tree = [];
-      const highlight = this.handle.is_focused() ? this.cursor ?? shown ?? this.entries.get("")?.[0]?.name : shown;
-      list = this.rows("", 0, [], t, { dark, parent: this.root?.split("/").pop(), ignored: this.inIgnored, git: this.git, highlight });
+      treeHighlight = this.handle.is_focused() ? this.cursor ?? shown ?? this.entries.get("")?.[0]?.name : shown;
+      treeRows = this.flatTreeRows(dark);
+      this.tree = treeRows.map((r) => r.path);
       if (this.scrollTo) {
         const index = this.tree.indexOf(this.scrollTo);
-        if (index >= 0) { this.scroll.scroll_to_item(index); this.scrollTo = null; }
+        if (index >= 0) { this.treeScroll.scroll_to_item(index); this.scrollTo = null; }
         else if (!this.loading) {
           this.scrollTo = null;
           cx.spawn(async cx => { await cx.sleep(0); notify({ title: "File is outside the visible tree", body: this.error || "The file is missing or the folder listing reached its limit." }); });
@@ -1212,15 +1205,36 @@ export default class Files extends View {
           .child(svg("mods/file-explorer/reveal.svg").size(15).text_color(t.muted)))))
       .child(isDocs
         ? this.renderDocs(t, active, dark, cx)
-        : v_flex().id("files-tree").track_scroll(this.scroll).flex_1().min_h(0).overflow_y_scrollbar().p(5).border_1().border_color(this.over?.dir === "" ? t.accent : CLEAR).rounded_b(10)
-          // A release here that no row took (the padding) ends the drag at once; ended() would a
-          // step later, once it watches the window (the draw after the press).
+        : v_flex().id("files-tree").flex_1().min_h(0).overflow_hidden().border_1().border_color(this.over?.dir === "" ? t.accent : CLEAR).rounded_b(10)
           .on_mouse_up("left", (_e, cx) => this.still(cx))
-          // From Finder, anywhere a row didn't take it: the top folder.
           .on_drop((e, cx) => this.dropped(e.paths, "", cx))
-          .children(list)
-          .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
-          .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))
-          .child(this.tail()));
+          .child(treeRows.length > 0
+            ? div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+              .child(div().absolute().inset_0().p(5)
+                .child(v_virtual_list("files-tree-vlist", treeRows.length, 28, (i) => treeRows[i].path, (range) => {
+                  const out = [];
+                  for (let i = range.start; i < Math.min(treeRows.length, range.end); i++) {
+                    out.push(this.renderTreeRow(t, treeRows[i], treeHighlight));
+                  }
+                  return out;
+                }).track_scroll(this.treeScroll).size_full()
+                  .on_item_click((path, cx) => {
+                    const r = treeRows.find((x) => x.path === path);
+                    if (!r) return;
+                    this.cursor = path;
+                    this.handle.focus();
+                    if (r.entry.dir) this.toggle(path, cx);
+                    else this.open(path);
+                    cx.notify();
+                  })
+                  .on_item_secondary_click((path) => {
+                    const r = treeRows.find((x) => x.path === path);
+                    if (!r) return;
+                    const diff = !r.entry.dir && r.change ? { root: r.git.checkout, path: r.change.path, group: r.change.group } : null;
+                    this.menu({ path: r.path, dir: r.entry.dir, diff });
+                  })))
+              .child(Scrollbar.vertical("files-tree-vlist").viewport_from_layout().absolute().inset_0())
+            : div().flex_1().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder")))
+          .when(this.limited, el => el.child(div().flex_none().px(8).py(4).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))));
   }
 }

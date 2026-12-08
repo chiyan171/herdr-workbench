@@ -17,6 +17,78 @@ export const SESSION_MODES = [
   { id: "ephemeral", label: "无痕/不留会话" },
 ];
 
+export const REASONING_LEVELS = [
+  { id: "", label: "默认" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "max", label: "Max" },
+];
+
+export const DEFAULT_MODELS_BY_AGENT = {
+  claude: ["opus", "sonnet", "haiku"],
+  antigravity: ["gemini-3.1-pro", "gemini-3-flash", "claude-opus-4-6", "claude-sonnet-4-6"],
+  codex: ["gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex", "o3"],
+  opencode: ["anthropic/claude-sonnet-4-6", "openai/gpt-5.4"],
+  pi: ["claude-sonnet-4-6", "gpt-5.4"],
+  shell: [],
+};
+
+export function discoverModelsFromConfigs({
+  claudeSettingsJson = "",
+  codexConfigToml = "",
+  agyConfigJson = "",
+  opencodeConfigJson = "",
+  piConfigJson = "",
+} = {}) {
+  const uniq = (first, fallback) => {
+    const seen = new Set();
+    const out = [];
+    for (const m of [...first, ...fallback]) {
+      const s = String(m ?? "").trim();
+      if (!s || seen.has(s)) continue;
+      seen.add(s);
+      out.push(s);
+    }
+    return out;
+  };
+  const tryJson = (raw) => { try { return raw ? JSON.parse(raw) : null; } catch { return null; } };
+
+  const claudeExtra = [];
+  const clObj = tryJson(claudeSettingsJson);
+  if (typeof clObj?.model === "string") claudeExtra.push(clObj.model);
+  if (Array.isArray(clObj?.availableModels)) claudeExtra.push(...clObj.availableModels);
+
+  const codexExtra = [];
+  const cxRaw = String(codexConfigToml ?? "");
+  for (const m of cxRaw.matchAll(/^\s*model\s*=\s*["']([^"']+)["']/gm)) codexExtra.push(m[1]);
+
+  const agyExtra = [];
+  const agObj = tryJson(agyConfigJson);
+  if (typeof agObj?.model === "string") agyExtra.push(agObj.model);
+  if (typeof agObj?.defaultModel === "string") agyExtra.push(agObj.defaultModel);
+  if (Array.isArray(agObj?.models)) agyExtra.push(...agObj.models.map((x) => (typeof x === "string" ? x : x?.id || x?.name)));
+
+  const ocExtra = [];
+  const ocObj = tryJson(opencodeConfigJson);
+  if (typeof ocObj?.model === "string") ocExtra.push(ocObj.model);
+  if (typeof ocObj?.small_model === "string") ocExtra.push(ocObj.small_model);
+
+  const piExtra = [];
+  const piObj = tryJson(piConfigJson);
+  if (typeof piObj?.defaultModel === "string") piExtra.push(piObj.defaultModel);
+  if (typeof piObj?.model === "string") piExtra.push(piObj.model);
+
+  return {
+    claude: uniq(claudeExtra, DEFAULT_MODELS_BY_AGENT.claude),
+    antigravity: uniq(agyExtra, DEFAULT_MODELS_BY_AGENT.antigravity),
+    codex: uniq(codexExtra, DEFAULT_MODELS_BY_AGENT.codex),
+    opencode: uniq(ocExtra, DEFAULT_MODELS_BY_AGENT.opencode),
+    pi: uniq(piExtra, DEFAULT_MODELS_BY_AGENT.pi),
+    shell: [],
+  };
+}
+
 export const WEEKDAY_LABELS = ["日", "一", "二", "三", "四", "五", "六"];
 
 export const SCHEDULE_PRESETS = [
@@ -385,6 +457,8 @@ export function buildRunSpec(job) {
   const yolo = job.yolo !== false;
   const prompt = String(job.prompt || "").trim();
   const sid = job.sessionId || null;
+  const model = String(job.model || "").trim();
+  const effort = String(job.reasoningEffort || "").trim().toLowerCase();
   const reuse = mode === "single-session" && Boolean(sid);
   const tagName = `[定时] ${job.name || "Task"}`;
 
@@ -393,6 +467,8 @@ export function buildRunSpec(job) {
   }
   if (agent === "claude") {
     const args = ["-p"];
+    if (model) args.push("--model", model);
+    if (effort) args.push("--effort", effort);
     if (mode === "ephemeral") {
       args.push("--no-session-persistence");
     } else {
@@ -406,25 +482,33 @@ export function buildRunSpec(job) {
   }
   if (agent === "antigravity") {
     const args = ["-p", "--output-format", "json"];
+    if (model) args.push("--model", model);
+    if (effort) args.push("--effort", effort);
     if (yolo) args.push("--dangerously-skip-permissions");
     if (reuse) args.push("--conversation", sid);
     args.push(prompt);
     return { bin: "agy", args, captureSession: mode === "single-session" };
   }
   if (agent === "codex") {
+    const codexEffort = effort === "max" ? "xhigh" : effort;
+    const modelFlags = [
+      ...(model ? ["--model", model] : []),
+      ...(codexEffort ? ["-c", `model_reasoning_effort="${codexEffort}"`] : []),
+    ];
     if (reuse) {
-      const args = ["exec", "resume", "--json"];
+      const args = ["exec", ...modelFlags, "resume", "--json"];
       if (yolo) args.push("--dangerously-bypass-approvals-and-sandbox");
       args.push(sid, prompt);
       return { bin: "codex", args, captureSession: true };
     }
-    const args = ["exec", "--json"];
+    const args = ["exec", ...modelFlags, "--json"];
     if (yolo) args.push("--dangerously-bypass-approvals-and-sandbox");
     args.push(prompt);
     return { bin: "codex", args, captureSession: mode === "single-session" };
   }
   if (agent === "opencode") {
     const args = ["run", "--format", "json"];
+    if (model) args.push("--model", effort && !model.includes("#") ? `${model}#${effort}` : model);
     if (yolo) args.push("--auto");
     if (mode === "ephemeral") args.push("--archived");
     if (reuse) args.push("--session", sid);
@@ -434,6 +518,8 @@ export function buildRunSpec(job) {
   }
   if (agent === "pi") {
     const args = ["-p"];
+    if (model) args.push("--model", model);
+    if (effort) args.push("--thinking", effort);
     if (mode === "ephemeral") args.push("--no-session");
     else if (sid) args.push("--session-id", sid, "--name", tagName);
     args.push(prompt);
@@ -472,17 +558,20 @@ export function buildInteractiveResumeArgv(job) {
   const sid = job?.sessionId;
   if (!sid || agent === "shell") return [];
   const yolo = job?.yolo !== false;
+  const model = String(job?.model || "").trim();
+  const effort = String(job?.reasoningEffort || "").trim().toLowerCase();
   let argv = [];
   if (agent === "claude") {
-    argv = ["claude", ...(yolo ? ["--dangerously-skip-permissions"] : []), "--resume", sid];
+    argv = ["claude", ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(yolo ? ["--dangerously-skip-permissions"] : []), "--resume", sid];
   } else if (agent === "antigravity") {
-    argv = ["agy", "--conversation", sid];
+    argv = ["agy", ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), "--conversation", sid];
   } else if (agent === "codex") {
-    argv = ["codex", "--no-daemon", ...(yolo ? ["--dangerously-bypass-approvals-and-sandbox"] : []), "resume", sid];
+    const codexEffort = effort === "max" ? "xhigh" : effort;
+    argv = ["codex", "--no-daemon", ...(model ? ["--model", model] : []), ...(codexEffort ? ["-c", `model_reasoning_effort="${codexEffort}"`] : []), ...(yolo ? ["--dangerously-bypass-approvals-and-sandbox"] : []), "resume", sid];
   } else if (agent === "opencode") {
-    argv = ["opencode", ...(job.cwd ? [job.cwd] : []), "--session", sid];
+    argv = ["opencode", ...(model ? ["--model", effort && !model.includes("#") ? `${model}#${effort}` : model] : []), ...(job.cwd ? [job.cwd] : []), "--session", sid];
   } else if (agent === "pi") {
-    argv = ["pi", "--session", sid];
+    argv = ["pi", ...(model ? ["--model", model] : []), ...(effort ? ["--thinking", effort] : []), "--session", sid];
   }
   if (!argv.length) return [];
   const line = argv.map(shellQuote).join(" ");
@@ -491,15 +580,19 @@ export function buildInteractiveResumeArgv(job) {
 
 export function normalizeJob(raw) {
   const r = raw && typeof raw === "object" ? raw : {};
+  const rawEffort = String(r.reasoningEffort || "").trim().toLowerCase();
   return {
     id: String(r.id || `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`),
     name: String(r.name || "未命名定时任务").trim(),
     enabled: r.enabled !== false,
     cwd: String(r.cwd || "").trim(),
     agent: AGENT_OPTIONS.some((a) => a.id === r.agent) ? r.agent : "claude",
+    model: String(r.model || "").trim(),
+    reasoningEffort: ["", "low", "medium", "high", "max"].includes(rawEffort) ? rawEffort : "",
     prompt: String(r.prompt || "").trim(),
     schedule: r.schedule || SCHEDULE_PRESETS[0].schedule,
     sessionMode: SESSION_MODES.some((m) => m.id === r.sessionMode) ? r.sessionMode : "single-session",
+    sessionBindMode: r.sessionBindMode === "existing" ? "existing" : "new",
     sessionId: typeof r.sessionId === "string" && r.sessionId ? r.sessionId : null,
     sessionInitialized: Boolean(r.sessionInitialized),
     liveTerminal: typeof r.liveTerminal === "string" && r.liveTerminal ? r.liveTerminal : null,

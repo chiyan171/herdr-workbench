@@ -82,6 +82,8 @@ export default class Tabs extends View {
     this.lastReturnTab = new Map();
     this.pendingTools = new Map();
     this.annotatorHiddenTabs = new Set();
+    this._annBooting = null;
+    this._annAutoStarted = false;
     // names: Hide Names can also be installed without File Editor.
     if (!checking()) cx.spawn(async cx => {
       this.hasEditor = await readTextFile(`${appHome()}/mods/file-editor/mod.json`).then(text => text != null, () => false);
@@ -171,22 +173,51 @@ export default class Tabs extends View {
     });
   }
 
-  toggleWebAnnotator(tabId, activeHtml, cx) {
+  async ensureAnnotatorDaemon(cx) {
+    const sf = `${appHome()}/data/browser-annotator/daemon.json`;
+    const check = async () => {
+      try {
+        const raw = await readTextFile(sf);
+        if (!raw) return null;
+        const st = JSON.parse(raw);
+        if (!st?.port || !st?.token) return null;
+        const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-annotator-token": st.token } });
+        return r.ok ? st : null;
+      } catch { return null; }
+    };
+    const live = await check();
+    if (live) return live;
+    if (!this._annBooting) {
+      this._annBooting = (async () => {
+        const dataRoot = `${appHome()}/data/browser-annotator`;
+        const script = `${appHome()}/mods/browser-annotator/annotator-daemon.mjs`;
+        await exec("sh", ["-c", 'mkdir -p "$2" && NODE=$(command -v node 2>/dev/null || echo /opt/homebrew/bin/node) && nohup "$NODE" "$1" "$3" "$2" </dev/null >/dev/null 2>&1 &', "ann", script, dataRoot, sf], { timeout: 5000 }).catch(() => {});
+        for (let i = 0; i < 20; i++) {
+          const ok = await check();
+          if (ok) return ok;
+          await cx.sleep(80);
+        }
+        return null;
+      })().finally(() => { this._annBooting = null; });
+    }
+    return this._annBooting;
+  }
+
+  toggleWebAnnotator(tabId, activeHtml, selectedPanes, selectedTab, cx) {
     if (!tabId) return;
     const nextOn = this.annotatorHiddenTabs.has(tabId);
     if (nextOn) this.annotatorHiddenTabs.delete(tabId);
     else this.annotatorHiddenTabs.add(tabId);
     cx.notify();
-    const urlMatch = activeHtml?.path ? activeHtml.path.split("/").pop() : "";
-    cx.spawn(async () => {
+    const { urlMatch, titleMatch } = tabTools.extractWebMatchHint(activeHtml, selectedPanes, selectedTab);
+    cx.spawn(async (cx) => {
       try {
-        const raw = await readTextFile(`${appHome()}/data/browser-annotator/daemon.json`);
-        if (!raw) throw new Error("annotator-daemon 未运行");
-        const st = JSON.parse(raw);
+        const st = await this.ensureAnnotatorDaemon(cx);
+        if (!st) throw new Error("annotator-daemon 启动失败");
         const r = await fetch(`http://127.0.0.1:${st.port}/visibility`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-annotator-token": st.token },
-          body: JSON.stringify({ urlMatch, mode: nextOn ? "expand" : "hide" }),
+          body: JSON.stringify({ urlMatch, titleMatch, mode: nextOn ? "expand" : "hide" }),
         });
         const d = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(d?.error || `HTTP ${r.status}`);
@@ -447,7 +478,12 @@ export default class Tabs extends View {
     const git = findNode(body, "changes")?.content?.mod === "git-panel";
     const gitOpen = Boolean(git && selected && selectedPanes.some(p => p.mod === "git-panel"));
     const activeHtml = selected ? tabTools.activeHtmlForTab(fileTabs, selected) : null;
-    const isWeb = selected ? tabTools.isWebTab(selected, selectedPanes, fileTabs) : false;
+    const selectedTabObj = shown.find(t => t.id === selected) ?? null;
+    const isWeb = selected ? tabTools.isWebTab(selected, selectedPanes, fileTabs, selectedTabObj) : false;
+    if (isWeb && !this._annAutoStarted && !checking()) {
+      this._annAutoStarted = true;
+      cx.spawn(async (cx) => { await cx.sleep(0); await this.ensureAnnotatorDaemon(cx); });
+    }
     const tools = [
       activeHtml && "browser",
       isWeb && "annotate",
@@ -604,7 +640,7 @@ export default class Tabs extends View {
         .when(panelIcons && isWeb, el => {
           const annOn = !this.annotatorHiddenTabs.has(selected);
           return el.child(toolButton("toggle-web-annotator", annOn ? "标注: 开" : "标注: 关", "mods/browser-annotator/browser.svg", annOn,
-            (_e, cx) => this.toggleWebAnnotator(selected, activeHtml, cx),
+            (_e, cx) => this.toggleWebAnnotator(selected, activeHtml, selectedPanes, selectedTabObj, cx),
             annOn ? "关闭当前页标注浮层" : "打开当前页元素与截图标注").mr(EDITOR_GAP));
         })
         // names: Git opens as a standalone tab; Files (Files|Docs|Search) toggles the side panel.

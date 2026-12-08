@@ -8,10 +8,12 @@ import {
   buildForgeEnvPairs,
   classifyForgeError,
   detectRemotes,
+  extractForgeAttachments,
   extractLocalForgeDefaults,
   filterForgeItems,
   filterForgeRepos,
   normalizeForgeConfig,
+  normalizeForgeMarkdown,
   normalizeGithubPr,
   normalizeGithubRepo,
   normalizeGitlabMr,
@@ -401,4 +403,43 @@ test("GF10: resolveForgeRepoTarget defaults to current repo, supports All Repos 
   const dt = performance.now() - t0;
   assert.ok(hits.some((r) => r.fullName === "dept/sub/project-42"));
   assert.ok(dt < 10, `filterForgeRepos(1000) took ${dt.toFixed(2)}ms (budget <10ms)`);
+});
+
+// GF11: PR/MR rich Markdown normalization & all-format attachment extraction + Git default-open detail contract
+test("GF11: normalizeForgeMarkdown & extractForgeAttachments resolve GitLab/GitHub attachments of all formats", () => {
+  const md = [
+    "## 变更说明",
+    '<img width="600" alt="UI Screenshot" src="https://github.com/user-attachments/assets/abc-123-def" />',
+    "![架构图](/uploads/deadbeef/arch.png)",
+    "[需求文档.docx](/uploads/112233/spec.docx)",
+    "[财务报表.xlsx](https://gitlab.example.org/team/app/uploads/445566/report.xlsx)",
+    "[演示.pptx](https://gitlab.example.org/team/app/uploads/778899/deck.pptx)",
+    "[日志.txt](https://gitlab.example.org/team/app/uploads/990011/error.log)",
+    "[HTML报告](https://gitlab.example.org/team/app/uploads/223344/coverage.html)",
+    "[普通链接](https://gitlab.example.org/team/app/-/issues/42)",
+    "<details><summary>展开细节</summary>Line1<br/>Line2</details>",
+  ].join("\n");
+
+  const norm = normalizeForgeMarkdown(md);
+  assert.ok(norm.includes("![UI Screenshot](https://github.com/user-attachments/assets/abc-123-def)"));
+  assert.ok(norm.includes("**展开细节**"));
+  assert.ok(norm.includes("Line1\nLine2"));
+
+  const atts = extractForgeAttachments(md, {
+    provider: "gitlab",
+    host: "gitlab.example.org",
+    repo: "gitlab.example.org/team/app",
+    webUrl: "https://gitlab.example.org/team/app/-/merge_requests/9",
+  });
+  const byKind = Object.fromEntries(["image", "doc", "html", "text"].map((k) => [k, atts.filter((a) => a.kind === k)]));
+  assert.equal(byKind.image.length, 2, "must extract both GitHub user-attachments asset and GitLab relative /uploads/ image");
+  assert.ok(byKind.image.some((a) => a.url === "https://gitlab.example.org/team/app/uploads/deadbeef/arch.png"));
+  assert.equal(byKind.doc.length, 3, "must extract docx, xlsx, pptx");
+  assert.equal(byKind.html.length, 1, "must extract html");
+  assert.equal(byKind.text.length, 1, "must extract log/text");
+  assert.ok(!atts.some((a) => a.url.includes("/-/issues/42")), "must ignore plain non-attachment issue links");
+
+  // Git panel default-expanded detail + manual close contract
+  const gitMainSrc = fs.readFileSync(path.resolve("overlay/mods/git-panel/main.js"), "utf8");
+  assert.ok(gitMainSrc.includes("this.detailClosed = false") && gitMainSrc.includes("this.detailClosed = true") && gitMainSrc.includes("git-open-inspect"), "git-panel must default-expand commit detail and allow manual close/reopen");
 });

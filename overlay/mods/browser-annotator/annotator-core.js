@@ -9,7 +9,16 @@ export function normalizeTargetUrl(raw, cwd = "") {
   if (/^https?:\/\//i.test(s) || /^file:\/\//i.test(s)) {
     return { kind: s.startsWith("file://") ? "file" : "url", target: s };
   }
-  if (/^localhost(?::\d+)?(?:\/|$)/i.test(s) || /^127\.0\.0\.1(?::\d+)?(?:\/|$)/.test(s) || /^:\d+(?:\/|$)/.test(s)) {
+  if (
+    /^localhost(?::\d+)?(?:\/|$)/i.test(s)
+    || /^127\.0\.0\.1(?::\d+)?(?:\/|$)/.test(s)
+    || /^0\.0\.0\.0(?::\d+)?(?:\/|$)/.test(s)
+    || /^192\.168\.\d{1,3}\.\d{1,3}(?::\d+)?(?:\/|$)/.test(s)
+    || /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d+)?(?:\/|$)/.test(s)
+    || /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}(?::\d+)?(?:\/|$)/.test(s)
+    || /^[a-z0-9-]+\.local(?::\d+)?(?:\/|$)/i.test(s)
+    || /^:\d+(?:\/|$)/.test(s)
+  ) {
     const clean = s.startsWith(":") ? `localhost${s}` : s;
     return { kind: "url", target: `http://${clean}` };
   }

@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, TextareaState } from "gpui-base";
-import { appHome, checking, closeOverlay, pickFolder, props, readTextFile, settings, shared, setShared, theme, window, writeTextFile } from "herdr";
+import { appHome, checking, closeOverlay, exec, pickFolder, props, readTextFile, settings, shared, setShared, theme, window, writeTextFile } from "herdr";
 import * as fs from "fs/promises";
 import * as apps from "./apps.js";
 import { button, caption, card, heading, icon, input, row, toggle } from "./ui.js";
@@ -28,6 +28,8 @@ export default class PowerToolsSettings extends View {
     this.timeoutBase = shared(TIMEOUT);
     this.timeout.on("submit", (_e, cx) => this.saveTimeout(cx));
     this.doc = apps.readApps(null);
+    this.picker = null;
+    this.installedCache = null;
     if (!checking()) this.load(cx);
   }
 
@@ -142,8 +144,104 @@ export default class PowerToolsSettings extends View {
     return row(t, label, typeof entry === "string" ? "Built-in preset" : entry.launch[this.platform]?.command ?? entry.launch[this.platform]?.bundle ?? "Configured for another platform", controls);
   }
 
+  openAppPicker(cx) {
+    const qInput = InputState.new({ placeholder: "搜索本机已安装应用（名称或 Bundle ID）…" });
+    qInput.on("change", (_e, cx) => { if (this.picker) { this.picker.query = qInput.value(); cx.notify(); } });
+    this.picker = {
+      loading: !this.installedCache,
+      query: "",
+      input: qInput,
+      items: this.installedCache ?? [],
+      error: "",
+    };
+    this.form = null;
+    this.reset = false;
+    qInput.focus();
+    cx.notify();
+    if (this.installedCache) return;
+    cx.spawn(async (cx) => {
+      try {
+        const script = `for dir in /Applications "$HOME/Applications" /System/Applications; do
+  [ -d "$dir" ] || continue
+  for app in "$dir"/*.app; do
+    [ -d "$app" ] || continue
+    plist="$app/Contents/Info.plist"
+    [ -f "$plist" ] || continue
+    bid=$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$plist" 2>/dev/null || true)
+    [ -n "$bid" ] || continue
+    name=$(basename "$app" .app)
+    printf '%s\\t%s\\t%s\\n' "$name" "$bid" "$app"
+  done
+done`;
+        const r = await exec("sh", ["-c", script], { timeout: 8000 });
+        const list = apps.parseInstalledAppsOutput(r.stdout || "");
+        this.installedCache = list;
+        if (this.picker) {
+          this.picker.items = list;
+          this.picker.loading = false;
+        }
+      } catch (e) {
+        if (this.picker) {
+          this.picker.loading = false;
+          this.picker.error = message(e);
+        }
+      }
+      cx.notify();
+    });
+  }
+
+  pickerView(t) {
+    const pk = this.picker;
+    const q = pk.query.trim().toLowerCase();
+    const list = q
+      ? pk.items.filter((a) => a.name.toLowerCase().includes(q) || a.bundle.toLowerCase().includes(q))
+      : pk.items;
+    const enabledBundles = new Set(
+      (this.doc?.apps ?? []).flatMap((entry) => {
+        if (typeof entry !== "string") {
+          const b = entry?.launch?.macos?.bundle;
+          return b ? [String(b).toLowerCase()] : [];
+        }
+        return [];
+      }),
+    );
+    const enabledIds = new Set((this.doc?.apps ?? []).map(apps.appId));
+    const isAdded = (item) => {
+      const b = item.bundle.toLowerCase();
+      if (enabledBundles.has(b)) return true;
+      if (b === "com.tencent.codebuddycn" && enabledIds.has("codebuddy-cn")) return true;
+      if (b === "com.citrolabs.ego.lite" && enabledIds.has("ego-lite")) return true;
+      if (b === "com.microsoft.vscode" && enabledIds.has("vscode")) return true;
+      if (b === "md.obsidian" && enabledIds.has("obsidian")) return true;
+      if (b === "com.apple.textedit" && enabledIds.has("textedit")) return true;
+      return false;
+    };
+    const shown = list.slice(0, 80);
+    return v_flex().w_full().gap(12).text_size(13)
+      .child(h_flex().items_center().gap(8)
+        .child(div().flex_1().font_semibold().text_size(16).child("从本机应用添加"))
+        .child(button(t, "picker-refresh", "重新扫描", cx => { this.installedCache = null; this.openAppPicker(cx); }))
+        .child(button(t, "picker-back", "返回", cx => { this.picker = null; cx.notify(); })))
+      .child(input(t, pk.input))
+      .when(Boolean(pk.error), (el) => el.child(caption(t, pk.error, t.blocked)))
+      .child(pk.loading
+        ? div().p(12).text_size(12.5).text_color(t.dim).child("正在扫描 /Applications 与系统应用目录…")
+        : shown.length === 0
+          ? div().p(12).text_size(12.5).text_color(t.dim).child("未找到匹配的本机应用")
+          : card(t, shown.map((item, idx) => {
+            const added = isAdded(item);
+            return row(t, item.name, item.bundle, added
+              ? div().px(8).py(3).rounded(5).bg(t.raised).text_size(11.5).text_color(t.dim).child("已启用")
+              : button(t, `pick-app-${idx}`, "添加", this.busy ? null : cx => {
+                this.save(cx, apps.addInstalledApp(this.doc, item));
+              }, null, true));
+          })))
+      .when(list.length > shown.length, (el) => el.child(caption(t, `仅显示前 ${shown.length} / ${list.length} 项，请输入关键词缩小范围。`)));
+  }
+
   external(t) {
     if (this.form) return this.formView(t);
+    if (this.picker) return this.pickerView(t);
     if (!this.doc) return div().text_size(13).child(`Check ${FILE} and reload it to edit the menu.`);
     const act = fn => this.busy ? null : fn;
     const disabled = apps.inactive(this.doc);
@@ -156,10 +254,11 @@ export default class PowerToolsSettings extends View {
         .child(card(t, disabled.map((entry, i) => this.appRow(t, entry, i, false))))))
       .child(v_flex().w_full().gap(12)
         .child(h_flex().gap(8).flex_wrap()
+          .when(this.platform === "macos", el => el.child(button(t, "pick-installed-app", "从本机应用添加…", act(cx => this.openAppPicker(cx)), null, true)))
           .child(button(t, "add-launcher", "Add launcher…", act(cx => this.edit(null, cx))))
           .child(button(t, "restore-defaults", "Restore defaults…", act(cx => { this.reset = true; cx.notify(); }))))
-        .when(this.reset, el => el.child(card(t, [row(t, "Restore the three built-in apps?", "This removes custom launchers from this configuration.",
-          h_flex().gap(5).child(button(t, "reset-confirm", "Restore", act(cx => this.save(cx, { ...this.doc, apps: [...apps.presetIds], disabledApps: [] }))))
+        .when(this.reset, el => el.child(card(t, [row(t, "恢复默认外部应用配置？", "将默认启用 CodeBuddy CN 与 ego lite，并关闭其他内置预设及移除自定义启动器。",
+          h_flex().gap(5).child(button(t, "reset-confirm", "Restore", act(cx => this.save(cx, { ...this.doc, apps: [...apps.defaultEnabledIds], disabledApps: [...apps.defaultDisabledIds] }))))
             .child(button(t, "reset-cancel", "Cancel", act(cx => { this.reset = false; cx.notify(); }))))]))));
   }
 

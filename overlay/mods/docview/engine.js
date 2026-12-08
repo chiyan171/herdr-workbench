@@ -304,6 +304,7 @@ async function loadDelimited(local, ext, key, name) {
 
 const isDaemonHandled = (ext) =>
   FAST_SHEETS.has(ext) || DELIMITED.has(ext) || LEGACY_SHEETS.has(ext) || IMAGES.has(ext) || ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext);
+const FAST_INSTANT = new Set(["docx", "docm", "pptx", "pptm", "ppsx", "rtf"]);
 
 export async function pagesOf(local, ext, key, stat, alive = null) {
   const pdf = await officeToPdf(local, ext, key, alive);
@@ -312,9 +313,14 @@ export async function pagesOf(local, ext, key, stat, alive = null) {
 export async function loadPreview(source, { alive, update, sleep = null }) {
   try {
     const ext = extension(source.path);
-    // Ultra-fast warm daemon path for local files (0 stat shell spawn, 0 cold node/soffice, direct final render!)
+    // Ultra-fast warm daemon path for local files (0 stat shell spawn, 0 cold node/soffice, instant fast preview for docx/pptx/rtf!)
     if (!source.on && isDaemonHandled(ext)) {
       try {
+        if (FAST_INSTANT.has(ext)) {
+          const fast = await daemonPost("/fast", { path: source.path }, true, sleep).catch(() => null);
+          if (!alive()) return;
+          if (fast?.state === "ready") await update(fast);
+        }
         const res = await daemonPost("/open", { path: source.path, sheetIdx: 0, page: 1 }, true, sleep);
         if (!alive()) return;
         if (res?.state === "ready") {

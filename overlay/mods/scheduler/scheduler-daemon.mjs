@@ -412,7 +412,16 @@ export async function createSchedulerDaemon({
         if (!String(body.prompt ?? "").trim()) return send(400, { error: "Prompt 不能为空" });
         const idx = jobs.findIndex((j) => j.id === body.id);
         const existing = idx >= 0 ? jobs[idx] : null;
-        const merged = normalizeJob({ ...(existing || {}), ...body, id: existing?.id || body.id });
+        const patch = { ...body };
+        if (patch.sessionBindMode === "existing" && typeof patch.sessionId === "string" && patch.sessionId.trim()) {
+          patch.sessionId = patch.sessionId.trim();
+          patch.sessionInitialized = true;
+        } else if (patch.sessionBindMode === "new" && patch.sessionId === null) {
+          patch.sessionId = null;
+          patch.sessionInitialized = false;
+          patch.turnsInSession = 0;
+        }
+        const merged = normalizeJob({ ...(existing || {}), ...patch, id: existing?.id || body.id });
         if (idx >= 0) jobs[idx] = merged;
         else jobs.unshift(merged);
         saveJobs();

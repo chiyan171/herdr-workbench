@@ -362,7 +362,7 @@ export default class GitPanel extends View {
     this.workPlanCache = null; this.changedPlanCache = null;
     this.stagedSet = new Set(); this.unstagedSet = new Set();
     this.historySearchResults = null; this.historySearching = false; this.loadingMore = false;
-    this.sel = null; this.details = new Map(); this.empty = null; this.offer = null; this.wanted = null;
+    this.sel = null; this.detailClosed = false; this.details = new Map(); this.empty = null; this.offer = null; this.wanted = null;
     this.treeFolded = new Set(); this.workFolded = new Set();
     this.job = null;
     this.error = null; this.note = null; this.busy = null; this.stale = true; this.last = 0;
@@ -1002,7 +1002,10 @@ export default class GitPanel extends View {
   // `reveal`: also scroll the graph to it. Not for a click on a row, which is on screen.
   pick(sel, reveal) {
     this.sel = sel;
-    if (sel.kind !== "work") this.offer = null;
+    if (sel.kind !== "work") {
+      this.offer = null;
+      this.detailClosed = false;
+    }
     if (sel.kind === "commit") {
       this.load(sel.sha);
       this.between();
@@ -1391,7 +1394,14 @@ export default class GitPanel extends View {
       .when(Boolean(bf), (e) => e.child(h_flex().id("git-bf-chip").flex_none().h(20).px(7).gap(4).items_center().rounded(5).bg(tint(t.accent, "22")).text_size(11).text_color(t.foreground).cursor_pointer().tooltip("点击清除分支过滤")
         .on_click((_e, cx) => { this.setGraphBranchFilter(null); cx.notify(); })
         .child(div().max_w(130).truncate().child(`分支: ${bf.label}`)).child(div().text_color(t.dim).child("✕"))))
-      .when(Boolean(cur), (e) => e.child(pill("git-bf-cur", curFiltered ? "当前分支 ✓" : "当前分支", curFiltered, "只看当前分支提交历史", () => this.setGraphBranchFilter(curFiltered ? null : { label: cur.name, sha: cur.sha }))));
+      .when(Boolean(cur), (e) => e.child(pill("git-bf-cur", curFiltered ? "当前分支 ✓" : "当前分支", curFiltered, "只看当前分支提交历史", () => this.setGraphBranchFilter(curFiltered ? null : { label: cur.name, sha: cur.sha }))))
+      .when(this.detailClosed, (e) => e.child(pill("git-open-inspect", "显示提交详情", false, "展开底部提交详情面板", () => {
+        this.detailClosed = false;
+        if (!this.sel || this.sel.kind === "work") {
+          const headSha = (this.status?.oid && this.index.has(this.status.oid)) ? this.status.oid : (this.commits.find((c) => c.sha !== WORK)?.sha ?? null);
+          if (headSha) this.pick({ kind: "commit", sha: headSha });
+        }
+      })));
   }
 
   graph(t, widthHint = 0) {
@@ -2259,7 +2269,11 @@ export default class GitPanel extends View {
         onGitChanged: (cx2) => { this.stale = true; this.refresh(cx2); },
       }, isWide, cx));
     } else if (lay.showWorkColumn) {
-      const inspectOther = Boolean(this.sel && this.sel.kind !== "work");
+      if (!this.detailClosed && (!this.sel || this.sel.kind === "work")) {
+        const headSha = (this.status?.oid && this.index.has(this.status.oid)) ? this.status.oid : (this.commits.find((c) => c.sha !== WORK)?.sha ?? null);
+        if (headSha) this.pick({ kind: "commit", sha: headSha });
+      }
+      const inspectOther = !this.detailClosed && Boolean(this.sel && this.sel.kind !== "work");
       const inspectH = Math.min(lower, Math.max(160, Math.round(tall * 0.46)));
       const workTotal = this.status.staged.length + this.status.unstaged.length;
       const centerPane = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
@@ -2268,7 +2282,7 @@ export default class GitPanel extends View {
           .child(h_flex().flex_none().h(26).px(10).gap(6).items_center().bg(t.raised).border_b(1).border_color(t.border)
             .child(div().flex_1().text_size(11).font_semibold().text_color(t.muted).child(this.sel?.kind === "stash" ? "贮藏详情" : this.pair() ? "提交对比" : "提交详情"))
             .child(h_flex().id("git-close-inspect").h(18).px(6).items_center().rounded(4).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("关闭详情").on_click((_e, cx) => { this.pick({ kind: "work" }); cx.notify(); }).child("✕")))
+              .tooltip("关闭详情").on_click((_e, cx) => { this.detailClosed = true; cx.notify(); }).child("✕")))
           .child(div().flex_1().min_h(0).relative().child(this.detail(t)))
           .child(this.splitter(t, inspectH))));
       const workCol = v_flex().flex_none().relative().w(lay.workWidth).h_full().min_h(0).overflow_hidden().border_l(1).border_color(this.colDragging?.side === "right" ? t.accent : t.border)

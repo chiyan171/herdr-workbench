@@ -13,8 +13,8 @@ import {
 } from "herdr";
 import { mkdir, readFile, unlink } from "fs/promises";
 import {
-  AGENT_OPTIONS, SCHEDULE_PRESETS, SESSION_MODES, WEEKDAY_LABELS,
-  agentInfo, buildInteractiveResumeArgv, computeNextRuns, describeSchedule,
+  AGENT_OPTIONS, DEFAULT_MODELS_BY_AGENT, REASONING_LEVELS, SCHEDULE_PRESETS, SESSION_MODES, WEEKDAY_LABELS,
+  agentInfo, buildInteractiveResumeArgv, computeNextRuns, describeSchedule, discoverModelsFromConfigs,
   formatCountdown, formatRunTime, parseDaysOfMonthText, parseTimesText,
   parseWindowsText, validateSchedule,
 } from "./schedule-engine.js";
@@ -195,8 +195,14 @@ export default class SchedulerView extends View {
 
     // Editor form state
     this.draft = null;
+    this.modelsByAgent = { ...DEFAULT_MODELS_BY_AGENT };
+    this.modelsLoaded = false;
+    this.existingSessions = [];
+    this.sessionsLoaded = false;
     this.edName = InputState.new({ placeholder: "例如：每日 PR 巡检 / 晨报汇总" });
     this.edCwd = InputState.new({ placeholder: "项目目录绝对路径（留空则使用家目录）" });
+    this.edModelCustom = InputState.new({ placeholder: "自定义模型 ID（留空则用上方选中项或 CLI 默认）" });
+    this.edSessSearch = InputState.new({ placeholder: "搜索已有会话标题 / ID / 目录…" });
     this.edWindows = InputState.new({ placeholder: "09:00-11:30, 13:30-18:00" });
     this.edStep = InputState.new({ placeholder: "30" });
     this.edExtra = InputState.new({ placeholder: "可选额外时刻，如 20:30, 22:00" });
@@ -208,9 +214,13 @@ export default class SchedulerView extends View {
     this.edPrecheck = InputState.new({ placeholder: "可选前置检查 Shell 命令（退出 0 才运行，非 0 跳过）" });
     this.edMaxTurns = InputState.new({ placeholder: "0（永不轮换）" });
 
-    for (const st of [this.edWindows, this.edStep, this.edExtra, this.edTimes, this.edDom, this.edOnce, this.edCron]) {
+    for (const st of [this.edWindows, this.edStep, this.edExtra, this.edTimes, this.edDom, this.edOnce, this.edCron, this.edSessSearch]) {
       st.on("change", (_e, cx) => cx.notify());
     }
+    this.edModelCustom.on("change", (_e, cx) => {
+      if (this.draft) this.draft.model = this.edModelCustom.value().trim();
+      cx.notify();
+    });
 
     if (checking()) return;
 
@@ -277,22 +287,75 @@ export default class SchedulerView extends View {
     this.edCron.set_value(s.expr || "0,30 9-11,14-18 * * 1,3,5");
   }
 
+  loadEditorLookups(cx) {
+    if (checking()) return;
+    if (!this.modelsLoaded) {
+      this.modelsLoaded = true;
+      cx.spawn(async (cx) => {
+        const h = home();
+        const [cl, cxToml, agy, oc, pi] = await Promise.all([
+          readFile(`${h}/.claude/settings.json`, "utf8").catch(() => ""),
+          readFile(`${h}/.codex/config.toml`, "utf8").catch(() => ""),
+          readFile(`${h}/.gemini/config/settings.json`, "utf8").catch(() => ""),
+          readFile(`${h}/.config/opencode/opencode.json`, "utf8").catch(() => ""),
+          readFile(`${h}/.pi/agent/settings.json`, "utf8").catch(() => ""),
+        ]);
+        this.modelsByAgent = discoverModelsFromConfigs({
+          claudeSettingsJson: cl,
+          codexConfigToml: cxToml,
+          agyConfigJson: agy,
+          opencodeConfigJson: oc,
+          piConfigJson: pi,
+        });
+        cx.notify();
+      });
+    }
+    cx.spawn(async (cx) => {
+      try {
+        const raw = await readFile(`${appHome()}/data/session-manager/cache.json`, "utf8").catch(() => null);
+        if (raw) {
+          const obj = JSON.parse(raw);
+          const list = Array.isArray(obj?.sessions) ? obj.sessions : [];
+          this.existingSessions = list.filter((s) => s?.id && !s.isSubagent).slice(0, 200);
+          this.sessionsLoaded = true;
+          cx.notify();
+          return;
+        }
+        const r = await exec("hb", ["list", "--json", "--limit", "100"], { timeout: 6000 }).catch(() => null);
+        if (r?.code === 0 && r.stdout) {
+          const parsed = JSON.parse(r.stdout);
+          const list = Array.isArray(parsed) ? parsed : (parsed?.sessions ?? []);
+          this.existingSessions = list.filter((s) => s?.id).slice(0, 100);
+          this.sessionsLoaded = true;
+          cx.notify();
+        }
+      } catch {}
+    });
+  }
+
   openNewEditor(cx) {
     this.draft = {
       id: null,
       agent: "claude",
+      model: "",
+      reasoningEffort: "",
       sessionMode: "single-session",
+      sessionBindMode: "new",
+      sessionId: null,
       yolo: true,
       mode: "windows",
       daysOfWeek: [1, 2, 3, 4, 5],
     };
     this.edName.set_value("");
     this.edCwd.set_value(activeSpaceFolder() || home());
+    this.edModelCustom.set_value("");
+    this.edSessSearch.set_value("");
     this.edPrompt.set_value("");
     this.edPrecheck.set_value("");
     this.edMaxTurns.set_value("0");
     this.applyScheduleToInputs(SCHEDULE_PRESETS[0].schedule);
     this.view = "edit";
+    this.loadEditorLookups(cx);
     this.edName.focus();
     cx.notify();
   }
@@ -303,18 +366,25 @@ export default class SchedulerView extends View {
     this.draft = {
       id: job.id,
       agent: job.agent || "claude",
+      model: job.model || "",
+      reasoningEffort: job.reasoningEffort || "",
       sessionMode: job.sessionMode || "single-session",
+      sessionBindMode: job.sessionBindMode === "existing" || Boolean(job.sessionId) ? "existing" : "new",
+      sessionId: job.sessionId || null,
       yolo: job.yolo !== false,
       mode: job.schedule?.mode || "windows",
       daysOfWeek: Array.isArray(job.schedule?.daysOfWeek) ? [...job.schedule.daysOfWeek] : [1, 2, 3, 4, 5],
     };
     this.edName.set_value(job.name || "");
     this.edCwd.set_value(job.cwd || "");
+    this.edModelCustom.set_value(job.model || "");
+    this.edSessSearch.set_value("");
     this.edPrompt.set_value(job.prompt || "");
     this.edPrecheck.set_value(job.precheck || "");
     this.edMaxTurns.set_value(String(job.maxTurnsPerSession || 0));
     this.applyScheduleToInputs(job.schedule);
     this.view = "edit";
+    this.loadEditorLookups(cx);
     cx.notify();
   }
 
@@ -370,7 +440,13 @@ export default class SchedulerView extends View {
       name: this.edName.value().trim() || "未命名定时任务",
       cwd: this.edCwd.value().trim(),
       agent: this.draft.agent,
+      model: this.draft.agent === "shell" ? "" : (this.edModelCustom.value().trim() || this.draft.model || ""),
+      reasoningEffort: this.draft.agent === "shell" ? "" : (this.draft.reasoningEffort || ""),
       sessionMode: this.draft.sessionMode,
+      sessionBindMode: this.draft.sessionBindMode || "new",
+      sessionId: this.draft.sessionMode === "single-session"
+        ? (this.draft.sessionBindMode === "existing" ? (this.draft.sessionId || null) : null)
+        : null,
       yolo: this.draft.yolo,
       maxTurnsPerSession: Math.max(0, Number(this.edMaxTurns.value().trim()) || 0),
       prompt,
@@ -533,6 +609,8 @@ export default class SchedulerView extends View {
           .bg(job.enabled ? tint(t.ansi2, "22") : t.raised).text_size(9.5).font_semibold().text_color(job.enabled ? t.ansi2 : t.dim)
           .child(job.enabled ? "开" : "停"))
         .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(9.5).font_medium().text_color(badgeColor).child(info.badge))
+        .when(Boolean(job.model), (e) => e.child(div().flex_none().max_w(90).truncate().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child(job.model)))
+        .when(Boolean(job.reasoningEffort), (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "1a")).text_size(9).text_color(t.accent).child(job.reasoningEffort)))
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(job.enabled ? t.foreground : t.dim).child(job.name))
         .child(div().flex_none().text_size(10).text_color(st.color).child(st.text))
         .child(div().flex_none().text_size(10).text_color(t.muted).child(job.enabled ? formatCountdown(job.nextRunAt) : "已暂停")))
@@ -592,13 +670,69 @@ export default class SchedulerView extends View {
       .child(v_flex().flex_none().gap(4)
         .child(label("执行 Agent CLI"))
         .child(h_flex().gap(4).flex_wrap()
-          .children(AGENT_OPTIONS.map((a) => pill(`sc-ag-${a.id}`, a.label, this.draft.agent === a.id, () => { this.draft.agent = a.id; })))))
-      // Session mode + YOLO + maxTurns
-      .child(v_flex().flex_none().gap(4)
+          .children(AGENT_OPTIONS.map((a) => pill(`sc-ag-${a.id}`, a.label, this.draft.agent === a.id, () => {
+            if (this.draft.agent !== a.id) {
+              this.draft.agent = a.id;
+              this.draft.model = "";
+              this.edModelCustom.set_value("");
+              if (this.draft.sessionBindMode === "existing") this.draft.sessionId = null;
+            }
+          })))))
+      // Model & Reasoning Effort (for AI Agent CLIs)
+      .when(this.draft.agent !== "shell", (e) => {
+        const models = this.modelsByAgent[this.draft.agent] || [];
+        return e
+          .child(v_flex().flex_none().gap(4)
+            .child(label("模型选择（当前 Herdr 已配置/支持的模型）"))
+            .child(h_flex().gap(4).flex_wrap()
+              .child(pill("sc-mod-default", "默认", !this.draft.model, () => { this.draft.model = ""; this.edModelCustom.set_value(""); }))
+              .children(models.map((m, idx) => pill(`sc-mod-${idx}`, m, this.draft.model === m, () => { this.draft.model = m; this.edModelCustom.set_value(m); }))))
+            .child(inputBox(this.edModelCustom)))
+          .child(v_flex().flex_none().gap(4)
+            .child(label("推理强度 (Reasoning Effort)"))
+            .child(h_flex().gap(4).flex_wrap()
+              .children(REASONING_LEVELS.map((lv) => pill(`sc-ef-${lv.id || "def"}`, lv.label, (this.draft.reasoningEffort || "") === lv.id, () => { this.draft.reasoningEffort = lv.id; })))));
+      })
+      // Session mode + bind mode (new vs existing) + YOLO
+      .child(v_flex().flex_none().gap(6)
         .child(label("会话策略（推荐「单一持久会话」，绝不污染会话列表）"))
         .child(h_flex().gap(4).flex_wrap()
           .children(SESSION_MODES.map((m) => pill(`sc-sm-${m.id}`, m.label, this.draft.sessionMode === m.id, () => { this.draft.sessionMode = m.id; })))
-          .child(pill("sc-yolo", this.draft.yolo ? "自动放行权限: 开" : "自动放行权限: 关", this.draft.yolo, () => { this.draft.yolo = !this.draft.yolo; }))))
+          .child(pill("sc-yolo", this.draft.yolo ? "自动放行权限: 开" : "自动放行权限: 关", this.draft.yolo, () => { this.draft.yolo = !this.draft.yolo; })))
+        .when(this.draft.agent !== "shell" && this.draft.sessionMode === "single-session", (el) => {
+          const sq = this.edSessSearch.value().trim().toLowerCase();
+          const matching = this.existingSessions.filter((s) => {
+            const ag = String(s.agent || "").toLowerCase();
+            if (ag && ag !== this.draft.agent) return false;
+            if (!sq) return true;
+            return `${s.title || ""} ${s.id || ""} ${s.cwd || ""}`.toLowerCase().includes(sq);
+          }).slice(0, 12);
+          return el.child(v_flex().gap(6).p(8).rounded(7).bg(tint(t.raised, "66")).border_1().border_color(t.border)
+            .child(h_flex().gap(6).items_center()
+              .child(div().text_size(11).font_medium().text_color(t.muted).child("会话来源:"))
+              .child(pill("sc-sb-new", "创建新会话", this.draft.sessionBindMode !== "existing", () => { this.draft.sessionBindMode = "new"; this.draft.sessionId = null; }))
+              .child(pill("sc-sb-old", "选择已有会话", this.draft.sessionBindMode === "existing", () => { this.draft.sessionBindMode = "existing"; }))
+              .when(Boolean(this.draft.sessionId), (x) => x.child(div().text_size(10.5).text_color(t.accent).child(`已选: ${String(this.draft.sessionId).slice(0, 10)}`))))
+            .when(this.draft.sessionBindMode === "existing", (x) => x
+              .child(inputBox(this.edSessSearch))
+              .child(matching.length === 0
+                ? div().px(6).py(4).text_size(11).text_color(t.dim).child(this.sessionsLoaded ? `暂无匹配的 ${agentInfo(this.draft.agent).label} 已有会话` : "正在加载已有会话列表…")
+                : v_flex().gap(3)
+                  .children(matching.map((s, idx) => {
+                    const picked = this.draft.sessionId === s.id;
+                    return h_flex().id(`sc-pick-s-${idx}`).h(26).px(8).gap(6).items_center().rounded(5).cursor_pointer()
+                      .when(picked, (b) => b.bg(tint(t.accent, "24")).border_1().border_color(tint(t.accent, "66")))
+                      .when(!picked, (b) => b.bg(t.background).hover((h) => h.bg(t.hover)))
+                      .on_click((_e, cx) => {
+                        this.draft.sessionId = s.id;
+                        if (s.cwd && !this.edCwd.value().trim()) this.edCwd.set_value(s.cwd);
+                        cx.notify();
+                      })
+                      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(s.title || s.id))
+                      .child(div().flex_none().text_size(10).text_color(t.dim).child(baseName(s.cwd)))
+                      .child(div().flex_none().text_size(10).text_color(picked ? t.accent : t.muted).child(String(s.id).slice(0, 8)));
+                  })))));
+        }))
       // Schedule mode selector
       .child(v_flex().flex_none().gap(6).p(10).rounded(8).bg(tint(t.raised, "88")).border_1().border_color(t.border)
         .child(label("调度时间设定（支持非连续时段、多时刻、自定义星期/日期、Cron）"))
@@ -676,7 +810,7 @@ export default class SchedulerView extends View {
           .on_click((_e, cx) => this.deleteJob(job, cx)).child("删除")))
       // Summary strip
       .child(v_flex().flex_none().px(12).py(8).gap(3).border_b(1).border_color(t.border).bg(tint(t.raised, "55"))
-        .child(div().text_size(11).text_color(t.muted).child(`调度: ${describeSchedule(job.schedule)}  |  目录: ${job.cwd || "~"}`))
+        .child(div().text_size(11).text_color(t.muted).child(`调度: ${describeSchedule(job.schedule)}  |  目录: ${job.cwd || "~"}${job.model ? `  |  模型: ${job.model}` : ""}${job.reasoningEffort ? `  |  推理: ${job.reasoningEffort}` : ""}`))
         .child(div().text_size(11).text_color(t.dim).child(`绑定会话: ${job.sessionId || "尚未创建"}  |  当前会话轮数: ${job.turnsInSession || 0}  |  累计运行: ${job.runCount || 0} 次`))
         .when((job.nextRuns || []).length > 0, (e) => e.child(div().text_size(10.5).text_color(t.accent)
           .child(`下次触发: ${job.nextRuns.slice(0, 3).map(formatRunTime).join("  ·  ")}`))))

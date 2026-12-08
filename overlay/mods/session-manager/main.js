@@ -10,8 +10,8 @@ import {
 } from "herdr";
 import { readFile } from "fs/promises";
 import {
-  agentMeta, buildShellResumeArgv, buildSessionRows, detectLiveSessionIds, formatRelativeTime,
-  mergeParkedSessions, normalizeDir, projectLabel, shellJoin,
+  agentMeta, buildShellResumeArgv, buildSessionRows, buildProjectFacets, detectLiveSessionIds, formatRelativeTime,
+  normalizeDir, prepareSessions, projectLabel, shellJoin,
 } from "./core.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -108,6 +108,11 @@ export default class SessionManager extends View {
 
     this.sessions = cacheState.sessions;
     this.parkedDb = null;
+    this.prepared = prepareSessions(this.sessions, null, home());
+    this.knownIdSet = new Set(this.prepared.map((s) => s.id));
+    this.lastTermFp = "";
+    this.liveCache = { fp: "", map: new Map(), key: "" };
+    this.projFacetsCache = null;
     this.syncing = false;
     this.error = null;
     this.rev = 0;
@@ -149,9 +154,13 @@ export default class SessionManager extends View {
 
     this.ensureLoaded(cx, { force: false });
     cx.timer.every(5000, (cx) => {
-      // Lightweight live-terminal refresh so green dots stay accurate
-      this.planCache = null;
-      cx.notify();
+      // Only invalidate & notify when live terminals actually changed (zero wasted 5s re-renders!)
+      const fp = this.terminalFingerprint();
+      if (fp !== this.lastTermFp) {
+        this.lastTermFp = fp;
+        this.planCache = null;
+        cx.notify();
+      }
     });
     cx.spawn(async (cx) => {
       for (;;) {
@@ -159,6 +168,27 @@ export default class SessionManager extends View {
         if (cmd === "refresh") this.ensureLoaded(cx, { force: true });
       }
     });
+  }
+
+  rebuildPrepared() {
+    this.prepared = prepareSessions(this.sessions, this.parkedDb, home());
+    this.knownIdSet = new Set(this.prepared.map((s) => s.id));
+    this.liveCache = { fp: "", map: new Map(), key: "" };
+    this.projFacetsCache = null;
+    this.planCache = null;
+    this.rev++;
+  }
+
+  terminalFingerprint() {
+    const terms = terminals() ?? [];
+    let s = "";
+    for (let i = 0; i < terms.length; i++) {
+      const t = terms[i];
+      if (!t || (t.state && t.state !== "live")) continue;
+      const fa = t.foreground?.argv;
+      s += `${t.id}:${Array.isArray(fa) ? fa.join("\x1f") : ""}|`;
+    }
+    return s;
   }
 
   setScope(next) {
@@ -195,8 +225,7 @@ export default class SessionManager extends View {
             cacheState.ts = Number(raw.ts) || Date.now();
             cacheState.source = raw.source || "cache";
             this.sessions = cacheState.sessions;
-            this.rev++;
-            this.planCache = null;
+            this.rebuildPrepared();
             cx.notify();
           }
         } catch {}
@@ -227,8 +256,7 @@ export default class SessionManager extends View {
       cx.notify();
       try {
         this.sessions = await cacheState.inFlight;
-        this.rev++;
-        this.planCache = null;
+        this.rebuildPrepared();
       } catch (e) {
         if (!this.sessions.length) this.error = String(e?.message ?? e);
       } finally {
@@ -294,8 +322,7 @@ export default class SessionManager extends View {
       return;
     }
     onSuccess?.(r.stdout);
-    this.rev++;
-    this.planCache = null;
+    this.rebuildPrepared();
     cx.notify();
   }
 
@@ -358,14 +385,21 @@ export default class SessionManager extends View {
 
   getPlan(isWide) {
     const projectDir = activeSpaceFolder();
-    const merged = mergeParkedSessions(this.sessions, this.parkedDb);
-    const liveMap = detectLiveSessionIds(terminals() ?? [], merged.map((s) => s.id));
-    const liveKey = [...liveMap.keys()].sort().join(",");
+    const fp = this.terminalFingerprint();
+    this.lastTermFp = fp;
+    if (this.liveCache.fp !== fp) {
+      const liveMap = detectLiveSessionIds(terminals() ?? [], this.knownIdSet);
+      this.liveCache = { fp, map: liveMap, key: [...liveMap.keys()].sort().join(",") };
+    }
+    const liveMap = this.liveCache.map;
+    const liveKey = this.liveCache.key;
     const selProj = isWide ? (this.selectedProject === "__CURRENT__" && !projectDir ? "__ALL__" : this.selectedProject) : null;
     const key = `${this.rev}\0${this.foldRev}\0${isWide ? 1 : 0}\0${this.scope}\0${selProj ?? ""}\0${projectDir}\0${this.agentFilter ?? ""}\0${this.onlyLive ? 1 : 0}\0${this.onlyPinned ? 1 : 0}\0${this.showSubagents ? 1 : 0}\0${this.query}\0${liveKey}`;
     if (this.planCache?.key === key) return this.planCache.val;
+    const pfKey = `${this.rev}\0${liveKey}\0${projectDir}\0${this.showSubagents ? 1 : 0}`;
+    let projFacetsOverride = this.projFacetsCache?.key === pfKey ? this.projFacetsCache.val : null;
     const plan = buildSessionRows({
-      sessions: merged,
+      sessions: this.prepared,
       liveIds: liveMap,
       scope: this.scope,
       projectDir,
@@ -377,7 +411,9 @@ export default class SessionManager extends View {
       query: this.query,
       foldedProjects: this.foldedProjects,
       homeDir: home(),
+      projectFacetsOverride: projFacetsOverride,
     });
+    if (!projFacetsOverride) this.projFacetsCache = { key: pfKey, val: plan.projectFacets };
     const val = { plan, liveMap, projectDir };
     this.planCache = { key, val };
     return val;
@@ -406,13 +442,9 @@ export default class SessionManager extends View {
     }
 
     const s = row.session, meta = agentMeta(s.agent);
-    const { name: projName, tidy } = projectLabel(s.directory, home());
+    const projName = s._projName ?? projectLabel(s.directory, home()).name;
+    const tidy = s._projTidy ?? projectLabel(s.directory, home()).tidy;
     const badgeColor = t[meta.colorKey] ?? t.muted;
-    const actBtn = (id, label, tip, fn, danger = false) => h_flex().id(id).h(18).px(5).flex_none().items_center().rounded(4).cursor_pointer()
-      .text_size(10).text_color(danger ? t.ansi1 : t.muted).hover((x) => x.bg(t.selected).text_color(danger ? t.ansi1 : t.foreground)).tooltip(tip)
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); })
-      .child(label);
 
     return h_flex().w_full().min_w(0).overflow_hidden().h(ROW_H).flex_none()
       .pl(row.indent ? 20 : 8).pr(8).gap(8).items_center().rounded(7).cursor_pointer()

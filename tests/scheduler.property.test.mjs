@@ -9,8 +9,10 @@ import {
   buildRunSpec,
   computeNextRuns,
   describeSchedule,
+  discoverModelsFromConfigs,
   extractSessionIdFromOutput,
   matchesSchedule,
+  normalizeJob,
   parseCronExpr,
   parseDaysOfMonthText,
   parseTimesText,
@@ -280,4 +282,49 @@ test("SC5: real scheduler-daemon e2e auth, 400 validation, shell run, precheck s
     daemon.close(false);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("SC6: model discovery, reasoning effort flags, and existing/new session bind mode across all Agent CLIs", () => {
+  const models = discoverModelsFromConfigs({
+    claudeSettingsJson: JSON.stringify({ model: "claude-opus-4-6" }),
+    codexConfigToml: 'model = "gpt-5.4"\n',
+    agyConfigJson: JSON.stringify({ defaultModel: "gemini-3.1-pro" }),
+  });
+  assert.equal(models.claude[0], "claude-opus-4-6");
+  assert.equal(models.codex[0], "gpt-5.4");
+  assert.equal(models.antigravity[0], "gemini-3.1-pro");
+
+  // Claude: --model + --effort + existing session resume
+  const cl = normalizeJob({ agent: "claude", model: "opus", reasoningEffort: "high", sessionBindMode: "existing", sessionId: "sid-1", sessionInitialized: true, prompt: "check" });
+  const clSpec = buildRunSpec(cl);
+  assert.ok(clSpec.args.includes("--model") && clSpec.args.includes("opus"));
+  assert.ok(clSpec.args.includes("--effort") && clSpec.args.includes("high"));
+  assert.ok(clSpec.args.includes("--resume") && clSpec.args.includes("sid-1"));
+
+  // Antigravity: --model + --effort
+  const ag = normalizeJob({ agent: "antigravity", model: "gemini-3.1-pro", reasoningEffort: "max", prompt: "check" });
+  const agSpec = buildRunSpec(ag);
+  assert.equal(agSpec.bin, "agy");
+  assert.ok(agSpec.args.includes("--model") && agSpec.args.includes("gemini-3.1-pro"));
+  assert.ok(agSpec.args.includes("--effort") && agSpec.args.includes("max"));
+
+  // Codex: --model + -c model_reasoning_effort="xhigh" (max mapped to xhigh)
+  const cx = normalizeJob({ agent: "codex", model: "gpt-5.4", reasoningEffort: "max", prompt: "check" });
+  const cxSpec = buildRunSpec(cx);
+  assert.ok(cxSpec.args.includes("--model") && cxSpec.args.includes("gpt-5.4"));
+  assert.ok(cxSpec.args.includes('-c') && cxSpec.args.includes('model_reasoning_effort="xhigh"'));
+
+  // Pi: --model + --thinking
+  const pi = normalizeJob({ agent: "pi", model: "gpt-5.4", reasoningEffort: "medium", prompt: "check" });
+  const piSpec = buildRunSpec(pi);
+  assert.ok(piSpec.args.includes("--model") && piSpec.args.includes("--thinking") && piSpec.args.includes("medium"));
+
+  // OpenCode: --model provider/model#effort
+  const oc = normalizeJob({ agent: "opencode", model: "anthropic/claude-sonnet-4-6", reasoningEffort: "high", prompt: "check" });
+  const ocSpec = buildRunSpec(oc);
+  assert.ok(ocSpec.args.includes("anthropic/claude-sonnet-4-6#high"));
+
+  // Interactive resume also carries model & effort
+  const resumeArgv = buildInteractiveResumeArgv(cl);
+  assert.ok(resumeArgv[2].includes("--model opus") && resumeArgv[2].includes("--effort high"));
 });

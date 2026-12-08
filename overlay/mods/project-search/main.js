@@ -22,7 +22,7 @@
 // Key commands (keys.json): toggle, open, next, prev (to the next result, from anywhere), undo (the
 // last replace), and for the panel's own keys: list, tab, back-tab, older, newer.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, VirtualListScrollHandle, v_virtual_list, Scrollbar } from "gpui-base";
 import { spaces, panes, focused, exec, theme, settings, props, openOverlay, notify, nextCommand, run, shared, setShared, home, checking, layout } from "herdr";
 import Menu from "./menu.js";
 import Confirm from "./confirm.js";
@@ -135,7 +135,9 @@ export default class ProjectSearch extends View {
     this.ctx = null; // what is searched: { key, root, on, name, repo, auto }
     this.placing = 0;
     this.handle = cx.focus_handle(); // the list's place for the keyboard
-    this.scroll = ScrollHandle.new();
+    this.scroll = VirtualListScrollHandle.new();
+    this.foldedRev = 0;
+    this._rowsCache = null;
     let kept = null;
     try { kept = JSON.parse(localStorage.getItem(STORE) ?? "null"); } catch { kept = null; }
     const text = (v) => (typeof v === "string" ? v : "");
@@ -448,6 +450,8 @@ export default class ProjectSearch extends View {
     this.result = { ...found, ...of, revision: ++this.revision };
     const paths = new Set(found.files.map((f) => f.path));
     this.folded = new Set([...this.folded].filter((path) => paths.has(path)));
+    this.foldedRev++;
+    this._rowsCache = null;
     this.limit = PAGE; this.grown = null;
     this.hot = null;
     if (this.cursor && !this.rows().some((r) => r.key === this.cursor)) this.cursor = null;
@@ -477,11 +481,16 @@ export default class ProjectSearch extends View {
 
   // Every row there is to draw: a file ({ key, f, m: null }), then its matches unless folded.
   rows() {
+    const rev = this.result?.revision ?? 0;
+    if (this._rowsCache && this._rowsCache.result === this.result && this._rowsCache.rev === rev && this._rowsCache.foldedRev === this.foldedRev) {
+      return this._rowsCache.out;
+    }
     const out = [];
     for (const f of this.result?.files ?? []) {
       out.push({ key: fileKey(f.path), f, m: null });
       if (!this.folded.has(f.path)) for (const m of f.matches) out.push({ key: m.id, f, m });
     }
+    this._rowsCache = { result: this.result, rev, foldedRev: this.foldedRev, out };
     return out;
   }
 
@@ -490,12 +499,12 @@ export default class ProjectSearch extends View {
     this.cursor = key;
     const at = this.rows().findIndex((r) => r.key === key);
     if (at < 0) return;
-    if (at >= this.limit) this.limit = (Math.floor(at / PAGE) + 1) * PAGE;
     this.scroll.scroll_to_item(at);
   }
 
   fold(f, folded) {
     if (folded) this.folded.add(f.path); else this.folded.delete(f.path);
+    this.foldedRev++;
   }
 
   // Shows a result in the tab's editor, a pane split in beside the focused one when the tab
@@ -506,7 +515,7 @@ export default class ProjectSearch extends View {
     this.cursor = m ? m.id : fileKey(f.path);
     this.remember();
     const full = ops.under(r.root, f.path), on = r.on ?? null;
-    const targetMod = !m && /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv)$/i.test(f.path) ? "docview" : EDITOR;
+    const targetMod = !m && /\.(pdf|docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|png|jpe?g|gif|webp|bmp|ico|tiff?|heic|avif)$/i.test(f.path) ? "docview" : EDITOR;
     const select = targetMod === EDITOR && m ? { line: m.line, start: Math.max(0, m.start), end: Math.max(0, m.end) } : null;
     const sp = spaces().find((s) => s.active);
     if (targetMod === EDITOR && !select && /\.html?$/i.test(full) && !on && !sp?.machine) {
@@ -557,6 +566,8 @@ export default class ProjectSearch extends View {
     if (!m || !f.matches.length) { r.files = r.files.filter((o) => o !== f); this.folded.delete(f.path); }
     r.count -= gone;
     r.revision = ++this.revision;
+    this.foldedRev++;
+    this._rowsCache = null;
     this.hot = null;
     // The cursor stays where the row was.
     const left = this.rows();
@@ -841,33 +852,23 @@ export default class ProjectSearch extends View {
       .child(this.icon(t, `ps-x-${id}`, ICON.x, "Dismiss", () => this.dismiss(f, m), { size: 20, glyph: 12 }));
   }
 
-  // `s`: what every row needs. { root, on, replace: the list can be replaced now, mono }
+  // Virtualized row (26px fixed height, zero .id() on virtual root/inner nodes per GPUI-6).
   row(t, row, s) {
-    const { f, m, key } = row, hot = this.hot === key, on = this.cursor === key;
-    const base = (el) => el.flex_none().items_center().cursor_pointer()
+    const { f, m, key } = row, on = this.cursor === key;
+    const base = (el) => el.w_full().h(26).flex_none().items_center().cursor_pointer()
       .when(on, (el) => el.bg(t.selected))
       .when(!on, (el) => el.hover((st) => st.bg(t.hover)))
-      // Herdr's file drag: the name follows the pointer, and a terminal takes it as a path.
-      .drag_paths([ops.under(s.root, f.path)], { on: s.on })
-      .on_hover((hovered, cx) => {
-        if (hovered ? this.hot === key : this.hot !== key) return;
-        this.hot = hovered ? key : null;
-        cx.notify();
-      })
-      .on_mouse_down("right", (_e, cx) => { this.menu(f, m); cx.notify(); });
+      .drag_paths([ops.under(s.root, f.path)], { on: s.on });
     if (!m) {
       const folded = this.folded.has(f.path), dir = ops.parent(f.path);
-      return base(h_flex().id(`ps-f-${f.path}`).h(28).pl(6).pr(5).gap(6).rounded(7))
-        .on_click((_e, cx) => { this.fold(f, !folded); this.cursor = key; cx.notify(); })
+      return base(h_flex().pl(6).pr(6).gap(6).rounded(6))
         .child(svg(folded ? ICON.right : ICON.down).size(12).flex_none().text_color(t.dim))
         .child(div().min_w(0).truncate().text_color(t.foreground).child(ops.base(f.path)))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(dir))
-        .child(hot ? this.tools(t, f, null, s.replace && f.matches.some((o) => o.start >= 0 && typeof o.to === "string"))
-          : div().flex_none().h(17).min_w(17).px(5).rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).text_center().child(num(f.matches.length)));
+        .child(div().flex_none().h(17).min_w(17).px(5).rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).text_center().child(num(f.matches.length)));
     }
     const becomes = s.replace && m.start >= 0 && typeof m.to === "string", p = search.pieces(m);
-    return base(h_flex().id(`ps-m-${m.id}`).h(24).pl(24).pr(5).gap(6).rounded(6))
-      .on_click((_e, cx) => { this.open(f, m); cx.notify(); })
+    return base(h_flex().pl(24).pr(6).gap(6).rounded(5))
       .child(h_flex().flex_1().min_w(0).overflow_hidden().whitespace_nowrap().font_family(s.mono).text_size(12).text_color(t.muted)
         .child(div().flex_none().child(p.before))
         .child(div().flex_none().px(1).rounded(3).text_color(t.foreground)
@@ -876,37 +877,40 @@ export default class ProjectSearch extends View {
           .child(p.shown))
         .when(becomes && m.to !== "", (el) => el.child(div().flex_none().px(1).rounded(3).bg(tint(t.ansi2, "40")).text_color(t.foreground).child(clip(m.to.replace(/[\t\r\n]/g, " "), 120))))
         .child(div().flex_1().min_w(0).truncate().child(p.after)))
-      .child(hot ? this.tools(t, f, m, becomes) : div().flex_none().text_size(10.5).text_color(t.dim).child(String(m.line)));
-  }
-
-  // Scrolled to within a screen of the end, the next PAGE rows are drawn, as "Show more" does.
-  // The handle tells of the last layout: a page is added only once one has the rows of the page
-  // before (its height is no longer `grown`), else one wheel turn would add several.
-  reach(cx) {
-    const s = this.scroll, high = s.content_size().height, view = s.viewport_size().height;
-    if (!high || !view || high === this.grown || s.offset().y + view < high - view) return;
-    if (this.rows().length <= this.limit) return;
-    this.limit += PAGE; this.grown = high;
-    cx.notify();
+      .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(m.line)));
   }
 
   list(t) {
     const r = this.result, rows = this.rows();
     const s = { root: r?.root, on: r?.on ?? null, replace: this.canReplace(), mono: settings().font_family };
     const say = (text) => div().p(10).text_size(12).text_color(t.dim).child(text);
-    return v_flex().id("ps-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).p(5)
-      // The wheel, and the release of the scrollbar dragged, near the end: more rows.
-      .on_scroll_wheel((_e, cx) => this.reach(cx))
-      .on_mouse_up("left", (_e, cx) => this.reach(cx))
-      .children(rows.slice(0, this.limit).map((row) => this.row(t, row, s)))
-      .when(rows.length > this.limit, (el) => el.child(h_flex().id("ps-more").h(28).flex_none().px(10).items_center().rounded(7).cursor_pointer().text_size(12).text_color(t.accent)
-        .hover((st) => st.bg(t.hover))
-        // A page, not two: the list's own release (reach()) is not to add one as well.
-        .on_click((_e, cx) => { cx.stop_propagation(); this.limit += PAGE; this.grown = this.scroll.content_size().height; cx.notify(); })
-        .child(`Show more (${num(rows.length - this.limit)} rows not shown)`)))
-      .when(!r && !this.query.value() && Boolean(this.ctx), (el) => el.child(say(this.ctx?.auto
-        ? "Type to search every file of the project. What git ignores is left out."
-        : "Type, then press ↩ to search this folder: it is not in a repository.")));
+    if (!rows.length) {
+      return v_flex().id("ps-list-empty").flex_1().min_h(0).p(5)
+        .when(!r && !this.query.value() && Boolean(this.ctx), (el) => el.child(say(this.ctx?.auto
+          ? "Type to search every file of the project. What git ignores is left out."
+          : "Type, then press ↩ to search this folder: it is not in a repository.")));
+    }
+    return div().relative().flex_1().min_h(0).w_full().overflow_hidden()
+      .child(div().absolute().inset_0().px(5).py(4)
+        .child(v_virtual_list("ps-results-vlist", rows.length, 26, (i) => rows[i].key, (range) => {
+          const out = [];
+          for (let i = range.start; i < Math.min(rows.length, range.end); i++) {
+            out.push(this.row(t, rows[i], s));
+          }
+          return out;
+        }).track_scroll(this.scroll).size_full()
+          .on_item_click((key, cx) => {
+            const row = rows.find((x) => x.key === key);
+            if (!row) return;
+            if (!row.m) { this.fold(row.f, !this.folded.has(row.f.path)); this.cursor = key; }
+            else this.open(row.f, row.m);
+            cx.notify();
+          })
+          .on_item_secondary_click((key, cx) => {
+            const row = rows.find((x) => x.key === key);
+            if (row) { this.menu(row.f, row.m); cx.notify(); }
+          })))
+      .child(Scrollbar.vertical("ps-results-vlist").viewport_from_layout().absolute().inset_0());
   }
 
   render(cx) {
@@ -955,6 +959,7 @@ export default class ProjectSearch extends View {
         .child(this.icon(t, "ps-refresh", ICON.refresh, "Search again", (cx) => this.go(cx), { off: !this.query.value() || !c }))
         .child(this.icon(t, "ps-fold", all ? ICON.expand : ICON.collapse, all ? "Expand all" : "Collapse all", () => {
           this.folded = all ? new Set() : new Set(r.files.map((f) => f.path));
+          this.foldedRev++;
         }, { off: !r?.files.length }))
         .child(this.icon(t, "ps-clear", ICON.x, "Clear the search", (cx) => { this.query.set_value(""); this.query.focus(); this.keep(); this.go(cx); }, { off: !this.query.value() })))
       .child(this.form(t))

@@ -500,6 +500,20 @@ test("P20: docview-daemon renders XLSX/CSV/RTF directly to final output, enforce
     assert.equal(pw.status, 200);
     assert.equal(pw.data.ok, true);
 
+    // 5b. P21: /fast returns instant Markdown preview for uncached RTF in <100ms
+    const rtfFastPath = path.join(tmp, "instant.rtf");
+    fs.writeFileSync(rtfFastPath, "{\\rtf1\\ansi{\\fonttbl\\f0 Helvetica;}\\f0 Instant RTF Preview\\par Second line}");
+    const tFast = performance.now();
+    const fastRes = await call("/fast", { path: rtfFastPath });
+    const dtFast = performance.now() - tFast;
+    assert.equal(fastRes.status, 200);
+    assert.equal(fastRes.data.state, "ready");
+    assert.equal(fastRes.data.kind, "markdown");
+    assert.equal(fastRes.data.fast, true);
+    assert.equal(fastRes.data.upgrading, true);
+    assert.ok(fastRes.data.text.includes("Instant RTF Preview"));
+    assert.ok(dtFast < 100, `/fast RTF took ${dtFast.toFixed(1)} ms`);
+
     // 6. Clean shutdown
     const sd = await call("/shutdown", {});
     assert.equal(sd.status, 200);

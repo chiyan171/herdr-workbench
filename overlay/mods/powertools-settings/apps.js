@@ -1,11 +1,13 @@
-import { config, presets } from "./app-config.js";
+import { config, defaultPresetIds, presets } from "./app-config.js";
 
 export const presetIds = Object.keys(presets);
+export const defaultEnabledIds = [...defaultPresetIds];
+export const defaultDisabledIds = presetIds.filter((id) => !defaultPresetIds.includes(id));
 export const appId = entry => typeof entry === "string" ? entry : entry.id;
 export const appLabel = entry => typeof entry === "string" ? presets[entry].label : entry.label;
 
 export function readApps(text) {
-  const doc = text == null ? { apps: [...presetIds] } : JSON.parse(text);
+  const doc = text == null ? { apps: [...defaultEnabledIds], disabledApps: [...defaultDisabledIds] } : JSON.parse(text);
   // Keep the authored entries. The launcher expands them into platform-specific plans for execution.
   if (!Array.isArray(doc?.apps) || (doc.disabledApps !== undefined && !Array.isArray(doc.disabledApps))) {
     throw new Error("Expected an apps list and an optional disabledApps list.");
@@ -53,4 +55,69 @@ export function launcher(original, platform, fields) {
     entry.launch[platform] = { command: program, args: lines(fields.args), ...(at.length ? { at } : {}) };
   }
   return entry;
+}
+
+export function slugifyAppId(name, existingIds = new Set()) {
+  const taken = existingIds instanceof Set ? existingIds : new Set(existingIds);
+  let base = String(name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  if (!base || base === "default" || base === "reveal") {
+    let h = 2166136261;
+    const s = String(name ?? "app");
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    base = `app-${(h >>> 0).toString(16).slice(0, 6)}`;
+  }
+  let cand = base, n = 2;
+  while (taken.has(cand) || cand === "default" || cand === "reveal") { cand = `${base}-${n++}`; }
+  return cand;
+}
+
+export function parseInstalledAppsOutput(stdout) {
+  const seen = new Set();
+  const out = [];
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const [rawName = "", rawBundle = "", rawPath = ""] = line.split("\t");
+    const name = rawName.trim();
+    const bundle = rawBundle.trim();
+    const appPath = rawPath.trim();
+    if (!name || !bundle) continue;
+    const key = bundle.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ name, bundle, path: appPath });
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  return out;
+}
+
+function entryBundles(entry) {
+  if (typeof entry === "string") {
+    const p = presets[entry];
+    return (p?.launch?.macos ?? []).map((s) => s?.bundle).filter(Boolean).map((s) => s.toLowerCase());
+  }
+  const b = entry?.launch?.macos?.bundle;
+  return b ? [String(b).toLowerCase()] : [];
+}
+
+export function addInstalledApp(doc, installed) {
+  const bundleLow = String(installed?.bundle ?? "").trim().toLowerCase();
+  const name = String(installed?.name ?? "").trim();
+  if (!bundleLow || !name) return doc;
+  // Already enabled? No-op
+  if (doc.apps.some((e) => entryBundles(e).includes(bundleLow))) return doc;
+  // In disabledApps? Enable it
+  const inDisabled = (doc.disabledApps ?? []).find((e) => entryBundles(e).includes(bundleLow));
+  if (inDisabled) return toggle(doc, inDisabled, true);
+  // Matches a built-in preset? Enable that preset ID
+  const presetMatch = presetIds.find((id) => entryBundles(id).includes(bundleLow));
+  if (presetMatch) return toggle(doc, presetMatch, true);
+  const allIds = new Set([...doc.apps, ...(doc.disabledApps ?? []), ...presetIds].map(appId));
+  const id = slugifyAppId(name, allIds);
+  const entry = {
+    id,
+    label: name,
+    targets: ["file", "folder"],
+    launch: { macos: { bundle: installed.bundle.trim(), name } },
+  };
+  return { ...doc, apps: [...doc.apps, entry] };
 }

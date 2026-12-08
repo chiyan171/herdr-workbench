@@ -1,13 +1,13 @@
 // Reusable Orca-style GitHub PR & GitLab MR management workspace for git-panel.
-import { div } from "gpui-kit";
+import { div, image } from "gpui-kit";
 import {
-  v_flex, h_flex, Input, InputState, Textarea, TextareaState,
+  v_flex, h_flex, Input, InputState, Textarea, TextareaState, TextView,
   Scrollbar, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
-import { notify } from "herdr";
+import { notify, run, spaces, shared, setShared } from "herdr";
 import {
-  filterForgeItems, filterForgeRepos, formatShortAge,
-  resolveForgeRepoTarget, resolveSelectedItem, shortRepoName,
+  extractForgeAttachments, filterForgeItems, filterForgeRepos, formatShortAge,
+  normalizeForgeMarkdown, resolveForgeRepoTarget, resolveSelectedItem, shortRepoName,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
 
@@ -52,6 +52,9 @@ export class ForgeController {
     this.diffPreview = "";
     this.loadedKey = "";
     this.loadGen = 0;
+    this.previewMode = "preview"; // preview | raw
+    this._mdCache = new Map();
+    this.attachState = new Map(); // url -> { status, localPath, relPath, error }
 
     this.searchInput = InputState.new({ placeholder: provider === "gitlab" ? "搜索 !MR 标题/作者/分支…" : "搜索 #PR 标题/作者/分支…" });
     this.repoFilterInput = InputState.new({ placeholder: "搜索我的仓库…" });
@@ -327,6 +330,119 @@ export class ForgeController {
     });
   }
 
+  cachedMd(raw) {
+    const s = String(raw ?? "");
+    if (this._mdCache.has(s)) return this._mdCache.get(s);
+    const out = normalizeForgeMarkdown(s);
+    this._mdCache.set(s, out);
+    if (this._mdCache.size > 64) this._mdCache.delete(this._mdCache.keys().next().value);
+    return out;
+  }
+
+  openLocalAttachment(att, localPath, cx) {
+    const sp = (spaces() ?? []).find((s) => s.active);
+    const name = att.name || localPath.split("/").pop() || "attachment";
+    if (att.kind === "html") {
+      const hkey = `${sp?.id ?? ""}\nhtml-browser\n${localPath}`;
+      const hexist = shared("herdr.fileTabs")?.[hkey];
+      if (hexist && sp?.tabs?.some((x) => x.id === hexist)) { run("tab.select", { id: hexist }); return; }
+      setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: localPath, before: (sp?.tabs ?? []).map((x) => x.id), at: Date.now() });
+      run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", localPath] });
+      return;
+    }
+    if (att.kind === "doc" || att.kind === "image") {
+      const key = `${sp?.id ?? ""}\ndocview\n\n${localPath}`;
+      const exist = shared("herdr.fileTabs")?.[key];
+      if (exist && sp?.tabs?.some((x) => x.id === exist)) { run("tab.select", { id: exist }); return; }
+      run("tab.new", { name, space: sp?.id, mod: "docview", props: { file: localPath, on: null } });
+      return;
+    }
+    if (att.kind === "text") {
+      const key = `${sp?.id ?? ""}\nfile-editor\n\n${localPath}`;
+      const exist = shared("herdr.fileTabs")?.[key];
+      if (exist && sp?.tabs?.some((x) => x.id === exist)) { run("tab.select", { id: exist }); return; }
+      run("tab.new", { name, space: sp?.id, mod: "file-editor", props: { file: localPath, on: null } });
+      return;
+    }
+    cx.open_url(att.url);
+  }
+
+  ensureAttachment(att, ctx, cx, { openAfter = false, fromRender = false } = {}) {
+    const cur = this.attachState.get(att.url);
+    if (cur?.status === "ready") {
+      if (openAfter) this.openLocalAttachment(att, cur.localPath, cx);
+      return;
+    }
+    if (cur?.status === "loading") return;
+    this.attachState.set(att.url, { status: "loading" });
+    if (!fromRender) cx.notify();
+    cx.spawn(async (cx) => {
+      if (fromRender) await cx.sleep(0);
+      try {
+        const res = await forge.downloadForgeAttachment(this.provider, att, { cwd: ctx?.root, on: ctx?.on });
+        this.attachState.set(att.url, { status: "ready", ...res });
+        if (openAfter) this.openLocalAttachment(att, res.localPath, cx);
+      } catch (e) {
+        this.attachState.set(att.url, { status: "error", error: String(e?.message ?? e) });
+        if (openAfter) notify({ title: "附件预览失败", body: String(e?.message ?? e), level: "warning" });
+      } finally {
+        cx.notify();
+      }
+    });
+  }
+
+  renderRichBlock(t, id, rawText, itemCtx, ctx, cx) {
+    const text = String(rawText ?? "").trim();
+    if (!text) return div().text_size(12).text_color(t.dim).child("(无内容)");
+    const atts = extractForgeAttachments(text, itemCtx);
+    const images = atts.filter((a) => a.isImage);
+    const kindLabel = (k) => k === "image" ? "图片" : k === "doc" ? "文档" : k === "html" ? "网页" : k === "text" ? "文本" : k === "media" ? "媒体" : "附件";
+    const block = v_flex().w_full().min_w(0).gap(6);
+    if (this.previewMode === "raw") {
+      block.child(div().text_size(11.5).text_color(t.foreground).child(text.slice(0, 8000)));
+    } else {
+      block.child(div().w_full().min_w(0).text_size(12).text_color(t.foreground)
+        .child(TextView.markdown(id, this.cachedMd(text)).selectable(true)));
+    }
+    if (this.previewMode === "preview" && images.length > 0) {
+      const imgWrap = h_flex().w_full().gap(8).flex_wrap();
+      for (let i = 0; i < Math.min(images.length, 6); i++) {
+        const att = images[i];
+        const st = this.attachState.get(att.url);
+        if (!st) this.ensureAttachment(att, ctx, cx, { openAfter: false, fromRender: true });
+        if (st?.status === "ready" && st.relPath) {
+          imgWrap.child(v_flex().id(`${id}-img-${i}`).gap(3).p(4).rounded(6).bg(t.background).border_1().border_color(t.border).cursor_pointer()
+            .hover((s) => s.border_color(t.accent))
+            .on_click((_e, cx) => this.openLocalAttachment(att, st.localPath, cx))
+            .child(image(st.relPath).max_h(220).max_w(420).rounded(4))
+            .child(div().max_w(260).truncate().text_size(10).text_color(t.dim).child(att.name)));
+        } else if (st?.status === "loading") {
+          imgWrap.child(div().px(8).py(6).rounded(5).bg(t.raised).text_size(10.5).text_color(t.dim).child(`加载图片 ${att.name}…`));
+        }
+      }
+      block.child(imgWrap);
+    }
+    if (atts.length > 0) {
+      block.child(h_flex().w_full().gap(6).flex_wrap()
+        .children(atts.map((att, idx) => {
+          const st = this.attachState.get(att.url);
+          const loading = st?.status === "loading";
+          return h_flex().id(`${id}-att-${idx}`).h(24).px(8).gap(6).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
+            .child(div().flex_none().px(4).rounded(3).bg(tint(t.accent, "22")).text_size(9.5).text_color(t.accent).child(kindLabel(att.kind)))
+            .child(div().max_w(220).truncate().text_size(11).text_color(t.foreground).child(att.name))
+            .child(div().id(`${id}-att-pv-${idx}`).flex_none().px(5).h(18).flex().items_center().rounded(4).bg(t.raised).cursor_pointer().text_size(10.5).text_color(t.accent)
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.ensureAttachment(att, ctx, cx, { openAfter: true }))
+              .child(loading ? "下载中…" : "预览"))
+            .child(div().id(`${id}-att-ext-${idx}`).flex_none().px(5).h(18).flex().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => cx.open_url(att.url))
+              .child("↗"));
+        })));
+    }
+    return block;
+  }
+
   runAction(ctx, label, fn, cx, { reloadList = false, reloadDetail = false, refreshGit = false } = {}) {
     if (this.busy) return;
     this.busy = label;
@@ -587,21 +703,25 @@ export class ForgeController {
     } else {
       const it = selItem;
       const itemRepo = it.repo || repo;
+      const itemCtx = { provider: this.provider, host: this.cfg?.host || (isGl ? "" : "github.com"), repo: itemRepo, webUrl: it.url };
       const bodyScroll = div().flex_1().w_full().min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-det-${this.provider}-${this.subTab}`).absolute().inset_0().overflow_y_scroll().p(12).gap(10)
           .when(this.subTab === "overview", (e) => e
-            .child(v_flex().flex_none().p(10).gap(4).rounded(7).bg(tint(t.raised, "66")).border_1().border_color(t.border)
-              .child(div().text_size(11).font_semibold().text_color(t.muted).child("描述"))
-              .child(div().text_size(12).text_color(t.foreground).child(it.body || "(无描述)")))
+            .child(v_flex().flex_none().p(10).gap(6).rounded(7).bg(tint(t.raised, "66")).border_1().border_color(t.border)
+              .child(h_flex().gap(6).items_center()
+                .child(div().flex_1().text_size(11).font_semibold().text_color(t.muted).child("描述"))
+                .child(pill(`fg-pv-md-${it.key}`, "预览", this.previewMode === "preview", () => { this.previewMode = "preview"; }))
+                .child(pill(`fg-pv-raw-${it.key}`, "原文", this.previewMode === "raw", () => { this.previewMode = "raw"; })))
+              .child(this.renderRichBlock(t, `fg-body-${it.key}`, it.body, itemCtx, ctx, cx)))
             .child(v_flex().flex_none().gap(6)
               .child(div().text_size(11).font_semibold().text_color(t.muted).child(`讨论与评审 (${it.discussions?.length ?? 0})`))
               .children((it.discussions ?? []).map((cm, idx) =>
-                v_flex().id(`fg-cm-${idx}`).flex_none().p(8).gap(3).rounded(6).bg(t.raised).border_1().border_color(t.border)
+                v_flex().id(`fg-cm-${idx}`).flex_none().p(8).gap(4).rounded(6).bg(t.raised).border_1().border_color(t.border)
                   .child(h_flex().gap(6).items_center()
                     .child(div().text_size(11).font_semibold().text_color(t.foreground).child(`@${cm.author}`))
                     .when(Boolean(cm.reviewState), (x) => x.child(div().px(4).rounded(3).bg(tint(t.accent, "22")).text_size(9.5).text_color(t.accent).child(cm.reviewState)))
                     .child(div().text_size(10).text_color(t.dim).child(formatShortAge(cm.createdAt))))
-                  .child(div().text_size(11.5).text_color(t.foreground).child(cm.body.slice(0, 1200))))))
+                  .child(this.renderRichBlock(t, `fg-cm-md-${it.key}-${idx}`, cm.body, itemCtx, ctx, cx)))))
             .child(v_flex().flex_none().gap(6)
               .child(Textarea.new(this.commentInput).w_full().h(64).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground))
               .child(h_flex().gap(6)
