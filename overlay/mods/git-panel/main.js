@@ -907,6 +907,7 @@ export default class GitPanel extends View {
     this.modelsLoadedFor = agent;
     this.sessionAgent = agent;
     cx.spawn(async (cx) => {
+      await cx.sleep(0);
       try {
         const catalog = await write.discoverWriters({ sessionAgent: agent });
         if (this.modelsLoadedFor !== agent) return;

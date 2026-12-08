@@ -259,4 +259,25 @@ test("GF7: extractLocalForgeDefaults parses Magpie MCP + glab/gh configs cleanly
   assert.ok(glEnv.includes("GLAB_CHECK_UPDATE=0") && glEnv.includes("GLAB_SEND_TELEMETRY=false"), "gitlab env must disable update checks & telemetry");
   const ghEnv = buildForgeEnvPairs("github", {});
   assert.ok(ghEnv.includes("GH_NO_UPDATE_NOTIFIER=1"), "github env must disable update notifier");
+
+  // GF8 [QJS-1 / GPUI-7]: QuickJS safety invariants (no setTimeout/setInterval, local inFlight, no sync cx.notify in render)
+  for (const f of fs.readdirSync(gpDir).filter((n) => n.endsWith(".js"))) {
+    const src = fs.readFileSync(path.join(gpDir, f), "utf8");
+    assert.ok(!/\bsetTimeout\s*\(/.test(src) && !/\bsetInterval\s*\(/.test(src), `${f} must not call setTimeout/setInterval in Herdr QuickJS`);
+  }
+  assert.ok(forgeCliJs.includes("const inFlight = new Map();"), "inFlight must stay module-local so reloads never strand promises");
+  const prSrc = fs.readFileSync(path.join(gpDir, "pr-view.js"), "utf8");
+  assert.ok(prSrc.includes("fromRender: true") && prSrc.includes("if (!fromRender) cx.notify()") && prSrc.includes("if (fromRender) await cx.sleep(0)"), "pr-view.js must never call cx.notify() synchronously during render()");
+  assert.ok(prSrc.includes("this.loadGen") && prSrc.includes("cx.timer.after(18000"), "pr-view.js must guard stale loads and enforce an 18s anti-freeze watchdog");
+
+  // JS-1: Repo-wide ban on `(cond ? await a() : await b()).catch(...)` precedence bug
+  const modsRoot = path.resolve("overlay/mods");
+  for (const modName of fs.readdirSync(modsRoot)) {
+    const modDir = path.join(modsRoot, modName);
+    if (!fs.statSync(modDir).isDirectory()) continue;
+    for (const f of fs.readdirSync(modDir).filter((n) => /\.(m?js)$/.test(n))) {
+      const src = fs.readFileSync(path.join(modDir, f), "utf8");
+      assert.ok(!/:\s*await\s+[^\n;]+\n?\s*\)\s*\.catch\s*\(/.test(src), `${modName}/${f} has (cond ? await ... : await ...).catch() precedence bug`);
+    }
+  }
 });

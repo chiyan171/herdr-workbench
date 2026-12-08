@@ -1,6 +1,6 @@
 // Unified GitHub (gh) & GitLab (glab) CLI bridge with 30s SWR cache, dedupe, and hc agent dispatch.
-import { appHome, exec, hc, home, spaces, panes, readTextFile, writeTextFile } from "herdr";
-import { mkdir } from "fs/promises";
+import { appHome, exec, hc, home, spaces, panes } from "herdr";
+import { mkdir, readFile, writeFile } from "fs/promises";
 import {
   buildForgeAgentPrompt, buildForgeEnvPairs, classifyForgeError, detectRemotes,
   extractLocalForgeDefaults, normalizeForgeConfig, normalizeGithubPr, normalizeGitlabMr,
@@ -12,11 +12,12 @@ const STALE_MAX_MS = 1800000; // 30 min stale-usable for <1ms instant paint
 const TIMEOUT = 25000;
 
 const cache = globalThis[Symbol.for("git-panel.forgeCache.v1")] ??= new Map();
-const inFlight = globalThis[Symbol.for("git-panel.forgeInFlight.v1")] ??= new Map();
+const inFlight = new Map();
 const binCache = globalThis[Symbol.for("git-panel.forgeBins.v1")] ??= { gh: null, glab: null };
 let forgeCfgCache = null;
 let diskHydrated = Boolean(globalThis[Symbol.for("git-panel.forgeDiskLoaded.v1")]);
-let diskSaveTimer = null;
+let diskSaving = false;
+let lastDiskSaveAt = 0;
 
 const cfgPath = () => `${appHome()}/data/git-panel/forge-config.json`;
 const cachePath = () => `${appHome()}/data/git-panel/forge-cache.json`;
@@ -26,7 +27,7 @@ async function hydrateDiskCache() {
   diskHydrated = true;
   globalThis[Symbol.for("git-panel.forgeDiskLoaded.v1")] = true;
   try {
-    const raw = await readTextFile(cachePath());
+    const raw = await readFile(cachePath(), "utf8").catch(() => null);
     if (!raw) return;
     const obj = JSON.parse(raw);
     const now = Date.now();
@@ -38,22 +39,26 @@ async function hydrateDiskCache() {
 }
 
 function scheduleDiskCacheSave() {
-  if (diskSaveTimer) return;
-  diskSaveTimer = setTimeout(async () => {
-    diskSaveTimer = null;
+  const now = Date.now();
+  if (diskSaving || now - lastDiskSaveAt < 1500) return;
+  diskSaving = true;
+  lastDiskSaveAt = now;
+  (async () => {
     try {
       const out = {};
-      const now = Date.now();
+      const ts = Date.now();
       let count = 0;
       for (const [k, entry] of cache.entries()) {
         if (count >= 40) break;
-        if (!entry || now - entry.at > STALE_MAX_MS) continue;
+        if (!entry || ts - entry.at > STALE_MAX_MS) continue;
         if (k.startsWith("list:") || k.startsWith("me:")) { out[k] = entry; count++; }
       }
       await mkdir(`${appHome()}/data/git-panel`, { recursive: true }).catch(() => {});
-      await writeTextFile(cachePath(), JSON.stringify(out), null);
-    } catch {}
-  }, 500);
+      await writeFile(cachePath(), JSON.stringify(out), "utf8");
+    } catch {} finally {
+      diskSaving = false;
+    }
+  })();
 }
 
 export function listCacheKey(provider, { on, repo = "", state = "open" } = {}) {
@@ -73,25 +78,45 @@ export function peekCached(key) {
 export async function detectLocalForgeDefaults() {
   const h = home();
   const [magRaw, glabMac, glabXdg, ghRaw] = await Promise.all([
-    readTextFile(`${h}/.config/magpie/library.json`).catch(() => null),
-    readTextFile(`${h}/Library/Application Support/glab-cli/config.yml`).catch(() => null),
-    readTextFile(`${h}/.config/glab-cli/config.yml`).catch(() => null),
-    readTextFile(`${h}/.config/gh/hosts.yml`).catch(() => null),
+    readFile(`${h}/.config/magpie/library.json`, "utf8").catch(() => null),
+    readFile(`${h}/Library/Application Support/glab-cli/config.yml`, "utf8").catch(() => null),
+    readFile(`${h}/.config/glab-cli/config.yml`, "utf8").catch(() => null),
+    readFile(`${h}/.config/gh/hosts.yml`, "utf8").catch(() => null),
   ]);
   let magpieLibrary = null;
   if (magRaw) { try { magpieLibrary = JSON.parse(magRaw); } catch {} }
-  return extractLocalForgeDefaults({
+  const out = extractLocalForgeDefaults({
     magpieLibrary,
     glabConfigYml: glabMac || glabXdg || "",
     ghHostsYml: ghRaw || "",
   });
+  // Supplement tokens from local CLI keyring if not already present in config files
+  if (!out.github.token) {
+    const ghBin = await findBin("gh", null);
+    const r = await exec(ghBin, ["auth", "token"], { cwd: h, timeout: 4000 }).catch(() => null);
+    if (r?.code === 0 && r.stdout?.trim()) {
+      out.github.token = r.stdout.trim();
+      out.github.source = out.github.source || "gh-keyring";
+    }
+  }
+  if (out.gitlab.host && !out.gitlab.token) {
+    const glBin = await findBin("glab", null);
+    const r = await exec("env", ["GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false", glBin, "auth", "status", "--hostname", out.gitlab.host, "--show-token"], { cwd: h, timeout: 5000 }).catch(() => null);
+    const comb = `${r?.stdout ?? ""}\n${r?.stderr ?? ""}`;
+    const m = /keyring:\s*(\S+)/i.exec(comb) || /Token[^\n:]*:\s*(\S+)/i.exec(comb);
+    if (m?.[1]) {
+      out.gitlab.token = m[1].trim();
+      out.gitlab.source = out.gitlab.source || "glab-keyring";
+    }
+  }
+  return out;
 }
 
 export async function loadForgeConfig(force = false) {
   if (!force && forgeCfgCache) return forgeCfgCache;
   let parsed = {};
   try {
-    const raw = await readTextFile(cfgPath());
+    const raw = await readFile(cfgPath(), "utf8").catch(() => null);
     parsed = raw ? JSON.parse(raw) : {};
   } catch { parsed = {}; }
   const norm = normalizeForgeConfig(parsed);
@@ -111,7 +136,7 @@ export async function loadForgeConfig(force = false) {
 export async function saveForgeConfig(next) {
   const norm = normalizeForgeConfig(next);
   await mkdir(`${appHome()}/data/git-panel`, { recursive: true }).catch(() => {});
-  await writeTextFile(cfgPath(), JSON.stringify(norm, null, 2) + "\n", null);
+  await writeFile(cfgPath(), JSON.stringify(norm, null, 2) + "\n", "utf8");
   await exec("chmod", ["600", cfgPath()], { timeout: 2000 }).catch(() => {});
   forgeCfgCache = norm;
   clearForgeCache();
@@ -129,13 +154,15 @@ async function findBin(name, on) {
   return name;
 }
 
-async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null } = {}) {
-  const bin = await findBin(provider === "gitlab" ? "glab" : "gh", on);
+async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, localOnly = true } = {}) {
+  const runOn = localOnly ? null : on;
+  const runCwd = localOnly && on ? home() : cwd;
+  const bin = await findBin(provider === "gitlab" ? "glab" : "gh", runOn);
   const fullCfg = cfg ?? (await loadForgeConfig())[provider];
   const envPairs = buildForgeEnvPairs(provider, fullCfg);
-  const r = (envPairs.length
-    ? await exec("/usr/bin/env", [...envPairs, bin, ...args], { cwd, on, timeout })
-    : await exec(bin, args, { cwd, on, timeout })
+  const r = await (envPairs.length
+    ? exec("env", [...envPairs, bin, ...args], { cwd: runCwd, on: runOn, timeout })
+    : exec(bin, args, { cwd: runCwd, on: runOn, timeout })
   ).catch((e) => ({ code: 127, stdout: "", stderr: String(e?.message ?? e) }));
   if (r.code !== 0) {
     const err = classifyForgeError(r.stderr || r.stdout, r.code, provider);
@@ -185,25 +212,117 @@ export async function readRemotes(cwd, on) {
   });
 }
 
+async function fetchJson(url, headers = {}) {
+  const r = await fetch(url, { headers });
+  if (!r.ok) {
+    const txt = await r.text().catch(() => "");
+    throw Object.assign(new Error(`HTTP ${r.status}${txt ? `: ${txt.slice(0, 160)}` : ""}`), { httpStatus: r.status });
+  }
+  return r.json();
+}
+
+function mapGithubRestPr(p) {
+  const st = p?.merged_at ? "MERGED" : String(p?.state ?? "open").toUpperCase();
+  return normalizeGithubPr({
+    number: p.number,
+    title: p.title,
+    body: p.body || "",
+    state: st,
+    isDraft: Boolean(p.draft),
+    headRefName: p.head?.ref || "",
+    baseRefName: p.base?.ref || "",
+    author: { login: p.user?.login || "unknown" },
+    updatedAt: p.updated_at || p.created_at || "",
+    url: p.html_url || "",
+    labels: (p.labels || []).map((l) => (typeof l === "string" ? l : l.name)),
+    assignees: (p.assignees || []).map((a) => ({ login: a.login })),
+    reviewRequests: (p.requested_reviewers || []).map((r) => ({ login: r.login })),
+    commentsCount: Number(p.comments || 0) + Number(p.review_comments || 0),
+    additions: Number(p.additions) || 0,
+    deletions: Number(p.deletions) || 0,
+    changedFiles: Number(p.changed_files) || 0,
+    repository: p.base?.repo?.full_name ? { nameWithOwner: p.base.repo.full_name } : undefined,
+  });
+}
+
 export async function readMe(provider, { cwd, on } = {}) {
   await hydrateDiskCache();
-  return cached(`me:${provider}:${on ?? ""}`, async () => {
+  const key = `me:${provider}:${on ?? ""}`;
+  const hit = cache.get(key);
+  if (hit && hit.val && Date.now() - hit.at < ME_TTL_MS) return hit.val;
+  if (inFlight.has(key)) return inFlight.get(key);
+  const p = (async () => {
     try {
-      if (provider === "github") {
-        const out = await runCli("github", ["api", "user", "--jq", ".login"], { cwd, on, timeout: 8000 });
-        return out.trim();
+      const fullCfg = (await loadForgeConfig())[provider];
+      let user = "";
+      if (fullCfg?.token && !fullCfg.proxy) {
+        try {
+          if (provider === "github") {
+            const apiHost = !fullCfg.host || fullCfg.host === "github.com" ? "https://api.github.com" : `https://${fullCfg.host}/api/v3`;
+            const u = await fetchJson(`${apiHost}/user`, { Authorization: `Bearer ${fullCfg.token}`, Accept: "application/vnd.github+json", "User-Agent": "herdr-git-panel" });
+            user = String(u?.login || "");
+          } else if (fullCfg.host) {
+            const u = await fetchJson(`https://${fullCfg.host}/api/v4/user`, { "PRIVATE-TOKEN": fullCfg.token });
+            user = String(u?.username || u?.name || "");
+          }
+        } catch {}
       }
-      const out = await runCli("gitlab", ["api", "user"], { cwd, on, timeout: 8000 });
-      const u = JSON.parse(out || "{}");
-      return String(u.username || u.name || "");
+      if (!user) {
+        if (provider === "github") {
+          user = (await runCli("github", ["api", "user", "--jq", ".login"], { cwd, on, timeout: 8000 })).trim();
+        } else {
+          const out = await runCli("gitlab", ["api", "user"], { cwd, on, timeout: 8000 });
+          const u = JSON.parse(out || "{}");
+          user = String(u.username || u.name || "");
+        }
+      }
+      if (user) {
+        cache.set(key, { val: user, at: Date.now() });
+        scheduleDiskCacheSave();
+      }
+      return user;
     } catch { return ""; }
-  }, false, ME_TTL_MS);
+  })().finally(() => inFlight.delete(key));
+  inFlight.set(key, p);
+  return p;
 }
 
 export async function listItems(provider, { cwd, on, repo = "", state = "open", force = false } = {}) {
   await hydrateDiskCache();
   const key = listCacheKey(provider, { on, repo, state });
   return cached(key, async () => {
+    const fullCfg = (await loadForgeConfig())[provider];
+    // Direct HTTPS fetch fast path (zero subprocess spawn, zero macOS Keychain IPC!)
+    if (fullCfg?.token && !fullCfg.proxy) {
+      try {
+        if (provider === "gitlab" && fullCfg.host) {
+          const glState = state === "merged" ? "merged" : state === "closed" ? "closed" : state === "all" ? "all" : "opened";
+          let url;
+          if (repo) {
+            const hostPref = `${fullCfg.host}/`;
+            const proj = repo.startsWith(hostPref) ? repo.slice(hostPref.length) : repo;
+            url = `https://${fullCfg.host}/api/v4/projects/${encodeURIComponent(proj)}/merge_requests?state=${glState}&per_page=25`;
+          } else {
+            url = `https://${fullCfg.host}/api/v4/merge_requests?scope=all&state=${glState}&per_page=25`;
+          }
+          const raw = await fetchJson(url, { "PRIVATE-TOKEN": fullCfg.token });
+          return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
+        }
+        if (provider === "github" && repo) {
+          const apiHost = !fullCfg.host || fullCfg.host === "github.com" ? "https://api.github.com" : `https://${fullCfg.host}/api/v3`;
+          const ghState = state === "all" ? "all" : state === "open" ? "open" : "closed";
+          const raw = await fetchJson(`${apiHost}/repos/${repo}/pulls?state=${ghState}&per_page=30`, {
+            Authorization: `Bearer ${fullCfg.token}`,
+            Accept: "application/vnd.github+json",
+            "User-Agent": "herdr-git-panel",
+          });
+          let list = (Array.isArray(raw) ? raw : []).map(mapGithubRestPr);
+          if (state === "merged") list = list.filter((x) => x.state === "merged");
+          else if (state === "closed") list = list.filter((x) => x.state === "closed");
+          return list;
+        }
+      } catch {}
+    }
     if (provider === "github") {
       if (repo) {
         const fields = "number,title,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,additions,deletions,changedFiles,mergeable,statusCheckRollup";
@@ -273,11 +392,11 @@ export async function checkoutItem(provider, number, { cwd, on, repo = "" } = {}
   if (provider === "github") {
     const args = ["pr", "checkout", String(number)];
     if (repo) args.push("--repo", repo);
-    return runCli("github", args, { cwd, on, timeout: 45000 });
+    return runCli("github", args, { cwd, on, timeout: 45000, localOnly: false });
   }
   const args = ["mr", "checkout", String(number)];
   if (repo) args.push("-R", repo);
-  return runCli("gitlab", args, { cwd, on, timeout: 45000 });
+  return runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false });
 }
 
 export async function commentItem(provider, number, body, { cwd, on, repo = "" } = {}) {

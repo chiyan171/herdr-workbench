@@ -39,6 +39,7 @@ export class ForgeController {
     this.busy = null;
     this.diffPreview = "";
     this.loadedKey = "";
+    this.loadGen = 0;
 
     this.searchInput = InputState.new({ placeholder: provider === "gitlab" ? "搜索 !MR 标题/作者/分支…" : "搜索 #PR 标题/作者/分支…" });
     this.repoInput = InputState.new({ placeholder: provider === "gitlab" ? "自定义仓库（如 group/project 或 host/group/project）" : "自定义仓库（如 owner/repo）" });
@@ -144,6 +145,7 @@ export class ForgeController {
     if (!this.cfgLoaded) {
       this.cfgLoaded = true;
       cx.spawn(async (cx) => {
+        await cx.sleep(0);
         const full = await forge.loadForgeConfig(false);
         this.cfg = full[this.provider];
         this.mergeMethod = this.cfg?.defaultMergeMethod || "merge";
@@ -154,10 +156,10 @@ export class ForgeController {
     const key = `${ctx?.root ?? ""}\0${ctx?.on ?? ""}\0${repo}\0${this.state}`;
     if (this.loadedKey === key) return;
     this.loadedKey = key;
-    this.load(ctx, cx, { force: false });
+    this.load(ctx, cx, { force: false, fromRender: true });
   }
 
-  load(ctx, cx, { force = false } = {}) {
+  load(ctx, cx, { force = false, fromRender = false } = {}) {
     if (!ctx?.root) return;
     this.lastCtx = ctx;
     const repo = this.effectiveRepo(ctx);
@@ -177,17 +179,28 @@ export class ForgeController {
     if (cachedMe) this.me = cachedMe;
     this.loading = this.items.length === 0 || force;
     this.error = null;
-    cx.notify();
+    const gen = ++this.loadGen;
+    if (!fromRender) cx.notify();
     // Non-blocking readMe (never delays PR/MR list rendering!)
     if (!this.me) {
       cx.spawn(async (cx) => {
+        if (fromRender) await cx.sleep(0);
         const me = await forge.readMe(this.provider, { cwd: ctx.root, on: ctx.on }).catch(() => "");
         if (me && me !== this.me) { this.me = me; cx.notify(); }
       });
     }
     cx.spawn(async (cx) => {
+      if (fromRender) await cx.sleep(0);
+      cx.timer.after(18000, (cx) => {
+        if (this.loadGen === gen && this.loading) {
+          this.loading = false;
+          this.error = { kind: "timeout", message: "请求超时，请点击「重试」或检查网络/配置" };
+          cx.notify();
+        }
+      });
       try {
         const items = await forge.listItems(this.provider, { cwd: ctx.root, on: ctx.on, repo, state: this.state, force });
+        if (this.loadGen !== gen) return;
         this.items = items;
         this.error = null;
         if (this.selectedNum && !items.some((x) => x.number === this.selectedNum)) {
@@ -197,26 +210,30 @@ export class ForgeController {
         if (!this.selectedNum && items.length > 0) this.selectedNum = items[0].number;
         if (this.selectedNum) this.loadDetail(ctx, this.selectedNum, cx, { force });
       } catch (e) {
+        if (this.loadGen !== gen) return;
         this.error = { kind: e?.kind || "error", message: String(e?.message ?? e) };
         if (force) notify({ title: `加载 ${label} 失败`, body: this.error.message, level: "warning" });
       } finally {
-        this.loading = false;
-        cx.notify();
+        if (this.loadGen === gen) {
+          this.loading = false;
+          cx.notify();
+        }
       }
     });
   }
 
-  loadDetail(ctx, num, cx, { force = false } = {}) {
+  loadDetail(ctx, num, cx, { force = false, fromRender = false } = {}) {
     if (!ctx?.root || !num) return;
     this.selectedNum = num;
     this.creating = false;
     this.mergeConfirm = false;
     this.diffPreview = "";
     this.detailLoading = true;
-    cx.notify();
+    if (!fromRender) cx.notify();
     const item = this.items.find((x) => x.number === num);
     const repo = item?.repo || this.effectiveRepo(ctx);
     cx.spawn(async (cx) => {
+      if (fromRender) await cx.sleep(0);
       try {
         const d = await forge.viewItem(this.provider, num, { cwd: ctx.root, on: ctx.on, repo, force });
         if (this.selectedNum === num) this.detail = d;
