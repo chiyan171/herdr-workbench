@@ -29,8 +29,8 @@ export function collectNodePaths(node, stageableOnly = false) {
 
 function attachLazyPaths(obj, node) {
   Object.defineProperties(obj, {
-    paths: { enumerable: true, get() { return collectNodePaths(node, false); } },
-    stagePaths: { enumerable: true, get() { return collectNodePaths(node, true); } },
+    paths: { enumerable: false, get() { return collectNodePaths(node, false); } },
+    stagePaths: { enumerable: false, get() { return collectNodePaths(node, true); } },
   });
   return obj;
 }

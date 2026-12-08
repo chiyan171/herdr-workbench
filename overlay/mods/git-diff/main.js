@@ -83,6 +83,7 @@ const VIEWED_MOST = 800;
 const base = (path) => path.slice(path.lastIndexOf("/") + 1);
 const parent = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 const markColor = (t, mark) => (mark === "A" || mark === "U" ? t.ansi2 : mark === "D" || mark === "!" ? t.ansi1 : t.blocked);
+const alphaTint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 const toneColor = { keyword: "ansi5", string: "ansi2", number: "ansi6", comment: "muted" };
 const lineKey = (line) => line.pair == null ? line.text : `${line.text}\0${line.pair}`;
 // A space the text element can't drop at the start or the end of a piece of a line.
@@ -799,7 +800,7 @@ export default class GitDiff extends View {
   // The text of one line: in pieces where words changed, so those are colored stronger.
   text(doc, line, t, part, ends) {
     if (part > 0 && (!ends || part >= ends.length)) return div();
-    const strong = line.kind === "+" ? t.ansi2 + "50" : t.ansi1 + "50";
+    const strong = line.kind === "+" ? alphaTint(t.ansi2, "50") : alphaTint(t.ansi1, "50");
     let pieces = doc.styles.get(lineKey(line));
     const start = ends?.[part - 1] ?? 0, end = ends?.[part] ?? line.text.length;
     if (!pieces) return div().flex_none().whitespace_nowrap().child(hard(line.text.slice(start, end)) || " ");
@@ -832,7 +833,7 @@ export default class GitDiff extends View {
       .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(hard(row.note || "")));
   }
 
-  tint(kind, t) { return kind === "+" ? t.ansi2 + "40" : kind === "-" ? t.ansi1 + "40" : null; }
+  tint(kind, t) { return kind === "+" ? alphaTint(t.ansi2, "40") : kind === "-" ? alphaTint(t.ansi1, "40") : null; }
 
   number(n, t) {
     return div().w(NUMBER).flex_none().pr(8).text_right().text_color(t.dim).child(n === undefined || n === null ? "" : String(n));
@@ -853,7 +854,7 @@ export default class GitDiff extends View {
     if (row.kind === "hunk") return this.hunk(doc, row, t);
     const half = (side, cuts) => {
       const el = h_flex().flex_1().flex_basis(0).min_w(0).h_full().overflow_hidden().items_center();
-      if (!side) return el.bg(t.raised + "70");
+      if (!side) return el.bg(alphaTint(t.raised, "70"));
       const bg = this.tint(side.kind, t);
       return el.when(Boolean(bg), (e) => e.bg(bg)).child(this.number(part ? null : side.n, t)).child(this.text(doc, side, t, part, cuts));
     };

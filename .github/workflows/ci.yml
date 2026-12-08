@@ -21,6 +21,9 @@ jobs:
       - name: Privacy & Secret Gate
         run: node scripts/check-privacy.mjs
 
+      - name: Static Invariant Lint Gate
+        run: node scripts/lint-invariants.mjs
+
       - name: Validate Shell, JSON & JS syntax
         run: |
           bash -n install.sh scripts/sync-from-local.sh

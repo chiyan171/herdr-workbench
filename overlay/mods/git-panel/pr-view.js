@@ -67,7 +67,7 @@ export class ForgeController {
     this.loadGen = 0;
     this.previewMode = "preview"; // preview | raw
     this._richCache = new Map();
-    this.commentsLimit = 30;
+    this.commentsLimit = 10;
     this.attachState = new Map(); // url -> { status, localPath, relPath, error }
 
     this.searchInput = InputState.new({ placeholder: provider === "gitlab" ? "搜索 !MR 标题/作者/分支…" : "搜索 #PR 标题/作者/分支…" });
@@ -349,7 +349,7 @@ export class ForgeController {
     const item = this.items.find((x) => x.key === itemKey);
     if (!item) return;
     this.selectedKey = item.key;
-    this.commentsLimit = 30;
+    this.commentsLimit = 10;
     this.creating = false;
     this.mergeConfirm = false;
     this.diffPreview = "";
@@ -848,7 +848,7 @@ export class ForgeController {
               .when((it.discussions?.length ?? 0) > this.commentsLimit, (x) => x.child(actBtn(
                 `fg-cm-more-${it.key}`,
                 `展开更多讨论（已显示 ${this.commentsLimit}/${it.discussions.length}）`,
-                () => { this.commentsLimit += 30; },
+                () => { this.commentsLimit += 20; },
               ))))
             .child(v_flex().flex_none().gap(6)
               .child(Textarea.new(this.commentInput).w_full().h(64).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground))

@@ -82,10 +82,24 @@ for (const mod of mods) {
       fail(rel, lineAt(src, m.index), "LINT-GPUI-2", "Scrollbar does not have .track_scroll() — use .viewport_from_layout().absolute().inset_0()");
     }
 
+    // LINT-GPUI-3: Zero raw hex alpha concatenation (`t.xxx + "22"` or `color + "30"`) across ALL QuickJS mods
+    if (isQuickJsMod) {
+      for (const m of src.matchAll(/\b(?:t\.[a-zA-Z0-9_]+|color)\s*\+\s*["'][0-9a-fA-F]{2}["']/g)) {
+        fail(rel, lineAt(src, m.index), "LINT-GPUI-3", `Raw hex alpha concatenation "${m[0]}" breaks on 8-digit themes; use safe tint(c, aa)`);
+      }
+    }
+
     // LINT-PERF-1: Reject known QuickJS ReDoS nested-quantifier regexes (causes 50ms render interrupted)
     if (isQuickJsMod) {
       if (src.includes("(?:[^()]|\\([^()]*\\))*") || src.includes("`+[^`]*`+")) {
         fail(rel, 1, "LINT-PERF-1", "Nested-quantifier ReDoS regex detected (causes QuickJS 50ms interrupted); use linear O(N) scanner");
+      }
+    }
+
+    // LINT-PERF-2: Reject dotall `[\s\S]*?` and lookbehind `(?<` in hot render parsers (forge-core.js & link-router.js)
+    if (rel === "overlay/mods/git-panel/forge-core.js" || file === "link-router.js") {
+      if (src.includes("[\\s\\S]*?") || /\(\?<[!=]/.test(src)) {
+        fail(rel, 1, "LINT-PERF-2", "Dotall/lookbehind regex forbidden in hot render scanner; use strict linear O(N) scan");
       }
     }
   }
@@ -147,10 +161,31 @@ for (const mdRel of ["overlay/mods/file-editor/main.js", "overlay/mods/docview/m
   }
 }
 
+// LINT-GIT-1: Git Panel structural invariants (menu schema, lazy tree getters, snap baseCommits, no pill .id())
+const gpMainRel = "overlay/mods/git-panel/main.js";
+const gpMainSrc = fs.readFileSync(path.join(REPO_ROOT, gpMainRel), "utf8");
+if (!gpMainSrc.includes("buildRemoteMenuPayload(") || gpMainSrc.includes('kind: "remote", ...row.item, hasLocal')) {
+  fail(gpMainRel, 1, "LINT-GIT-1", "git-panel/main.js must use buildRemoteMenuPayload() for remote branch menu (short + local contract)");
+}
+if (gpMainSrc.includes("git-graph-branch-")) {
+  fail(gpMainRel, 1, "LINT-GIT-1", "git-panel/main.js pill() inside v_virtual_list must not assign .id()");
+}
+const gpTreeRel = "overlay/mods/git-panel/tree.js";
+const gpTreeSrc = fs.readFileSync(path.join(REPO_ROOT, gpTreeRel), "utf8");
+if (!gpTreeSrc.includes("enumerable: false")) {
+  fail(gpTreeRel, 1, "LINT-GIT-1", "git-panel/tree.js lazy paths/stagePaths getters must be enumerable: false");
+}
+const gpStateRel = "overlay/mods/git-panel/git-state.js";
+const gpStateSrc = fs.readFileSync(path.join(REPO_ROOT, gpStateRel), "utf8");
+if (!gpStateSrc.includes("baseCommits") || !gpStateSrc.includes("heldBySpace")) {
+  fail(gpStateRel, 1, "LINT-GIT-1", "git-panel/git-state.js must preserve baseCommits in snap and heldBySpace in location resolution");
+}
+
 // LINT-RC2: Byte-identical duplicated helper files across mods
 for (const [file, groupMods] of [
   ["app-config.js", ["powertools-settings", "file-explorer", "project-search", "spaces-sidebar"]],
   ["link-router.js", ["docview", "editor-links", "file-editor", "git-panel"]],
+  ["models.js", ["git-panel", "scheduler"]],
   ["tab-tools.js", ["pane-names", "tabs-names"]],
 ]) {
   const base = fs.readFileSync(path.join(MODS_DIR, groupMods[0], file), "utf8");

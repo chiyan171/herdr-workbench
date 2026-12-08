@@ -31,6 +31,7 @@ import { layout as lanes, TOP, MID } from "./lanes.js";
 import { buildChangeTree, collectDirKeys, flattenChangeTree } from "./tree.js";
 import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndices } from "./refs-tree.js";
 import { detectSessionAgent, resolveDefaultWriter } from "./models.js";
+import { buildRemoteMenuPayload, hydrateRepoSnap, resolveWorkspaceLocation, serializeRepoSnap } from "./git-state.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 
@@ -107,19 +108,16 @@ const branchPill = (p) => p.kind === "head" || p.kind === "remote";
 // held (a reload of the mod empties `held`, and a tab can come back with its mod pane
 // focused) it is the tab's first terminal's, else the space's first terminal's. The space's
 // `folder` is the last resort: it is where the space was made, often another project.
-const held = new Map();
+const heldByTab = new Map();
+const heldBySpace = new Map();
 function location() {
-  const space = spaces().find((s) => s.active), f = focused();
-  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
-  if (pane?.mod && held.has(pane.tab)) return held.get(pane.tab);
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  const at = { cwd: pane?.cwd || f?.cwd || terminalFolder(space, pane?.tab ?? f?.tab) || space?.folder, on };
-  if (pane && !pane.mod) held.set(pane.tab, at);
-  return at;
-}
-function terminalFolder(space, tab) {
-  const all = panes().filter((p) => p.terminal && p.cwd), tabs = new Set((space?.tabs ?? []).map((t) => t.id));
-  return (all.find((p) => p.tab === tab) ?? all.find((p) => tabs.has(p.tab)))?.cwd ?? null;
+  return resolveWorkspaceLocation({
+    space: spaces().find((s) => s.active),
+    allPanes: panes(),
+    focused: focused(),
+    heldByTab,
+    heldBySpace,
+  });
 }
 
 // Whether a copy of this mod in the layout is on screen: no block around it hidden, and every
@@ -431,30 +429,14 @@ export default class GitPanel extends View {
 
   hydrateSnap(context) {
     const snap = repoSnapCache.get(context);
-    if (!snap) return false;
-    this.root = snap.root; this.on = snap.on; this.common = snap.common; this.state = snap.state; this.error = null;
-    this.status = snap.status; this.stats = snap.stats; this.remoteNames = snap.remoteNames;
-    this.heads = snap.heads; this.remotes = snap.remotes; this.tags = snap.tags;
-    this.stashes = snap.stashes; this.worktrees = snap.worktrees;
-    this.commits = snap.commits; this.rows = snap.rows; this.pills = snap.pills; this.index = snap.index;
-    this.width = snap.width; this.more = snap.more; this.paged = snap.paged;
-    this.stamp = snap.stamp; this.stashStamp = snap.stashStamp; this.wtStamp = snap.wtStamp;
-    this.refsRev++; this.refPlanCache = null; this.graphFilterCache = null;
+    if (!hydrateRepoSnap(this, snap)) return false;
     this.showDraft(JSON.stringify([snap.on ?? null, snap.root]));
     return true;
   }
 
   saveSnap(context) {
     if (!this.root) return;
-    lruSnapSet(context, {
-      root: this.root, on: this.on, common: this.common, state: this.state,
-      status: this.status, stats: this.stats, remoteNames: this.remoteNames,
-      heads: this.heads, remotes: this.remotes, tags: this.tags,
-      stashes: this.stashes, worktrees: this.worktrees,
-      commits: this.commits, rows: this.rows, pills: this.pills, index: this.index,
-      width: this.width, more: this.more, paged: this.paged,
-      stamp: this.stamp, stashStamp: this.stashStamp, wtStamp: this.wtStamp,
-    });
+    lruSnapSet(context, serializeRepoSnap(this));
   }
 
   refresh(cx) {
@@ -511,6 +493,7 @@ export default class GitPanel extends View {
       log = await ask(git.logArgs(limit, Boolean(st.oid)));
       if (this.key() !== context) return;
     }
+    const rootChanged = at.root !== this.root;
     this.root = at.root; this.on = on; this.common = at.common; this.state = at.state; this.error = null;
     this.showDraft(JSON.stringify([on ?? null, at.root]));
     this.status = st;
@@ -526,7 +509,7 @@ export default class GitPanel extends View {
       this.refsRev++;
       this.refPlanCache = null;
     }
-    if (wtStamp !== this.wtStamp || at.root !== this.root) {
+    if (wtStamp !== this.wtStamp || rootChanged) {
       this.worktrees = worktreesRes?.code === 0 ? git.parseWorktrees(worktreesRes.stdout, at.root) : [];
       this.wtStamp = wtStamp;
       this.refsRev++;
@@ -657,7 +640,7 @@ export default class GitPanel extends View {
     for (const h of this.heads) {
       const same = Boolean(h.upstream && remoteShaByName.get(h.upstream) === h.sha);
       if (same) synced.add(h.upstream);
-      add(h.sha, { kind: "head", name: h.name, current: h.name === this.status.branch, synced });
+      add(h.sha, { kind: "head", name: h.name, current: h.name === this.status.branch, synced: same });
     }
     for (const r of this.remotes) if (!synced.has(r.name)) add(r.sha, { kind: "remote", name: r.name });
     for (const t of this.tags) add(t.sha, { kind: "tag", name: t.name });
@@ -671,7 +654,8 @@ export default class GitPanel extends View {
     const hasWork = this.commits[0]?.sha === WORK;
     const wantWork = Boolean(dirty && head);
     if (hasWork === wantWork) return;
-    const next = this.baseCommits.slice();
+    const base = this.baseCommits.length ? this.baseCommits : this.commits.filter((c) => c.sha !== WORK);
+    const next = base.slice();
     if (wantWork) next.unshift({ sha: WORK, parents: [head], loose: true, subject: "Uncommitted changes", time: 0, author: "" });
     const placed = lanes(next);
     this.commits = next; this.rows = placed.rows; this.width = Math.max(1, Math.min(placed.width, LANES));
@@ -1295,7 +1279,7 @@ export default class GitPanel extends View {
   author(name, t) {
     const palette = [t.ansi4, t.ansi2, t.ansi5, t.ansi3, t.ansi6, t.ansi1, t.ansi12, t.ansi10, t.ansi13, t.ansi11, t.ansi14, t.ansi9];
     const color = palette[Math.abs(git.hash(name)) % palette.length];
-    return div().flex_none().w(AVATAR).h(AVATAR).rounded(AVATAR / 2).bg(color + "30").flex().items_center().justify_center()
+    return div().flex_none().w(AVATAR).h(AVATAR).rounded(AVATAR / 2).bg(tint(color, "30")).flex().items_center().justify_center()
       .text_size(8.5).font_semibold().text_color(color).child(git.initials(name));
   }
 
@@ -1340,7 +1324,7 @@ export default class GitPanel extends View {
     else if (p.current) el.bg(color).text_color(t.background).font_semibold();
     else if (p.kind === "head") el.border_1().border_color(color).text_color(t.foreground);
     else el.border_1().border_color(t.border).text_color(t.muted);
-    if (branchPill(p)) el.id(`git-graph-branch-${p.kind}-${p.name}`).tooltip(p.name);
+    if (branchPill(p)) el.tooltip(p.name);
     if (p.kind === "tag") el.child(svg(ICON("tag")).size(9).flex_none());
     el.child(div().min_w(0).truncate().child(p.name));
     if (p.synced) el.child(svg(ICON("remote")).size(9).flex_none().opacity(0.75));
@@ -1733,7 +1717,7 @@ export default class GitPanel extends View {
                 const row = rows.find((r) => r.key === key);
                 if (!row) return;
                 if (row.type === "head") this.menu({ kind: "branch", ...row.item, pr: this.pullOf(row.item) ?? null });
-                else if (row.type === "remote") this.menu({ kind: "remote", ...row.item, hasLocal: this.heads.some((h) => h.name === row.item.branch) });
+                else if (row.type === "remote") this.menu(buildRemoteMenuPayload(row.item, this.heads));
                 else if (row.type === "tag") this.menu({ kind: "tag", ...row.item });
                 else if (row.type === "stash") this.menu({ kind: "stash", ref: row.item.ref, sha: row.item.sha, subject: row.item.subject });
                 else if (row.type === "worktree") this.menu({ kind: "worktree", ...row.item });
@@ -1810,7 +1794,9 @@ export default class GitPanel extends View {
         const flat = flattenChangeTree(tree, this.treeFolded, `w-${group}:`);
         for (let i = 0; i < flat.length; i++) {
           const r = flat[i];
-          rows.push(r.type === "dir" ? { ...r, group } : { ...r, group, tree: true });
+          r.group = group;
+          if (r.type !== "dir") r.tree = true;
+          rows.push(r);
         }
       }
     };

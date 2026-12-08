@@ -551,25 +551,105 @@ const TEXT_EXTS = new Set(["md", "markdown", "txt", "json", "yaml", "yml", "xml"
 const MEDIA_EXTS = new Set(["mp4", "mov", "webm", "m4v", "mp3", "wav", "m4a", "ogg"]);
 const ARCHIVE_EXTS = new Set(["zip", "tar", "gz", "tgz", "7z", "rar"]);
 
+function extractAttrValue(tag, attrName) {
+  const low = tag.toLowerCase();
+  const needle = attrName.toLowerCase() + "=";
+  let pos = 0;
+  while (pos < low.length) {
+    const idx = low.indexOf(needle, pos);
+    if (idx < 0) return "";
+    if (idx > 0 && /[a-z0-9_-]/.test(low[idx - 1])) { pos = idx + needle.length; continue; }
+    let vStart = idx + needle.length;
+    while (vStart < tag.length && (tag[vStart] === " " || tag[vStart] === "\t")) vStart++;
+    const quote = tag[vStart];
+    if (quote === '"' || quote === "'") {
+      const vEnd = tag.indexOf(quote, vStart + 1);
+      return vEnd > vStart ? tag.slice(vStart + 1, vEnd) : "";
+    }
+    let vEnd = vStart;
+    while (vEnd < tag.length && !/[\s>]/.test(tag[vEnd])) vEnd++;
+    return tag.slice(vStart, vEnd);
+  }
+  return "";
+}
+
+function stripHtmlTagsLinear(input) {
+  const s = String(input ?? "");
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const lt = s.indexOf("<", i);
+    if (lt < 0) { out += s.slice(i); break; }
+    out += s.slice(i, lt);
+    const gt = s.indexOf(">", lt + 1);
+    if (gt < 0 || gt - lt > 512) { out += "<"; i = lt + 1; }
+    else i = gt + 1;
+  }
+  return out;
+}
+
+// Strict linear O(N) HTML-to-Markdown normalizer (zero dotall/backtracking regexes; monotonic close-tag cursors).
 export function normalizeForgeMarkdown(text) {
-  let s = String(text ?? "").replace(/\r\n?/g, "\n");
+  const s = String(text ?? "").replace(/\r\n?/g, "\n");
   if (!s.trim()) return "";
-  // Convert HTML <img> tags to Markdown image syntax
-  s = s.replace(/<img\b[^>]*>/gi, (tag) => {
-    const src = /\bsrc=["']([^"']+)["']/i.exec(tag)?.[1] ?? "";
-    const alt = /\balt=["']([^"']*)["']/i.exec(tag)?.[1] ?? "";
-    return src ? `![${alt || "image"}](${src})` : "";
-  });
-  // Convert <a href="...">label</a> to Markdown links
-  s = s.replace(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href, label) => {
-    const clean = String(label ?? "").replace(/<[^>]+>/g, "").trim() || href;
-    return `[${clean}](${href})`;
-  });
-  // Convert <br> and <details>/<summary> cleanly
-  s = s.replace(/<br\s*\/?>/gi, "\n");
-  s = s.replace(/<summary[^>]*>([\s\S]*?)<\/summary>/gi, (_m, inner) => `\n**${String(inner ?? "").replace(/<[^>]+>/g, "").trim()}**\n`);
-  s = s.replace(/<\/?details[^>]*>/gi, "\n");
-  return s.replace(/\n{3,}/g, "\n\n").trim();
+  const low = s.toLowerCase();
+  const n = s.length;
+  const parts = [];
+  let i = 0;
+  let nextCloseA = low.indexOf("</a>");
+  let nextCloseSum = low.indexOf("</summary>");
+  while (i < n) {
+    const lt = s.indexOf("<", i);
+    if (lt < 0) { parts.push(s.slice(i)); break; }
+    if (lt > i) parts.push(s.slice(i, lt));
+    const gt = s.indexOf(">", lt + 1);
+    if (gt < 0 || gt - lt > 1024) { parts.push("<"); i = lt + 1; continue; }
+    const tag = s.slice(lt, gt + 1);
+    const tagLow = low.slice(lt + 1, gt).trim();
+    if (tagLow.startsWith("img") && (tagLow.length === 3 || /\s|\//.test(tagLow[3]))) {
+      const src = extractAttrValue(tag, "src");
+      const alt = extractAttrValue(tag, "alt");
+      if (src) parts.push(`![${alt || "image"}](${src})`);
+      i = gt + 1;
+      continue;
+    }
+    if (tagLow.startsWith("a") && (tagLow.length === 1 || /\s/.test(tagLow[1]))) {
+      const href = extractAttrValue(tag, "href");
+      if (href && nextCloseA >= 0) {
+        if (nextCloseA < gt + 1) nextCloseA = low.indexOf("</a>", gt + 1);
+        if (nextCloseA >= 0 && nextCloseA - gt <= 1024) {
+          const inner = stripHtmlTagsLinear(s.slice(gt + 1, nextCloseA)).trim() || href;
+          parts.push(`[${inner}](${href})`);
+          i = nextCloseA + 4;
+          continue;
+        }
+      }
+    }
+    if (tagLow === "br" || tagLow === "br/" || tagLow === "br /") {
+      parts.push("\n");
+      i = gt + 1;
+      continue;
+    }
+    if (tagLow.startsWith("summary") && (tagLow.length === 7 || /\s/.test(tagLow[7]))) {
+      if (nextCloseSum >= 0) {
+        if (nextCloseSum < gt + 1) nextCloseSum = low.indexOf("</summary>", gt + 1);
+        if (nextCloseSum >= 0 && nextCloseSum - gt <= 1024) {
+          const inner = stripHtmlTagsLinear(s.slice(gt + 1, nextCloseSum)).trim();
+          parts.push(`\n**${inner}**\n`);
+          i = nextCloseSum + 10;
+          continue;
+        }
+      }
+    }
+    if (tagLow.startsWith("details") || tagLow === "/details") {
+      parts.push("\n");
+      i = gt + 1;
+      continue;
+    }
+    parts.push(tag);
+    i = gt + 1;
+  }
+  return parts.join("").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 function classifyAttachmentExt(ext, isImgSyntax, url) {
@@ -632,20 +712,79 @@ export function extractForgeAttachments(markdown, ctx = {}) {
       isImage: (kind || "") === "image",
     });
   };
-  // 1. Markdown images ![alt](url)
-  for (const m of s.matchAll(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g)) add(m[2], m[1], true);
-  // 2. HTML <img src="...">
-  for (const m of s.matchAll(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)) {
-    const alt = /\balt=["']([^"']*)["']/i.exec(m[0])?.[1] ?? "";
-    add(m[1], alt, true);
+  const n = s.length;
+  const low = s.toLowerCase();
+  // 1 & 3. Strict O(N) scan for Markdown ![alt](url) and [label](url) with monotonic close-bracket cursor
+  let i = 0;
+  let nextRb = s.indexOf("]");
+  while (i < n && nextRb >= 0) {
+    const lb = s.indexOf("[", i);
+    if (lb < 0) break;
+    if (nextRb <= lb) {
+      nextRb = s.indexOf("]", lb + 1);
+      if (nextRb < 0) break;
+    }
+    if (nextRb - lb > 512) { i = lb + 1; continue; }
+    const isImg = lb > 0 && s.charCodeAt(lb - 1) === 33; // '!'
+    if (nextRb + 1 < n && s.charCodeAt(nextRb + 1) === 40) { // '('
+      const closeP = s.indexOf(")", nextRb + 2);
+      if (closeP > nextRb + 2 && closeP - nextRb <= 1024) {
+        const innerUrl = s.slice(nextRb + 2, closeP).trim();
+        let urlEnd = 0;
+        while (urlEnd < innerUrl.length && !/\s/.test(innerUrl[urlEnd])) urlEnd++;
+        const rawUrl = innerUrl.slice(0, urlEnd);
+        const label = s.slice(lb + 1, nextRb);
+        if (rawUrl && (isImg || label.length > 0)) add(rawUrl, label, isImg);
+        i = closeP + 1;
+        continue;
+      }
+    }
+    i = lb + 1;
   }
-  // 3. Markdown links [label](url) (excluding images already matched)
-  for (const m of s.matchAll(/(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g)) add(m[2], m[1], false);
-  // 4. HTML <a href="...">label</a>
-  for (const m of s.matchAll(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
-    add(m[1], String(m[2] ?? "").replace(/<[^>]+>/g, "").trim(), false);
+  // 2 & 4. Strict O(N) scan for HTML <img src=...> and <a href=...>label</a>
+  i = 0;
+  let nextCloseA = low.indexOf("</a>");
+  while (i < n) {
+    const lt = s.indexOf("<", i);
+    if (lt < 0) break;
+    const gt = s.indexOf(">", lt + 1);
+    if (gt < 0 || gt - lt > 1024) { i = lt + 1; continue; }
+    const tag = s.slice(lt, gt + 1);
+    const tagLow = low.slice(lt + 1, gt).trim();
+    if (tagLow.startsWith("img") && (tagLow.length === 3 || /\s|\//.test(tagLow[3]))) {
+      const src = extractAttrValue(tag, "src");
+      const alt = extractAttrValue(tag, "alt");
+      if (src) add(src, alt, true);
+      i = gt + 1;
+      continue;
+    }
+    if (tagLow.startsWith("a") && (tagLow.length === 1 || /\s/.test(tagLow[1]))) {
+      const href = extractAttrValue(tag, "href");
+      if (href && nextCloseA >= 0) {
+        if (nextCloseA < gt + 1) nextCloseA = low.indexOf("</a>", gt + 1);
+        if (nextCloseA >= 0 && nextCloseA - gt <= 1024) {
+          add(href, stripHtmlTagsLinear(s.slice(gt + 1, nextCloseA)).trim(), false);
+          i = nextCloseA + 4;
+          continue;
+        }
+      }
+    }
+    i = gt + 1;
   }
-  // 5. Bare URLs with attachment extensions or forge upload paths
-  for (const m of s.matchAll(/(?<![("'=])(https?:\/\/[^\s<>)"']+)/gi)) add(m[1], "", false);
+  // 5. Linear scan for bare http:// / https:// URLs
+  i = 0;
+  while (i < n) {
+    const idx = low.indexOf("http", i);
+    if (idx < 0) break;
+    const isHttps = low.startsWith("https://", idx);
+    const isHttp = !isHttps && low.startsWith("http://", idx);
+    if (!isHttps && !isHttp) { i = idx + 4; continue; }
+    const prev = idx > 0 ? s[idx - 1] : "";
+    if (prev === "(" || prev === '"' || prev === "'" || prev === "=") { i = idx + 7; continue; }
+    let end = idx + (isHttps ? 8 : 7);
+    while (end < n && !/[\s<>)"']/.test(s[end])) end++;
+    if (end > idx + 8) add(s.slice(idx, end), "", false);
+    i = end;
+  }
   return found;
 }

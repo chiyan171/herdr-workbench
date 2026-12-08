@@ -15,6 +15,7 @@ import * as pins from "./pins.js";
 import * as alias from "./alias.js";
 
 const MOD = "mark-agents-unread";
+const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 // How long a marked agent must be missing, its machine's layout readable, before its mark goes.
 const GONE_MS = 10000;
 
@@ -362,7 +363,7 @@ export default class Agents extends View {
   // Every other state sits in a 14 px slot: a spinner, an idle ring, a done dot.
   status(t, a, compact = false) {
     if (a.status === "blocked") return h_flex().h(18).px(compact ? 4 : 6).flex_none().items_center().justify_center().rounded(5)
-      .bg(t.blocked + "26").text_color(t.blocked).text_size(10.5).font_semibold().child(compact ? "!" : "Needs you");
+      .bg(tint(t.blocked, "26")).text_color(t.blocked).text_size(10.5).font_semibold().child(compact ? "!" : "Needs you");
     const slot = h_flex().w(14).flex_none().items_center().justify_center();
     if (a.status === "working") return slot.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900));
     const dot = div().size(7).rounded_full();
@@ -555,7 +556,7 @@ export default class Agents extends View {
           .justify_center()
           .rounded(10)
           .cursor_pointer()
-          .hover((s) => s.bg(t.done + "40"))
+          .hover((s) => s.bg(tint(t.done, "40")))
           .tooltip(a.unread ? "Mark as read" : "Mark as unread")
           .on_click((_e, cx) => {
             cx.stop_propagation();

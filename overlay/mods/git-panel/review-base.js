@@ -5,6 +5,7 @@ import { props, closeOverlay, theme, nextCommand, keys } from "herdr";
 import { request } from "./ops.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
+const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 const ROW = 44;
 let bound;
 
@@ -24,7 +25,7 @@ export function missingUpstreamBadge(t, branch, { strong = false } = {}) {
     ? `远端分支 ${branch.upstream} 已删除，仅本地保留；右键可取消跟踪或删除本地分支`
     : "追踪的远端分支已删除，仅本地保留；右键可取消跟踪或删除本地分支";
   return div().flex_none().px(5).h(16).flex().items_center().rounded(4).text_size(9.5)
-    .when(strong, (e) => e.bg(t.blocked + "22").text_color(t.blocked))
+    .when(strong, (e) => e.bg(tint(t.blocked, "22")).text_color(t.blocked))
     .when(!strong, (e) => e.bg(t.raised).text_color(t.dim))
     .tooltip(tip)
     .child("远端已删");
