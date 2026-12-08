@@ -1,6 +1,8 @@
 // Pure, zero-dependency Session Park core (shared by QuickJS main.js, Node park.mjs, and property tests).
 
 export const SESSION_PARK_ENABLED_KEY = "session-park.enabled";
+export const SESSION_PARK_MODE_KEY = "session-park.mode";
+export const SESSION_PARK_MODES = new Set(["off", "park", "hibernate"]);
 
 export function isParkEnabled(sharedVal, fileVal) {
   if (typeof sharedVal === "boolean") return sharedVal;
@@ -8,10 +10,34 @@ export function isParkEnabled(sharedVal, fileVal) {
   return true;
 }
 
+export function resolveParkMode(sharedMode, sharedLegacyEnabled, fileSettings = null) {
+  if (SESSION_PARK_MODES.has(sharedMode)) return sharedMode;
+  if (SESSION_PARK_MODES.has(fileSettings?.mode)) return fileSettings.mode;
+  if (typeof sharedLegacyEnabled === "boolean") return sharedLegacyEnabled ? "park" : "off";
+  if (typeof fileSettings?.enabled === "boolean") return fileSettings.enabled ? "park" : "off";
+  return "park";
+}
+
+export function toggleParkMode(currentMode, targetMode) {
+  if (targetMode !== "park" && targetMode !== "hibernate") return "off";
+  return currentMode === targetMode ? "off" : targetMode;
+}
+
 export function decideQuitAction({ mode = "quit", enabled = true, skipClosePark = false } = {}) {
   if (mode === "quit-keep") return { park: false, quit: true };
   if (mode === "close") return { park: Boolean(enabled && !skipClosePark), quit: false };
   return { park: Boolean(enabled), quit: true };
+}
+
+export function decideExitPlan({ mode = "quit", parkMode, enabled = true, skipClosePark = false } = {}) {
+  const effective = SESSION_PARK_MODES.has(parkMode) ? parkMode : (enabled ? "park" : "off");
+  if (mode === "quit-keep") return { park: false, hibernate: false, action: "none", quit: true };
+  if (mode === "close") {
+    const active = Boolean(!skipClosePark && effective !== "off");
+    return { park: active, hibernate: active && effective === "hibernate", action: active ? effective : "none", quit: false };
+  }
+  const active = effective !== "off";
+  return { park: active, hibernate: active && effective === "hibernate", action: active ? effective : "none", quit: true };
 }
 
 export const SHELL_NAMES = new Set(["zsh", "bash", "fish", "sh", "nu", "tcsh", "dash", "ksh", "csh"]);
@@ -199,4 +225,86 @@ export function matchFromHopback(sessions, entry, usedKeys = null) {
   const argv = picked.resume_command.map(String);
   if (argv[0] === "codex" && !argv.includes("--no-daemon")) argv.splice(1, 0, "--no-daemon");
   return argv.map(shellQuote).join(" ");
+}
+
+// Tier 1 resume extraction directly from live foreground.argv before exiting the agent.
+export function parseResumeFromArgv(argv) {
+  if (!Array.isArray(argv) || argv.length < 2) return null;
+  const bin = String(argv[0] ?? "").split("/").pop().replace(/^-/, "").toLowerCase();
+  const rest = argv.slice(1).map((a) => String(a ?? ""));
+  const readFlagValue = (flags) => {
+    for (let i = 0; i < rest.length; i++) {
+      const tok = rest[i];
+      for (const fl of flags) {
+        if (tok === fl && i + 1 < rest.length && rest[i + 1]) return rest[i + 1];
+        if (tok.startsWith(`${fl}=`) && tok.length > fl.length + 1) return tok.slice(fl.length + 1);
+      }
+    }
+    return null;
+  };
+  if (bin === "agy" || bin === "antigravity") {
+    const id = readFlagValue(["--conversation", "--resume", "-r"]);
+    return id ? `agy --conversation ${shellQuote(id)}` : null;
+  }
+  if (bin === "claude") {
+    const id = readFlagValue(["--resume", "-r"]);
+    if (!id) return null;
+    const skip = rest.includes("--dangerously-skip-permissions") ? "--dangerously-skip-permissions " : "";
+    return `claude ${skip}--resume ${shellQuote(id)}`;
+  }
+  if (bin === "codex") {
+    const idx = rest.findIndex((t) => t === "resume");
+    if (idx >= 0 && rest[idx + 1] && !rest[idx + 1].startsWith("-")) {
+      return normalizeResumeCmd(`codex --no-daemon resume ${shellQuote(rest[idx + 1])}`);
+    }
+    return null;
+  }
+  if (bin === "opencode") {
+    const id = readFlagValue(["--session", "-s"]);
+    return id ? `opencode --session ${shellQuote(id)}` : null;
+  }
+  if (bin === "pi") {
+    const s = readFlagValue(["--session"]);
+    return s ? `pi --session ${shellQuote(s)}` : null;
+  }
+  if (bin === "gemini") {
+    const id = readFlagValue(["--resume", "-r"]);
+    return id ? `gemini --resume ${shellQuote(id)}` : null;
+  }
+  return null;
+}
+
+export function buildRestoreShellCommand(cwd, resumeCommand) {
+  const cmd = String(resumeCommand ?? "").trim();
+  if (!cmd) return "";
+  const dir = String(cwd ?? "").trim();
+  return dir ? `cd ${shellQuote(dir)} && ${cmd}` : cmd;
+}
+
+// Prioritize focused/active tab first (batch 0), then same activeSpace, then other spaces' active tabs,
+// then remaining tabs, chunked into staggered batches of `batchSize` to avoid CPU spikes.
+export function planRestoreBatches(entries, { activeSpace = null, activeTab = null, focusedPane = null, batchSize = 3 } = {}) {
+  const list = Array.isArray(entries) ? entries : [];
+  const seen = new Set();
+  const p0 = [], p1 = [], p2 = [], p3 = [];
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (!e || !e.resumeCommand) continue;
+    const key = e.address || e.pane || e.tab || `idx:${i}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const isFocused = (focusedPane && e.pane === focusedPane) || (activeTab && e.tab === activeTab);
+    if (isFocused) p0.push(e);
+    else if (activeSpace && e.space === activeSpace) p1.push(e);
+    else if (e.tabActive) p2.push(e);
+    else p3.push(e);
+  }
+  const size = Math.max(1, Number(batchSize) || 3);
+  const batches = [];
+  if (p0.length) batches.push(p0);
+  const rest = [...p1, ...p2, ...p3];
+  for (let i = 0; i < rest.length; i += size) {
+    batches.push(rest.slice(i, i + size));
+  }
+  return { batches, total: p0.length + rest.length };
 }

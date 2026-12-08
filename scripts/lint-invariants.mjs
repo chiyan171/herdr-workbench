@@ -189,6 +189,13 @@ for (const methodName of ["virtualFileRow", "graphRow", "refRow"]) {
     fail(gpMainRel, lineAt(gpMainSrc, start + bad.index), "LINT-GPUI-4", `${methodName}() is called inside v_virtual_list and must not attach ${bad[0]} (GPUI throws in layout pass -> blank list)`);
   }
 }
+
+// LINT-PARK-1: session-park/park.mjs must NEVER prepend EXTRA_PATH ahead of process.env.PATH (breaks test/user PATH isolation)
+const spParkRel = "overlay/mods/session-park/park.mjs";
+const spParkSrc = fs.readFileSync(path.join(REPO_ROOT, spParkRel), "utf8");
+if (spParkSrc.includes("[...EXTRA_PATH, process.env.PATH")) {
+  fail(spParkRel, 1, "LINT-PARK-1", "session-park/park.mjs must append EXTRA_PATH after process.env.PATH, never prepend");
+}
 const gpTreeRel = "overlay/mods/git-panel/tree.js";
 const gpTreeSrc = fs.readFileSync(path.join(REPO_ROOT, gpTreeRel), "utf8");
 if (!gpTreeSrc.includes("enumerable: false")) {

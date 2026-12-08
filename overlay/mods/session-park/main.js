@@ -13,15 +13,18 @@ import {
 } from "herdr";
 import * as fs from "fs/promises";
 import {
-  AGENT_NAMES, SESSION_PARK_ENABLED_KEY, cleanTitle, decideQuitAction,
-  isAgentPane, isAgentTerminal, isParkEnabled, isShellWrapped,
+  AGENT_NAMES, SESSION_PARK_ENABLED_KEY, SESSION_PARK_MODE_KEY, SESSION_PARK_MODES,
+  buildRestoreShellCommand, cleanTitle, decideExitPlan, isAgentPane, isAgentTerminal,
+  isBackAtShell, isShellWrapped, planRestoreBatches, resolveParkMode, toggleParkMode,
 } from "./core.js";
 
 const DATA_DIR = "data/session-park";
 const AUTO_FILE = `${DATA_DIR}/auto-names.json`;
 const SNAPSHOT_FILE = `${DATA_DIR}/snapshot.json`;
 const PARKED_FILE = `${DATA_DIR}/parked.json`;
+const HIBERNATE_FILE = `${DATA_DIR}/hibernate.json`;
 const SETTINGS_FILE = `${DATA_DIR}/settings.json`;
+const RESTORING_KEY = "session-park.restoring";
 const MOD_SCRIPT = "mods/session-park/park.mjs";
 const NODE_CANDIDATES = [
   "/opt/homebrew/bin/node",
@@ -35,12 +38,14 @@ export default class SessionPark extends View {
     this.lastSnapJson = "";
     this.lastAutoRaw = null;
     this.lastSnapRaw = null;
+    this.lastHibernateRaw = null;
     this.lastSettingsRaw = null;
-    this.parkEnabled = true;
+    this.parkMode = "park";
     this.skipClosePark = false;
     this.quitting = false;
     this.loaded = false;
     this.syncing = false;
+    this.restoring = false;
 
     if (checking()) return;
 
@@ -48,20 +53,22 @@ export default class SessionPark extends View {
       await Promise.all([this.loadAutoNames(), this.loadSettings()]);
       this.loaded = true;
       this.syncAll(cx);
+      await this.maybeRestoreHibernated(cx);
     });
 
     cx.timer.every(2000, (cx) => {
       if (!this.loaded || this.quitting) return;
-      this.syncEnabledFromShared(cx);
+      this.syncModeFromShared(cx);
       this.syncAll(cx);
     });
 
-    cx.spawn(async () => {
+    cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
         if (cmd === "quit") await this.handleQuit();
         else if (cmd === "quit-keep") this.handleQuitKeep();
         else if (cmd === "resume") await this.handleResume();
+        else if (cmd === "restore") await this.maybeRestoreHibernated(cx, { manual: true });
         else if (cmd === "toggle") await this.handleToggle();
         else if (cmd === "test-launch") await this.spawnDetachedPark("test", ["--wait-ms", "500", "--recheck-ms", "100"]);
       }
@@ -107,53 +114,74 @@ export default class SessionPark extends View {
   }
 
   async loadSettings() {
-    let fileVal;
+    let fileSettings = null;
     try {
       const raw = await readTextFile(this.dataPath(SETTINGS_FILE));
       if (raw !== null) {
         this.lastSettingsRaw = raw;
         const parsed = JSON.parse(raw);
-        if (typeof parsed?.enabled === "boolean") fileVal = parsed.enabled;
+        if (parsed && typeof parsed === "object") fileSettings = parsed;
       }
     } catch {}
-    if (fileVal === undefined) {
+    if (!fileSettings) {
       try {
-        const ls = localStorage.getItem(SESSION_PARK_ENABLED_KEY);
-        if (ls === "false" || ls === "0") fileVal = false;
-        else if (ls === "true" || ls === "1") fileVal = true;
+        const lsMode = localStorage.getItem(SESSION_PARK_MODE_KEY);
+        if (SESSION_PARK_MODES.has(lsMode)) fileSettings = { mode: lsMode };
+        else {
+          const ls = localStorage.getItem(SESSION_PARK_ENABLED_KEY);
+          if (ls === "false" || ls === "0") fileSettings = { mode: "off", enabled: false };
+          else if (ls === "true" || ls === "1") fileSettings = { mode: "park", enabled: true };
+        }
       } catch {}
     }
-    const sh = shared(SESSION_PARK_ENABLED_KEY);
-    this.parkEnabled = isParkEnabled(sh, fileVal);
-    if (typeof sh !== "boolean") setShared(SESSION_PARK_ENABLED_KEY, this.parkEnabled);
-  }
-
-  async persistEnabled(val) {
-    this.parkEnabled = Boolean(val);
-    setShared(SESSION_PARK_ENABLED_KEY, this.parkEnabled);
-    try { localStorage.setItem(SESSION_PARK_ENABLED_KEY, String(this.parkEnabled)); } catch {}
-    await this.writeJsonAtomic(SETTINGS_FILE, { enabled: this.parkEnabled }, "lastSettingsRaw").catch(() => {});
-  }
-
-  syncEnabledFromShared(cx) {
-    const sh = shared(SESSION_PARK_ENABLED_KEY);
-    if (typeof sh === "boolean" && sh !== this.parkEnabled) {
-      this.parkEnabled = sh;
-      try { localStorage.setItem(SESSION_PARK_ENABLED_KEY, String(sh)); } catch {}
-      cx.spawn(async () => { await this.writeJsonAtomic(SETTINGS_FILE, { enabled: sh }, "lastSettingsRaw").catch(() => {}); });
+    const shMode = shared(SESSION_PARK_MODE_KEY);
+    const shLegacy = shared(SESSION_PARK_ENABLED_KEY);
+    this.parkMode = resolveParkMode(shMode, shLegacy, fileSettings);
+    if (!SESSION_PARK_MODES.has(shMode)) setShared(SESSION_PARK_MODE_KEY, this.parkMode);
+    if (typeof shLegacy !== "boolean" || shLegacy !== (this.parkMode !== "off")) {
+      setShared(SESSION_PARK_ENABLED_KEY, this.parkMode !== "off");
     }
   }
 
-  currentEnabled() {
-    return isParkEnabled(shared(SESSION_PARK_ENABLED_KEY), this.parkEnabled);
+  async persistMode(mode) {
+    this.parkMode = SESSION_PARK_MODES.has(mode) ? mode : "off";
+    const enabled = this.parkMode !== "off";
+    setShared(SESSION_PARK_MODE_KEY, this.parkMode);
+    setShared(SESSION_PARK_ENABLED_KEY, enabled);
+    try {
+      localStorage.setItem(SESSION_PARK_MODE_KEY, this.parkMode);
+      localStorage.setItem(SESSION_PARK_ENABLED_KEY, String(enabled));
+    } catch {}
+    await this.writeJsonAtomic(SETTINGS_FILE, { mode: this.parkMode, enabled }, "lastSettingsRaw").catch(() => {});
+  }
+
+  syncModeFromShared(cx) {
+    const shMode = shared(SESSION_PARK_MODE_KEY);
+    const next = SESSION_PARK_MODES.has(shMode) ? shMode : null;
+    if (next && next !== this.parkMode) {
+      this.parkMode = next;
+      const enabled = next !== "off";
+      setShared(SESSION_PARK_ENABLED_KEY, enabled);
+      try {
+        localStorage.setItem(SESSION_PARK_MODE_KEY, next);
+        localStorage.setItem(SESSION_PARK_ENABLED_KEY, String(enabled));
+      } catch {}
+      cx.spawn(async () => {
+        await this.writeJsonAtomic(SETTINGS_FILE, { mode: next, enabled }, "lastSettingsRaw").catch(() => {});
+      });
+    }
+  }
+
+  currentMode() {
+    return resolveParkMode(shared(SESSION_PARK_MODE_KEY), shared(SESSION_PARK_ENABLED_KEY), { mode: this.parkMode });
   }
 
   async handleToggle() {
-    const next = !this.currentEnabled();
-    await this.persistEnabled(next);
+    const next = toggleParkMode(this.currentMode(), "park");
+    await this.persistMode(next);
     notify({
       title: "Session Park",
-      body: next ? "已开启：Cmd+Q 退出时将优雅停靠全部本地 Agent" : "已关闭：Cmd+Q 仅关闭窗口，保留后台 Agent 运行",
+      body: next === "park" ? "已开启：Cmd+Q 退出时将优雅停靠本地 Agent 到 zsh" : "已关闭：Cmd+Q 仅关闭窗口，保留后台 Agent 运行",
       level: "info",
       timeout: 3000,
     });
@@ -168,6 +196,9 @@ export default class SessionPark extends View {
 
   buildSnapshot() {
     const localSpaces = (spaces() ?? []).filter((s) => !s.machine);
+    const activeSp = localSpaces.find((s) => s.active) || null;
+    const activeTb = activeSp?.tabs?.find((tb) => tb.active) || null;
+    const f = focused();
     const tabToSpace = new Map();
     const tabById = new Map();
     for (const sp of localSpaces) {
@@ -191,17 +222,21 @@ export default class SessionPark extends View {
       if (!t || !isAgentTerminal(t, p) || !isShellWrapped(t)) continue;
       const tb = tabById.get(p.tab);
       const rawTitle = (p.title || t.title);
-      const title = cleanTitle(rawTitle, p.program?.name, (p.cwd || t.cwd)) || (tb?.name ?? "");
+      const cwd = (t.foreground?.cwd || p.cwd || t.cwd || sp.folder || "");
+      const title = cleanTitle(rawTitle, p.program?.name, cwd) || (tb?.name ?? "");
       entries.push({
         address: p.terminal,
         pane: p.pane,
         tab: p.tab,
         tabName: tb?.name ?? "",
+        tabActive: Boolean(tb?.active),
         space: sp.id,
         spaceName: sp.name,
-        cwd: (p.cwd || t.cwd || sp.folder || ""),
+        spaceFolder: sp.folder || "",
+        cwd,
         app: (p.app || t.status?.app || p.program?.key || t.foreground?.name || "agent"),
         fgName: (t.foreground?.name ?? ""),
+        fgArgv: Array.isArray(t.foreground?.argv) ? t.foreground.argv : [],
         title,
         parentPid: (t.pid ?? null),
         fgPid: (t.foreground?.pid ?? null),
@@ -209,7 +244,14 @@ export default class SessionPark extends View {
         seenAt: Date.now(),
       });
     }
-    return { updatedAt: Date.now(), home: appHome(), entries };
+    return {
+      updatedAt: Date.now(),
+      home: appHome(),
+      activeSpace: activeSp?.id ?? null,
+      activeTab: activeTb?.id ?? null,
+      focusedPane: f?.pane ?? null,
+      entries,
+    };
   }
 
   syncTitles() {
@@ -281,15 +323,17 @@ export default class SessionPark extends View {
     }
   }
 
-  async spawnDetachedPark(mode, extraArgs = []) {
+  async spawnDetachedPark(mode, extraArgs = [], action = "park") {
     const homeDir = appHome();
     const args = [
       `${homeDir}/${MOD_SCRIPT}`,
       "--detach",
       "--mode", mode,
+      "--action", action,
       "--home", homeDir,
       "--snapshot", `${homeDir}/${SNAPSHOT_FILE}`,
       "--parked", `${homeDir}/${PARKED_FILE}`,
+      "--hibernate", `${homeDir}/${HIBERNATE_FILE}`,
       "--log", `${homeDir}/${DATA_DIR}/park.log`,
       ...extraArgs,
     ];
@@ -306,8 +350,8 @@ export default class SessionPark extends View {
     if (this.quitting) return;
     this.quitting = true;
     this.skipClosePark = true;
-    const dec = decideQuitAction({ mode: "quit", enabled: this.currentEnabled() });
-    if (!dec.park) {
+    const plan = decideExitPlan({ mode: "quit", parkMode: this.currentMode() });
+    if (!plan.park) {
       run("app.quit");
       return;
     }
@@ -316,9 +360,185 @@ export default class SessionPark extends View {
       const snap = this.buildSnapshot();
       await this.writeJsonAtomic(AUTO_FILE, this.autoNamed, "lastAutoRaw").catch(() => {});
       await this.writeJsonAtomic(SNAPSHOT_FILE, snap, "lastSnapRaw").catch(() => {});
-      await this.spawnDetachedPark("quit").catch(() => {});
+      await this.spawnDetachedPark("quit", [], plan.action).catch(() => {});
     } finally {
       run("app.quit");
+    }
+  }
+
+  async maybeRestoreHibernated(cx, { manual = false } = {}) {
+    if (this.restoring || shared(RESTORING_KEY)) return;
+    let doc = null;
+    try {
+      const raw = await readTextFile(this.dataPath(HIBERNATE_FILE));
+      if (raw !== null) {
+        this.lastHibernateRaw = raw;
+        doc = JSON.parse(raw);
+      }
+    } catch {}
+    if (!doc || !Array.isArray(doc.entries) || doc.entries.length === 0 || (!doc.pending && !manual)) {
+      if (manual) notify({ title: "Session Park", body: "暂无待恢复的休眠 Agent 清单。", level: "info" });
+      return;
+    }
+
+    this.restoring = true;
+    setShared(RESTORING_KEY, true);
+    try {
+      // Wait for local machine layout & spaces to become ready after startup / hc restart.
+      for (let i = 0; i < 50; i++) {
+        if (this.quitting) return;
+        const ready = (machines() ?? []).some((m) => m.name === null && m.layout === "ready");
+        const hasSpaces = (spaces() ?? []).some((s) => !s.machine);
+        if (ready && hasSpaces) break;
+        await cx.sleep(300);
+      }
+      if (this.quitting) return;
+      // Let freshly respawned zsh prompts settle before sending resume commands.
+      await cx.sleep(900);
+      if (this.quitting) return;
+
+      const localSpaces = (spaces() ?? []).filter((s) => !s.machine);
+      const liveActiveSp = localSpaces.find((s) => s.active);
+      const liveActiveTb = liveActiveSp?.tabs?.find((tb) => tb.active);
+      const f = focused();
+
+      const { batches, total } = planRestoreBatches(doc.entries, {
+        activeSpace: liveActiveSp?.id || doc.activeSpace || null,
+        activeTab: liveActiveTb?.id || doc.activeTab || null,
+        focusedPane: f?.pane || doc.focusedPane || null,
+        batchSize: 3,
+      });
+      if (!total) {
+        await this.writeJsonAtomic(HIBERNATE_FILE, { ...doc, pending: false, restoredAt: Date.now(), entries: [] }, "lastHibernateRaw").catch(() => {});
+        return;
+      }
+
+      notify({
+        title: "Session Park",
+        body: `正在恢复 ${total} 个 Agent 会话（当前标签优先，其余分批拉起）…`,
+        level: "info",
+        timeout: 4000,
+      });
+
+      const entryKey = (e) => e.address || e.pane || e.tab || `${e.cwd}:${e.resumeCommand}`;
+      const remaining = new Map(doc.entries.map((e) => [entryKey(e), e]));
+      let restored = 0;
+      let alreadyLive = 0;
+      let failed = 0;
+
+      const resolveTerminalForEntry = async (entry) => {
+        const allTerms = terminals() ?? [];
+        const allPanes = panes() ?? [];
+        let term = entry.address ? allTerms.find((t) => t.address === entry.address) : null;
+        let pane = entry.pane ? allPanes.find((p) => p.pane === entry.pane) : null;
+        if (!pane && entry.tab) pane = allPanes.find((p) => p.tab === entry.tab && p.terminal && !p.mod);
+        if (!term && pane?.terminal) term = allTerms.find((t) => t.address === pane.terminal);
+        if (term) return { term, pane, tabId: pane?.tab || entry.tab || null };
+
+        // Fallback: terminal/tab was missing (e.g. terminals.json reset) -> recreate in matching space or new space.
+        const beforeTerms = new Set((terminals() ?? []).map((t) => t.address));
+        const spList = (spaces() ?? []).filter((s) => !s.machine);
+        const matchSp = spList.find((s) => s.id === entry.space) || (entry.spaceName ? spList.find((s) => s.name === entry.spaceName) : null);
+        if (matchSp) {
+          run("tab.new", {
+            space: matchSp.id,
+            name: entry.tabName || entry.title || undefined,
+            folder: entry.cwd || matchSp.folder || undefined,
+            focus: false,
+          });
+        } else {
+          run("space.new", {
+            name: entry.spaceName || undefined,
+            folder: entry.cwd || entry.spaceFolder || undefined,
+            tab: entry.tabName || entry.title || undefined,
+            focus: false,
+          });
+        }
+        for (let k = 0; k < 10; k++) {
+          await cx.sleep(200);
+          const created = (terminals() ?? []).find((t) => !beforeTerms.has(t.address) && !String(t.address).includes("/"));
+          if (created) {
+            const pNew = (panes() ?? []).find((p) => p.terminal === created.address);
+            return { term: created, pane: pNew || null, tabId: pNew?.tab || null };
+          }
+        }
+        return { term: null, pane: null, tabId: null };
+      };
+
+      for (let b = 0; b < batches.length; b++) {
+        if (this.quitting) return;
+        if (b > 0) await cx.sleep(1200);
+        if (this.quitting) return;
+
+        await Promise.all(batches[b].map(async (entry) => {
+          const key = entryKey(entry);
+          try {
+            const { term, pane, tabId } = await resolveTerminalForEntry(entry);
+            if (!term) { failed++; return; }
+            if (isAgentTerminal(term, pane)) {
+              alreadyLive++;
+              remaining.delete(key);
+              return;
+            }
+            // Wait briefly if terminal is still initializing before shell ready
+            let cur = term;
+            for (let w = 0; w < 6 && cur && !isBackAtShell(cur); w++) {
+              await cx.sleep(300);
+              cur = (terminals() ?? []).find((t) => t.address === term.address) || cur;
+            }
+            if (cur && isAgentTerminal(cur, pane)) {
+              alreadyLive++;
+              remaining.delete(key);
+              return;
+            }
+            const cmd = buildRestoreShellCommand(entry.cwd, entry.resumeCommand);
+            const r = await hc(["send", term.address, cmd]).catch((e) => ({ code: 1, stderr: String(e) }));
+            if (r.code === 0) {
+              restored++;
+              remaining.delete(key);
+              if (tabId && entry.tabName) {
+                const liveTab = (spaces() ?? []).flatMap((s) => s.tabs ?? []).find((tb) => tb.id === tabId);
+                if (liveTab && !liveTab.named && liveTab.name !== entry.tabName) {
+                  run("tab.rename", { id: tabId, name: entry.tabName });
+                }
+              }
+            } else {
+              failed++;
+            }
+          } catch {
+            failed++;
+          }
+        }));
+
+        const left = [...remaining.values()];
+        await this.writeJsonAtomic(HIBERNATE_FILE, {
+          ...doc,
+          pending: left.length > 0 && b < batches.length - 1,
+          entries: left,
+        }, "lastHibernateRaw").catch(() => {});
+      }
+
+      const left = [...remaining.values()];
+      await this.writeJsonAtomic(HIBERNATE_FILE, {
+        ...doc,
+        pending: false,
+        restoredAt: Date.now(),
+        entries: [],
+        failedEntries: left.length ? left : undefined,
+      }, "lastHibernateRaw").catch(() => {});
+
+      const okTotal = restored + alreadyLive;
+      notify({
+        title: "Session Park",
+        body: failed > 0
+          ? `已恢复 ${okTotal}/${total} 个 Agent 会话，${failed} 个未能自动拉起（可在标签内按 Ctrl+Cmd+R 手动恢复）`
+          : `已全部恢复 ${okTotal} 个 Agent 会话`,
+        level: failed > 0 ? "warning" : "success",
+        timeout: 4500,
+      });
+    } finally {
+      this.restoring = false;
+      setShared(RESTORING_KEY, false);
     }
   }
 
@@ -368,9 +588,9 @@ export default class SessionPark extends View {
 
   async close(_cx) {
     if (checking()) return;
-    const dec = decideQuitAction({ mode: "close", enabled: this.currentEnabled(), skipClosePark: this.skipClosePark });
-    if (!dec.park) return;
-    await this.spawnDetachedPark("close").catch(() => {});
+    const plan = decideExitPlan({ mode: "close", parkMode: this.currentMode(), skipClosePark: this.skipClosePark });
+    if (!plan.park) return;
+    await this.spawnDetachedPark("close", [], plan.action).catch(() => {});
   }
 
   render() {

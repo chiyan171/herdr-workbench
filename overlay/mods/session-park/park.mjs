@@ -10,7 +10,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import {
-  isBackAtShell, isSafeAgentTarget, matchFromHopback, parseArgs, parseResumeFromScreen,
+  isBackAtShell, isSafeAgentTarget, matchFromHopback, parseArgs, parseResumeFromArgv, parseResumeFromScreen,
 } from "./core.js";
 
 const execFileAsync = promisify(execFile);
@@ -23,15 +23,26 @@ const EXTRA_PATH = [
 ].filter(Boolean);
 const ENV = {
   ...process.env,
-  PATH: [...EXTRA_PATH, process.env.PATH || ""].filter(Boolean).join(":"),
+  // Append fallback dirs AFTER process.env.PATH so caller/test overrides ALWAYS take precedence.
+  PATH: [process.env.PATH || "", ...EXTRA_PATH].filter(Boolean).join(":"),
 };
 delete ENV.HC_SCOPE;
+
+const MOCK_BIN_DIR = process.env.HERDR_PARK_MOCK_BIN_DIR || "";
+function resolveBin(bin) {
+  if (!MOCK_BIN_DIR) return bin;
+  const candidate = path.join(MOCK_BIN_DIR, bin);
+  if (!fs.existsSync(candidate)) {
+    throw new Error(`HERDR_PARK_MOCK_BIN_DIR isolation refused unmocked binary: ${bin}`);
+  }
+  return candidate;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
 
 function runCmd(bin, args, timeout = 8000, env = ENV) {
-  const r = spawnSync(bin, args, { encoding: "utf8", timeout, env });
+  const r = spawnSync(resolveBin(bin), args, { encoding: "utf8", timeout, env });
   return {
     code: r.status ?? (r.error ? 127 : 1),
     stdout: r.stdout || "",
@@ -41,7 +52,7 @@ function runCmd(bin, args, timeout = 8000, env = ENV) {
 
 async function runCmdAsync(bin, args, timeout = 8000, env = ENV) {
   try {
-    const { stdout, stderr } = await execFileAsync(bin, args, { encoding: "utf8", timeout, env, maxBuffer: 8 * 1024 * 1024 });
+    const { stdout, stderr } = await execFileAsync(resolveBin(bin), args, { encoding: "utf8", timeout, env, maxBuffer: 8 * 1024 * 1024 });
     return { code: 0, stdout: stdout || "", stderr: stderr || "" };
   } catch (e) {
     return {
@@ -111,7 +122,7 @@ async function hcRead(address, lines = 25) {
 }
 
 function loadHopbackSessions() {
-  const r = runCmd("hb", ["--json", "--limit", "80"], 10000);
+  const r = runCmd("hb", ["--json", "--limit", "200"], 10000);
   if (r.code !== 0) return [];
   try { return JSON.parse(r.stdout).sessions || []; }
   catch { return []; }
@@ -169,33 +180,47 @@ async function exitAgentGracefully(address) {
   return { exited: isBackAtShell(info), method: fgName || "timeout" };
 }
 
-async function discoverLiveLocalAgents() {
+async function discoverLiveLocalTerminals() {
   const r = await runCmdAsync("hc", ["ls", "--json"], 5000);
-  if (r.code !== 0) return [];
+  if (r.code !== 0) return { agents: [], allLocalHerdr: [] };
   let list = [];
   try {
     const d = JSON.parse(r.stdout);
     list = Array.isArray(d) ? d : (d.terminals || []);
-  } catch { return []; }
+  } catch { return { agents: [], allLocalHerdr: [] }; }
 
   const addrs = list.map((item) => item?.address).filter((a) => a && !String(a).includes("/"));
   const details = await Promise.all(addrs.map(async (addr) => ({ addr, g: await hcGet(addr) })));
-  const out = [];
+  const agents = [];
+  const allLocalHerdr = [];
   for (const { addr, g } of details) {
     if (!g || !g.labels?.["herdr.space"]) continue;
+    allLocalHerdr.push({ address: addr, keep: Boolean(g.keep), state: g.state });
     if (!isSafeAgentTarget(g)) continue;
-    out.push({
+    agents.push({
       address: addr,
       pane: null,
       tab: g.labels?.["herdr.tab"] || null,
       space: g.labels?.["herdr.space"] || null,
       cwd: g.foreground?.cwd || g.cwd || "",
+      fgArgv: Array.isArray(g.foreground?.argv) ? g.foreground.argv : [],
       app: g.status?.app || g.foreground?.name || "agent",
       fgName: g.foreground?.name || "",
       title: g.title || "",
     });
   }
-  return out;
+  return { agents, allLocalHerdr };
+}
+
+async function stopLocalHcServer() {
+  const r = await runCmdAsync("hc", ["server", "stop"], 10000);
+  log(`hc server stop: code=${r.code} ${r.stderr.trim() || r.stdout.trim()}`);
+  for (let i = 0; i < 16; i++) {
+    const st = await runCmdAsync("hc", ["server", "status"], 2000);
+    if (st.code !== 0) return true;
+    await sleep(250);
+  }
+  return false;
 }
 
 function readJson(file, fallback) {
@@ -230,8 +255,10 @@ async function main() {
   }
 
   const mode = args.mode || "close";
+  const action = args.action === "hibernate" ? "hibernate" : "park";
   const snapshotFile = args.snapshot || `${appHome}/data/session-park/snapshot.json`;
   const parkedFile = args.parked || `${appHome}/data/session-park/parked.json`;
+  const hibernateFile = args.hibernate || `${appHome}/data/session-park/hibernate.json`;
   const waitMs = Math.max(250, Number(args["wait-ms"] || 8000));
   const recheckMs = Math.max(50, Number(args["recheck-ms"] || 1800));
   const lockDir = `${appHome}/data/session-park/.park.lock`;
@@ -277,70 +304,110 @@ async function main() {
       return;
     }
 
-    log("Confirmed Herdr GUI exited. Collecting local agent terminals...");
+    log(`Confirmed Herdr GUI exited (action=${action}). Collecting local agent terminals...`);
     const snap = readJson(snapshotFile, { entries: [] });
     const byAddr = new Map();
     for (const e of snap.entries || []) {
       if (e?.address) byAddr.set(e.address, e);
     }
-    for (const live of await discoverLiveLocalAgents()) {
+    const { agents: liveAgents, allLocalHerdr } = await discoverLiveLocalTerminals();
+    for (const live of liveAgents) {
       const prev = byAddr.get(live.address);
-      byAddr.set(live.address, { ...(prev || {}), ...live, pane: prev?.pane || null });
+      byAddr.set(live.address, {
+        ...(prev || {}),
+        ...live,
+        pane: prev?.pane || null,
+        tabName: prev?.tabName || "",
+        spaceName: prev?.spaceName || "",
+        spaceFolder: prev?.spaceFolder || "",
+        tabActive: Boolean(prev?.tabActive),
+        fgArgv: (live.fgArgv && live.fgArgv.length) ? live.fgArgv : (prev?.fgArgv || []),
+      });
+    }
+
+    if (action === "hibernate") {
+      const needKeep = allLocalHerdr.filter((t) => t.state === "live" && !t.keep);
+      if (needKeep.length) {
+        await Promise.all(needKeep.map((t) => runCmdAsync("hc", ["keep", t.address], 3000)));
+        log(`marked keep=true on ${needKeep.length} local terminal(s) before hc server stop`);
+      }
     }
 
     const targets = [...byAddr.values()];
-    if (!targets.length) {
-      log("No live local agent terminals to park.");
-      return;
-    }
+    const hibernateEntries = [];
+    if (targets.length) {
+      const parked = readJson(parkedFile, { byPane: {}, byTerminal: {}, byTab: {} });
+      parked.byPane ??= {};
+      parked.byTerminal ??= {};
+      parked.byTab ??= {};
 
-    const parked = readJson(parkedFile, { byPane: {}, byTerminal: {}, byTab: {} });
-    parked.byPane ??= {};
-    parked.byTerminal ??= {};
-    parked.byTab ??= {};
+      // Tier 1: capture explicit resume commands from foreground.argv BEFORE exiting agents.
+      const preCaptured = targets.map((entry) => parseResumeFromArgv(entry.fgArgv));
 
-    const results = await Promise.all(targets.map(async (entry) => {
-      const res = await exitAgentGracefully(entry.address);
-      log(`terminal ${entry.address} (${entry.app}): ${JSON.stringify(res)}`);
-      return { entry, res };
-    }));
+      const results = await Promise.all(targets.map(async (entry) => {
+        const res = await exitAgentGracefully(entry.address);
+        log(`terminal ${entry.address} (${entry.app}): ${JSON.stringify(res)}`);
+        return { entry, res };
+      }));
 
-    await sleep(600);
-    const screens = await Promise.all(results.map(async ({ entry, res }) => (
-      res.skipped && !res.exited ? "" : await hcRead(entry.address, 25)
-    )));
-    let hbSessions = null;
-    const usedHopback = new Set();
+      await sleep(600);
+      const screens = await Promise.all(results.map(async ({ entry, res }, idx) => (
+        preCaptured[idx] || (res.skipped && !res.exited) ? "" : await hcRead(entry.address, 40)
+      )));
+      let hbSessions = null;
+      const usedHopback = new Set();
 
-    for (let i = 0; i < results.length; i++) {
-      const { entry, res } = results[i];
-      if (res.skipped && !res.exited) continue;
-      let resumeCommand = parseResumeFromScreen(screens[i]);
-      if (!resumeCommand) {
-        if (hbSessions === null) hbSessions = loadHopbackSessions();
-        resumeCommand = matchFromHopback(hbSessions, entry, usedHopback);
+      for (let i = 0; i < results.length; i++) {
+        const { entry, res } = results[i];
+        if (res.skipped && !res.exited && !preCaptured[i]) continue;
+        let resumeCommand = preCaptured[i] || parseResumeFromScreen(screens[i]);
+        if (!resumeCommand) {
+          if (hbSessions === null) hbSessions = loadHopbackSessions();
+          resumeCommand = matchFromHopback(hbSessions, entry, usedHopback);
+        }
+        if (!resumeCommand) continue;
+
+        const record = {
+          address: entry.address,
+          pane: entry.pane || null,
+          tab: entry.tab || null,
+          tabName: entry.tabName || "",
+          tabActive: Boolean(entry.tabActive),
+          space: entry.space || null,
+          spaceName: entry.spaceName || "",
+          spaceFolder: entry.spaceFolder || "",
+          cwd: entry.cwd || "",
+          app: entry.app || "",
+          title: entry.title || "",
+          resumeCommand,
+          parkedAt: Date.now(),
+        };
+        parked.byTerminal[entry.address] = record;
+        if (entry.pane) parked.byPane[entry.pane] = record;
+        if (entry.tab) parked.byTab[entry.tab] = record;
+        hibernateEntries.push(record);
+        log(`saved resume for ${entry.address}: ${resumeCommand}`);
       }
-      if (!resumeCommand) continue;
 
-      const record = {
-        address: entry.address,
-        pane: entry.pane || null,
-        tab: entry.tab || null,
-        space: entry.space || null,
-        cwd: entry.cwd || "",
-        app: entry.app || "",
-        title: entry.title || "",
-        resumeCommand,
-        parkedAt: Date.now(),
-      };
-      parked.byTerminal[entry.address] = record;
-      if (entry.pane) parked.byPane[entry.pane] = record;
-      if (entry.tab) parked.byTab[entry.tab] = record;
-      log(`saved resume for ${entry.address}: ${resumeCommand}`);
+      writeJsonAtomic(parkedFile, parked);
+      log(`done. parked=${targets.length} saved=${hibernateEntries.length}`);
+    } else {
+      log("No live local agent terminals to park.");
     }
 
-    writeJsonAtomic(parkedFile, parked);
-    log(`done. parked=${targets.length}`);
+    if (action === "hibernate") {
+      writeJsonAtomic(hibernateFile, {
+        version: 1,
+        pending: hibernateEntries.length > 0,
+        createdAt: Date.now(),
+        activeSpace: snap.activeSpace || null,
+        activeTab: snap.activeTab || null,
+        focusedPane: snap.focusedPane || null,
+        entries: hibernateEntries,
+      });
+      const stopped = await stopLocalHcServer();
+      log(`hibernate complete: saved=${hibernateEntries.length} hcStopped=${stopped}`);
+    }
   } finally {
     releaseLock(lockDir);
   }
