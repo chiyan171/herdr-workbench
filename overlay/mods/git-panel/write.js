@@ -6,22 +6,66 @@
 // folder, answers once and keeps no session. What it is sent is the diff of what is about to
 // be committed, so whatever is in that diff goes to the program's provider.
 
+import { readFile } from "fs/promises";
 import { exec, home } from "herdr";
 import { READ } from "./git.js";
+import {
+  buildModelCatalog, buildWriterArgv, extractCodexCatalogPath,
+} from "./models.js";
 
-// Who can write, and with which model. The first is the default. A model's name is the
-// program's own: `claude --model`, `codex exec --model` (see `codex`'s list of models). Small,
-// quick models are enough for this, and the answer comes in seconds. The write button shows
-// the tool's glyph (`claude.svg`, `codex.svg` in this folder), so a new tool needs one too.
 export const WRITERS = [
   { id: "claude:haiku", tool: "claude", model: "haiku", label: "Claude · Haiku" },
   { id: "claude:sonnet", tool: "claude", model: "sonnet", label: "Claude · Sonnet" },
   { id: "codex:gpt-5.4-mini", tool: "codex", model: "gpt-5.4-mini", label: "Codex · GPT-5.4 Mini" },
   { id: "codex:gpt-5.4", tool: "codex", model: "gpt-5.4", label: "Codex · GPT-5.4" },
-  { id: "antigravity:default", tool: "agy", model: "", label: "Antigravity · CLI" },
-  { id: "opencode:default", tool: "opencode", model: "", label: "OpenCode · CLI" },
+  { id: "agy:default", tool: "agy", model: "", label: "Antigravity · Default" },
+  { id: "opencode:default", tool: "opencode", model: "", label: "OpenCode · Default" },
 ];
-export const writer = (id) => WRITERS.find((w) => w.id === id) ?? WRITERS[0];
+export const writer = (id, list = WRITERS) => (Array.isArray(list) ? list : WRITERS).find((w) => w.id === id) ?? (list?.[0] ?? WRITERS[0]);
+
+const CATALOG_TTL_MS = 60000;
+let cachedEnv = { at: 0, installedTools: null, configs: null };
+
+async function readTextSafe(p) {
+  if (!p) return null;
+  try { return await readFile(p, "utf8"); } catch { return null; }
+}
+async function readJsonSafe(p) {
+  const txt = await readTextSafe(p);
+  if (!txt) return null;
+  try { return JSON.parse(txt); } catch { return null; }
+}
+
+async function probeLocalEnvironment(homeDir) {
+  const now = Date.now();
+  if (cachedEnv.installedTools && now - cachedEnv.at < CATALOG_TTL_MS) return cachedEnv;
+  const probeCmd = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; for c in claude codex agy pi opencode gemini; do command -v "$c" >/dev/null 2>&1 && echo "$c"; done';
+  const [whichRes, claudeSettings, codexToml, agySettings, piSettings, piModels, opencodeConfig, opencodeRecent, geminiSettings] = await Promise.all([
+    exec("sh", ["-c", probeCmd], { cwd: homeDir, timeout: 3000 }).catch(() => ({ code: 1, stdout: "" })),
+    readJsonSafe(`${homeDir}/.claude/settings.json`),
+    readTextSafe(`${homeDir}/.codex/config.toml`),
+    readJsonSafe(`${homeDir}/.gemini/antigravity-cli/settings.json`),
+    readJsonSafe(`${homeDir}/.pi/agent/settings.json`),
+    readJsonSafe(`${homeDir}/.pi/agent/models.json`),
+    readJsonSafe(`${homeDir}/.config/opencode/opencode.json`),
+    readJsonSafe(`${homeDir}/.local/share/opencode/model.json`),
+    readJsonSafe(`${homeDir}/.gemini/settings.json`),
+  ]);
+  const codexCatPath = extractCodexCatalogPath(codexToml);
+  const codexCatalog = codexCatPath ? await readJsonSafe(codexCatPath) : null;
+  const installedTools = String(whichRes?.stdout ?? "").split(/\s+/).map((s) => s.trim()).filter(Boolean);
+  cachedEnv = {
+    at: now,
+    installedTools: installedTools.length ? installedTools : ["claude", "codex"],
+    configs: { claudeSettings, codexToml, codexCatalog, agySettings, piSettings, piModels, opencodeConfig, opencodeRecent, geminiSettings },
+  };
+  return cachedEnv;
+}
+
+export async function discoverWriters({ sessionAgent = null, homeDir = home() } = {}) {
+  const env = await probeLocalEnvironment(homeDir);
+  return buildModelCatalog({ installedTools: env.installedTools, sessionAgent, configs: env.configs });
+}
 
 // How much of a diff is sent (characters), of one new file, and of new files in all. The
 // whole prompt is one argument of the program, which the system limits.
@@ -125,18 +169,9 @@ export function clean(text) {
 
 // Runs the program. Resolves with { message } or { error }.
 export async function write(who, text) {
-  let args;
-  if (who.tool === "codex") {
-    args = ["exec", ...(who.model ? ["--model", who.model] : []), "-c", 'model_reasoning_effort="low"', "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", text];
-  } else if (who.tool === "agy") {
-    args = ["-p", text, "--output-format", "text"];
-  } else if (who.tool === "opencode") {
-    args = ["run", "--archived", text];
-  } else {
-    args = ["-p", text, ...(who.model ? ["--model", who.model] : []), "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--output-format", "text"];
-  }
+  const [bin, args] = buildWriterArgv(who, text);
   try {
-    const r = await exec(who.tool, args, { cwd: home(), timeout: TIMEOUT });
+    const r = await exec(bin, args, { cwd: home(), timeout: TIMEOUT });
     const message = clean(r.stdout);
     if (r.code !== 0 || !message) {
       const said = r.stderr.split("\n").map((l) => l.trim()).filter(Boolean).pop();
@@ -145,6 +180,6 @@ export async function write(who, text) {
     return { message };
   } catch (e) {
     const said = String(e?.message ?? e);
-    return { error: /not found|cannot start/i.test(said) ? `The program “${who.tool}” was not found` : said };
+    return { error: /not found|cannot start/i.test(said) ? `The program “${bin}” was not found` : said };
   }
 }

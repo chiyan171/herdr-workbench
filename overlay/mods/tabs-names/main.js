@@ -58,7 +58,7 @@ function savedPanels() {
 
 // names: each toolbar button's width with its label (its padding, icon, gap and text at 12.5 px),
 // and with only its icon, so the squeeze makes room for Power Tools' extra buttons.
-const TOOL_WIDTH = { browser: 122, annotate: 82, editor: 71, files: 64, search: 78, sessions: 68, scheduler: 68, git: 54, changes: 86 };
+const TOOL_WIDTH = { browser: 122, annotate: 82, editor: 71, files: 64, sessions: 68, scheduler: 68, git: 54, changes: 86 };
 const TOOL_ICON_WIDTH = 32;
 const EDITOR_GAP = 4;
 // names: how far (px at zoom 1) the pointer moves with a tab held before it is a drag, so a plain
@@ -213,7 +213,8 @@ export default class Tabs extends View {
       id = "changes";
     }
     const space = spaces().find(p => p.active);
-    if (shownPanel(panel, body) === id) this.choosePanel(space, null, cx);
+    const activePanel = shownPanel(panel, body);
+    if (activePanel === id || (id === "files" && activePanel === "search")) this.choosePanel(space, null, cx);
     else if (id === "search") run("project-search.open");
     else this.choosePanel(space, id, cx);
   }
@@ -451,7 +452,6 @@ export default class Tabs extends View {
       activeHtml && "browser",
       isWeb && "annotate",
       enabled.includes("files") && "files",
-      search && "search",
       hasSessions && "sessions",
       hasScheduler && "scheduler",
       enabled.includes("changes") && (git ? "git" : "changes"),
@@ -548,7 +548,7 @@ export default class Tabs extends View {
       .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
       .on_click(click).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
     const panelButton = (id, label, icon) => {
-      const on = panel && !panel.hidden && body?.active === id;
+      const on = panel && !panel.hidden && (body?.active === id || (id === "files" && body?.active === "search"));
       return toolButton(`panel-${id}`, label, icon, on, (_e, cx) => this.togglePanel(id, cx));
     };
     const windowIcon = name => svg(`mods/tabs-names/win-${name}.svg`).size(windows && !compact ? 16 : 14);
@@ -607,9 +607,8 @@ export default class Tabs extends View {
             (_e, cx) => this.toggleWebAnnotator(selected, activeHtml, cx),
             annOn ? "关闭当前页标注浮层" : "打开当前页元素与截图标注").mr(EDITOR_GAP));
         })
-        // names: Git opens as a standalone tab; Files and Search toggle the side panel.
+        // names: Git opens as a standalone tab; Files (Files|Docs|Search) toggles the side panel.
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
-        .when(panelIcons && search, el => el.child(panelButton("search", "Search", "mods/workspace-chrome/search.svg")))
         .when(panelIcons && hasSessions, el => el.child(panelButton("sessions", "会话", "mods/session-manager/sessions.svg")))
         .when(panelIcons && hasScheduler, el => el.child(panelButton("scheduler", "定时", "mods/scheduler/scheduler.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(git

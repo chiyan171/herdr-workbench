@@ -14,6 +14,18 @@ import {
   normalizeGitlabMr,
   parseRemoteUrl,
 } from "../overlay/mods/git-panel/forge-core.js";
+import {
+  buildModelCatalog,
+  buildWriterArgv,
+  detectSessionAgent,
+  parseAgyModels,
+  parseClaudeModels,
+  parseCodexModels,
+  parseOpenCodeModels,
+  parsePiModels,
+  resolveDefaultWriter,
+} from "../overlay/mods/git-panel/models.js";
+import { computeGitLayout } from "../overlay/mods/git-panel/refs-tree.js";
 
 test("GF1: parseRemoteUrl & detectRemotes parse GitHub, GHE, GitLab.com, and nested subgroup self-hosted GitLab", () => {
   const ghSsh = parseRemoteUrl("git@github.com:org/repo.git");
@@ -109,10 +121,11 @@ test("GF4: git-panel preserves AI commit message generation (write.js 6 models +
   const writeJs = fs.readFileSync(path.join(gpDir, "write.js"), "utf8");
   const prViewJs = fs.readFileSync(path.join(gpDir, "pr-view.js"), "utf8");
   assert.match(writeJs, /export\s+(?:function|const)\s+writer\b/, "write.js must export writer()");
-  assert.ok(writeJs.includes("antigravity:default") && writeJs.includes("opencode:default"), "write.js must support Claude/Codex/AGY/OpenCode");
+  assert.ok(writeJs.includes("agy:default") && writeJs.includes("opencode:default") && writeJs.includes("discoverWriters"), "write.js must support dynamic discovery across Claude/Codex/AGY/OpenCode");
   assert.ok(mainJs.includes('import * as write from "./write.js"'), "main.js must import write.js");
   assert.ok(mainJs.includes("git-write") && mainJs.includes("git-choose-writer") && mainJs.includes("git-open-commit"), "AI commit writer & Commit switch must stay intact");
   assert.ok(mainJs.includes("this.generate(") && mainJs.includes("this.useGenerated("), "AI commit generation handlers must stay intact");
+  assert.ok(mainJs.includes("this.forgeRemotes") && !mainJs.includes("this.remotes = rem"), "Forge remotes must never overwrite git remote branches array");
   assert.ok(prViewJs.includes("⚙ 配置") && prViewJs.includes("测试连接"), "pr-view must include Forge config & connection test UI");
 
   const cfg = normalizeForgeConfig({ gitlab: { host: "https://gitlab.example.com/", token: "tok_x", proxy: "http://127.0.0.1:7897", defaultMergeMethod: "squash" } });
@@ -122,4 +135,73 @@ test("GF4: git-panel preserves AI commit message generation (write.js 6 models +
   assert.ok(envPairs.includes("GITLAB_HOST=gitlab.example.com"));
   assert.ok(envPairs.includes("GITLAB_TOKEN=tok_x"));
   assert.ok(envPairs.includes("HTTPS_PROXY=http://127.0.0.1:7897"));
+});
+
+// GF5 [M1/M2]: Session-first dynamic model ordering, uninstalled CLI exclusion, and argv construction
+test("GF5 [M1/M2]: dynamic model catalog prioritizes current session agent, excludes uninstalled CLIs, and builds valid CLI argv", () => {
+  const space = { id: "s1", tabs: [{ id: "t1", active: true }, { id: "t2", active: false }] };
+  assert.equal(detectSessionAgent(space, [{ pane: "p1", tab: "t1", program: { key: "codex", name: "Codex" } }], { pane: "p1", tab: "t1" }), "codex");
+  assert.equal(detectSessionAgent(space, [{ pane: "p2", tab: "t1", foreground: { argv: ["agy", "--conversation", "abc"] } }], { pane: "p2", tab: "t1" }), "agy");
+  assert.equal(detectSessionAgent(space, [{ pane: "p3", tab: "t1", program: { key: "zsh", name: "zsh" } }], { pane: "p3", tab: "t1" }), null);
+
+  const configs = {
+    claudeSettings: { model: "claude-sonnet-4-6", env: { ANTHROPIC_DEFAULT_HAIKU_MODEL: "claude-haiku-4-5" } },
+    codexToml: 'model = "gpt-5.4-mini"\nmodel_catalog_json = "/tmp/cat.json"\n',
+    codexCatalog: { models: [{ slug: "gpt-5.4-mini", display_name: "GPT-5.4 Mini" }, { slug: "gpt-5.4", display_name: "GPT-5.4" }] },
+    agySettings: { model: "Orchestrator" },
+    piSettings: { defaultProvider: "demo", defaultModel: "fast-1" },
+    piModels: { providers: { demo: { models: [{ id: "fast-1", name: "Fast 1" }] } } },
+    opencodeConfig: { model: "demo/oc-1" },
+  };
+  assert.ok(parseClaudeModels(configs.claudeSettings).length >= 2);
+  assert.ok(parseCodexModels(configs.codexToml, configs.codexCatalog).length >= 2);
+  assert.ok(parseAgyModels(configs.agySettings).length >= 1);
+  assert.ok(parsePiModels(configs.piSettings, configs.piModels).length >= 1);
+  assert.ok(parseOpenCodeModels(configs.opencodeConfig, null).length >= 1);
+
+  for (const sessionAgent of ["claude", "codex", "agy", "pi", "opencode"]) {
+    const installedTools = ["claude", "codex", "agy", "pi", "opencode"]; // gemini NOT installed
+    const cat = buildModelCatalog({ installedTools, sessionAgent, configs });
+    assert.equal(cat.sessionAgent, sessionAgent);
+    assert.ok(cat.currentWriters.length > 0, `currentWriters must be non-empty for ${sessionAgent}`);
+    assert.ok(cat.currentWriters.every((w) => w.tool === sessionAgent), "currentWriters must only contain current session agent");
+    assert.ok(cat.writers.every((w) => w.tool !== "gemini"), "uninstalled CLI must never appear");
+    const ids = cat.writers.map((w) => w.id);
+    assert.equal(new Set(ids).size, ids.length, "writer IDs must be unique");
+    // Session-first ordering: prefix of writers === currentWriters
+    assert.deepEqual(cat.writers.slice(0, cat.currentWriters.length).map((w) => w.id), cat.currentWriters.map((w) => w.id));
+    // Default writer without savedId must pick current session agent
+    const def = resolveDefaultWriter(cat.writers, null, sessionAgent);
+    assert.equal(def.tool, sessionAgent);
+    for (const w of cat.writers) {
+      const [bin, args] = buildWriterArgv(w, "prompt-body");
+      assert.equal(bin, w.tool);
+      assert.ok(Array.isArray(args) && args.includes("prompt-body"));
+    }
+  }
+});
+
+// GF6 [G1/G2]: Responsive 3-column / 2-column / narrow Git layout conservation invariants
+test("GF6 [G1/G2]: computeGitLayout guarantees always-visible Changes+Commit column on wide/medium screens and exact width conservation", () => {
+  for (let w = 320; w <= 2560; w += 23) {
+    for (const refSidebar of [true, false]) {
+      const lay = computeGitLayout(w, refSidebar);
+      if (w >= 1040) {
+        assert.equal(lay.mode, "wide3");
+        assert.equal(lay.showWorkColumn, true);
+        assert.equal(lay.refWidth + lay.graphWidth + lay.workWidth, w, `conservation failed at w=${w}`);
+        assert.ok(lay.graphWidth >= 340, `graphWidth=${lay.graphWidth} too narrow at w=${w}`);
+        assert.ok(lay.workWidth >= 320 && lay.workWidth <= 460, `workWidth=${lay.workWidth} out of bounds at w=${w}`);
+      } else if (w >= 760) {
+        assert.equal(lay.mode, "wide2");
+        assert.equal(lay.showWorkColumn, true);
+        assert.equal(lay.refWidth, 0);
+        assert.equal(lay.graphWidth + lay.workWidth, w, `wide2 conservation failed at w=${w}`);
+      } else {
+        assert.equal(lay.mode, "narrow");
+        assert.equal(lay.showWorkColumn, false);
+        assert.equal(lay.refWidth, 0);
+      }
+    }
+  }
 });

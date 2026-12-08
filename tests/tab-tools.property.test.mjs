@@ -231,5 +231,17 @@ test("TT9 [T9]: isWebTab matches only HTML/web tabs and tabs-names removes perma
     "utf8",
   );
   assert.ok(!mainSrc.includes('panelButton("browser", "网页"'), "permanent 网页 toolbar button must be removed");
+  assert.ok(!mainSrc.includes('panelButton("search", "Search"'), "permanent Search toolbar button must be removed (merged into Files|Docs|Search)");
   assert.ok(mainSrc.includes("toggle-web-annotator"), "contextual toggle-web-annotator button must exist");
+
+  const feSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/file-explorer/main.js"),
+    "utf8",
+  );
+  const psSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/project-search/main.js"),
+    "utf8",
+  );
+  assert.ok(feSrc.includes("files-mode-tree") && feSrc.includes("files-mode-docs") && feSrc.includes("files-mode-search"), "file-explorer must expose 3-tab Files | Docs | Search switcher");
+  assert.ok(psSrc.includes("ps-mode-tree") && psSrc.includes("ps-mode-docs") && psSrc.includes("ps-mode-search"), "project-search must expose matching 3-tab Files | Docs | Search switcher");
 });

@@ -927,17 +927,36 @@ export default class ProjectSearch extends View {
       .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
-      .child(h_flex().id("ps-head").h(bare ? 32 : 42).flex_none().pl(14).pr(8).gap(2).items_center()
+      .child(h_flex().id("ps-head").h(bare ? 32 : 42).flex_none().px(10).gap(4).items_center()
         .when(bare, (el) => el.text_size(12.5))
         .when(!bare, (el) => el.border_b(1).border_color(t.border))
-        .child((bare ? div().font_medium() : div().font_semibold()).child("Search"))
-        .child(div().flex_1().min_w(0).truncate().text_right().pr(6).text_size(bare ? 12.5 : 12).text_color(t.dim).child(c ? `${c.on ? `${c.on}: ` : ""}${c.name}` : ""))
+        .child(h_flex().p(2).rounded(7).bg(t.raised).gap(2).flex_none()
+          .child(h_flex().id("ps-mode-tree").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+            .text_color(t.muted).hover((st) => st.bg(t.hover))
+            .tooltip("文件树视图")
+            .on_click(() => {
+              setShared("file-explorer.switchMode", { mode: "tree", at: Date.now() });
+              run("layout.select", { stack: this.back?.stack ?? "panel-body", child: this.back?.child ?? "files" });
+            })
+            .child("Files"))
+          .child(h_flex().id("ps-mode-docs").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+            .text_color(t.muted).hover((st) => st.bg(t.hover))
+            .tooltip("文档归类与搜索")
+            .on_click(() => {
+              setShared("file-explorer.switchMode", { mode: "docs", at: Date.now() });
+              run("layout.select", { stack: this.back?.stack ?? "panel-body", child: this.back?.child ?? "files" });
+            })
+            .child("Docs"))
+          .child(h_flex().id("ps-mode-search").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+            .bg(t.selected).text_color(t.foreground).font_semibold()
+            .tooltip("项目全文搜索与替换")
+            .child("Search")))
+        .child(div().flex_1().min_w(0).truncate().text_right().pr(4).text_size(bare ? 12 : 11.5).text_color(t.dim).child(c ? `${c.on ? `${c.on}: ` : ""}${c.name}` : ""))
         .child(this.icon(t, "ps-refresh", ICON.refresh, "Search again", (cx) => this.go(cx), { off: !this.query.value() || !c }))
         .child(this.icon(t, "ps-fold", all ? ICON.expand : ICON.collapse, all ? "Expand all" : "Collapse all", () => {
           this.folded = all ? new Set() : new Set(r.files.map((f) => f.path));
         }, { off: !r?.files.length }))
-        .child(this.icon(t, "ps-clear", ICON.x, "Clear the search", (cx) => { this.query.set_value(""); this.query.focus(); this.keep(); this.go(cx); }, { off: !this.query.value() }))
-        .when(Boolean(this.back?.stack && this.back.child), (el) => el.child(this.icon(t, "ps-back", ICON.files, "Back to Files", () => run("layout.select", { stack: this.back.stack, child: this.back.child })))))
+        .child(this.icon(t, "ps-clear", ICON.x, "Clear the search", (cx) => { this.query.set_value(""); this.query.focus(); this.keep(); this.go(cx); }, { off: !this.query.value() })))
       .child(this.form(t))
       .child(this.status(t))
       .child(this.list(t));

@@ -251,8 +251,17 @@ function rows(m) {
     // Under the folder: by their path from it, which tells two of the same name apart.
     if (inside.length) out.push({ section: `Inside ${name(m.base ?? "")}`, rule: out.length > 0 }, ...inside.map((r) => row(r, r.root.startsWith(`${m.base}/`) ? r.root.slice(m.base.length + 1) : r.root)));
   } else if (m.kind === "writer") {
-    out.push({ section: "Commit messages are written by" });
-    for (const w of m.writers ?? []) out.push({ label: w.label, icon: w.id === m.writer ? "check" : "none", act: ask({ op: "writer", id: w.id }) });
+    if (Array.isArray(m.currentWriters) && m.currentWriters.length) {
+      out.push({ section: `当前会话支持 (${m.sessionLabel || "当前 CLI"})` });
+      for (const w of m.currentWriters) out.push({ label: w.label, icon: w.id === m.writer ? "check" : "none", act: ask({ op: "writer", id: w.id }) });
+      if (Array.isArray(m.otherWriters) && m.otherWriters.length) {
+        out.push({ section: "其他本机可用 CLI 模型", rule: true });
+        for (const w of m.otherWriters) out.push({ label: w.label, icon: w.id === m.writer ? "check" : "none", act: ask({ op: "writer", id: w.id }) });
+      }
+    } else {
+      out.push({ section: "本机可用 AI 模型" });
+      for (const w of m.writers ?? []) out.push({ label: w.label, icon: w.id === m.writer ? "check" : "none", act: ask({ op: "writer", id: w.id }) });
+    }
   } else if (m.kind === "repo") {
     out.push({ section: m.name ?? "Repository" });
     out.push({ label: "Fetch", icon: "fetch", act: ask({ op: "fetch" }) });

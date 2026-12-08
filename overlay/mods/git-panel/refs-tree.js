@@ -314,3 +314,31 @@ export function filterCommitIndices(commits, { query = "", allowedShas = null } 
   }
   return out;
 }
+
+// Pure responsive 3-column / 2-column / narrow layout solver for Git Panel.
+export const WIDE3_MIN = 1040;
+export const WIDE2_MIN = 760;
+export const REF_COL_W = 230;
+export const WORK_MIN_W = 350;
+export const WORK_MAX_W = 460;
+export const WORK2_W = 340;
+export const GRAPH_MIN_W = 340;
+
+export function computeGitLayout(width, refSidebar = true) {
+  const w = Math.max(0, Math.round(Number(width) || 0));
+  if (w >= WIDE3_MIN) {
+    const refWidth = refSidebar ? REF_COL_W : 0;
+    let workWidth = Math.max(WORK_MIN_W, Math.min(WORK_MAX_W, Math.round(w * 0.30)));
+    if (w - refWidth - workWidth < GRAPH_MIN_W) {
+      workWidth = Math.max(320, w - refWidth - GRAPH_MIN_W);
+    }
+    const graphWidth = Math.max(0, w - refWidth - workWidth);
+    return { mode: "wide3", showWorkColumn: true, showRefColumn: Boolean(refSidebar), refWidth, graphWidth, workWidth };
+  }
+  if (w >= WIDE2_MIN) {
+    const workWidth = WORK2_W;
+    const graphWidth = Math.max(0, w - workWidth);
+    return { mode: "wide2", showWorkColumn: true, showRefColumn: false, refWidth: 0, graphWidth, workWidth };
+  }
+  return { mode: "narrow", showWorkColumn: false, showRefColumn: false, refWidth: 0, graphWidth: w, workWidth: w };
+}

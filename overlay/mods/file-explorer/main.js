@@ -1142,6 +1142,16 @@ export default class Files extends View {
           shared("file-editor.shown")?.[reveal.tab]?.path === reveal.path &&
           (this.on ?? null) === reveal.on) this.reveal(cx);
     });
+    const switchReq = shared("file-explorer.switchMode");
+    if (switchReq && switchReq.at !== this.lastSwitchModeAt && Date.now() - (switchReq.at ?? 0) < 10000) {
+      this.lastSwitchModeAt = switchReq.at;
+      const targetMode = switchReq.mode === "docs" ? "docs" : "tree";
+      cx.spawn(async cx => {
+        await cx.sleep(0);
+        if (shared("file-explorer.switchMode")?.at === switchReq.at) setShared("file-explorer.switchMode", null);
+        this.setViewMode(targetMode, cx);
+      });
+    }
     const isDocs = this.doc.mode === "docs";
     let list = [];
     if (!isDocs) {
@@ -1190,17 +1200,16 @@ export default class Files extends View {
             .when(!isDocs, el => el.text_color(t.muted).hover(st => st.bg(t.hover)))
             .tooltip("文档归类与搜索")
             .on_click((_e, cx) => this.setViewMode("docs", cx))
-            .child("Docs")))
+            .child("Docs"))
+          .child(h_flex().id("files-mode-search").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
+            .text_color(t.muted).hover(st => st.bg(t.hover))
+            .tooltip(keyOf(`${SEARCH}.open`) ? `项目全文搜索与替换 (${keyOf(`${SEARCH}.open`)})` : "项目全文搜索与替换")
+            .on_click(() => run(`${SEARCH}.open`))
+            .child("Search")))
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11.5).text_color(t.dim).child(this.root?.split(/[\\/]/).pop() ?? ""))
         .when(Boolean(active), el => el.child(h_flex().id("files-reveal").size(24).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
           .hover(st => st.bg(t.hover)).tooltip("Reveal active file in Files").on_click((_e, cx) => this.reveal(cx))
-          .child(svg("mods/file-explorer/reveal.svg").size(15).text_color(t.muted))))
-        // To the Search panel, which takes this one's place.
-        .child(h_flex().id("files-search").size(24).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
-          .hover(st => st.bg(t.hover))
-          .tooltip(keyOf(`${SEARCH}.open`) ? `Search in the project (${keyOf(`${SEARCH}.open`)})` : "Search in the project")
-          .on_click(() => run(`${SEARCH}.open`))
-          .child(svg("mods/workspace-chrome/search.svg").size(15).flex_none().text_color(t.muted))))
+          .child(svg("mods/file-explorer/reveal.svg").size(15).text_color(t.muted)))))
       .child(isDocs
         ? this.renderDocs(t, active, dark, cx)
         : v_flex().id("files-tree").track_scroll(this.scroll).flex_1().min_h(0).overflow_y_scrollbar().p(5).border_1().border_color(this.over?.dir === "" ? t.accent : CLEAR).rounded_b(10)

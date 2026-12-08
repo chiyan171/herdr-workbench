@@ -29,7 +29,8 @@ import * as write from "./write.js";
 import * as checkout from "./checkout.js";
 import { layout as lanes, TOP, MID } from "./lanes.js";
 import { buildChangeTree, collectDirKeys, flattenChangeTree } from "./tree.js";
-import { buildRefRows, collectReachableShas, filterCommitIndices } from "./refs-tree.js";
+import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndices } from "./refs-tree.js";
+import { detectSessionAgent, resolveDefaultWriter } from "./models.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 
@@ -179,8 +180,8 @@ export default class GitPanel extends View {
     this.view = (p?.view ?? localStorage.getItem("view")) === "refs" ? "refs" : "graph";
     const savedMainTab = localStorage.getItem("mainTab");
     this.mainTab = ["git", "github", "gitlab"].includes(savedMainTab) ? savedMainTab : "git";
-    this.remotes = { all: [], github: null, gitlab: null };
-    this.remotesRoot = null;
+    this.forgeRemotes = { all: [], github: null, gitlab: null };
+    this.forgeRemotesRoot = null;
     this.ghForge = new ForgeController("github");
     this.glForge = new ForgeController("gitlab");
     this.fileView = localStorage.getItem("fileView") === "flat" ? "flat" : "tree";
@@ -208,7 +209,11 @@ export default class GitPanel extends View {
     // Which repository is shown for a folder, when it is not the one the folder is in:
     // { folder's key: top folder }. And who writes commit messages.
     try { this.choice = JSON.parse(localStorage.getItem("choice") ?? "{}") ?? {}; } catch { this.choice = {}; }
-    this.writer = write.writer(localStorage.getItem("writer")).id;
+    this.savedWriterId = localStorage.getItem("writer");
+    this.modelCatalog = null;
+    this.sessionAgent = null;
+    this.modelsLoadedFor = undefined;
+    this.writer = write.writer(this.savedWriterId).id;
     const split = Number(localStorage.getItem("split"));
     this.split = split > 0 && split < 1 ? split : null;
     this.surveys = new Map();
@@ -688,7 +693,13 @@ export default class GitPanel extends View {
     if (r.op === "pick-branch") { await this.pickBranch(r, cx); return; }
     if (r.op === "repo") { this.choose(r.to); this.refresh(cx); return; }
     if (r.op === "open-checkout") { await this.openCheckout(r, cx); return; }
-    if (r.op === "writer") { this.writer = write.writer(r.id).id; this.remember("writer", this.writer); return; }
+    if (r.op === "writer") {
+      const list = this.modelCatalog?.writers?.length ? this.modelCatalog.writers : write.WRITERS;
+      this.writer = write.writer(r.id, list).id;
+      this.savedWriterId = this.writer;
+      this.remember("writer", this.writer);
+      return;
+    }
     if (this.busy) { this.note = { error: "Something is still running: try again in a moment", at: Date.now() }; return; }
     this.job = r;
     this.busy = r.op; this.busyAt = Date.now(); this.note = null;
@@ -807,11 +818,35 @@ export default class GitPanel extends View {
     if (h && to) this.ask({ op: "push", branch: h.name, remote: to.remote, remoteBranch: to.remoteBranch, track: to.track, expect: { refs: [[`refs/heads/${h.name}`, h.sha]] } }, cx);
   }
 
+  activeWriter() {
+    const list = this.modelCatalog?.writers?.length ? this.modelCatalog.writers : write.WRITERS;
+    return write.writer(this.writer, list);
+  }
+
+  syncModels(cx) {
+    if (checking()) return;
+    const sp = (spaces() ?? []).find((s) => s.active);
+    const agent = detectSessionAgent(sp, panes(), focused());
+    if (this.modelsLoadedFor === agent && this.modelCatalog) return;
+    this.modelsLoadedFor = agent;
+    this.sessionAgent = agent;
+    cx.spawn(async (cx) => {
+      try {
+        const catalog = await write.discoverWriters({ sessionAgent: agent });
+        if (this.modelsLoadedFor !== agent) return;
+        this.modelCatalog = catalog;
+        const resolved = resolveDefaultWriter(catalog.writers, this.savedWriterId, agent);
+        this.writer = resolved.id;
+        cx.notify();
+      } catch {}
+    });
+  }
+
   // Asks the chosen program for the commit message, and puts what it wrote in the field.
   generate(cx) {
     const st = this.status, root = this.root, on = this.on;
     if (this.writing || !root || !(st.staged.length + st.unstaged.length)) return;
-    const who = write.writer(this.writer), key = this.draftKey;
+    const who = this.activeWriter(), key = this.draftKey;
     const draft = this.drafts.get(key) ?? { text: "", revision: 0 };
     this.drafts.set(key, draft);
     const revision = draft.revision, job = { at: Date.now(), who };
@@ -1245,7 +1280,9 @@ export default class GitPanel extends View {
       .when(Boolean(o.label), (e) => e.child(div().child(o.label)));
   }
 
-  head(t, isWide = false) {
+  head(t, lay) {
+    const isWide3 = lay?.mode === "wide3";
+    const showWorkColumn = Boolean(lay?.showWorkColumn);
     const st = this.status, h = this.current(), to = this.pushTarget();
     const name = this.root ? base(this.root) : "";
     const survey = this.surveys.get(this.folder()), repos = survey?.repos ?? [], many = Boolean(this.root) && repos.length > 1;
@@ -1279,14 +1316,14 @@ export default class GitPanel extends View {
           .child(mainTabBtn("gitlab", "GitLab MR", glCount))))
         .child(div().flex_1())
         .when(Boolean(this.root) && this.mainTab === "git", (e) => e
-          .child(this.button(t, "git-open-commit", ICON("commit"), "切换到工作区更改与 AI 提交面板", () => { this.pick({ kind: "work" }); }, { label: st.staged.length + st.unstaged.length ? `提交(${st.staged.length + st.unstaged.length})` : "提交" }))
+          .when(!showWorkColumn, (x) => x.child(this.button(t, "git-open-commit", ICON("commit"), "切换到工作区更改与 AI 提交面板", () => { this.pick({ kind: "work" }); }, { label: st.staged.length + st.unstaged.length ? `提交(${st.staged.length + st.unstaged.length})` : "提交" })))
           .child(this.button(t, "git-new-branch", CHROME("git-branch"), "新建并切换分支", () => this.openNaming({ what: "branch", at: st.oid, go: true }), { off: !st.oid, label: "+分支" }))
           .child(this.button(t, "git-new-tag", ICON("tag"), "在当前提交新建 Tag", () => this.openNaming({ what: "tag", at: st.oid }), { off: !st.oid, label: "+Tag" }))
           .child(this.button(t, "git-quick-stash", ICON("stash"), st.staged.length + st.unstaged.length ? "贮藏当前更改…" : "查看贮藏列表", (cx) => {
             if (st.staged.length + st.unstaged.length) this.openNaming({ what: "stash", branch: st.branch ?? null });
             else {
               this.folded.stashes = false; this.refFoldRev++; this.refScope = "stashes"; this.refPlanCache = null;
-              if (isWide) this.refSidebar = true; else this.setView("refs");
+              if (isWide3) this.refSidebar = true; else this.setView("refs");
               cx.notify();
             }
           }, { label: this.stashes.length ? `贮藏(${this.stashes.length})` : "贮藏" }))
@@ -1304,14 +1341,14 @@ export default class GitPanel extends View {
           .child(div().min_w(0).truncate().text_color(t.foreground).child(branch))
           .child(svg(CHROME("chevron-down")).size(10).flex_none())
           .when(Boolean(h?.gone), (x) => x.child(missingUpstreamBadge(t, h))))
-        .when(isWide, (x) => x.child(h_flex().id("git-toggle-ref-sidebar").flex_none().h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer().text_size(11.5)
+        .when(isWide3, (x) => x.child(h_flex().id("git-toggle-ref-sidebar").flex_none().h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer().text_size(11.5)
           .tooltip("显示/隐藏左侧分支·标签·贮藏树")
           .when(this.refSidebar, (s) => s.bg(t.selected).text_color(t.foreground))
           .when(!this.refSidebar, (s) => s.bg(t.raised).text_color(t.muted).hover((h2) => h2.bg(t.hover).text_color(t.foreground)))
           .on_click((_e, cx) => { this.toggleRefSidebar(); cx.notify(); })
           .child(svg(CHROME("git-branch")).size(12).flex_none())
           .child(`分支·标签·贮藏 (${this.heads.length}/${this.tags.length}/${this.stashes.length})`)))
-        .when(!isWide, (x) => x.child(h_flex().flex_none().p(2).gap(2).rounded(8).bg(t.raised).child(tab("graph", "Graph")).child(tab("refs", "分支·标签·贮藏"))))))
+        .when(!isWide3, (x) => x.child(h_flex().flex_none().p(2).gap(2).rounded(8).bg(t.raised).child(tab("graph", "Graph")).child(tab("refs", "分支·标签·贮藏"))))))
       .when(Boolean(this.state), (e) => e.child(h_flex().px(14).py(5).gap(8).items_center().text_size(11.5).bg(tint(t.blocked, "22")).text_color(t.foreground)
         .child(div().flex_1().min_w(0).child(`${this.state} in progress`))
         .when(this.state !== "Bisect", (x) => x
@@ -1581,8 +1618,16 @@ export default class GitPanel extends View {
     const to = this.pushTarget(), h = this.current();
     const offering = Boolean(this.offer && !this.message.trim() && to && h && h.sha === st.oid && (st.ahead > 0 || to.track) && !this.state);
     const pushable = offering && !this.busy;
-    const who = this.writing?.who ?? write.writer(this.writer);
-    const chooseWriter = () => this.menu({ kind: "writer", writers: write.WRITERS.map(w => ({ id: w.id, label: w.label })), writer: this.writer });
+    const who = this.writing?.who ?? this.activeWriter();
+    const cat = this.modelCatalog;
+    const chooseWriter = () => this.menu({
+      kind: "writer",
+      sessionLabel: cat?.sessionLabel ?? null,
+      currentWriters: cat?.currentWriters ?? [],
+      otherWriters: cat?.otherWriters ?? [],
+      writers: (cat?.writers?.length ? cat.writers : write.WRITERS).map((w) => ({ id: w.id, label: w.label })),
+      writer: this.writer,
+    });
     const rows = [];
     const list = (group, files) => this.renderFileRows(t, files.map((f) => ({ ...f, ...(this.stats[group][f.path] ?? {}) })), {
       scope: `w-${group}`,
@@ -1636,14 +1681,13 @@ export default class GitPanel extends View {
             .on_click((_e, cx) => { cx.stop_propagation(); this.generate(cx); cx.notify(); })
             .child(this.writing ? svg(CHROME("spinner")).size(12).spin(900) : svg(ICON("write")).size(12))
             .child(this.writing ? "AI 生成中…" : "✨ AI 生成提交"))
-          .child(h_flex().id("git-choose-writer").flex_none().h(22).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer()
-            .tooltip("点击切换用于自动生成 Commit 信息的 AI 模型")
+          .child(h_flex().id("git-choose-writer").flex_1().min_w(0).h(22).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer()
+            .tooltip(`点击切换用于自动生成 Commit 信息的 AI 模型（当前：${who.label}）`)
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); chooseWriter(); cx.notify(); })
-            .child(`模型: ${who.label}`)
+            .child(div().flex_1().min_w(0).truncate().child(`模型: ${who.label}`))
             .child(svg(CHROME("chevron-down")).size(11).flex_none().text_color(t.dim)))
-          .child(div().flex_1())
-          .when(Boolean(this.drafts.get(this.draftKey)?.suggestion), (e) => e.child(div().text_size(10.5).text_color(t.accent).child("已有 AI 草稿"))))
+          .when(Boolean(this.drafts.get(this.draftKey)?.suggestion), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("已有草稿"))))
         .child(h_flex().w_full().gap(8).items_end()
           .child(h_flex().id("git-message").flex_1().min_w(0).min_h(32).px(10).py(3).items_start().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -1806,8 +1850,10 @@ export default class GitPanel extends View {
     const t = theme();
     // The size comes in the window's pixels: at a zoom, more of them than the panel's own.
     const zoom = Number(settings()?.zoom) || 1, tall = (this.size?.height ?? 700) / zoom, wide = (this.size?.width ?? 0) / zoom;
-    const isWide = wide >= WIDE_MIN;
+    const lay = computeGitLayout(wide, this.refSidebar);
+    const isWide = lay.showWorkColumn;
     const lower = this.lower(tall);
+    if (shown) this.syncModels(cx);
     // Bare in the sheet, as Herdr's own Changes: no frame of its own, a 32 px header with no
     // line. A window (`props().overlay`, a pinned folder) is never in the sheet; `props().bare`
     // says so outright.
@@ -1826,13 +1872,13 @@ export default class GitPanel extends View {
       .when(Boolean(this.dragging), (e) => e
         .on_window_mouse_move((m, cx) => this.drag(m, zoom, tall, cx))
         .on_window_mouse_up("left", (_m, cx) => this.drop(cx)))
-      .child(this.head(t, isWide));
-    if (this.root && this.remotesRoot !== `${this.on ?? ""}\0${this.root}`) {
+      .child(this.head(t, lay));
+    if (this.root && this.forgeRemotesRoot !== `${this.on ?? ""}\0${this.root}`) {
       const remKey = `${this.on ?? ""}\0${this.root}`, rRoot = this.root, rOn = this.on;
-      this.remotesRoot = remKey;
+      this.forgeRemotesRoot = remKey;
       this.after(cx, async (cx) => {
         const rem = await forgeCli.readRemotes(rRoot, rOn);
-        if (this.remotesRoot === remKey) { this.remotes = rem; cx.notify(); }
+        if (this.forgeRemotesRoot === remKey) { this.forgeRemotes = rem; cx.notify(); }
       });
     }
     if (!this.root) el.child(div().p(14).text_color(t.dim).child(this.error ?? (this.loading ? "Reading the repository…" : "No folder")));
@@ -1842,15 +1888,33 @@ export default class GitPanel extends View {
         root: this.root,
         on: this.on,
         branch: this.status?.branch || "",
-        remotes: this.remotes,
+        remotes: this.forgeRemotes,
         onGitChanged: (cx2) => { this.stale = true; this.refresh(cx2); },
       }, isWide, cx));
+    } else if (lay.showWorkColumn) {
+      const inspectOther = Boolean(this.sel && this.sel.kind !== "work");
+      const inspectH = Math.min(lower, Math.max(160, Math.round(tall * 0.46)));
+      const workTotal = this.status.staged.length + this.status.unstaged.length;
+      const centerPane = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
+        .child(lay.mode === "wide3" ? this.graph(t, lay.graphWidth) : (this.view === "refs" ? this.refs(t, lay.graphWidth) : this.graph(t, lay.graphWidth)))
+        .when(inspectOther, (x) => x.child(v_flex().flex_none().relative().h(inspectH).border_t(1).border_color(this.dragging ? t.accent : t.border).overflow_hidden()
+          .child(h_flex().flex_none().h(26).px(10).gap(6).items_center().bg(t.raised).border_b(1).border_color(t.border)
+            .child(div().flex_1().text_size(11).font_semibold().text_color(t.muted).child(this.sel?.kind === "stash" ? "贮藏详情" : this.pair() ? "提交对比" : "提交详情"))
+            .child(h_flex().id("git-close-inspect").h(18).px(6).items_center().rounded(4).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("关闭详情").on_click((_e, cx) => { this.pick({ kind: "work" }); cx.notify(); }).child("✕")))
+          .child(div().flex_1().min_h(0).relative().child(this.detail(t)))
+          .child(this.splitter(t, inspectH))));
+      const workCol = v_flex().flex_none().w(lay.workWidth).h_full().min_h(0).overflow_hidden().border_l(1).border_color(t.border)
+        .child(h_flex().flex_none().h(30).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+          .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.foreground).child(`工作区更改 & 提交 (${workTotal})`))
+          .when(this.status.unstaged.length > 0, (x) => x.child(this.button(t, "git-col-stage-all", CHROME("plus"), "暂存全部更改", (cx) => this.ask({ op: "stage", expect: { branch: this.status.branch } }, cx), { label: "全暂存" }))))
+        .child(div().flex_1().w_full().min_h(0).overflow_hidden().child(this.work(t)));
+      el.child(h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch().overflow_hidden()
+        .when(lay.showRefColumn, (x) => x.child(v_flex().flex_none().w(lay.refWidth).h_full().min_h(0).overflow_hidden().border_r(1).border_color(t.border).child(this.refs(t, lay.refWidth))))
+        .child(centerPane)
+        .child(workCol));
     } else {
-      const top = isWide
-        ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch().overflow_hidden()
-          .when(this.refSidebar, (x) => x.child(v_flex().flex_none().w(REF_SIDEBAR_W).h_full().min_h(0).overflow_hidden().border_r(1).border_color(t.border).child(this.refs(t, REF_SIDEBAR_W))))
-          .child(this.graph(t, this.refSidebar ? Math.max(240, wide - REF_SIDEBAR_W) : wide))
-        : (this.view === "refs" ? this.refs(t, wide) : this.graph(t, wide));
+      const top = this.view === "refs" ? this.refs(t, wide) : this.graph(t, wide);
       el
         .child(top)
         .child(div().flex_none().relative().h(lower).border_t(1).border_color(this.dragging ? t.accent : t.border)
