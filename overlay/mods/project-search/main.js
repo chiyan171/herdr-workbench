@@ -42,11 +42,6 @@ const PANELS = "workspace.panels";
 const FRESH = 10000;
 // How long after the last key the search runs, and the fields are put in localStorage.
 const TYPE_AFTER = 150, STASH_AFTER = 800;
-// How many rows are drawn at first, and with each "Show more" (or scroll to the end).
-// Each row is built by the script engine in every draw (every key, every row the pointer
-// crosses), and a draw is stopped at 50 ms. Under `herdr-app check`, which runs scripts slower
-// than the app, 300 rows took 20 to 25 ms and 100 took 8.
-const PAGE = 100;
 const STORE = "state";
 const HISTORY = 30;
 // The most text a replace keeps to be taken back, before and after together.
@@ -165,10 +160,7 @@ export default class ProjectSearch extends View {
     this.search = null; // the search under way: { id: its token, on, stopped }
     this.turn = 0; // counts the keys, so that only the last one starts a search
     this.folded = new Set(); // the files whose matches are not shown
-    this.limit = PAGE; // how many rows are drawn
-    this.grown = null; // the list's height when `limit` last grew by itself (see reach())
     this.cursor = null; // the row last opened or gone to: a match's id, or fileKey()
-    this.hot = null; // the row under the pointer
     this.busy = null; // what is being written, in words
     this.panelId = ops.token();
     this.revision = 0;
@@ -452,8 +444,6 @@ export default class ProjectSearch extends View {
     this.folded = new Set([...this.folded].filter((path) => paths.has(path)));
     this.foldedRev++;
     this._rowsCache = null;
-    this.limit = PAGE; this.grown = null;
-    this.hot = null;
     if (this.cursor && !this.rows().some((r) => r.key === this.cursor)) this.cursor = null;
   }
 
@@ -568,7 +558,6 @@ export default class ProjectSearch extends View {
     r.revision = ++this.revision;
     this.foldedRev++;
     this._rowsCache = null;
-    this.hot = null;
     // The cursor stays where the row was.
     const left = this.rows();
     if (this.cursor && !left.some((row) => row.key === this.cursor)) this.cursor = left[Math.min(Math.max(0, at), left.length - 1)]?.key ?? null;
@@ -842,14 +831,6 @@ export default class ProjectSearch extends View {
         if (o.details) this.include.focus(); else this.query.focus();
         this.go(cx);
       }, { on: o.details, size: 22 }));
-  }
-
-  // A row's own buttons, shown while the pointer is on it.
-  tools(t, f, m, can) {
-    const id = m ? m.id : fileKey(f.path);
-    return h_flex().flex_none().gap(1).items_center()
-      .when(can, (el) => el.child(this.icon(t, `ps-r-${id}`, ICON.replace, m ? "Replace" : "Replace in this file", (cx) => this.replace(f.path, m?.id ?? null, cx), { size: 20, glyph: 12 })))
-      .child(this.icon(t, `ps-x-${id}`, ICON.x, "Dismiss", () => this.dismiss(f, m), { size: 20, glyph: 12 }));
   }
 
   // Virtualized row (26px fixed height, zero .id() on virtual root/inner nodes per GPUI-6).

@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildFixPrompt, discoverDbRoots, normalizeAnnotation, parseAgentTerminals,
 } from "./annotator-core.js";
-import { OVERLAY_SCRIPT } from "./annotator-overlay.js";
+import { OVERLAY_SCRIPT, OVERLAY_VERSION } from "./annotator-overlay.js";
 
 const HOME = os.homedir();
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
@@ -251,7 +251,11 @@ export async function createAnnotatorDaemon({
   async function attachTarget(target, { expand = false } = {}) {
     const prev = attached.get(target.id);
     if (prev && prev.ws.readyState === 1) {
-      if (expand) await prev.send("Runtime.evaluate", { expression: "window.__herdrAnnotatorToggle?.(true)" }).catch(() => {});
+      const check = await prev.send("Runtime.evaluate", { expression: `window.__herdrAnnotatorVersion === ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
+      if (!check?.result?.value) {
+        await prev.send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
+      }
+      if (expand) await prev.send("Runtime.evaluate", { expression: "window.__herdrAnnotatorSetVisibility?.('expand')" }).catch(() => {});
       return { attached: true, targetId: target.id };
     }
     const ws = new WebSocket(target.wsUrl);
@@ -329,10 +333,11 @@ export async function createAnnotatorDaemon({
 
     await send("Runtime.enable");
     await send("Page.enable");
+    await send("Page.setBypassCSP", { enabled: true }).catch(() => {});
     await send("Runtime.addBinding", { name: "__herdrAnnotatorBridge" });
     await send("Page.addScriptToEvaluateOnNewDocument", { source: OVERLAY_SCRIPT });
     await send("Runtime.evaluate", { expression: OVERLAY_SCRIPT });
-    if (expand) await send("Runtime.evaluate", { expression: "window.__herdrAnnotatorToggle?.(true)" }).catch(() => {});
+    if (expand) await send("Runtime.evaluate", { expression: "window.__herdrAnnotatorSetVisibility?.('expand')" }).catch(() => {});
 
     attached.set(target.id, { ws, send, close: () => { try { ws.close(); } catch {} } });
     return { attached: true, targetId: target.id };

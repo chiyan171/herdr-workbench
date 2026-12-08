@@ -156,9 +156,15 @@ if command -v herdr-app >/dev/null 2>&1; then
   herdr-app status || true
 fi
 
-if [ "$SKIP_TESTS" -eq 0 ] && [ -d "$TESTS_DIR" ] && command -v node >/dev/null 2>&1; then
-  echo "==> Running property test suites..."
-  node --test "$TESTS_DIR/"*.property.test.mjs
+if [ "$SKIP_TESTS" -eq 0 ] && command -v node >/dev/null 2>&1; then
+  if [ -f "$SOURCE_ROOT/scripts/lint-invariants.mjs" ]; then
+    echo "==> Running static invariant lint gate..."
+    node "$SOURCE_ROOT/scripts/lint-invariants.mjs"
+  fi
+  if [ -d "$TESTS_DIR" ]; then
+    echo "==> Running property test suites..."
+    node --test "$TESTS_DIR/"*.property.test.mjs
+  fi
 fi
 
 echo ""

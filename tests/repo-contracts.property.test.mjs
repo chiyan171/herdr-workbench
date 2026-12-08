@@ -142,3 +142,9 @@ test("RC6: install.sh and scripts/sync-from-local.sh pass bash -n and reference 
     assert.ok(fs.existsSync(path.join(REPO_ROOT, "overlay", m[1])), `install.sh references missing overlay/${m[1]}`);
   }
 });
+
+// RC7: Static invariant lint gate passes cleanly across all mods
+test("RC7: scripts/lint-invariants.mjs passes with 0 violations", () => {
+  const out = execFileSync(process.execPath, [path.join(REPO_ROOT, "scripts/lint-invariants.mjs")], { encoding: "utf8" });
+  assert.ok(out.includes("[INVARIANT LINT PASS]"), out);
+});

@@ -244,7 +244,7 @@ test("IC5 [CE-5/CE-6/Perf]: openXlsxWorkbook matches parseXlsxBuffer and docview
     await fetch(`http://127.0.0.1:${st.port}/shutdown`, { method: "POST", headers: hdr }).catch(() => {});
   } finally {
     try { daemon.kill("SIGTERM"); } catch {}
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 6, retryDelay: 30 });
   }
 });
 
