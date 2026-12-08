@@ -4,12 +4,24 @@ import {
   v_flex, h_flex, Input, InputState, Textarea, TextareaState, TextView,
   Scrollbar, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
-import { notify, run, spaces, shared, setShared } from "herdr";
+import { exec, notify, run, spaces, shared, setShared, window as app } from "herdr";
 import {
   extractForgeAttachments, filterForgeItems, filterForgeRepos, formatShortAge,
   normalizeForgeMarkdown, resolveForgeRepoTarget, resolveSelectedItem, shortRepoName,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
+import { autolinkMarkdown, classifyTarget } from "./link-router.js";
+
+const TERMINAL_BROWSER = "/opt/homebrew/bin/terminal-browser";
+function webTabName(url) {
+  try {
+    const u = new URL(url);
+    const tail = u.pathname && u.pathname !== "/" ? u.pathname.replace(/\/+$/, "").slice(0, 24) : "";
+    return `🌐 ${u.host}${tail}`;
+  } catch {
+    return `🌐 ${String(url).replace(/^https?:\/\//i, "").slice(0, 32)}`;
+  }
+}
 
 const ROW_H = 68;
 const REPO_ROW_H = 44;
@@ -333,10 +345,62 @@ export class ForgeController {
   cachedMd(raw) {
     const s = String(raw ?? "");
     if (this._mdCache.has(s)) return this._mdCache.get(s);
-    const out = normalizeForgeMarkdown(s);
+    const norm = normalizeForgeMarkdown(s);
+    const out = autolinkMarkdown(norm)?.text ?? norm;
     this._mdCache.set(s, out);
     if (this._mdCache.size > 64) this._mdCache.delete(this._mdCache.keys().next().value);
     return out;
+  }
+
+  openRichLink(rawUrl, atts, ctx, cx) {
+    const u = String(rawUrl ?? "").trim();
+    if (!u) return;
+    const hitAtt = (atts ?? []).find((a) => a.url === u || a.rawUrl === u);
+    if (hitAtt) {
+      this.ensureAttachment(hitAtt, ctx, cx, { openAfter: true });
+      return;
+    }
+    const sp = (spaces() ?? []).find((s) => s.active);
+    const on = ctx?.on ?? null;
+    const target = classifyTarget(u, { cwd: ctx?.root || sp?.folder || "", machine: on });
+    if (target.kind === "noop") return;
+    if (target.kind === "web") {
+      if (!on && !sp?.machine) {
+        const wkey = `${sp?.id ?? ""}\nweb-browser\n${target.url}`;
+        const existing = shared("herdr.webTabs")?.[wkey];
+        if (existing && sp?.tabs?.some((t) => t.id === existing)) { run("tab.select", { id: existing }); return; }
+        cx.spawn(async (cx) => {
+          const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);
+          if (!ok) { try { cx.open_url(target.url); } catch {} return; }
+          const name = webTabName(target.url);
+          setShared("herdr.pendingWebTab", { space: sp?.id, key: wkey, name, url: target.url, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
+          run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.url] });
+        });
+        return;
+      }
+      try { cx.open_url(target.url); } catch {}
+      return;
+    }
+    if (target.kind === "external-url") { try { cx.open_url(target.url); } catch {} return; }
+    const opener = app()?.platform === "macos" ? "open" : "xdg-open";
+    if (target.kind === "external-file") {
+      if (!on) exec(opener, [target.path], { timeout: 5000 }).catch(() => {});
+      return;
+    }
+    const name = target.path.split("/").pop() || target.path;
+    if (target.kind === "html" && !on && !sp?.machine) {
+      const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
+      const hexist = shared("herdr.fileTabs")?.[hkey];
+      if (hexist && sp?.tabs?.some((x) => x.id === hexist)) { run("tab.select", { id: hexist }); return; }
+      setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: target.path, before: (sp?.tabs ?? []).map((x) => x.id), at: Date.now() });
+      run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.path] });
+      return;
+    }
+    const targetMod = target.kind === "docview" ? "docview" : "file-editor";
+    const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${target.path}`;
+    const exist = shared("herdr.fileTabs")?.[key];
+    if (exist && sp?.tabs?.some((x) => x.id === exist)) { run("tab.select", { id: exist }); return; }
+    run("tab.new", { name, space: sp?.id, mod: targetMod, props: { file: target.path, on } });
   }
 
   openLocalAttachment(att, localPath, cx) {
@@ -362,6 +426,14 @@ export class ForgeController {
       const exist = shared("herdr.fileTabs")?.[key];
       if (exist && sp?.tabs?.some((x) => x.id === exist)) { run("tab.select", { id: exist }); return; }
       run("tab.new", { name, space: sp?.id, mod: "file-editor", props: { file: localPath, on: null } });
+      return;
+    }
+    if (localPath) {
+      const opener = app()?.platform === "macos" ? "open" : "xdg-open";
+      exec(opener, [localPath], { timeout: 5000 }).then((r) => {
+        if (r.code !== 0) cx.open_url(att.url);
+        else notify({ title: "已用系统默认软件打开", body: name, level: "info", timeout: 1800 });
+      }, () => cx.open_url(att.url));
       return;
     }
     cx.open_url(att.url);
@@ -402,7 +474,8 @@ export class ForgeController {
       block.child(div().text_size(11.5).text_color(t.foreground).child(text.slice(0, 8000)));
     } else {
       block.child(div().w_full().min_w(0).text_size(12).text_color(t.foreground)
-        .child(TextView.markdown(id, this.cachedMd(text)).selectable(true)));
+        .child(TextView.markdown(id, this.cachedMd(text)).selectable(true)
+          .on_link_click((url, cx) => this.openRichLink(url, atts, ctx, cx))));
     }
     if (this.previewMode === "preview" && images.length > 0) {
       const imgWrap = h_flex().w_full().gap(8).flex_wrap();

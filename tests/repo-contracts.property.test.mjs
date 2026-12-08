@@ -56,6 +56,7 @@ test("RC2: duplicated helper files across mods remain byte-identical (zero silen
     "remote.js": ["file-editor", "project-search"],
     "git-guard.js": ["git-diff", "git-panel"],
     "lib.js": ["hopback", "hopback-continue"],
+    "link-router.js": ["docview", "editor-links", "file-editor", "git-panel"],
     "sidebar.js": ["side-names", "tabs-names"],
   };
   for (const [file, mods] of Object.entries(sharedGroups)) {

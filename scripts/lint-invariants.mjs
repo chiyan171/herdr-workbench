@@ -116,13 +116,28 @@ if (/\bthis\.scroll\b/.test(feSrc)) {
   fail(feRel, 1, "LINT-ARCH-2", "file-explorer/main.js must not reference dead this.scroll (use this.treeScroll)");
 }
 
-// LINT-RC2: Byte-identical duplicated app-config.js across all 4 mods
-const appCfgMods = ["powertools-settings", "file-explorer", "project-search", "spaces-sidebar"];
-const baseCfg = fs.readFileSync(path.join(MODS_DIR, appCfgMods[0], "app-config.js"), "utf8");
-for (let i = 1; i < appCfgMods.length; i++) {
-  const cur = fs.readFileSync(path.join(MODS_DIR, appCfgMods[i], "app-config.js"), "utf8");
-  if (cur !== baseCfg) {
-    fail(`overlay/mods/${appCfgMods[i]}/app-config.js`, 1, "LINT-RC2", `Drifted from overlay/mods/${appCfgMods[0]}/app-config.js`);
+// LINT-LINKS-1: Every TextView.markdown(...) in file-editor, docview, and git-panel must wire .on_link_click(
+for (const mdRel of ["overlay/mods/file-editor/main.js", "overlay/mods/docview/main.js", "overlay/mods/git-panel/pr-view.js"]) {
+  const mdSrc = fs.readFileSync(path.join(REPO_ROOT, mdRel), "utf8");
+  for (const m of mdSrc.matchAll(/\bTextView\.markdown\s*\(/g)) {
+    const windowSlice = mdSrc.slice(m.index, m.index + 260);
+    if (!windowSlice.includes(".on_link_click(")) {
+      fail(mdRel, lineAt(mdSrc, m.index), "LINT-LINKS-1", "TextView.markdown() must wire .on_link_click() for unified in-Herdr / external-app routing");
+    }
+  }
+}
+
+// LINT-RC2: Byte-identical duplicated helper files across mods
+for (const [file, groupMods] of [
+  ["app-config.js", ["powertools-settings", "file-explorer", "project-search", "spaces-sidebar"]],
+  ["link-router.js", ["docview", "editor-links", "file-editor", "git-panel"]],
+]) {
+  const base = fs.readFileSync(path.join(MODS_DIR, groupMods[0], file), "utf8");
+  for (let i = 1; i < groupMods.length; i++) {
+    const cur = fs.readFileSync(path.join(MODS_DIR, groupMods[i], file), "utf8");
+    if (cur !== base) {
+      fail(`overlay/mods/${groupMods[i]}/${file}`, 1, "LINT-RC2", `Drifted from overlay/mods/${groupMods[0]}/${file}`);
+    }
   }
 }
 

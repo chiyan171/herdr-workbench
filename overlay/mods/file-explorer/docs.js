@@ -24,7 +24,9 @@ export const DOC_CATEGORIES = [
 
 export const DOCVIEW_EXT = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|pdf|png|jpe?g|gif|webp|svg|bmp|ico|icns|hei[cf]|avif|tiff?)$/i;
 export const SOURCE_EDITABLE_EXT = /\.(html?|csv|tsv|svg)$/i;
+export const EXTERNAL_ONLY_EXT = /\.(psd|sketch|fig|ai|xd|indd|blend|key|pages|numbers|epub|zip|tar|gz|tgz|bz2|xz|zst|7z|rar|dmg|pkg|iso|exe|dll|so|dylib|apk|ipa|a|o|class|jar|wasm|pyc|woff2?|ttf|otf|eot|mp3|mp4|m4a|mov|avi|mkv|webm|wav|flac|ogg|sqlite3?|db)$/i;
 export const isDocViewFile = (p) => DOCVIEW_EXT.test(String(p ?? ""));
+export const isExternalOnlyFile = (p) => EXTERNAL_ONLY_EXT.test(String(p ?? ""));
 
 export const IGNORE_DIRS = [".git", "node_modules", ".venv", "venv", "target", "dist", "build", ".next", "__pycache__", ".cache", ".Trash", ".obsidian"];
 

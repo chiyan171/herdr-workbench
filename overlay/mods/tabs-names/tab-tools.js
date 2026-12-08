@@ -27,10 +27,44 @@ export function activeHtmlForTab(fileTabs, tabId) {
 }
 
 const WEB_URL_RE = /(?:https?:\/\/|localhost:\d+|127\.0\.0\.1(?::\d+)?|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|www\.[a-z0-9-]+\.[a-z]{2,})/i;
+const FULL_HTTP_RE = /https?:\/\/[^\s"'<>]+/i;
 
-export function isWebTab(selectedTabId, selectedPanes, fileTabs, selectedTab = null) {
+export function activeWebUrlForTab(webTabs, tabId, selectedPanes = [], selectedTab = null) {
+  if (!tabId) return null;
+  if (webTabs && typeof webTabs === "object") {
+    for (const [k, tid] of Object.entries(webTabs)) {
+      if (tid !== tabId) continue;
+      const parts = k.split("\n");
+      if (parts.length >= 3 && parts[1] === "web-browser") {
+        const u = parts.slice(2).join("\n").trim();
+        if (u) return u;
+      }
+    }
+  }
+  if (Array.isArray(selectedPanes)) {
+    for (let i = 0; i < selectedPanes.length; i++) {
+      const p = selectedPanes[i];
+      if (!p) continue;
+      if (typeof p.url === "string" && /^https?:\/\//i.test(p.url.trim())) return p.url.trim();
+      const argStr = [
+        ...(Array.isArray(p.argv) ? p.argv : []),
+        ...(Array.isArray(p.foreground?.argv) ? p.foreground.argv : []),
+      ].join(" ");
+      const m = FULL_HTTP_RE.exec(argStr);
+      if (m) return m[0];
+    }
+  }
+  if (typeof selectedTab?.name === "string") {
+    const m = FULL_HTTP_RE.exec(selectedTab.name);
+    if (m) return m[0];
+  }
+  return null;
+}
+
+export function isWebTab(selectedTabId, selectedPanes, fileTabs, selectedTab = null, webTabs = null) {
   if (!selectedTabId) return false;
   if (activeHtmlForTab(fileTabs, selectedTabId)) return true;
+  if (activeWebUrlForTab(webTabs, selectedTabId, selectedPanes, selectedTab)) return true;
   if (selectedTab && typeof selectedTab.name === "string" && (selectedTab.name.startsWith("🌐 ") || WEB_URL_RE.test(selectedTab.name))) return true;
   if (!Array.isArray(selectedPanes)) return false;
   for (let i = 0; i < selectedPanes.length; i++) {

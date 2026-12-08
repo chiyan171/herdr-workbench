@@ -46,6 +46,7 @@ import { formatShortcut } from "./shortcut.js";
 import { scanMarkdownImages } from "./markdown-images.mjs";
 import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
+import { classifyTarget } from "./link-router.js";
 
 const MOD = "file-editor";
 // The pane's name while it shows no file.
@@ -93,9 +94,15 @@ const CSV_ROW = 27, CSV_EDIT_ROW = 76;
 const csvWidth = width => Math.max(CSV_MIN_WIDTH, Math.min(CSV_MAX_WIDTH, width));
 const linkModifier = e => (app()?.platform === "macos" ? e.modifiers?.platform : e.modifiers?.control)
   && !e.modifiers?.alt && !e.modifiers?.shift;
-function openWeb(url, cx) {
-  try { cx.open_url(url); }
-  catch { notify({ title: "This is not a valid web link", level: "info" }); }
+const TERMINAL_BROWSER = "/opt/homebrew/bin/terminal-browser";
+function webTabName(url) {
+  try {
+    const u = new URL(url);
+    const tail = u.pathname && u.pathname !== "/" ? u.pathname.replace(/\/+$/, "").slice(0, 24) : "";
+    return `🌐 ${u.host}${tail}`;
+  } catch {
+    return `🌐 ${String(url).replace(/^https?:\/\//i, "").slice(0, 32)}`;
+  }
 }
 // At most this many of the find bar's matches are lit in the preview: each is a call in render().
 const LIT_MOST = 300;
@@ -1323,6 +1330,7 @@ export default class FileEditor extends View {
     if (name === "reveal" || name === "reveal-in-files") return this.revealInFiles(d);
     if (name === "copy-path") return this.copyDocPath(d, false, cx);
     if (name === "copy-rel-path") return this.copyDocPath(d, true, cx);
+    if (name === "open-external" && d?.path) return this.openExternalFile(d, cx);
     if (name === "save") return this.save(d, cx);
     if ((name === "find" || name === "replace") && d?.state) {
       if (d.preview && !d.markdown) this.unpreview(d, null, cx);
@@ -1348,8 +1356,8 @@ export default class FileEditor extends View {
     }
     if (name === "open-link" && d?.state && !d.preview) {
       const url = edit.urlAt(d.text, d.state.selected_range());
-      if (url) openWeb(url, cx);
-      else notify({ title: "No web link at the cursor", level: "info" });
+      if (url) this.openLinkTarget(url, d, cx);
+      else notify({ title: "No link at the cursor", level: "info" });
       return;
     }
     if (name === "refresh-preview" && d) return this.refreshPreview(d, cx, true);
@@ -1626,6 +1634,7 @@ export default class FileEditor extends View {
       out.push(this.button(t, `fe-reveal-${k}`, "定位", "打开 Files 侧边栏并定位此文件", does("reveal-in-files")));
       out.push(this.button(t, `fe-copy-abs-${k}`, "绝对路径", `复制绝对路径: ${d.path}`, does("copy-path")));
       out.push(this.button(t, `fe-copy-rel-${k}`, "相对路径", "复制相对于当前项目目录的路径", does("copy-rel-path")));
+      out.push(this.button(t, `fe-open-ext-${k}`, "外部打开", `用系统默认软件打开 ${d.name}`, does("open-external")));
     }
     if (d?.state) {
       if (!d.preview) out.push(this.button(t, `fe-wrap-${k}`, "Wrap", hint(d.wrap ? "Long lines wrap: scroll them sideways instead" : "Long lines scroll sideways: wrap them instead", "wrap"), does("wrap"), { on: d.wrap }));
@@ -1648,8 +1657,6 @@ export default class FileEditor extends View {
             cx.spawn(async (cx) => { await cx.sleep(900); run("browser-annotator.attach-active"); });
           }));
       }
-      out.push(this.button(t, `fe-browser-${k}`, "Open in Browser",
-        "Open the saved HTML file and its project assets in your browser", does("open-browser")));
     }
     if (d?.kind === "image" && d.media && !d.mediaError) out.push(this.button(t, `fe-reload-image-${k}`, "Reload",
       "Reload this image", cx => this.refreshPreview(d, cx, true), { off: Boolean(d.previewJob) }));
@@ -1778,7 +1785,8 @@ export default class FileEditor extends View {
       const offset = Math.max(start, Math.min(end, start + pos - prefixLength));
       return links?.source(offset) ?? offset;
     };
-    let view = TextView.markdown(`fe-md-${tab.n}-${start}`, text).raw_html(false).selectable(true);
+    let view = TextView.markdown(`fe-md-${tab.n}-${start}`, text).raw_html(false).selectable(true)
+      .on_link_click((url, cx) => this.openLinkTarget(url, d, cx));
     if (tab === d) view = view.on_selection_change(s => {
       if (!this.docs.includes(d) || !d.preview) return;
       d.place = s?.range ? { start: original(s.range.start), end: original(s.range.end) } : null;
@@ -1823,7 +1831,7 @@ export default class FileEditor extends View {
           return cell(width).px(3).child(Textarea.new(editing.state).w_full().h(CSV_EDIT_ROW - 8).p(4).rounded(4)
             .bg(t.background).border(1).border_color(t.accent).text_size(12));
         }
-        return cell(width).child(label(value?.label ?? "", value?.link ? t.accent : t.foreground));
+        return cell(width).child(value?.link ? label(value?.label ?? "", t.accent).underline() : label(value?.label ?? "", t.foreground));
       }));
     const header = h_flex().h(CSV_ROW).flex_none().items_center().border_b(1).border_color(t.border).bg(t.raised)
       .child(gutter("#")).children(widths.map((width, i) => {
@@ -1860,7 +1868,7 @@ export default class FileEditor extends View {
       if (linkModifier(e)) {
         const field = result.rows[index].cells[col];
         const url = field && edit.firstUrl(previews.csvValue(d.text.slice(field.start, field.end)));
-        if (url) { cx.stop_propagation(); openWeb(url, cx); }
+        if (url) { cx.stop_propagation(); this.openLinkTarget(url, d, cx); }
       } else {
         cx.stop_propagation();
         this.startCsv(d, index, firstCol + col, cx);
@@ -1944,8 +1952,8 @@ export default class FileEditor extends View {
         .items_center().overflow_x_scroll().border_b(1).border_color(t.border).text_size(11)
         .child(div().flex_none().text_color(t.muted).child("Source links"))
         .children(d.sourceLinks.map((url, i) => div().id(`fe-source-link-${d.n}-${i}`).max_w(240).flex_none().truncate()
-          .text_color(t.accent).cursor_pointer().tooltip(url)
-          .on_click((_e, cx) => openWeb(d.kind === "html" ? url.replace(/&amp;/gi, "&") : url, cx)).child(url)))))
+          .text_color(t.accent).underline().cursor_pointer().tooltip(url)
+          .on_click((_e, cx) => this.openLinkTarget(d.kind === "html" ? url.replace(/&amp;/gi, "&") : url, d, cx)).child(url)))))
       .child(body);
   }
 
@@ -2022,6 +2030,95 @@ export default class FileEditor extends View {
     cx.notify();
   }
 
+  openExternalFile(d, cx) {
+    if (!d?.path) return;
+    if (d.kind === "html" && d.on) {
+      return cx.spawn(async cx => {
+        try { cx.open_url(await previews.openBrowser(d.path, d.on, (ms) => cx.sleep(ms))); }
+        catch (e) { notify({ title: "Couldn't open the HTML file", body: String(e.message ?? e), level: "error" }); }
+      });
+    }
+    if (d.on) {
+      notify({ title: "远端文件暂不支持直接调用本机外部软件，请先下载到本地", level: "info", timeout: 2200 });
+      return;
+    }
+    const opener = app()?.platform === "macos" ? "open" : "xdg-open";
+    exec(opener, [d.path], { timeout: 5000 }).then((r) => {
+      if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || d.path, level: "error" });
+    }, (e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
+  }
+
+  openLinkTarget(rawUrl, d, cx) {
+    const sp = spaces().find(s => s.active);
+    const on = d?.on ?? null;
+    const target = classifyTarget(rawUrl, {
+      cwd: sp?.folder || focused()?.cwd || "",
+      baseFile: d?.path || "",
+      machine: on,
+    });
+    if (target.kind === "noop") return;
+    if (target.kind === "web") {
+      if (!on && !sp?.machine) {
+        const wkey = `${sp?.id ?? ""}\nweb-browser\n${target.url}`;
+        const existing = shared("herdr.webTabs")?.[wkey];
+        if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
+        cx.spawn(async (cx) => {
+          const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);
+          if (!ok) { try { cx.open_url(target.url); } catch {} return; }
+          const name = webTabName(target.url);
+          setShared("herdr.pendingWebTab", { space: sp?.id, key: wkey, name, url: target.url, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
+          run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.url] });
+        });
+        return;
+      }
+      try { cx.open_url(target.url); } catch { notify({ title: "无法打开链接", body: target.url, level: "info" }); }
+      return;
+    }
+    if (target.kind === "external-url") {
+      try { cx.open_url(target.url); } catch { notify({ title: "无法打开链接", body: target.url, level: "info" }); }
+      return;
+    }
+    const opener = app()?.platform === "macos" ? "open" : "xdg-open";
+    if (target.kind === "external-file") {
+      if (on) { notify({ title: "远端非文本文件暂不支持外部软件打开", body: target.path, level: "info" }); return; }
+      exec(opener, [target.path], { timeout: 5000 }).then((r) => {
+        if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || target.path, level: "error" });
+        else notify({ title: "已用系统默认软件打开", body: base(target.path), level: "info", timeout: 1800 });
+      }, (e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
+      return;
+    }
+    cx.spawn(async (cx) => {
+      const exists = await exec("test", ["-f", target.path], { on, timeout: 4000 }).then((r) => r.code === 0, () => false);
+      if (!exists) { notify({ title: "文件不存在", body: target.path, level: "warning", timeout: 2400 }); return; }
+      if (target.kind === "html" && !on && !sp?.machine) {
+        const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
+        const hexist = shared("herdr.fileTabs")?.[hkey];
+        if (hexist && sp?.tabs?.some(t => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
+        const hname = base(target.path) || target.path;
+        setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: target.path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
+        run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.path] });
+        return;
+      }
+      if (target.kind === "docview") {
+        const key = `${sp?.id ?? ""}\ndocview\n${on ?? ""}\n${target.path}`;
+        const existing = shared("herdr.fileTabs")?.[key];
+        if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
+        run("tab.new", { name: base(target.path) || target.path, space: sp?.id, mod: "docview", props: { file: target.path, on } });
+        return;
+      }
+      const at = target.col ? target.col - 1 : 0;
+      const select = target.line ? { line: target.line, start: at, end: at } : null;
+      const key = `${sp?.id ?? ""}\n${MOD}\n${on ?? ""}\n${target.path}`;
+      const existing = shared("herdr.fileTabs")?.[key];
+      if (existing && sp?.tabs?.some(t => t.id === existing)) {
+        if (select) setShared(OPEN, { tab: existing, path: target.path, on, at: Date.now(), select });
+        run("tab.select", { id: existing });
+        return;
+      }
+      run("tab.new", { name: base(target.path) || target.path, space: sp?.id, mod: MOD, props: { file: target.path, on, ...(select ? { select } : {}) } });
+    });
+  }
+
   // Herdr does the native hit test and places the caret, including on wrapped
   // lines. Read it after the mouse dispatch instead of guessing from pixels.
   sourceLink(d, e, cx) {
@@ -2034,7 +2131,7 @@ export default class FileEditor extends View {
       const selection = d.state.selected_range();
       if (selection.start !== selection.end) return; // a drag is not a link click
       const url = edit.urlAt(d.text, selection);
-      if (url) openWeb(url, cx);
+      if (url) this.openLinkTarget(url, d, cx);
     });
   }
 

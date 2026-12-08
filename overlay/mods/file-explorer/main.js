@@ -901,6 +901,14 @@ export default class Files extends View {
     if (!this.root) return;
     this.touchDocRecent(path);
     const abs = ops.under(this.root, path);
+    if (!this.on && docs.isExternalOnlyFile(abs)) {
+      const opener = window()?.platform === "macos" ? "open" : "xdg-open";
+      exec(opener, [abs], { timeout: 5000 }).then((r) => {
+        if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || abs, level: "error" });
+        else notify({ title: "已用系统默认软件打开", body: abs.split("/").pop(), level: "info", timeout: 1800 });
+      }, (e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
+      return;
+    }
     if (aside) {
       ops.openPane(EDITOR, focused()?.tab, { path: abs, on: this.on ?? null, temporary: false, aside: true });
       return;

@@ -1,12 +1,24 @@
 // DocView: instant Office/PDF/spreadsheet preview pane for Herdr Desktop.
 import { View, div } from "gpui-kit";
 import { Editor, EditorState, Scrollbar, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
-import { checking, focused, hc, layout, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder } from "herdr";
+import { checking, exec, focused, hc, layout, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder } from "herdr";
 import { resolveTargetMachine, shouldApplyExactUpgrade, shouldConsumeOpen } from "./core.js";
 import { address, baseName, cachedPageSync, extension, invalidateStat, isAbsolute, join, loadPreview, loadXlsxSheet, localCopy, openLocal, pageOf, pageText, pagesOf, saveToDownloads, statFile, thumbsOf } from "./engine.js";
 import { SheetView } from "./sheetview.js";
 import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
+import { autolinkMarkdown, classifyTarget } from "./link-router.js";
+
+const TERMINAL_BROWSER = "/opt/homebrew/bin/terminal-browser";
+function webTabName(url) {
+  try {
+    const u = new URL(url);
+    const tail = u.pathname && u.pathname !== "/" ? u.pathname.replace(/\/+$/, "").slice(0, 24) : "";
+    return `🌐 ${u.host}${tail}`;
+  } catch {
+    return `🌐 ${String(url).replace(/^https?:\/\//i, "").slice(0, 32)}`;
+  }
+}
 
 const SLIDES = new Set(["ppt", "pptx", "pptm", "pps", "ppsx", "odp"]);
 let copies = 0;
@@ -268,6 +280,67 @@ export default class DocView extends View {
     }
     cx.write_to_clipboard(out.join("\n") + "\n"); cmd("pane.focus", { pane: target.pane }); cmd("terminal.paste");
   }
+  openMarkdownLink(rawUrl, cx) {
+    const sp = spaces().find((s) => s.active);
+    const on = this.file?.on ?? null;
+    const target = classifyTarget(rawUrl, {
+      cwd: sp?.folder || focused()?.cwd || "",
+      baseFile: this.file?.path || "",
+      machine: on,
+    });
+    if (target.kind === "noop") return;
+    if (target.kind === "web") {
+      if (!on && !sp?.machine) {
+        const wkey = `${sp?.id ?? ""}\nweb-browser\n${target.url}`;
+        const existing = shared("herdr.webTabs")?.[wkey];
+        if (existing && sp?.tabs?.some((t) => t.id === existing)) { cmd("tab.select", { id: existing }); return; }
+        cx.spawn(async (cx) => {
+          const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);
+          if (!ok) { try { cx.open_url(target.url); } catch {} return; }
+          const name = webTabName(target.url);
+          setShared("herdr.pendingWebTab", { space: sp?.id, key: wkey, name, url: target.url, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
+          cmd("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.url] });
+        });
+        return;
+      }
+      try { cx.open_url(target.url); } catch { notify({ title: "无法打开链接", body: target.url, level: "info" }); }
+      return;
+    }
+    if (target.kind === "external-url") {
+      try { cx.open_url(target.url); } catch { notify({ title: "无法打开链接", body: target.url, level: "info" }); }
+      return;
+    }
+    if (target.kind === "external-file") {
+      if (on) { notify({ title: "远端非文本文件暂不支持外部软件打开", body: target.path, level: "info" }); return; }
+      openLocal(target.path).catch((e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
+      return;
+    }
+    cx.spawn(async () => {
+      const exists = await exec("test", ["-f", target.path], { on, timeout: 4000 }).then((r) => r.code === 0, () => false);
+      if (!exists) { notify({ title: "文件不存在", body: target.path, level: "warning", timeout: 2400 }); return; }
+      const name = baseName(target.path) || target.path;
+      if (target.kind === "html" && !on && !sp?.machine) {
+        const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
+        const hexist = shared("herdr.fileTabs")?.[hkey];
+        if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { cmd("tab.select", { id: hexist }); return; }
+        setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: target.path, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
+        cmd("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.path] });
+        return;
+      }
+      const targetMod = target.kind === "docview" ? "docview" : "file-editor";
+      const at = target.col ? target.col - 1 : 0;
+      const select = targetMod === "file-editor" && target.line ? { line: target.line, start: at, end: at } : null;
+      const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${target.path}`;
+      const existing = shared("herdr.fileTabs")?.[key];
+      if (existing && sp?.tabs?.some((t) => t.id === existing)) {
+        if (select) setShared("file-editor.open", { tab: existing, path: target.path, on, at: Date.now(), select });
+        cmd("tab.select", { id: existing });
+        return;
+      }
+      cmd("tab.new", { name, space: sp?.id, mod: targetMod, props: { file: target.path, on, ...(select ? { select } : {}) } });
+    });
+  }
+
   btn(id, label, fn, t, strong = false) {
     return div().id(id).px(8).h(24).flex().items_center().rounded(5).text_size(12).cursor_pointer()
       .when(strong, (el) => el.bg(t.accent).text_color(t.background)).when(!strong, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover)))
@@ -291,8 +364,12 @@ export default class DocView extends View {
       : p.state === "loading" ? div().flex_1().p(14).text_color(t.dim).child(`${p.label ?? "Loading"}…`)
       : p.state === "error" ? v_flex().flex_1().p(14).gap(10).items_start().text_color(t.dim).child(div().child(p.message)).child(this.btn("dv-open-err", "Open in default app", (cx) => this.act("open", cx), t))
       : p.kind === "markdown" ? (() => {
-        if (this._mdSrc !== p.text) { this._mdSrc = p.text; this._mdNorm = normalizeMarkdownForPreview(p.text); }
-        return v_flex().flex_1().min_h(0).child(div().id("docview-md-wrap").flex_1().min_h(0).overflow_y_scrollbar().px(28).py(22).child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(TextView.markdown("docview-md", this._mdNorm).selectable(true)))))
+        if (this._mdSrc !== p.text) {
+          this._mdSrc = p.text;
+          const norm = normalizeMarkdownForPreview(p.text);
+          this._mdNorm = autolinkMarkdown(norm)?.text ?? norm;
+        }
+        return v_flex().flex_1().min_h(0).child(div().id("docview-md-wrap").flex_1().min_h(0).overflow_y_scrollbar().px(28).py(22).child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(TextView.markdown("docview-md", this._mdNorm).selectable(true).on_link_click((url, cx) => this.openMarkdownLink(url, cx))))))
         .when(Boolean(p.fast || this.exactBackup), (el) => el.child(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
           .child(div().flex_1().text_color(t.dim).child(p.upgrading ? "Instant Preview · Rendering exact pages…" : "Fast Text Preview"))
           .when(Boolean(this.exactBackup), (b) => b.child(this.btn("dv-exact", "Exact Pages", (cx) => this.act("exact", cx), t, true)))
@@ -309,7 +386,7 @@ export default class DocView extends View {
           .child(this.btn("dv-reveal", "定位", (cx) => this.act("reveal", cx), t))
           .child(this.btn("dv-copy", "绝对路径", (cx) => this.act("copy", cx), t))
           .child(this.btn("dv-copy-rel", "相对路径", (cx) => this.act("copy-rel", cx), t))
-          .child(this.btn("dv-open", this.busy === "open" ? "Opening…" : "Open", (cx) => this.act("open", cx), t))
+          .child(this.btn("dv-open", this.busy === "open" ? "打开中…" : "外部打开", (cx) => this.act("open", cx), t))
           .when(Boolean(this.file?.on), (d) => d.child(this.btn("dv-dl", "Download", (cx) => this.act("download", cx), t)))))
       .child(body)
       .when(!(p.state === "ready" && (p.kind === "pages" || p.kind === "image")), (el) => el.child(this.viewer.render(false)));

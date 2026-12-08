@@ -58,7 +58,7 @@ function savedPanels() {
 
 // names: each toolbar button's width with its label (its padding, icon, gap and text at 12.5 px),
 // and with only its icon, so the squeeze makes room for Power Tools' extra buttons.
-const TOOL_WIDTH = { browser: 122, reveal: 54, copyAbs: 74, copyRel: 74, annotate: 82, editor: 71, files: 64, sessions: 68, scheduler: 68, git: 54, changes: 86 };
+const TOOL_WIDTH = { browser: 84, reveal: 54, copyAbs: 74, copyRel: 74, annotate: 82, editor: 71, files: 64, sessions: 68, scheduler: 68, git: 54, changes: 86 };
 const TOOL_ICON_WIDTH = 32;
 const EDITOR_GAP = 4;
 // names: how far (px at zoom 1) the pointer moves with a tab held before it is a drag, so a plain
@@ -451,6 +451,10 @@ export default class Tabs extends View {
     const htmlClaim = tabTools.claimPendingTab(shared("herdr.pendingHtmlTab"), allSpaces, space, fileTabs, now);
     if (htmlClaim.claimed) { fileTabs = htmlClaim.nextMap; setShared("herdr.fileTabs", fileTabs); setShared("herdr.pendingHtmlTab", null); }
     else if (htmlClaim.expired) setShared("herdr.pendingHtmlTab", null);
+    let webTabs = shared("herdr.webTabs");
+    const webClaim = tabTools.claimPendingTab(shared("herdr.pendingWebTab"), allSpaces, space, webTabs, now);
+    if (webClaim.claimed) { webTabs = webClaim.nextMap; setShared("herdr.webTabs", webTabs); setShared("herdr.pendingWebTab", null); }
+    else if (webClaim.expired) setShared("herdr.pendingWebTab", null);
     let toolTabs = shared("herdr.toolTabs");
     if (this.pendingTools.size > 0) {
       for (const [pk, pend] of [...this.pendingTools.entries()]) {
@@ -502,7 +506,8 @@ export default class Tabs extends View {
     const gitOpen = Boolean(git && selected && selectedPanes.some(p => p.mod === "git-panel"));
     const activeHtml = selected ? tabTools.activeHtmlForTab(fileTabs, selected) : null;
     const selectedTabObj = shown.find(t => t.id === selected) ?? null;
-    const isWeb = selected ? tabTools.isWebTab(selected, selectedPanes, fileTabs, selectedTabObj) : false;
+    const activeWebUrl = selected && !activeHtml ? tabTools.activeWebUrlForTab(webTabs, selected, selectedPanes, selectedTabObj) : null;
+    const isWeb = selected ? tabTools.isWebTab(selected, selectedPanes, fileTabs, selectedTabObj, webTabs) : false;
     if (isWeb && !this._annAutoStarted && !checking()) {
       this._annAutoStarted = true;
       cx.spawn(async (cx) => { await cx.sleep(0); await this.ensureAnnotatorDaemon(cx); });
@@ -511,7 +516,7 @@ export default class Tabs extends View {
       activeHtml && "reveal",
       activeHtml && "copyAbs",
       activeHtml && "copyRel",
-      activeHtml && "browser",
+      (activeHtml || activeWebUrl) && "browser",
       isWeb && "annotate",
       enabled.includes("files") && "files",
       hasSessions && "sessions",
@@ -668,8 +673,11 @@ export default class Tabs extends View {
             (_e, cx) => this.copyHtmlPath(activeHtml, space, false, cx), `复制绝对路径: ${activeHtml.path}`).mr(EDITOR_GAP))
           .child(toolButton("copy-html-rel", "相对路径", "mods/files/file.svg", false,
             (_e, cx) => this.copyHtmlPath(activeHtml, space, true, cx), "复制相对路径").mr(EDITOR_GAP))
-          .child(toolButton("open-external-browser", "Open in Browser", "mods/file-explorer/open.svg", false,
-            (_e, cx) => this.openInBrowser(activeHtml, cx), `Open ${activeHtml.path.split("/").pop()} in external browser`).mr(EDITOR_GAP)))
+          .child(toolButton("open-external-browser", "外部打开", "mods/file-explorer/open.svg", false,
+            (_e, cx) => this.openInBrowser(activeHtml, cx), `用外部默认浏览器打开 ${activeHtml.path.split("/").pop()}`).mr(EDITOR_GAP)))
+        .when(panelIcons && !activeHtml && Boolean(activeWebUrl), el => el
+          .child(toolButton("open-external-web", "外部打开", "mods/file-explorer/open.svg", false,
+            (_e, cx) => cx.open_url(activeWebUrl), `用外部默认浏览器打开 ${activeWebUrl}`).mr(EDITOR_GAP)))
         .when(panelIcons && isWeb, el => {
           const annOn = !this.annotatorHiddenTabs.has(selected);
           return el.child(toolButton("toggle-web-annotator", annOn ? "标注: 开" : "标注: 关", "mods/browser-annotator/browser.svg", annOn,
