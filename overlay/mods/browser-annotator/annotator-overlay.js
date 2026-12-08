@@ -1,7 +1,7 @@
 // Self-contained Shadow-DOM Annotator Overlay v2 injected via CDP Runtime.addBinding.
 // CSP/sandbox-proof: uses adoptedStyleSheets (works even when <style> tags are blocked) + explicit inline display/pointer-events.
 
-export const OVERLAY_VERSION = 2;
+export const OVERLAY_VERSION = 3;
 
 export const OVERLAY_SCRIPT = `(() => {
   const VERSION = ${OVERLAY_VERSION};
@@ -124,6 +124,61 @@ export const OVERLAY_SCRIPT = `(() => {
     return el.getAttribute?.("data-component") || el.getAttribute?.("data-testid") || "";
   }
 
+  function deepElementFromPoint(rootDoc, x, y, ignoreEl) {
+    let doc = rootDoc, cx = x, cy = y, offX = 0, offY = 0;
+    const prefix = [];
+    for (let depth = 0; depth < 8; depth++) {
+      let el = null;
+      try { el = doc.elementFromPoint(cx, cy); } catch { break; }
+      if (!el || el === ignoreEl) return null;
+      while (el?.shadowRoot) {
+        let inner = null;
+        try { inner = el.shadowRoot.elementFromPoint(cx, cy); } catch {}
+        if (!inner || inner === el || inner === ignoreEl) break;
+        prefix.push(cssSelector(el));
+        el = inner;
+      }
+      if (el.tagName === "IFRAME") {
+        let subDoc = null;
+        try { subDoc = el.contentDocument; } catch {}
+        if (!subDoc) {
+          const r = el.getBoundingClientRect();
+          return { el, rect: { left: r.left + offX, top: r.top + offY, width: r.width, height: r.height }, prefix: prefix.join(" >> "), opaqueIframe: true };
+        }
+        const fr = el.getBoundingClientRect();
+        prefix.push(cssSelector(el));
+        offX += fr.left;
+        offY += fr.top;
+        cx -= fr.left;
+        cy -= fr.top;
+        doc = subDoc;
+        continue;
+      }
+      const r = el.getBoundingClientRect();
+      return { el, rect: { left: r.left + offX, top: r.top + offY, width: r.width, height: r.height }, prefix: prefix.join(" >> "), offX, offY, opaqueIframe: false };
+    }
+    return null;
+  }
+
+  function buildElementPayload(el, rect, prefix = "") {
+    const win = el.ownerDocument?.defaultView || window;
+    const cs = win.getComputedStyle(el);
+    const sel = cssSelector(el);
+    return {
+      kind: "element",
+      selector: prefix ? prefix + " >> " + sel : sel,
+      tag: el.tagName.toLowerCase(),
+      id: el.id || "",
+      classes: typeof el.className === "string" ? el.className : "",
+      text: (el.innerText || el.textContent || "").trim().slice(0, 160),
+      component: detectComponent(el),
+      rect: { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) },
+      styles: { color: cs.color, background: cs.backgroundColor, fontSize: cs.fontSize, display: cs.display, padding: cs.padding, margin: cs.margin },
+      outerHtml: (el.outerHTML || "").slice(0, 500),
+      comment: "",
+    };
+  }
+
   function mount() {
     if (!document.documentElement) return false;
     if (window.__herdrAnnotatorMountedVersion === VERSION && document.querySelectorAll("#" + HOST_ID).length === 1) {
@@ -234,6 +289,23 @@ export const OVERLAY_SCRIPT = `(() => {
     const setStatus = (msg) => { statusEl.textContent = msg || ""; };
     const escHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+    let hoverState = null; // { el, offX, offY, prefix, stack: [] }
+
+    function showHoverBox(r, tagName, id, cls) {
+      hoverBox.style.display = "block";
+      hoverBox.style.left = r.left + "px"; hoverBox.style.top = r.top + "px";
+      hoverBox.style.width = r.width + "px"; hoverBox.style.height = r.height + "px";
+      const shortCls = typeof cls === "string" && cls.trim() ? "." + cls.trim().split(/\s+/).slice(0, 2).join(".") : "";
+      hoverTag.textContent = \`\${tagName}\${id ? "#" + id : shortCls} (\${Math.round(r.width)}×\${Math.round(r.height)}) · ↑↓切层级\`;
+    }
+
+    function syncChildFrames() {
+      const inspectActive = !state.hidden && state.open && state.mode === "inspect" && !state.canvasOpen;
+      document.querySelectorAll("iframe").forEach((f) => {
+        try { f.contentWindow?.postMessage({ __herdrInspectState: inspectActive }, "*"); } catch {}
+      });
+    }
+
     function applyVisibility() {
       const showPanel = !state.hidden && state.open;
       panelEl.style.display = showPanel ? "flex" : "none";
@@ -241,7 +313,8 @@ export const OVERLAY_SCRIPT = `(() => {
       pinsEl.style.display = state.hidden ? "none" : "block";
       fabWrap.style.display = !state.hidden && !state.open ? "inline-flex" : "none";
       canvasWrap.style.display = state.canvasOpen ? "flex" : "none";
-      if (!showPanel || state.canvasOpen) hoverBox.style.display = "none";
+      if (!showPanel || state.canvasOpen) { hoverBox.style.display = "none"; hoverState = null; }
+      syncChildFrames();
     }
 
     function applyView() {
@@ -428,41 +501,93 @@ export const OVERLAY_SCRIPT = `(() => {
       else if (ev.key === "Escape") { ev.preventDefault(); closeTextPop(); }
     });
 
-    document.addEventListener("mousemove", (ev) => {
+    function pushElementAnnotation(item) {
+      state.annotations.push(item);
+      renderPinsAndList();
+      setTimeout(() => listEl.querySelectorAll("textarea")[state.annotations.length - 1]?.focus(), 20);
+    }
+
+    function stepHoverHierarchy(dir) {
+      if (!hoverState?.el) return false;
+      if (dir < 0) {
+        const p = hoverState.el.parentElement;
+        if (!p || p === document.documentElement) return false;
+        hoverState.stack.push(hoverState.el);
+        hoverState.el = p;
+      } else {
+        const next = hoverState.stack.pop() || hoverState.el.firstElementChild;
+        if (!next) return false;
+        hoverState.el = next;
+      }
+      const r = hoverState.el.getBoundingClientRect();
+      showHoverBox({ left: r.left + hoverState.offX, top: r.top + hoverState.offY, width: r.width, height: r.height },
+        hoverState.el.tagName.toLowerCase(), hoverState.el.id || "", typeof hoverState.el.className === "string" ? hoverState.el.className : "");
+      return true;
+    }
+
+    window.addEventListener("message", (ev) => {
+      const d = ev.data;
+      if (!d || typeof d !== "object" || !d.__herdrChildPick) return;
+      const frameEl = [...document.querySelectorAll("iframe")].find((f) => f.contentWindow === ev.source);
+      if (d.__herdrChildPick === "hello") {
+        syncChildFrames();
+        return;
+      }
       if (!state.open || state.mode !== "inspect" || state.canvasOpen) { hoverBox.style.display = "none"; return; }
+      const fRect = frameEl ? frameEl.getBoundingClientRect() : { left: 0, top: 0 };
+      if (d.__herdrChildPick === "leave") { hoverBox.style.display = "none"; return; }
+      if (d.__herdrChildPick === "hover" && d.rect) {
+        hoverState = null;
+        showHoverBox(
+          { left: fRect.left + d.rect.left, top: fRect.top + d.rect.top, width: d.rect.width, height: d.rect.height },
+          d.tag || "div", d.id || "", d.classes || "",
+        );
+        return;
+      }
+      if (d.__herdrChildPick === "pick" && d.item) {
+        const prefix = frameEl ? cssSelector(frameEl) : "iframe";
+        const item = {
+          ...d.item,
+          selector: prefix + " >> " + (d.item.selector || d.item.tag || "div"),
+          rect: d.item.rect
+            ? {
+              x: Math.round(fRect.left + d.item.rect.x),
+              y: Math.round(fRect.top + d.item.rect.y),
+              w: Math.round(d.item.rect.w),
+              h: Math.round(d.item.rect.h),
+            }
+            : null,
+        };
+        pushElementAnnotation(item);
+      }
+    }, sig ? { signal: sig } : undefined);
+
+    document.addEventListener("mousemove", (ev) => {
+      if (!state.open || state.mode !== "inspect" || state.canvasOpen) { hoverBox.style.display = "none"; hoverState = null; return; }
       if (ev.composedPath?.().includes(host)) { hoverBox.style.display = "none"; return; }
-      const el = document.elementFromPoint(ev.clientX, ev.clientY);
-      if (!el || el === host) { hoverBox.style.display = "none"; return; }
-      const r = el.getBoundingClientRect();
-      hoverBox.style.display = "block";
-      hoverBox.style.left = r.left + "px"; hoverBox.style.top = r.top + "px";
-      hoverBox.style.width = r.width + "px"; hoverBox.style.height = r.height + "px";
-      hoverTag.textContent = \`\${el.tagName.toLowerCase()}\${el.id ? "#" + el.id : ""} (\${Math.round(r.width)}×\${Math.round(r.height)})\`;
+      const hit = deepElementFromPoint(document, ev.clientX, ev.clientY, host);
+      if (!hit || hit.opaqueIframe) { if (!hit) hoverBox.style.display = "none"; return; }
+      hoverState = { el: hit.el, offX: hit.offX || 0, offY: hit.offY || 0, prefix: hit.prefix || "", stack: [] };
+      showHoverBox(hit.rect, hit.el.tagName.toLowerCase(), hit.el.id || "", typeof hit.el.className === "string" ? hit.el.className : "");
     }, sig ? { capture: true, signal: sig } : true);
+
+    document.addEventListener("wheel", (ev) => {
+      if (!state.open || state.mode !== "inspect" || state.canvasOpen || !ev.altKey) return;
+      if (stepHoverHierarchy(ev.deltaY < 0 ? -1 : 1)) { ev.preventDefault(); ev.stopPropagation(); }
+    }, sig ? { capture: true, passive: false, signal: sig } : { capture: true, passive: false });
 
     document.addEventListener("click", (ev) => {
       if (!state.open || state.mode !== "inspect" || state.canvasOpen) return;
       if (ev.composedPath?.().includes(host)) return;
+      const hit = deepElementFromPoint(document, ev.clientX, ev.clientY, host);
+      if (!hit || hit.opaqueIframe) return;
       ev.preventDefault(); ev.stopPropagation();
-      const el = document.elementFromPoint(ev.clientX, ev.clientY);
-      if (!el || el === host) return;
-      const r = el.getBoundingClientRect();
-      const cs = getComputedStyle(el);
-      state.annotations.push({
-        kind: "element",
-        selector: cssSelector(el),
-        tag: el.tagName.toLowerCase(),
-        id: el.id || "",
-        classes: typeof el.className === "string" ? el.className : "",
-        text: (el.innerText || el.textContent || "").trim().slice(0, 160),
-        component: detectComponent(el),
-        rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
-        styles: { color: cs.color, background: cs.backgroundColor, fontSize: cs.fontSize, display: cs.display, padding: cs.padding, margin: cs.margin },
-        outerHtml: (el.outerHTML || "").slice(0, 500),
-        comment: "",
-      });
-      renderPinsAndList();
-      setTimeout(() => listEl.querySelectorAll("textarea")[state.annotations.length - 1]?.focus(), 20);
+      const chosen = hoverState?.el || hit.el;
+      const rawR = chosen.getBoundingClientRect();
+      const offX = hoverState ? hoverState.offX : (hit.offX || 0);
+      const offY = hoverState ? hoverState.offY : (hit.offY || 0);
+      const pref = hoverState ? hoverState.prefix : (hit.prefix || "");
+      pushElementAnnotation(buildElementPayload(chosen, { left: rawR.left + offX, top: rawR.top + offY, width: rawR.width, height: rawR.height }, pref));
     }, sig ? { capture: true, signal: sig } : true);
 
     root.addEventListener("click", async (ev) => {
@@ -472,7 +597,8 @@ export const OVERLAY_SCRIPT = `(() => {
       if (mode) {
         state.mode = mode;
         root.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("on", b.getAttribute("data-mode") === mode));
-        if (mode !== "inspect") hoverBox.style.display = "none";
+        if (mode !== "inspect") { hoverBox.style.display = "none"; hoverState = null; }
+        syncChildFrames();
         return;
       }
       const tool = btn.getAttribute("data-tool");
@@ -537,6 +663,8 @@ export const OVERLAY_SCRIPT = `(() => {
       if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.code === "KeyA") {
         ev.preventDefault();
         window.__herdrAnnotatorSetVisibility(state.hidden || !state.open ? "expand" : "collapse");
+      } else if (state.open && state.mode === "inspect" && !state.canvasOpen && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+        if (stepHoverHierarchy(ev.key === "ArrowUp" ? -1 : 1)) { ev.preventDefault(); ev.stopPropagation(); }
       } else if (ev.key === "Escape") {
         if (state.pendingTextPt) closeTextPop();
         else if (state.canvasOpen) { state.canvasOpen = false; applyVisibility(); }
@@ -576,5 +704,151 @@ export const OVERLAY_SCRIPT = `(() => {
     };
     document.addEventListener("DOMContentLoaded", () => { mount(); }, preAc ? { once: true, signal: preAc.signal } : { once: true });
   }
-  return "injected-v2";
+  return "injected-v3";
+})();`;
+
+export const CHILD_FRAME_PICKER_SCRIPT = `(() => {
+  const VERSION = ${OVERLAY_VERSION};
+  if (window === window.top) return "top-frame-skip";
+  if (window.__herdrChildPickerVersion === VERSION) {
+    try { window.top.postMessage({ __herdrChildPick: "hello" }, "*"); } catch {}
+    return "child-already-loaded";
+  }
+  try { window.__herdrChildPickerCleanup?.(); } catch {}
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  const sig = ac?.signal;
+  window.__herdrChildPickerCleanup = () => { try { ac?.abort(); } catch {} };
+  window.__herdrChildPickerVersion = VERSION;
+
+  let active = false;
+  let currentEl = null;
+  let childStack = [];
+
+  function cssSel(el) {
+    if (!el || el.nodeType !== 1) return "";
+    const esc = (s) => (window.CSS?.escape ? CSS.escape(s) : s);
+    if (el.id) return "#" + esc(el.id);
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 5) {
+      let seg = cur.tagName.toLowerCase();
+      if (cur.id) { parts.unshift("#" + esc(cur.id)); break; }
+      const cls = [...(cur.classList || [])].filter((c) => c && !/^(hover|focus|active)$/.test(c)).slice(0, 2);
+      if (cls.length) seg += "." + cls.map(esc).join(".");
+      const parent = cur.parentElement;
+      if (parent) {
+        const same = [...parent.children].filter((x) => x.tagName === cur.tagName);
+        if (same.length > 1) seg += ":nth-of-type(" + (same.indexOf(cur) + 1) + ")";
+      }
+      parts.unshift(seg);
+      cur = parent;
+    }
+    return parts.join(" > ");
+  }
+
+  function deepHit(x, y) {
+    let el = document.elementFromPoint(x, y);
+    while (el?.shadowRoot) {
+      let inner = null;
+      try { inner = el.shadowRoot.elementFromPoint(x, y); } catch {}
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  }
+
+  function emitHover(el) {
+    if (!el || el.nodeType !== 1) return;
+    const r = el.getBoundingClientRect();
+    try {
+      window.top.postMessage({
+        __herdrChildPick: "hover",
+        rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+        tag: el.tagName.toLowerCase(),
+        id: el.id || "",
+        classes: typeof el.className === "string" ? el.className : "",
+        selector: cssSel(el),
+      }, "*");
+    } catch {}
+  }
+
+  function stepHierarchy(dir) {
+    if (!currentEl) return false;
+    if (dir < 0) {
+      const p = currentEl.parentElement;
+      if (!p || p === document.documentElement) return false;
+      childStack.push(currentEl);
+      currentEl = p;
+    } else {
+      const next = childStack.pop() || currentEl.firstElementChild;
+      if (!next) return false;
+      currentEl = next;
+    }
+    emitHover(currentEl);
+    return true;
+  }
+
+  window.addEventListener("message", (ev) => {
+    const d = ev.data;
+    if (d && typeof d === "object" && typeof d.__herdrInspectState === "boolean") {
+      active = d.__herdrInspectState;
+      if (!active) { currentEl = null; childStack = []; }
+    }
+  }, sig ? { signal: sig } : undefined);
+
+  document.addEventListener("mousemove", (ev) => {
+    if (!active) return;
+    const el = deepHit(ev.clientX, ev.clientY);
+    if (!el) return;
+    currentEl = el;
+    childStack = [];
+    emitHover(el);
+  }, sig ? { capture: true, signal: sig } : true);
+
+  document.addEventListener("mouseleave", () => {
+    if (!active) return;
+    try { window.top.postMessage({ __herdrChildPick: "leave" }, "*"); } catch {}
+  }, sig ? { signal: sig } : undefined);
+
+  document.addEventListener("keydown", (ev) => {
+    if (!active) return;
+    if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
+      if (stepHierarchy(ev.key === "ArrowUp" ? -1 : 1)) { ev.preventDefault(); ev.stopPropagation(); }
+    }
+  }, sig ? { capture: true, signal: sig } : true);
+
+  document.addEventListener("wheel", (ev) => {
+    if (!active || !ev.altKey) return;
+    if (stepHierarchy(ev.deltaY < 0 ? -1 : 1)) { ev.preventDefault(); ev.stopPropagation(); }
+  }, sig ? { capture: true, passive: false, signal: sig } : { capture: true, passive: false });
+
+  document.addEventListener("click", (ev) => {
+    if (!active) return;
+    const el = currentEl || deepHit(ev.clientX, ev.clientY);
+    if (!el) return;
+    ev.preventDefault(); ev.stopPropagation();
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    try {
+      window.top.postMessage({
+        __herdrChildPick: "pick",
+        item: {
+          kind: "element",
+          selector: cssSel(el),
+          tag: el.tagName.toLowerCase(),
+          id: el.id || "",
+          classes: typeof el.className === "string" ? el.className : "",
+          text: (el.innerText || el.textContent || "").trim().slice(0, 160),
+          component: el.getAttribute?.("data-component") || el.getAttribute?.("data-testid") || "",
+          rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+          styles: { color: cs.color, background: cs.backgroundColor, fontSize: cs.fontSize, display: cs.display, padding: cs.padding, margin: cs.margin },
+          outerHtml: (el.outerHTML || "").slice(0, 500),
+          comment: "",
+        },
+      }, "*");
+    } catch {}
+  }, sig ? { capture: true, signal: sig } : true);
+
+  try { window.top.postMessage({ __herdrChildPick: "hello" }, "*"); } catch {}
+  return "child-injected-v3";
 })();`;

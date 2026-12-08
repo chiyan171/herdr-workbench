@@ -96,6 +96,7 @@ export async function around(root, on) {
 // The ops that only look, resolve an in-progress state, or manage linked worktrees safely.
 const HARMLESS = new Set([
   "fetch", "state-abort", "state-continue",
+  "branch-unset-upstream", "prune-gone-branches",
   "worktree-add", "worktree-remove", "worktree-lock", "worktree-unlock",
   "worktree-move", "worktree-prune", "worktree-repair",
 ]);
@@ -197,6 +198,24 @@ export async function perform(r) {
         return done(result, "The branch could not be deleted");
       }
       case "branch-force-delete": return done(await write(["branch", "-D", "--", r.name]), "The branch could not be deleted");
+      case "branch-unset-upstream": return done(await write(["branch", "--unset-upstream", "--", r.name]), "Could not unset upstream", `已取消 ${r.name} 的失效上游跟踪`);
+      case "prune-gone-branches": {
+        const listRes = await git(["for-each-ref", "--format=%(refname:short)%09%(upstream:track)%09%(HEAD)", "refs/heads"]);
+        if (listRes.code !== 0) return done(listRes, "Could not list local branches");
+        let deleted = 0, untracked = 0;
+        for (const line of String(listRes.stdout || "").split("\n")) {
+          if (!line.trim()) continue;
+          const [bName, track = "", headMark = ""] = line.split("\t");
+          if (!bName || !track.includes("gone")) continue;
+          if (headMark !== "*") {
+            const del = await write(["branch", "-d", "--", bName]);
+            if (del.code === 0) { deleted++; continue; }
+          }
+          const unset = await write(["branch", "--unset-upstream", "--", bName]);
+          if (unset.code === 0) untracked++;
+        }
+        return { note: `已清理 ${deleted} 个已合并分支，取消 ${untracked} 个未合并/当前分支的失效跟踪` };
+      }
       case "branch-rename": return done(await write(["branch", "-m", "--", r.oldName, r.name]), "The branch could not be renamed");
       case "remote-delete": return done(await net(["push", r.remote, "--delete", r.branch]), "The remote branch could not be deleted");
       case "merge": return done(await write(["merge", "--no-edit", r.ref]), "The merge failed");

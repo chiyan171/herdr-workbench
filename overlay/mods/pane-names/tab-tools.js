@@ -1,0 +1,242 @@
+// Pure, zero-dependency toolbar tool-tab state machine & O(P) pane indexing for tabs-names.
+
+export const TOOL_SPEC = {
+  editor: { name: "Editor", mod: "file-editor" },
+  git: { name: "Git", mod: "git-panel" },
+  sessions: { name: "Sessions", mod: "session-manager" },
+  scheduler: { name: "Scheduler", mod: "scheduler" },
+  browser: { name: "Browser", mod: "browser-annotator" },
+};
+export const PENDING_CREATE_MS = 1200;
+export const PENDING_CLAIM_MS = 10000;
+
+export const isHtml = (p) => /\.html?$/i.test(String(p ?? ""));
+
+export function activeHtmlForTab(fileTabs, tabId) {
+  if (!tabId || !fileTabs || typeof fileTabs !== "object") return null;
+  for (const [k, tid] of Object.entries(fileTabs)) {
+    if (tid !== tabId) continue;
+    const parts = k.split("\n");
+    if (parts.length === 3 && parts[1] === "html-browser" && parts[2]) return { path: parts[2], on: null };
+    if (parts.length >= 4 && parts[1] === "file-editor") {
+      const path = parts.slice(3).join("\n");
+      if (isHtml(path)) return { path, on: parts[2] || null };
+    }
+  }
+  return null;
+}
+
+const WEB_URL_RE = /(?:https?:\/\/|localhost:\d+|127\.0\.0\.1(?::\d+)?|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|www\.[a-z0-9-]+\.[a-z]{2,})/i;
+const FULL_HTTP_RE = /https?:\/\/[^\s"'<>]+/i;
+
+export function activeWebUrlForTab(webTabs, tabId, selectedPanes = [], selectedTab = null) {
+  if (!tabId) return null;
+  if (webTabs && typeof webTabs === "object") {
+    for (const [k, tid] of Object.entries(webTabs)) {
+      if (tid !== tabId) continue;
+      const parts = k.split("\n");
+      if (parts.length >= 3 && parts[1] === "web-browser") {
+        const u = parts.slice(2).join("\n").trim();
+        if (u) return u;
+      }
+    }
+  }
+  if (Array.isArray(selectedPanes)) {
+    for (let i = 0; i < selectedPanes.length; i++) {
+      const p = selectedPanes[i];
+      if (!p) continue;
+      if (typeof p.url === "string" && /^https?:\/\//i.test(p.url.trim())) return p.url.trim();
+      const argStr = [
+        ...(Array.isArray(p.argv) ? p.argv : []),
+        ...(Array.isArray(p.foreground?.argv) ? p.foreground.argv : []),
+      ].join(" ");
+      const m = FULL_HTTP_RE.exec(argStr);
+      if (m) return m[0];
+    }
+  }
+  if (typeof selectedTab?.name === "string") {
+    const m = FULL_HTTP_RE.exec(selectedTab.name);
+    if (m) return m[0];
+  }
+  return null;
+}
+
+export function isWebTab(selectedTabId, selectedPanes, fileTabs, selectedTab = null, webTabs = null) {
+  if (!selectedTabId) return false;
+  if (activeHtmlForTab(fileTabs, selectedTabId)) return true;
+  if (activeWebUrlForTab(webTabs, selectedTabId, selectedPanes, selectedTab)) return true;
+  if (selectedTab && typeof selectedTab.name === "string" && (selectedTab.name.startsWith("🌐 ") || WEB_URL_RE.test(selectedTab.name))) return true;
+  if (!Array.isArray(selectedPanes)) return false;
+  for (let i = 0; i < selectedPanes.length; i++) {
+    const p = selectedPanes[i];
+    if (!p) continue;
+    const key = String(p.program?.key ?? "").toLowerCase();
+    const name = String(p.program?.name ?? "").toLowerCase();
+    const mod = String(p.mod ?? "").toLowerCase();
+    if (key.includes("terminal-browser") || name.includes("terminal-browser") || key === "browser" || mod === "browser" || mod === "webview") return true;
+    if (typeof p.url === "string" && p.url.trim()) return true;
+    const argv = Array.isArray(p.argv) ? p.argv.join(" ") : "";
+    const fgArgv = Array.isArray(p.foreground?.argv) ? p.foreground.argv.join(" ") : "";
+    if (argv.includes("terminal-browser") || fgArgv.includes("terminal-browser")) return true;
+    if (typeof p.title === "string" && (p.title.startsWith("🌐 ") || WEB_URL_RE.test(p.title))) return true;
+  }
+  return false;
+}
+
+export function extractWebMatchHint(activeHtml, selectedPanes, selectedTab = null) {
+  let urlMatch = activeHtml?.path ? activeHtml.path.split("/").pop() : "";
+  let titleMatch = "";
+  if (Array.isArray(selectedPanes)) {
+    for (let i = 0; i < selectedPanes.length; i++) {
+      const p = selectedPanes[i];
+      if (!p) continue;
+      if (!urlMatch && typeof p.url === "string" && p.url.trim()) urlMatch = p.url.trim();
+      const argStr = [
+        ...(Array.isArray(p.argv) ? p.argv : []),
+        ...(Array.isArray(p.foreground?.argv) ? p.foreground.argv : []),
+      ].join(" ");
+      if (!urlMatch) {
+        const m = WEB_URL_RE.exec(argStr);
+        if (m) urlMatch = m[0];
+      }
+      if (!titleMatch && typeof p.title === "string" && p.title.trim()) {
+        titleMatch = p.title.replace(/^🌐\s*/, "").trim();
+      }
+    }
+  }
+  if (!titleMatch && typeof selectedTab?.name === "string" && selectedTab.name.trim()) {
+    titleMatch = selectedTab.name.replace(/^🌐\s*/, "").trim();
+  }
+  return { urlMatch, titleMatch };
+}
+
+export function indexPanesByTab(allPanes) {
+  const map = new Map();
+  if (!Array.isArray(allPanes)) return map;
+  for (let i = 0; i < allPanes.length; i++) {
+    const p = allPanes[i];
+    if (!p?.tab) continue;
+    let list = map.get(p.tab);
+    if (!list) { list = []; map.set(p.tab, list); }
+    list.push(p);
+  }
+  return map;
+}
+
+export function resolveSpaceFolder(space, allPanes, focus) {
+  const panesArr = Array.isArray(allPanes) ? allPanes : [];
+  const pane = focus?.pane ? panesArr.find((p) => p.pane === focus.pane) : null;
+  const on = focus?.pane === null
+    ? (focus.terminal?.includes("/") ? focus.terminal.split("/")[0] : null)
+    : (space?.machine ?? null);
+  let cwd = (!pane?.mod && pane?.cwd) || focus?.cwd || null;
+  if (!cwd) {
+    const tabId = pane?.tab ?? focus?.tab ?? null;
+    const spaceTabs = new Set((space?.tabs ?? []).map((t) => t.id));
+    const term = panesArr.find((p) => p.terminal && p.cwd && p.tab === tabId)
+      ?? panesArr.find((p) => p.terminal && p.cwd && spaceTabs.has(p.tab));
+    cwd = term?.cwd ?? space?.folder ?? null;
+  }
+  return { cwd, on: on ?? null };
+}
+
+export function findToolTab(kind, space, panesByTab, fileTabs, toolTabs) {
+  const spec = TOOL_SPEC[kind];
+  if (!spec || !space || !Array.isArray(space.tabs) || space.tabs.length === 0) return null;
+  const tabSet = new Set(space.tabs.map((t) => t.id));
+  const fileTabIds = new Set(Object.values(fileTabs ?? {}));
+  const key = `${space.id}\n${kind}`;
+  const tracked = toolTabs?.[key];
+  if (tracked && tabSet.has(tracked)) {
+    const tp = panesByTab?.get(tracked) ?? [];
+    if (tp.length === 0 || tp.some((p) => p.mod === spec.mod)) return tracked;
+  }
+  for (let i = 0; i < space.tabs.length; i++) {
+    const tab = space.tabs[i];
+    const tid = tab.id;
+    if (kind === "editor" && fileTabIds.has(tid)) continue;
+    const tp = panesByTab?.get(tid);
+    if (tp && tp.some((p) => p.mod === spec.mod)) return tid;
+  }
+  // Fallback: match inactive mod tab by its exact spec.name when it has no terminal panes
+  for (let i = 0; i < space.tabs.length; i++) {
+    const tab = space.tabs[i];
+    const tid = tab.id;
+    if (kind === "editor" && fileTabIds.has(tid)) continue;
+    const tp = panesByTab?.get(tid) ?? [];
+    const hasTerminal = tp.some((p) => Boolean(p.terminal)) || (Array.isArray(tab.terminals) && tab.terminals.length > 0);
+    if (!hasTerminal && tab.name === spec.name) return tid;
+  }
+  return null;
+}
+
+export function decideToolAction({
+  kind, space, selectedTabId, panesByTab, allPanes, focus, fileTabs, toolTabs,
+  lastReturnTab = null, command = "toggle", now = Date.now(), pendingCreate = null,
+}) {
+  const spec = TOOL_SPEC[kind];
+  if (!spec || !space || !Array.isArray(space.tabs)) return { action: "noop" };
+  const existing = findToolTab(kind, space, panesByTab, fileTabs, toolTabs);
+  if (existing) {
+    if (existing !== selectedTabId) return { action: "select", tabId: existing };
+    if (command === "open") return { action: "focus", tabId: existing };
+    const back = (lastReturnTab && lastReturnTab !== existing && space.tabs.some((t) => t.id === lastReturnTab))
+      ? lastReturnTab
+      : (space.tabs.find((t) => t.id !== existing)?.id ?? null);
+    return back ? { action: "return", tabId: back } : { action: "noop" };
+  }
+  if (pendingCreate && pendingCreate.space === space.id && pendingCreate.kind === kind && now - (pendingCreate.at ?? 0) < PENDING_CREATE_MS) {
+    return { action: "noop" };
+  }
+  let props;
+  if (kind === "editor") {
+    props = { workspace: space.id };
+  } else if (kind === "sessions" || kind === "scheduler" || kind === "browser") {
+    const { cwd } = resolveSpaceFolder(space, allPanes, focus);
+    props = { standalone: true, bare: true, space: space.id, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };
+  } else {
+    const { cwd, on } = resolveSpaceFolder(space, allPanes, focus);
+    props = { standalone: true, bare: true, space: space.id, on, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };
+  }
+  return {
+    action: "create",
+    key: `${space.id}\n${kind}`,
+    name: spec.name,
+    mod: spec.mod,
+    props,
+    before: space.tabs.map((t) => t.id),
+  };
+}
+
+export function claimPendingTab(pending, allSpaces, space, currentMap, now = Date.now()) {
+  if (!pending) return { claimed: false, expired: false, nextMap: null, tabId: null };
+  if (now - (pending.at ?? 0) > PENDING_CLAIM_MS) return { claimed: false, expired: true, nextMap: null, tabId: null };
+  if (!space || pending.space !== space.id) return { claimed: false, expired: false, nextMap: null, tabId: null };
+  const shown = space.tabs ?? [];
+  const before = new Set(pending.before ?? []);
+  const created = shown.find((t) => !before.has(t.id) && t.name === pending.name) ?? shown.find((t) => !before.has(t.id));
+  if (!created) return { claimed: false, expired: false, nextMap: null, tabId: null };
+  const valid = new Set((allSpaces ?? []).flatMap((s) => (s.tabs ?? []).map((t) => t.id)));
+  const nextMap = {};
+  for (const [k, tid] of Object.entries(currentMap ?? {})) if (valid.has(tid)) nextMap[k] = tid;
+  nextMap[pending.key] = created.id;
+  return { claimed: true, expired: false, nextMap, tabId: created.id };
+}
+
+export function isStandaloneGitVisible(standalone, activeSpace, allPanes, ownTabId = null) {
+  if (!standalone) return null;
+  if (!activeSpace) return false;
+  const activeTab = activeSpace.tabs?.find((t) => t.active)?.id;
+  if (!activeTab) return false;
+  if (ownTabId) return activeTab === ownTabId;
+  return Array.isArray(allPanes) && allPanes.some((p) => p.tab === activeTab && p.mod === "git-panel");
+}
+
+export function computeRelativePath(filePath, rootPath) {
+  const f = String(filePath ?? "").trim().replace(/\/+$/, "") || (String(filePath ?? "").trim().startsWith("/") ? "/" : "");
+  const r = String(rootPath ?? "").trim().replace(/\/+$/, "") || (String(rootPath ?? "").trim().startsWith("/") ? "/" : "");
+  if (!f || !r) return null;
+  if (f === r) return "";
+  if (r === "/") return f.startsWith("/") ? f.slice(1) : null;
+  return f.startsWith(`${r}/`) ? f.slice(r.length + 1) : null;
+}

@@ -14,9 +14,10 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home, layout, shared, spaces } from "herdr";
+import { appHome, checking, exec, focused, home, layout, notify, panes, props, readTextFile, run, setShared, shared, spaces, theme } from "herdr";
 // names: a made-up folder, branch and name while shared `names.hidden` is on.
 import * as alias from "./alias.js";
+import * as tabTools from "./tab-tools.js";
 
 // names: where the layout puts the header, for the side-button target below. Match the first
 // visible tab frame, including the active child of a stack.
@@ -84,7 +85,132 @@ function terminalHistoryTarget(bottom) {
 }
 
 export default class Pane extends View {
-  init() { this.hovered = false; }
+  init() {
+    this.hovered = false;
+    this.annotatorHiddenTabs = new Set();
+    this._annBooting = null;
+    this._annAutoStarted = false;
+  }
+
+  openInBrowser(html, cx) {
+    if (!html?.path) return;
+    if (!html.on) {
+      exec("open", [html.path], { timeout: 5000 }).then((r) => {
+        if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || html.path, level: "error" });
+      }, (e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
+      return;
+    }
+    cx.spawn(async (cx) => {
+      try {
+        const st = JSON.parse(await readTextFile(`${appHome()}/data/file-editor-preview/html-daemon.json`));
+        const r = await fetch(`http://127.0.0.1:${st.port}/browse`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-herdr-token": st.token },
+          body: JSON.stringify({ path: html.path, on: html.on }),
+        });
+        const d = await r.json();
+        if (!r.ok || !d?.url) throw new Error(d?.error || `HTTP ${r.status}`);
+        cx.open_url(d.url);
+      } catch (e) {
+        notify({ title: "远端 HTML 外部打开失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  revealHtmlInFiles(html, tabId) {
+    if (!html?.path) return;
+    setShared("file-explorer.reveal", { tab: tabId || null, path: html.path, on: html.on ?? null, at: Date.now() });
+    run("layout.select", { stack: "panel-body", child: "files" });
+    run("layout.show", { id: "panel" });
+  }
+
+  copyHtmlPath(html, space, relative, cx) {
+    if (!html?.path) return;
+    if (!relative) {
+      cx.write_to_clipboard(html.path);
+      notify({ title: "已复制绝对路径", body: html.path, level: "info", timeout: 2000 });
+      return;
+    }
+    const rel = tabTools.computeRelativePath(html.path, space?.folder || focused()?.cwd || "");
+    if (rel) {
+      cx.write_to_clipboard(rel);
+      notify({ title: "已复制相对路径", body: rel, level: "info", timeout: 2000 });
+    } else {
+      cx.write_to_clipboard(html.path);
+      notify({ title: "不在当前项目目录，已复制绝对路径", body: html.path, level: "info", timeout: 2200 });
+    }
+  }
+
+  async ensureAnnotatorDaemon(cx) {
+    const sf = `${appHome()}/data/browser-annotator/daemon.json`;
+    const check = async () => {
+      try {
+        const raw = await readTextFile(sf);
+        if (!raw) return null;
+        const st = JSON.parse(raw);
+        if (!st?.port || !st?.token) return null;
+        const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-annotator-token": st.token } });
+        return r.ok ? st : null;
+      } catch { return null; }
+    };
+    const live = await check();
+    if (live) return live;
+    if (!this._annBooting) {
+      this._annBooting = (async () => {
+        const dataRoot = `${appHome()}/data/browser-annotator`;
+        const script = `${appHome()}/mods/browser-annotator/annotator-daemon.mjs`;
+        await exec("sh", ["-c", 'mkdir -p "$2" && NODE=$(command -v node 2>/dev/null || echo /opt/homebrew/bin/node) && nohup "$NODE" "$1" "$3" "$2" </dev/null >/dev/null 2>&1 &', "ann", script, dataRoot, sf], { timeout: 5000 }).catch(() => {});
+        for (let i = 0; i < 20; i++) {
+          const ok = await check();
+          if (ok) return ok;
+          await cx.sleep(80);
+        }
+        return null;
+      })().finally(() => { this._annBooting = null; });
+    }
+    return this._annBooting;
+  }
+
+  toggleWebAnnotator(tabId, paneHtml, paneObj, tabObj, cx) {
+    if (!tabId) return;
+    const nextOn = this.annotatorHiddenTabs.has(tabId);
+    if (nextOn) this.annotatorHiddenTabs.delete(tabId);
+    else this.annotatorHiddenTabs.add(tabId);
+    cx.notify();
+    const { urlMatch, titleMatch } = tabTools.extractWebMatchHint(paneHtml, [paneObj], tabObj);
+    cx.spawn(async (cx) => {
+      try {
+        const st = await this.ensureAnnotatorDaemon(cx);
+        if (!st) throw new Error("annotator-daemon 启动失败");
+        const r = await fetch(`http://127.0.0.1:${st.port}/visibility`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-annotator-token": st.token },
+          body: JSON.stringify({ urlMatch, titleMatch, mode: nextOn ? "expand" : "hide" }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d?.error || `HTTP ${r.status}`);
+        notify({
+          title: nextOn ? "已开启网页标注" : "已关闭本页标注",
+          body: nextOn ? "可在页面内点选元素（↑↓切换层级）或截图涂鸦提交给 Agent" : "按 ⌥A / Alt+A 或再次点击按钮可随时恢复",
+          level: "info",
+          timeout: 2200,
+        });
+      } catch (e) {
+        notify({ title: "切换网页标注失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  actionPill(t, id, label, iconPath, active, tip, action) {
+    return h_flex().id(id).h(22).px(7).gap(4).flex_none().items_center().rounded(5).cursor_pointer()
+      .text_size(11.5).tooltip(tip)
+      .when(active, el => el.bg(t.selected).text_color(t.foreground))
+      .when(!active, el => el.text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((e, cx) => { cx.stop_propagation(); action(e, cx); })
+      .child(svg(iconPath).size(12).flex_none())
+      .child(label);
+  }
 
   button(t, id, icon, command, args) {
     return div()
@@ -100,7 +226,7 @@ export default class Pane extends View {
       .child(svg(`mods/pane-names/${icon}.svg`).size(14));
   }
 
-  render() {
+  render(cx) {
     const pane = props()?.pane;
     // names: the opt-in for the side-button target.
     const terminalHistory = props()?.terminalHistory === true;
@@ -116,11 +242,23 @@ export default class Pane extends View {
     // names: never the terminal's own title while hidden; a mod pane's name stays.
     const hidden = shared("names.hidden") === true;
     const name = !hidden || !p.terminal ? real : p.name ? alias.label(p.name, p.program?.name) : p.program?.name || "terminal";
-    const where = hidden ? alias.path(p.cwd, home(), spaces().find((s) => s.tabs?.some((c) => c.id === p.tab))?.name) : folder(p.cwd);
+    const space = spaces().find((s) => s.tabs?.some((c) => c.id === p.tab)) ?? null;
+    const tabObj = space?.tabs?.find((c) => c.id === p.tab) ?? null;
+    const where = hidden ? alias.path(p.cwd, home(), space?.name) : folder(p.cwd);
     const branch = hidden ? alias.branch(p.branch) : p.branch;
     const bottom = paneFrame(layout())?.header?.position === "bottom";
     const pic = icon(p.program, 14, p.focused ? t.foreground : t.dim);
     const st = p.status;
+    const fileTabs = shared("herdr.fileTabs");
+    const webTabs = shared("herdr.webTabs");
+    const paneHtml = !p.mod ? tabTools.activeHtmlForTab(fileTabs, p.tab) : null;
+    const paneWebUrl = !p.mod && !paneHtml ? tabTools.activeWebUrlForTab(webTabs, p.tab, [p], tabObj) : null;
+    const isWeb = !p.mod && (Boolean(paneHtml) || Boolean(paneWebUrl) || tabTools.isWebTab(p.tab, [p], fileTabs, tabObj, webTabs));
+    if (isWeb && !this._annAutoStarted && !checking()) {
+      this._annAutoStarted = true;
+      cx.spawn(async (cx) => { await cx.sleep(0); await this.ensureAnnotatorDaemon(cx); });
+    }
+    const annOn = isWeb && !this.annotatorHiddenTabs.has(p.tab);
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
@@ -146,6 +284,21 @@ export default class Pane extends View {
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
+      .when(Boolean(paneHtml), el => el
+        .child(this.actionPill(t, `reveal-active-html-${pane}`, "定位", "mods/file-explorer/reveal.svg", false,
+          `在 Files 侧边栏中定位 ${paneHtml.path.split("/").pop()}`, () => this.revealHtmlInFiles(paneHtml, p.tab)))
+        .child(this.actionPill(t, `copy-html-abs-${pane}`, "绝对路径", "mods/files/file.svg", false,
+          `复制绝对路径: ${paneHtml.path}`, (_e, cx) => this.copyHtmlPath(paneHtml, space, false, cx)))
+        .child(this.actionPill(t, `copy-html-rel-${pane}`, "相对路径", "mods/files/file.svg", false,
+          "复制相对路径", (_e, cx) => this.copyHtmlPath(paneHtml, space, true, cx)))
+        .child(this.actionPill(t, `open-external-browser-${pane}`, "外部打开", "mods/file-explorer/open.svg", false,
+          `用外部默认浏览器打开 ${paneHtml.path.split("/").pop()}`, (_e, cx) => this.openInBrowser(paneHtml, cx))))
+      .when(!paneHtml && Boolean(paneWebUrl), el => el
+        .child(this.actionPill(t, `open-external-web-${pane}`, "外部打开", "mods/file-explorer/open.svg", false,
+          `用外部默认浏览器打开 ${paneWebUrl}`, (_e, cx) => cx.open_url(paneWebUrl))))
+      .when(isWeb, el => el
+        .child(this.actionPill(t, `toggle-web-annotator-${pane}`, annOn ? "标注: 开" : "标注: 关", "mods/browser-annotator/browser.svg", annOn,
+          annOn ? "关闭当前页标注浮层" : "打开当前页元素与截图标注", (_e, cx) => this.toggleWebAnnotator(p.tab, paneHtml, p, tabObj, cx))))
       .when(this.hovered, el => el
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
         .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))

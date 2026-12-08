@@ -197,7 +197,9 @@ test("LK4: all Herdr link handlers, Markdown views, and top-right external-open 
   assert.ok(prView.includes(".on_link_click("), "git-panel pr-view Markdown must wire .on_link_click");
 
   const tnMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/tabs-names/main.js"), "utf8");
-  assert.ok(tnMain.includes("open-external-web") && tnMain.includes("herdr.pendingWebTab"), "tabs-names must track web tabs and show 外部打开");
+  const pnMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/pane-names/main.js"), "utf8");
+  assert.ok(tnMain.includes("herdr.pendingWebTab") && !tnMain.includes("open-external-web"), "tabs-names must claim web tabs without cluttering global bar");
+  assert.ok(pnMain.includes("open-external-web") && pnMain.includes("外部打开"), "pane-names must render 外部打开 in opened pane header");
 
   // tabs-names web URL helper unit check
   const webTabs = { "sp1\nweb-browser\nhttps://example.com/docs": "tab-42" };

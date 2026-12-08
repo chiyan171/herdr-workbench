@@ -231,9 +231,14 @@ test("TT9 [T9]: isWebTab matches only HTML/web tabs and tabs-names removes perma
     path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/tabs-names/main.js"),
     "utf8",
   );
+  const paneSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/pane-names/main.js"),
+    "utf8",
+  );
   assert.ok(!mainSrc.includes('panelButton("browser", "网页"'), "permanent 网页 toolbar button must be removed");
   assert.ok(!mainSrc.includes('panelButton("search", "Search"'), "permanent Search toolbar button must be removed (merged into Files|Docs|Search)");
-  assert.ok(mainSrc.includes("toggle-web-annotator"), "contextual toggle-web-annotator button must exist");
+  assert.ok(!mainSrc.includes("toggle-web-annotator"), "web annotator button must live in pane-names header, not global tabs-names bar");
+  assert.ok(paneSrc.includes("toggle-web-annotator"), "contextual toggle-web-annotator button must exist in pane-names header");
 
   const feSrc = fs.readFileSync(
     path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/file-explorer/main.js"),
@@ -253,11 +258,11 @@ test("TT10 [T10]: tabs-names computeRelativePath enforces directory boundaries a
   assert.equal(computeRelativePath("/home/dev/proj-other/index.html", "/home/dev/proj"), null);
   assert.equal(computeRelativePath("/home/dev/proj", "/home/dev/proj/"), "");
 
-  const mainSrc = fs.readFileSync(
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/tabs-names/main.js"),
+  const paneSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/pane-names/main.js"),
     "utf8",
   );
-  for (const tok of ["reveal-active-html", "copy-html-abs", "copy-html-rel", "file-explorer.reveal"]) {
-    assert.ok(mainSrc.includes(tok), `tabs-names/main.js missing ${tok}`);
+  for (const tok of ["reveal-active-html", "copy-html-abs", "copy-html-rel", "open-external-browser", "open-external-web", "file-explorer.reveal"]) {
+    assert.ok(paneSrc.includes(tok), `pane-names/main.js missing ${tok}`);
   }
 });

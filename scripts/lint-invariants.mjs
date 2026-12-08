@@ -102,6 +102,10 @@ if (/if\s*\(window\.__herdrAnnotatorLoaded\)\s*\{\s*window\.__herdrAnnotatorTogg
 if (!overlaySrc.includes("__herdrAnnotatorMountedVersion") || !overlaySrc.includes("__herdrAnnotatorCleanup") || !overlaySrc.includes('querySelectorAll("#" + HOST_ID)')) {
   fail(overlayRel, 1, "LINT-OVERLAY-1", "Overlay must enforce strict DOM & listener singleton via __herdrAnnotatorMountedVersion, __herdrAnnotatorCleanup, and querySelectorAll cleanup");
 }
+// LINT-OVERLAY-2: Overlay must pierce Shadow DOM & OOPIF/sandboxed iframes + support hierarchy slicing
+if (!overlaySrc.includes("export const CHILD_FRAME_PICKER_SCRIPT") || !overlaySrc.includes("deepElementFromPoint") || !overlaySrc.includes("__herdrChildPick")) {
+  fail(overlayRel, 1, "LINT-OVERLAY-2", "Overlay must export CHILD_FRAME_PICKER_SCRIPT, implement deepElementFromPoint, and handle __herdrChildPick for OOPIF/sandboxed iframes");
+}
 
 // LINT-ARCH-2: Specific regression guards (pr-view selectedNum, file-explorer dead this.scroll)
 const prRel = "overlay/mods/git-panel/pr-view.js";
@@ -131,6 +135,7 @@ for (const mdRel of ["overlay/mods/file-editor/main.js", "overlay/mods/docview/m
 for (const [file, groupMods] of [
   ["app-config.js", ["powertools-settings", "file-explorer", "project-search", "spaces-sidebar"]],
   ["link-router.js", ["docview", "editor-links", "file-editor", "git-panel"]],
+  ["tab-tools.js", ["pane-names", "tabs-names"]],
 ]) {
   const base = fs.readFileSync(path.join(MODS_DIR, groupMods[0], file), "utf8");
   for (let i = 1; i < groupMods.length; i++) {

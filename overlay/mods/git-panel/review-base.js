@@ -19,9 +19,15 @@ function bind(cx) {
 
 const label = (ref) => ref.replace(/^refs\/(heads|remotes)\//, "");
 
-export function missingUpstreamBadge(t, branch) {
-  const tip = branch.upstream ? `Git can no longer find ${branch.upstream}` : "Git can no longer find the configured upstream";
-  return div().flex_none().text_size(10.5).text_color(t.ansi1).tooltip(tip).child("Upstream missing");
+export function missingUpstreamBadge(t, branch, { strong = false } = {}) {
+  const tip = branch.upstream
+    ? `远端分支 ${branch.upstream} 已删除，仅本地保留；右键可取消跟踪或删除本地分支`
+    : "追踪的远端分支已删除，仅本地保留；右键可取消跟踪或删除本地分支";
+  return div().flex_none().px(5).h(16).flex().items_center().rounded(4).text_size(9.5)
+    .when(strong, (e) => e.bg(t.blocked + "22").text_color(t.blocked))
+    .when(!strong, (e) => e.bg(t.raised).text_color(t.dim))
+    .tooltip(tip)
+    .child("远端已删");
 }
 
 export default class BranchPicker {

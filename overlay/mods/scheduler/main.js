@@ -700,10 +700,12 @@ export default class SchedulerView extends View {
           .children(SESSION_MODES.map((m) => pill(`sc-sm-${m.id}`, m.label, this.draft.sessionMode === m.id, () => { this.draft.sessionMode = m.id; })))
           .child(pill("sc-yolo", this.draft.yolo ? "自动放行权限: 开" : "自动放行权限: 关", this.draft.yolo, () => { this.draft.yolo = !this.draft.yolo; })))
         .when(this.draft.agent !== "shell" && this.draft.sessionMode === "single-session", (el) => {
+          const normAgent = (a) => { const s = String(a || "").toLowerCase(); return s === "agy" ? "antigravity" : s === "claude-code" ? "claude" : s; };
+          const wantAgent = normAgent(this.draft.agent);
           const sq = this.edSessSearch.value().trim().toLowerCase();
           const matching = this.existingSessions.filter((s) => {
-            const ag = String(s.agent || "").toLowerCase();
-            if (ag && ag !== this.draft.agent) return false;
+            const ag = normAgent(s.agent);
+            if (ag && ag !== wantAgent) return false;
             if (!sq) return true;
             return `${s.title || ""} ${s.id || ""} ${s.cwd || ""}`.toLowerCase().includes(sq);
           }).slice(0, 12);

@@ -478,3 +478,15 @@ test("GF12: GitLab & GitHub support custom host detection, explicit current-repo
   assert.ok(prSrc.includes("fg-${this.provider}-rp-cur") && prSrc.includes("fg-${this.provider}-rp-all"), "both 当前 and 全部 pills must be present");
   assert.ok(prSrc.includes("target.missingCurrent"), "pr-view must render guided state when 当前 is selected without matching remote");
 });
+
+// GF13: Gone-upstream UX uses calm 远端已删 pill + safe unset-upstream / prune-gone-branches ops
+test("GF13: git-panel uses calm 远端已删 pill and exposes safe unset-upstream and prune-gone-branches actions", () => {
+  const rbSrc = fs.readFileSync(path.resolve("overlay/mods/git-panel/review-base.js"), "utf8");
+  const opsSrc = fs.readFileSync(path.resolve("overlay/mods/git-panel/ops.js"), "utf8");
+  const menuSrc = fs.readFileSync(path.resolve("overlay/mods/git-panel/menu.js"), "utf8");
+  const mainSrc = fs.readFileSync(path.resolve("overlay/mods/git-panel/main.js"), "utf8");
+  assert.ok(rbSrc.includes("远端已删") && !rbSrc.includes("Upstream missing"), "must use calm Chinese 远端已删 pill instead of loud red Upstream missing");
+  assert.ok(opsSrc.includes('case "branch-unset-upstream"') && opsSrc.includes('case "prune-gone-branches"'), "ops.js must support branch-unset-upstream and prune-gone-branches");
+  assert.ok(menuSrc.includes("branch-unset-upstream"), "branch menu must offer unset-upstream for gone branches");
+  assert.ok(mainSrc.includes("git-prune-gone") && mainSrc.includes("prune-gone-branches"), "LOCAL section header must offer safe prune-gone-branches action");
+});

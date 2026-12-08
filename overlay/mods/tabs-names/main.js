@@ -4,7 +4,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
 // names: appHome, readTextFile, focused, nextCommand and notify serve the Editor button and the key commands.
-import { appHome, exec, readTextFile, focused, nextCommand, notify, spaces, panes, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
+import { appHome, readTextFile, focused, nextCommand, spaces, panes, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 // names: made-up tab names while shared `names.hidden` is on.
 import * as alias from "./alias.js";
@@ -58,9 +58,8 @@ function savedPanels() {
 
 // names: each toolbar button's width with its label (its padding, icon, gap and text at 12.5 px),
 // and with only its icon, so the squeeze makes room for Power Tools' extra buttons.
-const TOOL_WIDTH = { browser: 84, reveal: 54, copyAbs: 74, copyRel: 74, annotate: 82, editor: 71, files: 64, sessions: 68, scheduler: 68, git: 54, changes: 86 };
+const TOOL_WIDTH = { editor: 71, files: 64, sessions: 68, scheduler: 68, git: 54, changes: 86 };
 const TOOL_ICON_WIDTH = 32;
-const EDITOR_GAP = 4;
 // names: how far (px at zoom 1) the pointer moves with a tab held before it is a drag, so a plain
 // click draws nothing new; and how a dragged tab and the place it would land look.
 const DRAG_FROM = 4;
@@ -81,9 +80,6 @@ export default class Tabs extends View {
     this.panelsCache = savedPanels();
     this.lastReturnTab = new Map();
     this.pendingTools = new Map();
-    this.annotatorHiddenTabs = new Set();
-    this._annBooting = null;
-    this._annAutoStarted = false;
     // names: Hide Names can also be installed without File Editor.
     if (!checking()) cx.spawn(async cx => {
       this.hasEditor = await readTextFile(`${appHome()}/mods/file-editor/mod.json`).then(text => text != null, () => false);
@@ -146,114 +142,6 @@ export default class Tabs extends View {
       this.pendingTools.set(pendingKey, { space: space.id, kind, key: dec.key, name: dec.name, before: dec.before, at: Date.now() });
       run("tab.new", { name: dec.name, space: space.id, mod: dec.mod, props: dec.props });
     }
-  }
-
-  openInBrowser(html, cx) {
-    if (!html?.path) return;
-    if (!html.on) {
-      exec("open", [html.path], { timeout: 5000 }).then((r) => {
-        if (r.code !== 0) notify({ title: "Couldn't open in browser", body: r.stderr.trim() || html.path, level: "error" });
-      }, (e) => notify({ title: "Couldn't open in browser", body: String(e?.message ?? e), level: "error" }));
-      return;
-    }
-    cx.spawn(async (cx) => {
-      try {
-        const st = JSON.parse(await readTextFile(`${appHome()}/data/file-editor-preview/html-daemon.json`));
-        const r = await fetch(`http://127.0.0.1:${st.port}/browse`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-herdr-token": st.token },
-          body: JSON.stringify({ path: html.path, on: html.on }),
-        });
-        const d = await r.json();
-        if (!r.ok || !d?.url) throw new Error(d?.error || `HTTP ${r.status}`);
-        cx.open_url(d.url);
-      } catch (e) {
-        notify({ title: "Couldn't open remote HTML in browser", body: String(e?.message ?? e), level: "error" });
-      }
-    });
-  }
-
-  revealHtmlInFiles(html, space, tabId, cx) {
-    if (!html?.path) return;
-    setShared("file-explorer.reveal", { tab: tabId || null, path: html.path, on: html.on ?? null, at: Date.now() });
-    this.choosePanel(space, "files", cx);
-  }
-
-  copyHtmlPath(html, space, relative, cx) {
-    if (!html?.path) return;
-    if (!relative) {
-      cx.write_to_clipboard(html.path);
-      notify({ title: "已复制绝对路径", body: html.path, level: "info", timeout: 2000 });
-      return;
-    }
-    const rel = tabTools.computeRelativePath(html.path, space?.folder || focused()?.cwd || "");
-    if (rel) {
-      cx.write_to_clipboard(rel);
-      notify({ title: "已复制相对路径", body: rel, level: "info", timeout: 2000 });
-    } else {
-      cx.write_to_clipboard(html.path);
-      notify({ title: "不在当前项目目录，已复制绝对路径", body: html.path, level: "info", timeout: 2200 });
-    }
-  }
-
-  async ensureAnnotatorDaemon(cx) {
-    const sf = `${appHome()}/data/browser-annotator/daemon.json`;
-    const check = async () => {
-      try {
-        const raw = await readTextFile(sf);
-        if (!raw) return null;
-        const st = JSON.parse(raw);
-        if (!st?.port || !st?.token) return null;
-        const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-annotator-token": st.token } });
-        return r.ok ? st : null;
-      } catch { return null; }
-    };
-    const live = await check();
-    if (live) return live;
-    if (!this._annBooting) {
-      this._annBooting = (async () => {
-        const dataRoot = `${appHome()}/data/browser-annotator`;
-        const script = `${appHome()}/mods/browser-annotator/annotator-daemon.mjs`;
-        await exec("sh", ["-c", 'mkdir -p "$2" && NODE=$(command -v node 2>/dev/null || echo /opt/homebrew/bin/node) && nohup "$NODE" "$1" "$3" "$2" </dev/null >/dev/null 2>&1 &', "ann", script, dataRoot, sf], { timeout: 5000 }).catch(() => {});
-        for (let i = 0; i < 20; i++) {
-          const ok = await check();
-          if (ok) return ok;
-          await cx.sleep(80);
-        }
-        return null;
-      })().finally(() => { this._annBooting = null; });
-    }
-    return this._annBooting;
-  }
-
-  toggleWebAnnotator(tabId, activeHtml, selectedPanes, selectedTab, cx) {
-    if (!tabId) return;
-    const nextOn = this.annotatorHiddenTabs.has(tabId);
-    if (nextOn) this.annotatorHiddenTabs.delete(tabId);
-    else this.annotatorHiddenTabs.add(tabId);
-    cx.notify();
-    const { urlMatch, titleMatch } = tabTools.extractWebMatchHint(activeHtml, selectedPanes, selectedTab);
-    cx.spawn(async (cx) => {
-      try {
-        const st = await this.ensureAnnotatorDaemon(cx);
-        if (!st) throw new Error("annotator-daemon 启动失败");
-        const r = await fetch(`http://127.0.0.1:${st.port}/visibility`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-annotator-token": st.token },
-          body: JSON.stringify({ urlMatch, titleMatch, mode: nextOn ? "expand" : "hide" }),
-        });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(d?.error || `HTTP ${r.status}`);
-        notify({
-          title: nextOn ? "已开启网页标注" : "已关闭本页标注",
-          body: nextOn ? "可在页面内点选元素或截图涂鸦并提交给 Agent" : "按 ⌥A / Alt+A 或再次点击顶栏按钮可随时恢复",
-          level: "info",
-          timeout: 2200,
-        });
-      } catch (e) {
-        notify({ title: "切换网页标注失败", body: String(e?.message ?? e), level: "error" });
-      }
-    });
   }
 
   // names: the toolbar and the Git shortcut use the same panel switch. Search opens
@@ -504,20 +392,7 @@ export default class Tabs extends View {
     ];
     const git = findNode(body, "changes")?.content?.mod === "git-panel";
     const gitOpen = Boolean(git && selected && selectedPanes.some(p => p.mod === "git-panel"));
-    const activeHtml = selected ? tabTools.activeHtmlForTab(fileTabs, selected) : null;
-    const selectedTabObj = shown.find(t => t.id === selected) ?? null;
-    const activeWebUrl = selected && !activeHtml ? tabTools.activeWebUrlForTab(webTabs, selected, selectedPanes, selectedTabObj) : null;
-    const isWeb = selected ? tabTools.isWebTab(selected, selectedPanes, fileTabs, selectedTabObj, webTabs) : false;
-    if (isWeb && !this._annAutoStarted && !checking()) {
-      this._annAutoStarted = true;
-      cx.spawn(async (cx) => { await cx.sleep(0); await this.ensureAnnotatorDaemon(cx); });
-    }
     const tools = [
-      activeHtml && "reveal",
-      activeHtml && "copyAbs",
-      activeHtml && "copyRel",
-      (activeHtml || activeWebUrl) && "browser",
-      isWeb && "annotate",
       enabled.includes("files") && "files",
       hasSessions && "sessions",
       hasScheduler && "scheduler",
@@ -534,9 +409,8 @@ export default class Tabs extends View {
     const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
     // Keep room for the active tab before giving any of it to the panels.
     // names: the widths are Power Tools' buttons (see TOOL_WIDTH), not only Files and Changes.
-    const gap = (activeHtml || isWeb) ? EDITOR_GAP : 0;
-    const panelWidths = tools.reduce((sum, tool) => sum + TOOL_WIDTH[tool], gap);
-    const iconWidths = tools.length * TOOL_ICON_WIDTH + gap;
+    const panelWidths = tools.reduce((sum, tool) => sum + TOOL_WIDTH[tool], 0);
+    const iconWidths = tools.length * TOOL_ICON_WIDTH;
     const panelLabels = tabRoom >= 110 + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
     const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
@@ -666,24 +540,6 @@ export default class Tabs extends View {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
-        .when(panelIcons && Boolean(activeHtml), el => el
-          .child(toolButton("reveal-active-html", "定位", "mods/file-explorer/reveal.svg", false,
-            (_e, cx) => this.revealHtmlInFiles(activeHtml, space, selected, cx), `在 Files 侧边栏中定位 ${activeHtml.path.split("/").pop()}`).mr(EDITOR_GAP))
-          .child(toolButton("copy-html-abs", "绝对路径", "mods/files/file.svg", false,
-            (_e, cx) => this.copyHtmlPath(activeHtml, space, false, cx), `复制绝对路径: ${activeHtml.path}`).mr(EDITOR_GAP))
-          .child(toolButton("copy-html-rel", "相对路径", "mods/files/file.svg", false,
-            (_e, cx) => this.copyHtmlPath(activeHtml, space, true, cx), "复制相对路径").mr(EDITOR_GAP))
-          .child(toolButton("open-external-browser", "外部打开", "mods/file-explorer/open.svg", false,
-            (_e, cx) => this.openInBrowser(activeHtml, cx), `用外部默认浏览器打开 ${activeHtml.path.split("/").pop()}`).mr(EDITOR_GAP)))
-        .when(panelIcons && !activeHtml && Boolean(activeWebUrl), el => el
-          .child(toolButton("open-external-web", "外部打开", "mods/file-explorer/open.svg", false,
-            (_e, cx) => cx.open_url(activeWebUrl), `用外部默认浏览器打开 ${activeWebUrl}`).mr(EDITOR_GAP)))
-        .when(panelIcons && isWeb, el => {
-          const annOn = !this.annotatorHiddenTabs.has(selected);
-          return el.child(toolButton("toggle-web-annotator", annOn ? "标注: 开" : "标注: 关", "mods/browser-annotator/browser.svg", annOn,
-            (_e, cx) => this.toggleWebAnnotator(selected, activeHtml, selectedPanes, selectedTabObj, cx),
-            annOn ? "关闭当前页标注浮层" : "打开当前页元素与截图标注").mr(EDITOR_GAP));
-        })
         // names: Git opens as a standalone tab; Files (Files|Docs|Search) toggles the side panel.
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && hasSessions, el => el.child(panelButton("sessions", "会话", "mods/session-manager/sessions.svg")))

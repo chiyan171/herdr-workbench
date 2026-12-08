@@ -137,6 +137,9 @@ function rows(m) {
     out.push(copy("Copy Name", m.name));
     if (m.pr) out.push(web(`Open Pull Request #${m.pr.number}`, m.pr.url, true));
     if (m.pr?.failure?.id) out.push({ label: "Show Failed Step…", icon: "graph", act: ask({ op: "failure", run: m.pr.failure }) });
+    if (m.gone) {
+      out.push({ label: "取消失效上游跟踪 (unset-upstream)", icon: "branch", act: ask({ op: "branch-unset-upstream", name: m.name, expect: { refs: tip } }) });
+    }
     if (!current) {
       out.push({
         label: "Delete Branch…", icon: "trash", rule: true,

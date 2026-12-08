@@ -158,9 +158,10 @@ test("BA4: LAN IPs normalize to http://, online URLs normalize to https://, and 
   assert.equal(hint.titleMatch, "百度一下，你就知道");
 });
 
-test("BA5: annotator-overlay v2 works under CSP-blocked <style> via adoptedStyleSheets, starts collapsed, and never force-opens on re-inject", async () => {
-  const { OVERLAY_SCRIPT, OVERLAY_VERSION } = await import("../overlay/mods/browser-annotator/annotator-overlay.js");
-  assert.equal(OVERLAY_VERSION, 2);
+test("BA5: annotator-overlay works under CSP-blocked <style> via adoptedStyleSheets, starts collapsed, and never force-opens on re-inject", async () => {
+  const { OVERLAY_SCRIPT, CHILD_FRAME_PICKER_SCRIPT, OVERLAY_VERSION } = await import("../overlay/mods/browser-annotator/annotator-overlay.js");
+  assert.ok(OVERLAY_VERSION >= 3, `expected OVERLAY_VERSION >= 3, got ${OVERLAY_VERSION}`);
+  assert.ok(typeof CHILD_FRAME_PICKER_SCRIPT === "string" && CHILD_FRAME_PICKER_SCRIPT.includes("__herdrChildPick"), "must export CHILD_FRAME_PICKER_SCRIPT");
   // Verify CSP-proof adoptedStyleSheets + explicit inline display + zero window.prompt + idempotent guard
   assert.ok(OVERLAY_SCRIPT.includes("adoptedStyleSheets"), "must use adoptedStyleSheets");
   assert.ok(OVERLAY_SCRIPT.includes("sheet.replaceSync(CSS_TEXT)"), "must populate CSSStyleSheet synchronously");
@@ -168,6 +169,11 @@ test("BA5: annotator-overlay v2 works under CSP-blocked <style> via adoptedStyle
   assert.ok(OVERLAY_SCRIPT.includes('barEl.style.display = showPanel ? "flex" : "none"'), "must toggle bar via explicit style.display");
   assert.ok(OVERLAY_SCRIPT.includes('fabWrap.style.display = !state.hidden && !state.open ? "inline-flex" : "none"'), "must toggle fabWrap via explicit style.display");
   assert.ok(OVERLAY_SCRIPT.includes('canvasWrap.style.display = state.canvasOpen ? "flex" : "none"'), "must toggle canvasWrap via explicit style.display");
+  assert.ok(OVERLAY_SCRIPT.includes("deepElementFromPoint") && OVERLAY_SCRIPT.includes("ev.source"), "must pierce Shadow DOM & OOPIF iframes");
+  assert.ok(OVERLAY_SCRIPT.includes("ArrowUp") && CHILD_FRAME_PICKER_SCRIPT.includes("ArrowUp"), "must support ↑↓ hierarchy slicing in both top & child frames");
+  // Validate JS syntax of both injected scripts
+  new Function(OVERLAY_SCRIPT);
+  new Function(CHILD_FRAME_PICKER_SCRIPT);
   assert.ok(!OVERLAY_SCRIPT.includes("window.prompt("), "must not use window.prompt in sandboxed pages");
   assert.ok(OVERLAY_SCRIPT.includes("__herdrAnnotatorMountedVersion") && OVERLAY_SCRIPT.includes("__herdrAnnotatorCleanup"), "must enforce strict DOM + listener singleton");
   assert.ok(OVERLAY_SCRIPT.includes('querySelectorAll("#" + HOST_ID).forEach((el) => el.remove())'), "must remove all prior host nodes before mounting");

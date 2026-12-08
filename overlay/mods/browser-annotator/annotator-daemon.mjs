@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildFixPrompt, discoverDbRoots, normalizeAnnotation, parseAgentTerminals,
 } from "./annotator-core.js";
-import { OVERLAY_SCRIPT, OVERLAY_VERSION } from "./annotator-overlay.js";
+import { CHILD_FRAME_PICKER_SCRIPT, OVERLAY_SCRIPT, OVERLAY_VERSION } from "./annotator-overlay.js";
 
 const HOME = os.homedir();
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
@@ -75,13 +75,15 @@ async function listCdpTargets(homeDir = HOME) {
       if (!r.ok) return;
       const arr = await r.json();
       for (const t of Array.isArray(arr) ? arr : []) {
-        if (t.type !== "page" || !t.webSocketDebuggerUrl) continue;
-        if (String(t.url || "").startsWith("devtools://")) continue;
+        if ((t.type !== "page" && t.type !== "iframe") || !t.webSocketDebuggerUrl) continue;
+        const uStr = String(t.url || "");
+        if (uStr.startsWith("devtools://") || uStr === "about:blank") continue;
         targets.push({
           id: String(t.id),
+          type: String(t.type),
           cdpPort: port,
-          title: String(t.title || t.url || "Untitled"),
-          url: String(t.url || ""),
+          title: String(t.title || uStr || "Untitled"),
+          url: uStr,
           wsUrl: String(t.webSocketDebuggerUrl),
         });
       }
@@ -194,7 +196,8 @@ export async function createAnnotatorDaemon({
   fs.mkdirSync(capturesDir, { recursive: true });
 
   const token = crypto.randomBytes(24).toString("hex");
-  const attached = new Map(); // targetId -> { ws, send, close }
+  const attached = new Map(); // page targetId -> { ws, send, close }
+  const attachedFrames = new Map(); // iframe targetId -> { ws, send, close }
   const hiddenTargets = new Set();
   let scanning = false;
 
@@ -343,12 +346,64 @@ export async function createAnnotatorDaemon({
     return { attached: true, targetId: target.id };
   }
 
+  async function attachChildFrameTarget(target) {
+    const prev = attachedFrames.get(target.id);
+    if (prev && prev.ws.readyState === 1) {
+      const check = await prev.send("Runtime.evaluate", { expression: `window.__herdrChildPickerVersion === ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
+      if (!check?.result?.value) {
+        await prev.send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+      }
+      return { attached: true, targetId: target.id, type: "iframe" };
+    }
+    const ws = new WebSocket(target.wsUrl);
+    await new Promise((res, rej) => {
+      const tm = setTimeout(() => rej(new Error("CDP iframe connect timeout")), 6000);
+      ws.addEventListener("open", () => { clearTimeout(tm); res(); }, { once: true });
+      ws.addEventListener("error", () => { clearTimeout(tm); rej(new Error("CDP iframe WebSocket error")); }, { once: true });
+    });
+    let mid = 0;
+    const pend = new Map();
+    const send = (method, params = {}) => new Promise((res, rej) => {
+      const id = ++mid;
+      pend.set(id, { res, rej });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    ws.addEventListener("message", (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.id && pend.has(msg.id)) {
+        const p = pend.get(msg.id); pend.delete(msg.id);
+        msg.error ? p.rej(new Error(msg.error.message)) : p.res(msg.result);
+        return;
+      }
+      if (msg.method === "Page.frameNavigated") {
+        setTimeout(() => {
+          if (ws.readyState === 1) send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+        }, 120);
+      }
+    });
+    ws.addEventListener("close", () => { attachedFrames.delete(target.id); });
+
+    await send("Runtime.enable");
+    await send("Page.enable");
+    await send("Page.setBypassCSP", { enabled: true }).catch(() => {});
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: CHILD_FRAME_PICKER_SCRIPT });
+    await send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT });
+
+    attachedFrames.set(target.id, { ws, send, close: () => { try { ws.close(); } catch {} } });
+    return { attached: true, targetId: target.id, type: "iframe" };
+  }
+
   async function autoAttachPass() {
     if (scanning) return;
     scanning = true;
     try {
-      const tabs = await listCdpTargets(homeDir);
-      for (const t of tabs) {
+      const targets = await listCdpTargets(homeDir);
+      for (const t of targets) {
+        if (t.type === "iframe") {
+          if (!attachedFrames.has(t.id)) await attachChildFrameTarget(t).catch(() => {});
+          continue;
+        }
         if (hiddenTargets.has(t.id) || attached.has(t.id)) continue;
         await attachTarget(t, { expand: false }).catch(() => {});
       }
@@ -370,10 +425,10 @@ export async function createAnnotatorDaemon({
     if (req.headers["x-annotator-token"] !== token) return sendJson(401, { error: "Unauthorized" });
     try {
       if (req.method === "GET" && u.pathname === "/health") {
-        return sendJson(200, { ok: true, pid: process.pid, attached: attached.size });
+        return sendJson(200, { ok: true, pid: process.pid, version: OVERLAY_VERSION, attached: attached.size, attachedFrames: attachedFrames.size });
       }
       if (req.method === "GET" && u.pathname === "/tabs") {
-        const tabs = (await listCdpTargets(homeDir)).map((t) => ({ ...t, attached: attached.has(t.id) }));
+        const tabs = (await listCdpTargets(homeDir)).filter((t) => t.type === "page").map((t) => ({ ...t, attached: attached.has(t.id) }));
         return sendJson(200, { ok: true, tabs });
       }
       if (req.method === "GET" && u.pathname === "/agents") {
@@ -384,7 +439,9 @@ export async function createAnnotatorDaemon({
       }
       const body = req.method === "POST" ? await readJsonBody(req) : {};
       if (req.method === "POST" && u.pathname === "/attach") {
-        const tabs = await listCdpTargets(homeDir);
+        const allTargets = await listCdpTargets(homeDir);
+        const tabs = allTargets.filter((t) => t.type === "page");
+        const frames = allTargets.filter((t) => t.type === "iframe");
         const matchUrl = String(body.urlMatch || "");
         const matchTitle = String(body.titleMatch || "");
         const target = tabs.find((t) => t.id === body.targetId)
@@ -393,6 +450,7 @@ export async function createAnnotatorDaemon({
           ?? tabs[0];
         if (!target) return sendJson(404, { error: "未找到运行中的浏览器标签页，请先打开网页或 HTML" });
         hiddenTargets.delete(target.id);
+        for (const f of frames) await attachChildFrameTarget(f).catch(() => {});
         const out = await attachTarget(target, { expand: body.expand !== false });
         return sendJson(200, { ok: true, ...out, url: target.url, title: target.title });
       }
@@ -401,7 +459,9 @@ export async function createAnnotatorDaemon({
         if (!["expand", "collapse", "hide", "toggle"].includes(mode)) {
           return sendJson(400, { error: `Invalid visibility mode: ${mode}` });
         }
-        const tabs = await listCdpTargets(homeDir);
+        const allTargets = await listCdpTargets(homeDir);
+        const tabs = allTargets.filter((t) => t.type === "page");
+        const frames = allTargets.filter((t) => t.type === "iframe");
         const matchText = String(body.urlMatch || "");
         const titleText = String(body.titleMatch || "");
         const decodedMatch = (() => { try { return decodeURIComponent(matchText); } catch { return matchText; } })();
@@ -423,6 +483,7 @@ export async function createAnnotatorDaemon({
           return sendJson(200, { ok: true, mode, targetId: target.id, hidden: true, url: target.url, title: target.title });
         }
         hiddenTargets.delete(target.id);
+        for (const f of frames) await attachChildFrameTarget(f).catch(() => {});
         await attachTarget(target, { expand: mode === "expand" });
         const sess = attached.get(target.id);
         if (sess && sess.ws.readyState === 1) {
@@ -431,7 +492,7 @@ export async function createAnnotatorDaemon({
         return sendJson(200, { ok: true, mode, targetId: target.id, hidden: false, url: target.url, title: target.title });
       }
       if (req.method === "POST" && u.pathname === "/capture") {
-        const tabs = await listCdpTargets(homeDir);
+        const tabs = (await listCdpTargets(homeDir)).filter((t) => t.type === "page");
         const target = tabs.find((t) => t.id === body.targetId) ?? tabs[0];
         if (!target) return sendJson(404, { error: "未找到可截图的浏览器标签页" });
         await attachTarget(target);

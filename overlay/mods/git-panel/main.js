@@ -1525,7 +1525,7 @@ export default class GitPanel extends View {
           .child(svg(CHROME("git-branch")).size(12).flex_none())
           .child(div().min_w(0).truncate().text_color(t.foreground).child(branch))
           .child(svg(CHROME("chevron-down")).size(10).flex_none())
-          .when(Boolean(h?.gone), (x) => x.child(missingUpstreamBadge(t, h))))
+          .when(Boolean(h?.gone), (x) => x.child(missingUpstreamBadge(t, h, { strong: true }))))
         .when(isWide3, (x) => x.child(h_flex().id("git-toggle-ref-sidebar").flex_none().h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer().text_size(11.5)
           .tooltip("显示/隐藏左侧分支·标签·贮藏树")
           .when(this.refSidebar, (s) => s.bg(t.selected).text_color(t.foreground))
@@ -1686,7 +1686,18 @@ export default class GitPanel extends View {
         .child(miniBtn("git-ref-group", this.refGrouped ? "树" : "平", "切换按斜杠前缀分组（JetBrains 风格）", this.refGrouped, () => this.toggleRefGrouped()))
         .when(this.refGrouped && folderKeys.length > 0, (e) => e
           .child(miniBtn("git-ref-exp", "展", "展开全部分支目录", false, () => { for (const k of folderKeys) this.folded[k] = false; this.refFoldRev++; this.refPlanCache = null; this.remember("folded", JSON.stringify(this.folded)); }))
-          .child(miniBtn("git-ref-col", "收", "收起全部分支目录", false, () => { for (const k of folderKeys) this.folded[k] = true; this.refFoldRev++; this.refPlanCache = null; this.remember("folded", JSON.stringify(this.folded)); }))))
+          .child(miniBtn("git-ref-col", "收", "收起全部分支目录", false, () => { for (const k of folderKeys) this.folded[k] = true; this.refFoldRev++; this.refPlanCache = null; this.remember("folded", JSON.stringify(this.folded)); })))
+        .when(this.heads.some((h) => h.gone), (e) => {
+          const goneCount = this.heads.filter((h) => h.gone).length;
+          return e.child(miniBtn("git-prune-gone", `清(${goneCount})`, `安全清理 ${goneCount} 个远端已删分支（已合并的用 -d 删除，未合并的仅取消失效上游跟踪）`, false, () => {
+            this.openConfirm({
+              title: `清理 ${goneCount} 个远端已删分支？`,
+              detail: "已合并到其他分支的本地分支将用 git branch -d 安全删除；未合并或当前分支仅取消失效的 upstream 跟踪，绝不丢失任何提交，也不触碰远端。",
+              button: "安全清理",
+              request: { op: "prune-gone-branches" },
+            });
+          }));
+        }))
       // Scope filter strip (fixed height so Taffy never starves v_virtual_list below)
       .child(h_flex().flex_none().h(28).px(6).gap(2).items_center().overflow_hidden().border_b(1).border_color(t.border)
         .child(scopeBtn("all", "全部", null))
