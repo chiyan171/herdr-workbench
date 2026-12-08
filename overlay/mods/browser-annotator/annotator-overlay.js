@@ -9,7 +9,7 @@ export const OVERLAY_SCRIPT = `(() => {
   window.__herdrAnnotatorLoaded = true;
 
   const state = {
-    open: true,
+    open: false, // Starts collapsed as a clean corner pill inside every opened HTML/web page!
     mode: "inspect", // "inspect" | "draw" | "idle"
     tool: "rect", // "rect" | "arrow" | "pen" | "text"
     color: "#ef4444",
@@ -113,11 +113,15 @@ export const OVERLAY_SCRIPT = `(() => {
       .canvas-wrap.show { display:flex; }
       canvas { max-width:92vw; max-height:80vh; border:2px solid #fff; border-radius:8px; background:#fff; cursor:crosshair; }
       .status { font-size:11px; color:#2563eb; padding:0 6px; }
+      .fab { position:fixed; bottom:16px; right:16px; pointer-events:auto; display:flex; align-items:center; gap:5px; padding:7px 12px; border-radius:999px; background:#0f172a; color:#fff; border:1px solid #334155; box-shadow:0 6px 20px rgba(15,23,42,0.28); cursor:pointer; font-size:12px; font-weight:600; opacity:0.88; transition:opacity 120ms; }
+      .fab:hover { opacity:1; }
+      .hidden { display:none !important; }
     </style>
     <div class="hover-box"><div class="hover-tag"></div></div>
     <div class="pins"></div>
-    <div class="panel">
-      <div class="phead"><span>Herdr 标注与修复 (<span class="cnt">0</span>)</span><button class="btn" data-act="close">隐藏</button></div>
+    <button class="fab" data-act="expand">🎯 标注</button>
+    <div class="panel hidden">
+      <div class="phead"><span>Herdr 标注与修复 (<span class="cnt">0</span>)</span><button class="btn" data-act="close">收起</button></div>
       <div class="plist"></div>
       <div class="pfoot">
         <select class="agent-sel"><option value="">正在加载 Herdr Agent…</option></select>
@@ -142,7 +146,7 @@ export const OVERLAY_SCRIPT = `(() => {
       </div>
       <canvas class="draw-canvas"></canvas>
     </div>
-    <div class="bar">
+    <div class="bar hidden">
       <button class="btn on" data-mode="inspect">🎯 选元素</button>
       <button class="btn" data-act="capture">✏️ 截图标注</button>
       <button class="btn" data-mode="idle">👆 正常浏览</button>
@@ -153,6 +157,9 @@ export const OVERLAY_SCRIPT = `(() => {
   const hoverBox = root.querySelector(".hover-box");
   const hoverTag = root.querySelector(".hover-tag");
   const pinsEl = root.querySelector(".pins");
+  const fabEl = root.querySelector(".fab");
+  const panelEl = root.querySelector(".panel");
+  const barEl = root.querySelector(".bar");
   const listEl = root.querySelector(".plist");
   const cntEl = root.querySelector(".cnt");
   const agentSel = root.querySelector(".agent-sel");
@@ -341,7 +348,8 @@ export const OVERLAY_SCRIPT = `(() => {
       return;
     }
     const act = btn.getAttribute("data-act");
-    if (act === "close") { state.open = false; host.style.display = "none"; }
+    if (act === "expand") { window.__herdrAnnotatorToggle(true); }
+    else if (act === "close") { window.__herdrAnnotatorToggle(false); }
     else if (act === "clear") { state.annotations = []; state.screenshotDataUrl = ""; renderPinsAndList(); }
     else if (act === "capture") { openCaptureCanvas(); }
     else if (act === "undo-draw") { state.drawings.pop(); redrawCanvas(); }
@@ -384,9 +392,11 @@ export const OVERLAY_SCRIPT = `(() => {
 
   window.__herdrAnnotatorToggle = (show) => {
     state.open = typeof show === "boolean" ? show : !state.open;
-    host.style.display = state.open ? "" : "none";
-    if (state.open) refreshAgents();
+    panelEl.classList.toggle("hidden", !state.open);
+    barEl.classList.toggle("hidden", !state.open);
+    fabEl.classList.toggle("hidden", state.open);
+    if (!state.open) hoverBox.style.display = "none";
+    else refreshAgents();
   };
-  refreshAgents();
   return "injected";
 })();`;

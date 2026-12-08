@@ -7,7 +7,7 @@ export const TOOL_SPEC = {
   scheduler: { name: "Scheduler", mod: "scheduler" },
   browser: { name: "Browser", mod: "browser-annotator" },
 };
-export const PENDING_CREATE_MS = 400;
+export const PENDING_CREATE_MS = 1200;
 export const PENDING_CLAIM_MS = 10000;
 
 export const isHtml = (p) => /\.html?$/i.test(String(p ?? ""));
@@ -68,10 +68,20 @@ export function findToolTab(kind, space, panesByTab, fileTabs, toolTabs) {
     if (tp.length === 0 || tp.some((p) => p.mod === spec.mod)) return tracked;
   }
   for (let i = 0; i < space.tabs.length; i++) {
-    const tid = space.tabs[i].id;
+    const tab = space.tabs[i];
+    const tid = tab.id;
     if (kind === "editor" && fileTabIds.has(tid)) continue;
     const tp = panesByTab?.get(tid);
     if (tp && tp.some((p) => p.mod === spec.mod)) return tid;
+  }
+  // Fallback: match inactive mod tab by its exact spec.name when it has no terminal panes
+  for (let i = 0; i < space.tabs.length; i++) {
+    const tab = space.tabs[i];
+    const tid = tab.id;
+    if (kind === "editor" && fileTabIds.has(tid)) continue;
+    const tp = panesByTab?.get(tid) ?? [];
+    const hasTerminal = tp.some((p) => Boolean(p.terminal)) || (Array.isArray(tab.terminals) && tab.terminals.length > 0);
+    if (!hasTerminal && tab.name === spec.name) return tid;
   }
   return null;
 }

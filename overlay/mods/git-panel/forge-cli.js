@@ -1,8 +1,9 @@
 // Unified GitHub (gh) & GitLab (glab) CLI bridge with 30s SWR cache, dedupe, and hc agent dispatch.
-import { exec, hc, spaces, panes } from "herdr";
+import { appHome, exec, hc, spaces, panes, readTextFile, writeTextFile } from "herdr";
+import { mkdir } from "fs/promises";
 import {
-  buildForgeAgentPrompt, classifyForgeError, detectRemotes,
-  normalizeGithubPr, normalizeGitlabMr,
+  buildForgeAgentPrompt, buildForgeEnvPairs, classifyForgeError, detectRemotes,
+  normalizeForgeConfig, normalizeGithubPr, normalizeGitlabMr,
 } from "./forge-core.js";
 
 const TTL_MS = 30000;
@@ -11,6 +12,30 @@ const TIMEOUT = 25000;
 const cache = new Map();
 const inFlight = new Map();
 const binCache = { gh: null, glab: null };
+let forgeCfgCache = null;
+
+const cfgPath = () => `${appHome()}/data/git-panel/forge-config.json`;
+
+export async function loadForgeConfig(force = false) {
+  if (!force && forgeCfgCache) return forgeCfgCache;
+  try {
+    const raw = await readTextFile(cfgPath());
+    forgeCfgCache = normalizeForgeConfig(raw ? JSON.parse(raw) : {});
+  } catch {
+    forgeCfgCache = normalizeForgeConfig({});
+  }
+  return forgeCfgCache;
+}
+
+export async function saveForgeConfig(next) {
+  const norm = normalizeForgeConfig(next);
+  await mkdir(`${appHome()}/data/git-panel`, { recursive: true }).catch(() => {});
+  await writeTextFile(cfgPath(), JSON.stringify(norm, null, 2) + "\n", null);
+  await exec("chmod", ["600", cfgPath()], { timeout: 2000 }).catch(() => {});
+  forgeCfgCache = norm;
+  clearForgeCache();
+  return norm;
+}
 
 async function findBin(name, on) {
   if (!on && binCache[name]) return binCache[name];
@@ -22,14 +47,34 @@ async function findBin(name, on) {
   return name;
 }
 
-async function runCli(provider, args, { cwd, on, timeout = TIMEOUT } = {}) {
+async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null } = {}) {
   const bin = await findBin(provider === "gitlab" ? "glab" : "gh", on);
-  const r = await exec(bin, args, { cwd, on, timeout }).catch((e) => ({ code: 127, stdout: "", stderr: String(e?.message ?? e) }));
+  const fullCfg = cfg ?? (await loadForgeConfig())[provider];
+  const envPairs = buildForgeEnvPairs(provider, fullCfg);
+  const r = (envPairs.length
+    ? await exec("/usr/bin/env", [...envPairs, bin, ...args], { cwd, on, timeout })
+    : await exec(bin, args, { cwd, on, timeout })
+  ).catch((e) => ({ code: 127, stdout: "", stderr: String(e?.message ?? e) }));
   if (r.code !== 0) {
     const err = classifyForgeError(r.stderr || r.stdout, r.code, provider);
     throw Object.assign(new Error(err.message), { kind: err.kind, code: r.code });
   }
   return r.stdout || "";
+}
+
+export async function testForgeConnection(provider, cfg, { cwd, on } = {}) {
+  try {
+    if (provider === "github") {
+      const login = (await runCli("github", ["api", "user", "--jq", ".login"], { cwd, on, timeout: 10000, cfg })).trim();
+      return { ok: true, user: login, detail: `已连接 GitHub (${cfg?.host || "github.com"}) · 账号 @${login}` };
+    }
+    const raw = await runCli("gitlab", ["api", "user"], { cwd, on, timeout: 10000, cfg });
+    const u = JSON.parse(raw || "{}");
+    const user = String(u.username || u.name || "ok");
+    return { ok: true, user, detail: `已连接 GitLab (${cfg?.host || "default"}) · 账号 @${user}` };
+  } catch (e) {
+    return { ok: false, user: "", detail: String(e?.message ?? e) };
+  }
 }
 
 function cached(key, fn, force = false) {

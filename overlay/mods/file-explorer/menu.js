@@ -6,7 +6,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { appHome, props, closeOverlay, openOverlay, readTextFile, theme, setShared, run } from "herdr";
+import { appHome, props, closeOverlay, openOverlay, notify, readTextFile, theme, setShared, run } from "herdr";
 import * as ops from "./ops.js";
 import * as external from "./external-apps.js";
 import { DOCVIEW_EXT, SOURCE_EDITABLE_EXT } from "./docs.js";
@@ -75,6 +75,14 @@ function rows(m, apps, diffInstalled, docviewInstalled) {
     if (m.dir) out.push(find(m.path));
     out.push({ label: "Rename…", icon: "rename", rule: true, act: () => naming({ path: m.path }) });
     out.push({ label: "Duplicate", icon: "duplicate", act: () => ops.request({ op: "copy", root: m.root, on: m.on, from: m.path, dir: m.dir }) });
+    out.push({
+      label: "复制绝对路径", icon: "copy", rule: true,
+      act: (cx) => { cx?.write_to_clipboard?.(abs); notify({ title: "已复制绝对路径", body: abs, level: "info", timeout: 1800 }); },
+    });
+    out.push({
+      label: "复制相对路径", icon: "copy",
+      act: (cx) => { cx?.write_to_clipboard?.(m.path); notify({ title: "已复制相对路径", body: m.path, level: "info", timeout: 1800 }); },
+    });
     if (share) {
       out.push({ label: "Copy", icon: "copy", rule: true, act: () => ops.request({ op: "clip", root: m.root, on: m.on, from: m.path }) });
       // Into the folder clicked, or next to the file clicked.
@@ -96,6 +104,10 @@ function rows(m, apps, diffInstalled, docviewInstalled) {
   // and the paste.
   if (!m.path && m.root) {
     out.push({ section: ops.base(m.root), rule: out.length > 0 }, ...create(""), find(""));
+    out.push({
+      label: "复制项目路径", icon: "copy", rule: true,
+      act: (cx) => { cx?.write_to_clipboard?.(m.root); notify({ title: "已复制项目路径", body: m.root, level: "info", timeout: 1800 }); },
+    });
     if (share) out.push(paste(""), add(""));
   }
   if (apps?.settingsInstalled) out.push({ label: "Configure external apps…", icon: "settings", rule: true,
@@ -135,9 +147,9 @@ export default class Menu {
     const p = props() ?? {};
     const list = rows(p.menu ?? {}, this.apps, this.diffInstalled, this.docviewInstalled);
     const choices = list.filter((r) => r.act);
-    const choose = (r) => {
+    const choose = (r, cx) => {
       closeOverlay(p.overlay);
-      r.act();
+      r.act(cx);
     };
     const draw = (r, i) =>
       v_flex()
@@ -155,7 +167,7 @@ export default class Menu {
             .text_color(t.foreground)
             .when(choices[this.at] === r, (el) => el.bg(t.selected))
             .hover((s) => s.bg(t.hover))
-            .on_click(() => choose(r))
+            .on_click((_e, cx) => choose(r, cx))
             .child(svg(ICON[r.icon]).size(14).flex_none().text_color(t.muted))
             .child(div().flex_1().min_w(0).truncate().child(r.label)));
     const long = list.reduce((h, r) => h + (r.rule ? 9 : 0) + (r.section ? 24 : ROW), 10) > 620;
@@ -171,7 +183,7 @@ export default class Menu {
       .on_key_down((e, cx) => {
         if (e.key === "down") this.at = (this.at + 1) % choices.length;
         else if (e.key === "up") this.at = (this.at + choices.length - 1) % choices.length;
-        else if (e.key === "enter") { if (choices[this.at]) choose(choices[this.at]); }
+        else if (e.key === "enter") { if (choices[this.at]) choose(choices[this.at], cx); }
         else if (e.key === "escape") closeOverlay(p.overlay);
         else return;
         if (long && (e.key === "up" || e.key === "down")) this.scroll.scroll_to_item(list.indexOf(choices[this.at]));

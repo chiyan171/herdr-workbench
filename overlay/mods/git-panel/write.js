@@ -16,8 +16,10 @@ import { READ } from "./git.js";
 export const WRITERS = [
   { id: "claude:haiku", tool: "claude", model: "haiku", label: "Claude · Haiku" },
   { id: "claude:sonnet", tool: "claude", model: "sonnet", label: "Claude · Sonnet" },
-  { id: "codex:gpt-6-luna", tool: "codex", model: "gpt-6-luna", label: "Codex · GPT-6 Luna" },
-  { id: "codex:gpt-6.1-terra", tool: "codex", model: "gpt-6.1-terra", label: "Codex · GPT-6.1 Terra" },
+  { id: "codex:gpt-5.4-mini", tool: "codex", model: "gpt-5.4-mini", label: "Codex · GPT-5.4 Mini" },
+  { id: "codex:gpt-5.4", tool: "codex", model: "gpt-5.4", label: "Codex · GPT-5.4" },
+  { id: "antigravity:default", tool: "agy", model: "", label: "Antigravity · CLI" },
+  { id: "opencode:default", tool: "opencode", model: "", label: "OpenCode · CLI" },
 ];
 export const writer = (id) => WRITERS.find((w) => w.id === id) ?? WRITERS[0];
 
@@ -123,11 +125,16 @@ export function clean(text) {
 
 // Runs the program. Resolves with { message } or { error }.
 export async function write(who, text) {
-  const args = who.tool === "codex"
-    // Read-only and with no session kept: it has nothing to do but answer.
-    ? ["exec", "--model", who.model, "-c", 'model_reasoning_effort="low"', "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", text]
-    // No tools, no MCP servers, no commands, no session kept.
-    : ["-p", text, "--model", who.model, "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--output-format", "text"];
+  let args;
+  if (who.tool === "codex") {
+    args = ["exec", ...(who.model ? ["--model", who.model] : []), "-c", 'model_reasoning_effort="low"', "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", text];
+  } else if (who.tool === "agy") {
+    args = ["-p", text, "--output-format", "text"];
+  } else if (who.tool === "opencode") {
+    args = ["run", "--archived", text];
+  } else {
+    args = ["-p", text, ...(who.model ? ["--model", who.model] : []), "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--output-format", "text"];
+  }
   try {
     const r = await exec(who.tool, args, { cwd: home(), timeout: TIMEOUT });
     const message = clean(r.stdout);

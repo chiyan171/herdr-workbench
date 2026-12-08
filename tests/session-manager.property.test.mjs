@@ -123,14 +123,35 @@ test("SM5 [Perf]: buildSessionRows handles 2,000 sessions across 100 projects & 
   assert.ok(elapsed < 25, `buildSessionRows(2000) took ${elapsed.toFixed(2)}ms (budget <25ms)`);
 });
 
-// SM6: collectSessions produces valid normalized v1 schema
-test("SM6: session-index.mjs collectSessions returns valid v1 schema", () => {
-  const data = collectSessions({ limit: 30 });
-  assert.equal(data.v, 1);
+// SM6: collectSessions produces valid normalized v2 schema + is_subagent & $HOME boundary invariants
+test("SM6: session-index.mjs collectSessions returns valid v2 schema and core enforces $HOME & subagent filtering", async () => {
+  const data = await collectSessions({ limit: 30 });
+  assert.equal(data.v, 2);
   assert.ok(Array.isArray(data.sessions));
   for (const s of data.sessions.slice(0, 10)) {
     assert.ok(typeof s.id === "string" && s.id.length > 0);
     assert.ok(typeof s.agent === "string" && s.agent.length > 0);
+    assert.ok(typeof s.is_subagent === "boolean");
     assert.ok(Array.isArray(s.resume_command) && s.resume_command.length > 0);
   }
+
+  // $HOME boundary: when projectDir === homeDir, must NOT match subprojects under $HOME
+  assert.equal(isDirMatch("/home/dev/proj-a", "/home/dev", "/home/dev"), false);
+  assert.equal(isDirMatch("/home/dev", "/home/dev", "/home/dev"), true);
+  assert.equal(isDirMatch("/home/dev/proj-a/sub", "/home/dev/proj-a", "/home/dev"), true);
+
+  // Default showSubagents=false hides subagents and reports stats.subagentTotal
+  const now = Date.parse("2026-12-08T00:00:00Z");
+  const mixed = [
+    { id: "m1", agent: "claude", title: "Main task", directory: "/home/dev/proj-a", timestamp: "2026-12-07T12:00:00Z", is_subagent: false, resume_command: ["claude", "--resume", "m1"] },
+    { id: "sub1", agent: "claude", title: "Worker subagent", directory: "/home/dev/proj-a", timestamp: "2026-12-07T13:00:00Z", is_subagent: true, resume_command: ["claude", "--resume", "sub1"] },
+  ];
+  const hidden = buildSessionRows({ sessions: mixed, liveIds: new Set(), scope: "project", projectDir: "/home/dev/proj-a", homeDir: "/home/dev", showSubagents: false, nowMs: now });
+  assert.equal(hidden.stats.total, 1);
+  assert.equal(hidden.stats.subagentTotal, 1);
+  assert.equal(hidden.stats.filteredTotal, 1);
+
+  const shown = buildSessionRows({ sessions: mixed, liveIds: new Set(), scope: "project", projectDir: "/home/dev/proj-a", homeDir: "/home/dev", showSubagents: true, nowMs: now });
+  assert.equal(shown.stats.total, 2);
+  assert.equal(shown.stats.filteredTotal, 2);
 });

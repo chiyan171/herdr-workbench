@@ -314,6 +314,42 @@ export function buildForgeAgentPrompt(item, { intent = "review", failedLog = "",
   return header.join("\n");
 }
 
+export function normalizeForgeConfig(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const cleanEntry = (e, defHost) => {
+    const o = e && typeof e === "object" ? e : {};
+    return {
+      host: String(o.host ?? defHost).trim().replace(/^https?:\/\//i, "").replace(/\/+$/, ""),
+      repo: String(o.repo ?? "").trim(),
+      token: String(o.token ?? "").trim(),
+      proxy: String(o.proxy ?? "").trim(),
+      defaultBase: String(o.defaultBase ?? "").trim(),
+      defaultMergeMethod: ["merge", "squash", "rebase"].includes(o.defaultMergeMethod) ? o.defaultMergeMethod : "merge",
+    };
+  };
+  return {
+    v: 1,
+    github: cleanEntry(r.github, "github.com"),
+    gitlab: cleanEntry(r.gitlab, ""),
+  };
+}
+
+export function buildForgeEnvPairs(provider, cfg) {
+  const c = cfg && typeof cfg === "object" ? cfg : {};
+  const pairs = [];
+  if (provider === "github") {
+    if (c.host && c.host !== "github.com") pairs.push(`GH_HOST=${c.host}`);
+    if (c.token) pairs.push(`GH_TOKEN=${c.token}`);
+  } else if (provider === "gitlab") {
+    if (c.host) pairs.push(`GITLAB_HOST=${c.host}`);
+    if (c.token) pairs.push(`GITLAB_TOKEN=${c.token}`);
+  }
+  if (c.proxy) {
+    pairs.push(`HTTPS_PROXY=${c.proxy}`, `HTTP_PROXY=${c.proxy}`, `ALL_PROXY=${c.proxy}`);
+  }
+  return pairs;
+}
+
 export function formatShortAge(iso) {
   const ts = Date.parse(String(iso ?? ""));
   if (!Number.isFinite(ts)) return "";

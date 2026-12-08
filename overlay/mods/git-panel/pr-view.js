@@ -29,6 +29,10 @@ export class ForgeController {
     this.detailLoading = false;
     this.subTab = "overview"; // overview | files | ci | commits
     this.creating = false;
+    this.configuring = false;
+    this.cfgLoaded = false;
+    this.cfg = null;
+    this.testResult = null;
     this.mergeConfirm = false;
     this.mergeMethod = "merge";
     this.mergeDeleteBranch = false;
@@ -38,6 +42,12 @@ export class ForgeController {
 
     this.searchInput = InputState.new({ placeholder: provider === "gitlab" ? "搜索 !MR 标题/作者/分支…" : "搜索 #PR 标题/作者/分支…" });
     this.repoInput = InputState.new({ placeholder: provider === "gitlab" ? "自定义仓库（如 group/project 或 host/group/project）" : "自定义仓库（如 owner/repo）" });
+    this.cfgHost = InputState.new({ placeholder: provider === "gitlab" ? "GitLab 域名（如 gitlab.com 或自建域名）" : "github.com（或 GHE 域名）" });
+    this.cfgRepo = InputState.new({ placeholder: provider === "gitlab" ? "默认仓库（留空自动取 git remote）" : "默认仓库（留空自动取 git remote）" });
+    this.cfgToken = InputState.new({ placeholder: provider === "gitlab" ? "可选：覆盖 GITLAB_TOKEN（留空用 glab 登录态）" : "可选：覆盖 GH_TOKEN（留空用 gh 登录态）" });
+    this.cfgProxy = InputState.new({ placeholder: "可选：代理地址（如 http://127.0.0.1:7897 或 socks5://127.0.0.1:10880）" });
+    this.cfgBase = InputState.new({ placeholder: "默认目标分支（如 main / develop）" });
+    this.cfgMerge = "merge";
     this.commentInput = TextareaState.new({ placeholder: "输入评论或评审意见…", rows: 3 });
     this.createTitle = InputState.new({ placeholder: provider === "gitlab" ? "MR 标题…" : "PR 标题…" });
     this.createBase = InputState.new({ placeholder: "目标分支（留空使用默认分支）" });
@@ -50,12 +60,81 @@ export class ForgeController {
 
   effectiveRepo(ctx) {
     if (this.repoOverride) return this.repoOverride;
+    if (this.cfg?.repo) return this.cfg.repo;
     const rem = this.provider === "gitlab" ? ctx?.remotes?.gitlab : ctx?.remotes?.github;
     return rem?.spec || "";
   }
 
+  openConfig(ctx, cx) {
+    this.configuring = true;
+    this.creating = false;
+    this.testResult = null;
+    cx.spawn(async (cx) => {
+      const full = await forge.loadForgeConfig(true);
+      const c = full[this.provider];
+      this.cfg = c;
+      this.cfgLoaded = true;
+      this.cfgHost.set_value(c.host || "");
+      this.cfgRepo.set_value(c.repo || "");
+      this.cfgToken.set_value(c.token || "");
+      this.cfgProxy.set_value(c.proxy || "");
+      this.cfgBase.set_value(c.defaultBase || "");
+      this.cfgMerge = c.defaultMergeMethod || "merge";
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  draftConfigObj() {
+    return {
+      host: this.cfgHost.value().trim(),
+      repo: this.cfgRepo.value().trim(),
+      token: this.cfgToken.value().trim(),
+      proxy: this.cfgProxy.value().trim(),
+      defaultBase: this.cfgBase.value().trim(),
+      defaultMergeMethod: this.cfgMerge,
+    };
+  }
+
+  saveConfig(ctx, cx) {
+    const entry = this.draftConfigObj();
+    cx.spawn(async (cx) => {
+      try {
+        const full = await forge.loadForgeConfig(false);
+        const saved = await forge.saveForgeConfig({ ...full, [this.provider]: entry });
+        this.cfg = saved[this.provider];
+        this.mergeMethod = this.cfg.defaultMergeMethod || "merge";
+        this.configuring = false;
+        this.loadedKey = "";
+        notify({ title: `已保存 ${this.provider === "gitlab" ? "GitLab" : "GitHub"} 配置`, level: "info", timeout: 2200 });
+        this.load(ctx, cx, { force: true });
+      } catch (e) {
+        notify({ title: "保存配置失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  testConfig(ctx, cx) {
+    const entry = this.draftConfigObj();
+    this.testResult = { ok: null, detail: "正在测试连接…" };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      this.testResult = await forge.testForgeConnection(this.provider, entry, { cwd: ctx?.root, on: ctx?.on });
+      cx.notify();
+    });
+  }
+
   ensureLoaded(ctx, cx) {
     this.lastCtx = ctx;
+    if (!this.cfgLoaded) {
+      this.cfgLoaded = true;
+      cx.spawn(async (cx) => {
+        const full = await forge.loadForgeConfig(false);
+        this.cfg = full[this.provider];
+        this.mergeMethod = this.cfg?.defaultMergeMethod || "merge";
+        cx.notify();
+      });
+    }
     const repo = this.effectiveRepo(ctx);
     const key = `${ctx?.root ?? ""}\0${ctx?.on ?? ""}\0${repo}\0${this.state}`;
     if (this.loadedKey === key) return;
@@ -177,9 +256,12 @@ export class ForgeController {
           .child(Input.new(this.searchInput).flex_1().min_w(0).text_size(11).text_color(t.foreground)))
         .child(actBtn(`fg-${this.provider}-new`, `+ ${kindName}`, () => {
           this.creating = true;
+          this.configuring = false;
           this.createTitle.set_value(ctx.branch ? `${ctx.branch}` : "");
+          this.createBase.set_value(this.cfg?.defaultBase || "");
           this.createBody.set_value("");
         }, { accent: true }))
+        .child(actBtn(`fg-${this.provider}-cfg`, "⚙ 配置", (cx) => this.openConfig(ctx, cx)))
         .child(actBtn(`fg-${this.provider}-ref`, this.loading ? "…" : "↻", (cx) => this.load(ctx, cx, { force: true }))))
       // State filter strip
       .child(h_flex().flex_none().px(8).py(4).gap(2).border_b(1).border_color(t.border)
@@ -204,7 +286,9 @@ export class ForgeController {
         ? v_flex().flex_1().p(12).gap(8)
           .child(div().text_size(12).font_semibold().text_color(t.ansi1).child(`${isGl ? "GitLab" : "GitHub"} 连接/读取异常`))
           .child(div().text_size(11.5).text_color(t.muted).child(this.error.message))
-          .child(h_flex().gap(6).child(actBtn(`fg-${this.provider}-retry`, "↻ 重试", (cx) => this.load(ctx, cx, { force: true }), { accent: true })))
+          .child(h_flex().gap(6)
+            .child(actBtn(`fg-${this.provider}-retry`, "↻ 重试", (cx) => this.load(ctx, cx, { force: true }), { accent: true }))
+            .child(actBtn(`fg-${this.provider}-err-cfg`, "⚙ 打开配置", (cx) => this.openConfig(ctx, cx))))
         : filtered.length === 0
           ? div().flex_1().p(14).text_size(12).text_color(t.dim).child(this.loading ? `正在加载 ${kindName} 列表…` : `当前筛选下没有 ${kindName}`)
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
@@ -236,9 +320,39 @@ export class ForgeController {
               })))
             .child(Scrollbar.vertical(`fg-vlist-${this.provider}`).viewport_from_layout().absolute().inset_0()));
 
-    // Right pane: Create form OR Selected PR/MR detail
+    // Right pane: Config form OR Create form OR Selected PR/MR detail
     let rightPane;
-    if (this.creating) {
+    if (this.configuring) {
+      const cfgField = (lbl, st) => v_flex().flex_none().gap(4)
+        .child(div().text_size(11).text_color(t.muted).child(lbl))
+        .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+          .child(Input.new(st).flex_1().min_w(0).text_size(12).text_color(t.foreground)));
+      rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
+        .child(v_flex().id(`fg-cfg-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(10)
+          .child(h_flex().flex_none().gap(8).items_center()
+            .child(div().font_semibold().text_size(13.5).child(`${isGl ? "GitLab MR" : "GitHub PR"} 连接与偏好配置`))
+            .child(div().flex_1())
+            .child(actBtn(`fg-cfg-test-${this.provider}`, "测试连接", (cx) => this.testConfig(ctx, cx)))
+            .child(actBtn(`fg-cfg-cancel-${this.provider}`, "取消", () => { this.configuring = false; }))
+            .child(actBtn(`fg-cfg-save-${this.provider}`, "保存配置", (cx) => this.saveConfig(ctx, cx), { accent: true })))
+          .when(Boolean(this.testResult), (e) => e.child(div().flex_none().p(8).rounded(6)
+            .bg(this.testResult.ok === true ? tint(t.ansi2, "1f") : this.testResult.ok === false ? tint(t.ansi1, "1f") : t.raised)
+            .text_size(11.5)
+            .text_color(this.testResult.ok === true ? t.ansi2 : this.testResult.ok === false ? t.ansi1 : t.muted)
+            .child(this.testResult.detail)))
+          .child(cfgField(isGl ? "GitLab 实例域名 (GITLAB_HOST)" : "GitHub 域名 (GH_HOST)", this.cfgHost))
+          .child(cfgField("默认仓库路径（留空自动识别 git remote）", this.cfgRepo))
+          .child(cfgField(isGl ? "个人访问令牌 GITLAB_TOKEN（可选，仅保存在本机 0600 配置文件）" : "个人访问令牌 GH_TOKEN（可选，仅保存在本机 0600 配置文件）", this.cfgToken))
+          .child(cfgField("HTTP / SOCKS 代理（可选，解决公司内网/VPN 连通问题）", this.cfgProxy))
+          .child(cfgField("默认目标分支（新建 PR/MR 时预填）", this.cfgBase))
+          .child(v_flex().flex_none().gap(4)
+            .child(div().text_size(11).text_color(t.muted).child("默认合并策略"))
+            .child(h_flex().gap(4)
+              .child(pill(`fg-cfg-mm-m`, "Merge", this.cfgMerge === "merge", () => { this.cfgMerge = "merge"; }))
+              .child(pill(`fg-cfg-mm-s`, "Squash", this.cfgMerge === "squash", () => { this.cfgMerge = "squash"; }))
+              .child(pill(`fg-cfg-mm-r`, "Rebase", this.cfgMerge === "rebase", () => { this.cfgMerge = "rebase"; })))))
+        .child(Scrollbar.vertical(`fg-cfg-${this.provider}`).absolute().inset_0());
+    } else if (this.creating) {
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(10)
           .child(h_flex().flex_none().gap(8).items_center()
@@ -394,6 +508,6 @@ export class ForgeController {
 
     return isWide
       ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch().overflow_hidden().child(listPane).child(rightPane)
-      : (this.creating || this.selectedNum ? rightPane : listPane);
+      : (this.configuring || this.creating || this.selectedNum ? rightPane : listPane);
   }
 }

@@ -80,7 +80,7 @@ export default class Tabs extends View {
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     this.panelsCache = savedPanels();
     this.lastReturnTab = new Map();
-    this.pendingTool = null;
+    this.pendingTools = new Map();
     // names: Hide Names can also be installed without File Editor.
     if (!checking()) cx.spawn(async cx => {
       this.hasEditor = await readTextFile(`${appHome()}/mods/file-editor/mod.json`).then(text => text != null, () => false);
@@ -115,11 +115,12 @@ export default class Tabs extends View {
     if (!space) return;
     const allPanes = panes(), panesByTab = tabTools.indexPanesByTab(allPanes);
     const selectedTabId = (space.tabs ?? []).find(t => t.active)?.id ?? focused()?.tab ?? null;
+    const pendingKey = `${space.id}\n${kind}`;
     const dec = tabTools.decideToolAction({
       kind, space, selectedTabId, panesByTab, allPanes, focus: focused(),
       fileTabs: shared("herdr.fileTabs"), toolTabs: shared("herdr.toolTabs"),
       lastReturnTab: this.lastReturnTab.get(space.id) ?? null,
-      command, now: Date.now(), pendingCreate: this.pendingTool,
+      command, now: Date.now(), pendingCreate: this.pendingTools.get(pendingKey) ?? null,
     });
     if (kind === "git" && (dec.action === "select" || dec.action === "create")) {
       const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
@@ -139,7 +140,7 @@ export default class Tabs extends View {
       const pane = (panesByTab.get(dec.tabId) ?? []).find(p => p.mod === tabTools.TOOL_SPEC[kind].mod);
       if (pane) run("pane.focus", { pane: pane.pane });
     } else if (dec.action === "create") {
-      this.pendingTool = { space: space.id, kind, key: dec.key, name: dec.name, before: dec.before, at: Date.now() };
+      this.pendingTools.set(pendingKey, { space: space.id, kind, key: dec.key, name: dec.name, before: dec.before, at: Date.now() });
       run("tab.new", { name: dec.name, space: space.id, mod: dec.mod, props: dec.props });
     }
   }
@@ -364,9 +365,13 @@ export default class Tabs extends View {
     if (htmlClaim.claimed) { fileTabs = htmlClaim.nextMap; setShared("herdr.fileTabs", fileTabs); setShared("herdr.pendingHtmlTab", null); }
     else if (htmlClaim.expired) setShared("herdr.pendingHtmlTab", null);
     let toolTabs = shared("herdr.toolTabs");
-    const toolClaim = tabTools.claimPendingTab(this.pendingTool, allSpaces, space, toolTabs, now);
-    if (toolClaim.claimed) { toolTabs = toolClaim.nextMap; setShared("herdr.toolTabs", toolTabs); this.pendingTool = null; }
-    else if (toolClaim.expired) this.pendingTool = null;
+    if (this.pendingTools.size > 0) {
+      for (const [pk, pend] of [...this.pendingTools.entries()]) {
+        const toolClaim = tabTools.claimPendingTab(pend, allSpaces, space, toolTabs, now);
+        if (toolClaim.claimed) { toolTabs = toolClaim.nextMap; setShared("herdr.toolTabs", toolTabs); this.pendingTools.delete(pk); }
+        else if (toolClaim.expired) this.pendingTools.delete(pk);
+      }
+    }
     const hidden = shared("names.hidden") === true; // names:
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;

@@ -5,9 +5,11 @@ import path from "node:path";
 
 import {
   buildForgeAgentPrompt,
+  buildForgeEnvPairs,
   classifyForgeError,
   detectRemotes,
   filterForgeItems,
+  normalizeForgeConfig,
   normalizeGithubPr,
   normalizeGitlabMr,
   parseRemoteUrl,
@@ -101,12 +103,23 @@ test("GF3: classifyForgeError & buildForgeAgentPrompt produce actionable diagnos
   assert.ok(pRev.includes("Code Review"));
 });
 
-test("GF4: git-panel preserves AI commit message generation (write.js + main.js wiring)", () => {
+test("GF4: git-panel preserves AI commit message generation (write.js 6 models + main.js visible picker + Forge config)", () => {
   const gpDir = path.resolve("overlay/mods/git-panel");
   const mainJs = fs.readFileSync(path.join(gpDir, "main.js"), "utf8");
   const writeJs = fs.readFileSync(path.join(gpDir, "write.js"), "utf8");
+  const prViewJs = fs.readFileSync(path.join(gpDir, "pr-view.js"), "utf8");
   assert.match(writeJs, /export\s+(?:function|const)\s+writer\b/, "write.js must export writer()");
+  assert.ok(writeJs.includes("antigravity:default") && writeJs.includes("opencode:default"), "write.js must support Claude/Codex/AGY/OpenCode");
   assert.ok(mainJs.includes('import * as write from "./write.js"'), "main.js must import write.js");
-  assert.ok(mainJs.includes("git-write") && mainJs.includes("git-choose-writer"), "AI commit writer buttons must stay intact");
+  assert.ok(mainJs.includes("git-write") && mainJs.includes("git-choose-writer") && mainJs.includes("git-open-commit"), "AI commit writer & Commit switch must stay intact");
   assert.ok(mainJs.includes("this.generate(") && mainJs.includes("this.useGenerated("), "AI commit generation handlers must stay intact");
+  assert.ok(prViewJs.includes("⚙ 配置") && prViewJs.includes("测试连接"), "pr-view must include Forge config & connection test UI");
+
+  const cfg = normalizeForgeConfig({ gitlab: { host: "https://gitlab.example.com/", token: "tok_x", proxy: "http://127.0.0.1:7897", defaultMergeMethod: "squash" } });
+  assert.equal(cfg.gitlab.host, "gitlab.example.com");
+  assert.equal(cfg.gitlab.defaultMergeMethod, "squash");
+  const envPairs = buildForgeEnvPairs("gitlab", cfg.gitlab);
+  assert.ok(envPairs.includes("GITLAB_HOST=gitlab.example.com"));
+  assert.ok(envPairs.includes("GITLAB_TOKEN=tok_x"));
+  assert.ok(envPairs.includes("HTTPS_PROXY=http://127.0.0.1:7897"));
 });

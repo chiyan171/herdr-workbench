@@ -190,3 +190,24 @@ test("TT7 [T7]: indexPanesByTab matches filter across 500 randomized panes in <2
     assert.deepEqual(byTab.get(tid) ?? [], allPanes.filter((p) => p.tab === tid));
   }
 });
+
+// T8: findToolTab falls back to tab name when inactive mod tab is absent from panesByTab & toolTabs
+test("TT8 [T8]: findToolTab deduplicates inactive tool tabs by name and enforces 1200ms pending guard", () => {
+  assert.ok(PENDING_CREATE_MS >= 1200, `PENDING_CREATE_MS=${PENDING_CREATE_MS} should be >= 1200`);
+  const space = {
+    id: "s1",
+    folder: "/repo",
+    tabs: [
+      { id: "t1", name: "zsh", active: true },
+      { id: "t-sess", name: "Sessions", active: false },
+      { id: "t-sched", name: "Scheduler", active: false },
+      { id: "t-br", name: "Browser", active: false },
+      { id: "t-git", name: "Git", active: false },
+    ],
+  };
+  const emptyPanes = new Map();
+  assert.equal(findToolTab("sessions", space, emptyPanes, {}, {}), "t-sess");
+  assert.equal(findToolTab("scheduler", space, emptyPanes, {}, {}), "t-sched");
+  assert.equal(findToolTab("browser", space, emptyPanes, {}, {}), "t-br");
+  assert.equal(findToolTab("git", space, emptyPanes, {}, {}), "t-git");
+});

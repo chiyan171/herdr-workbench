@@ -48,11 +48,27 @@ const cachePath = () => `${appHome()}/data/session-manager/cache.json`;
 const parkedPath = () => `${appHome()}/data/session-park/parked.json`;
 
 function activeSpaceFolder() {
+  const h = normalizeDir(home());
   const sp = (spaces() ?? []).find((s) => s.active);
-  if (sp && !sp.machine && sp.folder) return sp.folder;
+  const allPanes = panes() ?? [];
   const f = focused();
-  if (f?.cwd) return f.cwd;
-  return "";
+  const focusedPane = f?.pane ? allPanes.find((p) => p.pane === f.pane) : null;
+  // 1. Focused non-mod terminal pane cwd
+  if (focusedPane && !focusedPane.mod && focusedPane.cwd && normalizeDir(focusedPane.cwd) !== h) return focusedPane.cwd;
+  if (f?.cwd && normalizeDir(f.cwd) !== h) return f.cwd;
+  // 2. Active tab or any terminal pane inside the active space (prefer deepest non-$HOME project path)
+  if (sp) {
+    const tabIds = new Set((sp.tabs ?? []).map((t) => t.id));
+    const activeTabId = (sp.tabs ?? []).find((t) => t.active)?.id;
+    const activePane = allPanes.find((p) => p.terminal && p.cwd && p.tab === activeTabId && normalizeDir(p.cwd) !== h);
+    if (activePane?.cwd) return activePane.cwd;
+    const spacePanes = allPanes
+      .filter((p) => p.terminal && p.cwd && tabIds.has(p.tab) && normalizeDir(p.cwd) !== h)
+      .sort((a, b) => normalizeDir(b.cwd).length - normalizeDir(a.cwd).length);
+    if (spacePanes[0]?.cwd) return spacePanes[0].cwd;
+    if (!sp.machine && sp.folder) return sp.folder;
+  }
+  return f?.cwd || "";
 }
 
 function spaceForDir(dir) {
@@ -96,13 +112,15 @@ export default class SessionManager extends View {
     this.error = null;
     this.rev = 0;
 
-    this.scope = localStorage.getItem("sm.scope") || "project"; // "project" | "all" | "by-project"
-    if (!["project", "all", "by-project"].includes(this.scope)) this.scope = "project";
-    this.selectedProject = "__ALL__";
+    this.scope = localStorage.getItem("sm.scope") || "project"; // "project" | "all"
+    if (this.scope !== "project" && this.scope !== "all") this.scope = "project";
+    this.selectedProject = "__CURRENT__";
     this.agentFilter = null;
     this.onlyLive = false;
     this.onlyPinned = false;
+    this.showSubagents = false;
     this.includeHidden = false;
+    this.openingGuard = new Map();
     this.query = "";
     this.projQuery = "";
     this.hotKey = null;
@@ -222,13 +240,27 @@ export default class SessionManager extends View {
 
   async openSession(session, cx) {
     if (!session) return;
+    const guardKey = `${session.agent}:${session.id}`;
+    const lastOpen = this.openingGuard.get(guardKey) || 0;
+    if (Date.now() - lastOpen < 1500) return;
+    this.openingGuard.set(guardKey, Date.now());
+
     const liveMap = detectLiveSessionIds(terminals() ?? [], [session.id]);
     const liveTerm = liveMap.get(session.id);
     if (liveTerm) {
       jumpToTerminal(liveTerm);
       return;
     }
+    const name = (session.title || agentMeta(session.agent).label).slice(0, 44);
+    // Fallback: if a tab in the target space already matches this exact session title, focus it instead of opening duplicates
     const dir = normalizeDir(session.directory) || home();
+    const sp = spaceForDir(dir);
+    const existingTab = (sp?.tabs ?? []).find((tb) => tb.name === name);
+    if (existingTab) {
+      if (sp) run("space.select", { id: sp.id });
+      run("tab.select", { id: existingTab.id });
+      return;
+    }
     const exists = await exec("test", ["-d", dir], { timeout: 3000 }).then((r) => r.code === 0, () => false);
     if (!exists) {
       notify({ title: "目录不存在", body: `${dir} 已被移除，无法恢复该会话。`, level: "warning" });
@@ -239,8 +271,6 @@ export default class SessionManager extends View {
       notify({ title: "无法恢复会话", body: "该会话缺少可用的恢复命令。", level: "error" });
       return;
     }
-    const name = (session.title || agentMeta(session.agent).label).slice(0, 44);
-    const sp = spaceForDir(dir);
     if (sp) {
       run("space.select", { id: sp.id });
       run("tab.new", { space: sp.id, folder: dir, argv, name });
@@ -331,8 +361,8 @@ export default class SessionManager extends View {
     const merged = mergeParkedSessions(this.sessions, this.parkedDb);
     const liveMap = detectLiveSessionIds(terminals() ?? [], merged.map((s) => s.id));
     const liveKey = [...liveMap.keys()].sort().join(",");
-    const selProj = isWide ? this.selectedProject : null;
-    const key = `${this.rev}\0${this.foldRev}\0${isWide ? 1 : 0}\0${this.scope}\0${selProj ?? ""}\0${projectDir}\0${this.agentFilter ?? ""}\0${this.onlyLive ? 1 : 0}\0${this.onlyPinned ? 1 : 0}\0${this.query}\0${liveKey}`;
+    const selProj = isWide ? (this.selectedProject === "__CURRENT__" && !projectDir ? "__ALL__" : this.selectedProject) : null;
+    const key = `${this.rev}\0${this.foldRev}\0${isWide ? 1 : 0}\0${this.scope}\0${selProj ?? ""}\0${projectDir}\0${this.agentFilter ?? ""}\0${this.onlyLive ? 1 : 0}\0${this.onlyPinned ? 1 : 0}\0${this.showSubagents ? 1 : 0}\0${this.query}\0${liveKey}`;
     if (this.planCache?.key === key) return this.planCache.val;
     const plan = buildSessionRows({
       sessions: merged,
@@ -343,6 +373,7 @@ export default class SessionManager extends View {
       agentFilter: this.agentFilter,
       onlyLive: this.onlyLive,
       onlyPinned: this.onlyPinned,
+      showSubagents: this.showSubagents,
       query: this.query,
       foldedProjects: this.foldedProjects,
       homeDir: home(),
@@ -487,11 +518,10 @@ export default class SessionManager extends View {
     const mainRowW = isWide ? Math.max(300, wide - LEFT_W - 8) : Math.max(240, wide - 8);
 
     const mainCol = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
-      // Narrow mode scope switcher
+      // Narrow mode scope switcher (当前项目 = strictly current workspace; 全部项目 = all)
       .when(!isWide, (e) => e.child(h_flex().flex_none().px(8).py(5).gap(3).border_b(1).border_color(t.border)
         .child(pill("sm-sc-proj", "当前项目", this.scope === "project", () => this.setScope("project"), stats.projectTotal))
-        .child(pill("sm-sc-all", "全部", this.scope === "all", () => this.setScope("all"), stats.total))
-        .child(pill("sm-sc-by", "按项目", this.scope === "by-project", () => this.setScope("by-project"), plan.projectFacets.length))))
+        .child(pill("sm-sc-all", "全部项目", this.scope === "all", () => this.setScope("all"), stats.total))))
       // Search bar
       .child(h_flex().flex_none().h(34).px(8).gap(6).items_center().border_b(1).border_color(t.border)
         .child(h_flex().flex_1().min_w(0).h(24).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
@@ -500,6 +530,7 @@ export default class SessionManager extends View {
           .when(Boolean(this.query), (x) => x.child(div().id("sm-q-clear").flex_none().px(3).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
             .on_click((_e, cx) => { this.input.set_value(""); this.query = ""; this.planCache = null; cx.notify(); }).child("✕"))))
         .child(pill("sm-f-live", "仅运行中", this.onlyLive, () => { this.onlyLive = !this.onlyLive; this.planCache = null; }))
+        .child(pill("sm-f-sub", this.showSubagents ? "含子代理" : "子代理", this.showSubagents, () => { this.showSubagents = !this.showSubagents; this.planCache = null; this.scroll.scroll_to_item(0); }, stats.subagentTotal))
         .child(pill("sm-f-hid", this.includeHidden ? "含隐藏" : "隐藏", this.includeHidden, (cx) => { this.includeHidden = !this.includeHidden; this.ensureLoaded(cx, { force: true }); })))
       // Dynamic Agent CLI filter bar (fixed height so Taffy never starves v_virtual_list below)
       .child(h_flex().flex_none().h(30).px(8).gap(3).items_center().overflow_hidden().border_b(1).border_color(t.border)

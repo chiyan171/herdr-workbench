@@ -64,7 +64,7 @@ test("BA2: buildFixPrompt & parseAgentTerminals format structured Agent prompts 
 test("BA3: real annotator-daemon enforces 401 auth, 400 malformed JSON, PNG save, history persistence & fallback workbench", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ba-test-"));
   const stateFile = path.join(tmp, "daemon.json");
-  const daemon = await createAnnotatorDaemon({ stateFile, dataRoot: tmp, homeDir: tmp });
+  const daemon = await createAnnotatorDaemon({ stateFile, dataRoot: tmp, homeDir: tmp, disableAutoAttach: true });
 
   const req = async (method, ep, body, tok = daemon.token) => {
     const r = await fetch(`http://${daemon.host}${ep}`, {

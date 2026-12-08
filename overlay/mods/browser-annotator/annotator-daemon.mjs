@@ -20,6 +20,8 @@ const HOME = os.homedir();
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_CAPTURES = 100;
 const MAX_HISTORY = 100;
+const LAUNCHAGENT_LABEL = "dev.herdr.workbench.annotator";
+const LAUNCHAGENT_PLIST = path.join(HOME, "Library/LaunchAgents", `${LAUNCHAGENT_LABEL}.plist`);
 
 const EXTRA_PATH = [
   path.join(HOME, ".local/bin"),
@@ -180,13 +182,20 @@ document.getElementById('go').onclick=async()=>{
 };</script></body></html>`;
 }
 
-export async function createAnnotatorDaemon({ stateFile, dataRoot, homeDir = HOME } = {}) {
+export async function createAnnotatorDaemon({
+  stateFile,
+  dataRoot,
+  homeDir = HOME,
+  disableAutoAttach = false,
+  autoAttachMs = 1500,
+} = {}) {
   const capturesDir = path.join(dataRoot, "captures");
   const historyFile = path.join(dataRoot, "history.jsonl");
   fs.mkdirSync(capturesDir, { recursive: true });
 
   const token = crypto.randomBytes(24).toString("hex");
   const attached = new Map(); // targetId -> { ws, send, close }
+  let scanning = false;
 
   function appendHistory(rec) {
     let lines = [];
@@ -238,10 +247,10 @@ export async function createAnnotatorDaemon({ stateFile, dataRoot, homeDir = HOM
     return rec;
   }
 
-  async function attachTarget(target) {
+  async function attachTarget(target, { expand = false } = {}) {
     const prev = attached.get(target.id);
     if (prev && prev.ws.readyState === 1) {
-      await prev.send("Runtime.evaluate", { expression: "window.__herdrAnnotatorToggle?.(true)" }).catch(() => {});
+      if (expand) await prev.send("Runtime.evaluate", { expression: "window.__herdrAnnotatorToggle?.(true)" }).catch(() => {});
       return { attached: true, targetId: target.id };
     }
     const ws = new WebSocket(target.wsUrl);
@@ -295,9 +304,22 @@ export async function createAnnotatorDaemon({ stateFile, dataRoot, homeDir = HOM
     await send("Runtime.addBinding", { name: "__herdrAnnotatorBridge" });
     await send("Page.addScriptToEvaluateOnNewDocument", { source: OVERLAY_SCRIPT });
     await send("Runtime.evaluate", { expression: OVERLAY_SCRIPT });
+    if (expand) await send("Runtime.evaluate", { expression: "window.__herdrAnnotatorToggle?.(true)" }).catch(() => {});
 
     attached.set(target.id, { ws, send, close: () => { try { ws.close(); } catch {} } });
     return { attached: true, targetId: target.id };
+  }
+
+  async function autoAttachPass() {
+    if (scanning) return;
+    scanning = true;
+    try {
+      const tabs = await listCdpTargets(homeDir);
+      for (const t of tabs) {
+        if (attached.has(t.id)) continue;
+        await attachTarget(t, { expand: false }).catch(() => {});
+      }
+    } catch {} finally { scanning = false; }
   }
 
   const server = http.createServer(async (req, res) => {
@@ -334,7 +356,7 @@ export async function createAnnotatorDaemon({ stateFile, dataRoot, homeDir = HOM
           ?? (body.urlMatch ? tabs.find((t) => t.url.includes(body.urlMatch)) : null)
           ?? tabs[0];
         if (!target) return sendJson(404, { error: "未找到运行中的浏览器标签页，请先打开网页或 HTML" });
-        const out = await attachTarget(target);
+        const out = await attachTarget(target, { expand: body.expand !== false });
         return sendJson(200, { ok: true, ...out, url: target.url, title: target.title });
       }
       if (req.method === "POST" && u.pathname === "/capture") {
@@ -371,7 +393,12 @@ export async function createAnnotatorDaemon({ stateFile, dataRoot, homeDir = HOM
     fs.renameSync(tmp, stateFile);
   }
 
+  const watchTimer = disableAutoAttach ? null : setInterval(() => { autoAttachPass().catch(() => {}); }, autoAttachMs);
+  watchTimer?.unref?.();
+  if (!disableAutoAttach) autoAttachPass().catch(() => {});
+
   const close = (exitProc = false) => {
+    if (watchTimer) clearInterval(watchTimer);
     for (const s of attached.values()) s.close();
     attached.clear();
     try { server.close(); } catch {}
@@ -382,11 +409,47 @@ export async function createAnnotatorDaemon({ stateFile, dataRoot, homeDir = HOM
     if (exitProc) process.exit(0);
   };
 
-  return { port, token, host: `127.0.0.1:${port}`, close };
+  return { port, token, host: `127.0.0.1:${port}`, autoAttachPass, close };
+}
+
+function installLaunchAgent({ stateFile, dataRoot, daemonScript }) {
+  if (process.platform !== "darwin") return { supported: false };
+  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const logOut = path.join(dataRoot, "daemon.log");
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>${LAUNCHAGENT_LABEL}</string>
+  <key>ProgramArguments</key><array>
+    <string>${esc(process.execPath)}</string>
+    <string>${esc(daemonScript)}</string>
+    <string>${esc(stateFile)}</string>
+    <string>${esc(dataRoot)}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>${esc(logOut)}</string>
+  <key>StandardErrorPath</key><string>${esc(logOut)}</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>${esc(CHILD_ENV.PATH)}</string>
+    <key>HOME</key><string>${esc(HOME)}</string>
+  </dict>
+</dict></plist>\n`;
+  fs.mkdirSync(path.dirname(LAUNCHAGENT_PLIST), { recursive: true });
+  fs.writeFileSync(LAUNCHAGENT_PLIST, xml, "utf8");
+  const uid = process.getuid?.() ?? 501;
+  spawnSync("launchctl", ["bootout", `gui/${uid}/${LAUNCHAGENT_LABEL}`], { timeout: 4000 });
+  spawnSync("launchctl", ["bootstrap", `gui/${uid}`, LAUNCHAGENT_PLIST], { timeout: 4000 });
+  return { supported: true, installed: true, plist: LAUNCHAGENT_PLIST };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [, , stateFile, dataRoot] = process.argv;
+  const [, , arg1, arg2, arg3] = process.argv;
+  if (arg1 === "--install-launchagent" && arg2 && arg3) {
+    console.log(JSON.stringify(installLaunchAgent({ stateFile: arg2, dataRoot: arg3, daemonScript: fileURLToPath(import.meta.url) }), null, 2));
+    process.exit(0);
+  }
+  const stateFile = arg1, dataRoot = arg2;
   if (!stateFile || !dataRoot) process.exit(2);
   const d = await createAnnotatorDaemon({ stateFile, dataRoot });
   process.on("SIGTERM", () => d.close(true));

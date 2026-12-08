@@ -377,3 +377,16 @@ test("D9 [I11/I12]: doc-index.mjs writes atomic v2 cache and buildDocRowPlan swi
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// D10: Context menu provides Copy Absolute Path & Copy Relative Path for both files and folders
+test("D10: file-explorer/menu.js exposes copy absolute & relative path actions for files and folders", () => {
+  const menuSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/file-explorer/menu.js"),
+    "utf8",
+  );
+  assert.ok(menuSrc.includes("复制绝对路径"), "missing Copy Absolute Path menu item");
+  assert.ok(menuSrc.includes("复制相对路径"), "missing Copy Relative Path menu item");
+  assert.ok(menuSrc.includes("复制项目路径"), "missing Copy Project Path menu item for workspace root");
+  assert.ok(menuSrc.includes("已复制绝对路径") && menuSrc.includes("已复制相对路径"), "missing copy path toast confirmations");
+  assert.ok(menuSrc.includes("cx?.write_to_clipboard?.(abs)") && menuSrc.includes("cx?.write_to_clipboard?.(m.path)"), "missing clipboard write calls for abs and rel paths");
+});

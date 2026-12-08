@@ -1279,6 +1279,7 @@ export default class GitPanel extends View {
           .child(mainTabBtn("gitlab", "GitLab MR", glCount))))
         .child(div().flex_1())
         .when(Boolean(this.root) && this.mainTab === "git", (e) => e
+          .child(this.button(t, "git-open-commit", ICON("commit"), "切换到工作区更改与 AI 提交面板", () => { this.pick({ kind: "work" }); }, { label: st.staged.length + st.unstaged.length ? `提交(${st.staged.length + st.unstaged.length})` : "提交" }))
           .child(this.button(t, "git-new-branch", CHROME("git-branch"), "新建并切换分支", () => this.openNaming({ what: "branch", at: st.oid, go: true }), { off: !st.oid, label: "+分支" }))
           .child(this.button(t, "git-new-tag", ICON("tag"), "在当前提交新建 Tag", () => this.openNaming({ what: "tag", at: st.oid }), { off: !st.oid, label: "+Tag" }))
           .child(this.button(t, "git-quick-stash", ICON("stash"), st.staged.length + st.unstaged.length ? "贮藏当前更改…" : "查看贮藏列表", (cx) => {
@@ -1626,31 +1627,37 @@ export default class GitPanel extends View {
       .when(Boolean(this.drafts.get(this.draftKey)?.suggestion), el => el.child(
         h_flex().px(10).pt(4).child(this.button(t, "git-use-generated", ICON("write"), "Replace the draft with the generated message",
           () => this.useGenerated(), { label: "Use generated message" }))))
-      .child(h_flex().flex_none().p(10).gap(8).items_end().border_t(1).border_color(t.border)
-        // The message, and at its right the button that has it written.
-        .child(h_flex().id("git-message").flex_1().min_w(0).min_h(32).pl(10).pr(3).py(3).gap(4).items_start().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          // Cmd+Enter, should the field pass it on instead of saying "submit".
-          .on_key_down((e, cx) => { if (e.key === "enter" && e.modifiers?.platform) { this.commit(cx); cx.stop_propagation(); cx.notify(); } })
-          .child(div().flex_1().min_w(0).py(3).child(Textarea.new(this.input).w_full().text_size(12).text_color(t.foreground)))
-          // The sparkle, and the glyph of who writes: Claude's in its orange, Codex's in the text color.
-          .child(h_flex().id("git-write").flex_none().h(24).px(5).gap(3).items_center().justify_center().rounded(6).text_color(this.writing ? t.accent : total ? t.muted : t.dim)
-            .tooltip(this.writing ? `${who.label} is writing…` : `Write the message with ${who.label}. Right-click to choose who writes`)
-            .when(Boolean(total) && !this.writing, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .child(v_flex().flex_none().p(10).gap(6).border_t(1).border_color(t.border)
+        // Explicit AI Commit Writer toolbar: visible model selector + 1-click AI generate
+        .child(h_flex().w_full().gap(6).items_center()
+          .child(h_flex().id("git-write").flex_none().h(22).px(8).gap(4).items_center().rounded(6).bg(total ? tint(t.accent, "20") : t.raised).text_size(11).font_medium().text_color(this.writing ? t.accent : total ? t.accent : t.dim)
+            .tooltip(this.writing ? `${who.label} 正在生成提交信息…` : `使用 ${who.label} 自动生成提交信息`)
+            .when(Boolean(total) && !this.writing, (e) => e.cursor_pointer().hover((s) => s.bg(tint(t.accent, "32"))))
             .on_click((_e, cx) => { cx.stop_propagation(); this.generate(cx); cx.notify(); })
-            .on_mouse_down("right", chooseWriter)
-            .child(this.writing ? svg(CHROME("spinner")).size(13).spin(900) : svg(ICON("write")).size(13))
-            .child(svg(ICON(who.tool)).size(11).flex_none().when(who.tool === "claude", (e) => e.text_color(CLAUDE))))
-          .child(this.button(t, "git-choose-writer", CHROME("chevron-down"), "Choose commit-message writer", chooseWriter)))
-        .child(offering
-          ? h_flex().id("git-offer-push").h(32).px(12).gap(5).flex_none().items_center().rounded(8).bg(pushable ? t.solid : t.raised).text_color(pushable ? t.solid_foreground : t.dim).text_size(12)
-            .tooltip(`Push to ${to.label}`)
-            .when(pushable, (e) => e.cursor_pointer()).on_click((_e, cx) => { if (pushable) this.push(cx); cx.notify(); })
-            .child(this.busy === "push" ? "Pushing…" : st.ahead ? `Push ↑${st.ahead}` : "Push")
-          : div().id("git-commit").h(32).px(12).flex().flex_none().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12)
-            .tooltip("Commit (Cmd+Enter in the message)")
-            .when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => { this.commit(cx); cx.notify(); })
-            .child(this.busy === "commit" ? "Committing…" : commitLabel)));
+            .child(this.writing ? svg(CHROME("spinner")).size(12).spin(900) : svg(ICON("write")).size(12))
+            .child(this.writing ? "AI 生成中…" : "✨ AI 生成提交"))
+          .child(h_flex().id("git-choose-writer").flex_none().h(22).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer()
+            .tooltip("点击切换用于自动生成 Commit 信息的 AI 模型")
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => { cx.stop_propagation(); chooseWriter(); cx.notify(); })
+            .child(`模型: ${who.label}`)
+            .child(svg(CHROME("chevron-down")).size(11).flex_none().text_color(t.dim)))
+          .child(div().flex_1())
+          .when(Boolean(this.drafts.get(this.draftKey)?.suggestion), (e) => e.child(div().text_size(10.5).text_color(t.accent).child("已有 AI 草稿"))))
+        .child(h_flex().w_full().gap(8).items_end()
+          .child(h_flex().id("git-message").flex_1().min_w(0).min_h(32).px(10).py(3).items_start().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text()
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_key_down((e, cx) => { if (e.key === "enter" && e.modifiers?.platform) { this.commit(cx); cx.stop_propagation(); cx.notify(); } })
+            .child(div().flex_1().min_w(0).py(3).child(Textarea.new(this.input).w_full().text_size(12).text_color(t.foreground))))
+          .child(offering
+            ? h_flex().id("git-offer-push").h(32).px(12).gap(5).flex_none().items_center().rounded(8).bg(pushable ? t.solid : t.raised).text_color(pushable ? t.solid_foreground : t.dim).text_size(12)
+              .tooltip(`Push to ${to.label}`)
+              .when(pushable, (e) => e.cursor_pointer()).on_click((_e, cx) => { if (pushable) this.push(cx); cx.notify(); })
+              .child(this.busy === "push" ? "Pushing…" : st.ahead ? `Push ↑${st.ahead}` : "Push")
+            : div().id("git-commit").h(32).px(12).flex().flex_none().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12)
+              .tooltip("Commit (Cmd+Enter in the message)")
+              .when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => { this.commit(cx); cx.notify(); })
+              .child(this.busy === "commit" ? "Committing…" : commitLabel))));
   }
 
   // The files of a commit or a stash, under what is said about it.

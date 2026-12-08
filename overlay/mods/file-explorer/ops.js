@@ -34,6 +34,8 @@ export const within = (path, dir) => path === dir || path.startsWith(`${dir}/`);
 export const isHtml = (path) => /\.html?$/i.test(String(path ?? ""));
 const BROWSER_BIN = "/opt/homebrew/bin/terminal-browser";
 let liveHtmlAvail = null;
+const pendingOpens = new Map();
+const OPEN_DEDUPE_MS = 1200;
 
 // Open a local HTML file in its own dedicated top-level terminal-browser tab (deduplicated per space).
 export async function openHtmlBrowserTab({ path, on = null }) {
@@ -44,6 +46,10 @@ export async function openHtmlBrowserTab({ path, on = null }) {
   const existing = shared("herdr.fileTabs")?.[key];
   if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
   const name = base(path) || path;
+  const byName = (sp?.tabs ?? []).find(t => t.name === name);
+  if (byName) { run("tab.select", { id: byName.id }); return; }
+  if (Date.now() - (pendingOpens.get(key) || 0) < OPEN_DEDUPE_MS) return;
+  pendingOpens.set(key, Date.now());
   setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
   run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", BROWSER_BIN, "open", path] });
 }
@@ -63,6 +69,10 @@ export function openFileTab(mod, { path, on = null, select = null, forceEditor =
     return;
   }
   const name = base(path) || path;
+  const byName = (sp?.tabs ?? []).find(t => t.name === name);
+  if (byName && !select) { run("tab.select", { id: byName.id }); return; }
+  if (Date.now() - (pendingOpens.get(key) || 0) < OPEN_DEDUPE_MS) return;
+  pendingOpens.set(key, Date.now());
   run("tab.new", { name, space: sp?.id, mod, props: { file: path, on, ...(select ? { select } : {}) } });
 }
 

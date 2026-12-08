@@ -29,10 +29,12 @@ export function normalizeDir(p) {
   return s.replace(/\/+$/, "");
 }
 
-export function isDirMatch(sessionDir, projectDir) {
+export function isDirMatch(sessionDir, projectDir, homeDir = "") {
   const s = normalizeDir(sessionDir), p = normalizeDir(projectDir);
   if (!s || !p) return false;
-  if (p === "/") return s.startsWith("/");
+  // Never prefix-match every project under "/" or $HOME (prevents home-folder spaces from matching all repos!)
+  const h = normalizeDir(homeDir);
+  if (p === "/" || (h && p === h)) return s === p;
   return s === p || s.startsWith(p + "/");
 }
 
@@ -189,7 +191,7 @@ export function buildProjectFacets(sessions, liveIds = null, activeProjectDir = 
     let f = map.get(dir);
     if (!f) {
       const { name, tidy } = projectLabel(dir, homeDir);
-      f = { dir, name, tidy, count: 0, liveCount: 0, pinnedCount: 0, latestMs: 0, isCurrent: Boolean(activeNorm && isDirMatch(dir, activeNorm)) };
+      f = { dir, name, tidy, count: 0, liveCount: 0, pinnedCount: 0, latestMs: 0, isCurrent: Boolean(activeNorm && isDirMatch(dir, activeNorm, homeDir)) };
       map.set(dir, f);
     }
     f.count++;
@@ -223,12 +225,13 @@ function matchesSession(s, tokens, homeDir) {
 export function buildSessionRows({
   sessions = [],
   liveIds = null,
-  scope = "all",          // "project" | "all" | "by-project"
+  scope = "project",      // "project" | "all"
   projectDir = "",
   selectedProject = null, // wide-mode left sidebar selection: null | "__ALL__" | "__LIVE__" | "__PINNED__" | "__CURRENT__" | "<dir>"
   agentFilter = null,
   onlyLive = false,
   onlyPinned = false,
+  showSubagents = false,
   query = "",
   foldedProjects = null,
   homeDir = "",
@@ -238,27 +241,36 @@ export function buildSessionRows({
   const searching = tokens.length > 0;
   const liveSet = liveIds instanceof Map || liveIds instanceof Set ? liveIds : new Set();
 
-  let projectTotal = 0, liveTotal = 0, pinnedTotal = 0;
+  let subagentTotal = 0;
+  const visiblePool = [];
   for (let i = 0; i < sessions.length; i++) {
     const s = sessions[i];
-    if (projectDir && isDirMatch(s.directory, projectDir)) projectTotal++;
+    if (s.is_subagent) subagentTotal++;
+    if (!showSubagents && s.is_subagent && !liveSet.has(s.id)) continue;
+    visiblePool.push(s);
+  }
+
+  let projectTotal = 0, liveTotal = 0, pinnedTotal = 0;
+  for (let i = 0; i < visiblePool.length; i++) {
+    const s = visiblePool[i];
+    if (projectDir && isDirMatch(s.directory, projectDir, homeDir)) projectTotal++;
     if (liveSet.has(s.id)) liveTotal++;
     if (s.pinned) pinnedTotal++;
   }
 
   // First narrow by project / smart bucket (so agent facets reflect current project/bucket!)
-  let scoped = sessions;
+  let scoped = visiblePool;
   if (selectedProject && selectedProject !== "__ALL__") {
-    if (selectedProject === "__LIVE__") scoped = sessions.filter((s) => liveSet.has(s.id));
-    else if (selectedProject === "__PINNED__") scoped = sessions.filter((s) => Boolean(s.pinned));
-    else if (selectedProject === "__CURRENT__") scoped = projectDir ? sessions.filter((s) => isDirMatch(s.directory, projectDir)) : sessions;
-    else scoped = sessions.filter((s) => normalizeDir(s.directory) === normalizeDir(selectedProject));
+    if (selectedProject === "__LIVE__") scoped = visiblePool.filter((s) => liveSet.has(s.id));
+    else if (selectedProject === "__PINNED__") scoped = visiblePool.filter((s) => Boolean(s.pinned));
+    else if (selectedProject === "__CURRENT__") scoped = projectDir ? visiblePool.filter((s) => isDirMatch(s.directory, projectDir, homeDir)) : visiblePool;
+    else scoped = visiblePool.filter((s) => normalizeDir(s.directory) === normalizeDir(selectedProject));
   } else if (!selectedProject && scope === "project" && projectDir) {
-    scoped = sessions.filter((s) => isDirMatch(s.directory, projectDir));
+    scoped = visiblePool.filter((s) => isDirMatch(s.directory, projectDir, homeDir));
   }
 
   const agentFacets = buildAgentFacets(scoped);
-  const projectFacets = buildProjectFacets(sessions, liveSet, projectDir, homeDir);
+  const projectFacets = buildProjectFacets(visiblePool, liveSet, projectDir, homeDir);
 
   const filtered = scoped.filter((s) => {
     if (agentFilter && s.agent !== agentFilter) return false;
@@ -355,10 +367,11 @@ export function buildSessionRows({
   return {
     rows,
     stats: {
-      total: sessions.length,
+      total: visiblePool.length,
       projectTotal,
       liveTotal,
       pinnedTotal,
+      subagentTotal,
       filteredTotal: sorted.length,
     },
     agentFacets,
