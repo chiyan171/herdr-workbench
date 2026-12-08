@@ -117,6 +117,7 @@ export function buildRefRows({
   remoteNames = [],
   tags = [],
   stashes = [],
+  worktrees = [],
   currentBranch = null,
   query = "",
   scope = "all",
@@ -129,13 +130,17 @@ export function buildRefRows({
   const fRemotes = searching ? remotes.filter((r) => matchesTokens(r.name, tokens)) : remotes;
   const fTags = searching ? tags.filter((tg) => matchesTokens(tg.name, tokens)) : tags;
   const fStashes = searching ? stashes.filter((s) => matchesTokens(`${s.ref} ${s.subject ?? ""}`, tokens)) : stashes;
+  const fWorktrees = searching
+    ? worktrees.filter((w) => matchesTokens(`${w.branch ?? ""} ${w.name ?? ""} ${w.path ?? ""} ${w.sha ?? ""}`, tokens))
+    : worktrees;
 
   const counts = {
-    all: fHeads.length + fRemotes.length + fTags.length + fStashes.length,
+    all: fHeads.length + fRemotes.length + fTags.length + fStashes.length + fWorktrees.length,
     local: fHeads.length,
     remote: fRemotes.length,
     tags: fTags.length,
     stashes: fStashes.length,
+    worktrees: fWorktrees.length,
   };
 
   const rows = [];
@@ -258,6 +263,34 @@ export function buildRefRows({
     }
   }
 
+  // 5. Worktrees (main + linked worktrees, fully virtualized!)
+  if (showSec("worktrees")) {
+    const secKey = "worktrees";
+    const collapsed = isFolded(secKey);
+    rows.push({
+      type: "section",
+      key: `sec:${secKey}`,
+      foldKey: secKey,
+      section: "worktrees",
+      label: "Worktrees",
+      count: fWorktrees.length,
+      collapsed,
+      depth: 0,
+    });
+    if (!collapsed && fWorktrees.length) {
+      for (let i = 0; i < fWorktrees.length; i++) {
+        const wt = fWorktrees[i];
+        rows.push({
+          type: "worktree",
+          key: `wt:${wt.path}`,
+          label: wt.branch || (wt.bare ? "(bare)" : wt.detached ? `(detached ${String(wt.sha || "").slice(0, 7)})` : wt.name),
+          item: wt,
+          depth: 1,
+        });
+      }
+    }
+  }
+
   return { rows, counts, folderKeys };
 }
 
@@ -323,20 +356,30 @@ export const WORK_MIN_W = 350;
 export const WORK_MAX_W = 460;
 export const WORK2_W = 340;
 export const GRAPH_MIN_W = 340;
+export const WORK_DRAG_MIN = 280;
+export const GRAPH_DRAG_MIN = 280;
 
-export function computeGitLayout(width, refSidebar = true) {
+export function computeGitLayout(width, refSidebar = true, customWorkWidth = null) {
   const w = Math.max(0, Math.round(Number(width) || 0));
+  const hasCustom = Number.isFinite(customWorkWidth) && customWorkWidth > 0;
   if (w >= WIDE3_MIN) {
     const refWidth = refSidebar ? REF_COL_W : 0;
-    let workWidth = Math.max(WORK_MIN_W, Math.min(WORK_MAX_W, Math.round(w * 0.30)));
-    if (w - refWidth - workWidth < GRAPH_MIN_W) {
-      workWidth = Math.max(320, w - refWidth - GRAPH_MIN_W);
+    let workWidth;
+    if (hasCustom) {
+      const maxWork = Math.max(WORK_DRAG_MIN, Math.min(Math.round(w * 0.58), w - refWidth - GRAPH_DRAG_MIN));
+      workWidth = Math.max(WORK_DRAG_MIN, Math.min(maxWork, Math.round(customWorkWidth)));
+    } else {
+      workWidth = Math.max(WORK_MIN_W, Math.min(WORK_MAX_W, Math.round(w * 0.30)));
+      if (w - refWidth - workWidth < GRAPH_MIN_W) {
+        workWidth = Math.max(320, w - refWidth - GRAPH_MIN_W);
+      }
     }
     const graphWidth = Math.max(0, w - refWidth - workWidth);
     return { mode: "wide3", showWorkColumn: true, showRefColumn: Boolean(refSidebar), refWidth, graphWidth, workWidth };
   }
   if (w >= WIDE2_MIN) {
-    const workWidth = WORK2_W;
+    const maxWork = Math.max(WORK_DRAG_MIN, w - GRAPH_DRAG_MIN);
+    const workWidth = hasCustom ? Math.max(WORK_DRAG_MIN, Math.min(maxWork, Math.round(customWorkWidth))) : WORK2_W;
     const graphWidth = Math.max(0, w - workWidth);
     return { mode: "wide2", showWorkColumn: true, showRefColumn: false, refWidth: 0, graphWidth, workWidth };
   }

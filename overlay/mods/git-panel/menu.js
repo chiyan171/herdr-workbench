@@ -52,7 +52,7 @@ function rows(m) {
   const ask = (r) => () => ops.request({ ...at, ...r });
   const copy = (label, text, rule) => ({ label, icon: "copy", rule, act: ask({ op: "copy", text }) });
   const web = (label, url, rule) => ({ label, icon: "open", rule, act: ask({ op: "url", url }) });
-  const naming = (n) => () => openOverlay({ mod: MOD, kind: "dialog", width: 440, height: 214, props: { naming: { ...at, ...n } } });
+  const naming = (n) => () => openOverlay({ mod: MOD, kind: "dialog", width: 460, height: n.what === "worktree-add" ? 298 : 214, props: { naming: { ...at, ...n } } });
   const confirm = (c) => () => openOverlay({ mod: MOD, kind: "dialog", width: 440, height: c.request.op === "discard-all" ? 220 : 188, props: { confirm: c } });
   const review = (branch) => ({ label: "Review branch…", icon: "graph", act: ask({ op: "choose-review-base", branch, tab: m.tab }) });
   const origin = m.remotes?.includes("origin") ? "origin" : m.remotes?.[0] ?? null;
@@ -81,6 +81,7 @@ function rows(m) {
     if (m.selected && m.selected !== m.sha) out.push({ label: "Compare with Selected Commit", icon: "graph", rule: true, act: ask({ op: "compare", sha: m.sha, with: m.selected, tab: m.tab }) });
     // At the commit HEAD is on, a new branch can be switched to without touching a file.
     out.push({ label: "New Branch Here…", icon: "branch", rule: true, act: naming({ what: "branch", at: m.sha, go: m.sha === m.head }) });
+    out.push({ label: "New Worktree Here…", icon: "folder", act: naming({ what: "worktree-add", at: m.sha, newBranch: true }) });
     out.push({ label: "New Tag Here…", icon: "tag", act: naming({ what: "tag", at: m.sha }) });
     out.push({ label: "Cherry-pick Commit", icon: "commit", rule: true, act: ask({ op: "cherry-pick", sha: m.sha, expect: here }) });
     out.push({ label: "Revert Commit", icon: "discard", act: ask({ op: "revert", sha: m.sha, expect: here }) });
@@ -131,6 +132,7 @@ function rows(m) {
     }
     out.push(inGraph(true), review("refs/heads/" + m.name));
     out.push({ label: "New Branch from Here…", icon: "branch", act: naming({ what: "branch", at: m.sha, go: current }) });
+    out.push({ label: "基于此创建 Worktree…", icon: "folder", act: naming({ what: "worktree-add", at: m.sha, branch: m.name, newBranch: current }) });
     out.push({ label: "Rename Branch…", icon: "edit", act: naming({ what: "rename", oldName: m.name, expect: { refs: tip } }) });
     out.push(copy("Copy Name", m.name));
     if (m.pr) out.push(web(`Open Pull Request #${m.pr.number}`, m.pr.url, true));
@@ -165,6 +167,7 @@ function rows(m) {
       out.push({ label: `Rebase “${m.branch}” onto`, icon: "graph", act: ask({ op: "rebase", ref: m.name, expect: here }) });
     }
     out.push(inGraph(true), review("refs/remotes/" + m.name));
+    out.push({ label: "基于此创建 Worktree…", icon: "folder", act: naming({ what: "worktree-add", at: m.name, branch: m.short, newBranch: true }) });
     out.push(copy("Copy Name", m.name));
     if (m.hub && m.remote === "origin") out.push(web("Open Branch on GitHub", `${m.hub}/tree/${m.short.split("/").map(encodeURIComponent).join("/")}`, true));
     out.push({
@@ -262,6 +265,41 @@ function rows(m) {
       out.push({ section: "本机可用 AI 模型" });
       for (const w of m.writers ?? []) out.push({ label: w.label, icon: w.id === m.writer ? "check" : "none", act: ask({ op: "writer", id: w.id }) });
     }
+  } else if (m.kind === "worktree") {
+    const tag = m.isCurrent ? " (当前)" : m.isMain ? " (主仓库)" : "";
+    out.push({ section: `${m.branch || m.name}${tag}` });
+    if (!m.isCurrent) out.push({ label: "切换到此 Worktree (Git 面板)", icon: "check", act: ask({ op: "repo", to: m.path }) });
+    out.push({ label: "在新标签页打开终端", icon: "open", act: ask({ op: "worktree-open-tab", path: m.path, name: m.branch || m.name }) });
+    out.push({ label: "在 Herdr 新 Space 打开", icon: "folder", act: ask({ op: "worktree-open-space", path: m.path }) });
+    out.push({ label: "在 Finder 中显示", icon: "open", act: ask({ op: "worktree-reveal", path: m.path }) });
+    out.push(copy("复制绝对路径", m.path));
+    if (!m.isMain) {
+      out.push(m.locked
+        ? { label: "解锁 Worktree", icon: "check", rule: true, act: ask({ op: "worktree-unlock", path: m.path }) }
+        : { label: "锁定 Worktree…", icon: "edit", rule: true, act: naming({ what: "worktree-lock", path: m.path }) });
+      if (!m.locked) out.push({ label: "移动 Worktree 路径…", icon: "folder", act: naming({ what: "worktree-move", from: m.path }) });
+      out.push({
+        label: "移除 Worktree…", icon: "trash", rule: true,
+        act: confirm({
+          title: `移除 Worktree “${m.name}”?`,
+          detail: `将删除目录 ${m.path} 及其 worktree 注册信息（若有未提交更改会被 Git 拒绝，保障安全）。`,
+          button: "移除 Worktree",
+          request: { ...at, op: "worktree-remove", path: m.path, force: false },
+        }),
+      });
+      out.push({
+        label: "强制移除 Worktree (-f)…", icon: "trash",
+        act: confirm({
+          title: `强制移除 Worktree “${m.name}”?`,
+          detail: `即使 ${m.path} 中存在未提交更改也将被彻底移除，不可撤销。`,
+          button: "强制移除",
+          request: { ...at, op: "worktree-remove", path: m.path, force: true },
+        }),
+      });
+    }
+    out.push({ label: "新建 Worktree…", icon: "plus", rule: true, act: naming({ what: "worktree-add", at: m.head, newBranch: true }) });
+    out.push({ label: "清理失效 Worktree (prune)", icon: "discard", act: ask({ op: "worktree-prune" }) });
+    out.push({ label: "修复 Worktree 引用 (repair)", icon: "fetch", act: ask({ op: "worktree-repair" }) });
   } else if (m.kind === "repo") {
     out.push({ section: m.name ?? "Repository" });
     out.push({ label: "Fetch", icon: "fetch", act: ask({ op: "fetch" }) });

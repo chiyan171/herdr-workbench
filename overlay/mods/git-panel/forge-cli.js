@@ -1,9 +1,9 @@
 // Unified GitHub (gh) & GitLab (glab) CLI bridge with 30s SWR cache, dedupe, and hc agent dispatch.
-import { appHome, exec, hc, spaces, panes, readTextFile, writeTextFile } from "herdr";
+import { appHome, exec, hc, home, spaces, panes, readTextFile, writeTextFile } from "herdr";
 import { mkdir } from "fs/promises";
 import {
   buildForgeAgentPrompt, buildForgeEnvPairs, classifyForgeError, detectRemotes,
-  normalizeForgeConfig, normalizeGithubPr, normalizeGitlabMr,
+  extractLocalForgeDefaults, normalizeForgeConfig, normalizeGithubPr, normalizeGitlabMr,
 } from "./forge-core.js";
 
 const TTL_MS = 30000;
@@ -16,14 +16,41 @@ let forgeCfgCache = null;
 
 const cfgPath = () => `${appHome()}/data/git-panel/forge-config.json`;
 
+export async function detectLocalForgeDefaults() {
+  const h = home();
+  const [magRaw, glabMac, glabXdg, ghRaw] = await Promise.all([
+    readTextFile(`${h}/.config/magpie/library.json`).catch(() => null),
+    readTextFile(`${h}/Library/Application Support/glab-cli/config.yml`).catch(() => null),
+    readTextFile(`${h}/.config/glab-cli/config.yml`).catch(() => null),
+    readTextFile(`${h}/.config/gh/hosts.yml`).catch(() => null),
+  ]);
+  let magpieLibrary = null;
+  if (magRaw) { try { magpieLibrary = JSON.parse(magRaw); } catch {} }
+  return extractLocalForgeDefaults({
+    magpieLibrary,
+    glabConfigYml: glabMac || glabXdg || "",
+    ghHostsYml: ghRaw || "",
+  });
+}
+
 export async function loadForgeConfig(force = false) {
   if (!force && forgeCfgCache) return forgeCfgCache;
+  let parsed = {};
   try {
     const raw = await readTextFile(cfgPath());
-    forgeCfgCache = normalizeForgeConfig(raw ? JSON.parse(raw) : {});
-  } catch {
-    forgeCfgCache = normalizeForgeConfig({});
+    parsed = raw ? JSON.parse(raw) : {};
+  } catch { parsed = {}; }
+  const norm = normalizeForgeConfig(parsed);
+  if (!norm.gitlab.host || !norm.github.host) {
+    const detected = await detectLocalForgeDefaults().catch(() => null);
+    if (detected) {
+      if (!norm.gitlab.host && detected.gitlab.host) norm.gitlab.host = detected.gitlab.host;
+      if (!norm.gitlab.token && detected.gitlab.token) norm.gitlab.token = detected.gitlab.token;
+      if (!norm.github.host && detected.github.host) norm.github.host = detected.github.host;
+      if (!norm.github.token && detected.github.token) norm.github.token = detected.github.token;
+    }
   }
+  forgeCfgCache = norm;
   return forgeCfgCache;
 }
 
@@ -117,21 +144,31 @@ export async function readMe(provider, { cwd, on } = {}) {
 }
 
 export async function listItems(provider, { cwd, on, repo = "", state = "open", force = false } = {}) {
-  const key = `list:${provider}:${on ?? ""}:${repo || cwd}:${state}`;
+  const key = `list:${provider}:${on ?? ""}:${repo || "__GLOBAL__"}:${state}`;
   return cached(key, async () => {
     if (provider === "github") {
-      const fields = "number,title,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,additions,deletions,changedFiles,mergeable,statusCheckRollup";
-      const args = ["pr", "list", "--state", state, "--limit", "50", "--json", fields];
-      if (repo) args.push("--repo", repo);
+      if (repo) {
+        const fields = "number,title,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,additions,deletions,changedFiles,mergeable,statusCheckRollup";
+        const args = ["pr", "list", "--state", state, "--limit", "50", "--json", fields, "--repo", repo];
+        const raw = JSON.parse((await runCli("github", args, { cwd, on })) || "[]");
+        return (Array.isArray(raw) ? raw : []).map(normalizeGithubPr);
+      }
+      const args = ["search", "prs", "--involves", "@me", "--limit", "40", "--json", "number,title,state,isDraft,author,updatedAt,url,repository,labels,commentsCount"];
+      if (state === "open" || state === "closed") args.push("--state", state);
+      else if (state === "merged") args.push("--merged");
       const raw = JSON.parse((await runCli("github", args, { cwd, on })) || "[]");
       return (Array.isArray(raw) ? raw : []).map(normalizeGithubPr);
     }
-    const args = ["mr", "list", "-F", "json", "--per-page", "50"];
-    if (state === "merged") args.push("--merged");
-    else if (state === "closed") args.push("--closed");
-    else if (state === "all") args.push("--all");
-    if (repo) args.push("-R", repo);
-    const raw = JSON.parse((await runCli("gitlab", args, { cwd, on })) || "[]");
+    if (repo) {
+      const args = ["mr", "list", "-F", "json", "--per-page", "50", "-R", repo];
+      if (state === "merged") args.push("--merged");
+      else if (state === "closed") args.push("--closed");
+      else if (state === "all") args.push("--all");
+      const raw = JSON.parse((await runCli("gitlab", args, { cwd, on })) || "[]");
+      return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
+    }
+    const glState = state === "merged" ? "merged" : state === "closed" ? "closed" : state === "all" ? "all" : "opened";
+    const raw = JSON.parse((await runCli("gitlab", ["api", `merge_requests?scope=all&state=${glState}&per_page=40`], { cwd, on })) || "[]");
     return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
   }, force);
 }

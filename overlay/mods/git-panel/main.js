@@ -216,6 +216,11 @@ export default class GitPanel extends View {
     this.writer = write.writer(this.savedWriterId).id;
     const split = Number(localStorage.getItem("split"));
     this.split = split > 0 && split < 1 ? split : null;
+    const savedWorkW = Number(localStorage.getItem("workWidth"));
+    this.workWidth = Number.isFinite(savedWorkW) && savedWorkW >= 280 ? savedWorkW : null;
+    this.colDragging = null;
+    this.worktrees = [];
+    this.wtStamp = "";
     this.surveys = new Map();
     this.bad = new Set();
     this.drafts = new Map();
@@ -313,7 +318,8 @@ export default class GitPanel extends View {
   // Nothing is known about the repository shown: another one is, or none.
   reset() {
     this.context = null; this.root = null; this.on = null; this.common = null; this.state = null;
-    this.status = git.parseStatus(""); this.heads = []; this.remotes = []; this.tags = []; this.stashes = []; this.remoteNames = [];
+    this.status = git.parseStatus(""); this.heads = []; this.remotes = []; this.tags = []; this.stashes = []; this.worktrees = []; this.remoteNames = [];
+    this.wtStamp = "";
     this.stats = { staged: {}, unstaged: {} };
     this.commits = []; this.rows = []; this.width = 1; this.index = new Map(); this.pills = new Map();
     this.baseCommits = [];
@@ -423,8 +429,9 @@ export default class GitPanel extends View {
     }
     this.survey(cwd, on, folder);
     const ask = (args) => exec("git", [...git.READ, ...args], { cwd: at.root, on });
-    const [status, refs, stashes, remotes, unstaged, staged] = await Promise.all([
+    const [status, refs, stashes, remotes, worktreesRes, unstaged, staged] = await Promise.all([
       ask(git.statusArgs), ask(git.refArgs), ask(git.stashArgs), ask(["remote"]),
+      ask(["worktree", "list", "--porcelain"]).catch(() => ({ code: 1, stdout: "" })),
       ask(["diff", "--numstat", "-z", "--no-renames"]), ask(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
     ]);
     if (status.code !== 0) throw new Error(status.stderr.trim() || "git status failed");
@@ -434,6 +441,7 @@ export default class GitPanel extends View {
     const limit = this.limit;
     const logStamp = `${git.hash(refs.stdout)}:${st.oid}:${st.branch}:${limit}`;
     const stashStamp = String(git.hash(stashes.stdout));
+    const wtStamp = String(git.hash(worktreesRes?.stdout ?? ""));
     let log = null;
     if (logStamp !== this.stamp || at.root !== this.root) {
       log = await ask(git.logArgs(limit, Boolean(st.oid)));
@@ -447,6 +455,12 @@ export default class GitPanel extends View {
     if (stashStamp !== this.stashStamp || log) {
       this.stashes = git.parseStashes(stashes.stdout);
       this.stashStamp = stashStamp;
+      this.refsRev++;
+      this.refPlanCache = null;
+    }
+    if (wtStamp !== this.wtStamp || at.root !== this.root) {
+      this.worktrees = worktreesRes?.code === 0 ? git.parseWorktrees(worktreesRes.stdout, at.root) : [];
+      this.wtStamp = wtStamp;
       this.refsRev++;
       this.refPlanCache = null;
     }
@@ -693,6 +707,21 @@ export default class GitPanel extends View {
     if (r.op === "pick-branch") { await this.pickBranch(r, cx); return; }
     if (r.op === "repo") { this.choose(r.to); this.refresh(cx); return; }
     if (r.op === "open-checkout") { await this.openCheckout(r, cx); return; }
+    if (r.op === "worktree-open-tab") {
+      const sp = (spaces() ?? []).find((s) => s.active);
+      run("tab.new", { name: r.name || base(r.path) || "Worktree", space: sp?.id, cwd: r.path });
+      this.say(`已在新标签页打开 ${base(r.path)}`);
+      return;
+    }
+    if (r.op === "worktree-open-space") {
+      run("space.new", { folder: r.path });
+      this.say(`已在新 Space 打开 ${base(r.path)}`);
+      return;
+    }
+    if (r.op === "worktree-reveal") {
+      await exec("open", ["-R", r.path], { timeout: 4000 }).catch(() => {});
+      return;
+    }
     if (r.op === "writer") {
       const list = this.modelCatalog?.writers?.length ? this.modelCatalog.writers : write.WRITERS;
       this.writer = write.writer(r.id, list).id;
@@ -1018,6 +1047,7 @@ export default class GitPanel extends View {
       remoteNames: this.remoteNames,
       tags: this.tags,
       stashes: this.stashes,
+      worktrees: this.worktrees,
       currentBranch: this.status.branch,
       query: this.refQuery,
       scope: this.refScope,
@@ -1318,6 +1348,7 @@ export default class GitPanel extends View {
         .when(Boolean(this.root) && this.mainTab === "git", (e) => e
           .when(!showWorkColumn, (x) => x.child(this.button(t, "git-open-commit", ICON("commit"), "切换到工作区更改与 AI 提交面板", () => { this.pick({ kind: "work" }); }, { label: st.staged.length + st.unstaged.length ? `提交(${st.staged.length + st.unstaged.length})` : "提交" })))
           .child(this.button(t, "git-new-branch", CHROME("git-branch"), "新建并切换分支", () => this.openNaming({ what: "branch", at: st.oid, go: true }), { off: !st.oid, label: "+分支" }))
+          .child(this.button(t, "git-new-wt", CHROME("folder"), "新建 Git Worktree…", () => this.openNaming({ what: "worktree-add", at: st.oid, newBranch: true }), { off: !st.oid, label: "+WT" }))
           .child(this.button(t, "git-new-tag", ICON("tag"), "在当前提交新建 Tag", () => this.openNaming({ what: "tag", at: st.oid }), { off: !st.oid, label: "+Tag" }))
           .child(this.button(t, "git-quick-stash", ICON("stash"), st.staged.length + st.unstaged.length ? "贮藏当前更改…" : "查看贮藏列表", (cx) => {
             if (st.staged.length + st.unstaged.length) this.openNaming({ what: "stash", branch: st.branch ?? null });
@@ -1380,7 +1411,7 @@ export default class GitPanel extends View {
 
   openNaming(n) {
     if (!this.root) return;
-    openOverlay({ mod: MOD, kind: "dialog", width: 440, height: 214, props: { naming: { root: this.root, on: this.on, ...n } } });
+    openOverlay({ mod: MOD, kind: "dialog", width: n.what === "worktree-add" ? 460 : 440, height: n.what === "worktree-add" ? 298 : 214, props: { naming: { root: this.root, on: this.on, ...n } } });
   }
 
   openConfirm(c) {
@@ -1452,6 +1483,17 @@ export default class GitPanel extends View {
       const s = row.item;
       icon = ICON("stash"); isSel = this.sel?.kind === "stash" && this.sel.sha === s.sha;
       after.push(small(git.ago(s.time)));
+    } else if (row.type === "worktree") {
+      const wt = row.item;
+      icon = CHROME("folder");
+      color = wt.isCurrent ? t.accent : wt.prunable ? t.ansi1 : wt.locked ? t.blocked : t.muted;
+      strong = Boolean(wt.isCurrent);
+      isSel = Boolean(wt.isCurrent);
+      if (wt.isCurrent) after.push(small("当前", t.accent));
+      else if (wt.isMain) after.push(small("主", t.dim));
+      if (wt.locked) after.push(small("锁", t.blocked));
+      if (wt.prunable) after.push(small("失效", t.ansi1));
+      if (wt.branch && wt.name && wt.name !== wt.branch) after.push(small(wt.name, t.dim));
     }
 
     return h_flex().w_full().min_w(0).overflow_hidden().h(REF_ROW).flex_none().pl(padL).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
@@ -1497,7 +1539,8 @@ export default class GitPanel extends View {
         .child(scopeBtn("local", "本地", counts.local))
         .child(scopeBtn("remote", "远程", counts.remote))
         .child(scopeBtn("tags", "Tag", counts.tags))
-        .child(scopeBtn("stashes", "贮藏", counts.stashes)))
+        .child(scopeBtn("stashes", "贮藏", counts.stashes))
+        .child(scopeBtn("worktrees", "WT", counts.worktrees)))
       // Virtualized list (fixed REF_ROW=28px, 60fps even with 10,000 refs, NEVER squished!)
       .child(rows.length === 0
         ? div().flex_1().p(12).text_size(12).text_color(t.dim).child("没有匹配的分支、标签或贮藏")
@@ -1516,6 +1559,9 @@ export default class GitPanel extends View {
                 if (row.type === "section" || row.type === "dir") this.fold(row.foldKey);
                 else if (row.type === "head" || row.type === "remote" || row.type === "tag") this.go(row.item.sha);
                 else if (row.type === "stash") this.pick({ kind: "stash", sha: row.item.sha });
+                else if (row.type === "worktree") {
+                  if (!row.item.isCurrent) { this.choose(row.item.path); this.refresh(cx); }
+                }
                 cx.notify();
               })
               .on_item_secondary_click((key) => {
@@ -1525,6 +1571,7 @@ export default class GitPanel extends View {
                 else if (row.type === "remote") this.menu({ kind: "remote", ...row.item, hasLocal: this.heads.some((h) => h.name === row.item.branch) });
                 else if (row.type === "tag") this.menu({ kind: "tag", ...row.item });
                 else if (row.type === "stash") this.menu({ kind: "stash", ref: row.item.ref, sha: row.item.sha, subject: row.item.subject });
+                else if (row.type === "worktree") this.menu({ kind: "worktree", ...row.item });
               })))
           .child(Scrollbar.vertical("git-refs-vlist").viewport_from_layout().absolute().inset_0()));
   }
@@ -1827,6 +1874,40 @@ export default class GitPanel extends View {
     cx.notify();
   }
 
+  colSplitter(t, curWidth) {
+    return div().id("git-work-split").absolute().top(0).bottom(0).left(-4).w(7).cursor_col_resize()
+      .hover((s) => s.bg(tint(t.accent, "35")))
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        if (e.click_count > 1) {
+          this.workWidth = null;
+          this.remember("workWidth", "");
+          this.colDragging = null;
+          cx.notify();
+          return;
+        }
+        this.colDragging = { x: e.position.x, from: curWidth };
+        cx.notify();
+      });
+  }
+
+  dragCol(m, zoom, wide, cx) {
+    const d = this.colDragging;
+    if (!d) return;
+    if (m.pressed_button !== "left") { this.dropCol(cx); return; }
+    const want = d.from + (d.x - m.position.x) / zoom;
+    const clamped = computeGitLayout(wide, this.refSidebar, want);
+    this.workWidth = clamped.workWidth;
+    cx.notify();
+  }
+
+  dropCol(cx) {
+    if (!this.colDragging) return;
+    this.colDragging = null;
+    if (this.workWidth !== null) this.remember("workWidth", String(this.workWidth));
+    cx.notify();
+  }
+
   render(cx) {
     if (this.other) return this.other.render(cx);
     if (this.standalone && !this.ownTab) {
@@ -1850,7 +1931,7 @@ export default class GitPanel extends View {
     const t = theme();
     // The size comes in the window's pixels: at a zoom, more of them than the panel's own.
     const zoom = Number(settings()?.zoom) || 1, tall = (this.size?.height ?? 700) / zoom, wide = (this.size?.width ?? 0) / zoom;
-    const lay = computeGitLayout(wide, this.refSidebar);
+    const lay = computeGitLayout(wide, this.refSidebar, this.workWidth);
     const isWide = lay.showWorkColumn;
     const lower = this.lower(tall);
     if (shown) this.syncModels(cx);
@@ -1869,9 +1950,15 @@ export default class GitPanel extends View {
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
-      .when(Boolean(this.dragging), (e) => e
-        .on_window_mouse_move((m, cx) => this.drag(m, zoom, tall, cx))
-        .on_window_mouse_up("left", (_m, cx) => this.drop(cx)))
+      .when(Boolean(this.dragging || this.colDragging), (e) => e
+        .on_window_mouse_move((m, cx) => {
+          if (this.dragging) this.drag(m, zoom, tall, cx);
+          if (this.colDragging) this.dragCol(m, zoom, wide, cx);
+        })
+        .on_window_mouse_up("left", (_m, cx) => {
+          if (this.dragging) this.drop(cx);
+          if (this.colDragging) this.dropCol(cx);
+        }))
       .child(this.head(t, lay));
     if (this.root && this.forgeRemotesRoot !== `${this.on ?? ""}\0${this.root}`) {
       const remKey = `${this.on ?? ""}\0${this.root}`, rRoot = this.root, rOn = this.on;
@@ -1904,11 +1991,12 @@ export default class GitPanel extends View {
               .tooltip("关闭详情").on_click((_e, cx) => { this.pick({ kind: "work" }); cx.notify(); }).child("✕")))
           .child(div().flex_1().min_h(0).relative().child(this.detail(t)))
           .child(this.splitter(t, inspectH))));
-      const workCol = v_flex().flex_none().w(lay.workWidth).h_full().min_h(0).overflow_hidden().border_l(1).border_color(t.border)
+      const workCol = v_flex().flex_none().relative().w(lay.workWidth).h_full().min_h(0).overflow_hidden().border_l(1).border_color(this.colDragging ? t.accent : t.border)
         .child(h_flex().flex_none().h(30).px(10).gap(6).items_center().border_b(1).border_color(t.border)
           .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.foreground).child(`工作区更改 & 提交 (${workTotal})`))
           .when(this.status.unstaged.length > 0, (x) => x.child(this.button(t, "git-col-stage-all", CHROME("plus"), "暂存全部更改", (cx) => this.ask({ op: "stage", expect: { branch: this.status.branch } }, cx), { label: "全暂存" }))))
-        .child(div().flex_1().w_full().min_h(0).overflow_hidden().child(this.work(t)));
+        .child(div().flex_1().w_full().min_h(0).overflow_hidden().child(this.work(t)))
+        .child(this.colSplitter(t, lay.workWidth));
       el.child(h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch().overflow_hidden()
         .when(lay.showRefColumn, (x) => x.child(v_flex().flex_none().w(lay.refWidth).h_full().min_h(0).overflow_hidden().border_r(1).border_color(t.border).child(this.refs(t, lay.refWidth))))
         .child(centerPane)

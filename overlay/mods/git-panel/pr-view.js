@@ -124,6 +124,21 @@ export class ForgeController {
     });
   }
 
+  importLocalConfig(cx) {
+    cx.spawn(async (cx) => {
+      const d = await forge.detectLocalForgeDefaults().catch(() => null);
+      const entry = d?.[this.provider];
+      if (!entry || (!entry.host && !entry.token)) {
+        notify({ title: "未检测到本机 Magpie / CLI 配置", level: "warning", timeout: 2200 });
+        return;
+      }
+      if (entry.host) this.cfgHost.set_value(entry.host);
+      if (entry.token) this.cfgToken.set_value(entry.token);
+      this.testResult = { ok: true, detail: `已从本机 (${entry.source || "CLI"}) 导入 Host: ${entry.host || "(默认)"}${entry.token ? " + Token" : "（使用系统 Keyring 登录态）"}` };
+      cx.notify();
+    });
+  }
+
   ensureLoaded(ctx, cx) {
     this.lastCtx = ctx;
     if (!this.cfgLoaded) {
@@ -183,7 +198,8 @@ export class ForgeController {
     this.diffPreview = "";
     this.detailLoading = true;
     cx.notify();
-    const repo = this.effectiveRepo(ctx);
+    const item = this.items.find((x) => x.number === num);
+    const repo = item?.repo || this.effectiveRepo(ctx);
     cx.spawn(async (cx) => {
       try {
         const d = await forge.viewItem(this.provider, num, { cwd: ctx.root, on: ctx.on, repo, force });
@@ -332,6 +348,7 @@ export class ForgeController {
           .child(h_flex().flex_none().gap(8).items_center()
             .child(div().font_semibold().text_size(13.5).child(`${isGl ? "GitLab MR" : "GitHub PR"} 连接与偏好配置`))
             .child(div().flex_1())
+            .child(actBtn(`fg-cfg-imp-${this.provider}`, "⚡ 从 Magpie / CLI 导入", (cx) => this.importLocalConfig(cx)))
             .child(actBtn(`fg-cfg-test-${this.provider}`, "测试连接", (cx) => this.testConfig(ctx, cx)))
             .child(actBtn(`fg-cfg-cancel-${this.provider}`, "取消", () => { this.configuring = false; }))
             .child(actBtn(`fg-cfg-save-${this.provider}`, "保存配置", (cx) => this.saveConfig(ctx, cx), { accent: true })))
@@ -389,6 +406,7 @@ export class ForgeController {
         .child(div().text_size(12).text_color(t.muted).child(repo ? `当前仓库: ${repo}。从左侧选择一条 ${kindName} 查看详情、审批、合并或交给 Agent 处理。` : `未检测到当前目录的 ${isGl ? "GitLab" : "GitHub"} remote，可在左侧输入自定义仓库路径或点击「+ ${kindName}」。`));
     } else {
       const it = selItem;
+      const itemRepo = it.repo || repo;
       const bodyScroll = div().flex_1().w_full().min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-det-${this.provider}-${this.subTab}`).absolute().inset_0().overflow_y_scroll().p(12).gap(10)
           .when(this.subTab === "overview", (e) => e
@@ -410,14 +428,14 @@ export class ForgeController {
                 .child(actBtn(`fg-send-cm-${it.key}`, "发表评论", (cx) => {
                   const text = this.commentInput.value();
                   this.runAction(ctx, "发表评论", async () => {
-                    await forge.commentItem(this.provider, it.number, text, { cwd: ctx.root, on: ctx.on, repo });
+                    await forge.commentItem(this.provider, it.number, text, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
                     this.commentInput.set_value("");
                   }, cx, { reloadDetail: true });
                 }, { accent: true }))
                 .child(actBtn(`fg-rev-ap-${it.key}`, "✓ Approve", (cx) => {
                   const text = this.commentInput.value();
                   this.runAction(ctx, "Approve", async () => {
-                    await forge.reviewItem(this.provider, it.number, { action: "approve", body: text }, { cwd: ctx.root, on: ctx.on, repo });
+                    await forge.reviewItem(this.provider, it.number, { action: "approve", body: text }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
                     this.commentInput.set_value("");
                   }, cx, { reloadList: true, reloadDetail: true });
                 }))

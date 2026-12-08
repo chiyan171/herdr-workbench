@@ -8,6 +8,7 @@ import {
   buildForgeEnvPairs,
   classifyForgeError,
   detectRemotes,
+  extractLocalForgeDefaults,
   filterForgeItems,
   normalizeForgeConfig,
   normalizeGithubPr,
@@ -204,4 +205,47 @@ test("GF6 [G1/G2]: computeGitLayout guarantees always-visible Changes+Commit col
       }
     }
   }
+});
+
+// GF7: Magpie/CLI local forge defaults extraction, cross-repo PR/MR repo parsing, and worktree ops/menu coverage
+test("GF7: extractLocalForgeDefaults parses Magpie MCP + glab/gh configs cleanly and worktree ops/menu are wired", () => {
+  const res = extractLocalForgeDefaults({
+    magpieLibrary: {
+      mcp: [
+        { name: "github", env: { GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_synthetic_123" } },
+        { name: "gitlab", env: { GITLAB_API_URL: "https://gitlab.example.org/api/v4", GITLAB_PERSONAL_ACCESS_TOKEN: "glpat_synthetic_456" } },
+      ],
+    },
+    glabConfigYml: "host: gitlab.fallback.example\nhosts:\n  gitlab.fallback.example:\n    token:\n",
+    ghHostsYml: "github.com:\n    user: demo\n",
+  });
+  assert.equal(res.github.host, "github.com");
+  assert.equal(res.github.token, "ghp_synthetic_123");
+  assert.equal(res.gitlab.host, "gitlab.example.org");
+  assert.equal(res.gitlab.token, "glpat_synthetic_456");
+
+  // Fallback to glab YAML when Magpie has no gitlab MCP entry
+  const res2 = extractLocalForgeDefaults({
+    magpieLibrary: { mcp: [] },
+    glabConfigYml: "host: git.corp.example\nhosts:\n  git.corp.example:\n    use_keyring: true\n",
+    ghHostsYml: "github.com:\n",
+  });
+  assert.equal(res2.gitlab.host, "git.corp.example");
+  assert.equal(res2.gitlab.token, "");
+  assert.equal(res2.gitlab.source, "glab-cli");
+
+  // Cross-repo PR/MR repo extraction
+  const mr = normalizeGitlabMr({ iid: 9, title: "Demo MR", web_url: "https://git.corp.example/team/sub/app/-/merge_requests/9" });
+  assert.equal(mr.repo, "git.corp.example/team/sub/app");
+  const pr = normalizeGithubPr({ number: 12, title: "Demo PR", url: "https://github.com/org/repo/pull/12" });
+  assert.equal(pr.repo, "org/repo");
+
+  // Worktree ops & menu contract
+  const gpDir = path.resolve("overlay/mods/git-panel");
+  const opsJs = fs.readFileSync(path.join(gpDir, "ops.js"), "utf8");
+  const menuJs = fs.readFileSync(path.join(gpDir, "menu.js"), "utf8");
+  for (const op of ["worktree-add", "worktree-remove", "worktree-lock", "worktree-unlock", "worktree-move", "worktree-prune", "worktree-repair"]) {
+    assert.ok(opsJs.includes(`case "${op}":`), `ops.js missing ${op}`);
+  }
+  assert.ok(menuJs.includes('m.kind === "worktree"') && menuJs.includes("基于此创建 Worktree"), "menu.js must wire full worktree menu");
 });

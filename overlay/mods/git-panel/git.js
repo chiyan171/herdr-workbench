@@ -172,3 +172,47 @@ export function nameError(name) {
   if (name.includes("..") || name.endsWith(".") || name.includes("@{") || /(?:^|\/)\./.test(name) || /(?:^|\/)[^/]*\.lock(?:\/|$)/.test(name)) return "git doesn't allow that name";
   return null;
 }
+
+// Parse `git worktree list --porcelain` into normalized worktree records.
+export function parseWorktrees(porcelainText, currentRoot = "") {
+  const norm = (p) => String(p ?? "").replace(/\/+$/, "");
+  const cur = norm(currentRoot);
+  const blocks = String(porcelainText ?? "").replace(/\r/g, "").trim().split(/\n\s*\n/).filter(Boolean);
+  const out = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const lines = blocks[i].split("\n").map((l) => l.trim()).filter(Boolean);
+    const wt = {
+      path: "",
+      name: "",
+      sha: "",
+      branch: "",
+      detached: false,
+      bare: false,
+      locked: false,
+      lockReason: "",
+      prunable: false,
+      pruneReason: "",
+      isMain: i === 0,
+      isCurrent: false,
+    };
+    for (const line of lines) {
+      if (line.startsWith("worktree ")) wt.path = norm(line.slice(9).trim());
+      else if (line.startsWith("HEAD ")) wt.sha = line.slice(5).trim();
+      else if (line.startsWith("branch ")) wt.branch = line.slice(7).trim().replace(/^refs\/heads\//, "");
+      else if (line === "detached") wt.detached = true;
+      else if (line === "bare") wt.bare = true;
+      else if (line === "locked" || line.startsWith("locked ")) {
+        wt.locked = true;
+        wt.lockReason = line.slice(6).trim();
+      } else if (line === "prunable" || line.startsWith("prunable ")) {
+        wt.prunable = true;
+        wt.pruneReason = line.slice(8).trim();
+      }
+    }
+    if (!wt.path) continue;
+    wt.name = wt.path.slice(wt.path.lastIndexOf("/") + 1) || wt.path;
+    wt.isCurrent = Boolean(cur) && wt.path === cur;
+    out.push(wt);
+  }
+  return out;
+}

@@ -1,7 +1,8 @@
 // Property-based tests for JetBrains-style Git Refs Tree & fast commit graph filtering.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildRefRows, collectReachableShas, filterCommitIndices } from "../overlay/mods/git-panel/refs-tree.js";
+import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndices } from "../overlay/mods/git-panel/refs-tree.js";
+import { parseWorktrees } from "../overlay/mods/git-panel/git.js";
 
 function makeRng(seed) {
   let a = seed >>> 0;
@@ -58,7 +59,7 @@ test("RT1: buildRefRows pins current branch first, groups slash prefixes with co
   assert.equal(featDir.behind, 1);
 
   // Conservation of counts
-  assert.deepEqual(plan.counts, { all: 10, local: 4, remote: 2, tags: 2, stashes: 2 });
+  assert.deepEqual(plan.counts, { all: 10, local: 4, remote: 2, tags: 2, stashes: 2, worktrees: 0 });
 });
 
 // RT2: Search auto-expands folded sections & folders and matches across branches, tags, and stashes
@@ -125,4 +126,57 @@ test("RT4: collectReachableShas and filterCommitIndices filter branch history an
 
   const idxAll = filterCommitIndices(commits, {});
   assert.equal(idxAll.length, commits.length);
+});
+
+// RT5: parseWorktrees, Worktrees section in buildRefRows, and draggable Commit column layout conservation
+test("RT5: parseWorktrees, Worktrees refs section, and customWorkWidth drag resizing preserve all invariants", () => {
+  const porcelain = [
+    "worktree /tmp/repo-main",
+    "HEAD 1111111111111111111111111111111111111111",
+    "branch refs/heads/main",
+    "",
+    "worktree /tmp/repo-wt-feat",
+    "HEAD 2222222222222222222222222222222222222222",
+    "branch refs/heads/feat/ui",
+    "locked working on usb",
+    "",
+    "worktree /tmp/repo-wt-old",
+    "HEAD 3333333333333333333333333333333333333333",
+    "detached",
+    "prunable gitdir file points to non-existent location",
+  ].join("\n");
+
+  const wts = parseWorktrees(porcelain, "/tmp/repo-wt-feat/");
+  assert.equal(wts.length, 3);
+  assert.equal(wts[0].isMain, true);
+  assert.equal(wts[0].isCurrent, false);
+  assert.equal(wts[0].branch, "main");
+  assert.equal(wts[1].isCurrent, true);
+  assert.equal(wts[1].locked, true);
+  assert.equal(wts[1].lockReason, "working on usb");
+  assert.equal(wts[2].detached, true);
+  assert.equal(wts[2].prunable, true);
+
+  const plan = buildRefRows({ heads: [{ name: "main", sha: "111" }], worktrees: wts, scope: "all", folded: {} });
+  assert.equal(plan.counts.worktrees, 3);
+  assert.equal(plan.counts.all, 4);
+  const keys = plan.rows.map((r) => r.key);
+  assert.equal(new Set(keys).size, keys.length, "worktree keys must be unique");
+  assert.ok(plan.rows.some((r) => r.type === "worktree" && r.item.path === "/tmp/repo-wt-feat"));
+
+  const filtered = buildRefRows({ worktrees: wts, scope: "worktrees", query: "feat", folded: {} });
+  assert.equal(filtered.counts.worktrees, 1);
+
+  // Draggable Commit column width conservation & clamping across widths & drag values
+  for (const w of [760, 900, 1040, 1280, 1600, 2200]) {
+    for (const refSidebar of [true, false]) {
+      for (const drag of [100, 280, 420, 650, 1200, 2000]) {
+        const lay = computeGitLayout(w, refSidebar, drag);
+        assert.equal(lay.showWorkColumn, true);
+        assert.equal(lay.refWidth + lay.graphWidth + lay.workWidth, w, `conservation failed at w=${w}, drag=${drag}`);
+        assert.ok(lay.workWidth >= 280, `workWidth=${lay.workWidth} < 280`);
+        assert.ok(lay.graphWidth >= 280, `graphWidth=${lay.graphWidth} < 280`);
+      }
+    }
+  }
 });

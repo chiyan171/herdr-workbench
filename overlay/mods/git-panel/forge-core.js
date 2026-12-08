@@ -137,10 +137,18 @@ export function normalizeGithubPr(raw) {
     }))
     : [];
 
+  const urlStr = String(p.url ?? "");
+  const repoFromUrl = (() => {
+    const m = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/\d+/i.exec(urlStr);
+    return m ? m[1] : "";
+  })();
+  const repo = String(p.repository?.nameWithOwner || p.repository?.name || repoFromUrl || "");
+
   return {
     provider: "github",
     number: Number(p.number) || 0,
-    key: `gh-${p.number}`,
+    key: repo ? `gh-${repo}-${p.number}` : `gh-${p.number}`,
+    repo,
     refLabel: `#${p.number}`,
     title: String(p.title ?? ""),
     body: String(p.body ?? ""),
@@ -150,7 +158,7 @@ export function normalizeGithubPr(raw) {
     targetBranch: String(p.baseRefName ?? ""),
     author: p.author?.login || p.author?.name || "unknown",
     updatedAt: p.updatedAt || p.createdAt || "",
-    url: String(p.url ?? ""),
+    url: urlStr,
     ciState,
     reviewState,
     commentsCount,
@@ -216,10 +224,20 @@ export function normalizeGitlabMr(raw) {
     : [];
 
   const reviewState = m.approved ? "approved" : (reviewers.length ? "pending" : "none");
+  const webUrl = String(m.web_url ?? "");
+  const repoFromRef = typeof m.references?.full === "string" && m.references.full.includes("!")
+    ? m.references.full.split("!")[0]
+    : "";
+  const repoFromUrl = (() => {
+    const mm = /^https?:\/\/([^/]+)\/(.+?)\/-\/merge_requests\/\d+/i.exec(webUrl);
+    return mm ? `${mm[1]}/${mm[2]}` : "";
+  })();
+  const repo = repoFromUrl || repoFromRef || "";
   return {
     provider: "gitlab",
     number: Number(m.iid) || 0,
-    key: `gl-${m.iid}`,
+    key: repo ? `gl-${repo}-${m.iid}` : `gl-${m.iid}`,
+    repo,
     refLabel: `!${m.iid}`,
     title: String(m.title ?? ""),
     body: String(m.description ?? ""),
@@ -229,7 +247,7 @@ export function normalizeGitlabMr(raw) {
     targetBranch: String(m.target_branch ?? ""),
     author: m.author?.username || m.author?.name || "unknown",
     updatedAt: m.updated_at || m.created_at || "",
-    url: String(m.web_url ?? ""),
+    url: webUrl,
     ciState,
     reviewState,
     commentsCount: Number(m.user_notes_count) || discussions.length,
@@ -348,6 +366,60 @@ export function buildForgeEnvPairs(provider, cfg) {
     pairs.push(`HTTPS_PROXY=${c.proxy}`, `HTTP_PROXY=${c.proxy}`, `ALL_PROXY=${c.proxy}`);
   }
   return pairs;
+}
+
+export function extractLocalForgeDefaults({ magpieLibrary = null, glabConfigYml = "", ghHostsYml = "" } = {}) {
+  const cleanHost = (raw) => String(raw ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase();
+  const out = {
+    github: { host: "", token: "", source: "" },
+    gitlab: { host: "", token: "", source: "" },
+  };
+  // 1. Magpie library.json mcp[] entries
+  const mcps = Array.isArray(magpieLibrary?.mcp) ? magpieLibrary.mcp : [];
+  for (const m of mcps) {
+    const name = String(m?.name ?? "").toLowerCase();
+    const env = m?.env && typeof m.env === "object" ? m.env : {};
+    if (name.includes("github")) {
+      const tok = String(env.GITHUB_PERSONAL_ACCESS_TOKEN || env.GITHUB_TOKEN || "").trim();
+      const h = cleanHost(env.GITHUB_HOST || env.GH_HOST || "github.com");
+      if (h && !out.github.host) { out.github.host = h; out.github.source = "magpie-mcp"; }
+      if (tok && !out.github.token) { out.github.token = tok; out.github.source = "magpie-mcp"; }
+    }
+    if (name.includes("gitlab")) {
+      const tok = String(env.GITLAB_PERSONAL_ACCESS_TOKEN || env.GITLAB_TOKEN || "").trim();
+      const h = cleanHost(env.GITLAB_HOST || env.GITLAB_API_URL || "");
+      if (h && !out.gitlab.host) { out.gitlab.host = h; out.gitlab.source = "magpie-mcp"; }
+      if (tok && !out.gitlab.token) { out.gitlab.token = tok; out.gitlab.source = "magpie-mcp"; }
+    }
+  }
+  // 2. glab config.yml (top-level `host:` + optional host token)
+  const glRaw = String(glabConfigYml ?? "");
+  if (glRaw) {
+    const topHost = /^\s*host:\s*([^\s#]+)/m.exec(glRaw);
+    if (topHost?.[1] && !out.gitlab.host) {
+      out.gitlab.host = cleanHost(topHost[1]);
+      out.gitlab.source = out.gitlab.source || "glab-cli";
+    }
+    if (out.gitlab.host && !out.gitlab.token) {
+      const esc = out.gitlab.host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const sec = new RegExp(`^\\s{2,}${esc}:\\s*\\n([\\s\\S]*?)(?=^\\s{2,}[a-z0-9.-]+:\\s*$|$)`, "m").exec(glRaw);
+      if (sec?.[1]) {
+        const tm = /^\s+token:\s*([^\s#]+)/m.exec(sec[1]);
+        if (tm?.[1] && tm[1] !== '""' && tm[1] !== "''") out.gitlab.token = tm[1].replace(/^['"]|['"]$/g, "");
+      }
+    }
+  }
+  // 3. gh hosts.yml (top-level host key)
+  const ghRaw = String(ghHostsYml ?? "");
+  if (ghRaw && !out.github.host) {
+    const hm = /^([a-z0-9.-]+\.[a-z]{2,}):\s*$/m.exec(ghRaw);
+    if (hm?.[1]) {
+      out.github.host = cleanHost(hm[1]);
+      out.github.source = out.github.source || "gh-cli";
+    }
+  }
+  if (!out.github.host) out.github.host = "github.com";
+  return out;
 }
 
 export function formatShortAge(iso) {

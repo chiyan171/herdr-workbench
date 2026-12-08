@@ -93,8 +93,12 @@ export async function around(root, on) {
   return out;
 }
 
-// The ops that only look, or resolve an in-progress merge/rebase/cherry-pick/revert state.
-const HARMLESS = new Set(["fetch", "state-abort", "state-continue"]);
+// The ops that only look, resolve an in-progress state, or manage linked worktrees safely.
+const HARMLESS = new Set([
+  "fetch", "state-abort", "state-continue",
+  "worktree-add", "worktree-remove", "worktree-lock", "worktree-unlock",
+  "worktree-move", "worktree-prune", "worktree-repair",
+]);
 const STATE_CMD = { Merge: "merge", Rebase: "rebase", "Cherry-pick": "cherry-pick", Revert: "revert" };
 
 // Why a request can't run now: a message, or null.
@@ -234,6 +238,46 @@ export async function perform(r) {
         }
         return done(await write(["commit", "-m", r.message]), "The commit failed");
       }
+      case "worktree-add": {
+        const target = String(r.path ?? "").trim();
+        if (!target) return { error: "Worktree 路径不能为空" };
+        const args = ["worktree", "add"];
+        if (r.newBranch) {
+          args.push("-b", String(r.newBranch).trim(), target);
+          if (r.ref) args.push(String(r.ref).trim());
+        } else {
+          if (r.detach) args.push("--detach");
+          args.push(target);
+          if (r.ref) args.push(String(r.ref).trim());
+        }
+        return done(await exec("git", args, { ...at, timeout: LONG }), "创建 Worktree 失败", `已创建 Worktree: ${target}`);
+      }
+      case "worktree-remove": {
+        const target = String(r.path ?? "").trim();
+        if (!target) return { error: "Worktree 路径不能为空" };
+        const args = ["worktree", "remove", ...(r.force ? ["--force"] : []), target];
+        return done(await exec("git", args, { ...at, timeout: LONG }), "移除 Worktree 失败", "已移除 Worktree");
+      }
+      case "worktree-lock": {
+        const target = String(r.path ?? "").trim();
+        if (!target) return { error: "Worktree 路径不能为空" };
+        const args = ["worktree", "lock", ...(r.reason ? ["--reason", String(r.reason).trim()] : []), target];
+        return done(await exec("git", args, { ...at, timeout: LONG }), "锁定 Worktree 失败", "已锁定 Worktree");
+      }
+      case "worktree-unlock": {
+        const target = String(r.path ?? "").trim();
+        if (!target) return { error: "Worktree 路径不能为空" };
+        return done(await exec("git", ["worktree", "unlock", target], { ...at, timeout: LONG }), "解锁 Worktree 失败", "已解锁 Worktree");
+      }
+      case "worktree-move": {
+        const from = String(r.from ?? "").trim(), to = String(r.to ?? "").trim();
+        if (!from || !to) return { error: "源路径与目标路径不能为空" };
+        return done(await exec("git", ["worktree", "move", from, to], { ...at, timeout: LONG }), "移动 Worktree 失败", `已移动到 ${to}`);
+      }
+      case "worktree-prune":
+        return done(await exec("git", ["worktree", "prune"], { ...at, timeout: LONG }), "清理失效 Worktree 失败", "已清理失效 Worktree");
+      case "worktree-repair":
+        return done(await exec("git", ["worktree", "repair"], { ...at, timeout: LONG }), "修复 Worktree 引用失败", "已修复 Worktree 引用");
       default: return { error: `Unknown request “${r.op}”` };
     }
   } catch (e) {
