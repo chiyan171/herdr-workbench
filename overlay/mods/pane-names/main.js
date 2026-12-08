@@ -86,7 +86,6 @@ function terminalHistoryTarget(bottom) {
 
 export default class Pane extends View {
   init() {
-    this.hovered = false;
     this.annotatorOpenTabs = new Set();
     this._annBooting = null;
     this._annAutoStarted = false;
@@ -209,13 +208,16 @@ export default class Pane extends View {
       .child(label);
   }
 
-  button(t, id, icon, command, args) {
+  button(t, id, icon, command, args, tip) {
     return div()
       .id(id)
       .p(3)
       .rounded(4)
+      .cursor_pointer()
       .text_color(t.dim)
+      .when(Boolean(tip), (el) => el.tooltip(tip))
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
         cx.stop_propagation();
         run(command, args);
@@ -264,7 +266,6 @@ export default class Pane extends View {
       .items_center()
       .when(!background, el => el.bg(t.background))
       .text_size(12.5)
-      .on_hover((hovered, cx) => { this.hovered = hovered; cx.notify(); })
       .on_click(() => run("pane.focus", { pane }))
       // names: mod panes keep their own side-button handlers.
       .when(Boolean(p.terminal) && terminalHistory, el => el.relative().child(terminalHistoryTarget(bottom)))
@@ -296,10 +297,9 @@ export default class Pane extends View {
       .when(isWeb, el => el
         .child(this.actionPill(t, `toggle-web-annotator-${pane}`, annOn ? "标注中" : "标注", "mods/browser-annotator/browser.svg", annOn,
           annOn ? "关闭当前页标注面板" : "打开当前页元素与截图标注", (_e, cx) => this.toggleWebAnnotator(p.tab, paneHtml, paneWebUrl, p, tabObj, cx))))
-      .when(this.hovered, el => el
-        .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
-        .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
-        .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }))
-        .child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane })));
+      .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }, "向右分屏"))
+      .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }, "向下分屏"))
+      .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }, p.zoomed ? "退出全屏" : "放大当前窗格"))
+      .child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane }, "关闭窗格"));
   }
 }

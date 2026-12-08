@@ -265,4 +265,5 @@ test("TT10 [T10]: tabs-names computeRelativePath enforces directory boundaries a
   for (const tok of ["reveal-active-html", "copy-html-abs", "copy-html-rel", "open-external-browser", "open-external-web", "file-explorer.reveal"]) {
     assert.ok(paneSrc.includes(tok), `pane-names/main.js missing ${tok}`);
   }
+  assert.ok(!paneSrc.includes("when(this.hovered"), "pane-names split/zoom/close buttons must be permanently visible without hover-hide flicker");
 });
