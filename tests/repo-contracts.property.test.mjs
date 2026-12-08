@@ -57,6 +57,7 @@ test("RC2: duplicated helper files across mods remain byte-identical (zero silen
     "git-guard.js": ["git-diff", "git-panel"],
     "lib.js": ["hopback", "hopback-continue"],
     "link-router.js": ["docview", "editor-links", "file-editor", "git-panel"],
+    "models.js": ["git-panel", "scheduler"],
     "sidebar.js": ["side-names", "tabs-names"],
     "tab-tools.js": ["pane-names", "tabs-names"],
   };

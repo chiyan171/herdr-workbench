@@ -10,7 +10,7 @@ import { readFile } from "fs/promises";
 import { exec, home } from "herdr";
 import { READ } from "./git.js";
 import {
-  buildModelCatalog, buildWriterArgv, extractCodexCatalogPath,
+  buildModelCatalog, buildWriterArgv, probeLocalModelEnv,
 } from "./models.js";
 
 export const WRITERS = [
@@ -23,47 +23,8 @@ export const WRITERS = [
 ];
 export const writer = (id, list = WRITERS) => (Array.isArray(list) ? list : WRITERS).find((w) => w.id === id) ?? (list?.[0] ?? WRITERS[0]);
 
-const CATALOG_TTL_MS = 60000;
-let cachedEnv = { at: 0, installedTools: null, configs: null };
-
-async function readTextSafe(p) {
-  if (!p) return null;
-  try { return await readFile(p, "utf8"); } catch { return null; }
-}
-async function readJsonSafe(p) {
-  const txt = await readTextSafe(p);
-  if (!txt) return null;
-  try { return JSON.parse(txt); } catch { return null; }
-}
-
-async function probeLocalEnvironment(homeDir) {
-  const now = Date.now();
-  if (cachedEnv.installedTools && now - cachedEnv.at < CATALOG_TTL_MS) return cachedEnv;
-  const probeCmd = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; for c in claude codex agy pi opencode gemini; do command -v "$c" >/dev/null 2>&1 && echo "$c"; done';
-  const [whichRes, claudeSettings, codexToml, agySettings, piSettings, piModels, opencodeConfig, opencodeRecent, geminiSettings] = await Promise.all([
-    exec("sh", ["-c", probeCmd], { cwd: homeDir, timeout: 3000 }).catch(() => ({ code: 1, stdout: "" })),
-    readJsonSafe(`${homeDir}/.claude/settings.json`),
-    readTextSafe(`${homeDir}/.codex/config.toml`),
-    readJsonSafe(`${homeDir}/.gemini/antigravity-cli/settings.json`),
-    readJsonSafe(`${homeDir}/.pi/agent/settings.json`),
-    readJsonSafe(`${homeDir}/.pi/agent/models.json`),
-    readJsonSafe(`${homeDir}/.config/opencode/opencode.json`),
-    readJsonSafe(`${homeDir}/.local/share/opencode/model.json`),
-    readJsonSafe(`${homeDir}/.gemini/settings.json`),
-  ]);
-  const codexCatPath = extractCodexCatalogPath(codexToml);
-  const codexCatalog = codexCatPath ? await readJsonSafe(codexCatPath) : null;
-  const installedTools = String(whichRes?.stdout ?? "").split(/\s+/).map((s) => s.trim()).filter(Boolean);
-  cachedEnv = {
-    at: now,
-    installedTools: installedTools.length ? installedTools : ["claude", "codex"],
-    configs: { claudeSettings, codexToml, codexCatalog, agySettings, piSettings, piModels, opencodeConfig, opencodeRecent, geminiSettings },
-  };
-  return cachedEnv;
-}
-
 export async function discoverWriters({ sessionAgent = null, homeDir = home() } = {}) {
-  const env = await probeLocalEnvironment(homeDir);
+  const env = await probeLocalModelEnv({ homeDir, exec, readFile });
   return buildModelCatalog({ installedTools: env.installedTools, sessionAgent, configs: env.configs });
 }
 

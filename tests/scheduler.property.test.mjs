@@ -9,7 +9,6 @@ import {
   buildRunSpec,
   computeNextRuns,
   describeSchedule,
-  discoverModelsFromConfigs,
   extractSessionIdFromOutput,
   matchesSchedule,
   normalizeJob,
@@ -19,6 +18,14 @@ import {
   parseWindowsText,
   validateSchedule,
 } from "../overlay/mods/scheduler/schedule-engine.js";
+import {
+  buildModelCatalog,
+  buildModelMenuRows,
+  findMatchingWriter,
+  probeLocalModelEnv,
+  schedulerAgentToTool,
+  toolToSchedulerAgent,
+} from "../overlay/mods/scheduler/models.js";
 import { createSchedulerDaemon } from "../overlay/mods/scheduler/scheduler-daemon.mjs";
 
 test("SC1: non-contiguous windows + extraTimes + non-contiguous weekdays strictly skip gaps", () => {
@@ -284,15 +291,63 @@ test("SC5: real scheduler-daemon e2e auth, 400 validation, shell run, precheck s
   }
 });
 
-test("SC6: model discovery, reasoning effort flags, and existing/new session bind mode across all Agent CLIs", () => {
-  const models = discoverModelsFromConfigs({
-    claudeSettingsJson: JSON.stringify({ model: "claude-opus-4-6" }),
-    codexConfigToml: 'model = "gpt-5.4"\n',
-    agyConfigJson: JSON.stringify({ defaultModel: "gemini-3.1-pro" }),
+test("SC6: unified local CLI model discovery, menu rows, agent mapping, reasoning effort flags & session bind", async () => {
+  assert.equal(schedulerAgentToTool("antigravity"), "agy");
+  assert.equal(toolToSchedulerAgent("agy"), "antigravity");
+  assert.equal(schedulerAgentToTool("claude-code"), "claude");
+  assert.equal(toolToSchedulerAgent("codex"), "codex");
+
+  const fakeFiles = new Map([
+    ["/fake/.claude/settings.json", JSON.stringify({
+      model: "group/flagship-claude",
+      env: { ANTHROPIC_SMALL_FAST_MODEL: "opencode-zen/claude-haiku-5-5" },
+    })],
+    ["/fake/.codex/config.toml", 'model = "group/flagship-max"\nmodel_catalog_json = "/fake/.codex/catalog.json"\n'],
+    ["/fake/.codex/catalog.json", JSON.stringify({
+      models: [
+        { slug: "group/flagship-max", display_name: "flagship-max · routing group" },
+        { slug: "acme-gpt/gpt-6.2-sol", display_name: "GPT-6.2 Sol · acme-gpt" },
+      ],
+    })],
+    ["/fake/.gemini/antigravity-cli/settings.json", JSON.stringify({ model: "Orchestrator (Neon)" })],
+    ["/fake/.pi/agent/settings.json", JSON.stringify({ defaultModel: "group/flagship-max" })],
+    ["/fake/.pi/agent/models.json", JSON.stringify({ providers: { workbuddy: { models: [{ id: "hy4std", name: "Hy4 · WorkBuddy" }] } } })],
+    ["/fake/.config/opencode/opencode.json", JSON.stringify({})],
+  ]);
+
+  const env = await probeLocalModelEnv({
+    homeDir: "/fake",
+    force: true,
+    exec: async () => ({ code: 0, stdout: "claude\ncodex\nagy\npi\nopencode\n" }),
+    readFile: async (p) => {
+      if (!fakeFiles.has(p)) throw new Error("ENOENT");
+      return fakeFiles.get(p);
+    },
   });
-  assert.equal(models.claude[0], "claude-opus-4-6");
-  assert.equal(models.codex[0], "gpt-5.4");
-  assert.equal(models.antigravity[0], "gemini-3.1-pro");
+
+  const cat = buildModelCatalog({ installedTools: env.installedTools, sessionAgent: "agy", configs: env.configs });
+  assert.equal(cat.currentWriters.length, 1);
+  assert.equal(cat.currentWriters[0].id, "agy:default");
+  assert.equal(cat.currentWriters[0].label, "Antigravity · Orchestrator (Neon)");
+  assert.ok(cat.otherWriters.some((w) => w.id === "claude:group/flagship-claude"));
+  assert.ok(cat.otherWriters.some((w) => w.id === "codex:acme-gpt/gpt-6.2-sol" && w.label === "Codex · GPT-6.2 Sol · acme-gpt"));
+  assert.ok(cat.otherWriters.some((w) => w.id === "pi:workbuddy/hy4std"));
+
+  const matchedAgy = findMatchingWriter(cat.writers, { tool: "antigravity", model: "" });
+  assert.equal(matchedAgy?.id, "agy:default");
+  const matchedCodex = findMatchingWriter(cat.writers, { tool: "codex", model: "acme-gpt/gpt-6.2-sol" });
+  assert.equal(matchedCodex?.label, "Codex · GPT-6.2 Sol · acme-gpt");
+
+  const menuRows = buildModelMenuRows({
+    currentWriters: cat.currentWriters,
+    otherWriters: cat.otherWriters,
+    writers: cat.writers,
+    sessionLabel: cat.sessionLabel,
+    selectedId: matchedAgy?.id,
+  });
+  assert.equal(menuRows[0].section, "当前会话支持 (Antigravity)");
+  assert.equal(menuRows[1].selected, true);
+  assert.ok(menuRows.some((r) => r.section === "其他本机可用 CLI 模型" && r.rule === true));
 
   // Claude: --model + --effort + existing session resume
   const cl = normalizeJob({ agent: "claude", model: "opus", reasoningEffort: "high", sessionBindMode: "existing", sessionId: "sid-1", sessionInitialized: true, prompt: "check" });

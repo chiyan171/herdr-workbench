@@ -286,3 +286,115 @@ export function buildWriterArgv(who, text) {
   }
   return ["claude", ["-p", text, ...(model ? ["--model", model] : []), "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--output-format", "text"]];
 }
+
+export const PROBE_TOOLS_CMD = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; for c in claude codex agy pi opencode gemini; do command -v "$c" >/dev/null 2>&1 && echo "$c"; done; true';
+
+export function schedulerAgentToTool(agent) {
+  const s = String(agent ?? "").trim().toLowerCase();
+  if (s === "antigravity") return "agy";
+  if (s === "claude-code") return "claude";
+  return s;
+}
+
+export function toolToSchedulerAgent(tool) {
+  const s = String(tool ?? "").trim().toLowerCase();
+  if (s === "agy") return "antigravity";
+  return s;
+}
+
+let cachedLocalEnv = { homeDir: "", at: 0, installedTools: null, configs: null };
+
+export async function probeLocalModelEnv({
+  homeDir = "",
+  exec,
+  readFile,
+  ttlMs = 60000,
+  now = Date.now(),
+  force = false,
+} = {}) {
+  if (!force && cachedLocalEnv.installedTools && cachedLocalEnv.homeDir === homeDir && now - cachedLocalEnv.at < ttlMs) {
+    return { installedTools: cachedLocalEnv.installedTools, configs: cachedLocalEnv.configs };
+  }
+  const readTextSafe = async (p) => {
+    if (!p || typeof readFile !== "function") return null;
+    try { return await readFile(p, "utf8"); } catch { return null; }
+  };
+  const readJsonSafe = async (p) => {
+    const txt = await readTextSafe(p);
+    if (!txt) return null;
+    try { return JSON.parse(txt); } catch { return null; }
+  };
+  const [whichRes, claudeSettings, codexToml, agySettings, piSettings, piModels, opencodeConfig, opencodeRecent, geminiSettings] = await Promise.all([
+    typeof exec === "function"
+      ? exec("sh", ["-c", PROBE_TOOLS_CMD], { cwd: homeDir, timeout: 3000 }).catch(() => ({ code: 1, stdout: "" }))
+      : Promise.resolve({ code: 1, stdout: "" }),
+    readJsonSafe(`${homeDir}/.claude/settings.json`),
+    readTextSafe(`${homeDir}/.codex/config.toml`),
+    readJsonSafe(`${homeDir}/.gemini/antigravity-cli/settings.json`),
+    readJsonSafe(`${homeDir}/.pi/agent/settings.json`),
+    readJsonSafe(`${homeDir}/.pi/agent/models.json`),
+    readJsonSafe(`${homeDir}/.config/opencode/opencode.json`),
+    readJsonSafe(`${homeDir}/.local/share/opencode/model.json`),
+    readJsonSafe(`${homeDir}/.gemini/settings.json`),
+  ]);
+  const codexCatPath = extractCodexCatalogPath(codexToml);
+  const codexCatalog = codexCatPath ? await readJsonSafe(codexCatPath) : null;
+  const installed = String(whichRes?.stdout ?? "").split(/\s+/).map((s) => s.trim()).filter(Boolean);
+  const installedTools = installed.length ? installed : ["claude", "codex"];
+  const configs = {
+    claudeSettings,
+    codexToml,
+    codexCatalog,
+    agySettings,
+    piSettings,
+    piModels,
+    opencodeConfig,
+    opencodeRecent,
+    geminiSettings,
+  };
+  cachedLocalEnv = { homeDir, at: now, installedTools, configs };
+  return { installedTools, configs };
+}
+
+export function findMatchingWriter(writers, { tool = "", model = "", id = "" } = {}) {
+  const list = Array.isArray(writers) ? writers : [];
+  const normTool = schedulerAgentToTool(tool);
+  const normModel = String(model ?? "").trim();
+  const normId = String(id ?? "").trim();
+  if (normId) {
+    const byId = list.find((w) => w && w.id === normId && (!normTool || w.tool === normTool));
+    if (byId) return byId;
+  }
+  if (!normTool) return null;
+  return list.find((w) => w && w.tool === normTool && String(w.model ?? "").trim() === normModel) ?? null;
+}
+
+export function buildModelMenuRows({
+  currentWriters = [],
+  otherWriters = [],
+  writers = [],
+  sectionTitle = null,
+  sessionLabel = null,
+  selectedId = null,
+} = {}) {
+  const out = [];
+  const toRow = (w) => ({
+    id: w.id,
+    tool: w.tool,
+    model: String(w.model ?? ""),
+    label: w.label,
+    selected: Boolean(selectedId && w.id === selectedId),
+  });
+  if (Array.isArray(currentWriters) && currentWriters.length) {
+    out.push({ section: sectionTitle || `当前会话支持 (${sessionLabel || "当前 CLI"})` });
+    for (const w of currentWriters) out.push(toRow(w));
+    if (Array.isArray(otherWriters) && otherWriters.length) {
+      out.push({ section: "其他本机可用 CLI 模型", rule: true });
+      for (const w of otherWriters) out.push(toRow(w));
+    }
+  } else {
+    out.push({ section: "本机可用 AI 模型" });
+    for (const w of writers ?? []) out.push(toRow(w));
+  }
+  return out;
+}

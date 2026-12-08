@@ -9,17 +9,23 @@ import {
   Scrollbar, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, settings, spaces, terminals, theme,
+  appHome, checking, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, setShared, settings, shared, spaces, terminals, theme,
 } from "herdr";
 import { mkdir, readFile, unlink } from "fs/promises";
 import {
-  AGENT_OPTIONS, DEFAULT_MODELS_BY_AGENT, REASONING_LEVELS, SCHEDULE_PRESETS, SESSION_MODES, WEEKDAY_LABELS,
-  agentInfo, buildInteractiveResumeArgv, computeNextRuns, describeSchedule, discoverModelsFromConfigs,
+  AGENT_OPTIONS, REASONING_LEVELS, SCHEDULE_PRESETS, SESSION_MODES, WEEKDAY_LABELS,
+  agentInfo, buildInteractiveResumeArgv, computeNextRuns, describeSchedule,
   formatCountdown, formatRunTime, parseDaysOfMonthText, parseTimesText,
   parseWindowsText, validateSchedule,
 } from "./schedule-engine.js";
+import {
+  AGENT_LABELS, buildModelCatalog, detectSessionAgent, findMatchingWriter,
+  probeLocalModelEnv, schedulerAgentToTool, toolToSchedulerAgent,
+} from "./models.js";
+import ModelMenu, { MODEL_PICK_KEY, modelMenuHeight } from "./model-menu.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
+const SCHED_AI_TOOLS = new Set(["claude", "codex", "agy", "pi", "opencode"]);
 const WIDE_MIN = 760;
 const LEFT_W = 376;
 const CARD_H = 88;
@@ -175,6 +181,11 @@ function defaultOnceString() {
 export default class SchedulerView extends View {
   init(_props, cx) {
     const p = props() ?? {};
+    if (p?.modelMenu) {
+      this.popup = new ModelMenu();
+      this.popup.init(cx);
+      return;
+    }
     this.standalone = Boolean(p.standalone);
     this.handle = cx.focus_handle();
     this.listScroll = VirtualListScrollHandle.new();
@@ -195,13 +206,17 @@ export default class SchedulerView extends View {
 
     // Editor form state
     this.draft = null;
-    this.modelsByAgent = { ...DEFAULT_MODELS_BY_AGENT };
-    this.modelsLoaded = false;
+    this.modelEnv = null;
+    this.modelCatalog = null;
+    this.sessionAgent = null;
+    this.menuNonce = 0;
+    this.takingPick = false;
+    this.suppressModelInput = false;
     this.existingSessions = [];
     this.sessionsLoaded = false;
     this.edName = InputState.new({ placeholder: "例如：每日 PR 巡检 / 晨报汇总" });
     this.edCwd = InputState.new({ placeholder: "项目目录绝对路径（留空则使用家目录）" });
-    this.edModelCustom = InputState.new({ placeholder: "自定义模型 ID（留空则用上方选中项或 CLI 默认）" });
+    this.edModelCustom = InputState.new({ placeholder: "自定义模型 ID（留空则使用上方所选模型或 CLI 默认）" });
     this.edSessSearch = InputState.new({ placeholder: "搜索已有会话标题 / ID / 目录…" });
     this.edWindows = InputState.new({ placeholder: "09:00-11:30, 13:30-18:00" });
     this.edStep = InputState.new({ placeholder: "30" });
@@ -218,7 +233,11 @@ export default class SchedulerView extends View {
       st.on("change", (_e, cx) => cx.notify());
     }
     this.edModelCustom.on("change", (_e, cx) => {
-      if (this.draft) this.draft.model = this.edModelCustom.value().trim();
+      if (this.suppressModelInput) return;
+      if (this.draft) {
+        this.draft.model = this.edModelCustom.value().trim();
+        this.draft.modelId = "";
+      }
       cx.notify();
     });
 
@@ -287,29 +306,95 @@ export default class SchedulerView extends View {
     this.edCron.set_value(s.expr || "0,30 9-11,14-18 * * 1,3,5");
   }
 
+  setCustomModelInput(val) {
+    this.suppressModelInput = true;
+    try {
+      this.edModelCustom.set_value(String(val ?? ""));
+    } finally {
+      this.suppressModelInput = false;
+    }
+  }
+
+  rebuildModelCatalog() {
+    const rawTools = Array.isArray(this.modelEnv?.installedTools) ? this.modelEnv.installedTools : [];
+    const filtered = rawTools.filter((tool) => SCHED_AI_TOOLS.has(tool));
+    const installedTools = filtered.length ? filtered : ["claude", "codex", "agy", "pi", "opencode"];
+    const activeTool = this.draft?.agent && this.draft.agent !== "shell"
+      ? schedulerAgentToTool(this.draft.agent)
+      : (this.sessionAgent && SCHED_AI_TOOLS.has(this.sessionAgent) ? this.sessionAgent : "claude");
+    this.modelCatalog = buildModelCatalog({
+      installedTools,
+      sessionAgent: activeTool,
+      configs: this.modelEnv?.configs || {},
+    });
+  }
+
+  activeModelDisplay() {
+    if (!this.draft) return { matched: null, label: "默认 (CLI)", selectedId: null };
+    const matched = findMatchingWriter(this.modelCatalog?.writers, {
+      tool: this.draft.agent,
+      model: this.draft.model,
+      id: this.draft.modelId,
+    });
+    if (matched) return { matched, label: matched.label, selectedId: matched.id };
+    const agLabel = agentInfo(this.draft.agent).label;
+    if (this.draft.model) return { matched: null, label: `${agLabel} · ${this.draft.model}`, selectedId: null };
+    return { matched: null, label: `${agLabel} · 默认 (CLI)`, selectedId: null };
+  }
+
+  openModelMenu() {
+    if (!this.modelCatalog) this.rebuildModelCatalog();
+    const cat = this.modelCatalog;
+    if (!cat?.writers?.length) return;
+    const activeTool = schedulerAgentToTool(this.draft?.agent);
+    const sectionTitle = activeTool
+      ? (activeTool === this.sessionAgent
+        ? `当前会话支持 (${AGENT_LABELS[activeTool] || activeTool})`
+        : `当前 Agent 支持 (${AGENT_LABELS[activeTool] || activeTool})`)
+      : null;
+    const m = {
+      nonce: ++this.menuNonce,
+      sessionLabel: cat.sessionLabel ?? null,
+      sectionTitle,
+      currentWriters: cat.currentWriters ?? [],
+      otherWriters: cat.otherWriters ?? [],
+      writers: cat.writers ?? [],
+      selectedId: this.activeModelDisplay().selectedId,
+    };
+    openOverlay({
+      mod: "scheduler",
+      kind: "popup",
+      width: 340,
+      height: modelMenuHeight(m),
+      props: { modelMenu: m },
+    });
+  }
+
+  applyModelPick(pick) {
+    if (!this.draft || !pick) return;
+    const nextAgent = toolToSchedulerAgent(pick.tool);
+    if (AGENT_OPTIONS.some((a) => a.id === nextAgent) && this.draft.agent !== nextAgent) {
+      this.draft.agent = nextAgent;
+      if (this.draft.sessionBindMode === "existing") this.draft.sessionId = null;
+    }
+    this.draft.model = String(pick.model ?? "").trim();
+    this.draft.modelId = String(pick.id ?? "");
+    this.setCustomModelInput(this.draft.model);
+    this.rebuildModelCatalog();
+  }
+
   loadEditorLookups(cx) {
     if (checking()) return;
-    if (!this.modelsLoaded) {
-      this.modelsLoaded = true;
-      cx.spawn(async (cx) => {
-        const h = home();
-        const [cl, cxToml, agy, oc, pi] = await Promise.all([
-          readFile(`${h}/.claude/settings.json`, "utf8").catch(() => ""),
-          readFile(`${h}/.codex/config.toml`, "utf8").catch(() => ""),
-          readFile(`${h}/.gemini/config/settings.json`, "utf8").catch(() => ""),
-          readFile(`${h}/.config/opencode/opencode.json`, "utf8").catch(() => ""),
-          readFile(`${h}/.pi/agent/settings.json`, "utf8").catch(() => ""),
-        ]);
-        this.modelsByAgent = discoverModelsFromConfigs({
-          claudeSettingsJson: cl,
-          codexConfigToml: cxToml,
-          agyConfigJson: agy,
-          opencodeConfigJson: oc,
-          piConfigJson: pi,
-        });
+    const sp = (spaces() ?? []).find((s) => s.active);
+    this.sessionAgent = detectSessionAgent(sp, panes(), focused());
+    this.rebuildModelCatalog();
+    cx.spawn(async (cx) => {
+      try {
+        this.modelEnv = await probeLocalModelEnv({ homeDir: home(), exec, readFile });
+        this.rebuildModelCatalog();
         cx.notify();
-      });
-    }
+      } catch {}
+    });
     cx.spawn(async (cx) => {
       try {
         const raw = await readFile(`${appHome()}/data/session-manager/cache.json`, "utf8").catch(() => null);
@@ -334,10 +419,17 @@ export default class SchedulerView extends View {
   }
 
   openNewEditor(cx) {
+    const sp = (spaces() ?? []).find((s) => s.active);
+    this.sessionAgent = detectSessionAgent(sp, panes(), focused());
+    const detectedAgent = this.sessionAgent ? toolToSchedulerAgent(this.sessionAgent) : "";
+    const defaultAgent = AGENT_OPTIONS.some((a) => a.id === detectedAgent && a.id !== "shell")
+      ? detectedAgent
+      : "claude";
     this.draft = {
       id: null,
-      agent: "claude",
+      agent: defaultAgent,
       model: "",
+      modelId: "",
       reasoningEffort: "",
       sessionMode: "single-session",
       sessionBindMode: "new",
@@ -348,7 +440,7 @@ export default class SchedulerView extends View {
     };
     this.edName.set_value("");
     this.edCwd.set_value(activeSpaceFolder() || home());
-    this.edModelCustom.set_value("");
+    this.setCustomModelInput("");
     this.edSessSearch.set_value("");
     this.edPrompt.set_value("");
     this.edPrecheck.set_value("");
@@ -367,6 +459,7 @@ export default class SchedulerView extends View {
       id: job.id,
       agent: job.agent || "claude",
       model: job.model || "",
+      modelId: "",
       reasoningEffort: job.reasoningEffort || "",
       sessionMode: job.sessionMode || "single-session",
       sessionBindMode: job.sessionBindMode === "existing" || Boolean(job.sessionId) ? "existing" : "new",
@@ -377,7 +470,7 @@ export default class SchedulerView extends View {
     };
     this.edName.set_value(job.name || "");
     this.edCwd.set_value(job.cwd || "");
-    this.edModelCustom.set_value(job.model || "");
+    this.setCustomModelInput(job.model || "");
     this.edSessSearch.set_value("");
     this.edPrompt.set_value(job.prompt || "");
     this.edPrecheck.set_value(job.precheck || "");
@@ -674,19 +767,31 @@ export default class SchedulerView extends View {
             if (this.draft.agent !== a.id) {
               this.draft.agent = a.id;
               this.draft.model = "";
-              this.edModelCustom.set_value("");
+              this.draft.modelId = "";
+              this.setCustomModelInput("");
               if (this.draft.sessionBindMode === "existing") this.draft.sessionId = null;
+              this.rebuildModelCatalog();
             }
           })))))
       // Model & Reasoning Effort (for AI Agent CLIs)
       .when(this.draft.agent !== "shell", (e) => {
-        const models = this.modelsByAgent[this.draft.agent] || [];
+        const modelInfo = this.activeModelDisplay();
         return e
           .child(v_flex().flex_none().gap(4)
-            .child(label("模型选择（当前 Herdr 已配置/支持的模型）"))
-            .child(h_flex().gap(4).flex_wrap()
-              .child(pill("sc-mod-default", "默认", !this.draft.model, () => { this.draft.model = ""; this.edModelCustom.set_value(""); }))
-              .children(models.map((m, idx) => pill(`sc-mod-${idx}`, m, this.draft.model === m, () => { this.draft.model = m; this.edModelCustom.set_value(m); }))))
+            .child(label("模型选择（本机 Herdr 可用 CLI 模型）"))
+            .child(h_flex().w_full().gap(6).items_center()
+              .child(h_flex().id("sc-choose-model").flex_1().min_w(0).h(26).px(8).gap(6).items_center()
+                .rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(11.5).text_color(t.foreground).cursor_pointer()
+                .tooltip(`点击切换本机 Herdr 可用 CLI 模型（当前：${modelInfo.label}；选择其他 CLI 模型会自动同步 Agent）`)
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => { cx.stop_propagation(); this.openModelMenu(); cx.notify(); })
+                .child(div().flex_1().min_w(0).truncate().child(`模型: ${modelInfo.label}`))
+                .child(svg(CHROME("chevron-down")).size(11).flex_none().text_color(t.dim)))
+              .child(pill("sc-mod-default", "默认", !this.draft.model && !this.draft.modelId, () => {
+                this.draft.model = "";
+                this.draft.modelId = "";
+                this.setCustomModelInput("");
+              })))
             .child(inputBox(this.edModelCustom)))
           .child(v_flex().flex_none().gap(4)
             .child(label("推理强度 (Reasoning Effort)"))
@@ -842,6 +947,24 @@ export default class SchedulerView extends View {
   }
 
   render(cx) {
+    if (this.popup) return this.popup.render(cx);
+    const pendingPick = shared(MODEL_PICK_KEY);
+    if (pendingPick && !this.takingPick && pendingPick.nonce === this.menuNonce && Date.now() - (pendingPick.at ?? 0) < 10000) {
+      this.takingPick = true;
+      cx.spawn(async (cx) => {
+        await cx.sleep(0);
+        try {
+          const p = shared(MODEL_PICK_KEY);
+          if (p && p.nonce === this.menuNonce) {
+            setShared(MODEL_PICK_KEY, null);
+            this.applyModelPick(p);
+          }
+        } finally {
+          this.takingPick = false;
+          cx.notify();
+        }
+      });
+    }
     const t = theme();
     const zoom = Number(settings()?.zoom) || 1;
     const wide = (this.size?.width ?? 0) / zoom;
