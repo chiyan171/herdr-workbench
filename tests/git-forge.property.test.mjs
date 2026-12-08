@@ -443,3 +443,38 @@ test("GF11: normalizeForgeMarkdown & extractForgeAttachments resolve GitLab/GitH
   const gitMainSrc = fs.readFileSync(path.resolve("overlay/mods/git-panel/main.js"), "utf8");
   assert.ok(gitMainSrc.includes("this.detailClosed = false") && gitMainSrc.includes("this.detailClosed = true") && gitMainSrc.includes("git-open-inspect"), "git-panel must default-expand commit detail and allow manual close/reopen");
 });
+
+// GF12: Symmetric current-repo support in GitLab MR & GitHub PR (custom host remote detection + explicit current mode + unconditional UI pill)
+test("GF12: GitLab & GitHub support custom host detection, explicit current-repo state, and unconditional 当前/全部 pills", () => {
+  // Custom self-hosted GitLab host without 'gitlab' substring
+  const custom = parseRemoteUrl("git@git.example.org:dept/sub/service.git", { gitlab: "https://git.example.org" });
+  assert.equal(custom?.provider, "gitlab");
+  assert.equal(custom?.spec, "git.example.org/dept/sub/service");
+
+  const rem = detectRemotes(
+    "origin\tssh://git@code.example.org:2222/team/mobile.git (fetch)\n",
+    { gitlab: "code.example.org" },
+  );
+  assert.equal(rem.gitlab?.spec, "code.example.org/team/mobile");
+  assert.equal(rem.github, null);
+
+  // Explicit click on 当前 with no remote -> stays in current mode with missingCurrent: true (no cross-repo leak)
+  const missing = resolveForgeRepoTarget({ repoMode: "current", currentRemoteSpec: "", cfgRepo: "", explicitCurrent: true });
+  assert.equal(missing.mode, "current");
+  assert.equal(missing.missingCurrent, true);
+  assert.equal(missing.isCrossRepo, false);
+  assert.equal(missing.repo, "");
+
+  // Configured default cfgRepo counts as current repo
+  const bound = resolveForgeRepoTarget({ repoMode: "current", currentRemoteSpec: "", cfgRepo: "git.example.org/dept/app", explicitCurrent: true });
+  assert.equal(bound.mode, "current");
+  assert.equal(bound.missingCurrent, false);
+  assert.equal(bound.hasCurrentRemote, true);
+  assert.equal(bound.repo, "git.example.org/dept/app");
+
+  // Static UI contract: pr-view.js always renders both 当前 and 全部 pills (never hides rp-cur behind hasCurrentRemote)
+  const prSrc = fs.readFileSync(path.resolve("overlay/mods/git-panel/pr-view.js"), "utf8");
+  assert.ok(!prSrc.includes(".when(target.hasCurrentRemote"), "rp-cur pill must be rendered unconditionally for both GitLab and GitHub");
+  assert.ok(prSrc.includes("fg-${this.provider}-rp-cur") && prSrc.includes("fg-${this.provider}-rp-all"), "both 当前 and 全部 pills must be present");
+  assert.ok(prSrc.includes("target.missingCurrent"), "pr-view must render guided state when 当前 is selected without matching remote");
+});

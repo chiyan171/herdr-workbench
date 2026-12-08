@@ -227,8 +227,14 @@ export function clearForgeCache(prefix = "") {
 export async function readRemotes(cwd, on) {
   if (!cwd) return { all: [], github: null, gitlab: null };
   return cached(`rem:${on ?? ""}:${cwd}`, async () => {
-    const r = await exec("git", ["remote", "-v"], { cwd, on, timeout: 6000 }).catch(() => ({ code: 1, stdout: "" }));
-    return detectRemotes(r.code === 0 ? r.stdout : "");
+    const [r, cfg] = await Promise.all([
+      exec("git", ["remote", "-v"], { cwd, on, timeout: 6000 }).catch(() => ({ code: 1, stdout: "" })),
+      loadForgeConfig(false).catch(() => null),
+    ]);
+    return detectRemotes(r.code === 0 ? r.stdout : "", {
+      github: cfg?.github?.host,
+      gitlab: cfg?.gitlab?.host,
+    });
   });
 }
 

@@ -37,6 +37,7 @@ export class ForgeController {
     this.role = "all"; // all | authored | review | assigned | draft
     this.query = "";
     this.repoMode = "current"; // current | all | repo
+    this.explicitCurrent = false;
     this.selectedRepo = "";
     this.pickingRepo = false;
     this.repos = [];
@@ -99,6 +100,7 @@ export class ForgeController {
       selectedRepo: this.selectedRepo,
       currentRemoteSpec: rem?.spec || "",
       cfgRepo: this.cfg?.repo || "",
+      explicitCurrent: this.explicitCurrent,
     });
   }
 
@@ -106,8 +108,9 @@ export class ForgeController {
     return this.repoTarget(ctx).repo;
   }
 
-  selectRepoScope(ctx, mode, repoSpec, cx) {
+  selectRepoScope(ctx, mode, repoSpec, cx, { explicit = false } = {}) {
     this.repoMode = mode;
+    this.explicitCurrent = mode === "current" && explicit;
     this.selectedRepo = mode === "repo" ? String(repoSpec ?? "").trim() : "";
     this.pickingRepo = false;
     this.selectedKey = null;
@@ -115,6 +118,13 @@ export class ForgeController {
     this.diffPreview = "";
     this.loadedKey = "";
     this.scroll.scroll_to_item(0);
+    if (this.repoTarget(ctx).missingCurrent) {
+      this.items = [];
+      this.loading = false;
+      this.error = null;
+      cx.notify();
+      return;
+    }
     this.load(ctx, cx, { force: false });
   }
 
@@ -180,6 +190,7 @@ export class ForgeController {
         this.mergeMethod = this.cfg.defaultMergeMethod || "merge";
         this.configuring = false;
         this.loadedKey = "";
+        forge.clearForgeCache("rem:");
         notify({ title: `已保存 ${this.provider === "gitlab" ? "GitLab" : "GitHub"} 配置`, level: "info", timeout: 2200 });
         this.load(ctx, cx, { force: true });
       } catch (e) {
@@ -218,6 +229,7 @@ export class ForgeController {
     if (ctx?.root && ctx.root !== this.lastWorkspaceRoot) {
       this.lastWorkspaceRoot = ctx.root;
       this.repoMode = "current";
+      this.explicitCurrent = false;
       this.selectedRepo = "";
       this.pickingRepo = false;
       this.selectedKey = null;
@@ -234,17 +246,36 @@ export class ForgeController {
         cx.notify();
       });
     }
-    const repo = this.effectiveRepo(ctx);
-    const key = `${ctx?.root ?? ""}\0${ctx?.on ?? ""}\0${this.repoMode}\0${repo}\0${this.state}`;
+    const target = this.repoTarget(ctx);
+    const repo = target.repo;
+    const key = `${ctx?.root ?? ""}\0${ctx?.on ?? ""}\0${this.repoMode}\0${this.explicitCurrent ? 1 : 0}\0${repo}\0${this.state}`;
     if (this.loadedKey === key) return;
     this.loadedKey = key;
+    if (target.missingCurrent) {
+      this.items = [];
+      this.selectedKey = null;
+      this.detail = null;
+      this.loading = false;
+      this.error = null;
+      return;
+    }
     this.load(ctx, cx, { force: false, fromRender: true });
   }
 
   load(ctx, cx, { force = false, fromRender = false } = {}) {
     if (!ctx?.root) return;
     this.lastCtx = ctx;
-    const repo = this.effectiveRepo(ctx);
+    const target = this.repoTarget(ctx);
+    if (target.missingCurrent) {
+      this.items = [];
+      this.selectedKey = null;
+      this.detail = null;
+      this.loading = false;
+      this.error = null;
+      if (!fromRender) cx.notify();
+      return;
+    }
+    const repo = target.repo;
     const label = this.provider === "gitlab" ? "GitLab MR" : "GitHub PR";
     // Instant <1ms SWR paint from RAM/disk cache before network fetch!
     const cachedList = forge.peekCached(forge.listCacheKey(this.provider, { on: ctx.on, repo, state: this.state }));
@@ -592,9 +623,9 @@ export class ForgeController {
             cx.notify();
           })
           .child(div().flex_none().text_size(10.5).text_color(t.accent).child(target.mode === "all" ? "🌐" : "📁"))
-          .child(div().flex_1().min_w(0).truncate().child(target.mode === "current" ? `当前: ${target.label}` : target.label))
+          .child(div().flex_1().min_w(0).truncate().child(target.mode === "current" ? (target.missingCurrent ? "当前: 未绑定远端" : `当前: ${target.label}`) : target.label))
           .child(div().flex_none().text_size(9.5).text_color(t.dim).child(this.pickingRepo ? "▴" : "▾")))
-        .when(target.hasCurrentRemote, (e) => e.child(pill(`fg-${this.provider}-rp-cur`, "当前", target.mode === "current", (cx) => this.selectRepoScope(ctx, "current", "", cx))))
+        .child(pill(`fg-${this.provider}-rp-cur`, "当前", target.mode === "current", (cx) => this.selectRepoScope(ctx, "current", "", cx, { explicit: true })))
         .child(pill(`fg-${this.provider}-rp-all`, "全部", target.mode === "all", (cx) => this.selectRepoScope(ctx, "all", "", cx))))
       // State filter strip (hidden while repo picker is open)
       .when(!this.pickingRepo, (e) => e
@@ -621,11 +652,15 @@ export class ForgeController {
                 .child(Input.new(this.repoFilterInput).flex_1().min_w(0).text_size(11).text_color(t.foreground)))
               .child(actBtn(`fg-${this.provider}-rp-ref`, this.reposLoading ? "…" : "↻", (cx) => this.loadRepos(ctx, cx, { force: true })))
               .child(actBtn(`fg-${this.provider}-rp-close`, "✕", () => { this.pickingRepo = false; })))
-            .when(Boolean(rem?.spec), (e) => e.child(h_flex().id(`fg-${this.provider}-rp-pin-cur`).flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border).cursor_pointer()
+            .child(h_flex().id(`fg-${this.provider}-rp-pin-cur`).flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border).cursor_pointer()
               .when(target.mode === "current", (s) => s.bg(t.selected)).hover((s) => s.bg(t.hover))
-              .on_click((_e, cx) => this.selectRepoScope(ctx, "current", "", cx))
+              .on_click((_e, cx) => this.selectRepoScope(ctx, "current", "", cx, { explicit: true }))
               .child(div().flex_none().text_size(10.5).text_color(t.accent).child("★"))
-              .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(`当前仓库 · ${shortRepoName(rem.spec)}`))))
+              .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(
+                (rem?.spec || this.cfg?.repo)
+                  ? `当前仓库 · ${shortRepoName(rem?.spec || this.cfg?.repo)}`
+                  : `当前仓库 · 未检测到 ${isGl ? "GitLab" : "GitHub"} remote`
+              )))
             .child(h_flex().id(`fg-${this.provider}-rp-pin-all`).flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border).cursor_pointer()
               .when(target.mode === "all", (s) => s.bg(t.selected)).hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => this.selectRepoScope(ctx, "all", "", cx))
@@ -665,6 +700,14 @@ export class ForgeController {
                 if (val) this.selectRepoScope(ctx, "repo", val, cx);
               })));
         })()
+        : target.missingCurrent
+        ? v_flex().flex_1().p(14).gap(8)
+          .child(div().text_size(12).font_semibold().text_color(t.foreground).child(`当前仓库未关联 ${isGl ? "GitLab" : "GitHub"}`))
+          .child(div().text_size(11.5).text_color(t.muted).child(`当前目录 (${String(ctx?.root ?? "").split("/").filter(Boolean).pop() || "workspace"}) 未检测到 ${isGl ? "GitLab" : "GitHub"} remote，可直接选择仓库、绑定默认仓库，或切回全部仓库。`))
+          .child(h_flex().gap(6).flex_wrap()
+            .child(actBtn(`fg-${this.provider}-miss-pick`, "选择仓库…", (cx) => { this.pickingRepo = true; this.loadRepos(ctx, cx, { force: false }); cx.notify(); }, { accent: true }))
+            .child(actBtn(`fg-${this.provider}-miss-all`, "查看全部仓库", (cx) => this.selectRepoScope(ctx, "all", "", cx)))
+            .child(actBtn(`fg-${this.provider}-miss-cfg`, "⚙ 绑定默认仓库", (cx) => this.openConfig(ctx, cx))))
         : this.error
         ? v_flex().flex_1().p(12).gap(8)
           .child(div().text_size(12).font_semibold().text_color(t.ansi1).child(`${isGl ? "GitLab" : "GitHub"} 连接/读取异常`))

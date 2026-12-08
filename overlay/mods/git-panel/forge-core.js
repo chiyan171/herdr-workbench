@@ -3,7 +3,9 @@
 // - Normalizes gh & glab JSON payloads into a single unified model
 // - O(N) role/state/search filtering & structured Agent prompt builder
 
-export function parseRemoteUrl(rawUrl) {
+const normHost = (h) => String(h ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").replace(/:\d+$/, "").toLowerCase();
+
+export function parseRemoteUrl(rawUrl, configuredHosts = {}) {
   const s = String(rawUrl ?? "").trim().replace(/\.git\/?$/i, "").replace(/\/+$/, "");
   if (!s) return null;
 
@@ -22,9 +24,15 @@ export function parseRemoteUrl(rawUrl) {
   }
 
   if (!host || !repoPath || !repoPath.includes("/")) return null;
+  const ghHost = normHost(configuredHosts?.github);
+  const glHost = normHost(configuredHosts?.gitlab);
   let provider = null;
-  if (host === "github.com" || host.includes("github")) provider = "github";
-  else if (host === "gitlab.com" || host.includes("gitlab")) provider = "gitlab";
+  if (host === "github.com" || host.includes("github") || (ghHost && host === ghHost)) provider = "github";
+  else if (
+    host === "gitlab.com"
+    || host.includes("gitlab")
+    || (glHost && (host === glHost || host === `gitlab-shell.${glHost.replace(/^gitlab\./, "")}`))
+  ) provider = "gitlab";
   else return null;
 
   // GitLab SSH hosts sometimes use gitlab-shell.<domain> while API/web is gitlab.<domain>
@@ -38,14 +46,14 @@ export function parseRemoteUrl(rawUrl) {
   };
 }
 
-export function detectRemotes(remoteVerboseText) {
+export function detectRemotes(remoteVerboseText, configuredHosts = {}) {
   const seen = new Set();
   const list = [];
   for (const line of String(remoteVerboseText ?? "").split(/\r?\n/)) {
     const m = /^(\S+)\s+(\S+)\s+\((fetch|push)\)$/.exec(line.trim());
     if (!m) continue;
     const [, name, url] = m;
-    const parsed = parseRemoteUrl(url);
+    const parsed = parseRemoteUrl(url, configuredHosts);
     if (!parsed) continue;
     const key = `${name}\0${parsed.provider}\0${parsed.host}\0${parsed.repoPath}`;
     if (seen.has(key)) continue;
@@ -495,23 +503,27 @@ export function normalizeGitlabRepo(raw, host = "") {
   };
 }
 
-export function resolveForgeRepoTarget({ repoMode = "current", selectedRepo = "", currentRemoteSpec = "", cfgRepo = "" } = {}) {
+export function resolveForgeRepoTarget({ repoMode = "current", selectedRepo = "", currentRemoteSpec = "", cfgRepo = "", explicitCurrent = false } = {}) {
   const cur = String(currentRemoteSpec ?? "").trim();
   const sel = String(selectedRepo ?? "").trim();
   const cfg = String(cfgRepo ?? "").trim();
+  const hasCur = Boolean(cur || cfg);
   if (repoMode === "repo" && sel) {
-    return { mode: "repo", repo: sel, label: shortRepoName(sel), hasCurrentRemote: Boolean(cur), isCrossRepo: false };
+    return { mode: "repo", repo: sel, label: shortRepoName(sel), hasCurrentRemote: hasCur, isCrossRepo: false, missingCurrent: false };
   }
   if (repoMode === "all") {
-    return { mode: "all", repo: "", label: "全部仓库", hasCurrentRemote: Boolean(cur), isCrossRepo: true };
+    return { mode: "all", repo: "", label: "全部仓库", hasCurrentRemote: hasCur, isCrossRepo: true, missingCurrent: false };
   }
   if (cur) {
-    return { mode: "current", repo: cur, label: shortRepoName(cur), hasCurrentRemote: true, isCrossRepo: false };
+    return { mode: "current", repo: cur, label: shortRepoName(cur), hasCurrentRemote: true, isCrossRepo: false, missingCurrent: false };
   }
   if (cfg) {
-    return { mode: "repo", repo: cfg, label: shortRepoName(cfg), hasCurrentRemote: false, isCrossRepo: false };
+    return { mode: "current", repo: cfg, label: shortRepoName(cfg), hasCurrentRemote: true, isCrossRepo: false, missingCurrent: false };
   }
-  return { mode: "all", repo: "", label: "全部仓库", hasCurrentRemote: false, isCrossRepo: true };
+  if (explicitCurrent) {
+    return { mode: "current", repo: "", label: "未检测到当前仓库", hasCurrentRemote: false, isCrossRepo: false, missingCurrent: true };
+  }
+  return { mode: "all", repo: "", label: "全部仓库", hasCurrentRemote: false, isCrossRepo: true, missingCurrent: false };
 }
 
 export function filterForgeRepos(repos, query = "") {
