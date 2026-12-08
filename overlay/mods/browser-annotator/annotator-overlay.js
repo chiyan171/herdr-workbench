@@ -10,10 +10,13 @@ export const OVERLAY_SCRIPT = `(() => {
 
   const state = {
     open: false, // Starts collapsed as a clean corner pill inside every opened HTML/web page!
+    hidden: false, // When true, hides corner pill & overlay completely (restore via Alt+A or top toolbar)
+    view: "annotate", // "annotate" | "history"
     mode: "inspect", // "inspect" | "draw" | "idle"
     tool: "rect", // "rect" | "arrow" | "pen" | "text"
     color: "#ef4444",
     annotations: [],
+    history: [],
     agents: [],
     selectedAgent: "",
     screenshotDataUrl: "",
@@ -113,16 +116,35 @@ export const OVERLAY_SCRIPT = `(() => {
       .canvas-wrap.show { display:flex; }
       canvas { max-width:92vw; max-height:80vh; border:2px solid #fff; border-radius:8px; background:#fff; cursor:crosshair; }
       .status { font-size:11px; color:#2563eb; padding:0 6px; }
-      .fab { position:fixed; bottom:16px; right:16px; pointer-events:auto; display:flex; align-items:center; gap:5px; padding:7px 12px; border-radius:999px; background:#0f172a; color:#fff; border:1px solid #334155; box-shadow:0 6px 20px rgba(15,23,42,0.28); cursor:pointer; font-size:12px; font-weight:600; opacity:0.88; transition:opacity 120ms; }
-      .fab:hover { opacity:1; }
+      .fab-wrap { position:fixed; bottom:16px; right:16px; pointer-events:auto; display:inline-flex; align-items:center; border-radius:999px; background:#0f172a; color:#fff; border:1px solid #334155; box-shadow:0 6px 20px rgba(15,23,42,0.28); opacity:0.88; transition:opacity 120ms; overflow:hidden; }
+      .fab-wrap:hover { opacity:1; }
+      .fab-main { border:none; background:transparent; color:#fff; padding:7px 10px 7px 12px; cursor:pointer; font-size:12px; font-weight:600; display:inline-flex; align-items:center; gap:5px; }
+      .fab-close { border:none; border-left:1px solid #334155; background:transparent; color:#94a3b8; padding:7px 10px 7px 8px; cursor:pointer; font-size:13px; line-height:1; }
+      .fab-close:hover { color:#fff; background:rgba(255,255,255,0.08); }
+      .hlist { overflow:auto; padding:8px; display:flex; flex-direction:column; gap:8px; max-height:420px; }
+      .vtab { border:none; background:transparent; color:#64748b; padding:3px 7px; border-radius:6px; cursor:pointer; font-size:12px; font-weight:600; }
+      .vtab.on { background:#e2e8f0; color:#0f172a; }
       .hidden { display:none !important; }
     </style>
     <div class="hover-box"><div class="hover-tag"></div></div>
     <div class="pins"></div>
-    <button class="fab" data-act="expand">🎯 标注</button>
+    <div class="fab-wrap">
+      <button class="fab-main" data-act="expand" title="展开元素与截图标注 (⌥A / Alt+A)">🎯 标注</button>
+      <button class="fab-close" data-act="hide" title="关闭标注浮层 (按 ⌥A / Alt+A 重新打开)">×</button>
+    </div>
     <div class="panel hidden">
-      <div class="phead"><span>Herdr 标注与修复 (<span class="cnt">0</span>)</span><button class="btn" data-act="close">收起</button></div>
+      <div class="phead">
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button class="vtab on" data-view="annotate">标注 (<span class="cnt">0</span>)</button>
+          <button class="vtab" data-view="history">历史</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button class="btn" data-act="close" style="padding:3px 7px;font-size:11px;">收起</button>
+          <button class="btn danger" data-act="hide" style="padding:3px 7px;font-size:11px;" title="彻底隐藏胶囊，按 ⌥A / Alt+A 恢复">关闭</button>
+        </div>
+      </div>
       <div class="plist"></div>
+      <div class="hlist hidden"></div>
       <div class="pfoot">
         <select class="agent-sel"><option value="">正在加载 Herdr Agent…</option></select>
         <textarea class="global-note" rows="2" placeholder="可选：补充整体修复要求…"></textarea>
@@ -157,10 +179,12 @@ export const OVERLAY_SCRIPT = `(() => {
   const hoverBox = root.querySelector(".hover-box");
   const hoverTag = root.querySelector(".hover-tag");
   const pinsEl = root.querySelector(".pins");
-  const fabEl = root.querySelector(".fab");
+  const fabWrap = root.querySelector(".fab-wrap");
   const panelEl = root.querySelector(".panel");
   const barEl = root.querySelector(".bar");
   const listEl = root.querySelector(".plist");
+  const histEl = root.querySelector(".hlist");
+  const footEl = root.querySelector(".pfoot");
   const cntEl = root.querySelector(".cnt");
   const agentSel = root.querySelector(".agent-sel");
   const globalNote = root.querySelector(".global-note");
@@ -181,6 +205,37 @@ export const OVERLAY_SCRIPT = `(() => {
         : '<option value="">未找到活跃 Agent 终端</option>';
       if (state.agents[0]) state.selectedAgent = state.agents[0].terminal;
     } catch (e) { setStatus("读取 Agent 列表失败: " + e.message); }
+  }
+
+  async function refreshHistory() {
+    try {
+      const items = await callHost("list_history", { limit: 15 });
+      state.history = Array.isArray(items) ? items : [];
+      histEl.innerHTML = "";
+      if (!state.history.length) {
+        histEl.innerHTML = '<div style="font-size:12px;color:#64748b;padding:12px 4px;">暂无历史标注提交记录</div>';
+        return;
+      }
+      state.history.forEach((h) => {
+        const card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = \`
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">\${(h.title || h.url || "标注记录").replace(/</g, "&lt;")}</strong>
+            <button class="btn primary" style="padding:2px 8px;font-size:11px;flex:none;">重发</button>
+          </div>
+          <div style="font-size:11px;color:#475569;word-break:break-all;">\${String(h.globalNote || h.url || "").slice(0, 120).replace(/</g, "&lt;")}</div>
+        \`;
+        card.querySelector("button").addEventListener("click", async () => {
+          setStatus("正在重发给 Agent…");
+          try {
+            const res = await callHost("resend_history", { id: h.id, terminal: state.selectedAgent || agentSel.value });
+            setStatus("✓ 已重发给 Agent (" + (res?.terminal || "ok") + ")");
+          } catch (e) { setStatus("重发失败: " + e.message); }
+        });
+        histEl.appendChild(card);
+      });
+    } catch (e) { setStatus("读取历史失败: " + e.message); }
   }
   agentSel.addEventListener("change", () => { state.selectedAgent = agentSel.value; });
 
@@ -347,9 +402,20 @@ export const OVERLAY_SCRIPT = `(() => {
       root.querySelectorAll("[data-tool]").forEach((b) => b.classList.toggle("on", b.getAttribute("data-tool") === tool));
       return;
     }
+    const view = btn.getAttribute("data-view");
+    if (view) {
+      state.view = view;
+      root.querySelectorAll("[data-view]").forEach((b) => b.classList.toggle("on", b.getAttribute("data-view") === view));
+      listEl.classList.toggle("hidden", view !== "annotate");
+      footEl.classList.toggle("hidden", view !== "annotate");
+      histEl.classList.toggle("hidden", view !== "history");
+      if (view === "history") refreshHistory();
+      return;
+    }
     const act = btn.getAttribute("data-act");
-    if (act === "expand") { window.__herdrAnnotatorToggle(true); }
-    else if (act === "close") { window.__herdrAnnotatorToggle(false); }
+    if (act === "expand") { window.__herdrAnnotatorSetVisibility("expand"); }
+    else if (act === "close") { window.__herdrAnnotatorSetVisibility("collapse"); }
+    else if (act === "hide") { window.__herdrAnnotatorSetVisibility("hide"); }
     else if (act === "clear") { state.annotations = []; state.screenshotDataUrl = ""; renderPinsAndList(); }
     else if (act === "capture") { openCaptureCanvas(); }
     else if (act === "undo-draw") { state.drawings.pop(); redrawCanvas(); }
@@ -390,13 +456,41 @@ export const OVERLAY_SCRIPT = `(() => {
   });
   root.querySelector(".color-pick").addEventListener("input", (ev) => { state.color = ev.target.value; });
 
-  window.__herdrAnnotatorToggle = (show) => {
-    state.open = typeof show === "boolean" ? show : !state.open;
-    panelEl.classList.toggle("hidden", !state.open);
-    barEl.classList.toggle("hidden", !state.open);
-    fabEl.classList.toggle("hidden", state.open);
-    if (!state.open) hoverBox.style.display = "none";
-    else refreshAgents();
+  document.addEventListener("keydown", (ev) => {
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.code === "KeyA") {
+      ev.preventDefault();
+      window.__herdrAnnotatorSetVisibility(state.hidden || !state.open ? "expand" : "collapse");
+    }
+  }, true);
+
+  window.__herdrAnnotatorSetVisibility = (mode) => {
+    if (mode === "hide") {
+      state.hidden = true;
+      state.open = false;
+    } else if (mode === "expand") {
+      state.hidden = false;
+      state.open = true;
+    } else if (mode === "collapse") {
+      state.hidden = false;
+      state.open = false;
+    } else {
+      if (state.hidden) { state.hidden = false; state.open = true; }
+      else { state.open = !state.open; }
+    }
+    panelEl.classList.toggle("hidden", state.hidden || !state.open);
+    barEl.classList.toggle("hidden", state.hidden || !state.open);
+    pinsEl.classList.toggle("hidden", state.hidden);
+    fabWrap.classList.toggle("hidden", state.hidden || state.open);
+    if (state.hidden || !state.open) hoverBox.style.display = "none";
+    else {
+      refreshAgents();
+      if (state.view === "history") refreshHistory();
+    }
+    return { open: state.open, hidden: state.hidden };
   };
+
+  window.__herdrAnnotatorToggle = (show) => window.__herdrAnnotatorSetVisibility(
+    typeof show === "boolean" ? (show ? "expand" : "collapse") : "toggle"
+  );
   return "injected";
 })();`;

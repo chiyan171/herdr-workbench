@@ -26,6 +26,24 @@ export function activeHtmlForTab(fileTabs, tabId) {
   return null;
 }
 
+export function isWebTab(selectedTabId, selectedPanes, fileTabs) {
+  if (!selectedTabId) return false;
+  if (activeHtmlForTab(fileTabs, selectedTabId)) return true;
+  if (!Array.isArray(selectedPanes)) return false;
+  for (let i = 0; i < selectedPanes.length; i++) {
+    const p = selectedPanes[i];
+    if (!p) continue;
+    const key = String(p.program?.key ?? "").toLowerCase();
+    const name = String(p.program?.name ?? "").toLowerCase();
+    if (key.includes("terminal-browser") || name.includes("terminal-browser")) return true;
+    const argv = Array.isArray(p.argv) ? p.argv.join(" ") : "";
+    const fgArgv = Array.isArray(p.foreground?.argv) ? p.foreground.argv.join(" ") : "";
+    if (argv.includes("terminal-browser") || fgArgv.includes("terminal-browser")) return true;
+    if (typeof p.title === "string" && p.title.startsWith("🌐 ")) return true;
+  }
+  return false;
+}
+
 export function indexPanesByTab(allPanes) {
   const map = new Map();
   if (!Array.isArray(allPanes)) return map;

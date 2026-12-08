@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   PENDING_CREATE_MS,
   PENDING_CLAIM_MS,
   activeHtmlForTab,
+  isWebTab,
   indexPanesByTab,
   resolveSpaceFolder,
   findToolTab,
@@ -210,4 +214,22 @@ test("TT8 [T8]: findToolTab deduplicates inactive tool tabs by name and enforces
   assert.equal(findToolTab("scheduler", space, emptyPanes, {}, {}), "t-sched");
   assert.equal(findToolTab("browser", space, emptyPanes, {}, {}), "t-br");
   assert.equal(findToolTab("git", space, emptyPanes, {}, {}), "t-git");
+});
+
+// T9: isWebTab detects local HTML & terminal-browser web tabs, and permanent Web toolbar button is removed
+test("TT9 [T9]: isWebTab matches only HTML/web tabs and tabs-names removes permanent Web toolbar button", () => {
+  const fileTabs = { "s1\nhtml-browser\n/proj/index.html": "t-html" };
+  assert.equal(isWebTab("t-html", [], fileTabs), true);
+  assert.equal(isWebTab("t-tb", [{ pane: "p1", argv: ["/usr/bin/env", "/opt/homebrew/bin/terminal-browser", "open", "http://localhost:3000"] }], {}), true);
+  assert.equal(isWebTab("t-fg", [{ pane: "p2", foreground: { argv: ["terminal-browser", "open", "a.html"] } }], {}), true);
+  assert.equal(isWebTab("t-prog", [{ pane: "p3", program: { key: "terminal-browser", name: "terminal-browser" } }], {}), true);
+  assert.equal(isWebTab("t-zsh", [{ pane: "p4", program: { key: "zsh", name: "zsh" }, argv: ["/bin/zsh"] }], fileTabs), false);
+  assert.equal(isWebTab("t-git", [{ pane: "p5", mod: "git-panel" }], fileTabs), false);
+
+  const mainSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/tabs-names/main.js"),
+    "utf8",
+  );
+  assert.ok(!mainSrc.includes('panelButton("browser", "网页"'), "permanent 网页 toolbar button must be removed");
+  assert.ok(mainSrc.includes("toggle-web-annotator"), "contextual toggle-web-annotator button must exist");
 });

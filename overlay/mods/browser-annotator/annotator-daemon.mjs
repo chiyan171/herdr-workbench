@@ -195,6 +195,7 @@ export async function createAnnotatorDaemon({
 
   const token = crypto.randomBytes(24).toString("hex");
   const attached = new Map(); // targetId -> { ws, send, close }
+  const hiddenTargets = new Set();
   let scanning = false;
 
   function appendHistory(rec) {
@@ -289,6 +290,23 @@ export async function createAnnotatorDaemon({
           } else if (req.action === "submit_to_agent") {
             const rec = handleSubmit(req.payload || {});
             await reply(rec);
+          } else if (req.action === "list_history") {
+            await reply(readHistory(Number(req.payload?.limit) || 15));
+          } else if (req.action === "resend_history") {
+            const items = readHistory(100);
+            const found = items.find((x) => x.id === req.payload?.id);
+            if (!found) await reply(null, "未找到该历史标注记录");
+            else {
+              const rec = handleSubmit({
+                terminal: req.payload?.terminal || found.terminal,
+                url: found.url,
+                title: found.title,
+                screenshotPath: found.screenshotPath,
+                globalNote: found.globalNote || found.prompt,
+                annotations: [],
+              });
+              await reply(rec);
+            }
           } else {
             await reply(null, `Unknown action: ${req.action}`);
           }
@@ -297,7 +315,7 @@ export async function createAnnotatorDaemon({
         }
       }
     });
-    ws.addEventListener("close", () => attached.delete(target.id));
+    ws.addEventListener("close", () => { attached.delete(target.id); hiddenTargets.delete(target.id); });
 
     await send("Runtime.enable");
     await send("Page.enable");
@@ -316,7 +334,7 @@ export async function createAnnotatorDaemon({
     try {
       const tabs = await listCdpTargets(homeDir);
       for (const t of tabs) {
-        if (attached.has(t.id)) continue;
+        if (hiddenTargets.has(t.id) || attached.has(t.id)) continue;
         await attachTarget(t, { expand: false }).catch(() => {});
       }
     } catch {} finally { scanning = false; }
@@ -356,8 +374,41 @@ export async function createAnnotatorDaemon({
           ?? (body.urlMatch ? tabs.find((t) => t.url.includes(body.urlMatch)) : null)
           ?? tabs[0];
         if (!target) return sendJson(404, { error: "未找到运行中的浏览器标签页，请先打开网页或 HTML" });
+        hiddenTargets.delete(target.id);
         const out = await attachTarget(target, { expand: body.expand !== false });
         return sendJson(200, { ok: true, ...out, url: target.url, title: target.title });
+      }
+      if (req.method === "POST" && u.pathname === "/visibility") {
+        const mode = String(body.mode || "toggle");
+        if (!["expand", "collapse", "hide", "toggle"].includes(mode)) {
+          return sendJson(400, { error: `Invalid visibility mode: ${mode}` });
+        }
+        const tabs = await listCdpTargets(homeDir);
+        const matchText = String(body.urlMatch || "");
+        const decodedMatch = (() => { try { return decodeURIComponent(matchText); } catch { return matchText; } })();
+        const target = tabs.find((t) => t.id === body.targetId)
+          ?? (matchText ? tabs.find((t) => {
+            const uStr = String(t.url || "");
+            const dUrl = (() => { try { return decodeURIComponent(uStr); } catch { return uStr; } })();
+            return uStr.includes(matchText) || dUrl.includes(decodedMatch) || String(t.title || "").includes(decodedMatch);
+          }) : null)
+          ?? tabs[0];
+        if (!target) return sendJson(404, { error: "未找到运行中的浏览器标签页，请先打开网页或 HTML" });
+        if (mode === "hide") {
+          hiddenTargets.add(target.id);
+          const sess = attached.get(target.id);
+          if (sess && sess.ws.readyState === 1) {
+            await sess.send("Runtime.evaluate", { expression: 'window.__herdrAnnotatorSetVisibility?.("hide")' }).catch(() => {});
+          }
+          return sendJson(200, { ok: true, mode, targetId: target.id, hidden: true, url: target.url, title: target.title });
+        }
+        hiddenTargets.delete(target.id);
+        await attachTarget(target, { expand: mode === "expand" });
+        const sess = attached.get(target.id);
+        if (sess && sess.ws.readyState === 1) {
+          await sess.send("Runtime.evaluate", { expression: `window.__herdrAnnotatorSetVisibility?.(${JSON.stringify(mode)})` }).catch(() => {});
+        }
+        return sendJson(200, { ok: true, mode, targetId: target.id, hidden: false, url: target.url, title: target.title });
       }
       if (req.method === "POST" && u.pathname === "/capture") {
         const tabs = await listCdpTargets(homeDir);

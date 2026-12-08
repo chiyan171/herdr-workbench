@@ -58,7 +58,7 @@ function savedPanels() {
 
 // names: each toolbar button's width with its label (its padding, icon, gap and text at 12.5 px),
 // and with only its icon, so the squeeze makes room for Power Tools' extra buttons.
-const TOOL_WIDTH = { browser: 122, web: 68, editor: 71, files: 64, search: 78, sessions: 68, scheduler: 68, git: 54, changes: 86 };
+const TOOL_WIDTH = { browser: 122, annotate: 82, editor: 71, files: 64, search: 78, sessions: 68, scheduler: 68, git: 54, changes: 86 };
 const TOOL_ICON_WIDTH = 32;
 const EDITOR_GAP = 4;
 // names: how far (px at zoom 1) the pointer moves with a tab held before it is a drag, so a plain
@@ -81,6 +81,7 @@ export default class Tabs extends View {
     this.panelsCache = savedPanels();
     this.lastReturnTab = new Map();
     this.pendingTools = new Map();
+    this.annotatorHiddenTabs = new Set();
     // names: Hide Names can also be installed without File Editor.
     if (!checking()) cx.spawn(async cx => {
       this.hasEditor = await readTextFile(`${appHome()}/mods/file-editor/mod.json`).then(text => text != null, () => false);
@@ -166,6 +167,37 @@ export default class Tabs extends View {
         cx.open_url(d.url);
       } catch (e) {
         notify({ title: "Couldn't open remote HTML in browser", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  toggleWebAnnotator(tabId, activeHtml, cx) {
+    if (!tabId) return;
+    const nextOn = this.annotatorHiddenTabs.has(tabId);
+    if (nextOn) this.annotatorHiddenTabs.delete(tabId);
+    else this.annotatorHiddenTabs.add(tabId);
+    cx.notify();
+    const urlMatch = activeHtml?.path ? activeHtml.path.split("/").pop() : "";
+    cx.spawn(async () => {
+      try {
+        const raw = await readTextFile(`${appHome()}/data/browser-annotator/daemon.json`);
+        if (!raw) throw new Error("annotator-daemon 未运行");
+        const st = JSON.parse(raw);
+        const r = await fetch(`http://127.0.0.1:${st.port}/visibility`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-annotator-token": st.token },
+          body: JSON.stringify({ urlMatch, mode: nextOn ? "expand" : "hide" }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d?.error || `HTTP ${r.status}`);
+        notify({
+          title: nextOn ? "已开启网页标注" : "已关闭本页标注",
+          body: nextOn ? "可在页面内点选元素或截图涂鸦并提交给 Agent" : "按 ⌥A / Alt+A 或再次点击顶栏按钮可随时恢复",
+          level: "info",
+          timeout: 2200,
+        });
+      } catch (e) {
+        notify({ title: "切换网页标注失败", body: String(e?.message ?? e), level: "error" });
       }
     });
   }
@@ -414,13 +446,14 @@ export default class Tabs extends View {
     const git = findNode(body, "changes")?.content?.mod === "git-panel";
     const gitOpen = Boolean(git && selected && selectedPanes.some(p => p.mod === "git-panel"));
     const activeHtml = selected ? tabTools.activeHtmlForTab(fileTabs, selected) : null;
+    const isWeb = selected ? tabTools.isWebTab(selected, selectedPanes, fileTabs) : false;
     const tools = [
       activeHtml && "browser",
+      isWeb && "annotate",
       enabled.includes("files") && "files",
       search && "search",
       hasSessions && "sessions",
       hasScheduler && "scheduler",
-      hasBrowser && "web",
       enabled.includes("changes") && (git ? "git" : "changes"),
     ].filter(Boolean);
     const windows = w?.platform === "windows";
@@ -434,7 +467,7 @@ export default class Tabs extends View {
     const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
     // Keep room for the active tab before giving any of it to the panels.
     // names: the widths are Power Tools' buttons (see TOOL_WIDTH), not only Files and Changes.
-    const gap = activeHtml ? EDITOR_GAP : 0;
+    const gap = (activeHtml || isWeb) ? EDITOR_GAP : 0;
     const panelWidths = tools.reduce((sum, tool) => sum + TOOL_WIDTH[tool], gap);
     const iconWidths = tools.length * TOOL_ICON_WIDTH + gap;
     const panelLabels = tabRoom >= 110 + panelWidths;
@@ -568,12 +601,17 @@ export default class Tabs extends View {
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         .when(panelIcons && Boolean(activeHtml), el => el.child(toolButton("open-external-browser", "Open in Browser", "mods/file-explorer/open.svg", false,
           (_e, cx) => this.openInBrowser(activeHtml, cx), `Open ${activeHtml.path.split("/").pop()} in external browser`).mr(EDITOR_GAP)))
+        .when(panelIcons && isWeb, el => {
+          const annOn = !this.annotatorHiddenTabs.has(selected);
+          return el.child(toolButton("toggle-web-annotator", annOn ? "标注: 开" : "标注: 关", "mods/browser-annotator/browser.svg", annOn,
+            (_e, cx) => this.toggleWebAnnotator(selected, activeHtml, cx),
+            annOn ? "关闭当前页标注浮层" : "打开当前页元素与截图标注").mr(EDITOR_GAP));
+        })
         // names: Git opens as a standalone tab; Files and Search toggle the side panel.
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && search, el => el.child(panelButton("search", "Search", "mods/workspace-chrome/search.svg")))
         .when(panelIcons && hasSessions, el => el.child(panelButton("sessions", "会话", "mods/session-manager/sessions.svg")))
         .when(panelIcons && hasScheduler, el => el.child(panelButton("scheduler", "定时", "mods/scheduler/scheduler.svg")))
-        .when(panelIcons && hasBrowser, el => el.child(panelButton("browser", "网页", "mods/browser-annotator/browser.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(git
           ? toolButton("panel-changes", "Git", "mods/changes/changes.svg", gitOpen,
             (_e, cx) => this.openToolTab("git", "toggle", cx), gitOpen ? "Return from Git tab" : "Open Git in tab")

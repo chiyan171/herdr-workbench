@@ -9,7 +9,7 @@ import {
   v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, nextCommand, notify, props, run, settings, spaces, theme,
+  appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify, openOverlay, props, run, settings, spaces, theme,
 } from "herdr";
 import { mkdir, readFile, unlink } from "fs/promises";
 import { normalizeTargetUrl } from "./annotator-core.js";
@@ -92,6 +92,7 @@ export default class BrowserAnnotator extends View {
   init(_props, cx) {
     const p = props() ?? {};
     this.standalone = Boolean(p.standalone);
+    this.dialogMode = Boolean(p.openUrlDialog);
     this.handle = cx.focus_handle();
     this.tabsScroll = VirtualListScrollHandle.new();
     this.histScroll = VirtualListScrollHandle.new();
@@ -103,9 +104,16 @@ export default class BrowserAnnotator extends View {
     this.loading = false;
     this.error = null;
     this.urlInput = InputState.new({ placeholder: "输入网址 (http://localhost:3000) 或本地 HTML 路径，回车打开并标注…" });
-    this.urlInput.on("submit", (_e, cx) => this.launchAndAnnotate(cx));
+    this.urlInput.on("submit", (_e, cx) => {
+      this.launchAndAnnotate(cx);
+      if (this.dialogMode && props()?.overlay) closeOverlay(props().overlay);
+    });
 
     if (checking()) return;
+    if (this.dialogMode) {
+      this.urlInput.focus?.();
+      return;
+    }
     this.refresh(cx);
     cx.timer.every(6000, (cx) => this.refresh(cx, { silent: true }));
     cx.spawn(async (cx) => {
@@ -113,6 +121,10 @@ export default class BrowserAnnotator extends View {
         const cmd = await nextCommand();
         if (cmd === "refresh") this.refresh(cx);
         else if (cmd === "attach-active") this.attachTab(null, cx);
+        else if (cmd === "open-url") {
+          const sp = (spaces() ?? []).find((s) => s.active);
+          openOverlay({ mod: "browser-annotator", kind: "dialog", width: 460, height: 148, props: { openUrlDialog: true, space: sp?.id } });
+        }
       }
     });
   }
@@ -233,6 +245,26 @@ export default class BrowserAnnotator extends View {
       .when(!accent, (e) => e.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => fn(cx))
       .child(label);
+
+    if (this.dialogMode) {
+      return v_flex().id("browser-open-url-dialog").size_full().p(14).gap(10).bg(t.popover).text_color(t.foreground).text_size(12.5)
+        .track_focus(this.handle)
+        .on_key_down((e) => {
+          if (e.key === "escape" && props()?.overlay) closeOverlay(props().overlay);
+        })
+        .child(h_flex().items_center().gap(6)
+          .child(svg("mods/browser-annotator/browser.svg").size(15).flex_none().text_color(t.accent))
+          .child(div().font_semibold().text_size(13.5).child("打开网页 / 本地 HTML")))
+        .child(div().text_size(11).text_color(t.dim).child("在 Herdr 标签页中打开网址或 HTML 文件，打开后自动内嵌「🎯 标注」能力。"))
+        .child(h_flex().w_full().h(30).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+          .child(Input.new(this.urlInput).flex_1().min_w(0).text_size(12.5).text_color(t.foreground)))
+        .child(h_flex().justify_end().gap(8)
+          .child(btn("ba-dlg-cancel", "取消", () => { if (props()?.overlay) closeOverlay(props().overlay); }))
+          .child(btn("ba-dlg-go", "打开并标注", (cx) => {
+            this.launchAndAnnotate(cx);
+            if (props()?.overlay) closeOverlay(props().overlay);
+          }, { accent: true })));
+    }
 
     const header = h_flex().flex_none().h(36).px(10).gap(6).items_center().border_b(1).border_color(t.border)
       .child(svg("mods/browser-annotator/browser.svg").size(14).flex_none().text_color(t.accent))

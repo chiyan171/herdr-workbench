@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   buildFixPrompt,
@@ -115,6 +116,21 @@ test("BA3: real annotator-daemon enforces 401 auth, 400 malformed JSON, PNG save
     assert.equal(wb.status, 200);
     assert.ok(wb.data.raw.includes("Herdr 独立网页标注工作台"));
     assert.ok(!wb.data.raw.includes("https://cdn"), "workbench must have zero external CDN");
+
+    // 6. POST /visibility validates mode and handles missing browser target cleanly
+    assert.equal((await req("POST", "/visibility", { mode: "bogus" })).status, 400);
+    const vis = await req("POST", "/visibility", { mode: "hide", urlMatch: "nonexistent-page.html" });
+    assert.equal(vis.status, 404);
+
+    // 7. Embedded overlay exposes close pill, Alt+A shortcut, visibility API, and history bridge
+    const overlaySrc = fs.readFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/browser-annotator/annotator-overlay.js"),
+      "utf8",
+    );
+    assert.ok(overlaySrc.includes("fab-close"), "embedded pill must include close (×) button");
+    assert.ok(overlaySrc.includes('ev.code === "KeyA"'), "embedded overlay must support Alt+A shortcut");
+    assert.ok(overlaySrc.includes("__herdrAnnotatorSetVisibility"), "embedded overlay must expose visibility API");
+    assert.ok(overlaySrc.includes("list_history") && overlaySrc.includes("resend_history"), "embedded overlay must support history tab & resend");
   } finally {
     daemon.close(false);
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -4,6 +4,12 @@
   "focusable": true,
   "palette": [
     {
+      "title": "Browser: Open URL in Herdr…",
+      "command": "browser-annotator.open-url",
+      "group": "Browser",
+      "words": "open url web browser localhost html"
+    },
+    {
       "title": "Browser: Open Annotator Panel",
       "command": "tabs-names.toggle-browser",
       "group": "Browser",

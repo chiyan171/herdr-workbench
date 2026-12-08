@@ -1,7 +1,7 @@
 # Herdr Workbench (`herdr-workbench`)
 
 > **All-in-One Herdr Desktop Extension Suite & One-Command Installer**
-> 一套开箱即用、面向高频多项目与 AI Agent 协作的 **[Herdr Desktop](https://herdr.dev)** 全栈增强扩展包：涵盖 **26 个扩展/自研 Mod**、精简布局、全格式文档直出预览、异步文档索引、独立顶层文件/Git/会话/定时/网页标注标签页、Orca 风格统一会话管理、Claude 风格单一持久会话定时任务、JetBrains + GitHub PR + GitLab MR 三合一 Git 工作台、网页/HTML 元素与截图标注修复、Session Park 优雅退出恢复以及 **17 套自动化性质与契约测试**。
+> 一套开箱即用、面向高频多项目与 AI Agent 协作的 **[Herdr Desktop](https://herdr.dev)** 全栈增强扩展包：涵盖 **27 个扩展/自研 Mod**、精简布局、全格式文档直出预览、异步文档索引、独立顶层文件/Git/会话/定时/网页标注标签页、Orca 风格统一会话管理、Claude 风格单一持久会话定时任务、JetBrains + GitHub PR + GitLab MR 三合一 Git 工作台、网页/HTML 元素与截图标注修复、Session Park 优雅退出恢复以及 **17 套自动化性质与契约测试**。
 >
 > 任何新 Mac 装完原生 Herdr 后，**一行命令即可 100% 恢复到位**。
 
@@ -13,7 +13,7 @@
 # 1. 新电脑推荐（自动通过 Homebrew 安装 node / ripgrep / poppler / imagemagick / libreoffice / hopback）
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash -s -- --install-deps
 
-# 2. 依赖已装齐时，仅安装/恢复全部 26 个 Mod + 布局 + 快捷键 + 设置
+# 2. 依赖已装齐时，仅安装/恢复全部 27 个 Mod + 布局 + 快捷键 + 设置
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash
 
 # 3. 预演检查（仅校验环境与清单，不修改任何文件）
