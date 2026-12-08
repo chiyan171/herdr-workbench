@@ -15,7 +15,7 @@
 import { createHash } from "crypto";
 import { readFile } from "fs/promises";
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle, InputState, Input, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
 import { appHome, spaces, panes, focused, exec, watchFolder, pickFiles, theme, settings, window, props, layout, openOverlay, notify, nextCommand, keys, checking, run, shared, setShared } from "herdr";
 import Menu, { any } from "./menu.js";
 import Naming from "./naming.js";
@@ -268,9 +268,10 @@ export default class Files extends View {
       return;
     }
     this.handle = cx.focus_handle();
-    this.scroll = ScrollHandle.new();
     this.treeScroll = VirtualListScrollHandle.new();
     this.treePlanCache = null;
+    this.pendingReveal = null;
+    this.revealing = false;
     const savedMode = (() => { try { return localStorage.getItem(DOC_KEYS.mode); } catch { return null; } })();
     const savedSort = readStore(DOC_KEYS.sort, null);
     this.doc = {
@@ -337,7 +338,7 @@ export default class Files extends View {
     if (this.other) return;
     this.doc.input?.release?.();
     this.doc.scroll?.release?.();
-    this.scroll?.release?.();
+    this.treeScroll?.release?.();
   }
 
   docProjKey(root = this.root, on = this.on) { return `${on ?? ""}\n${root ?? ""}`; }
@@ -599,6 +600,11 @@ export default class Files extends View {
       // What undo takes back is of the folder that was shown.
       this.last = null;
       this.loading = false; this.again = false;
+      if (this.pendingReveal && this.root) {
+        const pr = this.pendingReveal;
+        this.pendingReveal = null;
+        cx.spawn(async cx => { await cx.sleep(0); this.reveal(cx, pr); });
+      }
       const pk = this.docProjKey(cwd, on), cachedDocs = cwd ? docsCache.get(pk) : null;
       this.doc.index = cachedDocs?.index ?? docs.EMPTY_INDEX;
       this.doc.syncing = Boolean(cachedDocs?.inFlight);
@@ -906,13 +912,18 @@ export default class Files extends View {
   // file's own, or the closed folder it is in, the topmost one. A path under the folder shown,
   // or null: the tab has no editor, the editor no file, or the file is not under this folder.
   activeFile() {
-    const tab = focused()?.tab, s = tab ? shared(`${EDITOR}.shown`)?.[tab] : null;
-    if (!this.root || typeof s?.path !== "string" || (s.on ?? null) !== (this.on ?? null)) return null;
-    const prefix = this.root.replace(/\/+$/, "") + "/";
-    if (!s.path.startsWith(prefix)) return null;
-    // An editor that went without a word (a crash) left its file behind.
-    if (!panes().some(p => p.tab === tab && p.mod === EDITOR)) return null;
-    return s.path.slice(prefix.length);
+    const tab = focused()?.tab;
+    if (!tab || !this.root) return null;
+    const hit = docs.resolveActiveFileEntry({
+      tabId: tab,
+      root: this.root,
+      on: this.on ?? null,
+      editorShown: shared(`${EDITOR}.shown`),
+      docviewShown: shared(`${DOCVIEW}.shown`),
+      fileTabs: shared("herdr.fileTabs"),
+      tabPanes: panes(),
+    });
+    return hit ? hit.relPath : null;
   }
 
   shown(path) {
@@ -923,15 +934,49 @@ export default class Files extends View {
     return path;
   }
 
-  reveal(cx) {
-    const path = this.activeFile();
-    if (!path) return notify({ title: "Cannot reveal this file", body: "The active editor file must be inside the folder shown in Files." });
+  reveal(cx, explicit = null) {
+    const target = explicit && typeof explicit.path === "string"
+      ? { path: explicit.path, on: explicit.on ?? null }
+      : (() => {
+        const rel = this.activeFile();
+        return rel ? { path: ops.under(this.root, rel), on: this.on ?? null } : null;
+      })();
+    if (!target?.path) return notify({ title: "无法在 Files 中定位", body: "当前打开的文件不在 Files 侧边栏显示的目录内。" });
+    if (!this.root) {
+      this.pendingReveal = target;
+      this.refresh(cx);
+      return;
+    }
+    if ((target.on ?? null) !== (this.on ?? null)) {
+      return notify({ title: "无法在 Files 中定位", body: "目标文件位于另一台主机，与当前 Files 目录不一致。" });
+    }
+    const rel = docs.computeRelativePath(target.path, this.root);
+    if (rel === null) {
+      return notify({ title: "无法在 Files 中定位", body: `文件不在当前项目目录 (${this.root}) 下。` });
+    }
     if (this.doc.mode === "docs") { this.doc.mode = "tree"; try { localStorage.setItem(DOC_KEYS.mode, "tree"); } catch {} }
-    for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) this.folders.add(path.slice(0, i));
+    const ancs = docs.ancestorDirs(rel);
+    for (const a of ancs) this.folders.add(a);
     this.handle.focus();
-    this.cursor = this.scrollTo = path;
-    this.refresh(cx, true);
+    this.cursor = this.scrollTo = rel;
+    this.treePlanCache = null;
+    const missing = ["", ...ancs].filter((d) => !this.entries.has(d));
+    if (missing.length === 0) {
+      cx.notify();
+      return;
+    }
+    const context = this.context;
+    this.revealing = true;
     cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await Promise.all(missing.map((dir) => this.loadFolder(dir, context)));
+      } finally {
+        this.revealing = false;
+        this.treePlanCache = null;
+        cx.notify();
+      }
+    });
   }
 
   treeKey(e, cx) {
@@ -957,7 +1002,7 @@ export default class Files extends View {
         else if (ops.parent(this.tree[at + 1] ?? "") === path) next = this.tree[at + 1];
       } else if (path && e.key === "enter") this.open(path);
     } else return;
-    if (next) { this.cursor = next; this.scroll.scroll_to_item(this.tree.indexOf(next)); }
+    if (next) { this.cursor = next; this.treeScroll.scroll_to_item(this.tree.indexOf(next)); }
     cx.stop_propagation();
     cx.notify();
   }
@@ -1125,16 +1170,14 @@ export default class Files extends View {
     const dark = settings().dark !== false;
     const active = this.activeFile(), shown = this.shown(active);
     const reveal = shared("file-explorer.reveal");
-    // Begun in the draw: the task waits `cx.sleep(0)` first, out of the draw and still this
-    // panel. Not `await null`, whose continuation can run under another mod (one job queue).
-    if (reveal && reveal.tab === focused()?.tab) cx.spawn(async cx => {
-      await cx.sleep(0);
-      if (shared("file-explorer.reveal")?.at !== reveal.at) return;
-      setShared("file-explorer.reveal", null);
-      if (Date.now() - reveal.at < 10000 && focused()?.tab === reveal.tab &&
-          shared("file-editor.shown")?.[reveal.tab]?.path === reveal.path &&
-          (this.on ?? null) === reveal.on) this.reveal(cx);
-    });
+    if (reveal && typeof reveal.path === "string" && reveal.at !== this.lastRevealAt && Date.now() - (reveal.at ?? 0) < 10000) {
+      this.lastRevealAt = reveal.at;
+      cx.spawn(async cx => {
+        await cx.sleep(0);
+        if (shared("file-explorer.reveal")?.at === reveal.at) setShared("file-explorer.reveal", null);
+        this.reveal(cx, { path: reveal.path, on: reveal.on ?? null });
+      });
+    }
     const switchReq = shared("file-explorer.switchMode");
     if (switchReq && switchReq.at !== this.lastSwitchModeAt && Date.now() - (switchReq.at ?? 0) < 10000) {
       this.lastSwitchModeAt = switchReq.at;
@@ -1153,8 +1196,8 @@ export default class Files extends View {
       this.tree = treeRows.map((r) => r.path);
       if (this.scrollTo) {
         const index = this.tree.indexOf(this.scrollTo);
-        if (index >= 0) { this.treeScroll.scroll_to_item(index); this.scrollTo = null; }
-        else if (!this.loading) {
+        if (index >= 0) { this.treeScroll.scroll_to_item(index, "center"); this.scrollTo = null; }
+        else if (!this.loading && !this.revealing) {
           this.scrollTo = null;
           cx.spawn(async cx => { await cx.sleep(0); notify({ title: "File is outside the visible tree", body: this.error || "The file is missing or the folder listing reached its limit." }); });
         }

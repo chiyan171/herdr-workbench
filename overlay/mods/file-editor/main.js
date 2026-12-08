@@ -1117,6 +1117,9 @@ export default class FileEditor extends View {
     if (!d) return;
     // What it asks, it asks on the tab's side: the keyboard goes there.
     this.enter(d.side);
+    if (action === "reveal-in-files") return this.revealInFiles(d);
+    if (action === "copy-path") return this.copyDocPath(d, false, cx);
+    if (action === "copy-rel-path") return this.copyDocPath(d, true, cx);
     if (action === "split-right" || action === "split-down") return this.send(d, action === "split-down" ? "down" : "right", cx);
     if (action === "preview-aside") return this.previewAside(d, cx);
     if (action === "toggle-pin") {
@@ -1263,8 +1266,32 @@ export default class FileEditor extends View {
     this.focus();
   }
 
+  copyDocPath(d, relative, cx) {
+    if (!d?.path) return;
+    if (!relative) {
+      cx.write_to_clipboard(d.path);
+      notify({ title: "已复制绝对路径", body: d.path, level: "info", timeout: 2000 });
+      return;
+    }
+    const sp = spaces().find(s => s.active);
+    const tabIds = new Set((sp?.tabs ?? []).map(t => t.id));
+    const roots = [
+      sp?.folder,
+      focused()?.cwd,
+      ...panes().filter(p => p.terminal && p.cwd && tabIds.has(p.tab)).map(p => p.cwd),
+    ].filter(Boolean);
+    const { relative: rel } = edit.relativeToRoots(d.path, roots);
+    if (rel !== null && rel !== "") {
+      cx.write_to_clipboard(rel);
+      notify({ title: "已复制相对路径", body: rel, level: "info", timeout: 2000 });
+    } else {
+      cx.write_to_clipboard(d.path);
+      notify({ title: "不在当前项目目录，已复制绝对路径", body: d.path, level: "info", timeout: 2200 });
+    }
+  }
+
   revealInFiles(d) {
-    if (!d || focused()?.tab !== this.tab) return;
+    if (!d?.path) return;
     const find = (node) => {
       if (node?.content?.mod === "file-explorer") return [node];
       for (const child of node?.children ?? []) {
@@ -1274,7 +1301,7 @@ export default class FileEditor extends View {
     };
     const path = find(layout());
     if (!path) return notify({ title: "This layout has no File Explorer panel" });
-    setShared("file-explorer.reveal", { tab: this.tab, path: d.path, on: d.on, at: Date.now() });
+    setShared("file-explorer.reveal", { tab: this.tab || this.ownTab || focused()?.tab || null, path: d.path, on: d.on ?? null, at: Date.now() });
     for (let i = 0; i < path.length; i++) {
       const node = path[i];
       if (node.type === "stack") run("layout.select", { stack: node.id, child: path[i + 1].id });
@@ -1293,7 +1320,9 @@ export default class FileEditor extends View {
       if (this.other()) { this.cur = this.other(); this.focus(); this.store(); }
       return;
     }
-    if (name === "reveal") return this.revealInFiles(d);
+    if (name === "reveal" || name === "reveal-in-files") return this.revealInFiles(d);
+    if (name === "copy-path") return this.copyDocPath(d, false, cx);
+    if (name === "copy-rel-path") return this.copyDocPath(d, true, cx);
     if (name === "save") return this.save(d, cx);
     if ((name === "find" || name === "replace") && d?.state) {
       if (d.preview && !d.markdown) this.unpreview(d, null, cx);
@@ -1489,7 +1518,12 @@ export default class FileEditor extends View {
   // second one (not the only tab: send()); with two it goes across.
   openTabMenu(d) {
     const items = Object.entries(TAB_ACTIONS).map(([name, label]) => [name, label, this.closeTargets(name, d).length > 0]);
-    items.splice(1, 0, ["toggle-pin", d.pinned ? "Unpin" : "Pin", !d.of]);
+    items.splice(1, 0,
+      ["toggle-pin", d.pinned ? "Unpin" : "Pin", !d.of],
+      ["reveal-in-files", "在 Files 中定位", Boolean(d?.path)],
+      ["copy-path", "复制绝对路径", Boolean(d?.path)],
+      ["copy-rel-path", "复制相对路径", Boolean(d?.path)],
+    );
     if (this.split) items.push(["split-right", "Move to Other Side", !d.of]);
     else {
       const can = this.of(d.side).length > 1;
@@ -1588,6 +1622,11 @@ export default class FileEditor extends View {
     const k = side.k, out = [];
     // A button's command is for its own side, which the keyboard may not be on yet.
     const does = name => cx => { this.enter(side); this.command(name, cx); };
+    if (d?.path) {
+      out.push(this.button(t, `fe-reveal-${k}`, "定位", "打开 Files 侧边栏并定位此文件", does("reveal-in-files")));
+      out.push(this.button(t, `fe-copy-abs-${k}`, "绝对路径", `复制绝对路径: ${d.path}`, does("copy-path")));
+      out.push(this.button(t, `fe-copy-rel-${k}`, "相对路径", "复制相对于当前项目目录的路径", does("copy-rel-path")));
+    }
     if (d?.state) {
       if (!d.preview) out.push(this.button(t, `fe-wrap-${k}`, "Wrap", hint(d.wrap ? "Long lines wrap: scroll them sideways instead" : "Long lines scroll sideways: wrap them instead", "wrap"), does("wrap"), { on: d.wrap }));
       if (d.kind) out.push(this.button(t, `fe-preview-${k}`, d.preview ? "Edit" : "Preview", hint(d.preview ? "Back to the text" : "Show it rendered", "preview"), does("preview"), { on: d.preview }));

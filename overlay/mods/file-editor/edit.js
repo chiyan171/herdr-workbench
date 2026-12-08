@@ -451,3 +451,23 @@ export function tabLabels(docs) {
   }
   return labels;
 }
+
+export function relativeToRoots(filePath, roots) {
+  const f = String(filePath ?? "").trim().replace(/\/+$/, "") || (String(filePath ?? "").trim().startsWith("/") ? "/" : "");
+  if (!f || !Array.isArray(roots)) return { relative: null, root: null };
+  let bestRoot = null, bestRel = null;
+  for (let i = 0; i < roots.length; i++) {
+    const raw = String(roots[i] ?? "").trim();
+    if (!raw) continue;
+    const r = raw.replace(/\/+$/, "") || (raw.startsWith("/") ? "/" : "");
+    let rel = null;
+    if (f === r) rel = "";
+    else if (r === "/") rel = f.startsWith("/") ? f.slice(1) : null;
+    else if (f.startsWith(`${r}/`)) rel = f.slice(r.length + 1);
+    if (rel !== null && (bestRoot === null || r.length > bestRoot.length)) {
+      bestRoot = r;
+      bestRel = rel;
+    }
+  }
+  return { relative: bestRel, root: bestRoot };
+}

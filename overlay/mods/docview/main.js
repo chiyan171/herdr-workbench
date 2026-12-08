@@ -1,7 +1,7 @@
 // DocView: instant Office/PDF/spreadsheet preview pane for Herdr Desktop.
 import { View, div } from "gpui-kit";
 import { Editor, EditorState, Scrollbar, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
-import { checking, focused, hc, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder } from "herdr";
+import { checking, focused, hc, layout, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder } from "herdr";
 import { resolveTargetMachine, shouldApplyExactUpgrade, shouldConsumeOpen } from "./core.js";
 import { address, baseName, cachedPageSync, extension, invalidateStat, isAbsolute, join, loadPreview, loadXlsxSheet, localCopy, openLocal, pageOf, pageText, pagesOf, saveToDownloads, statFile, thumbsOf } from "./engine.js";
 import { SheetView } from "./sheetview.js";
@@ -34,7 +34,12 @@ export default class DocView extends View {
     }
     cx.spawn(async (cx) => { for (;;) { if ((await nextCommand()) === "focus") this.focus.focus(); cx.notify(); } });
   }
-  close() { if (this.ownTabKey) { const m = shared("herdr.fileTabs"); if (m?.[this.ownTabKey] === this.ownTab) { const n = { ...m }; delete n[this.ownTabKey]; setShared("herdr.fileTabs", n); } } this.watching?.cancel(); this.code?.release(); this.strip.scroll.release(); this.sheetTabs.release(); this.sheet.release(); }
+  close() {
+    if (this.ownTabKey) { const m = shared("herdr.fileTabs"); if (m?.[this.ownTabKey] === this.ownTab) { const n = { ...m }; delete n[this.ownTabKey]; setShared("herdr.fileTabs", n); } }
+    const tabId = this.tab || this.ownTab;
+    if (tabId) { const s = shared("docview.shown"); if (s?.[tabId]) { const n = { ...s }; delete n[tabId]; setShared("docview.shown", n); } }
+    this.watching?.cancel(); this.code?.release(); this.strip.scroll.release(); this.sheetTabs.release(); this.sheet.release();
+  }
 
   watchDir(dir, cx) {
     if (!dir || this.watchedDir === dir) return;
@@ -177,9 +182,49 @@ export default class DocView extends View {
     const t = this.targetPage(), pg = { left: t - 1, up: t - 1, pageup: t - 1, right: t + 1, down: t + 1, pagedown: t + 1, space: t + 1, home: 1, end: p.pages }[e.key];
     if (pg != null) { cx.stop_propagation(); this.go(Math.max(1, Math.min(p.pages, pg)), cx); }
   }
+  relativePathFor(filePath) {
+    const f = String(filePath ?? "").trim().replace(/\/+$/, "");
+    if (!f) return null;
+    const sp = (spaces() ?? []).find((s) => s.active);
+    const tabIds = new Set((sp?.tabs ?? []).map((t) => t.id));
+    const roots = [sp?.folder, focused()?.cwd, ...(panes() ?? []).filter((p) => p.terminal && p.cwd && tabIds.has(p.tab)).map((p) => p.cwd)].filter(Boolean);
+    let bestRoot = null, bestRel = null;
+    for (const raw of roots) {
+      const r = String(raw).trim().replace(/\/+$/, "");
+      if (!r) continue;
+      const rel = f === r ? "" : f.startsWith(`${r}/`) ? f.slice(r.length + 1) : null;
+      if (rel !== null && (bestRoot === null || r.length > bestRoot.length)) { bestRoot = r; bestRel = rel; }
+    }
+    return bestRel;
+  }
+  revealInFiles(file) {
+    if (!file?.path) return;
+    const find = (node) => {
+      if (node?.content?.mod === "file-explorer") return [node];
+      for (const child of node?.children ?? []) {
+        const p = find(child);
+        if (p) return [node, ...p];
+      }
+    };
+    const path = find(layout());
+    if (!path) return notify({ title: "This layout has no File Explorer panel" });
+    setShared("file-explorer.reveal", { tab: this.tab || this.ownTab || focused()?.tab || null, path: file.path, on: file.on ?? null, at: Date.now() });
+    for (let i = 0; i < path.length; i++) {
+      const node = path[i];
+      if (node.type === "stack") cmd("layout.select", { stack: node.id, child: path[i + 1].id });
+      if (node.hidden) cmd("layout.show", { id: node.id });
+    }
+  }
   act(action, cx) {
     const file = this.file; if (!file) return;
-    if (action === "copy") { cx.write_to_clipboard(file.path); notify({ title: "Copied", body: file.path }); return; }
+    if (action === "copy") { cx.write_to_clipboard(file.path); notify({ title: "已复制绝对路径", body: file.path, timeout: 2000 }); return; }
+    if (action === "copy-rel") {
+      const rel = this.relativePathFor(file.path);
+      if (rel) { cx.write_to_clipboard(rel); notify({ title: "已复制相对路径", body: rel, timeout: 2000 }); }
+      else { cx.write_to_clipboard(file.path); notify({ title: "不在当前项目目录，已复制绝对路径", body: file.path, timeout: 2200 }); }
+      return;
+    }
+    if (action === "reveal") { this.revealInFiles(file); return; }
     if (action === "refresh") { invalidateStat(file.on, file.path); this.showFile(file.path, cx, file.on, { page: this.targetPage(), sheet: this.preview.sheet }); return; }
     if (action === "table" && this.table) { this.nav = null; this.preview = this.table; this.table = null; cx.notify(); return; }
     if (action === "fast" && this.fastBackup) { this.preferFast = true; this.preview = this.fastBackup; cx.notify(); return; }
@@ -231,6 +276,14 @@ export default class DocView extends View {
   render(cx) {
     const f = focused(); if (f?.pane && f.terminal) { const sp = spaces().find((s) => s.active); this.agent.terminal = { pane: f.pane, terminal: f.terminal, on: sp?.machine ?? null }; }
     if (this.standalone && !this.ownTab && this.file && f?.tab) { const h = panes().filter((x) => x.tab === f.tab); if (h.length === 1 && h[0].mod === "docview") { this.ownTab = f.tab; this.ownTabKey = `${f.space ?? ""}\ndocview\n${this.file.on ?? ""}\n${this.file.path}`; setShared("herdr.fileTabs", { ...(shared("herdr.fileTabs") ?? {}), [this.ownTabKey]: f.tab }); } }
+    const shownTab = this.tab || this.ownTab;
+    if (shownTab && this.file?.path) {
+      const shownKey = `${shownTab}\0${this.file.on ?? ""}\0${this.file.path}`;
+      if (this._lastShownKey !== shownKey) {
+        this._lastShownKey = shownKey;
+        setShared("docview.shown", { ...(shared("docview.shown") ?? {}), [shownTab]: { path: this.file.path, on: this.file.on ?? null } });
+      }
+    }
     const req = this.tab ? shared("docview.open") : null;
     if (shouldConsumeOpen(this.tab, this.lastOpenAt, req)) { this.lastOpenAt = req.at; this.showFile(req.path, cx, req.on ?? null); }
     const t = theme(), p = this.preview, name = this.file ? baseName(this.file.path) : "DocView";
@@ -253,8 +306,10 @@ export default class DocView extends View {
       .child(h_flex().h(40).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().font_semibold().child(name))
         .when(Boolean(this.file), (el) => el.child(this.btn("dv-refresh", "↻", (cx) => this.act("refresh", cx), t))
+          .child(this.btn("dv-reveal", "定位", (cx) => this.act("reveal", cx), t))
+          .child(this.btn("dv-copy", "绝对路径", (cx) => this.act("copy", cx), t))
+          .child(this.btn("dv-copy-rel", "相对路径", (cx) => this.act("copy-rel", cx), t))
           .child(this.btn("dv-open", this.busy === "open" ? "Opening…" : "Open", (cx) => this.act("open", cx), t))
-          .child(this.btn("dv-copy", "Copy path", (cx) => this.act("copy", cx), t))
           .when(Boolean(this.file?.on), (d) => d.child(this.btn("dv-dl", "Download", (cx) => this.act("download", cx), t)))))
       .child(body)
       .when(!(p.state === "ready" && (p.kind === "pages" || p.kind === "image")), (el) => el.child(this.viewer.render(false)));

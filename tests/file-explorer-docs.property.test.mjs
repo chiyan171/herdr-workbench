@@ -6,6 +6,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import { relativeToRoots } from "../overlay/mods/file-editor/edit.js";
 import {
   DOC_CATEGORIES,
   DOCVIEW_EXT,
@@ -28,6 +29,9 @@ import {
   pruneFavs,
   remapRecents,
   pruneRecents,
+  computeRelativePath,
+  ancestorDirs,
+  resolveActiveFileEntry,
   trimProjectStore,
   scanDocuments,
   normalizeIndex,
@@ -389,4 +393,77 @@ test("D10: file-explorer/menu.js exposes copy absolute & relative path actions f
   assert.ok(menuSrc.includes("复制项目路径"), "missing Copy Project Path menu item for workspace root");
   assert.ok(menuSrc.includes("已复制绝对路径") && menuSrc.includes("已复制相对路径"), "missing copy path toast confirmations");
   assert.ok(menuSrc.includes("cx?.write_to_clipboard?.(abs)") && menuSrc.includes("cx?.write_to_clipboard?.(m.path)"), "missing clipboard write calls for abs and rel paths");
+});
+
+// D11 [FP1/FP2]: Boundary-safe relative path math, ancestorDirs, relativeToRoots, and universal 3-tab-type resolveActiveFileEntry
+test("D11 [FP1/FP2]: computeRelativePath, relativeToRoots, ancestorDirs & resolveActiveFileEntry enforce boundary safety across all 3 file tab types", () => {
+  // Boundary safety: /home/dev/proj-2/a.md MUST NOT match root /home/dev/proj
+  assert.equal(computeRelativePath("/home/dev/proj-2/a.md", "/home/dev/proj"), null);
+  assert.equal(computeRelativePath("/home/dev/proj/a/b/c.md", "/home/dev/proj/"), "a/b/c.md");
+  assert.equal(computeRelativePath("/home/dev/proj", "/home/dev/proj/"), "");
+  assert.equal(computeRelativePath("/tmp/foo.md", "/"), "tmp/foo.md");
+  assert.equal(computeRelativePath("/home/dev/文档/子目录/测试 1.md", "/home/dev/文档"), "子目录/测试 1.md");
+
+  // 300-case fuzz on computeRelativePath + relativeToRoots longest-prefix selection
+  for (let i = 0; i < 300; i++) {
+    const r1 = `/home/dev/ws_${i % 10}`;
+    const r2 = `${r1}/sub_${i % 5}`;
+    const rel = `dir_${i % 7}/file_${i}.md`;
+    const abs = `${r2}/${rel}`;
+    assert.equal(computeRelativePath(abs, r2), rel);
+    assert.equal(computeRelativePath(abs, r1), `sub_${i % 5}/${rel}`);
+    assert.equal(computeRelativePath(`${r1}x/${rel}`, r1), null);
+    const picked = relativeToRoots(abs, [r1, `${r1}x`, r2, "/other"]);
+    assert.equal(picked.root, r2);
+    assert.equal(picked.relative, rel);
+  }
+  assert.deepEqual(relativeToRoots("/tmp/outside.md", ["/home/dev/proj"]), { relative: null, root: null });
+
+  // ancestorDirs
+  assert.deepEqual(ancestorDirs("a/b/c/file.md"), ["a", "a/b", "a/b/c"]);
+  assert.deepEqual(ancestorDirs("file.md"), []);
+  assert.deepEqual(ancestorDirs(""), []);
+
+  // resolveActiveFileEntry works across file-editor, docview, and html-browser tabs
+  const root = "/home/dev/proj";
+  const edHit = resolveActiveFileEntry({
+    tabId: "t1", root, on: null,
+    editorShown: { t1: { path: "/home/dev/proj/docs/readme.md", on: null } },
+    tabPanes: [{ tab: "t1", mod: "file-editor" }],
+  });
+  assert.deepEqual(edHit, { absPath: "/home/dev/proj/docs/readme.md", relPath: "docs/readme.md", on: null });
+
+  const dvHit = resolveActiveFileEntry({
+    tabId: "t2", root, on: null,
+    docviewShown: { t2: { path: "/home/dev/proj/specs/deck.pptx", on: null } },
+    tabPanes: [{ tab: "t2", mod: "docview" }],
+  });
+  assert.deepEqual(dvHit, { absPath: "/home/dev/proj/specs/deck.pptx", relPath: "specs/deck.pptx", on: null });
+
+  const htmlHit = resolveActiveFileEntry({
+    tabId: "t3", root, on: null,
+    fileTabs: { "sp1\nhtml-browser\n/home/dev/proj/dist/report.html": "t3" },
+    tabPanes: [],
+  });
+  assert.deepEqual(htmlHit, { absPath: "/home/dev/proj/dist/report.html", relPath: "dist/report.html", on: null });
+});
+
+// D12 [FP3/FP4]: Reveal & copy-path contracts across file-explorer, file-editor & docview (plus dead this.scroll removal)
+test("D12 [FP3/FP4]: file-explorer, file-editor & docview wire targeted reveal, copy abs/rel path, and remove dead this.scroll", () => {
+  const baseDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods");
+  const feMain = fs.readFileSync(path.join(baseDir, "file-explorer/main.js"), "utf8");
+  assert.ok(!/\bthis\.scroll\b/.test(feMain), "file-explorer/main.js must remove dead this.scroll references");
+  assert.ok(feMain.includes("this.pendingReveal") && feMain.includes("this.revealing"), "file-explorer must handle hidden-panel pendingReveal & revealing guard");
+  assert.ok(feMain.includes('this.treeScroll.scroll_to_item(index, "center")'), "file-explorer must center-scroll revealed file");
+
+  const edMain = fs.readFileSync(path.join(baseDir, "file-editor/main.js"), "utf8");
+  for (const tok of ["reveal-in-files", "copy-path", "copy-rel-path", "fe-reveal-", "fe-copy-abs-", "fe-copy-rel-"]) {
+    assert.ok(edMain.includes(tok), `file-editor/main.js missing ${tok}`);
+  }
+  assert.ok(!edMain.includes("if (!d || focused()?.tab !== this.tab) return;"), "revealInFiles must not silently drop during popup focus transition");
+
+  const dvMain = fs.readFileSync(path.join(baseDir, "docview/main.js"), "utf8");
+  for (const tok of ["dv-reveal", "dv-copy", "dv-copy-rel", "docview.shown", "file-explorer.reveal"]) {
+    assert.ok(dvMain.includes(tok), `docview/main.js missing ${tok}`);
+  }
 });

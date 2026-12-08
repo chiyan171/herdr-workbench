@@ -197,3 +197,12 @@ export function isStandaloneGitVisible(standalone, activeSpace, allPanes, ownTab
   if (ownTabId) return activeTab === ownTabId;
   return Array.isArray(allPanes) && allPanes.some((p) => p.tab === activeTab && p.mod === "git-panel");
 }
+
+export function computeRelativePath(filePath, rootPath) {
+  const f = String(filePath ?? "").trim().replace(/\/+$/, "") || (String(filePath ?? "").trim().startsWith("/") ? "/" : "");
+  const r = String(rootPath ?? "").trim().replace(/\/+$/, "") || (String(rootPath ?? "").trim().startsWith("/") ? "/" : "");
+  if (!f || !r) return null;
+  if (f === r) return "";
+  if (r === "/") return f.startsWith("/") ? f.slice(1) : null;
+  return f.startsWith(`${r}/`) ? f.slice(r.length + 1) : null;
+}

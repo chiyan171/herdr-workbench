@@ -58,7 +58,7 @@ function savedPanels() {
 
 // names: each toolbar button's width with its label (its padding, icon, gap and text at 12.5 px),
 // and with only its icon, so the squeeze makes room for Power Tools' extra buttons.
-const TOOL_WIDTH = { browser: 122, annotate: 82, editor: 71, files: 64, sessions: 68, scheduler: 68, git: 54, changes: 86 };
+const TOOL_WIDTH = { browser: 122, reveal: 54, copyAbs: 74, copyRel: 74, annotate: 82, editor: 71, files: 64, sessions: 68, scheduler: 68, git: 54, changes: 86 };
 const TOOL_ICON_WIDTH = 32;
 const EDITOR_GAP = 4;
 // names: how far (px at zoom 1) the pointer moves with a tab held before it is a drag, so a plain
@@ -171,6 +171,29 @@ export default class Tabs extends View {
         notify({ title: "Couldn't open remote HTML in browser", body: String(e?.message ?? e), level: "error" });
       }
     });
+  }
+
+  revealHtmlInFiles(html, space, tabId, cx) {
+    if (!html?.path) return;
+    setShared("file-explorer.reveal", { tab: tabId || null, path: html.path, on: html.on ?? null, at: Date.now() });
+    this.choosePanel(space, "files", cx);
+  }
+
+  copyHtmlPath(html, space, relative, cx) {
+    if (!html?.path) return;
+    if (!relative) {
+      cx.write_to_clipboard(html.path);
+      notify({ title: "已复制绝对路径", body: html.path, level: "info", timeout: 2000 });
+      return;
+    }
+    const rel = tabTools.computeRelativePath(html.path, space?.folder || focused()?.cwd || "");
+    if (rel) {
+      cx.write_to_clipboard(rel);
+      notify({ title: "已复制相对路径", body: rel, level: "info", timeout: 2000 });
+    } else {
+      cx.write_to_clipboard(html.path);
+      notify({ title: "不在当前项目目录，已复制绝对路径", body: html.path, level: "info", timeout: 2200 });
+    }
   }
 
   async ensureAnnotatorDaemon(cx) {
@@ -485,6 +508,9 @@ export default class Tabs extends View {
       cx.spawn(async (cx) => { await cx.sleep(0); await this.ensureAnnotatorDaemon(cx); });
     }
     const tools = [
+      activeHtml && "reveal",
+      activeHtml && "copyAbs",
+      activeHtml && "copyRel",
       activeHtml && "browser",
       isWeb && "annotate",
       enabled.includes("files") && "files",
@@ -635,8 +661,15 @@ export default class Tabs extends View {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
-        .when(panelIcons && Boolean(activeHtml), el => el.child(toolButton("open-external-browser", "Open in Browser", "mods/file-explorer/open.svg", false,
-          (_e, cx) => this.openInBrowser(activeHtml, cx), `Open ${activeHtml.path.split("/").pop()} in external browser`).mr(EDITOR_GAP)))
+        .when(panelIcons && Boolean(activeHtml), el => el
+          .child(toolButton("reveal-active-html", "定位", "mods/file-explorer/reveal.svg", false,
+            (_e, cx) => this.revealHtmlInFiles(activeHtml, space, selected, cx), `在 Files 侧边栏中定位 ${activeHtml.path.split("/").pop()}`).mr(EDITOR_GAP))
+          .child(toolButton("copy-html-abs", "绝对路径", "mods/files/file.svg", false,
+            (_e, cx) => this.copyHtmlPath(activeHtml, space, false, cx), `复制绝对路径: ${activeHtml.path}`).mr(EDITOR_GAP))
+          .child(toolButton("copy-html-rel", "相对路径", "mods/files/file.svg", false,
+            (_e, cx) => this.copyHtmlPath(activeHtml, space, true, cx), "复制相对路径").mr(EDITOR_GAP))
+          .child(toolButton("open-external-browser", "Open in Browser", "mods/file-explorer/open.svg", false,
+            (_e, cx) => this.openInBrowser(activeHtml, cx), `Open ${activeHtml.path.split("/").pop()} in external browser`).mr(EDITOR_GAP)))
         .when(panelIcons && isWeb, el => {
           const annOn = !this.annotatorHiddenTabs.has(selected);
           return el.child(toolButton("toggle-web-annotator", annOn ? "标注: 开" : "标注: 关", "mods/browser-annotator/browser.svg", annOn,

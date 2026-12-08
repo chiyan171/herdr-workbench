@@ -479,3 +479,50 @@ export function shouldRefreshIndex(entry, now = Date.now(), { force = false, dir
   const age = Math.max(0, now - ts);
   return dirty ? age >= MIN_DIRTY_COOLDOWN_MS : age >= STALE_TTL_MS;
 }
+
+export function computeRelativePath(filePath, rootPath) {
+  const f = String(filePath ?? "").trim().replace(/\/+$/, "") || (String(filePath ?? "").trim().startsWith("/") ? "/" : "");
+  const r = String(rootPath ?? "").trim().replace(/\/+$/, "") || (String(rootPath ?? "").trim().startsWith("/") ? "/" : "");
+  if (!f || !r) return null;
+  if (f === r) return "";
+  if (r === "/") return f.startsWith("/") ? f.slice(1) : null;
+  const prefix = `${r}/`;
+  return f.startsWith(prefix) ? f.slice(prefix.length) : null;
+}
+
+export function ancestorDirs(relPath) {
+  const clean = String(relPath ?? "").replace(/^\/+|\/+$/g, "");
+  if (!clean) return [];
+  const out = [];
+  for (let i = clean.indexOf("/"); i >= 0; i = clean.indexOf("/", i + 1)) {
+    out.push(clean.slice(0, i));
+  }
+  return out;
+}
+
+export function resolveActiveFileEntry({ tabId, root, on = null, editorShown = null, docviewShown = null, fileTabs = null, tabPanes = null } = {}) {
+  if (!tabId || !root) return null;
+  const panesArr = Array.isArray(tabPanes) ? tabPanes : [];
+  const wantOn = on ?? null;
+  const ed = editorShown?.[tabId];
+  if (typeof ed?.path === "string" && (ed.on ?? null) === wantOn && panesArr.some((p) => p.tab === tabId && p.mod === "file-editor")) {
+    const rel = computeRelativePath(ed.path, root);
+    if (rel !== null) return { absPath: ed.path, relPath: rel, on: wantOn };
+  }
+  const dv = docviewShown?.[tabId];
+  if (typeof dv?.path === "string" && (dv.on ?? null) === wantOn && panesArr.some((p) => p.tab === tabId && p.mod === "docview")) {
+    const rel = computeRelativePath(dv.path, root);
+    if (rel !== null) return { absPath: dv.path, relPath: rel, on: wantOn };
+  }
+  if (wantOn === null && fileTabs && typeof fileTabs === "object") {
+    for (const [k, tid] of Object.entries(fileTabs)) {
+      if (tid !== tabId) continue;
+      const parts = k.split("\n");
+      if (parts.length === 3 && parts[1] === "html-browser" && parts[2]) {
+        const rel = computeRelativePath(parts[2], root);
+        if (rel !== null) return { absPath: parts[2], relPath: rel, on: null };
+      }
+    }
+  }
+  return null;
+}

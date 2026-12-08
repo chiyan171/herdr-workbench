@@ -14,6 +14,7 @@ import {
   decideToolAction,
   claimPendingTab,
   isStandaloneGitVisible,
+  computeRelativePath,
 } from "../overlay/mods/tabs-names/tab-tools.js";
 
 function makeRng(seed) {
@@ -244,4 +245,19 @@ test("TT9 [T9]: isWebTab matches only HTML/web tabs and tabs-names removes perma
   );
   assert.ok(feSrc.includes("files-mode-tree") && feSrc.includes("files-mode-docs") && feSrc.includes("files-mode-search"), "file-explorer must expose 3-tab Files | Docs | Search switcher");
   assert.ok(psSrc.includes("ps-mode-tree") && psSrc.includes("ps-mode-docs") && psSrc.includes("ps-mode-search"), "project-search must expose matching 3-tab Files | Docs | Search switcher");
+});
+
+// T10: tabs-names computeRelativePath boundary safety & HTML tab reveal/copy buttons
+test("TT10 [T10]: tabs-names computeRelativePath enforces directory boundaries and exposes HTML reveal/copy controls", () => {
+  assert.equal(computeRelativePath("/home/dev/proj/out/index.html", "/home/dev/proj"), "out/index.html");
+  assert.equal(computeRelativePath("/home/dev/proj-other/index.html", "/home/dev/proj"), null);
+  assert.equal(computeRelativePath("/home/dev/proj", "/home/dev/proj/"), "");
+
+  const mainSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/tabs-names/main.js"),
+    "utf8",
+  );
+  for (const tok of ["reveal-active-html", "copy-html-abs", "copy-html-rel", "file-explorer.reveal"]) {
+    assert.ok(mainSrc.includes(tok), `tabs-names/main.js missing ${tok}`);
+  }
 });
