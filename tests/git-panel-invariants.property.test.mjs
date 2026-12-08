@@ -1,4 +1,4 @@
-// Adversarial & property-based tests for Git Panel invariants (GI1-GI6).
+// Adversarial & property-based tests for Git Panel invariants (GI1-GI9).
 // Every historical & newly uncovered Git Panel bug is locked down here against randomized inputs.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -7,6 +7,9 @@ import { performance } from "node:perf_hooks";
 import {
   buildRemoteMenuPayload,
   hydrateRepoSnap,
+  isStageBadgeHit,
+  resolveDiffSource,
+  resolveWideSelection,
   resolveWorkspaceLocation,
   serializeRepoSnap,
 } from "../overlay/mods/git-panel/git-state.js";
@@ -229,5 +232,78 @@ test("GI6: lanes.js preserves lane/width/index invariants across 200 randomized 
         assert.ok(loose === 0 || loose === 1);
       }
     }
+  }
+});
+
+// GI7: resolveWideSelection NEVER overwrites `{ kind: "work" }` back to HEAD in 3-column wide mode
+test("GI7: resolveWideSelection preserves { kind: 'work' } and only auto-picks HEAD when sel is null", () => {
+  const rng = mulberry32(0x91d3e1);
+  for (let i = 0; i < 100; i++) {
+    const headSha = `head_${i}`;
+    const fallbackSha = `fb_${i}`;
+    const detailClosed = rng() > 0.5;
+    const workSel = { kind: "work" };
+    assert.deepEqual(
+      resolveWideSelection({ sel: workSel, detailClosed, headSha, fallbackSha }),
+      workSel,
+      "clicking Uncommitted changes row must stay selected in wide mode",
+    );
+    const commitSel = { kind: "commit", sha: `c_${i}` };
+    assert.deepEqual(resolveWideSelection({ sel: commitSel, detailClosed, headSha, fallbackSha }), commitSel);
+    const stashSel = { kind: "stash", sha: `st_${i}` };
+    assert.deepEqual(resolveWideSelection({ sel: stashSel, detailClosed, headSha, fallbackSha }), stashSel);
+    const fromNull = resolveWideSelection({ sel: null, detailClosed, headSha, fallbackSha });
+    if (detailClosed) assert.equal(fromNull, null);
+    else assert.deepEqual(fromNull, { kind: "commit", sha: headSha });
+  }
+  assert.deepEqual(
+    resolveWideSelection({ sel: null, detailClosed: false, headSha: null, fallbackSha: "fb_only" }),
+    { kind: "commit", sha: "fb_only" },
+  );
+});
+
+// GI8: resolveDiffSource with forceWork: true ALWAYS routes to { kind: "work" } regardless of center selection
+test("GI8: resolveDiffSource with forceWork: true always returns { kind: 'work' } even when commit/stash/compare is selected", () => {
+  const commits = [
+    { sha: "c1", parents: ["c0"], subject: "first", author: "dev", time: 1700000000 },
+    { sha: "c0", parents: [], subject: "init", author: "dev", time: 1699999000 },
+  ];
+  const index = new Map([["c1", 0], ["c0", 1]]);
+  const stashes = [{ sha: "s1", subject: "WIP", ref: "stash@{0}" }];
+  const cases = [
+    { sel: null, pair: null },
+    { sel: { kind: "work" }, pair: null },
+    { sel: { kind: "commit", sha: "c1" }, pair: null },
+    { sel: { kind: "stash", sha: "s1" }, pair: null },
+    { sel: { kind: "commit", sha: "c1", other: "c0" }, pair: { from: commits[1], to: commits[0] } },
+  ];
+  for (const c of cases) {
+    assert.deepEqual(
+      resolveDiffSource({ ...c, commits, index, stashes, forceWork: true }),
+      { kind: "work" },
+    );
+  }
+  // Without forceWork, commit / stash / compare keep exact routing
+  assert.equal(resolveDiffSource({ sel: { kind: "commit", sha: "c1" }, commits, index, stashes }).kind, "commit");
+  assert.equal(resolveDiffSource({ sel: { kind: "stash", sha: "s1" }, commits, index, stashes }).kind, "stash");
+  assert.equal(resolveDiffSource({ sel: { kind: "commit", sha: "c1", other: "c0" }, pair: { from: commits[1], to: commits[0] }, commits, index, stashes }).kind, "compare");
+});
+
+// GI9: isStageBadgeHit accurately detects rightmost stage/unstage badge zone across zoom levels & widths
+test("GI9: isStageBadgeHit handles zoom scaling, boundaries, and invalid inputs across 100 random trials", () => {
+  const rng = mulberry32(0x57a9e);
+  const zooms = [0.7, 0.8, 1.0, 1.25, 1.5];
+  assert.equal(isStageBadgeHit(0, 0, 1), false);
+  assert.equal(isStageBadgeHit(300, -1, 1), false);
+  assert.equal(isStageBadgeHit(NaN, 100, 1), false);
+  for (let i = 0; i < 100; i++) {
+    const zoom = zooms[i % zooms.length];
+    const width = 200 + Math.floor(rng() * 600);
+    // Inside rightmost 28 logical px -> true
+    const insideX = width - 14 * zoom;
+    assert.equal(isStageBadgeHit(width, insideX, zoom), true, `zoom=${zoom} width=${width} x=${insideX}`);
+    // Clearly left of badge zone -> false
+    const outsideX = width - 40 * zoom;
+    assert.equal(isStageBadgeHit(width, outsideX, zoom), false, `zoom=${zoom} width=${width} x=${outsideX}`);
   }
 });

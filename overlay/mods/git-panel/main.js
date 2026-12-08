@@ -31,7 +31,7 @@ import { layout as lanes, TOP, MID } from "./lanes.js";
 import { buildChangeTree, collectDirKeys, flattenChangeTree } from "./tree.js";
 import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndices } from "./refs-tree.js";
 import { detectSessionAgent, resolveDefaultWriter } from "./models.js";
-import { buildRemoteMenuPayload, hydrateRepoSnap, resolveWorkspaceLocation, serializeRepoSnap } from "./git-state.js";
+import { buildRemoteMenuPayload, hydrateRepoSnap, isStageBadgeHit, resolveDiffSource, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap } from "./git-state.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 
@@ -990,7 +990,9 @@ export default class GitPanel extends View {
       this.offer = null;
       this.detailClosed = false;
     }
-    if (sel.kind === "commit") {
+    if (sel.kind === "work") {
+      this.workScroll?.scroll_to_item?.(0);
+    } else if (sel.kind === "commit") {
       this.load(sel.sha);
       this.between();
       const at = this.index.get(sel.sha);
@@ -1228,22 +1230,19 @@ export default class GitPanel extends View {
   // Shows a file's diff: of what is not committed (`group`: "staged" or "unstaged"), of a
   // commit, of a stash or between two commits.
   // `tab`: only when that tab is still the focused one (a menu's choice, answered later).
-  show(path, group, tab) {
-    const s = this.sel, pair = this.pair();
-    if (!s) return;
-    let source;
-    if (pair) {
-      const { from, to } = pair, apart = this.details.get(`${from.sha}..${to.sha}`)?.apart;
-      source = { kind: "compare", from: from.sha, to: to.sha, title: `${short(from.sha)} → ${short(to.sha)}`, sub: `${apart ? "Separate lines of history · " : ""}${from.subject} → ${to.subject}` };
-    } else if (s.kind === "work") source = { kind: "work" };
-    else if (s.kind === "stash") {
-      const stash = this.stashes.find((x) => x.sha === s.sha);
-      source = { kind: "stash", sha: s.sha, title: stash?.subject ?? "Stash", sub: stash?.ref ?? "" };
-    } else {
-      const c = this.commits[this.index.get(s.sha)];
-      if (!c) return;
-      source = { kind: "commit", sha: c.sha, parent: c.parents[0] ?? null, title: c.subject, sub: `${short(c.sha)} · ${c.author} · ${git.when(c.time)}` };
-    }
+  show(path, group, tab, { forceWork = false } = {}) {
+    const source = resolveDiffSource({
+      sel: this.sel,
+      pair: this.pair(),
+      stashes: this.stashes,
+      commits: this.commits,
+      index: this.index,
+      details: this.details,
+      forceWork,
+      short,
+      when: git.when,
+    });
+    if (!source) return;
     this.pane(DIFF, { root: this.root, source, path, group: group ?? null }, tab);
   }
 
@@ -1557,17 +1556,6 @@ export default class GitPanel extends View {
     openOverlay({ mod: MOD, kind: "dialog", width: 440, height: 188, props: { confirm: { ...c, request: { root: this.root, on: this.on, ...c.request } } } });
   }
 
-  // A pull request's number, with the state of its checks.
-  pr(t, pr) {
-    return h_flex().flex_none().gap(3).items_center().text_size(10.5).text_color(pr.draft ? t.dim : t.muted)
-      .when(Boolean(pr.failure), (el) => el.id(`ci-pr-${pr.number}`).cursor_pointer()
-        .tooltip(pr.failure.id ? "Show failed step" : "Open failed check")
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { cx.stop_propagation(); this.ask({ op: "failure", run: { ...pr.failure, url: pr.failure.url || pr.url } }, cx); }))
-      .child(div().child(`#${pr.number}`))
-      .when(Boolean(pr.checks), (e) => e.child(div().w(6).h(6).rounded(3).bg(checkColor(t, pr.checks))));
-  }
-
   // Virtualized JetBrains-style Refs tree row renderer (fixed REF_ROW = 28px, .flex_none(), zero squishing!).
   refRow(t, row) {
     const small = (text, color) => div().flex_none().text_size(10.5).text_color(color ?? t.dim).child(text);
@@ -1834,8 +1822,8 @@ export default class GitPanel extends View {
     return plan;
   }
 
-  // Virtual row renderer for Changes & Commit files: ZERO .id() calls (GPUI-6 compliant!).
-  virtualFileRow(t, row, { workMode = false, here = null } = {}) {
+  // Virtual row renderer for Changes & Commit files: ZERO .id() and ZERO event handlers (GPUI v_virtual_list compliant!).
+  virtualFileRow(t, row, { workMode = false } = {}) {
     if (row.type === "section") {
       return h_flex().w_full().min_w(0).h(FILE_ROW).flex_none().px(8).gap(6).items_center().cursor_pointer()
         .text_size(11).font_semibold().text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1852,14 +1840,8 @@ export default class GitPanel extends View {
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(row.fileCount)))
         .when(row.add > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${row.add}`)))
         .when(row.del > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${row.del}`)))
-        .when(canStage, (e) => e.child(div().flex_none().w(18).h(18).flex().items_center().justify_center().rounded(4).text_size(12).text_color(t.muted).cursor_pointer()
+        .when(canStage, (e) => e.child(div().flex_none().w(18).h(18).flex().items_center().justify_center().rounded(4).text_size(12).text_color(t.muted)
           .hover((s) => s.bg(t.selected).text_color(t.foreground))
-          .on_mouse_down("left", (_e, cx) => {
-            cx.stop_propagation();
-            this.skipNextWorkClick = true;
-            const paths = row.stagePaths;
-            if (paths.length) this.ask({ op: row.group === "staged" ? "unstage" : "stage", paths, expect: here }, cx);
-          })
           .child(row.group === "staged" ? "−" : "+")));
     }
     const f = row.file;
@@ -1873,14 +1855,36 @@ export default class GitPanel extends View {
       .when(!isTree, (e) => e.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(dir)))
       .when(f.add > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
       .when(f.del > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)))
-      .when(canStage, (e) => e.child(div().flex_none().w(18).h(18).flex().items_center().justify_center().rounded(4).text_size(12).text_color(t.muted).cursor_pointer()
+      .when(canStage, (e) => e.child(div().flex_none().w(18).h(18).flex().items_center().justify_center().rounded(4).text_size(12).text_color(t.muted)
         .hover((s) => s.bg(t.selected).text_color(t.foreground))
-        .on_mouse_down("left", (_e, cx) => {
-          cx.stop_propagation();
-          this.skipNextWorkClick = true;
-          this.ask({ op: row.group === "staged" ? "unstage" : "stage", paths: [f.path], expect: here }, cx);
-        })
         .child(row.group === "staged" ? "−" : "+")));
+  }
+
+  handleWorkRowClick(row, hitStage, here, cx) {
+    if (row.type === "section") {
+      if (this.workFolded.has(row.group)) this.workFolded.delete(row.group);
+      else this.workFolded.add(row.group);
+      this.workPlanCache = null;
+      cx.notify();
+    } else if (row.type === "dir") {
+      if (hitStage && (row.stageableCount ?? row.fileCount) > 0) {
+        const paths = row.stagePaths;
+        if (paths.length) this.ask({ op: row.group === "staged" ? "unstage" : "stage", paths, expect: here }, cx);
+        return;
+      }
+      if (this.treeFolded.has(row.key)) this.treeFolded.delete(row.key);
+      else this.treeFolded.add(row.key);
+      this.treeFoldRev++;
+      this.workPlanCache = null;
+      cx.notify();
+    } else if (row.type === "file") {
+      if (hitStage && row.file.mark !== "!") {
+        this.ask({ op: row.group === "staged" ? "unstage" : "stage", paths: [row.file.path], expect: here }, cx);
+        return;
+      }
+      this.show(row.file.path, row.group, null, { forceWork: true });
+      cx.notify();
+    }
   }
 
   heading(t, label, after) {
@@ -1910,7 +1914,7 @@ export default class GitPanel extends View {
     });
     const plan = this.getWorkFilePlan();
     const rows = plan.rows;
-    return v_flex().size_full().min_h(0)
+    return v_flex().size_full().min_h(0).overflow_hidden()
       .when(total > 0, (e) => e.child(h_flex().flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border)
         .child(h_flex().flex_1().min_w(0).h(20).px(6).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
           .child(Input.new(this.workFilterInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
@@ -1926,33 +1930,20 @@ export default class GitPanel extends View {
         : rows.length === 0
           ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child("没有匹配的变更文件")
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+            .on_mouse_down("left", (e) => { this.workHitStage = isStageBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom); })
             .child(div().absolute().inset_0()
               .child(v_virtual_list("git-work-vlist", rows.length, FILE_ROW, (i) => rows[i].key, (range) => {
                 const out = [];
                 for (let i = range.start; i < Math.min(rows.length, range.end); i++) {
-                  out.push(this.virtualFileRow(t, rows[i], { workMode: true, here }));
+                  out.push(this.virtualFileRow(t, rows[i], { workMode: true }));
                 }
                 return out;
               }).track_scroll(this.workScroll).size_full()
                 .on_item_click((key, cx) => {
-                  if (this.skipNextWorkClick) { this.skipNextWorkClick = false; return; }
+                  const hit = Boolean(this.workHitStage);
+                  this.workHitStage = false;
                   const row = rows.find((r) => r.key === key);
-                  if (!row) return;
-                  if (row.type === "section") {
-                    if (this.workFolded.has(row.group)) this.workFolded.delete(row.group);
-                    else this.workFolded.add(row.group);
-                    this.workPlanCache = null;
-                    cx.notify();
-                  } else if (row.type === "dir") {
-                    if (this.treeFolded.has(row.key)) this.treeFolded.delete(row.key);
-                    else this.treeFolded.add(row.key);
-                    this.treeFoldRev++;
-                    this.workPlanCache = null;
-                    cx.notify();
-                  } else if (row.type === "file") {
-                    this.show(row.file.path, row.group);
-                    cx.notify();
-                  }
+                  if (row) this.handleWorkRowClick(row, hit, here, cx);
                 })
                 .on_item_secondary_click((key, cx) => {
                   const row = rows.find((r) => r.key === key);
@@ -1999,6 +1990,55 @@ export default class GitPanel extends View {
               .tooltip("Commit (Cmd+Enter in the message)")
               .when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => { this.commit(cx); cx.notify(); })
               .child(this.busy === "commit" ? "Committing…" : commitLabel))));
+  }
+
+  // Compact uncommitted-changes list for the wide-mode lower detail pane when `Uncommitted changes`
+  // is selected in the center graph. Uses `git-changed-vlist` & `changedScroll` (mutually exclusive
+  // with `changed()`) so ZERO element IDs collide with the right-hand `workCol`.
+  workDetail(t) {
+    const st = this.status, here = { branch: st.branch };
+    const total = st.staged.length + st.unstaged.length;
+    const plan = this.getWorkFilePlan();
+    const rows = plan.rows;
+    return v_flex().size_full().min_h(0).overflow_hidden()
+      .child(h_flex().flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .child(`已暂存 ${st.staged.length} · 未暂存 ${st.unstaged.length}`))
+        .when(total > 0, (e) => e.child(this.fileViewToggle(t, "git-c-view", plan.dirKeys)))
+        .when(st.staged.length > 0, (x) => x.child(this.button(t, "git-wd-unstage-all", CHROME("minus"), "Unstage all", (cx) => this.ask({ op: "unstage", expect: here }, cx))))
+        .when(st.unstaged.length > 0, (x) => x.child(this.button(t, "git-wd-stage-all", CHROME("plus"), "Stage all", (cx) => this.ask({ op: "stage", expect: here }, cx)))))
+      .child(total === 0
+        ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child("工作区干净，没有未提交更改。")
+        : rows.length === 0
+          ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child("没有匹配的变更文件")
+          : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+            .on_mouse_down("left", (e) => { this.workDetailHitStage = isStageBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom); })
+            .child(div().absolute().inset_0()
+              .child(v_virtual_list("git-changed-vlist", rows.length, FILE_ROW, (i) => rows[i].key, (range) => {
+                const out = [];
+                for (let i = range.start; i < Math.min(rows.length, range.end); i++) {
+                  out.push(this.virtualFileRow(t, rows[i], { workMode: true }));
+                }
+                return out;
+              }).track_scroll(this.changedScroll).size_full()
+                .on_item_click((key, cx) => {
+                  const hit = Boolean(this.workDetailHitStage);
+                  this.workDetailHitStage = false;
+                  const row = rows.find((r) => r.key === key);
+                  if (row) this.handleWorkRowClick(row, hit, here, cx);
+                })
+                .on_item_secondary_click((key, cx) => {
+                  const row = rows.find((r) => r.key === key);
+                  if (!row) return;
+                  if (row.type === "file") {
+                    const f = row.file;
+                    this.menu({ kind: "file", path: f.path, mark: f.mark, staged: row.group === "staged", work: true, both: this.stagedSet.has(f.path) && this.unstagedSet.has(f.path) });
+                  } else if (row.type === "dir" && (row.stageableCount ?? row.fileCount) > 0) {
+                    const paths = row.stagePaths;
+                    if (paths.length) this.ask({ op: row.group === "staged" ? "unstage" : "stage", paths, expect: here }, cx);
+                  }
+                })))
+            .child(Scrollbar.vertical("git-changed-vlist").viewport_from_layout().absolute().inset_0()));
   }
 
   // The files of a commit or a stash, virtualized (supports 50,000+ files per commit).
@@ -2197,6 +2237,7 @@ export default class GitPanel extends View {
     this.pending = {};
     const shown = this.shows();
     if (shown && this.key() !== this.context) this.after(cx, async (cx) => { if (this.key() !== this.context) this.refresh(cx); });
+    else if (shown && this.stale && !this.loading) this.after(cx, async (cx) => { if (this.stale && !this.loading) this.refresh(cx); });
     const index = shown && shared("git-panel.index-changed");
     if (index && index.at !== this.indexChange && index.root === this.root && (index.on ?? null) === this.on) {
       this.indexChange = index.at;
@@ -2266,27 +2307,31 @@ export default class GitPanel extends View {
         onGitChanged: (cx2) => { this.stale = true; this.refresh(cx2); },
       }, isWide, cx));
     } else if (lay.showWorkColumn) {
-      if (!this.detailClosed && (!this.sel || this.sel.kind === "work")) {
-        const headSha = (this.status?.oid && this.index.has(this.status.oid)) ? this.status.oid : (this.commits.find((c) => c.sha !== WORK)?.sha ?? null);
-        if (headSha) this.pick({ kind: "commit", sha: headSha });
-      }
-      const inspectOther = !this.detailClosed && Boolean(this.sel && this.sel.kind !== "work");
+      const nextSel = resolveWideSelection({
+        sel: this.sel,
+        detailClosed: this.detailClosed,
+        headSha: (this.status?.oid && this.index.has(this.status.oid)) ? this.status.oid : null,
+        fallbackSha: this.commits.find((c) => c.sha !== WORK)?.sha ?? null,
+      });
+      if (nextSel && nextSel !== this.sel) this.pick(nextSel);
+      const inspectSel = !this.detailClosed && Boolean(this.sel);
       const inspectH = Math.min(lower, Math.max(160, Math.round(tall * 0.46)));
       const workTotal = this.status.staged.length + this.status.unstaged.length;
+      const workFocused = this.sel?.kind === "work";
       const centerPane = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
         .child(lay.mode === "wide3" ? this.graph(t, lay.graphWidth) : (this.view === "refs" ? this.refs(t, lay.graphWidth) : this.graph(t, lay.graphWidth)))
-        .when(inspectOther, (x) => x.child(v_flex().flex_none().relative().h(inspectH).border_t(1).border_color(this.dragging ? t.accent : t.border).overflow_hidden()
+        .when(inspectSel, (x) => x.child(v_flex().flex_none().relative().h(inspectH).border_t(1).border_color(this.dragging ? t.accent : t.border).overflow_hidden()
           .child(h_flex().flex_none().h(26).px(10).gap(6).items_center().bg(t.raised).border_b(1).border_color(t.border)
-            .child(div().flex_1().text_size(11).font_semibold().text_color(t.muted).child(this.sel?.kind === "stash" ? "贮藏详情" : this.pair() ? "提交对比" : "提交详情"))
+            .child(div().flex_1().text_size(11).font_semibold().text_color(workFocused ? t.accent : t.muted).child(workFocused ? `未提交更改 (${workTotal})` : this.sel?.kind === "stash" ? "贮藏详情" : this.pair() ? "提交对比" : "提交详情"))
             .child(h_flex().id("git-close-inspect").h(18).px(6).items_center().rounded(4).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
               .tooltip("关闭详情").on_click((_e, cx) => { this.detailClosed = true; cx.notify(); }).child("✕")))
-          .child(div().flex_1().min_h(0).relative().child(this.detail(t)))
+          .child(div().flex_1().min_h(0).relative().child(workFocused ? this.workDetail(t) : this.detail(t)))
           .child(this.splitter(t, inspectH))));
-      const workCol = v_flex().flex_none().relative().w(lay.workWidth).h_full().min_h(0).overflow_hidden().border_l(1).border_color(this.colDragging?.side === "right" ? t.accent : t.border)
-        .child(h_flex().flex_none().h(30).px(10).gap(6).items_center().border_b(1).border_color(t.border)
-          .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.foreground).child(`工作区更改 & 提交 (${workTotal})`))
+      const workCol = v_flex().flex_none().relative().w(lay.workWidth).h_full().min_h(0).overflow_hidden().border_l(1).border_color(this.colDragging?.side === "right" ? t.accent : workFocused ? tint(t.accent, "66") : t.border)
+        .child(h_flex().flex_none().h(30).px(10).gap(6).items_center().border_b(1).border_color(workFocused ? tint(t.accent, "44") : t.border).when(workFocused, (x) => x.bg(tint(t.accent, "14")))
+          .child(div().flex_1().text_size(11.5).font_semibold().text_color(workFocused ? t.accent : t.foreground).child(`工作区更改 & 提交 (${workTotal})`))
           .when(this.status.unstaged.length > 0, (x) => x.child(this.button(t, "git-col-stage-all", CHROME("plus"), "暂存全部更改", (cx) => this.ask({ op: "stage", expect: { branch: this.status.branch } }, cx), { label: "全暂存" }))))
-        .child(div().flex_1().w_full().min_h(0).overflow_hidden().child(this.work(t)))
+        .child(v_flex().flex_1().w_full().min_h(0).overflow_hidden().child(this.work(t)))
         .child(this.colSplitter(t, "right", lay.workWidth));
       el.child(h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch().overflow_hidden()
         .when(lay.showRefColumn, (x) => x.child(v_flex().flex_none().relative().w(lay.refWidth).h_full().min_h(0).overflow_hidden().border_r(1).border_color(this.colDragging?.side === "left" ? t.accent : t.border)

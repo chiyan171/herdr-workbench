@@ -124,3 +124,64 @@ export function buildRemoteMenuPayload(remoteItem, heads = []) {
     local,
   };
 }
+
+// In 3-column wide mode, only auto-select HEAD/fallback when nothing is selected yet.
+// NEVER overwrite an explicit `{ kind: "work" }` selection back to HEAD.
+export function resolveWideSelection({ sel = null, detailClosed = false, headSha = null, fallbackSha = null } = {}) {
+  if (detailClosed || sel) return sel;
+  const sha = headSha || fallbackSha || null;
+  return sha ? { kind: "commit", sha } : null;
+}
+
+// Resolve `git-diff` source payload. Clicking a file in the right-hand Working Tree column
+// passes `forceWork: true` so it ALWAYS opens `{ kind: "work" }`, even while a commit or
+// stash is selected in the center graph.
+export function resolveDiffSource({
+  sel = null,
+  pair = null,
+  stashes = [],
+  commits = [],
+  index = null,
+  details = null,
+  forceWork = false,
+  short = (sha) => String(sha ?? "").slice(0, 7),
+  when = (t) => String(t ?? ""),
+} = {}) {
+  if (forceWork) return { kind: "work" };
+  if (!sel) return null;
+  if (pair) {
+    const { from, to } = pair;
+    const apart = details?.get?.(`${from.sha}..${to.sha}`)?.apart;
+    return {
+      kind: "compare",
+      from: from.sha,
+      to: to.sha,
+      title: `${short(from.sha)} → ${short(to.sha)}`,
+      sub: `${apart ? "Separate lines of history · " : ""}${from.subject} → ${to.subject}`,
+    };
+  }
+  if (sel.kind === "work") return { kind: "work" };
+  if (sel.kind === "stash") {
+    const stash = (Array.isArray(stashes) ? stashes : []).find((x) => x.sha === sel.sha);
+    return { kind: "stash", sha: sel.sha, title: stash?.subject ?? "Stash", sub: stash?.ref ?? "" };
+  }
+  const idx = index?.get?.(sel.sha);
+  const c = idx !== undefined ? commits[idx] : null;
+  if (!c) return null;
+  return {
+    kind: "commit",
+    sha: c.sha,
+    parent: c.parents?.[0] ?? null,
+    title: c.subject,
+    sub: `${short(c.sha)} · ${c.author} · ${when(c.time)}`,
+  };
+}
+
+// Hit-test the rightmost stage/unstage badge zone (`+`/`−`) on a virtualized file/dir row
+// using the outer list container's window-pixel bounds & local_position.
+export function isStageBadgeHit(boundsWidth, localX, zoom = 1, zonePx = 28) {
+  if (!Number.isFinite(boundsWidth) || boundsWidth <= 0) return false;
+  if (!Number.isFinite(localX) || localX < 0) return false;
+  const z = Number(zoom) > 0 ? Number(zoom) : 1;
+  return (boundsWidth - localX) / z <= zonePx;
+}

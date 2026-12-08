@@ -170,6 +170,25 @@ if (!gpMainSrc.includes("buildRemoteMenuPayload(") || gpMainSrc.includes('kind: 
 if (gpMainSrc.includes("git-graph-branch-")) {
   fail(gpMainRel, 1, "LINT-GIT-1", "git-panel/main.js pill() inside v_virtual_list must not assign .id()");
 }
+if (!gpMainSrc.includes("forceWork: true")) {
+  fail(gpMainRel, 1, "LINT-GIT-1", "git-panel/main.js work() file click must pass { forceWork: true } to show()");
+}
+if (!gpMainSrc.includes("resolveWideSelection(") || gpMainSrc.includes('!this.detailClosed && (!this.sel || this.sel.kind === "work")')) {
+  fail(gpMainRel, 1, "LINT-GIT-1", "git-panel/main.js wide mode must use resolveWideSelection() and never overwrite { kind: 'work' } back to HEAD");
+}
+// LINT-GPUI-4: GPUI v_virtual_list renderers forbid inline event handlers (throw during layout -> blank list)
+for (const methodName of ["virtualFileRow", "graphRow", "refRow"]) {
+  const re = new RegExp(`\\n  ${methodName}\\s*\\([^)]*\\)\\s*\\{`);
+  const m = gpMainSrc.match(re);
+  if (!m) continue;
+  const start = m.index + m[0].length;
+  const nextMethod = gpMainSrc.slice(start).search(/\n  [a-zA-Z_][a-zA-Z0-9_]*\s*\(/);
+  const body = nextMethod >= 0 ? gpMainSrc.slice(start, start + nextMethod) : gpMainSrc.slice(start);
+  const bad = body.match(/\.(on_click|on_mouse_down|on_mouse_up|on_hover|on_key_down|on_scroll_wheel)\s*\(/);
+  if (bad) {
+    fail(gpMainRel, lineAt(gpMainSrc, start + bad.index), "LINT-GPUI-4", `${methodName}() is called inside v_virtual_list and must not attach ${bad[0]} (GPUI throws in layout pass -> blank list)`);
+  }
+}
 const gpTreeRel = "overlay/mods/git-panel/tree.js";
 const gpTreeSrc = fs.readFileSync(path.join(REPO_ROOT, gpTreeRel), "utf8");
 if (!gpTreeSrc.includes("enumerable: false")) {
