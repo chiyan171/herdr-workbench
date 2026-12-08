@@ -162,16 +162,32 @@ export class ForgeController {
     this.lastCtx = ctx;
     const repo = this.effectiveRepo(ctx);
     const label = this.provider === "gitlab" ? "GitLab MR" : "GitHub PR";
-    this.loading = true;
+    // Instant <1ms SWR paint from RAM/disk cache before network fetch!
+    const cachedList = forge.peekCached(forge.listCacheKey(this.provider, { on: ctx.on, repo, state: this.state }));
+    if (Array.isArray(cachedList)) {
+      this.items = cachedList;
+      if (!this.selectedNum && cachedList.length > 0) this.selectedNum = cachedList[0].number;
+      if (this.selectedNum) {
+        const it = cachedList.find((x) => x.number === this.selectedNum);
+        const cachedDet = forge.peekCached(forge.viewCacheKey(this.provider, this.selectedNum, { cwd: ctx.root, on: ctx.on, repo: it?.repo || repo }));
+        if (cachedDet) this.detail = cachedDet;
+      }
+    }
+    const cachedMe = forge.peekCached(`me:${this.provider}:${ctx.on ?? ""}`);
+    if (cachedMe) this.me = cachedMe;
+    this.loading = this.items.length === 0 || force;
     this.error = null;
     cx.notify();
+    // Non-blocking readMe (never delays PR/MR list rendering!)
+    if (!this.me) {
+      cx.spawn(async (cx) => {
+        const me = await forge.readMe(this.provider, { cwd: ctx.root, on: ctx.on }).catch(() => "");
+        if (me && me !== this.me) { this.me = me; cx.notify(); }
+      });
+    }
     cx.spawn(async (cx) => {
       try {
-        const [me, items] = await Promise.all([
-          forge.readMe(this.provider, { cwd: ctx.root, on: ctx.on }),
-          forge.listItems(this.provider, { cwd: ctx.root, on: ctx.on, repo, state: this.state, force }),
-        ]);
-        this.me = me;
+        const items = await forge.listItems(this.provider, { cwd: ctx.root, on: ctx.on, repo, state: this.state, force });
         this.items = items;
         this.error = null;
         if (this.selectedNum && !items.some((x) => x.number === this.selectedNum)) {

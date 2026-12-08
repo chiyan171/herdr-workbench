@@ -352,6 +352,8 @@ export function filterCommitIndices(commits, { query = "", allowedShas = null } 
 export const WIDE3_MIN = 1040;
 export const WIDE2_MIN = 760;
 export const REF_COL_W = 230;
+export const REF_DRAG_MIN = 170;
+export const REF_DRAG_MAX = 460;
 export const WORK_MIN_W = 350;
 export const WORK_MAX_W = 460;
 export const WORK2_W = 340;
@@ -359,19 +361,28 @@ export const GRAPH_MIN_W = 340;
 export const WORK_DRAG_MIN = 280;
 export const GRAPH_DRAG_MIN = 280;
 
-export function computeGitLayout(width, refSidebar = true, customWorkWidth = null) {
+export function computeGitLayout(width, refSidebar = true, customWorkWidth = null, customRefWidth = null) {
   const w = Math.max(0, Math.round(Number(width) || 0));
-  const hasCustom = Number.isFinite(customWorkWidth) && customWorkWidth > 0;
+  const hasCustomWork = Number.isFinite(customWorkWidth) && customWorkWidth > 0;
+  const hasCustomRef = Number.isFinite(customRefWidth) && customRefWidth > 0;
   if (w >= WIDE3_MIN) {
-    const refWidth = refSidebar ? REF_COL_W : 0;
+    let refWidth = 0;
+    if (refSidebar) {
+      if (hasCustomRef) {
+        const maxRef = Math.max(REF_DRAG_MIN, Math.min(REF_DRAG_MAX, Math.round(w * 0.38), w - WORK_DRAG_MIN - GRAPH_DRAG_MIN));
+        refWidth = Math.max(REF_DRAG_MIN, Math.min(maxRef, Math.round(customRefWidth)));
+      } else {
+        refWidth = REF_COL_W;
+      }
+    }
     let workWidth;
-    if (hasCustom) {
+    if (hasCustomWork) {
       const maxWork = Math.max(WORK_DRAG_MIN, Math.min(Math.round(w * 0.58), w - refWidth - GRAPH_DRAG_MIN));
       workWidth = Math.max(WORK_DRAG_MIN, Math.min(maxWork, Math.round(customWorkWidth)));
     } else {
       workWidth = Math.max(WORK_MIN_W, Math.min(WORK_MAX_W, Math.round(w * 0.30)));
       if (w - refWidth - workWidth < GRAPH_MIN_W) {
-        workWidth = Math.max(320, w - refWidth - GRAPH_MIN_W);
+        workWidth = Math.max(WORK_DRAG_MIN, w - refWidth - GRAPH_MIN_W);
       }
     }
     const graphWidth = Math.max(0, w - refWidth - workWidth);
@@ -379,7 +390,7 @@ export function computeGitLayout(width, refSidebar = true, customWorkWidth = nul
   }
   if (w >= WIDE2_MIN) {
     const maxWork = Math.max(WORK_DRAG_MIN, w - GRAPH_DRAG_MIN);
-    const workWidth = hasCustom ? Math.max(WORK_DRAG_MIN, Math.min(maxWork, Math.round(customWorkWidth))) : WORK2_W;
+    const workWidth = hasCustomWork ? Math.max(WORK_DRAG_MIN, Math.min(maxWork, Math.round(customWorkWidth))) : WORK2_W;
     const graphWidth = Math.max(0, w - workWidth);
     return { mode: "wide2", showWorkColumn: true, showRefColumn: false, refWidth: 0, graphWidth, workWidth };
   }

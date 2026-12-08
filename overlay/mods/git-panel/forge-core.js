@@ -356,9 +356,11 @@ export function buildForgeEnvPairs(provider, cfg) {
   const c = cfg && typeof cfg === "object" ? cfg : {};
   const pairs = [];
   if (provider === "github") {
+    pairs.push("GH_NO_UPDATE_NOTIFIER=1");
     if (c.host && c.host !== "github.com") pairs.push(`GH_HOST=${c.host}`);
     if (c.token) pairs.push(`GH_TOKEN=${c.token}`);
   } else if (provider === "gitlab") {
+    pairs.push("GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false");
     if (c.host) pairs.push(`GITLAB_HOST=${c.host}`);
     if (c.token) pairs.push(`GITLAB_TOKEN=${c.token}`);
   }

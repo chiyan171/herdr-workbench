@@ -35,6 +35,8 @@ import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
+const repoSnapCache = globalThis[Symbol.for("git-panel.repoSnap.v1")] ??= new Map();
+const lruSnapSet = (k, v) => { repoSnapCache.delete(k); repoSnapCache.set(k, v); if (repoSnapCache.size > 16) repoSnapCache.delete(repoSnapCache.keys().next().value); };
 
 const MOD = "git-panel";
 // The diff pane and the editor: what they read in shared state.
@@ -45,13 +47,13 @@ const CLAUDE = "#d97757";
 
 // The graph: a row's height, a column's width, the room left of the first column, and the
 // most columns drawn (a wider history is drawn with its last columns on top of each other).
-const ROW = 26, REF_ROW = 28, REF_SIDEBAR_W = 290, WIDE_MIN = 780, LANE = 12, PAD = 9, LANES = 9;
+const ROW = 26, REF_ROW = 28, LANE = 12, PAD = 9, LANES = 9;
 // In a row: the circle with the author's initials, and the least room the date has.
 const AVATAR = 16, AGO = 28;
 // The key of the row for what is not committed yet.
 const WORK = "WORK";
 // Commits read at first (fast initial render), and more with each "Load more".
-const PAGE = 300, MOST = 10000;
+const PAGE = 120, MOST = 10000;
 // Files listed for one commit, and uncommitted files drawn in one list.
 const FILES = 300;
 // The lower half's height, as a share of the panel's (`split`, dragged on the line above it,
@@ -218,9 +220,12 @@ export default class GitPanel extends View {
     this.split = split > 0 && split < 1 ? split : null;
     const savedWorkW = Number(localStorage.getItem("workWidth"));
     this.workWidth = Number.isFinite(savedWorkW) && savedWorkW >= 280 ? savedWorkW : null;
+    const savedRefW = Number(localStorage.getItem("refWidth"));
+    this.refWidth = Number.isFinite(savedRefW) && savedRefW >= 170 ? savedRefW : null;
     this.colDragging = null;
     this.worktrees = [];
     this.wtStamp = "";
+    this.prewarmedKey = "";
     this.surveys = new Map();
     this.bad = new Set();
     this.drafts = new Map();
@@ -393,18 +398,46 @@ export default class GitPanel extends View {
     }));
   }
 
+  hydrateSnap(context) {
+    const snap = repoSnapCache.get(context);
+    if (!snap) return false;
+    this.root = snap.root; this.on = snap.on; this.common = snap.common; this.state = snap.state; this.error = null;
+    this.status = snap.status; this.stats = snap.stats; this.remoteNames = snap.remoteNames;
+    this.heads = snap.heads; this.remotes = snap.remotes; this.tags = snap.tags;
+    this.stashes = snap.stashes; this.worktrees = snap.worktrees;
+    this.commits = snap.commits; this.rows = snap.rows; this.pills = snap.pills; this.index = snap.index;
+    this.width = snap.width; this.more = snap.more; this.paged = snap.paged;
+    this.stamp = snap.stamp; this.stashStamp = snap.stashStamp; this.wtStamp = snap.wtStamp;
+    this.refsRev++; this.refPlanCache = null; this.graphFilterCache = null;
+    this.showDraft(JSON.stringify([snap.on ?? null, snap.root]));
+    return true;
+  }
+
+  saveSnap(context) {
+    if (!this.root) return;
+    lruSnapSet(context, {
+      root: this.root, on: this.on, common: this.common, state: this.state,
+      status: this.status, stats: this.stats, remoteNames: this.remoteNames,
+      heads: this.heads, remotes: this.remotes, tags: this.tags,
+      stashes: this.stashes, worktrees: this.worktrees,
+      commits: this.commits, rows: this.rows, pills: this.pills, index: this.index,
+      width: this.width, more: this.more, paged: this.paged,
+      stamp: this.stamp, stashStamp: this.stashStamp, wtStamp: this.wtStamp,
+    });
+  }
+
   refresh(cx) {
     if (this.loading) { this.again = true; return; }
     const { cwd, on } = this.where(), context = this.key();
     if (context !== this.context) {
       this.reset();
       this.context = context;
-      this.showDraft(null);
+      if (!this.hydrateSnap(context)) this.showDraft(null);
     }
     if (!cwd) { this.error = "No folder"; return; }
     this.loading = true; this.stale = false; this.last = Date.now();
     cx.spawn(async (cx) => {
-      try { await this.read(cwd, on, context); }
+      try { await this.read(cwd, on, context, cx); }
       catch (e) { if (this.key() === context) this.error = String(e?.message ?? e); }
       this.loading = false; this.cost = Date.now() - this.last;
       if (this.again) { this.again = false; this.stale = true; }
@@ -413,7 +446,7 @@ export default class GitPanel extends View {
     });
   }
 
-  async read(cwd, on, context) {
+  async read(cwd, on, context, cx) {
     const folder = this.folder(), chosen = this.choice[folder];
     const at = await ops.probe(chosen ?? cwd, on);
     if (this.key() !== context) return;
@@ -429,28 +462,28 @@ export default class GitPanel extends View {
     }
     this.survey(cwd, on, folder);
     const ask = (args) => exec("git", [...git.READ, ...args], { cwd: at.root, on });
-    const [status, refs, stashes, remotes, worktreesRes, unstaged, staged] = await Promise.all([
+    const limit = this.limit;
+    const cold = !this.stamp || at.root !== this.root;
+    const [status, refs, stashes, remotes, worktreesRes, coldLog] = await Promise.all([
       ask(git.statusArgs), ask(git.refArgs), ask(git.stashArgs), ask(["remote"]),
       ask(["worktree", "list", "--porcelain"]).catch(() => ({ code: 1, stdout: "" })),
-      ask(["diff", "--numstat", "-z", "--no-renames"]), ask(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
+      cold ? ask(git.logArgs(limit, true)).catch(() => null) : Promise.resolve(null),
     ]);
     if (status.code !== 0) throw new Error(status.stderr.trim() || "git status failed");
     if (this.key() !== context) return;
     const st = git.parseStatus(status.stdout), dirty = st.staged.length + st.unstaged.length > 0;
-    // The page asked for when this read began: "Load more" may ask for the next one meanwhile.
-    const limit = this.limit;
     const logStamp = `${git.hash(refs.stdout)}:${st.oid}:${st.branch}:${limit}`;
     const stashStamp = String(git.hash(stashes.stdout));
     const wtStamp = String(git.hash(worktreesRes?.stdout ?? ""));
-    let log = null;
-    if (logStamp !== this.stamp || at.root !== this.root) {
+    let log = coldLog;
+    if (!log && (logStamp !== this.stamp || at.root !== this.root)) {
       log = await ask(git.logArgs(limit, Boolean(st.oid)));
       if (this.key() !== context) return;
     }
     this.root = at.root; this.on = on; this.common = at.common; this.state = at.state; this.error = null;
     this.showDraft(JSON.stringify([on ?? null, at.root]));
     this.status = st;
-    this.stats = { unstaged: git.parseNumstat(unstaged.stdout), staged: git.parseNumstat(staged.stdout) };
+    if (!dirty) this.stats = { unstaged: {}, staged: {} };
     this.remoteNames = remotes.stdout.split("\n").filter(Boolean);
     if (stashStamp !== this.stashStamp || log) {
       this.stashes = git.parseStashes(stashes.stdout);
@@ -475,6 +508,20 @@ export default class GitPanel extends View {
     } else {
       // Fast path: ONLY dirty changed -> update WORK row in <0.1ms with 0 git log & 0 parseRefs!
       this.updateWorkRow(dirty);
+    }
+    this.saveSnap(context);
+    if (dirty && cx) {
+      const rRoot = at.root;
+      cx.spawn(async (cx) => {
+        const [u, s] = await Promise.all([
+          st.unstaged.length ? ask(["diff", "--numstat", "-z", "--no-renames"]).catch(() => ({ stdout: "" })) : Promise.resolve({ stdout: "" }),
+          st.staged.length ? ask(["diff", "--cached", "--numstat", "-z", "--no-renames"]).catch(() => ({ stdout: "" })) : Promise.resolve({ stdout: "" }),
+        ]);
+        if (this.key() !== context || this.root !== rRoot) return;
+        this.stats = { unstaged: git.parseNumstat(u.stdout), staged: git.parseNumstat(s.stdout) };
+        this.saveSnap(context);
+        cx.notify();
+      });
     }
     // What was selected may be gone: a commit rewritten, the last change committed.
     if (this.offer && this.offer.branch !== st.branch) this.offer = null;
@@ -1874,37 +1921,45 @@ export default class GitPanel extends View {
     cx.notify();
   }
 
-  colSplitter(t, curWidth) {
-    return div().id("git-work-split").absolute().top(0).bottom(0).left(-4).w(7).cursor_col_resize()
+  colSplitter(t, side, curWidth) {
+    const isLeft = side === "left";
+    const el = div().id(isLeft ? "git-ref-split" : "git-work-split").absolute().top(0).bottom(0).w(7).cursor_col_resize()
       .hover((s) => s.bg(tint(t.accent, "35")))
       .on_mouse_down("left", (e, cx) => {
         cx.stop_propagation();
         if (e.click_count > 1) {
-          this.workWidth = null;
-          this.remember("workWidth", "");
+          if (isLeft) { this.refWidth = null; this.remember("refWidth", ""); }
+          else { this.workWidth = null; this.remember("workWidth", ""); }
           this.colDragging = null;
           cx.notify();
           return;
         }
-        this.colDragging = { x: e.position.x, from: curWidth };
+        this.colDragging = { side, x: e.position.x, from: curWidth };
         cx.notify();
       });
+    return isLeft ? el.right(-4) : el.left(-4);
   }
 
   dragCol(m, zoom, wide, cx) {
     const d = this.colDragging;
     if (!d) return;
     if (m.pressed_button !== "left") { this.dropCol(cx); return; }
-    const want = d.from + (d.x - m.position.x) / zoom;
-    const clamped = computeGitLayout(wide, this.refSidebar, want);
-    this.workWidth = clamped.workWidth;
+    if (d.side === "left") {
+      const want = d.from + (m.position.x - d.x) / zoom;
+      this.refWidth = computeGitLayout(wide, true, this.workWidth, want).refWidth;
+    } else {
+      const want = d.from + (d.x - m.position.x) / zoom;
+      this.workWidth = computeGitLayout(wide, this.refSidebar, want, this.refWidth).workWidth;
+    }
     cx.notify();
   }
 
   dropCol(cx) {
-    if (!this.colDragging) return;
+    const d = this.colDragging;
+    if (!d) return;
     this.colDragging = null;
-    if (this.workWidth !== null) this.remember("workWidth", String(this.workWidth));
+    if (d.side === "left" && this.refWidth !== null) this.remember("refWidth", String(this.refWidth));
+    if (d.side === "right" && this.workWidth !== null) this.remember("workWidth", String(this.workWidth));
     cx.notify();
   }
 
@@ -1931,7 +1986,7 @@ export default class GitPanel extends View {
     const t = theme();
     // The size comes in the window's pixels: at a zoom, more of them than the panel's own.
     const zoom = Number(settings()?.zoom) || 1, tall = (this.size?.height ?? 700) / zoom, wide = (this.size?.width ?? 0) / zoom;
-    const lay = computeGitLayout(wide, this.refSidebar, this.workWidth);
+    const lay = computeGitLayout(wide, this.refSidebar, this.workWidth, this.refWidth);
     const isWide = lay.showWorkColumn;
     const lower = this.lower(tall);
     if (shown) this.syncModels(cx);
@@ -1965,7 +2020,15 @@ export default class GitPanel extends View {
       this.forgeRemotesRoot = remKey;
       this.after(cx, async (cx) => {
         const rem = await forgeCli.readRemotes(rRoot, rOn);
-        if (this.forgeRemotesRoot === remKey) { this.forgeRemotes = rem; cx.notify(); }
+        if (this.forgeRemotesRoot === remKey) {
+          this.forgeRemotes = rem;
+          cx.notify();
+          if (this.prewarmedKey !== remKey) {
+            this.prewarmedKey = remKey;
+            await cx.sleep(350);
+            if (this.forgeRemotesRoot === remKey) forgeCli.prewarmForge?.(rRoot, rOn, rem);
+          }
+        }
       });
     }
     if (!this.root) el.child(div().p(14).text_color(t.dim).child(this.error ?? (this.loading ? "Reading the repository…" : "No folder")));
@@ -1991,14 +2054,16 @@ export default class GitPanel extends View {
               .tooltip("关闭详情").on_click((_e, cx) => { this.pick({ kind: "work" }); cx.notify(); }).child("✕")))
           .child(div().flex_1().min_h(0).relative().child(this.detail(t)))
           .child(this.splitter(t, inspectH))));
-      const workCol = v_flex().flex_none().relative().w(lay.workWidth).h_full().min_h(0).overflow_hidden().border_l(1).border_color(this.colDragging ? t.accent : t.border)
+      const workCol = v_flex().flex_none().relative().w(lay.workWidth).h_full().min_h(0).overflow_hidden().border_l(1).border_color(this.colDragging?.side === "right" ? t.accent : t.border)
         .child(h_flex().flex_none().h(30).px(10).gap(6).items_center().border_b(1).border_color(t.border)
           .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.foreground).child(`工作区更改 & 提交 (${workTotal})`))
           .when(this.status.unstaged.length > 0, (x) => x.child(this.button(t, "git-col-stage-all", CHROME("plus"), "暂存全部更改", (cx) => this.ask({ op: "stage", expect: { branch: this.status.branch } }, cx), { label: "全暂存" }))))
         .child(div().flex_1().w_full().min_h(0).overflow_hidden().child(this.work(t)))
-        .child(this.colSplitter(t, lay.workWidth));
+        .child(this.colSplitter(t, "right", lay.workWidth));
       el.child(h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch().overflow_hidden()
-        .when(lay.showRefColumn, (x) => x.child(v_flex().flex_none().w(lay.refWidth).h_full().min_h(0).overflow_hidden().border_r(1).border_color(t.border).child(this.refs(t, lay.refWidth))))
+        .when(lay.showRefColumn, (x) => x.child(v_flex().flex_none().relative().w(lay.refWidth).h_full().min_h(0).overflow_hidden().border_r(1).border_color(this.colDragging?.side === "left" ? t.accent : t.border)
+          .child(this.refs(t, lay.refWidth))
+          .child(this.colSplitter(t, "left", lay.refWidth))))
         .child(centerPane)
         .child(workCol));
     } else {

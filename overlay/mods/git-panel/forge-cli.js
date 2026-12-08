@@ -6,15 +6,69 @@ import {
   extractLocalForgeDefaults, normalizeForgeConfig, normalizeGithubPr, normalizeGitlabMr,
 } from "./forge-core.js";
 
-const TTL_MS = 30000;
+const TTL_MS = 180000;        // 3 min fresh SWR cache
+const ME_TTL_MS = 600000;     // 10 min cached username
+const STALE_MAX_MS = 1800000; // 30 min stale-usable for <1ms instant paint
 const TIMEOUT = 25000;
 
-const cache = new Map();
-const inFlight = new Map();
-const binCache = { gh: null, glab: null };
+const cache = globalThis[Symbol.for("git-panel.forgeCache.v1")] ??= new Map();
+const inFlight = globalThis[Symbol.for("git-panel.forgeInFlight.v1")] ??= new Map();
+const binCache = globalThis[Symbol.for("git-panel.forgeBins.v1")] ??= { gh: null, glab: null };
 let forgeCfgCache = null;
+let diskHydrated = Boolean(globalThis[Symbol.for("git-panel.forgeDiskLoaded.v1")]);
+let diskSaveTimer = null;
 
 const cfgPath = () => `${appHome()}/data/git-panel/forge-config.json`;
+const cachePath = () => `${appHome()}/data/git-panel/forge-cache.json`;
+
+async function hydrateDiskCache() {
+  if (diskHydrated) return;
+  diskHydrated = true;
+  globalThis[Symbol.for("git-panel.forgeDiskLoaded.v1")] = true;
+  try {
+    const raw = await readTextFile(cachePath());
+    if (!raw) return;
+    const obj = JSON.parse(raw);
+    const now = Date.now();
+    for (const [k, entry] of Object.entries(obj || {})) {
+      if (!entry || typeof entry.at !== "number" || now - entry.at > STALE_MAX_MS) continue;
+      if (!cache.has(k)) cache.set(k, entry);
+    }
+  } catch {}
+}
+
+function scheduleDiskCacheSave() {
+  if (diskSaveTimer) return;
+  diskSaveTimer = setTimeout(async () => {
+    diskSaveTimer = null;
+    try {
+      const out = {};
+      const now = Date.now();
+      let count = 0;
+      for (const [k, entry] of cache.entries()) {
+        if (count >= 40) break;
+        if (!entry || now - entry.at > STALE_MAX_MS) continue;
+        if (k.startsWith("list:") || k.startsWith("me:")) { out[k] = entry; count++; }
+      }
+      await mkdir(`${appHome()}/data/git-panel`, { recursive: true }).catch(() => {});
+      await writeTextFile(cachePath(), JSON.stringify(out), null);
+    } catch {}
+  }, 500);
+}
+
+export function listCacheKey(provider, { on, repo = "", state = "open" } = {}) {
+  return `list:${provider}:${on ?? ""}:${repo || "__GLOBAL__"}:${state}`;
+}
+
+export function viewCacheKey(provider, number, { cwd, on, repo = "" } = {}) {
+  return `view:${provider}:${on ?? ""}:${repo || cwd}:${number}`;
+}
+
+export function peekCached(key) {
+  const hit = cache.get(key);
+  if (!hit || Date.now() - hit.at > STALE_MAX_MS) return null;
+  return hit.val;
+}
 
 export async function detectLocalForgeDefaults() {
   const h = home();
@@ -67,10 +121,11 @@ export async function saveForgeConfig(next) {
 async function findBin(name, on) {
   if (!on && binCache[name]) return binCache[name];
   if (on) return name;
-  for (const p of [`/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`, name]) {
-    const r = await exec(p, ["--version"], { timeout: 3000 }).catch(() => null);
+  for (const p of [`/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`]) {
+    const r = await exec("test", ["-x", p], { timeout: 1500 }).catch(() => null);
     if (r?.code === 0) { binCache[name] = p; return p; }
   }
+  binCache[name] = name;
   return name;
 }
 
@@ -104,13 +159,14 @@ export async function testForgeConnection(provider, cfg, { cwd, on } = {}) {
   }
 }
 
-function cached(key, fn, force = false) {
+function cached(key, fn, force = false, ttl = TTL_MS) {
   const hit = cache.get(key);
-  if (!force && hit && Date.now() - hit.at < TTL_MS) return Promise.resolve(hit.val);
+  if (!force && hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.val);
   if (inFlight.has(key)) return inFlight.get(key);
   const p = fn().then((val) => {
     cache.set(key, { val, at: Date.now() });
     if (cache.size > 120) cache.delete(cache.keys().next().value);
+    if (key.startsWith("list:") || key.startsWith("me:")) scheduleDiskCacheSave();
     return val;
   }).finally(() => inFlight.delete(key));
   inFlight.set(key, p);
@@ -130,6 +186,7 @@ export async function readRemotes(cwd, on) {
 }
 
 export async function readMe(provider, { cwd, on } = {}) {
+  await hydrateDiskCache();
   return cached(`me:${provider}:${on ?? ""}`, async () => {
     try {
       if (provider === "github") {
@@ -140,27 +197,28 @@ export async function readMe(provider, { cwd, on } = {}) {
       const u = JSON.parse(out || "{}");
       return String(u.username || u.name || "");
     } catch { return ""; }
-  });
+  }, false, ME_TTL_MS);
 }
 
 export async function listItems(provider, { cwd, on, repo = "", state = "open", force = false } = {}) {
-  const key = `list:${provider}:${on ?? ""}:${repo || "__GLOBAL__"}:${state}`;
+  await hydrateDiskCache();
+  const key = listCacheKey(provider, { on, repo, state });
   return cached(key, async () => {
     if (provider === "github") {
       if (repo) {
         const fields = "number,title,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,additions,deletions,changedFiles,mergeable,statusCheckRollup";
-        const args = ["pr", "list", "--state", state, "--limit", "50", "--json", fields, "--repo", repo];
+        const args = ["pr", "list", "--state", state, "--limit", "30", "--json", fields, "--repo", repo];
         const raw = JSON.parse((await runCli("github", args, { cwd, on })) || "[]");
         return (Array.isArray(raw) ? raw : []).map(normalizeGithubPr);
       }
-      const args = ["search", "prs", "--involves", "@me", "--limit", "40", "--json", "number,title,state,isDraft,author,updatedAt,url,repository,labels,commentsCount"];
+      const args = ["search", "prs", "--involves", "@me", "--limit", "30", "--json", "number,title,state,isDraft,author,updatedAt,url,repository,labels,commentsCount"];
       if (state === "open" || state === "closed") args.push("--state", state);
       else if (state === "merged") args.push("--merged");
       const raw = JSON.parse((await runCli("github", args, { cwd, on })) || "[]");
       return (Array.isArray(raw) ? raw : []).map(normalizeGithubPr);
     }
     if (repo) {
-      const args = ["mr", "list", "-F", "json", "--per-page", "50", "-R", repo];
+      const args = ["mr", "list", "-F", "json", "--per-page", "25", "-R", repo];
       if (state === "merged") args.push("--merged");
       else if (state === "closed") args.push("--closed");
       else if (state === "all") args.push("--all");
@@ -168,13 +226,23 @@ export async function listItems(provider, { cwd, on, repo = "", state = "open", 
       return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
     }
     const glState = state === "merged" ? "merged" : state === "closed" ? "closed" : state === "all" ? "all" : "opened";
-    const raw = JSON.parse((await runCli("gitlab", ["api", `merge_requests?scope=all&state=${glState}&per_page=40`], { cwd, on })) || "[]");
+    const raw = JSON.parse((await runCli("gitlab", ["api", `merge_requests?scope=all&state=${glState}&per_page=25`], { cwd, on })) || "[]");
     return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
   }, force);
 }
 
+export function prewarmForge(cwd, on, remotes) {
+  if (!cwd) return;
+  hydrateDiskCache().then(() => {
+    const ghRepo = remotes?.github?.spec || "";
+    const glRepo = remotes?.gitlab?.spec || "";
+    listItems("github", { cwd, on, repo: ghRepo, state: "open" }).catch(() => {});
+    listItems("gitlab", { cwd, on, repo: glRepo, state: "open" }).catch(() => {});
+  }).catch(() => {});
+}
+
 export async function viewItem(provider, number, { cwd, on, repo = "", force = false } = {}) {
-  const key = `view:${provider}:${on ?? ""}:${repo || cwd}:${number}`;
+  const key = viewCacheKey(provider, number, { cwd, on, repo });
   return cached(key, async () => {
     if (provider === "github") {
       const fields = "number,title,body,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,reviews,files,commits,additions,deletions,changedFiles,mergeable,statusCheckRollup";

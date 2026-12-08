@@ -167,15 +167,22 @@ test("RT5: parseWorktrees, Worktrees refs section, and customWorkWidth drag resi
   const filtered = buildRefRows({ worktrees: wts, scope: "worktrees", query: "feat", folded: {} });
   assert.equal(filtered.counts.worktrees, 1);
 
-  // Draggable Commit column width conservation & clamping across widths & drag values
+  // Dual-resizer (Left Refs + Right Commit) width conservation & clamping across all combinations
   for (const w of [760, 900, 1040, 1280, 1600, 2200]) {
     for (const refSidebar of [true, false]) {
-      for (const drag of [100, 280, 420, 650, 1200, 2000]) {
-        const lay = computeGitLayout(w, refSidebar, drag);
-        assert.equal(lay.showWorkColumn, true);
-        assert.equal(lay.refWidth + lay.graphWidth + lay.workWidth, w, `conservation failed at w=${w}, drag=${drag}`);
-        assert.ok(lay.workWidth >= 280, `workWidth=${lay.workWidth} < 280`);
-        assert.ok(lay.graphWidth >= 280, `graphWidth=${lay.graphWidth} < 280`);
+      for (const dragWork of [100, 280, 420, 650, 1200]) {
+        for (const dragRef of [null, 80, 170, 260, 420, 900]) {
+          const lay = computeGitLayout(w, refSidebar, dragWork, dragRef);
+          assert.equal(lay.showWorkColumn, true);
+          assert.equal(lay.refWidth + lay.graphWidth + lay.workWidth, w, `conservation failed at w=${w}, dragWork=${dragWork}, dragRef=${dragRef}`);
+          assert.ok(lay.workWidth >= 280, `workWidth=${lay.workWidth} < 280`);
+          assert.ok(lay.graphWidth >= 280, `graphWidth=${lay.graphWidth} < 280`);
+          if (w >= 1040 && refSidebar) {
+            assert.ok(lay.refWidth >= 170 && lay.refWidth <= 460, `refWidth=${lay.refWidth} out of [170, 460]`);
+          } else {
+            assert.equal(lay.refWidth, 0);
+          }
+        }
       }
     }
   }

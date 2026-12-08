@@ -240,12 +240,23 @@ test("GF7: extractLocalForgeDefaults parses Magpie MCP + glab/gh configs cleanly
   const pr = normalizeGithubPr({ number: 12, title: "Demo PR", url: "https://github.com/org/repo/pull/12" });
   assert.equal(pr.repo, "org/repo");
 
-  // Worktree ops & menu contract
+  // Worktree ops, dual resizers, SWR cache & zero-overhead CLI env invariants
   const gpDir = path.resolve("overlay/mods/git-panel");
   const opsJs = fs.readFileSync(path.join(gpDir, "ops.js"), "utf8");
   const menuJs = fs.readFileSync(path.join(gpDir, "menu.js"), "utf8");
+  const mainJs = fs.readFileSync(path.join(gpDir, "main.js"), "utf8");
+  const forgeCliJs = fs.readFileSync(path.join(gpDir, "forge-cli.js"), "utf8");
   for (const op of ["worktree-add", "worktree-remove", "worktree-lock", "worktree-unlock", "worktree-move", "worktree-prune", "worktree-repair"]) {
     assert.ok(opsJs.includes(`case "${op}":`), `ops.js missing ${op}`);
   }
   assert.ok(menuJs.includes('m.kind === "worktree"') && menuJs.includes("基于此创建 Worktree"), "menu.js must wire full worktree menu");
+  assert.ok(mainJs.includes("git-ref-split") && mainJs.includes("git-work-split"), "main.js must wire both left and right column resizers");
+  assert.ok(mainJs.includes("repoSnapCache") && mainJs.includes("hydrateSnap"), "main.js must hydrate repo snapshots synchronously");
+  assert.ok(!forgeCliJs.includes('["--version"]'), "forge-cli.js must not spawn slow --version probes");
+  assert.ok(forgeCliJs.includes("peekCached") && forgeCliJs.includes("prewarmForge"), "forge-cli.js must expose SWR peekCached & prewarmForge");
+
+  const glEnv = buildForgeEnvPairs("gitlab", { host: "git.corp.example" });
+  assert.ok(glEnv.includes("GLAB_CHECK_UPDATE=0") && glEnv.includes("GLAB_SEND_TELEMETRY=false"), "gitlab env must disable update checks & telemetry");
+  const ghEnv = buildForgeEnvPairs("github", {});
+  assert.ok(ghEnv.includes("GH_NO_UPDATE_NOTIFIER=1"), "github env must disable update notifier");
 });
