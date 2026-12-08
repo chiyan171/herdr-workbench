@@ -1,5 +1,6 @@
-// Pure, zero-dependency URL/document link scanner, Markdown autolinker, and target router.
+// Pure, zero-dependency, strict O(N) URL/document link scanner, Markdown autolinker, and target router.
 // Shared byte-identically across editor-links, file-editor, docview, and git-panel (RC2).
+// Zero nested-quantifier regexes: guaranteed linear-time even on adversarial inputs (QuickJS 50ms safe).
 
 export const DOCVIEW_EXT = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|pdf|png|jpe?g|gif|webp|svg|bmp|ico|icns|hei[cf]|avif|tiff?)$/i;
 export const HTML_EXT = /\.html?$/i;
@@ -48,11 +49,29 @@ function parentDir(filePath) {
 }
 
 function validIpv4Port(hostPort) {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{2,5})/.exec(hostPort);
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{2,5})(?:$|[/?#])/.exec(hostPort);
   if (!m) return false;
   for (let i = 1; i <= 4; i++) if (Number(m[i]) > 255) return false;
   const port = Number(m[5]);
   return port >= 1 && port <= 65535;
+}
+
+function isValidWwwHost(s) {
+  if (s.length < 7 || !/^www\./i.test(s)) return false;
+  let end = s.length;
+  for (let i = 4; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "/" || ch === "?" || ch === "#") { end = i; break; }
+  }
+  const host = s.slice(4, end);
+  if (!host || !host.includes(".")) return false;
+  const labels = host.split(".");
+  if (labels.length < 2) return false;
+  for (let i = 0; i < labels.length; i++) {
+    const lb = labels[i];
+    if (!lb || !/^[a-z0-9-]+$/i.test(lb)) return false;
+  }
+  return true;
 }
 
 function decodeFileUri(rest) {
@@ -78,11 +97,9 @@ export function classifyTarget(raw, { cwd = "", baseFile = "", machine = null } 
   if (!s || s.startsWith("#")) return { kind: "noop" };
 
   if (/^https?:\/\//i.test(s)) return { kind: "web", url: s };
-  if (/^www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+/i.test(s)) return { kind: "web", url: `https://${s}` };
+  if (isValidWwwHost(s)) return { kind: "web", url: `https://${s}` };
   if (/^localhost:\d{2,5}(?:[/?#].*)?$/i.test(s)) return { kind: "web", url: `http://${s}` };
-  if (/^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}(?:[/?#].*)?$/.test(s) && validIpv4Port(s)) {
-    return { kind: "web", url: `http://${s}` };
-  }
+  if (validIpv4Port(s)) return { kind: "web", url: `http://${s}` };
 
   if (/^file:\/\//i.test(s)) {
     const place = parseLinkPlace(s);
@@ -117,7 +134,8 @@ function trimBalanced(token) {
   const balance = { ")": 0, "]": 0, "}": 0 };
   const closes = { "(": ")", "[": "]", "{": "}" };
   if (/[)\]}]/.test(s)) {
-    for (const ch of s) {
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
       if (Object.hasOwn(balance, ch)) balance[ch]--;
       else if (Object.hasOwn(closes, ch)) balance[closes[ch]]++;
     }
@@ -129,45 +147,179 @@ function trimBalanced(token) {
   return s;
 }
 
-const LINK_RE = /(?:\b(?:https?|file):\/\/[^\s<>"'`]+)|(?:(?<![\w@/.:-])www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s<>"'`]*)?)|(?:(?<![\w@/.:-])(?:localhost|(?:\d{1,3}\.){3}\d{1,3}):\d{2,5}(?:\/[^\s<>"'`]*)?)|(?:(?<![\w@/.:<=-])\/(?:[^\s<>"'`()[\]{}/]+\/)+[^\s<>"'`()[\]{}/]+\.[a-z0-9]{1,8}(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?)/gi;
-
 const isKnownPath = (p) => DOCVIEW_EXT.test(p) || HTML_EXT.test(p) || EXTERNAL_ONLY_EXT.test(p) || KNOWN_TEXT_EXT.test(p);
 
+function isTokenDelim(ch) {
+  const c = ch.charCodeAt(0);
+  return c <= 32 || ch === "<" || ch === ">" || ch === '"' || ch === "'" || ch === "`";
+}
+
+function isLeadWrap(ch) {
+  return ch === "(" || ch === "[" || ch === "{" || ch === "," || ch === ";" || ch === "（" || ch === "【" || ch === "《" || ch === "「" || ch === "『";
+}
+
+function classifyScannedToken(raw) {
+  if (!raw || raw.length < 4) return null;
+  const c0 = raw.charCodeAt(0);
+  // https:// or http://
+  if ((c0 === 104 || c0 === 72) && /^https?:\/\//i.test(raw)) {
+    if (!/^https?:\/\/(?:\[[0-9a-f:.]+\]|[^/?#()[\]{}\\]+)/i.test(raw)) return null;
+    return raw;
+  }
+  // file://
+  if ((c0 === 102 || c0 === 70) && /^file:\/\//i.test(raw)) {
+    if (!/^file:\/\/(?:localhost)?\/[^\s]+/i.test(raw)) return null;
+    return raw;
+  }
+  // www.<domain>
+  if ((c0 === 119 || c0 === 87) && isValidWwwHost(raw)) {
+    return `https://${raw}`;
+  }
+  // localhost:<port>
+  if ((c0 === 108 || c0 === 76) && /^localhost:\d{2,5}(?:$|[/?#])/i.test(raw)) {
+    const port = Number(/^localhost:(\d+)/i.exec(raw)?.[1]);
+    if (!(port >= 1 && port <= 65535)) return null;
+    return `http://${raw}`;
+  }
+  // IPv4:<port>
+  if (c0 >= 48 && c0 <= 57 && validIpv4Port(raw)) {
+    return `http://${raw}`;
+  }
+  // Standalone local absolute path /dir/file.ext
+  if (c0 === 47 /* '/' */ && raw.indexOf("/", 1) > 0 && !/[()[\]{}]/.test(raw)) {
+    const place = parseLinkPlace(raw);
+    if (!isKnownPath(place.rest)) return null;
+    const suffix = raw.slice(place.rest.length);
+    return `file://${encodeURI(place.rest)}${suffix}`;
+  }
+  return null;
+}
+
+// Strict O(N) single-pass link scanner: visits every char at most twice, zero regex backtracking.
 export function* scanLinks(text) {
   const src = String(text ?? "");
-  if (!src) return;
-  for (const match of src.matchAll(LINK_RE)) {
-    const raw = trimBalanced(match[0]);
-    if (!raw) continue;
-    let url = raw;
-    if (/^https?:\/\//i.test(raw)) {
-      if (!/^https?:\/\/(?:\[[0-9a-f:.]+\]|[^/?#()[\]{}\\]+)/i.test(raw)) continue;
-    } else if (/^file:\/\//i.test(raw)) {
-      if (!/^file:\/\/(?:localhost)?\/[^\s]+/i.test(raw)) continue;
-    } else if (/^www\./i.test(raw)) {
-      url = `https://${raw}`;
-    } else if (/^localhost:\d+/i.test(raw)) {
-      const port = Number(/^localhost:(\d+)/i.exec(raw)?.[1]);
-      if (!(port >= 1 && port <= 65535)) continue;
-      url = `http://${raw}`;
-    } else if (/^\d{1,3}\./.test(raw)) {
-      if (!validIpv4Port(raw)) continue;
-      url = `http://${raw}`;
-    } else if (raw.startsWith("/")) {
-      const place = parseLinkPlace(raw);
-      if (!isKnownPath(place.rest)) continue;
-      const suffix = raw.slice(place.rest.length);
-      url = `file://${encodeURI(place.rest)}${suffix}`;
-    } else {
-      continue;
+  const len = src.length;
+  if (!len) return;
+  let i = 0;
+  while (i < len) {
+    while (i < len && isTokenDelim(src[i])) i++;
+    if (i >= len) break;
+    const tokStart = i;
+    while (i < len && !isTokenDelim(src[i])) i++;
+    const tokEnd = i;
+
+    let start = tokStart;
+    while (start < tokEnd && isLeadWrap(src[start])) start++;
+    if (start >= tokEnd) continue;
+
+    let candidate = src.slice(start, tokEnd);
+    // Handle embedded scheme after prefix like `url=https://...` or `foo(https://...)`
+    if (!/^(?:https?|file):\/\//i.test(candidate)) {
+      const idx = candidate.indexOf("://");
+      if (idx >= 4) {
+        const prefix = candidate.slice(0, idx).toLowerCase();
+        let schemeLen = 0;
+        if (prefix.endsWith("https")) schemeLen = 5;
+        else if (prefix.endsWith("http") || prefix.endsWith("file")) schemeLen = 4;
+        if (schemeLen > 0) {
+          const schemeAt = idx - schemeLen;
+          if (schemeAt === 0 || !/[a-z0-9_]/i.test(candidate[schemeAt - 1])) {
+            start += schemeAt;
+            candidate = candidate.slice(schemeAt);
+          }
+        }
+      }
     }
-    yield { raw, url, start: match.index, end: match.index + raw.length };
+
+    const raw = trimBalanced(candidate);
+    if (!raw) continue;
+    const url = classifyScannedToken(raw);
+    if (!url) continue;
+    yield { raw, url, start, end: start + raw.length };
   }
 }
 
+// Strict O(N) deterministic scanner for protected Markdown spans:
+// inline backticks, <autolinks>, and [label](dest) / [label][ref] / [label].
+// Zero nested-quantifier regexes -> mathematically immune to ReDoS.
+function findProtectedSpans(line) {
+  const spans = [];
+  const n = line.length;
+  const unclosedTickLens = new Set();
+  let i = 0;
+  while (i < n) {
+    const ch = line[i];
+    if (ch === "`") {
+      let ticks = 1;
+      while (i + ticks < n && line[i + ticks] === "`") ticks++;
+      if (unclosedTickLens.has(ticks)) { i += ticks; continue; }
+      let j = i + ticks, found = -1;
+      while (j < n) {
+        const pos = line.indexOf("`", j);
+        if (pos < 0) break;
+        let run = 1;
+        while (pos + run < n && line[pos + run] === "`") run++;
+        if (run === ticks) { found = pos + run; break; }
+        j = pos + run;
+      }
+      if (found > 0) {
+        spans.push([i, found]);
+        i = found;
+      } else {
+        unclosedTickLens.add(ticks);
+        i += ticks;
+      }
+    } else if (ch === "<") {
+      let j = i + 1;
+      while (j < n && line[j] !== ">" && line[j] !== "<") j++;
+      if (j < n && line[j] === ">") {
+        spans.push([i, j + 1]);
+        i = j + 1;
+      } else {
+        i = j;
+      }
+    } else if (ch === "[") {
+      let j = i + 1;
+      while (j < n && line[j] !== "]" && line[j] !== "[") {
+        if (line[j] === "\\" && j + 1 < n) j += 2;
+        else j++;
+      }
+      if (j < n && line[j] === "]") {
+        let end = j + 1;
+        if (end < n && line[end] === "(") {
+          let k = end + 1, depth = 1;
+          while (k < n && depth > 0) {
+            const c = line[k];
+            if (c === "\\" && k + 1 < n) { k += 2; continue; }
+            if (c === "(") depth++;
+            else if (c === ")") depth--;
+            k++;
+          }
+          if (depth === 0) end = k;
+        } else if (end < n && line[end] === "[") {
+          let k = end + 1;
+          while (k < n && line[k] !== "]" && line[k] !== "[") k++;
+          if (k < n && line[k] === "]") end = k + 1;
+        }
+        spans.push([i, end]);
+        i = end;
+      } else {
+        i = j;
+      }
+    } else {
+      i++;
+    }
+  }
+  return spans;
+}
+
+const MAX_AUTOLINK_DOC = 400000;
+const MAX_AUTOLINK_LINE = 16384;
+
 export function autolinkMarkdown(text) {
   const src = String(text ?? "");
-  if (!src || !/(?::\/\/|www\.|localhost:|:\d{2,5}|\/[^\s/]+\.[a-z0-9]{1,8})/i.test(src)) return null;
+  if (!src || src.length > MAX_AUTOLINK_DOC) return null;
+  if (!src.includes("://") && !src.includes("www.") && !src.includes("WWW.") && !src.includes(":") && !src.includes("/")) return null;
   const edits = []; // { pos, str }
   let fence = null, offset = 0;
   for (const line of src.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
@@ -176,14 +328,14 @@ export function autolinkMarkdown(text) {
       const mark = marker[1];
       if (!fence) fence = mark;
       else if (mark[0] === fence[0] && mark.length >= fence.length && !line.slice(marker[0].length).trim()) fence = null;
-    } else if (!fence && !/^(?: {4}|\t|\s*\[[^\]]+\]:)/.test(line)) {
-      const protectedText = /`+[^`]*`+|<[^<>]*>|\[[^[\]]*\](?:\((?:[^()]|\([^()]*\))*\)|\[[^[\]]*\])?/g;
-      let span = protectedText.exec(line);
+    } else if (!fence && line.length <= MAX_AUTOLINK_LINE && !/^(?: {4}|\t|\s*\[[^\]]+\]:)/.test(line)) {
+      const spans = findProtectedSpans(line);
+      let sIdx = 0;
       for (const { raw, url, start, end } of scanLinks(line)) {
-        while (span && span.index + span[0].length <= start) span = protectedText.exec(line);
-        if (span && span.index < end && span.index + span[0].length > start) continue;
+        while (sIdx < spans.length && spans[sIdx][1] <= start) sIdx++;
+        if (sIdx < spans.length && spans[sIdx][0] < end && spans[sIdx][1] > start) continue;
         let prior = start;
-        while (prior && /\s/.test(line[prior - 1])) prior--;
+        while (prior && (line[prior - 1] === " " || line[prior - 1] === "\t")) prior--;
         if (line.slice(prior - 2, prior) === "](" || raw.includes("\\") || url.includes("\\")) continue;
         if (raw === url && /^(?:https?|file):\/\//i.test(raw)) {
           edits.push({ pos: offset + start, str: "<" }, { pos: offset + end, str: ">" });

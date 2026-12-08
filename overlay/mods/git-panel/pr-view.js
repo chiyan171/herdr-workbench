@@ -66,7 +66,8 @@ export class ForgeController {
     this.loadedKey = "";
     this.loadGen = 0;
     this.previewMode = "preview"; // preview | raw
-    this._mdCache = new Map();
+    this._richCache = new Map();
+    this.commentsLimit = 30;
     this.attachState = new Map(); // url -> { status, localPath, relPath, error }
 
     this.searchInput = InputState.new({ placeholder: provider === "gitlab" ? "搜索 !MR 标题/作者/分支…" : "搜索 #PR 标题/作者/分支…" });
@@ -348,6 +349,7 @@ export class ForgeController {
     const item = this.items.find((x) => x.key === itemKey);
     if (!item) return;
     this.selectedKey = item.key;
+    this.commentsLimit = 30;
     this.creating = false;
     this.mergeConfirm = false;
     this.diffPreview = "";
@@ -373,14 +375,19 @@ export class ForgeController {
     });
   }
 
-  cachedMd(raw) {
+  cachedRich(raw, itemCtx) {
     const s = String(raw ?? "");
-    if (this._mdCache.has(s)) return this._mdCache.get(s);
-    const norm = normalizeForgeMarkdown(s);
-    const out = autolinkMarkdown(norm)?.text ?? norm;
-    this._mdCache.set(s, out);
-    if (this._mdCache.size > 64) this._mdCache.delete(this._mdCache.keys().next().value);
-    return out;
+    const capped = s.length > 32768 ? s.slice(0, 32768) + "\n\n…（内容过长，已截断显示）" : s;
+    const k = `${capped}\0${itemCtx?.repo || ""}\0${itemCtx?.webUrl || ""}`;
+    const hit = this._richCache.get(k);
+    if (hit) return hit;
+    const norm = normalizeForgeMarkdown(capped);
+    const md = autolinkMarkdown(norm)?.text ?? norm;
+    const atts = extractForgeAttachments(capped, itemCtx);
+    const val = { md, atts };
+    this._richCache.set(k, val);
+    if (this._richCache.size > 512) this._richCache.delete(this._richCache.keys().next().value);
+    return val;
   }
 
   openRichLink(rawUrl, atts, ctx, cx) {
@@ -497,7 +504,7 @@ export class ForgeController {
   renderRichBlock(t, id, rawText, itemCtx, ctx, cx) {
     const text = String(rawText ?? "").trim();
     if (!text) return div().text_size(12).text_color(t.dim).child("(无内容)");
-    const atts = extractForgeAttachments(text, itemCtx);
+    const { md, atts } = this.cachedRich(text, itemCtx);
     const images = atts.filter((a) => a.isImage);
     const kindLabel = (k) => k === "image" ? "图片" : k === "doc" ? "文档" : k === "html" ? "网页" : k === "text" ? "文本" : k === "media" ? "媒体" : "附件";
     const block = v_flex().w_full().min_w(0).gap(6);
@@ -505,7 +512,7 @@ export class ForgeController {
       block.child(div().text_size(11.5).text_color(t.foreground).child(text.slice(0, 8000)));
     } else {
       block.child(div().w_full().min_w(0).text_size(12).text_color(t.foreground)
-        .child(TextView.markdown(id, this.cachedMd(text)).selectable(true)
+        .child(TextView.markdown(id, md).selectable(true)
           .on_link_click((url, cx) => this.openRichLink(url, atts, ctx, cx))));
     }
     if (this.previewMode === "preview" && images.length > 0) {
@@ -831,13 +838,18 @@ export class ForgeController {
               .child(this.renderRichBlock(t, `fg-body-${it.key}`, it.body, itemCtx, ctx, cx)))
             .child(v_flex().flex_none().gap(6)
               .child(div().text_size(11).font_semibold().text_color(t.muted).child(`讨论与评审 (${it.discussions?.length ?? 0})`))
-              .children((it.discussions ?? []).map((cm, idx) =>
+              .children((it.discussions ?? []).slice(0, this.commentsLimit).map((cm, idx) =>
                 v_flex().id(`fg-cm-${idx}`).flex_none().p(8).gap(4).rounded(6).bg(t.raised).border_1().border_color(t.border)
                   .child(h_flex().gap(6).items_center()
                     .child(div().text_size(11).font_semibold().text_color(t.foreground).child(`@${cm.author}`))
                     .when(Boolean(cm.reviewState), (x) => x.child(div().px(4).rounded(3).bg(tint(t.accent, "22")).text_size(9.5).text_color(t.accent).child(cm.reviewState)))
                     .child(div().text_size(10).text_color(t.dim).child(formatShortAge(cm.createdAt))))
-                  .child(this.renderRichBlock(t, `fg-cm-md-${it.key}-${idx}`, cm.body, itemCtx, ctx, cx)))))
+                  .child(this.renderRichBlock(t, `fg-cm-md-${it.key}-${idx}`, cm.body, itemCtx, ctx, cx))))
+              .when((it.discussions?.length ?? 0) > this.commentsLimit, (x) => x.child(actBtn(
+                `fg-cm-more-${it.key}`,
+                `展开更多讨论（已显示 ${this.commentsLimit}/${it.discussions.length}）`,
+                () => { this.commentsLimit += 30; },
+              ))))
             .child(v_flex().flex_none().gap(6)
               .child(Textarea.new(this.commentInput).w_full().h(64).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground))
               .child(h_flex().gap(6)

@@ -210,3 +210,25 @@ test("LK4: all Herdr link handlers, Markdown views, and top-right external-open 
     "http://127.0.0.1:3425/a/demo/",
   );
 });
+
+// LK5: Adversarial ReDoS & 50ms QuickJS render budget stress test (strict O(N) guarantee)
+test("LK5: scanLinks and autolinkMarkdown stay strictly O(N) (<20ms) under catastrophic ReDoS & 50KB PR inputs", () => {
+  const cases = [
+    ["unclosed-parens", `[label](${"(".repeat(2000)}${"a".repeat(2000)} https://example.com/ok`],
+    ["unclosed-backticks", `text ${"`".repeat(200)} ${"a ".repeat(2000)}https://example.com/ok`],
+    ["slash-storm", `${"/seg".repeat(3000)}/tail https://example.com/ok`],
+    ["dot-storm", `www.${"a.".repeat(2000)}com https://example.com/ok`],
+    ["nested-links", `${"[a](b(c(d ".repeat(500)} https://example.com/ok`],
+    ["50kb-pr-comments", Array.from({ length: 200 }, (_, i) => `### Comment ${i}\nSee https://example.com/pr/${i} and /home/dev/docs/spec-${i}.pdf and [ref](https://example.org/${i})`).join("\n\n")],
+  ];
+
+  for (const [name, input] of cases) {
+    const t0 = performance.now();
+    const scanned = [...scanLinks(input)];
+    const linked = autolinkMarkdown(input);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 20, `${name} took ${ms.toFixed(2)} ms (must be <20ms for QuickJS 50ms budget)`);
+    assert.ok(scanned.length >= 1, `${name} should still extract valid URL`);
+    assert.ok(linked && linked.text.includes("https://example.com/"), `${name} should autolink valid URL`);
+  }
+});

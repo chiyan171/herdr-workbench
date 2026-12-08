@@ -81,6 +81,13 @@ for (const mod of mods) {
     for (const m of src.matchAll(/Scrollbar\.(?:vertical|horizontal)\([^)]*\)\.track_scroll\(/g)) {
       fail(rel, lineAt(src, m.index), "LINT-GPUI-2", "Scrollbar does not have .track_scroll() — use .viewport_from_layout().absolute().inset_0()");
     }
+
+    // LINT-PERF-1: Reject known QuickJS ReDoS nested-quantifier regexes (causes 50ms render interrupted)
+    if (isQuickJsMod) {
+      if (src.includes("(?:[^()]|\\([^()]*\\))*") || src.includes("`+[^`]*`+")) {
+        fail(rel, 1, "LINT-PERF-1", "Nested-quantifier ReDoS regex detected (causes QuickJS 50ms interrupted); use linear O(N) scanner");
+      }
+    }
   }
 }
 
