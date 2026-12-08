@@ -1,7 +1,7 @@
 // Self-contained Shadow-DOM Annotator Overlay v2 injected via CDP Runtime.addBinding.
 // CSP/sandbox-proof: uses adoptedStyleSheets (works even when <style> tags are blocked) + explicit inline display/pointer-events.
 
-export const OVERLAY_VERSION = 3;
+export const OVERLAY_VERSION = 4;
 
 export const OVERLAY_SCRIPT = `(() => {
   const VERSION = ${OVERLAY_VERSION};
@@ -11,6 +11,7 @@ export const OVERLAY_SCRIPT = `(() => {
   }
 
   const CSS_TEXT = \`
+    :host { all: initial !important; position: fixed !important; inset: 0 !important; z-index: 2147483647 !important; pointer-events: none !important; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif !important; font-size: 13px !important; line-height: 1.4 !important; color: #0f172a !important; text-align: left !important; }
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; }
     .hover-box { position:fixed; pointer-events:none; border:2px solid #2563eb; background:rgba(37,99,235,0.10); border-radius:4px; transition:all 35ms ease-out; }
     .hover-tag { position:absolute; top:-22px; left:0; background:#0f172a; color:#fff; font-size:11px; padding:2px 6px; border-radius:4px; white-space:nowrap; max-width:340px; overflow:hidden; text-overflow:ellipsis; }
@@ -190,7 +191,8 @@ export const OVERLAY_SCRIPT = `(() => {
 
     const ac = typeof AbortController === "function" ? new AbortController() : null;
     const sig = ac?.signal;
-    window.__herdrAnnotatorCleanup = () => { try { ac?.abort(); } catch {} };
+    let iframeObserver = null;
+    window.__herdrAnnotatorCleanup = () => { try { iframeObserver?.disconnect(); } catch {} try { ac?.abort(); } catch {} };
     window.__herdrAnnotatorVersion = VERSION;
     window.__herdrAnnotatorMountedVersion = VERSION;
     window.__herdrAnnotatorLoaded = true;
@@ -533,6 +535,15 @@ export const OVERLAY_SCRIPT = `(() => {
         syncChildFrames();
         return;
       }
+      if (d.__herdrChildPick === "shortcut") {
+        if (d.key === "AltA") window.__herdrAnnotatorSetVisibility(state.hidden || !state.open ? "expand" : "collapse");
+        else if (d.key === "Escape") {
+          if (state.pendingTextPt) closeTextPop();
+          else if (state.canvasOpen) { state.canvasOpen = false; applyVisibility(); }
+          else if (state.open) window.__herdrAnnotatorSetVisibility("collapse");
+        }
+        return;
+      }
       if (!state.open || state.mode !== "inspect" || state.canvasOpen) { hoverBox.style.display = "none"; return; }
       const fRect = frameEl ? frameEl.getBoundingClientRect() : { left: 0, top: 0 };
       if (d.__herdrChildPick === "leave") { hoverBox.style.display = "none"; return; }
@@ -561,6 +572,114 @@ export const OVERLAY_SCRIPT = `(() => {
         pushElementAnnotation(item);
       }
     }, sig ? { signal: sig } : undefined);
+
+    const boundSameOriginDocs = new WeakSet();
+    const boundIframeEls = new WeakSet();
+
+    function bindSameOriginIframe(frameEl, parentOffsetFn = () => ({ left: 0, top: 0 }), parentPrefix = "") {
+      if (!frameEl || frameEl.tagName !== "IFRAME") return;
+      if (!boundIframeEls.has(frameEl)) {
+        boundIframeEls.add(frameEl);
+        frameEl.addEventListener("load", () => {
+          bindSameOriginIframe(frameEl, parentOffsetFn, parentPrefix);
+          syncChildFrames();
+        }, sig ? { signal: sig } : undefined);
+      }
+      let subDoc = null, subWin = null;
+      try { subDoc = frameEl.contentDocument; subWin = frameEl.contentWindow; } catch { return; }
+      if (!subDoc || !subWin || boundSameOriginDocs.has(subDoc)) return;
+      boundSameOriginDocs.add(subDoc);
+      try { subWin.__herdrSameOriginBound = VERSION; } catch {}
+
+      const getOffset = () => {
+        const p = parentOffsetFn();
+        const r = frameEl.getBoundingClientRect();
+        return { left: p.left + r.left, top: p.top + r.top };
+      };
+      const framePrefix = parentPrefix ? parentPrefix + " >> " + cssSelector(frameEl) : cssSelector(frameEl);
+
+      subDoc.addEventListener("mousemove", (ev) => {
+        if (!state.open || state.mode !== "inspect" || state.canvasOpen) { hoverBox.style.display = "none"; hoverState = null; return; }
+        const hit = deepElementFromPoint(subDoc, ev.clientX, ev.clientY, host);
+        if (!hit || hit.opaqueIframe) { if (!hit) hoverBox.style.display = "none"; return; }
+        const off = getOffset();
+        const offX = off.left + (hit.offX || 0), offY = off.top + (hit.offY || 0);
+        const pref = hit.prefix ? framePrefix + " >> " + hit.prefix : framePrefix;
+        hoverState = { el: hit.el, offX, offY, prefix: pref, stack: [] };
+        showHoverBox(
+          { left: hit.rect.left + off.left, top: hit.rect.top + off.top, width: hit.rect.width, height: hit.rect.height },
+          hit.el.tagName.toLowerCase(), hit.el.id || "", typeof hit.el.className === "string" ? hit.el.className : "",
+        );
+      }, sig ? { capture: true, signal: sig } : true);
+
+      subDoc.addEventListener("mouseleave", () => {
+        if (state.open && state.mode === "inspect" && !state.canvasOpen) hoverBox.style.display = "none";
+      }, sig ? { signal: sig } : undefined);
+
+      const blockDown = (ev) => {
+        if (!state.open || state.mode !== "inspect" || state.canvasOpen) return;
+        ev.preventDefault(); ev.stopPropagation();
+      };
+      subDoc.addEventListener("mousedown", blockDown, sig ? { capture: true, signal: sig } : true);
+      subDoc.addEventListener("pointerdown", blockDown, sig ? { capture: true, signal: sig } : true);
+
+      subDoc.addEventListener("click", (ev) => {
+        if (!state.open || state.mode !== "inspect" || state.canvasOpen) return;
+        const hit = deepElementFromPoint(subDoc, ev.clientX, ev.clientY, host);
+        if (!hit || hit.opaqueIframe) return;
+        ev.preventDefault(); ev.stopPropagation();
+        const off = getOffset();
+        const chosen = hoverState?.el || hit.el;
+        const rawR = chosen.getBoundingClientRect();
+        const offX = hoverState ? hoverState.offX : (off.left + (hit.offX || 0));
+        const offY = hoverState ? hoverState.offY : (off.top + (hit.offY || 0));
+        const pref = hoverState ? hoverState.prefix : (hit.prefix ? framePrefix + " >> " + hit.prefix : framePrefix);
+        pushElementAnnotation(buildElementPayload(chosen, { left: rawR.left + offX, top: rawR.top + offY, width: rawR.width, height: rawR.height }, pref));
+      }, sig ? { capture: true, signal: sig } : true);
+
+      subDoc.addEventListener("wheel", (ev) => {
+        if (!state.open || state.mode !== "inspect" || state.canvasOpen || !ev.altKey) return;
+        if (stepHoverHierarchy(ev.deltaY < 0 ? -1 : 1)) { ev.preventDefault(); ev.stopPropagation(); }
+      }, sig ? { capture: true, passive: false, signal: sig } : { capture: true, passive: false });
+
+      subDoc.addEventListener("keydown", (ev) => {
+        if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.code === "KeyA") {
+          ev.preventDefault();
+          window.__herdrAnnotatorSetVisibility(state.hidden || !state.open ? "expand" : "collapse");
+        } else if (state.open && state.mode === "inspect" && !state.canvasOpen && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+          if (stepHoverHierarchy(ev.key === "ArrowUp" ? -1 : 1)) { ev.preventDefault(); ev.stopPropagation(); }
+        } else if (ev.key === "Escape") {
+          if (state.pendingTextPt) closeTextPop();
+          else if (state.canvasOpen) { state.canvasOpen = false; applyVisibility(); }
+          else if (state.open) window.__herdrAnnotatorSetVisibility("collapse");
+        }
+      }, sig ? { capture: true, signal: sig } : true);
+
+      subDoc.querySelectorAll("iframe").forEach((childF) => bindSameOriginIframe(childF, getOffset, framePrefix));
+    }
+
+    function scanAllIframes() {
+      document.querySelectorAll("iframe").forEach((f) => bindSameOriginIframe(f));
+      syncChildFrames();
+    }
+    window.__herdrAnnotatorScanIframes = scanAllIframes;
+    scanAllIframes();
+    try {
+      if (typeof MutationObserver === "function") {
+        iframeObserver = new MutationObserver(() => scanAllIframes());
+        iframeObserver.observe(document.documentElement, { childList: true, subtree: true });
+      }
+    } catch {}
+
+    const blockTopDown = (ev) => {
+      if (!state.open || state.mode !== "inspect" || state.canvasOpen) return;
+      if (ev.composedPath?.().includes(host)) return;
+      const hit = deepElementFromPoint(document, ev.clientX, ev.clientY, host);
+      if (!hit || hit.opaqueIframe) return;
+      ev.preventDefault(); ev.stopPropagation();
+    };
+    document.addEventListener("mousedown", blockTopDown, sig ? { capture: true, signal: sig } : true);
+    document.addEventListener("pointerdown", blockTopDown, sig ? { capture: true, signal: sig } : true);
 
     document.addEventListener("mousemove", (ev) => {
       if (!state.open || state.mode !== "inspect" || state.canvasOpen) { hoverBox.style.display = "none"; hoverState = null; return; }
@@ -704,12 +823,13 @@ export const OVERLAY_SCRIPT = `(() => {
     };
     document.addEventListener("DOMContentLoaded", () => { mount(); }, preAc ? { once: true, signal: preAc.signal } : { once: true });
   }
-  return "injected-v3";
+  return "injected-v4";
 })();`;
 
 export const CHILD_FRAME_PICKER_SCRIPT = `(() => {
   const VERSION = ${OVERLAY_VERSION};
   if (window === window.top) return "top-frame-skip";
+  if (window.__herdrSameOriginBound === VERSION) return "same-origin-handled";
   if (window.__herdrChildPickerVersion === VERSION) {
     try { window.top.postMessage({ __herdrChildPick: "hello" }, "*"); } catch {}
     return "child-already-loaded";
@@ -811,11 +931,27 @@ export const CHILD_FRAME_PICKER_SCRIPT = `(() => {
   }, sig ? { signal: sig } : undefined);
 
   document.addEventListener("keydown", (ev) => {
+    if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.code === "KeyA") {
+      ev.preventDefault();
+      try { window.top.postMessage({ __herdrChildPick: "shortcut", key: "AltA" }, "*"); } catch {}
+      return;
+    }
+    if (ev.key === "Escape") {
+      try { window.top.postMessage({ __herdrChildPick: "shortcut", key: "Escape" }, "*"); } catch {}
+      return;
+    }
     if (!active) return;
     if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
       if (stepHierarchy(ev.key === "ArrowUp" ? -1 : 1)) { ev.preventDefault(); ev.stopPropagation(); }
     }
   }, sig ? { capture: true, signal: sig } : true);
+
+  const blockChildDown = (ev) => {
+    if (!active) return;
+    ev.preventDefault(); ev.stopPropagation();
+  };
+  document.addEventListener("mousedown", blockChildDown, sig ? { capture: true, signal: sig } : true);
+  document.addEventListener("pointerdown", blockChildDown, sig ? { capture: true, signal: sig } : true);
 
   document.addEventListener("wheel", (ev) => {
     if (!active || !ev.altKey) return;

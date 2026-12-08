@@ -102,9 +102,15 @@ if (/if\s*\(window\.__herdrAnnotatorLoaded\)\s*\{\s*window\.__herdrAnnotatorTogg
 if (!overlaySrc.includes("__herdrAnnotatorMountedVersion") || !overlaySrc.includes("__herdrAnnotatorCleanup") || !overlaySrc.includes('querySelectorAll("#" + HOST_ID)')) {
   fail(overlayRel, 1, "LINT-OVERLAY-1", "Overlay must enforce strict DOM & listener singleton via __herdrAnnotatorMountedVersion, __herdrAnnotatorCleanup, and querySelectorAll cleanup");
 }
-// LINT-OVERLAY-2: Overlay must pierce Shadow DOM & OOPIF/sandboxed iframes + support hierarchy slicing
-if (!overlaySrc.includes("export const CHILD_FRAME_PICKER_SCRIPT") || !overlaySrc.includes("deepElementFromPoint") || !overlaySrc.includes("__herdrChildPick")) {
-  fail(overlayRel, 1, "LINT-OVERLAY-2", "Overlay must export CHILD_FRAME_PICKER_SCRIPT, implement deepElementFromPoint, and handle __herdrChildPick for OOPIF/sandboxed iframes");
+// LINT-OVERLAY-2: Overlay must pierce Shadow DOM, same-origin iframes & OOPIF/sandboxed iframes + isolate CSS
+if (
+  !overlaySrc.includes("export const CHILD_FRAME_PICKER_SCRIPT")
+  || !overlaySrc.includes("deepElementFromPoint")
+  || !overlaySrc.includes("bindSameOriginIframe")
+  || !overlaySrc.includes("all: initial !important")
+  || !overlaySrc.includes("__herdrChildPick")
+) {
+  fail(overlayRel, 1, "LINT-OVERLAY-2", "Overlay must export CHILD_FRAME_PICKER_SCRIPT, implement deepElementFromPoint + bindSameOriginIframe, isolate :host CSS, and handle __herdrChildPick");
 }
 
 // LINT-ARCH-2: Specific regression guards (pr-view selectedNum, file-explorer dead this.scroll)

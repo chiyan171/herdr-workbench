@@ -189,7 +189,7 @@ export async function createAnnotatorDaemon({
   dataRoot,
   homeDir = HOME,
   disableAutoAttach = false,
-  autoAttachMs = 1500,
+  autoAttachMs = 500,
 } = {}) {
   const capturesDir = path.join(dataRoot, "captures");
   const historyFile = path.join(dataRoot, "history.jsonl");
@@ -274,6 +274,7 @@ export async function createAnnotatorDaemon({
       pend.set(id, { res, rej });
       ws.send(JSON.stringify({ id, method, params }));
     });
+    let mainFrameId = null;
     ws.addEventListener("message", async (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
@@ -282,12 +283,27 @@ export async function createAnnotatorDaemon({
         msg.error ? p.rej(new Error(msg.error.message)) : p.res(msg.result);
         return;
       }
-      if (msg.method === "Page.frameNavigated" && !msg.params?.frame?.parentId) {
-        if (!hiddenTargets.has(target.id)) {
+      if (msg.method === "Runtime.executionContextCreated") {
+        const ctx = msg.params?.context;
+        const fid = ctx?.auxData?.frameId;
+        if (fid && ctx?.auxData?.isDefault && mainFrameId && fid !== mainFrameId) {
+          send("Runtime.evaluate", { contextId: ctx.id, expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+        }
+        return;
+      }
+      if (msg.method === "Page.frameNavigated") {
+        if (!msg.params?.frame?.parentId) {
+          mainFrameId = msg.params?.frame?.id || mainFrameId;
+          if (!hiddenTargets.has(target.id)) {
+            setTimeout(() => {
+              if (ws.readyState === 1 && !hiddenTargets.has(target.id)) {
+                send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
+              }
+            }, 120);
+          }
+        } else {
           setTimeout(() => {
-            if (ws.readyState === 1 && !hiddenTargets.has(target.id)) {
-              send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
-            }
+            if (ws.readyState === 1) send("Runtime.evaluate", { expression: "window.__herdrAnnotatorScanIframes?.()" }).catch(() => {});
           }, 120);
         }
         return;
@@ -336,6 +352,8 @@ export async function createAnnotatorDaemon({
 
     await send("Runtime.enable");
     await send("Page.enable");
+    const tree = await send("Page.getFrameTree").catch(() => null);
+    mainFrameId = tree?.frameTree?.frame?.id || null;
     await send("Page.setBypassCSP", { enabled: true }).catch(() => {});
     await send("Runtime.addBinding", { name: "__herdrAnnotatorBridge" });
     await send("Page.addScriptToEvaluateOnNewDocument", { source: OVERLAY_SCRIPT });
@@ -471,7 +489,10 @@ export async function createAnnotatorDaemon({
             const dUrl = (() => { try { return decodeURIComponent(uStr); } catch { return uStr; } })();
             return uStr.includes(matchText) || dUrl.includes(decodedMatch) || String(t.title || "").includes(decodedMatch);
           }) : null)
-          ?? (titleText ? tabs.find((t) => String(t.title || "").includes(titleText)) : null)
+          ?? (titleText ? tabs.find((t) => {
+            const tt = String(t.title || "");
+            return tt && (tt.includes(titleText) || titleText.includes(tt));
+          }) : null)
           ?? tabs[0];
         if (!target) return sendJson(404, { error: "未找到运行中的浏览器标签页，请先打开网页或 HTML" });
         if (mode === "hide") {
