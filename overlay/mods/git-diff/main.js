@@ -223,12 +223,66 @@ export default class GitDiff extends View {
     };
     let groups, from = null, range = null, head = null;
     if (s.kind === "work") {
-      const [staged, unstaged, fresh, branch, tip] = await Promise.all([
-        files("Staged", "staged", ["--cached"]), files("Not staged", "unstaged", []),
-        this.gitOf(req, ["ls-files", "--others", "--exclude-standard", "-z"]),
-        this.gitOf(req, ["symbolic-ref", "-q", "HEAD"]),
-        this.gitOf(req, ["rev-parse", "-q", "--verify", "HEAD"]),
-      ]);
+      let staged, unstaged, fresh, branch, tip;
+      let batchedOk = false;
+      if (req.on) {
+        try {
+          const b = `HERDR_GD_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+          const script = `B=$1; ROOT=$2; cd "$ROOT" || exit 1
+TMP=$(mktemp -d "\${TMPDIR:-/tmp}/herdr-gd.XXXXXX") || exit 1
+trap 'rm -rf "$TMP"' EXIT
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --name-status -z --cached > "$TMP/sn" 2>"$TMP/sn.err" & P1=$!
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --numstat -z --cached > "$TMP/ss" 2>/dev/null & P2=$!
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --name-status -z > "$TMP/un" 2>"$TMP/un.err" & P3=$!
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --numstat -z > "$TMP/us" 2>/dev/null & P4=$!
+git --no-optional-locks -c core.quotepath=false ls-files --others --exclude-standard -z > "$TMP/fr" 2>/dev/null & P5=$!
+git --no-optional-locks symbolic-ref -q HEAD > "$TMP/br" 2>/dev/null; BRC=$?
+git --no-optional-locks rev-parse -q --verify HEAD > "$TMP/tip" 2>/dev/null; TIPC=$?
+wait $P1; SNC=$?; wait $P2; wait $P3; UNC=$?; wait $P4 $P5
+printf '\\n%s:CODES\\n%s %s %s %s' "$B" "$SNC" "$UNC" "$BRC" "$TIPC"
+printf '\\n%s:SN_ERR\\n' "$B"; cat "$TMP/sn.err" 2>/dev/null || true
+printf '\\n%s:UN_ERR\\n' "$B"; cat "$TMP/un.err" 2>/dev/null || true
+printf '\\n%s:SN\\n' "$B"; cat "$TMP/sn" 2>/dev/null || true
+printf '\\n%s:SS\\n' "$B"; cat "$TMP/ss" 2>/dev/null || true
+printf '\\n%s:UN\\n' "$B"; cat "$TMP/un" 2>/dev/null || true
+printf '\\n%s:US\\n' "$B"; cat "$TMP/us" 2>/dev/null || true
+printf '\\n%s:FR\\n' "$B"; cat "$TMP/fr" 2>/dev/null || true
+printf '\\n%s:BR\\n' "$B"; cat "$TMP/br" 2>/dev/null || true
+printf '\\n%s:TIP\\n' "$B"; cat "$TMP/tip" 2>/dev/null || true
+printf '\\n%s:END\\n' "$B"`;
+          const r = await exec("sh", ["-c", script, "git-diff-work", b, req.root], { on: req.on, timeout: 25000 });
+          if (r.code === 0) {
+            const sec = new Map();
+            const parts = String(r.stdout ?? "").split(`\n${b}:`);
+            for (let i = 1; i < parts.length; i++) {
+              const nl = parts[i].indexOf("\n");
+              if (nl < 0) continue;
+              const tag = parts[i].slice(0, nl);
+              if (tag === "END") break;
+              sec.set(tag, parts[i].slice(nl + 1));
+            }
+            const [snc = 0, unc = 0, brc = 1, tipc = 1] = (sec.get("CODES") ?? "").trim().split(/\s+/).map(Number);
+            if (snc !== 0) throw new Error((sec.get("SN_ERR") ?? "").trim() || "git diff failed");
+            if (unc !== 0) throw new Error((sec.get("UN_ERR") ?? "").trim() || "git diff failed");
+            const sCounts = diff.parseNumstat(sec.get("SS") ?? "");
+            const uCounts = diff.parseNumstat(sec.get("US") ?? "");
+            staged = { id: "staged", label: "Staged", files: diff.parseNameStatus(sec.get("SN") ?? "").filter((f) => sCounts[f.path] || f.mark === "U").map((f) => ({ ...f, mark: f.mark === "U" ? "!" : f.mark, ...(sCounts[f.path] ?? {}) })) };
+            unstaged = { id: "unstaged", label: "Not staged", files: diff.parseNameStatus(sec.get("UN") ?? "").filter((f) => uCounts[f.path] || f.mark === "U").map((f) => ({ ...f, mark: f.mark === "U" ? "!" : f.mark, ...(uCounts[f.path] ?? {}) })) };
+            fresh = { stdout: sec.get("FR") ?? "" };
+            branch = { code: brc, stdout: sec.get("BR") ?? "" };
+            tip = { code: tipc, stdout: sec.get("TIP") ?? "" };
+            batchedOk = true;
+          }
+        } catch {}
+      }
+      if (!batchedOk) {
+        [staged, unstaged, fresh, branch, tip] = await Promise.all([
+          files("Staged", "staged", ["--cached"]), files("Not staged", "unstaged", []),
+          this.gitOf(req, ["ls-files", "--others", "--exclude-standard", "-z"]),
+          this.gitOf(req, ["symbolic-ref", "-q", "HEAD"]),
+          this.gitOf(req, ["rev-parse", "-q", "--verify", "HEAD"]),
+        ]);
+      }
       head = { branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : null,
         refs: [["HEAD", tip.code === 0 ? tip.stdout.trim() : null]] };
       for (const path of fresh.stdout.split("\0").filter(Boolean)) unstaged.files.push({ path, mark: "U" });

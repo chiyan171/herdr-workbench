@@ -31,9 +31,12 @@ import {
   isSlashControlCommand,
   isTerminalBusy,
   liveSessionKey,
+  machinesFingerprint,
   mergeParkedSessions,
+  nextRemoteBackoffMs,
   partitionBatchDelete,
   pickDefaultTargetSpaceId,
+  planRemoteMachineSync,
   prepareSessions,
   reconcileLiveTerminals,
   resolveActiveProjectDir,
@@ -1326,9 +1329,11 @@ test("SM22: multi-machine isolation, 4-CLI user vs subagent vs scheduled classif
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 
-  // 4. Host-contract assertions on overlay/mods/session-manager/main.js
+  // 4. Host-contract assertions on overlay/mods/session-manager/main.js (strict Space-following, zero manual sm-dev-bar)
   const smSrc = fs.readFileSync(new URL("../overlay/mods/session-manager/main.js", import.meta.url), "utf8");
-  assert.ok(smSrc.includes('id("sm-dev-bar")'), "session-manager must render multi-machine device bar sm-dev-bar");
+  assert.ok(!smSrc.includes('id("sm-dev-bar")'), "session-manager must strictly follow active Space (no manual sm-dev-bar)");
+  assert.ok(smSrc.includes('id("sm-remote-badge")'), "session-manager must render compact sm-remote-badge when on SSH Space");
+  assert.ok(smSrc.includes("curHostMachine !== this.selectedMachine"), "session-manager must follow active Space machine in both sidebar and standalone modes");
   assert.ok(smSrc.includes('id("sm-f-sched")') || smSrc.includes('pill("sm-f-sched"'), "session-manager must expose peer scheduled sessions toggle sm-f-sched");
   assert.ok(smSrc.includes("runRemotePython("), "session-manager must invoke runRemotePython for remote hosts");
   assert.ok(smSrc.includes("machines()"), "session-manager must read connected devices from herdr machines()");
@@ -1338,4 +1343,217 @@ test("SM22: multi-machine isolation, 4-CLI user vs subagent vs scheduled classif
     && smSrc.includes("cacheState.remoteStatus instanceof Map"),
     "cacheState must defensively hydrate new Map fields across QuickJS hot-reloads",
   );
+});
+
+// SM23: Remote machine hot-plug auto-discovery, offline->ready recovery, backoff anti-storm, removal fallback & fuzz
+test("SM23: remote machine auto-discovery, offline/reconnect recovery, backoff anti-storm, removal fallback, and 150-step fuzz", () => {
+  // 1. Backoff schedule check: 30s -> 60s -> 120s -> 240s -> 300s cap
+  assert.equal(nextRemoteBackoffMs(0), 0);
+  assert.equal(nextRemoteBackoffMs(1), 30000);
+  assert.equal(nextRemoteBackoffMs(2), 60000);
+  assert.equal(nextRemoteBackoffMs(3), 120000);
+  assert.equal(nextRemoteBackoffMs(4), 240000);
+  assert.equal(nextRemoteBackoffMs(5), 300000);
+  assert.equal(nextRemoteBackoffMs(9), 300000);
+
+  // 2. Order-invariant machinesFingerprint
+  assert.equal(
+    machinesFingerprint([{ name: null, layout: "ready" }, { name: "host-b", layout: "ready" }, { name: "host-a", layout: "loading" }]),
+    machinesFingerprint([{ name: "host-a", layout: "loading" }, { name: "host-b", layout: "ready" }, { name: null, layout: "ready" }]),
+  );
+
+  // 3. Hot-plug: host-a already ok, host-b arrives in loading then transitions to ready
+  const remoteStatus = new Map([["host-a", { ok: true, error: null, offline: false, syncedAt: 1000, failCount: 0, retryAfter: 0 }]]);
+  const diskHydrated = new Set(["host-a"]);
+  const pLoading = planRemoteMachineSync({
+    machinesList: [{ name: null, layout: "ready" }, { name: "host-a", layout: "ready" }, { name: "host-b", layout: "loading" }],
+    remoteStatus,
+    diskHydrated,
+    knownCacheKeys: ["", "host-a"],
+    selectedMachine: "",
+    now: 2000,
+    trigger: "auto",
+  });
+  assert.deepEqual(pLoading.toHydrate, ["host-b"]);
+  assert.deepEqual(pLoading.markOffline, ["host-b"]);
+  assert.deepEqual(pLoading.toSync, [], "must not sync loading machine");
+  assert.deepEqual(pLoading.toRemove, []);
+  assert.equal(pLoading.fallbackSelectedMachine, null);
+
+  // Apply loading state, then host-b becomes ready
+  diskHydrated.add("host-b");
+  remoteStatus.set("host-b", { ok: false, error: null, offline: true, syncedAt: 0, failCount: 0, retryAfter: 0 });
+  const pReady = planRemoteMachineSync({
+    machinesList: [{ name: null, layout: "ready" }, { name: "host-a", layout: "ready" }, { name: "host-b", layout: "ready" }],
+    remoteStatus,
+    diskHydrated,
+    knownCacheKeys: ["", "host-a", "host-b"],
+    selectedMachine: "",
+    now: 2500,
+    trigger: "auto",
+  });
+  assert.deepEqual(pReady.toSync, ["host-b"], "must incrementally sync only newly-ready host-b, never re-syncing host-a");
+  assert.deepEqual(pReady.toHydrate, []);
+
+  // 4. Offline -> Online immediate recovery (preserves cached sessions while offline)
+  const pOffline = planRemoteMachineSync({
+    machinesList: [{ name: null, layout: "ready" }, { name: "host-a", layout: "unavailable" }],
+    remoteStatus,
+    diskHydrated,
+    knownCacheKeys: ["", "host-a"],
+    selectedMachine: "host-a",
+    now: 3000,
+    trigger: "auto",
+  });
+  assert.deepEqual(pOffline.markOffline, ["host-a"]);
+  assert.deepEqual(pOffline.toRemove, [], "offline machine must keep cached sessions");
+  assert.equal(pOffline.fallbackSelectedMachine, null, "offline machine still present must keep selection");
+  remoteStatus.set("host-a", { ok: true, error: null, offline: true, syncedAt: 1000, failCount: 0, retryAfter: 0 });
+  const pRecovered = planRemoteMachineSync({
+    machinesList: [{ name: null, layout: "ready" }, { name: "host-a", layout: "ready" }],
+    remoteStatus,
+    diskHydrated,
+    knownCacheKeys: ["", "host-a"],
+    selectedMachine: "host-a",
+    now: 3500,
+    trigger: "auto",
+  });
+  assert.deepEqual(pRecovered.toSync, ["host-a"], "reconnected host-a must sync immediately");
+
+  // 5. Failure exponential backoff anti-storm + user select bypass + single-flight dedupe
+  remoteStatus.set("host-c", { ok: false, error: "timeout", offline: false, syncedAt: 0, failCount: 2, retryAfter: 70000 });
+  diskHydrated.add("host-c");
+  const pBeforeBackoff = planRemoteMachineSync({
+    machinesList: [{ name: null, layout: "ready" }, { name: "host-c", layout: "ready" }],
+    remoteStatus,
+    diskHydrated,
+    now: 50000,
+    trigger: "auto",
+  });
+  assert.deepEqual(pBeforeBackoff.toSync, [], "must not spam failing host before retryAfter");
+  const pSelectBypass = planRemoteMachineSync({
+    machinesList: [{ name: null, layout: "ready" }, { name: "host-c", layout: "ready" }],
+    remoteStatus,
+    diskHydrated,
+    now: 50000,
+    trigger: "select",
+    targetMachine: "host-c",
+  });
+  assert.deepEqual(pSelectBypass.toSync, ["host-c"], "explicit user click must retry failing host immediately");
+  const pAfterBackoff = planRemoteMachineSync({
+    machinesList: [{ name: null, layout: "ready" }, { name: "host-c", layout: "ready" }],
+    remoteStatus,
+    diskHydrated,
+    now: 70000,
+    trigger: "auto",
+  });
+  assert.deepEqual(pAfterBackoff.toSync, ["host-c"], "auto must retry once backoff elapsed");
+  for (const trig of ["auto", "select", "force"]) {
+    const pBusy = planRemoteMachineSync({
+      machinesList: [{ name: null, layout: "ready" }, { name: "host-c", layout: "ready" }],
+      remoteStatus,
+      inFlight: new Set(["host-c"]),
+      diskHydrated,
+      now: 90000,
+      trigger: trig,
+      targetMachine: "host-c",
+    });
+    assert.deepEqual(pBusy.toSync, [], `inFlight dedupe must block concurrent sync for trigger=${trig}`);
+  }
+
+  // 6. Removal cleanup & selectedMachine fallback + empty startup snapshot guard
+  const pRemoved = planRemoteMachineSync({
+    machinesList: [{ name: null, layout: "ready" }, { name: "host-a", layout: "ready" }],
+    remoteStatus,
+    diskHydrated,
+    knownCacheKeys: ["", "host-a", "host-b"],
+    selectedMachine: "host-b",
+    now: 80000,
+    trigger: "auto",
+  });
+  assert.deepEqual(pRemoved.toRemove, ["host-b"]);
+  assert.equal(pRemoved.fallbackSelectedMachine, "");
+
+  const pEmptySnap = planRemoteMachineSync({
+    machinesList: [],
+    remoteStatus,
+    diskHydrated,
+    knownCacheKeys: ["", "host-a", "host-b"],
+    selectedMachine: "host-b",
+    now: 80000,
+    trigger: "auto",
+  });
+  assert.deepEqual(pEmptySnap.toRemove, [], "empty startup machines() must never wipe caches");
+  assert.equal(pEmptySnap.fallbackSelectedMachine, null);
+
+  // 7. 150-step randomized fuzz verifying all invariants
+  const rng = makeRng(20261209);
+  const pool = ["host-1", "host-2", "host-3", "host-4", "host-5"];
+  const layouts = ["loading", "ready", "unavailable"];
+  const triggers = ["auto", "select", "force"];
+  for (let step = 0; step < 150; step++) {
+    const emptySnap = rng() < 0.08;
+    const list = emptySnap ? [] : [{ name: null, layout: "ready" }];
+    const presentReady = new Set();
+    const presentAll = new Set();
+    if (!emptySnap) {
+      for (const h of pool) {
+        if (rng() < 0.65) {
+          const lay = layouts[Math.floor(rng() * layouts.length)];
+          list.push({ name: h, layout: lay });
+          presentAll.add(h);
+          if (lay === "ready") presentReady.add(h);
+        }
+      }
+    }
+    const rs = new Map();
+    const inf = new Set();
+    const hyd = new Set();
+    for (const h of pool) {
+      if (rng() < 0.7) {
+        const ok = rng() < 0.5;
+        rs.set(h, { ok, error: ok ? null : "err", offline: rng() < 0.25, syncedAt: Math.floor(rng() * 100000), failCount: ok ? 0 : 1 + Math.floor(rng() * 4), retryAfter: Math.floor(rng() * 120000) });
+      }
+      if (rng() < 0.25) inf.add(h);
+      if (rng() < 0.6) hyd.add(h);
+    }
+    const trig = triggers[Math.floor(rng() * triggers.length)];
+    const target = pool[Math.floor(rng() * pool.length)];
+    const sel = rng() < 0.2 ? "__ALL__" : (rng() < 0.3 ? "" : pool[Math.floor(rng() * pool.length)]);
+    const res = planRemoteMachineSync({
+      machinesList: list,
+      remoteStatus: rs,
+      inFlight: inf,
+      diskHydrated: hyd,
+      knownCacheKeys: ["", ...pool],
+      selectedMachine: sel,
+      now: 50000 + step * 500,
+      trigger: trig,
+      targetMachine: target,
+    });
+    for (const h of res.toSync) {
+      assert.ok(presentReady.has(h), `fuzz[${step}]: synced non-ready host ${h}`);
+      assert.ok(!inf.has(h), `fuzz[${step}]: synced inFlight host ${h}`);
+    }
+    for (const h of res.toRemove) {
+      assert.ok(!emptySnap, `fuzz[${step}]: removed host on empty snapshot`);
+      assert.ok(!presentAll.has(h), `fuzz[${step}]: removed present host ${h}`);
+    }
+    for (const h of res.toHydrate) {
+      assert.ok(presentAll.has(h) && !hyd.has(h), `fuzz[${step}]: invalid hydrate ${h}`);
+    }
+    const reversed = [...list].reverse();
+    assert.equal(machinesFingerprint(list), machinesFingerprint(reversed), `fuzz[${step}]: fingerprint must be order-invariant`);
+  }
+
+  // 8. Host-contract assertions on overlay/mods/session-manager/main.js
+  const smSrc = fs.readFileSync(new URL("../overlay/mods/session-manager/main.js", import.meta.url), "utf8");
+  assert.ok(
+    smSrc.includes("cacheState.machineInFlight instanceof Map")
+    && smSrc.includes("cacheState.diskHydratedMachines instanceof Set"),
+    "cacheState must defensively hydrate machineInFlight and diskHydratedMachines across hot-reloads",
+  );
+  assert.ok(smSrc.includes("reconcileRemoteMachines("), "session-manager must wire reconcileRemoteMachines");
+  assert.ok(smSrc.includes("planRemoteMachineSync("), "session-manager must use planRemoteMachineSync");
+  assert.ok(smSrc.includes("machinesFingerprint("), "session-manager must use machinesFingerprint");
 });

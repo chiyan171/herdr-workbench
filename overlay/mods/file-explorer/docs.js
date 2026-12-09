@@ -210,15 +210,18 @@ export function buildScanCommand(maxDocs = MAX_DOCS) {
   const rgEx = IGNORE_DIRS.map((d) => `--glob '!${d}'`).join(" ");
   const rgExt = ALL_DOC_EXTS.map((e) => `--iglob '*.${e}'`).join(" ");
   const findPrune = IGNORE_DIRS.map((d) => `-name '${d}'`).join(" -o ");
+  const findExt = ALL_DOC_EXTS.map((e) => `-iname '*.${e}'`).join(" -o ");
   const perl = `perl -0ne 'my @s=stat($_); if(@s){ print "$s[9]\\t$s[7]\\t$_\\0"; last if ++$n >= ${limit}; }'`;
+  const pyStat = `python3 -c 'import os,sys; data=sys.stdin.buffer.read().split(b"\\0"); n=0\nfor b in data:\n  if not b: continue\n  p=b.decode("utf-8","replace")\n  try: s=os.stat(p); sys.stdout.write(f"{int(s.st_mtime)}\\t{s.st_size}\\t{p}\\0"); n+=1\n  except OSError: pass\n  if n>=${limit}: break'`;
   return [
     'PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"',
     "if command -v rg >/dev/null 2>&1; then",
     `  if command -v perl >/dev/null 2>&1; then rg --files --hidden --no-ignore -0 ${rgEx} --glob '!~$*' ${rgExt} . 2>/dev/null | ${perl}`,
     `  else rg --files --hidden --no-ignore ${rgEx} --glob '!~$*' ${rgExt} . 2>/dev/null | head -n ${limit}; fi`,
     "else",
-    `  if command -v perl >/dev/null 2>&1; then find . \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' -print0 2>/dev/null | perl -0ne 'my @s=stat($_); if(@s){ print "$s[9]\\t$s[7]\\t$_\\0"; last if ++$n >= 50000; }'`,
-    `  else find . \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' -print 2>/dev/null | head -n 50000; fi`,
+    `  if command -v python3 >/dev/null 2>&1; then find . \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' \\( ${findExt} \\) -print0 2>/dev/null | ${pyStat}`,
+    `  elif command -v perl >/dev/null 2>&1; then find . \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' \\( ${findExt} \\) -print0 2>/dev/null | ${perl}`,
+    `  else find . \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' \\( ${findExt} \\) -print 2>/dev/null | head -n ${limit}; fi`,
     "fi",
   ].join("\n");
 }

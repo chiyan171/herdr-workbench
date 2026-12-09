@@ -87,6 +87,12 @@ function rows(m, apps, diffInstalled, docviewInstalled) {
       out.push({ label: "Copy", icon: "copy", rule: true, act: () => ops.request({ op: "clip", root: m.root, on: m.on, from: m.path }) });
       // Into the folder clicked, or next to the file clicked.
       out.push(paste(m.dir ? m.path : ops.parent(m.path)), add(m.dir ? m.path : ops.parent(m.path)));
+    } else if (m.on) {
+      if (!m.dir) {
+        out.push({ label: "用本机默认软件打开", icon: "open", rule: true, act: () => ops.request({ op: "open-local", root: m.root, on: m.on, from: m.path }) });
+        out.push({ label: "下载到本机 Downloads", icon: "copy", act: () => ops.request({ op: "download", root: m.root, on: m.on, from: m.path }) });
+      }
+      out.push({ label: "上传本地文件到此目录…", icon: "add", rule: m.dir, act: () => ops.request({ op: "pick", root: m.root, on: m.on, to: m.dir ? m.path : ops.parent(m.path) }) });
     }
     if (ops.canTrash(m.on)) out.push({
       label: "Move to Trash…", icon: "trash", rule: true,
@@ -109,6 +115,7 @@ function rows(m, apps, diffInstalled, docviewInstalled) {
       act: (cx) => { cx?.write_to_clipboard?.(m.root); notify({ title: "已复制项目路径", body: m.root, level: "info", timeout: 1800 }); },
     });
     if (share) out.push(paste(""), add(""));
+    else if (m.on) out.push({ label: "上传本地文件到此目录…", icon: "add", rule: true, act: () => ops.request({ op: "pick", root: m.root, on: m.on, to: "" }) });
   }
   if (apps?.settingsInstalled) out.push({ label: "Configure external apps…", icon: "settings", rule: true,
     act: () => run("mod.open", { name: "powertools-settings" }) });

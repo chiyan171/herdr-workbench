@@ -6,6 +6,7 @@ import {
   extractLocalForgeDefaults, normalizeForgeConfig, normalizeGithubPr, normalizeGithubRepo,
   normalizeGitlabMr, normalizeGitlabRepo,
 } from "./forge-core.js";
+import { buildPureGitCheckoutSpec, stripLocalProxyEnv } from "./remote-batch.js";
 
 const TTL_MS = 180000;        // 3 min fresh SWR cache
 const REPOS_TTL_MS = 300000;  // 5 min cached repo list
@@ -165,7 +166,7 @@ async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, 
   const runCwd = localOnly && on ? home() : cwd;
   const bin = await findBin(provider === "gitlab" ? "glab" : "gh", runOn);
   const fullCfg = cfg ?? (await loadForgeConfig())[provider];
-  const envPairs = buildForgeEnvPairs(provider, fullCfg);
+  const envPairs = stripLocalProxyEnv(buildForgeEnvPairs(provider, fullCfg), Boolean(runOn));
   const r = await (envPairs.length
     ? exec("env", [...envPairs, bin, ...args], { cwd: runCwd, on: runOn, timeout })
     : exec(bin, args, { cwd: runCwd, on: runOn, timeout })
@@ -603,15 +604,30 @@ export async function readItemDiff(provider, number, { cwd, on, repo = "" } = {}
   return runCli("gitlab", args, { cwd, on, timeout: 30000 });
 }
 
-export async function checkoutItem(provider, number, { cwd, on, repo = "" } = {}) {
-  if (provider === "github") {
-    const args = ["pr", "checkout", String(number)];
-    if (repo) args.push("--repo", repo);
-    return runCli("github", args, { cwd, on, timeout: 45000, localOnly: false });
+export async function checkoutItem(provider, number, { cwd, on, repo = "", remoteName = "origin" } = {}) {
+  const tryCli = async () => {
+    if (provider === "github") {
+      const args = ["pr", "checkout", String(number)];
+      if (repo) args.push("--repo", repo);
+      return runCli("github", args, { cwd, on, timeout: 45000, localOnly: false });
+    }
+    const args = ["mr", "checkout", String(number)];
+    if (repo) args.push("-R", repo);
+    return runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false });
+  };
+  try {
+    return await tryCli();
+  } catch (err) {
+    if (!on) throw err;
+    // Pure-Git fallback on remote hosts without gh/glab installed!
+    const spec = buildPureGitCheckoutSpec(provider, number, remoteName);
+    if (!spec) throw err;
+    const f = await exec("env", ["GIT_TERMINAL_PROMPT=0", "git", "fetch", spec.remote, spec.refspec], { cwd, on, timeout: 45000 });
+    if (f.code !== 0) throw new Error(f.stderr?.trim() || err.message);
+    const sw = await exec("git", ["switch", spec.branch], { cwd, on, timeout: 15000 });
+    if (sw.code !== 0) throw new Error(sw.stderr?.trim() || "git switch failed");
+    return `Switched to branch ${spec.branch}`;
   }
-  const args = ["mr", "checkout", String(number)];
-  if (repo) args.push("-R", repo);
-  return runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false });
 }
 
 export async function commentItem(provider, number, body, { cwd, on, repo = "" } = {}) {
@@ -708,22 +724,47 @@ export async function setCloseState(provider, number, close, { cwd, on, repo = "
 
 export async function createItem(provider, { title, body = "", base = "", draft = false } = {}, { cwd, on, repo = "" } = {}) {
   if (!String(title ?? "").trim()) throw new Error("标题不能为空");
-  if (provider === "github") {
-    const args = ["pr", "create", "--title", title.trim(), "--body", body.trim()];
-    if (base.trim()) args.push("--base", base.trim());
+  const runRemote = async () => {
+    if (provider === "github") {
+      const args = ["pr", "create", "--title", title.trim(), "--body", body.trim()];
+      if (base.trim()) args.push("--base", base.trim());
+      if (draft) args.push("--draft");
+      if (repo) args.push("--repo", repo);
+      return await runCli("github", args, { cwd, on, timeout: 45000, localOnly: false });
+    }
+    const args = ["mr", "create", "--title", title.trim(), "--description", body.trim(), "--yes"];
+    if (base.trim()) args.push("--target-branch", base.trim());
     if (draft) args.push("--draft");
-    if (repo) args.push("--repo", repo);
-    const out = await runCli("github", args, { cwd, on, timeout: 45000, localOnly: false });
-    clearForgeCache("list:github:");
+    if (repo) args.push("-R", repo);
+    return await runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false });
+  };
+  try {
+    const out = await runRemote();
+    clearForgeCache(`list:${provider}:`);
+    return out.trim();
+  } catch (err) {
+    if (!on || !repo) throw err;
+    // Remote lacks gh/glab: push current branch remotely, then create PR/MR via local CLI with --repo!
+    const brRes = await exec("git", ["symbolic-ref", "--short", "HEAD"], { cwd, on, timeout: 10000 });
+    const headBranch = brRes.code === 0 ? brRes.stdout.trim() : "";
+    if (!headBranch) throw err;
+    const pushRes = await exec("env", ["GIT_TERMINAL_PROMPT=0", "git", "push", "-u", "origin", headBranch], { cwd, on, timeout: 45000 });
+    if (pushRes.code !== 0) throw new Error(pushRes.stderr?.trim() || err.message);
+    if (provider === "github") {
+      const args = ["pr", "create", "--repo", repo, "--head", headBranch, "--title", title.trim(), "--body", body.trim()];
+      if (base.trim()) args.push("--base", base.trim());
+      if (draft) args.push("--draft");
+      const out = await runCli("github", args, { cwd, on, timeout: 45000, localOnly: true });
+      clearForgeCache("list:github:");
+      return out.trim();
+    }
+    const args = ["mr", "create", "-R", repo, "--source-branch", headBranch, "--title", title.trim(), "--description", body.trim(), "--yes"];
+    if (base.trim()) args.push("--target-branch", base.trim());
+    if (draft) args.push("--draft");
+    const out = await runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: true });
+    clearForgeCache("list:gitlab:");
     return out.trim();
   }
-  const args = ["mr", "create", "--title", title.trim(), "--description", body.trim(), "--yes"];
-  if (base.trim()) args.push("--target-branch", base.trim());
-  if (draft) args.push("--draft");
-  if (repo) args.push("-R", repo);
-  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false });
-  clearForgeCache("list:gitlab:");
-  return out.trim();
 }
 
 export async function sendItemToActiveAgent(item, { intent = "review", failedLog = "", repoPath = "" } = {}) {

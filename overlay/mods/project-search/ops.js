@@ -52,7 +52,92 @@ export function take(panel) {
 // stop(). The awk program is $4. The rest of the arguments are ripgrep's own (search.js): a
 // query or a filter is never part of this text.
 const PID_FILE = 'f="${TMPDIR:-/tmp}/herdr-project-search.$t"';
-const FIND = `command -v rg >/dev/null 2>&1 || exit 127; n=$1; c=$2; t=$3; p=$4; shift 4; ${PID_FILE}; echo $$ > "$f"; rg "$@" | LC_ALL=C awk -v n="$n" "$p" | head -c "$c"; s=$?; rm -f "$f"; exit $s`;
+// Python 3 streaming fallback emitting 100% rg --json compatible match + summary lines when rg is absent on remote hosts.
+const PY_FALLBACK = `import fnmatch, json, os, re, subprocess, sys
+limit = int(sys.argv[1])
+args = sys.argv[2:]
+ignore_case = False; fixed = False; word = False; hidden = False; globs = []; pat = None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("--json", "--no-config", "--color=never", "--no-messages", "--no-ignore"): pass
+    elif a in ("--max-count", "--replace") and i + 1 < len(args): i += 1
+    elif a in ("-i", "--ignore-case"): ignore_case = True
+    elif a in ("-s", "--case-sensitive"): ignore_case = False
+    elif a in ("-F", "--fixed-strings"): fixed = True
+    elif a in ("-w", "--word-regexp"): word = True
+    elif a == "--hidden": hidden = True
+    elif a in ("-g", "--glob") and i + 1 < len(args): i += 1; globs.append(args[i])
+    elif a in ("-e", "--regexp") and i + 1 < len(args): i += 1; pat = args[i]
+    elif a == "--":
+        if pat is None and i + 1 < len(args): pat = args[i + 1]
+        break
+    i += 1
+if not pat:
+    sys.exit(0)
+expr = re.escape(pat) if fixed else pat
+if word: expr = r"\\b(?:" + expr + r")\\b"
+try: rx = re.compile(expr, re.IGNORECASE if ignore_case else 0)
+except re.error as e:
+    sys.stderr.write("regex parse error: " + str(e) + "\\n"); sys.exit(2)
+inc = [g for g in globs if not g.startswith("!")]
+exc = [g[1:] for g in globs if g.startswith("!")]
+def glob_match(p, g):
+    g = g.lstrip("/")
+    g2 = g[3:] if g.startswith("**/") else g
+    if g2.endswith("/"): return p.startswith(g2) or ("/" + g2) in ("/" + p)
+    return fnmatch.fnmatch(p, g) or fnmatch.fnmatch(p, g2) or fnmatch.fnmatch(os.path.basename(p), g2)
+def allow(p):
+    for g in exc:
+        if glob_match(p, g): return False
+    if inc and not any(glob_match(p, g) for g in inc): return False
+    return True
+files = []
+try:
+    out = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard"], stderr=subprocess.DEVNULL)
+    files = [x.decode("utf-8", "replace") for x in out.splitlines() if x]
+except Exception:
+    skip = {".git", "node_modules", ".venv", "venv", "target", "dist", "build", ".cache"}
+    for r, ds, fs in os.walk("."):
+        ds[:] = [d for d in ds if d not in skip and (hidden or not d.startswith("."))]
+        for fn in fs:
+            if not hidden and fn.startswith("."): continue
+            p = os.path.join(r, fn)[2:]
+            files.append(p)
+files.sort()
+count = 0
+for rel in files:
+    if not allow(rel): continue
+    try:
+        st = os.stat(rel)
+        if st.st_size == 0 or st.st_size > 4 * 1024 * 1024: continue
+        raw = open(rel, "rb").read()
+        if b"\\x00" in raw[:8192]: continue
+        txt = raw.decode("utf-8", "replace")
+    except OSError: continue
+    for lno, line in enumerate(txt.splitlines(True), 1):
+        subs = []
+        for m in rx.finditer(line):
+            sb = len(line[:m.start()].encode("utf-8"))
+            eb = len(line[:m.end()].encode("utf-8"))
+            subs.append({"match": {"text": m.group(0)}, "start": sb, "end": eb})
+        if subs:
+            count += 1
+            if count > limit: sys.exit(0)
+            sys.stdout.write(json.dumps({"type": "match", "data": {"path": {"text": "./" + rel}, "lines": {"text": line}, "line_number": lno, "submatches": subs}}, ensure_ascii=False, separators=(",", ":")) + "\\n")
+sys.stdout.write(json.dumps({"data": {"elapsed_total": {"secs": 0, "nanos": 0}, "stats": {"matched_lines": count}}, "type": "summary"}, separators=(",", ":")) + "\\n")`;
+
+const FIND = `PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+n=$1; c=$2; t=$3; p=$4; py=$5; shift 5; ${PID_FILE}; echo $$ > "$f"
+if command -v rg >/dev/null 2>&1; then
+  rg "$@" | LC_ALL=C awk -v n="$n" "$p" | head -c "$c"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c "$py" "$n" "$@" | head -c "$c"
+else
+  rm -f "$f"; exit 127
+fi
+s=$?; rm -f "$f"; exit $s`;
+export { FIND as FIND_SCRIPT, PY_FALLBACK };
 const KEEP = 'index($0, "{\\"type\\":\\"match\\"") == 1 { if (++k > n) exit; print; next } index($0, "{\\"data\\":") == 1 { print }';
 // Ends the search whose token is $1: ripgrep and the rest of its pipeline, its shell's
 // children. A search already over has no file, and nothing happens.
@@ -74,7 +159,7 @@ export async function stop(id, on) {
 // is most of a search's time): { stale: true }.
 export async function find(root, on, o, stale, id) {
   let done;
-  try { done = await exec("sh", ["-c", FIND, "project-search", String(search.MOST), String(BYTES), id, KEEP, ...search.args(o)], { cwd: root, on, timeout: TIMEOUT }); }
+  try { done = await exec("sh", ["-c", FIND, "project-search", String(search.MOST), String(BYTES), id, KEEP, PY_FALLBACK, ...search.args(o)], { cwd: root, on, timeout: TIMEOUT }); }
   catch (e) {
     const said = String(e?.message ?? e), late = /tim(ed|e) ?out/i.test(said);
     // Herdr ends only the shell: ripgrep would go on.
@@ -110,21 +195,27 @@ const write = (path, on, text, expected) => (on ? remote.write(path, on, text, e
 // missed: [{ path, why }] }.
 export async function replace(root, on, plan, tick) {
   const changed = [], missed = [];
-  for (let i = 0; i < plan.length; i++) {
-    const { path, edits } = plan[i], abs = under(root, path);
-    tick?.(i + 1);
-    let text;
-    try { text = await readTextFile(abs, { on }); }
-    catch { missed.push({ path, why: "can't be read here (too large, or not text)" }); continue; }
-    const why = unfit(text);
-    if (why) { missed.push({ path, why }); continue; }
-    const out = search.apply(text, edits);
-    if (out.stale) { missed.push({ path, why: "changed since the search" }); continue; }
-    if (out.text === text) continue;
-    try { await write(abs, on, out.text, text); }
-    catch (e) { missed.push({ path, why: e instanceof remote.Stale ? "changed while it was replaced" : String(e?.message ?? e) }); continue; }
-    changed.push({ path, abs, before: text, after: out.text, count: out.count });
-  }
+  const CONC = on ? 4 : 1;
+  let nextIdx = 0, doneCount = 0;
+  const worker = async () => {
+    while (nextIdx < plan.length) {
+      const i = nextIdx++;
+      const { path, edits } = plan[i], abs = under(root, path);
+      tick?.(++doneCount);
+      let text;
+      try { text = await readTextFile(abs, { on }); }
+      catch { missed.push({ path, why: "can't be read here (too large, or not text)" }); continue; }
+      const why = unfit(text);
+      if (why) { missed.push({ path, why }); continue; }
+      const out = search.apply(text, edits);
+      if (out.stale) { missed.push({ path, why: "changed since the search" }); continue; }
+      if (out.text === text) continue;
+      try { await write(abs, on, out.text, text); }
+      catch (e) { missed.push({ path, why: e instanceof remote.Stale ? "changed while it was replaced" : String(e?.message ?? e) }); continue; }
+      changed.push({ path, abs, before: text, after: out.text, count: out.count });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(CONC, Math.max(1, plan.length)) }, () => worker()));
   return { changed, missed };
 }
 

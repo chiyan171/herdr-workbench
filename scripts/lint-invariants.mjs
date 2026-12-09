@@ -21,7 +21,6 @@ export const LEGACY_UNGUARDED_JSON_PARSE_RATCHET = Object.freeze({
   "overlay/mods/file-explorer/app-config.js": 1,
   "overlay/mods/file-explorer/main.js": 2,
   "overlay/mods/git-panel/forge-cli.js": 8,
-  "overlay/mods/git-panel/hub.js": 1,
   "overlay/mods/powertools-settings/app-config.js": 1,
   "overlay/mods/powertools-settings/apps.js": 1,
   "overlay/mods/project-search/app-config.js": 1,
@@ -34,7 +33,7 @@ export const LEGACY_UNGUARDED_JSON_PARSE_RATCHET = Object.freeze({
 
 export const LEGACY_MJS_SUBPROC_TIMEOUT_RATCHET = Object.freeze({
   "overlay/mods/agent-usage/collect.mjs": 1,
-  "overlay/mods/file-editor/html-daemon.mjs": 2,
+  "overlay/mods/file-editor/html-daemon.mjs": 1,
   "overlay/mods/file-explorer/doc-index.mjs": 1,
 });
 

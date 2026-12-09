@@ -17,8 +17,9 @@
 //   { op: "open",    app, path, on, dir, repo? }  an external-apps.js choice for an absolute path
 // `undo: true` on a request marks the reverse of an earlier one (main.js): it only changes the toast.
 
-import { exec, focused, panes, run, shared, setShared, spaces, window } from "herdr";
+import { appHome, exec, focused, home, panes, run, shared, setShared, spaces, window } from "herdr";
 import * as external from "./external-apps.js";
+import { buildRemoteTrashScript, downloadRemoteAndOpenLocal, downloadRemoteToDownloads, parseRemoteTrashOutput, uploadLocalFile } from "./remote-batch.js";
 
 const KEY = "file-explorer.request";
 // A request older than this was left by a window that closed before taking it.
@@ -173,9 +174,9 @@ function trashedPath(out) {
   return path.startsWith("/") ? path : null;
 }
 
-// The Trash and Finder clipboard use macOS APIs.
-export const canTrash = (on) => !on && window()?.platform === "macos";
-export const canShare = canTrash;
+// Trash works locally on macOS (/usr/bin/trash) AND remotely via reversible ~/.herdr-trash/ soft-trash.
+export const canTrash = (on) => Boolean(on) || window()?.platform === "macos";
+export const canShare = (on) => !on && window()?.platform === "macos";
 
 // Files on the clipboard, as Finder puts them there and takes them: `write <path>…` replaces
 // what it holds, anything else prints the paths it holds as JSON. Text is not enough for this,
@@ -242,10 +243,28 @@ export async function perform(r) {
       return done.code === 0 && done.stdout.trim() === "true" ? {} : { error: done.stderr.trim() || "The clipboard didn't take it" };
     }
     if (r.op === "trash") {
+      if (r.on) {
+        const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+        const done = await exec("sh", ["-c", buildRemoteTrashScript(), "file-explorer-trash", abs(r.from), nonce], { on: r.on, timeout: 15000 });
+        if (done.code === 18) return { error: `“${base(r.from)}” is no longer there` };
+        return done.code === 0 ? { trashed: parseRemoteTrashOutput(done.stdout) } : { error: done.stderr.trim() || "Could not move to remote trash" };
+      }
       if (!canTrash(r.on)) return { error: "Only files on this Mac can go to the Trash" };
       // The system's own, by its path: another `trash` on the PATH may not take `-v`, or not as this.
       const done = await exec("/usr/bin/trash", ["-v", abs(r.from)]);
       return done.code === 0 ? { trashed: trashedPath(`${done.stdout}\n${done.stderr}`) } : { error: done.stderr.trim() || "It could not be moved to the Trash" };
+    }
+    if (r.op === "download" && r.on) {
+      const dst = await downloadRemoteToDownloads(r.on, abs(r.from), exec, home());
+      return { note: `已下载到 ${dst}` };
+    }
+    if (r.op === "open-local" && r.on) {
+      await downloadRemoteAndOpenLocal(r.on, abs(r.from), exec, appHome());
+      return { note: `已用本机默认软件打开 ${base(r.from)}` };
+    }
+    if (r.op === "upload" && r.on && r.source) {
+      const into = r.to ? abs(r.to) : r.root;
+      return await uploadLocalFile(r.source, r.on, into, exec);
     }
     if (r.op === "restore") {
       const done = await exec("sh", ["-c", MOVE, "file-explorer", r.trashed, abs(r.to), "move"], { on: r.on });

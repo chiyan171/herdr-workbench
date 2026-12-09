@@ -1,49 +1,53 @@
-// Saving a file on another machine. Herdr's writeTextFile writes on this computer only, so the
-// text goes there as arguments of a shell script, run with `sh` through `exec(..., { on })`.
-// Nothing is installed there: the script travels with every call.
-//
-// As with writeTextFile, a save is refused when the file is no longer what was read:
-//   1. `look`: the file's checksum (`cksum`: POSIX, so everywhere) and its text, in one call.
-//      The text must be the text the editor began from, or the save is stale.
-//   2. The new text goes into a file next to it, in pieces: one argument can't hold more than
-//      about 128 KB on Linux.
-//   3. With the last piece, the file must still have that checksum. Then its content is
-//      replaced by the new text and the file next to it is removed.
-// The content is written into the file, not moved over it: the file keeps its mode, its owner
-// and what links to it (a script stays executable, a symlink stays a link). Between the check
-// and the write nothing holds the file, so a change landing in that instant is lost: an instant,
-// where writeTextFile has none.
-import { exec } from "herdr";
+// 1-RTT streaming remote file saver with SHA-256 CAS check (falls back to chunked POSIX sh if hc is unavailable).
+// Preserves file mode, owner, and symlinks by replacing content in-place after verifying expected SHA-256.
+import { createHash } from "crypto";
+import { mkdir, unlink, writeFile } from "fs/promises";
+import { appHome, exec } from "herdr";
 
-// $1: look | part | done   $2: the file   $3: the file next to it   $4: a piece of text
-// $5: the checksum the file must still have, or "absent"   $6: 1 for the first piece
-// 17: the file is not what was expected.
-const SCRIPT = `
-case "$1" in
-look)
-  if [ -e "$2" ] || [ -L "$2" ]; then cksum < "$2" && cat "$2"; else echo absent; fi ;;
-part|done)
-  if [ "$6" = 1 ]; then : > "$3" || exit 1; fi
-  printf %s "$4" >> "$3" || { rm -f "$3"; exit 1; }
-  [ "$1" = part ] && exit 0
-  if [ "$5" = absent ]; then
-    if [ -e "$2" ] || [ -L "$2" ]; then rm -f "$3"; exit 17; fi
-  elif [ ! -f "$2" ] || [ "$(cksum < "$2")" != "$5" ]; then rm -f "$3"; exit 17
-  fi
-  cat "$3" > "$2"; code=$?
-  rm -f "$3"
-  exit $code ;;
-drop)
-  rm -f "$3" ;;
-esac`;
-
-// UTF-16 units a piece: at most three bytes each, so under the limit of one argument.
 const PIECE = 30000;
 const TIMEOUT = 60000;
 
-const run = (on, ...args) => exec("sh", ["-c", SCRIPT, "sh", ...args], { on, timeout: TIMEOUT });
+const REMOTE_PUT = `
+t=$1; tmp=$2; exp=$3
+hash_of() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 < "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1" | awk '{print $1}'
+  elif command -v python3 >/dev/null 2>&1; then python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+  else exit 98; fi
+}
+if [ "$exp" = absent ]; then
+  if [ -e "$t" ] || [ -L "$t" ]; then exit 17; fi
+else
+  [ -f "$t" ] || exit 17
+  cur=$(hash_of "$t") || exit $?
+  [ "$cur" = "$exp" ] || exit 17
+fi
+cat > "$tmp" || { rm -f "$tmp"; exit 1; }
+if [ "$exp" = absent ]; then
+  if [ -e "$t" ] || [ -L "$t" ]; then rm -f "$tmp"; exit 17; fi
+else
+  cur2=$(hash_of "$t") || { rm -f "$tmp"; exit 1; }
+  [ "$cur2" = "$exp" ] || { rm -f "$tmp"; exit 17; }
+fi
+cat "$tmp" > "$t"; code=$?
+rm -f "$tmp"
+exit $code`;
 
-// The text in pieces, none ending between the two halves of one character.
+const FALLBACK_SH = `
+case "$1" in
+look) if [ -e "$2" ] || [ -L "$2" ]; then cksum < "$2" && cat "$2"; else echo absent; fi ;;
+part|done)
+  [ "$6" = 1 ] && { : > "$3" || exit 1; }
+  printf %s "$4" >> "$3" || { rm -f "$3"; exit 1; }
+  [ "$1" = part ] && exit 0
+  if [ "$5" = absent ]; then { [ -e "$2" ] || [ -L "$2" ]; } && { rm -f "$3"; exit 17; }
+  elif [ ! -f "$2" ] || [ "$(cksum < "$2")" != "$5" ]; then rm -f "$3"; exit 17; fi
+  cat "$3" > "$2"; c=$?; rm -f "$3"; exit $c ;;
+drop) rm -f "$3" ;;
+esac`;
+
+const runSh = (on, ...args) => exec("sh", ["-c", FALLBACK_SH, "sh", ...args], { on, timeout: TIMEOUT });
+
 export function pieces(text) {
   const out = [];
   for (let at = 0; at < text.length; ) {
@@ -56,15 +60,12 @@ export function pieces(text) {
   return out.length ? out : [""];
 }
 
-// What a save found instead of the file it expected.
 export class Stale extends Error {
   constructor() { super("The file changed on the other machine while it was being saved"); }
 }
 
-// Writes `text` to `path` on the machine `on`, if the file there is still `expected` (its
-// text; null: there must be no file). Throws Stale when it is not, an Error when it can't.
-export async function write(path, on, text, expected) {
-  const seen = await run(on, "look", path);
+async function writeChunkedFallback(path, on, text, expected) {
+  const seen = await runSh(on, "look", path);
   if (seen.code !== 0) throw new Error(seen.stderr.trim() || "The file can't be read");
   const br = seen.stdout.indexOf("\n");
   const sum = (br < 0 ? seen.stdout : seen.stdout.slice(0, br)).trim();
@@ -75,12 +76,43 @@ export async function write(path, on, text, expected) {
   for (let i = 0; i < parts.length; i++) {
     const last = i === parts.length - 1;
     let r;
-    try { r = await run(on, last ? "done" : "part", path, beside, parts[i], sum, i === 0 ? "1" : "0"); }
-    catch (e) { run(on, "drop", path, beside).catch(() => {}); throw e; }
+    try { r = await runSh(on, last ? "done" : "part", path, beside, parts[i], sum, i === 0 ? "1" : "0"); }
+    catch (e) { runSh(on, "drop", path, beside).catch(() => {}); throw e; }
     if (r.code === 17) throw new Stale();
-    if (r.code !== 0) {
-      if (!last) run(on, "drop", path, beside).catch(() => {});
-      throw new Error(r.stderr.trim() || "The file can't be written");
-    }
+    if (r.code !== 0) { if (!last) runSh(on, "drop", path, beside).catch(() => {}); throw new Error(r.stderr.trim() || "The file can't be written"); }
+  }
+}
+
+export async function write(path, on, text, expected) {
+  const slash = path.lastIndexOf("/");
+  const nonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  const beside = `${path.slice(0, slash + 1)}.${path.slice(slash + 1)}.herdr-${nonce}`;
+  const expHash = expected === null ? "absent" : createHash("sha256").update(expected, "utf8").digest("hex");
+  const tmpDir = `${appHome()}/data/remote-tmp`;
+  const localTmp = `${tmpDir}/put-${nonce}.tmp`;
+  try {
+    await mkdir(tmpDir, { recursive: true });
+    await writeFile(localTmp, text, "utf8");
+    const r = await exec("sh", [
+      "-c",
+      'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 98; exec "$HC" exec --on "$1" --timeout 55 -- sh -c "$2" herdr-put "$3" "$4" "$5" < "$6"',
+      "remote-put",
+      on,
+      REMOTE_PUT,
+      path,
+      beside,
+      expHash,
+      localTmp,
+    ], { timeout: TIMEOUT });
+    if (r.code === 0) return;
+    if (r.code === 17) throw new Stale();
+    if (r.code === 98) return await writeChunkedFallback(path, on, text, expected);
+    throw new Error(r.stderr.trim() || "The file can't be written");
+  } catch (e) {
+    if (e instanceof Stale) throw e;
+    if (/not found|cannot start/i.test(String(e?.message ?? e))) return await writeChunkedFallback(path, on, text, expected);
+    throw e;
+  } finally {
+    unlink(localTmp).catch(() => {});
   }
 }

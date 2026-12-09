@@ -13,16 +13,17 @@
 // The key command `file-explorer.undo` takes back the last move, rename or Trash.
 // Modified from Herdr's `files` mod (version 0.1.16, Apache-2.0): see NOTICE at the repository root.
 import { createHash } from "crypto";
-import { readFile } from "fs/promises";
+import { mkdir, readFile, writeFile } from "fs/promises";
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
-import { appHome, spaces, panes, focused, exec, watchFolder, pickFiles, theme, settings, window, props, layout, openOverlay, notify, nextCommand, keys, checking, run, shared, setShared } from "herdr";
+import { appHome, spaces, panes, focused, exec, home, machines, watchFolder, pickFiles, theme, settings, window, props, layout, openOverlay, notify, nextCommand, keys, checking, run, shared, setShared } from "herdr";
 import Menu, { any } from "./menu.js";
 import Naming from "./naming.js";
 import Confirm from "./confirm.js";
 import { fileIcon, folderIcon } from "./icons.js";
 import * as ops from "./ops.js";
 import * as docs from "./docs.js";
+import { batchGitStatusRemote, batchListDirsRemote, batchPrefetchChildren, downloadRemoteAndOpenLocal, PREFETCH_SKIP_DIRS, resolveSpaceLocationForFiles } from "./remote-batch.js";
 import { formatShortcut } from "./shortcut.js";
 
 const MOD = "file-explorer";
@@ -30,10 +31,18 @@ const DOC_ROW_H = 38;
 const DOC_KEYS = { mode: "file-explorer.viewMode", sort: "file-explorer.docSort", favs: "file-explorer.docFavs", recent: "file-explorer.docRecent" };
 const readStore = (k, fb) => { try { const v = localStorage.getItem(k); return v === null ? fb : JSON.parse(v); } catch { return fb; } };
 const writeStore = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
-const docsCache = globalThis[Symbol.for("file-explorer.docsCache.v2")] ??= new Map();
-const treeCache = globalThis[Symbol.for("file-explorer.treeCache.v1")] ??= new Map();
+const docsCache = globalThis[Symbol.for("file-explorer.docsCache.v2")] instanceof Map
+  ? globalThis[Symbol.for("file-explorer.docsCache.v2")]
+  : (globalThis[Symbol.for("file-explorer.docsCache.v2")] = new Map());
+const treeCache = globalThis[Symbol.for("file-explorer.treeCache.v1")] instanceof Map
+  ? globalThis[Symbol.for("file-explorer.treeCache.v1")]
+  : (globalThis[Symbol.for("file-explorer.treeCache.v1")] = new Map());
+const remoteHomeCache = globalThis[Symbol.for("file-explorer.remoteHomes.v1")] instanceof Map
+  ? globalThis[Symbol.for("file-explorer.remoteHomes.v1")]
+  : (globalThis[Symbol.for("file-explorer.remoteHomes.v1")] = new Map());
 const lruSet = (map, k, v, max = 20) => { map.delete(k); map.set(k, v); if (map.size > max) map.delete(map.keys().next().value); };
 const docCachePath = (pk) => `${appHome()}/data/file-explorer/docs-cache/${createHash("sha256").update(pk).digest("hex").slice(0, 16)}.json`;
+const treeCachePath = (tk) => `${appHome()}/data/file-explorer/tree-cache/${createHash("sha256").update(tk).digest("hex").slice(0, 16)}.json`;
 async function findNodeBin() {
   const cached = globalThis[Symbol.for("file-explorer.nodeBin.v1")];
   if (cached !== undefined) return cached;
@@ -114,23 +123,16 @@ const undoKey = () => keyOf(`${MOD}.undo`);
 // first terminal's, else the space's first terminal's. The space's `folder` is the last
 // resort: it is where the space was made, often another project.
 const held = new Map(), lastSpaceLoc = new Map();
-function terminalFolder(space, tab) {
-  const all = panes().filter(p => p.terminal && p.cwd), tabs = new Set((space?.tabs ?? []).map(t => t.id));
-  return (all.find(p => p.tab === tab) ?? all.find(p => tabs.has(p.tab)))?.cwd ?? null;
+function location(spaceDirOverrides = null) {
+  return resolveSpaceLocationForFiles({
+    space: spaces().find(s => s.active) ?? null,
+    focused: focused(),
+    allPanes: panes(),
+    heldByTab: held,
+    lastSpaceLoc,
+    spaceDirOverrides,
+  });
 }
-function location() {
-  const space = spaces().find(s => s.active), f = focused();
-  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-  if (pane?.mod) {
-    const keep = held.get(pane.tab) ?? lastSpaceLoc.get(space?.id);
-    if (keep) return keep;
-  }
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  const at = { cwd: pane?.cwd || f?.cwd || terminalFolder(space, pane?.tab ?? f?.tab) || space?.folder, on, space: space?.id };
-  if (pane && !pane.mod) { held.set(pane.tab, at); if (space?.id) lastSpaceLoc.set(space.id, at); }
-  return at;
-}
-const key = () => JSON.stringify(location());
 const PER_FOLDER = 500, TOTAL = 5000;
 
 async function directory(path, on) {
@@ -306,10 +308,19 @@ export default class Files extends View {
     });
     this.doc.input.on("focus", (_e, cx) => { this.doc.focused = true; cx.notify(); });
     this.doc.input.on("blur", (_e, cx) => { this.doc.focused = false; cx.notify(); });
+    this.spacePathOverrides = {};
+    this.remotePathInput = InputState.new({ placeholder: "输入远程目录路径后回车跳转…" });
+    this.remotePathInput.on("submit", (_e, cx) => {
+      const nextDir = this.remotePathInput.value().trim();
+      const spId = this.context?.space;
+      if (!nextDir || !this.on || !spId) return;
+      this.setSpaceDir(spId, nextDir, cx);
+    });
     this.tree = [];
     this.cursor = null;
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set();
+    this.entryTimes = new Map(); this.prefetching = new Set();
     this.git = EMPTY_GIT;
     this.nestedGit = new Map(); // status for expanded checkouts, by their tree path
     this.inIgnored = false; // the folder shown is itself inside an ignored one
@@ -416,14 +427,15 @@ export default class Files extends View {
     return d.memoView;
   }
 
-  async prewarmDocview(cx, cwd, items) {
+  async prewarmDocview(cx, cwd, items, on = null) {
   if (!cwd || !Array.isArray(items) || !items.length) return;
   const fast = [], office = [];
   for (let i = 0; i < items.length && (fast.length < 16 || office.length < 8); i++) {
     const [rel, ci, , sz] = items[i];
     if (!(sz > 0 && sz <= 15 * 1024 * 1024)) continue;
-    if ((ci === 2 || ci === 4) && fast.length < 16) fast.push(ops.under(cwd, rel));
-    else if (ci === 1 && office.length < 8) office.push(ops.under(cwd, rel));
+    const entry = on ? { path: ops.under(cwd, rel), on } : ops.under(cwd, rel);
+    if ((ci === 2 || ci === 4) && fast.length < 16) fast.push(entry);
+    else if (ci === 1 && office.length < 8) office.push(entry);
   }
   const paths = [...fast, ...office];
   if (!paths.length) return;
@@ -451,7 +463,7 @@ export default class Files extends View {
   }).catch(() => {});
 }
 
-  // Strictly asynchronous, non-blocking, SWR + two-tier cache (globalThis + disk JSON).
+  // Strictly asynchronous, non-blocking, SWR + two-tier cache (globalThis + disk JSON) for BOTH local & remote.
   // NEVER calls cx.notify() synchronously (safe when scheduled from render()/refresh()).
   ensureDocs(cx, { force = false, dirty = false, silent = false } = {}) {
     if (checking() || !this.context?.cwd) return;
@@ -462,8 +474,8 @@ export default class Files extends View {
     cx.spawn(async cx => {
       await cx.sleep(0); // strictly outside any render() draw!
       if (!this.current(context)) return;
-      // Tier 2: fast native disk cache hydration (<5ms) on first access in this process
-      if (!on && !entry.diskLoaded) {
+      // Tier 2: fast native disk cache hydration (<5ms) for BOTH local and remote projects
+      if (!entry.diskLoaded) {
         entry.diskLoaded = true;
         try {
           const raw = JSON.parse(await readFile(docCachePath(pk), "utf8"));
@@ -481,15 +493,19 @@ export default class Files extends View {
       if (!docs.shouldRefreshIndex(entry, Date.now(), { force, dirty })) return;
       if (!entry.inFlight) {
         entry.inFlight = (async () => {
+          const outFile = docCachePath(pk);
           const node = !on ? await findNodeBin() : null;
           if (!on && node) {
-            const outFile = docCachePath(pk);
             const r = await exec(node, [`${appHome()}/mods/file-explorer/doc-index.mjs`, cwd, outFile, String(docs.MAX_DOCS)], { timeout: 15000 });
             if (r.code !== 0) throw new Error(r.stderr?.trim() || `doc-index failed (exit ${r.code})`);
             return docs.normalizeIndex(JSON.parse(await readFile(outFile, "utf8")));
           }
           const scanned = await docs.scanDocuments(cwd, on, exec);
-          return docs.buildIndexFromItems(scanned.items, scanned.truncated);
+          const idx = docs.buildIndexFromItems(scanned.items, scanned.truncated);
+          mkdir(`${appHome()}/data/file-explorer/docs-cache`, { recursive: true })
+            .then(() => writeFile(outFile, JSON.stringify(idx), "utf8"))
+            .catch(() => {});
+          return idx;
         })().finally(() => { entry.inFlight = null; });
       }
       this.doc.syncing = true; this.doc.error = null;
@@ -498,7 +514,7 @@ export default class Files extends View {
         const nextIdx = await entry.inFlight;
         entry.index = nextIdx; entry.scannedAt = Date.now();
         if (this.current(context)) { this.doc.index = nextIdx; this.doc.error = null; this.doc.rev++; }
-        if (!on && nextIdx.items.length) this.prewarmDocview(cx, cwd, nextIdx.items).catch(() => {});
+        if (nextIdx.items.length) this.prewarmDocview(cx, cwd, nextIdx.items, on).catch(() => {});
       } catch (e) {
         if (this.current(context) && !this.doc.index.items.length) this.doc.error = String(e?.message ?? e);
       } finally {
@@ -554,23 +570,87 @@ export default class Files extends View {
   }
 
   current(context) {
-    return this.context === context && key() === context.key;
+    return this.context === context && this.resolveKey() === context.key;
+  }
+
+  persistRemoteTreeCache(context) {
+    if (!context?.on) return;
+    lruSet(treeCache, context.key, {
+      entries: new Map(this.entries),
+      git: this.git,
+      nestedGit: new Map(this.nestedGit),
+      top: this.top,
+      inIgnored: this.inIgnored,
+    }, 20);
+    mkdir(`${appHome()}/data/file-explorer/tree-cache`, { recursive: true })
+      .then(() => writeFile(treeCachePath(context.key), JSON.stringify({ entries: [...this.entries.entries()], top: this.top, ts: Date.now() }), "utf8"))
+      .catch(() => {});
+  }
+
+  prefetchVisibleChildren(parentRels, context, cx) {
+    if (!context?.on || checking()) return;
+    const parents = Array.isArray(parentRels) ? parentRels : [parentRels];
+    const targets = [];
+    for (const parentRel of parents) {
+      const list = this.entries.get(parentRel);
+      if (!Array.isArray(list)) continue;
+      for (const e of list) {
+        if (!e?.dir || PREFETCH_SKIP_DIRS.has(e.name)) continue;
+        const childRel = parentRel ? `${parentRel}/${e.name}` : e.name;
+        if (this.entries.has(childRel) || this.prefetching.has(childRel)) continue;
+        targets.push(childRel);
+        if (targets.length >= 16) break;
+      }
+      if (targets.length >= 16) break;
+    }
+    if (!targets.length) return;
+    for (const t of targets) this.prefetching.add(t);
+    cx.spawn(async (cx2) => {
+      try {
+        const fetched = await batchPrefetchChildren(context.cwd, targets, context.on, exec, { maxDirs: 16, perDirLimit: 300 });
+        if (!this.current(context)) return;
+        const now = Date.now();
+        let touchedExpanded = false;
+        for (const [rel, list] of fetched.entries()) {
+          if (list === null) continue;
+          const sorted = list.slice(0, PER_FOLDER).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+          this.entries.set(rel, sorted);
+          this.entryTimes.set(rel, now);
+          if (this.folders.has(rel)) touchedExpanded = true;
+        }
+        this.persistRemoteTreeCache(context);
+        if (touchedExpanded) { this.treeRev++; cx2.notify(); }
+      } catch {}
+      finally {
+        if (this.context === context) {
+          for (const t of targets) this.prefetching.delete(t);
+        }
+      }
+    });
   }
 
   async loadFolder(path, context) {
     const { on, cwd: root } = context;
-    const cwd = path ? ops.under(root, path) : root;
-    const entries = await directory(cwd, on);
-    for (const entry of entries) {
-      if (!entry.gitMarker) continue;
-      if (!this.current(context) || (path && !this.folders.has(path))) return;
-      entry.repo = await gitRoot(ops.under(cwd, entry.name), on, true);
+    let entries;
+    if (on) {
+      const dirs = await batchListDirsRemote(root, [path || "."], on, exec, { perDirLimit: PER_FOLDER, includeRoot: !path });
+      entries = dirs.get(path) ?? [];
+    } else {
+      const cwd = path ? ops.under(root, path) : root;
+      entries = await directory(cwd, on);
+      for (const entry of entries) {
+        if (!entry.gitMarker) continue;
+        if (!this.current(context) || (path && !this.folders.has(path))) return;
+        entry.repo = await gitRoot(ops.under(cwd, entry.name), on, true);
+      }
     }
     if (!this.current(context) || (path && !this.folders.has(path))) return;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
+    this.entryTimes.set(path, Date.now());
     this.treeRev++;
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
+    if (on) this.persistRemoteTreeCache(context);
   }
 
   entry(path) {
@@ -578,10 +658,39 @@ export default class Files extends View {
     return this.entries.get(ops.parent(path))?.find(entry => entry.name === name);
   }
 
+  resolveLocation() {
+    const at = location(this.spacePathOverrides);
+    if (at.on && !at.cwd && remoteHomeCache.has(at.on)) {
+      return { ...at, cwd: remoteHomeCache.get(at.on) };
+    }
+    return at;
+  }
+
+  resolveKey() {
+    return JSON.stringify(this.resolveLocation());
+  }
+
+  setSpaceDir(spaceId, dir, cx) {
+    if (!spaceId) return;
+    const clean = String(dir ?? "").trim().replace(/\/+$/, "") || "/";
+    this.spacePathOverrides = { ...this.spacePathOverrides, [spaceId]: clean };
+    this.refresh(cx, true);
+    cx.notify();
+  }
+
+  resetSpaceDir(spaceId, cx) {
+    if (!spaceId || !this.spacePathOverrides[spaceId]) return;
+    const next = { ...this.spacePathOverrides };
+    delete next[spaceId];
+    this.spacePathOverrides = next;
+    this.refresh(cx, true);
+    cx.notify();
+  }
+
   // `force`: this panel just changed a file (act(), bring()). The scan is then made after the
   // change, also while the window isn't active.
   refresh(cx, force = false) {
-    const { cwd, on } = location(), next = key();
+    const loc = this.resolveLocation(), { cwd, on, space } = loc, next = JSON.stringify(loc);
     const visiting = next !== this.context?.key;
     if (visiting) {
       if (this.context) {
@@ -591,10 +700,26 @@ export default class Files extends View {
       }
       this.cursor = this.scrollTo = null;
       const saved = this.saved.get(next), cachedTree = treeCache.get(next);
-      this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on;
+      this.context = { key: next, cwd, on, space, dirtyAt: 0 }; this.root = cwd; this.on = on;
+      if (on && cwd && this.remotePathInput) this.remotePathInput.set_value(cwd);
+      if (on && !cwd && !remoteHomeCache.has(on) && !checking()) {
+        cx.spawn(async (cx2) => {
+          const r = await exec("sh", ["-c", 'printf %s "$HOME"'], { on, timeout: 5000 }).catch(() => null);
+          const h = r?.code === 0 ? r.stdout.trim() : "";
+          if (h.startsWith("/")) {
+            remoteHomeCache.set(on, h);
+            const curHomes = shared("herdr.remoteHomes");
+            setShared("herdr.remoteHomes", { ...(curHomes && typeof curHomes === "object" ? curHomes : {}), [on]: h });
+            this.refresh(cx2, true);
+            cx2.notify();
+          }
+        });
+      }
       this.entries = cachedTree ? new Map(cachedTree.entries) : new Map();
       this.folders = new Set(saved?.folders);
       this.pending = new Set();
+      this.entryTimes = new Map();
+      this.prefetching = new Set();
       this.git = cachedTree?.git ?? EMPTY_GIT;
       this.nestedGit = cachedTree ? new Map(cachedTree.nestedGit) : new Map();
       this.error = null; this.limited = false;
@@ -633,13 +758,68 @@ export default class Files extends View {
       allowInactive: force || visiting,
     };
     context.catchUp = false;
-    context.pollAt = context.watchAt = now + 10000;
+    context.pollAt = context.watchAt = now + (on ? 15000 : 10000);
     // The scan, the watch and the git calls run for real: not in a check.
     if (checking()) return;
     this.loading = true;
     this.limited = false;
     cx.spawn(async cx => {
       try {
+        // Tier-2 disk cache hydration (<2ms) for remote trees on cold visit
+        if (on && visiting && !treeCache.has(context.key)) {
+          try {
+            const disk = JSON.parse(await readFile(treeCachePath(context.key), "utf8"));
+            if (Array.isArray(disk?.entries) && this.current(context) && !this.entries.size) {
+              this.entries = new Map(disk.entries);
+              this.top = disk.top ?? null;
+              this.treeRev++;
+              cx.notify();
+            }
+          } catch {}
+        }
+        // Phase 1 (FAST 1-RTT): list root + expanded folders with ZERO git status blocking!
+        if (on) {
+          const dirs = await batchListDirsRemote(cwd, [...this.folders], on, exec, { perDirLimit: PER_FOLDER });
+          if (!this.current(context)) return;
+          const nowTs = Date.now();
+          let used = 0;
+          for (const [rel, list] of dirs.entries()) {
+            if (list === null) {
+              this.folders.delete(rel);
+              this.entries.delete(rel);
+              continue;
+            }
+            const sliced = list.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used)))
+              .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+            this.entries.set(rel, sliced);
+            this.entryTimes.set(rel, nowTs);
+            used += sliced.length;
+            if (list.length > PER_FOLDER || used >= TOTAL) this.limited = true;
+          }
+          this.nestedGit = new Map();
+          this.error = null;
+          this.treeRev++;
+          context.pollAt = nowTs + 15000;
+          context.watchAt = context.pollAt;
+          context.dirtyAt = 0;
+          this.persistRemoteTreeCache(context);
+          // Phase 2 (non-blocking background): lightweight git status (no --ignored=matching) + speculative child prefetch!
+          this.prefetchVisibleChildren(["", ...this.folders], context, cx);
+          cx.spawn(async (cx2) => {
+            try {
+              const gs = await batchGitStatusRemote(cwd, on, exec);
+              if (!this.current(context)) return;
+              const git = gs.gitRoot ? gitMarks(gs.gitStatus, gs.gitRoot) : EMPTY_GIT;
+              this.git = git;
+              this.top = gs.gitRoot;
+              this.inIgnored = [...git.ignored].some((p) => ops.within(cwd, p));
+              this.treeRev++;
+              this.persistRemoteTreeCache(context);
+              cx2.notify();
+            } catch {}
+          });
+          return;
+        }
         this.watchRoot(cwd, context, cx);
         const dirtyAtListing = context.dirtyAt;
         for (const path of ["", ...this.folders]) {
@@ -736,6 +916,7 @@ export default class Files extends View {
         if (appliedOptimistic) this.refresh(cx, true);
       }
       else if (r.op === "clip") notify({ title: `Copied “${ops.base(r.from)}”`, body: "Paste it in Finder, or in a folder here" });
+      else if (done.note) notify({ title: ops.base(r.from || r.to || ""), body: done.note, level: "info", timeout: 2400 });
       else if (!quiet) {
         if (!appliedOptimistic && r.root === this.root && (r.on ?? null) === (this.on ?? null)) {
           if (r.op === "move") this.moved(r.from, r.to); else if (r.op === "trash") this.gone(r.from);
@@ -786,7 +967,8 @@ export default class Files extends View {
       const before = this.last, turn = ++this.turn;
       this.last = null;
       for (const source of sources) {
-        const done = await ops.perform({ op: "add", root: r.root, on: r.on, to: r.to, source });
+        const opName = r.on ? "upload" : "add";
+        const done = await ops.perform({ op: opName, root: r.root, on: r.on, to: r.to, source });
         if (done.error) missed.push({ name: ops.base(source), error: done.error }); else made.push(done.name);
       }
       if (made.length) {
@@ -894,13 +1076,35 @@ export default class Files extends View {
     if (this.folders.has(path)) {
       for (const folder of [...this.folders]) if (folder === path || folder.startsWith(path + "/")) {
         this.folders.delete(folder);
-        this.entries.delete(folder);
       }
     } else {
       this.folders.add(path);
-      if (this.entry(path)?.repo) this.refresh(cx);
-      else if (!this.entries.has(path) && !this.pending.has(path)) {
-        const context = this.context;
+      const context = this.context;
+      if (this.on) {
+        if (this.entries.has(path)) {
+          this.prefetchVisibleChildren(path, context, cx);
+          const age = Date.now() - (this.entryTimes.get(path) || 0);
+          if (age > 15000 && !this.pending.has(path)) {
+            this.pending.add(path);
+            cx.spawn(async (cx2) => {
+              try { await this.loadFolder(path, context); }
+              catch {}
+              finally { if (this.context === context) this.pending.delete(path); cx2.notify(); }
+            });
+          }
+        } else if (!this.pending.has(path)) {
+          this.pending.add(path);
+          cx.spawn(async (cx2) => {
+            try {
+              await this.loadFolder(path, context);
+              if (this.current(context)) this.prefetchVisibleChildren(path, context, cx2);
+            } catch (e) { if (this.current(context)) this.error = String(e); }
+            finally { if (this.context === context) this.pending.delete(path); cx2.notify(); }
+          });
+        }
+      } else if (this.entry(path)?.repo) {
+        this.refresh(cx);
+      } else if (!this.entries.has(path) && !this.pending.has(path)) {
         this.pending.add(path);
         cx.spawn(async cx => {
           try { await this.loadFolder(path, context); }
@@ -920,7 +1124,13 @@ export default class Files extends View {
     if (!this.root) return;
     this.touchDocRecent(path);
     const abs = ops.under(this.root, path);
-    if (!this.on && docs.isExternalOnlyFile(abs)) {
+    if (docs.isExternalOnlyFile(abs)) {
+      if (this.on) {
+        downloadRemoteAndOpenLocal(this.on, abs, exec, appHome()).then(() => {
+          notify({ title: "已下载并用本机默认软件打开", body: abs.split("/").pop(), level: "info", timeout: 2000 });
+        }, (e) => notify({ title: "远端文件外部打开失败", body: String(e?.message ?? e), level: "error" }));
+        return;
+      }
       const opener = window()?.platform === "macos" ? "open" : "xdg-open";
       exec(opener, [abs], { timeout: 5000 }).then((r) => {
         if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || abs, level: "error" });
@@ -1205,7 +1415,7 @@ export default class Files extends View {
 
   render(cx) {
     if (this.other) return this.other.render(cx);
-    if (key() !== this.context?.key) this.refresh(cx);
+    if (this.resolveKey() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
     // A menu or a dialog left something to do. Taken in a task: only one copy gets it.
     // Waits one step first, in its own scope and outside the draw: act() notifies. A second render
@@ -1287,6 +1497,14 @@ export default class Files extends View {
             .tooltip(keyOf(`${SEARCH}.open`) ? `项目全文搜索与替换 (${keyOf(`${SEARCH}.open`)})` : "项目全文搜索与替换")
             .on_click(() => run(`${SEARCH}.open`))
             .child("Search")))
+        .when(Boolean(this.on), el => {
+          const mInfo = (machines() ?? []).find((m) => m?.name === this.on);
+          const ready = !mInfo || mInfo.layout === "ready";
+          return el.child(h_flex().id("fe-remote-badge").h(18).px(5).gap(4).flex_none().items_center().rounded(5).bg(t.raised).text_size(10.5).text_color(t.muted)
+            .tooltip(ready ? `当前跟随 SSH 远程机 ${this.on}` : `SSH 远程机 ${this.on} 未连接 (${mInfo.layout})`)
+            .child(div().flex_none().w(5).h(5).rounded(3).bg(ready ? t.ansi2 : t.dim))
+            .child(this.on));
+        })
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11.5).text_color(t.dim).child(this.root?.split(/[\\/]/).pop() ?? ""))
         .when(Boolean(active), el => el.child(h_flex().id("files-reveal").size(24).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
           .hover(st => st.bg(t.hover)).tooltip("Reveal active file in Files").on_click((_e, cx) => this.reveal(cx))
@@ -1295,6 +1513,22 @@ export default class Files extends View {
           .hover(st => st.bg(t.hover).text_color(t.foreground))
           .tooltip("在宽屏独立标签页打开文件编辑工作台 (Cmd+Shift+E)")
           .on_click(() => run("tabs-names.open-editor")).child("↗ 宽屏")))
+      .when(Boolean(this.on), el => el.child(h_flex().id("fe-remote-path-bar").flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.background)
+        .child(h_flex().id("fe-remote-up").h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).bg(t.raised).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("返回上一级目录")
+          .on_click((_e, cx) => {
+            const up = this.root && this.root !== "/" ? (this.root.replace(/\/+$/, "").slice(0, this.root.replace(/\/+$/, "").lastIndexOf("/")) || "/") : "/";
+            this.setSpaceDir(this.context?.space, up, cx);
+          }).child("↑"))
+        .child(div().flex_1().min_w(0).child(Input.new(this.remotePathInput).h(21).text_size(11)))
+        .child(h_flex().id("fe-remote-go").h(20).px(6).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).bg(t.raised).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => {
+            const nextDir = this.remotePathInput.value().trim();
+            if (nextDir) this.setSpaceDir(this.context?.space, nextDir, cx);
+          }).child("跳转"))
+        .when(Boolean(this.context?.space && this.spacePathOverrides[this.context.space]), x => x.child(h_flex().id("fe-remote-reset").h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("回到当前 Space 默认目录")
+          .on_click((_e, cx) => this.resetSpaceDir(this.context?.space, cx)).child("重置")))))
       .child(isDocs
         ? this.renderDocs(t, active, dark, cx)
         : v_flex().id("files-tree").flex_1().min_h(0).overflow_hidden().border_1().border_color(this.over?.dir === "" ? t.accent : CLEAR).rounded_b(10)

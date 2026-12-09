@@ -5,10 +5,24 @@
 // A repository that is not on GitHub, or a machine without `gh` or not logged in to it, has
 // no marks, and nothing says so: the panel is about git first.
 
-import { exec } from "herdr";
+import { exec, home } from "herdr";
+import { parseGitHubRepoFromRemotes } from "./remote-batch.js";
 
 const TIMEOUT = 20000;
 const MOST = 60;
+const remoteGhAvail = globalThis[Symbol.for("git-panel.remoteGhAvail.v1")] instanceof Map
+  ? globalThis[Symbol.for("git-panel.remoteGhAvail.v1")]
+  : (globalThis[Symbol.for("git-panel.remoteGhAvail.v1")] = new Map());
+let localGhBin = null;
+async function findLocalGh() {
+  if (localGhBin) return localGhBin;
+  for (const p of ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]) {
+    const r = await exec("test", ["-x", p], { timeout: 1500 }).catch(() => null);
+    if (r?.code === 0) { localGhBin = p; return p; }
+  }
+  localGhBin = "gh";
+  return localGhBin;
+}
 
 // The worse of two states, for a commit or a pull request with several checks.
 const ORDER = ["fail", "running", "pass"];
@@ -23,19 +37,46 @@ function state(status, conclusion) {
   return null;
 }
 
-async function json(args, cwd, on) {
-  const r = await exec("gh", args, { cwd, on, timeout: TIMEOUT });
-  if (r.code !== 0) throw new Error(r.stderr.trim() || "gh failed");
-  return JSON.parse(r.stdout || "null");
+function parseJsonSafe(raw) {
+  try { return JSON.parse(raw || "null"); }
+  catch { throw new Error("Invalid gh JSON response"); }
 }
 
-// The repository as GitHub names it: { name: "owner/repo", url }, or null when it is not there
-// (or `gh` is not, or is not logged in).
-export async function repo(cwd, on) {
+async function json(args, cwd, on, localRepo = null) {
+  if (on && localRepo && remoteGhAvail.get(on) === false) {
+    const gh = await findLocalGh();
+    const r = await exec(gh, [...args, "--repo", localRepo], { cwd: home(), on: null, timeout: TIMEOUT });
+    if (r.code !== 0) throw new Error(r.stderr.trim() || "gh failed");
+    return parseJsonSafe(r.stdout);
+  }
+  const r = await exec("gh", args, { cwd, on, timeout: TIMEOUT }).catch((e) => ({ code: 127, stdout: "", stderr: String(e?.message ?? e) }));
+  if (r.code === 0) {
+    if (on) remoteGhAvail.set(on, true);
+    return parseJsonSafe(r.stdout);
+  }
+  if (on && localRepo) {
+    if (r.code === 127 || /not found|cannot start/i.test(r.stderr || "")) remoteGhAvail.set(on, false);
+    const gh = await findLocalGh();
+    const loc = await exec(gh, [...args, "--repo", localRepo], { cwd: home(), on: null, timeout: TIMEOUT });
+    if (loc.code !== 0) throw new Error(loc.stderr.trim() || "gh failed");
+    return parseJsonSafe(loc.stdout);
+  }
+  throw new Error(r.stderr.trim() || "gh failed");
+}
+
+// The repository as GitHub names it: { name: "owner/repo", url, localRepo? }, or null when it is not there
+// (or `gh` is not, or is not logged in). Falls back to local `gh --repo` when remote host lacks `gh`!
+export async function repo(cwd, on, remoteVText = "") {
+  const parsed = on && remoteVText ? parseGitHubRepoFromRemotes(remoteVText) : null;
+  if (on && parsed && remoteGhAvail.get(on) === false) {
+    return { name: parsed.ownerRepo, url: parsed.url, localRepo: parsed.full };
+  }
   try {
-    const r = await json(["repo", "view", "--json", "nameWithOwner,url"], cwd, on);
-    return r?.url ? { name: r.nameWithOwner, url: r.url } : null;
-  } catch { return null; }
+    const r = await json(["repo", "view", "--json", "nameWithOwner,url"], cwd, on, parsed?.full ?? null);
+    return r?.url ? { name: r.nameWithOwner, url: r.url, localRepo: parsed?.full ?? null } : null;
+  } catch {
+    return parsed ? { name: parsed.ownerRepo, url: parsed.url, localRepo: parsed.full } : null;
+  }
 }
 
 // gh accepts HOST/OWNER/REPO, also on Enterprise. Pin it to the selected run's
@@ -48,7 +89,7 @@ export function runRepo(run, repoUrl) {
 }
 
 export async function failedJobs(run, cwd, on, repo) {
-  const data = await json(["run", "view", String(run.id), "--repo", repo, "--json", "jobs"], cwd, on);
+  const data = await json(["run", "view", String(run.id), "--repo", repo, "--json", "jobs"], cwd, on, repo);
   return (data?.jobs ?? []).filter((job) => job.databaseId && state(job.status, job.conclusion) === "fail")
     .map((job) => ({ id: String(job.databaseId), name: job.name, conclusion: job.conclusion,
       steps: (job.steps ?? []).filter((s) => state(s.status, s.conclusion) === "fail").map((s) => s.name) }));
@@ -64,7 +105,12 @@ const LOG = `{
 } | tail -c 32768`;
 
 export async function failedLog(id, cwd, on, repo) {
-  const result = await exec("sh", ["-c", LOG, "gh-log", String(id), repo], { cwd, on, timeout: 60000 });
+  const useLocal = Boolean(on && remoteGhAvail.get(on) === false);
+  const runOpts = useLocal ? { cwd: home(), on: null, timeout: 60000 } : { cwd, on, timeout: 60000 };
+  let result = await exec("sh", ["-c", LOG, "gh-log", String(id), repo], runOpts).catch(() => ({ code: 127, stdout: "", stderr: "" }));
+  if (on && !useLocal && (result.code !== 0 || !/\n0\n?$/.test(result.stdout || ""))) {
+    result = await exec("sh", ["-c", LOG, "gh-log", String(id), repo], { cwd: home(), on: null, timeout: 60000 });
+  }
   const body = result.stdout || "", end = /\n(\d+)\n?$/.exec(body);
   if (result.code !== 0 || !end) throw new Error(result.stderr?.trim() || "Could not read the job log.");
   const whole = body.startsWith("BEGIN_LOG\n");
@@ -85,12 +131,12 @@ function failedCheck(check) {
 // { prs: [{ branch, oid, cross, number, title, url, draft, checks, failure }], runs: { sha: { state, url, name, id } },
 // releases: { tag: { latest, pre, draft } }, running }. A part that could not be read is empty.
 // `running`: a workflow is under way, so it is worth looking again soon.
-export async function read(cwd, on) {
+export async function read(cwd, on, localRepo = null) {
   const quiet = (p) => p.catch(() => []);
   const [prs, runs, releases] = await Promise.all([
-    quiet(json(["pr", "list", "--state", "open", "--limit", String(MOST), "--json", "number,title,headRefName,headRefOid,isDraft,isCrossRepository,url,statusCheckRollup"], cwd, on)),
-    quiet(json(["run", "list", "--limit", String(MOST), "--json", "databaseId,headSha,status,conclusion,workflowName,url"], cwd, on)),
-    quiet(json(["release", "list", "--limit", String(MOST), "--json", "tagName,isLatest,isPrerelease,isDraft"], cwd, on)),
+    quiet(json(["pr", "list", "--state", "open", "--limit", String(MOST), "--json", "number,title,headRefName,headRefOid,isDraft,isCrossRepository,url,statusCheckRollup"], cwd, on, localRepo)),
+    quiet(json(["run", "list", "--limit", String(MOST), "--json", "databaseId,headSha,status,conclusion,workflowName,url"], cwd, on, localRepo)),
+    quiet(json(["release", "list", "--limit", String(MOST), "--json", "tagName,isLatest,isPrerelease,isDraft"], cwd, on, localRepo)),
   ]);
   const out = { prs: [], runs: {}, releases: {}, running: false };
   for (const p of prs ?? []) {

@@ -18,11 +18,47 @@ const PER = 12, PROJECTS = 40;
 // top, each on a line, then the files from the top (from the folder itself outside a
 // repository), sorted, and an empty line: what tells a whole answer from one cut short.
 // 127: there is no ripgrep.
-const LIST = `command -v rg >/dev/null 2>&1 || exit 127
+// Lists project files: rg --files (fastest) -> git ls-files (in git repos) -> pruned find (anywhere).
+// Works 100% on remote SSH hosts even when ripgrep (rg) is not installed!
+const LIST = `PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 n=$1; c=$2; shift 2
 if top=$(git rev-parse --show-toplevel 2>/dev/null); then pre=$(git rev-parse --show-prefix 2>/dev/null); cd "$top" || exit 1; else top=; pre=; fi
-narrow() { if [ $# -eq 0 ]; then cat; else p=$1; shift; rg --ignore-case --no-line-number --no-filename --color never --regexp "$p" - | narrow "$@"; fi; }
-{ printf '%s\\n%s\\n' "$top" "$pre"; rg --files --hidden --glob '!.git' ./ 2>/dev/null | narrow "$@" | head -n "$n" | LC_ALL=C sort; echo; } | head -c "$c"`;
+if command -v rg >/dev/null 2>&1; then
+  narrow() { if [ $# -eq 0 ]; then cat; else p=$1; shift; rg --ignore-case --no-line-number --no-filename --color never --regexp "$p" - | narrow "$@"; fi; }
+  list_all() { rg --files --hidden --glob '!.git' ./ 2>/dev/null; }
+else
+  narrow() { if [ $# -eq 0 ]; then cat; else p=$1; shift; grep -iE -- "$p" | narrow "$@"; fi; }
+  if [ -n "$top" ]; then
+    list_all() { git ls-files -co --exclude-standard 2>/dev/null | sed 's|^|./|'; }
+  else
+    list_all() { find . \\( -name .git -o -name node_modules -o -name .venv -o -name venv -o -name target -o -name dist -o -name build -o -name .cache \\) -prune -o -type f -print 2>/dev/null; }
+  fi
+fi
+{ printf '%s\\n%s\\n' "$top" "$pre"; list_all | narrow "$@" | head -n "$n" | LC_ALL=C sort; echo; } | head -c "$c"`;
+
+export { LIST as LIST_SCRIPT };
+
+const listCache = globalThis[Symbol.for("go-to-file.listCache.v1")] instanceof Map
+  ? globalThis[Symbol.for("go-to-file.listCache.v1")]
+  : (globalThis[Symbol.for("go-to-file.listCache.v1")] = new Map());
+const LIST_CACHE_TTL_MS = 60000;
+const LIST_CACHE_STALE_MS = 15000;
+const LIST_CACHE_MAX = 20;
+
+export function getCachedList(cwd, on, now = Date.now()) {
+  const k = key(cwd, on);
+  const hit = listCache.get(k);
+  if (!hit || now - hit.at > LIST_CACHE_TTL_MS) return null;
+  return { data: hit.data, stale: now - hit.at > LIST_CACHE_STALE_MS };
+}
+
+export function setCachedList(cwd, on, data, now = Date.now()) {
+  if (!data || data.error) return;
+  const k = key(cwd, on);
+  listCache.delete(k);
+  listCache.set(k, { data, at: now });
+  if (listCache.size > LIST_CACHE_MAX) listCache.delete(listCache.keys().next().value);
+}
 
 // Lists the files of the project the folder `cwd` is in, on the machine `on`: those that match
 // every one of `patterns`, all of them with none. Resolves with what match.read() gives, or
@@ -34,9 +70,10 @@ export async function list(cwd, on, patterns = []) {
     const said = String(e?.message ?? e);
     return { error: /tim(ed|e) ?out/i.test(said) ? "Listing the files took too long" : said };
   }
-  if (done.code === 127) return { error: `ripgrep (rg) is not installed on ${on ?? "this computer"}` };
   if (done.code !== 0) return { error: done.stderr.trim() || "The files could not be listed" };
-  return match.read(done.stdout, cwd);
+  const parsed = match.read(done.stdout, cwd);
+  if (!patterns.length && !parsed.error) setCachedList(cwd, on, parsed);
+  return parsed;
 }
 
 export const key = (root, on) => `${on ?? ""}\n${root}`;

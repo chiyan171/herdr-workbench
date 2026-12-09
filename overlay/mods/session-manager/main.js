@@ -14,11 +14,11 @@ import {
   agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, canDeleteSession,
   canReconnectLiveTerminal, cleanSessionTitle, collectSessionsForProjects, collectVisibleSessionKeys,
   computeSessionLayout, detectLiveSessionIds, extractTerminalMachine, formatRelativeTime,
-  groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, mergeUndoState,
-  nextDetailKeyAfterDelete, normalizeDir, normalizeMachine, partitionBatchDelete,
-  pickDefaultTargetSpaceId, prepareSessions, projectLabel, reconcileLiveTerminals,
-  resolveActiveProjectDir, resolveRestoreTarget, resolveSessionTitle, sessionItemKey, shellJoin,
-  terminalStatusState, toggleBatchKey,
+  groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
+  mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine,
+  partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, prepareSessions,
+  projectLabel, reconcileLiveTerminals, resolveActiveProjectDir, resolveRestoreTarget,
+  resolveSessionTitle, sessionItemKey, shellJoin, terminalStatusState, toggleBatchKey,
 } from "./core.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -42,6 +42,8 @@ if (!(cacheState.byMachine instanceof Map)) {
 }
 if (!(cacheState.remoteHomes instanceof Map)) cacheState.remoteHomes = new Map();
 if (!(cacheState.remoteStatus instanceof Map)) cacheState.remoteStatus = new Map();
+if (!(cacheState.machineInFlight instanceof Map)) cacheState.machineInFlight = new Map();
+if (!(cacheState.diskHydratedMachines instanceof Set)) cacheState.diskHydratedMachines = new Set();
 if (typeof cacheState.ts !== "number") cacheState.ts = 0;
 if (typeof cacheState.source !== "string") cacheState.source = "";
 if (typeof cacheState.diskLoaded !== "boolean") cacheState.diskLoaded = false;
@@ -168,6 +170,7 @@ export default class SessionManager extends View {
     this.sessionsByKey = new Map(this.prepared.map((s) => [sessionItemKey(s), s]));
     this.knownIdSet = new Set(this.prepared.map((s) => s.id));
     this.lastTermFp = "";
+    this.lastMachineFp = machinesFingerprint(machines() ?? []);
     this.lastHostContextKey = "";
     this.liveCache = { fp: "", map: new Map(), key: "" };
     this.projFacetsCache = null;
@@ -246,13 +249,16 @@ export default class SessionManager extends View {
 
     this.ensureLoaded(cx, { force: false });
     cx.timer.every(5000, (cx) => {
-      // Only invalidate & notify when live terminals or tab titles actually changed (zero wasted 5s re-renders!)
+      // Only invalidate & notify when live terminals, tab titles, or remote machine states actually changed
       const fp = this.terminalFingerprint();
       if (fp !== this.lastTermFp) {
         this.lastTermFp = fp;
         this.rebuildPrepared({ broadcast: false });
         cx.notify();
       }
+      const mfp = machinesFingerprint(machines() ?? []);
+      if (mfp !== this.lastMachineFp) this.lastMachineFp = mfp;
+      this.reconcileRemoteMachines(cx, { trigger: "auto" });
     });
     cx.spawn(async (cx) => {
       for (;;) {
@@ -336,6 +342,167 @@ export default class SessionManager extends View {
     try { localStorage.setItem("sm.folded", JSON.stringify(this.foldedProjects)); } catch {}
   }
 
+  async hydrateRemoteDiskCache(names = []) {
+    let hydrated = false;
+    for (const rawName of names) {
+      const name = normalizeMachine(rawName);
+      if (!name || cacheState.diskHydratedMachines.has(name)) continue;
+      cacheState.diskHydratedMachines.add(name);
+      try {
+        const rawR = JSON.parse(await readFile(remoteCachePath(name), "utf8"));
+        if (Array.isArray(rawR?.sessions)) {
+          cacheState.byMachine.set(name, rawR.sessions.map((s) => ({ ...s, machine: name })));
+          if (rawR.homeDir) cacheState.remoteHomes.set(name, rawR.homeDir);
+          hydrated = true;
+        }
+      } catch {}
+    }
+    return hydrated;
+  }
+
+  syncRemoteMachine(name, { force = false } = {}) {
+    const mName = normalizeMachine(name);
+    if (!mName) return Promise.resolve([]);
+    if (!force && cacheState.machineInFlight.has(mName)) {
+      return cacheState.machineInFlight.get(mName);
+    }
+    const prev = cacheState.remoteStatus.get(mName) || {};
+    cacheState.remoteStatus.set(mName, {
+      ok: Boolean(prev.ok),
+      error: prev.error ?? null,
+      offline: false,
+      syncing: true,
+      count: prev.count ?? (cacheState.byMachine.get(mName) || []).length,
+      syncedAt: prev.syncedAt || 0,
+      failCount: prev.failCount || 0,
+      retryAfter: prev.retryAfter || 0,
+    });
+    const p = (async () => {
+      try {
+        const pyText = await loadRemotePyScript();
+        const r = await runRemotePython(exec, mName, pyText, ["index", mName, "1000"], { timeout: 25000 });
+        if (r.code !== 0) throw new Error((r.stderr || "").trim().split("\n")[0] || `exit ${r.code}`);
+        const data = JSON.parse((r.stdout || "").trim());
+        const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: mName }));
+        cacheState.byMachine.set(mName, list);
+        if (data?.homeDir) cacheState.remoteHomes.set(mName, data.homeDir);
+        cacheState.remoteStatus.set(mName, {
+          ok: true,
+          error: null,
+          offline: false,
+          syncing: false,
+          count: list.length,
+          syncedAt: Date.now(),
+          failCount: 0,
+          retryAfter: 0,
+        });
+        writeTextFile(remoteCachePath(mName), JSON.stringify(data), null).catch(() => {});
+        return list;
+      } catch (e) {
+        const failCount = (prev.failCount || 0) + 1;
+        const retryAfter = Date.now() + nextRemoteBackoffMs(failCount);
+        const existing = cacheState.byMachine.get(mName) || [];
+        cacheState.remoteStatus.set(mName, {
+          ok: false,
+          error: String(e?.message ?? e),
+          offline: false,
+          syncing: false,
+          count: existing.length,
+          syncedAt: prev.syncedAt || 0,
+          failCount,
+          retryAfter,
+        });
+        return existing;
+      }
+    })().finally(() => {
+      if (cacheState.machineInFlight.get(mName) === p) cacheState.machineInFlight.delete(mName);
+    });
+    cacheState.machineInFlight.set(mName, p);
+    return p;
+  }
+
+  reconcileRemoteMachines(cx, { trigger = "auto", targetMachine = null } = {}) {
+    if (checking()) return;
+    const plan = planRemoteMachineSync({
+      machinesList: machines() ?? [],
+      remoteStatus: cacheState.remoteStatus,
+      inFlight: new Set(cacheState.machineInFlight.keys()),
+      diskHydrated: cacheState.diskHydratedMachines,
+      knownCacheKeys: [
+        ...cacheState.byMachine.keys(),
+        ...cacheState.remoteStatus.keys(),
+        ...cacheState.remoteHomes.keys(),
+        ...cacheState.diskHydratedMachines,
+      ],
+      selectedMachine: this.selectedMachine,
+      now: Date.now(),
+      trigger,
+      targetMachine,
+    });
+    const { toHydrate, toSync, markOffline, toRemove, fallbackSelectedMachine } = plan;
+    if (!toHydrate.length && !toSync.length && !markOffline.length && !toRemove.length && fallbackSelectedMachine === null) {
+      return;
+    }
+
+    let syncChanged = false;
+    for (const name of markOffline) {
+      const prev = cacheState.remoteStatus.get(name) || {};
+      cacheState.remoteStatus.set(name, {
+        ok: Boolean(prev.ok),
+        error: prev.error === "offline" ? null : (prev.error ?? null),
+        offline: true,
+        syncing: false,
+        count: (cacheState.byMachine.get(name) || []).length,
+        syncedAt: prev.syncedAt || 0,
+        failCount: prev.failCount || 0,
+        retryAfter: 0,
+      });
+      syncChanged = true;
+    }
+    for (const name of toRemove) {
+      cacheState.byMachine.delete(name);
+      cacheState.remoteStatus.delete(name);
+      cacheState.remoteHomes.delete(name);
+      cacheState.diskHydratedMachines.delete(name);
+      syncChanged = true;
+    }
+    const activeHostNow = normalizeMachine((spaces() ?? []).find((s) => s.active)?.machine);
+    if (fallbackSelectedMachine !== null && this.selectedMachine !== activeHostNow) {
+      this.selectedMachine = activeHostNow;
+      this.selectedProject = "__CURRENT__";
+      this.selectedKeys.clear();
+      this.selectedProjects.clear();
+      this.planCache = null;
+      syncChanged = true;
+    }
+    if (syncChanged) {
+      this.sessions = mergeMachineCaches();
+      this.rebuildPrepared({ broadcast: toRemove.length > 0 });
+      cx.notify();
+    }
+
+    if (toHydrate.length || toSync.length) {
+      cx.spawn(async (cx2) => {
+        if (toHydrate.length) {
+          const hydrated = await this.hydrateRemoteDiskCache(toHydrate);
+          if (hydrated) {
+            this.sessions = mergeMachineCaches();
+            this.rebuildPrepared({ broadcast: false });
+            cx2.notify();
+          }
+        }
+        if (toSync.length) {
+          const jobs = toSync.map((name) => this.syncRemoteMachine(name, { force: trigger === "force" }));
+          cx2.notify();
+          await Promise.allSettled(jobs);
+          this.sessions = mergeMachineCaches();
+          this.rebuildPrepared({ broadcast: true });
+          cx2.notify();
+        }
+      });
+    }
+  }
+
   ensureLoaded(cx, { force = false, notifyUser = false } = {}) {
     if (checking()) return;
     cx.spawn(async (cx) => {
@@ -348,9 +515,9 @@ export default class SessionManager extends View {
 
       // Tier 2: fast disk cache hydration (<5ms) for local + any connected remote machines
       const remoteList = (machines() ?? []).filter((m) => m && m.name);
+      let hydrated = false;
       if (!cacheState.diskLoaded) {
         cacheState.diskLoaded = true;
-        let hydrated = false;
         try {
           const raw = JSON.parse(await readFile(cachePath(), "utf8"));
           if (Array.isArray(raw?.sessions) && raw.sessions.length) {
@@ -360,27 +527,22 @@ export default class SessionManager extends View {
             hydrated = true;
           }
         } catch {}
-        for (const m of remoteList) {
-          try {
-            const rawR = JSON.parse(await readFile(remoteCachePath(m.name), "utf8"));
-            if (Array.isArray(rawR?.sessions)) {
-              cacheState.byMachine.set(m.name, rawR.sessions.map((s) => ({ ...s, machine: m.name })));
-              if (rawR.homeDir) cacheState.remoteHomes.set(m.name, rawR.homeDir);
-              hydrated = true;
-            }
-          } catch {}
-        }
-        if (hydrated) {
-          this.sessions = mergeMachineCaches();
-          this.rebuildPrepared({ broadcast: false });
-          cx.notify();
-        }
+      }
+      if (remoteList.length) {
+        const remoteHydrated = await this.hydrateRemoteDiskCache(remoteList.map((m) => m.name));
+        if (remoteHydrated) hydrated = true;
+      }
+      if (hydrated) {
+        this.sessions = mergeMachineCaches();
+        this.rebuildPrepared({ broadcast: false });
+        cx.notify();
       }
 
       const age = Date.now() - (cacheState.ts || 0);
       if (!force && cacheState.sessions.length > 0 && age < SWR_COOLDOWN_MS) {
         this.rebuildPrepared({ broadcast: false });
         cx.notify();
+        this.reconcileRemoteMachines(cx, { trigger: "auto" });
         return;
       }
 
@@ -405,24 +567,20 @@ export default class SessionManager extends View {
 
           const remoteJobs = remoteList.map(async (m) => {
             if (m.layout !== "ready") {
-              cacheState.remoteStatus.set(m.name, { ok: false, error: "offline" });
-              return [];
-            }
-            try {
-              const pyText = await loadRemotePyScript();
-              const r = await runRemotePython(exec, m.name, pyText, ["index", m.name, "1000"], { timeout: 25000 });
-              if (r.code !== 0) throw new Error((r.stderr || "").trim().split("\n")[0] || `exit ${r.code}`);
-              const data = JSON.parse((r.stdout || "").trim());
-              const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: m.name }));
-              cacheState.byMachine.set(m.name, list);
-              if (data?.homeDir) cacheState.remoteHomes.set(m.name, data.homeDir);
-              cacheState.remoteStatus.set(m.name, { ok: true, error: null, count: list.length });
-              writeTextFile(remoteCachePath(m.name), JSON.stringify(data), null).catch(() => {});
-              return list;
-            } catch (e) {
-              cacheState.remoteStatus.set(m.name, { ok: false, error: String(e?.message ?? e) });
+              const prev = cacheState.remoteStatus.get(m.name) || {};
+              cacheState.remoteStatus.set(m.name, {
+                ok: Boolean(prev.ok),
+                error: prev.error === "offline" ? null : (prev.error ?? null),
+                offline: true,
+                syncing: false,
+                count: (cacheState.byMachine.get(m.name) || []).length,
+                syncedAt: prev.syncedAt || 0,
+                failCount: prev.failCount || 0,
+                retryAfter: 0,
+              });
               return cacheState.byMachine.get(m.name) || [];
             }
+            return this.syncRemoteMachine(m.name, { force });
           });
 
           const [localRes] = await Promise.allSettled([localJob, ...remoteJobs]);
@@ -1214,7 +1372,6 @@ export default class SessionManager extends View {
           .when(Boolean(s.archived || s.hidden), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(t.raised).text_size(9).text_color(t.dim).child("归档")))
           .when(Boolean(s.is_scheduled), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(t.blocked, "1e")).text_size(9).text_color(t.blocked).child("定时")))
           .when(Boolean(s.is_subagent && !s.is_scheduled), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(t.raised).text_size(9).text_color(t.dim).child("子代理")))
-          .when(Boolean(s.machine && this.selectedMachine === "__ALL__"), (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "18")).text_size(9.5).text_color(t.accent).child(s.machine)))
           .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(s.title || s.id))
           .child(div().flex_none().text_size(10.5).text_color(t.dim).child(formatRelativeTime(s.timestamp))))
@@ -1607,10 +1764,19 @@ export default class SessionManager extends View {
 
   render(cx) {
     const sharedRev = shared("session-manager.rev");
-    if (sharedRev?.rev && sharedRev.rev > this.rev && cacheState.sessions.length) {
+    if (sharedRev?.rev && sharedRev.rev > this.rev && (cacheState.sessions.length > 0 || cacheState.byMachine.size > 0)) {
       this.sessions = cacheState.sessions;
       this.rebuildPrepared({ broadcast: false });
       this.rev = sharedRev.rev;
+    }
+    const rawMachines = machines() ?? [];
+    const curMachineFp = machinesFingerprint(rawMachines);
+    if (!checking() && curMachineFp !== this.lastMachineFp) {
+      this.lastMachineFp = curMachineFp;
+      cx.spawn(async (cx2) => {
+        await cx2.sleep(0);
+        this.reconcileRemoteMachines(cx2, { trigger: "auto" });
+      });
     }
     const t = theme();
     const zoom = Number(settings()?.zoom) || 1;
@@ -1619,15 +1785,20 @@ export default class SessionManager extends View {
     const { isWide, isThreePane } = lay;
     const activeSpNow = (spaces() ?? []).find((s) => s.active) || null;
     const curHostMachine = normalizeMachine(activeSpNow?.machine);
-    if (!this.standalone && curHostMachine !== this.lastHostMachine) {
+    if (curHostMachine !== this.selectedMachine || curHostMachine !== this.lastHostMachine) {
       this.lastHostMachine = curHostMachine;
-      if (this.selectedMachine !== "__ALL__") {
-        this.selectedMachine = curHostMachine;
-        this.selectedKeys.clear();
-        this.selectedProjects.clear();
-        this.exitStackedDetail(isThreePane);
-        this.planCache = null;
-        this.scroll.scroll_to_item(0);
+      this.selectedMachine = curHostMachine;
+      this.selectedKeys.clear();
+      this.selectedProjects.clear();
+      this.exitStackedDetail(isThreePane);
+      this.selectedProject = "__CURRENT__";
+      this.planCache = null;
+      this.scroll.scroll_to_item(0);
+      if (!checking() && curHostMachine) {
+        cx.spawn(async (cx2) => {
+          await cx2.sleep(0);
+          this.reconcileRemoteMachines(cx2, { trigger: "select", targetMachine: curHostMachine });
+        });
       }
     }
     let { plan, liveMap, projectDir } = this.getPlan(isWide);
@@ -1636,10 +1807,11 @@ export default class SessionManager extends View {
       this.planCache = null;
       ({ plan, liveMap, projectDir } = this.getPlan(isWide));
     }
-    const { rows, stats, agentFacets, machineFacets = [] } = plan;
-    const connectedMachines = (machines() ?? []).filter((m) => m && m.name);
-    const machineCountById = new Map(machineFacets.map((f) => [f.id, f]));
-    const totalAllMachines = machineFacets.reduce((acc, f) => acc + f.count, 0);
+    const { rows, stats, agentFacets } = plan;
+    const curMachineInfo = curHostMachine ? rawMachines.find((m) => m && m.name === curHostMachine) : null;
+    const curMachineReady = curMachineInfo?.layout === "ready";
+    const curMachineStatus = curHostMachine ? cacheState.remoteStatus?.get(curHostMachine) : null;
+    const curMachineSyncing = Boolean(curMachineStatus?.syncing);
     this._lastRenderCtx = { rows, liveMap, isThreePane };
     if (!this.standalone) {
       const activeSp = (spaces() ?? []).find((s) => s.active) || null;
@@ -1665,9 +1837,30 @@ export default class SessionManager extends View {
       .child(label)
       .when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
 
+    const remoteBadge = curHostMachine
+      ? h_flex().id("sm-remote-badge").h(18).px(6).gap(4).flex_none().items_center().rounded(5).bg(t.raised).cursor_pointer().text_size(10.5).text_color(t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(curMachineSyncing
+          ? `正在同步远程机 ${curHostMachine} 的会话…`
+          : !curMachineReady
+            ? `远程机 ${curHostMachine} 当前离线 (${curMachineInfo?.layout || "offline"}) · 点击重试同步`
+            : curMachineStatus?.error
+              ? `远程扫描异常: ${curMachineStatus.error} · 点击重试`
+              : `当前 Space 远程主机：${curHostMachine}（已连接）· 点击立即同步`)
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.reconcileRemoteMachines(cx, { trigger: "manual", targetMachine: curHostMachine });
+        })
+        .child(curMachineSyncing
+          ? svg(CHROME("spinner")).size(10).flex_none().spin(900).text_color(t.accent)
+          : div().flex_none().w(6).h(6).rounded(3).bg(curMachineReady ? (curMachineStatus?.error ? t.blocked : t.ansi2) : t.dim))
+        .child(curHostMachine)
+      : null;
+
     const header = h_flex().flex_none().h(36).px(10).gap(5).items_center().border_b(1).border_color(t.border)
       .child(svg("mods/session-manager/sessions.svg").size(14).flex_none().text_color(t.accent))
       .child(div().font_semibold().text_size(13).child("会话管理"))
+      .when(Boolean(remoteBadge), (e) => e.child(remoteBadge))
       .child(div().flex_none().px(5).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10).text_color(t.muted).child(`${stats.filteredTotal}/${stats.total}`))
       .when(stats.liveTotal > 0 && !compactHeader, (e) => e.child(h_flex().flex_none().px(6).h(18).gap(4).items_center().rounded(9).bg(tint(t.ansi2, "1a")).text_size(10.5).text_color(t.ansi2)
         .child(div().w(6).h(6).rounded(3).bg(t.ansi2)).child(`${stats.liveTotal} 运行中`)))
@@ -1693,8 +1886,11 @@ export default class SessionManager extends View {
           cx.notify();
         })
         .child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量")))
-      .child(h_flex().id("sm-refresh").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("立即重新扫描全部 Agent CLI 会话")
-        .on_click((_e, cx) => this.ensureLoaded(cx, { force: true, notifyUser: true }))
+      .child(h_flex().id("sm-refresh").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("立即重新扫描当前设备全部 Agent CLI 会话")
+        .on_click((_e, cx) => {
+          this.ensureLoaded(cx, { force: true, notifyUser: true });
+          if (curHostMachine) this.reconcileRemoteMachines(cx, { trigger: "manual", targetMachine: curHostMachine });
+        })
         .child(this.syncing ? svg(CHROME("spinner")).size(12).spin(900) : div().child("↻"))
         .when(!compactHeader, (e) => e.child(this.syncing ? "同步中" : "刷新")))
       .when(!this.standalone, (e) => e.child(h_flex().id("sm-open-tab").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("在宽屏独立标签页打开（Orca 三栏模式）")
@@ -1806,36 +2002,6 @@ export default class SessionManager extends View {
                 })))
             .child(Scrollbar.vertical("sm-vlist").viewport_from_layout().absolute().inset_0()));
 
-    const switchMachine = (targetMachine, cx) => {
-      this.selectedMachine = targetMachine;
-      this.selectedKeys.clear();
-      this.selectedProjects.clear();
-      this.exitStackedDetail(isThreePane);
-      this.selectedProject = targetMachine === curHostMachine ? "__CURRENT__" : "__ALL__";
-      this.planCache = null;
-      this.scroll.scroll_to_item(0);
-      cx.notify();
-    };
-    const deviceBar = connectedMachines.length > 0
-      ? h_flex().id("sm-dev-bar").flex_none().px(10).py(4).gap(4).items_center().flex_wrap().border_b(1).border_color(t.border).bg(t.raised)
-        .child(pill("sm-dev-all", "全部设备", this.selectedMachine === "__ALL__", (cx) => switchMachine("__ALL__", cx), totalAllMachines, false))
-        .child(pill("sm-dev-local", "本机", this.selectedMachine === "", (cx) => switchMachine("", cx), machineCountById.get("")?.count ?? 0, false))
-        .children(connectedMachines.map((m) => {
-          const on = this.selectedMachine === m.name;
-          const ready = m.layout === "ready";
-          const st = cacheState.remoteStatus?.get(m.name);
-          const cnt = machineCountById.get(m.name)?.count ?? 0;
-          return h_flex().id(`sm-dev-${m.name}`).h(22).px(7).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
-            .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
-            .when(!on, (e) => e.text_color(ready ? t.muted : t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-            .tooltip(ready ? (st?.error ? `远程扫描异常: ${st.error}` : `切换到远程机 ${m.name}`) : `远程机 ${m.name} 当前未连接 (${m.layout})`)
-            .on_click((_e, cx) => { cx.stop_propagation(); switchMachine(m.name, cx); })
-            .child(div().flex_none().w(6).h(6).rounded(3).bg(ready ? (st?.error ? t.blocked : t.ansi2) : t.dim))
-            .child(m.name)
-            .child(div().text_size(9.5).text_color(t.dim).child(String(cnt)));
-        }))
-      : null;
-
     const showRowDock = !this.batchMode && Boolean(activeMenuSession);
     return v_flex().id("session-manager").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
@@ -1869,7 +2035,6 @@ export default class SessionManager extends View {
         .on_window_mouse_move((m, cx) => this.dragCol(m, zoom, wide, cx))
         .on_window_mouse_up("left", (_m, cx) => this.dropCol(cx)))
       .child(header)
-      .when(Boolean(deviceBar), (e) => e.child(deviceBar))
       .child(isThreePane
         ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch()
           .child(this.projectSidebar(t, plan, projectDir, liveMap, lay))

@@ -474,8 +474,28 @@ export default class FileEditor extends View {
             d.error = "This file can't be shown (too large, or unreadable)";
           }
         } else {
-          d.error = "This file can't be shown (too large, or unreadable)";
-          console.log(`${MOD}: ${d.path}: ${e}`);
+          const headText = await previews.readLargeText(d.path, d.on, MOST + 4096).catch(() => null);
+          if (!this.docs.includes(d)) return;
+          if (headText !== null && !headText.includes("\0")) {
+            const shown = headText.length > MOST ? headText.slice(0, MOST) + "\n… (cut short)" : headText;
+            const t = theme(), ext = d.name.includes(".") ? d.name.split(".").pop().toLowerCase() : "txt";
+            const indent = indentOf(d);
+            d.text = d.prev = shown; d.base = shown; d.error = null;
+            d.readonly = "Read-only: file exceeds 1 MiB (showing first 400,000 characters)";
+            d.state = EditorState.new({
+              language: LANG[ext] ?? ext, value: shown, readonly: true, soft_wrap: d.wrap,
+              font_family: settings().font_family, font_size: textSize(), tab_size: indent.size, hard_tabs: indent.hard,
+              syntax: {
+                keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6,
+                heading: t.ansi5, list: t.ansi5, code: t.ansi2, quote: t.dim, link: t.ansi4, strong: t.ansi3, emphasis: t.ansi6,
+              },
+            });
+            if (show && this.shown(d) && d.side === this.cur) this.focus();
+            reveal(d);
+          } else {
+            d.error = headText?.includes("\0") ? "A binary file: there is no text to show" : "This file can't be shown (too large, or unreadable)";
+            console.log(`${MOD}: ${d.path}: ${e}`);
+          }
         }
       } finally {
         cx.notify();

@@ -95,28 +95,35 @@ export default class GoToFile extends View {
     return { tab, pane: f?.pane ?? null, cwd: cwd || space?.folder || null, on, file };
   }
 
+  applyLoaded(got, on, cx) {
+    this.root = got.root; this.on = on; this.cut = got.cut;
+    this.project = ops.key(got.root, on);
+    this.lately = ops.recent(this.project); this.late = new Set(this.lately);
+    this.ix = this.pool = match.index(got.paths);
+    const file = this.from.file;
+    const top = ops.under(got.root, "");
+    this.current = file?.startsWith(top) ? file.slice(top.length) : null;
+    this.show();
+    if (this.cut && match.parse(this.input.value()).terms.length) this.ask(cx);
+  }
+
   load(cx) {
     const { cwd, on } = this.from;
     if (!cwd) { this.error = "There is no folder here to list"; return; }
-    this.loading = true;
+    // Instant <1ms SWR hydration across popup opens (eliminates cold SSH stall on repeat Cmd+P)
+    const cached = ops.getCachedList(cwd, on);
+    if (cached?.data) {
+      this.applyLoaded(cached.data, on, cx);
+      if (!cached.stale) return;
+    } else {
+      this.loading = true;
+    }
     cx.spawn(async (cx) => {
       let got;
       try { got = await ops.list(cwd, on); } catch (e) { got = { error: String(e?.message ?? e) }; }
       this.loading = false;
-      if (got.error) this.error = got.error;
-      else {
-        this.root = got.root; this.on = on; this.cut = got.cut;
-        this.project = ops.key(got.root, on);
-        this.lately = ops.recent(this.project); this.late = new Set(this.lately);
-        this.ix = this.pool = match.index(got.paths);
-        // The file the editor shows, as the list names it.
-        const file = this.from.file;
-        const top = ops.under(got.root, "");
-        this.current = file?.startsWith(top) ? file.slice(top.length) : null;
-        this.show();
-        // Typed while the files were read.
-        if (this.cut && match.parse(this.input.value()).terms.length) this.ask(cx);
-      }
+      if (got.error) { if (!this.ix) this.error = got.error; }
+      else this.applyLoaded(got, on, cx);
       cx.notify();
     });
   }

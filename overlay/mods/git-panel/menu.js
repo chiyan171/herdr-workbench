@@ -274,7 +274,7 @@ function rows(m) {
     if (!m.isCurrent) out.push({ label: "切换到此 Worktree (Git 面板)", icon: "check", act: ask({ op: "repo", to: m.path }) });
     out.push({ label: "在新标签页打开终端", icon: "open", act: ask({ op: "worktree-open-tab", path: m.path, name: m.branch || m.name }) });
     out.push({ label: "在 Herdr 新 Space 打开", icon: "folder", act: ask({ op: "worktree-open-space", path: m.path }) });
-    out.push({ label: "在 Finder 中显示", icon: "open", act: ask({ op: "worktree-reveal", path: m.path }) });
+    out.push({ label: m.on ? "在 Files 中打开" : "在 Finder 中显示", icon: "open", act: ask({ op: "worktree-reveal", path: m.path }) });
     out.push(copy("复制绝对路径", m.path));
     if (!m.isMain) {
       out.push(m.locked

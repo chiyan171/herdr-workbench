@@ -13,9 +13,10 @@ function terminalFolder(space, tab, allPanes) {
   return fallback;
 }
 
-// Resolve workspace cwd & machine for Git Panel.
-// Remembers both per-tab and per-space last-focused terminal so opening a standalone Git tab
-// in a $HOME space targets the terminal repo the user was just working in, not tab #0.
+// Resolve workspace cwd & machine for Git Panel with strict Space isolation.
+// - Local Space -> on = null, local cwd (never leaks stale SSH focused() or held state)
+// - SSH Space   -> on = space.machine, SSH cwd (never leaks stale local Mac focused().cwd)
+// - Remembers per-tab and per-space last-focused terminal (scoped to same machine) for standalone Git tabs.
 export function resolveWorkspaceLocation({
   space = null,
   allPanes = [],
@@ -23,20 +24,28 @@ export function resolveWorkspaceLocation({
   heldByTab = null,
   heldBySpace = null,
 } = {}) {
+  const spaceMachine = space?.machine ?? null;
   const panesArr = Array.isArray(allPanes) ? allPanes : [];
-  const pane = focused?.pane ? panesArr.find((p) => p.pane === focused.pane) : null;
+  const tabIds = new Set((space?.tabs ?? []).map((t) => t.id));
+  const rawPane = focused?.pane ? panesArr.find((p) => p.pane === focused.pane) : null;
+  const pane = rawPane && (!tabIds.size || tabIds.has(rawPane.tab)) ? rawPane : null;
+  const focusInSpace = Boolean(focused?.tab && (!tabIds.size || tabIds.has(focused.tab)));
   if (pane?.mod) {
-    if (heldByTab?.has(pane.tab)) return heldByTab.get(pane.tab);
-    if (space?.id && heldBySpace?.has(space.id)) return heldBySpace.get(space.id);
+    const keep = heldByTab?.get?.(pane.tab) ?? (space?.id ? heldBySpace?.get?.(space.id) : null);
+    if (keep && (keep.on ?? null) === spaceMachine) return keep;
   }
-  const on = focused?.pane === null
-    ? (focused.terminal?.includes("/") ? focused.terminal.split("/")[0] : null)
-    : (space?.machine ?? null);
-  const cwd = pane?.cwd || focused?.cwd || terminalFolder(space, pane?.tab ?? focused?.tab, panesArr) || space?.folder || null;
+  const isLayoutTerminal = focused?.pane === null && typeof focused?.terminal === "string";
+  const on = isLayoutTerminal
+    ? (focused.terminal.includes("/") ? focused.terminal.split("/")[0] : null)
+    : spaceMachine;
+  const sameMachine = on === spaceMachine;
+  const cwd = isLayoutTerminal
+    ? (focused?.cwd || (sameMachine ? terminalFolder(space, null, panesArr) || space?.folder : null) || null)
+    : (pane?.cwd || (focusInSpace ? focused?.cwd : null) || terminalFolder(space, pane?.tab ?? (focusInSpace ? focused?.tab : null), panesArr) || space?.folder || null);
   const at = { cwd, on };
-  if (pane && !pane.mod && cwd) {
-    heldByTab?.set(pane.tab, at);
-    if (space?.id) heldBySpace?.set(space.id, at);
+  if (pane && !pane.mod && cwd && sameMachine) {
+    heldByTab?.set?.(pane.tab, at);
+    if (space?.id) heldBySpace?.set?.(space.id, at);
   }
   return at;
 }
@@ -75,6 +84,38 @@ export function serializeRepoSnap(s) {
   };
 }
 
+export function serializeRepoSnapForDisk(s) {
+  const snap = serializeRepoSnap(s);
+  const pillsEntries = snap.pills instanceof Map ? [...snap.pills.entries()] : [];
+  const { pills: _p, index: _i, ...rest } = snap;
+  return { ...rest, pillsEntries, ts: Date.now() };
+}
+
+export function deserializeRepoSnapFromDisk(raw) {
+  if (!raw || typeof raw !== "object" || typeof raw.root !== "string" || !raw.root) return null;
+  const commits = Array.isArray(raw.commits) ? raw.commits : [];
+  const baseCommits = Array.isArray(raw.baseCommits) && raw.baseCommits.length
+    ? raw.baseCommits.slice()
+    : commits.filter((c) => c && c.sha !== "WORK");
+  const pillsEntries = Array.isArray(raw.pillsEntries)
+    ? raw.pillsEntries.filter((pair) => Array.isArray(pair) && pair.length === 2)
+    : [];
+  return {
+    ...raw,
+    commits,
+    baseCommits,
+    rows: Array.isArray(raw.rows) ? raw.rows : [],
+    heads: Array.isArray(raw.heads) ? raw.heads : [],
+    remotes: Array.isArray(raw.remotes) ? raw.remotes : [],
+    tags: Array.isArray(raw.tags) ? raw.tags : [],
+    stashes: Array.isArray(raw.stashes) ? raw.stashes : [],
+    worktrees: Array.isArray(raw.worktrees) ? raw.worktrees : [],
+    remoteNames: Array.isArray(raw.remoteNames) ? raw.remoteNames : [],
+    pills: new Map(pillsEntries),
+    index: new Map(commits.map((c, i) => [c?.sha, i]).filter(([k]) => typeof k === "string")),
+  };
+}
+
 export function hydrateRepoSnap(target, snap) {
   if (!target || !snap) return false;
   target.root = snap.root;
@@ -84,19 +125,23 @@ export function hydrateRepoSnap(target, snap) {
   target.error = null;
   target.status = snap.status;
   target.stats = snap.stats;
-  target.remoteNames = snap.remoteNames;
-  target.heads = snap.heads;
-  target.remotes = snap.remotes;
-  target.tags = snap.tags;
-  target.stashes = snap.stashes;
-  target.worktrees = snap.worktrees;
+  target.remoteNames = Array.isArray(snap.remoteNames) ? snap.remoteNames : [];
+  target.heads = Array.isArray(snap.heads) ? snap.heads : [];
+  target.remotes = Array.isArray(snap.remotes) ? snap.remotes : [];
+  target.tags = Array.isArray(snap.tags) ? snap.tags : [];
+  target.stashes = Array.isArray(snap.stashes) ? snap.stashes : [];
+  target.worktrees = Array.isArray(snap.worktrees) ? snap.worktrees : [];
   target.commits = Array.isArray(snap.commits) ? snap.commits : [];
   target.baseCommits = Array.isArray(snap.baseCommits) && snap.baseCommits.length
     ? snap.baseCommits.slice()
     : target.commits.filter((c) => c && c.sha !== "WORK");
-  target.rows = snap.rows;
-  target.pills = snap.pills;
-  target.index = snap.index;
+  target.rows = Array.isArray(snap.rows) ? snap.rows : [];
+  target.pills = snap.pills instanceof Map
+    ? snap.pills
+    : new Map(Array.isArray(snap.pillsEntries) ? snap.pillsEntries : []);
+  target.index = snap.index instanceof Map
+    ? snap.index
+    : new Map(target.commits.map((c, i) => [c?.sha, i]).filter(([k]) => typeof k === "string"));
   target.width = snap.width;
   target.more = snap.more;
   target.paged = snap.paged;

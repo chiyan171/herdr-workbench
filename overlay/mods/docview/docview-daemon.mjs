@@ -3,8 +3,12 @@
 import http from "node:http";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
+import { PassThrough } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { openXlsxWorkbook, parseDelimitedBuffer, parseDocxBuffer, parsePptxBuffer } from "./ooxml.mjs";
@@ -31,10 +35,96 @@ const PDFTOPPM = pickBin(["/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm
 const PDFINFO = pickBin(["/opt/homebrew/bin/pdfinfo", "/usr/local/bin/pdfinfo"]);
 const SIPS = pickBin(["/usr/bin/sips"]);
 const MAGICK = pickBin(["/opt/homebrew/bin/magick", "/usr/local/bin/magick"]);
+const HC = pickBin([path.join(os.homedir(), ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc"]) || "hc";
+const REMOTE_LIMIT = 300 * 1000 * 1000;
+const COMPRESSIBLE_REMOTE_EXTS = new Set(["pdf", "csv", "tsv", "md", "markdown", "txt", "rtf", "svg", "html", "htm", "xml", "json", "bmp", "tiff", "tif", "log", "yaml", "yml"]);
+const REMOTE_STAT_SH = '[ -e "$1" ] || exit 2; [ -d "$1" ] && { echo "d 0 0 0"; exit 0; }; if [ "$(uname)" = Darwin ]; then s=$(stat -L -f "%z %.9Fm %i" "$1" 2>/dev/null) || exit 1; else s=$(stat -L -c "%s %Y.%N %i" "$1" 2>/dev/null || stat -L -c "%s %Y %i" "$1") || exit 1; fi; echo "f $s"';
+const REMOTE_STREAM_SH = 'if [ "$2" = "1" ] && command -v gzip >/dev/null 2>&1; then printf "G"; exec gzip -1 -c -- "$1"; else printf "R"; exec cat -- "$1"; fi';
 
 const extOf = (p) => { const b = path.basename(p), i = b.lastIndexOf("."); return i > 0 ? b.slice(i + 1).toLowerCase() : ""; };
-const keyOf = (p, st) => crypto.createHash("sha256").update(`\0${p}\0${st.size}\0${Math.floor(st.mtimeMs / 1000)}`).digest("hex").slice(0, 32);
+const keyOf = (p, st, on = "") => crypto.createHash("sha256").update(`${on || ""}\0${p}\0${st.size}\0${st.mtimeKey ?? Math.round(st.mtimeMs ?? 0)}\0${st.ino ?? 0}`).digest("hex").slice(0, 32);
 const exists = (p) => fs.existsSync(p);
+
+async function statRemote(machine, remotePath) {
+  const r = await execFileAsync(HC, ["exec", "--on", machine, "--timeout", "10", "--", "sh", "-c", REMOTE_STAT_SH, "docview-stat", remotePath], { timeout: 15000, maxBuffer: 64 * 1024 }).catch((e) => {
+    throw new Error(String(e?.stderr || e?.message || "Remote stat failed").trim().split("\n")[0]);
+  });
+  const [kind, sizeStr, mtimeKey = "0", ino = "0"] = String(r.stdout || "").trim().split(/\s+/);
+  if (kind !== "f") throw new Error("File not found");
+  const size = Number(sizeStr);
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error("Invalid remote file size");
+  return { size, mtimeKey, ino };
+}
+
+async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT) {
+  const st = await statRemote(machine, remotePath);
+  if (limit && st.size > limit) throw new Error("Too large to preview");
+  const ext = extOf(remotePath);
+  const key = keyOf(remotePath, st, machine);
+  const out = path.join(cacheDir, `${key}${ext ? "." + ext : ""}`);
+  if (exists(out)) {
+    try {
+      if (fs.statSync(out).size === st.size) return { local: out, key, st, cached: true };
+    } catch {}
+  }
+  return dedupe(`remote:${out}`, async () => {
+    if (exists(out)) {
+      try { if (fs.statSync(out).size === st.size) return { local: out, key, st, cached: true }; } catch {}
+    }
+    await fsp.mkdir(cacheDir, { recursive: true });
+    const tmp = `${out}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
+    const wantGzip = COMPRESSIBLE_REMOTE_EXTS.has(ext) && st.size > 1024 ? "1" : "0";
+    const proc = spawn(HC, ["exec", "--on", machine, "--timeout", "120", "--", "sh", "-c", REMOTE_STREAM_SH, "docview-get", remotePath, wantGzip], { stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    proc.stderr.on("data", (d) => { if (stderr.length < 4096) stderr += d.toString("utf8"); });
+    const exitPromise = new Promise((resolve, reject) => {
+      proc.on("error", reject);
+      proc.on("close", (code) => resolve(code ?? 1));
+    });
+    try {
+      const modeByte = await new Promise((resolve, reject) => {
+        const onData = (chunk) => {
+          if (!chunk || chunk.length === 0) return;
+          proc.stdout.pause();
+          proc.stdout.removeListener("data", onData);
+          proc.stdout.removeListener("end", onEnd);
+          proc.stdout.removeListener("error", onErr);
+          const mode = chunk[0];
+          const rest = chunk.subarray(1);
+          resolve({ mode, rest });
+        };
+        const onEnd = () => reject(new Error(stderr.trim().split("\n")[0] || "Empty remote stream"));
+        const onErr = (e) => reject(e);
+        proc.stdout.on("data", onData);
+        proc.stdout.once("end", onEnd);
+        proc.stdout.once("error", onErr);
+      });
+      const passthrough = new PassThrough();
+      if (modeByte.rest.length > 0) passthrough.write(modeByte.rest);
+      proc.stdout.pipe(passthrough);
+      proc.stdout.resume();
+      const ws = fs.createWriteStream(tmp);
+      if (modeByte.mode === 0x47) { // 'G' gzip stream
+        await pipeline(passthrough, zlib.createGunzip(), ws);
+      } else if (modeByte.mode === 0x52) { // 'R' raw stream
+        await pipeline(passthrough, ws);
+      } else {
+        ws.destroy();
+        throw new Error(`Invalid remote stream header (0x${modeByte.mode.toString(16)})`);
+      }
+      const code = await exitPromise;
+      if (code !== 0) throw new Error(stderr.trim().split("\n")[0] || `Remote fetch failed (${code})`);
+      const gotSize = fs.statSync(tmp).size;
+      if (gotSize !== st.size) throw new Error(`Remote file changed while fetching (${gotSize} != ${st.size})`);
+      await fsp.rename(tmp, out);
+      return { local: out, key, st, cached: false };
+    } catch (e) {
+      try { proc.kill("SIGKILL"); } catch {}
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw e;
+    }
+  });
+}
 const atomicWrite = async (dst, data) => {
   await fsp.mkdir(path.dirname(dst), { recursive: true });
   const tmp = `${dst}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
@@ -413,10 +503,22 @@ async function pumpPrewarm() {
   try {
     while (prewarmQueue.length > 0) {
       if (activeInteractive > 0) { await new Promise((r) => setTimeout(r, 150)); continue; }
-      const p = prewarmQueue.shift();
-      prewarmSeen.delete(p);
-      if (isAlreadyCached(p)) continue;
-      try { await openDocument(p, { sheetIdx: 0, page: 1, isPrewarm: true }); } catch {}
+      const item = prewarmQueue.shift();
+      const pKey = typeof item === "string" ? item : `${item.on || ""}\0${item.path}`;
+      prewarmSeen.delete(pKey);
+      if (typeof item === "string") {
+        if (isAlreadyCached(item)) continue;
+        try { await openDocument(item, { sheetIdx: 0, page: 1, isPrewarm: true }); } catch {}
+      } else if (item?.path) {
+        try {
+          if (item.on) {
+            const fetched = await fetchRemoteToCache(item.on, item.path, PREWARM_MAX_BYTES);
+            await openDocument(fetched.local, { sheetIdx: 0, page: 1, keyOverride: fetched.key, isPrewarm: true });
+          } else if (!isAlreadyCached(item.path)) {
+            await openDocument(item.path, { sheetIdx: 0, page: 1, isPrewarm: true });
+          }
+        } catch {}
+      }
       await new Promise((r) => setTimeout(r, 20));
     }
   } finally { prewarmRunning = false; }
@@ -483,12 +585,25 @@ const server = http.createServer(async (req, res) => {
       setTimeout(() => shutdown(0), 10);
       return;
     }
+    if (req.method === "POST" && req.url === "/fetch") {
+      const body = await readJson(req);
+      if (typeof body.path !== "string" || !body.path || typeof body.on !== "string" || !body.on) {
+        return send(400, { error: "Missing path or on" });
+      }
+      const fetched = await fetchRemoteToCache(body.on, body.path, Number(body.limit) || REMOTE_LIMIT);
+      return send(200, { local: fetched.local, key: fetched.key, size: fetched.st.size, mtime: fetched.st.mtimeKey, cached: fetched.cached });
+    }
     if (req.method === "POST" && req.url === "/fast") {
       const body = await readJson(req);
       if (typeof body.path !== "string" || !body.path) return send(400, { error: "Missing path" });
-      const result = await fastPreviewDocument(body.path, {
-        keyOverride: typeof body.keyOverride === "string" && body.keyOverride ? body.keyOverride : null,
-      });
+      let targetPath = body.path;
+      let keyOverride = typeof body.keyOverride === "string" && body.keyOverride ? body.keyOverride : null;
+      if (typeof body.on === "string" && body.on) {
+        const fetched = await fetchRemoteToCache(body.on, body.path);
+        targetPath = fetched.local;
+        keyOverride = keyOverride || fetched.key;
+      }
+      const result = await fastPreviewDocument(targetPath, { keyOverride });
       return send(200, result);
     }
     if (req.method === "POST" && req.url === "/open") {
@@ -496,10 +611,17 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.path !== "string" || !body.path) return send(400, { error: "Missing path" });
       activeInteractive++;
       try {
-        const result = await openDocument(body.path, {
+        let targetPath = body.path;
+        let keyOverride = typeof body.keyOverride === "string" && body.keyOverride ? body.keyOverride : null;
+        if (typeof body.on === "string" && body.on) {
+          const fetched = await fetchRemoteToCache(body.on, body.path);
+          targetPath = fetched.local;
+          keyOverride = keyOverride || fetched.key;
+        }
+        const result = await openDocument(targetPath, {
           sheetIdx: Number(body.sheetIdx) || 0,
           page: Number(body.page) || 1,
-          keyOverride: typeof body.keyOverride === "string" && body.keyOverride ? body.keyOverride : null,
+          keyOverride,
         });
         return send(200, result);
       } finally { activeInteractive--; }
@@ -508,11 +630,20 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       const list = Array.isArray(body.paths) ? body.paths.slice(0, 24) : [];
       let queued = 0;
-      for (const p of list) {
-        if (typeof p !== "string" || !p || prewarmSeen.has(p) || isAlreadyCached(p)) continue;
-        prewarmSeen.add(p);
-        prewarmQueue.push(p);
-        queued++;
+      for (const entry of list) {
+        if (typeof entry === "string") {
+          if (!entry || prewarmSeen.has(entry) || isAlreadyCached(entry)) continue;
+          prewarmSeen.add(entry);
+          prewarmQueue.push(entry);
+          queued++;
+        } else if (entry && typeof entry.path === "string" && entry.path) {
+          const on = typeof entry.on === "string" && entry.on ? entry.on : "";
+          const k = `${on}\0${entry.path}`;
+          if (prewarmSeen.has(k) || (!on && isAlreadyCached(entry.path))) continue;
+          prewarmSeen.add(k);
+          prewarmQueue.push({ path: entry.path, on });
+          queued++;
+        }
       }
       if (queued > 0) pumpPrewarm();
       return send(200, { ok: true, queued });

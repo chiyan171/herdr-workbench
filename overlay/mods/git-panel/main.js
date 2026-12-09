@@ -14,9 +14,11 @@
 //
 // The panel reads only while it is on screen (shows()), and writes only what ops.js lists.
 
+import { createHash } from "crypto";
+import { mkdir, readFile, writeFile } from "fs/promises";
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, props, openOverlay, nextCommand, run, shared, setShared, layout, checking, window as app } from "herdr";
+import { appHome, spaces, panes, focused, exec, home, machines, readTextFile, watchFolder, theme, settings, props, openOverlay, nextCommand, run, shared, setShared, layout, checking, window as app } from "herdr";
 import Menu, { any, height } from "./menu.js";
 import Naming from "./naming.js";
 import BranchPicker, { missingUpstreamBadge } from "./review-base.js";
@@ -31,13 +33,17 @@ import { layout as lanes, TOP, MID } from "./lanes.js";
 import { buildChangeTree, collectDirKeys, flattenChangeTree } from "./tree.js";
 import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndices } from "./refs-tree.js";
 import { detectSessionAgent, resolveDefaultWriter } from "./models.js";
-import { applyWriterSelection, buildRemoteMenuPayload, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap } from "./git-state.js";
+import { applyWriterSelection, buildRemoteMenuPayload, deserializeRepoSnapFromDisk, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk } from "./git-state.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
+import { batchGitSnapshot, batchSurveyAndPeek } from "./remote-batch.js";
 
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
-const repoSnapCache = globalThis[Symbol.for("git-panel.repoSnap.v1")] ??= new Map();
+const repoSnapCache = globalThis[Symbol.for("git-panel.repoSnap.v1")] instanceof Map
+  ? globalThis[Symbol.for("git-panel.repoSnap.v1")]
+  : (globalThis[Symbol.for("git-panel.repoSnap.v1")] = new Map());
 const lruSnapSet = (k, v) => { repoSnapCache.delete(k); repoSnapCache.set(k, v); if (repoSnapCache.size > 16) repoSnapCache.delete(repoSnapCache.keys().next().value); };
+const snapDiskPath = (k) => `${appHome()}/data/git-panel/snap-cache/${createHash("sha256").update(k).digest("hex").slice(0, 16)}.json`;
 
 const MOD = "git-panel";
 // The diff pane and the editor: what they read in shared state.
@@ -171,6 +177,8 @@ export default class GitPanel extends View {
     // copy, the one that drew last.
     this.standalone = Boolean(p?.standalone);
     this.pin = (!this.standalone && typeof p?.root === "string") ? { cwd: p.root, on: p.on ?? null } : null;
+    this.initialTarget = (typeof p?.root === "string" && p.root) ? { cwd: p.root, on: p.on ?? null } : null;
+    this.remoteVText = "";
     this.ownTab = null;
     this.pending = {};
     this.handle = cx.focus_handle();
@@ -303,7 +311,16 @@ export default class GitPanel extends View {
     if (this.pending?.commitDrafts !== undefined) localStorage.setItem("commitDrafts", this.pending.commitDrafts);
   }
 
-  where() { return this.pin ?? location(); }
+  where() {
+    if (this.pin) return this.pin;
+    const loc = location();
+    if (loc?.on && !loc.cwd) {
+      const rh = shared("herdr.remoteHomes");
+      if (rh && typeof rh[loc.on] === "string" && rh[loc.on]) return { ...loc, cwd: rh[loc.on] };
+    }
+    if (!loc?.cwd && this.standalone && this.initialTarget) return this.initialTarget;
+    return loc;
+  }
 
   // Whether this copy is on screen. One pinned to a folder is a test window, which is not in
   // the layout: without this it read only while the layout's own panel was shown.
@@ -416,6 +433,8 @@ export default class GitPanel extends View {
     if (this.mainTab === "git" && this.view === "graph" && !this.getGraphIndices() && this.nearEnd()) this.loadMore(cx);
     // A read that took long is not started again at once: in a big repository an agent at
     // work changes files all the time, and the reads would run back to back.
+    // Context switch (Space / repo changed) ALWAYS bypasses the previous repo's cost throttle!
+    if (this.key() !== this.context) { this.refresh(cx); return; }
     if (now - this.last < this.cost * 4) return;
     if (this.stale || now - this.last > (this.on ? THERE_EVERY : HERE_EVERY)) this.refresh(cx);
     this.peek(now, cx);
@@ -455,22 +474,46 @@ export default class GitPanel extends View {
   saveSnap(context) {
     if (!this.root) return;
     lruSnapSet(context, serializeRepoSnap(this));
+    if (this.on && !checking()) {
+      const payload = JSON.stringify(serializeRepoSnapForDisk(this));
+      mkdir(`${appHome()}/data/git-panel/snap-cache`, { recursive: true })
+        .then(() => writeFile(snapDiskPath(context), payload, "utf8"))
+        .catch(() => {});
+    }
   }
 
   refresh(cx) {
-    if (this.loading) { this.again = true; return; }
     const { cwd, on } = this.where(), context = this.key();
-    if (context !== this.context) {
+    const switched = context !== this.context;
+    if (!switched && this.loading) { this.again = true; return; }
+    if (switched) {
       this.reset();
       this.context = context;
+      this.loading = false;
+      this.again = false;
+      this.cost = 0;
       if (!this.hydrateSnap(context)) this.showDraft(null);
     }
     if (!cwd) { this.error = "No folder"; cx.notify(); return; }
+    const reqId = (this.reqSeq = (this.reqSeq ?? 0) + 1);
     this.loading = true; this.stale = false; this.last = Date.now();
     cx.notify();
     cx.spawn(async (cx) => {
+      // Tier-2 disk SWR cache hydration (<2ms) for cold remote repo visits
+      if (on && !repoSnapCache.has(context)) {
+        try {
+          const parsed = JSON.parse(await readFile(snapDiskPath(context), "utf8"));
+          const snap = deserializeRepoSnapFromDisk(parsed);
+          if (snap && this.key() === context && !this.root && hydrateRepoSnap(this, snap)) {
+            this.showDraft(JSON.stringify([snap.on ?? null, snap.root]));
+            lruSnapSet(context, snap);
+            cx.notify();
+          }
+        } catch {}
+      }
       try { await this.read(cwd, on, context, cx); }
-      catch (e) { if (this.key() === context) this.error = String(e?.message ?? e); }
+      catch (e) { if (this.key() === context && this.reqSeq === reqId) this.error = String(e?.message ?? e); }
+      if (this.reqSeq !== reqId) return;
       this.loading = false; this.cost = Date.now() - this.last;
       if (this.again) { this.again = false; this.stale = true; }
       cx.notify();
@@ -480,8 +523,36 @@ export default class GitPanel extends View {
 
   async read(cwd, on, context, cx) {
     const folder = this.folder(), chosen = this.choice[folder];
-    const at = await ops.probe(chosen ?? cwd, on);
-    if (this.key() !== context) return;
+    const limit = this.limit;
+    const cold = !this.stamp || (chosen ?? cwd) !== this.root;
+    let at, status, refs, stashes, remotes, worktreesRes, coldLog;
+    // 1-RTT batched remote snapshot (collapses probe + 6 parallel git execs + cold log into ONE SSH round-trip!)
+    let usedRemoteBatch = false;
+    if (on) {
+      try {
+        const snap = await batchGitSnapshot(chosen ?? cwd, on, { limit, wantLog: true, execFn: exec });
+        if (this.key() !== context) return;
+        if (snap.ok) {
+          usedRemoteBatch = true;
+          at = snap.at;
+          status = snap.status;
+          refs = snap.refs;
+          stashes = snap.stashes;
+          remotes = snap.remotes;
+          worktreesRes = snap.worktrees;
+          coldLog = snap.log;
+          this.remoteVText = snap.remotes.remoteVText || "";
+        } else {
+          at = null;
+        }
+      } catch {
+        usedRemoteBatch = false;
+      }
+    }
+    if (!usedRemoteBatch) {
+      at = await ops.probe(chosen ?? cwd, on);
+      if (this.key() !== context) return;
+    }
     if (!at) {
       // The repository chosen is gone: back to the folder's own. Or the folder is in none:
       // the first one under it is shown, and the others are in the header's list.
@@ -494,13 +565,13 @@ export default class GitPanel extends View {
     }
     this.survey(cwd, on, folder);
     const ask = (args) => exec("git", [...git.READ, ...args], { cwd: at.root, on });
-    const limit = this.limit;
-    const cold = !this.stamp || at.root !== this.root;
-    const [status, refs, stashes, remotes, worktreesRes, coldLog] = await Promise.all([
-      ask(git.statusArgs), ask(git.refArgs), ask(git.stashArgs), ask(["remote"]),
-      ask(["worktree", "list", "--porcelain"]).catch(() => ({ code: 1, stdout: "" })),
-      cold ? ask(git.logArgs(limit, true)).catch(() => null) : Promise.resolve(null),
-    ]);
+    if (!usedRemoteBatch) {
+      [status, refs, stashes, remotes, worktreesRes, coldLog] = await Promise.all([
+        ask(git.statusArgs), ask(git.refArgs), ask(git.stashArgs), ask(["remote"]),
+        ask(["worktree", "list", "--porcelain"]).catch(() => ({ code: 1, stdout: "" })),
+        cold ? ask(git.logArgs(limit, true)).catch(() => null) : Promise.resolve(null),
+      ]);
+    }
     if (status.code !== 0) throw new Error(status.stderr.trim() || "git status failed");
     if (this.key() !== context) return;
     const st = git.parseStatus(status.stdout), dirty = st.staged.length + st.unstaged.length > 0;
@@ -587,6 +658,21 @@ export default class GitPanel extends View {
     if (this.surveys.size > 30) this.surveys.delete(this.surveys.keys().next().value);
     this.spawn(async (cx) => {
       try {
+        if (on) {
+          const began = Date.now();
+          const res = await batchSurveyAndPeek(cwd, on, DEPTH, PEEK_MOST, exec);
+          entry.base = res.base || cwd;
+          entry.repos = res.repos;
+          const states = {};
+          for (const [rRoot, raw] of res.rawStates.entries()) {
+            if (raw) states[rRoot] = stands(git.parseStatus(raw));
+          }
+          entry.states = states;
+          entry.peekedAt = Date.now();
+          entry.peekCost = Date.now() - began;
+          cx.notify();
+          return;
+        }
         const here = (await ops.probe(cwd, on))?.root ?? null, base = here ?? cwd;
         const [outside, inside] = await Promise.all([here ? ops.around(here, on) : [], ops.below(base, on, DEPTH)]);
         entry.base = base;
@@ -739,8 +825,8 @@ export default class GitPanel extends View {
     this.hubBusy = true; this.hubAt = Date.now();
     cx.spawn(async (cx) => {
       try {
-        const repo = this.hubRoot === root && this.hub?.repo ? this.hub.repo : await hub.repo(root, on);
-        const data = repo ? await hub.read(root, on) : {};
+        const repo = this.hubRoot === root && this.hub?.repo ? this.hub.repo : await hub.repo(root, on, this.remoteVText);
+        const data = repo ? await hub.read(root, on, repo.localRepo ?? null) : {};
         if (this.root === root) { this.hub = { repo, ...data }; this.hubRoot = root; cx.notify(); }
       } catch { /* no marks */ }
       this.hubBusy = false;
@@ -800,17 +886,22 @@ export default class GitPanel extends View {
     if (r.op === "open-checkout") { await this.openCheckout(r, cx); return; }
     if (r.op === "worktree-open-tab") {
       const sp = (spaces() ?? []).find((s) => s.active);
-      run("tab.new", { name: r.name || base(r.path) || "Worktree", space: sp?.id, cwd: r.path });
+      run("tab.new", { name: r.name || base(r.path) || "Worktree", space: sp?.id, folder: r.path });
       this.say(`已在新标签页打开 ${base(r.path)}`);
       return;
     }
     if (r.op === "worktree-open-space") {
-      run("space.new", { folder: r.path });
+      run("space.new", { folder: r.path, ...(this.on ? { machine: this.on } : {}) });
       this.say(`已在新 Space 打开 ${base(r.path)}`);
       return;
     }
     if (r.op === "worktree-reveal") {
-      await exec("open", ["-R", r.path], { timeout: 4000 }).catch(() => {});
+      if (this.on) {
+        setShared("file-explorer.reveal", { path: r.path, on: this.on, at: Date.now() });
+        run("tabs-names.toggle-files");
+      } else {
+        await exec("open", ["-R", r.path], { timeout: 4000 }).catch(() => {});
+      }
       return;
     }
     if (r.op === "writer") {
@@ -1559,6 +1650,16 @@ export default class GitPanel extends View {
     const glCount = this.glForge?.items?.length || 0;
     const workCount = st.staged.length + st.unstaged.length;
 
+    const activeOn = this.on ?? this.where()?.on ?? null;
+    const mInfo = activeOn ? (machines() ?? []).find((m) => m?.name === activeOn) : null;
+    const mReady = mInfo?.layout === "ready";
+    const remoteBadge = activeOn
+      ? h_flex().id("git-remote-badge").h(18).px(5).gap(4).flex_none().items_center().rounded(5).bg(t.raised).text_size(10.5).text_color(t.muted)
+        .tooltip(mReady ? `当前 Space 远程主机：${activeOn}（已连接）` : `当前 Space 远程主机：${activeOn}（${mInfo?.layout || "离线"}）`)
+        .child(div().flex_none().w(6).h(6).rounded(3).bg(mReady ? t.ansi2 : t.dim))
+        .child(activeOn)
+      : null;
+
     // Dedicated compact sidebar header & 5-tab bar when docked in narrow right sidebar
     if (!showWorkColumn) {
       const sbTab = (id, label, count = null) => {
@@ -1575,6 +1676,7 @@ export default class GitPanel extends View {
           .on_mouse_down("right", () => this.menu({ kind: "repo", name }))
           .child(svg("mods/changes/changes.svg").size(13).flex_none().text_color(t.accent))
           .child(div().flex_none().font_semibold().text_size(12.5).child("Git"))
+          .when(Boolean(remoteBadge), (e) => e.child(remoteBadge))
           .when(Boolean(this.root), (e) => e.child(h_flex().id("git-branch-picker-button").flex_1().min_w(0).overflow_hidden().h(22).px(5).gap(3).items_center().rounded(6)
             .bg(t.raised).text_size(11).text_color(t.foreground).tooltip(`切换分支 (${name} · ${branch})`).cursor_pointer()
             .hover((s) => s.bg(t.hover)).on_click(() => this.branches())
@@ -1623,6 +1725,7 @@ export default class GitPanel extends View {
       .child(h_flex().id("git-head").min_h(bare ? 34 : 42).px(12).py(4).gap(6).items_center().flex_wrap()
         .on_mouse_down("right", () => this.menu({ kind: "repo", name }))
         .child((bare ? div().font_medium() : div().font_semibold()).flex_none().child("Git Panel"))
+        .when(Boolean(remoteBadge), (e) => e.child(remoteBadge))
         .child(many
           ? h_flex().id("git-repo").flex_shrink(1).min_w(0).h(24).px(6).gap(3).items_center().rounded(6).text_size(11.5).text_color(t.muted).cursor_pointer().tooltip(`${repos.length} repositories here: choose which one to show`)
             .hover((s) => s.bg(t.hover).text_color(t.foreground))

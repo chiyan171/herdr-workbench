@@ -27,7 +27,24 @@ export const removePage = async (file) => { if (file) await exec("rm", ["-f", "-
 let pruned = false, nodePath = null, daemonBoot = null;
 export const prune = () => { if (pruned) return; pruned = true; exec("find", [cacheRoot(), "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-name", "preview.*", "-mtime", "+1", "-exec", "rm", "-rf", "--", "{}", "+"], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +241 | xargs rm -f -- 2>/dev/null || true', "prune-html", htmlCacheDir()], { timeout: 3000 }).catch(() => {}); };
 const pngSize = async (file) => { const sz = pngSizeFromBytes(await readFile(file)); if (!sz) throw new Error("Invalid PNG output"); return sz; };
-const stage = async (p, on, info, dst) => { if (info.size > MAX_BYTES) throw new Error("This file exceeds the 50 MiB preview limit"); await checked("sh", ["-c", 'set -e; [ -z "$1" ] && exec head -c "$4" "$2" > "$3"; : > "$3"; bl=$((($4+1048575)/1048576)); o=0; while [ "$o" -lt "$bl" ]; do hc exec --on "$1" --timeout 25 -- dd "if=$2" bs=1048576 "skip=$o" count=4 >> "$3"; o=$((o+4)); done', "preview-copy", on ?? "", p, dst, String(info.size + 1)], { timeout: on ? 30000 : 10000 }); if ((await stamp(dst, null))?.size !== info.size || (await stamp(p, on))?.key !== info.key) throw new Error("The file changed while copying. Try again."); };
+const stage = async (p, on, info, dst) => {
+  if (info.size > MAX_BYTES) throw new Error("This file exceeds the 50 MiB preview limit");
+  if (!on) {
+    await checked("sh", ["-c", 'head -c "$3" "$1" > "$2"', "preview-copy", p, dst, String(info.size + 1)], { timeout: 10000 });
+  } else {
+    const cacheDir = `${cacheRoot()}/remote-media`;
+    const cKey = sha256(`${on}\0${p}\0${info.key}`).slice(0, 32);
+    const cached = `${cacheDir}/${cKey}`;
+    if ((await exists(cached)) && (await stamp(cached, null))?.size === info.size) {
+      await checked("cp", ["-f", cached, dst], { timeout: 5000 });
+      return;
+    }
+    await mkdir(cacheDir, { recursive: true });
+    await checked("sh", ["-c", 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); "$HC" exec --on "$1" --timeout 55 -- head -c "$4" -- "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"', "preview-copy", on, p, cached, String(info.size + 1)], { timeout: 60000 });
+    await checked("cp", ["-f", cached, dst], { timeout: 5000 });
+  }
+  if ((await stamp(dst, null))?.size !== info.size || (await stamp(p, on))?.key !== info.key) throw new Error("The file changed while copying. Try again.");
+};
 const pdfPage = async (media, req) => { const page = Math.max(1, Math.min(media.pages, req)); if (media.page === page) return media; const prefix = `${media.dir}/page-${page}-${Date.now()}`; await checked("pdftoppm", ["-f", String(page), "-l", String(page), "-scale-to", "1800", "-singlefile", "-png", media.source, prefix]); const file = `${prefix}.png`; return { ...media, page, file, asset: asset(file), ...(await pngSize(file)) }; };
 async function raster(src, dir, inlineFmt = null, run = exec) {
   const file = `${dir}/image.png`, first = `${inlineFmt ? inlineFmt + ":" : ""}${src}[0]`, checkPx = (w, h) => { if (inlineFmt && w * h > MAX_INLINE_PIXELS) throw new RangeError("Image too large inline"); };
@@ -119,7 +136,16 @@ export async function readLargeText(p, on, limit = 16 * 1024 * 1024) {
     const s = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
     return s.length > limit ? s.slice(0, limit) : s;
   }
-  const r = await exec("hc", ["exec", "--on", on, "--timeout", "15", "--", "head", "-c", String(limit), p], { timeout: 20000 });
-  if (r.code !== 0) throw new Error(r.stderr.trim() || "Could not read remote file");
-  return r.stdout.charCodeAt(0) === 0xfeff ? r.stdout.slice(1) : r.stdout;
+  // Stream through local temp file so remote files > 8 MiB never hit Herdr exec() stdout cap
+  const tmpDir = `${cacheRoot()}/large-text`;
+  const tmp = `${tmpDir}/lt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}.tmp`;
+  await mkdir(tmpDir, { recursive: true });
+  try {
+    const r = await exec("sh", ["-c", 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); "$HC" exec --on "$1" --timeout 20 -- head -c "$3" -- "$2" > "$4"', "remote-large-text", on, p, String(limit), tmp], { timeout: 25000 });
+    if (r.code !== 0) throw new Error(r.stderr.trim() || "Could not read remote file");
+    const raw = await readFile(tmp, "utf8");
+    return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  } finally {
+    unlink(tmp).catch(() => {});
+  }
 }

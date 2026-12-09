@@ -23,7 +23,7 @@ export const isAbsolute = (p) => /^[/~]/.test(String(p ?? ""));
 export const join = (d, n) => (!d ? n : d.endsWith("/") ? d + n : `${d}/${n}`);
 export const relAppPath = (p) => { const b = appHome().replace(/\/+$/, ""), f = String(p ?? "").replace(/\/+$/, ""); return b && f.startsWith(`${b}/`) ? f.slice(b.length + 1) : null; };
 export const pathExists = (p) => (typeof fsp.exists === "function" ? fsp.exists(p) : fsp.access(p).then(() => true)).catch(() => false);
-const keyOf = (src, st) => createHash("sha256").update(`${src.on ?? ""}\0${src.path}\0${st.size}\0${st.mtime}`).digest("hex").slice(0, 32);
+const keyOf = (src, st) => createHash("sha256").update(`${src.on ?? ""}\0${src.path}\0${st.size}\0${st.mtimeKey ?? st.mtime}\0${st.ino ?? 0}`).digest("hex").slice(0, 32);
 const rmPath = (p) => runSh('rm -rf -- "$1"', [p]).catch(() => {});
 
 const statCache = new Map();
@@ -31,10 +31,10 @@ export const invalidateStat = (on, p) => statCache.delete(`${on ?? ""}\0${p}`);
 export async function statFile(on, p, { fresh = false } = {}) {
   const k = `${on ?? ""}\0${p}`;
   if (!fresh) { const hit = statCache.get(k); if (hit && Date.now() - hit.at < STAT_TTL) return hit.val; }
-  const r = await runSh('[ -e "$1" ] || exit 1; if [ -d "$1" ]; then echo "d 0 0"; else s=$(stat -f "%z %m" "$1" 2>/dev/null || stat -c "%s %Y" "$1") || exit 1; echo "f $s"; fi', [p], on ? { on } : {}).catch(() => null);
+  const r = await runSh('[ -e "$1" ] || exit 1; if [ -d "$1" ]; then echo "d 0 0 0"; else if [ "$(uname)" = Darwin ]; then s=$(stat -L -f "%z %.9Fm %i" "$1" 2>/dev/null) || exit 1; else s=$(stat -L -c "%s %Y.%N %i" "$1" 2>/dev/null || stat -L -c "%s %Y %i" "$1") || exit 1; fi; echo "f $s"; fi', [p], on ? { on } : {}).catch(() => null);
   if (!r || r.code !== 0) { statCache.delete(k); return null; }
-  const [kind, size, mtime] = r.stdout.trim().split(/\s+/);
-  const val = { dir: kind === "d", size: Number(size), mtime: Number(mtime) };
+  const [kind, size, mtimeKey = "0", ino = "0"] = r.stdout.trim().split(/\s+/);
+  const val = { dir: kind === "d", size: Number(size), mtime: Math.floor(Number(mtimeKey) || 0), mtimeKey, ino };
   statCache.set(k, { val, at: Date.now() });
   if (statCache.size > 400) statCache.delete(statCache.keys().next().value);
   return val;
@@ -49,19 +49,23 @@ export function pruneCache() {
 const fetching = new Map();
 export async function localCopy(src, st, onProg, limit = PREVIEW_LIMIT) {
   if (!src.on) return src.path;
-  if (limit && st.size > limit) throw new Error("Too large to preview");
-  const ext = extension(src.path), out = `${dataDir("cache")}/${keyOf(src, st)}${ext ? "." + ext : ""}`;
-  if (await pathExists(out)) { const h = await statFile(null, out); if (h?.size === st.size) return out; }
+  if (st && limit && st.size > limit) throw new Error("Too large to preview");
+  // Fast path: 1-RTT streaming binary/gzip fetch via warm docview-daemon (zero Base64, no 8 MiB QuickJS cap)
+  try {
+    const res = await daemonPost("/fetch", { path: src.path, on: src.on, limit });
+    if (res?.local) { pruneCache(); return res.local; }
+  } catch {}
+  const stEff = st || (await statFile(src.on, src.path));
+  if (!stEff || stEff.dir) throw new Error("File not found");
+  if (limit && stEff.size > limit) throw new Error("Too large to preview");
+  const ext = extension(src.path), out = `${dataDir("cache")}/${keyOf(src, stEff)}${ext ? "." + ext : ""}`;
+  if (await pathExists(out)) { const h = await statFile(null, out, { fresh: true }); if (h?.size === stEff.size) return out; }
   if (!fetching.has(out)) {
     const job = (async () => {
-      const parts = `${out}.parts`; await rmPath(parts); await mkdir(parts, { recursive: true });
-      for (let off = 0, i = 0; off < st.size; off += CHUNK, i++) {
-        const r = await runSh('hc exec --on "$1" -- sh -c \'dd if="$1" bs=65536 skip="$2" count="$3" 2>/dev/null | base64\' docview "$2" "$3" "$4" > "$5"', [src.on, src.path, off / BLOCK, CHUNK / BLOCK, `${parts}/${i}`], { timeout: 120000 });
-        if (r.code !== 0) throw new Error(why(r, "Remote fetch failed"));
-        onProg?.(Math.min(st.size, off + CHUNK), st.size);
-      }
-      const r = await runSh('out="$1"; dir="$2"; : > "$out.tmp"; i=0; while [ -f "$dir/$i" ]; do base64 -d < "$dir/$i" >> "$out.tmp" || base64 --decode < "$dir/$i" >> "$out.tmp" || exit 1; i=$((i+1)); done; mv -f "$out.tmp" "$out" && rm -rf "$dir"', [out, parts], { timeout: 180000 });
-      if (r.code !== 0) throw new Error(why(r, "Assemble failed"));
+      await mkdir(dataDir("cache"), { recursive: true });
+      const r = await runSh('hc exec --on "$1" --timeout 120 -- cat -- "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"', [src.on, src.path, out], { timeout: 130000 });
+      if (r.code !== 0) { await rmPath(`${out}.tmp`); throw new Error(why(r, "Remote fetch failed")); }
+      onProg?.(stEff.size, stEff.size);
       pruneCache(); return out;
     })();
     fetching.set(out, job); job.finally(() => fetching.delete(out));
@@ -313,15 +317,16 @@ export async function pagesOf(local, ext, key, stat, alive = null) {
 export async function loadPreview(source, { alive, update, sleep = null }) {
   try {
     const ext = extension(source.path);
-    // Ultra-fast warm daemon path for local files (0 stat shell spawn, 0 cold node/soffice, instant fast preview for docx/pptx/rtf!)
-    if (!source.on && isDaemonHandled(ext)) {
+    // Ultra-fast warm daemon path for BOTH local and remote files (streaming hc fetch, /fast instant preview for docx/pptx/rtf, warm soffice/Poppler!)
+    if (isDaemonHandled(ext)) {
       try {
+        const reqBase = source.on ? { path: source.path, on: source.on } : { path: source.path };
         if (FAST_INSTANT.has(ext)) {
-          const fast = await daemonPost("/fast", { path: source.path }, true, sleep).catch(() => null);
+          const fast = await daemonPost("/fast", reqBase, true, sleep).catch(() => null);
           if (!alive()) return;
           if (fast?.state === "ready") await update(fast);
         }
-        const res = await daemonPost("/open", { path: source.path, sheetIdx: 0, page: 1 }, true, sleep);
+        const res = await daemonPost("/open", { ...reqBase, sheetIdx: 0, page: 1 }, true, sleep);
         if (!alive()) return;
         if (res?.state === "ready") {
           if (res.kind === "pages" && res.pages > 0) rememberPage(res.key, res.page, res.pages, res.path, res.width, res.height);
@@ -335,17 +340,6 @@ export async function loadPreview(source, { alive, update, sleep = null }) {
     const key = keyOf(source, stat);
     const local = await localCopy(source, stat, (got, total) => update({ state: "loading", label: "Fetching", got, total }));
     if (!alive()) return;
-    // Also accelerate downloaded remote files via warm daemon
-    if (source.on && isDaemonHandled(ext)) {
-      try {
-        const res = await daemonPost("/open", { path: local, sheetIdx: 0, page: 1, keyOverride: key }, true, sleep);
-        if (!alive()) return;
-        if (res?.state === "ready") {
-          if (res.kind === "pages" && res.pages > 0) rememberPage(res.key, res.page, res.pages, res.path, res.width, res.height);
-          return await update(res.kind === "sheet" ? { ...res, source } : res);
-        }
-      } catch {}
-    }
     if (FAST_SHEETS.has(ext)) {
       try {
         const data = await loadXlsxSheet(local, key, 0); if (!alive()) return;
@@ -379,7 +373,7 @@ export async function loadPreview(source, { alive, update, sleep = null }) {
       const res = await cacheImageForViewer(local, ext, key); if (!alive()) return;
       return !res || Math.max(res.width, res.height) > IMAGE_SIDE ? await update({ state: "error", message: "Cannot read image" }) : await update({ state: "ready", kind: "image", size: stat.size, ...res });
     }
-    if (MARKDOWN.has(ext)) { const text = await readTextFile(local); if (!alive()) return; return await update({ state: "ready", kind: "markdown", text: text ?? "" }); }
+    if (MARKDOWN.has(ext)) { const text = await readFile(local, "utf8").catch(() => readTextFile(local)); if (!alive()) return; return await update({ state: "ready", kind: "markdown", text: text ?? "" }); }
     if (ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext)) {
       const cachedPdf = `${dataDir("cache")}/${key}.office.pdf`;
       if (ext !== "pdf" && !(await pathExists(cachedPdf))) update({ state: "loading", label: "Rendering document" });

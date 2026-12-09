@@ -137,11 +137,29 @@ async function openFileTarget(target, on, sp) {
   return "handled";
 }
 
+const remoteHomeCache = globalThis[Symbol.for("editor-links.remoteHomes.v1")] ??= new Map();
+async function resolveHomeForMachine(on) {
+  if (!on) return home();
+  const sharedHomes = shared("herdr.remoteHomes");
+  if (sharedHomes && typeof sharedHomes[on] === "string" && sharedHomes[on]) {
+    remoteHomeCache.set(on, sharedHomes[on]);
+    return sharedHomes[on];
+  }
+  if (remoteHomeCache.has(on)) return remoteHomeCache.get(on);
+  const r = await exec("sh", ["-c", 'printf %s "$HOME"'], { on, timeout: 4000 }).catch(() => null);
+  const dir = r?.code === 0 ? r.stdout.trim() : "";
+  if (dir.startsWith("/")) {
+    remoteHomeCache.set(on, dir);
+    return dir;
+  }
+  return "";
+}
+
 export async function handleLink({ link, source }) {
   if (!source?.tab) return "pass";
   const on = source.machine ?? null;
   const sp = spaces().find((s) => s.active);
-  const h = home();
+  const h = on ? await resolveHomeForMachine(on) : home();
 
   if (link.kind === "url") {
     const rawUrl = link.url || link.raw;

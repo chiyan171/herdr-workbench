@@ -1518,3 +1518,102 @@ export function mergeUndoState(prevUndo, nextUndo) {
     label,
   };
 }
+
+export const REMOTE_BACKOFF_BASE_MS = 30000;
+export const REMOTE_BACKOFF_MAX_MS = 300000;
+export const REMOTE_SELECT_STALE_MS = 60000;
+
+export function nextRemoteBackoffMs(failCount) {
+  const n = Math.floor(Number(failCount) || 0);
+  if (n <= 0) return 0;
+  return Math.min(REMOTE_BACKOFF_MAX_MS, REMOTE_BACKOFF_BASE_MS * (2 ** Math.min(4, n - 1)));
+}
+
+export function machinesFingerprint(machinesList = []) {
+  if (!Array.isArray(machinesList) || machinesList.length === 0) return "";
+  const entries = [];
+  const seen = new Set();
+  for (let i = 0; i < machinesList.length; i++) {
+    const m = machinesList[i];
+    if (!m || typeof m.name !== "string") continue;
+    const name = normalizeMachine(m.name);
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    entries.push(`${name}:${String(m.layout || "")}`);
+  }
+  entries.sort();
+  return entries.join("|");
+}
+
+export function planRemoteMachineSync({
+  machinesList = [],
+  remoteStatus = new Map(),
+  inFlight = new Set(),
+  diskHydrated = new Set(),
+  knownCacheKeys = [],
+  selectedMachine = "",
+  now = Date.now(),
+  trigger = "auto",
+  targetMachine = null,
+  selectStaleMs = REMOTE_SELECT_STALE_MS,
+} = {}) {
+  const present = new Map();
+  if (Array.isArray(machinesList)) {
+    for (let i = 0; i < machinesList.length; i++) {
+      const m = machinesList[i];
+      if (!m || typeof m.name !== "string") continue;
+      const name = normalizeMachine(m.name);
+      if (!name || present.has(name)) continue;
+      present.set(name, String(m.layout || ""));
+    }
+  }
+
+  const hasSnapshot = Array.isArray(machinesList) && machinesList.length > 0;
+  const toHydrate = [];
+  const markOffline = [];
+  const toSync = [];
+  const toRemove = [];
+  const removedSet = new Set();
+
+  for (const [name, layout] of present.entries()) {
+    if (!diskHydrated?.has?.(name)) toHydrate.push(name);
+    const st = remoteStatus?.get?.(name) || null;
+    if (layout !== "ready" && !st?.offline) markOffline.push(name);
+  }
+
+  if (hasSnapshot && Array.isArray(knownCacheKeys)) {
+    for (let i = 0; i < knownCacheKeys.length; i++) {
+      const name = normalizeMachine(knownCacheKeys[i]);
+      if (!name || present.has(name) || removedSet.has(name)) continue;
+      removedSet.add(name);
+      toRemove.push(name);
+    }
+  }
+
+  const sel = selectedMachine === "__ALL__" ? "__ALL__" : normalizeMachine(selectedMachine);
+  const fallbackSelectedMachine = (hasSnapshot && sel && sel !== "__ALL__" && !present.has(sel)) ? "" : null;
+
+  if (trigger === "force") {
+    for (const [name, layout] of present.entries()) {
+      if (layout === "ready" && !inFlight?.has?.(name)) toSync.push(name);
+    }
+  } else if (trigger === "select") {
+    const want = normalizeMachine(targetMachine);
+    if (want && present.get(want) === "ready" && !inFlight?.has?.(want)) {
+      const st = remoteStatus?.get?.(want) || null;
+      if (!st || st.offline || !st.ok || (now - (st.syncedAt || 0)) >= selectStaleMs) {
+        toSync.push(want);
+      }
+    }
+  } else {
+    for (const [name, layout] of present.entries()) {
+      if (layout !== "ready" || inFlight?.has?.(name)) continue;
+      const st = remoteStatus?.get?.(name) || null;
+      if (!st || st.offline || (!st.ok && now >= (st.retryAfter || 0))) {
+        toSync.push(name);
+      }
+    }
+  }
+
+  return { toHydrate, toSync, markOffline, toRemove, fallbackSelectedMachine };
+}

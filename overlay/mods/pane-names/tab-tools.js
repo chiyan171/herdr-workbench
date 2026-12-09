@@ -191,10 +191,11 @@ export function decideToolAction({
   }
   let props;
   if (kind === "editor") {
-    props = { workspace: space.id };
+    const { cwd, on } = resolveSpaceFolder(space, allPanes, focus);
+    props = { workspace: space.id, ...(on ? { on, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) } : {}) };
   } else if (kind === "sessions" || kind === "prompts" || kind === "scheduler" || kind === "browser") {
-    const { cwd } = resolveSpaceFolder(space, allPanes, focus);
-    props = { standalone: true, bare: true, space: space.id, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };
+    const { cwd, on } = resolveSpaceFolder(space, allPanes, focus);
+    props = { standalone: true, bare: true, space: space.id, ...(on ? { on } : {}), ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };
   } else {
     const { cwd, on } = resolveSpaceFolder(space, allPanes, focus);
     props = { standalone: true, bare: true, space: space.id, on, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };

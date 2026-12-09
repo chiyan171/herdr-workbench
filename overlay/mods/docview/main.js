@@ -332,7 +332,19 @@ export default class DocView extends View {
       return;
     }
     if (target.kind === "external-file") {
-      if (on) { notify({ title: "远端非文本文件暂不支持外部软件打开", body: target.path, level: "info" }); return; }
+      if (on) {
+        cx.spawn(async () => {
+          try {
+            const st = await statFile(on, target.path);
+            if (!st || st.dir) { notify({ title: "文件不存在", body: target.path, level: "warning" }); return; }
+            const local = await localCopy({ on, path: target.path }, st);
+            await openLocal(local);
+          } catch (e) {
+            notify({ title: "远端文件外部打开失败", body: String(e?.message ?? e), level: "error" });
+          }
+        });
+        return;
+      }
       openLocal(target.path).catch((e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
       return;
     }

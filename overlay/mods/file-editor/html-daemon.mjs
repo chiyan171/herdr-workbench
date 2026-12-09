@@ -1,31 +1,59 @@
 // Warm persistent headless Chrome CDP + loopback server for instant HTML snapshots and Open in Browser.
 import http from "http"; import fs from "fs"; import path from "path"; import os from "os";
-import { randomBytes } from "crypto"; import { execFileSync, spawn } from "child_process"; import { pathToFileURL } from "url";
+import { randomBytes } from "crypto"; import { execFile, execFileSync, spawn } from "child_process"; import { promisify } from "util"; import { pathToFileURL } from "url";
 import { HTML_WIDTH, MAX_BYTES, buildHtmlCsp, clampHtmlHeight, resolveProjectPath } from "./preview-core.js";
+const execFileAsync = promisify(execFile);
+const HC_BIN = [path.join(os.homedir(), ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc"].find((p) => fs.existsSync(p)) || "hc";
 const REMOTE_LIMIT = 8 * 1024 * 1024 - 1, READ_REMOTE = 'root=$(realpath -- "$1") && file=$(realpath -- "$2") || exit 1; case "$file" in "${root%/}/"*) ;; *) exit 1 ;; esac; [ -f "$file" ] && head -c "$3" "$file"';
 const MIME = { ".html": "text/html", ".htm": "text/html", ".css": "text/css", ".js": "application/javascript", ".mjs": "application/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf" };
 const rootCache = new Map();
+const realCache = new Map();
+const remoteAssetCache = new Map();
+const REMOTE_ASSET_TTL_MS = 15000, REMOTE_ASSET_MAX = 128;
 export function createSerialQueue() { let t = Promise.resolve(); return (fn) => { const p = t.then(fn, fn); t = p.catch(() => {}); return p; }; }
 function findChrome(homeDir) {
   for (const d of ["/Applications", path.join(homeDir, "Applications")]) for (const n of ["Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge"]) { const p = path.join(d, `${n}.app/Contents/MacOS/${n}`); if (fs.existsSync(p)) return p; }
   for (const n of ["google-chrome", "chromium", "chromium-browser", "msedge"]) { try { const p = execFileSync("which", [n], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); if (p) return p; } catch {} }
   throw new Error("Install Chrome or Chromium for HTML previews");
 }
-function projectRoot(filePath, machine) {
+async function resolveRemoteRealpath(filePath, machine) {
+  const k = `${machine}\0${filePath}`;
+  const hit = realCache.get(k);
+  if (hit && Date.now() - hit.at < 30000) return hit.val;
+  try {
+    const { stdout } = await execFileAsync(HC_BIN, ["exec", "--on", machine, "--timeout", "4", "--", "realpath", "--", filePath], { encoding: "utf8", timeout: 5000 });
+    const val = stdout.trim() || filePath;
+    realCache.set(k, { val, at: Date.now() });
+    if (realCache.size > 200) realCache.delete(realCache.keys().next().value);
+    return val;
+  } catch { return filePath; }
+}
+async function projectRoot(filePath, machine) {
   const dir = machine ? path.posix.dirname(filePath) : path.dirname(fs.realpathSync(filePath)), k = `${machine}\0${dir}`;
   if (rootCache.has(k)) return rootCache.get(k);
   let root = dir;
   try {
-    const cmd = machine ? ["hc", ["exec", "--on", machine, "--timeout", "4", "--", "git", "-C", dir, "rev-parse", "--show-toplevel"]] : ["git", ["-C", dir, "rev-parse", "--show-toplevel"]];
-    const out = execFileSync(cmd[0], cmd[1], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const cmd = machine ? [HC_BIN, ["exec", "--on", machine, "--timeout", "4", "--", "git", "-C", dir, "rev-parse", "--show-toplevel"]] : ["git", ["-C", dir, "rev-parse", "--show-toplevel"]];
+    const { stdout } = await execFileAsync(cmd[0], cmd[1], { encoding: "utf8", timeout: 5000 });
+    const out = stdout.trim();
     if (out && (dir === out || dir.startsWith(out + "/"))) root = out;
   } catch {}
   rootCache.set(k, root); if (rootCache.size > 200) rootCache.delete(rootCache.keys().next().value); return root;
 }
-function readAsset(sess, rel) {
+async function readAsset(sess, rel) {
   const target = resolveProjectPath(sess.root, rel); if (!target) return null;
   if (sess.draft !== null && target === sess.file) return Buffer.from(sess.draft, "utf8");
-  if (sess.machine) { const b = execFileSync("hc", ["exec", "--on", sess.machine, "--timeout", "8", "--", "sh", "-c", READ_REMOTE, "html-preview", sess.root, target, String(REMOTE_LIMIT + 1)], { maxBuffer: REMOTE_LIMIT + 4096, stdio: ["ignore", "pipe", "ignore"] }); return b.length <= REMOTE_LIMIT ? b : null; }
+  if (sess.machine) {
+    const ck = `${sess.machine}\0${sess.root}\0${target}`;
+    const cached = remoteAssetCache.get(ck);
+    if (cached && Date.now() - cached.at < REMOTE_ASSET_TTL_MS) return cached.buf;
+    const { stdout } = await execFileAsync(HC_BIN, ["exec", "--on", sess.machine, "--timeout", "8", "--", "sh", "-c", READ_REMOTE, "html-preview", sess.root, target, String(REMOTE_LIMIT + 1)], { encoding: "buffer", maxBuffer: REMOTE_LIMIT + 4096, timeout: 10000 });
+    if (!stdout || stdout.length > REMOTE_LIMIT) return null;
+    remoteAssetCache.delete(ck);
+    remoteAssetCache.set(ck, { buf: stdout, at: Date.now() });
+    if (remoteAssetCache.size > REMOTE_ASSET_MAX) remoteAssetCache.delete(remoteAssetCache.keys().next().value);
+    return stdout;
+  }
   const real = fs.realpathSync(target);
   if (real !== sess.root && !real.startsWith(sess.root + "/")) return null;
   const st = fs.statSync(real); return st.isFile() && st.size <= MAX_BYTES ? fs.readFileSync(real) : null;
@@ -53,8 +81,8 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
     return cdpBoot;
   }
   const MAX_SESSIONS = 64;
-  const makeSession = (filePath, machine, draft, staticMode) => {
-    const file = machine ? filePath : fs.realpathSync(filePath), root = projectRoot(file, machine), sid = randomBytes(12).toString("hex"), tok = randomBytes(16).toString("hex");
+  const makeSession = async (filePath, machine, draft, staticMode) => {
+    const file = machine ? await resolveRemoteRealpath(filePath, machine) : fs.realpathSync(filePath), root = await projectRoot(file, machine), sid = randomBytes(12).toString("hex"), tok = randomBytes(16).toString("hex");
     const rel = path.posix.relative(root, file).split("/").map(encodeURIComponent).join("/");
     sessions.set(sid, { file, root, machine: machine || "", draft: draft ?? null, staticMode, tok, exp: Date.now() + (staticMode ? 60000 : 900000) });
     if (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
@@ -85,7 +113,7 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
     if (u.pathname.startsWith("/s/")) {
       const m = /^\/s\/([a-f0-9]+)\/(.+)$/.exec(u.pathname), sess = m && sessions.get(m[1]), ticket = sess && u.searchParams.get("__herdr_preview") === sess.tok;
       const ok = sess && (ticket || (req.headers.cookie ?? "").split(";").map((c) => c.trim()).includes(`herdr_${m[1]}=${sess.tok}`));
-      let data; if (ok) try { data = readAsset(sess, decodeURIComponent(m[2])); } catch { data = null; }
+      let data; if (ok) try { data = await readAsset(sess, decodeURIComponent(m[2])); } catch { data = null; }
       if (!data) { res.writeHead(404); return res.end(); }
       const ext = path.extname(m[2]).toLowerCase(), hdr = { "Content-Type": (MIME[ext] ?? "application/octet-stream") + (ext === ".html" || ext === ".htm" ? "; charset=utf-8" : ""), "Content-Length": data.length, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
       if (ticket) hdr["Set-Cookie"] = `herdr_${m[1]}=${sess.tok}; Path=/s/${m[1]}/; HttpOnly; SameSite=Strict`;
@@ -96,10 +124,10 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
     try {
       if (req.method === "GET" && u.pathname === "/health") return json(res, 200, { ok: true, pid: process.pid });
       const body = await readBody(req);
-      if (req.method === "POST" && u.pathname === "/browse") return json(res, 200, { url: makeSession(body.path, body.on, null, false).url });
+      if (req.method === "POST" && u.pathname === "/browse") return json(res, 200, { url: (await makeSession(body.path, body.on, null, false)).url });
       if (req.method === "POST" && u.pathname === "/snapshot") {
         const out = await serial(async () => {
-          const w = Number(body.width) || HTML_WIDTH, { sid, url } = makeSession(body.path, body.on, body.draft, true);
+          const w = Number(body.width) || HTML_WIDTH, { sid, url } = await makeSession(body.path, body.on, body.draft, true);
           try {
             const c = await ensureCdp();
             await c.send("Emulation.setDeviceMetricsOverride", { width: w, height: 1440, deviceScaleFactor: 2, mobile: false }, c.sessionId);

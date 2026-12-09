@@ -9,6 +9,7 @@
 import { readFile } from "fs/promises";
 import { exec, home } from "herdr";
 import { READ } from "./git.js";
+import { batchGatherForAiCommit } from "./remote-batch.js";
 import {
   buildModelCatalog, buildWriterArgv, probeLocalModelEnv,
 } from "./models.js";
@@ -41,6 +42,13 @@ const cut = (text, most) => (text.length > most ? `${text.slice(0, most)}\n[… 
 // what is staged (else everything, untracked files too: what "Commit all" commits). `fresh`:
 // the untracked files' paths. Resolves with { stat, diff, added, earlier } or { error }.
 export async function gather({ root, on, staged, head, fresh, read }) {
+  // 1-RTT batched gather on remote hosts (eliminates 3 + up to 40 serial SSH RPCs!)
+  if (on) {
+    try {
+      const batched = await batchGatherForAiCommit({ root, on, staged, head, fresh, execFn: exec });
+      if (batched && !batched.error) return batched;
+    } catch {}
+  }
   const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
   const range = staged ? ["--cached"] : head ? ["HEAD"] : [];
   const plain = ["--no-ext-diff", "--no-textconv", "--no-color"];
