@@ -93,7 +93,7 @@ function row(v, t, a, i, selected) {
     .when(!ok, (el) => el.opacity(0.7))
     .hover((s) => s.border_color(selected ? t.accent : t.input))
     .cursor_pointer()
-    .on_click((_e, cx) => { v.selected = i; v.keepKeys(); cx.notify(); })
+    .on_click((_e, cx) => { v.selected = i; v.confirmDelete = null; v.keepKeys(); cx.notify(); })
     .child(tile)
     .child(v_flex().flex_1().min_w(0).gap(5)
       .child(div().min_w(0).truncate().text_size(13.5).font_semibold().text_color(t.foreground).child(a.name || "(no name)"))
@@ -143,11 +143,8 @@ export function listView(v, t, notice) {
   const search = h_flex().w_full().px(16).pt(12).flex_none()
     .child(div().w_full().key_context("QuickActionsSearch").child(U.field(t, v.search)));
 
-  return v_flex().size_full().min_h(0)
+  return v_flex().relative().size_full().min_h(0)
     .child(header)
-    .when(Boolean(notice), (e) => e.child(h_flex().mx(16).mt(12).gap(8).items_center().p(10).rounded(8).bg(U.tint(t.blocked, "1c"))
-      .child(svg(U.icon("alert")).size(14).flex_none().text_color(t.blocked))
-      .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(notice))))
     .when(all.length > 0, (e) => e
       .child(search)
       .child(list.length
@@ -157,5 +154,10 @@ export function listView(v, t, notice) {
       .child(h_flex().w_full().h(34).px(16).gap(14).items_center().flex_none().border_t(1).border_color(t.border)
         .text_size(11).text_color(t.dim)
         .child("↑ ↓ select").child("Enter run").child("Esc close")))
-    .when(all.length === 0, (e) => e.child(empty(v, t)));
+    .when(all.length === 0, (e) => e.child(empty(v, t)))
+    .when(Boolean(notice), (e) => e.child(h_flex().id("qa-notice-toast").absolute().bottom(42).left(16).right(16).gap(8).items_center().p(10).rounded(8).bg(t.popover).border_1().border_color(U.tint(t.blocked, "66")).shadow_md()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+      .child(svg(U.icon("alert")).size(14).flex_none().text_color(t.blocked))
+      .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(notice))));
 }

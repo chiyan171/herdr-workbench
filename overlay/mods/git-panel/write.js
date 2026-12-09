@@ -138,8 +138,12 @@ export function clean(text) {
 // Runs the program. Resolves with { message } or { error }.
 export async function write(who, text) {
   const [bin, args] = buildWriterArgv(who, text);
+  const h = home();
+  const augPath = `${h}/.local/bin:${h}/.bun/bin:${h}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
   try {
-    const r = await exec(bin, args, { cwd: home(), timeout: TIMEOUT });
+    const r = bin.startsWith("/")
+      ? await exec(bin, args, { cwd: h, timeout: TIMEOUT })
+      : await exec("env", [`PATH=${augPath}`, bin, ...args], { cwd: h, timeout: TIMEOUT });
     const message = clean(r.stdout);
     if (r.code !== 0 || !message) {
       const said = r.stderr.split("\n").map((l) => l.trim()).filter(Boolean).pop();

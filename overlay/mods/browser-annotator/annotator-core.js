@@ -148,3 +148,14 @@ export function discoverDbRoots(homeDir) {
     `${h}/.config`,
   ];
 }
+
+export const WEB_OPEN_POLICIES = ["builtin", "split", "external"];
+export const WEB_VIEWPORT_PRESETS = ["auto", "zoom-110", "zoom-125"];
+
+export function normalizeWebPrefs(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const openPolicy = WEB_OPEN_POLICIES.includes(r.openPolicy) ? r.openPolicy : "builtin";
+  const viewportPreset = WEB_VIEWPORT_PRESETS.includes(r.viewportPreset) ? r.viewportPreset : "auto";
+  const layoutFix = r.layoutFix !== false;
+  return { openPolicy, viewportPreset, layoutFix };
+}

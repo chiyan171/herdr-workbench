@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { extractPreviewTurnsFromLines, sessionItemKey } from "./core.js";
 
 const HOME = os.homedir();
-const HEAD_BYTES = 32768;
+const HEAD_BYTES = 98304;
 const TAIL_BYTES = 98304;
 
 let sqliteMod = null;

@@ -18,7 +18,8 @@ function rememberDecoded(rel) {
 }
 
 export function stripPlacement(box, page) {
-  if (!box || !page?.width || !page?.height) return "below";
+  if (!page?.width || !page?.height) return "beside";
+  if (!box) return page.height >= page.width ? "beside" : "below";
   const fit = (w, h) => (w > 0 && h > 0 ? Math.min(w / page.width, h / page.height) : 0);
   const beside = fit(box.width - (THUMB_W + STRIP_PAD * 2 + 12), box.height);
   const below = fit(box.width, box.height - (THUMB_H + STRIP_PAD * 2 + 12));
@@ -41,9 +42,11 @@ export function renderStrip(p, strip, where) {
   }
   const box = (vertical ? v_flex().w(THUMB_W + STRIP_PAD * 2 + 6).border_r(1) : h_flex().h(THUMB_H + STRIP_PAD * 2 + 4).border_t(1))
     .id("docview-strip").flex_none().border_color(t.border).relative();
-  const scroller = (vertical ? v_flex().overflow_y_scrollbar() : h_flex().overflow_x_scrollbar())
+  const scroller = (vertical ? v_flex().overflow_y_scroll() : h_flex().overflow_x_scroll())
     .id("docview-strip-list").size_full().p(STRIP_PAD).gap(STRIP_GAP).track_scroll(strip.scroll).children(items);
-  return box.child(scroller).child(vertical ? Scrollbar.vertical("docview-strip-list").absolute().top(0).right(0).bottom(0) : div());
+  return box.child(scroller).child(vertical
+    ? Scrollbar.vertical("docview-strip-list").viewport_from_layout().absolute().inset_0()
+    : Scrollbar.horizontal("docview-strip-list").viewport_from_layout().absolute().inset_0());
 }
 
 export class Viewer {
@@ -69,7 +72,6 @@ export class Viewer {
       rememberDecoded(direct);
       this.layers[back] = { rel: direct, width: pic.width, height: pic.height };
       this.front = back; this.view = null; this.drag = null;
-      cx.notify();
       return true;
     }
     const rel = `mods/docview-slots/v${this.slot}${back}.${pic.ext}`;
@@ -77,7 +79,6 @@ export class Viewer {
     if (!alive()) return false;
     this.layers[back] = { rel, width: pic.width, height: pic.height };
     this.front = back; this.view = null; this.drag = null;
-    cx.notify();
     return true;
   }
 
@@ -139,8 +140,8 @@ export class Viewer {
   }
 
   pinch(e, cx) { const p = this.place(this.shown()); if (p && Number.isFinite(e.delta)) this.zoomTo(p.s * Math.max(0.5, 1 + e.delta), pt(e.local_position), cx); }
-  press(e, cx) { const p = this.place(this.shown()); if (!p) return; if (e.click_count === 2) { this.drag = null; return this.toggleFit(pt(e.local_position), cx); } const q = pt(e.position); this.drag = { x: q.x, y: q.y, ox: p.x, oy: p.y }; }
-  move(e, cx) { const layer = this.shown(), p = this.place(layer); if (!this.drag || !p) return; const q = pt(e.position); this.view = this.clamp({ s: p.s, x: this.drag.ox + q.x - this.drag.x, y: this.drag.oy + q.y - this.drag.y }, layer); cx.notify(); }
+  press(e, cx) { const p = this.place(this.shown()); if (!p) return; if (e.click_count === 2) { this.drag = null; return this.toggleFit(pt(e.local_position), cx); } const q = pt(e.position); this.drag = { x: q.x, y: q.y, ox: p.x, oy: p.y }; cx.notify(); }
+  move(e, cx) { if (!this.drag) return; if (e.pressed_button !== "left") { this.drag = null; cx.notify(); return; } const layer = this.shown(), p = this.place(layer); if (!p) return; const q = pt(e.position); this.view = this.clamp({ s: p.s, x: this.drag.ox + q.x - this.drag.x, y: this.drag.oy + q.y - this.drag.y }, layer); cx.notify(); }
 
   render(visible, thumb = null, turning = false) {
     const layerEl = (k, show) => {
@@ -158,12 +159,14 @@ export class Viewer {
       layers.unshift(image(thumb.rel).absolute().w(w).h(h).left((this.box.width - w) / 2).top((this.box.height - h) / 2));
     }
     return div().id("docview-picture").flex_1().min_w(0).min_h(0).relative().overflow_hidden()
+      .when(Boolean(this.drag), (el) => el.cursor_grabbing().on_window_mouse_up("left", (_e, cx) => { this.drag = null; cx.notify(); }))
+      .when(!this.drag, (el) => el.cursor_grab())
       .on_size_change((sz, cx) => { const box = logicalBox(sz, settings().zoom); if (box && (this.box?.width !== box.width || this.box?.height !== box.height)) { this.box = box; cx.spawn(async (cx) => cx.notify()); } })
       .on_scroll_wheel((e, cx) => this.wheel(e, cx, turning))
       .on_pinch((e, cx) => { if (!turning) this.pinch(e, cx); })
       .on_mouse_down("left", (e, cx) => this.press(e, cx))
       .on_mouse_move((e, cx) => this.move(e, cx))
-      .on_mouse_up("left", () => { this.drag = null; })
+      .on_mouse_up("left", (_e, cx) => { if (this.drag) { this.drag = null; cx.notify(); } })
       .children(layers);
   }
 }

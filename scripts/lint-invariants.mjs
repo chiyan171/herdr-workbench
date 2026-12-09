@@ -13,6 +13,364 @@ const violations = [];
 const fail = (file, line, rule, msg) => violations.push(`${file}:${line} [${rule}] ${msg}`);
 const lineAt = (src, idx) => src.slice(0, idx).split("\n").length;
 
+export const LEGACY_UNGUARDED_JSON_PARSE_RATCHET = Object.freeze({
+  "overlay/mods/docview/docview-daemon.mjs": 3,
+  "overlay/mods/docview/engine.js": 3,
+  "overlay/mods/docview/main.js": 1,
+  "overlay/mods/file-editor/preview.js": 1,
+  "overlay/mods/file-explorer/app-config.js": 1,
+  "overlay/mods/file-explorer/main.js": 2,
+  "overlay/mods/git-panel/forge-cli.js": 8,
+  "overlay/mods/git-panel/hub.js": 1,
+  "overlay/mods/powertools-settings/app-config.js": 1,
+  "overlay/mods/powertools-settings/apps.js": 1,
+  "overlay/mods/project-search/app-config.js": 1,
+  "overlay/mods/prompt-manager/store.mjs": 2,
+  "overlay/mods/session-manager/main.js": 1,
+  "overlay/mods/side-names/spaces.js": 2,
+  "overlay/mods/spaces-sidebar/app-config.js": 1,
+  "overlay/mods/spaces-sidebar/main.js": 5,
+});
+
+export const LEGACY_MJS_SUBPROC_TIMEOUT_RATCHET = Object.freeze({
+  "overlay/mods/agent-usage/collect.mjs": 1,
+  "overlay/mods/file-editor/html-daemon.mjs": 2,
+  "overlay/mods/file-explorer/doc-index.mjs": 1,
+});
+
+// Zero-dependency JS tokenizer skipping comments, strings, template literals (with ${} nesting), and regex literals.
+export function tokenizeJs(src) {
+  const tokens = [];
+  const n = src.length;
+  let i = 0;
+  let line = 1;
+  const tplBraceStack = [];
+  let prevTok = null;
+
+  const canStartRegex = () => {
+    if (!prevTok) return true;
+    if (prevTok.type === "punct") {
+      return !["}", ")", "]", "++", "--"].includes(prevTok.value);
+    }
+    if (prevTok.type === "id") {
+      return ["return", "case", "throw", "in", "instanceof", "typeof", "void", "delete", "new", "yield", "await", "of", "else", "do"].includes(prevTok.value);
+    }
+    return false;
+  };
+
+  const scanTemplateChunk = () => {
+    const start = i, startLine = line;
+    while (i < n) {
+      if (src[i] === "\\") { if (src[i + 1] === "\n") line++; i += 2; continue; }
+      if (src[i] === "`") { i++; break; }
+      if (src[i] === "$" && src[i + 1] === "{") {
+        prevTok = { type: "tpl", value: src.slice(start, i), start, end: i, line: startLine };
+        tokens.push(prevTok);
+        prevTok = { type: "punct", value: "${", start: i, end: i + 2, line };
+        tokens.push(prevTok);
+        tplBraceStack.push(0);
+        i += 2;
+        return;
+      }
+      if (src[i] === "\n") line++;
+      i++;
+    }
+    prevTok = { type: "tpl", value: src.slice(start, i), start, end: i, line: startLine };
+    tokens.push(prevTok);
+  };
+
+  while (i < n) {
+    const ch = src[i];
+    if (ch === "\n") { line++; i++; continue; }
+    if (/\s/.test(ch)) { i++; continue; }
+
+    if (ch === "/" && src[i + 1] === "/") {
+      i += 2;
+      while (i < n && src[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      i += 2;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) {
+        if (src[i] === "\n") line++;
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && canStartRegex()) {
+      const start = i, startLine = line;
+      i++;
+      let inClass = false;
+      while (i < n) {
+        const c = src[i];
+        if (c === "\\") { i += 2; continue; }
+        if (c === "[") inClass = true;
+        else if (c === "]") inClass = false;
+        else if (c === "/" && !inClass) { i++; break; }
+        else if (c === "\n") break;
+        i++;
+      }
+      while (i < n && /[a-z]/i.test(src[i])) i++;
+      prevTok = { type: "regex", value: src.slice(start, i), start, end: i, line: startLine };
+      tokens.push(prevTok);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch, start = i, startLine = line;
+      i++;
+      while (i < n && src[i] !== q) {
+        if (src[i] === "\\") { if (src[i + 1] === "\n") line++; i += 2; continue; }
+        if (src[i] === "\n") line++;
+        i++;
+      }
+      if (i < n) i++;
+      prevTok = { type: "str", value: src.slice(start, i), start, end: i, line: startLine };
+      tokens.push(prevTok);
+      continue;
+    }
+    if (ch === "`") {
+      i++;
+      scanTemplateChunk();
+      continue;
+    }
+    if (ch === "{" && tplBraceStack.length > 0) {
+      tplBraceStack[tplBraceStack.length - 1]++;
+      prevTok = { type: "punct", value: "{", start: i, end: i + 1, line };
+      tokens.push(prevTok);
+      i++;
+      continue;
+    }
+    if (ch === "}" && tplBraceStack.length > 0) {
+      if (tplBraceStack[tplBraceStack.length - 1] === 0) {
+        tplBraceStack.pop();
+        prevTok = { type: "punct", value: "}", start: i, end: i + 1, line };
+        tokens.push(prevTok);
+        i++;
+        scanTemplateChunk();
+        continue;
+      }
+      tplBraceStack[tplBraceStack.length - 1]--;
+      prevTok = { type: "punct", value: "}", start: i, end: i + 1, line };
+      tokens.push(prevTok);
+      i++;
+      continue;
+    }
+    if (/[a-zA-Z_$]/.test(ch)) {
+      const start = i;
+      while (i < n && /[a-zA-Z0-9_$]/.test(src[i])) i++;
+      prevTok = { type: "id", value: src.slice(start, i), start, end: i, line };
+      tokens.push(prevTok);
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      const start = i;
+      while (i < n && /[0-9a-fA-FxXoObBn._]/.test(src[i])) i++;
+      prevTok = { type: "num", value: src.slice(start, i), start, end: i, line };
+      tokens.push(prevTok);
+      continue;
+    }
+    const two = src.slice(i, i + 2);
+    if (["++", "--", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?."].includes(two)) {
+      prevTok = { type: "punct", value: two, start: i, end: i + 2, line };
+      tokens.push(prevTok);
+      i += 2;
+      continue;
+    }
+    prevTok = { type: "punct", value: ch, start: i, end: i + 1, line };
+    tokens.push(prevTok);
+    i++;
+  }
+  return tokens;
+}
+
+// LINT-JSON-1: Find unguarded JSON.parse() calls outside try/catch (ignoring JSON.parse(JSON.stringify(...)) deep clones).
+export function findUnguardedJsonParse(src) {
+  const toks = tokenizeJs(src);
+  const braceStack = [];
+  const hits = [];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t.type === "punct" && (t.value === "{" || t.value === "${")) {
+      const prev = toks[i - 1];
+      const prev2 = toks[i - 2];
+      const isTry = t.value === "{" && prev?.type === "id" && prev.value === "try" && !(prev2?.type === "punct" && prev2.value === ".");
+      braceStack.push(isTry ? "try" : "other");
+    } else if (t.type === "punct" && t.value === "}") {
+      braceStack.pop();
+    } else if (
+      t.type === "id" && t.value === "JSON" &&
+      toks[i + 1]?.type === "punct" && toks[i + 1].value === "." &&
+      toks[i + 2]?.type === "id" && toks[i + 2].value === "parse" &&
+      toks[i + 3]?.type === "punct" && toks[i + 3].value === "("
+    ) {
+      const isDeepClone =
+        toks[i + 4]?.type === "id" && toks[i + 4].value === "JSON" &&
+        toks[i + 5]?.type === "punct" && toks[i + 5].value === "." &&
+        toks[i + 6]?.type === "id" && toks[i + 6].value === "stringify" &&
+        toks[i + 7]?.type === "punct" && toks[i + 7].value === "(";
+      if (isDeepClone) continue;
+      if (!braceStack.includes("try")) {
+        hits.push({ line: t.line });
+      }
+    }
+  }
+  return hits;
+}
+
+export function checkUnguardedJsonParse(src, rel, ratchet = LEGACY_UNGUARDED_JSON_PARSE_RATCHET) {
+  const hits = findUnguardedJsonParse(src);
+  const allowed = ratchet[rel] ?? 0;
+  if (hits.length <= allowed) return [];
+  const excess = allowed > 0 ? hits.slice(allowed) : hits;
+  const suffix = allowed > 0 ? ` (ratchet baseline: ${allowed}, found: ${hits.length})` : "";
+  return excess.map((h) => ({
+    file: rel,
+    line: h.line,
+    rule: "LINT-JSON-1",
+    msg: `Unguarded JSON.parse() outside try/catch${suffix} — wrap in try { JSON.parse(...) } catch { ... } with a safe fallback or error return`,
+  }));
+}
+
+// Helper: extract top-level call arguments as token slices starting at the "(" token index.
+function splitCallArgTokens(toks, openParenIdx) {
+  const args = [];
+  let cur = [];
+  let depth = 0;
+  for (let i = openParenIdx; i < toks.length; i++) {
+    const t = toks[i];
+    if (t.type === "punct" && (t.value === "(" || t.value === "[" || t.value === "{" || t.value === "${")) {
+      depth++;
+      if (depth > 1) cur.push(t);
+      continue;
+    }
+    if (t.type === "punct" && (t.value === ")" || t.value === "]" || t.value === "}")) {
+      depth--;
+      if (depth === 0) {
+        if (cur.length > 0) args.push(cur);
+        return args;
+      }
+      cur.push(t);
+      continue;
+    }
+    if (depth === 1 && t.type === "punct" && t.value === ",") {
+      args.push(cur);
+      cur = [];
+      continue;
+    }
+    if (depth >= 1) cur.push(t);
+  }
+  return args;
+}
+
+// Check if an object-literal token slice `{ ... }` has a top-level property key `propName` (either `prop:` or shorthand `prop`).
+function objectLiteralHasKey(argToks, propName) {
+  if (!argToks || argToks.length < 2 || argToks[0].value !== "{") return false;
+  let depth = 0;
+  for (let i = 0; i < argToks.length; i++) {
+    const t = argToks[i];
+    if (t.type === "punct" && (t.value === "{" || t.value === "[" || t.value === "(" || t.value === "${")) {
+      depth++;
+      continue;
+    }
+    if (t.type === "punct" && (t.value === "}" || t.value === "]" || t.value === ")")) {
+      depth--;
+      continue;
+    }
+    if (depth === 1) {
+      const prev = argToks[i - 1];
+      const next = argToks[i + 1];
+      const atPropStart = prev?.type === "punct" && (prev.value === "{" || prev.value === ",");
+      if (!atPropStart) continue;
+      if (t.type === "id" && t.value === propName) {
+        if (next?.type === "punct" && (next.value === ":" || next.value === "," || next.value === "}")) return true;
+      }
+      if (t.type === "str" && (t.value === `"${propName}"` || t.value === `'${propName}'`) && next?.type === "punct" && next.value === ":") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isFunctionTokenSlice(argToks) {
+  if (!argToks || argToks.length === 0) return false;
+  if (argToks[0].type === "id" && (argToks[0].value === "function" || argToks[0].value === "async")) return true;
+  return argToks.some((t) => t.type === "punct" && t.value === "=>");
+}
+
+// LINT-SUBPROC-1 & LINT-SUBPROC-2: Audit child_process calls in .mjs helpers for missing timeout & unsupported { stdin }.
+export function checkMjsSubprocessCalls(src, rel, timeoutRatchet = LEGACY_MJS_SUBPROC_TIMEOUT_RATCHET) {
+  if (!/from\s+["'](?:node:)?child_process["']/.test(src)) return [];
+  const toks = tokenizeJs(src);
+  const timeoutRequiredFns = new Set(["execFileSync", "execSync", "spawnSync", "execFile", "exec"]);
+  const stdinCheckFns = new Set(["execFileSync", "execSync", "spawnSync", "execFile", "exec", "spawn"]);
+  const missingTimeoutHits = [];
+  const stdinViolations = [];
+
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t.type !== "id" || !stdinCheckFns.has(t.value)) continue;
+    const prev = toks[i - 1];
+    // Skip property accesses like regex.exec(...) and import/function declarations
+    if (prev?.type === "punct" && (prev.value === "." || prev.value === "?.")) continue;
+    if (prev?.type === "id" && (prev.value === "function" || prev.value === "import")) continue;
+    if (toks[i + 1]?.type !== "punct" || toks[i + 1].value !== "(") continue;
+
+    const fn = t.value;
+    const args = splitCallArgTokens(toks, i + 1);
+
+    // Resolve options argument based on child_process signature
+    let optsArg = null;
+    if (fn === "execSync" || fn === "exec") {
+      if (args.length >= 2 && !isFunctionTokenSlice(args[1])) optsArg = args[1];
+    } else {
+      // execFileSync / spawnSync / execFile / spawn: (file, [args], [options], [cb])
+      if (args.length >= 3 && !isFunctionTokenSlice(args[2])) {
+        optsArg = args[2];
+      } else if (args.length === 2 && args[1]?.[0]?.value === "{") {
+        optsArg = args[1];
+      }
+    }
+
+    // LINT-SUBPROC-2: Reject unsupported { stdin } option in Node child_process calls
+    if (optsArg && objectLiteralHasKey(optsArg, "stdin")) {
+      stdinViolations.push({
+        file: rel,
+        line: t.line,
+        rule: "LINT-SUBPROC-2",
+        msg: `${fn}() does not support { stdin } in Node child_process — use { input: data } for sync calls or { stdio: [...] } / child.stdin.write() for spawn`,
+      });
+    }
+
+    // LINT-SUBPROC-1: Require explicit timeout option on execFileSync/execSync/spawnSync/execFile/exec
+    if (timeoutRequiredFns.has(fn)) {
+      const hasTimeout = optsArg
+        ? (optsArg[0]?.value === "{" ? objectLiteralHasKey(optsArg, "timeout") : true)
+        : false;
+      if (!hasTimeout) {
+        missingTimeoutHits.push({ line: t.line, fn });
+      }
+    }
+  }
+
+  const out = [...stdinViolations];
+  const allowed = timeoutRatchet[rel] ?? 0;
+  if (missingTimeoutHits.length > allowed) {
+    const excess = allowed > 0 ? missingTimeoutHits.slice(allowed) : missingTimeoutHits;
+    const suffix = allowed > 0 ? ` (ratchet baseline: ${allowed}, found: ${missingTimeoutHits.length})` : "";
+    for (const h of excess) {
+      out.push({
+        file: rel,
+        line: h.line,
+        rule: "LINT-SUBPROC-1",
+        msg: `${h.fn}() in .mjs helper is missing a timeout option${suffix} — pass { ..., timeout: 5000 } (ms) in the options object so stuck subprocesses cannot hang`,
+      });
+    }
+  }
+  return out;
+}
+
 // Helper: count top-level arguments inside call starting at open-paren index `openIdx`
 function countCallArgs(src, openIdx) {
   let depth = 0, commas = 0, inStr = null, esc = false, hasToken = false;
@@ -37,7 +395,9 @@ function countCallArgs(src, openIdx) {
   return -1;
 }
 
-const mods = fs.readdirSync(MODS_DIR).filter((d) => fs.statSync(path.join(MODS_DIR, d)).isDirectory()).sort();
+export function runLint() {
+  violations.length = 0;
+  const mods = fs.readdirSync(MODS_DIR).filter((d) => fs.statSync(path.join(MODS_DIR, d)).isDirectory()).sort();
 
 for (const mod of mods) {
   const modDir = path.join(MODS_DIR, mod);
@@ -63,6 +423,26 @@ for (const mod of mods) {
       fail(rel, lineAt(src, m.index), "LINT-JS-1", "Ternary await .catch() precedence bug — wrap promise or catch inside try/catch");
     }
 
+    // LINT-JS-2: Catch undefined `this.<method>()` calls on ALL classes across ALL QuickJS mod `.js` files
+    if (isQuickJsMod) {
+      const classMatches = [...src.matchAll(/(?:^|\n)(?:export\s+(?:default\s+)?)?class\s+[a-zA-Z_$][a-zA-Z0-9_$]*(?:\s+extends\s+[a-zA-Z_$][a-zA-Z0-9_$]*)?\s*\{/g)];
+      for (let ci = 0; ci < classMatches.length; ci++) {
+        const clsIdx = classMatches[ci].index;
+        const nextClsIdx = ci + 1 < classMatches.length ? classMatches[ci + 1].index : src.length;
+        const clsBody = src.slice(clsIdx, nextClsIdx);
+        const defs = new Set(["constructor", ...[...clsBody.matchAll(/\n  (?:async\s+)?([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(/g)].map((m) => m[1])]);
+        const props = new Set([...clsBody.matchAll(/\bthis\.([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=/g)].map((m) => m[1]));
+        for (const m of clsBody.matchAll(/\bthis\.([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(/g)) {
+          const lineStart = clsBody.lastIndexOf("\n", m.index) + 1;
+          if (/^\s*\/\//.test(clsBody.slice(lineStart, m.index))) continue;
+          const name = m[1];
+          if (!defs.has(name) && !props.has(name)) {
+            fail(rel, lineAt(src, clsIdx + m.index), "LINT-JS-2", `Undefined method call this.${name}() on class`);
+          }
+        }
+      }
+    }
+
     // LINT-ARCH-1: Zero cross-mod `../` imports
     for (const m of src.matchAll(/from\s+["'](\.\.\/[^"']+)["']/g)) {
       fail(rel, lineAt(src, m.index), "LINT-ARCH-1", `Cross-mod relative import "${m[1]}" violates RC1 self-contained mod boundary`);
@@ -80,6 +460,16 @@ for (const mod of mods) {
     // LINT-GPUI-2: Scrollbar.vertical/horizontal MUST NOT call nonexistent .track_scroll()
     for (const m of src.matchAll(/Scrollbar\.(?:vertical|horizontal)\([^)]*\)\.track_scroll\(/g)) {
       fail(rel, lineAt(src, m.index), "LINT-GPUI-2", "Scrollbar does not have .track_scroll() — use .viewport_from_layout().absolute().inset_0()");
+    }
+
+    // LINT-GPUI-5: Never pair .overflow_y_scrollbar() with sibling Scrollbar.vertical(...)
+    if (isQuickJsMod) {
+      for (const m of src.matchAll(/\.overflow_y_scrollbar\s*\(\s*\)/g)) {
+        const after = src.slice(m.index, m.index + 320);
+        if (/Scrollbar\.vertical\s*\(/.test(after)) {
+          fail(rel, lineAt(src, m.index), "LINT-GPUI-5", "Do not pair .overflow_y_scrollbar() with Scrollbar.vertical(...) (use .overflow_y_scroll())");
+        }
+      }
     }
 
     // LINT-GPUI-3: Zero raw hex alpha concatenation (`t.xxx + "22"` or `color + "30"`) across ALL QuickJS mods
@@ -100,6 +490,18 @@ for (const mod of mods) {
     if (rel === "overlay/mods/git-panel/forge-core.js" || file === "link-router.js") {
       if (src.includes("[\\s\\S]*?") || /\(\?<[!=]/.test(src)) {
         fail(rel, 1, "LINT-PERF-2", "Dotall/lookbehind regex forbidden in hot render scanner; use strict linear O(N) scan");
+      }
+    }
+
+    // LINT-JSON-1: Unguarded JSON.parse() outside try/catch (ratcheted for legacy files)
+    for (const v of checkUnguardedJsonParse(src, rel)) {
+      fail(v.file, v.line, v.rule, v.msg);
+    }
+
+    // LINT-SUBPROC-1 & LINT-SUBPROC-2: .mjs child_process calls require timeout and forbid { stdin }
+    if (file.endsWith(".mjs")) {
+      for (const v of checkMjsSubprocessCalls(src, rel)) {
+        fail(v.file, v.line, v.rule, v.msg);
       }
     }
   }
@@ -173,6 +575,9 @@ if (gpMainSrc.includes("git-graph-branch-")) {
 if (!gpMainSrc.includes("forceWork: true")) {
   fail(gpMainRel, 1, "LINT-GIT-1", "git-panel/main.js work() file click must pass { forceWork: true } to show()");
 }
+if (gpMainSrc.includes("graph.layout(")) {
+  fail(gpMainRel, 1, "LINT-JS-3", "git-panel/main.js must call lanes(hits), never undefined graph.layout()");
+}
 if (!gpMainSrc.includes("resolveWideSelection(") || gpMainSrc.includes('!this.detailClosed && (!this.sel || this.sel.kind === "work")')) {
   fail(gpMainRel, 1, "LINT-GIT-1", "git-panel/main.js wide mode must use resolveWideSelection() and never overwrite { kind: 'work' } back to HEAD");
 }
@@ -191,24 +596,84 @@ for (const methodName of ["virtualFileRow", "graphRow", "refRow"]) {
 }
 const smMainRel = "overlay/mods/session-manager/main.js";
 const smMainSrc = fs.readFileSync(path.join(REPO_ROOT, smMainRel), "utf8");
-{
-  const m = smMainSrc.match(/\n  sessionRow\s*\([^)]*\)\s*\{/);
+for (const methodName of ["sessionRow", "projectRow"]) {
+  const m = smMainSrc.match(new RegExp(`\\n  ${methodName}\\s*\\([^)]*\\)\\s*\\{`));
   if (m) {
     const start = m.index + m[0].length;
     const nextMethod = smMainSrc.slice(start).search(/\n  [a-zA-Z_][a-zA-Z0-9_]*\s*\(/);
     const body = nextMethod >= 0 ? smMainSrc.slice(start, start + nextMethod) : smMainSrc.slice(start);
     const bad = body.match(/\.(on_click|on_mouse_down|on_mouse_up|on_hover|on_key_down|on_scroll_wheel)\s*\(/);
     if (bad) {
-      fail(smMainRel, lineAt(smMainSrc, start + bad.index), "LINT-GPUI-4", `sessionRow() is called inside v_virtual_list and must not attach ${bad[0]}`);
+      fail(smMainRel, lineAt(smMainSrc, start + bad.index), "LINT-GPUI-4", `${methodName}() is called inside v_virtual_list and must not attach ${bad[0]}`);
+    }
+  }
+}
+// LINT-GPUI-6: Scroll containers must use stable constant IDs (dynamic ID causes GPUI subtree teardown flash)
+if (smMainSrc.includes("sm-d-scroll-${") || !smMainSrc.includes('id("sm-d-scroll")')) {
+  fail(smMainRel, 1, "LINT-GPUI-6", 'session-manager/main.js detail scroll container must use constant id("sm-d-scroll"), never dynamic per-item ID');
+}
+if (prSrc.includes("fg-det-${this.provider}-${this.subTab}")) {
+  fail(prRel, 1, "LINT-GPUI-6", "git-panel/pr-view.js detail scroll container must use constant fg-det-${this.provider}, never dynamic subTab ID");
+}
+const feEditRel = "overlay/mods/file-editor/main.js";
+const feEditSrc = fs.readFileSync(path.join(REPO_ROOT, feEditRel), "utf8");
+if (feEditSrc.includes("fe-view-${d.n}") || feEditSrc.includes("fe-media-frame-${d.n}")) {
+  fail(feEditRel, 1, "LINT-GPUI-6", "file-editor/main.js preview/media containers must use constant per-side IDs, never dynamic d.n");
+}
+const psSetRel = "overlay/mods/powertools-settings/main.js";
+const psSetSrc = fs.readFileSync(path.join(REPO_ROOT, psSetRel), "utf8");
+if (psSetSrc.includes('"body-" + this.section')) {
+  fail(psSetRel, 1, "LINT-GPUI-6", 'powertools-settings/main.js body scroll container must use constant id("settings-body")');
+}
+
+// LINT-GPUI-7: Floating overlays over v_virtual_list must carry stop_propagation + click-through guard
+if (!smMainSrc.includes("overlayClickGuardUntil") || !smMainSrc.includes("guardOverlay(cx)")) {
+  fail(smMainRel, 1, "LINT-GPUI-7", "session-manager/main.js floating overlays (#sm-row-dock/#sm-undo-toast) must guard against GPUI click-through");
+}
+
+// LINT-PM: prompt-manager GPUI invariants (virtual list no inline handlers, constant detail scroll ID, overlay click-through guard)
+const pmMainRel = "overlay/mods/prompt-manager/main.js";
+const pmMainSrc = fs.readFileSync(path.join(REPO_ROOT, pmMainRel), "utf8");
+for (const methodName of ["promptRow", "categoryRow"]) {
+  const m = pmMainSrc.match(new RegExp(`\\n  ${methodName}\\s*\\([^)]*\\)\\s*\\{`));
+  if (m) {
+    const start = m.index + m[0].length;
+    const nextMethod = pmMainSrc.slice(start).search(/\n  [a-zA-Z_][a-zA-Z0-9_]*\s*\(/);
+    const body = nextMethod >= 0 ? pmMainSrc.slice(start, start + nextMethod) : pmMainSrc.slice(start);
+    const bad = body.match(/\.(on_click|on_mouse_down|on_mouse_up|on_hover|on_key_down|on_scroll_wheel)\s*\(/);
+    if (bad) {
+      fail(pmMainRel, lineAt(pmMainSrc, start + bad.index), "LINT-GPUI-4", `${methodName}() is called inside v_virtual_list and must not attach ${bad[0]}`);
+    }
+  }
+}
+if (!pmMainSrc.includes('id("pm-d-scroll")') || pmMainSrc.includes("pm-d-scroll-${")) {
+  fail(pmMainRel, 1, "LINT-GPUI-6", 'prompt-manager/main.js detail scroll container must use constant id("pm-d-scroll")');
+}
+if (!pmMainSrc.includes("overlayClickGuardUntil") || !pmMainSrc.includes("guardOverlay(cx)")) {
+  fail(pmMainRel, 1, "LINT-GPUI-7", "prompt-manager/main.js floating overlays must guard against GPUI click-through");
+}
+
+const schedMainRel = "overlay/mods/scheduler/main.js";
+const schedMainSrc = fs.readFileSync(path.join(REPO_ROOT, schedMainRel), "utf8");
+for (const methodName of ["jobCard"]) {
+  const m = schedMainSrc.match(new RegExp(`\\n  ${methodName}\\s*\\([^)]*\\)\\s*\\{`));
+  if (m) {
+    const start = m.index + m[0].length;
+    const nextMethod = schedMainSrc.slice(start).search(/\n  [a-zA-Z_][a-zA-Z0-9_]*\s*\(/);
+    const body = nextMethod >= 0 ? schedMainSrc.slice(start, start + nextMethod) : schedMainSrc.slice(start);
+    const bad = body.match(/\.(on_click|on_mouse_down|on_mouse_up|on_hover|on_key_down|on_scroll_wheel)\s*\(/);
+    if (bad) {
+      fail(schedMainRel, lineAt(schedMainSrc, start + bad.index), "LINT-GPUI-4", `${methodName}() is called inside v_virtual_list and must not attach ${bad[0]}`);
     }
   }
 }
 
-// LINT-PARK-1: session-park/park.mjs must NEVER prepend EXTRA_PATH ahead of process.env.PATH (breaks test/user PATH isolation)
-const spParkRel = "overlay/mods/session-park/park.mjs";
-const spParkSrc = fs.readFileSync(path.join(REPO_ROOT, spParkRel), "utf8");
-if (spParkSrc.includes("[...EXTRA_PATH, process.env.PATH")) {
-  fail(spParkRel, 1, "LINT-PARK-1", "session-park/park.mjs must append EXTRA_PATH after process.env.PATH, never prepend");
+// LINT-PARK-1: Daemons must NEVER prepend EXTRA_PATH ahead of process.env.PATH (breaks test/user PATH isolation)
+for (const daemonRel of ["overlay/mods/session-park/park.mjs", "overlay/mods/scheduler/scheduler-daemon.mjs"]) {
+  const daemonSrc = fs.readFileSync(path.join(REPO_ROOT, daemonRel), "utf8");
+  if (daemonSrc.includes("[...EXTRA_PATH, process.env.PATH")) {
+    fail(daemonRel, 1, "LINT-PARK-1", `${daemonRel} must append EXTRA_PATH after process.env.PATH, never prepend`);
+  }
 }
 const gpTreeRel = "overlay/mods/git-panel/tree.js";
 const gpTreeSrc = fs.readFileSync(path.join(REPO_ROOT, gpTreeRel), "utf8");
@@ -237,9 +702,45 @@ for (const [file, groupMods] of [
   }
 }
 
-if (violations.length > 0) {
-  console.error(`[INVARIANT LINT FAILED] Found ${violations.length} violation(s):`);
-  for (const v of violations) console.error("  - " + v);
-  process.exit(1);
+// LINT-HERDR-EXEC-STDIN: herdr.exec() only supports { cwd, on, timeout }, NEVER { stdin }
+for (const modName of mods) {
+  const modDir = path.join(MODS_DIR, modName);
+  for (const entry of fs.readdirSync(modDir)) {
+    if (!entry.endsWith(".js")) continue;
+    const rel = `overlay/mods/${modName}/${entry}`;
+    const src = fs.readFileSync(path.join(modDir, entry), "utf8");
+    const m = src.match(/\bexec\s*\([\s\S]{0,240}?\bstdin\s*:/);
+    if (m) {
+      fail(rel, lineAt(src, m.index), "LINT-HERDR-EXEC-STDIN", "herdr.exec() does not support { stdin }; write to a temp file via writeTextFile() and pass --in <path>");
+    }
+  }
 }
-console.log(`[INVARIANT LINT PASS] 0 violations across ${mods.length} mods.`);
+
+// LINT-GPUI-TINT-SELECTED: t.selected / t.hover already carry low alpha in light themes (#00000014);
+// passing them to tint(..., "88"/"99") replaces alpha and turns rows dark charcoal.
+for (const modName of mods) {
+  const modDir = path.join(MODS_DIR, modName);
+  for (const entry of fs.readdirSync(modDir)) {
+    if (!entry.endsWith(".js")) continue;
+    const rel = `overlay/mods/${modName}/${entry}`;
+    const src = fs.readFileSync(path.join(modDir, entry), "utf8");
+    const m = src.match(/\btint\s*\(\s*t\.(?:selected|hover)\b/);
+    if (m) {
+      fail(rel, lineAt(src, m.index), "LINT-GPUI-TINT-SELECTED", "Never pass t.selected or t.hover to tint(): use t.selected directly or tint(t.accent, '16')");
+    }
+  }
+}
+
+  return { violations: [...violations], modCount: mods.length };
+}
+
+const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isCli) {
+  const { violations: found, modCount } = runLint();
+  if (found.length > 0) {
+    console.error(`[INVARIANT LINT FAILED] Found ${found.length} violation(s):`);
+    for (const v of found) console.error("  - " + v);
+    process.exit(1);
+  }
+  console.log(`[INVARIANT LINT PASS] 0 violations across ${modCount} mods.`);
+}

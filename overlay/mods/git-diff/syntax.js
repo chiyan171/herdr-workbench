@@ -34,7 +34,10 @@ for (const [kind, endings] of [
 }
 
 export function language(path) {
-  return suffixes.get(path.split(".").pop().toLowerCase()) ?? null;
+  const name = String(path ?? "").slice(String(path ?? "").lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return null;
+  return suffixes.get(name.slice(dot + 1).toLowerCase()) ?? null;
 }
 
 export function spans(text, kind) {

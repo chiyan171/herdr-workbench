@@ -103,22 +103,19 @@ export default class Glance {
   async look(cx, forceCodex, manual = false) {
     if (this.refreshing) return;
     const id = ++this.pollId;
-    if (manual) {
-      this.refreshing = true;
-      cx.notify();
-    }
     const now = Date.now();
-    if (this.syncDashboard(now)) cx.notify();
+    const syncedEarly = this.syncDashboard(now);
+    if (manual) this.refreshing = true;
+    if (manual || syncedEarly) cx.notify();
     const dashboardAt = this.dashboardAt;
+    let dirty = false;
     try {
       const checkCodex = forceCodex || now - this.codexAt >= CODEX_EVERY;
       const [local, codex] = await Promise.all([this.readClaude(), checkCodex ? this.readCodex() : this.codex]);
-      if (this.syncDashboard(Date.now())) cx.notify();
+      if (this.syncDashboard(Date.now())) dirty = true;
       // A dashboard collection or a manual refresh can finish while a poll is in flight.
       if (id !== this.pollId || dashboardAt !== this.dashboardAt) return;
       const collected = shared(DASHBOARD_LIMITS)?.claude;
-      // The limits step's reading is the newest of the collector's rule: it stands. Read from the
-      // file alone, the local stat only has whole seconds: keep the collected peak for the same week.
       if (local?.checked) this.reading = local;
       else if (local && (local.at == null || local.at + 999 >= (collected?.at ?? 0))) {
         if (local.resets === collected?.resets) local.pct = Math.max(local.pct, collected.pct);
@@ -126,12 +123,13 @@ export default class Glance {
       } else this.reading = collected ?? null;
       this.codex = codex;
       if (checkCodex) this.codexAt = now;
-      if (this.updateShown(Date.now())) cx.notify();
+      if (this.updateShown(Date.now())) dirty = true;
     } finally {
       if (manual) {
         this.refreshing = false;
-        cx.notify();
+        dirty = true;
       }
+      if (dirty) cx.notify();
     }
   }
 

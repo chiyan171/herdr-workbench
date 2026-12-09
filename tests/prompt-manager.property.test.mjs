@@ -1,0 +1,737 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
+import {
+  buildPromptPlan,
+  computePromptLayout,
+  extractVariables,
+  formatExportMarkdown,
+  inferLang,
+  isRowMenuBadgeHit,
+  mergeImportedStore,
+  mergeUndoState,
+  nextPromptId,
+  normalizePrompt,
+  normalizeStore,
+  preparePrompts,
+  renderPromptTemplate,
+  slugifyCategoryId,
+  toggleBatchKey,
+} from "../overlay/mods/prompt-manager/core.js";
+import {
+  exportMarkdownFile,
+  loadOrSeedStore,
+  saveStoreAtomic,
+  syncFromMagpie,
+} from "../overlay/mods/prompt-manager/store.mjs";
+import { buildRefRows } from "../overlay/mods/git-panel/refs-tree.js";
+import { TOOL_SPEC, decideToolAction } from "../overlay/mods/tabs-names/tab-tools.js";
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("PM1: extractVariables & renderPromptTemplate handle {{var}}, 【var】, dedupe, and partial fill", () => {
+  const tpl = "分析 {{repo}} 中的 【模块名称】，对比 {{repo}} 与 【目标方案】，保留 {{未填项}}。";
+  assert.deepEqual(extractVariables(tpl), ["repo", "模块名称", "目标方案", "未填项"]);
+  const out = renderPromptTemplate(tpl, { repo: "herdr-workbench", 模块名称: "prompt-manager", 目标方案: "三栏工作台" });
+  assert.equal(out, "分析 herdr-workbench 中的 prompt-manager，对比 herdr-workbench 与 三栏工作台，保留 {{未填项}}。");
+  assert.deepEqual(extractVariables("no placeholders {{}} 【】 {{a\nb}}"), []);
+});
+
+test("PM2: O(N) preparePrompts & buildPromptPlan filter, sort, facet, and meet <15ms budget on 1500 prompts", () => {
+  const rng = mulberry32(20261209);
+  const cats = ["alignment", "architecture", "debug-review", "governance", "writing", "general"];
+  const prompts = [];
+  for (let i = 1; i <= 1500; i++) {
+    prompts.push({
+      id: `P-${String(i).padStart(2, "0")}`,
+      title: `Prompt Title ${i} ${i % 17 === 0 ? "性能重写" : "日常评审"}`,
+      category: cats[Math.floor(rng() * cats.length)],
+      prompt: `Do task ${i} on {{target}} with rigor.`,
+      tags: i % 5 === 0 ? ["高频", "核心"] : ["日常"],
+      pinned: i <= 3,
+      archived: i > 1450,
+      use_count: Math.floor(rng() * 20),
+    });
+  }
+  const store = normalizeStore({ prompts });
+  const prepared = preparePrompts(store);
+  const t0 = performance.now();
+  const plan = buildPromptPlan(prepared, { scope: "all", query: "性能重写", sortBy: "smart" });
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 15, `buildPromptPlan on 1500 items took ${elapsed.toFixed(2)}ms`);
+  assert.equal(plan.stats.total, 1450);
+  assert.equal(plan.stats.archivedTotal, 50);
+  assert.equal(plan.stats.pinnedTotal, 3);
+  assert.ok(plan.items.length > 0 && plan.items.every((p) => p.title.includes("性能重写") && !p.archived));
+
+  const archPlan = buildPromptPlan(prepared, { scope: "archived" });
+  assert.equal(archPlan.items.length, 50);
+});
+
+test("PM3: computePromptLayout responsive 3-pane / 2-pane / narrow invariants & badge hit math", () => {
+  const narrow = computePromptLayout(368);
+  assert.equal(narrow.isWide, false);
+  assert.equal(narrow.isThreePane, false);
+
+  const mid = computePromptLayout(720);
+  assert.equal(mid.isWide, true);
+  assert.equal(mid.isThreePane, false);
+
+  const wide = computePromptLayout(1440, 260, 480);
+  assert.equal(wide.isWide, true);
+  assert.equal(wide.isThreePane, true);
+  assert.equal(wide.leftWidth, 260);
+  assert.equal(wide.detailWidth, 480);
+
+  assert.equal(isRowMenuBadgeHit(400, 380, 1), true);
+  assert.equal(isRowMenuBadgeHit(400, 120, 1), false);
+});
+
+test("PM4: mergeImportedStore is idempotent, dedupes variants, preserves local pins/use_count, and nextPromptId is monotonic", () => {
+  const local = normalizeStore({
+    prompts: [{ id: "P-01", title: "100x 重写", category: "architecture", prompt: "主正文", pinned: true, use_count: 9, variants: [{ label: "中文版", lang: "zh", text: "主正文" }] }],
+    nextPromptNum: 2,
+  });
+  const incoming = normalizeStore({
+    prompts: [
+      { id: "P-01", title: "100x 重写", category: "architecture", prompt: "主正文", pinned: false, use_count: 0, variants: [{ label: "English · Pro", lang: "en", text: "Make this 100x faster." }] },
+      { id: "P-02", title: "新条目", category: "writing", prompt: "写出结构化方案" },
+    ],
+    nextPromptNum: 3,
+  });
+  const m1 = mergeImportedStore(local, incoming);
+  assert.equal(m1.added, 1);
+  assert.equal(m1.updated, 1);
+  const p1 = m1.store.prompts.find((p) => p.id === "P-01");
+  assert.equal(p1.pinned, true, "must preserve local pinned");
+  assert.equal(p1.use_count, 9, "must preserve local use_count");
+  assert.equal(p1.variants.length, 2, "must merge new variant");
+  const m2 = mergeImportedStore(m1.store, incoming);
+  assert.equal(m2.added, 0);
+  assert.equal(m2.updated, 0);
+  assert.equal(nextPromptId(m2.store, "prompt").id, "P-03");
+});
+
+test("PM5: mergeUndoState accumulates sequential deletes and resets on kind switch", () => {
+  let u = mergeUndoState(null, { kind: "delete", items: [{ id: "P-01" }], label: "已删除 1 条 Prompt" });
+  u = mergeUndoState(u, { kind: "delete", items: [{ id: "P-02" }], label: "已删除 1 条 Prompt" });
+  assert.equal(u.items.length, 2);
+  assert.equal(u.label, "已删除 2 条 Prompt");
+  const sw = mergeUndoState(u, { kind: "archive", items: [{ id: "P-03" }], label: "已归档 1 条 Prompt" });
+  assert.equal(sw.kind, "archive");
+  assert.equal(sw.items.length, 1);
+});
+
+test("PM6: Isolated E2E store.mjs auto-imports Magpie SQLite DB read-only, saves atomically with .bak, syncs incrementally, and exports MD", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-pm-e2e-"));
+  const dbPath = path.join(tmp, "magpie.db");
+  const storePath = path.join(tmp, "prompts.json");
+  const mdPath = path.join(tmp, "export.md");
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`CREATE TABLE docs (path TEXT PRIMARY KEY, coll TEXT NOT NULL, body TEXT NOT NULL, version INTEGER NOT NULL, updated INTEGER NOT NULL);`);
+    const ins = db.prepare("INSERT INTO docs (path, coll, body, version, updated) VALUES (?, ?, ?, 1, 1)");
+    ins.run("meta/schema", "meta", JSON.stringify({
+      categories: [{ id: "custom-ops", label: "运维场景", description: "服务器与部署" }],
+      next_prompt_num: 3,
+      next_principle_num: 2,
+    }));
+    ins.run("prompts/P-01", "prompts", JSON.stringify({
+      id: "P-01", title: "测试 Prompt", category: "custom-ops", prompt: "检查 {{host}}", when_to_use: "上线前", tags: ["ops"],
+    }));
+    ins.run("principles/M-01", "principles", JSON.stringify({
+      id: "M-01", title: "先证据后结论", summary: "永远以源码和实测为准",
+    }));
+    db.close();
+
+    const seeded = await loadOrSeedStore({ storePath, magpieDbPath: dbPath });
+    assert.equal(seeded.ok, true);
+    assert.equal(seeded.autoImported?.prompts, 1);
+    assert.equal(seeded.autoImported?.principles, 1);
+    assert.equal(fs.existsSync(storePath), true);
+
+    // Atomic save creates .bak
+    seeded.store.prompts.find((p) => p.id === "P-01").pinned = true;
+    saveStoreAtomic(storePath, seeded.store);
+    assert.equal(fs.existsSync(`${storePath}.bak`), true);
+
+    // Incremental sync adds new doc without clobbering local pin
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare("INSERT INTO docs (path, coll, body, version, updated) VALUES (?, ?, ?, 1, 2)")
+      .run("prompts/P-02", "prompts", JSON.stringify({ id: "P-02", title: "新增条目", category: "custom-ops", prompt: "跑全量检查" }));
+    db2.close();
+    const synced = await syncFromMagpie({ storePath, magpieDbPath: dbPath });
+    assert.equal(synced.ok, true);
+    assert.equal(synced.added, 1);
+    assert.equal(synced.store.prompts.find((p) => p.id === "P-01")?.pinned, true);
+
+    const outMd = exportMarkdownFile(synced.store, mdPath);
+    assert.equal(outMd, mdPath);
+    const mdText = fs.readFileSync(mdPath, "utf8");
+    assert.ok(mdText.includes("测试 Prompt") && mdText.includes("新增条目"));
+    assert.ok(formatExportMarkdown(synced.store).includes("运维场景"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PM7: Unified 5-pillar contracts (prompt-manager Zero-CLS/paste, tab-tools prompts, Git sidebar composite scopes)", () => {
+  const pmSrc = fs.readFileSync(new URL("../overlay/mods/prompt-manager/main.js", import.meta.url), "utf8");
+  assert.ok(pmSrc.includes('id("pm-d-scroll")'));
+  assert.ok(pmSrc.includes("overlayClickGuardUntil") && pmSrc.includes("guardOverlay(cx)"));
+  assert.ok(pmSrc.includes('run("terminal.paste")'), "pasteToTerminal must use native terminal.paste without auto-Enter");
+
+  // Unified tab-tools TOOL_SPEC includes prompts
+  assert.equal(TOOL_SPEC.prompts?.mod, "prompt-manager");
+  const dec = decideToolAction({
+    kind: "prompts",
+    space: { id: "sp1", tabs: [{ id: "tb1", active: true, name: "zsh" }] },
+    selectedTabId: "tb1",
+    panesByTab: new Map(),
+    allPanes: [],
+    focus: null,
+    fileTabs: {},
+    toolTabs: {},
+  });
+  assert.equal(dec.action, "create");
+  assert.equal(dec.mod, "prompt-manager");
+  assert.equal(dec.props.standalone, true);
+
+  // Git sidebar composite ref scopes
+  const sample = {
+    heads: [{ name: "main", sha: "1", time: 1 }],
+    remotes: [{ name: "origin/main", remote: "origin", branch: "main", sha: "1", time: 1 }],
+    remoteNames: ["origin"],
+    tags: [{ name: "v1.0", sha: "1", time: 1 }],
+    stashes: [{ ref: "stash@{0}", index: 0, sha: "2", subject: "wip", time: 1 }],
+    worktrees: [{ path: "/tmp/wt", branch: "feat", sha: "1", isCurrent: false }],
+  };
+  const br = buildRefRows({ ...sample, scope: "branches" });
+  assert.ok(br.rows.some((r) => r.type === "head") && br.rows.some((r) => r.type === "worktree"));
+  assert.equal(br.rows.some((r) => r.type === "tag" || r.type === "stash"), false);
+  const ts = buildRefRows({ ...sample, scope: "tags-stashes" });
+  assert.ok(ts.rows.some((r) => r.type === "tag") && ts.rows.some((r) => r.type === "stash"));
+  assert.equal(ts.rows.some((r) => r.type === "head" || r.type === "remote"), false);
+
+  // Git panel narrow sidebar defaults to "work" tab and has ↗ 宽屏 button
+  const gpSrc = fs.readFileSync(new URL("../overlay/mods/git-panel/main.js", import.meta.url), "utf8");
+  assert.ok(gpSrc.includes('id("git-open-tab")'), "Git sidebar must provide ↗ 宽屏 button");
+  assert.ok(gpSrc.includes('sbTab("work", "更改"'), "Git sidebar must provide 更改 tab");
+  assert.ok(gpSrc.includes('sbTab("graph", "泳道")'), "Git sidebar must provide 泳道 tab");
+  assert.ok(gpSrc.includes('sbTab("branches", "分支"'), "Git sidebar must provide 分支 tab");
+  assert.ok(gpSrc.includes('sbTab("tags-stashes", "标签·贮藏"'), "Git sidebar must provide 标签·贮藏 tab");
+});
+
+test("PM8: Real CLI store.mjs save --in <tmpFile> persists archive/pin/edit/categories/trash atomically and cleans up temp file", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-pm-cli-"));
+  const storePath = path.join(tmp, "prompts.json");
+  const scriptPath = fileURLToPath(new URL("../overlay/mods/prompt-manager/store.mjs", import.meta.url));
+  try {
+    const initial = normalizeStore({
+      prompts: [
+        { id: "P-01", title: "初始条目", category: "alignment", prompt: "请分析 {{repo}}", tags: ["core"] },
+        { id: "P-02", title: "待归档条目", category: "debug-review", prompt: "排查 【模块】 根因", tags: ["bug"] },
+      ],
+    });
+    saveStoreAtomic(storePath, initial);
+
+    // Simulate Herdr writeTextFile(tmpIn, payload, null) + exec(node, [store.mjs, "save", "--store", storePath, "--in", tmpIn])
+    const modified = structuredClone(initial);
+    modified.prompts[0].pinned = true;
+    modified.prompts[0].use_count = 4;
+    modified.prompts[1].archived = true;
+    modified.categories.push({ id: "sec-audit", label: "安全审计", description: "渗透与防泄密" });
+    modified.trash.push(normalizePrompt({ id: "P-99", title: "回收站条目", category: "general", prompt: "deleted" }));
+
+    const tmpIn = path.join(tmp, ".save-1.tmp");
+    fs.writeFileSync(tmpIn, JSON.stringify(modified), "utf8");
+    const out = execFileSync(process.execPath, ["--no-warnings", scriptPath, "save", "--store", storePath, "--in", tmpIn], { encoding: "utf8" });
+    const res = JSON.parse(out);
+    assert.equal(res.ok, true);
+    assert.equal(fs.existsSync(tmpIn), false, "save --in must clean up temp file after reading");
+    assert.equal(fs.existsSync(`${storePath}.bak`), true, "atomic save must preserve .bak");
+
+    // Reload via CLI load and verify every field survived on disk
+    const loadedOut = execFileSync(process.execPath, ["--no-warnings", scriptPath, "load", "--store", storePath], { encoding: "utf8" });
+    const loaded = JSON.parse(loadedOut);
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.store.prompts.find((p) => p.id === "P-01")?.pinned, true);
+    assert.equal(loaded.store.prompts.find((p) => p.id === "P-01")?.use_count, 4);
+    assert.equal(loaded.store.prompts.find((p) => p.id === "P-02")?.archived, true);
+    assert.ok(loaded.store.categories.some((c) => c.id === "sec-audit"));
+    assert.equal(loaded.store.trash.length, 1);
+
+    // Corrupted --in must fail cleanly without clobbering existing prompts.json
+    const badIn = path.join(tmp, ".save-bad.tmp");
+    fs.writeFileSync(badIn, "{broken json", "utf8");
+    assert.throws(() => {
+      execFileSync(process.execPath, ["--no-warnings", scriptPath, "save", "--store", storePath, "--in", badIn], { encoding: "utf8" });
+    });
+    assert.equal(fs.existsSync(badIn), false, "failed save --in must still unlink temp file");
+    const stillIntact = JSON.parse(fs.readFileSync(storePath, "utf8"));
+    assert.equal(stillIntact.prompts.find((p) => p.id === "P-02")?.archived, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PM9: Complete Prompt lifecycle (create/edit/pin/archive/unarchive/delete/undo/usage-sort) invariants", () => {
+  let store = normalizeStore({
+    prompts: [
+      { id: "P-01", title: "架构评审", category: "architecture", prompt: "评审 {{service}}", tags: ["arch"] },
+      { id: "M-01", title: "先证据后结论", kind: "principle", category: "governance", prompt: "永远以源码与实测为准", tags: ["mindset"] },
+    ],
+  });
+
+  // 1. Create new Prompt with bilingual variant
+  const alloc = nextPromptId(store, "prompt");
+  assert.equal(alloc.id, "P-02");
+  const variants = [{ label: "English · Pro", lang: "en", text: "Audit {{repo}} thoroughly." }];
+  store.prompts.unshift(normalizePrompt({
+    id: alloc.id,
+    kind: "prompt",
+    title: "深度体检",
+    category: "debug-review",
+    prompt: "请对 {{repo}} 做全面体检",
+    variants,
+    lang: inferLang("请对 {{repo}} 做全面体检", variants),
+    tags: ["review", "qa"],
+  }));
+  store = normalizeStore(store);
+  assert.equal(store.prompts.find((p) => p.id === "P-02")?.lang, "bilingual");
+
+  // 2. Pin & Archive P-02, verify scope="archived" shows it even if user previously had another category
+  store.prompts.find((p) => p.id === "P-02").archived = true;
+  let prep = preparePrompts(store);
+  let activePlan = buildPromptPlan(prep, { scope: "all" });
+  let archPlan = buildPromptPlan(prep, { scope: "archived", categoryId: "__ALL__" });
+  assert.equal(activePlan.stats.total, 2);
+  assert.equal(activePlan.stats.archivedTotal, 1);
+  assert.deepEqual(archPlan.items.map((p) => p.id), ["P-02"]);
+
+  // 3. Unarchive P-02 -> returns to active list, archivedTotal drops to 0
+  store.prompts.find((p) => p.id === "P-02").archived = false;
+  prep = preparePrompts(store);
+  assert.equal(buildPromptPlan(prep, { scope: "archived" }).items.length, 0);
+  assert.equal(buildPromptPlan(prep, { scope: "all" }).stats.total, 3);
+
+  // 4. Delete P-01 to trash -> Undo restores it losslessly
+  const snap = { ...store.prompts.find((p) => p.id === "P-01") };
+  store.prompts = store.prompts.filter((p) => p.id !== "P-01");
+  store.trash.push(snap);
+  let undo = mergeUndoState(null, { kind: "delete", items: [snap], label: "已删除 1 条 Prompt" });
+  assert.equal(store.prompts.length, 2);
+  store.prompts = [...undo.items, ...store.prompts];
+  store.trash = store.trash.filter((t) => t.id !== "P-01");
+  assert.equal(store.prompts.length, 3);
+
+  // 5. Usage bump + sortBy="used"
+  store.prompts.find((p) => p.id === "M-01").use_count = 12;
+  store.prompts.find((p) => p.id === "M-01").last_used_at = Date.now();
+  prep = preparePrompts(store);
+  const usedPlan = buildPromptPlan(prep, { scope: "all", sortBy: "used" });
+  assert.equal(usedPlan.items[0].id, "M-01");
+  const recentPlan = buildPromptPlan(prep, { scope: "recent" });
+  assert.deepEqual(recentPlan.items.map((p) => p.id), ["M-01"]);
+});
+
+test("PM10: Category CRUD, duplicate slug disambiguation, batch-move, and safe delete migration to general", () => {
+  const existing = new Set(["alignment", "general"]);
+  const id1 = slugifyCategoryId("产品分析", existing);
+  existing.add(id1);
+  const id2 = slugifyCategoryId("产品分析", existing);
+  assert.notEqual(id1, id2);
+  assert.notEqual(id1, "__ALL__");
+
+  let store = normalizeStore({
+    categories: [
+      { id: "general", label: "通用场景", description: "" },
+      { id: id1, label: "产品分析", description: "需求与数据" },
+    ],
+    prompts: [
+      { id: "P-01", title: "A", category: id1, prompt: "body A" },
+      { id: "P-02", title: "B", category: "general", prompt: "body B" },
+    ],
+  });
+
+  // Batch select & move P-02 into id1
+  let sel = toggleBatchKey(new Set(), "P-02");
+  assert.equal(sel.has("P-02"), true);
+  for (const raw of store.prompts) if (sel.has(raw.id)) raw.category = id1;
+  assert.equal(store.prompts.filter((p) => p.category === id1).length, 2);
+
+  // Delete category id1 -> migrates all prompts safely to general without losing any prompt
+  for (const raw of store.prompts) if (raw.category === id1) raw.category = "general";
+  store.categories = store.categories.filter((c) => c.id !== id1);
+  store = normalizeStore(store);
+  assert.equal(store.prompts.length, 2);
+  assert.ok(store.prompts.every((p) => p.category === "general"));
+});
+
+test("PM11: Adversarial 500-trial property test on archive isolation, filter totals, and template rendering", () => {
+  const rng = mulberry32(0x50e301);
+  const cats = ["alignment", "architecture", "debug-review", "governance", "writing", "general"];
+  const scopes = ["all", "pinned", "recent", "principles", "archived"];
+  const prompts = [];
+  for (let i = 1; i <= 80; i++) {
+    prompts.push({
+      id: i % 6 === 0 ? `M-${String(i).padStart(2, "0")}` : `P-${String(i).padStart(2, "0")}`,
+      kind: i % 6 === 0 ? "principle" : "prompt",
+      title: `Item ${i} ${i % 4 === 0 ? "归档测试" : "常规"}`,
+      category: cats[i % cats.length],
+      prompt: `Run {{task_${i % 5}}} on 【env_${i % 3}】`,
+      tags: i % 3 === 0 ? ["t1", "t2"] : ["t3"],
+      pinned: i % 7 === 0,
+      archived: false,
+      use_count: i % 5,
+    });
+  }
+  const store = normalizeStore({ prompts });
+
+  for (let trial = 0; trial < 500; trial++) {
+    // Randomly toggle archive/pin on a prompt
+    const idx = Math.floor(rng() * store.prompts.length);
+    if (rng() < 0.5) store.prompts[idx].archived = !store.prompts[idx].archived;
+    else store.prompts[idx].pinned = !store.prompts[idx].pinned;
+
+    const prep = preparePrompts(store);
+    const scope = scopes[Math.floor(rng() * scopes.length)];
+    const plan = buildPromptPlan(prep, { scope });
+
+    assert.equal(plan.stats.total + plan.stats.archivedTotal, store.prompts.length, "active + archived must equal total prompts");
+    if (scope === "archived") {
+      assert.equal(plan.items.length, plan.stats.archivedTotal);
+      assert.ok(plan.items.every((p) => p.archived === true), "archived scope must only contain archived items");
+    } else {
+      assert.ok(plan.items.every((p) => p.archived === false), `scope=${scope} must never leak archived items`);
+    }
+    if (plan.items.length > 0) {
+      const sample = plan.items[0];
+      const vars = extractVariables(sample.prompt);
+      const rendered = renderPromptTemplate(sample.prompt, { [vars[0]]: "VAL" });
+      assert.ok(rendered.includes("VAL") && rendered.includes(`【${vars[1]}】`), "partial fill must preserve unfilled placeholders");
+    }
+  }
+});
+
+test("PM12: Host-contract invariants for prompt-manager/main.js (no exec stdin, writeTextFile+--in, narrow archive badge & reset, rollback clears undoBanner, cross-instance rev sync)", () => {
+  const pmSrc = fs.readFileSync(new URL("../overlay/mods/prompt-manager/main.js", import.meta.url), "utf8");
+  assert.equal(/\bexec\s*\([\s\S]{0,240}?\bstdin\s*:/.test(pmSrc), false, "main.js must NEVER pass unsupported stdin option to herdr.exec()");
+  assert.ok(pmSrc.includes("writeTextFile(") && pmSrc.includes('"--in"'), "persistStoreSilent must use writeTextFile + --in temp-file handoff");
+  assert.ok(pmSrc.includes("switchScope("), "narrow & wide scope switches must share switchScope() clearing categoryId/tagFilter");
+  assert.ok(pmSrc.includes('pill("pm-n-ar", "归档"') && pmSrc.includes("stats.archivedTotal"), "narrow archive pill must display archivedTotal count");
+  assert.ok(pmSrc.includes('setShared("prompt-manager.rev"'), "mutations must broadcast rev for sidebar <-> wide tab sync");
+  assert.ok(pmSrc.includes("this.undoBanner = null;") && pmSrc.includes("onRollback()"), "save rollback must clear undoBanner");
+});
+
+test("PM13: Magpie principle hydration preserves insight/quote/watchout/related_prompts and sync-magpie preserves local archived state", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-pm-principle-"));
+  const dbPath = path.join(tmp, "magpie.db");
+  const storePath = path.join(tmp, "prompts.json");
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`CREATE TABLE docs (path TEXT PRIMARY KEY, coll TEXT NOT NULL, body TEXT NOT NULL, version INTEGER NOT NULL, updated INTEGER NOT NULL);`);
+    const ins = db.prepare("INSERT INTO docs (path, coll, body, version, updated) VALUES (?, ?, ?, 1, 1)");
+    ins.run("principles/M-01", "principles", JSON.stringify({
+      id: "M-01",
+      title: "敢提狂想级目标",
+      insight: "喊出数量级目标才会逼出架构重构。",
+      quote: "让这个快 100 倍。",
+      watchout: "不要滥用最小补丁。",
+      related_prompts: ["P-02", "P-24"],
+    }));
+    ins.run("prompts/P-09", "prompts", JSON.stringify({
+      id: "P-09",
+      title: "去黑话",
+      category: "alignment",
+      prompt: "像正常人一样讲重点",
+    }));
+    db.close();
+
+    // Seed an older local store where M-01 only had title as prompt and P-09 is locally archived
+    saveStoreAtomic(storePath, normalizeStore({
+      prompts: [
+        { id: "M-01", kind: "principle", title: "敢提狂想级目标", category: "governance", prompt: "敢提狂想级目标", archived: true },
+        { id: "P-09", kind: "prompt", title: "去黑话", category: "alignment", prompt: "像正常人一样讲重点", archived: true, notes: "已由全局规则覆盖" },
+      ],
+    }));
+
+    const synced = await syncFromMagpie({ storePath, magpieDbPath: dbPath });
+    assert.equal(synced.ok, true);
+    const m1 = synced.store.prompts.find((p) => p.id === "M-01");
+    assert.ok(m1.prompt.includes("喊出数量级目标才会逼出架构重构。"), "must hydrate insight");
+    assert.ok(m1.prompt.includes("让这个快 100 倍。"), "must hydrate quote");
+    assert.equal(m1.dont_use_when, "不要滥用最小补丁。", "must map watchout to dont_use_when");
+    assert.ok(m1.notes.includes("P-02") && m1.notes.includes("P-24"), "must map related_prompts to notes");
+    assert.equal(m1.archived, true, "must preserve local archived state on principle");
+
+    const p9 = synced.store.prompts.find((p) => p.id === "P-09");
+    assert.equal(p9.archived, true, "sync-magpie must NEVER unarchive locally retired prompts");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PM14: Nested/malformed {{...}} & 【...】 placeholders, extract/render parity, and O(N) adversarial runtime", () => {
+  // Nested outer delimiters must NOT swallow inner valid placeholders
+  assert.deepEqual(extractVariables("{{outer {{inner}}"), ["inner"]);
+  assert.equal(renderPromptTemplate("{{outer {{inner}}", { inner: "X" }), "{{outer X");
+
+  assert.deepEqual(extractVariables("{{{var}}}"), ["var"]);
+  assert.equal(renderPromptTemplate("{{{var}}}", { var: "VAL" }), "{VAL}");
+
+  assert.deepEqual(extractVariables("【outer 【inner】"), ["inner"]);
+  assert.equal(renderPromptTemplate("【outer 【inner】", { inner: "Y" }), "【outer Y");
+
+  // Unclosed newline or over-40-char outer prefix must still find inner placeholders
+  assert.deepEqual(extractVariables("{{unclosed\n{{valid}}"), ["valid"]);
+  assert.equal(renderPromptTemplate("{{unclosed\n{{valid}}", { valid: "OK" }), "{{unclosed\nOK");
+
+  const longPrefix = "{{" + "x".repeat(45) + " 【inner】}}";
+  assert.deepEqual(extractVariables(longPrefix), ["inner"]);
+  assert.equal(renderPromptTemplate(longPrefix, { inner: "Z" }), "{{" + "x".repeat(45) + " Z}}");
+
+  // Malformed stray '}' inside {{...}} rejected without swallowing subsequent valid placeholder
+  assert.deepEqual(extractVariables("{{a}b}} {{ok}}"), ["ok"]);
+  assert.equal(renderPromptTemplate("{{a}b}} {{ok}}", { "a}b": "BAD", ok: "GOOD" }), "{{a}b}} GOOD");
+
+  // Parity: invalid multiline/empty/whitespace keys are neither extracted nor rendered
+  assert.deepEqual(extractVariables("{{a\nb}} {{}} 【】 {{   }} 【   】"), []);
+  assert.equal(renderPromptTemplate("{{a\nb}} {{}} 【】", { "a\nb": "NOPE", "": "NOPE" }), "{{a\nb}} {{}} 【】");
+
+  // Adversarial linear-time test: thousands of unclosed delimiters must not go quadratic
+  const evil = "{{".repeat(5000) + "{{ok}}" + "【".repeat(5000) + "【ok2】";
+  const t0 = performance.now();
+  const vars = extractVariables(evil);
+  const rendered = renderPromptTemplate(evil, { ok: "A", ok2: "B" });
+  const elapsed = performance.now() - t0;
+  assert.deepEqual(vars, ["ok", "ok2"]);
+  assert.ok(rendered.endsWith("A" + "【".repeat(5000) + "B"));
+  assert.ok(elapsed < 50, `Adversarial nested placeholder scan took ${elapsed.toFixed(2)}ms (expected O(N))`);
+});
+
+test("PM15: Prototype-pollution safety for __proto__/constructor/toString in renderPromptTemplate & search", () => {
+  const tpl = "{{__proto__}} {{constructor}} {{prototype}} {{toString}} {{valueOf}} {{hasOwnProperty}} 【__proto__】 【toString】";
+  // Empty plain object must NEVER leak Object.prototype methods/strings
+  assert.equal(renderPromptTemplate(tpl, {}), tpl);
+  assert.equal(({}).polluted, undefined);
+
+  // JSON-parsed __proto__ / constructor keys must be rejected
+  const parsed = JSON.parse('{"__proto__":"evil","constructor":"evil","prototype":"evil","toString":"custom","ok":"yes"}');
+  assert.equal(
+    renderPromptTemplate("{{__proto__}} {{constructor}} {{prototype}} {{toString}} {{ok}}", parsed),
+    "{{__proto__}} {{constructor}} {{prototype}} custom yes",
+  );
+  assert.equal(({}).polluted, undefined);
+
+  // Prototype-inherited properties must NOT substitute
+  const protoCarrier = Object.create({ leaked: "secret" });
+  assert.equal(renderPromptTemplate("{{leaked}}", protoCarrier), "{{leaked}}");
+
+  // Null-prototype object & non-primitive values must never throw
+  const nullProto = Object.assign(Object.create(null), { repo: "herdr" });
+  assert.equal(renderPromptTemplate("{{repo}} {{toString}}", nullProto), "herdr {{toString}}");
+  assert.equal(renderPromptTemplate("{{bad}}", { bad: Object.create(null) }), "{{bad}}");
+
+  // Tags named __proto__/constructor/toString must not break preparePrompts/buildPromptPlan
+  const store = normalizeStore({
+    prompts: [
+      { id: "P-01", title: "Proto Test", category: "general", prompt: "body", tags: ["__proto__", "constructor", "toString"] },
+    ],
+  });
+  const prep = preparePrompts(store);
+  const plan = buildPromptPlan(prep, { tagFilter: "constructor", query: "toString" });
+  assert.equal(plan.items.length, 1);
+  assert.equal(plan.items[0].id, "P-01");
+});
+
+test("PM16: nextPromptId avoids trash ID collisions, case variants, and non-finite/float counters", () => {
+  const store = {
+    prompts: [{ id: "P-01", title: "A", prompt: "a" }, null],
+    trash: [{ id: "p-05", title: "Trashed", prompt: "t" }, { id: " M-04 ", title: "Trashed M", prompt: "m" }, undefined],
+    nextPromptNum: 1,
+    nextPrincipleNum: 1,
+  };
+  assert.deepEqual(nextPromptId(store, "prompt"), { id: "P-06", nextNum: 7 });
+  assert.deepEqual(nextPromptId(store, "principle"), { id: "M-05", nextNum: 6 });
+
+  // Float / negative / NaN / Infinity counters must sanitize to valid integer IDs
+  assert.deepEqual(nextPromptId({ prompts: [], trash: [], nextPromptNum: 2.7 }, "prompt"), { id: "P-02", nextNum: 3 });
+  assert.deepEqual(nextPromptId({ prompts: [], trash: [], nextPromptNum: Infinity }, "prompt"), { id: "P-01", nextNum: 2 });
+  assert.deepEqual(nextPromptId({ prompts: [], trash: [], nextPromptNum: -10 }, "prompt"), { id: "P-01", nextNum: 2 });
+  assert.deepEqual(nextPromptId({ prompts: [], trash: [], nextPromptNum: Number.NaN }, "prompt"), { id: "P-01", nextNum: 2 });
+});
+
+test("PM17: mergeImportedStore idempotency, archived/pinned/use_count preservation, and non-mutation of inputs", () => {
+  const local = normalizeStore({
+    prompts: [
+      {
+        id: "P-01",
+        title: "架构评审",
+        category: "architecture",
+        prompt: "原始正文",
+        archived: true,
+        pinned: true,
+        use_count: 15,
+        last_used_at: 1700000001000,
+        tags: ["local-tag"],
+        variants: [{ label: "中文版", lang: "zh", text: "原始正文" }],
+      },
+    ],
+    trash: [{ id: "P-09", title: "回收站", category: "general", prompt: "old" }],
+    nextPromptNum: 10,
+  });
+  const incoming = normalizeStore({
+    prompts: [
+      {
+        id: "P-99",
+        title: "架构评审", // matches by kind:title with different ID
+        category: "architecture",
+        prompt: "覆盖尝试",
+        archived: false,
+        pinned: false,
+        use_count: 0,
+        tags: ["local-tag", "new-tag"],
+        variants: [
+          { label: "中文版", lang: "zh", text: "原始正文" },
+          { label: "English · Pro", lang: "en", text: "Review the architecture." },
+        ],
+      },
+      { id: "P-02", title: "全新条目", category: "writing", prompt: "写出结论" },
+    ],
+    nextPromptNum: 5,
+  });
+
+  const localSnap = JSON.stringify(local);
+  const incSnap = JSON.stringify(incoming);
+
+  const m1 = mergeImportedStore(local, incoming);
+  assert.equal(m1.added, 1);
+  assert.equal(m1.updated, 1);
+  assert.equal(m1.skipped, 0);
+  const p1 = m1.store.prompts.find((p) => p.id === "P-01");
+  assert.equal(p1.archived, true, "must preserve local archived=true");
+  assert.equal(p1.pinned, true, "must preserve local pinned=true");
+  assert.equal(p1.use_count, 15, "must preserve local use_count");
+  assert.equal(p1.variants.length, 2, "must merge new variant without dupes");
+  assert.deepEqual(p1.tags, ["local-tag", "new-tag"]);
+  assert.equal(m1.store.trash.length, 1, "must preserve local trash");
+  assert.equal(m1.store.nextPromptNum, 100, "must preserve monotonic nextPromptNum across both stores");
+
+  // Inputs must never be mutated
+  assert.equal(JSON.stringify(local), localSnap);
+  assert.equal(JSON.stringify(incoming), incSnap);
+
+  // Strict idempotency on second merge
+  const m2 = mergeImportedStore(m1.store, incoming);
+  assert.equal(m2.added, 0);
+  assert.equal(m2.updated, 0);
+  assert.equal(m2.skipped, incoming.prompts.length);
+  assert.deepEqual(m2.store.prompts, m1.store.prompts);
+});
+
+test("PM18: CJK + mixed-case search (incl. single-char & full-width space) and deterministic sort tie-breakers", () => {
+  const basePrompts = [
+    { id: "p-01", title: "GitPanel 性能重写", category: "architecture", prompt: "优化列表渲染", pinned: false, use_count: 5, updated_at: "2026-05-01" },
+    { id: "P-01", title: "GitPanel 性能重写大写", category: "architecture", prompt: "优化列表渲染", pinned: false, use_count: 5, updated_at: "2026-05-01" },
+    { id: "P-02", title: "排障三件套", category: "debug-review", prompt: "复现与根因", pinned: false, use_count: 5, updated_at: "2026-05-01" },
+  ];
+  const prepA = preparePrompts(normalizeStore({ prompts: basePrompts }));
+  const prepB = preparePrompts(normalizeStore({ prompts: [...basePrompts].reverse() }));
+
+  // CJK single-char, multi-char, mixed-case, full-width space, duplicate tokens
+  assert.equal(buildPromptPlan(prepA, { query: "性" }).items.length, 2);
+  assert.equal(buildPromptPlan(prepA, { query: "gitpanel\u3000性能重写 性能重写" }).items.length, 2);
+  assert.equal(buildPromptPlan(prepA, { query: "P-02" }).items[0].id, "P-02");
+  assert.equal(buildPromptPlan(prepA, { query: "不存在的查询xyz" }).items.length, 0);
+
+  // Deterministic tie-breakers across all sort modes regardless of input order
+  for (const sortBy of ["smart", "used", "recent"]) {
+    const idsA = buildPromptPlan(prepA, { sortBy }).items.map((x) => x.id);
+    const idsB = buildPromptPlan(prepB, { sortBy }).items.map((x) => x.id);
+    assert.deepEqual(idsA, idsB, `sortBy=${sortBy} must be permutation-invariant`);
+  }
+});
+
+test("PM19: 2,000-prompt x 500-query exact behavioral equivalence vs naive reference & real speedup benchmark", () => {
+  const rng = mulberry32(20261209);
+  const cats = ["alignment", "architecture", "debug-review", "governance", "writing", "general"];
+  const words = ["性能重写", "架构评审", "代码考古", "排障根因", "去黑话", "属性测试", "refactor", "benchmark", "cache", "index", "async", "quickjs", "gpui", "sqlite", "merge", "unicode"];
+  const tagsPool = ["高频", "核心", "日常", "review", "perf", "arch", "qa", "ops", "bug", "docs"];
+  const prompts = [];
+  for (let i = 1; i <= 2000; i++) {
+    const w1 = words[Math.floor(rng() * words.length)];
+    const w2 = words[Math.floor(rng() * words.length)];
+    const w3 = words[Math.floor(rng() * words.length)];
+    prompts.push({
+      id: i % 10 === 0 ? `M-${String(i).padStart(2, "0")}` : `P-${String(i).padStart(2, "0")}`,
+      title: `Prompt ${i} ${w1} ${w2}`,
+      category: cats[Math.floor(rng() * cats.length)],
+      prompt: `请针对 {{repo_${i % 20}}} 中的 【模块_${i % 15}】 执行 ${w1} 与 ${w3} 分析，并输出 {{output_fmt}}。`,
+      variants: i % 3 === 0 ? [{ label: "English · Pro", lang: "en", text: `Run ${w2} audit on {{repo_${i % 20}}}.` }] : [],
+      when_to_use: `当需要 ${w1} 时使用`,
+      tags: [tagsPool[i % tagsPool.length], tagsPool[(i * 3) % tagsPool.length]],
+      pinned: i <= 20,
+      archived: i > 1900,
+      use_count: Math.floor(rng() * 50),
+      last_used_at: i % 4 === 0 ? 1700000000000 + i * 1000 : 0,
+      updated_at: `2026-0${(i % 9) + 1}-${String((i % 28) + 1).padStart(2, "0")}`,
+    });
+  }
+  const store = normalizeStore({ prompts });
+  const prepared = preparePrompts(store);
+  // Strip _index to exercise naive fallback reference on the exact same prepared items
+  const naivePrepared = { categories: prepared.categories, items: prepared.items, catLabelById: prepared.catLabelById };
+
+  const scopes = ["all", "pinned", "recent", "principles", "archived"];
+  const sorts = ["smart", "used", "recent"];
+  const queries = [];
+  for (let q = 0; q < 500; q++) {
+    queries.push({
+      scope: scopes[q % scopes.length],
+      sortBy: sorts[q % sorts.length],
+      categoryId: q % 4 === 0 ? cats[q % cats.length] : "__ALL__",
+      tagFilter: q % 5 === 0 ? tagsPool[q % tagsPool.length] : null,
+      langFilter: q % 7 === 0 ? (q % 2 === 0 ? "bilingual" : "zh") : null,
+      query: q % 3 === 0 ? "" : (q % 2 === 0 ? `${words[q % words.length]} ${words[(q * 5 + 3) % words.length]}` : `prompt ${q + 1}`),
+    });
+  }
+
+  // Verify 100% output equivalence on all 500 queries
+  const fastResults = new Array(queries.length);
+  const tFast0 = performance.now();
+  for (let q = 0; q < queries.length; q++) fastResults[q] = buildPromptPlan(prepared, queries[q]);
+  const fastMs = performance.now() - tFast0;
+
+  const naiveResults = new Array(queries.length);
+  const tNaive0 = performance.now();
+  for (let q = 0; q < queries.length; q++) naiveResults[q] = buildPromptPlan(naivePrepared, queries[q]);
+  const naiveMs = performance.now() - tNaive0;
+
+  for (let q = 0; q < queries.length; q++) {
+    const f = fastResults[q];
+    const n = naiveResults[q];
+    assert.deepEqual(f.items.map((x) => x.id), n.items.map((x) => x.id), `Query #${q} item IDs diverged`);
+    assert.deepEqual(f.stats, n.stats, `Query #${q} stats diverged`);
+    assert.deepEqual(f.categoryFacets, n.categoryFacets, `Query #${q} categoryFacets diverged`);
+    assert.deepEqual(f.tagFacets, n.tagFacets, `Query #${q} tagFacets diverged`);
+  }
+
+  const speedup = naiveMs / Math.max(fastMs, 0.001);
+  assert.ok(speedup >= 3, `Expected >=3x real speedup on 2000x500 workload, got ${speedup.toFixed(2)}x (fast=${fastMs.toFixed(2)}ms, naive=${naiveMs.toFixed(2)}ms)`);
+});

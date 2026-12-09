@@ -188,12 +188,15 @@ export default class BrowserAnnotator extends View {
   }
 
   attachTab(tab, cx) {
+    const prevAttached = tab?.attached;
+    if (tab) { tab.attached = true; cx.notify(); }
     cx.spawn(async (cx) => {
       try {
         const res = await daemonReq("POST", "/attach", { targetId: tab?.id || "" }, true, (ms) => cx.sleep(ms));
         notify({ title: "标注模式已开启", body: `已在「${res.title || res.url}」注入元素选取与截图标注工具条`, level: "info", timeout: 2600 });
         this.refresh(cx, { silent: true });
       } catch (e) {
+        if (tab) { tab.attached = prevAttached; cx.notify(); }
         notify({ title: "开启标注失败", body: String(e?.message ?? e), level: "error" });
       }
     });

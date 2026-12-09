@@ -221,11 +221,11 @@ export default class Menu {
     const long = tall - Math.max(0, many.length - MANY) * ROW > MAX_HEIGHT;
     let parts;
     if (long) {
-      parts = [v_flex().id("mi-list").h(MAX_HEIGHT - 10).track_scroll(this.scroll).overflow_y_scrollbar().children(list.map(draw))];
+      parts = [v_flex().id("mi-scroll").h(MAX_HEIGHT - 10).track_scroll(this.scroll).overflow_y_scrollbar().children(list.map(draw))];
     } else if (many.length > MANY) {
       parts = [
         ...list.slice(0, first).map(draw),
-        v_flex().id("mi-folders").flex_none().h(MANY * ROW).track_scroll(this.scroll).overflow_y_scrollbar().children(many.map((r, j) => draw(r, first + j))),
+        v_flex().id("mi-scroll").flex_none().h(MANY * ROW).track_scroll(this.scroll).overflow_y_scrollbar().children(many.map((r, j) => draw(r, first + j))),
         ...list.slice(first + many.length).map((r, j) => draw(r, first + many.length + j)),
       ];
     } else {
@@ -240,7 +240,7 @@ export default class Menu {
       .bg(t.popover)
       .text_size(12.8)
       .on_key_down((e, cx) => {
-        if (e.key === "down" || e.key === "up") {
+        if ((e.key === "down" || e.key === "up") && choices.length > 0) {
           const next = choices[(at + (e.key === "down" ? 1 : -1) + choices.length) % choices.length];
           this.selected = next?.key ?? next?.label;
           this.swatch = -1;

@@ -32,28 +32,49 @@ export const base = (path) => path.slice(path.lastIndexOf("/") + 1);
 export const within = (path, dir) => path === dir || path.startsWith(`${dir}/`);
 
 export const isHtml = (path) => /\.html?$/i.test(String(path ?? ""));
-const BROWSER_BIN = "/opt/homebrew/bin/terminal-browser";
-let liveHtmlAvail = null;
+const BROWSER_CANDIDATES = ["/opt/homebrew/bin/terminal-browser", "/usr/local/bin/terminal-browser"];
+let liveHtmlBin = undefined;
+let liveHtmlProbe = null;
 const pendingOpens = new Map();
 const OPEN_DEDUPE_MS = 1200;
 
-// Open a local HTML file in its own dedicated top-level terminal-browser tab (deduplicated per space).
+async function resolveBrowserBin() {
+  if (liveHtmlBin !== undefined) return liveHtmlBin;
+  if (!liveHtmlProbe) {
+    liveHtmlProbe = (async () => {
+      for (const bin of BROWSER_CANDIDATES) {
+        const ok = await exec("test", ["-x", bin], { timeout: 1500 }).then((r) => r.code === 0, () => false);
+        if (ok) return (liveHtmlBin = bin);
+      }
+      const found = await exec("sh", ["-c", "command -v terminal-browser"], { timeout: 1500 }).then((r) => (r.code === 0 ? r.stdout.trim() : ""), () => "");
+      return (liveHtmlBin = found || false);
+    })();
+  }
+  return liveHtmlProbe;
+}
+
+// Open a local HTML file in its own dedicated top-level terminal-browser tab (deduplicated per space),
+// or externally in ego lite when `web.openPolicy === "external"`.
 export function openHtmlBrowserTab({ path, on = null }) {
   const sp = spaces().find(s => s.active);
-  if (on || sp?.machine || liveHtmlAvail === false) { openFileTab("file-editor", { path, on, forceEditor: true }); return; }
+  if (!on && !sp?.machine && shared("web.openPolicy") === "external") {
+    exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", path], { timeout: 5000 }).catch(() => {});
+    return;
+  }
+  if (on || sp?.machine || liveHtmlBin === false) { openFileTab("file-editor", { path, on, forceEditor: true }); return; }
   const key = `${sp?.id ?? ""}\nhtml-browser\n${path}`;
   const existing = shared("herdr.fileTabs")?.[key];
   if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
   const name = base(path) || path;
-  const byName = (sp?.tabs ?? []).find(t => t.name === name);
-  if (byName) { run("tab.select", { id: byName.id }); return; }
   if (Date.now() - (pendingOpens.get(key) || 0) < OPEN_DEDUPE_MS) return;
   pendingOpens.set(key, Date.now());
-  setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
-  run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", BROWSER_BIN, "open", path] });
-  if (liveHtmlAvail === null) {
-    exec("test", ["-x", BROWSER_BIN], { timeout: 1500 }).then((r) => { liveHtmlAvail = r.code === 0; }, () => { liveHtmlAvail = false; });
-  }
+  const launch = (bin) => {
+    if (!bin) { pendingOpens.delete(key); openFileTab("file-editor", { path, on, forceEditor: true }); return; }
+    setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
+    run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", bin, "open", path] });
+  };
+  if (typeof liveHtmlBin === "string") launch(liveHtmlBin);
+  else resolveBrowserBin().then(launch, () => launch(false));
 }
 
 // Open a file in its own dedicated top-level Herdr tab (deduplicated per space).
@@ -71,8 +92,6 @@ export function openFileTab(mod, { path, on = null, select = null, forceEditor =
     return;
   }
   const name = base(path) || path;
-  const byName = (sp?.tabs ?? []).find(t => t.name === name);
-  if (byName && !select) { run("tab.select", { id: byName.id }); return; }
   if (Date.now() - (pendingOpens.get(key) || 0) < OPEN_DEDUPE_MS) return;
   pendingOpens.set(key, Date.now());
   run("tab.new", { name, space: sp?.id, mod, props: { file: path, on, ...(select ? { select } : {}) } });

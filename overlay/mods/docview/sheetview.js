@@ -91,7 +91,7 @@ export class SheetView {
           .child(div().relative().w(total).h(height - ROW_H)
             .child(v_virtual_list("docview-sheet-rows", sheet.rows.length, ROW_H, (i) => String(i),
               (range) => { const out = []; for (let r = range.start; r < range.end; r++) out.push(rowEl(r)); return out; })
-              .track_scroll(this.y).w(total).h(height - ROW_H))
-            .child(Scrollbar.vertical("docview-sheet-rows").absolute().top(0).left(0).right(0).bottom(0)))));
+              .track_scroll(this.y).w(total).h(height - ROW_H)))))
+      .child(Scrollbar.vertical("docview-sheet-rows").viewport_from_layout().absolute().top(ROW_H).right(0).bottom(12));
   }
 }

@@ -196,3 +196,46 @@ export function applyWriterSelection({ writers = null, draftKey = "", nextWriter
   }
   return { cancelled: false, writerId: nextWriterId };
 }
+
+// Empty-state label while `!this.root`: never flash misleading "No folder" while loading,
+// stale, or before the initial context refresh finishes.
+export function resolveEmptyRepoLabel({ error = null, loading = false, stale = false, contextChanged = false } = {}) {
+  if (error) return error;
+  if (loading || stale || contextChanged) return "Reading the repository…";
+  return "No folder";
+}
+
+// Unified visibility check for both docked right-sidebar and standalone Git tabs.
+// Even when tab.new props are absent after reload/layout.switch (`standalone === false`),
+// a git-panel pane inside the active tab is unmistakably on screen.
+export function isGitPanelVisible({
+  pin = null,
+  standalone = false,
+  ownTab = null,
+  layoutVisible = false,
+  activeSpace = null,
+  allPanes = [],
+  modName = "git-panel",
+} = {}) {
+  if (pin) return true;
+  const activeTab = activeSpace?.tabs?.find((t) => t.active)?.id ?? null;
+  const activeTabHasMod = Boolean(
+    activeTab && Array.isArray(allPanes) && allPanes.some((p) => p.tab === activeTab && p.mod === modName),
+  );
+  if (standalone) {
+    if (!activeTab) return false;
+    return ownTab ? activeTab === ownTab : activeTabHasMod;
+  }
+  return Boolean(layoutVisible) || activeTabHasMod;
+}
+
+// Normalize repository root & optional remote machine for header identity display.
+export function formatRepoIdentity({ root = null, on = null } = {}) {
+  const raw = typeof root === "string" ? root.trim() : "";
+  if (!raw) return null;
+  const fullPath = raw === "/" ? "/" : (raw.replace(/\/+$/, "") || "/");
+  const slash = fullPath.lastIndexOf("/");
+  const name = fullPath === "/" ? "/" : (slash >= 0 ? fullPath.slice(slash + 1) : fullPath);
+  const machine = typeof on === "string" && on.trim() ? on.trim() : null;
+  return { name, fullPath, machine, copyText: fullPath };
+}

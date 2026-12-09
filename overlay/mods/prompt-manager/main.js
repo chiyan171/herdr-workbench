@@ -1,0 +1,1317 @@
+// Herdr Prompt Manager (Dual-Mode: Right Sidebar Drawer + Resizable 3-Pane Wide Workspace).
+// - Local JSON truth (~/.config/herdr-app/data/prompt-manager/prompts.json) with auto-import & sync from Magpie Prompt Library.
+// - Instant O(1) SWR cache, variable fill-in ({{var}} / 【var】), multi-variant switcher, 1-click Copy & Paste-to-Terminal (no auto-Enter).
+// - Strictly Zero-CLS (all overlays .absolute() with GPUI click-through guards), True 1-Frame Optimistic UI + 8s Undo.
+
+import { View, div, svg } from "gpui-kit";
+import {
+  v_flex, h_flex, Input, InputState, Textarea, TextareaState,
+  Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle,
+} from "gpui-base";
+import {
+  appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, writeTextFile,
+} from "herdr";
+import {
+  buildPromptPlan, computePromptLayout, extractVariables, inferLang, isRowMenuBadgeHit,
+  mergeUndoState, nextPromptId, normalizePrompt, normalizeStore, preparePrompts,
+  renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
+} from "./core.js";
+
+const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
+const CACHE_KEY = "__herdrPromptManagerCache";
+const ROW_H = 62;
+const CAT_ROW_H = 28;
+const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
+
+const cacheState = (globalThis[CACHE_KEY] ??= { store: null, loaded: false, rev: 0 });
+
+let cachedNode = null;
+async function findNode() {
+  if (cachedNode) return cachedNode;
+  const r = await exec("sh", ["-c", 'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; exit 1', "pm-node", home()], { timeout: 3000 }).catch(() => null);
+  cachedNode = r?.code === 0 ? r.stdout.trim() : null;
+  return cachedNode;
+}
+
+const storeScriptPath = () => `${appHome()}/mods/prompt-manager/store.mjs`;
+const storeJsonPath = () => `${appHome()}/data/prompt-manager/prompts.json`;
+
+function langBadge(lang) {
+  if (lang === "bilingual") return "双语";
+  if (lang === "en") return "EN";
+  return "中文";
+}
+
+export default class PromptManager extends View {
+  init(_props, cx) {
+    const p = props() ?? {};
+    this.standalone = Boolean(p.standalone);
+    this.handle = cx.focus_handle();
+    this.scroll = VirtualListScrollHandle.new();
+    this.catScroll = VirtualListScrollHandle.new();
+    this.detailScroll = ScrollHandle.new();
+    this.size = null;
+
+    this.store = cacheState.store ? normalizeStore(cacheState.store) : normalizeStore({});
+    this.prepared = preparePrompts(this.store);
+    this.byId = new Map(this.prepared.items.map((x) => [x.id, x]));
+    this.syncing = false;
+    this.error = null;
+    this.rev = cacheState.rev || 0;
+    this.planCache = null;
+
+    this.scope = "all"; // all | pinned | recent | principles | archived
+    this.categoryId = "__ALL__";
+    this.tagFilter = null;
+    this.langFilter = null; // null | bilingual | zh | en
+    this.sortBy = "smart"; // smart | used | recent
+    this.query = "";
+
+    this.detailId = null;
+    this.activeVariantIdx = -1; // -1 = main prompt, >=0 = variants[idx]
+    this.varInputs = new Map(); // varName -> InputState
+    this.varValues = {}; // varName -> string
+
+    this.editing = null; // null | { isNew, id, kind, category, existingVariants }
+    this.activeMenuId = null;
+    this.hitMenuBadge = false;
+    this.overlayClickGuardUntil = 0;
+
+    this.batchMode = false;
+    this.selectedIds = new Set();
+    this.armedDelete = null; // { items, seq }
+    this.armSeq = 0;
+    this.undoSeq = 0;
+    this.undoBanner = null; // { kind: "delete"|"archive", items, label }
+
+    this.catModal = null; // null | { mode: "create"|"rename"|"batch-move", catId?, targetIds? }
+    this.delCatModal = null; // null | { cat, count }
+    this.saveQueue = Promise.resolve();
+    this.saveSeq = 0;
+
+    this.leftWidth = Number(localStorage.getItem("pm.leftW")) || null;
+    this.detailWidth = Number(localStorage.getItem("pm.detailW")) || null;
+    this.colDragging = null;
+
+    this.searchInput = InputState.new({ placeholder: "搜索标题、正文、场景、标签、ID…" });
+    this.searchInput.on("change", (_e, cx) => {
+      this.query = this.searchInput.value();
+      this.planCache = null;
+      this.scroll.scroll_to_item(0);
+      cx.notify();
+    });
+
+    this.catNameInput = InputState.new({ placeholder: "输入场景分类名称…" });
+    this.catDescInput = InputState.new({ placeholder: "可选：简短说明该场景用途…" });
+    this.catNameInput.on("submit", (_e, cx) => this.commitCatModal(cx));
+
+    this.edTitle = InputState.new({ placeholder: "Prompt 标题（简明清晰）" });
+    this.edWhen = InputState.new({ placeholder: "适用时机（什么时候用这条 Prompt）" });
+    this.edTags = InputState.new({ placeholder: "标签（逗号分隔，如 架构, 排障, Review）" });
+    this.edNotes = InputState.new({ placeholder: "可选：补充备注或防踩坑提示" });
+    this.edPrompt = TextareaState.new({ placeholder: "输入 Prompt 正文，支持 {{变量}} 或 【变量】 占位符…", rows: 8 });
+    this.edEnVariant = TextareaState.new({ placeholder: "可选：English · Pro 专业英文变体（留空不生成）", rows: 5 });
+
+    if (checking()) return;
+
+    this.loadStore(cx);
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        if (cmd === "refresh") this.syncMagpie(cx);
+        else if (cmd === "new") this.openNewEditor(cx);
+      }
+    });
+  }
+
+  close() {
+    this.scroll = null;
+    this.catScroll = null;
+    this.detailScroll = null;
+    this.searchInput?.release?.();
+    this.catNameInput?.release?.();
+    this.catDescInput?.release?.();
+    this.edTitle?.release?.();
+    this.edWhen?.release?.();
+    this.edTags?.release?.();
+    this.edNotes?.release?.();
+    this.edPrompt?.release?.();
+    this.edEnVariant?.release?.();
+    for (const inp of this.varInputs.values()) inp?.release?.();
+    this.varInputs.clear();
+  }
+
+  rebuildPrepared({ broadcast = false } = {}) {
+    this.store = normalizeStore(this.store);
+    this.prepared = preparePrompts(this.store);
+    this.byId = new Map(this.prepared.items.map((x) => [x.id, x]));
+    this.rev = Math.max(this.rev, cacheState.rev || 0) + 1;
+    this.planCache = null;
+    cacheState.store = this.store;
+    cacheState.loaded = true;
+    cacheState.rev = this.rev;
+    if (broadcast && !checking()) {
+      setShared("prompt-manager.rev", { rev: cacheState.rev, at: Date.now() });
+    }
+  }
+
+  switchScope(nextScope) {
+    this.scope = nextScope;
+    this.categoryId = "__ALL__";
+    this.tagFilter = null;
+    this.planCache = null;
+    this.scroll.scroll_to_item(0);
+  }
+
+  persistStoreSilent(cx, onRollback = null) {
+    const payload = JSON.stringify(this.store);
+    const seq = ++this.saveSeq;
+    const task = async () => {
+      const node = await findNode();
+      if (!node) return { ok: false, error: "未找到 Node.js 运行时" };
+      let tmpPath = `${appHome()}/data/prompt-manager/.save-${Date.now()}-${seq}.tmp`;
+      try {
+        await writeTextFile(tmpPath, payload, null);
+      } catch {
+        tmpPath = `/tmp/herdr-pm-save-${Date.now()}-${seq}.tmp`;
+        await writeTextFile(tmpPath, payload, null);
+      }
+      const r = await exec(node, ["--no-warnings", storeScriptPath(), "save", "--store", storeJsonPath(), "--in", tmpPath], {
+        timeout: 8000,
+      }).catch((e) => ({ code: 1, stderr: String(e) }));
+      if (r.code !== 0) return { ok: false, error: r.stderr || `exit ${r.code}` };
+      try {
+        const j = JSON.parse(r.stdout || "{}");
+        return j.ok ? { ok: true } : { ok: false, error: j.error || "保存失败" };
+      } catch {
+        return { ok: false, error: "保存响应解析失败" };
+      }
+    };
+    const next = this.saveQueue.then(task, task);
+    this.saveQueue = next.catch(() => {});
+    cx.spawn(async (cx) => {
+      const res = await next;
+      if (!res?.ok) {
+        notify({ title: "Prompt 库保存失败", body: res?.error || "未知错误", level: "error" });
+        if (onRollback) {
+          onRollback();
+          ++this.undoSeq;
+          this.undoBanner = null;
+          this.rebuildPrepared({ broadcast: true });
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  loadStore(cx) {
+    if (this.syncing) return;
+    this.syncing = true;
+    if (!cacheState.loaded) cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const node = await findNode();
+        if (!node) { this.error = "未找到 Node.js 运行时"; return; }
+        const r = await exec(node, ["--no-warnings", storeScriptPath(), "load", "--store", storeJsonPath()], { timeout: 10000 });
+        if (r.code !== 0) { this.error = r.stderr || "加载失败"; return; }
+        const data = JSON.parse(r.stdout || "{}");
+        if (data?.ok && data.store) {
+          this.store = normalizeStore(data.store);
+          this.error = null;
+          this.rebuildPrepared();
+          if (data.autoImported) {
+            const ai = data.autoImported;
+            notify({
+              title: "Prompt 库已就绪",
+              body: `已自动导入 Magpie 常用 Prompt 库：${ai.prompts} 条 Prompt + ${ai.principles} 条心法 + ${ai.categories} 个场景分类`,
+              level: "success",
+              timeout: 4200,
+            });
+          }
+        }
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+      } finally {
+        this.syncing = false;
+        cx.notify();
+      }
+    });
+  }
+
+  syncMagpie(cx) {
+    if (this.syncing) return;
+    this.syncing = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const node = await findNode();
+        if (!node) return;
+        const r = await exec(node, ["--no-warnings", storeScriptPath(), "sync-magpie", "--store", storeJsonPath()], { timeout: 10000 });
+        const data = JSON.parse(r.stdout || "{}");
+        if (data?.ok && data.store) {
+          this.store = normalizeStore(data.store);
+          this.rebuildPrepared({ broadcast: true });
+          notify({
+            title: "已同步 Magpie Prompt 库",
+            body: `新增 ${data.added || 0} 条 · 合并更新 ${data.updated || 0} 条 · 已最新 ${data.skipped || 0} 条`,
+            level: "success",
+            timeout: 3000,
+          });
+        } else {
+          notify({ title: "同步未完成", body: data?.error || r.stderr || "请检查 Magpie Prompt 库状态", level: "warning" });
+        }
+      } catch (e) {
+        notify({ title: "同步失败", body: String(e?.message ?? e), level: "error" });
+      } finally {
+        this.syncing = false;
+        cx.notify();
+      }
+    });
+  }
+
+  exportMarkdown(cx) {
+    cx.spawn(async () => {
+      try {
+        const node = await findNode();
+        if (!node) return;
+        const r = await exec(node, ["--no-warnings", storeScriptPath(), "export-md", "--store", storeJsonPath()], { timeout: 8000 });
+        const data = JSON.parse(r.stdout || "{}");
+        if (data?.ok && data.path) {
+          notify({ title: "已导出 Markdown", body: data.path, level: "success", timeout: 3600 });
+        } else {
+          notify({ title: "导出失败", body: data?.error || "未知错误", level: "error" });
+        }
+      } catch (e) {
+        notify({ title: "导出失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  getPlan() {
+    const key = `${this.rev}\0${this.scope}\0${this.categoryId}\0${this.tagFilter ?? ""}\0${this.langFilter ?? ""}\0${this.query}\0${this.sortBy}`;
+    if (this.planCache?.key === key) return this.planCache.plan;
+    const plan = buildPromptPlan(this.prepared, {
+      scope: this.scope,
+      categoryId: this.categoryId,
+      tagFilter: this.tagFilter,
+      langFilter: this.langFilter,
+      query: this.query,
+      sortBy: this.sortBy,
+    });
+    this.planCache = { key, plan };
+    return plan;
+  }
+
+  selectDetail(id, cx) {
+    this.activeMenuId = null;
+    this.editing = null;
+    if (this.detailId !== id) {
+      this.detailId = id;
+      this.activeVariantIdx = -1;
+      this.varValues = {};
+      for (const inp of this.varInputs.values()) inp?.set_value?.("");
+      this.detailScroll?.scroll_to_item?.(0);
+    }
+    cx.notify();
+  }
+
+  getActiveText(p) {
+    if (!p) return "";
+    if (this.activeVariantIdx >= 0 && p.variants?.[this.activeVariantIdx]) {
+      return p.variants[this.activeVariantIdx].text || "";
+    }
+    return p.prompt || "";
+  }
+
+  getRenderedText(p) {
+    return renderPromptTemplate(this.getActiveText(p), this.varValues);
+  }
+
+  ensureVarInput(varName) {
+    let inp = this.varInputs.get(varName);
+    if (!inp) {
+      inp = InputState.new({ placeholder: `输入 ${varName}…` });
+      inp.on("change", (_e, cx) => {
+        this.varValues[varName] = inp.value();
+        cx.notify();
+      });
+      this.varInputs.set(varName, inp);
+    }
+    return inp;
+  }
+
+  bumpUsage(p, cx) {
+    const raw = this.store.prompts.find((x) => x.id === p.id);
+    if (!raw) return;
+    raw.use_count = (raw.use_count || 0) + 1;
+    raw.last_used_at = Date.now();
+    this.rebuildPrepared({ broadcast: true });
+    this.persistStoreSilent(cx);
+  }
+
+  copyPrompt(p, cx, { useActiveVariant = true } = {}) {
+    const text = useActiveVariant ? this.getRenderedText(p) : (p.prompt || "");
+    if (!text) return;
+    cx.write_to_clipboard(text);
+    this.bumpUsage(p, cx);
+    this.activeMenuId = null;
+    notify({ title: "已复制到剪贴板", body: `${p.title}（${text.length} 字）`, level: "success", timeout: 2000 });
+    cx.notify();
+  }
+
+  pasteToTerminal(p, cx, { useActiveVariant = true } = {}) {
+    const text = useActiveVariant ? this.getRenderedText(p) : (p.prompt || "");
+    if (!text) return;
+    cx.write_to_clipboard(text);
+    this.bumpUsage(p, cx);
+    this.activeMenuId = null;
+    cx.notify();
+
+    // Find target live terminal pane (focused terminal -> active tab terminal -> last terminal tab in active space)
+    const allPanes = panes() ?? [];
+    const f = focused();
+    let target = f?.pane ? allPanes.find((x) => x.pane === f.pane && x.terminal && !x.mod) : null;
+    const sp = (spaces() ?? []).find((s) => s.active);
+    if (!target && sp) {
+      const activeTabId = (sp.tabs ?? []).find((tb) => tb.active)?.id;
+      target = allPanes.find((x) => x.tab === activeTabId && x.terminal && !x.mod) || null;
+      if (!target) {
+        const lastInfo = shared("tabs-names.lastTerminalTab");
+        if (lastInfo?.space === sp.id && lastInfo.tab) {
+          target = allPanes.find((x) => x.tab === lastInfo.tab && x.terminal && !x.mod) || null;
+        }
+      }
+      if (!target) {
+        const tabIds = new Set((sp.tabs ?? []).map((tb) => tb.id));
+        target = allPanes.find((x) => tabIds.has(x.tab) && x.terminal && !x.mod) || null;
+      }
+    }
+
+    if (!target) {
+      notify({ title: "已复制到剪贴板", body: "当前 Space 未找到活跃终端，已复制到剪贴板。", level: "info", timeout: 2400 });
+      return;
+    }
+
+    const activeTabId = (sp?.tabs ?? []).find((tb) => tb.active)?.id;
+    const needSwitchTab = target.tab && target.tab !== activeTabId;
+    cx.spawn(async (cx) => {
+      if (needSwitchTab) {
+        run("tab.select", { id: target.tab });
+        await cx.sleep(80);
+      }
+      run("pane.focus", { pane: target.pane });
+      await cx.sleep(50);
+      run("terminal.paste");
+      notify({ title: "已填入终端输入框", body: `${p.title}（未自动回车，可继续补充后发送）`, level: "success", timeout: 2400 });
+    });
+  }
+
+  openNewEditor(cx) {
+    const defCat = this.categoryId !== "__ALL__" ? this.categoryId : (this.store.categories[0]?.id || "general");
+    this.editing = {
+      isNew: true,
+      id: null,
+      kind: this.scope === "principles" ? "principle" : "prompt",
+      category: defCat,
+      existingVariants: [],
+    };
+    this.activeMenuId = null;
+    this.edTitle.set_value("");
+    this.edWhen.set_value("");
+    this.edTags.set_value("");
+    this.edNotes.set_value("");
+    this.edPrompt.set_value("");
+    this.edEnVariant.set_value("");
+    this.edTitle.focus();
+    this.detailScroll?.scroll_to_item?.(0);
+    cx.notify();
+  }
+
+  openEditEditor(p, cx) {
+    if (!p) return;
+    const enVar = (p.variants || []).find((v) => v.lang === "en" && /english|pro|英文/i.test(v.label))
+      || (p.variants || []).find((v) => v.lang === "en");
+    const otherVars = (p.variants || []).filter((v) => v !== enVar);
+    this.detailId = p.id;
+    this.editing = {
+      isNew: false,
+      id: p.id,
+      kind: p.kind || "prompt",
+      category: p.category || "general",
+      existingVariants: otherVars,
+      enLabel: enVar?.label || "English · Pro",
+    };
+    this.activeMenuId = null;
+    this.edTitle.set_value(p.title || "");
+    this.edWhen.set_value(p.when_to_use || "");
+    this.edTags.set_value((p.tags || []).join(", "));
+    this.edNotes.set_value(p.notes || "");
+    this.edPrompt.set_value(p.prompt || "");
+    this.edEnVariant.set_value(enVar?.text || "");
+    this.edTitle.focus();
+    this.detailScroll?.scroll_to_item?.(0);
+    cx.notify();
+  }
+
+  saveEditor(cx) {
+    const ed = this.editing;
+    if (!ed) return;
+    const title = this.edTitle.value().trim();
+    const prompt = this.edPrompt.value().trim();
+    if (!title || !prompt) {
+      notify({ title: "请填写完整", body: "标题和 Prompt 正文不能为空。", level: "warning", timeout: 2200 });
+      return;
+    }
+    const when = this.edWhen.value().trim();
+    const notes = this.edNotes.value().trim();
+    const tags = [...new Set(this.edTags.value().split(/[,，]/).map((s) => s.trim()).filter(Boolean))];
+    const enText = this.edEnVariant.value().trim();
+    const variants = [...(ed.existingVariants || [])];
+    if (enText) variants.push({ label: ed.enLabel || "English · Pro", lang: "en", text: enText });
+
+    const prevStore = JSON.parse(JSON.stringify(this.store));
+    const today = todayIso();
+    let savedId = ed.id;
+
+    if (ed.isNew) {
+      const alloc = nextPromptId(this.store, ed.kind);
+      savedId = alloc.id;
+      if (ed.kind === "principle") this.store.nextPrincipleNum = alloc.nextNum;
+      else this.store.nextPromptNum = alloc.nextNum;
+      const item = normalizePrompt({
+        id: savedId,
+        kind: ed.kind,
+        title,
+        category: ed.category || "general",
+        prompt,
+        variants,
+        when_to_use: when,
+        notes,
+        tags,
+        lang: inferLang(prompt, variants),
+        pinned: false,
+        archived: false,
+        use_count: 0,
+        added_at: today,
+        updated_at: today,
+      });
+      this.store.prompts.unshift(item);
+    } else {
+      const idx = this.store.prompts.findIndex((x) => x.id === ed.id);
+      if (idx >= 0) {
+        const cur = this.store.prompts[idx];
+        this.store.prompts[idx] = normalizePrompt({
+          ...cur,
+          kind: ed.kind,
+          title,
+          category: ed.category || cur.category || "general",
+          prompt,
+          variants,
+          when_to_use: when,
+          notes,
+          tags,
+          lang: inferLang(prompt, variants),
+          updated_at: today,
+        });
+      }
+    }
+
+    this.store.updatedAt = new Date().toISOString();
+    this.editing = null;
+    this.detailId = savedId;
+    this.activeVariantIdx = -1;
+    this.rebuildPrepared({ broadcast: true });
+    cx.notify();
+
+    this.persistStoreSilent(cx, () => { this.store = prevStore; });
+    notify({ title: ed.isNew ? "已新增 Prompt" : "已保存修改", body: title, level: "success", timeout: 2000 });
+  }
+
+  togglePin(p, cx) {
+    const raw = this.store.prompts.find((x) => x.id === p.id);
+    if (!raw) return;
+    const prevStore = JSON.parse(JSON.stringify(this.store));
+    raw.pinned = !raw.pinned;
+    this.activeMenuId = null;
+    this.rebuildPrepared({ broadcast: true });
+    cx.notify();
+    this.persistStoreSilent(cx, () => { this.store = prevStore; });
+  }
+
+  toggleArchive(items, archiveFlag, cx) {
+    const list = Array.isArray(items) ? items : [items];
+    if (!list.length) return;
+    const ids = new Set(list.map((x) => x.id));
+    const prevStore = JSON.parse(JSON.stringify(this.store));
+    const snapshots = [];
+    for (const raw of this.store.prompts) {
+      if (ids.has(raw.id)) {
+        snapshots.push({ ...raw });
+        raw.archived = archiveFlag;
+      }
+    }
+    if (!snapshots.length) return;
+    this.activeMenuId = null;
+    for (const id of ids) this.selectedIds.delete(id);
+    this.armedDelete = null;
+    if (this.detailId && ids.has(this.detailId) && ((archiveFlag && this.scope !== "archived") || (!archiveFlag && this.scope === "archived"))) {
+      this.detailId = null;
+    }
+    this.rebuildPrepared({ broadcast: true });
+    if (archiveFlag) {
+      this.undoBanner = mergeUndoState(this.undoBanner, {
+        kind: "archive",
+        items: snapshots,
+        label: `已归档 ${snapshots.length} 条 Prompt`,
+      });
+      this.scheduleUndoDismiss(cx);
+    } else {
+      notify({ title: "已取消归档", body: `${snapshots.length} 条 Prompt`, level: "success", timeout: 2000 });
+    }
+    cx.notify();
+    this.persistStoreSilent(cx, () => { this.store = prevStore; });
+  }
+
+  deleteImmediate(items, cx) {
+    const list = Array.isArray(items) ? items : [items];
+    if (!list.length) return;
+    const ids = new Set(list.map((x) => x.id));
+    const prevStore = JSON.parse(JSON.stringify(this.store));
+    const snapshots = this.store.prompts.filter((x) => ids.has(x.id)).map((x) => ({ ...x }));
+    if (!snapshots.length) return;
+
+    this.store.prompts = this.store.prompts.filter((x) => !ids.has(x.id));
+    this.store.trash = [...(this.store.trash || []), ...snapshots].slice(-200);
+    this.activeMenuId = null;
+    this.armedDelete = null;
+    for (const id of ids) this.selectedIds.delete(id);
+    // Clear detail pane to empty state if active item was deleted (NEVER jump into another prompt!)
+    if (this.detailId && ids.has(this.detailId)) {
+      this.detailId = null;
+      this.editing = null;
+    }
+    this.rebuildPrepared({ broadcast: true });
+    this.undoBanner = mergeUndoState(this.undoBanner, {
+      kind: "delete",
+      items: snapshots,
+      label: `已删除 ${snapshots.length} 条 Prompt`,
+    });
+    this.scheduleUndoDismiss(cx);
+    cx.notify();
+    this.persistStoreSilent(cx, () => { this.store = prevStore; });
+  }
+
+  scheduleUndoDismiss(cx) {
+    const seq = ++this.undoSeq;
+    cx.spawn(async (cx) => {
+      await cx.sleep(8000);
+      if (this.undoSeq === seq && this.undoBanner) {
+        this.undoBanner = null;
+        cx.notify();
+      }
+    });
+  }
+
+  executeUndo(cx) {
+    const u = this.undoBanner;
+    if (!u?.items?.length) return;
+    ++this.undoSeq;
+    this.undoBanner = null;
+    const prevStore = JSON.parse(JSON.stringify(this.store));
+    const ids = new Set(u.items.map((x) => x.id));
+    if (u.kind === "delete") {
+      const existing = new Set(this.store.prompts.map((x) => x.id));
+      const toAdd = u.items.filter((x) => !existing.has(x.id));
+      this.store.prompts = [...toAdd, ...this.store.prompts];
+      this.store.trash = (this.store.trash || []).filter((x) => !ids.has(x.id));
+    } else {
+      for (const raw of this.store.prompts) {
+        if (ids.has(raw.id)) raw.archived = false;
+      }
+    }
+    this.rebuildPrepared({ broadcast: true });
+    cx.notify();
+    this.persistStoreSilent(cx, () => { this.store = prevStore; });
+  }
+
+  armBatchDelete(items, cx) {
+    if (!items.length) return;
+    const seq = ++this.armSeq;
+    this.armedDelete = { items, seq };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      await cx.sleep(5000);
+      if (this.armSeq === seq && this.armedDelete?.seq === seq) {
+        this.armedDelete = null;
+        cx.notify();
+      }
+    });
+  }
+
+  openCreateCatModal(cx) {
+    this.catModal = { mode: "create" };
+    this.catNameInput.set_value("");
+    this.catDescInput.set_value("");
+    this.catNameInput.focus();
+    cx.notify();
+  }
+
+  openRenameCatModal(cat, cx) {
+    if (!cat) return;
+    this.catModal = { mode: "rename", catId: cat.id };
+    this.catNameInput.set_value(cat.label || "");
+    this.catDescInput.set_value(cat.description || "");
+    this.catNameInput.focus();
+    cx.notify();
+  }
+
+  openBatchMoveModal(targetIds, cx) {
+    if (!targetIds?.length) return;
+    this.catModal = { mode: "batch-move", targetIds };
+    cx.notify();
+  }
+
+  commitCatModal(cx) {
+    const m = this.catModal;
+    if (!m || m.mode === "batch-move") return;
+    const label = this.catNameInput.value().trim();
+    if (!label) return;
+    const description = this.catDescInput.value().trim();
+    const prevStore = JSON.parse(JSON.stringify(this.store));
+    if (m.mode === "create") {
+      const existing = new Set(this.store.categories.map((c) => c.id));
+      const id = slugifyCategoryId(label, existing);
+      this.store.categories.push({ id, label, description });
+      this.categoryId = id;
+    } else if (m.mode === "rename") {
+      const cat = this.store.categories.find((c) => c.id === m.catId);
+      if (cat) { cat.label = label; cat.description = description; }
+    }
+    this.catModal = null;
+    this.rebuildPrepared({ broadcast: true });
+    cx.notify();
+    this.persistStoreSilent(cx, () => { this.store = prevStore; });
+  }
+
+  moveItemsToCategory(ids, targetCatId, cx) {
+    const idSet = new Set(ids);
+    const prevStore = JSON.parse(JSON.stringify(this.store));
+    for (const raw of this.store.prompts) {
+      if (idSet.has(raw.id)) raw.category = targetCatId;
+    }
+    this.catModal = null;
+    this.selectedIds.clear();
+    this.rebuildPrepared({ broadcast: true });
+    cx.notify();
+    this.persistStoreSilent(cx, () => { this.store = prevStore; });
+    notify({ title: "已批量归类", body: `已移动 ${ids.length} 条 Prompt`, level: "success", timeout: 2000 });
+  }
+
+  confirmDeleteCategory(cat, cx) {
+    if (!cat || cat.id === "general") return;
+    const prevStore = JSON.parse(JSON.stringify(this.store));
+    for (const raw of this.store.prompts) {
+      if (raw.category === cat.id) raw.category = "general";
+    }
+    this.store.categories = this.store.categories.filter((c) => c.id !== cat.id);
+    if (this.categoryId === cat.id) this.categoryId = "__ALL__";
+    this.delCatModal = null;
+    this.rebuildPrepared({ broadcast: true });
+    cx.notify();
+    this.persistStoreSilent(cx, () => { this.store = prevStore; });
+    notify({ title: "已删除分类", body: `原条目已安全移入「通用场景」`, level: "info", timeout: 2400 });
+  }
+
+  startColDrag(side, e, from, cx) {
+    cx.stop_propagation();
+    if (e.click_count > 1) {
+      if (side === "left") { this.leftWidth = null; try { localStorage.removeItem("pm.leftW"); } catch {} }
+      else { this.detailWidth = null; try { localStorage.removeItem("pm.detailW"); } catch {} }
+      this.colDragging = null;
+      cx.notify();
+      return;
+    }
+    this.colDragging = { side, x: e.position.x, from };
+    cx.notify();
+  }
+
+  dragCol(e, zoom, wide, cx) {
+    if (!this.colDragging) return;
+    if (e.pressed_button !== "left") { this.dropCol(cx); return; }
+    const dx = (e.position.x - this.colDragging.x) / zoom;
+    if (this.colDragging.side === "left") {
+      this.leftWidth = Math.max(180, Math.min(340, Math.round(this.colDragging.from + dx)));
+    } else {
+      this.detailWidth = Math.max(340, Math.min(680, Math.round(this.colDragging.from - dx)));
+    }
+    cx.notify();
+  }
+
+  dropCol(cx) {
+    if (!this.colDragging) return;
+    try {
+      if (this.colDragging.side === "left" && this.leftWidth) localStorage.setItem("pm.leftW", String(this.leftWidth));
+      if (this.colDragging.side === "right" && this.detailWidth) localStorage.setItem("pm.detailW", String(this.detailWidth));
+    } catch {}
+    this.colDragging = null;
+    cx.notify();
+  }
+
+  colSplitter(t, side, from) {
+    const active = this.colDragging?.side === side;
+    const base = div().id(`pm-split-${side}`).absolute().top(0).bottom(0).w(7).cursor_col_resize()
+      .when(active, (e) => e.bg(tint(t.accent, "55")))
+      .when(!active, (e) => e.hover((s) => s.bg(tint(t.accent, "35"))))
+      .on_mouse_down("left", (e, cx) => this.startColDrag(side, e, from, cx));
+    return side === "left" ? base.right(-4) : base.left(-4);
+  }
+
+  // Virtual list item renderer (ZERO inline event handlers per LINT-GPUI-4!)
+  promptRow(t, p) {
+    const sel = this.detailId === p.id;
+    const checked = this.selectedIds.has(p.id);
+    const activeMenu = this.activeMenuId === p.id;
+    const isPrinciple = p.kind === "principle";
+    return v_flex().w_full().min_w(0).h(ROW_H).flex_none().px(10).py(7).gap(4).cursor_pointer()
+      .border_b(1).border_color(t.border)
+      .when(activeMenu, (e) => e.bg(tint(t.accent, "16")))
+      .when(!activeMenu && sel, (e) => e.bg(t.selected))
+      .when(!sel && !activeMenu, (e) => e.hover((s) => s.bg(t.hover)))
+      .child(h_flex().w_full().min_w(0).gap(5).items_center()
+        .when(this.batchMode, (e) => e.child(div().flex_none().w(14).h(14).flex().items_center().justify_center().rounded(3).border_1()
+          .border_color(checked ? t.accent : t.border).bg(checked ? t.accent : t.background).text_size(9).text_color(t.background).child(checked ? "✓" : "")))
+        .when(p.pinned, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("★")))
+        .child(div().flex_none().px(4).h(16).flex().items_center().rounded(4)
+          .bg(isPrinciple ? tint(t.blocked, "22") : tint(t.accent, "1c"))
+          .text_size(9.5).font_medium().text_color(isPrinciple ? t.blocked : t.accent).child(p.id))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(p.title))
+        .child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child(langBadge(p.lang)))
+        .when(p.use_count > 0, (e) => e.child(div().flex_none().text_size(9.5).text_color(t.dim).child(`${p.use_count}次`)))
+        .when(!this.batchMode, (e) => e.child(div().flex_none().w(24).h(20).flex().items_center().justify_center().rounded(4).text_size(12).text_color(activeMenu ? t.accent : t.dim).child("⋯"))))
+      .child(h_flex().w_full().min_w(0).gap(6).items_center()
+        .child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(p._catLabel))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(p._snippet || "(空正文)")));
+  }
+
+  // Virtual list category row renderer (ZERO inline event handlers per LINT-GPUI-4!)
+  categoryRow(t, cat) {
+    const on = this.scope !== "archived" && this.categoryId === cat.id;
+    return h_flex().w_full().min_w(0).h(CAT_ROW_H).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
+      .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+      .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(cat.label))
+      .child(div().flex_none().text_size(10).text_color(t.dim).child(String(cat.count)));
+  }
+
+  categorySidebar(t, plan, lay) {
+    const { stats, categoryFacets, tagFacets } = plan;
+    const scopeItem = (id, label, count) => {
+      const on = this.scope === id && this.categoryId === "__ALL__" && !this.tagFilter;
+      return h_flex().id(`pm-sc-${id}`).h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(11.5)
+        .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+        .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .on_click((_e, cx) => { this.switchScope(id); cx.notify(); })
+        .child(div().flex_1().min_w(0).truncate().child(label))
+        .child(div().flex_none().text_size(10).text_color(t.dim).child(String(count)));
+    };
+    return v_flex().relative().flex_none().w(lay.leftWidth).h_full().min_h(0).border_r(1).border_color(this.colDragging?.side === "left" ? t.accent : t.border).bg(t.background)
+      .child(v_flex().flex_none().p(8).gap(2).border_b(1).border_color(t.border)
+        .child(scopeItem("all", "全部 Prompt", stats.total))
+        .child(scopeItem("pinned", "★ 已置顶", stats.pinnedTotal))
+        .child(scopeItem("recent", "🔥 最近常用", stats.recentTotal))
+        .child(scopeItem("principles", "💡 思维心法", stats.principlesTotal))
+        .child(scopeItem("archived", "📦 已归档", stats.archivedTotal)))
+      .child(h_flex().flex_none().h(28).px(10).gap(4).items_center()
+        .child(div().flex_1().text_size(10.5).font_semibold().text_color(t.dim).child(`场景分类 (${categoryFacets.length})`))
+        .child(h_flex().id("pm-cat-add").h(20).px(6).items_center().rounded(5).cursor_pointer().text_size(10.5).text_color(t.accent).hover((s) => s.bg(t.hover))
+          .tooltip("新建场景分类")
+          .on_click((_e, cx) => this.openCreateCatModal(cx)).child("+ 新建")))
+      .child(div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+        .child(div().absolute().inset_0().px(6)
+          .child(v_virtual_list("pm-cat-vlist", categoryFacets.length, CAT_ROW_H, (i) => categoryFacets[i].id, (range) => {
+            const out = [];
+            for (let i = range.start; i < Math.min(categoryFacets.length, range.end); i++) {
+              out.push(this.categoryRow(t, categoryFacets[i]));
+            }
+            return out;
+          }).track_scroll(this.catScroll).size_full()
+            .on_item_click((catId, cx) => {
+              this.scope = "all";
+              this.categoryId = this.categoryId === catId ? "__ALL__" : catId;
+              this.planCache = null;
+              this.scroll.scroll_to_item(0);
+              cx.notify();
+            })
+            .on_item_secondary_click((catId, _e, cx) => {
+              const cat = this.store.categories.find((c) => c.id === catId);
+              if (cat) this.openRenameCatModal(cat, cx);
+            })))
+        .child(Scrollbar.vertical("pm-cat-vlist").viewport_from_layout().absolute().inset_0()))
+      .when(tagFacets.length > 0, (e) => e.child(v_flex().flex_none().max_h(120).px(8).py(6).gap(4).border_t(1).border_color(t.border).overflow_hidden()
+        .child(div().text_size(10).font_semibold().text_color(t.dim).child("高频标签"))
+        .child(h_flex().gap(4).flex_wrap()
+          .children(tagFacets.slice(0, 10).map((tf) => {
+            const on = this.tagFilter === tf.tag;
+            return h_flex().id(`pm-tg-${tf.tag}`).h(19).px(6).items_center().rounded(5).cursor_pointer().text_size(10)
+              .when(on, (x) => x.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
+              .when(!on, (x) => x.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover)))
+              .on_click((_e, cx) => { this.tagFilter = on ? null : tf.tag; this.planCache = null; this.scroll.scroll_to_item(0); cx.notify(); })
+              .child(`#${tf.tag}`);
+          })))))
+      .child(h_flex().flex_none().h(32).px(8).gap(6).items_center().border_t(1).border_color(t.border)
+        .child(h_flex().id("pm-sync-magpie").flex_1().h(22).px(6).items_center().justify_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("从 Magpie 常用 Prompt 库增量同步")
+          .on_click((_e, cx) => this.syncMagpie(cx)).child("⟳ 同步 Magpie"))
+        .child(h_flex().id("pm-export-md").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("导出全部 Prompt 为 Markdown 到 Downloads")
+          .on_click((_e, cx) => this.exportMarkdown(cx)).child("↓ MD")))
+      .child(this.colSplitter(t, "left", lay.leftWidth));
+  }
+
+  detailPanel(t, p, isThreePane, lay) {
+    const wrapBase = v_flex().relative()
+      .when(isThreePane, (e) => e.flex_none().w(lay.detailWidth).border_l(1).border_color(this.colDragging?.side === "right" ? t.accent : t.border))
+      .when(!isThreePane, (e) => e.flex_1().min_w(0))
+      .h_full().min_h(0).bg(t.background);
+
+    if (this.editing) {
+      const ed = this.editing;
+      const catBtn = (c) => {
+        const on = ed.category === c.id;
+        return h_flex().id(`pm-ed-cat-${c.id}`).h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(11)
+          .when(on, (e) => e.bg(t.accent).text_color(t.background).font_medium())
+          .when(!on, (e) => e.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover)))
+          .on_click((_e, cx) => { ed.category = c.id; cx.notify(); }).child(c.label);
+      };
+      return wrapBase
+        .child(h_flex().flex_none().h(34).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+          .child(div().flex_1().text_size(12).font_semibold().child(ed.isNew ? "新建 Prompt" : `编辑 ${ed.id}`))
+          .child(h_flex().id("pm-ed-cancel").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => { this.editing = null; cx.notify(); }).child("取消"))
+          .child(h_flex().id("pm-ed-save").h(22).px(10).items_center().rounded(5).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+            .on_click((_e, cx) => this.saveEditor(cx)).child("保存")))
+        .child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(10).overflow_y_scrollbar().track_scroll(this.detailScroll)
+          .child(v_flex().gap(4)
+            .child(div().text_size(11).text_color(t.muted).child("标题 *"))
+            .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+              .child(Input.new(this.edTitle).flex_1().min_w(0).text_size(12).text_color(t.foreground))))
+          .child(h_flex().gap(6).items_center()
+            .child(div().text_size(11).text_color(t.muted).child("类型:"))
+            .child(h_flex().id("pm-ed-k-prompt").h(22).px(8).items_center().rounded(5).cursor_pointer().text_size(11)
+              .bg(ed.kind === "prompt" ? t.selected : t.raised).text_color(ed.kind === "prompt" ? t.foreground : t.muted)
+              .on_click((_e, cx) => { ed.kind = "prompt"; cx.notify(); }).child("Prompt 指令"))
+            .child(h_flex().id("pm-ed-k-prin").h(22).px(8).items_center().rounded(5).cursor_pointer().text_size(11)
+              .bg(ed.kind === "principle" ? t.selected : t.raised).text_color(ed.kind === "principle" ? t.foreground : t.muted)
+              .on_click((_e, cx) => { ed.kind = "principle"; cx.notify(); }).child("思维心法")))
+          .child(v_flex().gap(4)
+            .child(div().text_size(11).text_color(t.muted).child("场景分类"))
+            .child(h_flex().gap(5).flex_wrap().children(this.store.categories.map(catBtn))))
+          .child(v_flex().gap(4)
+            .child(div().text_size(11).text_color(t.muted).child("适用时机"))
+            .child(h_flex().h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+              .child(Input.new(this.edWhen).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))))
+          .child(v_flex().gap(4)
+            .child(div().text_size(11).text_color(t.muted).child("标签（逗号分隔）"))
+            .child(h_flex().h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+              .child(Input.new(this.edTags).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))))
+          .child(v_flex().gap(4)
+            .child(div().text_size(11).text_color(t.muted).child("Prompt 正文 *（支持 {{变量}} / 【变量】 占位符）"))
+            .child(Textarea.new(this.edPrompt).w_full().h(160).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground)))
+          .child(v_flex().gap(4)
+            .child(div().text_size(11).text_color(t.muted).child("English · Pro 变体（可选）"))
+            .child(Textarea.new(this.edEnVariant).w_full().h(100).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(11.5).text_color(t.foreground)))
+          .child(v_flex().gap(4)
+            .child(div().text_size(11).text_color(t.muted).child("备注 / 避坑说明"))
+            .child(h_flex().h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+              .child(Input.new(this.edNotes).flex_1().min_w(0).text_size(11.5).text_color(t.foreground)))))
+        .when(isThreePane, (e) => e.child(this.colSplitter(t, "right", lay.detailWidth)));
+    }
+
+    if (!p) {
+      return wrapBase.items_center().justify_center().p(20).gap(6)
+        .child(svg("mods/prompt-manager/prompts.svg").size(22).text_color(t.dim))
+        .child(div().text_size(12.5).font_medium().text_color(t.muted).child("点击左侧任意 Prompt 查看详情"))
+        .child(div().text_size(11).text_color(t.dim).child("支持变量填空、双语变体切换、一键复制与无回车填入终端"))
+        .when(isThreePane, (e) => e.child(this.colSplitter(t, "right", lay.detailWidth)));
+    }
+
+    const activeText = this.getActiveText(p);
+    const vars = extractVariables(activeText);
+    const rendered = renderPromptTemplate(activeText, this.varValues);
+    const filledCount = vars.filter((v) => String(this.varValues[v] ?? "").trim()).length;
+
+    const btn = (id, label, fn, { accent = false, danger = false, on = false, tip = null } = {}) => h_flex().id(id).h(24).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+      .when(accent, (e) => e.bg(t.accent).text_color(t.background).font_semibold().hover((s) => s.bg(tint(t.accent, "dd"))))
+      .when(!accent && danger, (e) => e.bg(tint(t.ansi1, "1c")).text_color(t.ansi1).hover((s) => s.bg(tint(t.ansi1, "30"))))
+      .when(!accent && !danger && on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+      .when(!accent && !danger && !on, (e) => e.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .when(Boolean(tip), (e) => e.tooltip(tip))
+      .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); })
+      .child(label);
+
+    return wrapBase
+      .child(h_flex().flex_none().h(34).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+        .when(!isThreePane, (e) => e.child(h_flex().id("pm-d-back").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.foreground).hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => { this.detailId = null; cx.notify(); }).child("← 返回列表")))
+        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "1e")).text_size(10).font_medium().text_color(t.accent).child(p.id))
+        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(p._catLabel))
+        .child(div().flex_1())
+        .when(isThreePane, (e) => e.child(div().id("pm-d-close").px(5).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.detailId = null; cx.notify(); }).child("✕"))))
+      .child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(10).overflow_y_scrollbar().track_scroll(this.detailScroll)
+        .child(v_flex().w_full().min_w(0).gap(6)
+          .child(div().w_full().min_w(0).text_size(14).font_semibold().text_color(t.foreground).child(p.title))
+          .child(h_flex().w_full().min_w(0).gap(5).flex_wrap()
+            .child(btn("pm-d-paste", "⚡ 填入终端", (cx) => this.pasteToTerminal(p, cx), { accent: true, tip: "粘贴到当前终端/Agent 输入框（不自动回车）" }))
+            .child(btn("pm-d-copy", "📋 复制", (cx) => this.copyPrompt(p, cx), { tip: "复制当前渲染后的 Prompt 正文" }))
+            .child(btn("pm-d-edit", "✎ 编辑", (cx) => this.openEditEditor(p, cx)))
+            .child(btn("pm-d-pin", p.pinned ? "取消置顶" : "置顶", (cx) => this.togglePin(p, cx), { on: p.pinned }))
+            .child(btn("pm-d-arch", p.archived ? "取消归档" : "归档", (cx) => this.toggleArchive([p], !p.archived, cx), { on: p.archived }))
+            .child(btn("pm-d-del", "删除", (cx) => this.deleteImmediate([p], cx), { danger: true, tip: "移入本地回收站（8秒内可撤销）" }))))
+        // Variant switcher
+        .when((p.variants || []).length > 0, (e) => e.child(h_flex().w_full().gap(4).flex_wrap().items_center()
+          .child(btn("pm-var-main", "主正文", (cx) => { this.activeVariantIdx = -1; cx.notify(); }, { on: this.activeVariantIdx === -1 }))
+          .children((p.variants || []).map((v, idx) =>
+            btn(`pm-var-${idx}`, v.label, (cx) => { this.activeVariantIdx = idx; cx.notify(); }, { on: this.activeVariantIdx === idx })))))
+        // Smart Variable Fill-in Card
+        .when(vars.length > 0, (e) => e.child(v_flex().w_full().min_w(0).p(10).gap(7).rounded(8).bg(tint(t.accent, "0c")).border_1().border_color(tint(t.accent, "38"))
+          .child(h_flex().items_center().gap(6)
+            .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.accent).child(`智能占位符填空 (${filledCount}/${vars.length})`))
+            .when(filledCount > 0, (x) => x.child(div().id("pm-vars-clear").px(5).cursor_pointer().text_size(10.5).text_color(t.dim).hover((s) => s.text_color(t.foreground))
+              .on_click((_e, cx) => {
+                this.varValues = {};
+                for (const v of vars) this.varInputs.get(v)?.set_value?.("");
+                cx.notify();
+              }).child("清空"))))
+          .children(vars.map((vName) => h_flex().w_full().min_w(0).gap(6).items_center()
+            .child(div().flex_none().w(96).truncate().text_size(11).text_color(t.muted).child(vName))
+            .child(h_flex().flex_1().min_w(0).h(24).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
+              .child(Input.new(this.ensureVarInput(vName)).flex_1().min_w(0).text_size(11.5).text_color(t.foreground)))))))
+        // Prompt Body Card
+        .child(v_flex().w_full().min_w(0).p(10).gap(6).rounded(8).bg(t.raised).border_1().border_color(t.border)
+          .child(h_flex().items_center().gap(6)
+            .child(div().flex_1().text_size(11).font_semibold().text_color(t.dim).child(this.activeVariantIdx >= 0 ? `变体正文 · ${p.variants[this.activeVariantIdx]?.label}` : "Prompt 正文"))
+            .child(div().text_size(10).text_color(t.dim).child(`${rendered.length} 字`)))
+          .child(div().w_full().min_w(0).text_size(12).text_color(t.foreground).child(rendered)))
+        // Usage Guidance Card
+        .when(Boolean(p.when_to_use || p.dont_use_when || p.anti_pattern || p.notes || p.tags.length), (e) => e.child(v_flex().w_full().min_w(0).p(10).gap(6).rounded(8).bg(t.raised).border_1().border_color(t.border)
+          .when(Boolean(p.when_to_use), (x) => x.child(v_flex().gap(2)
+            .child(div().text_size(10.5).font_semibold().text_color(t.ansi2).child("适用时机"))
+            .child(div().text_size(11.5).text_color(t.foreground).child(p.when_to_use))))
+          .when(Boolean(p.dont_use_when), (x) => x.child(v_flex().gap(2)
+            .child(div().text_size(10.5).font_semibold().text_color(t.blocked).child("何时勿用"))
+            .child(div().text_size(11.5).text_color(t.muted).child(p.dont_use_when))))
+          .when(Boolean(p.anti_pattern), (x) => x.child(v_flex().gap(2)
+            .child(div().text_size(10.5).font_semibold().text_color(t.ansi1).child("常见反例"))
+            .child(div().text_size(11.5).text_color(t.muted).child(p.anti_pattern))))
+          .when(Boolean(p.notes), (x) => x.child(v_flex().gap(2)
+            .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("备注"))
+            .child(div().text_size(11.5).text_color(t.muted).child(p.notes))))
+          .when(p.tags.length > 0, (x) => x.child(h_flex().gap(4).flex_wrap().pt(2)
+            .children(p.tags.map((tg) => div().px(6).h(18).flex().items_center().rounded(5).bg(t.background).text_size(10).text_color(t.muted).child(`#${tg}`))))))))
+      .when(isThreePane, (e) => e.child(this.colSplitter(t, "right", lay.detailWidth)));
+  }
+
+  render(cx) {
+    const sharedRev = shared("prompt-manager.rev");
+    if (sharedRev?.rev && sharedRev.rev > this.rev) {
+      if (cacheState.store && cacheState.rev >= sharedRev.rev) {
+        this.store = normalizeStore(cacheState.store);
+        this.prepared = preparePrompts(this.store);
+        this.byId = new Map(this.prepared.items.map((x) => [x.id, x]));
+        this.rev = cacheState.rev;
+        this.planCache = null;
+      } else if (!this.syncing && !checking()) {
+        this.rev = sharedRev.rev;
+        cx.spawn(async (cx) => { await cx.sleep(0); this.loadStore(cx); });
+      }
+    }
+    const t = theme();
+    const zoom = Number(settings()?.zoom) || 1;
+    const wide = (this.size?.width ?? 0) / zoom;
+    const lay = computePromptLayout(wide, this.leftWidth, this.detailWidth);
+    const { isWide, isThreePane } = lay;
+    const plan = this.getPlan();
+    const { items, stats, categoryFacets } = plan;
+    const detailItem = this.detailId ? (this.byId.get(this.detailId) ?? null) : null;
+    const activeMenuItem = this.activeMenuId ? (this.byId.get(this.activeMenuId) ?? null) : null;
+    const showStackedDetail = !isThreePane && !this.batchMode && (Boolean(detailItem) || Boolean(this.editing));
+    const compactHeader = wide > 0 && wide < 420;
+    const selectedCount = this.selectedIds.size;
+    const guardOverlay = (cx) => { this.overlayClickGuardUntil = Date.now() + 240; cx.stop_propagation(); };
+
+    const pill = (id, label, on, fn, count = null, autoNotify = true) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+      .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+      .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); if (autoNotify) cx.notify(); })
+      .child(label)
+      .when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
+
+    const header = h_flex().flex_none().h(36).px(10).gap(5).items_center().border_b(1).border_color(t.border)
+      .child(svg("mods/prompt-manager/prompts.svg").size(14).flex_none().text_color(t.accent))
+      .child(div().font_semibold().text_size(13).child("Prompt 库"))
+      .child(div().flex_none().px(5).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10).text_color(t.muted).child(
+        this.scope === "archived" ? `归档 ${stats.filteredTotal}/${stats.archivedTotal}` : `${stats.filteredTotal}/${stats.total}`,
+      ))
+      .child(div().flex_1())
+      .child(h_flex().id("pm-new").h(23).px(7).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+        .on_click((_e, cx) => this.openNewEditor(cx)).child(compactHeader ? "+" : "+ 新建"))
+      .child(h_flex().id("pm-batch").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+        .when(this.batchMode, (e) => e.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
+        .when(!this.batchMode, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .tooltip("批量归类 / 归档 / 删除")
+        .on_click((_e, cx) => {
+          this.batchMode = !this.batchMode;
+          this.activeMenuId = null;
+          this.armedDelete = null;
+          if (!this.batchMode) this.selectedIds.clear();
+          cx.notify();
+        }).child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量")))
+      .child(h_flex().id("pm-sync").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("从 Magpie 常用 Prompt 库同步最新条目")
+        .on_click((_e, cx) => this.syncMagpie(cx))
+        .child(this.syncing ? svg(CHROME("spinner")).size(12).spin(900) : div().child("↻")))
+      .when(!this.standalone, (e) => e.child(h_flex().id("pm-wide").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("在宽屏独立标签页打开三栏 Prompt 工作台 (Ctrl+Cmd+K)")
+        .on_click(() => run("tabs-names.open-prompts-tab")).child(compactHeader ? "↗" : "↗ 宽屏")));
+
+    const mainCol = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
+      // Narrow scope & category switcher
+      .when(!isWide, (e) => e
+        .child(h_flex().flex_none().px(8).py(5).gap(3).border_b(1).border_color(t.border)
+          .child(pill("pm-n-all", "全部", this.scope === "all", () => this.switchScope("all"), stats.total))
+          .child(pill("pm-n-pin", "★", this.scope === "pinned", () => this.switchScope("pinned"), stats.pinnedTotal))
+          .child(pill("pm-n-rec", "常用", this.scope === "recent", () => this.switchScope("recent")))
+          .child(pill("pm-n-pr", "心法", this.scope === "principles", () => this.switchScope("principles"), stats.principlesTotal))
+          .child(pill("pm-n-ar", "归档", this.scope === "archived", () => this.switchScope("archived"), stats.archivedTotal)))
+        .when(this.scope !== "archived", (x) => x.child(h_flex().flex_none().px(8).py(4).gap(3).flex_wrap().border_b(1).border_color(t.border)
+          .child(pill("pm-nc-all", "全部分类", this.categoryId === "__ALL__", () => { this.categoryId = "__ALL__"; this.planCache = null; }))
+          .children(categoryFacets.filter((c) => c.count > 0 || c.id === this.categoryId).map((c) =>
+            pill(`pm-nc-${c.id}`, c.label, this.categoryId === c.id, () => { this.categoryId = this.categoryId === c.id ? "__ALL__" : c.id; this.planCache = null; }, c.count))))))
+      // Search & Lang/Sort bar
+      .child(h_flex().flex_none().h(34).px(8).gap(5).items_center().border_b(1).border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).h(24).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+          .child(svg(CHROME("search")).size(12).flex_none().text_color(t.dim))
+          .child(Input.new(this.searchInput).flex_1().min_w(0).text_size(12).text_color(t.foreground))
+          .when(Boolean(this.query), (x) => x.child(div().id("pm-q-clr").flex_none().px(3).text_size(11).text_color(t.dim).cursor_pointer()
+            .on_click((_e, cx) => { this.searchInput.set_value(""); this.query = ""; this.planCache = null; cx.notify(); }).child("✕"))))
+        .child(pill("pm-sort", this.sortBy === "smart" ? "智能" : this.sortBy === "used" ? "最常用" : "最新", false, () => {
+          this.sortBy = this.sortBy === "smart" ? "used" : this.sortBy === "used" ? "recent" : "smart";
+          this.planCache = null;
+        })))
+      // Fixed-height Batch Toolbar (Zero-CLS!)
+      .when(this.batchMode, (e) => {
+        const armed = Boolean(this.armedDelete);
+        return e.child(h_flex().flex_none().h(32).px(10).gap(5).items_center().overflow_hidden().bg(tint(t.accent, "10")).border_b(1).border_color(tint(t.accent, "44"))
+          .when(!armed, (row) => row
+            .child(div().flex_none().text_size(11).font_semibold().text_color(t.accent).child(`已选 ${selectedCount} 条`))
+            .child(pill("pm-b-all", "全选", false, () => { for (const it of items) this.selectedIds.add(it.id); }))
+            .when(selectedCount > 0, (x) => x
+              .child(pill("pm-b-clr", "清空", false, () => { this.selectedIds.clear(); }))
+              .child(pill("pm-b-cat", "归类…", false, (cx) => this.openBatchMoveModal([...this.selectedIds], cx), null, false))
+              .child(pill("pm-b-arch", this.scope === "archived" ? "取消归档" : "归档", false, (cx) => {
+                const targets = this.store.prompts.filter((p) => this.selectedIds.has(p.id));
+                this.toggleArchive(targets, this.scope !== "archived", cx);
+              }, null, false))
+              .child(h_flex().id("pm-b-del").h(22).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
+                .bg(tint(t.ansi1, "20")).text_color(t.ansi1).hover((s) => s.bg(tint(t.ansi1, "32")))
+                .on_click((_e, cx) => {
+                  const targets = this.store.prompts.filter((p) => this.selectedIds.has(p.id));
+                  this.armBatchDelete(targets, cx);
+                }).child(`删除 (${selectedCount})`)))
+            .child(div().flex_1())
+            .child(pill("pm-b-done", "完成", false, () => { this.batchMode = false; this.selectedIds.clear(); this.armedDelete = null; })))
+          .when(armed, (row) => row
+            .child(div().flex_none().text_size(11).font_semibold().text_color(t.ansi1).child("移入回收站（可撤销）"))
+            .child(h_flex().id("pm-b-del-ok").h(22).px(9).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold()
+              .bg(t.ansi1).text_color(t.background)
+              .on_click((_e, cx) => this.deleteImmediate(this.armedDelete.items, cx)).child(`确认删除 ${this.armedDelete.items.length} 条？`))
+            .child(div().flex_1())
+            .child(pill("pm-b-del-no", "取消", false, () => { this.armedDelete = null; }))));
+      })
+      // Virtualized Prompt List
+      .child(this.error && !this.store.prompts.length
+        ? div().flex_1().p(14).text_size(12).text_color(t.ansi1).child(this.error)
+        : items.length === 0
+          ? v_flex().flex_1().p(16).gap(6)
+            .child(div().text_size(12.5).font_medium().text_color(t.muted).child(
+              this.query
+                ? "未找到匹配的 Prompt"
+                : this.scope === "archived"
+                  ? "暂无已归档 Prompt"
+                  : this.scope === "pinned"
+                    ? "暂无已置顶 Prompt"
+                    : this.scope === "recent"
+                      ? "暂无最近常用 Prompt"
+                      : "当前分类暂无 Prompt",
+            ))
+            .child(div().text_size(11).text_color(t.dim).child(
+              this.scope === "archived"
+                ? "在任意 Prompt 的详情页或行菜单「⋯」中点击「归档」后，条目会收纳到这里并可随时恢复。"
+                : "点击右上角「+ 新建」收录新 Prompt，或点「↻」从 Magpie 库同步。",
+            ))
+          : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+            .on_mouse_down("left", (e) => {
+              this.hitMenuBadge = !this.batchMode && isRowMenuBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom);
+            })
+            .child(div().absolute().inset_0()
+              .child(v_virtual_list("pm-vlist", items.length, ROW_H, (i) => items[i].id, (range) => {
+                const out = [];
+                for (let i = range.start; i < Math.min(items.length, range.end); i++) {
+                  out.push(this.promptRow(t, items[i]));
+                }
+                return out;
+              }).track_scroll(this.scroll).size_full()
+                .on_item_click((id, cx) => {
+                  if (Date.now() < (this.overlayClickGuardUntil || 0)) return;
+                  const hitMenu = this.hitMenuBadge;
+                  this.hitMenuBadge = false;
+                  if (this.batchMode) {
+                    this.selectedIds = toggleBatchKey(this.selectedIds, id);
+                    this.armedDelete = null;
+                    cx.notify();
+                  } else if (hitMenu) {
+                    this.activeMenuId = this.activeMenuId === id ? null : id;
+                    cx.notify();
+                  } else {
+                    this.selectDetail(id, cx);
+                  }
+                })
+                .on_item_secondary_click((id, _e, cx) => {
+                  this.batchMode = false;
+                  this.activeMenuId = id;
+                  cx.notify();
+                })))
+            .child(Scrollbar.vertical("pm-vlist").viewport_from_layout().absolute().inset_0()));
+
+    const showRowDock = !this.batchMode && Boolean(activeMenuItem);
+    return v_flex().id("prompt-manager").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
+      .track_focus(this.handle)
+      .on_size_change((size, cx) => {
+        if (this.size?.width === size.width && this.size?.height === size.height) return;
+        this.size = size;
+        cx.notify();
+      })
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          if (this.catModal) { this.catModal = null; cx.stop_propagation(); cx.notify(); }
+          else if (this.delCatModal) { this.delCatModal = null; cx.stop_propagation(); cx.notify(); }
+          else if (this.editing) { this.editing = null; cx.stop_propagation(); cx.notify(); }
+          else if (this.armedDelete) { this.armedDelete = null; cx.stop_propagation(); cx.notify(); }
+          else if (this.activeMenuId) { this.activeMenuId = null; cx.stop_propagation(); cx.notify(); }
+          else if (this.batchMode) { this.batchMode = false; this.selectedIds.clear(); cx.stop_propagation(); cx.notify(); }
+          else if (this.detailId) { this.detailId = null; cx.stop_propagation(); cx.notify(); }
+        }
+      })
+      .when(Boolean(this.colDragging), (e) => e
+        .on_window_mouse_move((m, cx) => this.dragCol(m, zoom, wide, cx))
+        .on_window_mouse_up("left", (_m, cx) => this.dropCol(cx)))
+      .child(header)
+      .child(isThreePane
+        ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch()
+          .child(this.categorySidebar(t, plan, lay))
+          .child(mainCol)
+          .child(this.detailPanel(t, detailItem, true, lay))
+        : isWide
+          ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch()
+            .child(this.categorySidebar(t, plan, lay))
+            .child(showStackedDetail ? this.detailPanel(t, detailItem, false, lay) : mainCol)
+          : (showStackedDetail ? this.detailPanel(t, detailItem, false, lay) : mainCol))
+      // Floating Row Action Dock (Zero-CLS + GPUI click-through guard)
+      .when(showRowDock, (e) => {
+        const p = activeMenuItem;
+        return e.child(h_flex().id("pm-row-dock").absolute().bottom(14).left(0).right(0).justify_center().px(12)
+          .child(h_flex().max_w(560).px(10).h(36).gap(5).items_center().rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+            .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+            .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+            .child(div().max_w(130).min_w(0).truncate().text_size(11).font_medium().text_color(t.foreground).child(p.title))
+            .child(div().w(1).h(14).bg(t.border))
+            .child(pill("pm-act-paste", "⚡ 填入", true, (cx) => { guardOverlay(cx); this.pasteToTerminal(p, cx, { useActiveVariant: false }); }, null, false))
+            .child(pill("pm-act-copy", "复制", false, (cx) => { guardOverlay(cx); this.copyPrompt(p, cx, { useActiveVariant: false }); }, null, false))
+            .child(pill("pm-act-edit", "编辑", false, (cx) => { guardOverlay(cx); this.openEditEditor(p, cx); }, null, false))
+            .child(pill("pm-act-pin", p.pinned ? "取消置顶" : "置顶", p.pinned, (cx) => { guardOverlay(cx); this.togglePin(p, cx); }, null, false))
+            .child(pill("pm-act-arch", p.archived ? "取消归档" : "归档", p.archived, (cx) => { guardOverlay(cx); this.toggleArchive([p], !p.archived, cx); }, null, false))
+            .child(h_flex().id("pm-act-del").h(22).px(7).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).bg(tint(t.ansi1, "1e")).text_color(t.ansi1).hover((s) => s.bg(tint(t.ansi1, "32")))
+              .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+              .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+              .on_click((_e, cx) => { guardOverlay(cx); this.deleteImmediate([p], cx); }).child("删除"))
+            .child(pill("pm-act-x", "✕", false, (cx) => { guardOverlay(cx); this.activeMenuId = null; }))));
+      })
+      // Floating Undo Toast (Zero-CLS + GPUI click-through guard)
+      .when(Boolean(this.undoBanner), (e) => {
+        const u = this.undoBanner;
+        return e.child(h_flex().id("pm-undo-toast").absolute().bottom(showRowDock ? 58 : 14).left(0).right(0).justify_center().px(12)
+          .child(h_flex().max_w(460).px(12).h(36).gap(10).items_center().rounded(10).bg(t.popover).border_1().border_color(tint(t.accent, "55")).shadow_md()
+            .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+            .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+            .child(div().flex_none().w(7).h(7).rounded(4).bg(t.accent))
+            .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(u.label))
+            .child(h_flex().id("pm-undo-run").h(23).px(9).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+              .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+              .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+              .on_click((_e, cx) => { guardOverlay(cx); this.executeUndo(cx); }).child("↩ 撤销"))
+            .child(div().id("pm-undo-x").px(4).flex_none().cursor_pointer().text_size(11).text_color(t.dim)
+              .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+              .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+              .on_click((_e, cx) => { guardOverlay(cx); ++this.undoSeq; this.undoBanner = null; cx.notify(); }).child("✕"))));
+      })
+      // Floating Category Create / Rename / Batch-Move Modal (Zero-CLS + click-through guard)
+      .when(Boolean(this.catModal), (e) => {
+        const m = this.catModal;
+        const isBatch = m.mode === "batch-move";
+        const renCat = m.mode === "rename" ? this.store.categories.find((c) => c.id === m.catId) : null;
+        return e.child(div().id("pm-cat-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
+          .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.catModal = null; cx.notify(); })
+          .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+          .child(v_flex().id("pm-cat-card").w(340).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+            .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+            .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+            .child(div().text_size(13).font_semibold().child(isBatch ? `将 ${m.targetIds.length} 条 Prompt 归类到：` : m.mode === "create" ? "新建场景分类" : "编辑场景分类"))
+            .when(isBatch, (x) => x.child(v_flex().gap(4)
+              .children(this.store.categories.map((c) => h_flex().id(`pm-bm-${c.id}`).h(28).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).hover((s) => s.bg(t.hover))
+                .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+                .on_click((_e, cx) => { guardOverlay(cx); this.moveItemsToCategory(m.targetIds, c.id, cx); }).child(c.label)))))
+            .when(!isBatch, (x) => x
+              .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.accent)
+                .child(Input.new(this.catNameInput).flex_1().min_w(0).text_size(12).text_color(t.foreground)))
+              .child(h_flex().h(26).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.border)
+                .child(Input.new(this.catDescInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground)))
+              .child(h_flex().pt(4).gap(8).items_center()
+                .when(Boolean(renCat && renCat.id !== "general"), (d) => d.child(h_flex().id("pm-cat-del-btn").h(25).px(9).items_center().rounded(6).cursor_pointer().bg(tint(t.ansi1, "1e")).text_size(11).text_color(t.ansi1)
+                  .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+                  .on_click((_e, cx) => {
+                    guardOverlay(cx);
+                    const cnt = this.store.prompts.filter((p) => p.category === renCat.id).length;
+                    this.catModal = null;
+                    this.delCatModal = { cat: renCat, count: cnt };
+                    cx.notify();
+                  }).child("删除分类")))
+                .child(div().flex_1())
+                .child(h_flex().id("pm-cat-no").h(25).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
+                  .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+                  .on_click((_e, cx) => { guardOverlay(cx); this.catModal = null; cx.notify(); }).child("取消"))
+                .child(h_flex().id("pm-cat-ok").h(25).px(12).items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+                  .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+                  .on_click((_e, cx) => { guardOverlay(cx); this.commitCatModal(cx); }).child("保存"))))));
+      })
+      // Floating Delete Category Confirm Modal
+      .when(Boolean(this.delCatModal), (e) => {
+        const d = this.delCatModal;
+        return e.child(div().id("pm-del-cat-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
+          .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.delCatModal = null; cx.notify(); })
+          .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+          .child(v_flex().id("pm-del-cat-card").w(340).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(tint(t.ansi1, "55")).shadow_md()
+            .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+            .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+            .child(div().text_size(13).font_semibold().child(`删除分类「${d.cat.label}」？`))
+            .child(div().text_size(11.5).text_color(t.muted).child(d.count > 0 ? `该分类下的 ${d.count} 条 Prompt 不会被删除，将自动移入「通用场景」。` : "该分类当前为空，删除后不可恢复。"))
+            .child(h_flex().pt(4).gap(8).justify_end()
+              .child(h_flex().id("pm-dc-no").h(25).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
+                .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+                .on_click((_e, cx) => { guardOverlay(cx); this.delCatModal = null; cx.notify(); }).child("取消"))
+              .child(h_flex().id("pm-dc-ok").h(25).px(12).items_center().rounded(6).cursor_pointer().bg(t.ansi1).text_size(11).font_semibold().text_color(t.background)
+                .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+                .on_click((_e, cx) => { guardOverlay(cx); this.confirmDeleteCategory(d.cat, cx); }).child("确认删除")))));
+      });
+  }
+}

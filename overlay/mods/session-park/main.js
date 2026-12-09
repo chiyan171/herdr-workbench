@@ -426,6 +426,8 @@ export default class SessionPark extends View {
       let alreadyLive = 0;
       let failed = 0;
 
+      const claimedAddresses = new Set();
+      let createLock = Promise.resolve();
       const resolveTerminalForEntry = async (entry) => {
         const allTerms = terminals() ?? [];
         const allPanes = panes() ?? [];
@@ -433,36 +435,48 @@ export default class SessionPark extends View {
         let pane = entry.pane ? allPanes.find((p) => p.pane === entry.pane) : null;
         if (!pane && entry.tab) pane = allPanes.find((p) => p.tab === entry.tab && p.terminal && !p.mod);
         if (!term && pane?.terminal) term = allTerms.find((t) => t.address === pane.terminal);
-        if (term) return { term, pane, tabId: pane?.tab || entry.tab || null };
+        if (term && !claimedAddresses.has(term.address)) {
+          claimedAddresses.add(term.address);
+          return { term, pane, tabId: pane?.tab || entry.tab || null };
+        }
 
-        // Fallback: terminal/tab was missing (e.g. terminals.json reset) -> recreate in matching space or new space.
-        const beforeTerms = new Set((terminals() ?? []).map((t) => t.address));
-        const spList = (spaces() ?? []).filter((s) => !s.machine);
-        const matchSp = spList.find((s) => s.id === entry.space) || (entry.spaceName ? spList.find((s) => s.name === entry.spaceName) : null);
-        if (matchSp) {
-          run("tab.new", {
-            space: matchSp.id,
-            name: entry.tabName || entry.title || undefined,
-            folder: entry.cwd || matchSp.folder || undefined,
-            focus: false,
-          });
-        } else {
-          run("space.new", {
-            name: entry.spaceName || undefined,
-            folder: entry.cwd || entry.spaceFolder || undefined,
-            tab: entry.tabName || entry.title || undefined,
-            focus: false,
-          });
-        }
-        for (let k = 0; k < 10; k++) {
-          await cx.sleep(200);
-          const created = (terminals() ?? []).find((t) => !beforeTerms.has(t.address) && !String(t.address).includes("/"));
-          if (created) {
-            const pNew = (panes() ?? []).find((p) => p.terminal === created.address);
-            return { term: created, pane: pNew || null, tabId: pNew?.tab || null };
+        // Fallback: serialize missing tab creation so concurrent batch entries never grab the same terminal.
+        const prevLock = createLock;
+        let releaseLock;
+        createLock = new Promise((r) => { releaseLock = r; });
+        await prevLock;
+        try {
+          const beforeTerms = new Set((terminals() ?? []).map((t) => t.address));
+          const spList = (spaces() ?? []).filter((s) => !s.machine);
+          const matchSp = spList.find((s) => s.id === entry.space) || (entry.spaceName ? spList.find((s) => s.name === entry.spaceName) : null);
+          if (matchSp) {
+            run("tab.new", {
+              space: matchSp.id,
+              name: entry.tabName || entry.title || undefined,
+              folder: entry.cwd || matchSp.folder || undefined,
+              focus: false,
+            });
+          } else {
+            run("space.new", {
+              name: entry.spaceName || undefined,
+              folder: entry.cwd || entry.spaceFolder || undefined,
+              tab: entry.tabName || entry.title || undefined,
+              focus: false,
+            });
           }
+          for (let k = 0; k < 10; k++) {
+            await cx.sleep(200);
+            const created = (terminals() ?? []).find((t) => !beforeTerms.has(t.address) && !claimedAddresses.has(t.address) && !String(t.address).includes("/"));
+            if (created) {
+              claimedAddresses.add(created.address);
+              const pNew = (panes() ?? []).find((p) => p.terminal === created.address);
+              return { term: created, pane: pNew || null, tabId: pNew?.tab || null };
+            }
+          }
+          return { term: null, pane: null, tabId: null };
+        } finally {
+          releaseLock();
         }
-        return { term: null, pane: null, tabId: null };
       };
 
       for (let b = 0; b < batches.length; b++) {

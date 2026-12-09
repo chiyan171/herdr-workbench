@@ -145,7 +145,10 @@ export function buildRefRows({
 
   const rows = [];
   const folderKeys = [];
-  const showSec = (s) => scope === "all" || scope === s;
+  const showSec = (s) => scope === "all"
+    || scope === s
+    || (scope === "branches" && (s === "local" || s === "remote" || s === "worktrees"))
+    || (scope === "tags-stashes" && (s === "tags" || s === "stashes"));
   const isFolded = (k) => (searching || scope !== "all") ? false : Boolean(folded?.[k]);
 
   // 1. Local Branches

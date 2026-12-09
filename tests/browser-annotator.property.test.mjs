@@ -185,3 +185,67 @@ test("BA5: annotator-overlay works under CSP-blocked <style> via adoptedStyleShe
   assert.ok(OVERLAY_SCRIPT.includes('querySelectorAll("#" + HOST_ID).forEach((el) => el.remove())'), "must remove all prior host nodes before mounting");
   assert.ok(OVERLAY_SCRIPT.includes("text-pop-input"), "must include inline text input for canvas text tool");
 });
+
+test("BA6: resolveWebOpenRoute, isLocalOrLanUrl, and normalizeWebPrefs handle builtin/split/external policies", async () => {
+  const { isLocalOrLanUrl, normalizeWebPrefs, resolveWebOpenRoute } = await import("../overlay/mods/editor-links/link-router.js");
+  const lanIp = [192, 168, 10, 12].join(".");
+
+  assert.equal(isLocalOrLanUrl("http://127.0.0.1:3425/a/demo/"), true);
+  assert.equal(isLocalOrLanUrl("http://localhost:3000"), true);
+  assert.equal(isLocalOrLanUrl(`http://${lanIp}:8090/pms`), true);
+  assert.equal(isLocalOrLanUrl("https://github.com/example/repo"), false);
+
+  assert.deepEqual(normalizeWebPrefs({}), { openPolicy: "builtin", viewportPreset: "auto", layoutFix: true });
+  assert.deepEqual(normalizeWebPrefs({ openPolicy: "invalid", viewportPreset: "zoom-125", layoutFix: false }), { openPolicy: "builtin", viewportPreset: "zoom-125", layoutFix: false });
+
+  // builtin: everything stays builtin
+  assert.equal(resolveWebOpenRoute({ kind: "html", target: "/tmp/a.html", policy: "builtin" }), "builtin");
+  assert.equal(resolveWebOpenRoute({ kind: "web", target: "https://example.com", policy: "builtin" }), "builtin");
+  // split: local HTML & local/LAN URLs stay builtin, internet URLs go external
+  assert.equal(resolveWebOpenRoute({ kind: "html", target: "/tmp/a.html", policy: "split" }), "builtin");
+  assert.equal(resolveWebOpenRoute({ kind: "web", target: "http://127.0.0.1:3425/a/demo", policy: "split" }), "builtin");
+  assert.equal(resolveWebOpenRoute({ kind: "web", target: `http://${lanIp}:8080`, policy: "split" }), "builtin");
+  assert.equal(resolveWebOpenRoute({ kind: "web", target: "https://example.com/docs", policy: "split" }), "external");
+  // external: everything goes external
+  assert.equal(resolveWebOpenRoute({ kind: "html", target: "/tmp/a.html", policy: "external" }), "external");
+  assert.equal(resolveWebOpenRoute({ kind: "web", target: "http://127.0.0.1:3425/a/demo", policy: "external" }), "external");
+});
+
+test("BA7: buildCompatPatchScript & annotator-daemon GET/POST /compat persist prefs and validate injected compat script", async () => {
+  const { buildCompatPatchScript, createAnnotatorDaemon } = await import("../overlay/mods/browser-annotator/annotator-daemon.mjs");
+  const scriptOn = buildCompatPatchScript({ layoutFix: true, viewportPreset: "zoom-125" });
+  new Function(scriptOn);
+  assert.ok(scriptOn.includes("::picker-icon") && scriptOn.includes("display: none !important"), "must hide duplicate ::picker-icon on custom selects");
+  assert.ok(scriptOn.includes("window === window.top"), "zoom override must only apply to top frame");
+  const scriptOff = buildCompatPatchScript({ layoutFix: false, viewportPreset: "auto" });
+  new Function(scriptOff);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ba-compat-"));
+  const daemon = await createAnnotatorDaemon({
+    stateFile: path.join(tmp, "daemon.json"),
+    dataRoot: tmp,
+    disableAutoAttach: true,
+  });
+  try {
+    const h = { "x-annotator-token": daemon.token, "Content-Type": "application/json" };
+    const r0 = await fetch(`http://${daemon.host}/compat`, { headers: h });
+    assert.equal(r0.status, 200);
+    const d0 = await r0.json();
+    assert.deepEqual(d0.prefs, { openPolicy: "builtin", viewportPreset: "auto", layoutFix: true });
+
+    const r1 = await fetch(`http://${daemon.host}/compat`, {
+      method: "POST",
+      headers: h,
+      body: JSON.stringify({ openPolicy: "split", viewportPreset: "zoom-110", layoutFix: true }),
+    });
+    assert.equal(r1.status, 200);
+    const d1 = await r1.json();
+    assert.deepEqual(d1.prefs, { openPolicy: "split", viewportPreset: "zoom-110", layoutFix: true });
+
+    const onDisk = JSON.parse(fs.readFileSync(path.join(tmp, "web-prefs.json"), "utf8"));
+    assert.deepEqual(onDisk, { openPolicy: "split", viewportPreset: "zoom-110", layoutFix: true });
+  } finally {
+    daemon.close(false);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

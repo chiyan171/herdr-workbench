@@ -46,6 +46,11 @@ export default class FilePicker {
     });
   }
 
+  close() {
+    this.input?.release?.();
+    this.scroll?.release?.();
+  }
+
   pick(file) {
     if (!file) return;
     setShared(FILE_PICK, { target: this.target.id, path: file.path, group: file.group });
@@ -56,14 +61,18 @@ export default class FilePicker {
     if (bound !== JSON.stringify(keys())) cx.spawn(async (cx) => { await cx.sleep(0); bind(cx); });
     const t = theme(), rows = this.rows, at = this.at;
     return v_flex().id("git-diff-file-picker").key_context("GitDiffFilePicker").size_full().min_h(0).items_stretch().p(14).gap(8).bg(t.popover).text_color(t.foreground)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(this.overlay); cx.stop_propagation(); } })
       .child(div().font_semibold().child("Changed files"))
       .child(Input.new(this.input).w_full().h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background))
       .child(div().flex_1().min_h(0).relative()
         .child(div().absolute().inset_0().child(rows.length
-          ? v_virtual_list("gd-file-matches", rows.length, ROW, (i) => String(i), (range) => rows.slice(range.start, range.end).map((f, i) =>
-            h_flex().w_full().h(ROW).px(8).gap(8).items_center().rounded(6).cursor_pointer().bg(range.start + i === at ? t.selected : t.popover)
+          ? v_virtual_list("gd-file-matches", rows.length, ROW, (i) => String(i), (range) => rows.slice(range.start, range.end).map((f, i) => {
+            const isSel = range.start + i === at;
+            return h_flex().w_full().h(ROW).px(8).gap(8).items_center().rounded(6).cursor_pointer().bg(isSel ? t.selected : t.popover)
+              .when(!isSel, (e) => e.hover((s) => s.bg(t.hover)))
               .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(f.path))
-              .child(div().flex_none().text_size(11).text_color(t.dim).child(f.label))))
+              .child(div().flex_none().text_size(11).text_color(t.dim).child(f.label));
+          }))
             .track_scroll(this.scroll).size_full().on_item_click((key) => this.pick(rows[Number(key)]))
           : div().p(6).text_color(t.dim).child("No matching files")))
         .when(rows.length > 0, (e) => e.child(Scrollbar.vertical("gd-file-matches").viewport_from_layout().absolute().inset_0())));

@@ -92,12 +92,17 @@ export default class Pane extends View {
     this._annAutoStarted = false;
   }
 
+  openExternalEgoLite(target, cx) {
+    if (!target) return;
+    exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target], { timeout: 5000 }).then((r) => {
+      if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || target, level: "error" });
+    }, (e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
+  }
+
   openInBrowser(html, cx) {
     if (!html?.path) return;
     if (!html.on) {
-      exec("open", [html.path], { timeout: 5000 }).then((r) => {
-        if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || html.path, level: "error" });
-      }, (e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
+      this.openExternalEgoLite(html.path, cx);
       return;
     }
     cx.spawn(async (cx) => {
@@ -110,10 +115,29 @@ export default class Pane extends View {
         });
         const d = await r.json();
         if (!r.ok || !d?.url) throw new Error(d?.error || `HTTP ${r.status}`);
-        cx.open_url(d.url);
+        this.openExternalEgoLite(d.url, cx);
       } catch (e) {
         notify({ title: "远端 HTML 外部打开失败", body: String(e?.message ?? e), level: "error" });
       }
+    });
+  }
+
+  cycleWebZoomPreset(cx) {
+    const order = ["auto", "zoom-110", "zoom-125"];
+    const cur = order.includes(shared("web.viewportPreset")) ? shared("web.viewportPreset") : "auto";
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    setShared("web.viewportPreset", next);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const st = await this.ensureAnnotatorDaemon(cx);
+        if (!st) return;
+        await fetch(`http://127.0.0.1:${st.port}/compat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-annotator-token": st.token },
+          body: JSON.stringify({ viewportPreset: next, layoutFix: shared("web.layoutFix") !== false }),
+        });
+      } catch {}
     });
   }
 
@@ -294,10 +318,16 @@ export default class Pane extends View {
           `用外部默认浏览器打开 ${paneHtml.path.split("/").pop()}`, (_e, cx) => this.openInBrowser(paneHtml, cx))))
       .when(!paneHtml && Boolean(paneWebUrl), el => el
         .child(this.actionPill(t, `open-external-web-${pane}`, "外部打开", "mods/file-explorer/open.svg", false,
-          `用外部默认浏览器打开 ${paneWebUrl}`, (_e, cx) => cx.open_url(paneWebUrl))))
-      .when(isWeb, el => el
-        .child(this.actionPill(t, `toggle-web-annotator-${pane}`, annOn ? "标注中" : "标注", "mods/browser-annotator/browser.svg", annOn,
-          annOn ? "关闭当前页标注面板" : "打开当前页元素与截图标注", (_e, cx) => this.toggleWebAnnotator(p.tab, paneHtml, paneWebUrl, p, tabObj, cx))))
+          `用 ego lite 打开 ${paneWebUrl}`, (_e, cx) => this.openExternalEgoLite(paneWebUrl, cx))))
+      .when(isWeb, el => {
+        const zPreset = shared("web.viewportPreset") || "auto";
+        const zLabel = zPreset === "zoom-110" ? "110%" : zPreset === "zoom-125" ? "125%" : "100%";
+        return el
+          .child(this.actionPill(t, `web-zoom-preset-${pane}`, zLabel, "mods/pane-names/zoom.svg", zPreset !== "auto",
+            "切换内置网页清晰度缩放（100% → 110% → 125%，即时生效）", (_e, cx) => this.cycleWebZoomPreset(cx)))
+          .child(this.actionPill(t, `toggle-web-annotator-${pane}`, annOn ? "标注中" : "标注", "mods/browser-annotator/browser.svg", annOn,
+            annOn ? "关闭当前页标注面板" : "打开当前页元素与截图标注", (_e, cx) => this.toggleWebAnnotator(p.tab, paneHtml, paneWebUrl, p, tabObj, cx)));
+      })
       .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }, "向右分屏"))
       .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }, "向下分屏"))
       .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }, p.zoomed ? "退出全屏" : "放大当前窗格"))

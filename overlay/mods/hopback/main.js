@@ -220,15 +220,20 @@ export default class Hopback extends View {
     if (!p || this.busy) return;
     this.mode = "list";
     if (p.id === this.policy) return cx.notify();
+    const prev = this.policy;
+    this.policy = p.id;
     this.busy = true;
+    cx.notify();
     cx.spawn(async (cx) => {
       const r = await hb(["config", "permission", "set", p.value]);
       this.busy = false;
       if (r.ok) {
-        this.policy = p.id;
         this.say(`Set to “${p.label}”`, cx);
-      } else this.say(r.error, cx, true);
-      this.search(cx, this.current());
+        this.search(cx, this.current());
+      } else {
+        this.policy = prev;
+        this.say(r.error, cx, true);
+      }
     });
   }
 
@@ -243,34 +248,41 @@ export default class Hopback extends View {
     });
   }
 
-  // Runs an hb change on the selected session, says how it went, reloads the list.
-  change(args, done, cx) {
+  // Runs an hb change on the selected session optimistically in 1 frame, with rollback on failure.
+  change(args, done, cx, optimistic = null) {
     const s = this.current();
     if (!s || this.busy) return;
     this.mode = "list";
     this.busy = true;
+    const rollback = optimistic ? optimistic(s) : null;
+    if (optimistic) cx.notify();
     cx.spawn(async (cx) => {
       const r = await hb(args(s));
       this.busy = false;
       if (r.ok) this.say(done(s), cx);
-      else this.say(r.error, cx, true);
-      this.search(cx, s);
+      else {
+        rollback?.();
+        this.say(r.error, cx, true);
+      }
+      if (!optimistic || !r.ok) this.search(cx, s);
     });
   }
 
   togglePin(cx) {
     this.change(
-      (s) => [s.pinned ? "unpin" : "pin", "--json", "--no-refresh", "--", selector(s)],
-      (s) => (s.pinned ? "Unpinned" : "Pinned to the top"),
+      (s) => [s.pinned ? "pin" : "unpin", "--json", "--no-refresh", "--", selector(s)],
+      (s) => (s.pinned ? "Pinned to the top" : "Unpinned"),
       cx,
+      (s) => { const prev = s.pinned; s.pinned = !prev; return () => { s.pinned = prev; }; },
     );
   }
 
   toggleHide(cx) {
     this.change(
-      (s) => [s.hidden ? "unhide" : "hide", "--json", "--no-refresh", "--", selector(s)],
-      (s) => (s.hidden ? "Shown again" : "Hidden (Ctrl+O shows hidden ones)"),
+      (s) => [s.hidden ? "hide" : "unhide", "--json", "--no-refresh", "--", selector(s)],
+      (s) => (s.hidden ? "Hidden (Ctrl+O shows hidden ones)" : "Shown again"),
       cx,
+      (s) => { const prev = s.hidden; s.hidden = !prev; return () => { s.hidden = prev; }; },
     );
   }
 
@@ -306,6 +318,7 @@ export default class Hopback extends View {
       () => (title ? ["rename", "--json", "--no-refresh", "--", selector(s), title] : ["rename", "--json", "--no-refresh", "--reset", "--", selector(s)]),
       () => (title ? "Renamed" : "Back to the agent's own title"),
       cx,
+      (item) => { const prev = item.title; item.title = title; return () => { item.title = prev; }; },
     );
   }
 

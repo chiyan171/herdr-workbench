@@ -178,6 +178,11 @@ export default class ProjectSearch extends View {
   async close() {
     if (!this.other && !this.keysOnly) this.keep();
     if (this.search && !this.search.stopped) await ops.stop(this.search.id, this.search.on);
+    this.query?.release?.();
+    this.to?.release?.();
+    this.include?.release?.();
+    this.exclude?.release?.();
+    this.scroll?.release?.();
   }
 
   // The hidden copy's whole job: the panel is shown, and asked to take the keyboard unless
@@ -505,15 +510,25 @@ export default class ProjectSearch extends View {
     this.cursor = m ? m.id : fileKey(f.path);
     this.remember();
     const full = ops.under(r.root, f.path), on = r.on ?? null;
-    const targetMod = !m && /\.(pdf|docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|png|jpe?g|gif|webp|bmp|ico|tiff?|heic|avif)$/i.test(f.path) ? "docview" : EDITOR;
+    const targetMod = !m && /\.(pdf|docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|png|jpe?g|gif|webp|svg|bmp|ico|icns|tiff?|hei[cf]|avif)$/i.test(f.path) ? "docview" : EDITOR;
     const select = targetMod === EDITOR && m ? { line: m.line, start: Math.max(0, m.start), end: Math.max(0, m.end) } : null;
     const sp = spaces().find((s) => s.active);
     if (targetMod === EDITOR && !select && /\.html?$/i.test(full) && !on && !sp?.machine) {
+      if (shared("web.openPolicy") === "external") {
+        exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", full], { timeout: 5000 }).catch(() => {});
+        return;
+      }
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];
       if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
       const hname = full.split("/").filter(Boolean).pop() || full;
-      setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-      run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", full] });
+      exec("test", ["-x", "/opt/homebrew/bin/terminal-browser"], { timeout: 1500 }).then((res) => {
+        if (res.code === 0) {
+          setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
+          run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", full] });
+        } else {
+          run("tab.new", { name: hname, space: sp?.id, mod: EDITOR, props: { file: full, on } });
+        }
+      }, () => run("tab.new", { name: hname, space: sp?.id, mod: EDITOR, props: { file: full, on } }));
       return;
     }
     const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${full}`;
@@ -794,10 +809,11 @@ export default class ProjectSearch extends View {
         .child(this.button(t, "ps-regex", ".*", "Regular expression", (cx) => this.flip("regex", cx), { on: o.regex })))
       .when(o.replacing, (el) => el.child(h_flex().gap(3).items_center().pl(25)
         .child(field(this.to, "to"))
+        .when(Boolean(this.to.value()), (c) => c.child(this.button(t, "ps-to-clear", "×", "Clear replace", () => { this.to.set_value(""); })))
         .child(this.icon(t, "ps-all", ICON.all, can ? "Replace all" : "Replace all: when the search is done", () => this.askAll(), { off: !can }))))
       .when(o.details, (el) => el.child(v_flex().gap(6).pl(25)
-        .child(field(this.include, "include"))
-        .child(field(this.exclude, "exclude"))
+        .child(h_flex().gap(3).items_center().child(field(this.include, "include")).when(Boolean(this.include.value()), (c) => c.child(this.button(t, "ps-inc-clear", "×", "Clear include filter", (cx) => { this.include.set_value(""); this.go(cx); }))))
+        .child(h_flex().gap(3).items_center().child(field(this.exclude, "exclude")).when(Boolean(this.exclude.value()), (c) => c.child(this.button(t, "ps-exc-clear", "×", "Clear exclude filter", (cx) => { this.exclude.set_value(""); this.go(cx); }))))
         .child(h_flex().id("ps-ignored").h(22).gap(7).items_center().cursor_pointer().text_size(12).text_color(o.ignored ? t.foreground : t.muted)
           .tooltip("Also search what git ignores: node_modules, build output")
           .on_click((_e, cx) => { this.flip("ignored", cx); cx.notify(); })
@@ -866,10 +882,14 @@ export default class ProjectSearch extends View {
     const s = { root: r?.root, on: r?.on ?? null, replace: this.canReplace(), mono: settings().font_family };
     const say = (text) => div().p(10).text_size(12).text_color(t.dim).child(text);
     if (!rows.length) {
+      const qVal = this.query.value();
+      const emptyMsg = !this.ctx ? (this.placed ? "No folder to search." : "")
+        : this.error ? (this.error.pattern ? `Invalid pattern: ${this.error.text}` : this.error.text)
+        : this.running ? "Searching…"
+        : !qVal ? (this.ctx?.auto ? "Type to search every file of the project. What git ignores is left out." : "Type, then press ↩ to search this folder: it is not in a repository.")
+        : r ? "No matching results found." : "Press ↩ to search.";
       return v_flex().id("ps-list-empty").flex_1().min_h(0).p(5)
-        .when(!r && !this.query.value() && Boolean(this.ctx), (el) => el.child(say(this.ctx?.auto
-          ? "Type to search every file of the project. What git ignores is left out."
-          : "Type, then press ↩ to search this folder: it is not in a repository.")));
+        .when(Boolean(emptyMsg), (el) => el.child(say(emptyMsg)));
     }
     return div().relative().flex_1().min_h(0).w_full().overflow_hidden()
       .child(div().absolute().inset_0().px(5).py(4)

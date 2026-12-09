@@ -232,3 +232,19 @@ test("LK5: scanLinks and autolinkMarkdown stay strictly O(N) (<20ms) under catas
     assert.ok(linked && linked.text.includes("https://example.com/"), `${name} should autolink valid URL`);
   }
 });
+
+// LK6: Home-relative ~/ path expansion and scanning
+test("LK6: classifyTarget expands leading ~/ paths and scanLinks detects ~/ files", () => {
+  const docTarget = classifyTarget("~/docs/spec.pdf", { cwd: "/home/dev/proj", home: "/home/dev" });
+  assert.equal(docTarget.kind, "docview");
+  assert.equal(docTarget.path, "/home/dev/docs/spec.pdf");
+
+  const codeTarget = classifyTarget("~/proj/app.js:42", { cwd: "/home/dev/other" });
+  assert.equal(codeTarget.kind, "editor");
+  assert.equal(codeTarget.path, "/home/dev/proj/app.js");
+  assert.equal(codeTarget.line, 42);
+
+  const scanned = [...scanLinks("Check ~/notes/plan.md for details.")];
+  assert.equal(scanned.length, 1);
+  assert.equal(scanned[0].raw, "~/notes/plan.md");
+});

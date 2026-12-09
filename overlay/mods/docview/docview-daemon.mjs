@@ -315,6 +315,7 @@ const FAST_INSTANT_EXTS = new Set(["docx", "docm", "pptx", "pptm", "ppsx", "rtf"
 
 function parseRtfBuffer(buf) {
   const raw = buf.toString("latin1");
+  const ctrlRe = /\\([a-zA-Z]+)(-?\d+)?[ ]?/y;
   let out = "", depth = 0, skipDepth = -1;
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
@@ -343,7 +344,8 @@ function parseRtfBuffer(buf) {
         i += 3;
         continue;
       }
-      const m = /^\\([a-zA-Z]+)(-?\d+)?[ ]?/.exec(raw.slice(i));
+      ctrlRe.lastIndex = i;
+      const m = ctrlRe.exec(raw);
       if (m) {
         const word = m[1], param = m[2] != null ? Number(m[2]) : null;
         if (word === "par" || word === "line") out += "\n\n";

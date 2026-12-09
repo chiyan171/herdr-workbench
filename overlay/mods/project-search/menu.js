@@ -43,12 +43,22 @@ export default class Menu {
     this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
     this.handle.focus();
-    const menu = props()?.menu;
+    const p = props() ?? {};
+    this.overlay = p.overlay;
+    const menu = p.menu;
     if (menu?.path && !menu.on) cx.spawn(async (cx) => {
+      const prevChoices = rows(menu ?? {}, this.apps).filter((r) => r.act);
+      const curLabel = prevChoices[this.at]?.label;
       this.apps = await external.load(menu.on);
-      this.at = 0;
+      const nextChoices = rows(menu ?? {}, this.apps).filter((r) => r.act);
+      const idx = curLabel ? nextChoices.findIndex((r) => r.label === curLabel) : -1;
+      this.at = idx >= 0 ? idx : Math.min(this.at, Math.max(0, nextChoices.length - 1));
       cx.notify();
     });
+  }
+
+  close() {
+    this.scroll = null;
   }
 
   render() {
@@ -73,6 +83,7 @@ export default class Menu {
             .gap(9)
             .rounded(7)
             .items_center()
+            .cursor_pointer()
             .text_color(t.foreground)
             .when(choices[this.at] === r, (el) => el.bg(t.selected))
             .hover((s) => s.bg(t.hover))

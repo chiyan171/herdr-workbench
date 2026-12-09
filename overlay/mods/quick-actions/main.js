@@ -259,18 +259,23 @@ export default class QuickActions extends View {
     });
   }
 
-  /** Saves a change of the list. Call it only with the cx of cx.spawn: it awaits. */
+  /** Saves a change of the list optimistically in 1 frame with rollback on error. */
   async change(cx, fn) {
     if (this.demo) return;
+    const prev = this.list;
+    try {
+      this.list = fn(this.list);
+      cx.notify();
+    } catch {}
     try {
       this.list = await S.updateList(fn);
       this.loadedRev = shared(KEY.rev);
     } catch (e) {
+      this.list = prev;
       notify({ title: "Quick Actions", body: `Cannot save: ${e?.message ?? e}`, level: "error", timeout: 8000 });
       cx.notify();
       return;
     }
-    cx.notify();
   }
 
   /** Keeps a favorite at the top of the action list. */
@@ -460,7 +465,8 @@ export default class QuickActions extends View {
   key(e, cx) {
     if (this.view === "confirm" && !this.askFields?.length && e.key === "enter") { this.confirmRun(cx); cx.stop_propagation(); return; }
     if (e.key === "escape") {
-      if (this.view === "output") this.closeOutput(cx);
+      if (this.confirmDelete) { this.confirmDelete = null; cx.notify(); }
+      else if (this.view === "output") this.closeOutput(cx);
       else if (this.view === "edit") this.back(cx);
       else if (this.view === "confirm" && !this.props.confirm) this.back(cx);
       else this.close_();
@@ -531,9 +537,9 @@ export default class QuickActions extends View {
     const d = this.collect();
     if (Object.keys(errors(d)).length) { this.showErrors = true; cx.notify(); return; }
     d.updatedAt = Date.now();
+    this.back(cx);
     spawn(cx, async (cx) => {
       await this.change(cx, (list) => (list.some((x) => x.id === d.id) ? list.map((x) => (x.id === d.id ? d : x)) : [...list, d]));
-      this.back(cx);
     });
   }
 

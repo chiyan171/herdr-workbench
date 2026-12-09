@@ -713,7 +713,7 @@ export async function createItem(provider, { title, body = "", base = "", draft 
     if (base.trim()) args.push("--base", base.trim());
     if (draft) args.push("--draft");
     if (repo) args.push("--repo", repo);
-    const out = await runCli("github", args, { cwd, on, timeout: 45000 });
+    const out = await runCli("github", args, { cwd, on, timeout: 45000, localOnly: false });
     clearForgeCache("list:github:");
     return out.trim();
   }
@@ -721,7 +721,7 @@ export async function createItem(provider, { title, body = "", base = "", draft 
   if (base.trim()) args.push("--target-branch", base.trim());
   if (draft) args.push("--draft");
   if (repo) args.push("-R", repo);
-  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000 });
+  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false });
   clearForgeCache("list:gitlab:");
   return out.trim();
 }

@@ -58,6 +58,11 @@ export default class BranchPicker {
     });
   }
 
+  close() {
+    this.input?.release?.();
+    this.scroll?.release?.();
+  }
+
   match(query) {
     const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
     this.matches = this.refs.filter((row) => words.every((word) => row.name.toLowerCase().includes(word)));
@@ -93,6 +98,7 @@ export default class BranchPicker {
     const active = rows[selected];
     const action = this.review ? "compare" : active?.checkedOut && !active.current ? "go to checkout" : "switch";
     return v_flex().id("git-branch-picker").key_context("GitBranchPicker").size_full().min_h(0).items_stretch().p(14).gap(8).bg(t.popover).text_color(t.foreground)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(this.id); cx.stop_propagation(); } })
       .child(div().truncate().font_semibold().child(this.review ? "Review " + label(this.target.branch) : "Switch branch"))
       .child(Input.new(this.input).w_full().h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background))
       .child(div().flex_1().min_h(0).relative()

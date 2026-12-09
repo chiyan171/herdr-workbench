@@ -124,22 +124,36 @@ export default class Menu {
     this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
     this.handle.focus();
-    const menu = props()?.menu;
+    const p = props() ?? {};
+    this.overlay = p.overlay;
+    const menu = p.menu;
+    const preserve = (fn) => {
+      const prevChoices = rows(menu ?? {}, this.apps, this.diffInstalled, this.docviewInstalled).filter((r) => r.act);
+      const curLabel = prevChoices[this.at]?.label;
+      fn();
+      const nextChoices = rows(menu ?? {}, this.apps, this.diffInstalled, this.docviewInstalled).filter((r) => r.act);
+      const idx = curLabel ? nextChoices.findIndex((r) => r.label === curLabel) : -1;
+      this.at = idx >= 0 ? idx : Math.min(this.at, Math.max(0, nextChoices.length - 1));
+    };
     if (menu?.tab && menu.diff) cx.spawn(async (cx) => {
-      this.diffInstalled = await readTextFile(`${appHome()}/mods/${DIFF}/mod.json`).then(text => text != null, () => false);
-      this.at = 0;
+      const ok = await readTextFile(`${appHome()}/mods/${DIFF}/mod.json`).then(text => text != null, () => false);
+      preserve(() => { this.diffInstalled = ok; });
       cx.notify();
     });
     if (menu?.tab && !menu.dir && menu.path && DOCVIEW_EXT.test(menu.path)) cx.spawn(async (cx) => {
-      this.docviewInstalled = await readTextFile(`${appHome()}/mods/${DOCVIEW}/mod.json`).then(text => text != null, () => false);
-      this.at = 0;
+      const ok = await readTextFile(`${appHome()}/mods/${DOCVIEW}/mod.json`).then(text => text != null, () => false);
+      preserve(() => { this.docviewInstalled = ok; });
       cx.notify();
     });
     if (menu && !menu.on) cx.spawn(async (cx) => {
-      this.apps = await external.load(menu.on);
-      this.at = 0;
+      const apps = await external.load(menu.on);
+      preserve(() => { this.apps = apps; });
       cx.notify();
     });
+  }
+
+  close() {
+    this.scroll = null;
   }
 
   render() {
@@ -164,6 +178,7 @@ export default class Menu {
             .gap(9)
             .rounded(7)
             .items_center()
+            .cursor_pointer()
             .text_color(t.foreground)
             .when(choices[this.at] === r, (el) => el.bg(t.selected))
             .hover((s) => s.bg(t.hover))

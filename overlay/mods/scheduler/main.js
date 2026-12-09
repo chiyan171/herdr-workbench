@@ -15,8 +15,8 @@ import { mkdir, readFile, unlink } from "fs/promises";
 import {
   AGENT_OPTIONS, REASONING_LEVELS, SCHEDULE_PRESETS, SESSION_MODES, WEEKDAY_LABELS,
   agentInfo, buildInteractiveResumeArgv, computeNextRuns, describeSchedule,
-  formatCountdown, formatRunTime, parseDaysOfMonthText, parseTimesText,
-  parseWindowsText, validateSchedule,
+  formatCountdown, formatRunTime, parseDaysOfMonthText, parseOnceTimestamp,
+  parseTimesText, parseWindowsText, validateSchedule,
 } from "./schedule-engine.js";
 import {
   AGENT_LABELS, buildModelCatalog, detectSessionAgent, findMatchingWriter,
@@ -203,6 +203,17 @@ export default class SchedulerView extends View {
     this.selectedId = null;
     this.runs = [];
     this.runsLoading = false;
+    this.runsReqSeq = 0;
+    this.lastRunMeta = "";
+    this.saving = false;
+    this.busyIds = new Set();
+    this.confirmAction = null; // { kind: "delete" | "reset", job }
+    this.undoJob = null; // { job, trashedLog }
+    this.jobQuery = "";
+    this.previewCache = null;
+    this.leftWidth = Number(localStorage.getItem("sched.leftW")) || null;
+    this.colDragging = null;
+    this.instanceId = Math.random().toString(36).slice(2, 7);
 
     // Editor form state
     this.draft = null;
@@ -214,6 +225,8 @@ export default class SchedulerView extends View {
     this.suppressModelInput = false;
     this.existingSessions = [];
     this.sessionsLoaded = false;
+    this.edJobSearch = InputState.new({ placeholder: "筛选定时任务…" });
+    this.edJobSearch.on("change", (_e, cx) => { this.jobQuery = this.edJobSearch.value(); cx.notify(); });
     this.edName = InputState.new({ placeholder: "例如：每日 PR 巡检 / 晨报汇总" });
     this.edCwd = InputState.new({ placeholder: "项目目录绝对路径（留空则使用家目录）" });
     this.edModelCustom = InputState.new({ placeholder: "自定义模型 ID（留空则使用上方所选模型或 CLI 默认）" });
@@ -254,41 +267,103 @@ export default class SchedulerView extends View {
     });
   }
 
-  refresh(cx, { silent = false } = {}) {
-    if (checking()) return;
+  close() {
+    this.listScroll = null;
+    this.runsScroll = null;
+    this.edJobSearch = null;
+    this.edName = null;
+    this.edPrompt = null;
+    this.edCwd = null;
+    this.edWindows = null;
+    this.edStep = null;
+    this.edTimes = null;
+    this.edDays = null;
+    this.edOnce = null;
+    this.edCron = null;
+    this.edPrecheck = null;
+    this.edModelCustom = null;
+  }
+
+  scheduleUndoDismiss(cx) {
+    const seq = (this.undoSeq = (this.undoSeq || 0) + 1);
     cx.spawn(async (cx) => {
-      if (!silent) { this.loading = true; this.error = null; cx.notify(); }
-      try {
-        const res = await daemonReq("GET", "/jobs", null, true, (ms) => cx.sleep(ms));
-        this.jobs = Array.isArray(res?.jobs) ? res.jobs : [];
-        if (res?.launchAgent) this.launchAgent = res.launchAgent;
-        this.error = null;
-        if (this.selectedId && !this.jobs.some((j) => j.id === this.selectedId)) {
-          this.selectedId = this.jobs[0]?.id ?? null;
-        }
-      } catch (e) {
-        if (!silent || !this.jobs.length) this.error = String(e?.message ?? e);
-      } finally {
-        this.loading = false;
+      await cx.sleep(8000);
+      if (this.undoSeq === seq && this.undoJob) {
+        this.undoJob = null;
         cx.notify();
       }
     });
   }
 
-  loadRuns(jobId, cx) {
+  refresh(cx, { silent = false } = {}) {
+    if (checking()) return;
+    cx.spawn(async (cx) => {
+      if (!silent) { this.loading = true; this.error = null; cx.notify(); }
+      let changed = !silent;
+      try {
+        const res = await daemonReq("GET", "/jobs", null, true, (ms) => cx.sleep(ms));
+        const nextJobs = Array.isArray(res?.jobs) ? res.jobs : [];
+        const nextLa = res?.launchAgent ?? this.launchAgent;
+        const fp = JSON.stringify([nextJobs, nextLa]);
+        if (fp !== this.lastJobsFp) {
+          this.lastJobsFp = fp;
+          changed = true;
+        }
+        this.jobs = nextJobs;
+        if (res?.launchAgent) this.launchAgent = res.launchAgent;
+        if (this.error) { this.error = null; changed = true; }
+        if (this.selectedId && !this.jobs.some((j) => j.id === this.selectedId)) {
+          this.selectedId = this.jobs[0]?.id ?? null;
+          this.runs = [];
+          changed = true;
+        }
+        const activeJob = this.jobs.find((j) => j.id === this.selectedId) || this.jobs[0] || null;
+        if (activeJob) {
+          const metaSig = `${activeJob.id}:${activeJob.runCount || 0}:${activeJob.lastRunAt || 0}`;
+          const needInitialWideLoad = !this.selectedId && this.size && (this.size.width / (Number(settings()?.zoom) || 1)) >= WIDE_MIN;
+          if (needInitialWideLoad) {
+            this.selectedId = activeJob.id;
+            this.lastRunMeta = metaSig;
+            this.loadRuns(activeJob.id, cx, { switchView: false });
+          } else if (this.selectedId === activeJob.id && metaSig !== this.lastRunMeta) {
+            this.lastRunMeta = metaSig;
+            this.loadRuns(activeJob.id, cx, { switchView: false });
+          }
+        }
+      } catch (e) {
+        if (!silent || !this.jobs.length) { this.error = String(e?.message ?? e); changed = true; }
+      } finally {
+        this.loading = false;
+        if (changed) cx.notify();
+      }
+    });
+  }
+
+  loadRuns(jobId, cx, { switchView = true } = {}) {
+    const changed = this.selectedId !== jobId;
     this.selectedId = jobId;
-    this.view = "runs";
+    if (switchView) this.view = "runs";
+    if (changed) {
+      this.confirmAction = null;
+      this.runs = [];
+      this.runsScroll?.scroll_to_item?.(0);
+    }
+    const reqSeq = ++this.runsReqSeq;
     this.runsLoading = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
         const res = await daemonReq("POST", "/jobs/runs", { id: jobId, limit: 50 }, true, (ms) => cx.sleep(ms));
-        if (this.selectedId === jobId) this.runs = Array.isArray(res?.runs) ? res.runs : [];
+        if (reqSeq === this.runsReqSeq && this.selectedId === jobId) {
+          this.runs = Array.isArray(res?.runs) ? res.runs : [];
+        }
       } catch (e) {
-        notify({ title: "读取运行日志失败", body: String(e?.message ?? e), level: "error" });
+        if (reqSeq === this.runsReqSeq) notify({ title: "读取运行日志失败", body: String(e?.message ?? e), level: "error" });
       } finally {
-        this.runsLoading = false;
-        cx.notify();
+        if (reqSeq === this.runsReqSeq) {
+          this.runsLoading = false;
+          cx.notify();
+        }
       }
     });
   }
@@ -353,7 +428,7 @@ export default class SchedulerView extends View {
         : `当前 Agent 支持 (${AGENT_LABELS[activeTool] || activeTool})`)
       : null;
     const m = {
-      nonce: ++this.menuNonce,
+      nonce: `${this.instanceId}:${++this.menuNonce}`,
       sessionLabel: cat.sessionLabel ?? null,
       sectionTitle,
       currentWriters: cat.currentWriters ?? [],
@@ -406,7 +481,13 @@ export default class SchedulerView extends View {
           cx.notify();
           return;
         }
-        const r = await exec("hb", ["list", "--json", "--limit", "100"], { timeout: 6000 }).catch(() => null);
+        let hbBin = null;
+        const h = home();
+        for (const cand of ["/opt/homebrew/bin/hb", "/usr/local/bin/hb", `${h}/.cargo/bin/hb`, `${h}/.local/bin/hb`, "hb"]) {
+          const chk = await exec(cand, ["--version"], { timeout: 2000 }).catch(() => null);
+          if (chk?.code === 0) { hbBin = cand; break; }
+        }
+        const r = hbBin ? await exec(hbBin, ["--json", "--limit", "100"], { timeout: 6000 }).catch(() => null) : null;
         if (r?.code === 0 && r.stdout) {
           const parsed = JSON.parse(r.stdout);
           const list = Array.isArray(parsed) ? parsed : (parsed?.sessions ?? []);
@@ -462,7 +543,7 @@ export default class SchedulerView extends View {
       modelId: "",
       reasoningEffort: job.reasoningEffort || "",
       sessionMode: job.sessionMode || "single-session",
-      sessionBindMode: job.sessionBindMode === "existing" || Boolean(job.sessionId) ? "existing" : "new",
+      sessionBindMode: job.sessionBindMode === "existing" || (Boolean(job.sessionId) && Boolean(job.sessionInitialized)) ? "existing" : "new",
       sessionId: job.sessionId || null,
       yolo: job.yolo !== false,
       mode: job.schedule?.mode || "windows",
@@ -516,18 +597,32 @@ export default class SchedulerView extends View {
   }
 
   saveDraft(cx) {
-    if (!this.draft) return;
+    if (!this.draft || this.saving) return;
     const schedule = this.buildDraftSchedule();
     const err = validateSchedule(schedule);
     if (err) {
       notify({ title: "调度配置无效", body: err, level: "warning" });
       return;
     }
+    if (schedule.mode === "once") {
+      const ms = parseOnceTimestamp(schedule.at);
+      if (Number.isFinite(ms) && ms < Date.now() - 60000) {
+        notify({ title: "一次性时间已过期", body: "请选择未来的日期时间（YYYY-MM-DD HH:mm）。", level: "warning" });
+        return;
+      }
+    }
+    if (this.draft.sessionMode === "single-session" && this.draft.sessionBindMode === "existing" && !this.draft.sessionId) {
+      notify({ title: "未选择已有会话", body: "请在列表中选择一个已有会话，或切换为「创建新会话」。", level: "warning" });
+      return;
+    }
     const prompt = this.edPrompt.value().trim();
     if (!prompt) {
+      this.edPrompt.focus();
       notify({ title: "Prompt 不能为空", body: "请输入定时任务要发送给 Agent 的提示词。", level: "warning" });
       return;
     }
+    this.saving = true;
+    cx.notify();
     const payload = {
       id: this.draft.id || undefined,
       name: this.edName.value().trim() || "未命名定时任务",
@@ -555,77 +650,166 @@ export default class SchedulerView extends View {
         this.refresh(cx);
       } catch (e) {
         notify({ title: "保存失败", body: String(e?.message ?? e), level: "error" });
+      } finally {
+        this.saving = false;
+        cx.notify();
       }
     });
   }
 
   toggleJob(job, cx) {
+    if (this.busyIds.has(job.id)) return;
+    this.busyIds.add(job.id);
+    const prev = job.enabled;
+    job.enabled = !prev; // 1-frame Optimistic UI
+    cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await daemonReq("POST", "/jobs/toggle", { id: job.id }, true, (ms) => cx.sleep(ms));
-        this.refresh(cx, { silent: true });
+        await daemonReq("POST", "/jobs/toggle", { id: job.id, enabled: job.enabled }, true, (ms) => cx.sleep(ms));
+        this.lastJobsFp = JSON.stringify([this.jobs, this.launchAgent]);
       } catch (e) {
+        job.enabled = prev;
         notify({ title: "切换状态失败", body: String(e?.message ?? e), level: "error" });
+        cx.notify();
+      } finally {
+        this.busyIds.delete(job.id);
       }
     });
   }
 
   runOrStopJob(job, cx) {
+    if (this.busyIds.has(job.id)) return;
+    this.busyIds.add(job.id);
+    const wasRunning = Boolean(job.running);
+    job.running = !wasRunning; // 1-frame Optimistic UI
+    cx.notify();
     cx.spawn(async (cx) => {
       try {
-        if (job.running) {
+        if (wasRunning) {
           await daemonReq("POST", "/jobs/stop", { id: job.id }, true, (ms) => cx.sleep(ms));
           notify({ title: "已发送停止信号", body: job.name, level: "info", timeout: 2000 });
         } else {
           await daemonReq("POST", "/jobs/run", { id: job.id }, true, (ms) => cx.sleep(ms));
           notify({ title: "已触发立即执行", body: `${job.name}（同一会话内执行）`, level: "info", timeout: 2200 });
         }
-        this.refresh(cx, { silent: true });
+        this.lastJobsFp = JSON.stringify([this.jobs, this.launchAgent]);
       } catch (e) {
+        job.running = wasRunning;
         notify({ title: "执行失败", body: String(e?.message ?? e), level: "error" });
+        cx.notify();
+      } finally {
+        this.busyIds.delete(job.id);
       }
     });
   }
 
-  resetSession(job, cx) {
-    cx.spawn(async (cx) => {
-      try {
-        await daemonReq("POST", "/jobs/reset-session", { id: job.id, hideOld: true }, true, (ms) => cx.sleep(ms));
-        notify({ title: "已重置绑定会话", body: `${job.name} 下次执行将开启新会话，旧会话已自动归档隐藏。`, level: "info", timeout: 2600 });
-        this.refresh(cx, { silent: true });
-      } catch (e) {
-        notify({ title: "重置会话失败", body: String(e?.message ?? e), level: "error" });
-      }
-    });
+  executeConfirmedAction(cx) {
+    const act = this.confirmAction;
+    if (!act?.job) return;
+    this.confirmAction = null;
+    const job = act.job;
+    if (act.kind === "reset") {
+      const prevSid = job.sessionId;
+      const prevTurns = job.turnsInSession;
+      job.sessionId = null;
+      job.turnsInSession = 0;
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          await daemonReq("POST", "/jobs/reset-session", { id: job.id, hideOld: true }, true, (ms) => cx.sleep(ms));
+          notify({ title: "已重置绑定会话", body: `${job.name} 下次执行将开启新会话，旧会话已自动归档隐藏。`, level: "info", timeout: 2600 });
+          this.lastJobsFp = JSON.stringify([this.jobs, this.launchAgent]);
+        } catch (e) {
+          job.sessionId = prevSid;
+          job.turnsInSession = prevTurns;
+          notify({ title: "重置会话失败", body: String(e?.message ?? e), level: "error" });
+          cx.notify();
+        }
+      });
+    } else if (act.kind === "delete") {
+      // 1-frame synchronous Optimistic delete + Undo toast
+      const prevJobs = [...this.jobs];
+      const prevSelectedId = this.selectedId;
+      const prevRuns = this.runs;
+      const prevView = this.view;
+      const snapshot = { ...job };
+      this.jobs = this.jobs.filter((j) => j.id !== job.id);
+      if (this.selectedId === job.id) { this.selectedId = null; this.runs = []; this.view = "list"; }
+      this.undoJob = { job: snapshot, trashedLog: null };
+      this.scheduleUndoDismiss(cx);
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          const res = await daemonReq("POST", "/jobs/delete", { id: job.id }, true, (ms) => cx.sleep(ms));
+          if (this.undoJob?.job?.id === job.id && res?.trashedLog) {
+            this.undoJob.trashedLog = res.trashedLog;
+          }
+          this.lastJobsFp = JSON.stringify([this.jobs, this.launchAgent]);
+        } catch (e) {
+          this.jobs = prevJobs;
+          this.selectedId = prevSelectedId;
+          this.runs = prevRuns;
+          this.view = prevView;
+          this.undoJob = null;
+          notify({ title: "删除失败", body: String(e?.message ?? e), level: "error" });
+          cx.notify();
+        }
+      });
+    }
   }
 
-  deleteJob(job, cx) {
+  executeUndoDelete(cx) {
+    const u = this.undoJob;
+    if (!u?.job) return;
+    this.undoSeq = (this.undoSeq || 0) + 1;
+    this.undoJob = null;
+    const prevJobs = [...this.jobs];
+    const prevSelectedId = this.selectedId;
+    if (!this.jobs.some((j) => j.id === u.job.id)) {
+      this.jobs = [u.job, ...this.jobs];
+    }
+    this.selectedId = u.job.id;
+    cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await daemonReq("POST", "/jobs/delete", { id: job.id }, true, (ms) => cx.sleep(ms));
-        if (this.selectedId === job.id) { this.selectedId = null; this.view = "list"; }
-        this.refresh(cx, { silent: true });
+        await daemonReq("POST", "/jobs/restore", { job: u.job, trashedLog: u.trashedLog }, true, (ms) => cx.sleep(ms));
+        this.lastJobsFp = JSON.stringify([this.jobs, this.launchAgent]);
+        notify({ title: "已撤销删除", body: `已恢复定时任务「${u.job.name}」`, level: "success", timeout: 2400 });
       } catch (e) {
-        notify({ title: "删除失败", body: String(e?.message ?? e), level: "error" });
+        this.jobs = prevJobs;
+        this.selectedId = prevSelectedId;
+        this.undoJob = u;
+        this.scheduleUndoDismiss(cx);
+        notify({ title: "撤销失败", body: String(e?.message ?? e), level: "error" });
+        cx.notify();
       }
     });
   }
 
   toggleLaunchAgent(cx) {
+    if (this.laBusy) return;
+    this.laBusy = true;
+    const prev = this.launchAgent ? { ...this.launchAgent } : null;
     const next = !(this.launchAgent?.installed && this.launchAgent?.loaded);
+    if (this.launchAgent) this.launchAgent = { ...this.launchAgent, installed: next, loaded: next };
+    cx.notify();
     cx.spawn(async (cx) => {
       try {
         const res = await daemonReq("POST", "/launchagent", { enabled: next }, true, (ms) => cx.sleep(ms));
         if (res?.launchAgent) this.launchAgent = res.launchAgent;
+        this.lastJobsFp = JSON.stringify([this.jobs, this.launchAgent]);
         notify({
           title: next ? "已开启后台常驻自启" : "已关闭后台常驻自启",
           body: next ? "关闭 Herdr 窗口或重启 Mac 后定时任务仍会照常执行。" : "仅在 Herdr 运行期间执行定时任务。",
           level: "info",
           timeout: 3000,
         });
-        cx.notify();
       } catch (e) {
+        this.launchAgent = prev;
         notify({ title: "LaunchAgent 切换失败", body: String(e?.message ?? e), level: "error" });
+        cx.notify();
+      } finally {
+        this.laBusy = false;
       }
     });
   }
@@ -660,22 +844,31 @@ export default class SchedulerView extends View {
   }
 
   filteredJobs() {
-    if (this.scope !== "project") return this.jobs;
-    const cur = normalizeDir(activeSpaceFolder());
-    if (!cur) return this.jobs;
-    return this.jobs.filter((j) => {
-      const jc = normalizeDir(j.cwd);
-      return jc && (jc === cur || jc.startsWith(cur + "/") || cur.startsWith(jc + "/"));
-    });
+    let arr = this.jobs;
+    if (this.scope === "project") {
+      const cur = normalizeDir(activeSpaceFolder());
+      if (cur) {
+        arr = arr.filter((j) => {
+          const jc = normalizeDir(j.cwd);
+          return jc && (jc === cur || jc.startsWith(cur + "/") || cur.startsWith(jc + "/"));
+        });
+      }
+    }
+    const q = this.jobQuery.trim().toLowerCase();
+    if (q) {
+      arr = arr.filter((j) => `${j.name || ""} ${j.agent || ""} ${j.cwd || ""} ${j.prompt || ""} ${j.model || ""}`.toLowerCase().includes(q));
+    }
+    return arr;
   }
 
-  jobCard(t, job, rowW) {
+  jobCard(t, job) {
     const info = agentInfo(job.agent);
     const badgeColor = t[info.colorKey] ?? t.muted;
     const sel = this.selectedId === job.id;
     const statusMap = {
       ok: { text: "成功", color: t.ansi2 },
       error: { text: "失败", color: t.ansi1 },
+      timeout: { text: "超时", color: t.ansi1 },
       skipped_precheck: { text: "预检跳过", color: t.muted },
       skipped_overlap: { text: "重叠跳过", color: t.blocked },
     };
@@ -694,7 +887,7 @@ export default class SchedulerView extends View {
 
     return v_flex().w_full().min_w(0).h(CARD_H).flex_none()
       .px(10).py(8).gap(5).rounded(7).cursor_pointer().border_b(1).border_color(t.border)
-      .when(sel, (e) => e.bg(tint(t.selected, "88")))
+      .when(sel, (e) => e.bg(t.selected))
       .when(!sel, (e) => e.hover((x) => x.bg(t.hover)))
       // Row 1: enable badge + agent + name + status + countdown
       .child(h_flex().w_full().min_w(0).gap(5).items_center()
@@ -720,7 +913,11 @@ export default class SchedulerView extends View {
     if (!this.draft) return div().flex_1().p(16).text_size(12).text_color(t.dim).child("点击「+ 新建」创建定时任务，或从左侧选择任务。");
     const sched = this.buildDraftSchedule();
     const validErr = validateSchedule(sched);
-    const previewRuns = validErr ? [] : computeNextRuns(sched, Date.now(), 5);
+    const prevKey = `${JSON.stringify(sched)}:${Math.floor(Date.now() / 60000)}`;
+    if (this.previewCache?.key !== prevKey) {
+      this.previewCache = { key: prevKey, runs: validErr ? [] : computeNextRuns(sched, Date.now(), 5) };
+    }
+    const previewRuns = this.previewCache.runs;
 
     const pill = (id, label, on, fn) => h_flex().id(id).h(22).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(on, (e) => e.bg(tint(t.accent, "26")).text_color(t.accent).font_medium().border_1().border_color(tint(t.accent, "66")))
@@ -821,7 +1018,10 @@ export default class SchedulerView extends View {
               .child(pill("sc-sb-old", "选择已有会话", this.draft.sessionBindMode === "existing", () => { this.draft.sessionBindMode = "existing"; }))
               .when(Boolean(this.draft.sessionId), (x) => x.child(div().text_size(10.5).text_color(t.accent).child(`已选: ${String(this.draft.sessionId).slice(0, 10)}`))))
             .when(this.draft.sessionBindMode === "existing", (x) => x
-              .child(inputBox(this.edSessSearch))
+              .child(h_flex().w_full().h(26).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+                .child(Input.new(this.edSessSearch).flex_1().min_w(0).text_size(12).text_color(t.foreground))
+                .when(Boolean(this.edSessSearch.value()), (c) => c.child(div().id("sc-ss-clear").flex_none().px(3).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
+                  .on_click((_e, cx) => { this.edSessSearch.set_value(""); cx.notify(); }).child("✕"))))
               .child(matching.length === 0
                 ? div().px(6).py(4).text_size(11).text_color(t.dim).child(this.sessionsLoaded ? `暂无匹配的 ${agentInfo(this.draft.agent).label} 已有会话` : "正在加载已有会话列表…")
                 : v_flex().gap(3)
@@ -896,30 +1096,40 @@ export default class SchedulerView extends View {
         .child(div().text_size(13).font_semibold().child("暂无定时任务"))
         .child(div().text_size(12).text_color(t.muted).child("点击右上角「+ 新建」创建第一个定时任务。所有运行默认复用单一持久会话，不污染会话列表。"));
     }
-    const statusColor = (s) => s === "ok" ? t.ansi2 : s === "error" ? t.ansi1 : t.muted;
+    const statusColor = (s) => s === "ok" ? t.ansi2 : (s === "error" || s === "timeout") ? t.ansi1 : t.muted;
+    const statusLabel = (s) => s === "ok" ? "● 成功" : s === "error" ? "● 失败" : s === "timeout" ? "● 超时" : s === "skipped_precheck" ? "○ 预检跳过" : s === "skipped_overlap" ? "○ 重叠跳过" : `○ ${s}`;
+    const hasSessionOrTerm = Boolean(job.sessionId || job.liveTerminal);
+    const actionBtns = h_flex().gap(5).items_center().flex_wrap()
+      .child(h_flex().id("sc-rn-tog").flex_none().h(22).px(7).items_center().rounded(5).cursor_pointer().bg(job.enabled ? tint(t.ansi2, "22") : t.raised).text_size(11).text_color(job.enabled ? t.ansi2 : t.muted).hover((h) => h.bg(t.hover))
+        .on_click((_e, cx) => this.toggleJob(job, cx)).child(job.enabled ? "已启用" : "已暂停"))
+      .when(job.agent !== "shell" && hasSessionOrTerm, (e) => e.child(h_flex().id("sc-rn-open").flex_none().h(22).px(8).items_center().rounded(5).cursor_pointer().bg(tint(t.accent, "22")).text_size(11).text_color(t.accent).hover((h) => h.bg(tint(t.accent, "34")))
+        .on_click((_e, cx) => this.openJobSession(job, cx)).child("💬 打开会话")))
+      .when(hasSessionOrTerm, (e) => e.child(h_flex().id("sc-rn-rst").flex_none().h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => { this.confirmAction = { kind: "reset", job }; cx.notify(); }).child("↻ 重置")))
+      .child(h_flex().id("sc-rn-edit").flex_none().h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.openEditJob(job, cx)).child("✎ 编辑"))
+      .child(h_flex().id("sc-rn-run").flex_none().h(22).px(8).items_center().rounded(5).cursor_pointer()
+        .bg(job.running ? tint(t.ansi1, "22") : tint(t.ansi2, "22")).text_size(11).text_color(job.running ? t.ansi1 : t.ansi2)
+        .on_click((_e, cx) => this.runOrStopJob(job, cx)).child(job.running ? "■ 停止" : "▶ 立即运行"))
+      .child(h_flex().id("sc-rn-del").flex_none().h(22).px(7).items_center().rounded(5).cursor_pointer().bg(tint(t.ansi1, "16")).text_size(11).text_color(t.ansi1).hover((h) => h.bg(tint(t.ansi1, "2c")))
+        .on_click((_e, cx) => { this.confirmAction = { kind: "delete", job }; cx.notify(); }).child("删除"));
 
     return v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
-      .child(h_flex().flex_none().h(36).px(12).gap(6).items_center().border_b(1).border_color(t.border)
-        .when(!isWide, (e) => e.child(h_flex().id("sc-rn-back").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
-          .on_click((_e, cx) => { this.view = "list"; cx.notify(); }).child("← 返回")))
-        .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12.5).child(`${job.name} · 运行记录`))
-        .child(h_flex().id("sc-rn-tog").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(job.enabled ? tint(t.ansi2, "22") : t.raised).text_size(11).text_color(job.enabled ? t.ansi2 : t.muted)
-          .on_click((_e, cx) => this.toggleJob(job, cx)).child(job.enabled ? "已启用" : "已暂停"))
-        .when(job.agent !== "shell" && Boolean(job.sessionId), (e) => e.child(h_flex().id("sc-rn-open").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(tint(t.accent, "22")).text_size(11).text_color(t.accent)
-          .on_click((_e, cx) => this.openJobSession(job, cx)).child("💬 打开会话")))
-        .when(Boolean(job.sessionId), (e) => e.child(h_flex().id("sc-rn-rst").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
-          .on_click((_e, cx) => this.resetSession(job, cx)).child("↻ 重置")))
-        .child(h_flex().id("sc-rn-edit").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
-          .on_click((_e, cx) => this.openEditJob(job, cx)).child("✎ 编辑"))
-        .child(h_flex().id("sc-rn-run").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(tint(t.ansi2, "22")).text_size(11).text_color(t.ansi2)
-          .on_click((_e, cx) => this.runOrStopJob(job, cx)).child(job.running ? "■ 停止" : "▶ 立即运行"))
-        .child(h_flex().id("sc-rn-del").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.ansi1)
-          .on_click((_e, cx) => this.deleteJob(job, cx)).child("删除")))
-      // Summary strip
-      .child(v_flex().flex_none().px(12).py(8).gap(3).border_b(1).border_color(t.border).bg(tint(t.raised, "55"))
-        .child(div().text_size(11).text_color(t.muted).child(`调度: ${describeSchedule(job.schedule)}  |  目录: ${job.cwd || "~"}${job.model ? `  |  模型: ${job.model}` : ""}${job.reasoningEffort ? `  |  推理: ${job.reasoningEffort}` : ""}`))
-        .child(div().text_size(11).text_color(t.dim).child(`绑定会话: ${job.sessionId || "尚未创建"}  |  当前会话轮数: ${job.turnsInSession || 0}  |  累计运行: ${job.runCount || 0} 次`))
-        .when((job.nextRuns || []).length > 0, (e) => e.child(div().text_size(10.5).text_color(t.accent)
+      .child(isWide
+        ? h_flex().flex_none().px(12).py(6).gap(6).items_center().flex_wrap().border_b(1).border_color(t.border)
+          .child(div().flex_1().min_w(100).truncate().font_semibold().text_size(12.5).child(`${job.name} · 运行记录`))
+          .child(actionBtns)
+        : v_flex().flex_none().px(10).py(6).gap(6).border_b(1).border_color(t.border)
+          .child(h_flex().w_full().min_w(0).gap(6).items_center()
+            .child(h_flex().id("sc-rn-back").flex_none().h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
+              .on_click((_e, cx) => { this.view = "list"; this.confirmAction = null; cx.notify(); }).child("← 返回"))
+            .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12.5).child(job.name)))
+          .child(actionBtns))
+      // Summary Bento strip
+      .child(v_flex().flex_none().m(8).p(10).gap(4).rounded(8).border_1().border_color(t.border).bg(t.raised).shadow_xs()
+        .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.muted).child(`调度: ${describeSchedule(job.schedule)}  ·  目录: ${job.cwd || "~"}${job.model ? `  ·  模型: ${job.model}` : ""}${job.reasoningEffort ? `  ·  推理: ${job.reasoningEffort}` : ""}`))
+        .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.dim).child(`绑定会话: ${job.sessionId || job.liveTerminal || "尚未创建"}  ·  轮数: ${job.turnsInSession || 0}  ·  累计: ${job.runCount || 0} 次`))
+        .when((job.nextRuns || []).length > 0, (e) => e.child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.accent)
           .child(`下次触发: ${job.nextRuns.slice(0, 3).map(formatRunTime).join("  ·  ")}`))))
       // Runs list
       .child(this.runsLoading
@@ -934,7 +1144,7 @@ export default class SchedulerView extends View {
                   const r = this.runs[i];
                   out.push(v_flex().w_full().min_w(0).h(RUN_ROW_H).flex_none().px(12).py(6).gap(3).border_b(1).border_color(t.border)
                     .child(h_flex().gap(8).items_center()
-                      .child(div().flex_none().text_size(11).font_semibold().text_color(statusColor(r.status)).child(r.status === "ok" ? "● 成功" : r.status === "error" ? "● 失败" : `○ ${r.status}`))
+                      .child(div().flex_none().text_size(11).font_semibold().text_color(statusColor(r.status)).child(statusLabel(r.status)))
                       .child(div().flex_none().text_size(10.5).text_color(t.muted).child(formatRunTime(r.ts)))
                       .child(div().flex_none().text_size(10).text_color(t.dim).child(`${((r.durationMs || 0) / 1000).toFixed(1)}s`))
                       .when(r.manual, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.dim).child("手动")))
@@ -949,13 +1159,14 @@ export default class SchedulerView extends View {
   render(cx) {
     if (this.popup) return this.popup.render(cx);
     const pendingPick = shared(MODEL_PICK_KEY);
-    if (pendingPick && !this.takingPick && pendingPick.nonce === this.menuNonce && Date.now() - (pendingPick.at ?? 0) < 10000) {
+    const expectedNonce = `${this.instanceId}:${this.menuNonce}`;
+    if (pendingPick && !this.takingPick && pendingPick.nonce === expectedNonce && Date.now() - (pendingPick.at ?? 0) < 10000) {
       this.takingPick = true;
       cx.spawn(async (cx) => {
         await cx.sleep(0);
         try {
           const p = shared(MODEL_PICK_KEY);
-          if (p && p.nonce === this.menuNonce) {
+          if (p && p.nonce === expectedNonce) {
             setShared(MODEL_PICK_KEY, null);
             this.applyModelPick(p);
           }
@@ -969,6 +1180,8 @@ export default class SchedulerView extends View {
     const zoom = Number(settings()?.zoom) || 1;
     const wide = (this.size?.width ?? 0) / zoom;
     const isWide = wide >= WIDE_MIN;
+    const compactHeader = wide > 0 && wide < 400;
+    const curLeftW = Math.max(260, Math.min(540, Math.min(wide - 320, this.leftWidth || LEFT_W)));
     const list = this.filteredJobs();
     const activeCount = this.jobs.filter((j) => j.enabled).length;
     const laOn = Boolean(this.launchAgent?.installed && this.launchAgent?.loaded);
@@ -980,50 +1193,65 @@ export default class SchedulerView extends View {
       .child(label)
       .when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
 
-    const header = h_flex().flex_none().h(36).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+    const header = h_flex().flex_none().h(36).px(10).gap(5).items_center().border_b(1).border_color(t.border)
       .child(svg("mods/scheduler/scheduler.svg").size(14).flex_none().text_color(t.accent))
       .child(div().font_semibold().text_size(13).child("定时任务"))
-      .child(div().flex_none().px(6).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(`${activeCount}/${this.jobs.length}`))
+      .child(div().flex_none().px(5).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10).text_color(t.muted).child(`${activeCount}/${this.jobs.length}`))
       .child(div().flex_1())
-      .when(Boolean(this.launchAgent?.supported), (e) => e.child(h_flex().id("sc-la").h(22).px(7).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
+      .when(Boolean(this.launchAgent?.supported), (e) => e.child(h_flex().id("sc-la").h(22).px(6).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
         .bg(laOn ? tint(t.ansi2, "1f") : t.raised).text_size(10.5).text_color(laOn ? t.ansi2 : t.muted)
         .tooltip("macOS LaunchAgent：开启后关闭 Herdr 窗口或重启电脑仍自动运行定时任务")
         .on_click((_e, cx) => this.toggleLaunchAgent(cx))
         .child(div().w(6).h(6).rounded(3).bg(laOn ? t.ansi2 : t.dim))
-        .child(laOn ? "后台自启: 开" : "后台自启: 关")))
-      .child(h_flex().id("sc-new").h(23).px(8).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
-        .on_click((_e, cx) => this.openNewEditor(cx)).child("+ 新建"))
+        .child(compactHeader ? (laOn ? "自启" : "未自启") : (laOn ? "后台自启: 开" : "后台自启: 关"))))
+      .child(h_flex().id("sc-new").h(23).px(7).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+        .on_click((_e, cx) => this.openNewEditor(cx)).child(compactHeader ? "+" : "+ 新建"))
       .child(h_flex().id("sc-ref").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => this.refresh(cx)).child(this.loading ? svg(CHROME("spinner")).size(12).spin(900) : "↻"))
-      .when(!this.standalone, (e) => e.child(h_flex().id("sc-wide").h(23).px(7).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .when(!this.standalone, (e) => e.child(h_flex().id("sc-wide").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("在宽屏独立标签页打开（左右双栏编辑与日志）")
-        .on_click(() => run("tabs-names.open-scheduler-tab")).child("↗ 宽屏")));
+        .on_click(() => run("tabs-names.open-scheduler-tab")).child(compactHeader ? "↗" : "↗ 宽屏")));
 
-    const listW = isWide ? LEFT_W : Math.max(240, wide - 4);
-    const listPane = v_flex().when(isWide, (e) => e.flex_none().w(LEFT_W).h_full().border_r(1).border_color(t.border)).when(!isWide, (e) => e.flex_1().h_full()).min_w(0).min_h(0).overflow_hidden()
-      .child(h_flex().flex_none().px(8).py(5).gap(4).border_b(1).border_color(t.border)
+    const listPane = v_flex().relative().when(isWide, (e) => e.flex_none().w(curLeftW).h_full().border_r(1).border_color(this.colDragging ? t.accent : t.border)).when(!isWide, (e) => e.flex_1().h_full()).min_w(0).min_h(0)
+      .child(h_flex().flex_none().px(8).py(5).gap(4).items_center().border_b(1).border_color(t.border)
         .child(pill("sc-sc-all", "全部任务", this.scope === "all", () => { this.scope = "all"; try { localStorage.setItem("sched.scope", "all"); } catch {} }, this.jobs.length))
-        .child(pill("sc-sc-prj", "当前项目", this.scope === "project", () => { this.scope = "project"; try { localStorage.setItem("sched.scope", "project"); } catch {} })))
+        .child(pill("sc-sc-prj", "当前项目", this.scope === "project", () => { this.scope = "project"; try { localStorage.setItem("sched.scope", "project"); } catch {} }))
+        .child(h_flex().flex_1().min_w(60).h(22).px(6).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
+          .child(Input.new(this.edJobSearch).flex_1().min_w(0).text_size(11).text_color(t.foreground))
+          .when(Boolean(this.jobQuery), (x) => x.child(div().id("sc-jq-clear").px(2).text_size(10).text_color(t.dim).cursor_pointer()
+            .on_click((_e, cx) => { this.jobQuery = ""; this.edJobSearch.set_value(""); cx.notify(); }).child("✕")))))
       .child(this.error && !this.jobs.length
-        ? div().flex_1().p(14).text_size(12).text_color(t.ansi1).child(this.error)
+        ? v_flex().flex_1().p(14).gap(8)
+          .child(div().text_size(12).text_color(t.ansi1).child(this.error))
+          .child(pill("sc-err-retry", "↻ 重试连接", true, (cx) => this.refresh(cx)))
+        : this.loading && !this.jobs.length
+          ? div().flex_1().p(14).text_size(12).text_color(t.dim).child("正在加载定时任务…")
         : list.length === 0
           ? v_flex().flex_1().p(16).gap(6)
-            .child(div().text_size(12.5).font_medium().text_color(t.muted).child("暂无定时任务"))
+            .child(div().text_size(12.5).font_medium().text_color(t.muted).child(this.jobQuery ? "未找到匹配任务" : (this.scope === "project" && this.jobs.length ? "当前项目暂无定时任务" : "暂无定时任务")))
             .child(div().text_size(11).text_color(t.dim).child("支持单一持久会话、非连续多时段、自定义星期/日期与 Cron，点击「+ 新建」开始。"))
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
             .child(div().absolute().inset_0()
               .child(v_virtual_list("sc-jobs-vlist", list.length, CARD_H, (i) => list[i].id, (range) => {
                 const out = [];
                 for (let i = range.start; i < Math.min(list.length, range.end); i++) {
-                  out.push(this.jobCard(t, list[i], listW - 6));
+                  out.push(this.jobCard(t, list[i]));
                 }
                 return out;
               }).track_scroll(this.listScroll).size_full().on_item_click((id, cx) => this.loadRuns(id, cx))))
-            .child(Scrollbar.vertical("sc-jobs-vlist").viewport_from_layout().absolute().inset_0()));
+            .child(Scrollbar.vertical("sc-jobs-vlist").viewport_from_layout().absolute().inset_0()))
+      .when(isWide, (e) => e.child(div().id("sc-left-split").absolute().top(0).bottom(0).right(-4).w(7).cursor_col_resize()
+        .hover((s) => s.bg(tint(t.accent, "35")))
+        .on_mouse_down("left", (ev, cx) => {
+          cx.stop_propagation();
+          if (ev.click_count > 1) { this.leftWidth = null; try { localStorage.removeItem("sched.leftW"); } catch {} this.colDragging = null; cx.notify(); return; }
+          this.colDragging = { x: ev.position.x, from: curLeftW };
+          cx.notify();
+        })));
 
     const rightPane = this.view === "edit" ? this.editorPane(t, isWide) : this.runsPane(t, isWide);
 
-    return v_flex().id("scheduler").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
+    return v_flex().id("scheduler").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
         if (this.size?.width === size.width && this.size?.height === size.height) return;
@@ -1031,11 +1259,60 @@ export default class SchedulerView extends View {
         cx.notify();
       })
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.view !== "list") { this.view = "list"; cx.stop_propagation(); cx.notify(); }
+        if (e.key === "escape") {
+          if (this.confirmAction) { this.confirmAction = null; cx.stop_propagation(); cx.notify(); }
+          else if (this.view !== "list") { this.view = "list"; cx.stop_propagation(); cx.notify(); }
+        }
       })
+      .when(Boolean(this.colDragging), (e) => e
+        .on_window_mouse_move((m, cx) => {
+          if (!this.colDragging) return;
+          if (m.pressed_button !== "left") { this.colDragging = null; cx.notify(); return; }
+          const want = this.colDragging.from + (m.position.x - this.colDragging.x) / zoom;
+          this.leftWidth = Math.max(260, Math.min(540, Math.min(wide - 320, Math.round(want))));
+          cx.notify();
+        })
+        .on_window_mouse_up("left", (_m, cx) => {
+          if (this.leftWidth) try { localStorage.setItem("sched.leftW", String(this.leftWidth)); } catch {}
+          this.colDragging = null;
+          cx.notify();
+        }))
       .child(header)
       .child(isWide
         ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch().child(listPane).child(rightPane)
-        : (this.view === "edit" ? this.editorPane(t, false) : this.view === "runs" ? this.runsPane(t, false) : listPane));
+        : (this.view === "edit" ? this.editorPane(t, false) : this.view === "runs" ? this.runsPane(t, false) : listPane))
+      // Floating Confirm Modal (absolute centered overlay, ZERO layout shift + click-through guard)
+      .when(Boolean(this.confirmAction), (e) => e.child(div().id("sc-cfm-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
+        .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.confirmAction = null; cx.notify(); })
+        .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+        .child(v_flex().id("sc-cfm-card").w(350).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(tint(t.ansi1, "55")).shadow_md()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+          .child(div().text_size(13).font_semibold().text_color(t.foreground)
+            .child(this.confirmAction.kind === "delete" ? "确认删除定时任务？" : "确认重置绑定会话？"))
+          .child(div().text_size(11.5).text_color(t.muted)
+            .child(this.confirmAction.kind === "delete"
+              ? `任务「${this.confirmAction.job.name}」将被移除，删除后底部可一键撤销恢复。`
+              : `任务「${this.confirmAction.job.name}」下次运行将开启全新会话，旧会话自动归档隐藏。`))
+          .child(h_flex().pt(4).gap(8).justify_end()
+            .child(h_flex().id("sc-cfm-no").h(25).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11.5).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.confirmAction = null; cx.notify(); }).child("取消"))
+            .child(h_flex().id("sc-cfm-ok").h(25).px(12).items_center().rounded(6).cursor_pointer().bg(t.ansi1).text_size(11.5).font_semibold().text_color(t.background).hover((h) => h.bg(tint(t.ansi1, "dd")))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.executeConfirmedAction(cx); }).child(this.confirmAction.kind === "delete" ? "确认删除" : "确认重置"))))))
+      // Floating Undo Toast (absolute bottom, ZERO layout shift + click-through guard)
+      .when(Boolean(this.undoJob), (e) => e.child(h_flex().id("sc-undo-toast").absolute().bottom(14).left(0).right(0).justify_center().px(12)
+        .child(h_flex().max_w(460).px(12).h(36).gap(10).items_center().rounded(10).bg(t.popover).border_1().border_color(tint(t.accent, "55")).shadow_md()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+          .child(div().flex_none().w(7).h(7).rounded(4).bg(t.accent))
+          .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(`已删除定时任务「${this.undoJob.job.name}」`))
+          .child(h_flex().id("sc-undo-ok").h(23).px(9).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => { cx.stop_propagation(); this.executeUndoDelete(cx); }).child("↩ 撤销"))
+          .child(div().id("sc-undo-x").px(4).flex_none().cursor_pointer().text_size(11).text_color(t.dim).hover((h) => h.text_color(t.foreground))
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => { cx.stop_propagation(); this.undoSeq = (this.undoSeq || 0) + 1; this.undoJob = null; cx.notify(); }).child("✕")))));
   }
 }

@@ -10,11 +10,14 @@ import {
   buildSessionRows,
   buildShellResumeArgv,
   buildSpacePickerItems,
+  collectSessionsForProjects,
   collectVisibleSessionKeys,
+  computeSessionLayout,
   detectLiveSessionIds,
   extractClaudeMetaFromLines,
   extractCodexMetaFromLines,
   extractPreviewTurnsFromLines,
+  groupSpacePickerItems,
   isAutomatedHelperPrompt,
   isDirMatch,
   isEphemeralDir,
@@ -535,4 +538,239 @@ test("SM12: Space Picker mirrors left sidebar folders, honors manual targetSpace
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// SM13: Resizable 3-pane layout invariants, batch project deletion with live protection, full unclipped grouped Space picker, and Undo restore E2E
+test("SM13: computeSessionLayout, batch project deletion, groupSpacePickerItems conservation, and delete->restore Undo E2E", async () => {
+  // 1. 300 randomized viewport & drag-width trials for computeSessionLayout
+  const rng = makeRng(9113);
+  for (let i = 0; i < 300; i++) {
+    const wide = 320 + Math.floor(rng() * 2080);
+    const wantL = -50 + Math.floor(rng() * 900);
+    const wantD = -50 + Math.floor(rng() * 900);
+    const lay = computeSessionLayout(wide, wantL, wantD);
+    assert.ok(lay.leftWidth >= 180 && lay.leftWidth <= 420);
+    assert.ok(lay.detailWidth >= 300 && lay.detailWidth <= 640);
+    if (lay.isThreePane) {
+      assert.ok(lay.centerWidth >= 280, `3-pane centerWidth starved: ${lay.centerWidth} at wide=${wide}`);
+      assert.equal(lay.leftWidth + lay.detailWidth + lay.centerWidth, wide);
+    } else if (lay.isWide) {
+      assert.ok(lay.centerWidth >= 280, `2-pane centerWidth starved: ${lay.centerWidth} at wide=${wide}`);
+    }
+  }
+
+  // 2. collectSessionsForProjects + partitionBatchDelete across 100 random multi-project sets
+  const projDirs = ["/home/dev/p1", "/home/dev/p2", "/home/dev/p3", "/home/dev/p4"];
+  const allSessions = Array.from({ length: 24 }, (_, i) => ({
+    id: `ps_${i}`,
+    agent: i % 2 === 0 ? "claude" : "codex",
+    directory: projDirs[i % projDirs.length],
+    archived: i % 7 === 0,
+  }));
+  const liveIds = new Set(["ps_0", "ps_5"]);
+  for (let t = 0; t < 100; t++) {
+    const pickedDirs = projDirs.filter(() => rng() > 0.5);
+    const collected = collectSessionsForProjects(pickedDirs, allSessions);
+    const { deletable, skippedLive } = partitionBatchDelete(new Set(collected.map(sessionItemKey)), allSessions, liveIds);
+    for (const d of deletable) assert.equal(liveIds.has(d.id), false, "live session must NEVER be deleted via project batch delete");
+    assert.equal(deletable.length + skippedLive.length, collected.length);
+  }
+
+  // 3. groupSpacePickerItems conserves 100% of items (zero clipping/loss) across 19 Spaces
+  const mockSpaces = Array.from({ length: 19 }, (_, i) => ({
+    id: `sp_${i}`,
+    name: `Space ${i}`,
+    folder: `/home/dev/s${i}`,
+    groupName: i < 5 ? "Records" : (i < 14 ? "Workspace" : (i < 18 ? "Other" : "")),
+    active: i === 18,
+    matchedDir: false,
+  }));
+  const groups = groupSpacePickerItems(mockSpaces);
+  assert.equal(groups.length, 4);
+  assert.equal(groups.reduce((n, g) => n + g.items.length, 0), 19, "ALL 19 spaces must be preserved with zero loss");
+  assert.deepEqual(groups.map((g) => g.group), ["Records", "Workspace", "Other", "独立 Space"]);
+
+  // 4. Isolated E2E of delete -> restore (Undo Pattern!)
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-undo-e2e-"));
+  const fakeHome = path.join(tmp, "home");
+  const claudeProj = path.join(fakeHome, ".claude", "projects", "-home-dev-p1");
+  const overridesPath = path.join(tmp, "overrides.json");
+  const cachePath = path.join(tmp, "cache.json");
+  const trashDir = path.join(tmp, "trash");
+  fs.mkdirSync(claudeProj, { recursive: true });
+  const fp = path.join(claudeProj, "u_999.jsonl");
+  const rawBody = JSON.stringify({ type: "user", cwd: "/home/dev/p1", message: { content: "keep me safe" } }) + "\n";
+  fs.writeFileSync(fp, rawBody, "utf8");
+  try {
+    const delRes = await applySessionOp({
+      overridesPath, cachePath, action: "delete",
+      payload: { items: [{ agent: "claude", id: "u_999" }], trashDir },
+      homeDir: fakeHome,
+    });
+    assert.equal(delRes.ok, true);
+    assert.equal(fs.existsSync(fp), false, "deleted file must move to trash");
+    assert.equal(delRes.movedTrashFiles.length, 1);
+
+    const undoRes = await applySessionOp({
+      overridesPath, cachePath, action: "restore",
+      payload: { items: [{ agent: "claude", id: "u_999" }], movedTrashFiles: delRes.movedTrashFiles },
+      homeDir: fakeHome,
+    });
+    assert.equal(undoRes.ok, true);
+    assert.equal(fs.existsSync(fp), true, "undo restore must move file back to original path");
+    assert.equal(fs.readFileSync(fp, "utf8"), rawBody, "restored file must match byte-for-byte");
+    assert.equal(Boolean(JSON.parse(fs.readFileSync(overridesPath, "utf8")).deleted["claude:u_999"]), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// SM14: <USER_REQUEST> unwrapping, lossless Antigravity soft-delete + Undo metadata restore, and cache.json ts=0 invalidation
+test("SM14: cleanSessionTitle unwraps USER_REQUEST and session-ops preserves metadata on soft-delete -> restore", async () => {
+  const { cleanSessionTitle } = await import("../overlay/mods/session-manager/core.js");
+  assert.equal(
+    cleanSessionTitle("<USER_REQUEST>\n修复会话详情预览\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nfoo: bar\n</ADDITIONAL_METADATA>"),
+    "修复会话详情预览",
+  );
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sm14-"));
+  const fakeHome = path.join(tmp, "home");
+  const overridesPath = path.join(tmp, "overrides.json");
+  const cachePath = path.join(tmp, "cache.json");
+  fs.writeFileSync(cachePath, JSON.stringify({ ts: Date.now(), sessions: [] }), "utf8");
+  try {
+    await applySessionOp({ overridesPath, cachePath, action: "rename", payload: { items: [{ agent: "antigravity", id: "conv-1" }], title: "自定义标题" }, homeDir: fakeHome });
+    await applySessionOp({ overridesPath, cachePath, action: "archive", payload: { items: [{ agent: "antigravity", id: "conv-1" }] }, homeDir: fakeHome });
+    await applySessionOp({ overridesPath, cachePath, action: "delete", payload: { items: [{ agent: "antigravity", id: "conv-1" }], trashDir: path.join(tmp, "trash") }, homeDir: fakeHome });
+    assert.equal(JSON.parse(fs.readFileSync(cachePath, "utf8")).ts, 0, "cache.json ts must be invalidated to 0");
+    const ovDel = JSON.parse(fs.readFileSync(overridesPath, "utf8"));
+    assert.ok(ovDel.deleted["antigravity:conv-1"]);
+    assert.equal(ovDel.deletedMeta["antigravity:conv-1"]?.title, "自定义标题");
+
+    await applySessionOp({ overridesPath, cachePath, action: "restore", payload: { items: [{ agent: "antigravity", id: "conv-1" }] }, homeDir: fakeHome });
+    const ovRest = JSON.parse(fs.readFileSync(overridesPath, "utf8"));
+    assert.equal(Boolean(ovRest.deleted["antigravity:conv-1"]), false);
+    assert.equal(ovRest.titles["antigravity:conv-1"], "自定义标题");
+    assert.ok(ovRest.archived["antigravity:conv-1"]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// SM15: Zero-CLS delete state machine (canDeleteSession, nextDetailKeyAfterDelete, mergeUndoState, 3-delete -> 1-undo E2E)
+test("SM15: nextDetailKeyAfterDelete auto-advances across 200 random lists, mergeUndoState accumulates deletes, and single restore recovers all 3 files", async () => {
+  const { canDeleteSession, nextDetailKeyAfterDelete, mergeUndoState } = await import("../overlay/mods/session-manager/core.js");
+
+  // 1. canDeleteSession blocks live sessions and allows non-live sessions
+  const liveSet = new Set(["s1"]);
+  assert.equal(canDeleteSession({ id: "s1", agent: "claude" }, liveSet), false);
+  assert.equal(canDeleteSession({ id: "s2", agent: "claude" }, liveSet), true);
+  assert.equal(canDeleteSession(null, liveSet), false);
+
+  // 2. nextDetailKeyAfterDelete across 200 randomized row lists & delete subsets
+  const rng = makeRng(9115);
+  for (let t = 0; t < 200; t++) {
+    const count = 1 + Math.floor(rng() * 15);
+    const rows = [{ type: "section", key: "sec:today" }];
+    const keys = [];
+    for (let i = 0; i < count; i++) {
+      const s = { id: `d_${i}`, agent: i % 2 === 0 ? "claude" : "codex" };
+      rows.push({ type: "session", key: `sess:${s.agent}:${s.id}`, session: s });
+      keys.push(sessionItemKey(s));
+    }
+    const cur = keys[Math.floor(rng() * keys.length)];
+    const delSet = new Set(keys.filter(() => rng() < 0.45));
+    const next = nextDetailKeyAfterDelete(rows, delSet, cur);
+    if (!delSet.has(cur)) {
+      assert.equal(next, cur, "must keep currentDetailKey when not deleted");
+    } else {
+      assert.equal(delSet.has(next), false, "must NEVER return a deleted key");
+      const remaining = keys.filter((k) => !delSet.has(k));
+      if (!remaining.length) assert.equal(next, null);
+      else assert.ok(remaining.includes(next), "must return a surviving session key");
+    }
+  }
+  // Explicit forward -> backward fallback check
+  const fixedRows = ["a", "b", "c"].map((id) => ({ type: "session", session: { agent: "claude", id } }));
+  assert.equal(nextDetailKeyAfterDelete(fixedRows, new Set(["claude:a"]), "claude:a"), "claude:b");
+  assert.equal(nextDetailKeyAfterDelete(fixedRows, new Set(["claude:c"]), "claude:c"), "claude:b");
+  assert.equal(nextDetailKeyAfterDelete(fixedRows, new Set(["claude:a", "claude:b", "claude:c"]), "claude:b"), null);
+
+  // 3. mergeUndoState accumulates sequential deletes and resets when kind switches
+  let u = null;
+  u = mergeUndoState(u, { kind: "delete", items: [{ agent: "claude", id: "1" }], movedTrashFiles: [{ from: "/a/1", to: "/t/1" }], label: "已删除 1 条会话" });
+  u = mergeUndoState(u, { kind: "delete", items: [{ agent: "claude", id: "2" }], movedTrashFiles: [{ from: "/a/2", to: "/t/2" }], label: "已删除 1 条会话" });
+  u = mergeUndoState(u, { kind: "delete", items: [{ agent: "claude", id: "2" }, { agent: "claude", id: "3" }], movedTrashFiles: [{ from: "/a/2", to: "/t/2" }, { from: "/a/3", to: "/t/3" }], label: "已删除 2 条会话" });
+  assert.equal(u.items.length, 3);
+  assert.equal(u.movedTrashFiles.length, 3);
+  assert.equal(u.label, "已删除 3 条会话");
+  const switched = mergeUndoState(u, { kind: "archive", items: [{ agent: "codex", id: "9" }], label: "已归档 1 条会话" });
+  assert.equal(switched.kind, "archive");
+  assert.equal(switched.items.length, 1);
+
+  // 4. Isolated E2E: 3 sequential deletes merged via mergeUndoState -> 1 single restore recovers all 3 files
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sm15-e2e-"));
+  const fakeHome = path.join(tmp, "home");
+  const claudeProj = path.join(fakeHome, ".claude", "projects", "-home-dev-p15");
+  const overridesPath = path.join(tmp, "overrides.json");
+  const cachePath = path.join(tmp, "cache.json");
+  const trashDir = path.join(tmp, "trash");
+  fs.mkdirSync(claudeProj, { recursive: true });
+  const files = ["s1", "s2", "s3"].map((id) => {
+    const fp = path.join(claudeProj, `${id}.jsonl`);
+    const body = JSON.stringify({ type: "user", cwd: "/home/dev/p15", message: { content: `msg-${id}` } }) + "\n";
+    fs.writeFileSync(fp, body, "utf8");
+    return { id, fp, body };
+  });
+  try {
+    let accUndo = null;
+    for (const f of files) {
+      const delRes = await applySessionOp({
+        overridesPath, cachePath, action: "delete",
+        payload: { items: [{ agent: "claude", id: f.id }], trashDir },
+        homeDir: fakeHome,
+      });
+      assert.equal(delRes.ok, true);
+      assert.equal(fs.existsSync(f.fp), false);
+      accUndo = mergeUndoState(accUndo, {
+        kind: "delete",
+        items: [{ agent: "claude", id: f.id }],
+        movedTrashFiles: delRes.movedTrashFiles,
+        label: "已删除 1 条会话",
+      });
+    }
+    assert.equal(accUndo.items.length, 3);
+    assert.equal(accUndo.movedTrashFiles.length, 3);
+
+    const restRes = await applySessionOp({
+      overridesPath, cachePath, action: "restore",
+      payload: { items: accUndo.items, movedTrashFiles: accUndo.movedTrashFiles },
+      homeDir: fakeHome,
+    });
+    assert.equal(restRes.ok, true);
+    for (const f of files) {
+      assert.equal(fs.existsSync(f.fp), true, `restored file must exist: ${f.id}`);
+      assert.equal(fs.readFileSync(f.fp, "utf8"), f.body);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 5. Static zero-flicker & anti-click-through invariants on session-manager/main.js
+  const smSrc = fs.readFileSync(new URL("../overlay/mods/session-manager/main.js", import.meta.url), "utf8");
+  assert.equal(smSrc.includes("this.prefetchDetail("), false, "must call loadDetailWithPrefetch, never nonexistent prefetchDetail");
+  assert.equal(smSrc.includes("sm-d-scroll-${"), false, "detail scroll container must use constant id('sm-d-scroll') to avoid GPUI subtree teardown flash");
+  assert.ok(smSrc.includes('id("sm-d-scroll")'), "detail scroll container must declare stable id('sm-d-scroll')");
+  assert.ok(smSrc.includes("overlayClickGuardUntil"), "floating overlays must guard sm-vlist against GPUI click-through");
+  assert.ok(smSrc.includes("guardOverlay(cx)"), "floating dock/toast/modals must stop_propagation on mouse_down/mouse_up/click");
+  assert.equal(smSrc.includes("async openSession("), false, "openSession must wrap async work in cx.spawn, never hold expired cx across await");
+  const delIdx = smSrc.indexOf("deleteSessionsImmediate(");
+  const delBody = smSrc.slice(delIdx, smSrc.indexOf("executeUndo(", delIdx));
+  assert.ok(delBody.indexOf("this.rebuildPrepared()") < delBody.indexOf('runSessionOp("delete"'), "deleteSessionsImmediate must apply optimistic state BEFORE async runSessionOp");
+  assert.equal(delBody.includes("nextDetailKeyAfterDelete("), false, "deleting a session must clear active detailKey to null rather than jumping into another session detail");
+  const archIdx = smSrc.indexOf("runBatchArchive(");
+  const archBody = smSrc.slice(archIdx, smSrc.indexOf("startRename(", archIdx));
+  assert.ok(archBody.includes("{ silent: true }"), "runBatchArchive must persist silently after 1-frame optimistic update");
+  const renIdx = smSrc.indexOf("commitRename(");
+  const renBody = smSrc.slice(renIdx, smSrc.indexOf("getPlan(", renIdx));
+  assert.ok(renBody.includes("{ silent: true }"), "commitRename must persist silently after 1-frame optimistic update");
 });

@@ -64,7 +64,7 @@ export default class Failure {
         if (e.key === "escape") { cx.stop_propagation(); closeOverlay(this.overlay); }
       })
       .child(h_flex().items_center().gap(8)
-        .child(div().flex_1().truncate().font_semibold().text_size(15).child(run.name || "Failed workflow"))
+        .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(15).child(run.name || "Failed workflow"))
         .child(button(t, "ci-web", "Open on GitHub", (cx) => cx.open_url(run.url)))
         .child(button(t, "ci-close", "Close", () => closeOverlay(this.overlay))))
       .when(this.jobs.length > 0, (el) => el.child(v_flex().id("ci-jobs").flex_none().h(Math.min(116, 27 * this.jobs.length)).overflow_y_scrollbar()
@@ -72,10 +72,10 @@ export default class Failure {
           .rounded(4).cursor_pointer().when(j.id === job?.id, (row) => row.bg(t.selected)).hover((row) => row.bg(t.hover))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => this.select(j, cx))
           .child(div().w(6).h(6).rounded(3).bg(t.blocked))
-          .child(div().flex_1().truncate().child(j.name))
+          .child(div().flex_1().min_w(0).truncate().child(j.name))
           .child(div().flex_none().text_color(t.muted).child(j.conclusion))))))
       .when(Boolean(job), (el) => el.child(h_flex().items_center().gap(6)
-        .child(div().flex_1().truncate().tooltip(job.steps.join("\n") || job.name).font_medium()
+        .child(div().flex_1().min_w(0).truncate().tooltip(job.steps.join("\n") || job.name).font_medium()
           .child(job.steps.join(" · ") || job.name))
         .when(Boolean(this.log), (row) => row.child(button(t, "ci-copy", this.copied ? "Copied" : "Copy log", (cx) => {
           cx.write_to_clipboard(this.log);

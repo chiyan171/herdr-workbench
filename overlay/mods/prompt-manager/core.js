@@ -1,0 +1,1080 @@
+// Pure, zero-dependency Prompt Manager core engine.
+// Runs identically in Herdr QuickJS and Node.js property tests.
+
+export const DEFAULT_CATEGORIES = [
+  { id: "alignment", label: "对齐与提问升级", description: "动手前复述对齐、跨行补齐行话、问题变深、去黑话与交接" },
+  { id: "architecture", label: "原型、重构与架构", description: "100x 性能重写、无损瘦身、多原型并行、骨架选型与代码考古" },
+  { id: "debug-review", label: "排障、测试与审阅", description: "历史 Bug 转属性测试、三件铁证修 Bug、实锤 Code Review" },
+  { id: "governance", label: "工程治理与去噪", description: "Agent 文档瘦身消融、重复坑焊进硬检查、清理临时变通" },
+  { id: "writing", label: "文档写作与方案攻防", description: "去 AI 味、唱反调条款、方案瘦身并揪出逻辑漏洞" },
+  { id: "general", label: "通用场景", description: "日常高频指令与未归类 Prompt" },
+];
+
+const RE_PRINCIPLE_ID = /^M-\d+/i;
+const RE_CJK = /[\u4e00-\u9fa5]/;
+const RE_WS = /\s+/g;
+const HAS_OWN = Object.prototype.hasOwnProperty;
+
+const cmpStr = (a, b) => {
+  const as = String(a ?? ""), bs = String(b ?? "");
+  const al = as.toLowerCase(), bl = bs.toLowerCase();
+  if (al < bl) return -1;
+  if (al > bl) return 1;
+  return as < bs ? -1 : as > bs ? 1 : 0;
+};
+
+const cmpIdLower = (a, b) => {
+  if (a._idLower < b._idLower) return -1;
+  if (a._idLower > b._idLower) return 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+};
+
+function sortComparator(sortBy) {
+  if (sortBy === "used") {
+    return (a, b) => (b.use_count - a.use_count) || (b.last_used_at - a.last_used_at) || (Number(b.pinned) - Number(a.pinned)) || cmpIdLower(a, b);
+  }
+  if (sortBy === "recent") {
+    return (a, b) => (b._updatedTs - a._updatedTs) || (b.last_used_at - a.last_used_at) || cmpIdLower(b, a);
+  }
+  return (a, b) => (Number(b.pinned) - Number(a.pinned)) || (b.use_count - a.use_count) || (b._updatedTs - a._updatedTs) || cmpIdLower(a, b);
+}
+
+function parseUpdatedTs(s) {
+  if (!s) return 0;
+  if (s.length === 10 && s.charCodeAt(4) === 45 && s.charCodeAt(7) === 45) {
+    const y = (s.charCodeAt(0) - 48) * 1000 + (s.charCodeAt(1) - 48) * 100 + (s.charCodeAt(2) - 48) * 10 + (s.charCodeAt(3) - 48);
+    const m = (s.charCodeAt(5) - 48) * 10 + (s.charCodeAt(6) - 48);
+    const d = (s.charCodeAt(8) - 48) * 10 + (s.charCodeAt(9) - 48);
+    if (y >= 0 && y <= 9999 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      const ts = Date.UTC(y, m - 1, d);
+      const dt = new Date(ts);
+      if (dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d) return ts;
+    }
+  }
+  return Date.parse(s) || 0;
+}
+
+export function todayIso(now = Date.now()) {
+  const d = new Date(now);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function slugifyCategoryId(label, existingIds = new Set()) {
+  const raw = String(label ?? "").trim().toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28);
+  let base = raw || "scene";
+  let id = base;
+  let n = 2;
+  while (existingIds.has(id) || id === "__ALL__") {
+    id = `${base}-${n++}`;
+  }
+  return id;
+}
+
+function lookupTemplateValue(values, key) {
+  if (key === "__proto__" || key === "constructor" || key === "prototype") return "";
+  if (!HAS_OWN.call(values, key)) return "";
+  const raw = values[key];
+  if (raw == null) return "";
+  const t = typeof raw;
+  if (t !== "string" && t !== "number" && t !== "boolean") return "";
+  return String(raw).trim();
+}
+
+function validBraceKey(src, start, end) {
+  const nb = src.indexOf("{", start);
+  if (nb !== -1 && nb < end) return "";
+  const ncb = src.indexOf("}", start);
+  if (ncb !== -1 && ncb < end) return "";
+  const nl = src.indexOf("\n", start);
+  if (nl !== -1 && nl < end) return "";
+  const inner = src.slice(start, end).trim();
+  return inner.length > 0 && inner.length <= 40 ? inner : "";
+}
+
+function validBracketKey(src, start, end) {
+  const nk = src.indexOf("【", start);
+  if (nk !== -1 && nk < end) return "";
+  const nl = src.indexOf("\n", start);
+  if (nl !== -1 && nl < end) return "";
+  const inner = src.slice(start, end).trim();
+  return inner.length > 0 && inner.length <= 40 ? inner : "";
+}
+
+// Extract unique placeholder variable names from {{var}} and 【var】 in first-appearance order.
+// Strictly O(N) even on adversarial nested/unclosed delimiters.
+export function extractVariables(text) {
+  const src = String(text ?? "");
+  if (!src) return [];
+  let nextB = src.indexOf("{{");
+  let nextK = src.indexOf("【");
+  if (nextB === -1 && nextK === -1) return [];
+
+  const out = [];
+  const seen = new Set();
+  let closeB = -2;
+  let closeK = -2;
+
+  while (nextB !== -1 || nextK !== -1) {
+    const isBrace = nextB !== -1 && (nextK === -1 || nextB < nextK);
+    if (isBrace) {
+      const i = nextB;
+      if (closeB !== -1 && closeB < i + 2) {
+        closeB = src.indexOf("}}", i + 2);
+      }
+      if (closeB === -1) {
+        nextB = -1;
+        continue;
+      }
+      const key = closeB > i + 2 ? validBraceKey(src, i + 2, closeB) : "";
+      if (key) {
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(key);
+        }
+        const after = closeB + 2;
+        nextB = src.indexOf("{{", after);
+        if (nextK !== -1 && nextK < after) nextK = src.indexOf("【", after);
+      } else {
+        nextB = src.indexOf("{{", i + 1);
+      }
+    } else {
+      const i = nextK;
+      if (closeK !== -1 && closeK < i + 1) {
+        closeK = src.indexOf("】", i + 1);
+      }
+      if (closeK === -1) {
+        nextK = -1;
+        continue;
+      }
+      const key = closeK > i + 1 ? validBracketKey(src, i + 1, closeK) : "";
+      if (key) {
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(key);
+        }
+        const after = closeK + 1;
+        nextK = src.indexOf("【", after);
+        if (nextB !== -1 && nextB < after) nextB = src.indexOf("{{", after);
+      } else {
+        nextK = src.indexOf("【", i + 1);
+      }
+    }
+  }
+  return out;
+}
+
+// Substitute filled {{var}} / 【var】 values cleanly while keeping unfilled/malformed placeholders intact.
+// Prototype-pollution safe and strictly O(N).
+export function renderPromptTemplate(text, values = {}) {
+  const src = String(text ?? "");
+  if (!src || !values || typeof values !== "object") return src;
+  let nextB = src.indexOf("{{");
+  let nextK = src.indexOf("【");
+  if (nextB === -1 && nextK === -1) return src;
+
+  let out = "";
+  let lastEmit = 0;
+  let closeB = -2;
+  let closeK = -2;
+
+  while (nextB !== -1 || nextK !== -1) {
+    const isBrace = nextB !== -1 && (nextK === -1 || nextB < nextK);
+    if (isBrace) {
+      const i = nextB;
+      if (closeB !== -1 && closeB < i + 2) {
+        closeB = src.indexOf("}}", i + 2);
+      }
+      if (closeB === -1) {
+        nextB = -1;
+        continue;
+      }
+      const key = closeB > i + 2 ? validBraceKey(src, i + 2, closeB) : "";
+      if (key) {
+        const val = lookupTemplateValue(values, key);
+        const after = closeB + 2;
+        if (val) {
+          out += src.slice(lastEmit, i) + val;
+          lastEmit = after;
+        }
+        nextB = src.indexOf("{{", after);
+        if (nextK !== -1 && nextK < after) nextK = src.indexOf("【", after);
+      } else {
+        nextB = src.indexOf("{{", i + 1);
+      }
+    } else {
+      const i = nextK;
+      if (closeK !== -1 && closeK < i + 1) {
+        closeK = src.indexOf("】", i + 1);
+      }
+      if (closeK === -1) {
+        nextK = -1;
+        continue;
+      }
+      const key = closeK > i + 1 ? validBracketKey(src, i + 1, closeK) : "";
+      if (key) {
+        const val = lookupTemplateValue(values, key);
+        const after = closeK + 1;
+        if (val) {
+          out += src.slice(lastEmit, i) + val;
+          lastEmit = after;
+        }
+        nextK = src.indexOf("【", after);
+        if (nextB !== -1 && nextB < after) nextB = src.indexOf("{{", after);
+      } else {
+        nextK = src.indexOf("【", i + 1);
+      }
+    }
+  }
+  return lastEmit === 0 ? src : out + src.slice(lastEmit);
+}
+
+export function normalizeCategory(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id ?? "").trim();
+  const label = String(raw.label ?? id).trim();
+  if (!id || !label) return null;
+  return {
+    id,
+    label,
+    description: String(raw.description ?? "").trim(),
+  };
+}
+
+export function normalizeVariants(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    const v = raw[i];
+    if (!v || typeof v !== "object") continue;
+    const text = String(v.text ?? "").trim();
+    if (!text) continue;
+    out.push({
+      label: String(v.label ?? `变体 ${i + 1}`).trim() || `变体 ${i + 1}`,
+      lang: v.lang === "en" || v.lang === "zh" || v.lang === "bilingual" ? v.lang : "zh",
+      text,
+    });
+  }
+  return out;
+}
+
+export function inferLang(promptText, variants = [], explicit = "") {
+  if (explicit === "bilingual" || explicit === "zh" || explicit === "en") return explicit;
+  const hasCjk = RE_CJK.test(String(promptText ?? ""));
+  let hasEnVariant = false;
+  let hasZhVariant = false;
+  for (let i = 0; i < variants.length; i++) {
+    const lang = variants[i].lang;
+    if (lang === "en") hasEnVariant = true;
+    else if (lang === "zh") hasZhVariant = true;
+  }
+  if ((hasCjk && hasEnVariant) || (!hasCjk && hasZhVariant)) return "bilingual";
+  return hasCjk ? "zh" : "en";
+}
+
+export function normalizePrompt(raw, fallbackCategory = "general", today = null) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id ?? "").trim();
+  const title = String(raw.title ?? id).trim();
+  const body = String(raw.prompt ?? raw.principle ?? raw.summary ?? raw.content ?? "").trim();
+  if (!id || !title) return null;
+  const kind = raw.kind === "principle" || RE_PRINCIPLE_ID.test(id) ? "principle" : "prompt";
+  const variants = normalizeVariants(raw.variants);
+  let tags = [];
+  if (Array.isArray(raw.tags) && raw.tags.length > 0) {
+    if (raw.tags.length === 1) {
+      const t = String(raw.tags[0] ?? "").trim();
+      if (t) tags = [t];
+    } else {
+      const seen = new Set();
+      for (let i = 0; i < raw.tags.length; i++) {
+        const t = String(raw.tags[i] ?? "").trim();
+        if (t && !seen.has(t)) {
+          seen.add(t);
+          tags.push(t);
+        }
+      }
+    }
+  }
+  const archived = Boolean(raw.archived || raw.status === "archived");
+  const fallbackDay = today || todayIso();
+  const useCountNum = Number(raw.use_count);
+  const lastUsedNum = Number(raw.last_used_at);
+  return {
+    id,
+    kind,
+    title,
+    category: String(raw.category ?? fallbackCategory).trim() || fallbackCategory,
+    prompt: body,
+    variants,
+    when_to_use: String(raw.when_to_use ?? "").trim(),
+    dont_use_when: String(raw.dont_use_when ?? "").trim(),
+    anti_pattern: String(raw.anti_pattern ?? "").trim(),
+    notes: String(raw.notes ?? "").trim(),
+    source: String(raw.source ?? "").trim(),
+    tags,
+    lang: inferLang(body, variants, raw.lang),
+    pinned: Boolean(raw.pinned),
+    archived,
+    use_count: Number.isFinite(useCountNum) && useCountNum > 0 ? useCountNum : 0,
+    last_used_at: Number.isFinite(lastUsedNum) ? lastUsedNum : 0,
+    added_at: String(raw.added_at ?? fallbackDay).trim() || fallbackDay,
+    updated_at: String(raw.updated_at ?? fallbackDay).trim() || fallbackDay,
+  };
+}
+
+function parsePrefixedNum(id, prefixCodeUpper, prefixCodeLower) {
+  if (!id) return 0;
+  let start = 0;
+  let end = id.length;
+  while (start < end && id.charCodeAt(start) <= 32) start++;
+  while (end > start && id.charCodeAt(end - 1) <= 32) end--;
+  if (end - start < 3) return 0;
+  const c0 = id.charCodeAt(start);
+  if (c0 !== prefixCodeUpper && c0 !== prefixCodeLower) return 0;
+  if (id.charCodeAt(start + 1) !== 45) return 0; // '-'
+  let val = 0;
+  for (let i = start + 2; i < end; i++) {
+    const d = id.charCodeAt(i) - 48;
+    if (d < 0 || d > 9) return 0;
+    val = val * 10 + d;
+    if (val > Number.MAX_SAFE_INTEGER) return 0;
+  }
+  return val;
+}
+
+function maxNumForPrefix(items, prefix) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  const upper = prefix.toUpperCase().charCodeAt(0);
+  const lower = prefix.toLowerCase().charCodeAt(0);
+  let max = 0;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item || typeof item.id !== "string") continue;
+    const n = parsePrefixedNum(item.id, upper, lower);
+    if (n > max) max = n;
+  }
+  return max;
+}
+
+function sanitizeCounter(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
+}
+
+export function normalizeStore(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const catMap = new Map();
+  const rawCats = Array.isArray(src.categories) && src.categories.length ? src.categories : DEFAULT_CATEGORIES;
+  for (let i = 0; i < rawCats.length; i++) {
+    const nc = normalizeCategory(rawCats[i]);
+    if (nc && !catMap.has(nc.id)) catMap.set(nc.id, nc);
+  }
+  if (!catMap.has("general")) {
+    catMap.set("general", { id: "general", label: "通用场景", description: "日常高频指令与未归类 Prompt" });
+  }
+
+  const today = todayIso();
+  const seenIds = new Set();
+  const prompts = [];
+  const rawPrompts = Array.isArray(src.prompts) ? src.prompts : [];
+  let maxP = 0;
+  let maxM = 0;
+  for (let i = 0; i < rawPrompts.length; i++) {
+    const np = normalizePrompt(rawPrompts[i], "general", today);
+    if (!np || seenIds.has(np.id)) continue;
+    seenIds.add(np.id);
+    if (!catMap.has(np.category)) {
+      catMap.set(np.category, { id: np.category, label: np.category, description: "" });
+    }
+    const pn = parsePrefixedNum(np.id, 80, 112); // 'P'/'p'
+    if (pn > maxP) maxP = pn;
+    const mn = parsePrefixedNum(np.id, 77, 109); // 'M'/'m'
+    if (mn > maxM) maxM = mn;
+    prompts.push(np);
+  }
+
+  const trash = [];
+  const rawTrash = Array.isArray(src.trash) ? src.trash : [];
+  for (let i = 0; i < rawTrash.length; i++) {
+    const nt = normalizePrompt(rawTrash[i], "general", today);
+    if (!nt) continue;
+    const pn = parsePrefixedNum(nt.id, 80, 112);
+    if (pn > maxP) maxP = pn;
+    const mn = parsePrefixedNum(nt.id, 77, 109);
+    if (mn > maxM) maxM = mn;
+    trash.push(nt);
+  }
+
+  const nextPromptNum = Math.max(sanitizeCounter(src.nextPromptNum), maxP + 1);
+  const nextPrincipleNum = Math.max(sanitizeCounter(src.nextPrincipleNum), maxM + 1);
+
+  return {
+    version: 1,
+    categories: [...catMap.values()],
+    prompts,
+    trash: trash.length > 200 ? trash.slice(-200) : trash,
+    nextPromptNum,
+    nextPrincipleNum,
+    updatedAt: String(src.updatedAt ?? new Date().toISOString()),
+  };
+}
+
+export function nextPromptId(store, kind = "prompt") {
+  const prefix = kind === "principle" ? "M" : "P";
+  const prompts = Array.isArray(store?.prompts) ? store.prompts : [];
+  const trash = Array.isArray(store?.trash) ? store.trash : [];
+  const existing = new Set();
+  for (let i = 0; i < prompts.length; i++) {
+    const rawId = prompts[i]?.id;
+    if (rawId != null) existing.add(String(rawId).trim().toUpperCase());
+  }
+  for (let i = 0; i < trash.length; i++) {
+    const rawId = trash[i]?.id;
+    if (rawId != null) existing.add(String(rawId).trim().toUpperCase());
+  }
+  const baseNext = sanitizeCounter(kind === "principle" ? store?.nextPrincipleNum : store?.nextPromptNum);
+  const maxExisting = Math.max(maxNumForPrefix(prompts, prefix), maxNumForPrefix(trash, prefix));
+  let num = Math.max(baseNext, maxExisting + 1);
+  let id = `${prefix}-${String(num).padStart(2, "0")}`;
+  while (existing.has(id.toUpperCase())) {
+    num++;
+    id = `${prefix}-${String(num).padStart(2, "0")}`;
+  }
+  return { id, nextNum: num + 1 };
+}
+
+export function preparePrompts(store) {
+  const s = normalizeStore(store);
+  const catLabelById = new Map();
+  for (let i = 0; i < s.categories.length; i++) {
+    const c = s.categories[i];
+    catLabelById.set(c.id, c.label);
+  }
+
+  const len = s.prompts.length;
+  const items = new Array(len);
+  const active = [];
+  const archived = [];
+  const pinned = [];
+  const recent = [];
+  const principles = [];
+  const catCounts = new Map();
+  const tagCounts = new Map();
+  let total = 0, pinnedTotal = 0, recentTotal = 0, principlesTotal = 0, archivedTotal = 0;
+
+  for (let i = 0; i < len; i++) {
+    const p = s.prompts[i];
+    const catLabel = catLabelById.get(p.category) || p.category;
+    let varText = "";
+    const vars = p.variants;
+    if (vars && vars.length > 0) {
+      if (vars.length === 1) {
+        varText = `${vars[0].label} ${vars[0].text}`;
+      } else {
+        const parts = new Array(vars.length);
+        for (let v = 0; v < vars.length; v++) parts[v] = `${vars[v].label} ${vars[v].text}`;
+        varText = parts.join(" ");
+      }
+    }
+    const tags = p.tags;
+    const tagStr = tags.length === 0 ? "" : (tags.length === 1 ? tags[0] : tags.join(" "));
+    const hay = `${p.id} ${p.title} ${catLabel} ${p.when_to_use} ${tagStr} ${p.prompt} ${varText}`.toLowerCase();
+    const updatedTs = parseUpdatedTs(p.updated_at);
+    const snippetSrc = p.when_to_use || p.prompt || "";
+    const snippet = snippetSrc ? snippetSrc.replace(RE_WS, " ").trim().slice(0, 110) : "";
+
+    const item = {
+      ...p,
+      _catLabel: catLabel,
+      _hay: hay,
+      _updatedTs: updatedTs,
+      _snippet: snippet,
+      _idLower: p.id.toLowerCase(),
+    };
+    items[i] = item;
+
+    if (item.archived) {
+      archivedTotal++;
+      archived.push(item);
+    } else {
+      total++;
+      active.push(item);
+      if (item.pinned) { pinnedTotal++; pinned.push(item); }
+      if (item.use_count > 0 || item.last_used_at > 0) { recentTotal++; recent.push(item); }
+      if (item.kind === "principle") { principlesTotal++; principles.push(item); }
+      catCounts.set(item.category, (catCounts.get(item.category) || 0) + 1);
+      for (let j = 0; j < tags.length; j++) {
+        const tg = tags[j];
+        tagCounts.set(tg, (tagCounts.get(tg) || 0) + 1);
+      }
+    }
+  }
+
+  const categoryFacets = new Array(s.categories.length);
+  for (let i = 0; i < s.categories.length; i++) {
+    const c = s.categories[i];
+    categoryFacets[i] = {
+      id: c.id,
+      label: c.label,
+      description: c.description || "",
+      count: catCounts.get(c.id) || 0,
+    };
+  }
+
+  const tagFacets = [...tagCounts.entries()]
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => (b.count - a.count) || cmpStr(a.tag, b.tag))
+    .slice(0, 24);
+
+  const _index = {
+    itemCount: len,
+    statsBase: { total, pinnedTotal, recentTotal, principlesTotal, archivedTotal },
+    categoryFacets,
+    tagFacets,
+    scopes: { all: active, pinned, recent, principles, archived },
+    sorted: new Map(),
+    facets: new Map(),
+    bigrams: new Map(),
+  };
+
+  return { categories: s.categories, items, catLabelById, _index };
+}
+
+function getSortedScope(index, scopeKey, sortKey) {
+  const sk = `${scopeKey}:${sortKey}`;
+  let arr = index.sorted.get(sk);
+  if (arr) return arr;
+  const raw = index.scopes[scopeKey];
+  arr = raw.length <= 1 ? raw.slice() : raw.slice().sort(sortComparator(sortKey));
+  index.sorted.set(sk, arr);
+  return arr;
+}
+
+function getFacetMaps(index, scopeKey, sortKey, base) {
+  const sk = `${scopeKey}:${sortKey}`;
+  let maps = index.facets.get(sk);
+  if (maps) return maps;
+  const byCat = new Map();
+  const byTag = new Map();
+  const byLang = new Map();
+  for (let i = 0; i < base.length; i++) {
+    const p = base[i];
+    let cl = byCat.get(p.category);
+    if (!cl) { cl = []; byCat.set(p.category, cl); }
+    cl.push(p);
+    let ll = byLang.get(p.lang);
+    if (!ll) { ll = []; byLang.set(p.lang, ll); }
+    ll.push(p);
+    const tags = p.tags;
+    for (let j = 0; j < tags.length; j++) {
+      const tg = tags[j];
+      let tl = byTag.get(tg);
+      if (!tl) { tl = []; byTag.set(tg, tl); }
+      tl.push(p);
+    }
+  }
+  maps = { byCat, byTag, byLang };
+  index.facets.set(sk, maps);
+  return maps;
+}
+
+function getBigramIndex(index, poolKey) {
+  let bi = index.bigrams.get(poolKey);
+  if (bi) return bi;
+  const items = getSortedScope(index, poolKey, "smart");
+  const ascii = new Array(16384);
+  const nonAscii = new Map();
+  for (let idx = 0; idx < items.length; idx++) {
+    const hay = items[idx]._hay;
+    const hLen = hay.length;
+    if (hLen < 2) continue;
+    let prev = hay.charCodeAt(0);
+    for (let j = 1; j < hLen; j++) {
+      const cur = hay.charCodeAt(j);
+      if (prev > 32 && cur > 32) {
+        if (prev < 128 && cur < 128) {
+          const ak = (prev << 7) | cur;
+          const list = ascii[ak];
+          if (!list) {
+            ascii[ak] = [idx];
+          } else if (list[list.length - 1] !== idx) {
+            list.push(idx);
+          }
+        } else {
+          const nk = prev * 65536 + cur;
+          const list = nonAscii.get(nk);
+          if (!list) {
+            nonAscii.set(nk, [idx]);
+          } else if (list[list.length - 1] !== idx) {
+            list.push(idx);
+          }
+        }
+      }
+      prev = cur;
+    }
+  }
+  bi = { items, ascii, nonAscii };
+  index.bigrams.set(poolKey, bi);
+  return bi;
+}
+
+function matchesAllTokens(hay, tokens) {
+  for (let t = 0; t < tokens.length; t++) {
+    if (hay.indexOf(tokens[t]) === -1) return false;
+  }
+  return true;
+}
+
+function hasTag(tags, tagFilter) {
+  for (let i = 0; i < tags.length; i++) {
+    if (tags[i] === tagFilter) return true;
+  }
+  return false;
+}
+
+export function buildPromptPlan(prepared, {
+  scope = "all",
+  categoryId = "__ALL__",
+  tagFilter = null,
+  langFilter = null,
+  query = "",
+  sortBy = "smart",
+} = {}) {
+  const all = prepared?.items ?? [];
+  const index = prepared?._index;
+  const rawQ = String(query ?? "").trim();
+  let tokens = null;
+  if (rawQ) {
+    const parts = rawQ.toLowerCase().split(/\s+/);
+    if (parts.length === 1) {
+      tokens = parts;
+    } else {
+      tokens = [];
+      for (let i = 0; i < parts.length; i++) {
+        const pt = parts[i];
+        if (pt && tokens.indexOf(pt) === -1) tokens.push(pt);
+      }
+    }
+  }
+
+  if (index && all.length === index.itemCount) {
+    const scopeKey = scope === "archived" || scope === "pinned" || scope === "recent" || scope === "principles" ? scope : "all";
+    const sortKey = sortBy === "used" ? "used" : sortBy === "recent" ? "recent" : "smart";
+    const hasCat = Boolean(categoryId && categoryId !== "__ALL__");
+    const hasTagF = Boolean(tagFilter);
+    const hasLang = Boolean(langFilter);
+    const base = getSortedScope(index, scopeKey, sortKey);
+
+    let filtered;
+    if (base.length === 0) {
+      filtered = [];
+    } else if (!tokens && !hasCat && !hasTagF && !hasLang) {
+      filtered = base.slice();
+    } else {
+      let source = base;
+      let checkedCat = false;
+      let checkedTag = false;
+      let checkedLang = false;
+
+      if ((hasCat || hasTagF || hasLang) && base.length >= 32) {
+        const maps = getFacetMaps(index, scopeKey, sortKey, base);
+        let best = source;
+        let bestKind = 0;
+        if (hasCat) {
+          const cList = maps.byCat.get(categoryId);
+          if (!cList) {
+            return {
+              items: [],
+              stats: { ...index.statsBase, filteredTotal: 0 },
+              categoryFacets: index.categoryFacets,
+              tagFacets: index.tagFacets,
+            };
+          }
+          if (cList.length < best.length) { best = cList; bestKind = 1; }
+        }
+        if (hasTagF) {
+          const tList = maps.byTag.get(tagFilter);
+          if (!tList) {
+            return {
+              items: [],
+              stats: { ...index.statsBase, filteredTotal: 0 },
+              categoryFacets: index.categoryFacets,
+              tagFacets: index.tagFacets,
+            };
+          }
+          if (tList.length < best.length) { best = tList; bestKind = 2; }
+        }
+        if (hasLang) {
+          const lList = maps.byLang.get(langFilter);
+          if (!lList) {
+            return {
+              items: [],
+              stats: { ...index.statsBase, filteredTotal: 0 },
+              categoryFacets: index.categoryFacets,
+              tagFacets: index.tagFacets,
+            };
+          }
+          if (lList.length < best.length) { best = lList; bestKind = 3; }
+        }
+        source = best;
+        if (bestKind === 1) checkedCat = true;
+        else if (bestKind === 2) checkedTag = true;
+        else if (bestKind === 3) checkedLang = true;
+      }
+
+      if (!tokens && (!hasCat || checkedCat) && (!hasTagF || checkedTag) && (!hasLang || checkedLang)) {
+        filtered = source.slice();
+      } else {
+        // Use bigram inverted index when query has >=2-char tokens and source is non-trivial.
+        let usedPostings = false;
+        if (tokens && source.length >= 64) {
+          let hasBigramToken = false;
+          for (let t = 0; t < tokens.length; t++) {
+            if (tokens[t].length >= 2) { hasBigramToken = true; break; }
+          }
+          if (hasBigramToken) {
+            const poolKey = scopeKey === "archived" ? "archived" : "all";
+            const bi = getBigramIndex(index, poolKey);
+            let smallest = null;
+            for (let t = 0; t < tokens.length; t++) {
+              const tok = tokens[t];
+              const tLen = tok.length;
+              if (tLen < 2) continue;
+              let prev = tok.charCodeAt(0);
+              for (let j = 1; j < tLen; j++) {
+                const cur = tok.charCodeAt(j);
+                if (prev > 32 && cur > 32) {
+                  const list = (prev < 128 && cur < 128)
+                    ? bi.ascii[(prev << 7) | cur]
+                    : bi.nonAscii.get(prev * 65536 + cur);
+                  if (!list) {
+                    return {
+                      items: [],
+                      stats: { ...index.statsBase, filteredTotal: 0 },
+                      categoryFacets: index.categoryFacets,
+                      tagFacets: index.tagFacets,
+                    };
+                  }
+                  if (!smallest || list.length < smallest.length) {
+                    smallest = list;
+                    if (smallest.length === 1) break;
+                  }
+                }
+                prev = cur;
+              }
+              if (smallest && smallest.length === 1) break;
+            }
+            if (smallest && smallest.length < source.length) {
+              usedPostings = true;
+              filtered = [];
+              const poolItems = bi.items;
+              for (let i = 0; i < smallest.length; i++) {
+                const p = poolItems[smallest[i]];
+                if (scopeKey === "pinned" && !p.pinned) continue;
+                if (scopeKey === "recent" && !(p.use_count > 0 || p.last_used_at > 0)) continue;
+                if (scopeKey === "principles" && p.kind !== "principle") continue;
+                if (hasCat && p.category !== categoryId) continue;
+                if (hasTagF && !hasTag(p.tags, tagFilter)) continue;
+                if (hasLang && p.lang !== langFilter) continue;
+                if (!matchesAllTokens(p._hay, tokens)) continue;
+                filtered.push(p);
+              }
+              if (sortKey !== "smart" && filtered.length > 1) {
+                filtered.sort(sortComparator(sortKey));
+              }
+            }
+          }
+        }
+
+        if (!usedPostings) {
+          filtered = [];
+          const needCat = hasCat && !checkedCat;
+          const needTag = hasTagF && !checkedTag;
+          const needLang = hasLang && !checkedLang;
+          for (let i = 0; i < source.length; i++) {
+            const p = source[i];
+            if (needCat && p.category !== categoryId) continue;
+            if (needTag && !hasTag(p.tags, tagFilter)) continue;
+            if (needLang && p.lang !== langFilter) continue;
+            if (tokens && !matchesAllTokens(p._hay, tokens)) continue;
+            filtered.push(p);
+          }
+        }
+      }
+    }
+
+    return {
+      items: filtered,
+      stats: {
+        ...index.statsBase,
+        filteredTotal: filtered.length,
+      },
+      categoryFacets: index.categoryFacets,
+      tagFacets: index.tagFacets,
+    };
+  }
+
+  // Fallback for manually-constructed prepared objects without _index
+  const categories = prepared?.categories ?? DEFAULT_CATEGORIES;
+  let total = 0, pinnedTotal = 0, recentTotal = 0, principlesTotal = 0, archivedTotal = 0;
+  const catCounts = new Map();
+  const tagCounts = new Map();
+  const filtered = [];
+
+  for (let i = 0; i < all.length; i++) {
+    const p = all[i];
+    if (p.archived) {
+      archivedTotal++;
+    } else {
+      total++;
+      if (p.pinned) pinnedTotal++;
+      if (p.use_count > 0 || p.last_used_at > 0) recentTotal++;
+      if (p.kind === "principle") principlesTotal++;
+      catCounts.set(p.category, (catCounts.get(p.category) || 0) + 1);
+      for (let j = 0; j < p.tags.length; j++) {
+        const tg = p.tags[j];
+        tagCounts.set(tg, (tagCounts.get(tg) || 0) + 1);
+      }
+    }
+
+    if (scope === "archived") {
+      if (!p.archived) continue;
+    } else {
+      if (p.archived) continue;
+      if (scope === "pinned" && !p.pinned) continue;
+      if (scope === "recent" && !(p.use_count > 0 || p.last_used_at > 0)) continue;
+      if (scope === "principles" && p.kind !== "principle") continue;
+    }
+    if (categoryId && categoryId !== "__ALL__" && p.category !== categoryId) continue;
+    if (tagFilter && !hasTag(p.tags, tagFilter)) continue;
+    if (langFilter && p.lang !== langFilter) continue;
+    if (tokens && !matchesAllTokens(p._hay, tokens)) continue;
+    filtered.push(p);
+  }
+
+  filtered.sort((a, b) => {
+    if (sortBy === "used") {
+      return (b.use_count - a.use_count) || (b.last_used_at - a.last_used_at) || (Number(b.pinned) - Number(a.pinned)) || cmpStr(a.id, b.id);
+    }
+    if (sortBy === "recent") {
+      return (b._updatedTs - a._updatedTs) || (b.last_used_at - a.last_used_at) || cmpStr(b.id, a.id);
+    }
+    return (Number(b.pinned) - Number(a.pinned)) || (b.use_count - a.use_count) || (b._updatedTs - a._updatedTs) || cmpStr(a.id, b.id);
+  });
+
+  const categoryFacets = categories.map((c) => ({
+    id: c.id,
+    label: c.label,
+    description: c.description || "",
+    count: catCounts.get(c.id) || 0,
+  }));
+
+  const tagFacets = [...tagCounts.entries()]
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => (b.count - a.count) || cmpStr(a.tag, b.tag))
+    .slice(0, 24);
+
+  return {
+    items: filtered,
+    stats: {
+      total,
+      filteredTotal: filtered.length,
+      pinnedTotal,
+      recentTotal,
+      principlesTotal,
+      archivedTotal,
+    },
+    categoryFacets,
+    tagFacets,
+  };
+}
+
+export function computePromptLayout(width, customLeftW = null, customDetailW = null) {
+  const w = Math.max(0, Math.round(Number(width) || 0));
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.round(v)));
+  if (w >= 960) {
+    const leftWidth = Number.isFinite(customLeftW) && customLeftW > 0
+      ? clamp(customLeftW, 180, Math.min(340, w - 580))
+      : 224;
+    const detailWidth = Number.isFinite(customDetailW) && customDetailW > 0
+      ? clamp(customDetailW, 340, Math.min(680, w - leftWidth - 280))
+      : clamp(w * 0.40, 380, 520);
+    return { isWide: true, isThreePane: true, leftWidth, detailWidth };
+  }
+  if (w >= 620) {
+    const leftWidth = Number.isFinite(customLeftW) && customLeftW > 0
+      ? clamp(customLeftW, 170, Math.min(260, w - 340))
+      : 204;
+    return { isWide: true, isThreePane: false, leftWidth, detailWidth: w - leftWidth };
+  }
+  return { isWide: false, isThreePane: false, leftWidth: 0, detailWidth: w };
+}
+
+export function mergeImportedStore(currentStore, incomingStore) {
+  const cur = normalizeStore(currentStore);
+  const inc = normalizeStore(incomingStore);
+
+  const catMap = new Map();
+  for (let i = 0; i < cur.categories.length; i++) {
+    catMap.set(cur.categories[i].id, cur.categories[i]);
+  }
+  for (let i = 0; i < inc.categories.length; i++) {
+    const c = inc.categories[i];
+    if (!catMap.has(c.id)) catMap.set(c.id, c);
+  }
+
+  const byId = new Map();
+  const byTitleKind = new Map();
+  for (let i = 0; i < cur.prompts.length; i++) {
+    const p = cur.prompts[i];
+    byId.set(p.id, p);
+    const tk = `${p.kind}:${p.title.toLowerCase()}`;
+    if (!byTitleKind.has(tk)) byTitleKind.set(tk, p.id);
+  }
+
+  let added = 0, updated = 0, skipped = 0;
+  for (let i = 0; i < inc.prompts.length; i++) {
+    const p = inc.prompts[i];
+    const tk = `${p.kind}:${p.title.toLowerCase()}`;
+    const existingId = byId.has(p.id) ? p.id : byTitleKind.get(tk);
+    if (!existingId) {
+      const cloned = { ...p, variants: p.variants.slice(), tags: p.tags.slice() };
+      byId.set(p.id, cloned);
+      if (!byTitleKind.has(tk)) byTitleKind.set(tk, p.id);
+      if (!catMap.has(cloned.category)) {
+        catMap.set(cloned.category, { id: cloned.category, label: cloned.category, description: "" });
+      }
+      added++;
+      continue;
+    }
+
+    const orig = byId.get(existingId);
+    let target = orig;
+    let changed = false;
+
+    const ensureCloned = () => {
+      if (target === orig) {
+        target = { ...orig, variants: orig.variants.slice(), tags: orig.tags.slice() };
+        byId.set(existingId, target);
+      }
+    };
+
+    if (p.variants.length > 0) {
+      let seenVarTexts = null;
+      for (let v = 0; v < p.variants.length; v++) {
+        const vt = p.variants[v].text.trim();
+        if (!seenVarTexts) {
+          seenVarTexts = new Set();
+          for (let tv = 0; tv < target.variants.length; tv++) seenVarTexts.add(target.variants[tv].text.trim());
+        }
+        if (!seenVarTexts.has(vt)) {
+          ensureCloned();
+          target.variants.push(p.variants[v]);
+          seenVarTexts.add(vt);
+          changed = true;
+        }
+      }
+    }
+
+    if (p.tags.length > 0) {
+      let tagSet = null;
+      for (let t = 0; t < p.tags.length; t++) {
+        const tg = p.tags[t];
+        if (!tagSet) {
+          tagSet = new Set(target.tags);
+        }
+        if (!tagSet.has(tg)) {
+          ensureCloned();
+          target.tags.push(tg);
+          tagSet.add(tg);
+          changed = true;
+        }
+      }
+    }
+
+    if (target.kind === "principle" && target.prompt === target.title && p.prompt && p.prompt !== p.title) {
+      ensureCloned();
+      target.prompt = p.prompt;
+      changed = true;
+    }
+    if (!target.when_to_use && p.when_to_use) { ensureCloned(); target.when_to_use = p.when_to_use; changed = true; }
+    if (!target.dont_use_when && p.dont_use_when) { ensureCloned(); target.dont_use_when = p.dont_use_when; changed = true; }
+    if (!target.anti_pattern && p.anti_pattern) { ensureCloned(); target.anti_pattern = p.anti_pattern; changed = true; }
+    if (!target.notes && p.notes) { ensureCloned(); target.notes = p.notes; changed = true; }
+
+    if (changed) {
+      target.lang = inferLang(target.prompt, target.variants);
+      updated++;
+    } else {
+      skipped++;
+    }
+  }
+
+  const nextStore = {
+    version: 1,
+    categories: [...catMap.values()],
+    prompts: [...byId.values()],
+    trash: cur.trash,
+    nextPromptNum: Math.max(cur.nextPromptNum, inc.nextPromptNum),
+    nextPrincipleNum: Math.max(cur.nextPrincipleNum, inc.nextPrincipleNum),
+    updatedAt: new Date().toISOString(),
+  };
+  return { store: nextStore, added, updated, skipped };
+}
+
+export function mergeUndoState(prevUndo, nextUndo) {
+  if (!nextUndo?.items?.length) return prevUndo ?? null;
+  if (!prevUndo || prevUndo.kind !== nextUndo.kind) return nextUndo;
+  const seen = new Set();
+  const items = [];
+  for (const it of [...prevUndo.items, ...nextUndo.items]) {
+    if (!it?.id || seen.has(it.id)) continue;
+    seen.add(it.id);
+    items.push(it);
+  }
+  const label = nextUndo.kind === "archive"
+    ? `已归档 ${items.length} 条 Prompt`
+    : `已删除 ${items.length} 条 Prompt`;
+  return { kind: nextUndo.kind, items, label };
+}
+
+export function formatExportMarkdown(store) {
+  const s = normalizeStore(store);
+  const lines = [`# Herdr Prompt 库导出`, ``, `> 导出时间：${todayIso()} · 共 ${s.prompts.filter((p) => !p.archived).length} 条活跃条目`, ``];
+  for (const cat of s.categories) {
+    const items = s.prompts.filter((p) => !p.archived && p.category === cat.id);
+    if (!items.length) continue;
+    lines.push(`## ${cat.label} (${items.length})`, ``);
+    for (const p of items) {
+      lines.push(`### [${p.id}] ${p.title}`);
+      if (p.when_to_use) lines.push(`- **适用时机**：${p.when_to_use}`);
+      if (p.tags.length) lines.push(`- **标签**：${p.tags.join(", ")}`);
+      lines.push(``, "```text", p.prompt, "```", ``);
+      for (const v of p.variants) {
+        lines.push(`#### 变体：${v.label}`, ``, "```text", v.text, "```", ``);
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+export function isRowMenuBadgeHit(boundsWidth, localX, zoom = 1) {
+  const z = Number(zoom) || 1;
+  const w = Number(boundsWidth) / z;
+  const x = Number(localX) / z;
+  if (!Number.isFinite(w) || !Number.isFinite(x) || w <= 0) return false;
+  return x >= w - 42;
+}
+
+export function toggleBatchKey(set, id) {
+  const next = new Set(set);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  return next;
+}

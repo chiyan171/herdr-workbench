@@ -46,7 +46,7 @@ import { formatShortcut } from "./shortcut.js";
 import { scanMarkdownImages } from "./markdown-images.mjs";
 import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { classifyTarget } from "./link-router.js";
+import { classifyTarget, resolveWebOpenRoute } from "./link-router.js";
 
 const MOD = "file-editor";
 // The pane's name while it shows no file.
@@ -214,6 +214,8 @@ export default class FileEditor extends View {
     if (this.tab) this.say(null);
     await Promise.all(this.docs.map(d => this.clearMarkdown(d)));
     await Promise.all(this.docs.map(d => previews.discard(d.media?.dir)));
+    for (const d of this.docs) { d.state?.release?.(); d.csvScroll?.release?.(); d.csvEdit?.state?.release?.(); }
+    for (const side of this.sides ?? []) { side.query?.release?.(); side.to?.release?.(); }
   }
 
   // A side of the pane: the file it shows (`active`, an id), its find bar and the two fields
@@ -224,7 +226,17 @@ export default class FileEditor extends View {
       find: { open: false, replacing: false, cs: false, regex: false, matches: [], at: -1, error: null, focused: null },
       query: InputState.new({ placeholder: "Find" }), to: InputState.new({ placeholder: "Replace" }),
     };
-    side.query.on("change", (_e, cx) => { this.search(true, side); cx.notify(); });
+    side.query.on("change", (_e, cx) => {
+      const d = this.doc(side);
+      const turn = side.findTurn = (side.findTurn ?? 0) + 1;
+      if ((d?.text?.length ?? 0) > 50000) {
+        cx.notify();
+        cx.timer.after(70, cx => { if (side.findTurn === turn) { this.search(true, side); cx.notify(); } });
+      } else {
+        this.search(true, side);
+        cx.notify();
+      }
+    });
     side.query.on("submit", (e, cx) => { if (e.secondary) this.goTo(cx, side); else this.step(e.shift ? -1 : 1, side); cx.notify(); });
     side.to.on("submit", (_e, cx) => { this.replaceOne(side); cx.notify(); });
     for (const [name, input] of [["query", side.query], ["to", side.to]]) {
@@ -1101,6 +1113,7 @@ export default class FileEditor extends View {
     if (!d.of || !source.preview) this.clearMarkdown(source);
     d.state?.release();
     d.csvScroll?.release();
+    d.csvEdit?.state?.release?.();
     previews.discard(d.media?.dir);
   }
 
@@ -1346,12 +1359,20 @@ export default class FileEditor extends View {
     if (name === "open-live-tab" && d?.kind === "html" && !d.on) {
       const { path } = d, sp = spaces().find(s => s.active);
       if (sp?.machine) return;
+      if (resolveWebOpenRoute({ kind: "html", target: path, policy: shared("web.openPolicy") }) === "external") {
+        exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", path], { timeout: 5000 }).catch(() => {});
+        return;
+      }
       const key = `${sp?.id ?? ""}\nhtml-browser\n${path}`;
       const existing = shared("herdr.fileTabs")?.[key];
       if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
       const tabName = path.split("/").filter(Boolean).pop() || path;
-      setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name: tabName, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
-      run("tab.new", { name: tabName, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", path] });
+      cx.spawn(async () => {
+        const ok = await exec("test", ["-x", "/opt/homebrew/bin/terminal-browser"], { timeout: 2000 }).then(r => r.code === 0, () => false);
+        if (!ok) { notify({ title: "未安装 terminal-browser", body: "已保留在编辑器中查看源码。", level: "info", timeout: 2600 }); return; }
+        setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name: tabName, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
+        run("tab.new", { name: tabName, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", path] });
+      });
       return;
     }
     if (name === "open-link" && d?.state && !d.preview) {
@@ -1560,8 +1581,10 @@ export default class FileEditor extends View {
         else if (e.key === "escape") closeOverlay(props().overlay);
         else if (e.key === "up" || e.key === "down") {
           const by = e.key === "up" ? -1 : 1;
-          do { this.menuAt = (this.menuAt + by + items.length) % items.length; }
-          while (!available(items[this.menuAt][0]));
+          for (let tries = 0; tries < items.length; tries++) {
+            this.menuAt = (this.menuAt + by + items.length) % items.length;
+            if (available(items[this.menuAt][0])) break;
+          }
           cx.notify();
         } else return;
         cx.stop_propagation();
@@ -1582,7 +1605,7 @@ export default class FileEditor extends View {
       .when(Boolean(o.off), el => el.opacity(0.4))
       .hover(s => s.bg(t.hover).text_color(t.foreground))
       .tooltip(tip)
-      .on_click((_e, cx) => { if (!o.off) action(cx); cx.notify(); })
+      .on_click((_e, cx) => { if (o.off) return; action(cx); if (!o.noNotify) cx.notify(); })
       .child(label);
   }
 
@@ -1653,6 +1676,7 @@ export default class FileEditor extends View {
           "Open this HTML file as a live interactive browser tab in Herdr", does("open-live-tab")));
         out.push(this.button(t, `fe-annotate-${k}`, "🎯 标注修复",
           "打开实时网页并挂载元素/截图标注工具条，一键提交给 Agent 修复", (cx) => {
+            this.enter(side);
             this.command("open-live-tab", cx);
             cx.spawn(async (cx) => { await cx.sleep(900); run("browser-annotator.attach-active"); });
           }));
@@ -1698,6 +1722,7 @@ export default class FileEditor extends View {
       .child(h_flex().gap(4).items_center()
         .child(this.button(t, `fe-find-more-${k}`, f.replacing ? "▾" : "▸", hint("Replace", "replace"), () => { f.replacing = !f.replacing; }, { off: !can }))
         .child(field(side.query, "query"))
+        .when(has, el => el.child(this.button(t, `fe-find-clear-${k}`, "×", "Clear search", () => { side.query.set_value(""); this.search(true, side); })))
         .child(div().w(74).flex_none().text_right().text_size(11.5).text_color(f.error || (has && !n) ? t.blocked : t.dim).child(count))
         .child(this.button(t, `fe-find-cs-${k}`, "Aa", "Match case", () => { f.cs = !f.cs; this.search(true, side); }, { on: f.cs }))
         .child(this.button(t, `fe-find-re-${k}`, ".*", "Regular expression", () => { f.regex = !f.regex; this.search(true, side); }, { on: f.regex }))
@@ -1715,6 +1740,7 @@ export default class FileEditor extends View {
           .child(div().flex_1().min_w(0).truncate().child(part.after)))))
       .when(f.replacing && can, el => el.child(h_flex().gap(4).items_center().pl(28)
         .child(field(side.to, "to"))
+        .when(Boolean(side.to.value()), el => el.child(this.button(t, `fe-find-to-clear-${k}`, "×", "Clear replace", () => { side.to.set_value(""); })))
         .child(this.button(t, `fe-find-one-${k}`, "Replace", `Replace this match, and go to the next (${keyLabel("enter")})`, () => this.replaceOne(side), { off: !n }))
         .child(this.button(t, `fe-find-all-${k}`, "Replace all", "Replace every match", () => this.replaceAll(side), { off: !n }))));
   }
@@ -1752,7 +1778,7 @@ export default class FileEditor extends View {
   // lit are those of the find bar over the text, while the text is what its side shows.
   page(t, d, tab = d) {
     const raw = d.fullText ?? (d.readonly && !d.dirty && d.base ? d.base : d.text) ?? "";
-    const preview = d.markdownPreview?.source === raw ? d.markdownPreview : null;
+    const preview = d.markdownPreview?.source === raw ? d.markdownPreview : (d.markdownPreview ?? null);
     const links = preview?.links;
     const source = links?.text ?? preview?.normalized ?? normalizeMarkdownForPreview(raw);
     const blocks = preview?.blocks;
@@ -1900,15 +1926,16 @@ export default class FileEditor extends View {
         .child(this.button(t, `fe-next-col-${d.n}`, "›", "Next columns", cx => this.csvColumns(d, 1, cx), { off: firstCol + cols >= result.columns }))))
       .when(result.clipped || result.unclosed, el => el.child(div().px(8).py(4).flex_none().text_size(11).text_color(t.muted)
         .child([result.clipped ? "Long cells shortened in the grid" : "", result.unclosed ? "Fix the unclosed quote in source to edit cells" : ""].filter(Boolean).join(" · "))))
-      .child(div().id(`fe-csv-scroll-${d.n}`).flex_1().min_h(0).min_w(0).overflow_x_scrollbar()
-        .child(v_flex().w(CSV_GUTTER + widths.reduce((sum, width) => sum + width, 0)).h_full().min_h(0)
-          .child(header)
-          .child(v_flex().id(`${id}-body`).relative().flex_1().min_h(0).on_mouse_down("left", hitCell)
-            .child(v_virtual_list(id, result.rows.length, sizes ?? CSV_ROW,
-              i => String(first + i),
-              range => result.rows.slice(range.start, range.end).map((record, i) => row(record, i + range.start)))
-              .track_scroll(d.csvScroll).flex_1().min_h(0))
-            .child(Scrollbar.vertical(id).absolute().inset_0()))))
+      .child(div().relative().flex_1().min_h(0).min_w(0)
+        .child(div().id(`fe-csv-scroll-${d.side?.k ?? "a"}`).size_full().overflow_x_scrollbar()
+          .child(v_flex().w(CSV_GUTTER + widths.reduce((sum, width) => sum + width, 0)).h_full().min_h(0)
+            .child(header)
+            .child(v_flex().id(`${id}-body`).relative().flex_1().min_h(0).on_mouse_down("left", hitCell)
+              .child(v_virtual_list(id, result.rows.length, sizes ?? CSV_ROW,
+                i => String(first + i),
+                range => result.rows.slice(range.start, range.end).map((record, i) => row(record, i + range.start)))
+                .track_scroll(d.csvScroll).flex_1().min_h(0)))))
+        .child(Scrollbar.vertical(id).viewport_from_layout().absolute().top(CSV_ROW).right(0).bottom(12)))
       .child(h_flex().h(29).flex_none().items_center().px(8).gap(6).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
         .child(div().flex_1().min_w(0).truncate().child(editing ? "Editing cell · changes are saved with the file" : d.readonly ? "Read-only large CSV preview · drag a column edge to resize" : "Double-click a cell to edit · drag a column edge to resize"))
         .when(Boolean(editing), el => el
@@ -1930,10 +1957,12 @@ export default class FileEditor extends View {
     const scale = Math.min((viewport.width - 24) / width, (viewport.height - 24) / height);
     const htmlWidth = Math.min(width, Math.max(20, viewport.width - 32));
     const isHtml = d.kind === "html";
-    const body = div().id(`fe-media-frame-${d.n}`).flex_1().min_h(0).min_w(0)
+    const body = div().id(`fe-media-frame-${d.side?.k ?? "a"}`).flex_1().min_h(0).min_w(0)
       .on_size_change((size, cx) => {
         const zoom = settings().zoom || 1;
-        d.side.mediaSize = { width: size.width / zoom, height: size.height / zoom };
+        const w = size.width / zoom, h = size.height / zoom;
+        if (d.side.mediaSize && Math.abs(d.side.mediaSize.width - w) < 0.5 && Math.abs(d.side.mediaSize.height - h) < 0.5) return;
+        d.side.mediaSize = { width: w, height: h };
         cx.notify();
       })
       .when(isHtml, el => el.overflow_y_scrollbar().px(16).py(16)
@@ -2059,6 +2088,10 @@ export default class FileEditor extends View {
     if (target.kind === "noop") return;
     if (target.kind === "web") {
       if (!on && !sp?.machine) {
+        if (resolveWebOpenRoute({ kind: "web", target: target.url, policy: shared("web.openPolicy") }) === "external") {
+          exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target.url], { timeout: 5000 }).catch(() => {});
+          return;
+        }
         const wkey = `${sp?.id ?? ""}\nweb-browser\n${target.url}`;
         const existing = shared("herdr.webTabs")?.[wkey];
         if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
@@ -2091,13 +2124,20 @@ export default class FileEditor extends View {
       const exists = await exec("test", ["-f", target.path], { on, timeout: 4000 }).then((r) => r.code === 0, () => false);
       if (!exists) { notify({ title: "文件不存在", body: target.path, level: "warning", timeout: 2400 }); return; }
       if (target.kind === "html" && !on && !sp?.machine) {
-        const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
-        const hexist = shared("herdr.fileTabs")?.[hkey];
-        if (hexist && sp?.tabs?.some(t => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
-        const hname = base(target.path) || target.path;
-        setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: target.path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
-        run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.path] });
-        return;
+        if (resolveWebOpenRoute({ kind: "html", target: target.path, policy: shared("web.openPolicy") }) === "external") {
+          exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target.path], { timeout: 5000 }).catch(() => {});
+          return;
+        }
+        const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);
+        if (ok) {
+          const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
+          const hexist = shared("herdr.fileTabs")?.[hkey];
+          if (hexist && sp?.tabs?.some(t => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
+          const hname = base(target.path) || target.path;
+          setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: target.path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
+          run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.path] });
+          return;
+        }
       }
       if (target.kind === "docview") {
         const key = `${sp?.id ?? ""}\ndocview\n${on ?? ""}\n${target.path}`;
@@ -2237,30 +2277,43 @@ export default class FileEditor extends View {
       .when(narrow && acts.length > 0, el => el.child(h_flex().id(`fe-acts-${k}`).h(30).flex_none().px(6).gap(2).items_center().justify_end()
         .border_b(1).border_color(t.border).overflow_hidden().children(acts)))
       .when(Boolean(d?.state && d.markdown && !d.preview && !d.readonly), el => el.child(this.tools(t, side)))
-      .when(Boolean(d?.state && side.find.open), el => el.child(this.finder(t, side, d)))
-      .when(Boolean(d?.state && d.notice), el => el.child(this.notice(t, d)))
-      .when(Boolean(d && this.closing?.files[0] === d), el => el.child(this.notice(t, d, true)))
-      .when(Boolean(d?.state && d.readonly && !(d.preview && d.kind === "html")), el => el.child(div().flex_none().px(12).py(5).border_b(1).border_color(t.border).text_size(11.5).text_color(t.dim).child(d.readonly)))
-      .child(!d ? empty("Click a file in the Files panel to open it here")
-        : d.of ? div().id(`fe-view-${d.n}`).flex_1().min_h(0).overflow_y_scrollbar().px(28).py(24)
-            .on_mouse_down("left", () => this.handle.focus())
-            .child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(this.page(t, d.of, d))))
-        : previews.binary(d.kind) || (d.preview && d.kind === "html" && !d.error) || (d.preview && (d.state || d.fullText) && d.kind !== "markdown") ? this.previewContent(t, d, empty)
-        : d.preview && d.markdown && (d.state || d.fullText) ? div().id(`fe-view-${d.n}`).flex_1().min_h(0).overflow_y_scrollbar().px(28).py(24)
-            .on_mouse_down("left", () => this.handle.focus())
-            .child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(this.page(t, d))))
-        : !d.state ? empty(d.error ?? "Loading…")
-        : d.preview ? div().id(`fe-view-${d.n}`).flex_1().min_h(0).overflow_y_scrollbar().px(28).py(24)
-            .on_mouse_down("left", () => this.handle.focus())
-            .child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(this.page(t, d))))
-        : h_flex().flex_1().min_h(0).items_stretch()
-            .child(v_flex().id(`fe-text-${d.n}`).flex_1().min_w(0).min_h(0).on_key_down((e, cx) => this.typed(d, e, cx))
-              .on_mouse_down("left", e => {
-                this.linkPress = linkModifier(e) && e.click_count === 1 ? { doc: d, x: e.position.x, y: e.position.y } : null;
-              })
-              .on_mouse_up("left", (e, cx) => this.sourceLink(d, e, cx))
-              .child(Editor.new(d.state).font_family(settings().font_family).text_size(textSize()).flex_1().min_h(0)))
-            .when(d.head !== null, el => el.child(this.ruler(t, d))))
+      .child(v_flex().relative().flex_1().min_w(0).min_h(0).overflow_hidden()
+        .child(!d ? empty("Click a file in the Files panel to open it here")
+          : d.of ? div().id(`fe-view-${k}`).flex_1().min_h(0).overflow_y_scrollbar().px(28).py(24)
+              .on_mouse_down("left", () => this.handle.focus())
+              .child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(this.page(t, d.of, d))))
+          : previews.binary(d.kind) || (d.preview && d.kind === "html" && !d.error) || (d.preview && (d.state || d.fullText) && d.kind !== "markdown") ? this.previewContent(t, d, empty)
+          : d.preview && d.markdown && (d.state || d.fullText) ? div().id(`fe-view-${k}`).flex_1().min_h(0).overflow_y_scrollbar().px(28).py(24)
+              .on_mouse_down("left", () => this.handle.focus())
+              .child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(this.page(t, d))))
+          : !d.state ? empty(d.error ?? "Loading…")
+          : d.preview ? div().id(`fe-view-${k}`).flex_1().min_h(0).overflow_y_scrollbar().px(28).py(24)
+              .on_mouse_down("left", () => this.handle.focus())
+              .child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(this.page(t, d))))
+          : h_flex().flex_1().min_h(0).items_stretch()
+              .child(v_flex().id(`fe-text-${d.n}`).flex_1().min_w(0).min_h(0).on_key_down((e, cx) => this.typed(d, e, cx))
+                .on_mouse_down("left", e => {
+                  this.linkPress = linkModifier(e) && e.click_count === 1 ? { doc: d, x: e.position.x, y: e.position.y } : null;
+                })
+                .on_mouse_up("left", (e, cx) => this.sourceLink(d, e, cx))
+                .child(Editor.new(d.state).font_family(settings().font_family).text_size(textSize()).flex_1().min_h(0)))
+              .when(d.head !== null, el => el.child(this.ruler(t, d))))
+        // Floating overlays inside content wrapper (Zero-CLS + click-through protected)
+        .when(Boolean(d?.state && side.find.open), el => el.child(div().absolute().top(6).right(12).left(12).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md().overflow_hidden()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+          .child(this.finder(t, side, d))))
+        .when(Boolean(d?.state && d.notice), el => el.child(div().absolute().bottom(10).right(12).left(12).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md().overflow_hidden()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+          .child(this.notice(t, d))))
+        .when(Boolean(d && this.closing?.files[0] === d), el => el.child(div().absolute().bottom(10).right(12).left(12).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md().overflow_hidden()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+          .child(this.notice(t, d, true))))
+        .when(Boolean(d?.state && d.readonly && !(d.preview && d.kind === "html")), el => el.child(div().absolute().top(6).right(12).px(10).py(4).rounded(6).bg(t.popover).border_1().border_color(t.border).shadow_xs().text_size(11).text_color(t.dim)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(d.readonly))))
       .when(Boolean(d), el => el.child(this.statusBar(t, d.of ?? d, d.n)))
       // No id: presses go through it to the side.
       .when(veil > 0, el => el.child(div().absolute().inset_0().bg(tint(t.background, Math.round(veil * 255).toString(16).padStart(2, "0")))));
@@ -2277,7 +2330,8 @@ export default class FileEditor extends View {
       if (here.length === 1 && here[0].mod === MOD) {
         this.ownTab = this.tab = f.tab;
         this.ownTabKey = `${f.space ?? ""}\n${MOD}\n${this.initFile.on ?? ""}\n${this.initFile.path}`;
-        setShared("herdr.fileTabs", { ...(shared("herdr.fileTabs") ?? {}), [this.ownTabKey]: this.ownTab });
+        const tabKey = this.ownTabKey, tabId = this.ownTab;
+        cx.spawn(async () => { setShared("herdr.fileTabs", { ...(shared("herdr.fileTabs") ?? {}), [tabKey]: tabId }); });
       }
     }
     fieldKeys.watch(MOD, cx);
@@ -2292,7 +2346,7 @@ export default class FileEditor extends View {
     const veil = two && this.wasFocused ? Math.min(1, veilOf(layout())) : 0;
     const wide = i => (this.size?.width ?? Infinity) * (down || !two ? 1 : i ? 1 - ratio : ratio);
     const part = (side, i) => {
-      const el = this.sideView(t, side, two && wide(i) < NARROW, side === this.cur ? 0 : veil, cx);
+      const el = this.sideView(t, side, wide(i) < NARROW, side === this.cur ? 0 : veil, cx);
       if (!two || i) return el.flex_1();
       const first = down ? el.h(`${ratio * 100}%`).border_b(1) : el.w(`${ratio * 100}%`).border_r(1);
       return first.flex_none().border_color(t.border);
@@ -2301,7 +2355,9 @@ export default class FileEditor extends View {
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
         const zoom = settings().zoom || 1;
-        this.size = { width: size.width / zoom, height: size.height / zoom };
+        const w = size.width / zoom, h = size.height / zoom;
+        if (this.size && Math.abs(this.size.width - w) < 0.5 && Math.abs(this.size.height - h) < 0.5) return;
+        this.size = { width: w, height: h };
         cx.notify();
       })
       .on_window_mouse_move((e, cx) => this.pointer(e, cx))

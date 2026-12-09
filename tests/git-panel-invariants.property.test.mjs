@@ -6,9 +6,12 @@ import { performance } from "node:perf_hooks";
 
 import {
   buildRemoteMenuPayload,
+  formatRepoIdentity,
   hydrateRepoSnap,
+  isGitPanelVisible,
   isStageBadgeHit,
   resolveDiffSource,
+  resolveEmptyRepoLabel,
   resolveWideSelection,
   resolveWorkspaceLocation,
   serializeRepoSnap,
@@ -306,4 +309,108 @@ test("GI9: isStageBadgeHit handles zoom scaling, boundaries, and invalid inputs 
     const outsideX = width - 40 * zoom;
     assert.equal(isStageBadgeHit(width, outsideX, zoom), false, `zoom=${zoom} width=${width} x=${outsideX}`);
   }
+});
+
+// GI10: searchLogArgs fixed-strings/unborn safety & git-diff syntax extensionless guard
+test("GI10: searchLogArgs uses --fixed-strings + optional HEAD and syntax.language ignores extensionless names", async () => {
+  const { searchLogArgs } = await import("../overlay/mods/git-panel/git.js");
+  const { language } = await import("../overlay/mods/git-diff/syntax.js");
+
+  const argsWithHead = searchLogArgs("fix(ui): [crash]", 100, true);
+  assert.ok(argsWithHead.includes("--fixed-strings"));
+  assert.ok(argsWithHead.includes("HEAD"));
+  const argsUnborn = searchLogArgs("init", 50, false);
+  assert.ok(argsUnborn.includes("--fixed-strings"));
+  assert.equal(argsUnborn.includes("HEAD"), false);
+
+  assert.equal(language("Makefile"), null);
+  assert.equal(language("src/go"), null);
+  assert.equal(language("dir/.gitignore"), null);
+  assert.ok(language("src/main.ts") !== null);
+  assert.ok(language("cmd/app.go") !== null);
+});
+
+// GI11: resolveEmptyRepoLabel never flashes "No folder" during initial/stale/loading repo reads,
+// and refs-tree composite scopes ("branches", "tags-stashes") partition refs cleanly for the 5-tab sidebar.
+test("GI11: resolveEmptyRepoLabel prevents 'No folder' flash and refs-tree composite scopes partition cleanly", async () => {
+  const { buildRefRows } = await import("../overlay/mods/git-panel/refs-tree.js");
+
+  // Explicit error always wins
+  assert.equal(resolveEmptyRepoLabel({ error: "Not a git repository", loading: true, stale: true, contextChanged: true }), "Not a git repository");
+  assert.equal(resolveEmptyRepoLabel({ error: "No folder", loading: false, stale: false, contextChanged: false }), "No folder");
+  // Any pending read state must show loading indicator, never "No folder"
+  for (const [loading, stale, contextChanged] of [
+    [true, false, false],
+    [false, true, false],
+    [false, false, true],
+    [true, true, true],
+  ]) {
+    assert.equal(
+      resolveEmptyRepoLabel({ error: null, loading, stale, contextChanged }),
+      "Reading the repository…",
+      `loading=${loading} stale=${stale} contextChanged=${contextChanged}`,
+    );
+  }
+  assert.equal(resolveEmptyRepoLabel({ error: null, loading: false, stale: false, contextChanged: false }), "No folder");
+
+  // Composite sidebar scopes
+  const sample = {
+    heads: [{ name: "main", head: true, oid: "a1" }],
+    remotes: [{ name: "origin/main", remote: "origin", branch: "main", oid: "a1" }],
+    tags: [{ name: "v1.0.0", oid: "a1" }],
+    stashes: [{ ref: "stash@{0}", subject: "WIP", sha: "s1" }],
+    worktrees: [{ path: "/tmp/wt1", branch: "feat", head: "a1", main: false }],
+    folded: {},
+    query: "",
+  };
+  const brSections = buildRefRows({ ...sample, scope: "branches" }).rows.filter((r) => r.type === "section").map((r) => r.key);
+  assert.deepEqual(brSections, ["sec:heads", "sec:remote:origin", "sec:worktrees"]);
+  const tsSections = buildRefRows({ ...sample, scope: "tags-stashes" }).rows.filter((r) => r.type === "section").map((r) => r.key);
+  assert.deepEqual(tsSections, ["sec:tags", "sec:stashes"]);
+});
+
+// GI12: isGitPanelVisible detects active standalone Git tab even when tab.new props were dropped across reload
+test("GI12: isGitPanelVisible handles docked sidebar, active standalone tab with dropped props, and hidden background", () => {
+  const spOnGit = { id: "sp1", active: true, tabs: [{ id: "t-term", active: false }, { id: "t-git", active: true }] };
+  const spOnTerm = { id: "sp1", active: true, tabs: [{ id: "t-term", active: true }, { id: "t-git", active: false }] };
+  const allPanes = [
+    { pane: "p1", tab: "t-term", terminal: "t1", mod: null },
+    { pane: "p2", tab: "t-git", terminal: null, mod: "git-panel" },
+  ];
+
+  // Reloaded standalone tab where props.standalone was lost & right sidebar is hidden -> MUST be visible
+  assert.equal(isGitPanelVisible({ pin: null, standalone: false, layoutVisible: false, activeSpace: spOnGit, allPanes }), true);
+  // Hidden right sidebar while on terminal tab -> MUST NOT poll in background
+  assert.equal(isGitPanelVisible({ pin: null, standalone: false, layoutVisible: false, activeSpace: spOnTerm, allPanes }), false);
+  // Open right sidebar on changes while on terminal tab -> visible
+  assert.equal(isGitPanelVisible({ pin: null, standalone: false, layoutVisible: true, activeSpace: spOnTerm, allPanes }), true);
+  // Explicit standalone with ownTab matching / mismatching
+  assert.equal(isGitPanelVisible({ pin: null, standalone: true, ownTab: "t-git", layoutVisible: false, activeSpace: spOnGit, allPanes }), true);
+  assert.equal(isGitPanelVisible({ pin: null, standalone: true, ownTab: "t-git", layoutVisible: false, activeSpace: spOnTerm, allPanes }), false);
+  // Pinned test window -> always visible
+  assert.equal(isGitPanelVisible({ pin: { cwd: "/tmp/repo", on: null }, standalone: false, layoutVisible: false, activeSpace: null, allPanes: [] }), true);
+});
+
+// GI13: formatRepoIdentity extracts repo name & non-truncated full absolute path across POSIX/CJK/remote/edge inputs
+test("GI13: formatRepoIdentity normalizes local, CJK/space, trailing-slash, root, remote, and empty repo paths", () => {
+  assert.deepEqual(
+    formatRepoIdentity({ root: "/workspace/projects/demo-app", on: null }),
+    { name: "demo-app", fullPath: "/workspace/projects/demo-app", machine: null, copyText: "/workspace/projects/demo-app" },
+  );
+  assert.deepEqual(
+    formatRepoIdentity({ root: "/workspace/工作区/产品 文档/my-repo///", on: "" }),
+    { name: "my-repo", fullPath: "/workspace/工作区/产品 文档/my-repo", machine: null, copyText: "/workspace/工作区/产品 文档/my-repo" },
+  );
+  assert.deepEqual(
+    formatRepoIdentity({ root: "/", on: null }),
+    { name: "/", fullPath: "/", machine: null, copyText: "/" },
+  );
+  assert.deepEqual(
+    formatRepoIdentity({ root: "/srv/repos/app/", on: "build-box" }),
+    { name: "app", fullPath: "/srv/repos/app", machine: "build-box", copyText: "/srv/repos/app" },
+  );
+  assert.equal(formatRepoIdentity({ root: "", on: null }), null);
+  assert.equal(formatRepoIdentity({ root: "   ", on: "build-box" }), null);
+  assert.equal(formatRepoIdentity({ root: null }), null);
+  assert.equal(formatRepoIdentity(), null);
 });

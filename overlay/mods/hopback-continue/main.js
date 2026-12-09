@@ -10,6 +10,7 @@ import { hb, tidy, resumeSession, NOT_INSTALLED } from "./lib.js";
 
 export default class Continue extends View {
   init(_props, cx) {
+    this.overlay = props()?.overlay;
     cx.spawn(async () => {
       let msg = null;
       try {
@@ -18,7 +19,7 @@ export default class Continue extends View {
         msg = { title: "hopback", body: String(e?.message ?? e), level: "error" };
       }
       if (msg) notify(msg);
-      closeOverlay(props().overlay);
+      closeOverlay(this.overlay ?? props()?.overlay);
     });
   }
 

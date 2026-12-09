@@ -19,7 +19,7 @@
 // keys and passes nothing on, so they come as commands; Enter is the field's own `submit`.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, theme, props, closeOverlay, run, shared, setShared, nextCommand, checking } from "herdr";
+import { spaces, panes, focused, exec, theme, props, closeOverlay, run, shared, setShared, nextCommand, checking } from "herdr";
 import * as match from "./match.js";
 import * as ops from "./ops.js";
 import * as fieldKeys from "./fieldkeys.js";
@@ -83,7 +83,7 @@ export default class GoToFile extends View {
     const pane = f?.pane ? here.find((p) => p.pane === f.pane) : null;
     // A terminal block of the layout is no pane: its machine is in its address.
     const on = (f && f.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine) ?? null;
-    const shown = tab ? shared(`${EDITOR}.shown`)?.[tab] : null;
+    const shown = tab ? (shared(`${EDITOR}.shown`)?.[tab] ?? shared(`${DOCVIEW}.shown`)?.[tab]) : null;
     const file = shown?.path && (shown.on ?? null) === on ? shown.path : null;
     let cwd = pane?.mod ? null : pane?.cwd || f?.cwd || null;
     if (pane?.mod) {
@@ -153,7 +153,12 @@ export default class GoToFile extends View {
   typed(cx) {
     this.at = 0;
     this.scroll.scroll_to_item(0);
-    this.show();
+    const rankTurn = this.rankTurn = (this.rankTurn ?? 0) + 1;
+    if ((this.pool?.paths?.length ?? 0) > 1000) {
+      cx.timer.after(60, (cx) => { if (this.rankTurn === rankTurn) { this.show(); cx.notify(); } });
+    } else {
+      this.show();
+    }
     if (!this.ix || !this.cut) return;
     const turn = ++this.turn;
     cx.timer.after(TYPE_AFTER, (cx) => { if (turn === this.turn) this.ask(cx); });
@@ -170,12 +175,12 @@ export default class GoToFile extends View {
       let got;
       try { got = await ops.list(this.root, this.on, q.terms.map(match.pattern)); } catch (e) { got = { error: String(e?.message ?? e) }; }
       this.asking = false;
+      if (this.again) { this.again = false; this.ask(cx); return; }
       this.error = got.error ?? null;
       if (!got.error) { this.pool = match.index(got.paths); this.more = got.cut; }
       this.show();
       this.at = Math.min(this.at, Math.max(0, this.rows.length - 1));
       cx.notify();
-      if (this.again) { this.again = false; this.ask(cx); }
     });
   }
 
@@ -186,8 +191,13 @@ export default class GoToFile extends View {
     this.scroll.scroll_to_item(this.at);
   }
 
-  close() {
+  dismiss() {
     closeOverlay(this.overlay);
+  }
+
+  close() {
+    this.input?.release?.();
+    this.scroll?.release?.();
   }
 
   // Opens the file in the tab's editor, which takes it from shared state (and the line to go
@@ -198,17 +208,27 @@ export default class GoToFile extends View {
     const targetMod = !q.line && DOCVIEW_EXT.test(r.path) ? DOCVIEW : EDITOR;
     // Enter may come twice, as the field's `submit` and as a key.
     this.gone = true;
-    this.close();
+    this.dismiss();
     ops.remember(this.project, r.path);
     const full = ops.under(this.root, r.path), on = this.on ?? null;
     const select = targetMod === EDITOR && q.line ? { line: q.line, start: column, end: column } : null;
     const sp = spaces().find((s) => s.active);
     if (targetMod === EDITOR && !select && /\.html?$/i.test(full) && !on && !sp?.machine) {
+      if (shared("web.openPolicy") === "external") {
+        exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", full], { timeout: 5000 }).catch(() => {});
+        return;
+      }
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];
       if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
       const hname = full.split("/").filter(Boolean).pop() || full;
-      setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-      run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", full] });
+      exec("test", ["-x", "/opt/homebrew/bin/terminal-browser"], { timeout: 1500 }).then((res) => {
+        if (res.code === 0) {
+          setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
+          run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", full] });
+        } else {
+          run("tab.new", { name: hname, space: sp?.id, mod: EDITOR, props: { file: full, on } });
+        }
+      }, () => run("tab.new", { name: hname, space: sp?.id, mod: EDITOR, props: { file: full, on } }));
       return;
     }
     const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${full}`;
@@ -246,8 +266,8 @@ export default class GoToFile extends View {
       .items_center()
       .rounded(7)
       .cursor_pointer()
-      .when(i === this.at, (el) => el.bg(t.hover))
-      .hover((s) => s.bg(t.hover))
+      .when(i === this.at, (el) => el.bg(t.selected))
+      .when(i !== this.at, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => this.pick(r))
       .child(h_flex().flex_none().max_w(360).overflow_hidden().text_color(t.foreground)
         .children(r.pieces.map((p) => div().flex_none().whitespace_nowrap().when(p.hit, (d) => d.text_color(t.accent).font_semibold()).child(hard(p.text)))))
@@ -273,7 +293,7 @@ export default class GoToFile extends View {
       // For a key no binding took. The rest count only with the keyboard on the popup itself:
       // Enter in the field comes here too, after its `submit`.
       .on_key_down((e, cx) => {
-        if (e.key === "escape") return this.close();
+        if (e.key === "escape") return this.dismiss();
         if (!this.handle.is_focused()) return;
         if (e.key === "down") this.move(1);
         else if (e.key === "up") this.move(-1);
@@ -285,13 +305,16 @@ export default class GoToFile extends View {
       .child(h_flex().items_center().gap(8)
         .child(div().flex_none().text_size(15).font_semibold().text_color(t.foreground).child("Go to File"))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(name))
-        .child(div().id("gtf-esc").flex_none().px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.close()).child("Esc")))
+        .child(div().id("gtf-esc").flex_none().px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.dismiss()).child("Esc")))
       .child(h_flex().h(36).flex_none().px(10).gap(8).items_center().rounded(9).border_1().border_color(t.accent).bg(t.background)
         .child(svg("mods/workspace-chrome/search.svg").size(15).flex_none().text_color(t.dim))
-        .child(Input.new(this.input).flex_1().h_full().text_size(12.8).text_color(t.foreground))
+        .child(Input.new(this.input).flex_1().min_w(0).h_full().text_size(12.8).text_color(t.foreground))
+        .when(Boolean(this.input.value()), (el) => el.child(div().id("gtf-clear").flex_none().px(5).py(1).rounded(4).text_size(13).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Clear").on_click((_e, cx) => { this.input.set_value(""); this.typed(cx); }).child("×")))
         .when(Boolean(q.line), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(`line ${num(q.line)}`))))
-      .when(rows.length > 0, (el) => el.child(v_flex().id("gtf-list").flex_none().h(Math.min(rows.length, TALL) * ROW).overflow_y_scrollbar().track_scroll(this.scroll)
-        .children(rows.map((r, i) => this.row(t, r, i)))))
+      .child(rows.length > 0
+        ? v_flex().id("gtf-list").flex_none().h(TALL * ROW).overflow_y_scrollbar().track_scroll(this.scroll)
+            .children(rows.map((r, i) => this.row(t, r, i)))
+        : div().id("gtf-list").flex_none().h(TALL * ROW).px(10).py(12).text_size(12).text_color(this.error ? t.blocked : t.dim).child(says || "No files"))
       .child(h_flex().flex_none().px(4).gap(10).text_size(11).text_color(this.error ? t.blocked : t.dim)
         .child(div().flex_1().min_w(0).truncate().child(says))
         .child(div().flex_none().text_color(t.dim).child("name:12 goes to a line")));

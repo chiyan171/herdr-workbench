@@ -33,6 +33,7 @@ function rows(address) {
 export default class Menu {
   init(cx) {
     this.at = 0;
+    this.overlay = props()?.overlay;
     this.handle = cx.focus_handle();
     this.handle.focus();
   }
@@ -42,7 +43,7 @@ export default class Menu {
     const p = props() ?? {};
     const list = rows(p.menu?.address);
     const choose = (r) => {
-      closeOverlay(p.overlay);
+      closeOverlay(this.overlay ?? p.overlay);
       r.act();
     };
     // The popup is as tall as its rows, so nothing here may scroll.
@@ -55,11 +56,13 @@ export default class Menu {
       .bg(t.popover)
       .text_size(12.8)
       .on_key_down((e, cx) => {
+        if (e.key === "escape") { cx.stop_propagation(); closeOverlay(this.overlay ?? p.overlay); return; }
+        if (!list.length) return;
         if (e.key === "down") this.at = (this.at + 1) % list.length;
         else if (e.key === "up") this.at = (this.at + list.length - 1) % list.length;
-        else if (e.key === "enter") { if (list[this.at]) choose(list[this.at]); }
-        else if (e.key === "escape") closeOverlay(p.overlay);
+        else if (e.key === "enter") { if (list[this.at]) choose(list[this.at]); cx.stop_propagation(); return; }
         else return;
+        cx.stop_propagation();
         cx.notify();
       })
       .children(list.map((r, i) => h_flex()

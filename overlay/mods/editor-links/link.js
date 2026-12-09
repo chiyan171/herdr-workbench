@@ -2,8 +2,20 @@
 // - Supported Files documents -> docview (Office/PDF/CSV/image), terminal-browser (local HTML), or file-editor (Markdown/code/text with :line:col / #L jump).
 // - Web URLs (http/https) -> deduplicated Herdr terminal-browser live tab (fallback "pass" if remote or unavailable).
 // - Unsupported document/binary formats & non-http(s) URI schemes -> external OS default app.
-import { setShared, shared, spaces, run, exec, window as app } from "herdr";
-import { classifyTarget, parseLinkPlace } from "./link-router.js";
+import { setShared, shared, spaces, run, exec, home, window as app } from "herdr";
+import { classifyTarget, parseLinkPlace, resolveWebOpenRoute } from "./link-router.js";
+
+const pendingOpens = new Map();
+function isDuplicateOpen(key) {
+  const now = Date.now();
+  const prev = pendingOpens.get(key) || 0;
+  if (now - prev < 600) return true;
+  pendingOpens.set(key, now);
+  if (pendingOpens.size > 64) {
+    for (const [k, ts] of pendingOpens) if (now - ts > 5000) pendingOpens.delete(k);
+  }
+  return false;
+}
 
 const EDITOR = "file-editor";
 const DOCVIEW = "docview";
@@ -32,7 +44,15 @@ function webTabName(url) {
   }
 }
 
+async function openInEgoLite(target) {
+  const r = await exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target], { timeout: CHECK_FOR }).catch(() => null);
+  return r?.code === 0 ? "handled" : "pass";
+}
+
 async function openWebInHerdr(url, sp) {
+  if (resolveWebOpenRoute({ kind: "web", target: url, policy: shared("web.openPolicy") }) === "external") {
+    return openInEgoLite(url);
+  }
   if (!(await checkTerminalBrowser())) return "pass";
   const wkey = `${sp?.id ?? ""}\nweb-browser\n${url}`;
   const existing = shared("herdr.webTabs")?.[wkey];
@@ -76,6 +96,9 @@ async function openFileTarget(target, on, sp) {
     return "pass";
   }
   if (target.kind === "html" && !on && !sp?.machine) {
+    if (resolveWebOpenRoute({ kind: "html", target: path, policy: shared("web.openPolicy") }) === "external") {
+      return openInEgoLite(path);
+    }
     if (!(await checkTerminalBrowser())) return "pass";
     const hkey = `${sp?.id ?? ""}\nhtml-browser\n${path}`;
     const hexist = shared("herdr.fileTabs")?.[hkey];
@@ -118,9 +141,12 @@ export async function handleLink({ link, source }) {
   if (!source?.tab) return "pass";
   const on = source.machine ?? null;
   const sp = spaces().find((s) => s.active);
+  const h = home();
 
   if (link.kind === "url") {
-    const target = classifyTarget(link.url || link.raw, { cwd: source.cwd ?? "", machine: on });
+    const rawUrl = link.url || link.raw;
+    if (isDuplicateOpen(`url:${on ?? ""}:${rawUrl}`)) return "handled";
+    const target = classifyTarget(rawUrl, { cwd: source.cwd ?? "", home: h, machine: on });
     if (target.kind === "web") {
       if (!on && !sp?.machine) return openWebInHerdr(target.url, sp);
       return "pass";
@@ -136,7 +162,8 @@ export async function handleLink({ link, source }) {
   const line = link.line ?? own.line;
   const col = link.line ? (link.column ?? null) : own.col;
   const baseRaw = link.path ? `${link.path}${line ? `:${line}${col ? `:${col}` : ""}` : ""}` : link.raw;
-  const target = classifyTarget(baseRaw, { cwd: source.cwd ?? "", machine: on });
+  if (isDuplicateOpen(`file:${on ?? ""}:${source.cwd ?? ""}:${baseRaw}`)) return "handled";
+  const target = classifyTarget(baseRaw, { cwd: source.cwd ?? "", home: h, machine: on });
   if (target.kind === "docview" || target.kind === "html" || target.kind === "editor" || target.kind === "external-file") {
     if (target.kind === "editor") {
       target.line = line ?? target.line;

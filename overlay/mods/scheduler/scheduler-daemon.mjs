@@ -28,7 +28,7 @@ const EXTRA_PATH = [
 ].filter(Boolean);
 const CHILD_ENV = {
   ...process.env,
-  PATH: [...EXTRA_PATH, process.env.PATH || ""].filter(Boolean).join(":"),
+  PATH: [process.env.PATH || "", ...EXTRA_PATH].filter(Boolean).join(":"),
 };
 delete CHILD_ENV.HC_SCOPE;
 
@@ -71,7 +71,10 @@ function buildPlistXml({ nodeBin, daemonScript, stateFile, dataRoot }) {
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>StandardOutPath</key>
   <string>${xmlEsc(logOut)}</string>
   <key>StandardErrorPath</key>
@@ -88,8 +91,10 @@ function buildPlistXml({ nodeBin, daemonScript, stateFile, dataRoot }) {
 `;
 }
 
-export function getLaunchAgentStatus() {
+let laCache = { at: 0, val: null };
+export function getLaunchAgentStatus({ force = false } = {}) {
   if (process.platform !== "darwin") return { supported: false, installed: false, loaded: false, plist: LAUNCHAGENT_PLIST };
+  if (!force && laCache.val && Date.now() - laCache.at < 30000) return laCache.val;
   const installed = fs.existsSync(LAUNCHAGENT_PLIST);
   let loaded = false;
   if (installed) {
@@ -97,17 +102,26 @@ export function getLaunchAgentStatus() {
     const r = spawnSync("launchctl", ["print", `gui/${uid}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 3000 });
     loaded = r.status === 0;
   }
-  return { supported: true, installed, loaded, plist: LAUNCHAGENT_PLIST };
+  const val = { supported: true, installed, loaded, plist: LAUNCHAGENT_PLIST };
+  laCache = { at: Date.now(), val };
+  return val;
 }
 
-export function setLaunchAgentEnabled(enabled, { stateFile, dataRoot, daemonScript }) {
+export function setLaunchAgentEnabled(enabled, { stateFile, dataRoot, daemonScript, deferBootout = false }) {
   if (process.platform !== "darwin") throw new Error("LaunchAgent is only supported on macOS");
   const uid = process.getuid?.() ?? 501;
   const domain = `gui/${uid}`;
+  laCache = { at: 0, val: null };
   if (!enabled) {
-    spawnSync("launchctl", ["bootout", `${domain}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 5000 });
     try { fs.unlinkSync(LAUNCHAGENT_PLIST); } catch {}
-    return getLaunchAgentStatus();
+    if (deferBootout) {
+      setTimeout(() => {
+        spawnSync("launchctl", ["bootout", `${domain}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 5000 });
+      }, 80);
+      return { supported: true, installed: false, loaded: false, plist: LAUNCHAGENT_PLIST };
+    }
+    spawnSync("launchctl", ["bootout", `${domain}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 5000 });
+    return getLaunchAgentStatus({ force: true });
   }
   fs.mkdirSync(path.dirname(LAUNCHAGENT_PLIST), { recursive: true });
   const xml = buildPlistXml({ nodeBin: process.execPath, daemonScript, stateFile, dataRoot });
@@ -117,51 +131,84 @@ export function setLaunchAgentEnabled(enabled, { stateFile, dataRoot, daemonScri
   spawnSync("launchctl", ["bootout", `${domain}/${LAUNCHAGENT_LABEL}`], { encoding: "utf8", timeout: 5000 });
   const r = spawnSync("launchctl", ["bootstrap", domain, LAUNCHAGENT_PLIST], { encoding: "utf8", timeout: 5000 });
   if (r.status !== 0) {
-    // Fallback to legacy load -w if bootstrap fails in some launchd contexts
     const r2 = spawnSync("launchctl", ["load", "-w", LAUNCHAGENT_PLIST], { encoding: "utf8", timeout: 5000 });
     if (r2.status !== 0) throw new Error((r.stderr || r2.stderr || "launchctl failed").trim());
   }
-  return getLaunchAgentStatus();
+  return getLaunchAgentStatus({ force: true });
 }
 
 function summarizeOutput(stdout, stderr) {
   const txt = String(stdout || "").trim();
-  // Try to pull result text from Claude/AGY JSON output
-  if (txt.startsWith("{")) {
+  // Try single JSON first (Claude / AGY)
+  if (txt.startsWith("{") && !txt.includes("\n")) {
     try {
       const obj = JSON.parse(txt);
       const res = obj.result || obj.response || obj.text || obj.message;
       if (typeof res === "string" && res.trim()) return res.trim().slice(0, 320);
     } catch {}
   }
+  // NDJSON parsing for Codex / OpenCode / streamed JSON lines (pick last human assistant text)
+  const rawLines = txt.split(/\r?\n/);
+  let lastNdjsonText = "";
+  for (let i = rawLines.length - 1; i >= 0; i--) {
+    const l = rawLines[i].trim();
+    if (!l || l.charCodeAt(0) !== 123) continue;
+    try {
+      const obj = JSON.parse(l);
+      const cand = obj.result || obj.response || obj.part?.text || obj.item?.text || obj.message?.content || obj.text;
+      if (typeof cand === "string" && cand.trim()) { lastNdjsonText = cand.trim(); break; }
+      if (Array.isArray(obj.item?.content)) {
+        const t = obj.item.content.map((b) => b?.text || "").filter(Boolean).join(" ").trim();
+        if (t) { lastNdjsonText = t; break; }
+      }
+    } catch {}
+  }
+  if (lastNdjsonText) return lastNdjsonText.replace(/\s+/g, " ").slice(0, 320);
   const lines = `${stdout || ""}\n${stderr || ""}`.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   return (lines.slice(-3).join(" | ") || "").slice(0, 320);
+}
+
+function killProcTree(proc, sig = "SIGTERM") {
+  if (!proc?.pid) return;
+  try { process.kill(-proc.pid, sig); } catch {
+    try { proc.kill(sig); } catch {}
+  }
 }
 
 function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
   return new Promise((resolve) => {
     const started = Date.now();
-    let stdout = "", stderr = "", killed = false, done = false;
+    let headOut = "", tailOut = "", stderr = "", killed = false, done = false;
+    const HEAD_CAP = 64 * 1024;
+    const TAIL_CAP = 192 * 1024;
     let proc;
     try {
-      proc = spawn(bin, args, { cwd: cwd || HOME, env: CHILD_ENV, stdio: ["ignore", "pipe", "pipe"] });
+      proc = spawn(bin, args, { cwd: cwd || HOME, env: CHILD_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     } catch (e) {
       return resolve({ code: 127, stdout: "", stderr: String(e?.message ?? e), timedOut: false, durationMs: 0 });
     }
     onProc?.(proc);
-    const limit = 256 * 1024;
-    proc.stdout.on("data", (d) => { if (stdout.length < limit) stdout += d.toString("utf8"); });
-    proc.stderr.on("data", (d) => { if (stderr.length < limit) stderr += d.toString("utf8"); });
+    proc.stdout.on("data", (d) => {
+      const chunk = d.toString("utf8");
+      if (headOut.length < HEAD_CAP) headOut += chunk.slice(0, HEAD_CAP - headOut.length);
+      tailOut += chunk;
+      if (tailOut.length > TAIL_CAP) tailOut = tailOut.slice(-TAIL_CAP);
+    });
+    proc.stderr.on("data", (d) => {
+      stderr += d.toString("utf8");
+      if (stderr.length > TAIL_CAP) stderr = stderr.slice(-TAIL_CAP);
+    });
     const tm = setTimeout(() => {
       killed = true;
-      try { proc.kill("SIGTERM"); } catch {}
-      setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, 3000);
+      killProcTree(proc, "SIGTERM");
+      setTimeout(() => killProcTree(proc, "SIGKILL"), 3000);
     }, timeoutMs);
     const finish = (code, errMsg = "") => {
       if (done) return;
       done = true;
       clearTimeout(tm);
       onProc?.(null);
+      const stdout = tailOut.length >= headOut.length ? (headOut === tailOut ? tailOut : `${headOut}\n${tailOut}`) : headOut;
       resolve({ code: code ?? 1, stdout, stderr: errMsg ? `${stderr}\n${errMsg}`.trim() : stderr, timedOut: killed, durationMs: Date.now() - started });
     };
     proc.on("error", (e) => finish(127, String(e?.message ?? e)));
@@ -270,10 +317,13 @@ export async function createSchedulerDaemon({
           }
         }
         if (!alive) {
-          const st = spawnSync("hc", ["start", "--cwd", job.cwd || HOME, "--name", `[定时] ${job.name}`, "--", job.agent === "antigravity" ? "agy" : job.agent], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
+          const safeName = `sched-${job.id.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "task"}`;
+          const st = spawnSync("hc", ["run", "--bg", "--json", "--cwd", job.cwd || HOME, "--name", safeName, "--", job.agent === "antigravity" ? "agy" : job.agent], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
           if (st.status === 0) {
-            try { addr = JSON.parse(st.stdout)?.address || st.stdout.trim(); } catch { addr = st.stdout.trim(); }
-            job.liveTerminal = addr || null;
+            try { const o = JSON.parse(st.stdout); addr = o?.address || o?.id || st.stdout.trim(); } catch { addr = st.stdout.trim(); }
+            const liveJob = jobs.find((j) => j.id === jobId);
+            if (liveJob) liveJob.liveTerminal = addr || null;
+            if (addr) await new Promise((r) => setTimeout(r, 1500));
           }
         }
         if (!addr) {
@@ -288,33 +338,40 @@ export async function createSchedulerDaemon({
           timeoutMs: (job.timeoutSec || 600) * 1000,
           onProc: (p) => { runState.proc = p; },
         });
-        if (spec.captureSession && res.code === 0) {
-          const captured = extractSessionIdFromOutput(job.agent, res.stdout, res.stderr);
-          if (captured) job.sessionId = captured;
-          if (job.sessionId) {
-            job.sessionInitialized = true;
-            job.turnsInSession = (job.turnsInSession || 0) + 1;
+        // Re-fetch current job from jobs array so concurrent edits are never lost and deleted jobs are skipped!
+        const curJob = jobs.find((j) => j.id === jobId);
+        if (curJob && spec.captureSession && res.code === 0) {
+          const captured = extractSessionIdFromOutput(curJob.agent, res.stdout, res.stderr);
+          if (captured) curJob.sessionId = captured;
+          if (curJob.sessionId) {
+            curJob.sessionInitialized = true;
+            curJob.turnsInSession = (curJob.turnsInSession || 0) + 1;
           }
         }
       }
 
+      // Re-fetch after async execution (job may have been edited or deleted while running)
+      const latestJob = jobs.find((j) => j.id === jobId);
       const status = res.timedOut ? "timeout" : res.code === 0 ? "ok" : "error";
       const summary = summarizeOutput(res.stdout, res.stderr) || (status === "ok" ? "执行完成" : `exit ${res.code}`);
+      if (!latestJob) {
+        return { ok: false, status: "deleted" };
+      }
       const rec = {
         ts: Date.now(),
         status,
         code: res.code,
         durationMs: res.durationMs,
         manual,
-        sessionId: job.sessionId,
+        sessionId: latestJob.sessionId,
         summary,
       };
-      job.lastRunAt = rec.ts;
-      job.lastStatus = status;
-      job.lastSummary = summary;
-      job.lastDurationMs = res.durationMs;
-      job.runCount = (job.runCount || 0) + 1;
-      if (job.schedule?.mode === "once" && status === "ok") job.enabled = false;
+      latestJob.lastRunAt = rec.ts;
+      latestJob.lastStatus = status;
+      latestJob.lastSummary = summary;
+      latestJob.lastDurationMs = res.durationMs;
+      latestJob.runCount = (latestJob.runCount || 0) + 1;
+      if (latestJob.schedule?.mode === "once" && status === "ok") latestJob.enabled = false;
       saveJobs();
       appendRun(jobId, rec);
       return { ok: status === "ok", status, record: rec };
@@ -334,10 +391,11 @@ export async function createSchedulerDaemon({
       if (job.lastTriggeredSlot >= curSlot) continue;
       const curDate = new Date(curSlot * 60000);
       let due = matchesSchedule(job.schedule, curDate);
-      // Missed-run grace window after Mac sleep/wake
-      if (!due && job.missedRunGraceMinutes > 0 && job.lastTriggeredSlot > 0) {
-        const fromSlot = Math.max(job.lastTriggeredSlot + 1, curSlot - job.missedRunGraceMinutes);
-        for (let s = curSlot - 1; s >= fromSlot; s--) {
+      // Missed-run grace window after Mac sleep/wake (armed floor prevents misfire after pause/edit while supporting first/once runs)
+      if (!due && job.missedRunGraceMinutes > 0) {
+        const armedSlot = Math.floor((job.updatedAt || job.createdAt || now) / 60000);
+        const floorSlot = Math.max((job.lastTriggeredSlot || 0) + 1, armedSlot, curSlot - job.missedRunGraceMinutes);
+        for (let s = curSlot - 1; s >= floorSlot; s--) {
           if (matchesSchedule(job.schedule, new Date(s * 60000))) { due = true; break; }
         }
       }
@@ -403,7 +461,7 @@ export async function createSchedulerDaemon({
         return;
       }
       if (req.method === "POST" && u.pathname === "/launchagent") {
-        const status = setLaunchAgentEnabled(Boolean(body.enabled), { stateFile, dataRoot, daemonScript });
+        const status = setLaunchAgentEnabled(Boolean(body.enabled), { stateFile, dataRoot, daemonScript, deferBootout: !body.enabled });
         return send(200, { ok: true, launchAgent: status });
       }
       if (req.method === "POST" && u.pathname === "/jobs/save") {
@@ -414,8 +472,12 @@ export async function createSchedulerDaemon({
         const existing = idx >= 0 ? jobs[idx] : null;
         const patch = { ...body };
         if (patch.sessionBindMode === "existing" && typeof patch.sessionId === "string" && patch.sessionId.trim()) {
-          patch.sessionId = patch.sessionId.trim();
-          patch.sessionInitialized = true;
+          const trimmedSid = patch.sessionId.trim();
+          patch.sessionId = trimmedSid;
+          // Preserve sessionInitialized=false if keeping an uninitialized pre-allocated UUID!
+          patch.sessionInitialized = (existing && existing.sessionId === trimmedSid)
+            ? Boolean(existing.sessionInitialized)
+            : true;
         } else if (patch.sessionBindMode === "new" && patch.sessionId === null) {
           patch.sessionId = null;
           patch.sessionInitialized = false;
@@ -438,11 +500,42 @@ export async function createSchedulerDaemon({
       if (req.method === "POST" && u.pathname === "/jobs/delete") {
         const idx = jobs.findIndex((j) => j.id === body.id);
         if (idx < 0) return send(404, { error: "Job not found" });
+        const removed = jobs[idx];
         const rs = running.get(body.id);
-        if (rs?.proc) try { rs.proc.kill("SIGTERM"); } catch {}
+        if (rs) {
+          rs.queued = false;
+          if (rs.proc) killProcTree(rs.proc, "SIGTERM");
+        }
         jobs.splice(idx, 1);
         saveJobs();
-        return send(200, { ok: true });
+        // Clean run log (move to trash for undo restore)
+        let trashedLog = null;
+        const logF = runLogFile(body.id);
+        if (fs.existsSync(logF)) {
+          try {
+            const trashDir = path.join(dataRoot, "trash");
+            fs.mkdirSync(trashDir, { recursive: true });
+            const dst = path.join(trashDir, `${Date.now()}-${path.basename(logF)}`);
+            fs.renameSync(logF, dst);
+            trashedLog = { from: logF, to: dst };
+          } catch {}
+        }
+        return send(200, { ok: true, deletedJob: removed, trashedLog });
+      }
+      if (req.method === "POST" && u.pathname === "/jobs/restore") {
+        const job = body?.job ? normalizeJob(body.job) : null;
+        if (!job) return send(400, { error: "Missing job payload" });
+        if (!jobs.some((j) => j.id === job.id)) {
+          jobs.unshift(job);
+          saveJobs();
+        }
+        if (body.trashedLog?.from && body.trashedLog?.to && fs.existsSync(body.trashedLog.to)) {
+          try {
+            fs.mkdirSync(path.dirname(body.trashedLog.from), { recursive: true });
+            if (!fs.existsSync(body.trashedLog.from)) fs.renameSync(body.trashedLog.to, body.trashedLog.from);
+          } catch {}
+        }
+        return send(200, { ok: true, job: enrichJob(job) });
       }
       if (req.method === "POST" && u.pathname === "/jobs/reset-session") {
         const job = jobs.find((j) => j.id === body.id);
@@ -470,9 +563,12 @@ export async function createSchedulerDaemon({
       }
       if (req.method === "POST" && u.pathname === "/jobs/stop") {
         const rs = running.get(body.id);
-        if (rs?.proc) {
-          try { rs.proc.kill("SIGTERM"); } catch {}
-          setTimeout(() => { try { rs.proc?.kill("SIGKILL"); } catch {} }, 2000);
+        if (rs) {
+          rs.queued = false;
+          if (rs.proc) {
+            killProcTree(rs.proc, "SIGTERM");
+            setTimeout(() => killProcTree(rs.proc, "SIGKILL"), 2000);
+          }
         }
         return send(200, { ok: true });
       }
@@ -521,11 +617,46 @@ async function hasLiveSibling(stateFile) {
   } catch { return false; }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function acquireBootLock(stateFile) {
+  const lockFile = `${stateFile}.boot.lock`;
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockFile, "wx", 0o600);
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      return () => { try { fs.unlinkSync(lockFile); } catch {} };
+    } catch (e) {
+      if (e?.code !== "EEXIST") return null;
+      try {
+        const st = fs.statSync(lockFile);
+        if (Date.now() - st.mtimeMs > 8000) fs.unlinkSync(lockFile);
+        else return null;
+      } catch { return null; }
+    }
+  }
+  return null;
+}
+
+const isMainEntry = (() => {
+  if (!process.argv[1]) return false;
+  try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url); }
+})();
+
+if (isMainEntry) {
   const [, , stateFile, dataRoot] = process.argv;
   if (!stateFile || !dataRoot) process.exit(2);
-  if (await hasLiveSibling(stateFile)) process.exit(0);
-  const d = await createSchedulerDaemon({ stateFile, dataRoot });
-  process.on("SIGTERM", () => d.close(true));
-  process.on("SIGINT", () => d.close(true));
+  const releaseLock = acquireBootLock(stateFile);
+  if (!releaseLock) process.exit(0);
+  try {
+    if (await hasLiveSibling(stateFile)) { releaseLock(); process.exit(0); }
+    const d = await createSchedulerDaemon({ stateFile, dataRoot });
+    releaseLock();
+    process.on("SIGTERM", () => d.close(true));
+    process.on("SIGINT", () => d.close(true));
+  } catch (e) {
+    releaseLock();
+    throw e;
+  }
 }

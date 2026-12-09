@@ -36,6 +36,8 @@ export default class BackForward extends View {
     const p = props();
     if (p?.overlay && Array.isArray(p.recent)) {
       this.menu = p;
+      this.handle = cx.focus_handle();
+      this.handle.focus();
       return;
     }
     this.history = checking() ? H.create() : H.load(localStorage.getItem(STORE));
@@ -102,7 +104,8 @@ export default class BackForward extends View {
         .child(div().flex_1().min_w(0).truncate().child(name))
         .when(Boolean(machine), (el) => el.child(div().max_w(100).truncate().text_size(11).text_color(t.muted).child(machine)));
     };
-    return v_flex().w_full().min_h(0).p(5).bg(t.popover).text_size(13).text_color(t.foreground)
+    return v_flex().id("recent-menu").track_focus(this.handle).w_full().min_h(0).p(5).bg(t.popover).text_size(13).text_color(t.foreground)
+      .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); closeOverlay(this.menu.overlay); } })
       .child(div().px(7).py(4).flex_none().text_size(11).font_semibold().text_color(t.muted).child("Recent workspaces"))
       .child(recent.length
         ? v_flex().id("recent-list").min_h(0).h(ROW_HEIGHT * Math.min(10, recent.length)).overflow_y_scrollbar().children(recent.map(row))

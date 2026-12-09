@@ -270,6 +270,7 @@ export default class Files extends View {
     this.handle = cx.focus_handle();
     this.treeScroll = VirtualListScrollHandle.new();
     this.treePlanCache = null;
+    this.treeRev = 0;
     this.pendingReveal = null;
     this.revealing = false;
     const savedMode = (() => { try { return localStorage.getItem(DOC_KEYS.mode); } catch { return null; } })();
@@ -335,7 +336,8 @@ export default class Files extends View {
   }
 
   close() {
-    if (this.other) return;
+    if (this.other) { this.other.close?.(); return; }
+    this.context?.watch?.pending?.cancel?.();
     this.doc.input?.release?.();
     this.doc.scroll?.release?.();
     this.treeScroll?.release?.();
@@ -567,6 +569,7 @@ export default class Files extends View {
     if (!this.current(context) || (path && !this.folders.has(path))) return;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
+    this.treeRev++;
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
   }
 
@@ -596,6 +599,7 @@ export default class Files extends View {
       this.nestedGit = cachedTree ? new Map(cachedTree.nestedGit) : new Map();
       this.error = null; this.limited = false;
       this.inIgnored = Boolean(cachedTree?.inIgnored); this.top = cachedTree?.top ?? null;
+      this.treeRev++;
       this.drag = null; this.over = null;
       // What undo takes back is of the folder that was shown.
       this.last = null;
@@ -674,6 +678,7 @@ export default class Files extends View {
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
         this.git = git; this.nestedGit = nestedGit; this.top = root; this.error = null;
         this.inIgnored = [...git.ignored].some(path => ops.within(cwd, path));
+        this.treeRev++;
         lruSet(treeCache, context.key, { entries: new Map(this.entries), git, nestedGit: new Map(nestedGit), top: root, inIgnored: this.inIgnored }, 20);
         if (this.doc.mode === "tree" && !docsCache.get(this.docProjKey(cwd, on))?.index?.items?.length) {
           cx.timer.after(300, cx => { if (this.current(context)) this.ensureDocs(cx, { silent: true }); });
@@ -714,15 +719,25 @@ export default class Files extends View {
     // is no longer the last. If it fails, and nothing else began meanwhile, that one is again.
     const before = this.last, turn = quiet ? this.turn : ++this.turn;
     if (!quiet) this.last = null;
+    // 1-frame Optimistic UI for same-root tree mutations
+    const sameRoot = !quiet && r.root === this.root && (r.on ?? null) === (this.on ?? null);
+    let appliedOptimistic = false;
+    if (sameRoot) {
+      if (r.op === "move") { this.moved(r.from, r.to); appliedOptimistic = true; }
+      else if (r.op === "trash") { this.gone(r.from); appliedOptimistic = true; }
+      else if (r.op === "make") { this.made(r.to, Boolean(r.dir)); appliedOptimistic = true; }
+      if (appliedOptimistic) cx.notify();
+    }
     cx.spawn(async cx => {
       const done = await ops.perform(r);
       if (done.error) {
         notify({ title: done.title ?? failed(r), body: done.error, level: "error" });
         if (!quiet && !r.undo && turn === this.turn) this.last = before;
+        if (appliedOptimistic) this.refresh(cx, true);
       }
       else if (r.op === "clip") notify({ title: `Copied “${ops.base(r.from)}”`, body: "Paste it in Finder, or in a folder here" });
       else if (!quiet) {
-        if (r.root === this.root && (r.on ?? null) === (this.on ?? null)) {
+        if (!appliedOptimistic && r.root === this.root && (r.on ?? null) === (this.on ?? null)) {
           if (r.op === "move") this.moved(r.from, r.to); else if (r.op === "trash") this.gone(r.from);
           else if (r.op === "make") this.made(r.to, Boolean(r.dir));
         }
@@ -739,8 +754,8 @@ export default class Files extends View {
         else if (r.undo && ops.parent(r.from) === ops.parent(r.to)) notify({ title: `Renamed “${ops.base(r.from)}” back`, body: `to “${name}”` });
         else if (r.undo) notify({ title: `Moved “${name}” back`, body: `to ${where}` });
       }
-      if (!quiet) this.refresh(cx, true);
-      cx.notify();
+      if (!quiet && !done.error) this.refresh(cx, true);
+      if (!appliedOptimistic || done.error) cx.notify();
     });
   }
 
@@ -821,6 +836,7 @@ export default class Files extends View {
       list.push({ ...entry, name: ops.base(to) });
       list.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
     }
+    this.treeRev++;
     this.syncDocPaths("move", from, to);
   }
 
@@ -832,12 +848,14 @@ export default class Files extends View {
       list.push({ name: ops.base(path), dir });
       list.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
     }
+    this.treeRev++;
   }
 
   gone(path) {
     if (this.cursor && ops.within(this.cursor, path)) this.cursor = ops.parent(path);
     this.take(path);
     for (const folder of [...this.folders]) if (ops.within(folder, path)) { this.folders.delete(folder); this.entries.delete(folder); }
+    this.treeRev++;
     this.syncDocPaths("gone", path);
   }
 
@@ -891,6 +909,7 @@ export default class Files extends View {
         });
       }
     }
+    this.treeRev++;
     cx.notify();
   }
 
@@ -967,6 +986,7 @@ export default class Files extends View {
     for (const a of ancs) this.folders.add(a);
     this.handle.focus();
     this.cursor = this.scrollTo = rel;
+    this.treeRev++;
     this.treePlanCache = null;
     const missing = ["", ...ancs].filter((d) => !this.entries.has(d));
     if (missing.length === 0) {
@@ -988,17 +1008,30 @@ export default class Files extends View {
   }
 
   treeKey(e, cx) {
-    if (this.doc.mode === "docs" || this.doc.focused) return;
-    if (!this.handle.is_focused() || Object.values(e.modifiers ?? {}).some(Boolean)) return;
-    const at = this.tree.indexOf(this.cursor), path = this.tree[at];
-    let next = path;
-    if (e.key === "escape") {
+    if (e.key === "escape" && !Object.values(e.modifiers ?? {}).some(Boolean)) {
+      if (this.doc.mode === "docs" && (this.doc.rawQuery || this.doc.query)) {
+        this.doc.qTurn++;
+        this.doc.input.set_value("");
+        this.doc.rawQuery = this.doc.query = "";
+        this.doc.scroll.scroll_to_item(0);
+        cx.stop_propagation();
+        cx.notify();
+        return;
+      }
       const pane = focused()?.pane;
       if (pane) {
         run("pane.focus", { pane });
         if (panes().some(p => p.pane === pane && p.mod === EDITOR)) run("file-editor.focus");
+        cx.stop_propagation();
+        cx.notify();
       }
-    } else if (!this.tree.length) return;
+      return;
+    }
+    if (this.doc.mode === "docs" || this.doc.focused) return;
+    if (!this.handle.is_focused() || Object.values(e.modifiers ?? {}).some(Boolean)) return;
+    const at = this.tree.indexOf(this.cursor), path = this.tree[at];
+    let next = path;
+    if (!this.tree.length) return;
     else if (e.key === "down" || e.key === "up") {
       next = this.tree[Math.max(0, Math.min(this.tree.length - 1, at + (e.key === "down" ? 1 : -1)))];
     } else if (e.key === "left") {
@@ -1017,6 +1050,8 @@ export default class Files extends View {
 
   // Memoized flat tree rows for virtualized Files view (prevents 50ms QuickJS `interrupted` on large repos).
   flatTreeRows(dark) {
+    const cacheKey = `${this.treeRev}|${dark ? 1 : 0}|${this.root ?? ""}`;
+    if (this.treePlanCache?.key === cacheKey) return this.treePlanCache.rows;
     const out = [];
     const walk = (prefix, depth, parentName, ignoredParent, git) => {
       if (out.length >= TOTAL || depth > 40) return;
@@ -1041,6 +1076,7 @@ export default class Files extends View {
       }
     };
     walk("", 0, this.root?.split("/").pop(), this.inIgnored, this.git);
+    this.treePlanCache = { key: cacheKey, rows: out };
     return out;
   }
 
@@ -1048,6 +1084,7 @@ export default class Files extends View {
     const { path, entry, depth, open, ignored, icon, mark } = r;
     const isSel = path === highlight;
     return h_flex().w_full().min_w(0).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer()
+      .drag_paths([r.absolute], { on: this.on })
       .when(isSel, el => el.bg(t.selected))
       .when(!isSel, el => el.hover(st => st.bg(t.hover)))
       .child(entry.dir ? svg(`mods/file-explorer/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
@@ -1253,7 +1290,11 @@ export default class Files extends View {
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11.5).text_color(t.dim).child(this.root?.split(/[\\/]/).pop() ?? ""))
         .when(Boolean(active), el => el.child(h_flex().id("files-reveal").size(24).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
           .hover(st => st.bg(t.hover)).tooltip("Reveal active file in Files").on_click((_e, cx) => this.reveal(cx))
-          .child(svg("mods/file-explorer/reveal.svg").size(15).text_color(t.muted)))))
+          .child(svg("mods/file-explorer/reveal.svg").size(15).text_color(t.muted))))
+        .child(h_flex().id("files-open-tab").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
+          .hover(st => st.bg(t.hover).text_color(t.foreground))
+          .tooltip("在宽屏独立标签页打开文件编辑工作台 (Cmd+Shift+E)")
+          .on_click(() => run("tabs-names.open-editor")).child("↗ 宽屏")))
       .child(isDocs
         ? this.renderDocs(t, active, dark, cx)
         : v_flex().id("files-tree").flex_1().min_h(0).overflow_hidden().border_1().border_color(this.over?.dir === "" ? t.accent : CLEAR).rounded_b(10)
@@ -1285,7 +1326,7 @@ export default class Files extends View {
                     this.menu({ path: r.path, dir: r.entry.dir, diff });
                   })))
               .child(Scrollbar.vertical("files-tree-vlist").viewport_from_layout().absolute().inset_0())
-            : div().flex_1().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder")))
+            : div().flex_1().p(8).text_size(12).text_color(t.dim).on_mouse_down("right", () => this.menu()).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder")))
           .when(this.limited, el => el.child(div().flex_none().px(8).py(4).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))));
   }
 }

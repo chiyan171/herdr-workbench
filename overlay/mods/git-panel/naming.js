@@ -68,7 +68,6 @@ export default class Naming {
       this.pathInput.on("submit", () => this.submit());
     }
     this.input.focus();
-    cx.timer.after(600, () => this.input.focus());
     this.handle = cx.focus_handle();
   }
 

@@ -91,7 +91,7 @@ function classifyPath(path, { line = null, col = null, machine = null } = {}) {
   return { kind: "editor", path, line, col };
 }
 
-export function classifyTarget(raw, { cwd = "", baseFile = "", machine = null } = {}) {
+export function classifyTarget(raw, { cwd = "", baseFile = "", machine = null, home = "" } = {}) {
   let s = String(raw ?? "").trim();
   if (s.startsWith("<") && s.endsWith(">")) s = s.slice(1, -1).trim();
   if (!s || s.startsWith("#")) return { kind: "noop" };
@@ -119,7 +119,13 @@ export function classifyTarget(raw, { cwd = "", baseFile = "", machine = null } 
   if (!rest) return { kind: "noop" };
 
   let resolved = "";
-  if (rest.startsWith("/")) {
+  if (rest === "~" || rest.startsWith("~/")) {
+    const inferredHome = String(home || "").replace(/\/+$/, "")
+      || /^(\/(?:Users|home)\/[^/]+)/.exec(String(baseFile || cwd || ""))?.[1]
+      || "";
+    if (!inferredHome) return { kind: "noop" };
+    resolved = normalizePosixPath(rest === "~" ? inferredHome : `${inferredHome}${rest.slice(1)}`);
+  } else if (rest.startsWith("/")) {
     resolved = normalizePosixPath(rest);
   } else {
     const baseDir = parentDir(baseFile) || String(cwd ?? "").replace(/\/+$/, "");
@@ -191,6 +197,12 @@ function classifyScannedToken(raw) {
     if (!isKnownPath(place.rest)) return null;
     const suffix = raw.slice(place.rest.length);
     return `file://${encodeURI(place.rest)}${suffix}`;
+  }
+  // Standalone home-relative path ~/dir/file.ext
+  if (c0 === 126 /* '~' */ && raw.startsWith("~/") && raw.length > 3 && !/[()[\]{}]/.test(raw)) {
+    const place = parseLinkPlace(raw);
+    if (!isKnownPath(place.rest)) return null;
+    return raw;
   }
   return null;
 }
@@ -402,4 +414,46 @@ export function autolinkMarkdown(text) {
       return outPos - cumAfter[k];
     },
   };
+}
+
+export const WEB_OPEN_POLICIES = ["builtin", "split", "external"];
+export const WEB_VIEWPORT_PRESETS = ["auto", "zoom-110", "zoom-125"];
+
+export function isLocalOrLanUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return false;
+  if (s.startsWith("/") || s.startsWith("~/") || s.startsWith("file://")) return true;
+  try {
+    const u = new URL(/^https?:\/\//i.test(s) ? s : `http://${s}`);
+    const h = u.hostname.toLowerCase();
+    return h === "localhost"
+      || h === "127.0.0.1"
+      || h === "::1"
+      || h === "[::1]"
+      || h === "0.0.0.0"
+      || h.endsWith(".local")
+      || /^192\.168\.\d{1,3}\.\d{1,3}$/.test(h)
+      || /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)
+      || /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(h);
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeWebPrefs(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const openPolicy = WEB_OPEN_POLICIES.includes(r.openPolicy) ? r.openPolicy : "builtin";
+  const viewportPreset = WEB_VIEWPORT_PRESETS.includes(r.viewportPreset) ? r.viewportPreset : "auto";
+  const layoutFix = r.layoutFix !== false;
+  return { openPolicy, viewportPreset, layoutFix };
+}
+
+export function resolveWebOpenRoute({ kind = "web", target = "", policy = "builtin" } = {}) {
+  const p = WEB_OPEN_POLICIES.includes(policy) ? policy : "builtin";
+  if (p === "external") return "external";
+  if (p === "split") {
+    if (kind === "html") return "builtin";
+    return isLocalOrLanUrl(target) ? "builtin" : "external";
+  }
+  return "builtin";
 }

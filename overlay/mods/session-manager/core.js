@@ -116,6 +116,10 @@ export function isEphemeralDir(dir) {
 export function cleanSessionTitle(raw, fallback = "") {
   let s = String(raw ?? "").trim();
   if (!s) return String(fallback ?? "").trim();
+  // Unwrap Antigravity <USER_REQUEST>...</USER_REQUEST> & strip trailing <ADDITIONAL_METADATA>
+  const urMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(s);
+  if (urMatch?.[1]) s = urMatch[1].trim();
+  s = s.replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, "").trim();
   // Strip XML/system wrappers before line collapsing
   s = s.replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, " ");
   s = s.replace(/<local-command-[^>]*>[\s\S]*?<\/local-command-[^>]*>/gi, " ");
@@ -429,6 +433,87 @@ export function pickDefaultTargetSpaceId(spaceItems = []) {
   const active = list.find((x) => x && x.active);
   if (active) return active.id;
   return list[0]?.id || "__NEW__";
+}
+
+// Group ordered Space picker items by their left-sidebar folder name while preserving 100% of items.
+export function groupSpacePickerItems(spaceItems = []) {
+  const list = Array.isArray(spaceItems) ? spaceItems : [];
+  if (!list.length) return [];
+  const hasAnyGroup = list.some((x) => Boolean(x?.groupName));
+  if (!hasAnyGroup) return [{ group: "", items: list }];
+  const groups = [];
+  const byName = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (!item) continue;
+    const gName = item.groupName || "独立 Space";
+    let g = byName.get(gName);
+    if (!g) {
+      g = { group: gName, items: [] };
+      byName.set(gName, g);
+      groups.push(g);
+    }
+    g.items.push(item);
+  }
+  return groups;
+}
+
+// Collect all sessions belonging to a set/list of project directories (for single/batch project deletion).
+export function collectSessionsForProjects(projectDirs, sessions = []) {
+  const dirSet = new Set();
+  const src = projectDirs instanceof Set ? [...projectDirs] : (Array.isArray(projectDirs) ? projectDirs : []);
+  for (let i = 0; i < src.length; i++) {
+    const d = normalizeDir(src[i]);
+    if (d) dirSet.add(d);
+  }
+  if (!dirSet.size || !Array.isArray(sessions)) return [];
+  const out = [];
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i];
+    if (!s || !s.id) continue;
+    const norm = s._normDir || normalizeDir(s.directory) || "(Unknown)";
+    if (dirSet.has(norm)) out.push(s);
+  }
+  return out;
+}
+
+// Responsive 3-pane layout calculator with safe dynamic clamping for draggable left/right splitters.
+export function computeSessionLayout(wide, wantLeftW = null, wantDetailW = null) {
+  const w = Number.isFinite(wide) && wide > 0 ? wide : 0;
+  const isWide = w >= 760;
+  const isThreePane = w >= 1040;
+  const DEFAULT_LEFT = 240;
+  const MIN_LEFT = 180;
+  const MAX_LEFT = 420;
+  const DEFAULT_DETAIL = 380;
+  const MIN_DETAIL = 300;
+  const MAX_DETAIL = 640;
+  const MIN_CENTER = 280;
+
+  let leftWidth = Number.isFinite(wantLeftW) && wantLeftW > 0 ? Math.round(wantLeftW) : DEFAULT_LEFT;
+  let detailWidth = Number.isFinite(wantDetailW) && wantDetailW > 0 ? Math.round(wantDetailW) : DEFAULT_DETAIL;
+
+  leftWidth = Math.max(MIN_LEFT, Math.min(MAX_LEFT, leftWidth));
+  detailWidth = Math.max(MIN_DETAIL, Math.min(MAX_DETAIL, detailWidth));
+
+  if (isThreePane) {
+    const maxBudget = Math.max(MIN_LEFT + MIN_DETAIL, w - MIN_CENTER);
+    if (leftWidth + detailWidth > maxBudget) {
+      const excess = leftWidth + detailWidth - maxBudget;
+      const trimDetail = Math.min(excess, Math.max(0, detailWidth - MIN_DETAIL));
+      detailWidth -= trimDetail;
+      const rem = excess - trimDetail;
+      if (rem > 0) leftWidth = Math.max(MIN_LEFT, leftWidth - rem);
+    }
+  } else if (isWide) {
+    leftWidth = Math.min(leftWidth, Math.max(MIN_LEFT, w - MIN_CENTER));
+  }
+
+  const centerWidth = isThreePane
+    ? Math.max(0, w - leftWidth - detailWidth)
+    : (isWide ? Math.max(0, w - leftWidth) : w);
+
+  return { isWide, isThreePane, leftWidth, detailWidth, centerWidth };
 }
 
 function cleanTurnSnippet(raw, maxLen = 320) {
@@ -870,7 +955,7 @@ export function buildSessionRows({
         const ts = parseSessionTimeMs(s);
         if (ts > latestMs) latestMs = ts;
       }
-      const isCurrent = Boolean(projectDir && isDirMatch(dir, projectDir));
+      const isCurrent = Boolean(projectDir && isDirMatch(dir, projectDir, homeDir));
       return { dir, name, tidy, list, liveCount, latestMs, isCurrent };
     }).sort((a, b) => {
       if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
@@ -941,5 +1026,74 @@ export function buildSessionRows({
     },
     agentFacets,
     projectFacets,
+  };
+}
+
+export function canDeleteSession(session, liveIds = null) {
+  if (!session) return false;
+  return !(liveIds && liveIds.has(session.id));
+}
+
+export function nextDetailKeyAfterDelete(rows = [], deletedKeys = new Set(), currentDetailKey = null) {
+  if (!currentDetailKey) return null;
+  if (!deletedKeys?.has?.(currentDetailKey)) return currentDetailKey;
+  const sessionKeys = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r?.type === "session" && r.session) sessionKeys.push(sessionItemKey(r.session));
+  }
+  const idx = sessionKeys.indexOf(currentDetailKey);
+  if (idx < 0) {
+    for (let i = 0; i < sessionKeys.length; i++) {
+      if (!deletedKeys.has(sessionKeys[i])) return sessionKeys[i];
+    }
+    return null;
+  }
+  for (let i = idx + 1; i < sessionKeys.length; i++) {
+    if (!deletedKeys.has(sessionKeys[i])) return sessionKeys[i];
+  }
+  for (let i = idx - 1; i >= 0; i--) {
+    if (!deletedKeys.has(sessionKeys[i])) return sessionKeys[i];
+  }
+  return null;
+}
+
+export function mergeUndoState(prevUndo, nextUndo) {
+  if (!nextUndo?.items?.length) return prevUndo ?? null;
+  if (!prevUndo || prevUndo.kind !== nextUndo.kind) return nextUndo;
+
+  const seenItems = new Set();
+  const mergedItems = [];
+  for (const s of [...prevUndo.items, ...nextUndo.items]) {
+    const k = sessionItemKey(s);
+    if (seenItems.has(k)) continue;
+    seenItems.add(k);
+    mergedItems.push(s);
+  }
+
+  const seenTrash = new Set();
+  const mergedTrash = [];
+  for (const tf of [...(prevUndo.movedTrashFiles || []), ...(nextUndo.movedTrashFiles || [])]) {
+    const k = tf?.to || `${tf?.from || ""}`;
+    if (!k || seenTrash.has(k)) continue;
+    seenTrash.add(k);
+    mergedTrash.push(tf);
+  }
+
+  const projectCount = (prevUndo.projectCount || 0) + (nextUndo.projectCount || 0);
+  const skippedLiveCount = (prevUndo.skippedLiveCount || 0) + (nextUndo.skippedLiveCount || 0);
+  const label = nextUndo.kind === "archive"
+    ? `已归档 ${mergedItems.length} 条会话`
+    : projectCount > 0
+      ? `已删除 ${projectCount} 个项目（共 ${mergedItems.length} 条会话）`
+      : `已删除 ${mergedItems.length} 条会话`;
+
+  return {
+    kind: nextUndo.kind,
+    items: mergedItems,
+    movedTrashFiles: mergedTrash,
+    projectCount,
+    skippedLiveCount,
+    label,
   };
 }

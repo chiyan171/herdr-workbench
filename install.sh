@@ -121,6 +121,7 @@ rsync -a --exclude=".DS_Store" "$OVERLAY_DIR/" "$TARGET/"
 for script in \
   "$TARGET/mods/session-park/park.mjs" \
   "$TARGET/mods/session-manager/session-index.mjs" \
+  "$TARGET/mods/prompt-manager/store.mjs" \
   "$TARGET/mods/scheduler/scheduler-daemon.mjs" \
   "$TARGET/mods/scheduler/sched-cli.mjs" \
   "$TARGET/mods/browser-annotator/annotator-daemon.mjs" \
@@ -150,7 +151,7 @@ pkill -f "browser-annotator/annotator-daemon.mjs" 2>/dev/null || true
 
 if command -v herdr-app >/dev/null 2>&1; then
   echo "==> Running herdr-app check on core customized mods..."
-  for m in file-explorer docview docview-slots file-editor git-panel tabs-names pane-names go-to-file editor-links project-search session-park session-manager scheduler browser-annotator agent-usage; do
+  for m in file-explorer docview docview-slots file-editor git-panel tabs-names pane-names go-to-file editor-links project-search session-park session-manager prompt-manager scheduler browser-annotator agent-usage; do
     [ -d "$TARGET/mods/$m" ] && herdr-app check "$TARGET/mods/$m"
   done
   echo "==> Current herdr-app status:"

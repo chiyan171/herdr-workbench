@@ -4,6 +4,7 @@ export const TOOL_SPEC = {
   editor: { name: "Editor", mod: "file-editor" },
   git: { name: "Git", mod: "git-panel" },
   sessions: { name: "Sessions", mod: "session-manager" },
+  prompts: { name: "Prompts", mod: "prompt-manager" },
   scheduler: { name: "Scheduler", mod: "scheduler" },
   browser: { name: "Browser", mod: "browser-annotator" },
 };
@@ -191,7 +192,7 @@ export function decideToolAction({
   let props;
   if (kind === "editor") {
     props = { workspace: space.id };
-  } else if (kind === "sessions" || kind === "scheduler" || kind === "browser") {
+  } else if (kind === "sessions" || kind === "prompts" || kind === "scheduler" || kind === "browser") {
     const { cwd } = resolveSpaceFolder(space, allPanes, focus);
     props = { standalone: true, bare: true, space: space.id, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };
   } else {

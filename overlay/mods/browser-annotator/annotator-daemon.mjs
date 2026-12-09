@@ -12,7 +12,7 @@ import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
-  buildFixPrompt, discoverDbRoots, normalizeAnnotation, parseAgentTerminals,
+  buildFixPrompt, discoverDbRoots, normalizeAnnotation, normalizeWebPrefs, parseAgentTerminals,
 } from "./annotator-core.js";
 import { CHILD_FRAME_PICKER_SCRIPT, OVERLAY_SCRIPT, OVERLAY_VERSION } from "./annotator-overlay.js";
 
@@ -22,6 +22,82 @@ const MAX_CAPTURES = 100;
 const MAX_HISTORY = 100;
 const LAUNCHAGENT_LABEL = "dev.herdr.workbench.annotator";
 const LAUNCHAGENT_PLIST = path.join(HOME, "Library/LaunchAgents", `${LAUNCHAGENT_LABEL}.plist`);
+
+// Self-contained, idempotent CDP compat patch for terminal-browser offscreen Electron:
+// 1) Hides duplicate ::picker-icon injected by terminal-browser's `appearance: base-select !important`
+//    on <select> elements that already draw custom arrows (while keeping base-select dropdown functional).
+// 2) Applies optional reflowing zoom preset (110% / 125%) on main frame only (never double-zooming iframes).
+export function buildCompatPatchScript(prefs = {}) {
+  const clean = normalizeWebPrefs(prefs);
+  return `(() => {
+    const cfg = ${JSON.stringify(clean)};
+    const STYLE_ID = "__herdr-tb-compat-style";
+    const ATTR = "data-herdr-custom-select";
+    function markCustomSelects(enabled) {
+      const list = document.querySelectorAll("select");
+      for (let i = 0; i < list.length; i++) {
+        const el = list[i];
+        if (!enabled) { el.removeAttribute(ATTR); continue; }
+        let custom = false;
+        try {
+          const cs = getComputedStyle(el);
+          const bg = String(cs.backgroundImage || "");
+          const pr = parseFloat(cs.paddingRight) || 0;
+          if ((bg && bg !== "none") || pr >= 24) custom = true;
+        } catch {}
+        if (custom) el.setAttribute(ATTR, "1");
+        else el.removeAttribute(ATTR);
+      }
+    }
+    function apply(nextCfg) {
+      const c = nextCfg || cfg;
+      window.__herdrTbCompatPrefs = c;
+      const isTop = window === window.top;
+      const zoomVal = isTop ? (c.viewportPreset === "zoom-110" ? "1.1" : c.viewportPreset === "zoom-125" ? "1.25" : "") : "";
+      let css = "";
+      if (c.layoutFix !== false) {
+        css += "select[" + ATTR + '="1"]::picker-icon { display: none !important; content: "" !important; width: 0 !important; margin: 0 !important; padding: 0 !important; }\\n';
+      }
+      if (zoomVal) {
+        css += "html { zoom: " + zoomVal + "; }\\n";
+      }
+      let st = document.getElementById(STYLE_ID);
+      if (css) {
+        if (!st) {
+          st = document.createElement("style");
+          st.id = STYLE_ID;
+          (document.head || document.documentElement).appendChild(st);
+        }
+        if (st.textContent !== css) st.textContent = css;
+      } else if (st) {
+        st.remove();
+      }
+      markCustomSelects(c.layoutFix !== false);
+    }
+    window.__herdrTbCompatApply = apply;
+    if (!window.__herdrTbCompatObserver && typeof MutationObserver === "function") {
+      let tm = null;
+      const obs = new MutationObserver(() => {
+        if (tm) return;
+        tm = setTimeout(() => {
+          tm = null;
+          const cur = window.__herdrTbCompatPrefs;
+          if (cur && cur.layoutFix !== false) markCustomSelects(true);
+        }, 80);
+      });
+      const startObs = () => {
+        if (document.documentElement) obs.observe(document.documentElement, { childList: true, subtree: true });
+      };
+      if (document.documentElement) startObs();
+      else document.addEventListener("DOMContentLoaded", startObs, { once: true });
+      window.__herdrTbCompatObserver = obs;
+    }
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => apply(window.__herdrTbCompatPrefs || cfg), { once: true });
+    }
+    apply(cfg);
+  })();`;
+}
 
 const EXTRA_PATH = [
   path.join(HOME, ".local/bin"),
@@ -193,7 +269,36 @@ export async function createAnnotatorDaemon({
 } = {}) {
   const capturesDir = path.join(dataRoot, "captures");
   const historyFile = path.join(dataRoot, "history.jsonl");
+  const webPrefsFile = path.join(dataRoot, "web-prefs.json");
   fs.mkdirSync(capturesDir, { recursive: true });
+
+  function getWebPrefs() {
+    try {
+      return normalizeWebPrefs(JSON.parse(fs.readFileSync(webPrefsFile, "utf8")));
+    } catch {
+      return normalizeWebPrefs({});
+    }
+  }
+
+  function saveWebPrefs(patch) {
+    const next = normalizeWebPrefs({ ...getWebPrefs(), ...(patch && typeof patch === "object" ? patch : {}) });
+    const tmp = `${webPrefsFile}.tmp.${process.pid}.${crypto.randomBytes(3).toString("hex")}`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", "utf8");
+    fs.renameSync(tmp, webPrefsFile);
+    return next;
+  }
+
+  async function broadcastCompatPrefs(prefs) {
+    const script = buildCompatPatchScript(prefs);
+    let applied = 0;
+    const all = [...attached.values(), ...attachedFrames.values()];
+    await Promise.all(all.map(async (sess) => {
+      if (sess?.ws?.readyState !== 1) return;
+      await sess.send("Runtime.evaluate", { expression: script }).catch(() => {});
+      applied++;
+    }));
+    return applied;
+  }
 
   const token = crypto.randomBytes(24).toString("hex");
   const attached = new Map(); // page targetId -> { ws, send, close }
@@ -288,19 +393,21 @@ export async function createAnnotatorDaemon({
         const fid = ctx?.auxData?.frameId;
         if (fid && ctx?.auxData?.isDefault && mainFrameId && fid !== mainFrameId) {
           send("Runtime.evaluate", { contextId: ctx.id, expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+          send("Runtime.evaluate", { contextId: ctx.id, expression: buildCompatPatchScript(getWebPrefs()) }).catch(() => {});
         }
         return;
       }
       if (msg.method === "Page.frameNavigated") {
         if (!msg.params?.frame?.parentId) {
           mainFrameId = msg.params?.frame?.id || mainFrameId;
-          if (!hiddenTargets.has(target.id)) {
-            setTimeout(() => {
-              if (ws.readyState === 1 && !hiddenTargets.has(target.id)) {
+          setTimeout(() => {
+            if (ws.readyState === 1) {
+              send("Runtime.evaluate", { expression: buildCompatPatchScript(getWebPrefs()) }).catch(() => {});
+              if (!hiddenTargets.has(target.id)) {
                 send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
               }
-            }, 120);
-          }
+            }
+          }, 120);
         } else {
           setTimeout(() => {
             if (ws.readyState === 1) send("Runtime.evaluate", { expression: "window.__herdrAnnotatorScanIframes?.()" }).catch(() => {});
@@ -356,7 +463,10 @@ export async function createAnnotatorDaemon({
     mainFrameId = tree?.frameTree?.frame?.id || null;
     await send("Page.setBypassCSP", { enabled: true }).catch(() => {});
     await send("Runtime.addBinding", { name: "__herdrAnnotatorBridge" });
+    const compatScript = buildCompatPatchScript(getWebPrefs());
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: compatScript });
     await send("Page.addScriptToEvaluateOnNewDocument", { source: OVERLAY_SCRIPT });
+    await send("Runtime.evaluate", { expression: compatScript });
     await send("Runtime.evaluate", { expression: OVERLAY_SCRIPT });
     if (expand) await send("Runtime.evaluate", { expression: "window.__herdrAnnotatorSetVisibility?.('expand')" }).catch(() => {});
 
@@ -396,7 +506,10 @@ export async function createAnnotatorDaemon({
       }
       if (msg.method === "Page.frameNavigated") {
         setTimeout(() => {
-          if (ws.readyState === 1) send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+          if (ws.readyState === 1) {
+            send("Runtime.evaluate", { expression: buildCompatPatchScript(getWebPrefs()) }).catch(() => {});
+            send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+          }
         }, 120);
       }
     });
@@ -405,7 +518,10 @@ export async function createAnnotatorDaemon({
     await send("Runtime.enable");
     await send("Page.enable");
     await send("Page.setBypassCSP", { enabled: true }).catch(() => {});
+    const compatScript = buildCompatPatchScript(getWebPrefs());
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: compatScript });
     await send("Page.addScriptToEvaluateOnNewDocument", { source: CHILD_FRAME_PICKER_SCRIPT });
+    await send("Runtime.evaluate", { expression: compatScript });
     await send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT });
 
     attachedFrames.set(target.id, { ws, send, close: () => { try { ws.close(); } catch {} } });
@@ -455,7 +571,15 @@ export async function createAnnotatorDaemon({
       if (req.method === "GET" && u.pathname === "/history") {
         return sendJson(200, { ok: true, history: readHistory(Number(u.searchParams.get("limit")) || 30) });
       }
+      if (req.method === "GET" && u.pathname === "/compat") {
+        return sendJson(200, { ok: true, prefs: getWebPrefs() });
+      }
       const body = req.method === "POST" ? await readJsonBody(req) : {};
+      if (req.method === "POST" && u.pathname === "/compat") {
+        const next = saveWebPrefs(body);
+        const applied = await broadcastCompatPrefs(next);
+        return sendJson(200, { ok: true, prefs: next, applied });
+      }
       if (req.method === "POST" && u.pathname === "/attach") {
         const allTargets = await listCdpTargets(homeDir);
         const tabs = allTargets.filter((t) => t.type === "page");

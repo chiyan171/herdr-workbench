@@ -30,6 +30,11 @@ export default class Naming {
     this.handle = cx.focus_handle();
   }
 
+  close() {
+    this.input?.release?.();
+    this.input = null;
+  }
+
   submit() {
     const p = props(), n = p.naming ?? {};
     const name = this.text.trim();

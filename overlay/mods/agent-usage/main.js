@@ -433,20 +433,26 @@ export default class Usage extends View {
   ensure(cx) {
     const k = `${this.range}|${this.filter ?? ""}`;
     const v = this.cache.get(k);
-    if (v) return v;
-    if (!this.filter || !this.data) return this.snap?.ranges?.[this.range] ?? null;
+    if (v) { this.lastRv = v; return v; }
+    if (!this.filter || !this.data) {
+      const base = this.snap?.ranges?.[this.range] ?? null;
+      if (base) this.lastRv = base;
+      return base;
+    }
     if (!this.pending.has(k)) {
       this.pending.add(k);
       const { range, filter, data } = this;
       cx.spawn(async (cx) => {
         await cx.sleep(0);
         if (data !== this.data) return;
-        this.cache.set(k, rangeView(data, range, filter, data.now, this.snap.claims ?? []));
+        const computed = rangeView(data, range, filter, data.now, this.snap.claims ?? []);
+        this.cache.set(k, computed);
+        this.lastRv = computed;
         this.pending.delete(k);
         cx.notify();
       });
     }
-    return null;
+    return this.lastRv ?? this.snap?.ranges?.[this.range] ?? null;
   }
 
   // Which projects are open spaces. Only the live folders of a space's panes count, never the
@@ -1807,7 +1813,7 @@ export default class Usage extends View {
     const burn = this.burnLines();
     const stackNotes = W < WIDE_CHARTS && this.reading().verdicts.length > 1;
     const headlineH = stackNotes ? STACKED_HEADLINE_H : HEADLINE_H;
-    const one = HEAD_H + headlineH + rulersH + CHART_FIXED + burnH(burn) + (this.failed ? 36 : 0);
+    const one = HEAD_H + headlineH + rulersH + CHART_FIXED + burnH(burn);
     const spare = H - one - 1 - TOOLBAR_H - yearH;
     let chart, lower;
     if (three && spare >= CHART_MIN + LOWER_MIN) {
@@ -1847,7 +1853,7 @@ export default class Usage extends View {
     this.colors = this.palette(rv ?? this.snap?.ranges?.[this.range]);
     const range = RANGES.find((r) => r.id === this.range);
     const lay = this.fit();
-    const root = v_flex().id("usage").size_full().min_h(0).bg(t.popover).text_color(t.foreground).text_size(BODY)
+    const root = v_flex().id("usage").relative().size_full().min_h(0).bg(t.popover).text_color(t.foreground).text_size(BODY)
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
       .on_size_change((size, cx) => {
@@ -1857,14 +1863,6 @@ export default class Usage extends View {
       })
       .child(this.header(t));
     const body = v_flex().id("usage-body").flex_1().min_h(0).overflow_y_scroll();
-    if (this.failed) {
-      body.child(h_flex().flex_none().px(PAD).py(8).gap(12).items_center().border_b(1).border_color(t.border).text_size(BODY)
-        .child(div().flex_1().min_w(0).truncate().text_color(t.ansi1).child(this.failed))
-        .child(div().id("usage-retry").px(8).py(3).rounded(5).cursor_pointer().text_color(t.muted)
-          .hover((st) => st.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => cx.spawn(async (cx) => this.collect(cx)))
-          .child("Try again")));
-    }
     // Zone one: will it last.
     body.child(this.headline(t, lay));
     body.child(this.rulers(t));
@@ -1878,6 +1876,18 @@ export default class Usage extends View {
     // Zone three: the year.
     body.child(this.year(t, lay));
     this.build(cx);
-    return root.child(body);
+    root.child(body);
+    if (this.failed) {
+      root.child(h_flex().id("usage-failed-toast").absolute().bottom(14).left(0).right(0).justify_center().px(14)
+        .child(h_flex().max_w(520).px(12).h(34).gap(10).items_center().rounded(9).bg(t.popover).border_1().border_color(t.ansi1).shadow_md().text_size(BODY)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+          .child(div().flex_1().min_w(0).truncate().text_color(t.ansi1).child(this.failed))
+          .child(div().id("usage-retry").px(8).py(3).rounded(5).cursor_pointer().text_color(t.muted)
+            .hover((st) => st.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => { cx.stop_propagation(); cx.spawn(async (cx) => this.collect(cx)); })
+            .child("Try again"))));
+    }
+    return root;
   }
 }

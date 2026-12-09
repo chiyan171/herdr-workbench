@@ -1,0 +1,9 @@
+{
+  "title": "Prompt 库",
+  "place": "none",
+  "icon": "prompts.svg",
+  "commands": {
+    "refresh": { "title": "刷新 Prompt 库" },
+    "new": { "title": "新建 Prompt" }
+  }
+}

@@ -1,6 +1,6 @@
 # Herdr Workbench (`herdr-workbench`)
 
-一套面向多项目与 AI Agent 协作的 **[Herdr Desktop](https://herdr.dev)** 扩展套件与一键恢复脚本：包含 **27 个** Mod、精简布局（`herdr-powertools`）、全格式文档预览（DocView v2）、异步文档索引、Git + GitHub PR + GitLab MR 三合一工作台、统一会话管理、单一持久会话定时任务、网页/HTML 标注与 Session Park 优雅退出恢复。
+一套面向多项目与 AI Agent 协作的 **[Herdr Desktop](https://herdr.dev)** 扩展套件与一键恢复脚本：包含 **28 个** Mod、精简布局（`herdr-powertools`）、全格式文档预览（DocView v2）、异步文档索引、Git + GitHub PR + GitLab MR 三合一工作台、统一会话管理、Prompt 库管理、单一持久会话定时任务、网页/HTML 标注与 Session Park 优雅退出恢复。
 
 ## 一键安装 / 换机恢复
 
@@ -8,7 +8,7 @@
 # 新电脑（自动通过 Homebrew 安装 node / ripgrep / poppler / imagemagick / libreoffice / hopback）
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash -s -- --install-deps
 
-# 依赖已装齐时，直接安装全部 27 个 Mod + 布局 + 快捷键 + 设置
+# 依赖已装齐时，直接安装全部 28 个 Mod + 布局 + 快捷键 + 设置
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash
 
 # 预演检查（不修改任何文件）
@@ -28,22 +28,22 @@ curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/inst
 | **PDF** | `.pdf` |
 | **图片** | `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.bmp`, `.ico`, `.icns`, `.heic`, `.heif`, `.avif`, `.tif`, `.tiff` |
 
-## 27 个 Mod 清单
+## 28 个 Mod 清单
 
 | 套件 | 数量 | 协议 | Mod 列表 |
 | :--- | :---: | :---: | :--- |
 | **Power Tools（增强版）** | 19 | Apache-2.0 | `file-explorer`、`file-editor`、`git-panel`、`tabs-names`、`pane-names`、`go-to-file`、`editor-links`、`project-search`、`git-diff`、`spaces-sidebar`、`mark-agents-unread`、`side-names`、`back-and-forward`、`agent-usage`、`quick-actions`、`hide-names`、`toast-names`、`powertools-settings`、`new-menu` |
 | **DocView（自研）** | 2 | Apache-2.0 | `docview`、`docview-slots` |
 | **Hopback** | 2 | MIT | `hopback`、`hopback-continue` |
-| **Session / Scheduler / Browser（自研）** | 4 | Apache-2.0 | `session-park`、`session-manager`、`scheduler`、`browser-annotator` |
+| **Session / Prompt / Scheduler / Browser（自研）** | 5 | Apache-2.0 | `session-park`、`session-manager`、`prompt-manager`、`scheduler`、`browser-annotator` |
 
 ## 核心快捷键
 
 | 场景 | 快捷键 | 功能 |
 | :--- | :--- | :--- |
 | **退出与恢复** | `Cmd+Q` / `Cmd+Alt+Q` / `Ctrl+Cmd+R` | 优雅停靠本地 Agent / 留守后台 / 原位一键恢复 |
-| **工作台标签** | `Ctrl+Cmd+G` / `Ctrl+Cmd+S` / `Ctrl+Cmd+T` / `Ctrl+Cmd+B` | 独立顶层 Git / 会话 / 定时任务 / 网页标注标签 |
-| **侧栏面板** | `Cmd+Shift+S` / `Cmd+Shift+T` / `Cmd+Shift+B` | 右侧会话 / 定时任务 / 网页标注面板 |
+| **工作台标签** | `Ctrl+Cmd+G` / `Ctrl+Cmd+S` / `Ctrl+Cmd+K` / `Ctrl+Cmd+T` / `Ctrl+Cmd+B` | 独立顶层 Git / 会话 / Prompt 库 / 定时任务 / 网页标注标签 |
+| **侧栏面板** | `Cmd+Shift+G` / `Cmd+Shift+S` / `Cmd+Shift+K` / `Cmd+Shift+T` / `Cmd+Shift+B` | 右侧 Git / 会话 / Prompt 库 / 定时任务 / 网页标注面板 |
 | **会话检索** | `Cmd+Shift+R` / `Cmd+Shift+.` | Hopback 全文搜索 / 秒续当前目录最新会话 |
 | **文件与搜索** | `Cmd+O` / `Cmd+Shift+F` | Go to File / 全项目搜索替换（`F4` / `Shift+F4`） |
 | **编辑器** | `Cmd+S` / `Cmd+Shift+V` / `Cmd+\` | 保存 / Markdown 预览 / 左右分栏 |

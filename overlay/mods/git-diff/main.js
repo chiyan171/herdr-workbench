@@ -66,7 +66,7 @@ function fit() {
   NUMBER = Math.round(SIZE * (44 / 12));
 }
 // The list of files: its width, row height, and the pane's width under which it is left out.
-const LIST = 250, FILE_ROW = 25, NARROW = 700, LARGE_FILE_BYTES = 2 * 1024 * 1024;
+const LIST = 250, FILE_ROW = 25, NARROW = 700, LARGE_FILE_BYTES = 950 * 1024;
 // Side by side by itself only in a pane at least this wide.
 const WIDE = 900;
 // Lines around a change, and "all of them" for the whole file.
@@ -280,9 +280,12 @@ export default class GitDiff extends View {
     if (other || !this.doc || s.kind === "work") await this.open(cx, other);
   }
 
-  // Every file, in the order drawn, each with its group.
+  // Every file, in the order drawn, each with its group (memoized per groups ref).
   all() {
-    return this.groups.flatMap((g) => g.files.map((f) => ({ ...f, group: g.id })));
+    if (this._allGroups === this.groups && this._allCache) return this._allCache;
+    this._allGroups = this.groups;
+    this._allCache = this.groups.flatMap((g) => g.files.map((f) => ({ ...f, group: g.id })));
+    return this._allCache;
   }
 
   file() {
@@ -307,10 +310,17 @@ export default class GitDiff extends View {
           raw = headRes?.code === 0 ? headRes.stdout : null;
           parsed = raw === null ? { note: `大文件 (${(bytes / 1048576).toFixed(1)} MB) 无法预览` }
             : raw.includes("\0") ? { binary: true, hunks: [] }
-              : { ...diff.added(raw), cut: true };
+              : { ...diff.added(raw), cut: true, cutBytes: true };
         } else {
           raw = await readTextFile(fullPath, { on: req.on });
-          parsed = raw === null ? { note: "This file can't be shown (too large, or gone)" } : raw.includes("\0") ? { binary: true, hunks: [] } : diff.added(raw);
+          if (raw === null) {
+            const probe = await exec("head", ["-c", "4096", fullPath], { on: req.on, timeout: 3000 }).catch(() => null);
+            parsed = probe?.code === 0 && probe.stdout.includes("\0")
+              ? { binary: true, hunks: [] }
+              : { note: "This file can't be shown (too large, binary, or gone)" };
+          } else {
+            parsed = raw.includes("\0") ? { binary: true, hunks: [] } : diff.added(raw);
+          }
         }
       } else if (cur.group === "untracked") {
         const r = await this.gitOf(req, ["show", `${s.sha}^3:${f.path}`]);
@@ -452,7 +462,7 @@ export default class GitDiff extends View {
 
   select(f, cx) {
     if (!f || (this.cur && this.cur.path === f.path && this.cur.group === f.group)) return;
-    this.cur = { group: f.group, path: f.path }; this.whole = false; this.doc = null; this.actionError = null;
+    this.cur = { group: f.group, path: f.path }; this.whole = false; this.actionError = null;
     this.remember("last", JSON.stringify({ ...this.req, path: f.path, group: f.group }));
     cx.spawn(async (cx) => { await this.open(cx, true); cx.notify(); });
   }
@@ -641,7 +651,9 @@ export default class GitDiff extends View {
     const here = panes().filter((p) => p.tab === this.tab), editor = here.find((p) => p.mod === EDITOR);
     const me = here.find((p) => p.mod === MOD) ?? here[0];
     if (!editor && !me) return;
-    const first = this.doc?.unified.find((row) => row.kind === "+" || row.kind === "-");
+    const first = this.doc?.unified.find((row) => row.kind === "+" && row.next != null)
+      ?? this.doc?.unified.find((row) => (row.kind === "+" || row.kind === "-") && row.next != null)
+      ?? this.doc?.unified.find((row) => row.next != null);
     const line = first?.next ?? null;
     setShared(`${EDITOR}.open`, { tab: this.tab, path: `${r.root}/${f.path}`, on: r.on ?? null, at: Date.now(), ...(line && r.source.kind === "work" ? { select: { line, start: 0, end: 0 } } : {}) });
     if (editor) run("pane.focus", { pane: editor.pane });
@@ -727,15 +739,20 @@ export default class GitDiff extends View {
   }
 
   list(t) {
-    const rows = [];
-    for (const g of this.groups) {
-      if (this.groups.length > 1 || g.id !== "files") {
-        rows.push({ kind: "hdr", key: `hdr:${g.id}`, label: `${g.label.toUpperCase()} · ${g.files.length}` });
+    let rows = this._listRowsCache;
+    if (this._listRowsGroups !== this.groups || !rows) {
+      rows = [];
+      for (const g of this.groups) {
+        if (this.groups.length > 1 || g.id !== "files") {
+          rows.push({ kind: "hdr", key: `hdr:${g.id}`, label: `${g.label.toUpperCase()} · ${g.files.length}` });
+        }
+        for (let i = 0; i < g.files.length; i++) {
+          const f = g.files[i];
+          rows.push({ kind: "file", key: `f:${g.id}:${f.path}`, file: { ...f, group: g.id } });
+        }
       }
-      for (let i = 0; i < g.files.length; i++) {
-        const f = g.files[i];
-        rows.push({ kind: "file", key: `f:${g.id}:${f.path}`, file: { ...f, group: g.id } });
-      }
+      this._listRowsGroups = this.groups;
+      this._listRowsCache = rows;
     }
     return div().w(LIST).flex_none().h_full().min_h(0).relative().overflow_hidden().border_r(1).border_color(t.border)
       .child(div().absolute().inset_0()
@@ -768,8 +785,9 @@ export default class GitDiff extends View {
 
   counts(t, file) {
     return h_flex().flex_none().gap(4).items_center().text_size(11)
-      .when(file.add > 0, (e) => e.child(div().text_color(t.ansi2).child(`+${file.add}`)))
-      .when(file.del > 0, (e) => e.child(div().text_color(t.ansi1).child(`−${file.del}`)));
+      .when(Boolean(file.binary), (e) => e.child(div().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.dim).child("BIN")))
+      .when(!file.binary && file.add > 0, (e) => e.child(div().text_color(t.ansi2).child(`+${file.add}`)))
+      .when(!file.binary && file.del > 0, (e) => e.child(div().text_color(t.ansi1).child(`−${file.del}`)));
   }
 
   // The bar over a file's diff: which file, how much changed, and what can be done with it.
@@ -941,7 +959,7 @@ export default class GitDiff extends View {
     return div().size_full().relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(SIZE)
       .child(side || this.wrap ? lines : div().id("gd-x").size_full().overflow_x_scrollbar().child(div().w_full().min_w(width).h_full().child(lines)))
       .child(Scrollbar.vertical("gd-rows").viewport_from_layout().absolute().inset_0())
-      .when(doc.cut, (e) => e.child(div().absolute().bottom(8).right(16).px(8).py(3).rounded(6).bg(t.raised).text_size(11).text_color(t.muted).child(`Only the first ${diff.MOST} lines are shown`)));
+      .when(doc.cut, (e) => e.child(div().absolute().bottom(8).right(16).px(8).py(3).rounded(6).bg(t.raised).text_size(11).text_color(t.muted).child(doc.cutBytes ? "Only the first 256 KB are shown" : `Only the first ${diff.MOST} lines are shown`)));
   }
 
   render(cx) {
@@ -958,7 +976,11 @@ export default class GitDiff extends View {
     const t = theme();
     return v_flex().id("git-diff").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
-      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .on_size_change((size, cx) => {
+        if (this.size?.width === size.width && this.size?.height === size.height) return;
+        this.size = size;
+        cx.notify();
+      })
       // The mouse's side buttons: back to the file before, forward to the next one.
       .on_mouse_down("back", (_e, cx) => { this.command("prev", cx); cx.notify(); })
       .on_mouse_down("forward", (_e, cx) => { this.command("next", cx); cx.notify(); })
@@ -977,10 +999,13 @@ export default class GitDiff extends View {
         .when(!this.narrow() && this.groups.length > 0, (e) => e.child(this.list(t)))
         .child(v_flex().flex_1().min_w(0).min_h(0)
           .child(this.bar(t))
-          .when(Boolean(this.actionError), (e) => e.child(h_flex().flex_none().px(10).py(5).gap(6).items_center().bg(t.surface)
-            .child(div().flex_1().min_w(0).text_size(11).text_color(t.ansi1).child(this.actionError))
-            .child(div().id("gd-dismiss-error").cursor_pointer().text_color(t.muted).tooltip("Dismiss")
-              .on_click((_e, cx) => { this.actionError = null; cx.notify(); }).child("×"))))
-          .child(div().flex_1().min_h(0).child(this.table(t, cx)))));
+          .child(div().flex_1().min_h(0).relative()
+            .child(this.table(t, cx))
+            .when(Boolean(this.actionError), (e) => e.child(h_flex().id("gd-error-toast").absolute().bottom(12).left(12).right(12).px(10).py(6).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(t.ansi1).shadow_md()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+              .child(div().flex_1().min_w(0).text_size(11).text_color(t.ansi1).child(this.actionError))
+              .child(div().id("gd-dismiss-error").px(4).cursor_pointer().text_color(t.muted).tooltip("Dismiss")
+                .on_click((_e, cx) => { cx.stop_propagation(); this.actionError = null; cx.notify(); }).child("×")))))));
   }
 }

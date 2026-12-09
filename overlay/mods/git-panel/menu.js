@@ -281,24 +281,26 @@ function rows(m) {
         ? { label: "解锁 Worktree", icon: "check", rule: true, act: ask({ op: "worktree-unlock", path: m.path }) }
         : { label: "锁定 Worktree…", icon: "edit", rule: true, act: naming({ what: "worktree-lock", path: m.path }) });
       if (!m.locked) out.push({ label: "移动 Worktree 路径…", icon: "folder", act: naming({ what: "worktree-move", from: m.path }) });
-      out.push({
-        label: "移除 Worktree…", icon: "trash", rule: true,
-        act: confirm({
-          title: `移除 Worktree “${m.name}”?`,
-          detail: `将删除目录 ${m.path} 及其 worktree 注册信息（若有未提交更改会被 Git 拒绝，保障安全）。`,
-          button: "移除 Worktree",
-          request: { ...at, op: "worktree-remove", path: m.path, force: false },
-        }),
-      });
-      out.push({
-        label: "强制移除 Worktree (-f)…", icon: "trash",
-        act: confirm({
-          title: `强制移除 Worktree “${m.name}”?`,
-          detail: `即使 ${m.path} 中存在未提交更改也将被彻底移除，不可撤销。`,
-          button: "强制移除",
-          request: { ...at, op: "worktree-remove", path: m.path, force: true },
-        }),
-      });
+      if (!m.isCurrent) {
+        out.push({
+          label: "移除 Worktree…", icon: "trash", rule: true,
+          act: confirm({
+            title: `移除 Worktree “${m.name}”?`,
+            detail: `将删除目录 ${m.path} 及其 worktree 注册信息（若有未提交更改会被 Git 拒绝，保障安全）。`,
+            button: "移除 Worktree",
+            request: { ...at, op: "worktree-remove", path: m.path, force: false },
+          }),
+        });
+        out.push({
+          label: "强制移除 Worktree (-f)…", icon: "trash",
+          act: confirm({
+            title: `强制移除 Worktree “${m.name}”?`,
+            detail: `即使 ${m.path} 中存在未提交更改也将被彻底移除，不可撤销。`,
+            button: "强制移除",
+            request: { ...at, op: "worktree-remove", path: m.path, force: true },
+          }),
+        });
+      }
     }
     out.push({ label: "新建 Worktree…", icon: "plus", rule: true, act: naming({ what: "worktree-add", at: m.head, newBranch: true }) });
     out.push({ label: "清理失效 Worktree (prune)", icon: "discard", act: ask({ op: "worktree-prune" }) });
@@ -368,6 +370,7 @@ export default class Menu {
               .h(ROW)
               .px(8)
               .gap(9)
+              .cursor_pointer()
               .rounded(7)
               .items_center()
               .text_color(t.foreground)

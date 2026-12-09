@@ -420,6 +420,13 @@
                           }
                         },
                         {
+                          "id": "prompts",
+                          "type": "block",
+                          "content": {
+                            "mod": "prompt-manager"
+                          }
+                        },
+                        {
                           "id": "scheduler",
                           "type": "block",
                           "content": {

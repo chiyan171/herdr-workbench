@@ -7,7 +7,7 @@ import { address, baseName, cachedPageSync, extension, invalidateStat, isAbsolut
 import { SheetView } from "./sheetview.js";
 import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { autolinkMarkdown, classifyTarget } from "./link-router.js";
+import { autolinkMarkdown, classifyTarget, resolveWebOpenRoute } from "./link-router.js";
 
 const TERMINAL_BROWSER = "/opt/homebrew/bin/terminal-browser";
 function webTabName(url) {
@@ -158,7 +158,7 @@ export default class DocView extends View {
     if (!running) {
       const c = cachedPageSync(p.pdf, p.key, page, p.pages);
       if (c && this.viewer.showSyncIfReady({ path: c.path, ext: "png", width: c.width, height: c.height })) {
-        this.preview = { ...p, ...c }; this.strip.scroll.scroll_to_item(page - 1); this.prefetchNext(this.preview, this.token, cx); cx.notify(); return;
+        this.preview = { ...p, ...c }; this.exactBackup = this.preview; this.strip.scroll.scroll_to_item(page - 1); this.prefetchNext(this.preview, this.token, cx); cx.notify(); return;
       }
     }
     const nav = this.selectPage(page);
@@ -171,7 +171,7 @@ export default class DocView extends View {
         const page = nav.page, p = this.preview, alive = () => this.currentNav() === nav && nav.page === page;
         const next = await pageOf(p.pdf, p.key, page, p.pages);
         if (!alive() || !(await this.viewer.show({ path: next.path, ext: "png", width: next.width, height: next.height }, cx, alive))) break;
-        this.preview = { ...this.preview, ...next }; this.prefetchNext(this.preview, this.token, cx); cx.notify();
+        this.preview = { ...this.preview, ...next }; this.exactBackup = this.preview; this.prefetchNext(this.preview, this.token, cx); cx.notify();
         if (nav.page === page) break;
       }
     } catch (e) { notify({ title: "docview", body: e?.message || String(e), level: "error" }); }
@@ -180,6 +180,11 @@ export default class DocView extends View {
   key(e, cx) {
     if (e.modifiers?.platform || e.modifiers?.control || e.modifiers?.alt) return;
     const p = this.preview;
+    if (e.key === "escape") {
+      if (p.state === "ready" && p.kind === "sheet" && this.sheet.sel) { this.sheet.sel = null; cx.stop_propagation(); cx.notify(); return; }
+      if (this.agent.terminal?.pane) { cmd("pane.focus", { pane: this.agent.terminal.pane }); cx.stop_propagation(); }
+      return;
+    }
     if (p.state === "ready" && p.kind === "sheet") {
       const step = { left: [0, -1], right: [0, 1], up: [-1, 0], down: [1, 0], pageup: [-20, 0], pagedown: [20, 0], tab: [0, 1], enter: [1, 0] }[e.key];
       const sh = step && p.loaded[p.sheet]; if (!sh) return;
@@ -240,7 +245,19 @@ export default class DocView extends View {
     if (action === "refresh") { invalidateStat(file.on, file.path); this.showFile(file.path, cx, file.on, { page: this.targetPage(), sheet: this.preview.sheet }); return; }
     if (action === "table" && this.table) { this.nav = null; this.preview = this.table; this.table = null; cx.notify(); return; }
     if (action === "fast" && this.fastBackup) { this.preferFast = true; this.preview = this.fastBackup; cx.notify(); return; }
-    if (action === "exact" && this.exactBackup) { this.preferFast = false; this.preview = this.exactBackup; cx.notify(); return; }
+    if (action === "exact" && this.exactBackup) {
+      this.preferFast = false;
+      const ex = this.exactBackup, tok = this.token;
+      cx.spawn(async (cx) => {
+        const alive = () => this.token === tok && this.file === file;
+        if (await this.viewer.show({ path: ex.path, ext: "png", width: ex.width, height: ex.height }, cx, alive)) {
+          this.preview = ex;
+          cx.notify();
+          await this.loadThumbs(ex, cx);
+        }
+      });
+      return;
+    }
     if (this.busy) return;
     this.busy = action; cx.notify();
     cx.spawn(async (cx) => {
@@ -250,7 +267,7 @@ export default class DocView extends View {
           const sh = this.preview; this.status = "Converting with LibreOffice…"; cx.notify();
           const pages = await pagesOf(sh.local, sh.ext, sh.key, { size: sh.size }, () => this.file === file);
           if (this.file === file && await this.viewer.show({ path: pages.path, ext: "png", width: pages.width, height: pages.height }, cx, () => this.file === file)) {
-            this.table = sh; this.preview = pages; await this.loadThumbs(pages, cx);
+            this.table = sh; this.preview = pages; cx.notify(); await this.loadThumbs(pages, cx);
           }
         } else {
           const st = await statFile(file.on, file.path); if (!st) throw new Error("File not found");
@@ -291,6 +308,10 @@ export default class DocView extends View {
     if (target.kind === "noop") return;
     if (target.kind === "web") {
       if (!on && !sp?.machine) {
+        if (resolveWebOpenRoute({ kind: "web", target: target.url, policy: shared("web.openPolicy") }) === "external") {
+          exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target.url], { timeout: 5000 }).catch(() => {});
+          return;
+        }
         const wkey = `${sp?.id ?? ""}\nweb-browser\n${target.url}`;
         const existing = shared("herdr.webTabs")?.[wkey];
         if (existing && sp?.tabs?.some((t) => t.id === existing)) { cmd("tab.select", { id: existing }); return; }
@@ -320,12 +341,19 @@ export default class DocView extends View {
       if (!exists) { notify({ title: "文件不存在", body: target.path, level: "warning", timeout: 2400 }); return; }
       const name = baseName(target.path) || target.path;
       if (target.kind === "html" && !on && !sp?.machine) {
-        const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
-        const hexist = shared("herdr.fileTabs")?.[hkey];
-        if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { cmd("tab.select", { id: hexist }); return; }
-        setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: target.path, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-        cmd("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.path] });
-        return;
+        if (resolveWebOpenRoute({ kind: "html", target: target.path, policy: shared("web.openPolicy") }) === "external") {
+          exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target.path], { timeout: 5000 }).catch(() => {});
+          return;
+        }
+        const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);
+        if (ok) {
+          const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
+          const hexist = shared("herdr.fileTabs")?.[hkey];
+          if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { cmd("tab.select", { id: hexist }); return; }
+          setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: target.path, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
+          cmd("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.path] });
+          return;
+        }
       }
       const targetMod = target.kind === "docview" ? "docview" : "file-editor";
       const at = target.col ? target.col - 1 : 0;
@@ -341,20 +369,30 @@ export default class DocView extends View {
     });
   }
 
-  btn(id, label, fn, t, strong = false) {
-    return div().id(id).px(8).h(24).flex().items_center().rounded(5).text_size(12).cursor_pointer()
+  btn(id, label, fn, t, strong = false, tip = null) {
+    return div().id(id).px(8).h(24).flex().items_center().rounded(5).text_size(12).cursor_pointer().flex_none()
       .when(strong, (el) => el.bg(t.accent).text_color(t.background)).when(!strong, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover)))
+      .when(Boolean(tip), (el) => el.tooltip(tip))
       .on_click((_e, cx) => fn(cx)).child(label);
   }
   render(cx) {
     const f = focused(); if (f?.pane && f.terminal) { const sp = spaces().find((s) => s.active); this.agent.terminal = { pane: f.pane, terminal: f.terminal, on: sp?.machine ?? null }; }
-    if (this.standalone && !this.ownTab && this.file && f?.tab) { const h = panes().filter((x) => x.tab === f.tab); if (h.length === 1 && h[0].mod === "docview") { this.ownTab = f.tab; this.ownTabKey = `${f.space ?? ""}\ndocview\n${this.file.on ?? ""}\n${this.file.path}`; setShared("herdr.fileTabs", { ...(shared("herdr.fileTabs") ?? {}), [this.ownTabKey]: f.tab }); } }
+    if (this.standalone && !this.ownTab && this.file && f?.tab) {
+      const h = panes().filter((x) => x.tab === f.tab);
+      if (h.length === 1 && h[0].mod === "docview") {
+        this.ownTab = f.tab;
+        this.ownTabKey = `${f.space ?? ""}\ndocview\n${this.file.on ?? ""}\n${this.file.path}`;
+        const tabKey = this.ownTabKey, tabId = f.tab;
+        cx.spawn(async () => { setShared("herdr.fileTabs", { ...(shared("herdr.fileTabs") ?? {}), [tabKey]: tabId }); });
+      }
+    }
     const shownTab = this.tab || this.ownTab;
     if (shownTab && this.file?.path) {
       const shownKey = `${shownTab}\0${this.file.on ?? ""}\0${this.file.path}`;
       if (this._lastShownKey !== shownKey) {
         this._lastShownKey = shownKey;
-        setShared("docview.shown", { ...(shared("docview.shown") ?? {}), [shownTab]: { path: this.file.path, on: this.file.on ?? null } });
+        const payload = { path: this.file.path, on: this.file.on ?? null };
+        cx.spawn(async () => { setShared("docview.shown", { ...(shared("docview.shown") ?? {}), [shownTab]: payload }); });
       }
     }
     const req = this.tab ? shared("docview.open") : null;
@@ -380,14 +418,14 @@ export default class DocView extends View {
     return v_flex().id("docview").track_focus(this.focus).size_full().min_h(0).rounded(10).overflow_hidden()
       .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .on_mouse_down("left", () => { if (p.kind !== "text") this.focus.focus(); }).on_key_down((e, cx) => this.key(e, cx))
-      .child(h_flex().h(40).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().h(40).flex_none().px(12).gap(6).items_center().overflow_hidden().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().font_semibold().child(name))
-        .when(Boolean(this.file), (el) => el.child(this.btn("dv-refresh", "↻", (cx) => this.act("refresh", cx), t))
-          .child(this.btn("dv-reveal", "定位", (cx) => this.act("reveal", cx), t))
-          .child(this.btn("dv-copy", "绝对路径", (cx) => this.act("copy", cx), t))
-          .child(this.btn("dv-copy-rel", "相对路径", (cx) => this.act("copy-rel", cx), t))
-          .child(this.btn("dv-open", this.busy === "open" ? "打开中…" : "外部打开", (cx) => this.act("open", cx), t))
-          .when(Boolean(this.file?.on), (d) => d.child(this.btn("dv-dl", "Download", (cx) => this.act("download", cx), t)))))
+        .when(Boolean(this.file), (el) => el.child(this.btn("dv-refresh", "↻", (cx) => this.act("refresh", cx), t, false, "刷新预览"))
+          .child(this.btn("dv-reveal", "定位", (cx) => this.act("reveal", cx), t, false, "在 Files 侧边栏定位"))
+          .child(this.btn("dv-copy", "绝对路径", (cx) => this.act("copy", cx), t, false, "复制绝对路径"))
+          .child(this.btn("dv-copy-rel", "相对路径", (cx) => this.act("copy-rel", cx), t, false, "复制相对路径"))
+          .child(this.btn("dv-open", this.busy === "open" ? "打开中…" : "外部打开", (cx) => this.act("open", cx), t, false, "用系统默认应用打开"))
+          .when(Boolean(this.file?.on), (d) => d.child(this.btn("dv-dl", "Download", (cx) => this.act("download", cx), t, false, "下载到本地 Downloads")))))
       .child(body)
       .when(!(p.state === "ready" && (p.kind === "pages" || p.kind === "image")), (el) => el.child(this.viewer.render(false)));
   }
@@ -432,8 +470,8 @@ export default class DocView extends View {
         .when(where === "below", (el) => el.child(renderStrip(pending ? { ...p, page: target } : p, this.strip, where)));
     return v_flex().flex_1().min_h(0).child(stage)
       .child(h_flex().h(32).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
-        .when(p.kind === "pages", (el) => el.child(step("dv-prev", "‹", target > 1, target - 1)).child(div().text_color(t.muted).child(`${thumb?.rel ? target : p.page} / ${p.pages}`)).child(step("dv-next", "›", target < p.pages, target + 1)))
-        .when(!pending, (el) => el.child(div().id("dv-zoom").px(6).h(22).flex().items_center().rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.viewer.toggleFit(null, cx)).child(scale ? `${Math.round(scale * 100)}%` : "")))
+        .when(p.kind === "pages", (el) => el.child(step("dv-prev", "‹", target > 1, target - 1).tooltip("上一页 (←/↑)")).child(div().text_color(t.muted).child(`${thumb?.rel ? target : p.page} / ${p.pages}`)).child(step("dv-next", "›", target < p.pages, target + 1).tooltip("下一页 (→/↓/Space)")))
+        .when(!pending, (el) => el.child(div().id("dv-zoom").px(6).h(22).flex().items_center().rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("切换适应窗口 / 100% (0 重置, +/- 缩放)").on_click((_e, cx) => this.viewer.toggleFit(null, cx)).child(scale ? `${Math.round(scale * 100)}%` : "")))
         .child(div().flex_1()).child(div().flex_none().text_size(11).text_color(t.dim).child(bytes(p.size)))
         .when(Boolean(this.fastBackup), (el) => el.child(this.btn("dv-fast", "Text", (cx) => this.act("fast", cx), t)))
         .when(Boolean(this.table), (el) => el.child(this.btn("dv-table", "Table", (cx) => this.act("table", cx), t)))

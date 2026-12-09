@@ -383,3 +383,63 @@ test("SC6: unified local CLI model discovery, menu rows, agent mapping, reasonin
   const resumeArgv = buildInteractiveResumeArgv(cl);
   assert.ok(resumeArgv[2].includes("--model opus") && resumeArgv[2].includes("--effort high"));
 });
+
+test("SC7: fast-skip impossible cron, daysOfMonth without weekday intersection, Codex/AGY flags, and /jobs/restore Undo E2E", async () => {
+  const { computeNextRuns } = await import("../overlay/mods/scheduler/schedule-engine.js");
+  // 1. Impossible cron (Feb 31) returns empty in <15ms (not 400ms brute-force)
+  const t0 = performance.now();
+  const impossible = computeNextRuns({ mode: "cron", expr: "0 0 31 2 *" }, Date.parse("2026-01-01T00:00:00Z"), 3);
+  const elapsed = performance.now() - t0;
+  assert.deepEqual(impossible, []);
+  assert.ok(elapsed < 15, `impossible cron took ${elapsed.toFixed(2)}ms (budget <15ms)`);
+
+  // 2. mode:"times" with daysOfMonth matches weekends too (2026-02-01 is Sunday)
+  const feb1 = computeNextRuns(
+    { mode: "times", times: ["09:00"], daysOfWeek: [1, 2, 3, 4, 5], daysOfMonth: [1] },
+    new Date(2026, 0, 31, 10, 0, 0).getTime(),
+    1,
+  );
+  assert.equal(feb1.length, 1);
+  assert.equal(new Date(feb1[0]).getDate(), 1);
+  assert.equal(new Date(feb1[0]).getMonth(), 1);
+
+  // 3. Codex --skip-git-repo-check & --ephemeral + AGY --dangerously-skip-permissions
+  const cxEph = buildRunSpec({ agent: "codex", sessionMode: "ephemeral", prompt: "audit" });
+  assert.ok(cxEph.args.includes("--skip-git-repo-check") && cxEph.args.includes("--ephemeral"));
+  const agyResume = buildInteractiveResumeArgv({ agent: "antigravity", sessionId: "conv-123", yolo: true });
+  assert.ok(agyResume[2].includes("--dangerously-skip-permissions"));
+
+  // 4. Delete -> Restore Undo E2E on scheduler-daemon
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sched-undo-"));
+  const daemon = await createSchedulerDaemon({ stateFile: path.join(tmp, "daemon.json"), dataRoot: tmp, disableTick: true });
+  const req = async (ep, body) => {
+    const r = await fetch(`http://${daemon.host}${ep}`, {
+      method: "POST",
+      headers: { "x-sched-token": daemon.token, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { status: r.status, data: await r.json() };
+  };
+  try {
+    const saved = await req("/jobs/save", { name: "undo-me", cwd: tmp, agent: "shell", prompt: "echo ok", schedule: { mode: "interval", everyMinutes: 60, daysOfWeek: [0, 1, 2, 3, 4, 5, 6] } });
+    assert.equal(saved.status, 200);
+    const id = saved.data.job.id;
+    const del = await req("/jobs/delete", { id });
+    assert.equal(del.status, 200);
+    assert.equal(del.data.deletedJob.id, id);
+    const rest = await req("/jobs/restore", { job: del.data.deletedJob, trashedLog: del.data.trashedLog });
+    assert.equal(rest.status, 200);
+    assert.equal(rest.data.job.id, id);
+  } finally {
+    daemon.close(false);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 5. Static Zero-CLS & confirm isolation invariants on scheduler/main.js
+  const schedSrc = fs.readFileSync(new URL("../overlay/mods/scheduler/main.js", import.meta.url), "utf8");
+  assert.ok(schedSrc.includes('id("sc-cfm-modal").absolute()'), "scheduler confirm dialog must be .absolute() overlay (Zero-CLS)");
+  assert.ok(schedSrc.includes('id("sc-undo-toast").absolute()'), "scheduler undo toast must be .absolute() overlay (Zero-CLS)");
+  const loadRunsIdx = schedSrc.indexOf("loadRuns(");
+  const loadRunsBody = schedSrc.slice(loadRunsIdx, schedSrc.indexOf("applyScheduleToInputs(", loadRunsIdx));
+  assert.ok(loadRunsBody.includes("this.confirmAction = null"), "switching jobs in loadRuns must clear stale confirmAction");
+});

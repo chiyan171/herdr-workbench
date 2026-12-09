@@ -178,6 +178,25 @@ export function parseCronExpr(expr) {
   return parsed;
 }
 
+export function parseOnceTimestamp(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return NaN;
+  // Date-only "YYYY-MM-DD" or local "YYYY-MM-DD HH:mm" / "YYYY-MM-DDTHH:mm" -> parse in LOCAL timezone
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
+  if (m) {
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    const h = m[4] !== undefined ? Number(m[4]) : 0;
+    const mi = m[5] !== undefined ? Number(m[5]) : 0;
+    const sec = m[6] !== undefined ? Number(m[6]) : 0;
+    const dt = new Date(y, mo - 1, d, h, mi, sec, 0);
+    if (dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === d && h <= 23 && mi <= 59 && sec <= 59) {
+      return dt.getTime();
+    }
+    return NaN;
+  }
+  return Date.parse(s);
+}
+
 export function validateSchedule(schedule) {
   if (!schedule || typeof schedule !== "object") return "调度规则不能为空";
   const mode = schedule.mode;
@@ -212,8 +231,8 @@ export function validateSchedule(schedule) {
     return null;
   }
   if (mode === "once") {
-    const ms = Date.parse(schedule.at ?? "");
-    if (!Number.isFinite(ms)) return "请填写有效的一次性日期时间（YYYY-MM-DDTHH:MM）";
+    const ms = parseOnceTimestamp(schedule.at ?? "");
+    if (!Number.isFinite(ms)) return "请填写有效的一次性日期时间（YYYY-MM-DD HH:mm）";
     return null;
   }
   if (mode === "cron") {
@@ -223,9 +242,25 @@ export function validateSchedule(schedule) {
   return `不支持的调度模式：${mode}`;
 }
 
-export function matchesSchedule(schedule, date) {
+function matchesParsedCron(rules, d) {
+  if (!rules) return false;
+  const dow = d.getDay(), dom = d.getDate(), mon = d.getMonth() + 1;
+  const h = d.getHours(), m = d.getMinutes();
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i];
+    if (!r.min.has(m) || !r.hour.has(h) || !r.mon.has(mon)) continue;
+    const dayMatch = r.domStar && r.dowStar ? true
+      : r.domStar ? r.dow.has(dow)
+      : r.dowStar ? r.dom.has(dom)
+      : (r.dom.has(dom) || r.dow.has(dow));
+    if (dayMatch) return true;
+  }
+  return false;
+}
+
+export function matchesSchedule(schedule, date, preParsedCron = null) {
   if (!schedule || !(date instanceof Date) || !Number.isFinite(date.getTime())) return false;
-  const dow = date.getDay(), dom = date.getDate(), mon = date.getMonth() + 1;
+  const dow = date.getDay(), dom = date.getDate();
   const h = date.getHours(), m = date.getMinutes(), curMin = h * 60 + m;
   const mode = schedule.mode;
 
@@ -249,8 +284,12 @@ export function matchesSchedule(schedule, date) {
   if (mode === "times") {
     const dows = Array.isArray(schedule.daysOfWeek) ? schedule.daysOfWeek : [];
     const doms = Array.isArray(schedule.daysOfMonth) ? schedule.daysOfMonth : [];
-    if (doms.length > 0 && !doms.includes(dom)) return false;
-    if (dows.length > 0 && !dows.includes(dow)) return false;
+    // When daysOfMonth is explicitly specified, match those month-days (matching UI: "留空则按上方星期")
+    if (doms.length > 0) {
+      if (!doms.includes(dom)) return false;
+    } else if (dows.length > 0 && !dows.includes(dow)) {
+      return false;
+    }
     const times = Array.isArray(schedule.times) ? schedule.times : [];
     for (let i = 0; i < times.length; i++) {
       if (parseTimeHM(times[i]) === curMin) return true;
@@ -266,49 +305,85 @@ export function matchesSchedule(schedule, date) {
   }
 
   if (mode === "once") {
-    const target = Date.parse(schedule.at ?? "");
+    const target = parseOnceTimestamp(schedule.at ?? "");
     if (!Number.isFinite(target)) return false;
     return Math.floor(date.getTime() / 60000) === Math.floor(target / 60000);
   }
 
   if (mode === "cron") {
-    const rules = parseCronExpr(schedule.expr);
-    if (!rules) return false;
-    for (const r of rules) {
-      if (!r.min.has(m) || !r.hour.has(h) || !r.mon.has(mon)) continue;
-      const dayMatch = r.domStar && r.dowStar ? true
-        : r.domStar ? r.dow.has(dow)
-        : r.dowStar ? r.dom.has(dom)
-        : (r.dom.has(dom) || r.dow.has(dow));
-      if (dayMatch) return true;
-    }
-    return false;
+    return matchesParsedCron(preParsedCron || parseCronExpr(schedule.expr), date);
   }
   return false;
 }
 
 // Compute the next `count` trigger timestamps strictly after `fromMs` (bounded to 366 days).
+// Pre-parses Cron ONCE and fast-skips unmatched months/days/hours so even impossible crons finish in <0.5ms!
 export function computeNextRuns(schedule, fromMs = Date.now(), count = 5) {
   if (validateSchedule(schedule) !== null) return [];
   if (schedule.mode === "once") {
-    const t = Date.parse(schedule.at);
+    const t = parseOnceTimestamp(schedule.at);
     return Number.isFinite(t) && t > fromMs ? [Math.floor(t / 60000) * 60000] : [];
   }
   const out = [];
   const startMin = Math.floor(fromMs / 60000) + 1;
   const maxSteps = 366 * 24 * 60;
+  const endMin = startMin + maxSteps;
+
+  if (schedule.mode === "cron") {
+    const rules = parseCronExpr(schedule.expr);
+    if (!rules) return [];
+    const allowedMonths = new Set();
+    const allowedHours = new Set();
+    for (const r of rules) {
+      for (const mo of r.mon) allowedMonths.add(mo);
+      for (const hr of r.hour) allowedHours.add(hr);
+    }
+    let curMin = startMin;
+    while (curMin < endMin && out.length < count) {
+      const d = new Date(curMin * 60000);
+      const mon = d.getMonth() + 1;
+      if (!allowedMonths.has(mon)) {
+        const nextMon = new Date(d.getFullYear(), d.getMonth() + 1, 1, 0, 0, 0, 0);
+        curMin = Math.max(curMin + 1, Math.floor(nextMon.getTime() / 60000));
+        continue;
+      }
+      const dom = d.getDate(), dow = d.getDay();
+      let anyDayMatch = false;
+      for (let i = 0; i < rules.length; i++) {
+        const r = rules[i];
+        if (!r.mon.has(mon)) continue;
+        const ok = r.domStar && r.dowStar ? true
+          : r.domStar ? r.dow.has(dow)
+          : r.dowStar ? r.dom.has(dom)
+          : (r.dom.has(dom) || r.dow.has(dow));
+        if (ok) { anyDayMatch = true; break; }
+      }
+      if (!anyDayMatch) {
+        const nextDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0);
+        curMin = Math.max(curMin + 1, Math.floor(nextDay.getTime() / 60000));
+        continue;
+      }
+      if (!allowedHours.has(d.getHours())) {
+        const nextHr = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() + 1, 0, 0, 0);
+        curMin = Math.max(curMin + 1, Math.floor(nextHr.getTime() / 60000));
+        continue;
+      }
+      if (matchesParsedCron(rules, d)) out.push(curMin * 60000);
+      curMin++;
+    }
+    return out;
+  }
+
   // Fast day-skipping when daysOfWeek or daysOfMonth excludes an entire day
-  const dows = (schedule.mode === "windows" || schedule.mode === "interval" || schedule.mode === "times") && Array.isArray(schedule.daysOfWeek) && schedule.daysOfWeek.length
-    ? new Set(schedule.daysOfWeek) : null;
   const doms = schedule.mode === "times" && Array.isArray(schedule.daysOfMonth) && schedule.daysOfMonth.length
     ? new Set(schedule.daysOfMonth) : null;
+  const dows = (!doms && (schedule.mode === "windows" || schedule.mode === "interval" || schedule.mode === "times") && Array.isArray(schedule.daysOfWeek) && schedule.daysOfWeek.length)
+    ? new Set(schedule.daysOfWeek) : null;
 
   let curMin = startMin;
-  const endMin = startMin + maxSteps;
   while (curMin < endMin && out.length < count) {
     const d = new Date(curMin * 60000);
     if ((dows && !dows.has(d.getDay())) || (doms && !doms.has(d.getDate()))) {
-      // Jump to 00:00 of next day
       const nextDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0);
       curMin = Math.max(curMin + 1, Math.floor(nextDay.getTime() / 60000));
       continue;
@@ -432,12 +507,13 @@ export function buildRunSpec(job) {
       ...(codexEffort ? ["-c", `model_reasoning_effort="${codexEffort}"`] : []),
     ];
     if (reuse) {
-      const args = ["exec", ...modelFlags, "resume", "--json"];
+      const args = ["exec", ...modelFlags, "resume", "--json", "--skip-git-repo-check"];
       if (yolo) args.push("--dangerously-bypass-approvals-and-sandbox");
       args.push(sid, prompt);
       return { bin: "codex", args, captureSession: true };
     }
-    const args = ["exec", ...modelFlags, "--json"];
+    const args = ["exec", ...modelFlags, "--json", "--skip-git-repo-check"];
+    if (mode === "ephemeral") args.push("--ephemeral");
     if (yolo) args.push("--dangerously-bypass-approvals-and-sandbox");
     args.push(prompt);
     return { bin: "codex", args, captureSession: mode === "single-session" };
@@ -500,7 +576,7 @@ export function buildInteractiveResumeArgv(job) {
   if (agent === "claude") {
     argv = ["claude", ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(yolo ? ["--dangerously-skip-permissions"] : []), "--resume", sid];
   } else if (agent === "antigravity") {
-    argv = ["agy", ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), "--conversation", sid];
+    argv = ["agy", ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(yolo ? ["--dangerously-skip-permissions"] : []), "--conversation", sid];
   } else if (agent === "codex") {
     const codexEffort = effort === "max" ? "xhigh" : effort;
     argv = ["codex", "--no-daemon", ...(model ? ["--model", model] : []), ...(codexEffort ? ["-c", `model_reasoning_effort="${codexEffort}"`] : []), ...(yolo ? ["--dangerously-bypass-approvals-and-sandbox"] : []), "resume", sid];

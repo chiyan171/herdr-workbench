@@ -58,7 +58,7 @@ function savedPanels() {
 
 // names: each toolbar button's width with its label (its padding, icon, gap and text at 12.5 px),
 // and with only its icon, so the squeeze makes room for Power Tools' extra buttons.
-const TOOL_WIDTH = { editor: 71, files: 64, sessions: 68, scheduler: 68, git: 54, changes: 86 };
+const TOOL_WIDTH = { editor: 71, files: 64, sessions: 68, prompts: 74, scheduler: 68, git: 54, changes: 86 };
 const TOOL_ICON_WIDTH = 32;
 // names: how far (px at zoom 1) the pointer moves with a tab held before it is a drag, so a plain
 // click draws nothing new; and how a dragged tab and the place it would land look.
@@ -86,14 +86,20 @@ export default class Tabs extends View {
       if (this.hasEditor) cx.notify();
       for (;;) {
         const command = await nextCommand();
-        if (command === "toggle-git") {
-          const body = findNode(findNode(layout(), "panel"), "panel-body");
-          if (findNode(body, "changes")?.content?.mod === "git-panel") this.openToolTab("git", "toggle", cx);
-          else this.togglePanel("git", cx);
+        if (command === "toggle-files") {
+          this.togglePanel("files", cx);
+        } else if (command === "toggle-git") {
+          this.togglePanel("git", cx);
+        } else if (command === "toggle-git-tab" || command === "open-git-tab") {
+          this.openToolTab("git", command === "open-git-tab" ? "open" : "toggle", cx);
         } else if (command === "toggle-sessions") {
           this.togglePanel("sessions", cx);
         } else if (command === "toggle-sessions-tab" || command === "open-sessions-tab") {
           this.openToolTab("sessions", command === "open-sessions-tab" ? "open" : "toggle", cx);
+        } else if (command === "toggle-prompts") {
+          this.togglePanel("prompts", cx);
+        } else if (command === "toggle-prompts-tab" || command === "open-prompts-tab") {
+          this.openToolTab("prompts", command === "open-prompts-tab" ? "open" : "toggle", cx);
         } else if (command === "toggle-scheduler") {
           this.togglePanel("scheduler", cx);
         } else if (command === "toggle-scheduler-tab" || command === "open-scheduler-tab") {
@@ -127,6 +133,9 @@ export default class Tabs extends View {
     } else if (kind === "sessions" && (dec.action === "select" || dec.action === "create")) {
       const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
       if (shownPanel(panel, body) === "sessions") this.choosePanel(space, null, cx);
+    } else if (kind === "prompts" && (dec.action === "select" || dec.action === "create")) {
+      const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
+      if (shownPanel(panel, body) === "prompts") this.choosePanel(space, null, cx);
     } else if (kind === "scheduler" && (dec.action === "select" || dec.action === "create")) {
       const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
       if (shownPanel(panel, body) === "scheduler") this.choosePanel(space, null, cx);
@@ -335,21 +344,25 @@ export default class Tabs extends View {
     const space = allSpaces.find(p => p.active);
     const shown = space?.tabs ?? [];
     const now = Date.now();
+    const deferredShared = [];
     let fileTabs = shared("herdr.fileTabs");
     const htmlClaim = tabTools.claimPendingTab(shared("herdr.pendingHtmlTab"), allSpaces, space, fileTabs, now);
-    if (htmlClaim.claimed) { fileTabs = htmlClaim.nextMap; setShared("herdr.fileTabs", fileTabs); setShared("herdr.pendingHtmlTab", null); }
-    else if (htmlClaim.expired) setShared("herdr.pendingHtmlTab", null);
+    if (htmlClaim.claimed) { fileTabs = htmlClaim.nextMap; deferredShared.push(["herdr.fileTabs", fileTabs], ["herdr.pendingHtmlTab", null]); }
+    else if (htmlClaim.expired) deferredShared.push(["herdr.pendingHtmlTab", null]);
     let webTabs = shared("herdr.webTabs");
     const webClaim = tabTools.claimPendingTab(shared("herdr.pendingWebTab"), allSpaces, space, webTabs, now);
-    if (webClaim.claimed) { webTabs = webClaim.nextMap; setShared("herdr.webTabs", webTabs); setShared("herdr.pendingWebTab", null); }
-    else if (webClaim.expired) setShared("herdr.pendingWebTab", null);
+    if (webClaim.claimed) { webTabs = webClaim.nextMap; deferredShared.push(["herdr.webTabs", webTabs], ["herdr.pendingWebTab", null]); }
+    else if (webClaim.expired) deferredShared.push(["herdr.pendingWebTab", null]);
     let toolTabs = shared("herdr.toolTabs");
     if (this.pendingTools.size > 0) {
       for (const [pk, pend] of [...this.pendingTools.entries()]) {
         const toolClaim = tabTools.claimPendingTab(pend, allSpaces, space, toolTabs, now);
-        if (toolClaim.claimed) { toolTabs = toolClaim.nextMap; setShared("herdr.toolTabs", toolTabs); this.pendingTools.delete(pk); }
+        if (toolClaim.claimed) { toolTabs = toolClaim.nextMap; deferredShared.push(["herdr.toolTabs", toolTabs]); this.pendingTools.delete(pk); }
         else if (toolClaim.expired) this.pendingTools.delete(pk);
       }
+    }
+    if (deferredShared.length) {
+      cx.spawn(async () => { for (const [k, v] of deferredShared) setShared(k, v); });
     }
     const hidden = shared("names.hidden") === true; // names:
     const active = shown.findIndex(tab => tab.active);
@@ -359,7 +372,18 @@ export default class Tabs extends View {
     const selectedPanes = selected ? (panesByTab.get(selected) ?? []) : [];
     const workspaceEditorTab = space ? tabTools.findToolTab("editor", space, panesByTab, fileTabs, toolTabs) : null;
     const gitTab = space ? tabTools.findToolTab("git", space, panesByTab, fileTabs, toolTabs) : null;
-    if (space && selected && selected !== workspaceEditorTab && selected !== gitTab) this.lastReturnTab.set(space.id, selected);
+    const promptsTab = space ? tabTools.findToolTab("prompts", space, panesByTab, fileTabs, toolTabs) : null;
+    if (space && selected && selected !== workspaceEditorTab && selected !== gitTab && selected !== promptsTab) {
+      this.lastReturnTab.set(space.id, selected);
+      if (selectedPanes.some((p) => p.terminal && !p.mod)) {
+        const termKey = `${space.id}\0${selected}`;
+        if (this._lastTermSharedKey !== termKey) {
+          this._lastTermSharedKey = termKey;
+          const spId = space.id, tbId = selected;
+          cx.spawn(async () => { setShared("tabs-names.lastTerminalTab", { space: spId, tab: tbId }); });
+        }
+      }
+    }
     const root = layout(), sidebar = findNode(root, SIDEBAR.id), w = window();
     rememberWidth(root, sidebar);
     this.syncSidebar(sidebar);
@@ -382,19 +406,21 @@ export default class Tabs extends View {
     // and Editor (with File Editor installed and a tab selected) toggles a pane left of Files.
     const search = findNode(body, "search")?.content?.mod === "project-search";
     const hasSessions = findNode(body, "sessions")?.content?.mod === "session-manager";
+    const hasPrompts = findNode(body, "prompts")?.content?.mod === "prompt-manager";
     const hasScheduler = findNode(body, "scheduler")?.content?.mod === "scheduler";
     const hasBrowser = findNode(body, "browser")?.content?.mod === "browser-annotator";
     const panelAllowed = [
       ...enabled,
       ...(hasSessions && !enabled.includes("sessions") ? ["sessions"] : []),
+      ...(hasPrompts && !enabled.includes("prompts") ? ["prompts"] : []),
       ...(hasScheduler && !enabled.includes("scheduler") ? ["scheduler"] : []),
       ...(hasBrowser && !enabled.includes("browser") ? ["browser"] : []),
     ];
     const git = findNode(body, "changes")?.content?.mod === "git-panel";
-    const gitOpen = Boolean(git && selected && selectedPanes.some(p => p.mod === "git-panel"));
     const tools = [
       enabled.includes("files") && "files",
       hasSessions && "sessions",
+      hasPrompts && "prompts",
       hasScheduler && "scheduler",
       enabled.includes("changes") && (git ? "git" : "changes"),
     ].filter(Boolean);
@@ -476,7 +502,14 @@ export default class Tabs extends View {
         .when(landing === i, el => el.child(marker().left(i === 0 ? 0 : -1)))
         .when(landing === shown.length && i === shown.length - 1, el => el.child(marker().right(0)))
         // A rename or status dot on this or an earlier tab can push the active one out.
-        .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
+        .when(i <= active, el => el.on_size_change((size, cx) => {
+          this.tabWidths ??= new Map();
+          const prev = this.tabWidths.get(c.id);
+          if (prev === size.width) return;
+          this.tabWidths.set(c.id, size.width);
+          this.scroll.scroll_to_item(active);
+          cx.notify();
+        }))
         .child(tab)
         .when(c.active && !compact, el => el.child(foot("left").left(0)))
         .when(c.active && !compact, el => el.child(foot("right").right(0)));
@@ -540,14 +573,12 @@ export default class Tabs extends View {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
-        // names: Git opens as a standalone tab; Files (Files|Docs|Search) toggles the side panel.
+        // names: Unified 5-pillar sidebar toggles (Files | 会话 | Prompt | 定时 | Git); each panel expands to wide tab via ↗ 宽屏.
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && hasSessions, el => el.child(panelButton("sessions", "会话", "mods/session-manager/sessions.svg")))
+        .when(panelIcons && hasPrompts, el => el.child(panelButton("prompts", "Prompt", "mods/prompt-manager/prompts.svg")))
         .when(panelIcons && hasScheduler, el => el.child(panelButton("scheduler", "定时", "mods/scheduler/scheduler.svg")))
-        .when(panelIcons && enabled.includes("changes"), el => el.child(git
-          ? toolButton("panel-changes", "Git", "mods/changes/changes.svg", gitOpen,
-            (_e, cx) => this.openToolTab("git", "toggle", cx), gitOpen ? "Return from Git tab" : "Open Git in tab")
-          : panelButton("changes", "Changes", "mods/changes/changes.svg")))
+        .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", git ? "Git" : "Changes", "mods/changes/changes.svg")))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
           .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))

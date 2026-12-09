@@ -233,7 +233,7 @@ export async function perform(r) {
       case "state-continue": {
         const cmd = STATE_CMD[r.state];
         if (!cmd) return { error: `Cannot continue ${r.state || "operation"} from here` };
-        return done(await exec("git", ["-c", "core.editor=true", cmd, "--continue"], { ...at, timeout: LONG }), `Could not continue ${r.state}`);
+        return done(await exec("env", ["GIT_EDITOR=true", "git", "-c", "core.editor=true", cmd, "--continue"], { ...at, timeout: LONG }), `Could not continue ${r.state}`);
       }
       case "tag": return done(await write(["tag", "--", r.name, r.at]), "The tag could not be made");
       case "tag-delete": return done(await write(["tag", "-d", "--", r.name]), "The tag could not be deleted");

@@ -539,4 +539,9 @@ test("SP14: planRestoreBatches + buildRestoreShellCommand preserves active-first
     const cmd = buildRestoreShellCommand(e.cwd, e.resumeCommand);
     assert.ok(cmd.startsWith("cd ") && cmd.includes("&&") && cmd.endsWith(e.resumeCommand));
   }
+
+  // Static guard: concurrent batch restore must deduplicate claimed terminal addresses & serialize fallback tab creation
+  const spSrc = fs.readFileSync(new URL("../overlay/mods/session-park/main.js", import.meta.url), "utf8");
+  assert.ok(spSrc.includes("claimedAddresses"), "session-park restore must track claimedAddresses to prevent collision");
+  assert.ok(spSrc.includes("createLock"), "session-park restore must serialize fallback tab.new creation");
 });

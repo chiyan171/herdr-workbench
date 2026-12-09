@@ -19,9 +19,9 @@ export const logArgs = (limit, head = true, skip = 0) => [
   "--format=%H%x1f%P%x1f%an%x1f%at%x1f%s%x1e",
 ];
 
-export const searchLogArgs = (query, limit = 200) => [
-  "log", "--branches", "--tags", "--remotes", "HEAD", "--date-order",
-  "--regexp-ignore-case", `--grep=${query}`, `-n${limit}`,
+export const searchLogArgs = (query, limit = 200, head = true) => [
+  "log", "--branches", "--tags", "--remotes", ...(head ? ["HEAD"] : []), "--date-order",
+  "--fixed-strings", "--regexp-ignore-case", `--grep=${query}`, `-n${limit}`,
   "--format=%H%x1f%P%x1f%an%x1f%at%x1f%s%x1e",
 ];
 

@@ -31,6 +31,10 @@ export default class ReviewNotes {
     }
   }
 
+  close() {
+    this.input?.release?.();
+  }
+
   checkNew(notes, cx) {
     const pending = notes.filter((n) => !this.checked.has(n.id) && !this.inflight.has(n.id));
     if (!pending.length) return;
@@ -99,12 +103,13 @@ export default class ReviewNotes {
   render(cx) {
     const t = theme(), i = this.info;
     const panel = v_flex().id("review-notes").track_focus(this.handle).w_full().h_full().min_h(0).p(14).gap(9)
-      .bg(t.popover).text_color(t.foreground).text_size(12.5);
+      .bg(t.popover).text_color(t.foreground).text_size(12.5)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(this.id); cx.stop_propagation(); } });
     const title = (s) => div().font_semibold().text_size(15).truncate().child(s);
     if (this.input) {
       const a = this.anchor;
       return panel.child(title("Add review note"))
-        .child(h_flex().gap(6).items_center().child(div().flex_1().truncate().child(i.path))
+        .child(h_flex().gap(6).items_center().child(div().flex_1().min_w(0).truncate().child(i.path))
           .children(i.choices.map((at) => button("side-" + at.side, (a === at ? "✓ " : "") + at.side + " line " + at.line, t,
             (_e, cx) => { this.anchor = at; this.input.focus(); cx.notify(); }))))
         .child(div().truncate().text_color(t.dim).child(a.text || "(empty line)"))

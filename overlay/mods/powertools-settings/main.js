@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState, TextareaState } from "gpui-base";
+import { h_flex, v_flex, InputState, TextareaState, ScrollHandle } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, pickFolder, props, readTextFile, settings, shared, setShared, theme, window, writeTextFile } from "herdr";
 import * as fs from "fs/promises";
 import * as apps from "./apps.js";
@@ -12,8 +12,14 @@ const SESSION_PARK_ENABLED = "session-park.enabled";
 const SESSION_PARK_MODE = "session-park.mode";
 const SESSION_PARK_MODES = new Set(["off", "park", "hibernate"]);
 const SESSION_PARK_SETTINGS = "data/session-park/settings.json";
+const WEB_OPEN_POLICY = "web.openPolicy";
+const WEB_LAYOUT_FIX = "web.layoutFix";
+const WEB_VIEWPORT_PRESET = "web.viewportPreset";
+const WEB_PREFS_FILE = "data/browser-annotator/web-prefs.json";
+const WEB_POLICIES = new Set(["builtin", "split", "external"]);
+const WEB_PRESETS = new Set(["auto", "zoom-110", "zoom-125"]);
 const DEFAULT_DIR = "~/.config/herdr-app/data/quick-actions/scripts";
-const sections = { apps: ["External Apps", "layers"], quick: ["Quick Actions", "terminal"], usage: ["Agent Usage", "usage"], park: ["Session Park", "terminal"] };
+const sections = { apps: ["External Apps", "layers"], web: ["网页与 HTML", "layers"], quick: ["Quick Actions", "terminal"], usage: ["Agent Usage", "usage"], park: ["Session Park", "terminal"] };
 const osNames = { macos: "macOS", linux: "Linux", windows: "Windows" };
 const message = err => String(err?.message ?? err);
 const effectiveTimeout = () => Number(shared(TIMEOUT)) > 0 ? Number(shared(TIMEOUT)) : 30;
@@ -25,6 +31,7 @@ export default class PowerToolsSettings extends View {
     this.section = Object.hasOwn(sections, p.section) ? p.section : "apps";
     this.handle = cx.focus_handle();
     this.handle.focus();
+    this.bodyScroll = ScrollHandle.new();
     this.platform = window()?.platform ?? "macos";
     this.timeout = InputState.new({ value: String(effectiveTimeout()) });
     this.timeoutBase = shared(TIMEOUT);
@@ -60,6 +67,17 @@ export default class PowerToolsSettings extends View {
           }
         } catch {}
       }
+      if (!WEB_POLICIES.has(shared(WEB_OPEN_POLICY))) {
+        try {
+          const raw = await readTextFile(`${appHome()}/${WEB_PREFS_FILE}`);
+          if (raw !== null) {
+            const parsed = JSON.parse(raw);
+            if (WEB_POLICIES.has(parsed?.openPolicy)) setShared(WEB_OPEN_POLICY, parsed.openPolicy);
+            if (typeof parsed?.layoutFix === "boolean") setShared(WEB_LAYOUT_FIX, parsed.layoutFix);
+            if (WEB_PRESETS.has(parsed?.viewportPreset)) setShared(WEB_VIEWPORT_PRESET, parsed.viewportPreset);
+          }
+        } catch {}
+      }
       this.busy = false;
       cx.notify();
     });
@@ -72,22 +90,28 @@ export default class PowerToolsSettings extends View {
     const text = JSON.stringify(doc, null, 2) + "\n";
     try { apps.readApps(text); }
     catch (e) { this.error = message(e); cx.notify(); return; }
+    const prevDoc = this.doc;
+    const prevExpected = this.expected;
+    const prevForm = this.form;
+    this.doc = doc;
+    this.form = null;
+    this.reset = false;
+    this.error = "";
     this.busy = true;
+    cx.notify();
     cx.spawn(async cx => {
       try {
-        await writeTextFile(`${appHome()}/${FILE}`, text, this.expected);
-        this.doc = doc;
+        await writeTextFile(`${appHome()}/${FILE}`, text, prevExpected);
         this.expected = text;
-        this.form = null;
-        this.reset = false;
-        this.error = "";
+        this.busy = false;
       } catch (e) {
+        this.doc = prevDoc;
+        this.form = prevForm;
         this.error = `Could not save ${FILE}. ${message(e)}. Reload to read the current file.`;
+        this.busy = false;
+        cx.notify();
       }
-      this.busy = false;
-      cx.notify();
     });
-    cx.notify();
   }
 
   edit(entry, cx) {
@@ -262,10 +286,7 @@ done`;
         .child(h_flex().gap(8).flex_wrap()
           .when(this.platform === "macos", el => el.child(button(t, "pick-installed-app", "从本机应用添加…", act(cx => this.openAppPicker(cx)), null, true)))
           .child(button(t, "add-launcher", "Add launcher…", act(cx => this.edit(null, cx))))
-          .child(button(t, "restore-defaults", "Restore defaults…", act(cx => { this.reset = true; cx.notify(); }))))
-        .when(this.reset, el => el.child(card(t, [row(t, "恢复默认外部应用配置？", "将默认启用 CodeBuddy CN 与 ego lite，并关闭其他内置预设及移除自定义启动器。",
-          h_flex().gap(5).child(button(t, "reset-confirm", "Restore", act(cx => this.save(cx, { ...this.doc, apps: [...apps.defaultEnabledIds], disabledApps: [...apps.defaultDisabledIds] }))))
-            .child(button(t, "reset-cancel", "Cancel", act(cx => { this.reset = false; cx.notify(); }))))]))));
+          .child(button(t, "restore-defaults", "Restore defaults…", act(cx => { this.reset = true; cx.notify(); })))));
   }
 
   saveTimeout(cx) {
@@ -327,13 +348,16 @@ done`;
         localStorage.setItem(SESSION_PARK_MODE, next);
         localStorage.setItem(SESSION_PARK_ENABLED, String(enabled));
       } catch {}
-      cx.spawn(async () => {
+      cx.spawn(async (cx) => {
         try {
           const abs = `${appHome()}/${SESSION_PARK_SETTINGS}`;
           await fs.mkdir(`${appHome()}/data/session-park`, { recursive: true });
           const curRaw = await readTextFile(abs);
           await writeTextFile(abs, JSON.stringify({ mode: next, enabled }, null, 2) + "\n", curRaw);
-        } catch {}
+        } catch (e) {
+          this.error = `Could not save Session Park settings: ${message(e)}`;
+          cx.notify();
+        }
       });
       cx.notify();
     };
@@ -374,6 +398,89 @@ done`;
       .child(caption(t, `${modeSummary} 也可随时按 Cmd+Alt+Q 临时仅关闭窗口、留守后台。`));
   }
 
+  saveWebPrefs(patch, cx) {
+    const cur = {
+      openPolicy: WEB_POLICIES.has(shared(WEB_OPEN_POLICY)) ? shared(WEB_OPEN_POLICY) : "builtin",
+      layoutFix: shared(WEB_LAYOUT_FIX) !== false,
+      viewportPreset: WEB_PRESETS.has(shared(WEB_VIEWPORT_PRESET)) ? shared(WEB_VIEWPORT_PRESET) : "auto",
+    };
+    const next = { ...cur, ...patch };
+    setShared(WEB_OPEN_POLICY, next.openPolicy);
+    setShared(WEB_LAYOUT_FIX, next.layoutFix);
+    setShared(WEB_VIEWPORT_PRESET, next.viewportPreset);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const abs = `${appHome()}/${WEB_PREFS_FILE}`;
+        await fs.mkdir(`${appHome()}/data/browser-annotator`, { recursive: true });
+        const curRaw = await readTextFile(abs);
+        await writeTextFile(abs, JSON.stringify(next, null, 2) + "\n", curRaw);
+      } catch (e) {
+        this.error = `Could not save web preferences: ${message(e)}`;
+        cx.notify();
+      }
+      try {
+        const rawD = await readTextFile(`${appHome()}/data/browser-annotator/daemon.json`);
+        if (rawD) {
+          const st = JSON.parse(rawD);
+          if (st?.port && st?.token) {
+            await fetch(`http://127.0.0.1:${st.port}/compat`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "x-annotator-token": st.token },
+              body: JSON.stringify(next),
+            }).catch(() => {});
+          }
+        }
+      } catch {}
+    });
+  }
+
+  webSettings(t) {
+    const policy = WEB_POLICIES.has(shared(WEB_OPEN_POLICY)) ? shared(WEB_OPEN_POLICY) : "builtin";
+    const layoutFix = shared(WEB_LAYOUT_FIX) !== false;
+    const preset = WEB_PRESETS.has(shared(WEB_VIEWPORT_PRESET)) ? shared(WEB_VIEWPORT_PRESET) : "auto";
+    return v_flex().w_full().gap(16)
+      .child(v_flex().w_full().child(heading(t, "网页与 HTML 打开策略"))
+        .child(card(t, [
+          row(
+            t,
+            "内置优化模式（默认）",
+            "在 Herdr 内置 terminal-browser 打开所有网页与 HTML，并自动应用排版与控件兼容修复；顶部栏保留一键「外部打开 (ego lite)」。",
+            toggle(t, "web-pol-builtin", "切换为内置优化模式", policy === "builtin", (cx) => this.saveWebPrefs({ openPolicy: "builtin" }, cx)),
+          ),
+          row(
+            t,
+            "智能分流模式（本地内置 · 外网 ego lite）",
+            "本地 HTML 文件与本机/内网看板（127.0.0.1 / localhost / 内网 IP）在 Herdr 内置打开，外部互联网网址直达 ego lite 原生浏览器。",
+            toggle(t, "web-pol-split", "切换为智能分流模式", policy === "split", (cx) => this.saveWebPrefs({ openPolicy: "split" }, cx)),
+          ),
+          row(
+            t,
+            "外部 ego lite 原生模式",
+            "所有网页链接与 HTML 文件直接用 ego lite 原生浏览器打开（100% 原生排版零跑版）；需要标注时仍可手动点进浏览器标注。",
+            toggle(t, "web-pol-external", "切换为外部 ego lite 原生模式", policy === "external", (cx) => this.saveWebPrefs({ openPolicy: "external" }, cx)),
+          ),
+        ])))
+      .child(v_flex().w_full().child(heading(t, "内置浏览器渲染与清晰度"))
+        .child(card(t, [
+          row(
+            t,
+            "自动修复内置浏览器控件与版面兼容",
+            "自动消除 terminal-browser 强注入 base-select 导致的自定义下拉框双箭头叠影等 UI 冲突（零改动原始 HTML 文件，实时生效）。",
+            toggle(t, "web-layout-fix", layoutFix ? "关闭内置排版修复" : "开启内置排版修复", layoutFix, (cx) => this.saveWebPrefs({ layoutFix: !layoutFix }, cx)),
+          ),
+          row(
+            t,
+            "内置网页默认缩放预设",
+            "补偿 Herdr 宽屏或 0.8x 全局缩放导致的字体偏小与卡片拉伸，也可在网页标题栏一键循环切换。",
+            h_flex().gap(6).items_center()
+              .child(button(t, "web-z-auto", "100%", (cx) => this.saveWebPrefs({ viewportPreset: "auto" }, cx), null, preset === "auto"))
+              .child(button(t, "web-z-110", "110%", (cx) => this.saveWebPrefs({ viewportPreset: "zoom-110" }, cx), null, preset === "zoom-110"))
+              .child(button(t, "web-z-125", "125%", (cx) => this.saveWebPrefs({ viewportPreset: "zoom-125" }, cx), null, preset === "zoom-125")),
+          ),
+        ])));
+  }
+
   render() {
     const t = theme();
     // Herdr 0.1.19's Settings: as tall as 620 px or 85% of the window, and a
@@ -387,26 +494,49 @@ done`;
       const on = id === this.section;
       nav.child(h_flex().id("section-" + id).gap(10).px(10).py(7).items_center().rounded(7).cursor_pointer()
         .bg(on ? t.raised : "#00000000").hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => { this.section = id; this.handle.focus(); cx.notify(); })
+        .on_click((_e, cx) => { this.section = id; this.bodyScroll?.scroll_to_item?.(0); this.handle.focus(); cx.notify(); })
         .child(icon(glyph, 15).text_color(on ? t.accent : t.dim))
         .child(div().flex_1().min_w(0).text_size(13.5).text_color(on ? t.foreground : t.muted).child(label)));
     }
     const body = v_flex().px(compact ? 14 : 28).py(compact ? 16 : 22).gap(18)
       .child(h_flex().items_center().child(div().flex_1().text_size(21).font_semibold().child(sections[this.section][0]))
         .child(button(t, "close-settings", "Close settings", () => closeOverlay(this.overlay), "x")));
-    if (this.section === "quick") body.child(this.quick(t));
+    if (this.section === "web") body.child(this.webSettings(t));
+    else if (this.section === "quick") body.child(this.quick(t));
     else if (this.section === "usage") body.child(this.usage(t));
     else if (this.section === "park") body.child(this.sessionPark(t));
     else {
-      if (this.error) body.child(card(t, [row(t, "External apps could not be saved or loaded", this.error,
-        button(t, "reload-apps", "Reload", cx => this.load(cx)))]));
       body.child(this.external(t));
     }
-    return h_flex().id("powertools-settings").w_full().h(Math.max(1, Math.min(620, viewport.height * 0.85 / zoom - 2))).min_h(0)
+    return h_flex().id("powertools-settings").relative().w_full().h(Math.max(1, Math.min(620, viewport.height * 0.85 / zoom - 2))).min_h(0)
       .bg(t.popover).text_color(t.foreground).track_focus(this.handle)
-      .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); closeOverlay(this.overlay); } })
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          cx.stop_propagation();
+          if (this.reset) { this.reset = false; cx.notify(); }
+          else closeOverlay(this.overlay);
+        }
+      })
       .child(div().id("nav").flex_none().w(compact ? 148 : 190).h_full().min_h(0).border_r(1).border_color(t.border)
         .overflow_y_scrollbar().child(nav))
-      .child(div().id("body-" + this.section + (this.form ? "-form" : "")).flex_1().min_w(0).h_full().overflow_y_scrollbar().child(body));
+      .child(div().id("settings-body").flex_1().min_w(0).h_full().overflow_y_scrollbar().track_scroll(this.bodyScroll).child(body))
+      .when(Boolean(this.error), el => el.child(h_flex().id("settings-error-toast").absolute().bottom(14).left(20).right(20).px(12).py(8).gap(10).items_center().rounded(9).bg(t.popover).border_1().border_color(t.ansi1).shadow_md()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.ansi1).child(this.error))
+        .child(button(t, "reload-apps", "Reload", cx => this.load(cx)))
+        .child(div().id("settings-err-x").px(4).cursor_pointer().text_size(11).text_color(t.dim)
+          .on_click((_e, cx) => { cx.stop_propagation(); this.error = ""; cx.notify(); }).child("✕"))))
+      .when(Boolean(this.reset), el => el.child(div().id("settings-reset-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
+        .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.reset = false; cx.notify(); })
+        .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+        .child(v_flex().id("settings-reset-card").w(360).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+          .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("恢复默认外部应用配置？"))
+          .child(div().text_size(12).text_color(t.muted).child("将默认启用 CodeBuddy CN 与 ego lite，并关闭其他内置预设及移除自定义启动器。"))
+          .child(h_flex().pt(4).gap(8).justify_end()
+            .child(button(t, "reset-cancel", "Cancel", cx => { this.reset = false; cx.notify(); }))
+            .child(button(t, "reset-confirm", "Restore", cx => this.save(cx, { ...this.doc, apps: [...apps.defaultEnabledIds], disabledApps: [...apps.defaultDisabledIds] }), null, true))))));
   }
 }
