@@ -1524,9 +1524,14 @@ export default class GitPanel extends View {
       .when(Boolean(o.label), (e) => e.child(div().child(o.label)));
   }
 
-  head(t, lay) {
+  head(t, lay, wide = 0) {
     const isWide3 = lay?.mode === "wide3";
     const showWorkColumn = Boolean(lay?.showWorkColumn);
+    const compactHeader = wide > 0 && wide < 350;
+    const wideTabBtn = (compact = false) => h_flex().id("git-open-tab").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip("在宽屏独立标签页打开三栏 Git 工作台 (Ctrl+Cmd+G)")
+      .on_click(() => run("tabs-names.open-git-tab")).child(compact ? "↗" : "↗ 宽屏");
     const st = this.status, h = this.current(), to = this.pushTarget();
     const repoId = formatRepoIdentity({ root: this.root, on: this.on });
     const name = repoId?.name ?? "";
@@ -1566,15 +1571,15 @@ export default class GitPanel extends View {
           .when(count !== null && count > 0, (e) => e.child(div().px(4).h(14).flex().items_center().rounded(7).bg(on ? tint(t.accent, "24") : t.raised).text_size(9.5).text_color(on ? t.accent : t.dim).child(String(count))));
       };
       return v_flex().flex_none().border_b(1).border_color(t.border)
-        .child(h_flex().id("git-head").h(36).px(10).gap(5).items_center()
+        .child(h_flex().id("git-head").w_full().min_w(0).overflow_hidden().h(36).px(10).gap(5).items_center()
           .on_mouse_down("right", () => this.menu({ kind: "repo", name }))
           .child(svg("mods/changes/changes.svg").size(13).flex_none().text_color(t.accent))
           .child(div().flex_none().font_semibold().text_size(12.5).child("Git"))
-          .when(Boolean(this.root), (e) => e.child(h_flex().id("git-branch-picker-button").flex_1().min_w(0).h(22).px(5).gap(3).items_center().rounded(6)
+          .when(Boolean(this.root), (e) => e.child(h_flex().id("git-branch-picker-button").flex_1().min_w(0).overflow_hidden().h(22).px(5).gap(3).items_center().rounded(6)
             .bg(t.raised).text_size(11).text_color(t.foreground).tooltip(`切换分支 (${name} · ${branch})`).cursor_pointer()
             .hover((s) => s.bg(t.hover)).on_click(() => this.branches())
             .child(svg(CHROME("git-branch")).size(11).flex_none().text_color(t.accent))
-            .child(div().min_w(0).truncate().child(branch))
+            .child(div().flex_1().min_w(0).truncate().child(branch))
             .child(svg(CHROME("chevron-down")).size(9).flex_none().text_color(t.dim))))
           .when(!this.root, (e) => e.child(div().flex_1()))
           .when(Boolean(this.root), (e) => e
@@ -1583,10 +1588,7 @@ export default class GitPanel extends View {
               { off: !h?.upstream || h.gone, label: st.behind ? String(st.behind) : null, spin: this.busy === "pull" }))
             .child(this.button(t, "git-push", ICON("up"), to ? `Push to ${to.label}` : "No remote to push to", (cx) => this.push(cx),
               { off: !to, label: st.ahead ? String(st.ahead) : null, spin: this.busy === "push" })))
-          .when(!this.standalone, (e) => e.child(h_flex().id("git-open-tab").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("在宽屏独立标签页打开三栏 Git 工作台 (Ctrl+Cmd+G)")
-            .on_click(() => run("tabs-names.open-git-tab")).child("↗ 宽屏"))))
+          .when(!this.standalone, (e) => e.child(wideTabBtn(compactHeader))))
         .when(Boolean(repoId), (e) => e.child(v_flex().id("git-sb-repo-info").flex_none().px(10).py(5).gap(2).bg(t.raised).border_t(1).border_color(t.border)
           .child(h_flex().w_full().min_w(0).gap(5).items_center()
             .child(svg(CHROME("folder")).size(12).flex_none().text_color(t.accent))
@@ -1649,7 +1651,8 @@ export default class GitPanel extends View {
           .child(this.button(t, "git-pull", ICON("down"), h?.upstream ? `Pull from ${h.upstream} (fast-forward only)` : "No upstream branch to pull from", (cx) => this.pull(cx),
             { off: !h?.upstream || h.gone, label: st.behind ? String(st.behind) : null, spin: this.busy === "pull" }))
           .child(this.button(t, "git-push", ICON("up"), to ? `Push to ${to.label}` : "No remote to push to", (cx) => this.push(cx),
-            { off: !to, label: st.ahead ? String(st.ahead) : null, spin: this.busy === "push" }))))
+            { off: !to, label: st.ahead ? String(st.ahead) : null, spin: this.busy === "push" })))
+        .when(!this.standalone, (e) => e.child(wideTabBtn(false))))
       .when(Boolean(repoId), (e) => e.child(h_flex().id("git-wide-repo-path").flex_none().px(12).pb(4).gap(6).items_center()
         .child(svg(CHROME("folder")).size(11).flex_none().text_color(t.dim))
         .when(Boolean(repoId.machine), (x) => x.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "20")).text_size(10).text_color(t.accent).child(repoId.machine)))
@@ -2433,7 +2436,7 @@ export default class GitPanel extends View {
           if (this.dragging) this.drop(cx);
           if (this.colDragging) this.dropCol(cx);
         }))
-      .child(this.head(t, lay));
+      .child(this.head(t, lay, wide));
     if (this.root && this.forgeRemotesRoot !== `${this.on ?? ""}\0${this.root}`) {
       const remKey = `${this.on ?? ""}\0${this.root}`, rRoot = this.root, rOn = this.on;
       this.forgeRemotesRoot = remKey;

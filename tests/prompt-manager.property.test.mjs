@@ -227,9 +227,23 @@ test("PM7: Unified 5-pillar contracts (prompt-manager Zero-CLS/paste, tab-tools 
   assert.ok(ts.rows.some((r) => r.type === "tag") && ts.rows.some((r) => r.type === "stash"));
   assert.equal(ts.rows.some((r) => r.type === "head" || r.type === "remote"), false);
 
-  // Git panel narrow sidebar defaults to "work" tab and has ↗ 宽屏 button
+  // Git panel narrow AND wide-sidebar headers both provide ↗ 宽屏 when !this.standalone
   const gpSrc = fs.readFileSync(new URL("../overlay/mods/git-panel/main.js", import.meta.url), "utf8");
   assert.ok(gpSrc.includes('id("git-open-tab")'), "Git sidebar must provide ↗ 宽屏 button");
+  assert.ok(gpSrc.includes('run("tabs-names.open-git-tab")'), "Git ↗ 宽屏 button must invoke tabs-names.open-git-tab");
+  const headStart = gpSrc.indexOf("head(t, lay");
+  const headEnd = gpSrc.indexOf("\n  // One of the folder's repositories", headStart);
+  assert.ok(headStart > 0 && headEnd > headStart, "Git head() block must exist");
+  const headSrc = gpSrc.slice(headStart, headEnd);
+  const splitToken = "if (!showWorkColumn) {";
+  const splitIdx = headSrc.indexOf(splitToken);
+  assert.ok(splitIdx > 0, "Git head() must branch on !showWorkColumn");
+  const wideReturnIdx = headSrc.indexOf("\n    return v_flex()", splitIdx);
+  assert.ok(wideReturnIdx > splitIdx, "Git head() must have a wide showWorkColumn return block");
+  const narrowBranch = headSrc.slice(splitIdx, wideReturnIdx);
+  const wideBranch = headSrc.slice(wideReturnIdx);
+  assert.ok(narrowBranch.includes(".when(!this.standalone") && narrowBranch.includes("wideTabBtn("), "Git narrow sidebar header must render wideTabBtn gated by !this.standalone");
+  assert.ok(wideBranch.includes(".when(!this.standalone") && wideBranch.includes("wideTabBtn("), "Git wide sidebar header must also render wideTabBtn gated by !this.standalone");
   assert.ok(gpSrc.includes('sbTab("work", "更改"'), "Git sidebar must provide 更改 tab");
   assert.ok(gpSrc.includes('sbTab("graph", "泳道")'), "Git sidebar must provide 泳道 tab");
   assert.ok(gpSrc.includes('sbTab("branches", "分支"'), "Git sidebar must provide 分支 tab");
