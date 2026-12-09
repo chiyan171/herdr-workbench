@@ -67,10 +67,323 @@ export function shellJoin(argv) {
 
 // Launch CLI resume inside an interactive login zsh so user PATH (nvm/homebrew/cargo) loads,
 // exiting the agent returns cleanly to zsh instead of closing the tab, and Session Park works.
-export function buildShellResumeArgv(cmd) {
+// When `cwd` is provided, explicitly `cd <cwd>` first so ~/.zshrc never overrides the session folder.
+export function buildShellResumeArgv(cmd, cwd = "") {
   const line = shellJoin(cmd);
   if (!line) return [];
-  return ["/bin/zsh", "-ilc", `${line}; exec /bin/zsh -il`];
+  const dir = normalizeDir(cwd);
+  const body = dir ? `cd ${shellQuote(dir)} && ${line}` : line;
+  return ["/bin/zsh", "-ilc", `${body}; exec /bin/zsh -il`];
+}
+
+const GENERIC_SESSION_TITLES = new Set([
+  "", "~", "/", "terminal", "shell", "zsh", "bash", "fish", "sh",
+  "agy", "antigravity", "antigravity cli", "claude", "claude code",
+  "codex", "openai codex", "opencode", "pi", "gemini", "gemini cli", "cursor", "agent",
+]);
+const UUID_ONLY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const OPENCODE_ID_RE = /^ses_[A-Za-z0-9_-]{6,}$/;
+const BARE_SLASH_CMD_RE = /^\/[A-Za-z0-9_.:-]+$/;
+const SLASH_CONTROL_CMD_RE = /^\/(?:model|effort|plan|clear|compact|context|usage|stats|help|resume|exit|quit|status|cost|login|logout|config|vim|memory|mcp|hooks|agents|skills|init|review|bug|doctor|permissions|ide|terminal-setup|upgrade|fast|reload-skills|reload-plugins)(?:\s+\S+)?$/i;
+const PLACEHOLDER_TITLE_RE = /^(?:new\s+session(?:\s*[-–—].*)?|new\s+chat|untitled(?:\s+session|\s+chat)?|未命名会话)$/i;
+const AUTOMATED_HELPER_RE = /^(?:You\s+write\s+git\s+commit\s+messages\b|Generate\s+a\s+concise\s+title\b)/i;
+
+export function isRawSessionId(text) {
+  const t = String(text ?? "").trim();
+  return Boolean(t && (UUID_ONLY_RE.test(t) || OPENCODE_ID_RE.test(t)));
+}
+
+export function isSlashControlCommand(text) {
+  const t = String(text ?? "").trim();
+  return Boolean(t && (BARE_SLASH_CMD_RE.test(t) || SLASH_CONTROL_CMD_RE.test(t)));
+}
+
+export function isAutomatedHelperPrompt(text) {
+  const t = String(text ?? "").trim();
+  return Boolean(t && AUTOMATED_HELPER_RE.test(t));
+}
+
+export function isEphemeralDir(dir) {
+  const s = String(dir ?? "");
+  if (!s) return false;
+  if (/^\/(?:private\/)?tmp(?:\/|$)/.test(s)) return true;
+  if (/^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T(?:\/|$)/.test(s)) return true;
+  if (/ablation-runs|\/worktrees\/|BLIND-\d+|magpie-agy-models-|better-paseo-title-helper/i.test(s)) return true;
+  return false;
+}
+
+// Clean raw session titles / prompt dumps into crisp single-line human titles (<= 72 chars).
+export function cleanSessionTitle(raw, fallback = "") {
+  let s = String(raw ?? "").trim();
+  if (!s) return String(fallback ?? "").trim();
+  // Strip XML/system wrappers before line collapsing
+  s = s.replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, " ");
+  s = s.replace(/<local-command-[^>]*>[\s\S]*?<\/local-command-[^>]*>/gi, " ");
+  s = s.replace(/<command-(?:name|message|args)>[\s\S]*?<\/command-(?:name|message|args)>/gi, " ");
+  s = s.trim();
+  // Strip "# Files mentioned by the user: ... ## My request:" wrappers (keep the actual request!)
+  const reqIdx = s.search(/##\s*My\s+request\s*:/i);
+  if (reqIdx >= 0) {
+    s = s.slice(reqIdx).replace(/^##\s*My\s+request\s*:\s*/i, "").trim();
+  } else if (/^#\s*Files\s+mentioned\s+by\s+the\s+user\s*:/i.test(s)) {
+    const lines = s.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^#+\s/.test(l) && !/^Distinguish instructions/i.test(l));
+    s = lines[0] || "";
+  }
+  // Strip markdown skill links like [$ego-browser](/Applications/.../SKILL.md)
+  s = s.replace(/\[\$[A-Za-z0-9_.-]+\]\([^)]*\)/g, " ");
+  // Strip leading spinners / status glyphs / agent prefixes
+  s = s.replace(/^[\u2800-\u28ff\u25cc\u25cb\u25cf\u2713\u2714\u26a0\s]+/, "");
+  s = s.replace(/^(?:π\s*-\s*|OC\s*\|\s*|✳\s*)/, "");
+  // Collapse whitespace & newlines into a single line
+  s = s.replace(/\s+/g, " ").trim();
+  // Reject bare generic titles, raw absolute paths, bare UUIDs/IDs, slash control commands, placeholders, or raw XML tags
+  const low = s.toLowerCase();
+  if (
+    !s
+    || GENERIC_SESSION_TITLES.has(low)
+    || isRawSessionId(s)
+    || isSlashControlCommand(s)
+    || PLACEHOLDER_TITLE_RE.test(s)
+    || /^\/(?:Users|home|tmp|var|opt|etc)\/\S+$/.test(s)
+    || /^<[a-z_-]+>/i.test(s)
+  ) {
+    return String(fallback ?? "").trim();
+  }
+  return s.length > 72 ? s.slice(0, 71).trimEnd() + "…" : s;
+}
+
+// Resolve best human-readable title: native SQLite/DB title > live named tab > parked title > cleaned fallback > readable placeholder (NEVER raw UUID).
+export function resolveSessionTitle(session, { dbTitle = "", liveTabTitle = "", parkedTitle = "" } = {}) {
+  const candidates = [
+    dbTitle || session?.db_title,
+    liveTabTitle,
+    parkedTitle || session?._parkedTitle,
+    session?.title,
+    session?.original_title,
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    const cleaned = cleanSessionTitle(candidates[i], "");
+    if (cleaned && !isRawSessionId(cleaned) && !isSlashControlCommand(cleaned) && !PLACEHOLDER_TITLE_RE.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  const label = agentMeta(session?.agent).label;
+  const proj = session?.directory ? projectLabel(session.directory).name : "";
+  const fb = proj && proj !== "(Unknown)" ? `未命名 ${label} 会话 · ${proj}` : `未命名 ${label} 会话`;
+  return fb.length > 72 ? fb.slice(0, 71).trimEnd() + "…" : fb;
+}
+
+// Fast, zero-dependency Claude Code JSONL metadata extractor:
+// Handles custom-title, ai-title, summary, last-prompt, first real user message (skipping isMeta &
+// <command-message>/<local-command>/slash-control), cwd, isSidechain, and hasRealUser.
+export function extractClaudeMetaFromLines(rawText, histEntry = null) {
+  let cwd = "";
+  let customTitle = "";
+  let aiTitle = "";
+  let summary = "";
+  let lastPrompt = "";
+  let firstUser = "";
+  let isSidechain = false;
+  const text = String(rawText ?? "");
+  let start = 0;
+  const len = text.length;
+  while (start < len) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = len;
+    const line = text.slice(start, end);
+    start = end + 1;
+    if (line.length < 2 || line.charCodeAt(0) !== 123 /* '{' */) continue;
+
+    if (!isSidechain && line.includes('"isSidechain":true')) isSidechain = true;
+
+    const hasTitle = line.includes('"custom-title"') || line.includes('"ai-title"') || line.includes('"summary"') || line.includes('"last-prompt"');
+    const needCwd = !cwd && line.includes('"cwd":"');
+    const needUser = !firstUser && line.includes('"type":"user"');
+    if (!hasTitle && !needCwd && !needUser) continue;
+
+    // Fast path for huge lines when we only need cwd
+    if (!hasTitle && !needUser && needCwd && line.length > 8192) {
+      const m = /"cwd":"((?:\\.|[^"\\])+)"/.exec(line);
+      if (m?.[1]) {
+        try { cwd = JSON.parse(`"${m[1]}"`); } catch { cwd = m[1]; }
+      }
+      continue;
+    }
+
+    try {
+      const obj = JSON.parse(line);
+      if (!cwd && obj.cwd) cwd = String(obj.cwd);
+      if (obj.isSidechain === true) isSidechain = true;
+      if (obj.type === "custom-title" && obj.customTitle) customTitle = String(obj.customTitle);
+      else if (obj.type === "ai-title" && obj.aiTitle) aiTitle = String(obj.aiTitle);
+      else if (obj.type === "summary" && obj.summary) summary = String(obj.summary);
+      else if (obj.type === "last-prompt" && obj.lastPrompt) {
+        const lp = String(obj.lastPrompt).trim();
+        if (lp && !lp.startsWith("<") && !isSlashControlCommand(lp)) lastPrompt = lp;
+      } else if (!firstUser && obj.type === "user" && !obj.isMeta && obj.message?.content) {
+        const c = obj.message.content;
+        let txt = "";
+        if (typeof c === "string") txt = c;
+        else if (Array.isArray(c)) {
+          const tb = c.find((b) => b?.type === "text" && b.text);
+          if (tb) txt = String(tb.text);
+        }
+        const trimmed = txt.trim();
+        if (trimmed && !trimmed.startsWith("<") && !isSlashControlCommand(trimmed)) {
+          firstUser = trimmed;
+        }
+      }
+    } catch {}
+  }
+
+  const finalCwd = cwd || String(histEntry?.project ?? "");
+  const bestDbTitle = customTitle || aiTitle || summary || "";
+  const validHistFirst = histEntry?.firstPrompt && !isSlashControlCommand(histEntry.firstPrompt) ? String(histEntry.firstPrompt).trim() : "";
+  const validHistLast = histEntry?.lastPrompt && !isSlashControlCommand(histEntry.lastPrompt) ? String(histEntry.lastPrompt).trim() : "";
+  const bestFallback = validHistFirst || firstUser || lastPrompt || validHistLast;
+  const hasRealUser = Boolean(bestDbTitle || firstUser || lastPrompt || validHistFirst || validHistLast);
+  return { cwd: finalCwd, customTitle: bestDbTitle, firstUser: bestFallback, isSidechain, hasRealUser };
+}
+
+// Fast, zero-dependency Codex rollout JSONL metadata extractor.
+export function extractCodexMetaFromLines(rawText) {
+  let cwd = "";
+  let firstUser = "";
+  const text = String(rawText ?? "");
+  let start = 0;
+  const len = text.length;
+  while (start < len) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = len;
+    const line = text.slice(start, end);
+    start = end + 1;
+    if (line.length < 2 || line.charCodeAt(0) !== 123 /* '{' */) continue;
+
+    const needCwd = !cwd && line.includes('"cwd"');
+    const needUser = !firstUser && (line.includes('"user_message"') || line.includes('"role":"user"'));
+    if (!needCwd && !needUser) continue;
+
+    try {
+      const obj = JSON.parse(line);
+      if (!cwd && (obj.type === "session_meta" || obj.type === "turn_context") && obj.payload?.cwd) {
+        cwd = String(obj.payload.cwd);
+      }
+      if (!firstUser && obj.type === "event_msg" && obj.payload?.type === "user_message" && obj.payload?.message) {
+        const msg = String(obj.payload.message).trim();
+        if (msg && !msg.startsWith("<") && !isSlashControlCommand(msg)) firstUser = msg;
+      } else if (!firstUser && obj.type === "response_item" && obj.payload?.role === "user" && obj.payload?.content) {
+        const c = obj.payload.content;
+        const parts = Array.isArray(c)
+          ? c.map((b) => (b && (b.type === "input_text" || b.type === "text") && b.text ? String(b.text) : "")).filter(Boolean)
+          : (typeof c === "string" ? [c] : []);
+        for (let j = 0; j < parts.length; j++) {
+          const p = parts[j].trim();
+          if (!p) continue;
+          if (/^(?:#\s*AGENTS\.md|<environment_context>|<permissions\s+instructions>|<INSTRUCTIONS>|<user_instructions>)/i.test(p)) continue;
+          if (!isSlashControlCommand(p)) { firstUser = p; break; }
+        }
+      }
+    } catch {}
+    if (cwd && firstUser) break;
+  }
+  return { cwd, firstUser, hasRealUser: Boolean(firstUser) };
+}
+
+export function sessionItemKey(s) {
+  return s ? `${String(s.agent ?? "").toLowerCase()}:${String(s.id ?? "")}` : "";
+}
+
+export function applySessionOverrides(sessions, overrides = null, { includeArchived = false } = {}) {
+  const list = Array.isArray(sessions) ? sessions : [];
+  const deleted = overrides?.deleted ?? {};
+  const archived = overrides?.archived ?? {};
+  const titles = overrides?.titles ?? {};
+  const pinned = overrides?.pinned ?? {};
+  const out = [];
+  let archivedCount = 0;
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    if (!s || !s.id) continue;
+    const k = sessionItemKey(s);
+    if (deleted[k]) continue;
+    const isArchived = Boolean(s.archived || s.hidden || archived[k]);
+    if (isArchived) archivedCount++;
+    if (isArchived && !includeArchived) continue;
+    const customTitle = titles[k];
+    const isPinned = Object.prototype.hasOwnProperty.call(pinned, k) ? Boolean(pinned[k]) : Boolean(s.pinned);
+    const next = {
+      ...s,
+      archived: isArchived,
+      hidden: isArchived,
+      pinned: isPinned,
+    };
+    if (typeof customTitle === "string" && customTitle.trim()) {
+      const cleaned = cleanSessionTitle(customTitle, customTitle.trim());
+      next.db_title = cleaned;
+      next.title = cleaned;
+      next._hasCustomTitle = true;
+      next.is_empty = false;
+    }
+    out.push(next);
+  }
+  return { sessions: out, archivedCount };
+}
+
+export function toggleBatchKey(selectedSet, key) {
+  const next = new Set(selectedSet instanceof Set ? selectedSet : []);
+  if (!key) return next;
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  return next;
+}
+
+export function collectVisibleSessionKeys(rows) {
+  const out = [];
+  if (!Array.isArray(rows)) return out;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i]?.type === "session" && rows[i].session) {
+      out.push(sessionItemKey(rows[i].session));
+    }
+  }
+  return out;
+}
+
+export function partitionBatchDelete(selectedKeys, sessions, liveIds = null) {
+  const keySet = selectedKeys instanceof Set ? selectedKeys : new Set(Array.isArray(selectedKeys) ? selectedKeys : []);
+  const liveSet = liveIds instanceof Map || liveIds instanceof Set ? liveIds : new Set();
+  const deletable = [];
+  const skippedLive = [];
+  for (let i = 0; i < (sessions?.length ?? 0); i++) {
+    const s = sessions[i];
+    if (!s || !keySet.has(sessionItemKey(s))) continue;
+    if (liveSet.has(s.id)) skippedLive.push(s);
+    else deletable.push(s);
+  }
+  return { deletable, skippedLive };
+}
+
+export function isRowMenuBadgeHit(boundsWidth, localX, zoom = 1, zonePx = 28) {
+  if (!Number.isFinite(boundsWidth) || boundsWidth <= 0) return false;
+  if (!Number.isFinite(localX) || localX < 0) return false;
+  const z = Number(zoom) > 0 ? Number(zoom) : 1;
+  return (boundsWidth - localX) / z <= zonePx;
+}
+
+// Rule B workspace target resolution:
+// 1) If already live in a terminal -> jump to that terminal.
+// 2) Otherwise ALWAYS restore into the currently selected local Space on the left sidebar,
+//    with `folder` set to the session's exact original directory (NEVER prefix-matching $HOME!).
+// 3) Only if NO local Space exists at all -> create a new Space for that folder.
+export function resolveRestoreTarget({ session, spacesList = [], liveTerm = null, homeDir = "" } = {}) {
+  if (liveTerm) return { action: "jump", terminal: liveTerm };
+  const dir = normalizeDir(session?.directory) || normalizeDir(homeDir) || "/";
+  const name = resolveSessionTitle(session).slice(0, 44);
+  const localSpaces = (Array.isArray(spacesList) ? spacesList : []).filter((s) => s && !s.machine);
+  const activeSpace = localSpaces.find((s) => s.active) || localSpaces[0] || null;
+  if (activeSpace) {
+    return { action: "tab.new", spaceId: activeSpace.id, folder: dir, name };
+  }
+  return { action: "space.new", folder: dir, tab: name };
 }
 
 function argvRunsSession(argv, id) {
@@ -165,38 +478,53 @@ export function timeBucket(tsMs, nowMs = Date.now()) {
   return { id: "older", label: "更早" };
 }
 
+// O(S + P) parked session merge via pre-indexed session-ID map (eliminates O(S * P) nested .includes() scan).
 export function mergeParkedSessions(hbSessions, parkedDb) {
   const list = Array.isArray(hbSessions) ? hbSessions.map((s) => ({ ...s, tsMs: parseSessionTimeMs(s), parked: false })) : [];
   const entries = Object.values(parkedDb?.byTerminal ?? {});
   if (!entries.length) return list;
-  const parkedCmds = new Set();
-  for (const e of entries) {
-    if (e?.resumeCommand) parkedCmds.add(String(e.resumeCommand).trim());
+  const parkedById = new Map();
+  const idTokenRe = /(?:--(?:conversation|resume|session)(?:=|\s+)|\bresume\s+|-r\s+)['"]?([A-Za-z0-9_.:/-]{1,})['"]?/g;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const cmd = String(e?.resumeCommand ?? "").trim();
+    if (!cmd) continue;
+    idTokenRe.lastIndex = 0;
+    let m;
+    while ((m = idTokenRe.exec(cmd)) !== null) {
+      if (m[1]) parkedById.set(m[1], e);
+    }
   }
-  for (const s of list) {
-    if (parkedCmds.size && s.id) {
-      for (const cmd of parkedCmds) {
-        if (cmd.includes(s.id)) { s.parked = true; break; }
-      }
+  if (!parkedById.size) return list;
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    if (!s.id) continue;
+    const hit = parkedById.get(s.id);
+    if (hit) {
+      s.parked = true;
+      if (hit.title && !s._parkedTitle) s._parkedTitle = hit.title;
     }
   }
   return list;
 }
 
-// Pre-compute normalized directory, project label, timestamp, and lowercase search haystack
+// Pre-compute normalized directory, project label, clean title, timestamp, and lowercase search haystack
 // ONCE on async data load so render() does zero per-session regexes or string allocations.
-export function prepareSessions(hbSessions, parkedDb, homeDir = "") {
+export function prepareSessions(hbSessions, parkedDb, homeDir = "", liveTabTitles = null) {
   const list = mergeParkedSessions(hbSessions, parkedDb);
   const h = normalizeDir(homeDir);
   for (let i = 0; i < list.length; i++) {
     const s = list[i];
     const normDir = normalizeDir(s.directory) || "(Unknown)";
     const { name, tidy } = projectLabel(normDir, h);
+    const liveTitle = liveTabTitles?.get?.(s.id) || "";
+    const displayTitle = resolveSessionTitle(s, { dbTitle: s.db_title, liveTabTitle: liveTitle, parkedTitle: s._parkedTitle });
+    s.title = displayTitle;
     s._normDir = normDir;
     s._projName = name;
     s._projTidy = tidy;
     s._tsMs = parseSessionTimeMs(s);
-    s._searchHay = `${s.title ?? ""} ${s.original_title ?? ""} ${s.directory ?? ""} ${name} ${s.agent ?? ""} ${agentMeta(s.agent).label} ${s.id ?? ""}`.toLowerCase();
+    s._searchHay = `${displayTitle} ${s.db_title ?? ""} ${s.original_title ?? ""} ${s.directory ?? ""} ${name} ${s.agent ?? ""} ${agentMeta(s.agent).label} ${s.id ?? ""}`.toLowerCase();
   }
   return list;
 }
@@ -273,11 +601,23 @@ export function buildSessionRows({
   const liveSet = liveIds instanceof Map || liveIds instanceof Set ? liveIds : new Set();
 
   let subagentTotal = 0;
+  let archivedTotal = 0;
+  let emptyTotal = 0;
   const visiblePool = [];
+  const archivedPool = [];
   for (let i = 0; i < sessions.length; i++) {
     const s = sessions[i];
     if (s.is_subagent) subagentTotal++;
     if (!showSubagents && s.is_subagent && !liveSet.has(s.id)) continue;
+    if (s.is_empty && !liveSet.has(s.id) && !s._hasCustomTitle) {
+      emptyTotal++;
+      continue;
+    }
+    if (s.archived || s.hidden) {
+      archivedTotal++;
+      archivedPool.push(s);
+      continue;
+    }
     visiblePool.push(s);
   }
 
@@ -291,11 +631,15 @@ export function buildSessionRows({
 
   // First narrow by project / smart bucket (so agent facets reflect current project/bucket!)
   let scoped = visiblePool;
-  if (selectedProject && selectedProject !== "__ALL__") {
+  if (selectedProject === "__ARCHIVED__") {
+    scoped = archivedPool;
+  } else if (selectedProject && selectedProject !== "__ALL__") {
     if (selectedProject === "__LIVE__") scoped = visiblePool.filter((s) => liveSet.has(s.id));
     else if (selectedProject === "__PINNED__") scoped = visiblePool.filter((s) => Boolean(s.pinned));
     else if (selectedProject === "__CURRENT__") scoped = projectDir ? visiblePool.filter((s) => isDirMatch(s.directory, projectDir, homeDir)) : visiblePool;
     else scoped = visiblePool.filter((s) => normalizeDir(s.directory) === normalizeDir(selectedProject));
+  } else if (!selectedProject && scope === "archived") {
+    scoped = archivedPool;
   } else if (!selectedProject && scope === "project" && projectDir) {
     scoped = visiblePool.filter((s) => isDirMatch(s.directory, projectDir, homeDir));
   }
@@ -402,6 +746,8 @@ export function buildSessionRows({
       projectTotal,
       liveTotal,
       pinnedTotal,
+      archivedTotal,
+      emptyTotal,
       subagentTotal,
       filteredTotal: sorted.length,
     },

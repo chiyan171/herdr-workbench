@@ -40,7 +40,7 @@ export default class SessionPark extends View {
     this.lastSnapRaw = null;
     this.lastHibernateRaw = null;
     this.lastSettingsRaw = null;
-    this.parkMode = "park";
+    this.parkMode = "hibernate";
     this.skipClosePark = false;
     this.quitting = false;
     this.loaded = false;

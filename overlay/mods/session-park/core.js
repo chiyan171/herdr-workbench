@@ -3,6 +3,7 @@
 export const SESSION_PARK_ENABLED_KEY = "session-park.enabled";
 export const SESSION_PARK_MODE_KEY = "session-park.mode";
 export const SESSION_PARK_MODES = new Set(["off", "park", "hibernate"]);
+export const DEFAULT_PARK_MODE = "hibernate";
 
 export function isParkEnabled(sharedVal, fileVal) {
   if (typeof sharedVal === "boolean") return sharedVal;
@@ -15,7 +16,7 @@ export function resolveParkMode(sharedMode, sharedLegacyEnabled, fileSettings = 
   if (SESSION_PARK_MODES.has(fileSettings?.mode)) return fileSettings.mode;
   if (typeof sharedLegacyEnabled === "boolean") return sharedLegacyEnabled ? "park" : "off";
   if (typeof fileSettings?.enabled === "boolean") return fileSettings.enabled ? "park" : "off";
-  return "park";
+  return DEFAULT_PARK_MODE;
 }
 
 export function toggleParkMode(currentMode, targetMode) {

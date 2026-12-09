@@ -185,3 +185,14 @@ export function isStageBadgeHit(boundsWidth, localX, zoom = 1, zonePx = 28) {
   const z = Number(zoom) > 0 ? Number(zoom) : 1;
   return (boundsWidth - localX) / z <= zonePx;
 }
+
+// Non-blocking AI commit writer switch: updates selected writer immediately and invalidates
+// any stale in-flight generation job for the current draftKey so late slow responses are discarded.
+export function applyWriterSelection({ writers = null, draftKey = "", nextWriterId = "" } = {}) {
+  const active = writers?.get?.(draftKey);
+  if (active && active.who?.id !== nextWriterId) {
+    writers.delete(draftKey);
+    return { cancelled: true, writerId: nextWriterId };
+  }
+  return { cancelled: false, writerId: nextWriterId };
+}

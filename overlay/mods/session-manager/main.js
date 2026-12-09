@@ -10,8 +10,10 @@ import {
 } from "herdr";
 import { readFile } from "fs/promises";
 import {
-  agentMeta, buildShellResumeArgv, buildSessionRows, buildProjectFacets, detectLiveSessionIds, formatRelativeTime,
-  normalizeDir, prepareSessions, projectLabel, shellJoin,
+  agentMeta, buildShellResumeArgv, buildSessionRows, buildProjectFacets, collectVisibleSessionKeys,
+  detectLiveSessionIds, formatRelativeTime, isRowMenuBadgeHit, normalizeDir, partitionBatchDelete,
+  prepareSessions, projectLabel, resolveRestoreTarget, resolveSessionTitle, sessionItemKey, shellJoin,
+  toggleBatchKey,
 } from "./core.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -45,6 +47,7 @@ async function findHb() {
 }
 
 const cachePath = () => `${appHome()}/data/session-manager/cache.json`;
+const overridesPath = () => `${appHome()}/data/session-manager/overrides.json`;
 const parkedPath = () => `${appHome()}/data/session-park/parked.json`;
 
 function activeSpaceFolder() {
@@ -71,17 +74,25 @@ function activeSpaceFolder() {
   return f?.cwd || "";
 }
 
-function spaceForDir(dir) {
-  const target = normalizeDir(dir);
-  let best = null;
-  for (const sp of spaces() ?? []) {
-    if (sp.machine || !sp.folder) continue;
-    const f = normalizeDir(sp.folder);
-    if (target === f || target.startsWith(f + "/")) {
-      if (!best || f.length > normalizeDir(best.folder).length) best = sp;
-    }
+function buildLiveTabTitleMap(termsList, panesList, spacesList, knownIds) {
+  const out = new Map();
+  const liveMap = detectLiveSessionIds(termsList, knownIds);
+  if (!liveMap.size) return out;
+  const paneByTerm = new Map();
+  for (const p of panesList ?? []) {
+    if (p?.terminal) paneByTerm.set(p.terminal, p);
   }
-  return best;
+  const tabById = new Map();
+  for (const sp of spacesList ?? []) {
+    for (const tb of sp.tabs ?? []) tabById.set(tb.id, tb);
+  }
+  for (const [sid, term] of liveMap.entries()) {
+    const addr = String(term.address ?? term.id ?? "");
+    const pane = paneByTerm.get(addr);
+    const tb = pane ? tabById.get(pane.tab) : null;
+    if (tb?.named && tb.name) out.set(sid, tb.name);
+  }
+  return out;
 }
 
 function jumpToTerminal(term) {
@@ -117,8 +128,8 @@ export default class SessionManager extends View {
     this.error = null;
     this.rev = 0;
 
-    this.scope = localStorage.getItem("sm.scope") || "project"; // "project" | "all"
-    if (this.scope !== "project" && this.scope !== "all") this.scope = "project";
+    this.scope = localStorage.getItem("sm.scope") || "project"; // "project" | "all" | "archived"
+    if (this.scope !== "project" && this.scope !== "all" && this.scope !== "archived") this.scope = "project";
     this.selectedProject = "__CURRENT__";
     this.agentFilter = null;
     this.onlyLive = false;
@@ -130,6 +141,11 @@ export default class SessionManager extends View {
     this.projQuery = "";
     this.hotKey = null;
     this.renaming = null; // { session }
+    this.activeMenuSession = null;
+    this.batchMode = false;
+    this.selectedKeys = new Set();
+    this.confirmDelete = null; // { items: Session[], skippedLiveCount: number }
+    this.hitMenuBadge = false;
     try { this.foldedProjects = JSON.parse(localStorage.getItem("sm.folded") ?? "{}") || {}; } catch { this.foldedProjects = {}; }
     this.foldRev = 0;
     this.planCache = null;
@@ -171,7 +187,9 @@ export default class SessionManager extends View {
   }
 
   rebuildPrepared() {
-    this.prepared = prepareSessions(this.sessions, this.parkedDb, home());
+    const rawIds = new Set((this.sessions ?? []).map((s) => s?.id).filter(Boolean));
+    const liveTabTitles = buildLiveTabTitleMap(terminals() ?? [], panes() ?? [], spaces() ?? [], rawIds);
+    this.prepared = prepareSessions(this.sessions, this.parkedDb, home(), liveTabTitles);
     this.knownIdSet = new Set(this.prepared.map((s) => s.id));
     this.liveCache = { fp: "", map: new Map(), key: "" };
     this.projFacetsCache = null;
@@ -241,6 +259,7 @@ export default class SessionManager extends View {
           const outFile = cachePath();
           const args = [`${appHome()}/mods/session-manager/session-index.mjs`, outFile, "2000"];
           if (this.includeHidden) args.push("--include-hidden");
+          if (force) args.push("--force");
           const r = await exec(node, args, { timeout: 30000 });
           if (r.code !== 0) throw new Error(r.stderr?.trim() || `session-index failed (${r.code})`);
           const data = JSON.parse(await readFile(outFile, "utf8"));
@@ -274,38 +293,33 @@ export default class SessionManager extends View {
     this.openingGuard.set(guardKey, Date.now());
 
     const liveMap = detectLiveSessionIds(terminals() ?? [], [session.id]);
-    const liveTerm = liveMap.get(session.id);
-    if (liveTerm) {
-      jumpToTerminal(liveTerm);
+    const liveTerm = liveMap.get(session.id) || null;
+    const target = resolveRestoreTarget({
+      session,
+      spacesList: spaces() ?? [],
+      liveTerm,
+      homeDir: home(),
+    });
+    if (target.action === "jump") {
+      jumpToTerminal(target.terminal);
       return;
     }
-    const name = (session.title || agentMeta(session.agent).label).slice(0, 44);
-    // Fallback: if a tab in the target space already matches this exact session title, focus it instead of opening duplicates
-    const dir = normalizeDir(session.directory) || home();
-    const sp = spaceForDir(dir);
-    const existingTab = (sp?.tabs ?? []).find((tb) => tb.name === name);
-    if (existingTab) {
-      if (sp) run("space.select", { id: sp.id });
-      run("tab.select", { id: existingTab.id });
-      return;
-    }
+    const dir = target.folder;
     const exists = await exec("test", ["-d", dir], { timeout: 3000 }).then((r) => r.code === 0, () => false);
     if (!exists) {
       notify({ title: "目录不存在", body: `${dir} 已被移除，无法恢复该会话。`, level: "warning" });
       return;
     }
-    const argv = buildShellResumeArgv(session.resume_command);
+    const argv = buildShellResumeArgv(session.resume_command, dir);
     if (!argv.length) {
       notify({ title: "无法恢复会话", body: "该会话缺少可用的恢复命令。", level: "error" });
       return;
     }
-    if (sp) {
-      run("space.select", { id: sp.id });
-      run("tab.new", { space: sp.id, folder: dir, argv, name });
+    if (target.action === "tab.new") {
+      run("space.select", { id: target.spaceId });
+      run("tab.new", { space: target.spaceId, folder: dir, argv, name: target.name });
     } else {
-      const curSp = (spaces() ?? []).find((s) => s.active && !s.machine);
-      if (curSp) run("tab.new", { space: curSp.id, folder: dir, argv, name });
-      else run("space.new", { folder: dir, argv, tab: name });
+      run("space.new", { folder: dir, argv, tab: target.tab });
     }
     cx.notify();
   }
@@ -326,26 +340,95 @@ export default class SessionManager extends View {
     cx.notify();
   }
 
+  async runSessionOp(action, payload, onLocalUpdate, cx) {
+    const node = await findNode();
+    if (!node) {
+      notify({ title: "操作失败", body: "未找到 Node.js 运行时。", level: "error" });
+      return false;
+    }
+    const script = `${appHome()}/mods/session-manager/session-ops.mjs`;
+    const r = await exec(node, [script, overridesPath(), cachePath(), action, JSON.stringify(payload)], { timeout: 15000 })
+      .catch((e) => ({ code: 1, stderr: String(e) }));
+    if (r.code !== 0) {
+      notify({ title: "操作失败", body: (r.stderr || "").trim().split("\n").pop() || `session-ops exit ${r.code}`, level: "error" });
+      return false;
+    }
+    onLocalUpdate?.();
+    cacheState.sessions = this.sessions;
+    this.rebuildPrepared();
+    cx.notify();
+    return true;
+  }
+
   togglePin(s, cx) {
-    const cmd = s.pinned ? "unpin" : "pin";
+    const nextPinned = !s.pinned;
     cx.spawn(async (cx) => {
-      await this.runHbAction([cmd, `${s.agent}:${s.id}`], () => {
-        s.pinned = !s.pinned;
+      await this.runSessionOp(nextPinned ? "pin" : "unpin", { items: [{ agent: s.agent, id: s.id }] }, () => {
+        s.pinned = nextPinned;
       }, cx);
     });
   }
 
-  toggleHide(s, cx) {
-    const cmd = s.hidden ? "unhide" : "hide";
+  toggleArchive(s, cx) {
+    const nextArchived = !(s.archived || s.hidden);
+    this.activeMenuSession = null;
     cx.spawn(async (cx) => {
-      await this.runHbAction([cmd, `${s.agent}:${s.id}`], () => {
-        if (!this.includeHidden) {
-          this.sessions = this.sessions.filter((x) => !(x.id === s.id && x.agent === s.agent));
-          cacheState.sessions = this.sessions;
-        } else {
-          s.hidden = !s.hidden;
-        }
+      const ok = await this.runSessionOp(nextArchived ? "archive" : "unarchive", { items: [{ agent: s.agent, id: s.id }] }, () => {
+        s.archived = nextArchived;
+        s.hidden = nextArchived;
       }, cx);
+      if (ok) notify({ title: "会话管理", body: nextArchived ? "已归档该会话" : "已从归档恢复该会话", level: "info", timeout: 2200 });
+    });
+  }
+
+  requestDeleteItems(items, liveMap, cx) {
+    const keys = new Set(items.map(sessionItemKey));
+    const { deletable, skippedLive } = partitionBatchDelete(keys, this.sessions, liveMap);
+    if (!deletable.length) {
+      notify({ title: "无法删除", body: skippedLive.length ? "选中的会话正在运行中，请先关闭后再删除。" : "请先选择要删除的会话。", level: "warning" });
+      return;
+    }
+    this.confirmDelete = { items: deletable, skippedLiveCount: skippedLive.length };
+    this.activeMenuSession = null;
+    cx.notify();
+  }
+
+  executeConfirmDelete(cx) {
+    const pending = this.confirmDelete;
+    if (!pending?.items?.length) return;
+    this.confirmDelete = null;
+    const delKeys = new Set(pending.items.map(sessionItemKey));
+    const itemsPayload = pending.items.map((s) => ({ agent: s.agent, id: s.id, directory: s.directory }));
+    cx.spawn(async (cx) => {
+      const ok = await this.runSessionOp("delete", { items: itemsPayload }, () => {
+        this.sessions = this.sessions.filter((x) => !delKeys.has(sessionItemKey(x)));
+        for (const k of delKeys) this.selectedKeys.delete(k);
+      }, cx);
+      if (ok) {
+        const msg = pending.skippedLiveCount > 0
+          ? `已删除 ${pending.items.length} 条会话（自动跳过 ${pending.skippedLiveCount} 条运行中会话，文件已移入本地回收站）`
+          : `已删除 ${pending.items.length} 条会话（文件已安全移入本地回收站）`;
+        notify({ title: "会话管理", body: msg, level: "success", timeout: 3200 });
+      }
+    });
+    cx.notify();
+  }
+
+  runBatchArchive(archiveFlag, cx) {
+    const targets = this.sessions.filter((s) => this.selectedKeys.has(sessionItemKey(s)));
+    if (!targets.length) return;
+    const targetKeys = new Set(targets.map(sessionItemKey));
+    const itemsPayload = targets.map((s) => ({ agent: s.agent, id: s.id }));
+    cx.spawn(async (cx) => {
+      const ok = await this.runSessionOp(archiveFlag ? "archive" : "unarchive", { items: itemsPayload }, () => {
+        for (const s of this.sessions) {
+          if (targetKeys.has(sessionItemKey(s))) { s.archived = archiveFlag; s.hidden = archiveFlag; }
+        }
+        this.selectedKeys.clear();
+      }, cx);
+      if (ok) {
+        notify({ title: "会话管理", body: archiveFlag ? `已批量归档 ${targets.length} 条会话` : `已批量取消归档 ${targets.length} 条会话`, level: "success", timeout: 2800 });
+      }
     });
   }
 
@@ -364,6 +447,7 @@ export default class SessionManager extends View {
   }
 
   startRename(s, cx) {
+    this.activeMenuSession = null;
     this.renaming = s;
     this.renameInput.set_value(s.title || "");
     this.renameInput.focus();
@@ -376,9 +460,11 @@ export default class SessionManager extends View {
     const next = this.renameInput.value().trim();
     this.renaming = null;
     cx.spawn(async (cx) => {
-      await this.runHbAction(["rename", `${s.agent}:${s.id}`, next], () => {
+      const ok = await this.runSessionOp("rename", { items: [{ agent: s.agent, id: s.id, directory: s.directory }], title: next }, () => {
+        s.db_title = next;
         s.title = next || s.original_title || s.id;
       }, cx);
+      if (ok) notify({ title: "会话管理", body: `已更新标题：${s.title}`, level: "success", timeout: 2200 });
     });
     cx.notify();
   }
@@ -445,26 +531,36 @@ export default class SessionManager extends View {
     const projName = s._projName ?? projectLabel(s.directory, home()).name;
     const tidy = s._projTidy ?? projectLabel(s.directory, home()).tidy;
     const badgeColor = t[meta.colorKey] ?? t.muted;
+    const itemKey = sessionItemKey(s);
+    const isChecked = this.batchMode && this.selectedKeys.has(itemKey);
+    const isActionTarget = !this.batchMode && this.activeMenuSession && sessionItemKey(this.activeMenuSession) === itemKey;
 
     return h_flex().w_full().min_w(0).overflow_hidden().h(ROW_H).flex_none()
       .pl(row.indent ? 20 : 8).pr(8).gap(8).items_center().rounded(7).cursor_pointer()
-      .when(row.live, (e) => e.bg(tint(t.ansi2, "10")))
+      .when(isChecked || isActionTarget, (e) => e.bg(tint(t.accent, "18")))
+      .when(!isChecked && !isActionTarget && row.live, (e) => e.bg(tint(t.ansi2, "10")))
       .hover((x) => x.bg(t.hover))
+      .when(this.batchMode, (e) => e.child(div().flex_none().w(16).h(16).flex().items_center().justify_center().rounded(4)
+        .border_1().border_color(isChecked ? t.accent : t.border).bg(isChecked ? t.accent : t.background)
+        .text_size(10).font_semibold().text_color(isChecked ? t.background : t.dim).child(isChecked ? "✓" : "")))
       .child(v_flex().flex_1().min_w(0).gap(3)
         // Line 1: status dot + agent badge + title + time
         .child(h_flex().w_full().min_w(0).gap(5).items_center()
           .when(row.live, (e) => e.child(div().flex_none().w(7).h(7).rounded(4).bg(t.ansi2)))
           .when(!row.live && s.parked, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.blocked)))
           .when(Boolean(s.pinned), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("★")))
+          .when(Boolean(s.archived || s.hidden), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(t.raised).text_size(9).text_color(t.dim).child("归档")))
           .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(s.title || s.id))
           .child(div().flex_none().text_size(10.5).text_color(t.dim).child(formatRelativeTime(s.timestamp))))
-        // Line 2: project + msg count + quick actions
+        // Line 2: project + msg count
         .child(h_flex().w_full().min_w(0).gap(6).items_center()
           .child(div().flex_shrink(1).min_w(0).truncate().text_size(10.5).text_color(t.muted).child(projName))
           .when(Boolean(tidy && tidy !== projName), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(tidy)))
           .when(!tidy || tidy === projName, (e) => e.child(div().flex_1()))
-          .when(s.message_count > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`${s.message_count} 条`)))));
+          .when(s.message_count > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`${s.message_count} 条`)))))
+      .when(!this.batchMode, (e) => e.child(div().flex_none().w(20).h(20).flex().items_center().justify_center().rounded(4)
+        .text_size(13).text_color(isActionTarget ? t.accent : t.dim).hover((s) => s.bg(t.selected).text_color(t.foreground)).child("⋯")));
   }
 
   projectSidebar(t, plan, projectDir) {
@@ -488,7 +584,8 @@ export default class SessionManager extends View {
         .child(bucketRow("__ALL__", "全部会话", stats.total))
         .when(Boolean(projectDir), (e) => e.child(bucketRow("__CURRENT__", "当前项目", stats.projectTotal, t.accent)))
         .child(bucketRow("__LIVE__", "运行中", stats.liveTotal, t.ansi2))
-        .child(bucketRow("__PINNED__", "已置顶", stats.pinnedTotal, t.blocked)))
+        .child(bucketRow("__PINNED__", "已置顶", stats.pinnedTotal, t.blocked))
+        .child(bucketRow("__ARCHIVED__", "已归档", stats.archivedTotal ?? 0, t.dim)))
       .child(h_flex().flex_none().h(32).px(8).gap(6).items_center().border_b(1).border_color(t.border)
         .child(div().flex_none().text_size(11).font_semibold().text_color(t.dim).child(`项目 (${plan.projectFacets.length})`))
         .child(h_flex().flex_1().min_w(0).h(22).px(6).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
@@ -522,8 +619,10 @@ export default class SessionManager extends View {
     const zoom = Number(settings()?.zoom) || 1;
     const wide = (this.size?.width ?? 0) / zoom;
     const isWide = wide >= WIDE_MIN;
-    const { plan, projectDir } = this.getPlan(isWide);
+    const { plan, liveMap, projectDir } = this.getPlan(isWide);
     const { rows, stats, agentFacets } = plan;
+    const isViewingArchived = (isWide && this.selectedProject === "__ARCHIVED__") || (!isWide && this.scope === "archived");
+    const selectedCount = this.selectedKeys.size;
 
     const pill = (id, label, active, fn, count = null) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
@@ -539,6 +638,18 @@ export default class SessionManager extends View {
       .when(stats.liveTotal > 0, (e) => e.child(h_flex().flex_none().px(6).h(18).gap(4).items_center().rounded(9).bg(tint(t.ansi2, "1a")).text_size(10.5).text_color(t.ansi2)
         .child(div().w(6).h(6).rounded(3).bg(t.ansi2)).child(`${stats.liveTotal} 运行中`)))
       .child(div().flex_1())
+      .child(h_flex().id("sm-batch-toggle").h(24).px(7).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+        .when(this.batchMode, (e) => e.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
+        .when(!this.batchMode, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .tooltip("开启/关闭批量处理模式（批量归档 / 删除会话）")
+        .on_click((_e, cx) => {
+          this.batchMode = !this.batchMode;
+          this.activeMenuSession = null;
+          this.confirmDelete = null;
+          if (!this.batchMode) this.selectedKeys.clear();
+          cx.notify();
+        })
+        .child(this.batchMode ? `☑ 批量 (${selectedCount})` : "☐ 批量"))
       .child(h_flex().id("sm-refresh").h(24).px(6).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("立即重新扫描全部 Agent CLI 会话")
         .on_click((_e, cx) => this.ensureLoaded(cx, { force: true }))
         .child(this.syncing ? svg(CHROME("spinner")).size(12).spin(900) : div().child("↻"))
@@ -550,10 +661,11 @@ export default class SessionManager extends View {
     const mainRowW = isWide ? Math.max(300, wide - LEFT_W - 8) : Math.max(240, wide - 8);
 
     const mainCol = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
-      // Narrow mode scope switcher (当前项目 = strictly current workspace; 全部项目 = all)
+      // Narrow mode scope switcher (当前项目 = strictly current workspace; 全部项目 = all; 已归档 = archived)
       .when(!isWide, (e) => e.child(h_flex().flex_none().px(8).py(5).gap(3).border_b(1).border_color(t.border)
         .child(pill("sm-sc-proj", "当前项目", this.scope === "project", () => this.setScope("project"), stats.projectTotal))
-        .child(pill("sm-sc-all", "全部项目", this.scope === "all", () => this.setScope("all"), stats.total))))
+        .child(pill("sm-sc-all", "全部项目", this.scope === "all", () => this.setScope("all"), stats.total))
+        .child(pill("sm-sc-arch", "已归档", this.scope === "archived", () => this.setScope("archived"), stats.archivedTotal ?? 0))))
       // Search bar
       .child(h_flex().flex_none().h(34).px(8).gap(6).items_center().border_b(1).border_color(t.border)
         .child(h_flex().flex_1().min_w(0).h(24).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
@@ -562,8 +674,7 @@ export default class SessionManager extends View {
           .when(Boolean(this.query), (x) => x.child(div().id("sm-q-clear").flex_none().px(3).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
             .on_click((_e, cx) => { this.input.set_value(""); this.query = ""; this.planCache = null; cx.notify(); }).child("✕"))))
         .child(pill("sm-f-live", "仅运行中", this.onlyLive, () => { this.onlyLive = !this.onlyLive; this.planCache = null; }))
-        .child(pill("sm-f-sub", this.showSubagents ? "含子代理" : "子代理", this.showSubagents, () => { this.showSubagents = !this.showSubagents; this.planCache = null; this.scroll.scroll_to_item(0); }, stats.subagentTotal))
-        .child(pill("sm-f-hid", this.includeHidden ? "含隐藏" : "隐藏", this.includeHidden, (cx) => { this.includeHidden = !this.includeHidden; this.ensureLoaded(cx, { force: true }); })))
+        .child(pill("sm-f-sub", this.showSubagents ? "含子代理" : "子代理", this.showSubagents, () => { this.showSubagents = !this.showSubagents; this.planCache = null; this.scroll.scroll_to_item(0); }, stats.subagentTotal)))
       // Dynamic Agent CLI filter bar (fixed height so Taffy never starves v_virtual_list below)
       .child(h_flex().flex_none().h(30).px(8).gap(3).items_center().overflow_hidden().border_b(1).border_color(t.border)
         .child(pill("sm-ag-all", "全部 CLI", !this.agentFilter, () => { this.agentFilter = null; this.planCache = null; }))
@@ -572,9 +683,48 @@ export default class SessionManager extends View {
           this.planCache = null;
           this.scroll.scroll_to_item(0);
         }, a.count))))
+      // Batch operations toolbar
+      .when(this.batchMode, (e) => e.child(h_flex().flex_none().px(10).py(5).gap(5).items_center().bg(tint(t.accent, "10")).border_b(1).border_color(tint(t.accent, "44"))
+        .child(div().flex_none().text_size(11).font_semibold().text_color(t.accent).child(`已选 ${selectedCount} 条`))
+        .child(pill("sm-b-all", "全选当前", false, () => {
+          for (const k of collectVisibleSessionKeys(rows)) this.selectedKeys.add(k);
+        }))
+        .when(selectedCount > 0, (x) => x
+          .child(pill("sm-b-clear", "清空", false, () => { this.selectedKeys.clear(); this.confirmDelete = null; }))
+          .child(pill("sm-b-arch", isViewingArchived ? `取消归档 (${selectedCount})` : `归档 (${selectedCount})`, false, (cx) => this.runBatchArchive(!isViewingArchived, cx)))
+          .child(h_flex().id("sm-b-del").h(22).px(7).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).bg(tint(t.ansi1, "20")).text_color(t.ansi1).font_medium()
+            .hover((s) => s.bg(tint(t.ansi1, "32")))
+            .on_click((_e, cx) => {
+              const items = this.sessions.filter((s) => this.selectedKeys.has(sessionItemKey(s)));
+              this.requestDeleteItems(items, liveMap, cx);
+            }).child(`删除 (${selectedCount})`)))
+        .child(div().flex_1())
+        .child(pill("sm-b-exit", "完成", false, () => { this.batchMode = false; this.selectedKeys.clear(); this.confirmDelete = null; }))))
+      // Single-session action bar (opened by clicking ⋯ or right-clicking a row)
+      .when(!this.batchMode && Boolean(this.activeMenuSession), (e) => {
+        const s = this.activeMenuSession;
+        const isArch = Boolean(s.archived || s.hidden);
+        return e.child(h_flex().flex_none().px(10).py(5).gap(5).items_center().bg(t.raised).border_b(1).border_color(t.border)
+          .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(t.foreground).child(s.title || s.id))
+          .child(pill("sm-act-open", "打开", false, (cx) => { this.activeMenuSession = null; this.openSession(s, cx); }))
+          .child(pill("sm-act-ren", "改标题", false, (cx) => this.startRename(s, cx)))
+          .child(pill("sm-act-pin", s.pinned ? "取消置顶" : "置顶", Boolean(s.pinned), (cx) => this.togglePin(s, cx)))
+          .child(pill("sm-act-arch", isArch ? "取消归档" : "归档", isArch, (cx) => this.toggleArchive(s, cx)))
+          .child(h_flex().id("sm-act-del").h(22).px(7).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).bg(tint(t.ansi1, "1e")).text_color(t.ansi1)
+            .hover((s2) => s2.bg(tint(t.ansi1, "32")))
+            .on_click((_e, cx) => this.requestDeleteItems([s], liveMap, cx)).child("删除"))
+          .child(pill("sm-act-x", "✕", false, () => { this.activeMenuSession = null; })));
+      })
+      // Inline delete confirmation bar
+      .when(Boolean(this.confirmDelete), (e) => e.child(h_flex().flex_none().px(10).py(6).gap(6).items_center().bg(tint(t.ansi1, "16")).border_b(1).border_color(tint(t.ansi1, "55"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.ansi1)
+          .child(`确认删除 ${this.confirmDelete.items.length} 条会话？${this.confirmDelete.skippedLiveCount ? `（自动跳过 ${this.confirmDelete.skippedLiveCount} 条运行中）` : ""}文件将移入本地回收站。`))
+        .child(h_flex().id("sm-del-ok").h(22).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).font_semibold().bg(t.ansi1).text_color(t.background)
+          .on_click((_e, cx) => this.executeConfirmDelete(cx)).child("确认删除"))
+        .child(pill("sm-del-no", "取消", false, () => { this.confirmDelete = null; }))))
       // Inline rename bar when active
       .when(Boolean(this.renaming), (e) => e.child(h_flex().flex_none().px(10).py(6).gap(6).items_center().bg(t.raised).border_b(1).border_color(t.accent)
-        .child(div().flex_none().text_size(11).text_color(t.muted).child("重命名:"))
+        .child(div().flex_none().text_size(11).text_color(t.muted).child("修改标题:"))
         .child(Input.new(this.renameInput).flex_1().min_w(0).h(24).px(6).rounded(5).bg(t.background).border_1().border_color(t.accent).text_size(12).text_color(t.foreground))
         .child(pill("sm-ren-ok", "保存", true, (cx) => this.commitRename(cx)))
         .child(pill("sm-ren-no", "取消", false, () => { this.renaming = null; }))))
@@ -584,6 +734,9 @@ export default class SessionManager extends View {
         : rows.length === 0
           ? div().flex_1().p(14).text_size(12).text_color(t.dim).child(this.syncing ? "正在加载全部 Agent CLI 会话…" : "当前筛选条件下没有会话")
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
+            .on_mouse_down("left", (e) => {
+              this.hitMenuBadge = !this.batchMode && isRowMenuBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom);
+            })
             .child(div().absolute().inset_0()
               .child(v_virtual_list("sm-vlist", rows.length, ROW_H, (i) => rows[i].key, (range) => {
                 const out = [];
@@ -591,12 +744,33 @@ export default class SessionManager extends View {
                   out.push(this.sessionRow(t, rows[i]));
                 }
                 return out;
-              }).track_scroll(this.scroll).size_full().on_item_click((key, cx) => {
-                const row = rows.find((r) => r.key === key);
-                if (!row) return;
-                if (row.type === "project") { this.toggleFold(row.foldKey); cx.notify(); }
-                else if (row.type === "session") this.openSession(row.session, cx);
-              })))
+              }).track_scroll(this.scroll).size_full()
+                .on_item_click((key, cx) => {
+                  const hitMenu = this.hitMenuBadge;
+                  this.hitMenuBadge = false;
+                  const row = rows.find((r) => r.key === key);
+                  if (!row) return;
+                  if (row.type === "project") { this.toggleFold(row.foldKey); cx.notify(); return; }
+                  if (row.type !== "session") return;
+                  if (this.batchMode) {
+                    this.selectedKeys = toggleBatchKey(this.selectedKeys, sessionItemKey(row.session));
+                    cx.notify();
+                  } else if (hitMenu) {
+                    const same = this.activeMenuSession && sessionItemKey(this.activeMenuSession) === sessionItemKey(row.session);
+                    this.activeMenuSession = same ? null : row.session;
+                    cx.notify();
+                  } else {
+                    this.openSession(row.session, cx);
+                  }
+                })
+                .on_item_secondary_click((key, _e, cx) => {
+                  const row = rows.find((r) => r.key === key);
+                  if (row?.type === "session") {
+                    this.batchMode = false;
+                    this.activeMenuSession = row.session;
+                    cx.notify();
+                  }
+                })))
             .child(Scrollbar.vertical("sm-vlist").viewport_from_layout().absolute().inset_0()));
 
     return v_flex().id("session-manager").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)

@@ -54,7 +54,7 @@ export default class PowerToolsSettings extends View {
             const parsed = JSON.parse(raw);
             const mode = SESSION_PARK_MODES.has(parsed?.mode)
               ? parsed.mode
-              : (typeof parsed?.enabled === "boolean" ? (parsed.enabled ? "park" : "off") : "park");
+              : (typeof parsed?.enabled === "boolean" ? (parsed.enabled ? "park" : "off") : "hibernate");
             setShared(SESSION_PARK_MODE, mode);
             setShared(SESSION_PARK_ENABLED, mode !== "off");
           }
@@ -314,11 +314,11 @@ done`;
     const shMode = shared(SESSION_PARK_MODE);
     const mode = SESSION_PARK_MODES.has(shMode)
       ? shMode
-      : (shared(SESSION_PARK_ENABLED) === false ? "off" : "park");
+      : (shared(SESSION_PARK_ENABLED) === false ? "off" : "hibernate");
     const selectMode = (target, cx) => {
       const cur = SESSION_PARK_MODES.has(shared(SESSION_PARK_MODE))
         ? shared(SESSION_PARK_MODE)
-        : (shared(SESSION_PARK_ENABLED) === false ? "off" : "park");
+        : (shared(SESSION_PARK_ENABLED) === false ? "off" : "hibernate");
       const next = cur === target ? "off" : target;
       const enabled = next !== "off";
       setShared(SESSION_PARK_MODE, next);

@@ -189,6 +189,20 @@ for (const methodName of ["virtualFileRow", "graphRow", "refRow"]) {
     fail(gpMainRel, lineAt(gpMainSrc, start + bad.index), "LINT-GPUI-4", `${methodName}() is called inside v_virtual_list and must not attach ${bad[0]} (GPUI throws in layout pass -> blank list)`);
   }
 }
+const smMainRel = "overlay/mods/session-manager/main.js";
+const smMainSrc = fs.readFileSync(path.join(REPO_ROOT, smMainRel), "utf8");
+{
+  const m = smMainSrc.match(/\n  sessionRow\s*\([^)]*\)\s*\{/);
+  if (m) {
+    const start = m.index + m[0].length;
+    const nextMethod = smMainSrc.slice(start).search(/\n  [a-zA-Z_][a-zA-Z0-9_]*\s*\(/);
+    const body = nextMethod >= 0 ? smMainSrc.slice(start, start + nextMethod) : smMainSrc.slice(start);
+    const bad = body.match(/\.(on_click|on_mouse_down|on_mouse_up|on_hover|on_key_down|on_scroll_wheel)\s*\(/);
+    if (bad) {
+      fail(smMainRel, lineAt(smMainSrc, start + bad.index), "LINT-GPUI-4", `sessionRow() is called inside v_virtual_list and must not attach ${bad[0]}`);
+    }
+  }
+}
 
 // LINT-PARK-1: session-park/park.mjs must NEVER prepend EXTRA_PATH ahead of process.env.PATH (breaks test/user PATH isolation)
 const spParkRel = "overlay/mods/session-park/park.mjs";

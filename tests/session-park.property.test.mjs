@@ -212,7 +212,7 @@ test("SP8: toggleParkMode enforces single-select mutual exclusion with both-off 
   assert.equal(resolveParkMode(undefined, undefined, { mode: "hibernate" }), "hibernate");
   assert.equal(resolveParkMode(undefined, false, { enabled: true }), "off");
   assert.equal(resolveParkMode(undefined, undefined, { enabled: false }), "off");
-  assert.equal(resolveParkMode(undefined, undefined, null), "park");
+  assert.equal(resolveParkMode(undefined, undefined, null), "hibernate", "default mode must be 2nd switch (hibernate)");
 
   // decideExitPlan across quit / quit-keep / close
   assert.deepEqual(decideExitPlan({ mode: "quit", parkMode: "hibernate" }), { park: true, hibernate: true, action: "hibernate", quit: true });
@@ -448,5 +448,95 @@ process.exit(0);
     assert.equal(calls.includes("remote-box"), false, "must NEVER touch remote machine terminals");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// SP13: Isolated subprocess E2E test of Switch 1 (--action park): parks to zsh, writes parked.json, NEVER stops hc or writes hibernate.json
+test("SP13: park.mjs --action park exits agents to zsh, saves parked.json, does NOT stop hc or write hibernate.json", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-park-e2e-"));
+  const binDir = path.join(tmp, "bin");
+  const dataDir = path.join(tmp, "data", "session-park");
+  const logFile = path.join(tmp, "mock-calls.log");
+  const stoppedFile = path.join(tmp, "hc-stopped");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const parkScript = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/session-park/park.mjs");
+  const writeExe = (name, body) => fs.writeFileSync(path.join(binDir, name), body, { mode: 0o755 });
+  writeExe("herdr-app", "#!/bin/sh\nexit 1\n");
+  writeExe("pgrep", "#!/bin/sh\nexit 1\n");
+  writeExe("hb", "#!/bin/sh\necho '{\"sessions\":[]}'\n");
+  writeExe("hc", `#!/usr/bin/env node
+const fs = require("fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, args.join(" ") + "\\n");
+const exitedFile = ${JSON.stringify(path.join(tmp, "exited.json"))};
+const exited = fs.existsSync(exitedFile) ? JSON.parse(fs.readFileSync(exitedFile, "utf8")) : {};
+if (args[0] === "ls") { console.log(JSON.stringify({ terminals: [{ address: "t1" }, { address: "remote-box/t9" }] })); process.exit(0); }
+if (args[0] === "get" && args[1] === "t1") {
+  const back = exited.t1;
+  console.log(JSON.stringify({
+    address: "t1", state: "live", pid: 100, keep: true, argv: ["/bin/zsh","-l"], cwd: "/tmp",
+    labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+    foreground: back ? { pid: 100, name: "zsh", cwd: "/tmp/repo-a" } : { pid: 201, name: "agy", cwd: "/tmp/repo-a", argv: ["agy","--conversation=park_uuid_1234"] },
+    status: back ? null : { app: "antigravity", state: "idle" },
+    title: "Park Only Task"
+  }));
+  process.exit(0);
+}
+if (args[0] === "keys") { exited[args[1]] = true; fs.writeFileSync(exitedFile, JSON.stringify(exited)); process.exit(0); }
+if (args[0] === "server" && args[1] === "stop") { fs.writeFileSync(${JSON.stringify(stoppedFile)}, "1"); process.exit(0); }
+process.exit(0);
+`);
+
+  const snapFile = path.join(dataDir, "snapshot.json");
+  const parkedFile = path.join(dataDir, "parked.json");
+  const hibFile = path.join(dataDir, "hibernate.json");
+  fs.writeFileSync(snapFile, JSON.stringify({
+    updatedAt: Date.now(),
+    entries: [{ address: "t1", pane: "p1", tab: "tb1", space: "sp1", cwd: "/tmp/repo-a", app: "antigravity", fgArgv: ["agy", "--conversation=park_uuid_1234"], title: "Park Only Task" }],
+  }));
+
+  try {
+    const r = spawnSync(process.execPath, [
+      parkScript, "--mode", "quit", "--action", "park",
+      "--home", tmp, "--snapshot", snapFile, "--parked", parkedFile, "--hibernate", hibFile,
+      "--wait-ms", "250", "--recheck-ms", "60",
+    ], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH || ""}`, HERDR_PARK_MOCK_BIN_DIR: binDir },
+    });
+    assert.equal(r.status, 0, r.stderr || r.stdout);
+    assert.equal(fs.existsSync(logFile), true);
+    assert.equal(fs.existsSync(parkedFile), true, "parked.json must be written in park mode");
+    assert.equal(fs.existsSync(hibFile), false, "hibernate.json must NOT be written in park mode");
+    assert.equal(fs.existsSync(stoppedFile), false, "hc server stop must NOT be called in park mode");
+    const pk = JSON.parse(fs.readFileSync(parkedFile, "utf8"));
+    assert.equal(pk.byTerminal.t1?.resumeCommand, "agy --conversation park_uuid_1234");
+    const calls = fs.readFileSync(logFile, "utf8");
+    assert.equal(calls.includes("server stop"), false);
+    assert.equal(calls.includes("remote-box"), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// SP14: Startup auto-restore queue ordering, command quoting, and incremental checkpointing
+test("SP14: planRestoreBatches + buildRestoreShellCommand preserves active-first order and quotes every CJK/space cwd", () => {
+  const entries = [
+    { address: "t1", pane: "p1", tab: "tb1", tabActive: false, space: "sp1", cwd: "/Users/me/项目 A", resumeCommand: "agy --conversation c1" },
+    { address: "t2", pane: "p2", tab: "tb2", tabActive: true, space: "sp2", cwd: "/Users/me/项目 B", resumeCommand: "codex --no-daemon resume c2" },
+    { address: "t3", pane: "p3", tab: "tb3", tabActive: true, space: "sp1", cwd: "/Users/me/项目 C", resumeCommand: "claude --resume c3" },
+    { address: "t4", pane: "p4", tab: "tb4", tabActive: false, space: "sp2", cwd: "/Users/me/it's", resumeCommand: "opencode --session c4" },
+  ];
+  const { batches, total } = planRestoreBatches(entries, { activeSpace: "sp1", activeTab: "tb3", focusedPane: "p3", batchSize: 2 });
+  assert.equal(total, 4);
+  assert.equal(batches[0][0].address, "t3");
+  assert.equal(batches[1][0].address, "t1", "same activeSpace tab precedes other spaces");
+  assert.equal(batches[1][1].address, "t2", "active tab of other space precedes inactive tabs");
+  assert.equal(batches[2][0].address, "t4");
+  for (const e of batches.flat()) {
+    const cmd = buildRestoreShellCommand(e.cwd, e.resumeCommand);
+    assert.ok(cmd.startsWith("cd ") && cmd.includes("&&") && cmd.endsWith(e.resumeCommand));
   }
 });

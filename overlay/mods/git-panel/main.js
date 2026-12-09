@@ -31,7 +31,7 @@ import { layout as lanes, TOP, MID } from "./lanes.js";
 import { buildChangeTree, collectDirKeys, flattenChangeTree } from "./tree.js";
 import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndices } from "./refs-tree.js";
 import { detectSessionAgent, resolveDefaultWriter } from "./models.js";
-import { buildRemoteMenuPayload, hydrateRepoSnap, isStageBadgeHit, resolveDiffSource, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap } from "./git-state.js";
+import { applyWriterSelection, buildRemoteMenuPayload, hydrateRepoSnap, isStageBadgeHit, resolveDiffSource, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap } from "./git-state.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 
@@ -798,6 +798,8 @@ export default class GitPanel extends View {
       this.writer = write.writer(r.id, list).id;
       this.savedWriterId = this.writer;
       this.remember("writer", this.writer);
+      const sw = applyWriterSelection({ writers: this.writers, draftKey: this.draftKey, nextWriterId: this.writer });
+      if (sw.cancelled) this.note = null;
       return;
     }
     if (this.busy) { this.note = { error: "Something is still running: try again in a moment", at: Date.now() }; return; }
@@ -1902,7 +1904,8 @@ export default class GitPanel extends View {
     const to = this.pushTarget(), h = this.current();
     const offering = Boolean(this.offer && !this.message.trim() && to && h && h.sha === st.oid && (st.ahead > 0 || to.track) && !this.state);
     const pushable = offering && !this.busy;
-    const who = this.writing?.who ?? this.activeWriter();
+    const writingJob = this.writing;
+    const selectedWho = this.activeWriter();
     const cat = this.modelCatalog;
     const chooseWriter = () => this.menu({
       kind: "writer",
@@ -1961,19 +1964,24 @@ export default class GitPanel extends View {
         h_flex().px(10).pt(4).child(this.button(t, "git-use-generated", ICON("write"), "Replace the draft with the generated message",
           () => this.useGenerated(), { label: "Use generated message" }))))
       .child(v_flex().flex_none().p(10).gap(6).border_t(1).border_color(t.border)
-        // Explicit AI Commit Writer toolbar: visible model selector + 1-click AI generate
+        // Explicit AI Commit Writer toolbar: visible model selector + 1-click AI generate (cancelable, non-blocking switch)
         .child(h_flex().w_full().gap(6).items_center()
-          .child(h_flex().id("git-write").flex_none().h(22).px(8).gap(4).items_center().rounded(6).bg(total ? tint(t.accent, "20") : t.raised).text_size(11).font_medium().text_color(this.writing ? t.accent : total ? t.accent : t.dim)
-            .tooltip(this.writing ? `${who.label} 正在生成提交信息…` : `使用 ${who.label} 自动生成提交信息`)
-            .when(Boolean(total) && !this.writing, (e) => e.cursor_pointer().hover((s) => s.bg(tint(t.accent, "32"))))
-            .on_click((_e, cx) => { cx.stop_propagation(); this.generate(cx); cx.notify(); })
-            .child(this.writing ? svg(CHROME("spinner")).size(12).spin(900) : svg(ICON("write")).size(12))
-            .child(this.writing ? "AI 生成中…" : "✨ AI 生成提交"))
+          .child(h_flex().id("git-write").flex_none().h(22).px(8).gap(4).items_center().rounded(6).bg(total ? tint(t.accent, "20") : t.raised).text_size(11).font_medium().text_color(writingJob ? t.accent : total ? t.accent : t.dim)
+            .tooltip(writingJob ? `点击取消当前生成（${writingJob.who?.label ?? selectedWho.label} 生成中…）` : `使用 ${selectedWho.label} 自动生成提交信息`)
+            .when(Boolean(total), (e) => e.cursor_pointer().hover((s) => s.bg(tint(t.accent, "32"))))
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              if (this.writing) { this.writers.delete(this.draftKey); this.note = null; }
+              else this.generate(cx);
+              cx.notify();
+            })
+            .child(writingJob ? svg(CHROME("spinner")).size(12).spin(900) : svg(ICON("write")).size(12))
+            .child(writingJob ? "AI 生成中…" : "✨ AI 生成提交"))
           .child(h_flex().id("git-choose-writer").flex_1().min_w(0).h(22).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.foreground).cursor_pointer()
-            .tooltip(`点击切换用于自动生成 Commit 信息的 AI 模型（当前：${who.label}）`)
+            .tooltip(`点击切换用于自动生成 Commit 信息的 AI 模型（当前：${selectedWho.label}；生成中也可随时切换）`)
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); chooseWriter(); cx.notify(); })
-            .child(div().flex_1().min_w(0).truncate().child(`模型: ${who.label}`))
+            .child(div().flex_1().min_w(0).truncate().child(`模型: ${selectedWho.label}`))
             .child(svg(CHROME("chevron-down")).size(11).flex_none().text_color(t.dim)))
           .when(Boolean(this.drafts.get(this.draftKey)?.suggestion), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("已有草稿"))))
         .child(h_flex().w_full().gap(8).items_end()
