@@ -1,31 +1,62 @@
 // Orca-style Unified Agent CLI Session Manager for Herdr Desktop.
-// - Loads ALL supported CLI sessions (Antigravity, Claude, Codex, OpenCode, Pi, Gemini, etc.) via SWR cache.
-// - Adaptive UI: docked right panel (Current Project / All / By Project) AND wide standalone 2-pane tab.
-// - Single click jumps to live Herdr tab or opens a new shell-wrapped zsh tab resuming the CLI session.
+// - Loads ALL supported CLI sessions (Antigravity, Claude, Codex, OpenCode) via O(1) SWR cache.
+// - Adaptive UI: docked right drawer (Stack Master-Detail) AND wide standalone 3-pane workspace.
+// - Single click opens Session Detail (anti-misclick) with manual left-sidebar Space picker & instant preview.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, settings, spaces, terminals, theme,
+  appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, settings, shared, spaces, terminals, theme,
 } from "herdr";
 import { readFile } from "fs/promises";
 import {
-  agentMeta, buildShellResumeArgv, buildSessionRows, buildProjectFacets, collectVisibleSessionKeys,
+  agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, collectVisibleSessionKeys,
   detectLiveSessionIds, formatRelativeTime, isRowMenuBadgeHit, normalizeDir, partitionBatchDelete,
-  prepareSessions, projectLabel, resolveRestoreTarget, resolveSessionTitle, sessionItemKey, shellJoin,
+  pickDefaultTargetSpaceId, prepareSessions, projectLabel, resolveRestoreTarget, sessionItemKey, shellJoin,
   toggleBatchKey,
 } from "./core.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const CACHE_KEY = "__herdrSessionManagerCache";
+const DETAIL_CACHE_KEY = "__herdrSessionDetailCache";
+const DETAIL_CACHE_MAX = 256;
 const SWR_COOLDOWN_MS = 15000;
 const ROW_H = 52;
 const PROJ_ROW_H = 30;
 const WIDE_MIN = 760;
-const LEFT_W = 272;
+const WIDE_3PANE_MIN = 1040;
+const LEFT_W = 240;
+const DETAIL_W = 380;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
 const cacheState = (globalThis[CACHE_KEY] ??= { sessions: [], ts: 0, source: "", inFlight: null, diskLoaded: false });
+const detailCache = (globalThis[DETAIL_CACHE_KEY] ??= new Map());
+
+function detailCacheKey(s) {
+  return s ? `${sessionItemKey(s)}:${s.timestamp || ""}` : "";
+}
+
+function getDetailCached(s) {
+  const k = detailCacheKey(s);
+  if (!k || !detailCache.has(k)) return null;
+  const val = detailCache.get(k);
+  // Refresh LRU recency in O(1)
+  detailCache.delete(k);
+  detailCache.set(k, val);
+  return val;
+}
+
+function setDetailCached(s, val) {
+  const k = detailCacheKey(s);
+  if (!k || !val) return;
+  if (detailCache.has(k)) detailCache.delete(k);
+  detailCache.set(k, val);
+  while (detailCache.size > DETAIL_CACHE_MAX) {
+    const oldest = detailCache.keys().next().value;
+    if (oldest === undefined) break;
+    detailCache.delete(oldest);
+  }
+}
 
 let cachedNode = null;
 async function findNode() {
@@ -120,10 +151,12 @@ export default class SessionManager extends View {
     this.sessions = cacheState.sessions;
     this.parkedDb = null;
     this.prepared = prepareSessions(this.sessions, null, home());
+    this.sessionsByKey = new Map(this.prepared.map((s) => [sessionItemKey(s), s]));
     this.knownIdSet = new Set(this.prepared.map((s) => s.id));
     this.lastTermFp = "";
     this.liveCache = { fp: "", map: new Map(), key: "" };
     this.projFacetsCache = null;
+    this.spacePickerCache = null;
     this.syncing = false;
     this.error = null;
     this.rev = 0;
@@ -139,9 +172,15 @@ export default class SessionManager extends View {
     this.openingGuard = new Map();
     this.query = "";
     this.projQuery = "";
+    this.spaceQuery = "";
     this.hotKey = null;
     this.renaming = null; // { session }
     this.activeMenuSession = null;
+    this.detailKey = null; // "agent:id" selected for detail view
+    this.targetSpaceId = null; // manually selected Space ID or "__NEW__"
+    this.detailLoading = false;
+    this.detailReqSeq = 0;
+    this.detailInFlight = new Set();
     this.batchMode = false;
     this.selectedKeys = new Set();
     this.confirmDelete = null; // { items: Session[], skippedLiveCount: number }
@@ -161,6 +200,11 @@ export default class SessionManager extends View {
     this.projInput.on("change", (_e, cx) => {
       this.projQuery = this.projInput.value();
       this.projScroll.scroll_to_item(0);
+      cx.notify();
+    });
+    this.spaceSearchInput = InputState.new({ placeholder: "筛选目标 Space…" });
+    this.spaceSearchInput.on("change", (_e, cx) => {
+      this.spaceQuery = this.spaceSearchInput.value();
       cx.notify();
     });
     this.renameInput = InputState.new({ placeholder: "输入新会话标题（留空恢复默认）…" });
@@ -190,6 +234,7 @@ export default class SessionManager extends View {
     const rawIds = new Set((this.sessions ?? []).map((s) => s?.id).filter(Boolean));
     const liveTabTitles = buildLiveTabTitleMap(terminals() ?? [], panes() ?? [], spaces() ?? [], rawIds);
     this.prepared = prepareSessions(this.sessions, this.parkedDb, home(), liveTabTitles);
+    this.sessionsByKey = new Map(this.prepared.map((s) => [sessionItemKey(s), s]));
     this.knownIdSet = new Set(this.prepared.map((s) => s.id));
     this.liveCache = { fp: "", map: new Map(), key: "" };
     this.projFacetsCache = null;
@@ -285,9 +330,101 @@ export default class SessionManager extends View {
     });
   }
 
-  async openSession(session, cx) {
+  getSpacePickerItems(sessionDir = "") {
+    const spList = spaces() ?? [];
+    const folders = shared("space.folders");
+    const normDir = normalizeDir(sessionDir);
+    let spSig = `${normDir}|`;
+    for (let i = 0; i < spList.length; i++) {
+      const s = spList[i];
+      if (!s || s.machine) continue;
+      spSig += `${s.id}:${s.name || ""}:${s.folder || ""}:${s.active ? 1 : 0};`;
+    }
+    const fSig = folders?.root ? `${folders.root.length}:${folders.root.map((e) => (typeof e === "string" ? e : `${e?.id}:${e?.name}:${e?.spaces?.length || 0}`)).join(",")}` : "";
+    const cacheKey = `${spSig}#${fSig}`;
+    if (this.spacePickerCache?.key === cacheKey) return this.spacePickerCache.items;
+    const items = buildSpacePickerItems(spList, folders, normDir, home());
+    this.spacePickerCache = { key: cacheKey, items };
+    return items;
+  }
+
+  selectDetailSession(session, rows, cx) {
     if (!session) return;
-    const guardKey = `${session.agent}:${session.id}`;
+    const key = sessionItemKey(session);
+    this.detailKey = key;
+    this.activeMenuSession = null;
+    this.spaceQuery = "";
+    try { this.spaceSearchInput.set_value(""); } catch {}
+    const spaceItems = this.getSpacePickerItems(session.directory);
+    this.targetSpaceId = pickDefaultTargetSpaceId(spaceItems);
+    this.loadDetailWithPrefetch(session, rows, cx);
+    cx.notify();
+  }
+
+  loadDetailWithPrefetch(session, rows, cx) {
+    if (checking() || !session) return;
+    const reqSeq = ++this.detailReqSeq;
+    const cached = getDetailCached(session);
+    this.detailLoading = !cached;
+
+    // Collect clicked session (if uncached) + up to 6 adjacent visible uncached sessions for 1-shot batch prefetch
+    const batch = [];
+    const pushIfNeeded = (s) => {
+      if (!s || !s.agent || !s.id) return;
+      const ck = detailCacheKey(s);
+      if (detailCache.has(ck) || this.detailInFlight.has(ck)) return;
+      this.detailInFlight.add(ck);
+      batch.push(s);
+    };
+    pushIfNeeded(session);
+    if (Array.isArray(rows) && rows.length) {
+      const targetKey = sessionItemKey(session);
+      const idx = rows.findIndex((r) => r.type === "session" && sessionItemKey(r.session) === targetKey);
+      const start = Math.max(0, idx - 1);
+      for (let i = start; i < rows.length && batch.length < 7; i++) {
+        if (rows[i]?.type === "session") pushIfNeeded(rows[i].session);
+      }
+    }
+    if (!batch.length) return;
+
+    cx.spawn(async (cx) => {
+      try {
+        const node = await findNode();
+        if (!node) return;
+        const script = `${appHome()}/mods/session-manager/session-detail.mjs`;
+        const payload = batch.map((s) => ({ agent: s.agent, id: s.id, source_path: s.source_path || "" }));
+        const r = await exec(node, [script, JSON.stringify(payload)], { timeout: 10000 }).catch(() => null);
+        if (r?.code === 0 && r.stdout) {
+          const parsed = JSON.parse(r.stdout);
+          const results = parsed?.results || {};
+          for (let i = 0; i < batch.length; i++) {
+            const s = batch[i];
+            const res = results[sessionItemKey(s)];
+            if (res) setDetailCached(s, res);
+          }
+        }
+      } catch {} finally {
+        for (let i = 0; i < batch.length; i++) this.detailInFlight.delete(detailCacheKey(batch[i]));
+        if (reqSeq === this.detailReqSeq) {
+          this.detailLoading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  copyResumeCommand(session, cx) {
+    const cmd = shellJoin(session?.resume_command);
+    if (!cmd) return;
+    cx.spawn(async () => {
+      await exec("sh", ["-c", 'printf "%s" "$1" | pbcopy', "sm-copy", cmd], { timeout: 3000 }).catch(() => null);
+      notify({ title: "会话管理", body: "已复制恢复命令到剪贴板", level: "info", timeout: 2000 });
+    });
+  }
+
+  async openSession(session, cx, { targetSpaceId = null, forceNewTab = false } = {}) {
+    if (!session) return;
+    const guardKey = `${session.agent}:${session.id}:${targetSpaceId || "auto"}`;
     const lastOpen = this.openingGuard.get(guardKey) || 0;
     if (Date.now() - lastOpen < 1500) return;
     this.openingGuard.set(guardKey, Date.now());
@@ -299,6 +436,8 @@ export default class SessionManager extends View {
       spacesList: spaces() ?? [],
       liveTerm,
       homeDir: home(),
+      targetSpaceId,
+      forceNewTab,
     });
     if (target.action === "jump") {
       jumpToTerminal(target.terminal);
@@ -403,6 +542,7 @@ export default class SessionManager extends View {
       const ok = await this.runSessionOp("delete", { items: itemsPayload }, () => {
         this.sessions = this.sessions.filter((x) => !delKeys.has(sessionItemKey(x)));
         for (const k of delKeys) this.selectedKeys.delete(k);
+        if (this.detailKey && delKeys.has(this.detailKey)) this.detailKey = null;
       }, cx);
       if (ok) {
         const msg = pending.skippedLiveCount > 0
@@ -533,12 +673,13 @@ export default class SessionManager extends View {
     const badgeColor = t[meta.colorKey] ?? t.muted;
     const itemKey = sessionItemKey(s);
     const isChecked = this.batchMode && this.selectedKeys.has(itemKey);
+    const isDetailSelected = !this.batchMode && this.detailKey === itemKey;
     const isActionTarget = !this.batchMode && this.activeMenuSession && sessionItemKey(this.activeMenuSession) === itemKey;
 
     return h_flex().w_full().min_w(0).overflow_hidden().h(ROW_H).flex_none()
       .pl(row.indent ? 20 : 8).pr(8).gap(8).items_center().rounded(7).cursor_pointer()
-      .when(isChecked || isActionTarget, (e) => e.bg(tint(t.accent, "18")))
-      .when(!isChecked && !isActionTarget && row.live, (e) => e.bg(tint(t.ansi2, "10")))
+      .when(isChecked || isDetailSelected || isActionTarget, (e) => e.bg(tint(t.accent, "18")))
+      .when(!isChecked && !isDetailSelected && !isActionTarget && row.live, (e) => e.bg(tint(t.ansi2, "10")))
       .hover((x) => x.bg(t.hover))
       .when(this.batchMode, (e) => e.child(div().flex_none().w(16).h(16).flex().items_center().justify_center().rounded(4)
         .border_1().border_color(isChecked ? t.accent : t.border).bg(isChecked ? t.accent : t.background)
@@ -614,15 +755,170 @@ export default class SessionManager extends View {
         .child(Scrollbar.vertical("sm-proj-vlist").viewport_from_layout().absolute().inset_0()));
   }
 
+  detailPanel(t, s, liveMap, isThreePane, cx) {
+    if (!s) {
+      return v_flex().flex_none().w(DETAIL_W).h_full().min_h(0).border_l(1).border_color(t.border).items_center().justify_center().p(20).gap(6)
+        .child(svg("mods/session-manager/sessions.svg").size(22).text_color(t.dim))
+        .child(div().text_size(12.5).font_medium().text_color(t.muted).child("点击左侧任意会话查看详情"))
+        .child(div().text_size(11).text_color(t.dim).child("可在详情中预览对话，并手动选择恢复到左侧哪个 Space"));
+    }
+
+    const meta = agentMeta(s.agent);
+    const badgeColor = t[meta.colorKey] ?? t.muted;
+    const isLive = liveMap.has(s.id);
+    const isArch = Boolean(s.archived || s.hidden);
+    const { name: projName, tidy } = projectLabel(s.directory, home());
+    const detail = getDetailCached(s);
+    const spaceItems = this.getSpacePickerItems(s.directory);
+    const validTarget = this.targetSpaceId === "__NEW__" || spaceItems.some((x) => x.id === this.targetSpaceId);
+    const selectedSpaceId = validTarget ? this.targetSpaceId : pickDefaultTargetSpaceId(spaceItems);
+    const selectedSpace = selectedSpaceId === "__NEW__" ? null : spaceItems.find((x) => x.id === selectedSpaceId) || null;
+    const sq = this.spaceQuery.trim().toLowerCase();
+    const filteredSpaces = sq
+      ? spaceItems.filter((sp) => sp.name.toLowerCase().includes(sq) || sp.groupName.toLowerCase().includes(sq) || sp.folder.toLowerCase().includes(sq))
+      : spaceItems;
+
+    const btn = (id, label, active, fn, danger = false) => h_flex().id(id).h(24).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+      .when(danger, (e) => e.bg(tint(t.ansi1, "1c")).text_color(t.ansi1).hover((h) => h.bg(tint(t.ansi1, "30"))))
+      .when(!danger && active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+      .when(!danger && !active, (e) => e.bg(t.raised).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground)))
+      .on_click((_e, cx) => { fn(cx); cx.notify(); })
+      .child(label);
+
+    const previewTurns = detail?.recentTurns?.length ? detail.recentTurns : [];
+    const firstPrompt = detail?.firstPrompt || s.preview || "";
+
+    const body = v_flex().w_full().min_w(0).p(12).gap(12)
+      // Title & quick actions
+      .child(v_flex().w_full().min_w(0).gap(6)
+        .child(div().w_full().min_w(0).text_size(14).font_semibold().text_color(t.foreground).child(s.title || s.id))
+        .child(h_flex().w_full().min_w(0).gap(5).flex_wrap()
+          .child(btn("sm-d-ren", "改标题", false, (cx) => this.startRename(s, cx)))
+          .child(btn("sm-d-pin", s.pinned ? "取消置顶" : "置顶", Boolean(s.pinned), (cx) => this.togglePin(s, cx)))
+          .child(btn("sm-d-arch", isArch ? "取消归档" : "归档", isArch, (cx) => this.toggleArchive(s, cx)))
+          .child(btn("sm-d-copy", "复制命令", false, (cx) => this.copyResumeCommand(s, cx)))
+          .child(btn("sm-d-del", "删除", false, (cx) => this.requestDeleteItems([s], liveMap, cx), true))))
+      // Inline rename / delete confirm inside detail
+      .when(Boolean(this.renaming && sessionItemKey(this.renaming) === sessionItemKey(s)), (e) => e.child(h_flex().w_full().p(8).gap(6).items_center().rounded(7).bg(t.raised).border_1().border_color(t.accent)
+        .child(Input.new(this.renameInput).flex_1().min_w(0).h(24).px(6).rounded(5).bg(t.background).border_1().border_color(t.accent).text_size(12).text_color(t.foreground))
+        .child(btn("sm-d-ren-ok", "保存", true, (cx) => this.commitRename(cx)))
+        .child(btn("sm-d-ren-no", "取消", false, () => { this.renaming = null; }))))
+      .when(Boolean(this.confirmDelete), (e) => e.child(v_flex().w_full().p(9).gap(6).rounded(7).bg(tint(t.ansi1, "14")).border_1().border_color(tint(t.ansi1, "44"))
+        .child(div().text_size(11.5).text_color(t.ansi1)
+          .child(`确认删除 ${this.confirmDelete.items.length} 条会话？文件将移入本地回收站。`))
+        .child(h_flex().gap(6)
+          .child(h_flex().id("sm-d-del-ok").h(24).px(10).items_center().rounded(6).cursor_pointer().text_size(11).font_semibold().bg(t.ansi1).text_color(t.background)
+            .on_click((_e, cx) => this.executeConfirmDelete(cx)).child("确认删除"))
+          .child(btn("sm-d-del-no", "取消", false, () => { this.confirmDelete = null; })))))
+      // Restore to Target Space card
+      .child(v_flex().w_full().min_w(0).p(10).gap(8).rounded(8).bg(t.raised).border_1().border_color(t.border)
+        .child(h_flex().w_full().items_center().gap(6)
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("恢复对话到指定 Space"))
+          .child(div().flex_1())
+          .child(div().text_size(10).text_color(t.dim).child(`${spaceItems.length} 个本地 Space`)))
+        .when(isLive, (e) => e.child(h_flex().id("sm-d-jump").w_full().h(30).px(10).gap(6).items_center().justify_center().rounded(6).cursor_pointer()
+          .bg(tint(t.ansi2, "20")).border_1().border_color(tint(t.ansi2, "55")).text_size(12).font_semibold().text_color(t.ansi2)
+          .hover((h) => h.bg(tint(t.ansi2, "30")))
+          .on_click((_e, cx) => this.openSession(s, cx, { forceNewTab: false }))
+          .child("↗ 该会话正在运行中 · 立即跳转到标签页")))
+        .when(spaceItems.length > 6, (e) => e.child(h_flex().w_full().h(24).px(7).gap(4).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
+          .child(svg(CHROME("search")).size(11).flex_none().text_color(t.dim))
+          .child(Input.new(this.spaceSearchInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))))
+        .child(div().id("sm-d-spaces").w_full().max_h(176).overflow_y_scrollbar()
+          .child(v_flex().w_full().gap(2)
+            .children(filteredSpaces.map((sp) => {
+              const on = selectedSpaceId === sp.id;
+              return h_flex().id(`sm-sp-${sp.id}`).w_full().min_w(0).h(28).px(7).gap(6).items_center().rounded(6).cursor_pointer()
+                .when(on, (e) => e.bg(tint(t.accent, "20")).border_1().border_color(tint(t.accent, "55")))
+                .when(!on, (e) => e.hover((h) => h.bg(t.hover)))
+                .on_click((_e, cx) => { this.targetSpaceId = sp.id; cx.notify(); })
+                .child(div().flex_none().w(12).h(12).flex().items_center().justify_center().rounded(6).border_1()
+                  .border_color(on ? t.accent : t.border).bg(on ? t.accent : t.background)
+                  .text_size(8).text_color(t.background).child(on ? "✓" : ""))
+                .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(on ? t.foreground : t.muted).child(sp.name))
+                .when(Boolean(sp.groupName), (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.background).text_size(9.5).text_color(t.dim).child(sp.groupName)))
+                .when(sp.matchedDir, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "1e")).text_size(9.5).text_color(t.accent).child("同目录")))
+                .when(sp.active, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.ansi2, "1c")).text_size(9.5).text_color(t.ansi2).child("当前")));
+            }))
+            .child(h_flex().id("sm-sp-new").w_full().min_w(0).h(28).px(7).gap(6).items_center().rounded(6).cursor_pointer()
+              .when(selectedSpaceId === "__NEW__", (e) => e.bg(tint(t.accent, "20")).border_1().border_color(tint(t.accent, "55")))
+              .when(selectedSpaceId !== "__NEW__", (e) => e.hover((h) => h.bg(t.hover)))
+              .on_click((_e, cx) => { this.targetSpaceId = "__NEW__"; cx.notify(); })
+              .child(div().flex_none().w(12).h(12).flex().items_center().justify_center().rounded(6).border_1()
+                .border_color(selectedSpaceId === "__NEW__" ? t.accent : t.border).bg(selectedSpaceId === "__NEW__" ? t.accent : t.background)
+                .text_size(8).text_color(t.background).child(selectedSpaceId === "__NEW__" ? "✓" : ""))
+              .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child("+ 新建独立 Space")))))
+        .child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim)
+          .child(selectedSpace
+            ? `将在「${selectedSpace.name}」新建标签页 · 终端目录 ${tidy || projName}`
+            : `将在新 Space 启动 · 终端目录 ${tidy || projName}`))
+        .child(h_flex().id("sm-d-restore").w_full().h(32).px(12).gap(6).items_center().justify_center().rounded(6).cursor_pointer()
+          .bg(t.accent).text_color(t.background).text_size(12).font_semibold()
+          .hover((h) => h.bg(tint(t.accent, "dd")))
+          .on_click((_e, cx) => this.openSession(s, cx, { targetSpaceId: selectedSpaceId, forceNewTab: true }))
+          .child(selectedSpace ? `▶ 恢复对话到「${selectedSpace.name}」` : "▶ 在新 Space 恢复对话")))
+      // Metadata block
+      .child(v_flex().w_full().min_w(0).p(10).gap(5).rounded(8).bg(t.raised).border_1().border_color(t.border)
+        .child(div().text_size(11).font_semibold().text_color(t.dim).child("会话元数据"))
+        .child(h_flex().w_full().min_w(0).gap(8).text_size(11)
+          .child(div().flex_none().w(52).text_color(t.dim).child("原目录"))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(s.directory || "(Unknown)")))
+        .child(h_flex().w_full().min_w(0).gap(8).text_size(11)
+          .child(div().flex_none().w(52).text_color(t.dim).child("更新"))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${formatRelativeTime(s.timestamp)}${s.message_count > 0 ? ` · ${s.message_count} 条` : ""}${detail?.model ? ` · ${detail.model}` : ""}`)))
+        .child(h_flex().w_full().min_w(0).gap(8).text_size(11)
+          .child(div().flex_none().w(52).text_color(t.dim).child("会话 ID"))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(s.id))))
+      // Conversation preview block
+      .child(v_flex().w_full().min_w(0).gap(6)
+        .child(h_flex().w_full().items_center().gap(6)
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("对话内容预览"))
+          .when(this.detailLoading, (e) => e.child(div().text_size(10).text_color(t.dim).child("加载中…")))
+          .when(!this.detailLoading && detail?.elapsedMs != null, (e) => e.child(div().text_size(10).text_color(t.dim).child(`${detail.elapsedMs}ms`))))
+        .when(Boolean(firstPrompt) && !previewTurns.some((x) => x.role === "user" && x.text === firstPrompt), (e) => e.child(v_flex().w_full().min_w(0).p(8).gap(3).rounded(7).bg(tint(t.accent, "0e")).border_1().border_color(tint(t.accent, "30"))
+          .child(div().text_size(10).font_semibold().text_color(t.accent).child("首条提问"))
+          .child(div().w_full().min_w(0).text_size(11.5).text_color(t.foreground).child(firstPrompt))))
+        .when(previewTurns.length > 0, (e) => e.child(v_flex().w_full().min_w(0).gap(6)
+          .children(previewTurns.map((turn, idx) => {
+            const isUser = turn.role === "user";
+            return v_flex().id(`sm-turn-${idx}`).w_full().min_w(0).p(8).gap(3).rounded(7)
+              .bg(isUser ? tint(t.accent, "0c") : t.raised)
+              .border_1().border_color(isUser ? tint(t.accent, "2a") : t.border)
+              .child(div().text_size(10).font_semibold().text_color(isUser ? t.accent : t.muted).child(isUser ? "你" : meta.label))
+              .child(div().w_full().min_w(0).text_size(11.5).text_color(t.foreground).child(turn.text));
+          }))))
+        .when(!previewTurns.length && !firstPrompt && !this.detailLoading, (e) => e.child(div().p(10).rounded(7).bg(t.raised).text_size(11).text_color(t.dim).child("暂无可预览的文本记录"))));
+
+    return v_flex().when(isThreePane, (e) => e.flex_none().w(DETAIL_W).border_l(1).border_color(t.border))
+      .when(!isThreePane, (e) => e.flex_1().min_w(0))
+      .h_full().min_h(0).overflow_hidden().bg(t.background)
+      .child(h_flex().flex_none().h(34).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+        .when(!isThreePane, (e) => e.child(h_flex().id("sm-d-back").h(22).px(7).gap(3).flex_none().items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).font_medium().text_color(t.foreground)
+          .hover((h) => h.bg(t.hover))
+          .on_click((_e, cx) => { this.detailKey = null; this.confirmDelete = null; this.renaming = null; cx.notify(); })
+          .child("← 返回列表")))
+        .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
+        .when(isLive, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.ansi2, "20")).text_size(10).text_color(t.ansi2).child("运行中")))
+        .when(!isLive && s.parked, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "20")).text_size(10).text_color(t.blocked).child("已停靠")))
+        .when(isArch, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("已归档")))
+        .child(div().flex_1())
+        .when(isThreePane, (e) => e.child(div().id("sm-d-close").px(5).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover((h) => h.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.detailKey = null; cx.notify(); }).child("✕"))))
+      .child(div().id(`sm-d-scroll-${sessionItemKey(s)}`).flex_1().min_w(0).min_h(0).overflow_y_scrollbar().child(body));
+  }
+
   render(cx) {
     const t = theme();
     const zoom = Number(settings()?.zoom) || 1;
     const wide = (this.size?.width ?? 0) / zoom;
     const isWide = wide >= WIDE_MIN;
+    const isThreePane = wide >= WIDE_3PANE_MIN;
     const { plan, liveMap, projectDir } = this.getPlan(isWide);
     const { rows, stats, agentFacets } = plan;
     const isViewingArchived = (isWide && this.selectedProject === "__ARCHIVED__") || (!isWide && this.scope === "archived");
     const selectedCount = this.selectedKeys.size;
+    const detailSession = this.detailKey ? (this.sessionsByKey.get(this.detailKey) ?? null) : null;
+    const showStackedDetail = !isThreePane && !this.batchMode && Boolean(detailSession);
 
     const pill = (id, label, active, fn, count = null) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
@@ -760,7 +1056,8 @@ export default class SessionManager extends View {
                     this.activeMenuSession = same ? null : row.session;
                     cx.notify();
                   } else {
-                    this.openSession(row.session, cx);
+                    // Single click opens Session Detail (anti-misclick + manual Space picker)
+                    this.selectDetailSession(row.session, rows, cx);
                   }
                 })
                 .on_item_secondary_click((key, _e, cx) => {
@@ -781,13 +1078,22 @@ export default class SessionManager extends View {
         cx.notify();
       })
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.renaming) { this.renaming = null; cx.stop_propagation(); cx.notify(); }
+        if (e.key === "escape") {
+          if (this.renaming) { this.renaming = null; cx.stop_propagation(); cx.notify(); }
+          else if (this.confirmDelete) { this.confirmDelete = null; cx.stop_propagation(); cx.notify(); }
+          else if (this.detailKey) { this.detailKey = null; cx.stop_propagation(); cx.notify(); }
+        }
       })
       .child(header)
-      .child(isWide
+      .child(isThreePane
         ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch()
           .child(this.projectSidebar(t, plan, projectDir))
           .child(mainCol)
-        : mainCol);
+          .child(this.detailPanel(t, detailSession, liveMap, true, cx))
+        : isWide
+          ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch()
+            .child(this.projectSidebar(t, plan, projectDir))
+            .child(showStackedDetail ? this.detailPanel(t, detailSession, liveMap, false, cx) : mainCol)
+          : (showStackedDetail ? this.detailPanel(t, detailSession, liveMap, false, cx) : mainCol));
   }
 }

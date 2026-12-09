@@ -26,7 +26,7 @@ import {
 
 const HOME = os.homedir();
 const CLAUDE_PARSER_VER = 5;
-const INDEX_PARSER_VER = 3;
+const INDEX_PARSER_VER = 4;
 let sqliteMod = null;
 async function getSqlite() {
   if (sqliteMod !== null) return sqliteMod;
@@ -183,6 +183,8 @@ async function readAgySqlite(homeDir, limit) {
         title: display,
         db_title: dbTitle || cleanPreview || fallbackFromLog,
         original_title: rawTitle || rawPreview || fallbackFromLog || id,
+        preview: (rawPreview || fallbackFromLog || rawTitle).replace(/\s+/g, " ").trim().slice(0, 220),
+        source_path: path.join(homeDir, ".gemini/antigravity-cli/brain", id, ".system_generated/logs/transcript.jsonl"),
         directory: dir || homeDir,
         timestamp: toIsoTimestamp(r.last_modified_time),
         message_count: stepCount,
@@ -329,6 +331,8 @@ async function readCodexSqlite(homeDir, limit, includeHidden) {
         title: bestTitle || id,
         db_title: bestTitle,
         original_title: explicitName || idxName || rawTitle || rawPreview || firstMsg || histText || rolloutUser || id,
+        preview: (firstMsg || rawPreview || histText || rolloutUser || rawTitle).replace(/\s+/g, " ").trim().slice(0, 220),
+        source_path: String(r.rollout_path || ""),
         directory: dir,
         timestamp: toIsoTimestamp(r.updated_at_ms || r.updated_at),
         message_count: 0,
@@ -409,6 +413,8 @@ async function readOpenCodeSqlite(homeDir, limit, includeHidden) {
         title: dbTitle || id,
         db_title: dbTitle,
         original_title: rawTitle || recoveredTitle || id,
+        preview: (recoveredTitle || rawTitle).replace(/\s+/g, " ").trim().slice(0, 220),
+        source_path: "",
         directory: dir,
         timestamp: toIsoTimestamp(r.time_updated),
         message_count: 0,
@@ -536,6 +542,8 @@ function readClaudeIncremental(homeDir, prevClaudeCache = {}) {
         title: display,
         db_title: dbTitle || fallbackTitle,
         original_title: rec.customTitle || rec.firstUser || hist?.firstPrompt || id,
+        preview: (rec.firstUser || hist?.firstPrompt || rec.customTitle || "").replace(/\s+/g, " ").trim().slice(0, 220),
+        source_path: full,
         directory: dir,
         timestamp: new Date(rec.mtimeMs).toISOString(),
         message_count: 0,

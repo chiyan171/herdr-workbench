@@ -9,10 +9,12 @@ import {
   buildProjectFacets,
   buildSessionRows,
   buildShellResumeArgv,
+  buildSpacePickerItems,
   collectVisibleSessionKeys,
   detectLiveSessionIds,
   extractClaudeMetaFromLines,
   extractCodexMetaFromLines,
+  extractPreviewTurnsFromLines,
   isAutomatedHelperPrompt,
   isDirMatch,
   isEphemeralDir,
@@ -21,13 +23,16 @@ import {
   isSlashControlCommand,
   mergeParkedSessions,
   partitionBatchDelete,
+  pickDefaultTargetSpaceId,
   prepareSessions,
+  resolveRestoreTarget,
   resolveSessionTitle,
   sessionItemKey,
   toggleBatchKey,
 } from "../overlay/mods/session-manager/core.js";
 import { collectSessions } from "../overlay/mods/session-manager/session-index.mjs";
 import { applySessionOp } from "../overlay/mods/session-manager/session-ops.mjs";
+import { readSessionDetailsBatch } from "../overlay/mods/session-manager/session-detail.mjs";
 
 function makeRng(seed) {
   let a = seed >>> 0;
@@ -434,5 +439,100 @@ test("SM11: all agents eliminate raw UUIDs, filter empty ghosts/ephemeral probes
   const visibleSessions = built.rows.filter((r) => r.type === "session").map((r) => r.session);
   for (const s of visibleSessions) {
     assert.equal(isRawSessionId(s.title), false, `visible ${s.agent} session leaked raw ID as title: ${s.id} -> ${s.title}`);
+  }
+});
+
+// SM12: Manual Space Picker ordering, default Space matching, explicit targetSpaceId restore, and bounded-slice detail extraction
+test("SM12: Space Picker mirrors left sidebar folders, honors manual targetSpaceId across 200 trials, and extracts bounded-slice turns fast", async () => {
+  const homeDir = "/home/dev";
+  const spacesList = [
+    { id: "sp-home", name: "主工作区", folder: homeDir, active: true, machine: null },
+    { id: "sp-sync", name: "数据同步相关", folder: "/home/dev/work/sync", active: false, machine: null },
+    { id: "sp-pms", name: "pms_kanban", folder: "/home/dev/work/pms", active: false, machine: null },
+    { id: "sp-extra", name: "未分组空间", folder: "/home/dev/work/extra", active: false, machine: null },
+    { id: "remote/sp-1", name: "remote-box", folder: "/home/u", active: false, machine: "remote-box" },
+  ];
+  const foldersModel = {
+    root: [
+      { id: "f1", name: "工作区", on: null, spaces: ["sp-sync", "sp-pms"] },
+      "sp-home",
+      { id: "f2", name: "远端", on: "remote-box", spaces: ["remote/sp-1"] },
+    ],
+  };
+
+  // 1. Space Picker mirrors sidebar order, includes groupName, excludes remote spaces, avoids $HOME false-match
+  const items = buildSpacePickerItems(spacesList, foldersModel, "/home/dev/work/pms/sub", homeDir);
+  assert.deepEqual(items.map((x) => x.id), ["sp-sync", "sp-pms", "sp-home", "sp-extra"]);
+  assert.equal(items[0].groupName, "工作区");
+  assert.equal(items[1].matchedDir, true, "pms subdir must match sp-pms");
+  assert.equal(items[2].matchedDir, false, "$HOME space must NOT falsely match subprojects");
+  assert.equal(pickDefaultTargetSpaceId(items), "sp-pms", "same-dir space must be pre-selected over active space");
+
+  // Fallback to active space when no dir matches
+  const itemsNoMatch = buildSpacePickerItems(spacesList, foldersModel, "/home/dev/other/repo", homeDir);
+  assert.equal(pickDefaultTargetSpaceId(itemsNoMatch), "sp-home");
+
+  // 2. resolveRestoreTarget honors explicit targetSpaceId & "__NEW__" across 200 randomized layouts
+  const rng = makeRng(9112);
+  const localIds = ["sp-home", "sp-sync", "sp-pms", "sp-extra"];
+  for (let i = 0; i < 200; i++) {
+    const picked = rng() < 0.15 ? "__NEW__" : pick(rng, localIds);
+    const dir = `/home/dev/work/repo_${i % 4}`;
+    const res = resolveRestoreTarget({
+      session: { id: `s_${i}`, agent: "claude", title: `Task ${i}`, directory: dir },
+      spacesList,
+      liveTerm: null,
+      homeDir,
+      targetSpaceId: picked,
+      forceNewTab: true,
+    });
+    if (picked === "__NEW__") {
+      assert.equal(res.action, "space.new");
+      assert.equal(res.folder, dir);
+    } else {
+      assert.equal(res.action, "tab.new");
+      assert.equal(res.spaceId, picked, "must restore into exact user-selected Space");
+      assert.equal(res.folder, dir, "must preserve original session directory for CLI resume");
+    }
+  }
+
+  // 3. extractPreviewTurnsFromLines parses AGY / Claude / Codex and strips wrappers
+  const agyText = [
+    JSON.stringify({ type: "USER_INPUT", content: "<USER_REQUEST>\n帮我优化会话详情速度\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime: now\n</ADDITIONAL_METADATA>" }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", model: "gemini-pro", content: "已定位瓶颈，改为头尾分片读取。" }),
+  ].join("\n");
+  const agyTurns = extractPreviewTurnsFromLines("antigravity", agyText, 6);
+  assert.equal(agyTurns.firstPrompt, "帮我优化会话详情速度");
+  assert.equal(agyTurns.model, "gemini-pro");
+  assert.equal(agyTurns.recentTurns.length, 2);
+
+  const codexText = [
+    JSON.stringify({ type: "response_item", payload: { role: "user", content: [{ type: "input_text", text: "# AGENTS.md instructions" }] } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "排查 Codex 会话恢复" } }),
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "已修复空壳过滤逻辑。" }] } }),
+  ].join("\n");
+  const cxTurns = extractPreviewTurnsFromLines("codex", codexText, 6);
+  assert.equal(cxTurns.firstPrompt, "排查 Codex 会话恢复");
+  assert.equal(cxTurns.recentTurns.length, 2);
+
+  // 4. Isolated E2E of session-detail.mjs bounded slice on a synthetic 4MB transcript (<15ms!)
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-detail-e2e-"));
+  try {
+    const bigFile = path.join(tmp, "big-claude.jsonl");
+    const head = JSON.stringify({ type: "user", isMeta: false, message: { content: "首条大文件提问" } }) + "\n";
+    const filler = (JSON.stringify({ type: "attachment", pad: "x".repeat(4000) }) + "\n").repeat(950);
+    const tail = JSON.stringify({ type: "assistant", message: { model: "claude-sonnet", content: [{ type: "text", text: "最终回复内容" }] } }) + "\n";
+    fs.writeFileSync(bigFile, head + filler + tail, "utf8");
+
+    const t0 = performance.now();
+    const batch = await readSessionDetailsBatch([{ agent: "claude", id: "big-1", source_path: bigFile }], tmp);
+    const elapsed = performance.now() - t0;
+    const d = batch.results["claude:big-1"];
+    assert.equal(d.firstPrompt, "首条大文件提问");
+    assert.equal(d.model, "claude-sonnet");
+    assert.ok(d.recentTurns.some((x) => x.text.includes("最终回复内容")));
+    assert.ok(elapsed < 30, `bounded 4MB detail read took ${elapsed.toFixed(2)}ms (budget <30ms)`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

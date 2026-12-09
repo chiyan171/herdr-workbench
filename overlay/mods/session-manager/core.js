@@ -369,16 +369,204 @@ export function isRowMenuBadgeHit(boundsWidth, localX, zoom = 1, zonePx = 28) {
   return (boundsWidth - localX) / z <= zonePx;
 }
 
-// Rule B workspace target resolution:
-// 1) If already live in a terminal -> jump to that terminal.
-// 2) Otherwise ALWAYS restore into the currently selected local Space on the left sidebar,
-//    with `folder` set to the session's exact original directory (NEVER prefix-matching $HOME!).
-// 3) Only if NO local Space exists at all -> create a new Space for that folder.
-export function resolveRestoreTarget({ session, spacesList = [], liveTerm = null, homeDir = "" } = {}) {
-  if (liveTerm) return { action: "jump", terminal: liveTerm };
+// Build ordered local Space picker items mirroring the left sidebar's exact `space.folders` hierarchy.
+// Remote machine spaces (e.g. remote-box) are excluded because local CLI sessions cannot resume with local paths there.
+export function buildSpacePickerItems(spacesList = [], foldersModel = null, sessionDir = "", homeDir = "") {
+  const localSpaces = (Array.isArray(spacesList) ? spacesList : []).filter((s) => s && !s.machine && s.id);
+  if (!localSpaces.length) return [];
+  const byId = new Map();
+  for (let i = 0; i < localSpaces.length; i++) byId.set(localSpaces[i].id, localSpaces[i]);
+
+  const seen = new Set();
+  const out = [];
+  const pushSpace = (s, groupName = "") => {
+    if (!s || seen.has(s.id)) return;
+    seen.add(s.id);
+    const folder = normalizeDir(s.folder);
+    const name = String(s.name || "").trim() || projectLabel(folder, homeDir).name;
+    const matchedDir = Boolean(sessionDir && folder && isDirMatch(sessionDir, folder, homeDir));
+    out.push({
+      id: s.id,
+      name,
+      folder,
+      groupName: String(groupName || "").trim(),
+      active: Boolean(s.active),
+      matchedDir,
+      isCreateNew: false,
+    });
+  };
+
+  const root = Array.isArray(foldersModel?.root) ? foldersModel.root : [];
+  for (let i = 0; i < root.length; i++) {
+    const entry = root[i];
+    if (typeof entry === "string") {
+      const sp = byId.get(entry);
+      if (sp) pushSpace(sp, "");
+    } else if (entry && typeof entry === "object" && (entry.on === null || entry.on === undefined || entry.on === "")) {
+      const gName = String(entry.name || "").trim();
+      const ids = Array.isArray(entry.spaces) ? entry.spaces : [];
+      for (let j = 0; j < ids.length; j++) {
+        const sp = byId.get(ids[j]);
+        if (sp) pushSpace(sp, gName);
+      }
+    }
+  }
+  for (let i = 0; i < localSpaces.length; i++) {
+    pushSpace(localSpaces[i], "");
+  }
+  return out;
+}
+
+// Default target Space selection priority:
+// 1) Active local Space matching session dir, 2) First local Space matching session dir,
+// 3) Currently active local Space, 4) First local Space, 5) "__NEW__".
+export function pickDefaultTargetSpaceId(spaceItems = []) {
+  const list = Array.isArray(spaceItems) ? spaceItems : [];
+  const matchedActive = list.find((x) => x && x.matchedDir && x.active);
+  if (matchedActive) return matchedActive.id;
+  const matched = list.find((x) => x && x.matchedDir);
+  if (matched) return matched.id;
+  const active = list.find((x) => x && x.active);
+  if (active) return active.id;
+  return list[0]?.id || "__NEW__";
+}
+
+function cleanTurnSnippet(raw, maxLen = 320) {
+  let s = String(raw ?? "");
+  if (!s) return "";
+  // Extract inner <USER_REQUEST> when present (Antigravity transcript wrapper)
+  const reqMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(s);
+  if (reqMatch?.[1]) s = reqMatch[1];
+  s = s.replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, "");
+  s = s.replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, " ");
+  s = s.replace(/<local-command-[^>]*>[\s\S]*?<\/local-command-[^>]*>/gi, " ");
+  s = s.replace(/<command-(?:name|message|args)>[\s\S]*?<\/command-(?:name|message|args)>/gi, " ");
+  s = s.replace(/\[\$[A-Za-z0-9_.-]+\]\([^)]*\)/g, " ");
+  s = s.replace(/\s+/g, " ").trim();
+  if (!s || s.startsWith("<SYSTEM_MESSAGE>") || s.startsWith("<CONTEXT_SUMMARY>")) return "";
+  if (/^(?:#\s*AGENTS\.md|<permissions\s+instructions>|<INSTRUCTIONS>|<user_instructions>)/i.test(s)) return "";
+  if (isSlashControlCommand(s)) return "";
+  return s.length > maxLen ? s.slice(0, maxLen - 1).trimEnd() + "…" : s;
+}
+
+// Pure, bounded-slice conversation turn extractor for Antigravity, Claude, and Codex JSONL transcripts.
+export function extractPreviewTurnsFromLines(agent, rawText, maxTurns = 6) {
+  const a = String(agent || "").toLowerCase();
+  const text = String(rawText ?? "");
+  const turns = [];
+  let firstPrompt = "";
+  let model = "";
+  let start = 0;
+  const len = text.length;
+
+  const pushTurn = (role, txt) => {
+    const cleaned = cleanTurnSnippet(txt, 320);
+    if (!cleaned) return;
+    if (role === "user" && !firstPrompt) firstPrompt = cleaned;
+    const prev = turns[turns.length - 1];
+    if (prev && prev.role === role && prev.text === cleaned) return;
+    turns.push({ role, text: cleaned });
+  };
+
+  while (start < len) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = len;
+    const line = text.slice(start, end);
+    start = end + 1;
+    if (line.length < 2 || line.charCodeAt(0) !== 123 /* '{' */) continue;
+
+    if (a === "antigravity") {
+      if (!line.includes('"USER_INPUT"') && !line.includes('"PLANNER_RESPONSE"')) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj.type === "USER_INPUT" && typeof obj.content === "string") {
+          pushTurn("user", obj.content);
+        } else if (obj.type === "PLANNER_RESPONSE") {
+          if (obj.model && !model) model = String(obj.model);
+          if (typeof obj.content === "string" && obj.content.trim()) pushTurn("assistant", obj.content);
+        }
+      } catch {}
+    } else if (a === "claude") {
+      if (!line.includes('"type":"user"') && !line.includes('"type":"assistant"')) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj.type === "user" && !obj.isMeta && obj.message?.content) {
+          const c = obj.message.content;
+          let txt = "";
+          if (typeof c === "string") txt = c;
+          else if (Array.isArray(c)) {
+            const tb = c.find((b) => b?.type === "text" && b.text);
+            if (tb) txt = String(tb.text);
+          }
+          if (txt && !txt.trim().startsWith("<")) pushTurn("user", txt);
+        } else if (obj.type === "assistant" && obj.message?.content) {
+          if (obj.message.model && !model) model = String(obj.message.model);
+          const c = obj.message.content;
+          const txt = typeof c === "string"
+            ? c
+            : (Array.isArray(c) ? c.filter((b) => b?.type === "text" && b.text).map((b) => String(b.text)).join(" ") : "");
+          if (txt.trim()) pushTurn("assistant", txt);
+        }
+      } catch {}
+    } else if (a === "codex") {
+      if (!line.includes('"user_message"') && !line.includes('"role":"user"') && !line.includes('"role":"assistant"') && !line.includes('"model"')) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (!model && obj.payload?.model) model = String(obj.payload.model);
+        if (obj.type === "event_msg" && obj.payload?.type === "user_message" && obj.payload?.message) {
+          pushTurn("user", obj.payload.message);
+        } else if (obj.type === "response_item" && obj.payload?.role === "user" && obj.payload?.content) {
+          const c = obj.payload.content;
+          const parts = Array.isArray(c)
+            ? c.map((b) => (b && (b.type === "input_text" || b.type === "text") && b.text ? String(b.text) : "")).filter(Boolean)
+            : (typeof c === "string" ? [c] : []);
+          for (let j = 0; j < parts.length; j++) {
+            const cleaned = cleanTurnSnippet(parts[j], 320);
+            if (cleaned) { pushTurn("user", cleaned); break; }
+          }
+        } else if (obj.type === "response_item" && obj.payload?.type === "message" && obj.payload?.role === "assistant" && obj.payload?.content) {
+          const c = obj.payload.content;
+          const txt = Array.isArray(c)
+            ? c.filter((b) => b && (b.type === "output_text" || b.type === "text") && b.text).map((b) => String(b.text)).join(" ")
+            : (typeof c === "string" ? c : "");
+          if (txt.trim()) pushTurn("assistant", txt);
+        }
+      } catch {}
+    }
+  }
+
+  const limit = Math.max(1, Number(maxTurns) || 6);
+  return {
+    firstPrompt,
+    recentTurns: turns.length > limit ? turns.slice(-limit) : turns,
+    model,
+  };
+}
+
+// Rule B + explicit manual Space target resolution:
+// 1) If already live in a terminal (and not forcing new tab) -> jump to that terminal.
+// 2) If targetSpaceId === "__NEW__" -> create a new local Space at session folder.
+// 3) If targetSpaceId matches a local Space -> restore into that exact Space with session's original folder.
+// 4) Otherwise restore into the currently selected local Space on the left sidebar with session's original folder.
+export function resolveRestoreTarget({
+  session,
+  spacesList = [],
+  liveTerm = null,
+  homeDir = "",
+  targetSpaceId = null,
+  forceNewTab = false,
+} = {}) {
+  if (liveTerm && !forceNewTab) return { action: "jump", terminal: liveTerm };
   const dir = normalizeDir(session?.directory) || normalizeDir(homeDir) || "/";
   const name = resolveSessionTitle(session).slice(0, 44);
+  if (targetSpaceId === "__NEW__") {
+    return { action: "space.new", folder: dir, tab: name };
+  }
   const localSpaces = (Array.isArray(spacesList) ? spacesList : []).filter((s) => s && !s.machine);
+  if (targetSpaceId) {
+    const picked = localSpaces.find((s) => s.id === targetSpaceId);
+    if (picked) return { action: "tab.new", spaceId: picked.id, folder: dir, name };
+  }
   const activeSpace = localSpaces.find((s) => s.active) || localSpaces[0] || null;
   if (activeSpace) {
     return { action: "tab.new", spaceId: activeSpace.id, folder: dir, name };
