@@ -731,7 +731,151 @@ for (const modName of mods) {
   }
 }
 
+// LINT-GPUI-8: InputState.new / TextareaState.new / EditorState.new MUST NEVER run synchronously during render()
+for (const modName of mods) {
+  const modDir = path.join(MODS_DIR, modName);
+  for (const entry of fs.readdirSync(modDir)) {
+    if (!entry.endsWith(".js")) continue;
+    if (modName === "browser-annotator" && entry === "annotator-overlay.js") continue;
+    const rel = `overlay/mods/${modName}/${entry}`;
+    const src = fs.readFileSync(path.join(modDir, entry), "utf8");
+    for (const v of checkRenderStateCreation(src, rel)) {
+      fail(v.file, v.line, v.rule, v.msg);
+    }
+  }
+}
+
   return { violations: [...violations], modCount: mods.length };
+}
+
+// Pure checker for LINT-GPUI-8: walks synchronous class method call graph from render()
+// while ignoring deferred event/async callbacks (.on_*, .on, cx.spawn, cx.timer, (e, cx) => / cx => handlers).
+function isDeferredDotCall(name) {
+  return name === "on" || name === "spawn" || name === "timer" || name.startsWith("on_");
+}
+
+function skipBalanced(body, startIdx, openCh, closeCh) {
+  let depth = 0, inStr = null, esc = false, j = startIdx;
+  const n = body.length;
+  for (; j < n; j++) {
+    const ch = body[j];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === "\\") { esc = true; continue; }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") { inStr = ch; continue; }
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) { depth--; if (depth === 0) return j + 1; }
+  }
+  return n;
+}
+
+function stripDeferredCalls(body) {
+  let out = "";
+  let i = 0;
+  const n = body.length;
+  while (i < n) {
+    // 1. Deferred method calls: .on_*(...), .on(...), .spawn(...), .timer(...)
+    if (body[i] === ".") {
+      const m = /^\.([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(/.exec(body.slice(i));
+      if (m && isDeferredDotCall(m[1])) {
+        const end = skipBalanced(body, i + m[0].length - 1, "(", ")");
+        out += body.slice(i, end).replace(/[^\n]/g, " ");
+        i = end;
+        continue;
+      }
+    }
+    // 2. Deferred event-handler arrow functions passed to button/action helpers:
+    //    `cx => ...` or `(cx) => ...` or `(_e, cx) => ...` or `(e, cx) => ...`
+    if (body[i] === "(" || (body[i] === "c" && body[i + 1] === "x")) {
+      const m = /^(?:cx|\(\s*(?:(?:_?e|_?ev|event)\s*,\s*)?cx\s*\))\s*=>\s*/.exec(body.slice(i));
+      if (m) {
+        const afterArrow = i + m[0].length;
+        let end = afterArrow;
+        if (body[afterArrow] === "{") {
+          end = skipBalanced(body, afterArrow, "{", "}");
+        } else {
+          // Expression arrow: scan until matching ')' or ',' at depth 0
+          let depth = 0, inStr = null, esc = false;
+          for (let j = afterArrow; j < n; j++) {
+            const ch = body[j];
+            if (inStr) {
+              if (esc) { esc = false; continue; }
+              if (ch === "\\") { esc = true; continue; }
+              if (ch === inStr) inStr = null;
+              continue;
+            }
+            if (ch === '"' || ch === "'" || ch === "`") { inStr = ch; continue; }
+            if (ch === "(" || ch === "[" || ch === "{") depth++;
+            else if (ch === ")" || ch === "]" || ch === "}") {
+              if (depth === 0) { end = j; break; }
+              depth--;
+            } else if (ch === "," && depth === 0) {
+              end = j;
+              break;
+            }
+            end = j + 1;
+          }
+        }
+        out += body.slice(i, end).replace(/[^\n]/g, " ");
+        i = end;
+        continue;
+      }
+    }
+    out += body[i++];
+  }
+  return out;
+}
+
+export function checkRenderStateCreation(src, rel = "<inline>") {
+  const found = [];
+  const classMatches = [...src.matchAll(/(?:^|\n)(?:export\s+(?:default\s+)?)?class\s+[a-zA-Z_$][a-zA-Z0-9_$]*(?:\s+extends\s+[a-zA-Z_$][a-zA-Z0-9_$]*)?\s*\{/g)];
+  for (let ci = 0; ci < classMatches.length; ci++) {
+    const clsIdx = classMatches[ci].index;
+    const nextClsIdx = ci + 1 < classMatches.length ? classMatches[ci + 1].index : src.length;
+    const clsBody = src.slice(clsIdx, nextClsIdx);
+    const methodRe = /\n  (?:async\s+)?([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\([^)]*\)\s*\{/g;
+    const mList = [...clsBody.matchAll(methodRe)];
+    const methods = new Map();
+    for (let mi = 0; mi < mList.length; mi++) {
+      const name = mList[mi][1];
+      if (name === "if" || name === "for" || name === "while" || name === "switch" || name === "catch") continue;
+      const start = mList[mi].index + mList[mi][0].length;
+      const end = mi + 1 < mList.length ? mList[mi + 1].index : clsBody.length;
+      methods.set(name, { start, body: clsBody.slice(start, end) });
+    }
+    if (!methods.has("render")) continue;
+
+    // BFS synchronous call graph from render()
+    const visited = new Set(["render"]);
+    const queue = [{ name: "render", chain: ["render"] }];
+    while (queue.length > 0) {
+      const { name, chain } = queue.shift();
+      const entry = methods.get(name);
+      if (!entry) continue;
+      const syncBody = stripDeferredCalls(entry.body);
+      for (const m of syncBody.matchAll(/\b(InputState|TextareaState|EditorState)\.new\s*\(/g)) {
+        const lineStart = syncBody.lastIndexOf("\n", m.index) + 1;
+        if (/^\s*\/\//.test(syncBody.slice(lineStart, m.index))) continue;
+        found.push({
+          file: rel,
+          line: lineAt(src, clsIdx + entry.start + m.index),
+          rule: "LINT-GPUI-8",
+          msg: `${m[1]}.new() cannot run during render() (via ${chain.join(" -> ")}); pre-allocate in init() or create in an event handler`,
+        });
+      }
+      for (const m of syncBody.matchAll(/\bthis\.([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(/g)) {
+        const callee = m[1];
+        if (!visited.has(callee) && methods.has(callee)) {
+          visited.add(callee);
+          queue.push({ name: callee, chain: [...chain, callee] });
+        }
+      }
+    }
+  }
+  return found;
 }
 
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

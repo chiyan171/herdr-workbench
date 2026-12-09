@@ -6,10 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import {
   applySessionOverrides,
+  buildInPlaceReconnectCommand,
   buildProjectFacets,
   buildSessionRows,
   buildShellResumeArgv,
   buildSpacePickerItems,
+  canReconnectLiveTerminal,
   collectSessionsForProjects,
   collectVisibleSessionKeys,
   computeSessionLayout,
@@ -18,18 +20,26 @@ import {
   extractCodexMetaFromLines,
   extractPreviewTurnsFromLines,
   groupSpacePickerItems,
+  inferAgentFromTerminal,
   isAutomatedHelperPrompt,
   isDirMatch,
   isEphemeralDir,
+  isLiveBackAtShell,
   isRawSessionId,
   isRowMenuBadgeHit,
+  isScheduledSession,
   isSlashControlCommand,
+  isTerminalBusy,
+  liveSessionKey,
   mergeParkedSessions,
   partitionBatchDelete,
   pickDefaultTargetSpaceId,
   prepareSessions,
+  reconcileLiveTerminals,
+  resolveActiveProjectDir,
   resolveRestoreTarget,
   resolveSessionTitle,
+  terminalStatusState,
   sessionItemKey,
   toggleBatchKey,
 } from "../overlay/mods/session-manager/core.js";
@@ -773,4 +783,559 @@ test("SM15: nextDetailKeyAfterDelete auto-advances across 200 random lists, merg
   const renIdx = smSrc.indexOf("commitRename(");
   const renBody = smSrc.slice(renIdx, smSrc.indexOf("getPlan(", renIdx));
   assert.ok(renBody.includes("{ silent: true }"), "commitRename must persist silently after 1-frame optimistic update");
+});
+
+// SM16: Live terminal reconciliation (exact ID match, 1-to-1 bare CLI fuzzy match, unpersisted live synthesis, tabIdBySessionId)
+test("SM16: reconcileLiveTerminals matches exact IDs, fuzzily links fresh bare CLI sessions 1-to-1, and synthesizes unpersisted turn:0 terminals", () => {
+  assert.equal(inferAgentFromTerminal({ address: "t1", state: "live", program: { key: "codex" } }), "codex");
+  assert.equal(inferAgentFromTerminal({ address: "t2", state: "live", foreground: { argv: ["agy"] } }), "antigravity");
+  assert.equal(inferAgentFromTerminal({ address: "t3", state: "live", program: { key: "zsh" } }), null);
+  assert.equal(inferAgentFromTerminal({ address: "remote/t1", state: "live", program: { key: "codex" } }), null);
+
+  const now = Date.parse("2026-12-09T09:00:00Z");
+  const sessions = [
+    { id: "exact-1", agent: "antigravity", title: "Exact Resumed", db_title: "Exact Resumed", directory: "/workspace/app", timestamp: "2026-12-09T08:00:00Z" },
+    { id: "fresh-1", agent: "codex", title: "Check Demo Web Project", db_title: "Check Demo Web Project", directory: "/workspace/work", timestamp: "2026-12-09T08:55:00Z" },
+  ];
+  const terminalsList = [
+    { address: "t1", state: "live", cwd: "/workspace/app", program: { key: "antigravity" }, foreground: { argv: ["agy", "--conversation", "exact-1"] } },
+    { address: "t2", state: "live", cwd: "/workspace/work", program: { key: "codex" }, foreground: { argv: ["codex"] } },
+    { address: "t3", state: "live", cwd: "/workspace/work/sub", program: { key: "codex" }, foreground: { argv: ["codex"] } },
+    { address: "t4", state: "live", cwd: "/workspace/work", program: { key: "zsh" }, foreground: { argv: ["zsh"] } },
+  ];
+  const panesList = [
+    { pane: "p1", tab: "tb1", terminal: "t1", cwd: "/workspace/app" },
+    { pane: "p2", tab: "tb2", terminal: "t2", cwd: "/workspace/work" },
+    { pane: "p3", tab: "tb3", terminal: "t3", cwd: "/workspace/work/sub" },
+    { pane: "p4", tab: "tb4", terminal: "t4", cwd: "/workspace/work" },
+  ];
+  const spacesList = [
+    {
+      id: "sp1",
+      name: "Work",
+      folder: "/workspace/work",
+      active: true,
+      tabs: [
+        { id: "tb1", named: true, name: "Exact Resumed" },
+        { id: "tb2", named: true, name: "Check Demo Web Project | Work" },
+        { id: "tb3", named: true, name: "Brand New Clarity Session" },
+        { id: "tb4", named: false, name: "zsh" },
+      ],
+    },
+  ];
+
+  const rec = reconcileLiveTerminals({ sessions, terminalsList, panesList, spacesList, homeDir: "/workspace/home", nowMs: now });
+  assert.equal(rec.liveMap.get("exact-1")?.address, "t1", "exact argv match must link t1");
+  assert.equal(rec.liveMap.get("fresh-1")?.address, "t2", "bare codex terminal must fuzzily match fresh-1 by title+cwd");
+  assert.equal(rec.liveMap.get("live:t3")?.address, "t3", "unpersisted turn:0 terminal must be synthesized as live:t3");
+  assert.equal(rec.liveMap.has("live:t4"), false, "bare shell zsh must never be synthesized");
+  assert.deepEqual(rec.tabIdBySessionId.get("exact-1"), ["tb1"]);
+  assert.deepEqual(rec.tabIdBySessionId.get("fresh-1"), ["tb2"]);
+  assert.deepEqual(rec.tabIdBySessionId.get("live:t3"), ["tb3"]);
+
+  const synth = rec.sessions.find((s) => s.id === "live:t3");
+  assert.ok(synth && synth._liveOnly === true && synth.title === "Brand New Clarity Session");
+});
+
+// SM17: Rule 1A subdirectory inclusion under active Space root (never collapsing $HOME or /)
+test("SM17: resolveActiveProjectDir uses active Space root for subdirectories and buildSessionRows keeps live sessions visible", () => {
+  const homeDir = "/workspace/home";
+  const activeSpace = { id: "sp1", folder: "/workspace/work", active: true, tabs: [{ id: "tb1", active: true }] };
+  const focusedPane = { pane: "p1", tab: "tb1", terminal: "t1", cwd: "/workspace/work/team/google" };
+  assert.equal(resolveActiveProjectDir({ focusedPane, activeSpace, allPanes: [focusedPane], homeDir }), "/workspace/work");
+
+  // When active Space folder is $HOME, stay on the focused repo cwd instead of collapsing $HOME
+  const homeSpace = { id: "sp-home", folder: homeDir, active: true, tabs: [{ id: "tb1", active: true }] };
+  const repoPane = { pane: "p2", tab: "tb1", terminal: "t2", cwd: "/workspace/home/repo-a" };
+  assert.equal(resolveActiveProjectDir({ focusedPane: repoPane, activeSpace: homeSpace, allPanes: [repoPane], homeDir }), "/workspace/home/repo-a");
+
+  // Subdirectory session appears under scope="project" when projectDir is /workspace/work
+  const rowsPlan = buildSessionRows({
+    sessions: [
+      { id: "live:t3", agent: "codex", title: "Brand New", directory: "/workspace/work/team/google", timestamp: "2026-12-09T09:00:00Z", is_empty: false, _liveOnly: true },
+      { id: "other", agent: "codex", title: "Other Repo", directory: "/workspace/other", timestamp: "2026-12-09T09:00:00Z", is_empty: false },
+    ],
+    liveIds: new Set(["live:t3"]),
+    scope: "project",
+    projectDir: "/workspace/work",
+    homeDir,
+  });
+  assert.equal(rowsPlan.stats.filteredTotal, 1);
+  assert.equal(rowsPlan.rows.find((r) => r.type === "session")?.session.id, "live:t3");
+});
+
+// SM18: Host-contract invariants for 4-surface rename sync & cross-instance refresh
+test("SM18: session-manager/main.js syncs rename to open tabs (tab.rename), broadcasts session-manager.rev, and notifies on manual refresh", () => {
+  const smSrc = fs.readFileSync(new URL("../overlay/mods/session-manager/main.js", import.meta.url), "utf8");
+  const renIdx = smSrc.indexOf("commitRename(");
+  const renBody = smSrc.slice(renIdx, smSrc.indexOf("getPlan(", renIdx));
+  assert.ok(renBody.includes('run("tab.rename"'), "commitRename must call run('tab.rename') to sync top tab bar and left Agents sidebar");
+  assert.ok(renBody.includes("resolveSessionTitle("), "clearing title must restore default title across all surfaces (Rule 3A)");
+  assert.ok(smSrc.includes('setShared("session-manager.rev"') && smSrc.includes('shared("session-manager.rev")'), "narrow sidebar and wide Sessions tab must sync via shared('session-manager.rev')");
+  assert.ok(smSrc.includes("notifyUser: true"), "manual sm-refresh click must pass notifyUser: true");
+});
+
+// SM19: End-to-end native CLI title persistence across ALL 4 CLIs (AGY pbtxt+sqlite, Codex sqlite+session_index.jsonl, Claude custom-title+reset, OpenCode sqlite)
+test("SM19: session-ops rename persists natively to AGY pbtxt+sqlite, Codex sqlite+index, Claude jsonl (with reset), and OpenCode sqlite", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sm-native-rename-"));
+  const fakeHome = path.join(tmp, "home");
+  const overridesPath = path.join(tmp, "overrides.json");
+  const cachePath = path.join(tmp, "cache.json");
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { applySessionOp } = await import("../overlay/mods/session-manager/session-ops.mjs");
+
+    // 1. Seed Antigravity annotations/<id>.pbtxt + conversation_summaries.db
+    const agyDir = path.join(fakeHome, ".gemini/antigravity-cli");
+    fs.mkdirSync(path.join(agyDir, "annotations"), { recursive: true });
+    fs.writeFileSync(path.join(agyDir, "annotations", "agy-1.pbtxt"), 'title:"Old AGY Title"  plan_execute:true\n', "utf8");
+    const adb = new DatabaseSync(path.join(agyDir, "conversation_summaries.db"));
+    adb.exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER, last_modified_time INTEGER, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER);`);
+    adb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, 5, ?, ?, '', 0)").run("agy-1", "Old AGY Title", "Old AGY Title", Date.now(), JSON.stringify(["file:///workspace/app"]));
+    adb.close();
+
+    // 2. Seed Codex state_5.sqlite + session_index.jsonl
+    const codexDir = path.join(fakeHome, ".codex");
+    fs.mkdirSync(codexDir, { recursive: true });
+    const cdb = new DatabaseSync(path.join(codexDir, "state_5.sqlite"));
+    cdb.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, name TEXT, preview TEXT, first_user_message TEXT, rollout_path TEXT, has_user_event INTEGER, tokens_used INTEGER, updated_at INTEGER, updated_at_ms INTEGER, source TEXT, is_pinned INTEGER, archived INTEGER, archived_at INTEGER, attached_thread_parent_id TEXT);`);
+    cdb.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, '', 1, 100, ?, ?, 'cli', 0, 0, NULL, '')").run("codex-1", "/workspace/app", "First prompt", "Old Codex", "", "First prompt", Math.floor(Date.now() / 1000), Date.now());
+    cdb.close();
+
+    // 3. Seed Claude JSONL
+    const claudeProj = path.join(fakeHome, ".claude/projects/-workspace-app");
+    fs.mkdirSync(claudeProj, { recursive: true });
+    const claudeFile = path.join(claudeProj, "claude-1.jsonl");
+    fs.writeFileSync(claudeFile, JSON.stringify({ type: "user", cwd: "/workspace/app", message: { content: "Initial Claude question" } }) + "\n", "utf8");
+
+    // 4. Seed OpenCode opencode.db
+    const ocDir = path.join(fakeHome, ".local/share/opencode");
+    fs.mkdirSync(ocDir, { recursive: true });
+    const odb = new DatabaseSync(path.join(ocDir, "opencode.db"));
+    odb.exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, parent_id TEXT, time_updated INTEGER, time_archived INTEGER);`);
+    odb.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, '', ?, NULL)").run("oc-1", "Old OC", "/workspace/app", Date.now());
+    odb.close();
+
+    // Rename all 4 CLIs
+    const rAgy = await applySessionOp({ overridesPath, cachePath, action: "rename", payload: { items: [{ agent: "antigravity", id: "agy-1" }], title: '新 "AGY" 标题' }, homeDir: fakeHome });
+    assert.equal(rAgy.ok, true);
+    assert.equal(rAgy.nativeSynced, true);
+    const pbAfter = fs.readFileSync(path.join(agyDir, "annotations", "agy-1.pbtxt"), "utf8");
+    assert.ok(pbAfter.includes('title:"新 \\"AGY\\" 标题"') && pbAfter.includes("plan_execute:true"), "AGY pbtxt must escape quotes and preserve plan_execute:true");
+
+    const rCodex = await applySessionOp({ overridesPath, cachePath, action: "rename", payload: { items: [{ agent: "codex", id: "codex-1" }], title: "新 Codex 标题" }, homeDir: fakeHome });
+    assert.equal(rCodex.nativeSynced, true);
+    const cIdxText = fs.readFileSync(path.join(codexDir, "session_index.jsonl"), "utf8");
+    assert.ok(cIdxText.includes('"thread_name":"新 Codex 标题"'), "Codex session_index.jsonl must record renamed thread_name");
+
+    const rClaude = await applySessionOp({ overridesPath, cachePath, action: "rename", payload: { items: [{ agent: "claude", id: "claude-1" }], title: "新 Claude 标题" }, homeDir: fakeHome });
+    assert.equal(rClaude.nativeSynced, true);
+    assert.equal(extractClaudeMetaFromLines(fs.readFileSync(claudeFile, "utf8")).customTitle, "新 Claude 标题");
+
+    const rOc = await applySessionOp({ overridesPath, cachePath, action: "rename", payload: { items: [{ agent: "opencode", id: "oc-1" }], title: "新 OC 标题" }, homeDir: fakeHome });
+    assert.equal(rOc.nativeSynced, true);
+
+    // Verify collectSessions reads updated AGY annotation & Codex index
+    const col = await collectSessions({ limit: 50, homeDir: fakeHome, outJsonPath: cachePath, force: true });
+    assert.equal(col.sessions.find((s) => s.id === "agy-1")?.title, '新 "AGY" 标题');
+    assert.equal(col.sessions.find((s) => s.id === "codex-1")?.title, "新 Codex 标题");
+    assert.equal(col.sessions.find((s) => s.id === "oc-1")?.title, "新 OC 标题");
+
+    // Verify empty-title reset clears AGY title while preserving plan_execute:true, and resets Claude customTitle
+    await applySessionOp({ overridesPath, cachePath, action: "rename", payload: { items: [{ agent: "antigravity", id: "agy-1" }], title: "" }, homeDir: fakeHome });
+    const pbCleared = fs.readFileSync(path.join(agyDir, "annotations", "agy-1.pbtxt"), "utf8");
+    assert.equal(pbCleared.includes("title:"), false, "cleared AGY pbtxt must remove title field");
+    assert.ok(pbCleared.includes("plan_execute:true"), "cleared AGY pbtxt must still preserve plan_execute:true");
+
+    await applySessionOp({ overridesPath, cachePath, action: "rename", payload: { items: [{ agent: "claude", id: "claude-1" }], title: "" }, homeDir: fakeHome });
+    assert.equal(extractClaudeMetaFromLines(fs.readFileSync(claudeFile, "utf8")).customTitle, "", "empty custom-title must clear previous Claude customTitle");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// SM20: Scheme B safe in-place idle CLI reconnect — 200-case property test + mock hc E2E + main.js host contract
+test("SM20: safe in-place idle CLI reconnect enforces busy/shell-wrapped/no-ctrl-d-to-zsh invariants across 200 random states & mock hc E2E", async () => {
+  // 1. Property test across 200 randomized terminal & session states
+  const rng = makeRng(0x5a20b001);
+  const statuses = ["idle", "done", "working", "blocked", "running", "busy", "", null];
+  const agents = ["agy", "claude", "codex", "opencode"];
+  const shells = ["/bin/zsh", "/bin/bash", "fish", "/usr/bin/sh"];
+  for (let i = 0; i < 200; i++) {
+    const isLive = rng() > 0.1;
+    const isRemote = rng() < 0.15;
+    const isShellWrap = rng() > 0.2;
+    const isBareShell = rng() < 0.15;
+    const hasResume = rng() > 0.15;
+    const isLiveOnly = rng() < 0.1;
+    const stRaw = statuses[Math.floor(rng() * statuses.length)];
+    const useObjStatus = rng() > 0.5;
+    const status = stRaw === null ? null : (useObjStatus ? { app: "antigravity", state: stRaw } : stRaw);
+    const ag = agents[Math.floor(rng() * agents.length)];
+    const sh = shells[Math.floor(rng() * shells.length)];
+
+    const termInfo = {
+      address: isRemote ? `remote-box/t${i}` : `t${i}`,
+      machine: isRemote ? "remote-box" : null,
+      state: isLive ? "live" : "exited",
+      argv: isShellWrap ? [sh, "-l"] : [ag, "--resume", `id-${i}`],
+      program: isShellWrap ? { shell: true } : { shell: false },
+      pid: 1000 + i,
+      foreground: isBareShell
+        ? { name: "zsh", pid: 1000 + i }
+        : { name: ag, pid: isShellWrap ? 2000 + i : 1000 + i },
+      status,
+    };
+    const session = {
+      id: `id-${i}`,
+      agent: ag === "agy" ? "antigravity" : ag,
+      directory: "/workspace/demo-app",
+      _liveOnly: isLiveOnly,
+      resume_command: hasResume ? [ag, "--resume", `id-${i}`] : [],
+    };
+
+    const res = canReconnectLiveTerminal(termInfo, session);
+    const busy = stRaw === "working" || stRaw === "blocked" || stRaw === "running" || stRaw === "busy";
+    if (!isLive) {
+      assert.equal(res.ok, false);
+      assert.equal(res.code, "not-live");
+    } else if (isRemote) {
+      assert.equal(res.ok, false);
+      assert.equal(res.code, "remote");
+    } else if (!hasResume || isLiveOnly) {
+      assert.equal(res.ok, false);
+      assert.equal(res.code, "no-resume-command");
+    } else if (busy) {
+      assert.equal(res.ok, false);
+      assert.equal(res.code, "busy");
+    } else if (isBareShell) {
+      assert.equal(res.ok, false);
+      assert.equal(res.code, "already-shell");
+    } else if (!isShellWrap) {
+      assert.equal(res.ok, false);
+      assert.equal(res.code, "not-shell-wrapped");
+    } else {
+      assert.equal(res.ok, true, `expected ok for idle shell-wrapped agent case #${i}, got ${JSON.stringify(res)}`);
+    }
+  }
+
+  assert.equal(terminalStatusState({ status: { state: "WORKING" } }), "working");
+  assert.equal(isTerminalBusy({ status: "blocked" }), true);
+  assert.equal(isTerminalBusy({ status: { state: "idle" } }), false);
+  assert.equal(isLiveBackAtShell({ state: "exited", foreground: { name: "zsh" } }), false, "dead terminal must NEVER be treated as live shell");
+  assert.equal(isLiveBackAtShell({ state: "live", foreground: { name: "zsh", pid: 100 }, pid: 100 }), true);
+
+  // Command builder checks: omit cd on matching cwd, quote spaces on differing cwd, inject --no-daemon for codex
+  assert.equal(
+    buildInPlaceReconnectCommand(["agy", "--conversation", "sess-1"], "/workspace/demo-app", "/workspace/demo-app/"),
+    "agy --conversation sess-1",
+  );
+  assert.equal(
+    buildInPlaceReconnectCommand(["codex", "resume", "cx-1"], "/workspace/my repo", "/workspace/other"),
+    "cd '/workspace/my repo' && codex --no-daemon resume cx-1",
+  );
+
+  // 2. Mock hc CLI E2E tests for reconnectLiveTerminal
+  const { reconnectLiveTerminal } = await import("../overlay/mods/session-manager/session-ops.mjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sm20-hc-"));
+  const mockHc = path.join(tmp, "mock-hc");
+  const stateFile = path.join(tmp, "state.json");
+  const logFile = path.join(tmp, "calls.jsonl");
+
+  const mockScript = `#!/usr/bin/env node
+import fs from "node:fs";
+const stateFile = process.env.MOCK_HC_STATE;
+const logFile = process.env.MOCK_HC_LOG;
+const args = process.argv.slice(2);
+fs.appendFileSync(logFile, JSON.stringify(args) + "\\n");
+const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+if (args[0] === "get") {
+  st.getCount = (st.getCount || 0) + 1;
+  if (st.mode === "became-busy" && st.getCount >= 2) {
+    st.info.status = { app: "antigravity", state: "working" };
+  }
+  fs.writeFileSync(stateFile, JSON.stringify(st));
+  console.log(JSON.stringify(st.info));
+  process.exit(0);
+}
+if (args[0] === "keys") {
+  st.keyCount = (st.keyCount || 0) + 1;
+  if (st.mode === "happy" && args[2] === "ctrl+d" && st.keyCount >= 1) {
+    st.info.foreground = { name: "zsh", pid: st.info.pid, cwd: st.info.cwd };
+    st.info.status = null;
+  }
+  fs.writeFileSync(stateFile, JSON.stringify(st));
+  process.exit(0);
+}
+if (args[0] === "send") {
+  process.exit(0);
+}
+process.exit(1);
+`;
+  fs.writeFileSync(mockHc, mockScript, { mode: 0o755 });
+
+  const runCase = async (mode, info, opts = {}) => {
+    fs.writeFileSync(stateFile, JSON.stringify({ mode, info, getCount: 0, keyCount: 0 }));
+    fs.writeFileSync(logFile, "");
+    const env = { ...process.env, MOCK_HC_STATE: stateFile, MOCK_HC_LOG: logFile };
+    const res = await reconnectLiveTerminal({
+      address: info.address || "t99",
+      resumeCommand: opts.resumeCommand || ["agy", "--conversation", "sess-123"],
+      directory: opts.directory ?? "/workspace/demo-app",
+      hcBin: mockHc,
+      env,
+      sleepMs: 5,
+      allowSignals: false,
+    });
+    const calls = fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    return { res, calls };
+  };
+
+  try {
+    // Case A: working refusal -> ZERO keys, ZERO send
+    const caseA = await runCase("working", {
+      address: "t99",
+      state: "live",
+      argv: ["/bin/zsh", "-l"],
+      pid: 100,
+      cwd: "/workspace/demo-app",
+      foreground: { name: "agy", pid: 200, cwd: "/workspace/demo-app" },
+      status: { app: "antigravity", state: "working" },
+    });
+    assert.equal(caseA.res.ok, false);
+    assert.equal(caseA.res.code, "busy");
+    assert.equal(caseA.calls.filter((c) => c[0] === "keys" || c[0] === "send").length, 0, "must never send keys/send to working terminal");
+
+    // Case B: non-shell-wrapped refusal -> ZERO keys, ZERO send
+    const caseB = await runCase("raw", {
+      address: "t99",
+      state: "live",
+      argv: ["claude", "--resume", "abc"],
+      pid: 100,
+      cwd: "/workspace/demo-app",
+      foreground: { name: "claude", pid: 100, cwd: "/workspace/demo-app" },
+      status: { app: "claude", state: "idle" },
+    });
+    assert.equal(caseB.res.ok, false);
+    assert.equal(caseB.res.code, "not-shell-wrapped");
+    assert.equal(caseB.calls.filter((c) => c[0] === "keys" || c[0] === "send").length, 0);
+
+    // Case C: happy path -> EXACTLY 1 ctrl+d (NEVER sends ctrl+d to zsh!) + exact hc send
+    const caseC = await runCase("happy", {
+      address: "t99",
+      state: "live",
+      argv: ["/bin/zsh", "-l"],
+      pid: 100,
+      cwd: "/workspace/demo-app",
+      foreground: { name: "agy", pid: 200, cwd: "/workspace/demo-app" },
+      status: { app: "antigravity", state: "idle" },
+    });
+    assert.equal(caseC.res.ok, true);
+    assert.equal(caseC.res.reconnected, true);
+    const keysC = caseC.calls.filter((c) => c[0] === "keys");
+    const sendsC = caseC.calls.filter((c) => c[0] === "send");
+    assert.deepEqual(keysC, [["keys", "t99", "ctrl+d"]], "must stop sending ctrl+d immediately once back at zsh");
+    assert.deepEqual(sendsC, [["send", "t99", "agy --conversation sess-123"]]);
+
+    // Case D: mid-flight became-busy -> aborts before sending keys/send
+    const caseD = await runCase("became-busy", {
+      address: "t99",
+      state: "live",
+      argv: ["/bin/zsh", "-l"],
+      pid: 100,
+      cwd: "/workspace/demo-app",
+      foreground: { name: "agy", pid: 200, cwd: "/workspace/demo-app" },
+      status: { app: "antigravity", state: "idle" },
+    });
+    assert.equal(caseD.res.ok, false);
+    assert.equal(caseD.res.code, "became-busy");
+    assert.equal(caseD.calls.filter((c) => c[0] === "keys" || c[0] === "send").length, 0);
+
+    // Case E: exit timeout -> never sends hc send while still in agent
+    const caseE = await runCase("stuck", {
+      address: "t99",
+      state: "live",
+      argv: ["/bin/zsh", "-l"],
+      pid: 100,
+      cwd: "/workspace/demo-app",
+      foreground: { name: "agy", pid: 200, cwd: "/workspace/demo-app" },
+      status: { app: "antigravity", state: "idle" },
+    });
+    assert.equal(caseE.res.ok, false);
+    assert.equal(caseE.res.code, "exit-timeout");
+    assert.equal(caseE.calls.filter((c) => c[0] === "send").length, 0, "must never run hc send if agent did not return to shell");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 3. Host-contract assertions on overlay/mods/session-manager/main.js
+  const smSrc = fs.readFileSync(new URL("../overlay/mods/session-manager/main.js", import.meta.url), "utf8");
+  assert.ok(smSrc.includes('id("sm-d-reconnect")'), "detail panel must expose sm-d-reconnect button");
+  assert.ok(smSrc.includes('id("sm-ren-reconnect")'), "rename modal must expose sm-ren-reconnect toggle");
+  assert.ok(smSrc.includes("this.renameAutoReconnect"), "main.js must track renameAutoReconnect state");
+  assert.ok(smSrc.includes("this.reconnectingKeys"), "main.js must guard concurrent reconnects with reconnectingKeys");
+  assert.ok(smSrc.includes("isTerminalBusy("), "main.js must guard working/blocked terminals with isTerminalBusy");
+  assert.ok(smSrc.includes("reconnectLiveSession("), "main.js must define reconnectLiveSession");
+  const renModalIdx = smSrc.indexOf('id("sm-ren-reconnect")');
+  const renModalSlice = smSrc.slice(renModalIdx, renModalIdx + 700);
+  assert.ok(renModalSlice.includes("guardOverlay(cx)"), "sm-ren-reconnect toggle must use guardOverlay(cx)");
+});
+
+// SM21: Stacked-detail exit invariants on sidebar navigation & host Space/Tab switching (session-manager & scheduler)
+test("SM21: session-manager and scheduler exit stacked detail cleanly on left-menu actions and Herdr Space/Tab switches", () => {
+  const smSrc = fs.readFileSync(new URL("../overlay/mods/session-manager/main.js", import.meta.url), "utf8");
+  assert.ok(smSrc.includes("exitStackedDetail("), "session-manager must define exitStackedDetail");
+  assert.ok(smSrc.includes("this.lastHostContextKey"), "session-manager must track lastHostContextKey to exit stacked detail on Space/Tab switch");
+  const projBatchIdx = smSrc.indexOf('id("sm-proj-batch-toggle")');
+  const projBatchSlice = smSrc.slice(projBatchIdx, projBatchIdx + 1000);
+  assert.ok(projBatchSlice.includes("this.exitStackedDetail(lay.isThreePane)"), "sm-proj-batch-toggle must exit stacked detail in non-3-pane mode");
+  const batchIdx = smSrc.indexOf('id("sm-batch-toggle")');
+  const batchSlice = smSrc.slice(batchIdx, batchIdx + 900);
+  assert.ok(batchSlice.includes("this.detailKey = null;"), "sm-batch-toggle must clear detailKey when entering batch mode");
+
+  const scSrc = fs.readFileSync(new URL("../overlay/mods/scheduler/main.js", import.meta.url), "utf8");
+  assert.ok(scSrc.includes("this.lastHostContextKey"), "scheduler must track lastHostContextKey in docked narrow mode");
+  assert.ok(scSrc.includes('this.view === "runs"'), "scheduler host-switch auto-exit must only close runs detail and never discard unsaved edit drafts");
+});
+
+// SM22: Multi-machine remote management + strict user-created vs subagent vs scheduled split + remote-agent.py E2E
+test("SM22: multi-machine isolation, 4-CLI user vs subagent vs scheduled classification, and remote-agent.py E2E", async () => {
+  // 1. Multi-machine key & Space isolation
+  assert.equal(sessionItemKey({ agent: "claude", id: "s1", machine: "" }), "claude:s1");
+  assert.equal(sessionItemKey({ agent: "claude", id: "s1", machine: "remote-a" }), "remote-a:claude:s1");
+  assert.equal(liveSessionKey("", "s1"), "s1");
+  assert.equal(liveSessionKey("remote-a", "s1"), "remote-a:s1");
+
+  const spacesList = [
+    { id: "sp-local", name: "Local App", folder: "/workspace/app", active: true, machine: null },
+    { id: "sp-ra", name: "Remote A", folder: "/home/dev/proj", active: false, machine: "remote-a" },
+    { id: "sp-rb", name: "Remote B", folder: "/home/dev/proj", active: false, machine: "remote-b" },
+  ];
+  const raSpaces = buildSpacePickerItems(spacesList, null, "/home/dev/proj", "/home/dev", "remote-a");
+  assert.deepEqual(raSpaces.map((s) => s.id), ["sp-ra"], "remote-a session must ONLY list remote-a spaces");
+
+  const restoreNew = resolveRestoreTarget({
+    session: { id: "oc-1", agent: "opencode", machine: "remote-a", directory: "/home/dev/proj", title: "Remote Work" },
+    spacesList,
+    targetSpaceId: "__NEW__",
+    forceNewTab: true,
+  });
+  assert.equal(restoreNew.action, "space.new");
+  assert.equal(restoreNew.machine, "remote-a");
+
+  // Reconcile local + remote live terminals simultaneously with zero cross-talk
+  const rec = reconcileLiveTerminals({
+    includeRemote: true,
+    sessions: [
+      { id: "same-id", machine: "", agent: "opencode", title: "Local OC", directory: "/workspace/app", timestamp: "2026-12-09T10:00:00Z" },
+      { id: "same-id", machine: "remote-a", agent: "opencode", title: "Remote OC", directory: "/home/dev/proj", timestamp: "2026-12-09T10:00:00Z" },
+    ],
+    terminalsList: [
+      { address: "remote-a/t2", machine: "remote-a", state: "live", cwd: "/home/dev/proj", program: { key: "opencode" }, foreground: { argv: ["opencode", "--session", "same-id"] } },
+    ],
+    panesList: [{ pane: "p2", tab: "tb2", terminal: "remote-a/t2", cwd: "/home/dev/proj" }],
+    spacesList: [{ id: "sp-ra", name: "Remote A", machine: "remote-a", tabs: [{ id: "tb2", named: true, name: "Remote OC" }] }],
+  });
+  assert.equal(rec.liveMap.has("remote-a:same-id"), true, "remote terminal must link remote-a:same-id");
+  assert.equal(rec.liveMap.has("same-id"), false, "remote terminal must NEVER falsely mark local same-id as live");
+
+  // 2. Strict user-created vs subagent vs scheduled filtering in buildSessionRows
+  assert.equal(isScheduledSession({ id: "x", title: "[定时] 每日巡检" }), true);
+  assert.equal(isScheduledSession({ id: "job-1", title: "Normal" }, new Set(["job-1"])), true);
+  assert.equal(isScheduledSession({ id: "u-1", title: "Normal user chat" }, new Set(["job-1"])), false);
+
+  const mixed = [
+    { id: "u1", machine: "", agent: "codex", title: "User CLI", directory: "/workspace/app", timestamp: "2026-12-09T10:00:00Z", is_subagent: false, is_scheduled: false },
+    { id: "u2", machine: "remote-a", agent: "opencode", title: "Remote User", directory: "/home/dev/proj", timestamp: "2026-12-09T10:00:00Z", is_subagent: false, is_scheduled: false },
+    { id: "sub1", machine: "", agent: "codex", title: "Exec Script", directory: "/workspace/app", timestamp: "2026-12-09T10:00:00Z", is_subagent: true, is_scheduled: false },
+    { id: "sch1", machine: "", agent: "claude", title: "[定时] Daily Sync", directory: "/workspace/app", timestamp: "2026-12-09T10:00:00Z", is_subagent: false, is_scheduled: true },
+  ];
+  const defLocal = buildSessionRows({ sessions: mixed, scope: "all", selectedMachine: "", showSubagents: false, showScheduled: false });
+  assert.deepEqual(defLocal.rows.filter((r) => r.type === "session").map((r) => r.session.id), ["u1"], "default local view hides BOTH subagents and scheduled sessions");
+  assert.equal(defLocal.stats.subagentTotal, 1);
+  assert.equal(defLocal.stats.scheduledTotal, 1);
+
+  const withSched = buildSessionRows({ sessions: mixed, scope: "all", selectedMachine: "", showSubagents: false, showScheduled: true });
+  assert.deepEqual(withSched.rows.filter((r) => r.type === "session").map((r) => r.session.id).sort(), ["sch1", "u1"]);
+
+  const withSub = buildSessionRows({ sessions: mixed, scope: "all", selectedMachine: "", showSubagents: true, showScheduled: false });
+  assert.deepEqual(withSub.rows.filter((r) => r.type === "session").map((r) => r.session.id).sort(), ["sub1", "u1"]);
+
+  const allDev = buildSessionRows({ sessions: mixed, scope: "all", selectedMachine: "__ALL__", showSubagents: false, showScheduled: false });
+  assert.deepEqual(allDev.rows.filter((r) => r.type === "session").map((r) => r.session.id).sort(), ["u1", "u2"]);
+
+  // 3. Real Python 3 E2E test of overlay/mods/session-manager/remote-agent.py (index, detail, op)
+  const { execFileSync } = await import("node:child_process");
+  const { DatabaseSync } = await import("node:sqlite");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sm22-py-"));
+  const pyScript = path.resolve("overlay/mods/session-manager/remote-agent.py");
+  try {
+    // Seed OpenCode DB
+    const ocDir = path.join(tmp, ".local/share/opencode");
+    fs.mkdirSync(ocDir, { recursive: true });
+    const odb = new DatabaseSync(path.join(ocDir, "opencode.db"));
+    odb.exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, parent_id TEXT, time_updated INTEGER, time_archived INTEGER);
+              CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, data TEXT);
+              CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, type TEXT, data TEXT, time_created INTEGER);`);
+    const now = Date.now();
+    odb.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, '', ?, NULL)").run("ses_user01", "Remote User Task", "/workspace/demo-app", now);
+    odb.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, 'ses_user01', ?, NULL)").run("ses_child1", "Child Subtask", "/workspace/demo-app", now - 1000);
+    odb.prepare("INSERT INTO session_message VALUES ('m1', 'ses_user01', 'user', '{}')").run();
+    odb.prepare("INSERT INTO session_part VALUES ('p1', 'ses_user01', 'm1', 'text', ?, ?)").run(JSON.stringify({ text: "Check remote build" }), now);
+    odb.close();
+
+    // Seed Codex DB (cli + vscode + exec)
+    const cxDir = path.join(tmp, ".codex");
+    fs.mkdirSync(cxDir, { recursive: true });
+    const cdb = new DatabaseSync(path.join(cxDir, "state_5.sqlite"));
+    cdb.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, name TEXT, preview TEXT, first_user_message TEXT, rollout_path TEXT, has_user_event INTEGER, tokens_used INTEGER, updated_at INTEGER, updated_at_ms INTEGER, source TEXT, is_pinned INTEGER, archived INTEGER, archived_at INTEGER, attached_thread_parent_id TEXT);`);
+    cdb.prepare("INSERT INTO threads VALUES ('cx-cli', '/workspace/demo-app', 'User CLI', '', '', 'User CLI', '', 1, 50, ?, ?, 'cli', 0, 0, NULL, '')").run(Math.floor(now / 1000), now);
+    cdb.prepare("INSERT INTO threads VALUES ('cx-ide', '/workspace/demo-app', 'User IDE', '', '', 'User IDE', '', 1, 50, ?, ?, 'vscode', 0, 0, NULL, '')").run(Math.floor(now / 1000), now - 500);
+    cdb.prepare("INSERT INTO threads VALUES ('cx-exec', '/workspace/demo-app', 'Automated Exec', '', '', 'Automated Exec', '', 1, 50, ?, ?, 'exec', 0, 0, NULL, '')").run(Math.floor(now / 1000), now - 800);
+    cdb.close();
+
+    // Seed Claude JSONL (cli + sdk-cli)
+    const clDir = path.join(tmp, ".claude/projects/-workspace-demo-app");
+    fs.mkdirSync(clDir, { recursive: true });
+    fs.writeFileSync(path.join(clDir, "cl-user.jsonl"), JSON.stringify({ type: "user", cwd: "/workspace/demo-app", entrypoint: "claude-desktop-3p", message: { content: "Desktop user chat" } }) + "\n");
+    fs.writeFileSync(path.join(clDir, "cl-sdk.jsonl"), JSON.stringify({ type: "user", cwd: "/workspace/demo-app", entrypoint: "sdk-cli", message: { content: "Script probe" } }) + "\n");
+
+    const env = { ...process.env, HERDR_REMOTE_HOME: tmp };
+    const idxOut = JSON.parse(execFileSync("python3", [pyScript, "index", "remote-a", "200"], { encoding: "utf8", env, timeout: 10000 }));
+    assert.equal(idxOut.machine, "remote-a");
+    const byId = new Map(idxOut.sessions.map((s) => [s.id, s]));
+    assert.equal(byId.get("ses_user01")?.is_subagent, false);
+    assert.equal(byId.get("ses_child1")?.is_subagent, true);
+    assert.equal(byId.get("cx-cli")?.is_subagent, false);
+    assert.equal(byId.get("cx-ide")?.is_subagent, false, "Codex vscode source must count as user-created");
+    assert.equal(byId.get("cx-exec")?.is_subagent, true, "Codex exec source must classify as subagent");
+    assert.equal(byId.get("cl-user")?.is_subagent, false, "Claude claude-desktop-3p must count as user-created");
+    assert.equal(byId.get("cl-sdk")?.is_subagent, true, "Claude sdk-cli must classify as subagent");
+
+    // Detail check
+    const detOut = JSON.parse(execFileSync("python3", [pyScript, "detail", JSON.stringify([{ agent: "opencode", id: "ses_user01" }])], { encoding: "utf8", env, timeout: 10000 }));
+    assert.equal(detOut.results["opencode:ses_user01"]?.firstPrompt, "Check remote build");
+
+    // Op rename + archive + delete + restore check
+    const renOut = JSON.parse(execFileSync("python3", [pyScript, "op", "rename", JSON.stringify({ items: [{ agent: "opencode", id: "ses_user01" }], title: "Renamed Remote" })], { encoding: "utf8", env, timeout: 10000 }));
+    assert.equal(renOut.ok, true);
+    assert.equal(renOut.nativeSynced, true);
+    const idxAfter = JSON.parse(execFileSync("python3", [pyScript, "index", "remote-a", "200"], { encoding: "utf8", env, timeout: 10000 }));
+    assert.equal(idxAfter.sessions.find((s) => s.id === "ses_user01")?.title, "Renamed Remote");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 4. Host-contract assertions on overlay/mods/session-manager/main.js
+  const smSrc = fs.readFileSync(new URL("../overlay/mods/session-manager/main.js", import.meta.url), "utf8");
+  assert.ok(smSrc.includes('id("sm-dev-bar")'), "session-manager must render multi-machine device bar sm-dev-bar");
+  assert.ok(smSrc.includes('id("sm-f-sched")') || smSrc.includes('pill("sm-f-sched"'), "session-manager must expose peer scheduled sessions toggle sm-f-sched");
+  assert.ok(smSrc.includes("runRemotePython("), "session-manager must invoke runRemotePython for remote hosts");
+  assert.ok(smSrc.includes("machines()"), "session-manager must read connected devices from herdr machines()");
+  assert.ok(
+    smSrc.includes("cacheState.byMachine instanceof Map")
+    && smSrc.includes("cacheState.remoteHomes instanceof Map")
+    && smSrc.includes("cacheState.remoteStatus instanceof Map"),
+    "cacheState must defensively hydrate new Map fields across QuickJS hot-reloads",
+  );
 });

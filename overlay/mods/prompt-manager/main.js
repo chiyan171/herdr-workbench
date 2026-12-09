@@ -21,6 +21,7 @@ const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const CACHE_KEY = "__herdrPromptManagerCache";
 const ROW_H = 62;
 const CAT_ROW_H = 28;
+const MAX_VAR_SLOTS = 12;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
 const cacheState = (globalThis[CACHE_KEY] ??= { store: null, loaded: false, rev: 0 });
@@ -69,7 +70,8 @@ export default class PromptManager extends View {
 
     this.detailId = null;
     this.activeVariantIdx = -1; // -1 = main prompt, >=0 = variants[idx]
-    this.varInputs = new Map(); // varName -> InputState
+    this.varSlotNames = new Array(MAX_VAR_SLOTS).fill(null); // slot idx -> varName
+    this.varSlotInputs = []; // pre-allocated InputState pool (created once in init)
     this.varValues = {}; // varName -> string
 
     this.editing = null; // null | { isNew, id, kind, category, existingVariants }
@@ -112,6 +114,18 @@ export default class PromptManager extends View {
     this.edPrompt = TextareaState.new({ placeholder: "输入 Prompt 正文，支持 {{变量}} 或 【变量】 占位符…", rows: 8 });
     this.edEnVariant = TextareaState.new({ placeholder: "可选：English · Pro 专业英文变体（留空不生成）", rows: 5 });
 
+    // Pre-allocate variable fill-in InputState pool in init() (GPUI forbids InputState.new during render).
+    for (let i = 0; i < MAX_VAR_SLOTS; i++) {
+      const inp = InputState.new({ placeholder: "输入变量值…" });
+      inp.on("change", (_e, cx) => {
+        const name = this.varSlotNames[i];
+        if (!name) return;
+        this.varValues[name] = inp.value();
+        cx.notify();
+      });
+      this.varSlotInputs.push(inp);
+    }
+
     if (checking()) return;
 
     this.loadStore(cx);
@@ -137,8 +151,9 @@ export default class PromptManager extends View {
     this.edNotes?.release?.();
     this.edPrompt?.release?.();
     this.edEnVariant?.release?.();
-    for (const inp of this.varInputs.values()) inp?.release?.();
-    this.varInputs.clear();
+    for (const inp of this.varSlotInputs) inp?.release?.();
+    this.varSlotInputs = [];
+    this.varSlotNames = [];
   }
 
   rebuildPrepared({ broadcast = false } = {}) {
@@ -155,7 +170,17 @@ export default class PromptManager extends View {
     }
   }
 
-  switchScope(nextScope) {
+  exitStackedSubView(isThreePane = false) {
+    this.activeMenuId = null;
+    this.armedDelete = null;
+    if (!isThreePane) {
+      this.detailId = null;
+      this.editing = null;
+    }
+  }
+
+  switchScope(nextScope, { isThreePane = false } = {}) {
+    this.exitStackedSubView(isThreePane);
     this.scope = nextScope;
     this.categoryId = "__ALL__";
     this.tagFilter = null;
@@ -219,6 +244,7 @@ export default class PromptManager extends View {
           this.store = normalizeStore(data.store);
           this.error = null;
           this.rebuildPrepared();
+          if (this.detailId) this.syncVarSlots(this.byId.get(this.detailId));
           if (data.autoImported) {
             const ai = data.autoImported;
             notify({
@@ -251,6 +277,7 @@ export default class PromptManager extends View {
         if (data?.ok && data.store) {
           this.store = normalizeStore(data.store);
           this.rebuildPrepared({ broadcast: true });
+          if (this.detailId) this.syncVarSlots(this.byId.get(this.detailId));
           notify({
             title: "已同步 Magpie Prompt 库",
             body: `新增 ${data.added || 0} 条 · 合并更新 ${data.updated || 0} 条 · 已最新 ${data.skipped || 0} 条`,
@@ -309,7 +336,7 @@ export default class PromptManager extends View {
       this.detailId = id;
       this.activeVariantIdx = -1;
       this.varValues = {};
-      for (const inp of this.varInputs.values()) inp?.set_value?.("");
+      this.syncVarSlots(this.byId.get(id));
       this.detailScroll?.scroll_to_item?.(0);
     }
     cx.notify();
@@ -327,17 +354,13 @@ export default class PromptManager extends View {
     return renderPromptTemplate(this.getActiveText(p), this.varValues);
   }
 
-  ensureVarInput(varName) {
-    let inp = this.varInputs.get(varName);
-    if (!inp) {
-      inp = InputState.new({ placeholder: `输入 ${varName}…` });
-      inp.on("change", (_e, cx) => {
-        this.varValues[varName] = inp.value();
-        cx.notify();
-      });
-      this.varInputs.set(varName, inp);
+  syncVarSlots(p) {
+    const vars = p ? extractVariables(this.getActiveText(p)).slice(0, MAX_VAR_SLOTS) : [];
+    for (let i = 0; i < MAX_VAR_SLOTS; i++) {
+      const name = vars[i] ?? null;
+      this.varSlotNames[i] = name;
+      this.varSlotInputs[i]?.set_value?.(name ? String(this.varValues[name] ?? "") : "");
     }
-    return inp;
   }
 
   bumpUsage(p, cx) {
@@ -408,11 +431,16 @@ export default class PromptManager extends View {
 
   openNewEditor(cx) {
     const defCat = this.categoryId !== "__ALL__" ? this.categoryId : (this.store.categories[0]?.id || "general");
+    this.batchMode = false;
+    this.selectedIds.clear();
+    this.armedDelete = null;
     this.editing = {
       isNew: true,
       id: null,
       kind: this.scope === "principles" ? "principle" : "prompt",
       category: defCat,
+      archived: false,
+      wasArchived: false,
       existingVariants: [],
     };
     this.activeMenuId = null;
@@ -438,6 +466,8 @@ export default class PromptManager extends View {
       id: p.id,
       kind: p.kind || "prompt",
       category: p.category || "general",
+      archived: Boolean(p.archived),
+      wasArchived: Boolean(p.archived),
       existingVariants: otherVars,
       enLabel: enVar?.label || "English · Pro",
     };
@@ -505,6 +535,7 @@ export default class PromptManager extends View {
           kind: ed.kind,
           title,
           category: ed.category || cur.category || "general",
+          archived: Boolean(ed.archived),
           prompt,
           variants,
           when_to_use: when,
@@ -520,7 +551,9 @@ export default class PromptManager extends View {
     this.editing = null;
     this.detailId = savedId;
     this.activeVariantIdx = -1;
+    this.varValues = {};
     this.rebuildPrepared({ broadcast: true });
+    this.syncVarSlots(this.byId.get(savedId));
     cx.notify();
 
     this.persistStoreSilent(cx, () => { this.store = prevStore; });
@@ -785,6 +818,7 @@ export default class PromptManager extends View {
           .bg(isPrinciple ? tint(t.blocked, "22") : tint(t.accent, "1c"))
           .text_size(9.5).font_medium().text_color(isPrinciple ? t.blocked : t.accent).child(p.id))
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(p.title))
+        .when(p.archived && this.scope !== "archived", (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9).text_color(t.dim).child("归档")))
         .child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child(langBadge(p.lang)))
         .when(p.use_count > 0, (e) => e.child(div().flex_none().text_size(9.5).text_color(t.dim).child(`${p.use_count}次`)))
         .when(!this.batchMode, (e) => e.child(div().flex_none().w(24).h(20).flex().items_center().justify_center().rounded(4).text_size(12).text_color(activeMenu ? t.accent : t.dim).child("⋯"))))
@@ -795,12 +829,15 @@ export default class PromptManager extends View {
 
   // Virtual list category row renderer (ZERO inline event handlers per LINT-GPUI-4!)
   categoryRow(t, cat) {
-    const on = this.scope !== "archived" && this.categoryId === cat.id;
+    const on = this.categoryId === cat.id;
+    const countLabel = this.scope === "archived"
+      ? String(cat.count)
+      : (cat.archivedCount > 0 ? `${cat.count} · 归${cat.archivedCount}` : String(cat.count));
     return h_flex().w_full().min_w(0).h(CAT_ROW_H).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
       .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
       .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(cat.label))
-      .child(div().flex_none().text_size(10).text_color(t.dim).child(String(cat.count)));
+      .child(div().flex_none().text_size(10).text_color(t.dim).child(countLabel));
   }
 
   categorySidebar(t, plan, lay) {
@@ -810,7 +847,7 @@ export default class PromptManager extends View {
       return h_flex().id(`pm-sc-${id}`).h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(11.5)
         .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
         .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-        .on_click((_e, cx) => { this.switchScope(id); cx.notify(); })
+        .on_click((_e, cx) => { this.switchScope(id, { isThreePane: lay.isThreePane }); cx.notify(); })
         .child(div().flex_1().min_w(0).truncate().child(label))
         .child(div().flex_none().text_size(10).text_color(t.dim).child(String(count)));
     };
@@ -836,7 +873,8 @@ export default class PromptManager extends View {
             return out;
           }).track_scroll(this.catScroll).size_full()
             .on_item_click((catId, cx) => {
-              this.scope = "all";
+              this.exitStackedSubView(lay.isThreePane);
+              if (this.scope !== "archived") this.scope = "all";
               this.categoryId = this.categoryId === catId ? "__ALL__" : catId;
               this.planCache = null;
               this.scroll.scroll_to_item(0);
@@ -855,7 +893,7 @@ export default class PromptManager extends View {
             return h_flex().id(`pm-tg-${tf.tag}`).h(19).px(6).items_center().rounded(5).cursor_pointer().text_size(10)
               .when(on, (x) => x.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
               .when(!on, (x) => x.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover)))
-              .on_click((_e, cx) => { this.tagFilter = on ? null : tf.tag; this.planCache = null; this.scroll.scroll_to_item(0); cx.notify(); })
+              .on_click((_e, cx) => { this.exitStackedSubView(lay.isThreePane); this.tagFilter = on ? null : tf.tag; this.planCache = null; this.scroll.scroll_to_item(0); cx.notify(); })
               .child(`#${tf.tag}`);
           })))))
       .child(h_flex().flex_none().h(32).px(8).gap(6).items_center().border_t(1).border_color(t.border)
@@ -903,6 +941,11 @@ export default class PromptManager extends View {
             .child(h_flex().id("pm-ed-k-prin").h(22).px(8).items_center().rounded(5).cursor_pointer().text_size(11)
               .bg(ed.kind === "principle" ? t.selected : t.raised).text_color(ed.kind === "principle" ? t.foreground : t.muted)
               .on_click((_e, cx) => { ed.kind = "principle"; cx.notify(); }).child("思维心法")))
+          .when(Boolean(ed.wasArchived || ed.archived), (x) => x.child(h_flex().id("pm-ed-arch-toggle").h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(11).border_1()
+            .when(ed.archived, (b) => b.bg(tint(t.blocked, "18")).border_color(tint(t.blocked, "55")).text_color(t.blocked))
+            .when(!ed.archived, (b) => b.bg(tint(t.ansi2, "16")).border_color(tint(t.ansi2, "50")).text_color(t.ansi2))
+            .on_click((_e, cx) => { ed.archived = !ed.archived; cx.notify(); })
+            .child(ed.archived ? "📦 当前已归档（仅在归档中显示）· 点此恢复为活跃" : "✓ 保存后将恢复为活跃条目（点此改回已归档）")))
           .child(v_flex().gap(4)
             .child(div().text_size(11).text_color(t.muted).child("场景分类"))
             .child(h_flex().gap(5).flex_wrap().children(this.store.categories.map(catBtn))))
@@ -955,6 +998,7 @@ export default class PromptManager extends View {
           .on_click((_e, cx) => { this.detailId = null; cx.notify(); }).child("← 返回列表")))
         .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "1e")).text_size(10).font_medium().text_color(t.accent).child(p.id))
         .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(p._catLabel))
+        .when(p.archived, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("已归档")))
         .child(div().flex_1())
         .when(isThreePane, (e) => e.child(div().id("pm-d-close").px(5).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { this.detailId = null; cx.notify(); }).child("✕"))))
@@ -970,23 +1014,31 @@ export default class PromptManager extends View {
             .child(btn("pm-d-del", "删除", (cx) => this.deleteImmediate([p], cx), { danger: true, tip: "移入本地回收站（8秒内可撤销）" }))))
         // Variant switcher
         .when((p.variants || []).length > 0, (e) => e.child(h_flex().w_full().gap(4).flex_wrap().items_center()
-          .child(btn("pm-var-main", "主正文", (cx) => { this.activeVariantIdx = -1; cx.notify(); }, { on: this.activeVariantIdx === -1 }))
+          .child(btn("pm-var-main", "主正文", (cx) => { this.activeVariantIdx = -1; this.syncVarSlots(p); cx.notify(); }, { on: this.activeVariantIdx === -1 }))
           .children((p.variants || []).map((v, idx) =>
-            btn(`pm-var-${idx}`, v.label, (cx) => { this.activeVariantIdx = idx; cx.notify(); }, { on: this.activeVariantIdx === idx })))))
-        // Smart Variable Fill-in Card
-        .when(vars.length > 0, (e) => e.child(v_flex().w_full().min_w(0).p(10).gap(7).rounded(8).bg(tint(t.accent, "0c")).border_1().border_color(tint(t.accent, "38"))
-          .child(h_flex().items_center().gap(6)
-            .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.accent).child(`智能占位符填空 (${filledCount}/${vars.length})`))
-            .when(filledCount > 0, (x) => x.child(div().id("pm-vars-clear").px(5).cursor_pointer().text_size(10.5).text_color(t.dim).hover((s) => s.text_color(t.foreground))
-              .on_click((_e, cx) => {
-                this.varValues = {};
-                for (const v of vars) this.varInputs.get(v)?.set_value?.("");
-                cx.notify();
-              }).child("清空"))))
-          .children(vars.map((vName) => h_flex().w_full().min_w(0).gap(6).items_center()
-            .child(div().flex_none().w(96).truncate().text_size(11).text_color(t.muted).child(vName))
-            .child(h_flex().flex_1().min_w(0).h(24).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
-              .child(Input.new(this.ensureVarInput(vName)).flex_1().min_w(0).text_size(11.5).text_color(t.foreground)))))))
+            btn(`pm-var-${idx}`, v.label, (cx) => { this.activeVariantIdx = idx; this.syncVarSlots(p); cx.notify(); }, { on: this.activeVariantIdx === idx })))))
+        // Smart Variable Fill-in Card (uses pre-allocated InputState pool from init())
+        .when(vars.length > 0, (e) => {
+          const boundVars = vars.slice(0, MAX_VAR_SLOTS);
+          return e.child(v_flex().w_full().min_w(0).p(10).gap(7).rounded(8).bg(tint(t.accent, "0c")).border_1().border_color(tint(t.accent, "38"))
+            .child(h_flex().items_center().gap(6)
+              .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.accent).child(`智能占位符填空 (${filledCount}/${vars.length})`))
+              .when(filledCount > 0, (x) => x.child(div().id("pm-vars-clear").px(5).cursor_pointer().text_size(10.5).text_color(t.dim).hover((s) => s.text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  this.varValues = {};
+                  this.syncVarSlots(p);
+                  cx.notify();
+                }).child("清空"))))
+            .children(boundVars.map((vName, idx) => {
+              this.varSlotNames[idx] = vName;
+              const slotInput = this.varSlotInputs[idx];
+              return h_flex().w_full().min_w(0).gap(6).items_center()
+                .child(div().flex_none().w(96).truncate().text_size(11).text_color(t.muted).child(vName))
+                .child(h_flex().flex_1().min_w(0).h(24).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
+                  .when(Boolean(slotInput), (x) => x.child(Input.new(slotInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))));
+            }))
+            .when(vars.length > MAX_VAR_SLOTS, (x) => x.child(div().text_size(10.5).text_color(t.dim).child(`+${vars.length - MAX_VAR_SLOTS} 个变量超出快速填空上限，可在填入终端后补充`))));
+        })
         // Prompt Body Card
         .child(v_flex().w_full().min_w(0).p(10).gap(6).rounded(8).bg(t.raised).border_1().border_color(t.border)
           .child(h_flex().items_center().gap(6)
@@ -1064,7 +1116,12 @@ export default class PromptManager extends View {
           this.batchMode = !this.batchMode;
           this.activeMenuId = null;
           this.armedDelete = null;
-          if (!this.batchMode) this.selectedIds.clear();
+          if (this.batchMode) {
+            this.detailId = null;
+            this.editing = null;
+          } else {
+            this.selectedIds.clear();
+          }
           cx.notify();
         }).child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量")))
       .child(h_flex().id("pm-sync").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1079,15 +1136,15 @@ export default class PromptManager extends View {
       // Narrow scope & category switcher
       .when(!isWide, (e) => e
         .child(h_flex().flex_none().px(8).py(5).gap(3).border_b(1).border_color(t.border)
-          .child(pill("pm-n-all", "全部", this.scope === "all", () => this.switchScope("all"), stats.total))
-          .child(pill("pm-n-pin", "★", this.scope === "pinned", () => this.switchScope("pinned"), stats.pinnedTotal))
-          .child(pill("pm-n-rec", "常用", this.scope === "recent", () => this.switchScope("recent")))
-          .child(pill("pm-n-pr", "心法", this.scope === "principles", () => this.switchScope("principles"), stats.principlesTotal))
-          .child(pill("pm-n-ar", "归档", this.scope === "archived", () => this.switchScope("archived"), stats.archivedTotal)))
-        .when(this.scope !== "archived", (x) => x.child(h_flex().flex_none().px(8).py(4).gap(3).flex_wrap().border_b(1).border_color(t.border)
+          .child(pill("pm-n-all", "全部", this.scope === "all", () => this.switchScope("all", { isThreePane }), stats.total))
+          .child(pill("pm-n-pin", "★", this.scope === "pinned", () => this.switchScope("pinned", { isThreePane }), stats.pinnedTotal))
+          .child(pill("pm-n-rec", "常用", this.scope === "recent", () => this.switchScope("recent", { isThreePane }), stats.recentTotal))
+          .child(pill("pm-n-pr", "心法", this.scope === "principles", () => this.switchScope("principles", { isThreePane }), stats.principlesTotal))
+          .child(pill("pm-n-ar", "归档", this.scope === "archived", () => this.switchScope("archived", { isThreePane }), stats.archivedTotal)))
+        .child(h_flex().flex_none().px(8).py(4).gap(3).flex_wrap().border_b(1).border_color(t.border)
           .child(pill("pm-nc-all", "全部分类", this.categoryId === "__ALL__", () => { this.categoryId = "__ALL__"; this.planCache = null; }))
-          .children(categoryFacets.filter((c) => c.count > 0 || c.id === this.categoryId).map((c) =>
-            pill(`pm-nc-${c.id}`, c.label, this.categoryId === c.id, () => { this.categoryId = this.categoryId === c.id ? "__ALL__" : c.id; this.planCache = null; }, c.count))))))
+          .children(categoryFacets.filter((c) => c.count > 0 || (this.scope !== "archived" && c.archivedCount > 0) || c.id === this.categoryId).map((c) =>
+            pill(`pm-nc-${c.id}`, c.label, this.categoryId === c.id, () => { this.categoryId = this.categoryId === c.id ? "__ALL__" : c.id; this.planCache = null; }, this.scope !== "archived" && c.count === 0 && c.archivedCount > 0 ? `归${c.archivedCount}` : c.count)))))
       // Search & Lang/Sort bar
       .child(h_flex().flex_none().h(34).px(8).gap(5).items_center().border_b(1).border_color(t.border)
         .child(h_flex().flex_1().min_w(0).h(24).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)

@@ -416,6 +416,9 @@ test("PM11: Adversarial 500-trial property test on archive isolation, filter tot
     if (scope === "archived") {
       assert.equal(plan.items.length, plan.stats.archivedTotal);
       assert.ok(plan.items.every((p) => p.archived === true), "archived scope must only contain archived items");
+    } else if (scope === "recent") {
+      assert.equal(plan.items.length, plan.stats.recentTotal);
+      assert.ok(plan.items.every((p) => p.use_count > 0 || p.last_used_at > 0), "recent scope must only contain used items");
     } else {
       assert.ok(plan.items.every((p) => p.archived === false), `scope=${scope} must never leak archived items`);
     }
@@ -436,6 +439,8 @@ test("PM12: Host-contract invariants for prompt-manager/main.js (no exec stdin, 
   assert.ok(pmSrc.includes('pill("pm-n-ar", "归档"') && pmSrc.includes("stats.archivedTotal"), "narrow archive pill must display archivedTotal count");
   assert.ok(pmSrc.includes('setShared("prompt-manager.rev"'), "mutations must broadcast rev for sidebar <-> wide tab sync");
   assert.ok(pmSrc.includes("this.undoBanner = null;") && pmSrc.includes("onRollback()"), "save rollback must clear undoBanner");
+  assert.equal(pmSrc.includes("ensureVarInput"), false, "main.js must NEVER lazily create InputState during render()");
+  assert.ok(pmSrc.includes("this.varSlotInputs") && pmSrc.includes("syncVarSlots("), "variable fill-in inputs must use pre-allocated pool created in init()");
 });
 
 test("PM13: Magpie principle hydration preserves insight/quote/watchout/related_prompts and sync-magpie preserves local archived state", async () => {
@@ -734,4 +739,90 @@ test("PM19: 2,000-prompt x 500-query exact behavioral equivalence vs naive refer
 
   const speedup = naiveMs / Math.max(fastMs, 0.001);
   assert.ok(speedup >= 3, `Expected >=3x real speedup on 2000x500 workload, got ${speedup.toFixed(2)}x (fast=${fastMs.toFixed(2)}ms, naive=${naiveMs.toFixed(2)}ms)`);
+});
+
+test("PM20: recent scope surfaces active & archived used prompts sorted by last_used_at DESC and exits stacked detail on sidebar/batch/new actions", () => {
+  const store = normalizeStore({
+    prompts: [
+      { id: "P-01", title: "Pinned Older", category: "general", prompt: "body alpha", pinned: true, archived: false, use_count: 5, last_used_at: 1000 },
+      { id: "P-02", title: "Just Used Unpinned", category: "general", prompt: "body alpha", pinned: false, archived: false, use_count: 1, last_used_at: 5000 },
+      { id: "M-02", title: "Archived Recently Used", category: "alignment", prompt: "body alpha", pinned: false, archived: true, use_count: 3, last_used_at: 4000 },
+      { id: "P-03", title: "Count Only Legacy", category: "general", prompt: "body beta", pinned: false, archived: false, use_count: 2, last_used_at: 0 },
+      { id: "P-04", title: "Never Used", category: "general", prompt: "body alpha", pinned: true, archived: false, use_count: 0, last_used_at: 0 },
+    ],
+  });
+  const prep = preparePrompts(store);
+  const naive = { categories: prep.categories, items: prep.items, catLabelById: prep.catLabelById };
+
+  const fastRecent = buildPromptPlan(prep, { scope: "recent" });
+  const naiveRecent = buildPromptPlan(naive, { scope: "recent" });
+  assert.deepEqual(fastRecent.items.map((x) => x.id), ["P-02", "M-02", "P-01", "P-03"], "recent must sort strictly by last_used_at DESC then use_count DESC across active+archived");
+  assert.deepEqual(naiveRecent.items.map((x) => x.id), fastRecent.items.map((x) => x.id));
+  assert.equal(fastRecent.stats.recentTotal, 4);
+
+  // Search inside recent scope must also match archived used items identically on fast & naive paths
+  const fastQ = buildPromptPlan(prep, { scope: "recent", query: "archived recently" });
+  const naiveQ = buildPromptPlan(naive, { scope: "recent", query: "archived recently" });
+  assert.deepEqual(fastQ.items.map((x) => x.id), ["M-02"]);
+  assert.deepEqual(naiveQ.items.map((x) => x.id), ["M-02"]);
+
+  // Host-contract assertions on overlay/mods/prompt-manager/main.js
+  const pmSrc = fs.readFileSync(new URL("../overlay/mods/prompt-manager/main.js", import.meta.url), "utf8");
+  assert.ok(pmSrc.includes("exitStackedSubView("), "prompt-manager must define exitStackedSubView");
+  const swIdx = pmSrc.indexOf("switchScope(");
+  const swBody = pmSrc.slice(swIdx, pmSrc.indexOf("persistStoreSilent(", swIdx));
+  assert.ok(swBody.includes("this.exitStackedSubView("), "switchScope must exit stacked detail/editor in non-3-pane mode");
+  const newIdx = pmSrc.indexOf("openNewEditor(");
+  const newBody = pmSrc.slice(newIdx, pmSrc.indexOf("openEditEditor(", newIdx));
+  assert.ok(newBody.includes("this.batchMode = false;"), "openNewEditor must exit batchMode so editor opens immediately");
+  assert.ok(pmSrc.includes('pill("pm-n-rec", "常用"') && pmSrc.includes("stats.recentTotal"), "narrow recent pill must show stats.recentTotal badge");
+  assert.ok(pmSrc.includes('p.archived && this.scope !== "archived"'), "promptRow must badge archived items shown inside recent scope");
+});
+
+test("PM21: scope-aware categoryFacets reflect archived category moves immediately and editor exposes archive status toggle", () => {
+  const store = normalizeStore({
+    categories: [
+      { id: "governance", label: "工程治理", description: "" },
+      { id: "custom-scene", label: "自定义场景", description: "" },
+    ],
+    prompts: [
+      { id: "P-01", title: "Active Gov", category: "governance", prompt: "body 1", archived: false },
+      { id: "P-02", title: "Archived Moved", category: "custom-scene", prompt: "body 2", archived: true },
+      { id: "M-01", title: "Archived Moved 2", category: "custom-scene", prompt: "body 3", archived: true },
+    ],
+  });
+  const prep = preparePrompts(store);
+  const naive = { categories: prep.categories, items: prep.items, catLabelById: prep.catLabelById };
+
+  // In archived scope, custom-scene must immediately show count=2 and filter to both archived items
+  const archAllFast = buildPromptPlan(prep, { scope: "archived" });
+  const archAllNaive = buildPromptPlan(naive, { scope: "archived" });
+  assert.deepEqual(archAllFast.categoryFacets, archAllNaive.categoryFacets);
+  assert.equal(archAllFast.categoryFacets.find((c) => c.id === "custom-scene")?.count, 2);
+  assert.equal(archAllFast.categoryFacets.find((c) => c.id === "governance")?.count, 0);
+
+  const archCatFast = buildPromptPlan(prep, { scope: "archived", categoryId: "custom-scene" });
+  const archCatNaive = buildPromptPlan(naive, { scope: "archived", categoryId: "custom-scene" });
+  assert.deepEqual(archCatFast.items.map((x) => x.id).sort(), ["M-01", "P-02"]);
+  assert.deepEqual(archCatFast.items.map((x) => x.id), archCatNaive.items.map((x) => x.id));
+
+  // In active scope, custom-scene shows count=0 with archivedCount=2 so sidebar reflects archived moves
+  const actFast = buildPromptPlan(prep, { scope: "all" });
+  const actNaive = buildPromptPlan(naive, { scope: "all" });
+  assert.deepEqual(actFast.categoryFacets, actNaive.categoryFacets);
+  const csFacet = actFast.categoryFacets.find((c) => c.id === "custom-scene");
+  assert.equal(csFacet.count, 0);
+  assert.equal(csFacet.archivedCount, 2);
+
+  // Empty-result early-return path in archived scope must still return archivedCategoryFacets
+  const archEmptyFast = buildPromptPlan(prep, { scope: "archived", query: "no_such_token_xyz" });
+  const archEmptyNaive = buildPromptPlan(naive, { scope: "archived", query: "no_such_token_xyz" });
+  assert.deepEqual(archEmptyFast.categoryFacets, archEmptyNaive.categoryFacets);
+
+  // Host-contract checks on overlay/mods/prompt-manager/main.js
+  const pmSrc = fs.readFileSync(new URL("../overlay/mods/prompt-manager/main.js", import.meta.url), "utf8");
+  assert.ok(pmSrc.includes("cat.archivedCount"), "categoryRow must display archivedCount when archived prompts exist in a category");
+  assert.ok(pmSrc.includes('if (this.scope !== "archived") this.scope = "all"'), "clicking a sidebar category inside archived scope must keep archived scope");
+  assert.ok(pmSrc.includes('id("pm-ed-arch-toggle")'), "editor must expose pm-ed-arch-toggle for archived prompts");
+  assert.ok(pmSrc.includes("archived: Boolean(ed.archived)"), "saveEditor must persist toggled archived state");
 });

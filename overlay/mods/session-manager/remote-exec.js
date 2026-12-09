@@ -1,0 +1,69 @@
+// Zero-Node cached remote Python 3 runner for Herdr Session Manager.
+// Copies remote-agent.py once per content hash into ~/.cache/herdr-session-manager/ on each remote host
+// and executes it over Herdr's native `exec(..., { on: machine })` RPC channel.
+
+const REMOTE_DIR = ".cache/herdr-session-manager";
+const CHUNK_SIZE = 12000;
+const MISSING = 97;
+
+function fnv1a(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+function utf8Length(text) {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) { n += 4; i++; }
+    else n += 3;
+  }
+  return n;
+}
+
+const RUN_SH = `f=$1; n=$2; shift 2
+PY=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
+[ -x "$PY" ] || { echo "python3: not found" >&2; exit 127; }
+[ -f "$f" ] && [ "$(wc -c < "$f" | tr -d ' ')" = "$n" ] || exit ${MISSING}
+exec "$PY" "$f" "$@"`;
+
+const FIRST_SH = `mkdir -p "$(dirname "$1")" && printf %s "$2" > "$1"`;
+const MORE_SH = `printf %s "$2" >> "$1"`;
+const DONE_SH = `p=$1; f=$2; n=$3
+if [ "$(wc -c < "$p" | tr -d ' ')" != "$n" ]; then rm -f "$p"; echo "remote script size mismatch" >&2; exit 1; fi
+mv -f "$p" "$f" || exit 1
+d=$(dirname "$f")
+find "$d" -name 'remote-agent-*.py' ! -name "$(basename "$f")" -mtime +14 -exec rm -f {} + 2>/dev/null
+true`;
+
+async function copyScript(execFn, machine, text, destPath, timeout = 20000) {
+  const part = `${destPath}.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}.part`;
+  const opts = { on: machine, timeout };
+  let i = 0;
+  do {
+    let end = Math.min(i + CHUNK_SIZE, text.length);
+    const c = text.charCodeAt(end - 1);
+    if (end < text.length && c >= 0xd800 && c <= 0xdbff) end--;
+    const r = await execFn("sh", ["-c", i === 0 ? FIRST_SH : MORE_SH, "sh", part, text.slice(i, end)], opts);
+    if (r.code !== 0) throw new Error((r.stderr || "").trim().split("\n")[0] || `copy failed (${r.code})`);
+    i = end;
+  } while (i < text.length);
+  const done = await execFn("sh", ["-c", DONE_SH, "sh", part, destPath, String(utf8Length(text))], opts);
+  if (done.code !== 0) throw new Error((done.stderr || "").trim().split("\n")[0] || `finalize failed (${done.code})`);
+}
+
+export async function runRemotePython(execFn, machine, scriptText, args = [], { timeout = 20000 } = {}) {
+  const bytes = utf8Length(scriptText);
+  const destPath = `${REMOTE_DIR}/remote-agent-${fnv1a(scriptText)}-${bytes}.py`;
+  const run = () => execFn("sh", ["-c", RUN_SH, "sh", destPath, String(bytes), ...args], { on: machine, timeout });
+  const r = await run();
+  if (r.code !== MISSING) return r;
+  await copyScript(execFn, machine, scriptText, destPath, timeout);
+  return run();
+}

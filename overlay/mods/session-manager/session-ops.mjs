@@ -3,11 +3,169 @@
 // Persists overrides.json atomically + best-effort native store sync + safe trash move on delete.
 // Usage: node session-ops.mjs <overridesPath> <cachePath> <action> <jsonPayload>
 
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { cleanSessionTitle, sessionItemKey } from "./core.js";
+import { promisify } from "node:util";
+import {
+  buildInPlaceReconnectCommand, canReconnectLiveTerminal, cleanSessionTitle,
+  isLiveBackAtShell, isTerminalBusy, sessionItemKey,
+} from "./core.js";
+
+const execFileAsync = promisify(execFile);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function buildSafeEnv(homeDir = os.homedir(), baseEnv = process.env) {
+  const extra = `/opt/homebrew/bin:/usr/local/bin:${homeDir}/.cargo/bin:${homeDir}/.local/bin:/usr/bin:/bin`;
+  const cur = baseEnv?.PATH || "";
+  return { ...baseEnv, PATH: cur ? `${cur}:${extra}` : extra };
+}
+
+export async function reconnectLiveTerminal({
+  address,
+  resumeCommand,
+  directory = "",
+  machine = "",
+  allowRemote = false,
+  hcBin = "hc",
+  homeDir = os.homedir(),
+  env = null,
+  sleepMs = null,
+  allowSignals = true,
+} = {}) {
+  const addr = String(address ?? "").trim();
+  const isRemoteAddr = addr.includes("/");
+  if (!addr || (isRemoteAddr && !allowRemote)) {
+    return {
+      ok: false,
+      reconnected: false,
+      code: isRemoteAddr ? "remote" : "not-live",
+      reason: isRemoteAddr ? "暂不支持对远端主机终端执行自动重连" : "目标终端地址无效",
+      address: addr,
+    };
+  }
+  const canUseSignals = allowSignals && !isRemoteAddr;
+  if (!Array.isArray(resumeCommand) || !resumeCommand.length) {
+    return {
+      ok: false,
+      reconnected: false,
+      code: "no-resume-command",
+      reason: "该会话尚未生成可恢复命令，请先发送一条消息后再试",
+      address: addr,
+    };
+  }
+
+  const runEnv = env || buildSafeEnv(homeDir);
+  const hcExec = async (args, timeoutMs = 4000) => {
+    try {
+      const { stdout, stderr } = await execFileAsync(hcBin, args, { timeout: timeoutMs, env: runEnv });
+      return { code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
+    } catch (e) {
+      return {
+        code: typeof e?.code === "number" ? e.code : 1,
+        stdout: String(e?.stdout ?? ""),
+        stderr: String(e?.stderr ?? e?.message ?? ""),
+      };
+    }
+  };
+  const hcGet = async () => {
+    const r = await hcExec(["get", addr, "--json"], 4000);
+    if (r.code !== 0) return null;
+    try { return JSON.parse(r.stdout); } catch { return null; }
+  };
+
+  let info = await hcGet();
+  const sessionStub = { resume_command: resumeCommand, directory, machine };
+  const initialCheck = canReconnectLiveTerminal(info, sessionStub, { allowRemote });
+  if (!initialCheck.ok) {
+    return { ok: false, reconnected: false, code: initialCheck.code, reason: initialCheck.reason, address: addr };
+  }
+
+  const cmd = buildInPlaceReconnectCommand(resumeCommand, directory, info.foreground?.cwd || info.cwd || "");
+  if (!cmd) {
+    return { ok: false, reconnected: false, code: "no-resume-command", reason: "恢复命令为空", address: addr };
+  }
+
+  const steps = [
+    { key: "ctrl+d", wait: 350 },
+    { key: "ctrl+d", wait: 900 },
+    { key: "ctrl+c", wait: 250 },
+    { key: "ctrl+c", wait: 900 },
+  ];
+
+  let exited = false;
+  for (const step of steps) {
+    info = await hcGet();
+    if (!info || info.state !== "live") {
+      return { ok: false, reconnected: false, code: "terminal-closed", reason: "终端已关闭，已中止重连", address: addr };
+    }
+    if (isLiveBackAtShell(info)) {
+      exited = true;
+      break;
+    }
+    if (isTerminalBusy(info)) {
+      return { ok: false, reconnected: false, code: "became-busy", reason: "检测到会话开始执行任务，已安全中止重连", address: addr };
+    }
+    const preCheck = canReconnectLiveTerminal(info, sessionStub, { allowRemote });
+    if (!preCheck.ok) {
+      return { ok: false, reconnected: false, code: preCheck.code, reason: preCheck.reason, address: addr };
+    }
+    await hcExec(["keys", addr, step.key], 3000);
+    await sleep(sleepMs !== null ? sleepMs : step.wait);
+    info = await hcGet();
+    if (isLiveBackAtShell(info)) {
+      exited = true;
+      break;
+    }
+  }
+
+  if (!exited && canUseSignals) {
+    info = await hcGet();
+    if (info && isLiveBackAtShell(info)) {
+      exited = true;
+    } else if (
+      info
+      && canReconnectLiveTerminal(info, sessionStub, { allowRemote }).ok
+      && info.foreground?.pid
+      && info.pid
+      && info.foreground.pid !== info.pid
+    ) {
+      try { process.kill(info.foreground.pid, "SIGINT"); } catch {}
+      await sleep(sleepMs !== null ? sleepMs : 700);
+      info = await hcGet();
+      if (isLiveBackAtShell(info)) exited = true;
+    }
+  }
+
+  if (!exited) {
+    info = await hcGet();
+    if (isLiveBackAtShell(info)) exited = true;
+  }
+  if (!exited) {
+    return {
+      ok: false,
+      reconnected: false,
+      code: "exit-timeout",
+      reason: "等待 CLI 退出超时，未发送恢复命令（请手动退出后重开）",
+      address: addr,
+    };
+  }
+
+  const sendRes = await hcExec(["send", addr, cmd], 5000);
+  if (sendRes.code !== 0) {
+    return {
+      ok: false,
+      reconnected: false,
+      code: "send-failed",
+      reason: sendRes.stderr.trim() || "发送恢复命令失败",
+      address: addr,
+      command: cmd,
+    };
+  }
+  return { ok: true, reconnected: true, code: "ok", reason: "", address: addr, command: cmd };
+}
 
 let sqliteMod = null;
 async function getSqlite() {
@@ -47,12 +205,91 @@ async function runSqliteWrite(dbPath, sql, params) {
   let db = null;
   try {
     db = new sqlite.DatabaseSync(dbPath);
+    db.exec("PRAGMA busy_timeout = 3000;");
     db.prepare(sql).run(...params);
     return true;
   } catch {
     return false;
   } finally {
     try { db?.close(); } catch {}
+  }
+}
+
+function escapePbtxtString(str) {
+  return String(str ?? "")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n");
+}
+
+export function updateAgyAnnotationTitle(homeDir, id, nextTitle) {
+  if (!homeDir || !id) return false;
+  const annDir = path.join(homeDir, ".gemini/antigravity-cli/annotations");
+  const fp = path.join(annDir, `${id}.pbtxt`);
+  try {
+    let raw = fs.existsSync(fp) ? fs.readFileSync(fp, "utf8") : "";
+    const titleRe = /\btitle\s*:\s*"(?:\\.|[^"\\])*"\s*/g;
+    if (nextTitle) {
+      const replacement = `title:"${escapePbtxtString(nextTitle)}"`;
+      if (titleRe.test(raw)) {
+        raw = raw.replace(/\btitle\s*:\s*"(?:\\.|[^"\\])*"/, replacement);
+      } else {
+        const trimmed = raw.trim();
+        raw = trimmed ? `${replacement}  ${trimmed}\n` : `${replacement}\n`;
+      }
+    } else {
+      raw = raw.replace(titleRe, "").replace(/[ \t]{3,}/g, "  ").trim();
+      if (raw) raw += "\n";
+    }
+    fs.mkdirSync(annDir, { recursive: true });
+    const tmp = `${fp}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
+    fs.writeFileSync(tmp, raw, "utf8");
+    fs.renameSync(tmp, fp);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function appendCodexSessionIndex(homeDir, id, nextTitle) {
+  if (!homeDir || !id) return false;
+  const idxPath = path.join(homeDir, ".codex/session_index.jsonl");
+  try {
+    fs.mkdirSync(path.dirname(idxPath), { recursive: true });
+    fs.appendFileSync(
+      idxPath,
+      JSON.stringify({ id, thread_name: String(nextTitle ?? ""), updated_at: new Date().toISOString() }) + "\n",
+      "utf8",
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function updateAgyLiveApi(id, nextTitle) {
+  const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  if (!addr || !csrf || !id) return false;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1500);
+  try {
+    const res = await fetch(`http://${addr}/product.v1.ConversationService/UpdateConversation`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrf,
+      },
+      body: JSON.stringify({ conversationId: id, annotations: { title: String(nextTitle ?? "") } }),
+      signal: ctrl.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -77,6 +314,9 @@ export async function applySessionOp({
   payload = {},
   homeDir = os.homedir(),
 } = {}) {
+  if (action === "reconnect") {
+    return reconnectLiveTerminal({ ...payload, homeDir });
+  }
   const ov = readJson(overridesPath, { titles: {}, archived: {}, deleted: {}, pinned: {}, deletedMeta: {} });
   ov.titles ??= {};
   ov.archived ??= {};
@@ -90,6 +330,8 @@ export async function applySessionOp({
   const trashBatchDir = path.join(trashBase, String(now));
   const movedTrashFiles = [];
   let affected = 0;
+  let nativeSynced = false;
+  let nativeLiveApi = false;
 
   for (const item of items) {
     if (!item?.id || !item?.agent) continue;
@@ -108,14 +350,22 @@ export async function applySessionOp({
         if (fp) {
           try {
             fs.appendFileSync(fp, JSON.stringify({ type: "custom-title", customTitle: nextTitle, sessionId: id }) + "\n", "utf8");
+            nativeSynced = true;
           } catch {}
         }
       } else if (agent === "codex") {
-        await runSqliteWrite(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET name = ? WHERE id = ?", [nextTitle, id]);
+        const dbOk = await runSqliteWrite(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET name = ? WHERE id = ?", [nextTitle, id]);
+        const idxOk = appendCodexSessionIndex(homeDir, id, nextTitle);
+        if (dbOk || idxOk) nativeSynced = true;
       } else if (agent === "antigravity") {
-        await runSqliteWrite(path.join(homeDir, ".gemini/antigravity-cli/conversation_summaries.db"), "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?", [nextTitle, id]);
+        const pbOk = updateAgyAnnotationTitle(homeDir, id, nextTitle);
+        const dbOk = await runSqliteWrite(path.join(homeDir, ".gemini/antigravity-cli/conversation_summaries.db"), "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?", [nextTitle, id]);
+        const apiOk = await updateAgyLiveApi(id, nextTitle);
+        if (pbOk || dbOk || apiOk) nativeSynced = true;
+        if (apiOk) nativeLiveApi = true;
       } else if (agent === "opencode") {
-        await runSqliteWrite(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET title = ? WHERE id = ?", [nextTitle, id]);
+        const dbOk = await runSqliteWrite(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET title = ? WHERE id = ?", [nextTitle, id]);
+        if (dbOk) nativeSynced = true;
       }
     } else if (action === "archive") {
       ov.archived[key] = now;
@@ -214,7 +464,7 @@ export async function applySessionOp({
     }
   }
 
-  return { ok: true, action, affected, movedTrashFiles };
+  return { ok: true, action, affected, movedTrashFiles, nativeSynced, nativeLiveApi };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

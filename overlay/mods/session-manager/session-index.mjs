@@ -21,12 +21,13 @@ import {
   extractCodexMetaFromLines,
   isAutomatedHelperPrompt,
   isEphemeralDir,
+  isScheduledSession,
   isSlashControlCommand,
 } from "./core.js";
 
 const HOME = os.homedir();
-const CLAUDE_PARSER_VER = 5;
-const INDEX_PARSER_VER = 4;
+const CLAUDE_PARSER_VER = 6;
+const INDEX_PARSER_VER = 5;
 let sqliteMod = null;
 async function getSqlite() {
   if (sqliteMod !== null) return sqliteMod;
@@ -47,6 +48,7 @@ export function computeSourceFingerprint(homeDir = HOME, appHomeDir = "") {
   const parts = [
     statKey(path.join(homeDir, ".gemini/antigravity-cli/conversation_summaries.db")),
     statKey(path.join(homeDir, ".gemini/antigravity-cli/conversation_summaries.db-wal")),
+    statKey(path.join(homeDir, ".gemini/antigravity-cli/annotations")),
     statKey(path.join(homeDir, ".codex/state_5.sqlite")),
     statKey(path.join(homeDir, ".codex/state_5.sqlite-wal")),
     statKey(path.join(homeDir, ".codex/session_index.jsonl")),
@@ -59,6 +61,8 @@ export function computeSourceFingerprint(homeDir = HOME, appHomeDir = "") {
   if (appHomeDir) {
     parts.push(statKey(path.join(appHomeDir, "data/session-park/parked.json")));
     parts.push(statKey(path.join(appHomeDir, "data/session-manager/overrides.json")));
+    parts.push(statKey(path.join(appHomeDir, "data/scheduler/jobs.json")));
+    parts.push(statKey(path.join(appHomeDir, "data/scheduler/runs")));
   }
   const claudeDir = path.join(homeDir, ".claude/projects");
   try {
@@ -134,7 +138,52 @@ function toIsoTimestamp(val) {
   return Number.isFinite(parsed) ? new Date(parsed).toISOString() : s;
 }
 
-async function readAgySqlite(homeDir, limit) {
+function readAgyAnnotationTitle(homeDir, id) {
+  const fp = path.join(homeDir, ".gemini/antigravity-cli/annotations", `${id}.pbtxt`);
+  if (!fs.existsSync(fp)) return "";
+  try {
+    const raw = fs.readFileSync(fp, "utf8");
+    const m = /\btitle\s*:\s*"((?:\\.|[^"\\])*)"/.exec(raw);
+    if (!m?.[1]) return "";
+    return m[1].replace(/\\([\\"rn])/g, (_, ch) => (ch === "n" ? "\n" : ch === "r" ? "\r" : ch)).trim();
+  } catch {
+    return "";
+  }
+}
+
+function readScheduledSessionIds(appHomeDir) {
+  const ids = new Set();
+  if (!appHomeDir) return ids;
+  const jobsFile = path.join(appHomeDir, "data/scheduler/jobs.json");
+  if (fs.existsSync(jobsFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(jobsFile, "utf8"));
+      const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.jobs) ? parsed.jobs : []);
+      for (const j of arr) {
+        if (j?.sessionId) ids.add(String(j.sessionId).trim());
+      }
+    } catch {}
+  }
+  const runsDir = path.join(appHomeDir, "data/scheduler/runs");
+  if (fs.existsSync(runsDir)) {
+    try {
+      for (const f of fs.readdirSync(runsDir)) {
+        if (!f.endsWith(".jsonl")) continue;
+        const text = fs.readFileSync(path.join(runsDir, f), "utf8");
+        for (const l of text.split("\n")) {
+          if (!l || l.charCodeAt(0) !== 123 || !l.includes('"sessionId"')) continue;
+          try {
+            const o = JSON.parse(l);
+            if (o?.sessionId) ids.add(String(o.sessionId).trim());
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+  return ids;
+}
+
+async function readAgySqlite(homeDir, limit, scheduledIds = null) {
   const dbPath = path.join(homeDir, ".gemini/antigravity-cli/conversation_summaries.db");
   const subIds = new Set();
   const sessions = [];
@@ -150,17 +199,31 @@ async function readAgySqlite(homeDir, limit) {
         if (parentRows[i]?.conversation_id) subIds.add(String(parentRows[i].conversation_id));
       }
     } catch {}
-    const rows = db.prepare(
-      "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?",
-    ).all(limit);
+    let rows = [];
+    try {
+      rows = db.prepare(
+        "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id, nesting_depth, source, agent_name, battle_id FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?",
+      ).all(limit);
+    } catch {
+      rows = db.prepare(
+        "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?",
+      ).all(limit);
+    }
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       const id = String(r.conversation_id || "").trim();
       if (!id) continue;
+      const srcStr = String(r.source || "").trim();
+      const agentName = String(r.agent_name || "").trim();
+      const battleId = String(r.battle_id || "").trim();
+      const isNonInteractiveSrc = Boolean(srcStr && /^(?:exec|acp|sdk|subagent|swarm|cron|bot|headless|batch)/i.test(srcStr));
       const isSub = Boolean(
         subIds.has(id)
         || (r.parent_conversation_id && String(r.parent_conversation_id).trim())
-        || Number(r.nesting_depth) > 0,
+        || Number(r.nesting_depth) > 0
+        || agentName
+        || battleId
+        || isNonInteractiveSrc,
       );
       if (isSub) subIds.add(id);
       let dir = "";
@@ -168,7 +231,8 @@ async function readAgySqlite(homeDir, limit) {
         const uris = JSON.parse(String(r.workspace_uris || "[]"));
         if (Array.isArray(uris) && uris.length) dir = decodeFileUri(uris[0]);
       } catch {}
-      const rawTitle = String(r.title || "").trim();
+      const annTitle = readAgyAnnotationTitle(homeDir, id);
+      const rawTitle = annTitle || String(r.title || "").trim();
       const rawPreview = String(r.preview || "").trim();
       const dbTitle = cleanSessionTitle(rawTitle, "");
       const cleanPreview = cleanSessionTitle(rawPreview, "");
@@ -177,8 +241,10 @@ async function readAgySqlite(homeDir, limit) {
       const display = dbTitle || cleanPreview || fallbackFromLog || id;
       const isHelper = isAutomatedHelperPrompt(rawTitle) || isAutomatedHelperPrompt(rawPreview);
       const isEmpty = !dbTitle && !cleanPreview && !fallbackFromLog && stepCount <= 0;
+      const isScheduled = isScheduledSession({ id, title: display, original_title: rawTitle || rawPreview }, scheduledIds);
       sessions.push({
         id,
+        machine: "",
         agent: "antigravity",
         title: display,
         db_title: dbTitle || cleanPreview || fallbackFromLog,
@@ -190,7 +256,8 @@ async function readAgySqlite(homeDir, limit) {
         message_count: stepCount,
         pinned: false,
         hidden: false,
-        is_subagent: isSub || isEphemeralDir(dir) || isHelper,
+        is_scheduled: isScheduled,
+        is_subagent: isScheduled ? false : (isSub || isEphemeralDir(dir) || isHelper),
         is_empty: isEmpty,
         forked_from: null,
         resume_command: ["agy", "--conversation", id],
@@ -215,7 +282,10 @@ function readCodexSidecars(homeDir) {
           const obj = JSON.parse(l);
           const id = String(obj.id || "").trim();
           const name = String(obj.thread_name || "").trim();
-          if (id && name) idxMap.set(id, name);
+          if (id) {
+            if (name) idxMap.set(id, name);
+            else if (Object.prototype.hasOwnProperty.call(obj, "thread_name")) idxMap.delete(id);
+          }
         } catch {}
       }
     } catch {}
@@ -266,7 +336,7 @@ function parseCodexRollout(rolloutPath) {
   }
 }
 
-async function readCodexSqlite(homeDir, limit, includeHidden) {
+async function readCodexSqlite(homeDir, limit, includeHidden, scheduledIds = null) {
   const dbPath = path.join(homeDir, ".codex/state_5.sqlite");
   const subIds = new Set();
   const sessions = [];
@@ -291,11 +361,12 @@ async function readCodexSqlite(homeDir, limit, includeHidden) {
       const r = rows[i];
       const id = String(r.id || "").trim();
       if (!id) continue;
-      const src = String(r.source || "").toLowerCase();
+      const src = String(r.source || "").trim().toLowerCase();
+      const isUserSource = src === "" || src === "cli" || src === "vscode";
       const isSub = Boolean(
         subIds.has(id)
         || (r.attached_thread_parent_id && String(r.attached_thread_parent_id).trim())
-        || src.includes("subagent"),
+        || !isUserSource,
       );
       if (isSub) subIds.add(id);
       let dir = String(r.cwd || "").trim() || homeDir;
@@ -325,8 +396,10 @@ async function readCodexSqlite(homeDir, limit, includeHidden) {
 
       const isHelper = isAutomatedHelperPrompt(rawTitle || rawPreview || firstMsg || rolloutUser);
       const isEmpty = !bestTitle && hasUserEvent <= 0 && tokensUsed <= 0 && !histText;
+      const isScheduled = isScheduledSession({ id, title: bestTitle || id, original_title: explicitName || idxName || rawTitle }, scheduledIds);
       sessions.push({
         id,
+        machine: "",
         agent: "codex",
         title: bestTitle || id,
         db_title: bestTitle,
@@ -338,7 +411,8 @@ async function readCodexSqlite(homeDir, limit, includeHidden) {
         message_count: 0,
         pinned: Boolean(r.is_pinned),
         hidden: Boolean(r.archived),
-        is_subagent: isSub || isEphemeralDir(dir) || isHelper,
+        is_scheduled: isScheduled,
+        is_subagent: isScheduled ? false : (isSub || isEphemeralDir(dir) || isHelper),
         is_empty: isEmpty,
         forked_from: null,
         resume_command: ["codex", "--no-daemon", "resume", id],
@@ -350,7 +424,7 @@ async function readCodexSqlite(homeDir, limit, includeHidden) {
   return { sessions, subIds };
 }
 
-async function readOpenCodeSqlite(homeDir, limit, includeHidden) {
+async function readOpenCodeSqlite(homeDir, limit, includeHidden, scheduledIds = null) {
   const dbPath = path.join(homeDir, ".local/share/opencode/opencode.db");
   const subIds = new Set();
   const sessions = [];
@@ -407,8 +481,10 @@ async function readOpenCodeSqlite(homeDir, limit, includeHidden) {
         }
       }
       const isHelper = isAutomatedHelperPrompt(rawTitle || recoveredTitle);
+      const isScheduled = isScheduledSession({ id, title: dbTitle || id, original_title: rawTitle || recoveredTitle }, scheduledIds);
       sessions.push({
         id,
+        machine: "",
         agent: "opencode",
         title: dbTitle || id,
         db_title: dbTitle,
@@ -420,7 +496,8 @@ async function readOpenCodeSqlite(homeDir, limit, includeHidden) {
         message_count: 0,
         pinned: false,
         hidden: archived,
-        is_subagent: isSub || isEphemeralDir(dir) || isHelper,
+        is_scheduled: isScheduled,
+        is_subagent: isScheduled ? false : (isSub || isEphemeralDir(dir) || isHelper),
         is_empty: isEmpty,
         forked_from: null,
         resume_command: ["opencode", dir, "--session", id],
@@ -489,7 +566,7 @@ function parseClaudeJsonl(fullPath, size, histEntry) {
   }
 }
 
-function readClaudeIncremental(homeDir, prevClaudeCache = {}) {
+function readClaudeIncremental(homeDir, prevClaudeCache = {}, scheduledIds = null) {
   const claudeDir = path.join(homeDir, ".claude/projects");
   const nextCache = {};
   const subIds = new Set();
@@ -535,9 +612,15 @@ function readClaudeIncremental(homeDir, prevClaudeCache = {}) {
       const fallbackTitle = cleanSessionTitle(rec.firstUser || hist?.firstPrompt || hist?.lastPrompt || "", "");
       const display = dbTitle || fallbackTitle || id;
       const isHelper = isAutomatedHelperPrompt(rec.customTitle || rec.firstUser || "");
+      const ep = String(rec.entrypoint || "").trim().toLowerCase();
+      const isNonUserEntrypoint = Boolean(ep && ep !== "cli" && ep !== "claude-desktop-3p" && ep !== "desktop");
       const isEmpty = !rec.hasRealUser && !dbTitle && !fallbackTitle;
+      const isScheduled = isScheduledSession({ id, title: display, original_title: rec.customTitle || rec.firstUser || hist?.firstPrompt || "" }, scheduledIds);
+      const isSub = Boolean(rec.isSidechain || isNonUserEntrypoint || isEphemeralDir(dir) || isHelper);
+      if (isSub && !isScheduled) subIds.add(id);
       sessions.push({
         id,
+        machine: "",
         agent: "claude",
         title: display,
         db_title: dbTitle || fallbackTitle,
@@ -549,7 +632,8 @@ function readClaudeIncremental(homeDir, prevClaudeCache = {}) {
         message_count: 0,
         pinned: false,
         hidden: false,
-        is_subagent: Boolean(rec.isSidechain || isEphemeralDir(dir) || isHelper),
+        is_scheduled: isScheduled,
+        is_subagent: isScheduled ? false : isSub,
         is_empty: isEmpty,
         forked_from: null,
         resume_command: ["claude", "--dangerously-skip-permissions", "--resume", id],
@@ -603,12 +687,13 @@ export async function collectSessions({
   }
 
   // Always collect archived sessions too so UI can show exact archived count & browse/unarchive seamlessly.
+  const scheduledIds = readScheduledSessionIds(appHomeDir);
   const [agy, codex, oc] = await Promise.all([
-    readAgySqlite(homeDir, max),
-    readCodexSqlite(homeDir, max, true),
-    readOpenCodeSqlite(homeDir, max, true),
+    readAgySqlite(homeDir, max, scheduledIds),
+    readCodexSqlite(homeDir, max, true, scheduledIds),
+    readOpenCodeSqlite(homeDir, max, true, scheduledIds),
   ]);
-  const claude = readClaudeIncremental(homeDir, prevMeta?.claudeFiles || {});
+  const claude = readClaudeIncremental(homeDir, prevMeta?.claudeFiles || {}, scheduledIds);
 
   const byKey = new Map();
   const mergeList = (arr) => {

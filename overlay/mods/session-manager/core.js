@@ -22,6 +22,32 @@ export function agentMeta(agentId) {
   return AGENT_META[key] ?? { label: agentId || "Agent", badge: (agentId || "CLI").slice(0, 6), colorKey: "muted" };
 }
 
+export function normalizeMachine(m) {
+  const s = String(m ?? "").trim();
+  return s;
+}
+
+export function liveSessionKey(machine, id) {
+  const m = normalizeMachine(machine);
+  const sid = String(id ?? "");
+  return m ? `${m}:${sid}` : sid;
+}
+
+export function extractTerminalMachine(term) {
+  if (!term) return "";
+  if (term.machine) return normalizeMachine(term.machine);
+  const addr = String(term.address ?? term.id ?? "");
+  const slash = addr.indexOf("/");
+  return slash > 0 ? normalizeMachine(addr.slice(0, slash)) : "";
+}
+
+function isLiveInSet(liveSet, session) {
+  if (!liveSet || !session?.id) return false;
+  const lk = liveSessionKey(session.machine, session.id);
+  if (liveSet.has(lk)) return true;
+  return !normalizeMachine(session.machine) && liveSet.has(session.id);
+}
+
 export function normalizeDir(p) {
   const s = String(p ?? "").trim();
   if (!s) return "";
@@ -86,7 +112,8 @@ const OPENCODE_ID_RE = /^ses_[A-Za-z0-9_-]{6,}$/;
 const BARE_SLASH_CMD_RE = /^\/[A-Za-z0-9_.:-]+$/;
 const SLASH_CONTROL_CMD_RE = /^\/(?:model|effort|plan|clear|compact|context|usage|stats|help|resume|exit|quit|status|cost|login|logout|config|vim|memory|mcp|hooks|agents|skills|init|review|bug|doctor|permissions|ide|terminal-setup|upgrade|fast|reload-skills|reload-plugins)(?:\s+\S+)?$/i;
 const PLACEHOLDER_TITLE_RE = /^(?:new\s+session(?:\s*[-–—].*)?|new\s+chat|untitled(?:\s+session|\s+chat)?|未命名会话)$/i;
-const AUTOMATED_HELPER_RE = /^(?:You\s+write\s+git\s+commit\s+messages\b|Generate\s+a\s+concise\s+title\b)/i;
+const AUTOMATED_HELPER_RE = /^(?:You\s+write\s+git\s+commit\s+messages\b|Generate\s+a\s+concise\s+title\b|You\s+are\s+an\s+independent\s+strict\b|Reply\s+with\s+(?:only|exactly)\b|Output\s+only\s*:|Use\s+Bash\s+to\s+run\s+exactly\b|Look\s+around:\s*find\s+what\s+is\s+waiting\s+on\s+your\s+owner\b)/i;
+const SCHEDULED_TITLE_RE = /^(?:\[定时\]|\[(?:cron|sched|scheduled)\]|定时任务\s*[:：]|Scheduled\s+task\b)/i;
 
 export function isRawSessionId(text) {
   const t = String(text ?? "").trim();
@@ -103,12 +130,20 @@ export function isAutomatedHelperPrompt(text) {
   return Boolean(t && AUTOMATED_HELPER_RE.test(t));
 }
 
+export function isScheduledSession(session, scheduledIdSet = null) {
+  if (!session) return false;
+  if (session.is_scheduled) return true;
+  if (session.id && scheduledIdSet?.has?.(session.id)) return true;
+  const raw = String(session.original_title || session.title || "").trim();
+  return Boolean(raw && SCHEDULED_TITLE_RE.test(raw));
+}
+
 export function isEphemeralDir(dir) {
   const s = String(dir ?? "");
   if (!s) return false;
   if (/^\/(?:private\/)?tmp(?:\/|$)/.test(s)) return true;
   if (/^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T(?:\/|$)/.test(s)) return true;
-  if (/ablation-runs|\/worktrees\/|BLIND-\d+|magpie-agy-models-|better-paseo-title-helper/i.test(s)) return true;
+  if (/ablation-runs|\/worktrees\/|BLIND-\d+|magpie-agy-models-|better-paseo-title-helper|\/\.orca\/bots(?:\/|$)|\/\.herdr\/bots(?:\/|$)|\/codex-[^/]*(?:audit|smoke)/i.test(s)) return true;
   return false;
 }
 
@@ -187,6 +222,7 @@ export function extractClaudeMetaFromLines(rawText, histEntry = null) {
   let summary = "";
   let lastPrompt = "";
   let firstUser = "";
+  let entrypoint = "";
   let isSidechain = false;
   const text = String(rawText ?? "");
   let start = 0;
@@ -202,11 +238,12 @@ export function extractClaudeMetaFromLines(rawText, histEntry = null) {
 
     const hasTitle = line.includes('"custom-title"') || line.includes('"ai-title"') || line.includes('"summary"') || line.includes('"last-prompt"');
     const needCwd = !cwd && line.includes('"cwd":"');
+    const needEntrypoint = !entrypoint && line.includes('"entrypoint":"');
     const needUser = !firstUser && line.includes('"type":"user"');
-    if (!hasTitle && !needCwd && !needUser) continue;
+    if (!hasTitle && !needCwd && !needEntrypoint && !needUser) continue;
 
     // Fast path for huge lines when we only need cwd
-    if (!hasTitle && !needUser && needCwd && line.length > 8192) {
+    if (!hasTitle && !needUser && !needEntrypoint && needCwd && line.length > 8192) {
       const m = /"cwd":"((?:\\.|[^"\\])+)"/.exec(line);
       if (m?.[1]) {
         try { cwd = JSON.parse(`"${m[1]}"`); } catch { cwd = m[1]; }
@@ -217,8 +254,9 @@ export function extractClaudeMetaFromLines(rawText, histEntry = null) {
     try {
       const obj = JSON.parse(line);
       if (!cwd && obj.cwd) cwd = String(obj.cwd);
+      if (!entrypoint && obj.entrypoint) entrypoint = String(obj.entrypoint);
       if (obj.isSidechain === true) isSidechain = true;
-      if (obj.type === "custom-title" && obj.customTitle) customTitle = String(obj.customTitle);
+      if (obj.type === "custom-title" && typeof obj.customTitle === "string") customTitle = obj.customTitle.trim();
       else if (obj.type === "ai-title" && obj.aiTitle) aiTitle = String(obj.aiTitle);
       else if (obj.type === "summary" && obj.summary) summary = String(obj.summary);
       else if (obj.type === "last-prompt" && obj.lastPrompt) {
@@ -246,7 +284,7 @@ export function extractClaudeMetaFromLines(rawText, histEntry = null) {
   const validHistLast = histEntry?.lastPrompt && !isSlashControlCommand(histEntry.lastPrompt) ? String(histEntry.lastPrompt).trim() : "";
   const bestFallback = validHistFirst || firstUser || lastPrompt || validHistLast;
   const hasRealUser = Boolean(bestDbTitle || firstUser || lastPrompt || validHistFirst || validHistLast);
-  return { cwd: finalCwd, customTitle: bestDbTitle, firstUser: bestFallback, isSidechain, hasRealUser };
+  return { cwd: finalCwd, customTitle: bestDbTitle, firstUser: bestFallback, isSidechain, hasRealUser, entrypoint };
 }
 
 // Fast, zero-dependency Codex rollout JSONL metadata extractor.
@@ -294,7 +332,10 @@ export function extractCodexMetaFromLines(rawText) {
 }
 
 export function sessionItemKey(s) {
-  return s ? `${String(s.agent ?? "").toLowerCase()}:${String(s.id ?? "")}` : "";
+  if (!s) return "";
+  const m = normalizeMachine(s.machine);
+  const base = `${String(s.agent ?? "").toLowerCase()}:${String(s.id ?? "")}`;
+  return m ? `${m}:${base}` : base;
 }
 
 export function applySessionOverrides(sessions, overrides = null, { includeArchived = false } = {}) {
@@ -360,7 +401,7 @@ export function partitionBatchDelete(selectedKeys, sessions, liveIds = null) {
   for (let i = 0; i < (sessions?.length ?? 0); i++) {
     const s = sessions[i];
     if (!s || !keySet.has(sessionItemKey(s))) continue;
-    if (liveSet.has(s.id)) skippedLive.push(s);
+    if (isLiveInSet(liveSet, s)) skippedLive.push(s);
     else deletable.push(s);
   }
   return { deletable, skippedLive };
@@ -373,13 +414,16 @@ export function isRowMenuBadgeHit(boundsWidth, localX, zoom = 1, zonePx = 28) {
   return (boundsWidth - localX) / z <= zonePx;
 }
 
-// Build ordered local Space picker items mirroring the left sidebar's exact `space.folders` hierarchy.
-// Remote machine spaces (e.g. remote-box) are excluded because local CLI sessions cannot resume with local paths there.
-export function buildSpacePickerItems(spacesList = [], foldersModel = null, sessionDir = "", homeDir = "") {
-  const localSpaces = (Array.isArray(spacesList) ? spacesList : []).filter((s) => s && !s.machine && s.id);
-  if (!localSpaces.length) return [];
+// Build ordered Space picker items for the target machine (local "" or remote machine name),
+// mirroring the left sidebar's exact `space.folders` hierarchy.
+export function buildSpacePickerItems(spacesList = [], foldersModel = null, sessionDir = "", homeDir = "", machine = "") {
+  const wantMachine = normalizeMachine(machine);
+  const matchingSpaces = (Array.isArray(spacesList) ? spacesList : []).filter(
+    (s) => s && s.id && normalizeMachine(s.machine) === wantMachine,
+  );
+  if (!matchingSpaces.length) return [];
   const byId = new Map();
-  for (let i = 0; i < localSpaces.length; i++) byId.set(localSpaces[i].id, localSpaces[i]);
+  for (let i = 0; i < matchingSpaces.length; i++) byId.set(matchingSpaces[i].id, matchingSpaces[i]);
 
   const seen = new Set();
   const out = [];
@@ -393,6 +437,7 @@ export function buildSpacePickerItems(spacesList = [], foldersModel = null, sess
       id: s.id,
       name,
       folder,
+      machine: wantMachine,
       groupName: String(groupName || "").trim(),
       active: Boolean(s.active),
       matchedDir,
@@ -406,7 +451,7 @@ export function buildSpacePickerItems(spacesList = [], foldersModel = null, sess
     if (typeof entry === "string") {
       const sp = byId.get(entry);
       if (sp) pushSpace(sp, "");
-    } else if (entry && typeof entry === "object" && (entry.on === null || entry.on === undefined || entry.on === "")) {
+    } else if (entry && typeof entry === "object" && normalizeMachine(entry.on) === wantMachine) {
       const gName = String(entry.name || "").trim();
       const ids = Array.isArray(entry.spaces) ? entry.spaces : [];
       for (let j = 0; j < ids.length; j++) {
@@ -415,8 +460,8 @@ export function buildSpacePickerItems(spacesList = [], foldersModel = null, sess
       }
     }
   }
-  for (let i = 0; i < localSpaces.length; i++) {
-    pushSpace(localSpaces[i], "");
+  for (let i = 0; i < matchingSpaces.length; i++) {
+    pushSpace(matchingSpaces[i], "");
   }
   return out;
 }
@@ -642,21 +687,34 @@ export function resolveRestoreTarget({
   forceNewTab = false,
 } = {}) {
   if (liveTerm && !forceNewTab) return { action: "jump", terminal: liveTerm };
+  const wantMachine = normalizeMachine(session?.machine);
   const dir = normalizeDir(session?.directory) || normalizeDir(homeDir) || "/";
   const name = resolveSessionTitle(session).slice(0, 44);
   if (targetSpaceId === "__NEW__") {
-    return { action: "space.new", folder: dir, tab: name };
+    return wantMachine
+      ? { action: "space.new", machine: wantMachine, folder: dir, tab: name }
+      : { action: "space.new", folder: dir, tab: name };
   }
-  const localSpaces = (Array.isArray(spacesList) ? spacesList : []).filter((s) => s && !s.machine);
+  const matchingSpaces = (Array.isArray(spacesList) ? spacesList : []).filter(
+    (s) => s && normalizeMachine(s.machine) === wantMachine,
+  );
   if (targetSpaceId) {
-    const picked = localSpaces.find((s) => s.id === targetSpaceId);
-    if (picked) return { action: "tab.new", spaceId: picked.id, folder: dir, name };
+    const picked = matchingSpaces.find((s) => s.id === targetSpaceId);
+    if (picked) {
+      return wantMachine
+        ? { action: "tab.new", machine: wantMachine, spaceId: picked.id, folder: dir, name }
+        : { action: "tab.new", spaceId: picked.id, folder: dir, name };
+    }
   }
-  const activeSpace = localSpaces.find((s) => s.active) || localSpaces[0] || null;
+  const activeSpace = matchingSpaces.find((s) => s.active) || matchingSpaces[0] || null;
   if (activeSpace) {
-    return { action: "tab.new", spaceId: activeSpace.id, folder: dir, name };
+    return wantMachine
+      ? { action: "tab.new", machine: wantMachine, spaceId: activeSpace.id, folder: dir, name }
+      : { action: "tab.new", spaceId: activeSpace.id, folder: dir, name };
   }
-  return { action: "space.new", folder: dir, tab: name };
+  return wantMachine
+    ? { action: "space.new", machine: wantMachine, folder: dir, tab: name }
+    : { action: "space.new", folder: dir, tab: name };
 }
 
 function argvRunsSession(argv, id) {
@@ -683,6 +741,16 @@ export function detectLiveSessionIds(terminalsList, knownIds = null) {
   for (let i = 0; i < terminalsList.length; i++) {
     const t = terminalsList[i];
     if (!t || (t.state && t.state !== "live")) continue;
+    const tm = extractTerminalMachine(t);
+    const setLive = (rawId) => {
+      const k = liveSessionKey(tm, rawId);
+      if (!live.has(k)) live.set(k, t);
+    };
+    const matchKnown = (rawId) => {
+      if (!knownSet) return true;
+      const lk = liveSessionKey(tm, rawId);
+      return knownSet.has(lk) || (!tm && knownSet.has(rawId));
+    };
     const front = Array.isArray(t.foreground?.argv) ? t.foreground.argv : null;
     const argv = Array.isArray(t.argv) ? t.argv : null;
     const checkArgv = (arr) => {
@@ -692,14 +760,14 @@ export function detectLiveSessionIds(terminalsList, knownIds = null) {
         for (let j = 0; j < arr.length; j++) {
           const tok = String(arr[j] ?? "");
           if (!tok) continue;
-          if (knownSet.has(tok)) {
+          if (matchKnown(tok)) {
             if (hasFork && j > 0 && arr[j - 1] === "--resume") continue;
-            if (!live.has(tok)) live.set(tok, t);
+            setLive(tok);
           } else {
             const eq = tok.indexOf("=");
             if (eq > 0) {
               const val = tok.slice(eq + 1);
-              if (knownSet.has(val) && !live.has(val)) live.set(val, t);
+              if (matchKnown(val)) setLive(val);
             }
           }
         }
@@ -709,10 +777,10 @@ export function detectLiveSessionIds(terminalsList, knownIds = null) {
         const cur = String(arr[j] ?? "");
         if ((cur === "--resume" || cur === "--conversation" || cur === "--session" || cur === "resume" || cur === "-r") && arr[j + 1]) {
           const id = String(arr[j + 1]);
-          if (!(cur === "--resume" && hasFork)) live.set(id, t);
+          if (!(cur === "--resume" && hasFork)) setLive(id);
         } else if (cur.startsWith("--resume=") || cur.startsWith("--conversation=") || cur.startsWith("--session=")) {
           const val = cur.slice(cur.indexOf("=") + 1);
-          if (val) live.set(val, t);
+          if (val) setLive(val);
         }
       }
     };
@@ -720,6 +788,320 @@ export function detectLiveSessionIds(terminalsList, knownIds = null) {
     if (t.program && t.program.shell === false) checkArgv(argv);
   }
   return live;
+}
+
+const SHELL_NAMES = new Set(["zsh", "bash", "sh", "fish", "dash", "csh", "tcsh", "ksh", "nu", "pwsh", "cmd", "login"]);
+const AGENT_ALIASES = {
+  agy: "antigravity",
+  "antigravity-cli": "antigravity",
+  antigravity: "antigravity",
+  claude: "claude",
+  "claude-code": "claude",
+  codex: "codex",
+  opencode: "opencode",
+  gemini: "gemini",
+  cursor: "cursor",
+  pi: "pi",
+  kimi: "kimi",
+  "kiro-cli": "kiro-cli",
+  kiro: "kiro-cli",
+  goose: "goose",
+  grok: "grok",
+  "copilot-cli": "copilot-cli",
+  crush: "crush",
+  vibe: "vibe",
+};
+
+// Infer canonical Agent CLI id from a live Herdr terminal object.
+// By default returns null for bare shells or remote-machine terminals; pass { allowRemote: true } for multi-machine mode.
+export function inferAgentFromTerminal(term, { allowRemote = false } = {}) {
+  if (!term || (term.state && term.state !== "live")) return null;
+  const addr = String(term.address ?? term.id ?? "");
+  if (!allowRemote && (term.machine || addr.includes("/"))) return null;
+  const cands = [
+    term.program?.key,
+    term.agent,
+    term.program?.name,
+    Array.isArray(term.foreground?.argv) ? term.foreground.argv[0] : "",
+    Array.isArray(term.argv) ? term.argv[0] : "",
+  ];
+  for (let i = 0; i < cands.length; i++) {
+    const raw = String(cands[i] ?? "").trim();
+    if (!raw) continue;
+    const base = raw.split("/").pop().toLowerCase();
+    if (SHELL_NAMES.has(base)) continue;
+    if (AGENT_ALIASES[base]) return AGENT_ALIASES[base];
+    if (term.program?.agent && AGENT_META[base]) return base;
+  }
+  return null;
+}
+
+export function terminalStatusState(term) {
+  if (!term) return "";
+  const raw = typeof term.status === "string" ? term.status : term.status?.state;
+  return String(raw ?? "").trim().toLowerCase();
+}
+
+export function isTerminalBusy(term) {
+  const st = terminalStatusState(term);
+  return st === "working" || st === "blocked" || st === "running" || st === "busy";
+}
+
+export function isLiveBackAtShell(info) {
+  if (!info || info.state !== "live") return false;
+  const fgName = String(info.foreground?.name ?? "").trim().toLowerCase();
+  if (fgName && SHELL_NAMES.has(fgName)) return true;
+  if (!fgName && !info.status) return true;
+  const argv0 = String((info.argv ?? [])[0] ?? "").split("/").pop().replace(/^-/, "").toLowerCase();
+  if (info.foreground?.pid && info.pid && info.foreground.pid === info.pid && SHELL_NAMES.has(argv0)) return true;
+  return false;
+}
+
+export function isSafeReconnectShellAgent(info, { allowRemote = false } = {}) {
+  if (!info || info.state !== "live") return false;
+  const addr = String(info.address ?? info.id ?? "");
+  if (!allowRemote && (info.machine || addr.includes("/"))) return false;
+  if (info.program?.shell === false) return false;
+  const argv0 = String((info.argv ?? [])[0] ?? "").split("/").pop().replace(/^-/, "").toLowerCase();
+  if (!SHELL_NAMES.has(argv0)) return false;
+  if (info.foreground?.pid && info.pid && info.foreground.pid === info.pid) return false;
+  const fgName = String(info.foreground?.name ?? "").trim().toLowerCase();
+  if (!fgName || SHELL_NAMES.has(fgName)) return false;
+  return Boolean(AGENT_ALIASES[fgName] || AGENT_META[fgName] || info.status);
+}
+
+export function canReconnectLiveTerminal(termInfo, session, { allowRemote = false } = {}) {
+  if (!termInfo || termInfo.state !== "live") {
+    return { ok: false, code: "not-live", reason: "目标终端未运行或已关闭" };
+  }
+  const termMachine = extractTerminalMachine(termInfo);
+  if (!allowRemote && termMachine) {
+    return { ok: false, code: "remote", reason: "暂不支持对远端主机终端执行自动重连" };
+  }
+  if (allowRemote && termMachine && normalizeMachine(session?.machine) && termMachine !== normalizeMachine(session?.machine)) {
+    return { ok: false, code: "remote", reason: "终端所属设备与会话不一致，已中止重连" };
+  }
+  if (!session || session._liveOnly || !shellJoin(session.resume_command)) {
+    return { ok: false, code: "no-resume-command", reason: "该会话尚未生成可恢复命令，请先发送一条消息后再试" };
+  }
+  if (isTerminalBusy(termInfo)) {
+    return { ok: false, code: "busy", reason: "该会话正在执行任务，为防打断已跳过重连，请等空闲后再试" };
+  }
+  if (isLiveBackAtShell(termInfo)) {
+    return { ok: false, code: "already-shell", reason: "该终端已退回 Shell，可直接手动执行恢复命令" };
+  }
+  if (!isSafeReconnectShellAgent(termInfo, { allowRemote })) {
+    return { ok: false, code: "not-shell-wrapped", reason: "该终端非 Shell 包装启动，为防止关闭标签页已跳过自动重连，请手动重开" };
+  }
+  return { ok: true, code: "ok", reason: "" };
+}
+
+export function buildInPlaceReconnectCommand(resumeCommand, directory = "", currentCwd = "") {
+  const cmd = shellJoin(resumeCommand);
+  if (!cmd) return "";
+  const dir = normalizeDir(directory);
+  const cur = normalizeDir(currentCwd);
+  if (dir && dir !== "(Unknown)" && dir !== cur) {
+    return `cd ${shellQuote(dir)} && ${cmd}`;
+  }
+  return cmd;
+}
+
+function stripTabSpaceSuffix(rawTitle) {
+  const s = String(rawTitle ?? "").trim();
+  if (!s) return "";
+  const idx = s.lastIndexOf(" | ");
+  return idx > 2 ? s.slice(0, idx).trim() : s;
+}
+
+// Reconcile ALL live local Herdr Agent terminals against persisted sessions:
+//   Pass 1: exact argv ID match (--resume / --conversation / --session)
+//   Pass 2: 1-to-1 fuzzy match for freshly-created bare CLI sessions (e.g. `codex`/`agy` with no --resume)
+//   Pass 3: synthesize live-only entries for brand-new unpersisted sessions (e.g. turn:0 before disk flush)
+export function reconcileLiveTerminals({
+  sessions = [],
+  terminalsList = [],
+  panesList = [],
+  spacesList = [],
+  homeDir = "",
+  nowMs = Date.now(),
+  includeRemote = false,
+} = {}) {
+  const list = Array.isArray(sessions) ? sessions.slice() : [];
+  const terms = Array.isArray(terminalsList) ? terminalsList : [];
+  const knownKeys = new Set();
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    if (s?.id) knownKeys.add(liveSessionKey(s.machine, s.id));
+  }
+
+  const paneByTerm = new Map();
+  for (let i = 0; i < (panesList?.length ?? 0); i++) {
+    const p = panesList[i];
+    if (p?.terminal) paneByTerm.set(String(p.terminal), p);
+  }
+  const tabById = new Map();
+  for (let i = 0; i < (spacesList?.length ?? 0); i++) {
+    const sp = spacesList[i];
+    for (let j = 0; j < (sp?.tabs?.length ?? 0); j++) {
+      const tb = sp.tabs[j];
+      if (tb?.id) tabById.set(tb.id, tb);
+    }
+  }
+
+  const liveMap = new Map();
+  const liveTabTitles = new Map();
+  const tabIdBySessionId = new Map();
+  const matchedAddrs = new Set();
+  const claimedKeys = new Set();
+
+  const linkTerm = (liveKey, term) => {
+    const addr = String(term.address ?? term.id ?? "");
+    if (!liveMap.has(liveKey)) liveMap.set(liveKey, term);
+    if (addr) matchedAddrs.add(addr);
+    claimedKeys.add(liveKey);
+    const pane = paneByTerm.get(addr);
+    const tb = pane ? tabById.get(pane.tab) : null;
+    if (tb?.id) {
+      let arr = tabIdBySessionId.get(liveKey);
+      if (!arr) { arr = []; tabIdBySessionId.set(liveKey, arr); }
+      if (!arr.includes(tb.id)) arr.push(tb.id);
+      if (tb.named && tb.name && !liveTabTitles.has(liveKey)) liveTabTitles.set(liveKey, tb.name);
+    }
+  };
+
+  // Pass 1: exact argv ID match (per-machine isolated via liveSessionKey)
+  const exactMap = detectLiveSessionIds(terms, knownKeys);
+  for (const [lk, term] of exactMap.entries()) {
+    const tm = extractTerminalMachine(term);
+    if (!includeRemote && tm) continue;
+    linkTerm(lk, term);
+  }
+
+  // Pass 2 & Pass 3: freshly launched Agent terminals without explicit session ID in argv
+  const unmatchedAgentTerms = [];
+  for (let i = 0; i < terms.length; i++) {
+    const t = terms[i];
+    if (!t || (t.state && t.state !== "live")) continue;
+    const addr = String(t.address ?? t.id ?? "");
+    if (!addr || matchedAddrs.has(addr)) continue;
+    const tm = extractTerminalMachine(t);
+    if (!includeRemote && tm) continue;
+    const agent = inferAgentFromTerminal(t, { allowRemote: includeRemote });
+    if (!agent) continue;
+    const pane = paneByTerm.get(addr);
+    const tb = pane ? tabById.get(pane.tab) : null;
+    const normCwd = normalizeDir(pane?.cwd || t.cwd || "");
+    const rawTabTitle = tb?.named && tb.name ? tb.name : "";
+    const rawTermTitle = pane?.title || t.title || "";
+    const cleanLiveTitle = cleanSessionTitle(stripTabSpaceSuffix(rawTabTitle), "")
+      || cleanSessionTitle(stripTabSpaceSuffix(rawTermTitle), "");
+    unmatchedAgentTerms.push({ term: t, addr, machine: tm, agent, pane, tb, normCwd, cleanLiveTitle, rawTabTitle });
+  }
+
+  const SIX_HOURS_MS = 6 * 3600 * 1000;
+  for (let i = 0; i < unmatchedAgentTerms.length; i++) {
+    const u = unmatchedAgentTerms[i];
+    const titleLow = u.cleanLiveTitle.toLowerCase();
+    let bestMatch = null;
+    let bestScore = -1;
+
+    for (let j = 0; j < list.length; j++) {
+      const s = list[j];
+      if (!s?.id || s.archived || s.hidden || s.is_subagent) continue;
+      const sm = normalizeMachine(s.machine);
+      if (sm !== u.machine) continue;
+      const lk = liveSessionKey(sm, s.id);
+      if (claimedKeys.has(lk)) continue;
+      if (String(s.agent || "").toLowerCase() !== u.agent) continue;
+      const sDir = normalizeDir(s.directory || "");
+      const exactDir = Boolean(u.normCwd && sDir && u.normCwd === sDir);
+      const relatedDir = exactDir || Boolean(u.normCwd && sDir && (isDirMatch(sDir, u.normCwd, homeDir) || isDirMatch(u.normCwd, sDir, homeDir)));
+      if (!relatedDir) continue;
+
+      const sTitle = cleanSessionTitle(s.db_title || s.title || s.original_title || "", "").toLowerCase();
+      const ts = parseSessionTimeMs(s);
+      const recent = ts > 0 && (nowMs - ts) <= SIX_HOURS_MS;
+
+      let score = -1;
+      if (titleLow && sTitle && (sTitle === titleLow || sTitle.includes(titleLow) || titleLow.includes(sTitle))) {
+        score = (exactDir ? 1000 : 800) + (sTitle === titleLow ? 100 : 50) + (ts / 1e14);
+      } else if (exactDir && recent && !titleLow) {
+        score = 200 + (ts / 1e14);
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestMatch = s;
+      }
+    }
+
+    if (bestMatch) {
+      linkTerm(liveSessionKey(bestMatch.machine, bestMatch.id), u.term);
+    } else {
+      // Pass 3: synthesize live-only session for brand-new unpersisted terminal (e.g. turn:0 before disk flush)
+      const synthId = `live:${u.addr}`;
+      const label = agentMeta(u.agent).label;
+      const synthTitle = u.cleanLiveTitle || `新建 ${label} 会话`;
+      const synth = {
+        id: synthId,
+        machine: u.machine,
+        agent: u.agent,
+        title: synthTitle,
+        db_title: u.cleanLiveTitle || "",
+        original_title: u.rawTabTitle || synthTitle,
+        preview: "运行中的新建会话（尚未写入磁盘历史）",
+        source_path: "",
+        directory: u.normCwd || normalizeDir(homeDir) || "/",
+        timestamp: new Date(nowMs).toISOString(),
+        tsMs: nowMs,
+        message_count: 0,
+        pinned: false,
+        hidden: false,
+        archived: false,
+        is_subagent: false,
+        is_scheduled: false,
+        is_empty: false,
+        _liveOnly: true,
+        _terminalAddr: u.addr,
+        _tabId: u.tb?.id || null,
+        resume_command: [],
+      };
+      list.unshift(synth);
+      linkTerm(liveSessionKey(u.machine, synthId), u.term);
+    }
+  }
+
+  return { sessions: list, liveMap, liveTabTitles, tabIdBySessionId };
+}
+
+// Resolve active project root directory for `scope === "project"` (Rule 1A):
+// When focused pane sits inside the active Space's non-$HOME root folder, return the Space root
+// so `当前项目` includes the project root AND all its subdirectories.
+export function resolveActiveProjectDir({ focusedPane = null, focusedInfo = null, activeSpace = null, allPanes = [], homeDir = "" } = {}) {
+  const h = normalizeDir(homeDir);
+  const spaceRoot = activeSpace && !activeSpace.machine && activeSpace.folder ? normalizeDir(activeSpace.folder) : "";
+  const validSpaceRoot = spaceRoot && spaceRoot !== "/" && spaceRoot !== h ? spaceRoot : "";
+
+  const focusedCwd = focusedPane && !focusedPane.mod && focusedPane.cwd ? normalizeDir(focusedPane.cwd)
+    : (focusedInfo?.cwd ? normalizeDir(focusedInfo.cwd) : "");
+
+  if (validSpaceRoot && (!focusedCwd || focusedCwd === h || isDirMatch(focusedCwd, validSpaceRoot, h))) {
+    return validSpaceRoot;
+  }
+  if (focusedCwd && focusedCwd !== h) return focusedCwd;
+
+  if (activeSpace) {
+    const tabIds = new Set((activeSpace.tabs ?? []).map((t) => t.id));
+    const activeTabId = (activeSpace.tabs ?? []).find((t) => t.active)?.id;
+    const activePane = (allPanes ?? []).find((p) => p.terminal && p.cwd && p.tab === activeTabId && normalizeDir(p.cwd) !== h);
+    if (activePane?.cwd) return normalizeDir(activePane.cwd);
+    const spacePanes = (allPanes ?? [])
+      .filter((p) => p.terminal && p.cwd && tabIds.has(p.tab) && normalizeDir(p.cwd) !== h)
+      .sort((a, b) => normalizeDir(b.cwd).length - normalizeDir(a.cwd).length);
+    if (spacePanes[0]?.cwd) return normalizeDir(spacePanes[0].cwd);
+    if (spaceRoot) return spaceRoot;
+  }
+  return focusedCwd || "";
 }
 
 export function parseSessionTimeMs(s) {
@@ -788,16 +1170,19 @@ export function prepareSessions(hbSessions, parkedDb, homeDir = "", liveTabTitle
   const h = normalizeDir(homeDir);
   for (let i = 0; i < list.length; i++) {
     const s = list[i];
+    const effHome = s.remote_home ? normalizeDir(s.remote_home) : h;
     const normDir = normalizeDir(s.directory) || "(Unknown)";
-    const { name, tidy } = projectLabel(normDir, h);
-    const liveTitle = liveTabTitles?.get?.(s.id) || "";
+    const { name, tidy } = projectLabel(normDir, effHome);
+    const lk = liveSessionKey(s.machine, s.id);
+    const liveTitle = liveTabTitles?.get?.(lk) || (!normalizeMachine(s.machine) ? liveTabTitles?.get?.(s.id) : "") || "";
     const displayTitle = resolveSessionTitle(s, { dbTitle: s.db_title, liveTabTitle: liveTitle, parkedTitle: s._parkedTitle });
+    s.machine = normalizeMachine(s.machine);
     s.title = displayTitle;
     s._normDir = normDir;
     s._projName = name;
     s._projTidy = tidy;
     s._tsMs = parseSessionTimeMs(s);
-    s._searchHay = `${displayTitle} ${s.db_title ?? ""} ${s.original_title ?? ""} ${s.directory ?? ""} ${name} ${s.agent ?? ""} ${agentMeta(s.agent).label} ${s.id ?? ""}`.toLowerCase();
+    s._searchHay = `${displayTitle} ${s.db_title ?? ""} ${s.original_title ?? ""} ${s.directory ?? ""} ${name} ${s.machine} ${s.agent ?? ""} ${agentMeta(s.agent).label} ${s.id ?? ""}`.toLowerCase();
   }
   return list;
 }
@@ -827,7 +1212,7 @@ export function buildProjectFacets(sessions, liveIds = null, activeProjectDir = 
       map.set(dir, f);
     }
     f.count++;
-    if (liveIds?.has(s.id)) f.liveCount++;
+    if (isLiveInSet(liveIds, s)) f.liveCount++;
     if (s.pinned) f.pinnedCount++;
     const ts = s._tsMs ?? parseSessionTimeMs(s);
     if (ts > f.latestMs) f.latestMs = ts;
@@ -859,10 +1244,12 @@ export function buildSessionRows({
   scope = "project",      // "project" | "all"
   projectDir = "",
   selectedProject = null, // wide-mode left sidebar selection: null | "__ALL__" | "__LIVE__" | "__PINNED__" | "__CURRENT__" | "<dir>"
+  selectedMachine = "__ALL__", // "__ALL__" | "" (local) | "<remote-machine>"
   agentFilter = null,
   onlyLive = false,
   onlyPinned = false,
   showSubagents = false,
+  showScheduled = false,
   query = "",
   foldedProjects = null,
   homeDir = "",
@@ -872,17 +1259,44 @@ export function buildSessionRows({
   const tokens = tokenize(query);
   const searching = tokens.length > 0;
   const liveSet = liveIds instanceof Map || liveIds instanceof Set ? liveIds : new Set();
+  const machineFilter = selectedMachine === "__ALL__" || selectedMachine === null || selectedMachine === undefined
+    ? "__ALL__"
+    : normalizeMachine(selectedMachine);
 
+  const machineCountMap = new Map();
+  const machineLiveMap = new Map();
   let subagentTotal = 0;
+  let scheduledTotal = 0;
   let archivedTotal = 0;
   let emptyTotal = 0;
   const visiblePool = [];
   const archivedPool = [];
   for (let i = 0; i < sessions.length; i++) {
     const s = sessions[i];
-    if (s.is_subagent) subagentTotal++;
-    if (!showSubagents && s.is_subagent && !liveSet.has(s.id)) continue;
-    if (s.is_empty && !liveSet.has(s.id) && !s._hasCustomTitle) {
+    const sm = normalizeMachine(s.machine);
+    const live = isLiveInSet(liveSet, s);
+    const isSched = Boolean(s.is_scheduled);
+    const isSub = !isSched && Boolean(s.is_subagent);
+
+    if (!s.is_empty || live || s._hasCustomTitle) {
+      if (!s.archived && !s.hidden) {
+        const keepForMachineCount = (!isSched || showScheduled || live || s._hasCustomTitle || s.pinned)
+          && (!isSub || showSubagents || live || s._hasCustomTitle || s.pinned);
+        if (keepForMachineCount) {
+          machineCountMap.set(sm, (machineCountMap.get(sm) || 0) + 1);
+          if (live) machineLiveMap.set(sm, (machineLiveMap.get(sm) || 0) + 1);
+        }
+      }
+    }
+
+    if (machineFilter !== "__ALL__" && sm !== machineFilter) continue;
+
+    if (isSched) scheduledTotal++;
+    else if (isSub) subagentTotal++;
+
+    if (isSched && !showScheduled && !live && !s._hasCustomTitle && !s.pinned) continue;
+    if (isSub && !showSubagents && !live && !s._hasCustomTitle && !s.pinned) continue;
+    if (s.is_empty && !live && !s._hasCustomTitle) {
       emptyTotal++;
       continue;
     }
@@ -897,8 +1311,9 @@ export function buildSessionRows({
   let projectTotal = 0, liveTotal = 0, pinnedTotal = 0;
   for (let i = 0; i < visiblePool.length; i++) {
     const s = visiblePool[i];
-    if (projectDir && isDirMatch(s.directory, projectDir, homeDir)) projectTotal++;
-    if (liveSet.has(s.id)) liveTotal++;
+    const effHome = s.remote_home || homeDir;
+    if (projectDir && isDirMatch(s.directory, projectDir, effHome)) projectTotal++;
+    if (isLiveInSet(liveSet, s)) liveTotal++;
     if (s.pinned) pinnedTotal++;
   }
 
@@ -907,14 +1322,14 @@ export function buildSessionRows({
   if (selectedProject === "__ARCHIVED__") {
     scoped = archivedPool;
   } else if (selectedProject && selectedProject !== "__ALL__") {
-    if (selectedProject === "__LIVE__") scoped = visiblePool.filter((s) => liveSet.has(s.id));
+    if (selectedProject === "__LIVE__") scoped = visiblePool.filter((s) => isLiveInSet(liveSet, s));
     else if (selectedProject === "__PINNED__") scoped = visiblePool.filter((s) => Boolean(s.pinned));
-    else if (selectedProject === "__CURRENT__") scoped = projectDir ? visiblePool.filter((s) => isDirMatch(s.directory, projectDir, homeDir)) : visiblePool;
+    else if (selectedProject === "__CURRENT__") scoped = projectDir ? visiblePool.filter((s) => isDirMatch(s.directory, projectDir, s.remote_home || homeDir)) : visiblePool;
     else scoped = visiblePool.filter((s) => normalizeDir(s.directory) === normalizeDir(selectedProject));
   } else if (!selectedProject && scope === "archived") {
     scoped = archivedPool;
   } else if (!selectedProject && scope === "project" && projectDir) {
-    scoped = visiblePool.filter((s) => isDirMatch(s.directory, projectDir, homeDir));
+    scoped = visiblePool.filter((s) => isDirMatch(s.directory, projectDir, s.remote_home || homeDir));
   }
 
   const agentFacets = buildAgentFacets(scoped);
@@ -922,14 +1337,14 @@ export function buildSessionRows({
 
   const filtered = scoped.filter((s) => {
     if (agentFilter && s.agent !== agentFilter) return false;
-    if (onlyLive && !liveSet.has(s.id)) return false;
+    if (onlyLive && !isLiveInSet(liveSet, s)) return false;
     if (onlyPinned && !s.pinned) return false;
     return matchesSession(s, tokens, homeDir);
   });
 
   // Sort: live first, then pinned, then newest timestamp DESC
   const sorted = filtered.slice().sort((a, b) => {
-    const al = liveSet.has(a.id) ? 1 : 0, bl = liveSet.has(b.id) ? 1 : 0;
+    const al = isLiveInSet(liveSet, a) ? 1 : 0, bl = isLiveInSet(liveSet, b) ? 1 : 0;
     if (al !== bl) return bl - al;
     const ap = a.pinned ? 1 : 0, bp = b.pinned ? 1 : 0;
     if (ap !== bp) return bp - ap;
@@ -951,7 +1366,7 @@ export function buildSessionRows({
       const { name, tidy } = projectLabel(dir, homeDir);
       let liveCount = 0, latestMs = 0;
       for (const s of list) {
-        if (liveSet.has(s.id)) liveCount++;
+        if (isLiveInSet(liveSet, s)) liveCount++;
         const ts = parseSessionTimeMs(s);
         if (ts > latestMs) latestMs = ts;
       }
@@ -981,7 +1396,7 @@ export function buildSessionRows({
       });
       if (!collapsed) {
         for (const s of g.list) {
-          rows.push({ type: "session", key: `sess:${s.agent}:${s.id}`, session: s, live: liveSet.has(s.id), indent: true });
+          rows.push({ type: "session", key: `sess:${sessionItemKey(s)}`, session: s, live: isLiveInSet(liveSet, s), indent: true });
         }
       }
     }
@@ -994,7 +1409,7 @@ export function buildSessionRows({
       b.list.push(s);
     };
     for (const s of sorted) {
-      if (liveSet.has(s.id)) pushBucket("live", "运行中", s);
+      if (isLiveInSet(liveSet, s)) pushBucket("live", "运行中", s);
       else if (s.pinned) pushBucket("pinned", "已置顶", s);
       else {
         const tb = timeBucket(parseSessionTimeMs(s), nowMs);
@@ -1007,10 +1422,14 @@ export function buildSessionRows({
       if (!b || !b.list.length) continue;
       rows.push({ type: "section", key: `sec:${b.id}`, id: b.id, label: b.label, count: b.list.length });
       for (const s of b.list) {
-        rows.push({ type: "session", key: `sess:${s.agent}:${s.id}`, session: s, live: liveSet.has(s.id), indent: false });
+        rows.push({ type: "session", key: `sess:${sessionItemKey(s)}`, session: s, live: isLiveInSet(liveSet, s), indent: false });
       }
     }
   }
+
+  const machineFacets = [...machineCountMap.entries()]
+    .map(([id, count]) => ({ id, count, liveCount: machineLiveMap.get(id) || 0 }))
+    .sort((a, b) => (a.id === "" ? -1 : b.id === "" ? 1 : (a.id < b.id ? -1 : 1)));
 
   return {
     rows,
@@ -1022,16 +1441,18 @@ export function buildSessionRows({
       archivedTotal,
       emptyTotal,
       subagentTotal,
+      scheduledTotal,
       filteredTotal: sorted.length,
     },
     agentFacets,
     projectFacets,
+    machineFacets,
   };
 }
 
 export function canDeleteSession(session, liveIds = null) {
   if (!session) return false;
-  return !(liveIds && liveIds.has(session.id));
+  return !isLiveInSet(liveIds, session);
 }
 
 export function nextDetailKeyAfterDelete(rows = [], deletedKeys = new Set(), currentDetailKey = null) {

@@ -1,0 +1,1017 @@
+#!/usr/bin/env python3
+"""Zero-dependency Python 3.9+ remote session manager worker for Herdr Desktop.
+Supports:
+  python3 remote-agent.py index <machineName> [limit]
+  python3 remote-agent.py detail <jsonArray>
+  python3 remote-agent.py op <action> <jsonPayload>
+"""
+import datetime
+import glob
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import urllib.parse
+
+HEAD_BYTES = 98304
+TAIL_BYTES = 98304
+
+GENERIC_TITLES = {
+    "", "~", "/", "terminal", "shell", "zsh", "bash", "fish", "sh",
+    "agy", "antigravity", "antigravity cli", "claude", "claude code",
+    "codex", "openai codex", "opencode", "pi", "gemini", "gemini cli", "cursor", "agent",
+}
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+OC_ID_RE = re.compile(r"^ses_[A-Za-z0-9_-]{6,}$")
+BARE_SLASH_RE = re.compile(r"^/[A-Za-z0-9_.:-]+$")
+SLASH_CTRL_RE = re.compile(
+    r"^/(?:model|effort|plan|clear|compact|context|usage|stats|help|resume|exit|quit|status|cost|login|logout|config|vim|memory|mcp|hooks|agents|skills|init|review|bug|doctor|permissions|ide|terminal-setup|upgrade|fast|reload-skills|reload-plugins)(?:\s+\S+)?$",
+    re.I,
+)
+PLACEHOLDER_RE = re.compile(r"^(?:new\s+session(?:\s*[-–—].*)?|new\s+chat|untitled(?:\s+session|\s+chat)?|未命名会话)$", re.I)
+AUTOMATED_RE = re.compile(
+    r"^(?:You\s+write\s+git\s+commit\s+messages\b|Generate\s+a\s+concise\s+title\b|You\s+are\s+an\s+independent\s+strict\b|Reply\s+with\s+(?:only|exactly)\b|Output\s+only\s*:|Use\s+Bash\s+to\s+run\s+exactly\b|Look\s+around:\s*find\s+what\s+is\s+waiting\s+on\s+your\s+owner\b)",
+    re.I,
+)
+SCHEDULED_RE = re.compile(r"^(?:\[定时\]|\[(?:cron|sched|scheduled)\]|定时任务\s*[:：]|Scheduled\s+task\b)", re.I)
+EPHEMERAL_DIR_RE = re.compile(
+    r"^(?:/(?:private/)?tmp(?:/|$)|/(?:private/)?var/folders/[^/]+/[^/]+/T(?:/|$))|ablation-runs|/worktrees/|BLIND-\d+|magpie-agy-models-|better-paseo-title-helper|/\.orca/bots(?:/|$)|/\.herdr/bots(?:/|$)|/codex-[^/]*(?:audit|smoke)",
+    re.I,
+)
+NON_INTERACTIVE_SRC_RE = re.compile(r"^(?:exec|acp|sdk|subagent|swarm|cron|bot|headless|batch)", re.I)
+
+
+def get_home():
+    return os.environ.get("HERDR_REMOTE_HOME") or os.path.expanduser("~")
+
+
+def get_data_dir(home_dir):
+    return os.path.join(home_dir, ".config", "herdr-session-manager")
+
+
+def get_overrides_path(home_dir):
+    return os.path.join(get_data_dir(home_dir), "overrides.json")
+
+
+def is_raw_id(text):
+    t = str(text or "").strip()
+    return bool(t and (UUID_RE.match(t) or OC_ID_RE.match(t)))
+
+
+def is_slash_ctrl(text):
+    t = str(text or "").strip()
+    return bool(t and (BARE_SLASH_RE.match(t) or SLASH_CTRL_RE.match(t)))
+
+
+def is_automated(text):
+    t = str(text or "").strip()
+    return bool(t and AUTOMATED_RE.match(t))
+
+
+def is_ephemeral_dir(d):
+    s = str(d or "")
+    return bool(s and EPHEMERAL_DIR_RE.search(s))
+
+
+def is_scheduled_title(text):
+    t = str(text or "").strip()
+    return bool(t and SCHEDULED_RE.match(t))
+
+
+def clean_title(raw, fallback=""):
+    s = str(raw or "").strip()
+    if not s:
+        return str(fallback or "").strip()
+    m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", s, re.I)
+    if m and m.group(1):
+        s = m.group(1).strip()
+    s = re.sub(r"<ADDITIONAL_METADATA>[\s\S]*$", "", s, flags=re.I).strip()
+    s = re.sub(r"<environment_context>[\s\S]*?</environment_context>", " ", s, flags=re.I)
+    s = re.sub(r"<local-command-[^>]*>[\s\S]*?</local-command-[^>]*>", " ", s, flags=re.I)
+    s = re.sub(r"<command-(?:name|message|args)>[\s\S]*?</command-(?:name|message|args)>", " ", s, flags=re.I).strip()
+    rm = re.search(r"##\s*My\s+request\s*:", s, re.I)
+    if rm:
+        s = re.sub(r"^##\s*My\s+request\s*:\s*", "", s[rm.start():], flags=re.I).strip()
+    s = re.sub(r"\[\$[A-Za-z0-9_.-]+\]\([^)]*\)", " ", s)
+    s = re.sub(r"^[\u2800-\u28ff\u25cc\u25cb\u25cf\u2713\u2714\u26a0\s]+", "", s)
+    s = re.sub(r"^(?:π\s*-\s*|OC\s*\|\s*|✳\s*)", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    low = s.lower()
+    if (
+        not s
+        or low in GENERIC_TITLES
+        or is_raw_id(s)
+        or is_slash_ctrl(s)
+        or PLACEHOLDER_RE.match(s)
+        or re.match(r"^/(?:Users|home|tmp|var|opt|etc)/\S+$", s)
+        or re.match(r"^<[a-z_-]+>", s, re.I)
+    ):
+        return str(fallback or "").strip()
+    return (s[:71].rstrip() + "…") if len(s) > 72 else s
+
+
+def to_iso(val):
+    if isinstance(val, (int, float)) and val > 0:
+        sec = val / 1000.0 if val > 1e12 else float(val)
+        try:
+            return datetime.datetime.fromtimestamp(sec, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        except Exception:
+            return ""
+    s = str(val or "").strip()
+    if not s or s.startswith("0001-01-01"):
+        return ""
+    return s
+
+
+def decode_file_uri(uri):
+    s = str(uri or "").strip()
+    if s.startswith("file://"):
+        try:
+            return urllib.parse.unquote(s[7:])
+        except Exception:
+            return s[7:]
+    return s
+
+
+def read_json(path_str, fallback):
+    try:
+        with open(path_str, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return fallback
+
+
+def write_json_atomic(path_str, obj):
+    os.makedirs(os.path.dirname(path_str), exist_ok=True)
+    tmp = "%s.tmp.%d.%d" % (path_str, os.getpid(), int(time.time() * 1000) % 100000)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path_str)
+
+
+def read_bounded_text(fp):
+    if not fp or not os.path.isfile(fp):
+        return "", 0
+    size = os.path.getsize(fp)
+    if size <= 0:
+        return "", 0
+    if size <= HEAD_BYTES + TAIL_BYTES:
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            return f.read(), size
+    with open(fp, "rb") as f:
+        head = f.read(HEAD_BYTES).decode("utf-8", errors="replace")
+        f.seek(max(0, size - TAIL_BYTES))
+        tail = f.read(TAIL_BYTES).decode("utf-8", errors="replace")
+    nl = tail.find("\n")
+    if nl >= 0:
+        tail = tail[nl + 1:]
+    return head + "\n" + tail, size
+
+
+def open_sqlite_ro(db_path):
+    if not db_path or not os.path.isfile(db_path):
+        return None
+    try:
+        return sqlite3.connect("file:" + urllib.parse.quote(db_path) + "?mode=ro", uri=True, timeout=3.0)
+    except Exception:
+        try:
+            return sqlite3.connect(db_path, timeout=3.0)
+        except Exception:
+            return None
+
+
+def read_agy_annotation(home_dir, sid):
+    fp = os.path.join(home_dir, ".gemini", "antigravity-cli", "annotations", sid + ".pbtxt")
+    if not os.path.isfile(fp):
+        return ""
+    try:
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+        m = re.search(r'\btitle\s*:\s*"((?:\\.|[^"\\])*)"', raw)
+        if not m:
+            return ""
+        return re.sub(r'\\([\\"rn])', lambda x: {"n": "\n", "r": "\r"}.get(x.group(1), x.group(1)), m.group(1)).strip()
+    except Exception:
+        return ""
+
+
+def scan_agy(home_dir, machine, limit):
+    db_path = os.path.join(home_dir, ".gemini", "antigravity-cli", "conversation_summaries.db")
+    conn = open_sqlite_ro(db_path)
+    if not conn:
+        return []
+    out = []
+    sub_ids = set()
+    try:
+        cur = conn.cursor()
+        try:
+            for row in cur.execute("SELECT conversation_id FROM conversation_parents WHERE parent_id IS NOT NULL AND parent_id != ''"):
+                if row and row[0]:
+                    sub_ids.add(str(row[0]))
+        except Exception:
+            pass
+        try:
+            rows = cur.execute(
+                "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id, nesting_depth, source, agent_name, battle_id FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        except Exception:
+            rows = cur.execute(
+                "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id, nesting_depth, '', '', '' FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        for r in rows:
+            sid = str(r[0] or "").strip()
+            if not sid:
+                continue
+            src = str(r[8] or "").strip()
+            ag_name = str(r[9] or "").strip()
+            battle_id = str(r[10] or "").strip()
+            is_sub = bool(
+                sid in sub_ids
+                or (r[6] and str(r[6]).strip())
+                or (int(r[7] or 0) > 0)
+                or ag_name
+                or battle_id
+                or (src and NON_INTERACTIVE_SRC_RE.match(src))
+            )
+            directory = home_dir
+            try:
+                uris = json.loads(str(r[5] or "[]"))
+                if isinstance(uris, list) and uris:
+                    directory = decode_file_uri(uris[0]) or home_dir
+            except Exception:
+                pass
+            ann = read_agy_annotation(home_dir, sid)
+            raw_title = ann or str(r[1] or "").strip()
+            raw_prev = str(r[2] or "").strip()
+            db_t = clean_title(raw_title, "")
+            prev_t = clean_title(raw_prev, "")
+            steps = int(r[3] or 0)
+            display = db_t or prev_t or sid
+            is_helper = is_automated(raw_title) or is_automated(raw_prev)
+            is_sched = is_scheduled_title(raw_title or raw_prev)
+            out.append({
+                "id": sid,
+                "machine": machine,
+                "remote_home": home_dir,
+                "agent": "antigravity",
+                "title": display,
+                "db_title": db_t or prev_t,
+                "original_title": raw_title or raw_prev or sid,
+                "preview": re.sub(r"\s+", " ", raw_prev or raw_title).strip()[:220],
+                "source_path": os.path.join(home_dir, ".gemini", "antigravity-cli", "brain", sid, ".system_generated", "logs", "transcript.jsonl"),
+                "directory": directory,
+                "timestamp": to_iso(r[4]),
+                "message_count": steps,
+                "pinned": False,
+                "hidden": False,
+                "is_scheduled": is_sched,
+                "is_subagent": False if is_sched else bool(is_sub or is_ephemeral_dir(directory) or is_helper),
+                "is_empty": bool(not db_t and not prev_t and steps <= 0),
+                "forked_from": None,
+                "resume_command": ["agy", "--conversation", sid],
+            })
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return out
+
+
+def scan_codex(home_dir, machine, limit):
+    db_path = os.path.join(home_dir, ".codex", "state_5.sqlite")
+    conn = open_sqlite_ro(db_path)
+    if not conn:
+        return []
+    idx_map = {}
+    idx_path = os.path.join(home_dir, ".codex", "session_index.jsonl")
+    if os.path.isfile(idx_path):
+        try:
+            with open(idx_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        tid = str(obj.get("id") or "").strip()
+                        if tid:
+                            nm = str(obj.get("thread_name") or "").strip()
+                            if nm:
+                                idx_map[tid] = nm
+                            elif "thread_name" in obj:
+                                idx_map.pop(tid, None)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    hist_map = {}
+    hist_path = os.path.join(home_dir, ".codex", "history.jsonl")
+    if os.path.isfile(hist_path):
+        try:
+            with open(hist_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        sid = str(obj.get("session_id") or "").strip()
+                        txt = str(obj.get("text") or "").strip()
+                        if sid and txt and sid not in hist_map and not is_slash_ctrl(txt):
+                            hist_map[sid] = txt
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    out = []
+    sub_ids = set()
+    try:
+        cur = conn.cursor()
+        try:
+            for row in cur.execute("SELECT child_thread_id FROM thread_spawn_edges"):
+                if row and row[0]:
+                    sub_ids.add(str(row[0]))
+        except Exception:
+            pass
+        rows = cur.execute(
+            "SELECT id, cwd, title, name, preview, first_user_message, rollout_path, has_user_event, tokens_used, updated_at, updated_at_ms, source, is_pinned, archived, attached_thread_parent_id FROM threads ORDER BY updated_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        for r in rows:
+            sid = str(r[0] or "").strip()
+            if not sid:
+                continue
+            src = str(r[11] or "").strip().lower()
+            is_user_src = src in ("", "cli", "vscode")
+            is_sub = bool(sid in sub_ids or (r[14] and str(r[14]).strip()) or not is_user_src)
+            directory = str(r[1] or "").strip() or home_dir
+            explicit_name = str(r[3] or "").strip()
+            idx_name = idx_map.get(sid, "")
+            raw_title = str(r[2] or "").strip()
+            raw_prev = str(r[4] or "").strip()
+            first_msg = str(r[5] or "").strip()
+            hist_txt = hist_map.get(sid, "")
+            best = (
+                clean_title(explicit_name, "")
+                or clean_title(idx_name, "")
+                or clean_title(raw_title, "")
+                or clean_title(raw_prev, "")
+                or clean_title(first_msg, "")
+                or clean_title(hist_txt, "")
+            )
+            is_helper = is_automated(raw_title or raw_prev or first_msg)
+            is_sched = is_scheduled_title(explicit_name or idx_name or raw_title)
+            has_ev = int(r[7] or 0)
+            toks = int(r[8] or 0)
+            out.append({
+                "id": sid,
+                "machine": machine,
+                "remote_home": home_dir,
+                "agent": "codex",
+                "title": best or sid,
+                "db_title": best,
+                "original_title": explicit_name or idx_name or raw_title or raw_prev or first_msg or hist_txt or sid,
+                "preview": re.sub(r"\s+", " ", first_msg or raw_prev or hist_txt or raw_title).strip()[:220],
+                "source_path": str(r[6] or ""),
+                "directory": directory,
+                "timestamp": to_iso(r[10] or r[9]),
+                "message_count": 0,
+                "pinned": bool(r[12]),
+                "hidden": bool(r[13]),
+                "is_scheduled": is_sched,
+                "is_subagent": False if is_sched else bool(is_sub or is_ephemeral_dir(directory) or is_helper),
+                "is_empty": bool(not best and has_ev <= 0 and toks <= 0 and not hist_txt),
+                "forked_from": None,
+                "resume_command": ["codex", "--no-daemon", "resume", sid],
+            })
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return out
+
+
+def scan_opencode(home_dir, machine, limit):
+    db_path = os.path.join(home_dir, ".local", "share", "opencode", "opencode.db")
+    conn = open_sqlite_ro(db_path)
+    if not conn:
+        return []
+    out = []
+    try:
+        cur = conn.cursor()
+        rows = cur.execute(
+            "SELECT id, title, directory, parent_id, time_updated, time_archived FROM session_v2 ORDER BY time_updated DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        for r in rows:
+            sid = str(r[0] or "").strip()
+            if not sid:
+                continue
+            is_sub = bool(r[3] and str(r[3]).strip())
+            archived = bool(r[5])
+            directory = str(r[2] or "").strip() or home_dir
+            raw_title = str(r[1] or "").strip()
+            db_t = clean_title(raw_title, "")
+            recovered = ""
+            is_empty = False
+            if not db_t:
+                try:
+                    for pr in cur.execute("SELECT data FROM session_part WHERE session_id = ? ORDER BY time_created ASC LIMIT 8", (sid,)):
+                        try:
+                            obj = json.loads(str(pr[0] or ""))
+                            if obj.get("type") == "text" and obj.get("text"):
+                                cand = clean_title(obj.get("text"), "")
+                                if cand:
+                                    recovered = cand
+                                    break
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                if recovered:
+                    db_t = recovered
+                else:
+                    try:
+                        cnt = cur.execute("SELECT count(*) FROM session_message WHERE session_id = ?", (sid,)).fetchone()
+                        if not cnt or int(cnt[0] or 0) == 0:
+                            is_empty = True
+                    except Exception:
+                        is_empty = True
+            is_helper = is_automated(raw_title or recovered)
+            is_sched = is_scheduled_title(raw_title or recovered)
+            out.append({
+                "id": sid,
+                "machine": machine,
+                "remote_home": home_dir,
+                "agent": "opencode",
+                "title": db_t or sid,
+                "db_title": db_t,
+                "original_title": raw_title or recovered or sid,
+                "preview": re.sub(r"\s+", " ", recovered or raw_title).strip()[:220],
+                "source_path": "",
+                "directory": directory,
+                "timestamp": to_iso(r[4]),
+                "message_count": 0,
+                "pinned": False,
+                "hidden": archived,
+                "is_scheduled": is_sched,
+                "is_subagent": False if is_sched else bool(is_sub or is_ephemeral_dir(directory) or is_helper),
+                "is_empty": is_empty,
+                "forked_from": None,
+                "resume_command": ["opencode", directory, "--session", sid],
+            })
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return out
+
+
+def scan_claude(home_dir, machine):
+    proj_root = os.path.join(home_dir, ".claude", "projects")
+    if not os.path.isdir(proj_root):
+        return []
+    hist_map = {}
+    hist_path = os.path.join(home_dir, ".claude", "history.jsonl")
+    if os.path.isfile(hist_path):
+        try:
+            with open(hist_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        sid = str(obj.get("sessionId") or "").strip()
+                        if not sid:
+                            continue
+                        rec = hist_map.setdefault(sid, {"project": "", "first": "", "last": ""})
+                        if not rec["project"] and obj.get("project"):
+                            rec["project"] = str(obj.get("project")).strip()
+                        disp = str(obj.get("display") or "").strip()
+                        if disp and not is_slash_ctrl(disp):
+                            if not rec["first"]:
+                                rec["first"] = disp
+                            rec["last"] = disp
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    out = []
+    for pdir in glob.glob(os.path.join(proj_root, "*")):
+        if not os.path.isdir(pdir):
+            continue
+        for fp in glob.glob(os.path.join(pdir, "*.jsonl")):
+            base = os.path.basename(fp)
+            sid = base[:-6]
+            if sid.startswith("agent-"):
+                continue
+            try:
+                mtime = os.path.getmtime(fp)
+            except Exception:
+                continue
+            text, _ = read_bounded_text(fp)
+            cwd = ""
+            custom_t = ""
+            ai_t = ""
+            summ = ""
+            last_p = ""
+            first_u = ""
+            ep = ""
+            sidechain = False
+            for line in text.split("\n"):
+                if len(line) < 2 or line[0] != "{":
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not cwd and obj.get("cwd"):
+                    cwd = str(obj.get("cwd"))
+                if not ep and obj.get("entrypoint"):
+                    ep = str(obj.get("entrypoint")).strip().lower()
+                if obj.get("isSidechain") is True:
+                    sidechain = True
+                t = obj.get("type")
+                if t == "custom-title" and isinstance(obj.get("customTitle"), str):
+                    custom_t = obj["customTitle"].strip()
+                elif t == "ai-title" and obj.get("aiTitle"):
+                    ai_t = str(obj["aiTitle"])
+                elif t == "summary" and obj.get("summary"):
+                    summ = str(obj["summary"])
+                elif t == "last-prompt" and obj.get("lastPrompt"):
+                    lp = str(obj["lastPrompt"]).strip()
+                    if lp and not lp.startswith("<") and not is_slash_ctrl(lp):
+                        last_p = lp
+                elif not first_u and t == "user" and not obj.get("isMeta") and isinstance(obj.get("message"), dict):
+                    c = obj["message"].get("content")
+                    txt = ""
+                    if isinstance(c, str):
+                        txt = c
+                    elif isinstance(c, list):
+                        for b in c:
+                            if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
+                                txt = str(b["text"])
+                                break
+                    tr = txt.strip()
+                    if tr and not tr.startswith("<") and not is_slash_ctrl(tr):
+                        first_u = tr
+            hist = hist_map.get(sid)
+            directory = cwd or (hist["project"] if hist else "") or home_dir
+            best_db = clean_title(custom_t or ai_t or summ, "")
+            fb = clean_title((hist["first"] if hist else "") or first_u or last_p or (hist["last"] if hist else ""), "")
+            display = best_db or fb or sid
+            is_helper = is_automated(custom_t or first_u)
+            is_non_user_ep = bool(ep and ep not in ("cli", "claude-desktop-3p", "desktop"))
+            is_sched = is_scheduled_title(custom_t or first_u or (hist["first"] if hist else ""))
+            is_sub = bool(sidechain or is_non_user_ep or is_ephemeral_dir(directory) or is_helper)
+            out.append({
+                "id": sid,
+                "machine": machine,
+                "remote_home": home_dir,
+                "agent": "claude",
+                "title": display,
+                "db_title": best_db or fb,
+                "original_title": custom_t or first_u or (hist["first"] if hist else "") or sid,
+                "preview": re.sub(r"\s+", " ", first_u or (hist["first"] if hist else "") or custom_t).strip()[:220],
+                "source_path": fp,
+                "directory": directory,
+                "timestamp": to_iso(mtime),
+                "message_count": 0,
+                "pinned": False,
+                "hidden": False,
+                "is_scheduled": is_sched,
+                "is_subagent": False if is_sched else is_sub,
+                "is_empty": bool(not best_db and not fb),
+                "forked_from": None,
+                "resume_command": ["claude", "--dangerously-skip-permissions", "--resume", sid],
+            })
+    return out
+
+
+def apply_overrides(sessions, ov):
+    deleted = ov.get("deleted") or {}
+    archived = ov.get("archived") or {}
+    titles = ov.get("titles") or {}
+    pinned = ov.get("pinned") or {}
+    out = []
+    for s in sessions:
+        k = "%s:%s" % (str(s.get("agent") or "").lower(), str(s.get("id") or ""))
+        if deleted.get(k):
+            continue
+        is_arch = bool(s.get("hidden") or s.get("archived") or archived.get(k))
+        s["archived"] = is_arch
+        s["hidden"] = is_arch
+        if k in pinned:
+            s["pinned"] = bool(pinned[k])
+        ct = titles.get(k)
+        if isinstance(ct, str) and ct.strip():
+            cleaned = clean_title(ct, ct.strip())
+            s["db_title"] = cleaned
+            s["title"] = cleaned
+            s["_hasCustomTitle"] = True
+            s["is_empty"] = False
+        out.append(s)
+    return out
+
+
+def cmd_index(machine, limit):
+    home_dir = get_home()
+    by_key = {}
+    for arr in (
+        scan_agy(home_dir, machine, limit),
+        scan_codex(home_dir, machine, limit),
+        scan_opencode(home_dir, machine, limit),
+        scan_claude(home_dir, machine),
+    ):
+        for s in arr:
+            by_key["%s:%s" % (s["agent"], s["id"])] = s
+    ov = read_json(get_overrides_path(home_dir), {})
+    sessions = apply_overrides(list(by_key.values()), ov)
+    sessions.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
+    sessions = sessions[:limit]
+    print(json.dumps({
+        "v": 2,
+        "ts": int(time.time() * 1000),
+        "source": "remote-py",
+        "machine": machine,
+        "homeDir": home_dir,
+        "sessions": sessions,
+    }, ensure_ascii=False))
+
+
+def clean_snippet(raw, max_len=320):
+    s = str(raw or "").strip()
+    m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", s, re.I)
+    if m and m.group(1):
+        s = m.group(1).strip()
+    s = re.sub(r"<ADDITIONAL_METADATA>[\s\S]*$", "", s, flags=re.I)
+    s = re.sub(r"<environment_context>[\s\S]*?</environment_context>", " ", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s or is_slash_ctrl(s):
+        return ""
+    return (s[: max_len - 1].rstrip() + "…") if len(s) > max_len else s
+
+
+def detail_opencode(conn, sid):
+    t0 = time.time()
+    first_prompt = ""
+    turns = []
+    model = ""
+    if conn:
+        cur = conn.cursor()
+        try:
+            for row in cur.execute(
+                "SELECT p.data FROM session_part p JOIN session_message m ON m.id = p.message_id WHERE p.session_id = ? AND p.type = 'text' AND m.type = 'user' ORDER BY p.time_created ASC LIMIT 3",
+                (sid,),
+            ):
+                try:
+                    txt = clean_snippet(json.loads(str(row[0] or "")).get("text", ""))
+                    if txt:
+                        first_prompt = txt
+                        break
+                except Exception:
+                    pass
+            trows = cur.execute(
+                "SELECT m.type, m.data, p.data FROM session_part p JOIN session_message m ON m.id = p.message_id WHERE p.session_id = ? AND p.type = 'text' AND m.type IN ('user', 'assistant') ORDER BY p.time_created DESC LIMIT 12",
+                (sid,),
+            ).fetchall()
+            trows.reverse()
+            for role, mdata, pdata in trows:
+                if not model and mdata:
+                    try:
+                        md = json.loads(str(mdata))
+                        if isinstance(md.get("model"), dict) and md["model"].get("id"):
+                            model = str(md["model"]["id"])
+                    except Exception:
+                        pass
+                try:
+                    txt = clean_snippet(json.loads(str(pdata or "")).get("text", ""))
+                    if txt:
+                        r = "user" if role == "user" else "assistant"
+                        if not turns or turns[-1]["role"] != r or turns[-1]["text"] != txt:
+                            turns.append({"role": r, "text": txt})
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return {
+        "firstPrompt": first_prompt,
+        "recentTurns": turns[-6:],
+        "model": model,
+        "fileSize": 0,
+        "elapsedMs": round((time.time() - t0) * 1000.0, 2),
+    }
+
+
+def detail_jsonl(fp, agent):
+    t0 = time.time()
+    text, fsize = read_bounded_text(fp)
+    first_prompt = ""
+    turns = []
+    model = ""
+    for line in text.split("\n"):
+        if len(line) < 2 or line[0] != "{":
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        role = ""
+        txt = ""
+        if agent == "claude":
+            t = obj.get("type")
+            if t in ("user", "assistant") and not obj.get("isMeta") and isinstance(obj.get("message"), dict):
+                role = t
+                if not model and obj["message"].get("model"):
+                    model = str(obj["message"]["model"])
+                c = obj["message"].get("content")
+                if isinstance(c, str):
+                    txt = c
+                elif isinstance(c, list):
+                    for b in c:
+                        if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
+                            txt = str(b["text"])
+                            break
+        elif agent == "codex":
+            if obj.get("type") == "event_msg" and isinstance(obj.get("payload"), dict):
+                pt = obj["payload"].get("type")
+                if pt == "user_message":
+                    role = "user"
+                    txt = str(obj["payload"].get("message") or "")
+                elif pt == "agent_message":
+                    role = "assistant"
+                    txt = str(obj["payload"].get("message") or "")
+        else:
+            r = str(obj.get("role") or obj.get("type") or "").lower()
+            if r in ("user", "user_input"):
+                role = "user"
+                txt = str(obj.get("content") or obj.get("text") or obj.get("prompt") or "")
+            elif r in ("assistant", "model"):
+                role = "assistant"
+                txt = str(obj.get("content") or obj.get("text") or "")
+        sn = clean_snippet(txt)
+        if role and sn:
+            if role == "user" and not first_prompt:
+                first_prompt = sn
+            if not turns or turns[-1]["role"] != role or turns[-1]["text"] != sn:
+                turns.append({"role": role, "text": sn})
+    return {
+        "firstPrompt": first_prompt,
+        "recentTurns": turns[-6:],
+        "model": model,
+        "fileSize": fsize,
+        "elapsedMs": round((time.time() - t0) * 1000.0, 2),
+    }
+
+
+def cmd_detail(json_str):
+    home_dir = get_home()
+    reqs = json.loads(json_str or "[]")
+    if not isinstance(reqs, list):
+        reqs = [reqs]
+    oc_conn = None
+    results = {}
+    try:
+        for req in reqs:
+            if not isinstance(req, dict):
+                continue
+            ag = str(req.get("agent") or "").lower()
+            sid = str(req.get("id") or "")
+            if not ag or not sid:
+                continue
+            key = "%s:%s" % (ag, sid)
+            if ag == "opencode":
+                if oc_conn is None:
+                    oc_conn = open_sqlite_ro(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db")) or False
+                results[key] = detail_opencode(oc_conn if oc_conn else None, sid)
+            else:
+                fp = str(req.get("source_path") or "")
+                if not fp and ag == "antigravity":
+                    fp = os.path.join(home_dir, ".gemini", "antigravity-cli", "brain", sid, ".system_generated", "logs", "transcript.jsonl")
+                elif not fp and ag == "claude":
+                    matches = glob.glob(os.path.join(home_dir, ".claude", "projects", "*", sid + ".jsonl"))
+                    if matches:
+                        fp = matches[0]
+                results[key] = detail_jsonl(fp, ag)
+    finally:
+        if oc_conn and oc_conn is not False:
+            try:
+                oc_conn.close()
+            except Exception:
+                pass
+    print(json.dumps({"results": results}, ensure_ascii=False))
+
+
+def run_sqlite_write(db_path, sql, params):
+    if not os.path.isfile(db_path):
+        return False
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path, timeout=3.0)
+        conn.execute("PRAGMA busy_timeout = 3000;")
+        conn.execute(sql, params)
+        conn.commit()
+        return True
+    except Exception:
+        return False
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def update_agy_pbtxt(home_dir, sid, next_title):
+    ann_dir = os.path.join(home_dir, ".gemini", "antigravity-cli", "annotations")
+    fp = os.path.join(ann_dir, sid + ".pbtxt")
+    try:
+        raw = ""
+        if os.path.isfile(fp):
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                raw = f.read()
+        pat = re.compile(r'\btitle\s*:\s*"(?:\\.|[^"\\])*"\s*')
+        if next_title:
+            esc = next_title.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
+            rep = 'title:"%s"' % esc
+            if pat.search(raw):
+                raw = re.sub(r'\btitle\s*:\s*"(?:\\.|[^"\\])*"', lambda _: rep, raw, count=1)
+            else:
+                tr = raw.strip()
+                raw = ("%s  %s\n" % (rep, tr)) if tr else (rep + "\n")
+        else:
+            raw = re.sub(r"[ \t]{3,}", "  ", pat.sub("", raw)).strip()
+            if raw:
+                raw += "\n"
+        os.makedirs(ann_dir, exist_ok=True)
+        tmp = "%s.tmp.%d" % (fp, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(raw)
+        os.replace(tmp, fp)
+        return True
+    except Exception:
+        return False
+
+
+def cmd_op(action, json_str):
+    home_dir = get_home()
+    payload = json.loads(json_str or "{}")
+    ov_path = get_overrides_path(home_dir)
+    ov = read_json(ov_path, {"titles": {}, "archived": {}, "deleted": {}, "pinned": {}, "deletedMeta": {}})
+    for field in ("titles", "archived", "deleted", "pinned", "deletedMeta"):
+        if not isinstance(ov.get(field), dict):
+            ov[field] = {}
+    items = payload.get("items") or []
+    now = int(time.time() * 1000)
+    trash_batch = os.path.join(get_data_dir(home_dir), "trash", str(now))
+    moved = []
+    affected = 0
+    native_synced = False
+    for it in items:
+        if not isinstance(it, dict) or not it.get("id") or not it.get("agent"):
+            continue
+        ag = str(it["agent"]).lower()
+        sid = str(it["id"])
+        key = "%s:%s" % (ag, sid)
+        affected += 1
+        if action == "rename":
+            nt = clean_title(payload.get("title") or "", str(payload.get("title") or "").strip())
+            if nt:
+                ov["titles"][key] = nt
+            else:
+                ov["titles"].pop(key, None)
+            if ag == "opencode":
+                if run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET title = ? WHERE id = ?", (nt, sid)):
+                    native_synced = True
+            elif ag == "codex":
+                ok1 = run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET name = ? WHERE id = ?", (nt, sid))
+                ok2 = False
+                try:
+                    idx_p = os.path.join(home_dir, ".codex", "session_index.jsonl")
+                    os.makedirs(os.path.dirname(idx_p), exist_ok=True)
+                    with open(idx_p, "a", encoding="utf-8") as f:
+                        f.write(json.dumps({"id": sid, "thread_name": nt, "updated_at": to_iso(now)}, ensure_ascii=False) + "\n")
+                    ok2 = True
+                except Exception:
+                    pass
+                if ok1 or ok2:
+                    native_synced = True
+            elif ag == "claude":
+                matches = glob.glob(os.path.join(home_dir, ".claude", "projects", "*", sid + ".jsonl"))
+                if matches:
+                    try:
+                        with open(matches[0], "a", encoding="utf-8") as f:
+                            f.write(json.dumps({"type": "custom-title", "customTitle": nt, "sessionId": sid}, ensure_ascii=False) + "\n")
+                        native_synced = True
+                    except Exception:
+                        pass
+            elif ag == "antigravity":
+                ok1 = update_agy_pbtxt(home_dir, sid, nt)
+                ok2 = run_sqlite_write(os.path.join(home_dir, ".gemini", "antigravity-cli", "conversation_summaries.db"), "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?", (nt, sid))
+                if ok1 or ok2:
+                    native_synced = True
+        elif action == "archive":
+            ov["archived"][key] = now
+            if ag == "codex":
+                run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", (now // 1000, sid))
+            elif ag == "opencode":
+                run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = ? WHERE id = ?", (now, sid))
+        elif action == "unarchive":
+            ov["archived"].pop(key, None)
+            if ag == "codex":
+                run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 0, archived_at = NULL WHERE id = ?", (sid,))
+            elif ag == "opencode":
+                run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", (sid,))
+        elif action == "pin":
+            ov["pinned"][key] = True
+        elif action == "unpin":
+            ov["pinned"][key] = False
+        elif action == "delete":
+            ov["deletedMeta"][key] = {
+                "archived": ov["archived"].get(key),
+                "title": ov["titles"].get(key),
+                "pinned": ov["pinned"].get(key) if key in ov["pinned"] else None,
+            }
+            ov["deleted"][key] = now
+            ov["archived"].pop(key, None)
+            ov["titles"].pop(key, None)
+            ov["pinned"].pop(key, None)
+            if ag == "claude":
+                matches = glob.glob(os.path.join(home_dir, ".claude", "projects", "*", sid + ".jsonl"))
+                for src in matches:
+                    try:
+                        os.makedirs(trash_batch, exist_ok=True)
+                        dst = os.path.join(trash_batch, os.path.basename(src))
+                        os.replace(src, dst)
+                        moved.append({"from": src, "to": dst})
+                    except Exception:
+                        pass
+            elif ag == "codex":
+                run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", (now // 1000, sid))
+            elif ag == "opencode":
+                run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = ? WHERE id = ?", (now, sid))
+        elif action == "restore":
+            ov["deleted"].pop(key, None)
+            prev = ov["deletedMeta"].pop(key, None) or {}
+            if prev.get("archived"):
+                ov["archived"][key] = prev["archived"]
+            if prev.get("title"):
+                ov["titles"][key] = prev["title"]
+            if prev.get("pinned") is not None:
+                ov["pinned"][key] = prev["pinned"]
+            if not prev.get("archived"):
+                if ag == "codex":
+                    run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 0, archived_at = NULL WHERE id = ?", (sid,))
+                elif ag == "opencode":
+                    run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", (sid,))
+    if action == "restore":
+        for ent in (payload.get("movedTrashFiles") or []):
+            if isinstance(ent, dict) and ent.get("from") and ent.get("to") and os.path.exists(ent["to"]) and not os.path.exists(ent["from"]):
+                try:
+                    os.makedirs(os.path.dirname(ent["from"]), exist_ok=True)
+                    os.replace(ent["to"], ent["from"])
+                except Exception:
+                    pass
+    write_json_atomic(ov_path, ov)
+    print(json.dumps({
+        "ok": True,
+        "action": action,
+        "affected": affected,
+        "movedTrashFiles": moved,
+        "nativeSynced": native_synced,
+        "nativeLiveApi": False,
+    }, ensure_ascii=False))
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(2)
+    cmd = sys.argv[1]
+    if cmd == "index":
+        machine = sys.argv[2] if len(sys.argv) > 2 else ""
+        limit = int(sys.argv[3]) if len(sys.argv) > 3 else 1000
+        cmd_index(machine, max(20, min(5000, limit)))
+    elif cmd == "detail":
+        cmd_detail(sys.argv[2] if len(sys.argv) > 2 else "[]")
+    elif cmd == "op":
+        if len(sys.argv) < 3:
+            sys.exit(2)
+        cmd_op(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "{}")
+    else:
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

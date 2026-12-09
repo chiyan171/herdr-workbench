@@ -9,6 +9,7 @@ import {
   LEGACY_MJS_SUBPROC_TIMEOUT_RATCHET,
   LEGACY_UNGUARDED_JSON_PARSE_RATCHET,
   checkMjsSubprocessCalls,
+  checkRenderStateCreation,
   checkUnguardedJsonParse,
   findUnguardedJsonParse,
   runLint,
@@ -178,6 +179,43 @@ test("LINT-SUBPROC-2: rejects unsupported { stdin } in .mjs child_process calls 
     assert.equal(v.rule, "LINT-SUBPROC-2");
     assert.match(v.msg, /\{ input: data \}/);
   }
+});
+
+test("LINT-GPUI-8: blocks direct and transitive InputState/TextareaState/EditorState.new() during render() while allowing init/on_click/spawn", () => {
+  const safeSrc = `
+export default class SafeView extends View {
+  init(cx) {
+    this.inp = InputState.new({ placeholder: "ok" });
+  }
+  makeDynamic() {
+    return TextareaState.new({ rows: 2 });
+  }
+  render(cx) {
+    return div()
+      .on_click(() => { this.dyn = this.makeDynamic(); InputState.new({}); })
+      .child(cx.spawn(async () => { this.ed = EditorState.new({}); }));
+  }
+}
+`;
+  assert.deepEqual(checkRenderStateCreation(safeSrc, "overlay/mods/test/safe.js"), []);
+
+  const badSrc = `
+export default class BadView extends View {
+  ensureVarInput(name) {
+    return InputState.new({ placeholder: name });
+  }
+  detailPanel() {
+    return this.ensureVarInput("repo");
+  }
+  render(cx) {
+    return this.detailPanel();
+  }
+}
+`;
+  const v = checkRenderStateCreation(badSrc, "overlay/mods/test/bad.js");
+  assert.equal(v.length, 1);
+  assert.equal(v[0].rule, "LINT-GPUI-8");
+  assert.match(v[0].msg, /render -> detailPanel -> ensureVarInput/);
 });
 
 test("Full repository runLint() passes with 0 violations across all 28 mods", () => {

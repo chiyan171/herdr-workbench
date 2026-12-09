@@ -30,6 +30,9 @@ const cmpIdLower = (a, b) => {
 };
 
 function sortComparator(sortBy) {
+  if (sortBy === "recent_used") {
+    return (a, b) => (b.last_used_at - a.last_used_at) || (b.use_count - a.use_count) || (Number(b.pinned) - Number(a.pinned)) || cmpIdLower(a, b);
+  }
   if (sortBy === "used") {
     return (a, b) => (b.use_count - a.use_count) || (b.last_used_at - a.last_used_at) || (Number(b.pinned) - Number(a.pinned)) || cmpIdLower(a, b);
   }
@@ -465,6 +468,7 @@ export function preparePrompts(store) {
   const recent = [];
   const principles = [];
   const catCounts = new Map();
+  const archivedCatCounts = new Map();
   const tagCounts = new Map();
   let total = 0, pinnedTotal = 0, recentTotal = 0, principlesTotal = 0, archivedTotal = 0;
 
@@ -499,14 +503,15 @@ export function preparePrompts(store) {
     };
     items[i] = item;
 
+    if (item.use_count > 0 || item.last_used_at > 0) { recentTotal++; recent.push(item); }
     if (item.archived) {
       archivedTotal++;
       archived.push(item);
+      archivedCatCounts.set(item.category, (archivedCatCounts.get(item.category) || 0) + 1);
     } else {
       total++;
       active.push(item);
       if (item.pinned) { pinnedTotal++; pinned.push(item); }
-      if (item.use_count > 0 || item.last_used_at > 0) { recentTotal++; recent.push(item); }
       if (item.kind === "principle") { principlesTotal++; principles.push(item); }
       catCounts.set(item.category, (catCounts.get(item.category) || 0) + 1);
       for (let j = 0; j < tags.length; j++) {
@@ -517,13 +522,26 @@ export function preparePrompts(store) {
   }
 
   const categoryFacets = new Array(s.categories.length);
+  const archivedCategoryFacets = new Array(s.categories.length);
   for (let i = 0; i < s.categories.length; i++) {
     const c = s.categories[i];
+    const activeCount = catCounts.get(c.id) || 0;
+    const archivedCount = archivedCatCounts.get(c.id) || 0;
     categoryFacets[i] = {
       id: c.id,
       label: c.label,
       description: c.description || "",
-      count: catCounts.get(c.id) || 0,
+      count: activeCount,
+      activeCount,
+      archivedCount,
+    };
+    archivedCategoryFacets[i] = {
+      id: c.id,
+      label: c.label,
+      description: c.description || "",
+      count: archivedCount,
+      activeCount,
+      archivedCount,
     };
   }
 
@@ -536,6 +554,7 @@ export function preparePrompts(store) {
     itemCount: len,
     statsBase: { total, pinnedTotal, recentTotal, principlesTotal, archivedTotal },
     categoryFacets,
+    archivedCategoryFacets,
     tagFacets,
     scopes: { all: active, pinned, recent, principles, archived },
     sorted: new Map(),
@@ -665,7 +684,8 @@ export function buildPromptPlan(prepared, {
 
   if (index && all.length === index.itemCount) {
     const scopeKey = scope === "archived" || scope === "pinned" || scope === "recent" || scope === "principles" ? scope : "all";
-    const sortKey = sortBy === "used" ? "used" : sortBy === "recent" ? "recent" : "smart";
+    const sortKey = sortBy === "used" ? "used" : sortBy === "recent" ? "recent" : (scopeKey === "recent" ? "recent_used" : "smart");
+    const scopeCategoryFacets = scopeKey === "archived" ? index.archivedCategoryFacets : index.categoryFacets;
     const hasCat = Boolean(categoryId && categoryId !== "__ALL__");
     const hasTagF = Boolean(tagFilter);
     const hasLang = Boolean(langFilter);
@@ -692,7 +712,7 @@ export function buildPromptPlan(prepared, {
             return {
               items: [],
               stats: { ...index.statsBase, filteredTotal: 0 },
-              categoryFacets: index.categoryFacets,
+              categoryFacets: scopeCategoryFacets,
               tagFacets: index.tagFacets,
             };
           }
@@ -704,7 +724,7 @@ export function buildPromptPlan(prepared, {
             return {
               items: [],
               stats: { ...index.statsBase, filteredTotal: 0 },
-              categoryFacets: index.categoryFacets,
+              categoryFacets: scopeCategoryFacets,
               tagFacets: index.tagFacets,
             };
           }
@@ -716,7 +736,7 @@ export function buildPromptPlan(prepared, {
             return {
               items: [],
               stats: { ...index.statsBase, filteredTotal: 0 },
-              categoryFacets: index.categoryFacets,
+              categoryFacets: scopeCategoryFacets,
               tagFacets: index.tagFacets,
             };
           }
@@ -739,7 +759,7 @@ export function buildPromptPlan(prepared, {
             if (tokens[t].length >= 2) { hasBigramToken = true; break; }
           }
           if (hasBigramToken) {
-            const poolKey = scopeKey === "archived" ? "archived" : "all";
+            const poolKey = scopeKey === "archived" ? "archived" : (scopeKey === "recent" ? "recent" : "all");
             const bi = getBigramIndex(index, poolKey);
             let smallest = null;
             for (let t = 0; t < tokens.length; t++) {
@@ -815,7 +835,7 @@ export function buildPromptPlan(prepared, {
         ...index.statsBase,
         filteredTotal: filtered.length,
       },
-      categoryFacets: index.categoryFacets,
+      categoryFacets: scopeCategoryFacets,
       tagFacets: index.tagFacets,
     };
   }
@@ -824,17 +844,19 @@ export function buildPromptPlan(prepared, {
   const categories = prepared?.categories ?? DEFAULT_CATEGORIES;
   let total = 0, pinnedTotal = 0, recentTotal = 0, principlesTotal = 0, archivedTotal = 0;
   const catCounts = new Map();
+  const archivedCatCounts = new Map();
   const tagCounts = new Map();
   const filtered = [];
 
   for (let i = 0; i < all.length; i++) {
     const p = all[i];
+    if (p.use_count > 0 || p.last_used_at > 0) recentTotal++;
     if (p.archived) {
       archivedTotal++;
+      archivedCatCounts.set(p.category, (archivedCatCounts.get(p.category) || 0) + 1);
     } else {
       total++;
       if (p.pinned) pinnedTotal++;
-      if (p.use_count > 0 || p.last_used_at > 0) recentTotal++;
       if (p.kind === "principle") principlesTotal++;
       catCounts.set(p.category, (catCounts.get(p.category) || 0) + 1);
       for (let j = 0; j < p.tags.length; j++) {
@@ -845,10 +867,11 @@ export function buildPromptPlan(prepared, {
 
     if (scope === "archived") {
       if (!p.archived) continue;
+    } else if (scope === "recent") {
+      if (!(p.use_count > 0 || p.last_used_at > 0)) continue;
     } else {
       if (p.archived) continue;
       if (scope === "pinned" && !p.pinned) continue;
-      if (scope === "recent" && !(p.use_count > 0 || p.last_used_at > 0)) continue;
       if (scope === "principles" && p.kind !== "principle") continue;
     }
     if (categoryId && categoryId !== "__ALL__" && p.category !== categoryId) continue;
@@ -858,22 +881,21 @@ export function buildPromptPlan(prepared, {
     filtered.push(p);
   }
 
-  filtered.sort((a, b) => {
-    if (sortBy === "used") {
-      return (b.use_count - a.use_count) || (b.last_used_at - a.last_used_at) || (Number(b.pinned) - Number(a.pinned)) || cmpStr(a.id, b.id);
-    }
-    if (sortBy === "recent") {
-      return (b._updatedTs - a._updatedTs) || (b.last_used_at - a.last_used_at) || cmpStr(b.id, a.id);
-    }
-    return (Number(b.pinned) - Number(a.pinned)) || (b.use_count - a.use_count) || (b._updatedTs - a._updatedTs) || cmpStr(a.id, b.id);
-  });
+  const fallbackSortKey = sortBy === "used" ? "used" : sortBy === "recent" ? "recent" : (scope === "recent" ? "recent_used" : "smart");
+  filtered.sort(sortComparator(fallbackSortKey));
 
-  const categoryFacets = categories.map((c) => ({
-    id: c.id,
-    label: c.label,
-    description: c.description || "",
-    count: catCounts.get(c.id) || 0,
-  }));
+  const categoryFacets = categories.map((c) => {
+    const activeCount = catCounts.get(c.id) || 0;
+    const archivedCount = archivedCatCounts.get(c.id) || 0;
+    return {
+      id: c.id,
+      label: c.label,
+      description: c.description || "",
+      count: scope === "archived" ? archivedCount : activeCount,
+      activeCount,
+      archivedCount,
+    };
+  });
 
   const tagFacets = [...tagCounts.entries()]
     .map(([tag, count]) => ({ tag, count }))

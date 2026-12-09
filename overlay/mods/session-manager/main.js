@@ -6,15 +6,19 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, settings, shared, spaces, terminals, theme,
+  appHome, checking, exec, focused, home, machines, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, terminals, theme, writeTextFile,
 } from "herdr";
 import { readFile } from "fs/promises";
+import { runRemotePython } from "./remote-exec.js";
 import {
   agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, canDeleteSession,
-  collectSessionsForProjects, collectVisibleSessionKeys, computeSessionLayout, detectLiveSessionIds,
-  formatRelativeTime, groupSpacePickerItems, isRowMenuBadgeHit, mergeUndoState, nextDetailKeyAfterDelete,
-  normalizeDir, partitionBatchDelete, pickDefaultTargetSpaceId, prepareSessions, projectLabel,
-  resolveRestoreTarget, sessionItemKey, shellJoin, toggleBatchKey,
+  canReconnectLiveTerminal, cleanSessionTitle, collectSessionsForProjects, collectVisibleSessionKeys,
+  computeSessionLayout, detectLiveSessionIds, extractTerminalMachine, formatRelativeTime,
+  groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, mergeUndoState,
+  nextDetailKeyAfterDelete, normalizeDir, normalizeMachine, partitionBatchDelete,
+  pickDefaultTargetSpaceId, prepareSessions, projectLabel, reconcileLiveTerminals,
+  resolveActiveProjectDir, resolveRestoreTarget, resolveSessionTitle, sessionItemKey, shellJoin,
+  terminalStatusState, toggleBatchKey,
 } from "./core.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -26,8 +30,47 @@ const ROW_H = 52;
 const PROJ_ROW_H = 30;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
-const cacheState = (globalThis[CACHE_KEY] ??= { sessions: [], ts: 0, source: "", inFlight: null, diskLoaded: false });
-const detailCache = (globalThis[DETAIL_CACHE_KEY] ??= new Map());
+const cacheState = (globalThis[CACHE_KEY] ??= {});
+if (!Array.isArray(cacheState.sessions)) cacheState.sessions = [];
+if (!(cacheState.byMachine instanceof Map)) {
+  cacheState.byMachine = new Map();
+  if (cacheState.sessions.length) {
+    cacheState.byMachine.set("", cacheState.sessions.map((s) => ({ ...s, machine: normalizeMachine(s.machine) })));
+  }
+  cacheState.ts = 0;
+  cacheState.diskLoaded = false;
+}
+if (!(cacheState.remoteHomes instanceof Map)) cacheState.remoteHomes = new Map();
+if (!(cacheState.remoteStatus instanceof Map)) cacheState.remoteStatus = new Map();
+if (typeof cacheState.ts !== "number") cacheState.ts = 0;
+if (typeof cacheState.source !== "string") cacheState.source = "";
+if (typeof cacheState.diskLoaded !== "boolean") cacheState.diskLoaded = false;
+if (typeof cacheState.rev !== "number") cacheState.rev = 0;
+if (cacheState.inFlight === undefined) cacheState.inFlight = null;
+if (!(globalThis[DETAIL_CACHE_KEY] instanceof Map)) globalThis[DETAIL_CACHE_KEY] = new Map();
+const detailCache = globalThis[DETAIL_CACHE_KEY];
+let cachedRemotePyScript = null;
+
+async function loadRemotePyScript() {
+  if (cachedRemotePyScript) return cachedRemotePyScript;
+  cachedRemotePyScript = await readFile(`${appHome()}/mods/session-manager/remote-agent.py`, "utf8");
+  return cachedRemotePyScript;
+}
+
+function remoteCachePath(machine) {
+  const safe = String(machine || "").replace(/[^A-Za-z0-9._-]+/g, "_");
+  return `${appHome()}/data/session-manager/cache-remote-${safe}.json`;
+}
+
+function mergeMachineCaches() {
+  const merged = [];
+  for (const list of cacheState.byMachine.values()) {
+    if (Array.isArray(list)) merged.push(...list);
+  }
+  merged.sort((a, b) => (Date.parse(b.timestamp || "") || 0) - (Date.parse(a.timestamp || "") || 0));
+  cacheState.sessions = merged;
+  return merged;
+}
 
 function detailCacheKey(s) {
   return s ? `${sessionItemKey(s)}:${s.timestamp || ""}` : "";
@@ -78,49 +121,21 @@ const cachePath = () => `${appHome()}/data/session-manager/cache.json`;
 const overridesPath = () => `${appHome()}/data/session-manager/overrides.json`;
 const parkedPath = () => `${appHome()}/data/session-park/parked.json`;
 
-function activeSpaceFolder() {
-  const h = normalizeDir(home());
-  const sp = (spaces() ?? []).find((s) => s.active);
+function activeSpaceFolder(forMachine = null) {
+  const sp = (spaces() ?? []).find((s) => s.active) || null;
+  const spMachine = normalizeMachine(sp?.machine);
+  if (forMachine !== null && forMachine !== "__ALL__" && normalizeMachine(forMachine) !== spMachine) {
+    return "";
+  }
   const allPanes = panes() ?? [];
   const f = focused();
   const focusedPane = f?.pane ? allPanes.find((p) => p.pane === f.pane) : null;
-  // 1. Focused non-mod terminal pane cwd
-  if (focusedPane && !focusedPane.mod && focusedPane.cwd && normalizeDir(focusedPane.cwd) !== h) return focusedPane.cwd;
-  if (f?.cwd && normalizeDir(f.cwd) !== h) return f.cwd;
-  // 2. Active tab or any terminal pane inside the active space (prefer deepest non-$HOME project path)
-  if (sp) {
-    const tabIds = new Set((sp.tabs ?? []).map((t) => t.id));
-    const activeTabId = (sp.tabs ?? []).find((t) => t.active)?.id;
-    const activePane = allPanes.find((p) => p.terminal && p.cwd && p.tab === activeTabId && normalizeDir(p.cwd) !== h);
-    if (activePane?.cwd) return activePane.cwd;
-    const spacePanes = allPanes
-      .filter((p) => p.terminal && p.cwd && tabIds.has(p.tab) && normalizeDir(p.cwd) !== h)
-      .sort((a, b) => normalizeDir(b.cwd).length - normalizeDir(a.cwd).length);
-    if (spacePanes[0]?.cwd) return spacePanes[0].cwd;
-    if (!sp.machine && sp.folder) return sp.folder;
+  const effHome = spMachine ? (cacheState.remoteHomes.get(spMachine) || "") : home();
+  if (spMachine) {
+    const dir = normalizeDir(focusedPane && !focusedPane.mod && focusedPane.cwd ? focusedPane.cwd : (sp?.folder || ""));
+    return dir;
   }
-  return f?.cwd || "";
-}
-
-function buildLiveTabTitleMap(termsList, panesList, spacesList, knownIds) {
-  const out = new Map();
-  const liveMap = detectLiveSessionIds(termsList, knownIds);
-  if (!liveMap.size) return out;
-  const paneByTerm = new Map();
-  for (const p of panesList ?? []) {
-    if (p?.terminal) paneByTerm.set(p.terminal, p);
-  }
-  const tabById = new Map();
-  for (const sp of spacesList ?? []) {
-    for (const tb of sp.tabs ?? []) tabById.set(tb.id, tb);
-  }
-  for (const [sid, term] of liveMap.entries()) {
-    const addr = String(term.address ?? term.id ?? "");
-    const pane = paneByTerm.get(addr);
-    const tb = pane ? tabById.get(pane.tab) : null;
-    if (tb?.named && tb.name) out.set(sid, tb.name);
-  }
-  return out;
+  return resolveActiveProjectDir({ focusedPane, focusedInfo: f, activeSpace: sp, allPanes, homeDir: effHome });
 }
 
 function jumpToTerminal(term) {
@@ -148,30 +163,38 @@ export default class SessionManager extends View {
 
     this.sessions = cacheState.sessions;
     this.parkedDb = null;
+    this.tabIdBySessionId = new Map();
     this.prepared = prepareSessions(this.sessions, null, home());
     this.sessionsByKey = new Map(this.prepared.map((s) => [sessionItemKey(s), s]));
     this.knownIdSet = new Set(this.prepared.map((s) => s.id));
     this.lastTermFp = "";
+    this.lastHostContextKey = "";
     this.liveCache = { fp: "", map: new Map(), key: "" };
     this.projFacetsCache = null;
     this.spacePickerCache = null;
     this.syncing = false;
     this.error = null;
-    this.rev = 0;
+    this.rev = cacheState.rev || 0;
 
     this.scope = localStorage.getItem("sm.scope") || "project"; // "project" | "all" | "archived"
     if (this.scope !== "project" && this.scope !== "all" && this.scope !== "archived") this.scope = "project";
+    const initSp = (spaces() ?? []).find((s) => s.active) || null;
+    this.selectedMachine = normalizeMachine(initSp?.machine);
+    this.lastHostMachine = this.selectedMachine;
     this.selectedProject = "__CURRENT__";
     this.agentFilter = null;
     this.onlyLive = false;
     this.onlyPinned = false;
     this.showSubagents = false;
+    this.showScheduled = false;
     this.includeHidden = false;
     this.openingGuard = new Map();
     this.query = "";
     this.projQuery = "";
     this.spaceQuery = "";
     this.renaming = null; // { key, session }
+    this.renameAutoReconnect = false;
+    this.reconnectingKeys = new Set();
     this.activeMenuKey = null;
     this.detailKey = null; // "agent:id" selected for detail view
     this.targetSpaceId = null; // manually selected Space ID or "__NEW__"
@@ -223,11 +246,11 @@ export default class SessionManager extends View {
 
     this.ensureLoaded(cx, { force: false });
     cx.timer.every(5000, (cx) => {
-      // Only invalidate & notify when live terminals actually changed (zero wasted 5s re-renders!)
+      // Only invalidate & notify when live terminals or tab titles actually changed (zero wasted 5s re-renders!)
       const fp = this.terminalFingerprint();
       if (fp !== this.lastTermFp) {
         this.lastTermFp = fp;
-        this.planCache = null;
+        this.rebuildPrepared({ broadcast: false });
         cx.notify();
       }
     });
@@ -249,16 +272,29 @@ export default class SessionManager extends View {
     this.renameInput?.release?.();
   }
 
-  rebuildPrepared() {
-    const rawIds = new Set((this.sessions ?? []).map((s) => s?.id).filter(Boolean));
-    const liveTabTitles = buildLiveTabTitleMap(terminals() ?? [], panes() ?? [], spaces() ?? [], rawIds);
-    this.prepared = prepareSessions(this.sessions, this.parkedDb, home(), liveTabTitles);
+  rebuildPrepared({ broadcast = true } = {}) {
+    const rec = reconcileLiveTerminals({
+      sessions: this.sessions ?? [],
+      terminalsList: terminals() ?? [],
+      panesList: panes() ?? [],
+      spacesList: spaces() ?? [],
+      homeDir: home(),
+      includeRemote: true,
+    });
+    this.prepared = prepareSessions(rec.sessions, this.parkedDb, home(), rec.liveTabTitles);
     this.sessionsByKey = new Map(this.prepared.map((s) => [sessionItemKey(s), s]));
-    this.knownIdSet = new Set(this.prepared.map((s) => s.id));
-    this.liveCache = { fp: "", map: new Map(), key: "" };
+    this.knownIdSet = new Set(this.prepared.map((s) => liveSessionKey(s.machine, s.id)));
+    this.tabIdBySessionId = rec.tabIdBySessionId;
+    const fp = this.terminalFingerprint();
+    this.lastTermFp = fp;
+    this.liveCache = { fp, map: rec.liveMap, key: [...rec.liveMap.keys()].sort().join(",") };
     this.projFacetsCache = null;
     this.planCache = null;
-    this.rev++;
+    this.rev = Math.max(this.rev, cacheState.rev || 0) + 1;
+    cacheState.rev = this.rev;
+    if (broadcast && !checking()) {
+      setShared("session-manager.rev", { rev: cacheState.rev, at: Date.now() });
+    }
   }
 
   terminalFingerprint() {
@@ -269,7 +305,16 @@ export default class SessionManager extends View {
       if (!t || (t.state && t.state !== "live")) continue;
       const fa = t.foreground?.argv;
       const ns = t.program?.shell === false && Array.isArray(t.argv) ? t.argv.join("\x1f") : "";
-      s += `${t.address ?? t.id ?? ""}:${Array.isArray(fa) ? fa.join("\x1f") : ""}:${ns}|`;
+      s += `${t.address ?? t.id ?? ""}:${t.program?.key ?? t.agent ?? ""}:${terminalStatusState(t)}:${t.cwd ?? ""}:${Array.isArray(fa) ? fa.join("\x1f") : ""}:${ns}|`;
+    }
+    const spList = spaces() ?? [];
+    for (let i = 0; i < spList.length; i++) {
+      const tabs = spList[i]?.tabs;
+      if (!Array.isArray(tabs)) continue;
+      for (let j = 0; j < tabs.length; j++) {
+        const tb = tabs[j];
+        if (tb?.named && tb.name) s += `#${tb.id}:${tb.name}`;
+      }
     }
     return s;
   }
@@ -291,7 +336,7 @@ export default class SessionManager extends View {
     try { localStorage.setItem("sm.folded", JSON.stringify(this.foldedProjects)); } catch {}
   }
 
-  ensureLoaded(cx, { force = false } = {}) {
+  ensureLoaded(cx, { force = false, notifyUser = false } = {}) {
     if (checking()) return;
     cx.spawn(async (cx) => {
       await cx.sleep(0);
@@ -301,40 +346,90 @@ export default class SessionManager extends View {
         this.parkedDb = JSON.parse(rawParked);
       } catch { this.parkedDb = null; }
 
-      // Tier 2: fast disk cache hydration (<5ms)
+      // Tier 2: fast disk cache hydration (<5ms) for local + any connected remote machines
+      const remoteList = (machines() ?? []).filter((m) => m && m.name);
       if (!cacheState.diskLoaded) {
         cacheState.diskLoaded = true;
+        let hydrated = false;
         try {
           const raw = JSON.parse(await readFile(cachePath(), "utf8"));
-          if (Array.isArray(raw?.sessions) && raw.sessions.length && !cacheState.sessions.length) {
-            cacheState.sessions = raw.sessions;
+          if (Array.isArray(raw?.sessions) && raw.sessions.length) {
+            cacheState.byMachine.set("", raw.sessions.map((s) => ({ ...s, machine: normalizeMachine(s.machine) })));
             cacheState.ts = Number(raw.ts) || Date.now();
             cacheState.source = raw.source || "cache";
-            this.sessions = cacheState.sessions;
-            this.rebuildPrepared();
-            cx.notify();
+            hydrated = true;
           }
         } catch {}
+        for (const m of remoteList) {
+          try {
+            const rawR = JSON.parse(await readFile(remoteCachePath(m.name), "utf8"));
+            if (Array.isArray(rawR?.sessions)) {
+              cacheState.byMachine.set(m.name, rawR.sessions.map((s) => ({ ...s, machine: m.name })));
+              if (rawR.homeDir) cacheState.remoteHomes.set(m.name, rawR.homeDir);
+              hydrated = true;
+            }
+          } catch {}
+        }
+        if (hydrated) {
+          this.sessions = mergeMachineCaches();
+          this.rebuildPrepared({ broadcast: false });
+          cx.notify();
+        }
       }
 
       const age = Date.now() - (cacheState.ts || 0);
-      if (!force && cacheState.sessions.length > 0 && age < SWR_COOLDOWN_MS) return;
+      if (!force && cacheState.sessions.length > 0 && age < SWR_COOLDOWN_MS) {
+        this.rebuildPrepared({ broadcast: false });
+        cx.notify();
+        return;
+      }
 
-      if (!cacheState.inFlight) {
+      if (!cacheState.inFlight || force) {
         cacheState.inFlight = (async () => {
-          const node = await findNode();
-          if (!node) throw new Error("Node.js not found");
-          const outFile = cachePath();
-          const args = [`${appHome()}/mods/session-manager/session-index.mjs`, outFile, "2000"];
-          if (this.includeHidden) args.push("--include-hidden");
-          if (force) args.push("--force");
-          const r = await exec(node, args, { timeout: 30000 });
-          if (r.code !== 0) throw new Error(r.stderr?.trim() || `session-index failed (${r.code})`);
-          const data = JSON.parse(await readFile(outFile, "utf8"));
-          cacheState.sessions = Array.isArray(data?.sessions) ? data.sessions : [];
-          cacheState.ts = Number(data?.ts) || Date.now();
-          cacheState.source = data?.source || "hb";
-          return cacheState.sessions;
+          const localJob = (async () => {
+            const node = await findNode();
+            if (!node) throw new Error("Node.js not found");
+            const outFile = cachePath();
+            const args = [`${appHome()}/mods/session-manager/session-index.mjs`, outFile, "2000"];
+            if (this.includeHidden) args.push("--include-hidden");
+            if (force) args.push("--force");
+            const r = await exec(node, args, { timeout: 30000 });
+            if (r.code !== 0) throw new Error(r.stderr?.trim() || `session-index failed (${r.code})`);
+            const data = JSON.parse(await readFile(outFile, "utf8"));
+            const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: "" }));
+            cacheState.byMachine.set("", list);
+            cacheState.ts = Number(data?.ts) || Date.now();
+            cacheState.source = data?.source || "sqlite-direct";
+            return list;
+          })();
+
+          const remoteJobs = remoteList.map(async (m) => {
+            if (m.layout !== "ready") {
+              cacheState.remoteStatus.set(m.name, { ok: false, error: "offline" });
+              return [];
+            }
+            try {
+              const pyText = await loadRemotePyScript();
+              const r = await runRemotePython(exec, m.name, pyText, ["index", m.name, "1000"], { timeout: 25000 });
+              if (r.code !== 0) throw new Error((r.stderr || "").trim().split("\n")[0] || `exit ${r.code}`);
+              const data = JSON.parse((r.stdout || "").trim());
+              const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: m.name }));
+              cacheState.byMachine.set(m.name, list);
+              if (data?.homeDir) cacheState.remoteHomes.set(m.name, data.homeDir);
+              cacheState.remoteStatus.set(m.name, { ok: true, error: null, count: list.length });
+              writeTextFile(remoteCachePath(m.name), JSON.stringify(data), null).catch(() => {});
+              return list;
+            } catch (e) {
+              cacheState.remoteStatus.set(m.name, { ok: false, error: String(e?.message ?? e) });
+              return cacheState.byMachine.get(m.name) || [];
+            }
+          });
+
+          const [localRes] = await Promise.allSettled([localJob, ...remoteJobs]);
+          if (localRes.status === "rejected" && !cacheState.byMachine.size) {
+            throw localRes.reason;
+          }
+          return mergeMachineCaches();
         })().finally(() => { cacheState.inFlight = null; });
       }
 
@@ -343,7 +438,16 @@ export default class SessionManager extends View {
       cx.notify();
       try {
         this.sessions = await cacheState.inFlight;
-        this.rebuildPrepared();
+        this.rebuildPrepared({ broadcast: true });
+        if (notifyUser) {
+          const liveCount = this.liveCache.map?.size || 0;
+          notify({
+            title: "会话管理",
+            body: `已刷新：共 ${this.prepared.length} 条会话（${liveCount} 运行中）`,
+            level: "success",
+            timeout: 2200,
+          });
+        }
       } catch (e) {
         if (!this.sessions.length) this.error = String(e?.message ?? e);
       } finally {
@@ -353,20 +457,22 @@ export default class SessionManager extends View {
     });
   }
 
-  getSpacePickerItems(sessionDir = "") {
+  getSpacePickerItems(sessionDir = "", machine = "") {
     const spList = spaces() ?? [];
     const folders = shared("space.folders");
+    const wantMachine = normalizeMachine(machine);
     const normDir = normalizeDir(sessionDir);
-    let spSig = `${normDir}|`;
+    let spSig = `${wantMachine}|${normDir}|`;
     for (let i = 0; i < spList.length; i++) {
       const s = spList[i];
-      if (!s || s.machine) continue;
+      if (!s || normalizeMachine(s.machine) !== wantMachine) continue;
       spSig += `${s.id}:${s.name || ""}:${s.folder || ""}:${s.active ? 1 : 0};`;
     }
-    const fSig = folders?.root ? `${folders.root.length}:${folders.root.map((e) => (typeof e === "string" ? e : `${e?.id}:${e?.name}:${(e?.spaces || []).join(".")}`)).join(",")}` : "";
+    const fSig = folders?.root ? `${folders.root.length}:${folders.root.map((e) => (typeof e === "string" ? e : `${e?.id}:${e?.on || ""}:${e?.name}:${(e?.spaces || []).join(".")}`)).join(",")}` : "";
     const cacheKey = `${spSig}#${fSig}`;
     if (this.spacePickerCache?.key === cacheKey) return this.spacePickerCache.items;
-    const items = buildSpacePickerItems(spList, folders, normDir, home());
+    const effHome = wantMachine ? (cacheState.remoteHomes.get(wantMachine) || "") : home();
+    const items = buildSpacePickerItems(spList, folders, normDir, effHome, wantMachine);
     this.spacePickerCache = { key: cacheKey, items };
     return items;
   }
@@ -379,7 +485,7 @@ export default class SessionManager extends View {
     this.spaceQuery = "";
     try { this.spaceSearchInput.set_value(""); } catch {}
     this.detailScroll?.scroll_to_item?.(0);
-    const spaceItems = this.getSpacePickerItems(session.directory);
+    const spaceItems = this.getSpacePickerItems(session.directory, session.machine);
     this.targetSpaceId = pickDefaultTargetSpaceId(spaceItems);
     this.loadDetailWithPrefetch(session, rows, cx);
     cx.notify();
@@ -411,20 +517,34 @@ export default class SessionManager extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const node = await findNode();
-        if (!node) return;
-        const script = `${appHome()}/mods/session-manager/session-detail.mjs`;
-        const payload = batch.map((s) => ({ agent: s.agent, id: s.id, source_path: s.source_path || "" }));
-        const r = await exec(node, [script, JSON.stringify(payload)], { timeout: 10000 }).catch(() => null);
-        if (r?.code === 0 && r.stdout) {
-          const parsed = JSON.parse(r.stdout);
-          const results = parsed?.results || {};
-          for (let i = 0; i < batch.length; i++) {
-            const s = batch[i];
-            const res = results[sessionItemKey(s)];
-            if (res) setDetailCached(s, res);
-          }
+        const byMachine = new Map();
+        for (const s of batch) {
+          const m = normalizeMachine(s.machine);
+          if (!byMachine.has(m)) byMachine.set(m, []);
+          byMachine.get(m).push(s);
         }
+        await Promise.all([...byMachine.entries()].map(async ([m, list]) => {
+          const payload = list.map((s) => ({ agent: s.agent, id: s.id, source_path: s.source_path || "" }));
+          let r = null;
+          if (!m) {
+            const node = await findNode();
+            if (!node) return;
+            const script = `${appHome()}/mods/session-manager/session-detail.mjs`;
+            r = await exec(node, [script, JSON.stringify(payload)], { timeout: 10000 }).catch(() => null);
+          } else {
+            const pyText = await loadRemotePyScript();
+            r = await runRemotePython(exec, m, pyText, ["detail", JSON.stringify(payload)], { timeout: 15000 }).catch(() => null);
+          }
+          if (r?.code === 0 && r.stdout) {
+            const parsed = JSON.parse(r.stdout);
+            const results = parsed?.results || {};
+            for (let i = 0; i < list.length; i++) {
+              const s = list[i];
+              const res = results[`${String(s.agent).toLowerCase()}:${s.id}`] || results[sessionItemKey(s)];
+              if (res) setDetailCached(s, res);
+            }
+          }
+        }));
       } catch {} finally {
         for (let i = 0; i < batch.length; i++) this.detailInFlight.delete(detailCacheKey(batch[i]));
         cx.notify();
@@ -448,13 +568,23 @@ export default class SessionManager extends View {
     if (Date.now() - lastOpen < 1500) return;
     this.openingGuard.set(guardKey, Date.now());
 
-    const liveMap = detectLiveSessionIds(terminals() ?? [], [session.id]);
-    const liveTerm = liveMap.get(session.id) || null;
+    const m = normalizeMachine(session.machine);
+    const lk = liveSessionKey(m, session.id);
+    const liveTerm = this.liveCache.map?.get(lk)
+      || (!m ? this.liveCache.map?.get(session.id) : null)
+      || detectLiveSessionIds(terminals() ?? [], [lk]).get(lk)
+      || (session._terminalAddr ? (terminals() ?? []).find((t) => String(t?.address ?? t?.id ?? "") === session._terminalAddr) : null)
+      || null;
+    if (session._liveOnly && liveTerm) {
+      jumpToTerminal(liveTerm);
+      return;
+    }
+    const effHome = m ? (session.remote_home || cacheState.remoteHomes.get(m) || "") : home();
     const target = resolveRestoreTarget({
       session,
       spacesList: spaces() ?? [],
       liveTerm,
-      homeDir: home(),
+      homeDir: effHome,
       targetSpaceId,
       forceNewTab,
     });
@@ -464,9 +594,10 @@ export default class SessionManager extends View {
     }
     const dir = target.folder;
     cx.spawn(async (cx) => {
-      const exists = await exec("test", ["-d", dir], { timeout: 3000 }).then((r) => r.code === 0, () => false);
+      const testOpts = m ? { on: m, timeout: 5000 } : { timeout: 3000 };
+      const exists = await exec("test", ["-d", dir], testOpts).then((r) => r.code === 0, () => false);
       if (!exists) {
-        notify({ title: "目录不存在", body: `${dir} 已被移除，无法恢复该会话。`, level: "warning" });
+        notify({ title: "目录不存在", body: `${m ? `[${m}] ` : ""}${dir} 已被移除，无法恢复该会话。`, level: "warning" });
         return;
       }
       const argv = buildShellResumeArgv(session.resume_command, dir);
@@ -478,7 +609,8 @@ export default class SessionManager extends View {
         run("space.select", { id: target.spaceId });
         run("tab.new", { space: target.spaceId, folder: dir, argv, name: target.name });
       } else {
-        run("space.new", { folder: dir, argv, tab: target.tab });
+        const spArgs = m ? { machine: m, folder: dir, argv, tab: target.tab } : { folder: dir, argv, tab: target.tab };
+        run("space.new", spArgs);
       }
       cx.notify();
     });
@@ -491,28 +623,63 @@ export default class SessionManager extends View {
 
   runSessionOp(action, payloadOrFn, onLocalUpdate, cx, { silent = false } = {}) {
     const task = async () => {
-      const node = await findNode();
-      if (!node) {
-        notify({ title: "操作失败", body: "未找到 Node.js 运行时。", level: "error" });
-        return { ok: false, res: null };
-      }
       const payload = typeof payloadOrFn === "function" ? payloadOrFn() : payloadOrFn;
-      const script = `${appHome()}/mods/session-manager/session-ops.mjs`;
-      const r = await exec(node, [script, overridesPath(), cachePath(), action, JSON.stringify(payload)], { timeout: 15000 })
-        .catch((e) => ({ code: 1, stderr: String(e) }));
-      if (r.code !== 0) {
-        notify({ title: "操作失败", body: (r.stderr || "").trim().split("\n").pop() || `session-ops exit ${r.code}`, level: "error" });
-        return { ok: false, res: null };
+      const allItems = Array.isArray(payload?.items) ? payload.items : [];
+      const groups = new Map();
+      for (const it of allItems) {
+        const m = normalizeMachine(it?.machine);
+        if (!groups.has(m)) groups.set(m, []);
+        groups.get(m).push(it);
       }
-      let parsed = null;
-      try { parsed = JSON.parse((r.stdout || "").trim()); } catch {}
-      onLocalUpdate?.(parsed);
+      if (!groups.size) groups.set("", []);
+
+      let mergedMoved = [];
+      let anyLiveApi = false;
+      let anyNative = false;
+      let totalAffected = 0;
+
+      for (const [m, items] of groups.entries()) {
+        const subPayload = { ...payload, items };
+        if (Array.isArray(payload?.movedTrashFiles)) {
+          subPayload.movedTrashFiles = payload.movedTrashFiles.filter((tf) => normalizeMachine(tf?.machine) === m);
+        }
+        let r;
+        if (!m) {
+          const node = await findNode();
+          if (!node) {
+            notify({ title: "操作失败", body: "未找到 Node.js 运行时。", level: "error" });
+            return { ok: false, res: null };
+          }
+          const script = `${appHome()}/mods/session-manager/session-ops.mjs`;
+          r = await exec(node, [script, overridesPath(), cachePath(), action, JSON.stringify(subPayload)], { timeout: 15000 })
+            .catch((e) => ({ code: 1, stderr: String(e) }));
+        } else {
+          const pyText = await loadRemotePyScript();
+          r = await runRemotePython(exec, m, pyText, ["op", action, JSON.stringify(subPayload)], { timeout: 20000 })
+            .catch((e) => ({ code: 1, stderr: String(e) }));
+        }
+        if (r.code !== 0) {
+          notify({ title: "操作失败", body: (r.stderr || "").trim().split("\n").pop() || `session-ops exit ${r.code}`, level: "error" });
+          return { ok: false, res: null };
+        }
+        let parsed = null;
+        try { parsed = JSON.parse((r.stdout || "").trim()); } catch {}
+        if (Array.isArray(parsed?.movedTrashFiles)) {
+          for (const tf of parsed.movedTrashFiles) mergedMoved.push({ ...tf, machine: m });
+        }
+        if (parsed?.nativeLiveApi) anyLiveApi = true;
+        if (parsed?.nativeSynced) anyNative = true;
+        totalAffected += Number(parsed?.affected) || 0;
+      }
+
+      const finalParsed = { ok: true, action, affected: totalAffected, movedTrashFiles: mergedMoved, nativeSynced: anyNative, nativeLiveApi: anyLiveApi };
+      onLocalUpdate?.(finalParsed);
       if (!silent) {
         cacheState.sessions = this.sessions;
         this.rebuildPrepared();
         cx.notify();
       }
-      return { ok: true, res: parsed };
+      return { ok: true, res: finalParsed };
     };
     const next = this.opQueue.then(task, task);
     this.opQueue = next.catch(() => {});
@@ -530,7 +697,7 @@ export default class SessionManager extends View {
       cx.notify();
     }
     cx.spawn(async (cx) => {
-      const { ok } = await this.runSessionOp(nextPinned ? "pin" : "unpin", { items: [{ agent: s.agent, id: s.id }] }, null, cx, { silent: true });
+      const { ok } = await this.runSessionOp(nextPinned ? "pin" : "unpin", { items: [{ agent: s.agent, id: s.id, machine: normalizeMachine(s.machine) }] }, null, cx, { silent: true });
       if (!ok && raw) {
         raw.pinned = prevPinned;
         cacheState.sessions = this.sessions;
@@ -558,7 +725,7 @@ export default class SessionManager extends View {
     }
     cx.notify();
     cx.spawn(async (cx) => {
-      const { ok } = await this.runSessionOp(nextArchived ? "archive" : "unarchive", { items: [{ agent: s.agent, id: s.id }] }, null, cx, { silent: true });
+      const { ok } = await this.runSessionOp(nextArchived ? "archive" : "unarchive", { items: [{ agent: s.agent, id: s.id, machine: normalizeMachine(s.machine) }] }, null, cx, { silent: true });
       if (!ok) {
         if (raw) { raw.archived = prevArch; raw.hidden = prevHidden; cacheState.sessions = this.sessions; this.rebuildPrepared(); }
         this.undoBanner = prevUndo;
@@ -640,7 +807,7 @@ export default class SessionManager extends View {
     }
     const snapshots = deletable.map((x) => ({ ...x }));
     const delKeys = new Set(deletable.map(sessionItemKey));
-    const itemsPayload = deletable.map((s) => ({ agent: s.agent, id: s.id, directory: s.directory }));
+    const itemsPayload = deletable.map((s) => ({ agent: s.agent, id: s.id, directory: s.directory, machine: normalizeMachine(s.machine) }));
     const delDirs = projectDirs ? new Set(projectDirs.map(normalizeDir)) : null;
     const prevSessions = this.sessions;
     const prevDetailKey = this.detailKey;
@@ -723,7 +890,7 @@ export default class SessionManager extends View {
     ++this.undoSeq;
     this.undoBanner = null;
     const prevSessions = this.sessions;
-    const itemsPayload = u.items.map((s) => ({ agent: s.agent, id: s.id, directory: s.directory }));
+    const itemsPayload = u.items.map((s) => ({ agent: s.agent, id: s.id, directory: s.directory, machine: normalizeMachine(s.machine) }));
     const action = u.kind === "archive" ? "unarchive" : "restore";
 
     // Synchronous 1-frame optimistic restore
@@ -772,7 +939,7 @@ export default class SessionManager extends View {
     const targets = this.sessions.filter((s) => this.selectedKeys.has(sessionItemKey(s)));
     if (!targets.length) return;
     const targetKeys = new Set(targets.map(sessionItemKey));
-    const itemsPayload = targets.map((s) => ({ agent: s.agent, id: s.id }));
+    const itemsPayload = targets.map((s) => ({ agent: s.agent, id: s.id, machine: normalizeMachine(s.machine) }));
     const prevStates = targets.map((s) => ({ s, archived: s.archived, hidden: s.hidden }));
     const prevSelected = new Set(this.selectedKeys);
     const prevUndo = this.undoBanner;
@@ -802,9 +969,75 @@ export default class SessionManager extends View {
     });
   }
 
+  reconnectLiveSession(s, cx, { fromRename = false } = {}) {
+    if (!s) return;
+    const itemKey = sessionItemKey(s);
+    if (this.reconnectingKeys.has(itemKey)) return;
+    const m = normalizeMachine(s.machine);
+    const lk = liveSessionKey(m, s.id);
+    let term = this.liveCache.map.get(lk) || (!m ? this.liveCache.map.get(s.id) : null);
+    if (!term) {
+      this.rebuildPrepared({ broadcast: false });
+      term = this.liveCache.map.get(lk) || (!m ? this.liveCache.map.get(s.id) : null);
+    }
+    if (!term) {
+      notify({ title: "会话管理", body: "未找到该会话的运行中终端。", level: "warning", timeout: 2600 });
+      return;
+    }
+    if (isTerminalBusy(term)) {
+      notify({ title: "会话管理", body: "该会话正在执行任务，为防打断已跳过重连，请等空闲后再试。", level: "warning", timeout: 3200 });
+      return;
+    }
+    if (s._liveOnly || !Array.isArray(s.resume_command) || !s.resume_command.length) {
+      notify({ title: "会话管理", body: "该会话尚未生成可恢复命令，请先发送一条消息后再试。", level: "warning", timeout: 2800 });
+      return;
+    }
+    const address = String(term.address ?? term.id ?? "");
+    this.reconnectingKeys.add(itemKey);
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const node = await findNode();
+        if (!node) {
+          notify({ title: "重连失败", body: "未找到 Node.js 运行时。", level: "error" });
+          return;
+        }
+        const script = `${appHome()}/mods/session-manager/session-ops.mjs`;
+        const payload = { address, resumeCommand: s.resume_command, directory: s.directory || "", machine: m, allowRemote: Boolean(m) };
+        const r = await exec(node, [script, overridesPath(), cachePath(), "reconnect", JSON.stringify(payload)], { timeout: 20000 })
+          .catch((e) => ({ code: 1, stderr: String(e), stdout: "" }));
+        let parsed = null;
+        try { parsed = JSON.parse((r.stdout || "").trim()); } catch {}
+        if (r.code === 0 && parsed?.ok && parsed?.reconnected) {
+          notify({
+            title: "会话管理",
+            body: fromRename
+              ? "已改标题并原位重连空闲 CLI，底部标题约 1-2 秒内刷新"
+              : "已原位重连空闲 CLI，标题与状态约 1-2 秒内刷新",
+            level: "success",
+            timeout: 3200,
+          });
+        } else {
+          notify({
+            title: "未自动重连",
+            body: parsed?.reason || (r.stderr || "").trim().split("\n").pop() || "未能自动重连，请手动退出并恢复会话",
+            level: "warning",
+            timeout: 3800,
+          });
+        }
+      } finally {
+        this.reconnectingKeys.delete(itemKey);
+        this.rebuildPrepared({ broadcast: true });
+        cx.notify();
+      }
+    });
+  }
+
   startRename(s, cx) {
     this.activeMenuKey = null;
     this.renaming = s;
+    this.renameAutoReconnect = false;
     this.renameInput.set_value(s.title || "");
     this.renameInput.focus();
     cx.notify();
@@ -814,62 +1047,117 @@ export default class SessionManager extends View {
     const s = this.renaming;
     if (!s) return;
     const next = this.renameInput.value().trim();
+    const autoReconnect = Boolean(this.renameAutoReconnect);
     this.renaming = null;
+    this.renameAutoReconnect = false;
     const raw = this.findRawSession(s);
     const prevSnapshot = raw ? { db_title: raw.db_title, title: raw.title, _hasCustomTitle: raw._hasCustomTitle, is_empty: raw.is_empty } : null;
-    let updatedTitle = next || s.original_title || s.id;
+    const restoredDefault = resolveSessionTitle({ ...s, db_title: "", title: s.original_title, original_title: s.original_title });
+    const updatedTitle = next ? cleanSessionTitle(next, next) : restoredDefault;
+
+    // Sync open Herdr tab(s) immediately -> updates BOTH top tab bar (tabs-names) AND left Agents sidebar (mark-agents-unread)!
+    const lk = liveSessionKey(s.machine, s.id);
+    const tabIds = [...(this.tabIdBySessionId.get(lk) || (!normalizeMachine(s.machine) ? this.tabIdBySessionId.get(s.id) : null) || [])];
+    if (s._tabId && !tabIds.includes(s._tabId)) tabIds.push(s._tabId);
+    const prevTabNames = [];
+    if (tabIds.length) {
+      const tabById = new Map();
+      for (const sp of spaces() ?? []) {
+        for (const tb of sp?.tabs ?? []) if (tb?.id) tabById.set(tb.id, tb);
+      }
+      for (const tid of tabIds) {
+        const tb = tabById.get(tid);
+        if (tb) prevTabNames.push({ id: tid, name: tb.name || "" });
+        run("tab.rename", { id: tid, name: updatedTitle });
+      }
+    }
+
     if (raw) {
-      raw.db_title = next;
-      raw.title = next || raw.original_title || raw.id;
+      raw.db_title = next ? updatedTitle : "";
+      raw.title = updatedTitle;
       raw._hasCustomTitle = Boolean(next);
       if (next) raw.is_empty = false;
-      updatedTitle = raw.title;
-      this.rebuildPrepared();
+      cacheState.sessions = this.sessions;
     }
+    this.rebuildPrepared({ broadcast: true });
     cx.notify();
+
+    if (s._liveOnly) {
+      notify({ title: "会话管理", body: `已同步更新运行中会话标题：${updatedTitle}`, level: "success", timeout: 2200 });
+      return;
+    }
+
     cx.spawn(async (cx) => {
-      const { ok } = await this.runSessionOp("rename", { items: [{ agent: s.agent, id: s.id, directory: s.directory }], title: next }, null, cx, { silent: true });
+      const { ok, res } = await this.runSessionOp("rename", { items: [{ agent: s.agent, id: s.id, directory: s.directory, machine: normalizeMachine(s.machine) }], title: next }, null, cx, { silent: true });
       if (ok) {
-        notify({ title: "会话管理", body: `已更新标题：${updatedTitle}`, level: "success", timeout: 2200 });
-      } else if (raw && prevSnapshot) {
-        raw.db_title = prevSnapshot.db_title;
-        raw.title = prevSnapshot.title;
-        raw._hasCustomTitle = prevSnapshot._hasCustomTitle;
-        raw.is_empty = prevSnapshot.is_empty;
-        this.rebuildPrepared();
-        cx.notify();
+        const isLiveSession = tabIds.length > 0 || this.liveCache.map.has(lk) || (!normalizeMachine(s.machine) && this.liveCache.map.has(s.id));
+        if (autoReconnect && isLiveSession && Array.isArray(s.resume_command) && s.resume_command.length > 0) {
+          this.reconnectLiveSession(s, cx, { fromRename: true });
+          return;
+        }
+        const msg = isLiveSession
+          ? (res?.nativeLiveApi
+            ? `已同步更新标题（标签/左侧栏与 CLI 实时同步）：${updatedTitle}`
+            : `已更新标题并同步标签/左侧栏与 CLI 磁盘记录（可在详情页点击「↻ 重连刷新标题」立即刷新 CLI 底部栏）`)
+          : `已更新标题并写入 ${agentMeta(s.agent).label} 原生记录：${updatedTitle}`;
+        notify({ title: "会话管理", body: msg, level: "success", timeout: 3200 });
+      } else {
+        for (const prev of prevTabNames) run("tab.rename", { id: prev.id, name: prev.name });
+        if (raw && prevSnapshot) {
+          raw.db_title = prevSnapshot.db_title;
+          raw.title = prevSnapshot.title;
+          raw._hasCustomTitle = prevSnapshot._hasCustomTitle;
+          raw.is_empty = prevSnapshot.is_empty;
+          cacheState.sessions = this.sessions;
+          this.rebuildPrepared({ broadcast: true });
+          cx.notify();
+        }
       }
     });
   }
 
+  exitStackedDetail(isThreePane = false) {
+    this.activeMenuKey = null;
+    this.armedDelete = null;
+    this.projectDeleteModal = null;
+    if (!isThreePane) {
+      this.detailKey = null;
+      this.renaming = null;
+      this.renameAutoReconnect = false;
+    }
+  }
+
   getPlan(isWide) {
-    const projectDir = activeSpaceFolder();
+    const projectDir = activeSpaceFolder(this.selectedMachine);
     const fp = this.terminalFingerprint();
-    this.lastTermFp = fp;
     if (this.liveCache.fp !== fp) {
-      const liveMap = detectLiveSessionIds(terminals() ?? [], this.knownIdSet);
-      this.liveCache = { fp, map: liveMap, key: [...liveMap.keys()].sort().join(",") };
+      this.rebuildPrepared({ broadcast: false });
     }
     const liveMap = this.liveCache.map;
     const liveKey = this.liveCache.key;
     const selProj = isWide ? (this.selectedProject === "__CURRENT__" && !projectDir ? "__ALL__" : this.selectedProject) : null;
-    const key = `${this.rev}\0${this.foldRev}\0${isWide ? 1 : 0}\0${this.scope}\0${selProj ?? ""}\0${projectDir}\0${this.agentFilter ?? ""}\0${this.onlyLive ? 1 : 0}\0${this.onlyPinned ? 1 : 0}\0${this.showSubagents ? 1 : 0}\0${this.query}\0${liveKey}`;
+    const key = `${this.rev}\0${this.foldRev}\0${isWide ? 1 : 0}\0${this.scope}\0${selProj ?? ""}\0${this.selectedMachine}\0${projectDir}\0${this.agentFilter ?? ""}\0${this.onlyLive ? 1 : 0}\0${this.onlyPinned ? 1 : 0}\0${this.showSubagents ? 1 : 0}\0${this.showScheduled ? 1 : 0}\0${this.query}\0${liveKey}`;
     if (this.planCache?.key === key) return this.planCache.val;
-    const pfKey = `${this.rev}\0${liveKey}\0${projectDir}\0${this.showSubagents ? 1 : 0}`;
+    const pfKey = `${this.rev}\0${liveKey}\0${this.selectedMachine}\0${projectDir}\0${this.showSubagents ? 1 : 0}\0${this.showScheduled ? 1 : 0}`;
     let projFacetsOverride = this.projFacetsCache?.key === pfKey ? this.projFacetsCache.val : null;
+    const effHome = this.selectedMachine && this.selectedMachine !== "__ALL__"
+      ? (cacheState.remoteHomes.get(this.selectedMachine) || "")
+      : home();
     const plan = buildSessionRows({
       sessions: this.prepared,
       liveIds: liveMap,
       scope: this.scope,
       projectDir,
       selectedProject: selProj,
+      selectedMachine: this.selectedMachine,
       agentFilter: this.agentFilter,
       onlyLive: this.onlyLive,
       onlyPinned: this.onlyPinned,
       showSubagents: this.showSubagents,
+      showScheduled: this.showScheduled,
       query: this.query,
       foldedProjects: this.foldedProjects,
-      homeDir: home(),
+      homeDir: effHome,
       projectFacetsOverride: projFacetsOverride,
     });
     if (!projFacetsOverride) this.projFacetsCache = { key: pfKey, val: plan.projectFacets };
@@ -924,6 +1212,9 @@ export default class SessionManager extends View {
           .when(!row.live && s.parked, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.blocked)))
           .when(Boolean(s.pinned), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("★")))
           .when(Boolean(s.archived || s.hidden), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(t.raised).text_size(9).text_color(t.dim).child("归档")))
+          .when(Boolean(s.is_scheduled), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(t.blocked, "1e")).text_size(9).text_color(t.blocked).child("定时")))
+          .when(Boolean(s.is_subagent && !s.is_scheduled), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(t.raised).text_size(9).text_color(t.dim).child("子代理")))
+          .when(Boolean(s.machine && this.selectedMachine === "__ALL__"), (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "18")).text_size(9.5).text_color(t.accent).child(s.machine)))
           .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(s.title || s.id))
           .child(div().flex_none().text_size(10.5).text_color(t.dim).child(formatRelativeTime(s.timestamp))))
@@ -1014,9 +1305,7 @@ export default class SessionManager extends View {
         .on_click((_e, cx) => {
           this.selectedProject = id;
           this.selectedKeys.clear();
-          this.armedDelete = null;
-          this.projectDeleteModal = null;
-          if (!lay.isThreePane) { this.detailKey = null; this.renaming = null; }
+          this.exitStackedDetail(lay.isThreePane);
           this.planCache = null;
           this.scroll.scroll_to_item(0);
           cx.notify();
@@ -1045,10 +1334,15 @@ export default class SessionManager extends View {
           .tooltip("批量删除左侧项目及其全部对话")
           .on_click((_e, cx) => {
             this.projBatchMode = !this.projBatchMode;
-            if (this.projBatchMode) { this.batchMode = false; this.selectedKeys.clear(); }
-            else this.selectedProjects.clear();
-            this.armedDelete = null;
-            this.projectDeleteModal = null;
+            if (this.projBatchMode) {
+              this.batchMode = false;
+              this.selectedKeys.clear();
+              this.exitStackedDetail(lay.isThreePane);
+            } else {
+              this.selectedProjects.clear();
+              this.armedDelete = null;
+              this.projectDeleteModal = null;
+            }
             cx.notify();
           })
           .child(this.projBatchMode ? `☑ (${selProjCount})` : "☐ 删项目")))
@@ -1114,9 +1408,7 @@ export default class SessionManager extends View {
               } else {
                 this.selectedProject = dir;
                 this.selectedKeys.clear();
-                this.armedDelete = null;
-                this.projectDeleteModal = null;
-                if (!lay.isThreePane) { this.detailKey = null; this.renaming = null; }
+                this.exitStackedDetail(lay.isThreePane);
                 this.planCache = null;
                 this.scroll.scroll_to_item(0);
                 cx.notify();
@@ -1141,11 +1433,15 @@ export default class SessionManager extends View {
 
     const meta = agentMeta(s.agent);
     const badgeColor = t[meta.colorKey] ?? t.muted;
-    const isLive = liveMap.has(s.id);
+    const sMachine = normalizeMachine(s.machine);
+    const sLiveKey = liveSessionKey(sMachine, s.id);
+    const liveTerm = liveMap.get(sLiveKey) || (!sMachine ? liveMap.get(s.id) : null) || null;
+    const isLive = Boolean(liveTerm);
     const isArch = Boolean(s.archived || s.hidden);
-    const { name: projName, tidy } = projectLabel(s.directory, home());
+    const effHome = sMachine ? (s.remote_home || cacheState.remoteHomes.get(sMachine) || "") : home();
+    const { name: projName, tidy } = projectLabel(s.directory, effHome);
     const detail = getDetailCached(s);
-    const spaceItems = this.getSpacePickerItems(s.directory);
+    const spaceItems = this.getSpacePickerItems(s.directory, sMachine);
     const validTarget = this.targetSpaceId === "__NEW__" || spaceItems.some((x) => x.id === this.targetSpaceId);
     const selectedSpaceId = validTarget ? this.targetSpaceId : pickDefaultTargetSpaceId(spaceItems);
     const selectedSpace = selectedSpaceId === "__NEW__" ? null : spaceItems.find((x) => x.id === selectedSpaceId) || null;
@@ -1175,29 +1471,44 @@ export default class SessionManager extends View {
         .child(div().w_full().min_w(0).text_size(14).font_semibold().text_color(t.foreground).child(s.title || s.id))
         .child(h_flex().w_full().min_w(0).gap(5).flex_wrap()
           .child(btn("sm-d-ren", "改标题", false, (cx) => this.startRename(s, cx)))
-          .child(btn("sm-d-pin", s.pinned ? "取消置顶" : "置顶", Boolean(s.pinned), (cx) => this.togglePin(s, cx)))
-          .child(btn("sm-d-arch", isArch ? "取消归档" : "归档", isArch, (cx) => this.toggleArchive(s, cx)))
-          .child(btn("sm-d-copy", "复制命令", false, (cx) => this.copyResumeCommand(s, cx)))
+          .child(btn("sm-d-pin", s.pinned ? "取消置顶" : "置顶", Boolean(s.pinned), (cx) => this.togglePin(s, cx), false, Boolean(s._liveOnly), s._liveOnly ? "新会话尚未写入磁盘历史" : null))
+          .child(btn("sm-d-arch", isArch ? "取消归档" : "归档", isArch, (cx) => this.toggleArchive(s, cx), false, Boolean(s._liveOnly), s._liveOnly ? "新会话尚未写入磁盘历史" : null))
+          .child(btn("sm-d-copy", "复制命令", false, (cx) => this.copyResumeCommand(s, cx), false, Boolean(s._liveOnly), s._liveOnly ? "新会话尚未生成恢复命令" : null))
           .child(btn(
             "sm-d-del",
             "删除",
             false,
             (cx) => this.deleteSessionsImmediate([s], liveMap, cx, { visibleRows: rows, isThreePane }),
             true,
-            !canDel,
-            canDel ? "移入本地回收站（无二次确认，底部可随时撤销）" : "会话正在运行中，请先关闭标签页后再删除",
+            !canDel || Boolean(s._liveOnly),
+            canDel && !s._liveOnly ? "移入本地回收站（无二次确认，底部可随时撤销）" : "会话正在运行中，请先关闭标签页后再删除",
           ))))
       // Restore to Target Space Bento Card (ALL Spaces listed unclipped, grouped by sidebar folder!)
       .child(v_flex().w_full().min_w(0).p(11).gap(8).rounded(9).bg(t.raised).border_1().border_color(t.border).shadow_xs()
         .child(h_flex().w_full().items_center().gap(6)
           .child(div().text_size(12).font_semibold().text_color(t.foreground).child("恢复对话到指定 Space"))
           .child(div().flex_1())
-          .child(div().px(6).h(17).flex().items_center().rounded(8).bg(t.background).text_size(10).text_color(t.muted).child(`共 ${spaceItems.length} 个本地 Space`)))
-        .when(isLive, (e) => e.child(h_flex().id("sm-d-jump").w_full().h(30).px(10).gap(6).items_center().justify_center().rounded(7).cursor_pointer()
-          .bg(tint(t.ansi2, "20")).border_1().border_color(tint(t.ansi2, "55")).text_size(12).font_semibold().text_color(t.ansi2)
-          .hover((h) => h.bg(tint(t.ansi2, "30")))
-          .on_click((_e, cx) => this.openSession(s, cx, { forceNewTab: false }))
-          .child("↗ 该会话正在运行中 · 立即跳转到标签页")))
+          .child(div().px(6).h(17).flex().items_center().rounded(8).bg(t.background).text_size(10).text_color(t.muted).child(`共 ${spaceItems.length} 个${sMachine ? ` ${sMachine}` : "本地"} Space`)))
+        .when(isLive, (e) => {
+          const liveBusy = liveTerm ? isTerminalBusy(liveTerm) : false;
+          const canOfferReconnect = Boolean(!s._liveOnly && Array.isArray(s.resume_command) && s.resume_command.length > 0);
+          const isReconnecting = this.reconnectingKeys.has(sessionItemKey(s));
+          return e.child(h_flex().w_full().gap(6).items_center()
+            .child(h_flex().id("sm-d-jump").flex_1().min_w(0).h(30).px(10).gap(6).items_center().justify_center().rounded(7).cursor_pointer()
+              .bg(tint(t.ansi2, "20")).border_1().border_color(tint(t.ansi2, "55")).text_size(12).font_semibold().text_color(t.ansi2)
+              .hover((h) => h.bg(tint(t.ansi2, "30")))
+              .on_click((_e, cx) => this.openSession(s, cx, { forceNewTab: false }))
+              .child(canOfferReconnect ? "↗ 运行中 · 跳转标签页" : "↗ 该会话正在运行中 · 立即跳转到标签页"))
+            .when(canOfferReconnect, (r) => r.child(h_flex().id("sm-d-reconnect").flex_none().h(30).px(10).gap(4).items_center().justify_center().rounded(7)
+              .text_size(11.5).font_medium().border_1()
+              .when(liveBusy || isReconnecting, (x) => x.opacity(0.45).bg(t.background).border_color(t.border).text_color(t.dim))
+              .when(!liveBusy && !isReconnecting, (x) => x.cursor_pointer().bg(t.background).border_color(t.border).text_color(t.foreground).hover((h) => h.bg(t.hover).border_color(t.accent)))
+              .tooltip(liveBusy
+                ? "CLI 正在执行任务，为防打断禁止重连，请等空闲后再试"
+                : "安全退出当前空闲 CLI 并在原标签页 --resume 重连，立即刷新底部 HUD 标题（完整保留上下文）")
+              .when(!liveBusy && !isReconnecting, (x) => x.on_click((_e, cx) => this.reconnectLiveSession(s, cx)))
+              .child(isReconnecting ? "重连中…" : (liveBusy ? "任务中禁重连" : "↻ 重连刷新标题")))));
+        })
         // Primary CTA & launch summary pinned at top of Space card so user never has to scroll past 19 Spaces
         .child(h_flex().id("sm-d-restore").w_full().h(32).px(12).gap(6).items_center().justify_center().rounded(7).cursor_pointer()
           .bg(t.accent).text_color(t.background).text_size(12).font_semibold().shadow_xs()
@@ -1282,6 +1593,7 @@ export default class SessionManager extends View {
           .hover((h) => h.bg(t.hover))
           .on_click((_e, cx) => { this.detailKey = null; this.armedDelete = null; this.projectDeleteModal = null; this.renaming = null; cx.notify(); })
           .child("← 返回列表")))
+        .when(Boolean(sMachine), (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "1c")).text_size(10).font_medium().text_color(t.accent).child(sMachine)))
         .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
         .when(isLive, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.ansi2, "20")).text_size(10).text_color(t.ansi2).child("运行中")))
         .when(!isLive && s.parked, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "20")).text_size(10).text_color(t.blocked).child("已停靠")))
@@ -1294,19 +1606,51 @@ export default class SessionManager extends View {
   }
 
   render(cx) {
+    const sharedRev = shared("session-manager.rev");
+    if (sharedRev?.rev && sharedRev.rev > this.rev && cacheState.sessions.length) {
+      this.sessions = cacheState.sessions;
+      this.rebuildPrepared({ broadcast: false });
+      this.rev = sharedRev.rev;
+    }
     const t = theme();
     const zoom = Number(settings()?.zoom) || 1;
     const wide = (this.size?.width ?? 0) / zoom;
     const lay = computeSessionLayout(wide, this.leftWidth, this.detailWidth);
     const { isWide, isThreePane } = lay;
+    const activeSpNow = (spaces() ?? []).find((s) => s.active) || null;
+    const curHostMachine = normalizeMachine(activeSpNow?.machine);
+    if (!this.standalone && curHostMachine !== this.lastHostMachine) {
+      this.lastHostMachine = curHostMachine;
+      if (this.selectedMachine !== "__ALL__") {
+        this.selectedMachine = curHostMachine;
+        this.selectedKeys.clear();
+        this.selectedProjects.clear();
+        this.exitStackedDetail(isThreePane);
+        this.planCache = null;
+        this.scroll.scroll_to_item(0);
+      }
+    }
     let { plan, liveMap, projectDir } = this.getPlan(isWide);
     if (this.agentFilter && !plan.agentFacets.some((a) => a.id === this.agentFilter)) {
       this.agentFilter = null;
       this.planCache = null;
       ({ plan, liveMap, projectDir } = this.getPlan(isWide));
     }
-    const { rows, stats, agentFacets } = plan;
+    const { rows, stats, agentFacets, machineFacets = [] } = plan;
+    const connectedMachines = (machines() ?? []).filter((m) => m && m.name);
+    const machineCountById = new Map(machineFacets.map((f) => [f.id, f]));
+    const totalAllMachines = machineFacets.reduce((acc, f) => acc + f.count, 0);
     this._lastRenderCtx = { rows, liveMap, isThreePane };
+    if (!this.standalone) {
+      const activeSp = (spaces() ?? []).find((s) => s.active) || null;
+      const activeTabId = (activeSp?.tabs ?? []).find((tb) => tb.active)?.id || "";
+      const hostContextKey = `${activeSp?.id || ""}\0${activeTabId}\0${projectDir}`;
+      if (this.lastHostContextKey && hostContextKey !== this.lastHostContextKey && !isThreePane && (this.detailKey || this.renaming)) {
+        this.exitStackedDetail(false);
+        this.scroll.scroll_to_item(0);
+      }
+      this.lastHostContextKey = hostContextKey;
+    }
     const isViewingArchived = (isWide && this.selectedProject === "__ARCHIVED__") || (!isWide && this.scope === "archived");
     const selectedCount = this.selectedKeys.size;
     const detailSession = this.detailKey ? (this.sessionsByKey.get(this.detailKey) ?? null) : null;
@@ -1337,13 +1681,20 @@ export default class SessionManager extends View {
           this.activeMenuKey = null;
           this.armedDelete = null;
           this.projectDeleteModal = null;
-          if (this.batchMode) { this.projBatchMode = false; this.selectedProjects.clear(); }
-          else this.selectedKeys.clear();
+          if (this.batchMode) {
+            this.projBatchMode = false;
+            this.selectedProjects.clear();
+            this.detailKey = null;
+            this.renaming = null;
+            this.renameAutoReconnect = false;
+          } else {
+            this.selectedKeys.clear();
+          }
           cx.notify();
         })
         .child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量")))
       .child(h_flex().id("sm-refresh").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("立即重新扫描全部 Agent CLI 会话")
-        .on_click((_e, cx) => this.ensureLoaded(cx, { force: true }))
+        .on_click((_e, cx) => this.ensureLoaded(cx, { force: true, notifyUser: true }))
         .child(this.syncing ? svg(CHROME("spinner")).size(12).spin(900) : div().child("↻"))
         .when(!compactHeader, (e) => e.child(this.syncing ? "同步中" : "刷新")))
       .when(!this.standalone, (e) => e.child(h_flex().id("sm-open-tab").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("在宽屏独立标签页打开（Orca 三栏模式）")
@@ -1364,7 +1715,8 @@ export default class SessionManager extends View {
           .when(Boolean(this.query), (x) => x.child(div().id("sm-q-clear").flex_none().px(3).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
             .on_click((_e, cx) => { this.input.set_value(""); this.query = ""; this.planCache = null; cx.notify(); }).child("✕"))))
         .child(pill("sm-f-live", "仅运行中", this.onlyLive, () => { this.onlyLive = !this.onlyLive; this.planCache = null; }))
-        .child(pill("sm-f-sub", this.showSubagents ? "含子代理" : "子代理", this.showSubagents, () => { this.showSubagents = !this.showSubagents; this.planCache = null; this.scroll.scroll_to_item(0); }, stats.subagentTotal)))
+        .child(pill("sm-f-sub", this.showSubagents ? "含子代理" : "子代理", this.showSubagents, () => { this.showSubagents = !this.showSubagents; this.planCache = null; this.scroll.scroll_to_item(0); }, stats.subagentTotal))
+        .child(pill("sm-f-sched", this.showScheduled ? "含定时" : "定时任务", this.showScheduled, () => { this.showScheduled = !this.showScheduled; this.planCache = null; this.scroll.scroll_to_item(0); }, stats.scheduledTotal)))
       // Dynamic Agent CLI filter bar (flex_wrap so 5th/6th CLIs never silently clip on narrow widths)
       .child(h_flex().flex_none().px(8).py(4).gap(3).items_center().flex_wrap().border_b(1).border_color(t.border)
         .child(pill("sm-ag-all", "全部 CLI", !this.agentFilter, () => { this.agentFilter = null; this.planCache = null; }))
@@ -1454,6 +1806,36 @@ export default class SessionManager extends View {
                 })))
             .child(Scrollbar.vertical("sm-vlist").viewport_from_layout().absolute().inset_0()));
 
+    const switchMachine = (targetMachine, cx) => {
+      this.selectedMachine = targetMachine;
+      this.selectedKeys.clear();
+      this.selectedProjects.clear();
+      this.exitStackedDetail(isThreePane);
+      this.selectedProject = targetMachine === curHostMachine ? "__CURRENT__" : "__ALL__";
+      this.planCache = null;
+      this.scroll.scroll_to_item(0);
+      cx.notify();
+    };
+    const deviceBar = connectedMachines.length > 0
+      ? h_flex().id("sm-dev-bar").flex_none().px(10).py(4).gap(4).items_center().flex_wrap().border_b(1).border_color(t.border).bg(t.raised)
+        .child(pill("sm-dev-all", "全部设备", this.selectedMachine === "__ALL__", (cx) => switchMachine("__ALL__", cx), totalAllMachines, false))
+        .child(pill("sm-dev-local", "本机", this.selectedMachine === "", (cx) => switchMachine("", cx), machineCountById.get("")?.count ?? 0, false))
+        .children(connectedMachines.map((m) => {
+          const on = this.selectedMachine === m.name;
+          const ready = m.layout === "ready";
+          const st = cacheState.remoteStatus?.get(m.name);
+          const cnt = machineCountById.get(m.name)?.count ?? 0;
+          return h_flex().id(`sm-dev-${m.name}`).h(22).px(7).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+            .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+            .when(!on, (e) => e.text_color(ready ? t.muted : t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+            .tooltip(ready ? (st?.error ? `远程扫描异常: ${st.error}` : `切换到远程机 ${m.name}`) : `远程机 ${m.name} 当前未连接 (${m.layout})`)
+            .on_click((_e, cx) => { cx.stop_propagation(); switchMachine(m.name, cx); })
+            .child(div().flex_none().w(6).h(6).rounded(3).bg(ready ? (st?.error ? t.blocked : t.ansi2) : t.dim))
+            .child(m.name)
+            .child(div().text_size(9.5).text_color(t.dim).child(String(cnt)));
+        }))
+      : null;
+
     const showRowDock = !this.batchMode && Boolean(activeMenuSession);
     return v_flex().id("session-manager").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
@@ -1487,6 +1869,7 @@ export default class SessionManager extends View {
         .on_window_mouse_move((m, cx) => this.dragCol(m, zoom, wide, cx))
         .on_window_mouse_up("left", (_m, cx) => this.dropCol(cx)))
       .child(header)
+      .when(Boolean(deviceBar), (e) => e.child(deviceBar))
       .child(isThreePane
         ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch()
           .child(this.projectSidebar(t, plan, projectDir, liveMap, lay))
@@ -1549,18 +1932,39 @@ export default class SessionManager extends View {
       // Floating Rename Overlay Card (absolute centered, ZERO layout shift + click-through guard!)
       .when(Boolean(this.renaming), (e) => {
         const guardOverlay = (cx) => { this.overlayClickGuardUntil = Date.now() + 240; cx.stop_propagation(); };
+        const renMachine = normalizeMachine(this.renaming.machine);
+        const renTerm = liveMap.get(liveSessionKey(renMachine, this.renaming.id)) || (!renMachine ? liveMap.get(this.renaming.id) : null);
+        const renCanOffer = Boolean(renTerm && !this.renaming._liveOnly && Array.isArray(this.renaming.resume_command) && this.renaming.resume_command.length > 0);
+        const renBusy = renTerm ? isTerminalBusy(renTerm) : false;
         return e.child(div().id("sm-rename-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000028")
-          .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.renaming = null; cx.notify(); })
+          .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.renaming = null; this.renameAutoReconnect = false; cx.notify(); })
           .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
           .child(v_flex().id("sm-rename-card").w(360).p(14).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.accent).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
             .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("修改会话标题"))
             .child(Input.new(this.renameInput).w_full().min_w(0).h(28).px(8).rounded(6).bg(t.background).border_1().border_color(t.accent).text_size(12).text_color(t.foreground))
+            .when(renCanOffer && renBusy, (x) => x.child(div().id("sm-ren-reconnect-busy").px(8).py(6).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.dim)
+              .child("当前 CLI 正在运行中 · 保存后仅更新标签与磁盘记录（不打断任务）")))
+            .when(renCanOffer && !renBusy, (x) => x.child(h_flex().id("sm-ren-reconnect").w_full().px(8).py(6).gap(8).items_center().rounded(6).cursor_pointer()
+              .bg(this.renameAutoReconnect ? tint(t.accent, "14") : t.raised)
+              .border_1().border_color(this.renameAutoReconnect ? tint(t.accent, "55") : t.border)
+              .hover((h) => h.bg(t.hover))
+              .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+              .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+              .on_click((_e, cx) => { guardOverlay(cx); this.renameAutoReconnect = !this.renameAutoReconnect; cx.notify(); })
+              .child(div().flex_none().w(14).h(14).flex().items_center().justify_center().rounded(3).border_1()
+                .border_color(this.renameAutoReconnect ? t.accent : t.border)
+                .bg(this.renameAutoReconnect ? t.accent : t.background)
+                .text_size(9).font_semibold().text_color(this.renameAutoReconnect ? t.background : t.dim)
+                .child(this.renameAutoReconnect ? "✓" : ""))
+              .child(v_flex().flex_1().min_w(0).gap(1)
+                .child(div().text_size(11).font_medium().text_color(t.foreground).child("保存后原位重连空闲 CLI 刷新底部标题"))
+                .child(div().text_size(10).text_color(t.dim).child("安全退出并原位 --resume，完整保留上下文")))))
             .child(h_flex().gap(8).justify_end()
               .child(h_flex().id("sm-ren-no").h(24).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
-                .on_click((_e, cx) => { guardOverlay(cx); this.renaming = null; cx.notify(); }).child("取消"))
+                .on_click((_e, cx) => { guardOverlay(cx); this.renaming = null; this.renameAutoReconnect = false; cx.notify(); }).child("取消"))
               .child(h_flex().id("sm-ren-ok").h(24).px(12).items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background).hover((h) => h.bg(tint(t.accent, "dd")))
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => { guardOverlay(cx); this.commitRename(cx); }).child("保存")))));
