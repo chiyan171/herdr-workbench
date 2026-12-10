@@ -190,12 +190,13 @@ export default class BrowserAnnotator extends View {
     if (!norm) return;
     const tabName = norm.target.replace(/^https?:\/\//, "").slice(0, 32);
     cx.spawn(async (cx) => {
-      const tbOk = await exec("test", ["-x", "/opt/homebrew/bin/terminal-browser"], { timeout: 2000 }).then((r) => r.code === 0, () => false);
-      if (tbOk) {
+      const tbRes = await exec("sh", ["-c", 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1'], { timeout: 2000 }).catch(() => null);
+      const tbBin = tbRes?.code === 0 ? tbRes.stdout.trim() : "";
+      if (tbBin) {
         run("tab.new", {
           name: `🌐 ${tabName}`,
           space: sp?.id,
-          argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", norm.target],
+          argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tbBin, "open", norm.target],
         });
         // Wait briefly for terminal-browser CDP target to appear, then auto-inject annotator overlay
         for (let i = 0; i < 16; i++) {

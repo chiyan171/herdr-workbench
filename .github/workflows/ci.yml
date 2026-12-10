@@ -40,8 +40,33 @@ jobs:
           }
           walk("overlay");
           walk("scripts");
+          JSON.parse(fs.readFileSync("manifest.json", "utf8"));
           console.log("All Shell/JSON/JS/MJS syntax checks passed.");
           '
 
       - name: Run Property & Contract Tests
         run: node --test tests/*.property.test.mjs
+
+  clean-room-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Clean-room idempotent install, doctor & rollback verification
+        run: |
+          CLEAN_HOME="$(mktemp -d)"
+          TARGET="$CLEAN_HOME/.config/herdr-app"
+          mkdir -p "$TARGET"
+          printf '{"zoom":1.15,"appearance":"dark"}\n' > "$TARGET/settings.json"
+          printf '{"global":{"cmd-k":"custom.action"}}\n' > "$TARGET/keys.json"
+          HERDR_SKIP_CHECK=1 HOME="$CLEAN_HOME" bash install.sh --target "$TARGET" --skip-tests
+          HERDR_SKIP_CHECK=1 HOME="$CLEAN_HOME" bash install.sh --target "$TARGET" --skip-tests
+          node scripts/doctor.mjs --json --target "$TARGET"
+          HOME="$CLEAN_HOME" bash install.sh --rollback --target "$TARGET"
+          grep -q '"zoom":1.15' "$TARGET/settings.json"
+          grep -q '"cmd-k":"custom.action"' "$TARGET/keys.json"
+          rm -rf "$CLEAN_HOME"

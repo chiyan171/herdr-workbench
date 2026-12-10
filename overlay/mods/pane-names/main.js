@@ -204,7 +204,12 @@ export default class Pane extends View {
       this._annBooting = (async () => {
         const dataRoot = `${appHome()}/data/browser-annotator`;
         const script = `${appHome()}/mods/browser-annotator/annotator-daemon.mjs`;
-        await exec("sh", ["-c", 'mkdir -p "$2" && NODE=$(command -v node 2>/dev/null || echo /opt/homebrew/bin/node) && nohup "$NODE" "$1" "$3" "$2" </dev/null >/dev/null 2>&1 &', "ann", script, dataRoot, sf], { timeout: 5000 }).catch(() => {});
+        const hDir = appHome().replace(/\/\.config\/herdr-app\/?$/, "");
+        await exec("sh", [
+          "-c",
+          'mkdir -p "$2" && NODE="" && for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$4/.volta/bin/node" "$4/.fnm/aliases/default/bin/node" $(ls -d "$4"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && NODE="$p" && break; done && [ -n "$NODE" ] && nohup "$NODE" "$1" "$3" "$2" </dev/null >/dev/null 2>&1 &',
+          "ann", script, dataRoot, sf, hDir,
+        ], { timeout: 5000 }).catch(() => {});
         for (let i = 0; i < 20; i++) {
           const ok = await check();
           if (ok) return ok;

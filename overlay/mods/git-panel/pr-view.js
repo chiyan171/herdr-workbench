@@ -10,9 +10,8 @@ import {
   normalizeForgeMarkdown, resolveForgeRepoTarget, resolveSelectedItem, shortRepoName,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
-import { autolinkMarkdown, classifyTarget, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
+import { autolinkMarkdown, classifyTarget, findTerminalBrowser, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
 
-const TERMINAL_BROWSER = "/opt/homebrew/bin/terminal-browser";
 function webTabName(url) {
   try {
     const u = new URL(url);
@@ -468,11 +467,15 @@ export class ForgeController {
         const existing = shared("herdr.webTabs")?.[wkey];
         if (existing && sp?.tabs?.some((t) => t.id === existing)) { run("tab.select", { id: existing }); return; }
         cx.spawn(async (cx) => {
-          const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);
-          if (!ok) { try { cx.open_url(target.url); } catch {} return; }
+          const tb = await findTerminalBrowser(exec);
+          if (!tb) {
+            const c = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
+            exec(c.command, c.args, { timeout: 5000 }).catch(() => { try { cx.open_url(target.url); } catch {} });
+            return;
+          }
           const name = webTabName(target.url);
           setShared("herdr.pendingWebTab", { space: sp?.id, key: wkey, name, url: target.url, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-          run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.url] });
+          run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.url] });
         });
         return;
       }
@@ -495,8 +498,16 @@ export class ForgeController {
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
       const hexist = shared("herdr.fileTabs")?.[hkey];
       if (hexist && sp?.tabs?.some((x) => x.id === hexist)) { run("tab.select", { id: hexist }); return; }
-      setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: target.path, before: (sp?.tabs ?? []).map((x) => x.id), at: Date.now() });
-      run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.path] });
+      cx.spawn(async () => {
+        const tb = await findTerminalBrowser(exec);
+        if (!tb) {
+          const cmd = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
+          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
+          return;
+        }
+        setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: target.path, before: (sp?.tabs ?? []).map((x) => x.id), at: Date.now() });
+        run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.path] });
+      });
       return;
     }
     const targetMod = target.kind === "docview" ? "docview" : "file-editor";
@@ -519,12 +530,13 @@ export class ForgeController {
       const hexist = shared("herdr.fileTabs")?.[hkey];
       if (hexist && sp?.tabs?.some((x) => x.id === hexist)) { run("tab.select", { id: hexist }); return; }
       cx.spawn(async () => {
-        const ok = await exec("test", ["-x", "/opt/homebrew/bin/terminal-browser"], { timeout: 1500 }).then((r) => r.code === 0, () => false);
-        if (ok) {
+        const tb = await findTerminalBrowser(exec);
+        if (tb) {
           setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: localPath, before: (sp?.tabs ?? []).map((x) => x.id), at: Date.now() });
-          run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", localPath] });
+          run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", localPath] });
         } else {
-          run("tab.new", { name, space: sp?.id, mod: "file-editor", props: { file: localPath, on: null } });
+          const cmd = resolveExternalOpenCommand(localPath, shared("web.externalBrowser"), "macos");
+          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
         }
       });
       return;

@@ -1,0 +1,74 @@
+{
+  "name": "herdr-workbench",
+  "version": "1.0.0",
+  "engines": {
+    "node": ">=22.5.0",
+    "os": ["darwin"],
+    "osExperimental": ["linux"]
+  },
+  "dependencies": {
+    "required": [
+      {
+        "bin": "node",
+        "minVersion": "22.5.0",
+        "feature": "node:sqlite & daemon runtime",
+        "install": "brew install node"
+      },
+      {
+        "bin": "herdr-app",
+        "feature": "Herdr Desktop CLI & mod checker",
+        "install": "Install Herdr Desktop from https://herdr.dev"
+      }
+    ],
+    "recommended": [
+      {
+        "bin": "rg",
+        "feature": "Docs indexer, Go to File & Project Search",
+        "install": "brew install ripgrep"
+      },
+      {
+        "bin": "terminal-browser",
+        "feature": "Built-in Web / HTML preview & Annotator (falls back to system external browser when missing)",
+        "install": "brew install --cask terminal-browser"
+      },
+      {
+        "bin": "pdftoppm",
+        "feature": "PDF high-DPI preview (DocView)",
+        "install": "brew install poppler"
+      },
+      {
+        "bin": "soffice",
+        "feature": "Office Word/Excel/PPT preview (DocView)",
+        "install": "brew install --cask libreoffice"
+      },
+      {
+        "bin": "gh",
+        "feature": "GitHub PR panel",
+        "install": "brew install gh && gh auth login"
+      },
+      {
+        "bin": "glab",
+        "feature": "GitLab MR panel",
+        "install": "brew install glab && glab auth login"
+      }
+    ],
+    "optional": [
+      {
+        "bin": "hb",
+        "feature": "Hopback cross-agent session search",
+        "install": "brew install avgvi/tap/hopback"
+      },
+      {
+        "bin": "sips",
+        "feature": "macOS HEIC/AVIF/TIFF image conversion",
+        "install": "Built-in on macOS (or brew install imagemagick)"
+      }
+    ]
+  },
+  "daemons": [
+    "browser-annotator/annotator-daemon.mjs",
+    "scheduler/scheduler-daemon.mjs",
+    "docview/docview-daemon.mjs",
+    "file-editor/html-daemon.mjs"
+  ]
+}

@@ -221,22 +221,23 @@ export default class GoToFile extends View {
     const select = targetMod === EDITOR && q.line ? { line: q.line, start: column, end: column } : null;
     const sp = spaces().find((s) => s.active);
     if (targetMod === EDITOR && !select && /\.html?$/i.test(full) && !on && !sp?.machine) {
-      if (shared("web.openPolicy") === "external") {
+      const openExt = () => {
         const extB = shared("web.externalBrowser");
         (extB?.bundle ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), full], { timeout: 5000 }) : exec("open", [full], { timeout: 5000 })).catch(() => {});
-        return;
-      }
+      };
+      if (shared("web.openPolicy") === "external") { openExt(); return; }
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];
       if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
       const hname = full.split("/").filter(Boolean).pop() || full;
-      exec("test", ["-x", "/opt/homebrew/bin/terminal-browser"], { timeout: 1500 }).then((res) => {
-        if (res.code === 0) {
+      exec("sh", ["-c", 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1'], { timeout: 1500 }).then((res) => {
+        const tb = res.code === 0 ? res.stdout.trim() : "";
+        if (tb) {
           setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-          run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", full] });
+          run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", full] });
         } else {
-          run("tab.new", { name: hname, space: sp?.id, mod: EDITOR, props: { file: full, on } });
+          openExt();
         }
-      }, () => run("tab.new", { name: hname, space: sp?.id, mod: EDITOR, props: { file: full, on } }));
+      }, () => openExt());
       return;
     }
     const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${full}`;

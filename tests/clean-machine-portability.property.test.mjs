@@ -11,6 +11,7 @@ import {
   exportJsonFile,
   importJsonFile,
   loadOrSeedStore,
+  STARTER_STORE_PATH,
 } from "../overlay/mods/prompt-manager/store.mjs";
 import { extractForgeImportSources } from "../overlay/mods/git-panel/forge-core.js";
 import {
@@ -18,6 +19,12 @@ import {
   resolveExternalOpenCommand,
 } from "../overlay/mods/git-panel/link-router.js";
 import { defaultPresetIds, presets } from "../overlay/mods/powertools-settings/app-config.js";
+import {
+  mergeKeys,
+  mergeSettings,
+  resolveInitialWebPrefs,
+} from "../scripts/install-lib.mjs";
+import { runDoctor } from "../scripts/doctor.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -31,8 +38,8 @@ function makeRng(seed) {
   };
 }
 
-// CM1: prompt-manager boots cleanly on a brand-new machine (empty HOME) & supports portable JSON migration
-test("CM1: prompt-manager store.mjs boots cleanly under isolated empty HOME and round-trips JSON export/import", async () => {
+// CM1: prompt-manager boots cleanly on a brand-new machine (empty HOME) with 土豆姐 starter pack & supports portable JSON migration
+test("CM1: prompt-manager store.mjs seeds starter pack under isolated empty HOME and round-trips JSON export/import", async () => {
   const cleanHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-clean-home-"));
   const storePath = path.join(cleanHome, ".config/herdr-app/data/prompt-manager/prompts.json");
   const backupJson = path.join(cleanHome, "migration.json");
@@ -40,18 +47,22 @@ test("CM1: prompt-manager store.mjs boots cleanly under isolated empty HOME and 
     const out = execFileSync("node", [
       path.join(REPO_ROOT, "overlay/mods/prompt-manager/store.mjs"),
       "load", "--store", storePath,
-    ], { env: { ...process.env, HOME: cleanHome }, encoding: "utf8" });
+    ], { env: { ...process.env, HOME: cleanHome }, encoding: "utf8", timeout: 10000 });
     const parsed = JSON.parse(out);
     assert.equal(parsed.ok, true);
-    assert.equal(parsed.autoImported, null);
-    assert.deepEqual(parsed.store.prompts, []);
+    assert.equal(parsed.autoImported?.source, "starter");
+    assert.equal(parsed.store.prompts.length, 25);
+    assert.ok(parsed.store.categories.some((c) => c.id === "土豆姐"));
+    assert.ok(parsed.store.prompts.every((p) => p.use_count === 0 && p.last_used_at === 0 && !p.archived));
 
+    // Existing user store is NEVER overwritten by starter pack
     const seeded = await loadOrSeedStore({ storePath });
     seeded.store.categories = [{ id: "work", label: "工作", description: "" }];
-    seeded.store.prompts = [{ id: "P-01", title: "便携迁移", category: "work", prompt: "test {{x}}" }];
+    seeded.store.prompts = [{ id: "P-901", title: "便携迁移", category: "work", prompt: "test {{x}}" }];
     exportJsonFile(seeded.store, backupJson);
 
     const store2 = path.join(cleanHome, "machine2-prompts.json");
+    await loadOrSeedStore({ storePath: store2, seedStarter: false });
     const imp = await importJsonFile({ storePath: store2, inPath: backupJson });
     assert.equal(imp.ok, true);
     assert.equal(imp.added, 1);
@@ -144,6 +155,115 @@ test("CM5: zero private Magpie DB IDs, zero Magpie coupling in prompt-manager, z
       if (mod === "prompt-manager") {
         assert.equal(/magpie/i.test(src), false, `prompt-manager/${f} must stay 100% decoupled from Magpie`);
       }
+    }
+  }
+});
+
+// CM6 [I-CLEANROOM-IDEMPOTENT-ROLLBACK]: Clean-room install.sh preserves user settings/keys, is strictly idempotent, supports --apply-ui-preset, --rollback, and --uninstall
+test("CM6 [I-CLEANROOM-IDEMPOTENT-ROLLBACK]: install.sh is non-destructive, idempotent, reversible via --rollback, and preserves personal data on --uninstall", () => {
+  const cleanHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-clean-install-"));
+  const target = path.join(cleanHome, ".config", "herdr-app");
+  const personalPrompts = path.join(target, "data", "prompt-manager", "prompts.json");
+  try {
+    fs.mkdirSync(path.dirname(personalPrompts), { recursive: true });
+    const origSettings = JSON.stringify({ zoom: 1.25, appearance: "dark", font_size: 15 }, null, 2) + "\n";
+    const origKeys = JSON.stringify({ global: { "cmd-k": "user.custom", "cmd-shift-k": "user.override" } }, null, 2) + "\n";
+    fs.writeFileSync(path.join(target, "settings.json"), origSettings, "utf8");
+    fs.writeFileSync(path.join(target, "keys.json"), origKeys, "utf8");
+    fs.writeFileSync(personalPrompts, JSON.stringify({ version: 1, prompts: [{ id: "P-1", title: "My Private Prompt", prompt: "keep me" }] }), "utf8");
+
+    const env = { ...process.env, HOME: cleanHome, HERDR_SKIP_CHECK: "1" };
+    // Run 1: default non-destructive install
+    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests"], { env, encoding: "utf8", timeout: 20000 });
+    const s1 = JSON.parse(fs.readFileSync(path.join(target, "settings.json"), "utf8"));
+    const k1 = JSON.parse(fs.readFileSync(path.join(target, "keys.json"), "utf8"));
+    assert.equal(s1.zoom, 1.25, "default install must preserve user zoom");
+    assert.equal(s1.appearance, "dark", "default install must preserve user appearance");
+    assert.equal(s1.font_size, 15, "default install must preserve user font_size");
+    assert.equal(k1.global["cmd-k"], "user.custom", "default install must preserve user custom keys");
+    assert.equal(k1.global["cmd-shift-k"], "user.override", "default install must not clobber user conflicting key");
+    assert.equal(k1.global["cmd-shift-g"], "tabs-names.toggle-git", "default install must merge missing workbench keys");
+
+    // Run 2: idempotency check
+    const settingsBefore2 = fs.readFileSync(path.join(target, "settings.json"), "utf8");
+    const keysBefore2 = fs.readFileSync(path.join(target, "keys.json"), "utf8");
+    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests"], { env, encoding: "utf8", timeout: 20000 });
+    assert.equal(fs.readFileSync(path.join(target, "settings.json"), "utf8"), settingsBefore2, "second install must be idempotent on settings.json");
+    assert.equal(fs.readFileSync(path.join(target, "keys.json"), "utf8"), keysBefore2, "second install must be idempotent on keys.json");
+
+    // Run 3: --apply-ui-preset opt-in + rollback
+    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests", "--apply-ui-preset"], { env, encoding: "utf8", timeout: 20000 });
+    const sPreset = JSON.parse(fs.readFileSync(path.join(target, "settings.json"), "utf8"));
+    assert.equal(sPreset.appearance, "light", "--apply-ui-preset must apply workbench UI preset");
+
+    // Rollback run 3 -> run 2 -> run 1 -> original byte-for-byte
+    for (let i = 0; i < 3; i++) {
+      execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--rollback", "--target", target], { env, encoding: "utf8", timeout: 10000 });
+    }
+    assert.equal(fs.readFileSync(path.join(target, "settings.json"), "utf8"), origSettings, "rollback must restore original settings.json byte-for-byte");
+    assert.equal(fs.readFileSync(path.join(target, "keys.json"), "utf8"), origKeys, "rollback must restore original keys.json byte-for-byte");
+
+    // Re-install then --uninstall -> removes mods/layout, preserves personal prompts.json
+    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests"], { env, encoding: "utf8", timeout: 20000 });
+    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--uninstall", "--target", target], { env, encoding: "utf8", timeout: 10000 });
+    assert.equal(fs.existsSync(path.join(target, "layouts", "herdr-powertools.json")), false, "uninstall must remove workbench layout");
+    assert.equal(fs.existsSync(personalPrompts), true, "uninstall must NEVER delete personal prompts.json");
+    assert.ok(fs.readFileSync(personalPrompts, "utf8").includes("My Private Prompt"));
+  } finally {
+    fs.rmSync(cleanHome, { recursive: true, force: true });
+  }
+});
+
+// CM7 [I-DEGRADATION-MATRIX]: terminal-browser auto-selects builtin vs external & doctor.mjs reports degraded items cleanly
+test("CM7 [I-DEGRADATION-MATRIX]: web-prefs auto-selects builtin/external by terminal-browser presence and doctor reports accurate degradation", async () => {
+  assert.equal(resolveInitialWebPrefs(null, { hasTerminalBrowser: true }).openPolicy, "builtin");
+  assert.equal(resolveInitialWebPrefs(null, { hasTerminalBrowser: false }).openPolicy, "external");
+  assert.equal(resolveInitialWebPrefs({ openPolicy: "split" }, { hasTerminalBrowser: false }).openPolicy, "split", "explicit user openPolicy must be preserved");
+
+  // Pure unit checks on mergeSettings & mergeKeys
+  const freshSettings = mergeSettings(null, { zoom: 0.8, appearance: "light", layouts: { main: { pane_gaps: "4" } } });
+  assert.equal(freshSettings.zoom, undefined, "clean default install must not force personal zoom=0.8");
+  assert.equal(freshSettings.appearance, undefined, "clean default install must not force light appearance");
+  assert.deepEqual(freshSettings.layouts, { main: { pane_gaps: "4" } });
+
+  const mergedKeys = mergeKeys({ global: { "cmd-t": "custom.newTab" } }, { global: { "cmd-t": "tab.new", "cmd-shift-g": "tabs-names.toggle-git" } });
+  assert.equal(mergedKeys.global["cmd-t"], "custom.newTab");
+  assert.equal(mergedKeys.global["cmd-shift-g"], "tabs-names.toggle-git");
+
+  // Doctor degradation probe under empty PATH + empty extraDirs (simulates missing optional/recommended binaries)
+  const tmpTarget = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-doc-"));
+  try {
+    const rep = await runDoctor({ targetDir: tmpTarget, pathEnv: "", extraDirs: [], platform: "darwin", arch: "arm64", nodeVersion: "22.12.0" });
+    const tb = rep.checks.find((c) => c.id === "bin:terminal-browser");
+    assert.equal(tb?.status, "warn");
+    assert.ok(tb?.fix?.includes("brew install --cask terminal-browser"));
+    const webMode = rep.checks.find((c) => c.id === "web-browser-mode");
+    assert.equal(webMode?.status, "ok", "when terminal-browser is missing and openPolicy defaults to external, web-browser-mode is cleanly aligned");
+  } finally {
+    fs.rmSync(tmpTarget, { recursive: true, force: true });
+  }
+});
+
+// CM8 [I-STARTER-PACK-SAFE]: starter-prompts.json is valid, sanitized, has 25 土豆姐 prompts, and never clobbers existing user store
+test("CM8 [I-STARTER-PACK-SAFE]: starter-prompts.json contains 25 sanitized 土豆姐 prompts with zero personal counters", () => {
+  assert.equal(fs.existsSync(STARTER_STORE_PATH), true, "starter-prompts.json must exist in prompt-manager");
+  const raw = JSON.parse(fs.readFileSync(STARTER_STORE_PATH, "utf8"));
+  assert.equal(raw.prompts.length, 25);
+  assert.deepEqual(raw.trash, []);
+  assert.ok(raw.prompts.every((p) => p.category === "土豆姐" && p.use_count === 0 && p.last_used_at === 0 && !p.archived));
+});
+
+// CM9 [I-NO-HARDCODED-TB]: zero bare /opt/homebrew/bin/terminal-browser constants across all 29 mods
+test("CM9 [I-NO-HARDCODED-TB]: all mods probe terminal-browser across PATH + Apple Silicon + Intel and fall back gracefully", () => {
+  const modsDir = path.join(REPO_ROOT, "overlay/mods");
+  for (const mod of fs.readdirSync(modsDir)) {
+    const dir = path.join(modsDir, mod);
+    if (!fs.statSync(dir).isDirectory()) continue;
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith(".js")) continue;
+      const src = fs.readFileSync(path.join(dir, f), "utf8");
+      assert.equal(/const\s+TERMINAL_BROWSER\s*=\s*["']\/opt\/homebrew\/bin\/terminal-browser["']/.test(src), false, `${mod}/${f} must not hardcode /opt/homebrew/bin/terminal-browser`);
+      assert.equal(src.includes('exec("test", ["-x", "/opt/homebrew/bin/terminal-browser"]'), false, `${mod}/${f} must probe PATH + Apple Silicon + Intel, not only /opt/homebrew`);
     }
   }
 });

@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+// Preflight & runtime capability doctor for Herdr Workbench.
+// Usage: node scripts/doctor.mjs [--json] [--target <dir>]
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { detectExecutable } from "./install-lib.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function parseSemver(v) {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(v ?? ""));
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+}
+
+function semverGte(a, b) {
+  const av = parseSemver(a), bv = parseSemver(b);
+  for (let i = 0; i < 3; i++) {
+    if (av[i] !== bv[i]) return av[i] > bv[i];
+  }
+  return true;
+}
+
+export async function runDoctor({
+  targetDir = process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config", "herdr-app"),
+  pathEnv = process.env.PATH || "",
+  extraDirs = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    path.join(os.homedir(), ".local", "bin"),
+    "/Applications/LibreOffice.app/Contents/MacOS",
+  ],
+  platform = process.platform,
+  arch = process.arch,
+  nodeVersion = process.versions.node,
+} = {}) {
+  let manifest = null;
+  try {
+    manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"), "utf8"));
+  } catch {
+    manifest = { engines: { node: ">=22.5.0", os: ["darwin"], osExperimental: ["linux"] }, dependencies: {} };
+  }
+
+  let hasNodeSqlite = false;
+  try {
+    await import("node:sqlite");
+    hasNodeSqlite = true;
+  } catch {
+    hasNodeSqlite = false;
+  }
+
+  const checks = [];
+  const osSupported = (manifest.engines?.os ?? ["darwin"]).includes(platform);
+  const osExp = (manifest.engines?.osExperimental ?? []).includes(platform);
+  checks.push({
+    id: "platform",
+    level: "required",
+    status: osSupported ? "ok" : osExp ? "warn" : "fail",
+    detail: `${platform}/${arch}${osSupported ? " (supported)" : osExp ? " (experimental: macOS-first)" : " (unsupported)"}`,
+    fix: osSupported ? null : "Herdr Workbench is macOS-first (Apple Silicon & Intel); Linux support is experimental.",
+  });
+
+  const minNode = String(manifest.engines?.node ?? ">=22.5.0").replace(/^>=/, "");
+  const nodeOk = semverGte(nodeVersion, minNode) && hasNodeSqlite;
+  checks.push({
+    id: "node-runtime",
+    level: "required",
+    status: nodeOk ? "ok" : "warn",
+    detail: `Node v${nodeVersion} (node:sqlite: ${hasNodeSqlite ? "available" : "missing, requires >= 22.5.0"})`,
+    fix: nodeOk ? null : "brew install node  # upgrade to Node >= 22.5 for node:sqlite (Annotator CDP & SQLite sessions)",
+  });
+
+  const deps = manifest.dependencies ?? {};
+  for (const level of ["required", "recommended", "optional"]) {
+    for (const dep of deps[level] ?? []) {
+      const binPath = detectExecutable(dep.bin, { pathEnv, extraDirs });
+      checks.push({
+        id: `bin:${dep.bin}`,
+        level,
+        status: binPath ? "ok" : (level === "required" ? "fail" : "warn"),
+        bin: dep.bin,
+        path: binPath,
+        feature: dep.feature,
+        detail: binPath ? `${dep.bin} -> ${binPath}` : `${dep.bin} not found (${dep.feature})`,
+        fix: binPath ? null : dep.install,
+      });
+    }
+  }
+
+  // Check installed overlay state
+  const modsDir = path.join(targetDir, "mods");
+  const modCount = fs.existsSync(modsDir)
+    ? fs.readdirSync(modsDir).filter((d) => { try { return fs.statSync(path.join(modsDir, d)).isDirectory(); } catch { return false; } }).length
+    : 0;
+  const layoutOk = fs.existsSync(path.join(targetDir, "layouts", "herdr-powertools.json"));
+  checks.push({
+    id: "overlay-installed",
+    level: "recommended",
+    status: modCount >= 20 && layoutOk ? "ok" : "warn",
+    detail: `${modCount} mod(s) in ${targetDir}, layout=${layoutOk ? "present" : "missing"}`,
+    fix: modCount >= 20 && layoutOk ? null : "bash install.sh",
+  });
+
+  const webPrefsPath = path.join(targetDir, "data", "browser-annotator", "web-prefs.json");
+  let webPrefs = null;
+  if (fs.existsSync(webPrefsPath)) {
+    try { webPrefs = JSON.parse(fs.readFileSync(webPrefsPath, "utf8")); } catch {}
+  }
+  const hasTb = Boolean(checks.find((c) => c.id === "bin:terminal-browser")?.path);
+  const effectivePolicy = webPrefs?.openPolicy || (hasTb ? "builtin" : "external");
+  const webAligned = !(effectivePolicy === "builtin" && !hasTb);
+  checks.push({
+    id: "web-browser-mode",
+    level: "recommended",
+    status: webAligned ? "ok" : "warn",
+    detail: `openPolicy=${effectivePolicy}, terminal-browser=${hasTb ? "installed" : "missing (auto-fallback to system external browser)"}`,
+    fix: webAligned ? null : "brew install --cask terminal-browser  # or switch Web & HTML policy to external in Power Tools Settings",
+  });
+
+  const summary = {
+    ok: checks.filter((c) => c.status === "ok").length,
+    warn: checks.filter((c) => c.status === "warn").length,
+    fail: checks.filter((c) => c.status === "fail").length,
+    ready: checks.every((c) => !(c.level === "required" && c.status === "fail")),
+  };
+  return { version: manifest.version || "1.0.0", targetDir, platform, arch, summary, checks };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const argv = process.argv.slice(2);
+  let json = false;
+  let targetDir = process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config", "herdr-app");
+  let noExtraDirs = false;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--json") json = true;
+    else if (argv[i] === "--target" && argv[i + 1]) targetDir = argv[++i];
+    else if (argv[i] === "--strict-path") noExtraDirs = true;
+  }
+  runDoctor({ targetDir, ...(noExtraDirs ? { extraDirs: [] } : {}) }).then((report) => {
+    if (json) {
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+    } else {
+      console.log(`Herdr Workbench Doctor (v${report.version}) — target: ${report.targetDir}`);
+      for (const c of report.checks) {
+        const icon = c.status === "ok" ? "[OK]" : c.status === "warn" ? "[WARN]" : "[FAIL]";
+        console.log(`  ${icon.padEnd(6)} ${c.id.padEnd(22)} ${c.detail}`);
+        if (c.fix) console.log(`         -> fix: ${c.fix}`);
+      }
+      console.log(`Summary: ${report.summary.ok} ok, ${report.summary.warn} warn, ${report.summary.fail} fail (ready=${report.summary.ready})`);
+    }
+    if (!report.summary.ready) process.exitCode = 1;
+  });
+}

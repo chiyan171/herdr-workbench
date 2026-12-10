@@ -3,33 +3,44 @@ set -euo pipefail
 
 REPO_SLUG="${HERDR_WORKBENCH_REPO:-chiyan171/herdr-workbench}"
 REPO_REF="${HERDR_WORKBENCH_REF:-main}"
-TARGET="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+DEFAULT_TARGET="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+TARGET="$DEFAULT_TARGET"
 INSTALL_DEPS=0
 DRY_RUN=0
 SKIP_TESTS=0
+APPLY_UI_PRESET=0
+ACTION="install"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --install-deps) INSTALL_DEPS=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --skip-tests) SKIP_TESTS=1 ;;
+    --apply-ui-preset) APPLY_UI_PRESET=1 ;;
+    --rollback) ACTION="rollback" ;;
+    --uninstall) ACTION="uninstall" ;;
+    --doctor) ACTION="doctor" ;;
     --target)
       shift
       TARGET="$1"
       ;;
     -h|--help)
       cat <<'EOF'
-Herdr Workbench One-Command Installer
+Herdr Workbench One-Command Installer (macOS-first: Apple Silicon & Intel)
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash -s -- [options]
   bash install.sh [options]
 
 Options:
-  --install-deps   Install Homebrew runtime dependencies (node, ripgrep, poppler, imagemagick, libreoffice, hopback)
-  --dry-run        Validate source & print planned actions without modifying target
-  --skip-tests     Skip running the property & contract test suites after install
-  --target <dir>   Target Herdr config dir (default: ${HERDR_APP_HOME:-$HOME/.config/herdr-app})
+  --install-deps     Install Homebrew runtime dependencies (node, ripgrep, poppler, imagemagick, gh, glab, terminal-browser, libreoffice, hopback)
+  --apply-ui-preset  Opt-in to apply the workbench light-theme/zoom UI preset to settings.json (default: preserve user settings)
+  --dry-run          Validate source & print planned actions without modifying target
+  --skip-tests       Skip running the property & contract test suites after install
+  --doctor           Run environment & capability health check (scripts/doctor.mjs)
+  --rollback         Atomically restore the previous pre-install generation
+  --uninstall        Remove workbench mods/layout and restore pre-install settings/keys (preserves personal data/)
+  --target <dir>     Target Herdr config dir (default: ${HERDR_APP_HOME:-$HOME/.config/herdr-app})
 EOF
       exit 0
       ;;
@@ -62,10 +73,53 @@ fi
 
 OVERLAY_DIR="$SOURCE_ROOT/overlay"
 TESTS_DIR="$SOURCE_ROOT/tests"
+INSTALL_LIB="$SOURCE_ROOT/scripts/install-lib.mjs"
+DOCTOR_BIN="$SOURCE_ROOT/scripts/doctor.mjs"
 
 if [ ! -d "$OVERLAY_DIR/mods" ] || [ ! -f "$OVERLAY_DIR/layouts/herdr-powertools.json" ]; then
   echo "ERROR: overlay/ not found in $SOURCE_ROOT" >&2
   exit 1
+fi
+
+find_bin() {
+  local name="$1"
+  local found=""
+  found="$(command -v "$name" 2>/dev/null || true)"
+  if [ -n "$found" ] && [ -x "$found" ]; then printf "%s" "$found"; return 0; fi
+  for dir in /opt/homebrew/bin /usr/local/bin "$HOME/.local/bin" /Applications/LibreOffice.app/Contents/MacOS; do
+    if [ -x "$dir/$name" ]; then printf "%s" "$dir/$name"; return 0; fi
+  done
+  return 1
+}
+
+NODE_BIN="$(find_bin node || true)"
+
+if [ "$ACTION" = "doctor" ]; then
+  if [ -z "$NODE_BIN" ]; then
+    echo "ERROR: node is required to run doctor.mjs (install Node >= 22.5 via 'brew install node')." >&2
+    exit 1
+  fi
+  exec "$NODE_BIN" "$DOCTOR_BIN" --target "$TARGET"
+fi
+
+if [ "$ACTION" = "rollback" ]; then
+  if [ -z "$NODE_BIN" ]; then
+    echo "ERROR: node is required for --rollback." >&2
+    exit 1
+  fi
+  echo "==> Rolling back latest generation in $TARGET ..."
+  "$NODE_BIN" "$INSTALL_LIB" rollback --target "$TARGET"
+  exit 0
+fi
+
+if [ "$ACTION" = "uninstall" ]; then
+  if [ -z "$NODE_BIN" ]; then
+    echo "ERROR: node is required for --uninstall." >&2
+    exit 1
+  fi
+  echo "==> Uninstalling Herdr Workbench from $TARGET (preserving personal data/) ..."
+  "$NODE_BIN" "$INSTALL_LIB" uninstall --target "$TARGET" --overlay "$OVERLAY_DIR"
+  exit 0
 fi
 
 echo "==> Target Herdr home: $TARGET"
@@ -77,19 +131,24 @@ if [ "$INSTALL_DEPS" -eq 1 ]; then
   fi
   echo "==> Installing Homebrew runtime dependencies..."
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[dry-run] brew install node ripgrep poppler imagemagick"
-    echo "[dry-run] brew install --cask libreoffice"
+    echo "[dry-run] brew install node ripgrep poppler imagemagick gh glab"
+    echo "[dry-run] brew install --cask terminal-browser || true"
+    echo "[dry-run] brew install --cask libreoffice || true"
     echo "[dry-run] brew install avgvi/tap/hopback || true"
   else
-    brew install node ripgrep poppler imagemagick
+    brew install node ripgrep poppler imagemagick gh glab
+    brew install --cask terminal-browser || true
     brew install --cask libreoffice || true
     brew install avgvi/tap/hopback || true
+    NODE_BIN="$(find_bin node || true)"
   fi
 fi
 
+TB_BIN="$(find_bin terminal-browser || true)"
+
 echo "==> Checking runtime tools:"
-for bin in node rg pdftoppm soffice sips herdr-app hc hb; do
-  if p="$(command -v "$bin" 2>/dev/null)"; then
+for bin in node rg terminal-browser pdftoppm soffice sips gh glab herdr-app hc hb; do
+  if p="$(find_bin "$bin" 2>/dev/null)"; then
     echo "  [OK] $bin -> $p"
   else
     echo "  [MISSING] $bin (pass --install-deps on a fresh macOS setup)"
@@ -99,24 +158,59 @@ done
 if [ "$DRY_RUN" -eq 1 ]; then
   MOD_COUNT="$(find "$OVERLAY_DIR/mods" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
   FILE_COUNT="$(find "$OVERLAY_DIR" -type f | wc -l | tr -d ' ')"
-  echo "[dry-run] Would backup existing configs to $TARGET/data/herdr-recovery/pre-install-<ts>/"
-  echo "[dry-run] Would install $MOD_COUNT mods + layout + keys + settings ($FILE_COUNT files) into $TARGET"
+  echo "[dry-run] Would snapshot existing configs to $TARGET/data/herdr-recovery/generations/<ts>/"
+  echo "[dry-run] Would install $MOD_COUNT mods + layout ($FILE_COUNT files) and non-destructively merge settings.json & keys.json into $TARGET"
+  if [ -n "$TB_BIN" ]; then
+    echo "[dry-run] terminal-browser detected ($TB_BIN) -> default Web/HTML mode: builtin"
+  else
+    echo "[dry-run] terminal-browser not found -> default Web/HTML mode: external (system default browser)"
+  fi
   exit 0
 fi
 
-TS="$(date +%Y%m%d-%H%M%S)"
-BACKUP_DIR="$TARGET/data/herdr-recovery/pre-install-$TS"
-mkdir -p "$TARGET/mods" "$TARGET/layouts" "$BACKUP_DIR"
+mkdir -p "$TARGET/mods" "$TARGET/layouts" "$TARGET/data/herdr-recovery"
 
-for rel in layouts/herdr-powertools.json keys.json settings.json; do
-  if [ -f "$TARGET/$rel" ]; then
-    mkdir -p "$BACKUP_DIR/$(dirname "$rel")"
-    cp "$TARGET/$rel" "$BACKUP_DIR/$rel"
-  fi
-done
-echo "==> Pre-install backup saved: $BACKUP_DIR"
+if [ -n "$NODE_BIN" ] && [ -f "$INSTALL_LIB" ]; then
+  SNAP_JSON="$("$NODE_BIN" "$INSTALL_LIB" snapshot --target "$TARGET" --overlay "$OVERLAY_DIR")"
+  echo "==> Generation snapshot saved: $SNAP_JSON"
+else
+  TS="$(date +%Y%m%d-%H%M%S)"
+  BACKUP_DIR="$TARGET/data/herdr-recovery/pre-install-$TS"
+  mkdir -p "$BACKUP_DIR"
+  for rel in layouts/herdr-powertools.json keys.json settings.json; do
+    if [ -f "$TARGET/$rel" ]; then
+      mkdir -p "$BACKUP_DIR/$(dirname "$rel")"
+      cp "$TARGET/$rel" "$BACKUP_DIR/$rel"
+    fi
+  done
+  echo "==> Pre-install backup saved: $BACKUP_DIR"
+fi
 
-rsync -rc --exclude=".DS_Store" "$OVERLAY_DIR/" "$TARGET/"
+# Sync mods and layouts without blindly overwriting user's settings.json or keys.json
+rsync -rc --exclude=".DS_Store" --exclude="settings.json" --exclude="keys.json" "$OVERLAY_DIR/" "$TARGET/"
+
+if [ -n "$NODE_BIN" ] && [ -f "$INSTALL_LIB" ]; then
+  MERGE_ARGS=(merge-config --target "$TARGET" --overlay "$OVERLAY_DIR")
+  [ "$APPLY_UI_PRESET" -eq 1 ] && MERGE_ARGS+=(--apply-ui-preset)
+  [ -n "$TB_BIN" ] && MERGE_ARGS+=(--has-terminal-browser)
+  MERGE_OUT="$("$NODE_BIN" "$INSTALL_LIB" "${MERGE_ARGS[@]}")"
+  echo "==> Config merge: $MERGE_OUT"
+
+  RT_ARGS=(write-runtime --target "$TARGET" --node-bin "$NODE_BIN")
+  [ -n "$TB_BIN" ] && RT_ARGS+=(--tb-bin "$TB_BIN")
+  "$NODE_BIN" "$INSTALL_LIB" "${RT_ARGS[@]}" >/dev/null
+else
+  # Fallback only when node is absent
+  [ ! -f "$TARGET/settings.json" ] && cp "$OVERLAY_DIR/settings.json" "$TARGET/settings.json"
+  [ ! -f "$TARGET/keys.json" ] && cp "$OVERLAY_DIR/keys.json" "$TARGET/keys.json"
+fi
+
+if [ -n "$TB_BIN" ]; then
+  echo "==> terminal-browser ready ($TB_BIN): built-in Web/HTML preview enabled (unless customized)."
+else
+  echo "==> terminal-browser not installed: defaulting Web/HTML preview to system external browser."
+  echo "    (Install later anytime via: brew install --cask terminal-browser)"
+fi
 
 for script in \
   "$TARGET/mods/session-park/park.mjs" \
@@ -132,9 +226,8 @@ for script in \
 done
 
 # Prepend detected node path in session-park/main.js if node lives in nvm/custom dir
-NODE_BIN="$(command -v node || true)"
 if [ -n "$NODE_BIN" ] && [ "$NODE_BIN" != "/opt/homebrew/bin/node" ] && [ "$NODE_BIN" != "/usr/local/bin/node" ] && [ -f "$TARGET/mods/session-park/main.js" ]; then
-  node -e '
+  "$NODE_BIN" -e '
   const fs = require("fs");
   const f = process.argv[1], nb = process.argv[2];
   let s = fs.readFileSync(f, "utf8");
@@ -147,28 +240,48 @@ if [ -n "$NODE_BIN" ] && [ "$NODE_BIN" != "/opt/homebrew/bin/node" ] && [ "$NODE
 fi
 
 rm -f "$TARGET/layout.error"
-pkill -f "browser-annotator/annotator-daemon.mjs" 2>/dev/null || true
 
-if command -v herdr-app >/dev/null 2>&1; then
+# Reconcile stale background daemons scoped strictly to $TARGET (never affects parallel test daemons)
+if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
+  for daemon in \
+    "browser-annotator/annotator-daemon.mjs" \
+    "docview/docview-daemon.mjs" \
+    "file-editor/html-daemon.mjs"; do
+    pkill -f "$TARGET/mods/$daemon" 2>/dev/null || true
+  done
+  if [ "$(uname -s)" = "Darwin" ] && launchctl list "com.herdr.scheduler" >/dev/null 2>&1; then
+    launchctl kickstart -k "gui/$(id -u)/com.herdr.scheduler" 2>/dev/null || true
+  fi
+fi
+
+if [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ] && command -v herdr-app >/dev/null 2>&1; then
   echo "==> Running herdr-app check on core customized mods..."
   for m in file-explorer docview docview-slots file-editor git-panel git-diff spaces-sidebar new-menu mark-agents-unread agent-orchestrator tabs-names pane-names go-to-file editor-links project-search session-park session-manager prompt-manager scheduler browser-annotator agent-usage; do
     [ -d "$TARGET/mods/$m" ] && herdr-app check "$TARGET/mods/$m"
   done
-  echo "==> Current herdr-app status:"
-  herdr-app status || true
+  if [ "$TARGET" = "$DEFAULT_TARGET" ]; then
+    echo "==> Current herdr-app status:"
+    herdr-app status || true
+  fi
 fi
 
-if [ "$SKIP_TESTS" -eq 0 ] && command -v node >/dev/null 2>&1; then
+if [ "$SKIP_TESTS" -eq 0 ] && [ -n "$NODE_BIN" ]; then
   if [ -f "$SOURCE_ROOT/scripts/lint-invariants.mjs" ]; then
     echo "==> Running static invariant lint gate..."
-    node "$SOURCE_ROOT/scripts/lint-invariants.mjs"
+    "$NODE_BIN" "$SOURCE_ROOT/scripts/lint-invariants.mjs"
   fi
   if [ -d "$TESTS_DIR" ]; then
     echo "==> Running property test suites..."
-    node --test "$TESTS_DIR/"*.property.test.mjs
+    "$NODE_BIN" --test "$TESTS_DIR/"*.property.test.mjs
   fi
+fi
+
+if [ -n "$NODE_BIN" ] && [ -f "$DOCTOR_BIN" ]; then
+  echo "==> Running capability doctor:"
+  "$NODE_BIN" "$DOCTOR_BIN" --target "$TARGET" || true
 fi
 
 echo ""
 echo "Herdr Workbench installed successfully."
 echo "In Herdr: press Cmd+Shift+L (layout.switch) and select 'herdr-powertools'."
+echo "Rollback anytime: bash install.sh --rollback | Health check: bash install.sh --doctor"

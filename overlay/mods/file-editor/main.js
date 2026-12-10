@@ -46,7 +46,7 @@ import { formatShortcut } from "./shortcut.js";
 import { scanMarkdownImages } from "./markdown-images.mjs";
 import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { classifyTarget, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
+import { classifyTarget, findTerminalBrowser, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
 
 const MOD = "file-editor";
 // The pane's name while it shows no file.
@@ -94,7 +94,6 @@ const CSV_ROW = 27, CSV_EDIT_ROW = 76;
 const csvWidth = width => Math.max(CSV_MIN_WIDTH, Math.min(CSV_MAX_WIDTH, width));
 const linkModifier = e => (app()?.platform === "macos" ? e.modifiers?.platform : e.modifiers?.control)
   && !e.modifiers?.alt && !e.modifiers?.shift;
-const TERMINAL_BROWSER = "/opt/homebrew/bin/terminal-browser";
 function webTabName(url) {
   try {
     const u = new URL(url);
@@ -1389,10 +1388,15 @@ export default class FileEditor extends View {
       if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
       const tabName = path.split("/").filter(Boolean).pop() || path;
       cx.spawn(async () => {
-        const ok = await exec("test", ["-x", "/opt/homebrew/bin/terminal-browser"], { timeout: 2000 }).then(r => r.code === 0, () => false);
-        if (!ok) { notify({ title: "未安装 terminal-browser", body: "已保留在编辑器中查看源码。", level: "info", timeout: 2600 }); return; }
+        const tb = await findTerminalBrowser(exec);
+        if (!tb) {
+          const cmd = resolveExternalOpenCommand(path, shared("web.externalBrowser"), "macos");
+          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
+          notify({ title: "未安装 terminal-browser，已改用系统外部浏览器打开", level: "info", timeout: 2400 });
+          return;
+        }
         setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name: tabName, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
-        run("tab.new", { name: tabName, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", "/opt/homebrew/bin/terminal-browser", "open", path] });
+        run("tab.new", { name: tabName, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", path] });
       });
       return;
     }
@@ -2120,11 +2124,15 @@ export default class FileEditor extends View {
         const existing = shared("herdr.webTabs")?.[wkey];
         if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
         cx.spawn(async (cx) => {
-          const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);
-          if (!ok) { try { cx.open_url(target.url); } catch {} return; }
+          const tb = await findTerminalBrowser(exec);
+          if (!tb) {
+            const cmd = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
+            exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => { try { cx.open_url(target.url); } catch {} });
+            return;
+          }
           const name = webTabName(target.url);
           setShared("herdr.pendingWebTab", { space: sp?.id, key: wkey, name, url: target.url, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
-          run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.url] });
+          run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.url] });
         });
         return;
       }
@@ -2153,16 +2161,19 @@ export default class FileEditor extends View {
           exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
           return;
         }
-        const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);
-        if (ok) {
+        const tb = await findTerminalBrowser(exec);
+        if (tb) {
           const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
           const hexist = shared("herdr.fileTabs")?.[hkey];
           if (hexist && sp?.tabs?.some(t => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
           const hname = base(target.path) || target.path;
           setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: target.path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
-          run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.path] });
+          run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.path] });
           return;
         }
+        const cmd = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
+        exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
+        return;
       }
       if (target.kind === "docview") {
         const key = `${sp?.id ?? ""}\ndocview\n${on ?? ""}\n${target.path}`;

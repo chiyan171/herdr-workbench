@@ -833,6 +833,9 @@ for (const modName of mods) {
     if (src.includes("com.citrolabs.ego.lite") || src.includes("com.tencent.codebuddycn")) {
       fail(rel, 1, "LINT-PORTABLE-1", "Never hardcode private app bundle IDs (ego lite / CodeBuddy CN); use config-driven web.externalBrowser or External Apps picker");
     }
+    if (entry.endsWith(".js") && /const\s+TERMINAL_BROWSER\s*=\s*["']\/opt\/homebrew\/bin\/terminal-browser["']/.test(src)) {
+      fail(rel, 1, "LINT-PORTABLE-2", "Never hardcode /opt/homebrew/bin/terminal-browser; use findTerminalBrowser() across PATH + Apple Silicon + Intel + external fallback");
+    }
   }
 }
 

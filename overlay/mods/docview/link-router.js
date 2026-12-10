@@ -490,3 +490,13 @@ export function resolveExternalOpenCommand(target, browserCfg = null, platform =
   }
   return { command: sysCmd, args: [t], configured: false, label: "系统默认浏览器" };
 }
+
+export const TERMINAL_BROWSER_PROBE_SH = 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1';
+
+let cachedTbBin;
+export async function findTerminalBrowser(execFn) {
+  if (cachedTbBin !== undefined) return cachedTbBin;
+  const r = await execFn("sh", ["-c", TERMINAL_BROWSER_PROBE_SH], { timeout: 2000 }).catch(() => null);
+  cachedTbBin = r?.code === 0 && r.stdout?.trim() ? r.stdout.trim() : null;
+  return cachedTbBin;
+}

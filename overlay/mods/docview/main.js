@@ -7,9 +7,8 @@ import { address, baseName, cachedPageSync, extension, invalidateStat, isAbsolut
 import { SheetView } from "./sheetview.js";
 import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { autolinkMarkdown, classifyTarget, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
+import { autolinkMarkdown, classifyTarget, findTerminalBrowser, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
 
-const TERMINAL_BROWSER = "/opt/homebrew/bin/terminal-browser";
 function webTabName(url) {
   try {
     const u = new URL(url);
@@ -317,11 +316,15 @@ export default class DocView extends View {
         const existing = shared("herdr.webTabs")?.[wkey];
         if (existing && sp?.tabs?.some((t) => t.id === existing)) { cmd("tab.select", { id: existing }); return; }
         cx.spawn(async (cx) => {
-          const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);
-          if (!ok) { try { cx.open_url(target.url); } catch {} return; }
+          const tb = await findTerminalBrowser(exec);
+          if (!tb) {
+            const c = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
+            exec(c.command, c.args, { timeout: 5000 }).catch(() => { try { cx.open_url(target.url); } catch {} });
+            return;
+          }
           const name = webTabName(target.url);
           setShared("herdr.pendingWebTab", { space: sp?.id, key: wkey, name, url: target.url, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-          cmd("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.url] });
+          cmd("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.url] });
         });
         return;
       }
@@ -359,15 +362,18 @@ export default class DocView extends View {
           exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
           return;
         }
-        const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);
-        if (ok) {
+        const tb = await findTerminalBrowser(exec);
+        if (tb) {
           const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
           const hexist = shared("herdr.fileTabs")?.[hkey];
           if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { cmd("tab.select", { id: hexist }); return; }
           setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: target.path, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-          cmd("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", target.path] });
+          cmd("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.path] });
           return;
         }
+        const c = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
+        exec(c.command, c.args, { timeout: 5000 }).catch(() => {});
+        return;
       }
       const targetMod = target.kind === "docview" ? "docview" : "file-editor";
       const at = target.col ? target.col - 1 : 0;

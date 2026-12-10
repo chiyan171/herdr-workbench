@@ -55,15 +55,18 @@ async function resolveBrowserBin() {
 }
 
 // Open a local HTML file in its own dedicated top-level terminal-browser tab (deduplicated per space),
-// or externally in ego lite when `web.openPolicy === "external"`.
+// or externally in the configured/system browser when `web.openPolicy === "external"` or terminal-browser is absent.
 export function openHtmlBrowserTab({ path, on = null }) {
   const sp = spaces().find(s => s.active);
-  if (!on && !sp?.machine && shared("web.openPolicy") === "external") {
+  const openExt = () => {
     const extB = shared("web.externalBrowser");
     (extB?.bundle ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 }) : exec("open", [path], { timeout: 5000 })).catch(() => {});
+  };
+  if (!on && !sp?.machine && (shared("web.openPolicy") === "external" || liveHtmlBin === false)) {
+    openExt();
     return;
   }
-  if (on || sp?.machine || liveHtmlBin === false) { openFileTab("file-editor", { path, on, forceEditor: true }); return; }
+  if (on || sp?.machine) { openFileTab("file-editor", { path, on, forceEditor: true }); return; }
   const key = `${sp?.id ?? ""}\nhtml-browser\n${path}`;
   const existing = shared("herdr.fileTabs")?.[key];
   if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
@@ -71,7 +74,7 @@ export function openHtmlBrowserTab({ path, on = null }) {
   if (Date.now() - (pendingOpens.get(key) || 0) < OPEN_DEDUPE_MS) return;
   pendingOpens.set(key, Date.now());
   const launch = (bin) => {
-    if (!bin) { pendingOpens.delete(key); openFileTab("file-editor", { path, on, forceEditor: true }); return; }
+    if (!bin) { pendingOpens.delete(key); openExt(); return; }
     setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
     run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", bin, "open", path] });
   };

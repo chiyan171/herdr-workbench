@@ -1,0 +1,738 @@
+{
+  "version": 1,
+  "categories": [
+    {
+      "id": "土豆姐",
+      "label": "土豆姐",
+      "description": "高频 AI 协作与工程提示词精选模板"
+    }
+  ],
+  "prompts": [
+    {
+      "id": "P-83",
+      "kind": "prompt",
+      "title": "视觉回归对照图修复（以第二张图为真值）",
+      "category": "土豆姐",
+      "prompt": "/poteto-mode the row spacing is too tall when this flag is on. the second image is correct. repro and fix until it matches.",
+      "variants": [],
+      "when_to_use": "排障、实证验证与形式化方法",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "UI 间距/样式偏差，直接附正确参考截图让 Agent 复现并修到一致。/poteto-mode 打开这个开关时行间距太高了，第二张图才是正确效果。先复现，然后持续修复直到完全匹配。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-10",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-82",
+      "kind": "prompt",
+      "title": "纯调查不改代码（排查登出后缓存残留）",
+      "category": "土豆姐",
+      "prompt": "/poteto-mode new task. figure out why the cache entry survives logout. don't change any code yet.",
+      "variants": [],
+      "when_to_use": "排障、实证验证与形式化方法",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "只想定位根因、防止 Agent 未搞清前乱改代码破坏现场。/poteto-mode 新任务。查清楚为什么缓存条目在用户登出后依然残留。先不要修改任何代码。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-10",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-81",
+      "kind": "prompt",
+      "title": "端到端启动性能优化闭环（Trace → 定点修复 → /control-app + /swarm 复测确赢）",
+      "category": "土豆姐",
+      "prompt": "spawn a cloud agent to use /poteto-mode to improve the initial loading time of our app. first use /control-app to take a trace of the status quo, and identify opportunities for improvement. then do a targeted fix and use /control-app + a /swarm to confirm the win",
+      "variants": [],
+      "when_to_use": "排障、实证验证与形式化方法",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "首屏加载/性能调优，强迫先抓基线 Trace，再修复并用 Swarm 并发复测确证收益。派发云端 Agent 用 /poteto-mode 优化应用首屏加载时间：先用 /control-app 抓现状 Trace 找优化点，实施定点修复，再用 /control-app + /swarm 并发复测确认收益真实有效。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-10",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-80",
+      "kind": "prompt",
+      "title": "创建项目级形式化验证 Skill（/create-formal-verification-skill）",
+      "category": "土豆姐",
+      "prompt": "/create-formal-verification-skill the job lease and retry logic. a job must never run twice at once.",
+      "variants": [],
+      "when_to_use": "排障、实证验证与形式化方法",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "针对并发、任务租约、重试等一旦出错代价极高的核心不变量建立 TLA+/Lean 验证技能。/create-formal-verification-skill 针对任务租约和重试逻辑建立形式化验证：同一个任务绝对不能在同一时间运行两次。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-10",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-79",
+      "kind": "prompt",
+      "title": "生成并每日维护应用验证 Skill 与 Feature Map",
+      "category": "土豆姐",
+      "prompt": "/create-verification-skill\n/maintain-verification-skill\nrun /maintain-verification-skill as a daily automation",
+      "variants": [],
+      "when_to_use": "排障、实证验证与形式化方法",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "让 Agent 像真实用户一样驱动、截图/录屏验证你的应用，并防验证脚本随迭代过期。运行 /create-verification-skill 生成项目级运行时验证技能与全量功能地图（feature map），并把 /maintain-verification-skill 设为每日自动维护任务。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-10",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-78",
+      "kind": "prompt",
+      "title": "大型 UI 库迁移规划：拆小 PR + 视觉回归 + 100% 像素级保真（含原 Bug）",
+      "category": "土豆姐",
+      "prompt": "/poteto-mode create a plan to migrate our entire UI library to StyleX. break the migration into small, verifiable PRs. each PR must have its visual regression tests and live verification steps. i want the final result to be 100% identical compared to the original - bugs included",
+      "variants": [],
+      "when_to_use": "狂想级目标、原型探索与架构设计",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "框架/样式库大迁移，杜绝迁移过程中“顺手改行为”导致回归难定位。/poteto-mode 制定将整个 UI 库迁移到 StyleX 的计划，拆成小而可验证的 PR，每个 PR 自带视觉回归测试和实时验证步骤。我要最终结果与原版 100% 一致——连原有 Bug 也先原样保留。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-10",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-77",
+      "kind": "prompt",
+      "title": "多原型并行探索 + /control-app 录屏截图择优",
+      "category": "土豆姐",
+      "prompt": "/poteto-mode prototype a few options for <feature request>. use /control-app* and take videos/screenshots for me to review and choose from",
+      "variants": [],
+      "when_to_use": "狂想级目标、原型探索与架构设计",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "交互/体验有多种方案、光靠文字说不清手感时，让 Agent 做多原型配视频截图供挑。/poteto-mode 为 <功能需求> 做出几个不同选项的原型。使用 /control-app* 录制视频和截图发给我审查挑选。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-10",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-76",
+      "kind": "prompt",
+      "title": "我们需要快得多、再快得多……惊艳我，我相信你大兄弟",
+      "category": "土豆姐",
+      "prompt": "sometimes you just gotta hit em with a \"we need to go way faster. way, way, way, way, way, way faster. impress me. i believe in u big dawg\"",
+      "variants": [],
+      "when_to_use": "狂想级目标、原型探索与架构设计",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "Agent 交出平庸渐进式提速方案后，用极限施压指令打破它的保守上限。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-10",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-75",
+      "kind": "prompt",
+      "title": "/why：只从提交与 PR 历史回答“为什么这样设计”",
+      "category": "土豆姐",
+      "prompt": "Answer from the record, not the code: read the commits and PR discussions that introduced the target and each later change, and other sources if the trail is thin. Cite what the authors wrote, mark your own inferences as inferences, and say what the record does not answer.",
+      "variants": [],
+      "when_to_use": "对齐、提问升级与沟通降噪",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "接手历史代码、怀疑某段怪异逻辑能不能删时，禁止看代码瞎猜，强制查 Git 与 PR 讨论。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-10",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-74",
+      "kind": "prompt",
+      "title": "让 Agent 汇报时标出它引用了哪条原则",
+      "category": "土豆姐",
+      "prompt": "report which principles you applied and why in your final summary",
+      "variants": [],
+      "when_to_use": "对齐、提问升级与沟通降噪",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "审计 Agent 是否真正用上了你写的原则/规则，而非挂在系统提示里吃灰。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-10",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-73",
+      "kind": "prompt",
+      "title": "去黑话，像正常人一样说人话",
+      "category": "土豆姐",
+      "prompt": "Restate your last message. Stop using jargon and speak coherently. State it more simply and concisely, like one human talking to another.",
+      "variants": [],
+      "when_to_use": "AI 堆砌黑话、绕弯子或长篇大论说不到重点时。",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "把你上一条消息重新说一遍。别再用专业黑话，把话说连贯。更简单、更精炼地表达出来，就像一个正常人跟另一个人说话一样。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-10",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-65",
+      "kind": "prompt",
+      "title": "知道要什么但说不清（+ 12 个高杠杆专业词）",
+      "category": "土豆姐",
+      "prompt": "Teach the operator the expert words for what they are building. Start from their own files, code and description, not a summary.\n\nIf their description could name more than one problem, first list the two or three problems it could be, each with the one term that names it and the sign that would tell it apart from the others. Then teach the words for the most likely one and say why you picked it.\n\n1. Give 8 to 12 terms, ranked by how much each would change what gets built. For each, give the word and its meaning in one plain sentence, the part of their description it names, one real project, paper or system that uses it that way, with a link, and what it lets them ask an agent for.\n2. Pick 2 or 3 neighboring fields that solved the same shape of problem under other names. For each, say what carries over, where the analogy breaks, and which terms come back.\n3. Name what they didn't mention but should care about.\n4. Rewrite their description with the new words.\n\nOpen every link and confirm it uses the term that way. Cut any citation you can't confirm. No padding.\n\n[配套 12 个高杠杆专业词 · 2026-12-02]\n• coyote time • hitstop • impact frame • perceived latency • optimistic UI • graceful degradation • progressive disclosure • information scent • liveness • deadlock freedom • linearizability • vacuously true",
+      "variants": [],
+      "when_to_use": "反复改 Prompt 拿不到想要效果、缺乏该领域专业词汇时（常配 /sharpen 使用）。",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "教操作者学会描述其构建之物的专家词汇（直接看原始文件/代码/描述，不看摘要）。若描述对应多个问题，先列 23 个候选问题、定名术语与区分特征，再聚焦最可能的一个并说明理由：1. 按对成品的影响力排序给 812 个术语（大白话释义、对应描述哪部分、已打开核验的真实项目/论文链接、能向 Agent 提什么要求）；2. 挑 2~3 个相邻领域说明可迁移点、类比失效点与可带回术语；3. 点出漏提但必须关心的盲区；4. 用新专业词重写需求。删掉无法证实的引用，零废话。",
+      "source": "",
+      "tags": [],
+      "lang": "zh",
+      "pinned": true,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-09",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-63",
+      "kind": "prompt",
+      "title": "魔法词：empirical / prove empirically",
+      "category": "土豆姐",
+      "prompt": "• be empirical\n• prove empirically",
+      "variants": [],
+      "when_to_use": "排障、实证验证与形式化方法",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "任何排障、性能对比、边界核验或评审场景，防止 Agent 凭空猜测。在提示词中随手加上 “empirical（实证的）” / “prove empirically（用实证证明）”，强制 Agent 跑真实命令、实验和数据而不是口头推测。",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": true,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-09",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-62",
+      "kind": "prompt",
+      "title": "别问「该不该做」，先用 Agent 做出 Demo 再讨论",
+      "category": "土豆姐",
+      "prompt": "don't ask if you should do the thing. do it, then come back with a demo or something tangible",
+      "variants": [],
+      "when_to_use": "Lauren 总结 2026 年最重要的一条行动准则：不要反复空谈该不该做某个想法，直接动手做一个可交互原型或具体产物再回来讨论。",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": true,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-09",
+      "updated_at": "2026-12-09"
+    },
+    {
+      "id": "P-59",
+      "kind": "prompt",
+      "title": "让 agent 复述你的目标",
+      "category": "土豆姐",
+      "prompt": "restate in your own words what you think my goals are and what the problem i'm trying to solve is\n\njust yap for 10 minutes over voice and then ask it to restate the problem and your goals",
+      "variants": [],
+      "when_to_use": "她近期最常用的提示词之一：让 agent 用自己的话复述它认为你的目标是什么、你要解决的问题是什么。续帖补充了更省力的用法：先对着语音口述十分钟，再让它复述问题和你的目标。这条提示词后来被固化成 pstack 的 /in-your-own-words skill。",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "",
+      "source": "",
+      "tags": [],
+      "lang": "en",
+      "pinned": true,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-09",
+      "updated_at": "2026-12-09"
+    },
+    {
+      "id": "P-52",
+      "kind": "prompt",
+      "title": "优雅降级",
+      "category": "土豆姐",
+      "prompt": "要求「ensure graceful degradation when the API times out or JS fails」，逼 Agent 主动设计兜底缓存、降级视图和无错边界。",
+      "variants": [
+        {
+          "label": "原文指令（@poteto）",
+          "lang": "en",
+          "text": "ask your bot to convert your routines to event based ones so it only wakes when it needs to!"
+        },
+        {
+          "label": "中文实战版",
+          "lang": "zh",
+          "text": "帮我审计当前所有的定时轮询任务（Cron / Scheduled Routines），把能改造成事件驱动（Webhook / 订阅触发）的任务全部改为事件驱动架构，只在真正有事件发生时唤醒 Agent，既省 Token 又降低响应延迟。"
+        },
+        {
+          "label": "English · Pro",
+          "lang": "en",
+          "text": "Audit all of our scheduled polling routines and convert every eligible workflow to an event-driven trigger (webhooks, subscriptions, or filtered event hooks) so the agent only wakes up when real work arrives—cutting idle token burn and latency."
+        }
+      ],
+      "when_to_use": "当部分依赖服务宕机、网络受限或浏览器缺少高级特性时，系统不是整页白屏报错，而是自动退化到保留核心可用功能的精简体验。",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "从轮询到订阅，是用结构换成本。",
+      "source": "",
+      "tags": [
+        "@poteto",
+        "事件驱动",
+        "Routine优化",
+        "降本提效",
+        "去轮询"
+      ],
+      "lang": "bilingual",
+      "pinned": true,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-09",
+      "updated_at": "2026-12-09"
+    },
+    {
+      "id": "P-49",
+      "kind": "prompt",
+      "title": "让 Agent 用自己的话复述目标（+ 10 分钟 文本述法）",
+      "category": "土豆姐",
+      "prompt": "restate in your own words what you think my goals are and what the problem i'm trying to solve is\n\njust yap for 10 minutes over text and then ask it to restate the problem and your goals",
+      "variants": [
+        {
+          "label": "中文实战版",
+          "lang": "zh",
+          "text": "设计一个严格只读的社媒/频道提及监控 Bot（`tibot` 模式）：\n• 全量捕获提及你或指定关键词的帖子/消息（无论是否显式 @）；\n• 按日或按小时输出一份简短、按重要性排序的摘要简报；\n• 自动过滤垃圾广告与低质噪音；\n• 自动将非中文/非英文内容翻译为工作语言；\n• 可选自动屏蔽恶意骚扰与垃圾账号；\n• 硬红线：永不代你发帖或外发回复（只读进、人手出）。"
+        },
+        {
+          "label": "原文清单（@poteto）",
+          "lang": "en",
+          "text": "• finds every post about you or any keywords, tagged or not\n• gives one short, sorted digest a day (or hourly, your call)\n• skips spam and noise\n• translates non-English posts\n• can auto block trolls and abuse\n• never posts for you"
+        }
+      ],
+      "when_to_use": "任何非平凡任务开工前；尤其是长 Prompt、语音口述碎片想法后，或多轮对话跑偏时。",
+      "dont_use_when": "",
+      "anti_pattern": "",
+      "notes": "用你自己的话复述一遍：你认为我的目标是什么，以及我正试图解决什么问题。（续帖省力用法：直接语音口述 10 分钟倒出所有想法，再让它复述问题和目标。）",
+      "source": "",
+      "tags": [
+        "@poteto",
+        "监控Bot",
+        "只读权限边界",
+        "信息降噪",
+        "摘要简报"
+      ],
+      "lang": "bilingual",
+      "pinned": true,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-09",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "M-01",
+      "kind": "principle",
+      "title": "让提示词“稍微妄想一点”",
+      "category": "土豆姐",
+      "prompt": "注意：\n• 让这个快 200 倍\n• 删掉一半代码库，却不破坏任何功能\n• 把我们修过的每一个 bug 都变成一个属性测试\n• 找出所有隐式不变量，要么形式化证明它们，要么找出反例",
+      "variants": [
+        {
+          "label": "English · Pro",
+          "lang": "en",
+          "text": "1. make this 200x faster\n2. delete half the codebase without breaking anything\n3. turn every bug we've ever fixed into a property test\n4. find all implicit invariants, formally prove them or find counterexamples"
+        }
+      ],
+      "when_to_use": "让提示词“稍微妄想一点”Lauren认为提示词应当大胆到近乎妄想：不要小幅优化，而是直接给出夸张目标。她列了四条自己常用的“妄想型”指令，从 100 倍提速到删掉一半代码、把历史上修过的每个 bug 变成属性测试、找出所有隐式不变量并形式化证明或给出反例。",
+      "dont_use_when": "把“最小改动”误用为放任一次性 hack 和局部补丁蔓延。",
+      "anti_pattern": "",
+      "notes": "关联 Prompt：P-02, P-03, P-04, P-05, P-24, P-25, P-30 · 已归档（P-01 盘点）：心法为既有 Prompt 原理复述，已补全正文并移出日常主列表。",
+      "source": "",
+      "tags": [],
+      "lang": "bilingual",
+      "pinned": true,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-06",
+      "updated_at": "2026-12-09"
+    },
+    {
+      "id": "P-01",
+      "kind": "prompt",
+      "title": "审计所有非结构化 Agent 文本（四步 Context-Diet + 盲测消融提示词）",
+      "category": "土豆姐",
+      "prompt": "Audit all unstructured agent-facing text in this repo (AGENTS.md, skills, cursor rules, architecture/spec markdown docs) and replace as much of it as possible with executable code, types, lints, and tests. Then prove empirically what text actually earns its context window.\n\n1. Inventory: list every doc, rule, and skill file, its byte size, and classify each claim into:\n   - Restates code or types (delete)\n   - Mechanically enforceable (convert into a linter, compiler check, typed API, or test, then delete the prose)\n   - Irreducible judgment call (candidate to keep, only if concise)\n\n2. Prune and enforce: move enforceable rules into CI/lints/tests first, delete the dead prose, and shrink root instructions to only what automated checks cannot catch.\n\n3. Run a blinded ablation eval before keeping any remaining instructions/skills:\n   - Pick 1 to 2 representative real tasks from this repo with an objective rubric and stress tests.\n   - Pre-register a prune rule before running (for example: drop the larger text set unless its median beats the smaller set by at least 2 points).\n   - Run 3 fresh isolated replicates per condition on clean commits that differ ONLY in the text under test:\n     - A: full current instructions/skills\n     - B: domain-only instructions\n     - C: minimal root instructions only (0 skills/extra docs)\n   - Audit transcripts for leaks (verify which files were actually opened vs just sitting in the system prompt).\n   - Grade blinded diffs + built artifacts only (strip branch names, SHAs, and notes) using a separate judge model + automated probe tests.\n\n4. Report the scorecard, which docs/skills were never opened, where extra text hurt or helped, and delete everything that fails the pre-registered prune rule. Turn any recurring failure modes into tests or lints, not new prose.",
+      "variants": [
+        {
+          "label": "中文轻量实战版（三分类 + 带着 vs 不带盲测）",
+          "lang": "zh",
+          "text": "帮我检查一下现有的规则文档或长提示词（或者复盘我们最近反复改的错），把每条要求分成三类：\n1. 代码里本来就看得出来的（直接删）；\n2. 能做成脚本、检查规则或测试自动拦住的（改成自动检查，然后把文字删掉）；\n3. 确实只能靠文字交代的（压成一句话）。\n剩下要留的文字，拿一个真实任务对比测一下：带着这些字 vs 不带这些字，没明显变好的一律删掉。"
+        },
+        {
+          "label": "原文指令（@poteto）",
+          "lang": "en",
+          "text": "Audit all unstructured agent-facing text in this repo (AGENTS.md, skills, cursor rules, architecture/spec markdown docs) and replace as much of it as possible with executable code, types, lints, and tests. Then prove empirically what text actually earns its context window.\n\n1. Inventory: list every doc, rule, and skill file, its byte size, and classify each claim into:\n   - Restates code or types (delete)\n   - Mechanically enforceable (convert into a linter, compiler check, typed API, or test, then delete the prose)\n   - Irreducible judgment call (candidate to keep, only if concise)\n\n2. Prune and enforce: move enforceable rules into CI/lints/tests first, delete the dead prose, and shrink root instructions to only what automated checks cannot catch.\n\n3. Run a blinded ablation eval before keeping any remaining instructions/skills:\n   - Pick 1 to 2 representative real tasks from this repo with an objective rubric and stress tests.\n   - Pre-register a prune rule before running (for example: drop the larger text set unless its median beats the smaller set by at least 2 points).\n   - Run 3 fresh isolated replicates per condition on clean commits that differ ONLY in the text under test:\n     - A: full current instructions/skills\n     - B: domain-only instructions\n     - C: minimal root instructions only (0 skills/extra docs)\n   - Audit transcripts for leaks (verify which files were actually opened vs just sitting in the system prompt).\n   - Grade blinded diffs + built artifacts only (strip branch names, SHAs, and notes) using a separate judge model + automated probe tests.\n\n4. Report the scorecard, which docs/skills were never opened, where extra text hurt or helped, and delete everything that fails the pre-registered prune rule. Turn any recurring failure modes into tests or lints, not new prose."
+        }
+      ],
+      "when_to_use": "程治理、上下文瘦身与代码除草",
+      "dont_use_when": "只做一次的临时脚本或刚起草的小项目没必要做全量消融审计",
+      "anti_pattern": "别只凭感觉删改规则或盲目追加更多文字约束",
+      "notes": "怀疑 AGENTS.md / CLAUDE.md / Cursor Rules / Skills 膨胀成负担，想把可执行规则迁进 CI/Lint/测试并对剩余文字做严格盲测消融。",
+      "source": "2026-12-06 首批收录",
+      "tags": [
+        "Context-Diet",
+        "盲测消融",
+        "AGENTS.md",
+        "Lint",
+        "工程治理",
+        "@poteto"
+      ],
+      "lang": "bilingual",
+      "pinned": true,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-06",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-08",
+      "kind": "prompt",
+      "title": "顶级行家四问法（把任务变深，而不是变大）",
+      "category": "土豆姐",
+      "prompt": "I want a deeper version of this task, not a bigger one. Before rewriting it, do four things:\n\n1. Say what a top professional in this field would do here that I'm not asking for.\n2. Name the rawest material they would start from instead of what has already been digested for me.\n3. Name the specific methods and tools they would use.\n4. Say what, other than you or me, would show the result is right.\n\nThen rewrite my prompt to ask for exactly that.\n\nHave the rewritten prompt ask the agent to prototype any choice an experiment can settle and recommend an option based on what it observed. Leave product or preference choices that no experiment can settle for me to make.",
+      "variants": [
+        {
+          "label": "实用决策增强版",
+          "lang": "zh",
+          "text": "我想要这个任务更深的版本，而不是更大的版本。在帮我重写提示词之前，先回答四个问题：\n1. 这个领域的顶级行家遇到这件事，会做哪件我根本没提的事？\n2. 他们会从哪份最原始的一手材料下手，而不是看别人消化过的二手总结？\n3. 他们具体会用什么方法和工具？\n4. 除了你和我之外，有什么客观证据能证明这件事做对了？\n回答完之后，直接按这四点帮我重写提示词。凡是靠做实验能定输赢的细节，直接让执行方跑测试拿结果推荐；只有纯偏好类的选择留给我拍板。"
+        },
+        {
+          "label": "经典直译原版",
+          "lang": "zh",
+          "text": "我想要一个更深入的任务版本，而不是更大的版本。在重写我的提示词之前，先做四件事：\n1. 说出这个领域的顶级专家在这里会做什么、而我却没问的事；\n2. 指出他们会从哪份最原始的一手材料入手，而不是已被消化总结过的内容；\n3. 列出他们会用的具体方法和工具；\n4. 说出除了你和我之外，还有什么客观证据能证明结果是对的。\n然后把我的提示词重写成去要这些东西。"
+        },
+        {
+          "label": "跨行补齐专业术语与盲区（原 P-07）",
+          "lang": "zh",
+          "text": "我缺乏描述这件事的专业词汇，只能凭感觉说个大概。请直接从一手源码/文件出发：① 若可能对应多个问题，列出 2–3 个候选专业定名及区分特征并聚焦最可能项；② 补齐 8–12 个精确行业术语与关键盲区；③ 据此重写成一份可直接执行的专业任务说明。"
+        },
+        {
+          "label": "English · Pro",
+          "lang": "en",
+          "text": "I want a deeper version of this task, not a broader one. Before rewriting my prompt, answer four questions:\n1. What would a world-class practitioner in this domain do here that I haven't even thought to ask for?\n2. What primary-source artifacts or raw data would they inspect first instead of relying on second-hand summaries?\n3. What exact methodologies, frameworks, or tooling would they use?\n4. Independent of you and me, what objective, falsifiable evidence would prove the output is right?\nThen rewrite my prompt around those four answers. For any open question that can be settled empirically, instruct the executor to run experiments and recommend a winner based on data; reserve only pure preference calls for me."
+        },
+        {
+          "label": "英文原句版（/sharpen 官方原版）",
+          "lang": "en",
+          "text": "I want a deeper version of this task, not a bigger one. Before rewriting it, do four things:\n\n1. Say what a top professional in this field would do here that I'm not asking for.\n2. Name the rawest material they would start from instead of what has already been digested for me.\n3. Name the specific methods and tools they would use.\n4. Say what, other than you or me, would show the result is right.\n\nThen rewrite my prompt to ask for exactly that.\n\nHave the rewritten prompt ask the agent to prototype any choice an experiment can settle and recommend an option based on what it observed. Leave product or preference choices that no experiment can settle for me to make."
+        }
+      ],
+      "when_to_use": "求太浅、想按领域顶级专家的一手标准升级 Prompt，并把可实验细节交给原型测试时。",
+      "dont_use_when": "已有现成硬规范且无需发散探索的纯执行型小任务无需先走四问升级",
+      "anti_pattern": "别要求 AI “帮我写一个更全面、更庞大的提示词”",
+      "notes": "我想要这个任务更深的版本，而不是更大的版本。在重写提示词前先做四件事：1. 说出该领域顶级专家在这里会做而我没要求的；2. 指出他们会从什么最原始的一手材料出发，而不是已被消化的二手摘要；3. 列出他们会用的具体方法和工具；4. 说出除你我之外，有什么客观证据能证明结果是对的。随后按此重写我的提示词，要求 Agent 对能靠实验决定的选项做原型实测并基于观测推荐方案，只把实验无法裁决的产品或偏好选择留给我。",
+      "source": "2026-12-06 首批收录",
+      "tags": [
+        "专家标准",
+        "一手材料",
+        "客观证据",
+        "Prompt升级",
+        "sharpen"
+      ],
+      "lang": "bilingual",
+      "pinned": true,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-06",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-10",
+      "kind": "prompt",
+      "title": "并行 16 个 Project 后的高管简报追赶（/bro catch me up）",
+      "category": "土豆姐",
+      "prompt": "/bro catch me up on everything since my last message, and if there are any action items for me give me enough context (exec summary) to make a call",
+      "variants": [
+        {
+          "label": "高管简报精简原版",
+          "lang": "zh",
+          "text": "把从我上一条消息之后发生的所有事情，用高管简报的方式给我快速同步一遍。如果有需要我拍板的待办，直接给出足够我做决定的背景信息；你自己能搞定的事别列出来烦我。"
+        },
+        {
+          "label": "带方案取舍与决策证据版（套路 8）",
+          "lang": "zh",
+          "text": "先别动代码。用简单大白话告诉我，从我上次发消息到现在你改了哪些东西、为什么要按这个方案做（没选另一条路的取舍是什么）。如果有需要我拍板的事，只把能让我做决定的关键背景、证据和你的建议列出来。"
+        },
+        {
+          "label": "英文原句版（/bro 切回原句）",
+          "lang": "en",
+          "text": "/bro catch me up on everything since my last message, and if there are any action items for me give me enough context (exec summary) to make a call"
+        },
+        {
+          "label": "English · Pro",
+          "lang": "en",
+          "text": "Give me a concise executive brief on everything that happened since my last message. Explain what changed, why you chose this approach over the alternatives (including trade-offs), and list only the decisions that genuinely require my sign-off—along with the exact context, evidence, and your recommendation. Skip anything you can resolve on your own."
+        }
+      ],
+      "when_to_use": "对齐、提问升级与沟通降噪",
+      "dont_use_when": "刚刚从头到尾亲自盯完的简单短对话无需再写高管简报",
+      "anti_pattern": "别问“总结一下刚才你干了什么”（会吐出一堆细枝末节）",
+      "notes": "并行多个 Agent 会话、离开一段时间切回项目，或每日开工前扫进度与待拍板事项。",
+      "source": "2026-12-06 首批收录",
+      "tags": [
+        "高管简报",
+        "多任务切回",
+        "决策聚焦",
+        "/bro",
+        "@poteto"
+      ],
+      "lang": "bilingual",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-06",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-14",
+      "kind": "prompt",
+      "title": "/architect：写代码前先画两种不同架构形状再二选一",
+      "category": "土豆姐",
+      "prompt": "Before writing code, trace every system the change touches, then sketch two different shapes for it (types, signatures, module boundaries) and pick the one where each piece of state has one owner, each task has one way to do it, and callers need to know least. Redesign instead of patching if workarounds repeat.\n\nFor a large or contested design, run the **arena** skill instead of sketching alone.",
+      "variants": [
+        {
+          "label": "中文主版",
+          "lang": "zh",
+          "text": "在写具体实现代码之前，先顺着调用链摸清这次改动会牵连到的所有模块。然后画出两种不同的结构设计，只写核心数据类型、对外接口和模块边界，最后按三条标准二选一：每份状态只有一个主人、每件事只有一种标准做法、调用方需要知道的细节最少。如果写到一半发现到处都在打补丁或强行绕过类型检查，直接推倒重来，不要在烂骨架上硬补。"
+        },
+        {
+          "label": "English · Pro",
+          "lang": "en",
+          "text": "Before writing any implementation code, trace the full call graph to map every module in the blast radius of this change. Then sketch two distinct architectural skeletons—showing only core data types, public interfaces, and module boundaries—and choose between them using three strict criteria:\n1. Every piece of state has a single owner (single source of truth).\n2. There is one canonical way to do each thing.\n3. Callers need to know the absolute minimum about internals.\nIf you find yourself bolting on patches or fighting the type checker mid-implementation, stop and rebuild the skeleton cleanly rather than layering hacks on a broken foundation."
+        }
+      ],
+      "when_to_use": "狂想级目标、原型探索与架构设计",
+      "dont_use_when": "",
+      "anti_pattern": "别没看清调用链就写实现代码，遇到类型报错就绕过检查或硬补",
+      "notes": "及多模块边界、状态归属或接口契约的中大型改动前。写代码前追踪改动触及的每个系统，草绘两种截然不同的结构形状（类型、签名、模块边界），挑选那个“每份状态唯一归属、每件事只有一种标准做法、调用方需要知道最少”的方案。变通补丁反复出现时直接重设计。大型或有争议的设计改跑 arena。",
+      "source": "2026-12-06 首批收录",
+      "tags": [
+        "架构骨架",
+        "状态唯一主人",
+        "接口边界",
+        "推倒重来"
+      ],
+      "lang": "bilingual",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-06",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-22",
+      "kind": "prompt",
+      "title": "/unslop：去除文本中的 AI 味（固定编号规则表）",
+      "category": "土豆姐",
+      "prompt": "can we unslop and tighten the new changes?\n[核心规则节选]\n3. No trailing \"-ing\" phrases that add no fact (\"highlighting...\", \"ensuring...\").\n5. No vague attributions (\"experts believe\"). Name the source or delete.\n7. No AI vocabulary: additionally, crucial, delve, enhance, foster, landscape, pivotal, showcase, testament, underscore, vibrant.\n8. Say \"is\" or \"has\", not \"serves as\", \"stands as\", \"boasts\", \"features\".\n9. No \"not just X, but Y\". State the point.\n10. Don't force ideas into threes.\n11. One name per thing. Repeat it.\n12. No \"from X to Y\" unless X and Y sit on a real scale.\n13. No em dashes, en dashes, or hyphens used as dashes.",
+      "variants": [
+        {
+          "label": "中文去 AI 味精修",
+          "lang": "zh",
+          "text": "重写这段文字，彻底去掉 AI 味：删掉破折号和“不仅是……更是……”类排比套话、删掉客套开场和客服式结尾、把空洞抽象的大词全部换成具体动作和数字。最后逐句检查，凡是能原封不动贴进另一个项目文档里的废话，一律删掉。"
+        },
+        {
+          "label": "中文主版",
+          "lang": "zh",
+          "text": "重写这段文字，彻底去掉 AI 味：删掉破折号、不要用“不仅是……更是……”这类排比套话、删掉客套开场和客服式结尾、把空洞抽象的大词全部换成具体的动作和数字。最后逐句检查，凡是能原封不动贴进另一个项目文档里的废话，一律删掉。另外请记住：拒绝和反对完全可以接受，如果你觉得某个方案或需求站不住脚，直接指出问题，不要为了顺着我而硬夸。"
+        },
+        {
+          "label": "English · Pro",
+          "lang": "en",
+          "text": "Rewrite this copy to completely eliminate AI-isms: cut em-dashes, kill \"not just X, but Y\" rhetorical templates, strip polite throat-clearing and customer-service sign-offs, and replace vague corporate buzzwords with concrete actions and numbers. Audit every sentence—if a sentence could be copy-pasted verbatim into any other project's doc without changing a word, delete it. Also note: pushback and disagreement are explicitly welcome. If a proposal or requirement doesn't hold up, call it out directly instead of flattering me."
+        }
+      ],
+      "when_to_use": "工程治理、上下文瘦身与代码除草",
+      "dont_use_when": "",
+      "anti_pattern": "别只说“帮我把文字改得专业一点”（AI 会加满破折号和“不仅是……更是……”）",
+      "notes": "润色 PR 描述、技术文档、公告或任何 Agent 输出文本。能帮我把新改动去一下 AI 味并收紧表达吗？（按固定编号规则扫除无信息量 -ing 尾缀、模糊归因、AI 高频腔调词、硬凑三段式、滥用破折号等。）",
+      "source": "2026-12-06 首批收录",
+      "tags": [
+        "去AI味",
+        "反讨好",
+        "硬核写作",
+        "具体量化"
+      ],
+      "lang": "bilingual",
+      "pinned": true,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-06",
+      "updated_at": "2026-12-10"
+    },
+    {
+      "id": "P-45",
+      "kind": "prompt",
+      "title": "极限性能/架构重写与实证调优闭环",
+      "category": "土豆姐",
+      "prompt": "针对【目标模块/路径】执行实证性能重写闭环（be empirical，禁止边角微调、禁止跳过逻辑或假缓存作弊）：\n1. 抓现状基线：先在真实规模负载下剖析热点、时间复杂度与分配开销，给出量化基线。\n2. 数量级重设计：从数据结构、预索引、计算路径、内存布局或执行架构入手，追求 10x–100x 真实提速，保证 100% 行为等价。\n3. 同条件复测确赢：在同一进程/相同输入下跑前后中位数对比（含预热与输出校验和一致），附自动化基准与回归测试。",
+      "variants": [
+        {
+          "label": "实证性能重写闭环（主版）",
+          "lang": "zh",
+          "text": "针对【目标模块/路径】执行实证性能重写闭环（be empirical，禁止边角微调、禁止跳过逻辑或假缓存作弊）：\n1. 抓现状基线：先在真实规模负载下剖析热点、时间复杂度与分配开销，给出量化基线。\n2. 数量级重设计：从数据结构、预索引、计算路径、内存布局或执行架构入手，追求 10x–100x 真实提速，保证 100% 行为等价。\n3. 同条件复测确赢：在同一进程/相同输入下跑前后中位数对比（含预热与输出校验和一致），附自动化基准与回归测试。"
+        },
+        {
+          "label": "100 倍底层重写（原 P-02）",
+          "lang": "en",
+          "text": "Make this logic 100x faster. Skip micro-optimizations and cosmetic tweaks—profile the hot path first, then redesign the data structures, algorithmic complexity, memory layout, caching strategy, or execution architecture for an order-of-magnitude speedup. Back it up with empirical before-and-after median benchmarks under identical inputs and checksum-verified output equivalence."
+        },
+        {
+          "label": "9 维第一性原理极限重构（原 P-24）",
+          "lang": "zh",
+          "text": "对【目标系统/模块】做第一性原理极限重设计（速度 100x、内存/磁盘/启动耗时 1/100、零冗余状态与单帧响应）：先列出现有架构的结构性瓶颈，再给出可分步验证的重构方案与量化验收门禁，严禁无测试覆盖直接大改。"
+        },
+        {
+          "label": "中文实战闭环版",
+          "lang": "zh",
+          "text": "请围绕【目标应用/核心路径】的【目标性能指标，例如：冷启动耗时 / 首屏加载 / 长对话打字延迟】执行一次端到端实证性能调优闭环（be empirical）：\n1. 抓现状基线（Status Quo Trace）：先用真实操控脚本/浏览器或应用自动化工具实际运行应用并采集完整性能追踪（CPU/Trace/帧耗时/冷热启动 P50 与 P90），明确列出前 3 个实测瓶颈及占比，禁止凭直觉猜热点。\n2. 实施定点优化（Targeted Fix）：仅针对 Trace 证实的主瓶颈做精准修复，不夹带无关重构。\n3. 并发复测确赢（Confirm the Win）：使用同一套真实操控流程配合多轮/多路并发复测，对比优化前后的冷启动、P50/P90 延迟、功能回归截图/录屏与 Trace 证据，证实收益真实且无功能或体验退化。"
+        },
+        {
+          "label": "英文原句版（@poteto 原帖）",
+          "lang": "en",
+          "text": "spawn a cloud agent to use /poteto-mode to improve the initial loading time of our app. first use /control-app to take a trace of the status quo, and identify opportunities for improvement. then do a targeted fix and use /control-app + a /swarm to confirm the win"
+        },
+        {
+          "label": "English · Pro",
+          "lang": "en",
+          "text": "Run an end-to-end empirical performance tuning loop on {{target app/critical flow}} targeting {{latency/startup metric, e.g., cold launch, initial load time, or long-chat typing latency}}:\n1. Capture a status-quo baseline trace: drive the real app via automated UI/CLI control to record a representative performance trace (cold vs. warm runs, median and p90) and identify the top empirically verified bottlenecks—zero guesswork.\n2. Apply a targeted fix: address only the measured bottlenecks without unrelated refactors.\n3. Confirm the win under repeated/parallel verification: re-run the exact same automated control workflow across multiple fresh runs (or a parallel verification swarm) and report before-and-after cold/median/p90 metrics, traces, and visual/functional parity proof."
+        }
+      ],
+      "when_to_use": "遇到性能瓶颈或系统性架构重构：先抓真实基线剖析热点，再通过数据结构/算法/缓存/架构重设计实现数量级提速并同条件复测确赢",
+      "dont_use_when": "没有任何可重复测量的延迟/耗时指标，或问题根源是需要推倒重来的底层架构缺陷（架构重写改用 P-02；审计已有 Benchmark 水分用 P-36）",
+      "anti_pattern": "别不抓现状 Trace 就凭直觉盲改性能代码，也别只跑一次热缓存单次计时就宣称优化生效",
+      "notes": "性能母条：合并原 P-02、P-24、P-45（Task 2 盲测证实 29.5KB 全量包比精简版低 1.5 分）。",
+      "source": "2026-12-08 @yupi996 解读 @poteto（Lauren Tan）长文 + cursor/plugins/pstack 核验",
+      "tags": [
+        "性能优化",
+        "Trace基线",
+        "定点优化",
+        "并发复测",
+        "实证验收",
+        "冷启动优化"
+      ],
+      "lang": "bilingual",
+      "pinned": true,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-08",
+      "updated_at": "2026-12-09"
+    },
+    {
+      "id": "M-11",
+      "kind": "principle",
+      "title": "对抗式 Review 往往浪费 Token，不如做实证 + 形式化验证",
+      "category": "土豆姐",
+      "prompt": "把审查 Token 从「口水式对抗 Review」转移到「可运行的实证验证 + 形式化验证」，让现实和数学而不是修辞来裁判。\n\nmaybe a hot take but i now consider adversarial reviews mostly a waste of tokens. far better to use those tokens on empirical combined with formal verification.\n\n【中文精要】Lauren 反思了此前频繁使用的对抗式代码审查（/interrogate），认为抽象层面的代码审查很容易让 Agent 陷入吹毛求疵和过度防御，把同样 Token 投入到实证运行验证与形式化验证价值高得多。",
+      "variants": [],
+      "when_to_use": "当你想让多个 Agent 互相挑刺评审抽象方案或 diff，却发现产出全是低价值 nitpick 时。",
+      "dont_use_when": "迷信多 Agent 互相挑刺评审抽象 diff，浪费大量 Token 却全是低价值 nitpick。",
+      "anti_pattern": "",
+      "notes": "关联 Prompt：P-18, P-25, P-31, P-44",
+      "source": "poteto.fyi/prompts/ (@poteto · Lauren Tan)",
+      "tags": [],
+      "lang": "zh",
+      "pinned": false,
+      "archived": false,
+      "use_count": 0,
+      "last_used_at": 0,
+      "added_at": "2026-12-09",
+      "updated_at": "2026-12-09"
+    }
+  ],
+  "trash": [],
+  "nextPromptNum": 84,
+  "nextPrincipleNum": 12,
+  "updatedAt": "2026-12-10T09:45:58.431Z"
+}

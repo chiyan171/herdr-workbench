@@ -146,7 +146,7 @@ test("PM6: Isolated E2E store.mjs boots cleanly on empty machine, saves atomical
   const jsonPath = path.join(tmp, "export.json");
   const mdPath = path.join(tmp, "export.md");
   try {
-    const seeded = await loadOrSeedStore({ storePath });
+    const seeded = await loadOrSeedStore({ storePath, seedStarter: false });
     assert.equal(seeded.ok, true);
     assert.equal(seeded.autoImported, null);
     assert.equal(fs.existsSync(storePath), true);

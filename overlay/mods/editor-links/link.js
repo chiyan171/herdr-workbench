@@ -3,7 +3,7 @@
 // - Web URLs (http/https) -> deduplicated Herdr terminal-browser live tab (fallback "pass" if remote or unavailable).
 // - Unsupported document/binary formats & non-http(s) URI schemes -> external OS default app.
 import { setShared, shared, spaces, run, exec, home, window as app } from "herdr";
-import { classifyTarget, parseLinkPlace, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
+import { classifyTarget, findTerminalBrowser, parseLinkPlace, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
 
 const pendingOpens = new Map();
 function isDuplicateOpen(key) {
@@ -19,20 +19,7 @@ function isDuplicateOpen(key) {
 
 const EDITOR = "file-editor";
 const DOCVIEW = "docview";
-const TERMINAL_BROWSER = "/opt/homebrew/bin/terminal-browser";
 const CHECK_FOR = 5000;
-
-let hasTerminalBrowser = null;
-async function checkTerminalBrowser() {
-  if (hasTerminalBrowser !== null) return hasTerminalBrowser;
-  try {
-    const r = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 });
-    hasTerminalBrowser = r.code === 0;
-  } catch {
-    hasTerminalBrowser = false;
-  }
-  return hasTerminalBrowser;
-}
 
 function webTabName(url) {
   try {
@@ -54,7 +41,8 @@ async function openWebInHerdr(url, sp) {
   if (resolveWebOpenRoute({ kind: "web", target: url, policy: shared("web.openPolicy") }) === "external") {
     return openInExternalBrowser(url);
   }
-  if (!(await checkTerminalBrowser())) return "pass";
+  const tb = await findTerminalBrowser(exec);
+  if (!tb) return openInExternalBrowser(url);
   const wkey = `${sp?.id ?? ""}\nweb-browser\n${url}`;
   const existing = shared("herdr.webTabs")?.[wkey];
   if (existing && sp?.tabs?.some((t) => t.id === existing)) {
@@ -73,7 +61,7 @@ async function openWebInHerdr(url, sp) {
   run("tab.new", {
     name,
     space: sp?.id,
-    argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", url],
+    argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", url],
   });
   return "handled";
 }
@@ -100,7 +88,8 @@ async function openFileTarget(target, on, sp) {
     if (resolveWebOpenRoute({ kind: "html", target: path, policy: shared("web.openPolicy") }) === "external") {
       return openInExternalBrowser(path);
     }
-    if (!(await checkTerminalBrowser())) return "pass";
+    const tb = await findTerminalBrowser(exec);
+    if (!tb) return openInExternalBrowser(path);
     const hkey = `${sp?.id ?? ""}\nhtml-browser\n${path}`;
     const hexist = shared("herdr.fileTabs")?.[hkey];
     if (hexist && sp?.tabs?.some((t) => t.id === hexist)) {
@@ -119,7 +108,7 @@ async function openFileTarget(target, on, sp) {
     run("tab.new", {
       name: hname,
       space: sp?.id,
-      argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", TERMINAL_BROWSER, "open", path],
+      argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", path],
     });
     return "handled";
   }

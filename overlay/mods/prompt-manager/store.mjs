@@ -12,6 +12,7 @@ import {
 } from "./core.js";
 
 export const DEFAULT_STORE_PATH = path.join(os.homedir(), ".config", "herdr-app", "data", "prompt-manager", "prompts.json");
+export const STARTER_STORE_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "starter-prompts.json");
 
 export function saveStoreAtomic(storePath, store) {
   const normalized = normalizeStore(store);
@@ -26,7 +27,7 @@ export function saveStoreAtomic(storePath, store) {
   return normalized;
 }
 
-export async function loadOrSeedStore({ storePath = DEFAULT_STORE_PATH } = {}) {
+export async function loadOrSeedStore({ storePath = DEFAULT_STORE_PATH, seedStarter = true } = {}) {
   if (fs.existsSync(storePath)) {
     try {
       const raw = JSON.parse(fs.readFileSync(storePath, "utf8"));
@@ -40,6 +41,13 @@ export async function loadOrSeedStore({ storePath = DEFAULT_STORE_PATH } = {}) {
         } catch {}
       }
     }
+  }
+  if (seedStarter && fs.existsSync(STARTER_STORE_PATH)) {
+    try {
+      const starterRaw = JSON.parse(fs.readFileSync(STARTER_STORE_PATH, "utf8"));
+      const seeded = saveStoreAtomic(storePath, normalizeStore(starterRaw));
+      return { ok: true, store: seeded, autoImported: { source: "starter", count: seeded.prompts.length } };
+    } catch {}
   }
   const empty = saveStoreAtomic(storePath, normalizeStore({}));
   return { ok: true, store: empty, autoImported: null };
