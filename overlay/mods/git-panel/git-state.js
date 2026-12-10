@@ -309,7 +309,8 @@ export function resolveLogicalWidth({
   defaultWide = 1280,
   defaultNarrow = 380,
 } = {}) {
-  const z = Number(zoom) > 0 ? Number(zoom) : 1;
+  const zRaw = Number(zoom);
+  const z = Number.isFinite(zRaw) && zRaw > 0 ? zRaw : 1;
   if (Number.isFinite(measuredPx) && measuredPx > 0) return measuredPx / z;
   if (Number.isFinite(cachedWide) && cachedWide > 0) return cachedWide;
   return isStandalone ? defaultWide : defaultNarrow;
@@ -317,12 +318,14 @@ export function resolveLogicalWidth({
 
 // Suppress redundant Frame-2 on_size_change redraws when Frame 1 already matched within 1 logical px.
 export function shouldNotifySizeChange(prevRenderedWide, prevRenderedTall, nextSize, zoom = 1) {
-  if (!nextSize || !(nextSize.width > 0)) return false;
-  const z = Number(zoom) > 0 ? Number(zoom) : 1;
+  if (!nextSize || !Number.isFinite(nextSize.width) || nextSize.width <= 0) return false;
+  const zRaw = Number(zoom);
+  const z = Number.isFinite(zRaw) && zRaw > 0 ? zRaw : 1;
   const nextWide = nextSize.width / z;
-  const nextTall = (nextSize.height ?? 0) / z;
+  const rawTall = Number(nextSize.height ?? 0);
+  const nextTall = Number.isFinite(rawTall) && rawTall > 0 ? rawTall / z : NaN;
   if (!Number.isFinite(prevRenderedWide) || prevRenderedWide <= 0) return true;
   if (Math.abs(nextWide - prevRenderedWide) >= 1) return true;
-  if (Number.isFinite(prevRenderedTall) && prevRenderedTall > 0 && Math.abs(nextTall - prevRenderedTall) >= 1) return true;
+  if (Number.isFinite(prevRenderedTall) && prevRenderedTall > 0 && Number.isFinite(nextTall) && Math.abs(nextTall - prevRenderedTall) >= 1) return true;
   return false;
 }

@@ -485,33 +485,44 @@ export function pickDefaultTargetSpaceId(spaceItems = [], originSpaceId = null) 
   return list[0]?.id || "__NEW__";
 }
 
+const FORBIDDEN_ORIGIN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function cleanOriginSpaceId(val) {
+  return typeof val === "string" ? val.trim() : "";
+}
+
 // Build O(1) lookup from spaceId -> { spaceId, spaceName, folderId, folderName, machine }
-// using live spaces() + shared("space.folders").
+// using live spaces() + shared("space.folders"), scoped strictly by machine.
 export function buildSpaceOriginLookup(spacesList = [], foldersModel = null, homeDir = "") {
-  const folderBySpaceId = new Map();
+  const folderByMachineSpace = new Map();
   const root = Array.isArray(foldersModel?.root) ? foldersModel.root : [];
   for (let i = 0; i < root.length; i++) {
     const entry = root[i];
     if (!entry || typeof entry !== "object") continue;
-    const fId = String(entry.id || "").trim();
-    const fName = String(entry.name || "").trim();
+    const fMachine = normalizeMachine(entry.on);
+    const fId = typeof entry.id === "string" ? entry.id.trim() : "";
+    const fName = typeof entry.name === "string" ? entry.name.trim() : "";
     const ids = Array.isArray(entry.spaces) ? entry.spaces : [];
     for (let j = 0; j < ids.length; j++) {
-      const sid = String(ids[j] || "").trim();
-      if (sid && !folderBySpaceId.has(sid)) {
-        folderBySpaceId.set(sid, { folderId: fId, folderName: fName });
+      if (typeof ids[j] !== "string") continue;
+      const sid = ids[j].trim();
+      if (!sid) continue;
+      const mKey = `${fMachine}\0${sid}`;
+      if (!folderByMachineSpace.has(mKey)) {
+        folderByMachineSpace.set(mKey, { folderId: fId, folderName: fName });
       }
     }
   }
   const byId = new Map();
   for (let i = 0; i < (spacesList?.length ?? 0); i++) {
     const sp = spacesList[i];
-    if (!sp?.id) continue;
-    const sid = String(sp.id);
+    if (!sp || typeof sp.id !== "string") continue;
+    const sid = sp.id.trim();
+    if (!sid) continue;
     const machine = normalizeMachine(sp.machine);
     const dir = normalizeDir(sp.folder);
     const spaceName = String(sp.name || "").trim() || projectLabel(dir, homeDir).name || sid;
-    const f = folderBySpaceId.get(sid) || null;
+    const f = folderByMachineSpace.get(`${machine}\0${sid}`) || null;
     byId.set(sid, {
       spaceId: sid,
       spaceName,
@@ -525,8 +536,8 @@ export function buildSpaceOriginLookup(spacesList = [], foldersModel = null, hom
 
 // Capture origin Space + sidebar Folder for live sessions.
 // Invariant (Origin-Pinned):
-// - If a session has NO recorded origin yet, capture its current live Space & Folder.
-// - If a session ALREADY has a recorded origin A, NEVER overwrite A with a different Space B
+// - If a session has NO valid recorded origin yet, capture its current live Space & Folder.
+// - If a session ALREADY has a valid recorded origin A, NEVER overwrite A with a different Space B
 //   (prevents accidental wrong-Space restores from corrupting the remembered origin).
 // - If A still exists in live spaces, keep A's display snapshot (spaceName/folderId/folderName) fresh.
 export function captureLiveSessionOrigins({
@@ -539,37 +550,46 @@ export function captureLiveSessionOrigins({
   nowMs = Date.now(),
 } = {}) {
   const prev = existingOrigins && typeof existingOrigins === "object" ? existingOrigins : {};
-  const next = { ...prev };
+  const next = {};
   let changed = false;
   const lookup = buildSpaceOriginLookup(spacesList, foldersModel, homeDir);
 
-  // 1) Keep live display names/folders fresh for already-recorded origins whose Space still exists
-  for (const [k, rec] of Object.entries(prev)) {
-    if (!rec || typeof rec !== "object" || !rec.spaceId) continue;
-    const liveSp = lookup.get(rec.spaceId);
-    if (!liveSp) continue;
+  // 1) Copy valid entries safely (skipping prototype keys) and keep live display names/folders fresh
+  for (const k of Object.keys(prev)) {
+    if (FORBIDDEN_ORIGIN_KEYS.has(k)) continue;
+    const rec = prev[k];
+    const sid = cleanOriginSpaceId(rec?.spaceId);
+    if (!rec || typeof rec !== "object" || !sid) continue;
+    const liveSp = lookup.get(sid);
     if (
-      rec.spaceName !== liveSp.spaceName
-      || (rec.folderId || "") !== liveSp.folderId
-      || (rec.folderName || "") !== liveSp.folderName
+      liveSp
+      && (
+        rec.spaceId !== sid
+        || rec.spaceName !== liveSp.spaceName
+        || (rec.folderId || "") !== liveSp.folderId
+        || (rec.folderName || "") !== liveSp.folderName
+      )
     ) {
       next[k] = {
         ...rec,
+        spaceId: sid,
         spaceName: liveSp.spaceName,
         folderId: liveSp.folderId,
         folderName: liveSp.folderName,
       };
       changed = true;
+    } else {
+      next[k] = rec.spaceId === sid ? rec : { ...rec, spaceId: sid };
     }
   }
 
-  // 2) Record first-seen origin for live persisted sessions that have no origin yet
+  // 2) Record first-seen origin for live persisted sessions that have no valid origin yet
   if (spaceIdBySessionId instanceof Map && spaceIdBySessionId.size > 0) {
     for (let i = 0; i < (sessions?.length ?? 0); i++) {
       const s = sessions[i];
       if (!s || !s.id || s._liveOnly) continue;
       const itemKey = sessionItemKey(s);
-      if (!itemKey || next[itemKey]?.spaceId) continue;
+      if (!itemKey || FORBIDDEN_ORIGIN_KEYS.has(itemKey) || cleanOriginSpaceId(next[itemKey]?.spaceId)) continue;
       const lk = liveSessionKey(s.machine, s.id);
       const sid = spaceIdBySessionId.get(lk) || (!normalizeMachine(s.machine) ? spaceIdBySessionId.get(s.id) : null);
       if (!sid) continue;
@@ -602,21 +622,22 @@ export function recordSessionOrigin({
   force = false,
 } = {}) {
   const prev = existingOrigins && typeof existingOrigins === "object" ? existingOrigins : {};
-  if (!session || !session.id || session._liveOnly || !spaceId || spaceId === "__NEW__") {
+  const cleanSid = cleanOriginSpaceId(spaceId);
+  if (!session || !session.id || session._liveOnly || !cleanSid || cleanSid === "__NEW__") {
     return { origins: prev, changed: false };
   }
   const key = sessionItemKey(session);
-  if (!key) return { origins: prev, changed: false };
-  if (!force && prev[key]?.spaceId) {
+  if (!key || FORBIDDEN_ORIGIN_KEYS.has(key)) return { origins: prev, changed: false };
+  if (!force && cleanOriginSpaceId(prev[key]?.spaceId)) {
     return { origins: prev, changed: false };
   }
   const lookup = buildSpaceOriginLookup(spacesList, foldersModel, homeDir);
-  const info = lookup.get(String(spaceId));
+  const info = lookup.get(cleanSid);
   if (!info) return { origins: prev, changed: false };
   const cur = prev[key];
   if (
     cur
-    && cur.spaceId === info.spaceId
+    && cleanOriginSpaceId(cur.spaceId) === info.spaceId
     && cur.spaceName === info.spaceName
     && (cur.folderId || "") === info.folderId
     && (cur.folderName || "") === info.folderName
@@ -641,18 +662,19 @@ export function recordSessionOrigin({
 
 // Resolve a recorded origin into live display state for the detail recovery card.
 export function resolveSessionOriginView(origin, spacesList = [], foldersModel = null, homeDir = "") {
-  if (!origin || typeof origin !== "object" || !origin.spaceId) {
+  const sid = cleanOriginSpaceId(origin?.spaceId);
+  if (!origin || typeof origin !== "object" || !sid) {
     return { recorded: false, exists: false, spaceId: "", spaceName: "", folderName: "", label: "" };
   }
   const lookup = buildSpaceOriginLookup(spacesList, foldersModel, homeDir);
-  const live = lookup.get(String(origin.spaceId)) || null;
-  const spaceName = live ? live.spaceName : (String(origin.spaceName || "").trim() || String(origin.spaceId));
+  const live = lookup.get(sid) || null;
+  const spaceName = live ? live.spaceName : (String(origin.spaceName || "").trim() || sid);
   const folderName = live ? live.folderName : String(origin.folderName || "").trim();
   const label = folderName ? `${folderName} / ${spaceName}` : spaceName;
   return {
     recorded: true,
     exists: Boolean(live),
-    spaceId: String(origin.spaceId),
+    spaceId: sid,
     spaceName,
     folderName,
     label,

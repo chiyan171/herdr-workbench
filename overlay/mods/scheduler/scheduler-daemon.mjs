@@ -320,7 +320,7 @@ export async function createSchedulerDaemon({
         }
         if (!alive) {
           const safeName = `sched-${job.id.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "task"}`;
-          const st = spawnSync("hc", ["run", "--bg", "--json", "--cwd", job.cwd || HOME, "--name", safeName, "--", job.agent === "antigravity" ? "agy" : job.agent], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
+          const st = spawnSync("hc", ["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", job.cwd || HOME, "--name", safeName, "--", job.agent === "antigravity" ? "agy" : job.agent], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
           if (st.status === 0) {
             try { const o = JSON.parse(st.stdout); addr = o?.address || o?.id || st.stdout.trim(); } catch { addr = st.stdout.trim(); }
             const liveJob = jobs.find((j) => j.id === jobId);

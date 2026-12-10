@@ -445,8 +445,9 @@ export default class Files extends View {
     const d = this.doc, pk = this.docProjKey();
     const key = `${d.rev}\0${d.cat}\0${d.query}\0${d.sortBy}\0${d.sortDir}\0${pk}`;
     d.planLru ??= new Map();
+    if (d.planLruRev !== d.rev) { d.planLru.clear(); d.planLruRev = d.rev; }
     const hit = d.planLru.get(key);
-    if (hit) return hit;
+    if (hit) { d.planLru.delete(key); d.planLru.set(key, hit); return hit; }
     const cKey = `${d.rev}\0${pk}`;
     if (d.countsKey !== cKey || !d.countsMemo) {
       const favList = this.docFavList(pk), recentList = this.docRecentList(pk);

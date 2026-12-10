@@ -365,9 +365,9 @@ export default class PromptManager extends View {
   getPlan() {
     const key = `${this.rev}\0${this.scope}\0${this.categoryId}\0${this.tagFilter ?? ""}\0${this.langFilter ?? ""}\0${this.query}\0${this.sortBy}`;
     this.planLru ??= new Map();
-    if (!this.planCache) this.planLru.clear();
+    if (this.planLruRev !== this.rev) { this.planLru.clear(); this.planLruRev = this.rev; }
     const hit = this.planLru.get(key);
-    if (hit) return hit;
+    if (hit) { this.planLru.delete(key); this.planLru.set(key, hit); return hit; }
     const plan = buildPromptPlan(this.prepared, {
       scope: this.scope,
       categoryId: this.categoryId,

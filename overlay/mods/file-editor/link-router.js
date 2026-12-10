@@ -508,10 +508,20 @@ export function revealInFinderLabel(platform = "macos") {
 }
 
 export function resolveRevealInFinderCommand(filePath, platform = "macos") {
-  const raw = typeof filePath === "string" ? filePath.trim() : "";
-  if (!raw || raw.includes("\0")) return null;
+  let raw = typeof filePath === "string" ? filePath.trim() : "";
+  if (!raw || /[\0\r\n]/.test(raw)) return null;
+  if (/^file:\/\//i.test(raw)) {
+    const stripped = raw.replace(/^file:\/\/(?:localhost)?/i, "");
+    try { raw = decodeURIComponent(stripped); } catch { raw = stripped; }
+    raw = raw.trim();
+    if (!raw || /[\0\r\n]/.test(raw)) return null;
+  }
+  if (raw.startsWith("-")) return null;
   if (platform === "windows") {
     const winPath = raw.replace(/\//g, "\\");
+    if (/^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+\\?)$/i.test(winPath)) {
+      return { command: "explorer.exe", args: [winPath] };
+    }
     return { command: "explorer.exe", args: [`/select,${winPath}`] };
   }
   if (platform === "linux") {

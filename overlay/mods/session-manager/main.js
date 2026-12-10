@@ -226,6 +226,7 @@ export default class SessionManager extends View {
     this.activeMenuKey = null;
     this.detailKey = null; // "agent:id" selected for detail view
     this.targetSpaceId = null; // manually selected Space ID or "__NEW__"
+    this.targetSpaceManual = false;
     this.detailInFlight = new Set();
     this.opQueue = Promise.resolve();
     this.batchMode = false;
@@ -635,6 +636,7 @@ export default class SessionManager extends View {
           }
         } catch {}
         cacheState.spaceOriginsLoaded = true;
+        if (this.detailKey && !this.targetSpaceManual) this.targetSpaceId = null;
       }
 
       // Tier 2: fast disk cache hydration (<5ms) for local + any connected remote machines
@@ -780,6 +782,7 @@ export default class SessionManager extends View {
     const sMachine = normalizeMachine(session.machine);
     const effHome = sMachine ? (session.remote_home || cacheState.remoteHomes.get(sMachine) || "") : home();
     const originView = resolveSessionOriginView(cacheState.spaceOrigins?.[key], spaces() ?? [], shared("space.folders"), effHome);
+    this.targetSpaceManual = false;
     this.targetSpaceId = pickDefaultTargetSpaceId(spaceItems, originView.exists ? originView.spaceId : null);
     this.loadDetailWithPrefetch(session, rows, cx);
     cx.notify();
@@ -1534,9 +1537,9 @@ export default class SessionManager extends View {
     const selProj = isWide ? (this.selectedProject === "__CURRENT__" && !projectDir ? "__ALL__" : this.selectedProject) : null;
     const key = `${this.rev}\0${this.foldRev}\0${isWide ? 1 : 0}\0${this.scope}\0${selProj ?? ""}\0${this.selectedMachine}\0${projectDir}\0${this.agentFilter ?? ""}\0${this.onlyLive ? 1 : 0}\0${this.onlyPinned ? 1 : 0}\0${this.showSubagents ? 1 : 0}\0${this.showScheduled ? 1 : 0}\0${this.query}\0${liveKey}`;
     this.planLru ??= new Map();
-    if (!this.planCache) this.planLru.clear();
+    if (this.planLruRev !== this.rev) { this.planLru.clear(); this.planLruRev = this.rev; }
     const hit = this.planLru.get(key);
-    if (hit) return hit;
+    if (hit) { this.planLru.delete(key); this.planLru.set(key, hit); return hit; }
     const pfKey = `${this.rev}\0${liveKey}\0${this.selectedMachine}\0${projectDir}\0${this.showSubagents ? 1 : 0}\0${this.showScheduled ? 1 : 0}`;
     let projFacetsOverride = this.projFacetsCache?.key === pfKey ? this.projFacetsCache.val : null;
     const effHome = this.selectedMachine && this.selectedMachine !== "__ALL__"
@@ -1912,7 +1915,7 @@ export default class SessionManager extends View {
           .when(originView.recorded && originView.exists && selectedSpaceId !== originView.spaceId, (e) => e.child(div().id("sm-d-origin-back").flex_none().px(6).h(18).flex().items_center().rounded(5).cursor_pointer()
             .bg(tint(t.accent, "20")).text_size(10).font_medium().text_color(t.accent).hover((h) => h.bg(tint(t.accent, "32")))
             .tooltip(`切回原属 Space：${originView.label}`)
-            .on_click((_e, cx) => { this.targetSpaceId = originView.spaceId; cx.notify(); })
+            .on_click((_e, cx) => { this.targetSpaceManual = true; this.targetSpaceId = originView.spaceId; cx.notify(); })
             .child("回到原属")))
           .when(Boolean(selectedSpace) && (!originView.recorded || !originView.exists || selectedSpace.id !== originView.spaceId) && !s._liveOnly, (e) => e.child(div().id("sm-d-origin-set").flex_none().px(6).h(18).flex().items_center().rounded(5).cursor_pointer()
             .bg(t.background).border_1().border_color(t.border).text_size(10).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
@@ -1966,7 +1969,7 @@ export default class SessionManager extends View {
               return h_flex().id(`sm-sp-${sp.id}`).w_full().min_w(0).h(26).px(7).gap(6).items_center().rounded(6).cursor_pointer()
                 .when(on, (e) => e.bg(tint(t.accent, "20")).border_1().border_color(tint(t.accent, "55")))
                 .when(!on, (e) => e.hover((h) => h.bg(t.hover)))
-                .on_click((_e, cx) => { this.targetSpaceId = sp.id; cx.notify(); })
+                .on_click((_e, cx) => { this.targetSpaceManual = true; this.targetSpaceId = sp.id; cx.notify(); })
                 .child(div().flex_none().w(12).h(12).flex().items_center().justify_center().rounded(6).border_1()
                   .border_color(on ? t.accent : t.border).bg(on ? t.accent : t.background)
                   .text_size(8).text_color(t.background).child(on ? "✓" : ""))
@@ -1978,7 +1981,7 @@ export default class SessionManager extends View {
           .child(h_flex().id("sm-sp-new").w_full().min_w(0).h(26).px(7).mt(2).gap(6).items_center().rounded(6).cursor_pointer().border_1().border_color(t.border)
             .when(selectedSpaceId === "__NEW__", (e) => e.bg(tint(t.accent, "20")).border_color(tint(t.accent, "55")))
             .when(selectedSpaceId !== "__NEW__", (e) => e.bg(t.background).hover((h) => h.bg(t.hover)))
-            .on_click((_e, cx) => { this.targetSpaceId = "__NEW__"; cx.notify(); })
+            .on_click((_e, cx) => { this.targetSpaceManual = true; this.targetSpaceId = "__NEW__"; cx.notify(); })
             .child(div().flex_none().w(12).h(12).flex().items_center().justify_center().rounded(6).border_1()
               .border_color(selectedSpaceId === "__NEW__" ? t.accent : t.border).bg(selectedSpaceId === "__NEW__" ? t.accent : t.background)
               .text_size(8).text_color(t.background).child(selectedSpaceId === "__NEW__" ? "✓" : ""))

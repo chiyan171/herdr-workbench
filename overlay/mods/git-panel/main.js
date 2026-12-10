@@ -1372,9 +1372,9 @@ export default class GitPanel extends View {
   getRefPlan() {
     const key = `${this.refsRev}\0${this.refFoldRev}\0${this.refQuery}\0${this.refScope}\0${this.refGrouped ? 1 : 0}\0${this.status.branch ?? ""}`;
     this.refPlanLru ??= new Map();
-    if (!this.refPlanCache) this.refPlanLru.clear();
+    if (this.refPlanLruRev !== this.refsRev) { this.refPlanLru.clear(); this.refPlanLruRev = this.refsRev; }
     const hit = this.refPlanLru.get(key);
-    if (hit) return hit;
+    if (hit) { this.refPlanLru.delete(key); this.refPlanLru.set(key, hit); return hit; }
     const plan = buildRefRows({
       heads: this.heads,
       remotes: this.remotes,
