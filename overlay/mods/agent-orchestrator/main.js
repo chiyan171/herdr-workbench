@@ -362,7 +362,12 @@ export default class AgentOrchestrator extends View {
           return;
         }
         // Send WITHOUT --force so hc still atomically rejects blocked & respects draft_wait.
-        const sendRes = await exec("hc", ["send", "--json", addr, item.text], { timeout: 10000 });
+        // Strip HC_TERMINAL_ID/HC_SCOPE/HC_TERMINAL_SOCKET so herdr-core never tags user-initiated UI sends as <hc from="...">.
+        const sendRes = await exec("env", [
+          "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
+          "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
+          "hc-send", "send", "--json", addr, item.text,
+        ], { timeout: 10000 });
         if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim());
         finishInFlight(this.queueStore, addr, true);
         notify({ title: "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
@@ -562,7 +567,11 @@ export default class AgentOrchestrator extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const res = await exec("hc", ["send", "--json", destAddr, prompt], { timeout: 10000 });
+        const res = await exec("env", [
+          "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
+          "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
+          "hc-send", "send", "--json", destAddr, prompt,
+        ], { timeout: 10000 });
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || `hc send exit ${res.code}`).trim());
         notify({ title: "Handoff 已直发", body: dest.title || destAddr, level: "success", timeout: 2400 });
         if (this.overlayId) closeOverlay(this.overlayId);

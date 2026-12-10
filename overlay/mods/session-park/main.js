@@ -18,6 +18,12 @@ import {
   isBackAtShell, isShellWrapped, planRestoreBatches, resolveParkMode, toggleParkMode,
 } from "./core.js";
 
+const HC_CLEAN_SEND_SH = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"';
+const hcSendClean = (args, timeout = 10000) => exec("env", [
+  "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
+  "sh", "-c", HC_CLEAN_SEND_SH, "hc-send", "send", ...args,
+], { timeout });
+
 const DATA_DIR = "data/session-park";
 const AUTO_FILE = `${DATA_DIR}/auto-names.json`;
 const SNAPSHOT_FILE = `${DATA_DIR}/snapshot.json`;
@@ -535,7 +541,7 @@ export default class SessionPark extends View {
               return;
             }
             const cmd = buildRestoreShellCommand(entry.cwd, entry.resumeCommand);
-            const r = await hc(["send", term.address, cmd]).catch((e) => ({ code: 1, stderr: String(e) }));
+            const r = await hcSendClean([term.address, cmd]).catch((e) => ({ code: 1, stderr: String(e) }));
             if (r.code === 0) {
               restored++;
               remaining.delete(key);
@@ -621,7 +627,7 @@ export default class SessionPark extends View {
       return;
     }
 
-    const r = await hc(["send", f.terminal, entry.resumeCommand]).catch((e) => ({ code: 1, stderr: String(e) }));
+    const r = await hcSendClean([f.terminal, entry.resumeCommand]).catch((e) => ({ code: 1, stderr: String(e) }));
     if (r.code === 0) {
       notify({ title: "已恢复会话", body: entry.title || entry.resumeCommand, level: "success", timeout: 3000 });
     } else {

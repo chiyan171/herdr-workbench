@@ -533,6 +533,21 @@ for (const mod of mods) {
         fail(v.file, v.line, v.rule, v.msg);
       }
     }
+
+    // LINT-HC-1: Every `hc send` across mods/.mjs must strip HC_TERMINAL_ID, HC_SCOPE, HC_TERMINAL_SOCKET
+    // so herdr-core never tags UI/shell commands with `<hc from="tXX">...</hc>` (causes `zsh: parse error`).
+    const codeNoComments = src.replace(/^\s*\/\/.*$/gm, "");
+    if (isQuickJsMod) {
+      for (const m of codeNoComments.matchAll(/\b(?:hc\s*\(\s*\[\s*["']send["']|exec\s*\(\s*["']hc["']\s*,\s*\[\s*["']send["'])/g)) {
+        fail(rel, lineAt(src, m.index), "LINT-HC-1", "Direct hc/exec(\"hc\", [\"send\", ...]) inherits Herdr.app's HC_TERMINAL_ID and triggers <hc from=...> wrapping; use env -u HC_TERMINAL_ID -u HC_SCOPE -u HC_TERMINAL_SOCKET");
+      }
+    } else if (file.endsWith(".mjs") && /\[\s*["']send["']\s*,/.test(codeNoComments)) {
+      for (const key of ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"]) {
+        if (!codeNoComments.includes(key)) {
+          fail(rel, 1, "LINT-HC-1", `.mjs helper calling hc send must strip ${key} from child env to prevent <hc from=...> tag injection`);
+        }
+      }
+    }
   }
 }
 

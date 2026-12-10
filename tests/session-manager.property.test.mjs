@@ -1041,23 +1041,57 @@ test("SM20: safe in-place idle CLI reconnect enforces busy/shell-wrapped/no-ctrl
   );
 
   // 2. Mock hc CLI E2E tests for reconnectLiveTerminal
-  const { reconnectLiveTerminal } = await import("../overlay/mods/session-manager/session-ops.mjs");
+  const { reconnectLiveTerminal, sanitizeHcEnv, HC_CALLER_ENV_KEYS } = await import("../overlay/mods/session-manager/session-ops.mjs");
+  // Property fuzz: sanitizeHcEnv always strips caller identity env vars without mutating input or dropping HC_SESSION/HC_SOCKET
+  for (let i = 0; i < 100; i++) {
+    const dirty = {
+      PATH: "/usr/bin:/bin",
+      HOME: "/home/dev",
+      HC_SESSION: `sess-${i}`,
+      HC_SOCKET: `/tmp/s-${i}.sock`,
+      HC_TERMINAL_ID: `t${i}`,
+      HC_SCOPE: `scope-${i}`,
+      HC_TERMINAL_SOCKET: `/tmp/term-${i}.sock`,
+      [`CUSTOM_${i}`]: `v${i}`,
+    };
+    const cleaned = sanitizeHcEnv(dirty);
+    for (const k of HC_CALLER_ENV_KEYS) {
+      assert.equal(Object.prototype.hasOwnProperty.call(cleaned, k), false, `sanitizeHcEnv must strip ${k}`);
+      assert.ok(Object.prototype.hasOwnProperty.call(dirty, k), "sanitizeHcEnv must not mutate input object");
+    }
+    assert.equal(cleaned.HC_SESSION, dirty.HC_SESSION);
+    assert.equal(cleaned.HC_SOCKET, dirty.HC_SOCKET);
+    assert.equal(cleaned.PATH, dirty.PATH);
+    assert.equal(cleaned[`CUSTOM_${i}`], `v${i}`);
+  }
+
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sm20-hc-"));
   const mockHc = path.join(tmp, "mock-hc");
   const stateFile = path.join(tmp, "state.json");
   const logFile = path.join(tmp, "calls.jsonl");
+  const envLogFile = path.join(tmp, "env.jsonl");
 
   const mockScript = `#!/usr/bin/env node
 import fs from "node:fs";
 const stateFile = process.env.MOCK_HC_STATE;
 const logFile = process.env.MOCK_HC_LOG;
+const envLogFile = process.env.MOCK_HC_ENV_LOG;
 const args = process.argv.slice(2);
 fs.appendFileSync(logFile, JSON.stringify(args) + "\\n");
+fs.appendFileSync(envLogFile, JSON.stringify({
+  args,
+  HC_TERMINAL_ID: process.env.HC_TERMINAL_ID ?? null,
+  HC_SCOPE: process.env.HC_SCOPE ?? null,
+  HC_TERMINAL_SOCKET: process.env.HC_TERMINAL_SOCKET ?? null,
+}) + "\\n");
 const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
 if (args[0] === "get") {
   st.getCount = (st.getCount || 0) + 1;
   if (st.mode === "became-busy" && st.getCount >= 2) {
     st.info.status = { app: "antigravity", state: "working" };
+  }
+  if (st.mode === "delayed-status-clear" && st.keyCount >= 1 && st.getCount >= 5) {
+    st.info.status = null;
   }
   fs.writeFileSync(stateFile, JSON.stringify(st));
   console.log(JSON.stringify(st.info));
@@ -1069,10 +1103,18 @@ if (args[0] === "keys") {
     st.info.foreground = { name: "zsh", pid: st.info.pid, cwd: st.info.cwd };
     st.info.status = null;
   }
+  if (st.mode === "delayed-status-clear" && args[2] === "ctrl+d" && st.keyCount >= 1) {
+    st.info.foreground = { name: "zsh", pid: st.info.pid, cwd: st.info.cwd };
+    // Deliberately keep st.info.status non-null briefly to mimic herdr-core status clear race!
+  }
   fs.writeFileSync(stateFile, JSON.stringify(st));
   process.exit(0);
 }
 if (args[0] === "send") {
+  if (st.mode === "delayed-status-clear" && st.info.status) {
+    process.stderr.write("sent while status still set!");
+    process.exit(9);
+  }
   process.exit(0);
 }
 process.exit(1);
@@ -1082,7 +1124,16 @@ process.exit(1);
   const runCase = async (mode, info, opts = {}) => {
     fs.writeFileSync(stateFile, JSON.stringify({ mode, info, getCount: 0, keyCount: 0 }));
     fs.writeFileSync(logFile, "");
-    const env = { ...process.env, MOCK_HC_STATE: stateFile, MOCK_HC_LOG: logFile };
+    fs.writeFileSync(envLogFile, "");
+    const env = {
+      ...process.env,
+      HC_TERMINAL_ID: "t80",
+      HC_SCOPE: "injected-leak-scope",
+      HC_TERMINAL_SOCKET: "/tmp/injected-leak.sock",
+      MOCK_HC_STATE: stateFile,
+      MOCK_HC_LOG: logFile,
+      MOCK_HC_ENV_LOG: envLogFile,
+    };
     const res = await reconnectLiveTerminal({
       address: info.address || "t99",
       resumeCommand: opts.resumeCommand || ["agy", "--conversation", "sess-123"],
@@ -1093,7 +1144,13 @@ process.exit(1);
       allowSignals: false,
     });
     const calls = fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-    return { res, calls };
+    const envLogs = fs.readFileSync(envLogFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    for (const entry of envLogs) {
+      assert.equal(entry.HC_TERMINAL_ID, null, `hc ${entry.args[0]} leaked HC_TERMINAL_ID (would trigger <hc from=...> tag injection)`);
+      assert.equal(entry.HC_SCOPE, null, `hc ${entry.args[0]} leaked HC_SCOPE`);
+      assert.equal(entry.HC_TERMINAL_SOCKET, null, `hc ${entry.args[0]} leaked HC_TERMINAL_SOCKET`);
+    }
+    return { res, calls, envLogs };
   };
 
   try {
@@ -1169,6 +1226,20 @@ process.exit(1);
     assert.equal(caseE.res.ok, false);
     assert.equal(caseE.res.code, "exit-timeout");
     assert.equal(caseE.calls.filter((c) => c[0] === "send").length, 0, "must never run hc send if agent did not return to shell");
+
+    // Case F: delayed status clear after shell return -> waits until status===null before hc send
+    const caseF = await runCase("delayed-status-clear", {
+      address: "t99",
+      state: "live",
+      argv: ["/bin/zsh", "-l"],
+      pid: 100,
+      cwd: "/workspace/demo-app",
+      foreground: { name: "agy", pid: 200, cwd: "/workspace/demo-app" },
+      status: { app: "antigravity", state: "idle" },
+    });
+    assert.equal(caseF.res.ok, true);
+    assert.equal(caseF.res.reconnected, true);
+    assert.deepEqual(caseF.calls.filter((c) => c[0] === "send"), [["send", "t99", "agy --conversation sess-123"]]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

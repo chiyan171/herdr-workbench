@@ -156,7 +156,11 @@ export default class ReviewNotes {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const res = await exec("hc", ["send", "--json", target.address, prompt], { timeout: 10000 });
+        const res = await exec("env", [
+          "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
+          "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
+          "hc-send", "send", "--json", target.address, prompt,
+        ], { timeout: 10000 });
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || `hc send exit ${res.code}`).trim());
         notify({ title: "已直发批注给 Agent", body: target.title, level: "success", timeout: 2400 });
         if (closeOnOk) closeOverlay(this.id);

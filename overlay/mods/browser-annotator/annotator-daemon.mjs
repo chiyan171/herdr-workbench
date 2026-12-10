@@ -106,6 +106,9 @@ const EXTRA_PATH = [
   path.dirname(process.execPath),
 ].filter(Boolean);
 const CHILD_ENV = { ...process.env, PATH: [...EXTRA_PATH, process.env.PATH || ""].filter(Boolean).join(":") };
+delete CHILD_ENV.HC_TERMINAL_ID;
+delete CHILD_ENV.HC_SCOPE;
+delete CHILD_ENV.HC_TERMINAL_SOCKET;
 
 function findDbFiles(homeDir = HOME) {
   const out = [];

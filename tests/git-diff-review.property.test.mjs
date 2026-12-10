@@ -182,7 +182,7 @@ test("GD5: git-diff host & universal review contracts", () => {
   assert.match(mainSrc, /on_item_secondary_click/, "sidebar file list must support right-click Viewed toggle");
   assert.match(mainSrc, /hide-viewed/, "header must expose hide-viewed filter");
   assert.match(mainSrc, /review\.notesStoreKey\(/, "universal notes key must be wired for all diff modes");
-  assert.match(notesSrc, /exec\("hc",\s*\["send",\s*"--json"/, "notes.js must dispatch directly via hc send --json");
+  assert.match(notesSrc, /"-u",\s*"HC_TERMINAL_ID"[\s\S]*?"send",\s*"--json"/, "notes.js must dispatch directly via sanitized hc send --json");
   assert.match(notesSrc, /run\("terminal\.paste"\)/, "notes.js must support zero-Enter paste via terminal.paste");
   assert.match(notesSrc, /Promise\.all\(/, "notes.js branch verify must be parallelized");
 });

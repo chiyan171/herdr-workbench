@@ -818,7 +818,11 @@ export async function sendItemToActiveAgent(item, { intent = "review", failedLog
     ?? allPanes.find((p) => p.terminal);
   if (!target?.terminal) throw new Error("当前工作区未找到可用的 Agent 终端，请先打开一个 Agent 标签页");
   const prompt = buildForgeAgentPrompt(item, { intent, failedLog, repoPath });
-  const r = await hc(["send", String(target.terminal), prompt]);
+  const r = await exec("env", [
+    "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
+    "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
+    "hc-send", "send", String(target.terminal), prompt,
+  ], { timeout: 10000 });
   if (r.code !== 0) throw new Error((r.stderr || r.stdout || "hc send 失败").trim());
   return target;
 }

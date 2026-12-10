@@ -30,7 +30,9 @@ const CHILD_ENV = {
   ...process.env,
   PATH: [process.env.PATH || "", ...EXTRA_PATH].filter(Boolean).join(":"),
 };
+delete CHILD_ENV.HC_TERMINAL_ID;
 delete CHILD_ENV.HC_SCOPE;
+delete CHILD_ENV.HC_TERMINAL_SOCKET;
 
 const LAUNCHAGENT_LABEL = "dev.herdr.workbench.scheduler";
 const LAUNCHAGENT_PLIST = path.join(HOME, "Library/LaunchAgents", `${LAUNCHAGENT_LABEL}.plist`);

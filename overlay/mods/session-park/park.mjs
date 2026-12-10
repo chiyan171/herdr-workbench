@@ -26,7 +26,9 @@ const ENV = {
   // Append fallback dirs AFTER process.env.PATH so caller/test overrides ALWAYS take precedence.
   PATH: [process.env.PATH || "", ...EXTRA_PATH].filter(Boolean).join(":"),
 };
+delete ENV.HC_TERMINAL_ID;
 delete ENV.HC_SCOPE;
+delete ENV.HC_TERMINAL_SOCKET;
 
 const MOCK_BIN_DIR = process.env.HERDR_PARK_MOCK_BIN_DIR || "";
 function resolveBin(bin) {

@@ -17,10 +17,18 @@ import {
 const execFileAsync = promisify(execFile);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+export const HC_CALLER_ENV_KEYS = ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"];
+
+export function sanitizeHcEnv(envObj) {
+  const out = { ...(envObj || {}) };
+  for (const k of HC_CALLER_ENV_KEYS) delete out[k];
+  return out;
+}
+
 function buildSafeEnv(homeDir = os.homedir(), baseEnv = process.env) {
   const extra = `/opt/homebrew/bin:/usr/local/bin:${homeDir}/.cargo/bin:${homeDir}/.local/bin:/usr/bin:/bin`;
   const cur = baseEnv?.PATH || "";
-  return { ...baseEnv, PATH: cur ? `${cur}:${extra}` : extra };
+  return sanitizeHcEnv({ ...baseEnv, PATH: cur ? `${cur}:${extra}` : extra });
 }
 
 export async function reconnectLiveTerminal({
@@ -57,7 +65,7 @@ export async function reconnectLiveTerminal({
     };
   }
 
-  const runEnv = env || buildSafeEnv(homeDir);
+  const runEnv = sanitizeHcEnv(env || buildSafeEnv(homeDir));
   const hcExec = async (args, timeoutMs = 4000) => {
     try {
       const { stdout, stderr } = await execFileAsync(hcBin, args, { timeout: timeoutMs, env: runEnv });
@@ -151,6 +159,16 @@ export async function reconnectLiveTerminal({
       reason: "等待 CLI 退出超时，未发送恢复命令（请手动退出后重开）",
       address: addr,
     };
+  }
+
+  // Wait briefly for herdr-core to clear the exited agent's status and for zsh to print its prompt.
+  for (let settle = 0; settle < 4 && info?.status; settle++) {
+    await sleep(sleepMs !== null ? sleepMs : 150);
+    const nextInfo = await hcGet();
+    if (!nextInfo || nextInfo.state !== "live") {
+      return { ok: false, reconnected: false, code: "terminal-closed", reason: "终端已关闭，已中止重连", address: addr };
+    }
+    info = nextInfo;
   }
 
   const sendRes = await hcExec(["send", addr, cmd], 5000);
