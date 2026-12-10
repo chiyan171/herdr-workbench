@@ -467,3 +467,43 @@ test("D12 [FP3/FP4]: file-explorer, file-editor & docview wire targeted reveal, 
     assert.ok(dvMain.includes(tok), `docview/main.js missing ${tok}`);
   }
 });
+
+// D13 [I-SEARCH-CLEAR-UNIFIED]: Zero-CLS inline ✕ clear buttons across all 5 modules (8 files, 17 search/filter boxes)
+test("D13 [I-SEARCH-CLEAR-UNIFIED]: all 5 core modules expose Zero-CLS inline ✕ clear buttons with stop_propagation and refocus", () => {
+  const baseDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods");
+  const specs = [
+    { file: "file-explorer/main.js", ids: ['id("docs-clear")'], extra: ["d.qTurn++", "d.input.focus()"] },
+    { file: "project-search/main.js", ids: ['"ps-q-clear"', '"ps-to-clear"', '"ps-inc-clear"', '"ps-exc-clear"'], extra: ["this.historyAt = -1", "state.focus()", "cx.stop_propagation()"] },
+    { file: "session-manager/main.js", ids: ['id("sm-pq-clear")', 'id("sm-sp-q-clear")', 'id("sm-q-clear")'], extra: ["this.projInput.focus()", "this.spaceSearchInput.focus()", "this.input.focus()"] },
+    { file: "prompt-manager/main.js", ids: ['id("pm-q-clr")'], extra: ["this.searchInput.focus()", "this.scroll.scroll_to_item(0)"] },
+    { file: "scheduler/main.js", ids: ['id("sc-ss-clear")', 'id("sc-jq-clear")'], extra: ["this.edSessSearch.focus()", "this.edJobSearch.focus()"] },
+    { file: "git-panel/main.js", ids: ['id("git-graph-q-clear")', 'id("git-ref-q-clear")', 'id("git-wf-clear")'], extra: ["this.graphInput.focus()", "this.refInput.focus()", "this.workFilterInput.focus()"] },
+    { file: "git-panel/review-base.js", ids: ['id("git-bp-clear")'], extra: ['this.match("")', "this.input.focus()"] },
+    { file: "git-panel/pr-view.js", ids: ['id(`fg-${this.provider}-q-clr`)', 'id(`fg-${this.provider}-rq-clr`)', 'id(`fg-${this.provider}-ri-clr`)'], extra: ['this.repoInput.on("change"', "this.searchInput.focus()", "this.repoFilterInput.focus()", "this.repoInput.focus()"] },
+  ];
+
+  for (const spec of specs) {
+    const src = fs.readFileSync(path.join(baseDir, spec.file), "utf8");
+    for (const idTok of spec.ids) {
+      const idx = src.indexOf(idTok);
+      assert.ok(idx >= 0, `${spec.file} missing inline clear button ${idTok}`);
+      if (spec.file !== "project-search/main.js") {
+        const slice = src.slice(idx, idx + 520);
+        assert.ok(slice.includes("cx.stop_propagation()"), `${spec.file} ${idTok} must call cx.stop_propagation()`);
+        assert.ok(slice.includes(".focus()"), `${spec.file} ${idTok} must refocus input after clearing`);
+        assert.ok(slice.includes('.child("✕")'), `${spec.file} ${idTok} must render unified ✕ glyph`);
+      }
+    }
+    for (const tok of spec.extra) {
+      assert.ok(src.includes(tok), `${spec.file} missing required clear contract token: ${tok}`);
+    }
+  }
+
+  // Zero-CLS invariant: project-search & file-explorer must NOT render external sibling clear buttons outside input containers
+  const psSrc = fs.readFileSync(path.join(baseDir, "project-search/main.js"), "utf8");
+  assert.ok(!psSrc.includes('this.button(t, "ps-to-clear"'), "project-search must not render external ps-to-clear button");
+  assert.ok(!psSrc.includes('this.button(t, "ps-inc-clear"'), "project-search must not render external ps-inc-clear button");
+  assert.ok(!psSrc.includes('this.button(t, "ps-exc-clear"'), "project-search must not render external ps-exc-clear button");
+  const feSrc = fs.readFileSync(path.join(baseDir, "file-explorer/main.js"), "utf8");
+  assert.ok(!feSrc.includes('.child("×")'), "file-explorer Docs must use unified inline ✕ instead of external ×");
+});

@@ -1445,9 +1445,10 @@ export default class Files extends View {
     const statusText = d.syncing && idx.items.length ? "同步中…" : d.cat === "recent" && plan.recentFallback ? "按最近修改" : `${counts.all} 份`;
     return v_flex().id("files-docs").flex_1().min_h(0).overflow_hidden()
       .child(h_flex().px(8).pt(7).pb(5).gap(5).items_center().flex_none()
-        .child(Input.new(d.input).h(26).flex_1().min_w(0).px(8).rounded(6).border_1().border_color(d.focused ? t.accent : t.border).bg(t.background).text_size(12).text_color(t.foreground))
-        .when(Boolean(d.rawQuery), el => el.child(h_flex().id("docs-clear").size(24).flex_none().items_center().justify_center().rounded(6).cursor_pointer().text_size(13).text_color(t.muted).hover(st => st.bg(t.hover)).tooltip("清空筛选")
-          .on_click((_e, cx) => { d.qTurn++; d.input.set_value(""); d.rawQuery = d.query = ""; d.scroll.scroll_to_item(0); cx.notify(); }).child("×")))
+        .child(h_flex().h(26).flex_1().min_w(0).pl(8).pr(4).gap(3).items_center().rounded(6).border_1().border_color(d.focused ? t.accent : t.border).bg(t.background)
+          .child(Input.new(d.input).flex_1().min_w(0).text_size(12).text_color(t.foreground))
+          .when(Boolean(d.rawQuery || d.input.value()), el => el.child(div().id("docs-clear").flex_none().px(4).py(1).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover(st => st.bg(t.hover).text_color(t.foreground)).tooltip("清空筛选")
+            .on_click((_e, cx) => { cx.stop_propagation(); d.qTurn++; d.input.set_value(""); d.rawQuery = d.query = ""; d.scroll.scroll_to_item(0); d.input.focus(); cx.notify(); }).child("✕"))))
         .child(h_flex().id("docs-fulltext").h(26).px(7).flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border).cursor_pointer().text_size(11).text_color(t.muted).hover(st => st.bg(t.hover)).tooltip("在 Search 面板中全文搜索当前关键词").on_click(() => this.openFullTextSearch()).child("全文"))
         .child(h_flex().id("docs-refresh").size(26).flex_none().items_center().justify_center().rounded(6).border_1().border_color(t.border).cursor_pointer().text_size(12).text_color(t.muted).hover(st => st.bg(t.hover)).tooltip("重新扫描项目文档").on_click((_e, cx) => this.ensureDocs(cx, { force: true })).child("↻")))
       .child(h_flex().px(8).pb(5).gap(4).items_center().flex_none().children(sorts)

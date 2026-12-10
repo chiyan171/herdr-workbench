@@ -1551,10 +1551,10 @@ export default class GitPanel extends View {
       .when(!active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .on_click((_e, cx) => { fn(cx); cx.notify(); }).child(label);
     return h_flex().flex_none().h(30).px(8).gap(6).items_center().border_b(1).border_color(t.border)
-      .child(h_flex().flex_1().min_w(0).h(22).px(7).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+      .child(h_flex().flex_1().min_w(0).h(22).pl(7).pr(3).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
         .child(Input.new(this.graphInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))
-        .when(Boolean(this.graphQuery), (e) => e.child(div().id("git-graph-q-clear").flex_none().px(3).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
-          .on_click((_e, cx) => { this.graphInput.set_value(""); this.graphQuery = ""; this.graphFilterCache = null; this.searchHits = null; this.historySearchResults = null; cx.notify(); }).child("✕"))))
+        .when(Boolean(this.graphQuery || this.graphInput.value()), (e) => e.child(div().id("git-graph-q-clear").flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空提交搜索")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.graphInput.set_value(""); this.graphQuery = ""; this.graphFilterCache = null; this.searchHits = null; this.historySearchResults = null; this.graphInput.focus(); cx.notify(); }).child("✕"))))
       .when(Boolean(this.graphQuery.trim()) && this.more, (e) => e.child(pill("git-search-all", this.historySearching ? "搜索中…" : "搜全仓", false, "用 git log --grep 搜索全仓所有历史提交（支持十万级 commit）", (cx) => this.searchFullHistory(cx))))
       .when(Boolean(bf), (e) => e.child(h_flex().id("git-bf-chip").flex_none().h(20).px(7).gap(4).items_center().rounded(5).bg(tint(t.accent, "22")).text_size(11).text_color(t.foreground).cursor_pointer().tooltip("点击清除分支过滤")
         .on_click((_e, cx) => { this.setGraphBranchFilter(null); cx.notify(); })
@@ -1932,10 +1932,10 @@ export default class GitPanel extends View {
       .on_mouse_down("back", (_e, cx) => { this.setView("graph"); cx.notify(); })
       // Search + Group/Expand controls
       .child(h_flex().flex_none().h(30).px(6).gap(4).items_center().border_b(1).border_color(t.border)
-        .child(h_flex().flex_1().min_w(0).h(22).px(6).gap(3).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).h(22).pl(6).pr(3).gap(3).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
           .child(Input.new(this.refInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))
-          .when(Boolean(this.refQuery), (e) => e.child(div().id("git-ref-q-clear").flex_none().px(3).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
-            .on_click((_e, cx) => { this.refInput.set_value(""); this.refQuery = ""; this.refPlanCache = null; cx.notify(); }).child("✕"))))
+          .when(Boolean(this.refQuery || this.refInput.value()), (e) => e.child(div().id("git-ref-q-clear").flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空分支/标签筛选")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.refInput.set_value(""); this.refQuery = ""; this.refPlanCache = null; this.refInput.focus(); cx.notify(); }).child("✕"))))
         .child(miniBtn("git-ref-group", this.refGrouped ? "树" : "平", "切换按斜杠前缀分组（JetBrains 风格）", this.refGrouped, () => this.toggleRefGrouped()))
         .when(this.refGrouped && folderKeys.length > 0, (e) => e
           .child(miniBtn("git-ref-exp", "展", "展开全部分支目录", false, () => { for (const k of folderKeys) this.folded[k] = false; this.refFoldRev++; this.refPlanCache = null; this.remember("folded", JSON.stringify(this.folded)); }))
@@ -2198,10 +2198,10 @@ export default class GitPanel extends View {
     const rows = plan.rows;
     return v_flex().size_full().min_h(0).overflow_hidden()
       .when(total > 0, (e) => e.child(h_flex().flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border)
-        .child(h_flex().flex_1().min_w(0).h(20).px(6).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).h(20).pl(6).pr(2).gap(2).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
           .child(Input.new(this.workFilterInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-          .when(Boolean(this.workFileQuery), (x) => x.child(div().id("git-wf-clear").flex_none().px(2).text_size(10).text_color(t.dim).cursor_pointer()
-            .on_click((_e, cx) => { this.workFilterInput.set_value(""); this.workFileQuery = ""; this.workPlanCache = null; cx.notify(); }).child("✕"))))
+          .when(Boolean(this.workFileQuery || this.workFilterInput.value()), (x) => x.child(div().id("git-wf-clear").flex_none().px(3).rounded(4).text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空变更文件过滤")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.workFilterInput.set_value(""); this.workFileQuery = ""; this.workPlanCache = null; this.workFilterInput.focus(); cx.notify(); }).child("✕"))))
         .child(this.fileViewToggle(t, "git-w-view", plan.dirKeys))
         .when(st.staged.length > 0, (x) => x.child(this.button(t, "git-unstage-all", CHROME("minus"), "Unstage all", (cx) => this.ask({ op: "unstage", expect: here }, cx))))
         .when(st.unstaged.length > 0, (x) => x

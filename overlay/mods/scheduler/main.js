@@ -1036,10 +1036,10 @@ export default class SchedulerView extends View {
               .child(pill("sc-sb-old", "选择已有会话", this.draft.sessionBindMode === "existing", () => { this.draft.sessionBindMode = "existing"; }))
               .when(Boolean(this.draft.sessionId), (x) => x.child(div().text_size(10.5).text_color(t.accent).child(`已选: ${String(this.draft.sessionId).slice(0, 10)}`))))
             .when(this.draft.sessionBindMode === "existing", (x) => x
-              .child(h_flex().w_full().h(26).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+              .child(h_flex().w_full().h(26).pl(8).pr(4).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
                 .child(Input.new(this.edSessSearch).flex_1().min_w(0).text_size(12).text_color(t.foreground))
-                .when(Boolean(this.edSessSearch.value()), (c) => c.child(div().id("sc-ss-clear").flex_none().px(3).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
-                  .on_click((_e, cx) => { this.edSessSearch.set_value(""); cx.notify(); }).child("✕"))))
+                .when(Boolean(this.edSessSearch.value()), (c) => c.child(div().id("sc-ss-clear").flex_none().px(4).py(1).rounded(4).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空会话搜索")
+                  .on_click((_e, cx) => { cx.stop_propagation(); this.edSessSearch.set_value(""); this.edSessSearch.focus(); cx.notify(); }).child("✕"))))
               .child(matching.length === 0
                 ? div().px(6).py(4).text_size(11).text_color(t.dim).child(this.sessionsLoaded ? `暂无匹配的 ${agentInfo(this.draft.agent).label} 已有会话` : "正在加载已有会话列表…")
                 : v_flex().gap(3)
@@ -1248,10 +1248,10 @@ export default class SchedulerView extends View {
       .child(h_flex().flex_none().px(8).py(5).gap(4).items_center().border_b(1).border_color(t.border)
         .child(pill("sc-sc-all", "全部任务", this.scope === "all", () => { this.scope = "all"; try { localStorage.setItem("sched.scope", "all"); } catch {} }, this.jobs.length))
         .child(pill("sc-sc-prj", "当前项目", this.scope === "project", () => { this.scope = "project"; try { localStorage.setItem("sched.scope", "project"); } catch {} }))
-        .child(h_flex().flex_1().min_w(60).h(22).px(6).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
+        .child(h_flex().flex_1().min_w(60).h(22).pl(6).pr(3).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
           .child(Input.new(this.edJobSearch).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-          .when(Boolean(this.jobQuery), (x) => x.child(div().id("sc-jq-clear").px(2).text_size(10).text_color(t.dim).cursor_pointer()
-            .on_click((_e, cx) => { this.jobQuery = ""; this.edJobSearch.set_value(""); cx.notify(); }).child("✕")))))
+          .when(Boolean(this.jobQuery || this.edJobSearch.value()), (x) => x.child(div().id("sc-jq-clear").flex_none().px(3).rounded(4).text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空任务筛选")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.jobQuery = ""; this.edJobSearch.set_value(""); this.edJobSearch.focus(); cx.notify(); }).child("✕")))))
       .child(this.error && !this.jobs.length
         ? v_flex().flex_1().p(14).gap(8)
           .child(div().text_size(12).text_color(t.ansi1).child(this.error))

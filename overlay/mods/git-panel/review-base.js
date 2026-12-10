@@ -100,7 +100,11 @@ export default class BranchPicker {
     return v_flex().id("git-branch-picker").key_context("GitBranchPicker").size_full().min_h(0).items_stretch().p(14).gap(8).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(this.id); cx.stop_propagation(); } })
       .child(div().truncate().font_semibold().child(this.review ? "Review " + label(this.target.branch) : "Switch branch"))
-      .child(Input.new(this.input).w_full().h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background))
+      .child(h_flex().w_full().h(32).pl(8).pr(4).gap(4).items_center().rounded(6).border_1().border_color(t.input).bg(t.background)
+        .child(Input.new(this.input).flex_1().min_w(0).text_color(t.foreground))
+        .when(Boolean(this.input.value()), (e) => e.child(div().id("git-bp-clear").flex_none().px(5).py(1).rounded(4).cursor_pointer().text_size(11.5).text_color(t.dim)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空分支筛选")
+          .on_click((_e, cx) => { cx.stop_propagation(); this.input.set_value(""); this.match(""); this.input.focus(); cx.notify(); }).child("✕"))))
       .child(div().flex_1().min_h(0).relative()
         .child(div().absolute().inset_0().child(rows.length
           ? v_virtual_list("git-branch-matches", rows.length, ROW, (i) => rows[i].ref,

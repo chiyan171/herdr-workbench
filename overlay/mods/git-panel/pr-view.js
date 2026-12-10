@@ -88,6 +88,7 @@ export class ForgeController {
 
     this.searchInput.on("change", (_e, cx) => { this.query = this.searchInput.value(); this.scroll.scroll_to_item(0); cx.notify(); });
     this.repoFilterInput.on("change", (_e, cx) => { this.repoQuery = this.repoFilterInput.value(); this.repoScroll.scroll_to_item(0); cx.notify(); });
+    this.repoInput.on("change", (_e, cx) => { cx.notify(); });
     this.repoInput.on("submit", (_e, cx) => {
       const val = this.repoInput.value().trim();
       if (!val) return;
@@ -694,10 +695,10 @@ export class ForgeController {
       .min_w(0).min_h(0).overflow_hidden()
       // Toolbar: repo + refresh + create
       .child(h_flex().flex_none().h(32).px(8).gap(4).items_center().border_b(1).border_color(t.border)
-        .child(h_flex().flex_1().min_w(0).h(22).px(6).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).h(22).pl(6).pr(3).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
           .child(Input.new(this.searchInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-          .when(Boolean(this.query), (c) => c.child(div().id(`fg-${this.provider}-q-clr`).flex_none().px(2).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
-            .on_click((_e, cx) => { this.searchInput.set_value(""); this.query = ""; cx.notify(); }).child("✕"))))
+          .when(Boolean(this.query || this.searchInput.value()), (c) => c.child(div().id(`fg-${this.provider}-q-clr`).flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空搜索")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.searchInput.set_value(""); this.query = ""; this.scroll.scroll_to_item(0); this.searchInput.focus(); cx.notify(); }).child("✕"))))
         .child(actBtn(`fg-${this.provider}-new`, `+ ${kindName}`, () => {
           this.creating = true;
           this.configuring = false;
@@ -742,10 +743,10 @@ export class ForgeController {
           const rem = isGl ? ctx?.remotes?.gitlab : ctx?.remotes?.github;
           return v_flex().flex_1().w_full().min_h(0).overflow_hidden()
             .child(h_flex().flex_none().h(30).px(8).gap(4).items_center().border_b(1).border_color(t.border)
-              .child(h_flex().flex_1().min_w(0).h(22).px(6).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
+              .child(h_flex().flex_1().min_w(0).h(22).pl(6).pr(3).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
                 .child(Input.new(this.repoFilterInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-                .when(Boolean(this.repoQuery), (c) => c.child(div().id(`fg-${this.provider}-rq-clr`).flex_none().px(2).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
-                  .on_click((_e, cx) => { this.repoFilterInput.set_value(""); this.repoQuery = ""; cx.notify(); }).child("✕"))))
+                .when(Boolean(this.repoQuery || this.repoFilterInput.value()), (c) => c.child(div().id(`fg-${this.provider}-rq-clr`).flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空仓库搜索")
+                  .on_click((_e, cx) => { cx.stop_propagation(); this.repoFilterInput.set_value(""); this.repoQuery = ""; this.repoScroll.scroll_to_item(0); this.repoFilterInput.focus(); cx.notify(); }).child("✕"))))
               .child(actBtn(`fg-${this.provider}-rp-ref`, this.reposLoading ? "…" : "↻", (cx) => this.loadRepos(ctx, cx, { force: true })))
               .child(actBtn(`fg-${this.provider}-rp-close`, "✕", () => { this.pickingRepo = false; })))
             .child(h_flex().id(`fg-${this.provider}-rp-pin-cur`).flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border).cursor_pointer()
@@ -789,8 +790,10 @@ export class ForgeController {
                   })))
                 .child(Scrollbar.vertical(`fg-rlist-${this.provider}`).viewport_from_layout().absolute().inset_0()))
             .child(h_flex().flex_none().px(8).py(5).gap(4).items_center().border_t(1).border_color(t.border).bg(tint(t.raised, "66"))
-              .child(h_flex().flex_1().min_w(0).h(22).px(6).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
-                .child(Input.new(this.repoInput).flex_1().min_w(0).text_size(11).text_color(t.foreground)))
+              .child(h_flex().flex_1().min_w(0).h(22).pl(6).pr(3).gap(3).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
+                .child(Input.new(this.repoInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
+                .when(Boolean(this.repoInput.value()), (c) => c.child(div().id(`fg-${this.provider}-ri-clr`).flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空仓库路径")
+                  .on_click((_e, cx) => { cx.stop_propagation(); this.repoInput.set_value(""); this.repoInput.focus(); cx.notify(); }).child("✕"))))
               .child(actBtn(`fg-${this.provider}-go`, "加载", (cx) => {
                 const val = this.repoInput.value().trim();
                 if (val) this.selectRepoScope(ctx, "repo", val, cx);

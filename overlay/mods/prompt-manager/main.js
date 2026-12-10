@@ -1195,11 +1195,11 @@ export default class PromptManager extends View {
             pill(`pm-nc-${c.id}`, c.label, this.categoryId === c.id, () => { this.categoryId = this.categoryId === c.id ? "__ALL__" : c.id; this.planCache = null; }, this.scope !== "archived" && c.count === 0 && c.archivedCount > 0 ? `归${c.archivedCount}` : c.count)))))
       // Search & Lang/Sort bar
       .child(h_flex().flex_none().h(34).px(8).gap(5).items_center().border_b(1).border_color(t.border)
-        .child(h_flex().flex_1().min_w(0).h(24).px(8).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+        .child(h_flex().flex_1().min_w(0).h(24).pl(8).pr(4).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
           .child(svg(CHROME("search")).size(12).flex_none().text_color(t.dim))
           .child(Input.new(this.searchInput).flex_1().min_w(0).text_size(12).text_color(t.foreground))
-          .when(Boolean(this.query), (x) => x.child(div().id("pm-q-clr").flex_none().px(3).text_size(11).text_color(t.dim).cursor_pointer()
-            .on_click((_e, cx) => { this.searchInput.set_value(""); this.query = ""; this.planCache = null; cx.notify(); }).child("✕"))))
+          .when(Boolean(this.query || this.searchInput.value()), (x) => x.child(div().id("pm-q-clr").flex_none().px(4).rounded(4).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空搜索")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.searchInput.set_value(""); this.query = ""; this.planCache = null; this.scroll.scroll_to_item(0); this.searchInput.focus(); cx.notify(); }).child("✕"))))
         .child(pill("pm-sort", this.sortBy === "used" ? "按次数" : this.sortBy === "smart" ? "置顶优先" : "最新", false, () => {
           this.sortBy = this.sortBy === "used" ? "smart" : this.sortBy === "smart" ? "recent" : "used";
           this.planCache = null;

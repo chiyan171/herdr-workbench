@@ -793,8 +793,12 @@ export default class ProjectSearch extends View {
 
   form(t) {
     const o = this.opt, bad = Boolean(this.error?.pattern);
-    const field = (state, name) => Input.new(state).h(26).flex_1().min_w(60).px(8).rounded(6).border_1()
-      .border_color(name === "query" && bad ? t.blocked : this.field === name ? t.accent : t.input).bg(t.background).text_size(12.5).text_color(t.foreground);
+    const field = (state, name, clearId, clearTip, onClear) => h_flex().h(26).flex_1().min_w(60).pl(8).pr(4).gap(3).items_center().rounded(6).border_1()
+      .border_color(name === "query" && bad ? t.blocked : this.field === name ? t.accent : t.input).bg(t.background)
+      .child(Input.new(state).flex_1().min_w(0).text_size(12.5).text_color(t.foreground))
+      .when(Boolean(state.value()), (el) => el.child(div().id(clearId).flex_none().px(4).py(1).rounded(4).cursor_pointer().text_size(11).text_color(t.dim)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(clearTip)
+        .on_click((_e, cx) => { cx.stop_propagation(); onClear(cx); state.focus(); cx.notify(); }).child("✕")));
     const can = this.canReplace() && this.result.count > 0;
     return v_flex().id("ps-form").flex_none().px(8).pt(8).pb(6).gap(6)
       .child(h_flex().gap(3).items_center()
@@ -804,17 +808,16 @@ export default class ProjectSearch extends View {
           if (o.replacing) this.to.focus(); else this.query.focus();
           this.go(cx);
         }, { size: 22, glyph: 12 }))
-        .child(field(this.query, "query"))
+        .child(field(this.query, "query", "ps-q-clear", "清空搜索", (cx) => { this.historyAt = -1; this.query.set_value(""); this.keep(); this.go(cx); }))
         .child(this.button(t, "ps-cs", "Aa", "Match case", (cx) => this.flip("cs", cx), { on: o.cs }))
         .child(this.button(t, "ps-word", "ab", "Match whole words", (cx) => this.flip("word", cx), { on: o.word }))
         .child(this.button(t, "ps-regex", ".*", "Regular expression", (cx) => this.flip("regex", cx), { on: o.regex })))
       .when(o.replacing, (el) => el.child(h_flex().gap(3).items_center().pl(25)
-        .child(field(this.to, "to"))
-        .when(Boolean(this.to.value()), (c) => c.child(this.button(t, "ps-to-clear", "×", "Clear replace", () => { this.to.set_value(""); })))
+        .child(field(this.to, "to", "ps-to-clear", "清空替换内容", () => { this.to.set_value(""); this.keep(); }))
         .child(this.icon(t, "ps-all", ICON.all, can ? "Replace all" : "Replace all: when the search is done", () => this.askAll(), { off: !can }))))
       .when(o.details, (el) => el.child(v_flex().gap(6).pl(25)
-        .child(h_flex().gap(3).items_center().child(field(this.include, "include")).when(Boolean(this.include.value()), (c) => c.child(this.button(t, "ps-inc-clear", "×", "Clear include filter", (cx) => { this.include.set_value(""); this.go(cx); }))))
-        .child(h_flex().gap(3).items_center().child(field(this.exclude, "exclude")).when(Boolean(this.exclude.value()), (c) => c.child(this.button(t, "ps-exc-clear", "×", "Clear exclude filter", (cx) => { this.exclude.set_value(""); this.go(cx); }))))
+        .child(field(this.include, "include", "ps-inc-clear", "清空包含路径过滤", (cx) => { this.include.set_value(""); this.keep(); this.go(cx); }))
+        .child(field(this.exclude, "exclude", "ps-exc-clear", "清空排除路径过滤", (cx) => { this.exclude.set_value(""); this.keep(); this.go(cx); }))
         .child(h_flex().id("ps-ignored").h(22).gap(7).items_center().cursor_pointer().text_size(12).text_color(o.ignored ? t.foreground : t.muted)
           .tooltip("Also search what git ignores: node_modules, build output")
           .on_click((_e, cx) => { this.flip("ignored", cx); cx.notify(); })
