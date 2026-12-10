@@ -476,6 +476,55 @@ for (const mod of mods) {
       for (const m of src.matchAll(/\b(?:t\.[a-zA-Z0-9_]+|color)\s*\+\s*["'][0-9a-fA-F]{2}["']/g)) {
         fail(rel, lineAt(src, m.index), "LINT-GPUI-3", `Raw hex alpha concatenation "${m[0]}" breaks on 8-digit themes; use safe tint(c, aa)`);
       }
+
+      // LINT-GPUI-6: Forbid direct InputState.new()/TextareaState.new() inside render() outside event handlers
+      for (const rm of src.matchAll(/\n  render\s*\([^)]*\)\s*\{/g)) {
+        const start = rm.index + rm[0].length;
+        const nextMethod = src.slice(start).search(/\n  (?:async\s+)?[a-zA-Z_][a-zA-Z0-9_]*\s*\(/);
+        const body = nextMethod >= 0 ? src.slice(start, start + nextMethod) : src.slice(start);
+        let stripped = "";
+        let i = 0;
+        while (i < body.length) {
+          const rest = body.slice(i);
+          const ev = /^\.(?:on_click|on_mouse_down|on_mouse_up|on_key_down|on_change|on_submit|on)\s*\(/.exec(rest);
+          if (ev) {
+            let depth = 0;
+            let j = i + ev[0].length - 1;
+            let quote = null;
+            while (j < body.length) {
+              const ch = body[j];
+              if (quote) {
+                if (ch === "\\" && j + 1 < body.length) { j += 2; continue; }
+                if (ch === quote) quote = null;
+              } else if (ch === "'" || ch === '"' || ch === "`") {
+                quote = ch;
+              } else if (ch === "(") {
+                depth++;
+              } else if (ch === ")") {
+                depth--;
+                if (depth === 0) { j++; break; }
+              }
+              j++;
+            }
+            stripped += body.slice(i, j).replace(/[^\n]/g, " ");
+            i = j;
+            continue;
+          }
+          stripped += body[i];
+          i++;
+        }
+        for (const bad of stripped.matchAll(/\b(?:InputState|TextareaState)\.new\s*\(/g)) {
+          fail(rel, lineAt(src, start + bad.index), "LINT-GPUI-6", `${bad[0]}...) cannot run directly inside render() — create in init() or an event handler`);
+        }
+      }
+    }
+
+    // LINT-REMOTE-1: Forbid slow --ignored=matching in remote batch scripts (ignore // comments)
+    if (file === "remote-batch.js") {
+      const codeNoLineComments = src.replace(/^\s*\/\/.*$/gm, "");
+      if (codeNoLineComments.includes("--ignored=matching")) {
+        fail(rel, lineAt(src, src.indexOf("--ignored=matching")), "LINT-REMOTE-1", "Remote batch scripts must not use --ignored=matching (causes 50KB/+1.1s remote stalls)");
+      }
     }
 
     // LINT-PERF-1: Reject known QuickJS ReDoS nested-quantifier regexes (causes 50ms render interrupted)
@@ -595,6 +644,16 @@ for (const methodName of ["virtualFileRow", "graphRow", "refRow"]) {
 }
 const smMainRel = "overlay/mods/session-manager/main.js";
 const smMainSrc = fs.readFileSync(path.join(REPO_ROOT, smMainRel), "utf8");
+// LINT-REMOTE-2: Files / Git / Session Manager must strictly follow active Space (no manual device switcher bars)
+for (const [fRel, fSrc, barId] of [
+  [feRel, feSrc, "fe-dev-bar"],
+  [gpMainRel, gpMainSrc, "git-dev-bar"],
+  [smMainRel, smMainSrc, "sm-dev-bar"],
+]) {
+  if (fSrc.includes(`id("${barId}")`)) {
+    fail(fRel, lineAt(fSrc, fSrc.indexOf(`id("${barId}")`)), "LINT-REMOTE-2", `${fRel} must strictly follow active Space and not re-introduce manual ${barId}`);
+  }
+}
 for (const methodName of ["sessionRow", "projectRow"]) {
   const m = smMainSrc.match(new RegExp(`\\n  ${methodName}\\s*\\([^)]*\\)\\s*\\{`));
   if (m) {

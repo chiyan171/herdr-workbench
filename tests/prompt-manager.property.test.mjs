@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import {
+  applyPromptUsageBump,
   buildPromptPlan,
   computePromptLayout,
   extractVariables,
@@ -770,9 +771,14 @@ test("PM20: recent scope surfaces active & archived used prompts sorted by last_
 
   const fastRecent = buildPromptPlan(prep, { scope: "recent" });
   const naiveRecent = buildPromptPlan(naive, { scope: "recent" });
-  assert.deepEqual(fastRecent.items.map((x) => x.id), ["P-02", "M-02", "P-01", "P-03"], "recent must sort strictly by last_used_at DESC then use_count DESC across active+archived");
+  assert.deepEqual(fastRecent.items.map((x) => x.id), ["P-01", "M-02", "P-03", "P-02"], "default recent tab must sort strictly by use_count DESC then last_used_at DESC across active+archived");
   assert.deepEqual(naiveRecent.items.map((x) => x.id), fastRecent.items.map((x) => x.id));
   assert.equal(fastRecent.stats.recentTotal, 4);
+
+  const fastRecentTime = buildPromptPlan(prep, { scope: "recent", sortBy: "recent_used" });
+  const naiveRecentTime = buildPromptPlan(naive, { scope: "recent", sortBy: "recent_used" });
+  assert.deepEqual(fastRecentTime.items.map((x) => x.id), ["P-02", "M-02", "P-01", "P-03"], "explicit recent_used sort must still sort by last_used_at DESC");
+  assert.deepEqual(naiveRecentTime.items.map((x) => x.id), fastRecentTime.items.map((x) => x.id));
 
   // Search inside recent scope must also match archived used items identically on fast & naive paths
   const fastQ = buildPromptPlan(prep, { scope: "recent", query: "archived recently" });
@@ -839,4 +845,87 @@ test("PM21: scope-aware categoryFacets reflect archived category moves immediate
   assert.ok(pmSrc.includes('if (this.scope !== "archived") this.scope = "all"'), "clicking a sidebar category inside archived scope must keep archived scope");
   assert.ok(pmSrc.includes('id("pm-ed-arch-toggle")'), "editor must expose pm-ed-arch-toggle for archived prompts");
   assert.ok(pmSrc.includes("archived: Boolean(ed.archived)"), "saveEditor must persist toggled archived state");
+});
+
+// PM22: 200-round insert-to-terminal counting, all-tabs refresh & strict count-DESC sorting property test
+test("PM22: clicking insert-to-terminal increments use_count +1 and strictly sorts ALL tabs by use_count DESC across 200 fuzz rounds", () => {
+  let seed = 202612103 >>> 0;
+  const rng = () => { seed = (seed + 0x6d2b79f5) >>> 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const store = normalizeStore({
+    categories: [
+      { id: "architecture", label: "架构", description: "" },
+      { id: "debug-review", label: "排障", description: "" },
+      { id: "governance", label: "治理", description: "" },
+    ],
+    prompts: [
+      { id: "P-01", title: "Pinned Zero", category: "architecture", prompt: "alpha body", pinned: true, archived: false, use_count: 0, last_used_at: 0 },
+      { id: "P-02", title: "Unpinned Workhorse", category: "architecture", prompt: "alpha beta", pinned: false, archived: false, use_count: 0, last_used_at: 0 },
+      { id: "P-03", title: "Debug Helper", category: "debug-review", prompt: "gamma body", pinned: true, archived: false, use_count: 2, last_used_at: 1000 },
+      { id: "M-01", title: "Principle One", category: "governance", prompt: "alpha rule", kind: "principle", pinned: false, archived: false, use_count: 1, last_used_at: 500 },
+      { id: "M-02", title: "Principle Two", category: "governance", prompt: "delta rule", kind: "principle", pinned: true, archived: false, use_count: 0, last_used_at: 0 },
+      { id: "P-04", title: "Archived Prompt", category: "debug-review", prompt: "alpha archived", pinned: false, archived: true, use_count: 0, last_used_at: 0 },
+      { id: "P-05", title: "Archived Pinned", category: "architecture", prompt: "beta archived", pinned: true, archived: true, use_count: 3, last_used_at: 900 },
+    ],
+  });
+
+  const expectedCounts = new Map(store.prompts.map((p) => [p.id, p.use_count]));
+  const scopes = ["all", "pinned", "recent", "principles", "archived"];
+  const cats = ["__ALL__", "architecture", "debug-review", "governance"];
+  let clock = 10000;
+
+  for (let step = 0; step < 200; step++) {
+    const target = store.prompts[Math.floor(rng() * store.prompts.length)];
+    clock += 1 + Math.floor(rng() * 50);
+    const res = applyPromptUsageBump(store, target.id, clock);
+    assert.equal(res.ok, true);
+    const nextCount = expectedCounts.get(target.id) + 1;
+    expectedCounts.set(target.id, nextCount);
+    assert.equal(res.use_count, nextCount, `step ${step}: use_count must increment by exact +1`);
+    assert.equal(res.last_used_at, clock, `step ${step}: last_used_at must advance monotonically`);
+
+    const prep = preparePrompts(store);
+    const naive = { categories: prep.categories, items: prep.items, catLabelById: prep.catLabelById };
+
+    // Verify ALL 5 tabs + category slice stay strictly sorted by use_count DESC and match naive 100%
+    for (const sc of scopes) {
+      const cat = step % 3 === 0 ? cats[step % cats.length] : "__ALL__";
+      const q = step % 7 === 0 ? "alpha" : "";
+      const fast = buildPromptPlan(prep, { scope: sc, categoryId: cat, query: q });
+      const ref = buildPromptPlan(naive, { scope: sc, categoryId: cat, query: q });
+      assert.deepEqual(fast.items.map((x) => x.id), ref.items.map((x) => x.id), `step ${step} scope=${sc} cat=${cat} fast/naive mismatch`);
+      assert.deepEqual(fast.stats, ref.stats);
+
+      for (let i = 0; i + 1 < fast.items.length; i++) {
+        const a = fast.items[i];
+        const b = fast.items[i + 1];
+        assert.ok(a.use_count >= b.use_count, `step ${step} scope=${sc}: ${a.id}(${a.use_count}) must rank >= ${b.id}(${b.use_count})`);
+        if (a.use_count === b.use_count) {
+          assert.ok(a.last_used_at >= b.last_used_at, `step ${step} scope=${sc}: equal count tie must sort by last_used_at DESC`);
+        }
+      }
+    }
+
+    // Target must immediately appear in `recent` tab with exact updated count
+    const recPlan = buildPromptPlan(prep, { scope: "recent" });
+    const hit = recPlan.items.find((x) => x.id === target.id);
+    assert.ok(hit && hit.use_count === nextCount, `step ${step}: bumped prompt must immediately appear in recent tab with count ${nextCount}`);
+  }
+
+  // Unpinned higher-count prompt MUST outrank pinned lower-count prompt under default sort
+  const unpinnedTestStore = normalizeStore({
+    prompts: [
+      { id: "P-10", title: "Pinned Low", category: "general", prompt: "a", pinned: true, use_count: 1, last_used_at: 2000 },
+      { id: "P-11", title: "Unpinned High", category: "general", prompt: "b", pinned: false, use_count: 5, last_used_at: 1000 },
+    ],
+  });
+  const unpinnedPlan = buildPromptPlan(preparePrompts(unpinnedTestStore), { scope: "all" });
+  assert.deepEqual(unpinnedPlan.items.map((x) => x.id), ["P-11", "P-10"]);
+
+  // Host-contract checks on overlay/mods/prompt-manager/main.js
+  const pmSrc = fs.readFileSync(new URL("../overlay/mods/prompt-manager/main.js", import.meta.url), "utf8");
+  assert.ok(pmSrc.includes('this.sortBy = "used";'), "prompt-manager must default to count-DESC sort (used)");
+  assert.ok(pmSrc.includes("applyPromptUsageBump("), "bumpUsage must use pure applyPromptUsageBump helper");
+  assert.ok(pmSrc.includes("syncFromSharedRev(") && pmSrc.includes("cx.timer.every(1200"), "prompt-manager must sync prompt-manager.rev across all open tabs/sidebar instances");
+  assert.ok(pmSrc.includes("saved: true"), "persistStoreSilent must re-broadcast prompt-manager.rev after disk commit");
+  assert.ok(pmSrc.includes("已用 ${p.use_count} 次"), "detailPanel must display live usage count badge");
 });

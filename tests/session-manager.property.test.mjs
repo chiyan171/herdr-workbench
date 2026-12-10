@@ -12,6 +12,7 @@ import {
   buildShellResumeArgv,
   buildSpacePickerItems,
   canReconnectLiveTerminal,
+  collectCandidateTitles,
   collectSessionsForProjects,
   collectVisibleSessionKeys,
   computeSessionLayout,
@@ -42,6 +43,7 @@ import {
   resolveActiveProjectDir,
   resolveRestoreTarget,
   resolveSessionTitle,
+  shouldAutoRefreshSessions,
   terminalStatusState,
   sessionItemKey,
   toggleBatchKey,
@@ -1556,4 +1558,204 @@ test("SM23: remote machine auto-discovery, offline/reconnect recovery, backoff a
   assert.ok(smSrc.includes("reconcileRemoteMachines("), "session-manager must wire reconcileRemoteMachines");
   assert.ok(smSrc.includes("planRemoteMachineSync("), "session-manager must use planRemoteMachineSync");
   assert.ok(smSrc.includes("machinesFingerprint("), "session-manager must use machinesFingerprint");
+});
+
+// SM24: Rename-never-detaches, multi-title matching (renamed tab + original term.title), pinnedLinks & optimisticTabTitles 200-round fuzz
+test("SM24: renaming bare-CLI live sessions or their tabs NEVER detaches into zombie live:* across 200 fuzz rounds", () => {
+  const now = Date.parse("2026-12-10T01:30:00.000Z");
+
+  // 1. Exact reproduction of the real-world bug:
+  //    Tab was renamed ("Custom Tab Name", named=true), while bare `agy` terminal still reports original term.title ("Core Project Analysis")
+  //    matching disk session `conv-real-1` (db_title="Core Project Analysis", original_title="Core Project Analysis").
+  const pinnedLinks = new Map();
+  const optimisticTabTitles = new Map();
+  const baseSessions = [
+    {
+      id: "conv-real-1",
+      machine: "",
+      agent: "antigravity",
+      title: "Core Project Analysis",
+      db_title: "Core Project Analysis",
+      original_title: "Core Project Analysis",
+      directory: "/workspace/records",
+      timestamp: "2026-12-10T01:25:00.000Z",
+      resume_command: ["agy", "--conversation", "conv-real-1"],
+    },
+    {
+      id: "conv-real-2",
+      machine: "",
+      agent: "antigravity",
+      title: "Download Archive Zip",
+      db_title: "Download Archive Zip",
+      original_title: "Download Archive Zip",
+      directory: "/workspace/records",
+      timestamp: "2026-12-09T14:00:00.000Z",
+      resume_command: ["agy", "--conversation", "conv-real-2"],
+    },
+  ];
+  const baseTerms = [
+    { address: "t10", state: "live", agent: "antigravity", cwd: "/workspace/records", title: "Core Project Analysis", turn: 3, status_ms: now - 60000, foreground: { argv: ["agy"] } },
+    { address: "t11", state: "live", agent: "antigravity", cwd: "/workspace/records", title: "Download Archive Zip", turn: 1, status_ms: now - 3600000, foreground: { argv: ["agy"] } },
+  ];
+  const basePanes = [
+    { pane: "p10", tab: "tb10", terminal: "t10", cwd: "/workspace/records", title: "Core Project Analysis" },
+    { pane: "p11", tab: "tb11", terminal: "t11", cwd: "/workspace/records", title: "Download Archive Zip" },
+  ];
+  const baseSpaces = [
+    {
+      id: "sp1",
+      machine: null,
+      tabs: [
+        { id: "tb10", name: "Custom Tab Name", named: true },
+        { id: "tb11", name: "Download Archive Zip", named: true },
+      ],
+    },
+  ];
+
+  const rec1 = reconcileLiveTerminals({
+    sessions: baseSessions,
+    terminalsList: baseTerms,
+    panesList: basePanes,
+    spacesList: baseSpaces,
+    homeDir: "/workspace",
+    nowMs: now,
+    includeRemote: true,
+    pinnedLinks,
+    optimisticTabTitles,
+  });
+  assert.equal(rec1.liveMap.get("conv-real-1")?.address, "t10", "renamed tab must STILL match disk session via term.title");
+  assert.equal(rec1.liveMap.get("conv-real-2")?.address, "t11");
+  assert.equal(rec1.sessions.some((s) => s._liveOnly), false, "zero zombie live:* sessions allowed");
+  assert.deepEqual(rec1.tabIdBySessionId.get("conv-real-1"), ["tb10"]);
+  assert.equal(pinnedLinks.get("t10"), "conv-real-1");
+
+  // 2. Rename conv-real-1 in-place while spaces() still transiently reports OLD tab name (IPC race):
+  //    optimisticTabTitles + pinnedLinks + multi-candidate collectCandidateTitles MUST keep conv-real-1 bound!
+  const rng = makeRng(202612101);
+  const agents = ["antigravity", "claude", "codex", "opencode"];
+  const argvByAgent = { antigravity: ["agy"], claude: ["claude"], codex: ["codex"], opencode: ["opencode"] };
+  const fuzzPinned = new Map();
+  const fuzzOpt = new Map();
+  const fuzzSessions = [];
+  const fuzzTerms = [];
+  const fuzzPanes = [];
+  const fuzzTabs = [];
+  for (let k = 0; k < 4; k++) {
+    const ag = agents[k];
+    fuzzSessions.push({
+      id: `sess-${k}`,
+      machine: "",
+      agent: ag,
+      title: `Initial Title ${k}`,
+      db_title: `Initial Title ${k}`,
+      original_title: `Initial Title ${k}`,
+      directory: "/workspace/shared",
+      timestamp: new Date(now - k * 10000).toISOString(),
+      resume_command: [argvByAgent[ag][0], "--resume", `sess-${k}`],
+    });
+    fuzzTerms.push({
+      address: `tf${k}`,
+      state: "live",
+      agent: ag,
+      cwd: "/workspace/shared",
+      title: `Initial Title ${k}`,
+      turn: k + 1,
+      status_ms: now - k * 10000,
+      foreground: { argv: argvByAgent[ag] },
+    });
+    fuzzPanes.push({ pane: `pf${k}`, tab: `tbf${k}`, terminal: `tf${k}`, cwd: "/workspace/shared", title: `Initial Title ${k}` });
+    fuzzTabs.push({ id: `tbf${k}`, name: `Initial Title ${k}`, named: true });
+  }
+
+  for (let step = 0; step < 200; step++) {
+    const idx = Math.floor(rng() * 4);
+    const nextName = `Renamed-${step}-${idx}`;
+    // Mutate session title while terminal still reports stale Initial Title (pre-reconnect state)
+    fuzzSessions[idx].db_title = nextName;
+    fuzzSessions[idx].title = nextName;
+    // Simulate async tab.rename IPC lag: 50% of the time spaces() still has OLD tab name while optimisticTabTitles has nextName
+    fuzzOpt.set(`tbf${idx}`, { name: nextName, at: now + step * 10 });
+    if (rng() < 0.5) fuzzTabs[idx].name = nextName;
+
+    const r = reconcileLiveTerminals({
+      sessions: fuzzSessions,
+      terminalsList: fuzzTerms,
+      panesList: fuzzPanes,
+      spacesList: [{ id: "sp-fuzz", machine: null, tabs: fuzzTabs }],
+      homeDir: "/workspace",
+      nowMs: now + step * 10,
+      includeRemote: true,
+      pinnedLinks: fuzzPinned,
+      optimisticTabTitles: fuzzOpt,
+    });
+
+    assert.equal(r.sessions.some((s) => s._liveOnly), false, `fuzz[${step}]: rename must NEVER spawn zombie live:*`);
+    for (let k = 0; k < 4; k++) {
+      assert.equal(r.liveMap.get(`sess-${k}`)?.address, `tf${k}`, `fuzz[${step}]: sess-${k} must remain bound to tf${k}`);
+      assert.deepEqual(r.tabIdBySessionId.get(`sess-${k}`), [`tbf${k}`], `fuzz[${step}]: tabId must stay intact`);
+    }
+    assert.equal(r.liveTabTitles.get(`sess-${idx}`), nextName, `fuzz[${step}]: optimisticTabTitles must prevent stale tab name leak`);
+  }
+
+  // 3. Dead terminal pruning invariant: when tf0 exits, pinnedLinks removes tf0 cleanly
+  const rPruned = reconcileLiveTerminals({
+    sessions: fuzzSessions,
+    terminalsList: fuzzTerms.slice(1),
+    panesList: fuzzPanes.slice(1),
+    spacesList: [{ id: "sp-fuzz", machine: null, tabs: fuzzTabs.slice(1) }],
+    homeDir: "/workspace",
+    nowMs: now + 50000,
+    includeRemote: true,
+    pinnedLinks: fuzzPinned,
+  });
+  assert.equal(fuzzPinned.has("tf0"), false, "exited terminal must be pruned from pinnedLinks");
+  assert.equal(rPruned.liveMap.has("sess-0"), false);
+  assert.ok(collectCandidateTitles({ db_title: "New", title: "New", original_title: "Old", preview: "First msg" }).length === 3);
+});
+
+// SM25: Auto-refresh trigger, _liveOnly promotion, default idle auto-reconnect & active-tab badge contracts
+test("SM25: shouldAutoRefreshSessions 150-step fuzz and 4-surface rename sync host contracts", () => {
+  const rng = makeRng(202612102);
+  for (let step = 0; step < 150; step++) {
+    const hasUnresolvedTurn = rng() < 0.35;
+    const fpChanged = rng() < 0.4;
+    const age = Math.floor(rng() * 90000);
+    const prepared = hasUnresolvedTurn
+      ? [{ id: "live:t9", machine: "", _liveOnly: true }]
+      : [{ id: "real-1", machine: "", _liveOnly: false }];
+    const liveMap = new Map([
+      ["live:t9", { address: "t9", turn: hasUnresolvedTurn ? 2 : 0 }],
+      ["real-1", { address: "t1", turn: 1 }],
+    ]);
+    const res = shouldAutoRefreshSessions({
+      prepared,
+      liveMap,
+      cacheTs: 100000,
+      nowMs: 100000 + age,
+      swrMs: 15000,
+      fpChanged,
+    });
+    if (hasUnresolvedTurn && age >= 3000) {
+      assert.equal(res.refresh, true, `step ${step}: unresolved live turn>0 must auto-refresh once age>=3s`);
+    } else if (fpChanged && age >= 15000) {
+      assert.equal(res.refresh, true, `step ${step}: fpChanged + stale cache must auto-refresh`);
+    } else if (age >= 60000) {
+      assert.equal(res.refresh, true, `step ${step}: 60s periodic O(1) check must trigger`);
+    } else {
+      assert.equal(res.refresh, false, `step ${step}: fresh healthy state must not spam refreshes`);
+    }
+  }
+
+  const smSrc = fs.readFileSync(new URL("../overlay/mods/session-manager/main.js", import.meta.url), "utf8");
+  assert.ok(
+    smSrc.includes("cacheState.pinnedTermLinks instanceof Map")
+    && smSrc.includes("cacheState.optimisticTabTitles instanceof Map"),
+    "cacheState must defensively hydrate pinnedTermLinks and optimisticTabTitles Maps across hot-reloads",
+  );
+  assert.ok(smSrc.includes("${t.turn ?? 0}:${t.title ?? \"\"}"), "terminalFingerprint must include t.turn and t.title");
+  assert.ok(smSrc.includes("shouldAutoRefreshSessions("), "5s timer must auto-refresh stale cache / unresolved live turns");
+  assert.ok(smSrc.includes("this.renameAutoReconnect = canAuto;"), "startRename must default renameAutoReconnect=true for idle resumable live CLI");
+  assert.ok(smSrc.includes("pinnedLinks: cacheState.pinnedTermLinks"), "rebuildPrepared must pass pinnedLinks into reconcileLiveTerminals");
+  assert.ok(smSrc.includes("optimisticTabTitles: cacheState.optimisticTabTitles"), "rebuildPrepared must pass optimisticTabTitles into reconcileLiveTerminals");
+  assert.ok(smSrc.includes("当前标签页"), "detailPanel must highlight active tab session to prevent same-dir confusion");
 });

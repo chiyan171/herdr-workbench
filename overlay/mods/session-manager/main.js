@@ -18,7 +18,7 @@ import {
   mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine,
   partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, prepareSessions,
   projectLabel, reconcileLiveTerminals, resolveActiveProjectDir, resolveRestoreTarget,
-  resolveSessionTitle, sessionItemKey, shellJoin, terminalStatusState, toggleBatchKey,
+  resolveSessionTitle, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey,
 } from "./core.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -44,6 +44,8 @@ if (!(cacheState.remoteHomes instanceof Map)) cacheState.remoteHomes = new Map()
 if (!(cacheState.remoteStatus instanceof Map)) cacheState.remoteStatus = new Map();
 if (!(cacheState.machineInFlight instanceof Map)) cacheState.machineInFlight = new Map();
 if (!(cacheState.diskHydratedMachines instanceof Set)) cacheState.diskHydratedMachines = new Set();
+if (!(cacheState.pinnedTermLinks instanceof Map)) cacheState.pinnedTermLinks = new Map();
+if (!(cacheState.optimisticTabTitles instanceof Map)) cacheState.optimisticTabTitles = new Map();
 if (typeof cacheState.ts !== "number") cacheState.ts = 0;
 if (typeof cacheState.source !== "string") cacheState.source = "";
 if (typeof cacheState.diskLoaded !== "boolean") cacheState.diskLoaded = false;
@@ -249,12 +251,25 @@ export default class SessionManager extends View {
 
     this.ensureLoaded(cx, { force: false });
     cx.timer.every(5000, (cx) => {
-      // Only invalidate & notify when live terminals, tab titles, or remote machine states actually changed
+      // Rebuild immediately when live terminals, turns, or tab titles change, AND auto-refresh disk index
+      // via O(1) fingerprint check (~1.5ms when clean) so new turn>0 sessions never stay trapped as live:*.
       const fp = this.terminalFingerprint();
-      if (fp !== this.lastTermFp) {
+      const fpChanged = fp !== this.lastTermFp;
+      if (fpChanged) {
         this.lastTermFp = fp;
         this.rebuildPrepared({ broadcast: false });
         cx.notify();
+      }
+      const auto = shouldAutoRefreshSessions({
+        prepared: this.prepared,
+        liveMap: this.liveCache.map,
+        cacheTs: cacheState.ts || 0,
+        nowMs: Date.now(),
+        swrMs: SWR_COOLDOWN_MS,
+        fpChanged,
+      });
+      if (auto.refresh) {
+        this.ensureLoaded(cx, { force: auto.force, silent: true });
       }
       const mfp = machinesFingerprint(machines() ?? []);
       if (mfp !== this.lastMachineFp) this.lastMachineFp = mfp;
@@ -286,11 +301,22 @@ export default class SessionManager extends View {
       spacesList: spaces() ?? [],
       homeDir: home(),
       includeRemote: true,
+      pinnedLinks: cacheState.pinnedTermLinks,
+      optimisticTabTitles: cacheState.optimisticTabTitles,
     });
     this.prepared = prepareSessions(rec.sessions, this.parkedDb, home(), rec.liveTabTitles);
     this.sessionsByKey = new Map(this.prepared.map((s) => [sessionItemKey(s), s]));
     this.knownIdSet = new Set(this.prepared.map((s) => liveSessionKey(s.machine, s.id)));
     this.tabIdBySessionId = rec.tabIdBySessionId;
+    // If detailKey was pointing to a synthetic live:<addr> that just promoted to a real disk session, migrate seamlessly
+    if (this.detailKey && !this.sessionsByKey.has(this.detailKey)) {
+      const mLive = /:live:(.+)$/.exec(this.detailKey);
+      const promotedLk = mLive?.[1] ? cacheState.pinnedTermLinks.get(mLive[1]) : null;
+      if (promotedLk) {
+        const promoted = this.prepared.find((x) => !x._liveOnly && liveSessionKey(x.machine, x.id) === promotedLk);
+        if (promoted) this.detailKey = sessionItemKey(promoted);
+      }
+    }
     const fp = this.terminalFingerprint();
     this.lastTermFp = fp;
     this.liveCache = { fp, map: rec.liveMap, key: [...rec.liveMap.keys()].sort().join(",") };
@@ -311,7 +337,7 @@ export default class SessionManager extends View {
       if (!t || (t.state && t.state !== "live")) continue;
       const fa = t.foreground?.argv;
       const ns = t.program?.shell === false && Array.isArray(t.argv) ? t.argv.join("\x1f") : "";
-      s += `${t.address ?? t.id ?? ""}:${t.program?.key ?? t.agent ?? ""}:${terminalStatusState(t)}:${t.cwd ?? ""}:${Array.isArray(fa) ? fa.join("\x1f") : ""}:${ns}|`;
+      s += `${t.address ?? t.id ?? ""}:${t.program?.key ?? t.agent ?? ""}:${terminalStatusState(t)}:${t.turn ?? 0}:${t.title ?? ""}:${t.cwd ?? ""}:${Array.isArray(fa) ? fa.join("\x1f") : ""}:${ns}|`;
     }
     const spList = spaces() ?? [];
     for (let i = 0; i < spList.length; i++) {
@@ -503,7 +529,7 @@ export default class SessionManager extends View {
     }
   }
 
-  ensureLoaded(cx, { force = false, notifyUser = false } = {}) {
+  ensureLoaded(cx, { force = false, notifyUser = false, silent = false } = {}) {
     if (checking()) return;
     cx.spawn(async (cx) => {
       await cx.sleep(0);
@@ -591,9 +617,11 @@ export default class SessionManager extends View {
         })().finally(() => { cacheState.inFlight = null; });
       }
 
-      this.syncing = true;
-      this.error = null;
-      cx.notify();
+      if (!silent || !this.sessions.length) {
+        this.syncing = true;
+        this.error = null;
+        cx.notify();
+      }
       try {
         this.sessions = await cacheState.inFlight;
         this.rebuildPrepared({ broadcast: true });
@@ -1195,7 +1223,16 @@ export default class SessionManager extends View {
   startRename(s, cx) {
     this.activeMenuKey = null;
     this.renaming = s;
-    this.renameAutoReconnect = false;
+    const m = normalizeMachine(s?.machine);
+    const lk = s ? liveSessionKey(m, s.id) : "";
+    const term = lk ? (this.liveCache.map.get(lk) || (!m ? this.liveCache.map.get(s.id) : null)) : null;
+    const canAuto = Boolean(
+      term
+      && !isTerminalBusy(term)
+      && ((!s._liveOnly && Array.isArray(s.resume_command) && s.resume_command.length > 0)
+        || (s._liveOnly && Number(term.turn) > 0)),
+    );
+    this.renameAutoReconnect = canAuto;
     this.renameInput.set_value(s.title || "");
     this.renameInput.focus();
     cx.notify();
@@ -1214,10 +1251,17 @@ export default class SessionManager extends View {
     const updatedTitle = next ? cleanSessionTitle(next, next) : restoredDefault;
 
     // Sync open Herdr tab(s) immediately -> updates BOTH top tab bar (tabs-names) AND left Agents sidebar (mark-agents-unread)!
-    const lk = liveSessionKey(s.machine, s.id);
-    const tabIds = [...(this.tabIdBySessionId.get(lk) || (!normalizeMachine(s.machine) ? this.tabIdBySessionId.get(s.id) : null) || [])];
+    const m = normalizeMachine(s.machine);
+    const lk = liveSessionKey(m, s.id);
+    const liveTermBefore = this.liveCache.map.get(lk) || (!m ? this.liveCache.map.get(s.id) : null) || null;
+    const liveAddr = String(liveTermBefore?.address ?? liveTermBefore?.id ?? s._terminalAddr ?? "");
+    if (!s._liveOnly && liveAddr) {
+      cacheState.pinnedTermLinks.set(liveAddr, lk);
+    }
+    const tabIds = [...(this.tabIdBySessionId.get(lk) || (!m ? this.tabIdBySessionId.get(s.id) : null) || [])];
     if (s._tabId && !tabIds.includes(s._tabId)) tabIds.push(s._tabId);
     const prevTabNames = [];
+    const nowTs = Date.now();
     if (tabIds.length) {
       const tabById = new Map();
       for (const sp of spaces() ?? []) {
@@ -1226,6 +1270,7 @@ export default class SessionManager extends View {
       for (const tid of tabIds) {
         const tb = tabById.get(tid);
         if (tb) prevTabNames.push({ id: tid, name: tb.name || "" });
+        cacheState.optimisticTabTitles.set(tid, { name: updatedTitle, at: nowTs });
         run("tab.rename", { id: tid, name: updatedTitle });
       }
     }
@@ -1241,14 +1286,78 @@ export default class SessionManager extends View {
     cx.notify();
 
     if (s._liveOnly) {
-      notify({ title: "会话管理", body: `已同步更新运行中会话标题：${updatedTitle}`, level: "success", timeout: 2200 });
+      const hasTurns = Number(liveTermBefore?.turn) > 0;
+      if (!hasTurns || !liveAddr || m) {
+        notify({ title: "会话管理", body: `已同步更新标签与左侧栏标题：${updatedTitle}`, level: "success", timeout: 2400 });
+        return;
+      }
+      // _liveOnly with turn > 0 means the CLI already persisted to disk but cache.json hadn't indexed it yet:
+      // promote to real UUID via session-index.mjs, then persist native title + optional idle CLI reconnect!
+      cx.spawn(async (cx) => {
+        try {
+          const node = await findNode();
+          if (node) {
+            const outFile = cachePath();
+            const args = [`${appHome()}/mods/session-manager/session-index.mjs`, outFile, "2000", "--force"];
+            if (this.includeHidden) args.push("--include-hidden");
+            const r = await exec(node, args, { timeout: 15000 }).catch(() => ({ code: 1 }));
+            if (r.code === 0) {
+              try {
+                const data = JSON.parse(await readFile(outFile, "utf8"));
+                const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((x) => ({ ...x, machine: "" }));
+                cacheState.byMachine.set("", list);
+                cacheState.ts = Number(data?.ts) || Date.now();
+                this.sessions = mergeMachineCaches();
+                this.rebuildPrepared({ broadcast: true });
+              } catch {}
+            }
+          }
+          const promotedLk = cacheState.pinnedTermLinks.get(liveAddr);
+          const real = promotedLk
+            ? this.prepared.find((x) => !x._liveOnly && liveSessionKey(x.machine, x.id) === promotedLk)
+            : null;
+          if (!real) {
+            notify({ title: "会话管理", body: `已同步更新标签与左侧栏标题：${updatedTitle}`, level: "success", timeout: 2400 });
+            return;
+          }
+          const rawReal = this.findRawSession(real);
+          if (rawReal) {
+            rawReal.db_title = next ? updatedTitle : "";
+            rawReal.title = updatedTitle;
+            rawReal._hasCustomTitle = Boolean(next);
+            if (next) rawReal.is_empty = false;
+            cacheState.sessions = this.sessions;
+          }
+          if (this.detailKey === sessionItemKey(s)) this.detailKey = sessionItemKey(real);
+          this.rebuildPrepared({ broadcast: true });
+          cx.notify();
+          const { ok, res } = await this.runSessionOp("rename", {
+            items: [{ agent: real.agent, id: real.id, directory: real.directory, machine: normalizeMachine(real.machine) }],
+            title: next,
+          }, null, cx, { silent: true });
+          if (ok && autoReconnect && Array.isArray(real.resume_command) && real.resume_command.length > 0) {
+            this.reconnectLiveSession(real, cx, { fromRename: true });
+            return;
+          }
+          if (ok) {
+            notify({
+              title: "会话管理",
+              body: res?.nativeLiveApi
+                ? `已同步更新标题（标签/左侧栏与 CLI 实时同步）：${updatedTitle}`
+                : `已更新标题并同步标签/左侧栏与 CLI 磁盘记录：${updatedTitle}`,
+              level: "success",
+              timeout: 3000,
+            });
+          }
+        } catch {}
+      });
       return;
     }
 
     cx.spawn(async (cx) => {
-      const { ok, res } = await this.runSessionOp("rename", { items: [{ agent: s.agent, id: s.id, directory: s.directory, machine: normalizeMachine(s.machine) }], title: next }, null, cx, { silent: true });
+      const { ok, res } = await this.runSessionOp("rename", { items: [{ agent: s.agent, id: s.id, directory: s.directory, machine: m }], title: next }, null, cx, { silent: true });
       if (ok) {
-        const isLiveSession = tabIds.length > 0 || this.liveCache.map.has(lk) || (!normalizeMachine(s.machine) && this.liveCache.map.has(s.id));
+        const isLiveSession = tabIds.length > 0 || this.liveCache.map.has(lk) || (!m && this.liveCache.map.has(s.id));
         if (autoReconnect && isLiveSession && Array.isArray(s.resume_command) && s.resume_command.length > 0) {
           this.reconnectLiveSession(s, cx, { fromRename: true });
           return;
@@ -1260,7 +1369,10 @@ export default class SessionManager extends View {
           : `已更新标题并写入 ${agentMeta(s.agent).label} 原生记录：${updatedTitle}`;
         notify({ title: "会话管理", body: msg, level: "success", timeout: 3200 });
       } else {
-        for (const prev of prevTabNames) run("tab.rename", { id: prev.id, name: prev.name });
+        for (const prev of prevTabNames) {
+          cacheState.optimisticTabTitles.set(prev.id, { name: prev.name, at: Date.now() });
+          run("tab.rename", { id: prev.id, name: prev.name });
+        }
         if (raw && prevSnapshot) {
           raw.db_title = prevSnapshot.db_title;
           raw.title = prevSnapshot.title;
@@ -1354,6 +1466,9 @@ export default class SessionManager extends View {
     const isChecked = this.batchMode && this.selectedKeys.has(itemKey);
     const isDetailSelected = !this.batchMode && this.detailKey === itemKey;
     const isActionTarget = !this.batchMode && this.activeMenuKey === itemKey;
+    const rowLk = liveSessionKey(s.machine, s.id);
+    const rowTabs = this.tabIdBySessionId.get(rowLk) || (!normalizeMachine(s.machine) ? this.tabIdBySessionId.get(s.id) : null) || [];
+    const isCurrentTab = Boolean(this._activeTabId && (rowTabs.includes(this._activeTabId) || s._tabId === this._activeTabId));
 
     return h_flex().w_full().min_w(0).overflow_hidden().h(ROW_H).flex_none()
       .pl(row.indent ? 20 : 8).pr(8).gap(8).items_center().rounded(7).cursor_pointer()
@@ -1368,6 +1483,7 @@ export default class SessionManager extends View {
         .child(h_flex().w_full().min_w(0).gap(5).items_center()
           .when(row.live, (e) => e.child(div().flex_none().w(7).h(7).rounded(4).bg(t.ansi2)))
           .when(!row.live && s.parked, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.blocked)))
+          .when(isCurrentTab, (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(t.accent, "24")).text_size(9).font_semibold().text_color(t.accent).child("当前")))
           .when(Boolean(s.pinned), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("★")))
           .when(Boolean(s.archived || s.hidden), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(t.raised).text_size(9).text_color(t.dim).child("归档")))
           .when(Boolean(s.is_scheduled), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(t.blocked, "1e")).text_size(9).text_color(t.blocked).child("定时")))
@@ -1753,6 +1869,7 @@ export default class SessionManager extends View {
         .when(Boolean(sMachine), (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "1c")).text_size(10).font_medium().text_color(t.accent).child(sMachine)))
         .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
         .when(isLive, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.ansi2, "20")).text_size(10).text_color(t.ansi2).child("运行中")))
+        .when(Boolean(this._activeTabId && ((this.tabIdBySessionId.get(sLiveKey) || (!sMachine ? this.tabIdBySessionId.get(s.id) : null) || []).includes(this._activeTabId) || s._tabId === this._activeTabId)), (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "24")).text_size(10).font_semibold().text_color(t.accent).child("当前标签页")))
         .when(!isLive && s.parked, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "20")).text_size(10).text_color(t.blocked).child("已停靠")))
         .when(isArch, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("已归档")))
         .child(div().flex_1())
@@ -1784,6 +1901,7 @@ export default class SessionManager extends View {
     const lay = computeSessionLayout(wide, this.leftWidth, this.detailWidth);
     const { isWide, isThreePane } = lay;
     const activeSpNow = (spaces() ?? []).find((s) => s.active) || null;
+    this._activeTabId = (activeSpNow?.tabs ?? []).find((tb) => tb.active)?.id || "";
     const curHostMachine = normalizeMachine(activeSpNow?.machine);
     if (curHostMachine !== this.selectedMachine || curHostMachine !== this.lastHostMachine) {
       this.lastHostMachine = curHostMachine;
@@ -2099,7 +2217,11 @@ export default class SessionManager extends View {
         const guardOverlay = (cx) => { this.overlayClickGuardUntil = Date.now() + 240; cx.stop_propagation(); };
         const renMachine = normalizeMachine(this.renaming.machine);
         const renTerm = liveMap.get(liveSessionKey(renMachine, this.renaming.id)) || (!renMachine ? liveMap.get(this.renaming.id) : null);
-        const renCanOffer = Boolean(renTerm && !this.renaming._liveOnly && Array.isArray(this.renaming.resume_command) && this.renaming.resume_command.length > 0);
+        const renCanOffer = Boolean(
+          renTerm
+          && ((!this.renaming._liveOnly && Array.isArray(this.renaming.resume_command) && this.renaming.resume_command.length > 0)
+            || (this.renaming._liveOnly && Number(renTerm.turn) > 0)),
+        );
         const renBusy = renTerm ? isTerminalBusy(renTerm) : false;
         return e.child(div().id("sm-rename-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000028")
           .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.renaming = null; this.renameAutoReconnect = false; cx.notify(); })

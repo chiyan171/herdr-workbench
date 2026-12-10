@@ -12,7 +12,7 @@ import {
   appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, writeTextFile,
 } from "herdr";
 import {
-  buildPromptPlan, computePromptLayout, extractVariables, inferLang, isRowMenuBadgeHit,
+  applyPromptUsageBump, buildPromptPlan, computePromptLayout, extractVariables, inferLang, isRowMenuBadgeHit,
   mergeUndoState, nextPromptId, normalizePrompt, normalizeStore, preparePrompts,
   renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
 } from "./core.js";
@@ -65,7 +65,7 @@ export default class PromptManager extends View {
     this.categoryId = "__ALL__";
     this.tagFilter = null;
     this.langFilter = null; // null | bilingual | zh | en
-    this.sortBy = "smart"; // smart | used | recent
+    this.sortBy = "used"; // used (count DESC) | smart (pinned first) | recent (updated DESC)
     this.query = "";
 
     this.detailId = null;
@@ -129,6 +129,10 @@ export default class PromptManager extends View {
     if (checking()) return;
 
     this.loadStore(cx);
+    cx.timer.every(1200, (cx) => {
+      const sr = shared("prompt-manager.rev");
+      if (sr?.rev && sr.rev > this.rev) this.syncFromSharedRev(sr, cx, { fromRender: false });
+    });
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
@@ -154,6 +158,25 @@ export default class PromptManager extends View {
     for (const inp of this.varSlotInputs) inp?.release?.();
     this.varSlotInputs = [];
     this.varSlotNames = [];
+  }
+
+  syncFromSharedRev(sharedRev, cx, { fromRender = false } = {}) {
+    if (!sharedRev?.rev || sharedRev.rev <= this.rev) return false;
+    if (cacheState.store && cacheState.rev >= sharedRev.rev) {
+      this.store = normalizeStore(cacheState.store);
+      this.prepared = preparePrompts(this.store);
+      this.byId = new Map(this.prepared.items.map((x) => [x.id, x]));
+      this.rev = cacheState.rev;
+      this.planCache = null;
+      if (!fromRender) cx.notify();
+      return true;
+    }
+    if (!this.syncing && !checking()) {
+      this.rev = sharedRev.rev;
+      cx.spawn(async (cx2) => { await cx2.sleep(0); this.loadStore(cx2); });
+      return true;
+    }
+    return false;
   }
 
   rebuildPrepared({ broadcast = false } = {}) {
@@ -216,7 +239,13 @@ export default class PromptManager extends View {
     this.saveQueue = next.catch(() => {});
     cx.spawn(async (cx) => {
       const res = await next;
-      if (!res?.ok) {
+      if (res?.ok) {
+        if (!checking()) {
+          cacheState.rev = Math.max(this.rev, cacheState.rev || 0) + 1;
+          this.rev = cacheState.rev;
+          setShared("prompt-manager.rev", { rev: cacheState.rev, at: Date.now(), saved: true });
+        }
+      } else {
         notify({ title: "Prompt 库保存失败", body: res?.error || "未知错误", level: "error" });
         if (onRollback) {
           onRollback();
@@ -364,16 +393,17 @@ export default class PromptManager extends View {
   }
 
   bumpUsage(p, cx) {
-    const raw = this.store.prompts.find((x) => x.id === p.id);
-    if (!raw) return;
-    raw.use_count = (raw.use_count || 0) + 1;
-    raw.last_used_at = Date.now();
+    if (!p?.id) return false;
+    const prevStore = JSON.parse(JSON.stringify(this.store));
+    const res = applyPromptUsageBump(this.store, p.id, Date.now());
+    if (!res.ok) return false;
     this.rebuildPrepared({ broadcast: true });
-    this.persistStoreSilent(cx);
+    this.persistStoreSilent(cx, () => { this.store = prevStore; });
+    return true;
   }
 
   copyPrompt(p, cx, { useActiveVariant = true } = {}) {
-    const text = useActiveVariant ? this.getRenderedText(p) : (p.prompt || "");
+    const text = (useActiveVariant ? this.getRenderedText(p) : (p.prompt || "")) || (p.variants?.[0]?.text || "") || p.title || "";
     if (!text) return;
     cx.write_to_clipboard(text);
     this.bumpUsage(p, cx);
@@ -383,7 +413,7 @@ export default class PromptManager extends View {
   }
 
   pasteToTerminal(p, cx, { useActiveVariant = true } = {}) {
-    const text = useActiveVariant ? this.getRenderedText(p) : (p.prompt || "");
+    const text = (useActiveVariant ? this.getRenderedText(p) : (p.prompt || "")) || (p.variants?.[0]?.text || "") || p.title || "";
     if (!text) return;
     cx.write_to_clipboard(text);
     this.bumpUsage(p, cx);
@@ -998,6 +1028,7 @@ export default class PromptManager extends View {
           .on_click((_e, cx) => { this.detailId = null; cx.notify(); }).child("← 返回列表")))
         .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "1e")).text_size(10).font_medium().text_color(t.accent).child(p.id))
         .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(p._catLabel))
+        .when(p.use_count > 0, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "16")).text_size(10).font_medium().text_color(t.accent).child(`已用 ${p.use_count} 次`)))
         .when(p.archived, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("已归档")))
         .child(div().flex_1())
         .when(isThreePane, (e) => e.child(div().id("pm-d-close").px(5).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1067,16 +1098,7 @@ export default class PromptManager extends View {
   render(cx) {
     const sharedRev = shared("prompt-manager.rev");
     if (sharedRev?.rev && sharedRev.rev > this.rev) {
-      if (cacheState.store && cacheState.rev >= sharedRev.rev) {
-        this.store = normalizeStore(cacheState.store);
-        this.prepared = preparePrompts(this.store);
-        this.byId = new Map(this.prepared.items.map((x) => [x.id, x]));
-        this.rev = cacheState.rev;
-        this.planCache = null;
-      } else if (!this.syncing && !checking()) {
-        this.rev = sharedRev.rev;
-        cx.spawn(async (cx) => { await cx.sleep(0); this.loadStore(cx); });
-      }
+      this.syncFromSharedRev(sharedRev, cx, { fromRender: true });
     }
     const t = theme();
     const zoom = Number(settings()?.zoom) || 1;
@@ -1152,8 +1174,8 @@ export default class PromptManager extends View {
           .child(Input.new(this.searchInput).flex_1().min_w(0).text_size(12).text_color(t.foreground))
           .when(Boolean(this.query), (x) => x.child(div().id("pm-q-clr").flex_none().px(3).text_size(11).text_color(t.dim).cursor_pointer()
             .on_click((_e, cx) => { this.searchInput.set_value(""); this.query = ""; this.planCache = null; cx.notify(); }).child("✕"))))
-        .child(pill("pm-sort", this.sortBy === "smart" ? "智能" : this.sortBy === "used" ? "最常用" : "最新", false, () => {
-          this.sortBy = this.sortBy === "smart" ? "used" : this.sortBy === "used" ? "recent" : "smart";
+        .child(pill("pm-sort", this.sortBy === "used" ? "按次数" : this.sortBy === "smart" ? "置顶优先" : "最新", false, () => {
+          this.sortBy = this.sortBy === "used" ? "smart" : this.sortBy === "smart" ? "recent" : "used";
           this.planCache = null;
         })))
       // Fixed-height Batch Toolbar (Zero-CLS!)

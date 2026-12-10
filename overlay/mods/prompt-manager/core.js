@@ -657,13 +657,24 @@ function hasTag(tags, tagFilter) {
   return false;
 }
 
+export function applyPromptUsageBump(store, id, now = Date.now()) {
+  if (!store || !Array.isArray(store.prompts) || !id) return { ok: false };
+  const target = store.prompts.find((x) => x && x.id === id);
+  if (!target) return { ok: false };
+  const prevCount = Number(target.use_count);
+  target.use_count = (Number.isFinite(prevCount) && prevCount > 0 ? Math.floor(prevCount) : 0) + 1;
+  const ts = Number(now);
+  target.last_used_at = Number.isFinite(ts) && ts > 0 ? Math.max(ts, Number(target.last_used_at) || 0) : Date.now();
+  return { ok: true, id: target.id, use_count: target.use_count, last_used_at: target.last_used_at };
+}
+
 export function buildPromptPlan(prepared, {
   scope = "all",
   categoryId = "__ALL__",
   tagFilter = null,
   langFilter = null,
   query = "",
-  sortBy = "smart",
+  sortBy = "used",
 } = {}) {
   const all = prepared?.items ?? [];
   const index = prepared?._index;
@@ -684,7 +695,7 @@ export function buildPromptPlan(prepared, {
 
   if (index && all.length === index.itemCount) {
     const scopeKey = scope === "archived" || scope === "pinned" || scope === "recent" || scope === "principles" ? scope : "all";
-    const sortKey = sortBy === "used" ? "used" : sortBy === "recent" ? "recent" : (scopeKey === "recent" ? "recent_used" : "smart");
+    const sortKey = sortBy === "smart" ? "smart" : sortBy === "recent" ? "recent" : sortBy === "recent_used" ? "recent_used" : "used";
     const scopeCategoryFacets = scopeKey === "archived" ? index.archivedCategoryFacets : index.categoryFacets;
     const hasCat = Boolean(categoryId && categoryId !== "__ALL__");
     const hasTagF = Boolean(tagFilter);
@@ -881,7 +892,7 @@ export function buildPromptPlan(prepared, {
     filtered.push(p);
   }
 
-  const fallbackSortKey = sortBy === "used" ? "used" : sortBy === "recent" ? "recent" : (scope === "recent" ? "recent_used" : "smart");
+  const fallbackSortKey = sortBy === "smart" ? "smart" : sortBy === "recent" ? "recent" : sortBy === "recent_used" ? "recent_used" : "used";
   filtered.sort(sortComparator(fallbackSortKey));
 
   const categoryFacets = categories.map((c) => {

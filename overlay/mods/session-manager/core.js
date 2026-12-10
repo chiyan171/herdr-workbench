@@ -914,10 +914,59 @@ function stripTabSpaceSuffix(rawTitle) {
   return idx > 2 ? s.slice(0, idx).trim() : s;
 }
 
-// Reconcile ALL live local Herdr Agent terminals against persisted sessions:
-//   Pass 1: exact argv ID match (--resume / --conversation / --session)
-//   Pass 2: 1-to-1 fuzzy match for freshly-created bare CLI sessions (e.g. `codex`/`agy` with no --resume)
-//   Pass 3: synthesize live-only entries for brand-new unpersisted sessions (e.g. turn:0 before disk flush)
+export function collectCandidateTitles(session) {
+  const out = [];
+  const seen = new Set();
+  const push = (raw, isPreview = false) => {
+    const cleaned = cleanSessionTitle(raw || "", "").toLowerCase();
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    out.push({ text: cleaned, isPreview });
+  };
+  if (session) {
+    push(session.db_title, false);
+    push(session.title, false);
+    push(session.original_title, false);
+    push(session.preview, true);
+  }
+  return out;
+}
+
+// Decide whether background O(1) session-index refresh should run from the 5s timer.
+export function shouldAutoRefreshSessions({
+  prepared = [],
+  liveMap = null,
+  cacheTs = 0,
+  nowMs = Date.now(),
+  swrMs = 15000,
+  fpChanged = false,
+} = {}) {
+  const age = nowMs - (Number(cacheTs) || 0);
+  if (Array.isArray(prepared) && liveMap instanceof Map && age >= 3000) {
+    for (let i = 0; i < prepared.length; i++) {
+      const s = prepared[i];
+      if (!s?._liveOnly) continue;
+      const lk = liveSessionKey(s.machine, s.id);
+      const term = liveMap.get(lk) || (!normalizeMachine(s.machine) ? liveMap.get(s.id) : null);
+      if (term && Number(term.turn) > 0) {
+        return { refresh: true, force: false, reason: "unresolved-live-turn" };
+      }
+    }
+  }
+  if (fpChanged && age >= swrMs) {
+    return { refresh: true, force: false, reason: "terminal-changed" };
+  }
+  if (age >= 60000) {
+    return { refresh: true, force: false, reason: "periodic" };
+  }
+  return { refresh: false, force: false, reason: "fresh" };
+}
+
+// Reconcile ALL live Herdr Agent terminals against persisted sessions:
+//   Pass 1:   exact argv ID match (--resume / --conversation / --session)
+//   Pass 1.5: sticky pinnedLinks preservation (renaming a session/tab NEVER detaches a live terminal)
+//   Pass 2:   1-to-1 multi-candidate title & timestamp-proximity match for bare CLI sessions
+//   Pass 3:   synthesize live-only entries for brand-new unpersisted sessions (e.g. turn:0 before disk flush)
 export function reconcileLiveTerminals({
   sessions = [],
   terminalsList = [],
@@ -926,13 +975,20 @@ export function reconcileLiveTerminals({
   homeDir = "",
   nowMs = Date.now(),
   includeRemote = false,
+  pinnedLinks = null,
+  optimisticTabTitles = null,
 } = {}) {
   const list = Array.isArray(sessions) ? sessions.slice() : [];
   const terms = Array.isArray(terminalsList) ? terminalsList : [];
   const knownKeys = new Set();
+  const sessionByLiveKey = new Map();
   for (let i = 0; i < list.length; i++) {
     const s = list[i];
-    if (s?.id) knownKeys.add(liveSessionKey(s.machine, s.id));
+    if (s?.id) {
+      const lk = liveSessionKey(s.machine, s.id);
+      knownKeys.add(lk);
+      if (!sessionByLiveKey.has(lk)) sessionByLiveKey.set(lk, s);
+    }
   }
 
   const paneByTerm = new Map();
@@ -945,7 +1001,15 @@ export function reconcileLiveTerminals({
     const sp = spacesList[i];
     for (let j = 0; j < (sp?.tabs?.length ?? 0); j++) {
       const tb = sp.tabs[j];
-      if (tb?.id) tabById.set(tb.id, tb);
+      if (!tb?.id) continue;
+      let eff = tb;
+      if (optimisticTabTitles instanceof Map) {
+        const opt = optimisticTabTitles.get(tb.id);
+        if (opt && (nowMs - (Number(opt.at) || 0)) < 10000) {
+          eff = { ...tb, name: opt.name, named: Boolean(opt.name) };
+        }
+      }
+      tabById.set(tb.id, eff);
     }
   }
 
@@ -954,12 +1018,22 @@ export function reconcileLiveTerminals({
   const tabIdBySessionId = new Map();
   const matchedAddrs = new Set();
   const claimedKeys = new Set();
+  const liveAddrs = new Set();
+  for (let i = 0; i < terms.length; i++) {
+    const t = terms[i];
+    if (!t || (t.state && t.state !== "live")) continue;
+    const addr = String(t.address ?? t.id ?? "");
+    if (addr) liveAddrs.add(addr);
+  }
 
-  const linkTerm = (liveKey, term) => {
+  const linkTerm = (liveKey, term, { persistPin = true } = {}) => {
     const addr = String(term.address ?? term.id ?? "");
     if (!liveMap.has(liveKey)) liveMap.set(liveKey, term);
     if (addr) matchedAddrs.add(addr);
     claimedKeys.add(liveKey);
+    if (persistPin && pinnedLinks instanceof Map && addr && !liveKey.endsWith(`live:${addr}`) && !liveKey.startsWith("live:")) {
+      pinnedLinks.set(addr, liveKey);
+    }
     const pane = paneByTerm.get(addr);
     const tb = pane ? tabById.get(pane.tab) : null;
     if (tb?.id) {
@@ -978,6 +1052,27 @@ export function reconcileLiveTerminals({
     linkTerm(lk, term);
   }
 
+  // Pass 1.5: sticky pinnedLinks preservation (renaming a session or tab NEVER detaches its live terminal)
+  if (pinnedLinks instanceof Map && pinnedLinks.size > 0) {
+    for (let i = 0; i < terms.length; i++) {
+      const t = terms[i];
+      if (!t || (t.state && t.state !== "live")) continue;
+      const addr = String(t.address ?? t.id ?? "");
+      if (!addr || matchedAddrs.has(addr)) continue;
+      const tm = extractTerminalMachine(t);
+      if (!includeRemote && tm) continue;
+      const prevLk = pinnedLinks.get(addr);
+      if (!prevLk || claimedKeys.has(prevLk)) continue;
+      const s = sessionByLiveKey.get(prevLk);
+      if (!s || s._liveOnly || s.archived || s.hidden) continue;
+      const agent = inferAgentFromTerminal(t, { allowRemote: includeRemote });
+      if (!agent) continue;
+      if (normalizeMachine(s.machine) !== tm) continue;
+      if (String(s.agent || "").toLowerCase() !== agent) continue;
+      linkTerm(prevLk, t);
+    }
+  }
+
   // Pass 2 & Pass 3: freshly launched Agent terminals without explicit session ID in argv
   const unmatchedAgentTerms = [];
   for (let i = 0; i < terms.length; i++) {
@@ -994,15 +1089,22 @@ export function reconcileLiveTerminals({
     const normCwd = normalizeDir(pane?.cwd || t.cwd || "");
     const rawTabTitle = tb?.named && tb.name ? tb.name : "";
     const rawTermTitle = pane?.title || t.title || "";
-    const cleanLiveTitle = cleanSessionTitle(stripTabSpaceSuffix(rawTabTitle), "")
-      || cleanSessionTitle(stripTabSpaceSuffix(rawTermTitle), "");
-    unmatchedAgentTerms.push({ term: t, addr, machine: tm, agent, pane, tb, normCwd, cleanLiveTitle, rawTabTitle });
+    const cleanTabTitle = cleanSessionTitle(stripTabSpaceSuffix(rawTabTitle), "");
+    const cleanTermTitle = cleanSessionTitle(stripTabSpaceSuffix(rawTermTitle), "");
+    const cleanLiveTitle = cleanTabTitle || cleanTermTitle;
+    const liveTitles = [];
+    for (const cand of [cleanTermTitle, cleanTabTitle]) {
+      const low = cand.toLowerCase();
+      if (low && !liveTitles.includes(low)) liveTitles.push(low);
+    }
+    unmatchedAgentTerms.push({ term: t, addr, machine: tm, agent, pane, tb, normCwd, cleanLiveTitle, rawTabTitle, liveTitles });
   }
 
   const SIX_HOURS_MS = 6 * 3600 * 1000;
+  const TWO_MINUTES_MS = 2 * 60 * 1000;
   for (let i = 0; i < unmatchedAgentTerms.length; i++) {
     const u = unmatchedAgentTerms[i];
-    const titleLow = u.cleanLiveTitle.toLowerCase();
+    const termRefMs = Number(u.term.status_ms) || Number(u.term.created_ms) || 0;
     let bestMatch = null;
     let bestScore = -1;
 
@@ -1019,14 +1121,31 @@ export function reconcileLiveTerminals({
       const relatedDir = exactDir || Boolean(u.normCwd && sDir && (isDirMatch(sDir, u.normCwd, homeDir) || isDirMatch(u.normCwd, sDir, homeDir)));
       if (!relatedDir) continue;
 
-      const sTitle = cleanSessionTitle(s.db_title || s.title || s.original_title || "", "").toLowerCase();
+      const sTitles = collectCandidateTitles(s);
       const ts = parseSessionTimeMs(s);
       const recent = ts > 0 && (nowMs - ts) <= SIX_HOURS_MS;
 
       let score = -1;
-      if (titleLow && sTitle && (sTitle === titleLow || sTitle.includes(titleLow) || titleLow.includes(sTitle))) {
-        score = (exactDir ? 1000 : 800) + (sTitle === titleLow ? 100 : 50) + (ts / 1e14);
-      } else if (exactDir && recent && !titleLow) {
+      for (let ltIdx = 0; ltIdx < u.liveTitles.length; ltIdx++) {
+        const lt = u.liveTitles[ltIdx];
+        for (let stIdx = 0; stIdx < sTitles.length; stIdx++) {
+          const st = sTitles[stIdx];
+          if (st.text === lt) {
+            const candScore = (exactDir ? 1000 : 800) + (st.isPreview ? 70 : 120) + (ts / 1e14);
+            if (candScore > score) score = candScore;
+          } else if (st.text.includes(lt) || lt.includes(st.text)) {
+            const candScore = (exactDir ? 1000 : 800) + (st.isPreview ? 30 : 60) + (ts / 1e14);
+            if (candScore > score) score = candScore;
+          }
+        }
+      }
+      if (score < 0 && exactDir && Number(u.term.turn) > 0 && termRefMs > 0 && ts > 0) {
+        const deltaMs = Math.abs(termRefMs - ts);
+        if (deltaMs <= TWO_MINUTES_MS) {
+          score = 300 - (deltaMs / 1000);
+        }
+      }
+      if (score < 0 && exactDir && recent && !u.liveTitles.length) {
         score = 200 + (ts / 1e14);
       }
       if (score > bestScore) {
@@ -1067,7 +1186,14 @@ export function reconcileLiveTerminals({
         resume_command: [],
       };
       list.unshift(synth);
-      linkTerm(liveSessionKey(u.machine, synthId), u.term);
+      linkTerm(liveSessionKey(u.machine, synthId), u.term, { persistPin: false });
+    }
+  }
+
+  // Prune dead terminal addresses from pinnedLinks so exited terminals never accumulate
+  if (pinnedLinks instanceof Map && liveAddrs.size > 0) {
+    for (const addr of [...pinnedLinks.keys()]) {
+      if (!liveAddrs.has(addr)) pinnedLinks.delete(addr);
     }
   }
 
