@@ -515,7 +515,8 @@ export default class ProjectSearch extends View {
     const sp = spaces().find((s) => s.active);
     if (targetMod === EDITOR && !select && /\.html?$/i.test(full) && !on && !sp?.machine) {
       if (shared("web.openPolicy") === "external") {
-        exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", full], { timeout: 5000 }).catch(() => {});
+        const extB = shared("web.externalBrowser");
+        (extB?.bundle ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), full], { timeout: 5000 }) : exec("open", [full], { timeout: 5000 })).catch(() => {});
         return;
       }
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];
@@ -921,7 +922,10 @@ export default class ProjectSearch extends View {
     this.place(cx);
     this.asked(cx);
     // A menu or a dialog left something to do. Taken in a task: only one copy gets it.
-    if (ops.waiting(this.panelId)) this.after(cx, async (cx) => { const q = ops.take(this.panelId); if (q) this.act(q, cx); cx.notify(); });
+    if (ops.waiting(this.panelId) && !this._opsScheduled) {
+      this._opsScheduled = true;
+      this.after(cx, async (cx) => { this._opsScheduled = false; const q = ops.take(this.panelId); if (q) this.act(q, cx); cx.notify(); });
+    }
     const t = theme(), r = this.result, c = this.ctx;
     const all = Boolean(r?.files.length) && r.files.every((f) => this.folded.has(f.path));
     // Bare in the sheet, as Herdr's own Files and Changes: no frame of its own, a 32 px header

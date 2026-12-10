@@ -534,6 +534,16 @@
           "size": {
             "px": 0
           }
+        },
+        {
+          "id": "agent-orchestrator",
+          "type": "block",
+          "content": {
+            "mod": "agent-orchestrator"
+          },
+          "size": {
+            "px": 0
+          }
         }
       ]
     }

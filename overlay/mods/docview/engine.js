@@ -232,16 +232,34 @@ export function thumbsOf(p) {
 
 const daemonStateFile = () => `${appHome()}/data/docview/daemon.json`;
 let daemonBoot = null;
-async function readLiveDaemon() {
+function cleanFetchInit(init = {}) {
+  const out = {};
+  if (init?.method) out.method = String(init.method);
+  if (init?.headers && typeof init.headers === "object") {
+    const h = {};
+    for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
+    out.headers = h;
+  }
+  if (init?.body !== undefined) out.body = init.body;
+  return out;
+}
+function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
+  const req = fetch(url, cleanFetchInit(init));
+  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
+  if (!sleeper || !(ms > 0)) return req;
+  req.catch(() => {});
+  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
+}
+async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(daemonStateFile(), "utf8"));
     if (st?.v !== 1 || !st.port || !st.token) return null;
-    const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } });
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } }, 3000, sleepFn);
     return r.ok ? st : null;
   } catch { return null; }
 }
 async function ensureDaemon(sleepFn = null) {
-  const live = await readLiveDaemon();
+  const live = await readLiveDaemon(sleepFn);
   if (live) return live;
   if (!daemonBoot) daemonBoot = (async () => {
     const { node } = await findTools();
@@ -250,7 +268,7 @@ async function ensureDaemon(sleepFn = null) {
     await mkdir(root, { recursive: true });
     await runSh('nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', [node, `${appHome()}/mods/docview/docview-daemon.mjs`, sf, root], { timeout: 5000 });
     for (let i = 0; i < 40; i++) {
-      const ok = await readLiveDaemon();
+      const ok = await readLiveDaemon(sleepFn);
       if (ok) return ok;
       if (sleepFn) await sleepFn(50);
       else await runSh("sleep 0.05", [], { timeout: 1000 }).catch(() => {});
@@ -262,11 +280,11 @@ async function ensureDaemon(sleepFn = null) {
 async function daemonPost(ep, payload, retry = true, sleepFn = null) {
   const st = await ensureDaemon(sleepFn);
   try {
-    const r = await fetch(`http://127.0.0.1:${st.port}${ep}`, {
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-docview-token": st.token },
       body: JSON.stringify(payload),
-    });
+    }, 15000, sleepFn);
     const d = await r.json().catch(() => ({}));
     if (!r.ok) {
       const err = new Error(d?.error || `docview-daemon HTTP ${r.status}`);

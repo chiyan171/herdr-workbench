@@ -19,6 +19,21 @@ import { appHome, checking, exec, focused, home, layout, notify, panes, props, r
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
+function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
+  const clean = {};
+  if (init?.method) clean.method = String(init.method);
+  if (init?.headers && typeof init.headers === "object") {
+    const h = {};
+    for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
+    clean.headers = h;
+  }
+  if (init?.body !== undefined) clean.body = init.body;
+  const req = fetch(url, clean);
+  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
+  if (!sleeper || !(ms > 0)) return req;
+  req.catch(() => {});
+  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
+}
 
 // names: where the layout puts the header, for the side-button target below. Match the first
 // visible tab frame, including the active child of a stack.
@@ -92,9 +107,15 @@ export default class Pane extends View {
     this._annAutoStarted = false;
   }
 
-  openExternalEgoLite(target, cx) {
+  openExternalBrowser(target, cx) {
     if (!target) return;
-    exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target], { timeout: 5000 }).then((r) => {
+    const cfg = shared("web.externalBrowser");
+    const plat = app()?.platform ?? "macos";
+    const sysCmd = plat === "linux" ? "xdg-open" : "open";
+    const p = (cfg && typeof cfg === "object" && cfg.bundle && plat === "macos")
+      ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(cfg.bundle), target], { timeout: 5000 })
+      : exec(sysCmd, [target], { timeout: 5000 });
+    p.then((r) => {
       if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || target, level: "error" });
     }, (e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
   }
@@ -102,20 +123,20 @@ export default class Pane extends View {
   openInBrowser(html, cx) {
     if (!html?.path) return;
     if (!html.on) {
-      this.openExternalEgoLite(html.path, cx);
+      this.openExternalBrowser(html.path, cx);
       return;
     }
     cx.spawn(async (cx) => {
       try {
         const st = JSON.parse(await readTextFile(`${appHome()}/data/file-editor-preview/html-daemon.json`));
-        const r = await fetch(`http://127.0.0.1:${st.port}/browse`, {
+        const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/browse`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-herdr-token": st.token },
           body: JSON.stringify({ path: html.path, on: html.on }),
-        });
+        }, 5000, cx);
         const d = await r.json();
         if (!r.ok || !d?.url) throw new Error(d?.error || `HTTP ${r.status}`);
-        this.openExternalEgoLite(d.url, cx);
+        this.openExternalBrowser(d.url, cx);
       } catch (e) {
         notify({ title: "远端 HTML 外部打开失败", body: String(e?.message ?? e), level: "error" });
       }
@@ -132,11 +153,11 @@ export default class Pane extends View {
       try {
         const st = await this.ensureAnnotatorDaemon(cx);
         if (!st) return;
-        await fetch(`http://127.0.0.1:${st.port}/compat`, {
+        await fetchWithTimeout(`http://127.0.0.1:${st.port}/compat`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-annotator-token": st.token },
           body: JSON.stringify({ viewportPreset: next, layoutFix: shared("web.layoutFix") !== false }),
-        });
+        }, 4000, cx);
       } catch {}
     });
   }
@@ -173,7 +194,7 @@ export default class Pane extends View {
         if (!raw) return null;
         const st = JSON.parse(raw);
         if (!st?.port || !st?.token) return null;
-        const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-annotator-token": st.token } });
+        const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-annotator-token": st.token } }, 3000, cx);
         return r.ok ? st : null;
       } catch { return null; }
     };
@@ -206,11 +227,11 @@ export default class Pane extends View {
       try {
         const st = await this.ensureAnnotatorDaemon(cx);
         if (!st) throw new Error("annotator-daemon 启动失败");
-        const r = await fetch(`http://127.0.0.1:${st.port}/visibility`, {
+        const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/visibility`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-annotator-token": st.token },
           body: JSON.stringify({ urlMatch, titleMatch, mode: nextOn ? "expand" : "hide" }),
-        });
+        }, 5000, cx);
         const d = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(d?.error || `HTTP ${r.status}`);
       } catch (e) {
@@ -318,7 +339,7 @@ export default class Pane extends View {
           `用外部默认浏览器打开 ${paneHtml.path.split("/").pop()}`, (_e, cx) => this.openInBrowser(paneHtml, cx))))
       .when(!paneHtml && Boolean(paneWebUrl), el => el
         .child(this.actionPill(t, `open-external-web-${pane}`, "外部打开", "mods/file-explorer/open.svg", false,
-          `用 ego lite 打开 ${paneWebUrl}`, (_e, cx) => this.openExternalEgoLite(paneWebUrl, cx))))
+          `用${(shared("web.externalBrowser")?.name) || "系统默认浏览器"}打开 ${paneWebUrl}`, (_e, cx) => this.openExternalBrowser(paneWebUrl, cx))))
       .when(isWeb, el => {
         const zPreset = shared("web.viewportPreset") || "auto";
         const zLabel = zPreset === "zoom-110" ? "110%" : zPreset === "zoom-125" ? "125%" : "100%";
@@ -327,6 +348,17 @@ export default class Pane extends View {
             "切换内置网页清晰度缩放（100% → 110% → 125%，即时生效）", (_e, cx) => this.cycleWebZoomPreset(cx)))
           .child(this.actionPill(t, `toggle-web-annotator-${pane}`, annOn ? "标注中" : "标注", "mods/browser-annotator/browser.svg", annOn,
             annOn ? "关闭当前页标注面板" : "打开当前页元素与截图标注", (_e, cx) => this.toggleWebAnnotator(p.tab, paneHtml, paneWebUrl, p, tabObj, cx)));
+      })
+      .when(Boolean(p.terminal) && !p.mod && !isWeb, el => {
+        const qInfo = shared("agent-orchestrator.queue-counts")?.[p.terminal];
+        const qCount = qInfo?.count ?? 0;
+        return el
+          .child(this.actionPill(t, `ph-queue-${pane}`, qCount > 0 ? `Queue · ${qCount}` : "Queue", "mods/workspace-chrome/clock.svg", qCount > 0,
+            "Prompt Queue：为此终端排队指令，idle/done 稳定后自动发送",
+            () => setShared("agent-orchestrator.open", { mode: "queue", terminal: p.terminal, space: space?.id, folder: p.cwd, on: space?.machine ?? null, at: Date.now() })))
+          .child(this.actionPill(t, `ph-handoff-${pane}`, "Handoff", "mods/pane-names/split-right.svg", false,
+            "一键打包终端输出与 Git 摘要交接给其他 Agent",
+            () => setShared("agent-orchestrator.open", { mode: "handoff", terminal: p.terminal, space: space?.id, folder: p.cwd, on: space?.machine ?? null, at: Date.now() })));
       })
       .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }, "向右分屏"))
       .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }, "向下分屏"))

@@ -378,58 +378,72 @@ export function buildForgeEnvPairs(provider, cfg) {
   return pairs;
 }
 
-export function extractLocalForgeDefaults({ magpieLibrary = null, glabConfigYml = "", ghHostsYml = "" } = {}) {
+export function extractForgeImportSources({ magpieLibrary = null, glabConfigYml = "", ghHostsYml = "" } = {}) {
   const cleanHost = (raw) => String(raw ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase();
-  const out = {
-    github: { host: "", token: "", source: "" },
-    gitlab: { host: "", token: "", source: "" },
+  const magpieInstalled = Boolean(magpieLibrary && typeof magpieLibrary === "object");
+  const sources = {
+    github: {
+      cli: { available: false, host: "", token: "", source: "gh-cli" },
+      magpie: { available: false, installed: magpieInstalled, host: "", token: "", source: "magpie-mcp" },
+    },
+    gitlab: {
+      cli: { available: false, host: "", token: "", source: "glab-cli" },
+      magpie: { available: false, installed: magpieInstalled, host: "", token: "", source: "magpie-mcp" },
+    },
   };
-  // 1. Magpie library.json mcp[] entries
   const mcps = Array.isArray(magpieLibrary?.mcp) ? magpieLibrary.mcp : [];
   for (const m of mcps) {
     const name = String(m?.name ?? "").toLowerCase();
     const env = m?.env && typeof m.env === "object" ? m.env : {};
     if (name.includes("github")) {
       const tok = String(env.GITHUB_PERSONAL_ACCESS_TOKEN || env.GITHUB_TOKEN || "").trim();
-      const h = cleanHost(env.GITHUB_HOST || env.GH_HOST || "github.com");
-      if (h && !out.github.host) { out.github.host = h; out.github.source = "magpie-mcp"; }
-      if (tok && !out.github.token) { out.github.token = tok; out.github.source = "magpie-mcp"; }
+      const h = cleanHost(env.GITHUB_HOST || env.GH_HOST || (tok ? "github.com" : ""));
+      if (h && !sources.github.magpie.host) sources.github.magpie.host = h;
+      if (tok && !sources.github.magpie.token) sources.github.magpie.token = tok;
     }
     if (name.includes("gitlab")) {
       const tok = String(env.GITLAB_PERSONAL_ACCESS_TOKEN || env.GITLAB_TOKEN || "").trim();
       const h = cleanHost(env.GITLAB_HOST || env.GITLAB_API_URL || "");
-      if (h && !out.gitlab.host) { out.gitlab.host = h; out.gitlab.source = "magpie-mcp"; }
-      if (tok && !out.gitlab.token) { out.gitlab.token = tok; out.gitlab.source = "magpie-mcp"; }
+      if (h && !sources.gitlab.magpie.host) sources.gitlab.magpie.host = h;
+      if (tok && !sources.gitlab.magpie.token) sources.gitlab.magpie.token = tok;
     }
   }
-  // 2. glab config.yml (top-level `host:` + optional host token)
+  sources.github.magpie.available = Boolean(sources.github.magpie.token);
+  sources.gitlab.magpie.available = Boolean(sources.gitlab.magpie.token);
+
   const glRaw = String(glabConfigYml ?? "");
   if (glRaw) {
     const topHost = /^\s*host:\s*([^\s#]+)/m.exec(glRaw);
-    if (topHost?.[1] && !out.gitlab.host) {
-      out.gitlab.host = cleanHost(topHost[1]);
-      out.gitlab.source = out.gitlab.source || "glab-cli";
-    }
-    if (out.gitlab.host && !out.gitlab.token) {
-      const esc = out.gitlab.host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (topHost?.[1]) sources.gitlab.cli.host = cleanHost(topHost[1]);
+    if (sources.gitlab.cli.host) {
+      const esc = sources.gitlab.cli.host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const sec = new RegExp(`^\\s{2,}${esc}:\\s*\\n([\\s\\S]*?)(?=^\\s{2,}[a-z0-9.-]+:\\s*$|$)`, "m").exec(glRaw);
       if (sec?.[1]) {
         const tm = /^\s+token:\s*([^\s#]+)/m.exec(sec[1]);
-        if (tm?.[1] && tm[1] !== '""' && tm[1] !== "''") out.gitlab.token = tm[1].replace(/^['"]|['"]$/g, "");
+        if (tm?.[1] && tm[1] !== '""' && tm[1] !== "''") sources.gitlab.cli.token = tm[1].replace(/^['"]|['"]$/g, "");
       }
     }
   }
-  // 3. gh hosts.yml (top-level host key)
+  sources.gitlab.cli.available = Boolean(sources.gitlab.cli.host || sources.gitlab.cli.token);
+
   const ghRaw = String(ghHostsYml ?? "");
-  if (ghRaw && !out.github.host) {
+  if (ghRaw) {
     const hm = /^([a-z0-9.-]+\.[a-z]{2,}):\s*$/m.exec(ghRaw);
-    if (hm?.[1]) {
-      out.github.host = cleanHost(hm[1]);
-      out.github.source = out.github.source || "gh-cli";
-    }
+    if (hm?.[1]) sources.github.cli.host = cleanHost(hm[1]);
   }
-  if (!out.github.host) out.github.host = "github.com";
-  return out;
+  sources.github.cli.available = Boolean(sources.github.cli.host || sources.github.cli.token);
+  return sources;
+}
+
+export function extractLocalForgeDefaults({ magpieLibrary = null, glabConfigYml = "", ghHostsYml = "" } = {}) {
+  const s = extractForgeImportSources({ magpieLibrary, glabConfigYml, ghHostsYml });
+  const pick = (p, fallbackHost = "") => {
+    const host = (p.magpie.available ? p.magpie.host : "") || p.cli.host || p.magpie.host || fallbackHost;
+    const token = p.magpie.token || p.cli.token || "";
+    const source = p.magpie.available ? p.magpie.source : ((p.cli.host || p.cli.token) ? p.cli.source : "");
+    return { host, token, source };
+  };
+  return { github: pick(s.github, "github.com"), gitlab: pick(s.gitlab, "") };
 }
 
 export function formatShortAge(iso) {

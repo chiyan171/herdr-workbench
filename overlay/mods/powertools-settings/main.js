@@ -15,6 +15,7 @@ const SESSION_PARK_SETTINGS = "data/session-park/settings.json";
 const WEB_OPEN_POLICY = "web.openPolicy";
 const WEB_LAYOUT_FIX = "web.layoutFix";
 const WEB_VIEWPORT_PRESET = "web.viewportPreset";
+const WEB_EXTERNAL_BROWSER = "web.externalBrowser";
 const WEB_PREFS_FILE = "data/browser-annotator/web-prefs.json";
 const WEB_POLICIES = new Set(["builtin", "split", "external"]);
 const WEB_PRESETS = new Set(["auto", "zoom-110", "zoom-125"]);
@@ -75,6 +76,7 @@ export default class PowerToolsSettings extends View {
             if (WEB_POLICIES.has(parsed?.openPolicy)) setShared(WEB_OPEN_POLICY, parsed.openPolicy);
             if (typeof parsed?.layoutFix === "boolean") setShared(WEB_LAYOUT_FIX, parsed.layoutFix);
             if (WEB_PRESETS.has(parsed?.viewportPreset)) setShared(WEB_VIEWPORT_PRESET, parsed.viewportPreset);
+            if (parsed?.externalBrowser) setShared(WEB_EXTERNAL_BROWSER, parsed.externalBrowser);
           }
         } catch {}
       }
@@ -239,8 +241,6 @@ done`;
     const isAdded = (item) => {
       const b = item.bundle.toLowerCase();
       if (enabledBundles.has(b)) return true;
-      if (b === "com.tencent.codebuddycn" && enabledIds.has("codebuddy-cn")) return true;
-      if (b === "com.citrolabs.ego.lite" && enabledIds.has("ego-lite")) return true;
       if (b === "com.microsoft.vscode" && enabledIds.has("vscode")) return true;
       if (b === "md.obsidian" && enabledIds.has("obsidian")) return true;
       if (b === "com.apple.textedit" && enabledIds.has("textedit")) return true;
@@ -403,11 +403,13 @@ done`;
       openPolicy: WEB_POLICIES.has(shared(WEB_OPEN_POLICY)) ? shared(WEB_OPEN_POLICY) : "builtin",
       layoutFix: shared(WEB_LAYOUT_FIX) !== false,
       viewportPreset: WEB_PRESETS.has(shared(WEB_VIEWPORT_PRESET)) ? shared(WEB_VIEWPORT_PRESET) : "auto",
+      externalBrowser: shared(WEB_EXTERNAL_BROWSER) ?? "system",
     };
     const next = { ...cur, ...patch };
     setShared(WEB_OPEN_POLICY, next.openPolicy);
     setShared(WEB_LAYOUT_FIX, next.layoutFix);
     setShared(WEB_VIEWPORT_PRESET, next.viewportPreset);
+    setShared(WEB_EXTERNAL_BROWSER, next.externalBrowser);
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -424,13 +426,32 @@ done`;
         if (rawD) {
           const st = JSON.parse(rawD);
           if (st?.port && st?.token) {
-            await fetch(`http://127.0.0.1:${st.port}/compat`, {
+            const req = fetch(`http://127.0.0.1:${st.port}/compat`, {
               method: "POST",
               headers: { "Content-Type": "application/json", "x-annotator-token": st.token },
               body: JSON.stringify(next),
-            }).catch(() => {});
+            });
+            await Promise.race([req, cx.sleep(4000)]).catch(() => {});
           }
         }
+      } catch {}
+    });
+  }
+
+  pickExternalBrowser(cx) {
+    if (this.platform !== "macos") return;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(
+          "osascript",
+          ["-e", 'set f to choose file of type {"app"} default location (POSIX file "/Applications") with prompt "选择外部浏览器应用"\nset p to POSIX path of f\nset n to do shell script "basename " & quoted form of p & " .app"\nset b to do shell script "mdls -name kMDItemCFBundleIdentifier -raw " & quoted form of p\nreturn n & "\t" & b'],
+          { timeout: 60000 },
+        ).catch(() => null);
+        const line = String(res?.stdout ?? "").trim();
+        if (!line || !line.includes("\t")) return;
+        const [name, bundle] = line.split("\t").map((s) => s.trim());
+        if (!bundle || bundle === "(null)") return;
+        this.saveWebPrefs({ externalBrowser: { id: apps.slugifyAppId(name, new Set()), name, bundle } }, cx);
       } catch {}
     });
   }
@@ -439,26 +460,40 @@ done`;
     const policy = WEB_POLICIES.has(shared(WEB_OPEN_POLICY)) ? shared(WEB_OPEN_POLICY) : "builtin";
     const layoutFix = shared(WEB_LAYOUT_FIX) !== false;
     const preset = WEB_PRESETS.has(shared(WEB_VIEWPORT_PRESET)) ? shared(WEB_VIEWPORT_PRESET) : "auto";
+    const extBrowser = shared(WEB_EXTERNAL_BROWSER) ?? "system";
+    const extLabel = (extBrowser && typeof extBrowser === "object" && extBrowser.name) ? extBrowser.name : "系统默认浏览器";
+    const isSystemBrowser = !extBrowser || extBrowser === "system" || extBrowser?.id === "system";
     return v_flex().w_full().gap(16)
+      .child(v_flex().w_full().child(heading(t, "外部浏览器配置"))
+        .child(card(t, [
+          row(
+            t,
+            `当前外部浏览器：${extLabel}`,
+            "有配置优先使用所选浏览器，未配置或该应用未安装时自动回退系统默认浏览器（open / xdg-open）。",
+            h_flex().gap(6).items_center()
+              .child(button(t, "web-ext-sys", "系统默认", (cx) => this.saveWebPrefs({ externalBrowser: "system" }, cx), null, isSystemBrowser))
+              .when(this.platform === "macos", (el) => el.child(button(t, "web-ext-pick", "从本机应用选择…", (cx) => this.pickExternalBrowser(cx)))),
+          ),
+        ])))
       .child(v_flex().w_full().child(heading(t, "网页与 HTML 打开策略"))
         .child(card(t, [
           row(
             t,
             "内置优化模式（默认）",
-            "在 Herdr 内置 terminal-browser 打开所有网页与 HTML，并自动应用排版与控件兼容修复；顶部栏保留一键「外部打开 (ego lite)」。",
+            `在 Herdr 内置 terminal-browser 打开所有网页与 HTML，并自动应用排版与控件兼容修复；顶部栏保留一键「外部打开（${extLabel}）」。`,
             toggle(t, "web-pol-builtin", "切换为内置优化模式", policy === "builtin", (cx) => this.saveWebPrefs({ openPolicy: "builtin" }, cx)),
           ),
           row(
             t,
-            "智能分流模式（本地内置 · 外网 ego lite）",
-            "本地 HTML 文件与本机/内网看板（127.0.0.1 / localhost / 内网 IP）在 Herdr 内置打开，外部互联网网址直达 ego lite 原生浏览器。",
+            `智能分流模式（本地内置 · 外网 ${extLabel}）`,
+            `本地 HTML 文件与本机/内网看板（127.0.0.1 / localhost / 内网 IP）在 Herdr 内置打开，外部互联网网址直达 ${extLabel}。`,
             toggle(t, "web-pol-split", "切换为智能分流模式", policy === "split", (cx) => this.saveWebPrefs({ openPolicy: "split" }, cx)),
           ),
           row(
             t,
-            "外部 ego lite 原生模式",
-            "所有网页链接与 HTML 文件直接用 ego lite 原生浏览器打开（100% 原生排版零跑版）；需要标注时仍可手动点进浏览器标注。",
-            toggle(t, "web-pol-external", "切换为外部 ego lite 原生模式", policy === "external", (cx) => this.saveWebPrefs({ openPolicy: "external" }, cx)),
+            `外部原生浏览器模式（${extLabel}）`,
+            `所有网页链接与 HTML 文件直接用 ${extLabel} 打开（100% 原生排版零跑版）；需要标注时仍可手动点进浏览器标注。`,
+            toggle(t, "web-pol-external", "切换为外部原生浏览器模式", policy === "external", (cx) => this.saveWebPrefs({ openPolicy: "external" }, cx)),
           ),
         ])))
       .child(v_flex().w_full().child(heading(t, "内置浏览器渲染与清晰度"))

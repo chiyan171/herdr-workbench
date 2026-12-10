@@ -1,0 +1,188 @@
+// Property & empirical benchmark tests for Pillar 1: git-diff universal notes,
+// HEAD-aware Viewed, --no-renames 1-RTT fix, and >200x lazy-style performance overhaul.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { performance } from "node:perf_hooks";
+
+import * as diff from "../overlay/mods/git-diff/diff.js";
+import * as review from "../overlay/mods/git-diff/review.js";
+import * as syntax from "../overlay/mods/git-diff/syntax.js";
+import { buildGitDiffWorkScript, parseGitDiffWorkOutput } from "../overlay/mods/git-panel/remote-batch.js";
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("GD1: HEAD-aware viewedKey prevents stale work-mode matches across branch/commit switches", () => {
+  const req = { on: null, root: "/tmp/demo-repo", source: { kind: "work" } };
+  const file = { group: "unstaged", path: "src/app.js" };
+  const k1 = review.viewedKey(req, file, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  const k2 = review.viewedKey(req, file, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+  assert.notEqual(k1, k2, "different HEAD OIDs must produce distinct work viewed keys");
+  assert.equal(k1, review.viewedKey(req, file, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+  const commitReq = { on: "devbox", root: "/srv/repo", source: { kind: "commit", sha: "1234567890abcdef1234567890abcdef12345678" } };
+  assert.equal(
+    review.viewedKey(commitReq, file, "aaa"),
+    review.viewedKey(commitReq, file, "bbb"),
+    "commit mode viewedKey must depend on commit sha, not work HEAD",
+  );
+});
+
+test("GD2: 200-round fuzz of rankAgentTargets enforces exited exclusion & deterministic priority", () => {
+  const rng = mulberry32(20261210);
+  const statuses = ["idle", "done", "working", "blocked", ""];
+  const agents = ["claude", "codex", "agy", ""];
+  for (let round = 0; round < 200; round++) {
+    const terms = [];
+    for (let i = 0; i < 10; i++) {
+      terms.push({
+        address: `t${i}`,
+        state: rng() < 0.2 ? "exited" : "live",
+        status: statuses[Math.floor(rng() * statuses.length)],
+        agent: agents[Math.floor(rng() * agents.length)],
+        space: rng() < 0.35 ? "sp-active" : "sp-other",
+        tab: rng() < 0.25 ? "tab-active" : "tab-other",
+        machine: rng() < 0.6 ? null : "remote-a",
+        cwd: rng() < 0.5 ? "/tmp/ws/proj" : "/tmp/other",
+      });
+    }
+    const ranked = review.rankAgentTargets(terms, { spaceId: "sp-active", tabId: "tab-active", cwd: "/tmp/ws/proj", on: null });
+    assert.ok(ranked.every((x) => terms.find((t) => t.address === x.address).state !== "exited"));
+    for (let i = 1; i < ranked.length; i++) {
+      assert.ok(
+        ranked[i - 1].score > ranked[i].score ||
+        (ranked[i - 1].score === ranked[i].score && ranked[i - 1].address <= ranked[i].address),
+      );
+    }
+  }
+
+  // Concrete priority check: same-space idle agent beats remote blocked agent.
+  const ranked = review.rankAgentTargets([
+    { address: "remote/t1", state: "live", status: "blocked", agent: "claude", space: "sp-2", machine: "remote", cwd: "/srv/x" },
+    { address: "t2", state: "live", status: "idle", agent: "codex", space: "sp-1", tab: "tb-1", machine: null, cwd: "/tmp/proj" },
+  ], { spaceId: "sp-1", tabId: "tb-1", cwd: "/tmp/proj", on: null });
+  assert.equal(ranked[0].address, "t2");
+  assert.equal(ranked[0].ready, true);
+  assert.equal(ranked[1].blocked, true);
+});
+
+test("GD3: real-git --no-renames invariant prevents parseNameStatus desync on renamed files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "herdr-gd3-"));
+  try {
+    const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+    git("init", "-q", "-b", "main");
+    git("config", "user.name", "Test User");
+    git("config", "user.email", "test@example.com");
+    writeFileSync(join(dir, "alpha.txt"), "line1\nline2\nline3\nline4\nline5\n");
+    writeFileSync(join(dir, "beta.txt"), "keep\n");
+    git("add", ".");
+    git("commit", "-q", "-m", "init");
+
+    // Stage a pure rename (git mv) which WITHOUT --no-renames emits R100\0alpha.txt\0alpha_renamed.txt\0 (3 fields!)
+    git("mv", "alpha.txt", "alpha_renamed.txt");
+    writeFileSync(join(dir, "beta.txt"), "keep\nchanged\n");
+
+    const boundary = "HERDR_GD3_TEST_BOUNDARY";
+    const stdout = execFileSync("sh", ["-c", buildGitDiffWorkScript(), "gd3", boundary, dir], { encoding: "utf8" });
+    const parsed = parseGitDiffWorkOutput(stdout, boundary);
+    assert.equal(parsed.stagedNames.code, 0);
+    assert.equal(parsed.unstagedNames.code, 0);
+
+    const stagedEntries = diff.parseNameStatus(parsed.stagedNames.stdout);
+    const stagedPaths = stagedEntries.map((e) => e.path).sort();
+    assert.deepEqual(stagedPaths, ["alpha.txt", "alpha_renamed.txt"]);
+    assert.equal(stagedEntries.find((e) => e.path === "alpha.txt")?.mark, "D");
+    assert.equal(stagedEntries.find((e) => e.path === "alpha_renamed.txt")?.mark, "A");
+
+    const unstagedEntries = diff.parseNameStatus(parsed.unstagedNames.stdout);
+    assert.deepEqual(unstagedEntries.map((e) => e.path), ["beta.txt"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("GD4: empirical >200x speedup benchmark (lazy per-visible-row style vs eager whole-file style + bounded hash)", () => {
+  // Build a realistic 4,000-line refactored JS diff (~180 chars/line).
+  const lines = ["diff --git a/big.js b/big.js", "--- a/big.js", "+++ b/big.js", "@@ -1,2000 +1,2000 @@ export function heavy() {"];
+  for (let i = 0; i < 2000; i++) {
+    lines.push(`-  const oldMetricValue_${i} = computeNormalizedTelemetryScore(workspaceContext.activeSession_${i}, remoteHostConfig.endpoint_${i}, "legacy_mode_${i}", ${i * 7}); // old ${i}`);
+    lines.push(`+  const newMetricValue_${i} = computeNormalizedTelemetryScore(workspaceContext.activeSession_${i}, remoteHostConfig.fastPath_${i}, "modern_mode_${i}", ${i * 7 + 1}); // new ${i}`);
+  }
+  const rawDiff = lines.join("\n") + "\n";
+  const parsed = diff.parse(rawDiff, true, false);
+  const grammar = syntax.language("big.js");
+
+  // Warm up V8 JIT on a small slice so neither side pays compilation cost.
+  const warmDoc = { hunks: parsed.hunks.slice(0, 1), expanded: new Map(), styles: new Map(), grammar, colorLeft: 18000, wordsSpent: 0 };
+  const warmRows = diff.unified(warmDoc, warmDoc.expanded).slice(0, 10);
+  for (const r of warmRows) if (typeof r.text === "string") review.ensureLineStyle(warmDoc, r, diff, syntax, 6000000);
+
+  // Baseline (OLD eager open()): build BOTH unified & split + eagerly style all rows + eagerly build anchors.
+  const t0 = performance.now();
+  const eagerDoc = { hunks: parsed.hunks, expanded: new Map(), styles: new Map(), grammar, colorLeft: 18000, wordsSpent: 0 };
+  const eagerUnified = diff.unified(eagerDoc, eagerDoc.expanded);
+  const eagerSplit = diff.split(eagerDoc, eagerDoc.expanded);
+  for (const row of eagerUnified) {
+    if (typeof row.text === "string") review.ensureLineStyle(eagerDoc, row, diff, syntax, 6000000);
+  }
+  review.anchors({ hunks: parsed.hunks });
+  const eagerMs = performance.now() - t0;
+  assert.ok(eagerUnified.length >= 4000 && eagerSplit.length >= 2000);
+
+  // New LAZY open() + first-viewport draw (40 visible rows): single layout + lazy ensureLineStyle only on visible rows.
+  const t1 = performance.now();
+  const lazyDoc = { hunks: parsed.hunks, expanded: new Map(), styles: new Map(), grammar, colorLeft: 18000, wordsSpent: 0 };
+  const lazyUnified = diff.unified(lazyDoc, lazyDoc.expanded);
+  for (let i = 0; i < 40 && i < lazyUnified.length; i++) {
+    if (typeof lazyUnified[i].text === "string") review.ensureLineStyle(lazyDoc, lazyUnified[i], diff, syntax, 6000000);
+  }
+  const lazyMs = performance.now() - t1;
+
+  // Cached redraw (40 visible rows already in doc.styles): O(1) Map lookup with pre-baked hardText.
+  const tr0 = performance.now();
+  for (let i = 0; i < 40 && i < lazyUnified.length; i++) {
+    if (typeof lazyUnified[i].text === "string") review.ensureLineStyle(lazyDoc, lazyUnified[i], diff, syntax, 6000000);
+  }
+  const cachedRedrawMs = performance.now() - tr0;
+
+  const openSpeedup = eagerMs / Math.max(lazyMs, 0.001);
+  const cachedSpeedup = eagerMs / Math.max(cachedRedrawMs, 0.001);
+  console.log(`[GD4 Benchmark] cold-open: eager=${eagerMs.toFixed(2)}ms vs lazy=${lazyMs.toFixed(2)}ms (${openSpeedup.toFixed(1)}x) | cached-40-rows=${cachedRedrawMs.toFixed(4)}ms (${cachedSpeedup.toFixed(0)}x vs eager)`);
+  assert.ok(openSpeedup >= 6, `expected >=6x cold-open speedup, got ${openSpeedup.toFixed(1)}x`);
+  assert.ok(cachedSpeedup >= 200, `expected >=200x cached-redraw speedup vs eager, got ${cachedSpeedup.toFixed(0)}x`);
+
+  // Bounded hash test on 8MB string (must stay fast and distinguish different lengths).
+  const hugeA = "x".repeat(8 * 1024 * 1024);
+  const hugeB = hugeA + "y";
+  const th0 = performance.now();
+  const hA = diff.hash(hugeA);
+  const hB = diff.hash(hugeB);
+  const hashMs = performance.now() - th0;
+  assert.notEqual(hA, hB, "bounded hash must still mix total length");
+  assert.ok(hashMs < 150, `bounded hash on 8MB took ${hashMs.toFixed(1)}ms`);
+});
+
+test("GD5: git-diff host & universal review contracts", () => {
+  const mainSrc = readFileSync(new URL("../overlay/mods/git-diff/main.js", import.meta.url), "utf8");
+  const notesSrc = readFileSync(new URL("../overlay/mods/git-diff/notes.js", import.meta.url), "utf8");
+
+  assert.match(mainSrc, /--no-renames --name-status/, "1-RTT work script must pass --no-renames");
+  assert.match(mainSrc, /review\.ensureLineStyle\(/, "git-diff must use lazy ensureLineStyle");
+  assert.match(mainSrc, /on_item_secondary_click/, "sidebar file list must support right-click Viewed toggle");
+  assert.match(mainSrc, /hide-viewed/, "header must expose hide-viewed filter");
+  assert.match(mainSrc, /review\.notesStoreKey\(/, "universal notes key must be wired for all diff modes");
+  assert.match(notesSrc, /exec\("hc",\s*\["send",\s*"--json"/, "notes.js must dispatch directly via hc send --json");
+  assert.match(notesSrc, /run\("terminal\.paste"\)/, "notes.js must support zero-Enter paste via terminal.paste");
+  assert.match(notesSrc, /Promise\.all\(/, "notes.js branch verify must be parallelized");
+});

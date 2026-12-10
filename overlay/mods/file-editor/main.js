@@ -46,7 +46,7 @@ import { formatShortcut } from "./shortcut.js";
 import { scanMarkdownImages } from "./markdown-images.mjs";
 import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { classifyTarget, resolveWebOpenRoute } from "./link-router.js";
+import { classifyTarget, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
 
 const MOD = "file-editor";
 // The pane's name while it shows no file.
@@ -1380,7 +1380,8 @@ export default class FileEditor extends View {
       const { path } = d, sp = spaces().find(s => s.active);
       if (sp?.machine) return;
       if (resolveWebOpenRoute({ kind: "html", target: path, policy: shared("web.openPolicy") }) === "external") {
-        exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", path], { timeout: 5000 }).catch(() => {});
+        const cmd = resolveExternalOpenCommand(path, shared("web.externalBrowser"), "macos");
+        exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
         return;
       }
       const key = `${sp?.id ?? ""}\nhtml-browser\n${path}`;
@@ -1457,9 +1458,11 @@ export default class FileEditor extends View {
 
   // What the Files panel left in shared state, for this tab's editor.
   requests(cx) {
-    if (shared(TAB_ACTION)?.editor === this.editor) {
+    if (shared(TAB_ACTION)?.editor === this.editor && !this._tabActionScheduled) {
+      this._tabActionScheduled = true;
       cx.spawn(async cx => {
         await step(cx);
+        this._tabActionScheduled = false;
         const action = shared(TAB_ACTION);
         if (action?.editor !== this.editor) return;
         setShared(TAB_ACTION, null);
@@ -2109,7 +2112,8 @@ export default class FileEditor extends View {
     if (target.kind === "web") {
       if (!on && !sp?.machine) {
         if (resolveWebOpenRoute({ kind: "web", target: target.url, policy: shared("web.openPolicy") }) === "external") {
-          exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target.url], { timeout: 5000 }).catch(() => {});
+          const cmd = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
+          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
           return;
         }
         const wkey = `${sp?.id ?? ""}\nweb-browser\n${target.url}`;
@@ -2145,7 +2149,8 @@ export default class FileEditor extends View {
       if (!exists) { notify({ title: "文件不存在", body: target.path, level: "warning", timeout: 2400 }); return; }
       if (target.kind === "html" && !on && !sp?.machine) {
         if (resolveWebOpenRoute({ kind: "html", target: target.path, policy: shared("web.openPolicy") }) === "external") {
-          exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target.path], { timeout: 5000 }).catch(() => {});
+          const cmd = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
+          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
           return;
         }
         const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);

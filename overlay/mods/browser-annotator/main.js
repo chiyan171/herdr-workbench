@@ -9,9 +9,9 @@ import {
   v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
-  appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify, openOverlay, props, run, settings, spaces, theme,
+  appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, settings, spaces, theme, window as app,
 } from "herdr";
-import { mkdir, readFile, unlink } from "fs/promises";
+import { readFile, unlink } from "fs/promises";
 import { normalizeTargetUrl } from "./annotator-core.js";
 
 const WIDE_MIN = 760;
@@ -36,33 +36,48 @@ async function findNode() {
   return cachedNode;
 }
 
-async function readLiveDaemon() {
+function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
+  const opts = {};
+  if (init?.method) opts.method = String(init.method);
+  if (init?.headers && typeof init.headers === "object") {
+    const h = {};
+    for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
+    opts.headers = h;
+  }
+  if (init?.body !== undefined) opts.body = init.body;
+  const req = fetch(url, opts);
+  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
+  if (!sleeper || !(ms > 0)) return req;
+  req.catch(() => {});
+  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
+}
+
+async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
     if (st?.v !== 1 || !st.port || !st.token) return null;
-    const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-annotator-token": st.token } });
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-annotator-token": st.token } }, 3000, sleepFn);
     return r.ok ? st : null;
   } catch { return null; }
 }
 
 let bootPromise = null;
 async function ensureDaemon(sleepFn) {
-  const live = await readLiveDaemon();
+  const live = await readLiveDaemon(sleepFn);
   if (live) return live;
   if (!bootPromise) {
     bootPromise = (async () => {
       const node = await findNode();
       if (!node) throw new Error("未找到 Node.js，无法启动 Browser Annotator 守护进程");
-      await mkdir(dataRoot(), { recursive: true });
       await exec(
         "sh",
-        ["-c", 'nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "ba-boot", node, daemonScript(), stateFile(), dataRoot()],
+        ["-c", 'mkdir -p "$4" && nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "ba-boot", node, daemonScript(), stateFile(), dataRoot()],
         { timeout: 5000 },
       );
-      for (let i = 0; i < 40; i++) {
-        const ok = await readLiveDaemon();
+      for (let i = 0; i < 30; i++) {
+        const ok = await readLiveDaemon(sleepFn);
         if (ok) return ok;
-        if (sleepFn) await sleepFn(60);
+        if (sleepFn) { try { await sleepFn(80); } catch { break; } }
       }
       throw new Error("annotator-daemon 启动超时");
     })().finally(() => { bootPromise = null; });
@@ -75,13 +90,14 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
   try {
     const init = { method, headers: { "x-annotator-token": st.token } };
     if (method === "POST") { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(payload ?? {}); }
-    const r = await fetch(`http://127.0.0.1:${st.port}${ep}`, init);
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, init, 5000, sleepFn);
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { const err = new Error(d?.error || `HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
     return d;
   } catch (e) {
-    if (retry && (!e?.httpStatus || e.httpStatus === 401)) {
-      await unlink(stateFile()).catch(() => {});
+    const msg = String(e?.message ?? e ?? "");
+    if (retry && !/host task limit|timeout|timed out|abort/i.test(msg) && (!e?.httpStatus || e.httpStatus === 401)) {
+      if (e?.httpStatus === 401) await unlink(stateFile()).catch(() => {});
       return daemonReq(method, ep, payload, false, sleepFn);
     }
     throw e;
@@ -115,22 +131,35 @@ export default class BrowserAnnotator extends View {
       return;
     }
     this.refresh(cx);
-    cx.timer.every(6000, (cx) => this.refresh(cx, { silent: true }));
+    this._pollTimer = cx.timer.every(6000, (cx) => {
+      if (app()?.visible === false) return;
+      this.refresh(cx, { silent: true });
+    });
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
-        if (cmd === "refresh") this.refresh(cx);
-        else if (cmd === "attach-active") this.attachTab(null, cx);
-        else if (cmd === "open-url") {
-          const sp = (spaces() ?? []).find((s) => s.active);
-          openOverlay({ mod: "browser-annotator", kind: "dialog", width: 460, height: 148, props: { openUrlDialog: true, space: sp?.id } });
-        }
+        try {
+          if (cmd === "refresh") this.refresh(cx);
+          else if (cmd === "attach-active") this.attachTab(null, cx);
+          else if (cmd === "open-url") {
+            const sp = (spaces() ?? []).find((s) => s.active);
+            openOverlay({ mod: "browser-annotator", kind: "dialog", width: 460, height: 148, props: { openUrlDialog: true, space: sp?.id } });
+          }
+        } catch {}
       }
     });
   }
 
+  close() {
+    this._pollTimer?.cancel?.();
+    this.tabsScroll?.release?.();
+    this.histScroll?.release?.();
+    this.urlInput?.release?.();
+  }
+
   refresh(cx, { silent = false } = {}) {
-    if (checking()) return;
+    if (checking() || this._refreshing) return;
+    this._refreshing = true;
     cx.spawn(async (cx) => {
       if (!silent) { this.loading = true; this.error = null; cx.notify(); }
       try {
@@ -147,6 +176,7 @@ export default class BrowserAnnotator extends View {
       } catch (e) {
         if (!silent) this.error = String(e?.message ?? e);
       } finally {
+        this._refreshing = false;
         this.loading = false;
         cx.notify();
       }
@@ -242,6 +272,9 @@ export default class BrowserAnnotator extends View {
     const zoom = Number(settings()?.zoom) || 1;
     const wide = (this.size?.width ?? 0) / zoom;
     const isWide = wide >= WIDE_MIN;
+    const activeSpNow = (spaces() ?? []).find((s) => s.active) || null;
+    const activeTabNow = (activeSpNow?.tabs ?? []).find((tb) => tb.active)?.id || "";
+    const isStandaloneNow = this.standalone || Boolean(activeTabNow && (panes() ?? []).some((p) => p.tab === activeTabNow && p.mod === "browser-annotator"));
 
     const btn = (id, label, fn, { accent = false } = {}) => h_flex().id(id).h(22).px(8).flex_none().items_center().rounded(5).cursor_pointer().text_size(11)
       .when(accent, (e) => e.bg(t.solid).text_color(t.solid_foreground).font_medium())
@@ -275,7 +308,8 @@ export default class BrowserAnnotator extends View {
       .child(div().flex_none().px(6).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10.5).text_color(t.muted).child(`${this.tabs.length} 标签`))
       .child(div().flex_1())
       .child(btn("ba-ref", this.loading ? "…" : "↻ 刷新", (cx) => this.refresh(cx)))
-      .when(!this.standalone, (e) => e.child(btn("ba-wide", "↗ 宽屏", () => run("tabs-names.open-browser-tab"))));
+      .when(!isStandaloneNow, (e) => e.child(btn("ba-wide", "↗ 宽屏", () => run("tabs-names.open-browser-tab"))))
+      .when(isStandaloneNow, (e) => e.child(btn("ba-dock-sidebar", "↙ 侧边栏", () => run("tabs-names.dock-browser"))));
 
     const launchBar = h_flex().flex_none().h(38).px(10).gap(6).items_center().border_b(1).border_color(t.border)
       .child(h_flex().flex_1().min_w(0).h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)

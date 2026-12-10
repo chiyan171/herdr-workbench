@@ -3,7 +3,7 @@
 // - Web URLs (http/https) -> deduplicated Herdr terminal-browser live tab (fallback "pass" if remote or unavailable).
 // - Unsupported document/binary formats & non-http(s) URI schemes -> external OS default app.
 import { setShared, shared, spaces, run, exec, home, window as app } from "herdr";
-import { classifyTarget, parseLinkPlace, resolveWebOpenRoute } from "./link-router.js";
+import { classifyTarget, parseLinkPlace, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
 
 const pendingOpens = new Map();
 function isDuplicateOpen(key) {
@@ -44,14 +44,15 @@ function webTabName(url) {
   }
 }
 
-async function openInEgoLite(target) {
-  const r = await exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target], { timeout: CHECK_FOR }).catch(() => null);
+async function openInExternalBrowser(target) {
+  const cmd = resolveExternalOpenCommand(target, shared("web.externalBrowser"), app()?.platform ?? "macos");
+  const r = await exec(cmd.command, cmd.args, { timeout: CHECK_FOR }).catch(() => null);
   return r?.code === 0 ? "handled" : "pass";
 }
 
 async function openWebInHerdr(url, sp) {
   if (resolveWebOpenRoute({ kind: "web", target: url, policy: shared("web.openPolicy") }) === "external") {
-    return openInEgoLite(url);
+    return openInExternalBrowser(url);
   }
   if (!(await checkTerminalBrowser())) return "pass";
   const wkey = `${sp?.id ?? ""}\nweb-browser\n${url}`;
@@ -97,7 +98,7 @@ async function openFileTarget(target, on, sp) {
   }
   if (target.kind === "html" && !on && !sp?.machine) {
     if (resolveWebOpenRoute({ kind: "html", target: path, policy: shared("web.openPolicy") }) === "external") {
-      return openInEgoLite(path);
+      return openInExternalBrowser(path);
     }
     if (!(await checkTerminalBrowser())) return "pass";
     const hkey = `${sp?.id ?? ""}\nhtml-browser\n${path}`;

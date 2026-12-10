@@ -1,15 +1,22 @@
-// The editor and the list of saved feedback both belong to the branch comparison
-// that opened them. Clipboard output always identifies that comparison's pinned tip.
+// Universal review notes & direct Agent dispatch overlay for git-diff.
+// Supports ALL diff modes (work, branch, commit, compare, stash):
+// - Click any changed line to add a note, save, or save & send directly to an Agent
+// - Batch view/filter notes, select target Agent, and either direct-send (`hc send --json`)
+//   or zero-Enter paste into the Agent input (`terminal.paste`) or copy to clipboard.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Textarea, TextareaState, Scrollbar } from "gpui-base";
-import { closeOverlay, shared, setShared, theme } from "herdr";
+import { closeOverlay, exec, notify, panes, run, setShared, shared, spaces, terminals, theme } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
 
 const read = (key) => shared(key) ?? {};
 const notesOf = (key) => read(key).notes ?? [];
-const button = (id, label, t, action, enabled = true) => div().id(id).flex_none().px(9).py(5).rounded(6).text_size(12)
-  .text_color(enabled ? t.foreground : t.dim).when(enabled, (e) => e.bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(action)).child(label);
+const button = (id, label, t, action, enabled = true, accent = false) => div().id(id).flex_none().px(9).py(5).rounded(6).text_size(12)
+  .text_color(!enabled ? t.dim : accent ? t.solid_foreground : t.foreground)
+  .when(enabled && accent, (e) => e.bg(t.solid).font_medium().cursor_pointer().on_click(action))
+  .when(enabled && !accent, (e) => e.bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(action))
+  .when(!enabled, (e) => e.bg(t.surface))
+  .child(label);
 
 export default class ReviewNotes {
   init(p, git, cx) {
@@ -17,13 +24,18 @@ export default class ReviewNotes {
     this.info = p.reviewNotes;
     this.git = git;
     this.excluded = new Set();
-    this.checked = new Map(); this.inflight = new Set();
+    this.checked = new Map();
+    this.inflight = new Set();
+    this.sending = false;
+    this.feedback = null;
+    this.copied = false;
+    this.selectedTarget = null;
     this.handle = cx.focus_handle();
     if (this.info.choices?.length) {
       this.anchor = this.info.choices[this.info.choices.length - 1];
-      this.input = TextareaState.new({ placeholder: "Feedback on this line" });
+      this.input = TextareaState.new({ placeholder: "输入针对该行的评审批注（Cmd+Enter 保存）…" });
       this.input.on("change", (_e, cx) => cx.notify());
-      this.input.on("submit", (e) => { if (e.secondary) this.save(); });
+      this.input.on("submit", (e, cx) => { if (e.secondary) this.save(cx, false); });
       this.input.focus();
     } else {
       this.handle.focus();
@@ -35,9 +47,33 @@ export default class ReviewNotes {
     this.input?.release?.();
   }
 
+  rankedTargets() {
+    const activeSpace = (spaces() ?? []).find((s) => s.active);
+    const activeTab = activeSpace?.tabs?.find((tb) => tb.active);
+    return review.rankAgentTargets(terminals() ?? [], {
+      spaceId: activeSpace?.id ?? null,
+      tabId: this.info.tab ?? activeTab?.id ?? null,
+      cwd: this.info.root ?? "",
+      on: this.info.on ?? null,
+    });
+  }
+
+  resolveTarget(targets) {
+    if (this.selectedTarget) {
+      const hit = targets.find((x) => x.address === this.selectedTarget);
+      if (hit) return hit;
+    }
+    return targets[0] ?? null;
+  }
+
   checkNew(notes, cx) {
     const pending = notes.filter((n) => !this.checked.has(n.id) && !this.inflight.has(n.id));
     if (!pending.length) return;
+    // Non-branch modes (work/commit/compare/stash) do not need merge-base relocation.
+    if (this.info.source?.kind !== "branch") {
+      for (const n of pending) this.checked.set(n.id, { line: n.anchor?.line ?? 1 });
+      return;
+    }
     for (const n of pending) this.inflight.add(n.id);
     cx.spawn(async (cx) => {
       await cx.sleep(0);
@@ -47,50 +83,141 @@ export default class ReviewNotes {
     });
   }
 
-  save() {
+  save(cx, sendNow = false) {
     const i = this.info, body = this.input.value().trim();
     if (!body) return;
     const state = read(i.key);
-    const note = { id: Date.now().toString(36) + Math.random().toString(36).slice(2), body,
-      anchor: this.anchor, path: i.path, signature: i.signature, revision: i.tip, fork: i.fork, from: i.from };
+    const note = {
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2),
+      body,
+      anchor: this.anchor,
+      path: i.path,
+      signature: i.signature ?? null,
+      revision: i.tip ?? "HEAD",
+      fork: i.fork ?? null,
+      from: i.from ?? null,
+    };
     setShared(i.key, { ...state, notes: [...(state.notes ?? []), note] });
-    closeOverlay(this.id);
+    if (!sendNow) {
+      closeOverlay(this.id);
+      return;
+    }
+    const prompt = review.formatReviewPrompt(i.source, i.tip, [{ note, line: note.anchor.line }], { root: i.root, structured: true });
+    this.dispatchPrompt(prompt, "send", cx, true);
   }
 
-  // Edits in another file do not invalidate a note. When the blob pair changes, the
-  // original context must identify one changed line on the same side of the diff.
-  async verify(notes) {
-    const i = this.info, files = new Map(), ancestors = new Map();
-    for (const n of notes) {
-      if (n.revision === i.tip && n.fork === i.fork) { this.checked.set(n.id, { line: n.anchor.line }); continue; }
-      if (n.fork !== i.fork) { this.checked.set(n.id, { stale: true }); continue; }
-      try {
-        if (!ancestors.has(n.revision)) {
-          const result = await this.git(["merge-base", "--is-ancestor", n.revision, i.tip]);
-          if (result.code !== 0 && result.code !== 1) throw new Error("The original revision could not be read.");
-          ancestors.set(n.revision, result.code === 0);
-        }
-        if (!ancestors.get(n.revision)) { this.checked.set(n.id, { stale: true }); continue; }
-        const key = JSON.stringify([n.from, n.path]);
-        if (!files.has(key)) {
-          const raw = await this.git(["diff", "--raw", "--no-renames", "--no-abbrev", "-z", n.from, i.tip, "--", n.path]);
-          if (raw.code) throw new Error(raw.stderr.trim() || "The file could not be compared.");
-          files.set(key, { signature: review.rawFiles(raw.stdout).get(n.path)?.signature });
-        }
-        const file = files.get(key);
-        if (file.signature === n.signature) { this.checked.set(n.id, { line: n.anchor.line }); continue; }
-        if (!file.signature) { this.checked.set(n.id, { stale: true }); continue; }
-        if (!file.anchors) {
-          const patch = await this.git(review.patchArgs(n.from, i.tip, n.path));
-          if (patch.code) throw new Error(patch.stderr.trim() || "The diff could not be read.");
-          const parsed = diff.parse(patch.stdout, true);
-          // A duplicate anchor might lie in the omitted part.
-          file.anchors = parsed.cut ? new Map() : review.anchors(parsed);
-        }
-        const line = review.relocate(n.anchor, file.anchors);
-        this.checked.set(n.id, line ? { line: line.line } : { stale: true });
-      } catch (e) { this.checked.set(n.id, { error: String(e?.message ?? e) }); }
+  dispatchPrompt(prompt, mode, cx, closeOnOk = false) {
+    if (!prompt || this.sending) return;
+    const targets = this.rankedTargets();
+    const target = this.resolveTarget(targets);
+    if (!target) {
+      cx.write_to_clipboard(prompt);
+      this.feedback = { ok: false, text: "未找到运行中的 Agent 终端，已复制到剪贴板。" };
+      notify({ title: "已复制到剪贴板", body: "当前无可用 Agent 终端", level: "warning", timeout: 2400 });
+      cx.notify();
+      return;
     }
+
+    if (mode === "paste") {
+      cx.write_to_clipboard(prompt);
+      const paneInfo = target.pane ? { pane: target.pane, tab: target.tab }
+        : (panes() ?? []).find((p) => p.terminal === target.address);
+      // Close dialog overlay FIRST so it cannot steal focus from the target terminal during terminal.paste.
+      closeOverlay(this.id);
+      cx.spawn(async (cx) => {
+        try {
+          await cx.sleep(60);
+          if (paneInfo?.tab) {
+            run("tab.select", { id: paneInfo.tab });
+            await cx.sleep(70);
+          }
+          if (paneInfo?.pane) {
+            run("pane.focus", { pane: paneInfo.pane });
+            await cx.sleep(50);
+          }
+          run("terminal.paste");
+          notify({ title: "已填入 Agent 输入框", body: `${target.title}（未自动回车）`, level: "success", timeout: 2400 });
+        } catch (e) {
+          notify({ title: "填入失败", body: String(e?.message ?? e), level: "error", timeout: 2600 });
+        }
+      });
+      return;
+    }
+
+    if (target.blocked) {
+      this.feedback = { ok: false, text: `${target.title} 正等待确认 (blocked)，请改选其他 Agent 或使用「填入输入框」。` };
+      notify({ title: "目标 Agent 处于 blocked 状态", body: "已阻止直发以防误确认，可改用「填入输入框」", level: "warning", timeout: 2800 });
+      cx.notify();
+      return;
+    }
+
+    this.sending = true;
+    this.feedback = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec("hc", ["send", "--json", target.address, prompt], { timeout: 10000 });
+        if (res.code !== 0) throw new Error((res.stderr || res.stdout || `hc send exit ${res.code}`).trim());
+        notify({ title: "已直发批注给 Agent", body: target.title, level: "success", timeout: 2400 });
+        if (closeOnOk) closeOverlay(this.id);
+        else this.feedback = { ok: true, text: `已直发给 ${target.title}` };
+      } catch (e) {
+        const msg = String(e?.message ?? e);
+        this.feedback = { ok: false, text: `直发失败：${msg}` };
+        notify({ title: "直发 Agent 失败", body: msg, level: "error", timeout: 3000 });
+      } finally {
+        this.sending = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // Parallelized branch-mode verification with deduplicated ancestor/file promises.
+  async verify(notes) {
+    const i = this.info, filePromises = new Map(), ancestorPromises = new Map();
+    const checkAncestor = (rev) => {
+      if (!ancestorPromises.has(rev)) {
+        ancestorPromises.set(rev, this.git(["merge-base", "--is-ancestor", rev, i.tip]).then((result) => {
+          if (result.code !== 0 && result.code !== 1) throw new Error("The original revision could not be read.");
+          return result.code === 0;
+        }));
+      }
+      return ancestorPromises.get(rev);
+    };
+    const loadFileState = (fromRef, path) => {
+      const key = JSON.stringify([fromRef, path]);
+      if (!filePromises.has(key)) {
+        filePromises.set(key, (async () => {
+          const raw = await this.git(["diff", "--raw", "--no-renames", "--no-abbrev", "-z", fromRef, i.tip, "--", path]);
+          if (raw.code) throw new Error(raw.stderr.trim() || "The file could not be compared.");
+          return { signature: review.rawFiles(raw.stdout).get(path)?.signature, anchorsPromise: null };
+        })());
+      }
+      return filePromises.get(key);
+    };
+    await Promise.all(notes.map(async (n) => {
+      if (n.revision === i.tip && n.fork === i.fork) { this.checked.set(n.id, { line: n.anchor.line }); return; }
+      if (n.fork !== i.fork) { this.checked.set(n.id, { stale: true }); return; }
+      try {
+        const isAnc = await checkAncestor(n.revision);
+        if (!isAnc) { this.checked.set(n.id, { stale: true }); return; }
+        const file = await loadFileState(n.from, n.path);
+        if (file.signature === n.signature) { this.checked.set(n.id, { line: n.anchor.line }); return; }
+        if (!file.signature) { this.checked.set(n.id, { stale: true }); return; }
+        if (!file.anchorsPromise) {
+          file.anchorsPromise = this.git(review.patchArgs(n.from, i.tip, n.path)).then((patch) => {
+            if (patch.code) throw new Error(patch.stderr.trim() || "The diff could not be read.");
+            const parsed = diff.parse(patch.stdout, true);
+            return parsed.cut ? new Map() : review.anchors(parsed);
+          });
+        }
+        const anchors = await file.anchorsPromise;
+        const line = review.relocate(n.anchor, anchors);
+        this.checked.set(n.id, line ? { line: line.line } : { stale: true });
+      } catch (e) {
+        this.checked.set(n.id, { error: String(e?.message ?? e) });
+      }
+    }));
   }
 
   drop(id, cx) {
@@ -100,32 +227,71 @@ export default class ReviewNotes {
     cx.notify();
   }
 
+  targetBar(t, targets, active) {
+    return h_flex().flex_none().gap(5).items_center().flex_wrap()
+      .child(div().text_size(11).text_color(t.dim).child("目标 Agent:"))
+      .when(!targets.length, (e) => e.child(div().text_size(11).text_color(t.muted).child("无运行中终端（仅可复制）")))
+      .children(targets.slice(0, 5).map((tg) => {
+        const on = active?.address === tg.address;
+        const dotColor = tg.blocked ? t.ansi1 : tg.ready ? t.ansi2 : t.blocked;
+        return h_flex().id("gd-ag-" + tg.address.replace(/[^a-zA-Z0-9_-]/g, "_")).flex_none().h(22).px(7).gap(5).items_center().rounded(5).cursor_pointer()
+          .text_size(11).bg(on ? t.selected : t.raised).text_color(on ? t.foreground : t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.selectedTarget = tg.address; this.feedback = null; cx.notify(); })
+          .child(div().w(6).h(6).rounded(3).flex_none().bg(dotColor))
+          .child(div().max_w(130).truncate().child(tg.title));
+      }));
+  }
+
   render(cx) {
     const t = theme(), i = this.info;
+    const targets = this.rankedTargets();
+    const activeTarget = this.resolveTarget(targets);
     const panel = v_flex().id("review-notes").track_focus(this.handle).w_full().h_full().min_h(0).p(14).gap(9)
       .bg(t.popover).text_color(t.foreground).text_size(12.5)
       .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(this.id); cx.stop_propagation(); } });
     const title = (s) => div().font_semibold().text_size(15).truncate().child(s);
+
     if (this.input) {
       const a = this.anchor;
-      return panel.child(title("Add review note"))
+      const hasBody = Boolean(this.input.value().trim());
+      return panel.child(title("添加代码批注"))
         .child(h_flex().gap(6).items_center().child(div().flex_1().min_w(0).truncate().child(i.path))
-          .children(i.choices.map((at) => button("side-" + at.side, (a === at ? "✓ " : "") + at.side + " line " + at.line, t,
+          .children(i.choices.map((at) => button("side-" + at.side, (a === at ? "✓ " : "") + at.side + " L" + at.line, t,
             (_e, cx) => { this.anchor = at; this.input.focus(); cx.notify(); }))))
         .child(div().truncate().text_color(t.dim).child(a.text || "(empty line)"))
-        .child(Textarea.new(this.input).flex_1().min_h(40).px(8).py(6).border_1().border_color(t.input).rounded(6).bg(t.background))
-        .child(h_flex().gap(6).justify_end().child(button("cancel", "Cancel", t, () => closeOverlay(this.id)))
-          .child(button("save", "Save note", t, () => this.save(), Boolean(this.input.value().trim()))));
+        .child(Textarea.new(this.input).flex_1().min_h(44).px(8).py(6).border_1().border_color(t.input).rounded(6).bg(t.background))
+        .child(this.targetBar(t, targets, activeTarget))
+        .when(Boolean(this.feedback), (e) => e.child(div().text_size(11).text_color(this.feedback.ok ? t.ansi2 : t.ansi1).child(this.feedback.text)))
+        .child(h_flex().gap(6).justify_end()
+          .child(button("cancel", "取消", t, () => closeOverlay(this.id)))
+          .child(button("save", "保存批注", t, (_e, cx) => this.save(cx, false), hasBody && !this.sending))
+          .child(button("save-send", this.sending ? "发送中…" : "⚡ 保存并直发 Agent", t, (_e, cx) => this.save(cx, true), hasBody && Boolean(activeTarget) && !this.sending, true)));
     }
+
     const notes = notesOf(i.key), chosen = notes.filter((n) => this.checked.get(n.id)?.line && !this.excluded.has(n.id));
     this.checkNew(notes, cx);
-    return panel.child(title("Review notes · " + review.branchName(i.source.branch)))
-      .child(div().text_color(t.dim).child("Reviewed revision " + i.tip.slice(0, 12)))
+    const readyToAct = chosen.length > 0 && notes.every((n) => this.checked.has(n.id)) && !this.sending;
+    const headerTitle = i.source?.kind === "branch"
+      ? `代码批注 · ${review.branchName(i.source.branch)}`
+      : i.source?.kind === "work"
+        ? "代码批注 · 未提交变更"
+        : `代码批注 · ${String(i.tip || i.source?.sha || "").slice(0, 8)}`;
+
+    const buildPrompt = (structured) => review.formatReviewPrompt(
+      i.source,
+      i.tip,
+      chosen.map((note) => ({ note, line: this.checked.get(note.id).line })),
+      { root: i.root, structured },
+    );
+
+    return panel.child(title(headerTitle))
+      .child(this.targetBar(t, targets, activeTarget))
       .child(div().flex_1().min_h(0).relative().child(v_flex().id("review-note-list").absolute().inset_0().overflow_y_scroll().gap(8)
-        .when(!notes.length, (e) => e.child(div().text_color(t.dim).child("Click a changed line to add a note.")))
+        .when(!notes.length, (e) => e.child(div().text_color(t.dim).child("点击 Diff 中任意变更行（+ / -）即可添加行级批注。")))
         .children(notes.map((n) => {
           const c = this.checked.get(n.id), loc = c?.line || n.anchor.line;
-          const status = c?.stale ? "Outdated" : c?.error ? "Could not verify" : c?.line ? "" : "Checking…";
+          const status = c?.stale ? "已过期" : c?.error ? "校验失败" : c?.line ? "" : "校验中…";
           return v_flex().flex_none().p(7).gap(4).rounded(5).bg(t.surface)
             .child(h_flex().items_center().gap(5)
               .child(button("pick-" + n.id, this.excluded.has(n.id) || !c?.line ? "□" : "✓", t, (_e, cx) => {
@@ -134,14 +300,22 @@ export default class ReviewNotes {
               }, Boolean(c?.line)))
               .child(div().flex_1().min_w(0).truncate().child(n.path + ":" + loc + " (" + n.anchor.side + ")"))
               .when(Boolean(status), (e) => e.child(div().text_color(t.blocked).tooltip(c?.error || status).child(status)))
-              .child(button("remove-" + n.id, "Remove", t, (_e, cx) => this.drop(n.id, cx))))
-            .child(div().text_color(t.dim).truncate().child(n.anchor.text || "(empty line)")).child(div().child(n.body));
+              .child(button("remove-" + n.id, "删除", t, (_e, cx) => this.drop(n.id, cx))))
+            .child(div().text_color(t.dim).truncate().child(n.anchor.text || "(empty line)"))
+            .child(div().child(n.body));
         }))).child(Scrollbar.vertical("review-note-list").absolute().inset_0()))
-      .child(h_flex().justify_end().gap(5)
-        .child(button("close", "Close", t, () => closeOverlay(this.id)))
-        .child(button("copy", this.copied ? "Copied" : `Copy review notes (${chosen.length})`, t, (_e, cx) => {
-          cx.write_to_clipboard(review.feedback(i.source, i.tip, chosen.map((note) => ({ note, line: this.checked.get(note.id).line }))));
+      .when(Boolean(this.feedback), (e) => e.child(div().text_size(11).text_color(this.feedback.ok ? t.ansi2 : t.ansi1).child(this.feedback.text)))
+      .child(h_flex().justify_end().gap(5).flex_wrap()
+        .child(button("close", "关闭", t, () => closeOverlay(this.id)))
+        .child(button("copy", this.copied ? "已复制" : `复制 (${chosen.length})`, t, (_e, cx) => {
+          cx.write_to_clipboard(buildPrompt(i.source?.kind !== "branch"));
           this.copied = true; cx.notify();
-        }, chosen.length > 0 && notes.every((n) => this.checked.has(n.id)))));
+        }, readyToAct))
+        .child(button("paste-agent", "📋 填入输入框", t, (_e, cx) => {
+          this.dispatchPrompt(buildPrompt(true), "paste", cx, false);
+        }, readyToAct && Boolean(activeTarget)))
+        .child(button("send-agent", this.sending ? "发送中…" : `⚡ 直发 Agent (${chosen.length})`, t, (_e, cx) => {
+          this.dispatchPrompt(buildPrompt(true), "send", cx, false);
+        }, readyToAct && Boolean(activeTarget), true)));
   }
 }

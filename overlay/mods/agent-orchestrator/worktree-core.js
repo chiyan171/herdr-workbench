@@ -1,0 +1,130 @@
+// Pure Worktree path sanitizer, PR/MR refspec builder, 1-RTT inspector & safety-checked cleanup planner.
+// Zero Herdr/GPUI dependencies — 100% testable under Node.
+
+export function slugifyBranch(raw) {
+  const s = String(raw ?? "").trim()
+    .replace(/^refs\/(heads|remotes)\//, "")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, "-")
+    .replace(/^[-./]+|[-./]+$/g, "");
+  return (s || "worktree").slice(0, 64);
+}
+
+export function computeWorktreePath(repoRoot, branchOrPr, baseDir = "") {
+  const cleanRoot = String(repoRoot ?? "").replace(/\/+$/, "");
+  if (!cleanRoot || !cleanRoot.startsWith("/") || /[\0\r\n]/.test(cleanRoot)) {
+    throw new Error("Invalid repository root path.");
+  }
+  const slash = cleanRoot.lastIndexOf("/");
+  const parent = slash > 0 ? cleanRoot.slice(0, slash) : "/";
+  const repoName = cleanRoot.slice(slash + 1) || "repo";
+  const slug = slugifyBranch(branchOrPr);
+  const targetParent = String(baseDir ?? "").trim().replace(/\/+$/, "") || parent;
+  if (!targetParent.startsWith("/") || targetParent.split("/").includes("..") || /[\0\r\n]/.test(targetParent)) {
+    throw new Error("Invalid worktree base directory.");
+  }
+  const candidate = `${targetParent === "/" ? "" : targetParent}/${repoName}-wt-${slug}`;
+  if (candidate === cleanRoot || candidate.split("/").includes("..")) {
+    throw new Error("Unsafe worktree destination path.");
+  }
+  return candidate;
+}
+
+export function buildPrRefspec(prNumber, forgeKind = "github") {
+  const num = Number(String(prNumber ?? "").replace(/^#/, "").trim());
+  if (!Number.isInteger(num) || num <= 0) {
+    throw new Error("PR/MR number must be a positive integer.");
+  }
+  const isGitLab = String(forgeKind ?? "").toLowerCase().includes("gitlab");
+  const localBranch = isGitLab ? `mr-${num}` : `pr-${num}`;
+  const refspec = isGitLab
+    ? `refs/merge-requests/${num}/head:refs/heads/${localBranch}`
+    : `refs/pull/${num}/head:refs/heads/${localBranch}`;
+  return { num, localBranch, refspec, forgeKind: isGitLab ? "gitlab" : "github" };
+}
+
+export function buildWorktreeInspectScript() {
+  return `B=$1; WT=$2
+cd "$WT" 2>/dev/null || { printf '\\n%s:EXISTS\\n0\\n%s:END\\n' "$B" "$B"; exit 0; }
+printf '\\n%s:EXISTS\\n1' "$B"
+TOP=$(git --no-optional-locks rev-parse --show-toplevel 2>/dev/null || true)
+GDIR=$(git --no-optional-locks rev-parse --git-dir 2>/dev/null || true)
+CDIR=$(git --no-optional-locks rev-parse --git-common-dir 2>/dev/null || true)
+printf '\\n%s:TOP\\n%s' "$B" "$TOP"
+printf '\\n%s:GDIR\\n%s' "$B" "$GDIR"
+printf '\\n%s:CDIR\\n%s' "$B" "$CDIR"
+printf '\\n%s:BRANCH\\n' "$B"
+git --no-optional-locks symbolic-ref --short -q HEAD 2>/dev/null || true
+printf '\\n%s:HEAD\\n' "$B"
+git --no-optional-locks rev-parse -q --verify HEAD 2>/dev/null || true
+printf '\\n%s:DIRTY\\n' "$B"
+git --no-optional-locks status --porcelain 2>/dev/null | wc -l | tr -d ' '
+LOCKED=0
+if [ -n "$GDIR" ] && [ -f "$GDIR/locked" ]; then LOCKED=1; fi
+printf '\\n%s:LOCKED\\n%s' "$B" "$LOCKED"
+MERGED=0
+BR=$(git --no-optional-locks symbolic-ref --short -q HEAD 2>/dev/null || true)
+if [ -n "$BR" ]; then
+  BASE=$(git --no-optional-locks symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || true)
+  [ -z "$BASE" ] && BASE="main"
+  if git --no-optional-locks rev-parse -q --verify "$BASE" >/dev/null 2>&1; then
+    if git --no-optional-locks merge-base --is-ancestor HEAD "$BASE" 2>/dev/null; then MERGED=1; fi
+  fi
+fi
+printf '\\n%s:MERGED\\n%s' "$B" "$MERGED"
+printf '\\n%s:END\\n' "$B"`;
+}
+
+export function parseWorktreeInspectOutput(stdout, boundary) {
+  const sec = new Map();
+  const parts = String(stdout ?? "").split(`\n${boundary}:`);
+  for (let i = 1; i < parts.length; i++) {
+    const nl = parts[i].indexOf("\n");
+    if (nl < 0) continue;
+    const tag = parts[i].slice(0, nl);
+    if (tag === "END") break;
+    sec.set(tag, parts[i].slice(nl + 1).trim());
+  }
+  const exists = sec.get("EXISTS") === "1";
+  const top = sec.get("TOP") ?? "";
+  const gdir = sec.get("GDIR") ?? "";
+  const cdir = sec.get("CDIR") ?? "";
+  const isWorktree = Boolean(exists && top);
+  const isLinked = Boolean(isWorktree && gdir && cdir && gdir !== cdir && gdir.includes("/worktrees/"));
+  return {
+    exists,
+    isWorktree,
+    isMain: isWorktree && !isLinked,
+    isLinked,
+    top,
+    branch: sec.get("BRANCH") ?? "",
+    headOid: sec.get("HEAD") ?? "",
+    dirtyCount: Math.max(0, Number(sec.get("DIRTY")) || 0),
+    locked: sec.get("LOCKED") === "1",
+    merged: sec.get("MERGED") === "1",
+  };
+}
+
+// Formal safety planner for Worktree removal & optional branch deletion.
+export function evaluateWorktreeCleanup(info, { force = false, deleteBranch = false } = {}) {
+  if (!info || !info.exists || !info.isWorktree) {
+    return { allowed: false, needsForce: false, reasons: ["not-a-worktree"], gitWorktreeArgs: null, gitBranchArgs: null };
+  }
+  if (info.isMain || !info.isLinked) {
+    return { allowed: false, needsForce: false, reasons: ["main-worktree"], gitWorktreeArgs: null, gitBranchArgs: null };
+  }
+  const reasons = [];
+  if (info.dirtyCount > 0) reasons.push(`dirty:${info.dirtyCount}`);
+  if (info.locked) reasons.push("locked");
+  if (deleteBranch && info.branch && !info.merged) reasons.push("unmerged-branch");
+
+  if (reasons.length > 0 && !force) {
+    return { allowed: false, needsForce: true, reasons, gitWorktreeArgs: null, gitBranchArgs: null };
+  }
+
+  const gitWorktreeArgs = ["worktree", "remove", ...(force ? ["--force"] : []), info.top];
+  const gitBranchArgs = deleteBranch && info.branch
+    ? ["branch", force ? "-D" : "-d", info.branch]
+    : null;
+  return { allowed: true, needsForce: false, reasons, gitWorktreeArgs, gitBranchArgs };
+}

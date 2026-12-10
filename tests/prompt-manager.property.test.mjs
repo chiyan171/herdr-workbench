@@ -10,6 +10,7 @@ import {
   buildPromptPlan,
   computePromptLayout,
   extractVariables,
+  findPromptMatchSnippet,
   formatExportMarkdown,
   inferLang,
   isRowMenuBadgeHit,
@@ -17,17 +18,20 @@ import {
   mergeUndoState,
   nextPromptId,
   normalizePrompt,
+  normalizeSearchText,
   normalizeStore,
   preparePrompts,
   renderPromptTemplate,
   slugifyCategoryId,
   toggleBatchKey,
+  tokenizeSearchQuery,
 } from "../overlay/mods/prompt-manager/core.js";
 import {
+  exportJsonFile,
   exportMarkdownFile,
+  importJsonFile,
   loadOrSeedStore,
   saveStoreAtomic,
-  syncFromMagpie,
 } from "../overlay/mods/prompt-manager/store.mjs";
 import { buildRefRows } from "../overlay/mods/git-panel/refs-tree.js";
 import { TOOL_SPEC, decideToolAction } from "../overlay/mods/tabs-names/tab-tools.js";
@@ -136,55 +140,43 @@ test("PM5: mergeUndoState accumulates sequential deletes and resets on kind swit
   assert.equal(sw.items.length, 1);
 });
 
-test("PM6: Isolated E2E store.mjs auto-imports Magpie SQLite DB read-only, saves atomically with .bak, syncs incrementally, and exports MD", async () => {
+test("PM6: Isolated E2E store.mjs boots cleanly on empty machine, saves atomically with .bak, exports/imports JSON & MD with tombstones", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-pm-e2e-"));
-  const dbPath = path.join(tmp, "magpie.db");
   const storePath = path.join(tmp, "prompts.json");
+  const jsonPath = path.join(tmp, "export.json");
   const mdPath = path.join(tmp, "export.md");
   try {
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(dbPath);
-    db.exec(`CREATE TABLE docs (path TEXT PRIMARY KEY, coll TEXT NOT NULL, body TEXT NOT NULL, version INTEGER NOT NULL, updated INTEGER NOT NULL);`);
-    const ins = db.prepare("INSERT INTO docs (path, coll, body, version, updated) VALUES (?, ?, ?, 1, 1)");
-    ins.run("meta/schema", "meta", JSON.stringify({
-      categories: [{ id: "custom-ops", label: "运维场景", description: "服务器与部署" }],
-      next_prompt_num: 3,
-      next_principle_num: 2,
-    }));
-    ins.run("prompts/P-01", "prompts", JSON.stringify({
-      id: "P-01", title: "测试 Prompt", category: "custom-ops", prompt: "检查 {{host}}", when_to_use: "上线前", tags: ["ops"],
-    }));
-    ins.run("principles/M-01", "principles", JSON.stringify({
-      id: "M-01", title: "先证据后结论", summary: "永远以源码和实测为准",
-    }));
-    db.close();
-
-    const seeded = await loadOrSeedStore({ storePath, magpieDbPath: dbPath });
+    const seeded = await loadOrSeedStore({ storePath });
     assert.equal(seeded.ok, true);
-    assert.equal(seeded.autoImported?.prompts, 1);
-    assert.equal(seeded.autoImported?.principles, 1);
+    assert.equal(seeded.autoImported, null);
     assert.equal(fs.existsSync(storePath), true);
 
-    // Atomic save creates .bak
-    seeded.store.prompts.find((p) => p.id === "P-01").pinned = true;
-    saveStoreAtomic(storePath, seeded.store);
+    seeded.store.categories.push({ id: "custom-ops", label: "运维场景", description: "服务器与部署" });
+    seeded.store.prompts.push({
+      id: "P-01", title: "测试 Prompt", category: "custom-ops", prompt: "检查 {{host}}",
+      when_to_use: "上线前", tags: ["ops"], pinned: true,
+    });
+    const saved1 = saveStoreAtomic(storePath, seeded.store);
     assert.equal(fs.existsSync(`${storePath}.bak`), true);
 
-    // Incremental sync adds new doc without clobbering local pin
-    const db2 = new DatabaseSync(dbPath);
-    db2.prepare("INSERT INTO docs (path, coll, body, version, updated) VALUES (?, ?, ?, 1, 2)")
-      .run("prompts/P-02", "prompts", JSON.stringify({ id: "P-02", title: "新增条目", category: "custom-ops", prompt: "跑全量检查" }));
-    db2.close();
-    const synced = await syncFromMagpie({ storePath, magpieDbPath: dbPath });
-    assert.equal(synced.ok, true);
-    assert.equal(synced.added, 1);
-    assert.equal(synced.store.prompts.find((p) => p.id === "P-01")?.pinned, true);
+    const outJson = exportJsonFile(saved1, jsonPath);
+    assert.equal(outJson, jsonPath);
+    const incomingPayload = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
+    incomingPayload.prompts.push({
+      id: "P-02", title: "新增条目", category: "custom-ops", prompt: "跑全量检查",
+    });
+    fs.writeFileSync(jsonPath, JSON.stringify(incomingPayload, null, 2), "utf8");
 
-    const outMd = exportMarkdownFile(synced.store, mdPath);
+    const imported = await importJsonFile({ storePath, inPath: jsonPath });
+    assert.equal(imported.ok, true);
+    assert.equal(imported.added, 1);
+    assert.equal(imported.store.prompts.find((p) => p.id === "P-01")?.pinned, true);
+
+    const outMd = exportMarkdownFile(imported.store, mdPath);
     assert.equal(outMd, mdPath);
     const mdText = fs.readFileSync(mdPath, "utf8");
     assert.ok(mdText.includes("测试 Prompt") && mdText.includes("新增条目"));
-    assert.ok(formatExportMarkdown(synced.store).includes("运维场景"));
+    assert.ok(formatExportMarkdown(imported.store).includes("运维场景"));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -243,8 +235,8 @@ test("PM7: Unified 5-pillar contracts (prompt-manager Zero-CLS/paste, tab-tools 
   assert.ok(wideReturnIdx > splitIdx, "Git head() must have a wide showWorkColumn return block");
   const narrowBranch = headSrc.slice(splitIdx, wideReturnIdx);
   const wideBranch = headSrc.slice(wideReturnIdx);
-  assert.ok(narrowBranch.includes(".when(!this.standalone") && narrowBranch.includes("wideTabBtn("), "Git narrow sidebar header must render wideTabBtn gated by !this.standalone");
-  assert.ok(wideBranch.includes(".when(!this.standalone") && wideBranch.includes("wideTabBtn("), "Git wide sidebar header must also render wideTabBtn gated by !this.standalone");
+  assert.ok(narrowBranch.includes(".when(!this.isStandaloneNow()") && narrowBranch.includes("wideTabBtn("), "Git narrow sidebar header must render wideTabBtn gated by !this.isStandaloneNow()");
+  assert.ok(wideBranch.includes(".when(!this.isStandaloneNow()") && wideBranch.includes("wideTabBtn("), "Git wide sidebar header must also render wideTabBtn gated by !this.isStandaloneNow()");
   assert.ok(gpSrc.includes('sbTab("work", "更改"'), "Git sidebar must provide 更改 tab");
   assert.ok(gpSrc.includes('sbTab("graph", "泳道")'), "Git sidebar must provide 泳道 tab");
   assert.ok(gpSrc.includes('sbTab("branches", "分支"'), "Git sidebar must provide 分支 tab");
@@ -458,32 +450,32 @@ test("PM12: Host-contract invariants for prompt-manager/main.js (no exec stdin, 
   assert.ok(pmSrc.includes("this.varSlotInputs") && pmSrc.includes("syncVarSlots("), "variable fill-in inputs must use pre-allocated pool created in init()");
 });
 
-test("PM13: Magpie principle hydration preserves insight/quote/watchout/related_prompts and sync-magpie preserves local archived state", async () => {
+test("PM13: JSON import hydrates principle body/notes and preserves local archived state", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-pm-principle-"));
-  const dbPath = path.join(tmp, "magpie.db");
+  const jsonPath = path.join(tmp, "incoming.json");
   const storePath = path.join(tmp, "prompts.json");
   try {
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(dbPath);
-    db.exec(`CREATE TABLE docs (path TEXT PRIMARY KEY, coll TEXT NOT NULL, body TEXT NOT NULL, version INTEGER NOT NULL, updated INTEGER NOT NULL);`);
-    const ins = db.prepare("INSERT INTO docs (path, coll, body, version, updated) VALUES (?, ?, ?, 1, 1)");
-    ins.run("principles/M-01", "principles", JSON.stringify({
-      id: "M-01",
-      title: "敢提狂想级目标",
-      insight: "喊出数量级目标才会逼出架构重构。",
-      quote: "让这个快 100 倍。",
-      watchout: "不要滥用最小补丁。",
-      related_prompts: ["P-02", "P-24"],
-    }));
-    ins.run("prompts/P-09", "prompts", JSON.stringify({
-      id: "P-09",
-      title: "去黑话",
-      category: "alignment",
-      prompt: "像正常人一样讲重点",
-    }));
-    db.close();
+    fs.writeFileSync(jsonPath, JSON.stringify({
+      prompts: [
+        {
+          id: "M-01",
+          kind: "principle",
+          title: "敢提狂想级目标",
+          category: "governance",
+          prompt: "喊出数量级目标才会逼出架构重构。\n\n让这个快 100 倍。",
+          dont_use_when: "不要滥用最小补丁。",
+          notes: "关联 Prompt：P-02, P-24",
+        },
+        {
+          id: "P-09",
+          kind: "prompt",
+          title: "去黑话",
+          category: "alignment",
+          prompt: "像正常人一样讲重点",
+        },
+      ],
+    }), "utf8");
 
-    // Seed an older local store where M-01 only had title as prompt and P-09 is locally archived
     saveStoreAtomic(storePath, normalizeStore({
       prompts: [
         { id: "M-01", kind: "principle", title: "敢提狂想级目标", category: "governance", prompt: "敢提狂想级目标", archived: true },
@@ -491,17 +483,17 @@ test("PM13: Magpie principle hydration preserves insight/quote/watchout/related_
       ],
     }));
 
-    const synced = await syncFromMagpie({ storePath, magpieDbPath: dbPath });
+    const synced = await importJsonFile({ storePath, inPath: jsonPath });
     assert.equal(synced.ok, true);
     const m1 = synced.store.prompts.find((p) => p.id === "M-01");
     assert.ok(m1.prompt.includes("喊出数量级目标才会逼出架构重构。"), "must hydrate insight");
     assert.ok(m1.prompt.includes("让这个快 100 倍。"), "must hydrate quote");
-    assert.equal(m1.dont_use_when, "不要滥用最小补丁。", "must map watchout to dont_use_when");
-    assert.ok(m1.notes.includes("P-02") && m1.notes.includes("P-24"), "must map related_prompts to notes");
+    assert.equal(m1.dont_use_when, "不要滥用最小补丁。", "must preserve dont_use_when");
+    assert.ok(m1.notes.includes("P-02") && m1.notes.includes("P-24"), "must preserve related_prompts notes");
     assert.equal(m1.archived, true, "must preserve local archived state on principle");
 
     const p9 = synced.store.prompts.find((p) => p.id === "P-09");
-    assert.equal(p9.archived, true, "sync-magpie must NEVER unarchive locally retired prompts");
+    assert.equal(p9.archived, true, "import-json must NEVER unarchive locally retired prompts");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -925,7 +917,224 @@ test("PM22: clicking insert-to-terminal increments use_count +1 and strictly sor
   const pmSrc = fs.readFileSync(new URL("../overlay/mods/prompt-manager/main.js", import.meta.url), "utf8");
   assert.ok(pmSrc.includes('this.sortBy = "used";'), "prompt-manager must default to count-DESC sort (used)");
   assert.ok(pmSrc.includes("applyPromptUsageBump("), "bumpUsage must use pure applyPromptUsageBump helper");
-  assert.ok(pmSrc.includes("syncFromSharedRev(") && pmSrc.includes("cx.timer.every(1200"), "prompt-manager must sync prompt-manager.rev across all open tabs/sidebar instances");
+  assert.ok(pmSrc.includes("syncFromSharedRev(") && pmSrc.includes('shared("prompt-manager.rev")'), "prompt-manager must sync prompt-manager.rev across all open tabs/sidebar instances");
   assert.ok(pmSrc.includes("saved: true"), "persistStoreSilent must re-broadcast prompt-manager.rev after disk commit");
   assert.ok(pmSrc.includes("已用 ${p.use_count} 次"), "detailPanel must display live usage count badge");
+});
+
+test("PM23: mergeImportedStore respects trash tombstones, never resurrects deleted prompts or empty categories across 300 fuzz rounds, and refresh button reloads locally", () => {
+  let seed = 0x23a01 >>> 0;
+  const rng = () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const magpiePool = Array.from({ length: 30 }, (_, i) => ({
+    id: `P-${String(i + 1).padStart(2, "0")}`,
+    title: `Magpie Prompt ${i + 1}`,
+    prompt: `Body ${i + 1}`,
+    category: i < 10 ? "cat-a" : i < 20 ? "cat-b" : "cat-deleted",
+  }));
+  const incoming = normalizeStore({
+    categories: [
+      { id: "cat-a", label: "分类A", description: "" },
+      { id: "cat-b", label: "分类B", description: "" },
+      { id: "cat-deleted", label: "已删分类", description: "" },
+    ],
+    prompts: magpiePool,
+  });
+
+  // Start with only cat-a & cat-b; all cat-deleted items were deleted into trash
+  let local = normalizeStore({
+    categories: [
+      { id: "cat-a", label: "分类A", description: "" },
+      { id: "cat-b", label: "分类B", description: "" },
+    ],
+    prompts: magpiePool.slice(0, 20),
+    trash: magpiePool.slice(20),
+  });
+  assert.deepEqual(local.categories.map((c) => c.id), ["cat-a", "cat-b"], "normalizeStore must NOT force-inject unused general category");
+
+  const deletedSet = new Set(local.trash.map((t) => t.id));
+  for (let round = 0; round < 300; round++) {
+    if (rng() < 0.35 && local.prompts.length > 5) {
+      const idx = Math.floor(rng() * local.prompts.length);
+      const [victim] = local.prompts.splice(idx, 1);
+      local.trash.push(victim);
+      deletedSet.add(victim.id);
+    }
+    const merged = mergeImportedStore(local, incoming);
+    local = merged.store;
+    // Zero deleted prompts may ever resurrect
+    for (const p of local.prompts) {
+      assert.equal(deletedSet.has(p.id), false, `round=${round}: deleted prompt ${p.id} resurrected on Magpie sync`);
+    }
+    // Deleted empty category cat-deleted must NEVER resurrect
+    assert.equal(local.categories.some((c) => c.id === "cat-deleted"), false,
+      `round=${round}: deleted empty category cat-deleted resurrected on Magpie sync`);
+  }
+
+  // Brand-new Magpie prompt NOT in trash MUST still import cleanly along with its category
+  const withBrandNew = normalizeStore({
+    categories: [...incoming.categories, { id: "cat-new", label: "新分类", description: "" }],
+    prompts: [...incoming.prompts, { id: "P-99", title: "Brand New", prompt: "fresh", category: "cat-new" }],
+  });
+  const mNew = mergeImportedStore(local, withBrandNew);
+  assert.equal(mNew.added, 1);
+  assert.ok(mNew.store.prompts.some((p) => p.id === "P-99"));
+  assert.ok(mNew.store.categories.some((c) => c.id === "cat-new"));
+
+  // Top-right ↻ refresh button & cmd === "refresh" must reload local store, NOT syncMagpie
+  const pmSrc = fs.readFileSync(new URL("../overlay/mods/prompt-manager/main.js", import.meta.url), "utf8");
+  assert.ok(pmSrc.includes('if (cmd === "refresh") this.loadStore(cx);'), "refresh command must reload local store");
+  const syncBtnIdx = pmSrc.indexOf('id("pm-sync")');
+  assert.ok(syncBtnIdx > 0);
+  const syncBtnSlice = pmSrc.slice(syncBtnIdx, syncBtnIdx + 300);
+  assert.ok(syncBtnSlice.includes("this.loadStore(cx)"), "top-right refresh icon must call loadStore(cx), not syncMagpie(cx)");
+});
+
+test("PM24 [I-PM-FULLTEXT-SEARCH]: LIKE search covers 100% of prompt fields (body/English/when/dont_use/anti_pattern/notes/source/tags/cat/date/aliases) with 300-round bigram fuzz", () => {
+  // 1. Normalization 1:1 length invariant + full-width/smart-quote parity
+  const sampleRaw = "让提示词“稍微妄想” ２００X ‘Pro’　：Test";
+  const sampleNorm = normalizeSearchText(sampleRaw);
+  assert.equal(sampleNorm.length, sampleRaw.length, "normalizeSearchText must preserve 1:1 code-unit length");
+  assert.equal(sampleNorm, '让提示词"稍微妄想" 200x \'pro\' :test');
+  assert.deepEqual(tokenizeSearchQuery("  “稍微妄想”　２００X 200x "), ['"稍微妄想"', "200x"]);
+
+  // 2. Real-world M-01 + every field individually
+  const m01 = {
+    id: "M-01",
+    kind: "principle",
+    title: "让提示词“稍微妄想一点”",
+    category: "scene-alpha",
+    prompt: "注意：\n• 让这个快 200 倍\n• 删掉一半代码库",
+    variants: [
+      { label: "English · Pro", lang: "en", text: "1. make this 200x faster\n4. find all implicit invariants, formally prove them or find counterexamples" },
+    ],
+    when_to_use: "Lauren认为提示词应当大胆到近乎妄想。",
+    dont_use_when: "把“最小改动”误用为放任一次性 hack 和局部补丁蔓延。",
+    anti_pattern: "只做保守微调而不测根因",
+    notes: "关联 Prompt：P-02, P-24 · 原理复述",
+    source: "https://example.org/lauren-essay",
+    tags: ["妄想型", "invariants"],
+    lang: "bilingual",
+    added_at: "2026-12-06",
+    updated_at: "2026-12-09",
+  };
+  const store1 = normalizeStore({
+    categories: [{ id: "scene-alpha", label: "高阶心法组", description: "架构级提速与抽象设计" }],
+    prompts: [m01],
+  });
+  const prep1 = preparePrompts(store1);
+  const queriesMustHit = [
+    "M-01",
+    "稍微妄想",
+    '"稍微妄想一点"', // straight quotes match curly quotes
+    "２００",         // full-width matches half-width
+    "删掉一半代码库",  // prompt body
+    "counterexamples", // English variant text
+    "English · Pro",   // variant label
+    "Lauren",          // when_to_use
+    "局部补丁",        // dont_use_when
+    "hack",            // dont_use_when ASCII
+    "保守微调",        // anti_pattern
+    "P-24",            // notes
+    "原理复述",        // notes CJK
+    "lauren-essay",    // source
+    "妄想型",          // tags
+    "高阶心法组",      // category label
+    "scene-alpha",     // category id
+    "心法",            // kind alias
+    "双语",            // lang alias
+    "2026-12-06",      // added_at
+    "english 原理复述", // cross-field multi-token AND
+    "妄想 counterexamples",
+  ];
+  for (const q of queriesMustHit) {
+    const plan = buildPromptPlan(prep1, { scope: "all", query: q });
+    assert.deepEqual(plan.items.map((x) => x.id), ["M-01"], `query "${q}" must match M-01`);
+  }
+
+  // Match snippet identifies non-title fields cleanly and returns null when all tokens hit title
+  const itemM01 = prep1.items[0];
+  assert.equal(findPromptMatchSnippet(itemM01, "稍微妄想"), null, "title-only match should keep default snippet");
+  const enHit = findPromptMatchSnippet(itemM01, "妄想 counterexamples");
+  assert.equal(enHit?.field, "English · Pro");
+  assert.ok(enHit?.text.toLowerCase().includes("counterexamples"));
+  const noteHit = findPromptMatchSnippet(itemM01, "原理复述");
+  assert.equal(noteHit?.field, "备注");
+  assert.ok(noteHit?.text.includes("原理复述"));
+  const dontHit = findPromptMatchSnippet(itemM01, "局部补丁");
+  assert.equal(dontHit?.field, "何时勿用");
+  assert.ok(dontHit?.text.includes("局部补丁"));
+  const antiHit = findPromptMatchSnippet(itemM01, "保守微调");
+  assert.equal(antiHit?.field, "反模式");
+  const srcHit = findPromptMatchSnippet(itemM01, "lauren-essay");
+  assert.equal(srcHit?.field, "来源");
+
+  // 3. 300-round randomized fuzz with 80 prompts (>64 bigram threshold) across active & archived scopes
+  const rng = mulberry32(0x24f00d);
+  const fields = [
+    { key: "prompt", label: "正文" },
+    { key: "variant", label: "English · Pro" },
+    { key: "when_to_use", label: "适用时机" },
+    { key: "dont_use_when", label: "何时勿用" },
+    { key: "anti_pattern", label: "反模式" },
+    { key: "notes", label: "备注" },
+    { key: "source", label: "来源" },
+    { key: "tags", label: "标签" },
+  ];
+  const baseCats = [
+    { id: "cat-1", label: "场景一", description: "描述甲" },
+    { id: "cat-2", label: "场景二", description: "描述乙" },
+  ];
+  const fuzzPrompts = [];
+  const canaries = [];
+  for (let i = 0; i < 80; i++) {
+    const f = fields[i % fields.length];
+    const token = `canary_${i}_${Math.floor(rng() * 1e6).toString(36)}`;
+    const archived = i >= 65;
+    const rec = {
+      id: `P-${String(i + 1).padStart(2, "0")}`,
+      title: `Entry ${i + 1}`,
+      category: baseCats[i % 2].id,
+      prompt: "base body text",
+      variants: [{ label: "English · Pro", lang: "en", text: "base english text" }],
+      when_to_use: "base when",
+      dont_use_when: "base dont",
+      anti_pattern: "base anti",
+      notes: "base notes",
+      source: "base source",
+      tags: ["base"],
+      archived,
+    };
+    if (f.key === "variant") rec.variants[0].text += ` ${token}`;
+    else if (f.key === "tags") rec.tags.push(token);
+    else rec[f.key] += ` ${token}`;
+    fuzzPrompts.push(rec);
+    canaries.push({ id: rec.id, token, label: f.label, archived });
+  }
+  const prepFuzz = preparePrompts(normalizeStore({ categories: baseCats, prompts: fuzzPrompts }));
+  const naiveFuzz = { categories: prepFuzz.categories, items: prepFuzz.items, catLabelById: prepFuzz.catLabelById };
+
+  for (let r = 0; r < 300; r++) {
+    const c = canaries[Math.floor(rng() * canaries.length)];
+    const scope = c.archived ? "archived" : "all";
+    // Mix uppercase/full-width randomly
+    const q = r % 3 === 0 ? c.token.toUpperCase() : c.token;
+    const fast = buildPromptPlan(prepFuzz, { scope, query: q });
+    const naive = buildPromptPlan(naiveFuzz, { scope, query: q });
+    assert.deepEqual(fast.items.map((x) => x.id), [c.id], `round ${r}: indexed path missed ${c.id} in ${c.label}`);
+    assert.deepEqual(fast.items.map((x) => x.id), naive.items.map((x) => x.id), `round ${r}: fast/naive diverged`);
+    const snip = findPromptMatchSnippet(fast.items[0], q);
+    assert.equal(snip?.field, c.label, `round ${r}: expected snippet field ${c.label}, got ${snip?.field}`);
+    assert.ok(normalizeSearchText(snip?.text || "").includes(c.token), `round ${r}: snippet must contain ${c.token}`);
+  }
+
+  // Archived 0-hit bigram short-circuit must preserve archivedCategoryFacets (regression fix for core.js L796)
+  const archZeroFast = buildPromptPlan(prepFuzz, { scope: "archived", query: "definitely_missing_bigram_token_999" });
+  const archZeroNaive = buildPromptPlan(naiveFuzz, { scope: "archived", query: "definitely_missing_bigram_token_999" });
+  assert.equal(archZeroFast.items.length, 0);
+  assert.deepEqual(archZeroFast.categoryFacets, archZeroNaive.categoryFacets, "archived bigram 0-hit early return must preserve archivedCategoryFacets");
+
+  // Host-contract checks on main.js
+  const pmSrc = fs.readFileSync(new URL("../overlay/mods/prompt-manager/main.js", import.meta.url), "utf8");
+  assert.ok(pmSrc.includes("findPromptMatchSnippet("), "main.js must render match-field snippets via findPromptMatchSnippet");
+  assert.ok(pmSrc.includes('id("pm-q-expand-all")') && pmSrc.includes('id("pm-q-expand-arch")'), "main.js empty search state must offer one-click cross-scope expand buttons");
 });

@@ -15,6 +15,99 @@ const RE_CJK = /[\u4e00-\u9fa5]/;
 const RE_WS = /\s+/g;
 const HAS_OWN = Object.prototype.hasOwnProperty;
 
+// Fast O(N) 1:1 code-unit-preserving search normalizer (lowercase ASCII, full-width -> half-width, smart quotes -> straight).
+export function normalizeSearchText(str) {
+  const s = String(str ?? "");
+  const n = s.length;
+  if (n === 0) return "";
+  let out = "";
+  let last = 0;
+  for (let i = 0; i < n; i++) {
+    let c = s.charCodeAt(i);
+    let rep = 0;
+    if (c >= 65 && c <= 90) {
+      rep = c + 32;
+    } else if (c >= 0xFF01 && c <= 0xFF5E) {
+      c -= 0xFEE0;
+      rep = (c >= 65 && c <= 90) ? (c + 32) : c;
+    } else if (c === 0x3000) {
+      rep = 32;
+    } else if (c === 0x201C || c === 0x201D) {
+      rep = 34;
+    } else if (c === 0x2018 || c === 0x2019) {
+      rep = 39;
+    }
+    if (rep !== 0) {
+      if (i > last) out += s.slice(last, i);
+      out += String.fromCharCode(rep);
+      last = i + 1;
+    }
+  }
+  return last === 0 ? s : (last < n ? out + s.slice(last) : out);
+}
+
+export function tokenizeSearchQuery(query) {
+  const rawQ = normalizeSearchText(query).trim();
+  if (!rawQ) return null;
+  const parts = rawQ.split(/\s+/);
+  if (parts.length === 1) return parts;
+  const tokens = [];
+  for (let i = 0; i < parts.length; i++) {
+    const pt = parts[i];
+    if (pt && tokens.indexOf(pt) === -1) tokens.push(pt);
+  }
+  return tokens.length ? tokens : null;
+}
+
+export function findPromptMatchSnippet(item, query) {
+  if (!item) return null;
+  const tokens = tokenizeSearchQuery(query);
+  if (!tokens) return null;
+  const titleNorm = normalizeSearchText(item.title || "");
+  let targetTok = "";
+  for (let i = 0; i < tokens.length; i++) {
+    if (titleNorm.indexOf(tokens[i]) === -1) { targetTok = tokens[i]; break; }
+  }
+  if (!targetTok) return null;
+
+  const candidates = [
+    { field: "正文", text: item.prompt },
+  ];
+  const vars = item.variants;
+  if (Array.isArray(vars)) {
+    for (let i = 0; i < vars.length; i++) {
+      const v = vars[i];
+      if (!v) continue;
+      if (v.text) candidates.push({ field: v.label || `变体 ${i + 1}`, text: v.text });
+      if (v.label) candidates.push({ field: "变体", text: v.label });
+    }
+  }
+  candidates.push(
+    { field: "适用时机", text: item.when_to_use },
+    { field: "何时勿用", text: item.dont_use_when },
+    { field: "反模式", text: item.anti_pattern },
+    { field: "备注", text: item.notes },
+    { field: "来源", text: item.source },
+    { field: "标签", text: Array.isArray(item.tags) && item.tags.length ? item.tags.join(", ") : "" },
+    { field: "分类", text: item._catLabel || item.category },
+    { field: "ID", text: item.id },
+  );
+
+  for (let i = 0; i < candidates.length; i++) {
+    const raw = String(candidates[i].text ?? "");
+    if (!raw) continue;
+    const idx = normalizeSearchText(raw).indexOf(targetTok);
+    if (idx === -1) continue;
+    const start = Math.max(0, idx - 22);
+    const end = Math.min(raw.length, idx + targetTok.length + 68);
+    const body = raw.slice(start, end).replace(RE_WS, " ").trim();
+    const prefix = start > 0 ? "…" : "";
+    const suffix = end < raw.length ? "…" : "";
+    return { field: candidates[i].field, text: `${prefix}${body}${suffix}` };
+  }
+  return null;
+}
+
 const cmpStr = (a, b) => {
   const as = String(a ?? ""), bs = String(b ?? "");
   const al = as.toLowerCase(), bl = bs.toLowerCase();
@@ -378,9 +471,6 @@ export function normalizeStore(raw) {
     const nc = normalizeCategory(rawCats[i]);
     if (nc && !catMap.has(nc.id)) catMap.set(nc.id, nc);
   }
-  if (!catMap.has("general")) {
-    catMap.set("general", { id: "general", label: "通用场景", description: "日常高频指令与未归类 Prompt" });
-  }
 
   const today = todayIso();
   const seenIds = new Set();
@@ -393,13 +483,21 @@ export function normalizeStore(raw) {
     if (!np || seenIds.has(np.id)) continue;
     seenIds.add(np.id);
     if (!catMap.has(np.category)) {
-      catMap.set(np.category, { id: np.category, label: np.category, description: "" });
+      catMap.set(
+        np.category,
+        np.category === "general"
+          ? { id: "general", label: "通用场景", description: "日常高频指令与未归类 Prompt" }
+          : { id: np.category, label: np.category, description: "" },
+      );
     }
     const pn = parsePrefixedNum(np.id, 80, 112); // 'P'/'p'
     if (pn > maxP) maxP = pn;
     const mn = parsePrefixedNum(np.id, 77, 109); // 'M'/'m'
     if (mn > maxM) maxM = mn;
     prompts.push(np);
+  }
+  if (catMap.size === 0) {
+    catMap.set("general", { id: "general", label: "通用场景", description: "日常高频指令与未归类 Prompt" });
   }
 
   const trash = [];
@@ -479,16 +577,45 @@ export function preparePrompts(store) {
     const vars = p.variants;
     if (vars && vars.length > 0) {
       if (vars.length === 1) {
-        varText = `${vars[0].label} ${vars[0].text}`;
+        varText = `${vars[0].label}\n${vars[0].lang}\n${vars[0].text}`;
       } else {
         const parts = new Array(vars.length);
-        for (let v = 0; v < vars.length; v++) parts[v] = `${vars[v].label} ${vars[v].text}`;
-        varText = parts.join(" ");
+        for (let v = 0; v < vars.length; v++) parts[v] = `${vars[v].label}\n${vars[v].lang}\n${vars[v].text}`;
+        varText = parts.join("\n");
       }
     }
     const tags = p.tags;
     const tagStr = tags.length === 0 ? "" : (tags.length === 1 ? tags[0] : tags.join(" "));
-    const hay = `${p.id} ${p.title} ${catLabel} ${p.when_to_use} ${tagStr} ${p.prompt} ${varText}`.toLowerCase();
+    const kindAlias = p.kind === "principle" ? "principle 心法 思维心法" : "prompt 提示词";
+    const langAlias = p.lang === "bilingual"
+      ? "bilingual 双语 中英 english 英文 中文"
+      : p.lang === "en"
+        ? "en english 英文"
+        : "zh chinese 中文";
+    const hayParts = [
+      p.id,
+      p.title,
+      catLabel,
+      p.category !== catLabel ? p.category : "",
+      p.prompt,
+      varText,
+      p.when_to_use,
+      p.dont_use_when,
+      p.anti_pattern,
+      p.notes,
+      p.source,
+      tagStr,
+      kindAlias,
+      langAlias,
+      p.added_at,
+      p.updated_at,
+    ];
+    let hayRaw = "";
+    for (let h = 0; h < hayParts.length; h++) {
+      const part = hayParts[h];
+      if (part) hayRaw = hayRaw ? `${hayRaw}\n${part}` : part;
+    }
+    const hay = normalizeSearchText(hayRaw);
     const updatedTs = parseUpdatedTs(p.updated_at);
     const snippetSrc = p.when_to_use || p.prompt || "";
     const snippet = snippetSrc ? snippetSrc.replace(RE_WS, " ").trim().slice(0, 110) : "";
@@ -678,20 +805,7 @@ export function buildPromptPlan(prepared, {
 } = {}) {
   const all = prepared?.items ?? [];
   const index = prepared?._index;
-  const rawQ = String(query ?? "").trim();
-  let tokens = null;
-  if (rawQ) {
-    const parts = rawQ.toLowerCase().split(/\s+/);
-    if (parts.length === 1) {
-      tokens = parts;
-    } else {
-      tokens = [];
-      for (let i = 0; i < parts.length; i++) {
-        const pt = parts[i];
-        if (pt && tokens.indexOf(pt) === -1) tokens.push(pt);
-      }
-    }
-  }
+  const tokens = tokenizeSearchQuery(query);
 
   if (index && all.length === index.itemCount) {
     const scopeKey = scope === "archived" || scope === "pinned" || scope === "recent" || scope === "principles" ? scope : "all";
@@ -788,7 +902,7 @@ export function buildPromptPlan(prepared, {
                     return {
                       items: [],
                       stats: { ...index.statsBase, filteredTotal: 0 },
-                      categoryFacets: index.categoryFacets,
+                      categoryFacets: scopeCategoryFacets,
                       tagFacets: index.tagFacets,
                     };
                   }
@@ -957,9 +1071,14 @@ export function mergeImportedStore(currentStore, incomingStore) {
   for (let i = 0; i < cur.categories.length; i++) {
     catMap.set(cur.categories[i].id, cur.categories[i]);
   }
+  const incCatById = new Map();
   for (let i = 0; i < inc.categories.length; i++) {
     const c = inc.categories[i];
-    if (!catMap.has(c.id)) catMap.set(c.id, c);
+    if (!incCatById.has(c.id)) incCatById.set(c.id, c);
+  }
+  const trashIds = new Set();
+  for (let i = 0; i < cur.trash.length; i++) {
+    if (cur.trash[i]?.id) trashIds.add(cur.trash[i].id);
   }
 
   const byId = new Map();
@@ -977,11 +1096,15 @@ export function mergeImportedStore(currentStore, incomingStore) {
     const tk = `${p.kind}:${p.title.toLowerCase()}`;
     const existingId = byId.has(p.id) ? p.id : byTitleKind.get(tk);
     if (!existingId) {
+      if (trashIds.has(p.id)) {
+        skipped++;
+        continue;
+      }
       const cloned = { ...p, variants: p.variants.slice(), tags: p.tags.slice() };
       byId.set(p.id, cloned);
       if (!byTitleKind.has(tk)) byTitleKind.set(tk, p.id);
       if (!catMap.has(cloned.category)) {
-        catMap.set(cloned.category, { id: cloned.category, label: cloned.category, description: "" });
+        catMap.set(cloned.category, incCatById.get(cloned.category) || { id: cloned.category, label: cloned.category, description: "" });
       }
       added++;
       continue;

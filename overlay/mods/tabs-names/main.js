@@ -82,35 +82,37 @@ export default class Tabs extends View {
     this.pendingTools = new Map();
     // names: Hide Names can also be installed without File Editor.
     if (!checking()) cx.spawn(async cx => {
-      this.hasEditor = await readTextFile(`${appHome()}/mods/file-editor/mod.json`).then(text => text != null, () => false);
-      if (this.hasEditor) cx.notify();
       for (;;) {
         const command = await nextCommand();
-        if (command === "toggle-files") {
-          this.togglePanel("files", cx);
-        } else if (command === "toggle-git") {
-          this.togglePanel("git", cx);
-        } else if (command === "toggle-git-tab" || command === "open-git-tab") {
-          this.openToolTab("git", command === "open-git-tab" ? "open" : "toggle", cx);
-        } else if (command === "toggle-sessions") {
-          this.togglePanel("sessions", cx);
-        } else if (command === "toggle-sessions-tab" || command === "open-sessions-tab") {
-          this.openToolTab("sessions", command === "open-sessions-tab" ? "open" : "toggle", cx);
-        } else if (command === "toggle-prompts") {
-          this.togglePanel("prompts", cx);
-        } else if (command === "toggle-prompts-tab" || command === "open-prompts-tab") {
-          this.openToolTab("prompts", command === "open-prompts-tab" ? "open" : "toggle", cx);
-        } else if (command === "toggle-scheduler") {
-          this.togglePanel("scheduler", cx);
-        } else if (command === "toggle-scheduler-tab" || command === "open-scheduler-tab") {
-          this.openToolTab("scheduler", command === "open-scheduler-tab" ? "open" : "toggle", cx);
-        } else if (command === "toggle-browser") {
-          this.togglePanel("browser", cx);
-        } else if (command === "toggle-browser-tab" || command === "open-browser-tab") {
-          this.openToolTab("browser", command === "open-browser-tab" ? "open" : "toggle", cx);
-        } else if (this.hasEditor && (command === "toggle-editor" || command === "open-editor")) {
-          this.openToolTab("editor", command === "open-editor" ? "open" : "toggle", cx);
-        }
+        try {
+          if (command === "toggle-files") {
+            this.togglePanel("files", cx);
+          } else if (command === "toggle-git") {
+            this.togglePanel("git", cx);
+          } else if (command === "toggle-git-tab" || command === "open-git-tab") {
+            this.openToolTab("git", command === "open-git-tab" ? "open" : "toggle", cx);
+          } else if (command === "toggle-sessions") {
+            this.togglePanel("sessions", cx);
+          } else if (command === "toggle-sessions-tab" || command === "open-sessions-tab") {
+            this.openToolTab("sessions", command === "open-sessions-tab" ? "open" : "toggle", cx);
+          } else if (command === "toggle-prompts") {
+            this.togglePanel("prompts", cx);
+          } else if (command === "toggle-prompts-tab" || command === "open-prompts-tab") {
+            this.openToolTab("prompts", command === "open-prompts-tab" ? "open" : "toggle", cx);
+          } else if (command === "toggle-scheduler") {
+            this.togglePanel("scheduler", cx);
+          } else if (command === "toggle-scheduler-tab" || command === "open-scheduler-tab") {
+            this.openToolTab("scheduler", command === "open-scheduler-tab" ? "open" : "toggle", cx);
+          } else if (command === "toggle-browser") {
+            this.togglePanel("browser", cx);
+          } else if (command === "toggle-browser-tab" || command === "open-browser-tab") {
+            this.openToolTab("browser", command === "open-browser-tab" ? "open" : "toggle", cx);
+          } else if (command === "dock-git" || command === "dock-sessions" || command === "dock-prompts" || command === "dock-scheduler" || command === "dock-browser") {
+            this.dockToolToSidebar(command.slice(5), cx);
+          } else if (command === "toggle-editor" || command === "open-editor") {
+            this.openToolTab("editor", command === "open-editor" ? "open" : "toggle", cx);
+          }
+        } catch {}
       }
     });
   }
@@ -127,30 +129,97 @@ export default class Tabs extends View {
       lastReturnTab: this.lastReturnTab.get(space.id) ?? null,
       command, now: Date.now(), pendingCreate: this.pendingTools.get(pendingKey) ?? null,
     });
-    if (kind === "git" && (dec.action === "select" || dec.action === "create")) {
+    const matchPanel = tabTools.WIDE_KIND_TO_PANEL[kind];
+    if (matchPanel && (dec.action === "select" || dec.action === "create" || dec.action === "focus")) {
       const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
-      if (shownPanel(panel, body) === "changes") this.choosePanel(space, null, cx);
-    } else if (kind === "sessions" && (dec.action === "select" || dec.action === "create")) {
-      const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
-      if (shownPanel(panel, body) === "sessions") this.choosePanel(space, null, cx);
-    } else if (kind === "prompts" && (dec.action === "select" || dec.action === "create")) {
-      const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
-      if (shownPanel(panel, body) === "prompts") this.choosePanel(space, null, cx);
-    } else if (kind === "scheduler" && (dec.action === "select" || dec.action === "create")) {
-      const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
-      if (shownPanel(panel, body) === "scheduler") this.choosePanel(space, null, cx);
-    } else if (kind === "browser" && (dec.action === "select" || dec.action === "create")) {
-      const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
-      if (shownPanel(panel, body) === "browser") this.choosePanel(space, null, cx);
+      if (shownPanel(panel, body) === matchPanel) this.choosePanel(space, null, cx);
     }
     if (dec.action === "select" || dec.action === "return") run("tab.select", { id: dec.tabId });
-    else if (dec.action === "focus") {
+    else if (dec.action === "close-wide") {
+      this.closeWideTab(space, dec.tabId, dec.backTabId ?? null, cx);
+    } else if (dec.action === "focus") {
       const pane = (panesByTab.get(dec.tabId) ?? []).find(p => p.mod === tabTools.TOOL_SPEC[kind].mod);
       if (pane) run("pane.focus", { pane: pane.pane });
+      else run("tab.select", { id: dec.tabId });
     } else if (dec.action === "create") {
       this.pendingTools.set(pendingKey, { space: space.id, kind, key: dec.key, name: dec.name, before: dec.before, at: Date.now() });
       run("tab.new", { name: dec.name, space: space.id, mod: dec.mod, props: dec.props });
     }
+  }
+
+  closeWideTab(space, wideTabId, backTabId, cx) {
+    if (!space || !wideTabId) return;
+    const curMap = shared("herdr.toolTabs");
+    if (curMap && typeof curMap === "object") {
+      let changed = false;
+      const nextMap = {};
+      for (const [k, tid] of Object.entries(curMap)) {
+        if (tid === wideTabId) changed = true;
+        else nextMap[k] = tid;
+      }
+      if (changed) setShared("herdr.toolTabs", nextMap);
+    }
+    if (backTabId && (space.tabs ?? []).length > 1) {
+      run("tab.select", { id: backTabId });
+      run("tab.close", { id: wideTabId });
+      return;
+    }
+    if ((space.tabs ?? []).length <= 1) {
+      if (!this._closingWideTabs) this._closingWideTabs = new Set();
+      if (this._closingWideTabs.has(wideTabId)) return;
+      this._closingWideTabs.add(wideTabId);
+      const spId = space.id;
+      cx.spawn(async (cx2) => {
+        try {
+          run("tab.new", { space: spId });
+          for (let i = 0; i < 15; i++) {
+            await cx2.sleep(60);
+            const spNow = spaces().find(p => p.id === spId);
+            if ((spNow?.tabs ?? []).some(t => t.id !== wideTabId)) break;
+          }
+          run("tab.close", { id: wideTabId });
+          cx2.notify();
+        } finally {
+          this._closingWideTabs.delete(wideTabId);
+        }
+      });
+      return;
+    }
+    run("tab.close", { id: wideTabId });
+  }
+
+  dockToolToSidebar(kind, cx) {
+    const panelSlot = tabTools.WIDE_KIND_TO_PANEL[kind];
+    const space = spaces().find(p => p.active);
+    if (!panelSlot || !space) return;
+    const allPanes = panes(), panesByTab = tabTools.indexPanesByTab(allPanes);
+    const selectedTabId = (space.tabs ?? []).find(t => t.active)?.id ?? focused()?.tab ?? null;
+    const wideTabId = tabTools.findToolTab(kind, space, panesByTab, shared("herdr.fileTabs"), shared("herdr.toolTabs"));
+    this._dockingUntil = Date.now() + 800;
+    if (wideTabId) {
+      const last = this.lastReturnTab.get(space.id) ?? null;
+      const back = (last && last !== wideTabId && (space.tabs ?? []).some(t => t.id === last))
+        ? last
+        : ((space.tabs ?? []).find(t => t.id !== wideTabId)?.id ?? null);
+      if ((space.tabs ?? []).length <= 1) {
+        const spId = space.id;
+        cx.spawn(async (cx) => {
+          run("tab.new", { space: spId });
+          for (let i = 0; i < 15; i++) {
+            await cx.sleep(60);
+            const spNow = spaces().find(p => p.id === spId);
+            if ((spNow?.tabs ?? []).some(t => t.id !== wideTabId)) break;
+          }
+          run("tab.close", { id: wideTabId });
+          this.choosePanel(space, panelSlot, cx);
+          cx.notify();
+        });
+        return;
+      }
+      if (back && selectedTabId === wideTabId) run("tab.select", { id: back });
+      run("tab.close", { id: wideTabId });
+    }
+    this.choosePanel(space, panelSlot, cx);
   }
 
   // names: the toolbar and the Git shortcut use the same panel switch. Search opens
@@ -165,9 +234,33 @@ export default class Tabs extends View {
     }
     const space = spaces().find(p => p.active);
     const activePanel = shownPanel(panel, body);
-    if (activePanel === id || (id === "files" && activePanel === "search")) this.choosePanel(space, null, cx);
-    else if (id === "search") run("project-search.open");
-    else this.choosePanel(space, id, cx);
+    const allPanes = panes(), panesByTab = tabTools.indexPanesByTab(allPanes);
+    const selectedTabId = (space?.tabs ?? []).find(t => t.active)?.id ?? focused()?.tab ?? null;
+    const dec = tabTools.decidePanelAction({
+      panelId: id,
+      activePanel,
+      space,
+      selectedTabId,
+      panesByTab,
+      fileTabs: shared("herdr.fileTabs"),
+      toolTabs: shared("herdr.toolTabs"),
+      lastReturnTab: space ? (this.lastReturnTab.get(space.id) ?? null) : null,
+    });
+    if (dec.closePanel) this.choosePanel(space, null, cx);
+    if (dec.action === "select" || dec.action === "return") {
+      run("tab.select", { id: dec.tabId });
+    } else if (dec.action === "close-wide") {
+      this.closeWideTab(space, dec.tabId, dec.backTabId ?? null, cx);
+    } else if (dec.action === "focus") {
+      const pane = (panesByTab.get(dec.tabId) ?? [])[0];
+      if (pane) run("pane.focus", { pane: pane.pane });
+    } else if (dec.action === "hide-panel") {
+      this.choosePanel(space, null, cx);
+    } else if (dec.action === "search") {
+      run("project-search.open");
+    } else if (dec.action === "show-panel") {
+      this.choosePanel(space, dec.panelId, cx);
+    }
   }
 
   savePanel(space, value) {
@@ -361,8 +454,14 @@ export default class Tabs extends View {
         else if (toolClaim.expired) this.pendingTools.delete(pk);
       }
     }
-    if (deferredShared.length) {
-      cx.spawn(async () => { for (const [k, v] of deferredShared) setShared(k, v); });
+    if (deferredShared.length && !this._deferScheduled) {
+      this._deferScheduled = true;
+      const batch = deferredShared;
+      cx.spawn(async (cx) => {
+        await cx.sleep(0);
+        this._deferScheduled = false;
+        for (const [k, v] of batch) setShared(k, v);
+      });
     }
     const hidden = shared("names.hidden") === true; // names:
     const active = shown.findIndex(tab => tab.active);
@@ -370,17 +469,14 @@ export default class Tabs extends View {
     const allPanes = panes();
     const panesByTab = tabTools.indexPanesByTab(allPanes);
     const selectedPanes = selected ? (panesByTab.get(selected) ?? []) : [];
-    const workspaceEditorTab = space ? tabTools.findToolTab("editor", space, panesByTab, fileTabs, toolTabs) : null;
-    const gitTab = space ? tabTools.findToolTab("git", space, panesByTab, fileTabs, toolTabs) : null;
-    const promptsTab = space ? tabTools.findToolTab("prompts", space, panesByTab, fileTabs, toolTabs) : null;
-    if (space && selected && selected !== workspaceEditorTab && selected !== gitTab && selected !== promptsTab) {
+    if (space && selected && !tabTools.isAnyToolTab(selected, space, panesByTab, fileTabs, toolTabs)) {
       this.lastReturnTab.set(space.id, selected);
       if (selectedPanes.some((p) => p.terminal && !p.mod)) {
         const termKey = `${space.id}\0${selected}`;
         if (this._lastTermSharedKey !== termKey) {
           this._lastTermSharedKey = termKey;
           const spId = space.id, tbId = selected;
-          cx.spawn(async () => { setShared("tabs-names.lastTerminalTab", { space: spId, tab: tbId }); });
+          cx.spawn(async (cx) => { await cx.sleep(0); setShared("tabs-names.lastTerminalTab", { space: spId, tab: tbId }); });
         }
       }
     }
@@ -515,6 +611,28 @@ export default class Tabs extends View {
         .when(c.active && !compact, el => el.child(foot("right").right(0)));
     };
     this.syncPanel(space, panel, body, panelAllowed, cx);
+    const activePanelNow = shownPanel(panel, body);
+    if (!checking() && Date.now() > (this._dockingUntil ?? 0) && tabTools.shouldAutoHidePanelOnTab({ activePanel: activePanelNow, space, selectedTabId: selected, panesByTab, fileTabs, toolTabs })) {
+      const ahKey = `${space.id}\0${selected}\0${activePanelNow}`;
+      if (this._autoHideKey !== ahKey) {
+        this._autoHideKey = ahKey;
+        const sp = space;
+        const selId = selected;
+        const panelSlot = activePanelNow;
+        cx.spawn(async (cx) => {
+          await cx.sleep(0);
+          const rootNow = layout(), pNow = findNode(rootNow, "panel"), bNow = findNode(pNow, "panel-body");
+          const spNow = spaces().find(p => p.active);
+          const curSel = (spNow?.tabs ?? []).find(t => t.active)?.id ?? focused()?.tab ?? null;
+          if (spNow?.id === sp.id && curSel === selId && shownPanel(pNow, bNow) === panelSlot) {
+            this.choosePanel(spNow, null, cx);
+            cx.notify();
+          }
+        });
+      }
+    } else {
+      this._autoHideKey = null;
+    }
     // names: Editor toggles a pane, while Files, Search and Git switch the side panel through togglePanel().
     const toolButton = (id, label, icon, on, click, tip) => h_flex().id(id).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
       .accessibility_label(label).when(Boolean(tip) || !panelLabels, el => el.tooltip(tip ?? label))
@@ -522,8 +640,17 @@ export default class Tabs extends View {
       .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
       .on_click(click).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
     const panelButton = (id, label, icon) => {
-      const on = panel && !panel.hidden && (body?.active === id || (id === "files" && body?.active === "search"));
-      return toolButton(`panel-${id}`, label, icon, on, (_e, cx) => this.togglePanel(id, cx));
+      const wideKind = tabTools.PANEL_TO_WIDE_KIND[id] ?? null;
+      const wideTabId = wideKind && space ? tabTools.findToolTab(wideKind, space, panesByTab, fileTabs, toolTabs) : null;
+      const wideActive = Boolean(wideTabId && wideTabId === selected);
+      const panelOn = Boolean(panel && !panel.hidden && (body?.active === id || (id === "files" && body?.active === "search")));
+      const on = panelOn || wideActive;
+      const tip = wideActive
+        ? `${label} · 宽屏打开中（再次点击关闭）`
+        : wideTabId
+          ? `${label} · 切换至已打开的宽屏标签`
+          : label;
+      return toolButton(`panel-${id}`, label, icon, on, (_e, cx) => this.togglePanel(id, cx), tip);
     };
     const windowIcon = name => svg(`mods/tabs-names/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;

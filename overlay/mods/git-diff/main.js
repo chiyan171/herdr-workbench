@@ -85,10 +85,17 @@ const parent = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/
 const markColor = (t, mark) => (mark === "A" || mark === "U" ? t.ansi2 : mark === "D" || mark === "!" ? t.ansi1 : t.blocked);
 const alphaTint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 const toneColor = { keyword: "ansi5", string: "ansi2", number: "ansi6", comment: "muted" };
-const lineKey = (line) => line.pair == null ? line.text : `${line.text}\0${line.pair}`;
 // A space the text element can't drop at the start or the end of a piece of a line.
-const hard = (text) => text.replace(/ /g, " ");
+const hard = (text) => (text.includes(" ") ? text.replace(/ /g, "\u00a0") : text);
 const sourceKey = review.sourceKey;
+
+// Shared file-row mapper (eliminates 3x duplication across local & remote 1-RTT paths).
+function mapDiffFiles(namesText, statsText) {
+  const counts = diff.parseNumstat(statsText ?? "");
+  return diff.parseNameStatus(namesText ?? "")
+    .filter((f) => counts[f.path] || f.mark === "U")
+    .map((f) => ({ ...f, mark: f.mark === "U" ? "!" : f.mark, ...(counts[f.path] ?? {}) }));
+}
 
 export default class GitDiff extends View {
   init(_props, cx) {
@@ -109,8 +116,11 @@ export default class GitDiff extends View {
     this.scroll = VirtualListScrollHandle.new();
     this.fileScroll = VirtualListScrollHandle.new();
     this.seen = 0; this.req = null; this.groups = []; this.cur = null; this.doc = null; this.whole = false;
+    this.notesKey = null; this.reviewKey = null; this.workHeadOid = "";
+    this.viewedVer = 0;
     this.mode = ["split", "unified"].includes(localStorage.getItem("mode")) ? localStorage.getItem("mode") : "auto";
     this.wrap = localStorage.getItem("wrap") !== "false";
+    this.hideViewed = localStorage.getItem("hideViewed") === "true";
     try { this.viewed = JSON.parse(localStorage.getItem("viewed") ?? "{}") ?? {}; } catch { this.viewed = {}; }
     if (checking()) return;
     // What it showed before the app was closed.
@@ -135,6 +145,10 @@ export default class GitDiff extends View {
 
   async close() {
     this.watched?.cancel?.();
+    this.scroll?.release?.();
+    this.fileScroll?.release?.();
+    this.notes?.close?.();
+    this.picker?.close?.();
   }
 
   // Whether this pane's tab is the one on screen.
@@ -158,6 +172,7 @@ export default class GitDiff extends View {
     this.scope = o.scope ?? "auto"; this.range = null; this.error = null;
     this.actionError = null;
     this.reviewKey = o.source.kind === "branch" ? review.storeKey(this.req) : null;
+    this.notesKey = review.notesStoreKey(this.req);
     this.want = { path: o.path ?? null, group: o.group ?? null };
     this.remember("last", JSON.stringify({ ...this.req, path: o.path ?? null, group: o.group ?? null }));
     if (!same) { this.groups = []; this.cur = null; this.doc = null; this.whole = false; this.loaded = false; }
@@ -219,7 +234,7 @@ export default class GitDiff extends View {
       const counts = diff.parseNumstat(stats.stdout);
       // Only what `--numstat` lists too: without refreshing the index (which a read must not
       // do), `--name-status` also names files that were only touched.
-      return { id, label, files: diff.parseNameStatus(names.stdout).filter((f) => counts[f.path] || f.mark === "U").map((f) => ({ ...f, mark: f.mark === "U" ? "!" : f.mark, ...(counts[f.path] ?? {}) })) };
+      return { id, label, files: mapDiffFiles(names.stdout, stats.stdout) };
     };
     let groups, from = null, range = null, head = null;
     if (s.kind === "work") {
@@ -231,10 +246,10 @@ export default class GitDiff extends View {
           const script = `B=$1; ROOT=$2; cd "$ROOT" || exit 1
 TMP=$(mktemp -d "\${TMPDIR:-/tmp}/herdr-gd.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
-git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --name-status -z --cached > "$TMP/sn" 2>"$TMP/sn.err" & P1=$!
-git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --numstat -z --cached > "$TMP/ss" 2>/dev/null & P2=$!
-git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --name-status -z > "$TMP/un" 2>"$TMP/un.err" & P3=$!
-git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --numstat -z > "$TMP/us" 2>/dev/null & P4=$!
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --no-renames --name-status -z --cached > "$TMP/sn" 2>"$TMP/sn.err" & P1=$!
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --no-renames --numstat -z --cached > "$TMP/ss" 2>/dev/null & P2=$!
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --no-renames --name-status -z > "$TMP/un" 2>"$TMP/un.err" & P3=$!
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --no-renames --numstat -z > "$TMP/us" 2>/dev/null & P4=$!
 git --no-optional-locks -c core.quotepath=false ls-files --others --exclude-standard -z > "$TMP/fr" 2>/dev/null & P5=$!
 git --no-optional-locks symbolic-ref -q HEAD > "$TMP/br" 2>/dev/null; BRC=$?
 git --no-optional-locks rev-parse -q --verify HEAD > "$TMP/tip" 2>/dev/null; TIPC=$?
@@ -264,10 +279,8 @@ printf '\\n%s:END\\n' "$B"`;
             const [snc = 0, unc = 0, brc = 1, tipc = 1] = (sec.get("CODES") ?? "").trim().split(/\s+/).map(Number);
             if (snc !== 0) throw new Error((sec.get("SN_ERR") ?? "").trim() || "git diff failed");
             if (unc !== 0) throw new Error((sec.get("UN_ERR") ?? "").trim() || "git diff failed");
-            const sCounts = diff.parseNumstat(sec.get("SS") ?? "");
-            const uCounts = diff.parseNumstat(sec.get("US") ?? "");
-            staged = { id: "staged", label: "Staged", files: diff.parseNameStatus(sec.get("SN") ?? "").filter((f) => sCounts[f.path] || f.mark === "U").map((f) => ({ ...f, mark: f.mark === "U" ? "!" : f.mark, ...(sCounts[f.path] ?? {}) })) };
-            unstaged = { id: "unstaged", label: "Not staged", files: diff.parseNameStatus(sec.get("UN") ?? "").filter((f) => uCounts[f.path] || f.mark === "U").map((f) => ({ ...f, mark: f.mark === "U" ? "!" : f.mark, ...(uCounts[f.path] ?? {}) })) };
+            staged = { id: "staged", label: "Staged", files: mapDiffFiles(sec.get("SN"), sec.get("SS")) };
+            unstaged = { id: "unstaged", label: "Not staged", files: mapDiffFiles(sec.get("UN"), sec.get("US")) };
             fresh = { stdout: sec.get("FR") ?? "" };
             branch = { code: brc, stdout: sec.get("BR") ?? "" };
             tip = { code: tipc, stdout: sec.get("TIP") ?? "" };
@@ -318,8 +331,10 @@ printf '\\n%s:END\\n' "$B"`;
     }
     if (this.req !== req) return;
     this.from = from; this.range = range; this.workHead = head;
+    this.workHeadOid = head?.refs?.[0]?.[1] ?? "";
     groups = groups.filter((g) => g.files.length);
     this.groups = groups; this.error = null; this.loaded = true;
+    this.viewedVer++;
     this.prune();
     // The file asked for, else the one shown, else the first.
     const all = this.all(), want = this.want;
@@ -334,16 +349,34 @@ printf '\\n%s:END\\n' "$B"`;
     if (other || !this.doc || s.kind === "work") await this.open(cx, other);
   }
 
-  // Every file, in the order drawn, each with its group (memoized per groups ref).
+  // Every file, in the order drawn, each with its group + O(1) lookup index.
   all() {
     if (this._allGroups === this.groups && this._allCache) return this._allCache;
     this._allGroups = this.groups;
-    this._allCache = this.groups.flatMap((g) => g.files.map((f) => ({ ...f, group: g.id })));
-    return this._allCache;
+    const list = [];
+    const index = new Map();
+    for (const g of this.groups) {
+      for (const f of g.files) {
+        const entry = { ...f, group: g.id };
+        index.set(`${g.id}\0${f.path}`, { file: entry, idx: list.length });
+        list.push(entry);
+      }
+    }
+    this._allCache = list;
+    this._fileIndex = index;
+    return list;
   }
 
   file() {
-    return this.cur ? this.all().find((f) => f.path === this.cur.path && f.group === this.cur.group) ?? null : null;
+    if (!this.cur) return null;
+    this.all();
+    return this._fileIndex.get(`${this.cur.group}\0${this.cur.path}`)?.file ?? null;
+  }
+
+  filePos(f) {
+    if (!f) return -1;
+    this.all();
+    return this._fileIndex.get(`${f.group}\0${f.path}`)?.idx ?? -1;
   }
 
   // Reads the diff of the file shown. `fresh`: another file than before, so from its top.
@@ -385,7 +418,7 @@ printf '\\n%s:END\\n' "$B"`;
         const r = await this.gitOf(req, patchArgs(range, whole ? WHOLE : CONTEXT, f.path));
         if (r.code !== 0) throw new Error(r.stderr.trim() || "git diff failed");
         raw = r.stdout;
-        parsed = diff.parse(raw, s.kind === "branch", editable);
+        parsed = diff.parse(raw, true, editable);
         if (parsed.conflict) parsed = { note: "This file is in conflict: open it in the editor to resolve it" };
       }
     } catch (e) {
@@ -403,15 +436,12 @@ printf '\\n%s:END\\n' "$B"`;
     const hunks = parsed.hunks ?? [];
     const doc = { sum, text, whole, state, binary: Boolean(parsed.binary), cut: Boolean(parsed.cut), note: parsed.note ?? null,
       hunks, oldBlob: parsed.oldBlob, expanded: new Map(), baseWidth: diff.widest({ hunks }), styles: new Map(),
+      wordsSpent: 0, unified: null, split: null, anchors: null,
       oneSided: f.mark === "A" || f.mark === "D" || f.mark === "U",
       grammar: syntax.language(f.path), colorLeft: COLOR_CHARS };
     const patches = editable ? hunks.map((_, i) => diff.hunkPatch(parsed, i)) : [];
     if (expect && patches.some(Boolean)) doc.stage = { patches, raw, expect, staged: cur.group === "staged" };
     this.buildRows(doc);
-    // Which words changed, for the lines that replaced others: worked out here, not while
-    // drawing, and only as far as the budget goes. Past it a changed line is all one color.
-    this.styleRows(doc);
-    if (s.kind === "branch") doc.anchors = review.anchors({ hunks });
     this.doc = doc;
     if (fresh) {
       this.scrollGoal = this.wrap ? { doc, index: 0 } : null;
@@ -420,29 +450,21 @@ printf '\\n%s:END\\n' "$B"`;
   }
 
   buildRows(doc) {
-    doc.unified = diff.unified(doc, doc.expanded);
-    doc.split = diff.split(doc, doc.expanded);
+    doc.unified = null;
+    doc.split = null;
     doc.widest = doc.baseWidth;
     for (const lines of doc.expanded.values()) {
       for (const line of lines) doc.widest = Math.max(doc.widest, line.length);
     }
   }
 
-  styleRows(doc) {
-    let spent = 0;
-    for (const row of doc.unified) {
-      if (typeof row.text !== "string" || doc.styles.has(lineKey(row))) continue;
-      let marks = null, colors = [];
-      if (row.pair != null) {
-        spent += Math.min(row.text.length, 600) * Math.min(row.pair.length, 600);
-        if (spent <= WORDS) marks = diff.words(row.text, row.pair);
-      }
-      if (doc.grammar && row.text.length <= 400 && row.text.length <= doc.colorLeft) {
-        doc.colorLeft -= row.text.length;
-        colors = syntax.spans(row.text, doc.grammar);
-      }
-      doc.styles.set(lineKey(row), syntax.colorPieces(row.text, marks, colors));
+  getRows(doc, side) {
+    if (side) {
+      if (!doc.split) doc.split = diff.split(doc, doc.expanded);
+      return doc.split;
     }
+    if (!doc.unified) doc.unified = diff.unified(doc, doc.expanded);
+    return doc.unified;
   }
 
   expand(doc, row, cx) {
@@ -450,8 +472,7 @@ printf '\\n%s:END\\n' "$B"`;
     this.actionError = null;
     const rebuild = () => {
       this.buildRows(doc);
-      this.styleRows(doc);
-      const rows = this.layout() === "split" ? doc.split : doc.unified;
+      const rows = this.getRows(doc, this.layout() === "split");
       const index = rows.findIndex((item) => item.kind === "gap" && item.hunk === row.hunk);
       if (index >= 0) {
         this.scrollGoal = this.wrap ? { doc, rows, index } : null;
@@ -529,8 +550,7 @@ printf '\\n%s:END\\n' "$B"`;
   // ---- viewed
 
   key(f) {
-    const r = this.req;
-    return `${r.on ?? ""}|${r.root}|${sourceKey(r.source)}|${f.group}|${f.path}`;
+    return review.viewedKey(this.req, f, this.workHeadOid);
   }
 
   // A commit never changes; an uncommitted file is still as it was viewed while it adds and
@@ -542,10 +562,47 @@ printf '\\n%s:END\\n' "$B"`;
     return this.req.source.kind !== "work" || (v.a === (f.add ?? 0) && v.d === (f.del ?? 0));
   }
 
+  viewedCount() {
+    const revRef = this.range ? this.reviewState?.viewed : null;
+    if (this._vcVer === this.viewedVer && this._vcGroups === this.groups && this._vcRev === revRef) return this._vcVal;
+    let n = 0;
+    for (const f of this.all()) if (this.isViewed(f)) n++;
+    this._vcVer = this.viewedVer;
+    this._vcGroups = this.groups;
+    this._vcRev = revRef;
+    this._vcVal = n;
+    return n;
+  }
+
   keep() {
+    this.viewedVer++;
     const keys = Object.keys(this.viewed);
     for (const k of keys.slice(0, Math.max(0, keys.length - VIEWED_MOST))) delete this.viewed[k];
     this.remember("viewed", JSON.stringify(this.viewed));
+  }
+
+  // Toggle viewed mark on any sidebar file (including right-click without opening it).
+  toggleViewedFile(f, cx, advance = false) {
+    if (!f) return;
+    if (this.range) {
+      const state = shared(this.reviewKey) ?? {}, viewed = { ...state.viewed }, key = this.reviewFileKey(f);
+      const had = viewed[key] === f.signature;
+      if (had) delete viewed[key]; else viewed[key] = f.signature;
+      if (this.range.incremental) {
+        const fullKey = JSON.stringify(["full", f.path]);
+        if (!had) review.markSince(viewed, f, fullKey);
+        else if (viewed[fullKey] === f.full?.signature) delete viewed[fullKey];
+      }
+      this.updateReview({ ...state, viewed });
+      if (!had && advance) this.nextUnread(f, cx);
+      return;
+    }
+    const k = this.key(f);
+    if (this.isViewed(f)) { delete this.viewed[k]; this.keep(); return; }
+    const sum = (this.cur?.path === f.path && this.cur?.group === f.group && this.doc) ? this.doc.sum : 0;
+    this.viewed[k] = this.req.source.kind === "work" ? { a: f.add ?? 0, d: f.del ?? 0, h: sum } : 1;
+    this.keep();
+    if (advance) this.nextUnread(f, cx);
   }
 
   // Marks of uncommitted files that changed since go, so the list says so at once.
@@ -562,24 +619,7 @@ printf '\\n%s:END\\n' "$B"`;
   mark(cx) {
     const f = this.file();
     if (!f || !this.doc) return;
-    if (this.range) {
-      const state = shared(this.reviewKey) ?? {}, viewed = { ...state.viewed }, key = this.reviewFileKey(f);
-      const had = viewed[key] === f.signature;
-      if (had) delete viewed[key]; else viewed[key] = f.signature;
-      if (this.range.incremental) {
-        const fullKey = JSON.stringify(["full", f.path]);
-        if (!had) review.markSince(viewed, f, fullKey);
-        else if (viewed[fullKey] === f.full?.signature) delete viewed[fullKey];
-      }
-      this.updateReview({ ...state, viewed });
-      if (!had) this.nextUnread(f, cx);
-      return;
-    }
-    const k = this.key(f);
-    if (this.isViewed(f)) { delete this.viewed[k]; this.keep(); return; }
-    this.viewed[k] = this.req.source.kind === "work" ? { a: f.add ?? 0, d: f.del ?? 0, h: this.doc.sum } : 1;
-    this.keep();
-    this.nextUnread(f, cx);
+    this.toggleViewedFile(f, cx, true);
   }
 
   nextUnread(f, cx) {
@@ -611,17 +651,21 @@ printf '\\n%s:END\\n' "$B"`;
   }
 
   reviewNotes(choices) {
-    if (!this.range) return;
-    const { root, on, source } = this.req, { tip, fork, from } = this.range;
+    if (!this.notesKey || !this.req) return;
+    const { root, on, source } = this.req;
+    const tip = this.range?.tip ?? (source.kind === "work" ? (this.workHeadOid || "HEAD") : (source.sha ?? source.to ?? "HEAD"));
+    const fork = this.range?.fork ?? null;
+    const from = this.range?.from ?? this.from ?? null;
     const file = this.file();
-    openOverlay({ mod: MOD, kind: "dialog", width: 550, height: choices ? 215 : 400, props: {
-      reviewNotes: { key: this.reviewKey, root, on, source, tip, fork, from,
-        ...(choices ? { choices, path: file.path, signature: file.signature } : {}) },
+    openOverlay({ mod: MOD, kind: "dialog", width: 580, height: choices ? 275 : 440, props: {
+      reviewNotes: { key: this.notesKey, tab: this.tab, root, on, source, tip, fork, from,
+        ...(choices ? { choices, path: file?.path ?? "", signature: file?.signature ?? null } : {}) },
     } });
   }
 
   noteLine(row, split) {
-    if (!this.range || !row || !this.doc?.anchors) return;
+    if (!this.notesKey || !row || !this.doc) return;
+    if (!this.doc.anchors) this.doc.anchors = review.anchors({ hunks: this.doc.hunks });
     const { anchors } = this.doc, choices = [];
     if (split) {
       if (row.left?.kind === "-") choices.push(anchors.get("old" + row.left.n));
@@ -654,6 +698,10 @@ printf '\\n%s:END\\n' "$B"`;
       this.take({ ...this.req, path: this.cur?.path, scope }, cx);
     } else if (name === "checkpoint" && this.range) this.checkpoint(cx);
     else if (name === "review-notes") this.reviewNotes();
+    else if (name === "hide-viewed") {
+      this.hideViewed = !this.hideViewed;
+      this.remember("hideViewed", String(this.hideViewed));
+    }
     else if (name === "next") this.step(1, cx);
     else if (name === "prev") this.step(-1, cx);
     else if (name === "viewed") this.mark(cx);
@@ -705,9 +753,10 @@ printf '\\n%s:END\\n' "$B"`;
     const here = panes().filter((p) => p.tab === this.tab), editor = here.find((p) => p.mod === EDITOR);
     const me = here.find((p) => p.mod === MOD) ?? here[0];
     if (!editor && !me) return;
-    const first = this.doc?.unified.find((row) => row.kind === "+" && row.next != null)
-      ?? this.doc?.unified.find((row) => (row.kind === "+" || row.kind === "-") && row.next != null)
-      ?? this.doc?.unified.find((row) => row.next != null);
+    const rows = this.doc ? this.getRows(this.doc, false) : [];
+    const first = rows.find((row) => row.kind === "+" && row.next != null)
+      ?? rows.find((row) => (row.kind === "+" || row.kind === "-") && row.next != null)
+      ?? rows.find((row) => row.next != null);
     const line = first?.next ?? null;
     setShared(`${EDITOR}.open`, { tab: this.tab, path: `${r.root}/${f.path}`, on: r.on ?? null, at: Date.now(), ...(line && r.source.kind === "work" ? { select: { line, start: 0, end: 0 } } : {}) });
     if (editor) run("pane.focus", { pane: editor.pane });
@@ -758,15 +807,21 @@ printf '\\n%s:END\\n' "$B"`;
   }
 
   head(t) {
-    const s = this.req?.source, all = this.all(), seen = all.filter((f) => this.isViewed(f)).length;
+    const s = this.req?.source, all = this.all(), seen = this.viewedCount();
+    const noteTotal = (this.notesState?.notes ?? []).length;
     const title = !s ? "Diff" : s.kind === "work" ? "Uncommitted changes" : s.kind === "branch" ? review.branchName(s.branch) : s.title || (s.kind === "compare" ? `${String(s.from).slice(0, 7)} → ${String(s.to).slice(0, 7)}` : s.sha.slice(0, 7));
     const sub = !s ? "" : s.kind === "work" ? base(this.req.root) : s.kind === "branch" ? "against " + review.branchName(s.base) : s.sub ?? "";
     const side = this.layout() === "split", compact = this.width() < 490;
     return h_flex().flex_none().h(40).px(12).gap(8).items_center().border_b(1).border_color(t.border)
-      .child(div().flex_none().max_w("55%").truncate().font_semibold().child(title))
+      .child(div().flex_none().max_w("45%").truncate().font_semibold().child(title))
       .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(sub))
       .when(all.length > 0, (e) => e
-        .when(!compact, (x) => x.child(div().flex_none().text_size(11).text_color(seen === all.length ? t.ansi2 : t.dim).child(`${seen} / ${all.length} viewed`)))
+        .child(div().flex_none().px(6).h(20).flex().items_center().rounded(5).bg(t.raised).text_size(11)
+          .text_color(seen === all.length ? t.ansi2 : t.dim).child(compact ? `${seen}/${all.length}` : `${seen}/${all.length} Viewed`))
+        .when(seen > 0 || this.hideViewed, (x) => x.child(this.button(t, "gd-hide-viewed", null,
+          this.hideViewed ? "显示全部文件（含已阅）" : "隐藏已标记 Viewed 的文件", "hide-viewed", { label: "隐藏已阅", on: this.hideViewed })))
+        .when(Boolean(this.notesKey), (x) => x.child(this.button(t, "gd-head-notes", null,
+          "查看批注并直发 Agent（点击任意变更行可新增批注）", "review-notes", { label: noteTotal ? `批注 (${noteTotal})` : "批注", on: noteTotal > 0 })))
         .child(compact
           ? this.button(t, "gd-mode", ICON(side ? "split" : "unified"), "Switch diff layout (S)", "mode", { label: side ? "Split" : "Unified", on: true })
           : h_flex().flex_none().rounded(7).gap(1).p(2).bg(t.raised)
@@ -793,21 +848,33 @@ printf '\\n%s:END\\n' "$B"`;
   }
 
   list(t) {
+    const revRef = this.range ? this.reviewState?.viewed : null;
     let rows = this._listRowsCache;
-    if (this._listRowsGroups !== this.groups || !rows) {
+    if (this._listRowsGroups !== this.groups || this._listRowsHide !== this.hideViewed || this._listRowsVer !== this.viewedVer || this._listRowsRev !== revRef || !rows) {
+      const visibleGroups = review.filterFilesForSidebar(this.groups, (f) => this.isViewed(f), this.hideViewed);
       rows = [];
-      for (const g of this.groups) {
-        if (this.groups.length > 1 || g.id !== "files") {
-          rows.push({ kind: "hdr", key: `hdr:${g.id}`, label: `${g.label.toUpperCase()} · ${g.files.length}` });
+      const byKey = new Map();
+      for (const g of visibleGroups) {
+        if (visibleGroups.length > 1 || g.id !== "files") {
+          const r = { kind: "hdr", key: `hdr:${g.id}`, label: `${g.label.toUpperCase()} · ${g.files.length}` };
+          rows.push(r);
+          byKey.set(r.key, r);
         }
         for (let i = 0; i < g.files.length; i++) {
           const f = g.files[i];
-          rows.push({ kind: "file", key: `f:${g.id}:${f.path}`, file: { ...f, group: g.id } });
+          const r = { kind: "file", key: `f:${g.id}:${f.path}`, file: { ...f, group: g.id } };
+          rows.push(r);
+          byKey.set(r.key, r);
         }
       }
       this._listRowsGroups = this.groups;
+      this._listRowsHide = this.hideViewed;
+      this._listRowsVer = this.viewedVer;
+      this._listRowsRev = revRef;
       this._listRowsCache = rows;
+      this._listRowByKey = byKey;
     }
+    const noteMap = this._fileNoteCounts;
     return div().w(LIST).flex_none().h_full().min_h(0).relative().overflow_hidden().border_r(1).border_color(t.border)
       .child(div().absolute().inset_0()
         .child(v_virtual_list("gd-files-vlist", rows.length, FILE_ROW, (i) => rows[i].key, (range) => {
@@ -820,19 +887,24 @@ printf '\\n%s:END\\n' "$B"`;
               const file = r.file;
               const on = this.cur?.path === file.path && this.cur?.group === file.group;
               const viewed = this.isViewed(file);
+              const nCount = noteMap?.get(file.path) ?? 0;
               out.push(h_flex().w_full().min_w(0).h(FILE_ROW).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
                 .when(on, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
                 .child(viewed ? svg(CHROME("check")).size(11).flex_none().text_color(t.ansi2) : div().w(11).flex_none())
                 .child(div().w(10).flex_none().text_size(11).text_color(markColor(t, file.mark)).child(file.mark))
-                .child(div().flex_none().max_w(130).truncate().text_color(viewed ? t.muted : t.foreground).child(base(file.path)))
+                .child(div().flex_none().max_w(122).truncate().text_color(viewed ? t.muted : t.foreground).child(base(file.path)))
                 .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(parent(file.path)))
+                .when(nCount > 0, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.accent).child(`💬${nCount}`)))
                 .child(this.counts(t, file)));
             }
           }
           return out;
         }).track_scroll(this.fileScroll).size_full().on_item_click((key, cx) => {
-          const r = rows.find((x) => x.key === key);
+          const r = this._listRowByKey?.get(key);
           if (r?.kind === "file") { this.select(r.file, cx); this.handle.focus(); cx.notify(); }
+        }).on_item_secondary_click((key, cx) => {
+          const r = this._listRowByKey?.get(key);
+          if (r?.kind === "file") { this.toggleViewedFile(r.file, cx, false); cx.notify(); }
         })))
       .child(Scrollbar.vertical("gd-files-vlist").viewport_from_layout().absolute().inset_0());
   }
@@ -848,7 +920,7 @@ printf '\\n%s:END\\n' "$B"`;
   bar(t) {
     const f = this.file(), all = this.all();
     if (!f) return div();
-    const at = all.findIndex((x) => x.path === f.path && x.group === f.group), viewed = this.isViewed(f), dir = parent(f.path);
+    const at = this.filePos(f), viewed = this.isViewed(f), dir = parent(f.path);
     const narrow = this.narrow(), compact = this.width() < 490;
     return h_flex().flex_none().h(34).px(10).gap(7).items_center().border_b(1).border_color(t.border).bg(t.surface)
       .child(div().flex_none().text_size(11).text_color(markColor(t, f.mark)).child(f.mark))
@@ -869,14 +941,37 @@ printf '\\n%s:END\\n' "$B"`;
       .child(this.button(t, "gd-viewed", CHROME("check"), viewed ? "Viewed: click to take the mark back (V)" : "Mark as viewed, and go to the next file (V)", "viewed", { label: "Viewed", on: viewed }));
   }
 
-  // The text of one line: in pieces where words changed, so those are colored stronger.
+  themeTints(t) {
+    if (this._tintTheme === t && this._tints) return this._tints;
+    this._tintTheme = t;
+    this._tints = {
+      addBg: alphaTint(t.ansi2, "40"),
+      delBg: alphaTint(t.ansi1, "40"),
+      addStrong: alphaTint(t.ansi2, "50"),
+      delStrong: alphaTint(t.ansi1, "50"),
+      emptySplit: alphaTint(t.raised, "70"),
+    };
+    return this._tints;
+  }
+
+  // The text of one line: lazily styled once per visible row, with pre-baked non-breaking spaces.
   text(doc, line, t, part, ends) {
     if (part > 0 && (!ends || part >= ends.length)) return div();
-    const strong = line.kind === "+" ? alphaTint(t.ansi2, "50") : alphaTint(t.ansi1, "50");
-    let pieces = doc.styles.get(lineKey(line));
-    const start = ends?.[part - 1] ?? 0, end = ends?.[part] ?? line.text.length;
-    if (!pieces) return div().flex_none().whitespace_nowrap().child(hard(line.text.slice(start, end)) || " ");
-    if (ends) pieces = wrap.clipPieces(pieces, start, end);
+    const tints = this.themeTints(t);
+    const strong = line.kind === "+" ? tints.addStrong : tints.delStrong;
+    const styled = review.ensureLineStyle(doc, line, diff, syntax, WORDS);
+    if (!styled?.pieces) {
+      if (!ends && styled?.hardText) return div().flex_none().whitespace_nowrap().child(styled.hardText);
+      const start = ends?.[part - 1] ?? 0, end = ends?.[part] ?? line.text.length;
+      return div().flex_none().whitespace_nowrap().child(hard(line.text.slice(start, end)) || "\u00a0");
+    }
+    if (!ends) {
+      return h_flex().flex_none().children(styled.hardPieces.map((p) => div().flex_none().whitespace_nowrap()
+        .when(Boolean(p.tone), (e) => e.text_color(t[toneColor[p.tone]]))
+        .when(p.marked, (e) => e.bg(strong).rounded(2)).child(p.hardText)));
+    }
+    const start = ends[part - 1] ?? 0, end = ends[part] ?? line.text.length;
+    const pieces = wrap.clipPieces(styled.pieces, start, end);
     return h_flex().flex_none().children(pieces.map((p) => div().flex_none().whitespace_nowrap()
       .when(Boolean(p.tone), (e) => e.text_color(t[toneColor[p.tone]]))
       .when(p.marked, (e) => e.bg(strong).rounded(2)).child(hard(p.text))));
@@ -905,32 +1000,46 @@ printf '\\n%s:END\\n' "$B"`;
       .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(hard(row.note || "")));
   }
 
-  tint(kind, t) { return kind === "+" ? alphaTint(t.ansi2, "40") : kind === "-" ? alphaTint(t.ansi1, "40") : null; }
+  tint(kind, t) {
+    const tints = this.themeTints(t);
+    return kind === "+" ? tints.addBg : kind === "-" ? tints.delBg : null;
+  }
 
   number(n, t) {
     return div().w(NUMBER).flex_none().pr(8).text_right().text_color(t.dim).child(n === undefined || n === null ? "" : String(n));
+  }
+
+  hasLineNote(side, n) {
+    return Boolean(n != null && this._lineNoteCounts?.get(side + n));
   }
 
   unifiedRow(doc, row, t, part, ends) {
     if (row.kind === "gap") return this.gap(doc, row, t);
     if (row.kind === "hunk") return this.hunk(doc, row, t);
     const bg = this.tint(row.kind, t);
+    const noted = !part && ((row.kind === "-" && this.hasLineNote("old", row.old)) || (row.kind === "+" && this.hasLineNote("new", row.next)));
     return h_flex().w_full().h(ROW).flex_none().items_center().when(Boolean(bg), (e) => e.bg(bg))
       .child(this.number(part ? null : row.old, t)).child(this.number(part ? null : row.next, t))
-      .child(div().w(SIGN).flex_none().text_color(row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim).child(part || row.kind === " " ? "" : row.kind === "-" ? "−" : "+"))
+      .child(div().w(SIGN).flex_none().text_color(noted ? t.accent : row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim)
+        .child(noted ? "●" : part || row.kind === " " ? "" : row.kind === "-" ? "−" : "+"))
       .child(this.text(doc, row, t, part, ends));
   }
 
   splitRow(doc, row, t, part, ends) {
     if (row.kind === "gap") return this.gap(doc, row, t);
     if (row.kind === "hunk") return this.hunk(doc, row, t);
-    const half = (side, cuts) => {
+    const tints = this.themeTints(t);
+    const half = (side, cuts, sideName) => {
       const el = h_flex().flex_1().flex_basis(0).min_w(0).h_full().overflow_hidden().items_center();
-      if (!side) return el.bg(alphaTint(t.raised, "70"));
+      if (!side) return el.bg(tints.emptySplit);
       const bg = this.tint(side.kind, t);
-      return el.when(Boolean(bg), (e) => e.bg(bg)).child(this.number(part ? null : side.n, t)).child(this.text(doc, side, t, part, cuts));
+      const noted = !part && (side.kind === "+" || side.kind === "-") && this.hasLineNote(sideName, side.n);
+      return el.when(Boolean(bg), (e) => e.bg(bg))
+        .child(this.number(part ? null : side.n, t))
+        .when(noted, (e) => e.child(div().w(8).flex_none().text_size(9).text_color(t.accent).child("●")))
+        .child(this.text(doc, side, t, part, cuts));
     };
-    return h_flex().w_full().h(ROW).flex_none().child(half(row.left, ends?.[0])).child(div().w(1).h_full().flex_none().bg(t.border)).child(half(row.right, ends?.[1]));
+    return h_flex().w_full().h(ROW).flex_none().child(half(row.left, ends?.[0], "old")).child(div().w(1).h_full().flex_none().bg(t.border)).child(half(row.right, ends?.[1], "new"));
   }
 
   // Keep the logical row at the top when reflow changes its visual index.
@@ -988,7 +1097,7 @@ printf '\\n%s:END\\n' "$B"`;
     if (!doc) return say(this.error ?? (!this.req ? "Click a file in the Git panel to see its diff here" : this.cur || !this.loaded ? "Reading…" : "Nothing changed here"));
     if (doc.note) return say(doc.note);
     if (doc.binary) return say("A binary file: there are no lines to compare");
-    const side = this.layout() === "split", rows = side ? doc.split : doc.unified;
+    const side = this.layout() === "split", rows = this.getRows(doc, side);
     if (!rows.length) return say(f?.mark === "D" ? "The file was deleted, and it was empty" : "No lines changed (only the file's mode, or it is empty)");
     const plan = this.wrapPlan(rows, side, cx);
     this.drawn = { rows, plan, height: ROW };
@@ -997,8 +1106,14 @@ printf '\\n%s:END\\n' "$B"`;
     const count = plan?.starts[rows.length] ?? rows.length;
     const lines = v_virtual_list("gd-rows", count, ROW, (i) => `${index(i)}:${i}`, (range) => {
       const out = [];
+      let n = plan ? wrap.logicalRow(plan.starts, range.start) : range.start;
       for (let i = range.start; i < range.end; i++) {
-        const n = index(i), part = plan ? i - plan.starts[n] : 0, ends = plan?.ends[n];
+        if (plan) {
+          while (n + 1 < rows.length && plan.starts[n + 1] <= i) n++;
+        } else {
+          n = i;
+        }
+        const part = plan ? i - plan.starts[n] : 0, ends = plan?.ends[n];
         out.push(side ? this.splitRow(doc, rows[n], t, part, ends) : this.unifiedRow(doc, rows[n], t, part, ends?.[0]));
       }
       return out;
@@ -1020,6 +1135,18 @@ printf '\\n%s:END\\n' "$B"`;
     if (this.picker) return this.picker.render(cx);
     if (this.notes) return this.notes.render(cx);
     this.reviewState = this.reviewKey ? shared(this.reviewKey) : null;
+    this.notesState = this.notesKey ? shared(this.notesKey) : null;
+    const rawNotes = this.notesState?.notes ?? null;
+    if (this._notesRef !== rawNotes) {
+      this._notesRef = rawNotes;
+      this._fileNoteCounts = review.countNotesByFile(rawNotes);
+      this._lineNotePath = null;
+    }
+    const curPath = this.cur?.path ?? null;
+    if (this._lineNotePath !== curPath) {
+      this._lineNotePath = curPath;
+      this._lineNoteCounts = review.countNotesByLine(rawNotes, curPath);
+    }
     fit();
     this.title(cx);
     for (const [name, value] of Object.entries(this.pending)) localStorage.setItem(name, value);

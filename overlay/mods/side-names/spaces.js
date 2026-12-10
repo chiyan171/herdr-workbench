@@ -201,7 +201,14 @@ export class SpaceList {
     return [key, ...(repo ? [...keys].filter((k) => this.git[k]?.repo === repo) : [])];
   }
 
+  close() {
+    for (const pending of this.watching?.values?.() ?? []) pending?.cancel?.();
+    this.watching?.clear?.();
+  }
+
   refreshMachines(cx) {
+    if (this._machinesBusy) return;
+    this._machinesBusy = true;
     cx.spawn(async cx => {
       try {
         const known = await coreMachines();
@@ -219,7 +226,10 @@ export class SpaceList {
           if (repaired) this.save("machines.reconnecting", this.reconnecting);
         }
       } catch {}
-      cx.notify();
+      finally {
+        this._machinesBusy = false;
+        cx.notify();
+      }
     });
   }
 

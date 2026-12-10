@@ -4,7 +4,7 @@ export const presetIds = Object.keys(presets);
 export const defaultEnabledIds = [...defaultPresetIds];
 export const defaultDisabledIds = presetIds.filter((id) => !defaultPresetIds.includes(id));
 export const appId = entry => typeof entry === "string" ? entry : entry.id;
-export const appLabel = entry => typeof entry === "string" ? presets[entry].label : entry.label;
+export const appLabel = entry => typeof entry === "string" ? (presets[entry]?.label ?? entry) : entry.label;
 
 export function readApps(text) {
   const doc = text == null ? { apps: [...defaultEnabledIds], disabledApps: [...defaultDisabledIds] } : JSON.parse(text);
@@ -12,8 +12,34 @@ export function readApps(text) {
   if (!Array.isArray(doc?.apps) || (doc.disabledApps !== undefined && !Array.isArray(doc.disabledApps))) {
     throw new Error("Expected an apps list and an optional disabledApps list.");
   }
-  config(JSON.stringify({ apps: [...doc.apps, ...(doc.disabledApps ?? [])] }));
-  return doc;
+  const seen = new Set();
+  const cleanList = (list) => {
+    const out = [];
+    let droppedRetired = false;
+    for (const item of list) {
+      if (typeof item === "string" && !Object.hasOwn(presets, item)) {
+        droppedRetired = true;
+        continue;
+      }
+      const id = typeof item === "string" ? item : item?.id;
+      if (typeof id === "string" && seen.has(id)) continue;
+      if (typeof id === "string") seen.add(id);
+      out.push(item);
+    }
+    return { out, droppedRetired };
+  };
+  const cleanApps = cleanList(doc.apps);
+  const cleanDisabled = cleanList(doc.disabledApps ?? []);
+  let nextApps = cleanApps.out;
+  let nextDisabled = cleanDisabled.out;
+  if (nextApps.length === 0 && cleanApps.droppedRetired) {
+    nextApps = [...defaultEnabledIds];
+    const enabledSet = new Set(nextApps);
+    nextDisabled = nextDisabled.filter((item) => !enabledSet.has(appId(item)));
+  }
+  const cleaned = { ...doc, apps: nextApps, ...(doc.disabledApps !== undefined ? { disabledApps: nextDisabled } : {}) };
+  config(JSON.stringify({ apps: [...cleaned.apps, ...(cleaned.disabledApps ?? [])] }));
+  return cleaned;
 }
 
 export function inactive(doc) {

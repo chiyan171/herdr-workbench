@@ -7,7 +7,7 @@ import { address, baseName, cachedPageSync, extension, invalidateStat, isAbsolut
 import { SheetView } from "./sheetview.js";
 import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { autolinkMarkdown, classifyTarget, resolveWebOpenRoute } from "./link-router.js";
+import { autolinkMarkdown, classifyTarget, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
 
 const TERMINAL_BROWSER = "/opt/homebrew/bin/terminal-browser";
 function webTabName(url) {
@@ -309,7 +309,8 @@ export default class DocView extends View {
     if (target.kind === "web") {
       if (!on && !sp?.machine) {
         if (resolveWebOpenRoute({ kind: "web", target: target.url, policy: shared("web.openPolicy") }) === "external") {
-          exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target.url], { timeout: 5000 }).catch(() => {});
+          const cmd = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
+          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
           return;
         }
         const wkey = `${sp?.id ?? ""}\nweb-browser\n${target.url}`;
@@ -354,7 +355,8 @@ export default class DocView extends View {
       const name = baseName(target.path) || target.path;
       if (target.kind === "html" && !on && !sp?.machine) {
         if (resolveWebOpenRoute({ kind: "html", target: target.path, policy: shared("web.openPolicy") }) === "external") {
-          exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target.path], { timeout: 5000 }).catch(() => {});
+          const cmd = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
+          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
           return;
         }
         const ok = await exec("test", ["-x", TERMINAL_BROWSER], { timeout: 2000 }).then((r) => r.code === 0, () => false);

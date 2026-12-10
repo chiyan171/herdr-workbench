@@ -3,7 +3,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, run, props, closeOverlay, theme, keys, window } from "herdr";
+import { agents, run, props, closeOverlay, setShared, theme, keys, window } from "herdr";
 import { marked, mark, unmark } from "./unread.js";
 import { formatShortcut } from "./shortcut.js";
 import * as pins from "./pins.js";
@@ -26,6 +26,8 @@ function rows(address) {
     ...(unread ? [{ label: "Mark as read", icon: `mods/${MOD}/read.svg`, hint, act: () => unmark(address) }]
       : a.status === "idle" ? [{ label: "Mark as unread", icon: `mods/${MOD}/unread.svg`, hint, act: () => mark(address) }] : []),
     { label: a.pinned ? "Unpin" : "Pin to the top", icon: `mods/workspace-chrome/${a.pinned ? "pin-off" : "pin"}.svg`, act: () => pins.toggle(a) },
+    { label: "Prompt Queue…", icon: "mods/workspace-chrome/clock.svg", act: () => setShared("agent-orchestrator.open", { mode: "queue", terminal: address, at: Date.now() }) },
+    { label: "Handoff 交接…", icon: "mods/pane-names/split-right.svg", act: () => setShared("agent-orchestrator.open", { mode: "handoff", terminal: address, at: Date.now() }) },
     ...(!a.pinned && a.status === "idle" && !unread && a.pane ? [{ label: "Close", icon: "mods/pane/close.svg", act: () => run("pane.close", { pane: a.pane }) }] : []),
   ];
 }

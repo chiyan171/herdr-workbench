@@ -302,7 +302,8 @@ function rows(m) {
         });
       }
     }
-    out.push({ label: "新建 Worktree…", icon: "plus", rule: true, act: naming({ what: "worktree-add", at: m.head, newBranch: true }) });
+    out.push({ label: "新建 Worktree Space (+ Agent)…", icon: "plus", rule: true, act: () => setShared("agent-orchestrator.open", { mode: "worktree-create", folder: at.root, on: at.on ?? null, at: Date.now() }) });
+    out.push({ label: "新建 Worktree…", icon: "plus", act: naming({ what: "worktree-add", at: m.head, newBranch: true }) });
     out.push({ label: "清理失效 Worktree (prune)", icon: "discard", act: ask({ op: "worktree-prune" }) });
     out.push({ label: "修复 Worktree 引用 (repair)", icon: "fetch", act: ask({ op: "worktree-repair" }) });
   } else if (m.kind === "repo") {

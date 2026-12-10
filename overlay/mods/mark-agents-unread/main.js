@@ -254,7 +254,7 @@ export default class Agents extends View {
   }
 
   menu(a) {
-    openOverlay({ mod: MOD, kind: "popup", width: 210, height: 120, props: { menu: { address: a.address } } });
+    openOverlay({ mod: MOD, kind: "popup", width: 210, height: 185, props: { menu: { address: a.address } } });
   }
 
   // The unread marks, less the ones that have served: the agent was opened again after the
@@ -596,6 +596,11 @@ export default class Agents extends View {
           .child(div().min_w(0).max_w(full && more ? 112 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(shownName))
           .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${shownMore}`))))
         .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(shownMachine)))
+        .when((shared("agent-orchestrator.queue-counts")?.[a.address]?.count ?? 0) > 0, el => {
+          const qc = shared("agent-orchestrator.queue-counts")[a.address];
+          return el.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10)
+            .text_color(qc.paused ? t.blocked : t.accent).child(`Q·${qc.count}`));
+        })
         .when(subs.length > 0, el => el.child(fold(a, subs, helpers)))
         .when(this.hovered === a.address, el => el.child(pin))
         .when(this.hovered === a.address && closable, el => el.child(close))

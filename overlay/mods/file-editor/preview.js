@@ -91,16 +91,34 @@ async function findNode() {
   const r = await exec("sh", ["-c", 'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; exit 1', "find-node", home()], { timeout: 3000 }).catch(() => null);
   nodePath = r?.code === 0 ? r.stdout.trim() : null; if (!nodePath) throw new Error("Node.js not found for HTML preview"); return nodePath;
 }
-async function readLiveDaemon() {
-  try { const st = JSON.parse(await readFile(daemonStateFile(), "utf8")); if (st?.v !== 3 || !st.port || !st.token) return null; const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-herdr-token": st.token } }); return r.ok ? st : null; } catch { return null; }
+function cleanFetchInit(init = {}) {
+  const out = {};
+  if (init?.method) out.method = String(init.method);
+  if (init?.headers && typeof init.headers === "object") {
+    const h = {};
+    for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
+    out.headers = h;
+  }
+  if (init?.body !== undefined) out.body = init.body;
+  return out;
+}
+function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
+  const req = fetch(url, cleanFetchInit(init));
+  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
+  if (!sleeper || !(ms > 0)) return req;
+  req.catch(() => {});
+  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
+}
+async function readLiveDaemon(sleepFn = null) {
+  try { const st = JSON.parse(await readFile(daemonStateFile(), "utf8")); if (st?.v !== 3 || !st.port || !st.token) return null; const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-herdr-token": st.token } }, 3000, sleepFn); return r.ok ? st : null; } catch { return null; }
 }
 const shouldRetryDaemon = (e) => !(e && typeof e.httpStatus === "number" && e.httpStatus !== 401 && e.httpStatus !== 403);
 async function ensureDaemon(sleepFn = null) {
-  const live = await readLiveDaemon(); if (live) return live;
+  const live = await readLiveDaemon(sleepFn); if (live) return live;
   if (!daemonBoot) daemonBoot = (async () => {
     const node = await findNode(), sf = daemonStateFile(); await mkdir(cacheRoot(), { recursive: true });
     await exec("sh", ["-c", 'nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "start-html-daemon", node, `${appHome()}/mods/file-editor/html-daemon.mjs`, sf, home()], { timeout: 5000 });
-    for (let i = 0; i < 40; i++) { const ok = await readLiveDaemon(); if (ok) return ok; if (sleepFn) await sleepFn(80); else await new Promise((r) => exec("sh", ["-c", "sleep 0.08"], { timeout: 1000 }).then(r, r)); }
+    for (let i = 0; i < 40; i++) { const ok = await readLiveDaemon(sleepFn); if (ok) return ok; if (sleepFn) await sleepFn(80); else await new Promise((r) => exec("sh", ["-c", "sleep 0.08"], { timeout: 1000 }).then(r, r)); }
     throw new Error("HTML preview daemon failed to start");
   })().finally(() => { daemonBoot = null; });
   return daemonBoot;
@@ -108,7 +126,7 @@ async function ensureDaemon(sleepFn = null) {
 async function daemonPost(ep, payload, retry = true, sleepFn = null) {
   const st = await ensureDaemon(sleepFn);
   try {
-    const r = await fetch(`http://127.0.0.1:${st.port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": st.token }, body: JSON.stringify(payload) });
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": st.token }, body: JSON.stringify(payload) }, 12000, sleepFn);
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { const err = new Error(d?.error || `HTML preview HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
     return d;

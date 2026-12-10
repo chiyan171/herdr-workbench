@@ -222,7 +222,8 @@ export default class GoToFile extends View {
     const sp = spaces().find((s) => s.active);
     if (targetMod === EDITOR && !select && /\.html?$/i.test(full) && !on && !sp?.machine) {
       if (shared("web.openPolicy") === "external") {
-        exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", full], { timeout: 5000 }).catch(() => {});
+        const extB = shared("web.externalBrowser");
+        (extB?.bundle ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), full], { timeout: 5000 }) : exec("open", [full], { timeout: 5000 })).catch(() => {});
         return;
       }
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];

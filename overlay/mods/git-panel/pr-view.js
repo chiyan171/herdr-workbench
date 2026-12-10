@@ -10,7 +10,7 @@ import {
   normalizeForgeMarkdown, resolveForgeRepoTarget, resolveSelectedItem, shortRepoName,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
-import { autolinkMarkdown, classifyTarget, resolveWebOpenRoute } from "./link-router.js";
+import { autolinkMarkdown, classifyTarget, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
 
 const TERMINAL_BROWSER = "/opt/homebrew/bin/terminal-browser";
 function webTabName(url) {
@@ -95,6 +95,17 @@ export class ForgeController {
     });
   }
 
+  close() {
+    for (const h of [
+      this.scroll, this.repoScroll, this.detailScroll,
+      this.searchInput, this.repoFilterInput, this.repoInput,
+      this.cfgHost, this.cfgRepo, this.cfgToken, this.cfgProxy, this.cfgBase,
+      this.commentInput, this.createTitle, this.createBase, this.createBody,
+    ]) {
+      h?.release?.();
+    }
+  }
+
   repoTarget(ctx) {
     const rem = this.provider === "gitlab" ? ctx?.remotes?.gitlab : ctx?.remotes?.github;
     return resolveForgeRepoTarget({
@@ -160,6 +171,7 @@ export class ForgeController {
     this.configuring = true;
     this.creating = false;
     this.testResult = null;
+    this.importSources = null;
     cx.spawn(async (cx) => {
       const full = await forge.loadForgeConfig(true);
       const c = full[this.provider];
@@ -171,6 +183,9 @@ export class ForgeController {
       this.cfgProxy.set_value(c.proxy || "");
       this.cfgBase.set_value(c.defaultBase || "");
       this.cfgMerge = c.defaultMergeMethod || "merge";
+      cx.notify();
+      const sources = await forge.detectForgeImportSources(this.provider).catch(() => null);
+      this.importSources = sources;
       cx.notify();
     });
     cx.notify();
@@ -222,17 +237,38 @@ export class ForgeController {
     });
   }
 
-  importLocalConfig(cx) {
+  importLocalConfig(cx, mode = "cli") {
     cx.spawn(async (cx) => {
-      const d = await forge.detectLocalForgeDefaults().catch(() => null);
-      const entry = d?.[this.provider];
-      if (!entry || (!entry.host && !entry.token)) {
-        notify({ title: "未检测到本机 Magpie / CLI 配置", level: "warning", timeout: 2200 });
+      const sources = this.importSources || await forge.detectForgeImportSources(this.provider).catch(() => null);
+      this.importSources = sources;
+      const isGl = this.provider === "gitlab";
+      const cliName = isGl ? "glab" : "gh";
+      const entry = mode === "magpie" ? sources?.magpie : sources?.cli;
+      if (!entry || !entry.available || (!entry.host && !entry.token)) {
+        if (mode === "magpie") {
+          const installed = Boolean(sources?.magpie?.installed);
+          notify({
+            title: installed ? `第三方 Magpie 未配置 ${isGl ? "GitLab" : "GitHub"} Token` : "本机未安装第三方 Magpie",
+            body: installed
+              ? `已检测到 Magpie，但未在其中配置 ${isGl ? "GitLab" : "GitHub"} 凭据 Token；请改用开源 ${cliName} CLI 导入，或在下方手动填写。`
+              : `本机未安装 Magpie（可选组件）；请改用开源 ${cliName} CLI 导入，或在下方手动填写 Host 与 Token。`,
+            level: "info",
+            timeout: 3200,
+          });
+        } else {
+          notify({
+            title: `未检测到开源 ${cliName} CLI 配置`,
+            body: `请先安装并执行 ${cliName} auth login，或直接在下方手动填写 Host 与 Token。`,
+            level: "info",
+            timeout: 3200,
+          });
+        }
+        cx.notify();
         return;
       }
       if (entry.host) this.cfgHost.set_value(entry.host);
       if (entry.token) this.cfgToken.set_value(entry.token);
-      this.testResult = { ok: true, detail: `已从本机 (${entry.source || "CLI"}) 导入 Host: ${entry.host || "(默认)"}${entry.token ? " + Token" : "（使用系统 Keyring 登录态）"}` };
+      this.testResult = { ok: true, detail: `已从 ${mode === "magpie" ? "第三方 Magpie" : `开源 ${cliName} CLI`} (${entry.source}) 导入 Host: ${entry.host || "(默认)"}${entry.token ? " + Token" : "（使用系统 Keyring 登录态）"}` };
       cx.notify();
     });
   }
@@ -423,7 +459,8 @@ export class ForgeController {
     if (target.kind === "web") {
       if (!on && !sp?.machine) {
         if (resolveWebOpenRoute({ kind: "web", target: target.url, policy: shared("web.openPolicy") }) === "external") {
-          exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target.url], { timeout: 5000 }).catch(() => {});
+          const cmd = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
+          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
           return;
         }
         const wkey = `${sp?.id ?? ""}\nweb-browser\n${target.url}`;
@@ -450,7 +487,8 @@ export class ForgeController {
     const name = target.path.split("/").pop() || target.path;
     if (target.kind === "html" && !on && !sp?.machine) {
       if (resolveWebOpenRoute({ kind: "html", target: target.path, policy: shared("web.openPolicy") }) === "external") {
-        exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", target.path], { timeout: 5000 }).catch(() => {});
+        const cmd = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
+        exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
         return;
       }
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
@@ -472,7 +510,8 @@ export class ForgeController {
     const name = att.name || localPath.split("/").pop() || "attachment";
     if (att.kind === "html") {
       if (resolveWebOpenRoute({ kind: "html", target: localPath, policy: shared("web.openPolicy") }) === "external") {
-        exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", localPath], { timeout: 5000 }).catch(() => {});
+        const cmd = resolveExternalOpenCommand(localPath, shared("web.externalBrowser"), "macos");
+        exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
         return;
       }
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${localPath}`;
@@ -562,7 +601,11 @@ export class ForgeController {
       for (let i = 0; i < Math.min(images.length, 6); i++) {
         const att = images[i];
         const st = this.attachState.get(att.url);
-        if (!st) this.ensureAttachment(att, ctx, cx, { openAfter: false, fromRender: true });
+        if (!st) {
+          let loadingCount = 0;
+          for (const v of this.attachState.values()) if (v?.status === "loading") loadingCount++;
+          if (loadingCount < 3) this.ensureAttachment(att, ctx, cx, { openAfter: false, fromRender: true });
+        }
         if (st?.status === "ready" && st.relPath) {
           imgWrap.child(v_flex().id(`${id}-img-${i}`).gap(3).p(4).rounded(6).bg(t.background).border_1().border_color(t.border).cursor_pointer()
             .hover((s) => s.border_color(t.accent))
@@ -810,10 +853,21 @@ export class ForgeController {
           .child(Input.new(st).flex_1().min_w(0).text_size(12).text_color(t.foreground)));
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-cfg-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(10)
-          .child(h_flex().flex_none().gap(8).items_center()
+          .child(h_flex().flex_none().gap(8).items_center().flex_wrap()
             .child(div().font_semibold().text_size(13.5).child(`${isGl ? "GitLab MR" : "GitHub PR"} 连接与偏好配置`))
             .child(div().flex_1())
-            .child(actBtn(`fg-cfg-imp-${this.provider}`, "⚡ 从 Magpie / CLI 导入", (cx) => this.importLocalConfig(cx)))
+            .child(div().when(this.importSources && !this.importSources.cli?.available, (e) => e.opacity(0.48))
+              .child(actBtn(`fg-cfg-imp-cli-${this.provider}`, `⚡ 从 ${isGl ? "glab" : "gh"} CLI 导入`, (cx) => this.importLocalConfig(cx, "cli"))
+                .tooltip(this.importSources?.cli?.available
+                  ? `从本机开源 ${isGl ? "glab" : "gh"} CLI 导入 Host 与登录凭据`
+                  : `本机未检测到 ${isGl ? "glab" : "gh"} CLI 登录配置，点击查看指引`)))
+            .child(div().when(!this.importSources?.magpie?.available, (e) => e.opacity(0.48))
+              .child(actBtn(`fg-cfg-imp-magpie-${this.provider}`, "📦 第三方 Magpie 导入", (cx) => this.importLocalConfig(cx, "magpie"))
+                .tooltip(this.importSources?.magpie?.available
+                  ? `从本机第三方 Magpie 导入 ${isGl ? "GitLab" : "GitHub"} Token 凭据`
+                  : this.importSources?.magpie?.installed
+                    ? `已检测到 Magpie，但未配置 ${isGl ? "GitLab" : "GitHub"} Token 凭据`
+                    : "本机未安装第三方 Magpie（可选）")))
             .child(actBtn(`fg-cfg-test-${this.provider}`, "测试连接", (cx) => this.testConfig(ctx, cx)))
             .child(actBtn(`fg-cfg-cancel-${this.provider}`, "取消", () => { this.configuring = false; }))
             .child(actBtn(`fg-cfg-save-${this.provider}`, "保存配置", (cx) => this.saveConfig(ctx, cx), { accent: true, noNotify: true })))
@@ -980,6 +1034,16 @@ export class ForgeController {
               return actBtn(`fg-co-${it.key}`, "Checkout", (cx) => this.runAction(ctx, "Checkout", () => forge.checkoutItem(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo }), cx, { refreshGit: true }), { off: !sameRepo })
                 .tooltip(sameRepo ? `检出 ${kindName} 分支到本地工作区` : `此 ${kindName} 属于 ${shortRepoName(itemRepo)}，与当前工作区远端不一致`);
             })())
+            .child(actBtn(`fg-wt-${it.key}`, "Worktree 打开", () => {
+              setShared("agent-orchestrator.open", {
+                mode: "worktree-create",
+                folder: ctx.root,
+                on: ctx.on ?? null,
+                prNumber: it.number,
+                forgeKind: this.provider,
+                at: Date.now(),
+              });
+            }).tooltip(`基于此 ${kindName} 新建隔离 Worktree Space 并可选自动启动 Agent`))
             .when(it.state === "open", (e) => e
               .child(actBtn(`fg-mg-${it.key}`, "Merge…", () => { this.mergeConfirm = !this.mergeConfirm; }, { accent: true }))
               .child(actBtn(`fg-rb-${it.key}`, isGl ? "Rebase" : "更新分支", (cx) => this.runAction(ctx, "更新分支", () => forge.updateBranch(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo }), cx, { reloadDetail: true })))

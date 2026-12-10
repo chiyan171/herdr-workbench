@@ -65,6 +65,9 @@ function rows(p, apps, adminer) {
   const tg = p.target ?? {};
   const m = model.load();
   const worktree = (action, size) => () => openOverlay({ mod: "worktree", kind: "dialog", ...size, props: { space: tg.id, action } });
+  const openOrchestrator = (mode, extra = {}) => () => setShared("agent-orchestrator.open", {
+    mode, space: tg.id, folder: tg.folder || tg.open?.path || null, on: tg.on ?? null, branch: tg.branch || "", ...extra, at: Date.now(),
+  });
   const small = { width: 440, height: 260 };
   // Hide names: what the rows say; their acts use the real ones.
   const fake = names.hidden() ? names.folderNames(model.folders(m)) : null;
@@ -76,10 +79,10 @@ function rows(p, apps, adminer) {
     return [
       { label: "Rename", icon: "square-pen", hint: shortcut("space.rename", tg.id), act: () => run("space.rename", { id: tg.id }) },
       ...(tg.git ? [
-        { label: "New worktree", icon: "git-branch", act: worktree("new", small) },
+        { label: "New worktree (+ Agent)…", icon: "git-branch", act: openOrchestrator("worktree-create") },
         { label: "Open worktree", icon: "git-branch", act: worktree("open", { width: 560, height: 480 }) },
       ] : []),
-      ...(tg.git === "linked" ? [{ label: "Remove worktree", icon: "git-branch", act: worktree("remove", small) }] : []),
+      ...(tg.git === "linked" ? [{ label: "Remove worktree…", icon: "git-branch", act: openOrchestrator("worktree-close") }] : []),
       // Opens the swatches under it (the menu's own state); the menu stays open.
       { key: "color", label: "Color", icon: "circle-check", colors: true, act: () => {} },
       ...actions.map(({ id, label }, i) => ({
@@ -110,7 +113,7 @@ function rows(p, apps, adminer) {
         ...(at ? [{ label: "Out of folder", icon: "minus", act: move({ folder: null, after: at.id }) }] : []),
         { label: "New folder…", icon: "folder-plus", act: () => naming({ title: "New folder", around: tg.id, ...opts }) },
       ]),
-      { label: "Close", icon: "x", rule: true, hint: shortcut("space.close", tg.id), act: () => run("space.close", { id: tg.id }) },
+      { label: tg.git === "linked" ? "Close / Cleanup worktree…" : "Close", icon: "x", rule: true, hint: shortcut("space.close", tg.id), act: tg.git === "linked" ? openOrchestrator("worktree-close") : () => run("space.close", { id: tg.id }) },
       ...(apps?.settingsInstalled ? [{ label: "Configure external apps…", icon: "settings", rule: true,
         act: () => run("mod.open", { name: "powertools-settings" }) }] : []),
     ];

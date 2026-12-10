@@ -6,12 +6,18 @@ import { fileURLToPath } from "node:url";
 import {
   PENDING_CREATE_MS,
   PENDING_CLAIM_MS,
+  PANEL_TO_WIDE_KIND,
+  WIDE_KIND_TO_PANEL,
   activeHtmlForTab,
   isWebTab,
   indexPanesByTab,
   resolveSpaceFolder,
   findToolTab,
   decideToolAction,
+  decidePanelAction,
+  shouldAutoHidePanelOnTab,
+  isAnyToolTab,
+  findActiveWideKind,
   claimPendingTab,
   isStandaloneGitVisible,
   computeRelativePath,
@@ -103,22 +109,22 @@ test("TT3 [T3]: toggling on active tool tab returns safely to live lastReturnTab
   ];
   const panesByTab = indexPanesByTab(allPanes);
 
-  // Valid lastReturnTab -> return to it
+  // Valid lastReturnTab -> close-wide returning to lastReturnTab (1B true toggle)
   const r1 = decideToolAction({ kind: "git", space, selectedTabId: "t-git", panesByTab, allPanes, lastReturnTab: "t3" });
-  assert.deepEqual(r1, { action: "return", tabId: "t3" });
+  assert.deepEqual(r1, { action: "close-wide", tabId: "t-git", backTabId: "t3" });
 
   // Dead/closed lastReturnTab -> fall back to first live sibling ("t1")
   const r2 = decideToolAction({ kind: "git", space, selectedTabId: "t-git", panesByTab, allPanes, lastReturnTab: "t-closed" });
-  assert.deepEqual(r2, { action: "return", tabId: "t1" });
+  assert.deepEqual(r2, { action: "close-wide", tabId: "t-git", backTabId: "t1" });
 
-  // command: "open" on already-active tool tab stays focused instead of returning
+  // command: "open" on already-active tool tab stays focused instead of closing
   const r3 = decideToolAction({ kind: "git", space, selectedTabId: "t-git", panesByTab, allPanes, lastReturnTab: "t3", command: "open" });
   assert.deepEqual(r3, { action: "focus", tabId: "t-git" });
 
-  // Sole tab -> noop (never closes the tab!)
+  // Sole tab -> close-wide with backTabId: null (host spawns replacement terminal tab before closing)
   const soleSpace = { id: "s1", folder: "/repo", tabs: [{ id: "t-git", name: "Git", active: true }] };
   const r4 = decideToolAction({ kind: "git", space: soleSpace, selectedTabId: "t-git", panesByTab, allPanes, lastReturnTab: "t1" });
-  assert.deepEqual(r4, { action: "noop" });
+  assert.deepEqual(r4, { action: "close-wide", tabId: "t-git", backTabId: null });
 });
 
 // T4: Standalone Git visibility & zero-background-polling invariant
@@ -266,4 +272,157 @@ test("TT10 [T10]: tabs-names computeRelativePath enforces directory boundaries a
     assert.ok(paneSrc.includes(tok), `pane-names/main.js missing ${tok}`);
   }
   assert.ok(!paneSrc.includes("when(this.hovered"), "pane-names split/zoom/close buttons must be permanently visible without hover-hide flicker");
+});
+
+// TT11: 200-step randomized state-machine fuzz proving I-SINGLE-SURFACE across all 5 self-contained modules
+test("TT11 [I-SINGLE-SURFACE]: 200-step fuzz proves widescreen modules never open duplicate right sidebar (1A + 2A)", () => {
+  const rng = makeRng(20261210);
+  const selfContained = [
+    { panel: "sessions", kind: "sessions", mod: "session-manager", name: "Sessions" },
+    { panel: "prompts", kind: "prompts", mod: "prompt-manager", name: "Prompts" },
+    { panel: "scheduler", kind: "scheduler", mod: "scheduler", name: "Scheduler" },
+    { panel: "changes", kind: "git", mod: "git-panel", name: "Git" },
+    { panel: "browser", kind: "browser", mod: "browser-annotator", name: "Browser" },
+  ];
+
+  for (let step = 0; step < 200; step++) {
+    const tabs = [{ id: "t-term-1", name: "zsh" }, { id: "t-term-2", name: "claude" }];
+    const panes = [
+      { pane: "p-t1", tab: "t-term-1", terminal: "t1" },
+      { pane: "p-t2", tab: "t-term-2", terminal: "t2" },
+    ];
+    const openWide = new Set();
+    for (const m of selfContained) {
+      if (rng() < 0.5) {
+        const tid = `t-wide-${m.kind}`;
+        tabs.push({ id: tid, name: m.name });
+        panes.push({ pane: `p-${m.kind}`, tab: tid, mod: m.mod });
+        openWide.add(m.kind);
+      }
+    }
+    const space = { id: "s1", folder: "/repo", tabs };
+    const panesByTab = indexPanesByTab(panes);
+    const selectedTabId = tabs[Math.floor(rng() * tabs.length)].id;
+    const activePanel = rng() < 0.5 ? selfContained[Math.floor(rng() * selfContained.length)].panel : null;
+    const target = selfContained[Math.floor(rng() * selfContained.length)];
+    const dec = decidePanelAction({
+      panelId: target.panel === "changes" && rng() < 0.5 ? "git" : target.panel,
+      activePanel,
+      space,
+      selectedTabId,
+      panesByTab,
+      fileTabs: {},
+      toolTabs: {},
+      lastReturnTab: "t-term-1",
+    });
+
+    if (openWide.has(target.kind)) {
+      const wideId = `t-wide-${target.kind}`;
+      assert.notEqual(dec.action, "show-panel", `step ${step}: must NEVER open duplicate sidebar for ${target.kind} when wide tab exists`);
+      if (selectedTabId === wideId) {
+        assert.equal(dec.action, "close-wide", `step ${step}: foreground wide click must close wide tab (1B)`);
+        assert.equal(dec.tabId, wideId);
+        assert.equal(dec.backTabId, "t-term-1");
+      } else {
+        assert.equal(dec.action, "select", `step ${step}: background wide click must jump to wide tab (1B)`);
+        assert.equal(dec.tabId, wideId);
+      }
+      assert.equal(Boolean(dec.closePanel), activePanel === target.panel);
+    } else {
+      assert.equal(dec.action, activePanel === target.panel ? "hide-panel" : "show-panel");
+    }
+  }
+});
+
+// TT12: I-FILES-COEXIST + I-AUTO-HIDE
+test("TT12 [I-FILES-COEXIST/I-AUTO-HIDE]: Files coexists with Editor tab; switching to wide tab auto-hides matching sidebar only", () => {
+  const space = {
+    id: "s1",
+    folder: "/repo",
+    tabs: [
+      { id: "t-term", name: "zsh" },
+      { id: "t-ed", name: "Editor" },
+      { id: "t-git", name: "Git" },
+      { id: "t-sess", name: "Sessions" },
+    ],
+  };
+  const panesByTab = indexPanesByTab([
+    { pane: "p1", tab: "t-term", terminal: "t1" },
+    { pane: "p2", tab: "t-ed", mod: "file-editor" },
+    { pane: "p3", tab: "t-git", mod: "git-panel" },
+    { pane: "p4", tab: "t-sess", mod: "session-manager" },
+  ]);
+
+  // Files sidebar MUST still open/close even while Editor wide tab is active!
+  assert.deepEqual(
+    decidePanelAction({ panelId: "files", activePanel: null, space, selectedTabId: "t-ed", panesByTab, fileTabs: {}, toolTabs: {} }),
+    { action: "show-panel", panelId: "files" },
+  );
+  assert.deepEqual(
+    decidePanelAction({ panelId: "files", activePanel: "files", space, selectedTabId: "t-ed", panesByTab, fileTabs: {}, toolTabs: {} }),
+    { action: "hide-panel" },
+  );
+  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "files", space, selectedTabId: "t-ed", panesByTab, fileTabs: {}, toolTabs: {} }), false);
+
+  // Switching to Git wide tab auto-hides matching `changes` sidebar, NOT unrelated `files` or `prompts` sidebar.
+  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "changes", space, selectedTabId: "t-git", panesByTab, fileTabs: {}, toolTabs: {} }), true);
+  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "files", space, selectedTabId: "t-git", panesByTab, fileTabs: {}, toolTabs: {} }), false);
+  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "prompts", space, selectedTabId: "t-git", panesByTab, fileTabs: {}, toolTabs: {} }), false);
+  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "sessions", space, selectedTabId: "t-sess", panesByTab, fileTabs: {}, toolTabs: {} }), true);
+  assert.equal(findActiveWideKind(space, "t-git", panesByTab, {}, {})?.panelSlot, "changes");
+});
+
+// TT13: I-RETURN-TAB (all 6 TOOL_SPEC tabs detected by isAnyToolTab)
+test("TT13 [I-RETURN-TAB]: isAnyToolTab recognizes all 6 tool tabs including sessions, scheduler, and browser", () => {
+  const space = {
+    id: "s1",
+    folder: "/repo",
+    tabs: [
+      { id: "t-term", name: "zsh" },
+      { id: "t-ed", name: "Editor" },
+      { id: "t-git", name: "Git" },
+      { id: "t-sess", name: "Sessions" },
+      { id: "t-pr", name: "Prompts" },
+      { id: "t-sc", name: "Scheduler" },
+      { id: "t-br", name: "Browser" },
+    ],
+  };
+  const panesByTab = indexPanesByTab([
+    { pane: "p0", tab: "t-term", terminal: "t0" },
+    { pane: "p1", tab: "t-ed", mod: "file-editor" },
+    { pane: "p2", tab: "t-git", mod: "git-panel" },
+    { pane: "p3", tab: "t-sess", mod: "session-manager" },
+    { pane: "p4", tab: "t-pr", mod: "prompt-manager" },
+    { pane: "p5", tab: "t-sc", mod: "scheduler" },
+    { pane: "p6", tab: "t-br", mod: "browser-annotator" },
+  ]);
+  assert.equal(isAnyToolTab("t-term", space, panesByTab, {}, {}), false);
+  for (const tid of ["t-ed", "t-git", "t-sess", "t-pr", "t-sc", "t-br"]) {
+    assert.equal(isAnyToolTab(tid, space, panesByTab, {}, {}), true, `${tid} must be recognized as a tool tab`);
+  }
+  assert.equal(Object.keys(WIDE_KIND_TO_PANEL).length, 5);
+  assert.equal(PANEL_TO_WIDE_KIND.files, undefined);
+});
+
+// TT14: Cross-mod dock-* contracts & LINT-RC2 tab-tools parity
+test("TT14 [I-DOCK-CONTRACTS]: all 5 standalone modules expose dock-* buttons and tab-tools.js is byte-identical", () => {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
+  assert.equal(read("overlay/mods/tabs-names/tab-tools.js"), read("overlay/mods/pane-names/tab-tools.js"), "LINT-RC2: tab-tools.js must be byte-identical");
+
+  const tabsMain = read("overlay/mods/tabs-names/main.js");
+  assert.match(tabsMain, /dockToolToSidebar\(/);
+  assert.match(tabsMain, /tabTools\.decidePanelAction\(/);
+  assert.match(tabsMain, /tabTools\.shouldAutoHidePanelOnTab\(/);
+  assert.match(tabsMain, /tabTools\.isAnyToolTab\(/);
+
+  for (const [file, cmd] of [
+    ["overlay/mods/session-manager/main.js", "tabs-names.dock-sessions"],
+    ["overlay/mods/prompt-manager/main.js", "tabs-names.dock-prompts"],
+    ["overlay/mods/scheduler/main.js", "tabs-names.dock-scheduler"],
+    ["overlay/mods/git-panel/main.js", "tabs-names.dock-git"],
+    ["overlay/mods/browser-annotator/main.js", "tabs-names.dock-browser"],
+  ]) {
+    assert.ok(read(file).includes(cmd), `${file} must wire ${cmd}`);
+  }
 });

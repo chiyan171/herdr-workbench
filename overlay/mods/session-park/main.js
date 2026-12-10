@@ -303,7 +303,7 @@ export default class SessionPark extends View {
   }
 
   syncAll(cx) {
-    if (this.syncing) return;
+    if (checking() || this.syncing) return;
     this.syncing = true;
     try {
       const titlesChanged = this.syncTitles();
@@ -314,13 +314,17 @@ export default class SessionPark extends View {
 
       if (titlesChanged || snapChanged) {
         cx.spawn(async () => {
-          if (titlesChanged) await this.saveAutoNames();
-          if (snapChanged) await this.writeJsonAtomic(SNAPSHOT_FILE, snap, "lastSnapRaw").catch(() => {});
+          try {
+            if (titlesChanged) await this.saveAutoNames();
+            if (snapChanged) await this.writeJsonAtomic(SNAPSHOT_FILE, snap, "lastSnapRaw").catch(() => {});
+          } finally {
+            this.syncing = false;
+          }
         });
+        return;
       }
-    } finally {
-      this.syncing = false;
-    }
+    } catch {}
+    this.syncing = false;
   }
 
   async spawnDetachedPark(mode, extraArgs = [], action = "park") {

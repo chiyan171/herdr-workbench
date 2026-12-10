@@ -1,0 +1,313 @@
+// Property tests & formal safety proofs for Pillars 2 & 3:
+// Agent Launch Profiles, FIFO Prompt Queue, 1-RTT Handoff, and Safe Worktree Lifecycle.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+
+import {
+  DEFAULT_PROFILES, buildLaunchArgv, deleteProfile, formatEnvText,
+  loadProfilesStore, parseEnvText, splitArgs, upsertProfile,
+} from "../overlay/mods/agent-orchestrator/profiles-core.js";
+import {
+  canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem,
+  extractTerminalStatus, finishInFlight, isTerminalReady, moveItem, observeTerminalStatus,
+  pruneClosedTerminals, queueCountsMap, removeItem, setPaused,
+} from "../overlay/mods/agent-orchestrator/queue-core.js";
+import {
+  buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput, stripAnsi,
+} from "../overlay/mods/agent-orchestrator/handoff-core.js";
+import {
+  buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
+  evaluateWorktreeCleanup, parseWorktreeInspectOutput, slugifyBranch,
+} from "../overlay/mods/agent-orchestrator/worktree-core.js";
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("AO1: 150-round Launch Profile CRUD, splitArgs, env & argv invariants", () => {
+  const rng = mulberry32(1001);
+  let store = loadProfilesStore("{{corrupted json");
+  assert.equal(store.profiles.length, DEFAULT_PROFILES.length);
+
+  assert.deepEqual(splitArgs('--model opus --system "hello world" \'single arg\''), [
+    "--model", "opus", "--system", "hello world", "single arg",
+  ]);
+  assert.deepEqual(parseEnvText("FOO=bar\n# comment\n1INVALID=x\nAPI_MODE=fast"), {
+    FOO: "bar",
+    API_MODE: "fast",
+  });
+  assert.equal(formatEnvText({ A: "1", B: "2" }), "A=1\nB=2");
+
+  // Reject empty or NUL commands
+  assert.equal(upsertProfile(store, { name: "bad", command: "" }).ok, false);
+  assert.equal(upsertProfile(store, { name: "bad", command: "claude\0evil" }).ok, false);
+
+  for (let i = 0; i < 150; i++) {
+    const r = rng();
+    if (r < 0.6) {
+      const hasEnv = rng() < 0.5;
+      const res = upsertProfile(store, {
+        id: `p-${i % 12}`,
+        name: `Profile ${i}`,
+        command: ["claude", "codex", "agy", "opencode"][i % 4],
+        args: `--model m${i % 3}`,
+        env: hasEnv ? { MODEL_TIER: `t${i % 2}` } : {},
+      });
+      assert.equal(res.ok, true);
+      store = res.store;
+      const argv = buildLaunchArgv(res.profile);
+      assert.ok(Array.isArray(argv) && argv.length >= 1);
+      if (hasEnv) assert.equal(argv[0], "/usr/bin/env");
+    } else {
+      const victim = store.profiles[Math.floor(rng() * store.profiles.length)];
+      store = deleteProfile(store, victim.id);
+    }
+    assert.ok(store.profiles.length >= 1, "profiles store must never become empty");
+    assert.ok(store.profiles.some((p) => p.id === store.defaultId), "defaultId must always exist");
+  }
+});
+
+test("AO2: 300-step adversarial Prompt Queue safety proof (NEVER drains on blocked/working/exited/paused/inFlight/unsettled)", () => {
+  const rng = mulberry32(2026);
+  const store = createQueueStore();
+  const addr = "t42";
+  const statuses = ["working", "blocked", "idle", "done", "unknown"];
+  let now = 10000;
+  let seq = 0;
+  const delivered = [];
+
+  for (let step = 0; step < 300; step++) {
+    now += Math.floor(rng() * 600) + 100;
+    const op = rng();
+    if (op < 0.25) {
+      enqueueItem(store, addr, `task-${++seq}`, now);
+    } else if (op < 0.32) {
+      setPaused(store, addr, rng() < 0.5);
+    } else if (op < 0.38 && store.byTerminal[addr]?.items.length >= 2) {
+      moveItem(store, addr, store.byTerminal[addr].items[0].id, 1);
+    }
+
+    const isExited = rng() < 0.1;
+    const status = statuses[Math.floor(rng() * statuses.length)];
+    const liveTerm = isExited ? { address: addr, state: "exited", status: "idle" } : { address: addr, state: "live", status };
+    observeTerminalStatus(store, addr, liveTerm, now);
+
+    const allowed = canDrainTerminal(store, addr, liveTerm, now, 800);
+    const entry = store.byTerminal[addr];
+    if (allowed) {
+      // Formal post-condition proof: every safety invariant MUST hold when allowed === true.
+      assert.equal(liveTerm.state, "live");
+      assert.ok(liveTerm.status === "idle" || liveTerm.status === "done");
+      assert.equal(entry.paused, false);
+      assert.equal(entry.inFlight, false);
+      assert.ok(entry.items.length > 0);
+      assert.ok(entry.idleSince != null && (now - entry.idleSince) >= 800);
+
+      const claimed = claimNextItem(store, addr);
+      assert.ok(claimed);
+      assert.equal(canDrainTerminal(store, addr, liveTerm, now, 800), false, "must never double-drain while inFlight");
+
+      if (rng() < 0.2) {
+        // Simulate failure -> requeued at head & auto-paused.
+        finishInFlight(store, addr, false, "simulated error", claimed);
+        assert.equal(entry.paused, true);
+        assert.equal(entry.items[0].id, claimed.id);
+      } else {
+        finishInFlight(store, addr, true);
+        delivered.push(claimed.text);
+      }
+    } else if (entry) {
+      // Verify blocked/working/exited NEVER passes canDrainTerminal.
+      if (status === "blocked" || status === "working" || isExited) {
+        assert.equal(allowed, false);
+      }
+    }
+  }
+
+  // Regression proof: extractTerminalStatus & isTerminalReady handle BOTH `hc ls` string status
+  // AND `hc get --json` nested object `{ app, msg, state }`.
+  assert.equal(extractTerminalStatus({ status: "idle" }), "idle");
+  assert.equal(extractTerminalStatus({ status: { app: "antigravity", msg: "ok", state: "done" } }), "done");
+  assert.equal(extractTerminalStatus({ status: { app: "claude", msg: "wait", state: "blocked" } }), "blocked");
+  assert.equal(isTerminalReady({ state: "live", status: { app: "antigravity", state: "done" } }), true);
+  assert.equal(isTerminalReady({ state: "live", status: { app: "antigravity", state: "idle" } }), true);
+  assert.equal(isTerminalReady({ state: "live", status: { app: "antigravity", state: "working" } }), false);
+  assert.equal(isTerminalReady({ state: "live", status: { app: "antigravity", state: "blocked" } }), false);
+  assert.equal(isTerminalReady({ state: "exited", status: { app: "antigravity", state: "done" } }), false);
+
+  // Verify pruneClosedTerminals removes exited terminals & queueCountsMap stays consistent.
+  clearQueue(store, addr);
+  enqueueItem(store, "t99", "hello", now);
+  assert.equal(queueCountsMap(store).t99.count, 1);
+  assert.equal(removeItem(store, "t99", store.byTerminal.t99.items[0].id), true);
+  assert.equal(queueCountsMap(store).t99, undefined);
+  enqueueItem(store, "t-dead", "bye", now);
+  assert.equal(pruneClosedTerminals(store, new Set(["t99"])), 2);
+});
+
+test("AO3: real-git 1-RTT Handoff script collects branch, status, staged & unstaged diff stat", () => {
+  const dir = mkdtempSync(join(tmpdir(), "herdr-ao3-"));
+  try {
+    const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+    git("init", "-q", "-b", "feat/handoff");
+    git("config", "user.name", "Test User");
+    git("config", "user.email", "test@example.com");
+    writeFileSync(join(dir, "a.js"), "export const x = 1;\n");
+    writeFileSync(join(dir, "b.js"), "export const y = 2;\n");
+    git("add", ".");
+    git("commit", "-q", "-m", "init");
+
+    writeFileSync(join(dir, "a.js"), "export const x = 42;\n");
+    git("add", "a.js");
+    writeFileSync(join(dir, "b.js"), "export const y = 99;\n");
+
+    const boundary = "HERDR_AO3_BOUNDARY";
+    const out = execFileSync("sh", ["-c", buildHandoffGitScript(), "ao3", boundary, dir], { encoding: "utf8" });
+    const parsed = parseHandoffGitOutput(out, boundary);
+    assert.equal(parsed.isGit, true);
+    assert.equal(parsed.branch, "feat/handoff");
+    assert.match(parsed.status, /M\s+a\.js/);
+    assert.match(parsed.status, /M\s+b\.js/);
+    assert.match(parsed.stagedStat, /a\.js/);
+    assert.match(parsed.diffStat, /b\.js/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AO4: 200-round ANSI strip & strict maxChars budget fuzz on packHandoffPrompt", () => {
+  const rng = mulberry32(404);
+  assert.equal(stripAnsi("\x1b[31mred\x1b[0m \x1b]0;title\x07ok"), "red ok");
+  for (let i = 0; i < 200; i++) {
+    const maxChars = 500 + Math.floor(rng() * 5500);
+    const tail = ("\x1b[32mline\x1b[0m " + "A".repeat(40) + "\n").repeat(Math.floor(rng() * 300));
+    const note = "\x1b[1mReview\x1b[0m " + "N".repeat(Math.floor(rng() * 800));
+    const packed = packHandoffPrompt({
+      sourceTitle: "Claude Session",
+      sourceAgent: "claude",
+      cwd: "/tmp/proj",
+      gitSummary: { isGit: true, branch: "main", status: "M src/a.js", diffStat: "src/a.js | 4 ++--", stagedStat: "" },
+      transcriptTail: tail,
+      note,
+      maxChars,
+    });
+    assert.ok(packed.length <= maxChars, `packed length ${packed.length} exceeded budget ${maxChars}`);
+    assert.ok(!/\x1B\[/.test(packed), "packed prompt must not contain raw ANSI CSI escapes");
+  }
+});
+
+test("AO5: real-git Worktree inspect + safety proof (main NEVER removable; dirty/locked/unmerged gated by force)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "herdr-ao5-"));
+  const mainRepo = join(dir, "repo");
+  const wtDir = join(dir, "repo-wt-feat");
+  try {
+    const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+    execFileSync("mkdir", ["-p", mainRepo]);
+    git(mainRepo, "init", "-q", "-b", "main");
+    git(mainRepo, "config", "user.name", "Test User");
+    git(mainRepo, "config", "user.email", "test@example.com");
+    writeFileSync(join(mainRepo, "index.js"), "console.log(1);\n");
+    git(mainRepo, "add", ".");
+    git(mainRepo, "commit", "-q", "-m", "init");
+
+    // 1. Inspect main repo -> isMain=true, NEVER allowed to remove even with force=true!
+    const b1 = "HERDR_AO5_B1";
+    const mainOut = execFileSync("sh", ["-c", buildWorktreeInspectScript(), "ao5", b1, mainRepo], { encoding: "utf8" });
+    const mainInfo = parseWorktreeInspectOutput(mainOut, b1);
+    assert.equal(mainInfo.isMain, true);
+    assert.equal(mainInfo.isLinked, false);
+    assert.equal(evaluateWorktreeCleanup(mainInfo, { force: true, deleteBranch: true }).allowed, false);
+
+    // 2. Create linked worktree with unmerged commit + dirty file + lock
+    git(mainRepo, "worktree", "add", "-q", "-b", "feat/demo", wtDir);
+    writeFileSync(join(wtDir, "feature.js"), "export const f = 1;\n");
+    git(wtDir, "add", ".");
+    git(wtDir, "commit", "-q", "-m", "unmerged commit");
+    writeFileSync(join(wtDir, "dirty.tmp"), "uncommitted\n");
+    git(mainRepo, "worktree", "lock", wtDir);
+
+    const b2 = "HERDR_AO5_B2";
+    const wtOut = execFileSync("sh", ["-c", buildWorktreeInspectScript(), "ao5", b2, wtDir], { encoding: "utf8" });
+    const wtInfo = parseWorktreeInspectOutput(wtOut, b2);
+    assert.equal(wtInfo.isLinked, true);
+    assert.equal(wtInfo.isMain, false);
+    assert.equal(wtInfo.branch, "feat/demo");
+    assert.ok(wtInfo.dirtyCount >= 1);
+    assert.equal(wtInfo.locked, true);
+    assert.equal(wtInfo.merged, false);
+
+    // Without force -> MUST be blocked with needsForce=true and all 3 reasons
+    const safePlan = evaluateWorktreeCleanup(wtInfo, { force: false, deleteBranch: true });
+    assert.equal(safePlan.allowed, false);
+    assert.equal(safePlan.needsForce, true);
+    assert.ok(safePlan.reasons.some((r) => r.startsWith("dirty:")));
+    assert.ok(safePlan.reasons.includes("locked"));
+    assert.ok(safePlan.reasons.includes("unmerged-branch"));
+
+    // With force=true -> allowed with --force and -D
+    const forcePlan = evaluateWorktreeCleanup(wtInfo, { force: true, deleteBranch: true });
+    assert.equal(forcePlan.allowed, true);
+    assert.ok(forcePlan.gitWorktreeArgs.includes("--force"));
+    assert.deepEqual(forcePlan.gitBranchArgs, ["branch", "-D", "feat/demo"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AO6: Worktree path-traversal fuzz & pure-Git PR/MR refspec builder", () => {
+  assert.equal(slugifyBranch("refs/heads/feat/user/auth..v2"), "feat-user-auth-v2");
+  const p = computeWorktreePath("/tmp/work/demo-repo", "feat/login");
+  assert.equal(p, "/tmp/work/demo-repo-wt-feat-login");
+  assert.ok(!p.split("/").includes(".."));
+
+  assert.throws(() => computeWorktreePath("relative/path", "feat"));
+  assert.throws(() => computeWorktreePath("/tmp/repo", "feat", "/tmp/../etc"));
+  assert.throws(() => computeWorktreePath("/tmp/repo\0bad", "feat"));
+
+  assert.deepEqual(buildPrRefspec("#42", "github"), {
+    num: 42,
+    localBranch: "pr-42",
+    refspec: "refs/pull/42/head:refs/heads/pr-42",
+    forgeKind: "github",
+  });
+  assert.deepEqual(buildPrRefspec("108", "gitlab"), {
+    num: 108,
+    localBranch: "mr-108",
+    refspec: "refs/merge-requests/108/head:refs/heads/mr-108",
+    forgeKind: "gitlab",
+  });
+  assert.throws(() => buildPrRefspec("0", "github"));
+  assert.throws(() => buildPrRefspec("abc", "gitlab"));
+});
+
+test("AO7: cross-mod integration contracts (layout, sidebar, git-panel, new-menu, pane-names, agents, install.sh)", () => {
+  const layout = JSON.parse(readFileSync(new URL("../overlay/layouts/herdr-powertools.json", import.meta.url), "utf8"));
+  const workChildren = layout.children.find((c) => c.id === "work").children;
+  const aoNode = workChildren.find((c) => c.id === "agent-orchestrator");
+  assert.ok(aoNode, "herdr-powertools.json must mount agent-orchestrator");
+  assert.equal(aoNode.size?.px, 0, "agent-orchestrator must be mounted as 0px headless controller");
+
+  const checkFile = (rel, re, msg) => {
+    const src = readFileSync(new URL(rel, import.meta.url), "utf8");
+    assert.match(src, re, msg);
+  };
+  checkFile("../overlay/mods/spaces-sidebar/menu.js", /agent-orchestrator\.open/, "spaces-sidebar must open worktree-create/close");
+  checkFile("../overlay/mods/git-panel/pr-view.js", /fg-wt-/, "git-panel PR/MR view must expose Worktree 打开 button");
+  checkFile("../overlay/mods/git-panel/menu.js", /agent-orchestrator\.open/, "git-panel menu must expose Worktree Space (+ Agent)");
+  checkFile("../overlay/mods/new-menu/main.js", /agent-orchestrator\.profiles/, "new-menu must render Launch Profiles");
+  checkFile("../overlay/mods/pane-names/main.js", /ph-queue-/, "pane-names must render Queue actionPill");
+  checkFile("../overlay/mods/pane-names/main.js", /ph-handoff-/, "pane-names must render Handoff actionPill");
+  checkFile("../overlay/mods/mark-agents-unread/main.js", /agent-orchestrator\.queue-counts/, "mark-agents-unread must render Q·N badge");
+  checkFile("../overlay/mods/mark-agents-unread/menu.js", /Prompt Queue/, "mark-agents-unread menu must expose Prompt Queue");
+  checkFile("../install.sh", /agent-orchestrator/, "install.sh must check agent-orchestrator");
+});

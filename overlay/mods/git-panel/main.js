@@ -309,6 +309,15 @@ export default class GitPanel extends View {
 
   close() {
     if (this.pending?.commitDrafts !== undefined) localStorage.setItem("commitDrafts", this.pending.commitDrafts);
+    this.turn = (this.turn ?? 0) + 1;
+    for (const w of this.watches ?? []) w?.cancel?.();
+    this.watches = [];
+    this.watching = null;
+    for (const h of [this.scroll, this.refScroll, this.workScroll, this.changedScroll, this.refInput, this.graphInput, this.workFilterInput, this.input]) {
+      h?.release?.();
+    }
+    this.ghForge?.close?.();
+    this.glForge?.close?.();
   }
 
   where() {
@@ -318,7 +327,7 @@ export default class GitPanel extends View {
       const rh = shared("herdr.remoteHomes");
       if (rh && typeof rh[loc.on] === "string" && rh[loc.on]) return { ...loc, cwd: rh[loc.on] };
     }
-    if (!loc?.cwd && this.standalone && this.initialTarget) return this.initialTarget;
+    if (!loc?.cwd && this.standalone && this.initialTarget && (loc?.on ?? null) === (this.initialTarget.on ?? null)) return this.initialTarget;
     return loc;
   }
 
@@ -494,7 +503,7 @@ export default class GitPanel extends View {
       this.cost = 0;
       if (!this.hydrateSnap(context)) this.showDraft(null);
     }
-    if (!cwd) { this.error = "No folder"; cx.notify(); return; }
+    if (!cwd) { this.stale = false; this.error = "No folder"; cx.notify(); return; }
     const reqId = (this.reqSeq = (this.reqSeq ?? 0) + 1);
     this.loading = true; this.stale = false; this.last = Date.now();
     cx.notify();
@@ -543,6 +552,7 @@ export default class GitPanel extends View {
           coldLog = snap.log;
           this.remoteVText = snap.remotes.remoteVText || "";
         } else {
+          usedRemoteBatch = true;
           at = null;
         }
       } catch {
@@ -1067,11 +1077,13 @@ export default class GitPanel extends View {
     return write.writer(this.writer, list);
   }
 
-  syncModels(cx) {
-    if (checking()) return;
-    const sp = (spaces() ?? []).find((s) => s.active);
-    const agent = detectSessionAgent(sp, panes(), focused());
+  syncModels(cx, activeSpace = null, allPanes = null, foc = null) {
+    if (checking() || this._modelsLoading) return;
+    if (this._modelsFailedAt && Date.now() - this._modelsFailedAt < 30000) return;
+    const sp = activeSpace ?? (spaces() ?? []).find((s) => s.active);
+    const agent = detectSessionAgent(sp, allPanes ?? panes(), foc ?? focused());
     if (this.modelsLoadedFor === agent && this.modelCatalog) return;
+    this._modelsLoading = true;
     this.modelsLoadedFor = agent;
     this.sessionAgent = agent;
     cx.spawn(async (cx) => {
@@ -1080,10 +1092,15 @@ export default class GitPanel extends View {
         const catalog = await write.discoverWriters({ sessionAgent: agent });
         if (this.modelsLoadedFor !== agent) return;
         this.modelCatalog = catalog;
+        this._modelsFailedAt = 0;
         const resolved = resolveDefaultWriter(catalog.writers, this.savedWriterId, agent);
         this.writer = resolved.id;
         cx.notify();
-      } catch {}
+      } catch {
+        this._modelsFailedAt = Date.now();
+      } finally {
+        this._modelsLoading = false;
+      }
     });
   }
 
@@ -1411,7 +1428,8 @@ export default class GitPanel extends View {
     const sp = spaces().find((s) => s.active);
     if (targetMod === EDITOR && /\.html?$/i.test(full) && !on && !sp?.machine) {
       if (shared("web.openPolicy") === "external") {
-        exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", full], { timeout: 5000 }).catch(() => {});
+        const extB = shared("web.externalBrowser");
+        (extB?.bundle ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), full], { timeout: 5000 }) : exec("open", [full], { timeout: 5000 })).catch(() => {});
         return;
       }
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];
@@ -1690,7 +1708,10 @@ export default class GitPanel extends View {
               { off: !h?.upstream || h.gone, label: st.behind ? String(st.behind) : null, spin: this.busy === "pull" }))
             .child(this.button(t, "git-push", ICON("up"), to ? `Push to ${to.label}` : "No remote to push to", (cx) => this.push(cx),
               { off: !to, label: st.ahead ? String(st.ahead) : null, spin: this.busy === "push" })))
-          .when(!this.standalone, (e) => e.child(wideTabBtn(compactHeader))))
+          .when(!this.isStandaloneNow(), (e) => e.child(wideTabBtn(compactHeader)))
+          .when(this.isStandaloneNow(), (e) => e.child(h_flex().id("gp-dock-sidebar-narrow").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("关闭宽屏标签并回落到右侧边栏")
+            .on_click(() => run("tabs-names.dock-git")).child(compactHeader ? "↙" : "↙ 侧边栏"))))
         .when(Boolean(repoId), (e) => e.child(v_flex().id("git-sb-repo-info").flex_none().px(10).py(5).gap(2).bg(t.raised).border_t(1).border_color(t.border)
           .child(h_flex().w_full().min_w(0).gap(5).items_center()
             .child(svg(CHROME("folder")).size(12).flex_none().text_color(t.accent))
@@ -1755,7 +1776,10 @@ export default class GitPanel extends View {
             { off: !h?.upstream || h.gone, label: st.behind ? String(st.behind) : null, spin: this.busy === "pull" }))
           .child(this.button(t, "git-push", ICON("up"), to ? `Push to ${to.label}` : "No remote to push to", (cx) => this.push(cx),
             { off: !to, label: st.ahead ? String(st.ahead) : null, spin: this.busy === "push" })))
-        .when(!this.standalone, (e) => e.child(wideTabBtn(false))))
+        .when(!this.isStandaloneNow(), (e) => e.child(wideTabBtn(false)))
+        .when(this.isStandaloneNow(), (e) => e.child(h_flex().id("gp-dock-sidebar").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("关闭宽屏标签并回落到右侧边栏")
+          .on_click(() => run("tabs-names.dock-git")).child("↙ 侧边栏"))))
       .when(Boolean(repoId), (e) => e.child(h_flex().id("git-wide-repo-path").flex_none().px(12).pb(4).gap(6).items_center()
         .child(svg(CHROME("folder")).size(11).flex_none().text_color(t.dim))
         .when(Boolean(repoId.machine), (x) => x.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "20")).text_size(10).text_color(t.accent).child(repoId.machine)))
@@ -2487,34 +2511,67 @@ export default class GitPanel extends View {
     cx.notify();
   }
 
+  isStandaloneNow() {
+    if (this.standalone || this.ownTab) return true;
+    return Boolean(this._inTabPane);
+  }
+
   render(cx) {
     if (this.other) return this.other.render(cx);
+    const allSpaces = spaces() ?? [];
+    const allPanes = panes() ?? [];
+    const foc = focused();
+    const activeSpace = allSpaces.find((s) => s.active) ?? null;
     if (this.standalone && !this.ownTab) {
-      const f = focused();
-      if (f?.tab && panes().some((x) => x.tab === f.tab && x.mod === MOD)) this.ownTab = f.tab;
+      if (foc?.tab && allPanes.some((x) => x.tab === foc.tab && x.mod === MOD)) this.ownTab = foc.tab;
     }
+    const activeTabId = activeSpace?.tabs?.find((tb) => tb.active)?.id ?? foc?.tab ?? null;
+    this._inTabPane = Boolean(activeTabId && allPanes.some((x) => x.tab === activeTabId && x.mod === MOD));
     for (const [name, value] of Object.entries(this.pending)) localStorage.setItem(name, value);
     this.pending = {};
-    const shown = this.shows();
-    if (shown && this.key() !== this.context) this.after(cx, async (cx) => { if (this.key() !== this.context) this.refresh(cx); });
-    else if (shown && this.stale && !this.loading) this.after(cx, async (cx) => { if (this.stale && !this.loading) this.refresh(cx); });
+    const shown = isGitPanelVisible({
+      pin: this.pin,
+      standalone: this.standalone,
+      ownTab: this.ownTab,
+      layoutVisible: visible(),
+      activeSpace,
+      allPanes,
+      modName: MOD,
+    });
+    if (shown && this.key() !== this.context) {
+      if (!this._contextScheduled) {
+        this._contextScheduled = true;
+        this.after(cx, async (cx) => { this._contextScheduled = false; if (this.key() !== this.context) this.refresh(cx); });
+      }
+    } else if (shown && this.stale && !this.loading) {
+      if (!this._staleScheduled && Date.now() - (this.last ?? 0) >= (this.cost ?? 0) * 4) {
+        this._staleScheduled = true;
+        this.after(cx, async (cx) => { this._staleScheduled = false; if (this.stale && !this.loading) this.refresh(cx); });
+      }
+    }
     const index = shown && shared("git-panel.index-changed");
     if (index && index.at !== this.indexChange && index.root === this.root && (index.on ?? null) === this.on) {
       this.indexChange = index.at;
       this.after(cx, async (cx) => { this.stale = true; this.refresh(cx); });
     }
-    // A menu or a dialog left something to do. Taken in a task: only one copy gets it.
-    if (shown && ops.waiting()) this.after(cx, async (cx) => {
-      const r = ops.take((r) => r.root === this.root && (r.on ?? null) === (this.on ?? null));
-      if (r) { await this.act(r, cx); cx.notify(); }
-    });
+    // A menu or a dialog left something to do. Deduplicated by request timestamp so non-matching copies never storm.
+    const waitReq = shown ? shared("git-panel.request") : null;
+    if (waitReq && waitReq.at !== this._lastWaitReqAt && !this._opsScheduled) {
+      this._lastWaitReqAt = waitReq.at;
+      this._opsScheduled = true;
+      this.after(cx, async (cx) => {
+        this._opsScheduled = false;
+        const r = ops.take((r) => r.root === this.root && (r.on ?? null) === (this.on ?? null));
+        if (r) { await this.act(r, cx); cx.notify(); }
+      });
+    }
     const t = theme();
     // The size comes in the window's pixels: at a zoom, more of them than the panel's own.
     const zoom = Number(settings()?.zoom) || 1, tall = (this.size?.height ?? 700) / zoom, wide = (this.size?.width ?? 0) / zoom;
     const lay = computeGitLayout(wide, this.refSidebar, this.workWidth, this.refWidth);
     const isWide = lay.showWorkColumn;
     const lower = this.lower(tall);
-    if (shown) this.syncModels(cx);
+    if (shown) this.syncModels(cx, activeSpace, allPanes, foc);
     // Bare in the sheet, as Herdr's own Changes: no frame of its own, a 32 px header with no
     // line. A window (`props().overlay`, a pinned folder) is never in the sheet; `props().bare`
     // says so outright.

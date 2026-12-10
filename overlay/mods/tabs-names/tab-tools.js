@@ -8,6 +8,23 @@ export const TOOL_SPEC = {
   scheduler: { name: "Scheduler", mod: "scheduler" },
   browser: { name: "Browser", mod: "browser-annotator" },
 };
+// Self-contained modules whose widescreen tab and right sidebar are mutually exclusive.
+// `files` and `search` are intentionally excluded so Files sidebar coexists with Editor tab.
+export const PANEL_TO_WIDE_KIND = {
+  sessions: "sessions",
+  prompts: "prompts",
+  scheduler: "scheduler",
+  changes: "git",
+  git: "git",
+  browser: "browser",
+};
+export const WIDE_KIND_TO_PANEL = {
+  sessions: "sessions",
+  prompts: "prompts",
+  scheduler: "scheduler",
+  git: "changes",
+  browser: "browser",
+};
 export const PENDING_CREATE_MS = 1200;
 export const PENDING_CLAIM_MS = 10000;
 
@@ -184,7 +201,7 @@ export function decideToolAction({
     const back = (lastReturnTab && lastReturnTab !== existing && space.tabs.some((t) => t.id === lastReturnTab))
       ? lastReturnTab
       : (space.tabs.find((t) => t.id !== existing)?.id ?? null);
-    return back ? { action: "return", tabId: back } : { action: "noop" };
+    return { action: "close-wide", tabId: existing, backTabId: back };
   }
   if (pendingCreate && pendingCreate.space === space.id && pendingCreate.kind === kind && now - (pendingCreate.at ?? 0) < PENDING_CREATE_MS) {
     return { action: "noop" };
@@ -241,4 +258,51 @@ export function computeRelativePath(filePath, rootPath) {
   if (f === r) return "";
   if (r === "/") return f.startsWith("/") ? f.slice(1) : null;
   return f.startsWith(`${r}/`) ? f.slice(r.length + 1) : null;
+}
+
+export function isAnyToolTab(tabId, space, panesByTab, fileTabs, toolTabs) {
+  if (!tabId || !space) return false;
+  for (const kind of Object.keys(TOOL_SPEC)) {
+    if (findToolTab(kind, space, panesByTab, fileTabs, toolTabs) === tabId) return true;
+  }
+  return false;
+}
+
+export function findActiveWideKind(space, selectedTabId, panesByTab, fileTabs, toolTabs) {
+  if (!space || !selectedTabId) return null;
+  for (const kind of Object.keys(WIDE_KIND_TO_PANEL)) {
+    if (findToolTab(kind, space, panesByTab, fileTabs, toolTabs) === selectedTabId) {
+      return { kind, tabId: selectedTabId, panelSlot: WIDE_KIND_TO_PANEL[kind] };
+    }
+  }
+  return null;
+}
+
+export function decidePanelAction({
+  panelId, activePanel, space, selectedTabId, panesByTab, fileTabs, toolTabs, lastReturnTab = null,
+}) {
+  const slot = panelId === "git" ? "changes" : panelId;
+  const wideKind = PANEL_TO_WIDE_KIND[slot] ?? null;
+  if (wideKind && space) {
+    const wideTabId = findToolTab(wideKind, space, panesByTab, fileTabs, toolTabs);
+    if (wideTabId) {
+      const closePanel = activePanel === slot;
+      if (wideTabId === selectedTabId) {
+        const back = (lastReturnTab && lastReturnTab !== wideTabId && (space.tabs ?? []).some((t) => t.id === lastReturnTab))
+          ? lastReturnTab
+          : ((space.tabs ?? []).find((t) => t.id !== wideTabId)?.id ?? null);
+        return { action: "close-wide", tabId: wideTabId, backTabId: back, closePanel };
+      }
+      return { action: "select", tabId: wideTabId, closePanel };
+    }
+  }
+  if (activePanel === slot || (slot === "files" && activePanel === "search")) return { action: "hide-panel" };
+  if (slot === "search") return { action: "search" };
+  return { action: "show-panel", panelId: slot };
+}
+
+export function shouldAutoHidePanelOnTab({ activePanel, space, selectedTabId, panesByTab, fileTabs, toolTabs }) {
+  if (!activePanel || !space || !selectedTabId) return false;
+  const activeWide = findActiveWideKind(space, selectedTabId, panesByTab, fileTabs, toolTabs);
+  return Boolean(activeWide && activeWide.panelSlot === activePanel);
 }

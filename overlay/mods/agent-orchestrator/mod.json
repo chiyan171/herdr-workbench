@@ -1,0 +1,12 @@
+{
+  "place": "none",
+  "title": "Agent Orchestrator",
+  "focusable": true,
+  "palette": [
+    { "title": "Agent Launch Profiles: 管理模型与启动预设", "command": "agent-orchestrator.profiles", "words": "profile agent model claude codex agy launch preset" },
+    { "title": "Prompt Queue: 管理终端指令排队", "command": "agent-orchestrator.queue", "words": "queue prompt fifo agent terminal" },
+    { "title": "Agent Handoff: 一键交接上下文给其他 Agent", "command": "agent-orchestrator.handoff", "words": "handoff review transfer context claude codex" },
+    { "title": "Worktree: 一键新建隔离工作树 Space", "command": "agent-orchestrator.worktree-create", "words": "worktree branch pr mr space isolated" },
+    { "title": "Worktree: 关闭并清理当前工作树", "command": "agent-orchestrator.worktree-close", "words": "worktree close remove cleanup" }
+  ]
+}

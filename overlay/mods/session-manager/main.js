@@ -6,7 +6,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, machines, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, terminals, theme, writeTextFile,
+  appHome, checking, exec, focused, home, machines, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
 import { readFile } from "fs/promises";
 import { runRemotePython } from "./remote-exec.js";
@@ -125,18 +125,37 @@ const cachePath = () => `${appHome()}/data/session-manager/cache.json`;
 const overridesPath = () => `${appHome()}/data/session-manager/overrides.json`;
 const parkedPath = () => `${appHome()}/data/session-park/parked.json`;
 
-function activeSpaceFolder(forMachine = null) {
-  const sp = (spaces() ?? []).find((s) => s.active) || null;
+function syncByMachineCache(sessions) {
+  const byM = new Map();
+  for (const s of sessions ?? []) {
+    const m = normalizeMachine(s?.machine);
+    let arr = byM.get(m);
+    if (!arr) { arr = []; byM.set(m, arr); }
+    arr.push(s);
+  }
+  for (const k of cacheState.byMachine.keys()) {
+    cacheState.byMachine.set(k, byM.get(k) ?? []);
+  }
+  for (const [k, arr] of byM.entries()) {
+    cacheState.byMachine.set(k, arr);
+  }
+}
+
+function activeSpaceFolder(forMachine = null, snap = null) {
+  const spList = snap?.spacesList ?? (spaces() ?? []);
+  const sp = spList.find((s) => s.active) || null;
   const spMachine = normalizeMachine(sp?.machine);
   if (forMachine !== null && forMachine !== "__ALL__" && normalizeMachine(forMachine) !== spMachine) {
     return "";
   }
-  const allPanes = panes() ?? [];
-  const f = focused();
+  const allPanes = snap?.allPanes ?? (panes() ?? []);
+  const f = snap?.foc !== undefined ? snap.foc : focused();
   const focusedPane = f?.pane ? allPanes.find((p) => p.pane === f.pane) : null;
   const effHome = spMachine ? (cacheState.remoteHomes.get(spMachine) || "") : home();
   if (spMachine) {
-    const dir = normalizeDir(focusedPane && !focusedPane.mod && focusedPane.cwd ? focusedPane.cwd : (sp?.folder || ""));
+    const spTabs = new Set((sp?.tabs ?? []).map((tb) => tb.id));
+    const ownedPane = focusedPane && !focusedPane.mod && focusedPane.cwd && spTabs.has(focusedPane.tab) ? focusedPane : null;
+    const dir = normalizeDir(ownedPane ? ownedPane.cwd : (sp?.folder || ""));
     return dir;
   }
   return resolveActiveProjectDir({ focusedPane, focusedInfo: f, activeSpace: sp, allPanes, homeDir: effHome });
@@ -250,9 +269,8 @@ export default class SessionManager extends View {
     if (checking()) return;
 
     this.ensureLoaded(cx, { force: false });
-    cx.timer.every(5000, (cx) => {
-      // Rebuild immediately when live terminals, turns, or tab titles change, AND auto-refresh disk index
-      // via O(1) fingerprint check (~1.5ms when clean) so new turn>0 sessions never stay trapped as live:*.
+    this._pollTimer = cx.timer.every(5000, (cx) => {
+      if (app()?.visible === false) return;
       const fp = this.terminalFingerprint();
       const fpChanged = fp !== this.lastTermFp;
       if (fpChanged) {
@@ -278,12 +296,15 @@ export default class SessionManager extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
-        if (cmd === "refresh") this.ensureLoaded(cx, { force: true });
+        try {
+          if (cmd === "refresh") this.ensureLoaded(cx, { force: true });
+        } catch {}
       }
     });
   }
 
   close() {
+    this._pollTimer?.cancel?.();
     this.scroll?.release?.();
     this.projScroll?.release?.();
     this.detailScroll?.release?.();
@@ -329,8 +350,8 @@ export default class SessionManager extends View {
     }
   }
 
-  terminalFingerprint() {
-    const terms = terminals() ?? [];
+  terminalFingerprint(snap = null) {
+    const terms = snap?.termsList ?? (terminals() ?? []);
     let s = "";
     for (let i = 0; i < terms.length; i++) {
       const t = terms[i];
@@ -339,7 +360,7 @@ export default class SessionManager extends View {
       const ns = t.program?.shell === false && Array.isArray(t.argv) ? t.argv.join("\x1f") : "";
       s += `${t.address ?? t.id ?? ""}:${t.program?.key ?? t.agent ?? ""}:${terminalStatusState(t)}:${t.turn ?? 0}:${t.title ?? ""}:${t.cwd ?? ""}:${Array.isArray(fa) ? fa.join("\x1f") : ""}:${ns}|`;
     }
-    const spList = spaces() ?? [];
+    const spList = snap?.spacesList ?? (spaces() ?? []);
     for (let i = 0; i < spList.length; i++) {
       const tabs = spList[i]?.tabs;
       if (!Array.isArray(tabs)) continue;
@@ -531,7 +552,13 @@ export default class SessionManager extends View {
 
   ensureLoaded(cx, { force = false, notifyUser = false, silent = false } = {}) {
     if (checking()) return;
+    if (this._ensureLoading) {
+      if (force) this._pendingForceLoad = true;
+      return;
+    }
+    this._ensureLoading = true;
     cx.spawn(async (cx) => {
+      try {
       await cx.sleep(0);
       // Load parked.json for parked badges
       try {
@@ -572,7 +599,7 @@ export default class SessionManager extends View {
         return;
       }
 
-      if (!cacheState.inFlight || force) {
+      if (!cacheState.inFlight) {
         cacheState.inFlight = (async () => {
           const localJob = (async () => {
             const node = await findNode();
@@ -639,6 +666,13 @@ export default class SessionManager extends View {
       } finally {
         this.syncing = false;
         cx.notify();
+      }
+      } finally {
+        this._ensureLoading = false;
+        if (this._pendingForceLoad) {
+          this._pendingForceLoad = false;
+          this.ensureLoaded(cx, { force: true, silent: true });
+        }
       }
     });
   }
@@ -1014,6 +1048,7 @@ export default class SessionManager extends View {
       if (this.selectedProject && delDirs.has(normalizeDir(this.selectedProject))) this.selectedProject = "__ALL__";
     }
     cacheState.sessions = this.sessions;
+    syncByMachineCache(this.sessions);
     this.rebuildPrepared();
     if (nextDetail !== prevDetailKey) {
       this.detailScroll?.scroll_to_item?.(0);
@@ -1064,6 +1099,7 @@ export default class SessionManager extends View {
         this.selectedProject = prevSelectedProject;
         this.undoBanner = prevUndo;
         cacheState.sessions = this.sessions;
+        syncByMachineCache(this.sessions);
         this.rebuildPrepared();
         cx.notify();
       }
@@ -1091,6 +1127,7 @@ export default class SessionManager extends View {
       }
     }
     cacheState.sessions = this.sessions;
+    syncByMachineCache(this.sessions);
     this.rebuildPrepared();
     cx.notify();
 
@@ -1113,6 +1150,7 @@ export default class SessionManager extends View {
       } else {
         this.sessions = prevSessions;
         cacheState.sessions = this.sessions;
+        syncByMachineCache(this.sessions);
         this.rebuildPrepared();
         this.undoBanner = u;
         this.scheduleUndoDismiss(cx);
@@ -1397,11 +1435,23 @@ export default class SessionManager extends View {
     }
   }
 
-  getPlan(isWide) {
-    const projectDir = activeSpaceFolder(this.selectedMachine);
-    const fp = this.terminalFingerprint();
-    if (this.liveCache.fp !== fp) {
+  scheduleDeferredRebuild(cx) {
+    if (checking() || this._rebuildScheduled) return;
+    this._rebuildScheduled = true;
+    cx.spawn(async (cx2) => {
+      await cx2.sleep(0);
+      this._rebuildScheduled = false;
       this.rebuildPrepared({ broadcast: false });
+      cx2.notify();
+    });
+  }
+
+  getPlan(isWide, cx = null, snap = null) {
+    const projectDir = activeSpaceFolder(this.selectedMachine, snap);
+    const fp = this.terminalFingerprint(snap);
+    // NEVER run heavy O(T*S) rebuildPrepared() synchronously inside render() (prevents QuickJS `interrupted`).
+    if (this.liveCache.fp !== fp && cx) {
+      this.scheduleDeferredRebuild(cx);
     }
     const liveMap = this.liveCache.map;
     const liveKey = this.liveCache.key;
@@ -1883,8 +1933,8 @@ export default class SessionManager extends View {
     const sharedRev = shared("session-manager.rev");
     if (sharedRev?.rev && sharedRev.rev > this.rev && (cacheState.sessions.length > 0 || cacheState.byMachine.size > 0)) {
       this.sessions = cacheState.sessions;
-      this.rebuildPrepared({ broadcast: false });
       this.rev = sharedRev.rev;
+      this.scheduleDeferredRebuild(cx);
     }
     const rawMachines = machines() ?? [];
     const curMachineFp = machinesFingerprint(rawMachines);
@@ -1900,8 +1950,15 @@ export default class SessionManager extends View {
     const wide = (this.size?.width ?? 0) / zoom;
     const lay = computeSessionLayout(wide, this.leftWidth, this.detailWidth);
     const { isWide, isThreePane } = lay;
-    const activeSpNow = (spaces() ?? []).find((s) => s.active) || null;
+    // Fetch host snapshots ONCE per render to avoid repeated Rust/JS bridge marshaling.
+    const spacesList = spaces() ?? [];
+    const allPanes = panes() ?? [];
+    const termsList = terminals() ?? [];
+    const foc = focused();
+    const snap = { spacesList, allPanes, termsList, foc };
+    const activeSpNow = spacesList.find((s) => s.active) || null;
     this._activeTabId = (activeSpNow?.tabs ?? []).find((tb) => tb.active)?.id || "";
+    const isStandaloneNow = this.standalone || Boolean(this._activeTabId && allPanes.some((p) => p.tab === this._activeTabId && p.mod === "session-manager"));
     const curHostMachine = normalizeMachine(activeSpNow?.machine);
     if (curHostMachine !== this.selectedMachine || curHostMachine !== this.lastHostMachine) {
       this.lastHostMachine = curHostMachine;
@@ -1919,11 +1976,11 @@ export default class SessionManager extends View {
         });
       }
     }
-    let { plan, liveMap, projectDir } = this.getPlan(isWide);
+    let { plan, liveMap, projectDir } = this.getPlan(isWide, cx, snap);
     if (this.agentFilter && !plan.agentFacets.some((a) => a.id === this.agentFilter)) {
       this.agentFilter = null;
       this.planCache = null;
-      ({ plan, liveMap, projectDir } = this.getPlan(isWide));
+      ({ plan, liveMap, projectDir } = this.getPlan(isWide, cx, snap));
     }
     const { rows, stats, agentFacets } = plan;
     const curMachineInfo = curHostMachine ? rawMachines.find((m) => m && m.name === curHostMachine) : null;
@@ -1931,10 +1988,8 @@ export default class SessionManager extends View {
     const curMachineStatus = curHostMachine ? cacheState.remoteStatus?.get(curHostMachine) : null;
     const curMachineSyncing = Boolean(curMachineStatus?.syncing);
     this._lastRenderCtx = { rows, liveMap, isThreePane };
-    if (!this.standalone) {
-      const activeSp = (spaces() ?? []).find((s) => s.active) || null;
-      const activeTabId = (activeSp?.tabs ?? []).find((tb) => tb.active)?.id || "";
-      const hostContextKey = `${activeSp?.id || ""}\0${activeTabId}\0${projectDir}`;
+    if (!isStandaloneNow) {
+      const hostContextKey = `${activeSpNow?.id || ""}\0${this._activeTabId}\0${projectDir}`;
       if (this.lastHostContextKey && hostContextKey !== this.lastHostContextKey && !isThreePane && (this.detailKey || this.renaming)) {
         this.exitStackedDetail(false);
         this.scroll.scroll_to_item(0);
@@ -2011,9 +2066,12 @@ export default class SessionManager extends View {
         })
         .child(this.syncing ? svg(CHROME("spinner")).size(12).spin(900) : div().child("↻"))
         .when(!compactHeader, (e) => e.child(this.syncing ? "同步中" : "刷新")))
-      .when(!this.standalone, (e) => e.child(h_flex().id("sm-open-tab").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("在宽屏独立标签页打开（Orca 三栏模式）")
+      .when(!isStandaloneNow, (e) => e.child(h_flex().id("sm-open-tab").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("在宽屏独立标签页打开（Orca 三栏模式）")
         .on_click(() => run("tabs-names.open-sessions-tab"))
-        .child(compactHeader ? "↗" : "↗ 宽屏")));
+        .child(compactHeader ? "↗" : "↗ 宽屏")))
+      .when(isStandaloneNow, (e) => e.child(h_flex().id("sm-dock-sidebar").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("关闭宽屏标签并回落到右侧边栏")
+        .on_click(() => run("tabs-names.dock-sessions"))
+        .child(compactHeader ? "↙" : "↙ 侧边栏")));
 
     const mainCol = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
       // Narrow mode scope switcher (当前项目 = strictly current workspace; 全部项目 = all; 已归档 = archived)

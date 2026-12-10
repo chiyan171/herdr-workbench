@@ -3,7 +3,8 @@ import { appHome, exec, hc, home, spaces, panes } from "herdr";
 import { mkdir, readFile, writeFile } from "fs/promises";
 import {
   buildForgeAgentPrompt, buildForgeEnvPairs, classifyForgeError, detectRemotes,
-  extractLocalForgeDefaults, normalizeForgeConfig, normalizeGithubPr, normalizeGithubRepo,
+  extractForgeImportSources,
+  normalizeForgeConfig, normalizeGithubPr, normalizeGithubRepo,
   normalizeGitlabMr, normalizeGitlabRepo,
 } from "./forge-core.js";
 import { buildPureGitCheckoutSpec, stripLocalProxyEnv } from "./remote-batch.js";
@@ -82,7 +83,13 @@ export function peekCached(key) {
   return hit.val;
 }
 
-export async function detectLocalForgeDefaults() {
+const IMPORT_SOURCES_TTL_MS = 30000;
+const importSourcesCache = new Map();
+
+export async function detectForgeImportSources(provider = "github", { force = false } = {}) {
+  const key = provider === "gitlab" ? "gitlab" : "github";
+  const hit = importSourcesCache.get(key);
+  if (!force && hit && Date.now() - hit.at < IMPORT_SOURCES_TTL_MS) return hit.val;
   const h = home();
   const [magRaw, glabMac, glabXdg, ghRaw] = await Promise.all([
     readFile(`${h}/.config/magpie/library.json`, "utf8").catch(() => null),
@@ -92,31 +99,45 @@ export async function detectLocalForgeDefaults() {
   ]);
   let magpieLibrary = null;
   if (magRaw) { try { magpieLibrary = JSON.parse(magRaw); } catch {} }
-  const out = extractLocalForgeDefaults({
+  const all = extractForgeImportSources({
     magpieLibrary,
     glabConfigYml: glabMac || glabXdg || "",
     ghHostsYml: ghRaw || "",
   });
-  // Supplement tokens from local CLI keyring if not already present in config files
-  if (!out.github.token) {
+  const entry = all[key];
+  if (key === "gitlab") {
+    if (entry.cli.host && !entry.cli.token) {
+      const glBin = await findBin("glab", null);
+      const r = await exec("env", ["GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false", glBin, "auth", "status", "--hostname", entry.cli.host, "--show-token"], { cwd: h, timeout: 5000 }).catch(() => null);
+      const comb = `${r?.stdout ?? ""}\n${r?.stderr ?? ""}`;
+      const m = /keyring:\s*(\S+)/i.exec(comb) || /Token[^\n:]*:\s*(\S+)/i.exec(comb);
+      if (m?.[1]) { entry.cli.token = m[1].trim(); entry.cli.source = "glab-keyring"; entry.cli.available = true; }
+    }
+  } else if (!entry.cli.token) {
     const ghBin = await findBin("gh", null);
     const r = await exec(ghBin, ["auth", "token"], { cwd: h, timeout: 4000 }).catch(() => null);
     if (r?.code === 0 && r.stdout?.trim()) {
-      out.github.token = r.stdout.trim();
-      out.github.source = out.github.source || "gh-keyring";
+      entry.cli.token = r.stdout.trim();
+      entry.cli.source = entry.cli.source || "gh-keyring";
+      entry.cli.available = true;
     }
   }
-  if (out.gitlab.host && !out.gitlab.token) {
-    const glBin = await findBin("glab", null);
-    const r = await exec("env", ["GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false", glBin, "auth", "status", "--hostname", out.gitlab.host, "--show-token"], { cwd: h, timeout: 5000 }).catch(() => null);
-    const comb = `${r?.stdout ?? ""}\n${r?.stderr ?? ""}`;
-    const m = /keyring:\s*(\S+)/i.exec(comb) || /Token[^\n:]*:\s*(\S+)/i.exec(comb);
-    if (m?.[1]) {
-      out.gitlab.token = m[1].trim();
-      out.gitlab.source = out.gitlab.source || "glab-keyring";
-    }
-  }
-  return out;
+  importSourcesCache.set(key, { val: entry, at: Date.now() });
+  return entry;
+}
+
+export async function detectLocalForgeDefaults() {
+  const [gh, gl] = await Promise.all([
+    detectForgeImportSources("github"),
+    detectForgeImportSources("gitlab"),
+  ]);
+  const pick = (p, fallbackHost = "") => {
+    const host = (p.magpie.available ? p.magpie.host : "") || p.cli.host || p.magpie.host || fallbackHost;
+    const token = p.magpie.token || p.cli.token || "";
+    const source = p.magpie.available ? p.magpie.source : ((p.cli.host || p.cli.token) ? p.cli.source : "");
+    return { host, token, source };
+  };
+  return { github: pick(gh, "github.com"), gitlab: pick(gl, "") };
 }
 
 export async function loadForgeConfig(force = false) {
@@ -252,8 +273,20 @@ const stripHostPrefix = (repo, host) => {
   return s;
 };
 
-async function fetchJson(url, headers = {}) {
-  const r = await fetch(url, { headers });
+function fetchWithTimeout(url, headers = {}, ms = 15000, sleepFn = null) {
+  const cleanHeaders = {};
+  if (headers && typeof headers === "object") {
+    for (const [k, v] of Object.entries(headers)) if (v !== undefined && v !== null) cleanHeaders[String(k)] = String(v);
+  }
+  const req = fetch(url, { headers: cleanHeaders });
+  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
+  if (!sleeper || !(ms > 0)) return req;
+  req.catch(() => {});
+  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
+}
+
+async function fetchJson(url, headers = {}, sleepFn = null) {
+  const r = await fetchWithTimeout(url, headers, 15000, sleepFn);
   if (!r.ok) {
     const txt = await r.text().catch(() => "");
     throw Object.assign(new Error(`HTTP ${r.status}${txt ? `: ${txt.slice(0, 160)}` : ""}`), { httpStatus: r.status });
@@ -261,8 +294,8 @@ async function fetchJson(url, headers = {}) {
   return r.json();
 }
 
-async function fetchText(url, headers = {}) {
-  const r = await fetch(url, { headers });
+async function fetchText(url, headers = {}, sleepFn = null) {
+  const r = await fetchWithTimeout(url, headers, 15000, sleepFn);
   if (!r.ok) {
     const txt = await r.text().catch(() => "");
     throw Object.assign(new Error(`HTTP ${r.status}${txt ? `: ${txt.slice(0, 160)}` : ""}`), { httpStatus: r.status });

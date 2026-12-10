@@ -1,0 +1,949 @@
+// Agent Orchestrator: single-controller headless daemon (size: 0px) + 5 Zero-CLS dialogs:
+//   - profiles:        Agent Launch Profiles (CRUD + 1-click launch)
+//   - queue:           Per-terminal safe FIFO Prompt Queue (drains ONLY on settled idle/done)
+//   - handoff:         1-RTT context packer & cross-Agent Handoff
+//   - worktree-create: One-click isolated Worktree Space (+ PR/MR + Agent Launch Profile)
+//   - worktree-close:  Safe Worktree cleanup dialog (dirty/locked/unmerged protection)
+
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex, Input, InputState, Textarea, TextareaState, Scrollbar } from "gpui-base";
+import {
+  appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify,
+  openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme,
+} from "herdr";
+import { mkdir, readFile, writeFile } from "fs/promises";
+import {
+  buildLaunchArgv, deleteProfile, formatEnvText, loadProfilesStore,
+  parseEnvText, splitArgs, upsertProfile,
+} from "./profiles-core.js";
+import {
+  canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem,
+  extractTerminalStatus, finishInFlight, moveItem, normalizeQueueStore, observeTerminalStatus,
+  pruneClosedTerminals, queueCountsMap, removeItem, setPaused,
+} from "./queue-core.js";
+import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
+import {
+  buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
+  evaluateWorktreeCleanup, parseWorktreeInspectOutput,
+} from "./worktree-core.js";
+
+const MOD = "agent-orchestrator";
+const SH_OPEN = `${MOD}.open`;
+const SH_PROFILES = `${MOD}.profiles`;
+const SH_QCOUNTS = `${MOD}.queue-counts`;
+const SH_QSTATE = `${MOD}.queues-state`;
+const SH_QOP = `${MOD}.queue-op`;
+const SH_DGEN = `${MOD}.dialog-gen`;
+
+const dataDir = () => `${appHome()}/data/${MOD}`;
+const profilesFile = () => `${dataDir()}/profiles.json`;
+const queuesFile = () => `${dataDir()}/queues.json`;
+
+const btn = (id, label, t, action, { enabled = true, accent = false, danger = false } = {}) =>
+  h_flex().id(id).flex_none().h(26).px(10).items_center().rounded(6).text_size(11.5)
+    .text_color(!enabled ? t.dim : accent ? t.solid_foreground : danger ? t.ansi1 : t.foreground)
+    .when(enabled && accent, (e) => e.bg(t.solid).font_medium().cursor_pointer().on_click(action))
+    .when(enabled && !accent, (e) => e.bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(action))
+    .when(!enabled, (e) => e.bg(t.surface))
+    .child(label);
+
+const pill = (id, label, t, active, action) =>
+  h_flex().id(id).flex_none().h(22).px(8).gap(5).items_center().rounded(5).text_size(11).cursor_pointer()
+    .bg(active ? t.selected : t.raised)
+    .text_color(active ? t.foreground : t.muted)
+    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+    .on_click(action)
+    .child(label);
+
+function activeContext() {
+  const sp = (spaces() ?? []).find((s) => s.active) ?? null;
+  const tab = sp?.tabs?.find((tb) => tb.active) ?? null;
+  const foc = focused() ?? {};
+  const liveTerms = (terminals() ?? []).filter((t) => t && t.state !== "exited");
+  const curTerm = liveTerms.find((t) => t.pane && t.pane === foc.pane)
+    ?? liveTerms.find((t) => tab && t.tab === tab.id)
+    ?? liveTerms.find((t) => sp && t.space === sp.id)
+    ?? liveTerms[0]
+    ?? null;
+  return {
+    space: sp,
+    tab,
+    folder: sp?.folder || foc.cwd || home(),
+    on: sp?.machine ?? null,
+    terminal: curTerm,
+    liveTerms,
+  };
+}
+
+function dialogSize(mode) {
+  if (mode === "profiles") return { width: 640, height: 470 };
+  if (mode === "queue") return { width: 580, height: 470 };
+  if (mode === "handoff") return { width: 620, height: 510 };
+  if (mode === "worktree-create") return { width: 560, height: 430 };
+  if (mode === "worktree-close") return { width: 520, height: 340 };
+  return { width: 560, height: 440 };
+}
+
+export default class AgentOrchestrator extends View {
+  init(_props, cx) {
+    const p = props() ?? {};
+    this.mode = p.mode ?? null;
+    this.overlayId = p.overlay ?? null;
+    this.p = p;
+    this.handle = cx.focus_handle();
+    this.busy = false;
+    this.error = null;
+    this.statusMsg = null;
+
+    // Pre-allocate ALL InputState / TextareaState in init() (LINT-GPUI-6 compliant).
+    this.inName = InputState.new({ placeholder: "显示名称，如 Claude · Opus 深度审查" });
+    this.inCmd = InputState.new({ placeholder: "可执行命令，如 claude / codex / agy / opencode" });
+    this.inArgs = InputState.new({ placeholder: "启动参数，如 --model opus --dangerously-skip-permissions" });
+    this.inEnv = TextareaState.new({ placeholder: "每行 KEY=VALUE（可选）" });
+    this.inQueueText = TextareaState.new({ placeholder: "输入待排队的指令（Cmd+Enter 加入队列）…" });
+    this.inHandoffNote = TextareaState.new({ placeholder: "可选：补充交接目标（例如：请用 Codex 交叉 Review 上述改动并指出风险）…" });
+    this.inWtBranch = InputState.new({ placeholder: "分支名（如 feat/auth）或 PR/MR 编号（如 123）" });
+    this.inWtBase = InputState.new({ placeholder: "留空默认放在主仓库同级目录" });
+
+    this.inQueueText.on("submit", (e, cx) => {
+      if (e.secondary && this.mode === "queue") this.enqueueFromInput(cx);
+    });
+    for (const inp of [this.inName, this.inCmd, this.inArgs, this.inEnv, this.inQueueText, this.inHandoffNote, this.inWtBranch, this.inWtBase]) {
+      inp.on("change", (_e, cx) => cx.notify());
+    }
+
+    if (!this.mode) {
+      // Headless single-controller daemon (size: 0px in layout).
+      this.profilesStore = loadProfilesStore(null);
+      this.queueStore = createQueueStore();
+      this.lastOpenSeq = 0;
+      this._busScheduled = false;
+      this.publishProfiles();
+      this.publishQueues();
+      if (checking()) return;
+      this.bootController(cx);
+      return;
+    }
+
+    // Dialog mode initialization.
+    this.profilesStore = loadProfilesStore(shared(SH_PROFILES));
+    this.editingProfileId = null;
+    this.selectedTerminal = p.terminal || activeContext().terminal?.address || "";
+    this.handoffTarget = "";
+    this.handoffProfileId = this.profilesStore.defaultId || "";
+    this.handoffDestKind = "existing"; // "existing" | "new-tab"
+    this.handoffPreview = "";
+    this.handoffGit = null;
+    this.handoffTail = "";
+    this.wtSourceKind = p.prNumber ? "pr" : "branch"; // "branch" | "pr"
+    this.wtForgeKind = p.forgeKind || "github";
+    this.wtProfileId = p.profileId ?? this.profilesStore.defaultId ?? "";
+    this.wtStartAgent = true;
+    this.wtInspect = null;
+    this.wtForce = false;
+    this.wtDeleteBranch = false;
+
+    if (p.branch) this.inWtBranch.set_value?.(String(p.branch));
+    else if (p.prNumber) this.inWtBranch.set_value?.(String(p.prNumber));
+
+    if (checking()) return;
+    this.handle.focus();
+    if (this.mode === "handoff") this.loadHandoffContext(cx);
+    else if (this.mode === "worktree-close") this.loadWorktreeInspect(cx);
+  }
+
+  close() {
+    this.inName?.release?.();
+    this.inCmd?.release?.();
+    this.inArgs?.release?.();
+    this.inEnv?.release?.();
+    this.inQueueText?.release?.();
+    this.inHandoffNote?.release?.();
+    this.inWtBranch?.release?.();
+    this.inWtBase?.release?.();
+  }
+
+  // ---- Headless Controller (single writer for profiles + FIFO queue drainer)
+
+  bootController(cx) {
+    cx.spawn(async (cx) => {
+      await this.loadFromDisk();
+      this.publishProfiles();
+      this.publishQueues();
+      cx.notify();
+    });
+
+    cx.timer.every(900, (cx) => this.controllerTick(cx));
+
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const cmd = await nextCommand();
+        try {
+          if (["profiles", "queue", "handoff", "worktree-create", "worktree-close"].includes(cmd)) {
+            this.openDialog({ mode: cmd });
+          }
+        } catch {}
+      }
+    });
+  }
+
+  async loadFromDisk() {
+    try {
+      const raw = await readFile(profilesFile(), "utf8");
+      this.profilesStore = loadProfilesStore(raw);
+    } catch {
+      this.profilesStore = loadProfilesStore(null);
+    }
+    try {
+      const rawQ = await readFile(queuesFile(), "utf8");
+      this.queueStore = normalizeQueueStore(rawQ);
+    } catch {
+      this.queueStore = createQueueStore();
+    }
+  }
+
+  async saveProfilesDisk() {
+    try {
+      await mkdir(dataDir(), { recursive: true });
+      await writeFile(profilesFile(), JSON.stringify(this.profilesStore, null, 2), "utf8");
+    } catch {}
+  }
+
+  async saveQueuesDisk() {
+    try {
+      await mkdir(dataDir(), { recursive: true });
+      await writeFile(queuesFile(), JSON.stringify(this.queueStore, null, 2), "utf8");
+    } catch {}
+  }
+
+  publishProfiles() {
+    setShared(SH_PROFILES, {
+      v: 1,
+      defaultId: this.profilesStore.defaultId,
+      profiles: this.profilesStore.profiles,
+      at: Date.now(),
+    });
+  }
+
+  publishQueues() {
+    setShared(SH_QCOUNTS, queueCountsMap(this.queueStore));
+    setShared(SH_QSTATE, { v: 1, byTerminal: this.queueStore.byTerminal, at: Date.now() });
+  }
+
+  openDialog(req) {
+    const mode = req?.mode;
+    if (!mode) return;
+    const ctx = activeContext();
+    const dims = dialogSize(mode);
+    this.dialogGen = (this.dialogGen ?? 0) + 1;
+    setShared(SH_DGEN, this.dialogGen);
+    openOverlay({
+      mod: MOD,
+      kind: "dialog",
+      width: dims.width,
+      height: dims.height,
+      props: {
+        ...req,
+        mode,
+        dialogGen: this.dialogGen,
+        space: req.space ?? ctx.space?.id ?? null,
+        folder: req.folder ?? ctx.folder,
+        on: req.on !== undefined ? req.on : ctx.on,
+        terminal: req.terminal ?? ctx.terminal?.address ?? "",
+      },
+    });
+  }
+
+  drainSharedBus(cx) {
+    // 1. Handle cross-mod open requests immediately.
+    const openReq = shared(SH_OPEN);
+    if (openReq && openReq.at && openReq.at !== this.lastOpenSeq) {
+      this.lastOpenSeq = openReq.at;
+      setShared(SH_OPEN, null);
+      this.openDialog(openReq);
+    }
+
+    // 2. Drain ordered append-only op queue so rapid clicks never overwrite each other.
+    const ops = shared(SH_QOP);
+    if (Array.isArray(ops) && ops.length > 0) {
+      setShared(SH_QOP, []);
+      for (const op of ops) this.applyControllerOp(op, cx);
+    } else if (ops && !Array.isArray(ops) && ops.kind) {
+      setShared(SH_QOP, []);
+      this.applyControllerOp(ops, cx);
+    }
+  }
+
+  controllerTick(cx) {
+    this.drainSharedBus(cx);
+
+    // 3. Observe live terminals & safely drain settled idle/done queues.
+    const live = (terminals() ?? []).filter((t) => t && t.state !== "exited");
+    const byAddr = new Map();
+    for (const t of live) {
+      const addr = String(t.address ?? t.id ?? "");
+      if (addr) byAddr.set(addr, t);
+    }
+    const now = Date.now();
+    const pruned = pruneClosedTerminals(this.queueStore, byAddr.keys());
+    if (pruned > 0) {
+      this.publishQueues();
+      cx.spawn(async () => { await this.saveQueuesDisk(); });
+    }
+
+    for (const addr of Object.keys(this.queueStore.byTerminal)) {
+      const liveTerm = byAddr.get(addr) ?? null;
+      observeTerminalStatus(this.queueStore, addr, liveTerm, now);
+      if (canDrainTerminal(this.queueStore, addr, liveTerm, now)) {
+        const item = claimNextItem(this.queueStore, addr);
+        if (item) {
+          this.publishQueues();
+          this.deliverQueuedItem(addr, item, cx);
+        }
+      }
+    }
+  }
+
+  applyControllerOp(op, cx) {
+    let qDirty = false;
+    let pDirty = false;
+    if (op.kind === "enqueue") {
+      if (enqueueItem(this.queueStore, op.terminal, op.text, Date.now())) qDirty = true;
+    } else if (op.kind === "remove") {
+      if (removeItem(this.queueStore, op.terminal, op.itemId)) qDirty = true;
+    } else if (op.kind === "move") {
+      if (moveItem(this.queueStore, op.terminal, op.itemId, op.delta)) qDirty = true;
+    } else if (op.kind === "clear") {
+      clearQueue(this.queueStore, op.terminal);
+      qDirty = true;
+    } else if (op.kind === "pause") {
+      setPaused(this.queueStore, op.terminal, op.paused);
+      qDirty = true;
+    } else if (op.kind === "profiles-save" && op.store) {
+      this.profilesStore = loadProfilesStore(op.store);
+      pDirty = true;
+    } else if (op.kind === "launch-profile" && op.profile) {
+      const argv = buildLaunchArgv(op.profile);
+      if (argv) {
+        const sp = op.space ?? activeContext().space?.id;
+        run("tab.new", { space: sp, name: op.profile.name, argv });
+      }
+    }
+    if (qDirty) {
+      this.publishQueues();
+      cx.spawn(async () => { await this.saveQueuesDisk(); });
+    }
+    if (pDirty) {
+      this.publishProfiles();
+      cx.spawn(async () => { await this.saveProfilesDisk(); });
+    }
+  }
+
+  deliverQueuedItem(addr, item, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        // Independent fresh state verification via hc get --json (never trust stale snapshot).
+        const probe = await exec("hc", ["get", addr, "--json"], { timeout: 5000 });
+        if (probe.code !== 0) throw new Error((probe.stderr || "terminal unavailable").trim());
+        let info = null;
+        try { info = JSON.parse(probe.stdout); } catch { info = null; }
+        const st = extractTerminalStatus(info);
+        const isLive = info?.state === "live" || info?.state == null;
+        if (!isLive || (st !== "idle" && st !== "done")) {
+          // Status transitioned right before send (e.g. working/blocked): requeue WITHOUT pausing.
+          const entry = this.queueStore.byTerminal[addr];
+          if (entry) {
+            entry.items.unshift(item);
+            entry.inFlight = false;
+            entry.idleSince = null;
+          }
+          this.publishQueues();
+          cx.notify();
+          return;
+        }
+        // Send WITHOUT --force so hc still atomically rejects blocked & respects draft_wait.
+        const sendRes = await exec("hc", ["send", "--json", addr, item.text], { timeout: 10000 });
+        if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim());
+        finishInFlight(this.queueStore, addr, true);
+        notify({ title: "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
+      } catch (e) {
+        finishInFlight(this.queueStore, addr, false, String(e?.message ?? e), item);
+        notify({ title: "Prompt Queue 投递失败（已暂停）", body: `${addr}: ${String(e?.message ?? e)}`, level: "warning", timeout: 3000 });
+      } finally {
+        this.publishQueues();
+        await this.saveQueuesDisk();
+        cx.notify();
+      }
+    });
+  }
+
+  sendOp(op) {
+    const cur = Array.isArray(shared(SH_QOP)) ? shared(SH_QOP) : [];
+    setShared(SH_QOP, [...cur, { ...op, seq: Date.now() + Math.random() }]);
+  }
+
+  // ---- Dialog Actions: Profiles
+
+  startEditProfile(prof) {
+    this.editingProfileId = prof?.id ?? "__NEW__";
+    this.inName.set_value?.(prof?.name ?? "");
+    this.inCmd.set_value?.(prof?.command ?? "");
+    this.inArgs.set_value?.((prof?.args ?? []).join(" "));
+    this.inEnv.set_value?.(formatEnvText(prof?.env));
+    this.error = null;
+  }
+
+  saveProfileEdit(cx) {
+    const raw = {
+      id: this.editingProfileId === "__NEW__" ? "" : this.editingProfileId,
+      name: this.inName.value(),
+      command: this.inCmd.value(),
+      args: splitArgs(this.inArgs.value()),
+      env: parseEnvText(this.inEnv.value()),
+    };
+    const res = upsertProfile(this.profilesStore, raw);
+    if (!res.ok) {
+      this.error = res.error;
+      cx.notify();
+      return;
+    }
+    this.profilesStore = res.store;
+    this.editingProfileId = null;
+    this.error = null;
+    this.sendOp({ kind: "profiles-save", store: this.profilesStore });
+    notify({ title: "已保存 Launch Profile", body: res.profile.name, level: "success", timeout: 2000 });
+    cx.notify();
+  }
+
+  removeProfile(id, cx) {
+    this.profilesStore = deleteProfile(this.profilesStore, id);
+    if (this.editingProfileId === id) this.editingProfileId = null;
+    this.sendOp({ kind: "profiles-save", store: this.profilesStore });
+    cx.notify();
+  }
+
+  setDefaultProfile(id, cx) {
+    this.profilesStore = { ...this.profilesStore, defaultId: id };
+    this.sendOp({ kind: "profiles-save", store: this.profilesStore });
+    cx.notify();
+  }
+
+  launchProfileNow(prof) {
+    const argv = buildLaunchArgv(prof);
+    if (!argv) return;
+    run("tab.new", { space: this.p.space ?? activeContext().space?.id, name: prof.name, argv });
+    if (this.overlayId) closeOverlay(this.overlayId);
+  }
+
+  // ---- Dialog Actions: Prompt Queue
+
+  enqueueFromInput(cx) {
+    const text = this.inQueueText.value().trim();
+    if (!text || !this.selectedTerminal) return;
+    this.sendOp({ kind: "enqueue", terminal: this.selectedTerminal, text });
+    this.inQueueText.set_value?.("");
+    this.statusMsg = "已加入队列，将在终端 idle/done 稳定后自动发送";
+    cx.notify();
+  }
+
+  // ---- Dialog Actions: Handoff
+
+  loadHandoffContext(cx) {
+    const srcAddr = this.selectedTerminal;
+    const cwd = this.p.folder || activeContext().folder;
+    const on = this.p.on ?? activeContext().on;
+    this.busy = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const boundary = `HERDR_HO_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        const [readRes, gitRes] = await Promise.all([
+          srcAddr ? exec("hc", ["read", "--lines", "120", srcAddr], { timeout: 6000 }).catch(() => ({ code: 1, stdout: "" })) : Promise.resolve({ code: 1, stdout: "" }),
+          cwd ? exec("sh", ["-c", buildHandoffGitScript(), "handoff-git", boundary, cwd], { on, timeout: 8000 }).catch(() => ({ code: 1, stdout: "" })) : Promise.resolve({ code: 1, stdout: "" }),
+        ]);
+        this.handoffTail = readRes?.code === 0 ? (readRes.stdout ?? "") : "";
+        this.handoffGit = gitRes?.code === 0 ? parseHandoffGitOutput(gitRes.stdout, boundary) : null;
+        this.rebuildHandoffPreview();
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  rebuildHandoffPreview() {
+    const srcTerm = (terminals() ?? []).find((t) => String(t.address ?? t.id) === this.selectedTerminal);
+    this.handoffPreview = packHandoffPrompt({
+      sourceTitle: srcTerm?.title || this.selectedTerminal,
+      sourceAgent: srcTerm?.agent || "",
+      cwd: srcTerm?.cwd || this.p.folder || "",
+      gitSummary: this.handoffGit,
+      transcriptTail: this.handoffTail,
+      note: this.inHandoffNote.value(),
+      maxChars: 6000,
+    });
+    return this.handoffPreview;
+  }
+
+  executeHandoff(mode, cx) {
+    const prompt = this.rebuildHandoffPreview();
+    if (!prompt || this.busy) return;
+    if (mode === "copy") {
+      cx.write_to_clipboard(prompt);
+      this.statusMsg = "已复制 Handoff 上下文到剪贴板";
+      notify({ title: "已复制 Handoff 上下文", level: "success", timeout: 2000 });
+      cx.notify();
+      return;
+    }
+
+    if (this.handoffDestKind === "new-tab") {
+      const prof = this.profilesStore.profiles.find((x) => x.id === this.handoffProfileId) ?? this.profilesStore.profiles[0];
+      const argv = buildLaunchArgv(prof);
+      if (!argv) return;
+      const before = new Set((terminals() ?? []).map((t) => String(t.address ?? t.id ?? "")));
+      const spId = this.p.space ?? activeContext().space?.id;
+      cx.write_to_clipboard(prompt);
+      run("tab.new", { space: spId, name: `Handoff · ${prof.name}`, argv });
+      this.busy = true;
+      this.statusMsg = `正在启动 ${prof.name} 并排队投递上下文…`;
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          let created = null;
+          for (let i = 0; i < 20; i++) {
+            await cx.sleep(250);
+            created = (terminals() ?? []).find((t) => {
+              const a = String(t.address ?? t.id ?? "");
+              return a && !before.has(a) && t.state !== "exited";
+            });
+            if (created) break;
+          }
+          if (created) {
+            this.sendOp({ kind: "enqueue", terminal: String(created.address ?? created.id), text: prompt });
+            notify({ title: "已启动新 Agent 并入队 Handoff", body: `${prof.name} 就绪后自动投递（同时已复制剪贴板）`, level: "success", timeout: 2800 });
+          } else {
+            notify({ title: "已启动新 Agent", body: "上下文已复制到剪贴板，可直接粘贴", level: "info", timeout: 2600 });
+          }
+          if (this.overlayId) closeOverlay(this.overlayId);
+        } finally {
+          this.busy = false;
+          cx.notify();
+        }
+      });
+      return;
+    }
+
+    const targets = (terminals() ?? []).filter((t) => t && t.state !== "exited" && String(t.address ?? t.id) !== this.selectedTerminal);
+    const dest = targets.find((t) => String(t.address ?? t.id) === this.handoffTarget) ?? targets[0];
+    if (!dest) {
+      cx.write_to_clipboard(prompt);
+      this.error = "没有其他运行中的目标终端，已复制到剪贴板。";
+      cx.notify();
+      return;
+    }
+    const destAddr = String(dest.address ?? dest.id);
+    if (String(dest.status || "").toLowerCase() === "blocked") {
+      this.error = `目标 ${dest.title || destAddr} 正处于 blocked 状态，已拒绝直发。`;
+      cx.notify();
+      return;
+    }
+    if (mode === "enqueue" || String(dest.status || "").toLowerCase() === "working") {
+      this.sendOp({ kind: "enqueue", terminal: destAddr, text: prompt });
+      notify({ title: "已加入目标 Agent 队列", body: `${dest.title || destAddr} 空闲后自动投递`, level: "success", timeout: 2600 });
+      if (this.overlayId) closeOverlay(this.overlayId);
+      return;
+    }
+
+    this.busy = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec("hc", ["send", "--json", destAddr, prompt], { timeout: 10000 });
+        if (res.code !== 0) throw new Error((res.stderr || res.stdout || `hc send exit ${res.code}`).trim());
+        notify({ title: "Handoff 已直发", body: dest.title || destAddr, level: "success", timeout: 2400 });
+        if (this.overlayId) closeOverlay(this.overlayId);
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // ---- Dialog Actions: Worktree Create
+
+  createWorktree(cx) {
+    const rawInput = this.inWtBranch.value().trim();
+    const repoRoot = this.p.folder || activeContext().folder;
+    const on = this.p.on ?? activeContext().on;
+    if (!rawInput || !repoRoot || this.busy) return;
+    let wtPath, branchName, prSpec = null;
+    try {
+      if (this.wtSourceKind === "pr") {
+        prSpec = buildPrRefspec(rawInput, this.wtForgeKind);
+        branchName = prSpec.localBranch;
+        wtPath = computeWorktreePath(repoRoot, branchName, this.inWtBase.value());
+      } else {
+        branchName = rawInput;
+        wtPath = computeWorktreePath(repoRoot, branchName, this.inWtBase.value());
+      }
+    } catch (e) {
+      this.error = String(e?.message ?? e);
+      cx.notify();
+      return;
+    }
+
+    this.busy = true;
+    this.error = null;
+    this.statusMsg = `正在创建 Worktree: ${wtPath}…`;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const git = (args) => exec("git", ["--no-optional-locks", ...args], { cwd: repoRoot, on, timeout: 30000 });
+        if (prSpec) {
+          const ft = await git(["fetch", "origin", prSpec.refspec]);
+          if (ft.code !== 0) throw new Error((ft.stderr || ft.stdout || "git fetch PR/MR failed").trim());
+          const add = await git(["worktree", "add", wtPath, prSpec.localBranch]);
+          if (add.code !== 0) throw new Error((add.stderr || add.stdout || "git worktree add failed").trim());
+        } else {
+          const exists = await git(["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`]);
+          const args = exists.code === 0
+            ? ["worktree", "add", wtPath, branchName]
+            : ["worktree", "add", "-b", branchName, wtPath];
+          const add = await git(args);
+          if (add.code !== 0) throw new Error((add.stderr || add.stdout || "git worktree add failed").trim());
+        }
+        const beforeIds = new Set((spaces() ?? []).map((s) => s.id));
+        run("space.new", { folder: wtPath, on: on ?? undefined, name: branchName });
+        if (this.wtStartAgent && this.wtProfileId) {
+          const prof = this.profilesStore.profiles.find((x) => x.id === this.wtProfileId);
+          const argv = buildLaunchArgv(prof);
+          if (argv) {
+            let newSp = null;
+            for (let i = 0; i < 16; i++) {
+              await cx.sleep(120);
+              newSp = (spaces() ?? []).find((s) => !beforeIds.has(s.id) && s.folder === wtPath);
+              if (newSp) break;
+            }
+            if (newSp) run("tab.new", { space: newSp.id, name: prof.name, argv });
+          }
+        }
+        notify({ title: "已创建隔离 Worktree Space", body: `${branchName} · ${wtPath}`, level: "success", timeout: 2800 });
+        if (this.overlayId) closeOverlay(this.overlayId);
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // ---- Dialog Actions: Worktree Close & Cleanup
+
+  loadWorktreeInspect(cx) {
+    const wtPath = this.p.folder || activeContext().folder;
+    const on = this.p.on ?? activeContext().on;
+    if (!wtPath) return;
+    this.busy = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const boundary = `HERDR_WT_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        const res = await exec("sh", ["-c", buildWorktreeInspectScript(), "wt-inspect", boundary, wtPath], { on, timeout: 10000 });
+        if (res.code !== 0) throw new Error((res.stderr || "inspect failed").trim());
+        this.wtInspect = parseWorktreeInspectOutput(res.stdout, boundary);
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  closeSpaceOnly() {
+    if (this.p.space) run("space.close", { id: this.p.space });
+    if (this.overlayId) closeOverlay(this.overlayId);
+  }
+
+  cleanupAndCloseWorktree(cx) {
+    const plan = evaluateWorktreeCleanup(this.wtInspect, { force: this.wtForce, deleteBranch: this.wtDeleteBranch });
+    if (!plan.allowed) {
+      this.error = plan.needsForce
+        ? `检测到安全风险 (${plan.reasons.join(", ")})，请先勾选「强制清理」再确认。`
+        : `无法清理此目录 (${plan.reasons.join(", ")})。`;
+      cx.notify();
+      return;
+    }
+    const on = this.p.on ?? activeContext().on;
+    this.busy = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const mainCwd = this.p.mainFolder || this.wtInspect.top;
+        const rm = await exec("git", ["--no-optional-locks", ...plan.gitWorktreeArgs], { cwd: mainCwd, on, timeout: 20000 });
+        if (rm.code !== 0) throw new Error((rm.stderr || rm.stdout || "git worktree remove failed").trim());
+        if (plan.gitBranchArgs) {
+          const br = await exec("git", ["--no-optional-locks", ...plan.gitBranchArgs], { cwd: mainCwd, on, timeout: 10000 });
+          if (br.code !== 0) {
+            notify({ title: "Worktree 已删除，但分支删除失败", body: (br.stderr || br.stdout || "").trim(), level: "warning", timeout: 3200 });
+          }
+        }
+        if (this.p.space) run("space.close", { id: this.p.space });
+        notify({ title: "Worktree 已安全清理", body: this.wtInspect.branch || this.wtInspect.top, level: "success", timeout: 2400 });
+        if (this.overlayId) closeOverlay(this.overlayId);
+      } catch (e) {
+        this.error = String(e?.message ?? e);
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // ---- Rendering
+
+  renderProfiles(t, cx) {
+    const profs = this.profilesStore.profiles;
+    const editing = this.editingProfileId !== null;
+    return v_flex().flex_1().min_h(0).gap(10)
+      .child(h_flex().items_center().justify_between()
+        .child(div().font_semibold().text_size(14.5).child("Agent Launch Profiles"))
+        .child(btn("ao-prof-new", "+ 新建 Profile", t, (_e, cx) => { this.startEditProfile(null); cx.notify(); }, { accent: !editing })))
+      .when(editing, (e) => e.child(v_flex().p(10).gap(7).rounded(7).bg(t.surface).border_1().border_color(t.border)
+        .child(h_flex().gap(8)
+          .child(v_flex().flex_1().gap(3).child(div().text_size(11).text_color(t.dim).child("名称"))
+            .child(h_flex().h(26).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.input).child(Input.new(this.inName).flex_1().min_w(0).text_size(12))))
+          .child(v_flex().flex_1().gap(3).child(div().text_size(11).text_color(t.dim).child("命令 (CLI)"))
+            .child(h_flex().h(26).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.input).child(Input.new(this.inCmd).flex_1().min_w(0).text_size(12)))))
+        .child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child("参数 (Args)"))
+          .child(h_flex().h(26).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.input).child(Input.new(this.inArgs).flex_1().min_w(0).text_size(12))))
+        .child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child("环境变量 (可选，每行 KEY=VALUE)"))
+          .child(Textarea.new(this.inEnv).h(44).px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.input)))
+        .child(h_flex().justify_end().gap(6)
+          .child(btn("ao-prof-cancel", "取消", t, (_e, cx) => { this.editingProfileId = null; cx.notify(); }))
+          .child(btn("ao-prof-save", "保存 Profile", t, (_e, cx) => this.saveProfileEdit(cx), { accent: true })))))
+      .child(div().flex_1().min_h(0).relative()
+        .child(v_flex().id("ao-profiles-scroll").absolute().inset_0().overflow_y_scroll().gap(6)
+          .children(profs.map((pf) => {
+            const isDef = pf.id === this.profilesStore.defaultId;
+            return h_flex().flex_none().p(8).gap(8).items_center().rounded(6).bg(t.surface)
+              .child(v_flex().flex_1().min_w(0).gap(2)
+                .child(h_flex().gap(6).items_center()
+                  .child(div().font_medium().truncate().child(pf.name))
+                  .child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(pf.badge))
+                  .when(isDef, (x) => x.child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.ansi2).child("默认"))))
+                .child(div().text_size(11).text_color(t.dim).truncate().child([pf.command, ...(pf.args ?? [])].join(" "))))
+              .child(btn(`ao-pf-run-${pf.id}`, "▶ 启动", t, () => this.launchProfileNow(pf), { accent: true }))
+              .when(!isDef, (x) => x.child(btn(`ao-pf-def-${pf.id}`, "设默认", t, (_e, cx) => this.setDefaultProfile(pf.id, cx))))
+              .child(btn(`ao-pf-ed-${pf.id}`, "编辑", t, (_e, cx) => { this.startEditProfile(pf); cx.notify(); }))
+              .child(btn(`ao-pf-del-${pf.id}`, "删", t, (_e, cx) => this.removeProfile(pf.id, cx), { danger: true }));
+          })))
+        .child(Scrollbar.vertical("ao-profiles-scroll").absolute().inset_0()));
+  }
+
+  renderQueue(t, cx) {
+    const liveTerms = (terminals() ?? []).filter((x) => x && x.state !== "exited");
+    if (!this.selectedTerminal && liveTerms[0]) this.selectedTerminal = String(liveTerms[0].address ?? liveTerms[0].id);
+    const qState = shared(SH_QSTATE)?.byTerminal?.[this.selectedTerminal] ?? { items: [], paused: false, inFlight: false, lastStatus: "", lastError: null };
+    const curTerm = liveTerms.find((x) => String(x.address ?? x.id) === this.selectedTerminal);
+    const st = String(curTerm?.status || qState.lastStatus || "idle").toLowerCase();
+    const statusLabel = st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : "idle / done（就绪）";
+
+    return v_flex().flex_1().min_h(0).gap(9)
+      .child(h_flex().items_center().justify_between()
+        .child(div().font_semibold().text_size(14.5).child("Prompt Queue · 终端指令排队"))
+        .child(h_flex().gap(6)
+          .child(btn("ao-q-pause", qState.paused ? "▶ 恢复队列" : "⏸ 暂停队列", t, (_e, cx) => {
+            this.sendOp({ kind: "pause", terminal: this.selectedTerminal, paused: !qState.paused });
+            cx.notify();
+          }, { enabled: Boolean(this.selectedTerminal) }))
+          .child(btn("ao-q-clear", "清空", t, (_e, cx) => {
+            this.sendOp({ kind: "clear", terminal: this.selectedTerminal });
+            cx.notify();
+          }, { enabled: qState.items.length > 0, danger: true }))))
+      .child(h_flex().gap(5).items_center().flex_wrap()
+        .child(div().text_size(11).text_color(t.dim).child("目标终端:"))
+        .children(liveTerms.slice(0, 6).map((tm) => {
+          const addr = String(tm.address ?? tm.id);
+          const cnt = shared(SH_QCOUNTS)?.[addr]?.count ?? 0;
+          return pill(`ao-qt-${addr.replace(/[^a-zA-Z0-9_-]/g, "_")}`, `${tm.title || addr}${cnt ? ` (${cnt})` : ""}`, t, addr === this.selectedTerminal,
+            (_e, cx) => { this.selectedTerminal = addr; cx.notify(); });
+        })))
+      .child(div().text_size(11).text_color(st === "blocked" ? t.ansi1 : t.dim).child(`状态: ${statusLabel}${qState.inFlight ? " · 正在投递…" : ""}`))
+      .when(Boolean(qState.lastError), (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`上次错误: ${qState.lastError}`)))
+      .child(div().flex_1().min_h(0).relative()
+        .child(v_flex().id("ao-queue-scroll").absolute().inset_0().overflow_y_scroll().gap(6)
+          .when(!qState.items.length, (e) => e.child(div().text_color(t.dim).text_size(12).child("当前队列为空。在下方输入指令加入队列，Agent 忙完进入 idle/done 后将自动按 FIFO 顺序发送。")))
+          .children(qState.items.map((it, idx) => h_flex().flex_none().p(8).gap(6).items_center().rounded(6).bg(t.surface)
+            .child(div().flex_none().w(20).text_size(11).text_color(t.dim).child(`#${idx + 1}`))
+            .child(div().flex_1().min_w(0).text_size(12).truncate().child(it.text))
+            .child(btn(`ao-qu-${it.id}`, "↑", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: -1 }); cx.notify(); }, { enabled: idx > 0 }))
+            .child(btn(`ao-qd-${it.id}`, "↓", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: 1 }); cx.notify(); }, { enabled: idx < qState.items.length - 1 }))
+            .child(btn(`ao-qr-${it.id}`, "删", t, (_e, cx) => { this.sendOp({ kind: "remove", terminal: this.selectedTerminal, itemId: it.id }); cx.notify(); }, { danger: true })))))
+        .child(Scrollbar.vertical("ao-queue-scroll").absolute().inset_0()))
+      .child(Textarea.new(this.inQueueText).h(64).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input))
+      .child(h_flex().justify_end().gap(6)
+        .child(btn("ao-q-enq", "＋ 加入排队 (Cmd+Enter)", t, (_e, cx) => this.enqueueFromInput(cx), { enabled: Boolean(this.selectedTerminal && this.inQueueText.value().trim()), accent: true })));
+  }
+
+  renderHandoff(t, cx) {
+    const liveTerms = (terminals() ?? []).filter((x) => x && x.state !== "exited");
+    const destTerms = liveTerms.filter((x) => String(x.address ?? x.id) !== this.selectedTerminal);
+    if (!this.handoffTarget && destTerms[0]) this.handoffTarget = String(destTerms[0].address ?? destTerms[0].id);
+    const preview = this.rebuildHandoffPreview();
+
+    return v_flex().flex_1().min_h(0).gap(9)
+      .child(h_flex().items_center().justify_between()
+        .child(div().font_semibold().text_size(14.5).child("Agent Handoff · 一键上下文交接"))
+        .child(btn("ao-ho-ref", this.busy ? "采集中…" : "↻ 重新采集", t, (_e, cx) => this.loadHandoffContext(cx), { enabled: !this.busy })))
+      .child(h_flex().gap(6).items_center()
+        .child(div().text_size(11).text_color(t.dim).child("交接方式:"))
+        .child(pill("ao-ho-existing", "发给已有 Agent", t, this.handoffDestKind === "existing", (_e, cx) => { this.handoffDestKind = "existing"; cx.notify(); }))
+        .child(pill("ao-ho-newtab", "按 Profile 新开 Agent", t, this.handoffDestKind === "new-tab", (_e, cx) => { this.handoffDestKind = "new-tab"; cx.notify(); })))
+      .when(this.handoffDestKind === "existing", (e) => e.child(h_flex().gap(5).items_center().flex_wrap()
+        .child(div().text_size(11).text_color(t.dim).child("目标 Agent:"))
+        .when(!destTerms.length, (x) => x.child(div().text_size(11).text_color(t.muted).child("无其他运行中终端（可切换「按 Profile 新开」或复制）")))
+        .children(destTerms.slice(0, 5).map((tm) => {
+          const addr = String(tm.address ?? tm.id);
+          return pill(`ao-hd-${addr.replace(/[^a-zA-Z0-9_-]/g, "_")}`, `${tm.title || addr} (${tm.status || "idle"})`, t, addr === this.handoffTarget,
+            (_e, cx) => { this.handoffTarget = addr; cx.notify(); });
+        }))))
+      .when(this.handoffDestKind === "new-tab", (e) => e.child(h_flex().gap(5).items_center().flex_wrap()
+        .child(div().text_size(11).text_color(t.dim).child("启动 Profile:"))
+        .children(this.profilesStore.profiles.slice(0, 6).map((pf) =>
+          pill(`ao-hp-${pf.id}`, pf.name, t, pf.id === this.handoffProfileId, (_e, cx) => { this.handoffProfileId = pf.id; cx.notify(); })))))
+      .child(Textarea.new(this.inHandoffNote).h(54).px(8).py(5).rounded(6).bg(t.background).border_1().border_color(t.input))
+      .child(div().flex_1().min_h(0).relative().rounded(6).bg(t.surface).border_1().border_color(t.border)
+        .child(v_flex().id("ao-handoff-scroll").absolute().inset_0().overflow_y_scroll().p(8)
+          .child(div().text_size(11).text_color(t.muted).child(preview || "正在采集最近终端输出与 Git 摘要…")))
+        .child(Scrollbar.vertical("ao-handoff-scroll").absolute().inset_0()))
+      .child(h_flex().justify_end().gap(6)
+        .child(btn("ao-ho-copy", "复制上下文", t, (_e, cx) => this.executeHandoff("copy", cx)))
+        .when(this.handoffDestKind === "existing" && destTerms.length > 0, (e) =>
+          e.child(btn("ao-ho-enq", "入队等待空闲", t, (_e, cx) => this.executeHandoff("enqueue", cx))))
+        .child(btn("ao-ho-send", this.handoffDestKind === "new-tab" ? "⚡ 新开 Agent 并交接" : "⚡ 立即交接", t,
+          (_e, cx) => this.executeHandoff("send", cx), { enabled: !this.busy && (this.handoffDestKind === "new-tab" || destTerms.length > 0), accent: true })));
+  }
+
+  renderWorktreeCreate(t, cx) {
+    const repoRoot = this.p.folder || activeContext().folder;
+    const raw = this.inWtBranch.value().trim();
+    let previewPath = "";
+    try {
+      if (raw) {
+        const slug = this.wtSourceKind === "pr" ? buildPrRefspec(raw, this.wtForgeKind).localBranch : raw;
+        previewPath = computeWorktreePath(repoRoot, slug, this.inWtBase.value());
+      }
+    } catch {}
+
+    return v_flex().flex_1().min_h(0).gap(10)
+      .child(div().font_semibold().text_size(14.5).child("新建隔离 Worktree Space"))
+      .child(div().text_size(11).text_color(t.dim).truncate().child(`主仓库: ${repoRoot}${this.p.on ? ` (${this.p.on})` : ""}`))
+      .child(h_flex().gap(6).items_center()
+        .child(div().text_size(11).text_color(t.dim).child("来源:"))
+        .child(pill("ao-wt-branch", "分支 (新建/已有)", t, this.wtSourceKind === "branch", (_e, cx) => { this.wtSourceKind = "branch"; cx.notify(); }))
+        .child(pill("ao-wt-pr", "PR / MR 编号", t, this.wtSourceKind === "pr", (_e, cx) => { this.wtSourceKind = "pr"; cx.notify(); }))
+        .when(this.wtSourceKind === "pr", (e) => e
+          .child(pill("ao-wt-gh", "GitHub PR", t, this.wtForgeKind === "github", (_e, cx) => { this.wtForgeKind = "github"; cx.notify(); }))
+          .child(pill("ao-wt-gl", "GitLab MR", t, this.wtForgeKind === "gitlab", (_e, cx) => { this.wtForgeKind = "gitlab"; cx.notify(); }))))
+      .child(v_flex().gap(3)
+        .child(div().text_size(11).text_color(t.dim).child(this.wtSourceKind === "pr" ? "PR / MR 编号（纯 Git fetch，本机与 SSH 通用）" : "分支名称"))
+        .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input)
+          .child(Input.new(this.inWtBranch).flex_1().min_w(0).text_size(12.5))))
+      .child(v_flex().gap(3)
+        .child(div().text_size(11).text_color(t.dim).child("Worktree 存放父目录（可选，留空放主仓库同级）"))
+        .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input)
+          .child(Input.new(this.inWtBase).flex_1().min_w(0).text_size(12))))
+      .when(Boolean(previewPath), (e) => e.child(div().text_size(11).text_color(t.ansi2).truncate().child(`目标路径: ${previewPath}`)))
+      .child(v_flex().gap(5)
+        .child(h_flex().gap(6).items_center()
+          .child(pill("ao-wt-auto", this.wtStartAgent ? "✓ 创建后自动拉起 Agent" : "□ 仅创建 Space", t, this.wtStartAgent,
+            (_e, cx) => { this.wtStartAgent = !this.wtStartAgent; cx.notify(); })))
+        .when(this.wtStartAgent, (e) => e.child(h_flex().gap(5).flex_wrap()
+          .children(this.profilesStore.profiles.slice(0, 6).map((pf) =>
+            pill(`ao-wp-${pf.id}`, pf.name, t, pf.id === this.wtProfileId, (_e, cx) => { this.wtProfileId = pf.id; cx.notify(); }))))))
+      .child(div().flex_1())
+      .child(h_flex().justify_end().gap(6)
+        .child(btn("ao-wt-create-go", this.busy ? "创建中…" : "⚡ 创建 Worktree Space", t, (_e, cx) => this.createWorktree(cx),
+          { enabled: !this.busy && Boolean(raw), accent: true })));
+  }
+
+  renderWorktreeClose(t, cx) {
+    const info = this.wtInspect;
+    const plan = info ? evaluateWorktreeCleanup(info, { force: this.wtForce, deleteBranch: this.wtDeleteBranch }) : null;
+    return v_flex().flex_1().min_h(0).gap(10)
+      .child(div().font_semibold().text_size(14.5).child("关闭并清理 Worktree Space"))
+      .child(div().text_size(11.5).text_color(t.dim).truncate().child(`路径: ${this.p.folder || ""}`))
+      .when(this.busy && !info, (e) => e.child(div().text_size(12).text_color(t.muted).child("正在检测 Worktree 脏状态、锁与分支合并情况…")))
+      .when(Boolean(info), (e) => e.child(v_flex().p(10).gap(5).rounded(6).bg(t.surface).border_1().border_color(t.border)
+        .child(div().text_size(12).child(`分支: ${info.branch || "(detached)"} · ${info.isLinked ? "Linked Worktree" : "主仓库（禁止移除）"}`))
+        .child(div().text_size(11.5).text_color(info.dirtyCount > 0 ? t.ansi1 : t.ansi2)
+          .child(info.dirtyCount > 0 ? `⚠ 存在 ${info.dirtyCount} 项未提交改动` : "✓ 工作区干净"))
+        .when(info.locked, (x) => x.child(div().text_size(11.5).text_color(t.ansi1).child("⚠ Worktree 处于 locked 状态")))
+        .when(Boolean(info.branch), (x) => x.child(div().text_size(11.5).text_color(info.merged ? t.ansi2 : t.blocked)
+          .child(info.merged ? "✓ 分支已合并至默认分支" : "⚠ 分支尚未合并至默认分支")))))
+      .when(Boolean(info?.isLinked), (e) => e.child(h_flex().gap(8).flex_wrap()
+        .when(Boolean(info.branch), (x) => x.child(pill("ao-wt-delbr", this.wtDeleteBranch ? "✓ 同时删除本地分支" : "□ 同时删除本地分支", t, this.wtDeleteBranch,
+          (_e, cx) => { this.wtDeleteBranch = !this.wtDeleteBranch; cx.notify(); })))
+        .when(Boolean(plan?.needsForce || this.wtForce), (x) => x.child(pill("ao-wt-force", this.wtForce ? "✓ 强制清理 (--force)" : "□ 强制清理 (--force)", t, this.wtForce,
+          (_e, cx) => { this.wtForce = !this.wtForce; cx.notify(); })))))
+      .child(div().flex_1())
+      .child(h_flex().justify_end().gap(6)
+        .child(btn("ao-wt-space-only", "仅关闭 Space", t, () => this.closeSpaceOnly()))
+        .child(btn("ao-wt-rm", this.busy ? "清理中…" : "关闭并清理 Worktree", t, (_e, cx) => this.cleanupAndCloseWorktree(cx),
+          { enabled: !this.busy && Boolean(plan?.allowed), danger: true })));
+  }
+
+  render(cx) {
+    if (!this.mode) {
+      // Subscribe to shared bus keys so cross-mod open & queue ops execute in 1 frame (<16ms).
+      const openReq = shared(SH_OPEN);
+      const ops = shared(SH_QOP);
+      const hasWork = Boolean((openReq && openReq.at && openReq.at !== this.lastOpenSeq) || (Array.isArray(ops) && ops.length > 0));
+      if (hasWork && !this._busScheduled && !checking()) {
+        this._busScheduled = true;
+        cx.spawn(async (cx) => {
+          await cx.sleep(0);
+          this._busScheduled = false;
+          this.drainSharedBus(cx);
+          cx.notify();
+        });
+      }
+      return div(); // 0px headless controller
+    }
+    const liveGen = shared(SH_DGEN);
+    if (this.p.dialogGen && liveGen && liveGen !== this.p.dialogGen && this.overlayId) {
+      if (!this._closing) {
+        this._closing = true;
+        cx.spawn(async (cx) => { await cx.sleep(0); closeOverlay(this.overlayId); });
+      }
+      return div();
+    }
+    const t = theme();
+    return v_flex().id("agent-orchestrator-dialog").track_focus(this.handle).size_full().min_h(0).p(14).gap(8)
+      .bg(t.popover).text_color(t.foreground).text_size(12.5)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" && this.overlayId) { closeOverlay(this.overlayId); cx.stop_propagation(); }
+      })
+      .child(
+        this.mode === "profiles" ? this.renderProfiles(t, cx)
+          : this.mode === "queue" ? this.renderQueue(t, cx)
+            : this.mode === "handoff" ? this.renderHandoff(t, cx)
+              : this.mode === "worktree-create" ? this.renderWorktreeCreate(t, cx)
+                : this.renderWorktreeClose(t, cx),
+      )
+      .when(Boolean(this.error), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi1).child(this.error)))
+      .when(Boolean(this.statusMsg && !this.error), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).child(this.statusMsg)))
+      .child(h_flex().flex_none().justify_end()
+        .child(btn("ao-close", "关闭 (Esc)", t, () => { if (this.overlayId) closeOverlay(this.overlayId); })));
+  }
+}

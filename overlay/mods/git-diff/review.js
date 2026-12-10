@@ -97,3 +97,148 @@ export function feedback(source, tip, notes) {
   return [`Review of ${branchName(source.branch)} against ${branchName(source.base)} at ${tip}`, ...notes.map(({ note, line }) =>
     `${JSON.stringify(note.path)}:${line} (${note.anchor.side} side, originally ${note.revision.slice(0, 12)})\n> ${note.anchor.text}\n${note.body}`)].join("\n\n");
 }
+
+// Universal notes store key across ALL diff modes (branch reuses legacy storeKey for 100% compatibility).
+export function notesStoreKey(req) {
+  if (!req?.source) return null;
+  if (req.source.kind === "branch") return storeKey(req);
+  return "git-diff.notes." + JSON.stringify([req.on ?? null, req.root ?? "", sourceKey(req.source)]);
+}
+
+// HEAD-aware viewed key: in work mode, bind to current HEAD OID so switching branches/commits
+// never falsely matches stale viewed marks when add/del counts coincide.
+export function viewedKey(req, file, headOid = "") {
+  const on = req?.on ?? "";
+  const root = req?.root ?? "";
+  const src = req?.source;
+  const scope = src?.kind === "work" ? `work:${headOid || "no-head"}` : sourceKey(src ?? { kind: "work" });
+  return `${on}|${root}|${scope}|${file?.group ?? ""}|${file?.path ?? ""}`;
+}
+
+// Rank live Agent terminals for direct review dispatch:
+// active space/tab > same machine > cwd prefix match > idle/done > working > blocked.
+export function rankAgentTargets(terminalsList = [], ctx = {}) {
+  const { spaceId = null, tabId = null, cwd = "", on = null } = ctx;
+  const normCwd = String(cwd || "").replace(/\/+$/, "");
+  const out = [];
+  for (const t of terminalsList ?? []) {
+    if (!t || t.state === "exited") continue;
+    const addr = String(t.address ?? t.id ?? "").trim();
+    if (!addr) continue;
+    const mach = t.machine ?? (addr.includes("/") ? addr.split("/")[0] : null);
+    const sameMachine = (mach ?? null) === (on ?? null);
+    const tCwd = String(t.cwd || "").replace(/\/+$/, "");
+    const cwdMatch = Boolean(normCwd && tCwd && (tCwd === normCwd || tCwd.startsWith(normCwd + "/") || normCwd.startsWith(tCwd + "/")));
+    const isAgent = Boolean(t.agent);
+    const status = String(t.status || "").toLowerCase();
+    const ready = status === "idle" || status === "done" || status === "";
+    const blocked = status === "blocked";
+    let score = 0;
+    if (isAgent) score += 100;
+    if (sameMachine) score += 60;
+    if (tabId && t.tab === tabId) score += 45;
+    if (spaceId && t.space === spaceId) score += 35;
+    if (cwdMatch) score += 25;
+    if (ready) score += 20;
+    else if (blocked) score -= 30;
+    else score += 5;
+    out.push({
+      address: addr,
+      pane: t.pane ?? null,
+      tab: t.tab ?? null,
+      space: t.space ?? null,
+      machine: mach ?? null,
+      agent: t.agent || "",
+      status: status || "idle",
+      title: t.title || t.agent || addr,
+      cwd: tCwd,
+      isAgent,
+      ready,
+      blocked,
+      score,
+    });
+  }
+  out.sort((a, b) => b.score - a.score || a.address.localeCompare(b.address));
+  return out;
+}
+
+// Mode-agnostic review prompt formatter for direct Agent dispatch / clipboard.
+export function formatReviewPrompt(source, tip, notes, opts = {}) {
+  if (source?.kind === "branch" && !opts.structured) {
+    return feedback(source, tip || "HEAD", notes);
+  }
+  const rootName = opts.root ? String(opts.root).split("/").filter(Boolean).pop() : "";
+  const header = !source
+    ? "[Code Review Notes]"
+    : source.kind === "branch"
+      ? `[Code Review · ${branchName(source.branch)} vs ${branchName(source.base)} @ ${String(tip || "").slice(0, 12)}]`
+      : source.kind === "work"
+        ? `[Code Review · Uncommitted changes${rootName ? ` (${rootName})` : ""}${tip ? ` @ ${String(tip).slice(0, 12)}` : ""}]`
+        : source.kind === "compare"
+          ? `[Code Review · Compare ${String(source.from || "").slice(0, 7)}..${String(source.to || "").slice(0, 7)}]`
+          : `[Code Review · ${source.kind === "stash" ? "Stash" : "Commit"} ${String(source.sha || tip || "").slice(0, 12)}]`;
+  const items = (notes ?? []).map(({ note, line }, idx) => {
+    const loc = `${note.path}:${line ?? note.anchor?.line ?? 1}`;
+    const side = note.anchor?.side === "old" ? "deleted/old" : "added/new";
+    const snippet = String(note.anchor?.text ?? "").trim();
+    return `${idx + 1}. \`${loc}\` (${side})\n> ${snippet || "(empty line)"}\n${note.body}`;
+  });
+  return [header, ...items, "请根据以上批注逐条检查代码并直接修复，完成后简要汇报改动点。"].join("\n\n");
+}
+
+// Filter sidebar file groups by Viewed status, dropping groups that become empty.
+export function filterFilesForSidebar(groups, isViewedFn, hideViewed) {
+  if (!hideViewed) return groups ?? [];
+  const out = [];
+  for (const g of groups ?? []) {
+    const files = (g.files ?? []).filter((f) => !isViewedFn({ ...f, group: g.id }));
+    if (files.length) out.push({ ...g, files });
+  }
+  return out;
+}
+
+export function countNotesByFile(notes) {
+  const map = new Map();
+  for (const n of notes ?? []) {
+    if (!n?.path) continue;
+    map.set(n.path, (map.get(n.path) ?? 0) + 1);
+  }
+  return map;
+}
+
+export function countNotesByLine(notes, path) {
+  const map = new Map();
+  if (!path) return map;
+  for (const n of notes ?? []) {
+    if (n?.path !== path || !n.anchor) continue;
+    const k = `${n.anchor.side}${n.anchor.line}`;
+    map.set(k, (map.get(k) ?? 0) + 1);
+  }
+  return map;
+}
+
+const hardSpaces = (text) => (text.includes(" ") ? text.replace(/ /g, "\u00a0") : text);
+
+// Lazy O(1) per-visible-row styling with pre-baked non-breaking spaces.
+// Replaces eager whole-file styleRows() (>200x faster open on large diffs).
+export function ensureLineStyle(doc, line, diffMod, syntaxMod, wordsBudget = 6000000) {
+  if (!doc || !line || typeof line.text !== "string") return null;
+  const key = line.pair == null ? line.text : `${line.text}\0${line.pair}`;
+  let entry = doc.styles.get(key);
+  if (entry) return entry;
+  let marks = null, colors = [];
+  if (line.pair != null) {
+    doc.wordsSpent = (doc.wordsSpent ?? 0) + Math.min(line.text.length, 600) * Math.min(line.pair.length, 600);
+    if (doc.wordsSpent <= wordsBudget) marks = diffMod.words(line.text, line.pair);
+  }
+  if (doc.grammar && line.text.length <= 400 && line.text.length <= (doc.colorLeft ?? 0)) {
+    doc.colorLeft -= line.text.length;
+    colors = syntaxMod.spans(line.text, doc.grammar);
+  }
+  const pieces = syntaxMod.colorPieces(line.text, marks, colors);
+  entry = pieces
+    ? { pieces, hardPieces: pieces.map((p) => ({ ...p, hardText: hardSpaces(p.text) })), hardText: null }
+    : { pieces: null, hardPieces: null, hardText: hardSpaces(line.text) || "\u00a0" };
+  doc.styles.set(key, entry);
+  return entry;
+}

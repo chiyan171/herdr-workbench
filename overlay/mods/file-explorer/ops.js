@@ -59,7 +59,8 @@ async function resolveBrowserBin() {
 export function openHtmlBrowserTab({ path, on = null }) {
   const sp = spaces().find(s => s.active);
   if (!on && !sp?.machine && shared("web.openPolicy") === "external") {
-    exec("sh", ["-c", 'open -b com.citrolabs.ego.lite "$1" 2>/dev/null || open "$1"', "ego-open", path], { timeout: 5000 }).catch(() => {});
+    const extB = shared("web.externalBrowser");
+    (extB?.bundle ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 }) : exec("open", [path], { timeout: 5000 })).catch(() => {});
     return;
   }
   if (on || sp?.machine || liveHtmlBin === false) { openFileTab("file-editor", { path, on, forceEditor: true }); return; }

@@ -9,6 +9,7 @@ import {
   classifyForgeError,
   detectRemotes,
   extractForgeAttachments,
+  extractForgeImportSources,
   extractLocalForgeDefaults,
   filterForgeItems,
   filterForgeRepos,
@@ -489,4 +490,79 @@ test("GF13: git-panel uses calm 远端已删 pill and exposes safe unset-upstrea
   assert.ok(opsSrc.includes('case "branch-unset-upstream"') && opsSrc.includes('case "prune-gone-branches"'), "ops.js must support branch-unset-upstream and prune-gone-branches");
   assert.ok(menuSrc.includes("branch-unset-upstream"), "branch menu must offer unset-upstream for gone branches");
   assert.ok(mainSrc.includes("git-prune-gone") && mainSrc.includes("prune-gone-branches"), "LOCAL section header must offer safe prune-gone-branches action");
+});
+
+// GF14 [I-FORGE-MAGPIE-NO-FALSE-POS]: Magpie import source is available IFF an actual non-empty token is present (300 fuzz trials)
+test("GF14 [I-FORGE-MAGPIE-NO-FALSE-POS]: Magpie import never false-positives without a real token across 300 fuzz payloads", () => {
+  // Exact real-world counterexample: github MCP with GITHUB_TOOLSETS only and ZERO token
+  const realWorld = extractForgeImportSources({
+    magpieLibrary: { mcp: [{ name: "github", env: { GITHUB_TOOLSETS: "repos,issues" } }] },
+    glabConfigYml: "",
+    ghHostsYml: "github.com:\n    user: demo\n",
+  });
+  assert.equal(realWorld.github.magpie.installed, true);
+  assert.equal(realWorld.github.magpie.available, false, "github MCP with zero token must NOT light up Magpie import");
+  assert.equal(realWorld.github.magpie.token, "");
+  assert.equal(realWorld.github.magpie.host, "");
+  assert.equal(realWorld.gitlab.magpie.installed, true);
+  assert.equal(realWorld.gitlab.magpie.available, false);
+
+  // Null magpieLibrary -> installed: false, available: false
+  const noMagpie = extractForgeImportSources({ magpieLibrary: null, glabConfigYml: "", ghHostsYml: "" });
+  assert.equal(noMagpie.github.magpie.installed, false);
+  assert.equal(noMagpie.github.magpie.available, false);
+  assert.equal(noMagpie.gitlab.magpie.installed, false);
+  assert.equal(noMagpie.gitlab.magpie.available, false);
+
+  // 300 randomized fuzz payloads proving: available === Boolean(non-empty token)
+  let seed = 0x7c3e91ab;
+  const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 0x100000000; };
+  const noiseKeys = ["GITHUB_TOOLSETS", "LOG_LEVEL", "NODE_ENV", "TIMEOUT", "FOO"];
+  const ghTokKeys = ["GITHUB_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN"];
+  const glTokKeys = ["GITLAB_TOKEN", "GITLAB_PERSONAL_ACCESS_TOKEN"];
+
+  for (let i = 0; i < 300; i++) {
+    const installed = rnd() > 0.15;
+    if (!installed) {
+      const s = extractForgeImportSources({ magpieLibrary: null });
+      assert.equal(s.github.magpie.installed, false);
+      assert.equal(s.github.magpie.available, false);
+      assert.equal(s.gitlab.magpie.installed, false);
+      assert.equal(s.gitlab.magpie.available, false);
+      continue;
+    }
+    const mcp = [];
+    let expectedGhTok = false;
+    let expectedGlTok = false;
+    const count = Math.floor(rnd() * 5);
+    for (let j = 0; j < count; j++) {
+      const kind = rnd() < 0.45 ? "github" : rnd() < 0.9 ? "gitlab" : "other";
+      const env = {};
+      if (rnd() < 0.7) env[noiseKeys[Math.floor(rnd() * noiseKeys.length)]] = "val";
+      if (kind === "github" && rnd() < 0.4) env.GITHUB_HOST = "ghe.example.org";
+      if (kind === "gitlab" && rnd() < 0.4) env.GITLAB_HOST = "gitlab.example.org";
+      if (kind === "github" && rnd() < 0.35) {
+        const tok = rnd() < 0.3 ? "   " : `ghp_fuzz_${i}_${j}`;
+        env[ghTokKeys[Math.floor(rnd() * ghTokKeys.length)]] = tok;
+        if (tok.trim()) expectedGhTok = true;
+      }
+      if (kind === "gitlab" && rnd() < 0.35) {
+        const tok = rnd() < 0.3 ? "   " : `glpat_fuzz_${i}_${j}`;
+        env[glTokKeys[Math.floor(rnd() * glTokKeys.length)]] = tok;
+        if (tok.trim()) expectedGlTok = true;
+      }
+      mcp.push({ name: kind === "other" ? `tool-${j}` : `${kind}-mcp-${j}`, env });
+    }
+    const s = extractForgeImportSources({ magpieLibrary: { mcp } });
+    assert.equal(s.github.magpie.installed, true);
+    assert.equal(s.gitlab.magpie.installed, true);
+    assert.equal(s.github.magpie.available, expectedGhTok, `trial ${i}: github.magpie.available mismatch`);
+    assert.equal(s.gitlab.magpie.available, expectedGlTok, `trial ${i}: gitlab.magpie.available mismatch`);
+  }
+
+  // Structural contract: 30s TTL cache in forge-cli.js + non-blocking openConfig + distinct tooltips in pr-view.js
+  const forgeCliSrc = fs.readFileSync(path.resolve("overlay/mods/git-panel/forge-cli.js"), "utf8");
+  const prViewSrc = fs.readFileSync(path.resolve("overlay/mods/git-panel/pr-view.js"), "utf8");
+  assert.ok(forgeCliSrc.includes("IMPORT_SOURCES_TTL_MS") && forgeCliSrc.includes("importSourcesCache"), "forge-cli.js must cache detectForgeImportSources with TTL");
+  assert.ok(prViewSrc.includes("已检测到 Magpie，但未配置") && prViewSrc.includes("本机未安装第三方 Magpie"), "pr-view.js must distinguish uninstalled vs no-token Magpie");
 });

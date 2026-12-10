@@ -28,6 +28,11 @@ export default class SheetSide extends View {
     }
   }
 
+  close() {
+    this.spaces?.close?.();
+    this.scroll?.release?.();
+  }
+
   button(t, id, glyph, label, action) {
     return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(7)
       .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(label)
@@ -128,7 +133,9 @@ export default class SheetSide extends View {
         .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new"))))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
-        .on_size_change((_size, cx) => {
+        .on_size_change((size, cx) => {
+          if (this._spSize?.width === size.width && this._spSize?.height === size.height) return;
+          this._spSize = size;
           if (this.spaces.activeAt < 0) return;
           this.revealSpace();
           cx.notify();

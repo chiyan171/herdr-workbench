@@ -322,10 +322,10 @@ export function buildGitDiffWorkScript() {
 cd "$ROOT" || exit 1
 TMP=$(mktemp -d "\${TMPDIR:-/tmp}/herdr-gdiff.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
-git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --name-status -z --cached > "$TMP/sn" 2>"$TMP/sn.err" & P1=$!
-git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --numstat -z --cached > "$TMP/ss" 2>/dev/null & P2=$!
-git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --name-status -z > "$TMP/un" 2>"$TMP/un.err" & P3=$!
-git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --numstat -z > "$TMP/us" 2>/dev/null & P4=$!
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --no-renames --name-status -z --cached > "$TMP/sn" 2>"$TMP/sn.err" & P1=$!
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --no-renames --numstat -z --cached > "$TMP/ss" 2>/dev/null & P2=$!
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --no-renames --name-status -z > "$TMP/un" 2>"$TMP/un.err" & P3=$!
+git --no-optional-locks -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color --no-renames --numstat -z > "$TMP/us" 2>/dev/null & P4=$!
 git --no-optional-locks -c core.quotepath=false ls-files --others --exclude-standard -z > "$TMP/fr" 2>/dev/null & P5=$!
 git --no-optional-locks symbolic-ref -q HEAD > "$TMP/br" 2>/dev/null; BRC=$?
 git --no-optional-locks rev-parse -q --verify HEAD > "$TMP/tip" 2>/dev/null; TIPC=$?

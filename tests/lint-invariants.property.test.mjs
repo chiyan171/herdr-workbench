@@ -218,8 +218,8 @@ export default class BadView extends View {
   assert.match(v[0].msg, /render -> detailPanel -> ensureVarInput/);
 });
 
-test("Full repository runLint() passes with 0 violations across all 28 mods", () => {
+test("Full repository runLint() passes with 0 violations across all 29 mods", () => {
   const { violations, modCount } = runLint();
-  assert.equal(modCount, 28);
+  assert.equal(modCount, 29);
   assert.deepEqual(violations, []);
 });

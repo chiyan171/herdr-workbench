@@ -24,8 +24,7 @@ export const LEGACY_UNGUARDED_JSON_PARSE_RATCHET = Object.freeze({
   "overlay/mods/powertools-settings/app-config.js": 1,
   "overlay/mods/powertools-settings/apps.js": 1,
   "overlay/mods/project-search/app-config.js": 1,
-  "overlay/mods/prompt-manager/store.mjs": 2,
-  "overlay/mods/session-manager/main.js": 1,
+  "overlay/mods/prompt-manager/store.mjs": 1,
   "overlay/mods/side-names/spaces.js": 2,
   "overlay/mods/spaces-sidebar/app-config.js": 1,
   "overlay/mods/spaces-sidebar/main.js": 5,
@@ -742,6 +741,99 @@ const gpStateRel = "overlay/mods/git-panel/git-state.js";
 const gpStateSrc = fs.readFileSync(path.join(REPO_ROOT, gpStateRel), "utf8");
 if (!gpStateSrc.includes("baseCommits") || !gpStateSrc.includes("heldBySpace")) {
   fail(gpStateRel, 1, "LINT-GIT-1", "git-panel/git-state.js must preserve baseCommits in snap and heldBySpace in location resolution");
+}
+
+// LINT-TASK-1: Critical nextCommand() loops must wrap dispatch in try/catch so a single handler throw cannot kill the command loop permanently
+for (const cmdRel of [
+  "overlay/mods/tabs-names/main.js",
+  "overlay/mods/agent-orchestrator/main.js",
+  "overlay/mods/session-manager/main.js",
+  "overlay/mods/prompt-manager/main.js",
+  "overlay/mods/scheduler/main.js",
+  "overlay/mods/file-explorer/main.js",
+  "overlay/mods/browser-annotator/main.js",
+]) {
+  const cmdSrc = fs.readFileSync(path.join(REPO_ROOT, cmdRel), "utf8");
+  const loopIdx = cmdSrc.indexOf("await nextCommand()");
+  if (loopIdx >= 0) {
+    const windowSlice = cmdSrc.slice(Math.max(0, loopIdx - 120), loopIdx + 500);
+    if (!windowSlice.includes("try {") && !windowSlice.includes("try{")) {
+      fail(cmdRel, lineAt(cmdSrc, loopIdx), "LINT-TASK-1", `${cmdRel} nextCommand() loop must wrap command handling in try/catch`);
+    }
+  }
+}
+
+// LINT-TASK-2: Daemon/forge HTTP fetch() calls must carry timeout protection (via Promise.race / fetchWithTimeout)
+for (const fetchRel of [
+  "overlay/mods/scheduler/main.js",
+  "overlay/mods/browser-annotator/main.js",
+  "overlay/mods/pane-names/main.js",
+  "overlay/mods/powertools-settings/main.js",
+  "overlay/mods/file-explorer/main.js",
+  "overlay/mods/docview/engine.js",
+  "overlay/mods/file-editor/preview.js",
+  "overlay/mods/git-panel/forge-cli.js",
+]) {
+  const fetchSrc = fs.readFileSync(path.join(REPO_ROOT, fetchRel), "utf8");
+  const hasTimeout = fetchSrc.includes("fetchWithTimeout") || fetchSrc.includes("Promise.race(");
+  if (!hasTimeout) {
+    fail(fetchRel, 1, "LINT-TASK-2", `${fetchRel} must guard fetch() calls with Promise.race / fetchWithTimeout`);
+  }
+}
+
+// LINT-HERDR-FETCH-OPTS: Herdr QuickJS fetch() strictly accepts ONLY { method, headers, body } (gpui-kit.d.ts ShellFetchOptions).
+// Passing { timeout } or { signal: AbortSignal.timeout(...) } throws at runtime in Rust and breaks daemon healthchecks.
+for (const modName of mods) {
+  const modDir = path.join(MODS_DIR, modName);
+  for (const entry of fs.readdirSync(modDir)) {
+    if (!entry.endsWith(".js")) continue;
+    if (modName === "browser-annotator" && entry === "annotator-overlay.js") continue;
+    const rel = `overlay/mods/${modName}/${entry}`;
+    const src = fs.readFileSync(path.join(modDir, entry), "utf8");
+    const mAbort = src.match(/AbortSignal\.timeout\s*\(/);
+    if (mAbort) {
+      fail(rel, lineAt(src, mAbort.index), "LINT-HERDR-FETCH-OPTS", "Herdr QuickJS fetch() does not support AbortSignal.timeout; use Promise.race([fetch(url, cleanInit), cx.sleep(ms)])");
+    }
+    const mFetchTimeout = src.match(/\bfetch\s*\([\s\S]{0,220}?\btimeout\s*:/);
+    if (mFetchTimeout) {
+      fail(rel, lineAt(src, mFetchTimeout.index), "LINT-HERDR-FETCH-OPTS", "Herdr QuickJS fetch() rejects { timeout }; pass ONLY { method, headers, body } and use Promise.race with cx.sleep()");
+    }
+  }
+}
+
+// LINT-TASK-3: Every mod file calling watchFolder() must implement close() that cancels its watcher(s)
+for (const modName of mods) {
+  const modDir = path.join(MODS_DIR, modName);
+  for (const entry of fs.readdirSync(modDir)) {
+    if (!entry.endsWith(".js")) continue;
+    const rel = `overlay/mods/${modName}/${entry}`;
+    const src = fs.readFileSync(path.join(modDir, entry), "utf8");
+    if (!src.includes("watchFolder(")) continue;
+    const hasClose = /\b(?:async\s+)?close\s*\(\s*\)\s*\{/.test(src);
+    const hasCancel = src.includes(".cancel?.()") || src.includes(".cancel()");
+    if (!hasClose || !hasCancel) {
+      fail(rel, 1, "LINT-TASK-3", `${rel} calls watchFolder() and must define close() that cancels active watchers`);
+    }
+  }
+}
+
+// LINT-PORTABLE-1: Plugins must remain portable to any clean machine with zero hardcoded private DB IDs or private app bundles
+for (const modName of mods) {
+  const modDir = path.join(MODS_DIR, modName);
+  for (const entry of fs.readdirSync(modDir)) {
+    if (!entry.endsWith(".js") && !entry.endsWith(".mjs")) continue;
+    const rel = `overlay/mods/${modName}/${entry}`;
+    const src = fs.readFileSync(path.join(modDir, entry), "utf8");
+    if (src.includes("wlfkazqruz36xvz5fklnhzv6l4")) {
+      fail(rel, 1, "LINT-PORTABLE-1", "Never hardcode private Magpie artifact IDs in portable Herdr mods");
+    }
+    if (modName === "prompt-manager" && /magpie/i.test(src)) {
+      fail(rel, 1, "LINT-PORTABLE-1", "prompt-manager must stay 100% local and decoupled from Magpie");
+    }
+    if (src.includes("com.citrolabs.ego.lite") || src.includes("com.tencent.codebuddycn")) {
+      fail(rel, 1, "LINT-PORTABLE-1", "Never hardcode private app bundle IDs (ego lite / CodeBuddy CN); use config-driven web.externalBrowser or External Apps picker");
+    }
+  }
 }
 
 // LINT-RC2: Byte-identical duplicated helper files across mods

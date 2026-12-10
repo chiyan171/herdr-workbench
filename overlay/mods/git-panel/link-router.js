@@ -457,3 +457,36 @@ export function resolveWebOpenRoute({ kind = "web", target = "", policy = "built
   }
   return "builtin";
 }
+
+export function formatExternalBrowserLabel(browserCfg) {
+  if (!browserCfg || browserCfg === "system" || browserCfg?.id === "system") return "系统默认浏览器";
+  const name = typeof browserCfg === "object" ? String(browserCfg.name ?? "").trim() : "";
+  return name || "系统默认浏览器";
+}
+
+export function resolveExternalOpenCommand(target, browserCfg = null, platform = "macos") {
+  const t = String(target ?? "").trim();
+  const sysCmd = platform === "linux" ? "xdg-open" : platform === "windows" ? "cmd" : "open";
+  const cfg = browserCfg && typeof browserCfg === "object" && browserCfg.id !== "system" ? browserCfg : null;
+  if (cfg?.bundle && platform === "macos") {
+    return {
+      command: "sh",
+      args: ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(cfg.bundle), t],
+      configured: true,
+      label: formatExternalBrowserLabel(cfg),
+    };
+  }
+  if (cfg?.command) {
+    const fallback = platform === "linux" ? 'xdg-open "$2"' : 'open "$2"';
+    return {
+      command: "sh",
+      args: ["-c", '"$1" "$2" 2>/dev/null || ' + fallback, "ext-open", String(cfg.command), t],
+      configured: true,
+      label: formatExternalBrowserLabel(cfg),
+    };
+  }
+  if (platform === "windows") {
+    return { command: "cmd", args: ["/c", "start", "", t], configured: false, label: "系统默认浏览器" };
+  }
+  return { command: sysCmd, args: [t], configured: false, label: "系统默认浏览器" };
+}

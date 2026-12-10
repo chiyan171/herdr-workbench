@@ -236,10 +236,12 @@ export function changes(d) {
   return h;
 }
 
-// A short number that changes when the text does.
+// A short number that changes when the text does (bounded at MAX_PARSE_BYTES + mixed with total length).
 export function hash(text) {
-  let h = 5381;
-  for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  const len = text ? text.length : 0;
+  let h = (5381 ^ len) | 0;
+  const limit = Math.min(len, MAX_PARSE_BYTES);
+  for (let i = 0; i < limit; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
   return h;
 }
 

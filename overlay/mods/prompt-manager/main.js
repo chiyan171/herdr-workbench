@@ -1,5 +1,5 @@
 // Herdr Prompt Manager (Dual-Mode: Right Sidebar Drawer + Resizable 3-Pane Wide Workspace).
-// - Local JSON truth (~/.config/herdr-app/data/prompt-manager/prompts.json) with auto-import & sync from Magpie Prompt Library.
+// - Pure local JSON truth (~/.config/herdr-app/data/prompt-manager/prompts.json) with portable JSON/Markdown import & export.
 // - Instant O(1) SWR cache, variable fill-in ({{var}} / 【var】), multi-variant switcher, 1-click Copy & Paste-to-Terminal (no auto-Enter).
 // - Strictly Zero-CLS (all overlays .absolute() with GPUI click-through guards), True 1-Frame Optimistic UI + 8s Undo.
 
@@ -12,7 +12,7 @@ import {
   appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, writeTextFile,
 } from "herdr";
 import {
-  applyPromptUsageBump, buildPromptPlan, computePromptLayout, extractVariables, inferLang, isRowMenuBadgeHit,
+  applyPromptUsageBump, buildPromptPlan, computePromptLayout, extractVariables, findPromptMatchSnippet, inferLang, isRowMenuBadgeHit,
   mergeUndoState, nextPromptId, normalizePrompt, normalizeStore, preparePrompts,
   renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
 } from "./core.js";
@@ -95,7 +95,7 @@ export default class PromptManager extends View {
     this.detailWidth = Number(localStorage.getItem("pm.detailW")) || null;
     this.colDragging = null;
 
-    this.searchInput = InputState.new({ placeholder: "搜索标题、正文、场景、标签、ID…" });
+    this.searchInput = InputState.new({ placeholder: "全文搜索标题、正文、英文变体、备注、时机、标签、ID…" });
     this.searchInput.on("change", (_e, cx) => {
       this.query = this.searchInput.value();
       this.planCache = null;
@@ -129,20 +129,21 @@ export default class PromptManager extends View {
     if (checking()) return;
 
     this.loadStore(cx);
-    cx.timer.every(1200, (cx) => {
-      const sr = shared("prompt-manager.rev");
-      if (sr?.rev && sr.rev > this.rev) this.syncFromSharedRev(sr, cx, { fromRender: false });
-    });
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
-        if (cmd === "refresh") this.syncMagpie(cx);
-        else if (cmd === "new") this.openNewEditor(cx);
+        try {
+          if (cmd === "refresh") this.loadStore(cx);
+          else if (cmd === "new") this.openNewEditor(cx);
+        } catch {}
       }
     });
   }
 
   close() {
+    this.scroll?.release?.();
+    this.catScroll?.release?.();
+    this.detailScroll?.release?.();
     this.scroll = null;
     this.catScroll = null;
     this.detailScroll = null;
@@ -274,15 +275,6 @@ export default class PromptManager extends View {
           this.error = null;
           this.rebuildPrepared();
           if (this.detailId) this.syncVarSlots(this.byId.get(this.detailId));
-          if (data.autoImported) {
-            const ai = data.autoImported;
-            notify({
-              title: "Prompt 库已就绪",
-              body: `已自动导入 Magpie 常用 Prompt 库：${ai.prompts} 条 Prompt + ${ai.principles} 条心法 + ${ai.categories} 个场景分类`,
-              level: "success",
-              timeout: 4200,
-            });
-          }
         }
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -293,34 +285,59 @@ export default class PromptManager extends View {
     });
   }
 
-  syncMagpie(cx) {
+  importJson(cx) {
     if (this.syncing) return;
     this.syncing = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
+        const pickRes = await exec(
+          "osascript",
+          ["-e", 'POSIX path of (choose file of type {"public.json","json"} with prompt "选择要导入的 Prompt JSON 备份文件")'],
+          { timeout: 60000 },
+        ).catch(() => null);
+        const picked = String(pickRes?.stdout ?? "").trim();
+        if (!picked) return;
         const node = await findNode();
         if (!node) return;
-        const r = await exec(node, ["--no-warnings", storeScriptPath(), "sync-magpie", "--store", storeJsonPath()], { timeout: 10000 });
+        const r = await exec(node, ["--no-warnings", storeScriptPath(), "import-json", "--store", storeJsonPath(), "--in", picked], { timeout: 10000 });
         const data = JSON.parse(r.stdout || "{}");
         if (data?.ok && data.store) {
           this.store = normalizeStore(data.store);
           this.rebuildPrepared({ broadcast: true });
           if (this.detailId) this.syncVarSlots(this.byId.get(this.detailId));
           notify({
-            title: "已同步 Magpie Prompt 库",
-            body: `新增 ${data.added || 0} 条 · 合并更新 ${data.updated || 0} 条 · 已最新 ${data.skipped || 0} 条`,
+            title: "已导入 Prompt JSON",
+            body: `新增 ${data.added || 0} 条 · 合并更新 ${data.updated || 0} 条 · 跳过 ${data.skipped || 0} 条`,
             level: "success",
-            timeout: 3000,
+            timeout: 3200,
           });
         } else {
-          notify({ title: "同步未完成", body: data?.error || r.stderr || "请检查 Magpie Prompt 库状态", level: "warning" });
+          notify({ title: "导入未完成", body: data?.error || r.stderr || "请检查 JSON 文件格式", level: "warning" });
         }
       } catch (e) {
-        notify({ title: "同步失败", body: String(e?.message ?? e), level: "error" });
+        notify({ title: "导入失败", body: String(e?.message ?? e), level: "error" });
       } finally {
         this.syncing = false;
         cx.notify();
+      }
+    });
+  }
+
+  exportJson(cx) {
+    cx.spawn(async () => {
+      try {
+        const node = await findNode();
+        if (!node) return;
+        const r = await exec(node, ["--no-warnings", storeScriptPath(), "export-json", "--store", storeJsonPath()], { timeout: 8000 });
+        const data = JSON.parse(r.stdout || "{}");
+        if (data?.ok && data.path) {
+          notify({ title: "已导出 JSON 备份", body: data.path, level: "success", timeout: 3600 });
+        } else {
+          notify({ title: "导出失败", body: data?.error || "未知错误", level: "error" });
+        }
+      } catch (e) {
+        notify({ title: "导出失败", body: String(e?.message ?? e), level: "error" });
       }
     });
   }
@@ -666,8 +683,7 @@ export default class PromptManager extends View {
 
   scheduleUndoDismiss(cx) {
     const seq = ++this.undoSeq;
-    cx.spawn(async (cx) => {
-      await cx.sleep(8000);
+    cx.timer.after(8000, (cx) => {
       if (this.undoSeq === seq && this.undoBanner) {
         this.undoBanner = null;
         cx.notify();
@@ -702,8 +718,7 @@ export default class PromptManager extends View {
     const seq = ++this.armSeq;
     this.armedDelete = { items, seq };
     cx.notify();
-    cx.spawn(async (cx) => {
-      await cx.sleep(5000);
+    cx.timer.after(5000, (cx) => {
       if (this.armSeq === seq && this.armedDelete?.seq === seq) {
         this.armedDelete = null;
         cx.notify();
@@ -835,6 +850,7 @@ export default class PromptManager extends View {
     const checked = this.selectedIds.has(p.id);
     const activeMenu = this.activeMenuId === p.id;
     const isPrinciple = p.kind === "principle";
+    const matchHit = this.query ? findPromptMatchSnippet(p, this.query) : null;
     return v_flex().w_full().min_w(0).h(ROW_H).flex_none().px(10).py(7).gap(4).cursor_pointer()
       .border_b(1).border_color(t.border)
       .when(activeMenu, (e) => e.bg(tint(t.accent, "16")))
@@ -854,7 +870,8 @@ export default class PromptManager extends View {
         .when(!this.batchMode, (e) => e.child(div().flex_none().w(24).h(20).flex().items_center().justify_center().rounded(4).text_size(12).text_color(activeMenu ? t.accent : t.dim).child("⋯"))))
       .child(h_flex().w_full().min_w(0).gap(6).items_center()
         .child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(p._catLabel))
-        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(p._snippet || "(空正文)")));
+        .when(Boolean(matchHit), (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "1c")).text_size(9.5).font_medium().text_color(t.accent).child(matchHit.field)))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(matchHit ? matchHit.text : (p._snippet || "(空正文)"))));
   }
 
   // Virtual list category row renderer (ZERO inline event handlers per LINT-GPUI-4!)
@@ -926,11 +943,14 @@ export default class PromptManager extends View {
               .on_click((_e, cx) => { this.exitStackedSubView(lay.isThreePane); this.tagFilter = on ? null : tf.tag; this.planCache = null; this.scroll.scroll_to_item(0); cx.notify(); })
               .child(`#${tf.tag}`);
           })))))
-      .child(h_flex().flex_none().h(32).px(8).gap(6).items_center().border_t(1).border_color(t.border)
-        .child(h_flex().id("pm-sync-magpie").flex_1().h(22).px(6).items_center().justify_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("从 Magpie 常用 Prompt 库增量同步")
-          .on_click((_e, cx) => this.syncMagpie(cx)).child("⟳ 同步 Magpie"))
-        .child(h_flex().id("pm-export-md").h(22).px(7).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .child(h_flex().flex_none().h(32).px(8).gap(4).items_center().border_t(1).border_color(t.border)
+        .child(h_flex().id("pm-import-json").flex_1().h(22).px(5).items_center().justify_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("从本地 JSON 备份导入 Prompt（自动去重并保留本地编辑）")
+          .on_click((_e, cx) => this.importJson(cx)).child("↑ 导入 JSON"))
+        .child(h_flex().id("pm-export-json").h(22).px(6).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("导出全部 Prompt 为 JSON 备份到 Downloads（便于换机迁移）")
+          .on_click((_e, cx) => this.exportJson(cx)).child("↓ JSON"))
+        .child(h_flex().id("pm-export-md").h(22).px(6).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip("导出全部 Prompt 为 Markdown 到 Downloads")
           .on_click((_e, cx) => this.exportMarkdown(cx)).child("↓ MD")))
       .child(this.colSplitter(t, "left", lay.leftWidth));
@@ -1105,6 +1125,9 @@ export default class PromptManager extends View {
     const wide = (this.size?.width ?? 0) / zoom;
     const lay = computePromptLayout(wide, this.leftWidth, this.detailWidth);
     const { isWide, isThreePane } = lay;
+    const activeSpNow = (spaces() ?? []).find((s) => s.active) || null;
+    const activeTabNow = (activeSpNow?.tabs ?? []).find((tb) => tb.active)?.id || "";
+    const isStandaloneNow = this.standalone || Boolean(activeTabNow && (panes() ?? []).some((p) => p.tab === activeTabNow && p.mod === "prompt-manager"));
     const plan = this.getPlan();
     const { items, stats, categoryFacets } = plan;
     const detailItem = this.detailId ? (this.byId.get(this.detailId) ?? null) : null;
@@ -1147,12 +1170,15 @@ export default class PromptManager extends View {
           cx.notify();
         }).child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量")))
       .child(h_flex().id("pm-sync").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip("从 Magpie 常用 Prompt 库同步最新条目")
-        .on_click((_e, cx) => this.syncMagpie(cx))
+        .tooltip("刷新本地 Prompt 列表")
+        .on_click((_e, cx) => this.loadStore(cx))
         .child(this.syncing ? svg(CHROME("spinner")).size(12).spin(900) : div().child("↻")))
-      .when(!this.standalone, (e) => e.child(h_flex().id("pm-wide").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .when(!isStandaloneNow, (e) => e.child(h_flex().id("pm-wide").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("在宽屏独立标签页打开三栏 Prompt 工作台 (Ctrl+Cmd+K)")
-        .on_click(() => run("tabs-names.open-prompts-tab")).child(compactHeader ? "↗" : "↗ 宽屏")));
+        .on_click(() => run("tabs-names.open-prompts-tab")).child(compactHeader ? "↗" : "↗ 宽屏")))
+      .when(isStandaloneNow, (e) => e.child(h_flex().id("pm-dock-sidebar").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("关闭宽屏标签并回落到右侧边栏")
+        .on_click(() => run("tabs-names.dock-prompts")).child(compactHeader ? "↙" : "↙ 侧边栏")));
 
     const mainCol = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
       // Narrow scope & category switcher
@@ -1212,23 +1238,55 @@ export default class PromptManager extends View {
       .child(this.error && !this.store.prompts.length
         ? div().flex_1().p(14).text_size(12).text_color(t.ansi1).child(this.error)
         : items.length === 0
-          ? v_flex().flex_1().p(16).gap(6)
-            .child(div().text_size(12.5).font_medium().text_color(t.muted).child(
-              this.query
-                ? "未找到匹配的 Prompt"
-                : this.scope === "archived"
-                  ? "暂无已归档 Prompt"
-                  : this.scope === "pinned"
-                    ? "暂无已置顶 Prompt"
-                    : this.scope === "recent"
-                      ? "暂无最近常用 Prompt"
-                      : "当前分类暂无 Prompt",
-            ))
-            .child(div().text_size(11).text_color(t.dim).child(
-              this.scope === "archived"
-                ? "在任意 Prompt 的详情页或行菜单「⋯」中点击「归档」后，条目会收纳到这里并可随时恢复。"
-                : "点击右上角「+ 新建」收录新 Prompt，或点「↻」从 Magpie 库同步。",
-            ))
+          ? (() => {
+            const canExpandAll = Boolean(this.query) && (this.scope !== "all" || this.categoryId !== "__ALL__" || Boolean(this.tagFilter) || Boolean(this.langFilter));
+            const allHits = canExpandAll ? buildPromptPlan(this.prepared, { scope: "all", categoryId: "__ALL__", query: this.query }).items.length : 0;
+            const archHits = Boolean(this.query) && this.scope !== "archived"
+              ? buildPromptPlan(this.prepared, { scope: "archived", categoryId: "__ALL__", query: this.query }).items.length
+              : 0;
+            return v_flex().flex_1().p(16).gap(6)
+              .child(div().text_size(12.5).font_medium().text_color(t.muted).child(
+                this.query
+                  ? "未找到匹配的 Prompt"
+                  : this.scope === "archived"
+                    ? "暂无已归档 Prompt"
+                    : this.scope === "pinned"
+                      ? "暂无已置顶 Prompt"
+                      : this.scope === "recent"
+                        ? "暂无最近常用 Prompt"
+                        : "当前分类暂无 Prompt",
+              ))
+              .child(div().text_size(11).text_color(t.dim).child(
+                this.query
+                  ? (allHits > 0 || archHits > 0
+                    ? "当前筛选范围内无匹配，可直接扩大范围查看命中结果。"
+                    : "已全文检索标题、正文、英文变体、适用时机、何时勿用、反模式、备注与标签，均无命中。")
+                  : this.scope === "archived"
+                    ? "在任意 Prompt 的详情页或行菜单「⋯」中点击「归档」后，条目会收纳到这里并可随时恢复。"
+                    : "点击右上角「+ 新建」收录新 Prompt，或点左下角「↑ 导入 JSON」恢复备份。",
+              ))
+              .when(allHits > 0 || archHits > 0, (e) => e.child(h_flex().gap(6).flex_wrap().mt(4)
+                .when(allHits > 0, (x) => x.child(h_flex().id("pm-q-expand-all").h(24).px(9).flex_none().items_center().rounded(6).cursor_pointer().bg(tint(t.accent, "1c")).text_size(11).font_medium().text_color(t.accent).hover((s) => s.bg(tint(t.accent, "2c")))
+                  .on_click((_e, cx) => {
+                    this.scope = "all";
+                    this.categoryId = "__ALL__";
+                    this.tagFilter = null;
+                    this.langFilter = null;
+                    this.planCache = null;
+                    this.scroll.scroll_to_item(0);
+                    cx.notify();
+                  }).child(`在全部 Prompt 中搜索 (${allHits})`)))
+                .when(archHits > 0, (x) => x.child(h_flex().id("pm-q-expand-arch").h(24).px(9).flex_none().items_center().rounded(6).cursor_pointer().bg(t.raised).border_1().border_color(t.border).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => {
+                    this.scope = "archived";
+                    this.categoryId = "__ALL__";
+                    this.tagFilter = null;
+                    this.langFilter = null;
+                    this.planCache = null;
+                    this.scroll.scroll_to_item(0);
+                    cx.notify();
+                  }).child(`查看已归档命中 (${archHits})`)))));
+          })()
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
             .on_mouse_down("left", (e) => {
               this.hitMenuBadge = !this.batchMode && isRowMenuBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom);

@@ -244,14 +244,40 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
 function gitMarks(status, root, checkout = root) {
   const marks = {}, changed = {}, ignored = new Set();
   let marked = 0, rootMark;
-  if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean)) {
-    const xy = entry.slice(0, 2), relative = entry.slice(3), path = ops.under(root, relative);
-    if (xy === "!!") { if (ignored.size < TOTAL) ignored.add(path.replace(/\/$/, "")); }
-    else if (marked++ < TOTAL) {
-      const mark = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
-      marks[path] = { mark, path: relative, group: xy[1] === " " ? "staged" : "unstaged" };
-      rootMark = mix(rootMark, mark);
-      for (let dir = ops.parent(path); dir.length > root.length; dir = ops.parent(dir)) changed[dir] = mix(changed[dir], mark);
+  const raw = typeof status === "string" ? status : (status?.code === 0 ? String(status.stdout ?? "") : "");
+  if (raw && root) {
+    const entries = raw.split("\0").filter(Boolean);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      let xy = "", relative = "";
+      // Support BOTH `--porcelain=v2 -z` (remote-batch) and `--porcelain=v1 -z` (local)
+      if (entry.startsWith("1 ") || entry.startsWith("2 ") || entry.startsWith("u ")) {
+        const parts = entry.split(" ");
+        xy = (parts[1] ?? "..").replace(/\./g, " ");
+        const pathIdx = entry.startsWith("2 ") ? 9 : entry.startsWith("u ") ? 10 : 8;
+        relative = parts.slice(pathIdx).join(" ");
+        if (entry.startsWith("2 ") && i + 1 < entries.length) i++; // skip origPath field in v2 rename
+      } else if (entry.startsWith("? ")) {
+        xy = "??";
+        relative = entry.slice(2);
+      } else if (entry.startsWith("! ")) {
+        xy = "!!";
+        relative = entry.slice(2);
+      } else if (entry.length > 3 && entry[2] === " ") {
+        xy = entry.slice(0, 2);
+        relative = entry.slice(3);
+      } else {
+        continue;
+      }
+      if (!relative) continue;
+      const path = ops.under(root, relative);
+      if (xy === "!!") { if (ignored.size < TOTAL) ignored.add(path.replace(/\/$/, "")); }
+      else if (marked++ < TOTAL) {
+        const mark = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
+        marks[path] = { mark, path: relative, group: xy[1] === " " ? "staged" : "unstaged" };
+        rootMark = mix(rootMark, mark);
+        for (let dir = ops.parent(path); dir.length > root.length; dir = ops.parent(dir)) changed[dir] = mix(changed[dir], mark);
+      }
     }
   }
   return { checkout, marks, changed, ignored, rootMark };
@@ -335,23 +361,30 @@ export default class Files extends View {
     this.refresh(cx);
     // Background work: not in a check, which would leave the timer and the loop stranded.
     if (checking()) return;
-    cx.timer.every(500, cx => this.refreshIfDue(cx));
+    this._pollTimer = cx.timer.every(500, cx => {
+      if (window()?.visible === false) return;
+      this.refreshIfDue(cx);
+    });
     cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
-        if (command === "undo") this.undo(cx);
-        if (command === "focus") { this.handle.focus(); cx.notify(); }
-        if (command === "reveal") this.reveal(cx);
+        try {
+          if (command === "undo") this.undo(cx);
+          if (command === "focus") { this.handle.focus(); cx.notify(); }
+          if (command === "reveal") this.reveal(cx);
+        } catch {}
       }
     });
   }
 
   close() {
+    this._pollTimer?.cancel?.();
     if (this.other) { this.other.close?.(); return; }
     this.context?.watch?.pending?.cancel?.();
     this.doc.input?.release?.();
     this.doc.scroll?.release?.();
     this.treeScroll?.release?.();
+    this.remotePathInput?.release?.();
   }
 
   docProjKey(root = this.root, on = this.on) { return `${on ?? ""}\n${root ?? ""}`; }
@@ -428,7 +461,9 @@ export default class Files extends View {
   }
 
   async prewarmDocview(cx, cwd, items, on = null) {
-  if (!cwd || !Array.isArray(items) || !items.length) return;
+  if (this._prewarmBusy || !cwd || !Array.isArray(items) || !items.length) return;
+  this._prewarmBusy = true;
+  try {
   const fast = [], office = [];
   for (let i = 0; i < items.length && (fast.length < 16 || office.length < 8); i++) {
     const [rel, ci, , sz] = items[i];
@@ -440,11 +475,25 @@ export default class Files extends View {
   const paths = [...fast, ...office];
   if (!paths.length) return;
   const sf = `${appHome()}/data/docview/daemon.json`, root = `${appHome()}/data/docview`;
+  const fetchWithTimeout = (u, init = {}, ms = 3000) => {
+    const clean = {};
+    if (init?.method) clean.method = String(init.method);
+    if (init?.headers && typeof init.headers === "object") {
+      const h = {};
+      for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
+      clean.headers = h;
+    }
+    if (init?.body !== undefined) clean.body = init.body;
+    const req = fetch(u, clean);
+    if (!cx?.sleep || !(ms > 0)) return req;
+    req.catch(() => {});
+    return Promise.race([req, cx.sleep(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
+  };
   const readLive = async () => {
     try {
       const st = JSON.parse(await readFile(sf, "utf8"));
       if (st?.v !== 1 || !st.port || !st.token) return null;
-      const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } });
+      const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } }, 3000);
       return r.ok ? st : null;
     } catch { return null; }
   };
@@ -456,11 +505,14 @@ export default class Files extends View {
     for (let i = 0; i < 20 && !st; i++) { await cx.sleep(80); st = await readLive(); }
   }
   if (!st) return;
-  await fetch(`http://127.0.0.1:${st.port}/prewarm`, {
+  await fetchWithTimeout(`http://127.0.0.1:${st.port}/prewarm`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-docview-token": st.token },
     body: JSON.stringify({ paths }),
-  }).catch(() => {});
+  }, 5000).catch(() => {});
+  } finally {
+    this._prewarmBusy = false;
+  }
 }
 
   // Strictly asynchronous, non-blocking, SWR + two-tier cache (globalThis + disk JSON) for BOTH local & remote.
@@ -1420,7 +1472,15 @@ export default class Files extends View {
     // A menu or a dialog left something to do. Taken in a task: only one copy gets it.
     // Waits one step first, in its own scope and outside the draw: act() notifies. A second render
     // meanwhile finds nothing to take.
-    if (ops.waiting()) cx.spawn(async cx => { await cx.sleep(0); const r = ops.take(); if (r) this.act(r, cx); });
+    if (ops.waiting() && !this._opsScheduled) {
+      this._opsScheduled = true;
+      cx.spawn(async cx => {
+        await cx.sleep(0);
+        this._opsScheduled = false;
+        const r = ops.take();
+        if (r) this.act(r, cx);
+      });
+    }
     const t = theme();
     const dark = settings().dark !== false;
     const active = this.activeFile(), shown = this.shown(active);

@@ -311,13 +311,17 @@ export default class Spaces extends View {
       if (!folder || stacks.tooWide(folder, m ? "/home" : home())) continue;
       const k = JSON.stringify([m, folder]);
       if (this.finding.has(k) || now - (this.stackFiles[k]?.at ?? 0) < STACK_FIND) continue;
+      if (this.finding.size >= 3) continue;
       this.finding.add(k);
       cx.spawn(async (cx) => {
-        const found = await stacks.found(folder, m);
-        // Couldn't look (a machine away): keep what was found, and look again next time.
-        if (found) this.stackFiles[k] = { at: Date.now(), found };
-        this.finding.delete(k);
-        cx.notify();
+        try {
+          const found = await stacks.found(folder, m);
+          // Always stamp `at` (even on null/offline SSH) so unreachable hosts back off for STACK_FIND instead of hammering every 2s.
+          this.stackFiles[k] = found ? { at: Date.now(), found } : { at: Date.now(), found: this.stackFiles[k]?.found ?? null };
+        } finally {
+          this.finding.delete(k);
+          cx.notify();
+        }
       });
     }
     for (const m of on) {
@@ -371,7 +375,15 @@ export default class Spaces extends View {
     return folder && !w.machine ? { path: folder, dir: true, on: null } : null;
   }
 
+  close() {
+    for (const pending of this.watching?.values?.() ?? []) pending?.cancel?.();
+    this.watching?.clear?.();
+    this.scroll?.release?.();
+  }
+
   refreshMachines(cx) {
+    if (this._machinesBusy) return;
+    this._machinesBusy = true;
     cx.spawn(async cx => {
       try {
         const r = await hc(["machine", "ls", "--json"]);
@@ -390,7 +402,10 @@ export default class Spaces extends View {
           if (repaired) localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting));
         }
       } catch {}
-      cx.notify();
+      finally {
+        this._machinesBusy = false;
+        cx.notify();
+      }
     });
   }
 
@@ -1130,7 +1145,7 @@ export default class Spaces extends View {
         this.aim(next, cx);
       })
       .on_mouse_up("left", (_e, cx) => this.release(cx, (d) => { if (d.row === w.id) run("space.select", { id: w.id }); }))
-      .on_mouse_down("right", () => this.menu("space", { id: w.id, git: g ? (g.linked ? "linked" : "main") : null, nested: Boolean(tree), kids: tree ? [] : at.kids, open: this.project(w, g), stacks: own.map((s) => ({ ...s, acting: this.acting[s.id] ?? null })), on: w.machine ?? null, local: !w.machine }))
+      .on_mouse_down("right", () => this.menu("space", { id: w.id, git: g ? (g.linked ? "linked" : "main") : null, folder: g?.top || w.folder || null, branch: g?.branch || null, nested: Boolean(tree), kids: tree ? [] : at.kids, open: this.project(w, g), stacks: own.map((s) => ({ ...s, acting: this.acting[s.id] ?? null })), on: w.machine ?? null, local: !w.machine }))
       .child(
         h_flex()
           .gap(9)
@@ -1295,33 +1310,45 @@ export default class Spaces extends View {
     // The tasks begun here first wait `cx.sleep(0)`: out of the draw, and still this sidebar. Not
     // `await null`: that continuation waits in the job queue every mod shares and can run under
     // another mod, which would then own what it makes (a localStorage write, a task).
-    if (shared(model.CREATE)) cx.spawn(async cx => {
-      await cx.sleep(0);
-      const request = shared(model.CREATE);
-      if (!request) return;
-      setShared(model.CREATE, null);
-      const f = model.folder(model.load(), request.folder);
-      if (f && Date.now() - request.at < 10000) this.newSpaceIn(f, cx);
-    });
+    if (shared(model.CREATE) && !this._createScheduled) {
+      this._createScheduled = true;
+      cx.spawn(async cx => {
+        await cx.sleep(0);
+        this._createScheduled = false;
+        const request = shared(model.CREATE);
+        if (!request) return;
+        setShared(model.CREATE, null);
+        const f = model.folder(model.load(), request.folder);
+        if (f && Date.now() - request.at < 10000) this.newSpaceIn(f, cx);
+      });
+    }
     // The menu left a project to open. Taken in a task: only one copy gets it.
-    if (opening.waiting()) cx.spawn(async (cx) => {
-      await cx.sleep(0);
-      const r = opening.take();
-      if (!r) return;
-      const done = await external.open(r.app, r);
-      if (done.error) notify({ title: done.title, body: done.error, level: "error" });
-    });
+    if (opening.waiting() && !this._openScheduled) {
+      this._openScheduled = true;
+      cx.spawn(async (cx) => {
+        await cx.sleep(0);
+        this._openScheduled = false;
+        const r = opening.take();
+        if (!r) return;
+        const done = await external.open(r.app, r);
+        if (done.error) notify({ title: done.title, body: done.error, level: "error" });
+      });
+    }
     // The menu left a start or a stop, or a site to open.
-    if (stacks.waiting()) cx.spawn(async (cx) => {
-      await cx.sleep(0);
-      const r = stacks.take();
-      if (!r) return;
-      if (r.op === "site") {
-        if (!r.on && stacks.webUrl(r.url)) cx.open_url(r.url);
-        return;
-      }
-      this.runStacks(r.op, r.stacks, r.on ?? null, cx);
-    });
+    if (stacks.waiting() && !this._stacksScheduled) {
+      this._stacksScheduled = true;
+      cx.spawn(async (cx) => {
+        await cx.sleep(0);
+        this._stacksScheduled = false;
+        const r = stacks.take();
+        if (!r) return;
+        if (r.op === "site") {
+          if (!r.on && stacks.webUrl(r.url)) cx.open_url(r.url);
+          return;
+        }
+        this.runStacks(r.op, r.stacks, r.on ?? null, cx);
+      });
+    }
     const t = theme();
     const collapsed = narrow();
     const sp = spaces();
@@ -1345,7 +1372,11 @@ export default class Spaces extends View {
         .child(this.button(t, "space-new", "plus", "New space", () => run("space.new"))))
       .child(v_flex().id("spaces-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(4).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
-        .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
+        .on_size_change((size, cx) => {
+          if (this._listSize?.width === size.width && this._listSize?.height === size.height) return;
+          this._listSize = size;
+          if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); }
+        })
         // A drag ends where the button goes up, or when the pointer leaves the list: a release
         // elsewhere never reaches it, and must not turn the next one here into a drop.
         .on_hover((hovered, cx) => { if (!hovered && this.drag) { this.drag = null; this.over = null; cx.notify(); } })

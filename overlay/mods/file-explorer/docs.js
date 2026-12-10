@@ -1,6 +1,6 @@
 // Pure document manager engine: classification, NUL-safe rg+perl metadata scan, sort, favorites, recents, and virtual row builder.
 
-export const MAX_DOCS = 10000, RECENT_FALLBACK_LIMIT = 30, MAX_FAVS = 200, MAX_RECENTS = 50, MAX_PROJECTS = 40;
+export const MAX_DOCS = 10000, REMOTE_MAX_DOCS = 3000, REMOTE_MAX_DEPTH = 5, RECENT_FALLBACK_LIMIT = 30, MAX_FAVS = 200, MAX_RECENTS = 50, MAX_PROJECTS = 40;
 export const MIN_DIRTY_COOLDOWN_MS = 15000, STALE_TTL_MS = 120000;
 const SCAN_TIMEOUT_MS = 10000;
 export const CAT_IDS = ["md", "office", "sheet", "html", "pdf", "image"];
@@ -28,7 +28,12 @@ export const EXTERNAL_ONLY_EXT = /\.(psd|sketch|fig|ai|xd|indd|blend|key|pages|n
 export const isDocViewFile = (p) => DOCVIEW_EXT.test(String(p ?? ""));
 export const isExternalOnlyFile = (p) => EXTERNAL_ONLY_EXT.test(String(p ?? ""));
 
-export const IGNORE_DIRS = [".git", "node_modules", ".venv", "venv", "target", "dist", "build", ".next", "__pycache__", ".cache", ".Trash", ".obsidian"];
+export const IGNORE_DIRS = [
+  ".git", "node_modules", ".venv", "venv", "target", "dist", "build", ".next", "__pycache__", ".cache", ".Trash", ".obsidian",
+  "Library", "Applications", "third_party", "Pods", "DerivedData", "vendor",
+  ".nvm", ".cargo", ".npm", ".gradle", ".local", ".vscode", ".cursor", ".gemini", ".rustup", ".pyenv", ".conda",
+  "site-packages", "bower_components", "Pictures", "Movies", "Music", "Public", ".idea", "out",
+];
 
 const EXT_TO_CAT = new Map(), ALL_DOC_EXTS = [];
 for (const c of DOC_CATEGORIES) if (c.exts) for (const e of c.exts) { EXT_TO_CAT.set(e, c.id); ALL_DOC_EXTS.push(e); }
@@ -205,22 +210,37 @@ export function trimProjectStore(obj, maxProjects = MAX_PROJECTS) {
   return out;
 }
 
-export function buildScanCommand(maxDocs = MAX_DOCS) {
+export function buildScanCommand(maxDocs = MAX_DOCS, { remote = false, maxDepth = REMOTE_MAX_DEPTH } = {}) {
   const limit = Math.max(1, Number(maxDocs) || MAX_DOCS) + 1;
+  const depth = Math.max(1, Number(maxDepth) || REMOTE_MAX_DEPTH);
   const rgEx = IGNORE_DIRS.map((d) => `--glob '!${d}'`).join(" ");
   const rgExt = ALL_DOC_EXTS.map((e) => `--iglob '*.${e}'`).join(" ");
   const findPrune = IGNORE_DIRS.map((d) => `-name '${d}'`).join(" -o ");
   const findExt = ALL_DOC_EXTS.map((e) => `-iname '*.${e}'`).join(" -o ");
   const perl = `perl -0ne 'my @s=stat($_); if(@s){ print "$s[9]\\t$s[7]\\t$_\\0"; last if ++$n >= ${limit}; }'`;
-  const pyStat = `python3 -c 'import os,sys; data=sys.stdin.buffer.read().split(b"\\0"); n=0\nfor b in data:\n  if not b: continue\n  p=b.decode("utf-8","replace")\n  try: s=os.stat(p); sys.stdout.write(f"{int(s.st_mtime)}\\t{s.st_size}\\t{p}\\0"); n+=1\n  except OSError: pass\n  if n>=${limit}: break'`;
+  const pyBfs = `python3 -c 'import os,sys\nexts=set(${JSON.stringify(ALL_DOC_EXTS)})\nskip=set(${JSON.stringify(IGNORE_DIRS)})\nlim=${limit}; maxd=${depth}; out=[]; q=[(".",0,"")]\nwhile q and len(out)<lim:\n  d,dp,rel=q.pop(0)\n  try: it=os.scandir(d)\n  except OSError: continue\n  with it:\n    for e in it:\n      n=e.name\n      if n.startswith("~$"): continue\n      try:\n        if e.is_dir(follow_symlinks=False):\n          if dp<maxd and n not in skip and not (dp==0 and n.startswith(".")):\n            q.append((e.path,dp+1,rel+"/"+n if rel else n))\n        elif e.is_file(follow_symlinks=False):\n          dot=n.rfind(".")\n          if dot>0 and n[dot+1:].lower() in exts:\n            s=e.stat(follow_symlinks=False)\n            p=rel+"/"+n if rel else n\n            out.append(f"{int(s.st_mtime)}\\t{s.st_size}\\t./{p}")\n            if len(out)>=lim: break\n      except OSError: pass\nsys.stdout.buffer.write(("\\0".join(out)+("\\0" if out else "")).encode("utf-8","replace"))'`;
+  if (remote) {
+    return [
+      'PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"',
+      "if command -v python3 >/dev/null 2>&1; then",
+      `  ${pyBfs}`,
+      "elif command -v rg >/dev/null 2>&1; then",
+      `  if command -v perl >/dev/null 2>&1; then rg --files --max-depth ${depth} -0 ${rgEx} --glob '!~$*' ${rgExt} . 2>/dev/null | ${perl}`,
+      `  else rg --files --max-depth ${depth} ${rgEx} --glob '!~$*' ${rgExt} . 2>/dev/null | head -n ${limit}; fi`,
+      "else",
+      `  if command -v perl >/dev/null 2>&1; then find . -maxdepth ${depth} \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' \\( ${findExt} \\) -print0 2>/dev/null | ${perl}`,
+      `  else find . -maxdepth ${depth} \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' \\( ${findExt} \\) -print 2>/dev/null | head -n ${limit}; fi`,
+      "fi",
+    ].join("\n");
+  }
   return [
     'PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"',
     "if command -v rg >/dev/null 2>&1; then",
     `  if command -v perl >/dev/null 2>&1; then rg --files --hidden --no-ignore -0 ${rgEx} --glob '!~$*' ${rgExt} . 2>/dev/null | ${perl}`,
     `  else rg --files --hidden --no-ignore ${rgEx} --glob '!~$*' ${rgExt} . 2>/dev/null | head -n ${limit}; fi`,
     "else",
-    `  if command -v python3 >/dev/null 2>&1; then find . \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' \\( ${findExt} \\) -print0 2>/dev/null | ${pyStat}`,
-    `  elif command -v perl >/dev/null 2>&1; then find . \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' \\( ${findExt} \\) -print0 2>/dev/null | ${perl}`,
+    `  if command -v perl >/dev/null 2>&1; then find . \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' \\( ${findExt} \\) -print0 2>/dev/null | ${perl}`,
+    `  elif command -v python3 >/dev/null 2>&1; then ${pyBfs}`,
     `  else find . \\( ${findPrune} \\) -prune -o -type f ! -name '~$*' \\( ${findExt} \\) -print 2>/dev/null | head -n ${limit}; fi`,
     "fi",
   ].join("\n");
@@ -228,12 +248,14 @@ export function buildScanCommand(maxDocs = MAX_DOCS) {
 
 export async function scanDocuments(root, on, execFn, maxDocs = MAX_DOCS) {
   if (!root) return { items: [], truncated: false };
-  const res = await execFn("sh", ["-c", buildScanCommand(maxDocs), "file-explorer-docs"], { cwd: root, on: on ?? null, timeout: SCAN_TIMEOUT_MS });
+  const isRemote = Boolean(on);
+  const effMax = isRemote ? Math.min(Math.max(1, Number(maxDocs) || REMOTE_MAX_DOCS), REMOTE_MAX_DOCS) : maxDocs;
+  const res = await execFn("sh", ["-c", buildScanCommand(effMax, { remote: isRemote }), "file-explorer-docs"], { cwd: root, on: on ?? null, timeout: SCAN_TIMEOUT_MS });
   const code = res?.code ?? 0, stdout = String(res?.stdout ?? ""), stderr = String(res?.stderr ?? "").trim();
   if (code !== 0 && !(code === 1 && !stderr) && !(code === 141 && stdout.length > 0)) {
     throw new Error(stderr || `Document scan failed (exit ${code})`);
   }
-  return parseDocList(stdout, maxDocs);
+  return parseDocList(stdout, effMax);
 }
 
 // --- v2 Compact Pre-Indexed Layer (Zero-Sort Int32Array Projection + O(fav+recent) Counts + SWR) ---

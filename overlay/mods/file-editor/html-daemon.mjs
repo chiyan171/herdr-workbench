@@ -5,6 +5,7 @@ import { HTML_WIDTH, MAX_BYTES, buildHtmlCsp, clampHtmlHeight, resolveProjectPat
 const execFileAsync = promisify(execFile);
 const HC_BIN = [path.join(os.homedir(), ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc"].find((p) => fs.existsSync(p)) || "hc";
 const REMOTE_LIMIT = 8 * 1024 * 1024 - 1, READ_REMOTE = 'root=$(realpath -- "$1") && file=$(realpath -- "$2") || exit 1; case "$file" in "${root%/}/"*) ;; *) exit 1 ;; esac; [ -f "$file" ] && head -c "$3" "$file"';
+const REMOTE_META_AND_BODY = 'f=$(realpath -- "$1" 2>/dev/null || printf %s "$1"); d=$(dirname -- "$f"); r=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null || true); case "$d" in "$r"|"$r"/*) ;; *) r="$d" ;; esac; printf "%s\\0%s\\0---HERDR-BODY---\\0" "$f" "$r"; [ "$2" = "1" ] && [ -f "$f" ] && head -c "$3" "$f"';
 const MIME = { ".html": "text/html", ".htm": "text/html", ".css": "text/css", ".js": "application/javascript", ".mjs": "application/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf" };
 const rootCache = new Map();
 const realCache = new Map();
@@ -81,10 +82,63 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
     return cdpBoot;
   }
   const MAX_SESSIONS = 64;
+async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true) {
+  const rk = `${machine}\0${filePath}`;
+  const hitReal = realCache.get(rk);
+  const realFresh = hitReal && Date.now() - hitReal.at < 30000 ? hitReal.val : null;
+  if (realFresh) {
+    const dir = path.posix.dirname(realFresh);
+    const rootHit = rootCache.get(`${machine}\0${dir}`);
+    if (rootHit) {
+      const ck = `${machine}\0${rootHit}\0${realFresh}`;
+      const assetHit = remoteAssetCache.get(ck);
+      if (!wantBytes || (assetHit && Date.now() - assetHit.at < REMOTE_ASSET_TTL_MS)) {
+        return { file: realFresh, root: rootHit };
+      }
+    }
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      HC_BIN,
+      ["exec", "--on", machine, "--timeout", "8", "--", "sh", "-c", REMOTE_META_AND_BODY, "html-meta", filePath, wantBytes ? "1" : "0", String(REMOTE_LIMIT + 1)],
+      { encoding: "buffer", maxBuffer: REMOTE_LIMIT + 8192, timeout: 10000 },
+    );
+    const marker = Buffer.from("\0---HERDR-BODY---\0", "utf8");
+    const idx = stdout.indexOf(marker);
+    if (idx > 0) {
+      const head = stdout.subarray(0, idx).toString("utf8").split("\0");
+      const file = (head[0] || filePath).trim();
+      const root = (head[1] || path.posix.dirname(file)).trim();
+      const dir = path.posix.dirname(file);
+      const now = Date.now();
+      realCache.set(rk, { val: file, at: now });
+      if (realCache.size > 200) realCache.delete(realCache.keys().next().value);
+      rootCache.set(`${machine}\0${dir}`, root);
+      if (rootCache.size > 200) rootCache.delete(rootCache.keys().next().value);
+      if (wantBytes) {
+        const body = stdout.subarray(idx + marker.length);
+        if (body.length <= REMOTE_LIMIT) {
+          const ck = `${machine}\0${root}\0${file}`;
+          remoteAssetCache.delete(ck);
+          remoteAssetCache.set(ck, { buf: body, at: now });
+          if (remoteAssetCache.size > REMOTE_ASSET_MAX) remoteAssetCache.delete(remoteAssetCache.keys().next().value);
+        }
+      }
+      return { file, root };
+    }
+  } catch {}
+  const file = await resolveRemoteRealpath(filePath, machine);
+  const root = await projectRoot(file, machine);
+  return { file, root };
+}
   const makeSession = async (filePath, machine, draft, staticMode) => {
-    const file = machine ? await resolveRemoteRealpath(filePath, machine) : fs.realpathSync(filePath), root = await projectRoot(file, machine), sid = randomBytes(12).toString("hex"), tok = randomBytes(16).toString("hex");
-    const rel = path.posix.relative(root, file).split("/").map(encodeURIComponent).join("/");
-    sessions.set(sid, { file, root, machine: machine || "", draft: draft ?? null, staticMode, tok, exp: Date.now() + (staticMode ? 60000 : 900000) });
+    const { file, root } = machine
+      ? await fetchRemoteMetaAndMain(filePath, machine, draft === null || draft === undefined)
+      : (() => { const f = fs.realpathSync(filePath); return { file: f, root: null }; })();
+    const finalRoot = root ?? await projectRoot(file, machine);
+    const sid = randomBytes(12).toString("hex"), tok = randomBytes(16).toString("hex");
+    const rel = path.posix.relative(finalRoot, file).split("/").map(encodeURIComponent).join("/");
+    sessions.set(sid, { file, root: finalRoot, machine: machine || "", draft: draft ?? null, staticMode, tok, exp: Date.now() + (staticMode ? 60000 : 900000) });
     if (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
     return { sid, url: `http://${host}/s/${sid}/${rel}?__herdr_preview=${tok}` };
   };

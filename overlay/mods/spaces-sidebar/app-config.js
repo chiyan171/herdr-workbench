@@ -3,12 +3,6 @@ const DEFAULT = "default", REVEAL = "reveal";
 export const labels = { macos: "Reveal in Finder", windows: "Show in File Explorer", linux: "Show in File Manager" };
 const code = { command: "code", args: ["{repo}", "{path}"], at: ["{repo}", "--goto", "{path}:{line}:{column}"] };
 export const presets = {
-  "codebuddy-cn": { id: "codebuddy-cn", label: "CodeBuddy CN", targets: ["file", "folder"], launch: {
-    macos: [{ bundle: "com.tencent.codebuddycn", name: "CodeBuddy CN" }],
-  } },
-  "ego-lite": { id: "ego-lite", label: "ego lite", targets: ["file", "folder"], launch: {
-    macos: [{ bundle: "com.citrolabs.ego.lite", name: "ego lite" }],
-  } },
   vscode: { id: "vscode", label: "VS Code", targets: ["file", "folder"], launch: {
     macos: [code, { bundle: "com.microsoft.VSCode", name: "Visual Studio Code", repo: true }], linux: [code], windows: [code],
   } },
@@ -19,7 +13,7 @@ export const presets = {
     macos: [{ bundle: "com.apple.TextEdit", name: "TextEdit" }],
   } },
 };
-export const defaultPresetIds = ["codebuddy-cn", "ego-lite"];
+export const defaultPresetIds = ["vscode"];
 export const defaults = defaultPresetIds.map((id) => presets[id]);
 
 const words = (list) => Array.isArray(list) && list.every((s) => typeof s === "string" && s.length > 0);
@@ -29,12 +23,19 @@ export function config(text) {
   const { apps } = JSON.parse(text);
   if (!Array.isArray(apps)) throw new Error('Expected an "apps" array');
   const ids = new Set([DEFAULT, REVEAL]);
-  return apps.map((entry, i) => {
-    const preset = typeof entry === "string" && Object.hasOwn(presets, entry) ? presets[entry] : null;
+  const out = [];
+  let skippedRetired = false;
+  for (let i = 0; i < apps.length; i++) {
+    const entry = apps[i];
+    if (typeof entry === "string" && !Object.hasOwn(presets, entry)) {
+      skippedRetired = true;
+      continue;
+    }
+    const preset = typeof entry === "string" ? presets[entry] : null;
     const { id, label, targets, launch, extensions } = preset ?? entry ?? {};
     if (typeof id !== "string" || !/^[\w-]+$/.test(id) || ids.has(id)) throw new Error(`Entry ${i + 1} needs a unique app ID or a preset name`);
     ids.add(id);
-    if (preset) return preset;
+    if (preset) { out.push(preset); continue; }
     if (typeof label !== "string" || !label.trim() || !words(targets) || !targets.length || targets.some((t) => t !== "file" && t !== "folder")) {
       throw new Error(`${id} needs a label and at least one target, file or folder`);
     }
@@ -48,6 +49,7 @@ export function config(text) {
       if (typeof spec.command !== "string" || !spec.command.trim() || !words(spec.args) || (spec.at !== undefined && !words(spec.at))) throw new Error(`${id} needs a command and an arguments array for ${os}`);
       return [os, [{ command: spec.command, args: spec.args, at: spec.at }]];
     });
-    return { id, label: label.trim(), targets, extensions: extensions?.map((s) => s.toLowerCase()), launch: Object.fromEntries(plans) };
-  });
+    out.push({ id, label: label.trim(), targets, extensions: extensions?.map((s) => s.toLowerCase()), launch: Object.fromEntries(plans) });
+  }
+  return out.length === 0 && skippedRetired ? defaults : out;
 }

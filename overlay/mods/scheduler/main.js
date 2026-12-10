@@ -9,9 +9,9 @@ import {
   Scrollbar, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, setShared, settings, shared, spaces, terminals, theme,
+  appHome, checking, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, setShared, settings, shared, spaces, terminals, theme, window as app,
 } from "herdr";
-import { mkdir, readFile, unlink } from "fs/promises";
+import { readFile, unlink } from "fs/promises";
 import {
   AGENT_OPTIONS, REASONING_LEVELS, SCHEDULE_PRESETS, SESSION_MODES, WEEKDAY_LABELS,
   agentInfo, buildInteractiveResumeArgv, computeNextRuns, describeSchedule,
@@ -48,40 +48,57 @@ async function findNode() {
   return cachedNode;
 }
 
+function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
+  const opts = {};
+  if (init?.method) opts.method = String(init.method);
+  if (init?.headers && typeof init.headers === "object") {
+    const h = {};
+    for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
+    opts.headers = h;
+  }
+  if (init?.body !== undefined) opts.body = init.body;
+  const req = fetch(url, opts);
+  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
+  if (!sleeper || !(ms > 0)) return req;
+  req.catch(() => {});
+  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
+}
+
 function shouldRetryDaemonError(e) {
   const code = e?.httpStatus;
+  const msg = String(e?.message ?? e ?? "");
+  if (/host task limit|timeout|timed out|abort/i.test(msg)) return false;
   return !code || code === 401;
 }
 
-async function readLiveDaemon() {
+async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
     if (st?.v !== 1 || !st.port || !st.token) return null;
-    const r = await fetch(`http://127.0.0.1:${st.port}/health`, {
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, {
       headers: { "x-sched-token": st.token },
-    });
+    }, 3000, sleepFn);
     return r.ok ? st : null;
   } catch { return null; }
 }
 
 let daemonBoot = null;
 async function ensureDaemon(sleepFn) {
-  const live = await readLiveDaemon();
+  const live = await readLiveDaemon(sleepFn);
   if (live) return live;
   if (!daemonBoot) {
     daemonBoot = (async () => {
       const node = await findNode();
       if (!node) throw new Error("未找到 Node.js，无法启动定时任务守护进程");
-      await mkdir(dataRoot(), { recursive: true });
       await exec(
         "sh",
-        ["-c", 'nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "sched-boot", node, daemonScript(), stateFile(), dataRoot()],
+        ["-c", 'mkdir -p "$4" && nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "sched-boot", node, daemonScript(), stateFile(), dataRoot()],
         { timeout: 5000 },
       );
-      for (let i = 0; i < 40; i++) {
-        const ok = await readLiveDaemon();
+      for (let i = 0; i < 30; i++) {
+        const ok = await readLiveDaemon(sleepFn);
         if (ok) return ok;
-        if (sleepFn) await sleepFn(60);
+        if (sleepFn) { try { await sleepFn(80); } catch { break; } }
       }
       throw new Error("scheduler-daemon 启动超时");
     })().finally(() => { daemonBoot = null; });
@@ -100,7 +117,7 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(payload ?? {});
     }
-    const r = await fetch(`http://127.0.0.1:${st.port}${ep}`, init);
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, init, 5000, sleepFn);
     const d = await r.json().catch(() => ({}));
     if (!r.ok) {
       const err = new Error(d?.error || `HTTP ${r.status}`);
@@ -110,7 +127,7 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
     return d;
   } catch (e) {
     if (retry && shouldRetryDaemonError(e)) {
-      await unlink(stateFile()).catch(() => {});
+      if (e?.httpStatus === 401) await unlink(stateFile()).catch(() => {});
       return daemonReq(method, ep, payload, false, sleepFn);
     }
     throw e;
@@ -258,37 +275,35 @@ export default class SchedulerView extends View {
     if (checking()) return;
 
     this.refresh(cx);
-    cx.timer.every(5000, (cx) => this.refresh(cx, { silent: true }));
+    this._pollTimer = cx.timer.every(5000, (cx) => {
+      if (app()?.visible === false) return;
+      this.refresh(cx, { silent: true });
+    });
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
-        if (cmd === "refresh") this.refresh(cx);
-        else if (cmd === "new") this.openNewEditor(cx);
+        try {
+          if (cmd === "refresh") this.refresh(cx);
+          else if (cmd === "new") this.openNewEditor(cx);
+        } catch {}
       }
     });
   }
 
   close() {
-    this.listScroll = null;
-    this.runsScroll = null;
-    this.edJobSearch = null;
-    this.edName = null;
-    this.edPrompt = null;
-    this.edCwd = null;
-    this.edWindows = null;
-    this.edStep = null;
-    this.edTimes = null;
-    this.edDays = null;
-    this.edOnce = null;
-    this.edCron = null;
-    this.edPrecheck = null;
-    this.edModelCustom = null;
+    this._pollTimer?.cancel?.();
+    for (const h of [
+      this.listScroll, this.runsScroll, this.edJobSearch, this.edName, this.edPrompt,
+      this.edCwd, this.edWindows, this.edStep, this.edTimes, this.edDom, this.edOnce,
+      this.edCron, this.edPrecheck, this.edModelCustom, this.edExtra, this.edSessSearch, this.edMaxTurns,
+    ]) {
+      h?.release?.();
+    }
   }
 
   scheduleUndoDismiss(cx) {
     const seq = (this.undoSeq = (this.undoSeq || 0) + 1);
-    cx.spawn(async (cx) => {
-      await cx.sleep(8000);
+    cx.timer.after(8000, (cx) => {
       if (this.undoSeq === seq && this.undoJob) {
         this.undoJob = null;
         cx.notify();
@@ -297,7 +312,8 @@ export default class SchedulerView extends View {
   }
 
   refresh(cx, { silent = false } = {}) {
-    if (checking()) return;
+    if (checking() || this._refreshing) return;
+    this._refreshing = true;
     cx.spawn(async (cx) => {
       if (!silent) { this.loading = true; this.error = null; cx.notify(); }
       let changed = !silent;
@@ -334,6 +350,7 @@ export default class SchedulerView extends View {
       } catch (e) {
         if (!silent || !this.jobs.length) { this.error = String(e?.message ?? e); changed = true; }
       } finally {
+        this._refreshing = false;
         this.loading = false;
         if (changed) cx.notify();
       }
@@ -1181,9 +1198,10 @@ export default class SchedulerView extends View {
     const zoom = Number(settings()?.zoom) || 1;
     const wide = (this.size?.width ?? 0) / zoom;
     const isWide = wide >= WIDE_MIN;
-    if (!this.standalone) {
-      const activeSp = (spaces() ?? []).find((s) => s.active) || null;
-      const activeTabId = (activeSp?.tabs ?? []).find((tb) => tb.active)?.id || "";
+    const activeSp = (spaces() ?? []).find((s) => s.active) || null;
+    const activeTabId = (activeSp?.tabs ?? []).find((tb) => tb.active)?.id || "";
+    const isStandaloneNow = this.standalone || Boolean(activeTabId && (panes() ?? []).some((p) => p.tab === activeTabId && p.mod === "scheduler"));
+    if (!isStandaloneNow) {
       const hostContextKey = `${activeSp?.id || ""}\0${activeTabId}\0${activeSpaceFolder()}`;
       if (this.lastHostContextKey && hostContextKey !== this.lastHostContextKey && !isWide && this.scope === "project" && this.view === "runs") {
         this.view = "list";
@@ -1219,9 +1237,12 @@ export default class SchedulerView extends View {
         .on_click((_e, cx) => this.openNewEditor(cx)).child(compactHeader ? "+" : "+ 新建"))
       .child(h_flex().id("sc-ref").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => this.refresh(cx)).child(this.loading ? svg(CHROME("spinner")).size(12).spin(900) : "↻"))
-      .when(!this.standalone, (e) => e.child(h_flex().id("sc-wide").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .when(!isStandaloneNow, (e) => e.child(h_flex().id("sc-wide").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("在宽屏独立标签页打开（左右双栏编辑与日志）")
-        .on_click(() => run("tabs-names.open-scheduler-tab")).child(compactHeader ? "↗" : "↗ 宽屏")));
+        .on_click(() => run("tabs-names.open-scheduler-tab")).child(compactHeader ? "↗" : "↗ 宽屏")))
+      .when(isStandaloneNow, (e) => e.child(h_flex().id("sc-dock-sidebar").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("关闭宽屏标签并回落到右侧边栏")
+        .on_click(() => run("tabs-names.dock-scheduler")).child(compactHeader ? "↙" : "↙ 侧边栏")));
 
     const listPane = v_flex().relative().when(isWide, (e) => e.flex_none().w(curLeftW).h_full().border_r(1).border_color(this.colDragging ? t.accent : t.border)).when(!isWide, (e) => e.flex_1().h_full()).min_w(0).min_h(0)
       .child(h_flex().flex_none().px(8).py(5).gap(4).items_center().border_b(1).border_color(t.border)
@@ -1260,7 +1281,7 @@ export default class SchedulerView extends View {
           cx.notify();
         })));
 
-    const rightPane = this.view === "edit" ? this.editorPane(t, isWide) : this.runsPane(t, isWide);
+    const rightPane = isWide ? (this.view === "edit" ? this.editorPane(t, true) : this.runsPane(t, true)) : null;
 
     return v_flex().id("scheduler").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)

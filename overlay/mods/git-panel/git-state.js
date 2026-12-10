@@ -41,7 +41,7 @@ export function resolveWorkspaceLocation({
   const sameMachine = on === spaceMachine;
   const cwd = isLayoutTerminal
     ? (focused?.cwd || (sameMachine ? terminalFolder(space, null, panesArr) || space?.folder : null) || null)
-    : (pane?.cwd || (focusInSpace ? focused?.cwd : null) || terminalFolder(space, pane?.tab ?? (focusInSpace ? focused?.tab : null), panesArr) || space?.folder || null);
+    : (pane?.cwd || (!pane?.mod && focusInSpace ? focused?.cwd : null) || terminalFolder(space, pane?.tab ?? (focusInSpace ? focused?.tab : null), panesArr) || space?.folder || null);
   const at = { cwd, on };
   if (pane && !pane.mod && cwd && sameMachine) {
     heldByTab?.set?.(pane.tab, at);
