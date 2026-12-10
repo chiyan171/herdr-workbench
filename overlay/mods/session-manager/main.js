@@ -12,13 +12,13 @@ import { readFile } from "fs/promises";
 import { runRemotePython } from "./remote-exec.js";
 import {
   agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, canDeleteSession,
-  canReconnectLiveTerminal, cleanSessionTitle, collectSessionsForProjects, collectVisibleSessionKeys,
+  canReconnectLiveTerminal, captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectVisibleSessionKeys,
   computeSessionLayout, detectLiveSessionIds, extractTerminalMachine, formatRelativeTime,
   groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
   mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine,
   partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, prepareSessions,
-  projectLabel, reconcileLiveTerminals, resolveActiveProjectDir, resolveRestoreTarget,
-  resolveSessionTitle, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey,
+  projectLabel, reconcileLiveTerminals, recordSessionOrigin, resolveActiveProjectDir, resolveRestoreTarget,
+  resolveSessionOriginView, resolveSessionTitle, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey,
 } from "./core.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -46,6 +46,8 @@ if (!(cacheState.machineInFlight instanceof Map)) cacheState.machineInFlight = n
 if (!(cacheState.diskHydratedMachines instanceof Set)) cacheState.diskHydratedMachines = new Set();
 if (!(cacheState.pinnedTermLinks instanceof Map)) cacheState.pinnedTermLinks = new Map();
 if (!(cacheState.optimisticTabTitles instanceof Map)) cacheState.optimisticTabTitles = new Map();
+if (!cacheState.spaceOrigins || typeof cacheState.spaceOrigins !== "object") cacheState.spaceOrigins = {};
+if (typeof cacheState.spaceOriginsLoaded !== "boolean") cacheState.spaceOriginsLoaded = false;
 if (typeof cacheState.ts !== "number") cacheState.ts = 0;
 if (typeof cacheState.source !== "string") cacheState.source = "";
 if (typeof cacheState.diskLoaded !== "boolean") cacheState.diskLoaded = false;
@@ -124,6 +126,7 @@ async function findHb() {
 
 const cachePath = () => `${appHome()}/data/session-manager/cache.json`;
 const overridesPath = () => `${appHome()}/data/session-manager/overrides.json`;
+const spaceOriginsPath = () => `${appHome()}/data/session-manager/space-origins.json`;
 const parkedPath = () => `${appHome()}/data/session-park/parked.json`;
 
 function syncByMachineCache(sessions) {
@@ -330,6 +333,10 @@ export default class SessionManager extends View {
     this.sessionsByKey = new Map(this.prepared.map((s) => [sessionItemKey(s), s]));
     this.knownIdSet = new Set(this.prepared.map((s) => liveSessionKey(s.machine, s.id)));
     this.tabIdBySessionId = rec.tabIdBySessionId;
+    this.spaceIdBySessionId = rec.spaceIdBySessionId;
+    if (cacheState.spaceOriginsLoaded) {
+      this.syncSessionOrigins(rec.spaceIdBySessionId);
+    }
     // If detailKey was pointing to a synthetic live:<addr> that just promoted to a real disk session, migrate seamlessly
     if (this.detailKey && !this.sessionsByKey.has(this.detailKey)) {
       const mLive = /:live:(.+)$/.exec(this.detailKey);
@@ -371,6 +378,57 @@ export default class SessionManager extends View {
       }
     }
     return s;
+  }
+
+  persistSpaceOrigins() {
+    if (checking() || !cacheState.spaceOriginsLoaded) return;
+    writeTextFile(
+      spaceOriginsPath(),
+      JSON.stringify({ version: 1, origins: cacheState.spaceOrigins }, null, 2) + "\n",
+      null,
+    ).catch(() => {});
+  }
+
+  syncSessionOrigins(spaceIdBySessionId = null) {
+    if (!cacheState.spaceOriginsLoaded) return;
+    const { origins, changed } = captureLiveSessionOrigins({
+      sessions: this.prepared ?? [],
+      spaceIdBySessionId: spaceIdBySessionId ?? this.spaceIdBySessionId,
+      spacesList: spaces() ?? [],
+      foldersModel: shared("space.folders"),
+      existingOrigins: cacheState.spaceOrigins,
+      homeDir: home(),
+      nowMs: Date.now(),
+    });
+    if (changed) {
+      cacheState.spaceOrigins = origins;
+      this.persistSpaceOrigins();
+    }
+  }
+
+  setOriginSpace(session, spaceId, cx, { force = false } = {}) {
+    if (!session || !spaceId || spaceId === "__NEW__") return false;
+    const m = normalizeMachine(session.machine);
+    const effHome = m ? (session.remote_home || cacheState.remoteHomes.get(m) || "") : home();
+    const { origins, changed } = recordSessionOrigin({
+      session,
+      spaceId,
+      spacesList: spaces() ?? [],
+      foldersModel: shared("space.folders"),
+      existingOrigins: cacheState.spaceOrigins,
+      homeDir: effHome,
+      nowMs: Date.now(),
+      force,
+    });
+    if (!changed) return false;
+    cacheState.spaceOrigins = origins;
+    if (cacheState.spaceOriginsLoaded) this.persistSpaceOrigins();
+    if (force) {
+      const view = resolveSessionOriginView(origins[sessionItemKey(session)], spaces() ?? [], shared("space.folders"), effHome);
+      notify({ title: "会话管理", body: `已将原属位置更新为「${view.label}」`, level: "info", timeout: 2400 });
+      cx?.notify?.();
+    }
+    return true;
   }
 
   setScope(next) {
@@ -568,6 +626,17 @@ export default class SessionManager extends View {
         this.parkedDb = JSON.parse(rawParked);
       } catch { this.parkedDb = null; }
 
+      // Load space-origins.json BEFORE first capture so disk-pinned origins always take precedence
+      if (!cacheState.spaceOriginsLoaded) {
+        try {
+          const rawOrig = JSON.parse(await readFile(spaceOriginsPath(), "utf8"));
+          if (rawOrig?.origins && typeof rawOrig.origins === "object") {
+            cacheState.spaceOrigins = { ...cacheState.spaceOrigins, ...rawOrig.origins };
+          }
+        } catch {}
+        cacheState.spaceOriginsLoaded = true;
+      }
+
       // Tier 2: fast disk cache hydration (<5ms) for local + any connected remote machines
       const remoteList = (machines() ?? []).filter((m) => m && m.name);
       let hydrated = false;
@@ -708,7 +777,10 @@ export default class SessionManager extends View {
     try { this.spaceSearchInput.set_value(""); } catch {}
     this.detailScroll?.scroll_to_item?.(0);
     const spaceItems = this.getSpacePickerItems(session.directory, session.machine);
-    this.targetSpaceId = pickDefaultTargetSpaceId(spaceItems);
+    const sMachine = normalizeMachine(session.machine);
+    const effHome = sMachine ? (session.remote_home || cacheState.remoteHomes.get(sMachine) || "") : home();
+    const originView = resolveSessionOriginView(cacheState.spaceOrigins?.[key], spaces() ?? [], shared("space.folders"), effHome);
+    this.targetSpaceId = pickDefaultTargetSpaceId(spaceItems, originView.exists ? originView.spaceId : null);
     this.loadDetailWithPrefetch(session, rows, cx);
     cx.notify();
   }
@@ -828,6 +900,8 @@ export default class SessionManager extends View {
         return;
       }
       if (target.action === "tab.new") {
+        // Record origin ONLY for previously unrecorded legacy sessions; never overwrite an existing origin Space A!
+        this.setOriginSpace(session, target.spaceId, cx, { force: false });
         run("space.select", { id: target.spaceId });
         run("tab.new", { space: target.spaceId, folder: dir, argv, name: target.name });
       } else {
@@ -1772,8 +1846,10 @@ export default class SessionManager extends View {
     const { name: projName, tidy } = projectLabel(s.directory, effHome);
     const detail = getDetailCached(s);
     const spaceItems = this.getSpacePickerItems(s.directory, sMachine);
+    const originRec = cacheState.spaceOrigins?.[sessionItemKey(s)] || null;
+    const originView = resolveSessionOriginView(originRec, spaces() ?? [], shared("space.folders"), effHome);
     const validTarget = this.targetSpaceId === "__NEW__" || spaceItems.some((x) => x.id === this.targetSpaceId);
-    const selectedSpaceId = validTarget ? this.targetSpaceId : pickDefaultTargetSpaceId(spaceItems);
+    const selectedSpaceId = validTarget ? this.targetSpaceId : pickDefaultTargetSpaceId(spaceItems, originView.exists ? originView.spaceId : null);
     const selectedSpace = selectedSpaceId === "__NEW__" ? null : spaceItems.find((x) => x.id === selectedSpaceId) || null;
     const sq = this.spaceQuery.trim().toLowerCase();
     const filteredSpaces = sq
@@ -1819,6 +1895,30 @@ export default class SessionManager extends View {
           .child(div().text_size(12).font_semibold().text_color(t.foreground).child("恢复对话到指定 Space"))
           .child(div().flex_1())
           .child(div().px(6).h(17).flex().items_center().rounded(8).bg(t.background).text_size(10).text_color(t.muted).child(`共 ${spaceItems.length} 个${sMachine ? ` ${sMachine}` : "本地"} Space`)))
+        // Remembered origin sidebar Folder + Space banner (origin-pinned: never overwritten by accidental restore)
+        .child(h_flex().id("sm-d-origin").w_full().min_w(0).px(8).py(5).gap(6).items_center().rounded(7).border_1()
+          .when(originView.recorded && originView.exists, (e) => e.bg(tint(t.accent, "10")).border_color(tint(t.accent, "38")))
+          .when(originView.recorded && !originView.exists, (e) => e.bg(tint(t.ansi3, "12")).border_color(tint(t.ansi3, "40")))
+          .when(!originView.recorded, (e) => e.bg(t.background).border_color(t.border))
+          .child(div().flex_none().text_size(10.5).font_semibold()
+            .text_color(originView.recorded ? (originView.exists ? t.accent : t.ansi3) : t.dim)
+            .child("原属位置"))
+          .child(div().flex_1().min_w(0).truncate().text_size(11)
+            .font_medium()
+            .text_color(originView.recorded ? t.foreground : t.dim)
+            .child(originView.recorded
+              ? (originView.exists ? originView.label : `${originView.label}（原 Space 已不存在）`)
+              : "未记录（运行或恢复一次后自动记住）"))
+          .when(originView.recorded && originView.exists && selectedSpaceId !== originView.spaceId, (e) => e.child(div().id("sm-d-origin-back").flex_none().px(6).h(18).flex().items_center().rounded(5).cursor_pointer()
+            .bg(tint(t.accent, "20")).text_size(10).font_medium().text_color(t.accent).hover((h) => h.bg(tint(t.accent, "32")))
+            .tooltip(`切回原属 Space：${originView.label}`)
+            .on_click((_e, cx) => { this.targetSpaceId = originView.spaceId; cx.notify(); })
+            .child("回到原属")))
+          .when(Boolean(selectedSpace) && (!originView.recorded || !originView.exists || selectedSpace.id !== originView.spaceId) && !s._liveOnly, (e) => e.child(div().id("sm-d-origin-set").flex_none().px(6).h(18).flex().items_center().rounded(5).cursor_pointer()
+            .bg(t.background).border_1().border_color(t.border).text_size(10).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
+            .tooltip(`手动将原属位置设为「${selectedSpace.groupName ? `${selectedSpace.groupName} / ` : ""}${selectedSpace.name}」`)
+            .on_click((_e, cx) => this.setOriginSpace(s, selectedSpace.id, cx, { force: true }))
+            .child(originView.recorded ? "改归属" : "设为原属"))))
         .when(isLive, (e) => {
           const liveBusy = liveTerm ? isTerminalBusy(liveTerm) : false;
           const canOfferReconnect = Boolean(!s._liveOnly && Array.isArray(s.resume_command) && s.resume_command.length > 0);
@@ -1871,6 +1971,7 @@ export default class SessionManager extends View {
                   .border_color(on ? t.accent : t.border).bg(on ? t.accent : t.background)
                   .text_size(8).text_color(t.background).child(on ? "✓" : ""))
                 .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(on ? t.foreground : t.muted).child(sp.name))
+                .when(originView.recorded && originView.spaceId === sp.id, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "26")).border_1().border_color(tint(t.accent, "50")).text_size(9.5).font_semibold().text_color(t.accent).child("原属")))
                 .when(sp.matchedDir, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "1e")).text_size(9.5).text_color(t.accent).child("同目录")))
                 .when(sp.active, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.ansi2, "1c")).text_size(9.5).text_color(t.ansi2).child("当前")));
             }))))

@@ -10,8 +10,10 @@ import {
   buildProjectFacets,
   buildSessionRows,
   buildShellResumeArgv,
+  buildSpaceOriginLookup,
   buildSpacePickerItems,
   canReconnectLiveTerminal,
+  captureLiveSessionOrigins,
   collectCandidateTitles,
   collectSessionsForProjects,
   collectVisibleSessionKeys,
@@ -40,8 +42,10 @@ import {
   planRemoteMachineSync,
   prepareSessions,
   reconcileLiveTerminals,
+  recordSessionOrigin,
   resolveActiveProjectDir,
   resolveRestoreTarget,
+  resolveSessionOriginView,
   resolveSessionTitle,
   shouldAutoRefreshSessions,
   terminalStatusState,
@@ -1829,4 +1833,174 @@ test("SM25: shouldAutoRefreshSessions 150-step fuzz and 4-surface rename sync ho
   assert.ok(smSrc.includes("pinnedLinks: cacheState.pinnedTermLinks"), "rebuildPrepared must pass pinnedLinks into reconcileLiveTerminals");
   assert.ok(smSrc.includes("optimisticTabTitles: cacheState.optimisticTabTitles"), "rebuildPrepared must pass optimisticTabTitles into reconcileLiveTerminals");
   assert.ok(smSrc.includes("当前标签页"), "detailPanel must highlight active tab session to prevent same-dir confusion");
+});
+
+// SM26 [I-SESSION-ORIGIN-PINNED]: Remembered sidebar Folder + Space origin survives wrong restores, tracks renames, and drives default pre-selection
+test("SM26: origin Space tracking is write-once across 200 wrong-Space fuzz steps, tracks Space/Folder renames, and prioritizes origin on restore", () => {
+  const rng = makeRng(202612109);
+  const homeDir = "/home/demo";
+  const sharedDir = "/home/demo/records";
+  const baseSpaces = [
+    { id: "sp-env", name: "软件和环境配置相关", folder: sharedDir, machine: null, active: false, tabs: [{ id: "tb-env", name: "env" }] },
+    { id: "sp-jump", name: "跳板机", folder: sharedDir, machine: null, active: false, tabs: [{ id: "tb-jump", name: "跳板机-2222" }] },
+    { id: "sp-ops", name: "内网维护", folder: sharedDir, machine: null, active: true, tabs: [{ id: "tb-ops", name: "ops" }] },
+    { id: "sp-daily", name: "日常琐事", folder: sharedDir, machine: null, active: false, tabs: [{ id: "tb-daily", name: "daily" }] },
+    { id: "sp-remote", name: "build-box", folder: "/home/remote/work", machine: "build-box", active: false, tabs: [{ id: "tb-rem", name: "rem" }] },
+  ];
+  const foldersModel = {
+    root: [
+      { id: "fd-rec", name: "Records", folded: false, on: null, spaces: ["sp-env", "sp-jump", "sp-ops", "sp-daily"] },
+      "sp-remote",
+    ],
+    projects: {},
+  };
+
+  // 1. reconcileLiveTerminals populates spaceIdBySessionId for both tab-linked & label-fallback terminals
+  const sessJump = { id: "sess-jump-1", agent: "antigravity", machine: "", directory: sharedDir, title: "跳板机-2222 文件传输管理" };
+  const sessRemote = { id: "sess-rem-1", agent: "codex", machine: "build-box", directory: "/home/remote/work", title: "远端任务" };
+  const sessLabelOnly = { id: "sess-lbl-1", agent: "claude", machine: "", directory: sharedDir, title: "标签回退" };
+  const rec = reconcileLiveTerminals({
+    sessions: [sessJump, sessRemote, sessLabelOnly],
+    terminalsList: [
+      { address: "t1", state: "live", cwd: sharedDir, foreground: { argv: ["agy", "--conversation", "sess-jump-1"] } },
+      { address: "build-box/t9", state: "live", cwd: "/home/remote/work", foreground: { argv: ["codex", "resume", "sess-rem-1"] } },
+      { address: "t3", state: "live", cwd: sharedDir, labels: { "herdr.space": "sp-daily" }, foreground: { argv: ["claude", "--resume", "sess-lbl-1"] } },
+    ],
+    panesList: [
+      { pane: "p1", tab: "tb-jump", terminal: "t1" },
+      { pane: "p2", tab: "tb-rem", terminal: "build-box/t9" },
+    ],
+    spacesList: baseSpaces,
+    homeDir,
+    includeRemote: true,
+  });
+  assert.equal(rec.spaceIdBySessionId.get("sess-jump-1"), "sp-jump");
+  assert.equal(rec.spaceIdBySessionId.get("build-box:sess-rem-1"), "sp-remote");
+  assert.equal(rec.spaceIdBySessionId.get("sess-lbl-1"), "sp-daily");
+
+  // 2. First capture records Folder + Space for live sessions (and skips _liveOnly synthetic sessions)
+  const cap1 = captureLiveSessionOrigins({
+    sessions: [sessJump, sessRemote, sessLabelOnly, { id: "live:t99", agent: "antigravity", machine: "", _liveOnly: true }],
+    spaceIdBySessionId: rec.spaceIdBySessionId,
+    spacesList: baseSpaces,
+    foldersModel,
+    existingOrigins: {},
+    homeDir,
+    nowMs: 1000,
+  });
+  assert.equal(cap1.changed, true);
+  const kJump = sessionItemKey(sessJump);
+  assert.equal(cap1.origins[kJump].spaceId, "sp-jump");
+  assert.equal(cap1.origins[kJump].spaceName, "跳板机");
+  assert.equal(cap1.origins[kJump].folderName, "Records");
+  assert.equal(cap1.origins[sessionItemKey(sessRemote)].spaceId, "sp-remote");
+  assert.equal(cap1.origins[sessionItemKey(sessRemote)].folderName, "");
+  assert.equal(cap1.origins["antigravity:live:t99"], undefined, "synthetic _liveOnly must never be persisted as origin");
+
+  // 3. 200-round fuzz: accidental restore or running in OTHER Spaces B NEVER overwrites original Space A!
+  let origins = cap1.origins;
+  const wrongSpaceIds = ["sp-env", "sp-ops", "sp-daily"];
+  for (let i = 0; i < 200; i++) {
+    const wrongId = wrongSpaceIds[Math.floor(rng() * wrongSpaceIds.length)];
+    // Attempt via live capture (as if restored wrongly into wrongId and now running there)
+    const liveAttempt = captureLiveSessionOrigins({
+      sessions: [sessJump],
+      spaceIdBySessionId: new Map([["sess-jump-1", wrongId]]),
+      spacesList: baseSpaces,
+      foldersModel,
+      existingOrigins: origins,
+      homeDir,
+      nowMs: 2000 + i,
+    });
+    assert.equal(liveAttempt.origins[kJump].spaceId, "sp-jump", `round ${i}: live capture in wrong Space ${wrongId} must NEVER overwrite origin sp-jump`);
+    assert.equal(liveAttempt.changed, false);
+
+    // Attempt via openSession restore (force=false)
+    const restoreAttempt = recordSessionOrigin({
+      session: sessJump,
+      spaceId: wrongId,
+      spacesList: baseSpaces,
+      foldersModel,
+      existingOrigins: origins,
+      homeDir,
+      nowMs: 3000 + i,
+      force: false,
+    });
+    assert.equal(restoreAttempt.origins[kJump].spaceId, "sp-jump", `round ${i}: restore into ${wrongId} with force=false must NEVER overwrite origin`);
+    assert.equal(restoreAttempt.changed, false);
+    origins = liveAttempt.origins;
+  }
+
+  // 4. Priority 0 pre-selection: even though sp-ops is active AND matches sharedDir, origin sp-jump wins!
+  const pickerItems = buildSpacePickerItems(baseSpaces, foldersModel, sharedDir, homeDir, "");
+  assert.equal(pickDefaultTargetSpaceId(pickerItems), "sp-ops", "without origin, active matchedDir Space wins");
+  assert.equal(pickDefaultTargetSpaceId(pickerItems, "sp-jump"), "sp-jump", "with recorded origin sp-jump, origin MUST beat active matchedDir Space");
+
+  // 5. Renaming Space A or moving Space A to another sidebar Folder refreshes display without losing spaceId
+  const renamedSpaces = baseSpaces.map((s) => (s.id === "sp-jump" ? { ...s, name: "跳板机-主力" } : s));
+  const movedFolders = {
+    root: [
+      { id: "fd-rec", name: "Records", folded: false, on: null, spaces: ["sp-env", "sp-ops", "sp-daily"] },
+      { id: "fd-infra", name: "基础运维", folded: false, on: null, spaces: ["sp-jump"] },
+    ],
+    projects: {},
+  };
+  const viewRenamed = resolveSessionOriginView(origins[kJump], renamedSpaces, movedFolders, homeDir);
+  assert.equal(viewRenamed.recorded, true);
+  assert.equal(viewRenamed.exists, true);
+  assert.equal(viewRenamed.label, "基础运维 / 跳板机-主力");
+  const refreshed = captureLiveSessionOrigins({
+    sessions: [],
+    spaceIdBySessionId: new Map(),
+    spacesList: renamedSpaces,
+    foldersModel: movedFolders,
+    existingOrigins: origins,
+    homeDir,
+  });
+  assert.equal(refreshed.changed, true);
+  assert.equal(refreshed.origins[kJump].spaceId, "sp-jump");
+  assert.equal(refreshed.origins[kJump].folderName, "基础运维");
+  assert.equal(refreshed.origins[kJump].spaceName, "跳板机-主力");
+
+  // 6. Deleted origin Space: resolveSessionOriginView reports exists=false with saved label, picker falls back safely
+  const withoutJump = baseSpaces.filter((s) => s.id !== "sp-jump");
+  const viewGone = resolveSessionOriginView(refreshed.origins[kJump], withoutJump, movedFolders, homeDir);
+  assert.equal(viewGone.recorded, true);
+  assert.equal(viewGone.exists, false);
+  assert.equal(viewGone.label, "基础运维 / 跳板机-主力");
+  const pickerAfterDel = buildSpacePickerItems(withoutJump, movedFolders, sharedDir, homeDir, "");
+  assert.equal(pickDefaultTargetSpaceId(pickerAfterDel, "sp-jump"), "sp-ops");
+
+  // 7. Legacy unrecorded session records on first restore (force=false), and explicit re-home works with force=true
+  const legacySess = { id: "legacy-1", agent: "claude", machine: "", directory: sharedDir };
+  const firstRec = recordSessionOrigin({
+    session: legacySess,
+    spaceId: "sp-env",
+    spacesList: baseSpaces,
+    foldersModel,
+    existingOrigins: origins,
+    homeDir,
+    force: false,
+  });
+  assert.equal(firstRec.changed, true);
+  assert.equal(firstRec.origins[sessionItemKey(legacySess)].spaceId, "sp-env");
+  const forcedRehome = recordSessionOrigin({
+    session: legacySess,
+    spaceId: "sp-daily",
+    spacesList: baseSpaces,
+    foldersModel,
+    existingOrigins: firstRec.origins,
+    homeDir,
+    force: true,
+  });
+  assert.equal(forcedRehome.changed, true);
+  assert.equal(forcedRehome.origins[sessionItemKey(legacySess)].spaceId, "sp-daily");
+  assert.equal(buildSpaceOriginLookup(baseSpaces, foldersModel, homeDir).get("sp-jump").folderName, "Records");
+
+  // 8. Host UI contract assertions
+  const smSrc = fs.readFileSync(new URL("../overlay/mods/session-manager/main.js", import.meta.url), "utf8");
+  assert.ok(smSrc.includes("space-origins.json"), "main.js must persist origins to space-origins.json");
+  assert.ok(smSrc.includes('id("sm-d-origin")'), "detail recovery card must render sm-d-origin banner");
+  assert.ok(smSrc.includes("cacheState.spaceOriginsLoaded"), "main.js must guard persistence until disk origins are loaded");
+  assert.ok(smSrc.includes('this.setOriginSpace(session, target.spaceId, cx, { force: false })'), "openSession must record origin write-once (force: false)");
 });

@@ -467,10 +467,15 @@ export function buildSpacePickerItems(spacesList = [], foldersModel = null, sess
 }
 
 // Default target Space selection priority:
-// 1) Active local Space matching session dir, 2) First local Space matching session dir,
-// 3) Currently active local Space, 4) First local Space, 5) "__NEW__".
-export function pickDefaultTargetSpaceId(spaceItems = []) {
+// 0) Recorded origin Space (if still present in spaceItems),
+// 1) Active Space matching session dir, 2) First Space matching session dir,
+// 3) Currently active Space, 4) First Space, 5) "__NEW__".
+export function pickDefaultTargetSpaceId(spaceItems = [], originSpaceId = null) {
   const list = Array.isArray(spaceItems) ? spaceItems : [];
+  if (originSpaceId) {
+    const orig = list.find((x) => x && x.id === originSpaceId);
+    if (orig) return orig.id;
+  }
   const matchedActive = list.find((x) => x && x.matchedDir && x.active);
   if (matchedActive) return matchedActive.id;
   const matched = list.find((x) => x && x.matchedDir);
@@ -478,6 +483,180 @@ export function pickDefaultTargetSpaceId(spaceItems = []) {
   const active = list.find((x) => x && x.active);
   if (active) return active.id;
   return list[0]?.id || "__NEW__";
+}
+
+// Build O(1) lookup from spaceId -> { spaceId, spaceName, folderId, folderName, machine }
+// using live spaces() + shared("space.folders").
+export function buildSpaceOriginLookup(spacesList = [], foldersModel = null, homeDir = "") {
+  const folderBySpaceId = new Map();
+  const root = Array.isArray(foldersModel?.root) ? foldersModel.root : [];
+  for (let i = 0; i < root.length; i++) {
+    const entry = root[i];
+    if (!entry || typeof entry !== "object") continue;
+    const fId = String(entry.id || "").trim();
+    const fName = String(entry.name || "").trim();
+    const ids = Array.isArray(entry.spaces) ? entry.spaces : [];
+    for (let j = 0; j < ids.length; j++) {
+      const sid = String(ids[j] || "").trim();
+      if (sid && !folderBySpaceId.has(sid)) {
+        folderBySpaceId.set(sid, { folderId: fId, folderName: fName });
+      }
+    }
+  }
+  const byId = new Map();
+  for (let i = 0; i < (spacesList?.length ?? 0); i++) {
+    const sp = spacesList[i];
+    if (!sp?.id) continue;
+    const sid = String(sp.id);
+    const machine = normalizeMachine(sp.machine);
+    const dir = normalizeDir(sp.folder);
+    const spaceName = String(sp.name || "").trim() || projectLabel(dir, homeDir).name || sid;
+    const f = folderBySpaceId.get(sid) || null;
+    byId.set(sid, {
+      spaceId: sid,
+      spaceName,
+      folderId: f?.folderId || "",
+      folderName: f?.folderName || "",
+      machine,
+    });
+  }
+  return byId;
+}
+
+// Capture origin Space + sidebar Folder for live sessions.
+// Invariant (Origin-Pinned):
+// - If a session has NO recorded origin yet, capture its current live Space & Folder.
+// - If a session ALREADY has a recorded origin A, NEVER overwrite A with a different Space B
+//   (prevents accidental wrong-Space restores from corrupting the remembered origin).
+// - If A still exists in live spaces, keep A's display snapshot (spaceName/folderId/folderName) fresh.
+export function captureLiveSessionOrigins({
+  sessions = [],
+  spaceIdBySessionId = null,
+  spacesList = [],
+  foldersModel = null,
+  existingOrigins = {},
+  homeDir = "",
+  nowMs = Date.now(),
+} = {}) {
+  const prev = existingOrigins && typeof existingOrigins === "object" ? existingOrigins : {};
+  const next = { ...prev };
+  let changed = false;
+  const lookup = buildSpaceOriginLookup(spacesList, foldersModel, homeDir);
+
+  // 1) Keep live display names/folders fresh for already-recorded origins whose Space still exists
+  for (const [k, rec] of Object.entries(prev)) {
+    if (!rec || typeof rec !== "object" || !rec.spaceId) continue;
+    const liveSp = lookup.get(rec.spaceId);
+    if (!liveSp) continue;
+    if (
+      rec.spaceName !== liveSp.spaceName
+      || (rec.folderId || "") !== liveSp.folderId
+      || (rec.folderName || "") !== liveSp.folderName
+    ) {
+      next[k] = {
+        ...rec,
+        spaceName: liveSp.spaceName,
+        folderId: liveSp.folderId,
+        folderName: liveSp.folderName,
+      };
+      changed = true;
+    }
+  }
+
+  // 2) Record first-seen origin for live persisted sessions that have no origin yet
+  if (spaceIdBySessionId instanceof Map && spaceIdBySessionId.size > 0) {
+    for (let i = 0; i < (sessions?.length ?? 0); i++) {
+      const s = sessions[i];
+      if (!s || !s.id || s._liveOnly) continue;
+      const itemKey = sessionItemKey(s);
+      if (!itemKey || next[itemKey]?.spaceId) continue;
+      const lk = liveSessionKey(s.machine, s.id);
+      const sid = spaceIdBySessionId.get(lk) || (!normalizeMachine(s.machine) ? spaceIdBySessionId.get(s.id) : null);
+      if (!sid) continue;
+      const info = lookup.get(sid);
+      if (!info) continue;
+      next[itemKey] = {
+        spaceId: info.spaceId,
+        spaceName: info.spaceName,
+        folderId: info.folderId,
+        folderName: info.folderName,
+        machine: info.machine,
+        recordedAt: nowMs,
+      };
+      changed = true;
+    }
+  }
+
+  return { origins: next, changed };
+}
+
+// Record origin Space for a session (write-once unless force=true for explicit user re-home).
+export function recordSessionOrigin({
+  session,
+  spaceId,
+  spacesList = [],
+  foldersModel = null,
+  existingOrigins = {},
+  homeDir = "",
+  nowMs = Date.now(),
+  force = false,
+} = {}) {
+  const prev = existingOrigins && typeof existingOrigins === "object" ? existingOrigins : {};
+  if (!session || !session.id || session._liveOnly || !spaceId || spaceId === "__NEW__") {
+    return { origins: prev, changed: false };
+  }
+  const key = sessionItemKey(session);
+  if (!key) return { origins: prev, changed: false };
+  if (!force && prev[key]?.spaceId) {
+    return { origins: prev, changed: false };
+  }
+  const lookup = buildSpaceOriginLookup(spacesList, foldersModel, homeDir);
+  const info = lookup.get(String(spaceId));
+  if (!info) return { origins: prev, changed: false };
+  const cur = prev[key];
+  if (
+    cur
+    && cur.spaceId === info.spaceId
+    && cur.spaceName === info.spaceName
+    && (cur.folderId || "") === info.folderId
+    && (cur.folderName || "") === info.folderName
+  ) {
+    return { origins: prev, changed: false };
+  }
+  return {
+    origins: {
+      ...prev,
+      [key]: {
+        spaceId: info.spaceId,
+        spaceName: info.spaceName,
+        folderId: info.folderId,
+        folderName: info.folderName,
+        machine: info.machine,
+        recordedAt: nowMs,
+      },
+    },
+    changed: true,
+  };
+}
+
+// Resolve a recorded origin into live display state for the detail recovery card.
+export function resolveSessionOriginView(origin, spacesList = [], foldersModel = null, homeDir = "") {
+  if (!origin || typeof origin !== "object" || !origin.spaceId) {
+    return { recorded: false, exists: false, spaceId: "", spaceName: "", folderName: "", label: "" };
+  }
+  const lookup = buildSpaceOriginLookup(spacesList, foldersModel, homeDir);
+  const live = lookup.get(String(origin.spaceId)) || null;
+  const spaceName = live ? live.spaceName : (String(origin.spaceName || "").trim() || String(origin.spaceId));
+  const folderName = live ? live.folderName : String(origin.folderName || "").trim();
+  const label = folderName ? `${folderName} / ${spaceName}` : spaceName;
+  return {
+    recorded: true,
+    exists: Boolean(live),
+    spaceId: String(origin.spaceId),
+    spaceName,
+    folderName,
+    label,
+  };
 }
 
 // Group ordered Space picker items by their left-sidebar folder name while preserving 100% of items.
@@ -997,6 +1176,7 @@ export function reconcileLiveTerminals({
     if (p?.terminal) paneByTerm.set(String(p.terminal), p);
   }
   const tabById = new Map();
+  const spaceIdByTabId = new Map();
   for (let i = 0; i < (spacesList?.length ?? 0); i++) {
     const sp = spacesList[i];
     for (let j = 0; j < (sp?.tabs?.length ?? 0); j++) {
@@ -1010,12 +1190,14 @@ export function reconcileLiveTerminals({
         }
       }
       tabById.set(tb.id, eff);
+      if (sp?.id) spaceIdByTabId.set(tb.id, String(sp.id));
     }
   }
 
   const liveMap = new Map();
   const liveTabTitles = new Map();
   const tabIdBySessionId = new Map();
+  const spaceIdBySessionId = new Map();
   const matchedAddrs = new Set();
   const claimedKeys = new Set();
   const liveAddrs = new Set();
@@ -1041,6 +1223,11 @@ export function reconcileLiveTerminals({
       if (!arr) { arr = []; tabIdBySessionId.set(liveKey, arr); }
       if (!arr.includes(tb.id)) arr.push(tb.id);
       if (tb.named && tb.name && !liveTabTitles.has(liveKey)) liveTabTitles.set(liveKey, tb.name);
+      const sid = spaceIdByTabId.get(tb.id);
+      if (sid && !spaceIdBySessionId.has(liveKey)) spaceIdBySessionId.set(liveKey, sid);
+    }
+    if (!spaceIdBySessionId.has(liveKey) && term.labels?.["herdr.space"]) {
+      spaceIdBySessionId.set(liveKey, String(term.labels["herdr.space"]));
     }
   };
 
@@ -1197,7 +1384,7 @@ export function reconcileLiveTerminals({
     }
   }
 
-  return { sessions: list, liveMap, liveTabTitles, tabIdBySessionId };
+  return { sessions: list, liveMap, liveTabTitles, tabIdBySessionId, spaceIdBySessionId };
 }
 
 // Resolve active project root directory for `scope === "project"` (Rule 1A):
