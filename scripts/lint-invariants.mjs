@@ -738,6 +738,7 @@ for (const modName of mods) {
     if (entry.endsWith(".js")) {
       for (const v of checkNextCommandGuards(src, rel)) fail(v.file, v.line, v.rule, v.msg);
       for (const v of checkVirtualListInlineHandlers(src, rel)) fail(v.file, v.line, v.rule, v.msg);
+      for (const v of checkUnguardedRenderSpawn(src, rel)) fail(v.file, v.line, v.rule, v.msg);
     }
     for (const v of checkFetchTimeoutGuards(src, rel)) fail(v.file, v.line, v.rule, v.msg);
   }
@@ -858,6 +859,15 @@ if (/\bthis\.hovered\b|\bhovered\s*\?\s*this\.button/.test(pnMainSrc)) {
   fail(pnMainRel, 1, "LINT-UI-PANE-CONTROLS", "pane-names/main.js must not gate split/zoom/close buttons on hover state (causes layout shift)");
 }
 
+// LINT-DOC-1: Keep root AGENTS.md minimal (<= 600 bytes) — enforce invariants in lints/tests, not prose
+const agentsPath = path.join(REPO_ROOT, "AGENTS.md");
+if (fs.existsSync(agentsPath)) {
+  const agentsBytes = fs.statSync(agentsPath).size;
+  if (agentsBytes > 600) {
+    fail("AGENTS.md", 1, "LINT-DOC-1", `AGENTS.md is ${agentsBytes} B (> 600 B budget); convert enforceable rules into lints/tests instead of adding prose`);
+  }
+}
+
 // LINT-GPUI-8: InputState.new / TextareaState.new / EditorState.new MUST NEVER run synchronously during render()
 for (const modName of mods) {
   const modDir = path.join(MODS_DIR, modName);
@@ -920,8 +930,8 @@ export function checkInstallScriptInvariants(src, rel = "install.sh") {
   if (src.includes("NODE_CANDIDATES")) {
     found.push({ file: rel, line: lineAt(src, src.indexOf("NODE_CANDIDATES")), rule: "LINT-PORTABLE-3", msg: "Do not mutate installed mod JS source via NODE_CANDIDATES regex; use data/herdr-workbench/runtime-env.json + dynamic findNode()" });
   }
-  if (src.includes("rsync ") && (!src.includes('--exclude="settings.json"') || !src.includes('--exclude="keys.json"'))) {
-    found.push({ file: rel, line: lineAt(src, src.indexOf("rsync ")), rule: "LINT-PORTABLE-3", msg: "install.sh rsync must exclude settings.json & keys.json and merge non-destructively via scripts/install-lib.mjs" });
+  if (src.includes("rsync ") && (!src.includes("rsync -rc") || !src.includes('--exclude="settings.json"') || !src.includes('--exclude="keys.json"'))) {
+    found.push({ file: rel, line: lineAt(src, src.indexOf("rsync ")), rule: "LINT-PORTABLE-3", msg: "install.sh must use rsync -rc (prevents unnecessary hot-reloads) and exclude settings.json & keys.json" });
   }
   if (src.includes("find_bin()") && !src.includes(".nvm/versions/node")) {
     found.push({ file: rel, line: lineAt(src, src.indexOf("find_bin()")), rule: "LINT-PORTABLE-3", msg: "install.sh find_bin() must probe NVM/fnm/Volta/mise/asdf node paths for minimal-PATH shells" });
@@ -963,6 +973,49 @@ export function checkFetchTimeoutGuards(src, rel = "<inline>") {
   return [{ file: rel, line: m ? lineAt(src, m.index) : 1, rule: "LINT-TASK-2", msg: `${rel} must guard fetch() calls with Promise.race / fetchWithTimeout / AbortController` }];
 }
 
+// Repo-wide LINT-TASK-4 pure checker: forbid top-level unguarded cx.spawn() directly in render()
+// (must be inside an if/state-change guard or deferred event callback to prevent QuickJS 1024 host-task leaks).
+export function checkUnguardedRenderSpawn(src, rel = "<inline>") {
+  const found = [];
+  for (const rm of src.matchAll(/\n  render\s*\([^)]*\)\s*\{/g)) {
+    const start = rm.index + rm[0].length;
+    const nextMethod = src.slice(start).search(/\n  (?:async\s+)?[a-zA-Z_][a-zA-Z0-9_]*\s*\(/);
+    const body = nextMethod >= 0 ? src.slice(start, start + nextMethod) : src.slice(start);
+    const stripped = stripDeferredCalls(body, { keepSpawn: true });
+    // Track brace depth inside render() body; depth === 0 means unconditional top-level statement in render()
+    let depth = 0, inStr = null, esc = false;
+    for (let i = 0; i < stripped.length; i++) {
+      const ch = stripped[i];
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (ch === "\\") { esc = true; continue; }
+        if (ch === inStr) inStr = null;
+        continue;
+      }
+      if (ch === "/" && stripped[i + 1] === "/") {
+        while (i < stripped.length && stripped[i] !== "\n") i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") { inStr = ch; continue; }
+      if (ch === "{") { depth++; continue; }
+      if (ch === "}") { depth = Math.max(0, depth - 1); continue; }
+      if (depth === 0 && ch === "c" && stripped.startsWith("cx.spawn(", i)) {
+        const lineStart = stripped.lastIndexOf("\n", i) + 1;
+        const linePrefix = stripped.slice(lineStart, i);
+        if (!/\bif\s*\(/.test(linePrefix) && !/&&\s*$/.test(linePrefix.trimEnd())) {
+          found.push({
+            file: rel,
+            line: lineAt(src, start + i),
+            rule: "LINT-TASK-4",
+            msg: "Unconditional cx.spawn() at top level of render() causes QuickJS 1024 host-task leaks; guard with state-change/single-flight check or move to init()/event handler",
+          });
+        }
+      }
+    }
+  }
+  return found;
+}
+
 // Repo-wide LINT-GPUI-4 pure checker: inspect 5th arg (rangeFn) of every v_virtual_list() call for inline event handlers
 export function checkVirtualListInlineHandlers(src, rel = "<inline>") {
   const found = [];
@@ -986,8 +1039,8 @@ export function checkVirtualListInlineHandlers(src, rel = "<inline>") {
 
 // Pure checker for LINT-GPUI-8: walks synchronous class method call graph from render()
 // while ignoring deferred event/async callbacks (.on_*, .on, cx.spawn, cx.timer, (e, cx) => / cx => handlers).
-function isDeferredDotCall(name) {
-  return name === "on" || name === "spawn" || name === "timer" || name.startsWith("on_");
+function isDeferredDotCall(name, keepSpawn = false) {
+  return name === "on" || (!keepSpawn && name === "spawn") || name === "timer" || name.startsWith("on_");
 }
 
 function skipBalanced(body, startIdx, openCh, closeCh) {
@@ -1008,7 +1061,7 @@ function skipBalanced(body, startIdx, openCh, closeCh) {
   return n;
 }
 
-function stripDeferredCalls(body) {
+function stripDeferredCalls(body, { keepSpawn = false } = {}) {
   let out = "";
   let i = 0;
   const n = body.length;
@@ -1016,7 +1069,7 @@ function stripDeferredCalls(body) {
     // 1. Deferred method calls: .on_*(...), .on(...), .spawn(...), .timer(...)
     if (body[i] === ".") {
       const m = /^\.([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(/.exec(body.slice(i));
-      if (m && isDeferredDotCall(m[1])) {
+      if (m && isDeferredDotCall(m[1], keepSpawn)) {
         const end = skipBalanced(body, i + m[0].length - 1, "(", ")");
         out += body.slice(i, end).replace(/[^\n]/g, " ");
         i = end;

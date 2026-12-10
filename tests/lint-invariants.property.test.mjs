@@ -14,6 +14,7 @@ import {
   checkNextCommandGuards,
   checkRenderStateCreation,
   checkUnguardedJsonParse,
+  checkUnguardedRenderSpawn,
   checkVirtualListInlineHandlers,
   findUnguardedJsonParse,
   runLint,
@@ -258,6 +259,29 @@ test("LINT-TASK-1 / LINT-TASK-2 / LINT-GPUI-4 / LINT-PORTABLE-3: repo-wide check
   const goodVlist = `v_virtual_list("id", n, 24, i => String(i), r => items.map(x => div().child(x.name)))`;
   assert.equal(checkVirtualListInlineHandlers(badVlist, "overlay/mods/x/main.js").length, 1);
   assert.deepEqual(checkVirtualListInlineHandlers(goodVlist, "overlay/mods/x/main.js"), []);
+
+  // LINT-TASK-4: unconditional top-level cx.spawn() in render() rejected; guarded or event-handler cx.spawn() allowed
+  const badRenderSpawn = `
+export default class Bad {
+  render(cx) {
+    cx.spawn(async () => { await fetch("http://127.0.0.1:9"); });
+    return div();
+  }
+}
+`;
+  const goodRenderSpawn = `
+export default class Good {
+  render(cx) {
+    if (!this._booted) {
+      this._booted = true;
+      cx.spawn(async () => { await this.load(); });
+    }
+    return div().on_click((_e, cx) => cx.spawn(async () => {}));
+  }
+}
+`;
+  assert.equal(checkUnguardedRenderSpawn(badRenderSpawn, "overlay/mods/x/main.js").length, 1);
+  assert.deepEqual(checkUnguardedRenderSpawn(goodRenderSpawn, "overlay/mods/x/main.js"), []);
 
   // LINT-PORTABLE-3: find_bin() without nvm and hardcoded herdr-app check subset rejected
   const badInstall = `
