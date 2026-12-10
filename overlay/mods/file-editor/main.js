@@ -46,7 +46,7 @@ import { formatShortcut } from "./shortcut.js";
 import { scanMarkdownImages } from "./markdown-images.mjs";
 import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { classifyTarget, findTerminalBrowser, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
+import { classifyTarget, findTerminalBrowser, resolveExternalOpenCommand, resolveRevealInFinderCommand, resolveWebOpenRoute, revealInFinderLabel } from "./link-router.js";
 
 const MOD = "file-editor";
 // The pane's name while it shows no file.
@@ -1161,6 +1161,7 @@ export default class FileEditor extends View {
     // What it asks, it asks on the tab's side: the keyboard goes there.
     this.enter(d.side);
     if (action === "reveal-in-files") return this.revealInFiles(d);
+    if (action === "reveal-in-finder") return this.revealInFinder(d);
     if (action === "copy-path") return this.copyDocPath(d, false, cx);
     if (action === "copy-rel-path") return this.copyDocPath(d, true, cx);
     if (action === "split-right" || action === "split-down") return this.send(d, action === "split-down" ? "down" : "right", cx);
@@ -1352,6 +1353,19 @@ export default class FileEditor extends View {
     }
   }
 
+  revealInFinder(d) {
+    if (!d?.path) return;
+    if (d.on) {
+      notify({ title: revealInFinderLabel(app()?.platform), body: "远程 SSH 文件请使用「在 Files 中定位」", level: "info", timeout: 2400 });
+      return;
+    }
+    const cmd = resolveRevealInFinderCommand(d.path, app()?.platform || "macos");
+    if (!cmd) return;
+    exec(cmd.command, cmd.args, { timeout: 5000 }).then((r) => {
+      if (r.code !== 0) notify({ title: `${revealInFinderLabel(app()?.platform)} 失败`, body: r.stderr?.trim() || `exit ${r.code}`, level: "error" });
+    }, (e) => notify({ title: `${revealInFinderLabel(app()?.platform)} 失败`, body: String(e?.message ?? e), level: "error" }));
+  }
+
   // A key command (keys.json), or a button here.
   command(name, cx) {
     const side = this.cur, d = this.doc(), f = side.find;
@@ -1364,6 +1378,7 @@ export default class FileEditor extends View {
       return;
     }
     if (name === "reveal" || name === "reveal-in-files") return this.revealInFiles(d);
+    if (name === "reveal-in-finder") return this.revealInFinder(d);
     if (name === "copy-path") return this.copyDocPath(d, false, cx);
     if (name === "copy-rel-path") return this.copyDocPath(d, true, cx);
     if (name === "open-external" && d?.path) return this.openExternalFile(d, cx);
@@ -1581,6 +1596,7 @@ export default class FileEditor extends View {
     items.splice(1, 0,
       ["toggle-pin", d.pinned ? "Unpin" : "Pin", !d.of],
       ["reveal-in-files", "在 Files 中定位", Boolean(d?.path)],
+      ["reveal-in-finder", revealInFinderLabel(app()?.platform), Boolean(d?.path && !d?.on)],
       ["copy-path", "复制绝对路径", Boolean(d?.path)],
       ["copy-rel-path", "复制相对路径", Boolean(d?.path)],
     );
@@ -1686,6 +1702,7 @@ export default class FileEditor extends View {
     const does = name => cx => { this.enter(side); this.command(name, cx); };
     if (d?.path) {
       out.push(this.button(t, `fe-reveal-${k}`, "定位", "打开 Files 侧边栏并定位此文件", does("reveal-in-files")));
+      if (!d.on) out.push(this.button(t, `fe-finder-${k}`, "Finder", revealInFinderLabel(app()?.platform), does("reveal-in-finder")));
       out.push(this.button(t, `fe-copy-abs-${k}`, "绝对路径", `复制绝对路径: ${d.path}`, does("copy-path")));
       out.push(this.button(t, `fe-copy-rel-${k}`, "相对路径", "复制相对于当前项目目录的路径", does("copy-rel-path")));
       out.push(this.button(t, `fe-open-ext-${k}`, "外部打开", `用系统默认软件打开 ${d.name}`, does("open-external")));

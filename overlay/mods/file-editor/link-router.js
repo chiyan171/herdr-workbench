@@ -500,3 +500,25 @@ export async function findTerminalBrowser(execFn) {
   cachedTbBin = r?.code === 0 && r.stdout?.trim() ? r.stdout.trim() : null;
   return cachedTbBin;
 }
+
+export function revealInFinderLabel(platform = "macos") {
+  if (platform === "windows") return "Show in File Explorer";
+  if (platform === "linux") return "Show in File Manager";
+  return "Reveal in Finder";
+}
+
+export function resolveRevealInFinderCommand(filePath, platform = "macos") {
+  const raw = typeof filePath === "string" ? filePath.trim() : "";
+  if (!raw || raw.includes("\0")) return null;
+  if (platform === "windows") {
+    const winPath = raw.replace(/\//g, "\\");
+    return { command: "explorer.exe", args: [`/select,${winPath}`] };
+  }
+  if (platform === "linux") {
+    const clean = raw.replace(/\/+$/, "");
+    const slash = clean.lastIndexOf("/");
+    const dir = slash > 0 ? clean.slice(0, slash) : "/";
+    return { command: "xdg-open", args: [dir] };
+  }
+  return { command: "open", args: ["-R", raw] };
+}

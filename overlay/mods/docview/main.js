@@ -1,13 +1,13 @@
 // DocView: instant Office/PDF/spreadsheet preview pane for Herdr Desktop.
 import { View, div } from "gpui-kit";
 import { Editor, EditorState, Scrollbar, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
-import { checking, exec, focused, hc, layout, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder } from "herdr";
+import { checking, exec, focused, hc, layout, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder, window as app } from "herdr";
 import { resolveTargetMachine, shouldApplyExactUpgrade, shouldConsumeOpen } from "./core.js";
 import { address, baseName, cachedPageSync, extension, invalidateStat, isAbsolute, join, loadPreview, loadXlsxSheet, localCopy, openLocal, pageOf, pageText, pagesOf, saveToDownloads, statFile, thumbsOf } from "./engine.js";
 import { SheetView } from "./sheetview.js";
 import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { autolinkMarkdown, classifyTarget, findTerminalBrowser, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
+import { autolinkMarkdown, classifyTarget, findTerminalBrowser, resolveExternalOpenCommand, resolveRevealInFinderCommand, resolveWebOpenRoute, revealInFinderLabel } from "./link-router.js";
 
 function webTabName(url) {
   try {
@@ -263,6 +263,17 @@ export default class DocView extends View {
       });
       return;
     }
+    if (action === "finder") {
+      if (file.on) {
+        notify({ title: revealInFinderLabel(app()?.platform), body: "远程 SSH 文件请使用「定位」或「Download」", level: "info", timeout: 2400 });
+        return;
+      }
+      const c = resolveRevealInFinderCommand(file.path, app()?.platform || "macos");
+      if (c) exec(c.command, c.args, { timeout: 5000 }).then((r) => {
+        if (r.code !== 0) notify({ title: `${revealInFinderLabel(app()?.platform)} 失败`, body: r.stderr?.trim() || `exit ${r.code}`, level: "error" });
+      }, (e) => notify({ title: `${revealInFinderLabel(app()?.platform)} 失败`, body: String(e?.message ?? e), level: "error" }));
+      return;
+    }
     if (this.busy) return;
     this.busy = action; cx.notify();
     cx.spawn(async (cx) => {
@@ -448,6 +459,7 @@ export default class DocView extends View {
         .child(div().flex_1().min_w(0).truncate().font_semibold().child(name))
         .when(Boolean(this.file), (el) => el.child(this.btn("dv-refresh", "↻", (cx) => this.act("refresh", cx), t, false, "刷新预览"))
           .child(this.btn("dv-reveal", "定位", (cx) => this.act("reveal", cx), t, false, "在 Files 侧边栏定位"))
+          .when(!this.file?.on, (d) => d.child(this.btn("dv-finder", "Finder", (cx) => this.act("finder", cx), t, false, revealInFinderLabel(app()?.platform))))
           .child(this.btn("dv-copy", "绝对路径", (cx) => this.act("copy", cx), t, false, "复制绝对路径"))
           .child(this.btn("dv-copy-rel", "相对路径", (cx) => this.act("copy-rel", cx), t, false, "复制相对路径"))
           .child(this.btn("dv-open", this.busy === "open" ? "打开中…" : "外部打开", (cx) => this.act("open", cx), t, false, "用系统默认应用打开"))

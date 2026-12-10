@@ -724,6 +724,20 @@ printf '\\n%s:END\\n' "$B"`;
       this.whole = !this.whole;
       cx.spawn(async (cx) => { await this.open(cx, false); cx.notify(); });
     } else if (name === "edit") this.edit();
+    else if (name === "reveal-finder") this.revealInFinder();
+  }
+
+  revealInFinder() {
+    const f = this.file();
+    if (!f || !this.req?.root || this.req.on || f.mark === "D") return;
+    const full = `${this.req.root.replace(/\/+$/, "")}/${String(f.path).replace(/^\/+/, "")}`;
+    const plat = app()?.platform || "macos";
+    const [command, args] = plat === "windows"
+      ? ["explorer.exe", [`/select,${full.replace(/\//g, "\\")}`]]
+      : plat === "linux"
+        ? ["xdg-open", [full.replace(/\/+$/, "").slice(0, Math.max(1, full.replace(/\/+$/, "").lastIndexOf("/"))) || "/"]]
+        : ["open", ["-R", full]];
+    exec(command, args, { timeout: 5000 }).catch(() => {});
   }
 
   pickFile() {
@@ -938,6 +952,7 @@ printf '\\n%s:END\\n' "$B"`;
         .child(this.button(t, "gd-prev", CHROME("chevron-left"), "The previous file (K)", "prev"))
         .child(this.button(t, "gd-next", CHROME("chevron-right"), "The next file (J)", "next")))
       .when(f.mark !== "D", (e) => e.child(this.button(t, "gd-edit", ICON("edit"), "Open the file in the editor (O)", "edit")))
+      .when(f.mark !== "D" && !this.req?.on, (e) => e.child(this.button(t, "gd-finder", null, "Reveal in Finder", "reveal-finder", { label: "Finder" })))
       .when(Boolean(this.doc?.hunks.length), (e) => e.child(this.button(t, "gd-wrap", null,
         this.wrap ? "Turn off line wrapping" : "Wrap long lines to fit the pane", "wrap", { label: "Wrap", on: this.wrap })))
       .child(this.button(t, "gd-viewed", CHROME("check"), viewed ? "Viewed: click to take the mark back (V)" : "Mark as viewed, and go to the next file (V)", "viewed", { label: "Viewed", on: viewed }));

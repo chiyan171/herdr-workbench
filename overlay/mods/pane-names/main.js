@@ -14,7 +14,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { appHome, checking, exec, focused, home, layout, notify, panes, props, readTextFile, run, setShared, shared, spaces, theme } from "herdr";
+import { appHome, checking, exec, focused, home, layout, notify, panes, props, readTextFile, run, setShared, shared, spaces, theme, window as app } from "herdr";
 // names: a made-up folder, branch and name while shared `names.hidden` is on.
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
@@ -167,6 +167,19 @@ export default class Pane extends View {
     setShared("file-explorer.reveal", { tab: tabId || null, path: html.path, on: html.on ?? null, at: Date.now() });
     run("layout.select", { stack: "panel-body", child: "files" });
     run("layout.show", { id: "panel" });
+  }
+
+  revealHtmlInFinder(html) {
+    if (!html?.path || html.on) return;
+    const plat = app()?.platform || "macos";
+    const [command, args] = plat === "windows"
+      ? ["explorer.exe", [`/select,${html.path.replace(/\//g, "\\")}`]]
+      : plat === "linux"
+        ? ["xdg-open", [html.path.replace(/\/+$/, "").slice(0, Math.max(1, html.path.replace(/\/+$/, "").lastIndexOf("/"))) || "/"]]
+        : ["open", ["-R", html.path]];
+    exec(command, args, { timeout: 5000 }).then((r) => {
+      if (r.code !== 0) notify({ title: "Reveal in Finder 失败", body: r.stderr?.trim() || `exit ${r.code}`, level: "error" });
+    }, (e) => notify({ title: "Reveal in Finder 失败", body: String(e?.message ?? e), level: "error" }));
   }
 
   copyHtmlPath(html, space, relative, cx) {
@@ -336,6 +349,8 @@ export default class Pane extends View {
       .when(Boolean(paneHtml), el => el
         .child(this.actionPill(t, `reveal-active-html-${pane}`, "定位", "mods/file-explorer/reveal.svg", false,
           `在 Files 侧边栏中定位 ${paneHtml.path.split("/").pop()}`, () => this.revealHtmlInFiles(paneHtml, p.tab)))
+        .when(!paneHtml.on, x => x.child(this.actionPill(t, `reveal-html-finder-${pane}`, "Finder", "mods/file-explorer/open.svg", false,
+          `Reveal in Finder: ${paneHtml.path.split("/").pop()}`, () => this.revealHtmlInFinder(paneHtml))))
         .child(this.actionPill(t, `copy-html-abs-${pane}`, "绝对路径", "mods/files/file.svg", false,
           `复制绝对路径: ${paneHtml.path}`, (_e, cx) => this.copyHtmlPath(paneHtml, space, false, cx)))
         .child(this.actionPill(t, `copy-html-rel-${pane}`, "相对路径", "mods/files/file.svg", false,

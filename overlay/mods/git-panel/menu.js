@@ -222,6 +222,8 @@ function rows(m) {
         : { label: "Stage", icon: "plus", act: ask({ op: "stage", paths: [m.path], expect: here }) });
     }
     if (m.mark !== "D") out.push({ label: "Open in Editor", icon: "edit", act: ask({ op: "edit", path: m.path }) });
+    if (m.mark !== "D") out.push({ label: "在 Files 中定位", icon: "folder", act: ask({ op: "reveal-file", path: m.path }) });
+    if (!m.on && m.mark !== "D") out.push({ label: "Reveal in Finder", icon: "open", act: ask({ op: "reveal-finder", path: m.path }) });
     out.push(copy("Copy Path", m.path));
     const discardFile = m.work && !m.staged && m.mark !== "!";
     if (discardFile) out.push({
@@ -274,7 +276,7 @@ function rows(m) {
     if (!m.isCurrent) out.push({ label: "切换到此 Worktree (Git 面板)", icon: "check", act: ask({ op: "repo", to: m.path }) });
     out.push({ label: "在新标签页打开终端", icon: "open", act: ask({ op: "worktree-open-tab", path: m.path, name: m.branch || m.name }) });
     out.push({ label: "在 Herdr 新 Space 打开", icon: "folder", act: ask({ op: "worktree-open-space", path: m.path }) });
-    out.push({ label: m.on ? "在 Files 中打开" : "在 Finder 中显示", icon: "open", act: ask({ op: "worktree-reveal", path: m.path }) });
+    out.push({ label: m.on ? "在 Files 中打开" : "Reveal in Finder", icon: "open", act: ask({ op: "worktree-reveal", path: m.path }) });
     out.push(copy("复制绝对路径", m.path));
     if (!m.isMain) {
       out.push(m.locked
@@ -312,6 +314,7 @@ function rows(m) {
     if (m.branch) out.push(review("refs/heads/" + m.branch));
     if (m.head) out.push({ label: "New Branch…", icon: "branch", act: naming({ what: "branch", at: m.head, go: true }) });
     if (m.hub) out.push(web("Open on GitHub", m.hub, true));
+    if (!m.on && m.root) out.push({ label: "Reveal in Finder", icon: "open", rule: !m.hub, act: ask({ op: "worktree-reveal", path: m.root }) });
   }
   return out;
 }

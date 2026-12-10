@@ -37,7 +37,7 @@ import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, de
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek } from "./remote-batch.js";
-import { findTerminalBrowser, resolveExternalOpenCommand } from "./link-router.js";
+import { findTerminalBrowser, resolveExternalOpenCommand, resolveRevealInFinderCommand } from "./link-router.js";
 
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 const gitSizeCache = (globalThis[Symbol.for("git-panel.sizeCache.v1")] ??= { wide: 0, narrow: 0 });
@@ -878,6 +878,26 @@ export default class GitPanel extends View {
     if (r.op === "copy") { cx.write_to_clipboard(String(r.text ?? "")); this.say("Copied"); return; }
     if (r.op === "url") { if (/^https:\/\//.test(r.url ?? "")) cx.open_url(r.url); return; }
     if (r.op === "edit") { this.edit(r.path); return; }
+    if (r.op === "reveal-file" && this.root && r.path) {
+      const fullPath = `${this.root.replace(/\/+$/, "")}/${String(r.path).replace(/^\/+/, "")}`;
+      setShared("file-explorer.reveal", { path: fullPath, on: this.on ?? null, at: Date.now() });
+      run("layout.select", { stack: "panel-body", child: "files" });
+      run("layout.show", { id: "panel" });
+      return;
+    }
+    if (r.op === "reveal-finder" && this.root && r.path) {
+      if (this.on) {
+        const fullPath = `${this.root.replace(/\/+$/, "")}/${String(r.path).replace(/^\/+/, "")}`;
+        setShared("file-explorer.reveal", { path: fullPath, on: this.on, at: Date.now() });
+        run("layout.select", { stack: "panel-body", child: "files" });
+        run("layout.show", { id: "panel" });
+      } else {
+        const fullPath = `${this.root.replace(/\/+$/, "")}/${String(r.path).replace(/^\/+/, "")}`;
+        const c = resolveRevealInFinderCommand(fullPath, app()?.platform || "macos");
+        if (c) await exec(c.command, c.args, { timeout: 4000 }).catch(() => {});
+      }
+      return;
+    }
     if (r.op === "choose-review-base") { this.branches(r); return; }
     if (r.op === "review-branch") {
       this.pane(DIFF, { root: this.root, source: { kind: "branch", branch: r.branch, base: r.base } }, r.tab);
@@ -914,7 +934,8 @@ export default class GitPanel extends View {
         setShared("file-explorer.reveal", { path: r.path, on: this.on, at: Date.now() });
         run("tabs-names.toggle-files");
       } else {
-        await exec("open", ["-R", r.path], { timeout: 4000 }).catch(() => {});
+        const c = resolveRevealInFinderCommand(r.path, app()?.platform || "macos");
+        if (c) await exec(c.command, c.args, { timeout: 4000 }).catch(() => {});
       }
       return;
     }

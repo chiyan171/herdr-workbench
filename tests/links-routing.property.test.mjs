@@ -12,6 +12,8 @@ import {
   classifyTarget,
   scanLinks,
   autolinkMarkdown,
+  revealInFinderLabel,
+  resolveRevealInFinderCommand,
 } from "../overlay/mods/editor-links/link-router.js";
 import * as edit from "../overlay/mods/file-editor/edit.js";
 import { DOC_CATEGORIES, DOCVIEW_EXT as FE_DOCVIEW_EXT, SOURCE_EDITABLE_EXT, isExternalOnlyFile } from "../overlay/mods/file-explorer/docs.js";
@@ -247,4 +249,95 @@ test("LK6: classifyTarget expands leading ~/ paths and scanLinks detects ~/ file
   const scanned = [...scanLinks("Check ~/notes/plan.md for details.")];
   assert.equal(scanned.length, 1);
   assert.equal(scanned[0].raw, "~/notes/plan.md");
+});
+
+// LK7 [I-REVEAL-IN-FINDER-ALIGNED]: Cross-platform Reveal in Finder command builder + all 8 file modules aligned
+test("LK7: resolveRevealInFinderCommand handles adversarial paths across platforms and all 8 file modules expose Reveal in Finder", () => {
+  assert.equal(revealInFinderLabel("macos"), "Reveal in Finder");
+  assert.equal(revealInFinderLabel("windows"), "Show in File Explorer");
+  assert.equal(revealInFinderLabel("linux"), "Show in File Manager");
+
+  // Reject empty, whitespace, non-string, and NUL-injected paths
+  for (const bad of ["", "   ", null, undefined, 42, "/tmp/bad\0name.txt", "\0"]) {
+    for (const plat of ["macos", "windows", "linux"]) {
+      assert.equal(resolveRevealInFinderCommand(bad, plat), null, `expected null for ${JSON.stringify(bad)} on ${plat}`);
+    }
+  }
+
+  const rng = mulberry32(0x77c0ffee);
+  const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+  const dirs = [
+    "/home/demo/My Docs",
+    "/home/demo/个人/项目 2026",
+    "/tmp/a'b\"c",
+    "/tmp/$(whoami)/`id`",
+    "/var/data/semi;colon&pipe|test",
+    "/",
+  ];
+  const names = [
+    "report final.pdf",
+    "需求评审-v2.md",
+    "it's \"quoted\".html",
+    "$(touch pwned).js",
+    "a;b&c.txt",
+    "dir-with-slash/",
+  ];
+
+  for (let i = 0; i < 200; i++) {
+    const dir = pick(dirs);
+    const name = pick(names);
+    const raw = dir === "/" ? `/${name}` : `${dir}/${name}`;
+    const trimmed = raw.length > 1 ? raw.replace(/\/+$/, "") : raw;
+
+    const mac = resolveRevealInFinderCommand(raw, "macos");
+    assert.deepEqual(mac, { command: "open", args: ["-R", raw] });
+    assert.equal(mac.args[1], raw, "macOS open -R must pass exact path via argv without shell interpolation");
+
+    const win = resolveRevealInFinderCommand(raw, "windows");
+    assert.deepEqual(win, { command: "explorer.exe", args: [`/select,${raw.replace(/\//g, "\\")}`] });
+
+    const lin = resolveRevealInFinderCommand(raw, "linux");
+    const slash = trimmed.lastIndexOf("/");
+    const expectedParent = slash > 0 ? trimmed.slice(0, slash) : "/";
+    assert.deepEqual(lin, { command: "xdg-open", args: [expectedParent] });
+  }
+
+  // Verify all 8 file-capable modules wire Reveal in Finder and guard remote SSH files
+  const read = (rel) => fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+
+  const feMain = read("overlay/mods/file-editor/main.js");
+  assert.ok(feMain.includes("revealInFinder(") && feMain.includes('"reveal-in-finder"') && feMain.includes("fe-finder-"), "file-editor must wire tab menu, command, and header Reveal in Finder");
+  assert.ok(feMain.includes("Boolean(d?.path && !d?.on)") && feMain.includes("!d.on"), "file-editor must guard remote SSH files for Reveal in Finder");
+
+  const dvMain = read("overlay/mods/docview/main.js");
+  assert.ok(dvMain.includes("dv-finder") && dvMain.includes('action === "finder"') && dvMain.includes("resolveRevealInFinderCommand"), "docview must wire header Reveal in Finder");
+  assert.ok(dvMain.includes("!this.file?.on"), "docview must guard remote SSH files for Reveal in Finder");
+
+  const pnMain = read("overlay/mods/pane-names/main.js");
+  assert.ok(pnMain.includes("revealHtmlInFinder(") && pnMain.includes("reveal-html-finder-"), "pane-names must wire Reveal in Finder for opened HTML tabs");
+  assert.ok(pnMain.includes("!paneHtml.on"), "pane-names must guard remote SSH HTML files");
+
+  const gpMenu = read("overlay/mods/git-panel/menu.js");
+  const gpMain = read("overlay/mods/git-panel/main.js");
+  assert.ok(gpMenu.includes('op: "reveal-finder"') && gpMenu.includes('op: "reveal-file"'), "git-panel file menu must expose both 在 Files 中定位 and Reveal in Finder");
+  assert.ok(gpMenu.includes('!m.on && m.mark !== "D"'), "git-panel file menu must guard remote SSH and deleted files");
+  assert.ok(!gpMenu.includes("在 Finder 中显示"), "git-panel worktree label must be aligned to Reveal in Finder");
+  assert.ok(gpMain.includes('r.op === "reveal-finder"') && gpMain.includes("resolveRevealInFinderCommand"), "git-panel main must execute reveal-finder via resolveRevealInFinderCommand");
+
+  const gdMain = read("overlay/mods/git-diff/main.js");
+  assert.ok(gdMain.includes("gd-finder") && gdMain.includes("revealInFinder(") && gdMain.includes('"reveal-finder"'), "git-diff must wire Reveal in Finder in diff bar");
+  assert.ok(gdMain.includes('f.mark !== "D" && !this.req?.on'), "git-diff must guard deleted and remote SSH files");
+
+  // Existing 3 modules via external-apps.js + app-config.js stay intact
+  const extApps = read("overlay/mods/file-explorer/external-apps.js");
+  const appCfg = read("overlay/mods/file-explorer/app-config.js");
+  assert.ok(extApps.includes('REVEAL = "reveal"') && extApps.includes('exec("open", ["-R", path])') && appCfg.includes("Reveal in Finder"), "external-apps.js + app-config.js must preserve Reveal in Finder");
+  for (const menuPath of [
+    "overlay/mods/file-explorer/menu.js",
+    "overlay/mods/project-search/menu.js",
+    "overlay/mods/spaces-sidebar/menu.js",
+  ]) {
+    const src = read(menuPath);
+    assert.ok(src.includes("./external-apps.js") && src.includes("external.choices("), `${menuPath} must keep external-apps Reveal in Finder wiring`);
+  }
 });
