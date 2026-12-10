@@ -33,13 +33,14 @@ import { layout as lanes, TOP, MID } from "./lanes.js";
 import { buildChangeTree, collectDirKeys, flattenChangeTree } from "./tree.js";
 import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndices } from "./refs-tree.js";
 import { detectSessionAgent, resolveDefaultWriter } from "./models.js";
-import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, deserializeRepoSnapFromDisk, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk } from "./git-state.js";
+import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, deserializeRepoSnapFromDisk, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveLogicalWidth, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk, shouldNotifySizeChange } from "./git-state.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek } from "./remote-batch.js";
 import { findTerminalBrowser, resolveExternalOpenCommand } from "./link-router.js";
 
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
+const gitSizeCache = (globalThis[Symbol.for("git-panel.sizeCache.v1")] ??= { wide: 0, narrow: 0 });
 const repoSnapCache = globalThis[Symbol.for("git-panel.repoSnap.v1")] instanceof Map
   ? globalThis[Symbol.for("git-panel.repoSnap.v1")]
   : (globalThis[Symbol.for("git-panel.repoSnap.v1")] = new Map());
@@ -1299,22 +1300,24 @@ export default class GitPanel extends View {
   }
 
   setView(view) {
+    if (this.view === view) return false;
     this.view = view;
     this.remember("view", view);
+    return true;
   }
 
   setSidebarTab(tab) {
+    if (this.sidebarTab === tab) return false;
     this.sidebarTab = tab;
     this.remember("sidebarTab", tab);
     if (tab === "branches") {
       this.refScope = "branches";
-      this.refPlanCache = null;
       this.refScroll.scroll_to_item(0);
     } else if (tab === "tags-stashes") {
       this.refScope = "tags-stashes";
-      this.refPlanCache = null;
       this.refScroll.scroll_to_item(0);
     }
+    return true;
   }
 
   fold(name) {
@@ -1347,7 +1350,10 @@ export default class GitPanel extends View {
 
   getRefPlan() {
     const key = `${this.refsRev}\0${this.refFoldRev}\0${this.refQuery}\0${this.refScope}\0${this.refGrouped ? 1 : 0}\0${this.status.branch ?? ""}`;
-    if (this.refPlanCache?.key === key) return this.refPlanCache.plan;
+    this.refPlanLru ??= new Map();
+    if (!this.refPlanCache) this.refPlanLru.clear();
+    const hit = this.refPlanLru.get(key);
+    if (hit) return hit;
     const plan = buildRefRows({
       heads: this.heads,
       remotes: this.remotes,
@@ -1361,6 +1367,8 @@ export default class GitPanel extends View {
       groupByPrefix: this.refGrouped,
       folded: this.folded,
     });
+    this.refPlanLru.set(key, plan);
+    if (this.refPlanLru.size > 12) this.refPlanLru.delete(this.refPlanLru.keys().next().value);
     this.refPlanCache = { key, plan };
     return plan;
   }
@@ -1663,12 +1671,12 @@ export default class GitPanel extends View {
     const branch = st.branch ?? (st.oid ? `detached at ${short(st.oid)}` : this.root ? "no commits yet" : "");
     const tab = (view, label) => div().id(`git-view-${view}`).px(9).h(22).flex().items_center().rounded(6).text_size(11.5).cursor_pointer()
       .when(this.view === view, (e) => e.bg(t.selected).text_color(t.foreground)).when(this.view !== view, (e) => e.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
-      .on_click((_e, cx) => { this.setView(view); cx.notify(); }).child(label);
+      .on_click((_e, cx) => { if (this.setView(view)) cx.notify(); }).child(label);
     const bare = this.bare;
     const mainTabBtn = (id, label, count = null) => h_flex().id(`git-mtab-${id}`).h(22).px(8).gap(4).flex_none().items_center().rounded(6).cursor_pointer().text_size(11.5)
       .when(this.mainTab === id, (e) => e.bg(t.selected).text_color(t.foreground).font_semibold())
       .when(this.mainTab !== id, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .on_click((_e, cx) => { this.mainTab = id; this.remember("mainTab", id); cx.notify(); })
+      .on_click((_e, cx) => { if (this.mainTab === id) return; this.mainTab = id; this.remember("mainTab", id); cx.notify(); })
       .child(label)
       .when(count !== null && count > 0, (e) => e.child(div().px(4).h(15).flex().items_center().rounded(7).bg(tint(t.accent, "22")).text_size(9.5).text_color(t.accent).child(String(count))));
     const ghCount = this.ghForge?.items?.length || this.hub?.prs?.length || 0;
@@ -1692,7 +1700,7 @@ export default class GitPanel extends View {
         return h_flex().id(`git-sbtab-${id}`).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
           .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_semibold())
           .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-          .on_click((_e, cx) => { this.setSidebarTab(id); cx.notify(); })
+          .on_click((_e, cx) => { if (this.setSidebarTab(id)) cx.notify(); })
           .child(label)
           .when(count !== null && count > 0, (e) => e.child(div().px(4).h(14).flex().items_center().rounded(7).bg(on ? tint(t.accent, "24") : t.raised).text_size(9.5).text_color(on ? t.accent : t.dim).child(String(count))));
       };
@@ -2573,8 +2581,20 @@ export default class GitPanel extends View {
       });
     }
     const t = theme();
-    // The size comes in the window's pixels: at a zoom, more of them than the panel's own.
-    const zoom = Number(settings()?.zoom) || 1, tall = (this.size?.height ?? 700) / zoom, wide = (this.size?.width ?? 0) / zoom;
+    // Seed Frame-1 logical width from cached mode width so wide tabs never flash narrow before on_size_change fires.
+    const standaloneNow = this.isStandaloneNow();
+    const zoom = Number(settings()?.zoom) || 1;
+    const tall = (this.size?.height ?? 700) / zoom;
+    const wide = resolveLogicalWidth({
+      measuredPx: this.size?.width ?? null,
+      zoom,
+      isStandalone: standaloneNow,
+      cachedWide: standaloneNow ? gitSizeCache.wide : gitSizeCache.narrow,
+      defaultWide: 1280,
+      defaultNarrow: 380,
+    });
+    this._renderedWide = wide;
+    this._renderedTall = tall;
     const lay = computeGitLayout(wide, this.refSidebar, this.workWidth, this.refWidth);
     const isWide = lay.showWorkColumn;
     const lower = this.lower(tall);
@@ -2583,13 +2603,20 @@ export default class GitPanel extends View {
     // line. A window (`props().overlay`, a pinned folder) is never in the sheet; `props().bare`
     // says so outright.
     const p = props(), bare = this.bare = p?.bare === true || (!p?.overlay && !this.pin && inSheet());
-    const el = v_flex().id("git-panel").relative().size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(12.5)
-      .when(!bare, (e) => e.rounded(10).bg(t.background).border_1().border_color(t.border))
+    const el = v_flex().id("git-panel").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
+      .when(!bare, (e) => e.rounded(10).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
         if (this.size?.width === size.width && this.size?.height === size.height) return;
+        const z = Number(settings()?.zoom) || 1;
+        const nextW = size.width / z;
+        if (nextW > 0) {
+          if (this.isStandaloneNow()) gitSizeCache.wide = nextW;
+          else gitSizeCache.narrow = nextW;
+        }
+        const needNotify = shouldNotifySizeChange(this._renderedWide, this._renderedTall, size, z);
         this.size = size;
-        cx.notify();
+        if (needNotify) cx.notify();
       })
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
@@ -2704,11 +2731,11 @@ export default class GitPanel extends View {
           .child(h_flex().id("git-sbf-gh").h(21).px(8).items_center().rounded(5).cursor_pointer().text_size(11)
             .bg(this.sidebarForgeProvider === "github" ? t.selected : t.raised)
             .text_color(this.sidebarForgeProvider === "github" ? t.foreground : t.muted)
-            .on_click((_e, cx) => { this.sidebarForgeProvider = "github"; this.remember("sidebarForgeProvider", "github"); cx.notify(); }).child("GitHub PR"))
+            .on_click((_e, cx) => { if (this.sidebarForgeProvider === "github") return; this.sidebarForgeProvider = "github"; this.remember("sidebarForgeProvider", "github"); cx.notify(); }).child("GitHub PR"))
           .child(h_flex().id("git-sbf-gl").h(21).px(8).items_center().rounded(5).cursor_pointer().text_size(11)
             .bg(this.sidebarForgeProvider === "gitlab" ? t.selected : t.raised)
             .text_color(this.sidebarForgeProvider === "gitlab" ? t.foreground : t.muted)
-            .on_click((_e, cx) => { this.sidebarForgeProvider = "gitlab"; this.remember("sidebarForgeProvider", "gitlab"); cx.notify(); }).child("GitLab MR")))
+            .on_click((_e, cx) => { if (this.sidebarForgeProvider === "gitlab") return; this.sidebarForgeProvider = "gitlab"; this.remember("sidebarForgeProvider", "gitlab"); cx.notify(); }).child("GitLab MR")))
           .child(ctrl.render(t, {
             root: this.root,
             on: this.on,

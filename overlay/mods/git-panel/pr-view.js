@@ -353,7 +353,9 @@ export class ForgeController {
     if (cachedMe) this.me = cachedMe;
     const cachedRepos = forge.peekCached(forge.reposCacheKey(this.provider, { on: ctx.on }));
     if (Array.isArray(cachedRepos) && !this.repos.length) this.repos = cachedRepos;
-    this.loading = this.items.length === 0 || force;
+    const prevFp = this.items.length ? this.items.map((x) => `${x.key}:${x.updatedAt}:${x.state}:${x.commentsCount || 0}`).join("|") : "";
+    const hadItems = this.items.length > 0;
+    this.loading = !hadItems || force;
     this.error = null;
     const gen = ++this.loadGen;
     if (!fromRender) cx.notify();
@@ -374,25 +376,31 @@ export class ForgeController {
           cx.notify();
         }
       });
+      let changed = !hadItems || force;
       try {
         const items = await forge.listItems(this.provider, { cwd: ctx.root, on: ctx.on, repo, state: this.state, force });
         if (this.loadGen !== gen) return;
+        const nextFp = items.map((x) => `${x.key}:${x.updatedAt}:${x.state}:${x.commentsCount || 0}`).join("|");
+        if (nextFp !== prevFp) changed = true;
         this.items = items;
         this.error = null;
         if (this.selectedKey && !items.some((x) => x.key === this.selectedKey)) {
           this.selectedKey = items[0]?.key ?? null;
           this.detail = null;
+          changed = true;
         }
-        if (!this.selectedKey && items.length > 0) this.selectedKey = items[0].key;
-        if (this.selectedKey) this.loadDetail(ctx, this.selectedKey, cx, { force });
+        if (!this.selectedKey && items.length > 0) { this.selectedKey = items[0].key; changed = true; }
+        if (this.selectedKey && (changed || !this.detail)) this.loadDetail(ctx, this.selectedKey, cx, { force });
       } catch (e) {
         if (this.loadGen !== gen) return;
         this.error = { kind: e?.kind || "error", message: String(e?.message ?? e) };
+        changed = true;
         if (force) notify({ title: `加载 ${label} 失败`, body: this.error.message, level: "warning" });
       } finally {
         if (this.loadGen === gen) {
+          const wasLoading = this.loading;
           this.loading = false;
-          cx.notify();
+          if (changed || wasLoading) cx.notify();
         }
       }
     });

@@ -952,8 +952,8 @@ export default class ProjectSearch extends View {
     // with no line. A window (`props().overlay`, a pinned folder) is never in the sheet;
     // `props().bare` says so outright.
     const p = props(), bare = p?.bare === true || (!p?.overlay && !this.fixed && inSheet());
-    return v_flex().id("project-search").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
-      .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+    return v_flex().id("project-search").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+      .when(!bare, (el) => el.rounded(10).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
       .child(h_flex().id("ps-head").h(bare ? 32 : 42).flex_none().px(10).gap(4).items_center()

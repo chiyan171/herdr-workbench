@@ -31,6 +31,8 @@ const LEFT_W = 376;
 const CARD_H = 88;
 const RUN_ROW_H = 66;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
+const schedCache = (globalThis[Symbol.for("scheduler.cache.v1")] ??= { jobs: [], launchAgent: { supported: false, installed: false, loaded: false }, loaded: false, sizeByMode: { wide: 0, narrow: 0 } });
+if (!schedCache.sizeByMode) schedCache.sizeByMode = { wide: 0, narrow: 0 };
 
 const dataRoot = () => `${appHome()}/data/scheduler`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
@@ -209,8 +211,8 @@ export default class SchedulerView extends View {
     this.runsScroll = VirtualListScrollHandle.new();
     this.size = null;
 
-    this.jobs = [];
-    this.launchAgent = { supported: false, installed: false, loaded: false };
+    this.jobs = Array.isArray(schedCache.jobs) ? schedCache.jobs : [];
+    this.launchAgent = schedCache.launchAgent ?? { supported: false, installed: false, loaded: false };
     this.loading = false;
     this.error = null;
     this.scope = localStorage.getItem("sched.scope") || "all"; // "project" | "all"
@@ -327,7 +329,12 @@ export default class SchedulerView extends View {
           changed = true;
         }
         this.jobs = nextJobs;
-        if (res?.launchAgent) this.launchAgent = res.launchAgent;
+        schedCache.jobs = nextJobs;
+        schedCache.loaded = true;
+        if (res?.launchAgent) {
+          this.launchAgent = res.launchAgent;
+          schedCache.launchAgent = res.launchAgent;
+        }
         if (this.error) { this.error = null; changed = true; }
         if (this.selectedId && !this.jobs.some((j) => j.id === this.selectedId)) {
           this.selectedId = this.jobs[0]?.id ?? null;
@@ -1196,11 +1203,14 @@ export default class SchedulerView extends View {
     }
     const t = theme();
     const zoom = Number(settings()?.zoom) || 1;
-    const wide = (this.size?.width ?? 0) / zoom;
-    const isWide = wide >= WIDE_MIN;
     const activeSp = (spaces() ?? []).find((s) => s.active) || null;
     const activeTabId = (activeSp?.tabs ?? []).find((tb) => tb.active)?.id || "";
     const isStandaloneNow = this.standalone || Boolean(activeTabId && (panes() ?? []).some((p) => p.tab === activeTabId && p.mod === "scheduler"));
+    const cachedWide = isStandaloneNow ? schedCache.sizeByMode.wide : schedCache.sizeByMode.narrow;
+    const wide = this.size?.width > 0 ? this.size.width / zoom : (cachedWide > 0 ? cachedWide : (isStandaloneNow ? 1280 : 380));
+    this._renderedWide = wide;
+    this._renderedStandalone = isStandaloneNow;
+    const isWide = wide >= WIDE_MIN;
     if (!isStandaloneNow) {
       const hostContextKey = `${activeSp?.id || ""}\0${activeTabId}\0${activeSpaceFolder()}`;
       if (this.lastHostContextKey && hostContextKey !== this.lastHostContextKey && !isWide && this.scope === "project" && this.view === "runs") {
@@ -1218,7 +1228,7 @@ export default class SchedulerView extends View {
     const pill = (id, label, on, fn, count = null) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
       .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .on_click((_e, cx) => { fn(cx); cx.notify(); })
+      .on_click((_e, cx) => { if (fn(cx) !== false) cx.notify(); })
       .child(label)
       .when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
 
@@ -1246,8 +1256,8 @@ export default class SchedulerView extends View {
 
     const listPane = v_flex().relative().when(isWide, (e) => e.flex_none().w(curLeftW).h_full().border_r(1).border_color(this.colDragging ? t.accent : t.border)).when(!isWide, (e) => e.flex_1().h_full()).min_w(0).min_h(0)
       .child(h_flex().flex_none().px(8).py(5).gap(4).items_center().border_b(1).border_color(t.border)
-        .child(pill("sc-sc-all", "全部任务", this.scope === "all", () => { this.scope = "all"; try { localStorage.setItem("sched.scope", "all"); } catch {} }, this.jobs.length))
-        .child(pill("sc-sc-prj", "当前项目", this.scope === "project", () => { this.scope = "project"; try { localStorage.setItem("sched.scope", "project"); } catch {} }))
+        .child(pill("sc-sc-all", "全部任务", this.scope === "all", () => { if (this.scope === "all") return false; this.scope = "all"; try { localStorage.setItem("sched.scope", "all"); } catch {} }, this.jobs.length))
+        .child(pill("sc-sc-prj", "当前项目", this.scope === "project", () => { if (this.scope === "project") return false; this.scope = "project"; try { localStorage.setItem("sched.scope", "project"); } catch {} }))
         .child(h_flex().flex_1().min_w(60).h(22).pl(6).pr(3).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
           .child(Input.new(this.edJobSearch).flex_1().min_w(0).text_size(11).text_color(t.foreground))
           .when(Boolean(this.jobQuery || this.edJobSearch.value()), (x) => x.child(div().id("sc-jq-clear").flex_none().px(3).rounded(4).text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空任务筛选")
@@ -1287,7 +1297,16 @@ export default class SchedulerView extends View {
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
         if (this.size?.width === size.width && this.size?.height === size.height) return;
+        const z = Number(settings()?.zoom) || 1;
+        const nextW = size.width / z;
+        if (nextW > 0) {
+          if (this._renderedStandalone) schedCache.sizeByMode.wide = nextW;
+          else schedCache.sizeByMode.narrow = nextW;
+        }
+        const sameRendered = this._renderedWide > 0 && Math.abs(nextW - this._renderedWide) < 1;
+        const sameSize = this.size && Math.abs(this.size.width - size.width) < 1 && Math.abs(this.size.height - size.height) < 1;
         this.size = size;
+        if (sameSize || sameRendered) return;
         cx.notify();
       })
       .on_key_down((e, cx) => {

@@ -299,3 +299,30 @@ export function computeGitHeaderState({ isStandalone = false, showWorkColumn = f
     dockSidebarLabel: compactHeader ? "↙" : "↙ 侧边栏",
   };
 }
+
+// Predict Frame-1 logical width before GPUI on_size_change fires so wide tabs never flash narrow on frame 1.
+export function resolveLogicalWidth({
+  measuredPx = null,
+  zoom = 1,
+  isStandalone = false,
+  cachedWide = null,
+  defaultWide = 1280,
+  defaultNarrow = 380,
+} = {}) {
+  const z = Number(zoom) > 0 ? Number(zoom) : 1;
+  if (Number.isFinite(measuredPx) && measuredPx > 0) return measuredPx / z;
+  if (Number.isFinite(cachedWide) && cachedWide > 0) return cachedWide;
+  return isStandalone ? defaultWide : defaultNarrow;
+}
+
+// Suppress redundant Frame-2 on_size_change redraws when Frame 1 already matched within 1 logical px.
+export function shouldNotifySizeChange(prevRenderedWide, prevRenderedTall, nextSize, zoom = 1) {
+  if (!nextSize || !(nextSize.width > 0)) return false;
+  const z = Number(zoom) > 0 ? Number(zoom) : 1;
+  const nextWide = nextSize.width / z;
+  const nextTall = (nextSize.height ?? 0) / z;
+  if (!Number.isFinite(prevRenderedWide) || prevRenderedWide <= 0) return true;
+  if (Math.abs(nextWide - prevRenderedWide) >= 1) return true;
+  if (Number.isFinite(prevRenderedTall) && prevRenderedTall > 0 && Math.abs(nextTall - prevRenderedTall) >= 1) return true;
+  return false;
+}

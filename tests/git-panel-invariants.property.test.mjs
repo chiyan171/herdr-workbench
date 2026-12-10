@@ -13,9 +13,11 @@ import {
   isStageBadgeHit,
   resolveDiffSource,
   resolveEmptyRepoLabel,
+  resolveLogicalWidth,
   resolveWideSelection,
   resolveWorkspaceLocation,
   serializeRepoSnap,
+  shouldNotifySizeChange,
 } from "../overlay/mods/git-panel/git-state.js";
 import { buildChangeTree, flattenChangeTree } from "../overlay/mods/git-panel/tree.js";
 import { extractForgeAttachments, normalizeForgeMarkdown } from "../overlay/mods/git-panel/forge-core.js";
@@ -431,5 +433,57 @@ test("GI14 [I-GIT-HEADER-WIDE-BTN]: computeGitHeaderState enforces wide-tab/dock
     assert.equal(st.compactHeader, expectCompact, `trial ${i}: compactHeader mismatch for showWorkColumn=${showWorkColumn} wide=${wide}`);
     assert.equal(st.wideTabLabel, expectCompact ? "↗" : "↗ 宽屏");
     assert.equal(st.dockSidebarLabel, expectCompact ? "↙" : "↙ 侧边栏");
+  }
+});
+
+// GI15 [I-TAB-ZERO-FLICKER]: Frame-1 logical width prediction & Frame-2 jitter suppression + cross-mod zero-flicker invariants
+test("GI15 [I-TAB-ZERO-FLICKER]: resolveLogicalWidth & shouldNotifySizeChange eliminate Frame-1 wide->narrow bounce across 300 trials", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const rng = mulberry32(0x7ab0f11c);
+
+  for (let i = 0; i < 300; i++) {
+    const zoom = 0.7 + rng() * 0.8;
+    const isStandalone = rng() < 0.5;
+    const cachedWide = rng() < 0.5 ? (isStandalone ? 1100 + rng() * 700 : 320 + rng() * 200) : 0;
+
+    // Frame 1 (measuredPx === null): MUST NEVER collapse to 0 or paint narrow layout inside standalone tab
+    const w1 = resolveLogicalWidth({ measuredPx: null, zoom, isStandalone, cachedWide });
+    assert.ok(w1 > 0, `trial ${i}: Frame-1 width must be > 0`);
+    if (isStandalone) assert.ok(w1 >= 960, `trial ${i}: standalone Frame-1 width (${w1}) must start in wide mode, never narrow`);
+
+    // Frame 2 with subpixel jitter (<1 logical px) MUST NOT trigger redundant cx.notify()
+    const jitterPx = (w1 + (rng() - 0.5) * 0.9) * zoom;
+    assert.equal(shouldNotifySizeChange(w1, 700, { width: jitterPx, height: 700 * zoom }, zoom), false);
+
+    // Frame 2 with genuine resize (>= 2 logical px) MUST trigger cx.notify()
+    const resizedPx = (w1 + 40) * zoom;
+    assert.equal(shouldNotifySizeChange(w1, 700, { width: resizedPx, height: 700 * zoom }, zoom), true);
+  }
+
+  // Structural contracts across all 6 tab-switching mods (zero Frame-1 width=0 bounce, synchronous switchMode, same-tick auto-hide, uniform opaque bg)
+  const modsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods");
+  const tn = fs.readFileSync(path.join(modsDir, "tabs-names/main.js"), "utf8");
+  assert.ok(tn.includes("if (!curPanel || curPanel.hidden) run(\"layout.show\""), "tabs-names must skip redundant layout.show when sidebar already visible");
+  assert.ok(tn.includes("shouldAutoHidePanelOnTab") && tn.indexOf("shouldAutoHidePanelOnTab") < tn.indexOf("run(\"tab.select\", { id: c.id })"), "tabs-names release() must hide conflicting sidebar synchronously BEFORE tab.select");
+
+  const fe = fs.readFileSync(path.join(modsDir, "file-explorer/main.js"), "utf8");
+  assert.ok(fe.includes("d.planLru"), "file-explorer must use multi-entry LRU cache for Docs tab switching");
+  assert.ok(fe.includes('if (this.doc.mode === mode) return;'), "file-explorer setViewMode must no-op on active tab click");
+  assert.ok(fe.includes('.id("files")') && fe.includes(".overflow_hidden().bg(t.background)"), "file-explorer must paint opaque t.background in sidebar");
+
+  const ps = fs.readFileSync(path.join(modsDir, "project-search/main.js"), "utf8");
+  assert.ok(ps.includes('.id("project-search")') && ps.includes(".overflow_hidden().bg(t.background)"), "project-search must paint opaque t.background in sidebar");
+
+  for (const [mod, token] of [
+    ["git-panel/main.js", "gitSizeCache"],
+    ["session-manager/main.js", "cacheState.sizeByMode"],
+    ["prompt-manager/main.js", "cacheState.sizeByMode"],
+    ["scheduler/main.js", "schedCache.sizeByMode"],
+  ]) {
+    const src = fs.readFileSync(path.join(modsDir, mod), "utf8");
+    assert.ok(src.includes(token), `${mod} must seed Frame-1 width from ${token}`);
+    assert.ok(!src.includes("wide = (this.size?.width ?? 0) / zoom"), `${mod} must not default Frame-1 width to 0`);
   }
 });

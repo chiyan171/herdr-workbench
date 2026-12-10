@@ -24,7 +24,8 @@ const CAT_ROW_H = 28;
 const MAX_VAR_SLOTS = 12;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
-const cacheState = (globalThis[CACHE_KEY] ??= { store: null, loaded: false, rev: 0 });
+const cacheState = (globalThis[CACHE_KEY] ??= { store: null, loaded: false, rev: 0, sizeByMode: { wide: 0, narrow: 0 } });
+if (!cacheState.sizeByMode) cacheState.sizeByMode = { wide: 0, narrow: 0 };
 
 let cachedNode = null;
 async function findNode() {
@@ -204,12 +205,13 @@ export default class PromptManager extends View {
   }
 
   switchScope(nextScope, { isThreePane = false } = {}) {
+    if (this.scope === nextScope && this.categoryId === "__ALL__" && !this.tagFilter && !this.activeMenuId && !this.armedDelete && (isThreePane || (!this.detailId && !this.editing))) return false;
     this.exitStackedSubView(isThreePane);
     this.scope = nextScope;
     this.categoryId = "__ALL__";
     this.tagFilter = null;
-    this.planCache = null;
     this.scroll.scroll_to_item(0);
+    return true;
   }
 
   persistStoreSilent(cx, onRollback = null) {
@@ -362,7 +364,10 @@ export default class PromptManager extends View {
 
   getPlan() {
     const key = `${this.rev}\0${this.scope}\0${this.categoryId}\0${this.tagFilter ?? ""}\0${this.langFilter ?? ""}\0${this.query}\0${this.sortBy}`;
-    if (this.planCache?.key === key) return this.planCache.plan;
+    this.planLru ??= new Map();
+    if (!this.planCache) this.planLru.clear();
+    const hit = this.planLru.get(key);
+    if (hit) return hit;
     const plan = buildPromptPlan(this.prepared, {
       scope: this.scope,
       categoryId: this.categoryId,
@@ -371,6 +376,8 @@ export default class PromptManager extends View {
       query: this.query,
       sortBy: this.sortBy,
     });
+    this.planLru.set(key, plan);
+    if (this.planLru.size > 12) this.planLru.delete(this.planLru.keys().next().value);
     this.planCache = { key, plan };
     return plan;
   }
@@ -1122,12 +1129,15 @@ export default class PromptManager extends View {
     }
     const t = theme();
     const zoom = Number(settings()?.zoom) || 1;
-    const wide = (this.size?.width ?? 0) / zoom;
-    const lay = computePromptLayout(wide, this.leftWidth, this.detailWidth);
-    const { isWide, isThreePane } = lay;
     const activeSpNow = (spaces() ?? []).find((s) => s.active) || null;
     const activeTabNow = (activeSpNow?.tabs ?? []).find((tb) => tb.active)?.id || "";
     const isStandaloneNow = this.standalone || Boolean(activeTabNow && (panes() ?? []).some((p) => p.tab === activeTabNow && p.mod === "prompt-manager"));
+    const cachedWide = isStandaloneNow ? cacheState.sizeByMode.wide : cacheState.sizeByMode.narrow;
+    const wide = this.size?.width > 0 ? this.size.width / zoom : (cachedWide > 0 ? cachedWide : (isStandaloneNow ? 1280 : 380));
+    this._renderedWide = wide;
+    this._renderedStandalone = isStandaloneNow;
+    const lay = computePromptLayout(wide, this.leftWidth, this.detailWidth);
+    const { isWide, isThreePane } = lay;
     const plan = this.getPlan();
     const { items, stats, categoryFacets } = plan;
     const detailItem = this.detailId ? (this.byId.get(this.detailId) ?? null) : null;
@@ -1140,7 +1150,7 @@ export default class PromptManager extends View {
     const pill = (id, label, on, fn, count = null, autoNotify = true) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
       .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); if (autoNotify) cx.notify(); })
+      .on_click((_e, cx) => { cx.stop_propagation(); if (fn(cx) !== false && autoNotify) cx.notify(); })
       .child(label)
       .when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
 
@@ -1326,7 +1336,16 @@ export default class PromptManager extends View {
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
         if (this.size?.width === size.width && this.size?.height === size.height) return;
+        const z = Number(settings()?.zoom) || 1;
+        const nextW = size.width / z;
+        if (nextW > 0) {
+          if (this._renderedStandalone) cacheState.sizeByMode.wide = nextW;
+          else cacheState.sizeByMode.narrow = nextW;
+        }
+        const sameRendered = this._renderedWide > 0 && Math.abs(nextW - this._renderedWide) < 1;
+        const sameSize = this.size && Math.abs(this.size.width - size.width) < 1 && Math.abs(this.size.height - size.height) < 1;
         this.size = size;
+        if (sameSize || sameRendered) return;
         cx.notify();
       })
       .on_key_down((e, cx) => {

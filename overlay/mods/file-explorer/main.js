@@ -422,6 +422,7 @@ export default class Files extends View {
 
   setViewMode(mode, cx) {
     if (mode !== "tree" && mode !== "docs") return;
+    if (this.doc.mode === mode) return;
     this.doc.mode = mode;
     try { localStorage.setItem(DOC_KEYS.mode, mode); } catch {}
     if (mode === "docs") {
@@ -443,7 +444,9 @@ export default class Files extends View {
   getDocView() {
     const d = this.doc, pk = this.docProjKey();
     const key = `${d.rev}\0${d.cat}\0${d.query}\0${d.sortBy}\0${d.sortDir}\0${pk}`;
-    if (d.memoKey === key && d.memoView) return d.memoView;
+    d.planLru ??= new Map();
+    const hit = d.planLru.get(key);
+    if (hit) return hit;
     const cKey = `${d.rev}\0${pk}`;
     if (d.countsKey !== cKey || !d.countsMemo) {
       const favList = this.docFavList(pk), recentList = this.docRecentList(pk);
@@ -456,9 +459,12 @@ export default class Files extends View {
       category: d.cat, query: d.query, sortBy: d.sortBy, sortDir: d.sortDir,
       collapsed: d.collapsed, favList, recentList,
     });
+    const view = { counts, plan, favSet, recentList };
+    d.planLru.set(key, view);
+    if (d.planLru.size > 12) d.planLru.delete(d.planLru.keys().next().value);
     d.memoKey = key;
-    d.memoView = { counts, plan, favSet, recentList };
-    return d.memoView;
+    d.memoView = view;
+    return view;
   }
 
   async prewarmDocview(cx, cwd, items, on = null) {
@@ -1419,7 +1425,7 @@ export default class Files extends View {
       .on_click(onClick).child(text);
     const chipSpecs = [{ id: "all", label: "全部" }, { id: "fav", label: "★" }, { id: "recent", label: "最近" }, ...docs.DOC_CATEGORIES.slice(1)];
     const chips = chipSpecs.filter(c => c.id === "all" || c.id === "fav" || c.id === "recent" || (counts[c.id] ?? 0) > 0 || d.cat === c.id)
-      .map(c => pill(`docs-cat-${c.id}`, `${c.label} ${counts[c.id] ?? 0}`, d.cat === c.id, (_e, cx) => { d.cat = c.id; d.scroll.scroll_to_item(0); cx.notify(); }));
+      .map(c => pill(`docs-cat-${c.id}`, `${c.label} ${counts[c.id] ?? 0}`, d.cat === c.id, (_e, cx) => { if (d.cat === c.id) return; d.cat = c.id; d.scroll.scroll_to_item(0); cx.notify(); }));
     const sorts = [["mtime", "时间"], ["name", "名称"], ["size", "大小"]].map(([id, label]) =>
       pill(`docs-sort-${id}`, d.sortBy === id ? `${label}${d.sortDir === "desc" ? "↓" : "↑"}` : label, d.sortBy === id, (_e, cx) => this.setDocSort(id, cx)));
     const renderCode = (code) => {
@@ -1501,10 +1507,17 @@ export default class Files extends View {
     if (switchReq && switchReq.at !== this.lastSwitchModeAt && Date.now() - (switchReq.at ?? 0) < 10000) {
       this.lastSwitchModeAt = switchReq.at;
       const targetMode = switchReq.mode === "docs" ? "docs" : "tree";
+      // Apply targetMode synchronously before first paint so Search -> Docs/Files never flashes the old tab for 1 frame!
+      this.doc.mode = targetMode;
+      try { localStorage.setItem(DOC_KEYS.mode, targetMode); } catch {}
+      if (targetMode === "docs") {
+        const entry = this.root ? docsCache.get(this.docProjKey()) : null;
+        if (entry?.index?.items?.length && this.doc.index !== entry.index) { this.doc.index = entry.index; this.doc.rev++; }
+      }
       cx.spawn(async cx => {
         await cx.sleep(0);
         if (shared("file-explorer.switchMode")?.at === switchReq.at) setShared("file-explorer.switchMode", null);
-        this.setViewMode(targetMode, cx);
+        if (targetMode === "docs") this.ensureDocs(cx, { force: false, dirty: false });
       });
     }
     const isDocs = this.doc.mode === "docs";
@@ -1526,8 +1539,8 @@ export default class Files extends View {
     // Bare in the sheet, as Herdr's own Files: no frame of its own, a 32 px header with no line.
     // A window (`props().overlay`) is never in the sheet; `props().bare` says so outright.
     const p = props(), bare = this.bare = p?.bare === true || (!p?.overlay && inSheet());
-    return v_flex().id("files").track_focus(this.handle).on_key_down((e, cx) => this.treeKey(e, cx)).size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
-      .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+    return v_flex().id("files").track_focus(this.handle).on_key_down((e, cx) => this.treeKey(e, cx)).size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+      .when(!bare, el => el.rounded(10).border_1().border_color(t.border))
       // Only while an entry is pressed: every move in the window is a call into the script.
       .when(Boolean(this.drag), el => el
         .on_window_mouse_move((e, cx) => this.follow(e, cx))

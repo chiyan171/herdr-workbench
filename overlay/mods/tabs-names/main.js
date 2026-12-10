@@ -282,8 +282,9 @@ export default class Tabs extends View {
       cx.notify();
     });
     if (value) {
+      const curPanel = findNode(layout(), "panel");
       run("layout.select", { stack: "panel-body", child: value });
-      run("layout.show", { id: "panel" });
+      if (!curPanel || curPanel.hidden) run("layout.show", { id: "panel" });
     } else {
       run("layout.hide", { id: "panel" });
     }
@@ -373,7 +374,26 @@ export default class Tabs extends View {
       return;
     }
     this.drag = null;
-    if (!from || from === c.id) run("tab.select", { id: c.id });
+    if (!from || from === c.id) {
+      // Synchronously hide any conflicting right sidebar in the same event tick BEFORE tab.select
+      // so wide module tabs never paint squeezed beside the sidebar for 1 frame before auto-hiding.
+      const sp = spaces().find(p => p.active);
+      if (sp) {
+        const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
+        const activePanelNow = shownPanel(panel, body);
+        if (activePanelNow && tabTools.shouldAutoHidePanelOnTab({
+          activePanel: activePanelNow,
+          space: sp,
+          selectedTabId: c.id,
+          panesByTab: tabTools.indexPanesByTab(panes()),
+          fileTabs: shared("herdr.fileTabs"),
+          toolTabs: shared("herdr.toolTabs"),
+        })) {
+          this.choosePanel(sp, null, cx);
+        }
+      }
+      run("tab.select", { id: c.id });
+    }
   }
 
   // The left button went up anywhere in the window. Herdr's window observers run before the
@@ -593,18 +613,16 @@ export default class Tabs extends View {
         .when(c.active && !compact, el => el.px(9))
         // names: the dragged tab fades, feet and all, as if lifted out of the row; the gap it
         // would land in is an accent line. over() finds the gap from the pointer.
-        .opacity(dragged === c.id ? DRAG_DIM : 1).transition("opacity", { duration: 120, easing: "ease-out" })
-        .when(moving, el => el.on_mouse_move((e, cx) => this.over(e, i, shown, cx)))
+        .when(moving, el => el.opacity(dragged === c.id ? DRAG_DIM : 1).transition("opacity", { duration: 120, easing: "ease-out" }).on_mouse_move((e, cx) => this.over(e, i, shown, cx)))
         .when(landing === i, el => el.child(marker().left(i === 0 ? 0 : -1)))
         .when(landing === shown.length && i === shown.length - 1, el => el.child(marker().right(0)))
         // A rename or status dot on this or an earlier tab can push the active one out.
-        .when(i <= active, el => el.on_size_change((size, cx) => {
+        .when(i <= active, el => el.on_size_change((size) => {
           this.tabWidths ??= new Map();
           const prev = this.tabWidths.get(c.id);
-          if (prev === size.width) return;
+          if (prev !== undefined && Math.abs(prev - size.width) < 1) return;
           this.tabWidths.set(c.id, size.width);
           this.scroll.scroll_to_item(active);
-          cx.notify();
         }))
         .child(tab)
         .when(c.active && !compact, el => el.child(foot("left").left(0)))

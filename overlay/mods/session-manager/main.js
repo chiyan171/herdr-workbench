@@ -50,6 +50,7 @@ if (typeof cacheState.ts !== "number") cacheState.ts = 0;
 if (typeof cacheState.source !== "string") cacheState.source = "";
 if (typeof cacheState.diskLoaded !== "boolean") cacheState.diskLoaded = false;
 if (typeof cacheState.rev !== "number") cacheState.rev = 0;
+if (!cacheState.sizeByMode) cacheState.sizeByMode = { wide: 0, narrow: 0 };
 if (cacheState.inFlight === undefined) cacheState.inFlight = null;
 if (!(globalThis[DETAIL_CACHE_KEY] instanceof Map)) globalThis[DETAIL_CACHE_KEY] = new Map();
 const detailCache = globalThis[DETAIL_CACHE_KEY];
@@ -373,13 +374,14 @@ export default class SessionManager extends View {
   }
 
   setScope(next) {
+    if (this.scope === next) return false;
     this.scope = next;
     this.selectedKeys.clear();
     this.armedDelete = null;
     this.projectDeleteModal = null;
-    this.planCache = null;
     this.scroll.scroll_to_item(0);
     try { localStorage.setItem("sm.scope", next); } catch {}
+    return true;
   }
 
   toggleFold(foldKey) {
@@ -1457,7 +1459,10 @@ export default class SessionManager extends View {
     const liveKey = this.liveCache.key;
     const selProj = isWide ? (this.selectedProject === "__CURRENT__" && !projectDir ? "__ALL__" : this.selectedProject) : null;
     const key = `${this.rev}\0${this.foldRev}\0${isWide ? 1 : 0}\0${this.scope}\0${selProj ?? ""}\0${this.selectedMachine}\0${projectDir}\0${this.agentFilter ?? ""}\0${this.onlyLive ? 1 : 0}\0${this.onlyPinned ? 1 : 0}\0${this.showSubagents ? 1 : 0}\0${this.showScheduled ? 1 : 0}\0${this.query}\0${liveKey}`;
-    if (this.planCache?.key === key) return this.planCache.val;
+    this.planLru ??= new Map();
+    if (!this.planCache) this.planLru.clear();
+    const hit = this.planLru.get(key);
+    if (hit) return hit;
     const pfKey = `${this.rev}\0${liveKey}\0${this.selectedMachine}\0${projectDir}\0${this.showSubagents ? 1 : 0}\0${this.showScheduled ? 1 : 0}`;
     let projFacetsOverride = this.projFacetsCache?.key === pfKey ? this.projFacetsCache.val : null;
     const effHome = this.selectedMachine && this.selectedMachine !== "__ALL__"
@@ -1482,6 +1487,8 @@ export default class SessionManager extends View {
     });
     if (!projFacetsOverride) this.projFacetsCache = { key: pfKey, val: plan.projectFacets };
     const val = { plan, liveMap, projectDir };
+    this.planLru.set(key, val);
+    if (this.planLru.size > 12) this.planLru.delete(this.planLru.keys().next().value);
     this.planCache = { key, val };
     return val;
   }
@@ -1947,9 +1954,6 @@ export default class SessionManager extends View {
     }
     const t = theme();
     const zoom = Number(settings()?.zoom) || 1;
-    const wide = (this.size?.width ?? 0) / zoom;
-    const lay = computeSessionLayout(wide, this.leftWidth, this.detailWidth);
-    const { isWide, isThreePane } = lay;
     // Fetch host snapshots ONCE per render to avoid repeated Rust/JS bridge marshaling.
     const spacesList = spaces() ?? [];
     const allPanes = panes() ?? [];
@@ -1959,6 +1963,12 @@ export default class SessionManager extends View {
     const activeSpNow = spacesList.find((s) => s.active) || null;
     this._activeTabId = (activeSpNow?.tabs ?? []).find((tb) => tb.active)?.id || "";
     const isStandaloneNow = this.standalone || Boolean(this._activeTabId && allPanes.some((p) => p.tab === this._activeTabId && p.mod === "session-manager"));
+    const cachedWide = isStandaloneNow ? cacheState.sizeByMode.wide : cacheState.sizeByMode.narrow;
+    const wide = this.size?.width > 0 ? this.size.width / zoom : (cachedWide > 0 ? cachedWide : (isStandaloneNow ? 1280 : 380));
+    this._renderedWide = wide;
+    this._renderedStandalone = isStandaloneNow;
+    const lay = computeSessionLayout(wide, this.leftWidth, this.detailWidth);
+    const { isWide, isThreePane } = lay;
     const curHostMachine = normalizeMachine(activeSpNow?.machine);
     if (curHostMachine !== this.selectedMachine || curHostMachine !== this.lastHostMachine) {
       this.lastHostMachine = curHostMachine;
@@ -2006,7 +2016,7 @@ export default class SessionManager extends View {
     const pill = (id, label, active, fn, count = null, autoNotify = true) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
       .when(!active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); if (autoNotify) cx.notify(); })
+      .on_click((_e, cx) => { cx.stop_propagation(); if (fn(cx) !== false && autoNotify) cx.notify(); })
       .child(label)
       .when(count !== null, (e) => e.child(div().text_size(9.5).text_color(t.dim).child(String(count))));
 
@@ -2183,7 +2193,16 @@ export default class SessionManager extends View {
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
         if (this.size?.width === size.width && this.size?.height === size.height) return;
+        const z = Number(settings()?.zoom) || 1;
+        const nextW = size.width / z;
+        if (nextW > 0) {
+          if (this._renderedStandalone) cacheState.sizeByMode.wide = nextW;
+          else cacheState.sizeByMode.narrow = nextW;
+        }
+        const sameRendered = this._renderedWide > 0 && Math.abs(nextW - this._renderedWide) < 1;
+        const sameSize = this.size && Math.abs(this.size.width - size.width) < 1 && Math.abs(this.size.height - size.height) < 1;
         this.size = size;
+        if (sameSize || sameRendered) return;
         cx.notify();
       })
       .on_key_down((e, cx) => {
