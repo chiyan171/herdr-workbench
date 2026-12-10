@@ -26,11 +26,32 @@ const HIBERNATE_FILE = `${DATA_DIR}/hibernate.json`;
 const SETTINGS_FILE = `${DATA_DIR}/settings.json`;
 const RESTORING_KEY = "session-park.restoring";
 const MOD_SCRIPT = "mods/session-park/park.mjs";
-const NODE_CANDIDATES = [
-  "/opt/homebrew/bin/node",
-  "/usr/local/bin/node",
-  "node",
-];
+const RUNTIME_ENV_FILE = "data/herdr-workbench/runtime-env.json";
+let cachedNodeBin = null;
+
+async function findNode() {
+  if (cachedNodeBin) return cachedNodeBin;
+  const homeDir = appHome();
+  try {
+    const raw = await readTextFile(`${homeDir}/${RUNTIME_ENV_FILE}`);
+    if (raw) {
+      const rt = JSON.parse(raw);
+      if (typeof rt?.node === "string" && rt.node) {
+        const ok = await exec("test", ["-x", rt.node], { timeout: 1500 }).then((r) => r.code === 0, () => false);
+        if (ok) { cachedNodeBin = rt.node; return cachedNodeBin; }
+      }
+    }
+  } catch {}
+  const userHome = homeDir.replace(/\/\.config\/herdr-app\/?$/, "");
+  const r = await exec("sh", [
+    "-c",
+    'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" "$1/.local/share/mise/shims/node" "$1/.asdf/shims/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1',
+    "find-node",
+    userHome,
+  ], { timeout: 2500 }).catch(() => null);
+  cachedNodeBin = r?.code === 0 && r.stdout?.trim() ? r.stdout.trim() : "node";
+  return cachedNodeBin;
+}
 
 export default class SessionPark extends View {
   init(_props, cx) {
@@ -65,12 +86,16 @@ export default class SessionPark extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
-        if (cmd === "quit") await this.handleQuit();
-        else if (cmd === "quit-keep") this.handleQuitKeep();
-        else if (cmd === "resume") await this.handleResume();
-        else if (cmd === "restore") await this.maybeRestoreHibernated(cx, { manual: true });
-        else if (cmd === "toggle") await this.handleToggle();
-        else if (cmd === "test-launch") await this.spawnDetachedPark("test", ["--wait-ms", "500", "--recheck-ms", "100"]);
+        try {
+          if (cmd === "quit") await this.handleQuit();
+          else if (cmd === "quit-keep") this.handleQuitKeep();
+          else if (cmd === "resume") await this.handleResume();
+          else if (cmd === "restore") await this.maybeRestoreHibernated(cx, { manual: true });
+          else if (cmd === "toggle") await this.handleToggle();
+          else if (cmd === "test-launch") await this.spawnDetachedPark("test", ["--wait-ms", "500", "--recheck-ms", "100"]);
+        } catch (e) {
+          console.log(`session-park command error: ${e?.message ?? e}`);
+        }
       }
     });
   }
@@ -341,12 +366,12 @@ export default class SessionPark extends View {
       "--log", `${homeDir}/${DATA_DIR}/park.log`,
       ...extraArgs,
     ];
-    for (const bin of NODE_CANDIDATES) {
-      try {
-        const r = await exec(bin, args, { timeout: 3000 });
-        if (r.code === 0) return r;
-      } catch {}
-    }
+    const bin = await findNode();
+    if (!bin) return null;
+    try {
+      const r = await exec(bin, args, { timeout: 3000 });
+      if (r.code === 0) return r;
+    } catch {}
     return null;
   }
 

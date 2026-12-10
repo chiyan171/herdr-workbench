@@ -48,12 +48,14 @@ export default class BranchPicker {
     cx.spawn(async (cx) => {
       for (;;) {
         const name = await nextCommand();
-        if ((name === "picker-prev" || name === "picker-next") && this.matches.length) {
-          const n = this.matches.length;
-          this.at = (this.at + (name === "picker-prev" ? -1 : 1) + n) % n;
-          this.scroll.scroll_to_item(this.at);
-          cx.notify();
-        }
+        try {
+          if ((name === "picker-prev" || name === "picker-next") && this.matches.length) {
+            const n = this.matches.length;
+            this.at = (this.at + (name === "picker-prev" ? -1 : 1) + n) % n;
+            this.scroll.scroll_to_item(this.at);
+            cx.notify();
+          }
+        } catch (e) { console.log(`git-panel review-base command error: ${e?.message ?? e}`); }
       }
     });
   }

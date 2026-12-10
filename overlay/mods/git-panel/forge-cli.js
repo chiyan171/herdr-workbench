@@ -432,13 +432,15 @@ export async function listItems(provider, { cwd, on, repo = "", state = "open", 
       if (repo) {
         const fields = "number,title,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,additions,deletions,changedFiles,mergeable,statusCheckRollup";
         const args = ["pr", "list", "--state", state, "--limit", "30", "--json", fields, "--repo", repo];
-        const raw = JSON.parse((await runCli("github", args, { cwd, on })) || "[]");
+        let raw = [];
+        try { raw = JSON.parse((await runCli("github", args, { cwd, on })) || "[]"); } catch { raw = []; }
         return (Array.isArray(raw) ? raw : []).map(normalizeGithubPr);
       }
       const args = ["search", "prs", "--involves", "@me", "--limit", "30", "--json", "number,title,state,isDraft,author,updatedAt,url,repository,labels,commentsCount"];
       if (state === "open" || state === "closed") args.push("--state", state);
       else if (state === "merged") args.push("--merged");
-      const raw = JSON.parse((await runCli("github", args, { cwd, on })) || "[]");
+      let raw = [];
+      try { raw = JSON.parse((await runCli("github", args, { cwd, on })) || "[]"); } catch { raw = []; }
       return (Array.isArray(raw) ? raw : []).map(normalizeGithubPr);
     }
     if (repo) {
@@ -446,11 +448,13 @@ export async function listItems(provider, { cwd, on, repo = "", state = "open", 
       if (state === "merged") args.push("--merged");
       else if (state === "closed") args.push("--closed");
       else if (state === "all") args.push("--all");
-      const raw = JSON.parse((await runCli("gitlab", args, { cwd, on })) || "[]");
+      let raw = [];
+      try { raw = JSON.parse((await runCli("gitlab", args, { cwd, on })) || "[]"); } catch { raw = []; }
       return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
     }
     const glState = state === "merged" ? "merged" : state === "closed" ? "closed" : state === "all" ? "all" : "opened";
-    const raw = JSON.parse((await runCli("gitlab", ["api", `merge_requests?scope=all&state=${glState}&per_page=25`], { cwd, on })) || "[]");
+    let raw = [];
+    try { raw = JSON.parse((await runCli("gitlab", ["api", `merge_requests?scope=all&state=${glState}&per_page=25`], { cwd, on })) || "[]"); } catch { raw = []; }
     return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
   }, force);
 }
@@ -495,10 +499,12 @@ export async function listRepos(provider, { cwd, on, force = false } = {}) {
       } catch {}
     }
     if (provider === "github") {
-      const raw = JSON.parse((await runCli("github", ["repo", "list", "--limit", "100", "--json", "nameWithOwner,name,defaultBranchRef,isPrivate,pushedAt,url,isArchived"], { cwd, on })) || "[]");
+      let raw = [];
+      try { raw = JSON.parse((await runCli("github", ["repo", "list", "--limit", "100", "--json", "nameWithOwner,name,defaultBranchRef,isPrivate,pushedAt,url,isArchived"], { cwd, on })) || "[]"); } catch { raw = []; }
       return dedupe((Array.isArray(raw) ? raw : []).map(normalizeGithubRepo));
     }
-    const raw = JSON.parse((await runCli("gitlab", ["api", "projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100"], { cwd, on })) || "[]");
+    let raw = [];
+    try { raw = JSON.parse((await runCli("gitlab", ["api", "projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100"], { cwd, on })) || "[]"); } catch { raw = []; }
     return dedupe((Array.isArray(raw) ? raw : []).map((p) => normalizeGitlabRepo(p, fullCfg?.host || "")));
   }, force, REPOS_TTL_MS);
 }
@@ -600,12 +606,14 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
       const fields = "number,title,body,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,reviews,files,commits,additions,deletions,changedFiles,mergeable,statusCheckRollup";
       const args = ["pr", "view", String(number), "--json", fields];
       if (repo) args.push("--repo", repo);
-      const raw = JSON.parse((await runCli("github", args, { cwd, on })) || "{}");
+      let raw = {};
+      try { raw = JSON.parse((await runCli("github", args, { cwd, on })) || "{}"); } catch { raw = {}; }
       return normalizeGithubPr(raw);
     }
     const args = ["mr", "view", String(number), "--comments", "-F", "json"];
     if (repo) args.push("-R", repo);
-    const raw = JSON.parse((await runCli("gitlab", args, { cwd, on })) || "{}");
+    let raw = {};
+    try { raw = JSON.parse((await runCli("gitlab", args, { cwd, on })) || "{}"); } catch { raw = {}; }
     return normalizeGitlabMr(raw);
   }, force);
 }

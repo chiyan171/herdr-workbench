@@ -31,22 +31,19 @@ cp "$SRC/settings.json" "$REPO_ROOT/overlay/settings.json"
 node -e '
 const fs = require("fs");
 const root = process.argv[1];
-// 1. Keep only standard public writers in git-panel/write.js (strip any private gateway model lines)
+// Keep only standard public writers in git-panel/write.js (strip any private gateway model lines)
 const wp = root + "/overlay/mods/git-panel/write.js";
 if (fs.existsSync(wp)) {
   const lines = fs.readFileSync(wp, "utf8").split("\n").filter(l => !/id:\s*"codex:[^"]*\//.test(l));
   fs.writeFileSync(wp, lines.join("\n"));
 }
-// 2. Strip any hardcoded /Users/<name> node path from session-park/main.js
-const sp = root + "/overlay/mods/session-park/main.js";
-if (fs.existsSync(sp)) {
-  const lines = fs.readFileSync(sp, "utf8").split("\n").filter(l => !/\/Users\/[^"]+\/bin\/node/.test(l));
-  fs.writeFileSync(sp, lines.join("\n"));
-}
 ' "$REPO_ROOT"
 
 echo "==> Running privacy gate..."
 node "$REPO_ROOT/scripts/check-privacy.mjs"
+
+echo "==> Running static invariant lint gate..."
+node "$REPO_ROOT/scripts/lint-invariants.mjs"
 
 echo "==> Running property test suites..."
 node --test "$REPO_ROOT/tests/"*.property.test.mjs

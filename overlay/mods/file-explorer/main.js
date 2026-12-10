@@ -150,7 +150,8 @@ async function directory(path, on) {
       } '${path.replace(/['‘’‚‛]/g, "$&$&")}'`;
     const r = await exec("powershell", ["-NoProfile", "-Command", script], { on });
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
-    const result = JSON.parse(r.stdout || "[]");
+    let result = [];
+    try { result = JSON.parse(r.stdout || "[]"); } catch { result = []; }
     return Array.isArray(result) ? result : [result];
   };
   if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory();
@@ -550,7 +551,9 @@ export default class Files extends View {
           if (!on && node) {
             const r = await exec(node, [`${appHome()}/mods/file-explorer/doc-index.mjs`, cwd, outFile, String(docs.MAX_DOCS)], { timeout: 15000 });
             if (r.code !== 0) throw new Error(r.stderr?.trim() || `doc-index failed (exit ${r.code})`);
-            return docs.normalizeIndex(JSON.parse(await readFile(outFile, "utf8")));
+            let parsedIdx = null;
+            try { parsedIdx = JSON.parse(await readFile(outFile, "utf8")); } catch { parsedIdx = null; }
+            if (parsedIdx) return docs.normalizeIndex(parsedIdx);
           }
           const scanned = await docs.scanDocuments(cwd, on, exec);
           const idx = docs.buildIndexFromItems(scanned.items, scanned.truncated);

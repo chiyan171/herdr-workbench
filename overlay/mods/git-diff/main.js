@@ -132,8 +132,10 @@ export default class GitDiff extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (c === "focus") this.handle.focus();
-        else this.command(c, cx);
+        try {
+          if (c === "focus") this.handle.focus();
+          else this.command(c, cx);
+        } catch (e) { console.log(`git-diff command error: ${e?.message ?? e}`); }
         cx.notify();
       }
     });

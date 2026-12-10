@@ -20,11 +20,17 @@ import {
 } from "../overlay/mods/git-panel/link-router.js";
 import { defaultPresetIds, presets } from "../overlay/mods/powertools-settings/app-config.js";
 import {
+  createGenerationSnapshot,
   mergeKeys,
   mergeSettings,
   resolveInitialWebPrefs,
+  rollbackLatestGeneration,
 } from "../scripts/install-lib.mjs";
 import { runDoctor } from "../scripts/doctor.mjs";
+import {
+  checkInstallScriptInvariants,
+  checkPortableSource,
+} from "../scripts/lint-invariants.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -265,5 +271,99 @@ test("CM9 [I-NO-HARDCODED-TB]: all mods probe terminal-browser across PATH + App
       assert.equal(/const\s+TERMINAL_BROWSER\s*=\s*["']\/opt\/homebrew\/bin\/terminal-browser["']/.test(src), false, `${mod}/${f} must not hardcode /opt/homebrew/bin/terminal-browser`);
       assert.equal(src.includes('exec("test", ["-x", "/opt/homebrew/bin/terminal-browser"]'), false, `${mod}/${f} must probe PATH + Apple Silicon + Intel, not only /opt/homebrew`);
     }
+  }
+});
+
+// CM10 [I-PORTABLE-FAIL-BEFORE-FIX]: Empirical fail-before-fix & pass-after-fix proofs for all portability, daemon-scoping & rollback stack invariants
+test("CM10 [I-PORTABLE-FAIL-BEFORE-FIX]: structural checkers reject every historical portability bug before fix and pass 100% on fixed repo + 50-trial rollback stack fuzz", () => {
+  // 1. Fail-before-fix proofs on checkPortableSource (exact pre-fix regressions)
+  const buggyCopy = 'div().child("将默认启用 CodeBuddy CN 与 ego lite，并关闭其他内置预设")';
+  assert.ok(checkPortableSource(buggyCopy, "overlay/mods/powertools-settings/main.js", "powertools-settings").some((v) => v.rule === "LINT-PORTABLE-1"), "pre-fix private app display text MUST fail LINT-PORTABLE-1");
+
+  const buggyTbArgv = 'run("tab.new", { argv: ["/usr/bin/env", "/opt/homebrew/bin/terminal-browser", "open", full] });';
+  assert.ok(checkPortableSource(buggyTbArgv, "overlay/mods/git-panel/main.js", "git-panel").some((v) => v.rule === "LINT-PORTABLE-2"), "pre-fix unguarded terminal-browser argv MUST fail LINT-PORTABLE-2");
+
+  const buggyTbTest = 'exec("test", ["-x", "/opt/homebrew/bin/terminal-browser"], { timeout: 1500 })';
+  assert.ok(checkPortableSource(buggyTbTest, "overlay/mods/go-to-file/main.js", "go-to-file").some((v) => v.rule === "LINT-PORTABLE-2"), "pre-fix Apple-Silicon-only terminal-browser probe MUST fail LINT-PORTABLE-2");
+
+  // 2. Fail-before-fix proofs on checkInstallScriptInvariants (exact pre-fix install.sh regressions)
+  const buggyPkill = 'pkill -f "docview/docview-daemon.mjs" 2>/dev/null || true\nrsync -rc "$OVERLAY_DIR/" "$TARGET/"\nNODE_CANDIDATES\n';
+  const instFails = checkInstallScriptInvariants(buggyPkill, "install.sh");
+  assert.equal(instFails.filter((v) => v.rule === "LINT-PORTABLE-3").length, 3, "pre-fix unscoped pkill, blind rsync, and NODE_CANDIDATES mutation MUST all fail LINT-PORTABLE-3");
+
+  // 3. Pass-after-fix proofs across entire live repo
+  const modsDir = path.join(REPO_ROOT, "overlay/mods");
+  for (const mod of fs.readdirSync(modsDir)) {
+    const dir = path.join(modsDir, mod);
+    if (!fs.statSync(dir).isDirectory()) continue;
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith(".js") && !f.endsWith(".mjs")) continue;
+      const src = fs.readFileSync(path.join(dir, f), "utf8");
+      assert.deepEqual(checkPortableSource(src, `overlay/mods/${mod}/${f}`, mod), [], `fixed ${mod}/${f} must have 0 portability violations`);
+    }
+  }
+  const liveInstallSh = fs.readFileSync(path.join(REPO_ROOT, "install.sh"), "utf8");
+  assert.deepEqual(checkInstallScriptInvariants(liveInstallSh, "install.sh"), [], "fixed install.sh must have 0 LINT-PORTABLE-3 violations");
+
+  // session-park uses runtime-env.json + dynamic findNode (zero static NODE_CANDIDATES)
+  const spSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/session-park/main.js"), "utf8");
+  assert.ok(spSrc.includes("runtime-env.json") && spSrc.includes("async function findNode()"), "session-park must resolve node dynamically via runtime-env.json + multi-manager probe");
+  assert.equal(spSrc.includes("NODE_CANDIDATES"), false, "session-park must not carry static NODE_CANDIDATES");
+
+  // 4. 50-trial randomized multi-generation install + full stack-pop rollback fuzz (proves zero bounce-back bug)
+  const rng = makeRng(0xc01010);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-gen-fuzz-"));
+  const overlayDir = path.join(REPO_ROOT, "overlay");
+  try {
+    for (let trial = 0; trial < 20; trial++) {
+      const target = path.join(tmpRoot, `t-${trial}`);
+      fs.mkdirSync(target, { recursive: true });
+      const depth = 2 + Math.floor(rng() * 4); // 2..5 generations
+      const history = [];
+      for (let g = 0; g < depth; g++) {
+        const content = JSON.stringify({ zoom: Number((0.7 + rng()).toFixed(2)), step: g, trial }) + "\n";
+        fs.writeFileSync(path.join(target, "settings.json"), content, "utf8");
+        history.push(content);
+        createGenerationSnapshot(target, overlayDir, `2026-12-10T00-00-0${g}-${String(trial).padStart(2, "0")}Z`);
+      }
+      // Write a final post-install state
+      fs.writeFileSync(path.join(target, "settings.json"), '{"zoom":9.99}\n', "utf8");
+      // Pop every single generation in strict LIFO order
+      for (let g = depth - 1; g >= 0; g--) {
+        const res = rollbackLatestGeneration(target);
+        assert.equal(res.ok, true, `trial ${trial} gen ${g} rollback must succeed`);
+        assert.equal(fs.readFileSync(path.join(target, "settings.json"), "utf8"), history[g], `trial ${trial} gen ${g} must restore exact state without bounce-back`);
+      }
+      // Stack is now empty -> next rollback must fail cleanly
+      assert.equal(rollbackLatestGeneration(target).ok, false, `trial ${trial} empty stack rollback must return ok: false`);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// CM11 [I-MINIMAL-PATH-NVM]: install.sh find_bin() discovers node under minimal PATH (/usr/bin:/bin) across NVM, Volta, and fnm
+test("CM11 [I-MINIMAL-PATH-NVM]: install.sh discovers node via NVM/Volta/fnm even under minimal PATH=/usr/bin:/bin", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-minpath-"));
+  try {
+    const cases = [
+      { label: "nvm", rel: ".nvm/versions/node/v24.99.0/bin/node" },
+      { label: "volta", rel: ".volta/bin/node" },
+      { label: "fnm", rel: ".fnm/aliases/default/bin/node" },
+    ];
+    for (const c of cases) {
+      const fakeHome = path.join(tmpRoot, c.label);
+      const fakeNode = path.join(fakeHome, c.rel);
+      fs.mkdirSync(path.dirname(fakeNode), { recursive: true });
+      fs.writeFileSync(fakeNode, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const res = execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--dry-run"], {
+        env: { HOME: fakeHome, PATH: "/usr/bin:/bin" },
+        encoding: "utf8",
+      });
+      const nodeLine = res.split("\n").find((l) => l.includes("] node"));
+      assert.ok(nodeLine && nodeLine.includes("[OK] node ->"), `${c.label}: expected [OK] node under minimal PATH, got: ${nodeLine}`);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

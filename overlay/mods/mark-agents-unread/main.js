@@ -136,7 +136,8 @@ export default class Agents extends View {
     if (checking()) return;
     cx.spawn(async (cx) => {
       for (;;) {
-        this.command(await nextCommand());
+        const cmd = await nextCommand();
+        try { this.command(cmd); } catch (e) { console.log(`mark-agents-unread command error: ${e?.message ?? e}`); }
         cx.notify();
       }
     });

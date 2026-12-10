@@ -43,7 +43,13 @@ export default class DocView extends View {
       const f = focused(), sp = spaces().find((s) => s.active);
       this.showFile(isAbsolute(p.file) ? p.file : join(f?.cwd || sp?.folder || "", p.file), cx, resolveTargetMachine(p.on, sp?.machine));
     }
-    cx.spawn(async (cx) => { for (;;) { if ((await nextCommand()) === "focus") this.focus.focus(); cx.notify(); } });
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        try { if (c === "focus") this.focus.focus(); } catch (e) { console.log(`docview command error: ${e?.message ?? e}`); }
+        cx.notify();
+      }
+    });
   }
   close() {
     if (this.ownTabKey) { const m = shared("herdr.fileTabs"); if (m?.[this.ownTabKey] === this.ownTab) { const n = { ...m }; delete n[this.ownTabKey]; setShared("herdr.fileTabs", n); } }
@@ -287,7 +293,7 @@ export default class DocView extends View {
     if (p.kind === "pages") {
       const what = SLIDES.has(extension(f.path)) ? "slide" : "page";
       out[0] = `[docview] ${name} — ${what} ${p.page} of ${p.pages}`;
-      let pic = p.path; if (target.on) { const r = await hc(["put", "--json", target.terminal, pic]); if (r.code === 0) pic = JSON.parse(r.stdout).path; }
+      let pic = p.path; if (target.on) { const r = await hc(["put", "--json", target.terminal, pic]); if (r.code === 0) { try { pic = JSON.parse(r.stdout).path || pic; } catch {} } }
       out.push(`picture: ${pic}`); const txt = (await pageText(p.pdf, p.page)).slice(0, 3000); if (txt) out.push(`text:\n${txt}`);
     } else if (p.kind === "sheet") {
       const sh = p.loaded[p.sheet], at = this.sheet.sel;

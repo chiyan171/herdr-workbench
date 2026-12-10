@@ -20,7 +20,9 @@ const words = (list) => Array.isArray(list) && list.every((s) => typeof s === "s
 
 export function config(text) {
   if (text === null) return defaults;
-  const { apps } = JSON.parse(text);
+  let parsed;
+  try { parsed = JSON.parse(text); } catch (e) { throw new Error(`Invalid JSON: ${e?.message ?? e}`); }
+  const { apps } = parsed ?? {};
   if (!Array.isArray(apps)) throw new Error('Expected an "apps" array');
   const ids = new Set([DEFAULT, REVEAL]);
   const out = [];

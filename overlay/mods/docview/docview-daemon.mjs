@@ -322,8 +322,9 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
     const out = path.join(cacheDir, `${key}.v2.s${sheetIdx}.json`);
     let data = null;
     if (exists(out)) {
-      data = JSON.parse(await fsp.readFile(out, "utf8"));
-    } else {
+      try { data = JSON.parse(await fsp.readFile(out, "utf8")); } catch { data = null; }
+    }
+    if (!data) {
       try {
         const buf = await fsp.readFile(filePath);
         const wb = openXlsxWorkbook(buf);
@@ -356,9 +357,11 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
 
   if (DELIMITED.has(ext)) {
     const out = path.join(cacheDir, `${key}.delim.json`);
-    let data;
-    if (exists(out)) data = JSON.parse(await fsp.readFile(out, "utf8"));
-    else {
+    let data = null;
+    if (exists(out)) {
+      try { data = JSON.parse(await fsp.readFile(out, "utf8")); } catch { data = null; }
+    }
+    if (!data) {
       data = parseDelimitedBuffer(await fsp.readFile(filePath), path.basename(filePath), ext === "tsv" ? "\t" : null);
       await atomicWrite(out, JSON.stringify(data));
     }
@@ -367,9 +370,11 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
 
   if (LEGACY_SHEETS.has(ext)) {
     const out = path.join(cacheDir, `${key}.legacy.json`);
-    let parsed;
-    if (exists(out)) parsed = JSON.parse(await fsp.readFile(out, "utf8"));
-    else {
+    let parsed = null;
+    if (exists(out)) {
+      try { parsed = JSON.parse(await fsp.readFile(out, "utf8")); } catch { parsed = null; }
+    }
+    if (!parsed) {
       const htmlPath = await officeTo(filePath, ext, key, "html");
       parsed = sheetsFromHtml(await fsp.readFile(htmlPath, "utf8"));
       if (parsed.length) await atomicWrite(out, JSON.stringify(parsed));

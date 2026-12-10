@@ -141,7 +141,9 @@ export async function readTextPreview(kind, p, on, text, opts = {}) {
   if (!info && draft === null) throw new Error("This file is no longer there");
   const key = htmlCacheKey(sha256, { path: p, on, stampKey: info?.key ?? "", draftHash: draft !== null ? sha256(draft) : "", width: HTML_WIDTH });
   const cache = htmlCacheDir(), imgPath = `${cache}/${key}.jpg`, metaPath = `${cache}/${key}.json`;
-  if (!opts.force && (await exists(imgPath)) && (await exists(metaPath))) return { dir: null, asset: asset(imgPath), key, ...JSON.parse(await readFile(metaPath, "utf8")) };
+  if (!opts.force && (await exists(imgPath)) && (await exists(metaPath))) {
+    try { return { dir: null, asset: asset(imgPath), key, ...JSON.parse(await readFile(metaPath, "utf8")) }; } catch {}
+  }
   await mkdir(cache, { recursive: true });
   const dim = await daemonPost("/snapshot", { path: p, on: on ?? "", draft, outPath: imgPath, width: HTML_WIDTH }, true, opts.sleep ?? null);
   await writeFile(metaPath, JSON.stringify(dim)).catch(() => {});

@@ -28,6 +28,17 @@ import Menu from "./menu.js";
 import Confirm from "./confirm.js";
 import * as search from "./search.js";
 import * as ops from "./ops.js";
+
+let cachedTbBin;
+let tbProbePromise = null;
+function probeTerminalBrowser() {
+  if (cachedTbBin !== undefined) return Promise.resolve(cachedTbBin);
+  if (!tbProbePromise) {
+    tbProbePromise = exec("sh", ["-c", 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1'], { timeout: 1500 })
+      .then((res) => (cachedTbBin = res.code === 0 ? res.stdout.trim() : ""), () => (cachedTbBin = ""));
+  }
+  return tbProbePromise;
+}
 import * as external from "./external-apps.js";
 import * as fieldKeys from "./fieldkeys.js";
 
@@ -116,8 +127,10 @@ export default class ProjectSearch extends View {
         if (p.show?.child && Array.isArray(listed) && !listed.includes(p.show.child)) setShared(PANELS, [...listed, p.show.child]);
         for (;;) {
           const name = await nextCommand();
-          if (name === "open") this.summon(p.show);
-          if (name === "toggle") this.toggle(p.show, cx);
+          try {
+            if (name === "open") this.summon(p.show);
+            if (name === "toggle") this.toggle(p.show, cx);
+          } catch (e) { console.log(`project-search keys command error: ${e?.message ?? e}`); }
         }
       });
       return;
@@ -170,7 +183,11 @@ export default class ProjectSearch extends View {
     // Not in a check: the loop would be left stranded.
     if (checking()) return;
     cx.spawn(async (cx) => {
-      for (;;) { const command = await nextCommand(); this.command(command, cx); cx.notify(); }
+      for (;;) {
+        const command = await nextCommand();
+        try { this.command(command, cx); } catch (e) { console.log(`project-search command error: ${e?.message ?? e}`); }
+        cx.notify();
+      }
     });
   }
 
@@ -522,8 +539,7 @@ export default class ProjectSearch extends View {
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];
       if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
       const hname = full.split("/").filter(Boolean).pop() || full;
-      exec("sh", ["-c", 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1'], { timeout: 1500 }).then((res) => {
-        const tb = res.code === 0 ? res.stdout.trim() : "";
+      probeTerminalBrowser().then((tb) => {
         if (tb) {
           setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
           run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", full] });

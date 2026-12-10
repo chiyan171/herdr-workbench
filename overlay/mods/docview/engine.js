@@ -159,7 +159,7 @@ async function convertImageToPng(local, key) {
   const out = `${dataDir("cache")}/${key}.img.png`;
   if (!(await pathExists(out))) {
     await mkdir(dataDir("cache"), { recursive: true });
-    const r = await runSh('([ -x /usr/bin/sips ] && /usr/bin/sips -s format png "$1" --out "$2.tmp" >/dev/null 2>&1 || (/opt/homebrew/bin/magick "$1[0]" "$2.tmp" >/dev/null 2>&1 || magick "$1[0]" "$2.tmp" >/dev/null 2>&1)) && [ -s "$2.tmp" ] && mv -f "$2.tmp" "$2"', [local, out], { timeout: 20000 });
+    const r = await runSh('([ -x /usr/bin/sips ] && /usr/bin/sips -s format png "$1" --out "$2.tmp" >/dev/null 2>&1 || (/opt/homebrew/bin/magick "$1[0]" "$2.tmp" >/dev/null 2>&1 || /usr/local/bin/magick "$1[0]" "$2.tmp" >/dev/null 2>&1 || magick "$1[0]" "$2.tmp" >/dev/null 2>&1)) && [ -s "$2.tmp" ] && mv -f "$2.tmp" "$2"', [local, out], { timeout: 20000 });
     if (r.code !== 0) { await rmPath(`${out}.tmp`); throw new Error(why(r, "Cannot convert image")); }
     pruneCache();
   }
@@ -300,7 +300,9 @@ async function daemonPost(ep, payload, retry = true, sleepFn = null) {
 
 export async function loadXlsxSheet(local, key, sheetIdx = 0, sleepFn = null) {
   const out = `${dataDir("cache")}/${key}.v2.s${sheetIdx}.json`;
-  if (await pathExists(out)) return JSON.parse(await readFile(out, "utf8"));
+  if (await pathExists(out)) {
+    try { return JSON.parse(await readFile(out, "utf8")); } catch {}
+  }
   try {
     const res = await daemonPost("/open", { path: local, sheetIdx, keyOverride: key }, true, sleepFn);
     if (res?.kind === "sheet" && res.loaded?.[sheetIdx]) return { sheets: res.sheets, active: res.loaded[sheetIdx] };
@@ -310,18 +312,19 @@ export async function loadXlsxSheet(local, key, sheetIdx = 0, sleepFn = null) {
   const r = await runSh('"$1" "$2" xlsx "$3" "$4" "$5"', [node, `${appHome()}/mods/docview/ooxml.mjs`, local, sheetIdx, out], { timeout: 30000 });
   if (r.code !== 0) throw new Error(why(r, "Could not parse XLSX"));
   pruneCache();
-  return JSON.parse(await readFile(out, "utf8"));
+  try { return JSON.parse(await readFile(out, "utf8")); } catch { throw new Error("Corrupted XLSX cache output"); }
 }
 async function loadDelimited(local, ext, key, name) {
   const out = `${dataDir("cache")}/${key}.delim.json`;
-  if (!(await pathExists(out))) {
-    const { node } = await findTools(); if (!node) return null;
-    await mkdir(dataDir("cache"), { recursive: true });
-    const r = await runSh('"$1" "$2" delimited "$3" "$4" "$5" "$6"', [node, `${appHome()}/mods/docview/ooxml.mjs`, local, name, ext, out], { timeout: 30000 });
-    if (r.code !== 0) throw new Error(why(r, "Could not parse CSV/TSV"));
-    pruneCache();
+  if (await pathExists(out)) {
+    try { return JSON.parse(await readFile(out, "utf8")); } catch {}
   }
-  return JSON.parse(await readFile(out, "utf8"));
+  const { node } = await findTools(); if (!node) return null;
+  await mkdir(dataDir("cache"), { recursive: true });
+  const r = await runSh('"$1" "$2" delimited "$3" "$4" "$5" "$6"', [node, `${appHome()}/mods/docview/ooxml.mjs`, local, name, ext, out], { timeout: 30000 });
+  if (r.code !== 0) throw new Error(why(r, "Could not parse CSV/TSV"));
+  pruneCache();
+  try { return JSON.parse(await readFile(out, "utf8")); } catch { throw new Error("Corrupted CSV/TSV cache output"); }
 }
 
 const isDaemonHandled = (ext) =>

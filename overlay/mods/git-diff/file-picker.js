@@ -38,10 +38,12 @@ export default class FilePicker {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if ((c !== "picker-prev" && c !== "picker-next") || !this.rows.length) continue;
-        this.at = (this.at + (c === "picker-prev" ? -1 : 1) + this.rows.length) % this.rows.length;
-        this.scroll.scroll_to_item(this.at);
-        cx.notify();
+        try {
+          if ((c !== "picker-prev" && c !== "picker-next") || !this.rows.length) continue;
+          this.at = (this.at + (c === "picker-prev" ? -1 : 1) + this.rows.length) % this.rows.length;
+          this.scroll.scroll_to_item(this.at);
+          cx.notify();
+        } catch (e) { console.log(`git-diff file-picker command error: ${e?.message ?? e}`); }
       }
     });
   }

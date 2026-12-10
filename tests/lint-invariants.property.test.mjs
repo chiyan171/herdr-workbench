@@ -8,9 +8,13 @@ import { fileURLToPath } from "node:url";
 import {
   LEGACY_MJS_SUBPROC_TIMEOUT_RATCHET,
   LEGACY_UNGUARDED_JSON_PARSE_RATCHET,
+  checkFetchTimeoutGuards,
+  checkInstallScriptInvariants,
   checkMjsSubprocessCalls,
+  checkNextCommandGuards,
   checkRenderStateCreation,
   checkUnguardedJsonParse,
+  checkVirtualListInlineHandlers,
   findUnguardedJsonParse,
   runLint,
 } from "../scripts/lint-invariants.mjs";
@@ -216,6 +220,52 @@ export default class BadView extends View {
   assert.equal(v.length, 1);
   assert.equal(v[0].rule, "LINT-GPUI-8");
   assert.match(v[0].msg, /render -> detailPanel -> ensureVarInput/);
+});
+
+test("Zero-ratchet invariant: both legacy ratchets remain empty (0 unguarded JSON.parse, 0 timeout-less subprocesses)", () => {
+  assert.equal(Object.keys(LEGACY_UNGUARDED_JSON_PARSE_RATCHET).length, 0, "LEGACY_UNGUARDED_JSON_PARSE_RATCHET must stay empty");
+  assert.equal(Object.keys(LEGACY_MJS_SUBPROC_TIMEOUT_RATCHET).length, 0, "LEGACY_MJS_SUBPROC_TIMEOUT_RATCHET must stay empty");
+});
+
+test("LINT-TASK-1 / LINT-TASK-2 / LINT-GPUI-4 / LINT-PORTABLE-3: repo-wide checkers fail before fix and pass after fix", () => {
+  // LINT-TASK-1: even a try{} right after the loop must NOT mask an unguarded nextCommand() loop
+  const badLoop = `
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        this.runCmd(c);
+      }
+    });
+    function helper() { try { return 1; } catch { return 0; } }
+  `;
+  const goodLoop = `
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        try { this.runCmd(c); } catch {}
+      }
+    });
+  `;
+  assert.equal(checkNextCommandGuards(badLoop, "overlay/mods/x/main.js").length, 1);
+  assert.deepEqual(checkNextCommandGuards(goodLoop, "overlay/mods/x/main.js"), []);
+
+  // LINT-TASK-2: bare fetch() rejected; Promise.race / fetchWithTimeout / AbortController accepted
+  assert.equal(checkFetchTimeoutGuards(`async function f(){ return fetch("http://127.0.0.1:9/x"); }`, "overlay/mods/x/main.js").length, 1);
+  assert.deepEqual(checkFetchTimeoutGuards(`async function f(){ return Promise.race([fetch("http://127.0.0.1:9/x"), sleep(1000)]); }`, "overlay/mods/x/main.js"), []);
+
+  // LINT-GPUI-4: inline .on_click inside v_virtual_list range callback rejected
+  const badVlist = `v_virtual_list("id", n, 24, i => String(i), r => items.map(x => div().on_click(() => ok(x))))`;
+  const goodVlist = `v_virtual_list("id", n, 24, i => String(i), r => items.map(x => div().child(x.name)))`;
+  assert.equal(checkVirtualListInlineHandlers(badVlist, "overlay/mods/x/main.js").length, 1);
+  assert.deepEqual(checkVirtualListInlineHandlers(goodVlist, "overlay/mods/x/main.js"), []);
+
+  // LINT-PORTABLE-3: find_bin() without nvm and hardcoded herdr-app check subset rejected
+  const badInstall = `
+    find_bin() { for dir in /opt/homebrew/bin /usr/local/bin; do :; done; }
+    for m in file-explorer git-panel; do herdr-app check "$TARGET/mods/$m"; done
+  `;
+  const vInst = checkInstallScriptInvariants(badInstall, "install.sh");
+  assert.equal(vInst.length, 2, `expected 2 LINT-PORTABLE-3 violations, got ${JSON.stringify(vInst)}`);
 });
 
 test("Full repository runLint() passes with 0 violations across all 29 mods", () => {

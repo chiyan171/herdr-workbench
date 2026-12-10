@@ -86,9 +86,14 @@ find_bin() {
   local found=""
   found="$(command -v "$name" 2>/dev/null || true)"
   if [ -n "$found" ] && [ -x "$found" ]; then printf "%s" "$found"; return 0; fi
-  for dir in /opt/homebrew/bin /usr/local/bin "$HOME/.local/bin" /Applications/LibreOffice.app/Contents/MacOS; do
+  for dir in /opt/homebrew/bin /usr/local/bin "$HOME/.local/bin" "$HOME/.volta/bin" "$HOME/.fnm/aliases/default/bin" "$HOME/.local/share/mise/shims" "$HOME/.asdf/shims" /Applications/LibreOffice.app/Contents/MacOS; do
     if [ -x "$dir/$name" ]; then printf "%s" "$dir/$name"; return 0; fi
   done
+  if [ "$name" = "node" ]; then
+    local nvm_node=""
+    nvm_node="$(ls -d "$HOME"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [ -n "$nvm_node" ] && [ -x "$nvm_node" ]; then printf "%s" "$nvm_node"; return 0; fi
+  fi
   return 1
 }
 
@@ -225,20 +230,6 @@ for script in \
   [ -f "$script" ] && chmod +x "$script"
 done
 
-# Prepend detected node path in session-park/main.js if node lives in nvm/custom dir
-if [ -n "$NODE_BIN" ] && [ "$NODE_BIN" != "/opt/homebrew/bin/node" ] && [ "$NODE_BIN" != "/usr/local/bin/node" ] && [ -f "$TARGET/mods/session-park/main.js" ]; then
-  "$NODE_BIN" -e '
-  const fs = require("fs");
-  const f = process.argv[1], nb = process.argv[2];
-  let s = fs.readFileSync(f, "utf8");
-  if (!s.includes(nb)) {
-    s = s.replace("const NODE_CANDIDATES = [\n", "const NODE_CANDIDATES = [\n  " + JSON.stringify(nb) + ",\n");
-    fs.writeFileSync(f, s);
-  }
-  ' "$TARGET/mods/session-park/main.js" "$NODE_BIN"
-  echo "==> Added local node path to session-park: $NODE_BIN"
-fi
-
 rm -f "$TARGET/layout.error"
 
 # Reconcile stale background daemons scoped strictly to $TARGET (never affects parallel test daemons)
@@ -255,8 +246,9 @@ if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
 fi
 
 if [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ] && command -v herdr-app >/dev/null 2>&1; then
-  echo "==> Running herdr-app check on core customized mods..."
-  for m in file-explorer docview docview-slots file-editor git-panel git-diff spaces-sidebar new-menu mark-agents-unread agent-orchestrator tabs-names pane-names go-to-file editor-links project-search session-park session-manager prompt-manager scheduler browser-annotator agent-usage; do
+  echo "==> Running herdr-app check on all installed overlay mods..."
+  for d in "$OVERLAY_DIR"/mods/*/; do
+    m="$(basename "$d")"
     [ -d "$TARGET/mods/$m" ] && herdr-app check "$TARGET/mods/$m"
   done
   if [ "$TARGET" = "$DEFAULT_TARGET" ]; then

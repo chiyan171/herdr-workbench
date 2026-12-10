@@ -33,7 +33,7 @@ import { layout as lanes, TOP, MID } from "./lanes.js";
 import { buildChangeTree, collectDirKeys, flattenChangeTree } from "./tree.js";
 import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndices } from "./refs-tree.js";
 import { detectSessionAgent, resolveDefaultWriter } from "./models.js";
-import { applyWriterSelection, buildRemoteMenuPayload, deserializeRepoSnapFromDisk, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk } from "./git-state.js";
+import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, deserializeRepoSnapFromDisk, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk } from "./git-state.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek } from "./remote-batch.js";
@@ -297,12 +297,14 @@ export default class GitPanel extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (c === "refresh") { this.stale = true; this.refresh(cx); }
-        else if (c === "fetch") this.ask({ op: "fetch" }, cx);
-        else if (c === "pull") this.pull(cx);
-        else if (c === "push") this.push(cx);
-        else if (c === "write") this.generate(cx);
-        else if (c === "branches") this.branches();
+        try {
+          if (c === "refresh") { this.stale = true; this.refresh(cx); }
+          else if (c === "fetch") this.ask({ op: "fetch" }, cx);
+          else if (c === "pull") this.pull(cx);
+          else if (c === "push") this.push(cx);
+          else if (c === "write") this.generate(cx);
+          else if (c === "branches") this.branches();
+        } catch (e) { console.log(`git-panel command error: ${e?.message ?? e}`); }
         cx.notify();
       }
     });
@@ -1640,7 +1642,8 @@ export default class GitPanel extends View {
   head(t, lay, wide = 0) {
     const isWide3 = lay?.mode === "wide3";
     const showWorkColumn = Boolean(lay?.showWorkColumn);
-    const compactHeader = wide > 0 && wide < 350;
+    const hdr = computeGitHeaderState({ isStandalone: this.isStandaloneNow(), showWorkColumn, wide });
+    const compactHeader = hdr.compactHeader;
     const wideTabBtn = (compact = false) => h_flex().id("git-open-tab").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .tooltip("在宽屏独立标签页打开三栏 Git 工作台 (Ctrl+Cmd+G)")

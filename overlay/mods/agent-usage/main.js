@@ -266,11 +266,13 @@ export default class Usage extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (c === "refresh") await this.collect(cx);
-        // Not bound: a range, the names or a limit chosen from a shell, for a look at them.
-        else if (RANGES.some((r) => r.id === c)) this.range = c;
-        else if (c === "names") this.flipNames();
-        else if (c === "claude" || c === "codex") this.focus = c;
+        try {
+          if (c === "refresh") await this.collect(cx);
+          // Not bound: a range, the names or a limit chosen from a shell, for a look at them.
+          else if (RANGES.some((r) => r.id === c)) this.range = c;
+          else if (c === "names") this.flipNames();
+          else if (c === "claude" || c === "codex") this.focus = c;
+        } catch (e) { console.log(`agent-usage command error: ${e?.message ?? e}`); }
         cx.notify();
       }
     });

@@ -569,7 +569,7 @@ done`;
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
           .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("恢复默认外部应用配置？"))
-          .child(div().text_size(12).text_color(t.muted).child("将默认启用 CodeBuddy CN 与 ego lite，并关闭其他内置预设及移除自定义启动器。"))
+          .child(div().text_size(12).text_color(t.muted).child("将恢复默认外部应用配置（默认启用 VS Code，关闭其他内置预设并移除自定义启动器）。"))
           .child(h_flex().pt(4).gap(8).justify_end()
             .child(button(t, "reset-cancel", "Cancel", cx => { this.reset = false; cx.notify(); }))
             .child(button(t, "reset-confirm", "Restore", cx => this.save(cx, { ...this.doc, apps: [...apps.defaultEnabledIds], disabledApps: [...apps.defaultDisabledIds] }), null, true))))));

@@ -216,7 +216,8 @@ export default class Spaces extends View {
     if (checking()) return;
     cx.spawn(async (cx) => {
       for (;;) {
-        this.command(await nextCommand());
+        const cmd = await nextCommand();
+        try { this.command(cmd); } catch (e) { console.log(`spaces-sidebar command error: ${e?.message ?? e}`); }
         cx.notify();
       }
     });
@@ -272,15 +273,16 @@ export default class Spaces extends View {
       if (this.busy[p.pane] && !busy[p.pane]) this.sameRepo(at[space], keys).forEach((k) => due.add(k));
     }
     this.busy = busy;
+    const keyHost = (k) => { try { return JSON.parse(k)?.[0]; } catch { return undefined; } };
     for (const m of machines()) {
       const ready = m.layout === "ready";
-      if (ready && this.ready[m.name] === false) for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
+      if (ready && this.ready[m.name] === false) for (const k of keys) if (keyHost(k) === m.name) due.add(k);
       this.ready[m.name] = ready;
     }
     if (window()?.active) {
       for (const k of keys) {
         const asks = this.git[k] || this.unsure.has(k);
-        if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
+        if (asks && !this.folded.has(keyHost(k)) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
       }
     }
     return due;
@@ -362,7 +364,11 @@ export default class Spaces extends View {
         if (done.error) notify({ title: `Couldn't ${op} ${names.stack(s)}`, body: done.error, level: "error" });
         this.listAt[on ?? ""] = 0;
         // Brought up for the first time: its compose stack has a name now.
-        if (s.kind === "compose" && !s.project) for (const k of Object.keys(this.stackFiles)) if (JSON.parse(k)[0] === on) this.stackFiles[k].at = 0;
+        if (s.kind === "compose" && !s.project) for (const k of Object.keys(this.stackFiles)) {
+          let kHost;
+          try { kHost = JSON.parse(k)?.[0]; } catch { kHost = undefined; }
+          if (kHost === on) this.stackFiles[k].at = 0;
+        }
         this.pollStacks(cx, true);
         cx.notify();
       }
@@ -477,7 +483,10 @@ export default class Spaces extends View {
 
   // One place's git: branch, ahead/behind, its repo.
   async check(key, cx) {
-    const [on, cwd] = JSON.parse(key);
+    let parsedKey = null;
+    try { parsedKey = JSON.parse(key); } catch { return; }
+    if (!Array.isArray(parsedKey) || parsedKey.length < 2) return;
+    const [on, cwd] = parsedKey;
     this.checked[key] = Date.now();
     this.unsure.delete(key);
     try {
@@ -704,7 +713,8 @@ export default class Spaces extends View {
       };
       const pending = this.syncing.get(mk);
       if (changed) {
-        const from = last ? JSON.parse(last) : null;
+        let from = null;
+        if (last) { try { from = JSON.parse(last); } catch { from = null; } }
         if (!landed(from)) {
           this.syncing.set(mk, { at: now, from });
           runFrom.set(on, from);

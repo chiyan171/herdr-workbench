@@ -507,3 +507,80 @@ test("D13 [I-SEARCH-CLEAR-UNIFIED]: all 5 core modules expose Zero-CLS inline �
   const feSrc = fs.readFileSync(path.join(baseDir, "file-explorer/main.js"), "utf8");
   assert.ok(!feSrc.includes('.child("×")'), "file-explorer Docs must use unified inline ✕ instead of external ×");
 });
+
+// D14 [I-SEARCH-CLEAR-BEHAVIOR]: Behavior-level property test proving type->clear ("") restores 100% identical state across core search engines
+test("D14 [I-SEARCH-CLEAR-BEHAVIOR]: typing any query then clearing to empty string restores exact initial list across all core search engines", async () => {
+  const docs = await import("../overlay/mods/file-explorer/docs.js");
+  const pmCore = await import("../overlay/mods/prompt-manager/core.js");
+  const smCore = await import("../overlay/mods/session-manager/core.js");
+  const gitRefs = await import("../overlay/mods/git-panel/refs-tree.js");
+  const forgeCore = await import("../overlay/mods/git-panel/forge-core.js");
+
+  // 1. Files/Docs search clear round-trip
+  const docsIdx = docs.buildIndexFromItems([
+    { path: "specs/architecture.md", mtime: 300, size: 1024 },
+    { path: "财务/Q4报告.xlsx", mtime: 200, size: 2048 },
+    { path: "design/mockup.png", mtime: 100, size: 512 },
+  ], false);
+  const docsBase = docs.buildDocRowPlan(docsIdx, { query: "", category: "all", sortBy: "mtime", sortDir: "desc", favSet: new Set(), recentList: [] });
+  for (const q of ["arch", "财务", "不存在-xyz", "xlsx", "  ", "mockup"]) {
+    const filtered = docs.buildDocRowPlan(docsIdx, { query: q, category: "all", sortBy: "mtime", sortDir: "desc", favSet: new Set(), recentList: [] });
+    assert.ok(filtered.codes.length <= docsBase.codes.length);
+    const cleared = docs.buildDocRowPlan(docsIdx, { query: "", category: "all", sortBy: "mtime", sortDir: "desc", favSet: new Set(), recentList: [] });
+    assert.deepEqual([...cleared.codes], [...docsBase.codes], `Docs clear after "${q}" must restore exact initial order`);
+  }
+
+  // 2. Prompt Manager search clear round-trip
+  const pmPrepared = pmCore.preparePrompts([
+    { id: "P-1", title: "Alpha", body: "Deploy pipeline", english: "Ship cleanly", cat: "general", use_count: 3 },
+    { id: "P-2", title: "中文标题", body: "审计脚本", notes: "重要备注", cat: "general", use_count: 1 },
+  ], [{ id: "general", name: "通用" }]);
+  const pmBase = pmCore.buildPromptPlan(pmPrepared, { query: "", scope: "all", category: "all" });
+  for (const q of ["deploy", "重要备注", "ship", "no-hit-999", "中文"]) {
+    const filtered = pmCore.buildPromptPlan(pmPrepared, { query: q, scope: "all", category: "all" });
+    assert.ok(filtered.items.length <= pmBase.items.length);
+    const cleared = pmCore.buildPromptPlan(pmPrepared, { query: "", scope: "all", category: "all" });
+    assert.deepEqual(cleared.items.map((x) => x.id), pmBase.items.map((x) => x.id), `Prompt clear after "${q}" must restore exact initial list`);
+  }
+
+  // 3. Session Manager search clear round-trip
+  const smPrepared = smCore.prepareSessions([
+    { id: "s1", agent: "claude", title: "Fix login race", cwd: "/repo/app", updatedAt: 2000, turns: 4 },
+    { id: "s2", agent: "codex", title: "性能压测报告", cwd: "/repo/bench", updatedAt: 1000, turns: 2 },
+  ]);
+  const smBase = smCore.buildSessionRows(smPrepared, { query: "", scope: "all", agent: "all" });
+  for (const q of ["login", "性能", "zzz-none"]) {
+    const filtered = smCore.buildSessionRows(smPrepared, { query: q, scope: "all", agent: "all" });
+    assert.ok(filtered.rows.length <= smBase.rows.length);
+    const cleared = smCore.buildSessionRows(smPrepared, { query: "", scope: "all", agent: "all" });
+    assert.deepEqual(cleared.rows.map((r) => r.key), smBase.rows.map((r) => r.key), `Session clear after "${q}" must restore exact rows`);
+  }
+
+  // 4. Git Refs & Forge search clear round-trip
+  const refInput = {
+    heads: [{ name: "main", head: true, oid: "a1" }, { name: "feat/search", head: false, oid: "b2" }],
+    remotes: [{ name: "origin/main", remote: "origin", branch: "main", oid: "a1" }],
+    tags: [{ name: "v2.0.0", oid: "a1" }],
+    stashes: [],
+    worktrees: [],
+    folded: {},
+    scope: "all",
+  };
+  const refBase = gitRefs.buildRefRows({ ...refInput, query: "" });
+  for (const q of ["feat", "v2.0", "nonexistent"]) {
+    gitRefs.buildRefRows({ ...refInput, query: q });
+    const cleared = gitRefs.buildRefRows({ ...refInput, query: "" });
+    assert.deepEqual(cleared.rows.map((r) => r.key), refBase.rows.map((r) => r.key), `Git refs clear after "${q}" must restore exact rows`);
+  }
+
+  const forgeItems = [
+    { key: "gh:a/b#1", number: 1, title: "Add search clear", author: "alice", headBranch: "feat/clear", state: "open" },
+    { key: "gh:a/b#2", number: 2, title: "Fix SSH timeout", author: "bob", headBranch: "fix/ssh", state: "open" },
+  ];
+  const forgeBase = forgeCore.filterForgeItems(forgeItems, { query: "", filter: "all" });
+  for (const q of ["clear", "bob", "missing-999"]) {
+    forgeCore.filterForgeItems(forgeItems, { query: q, filter: "all" });
+    const cleared = forgeCore.filterForgeItems(forgeItems, { query: "", filter: "all" });
+    assert.deepEqual(cleared.map((x) => x.key), forgeBase.map((x) => x.key), `Forge clear after "${q}" must restore exact items`);
+  }
+});

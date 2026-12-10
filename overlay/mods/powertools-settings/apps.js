@@ -7,7 +7,11 @@ export const appId = entry => typeof entry === "string" ? entry : entry.id;
 export const appLabel = entry => typeof entry === "string" ? (presets[entry]?.label ?? entry) : entry.label;
 
 export function readApps(text) {
-  const doc = text == null ? { apps: [...defaultEnabledIds], disabledApps: [...defaultDisabledIds] } : JSON.parse(text);
+  let doc;
+  if (text == null) doc = { apps: [...defaultEnabledIds], disabledApps: [...defaultDisabledIds] };
+  else {
+    try { doc = JSON.parse(text); } catch (e) { throw new Error(`Invalid JSON in external-apps.json: ${e?.message ?? e}`); }
+  }
   // Keep the authored entries. The launcher expands them into platform-specific plans for execution.
   if (!Array.isArray(doc?.apps) || (doc.disabledApps !== undefined && !Array.isArray(doc.disabledApps))) {
     throw new Error("Expected an apps list and an optional disabledApps list.");

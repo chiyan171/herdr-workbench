@@ -14,7 +14,7 @@ const REMOTE_ASSET_TTL_MS = 15000, REMOTE_ASSET_MAX = 128;
 export function createSerialQueue() { let t = Promise.resolve(); return (fn) => { const p = t.then(fn, fn); t = p.catch(() => {}); return p; }; }
 function findChrome(homeDir) {
   for (const d of ["/Applications", path.join(homeDir, "Applications")]) for (const n of ["Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge"]) { const p = path.join(d, `${n}.app/Contents/MacOS/${n}`); if (fs.existsSync(p)) return p; }
-  for (const n of ["google-chrome", "chromium", "chromium-browser", "msedge"]) { try { const p = execFileSync("which", [n], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); if (p) return p; } catch {} }
+  for (const n of ["google-chrome", "chromium", "chromium-browser", "msedge"]) { try { const p = execFileSync("which", [n], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }).trim(); if (p) return p; } catch {} }
   throw new Error("Install Chrome or Chromium for HTML previews");
 }
 async function resolveRemoteRealpath(filePath, machine) {

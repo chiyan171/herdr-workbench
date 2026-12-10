@@ -112,7 +112,8 @@ async function main() {
         try { fs.unlinkSync(args.inFile); } catch {}
       }
     }
-    const parsed = JSON.parse(raw);
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch (e) { throw new Error(`Invalid prompt store payload: ${e?.message ?? e}`); }
     const saved = saveStoreAtomic(args.store, parsed);
     process.stdout.write(JSON.stringify({ ok: true, updatedAt: saved.updatedAt }));
     return;

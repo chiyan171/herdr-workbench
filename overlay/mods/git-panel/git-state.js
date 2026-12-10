@@ -284,3 +284,18 @@ export function formatRepoIdentity({ root = null, on = null } = {}) {
   const machine = typeof on === "string" && on.trim() ? on.trim() : null;
   return { name, fullPath, machine, copyText: fullPath };
 }
+
+// Single-source header control state for narrow sidebar & wide Git headers (prevents missing wide-tab button).
+export function computeGitHeaderState({ isStandalone = false, showWorkColumn = false, wide = 0 } = {}) {
+  const standalone = Boolean(isStandalone);
+  const narrowHeader = !showWorkColumn;
+  const w = Number.isFinite(wide) ? wide : 0;
+  const compactHeader = narrowHeader && w > 0 && w < 350;
+  return {
+    compactHeader,
+    showWideTabBtn: !standalone,
+    showDockSidebarBtn: standalone,
+    wideTabLabel: compactHeader ? "↗" : "↗ 宽屏",
+    dockSidebarLabel: compactHeader ? "↙" : "↙ 侧边栏",
+  };
+}

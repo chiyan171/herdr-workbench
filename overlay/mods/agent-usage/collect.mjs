@@ -236,7 +236,7 @@ function scanFile(file, needles, onLine) {
 }
 
 function hasRg() {
-  try { return spawnSync('rg', ['--version'], { stdio: 'ignore' }).status === 0; } catch { return false; }
+  try { return spawnSync('rg', ['--version'], { stdio: 'ignore', timeout: 3000 }).status === 0; } catch { return false; }
 }
 
 // ripgrep prefilter: onLine(file, line) for every matching line under roots.

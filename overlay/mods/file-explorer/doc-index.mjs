@@ -56,7 +56,7 @@ function collectCandidatePaths(rootDir, statCap, { forceFallback = false } = {})
       ...[...EXT_TO_CI.keys()].flatMap((e) => ["--iglob", `*.${e}`]),
       ".",
     ];
-    const r = spawnSync(rgBin, args, { cwd: rootDir, maxBuffer: 64 * 1024 * 1024 });
+    const r = spawnSync(rgBin, args, { cwd: rootDir, maxBuffer: 64 * 1024 * 1024, timeout: 15000 });
     if (!r.error && (r.status === 0 || r.status === 1)) {
       rawPaths = r.stdout ? r.stdout.toString("utf8").split("\0") : [];
     }

@@ -67,7 +67,9 @@ export default class WorkspaceStatus extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (c === "toggle") setShared("names.hidden", shared("names.hidden") !== true);
+        try {
+          if (c === "toggle") setShared("names.hidden", shared("names.hidden") !== true);
+        } catch (e) { console.log(`hide-names command error: ${e?.message ?? e}`); }
         cx.notify();
       }
     });

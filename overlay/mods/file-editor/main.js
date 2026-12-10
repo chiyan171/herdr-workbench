@@ -180,7 +180,11 @@ export default class FileEditor extends View {
     if (checking()) return;
     if (this.initFile) this.load(this.initFile, cx);
     cx.spawn(async cx => {
-      for (;;) { const command = await nextCommand(); this.command(command, cx); cx.notify(); }
+      for (;;) {
+        const command = await nextCommand();
+        try { this.command(command, cx); } catch (e) { console.log(`file-editor command error: ${e?.message ?? e}`); }
+        cx.notify();
+      }
     });
     // A file on another machine is read again when its tab is shown, not on a timer.
     previews.prune();
@@ -2004,16 +2008,16 @@ export default class FileEditor extends View {
         .border_b(1).border_color(t.border).bg(t.surface)
         .child(this.button(t, `fe-refresh-${d.n}`, d.previewJob ? "Rendering…" : "Refresh", "Refresh this HTML snapshot",
           cx => this.refreshPreview(d, cx, true), { off: Boolean(d.previewJob) }))))
-      .when(Boolean(d.sourceLinks?.length), el => el.child(h_flex().id(`fe-source-links-${d.n}`).h(30).flex_none().min_w(0).gap(8).px(8)
+      .when(Boolean(d.sourceLinks?.length), el => el.child(h_flex().id(`fe-source-links-${d.side?.k ?? "a"}`).h(30).flex_none().min_w(0).gap(8).px(8)
         .items_center().overflow_x_scroll().border_b(1).border_color(t.border).text_size(11)
         .child(div().flex_none().text_color(t.muted).child("Source links"))
-        .children(d.sourceLinks.map((url, i) => div().id(`fe-source-link-${d.n}-${i}`).max_w(240).flex_none().truncate()
+        .children(d.sourceLinks.map((url, i) => div().id(`fe-source-link-${d.side?.k ?? "a"}-${i}`).max_w(240).flex_none().truncate()
           .text_color(t.accent).underline().cursor_pointer().tooltip(url)
           .on_click((_e, cx) => this.openLinkTarget(d.kind === "html" ? url.replace(/&amp;/gi, "&") : url, d, cx)).child(url)))))
       .child(body);
   }
 
-  statusBar(t, d, n = d.n) {
+  statusBar(t, d, sideKey = d.side?.k ?? "a") {
     const info = d.info, media = d.media, stats = d.stats;
     const items = [];
     if (info) items.push([previews.fileSize(info.size), `${info.size.toLocaleString()} bytes on disk`]);
@@ -2032,9 +2036,9 @@ export default class FileEditor extends View {
     if (d.dirty || d.csvEdit?.changed) items.push(["Unsaved"]);
     else if (d.readonly) items.push(["Read-only"]);
     if (d.on) items.push(["SSH", "Remote file"]);
-    return h_flex().id(`fe-status-${n}`).h(24).flex_none().min_w(0).px(10).gap(12).items_center().overflow_x_scroll()
+    return h_flex().id(`fe-status-${sideKey}`).h(24).flex_none().min_w(0).px(10).gap(12).items_center().overflow_x_scroll()
       .border_t(1).border_color(t.border).bg(t.surface).text_color(t.muted).text_size(11)
-      .children(items.map(([label, description], i) => div().id(`fe-stat-${n}-${i}`).flex_none().whitespace_nowrap()
+      .children(items.map(([label, description], i) => div().id(`fe-stat-${sideKey}-${i}`).flex_none().whitespace_nowrap()
         .when(Boolean(description), el => el.tooltip(description)).child(label)));
   }
 
@@ -2350,7 +2354,7 @@ export default class FileEditor extends View {
         .when(Boolean(d?.state && d.readonly && !(d.preview && d.kind === "html")), el => el.child(div().absolute().top(6).right(12).px(10).py(4).rounded(6).bg(t.popover).border_1().border_color(t.border).shadow_xs().text_size(11).text_color(t.dim)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(d.readonly))))
-      .when(Boolean(d), el => el.child(this.statusBar(t, d.of ?? d, d.n)))
+      .when(Boolean(d), el => el.child(this.statusBar(t, d.of ?? d, side.k)))
       // No id: presses go through it to the side.
       .when(veil > 0, el => el.child(div().absolute().inset_0().bg(tint(t.background, Math.round(veil * 255).toString(16).padStart(2, "0")))));
   }

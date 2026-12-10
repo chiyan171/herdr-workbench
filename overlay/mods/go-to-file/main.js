@@ -27,6 +27,16 @@ import * as fieldKeys from "./fieldkeys.js";
 // The mod that shows a file, one pane a tab, and what it reads in shared state (its header).
 const EDITOR = "file-editor";
 const DOCVIEW = "docview";
+let cachedTbBin;
+let tbProbePromise = null;
+function probeTerminalBrowser() {
+  if (cachedTbBin !== undefined) return Promise.resolve(cachedTbBin);
+  if (!tbProbePromise) {
+    tbProbePromise = exec("sh", ["-c", 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1'], { timeout: 1500 })
+      .then((res) => (cachedTbBin = res.code === 0 ? res.stdout.trim() : ""), () => (cachedTbBin = ""));
+  }
+  return tbProbePromise;
+}
 const DOCVIEW_EXT = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|pdf|png|jpe?g|gif|webp|svg|bmp|ico|icns|hei[cf]|avif|tiff?)$/i;
 // A row's height, and how many rows show before the list scrolls.
 const ROW = 30, TALL = 10;
@@ -68,7 +78,9 @@ export default class GoToFile extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (c === "up" || c === "down") { this.move(c === "up" ? -1 : 1); cx.notify(); }
+        try {
+          if (c === "up" || c === "down") { this.move(c === "up" ? -1 : 1); cx.notify(); }
+        } catch (e) { console.log(`go-to-file command error: ${e?.message ?? e}`); }
       }
     });
     this.load(cx);
@@ -229,8 +241,7 @@ export default class GoToFile extends View {
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];
       if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
       const hname = full.split("/").filter(Boolean).pop() || full;
-      exec("sh", ["-c", 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1'], { timeout: 1500 }).then((res) => {
-        const tb = res.code === 0 ? res.stdout.trim() : "";
+      probeTerminalBrowser().then((tb) => {
         if (tb) {
           setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
           run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", full] });

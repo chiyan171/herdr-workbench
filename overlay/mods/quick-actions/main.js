@@ -84,8 +84,10 @@ export default class QuickActions extends View {
       for (;;) {
         const c = await nextCommand();
         if (kitOff()) continue;
-        if (c === "open") run("mod.open", { name: MOD });
-        else if (c.startsWith("run-")) this.runById(cx, c.slice(4));
+        try {
+          if (c === "open") run("mod.open", { name: MOD });
+          else if (c.startsWith("run-")) this.runById(cx, c.slice(4));
+        } catch (e) { console.log(`quick-actions runner command error: ${e?.message ?? e}`); }
       }
     });
   }
@@ -229,15 +231,17 @@ export default class QuickActions extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        const a = (id) => this.shownList().find((x) => x.id === id);
-        if (c === "new") this.edit(cx, null);
-        else if (c.startsWith("edit-") && a(c.slice(5))) this.edit(cx, a(c.slice(5)));
-        else if (c === "list") this.back(cx);
-        else if (c === "save" && this.view === "edit") this.save(cx);
-        else if (c === "demo") { this.demo = !this.demo; this.selected = 0; this.listScroll.scroll_to_item(0); cx.notify(); }
-        else if (c.startsWith("pin-") && a(c.slice(4))) this.pin(cx, a(c.slice(4)));
-        else if (this.view === "list" && (c === "down" || c === "up")) this.move(cx, c === "down" ? 1 : -1);
-        else if (c === "enter") { if (this.view === "list") this.runSelected(cx); else if (this.view === "confirm") this.confirmRun(cx); }
+        try {
+          const a = (id) => this.shownList().find((x) => x.id === id);
+          if (c === "new") this.edit(cx, null);
+          else if (c.startsWith("edit-") && a(c.slice(5))) this.edit(cx, a(c.slice(5)));
+          else if (c === "list") this.back(cx);
+          else if (c === "save" && this.view === "edit") this.save(cx);
+          else if (c === "demo") { this.demo = !this.demo; this.selected = 0; this.listScroll.scroll_to_item(0); cx.notify(); }
+          else if (c.startsWith("pin-") && a(c.slice(4))) this.pin(cx, a(c.slice(4)));
+          else if (this.view === "list" && (c === "down" || c === "up")) this.move(cx, c === "down" ? 1 : -1);
+          else if (c === "enter") { if (this.view === "list") this.runSelected(cx); else if (this.view === "confirm") this.confirmRun(cx); }
+        } catch (e) { console.log(`quick-actions dialog command error: ${e?.message ?? e}`); }
       }
     });
     cx.timer.after(40, () => (this.view === "confirm" ? this.handle.focus() : this.search.focus()));

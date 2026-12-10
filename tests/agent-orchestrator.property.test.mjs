@@ -309,5 +309,5 @@ test("AO7: cross-mod integration contracts (layout, sidebar, git-panel, new-menu
   checkFile("../overlay/mods/pane-names/main.js", /ph-handoff-/, "pane-names must render Handoff actionPill");
   checkFile("../overlay/mods/mark-agents-unread/main.js", /agent-orchestrator\.queue-counts/, "mark-agents-unread must render Q·N badge");
   checkFile("../overlay/mods/mark-agents-unread/menu.js", /Prompt Queue/, "mark-agents-unread menu must expose Prompt Queue");
-  checkFile("../install.sh", /agent-orchestrator/, "install.sh must check agent-orchestrator");
+  checkFile("../install.sh", /"\$OVERLAY_DIR"\/mods\/\*\/|agent-orchestrator/, "install.sh must check all overlay mods including agent-orchestrator");
 });

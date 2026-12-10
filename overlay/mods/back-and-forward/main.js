@@ -44,7 +44,9 @@ export default class BackForward extends View {
     if (!checking()) cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
-        if (command === "back" || command === "forward") this.go(command === "back" ? -1 : 1, cx);
+        try {
+          if (command === "back" || command === "forward") this.go(command === "back" ? -1 : 1, cx);
+        } catch (e) { console.log(`back-and-forward command error: ${e?.message ?? e}`); }
         cx.notify();
       }
     });

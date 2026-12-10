@@ -100,7 +100,8 @@ function tone(t, status) {
 
 export async function coreMachines() {
   const result = await hc(["machine", "ls", "--json"]);
-  return result.code === 0 ? (JSON.parse(result.stdout).machines ?? []).filter(m => !m.temporary) : null;
+  if (result.code !== 0) return null;
+  try { return (JSON.parse(result.stdout).machines ?? []).filter(m => !m.temporary); } catch { return null; }
 }
 
 export class SpaceList {
@@ -301,7 +302,10 @@ export class SpaceList {
 
   // One place's git: branch, ahead/behind, its repo.
   async check(key, cx) {
-    const [on, cwd] = JSON.parse(key);
+    let parsedKey = null;
+    try { parsedKey = JSON.parse(key); } catch { return; }
+    if (!Array.isArray(parsedKey) || parsedKey.length < 2) return;
+    const [on, cwd] = parsedKey;
     this.checked[key] = Date.now();
     this.unsure.delete(key);
     try {

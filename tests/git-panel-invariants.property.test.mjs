@@ -6,6 +6,7 @@ import { performance } from "node:perf_hooks";
 
 import {
   buildRemoteMenuPayload,
+  computeGitHeaderState,
   formatRepoIdentity,
   hydrateRepoSnap,
   isGitPanelVisible,
@@ -413,4 +414,22 @@ test("GI13: formatRepoIdentity normalizes local, CJK/space, trailing-slash, root
   assert.equal(formatRepoIdentity({ root: "   ", on: "build-box" }), null);
   assert.equal(formatRepoIdentity({ root: null }), null);
   assert.equal(formatRepoIdentity(), null);
+});
+
+// GI14 [I-GIT-HEADER-WIDE-BTN]: Behavior-level fuzz for B-07 (wide-tab button visible in BOTH narrow & wide headers when !standalone; compact clamp)
+test("GI14 [I-GIT-HEADER-WIDE-BTN]: computeGitHeaderState enforces wide-tab/dock mutual exclusion & compact clamp across 300 trials", () => {
+  const rng = mulberry32(0x9170b07);
+  for (let i = 0; i < 300; i++) {
+    const isStandalone = rng() < 0.5;
+    const showWorkColumn = rng() < 0.5;
+    const wide = i % 10 === 0 ? 0 : Math.floor(rng() * 1600);
+    const st = computeGitHeaderState({ isStandalone, showWorkColumn, wide });
+    assert.equal(st.showWideTabBtn, !isStandalone, `trial ${i}: docked header must ALWAYS expose wide-tab button`);
+    assert.equal(st.showDockSidebarBtn, isStandalone, `trial ${i}: standalone header must ALWAYS expose dock-sidebar button`);
+    assert.notEqual(st.showWideTabBtn, st.showDockSidebarBtn, `trial ${i}: wide-tab & dock-sidebar buttons are strictly mutually exclusive`);
+    const expectCompact = !showWorkColumn && wide > 0 && wide < 350;
+    assert.equal(st.compactHeader, expectCompact, `trial ${i}: compactHeader mismatch for showWorkColumn=${showWorkColumn} wide=${wide}`);
+    assert.equal(st.wideTabLabel, expectCompact ? "↗" : "↗ 宽屏");
+    assert.equal(st.dockSidebarLabel, expectCompact ? "↙" : "↙ 侧边栏");
+  }
 });

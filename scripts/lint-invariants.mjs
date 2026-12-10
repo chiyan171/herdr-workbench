@@ -13,28 +13,10 @@ const violations = [];
 const fail = (file, line, rule, msg) => violations.push(`${file}:${line} [${rule}] ${msg}`);
 const lineAt = (src, idx) => src.slice(0, idx).split("\n").length;
 
-export const LEGACY_UNGUARDED_JSON_PARSE_RATCHET = Object.freeze({
-  "overlay/mods/docview/docview-daemon.mjs": 3,
-  "overlay/mods/docview/engine.js": 3,
-  "overlay/mods/docview/main.js": 1,
-  "overlay/mods/file-editor/preview.js": 1,
-  "overlay/mods/file-explorer/app-config.js": 1,
-  "overlay/mods/file-explorer/main.js": 2,
-  "overlay/mods/git-panel/forge-cli.js": 8,
-  "overlay/mods/powertools-settings/app-config.js": 1,
-  "overlay/mods/powertools-settings/apps.js": 1,
-  "overlay/mods/project-search/app-config.js": 1,
-  "overlay/mods/prompt-manager/store.mjs": 1,
-  "overlay/mods/side-names/spaces.js": 2,
-  "overlay/mods/spaces-sidebar/app-config.js": 1,
-  "overlay/mods/spaces-sidebar/main.js": 5,
-});
+// Both ratchets are now zeroed out (0 legacy unguarded JSON.parse, 0 timeout-less .mjs subprocess calls).
+export const LEGACY_UNGUARDED_JSON_PARSE_RATCHET = Object.freeze({});
 
-export const LEGACY_MJS_SUBPROC_TIMEOUT_RATCHET = Object.freeze({
-  "overlay/mods/agent-usage/collect.mjs": 1,
-  "overlay/mods/file-editor/html-daemon.mjs": 1,
-  "overlay/mods/file-explorer/doc-index.mjs": 1,
-});
+export const LEGACY_MJS_SUBPROC_TIMEOUT_RATCHET = Object.freeze({});
 
 // Zero-dependency JS tokenizer skipping comments, strings, template literals (with ${} nesting), and regex literals.
 export function tokenizeJs(src) {
@@ -674,8 +656,8 @@ if (prSrc.includes("fg-det-${this.provider}-${this.subTab}")) {
 }
 const feEditRel = "overlay/mods/file-editor/main.js";
 const feEditSrc = fs.readFileSync(path.join(REPO_ROOT, feEditRel), "utf8");
-if (feEditSrc.includes("fe-view-${d.n}") || feEditSrc.includes("fe-media-frame-${d.n}")) {
-  fail(feEditRel, 1, "LINT-GPUI-6", "file-editor/main.js preview/media containers must use constant per-side IDs, never dynamic d.n");
+if (feEditSrc.includes("fe-view-${d.n}") || feEditSrc.includes("fe-media-frame-${d.n}") || feEditSrc.includes("fe-source-links-${d.n}") || feEditSrc.includes("fe-status-${n}")) {
+  fail(feEditRel, 1, "LINT-GPUI-6", "file-editor/main.js preview/media/source-links/status scroll containers must use constant per-side IDs, never dynamic d.n");
 }
 const psSetRel = "overlay/mods/powertools-settings/main.js";
 const psSetSrc = fs.readFileSync(path.join(REPO_ROOT, psSetRel), "utf8");
@@ -743,41 +725,21 @@ if (!gpStateSrc.includes("baseCommits") || !gpStateSrc.includes("heldBySpace")) 
   fail(gpStateRel, 1, "LINT-GIT-1", "git-panel/git-state.js must preserve baseCommits in snap and heldBySpace in location resolution");
 }
 
-// LINT-TASK-1: Critical nextCommand() loops must wrap dispatch in try/catch so a single handler throw cannot kill the command loop permanently
-for (const cmdRel of [
-  "overlay/mods/tabs-names/main.js",
-  "overlay/mods/agent-orchestrator/main.js",
-  "overlay/mods/session-manager/main.js",
-  "overlay/mods/prompt-manager/main.js",
-  "overlay/mods/scheduler/main.js",
-  "overlay/mods/file-explorer/main.js",
-  "overlay/mods/browser-annotator/main.js",
-]) {
-  const cmdSrc = fs.readFileSync(path.join(REPO_ROOT, cmdRel), "utf8");
-  const loopIdx = cmdSrc.indexOf("await nextCommand()");
-  if (loopIdx >= 0) {
-    const windowSlice = cmdSrc.slice(Math.max(0, loopIdx - 120), loopIdx + 500);
-    if (!windowSlice.includes("try {") && !windowSlice.includes("try{")) {
-      fail(cmdRel, lineAt(cmdSrc, loopIdx), "LINT-TASK-1", `${cmdRel} nextCommand() loop must wrap command handling in try/catch`);
+// LINT-TASK-1: Repo-wide nextCommand() loop guard across ALL 29 mods (zero hardcoded whitelist)
+// LINT-TASK-2: Repo-wide fetch() timeout guard across ALL 29 mods (.js & .mjs, excluding browser overlay)
+// LINT-GPUI-4 (repo-wide): All v_virtual_list() range callbacks across ALL 29 mods forbid inline event handlers
+for (const modName of mods) {
+  const modDir = path.join(MODS_DIR, modName);
+  for (const entry of fs.readdirSync(modDir)) {
+    if (!/\.(m?js)$/.test(entry)) continue;
+    if (modName === "browser-annotator" && entry === "annotator-overlay.js") continue;
+    const rel = `overlay/mods/${modName}/${entry}`;
+    const src = fs.readFileSync(path.join(modDir, entry), "utf8");
+    if (entry.endsWith(".js")) {
+      for (const v of checkNextCommandGuards(src, rel)) fail(v.file, v.line, v.rule, v.msg);
+      for (const v of checkVirtualListInlineHandlers(src, rel)) fail(v.file, v.line, v.rule, v.msg);
     }
-  }
-}
-
-// LINT-TASK-2: Daemon/forge HTTP fetch() calls must carry timeout protection (via Promise.race / fetchWithTimeout)
-for (const fetchRel of [
-  "overlay/mods/scheduler/main.js",
-  "overlay/mods/browser-annotator/main.js",
-  "overlay/mods/pane-names/main.js",
-  "overlay/mods/powertools-settings/main.js",
-  "overlay/mods/file-explorer/main.js",
-  "overlay/mods/docview/engine.js",
-  "overlay/mods/file-editor/preview.js",
-  "overlay/mods/git-panel/forge-cli.js",
-]) {
-  const fetchSrc = fs.readFileSync(path.join(REPO_ROOT, fetchRel), "utf8");
-  const hasTimeout = fetchSrc.includes("fetchWithTimeout") || fetchSrc.includes("Promise.race(");
-  if (!hasTimeout) {
-    fail(fetchRel, 1, "LINT-TASK-2", `${fetchRel} must guard fetch() calls with Promise.race / fetchWithTimeout`);
+    for (const v of checkFetchTimeoutGuards(src, rel)) fail(v.file, v.line, v.rule, v.msg);
   }
 }
 
@@ -817,25 +779,25 @@ for (const modName of mods) {
   }
 }
 
-// LINT-PORTABLE-1: Plugins must remain portable to any clean machine with zero hardcoded private DB IDs or private app bundles
+// LINT-PORTABLE-1 & LINT-PORTABLE-2: Run portable source checks across all mods
 for (const modName of mods) {
   const modDir = path.join(MODS_DIR, modName);
   for (const entry of fs.readdirSync(modDir)) {
     if (!entry.endsWith(".js") && !entry.endsWith(".mjs")) continue;
     const rel = `overlay/mods/${modName}/${entry}`;
     const src = fs.readFileSync(path.join(modDir, entry), "utf8");
-    if (src.includes("wlfkazqruz36xvz5fklnhzv6l4")) {
-      fail(rel, 1, "LINT-PORTABLE-1", "Never hardcode private Magpie artifact IDs in portable Herdr mods");
+    for (const v of checkPortableSource(src, rel, modName)) {
+      fail(v.file, v.line, v.rule, v.msg);
     }
-    if (modName === "prompt-manager" && /magpie/i.test(src)) {
-      fail(rel, 1, "LINT-PORTABLE-1", "prompt-manager must stay 100% local and decoupled from Magpie");
-    }
-    if (src.includes("com.citrolabs.ego.lite") || src.includes("com.tencent.codebuddycn")) {
-      fail(rel, 1, "LINT-PORTABLE-1", "Never hardcode private app bundle IDs (ego lite / CodeBuddy CN); use config-driven web.externalBrowser or External Apps picker");
-    }
-    if (entry.endsWith(".js") && /const\s+TERMINAL_BROWSER\s*=\s*["']\/opt\/homebrew\/bin\/terminal-browser["']/.test(src)) {
-      fail(rel, 1, "LINT-PORTABLE-2", "Never hardcode /opt/homebrew/bin/terminal-browser; use findTerminalBrowser() across PATH + Apple Silicon + Intel + external fallback");
-    }
+  }
+}
+
+// LINT-PORTABLE-3: Installer script structural invariants
+const installShPath = path.join(REPO_ROOT, "install.sh");
+if (fs.existsSync(installShPath)) {
+  const installSrc = fs.readFileSync(installShPath, "utf8");
+  for (const v of checkInstallScriptInvariants(installSrc, "install.sh")) {
+    fail(v.file, v.line, v.rule, v.msg);
   }
 }
 
@@ -884,6 +846,18 @@ for (const modName of mods) {
   }
 }
 
+// LINT-UI-PANE-CONTROLS: pane-names split/zoom/close buttons must stay permanently visible (zero hover-shift)
+const pnMainRel = "overlay/mods/pane-names/main.js";
+const pnMainSrc = fs.readFileSync(path.join(REPO_ROOT, pnMainRel), "utf8");
+for (const btnId of ["ph-r-${pane}", "ph-d-${pane}", "ph-z-${pane}", "ph-x-${pane}"]) {
+  if (!pnMainSrc.includes(btnId)) {
+    fail(pnMainRel, 1, "LINT-UI-PANE-CONTROLS", `pane-names/main.js missing permanent header control ${btnId}`);
+  }
+}
+if (/\bthis\.hovered\b|\bhovered\s*\?\s*this\.button/.test(pnMainSrc)) {
+  fail(pnMainRel, 1, "LINT-UI-PANE-CONTROLS", "pane-names/main.js must not gate split/zoom/close buttons on hover state (causes layout shift)");
+}
+
 // LINT-GPUI-8: InputState.new / TextareaState.new / EditorState.new MUST NEVER run synchronously during render()
 for (const modName of mods) {
   const modDir = path.join(MODS_DIR, modName);
@@ -899,6 +873,115 @@ for (const modName of mods) {
 }
 
   return { violations: [...violations], modCount: mods.length };
+}
+
+// LINT-PORTABLE-1 & LINT-PORTABLE-2: Pure portable source checker (zero private apps/IDs, zero Apple-Silicon-only terminal-browser hardcoding)
+export function checkPortableSource(src, rel, modName = "") {
+  const found = [];
+  if (src.includes("wlfkazqruz36xvz5fklnhzv6l4")) {
+    found.push({ file: rel, line: lineAt(src, src.indexOf("wlfkazqruz36xvz5fklnhzv6l4")), rule: "LINT-PORTABLE-1", msg: "Never hardcode private Magpie artifact IDs in portable Herdr mods" });
+  }
+  if (modName === "prompt-manager" && /magpie/i.test(src)) {
+    found.push({ file: rel, line: 1, rule: "LINT-PORTABLE-1", msg: "prompt-manager must stay 100% local and decoupled from Magpie" });
+  }
+  if (src.includes("com.citrolabs.ego.lite") || src.includes("com.tencent.codebuddycn")) {
+    found.push({ file: rel, line: 1, rule: "LINT-PORTABLE-1", msg: "Never hardcode private app bundle IDs (ego lite / CodeBuddy CN); use config-driven web.externalBrowser or External Apps picker" });
+  }
+  const privName = src.match(/\b(?:ego\s+lite|codebuddy\s*cn)\b/i);
+  if (privName) {
+    found.push({ file: rel, line: lineAt(src, privName.index), rule: "LINT-PORTABLE-1", msg: `Never hardcode private app display name "${privName[0]}" in portable mods` });
+  }
+  if (rel.endsWith(".js")) {
+    const mConst = src.match(/const\s+TERMINAL_BROWSER\s*=\s*["']\/opt\/homebrew\/bin\/terminal-browser["']/);
+    if (mConst) {
+      found.push({ file: rel, line: lineAt(src, mConst.index), rule: "LINT-PORTABLE-2", msg: "Never hardcode /opt/homebrew/bin/terminal-browser; use findTerminalBrowser() across PATH + Apple Silicon + Intel + external fallback" });
+    }
+    const mTest = src.match(/exec\s*\(\s*["']test["']\s*,\s*\[\s*["']-x["']\s*,\s*["']\/opt\/homebrew\/bin\/terminal-browser["']/);
+    if (mTest) {
+      found.push({ file: rel, line: lineAt(src, mTest.index), rule: "LINT-PORTABLE-2", msg: "Never probe only /opt/homebrew/bin/terminal-browser; probe PATH + Apple Silicon + Intel" });
+    }
+    const mArgv = src.match(/argv\s*:\s*\[[^\]]*["']\/opt\/homebrew\/bin\/terminal-browser["']/);
+    if (mArgv) {
+      found.push({ file: rel, line: lineAt(src, mArgv.index), rule: "LINT-PORTABLE-2", msg: "Never launch hardcoded /opt/homebrew/bin/terminal-browser in argv; use resolved binary with external fallback" });
+    }
+  }
+  return found;
+}
+
+// LINT-PORTABLE-3: Installer script structural invariants (scoped daemon pkill, no in-place JS mutation, non-destructive rsync)
+export function checkInstallScriptInvariants(src, rel = "install.sh") {
+  const found = [];
+  for (const m of src.matchAll(/\bpkill\s+-f\s+([^\n|;&]+)/g)) {
+    const arg = m[1].trim();
+    if (!arg.includes("$TARGET/")) {
+      found.push({ file: rel, line: lineAt(src, m.index), rule: "LINT-PORTABLE-3", msg: `Unscoped pkill -f ${arg} can kill parallel test daemons; scope strictly to "$TARGET/mods/$daemon"` });
+    }
+  }
+  if (src.includes("NODE_CANDIDATES")) {
+    found.push({ file: rel, line: lineAt(src, src.indexOf("NODE_CANDIDATES")), rule: "LINT-PORTABLE-3", msg: "Do not mutate installed mod JS source via NODE_CANDIDATES regex; use data/herdr-workbench/runtime-env.json + dynamic findNode()" });
+  }
+  if (src.includes("rsync ") && (!src.includes('--exclude="settings.json"') || !src.includes('--exclude="keys.json"'))) {
+    found.push({ file: rel, line: lineAt(src, src.indexOf("rsync ")), rule: "LINT-PORTABLE-3", msg: "install.sh rsync must exclude settings.json & keys.json and merge non-destructively via scripts/install-lib.mjs" });
+  }
+  if (src.includes("find_bin()") && !src.includes(".nvm/versions/node")) {
+    found.push({ file: rel, line: lineAt(src, src.indexOf("find_bin()")), rule: "LINT-PORTABLE-3", msg: "install.sh find_bin() must probe NVM/fnm/Volta/mise/asdf node paths for minimal-PATH shells" });
+  }
+  if (src.includes("herdr-app check") && !src.includes('"$OVERLAY_DIR"/mods/*/')) {
+    found.push({ file: rel, line: lineAt(src, src.indexOf("herdr-app check")), rule: "LINT-PORTABLE-3", msg: "install.sh herdr-app check loop must iterate all overlay mods dynamically, not a hardcoded subset" });
+  }
+  return found;
+}
+
+// Repo-wide LINT-TASK-1 pure checker: every `await nextCommand()` loop must wrap dispatch in try/catch
+export function checkNextCommandGuards(src, rel = "<inline>") {
+  const found = [];
+  let idx = 0;
+  while ((idx = src.indexOf("await nextCommand()", idx)) >= 0) {
+    const lineStart = src.lastIndexOf("\n", idx) + 1;
+    if (!/^\s*\/\//.test(src.slice(lineStart, idx))) {
+      const forIdx = src.lastIndexOf("for", idx);
+      const braceIdx = forIdx >= 0 && idx - forIdx < 160 ? src.indexOf("{", forIdx) : -1;
+      const loopBody = braceIdx >= 0 && braceIdx < idx
+        ? src.slice(braceIdx, skipBalanced(src, braceIdx, "{", "}"))
+        : src.slice(Math.max(0, idx - 120), idx + 240);
+      if (!/\btry\s*\{/.test(loopBody)) {
+        found.push({ file: rel, line: lineAt(src, idx), rule: "LINT-TASK-1", msg: `${rel} nextCommand() loop must wrap command handling in try/catch` });
+      }
+    }
+    idx += 19;
+  }
+  return found;
+}
+
+// Repo-wide LINT-TASK-2 pure checker: every file calling fetch() must carry timeout protection
+export function checkFetchTimeoutGuards(src, rel = "<inline>") {
+  const codeNoComments = src.replace(/^\s*\/\/.*$/gm, "");
+  if (!/\bfetch\s*\(/.test(codeNoComments)) return [];
+  const hasTimeout = src.includes("fetchWithTimeout") || src.includes("Promise.race(") || src.includes("AbortSignal.timeout") || src.includes("AbortController");
+  if (hasTimeout) return [];
+  const m = /\bfetch\s*\(/.exec(src);
+  return [{ file: rel, line: m ? lineAt(src, m.index) : 1, rule: "LINT-TASK-2", msg: `${rel} must guard fetch() calls with Promise.race / fetchWithTimeout / AbortController` }];
+}
+
+// Repo-wide LINT-GPUI-4 pure checker: inspect 5th arg (rangeFn) of every v_virtual_list() call for inline event handlers
+export function checkVirtualListInlineHandlers(src, rel = "<inline>") {
+  const found = [];
+  const evRe = /\.(on_click|on_mouse_down|on_mouse_up|on_hover|on_key_down|on_scroll_wheel)\s*\(/;
+  for (const m of src.matchAll(/\bv_virtual_list\s*\(/g)) {
+    const openIdx = m.index + m[0].length - 1;
+    const closeIdx = skipBalanced(src, openIdx, "(", ")");
+    const callBody = src.slice(openIdx + 1, Math.max(openIdx + 1, closeIdx - 1));
+    const bad = evRe.exec(callBody);
+    if (bad) {
+      found.push({
+        file: rel,
+        line: lineAt(src, openIdx + 1 + bad.index),
+        rule: "LINT-GPUI-4",
+        msg: `v_virtual_list() range builder must not attach inline ${bad[0]} (GPUI throws during layout pass -> blank list)`,
+      });
+    }
+  }
+  return found;
 }
 
 // Pure checker for LINT-GPUI-8: walks synchronous class method call graph from render()
