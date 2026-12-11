@@ -25,6 +25,7 @@ import {
   sanitizeHcEnv,
   terminateAgentTerminal,
 } from "../overlay/mods/session-manager/session-suspend.mjs";
+import { mergeInstallConfigs, mergeKeys } from "../scripts/install-lib.mjs";
 
 function makeRng(seed = 20261211) {
   let x = seed >>> 0;
@@ -556,4 +557,127 @@ test("SS7: normalizeSuspendStore & sanitizeHcEnv are resilient to adversarial/co
   assert.equal(clean.HC_SCOPE, undefined);
   assert.equal(clean.HC_TERMINAL_SOCKET, undefined);
   assert.equal(clean.PATH, "/usr/bin");
+});
+
+test("SS8: force-quit / cold-restart survival (disk reload, regenerated hc addresses, hc keep, and legacy session-park migration)", async () => {
+  // 1. Force-quit + hc server restart where terminal addresses & pane IDs regenerated:
+  //    - Entry A: pane ID survived, terminal address changed (t4n -> t99) -> MUST restore in-place on t99!
+  //    - Entry B: address, pane, AND tab ID all regenerated, same Space + tabName -> MUST restore in-place via Tier 4 without creating duplicate tab!
+  //    - Entry C: tab disappeared completely after crash -> MUST recreate in exact original Space with original tabName & cwd!
+  const entries = [
+    {
+      address: "t4n", pane: "p1", tab: "tb1", tabName: "跳板机-1222", tabNamed: true, panesInTab: 1,
+      space: "sp1", spaceName: "跳板机", spaceFolder: "/work/a", machine: "", cwd: "/work/a",
+      agent: "antigravity", sessionId: "sid-a", title: "跳板机-1222",
+      resumeCommand: "agy --conversation sid-a", resumeArgv: ["agy", "--conversation", "sid-a"],
+    },
+    {
+      address: "t5q", pane: "p2-old", tab: "tb2-old", tabName: "电脑优化", tabNamed: true, panesInTab: 1,
+      space: "sp1", spaceName: "跳板机", spaceFolder: "/work/b", machine: "", cwd: "/work/b",
+      agent: "codex", sessionId: "sid-b", title: "电脑优化",
+      resumeCommand: "codex --no-daemon resume sid-b", resumeArgv: ["codex", "--no-daemon", "resume", "sid-b"],
+    },
+    {
+      address: "t6z", pane: "p3-gone", tab: "tb3-gone", tabName: "已关闭页", tabNamed: true, panesInTab: 1,
+      space: "sp1", spaceName: "跳板机", spaceFolder: "/work/c", machine: "", cwd: "/work/c",
+      agent: "claude", sessionId: "sid-c", title: "已关闭页",
+      resumeCommand: "claude --resume sid-c", resumeArgv: ["claude", "--resume", "sid-c"],
+    },
+  ];
+
+  // Round-trip through disk JSON (simulating complete Herdr process termination & fresh process startup)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-restart-proof-"));
+  try {
+    const suspPath = path.join(tmpDir, "data/session-manager/suspended.json");
+    runSaveStateAction({
+      suspendedPath: suspPath,
+      payload: {
+        machine: "",
+        snapshot: { machine: "", suspendedAt: Date.now(), activeSpace: "sp1", activeTab: "tb1", focusedPane: "p1", entries },
+      },
+    });
+    const reloaded = normalizeSuspendStore(JSON.parse(fs.readFileSync(suspPath, "utf8")));
+    const snap = getMachineSuspendSnapshot(reloaded, "");
+    assert.equal(snap?.entries.length, 3, "cold restart MUST reload all 3 suspended entries from disk");
+    assert.equal(getSuspendButtonState({ snapshot: snap, liveCount: 0 }).label, "恢复 (3)");
+
+    const postRestartState = {
+      spacesList: [{
+        id: "sp1", name: "跳板机", folder: "/work/a", machine: null, active: true,
+        tabs: [
+          { id: "tb1", name: "跳板机-1222", named: true, active: true },
+          { id: "tb2-new", name: "电脑优化", named: true, active: false },
+        ],
+      }],
+      panesList: [
+        { pane: "p1", tab: "tb1", terminal: "t99", cwd: "/work/a", program: { key: "zsh", shell: true } },
+        { pane: "p2-new", tab: "tb2-new", terminal: "t100", cwd: "/work/b", program: { key: "zsh", shell: true } },
+      ],
+      terminalsList: [
+        { address: "t99", state: "live", pid: 1001, argv: ["/bin/zsh", "-l"], foreground: { pid: 1001, name: "zsh", cwd: "/work/a" } },
+        { address: "t100", state: "live", pid: 1002, argv: ["/bin/zsh", "-l"], foreground: { pid: 1002, name: "zsh", cwd: "/work/b" } },
+      ],
+      claimedAddresses: new Set(),
+    };
+
+    const actA = resolveSuspendedEntryAction(snap.entries[0], postRestartState);
+    assert.equal(actA.action, "in-place");
+    assert.equal(actA.address, "t99", "must pick up regenerated hc address via surviving pane ID");
+
+    const actB = resolveSuspendedEntryAction(snap.entries[1], postRestartState);
+    assert.equal(actB.action, "in-place");
+    assert.equal(actB.address, "t100", "must restore in-place via Space + tabName even if address/pane/tab IDs all regenerated");
+
+    const actC = resolveSuspendedEntryAction(snap.entries[2], postRestartState);
+    assert.equal(actC.action, "tab.new");
+    assert.equal(actC.spaceId, "sp1");
+    assert.equal(actC.name, "已关闭页");
+
+    // 2. Verify terminateAgentTerminal marks keep=true on non-kept local shell terminals so tabs survive hc restart
+    const hcCalls = [];
+    let termLive = {
+      address: "t_unkept", state: "live", keep: false, pid: 500, argv: ["/bin/zsh", "-l"],
+      foreground: { pid: 501, name: "agy", argv: ["agy", "--conversation=abcd1234-0000-0000-0000-000000000000"] },
+      status: { state: "idle", app: "antigravity" },
+    };
+    const termRes = await terminateAgentTerminal(
+      { address: "t_unkept", preResume: { argv: ["agy", "--conversation", "abcd1234-0000-0000-0000-000000000000"], command: "agy --conversation abcd1234-0000-0000-0000-000000000000", sessionId: "abcd1234-0000-0000-0000-000000000000" } },
+      {
+        timings: { ctrlD1: 1, settleWait: 1 },
+        hcGet: async () => termLive,
+        hcRead: async () => "",
+        hcExec: async (args) => {
+          hcCalls.push(args);
+          if (args[0] === "keys" && args[2] === "ctrl+d") {
+            termLive = { ...termLive, foreground: { pid: 500, name: "zsh", argv: ["-zsh"] }, status: null };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    );
+    assert.equal(termRes.exited, true);
+    assert.equal(hcCalls.some((c) => c[0] === "keep" && c[1] === "t_unkept"), true, "non-kept suspended local terminal must be marked hc keep for crash/restart survival");
+
+    // 3. Verify upgrade migration prunes retired session-park.* keys, restores cmd-q -> app.quit, preserves custom keys, and removes mods/session-park
+    const mergedKeys = mergeKeys(
+      { global: { "cmd-q": "session-park.quit", "cmd-alt-q": "session-park.quit-keep", "ctrl-cmd-r": "session-park.resume", "cmd-k": "my.custom.cmd" } },
+      { global: { "cmd-q": "app.quit", "cmd-h": "app.hide" } },
+    );
+    assert.equal(mergedKeys.global["cmd-q"], "app.quit");
+    assert.equal(mergedKeys.global["cmd-alt-q"], undefined);
+    assert.equal(mergedKeys.global["ctrl-cmd-r"], undefined);
+    assert.equal(mergedKeys.global["cmd-k"], "my.custom.cmd");
+    assert.equal(mergedKeys.global["cmd-h"], "app.hide");
+
+    const fakeTarget = path.join(tmpDir, "herdr-app");
+    fs.mkdirSync(path.join(fakeTarget, "mods/session-park"), { recursive: true });
+    fs.writeFileSync(path.join(fakeTarget, "mods/session-park/main.js"), "// old");
+    fs.writeFileSync(path.join(fakeTarget, "keys.json"), JSON.stringify({ global: { "cmd-q": "session-park.quit" } }));
+    const mig = mergeInstallConfigs({ targetDir: fakeTarget, overlayDir: path.resolve("overlay"), hasTerminalBrowser: true });
+    assert.deepEqual(mig.removedObsoleteMods, ["session-park"]);
+    assert.equal(fs.existsSync(path.join(fakeTarget, "mods/session-park")), false);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(fakeTarget, "keys.json"), "utf8")).global["cmd-q"], "app.quit");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

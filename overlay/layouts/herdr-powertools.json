@@ -526,16 +526,6 @@
           }
         },
         {
-          "id": "session-park",
-          "type": "block",
-          "content": {
-            "mod": "session-park"
-          },
-          "size": {
-            "px": 0
-          }
-        },
-        {
           "id": "agent-orchestrator",
           "type": "block",
           "content": {

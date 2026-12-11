@@ -79,12 +79,25 @@ export function mergeSettings(existing, preset, { applyUiPreset = false } = {}) 
   return next;
 }
 
+export const OBSOLETE_MODS = ["session-park"];
+export const OBSOLETE_KEY_COMMAND_PREFIXES = ["session-park."];
+
 export function mergeKeys(existing, overlayKeys) {
   const cur = isPlainObject(existing) ? existing : {};
   const add = isPlainObject(overlayKeys) ? overlayKeys : {};
   const out = {};
   for (const [scope, bindings] of Object.entries(cur)) {
-    out[scope] = isPlainObject(bindings) ? { ...bindings } : bindings;
+    if (!isPlainObject(bindings)) {
+      out[scope] = bindings;
+      continue;
+    }
+    const cleaned = {};
+    for (const [combo, cmd] of Object.entries(bindings)) {
+      const cmdStr = typeof cmd === "string" ? cmd : "";
+      if (OBSOLETE_KEY_COMMAND_PREFIXES.some((p) => cmdStr.startsWith(p))) continue;
+      cleaned[combo] = cmd;
+    }
+    out[scope] = cleaned;
   }
   for (const [scope, bindings] of Object.entries(add)) {
     if (!isPlainObject(bindings)) {
@@ -273,7 +286,7 @@ export function uninstallWorkbench(targetDir, overlayDir) {
     fs.rmSync(runtimeFile, { force: true });
     removed.push("data/herdr-workbench/runtime-env.json");
   }
-  // Personal user data under data/prompt-manager, data/scheduler, data/session-park is NEVER deleted.
+  // Personal user data under data/prompt-manager, data/scheduler, data/session-manager is NEVER deleted.
   return { ok: true, restoredConfigs, removed };
 }
 
@@ -293,11 +306,21 @@ export function mergeInstallConfigs({ targetDir, overlayDir, applyUiPreset = fal
   const nextWebPrefs = resolveInitialWebPrefs(existingWebPrefs, { hasTerminalBrowser });
   const webPrefsChanged = writeJsonAtomic(webPrefsPath, nextWebPrefs);
 
+  const removedObsoleteMods = [];
+  for (const modName of OBSOLETE_MODS) {
+    const modDir = path.join(targetDir, "mods", modName);
+    if (fs.existsSync(modDir)) {
+      fs.rmSync(modDir, { recursive: true, force: true });
+      removedObsoleteMods.push(modName);
+    }
+  }
+
   return {
     settingsChanged,
     keysChanged,
     webPrefsChanged,
     openPolicy: nextWebPrefs.openPolicy,
+    removedObsoleteMods,
   };
 }
 

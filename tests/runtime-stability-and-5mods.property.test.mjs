@@ -22,7 +22,7 @@ function readMod(rel) {
 // ---------------------------------------------------------------------------
 // RS1: 1024 host-task leak prevention & idle CPU guards across all storm sources
 // ---------------------------------------------------------------------------
-test("RS1: git-panel, scheduler, browser-annotator, spaces-sidebar, session-park host-task storm guards", () => {
+test("RS1: git-panel, scheduler, browser-annotator, spaces-sidebar host-task storm guards", () => {
   const gp = readMod("overlay/mods/git-panel/main.js");
   assert.match(gp, /_modelsLoading/, "git-panel must single-flight syncModels()");
   assert.match(gp, /_modelsFailedAt/, "git-panel must back off failed syncModels() attempts");
@@ -51,13 +51,6 @@ test("RS1: git-panel, scheduler, browser-annotator, spaces-sidebar, session-park
   const ss = readMod("overlay/mods/spaces-sidebar/main.js");
   assert.match(ss, /_machinesBusy/, "spaces-sidebar refreshMachines must be single-flight");
   assert.match(ss, /this\.finding\.size\s*>=\s*3/, "spaces-sidebar pollStacks must cap concurrent finds");
-
-  const sp = readMod("overlay/mods/session-park/main.js");
-  const syncIdx = sp.indexOf("  syncAll(");
-  assert.ok(syncIdx >= 0, "session-park must define syncAll");
-  const syncSlice = sp.slice(syncIdx, syncIdx + 1200);
-  assert.match(syncSlice, /finally\s*\{[\s\S]*this\.syncing\s*=\s*false/,
-    "session-park syncAll must reset this.syncing inside async finally, not synchronously");
 
   // Randomized 500-frame simulation of single-flight render-spawn coalescing:
   // outstanding tasks must NEVER exceed 1 per slot regardless of frame burst rate.

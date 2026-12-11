@@ -305,10 +305,10 @@ test("CM10 [I-PORTABLE-FAIL-BEFORE-FIX]: structural checkers reject every histor
   const liveInstallSh = fs.readFileSync(path.join(REPO_ROOT, "install.sh"), "utf8");
   assert.deepEqual(checkInstallScriptInvariants(liveInstallSh, "install.sh"), [], "fixed install.sh must have 0 LINT-PORTABLE-3 violations");
 
-  // session-park uses runtime-env.json + dynamic findNode (zero static NODE_CANDIDATES)
-  const spSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/session-park/main.js"), "utf8");
-  assert.ok(spSrc.includes("runtime-env.json") && spSrc.includes("async function findNode()"), "session-park must resolve node dynamically via runtime-env.json + multi-manager probe");
-  assert.equal(spSrc.includes("NODE_CANDIDATES"), false, "session-park must not carry static NODE_CANDIDATES");
+  // session-manager uses runtime-env.json + dynamic findNode (zero static NODE_CANDIDATES)
+  const smSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/session-manager/main.js"), "utf8");
+  assert.ok(smSrc.includes("async function findNode()"), "session-manager must resolve node dynamically");
+  assert.equal(smSrc.includes("NODE_CANDIDATES"), false, "session-manager must not carry static NODE_CANDIDATES");
 
   // 4. 50-trial randomized multi-generation install + full stack-pop rollback fuzz (proves zero bounce-back bug)
   const rng = makeRng(0xc01010);

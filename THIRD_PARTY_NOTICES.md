@@ -18,4 +18,4 @@
 - `overlay/mods/quick-actions/LICENSE`: MIT License, Copyright (c) 2026 Douglas Cunha
 
 ## 4. Original Modules & Tooling (Apache-2.0)
-- Original Herdr Workbench modules (`docview`, `docview-slots`, `session-park`, `session-manager`, `prompt-manager`, `scheduler`, `browser-annotator`, `agent-orchestrator`), installer/doctor/lint scripts under `scripts/` and `install.sh`, and test suites under `tests/`.
+- Original Herdr Workbench modules (`docview`, `docview-slots`, `session-manager`, `prompt-manager`, `scheduler`, `browser-annotator`, `web-viewer`, `agent-orchestrator`), installer/doctor/lint scripts under `scripts/` and `install.sh`, and test suites under `tests/`.

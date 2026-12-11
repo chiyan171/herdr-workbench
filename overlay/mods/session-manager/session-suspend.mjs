@@ -275,6 +275,11 @@ export async function terminateAgentTerminal(
     await sleep(t.settleWait);
     screen = await hcRead(addr, 45);
   }
+  // Restart-safety: ensure surviving local shell-wrapped terminals are marked `keep=true`
+  // so even if Herdr or `hc` server is force-quit / crashes / reboots, tabs respawn at zsh ready for in-place Resume!
+  if (exited && shellWrapped && shellAlive && !isRemote && info && !info.keep) {
+    await hcExec(["keep", addr], 3000);
+  }
 
   return {
     status: exited ? "exited" : "failed-exit",

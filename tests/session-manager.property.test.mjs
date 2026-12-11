@@ -35,7 +35,6 @@ import {
   isTerminalBusy,
   liveSessionKey,
   machinesFingerprint,
-  mergeParkedSessions,
   nextRemoteBackoffMs,
   partitionBatchDelete,
   pickDefaultTargetSpaceId,
@@ -138,10 +137,6 @@ test("SM4: buildProjectFacets pins current project first and conserves session c
   assert.equal(facets[0].dir, "/tmp/a", "current project must be first");
   assert.equal(facets[1].dir, "/tmp/b", "project with live session must come before idle newer project");
   assert.equal(facets.reduce((n, f) => n + f.count, 0), sessions.length);
-
-  const merged = mergeParkedSessions(sessions, { byTerminal: { t1: { resumeCommand: "claude --resume 1" } } });
-  assert.equal(merged.find((s) => s.id === "1").parked, true);
-  assert.equal(merged.find((s) => s.id === "2").parked, false);
 });
 
 // SM5 [Perf]: 2,000 synthetic sessions across 100 projects & 6 CLIs build rows & facets in < 20ms
@@ -221,7 +216,7 @@ test("SM7: prepareSessions + O(T) detectLiveSessionIds + buildSessionRows stay w
     title: `Live tab ${i}`,
   }));
 
-  const prepared = prepareSessions(hb, null, homeDir);
+  const prepared = prepareSessions(hb, homeDir);
   const knownIdSet = new Set(prepared.map((s) => s.id));
   const live = detectLiveSessionIds(terms, knownIdSet);
   const facets = buildProjectFacets(prepared, live, homeDir);
@@ -456,7 +451,7 @@ test("SM11: all agents eliminate raw UUIDs, filter empty ghosts/ephemeral probes
 
   // 6. Live local collectSessions produces ZERO visible raw UUIDs across ALL agents
   const liveData = await collectSessions({ limit: 500, force: true });
-  const prepared = prepareSessions(liveData.sessions, null, os.homedir());
+  const prepared = prepareSessions(liveData.sessions, os.homedir());
   const built = buildSessionRows({ sessions: prepared, scope: "all", selectedProject: "__ALL__", homeDir: os.homedir() });
   const visibleSessions = built.rows.filter((r) => r.type === "session").map((r) => r.session);
   for (const s of visibleSessions) {

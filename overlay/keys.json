@@ -2,9 +2,7 @@
   "global": {
     "cmd-shift-r": "mod.open:hopback",
     "cmd-shift-.": "mod.open:hopback-continue",
-    "cmd-q": "session-park.quit",
-    "cmd-alt-q": "session-park.quit-keep",
-    "ctrl-cmd-r": "session-park.resume",
+    "cmd-q": "app.quit",
     "cmd-h": "app.hide",
     "cmd-alt-h": "app.hide_others",
     "cmd-m": "window.minimize",

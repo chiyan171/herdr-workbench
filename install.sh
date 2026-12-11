@@ -218,8 +218,8 @@ else
 fi
 
 for script in \
-  "$TARGET/mods/session-park/park.mjs" \
   "$TARGET/mods/session-manager/session-index.mjs" \
+  "$TARGET/mods/session-manager/session-suspend.mjs" \
   "$TARGET/mods/prompt-manager/store.mjs" \
   "$TARGET/mods/scheduler/scheduler-daemon.mjs" \
   "$TARGET/mods/scheduler/sched-cli.mjs" \

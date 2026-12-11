@@ -8,10 +8,6 @@ import { button, caption, card, heading, icon, input, row, toggle } from "./ui.j
 const FILE = "external-apps.json";
 const DIR = "quick-actions.scriptDir", TIMEOUT = "quick-actions.timeoutMin";
 const COLLECT_DEVCONTAINERS = "agent-usage.collectDevcontainers";
-const SESSION_PARK_ENABLED = "session-park.enabled";
-const SESSION_PARK_MODE = "session-park.mode";
-const SESSION_PARK_MODES = new Set(["off", "park", "hibernate"]);
-const SESSION_PARK_SETTINGS = "data/session-park/settings.json";
 const WEB_OPEN_POLICY = "web.openPolicy";
 const WEB_ENGINE = "web.engine";
 const WEB_LAYOUT_FIX = "web.layoutFix";
@@ -22,7 +18,7 @@ const WEB_POLICIES = new Set(["builtin", "split", "external"]);
 const WEB_ENGINES = new Set(["auto", "native", "terminal-browser", "external"]);
 const WEB_PRESETS = new Set(["auto", "zoom-110", "zoom-125"]);
 const DEFAULT_DIR = "~/.config/herdr-app/data/quick-actions/scripts";
-const sections = { apps: ["External Apps", "layers"], web: ["网页与 HTML", "layers"], quick: ["Quick Actions", "terminal"], usage: ["Agent Usage", "usage"], park: ["Session Park", "terminal"] };
+const sections = { apps: ["External Apps", "layers"], web: ["网页与 HTML", "layers"], quick: ["Quick Actions", "terminal"], usage: ["Agent Usage", "usage"] };
 const osNames = { macos: "macOS", linux: "Linux", windows: "Windows" };
 const message = err => String(err?.message ?? err);
 const effectiveTimeout = () => Number(shared(TIMEOUT)) > 0 ? Number(shared(TIMEOUT)) : 30;
@@ -66,19 +62,6 @@ export default class PowerToolsSettings extends View {
         this.error = "";
         this.reset = false;
       } catch (e) { this.doc = null; this.error = message(e); }
-      if (!SESSION_PARK_MODES.has(shared(SESSION_PARK_MODE))) {
-        try {
-          const raw = await readTextFile(`${appHome()}/${SESSION_PARK_SETTINGS}`);
-          if (raw !== null) {
-            const parsed = JSON.parse(raw);
-            const mode = SESSION_PARK_MODES.has(parsed?.mode)
-              ? parsed.mode
-              : (typeof parsed?.enabled === "boolean" ? (parsed.enabled ? "park" : "off") : "hibernate");
-            setShared(SESSION_PARK_MODE, mode);
-            setShared(SESSION_PARK_ENABLED, mode !== "off");
-          }
-        } catch {}
-      }
       if (!WEB_POLICIES.has(shared(WEB_OPEN_POLICY)) || !WEB_ENGINES.has(shared(WEB_ENGINE))) {
         try {
           const raw = await readTextFile(`${appHome()}/${WEB_PREFS_FILE}`);
@@ -343,73 +326,6 @@ done`;
         () => setShared(COLLECT_DEVCONTAINERS, shared(COLLECT_DEVCONTAINERS) === false)))]);
   }
 
-  sessionPark(t) {
-    const shMode = shared(SESSION_PARK_MODE);
-    const mode = SESSION_PARK_MODES.has(shMode)
-      ? shMode
-      : (shared(SESSION_PARK_ENABLED) === false ? "off" : "hibernate");
-    const selectMode = (target, cx) => {
-      const cur = SESSION_PARK_MODES.has(shared(SESSION_PARK_MODE))
-        ? shared(SESSION_PARK_MODE)
-        : (shared(SESSION_PARK_ENABLED) === false ? "off" : "hibernate");
-      const next = cur === target ? "off" : target;
-      const enabled = next !== "off";
-      setShared(SESSION_PARK_MODE, next);
-      setShared(SESSION_PARK_ENABLED, enabled);
-      try {
-        localStorage.setItem(SESSION_PARK_MODE, next);
-        localStorage.setItem(SESSION_PARK_ENABLED, String(enabled));
-      } catch {}
-      cx.spawn(async (cx) => {
-        try {
-          const abs = `${appHome()}/${SESSION_PARK_SETTINGS}`;
-          await fs.mkdir(`${appHome()}/data/session-park`, { recursive: true });
-          const curRaw = await readTextFile(abs);
-          await writeTextFile(abs, JSON.stringify({ mode: next, enabled }, null, 2) + "\n", curRaw);
-        } catch (e) {
-          this.error = `Could not save Session Park settings: ${message(e)}`;
-          cx.notify();
-        }
-      });
-      cx.notify();
-    };
-    const isPark = mode === "park";
-    const isHibernate = mode === "hibernate";
-    const modeSummary = isHibernate
-      ? "当前模式：彻底退出零残留，下次启动 Herdr 后自动恢复全部本地 Agent、标签与会话。"
-      : isPark
-        ? "当前模式：Cmd+Q 优雅停靠本地 Agent 到 zsh（保留后台终端，下次按 Ctrl+Cmd+R 手动恢复）。"
-        : "当前模式：全部关闭（Cmd+Q 仅关闭窗口，后台 Agent 继续运行）。";
-    return v_flex().w_full().gap(12)
-      .child(card(t, [
-        row(
-          t,
-          "Cmd+Q 退出时自动停靠本地 Agent 到 zsh",
-          "开启后，按 Cmd+Q 会脱离进程组优雅退回全部本地 Agent 到 zsh 并保存恢复指令（释放 Agent 内存，保留 Spaces/Tabs，下次按 Ctrl+Cmd+R 手动恢复）。与下方选项单选互斥，可全部关闭。",
-          toggle(
-            t,
-            "session-park-mode-park",
-            isPark ? "关闭停靠到 zsh 模式" : "开启停靠到 zsh 模式",
-            isPark,
-            (cx) => selectMode("park", cx),
-          ),
-        ),
-        row(
-          t,
-          "彻底退出零残留，重启自动恢复全部 Agent",
-          "开启后，彻底退出 Herdr 前会记录全部运行中的本地 Agent、标签、工作目录与会话，优雅关闭本地 Agent 并停止本地 hc 后台（真零残留，不影响远程主机）；下次启动 Herdr 后，当前标签最先恢复，其余分批自动拉起全部原会话。与上方选项单选互斥，可全部关闭。",
-          toggle(
-            t,
-            "session-park-mode-hibernate",
-            isHibernate ? "关闭真零残留自动恢复模式" : "开启真零残留自动恢复模式",
-            isHibernate,
-            (cx) => selectMode("hibernate", cx),
-          ),
-        ),
-      ]))
-      .child(caption(t, `${modeSummary} 也可随时按 Cmd+Alt+Q 临时仅关闭窗口、留守后台。`));
-  }
-
   saveWebPrefs(patch, cx) {
     const cur = {
       openPolicy: WEB_POLICIES.has(shared(WEB_OPEN_POLICY)) ? shared(WEB_OPEN_POLICY) : "builtin",
@@ -567,7 +483,6 @@ done`;
     if (this.section === "web") body.child(this.webSettings(t));
     else if (this.section === "quick") body.child(this.quick(t));
     else if (this.section === "usage") body.child(this.usage(t));
-    else if (this.section === "park") body.child(this.sessionPark(t));
     else {
       body.child(this.external(t));
     }

@@ -2,7 +2,7 @@
 // High-speed Direct-SQLite + Incremental Mtime-Indexed collector for Unified Session Manager.
 // Architecture:
 //   1. O(1) source fingerprint check (<1.5ms): if SQLite DBs (-wal), Claude project dir mtimes, and
-//      parked.json are unchanged, returns cached enriched sessions in ~1-2ms (~1000x faster than cold hb).
+//      overrides/suspended state are unchanged, returns cached enriched sessions in ~1-2ms (~1000x faster than cold hb).
 //   2. Direct SQLite queries (~6-10ms total) for Antigravity (conversation_summaries.db),
 //      Codex (state_5.sqlite), and OpenCode (opencode.db) — extracting BOTH real concise titles
 //      AND O(1) parent/subagent relationships without walking thousands of JSON/JSONL files.
@@ -59,7 +59,7 @@ export function computeSourceFingerprint(homeDir = HOME, appHomeDir = "") {
     statKey(path.join(homeDir, ".claude/projects")),
   ];
   if (appHomeDir) {
-    parts.push(statKey(path.join(appHomeDir, "data/session-park/parked.json")));
+    parts.push(statKey(path.join(appHomeDir, "data/session-manager/suspended.json")));
     parts.push(statKey(path.join(appHomeDir, "data/session-manager/overrides.json")));
     parts.push(statKey(path.join(appHomeDir, "data/scheduler/jobs.json")));
     parts.push(statKey(path.join(appHomeDir, "data/scheduler/runs")));

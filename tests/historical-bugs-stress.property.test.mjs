@@ -1,5 +1,5 @@
 // High-volume randomized stress property tests locking down EVERY historical bug class
-// across link-router, git-panel, session-manager, and session-park so regressions cannot recur.
+// across link-router, git-panel, and session-manager so regressions cannot recur.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -23,6 +23,7 @@ import {
   buildShellResumeArgv,
   cleanSessionTitle,
   detectLiveSessionIds,
+  isSuspendableAgentTerminal,
   liveSessionKey,
   normalizeMachine,
   prepareSessions,
@@ -30,13 +31,6 @@ import {
   resolveSessionTitle,
   sessionItemKey,
 } from "../overlay/mods/session-manager/core.js";
-import {
-  DEFAULT_PARK_MODE,
-  decideExitPlan,
-  isSafeAgentTarget,
-  resolveParkMode,
-  toggleParkMode,
-} from "../overlay/mods/session-park/core.js";
 import {
   PANEL_TO_WIDE_KIND,
   TOOL_SPEC,
@@ -220,8 +214,8 @@ test("HB4: resolveRestoreTarget (Rule B) ALWAYS restores into active local Space
   assert.equal(noLocal.folder, "/home/dev/work/x");
 });
 
-// HB5: Session Manager O(S + P) scalability stress (2,000 sessions + 200 parked entries < 35ms)
-test("HB5: prepareSessions + buildSessionRows stays O(S+P) and under 35ms for 2,000 sessions x 200 parked entries", () => {
+// HB5: Session Manager O(S) scalability stress (2,000 sessions < 35ms)
+test("HB5: prepareSessions + buildSessionRows stays O(S) and under 35ms for 2,000 sessions", () => {
   const sessions = [];
   for (let i = 0; i < 2000; i++) {
     sessions.push({
@@ -237,38 +231,28 @@ test("HB5: prepareSessions + buildSessionRows stays O(S+P) and under 35ms for 2,
       resume_command: ["agy", "--conversation", `sess_${i}`],
     });
   }
-  const byTerminal = {};
-  for (let p = 0; p < 200; p++) {
-    byTerminal[`t${p}`] = { address: `t${p}`, title: `Parked ${p}`, resumeCommand: `agy --conversation sess_${p * 5}` };
-  }
 
   const t0 = performance.now();
-  const prepared = prepareSessions(sessions, { byTerminal }, "/home/dev");
+  const prepared = prepareSessions(sessions, "/home/dev");
   const built = buildSessionRows({ sessions: prepared, scope: "all", selectedProject: "__ALL__", homeDir: "/home/dev" });
   const elapsed = performance.now() - t0;
 
-  assert.equal(prepared.filter((s) => s.parked).length, 200);
+  assert.equal(prepared.length, 2000);
   assert.ok(built.rows.length > 0);
-  assert.ok(elapsed < 35, `2000x200 prepare+build took ${elapsed.toFixed(2)}ms (expected <35ms)`);
+  assert.ok(elapsed < 35, `2000-session prepare+build took ${elapsed.toFixed(2)}ms (expected <35ms)`);
 });
 
-// HB6: Session Park mutual-exclusion + default hibernate + bare-shell immunity across 500 random steps
-test("HB6: Session Park maintains mutual exclusion, default hibernate, and bare-shell immunity across 500 random steps", () => {
+// HB6: Bare-shell immunity across 500 random steps (bare zsh/bash is NEVER a suspendable agent target)
+test("HB6: Session suspend maintains bare-shell immunity across 500 random steps", () => {
   const rng = makeRng(0x50a8c);
-  assert.equal(DEFAULT_PARK_MODE, "hibernate");
-  assert.equal(resolveParkMode(undefined, undefined, null), "hibernate");
-  let mode = resolveParkMode(undefined, undefined, null);
+  const shells = ["zsh", "bash", "fish", "sh"];
   for (let i = 0; i < 500; i++) {
-    const click = rng() > 0.5 ? "park" : "hibernate";
-    mode = toggleParkMode(mode, click);
-    const isPark = mode === "park";
-    const isHib = mode === "hibernate";
-    assert.equal(isPark && isHib, false, "switches must NEVER be both ON");
-    const plan = decideExitPlan({ mode: "quit", parkMode: mode });
-    assert.equal(plan.hibernate, isHib);
-    assert.equal(plan.park, isPark || isHib);
-    // Bare shell is NEVER a safe agent target
-    assert.equal(isSafeAgentTarget({ state: "live", pid: 500 + i, argv: ["/bin/zsh"], foreground: { pid: 500 + i, name: "zsh" } }), false);
+    const sh = shells[Math.floor(rng() * shells.length)];
+    assert.equal(
+      isSuspendableAgentTerminal({ state: "live", pid: 500 + i, argv: [`/bin/${sh}`], foreground: { pid: 500 + i, name: sh } }),
+      false,
+      "Bare shell must NEVER be classified as a suspendable agent",
+    );
   }
 });
 

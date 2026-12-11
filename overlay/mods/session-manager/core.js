@@ -191,12 +191,11 @@ export function cleanSessionTitle(raw, fallback = "") {
   return s.length > 72 ? s.slice(0, 71).trimEnd() + "…" : s;
 }
 
-// Resolve best human-readable title: native SQLite/DB title > live named tab > parked title > cleaned fallback > readable placeholder (NEVER raw UUID).
-export function resolveSessionTitle(session, { dbTitle = "", liveTabTitle = "", parkedTitle = "" } = {}) {
+// Resolve best human-readable title: native SQLite/DB title > live named tab > cleaned fallback > readable placeholder (NEVER raw UUID).
+export function resolveSessionTitle(session, { dbTitle = "", liveTabTitle = "" } = {}) {
   const candidates = [
     dbTitle || session?.db_title,
     liveTabTitle,
-    parkedTitle || session?._parkedTitle,
     session?.title,
     session?.original_title,
   ];
@@ -1468,40 +1467,10 @@ export function timeBucket(tsMs, nowMs = Date.now()) {
   return { id: "older", label: "更早" };
 }
 
-// O(S + P) parked session merge via pre-indexed session-ID map (eliminates O(S * P) nested .includes() scan).
-export function mergeParkedSessions(hbSessions, parkedDb) {
-  const list = Array.isArray(hbSessions) ? hbSessions.map((s) => ({ ...s, tsMs: parseSessionTimeMs(s), parked: false })) : [];
-  const entries = Object.values(parkedDb?.byTerminal ?? {});
-  if (!entries.length) return list;
-  const parkedById = new Map();
-  const idTokenRe = /(?:--(?:conversation|resume|session)(?:=|\s+)|\bresume\s+|-r\s+)['"]?([A-Za-z0-9_.:/-]{1,})['"]?/g;
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
-    const cmd = String(e?.resumeCommand ?? "").trim();
-    if (!cmd) continue;
-    idTokenRe.lastIndex = 0;
-    let m;
-    while ((m = idTokenRe.exec(cmd)) !== null) {
-      if (m[1]) parkedById.set(m[1], e);
-    }
-  }
-  if (!parkedById.size) return list;
-  for (let i = 0; i < list.length; i++) {
-    const s = list[i];
-    if (!s.id) continue;
-    const hit = parkedById.get(s.id);
-    if (hit) {
-      s.parked = true;
-      if (hit.title && !s._parkedTitle) s._parkedTitle = hit.title;
-    }
-  }
-  return list;
-}
-
 // Pre-compute normalized directory, project label, clean title, timestamp, and lowercase search haystack
 // ONCE on async data load so render() does zero per-session regexes or string allocations.
-export function prepareSessions(hbSessions, parkedDb, homeDir = "", liveTabTitles = null) {
-  const list = mergeParkedSessions(hbSessions, parkedDb);
+export function prepareSessions(hbSessions, homeDir = "", liveTabTitles = null) {
+  const list = Array.isArray(hbSessions) ? hbSessions.map((s) => ({ ...s, tsMs: parseSessionTimeMs(s) })) : [];
   const h = normalizeDir(homeDir);
   for (let i = 0; i < list.length; i++) {
     const s = list[i];
@@ -1510,7 +1479,7 @@ export function prepareSessions(hbSessions, parkedDb, homeDir = "", liveTabTitle
     const { name, tidy } = projectLabel(normDir, effHome);
     const lk = liveSessionKey(s.machine, s.id);
     const liveTitle = liveTabTitles?.get?.(lk) || (!normalizeMachine(s.machine) ? liveTabTitles?.get?.(s.id) : "") || "";
-    const displayTitle = resolveSessionTitle(s, { dbTitle: s.db_title, liveTabTitle: liveTitle, parkedTitle: s._parkedTitle });
+    const displayTitle = resolveSessionTitle(s, { dbTitle: s.db_title, liveTabTitle: liveTitle });
     s.machine = normalizeMachine(s.machine);
     s.title = displayTitle;
     s._normDir = normDir;
@@ -2449,6 +2418,23 @@ export function resolveSuspendedEntryAction(
   }
   if (!pane && entry.tab && (Number(entry.panesInTab) || 1) <= 1) {
     pane = allPanes.find((p) => p.tab === entry.tab && p.terminal && !p.mod) || null;
+  }
+  // Restart-safe Tier 4 match: if a force-quit / hc restart regenerated terminal/pane/tab IDs,
+  // locate the exact surviving tab by original Space + tabName so we still restore in-place without duplicate tabs.
+  if (!pane && !term && entry.tabName) {
+    const matchSpForTab = (entry.space && machineSpaces.find((s) => s.id === entry.space))
+      || (entry.spaceName && machineSpaces.find((s) => s.name === entry.spaceName))
+      || null;
+    if (matchSpForTab) {
+      const sameNameTab = (matchSpForTab.tabs ?? []).find((tb) => {
+        if (!tb?.id || tb.name !== entry.tabName) return false;
+        const candPane = allPanes.find((p) => p.tab === tb.id && p.terminal && !p.mod && !(claimedAddresses && claimedAddresses.has(p.terminal)));
+        return Boolean(candPane);
+      });
+      if (sameNameTab) {
+        pane = allPanes.find((p) => p.tab === sameNameTab.id && p.terminal && !p.mod && !(claimedAddresses && claimedAddresses.has(p.terminal))) || null;
+      }
+    }
   }
   if (!term && pane?.terminal) {
     term = allTerms.find((t) => String(t.address ?? t.id ?? "") === pane.terminal) || null;

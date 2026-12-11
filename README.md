@@ -39,20 +39,20 @@ bash install.sh --uninstall
 | **PDF** | `.pdf` |
 | **图片** | `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.bmp`, `.ico`, `.icns`, `.heic`, `.heif`, `.avif`, `.tif`, `.tiff` |
 
-## 30 个 Mod 清单
+## 29 个 Mod 清单
 
 | 套件 | 数量 | 协议 | Mod 列表 |
 | :--- | :---: | :---: | :--- |
 | **Power Tools（增强版）** | 19 | Apache-2.0 | `file-explorer`、`file-editor`、`git-panel`、`tabs-names`、`pane-names`、`go-to-file`、`editor-links`、`project-search`、`git-diff`、`spaces-sidebar`、`mark-agents-unread`、`side-names`、`back-and-forward`、`agent-usage`、`quick-actions`、`hide-names`、`toast-names`、`powertools-settings`、`new-menu` |
 | **DocView（自研）** | 2 | Apache-2.0 | `docview`、`docview-slots` |
 | **Hopback** | 2 | MIT | `hopback`、`hopback-continue` |
-| **Session / Prompt / Scheduler / Browser / Orchestrator（自研）** | 7 | Apache-2.0 | `session-park`、`session-manager`、`prompt-manager`、`scheduler`、`browser-annotator`、`web-viewer`、`agent-orchestrator` |
+| **Session / Prompt / Scheduler / Browser / Orchestrator（自研）** | 6 | Apache-2.0 | `session-manager`、`prompt-manager`、`scheduler`、`browser-annotator`、`web-viewer`、`agent-orchestrator` |
 
 ## 核心快捷键
 
 | 场景 | 快捷键 | 功能 |
 | :--- | :--- | :--- |
-| **退出与恢复** | `Cmd+Q` / `Cmd+Alt+Q` / `Ctrl+Cmd+R` | 优雅停靠本地 Agent / 留守后台 / 原位一键恢复 |
+| **退出与挂起** | `Cmd+Q` / 会话管理 `⏸ 挂起 / ▶ 恢复` | Herdr 默认关闭窗口保后台常驻 / 按需一键挂起释放 Agent 并跨重启原样恢复 |
 | **工作台标签** | `Ctrl+Cmd+G` / `Ctrl+Cmd+S` / `Ctrl+Cmd+K` / `Ctrl+Cmd+T` / `Ctrl+Cmd+B` | 独立顶层 Git / 会话 / Prompt 库 / 定时任务 / 网页标注标签 |
 | **侧栏面板** | `Cmd+Shift+G` / `Cmd+Shift+S` / `Cmd+Shift+K` / `Cmd+Shift+T` / `Cmd+Shift+B` | 右侧 Git / 会话 / Prompt 库 / 定时任务 / 网页标注面板 |
 | **会话检索** | `Cmd+Shift+R` / `Cmd+Shift+.` | Hopback 全文搜索 / 秒续当前目录最新会话 |

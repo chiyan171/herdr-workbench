@@ -132,7 +132,6 @@ const cachePath = () => `${appHome()}/data/session-manager/cache.json`;
 const overridesPath = () => `${appHome()}/data/session-manager/overrides.json`;
 const spaceOriginsPath = () => `${appHome()}/data/session-manager/space-origins.json`;
 const suspendedPath = () => `${appHome()}/data/session-manager/suspended.json`;
-const parkedPath = () => `${appHome()}/data/session-park/parked.json`;
 
 function syncByMachineCache(sessions) {
   const byM = new Map();
@@ -194,9 +193,8 @@ export default class SessionManager extends View {
     this.size = null;
 
     this.sessions = cacheState.sessions;
-    this.parkedDb = null;
     this.tabIdBySessionId = new Map();
-    this.prepared = prepareSessions(this.sessions, null, home());
+    this.prepared = prepareSessions(this.sessions, home());
     this.sessionsByKey = new Map(this.prepared.map((s) => [sessionItemKey(s), s]));
     this.knownIdSet = new Set(this.prepared.map((s) => s.id));
     this.lastTermFp = "";
@@ -339,7 +337,7 @@ export default class SessionManager extends View {
       pinnedLinks: cacheState.pinnedTermLinks,
       optimisticTabTitles: cacheState.optimisticTabTitles,
     });
-    this.prepared = prepareSessions(rec.sessions, this.parkedDb, home(), rec.liveTabTitles);
+    this.prepared = prepareSessions(rec.sessions, home(), rec.liveTabTitles);
     this.sessionsByKey = new Map(this.prepared.map((s) => [sessionItemKey(s), s]));
     this.knownIdSet = new Set(this.prepared.map((s) => liveSessionKey(s.machine, s.id)));
     this.tabIdBySessionId = rec.tabIdBySessionId;
@@ -630,13 +628,7 @@ export default class SessionManager extends View {
     cx.spawn(async (cx) => {
       try {
       await cx.sleep(0);
-      // Load parked.json for parked badges
-      try {
-        const rawParked = await readFile(parkedPath(), "utf8");
-        this.parkedDb = JSON.parse(rawParked);
-      } catch { this.parkedDb = null; }
-
-      // Load suspended.json for manual Suspend / Resume toggle state
+      // Load suspended.json immediately so after a force-quit / cold restart `▶ 恢复 (N)` renders on Frame 1
       if (!cacheState.suspendLoaded) {
         try {
           const rawSusp = JSON.parse(await readFile(suspendedPath(), "utf8"));
@@ -645,6 +637,10 @@ export default class SessionManager extends View {
           cacheState.suspendStore = normalizeSuspendStore(null);
         }
         cacheState.suspendLoaded = true;
+        if (Object.keys(cacheState.suspendStore.byMachine || {}).length > 0) {
+          this.bumpSuspendRev();
+          cx.notify();
+        }
       }
 
       // Load space-origins.json BEFORE first capture so disk-pinned origins always take precedence
@@ -1473,6 +1469,27 @@ export default class SessionManager extends View {
           cacheState.suspendStore = normalizeSuspendStore(res.store);
         }
 
+        // One-shot tab title lock for unnamed suspended tabs (replaces old session-park 2s polling):
+        // preserves meaningful conversation titles on bare zsh tabs both while suspended and across force-quit restarts.
+        if (res.snapshot?.entries?.length) {
+          const liveTabsNow = new Map((spaces() ?? []).flatMap((sp) => (sp.tabs ?? []).map((tb) => [tb.id, tb])));
+          let renamedAny = false;
+          for (const ent of res.snapshot.entries) {
+            if (!ent?.tab || ent.tabNamed || !ent.title) continue;
+            const liveTb = liveTabsNow.get(ent.tab);
+            if (liveTb && !liveTb.named && liveTb.name !== ent.title) {
+              run("tab.rename", { id: ent.tab, name: ent.title });
+              ent.tabName = ent.title;
+              ent.tabNamed = true;
+              renamedAny = true;
+            }
+          }
+          if (renamedAny) {
+            const updated = await this.runSuspendWorker("save-state", { machine: m, snapshot: res.snapshot }, 10000).catch(() => null);
+            if (updated?.store) cacheState.suspendStore = normalizeSuspendStore(updated.store);
+          }
+        }
+
         // Close genuine brand-new empty agents (no message sent, no session ID) cleanly
         const livePanesNow = panes() ?? [];
         const liveTabIdsNow = new Set((spaces() ?? []).flatMap((sp) => (sp.tabs ?? []).map((tb) => tb.id)));
@@ -1530,6 +1547,17 @@ export default class SessionManager extends View {
           timeout: 2400,
         });
         return;
+      }
+
+      // Restart-safety: if user clicks Resume immediately after a force-quit / cold launch,
+      // wait briefly until target machine's layout & Spaces finish hydrating so we restore in-place instead of duplicating Spaces.
+      for (let w = 0; w < 16; w++) {
+        const mList = machines() ?? [];
+        const targetMachineInfo = mList.find((x) => normalizeMachine(x?.name) === m);
+        const ready = targetMachineInfo ? targetMachineInfo.layout === "ready" : mList.length > 0;
+        const hasSpaces = (spaces() ?? []).some((s) => normalizeMachine(s.machine) === m);
+        if (ready && hasSpaces) break;
+        await cx.sleep(250);
       }
 
       const spacesListInit = spaces() ?? [];
@@ -2006,7 +2034,6 @@ export default class SessionManager extends View {
         .child(h_flex().w_full().min_w(0).gap(5).items_center()
           .when(row.live, (e) => e.child(div().flex_none().w(7).h(7).rounded(4).bg(t.ansi2)))
           .when(isRowSuspended, (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(t.blocked, "22")).text_size(9).font_medium().text_color(t.blocked).child("已挂起")))
-          .when(!row.live && !isRowSuspended && s.parked, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.blocked)))
           .when(isCurrentTab, (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(t.accent, "24")).text_size(9).font_semibold().text_color(t.accent).child("当前")))
           .when(Boolean(s.pinned), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("★")))
           .when(Boolean(s.archived || s.hidden), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(t.raised).text_size(9).text_color(t.dim).child("归档")))
@@ -2422,7 +2449,6 @@ export default class SessionManager extends View {
         .when(isLive, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.ansi2, "20")).text_size(10).text_color(t.ansi2).child("运行中")))
         .when(Boolean(this._activeTabId && ((this.tabIdBySessionId.get(sLiveKey) || (!sMachine ? this.tabIdBySessionId.get(s.id) : null) || []).includes(this._activeTabId) || s._tabId === this._activeTabId)), (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "24")).text_size(10).font_semibold().text_color(t.accent).child("当前标签页")))
         .when(!isLive && Boolean(this._suspendedIdSet?.has(sLiveKey) || (!sMachine && this._suspendedIdSet?.has(s.id))), (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "22")).text_size(10).font_medium().text_color(t.blocked).child("已挂起")))
-        .when(!isLive && !Boolean(this._suspendedIdSet?.has(sLiveKey) || (!sMachine && this._suspendedIdSet?.has(s.id))) && s.parked, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "20")).text_size(10).text_color(t.blocked).child("已停靠")))
         .when(isArch, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("已归档")))
         .child(div().flex_1())
         .when(isThreePane, (e) => e.child(div().id("sm-d-close").px(5).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover((h) => h.bg(t.hover).text_color(t.foreground))

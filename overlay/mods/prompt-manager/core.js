@@ -562,13 +562,11 @@ export function preparePrompts(store) {
   const items = new Array(len);
   const active = [];
   const archived = [];
-  const pinned = [];
   const recent = [];
-  const principles = [];
   const catCounts = new Map();
   const archivedCatCounts = new Map();
   const tagCounts = new Map();
-  let total = 0, pinnedTotal = 0, recentTotal = 0, principlesTotal = 0, archivedTotal = 0;
+  let total = 0, recentTotal = 0, archivedTotal = 0;
 
   for (let i = 0; i < len; i++) {
     const p = s.prompts[i];
@@ -638,8 +636,6 @@ export function preparePrompts(store) {
     } else {
       total++;
       active.push(item);
-      if (item.pinned) { pinnedTotal++; pinned.push(item); }
-      if (item.kind === "principle") { principlesTotal++; principles.push(item); }
       catCounts.set(item.category, (catCounts.get(item.category) || 0) + 1);
       for (let j = 0; j < tags.length; j++) {
         const tg = tags[j];
@@ -679,11 +675,11 @@ export function preparePrompts(store) {
 
   const _index = {
     itemCount: len,
-    statsBase: { total, pinnedTotal, recentTotal, principlesTotal, archivedTotal },
+    statsBase: { total, recentTotal, archivedTotal },
     categoryFacets,
     archivedCategoryFacets,
     tagFacets,
-    scopes: { all: active, pinned, recent, principles, archived },
+    scopes: { all: active, recent, archived },
     sorted: new Map(),
     facets: new Map(),
     bigrams: new Map(),
@@ -808,7 +804,7 @@ export function buildPromptPlan(prepared, {
   const tokens = tokenizeSearchQuery(query);
 
   if (index && all.length === index.itemCount) {
-    const scopeKey = scope === "archived" || scope === "pinned" || scope === "recent" || scope === "principles" ? scope : "all";
+    const scopeKey = scope === "archived" || scope === "recent" ? scope : "all";
     const sortKey = sortBy === "smart" ? "smart" : sortBy === "recent" ? "recent" : sortBy === "recent_used" ? "recent_used" : "used";
     const scopeCategoryFacets = scopeKey === "archived" ? index.archivedCategoryFacets : index.categoryFacets;
     const hasCat = Boolean(categoryId && categoryId !== "__ALL__");
@@ -921,9 +917,7 @@ export function buildPromptPlan(prepared, {
               const poolItems = bi.items;
               for (let i = 0; i < smallest.length; i++) {
                 const p = poolItems[smallest[i]];
-                if (scopeKey === "pinned" && !p.pinned) continue;
                 if (scopeKey === "recent" && !(p.use_count > 0 || p.last_used_at > 0)) continue;
-                if (scopeKey === "principles" && p.kind !== "principle") continue;
                 if (hasCat && p.category !== categoryId) continue;
                 if (hasTagF && !hasTag(p.tags, tagFilter)) continue;
                 if (hasLang && p.lang !== langFilter) continue;
@@ -967,7 +961,7 @@ export function buildPromptPlan(prepared, {
 
   // Fallback for manually-constructed prepared objects without _index
   const categories = prepared?.categories ?? DEFAULT_CATEGORIES;
-  let total = 0, pinnedTotal = 0, recentTotal = 0, principlesTotal = 0, archivedTotal = 0;
+  let total = 0, recentTotal = 0, archivedTotal = 0;
   const catCounts = new Map();
   const archivedCatCounts = new Map();
   const tagCounts = new Map();
@@ -981,8 +975,6 @@ export function buildPromptPlan(prepared, {
       archivedCatCounts.set(p.category, (archivedCatCounts.get(p.category) || 0) + 1);
     } else {
       total++;
-      if (p.pinned) pinnedTotal++;
-      if (p.kind === "principle") principlesTotal++;
       catCounts.set(p.category, (catCounts.get(p.category) || 0) + 1);
       for (let j = 0; j < p.tags.length; j++) {
         const tg = p.tags[j];
@@ -996,8 +988,6 @@ export function buildPromptPlan(prepared, {
       if (!(p.use_count > 0 || p.last_used_at > 0)) continue;
     } else {
       if (p.archived) continue;
-      if (scope === "pinned" && !p.pinned) continue;
-      if (scope === "principles" && p.kind !== "principle") continue;
     }
     if (categoryId && categoryId !== "__ALL__" && p.category !== categoryId) continue;
     if (tagFilter && !hasTag(p.tags, tagFilter)) continue;
@@ -1032,9 +1022,7 @@ export function buildPromptPlan(prepared, {
     stats: {
       total,
       filteredTotal: filtered.length,
-      pinnedTotal,
       recentTotal,
-      principlesTotal,
       archivedTotal,
     },
     categoryFacets,
@@ -1233,4 +1221,69 @@ export function toggleBatchKey(set, id) {
   if (next.has(id)) next.delete(id);
   else next.add(id);
   return next;
+}
+
+// Single-source-of-truth navigation model for BOTH narrow sidebar (single unified pill bar)
+// and wide 3-pane sidebar (concise top scopes + scenario categories).
+// Eliminates redundant `全部` vs `全部分类`, drops `已置顶`/`思维心法` tabs, and progressively
+// reveals `已归档` only when archived items exist (or archived view is active).
+export function buildPromptNavModel({
+  stats = {},
+  categoryFacets = [],
+  scope = "all",
+  categoryId = "__ALL__",
+  tagFilter = null,
+} = {}) {
+  const effScope = scope === "archived" || scope === "recent" ? scope : "all";
+  const effCat = categoryId || "__ALL__";
+  const total = Math.max(0, Number(stats?.total) || 0);
+  const recentTotal = Math.max(0, Number(stats?.recentTotal) || 0);
+  const archivedTotal = Math.max(0, Number(stats?.archivedTotal) || 0);
+  const showArchived = archivedTotal > 0 || effScope === "archived";
+
+  const wideScopes = [
+    { id: "all", domId: "pm-sc-all", label: "全部 Prompt", count: total, active: effScope === "all" && effCat === "__ALL__" && !tagFilter },
+    { id: "recent", domId: "pm-sc-recent", label: "🔥 常用", count: recentTotal, active: effScope === "recent" && effCat === "__ALL__" && !tagFilter },
+  ];
+  if (showArchived) {
+    wideScopes.push({
+      id: "archived",
+      domId: "pm-sc-archived",
+      label: "📦 已归档",
+      count: archivedTotal,
+      active: effScope === "archived" && effCat === "__ALL__" && !tagFilter,
+    });
+  }
+
+  const narrowPills = [
+    { kind: "scope", id: "all", domId: "pm-n-all", label: "全部", count: total, active: effScope === "all" && effCat === "__ALL__" },
+    { kind: "scope", id: "recent", domId: "pm-n-rec", label: "常用", count: recentTotal, active: effScope === "recent" && effCat === "__ALL__" },
+  ];
+  const cats = Array.isArray(categoryFacets) ? categoryFacets : [];
+  for (let i = 0; i < cats.length; i++) {
+    const c = cats[i];
+    if (!c?.id) continue;
+    const visible = c.count > 0 || (effScope !== "archived" && c.archivedCount > 0) || c.id === effCat;
+    if (!visible) continue;
+    narrowPills.push({
+      kind: "category",
+      id: c.id,
+      domId: `pm-nc-${c.id}`,
+      label: c.label,
+      count: effScope !== "archived" && c.count === 0 && c.archivedCount > 0 ? `归${c.archivedCount}` : c.count,
+      active: effCat === c.id && effScope !== "archived",
+    });
+  }
+  if (showArchived) {
+    narrowPills.push({
+      kind: "scope",
+      id: "archived",
+      domId: "pm-n-ar",
+      label: "归档",
+      count: archivedTotal,
+      active: effScope === "archived",
+    });
+  }
+
+  return { wideScopes, narrowPills, showArchived };
 }

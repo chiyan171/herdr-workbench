@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import {
   applyPromptUsageBump,
+  buildPromptNavModel,
   buildPromptPlan,
   computePromptLayout,
   extractVariables,
@@ -79,7 +80,6 @@ test("PM2: O(N) preparePrompts & buildPromptPlan filter, sort, facet, and meet <
   assert.ok(elapsed < 15, `buildPromptPlan on 1500 items took ${elapsed.toFixed(2)}ms`);
   assert.equal(plan.stats.total, 1450);
   assert.equal(plan.stats.archivedTotal, 50);
-  assert.equal(plan.stats.pinnedTotal, 3);
   assert.ok(plan.items.length > 0 && plan.items.every((p) => p.title.includes("性能重写") && !p.archived));
 
   const archPlan = buildPromptPlan(prepared, { scope: "archived" });
@@ -392,7 +392,7 @@ test("PM10: Category CRUD, duplicate slug disambiguation, batch-move, and safe d
 test("PM11: Adversarial 500-trial property test on archive isolation, filter totals, and template rendering", () => {
   const rng = mulberry32(0x50e301);
   const cats = ["alignment", "architecture", "debug-review", "governance", "writing", "general"];
-  const scopes = ["all", "pinned", "recent", "principles", "archived"];
+  const scopes = ["all", "recent", "archived"];
   const prompts = [];
   for (let i = 1; i <= 80; i++) {
     prompts.push({
@@ -443,7 +443,10 @@ test("PM12: Host-contract invariants for prompt-manager/main.js (no exec stdin, 
   assert.equal(/\bexec\s*\([\s\S]{0,240}?\bstdin\s*:/.test(pmSrc), false, "main.js must NEVER pass unsupported stdin option to herdr.exec()");
   assert.ok(pmSrc.includes("writeTextFile(") && pmSrc.includes('"--in"'), "persistStoreSilent must use writeTextFile + --in temp-file handoff");
   assert.ok(pmSrc.includes("switchScope("), "narrow & wide scope switches must share switchScope() clearing categoryId/tagFilter");
-  assert.ok(pmSrc.includes('pill("pm-n-ar", "归档"') && pmSrc.includes("stats.archivedTotal"), "narrow archive pill must display archivedTotal count");
+  assert.ok(pmSrc.includes("buildPromptNavModel("), "narrow & wide navigation must share single-source-of-truth buildPromptNavModel()");
+  assert.equal(pmSrc.includes("全部分类"), false, "narrow bar must not duplicate 全部 with 全部分类");
+  assert.equal(pmSrc.includes('pm-n-pin'), false, "redundant pinned tab must stay removed");
+  assert.equal(pmSrc.includes('pm-n-pr'), false, "redundant principles tab must stay removed");
   assert.ok(pmSrc.includes('setShared("prompt-manager.rev"'), "mutations must broadcast rev for sidebar <-> wide tab sync");
   assert.ok(pmSrc.includes("this.undoBanner = null;") && pmSrc.includes("onRollback()"), "save rollback must clear undoBanner");
   assert.equal(pmSrc.includes("ensureVarInput"), false, "main.js must NEVER lazily create InputState during render()");
@@ -710,7 +713,7 @@ test("PM19: 2,000-prompt x 500-query exact behavioral equivalence vs naive refer
   // Strip _index to exercise naive fallback reference on the exact same prepared items
   const naivePrepared = { categories: prepared.categories, items: prepared.items, catLabelById: prepared.catLabelById };
 
-  const scopes = ["all", "pinned", "recent", "principles", "archived"];
+  const scopes = ["all", "recent", "archived"];
   const sorts = ["smart", "used", "recent"];
   const queries = [];
   for (let q = 0; q < 500; q++) {
@@ -787,7 +790,7 @@ test("PM20: recent scope surfaces active & archived used prompts sorted by last_
   const newIdx = pmSrc.indexOf("openNewEditor(");
   const newBody = pmSrc.slice(newIdx, pmSrc.indexOf("openEditEditor(", newIdx));
   assert.ok(newBody.includes("this.batchMode = false;"), "openNewEditor must exit batchMode so editor opens immediately");
-  assert.ok(pmSrc.includes('pill("pm-n-rec", "常用"') && pmSrc.includes("stats.recentTotal"), "narrow recent pill must show stats.recentTotal badge");
+  assert.ok(pmSrc.includes("buildPromptNavModel("), "narrow & wide nav must render recent/all/categories via buildPromptNavModel");
   assert.ok(pmSrc.includes('p.archived && this.scope !== "archived"'), "promptRow must badge archived items shown inside recent scope");
 });
 
@@ -861,7 +864,7 @@ test("PM22: clicking insert-to-terminal increments use_count +1 and strictly sor
   });
 
   const expectedCounts = new Map(store.prompts.map((p) => [p.id, p.use_count]));
-  const scopes = ["all", "pinned", "recent", "principles", "archived"];
+  const scopes = ["all", "recent", "archived"];
   const cats = ["__ALL__", "architecture", "debug-review", "governance"];
   let clock = 10000;
 
@@ -1137,4 +1140,48 @@ test("PM24 [I-PM-FULLTEXT-SEARCH]: LIKE search covers 100% of prompt fields (bod
   const pmSrc = fs.readFileSync(new URL("../overlay/mods/prompt-manager/main.js", import.meta.url), "utf8");
   assert.ok(pmSrc.includes("findPromptMatchSnippet("), "main.js must render match-field snippets via findPromptMatchSnippet");
   assert.ok(pmSrc.includes('id("pm-q-expand-all")') && pmSrc.includes('id("pm-q-expand-arch")'), "main.js empty search state must offer one-click cross-scope expand buttons");
+});
+
+test("PM23: buildPromptNavModel enforces single unified narrow strip, concise wide scopes, zero duplicate 全部/全部分类, and progressive archived disclosure across 300 fuzz rounds", () => {
+  const rng = mulberry32(0x502301);
+  const cats = [
+    { id: "c1", label: "土豆姐", count: 31, activeCount: 31, archivedCount: 0 },
+    { id: "c2", label: "个人常用", count: 3, activeCount: 3, archivedCount: 0 },
+    { id: "c3", label: "修BUG", count: 10, activeCount: 10, archivedCount: 0 },
+    { id: "c4", label: "空分类", count: 0, activeCount: 0, archivedCount: 0 },
+  ];
+
+  // Zero archived -> archived pill is completely hidden in BOTH narrow and wide
+  const clean = buildPromptNavModel({ stats: { total: 44, recentTotal: 23, archivedTotal: 0 }, categoryFacets: cats, scope: "all", categoryId: "__ALL__" });
+  assert.equal(clean.showArchived, false);
+  assert.deepEqual(clean.wideScopes.map((s) => s.id), ["all", "recent"]);
+  assert.deepEqual(clean.narrowPills.map((p) => p.label), ["全部", "常用", "土豆姐", "个人常用", "修BUG"]);
+  assert.equal(clean.narrowPills.filter((p) => p.active).length, 1);
+  assert.equal(clean.narrowPills.some((p) => p.label === "全部分类" || p.label === "归档" || p.label === "心法" || p.label === "★"), false);
+
+  // Archived > 0 -> progressively revealed in BOTH narrow and wide
+  const withArch = buildPromptNavModel({ stats: { total: 43, recentTotal: 23, archivedTotal: 1 }, categoryFacets: cats, scope: "all", categoryId: "__ALL__" });
+  assert.equal(withArch.showArchived, true);
+  assert.deepEqual(withArch.wideScopes.map((s) => s.id), ["all", "recent", "archived"]);
+  assert.equal(withArch.narrowPills[withArch.narrowPills.length - 1].label, "归档");
+  assert.equal(withArch.narrowPills[withArch.narrowPills.length - 1].count, 1);
+
+  // 300-round fuzz over all valid (scope, categoryId, archivedTotal) states
+  const validScopes = ["all", "recent", "archived"];
+  const validCats = ["__ALL__", "c1", "c2", "c3"];
+  for (let r = 0; r < 300; r++) {
+    const archivedTotal = r % 3 === 0 ? 0 : (1 + Math.floor(rng() * 10));
+    const scope = validScopes[Math.floor(rng() * validScopes.length)];
+    const categoryId = scope === "all" ? validCats[Math.floor(rng() * validCats.length)] : "__ALL__";
+    const nav = buildPromptNavModel({
+      stats: { total: 44, recentTotal: 23, archivedTotal },
+      categoryFacets: cats,
+      scope,
+      categoryId,
+    });
+    assert.equal(nav.showArchived, archivedTotal > 0 || scope === "archived");
+    assert.equal(nav.wideScopes.some((s) => s.id === "pinned" || s.id === "principles"), false);
+    assert.equal(nav.narrowPills.some((p) => p.label === "全部分类"), false);
+    assert.equal(nav.narrowPills.filter((p) => p.active).length, 1, `round ${r} (scope=${scope}, cat=${categoryId}) must have exactly 1 active narrow pill`);
+  }
 });

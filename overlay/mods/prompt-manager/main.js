@@ -12,7 +12,7 @@ import {
   appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, writeTextFile,
 } from "herdr";
 import {
-  applyPromptUsageBump, buildPromptPlan, computePromptLayout, extractVariables, findPromptMatchSnippet, inferLang, isRowMenuBadgeHit,
+  applyPromptUsageBump, buildPromptNavModel, buildPromptPlan, computePromptLayout, extractVariables, findPromptMatchSnippet, inferLang, isRowMenuBadgeHit,
   mergeUndoState, nextPromptId, normalizePrompt, normalizeStore, preparePrompts,
   renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
 } from "./core.js";
@@ -62,7 +62,7 @@ export default class PromptManager extends View {
     this.rev = cacheState.rev || 0;
     this.planCache = null;
 
-    this.scope = "all"; // all | pinned | recent | principles | archived
+    this.scope = "all"; // all | recent | archived
     this.categoryId = "__ALL__";
     this.tagFilter = null;
     this.langFilter = null; // null | bilingual | zh | en
@@ -491,7 +491,7 @@ export default class PromptManager extends View {
     this.editing = {
       isNew: true,
       id: null,
-      kind: this.scope === "principles" ? "principle" : "prompt",
+      kind: "prompt",
       category: defCat,
       archived: false,
       wasArchived: false,
@@ -643,6 +643,10 @@ export default class PromptManager extends View {
     this.armedDelete = null;
     if (this.detailId && ids.has(this.detailId) && ((archiveFlag && this.scope !== "archived") || (!archiveFlag && this.scope === "archived"))) {
       this.detailId = null;
+    }
+    if (!archiveFlag && this.scope === "archived" && !this.store.prompts.some((p) => p.archived)) {
+      this.scope = "all";
+      this.categoryId = "__ALL__";
     }
     this.rebuildPrepared({ broadcast: true });
     if (archiveFlag) {
@@ -896,22 +900,21 @@ export default class PromptManager extends View {
 
   categorySidebar(t, plan, lay) {
     const { stats, categoryFacets, tagFacets } = plan;
-    const scopeItem = (id, label, count) => {
-      const on = this.scope === id && this.categoryId === "__ALL__" && !this.tagFilter;
-      return h_flex().id(`pm-sc-${id}`).h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(11.5)
-        .when(on, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
-        .when(!on, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-        .on_click((_e, cx) => { this.switchScope(id, { isThreePane: lay.isThreePane }); cx.notify(); })
-        .child(div().flex_1().min_w(0).truncate().child(label))
-        .child(div().flex_none().text_size(10).text_color(t.dim).child(String(count)));
-    };
+    const nav = buildPromptNavModel({
+      stats,
+      categoryFacets,
+      scope: this.scope,
+      categoryId: this.categoryId,
+      tagFilter: this.tagFilter,
+    });
     return v_flex().relative().flex_none().w(lay.leftWidth).h_full().min_h(0).border_r(1).border_color(this.colDragging?.side === "left" ? t.accent : t.border).bg(t.background)
       .child(v_flex().flex_none().p(8).gap(2).border_b(1).border_color(t.border)
-        .child(scopeItem("all", "全部 Prompt", stats.total))
-        .child(scopeItem("pinned", "★ 已置顶", stats.pinnedTotal))
-        .child(scopeItem("recent", "🔥 最近常用", stats.recentTotal))
-        .child(scopeItem("principles", "💡 思维心法", stats.principlesTotal))
-        .child(scopeItem("archived", "📦 已归档", stats.archivedTotal)))
+        .children(nav.wideScopes.map((sc) => h_flex().id(sc.domId).h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(11.5)
+          .when(sc.active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
+          .when(!sc.active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+          .on_click((_e, cx) => { this.switchScope(sc.id, { isThreePane: lay.isThreePane }); cx.notify(); })
+          .child(div().flex_1().min_w(0).truncate().child(sc.label))
+          .child(div().flex_none().text_size(10).text_color(t.dim).child(String(sc.count))))))
       .child(h_flex().flex_none().h(28).px(10).gap(4).items_center()
         .child(div().flex_1().text_size(10.5).font_semibold().text_color(t.dim).child(`场景分类 (${categoryFacets.length})`))
         .child(h_flex().id("pm-cat-add").h(20).px(6).items_center().rounded(5).cursor_pointer().text_size(10.5).text_color(t.accent).hover((s) => s.bg(t.hover))
@@ -1190,19 +1193,27 @@ export default class PromptManager extends View {
         .tooltip("关闭宽屏标签并回落到右侧边栏")
         .on_click(() => run("tabs-names.dock-prompts")).child(compactHeader ? "↙" : "↙ 侧边栏")));
 
+    const narrowNav = !isWide
+      ? buildPromptNavModel({ stats, categoryFacets, scope: this.scope, categoryId: this.categoryId, tagFilter: this.tagFilter })
+      : null;
+
     const mainCol = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
-      // Narrow scope & category switcher
-      .when(!isWide, (e) => e
-        .child(h_flex().flex_none().px(8).py(5).gap(3).border_b(1).border_color(t.border)
-          .child(pill("pm-n-all", "全部", this.scope === "all", () => this.switchScope("all", { isThreePane }), stats.total))
-          .child(pill("pm-n-pin", "★", this.scope === "pinned", () => this.switchScope("pinned", { isThreePane }), stats.pinnedTotal))
-          .child(pill("pm-n-rec", "常用", this.scope === "recent", () => this.switchScope("recent", { isThreePane }), stats.recentTotal))
-          .child(pill("pm-n-pr", "心法", this.scope === "principles", () => this.switchScope("principles", { isThreePane }), stats.principlesTotal))
-          .child(pill("pm-n-ar", "归档", this.scope === "archived", () => this.switchScope("archived", { isThreePane }), stats.archivedTotal)))
-        .child(h_flex().flex_none().px(8).py(4).gap(3).flex_wrap().border_b(1).border_color(t.border)
-          .child(pill("pm-nc-all", "全部分类", this.categoryId === "__ALL__", () => { this.categoryId = "__ALL__"; this.planCache = null; }))
-          .children(categoryFacets.filter((c) => c.count > 0 || (this.scope !== "archived" && c.archivedCount > 0) || c.id === this.categoryId).map((c) =>
-            pill(`pm-nc-${c.id}`, c.label, this.categoryId === c.id, () => { this.categoryId = this.categoryId === c.id ? "__ALL__" : c.id; this.planCache = null; }, this.scope !== "archived" && c.count === 0 && c.archivedCount > 0 ? `归${c.archivedCount}` : c.count)))))
+      // Narrow unified filter strip: 全部 + 常用 + 场景分类 (+ progressive 归档 when >0)
+      .when(!isWide, (e) => e.child(h_flex().flex_none().px(8).py(5).gap(3).flex_wrap().border_b(1).border_color(t.border)
+        .children(narrowNav.narrowPills.map((item) => pill(
+          item.domId,
+          item.label,
+          item.active,
+          () => {
+            if (item.kind === "scope") return this.switchScope(item.id, { isThreePane });
+            this.exitStackedSubView(isThreePane);
+            if (this.scope !== "archived") this.scope = "all";
+            this.categoryId = this.categoryId === item.id ? "__ALL__" : item.id;
+            this.planCache = null;
+            this.scroll.scroll_to_item(0);
+          },
+          item.count,
+        )))))
       // Search & Lang/Sort bar
       .child(h_flex().flex_none().h(34).px(8).gap(5).items_center().border_b(1).border_color(t.border)
         .child(h_flex().flex_1().min_w(0).h(24).pl(8).pr(4).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
@@ -1260,11 +1271,9 @@ export default class PromptManager extends View {
                   ? "未找到匹配的 Prompt"
                   : this.scope === "archived"
                     ? "暂无已归档 Prompt"
-                    : this.scope === "pinned"
-                      ? "暂无已置顶 Prompt"
-                      : this.scope === "recent"
-                        ? "暂无最近常用 Prompt"
-                        : "当前分类暂无 Prompt",
+                    : this.scope === "recent"
+                      ? "暂无常用 Prompt"
+                      : "当前分类暂无 Prompt",
               ))
               .child(div().text_size(11).text_color(t.dim).child(
                 this.query

@@ -722,12 +722,37 @@ for (const methodName of ["jobCard"]) {
   }
 }
 
-// LINT-PARK-1: Daemons must NEVER prepend EXTRA_PATH ahead of process.env.PATH (breaks test/user PATH isolation)
-for (const daemonRel of ["overlay/mods/session-park/park.mjs", "overlay/mods/scheduler/scheduler-daemon.mjs"]) {
+// LINT-PARK-1: Daemons/workers must NEVER prepend EXTRA_PATH ahead of process.env.PATH (breaks test/user PATH isolation)
+for (const daemonRel of ["overlay/mods/session-manager/session-suspend.mjs", "overlay/mods/scheduler/scheduler-daemon.mjs"]) {
   const daemonSrc = fs.readFileSync(path.join(REPO_ROOT, daemonRel), "utf8");
   if (daemonSrc.includes("[...EXTRA_PATH, process.env.PATH")) {
     fail(daemonRel, 1, "LINT-PARK-1", `${daemonRel} must append EXTRA_PATH after process.env.PATH, never prepend`);
   }
+}
+
+// LINT-RETIRED-1: Retired session-park must not be resurrected in mods, keys.json, or layout (Cmd+Q stays native app.quit)
+if (fs.existsSync(path.join(REPO_ROOT, "overlay/mods/session-park"))) {
+  fail("overlay/mods/session-park", 1, "LINT-RETIRED-1", "Retired session-park mod must stay deleted (replaced by session-manager Suspend/Resume)");
+}
+try {
+  const keysJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "overlay/keys.json"), "utf8"));
+  if (keysJson?.global?.["cmd-q"] !== "app.quit") {
+    fail("overlay/keys.json", 1, "LINT-RETIRED-1", 'overlay/keys.json global["cmd-q"] must stay native "app.quit"');
+  }
+  for (const [scope, map] of Object.entries(keysJson || {})) {
+    if (!map || typeof map !== "object") continue;
+    for (const [combo, cmd] of Object.entries(map)) {
+      if (typeof cmd === "string" && cmd.startsWith("session-park.")) {
+        fail("overlay/keys.json", 1, "LINT-RETIRED-1", `Stale retired keybinding ${scope}.${combo} -> ${cmd}`);
+      }
+    }
+  }
+} catch (e) {
+  fail("overlay/keys.json", 1, "LINT-RETIRED-1", `Invalid overlay/keys.json: ${e.message}`);
+}
+const layoutRaw = fs.readFileSync(path.join(REPO_ROOT, "overlay/layouts/herdr-powertools.json"), "utf8");
+if (layoutRaw.includes('"session-park"')) {
+  fail("overlay/layouts/herdr-powertools.json", 1, "LINT-RETIRED-1", "Retired session-park must not be mounted in herdr-powertools.json");
 }
 const gpTreeRel = "overlay/mods/git-panel/tree.js";
 const gpTreeSrc = fs.readFileSync(path.join(REPO_ROOT, gpTreeRel), "utf8");
