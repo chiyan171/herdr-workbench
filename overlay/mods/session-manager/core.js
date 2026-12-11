@@ -1952,3 +1952,603 @@ export function planRemoteMachineSync({
 
   return { toHydrate, toSync, markOffline, toRemove, fallbackSelectedMachine };
 }
+
+// ---------------------------------------------------------------------------
+// Manual Agent Suspend / Resume (per-machine scope-preserving snapshot engine)
+// ---------------------------------------------------------------------------
+
+export const SUSPEND_STORE_VERSION = 1;
+
+export function isShellWrappedTerminal(term) {
+  if (!term || (term.state && term.state !== "live")) return false;
+  const argv0 = String((term.argv ?? [])[0] ?? "").split("/").pop().replace(/^-/, "").toLowerCase();
+  if (SHELL_NAMES.has(argv0)) return true;
+  return Boolean(term.foreground?.pid && term.pid && term.foreground.pid !== term.pid);
+}
+
+export function isSuspendableAgentTerminal(term, pane = null) {
+  if (!term || (term.state && term.state !== "live")) return false;
+  if (pane?.mod) return false;
+  const fgName = String(term.foreground?.name ?? "").trim().toLowerCase();
+  if (fgName && SHELL_NAMES.has(fgName)) return false;
+  if (isLiveBackAtShell(term)) return false;
+  if (inferAgentFromTerminal(term, { allowRemote: true })) return true;
+  if (term.status && !term.program?.shell) return true;
+  if (pane && !pane.program?.shell && (pane.status || pane.program?.agent)) return true;
+  return false;
+}
+
+export function stripAnsiCodes(text) {
+  return String(text ?? "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    .replace(/\r/g, "");
+}
+
+export function normalizeResumeArgv(rawArgv) {
+  const arr = argvOf(rawArgv).map((a) => String(a ?? "").trim()).filter(Boolean);
+  if (!arr.length) return [];
+  const bin = arr[0].split("/").pop().replace(/^-/, "").toLowerCase();
+  if (bin === "codex" && arr.includes("resume") && !arr.includes("--no-daemon")) {
+    return [arr[0], "--no-daemon", ...arr.slice(1)];
+  }
+  return arr;
+}
+
+export function extractSessionIdFromResumeArgv(rawArgv) {
+  const arr = argvOf(rawArgv).map((a) => String(a ?? "").trim()).filter(Boolean);
+  if (arr.length < 2) return "";
+  for (let i = 1; i < arr.length; i++) {
+    const tok = arr[i];
+    if ((tok === "--conversation" || tok === "--resume" || tok === "--session" || tok === "resume" || tok === "-r" || tok === "-s") && arr[i + 1] && !arr[i + 1].startsWith("-")) {
+      return arr[i + 1];
+    }
+    for (const prefix of ["--conversation=", "--resume=", "--session="]) {
+      if (tok.startsWith(prefix) && tok.length > prefix.length) return tok.slice(prefix.length);
+    }
+  }
+  return "";
+}
+
+export function parseResumeFromArgv(argv) {
+  if (!Array.isArray(argv) || argv.length < 2) return null;
+  const bin = String(argv[0] ?? "").split("/").pop().replace(/^-/, "").toLowerCase();
+  const rest = argv.slice(1).map((a) => String(a ?? ""));
+  const readFlagValue = (flags) => {
+    for (let i = 0; i < rest.length; i++) {
+      const tok = rest[i];
+      for (let f = 0; f < flags.length; f++) {
+        const fl = flags[f];
+        if (tok === fl && i + 1 < rest.length && rest[i + 1] && !rest[i + 1].startsWith("-")) return rest[i + 1];
+        if (tok.startsWith(`${fl}=`) && tok.length > fl.length + 1) return tok.slice(fl.length + 1);
+      }
+    }
+    return null;
+  };
+  let outArgv = null;
+  let sessionId = "";
+  if (bin === "agy" || bin === "antigravity" || bin === "antigravity-cli") {
+    const id = readFlagValue(["--conversation", "--resume", "-r"]);
+    if (id) { outArgv = ["agy", "--conversation", id]; sessionId = id; }
+  } else if (bin === "claude") {
+    const id = readFlagValue(["--resume", "-r"]);
+    if (id) {
+      outArgv = rest.includes("--dangerously-skip-permissions")
+        ? ["claude", "--dangerously-skip-permissions", "--resume", id]
+        : ["claude", "--resume", id];
+      sessionId = id;
+    }
+  } else if (bin === "codex") {
+    const idx = rest.findIndex((t) => t === "resume");
+    if (idx >= 0 && rest[idx + 1] && !rest[idx + 1].startsWith("-")) {
+      sessionId = rest[idx + 1];
+      outArgv = ["codex", "--no-daemon", "resume", sessionId];
+    }
+  } else if (bin === "opencode") {
+    const id = readFlagValue(["--session", "-s"]);
+    if (id) { outArgv = ["opencode", "--session", id]; sessionId = id; }
+  } else if (bin === "pi") {
+    const s = readFlagValue(["--session"]);
+    if (s) { outArgv = ["pi", "--session", s]; sessionId = s; }
+  } else if (bin === "gemini") {
+    const id = readFlagValue(["--resume", "-r"]);
+    if (id) { outArgv = ["gemini", "--resume", id]; sessionId = id; }
+  }
+  if (!outArgv || !sessionId) return null;
+  return { argv: outArgv, command: shellJoin(outArgv), sessionId };
+}
+
+export function parseResumeFromScreen(screen) {
+  if (!screen) return null;
+  const clean = stripAnsiCodes(screen);
+  const rules = [
+    {
+      re: /\bagy\s+(?:--conversation(?:=|\s+)|--resume(?:=|\s+)|-r\s+)([A-Za-z0-9_-]{8,})\b/g,
+      build: (m) => ({ argv: ["agy", "--conversation", m[1]], sessionId: m[1] }),
+    },
+    {
+      re: /\bclaude\s+(--dangerously-skip-permissions\s+)?--resume\s+([A-Za-z0-9_-]{8,})\b/g,
+      build: (m) => ({
+        argv: m[1] ? ["claude", "--dangerously-skip-permissions", "--resume", m[2]] : ["claude", "--resume", m[2]],
+        sessionId: m[2],
+      }),
+    },
+    {
+      re: /\bcodex\s+(?:--no-daemon\s+)?resume\s+([A-Za-z0-9_-]{8,})\b/g,
+      build: (m) => ({ argv: ["codex", "--no-daemon", "resume", m[1]], sessionId: m[1] }),
+    },
+    {
+      re: /\bopencode\s+(?:[^\n]*\s+)?--session\s+([A-Za-z0-9_-]{6,})\b/g,
+      build: (m) => ({ argv: ["opencode", "--session", m[1]], sessionId: m[1] }),
+    },
+    {
+      re: /\bpi\s+--session\s+(?:'([^']+)'|"([^"]+)"|([^\s"'`<>|;]+))/g,
+      build: (m) => {
+        const s = (m[1] || m[2] || m[3] || "").replace(/[.,;:!?)\]]+$/, "");
+        return s ? { argv: ["pi", "--session", s], sessionId: s } : null;
+      },
+    },
+    {
+      re: /\bgemini\s+--resume\s+([A-Za-z0-9_-]{6,})\b/g,
+      build: (m) => ({ argv: ["gemini", "--resume", m[1]], sessionId: m[1] }),
+    },
+  ];
+  let best = null;
+  let bestEnd = -1;
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    rule.re.lastIndex = 0;
+    let m;
+    while ((m = rule.re.exec(clean)) !== null) {
+      const built = rule.build(m);
+      if (built && m.index + m[0].length >= bestEnd) {
+        bestEnd = m.index + m[0].length;
+        best = { argv: built.argv, command: shellJoin(built.argv), sessionId: built.sessionId };
+      }
+    }
+  }
+  return best;
+}
+
+// Strict fallback matching ONLY when Tier 1 (argv), Tier 2 (liveMap), and Tier 3 (exit screen)
+// yielded nothing. NEVER steals an arbitrary old session from the same directory, so genuine
+// brand-new empty agents (no message sent, no session ID) are accurately closed instead of misbound.
+export function matchStrictSessionFallback(sessions, entry, usedSessionIds = null) {
+  if (!Array.isArray(sessions) || !sessions.length || !entry) return null;
+  const wantMachine = normalizeMachine(entry.machine);
+  const wantAgent = String(entry.agent || "").trim().toLowerCase();
+  const wantDir = normalizeDir(entry.cwd);
+  const wantTitle = cleanSessionTitle(stripTabSpaceSuffix(entry.title || ""), "").toLowerCase();
+  const startedMs = Number(entry.startedAt) || 0;
+
+  const pool = [];
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i];
+    if (!s || s._liveOnly) continue;
+    const normArgv = normalizeResumeArgv(s.resume_command);
+    if (!normArgv.length) continue;
+    const sid = String(s.id || extractSessionIdFromResumeArgv(normArgv) || "");
+    if (!sid) continue;
+    const claimKey = liveSessionKey(wantMachine, sid);
+    if (usedSessionIds && (usedSessionIds.has(claimKey) || (!wantMachine && usedSessionIds.has(sid)))) continue;
+    if (normalizeMachine(s.machine) !== wantMachine) continue;
+    if (wantAgent && s.agent && String(s.agent).toLowerCase() !== wantAgent) continue;
+    if (wantDir && s.directory && normalizeDir(s.directory) !== wantDir) continue;
+    pool.push({ s, normArgv, sid, claimKey });
+  }
+  if (!pool.length) return null;
+
+  // Rule A: exact non-generic title match (unique candidate)
+  if (wantTitle && !GENERIC_SESSION_TITLES.has(wantTitle) && !PLACEHOLDER_TITLE_RE.test(wantTitle)) {
+    const titleHits = pool.filter(({ s }) => {
+      const cands = [s.db_title, s.title, s.original_title]
+        .map((x) => cleanSessionTitle(x || "", "").toLowerCase())
+        .filter(Boolean);
+      return cands.includes(wantTitle);
+    });
+    if (titleHits.length === 1) {
+      const hit = titleHits[0];
+      if (usedSessionIds) usedSessionIds.add(hit.claimKey);
+      return { argv: hit.normArgv, command: shellJoin(hit.normArgv), sessionId: hit.sid };
+    }
+  }
+
+  // Rule B: terminal started recently and a unique non-empty session in same agent+cwd was updated after start
+  if (startedMs > 0) {
+    const recentHits = pool.filter(({ s }) => {
+      const ts = parseSessionTimeMs(s);
+      const msgs = Number(s.message_count) || 0;
+      return ts >= startedMs - 2000 && msgs > 0;
+    });
+    if (recentHits.length === 1) {
+      const hit = recentHits[0];
+      if (usedSessionIds) usedSessionIds.add(hit.claimKey);
+      return { argv: hit.normArgv, command: shellJoin(hit.normArgv), sessionId: hit.sid };
+    }
+  }
+
+  return null;
+}
+
+export function collectSuspendCandidates({
+  machine = "",
+  spacesList = [],
+  panesList = [],
+  terminalsList = [],
+  sessions = [],
+  liveMap = null,
+  focusedInfo = null,
+  homeDir = "",
+} = {}) {
+  const wantMachine = normalizeMachine(machine);
+  const machineSpaces = (Array.isArray(spacesList) ? spacesList : []).filter(
+    (s) => s && normalizeMachine(s.machine) === wantMachine,
+  );
+  const tabMeta = new Map();
+  for (let i = 0; i < machineSpaces.length; i++) {
+    const sp = machineSpaces[i];
+    const tabs = Array.isArray(sp.tabs) ? sp.tabs : [];
+    for (let j = 0; j < tabs.length; j++) {
+      const tb = tabs[j];
+      if (tb?.id) tabMeta.set(tb.id, { space: sp, tab: tb, spaceOrder: i, tabOrder: j });
+    }
+  }
+
+  const panesByTab = new Map();
+  const allPanes = Array.isArray(panesList) ? panesList : [];
+  for (let i = 0; i < allPanes.length; i++) {
+    const p = allPanes[i];
+    if (!p?.tab || !tabMeta.has(p.tab)) continue;
+    let arr = panesByTab.get(p.tab);
+    if (!arr) { arr = []; panesByTab.set(p.tab, arr); }
+    arr.push(p);
+  }
+
+  const termByAddr = new Map();
+  for (let i = 0; i < (terminalsList?.length ?? 0); i++) {
+    const t = terminalsList[i];
+    const addr = String(t?.address ?? t?.id ?? "");
+    if (!addr || extractTerminalMachine(t) !== wantMachine) continue;
+    termByAddr.set(addr, t);
+  }
+
+  // Reverse index: terminal address -> real indexed session (non-_liveOnly, with valid resume_command)
+  const sessionByAddr = new Map();
+  const sessionsByLiveKey = new Map();
+  for (let i = 0; i < (sessions?.length ?? 0); i++) {
+    const s = sessions[i];
+    if (!s || s._liveOnly || normalizeMachine(s.machine) !== wantMachine) continue;
+    const normArgv = normalizeResumeArgv(s.resume_command);
+    if (!normArgv.length) continue;
+    sessionsByLiveKey.set(liveSessionKey(wantMachine, s.id), { s, normArgv });
+  }
+  if (liveMap instanceof Map) {
+    for (const [lk, term] of liveMap.entries()) {
+      const addr = String(term?.address ?? term?.id ?? "");
+      if (!addr || extractTerminalMachine(term) !== wantMachine) continue;
+      const hit = sessionsByLiveKey.get(lk) || (!wantMachine ? sessionsByLiveKey.get(liveSessionKey("", lk)) : null);
+      if (hit && !sessionByAddr.has(addr)) sessionByAddr.set(addr, hit);
+    }
+  }
+
+  const activeSp = machineSpaces.find((s) => s.active) || null;
+  const activeTb = activeSp?.tabs?.find((tb) => tb.active) || null;
+  const focusedPane = focusedInfo?.pane && allPanes.some((p) => p.pane === focusedInfo.pane && tabMeta.has(p.tab))
+    ? focusedInfo.pane
+    : null;
+
+  const candidates = [];
+  const seenAddr = new Set();
+  for (let i = 0; i < machineSpaces.length; i++) {
+    const sp = machineSpaces[i];
+    const tabs = Array.isArray(sp.tabs) ? sp.tabs : [];
+    for (let j = 0; j < tabs.length; j++) {
+      const tb = tabs[j];
+      if (!tb?.id) continue;
+      const tabPanes = panesByTab.get(tb.id) ?? [];
+      for (let k = 0; k < tabPanes.length; k++) {
+        const p = tabPanes[k];
+        if (!p?.terminal || p.mod || seenAddr.has(p.terminal)) continue;
+        const term = termByAddr.get(p.terminal);
+        if (!term || !isSuspendableAgentTerminal(term, p)) continue;
+        seenAddr.add(p.terminal);
+
+        const fgArgv = Array.isArray(term.foreground?.argv) ? term.foreground.argv.map(String) : [];
+        const termArgv = Array.isArray(term.argv) ? term.argv.map(String) : [];
+        const shellWrapped = isShellWrappedTerminal(term);
+        const cwd = normalizeDir(term.foreground?.cwd || p.cwd || term.cwd || sp.folder || "");
+        const agent = inferAgentFromTerminal(term, { allowRemote: true })
+          || AGENT_ALIASES[String(p.app || term.status?.app || p.program?.key || term.foreground?.name || "").toLowerCase()]
+          || String(p.app || p.program?.key || term.foreground?.name || "agent").toLowerCase();
+
+        // Pre-capture resume command BEFORE exiting the agent (Tier 1: argv, Tier 2: exact liveMap session)
+        let preResume = parseResumeFromArgv(fgArgv);
+        if (!preResume && !shellWrapped) preResume = parseResumeFromArgv(termArgv);
+        const mapped = sessionByAddr.get(p.terminal) || null;
+        if (!preResume && mapped) {
+          const sid = String(mapped.s.id || extractSessionIdFromResumeArgv(mapped.normArgv) || "");
+          if (sid) {
+            preResume = { argv: mapped.normArgv, command: shellJoin(mapped.normArgv), sessionId: sid };
+          }
+        }
+
+        const rawTitle = mapped?.s?.title || cleanSessionTitle(p.title || term.title || "", "") || tb.name || "";
+        const title = String(rawTitle || tb.name || "").trim();
+        candidates.push({
+          address: p.terminal,
+          pane: p.pane || null,
+          paneName: p.name || null,
+          tab: tb.id,
+          tabIndex: Number.isFinite(Number(tb.index)) ? Number(tb.index) : j + 1,
+          tabName: String(tb.name || ""),
+          tabNamed: Boolean(tb.named),
+          tabActive: Boolean(tb.active),
+          panesInTab: tabPanes.length,
+          space: sp.id,
+          spaceName: String(sp.name || projectLabel(sp.folder || cwd, homeDir).name || ""),
+          spaceFolder: normalizeDir(sp.folder || ""),
+          machine: wantMachine,
+          cwd,
+          agent,
+          title,
+          shellWrapped,
+          busy: isTerminalBusy(term),
+          fgName: String(term.foreground?.name || ""),
+          fgArgv,
+          termArgv,
+          startedAt: Number(term.started_at || term.created_at) || 0,
+          preResume,
+        });
+      }
+    }
+  }
+
+  return {
+    machine: wantMachine,
+    activeSpace: activeSp?.id ?? null,
+    activeTab: activeTb?.id ?? null,
+    focusedPane,
+    candidates,
+  };
+}
+
+export function normalizeSuspendStore(raw) {
+  const out = { version: SUSPEND_STORE_VERSION, byMachine: {} };
+  if (!raw || typeof raw !== "object") return out;
+  const src = raw.byMachine && typeof raw.byMachine === "object" ? raw.byMachine : {};
+  for (const [k, snap] of Object.entries(src)) {
+    if (!snap || typeof snap !== "object" || !Array.isArray(snap.entries)) continue;
+    const machine = normalizeMachine(snap.machine ?? k);
+    const entries = snap.entries
+      .filter((e) => e && typeof e === "object" && (String(e.resumeCommand || "").trim() || (Array.isArray(e.resumeArgv) && e.resumeArgv.length > 0)))
+      .map((e) => {
+        const resumeArgv = normalizeResumeArgv(e.resumeArgv);
+        const resumeCommand = String(e.resumeCommand || "").trim() || shellJoin(resumeArgv);
+        const sessionId = String(e.sessionId || extractSessionIdFromResumeArgv(resumeArgv) || "");
+        return {
+          address: String(e.address || ""),
+          pane: e.pane ? String(e.pane) : null,
+          paneName: e.paneName ? String(e.paneName) : null,
+          tab: e.tab ? String(e.tab) : null,
+          tabIndex: Number.isFinite(Number(e.tabIndex)) ? Number(e.tabIndex) : 0,
+          tabName: String(e.tabName || ""),
+          tabNamed: Boolean(e.tabNamed),
+          tabActive: Boolean(e.tabActive),
+          panesInTab: Math.max(1, Number(e.panesInTab) || 1),
+          space: e.space ? String(e.space) : null,
+          spaceName: String(e.spaceName || ""),
+          spaceFolder: normalizeDir(e.spaceFolder || ""),
+          machine,
+          cwd: normalizeDir(e.cwd || ""),
+          agent: String(e.agent || "agent"),
+          sessionId,
+          title: String(e.title || e.tabName || ""),
+          resumeCommand,
+          resumeArgv,
+          shellWrapped: e.shellWrapped !== false,
+        };
+      });
+    if (entries.length > 0) {
+      out.byMachine[machine] = {
+        machine,
+        suspendedAt: Number(snap.suspendedAt) || 0,
+        activeSpace: snap.activeSpace ? String(snap.activeSpace) : null,
+        activeTab: snap.activeTab ? String(snap.activeTab) : null,
+        focusedPane: snap.focusedPane ? String(snap.focusedPane) : null,
+        closedEmptyCount: Math.max(0, Number(snap.closedEmptyCount) || 0),
+        entries,
+      };
+    }
+  }
+  return out;
+}
+
+export function getMachineSuspendSnapshot(store, machine = "") {
+  const m = normalizeMachine(machine);
+  const snap = store?.byMachine?.[m];
+  return snap && Array.isArray(snap.entries) && snap.entries.length > 0 ? snap : null;
+}
+
+export function buildSuspendedIdSet(store, machine = null) {
+  const set = new Set();
+  const byMachine = store?.byMachine;
+  if (!byMachine || typeof byMachine !== "object") return set;
+  const keys = machine !== null ? [normalizeMachine(machine)] : Object.keys(byMachine);
+  for (let i = 0; i < keys.length; i++) {
+    const m = keys[i];
+    const snap = byMachine[m];
+    if (!snap || !Array.isArray(snap.entries)) continue;
+    for (let j = 0; j < snap.entries.length; j++) {
+      const sid = String(snap.entries[j]?.sessionId || "");
+      if (!sid) continue;
+      set.add(liveSessionKey(m, sid));
+      if (!m) set.add(sid);
+    }
+  }
+  return set;
+}
+
+export function planSuspendRestoreBatches(
+  entries,
+  { activeSpace = null, activeTab = null, focusedPane = null, batchSize = 4 } = {},
+) {
+  const list = Array.isArray(entries) ? entries : [];
+  const seen = new Set();
+  const p0 = [];
+  const p1 = [];
+  const p2 = [];
+  const p3 = [];
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (!e || (!String(e.resumeCommand || "").trim() && !(Array.isArray(e.resumeArgv) && e.resumeArgv.length))) continue;
+    const key = e.address || e.pane || e.tab || `${e.sessionId}:${i}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const isFocused = Boolean((focusedPane && e.pane === focusedPane) || (activeTab && e.tab === activeTab));
+    if (isFocused) p0.push(e);
+    else if (activeSpace && e.space === activeSpace) p1.push(e);
+    else if (e.tabActive) p2.push(e);
+    else p3.push(e);
+  }
+  const size = Math.max(1, Math.min(8, Math.floor(Number(batchSize) || 4)));
+  const batches = [];
+  if (p0.length) batches.push(p0);
+  const rest = [...p1, ...p2, ...p3];
+  for (let i = 0; i < rest.length; i += size) {
+    batches.push(rest.slice(i, i + size));
+  }
+  return { batches, total: p0.length + rest.length };
+}
+
+export function resolveSuspendedEntryAction(
+  entry,
+  { spacesList = [], panesList = [], terminalsList = [], claimedAddresses = null } = {},
+) {
+  if (!entry) return { action: "skip", reason: "invalid-entry" };
+  const wantMachine = normalizeMachine(entry.machine);
+  const machineSpaces = (Array.isArray(spacesList) ? spacesList : []).filter(
+    (s) => s && normalizeMachine(s.machine) === wantMachine,
+  );
+  const machineTabIds = new Set();
+  for (let i = 0; i < machineSpaces.length; i++) {
+    for (const tb of machineSpaces[i].tabs ?? []) {
+      if (tb?.id) machineTabIds.add(tb.id);
+    }
+  }
+  const allPanes = (Array.isArray(panesList) ? panesList : []).filter((p) => p && machineTabIds.has(p.tab));
+  const allTerms = (Array.isArray(terminalsList) ? terminalsList : []).filter(
+    (t) => t && (!t.state || t.state === "live") && extractTerminalMachine(t) === wantMachine,
+  );
+
+  let term = entry.address ? allTerms.find((t) => String(t.address ?? t.id ?? "") === entry.address) : null;
+  let pane = entry.pane ? allPanes.find((p) => p.pane === entry.pane) : null;
+  if (!pane && term) {
+    const addr = String(term.address ?? term.id ?? "");
+    pane = allPanes.find((p) => p.terminal === addr) || null;
+  }
+  if (!pane && entry.tab && (Number(entry.panesInTab) || 1) <= 1) {
+    pane = allPanes.find((p) => p.tab === entry.tab && p.terminal && !p.mod) || null;
+  }
+  if (!term && pane?.terminal) {
+    term = allTerms.find((t) => String(t.address ?? t.id ?? "") === pane.terminal) || null;
+  }
+
+  const termAddr = term ? String(term.address ?? term.id ?? "") : "";
+  if (term && termAddr && !(claimedAddresses && claimedAddresses.has(termAddr))) {
+    if (claimedAddresses) claimedAddresses.add(termAddr);
+    if (isSuspendableAgentTerminal(term, pane)) {
+      return {
+        action: "already-live",
+        address: termAddr,
+        pane: pane?.pane || null,
+        tabId: pane?.tab || entry.tab || null,
+      };
+    }
+    const dir = normalizeDir(entry.cwd);
+    const cmd = buildInPlaceReconnectCommand(
+      entry.resumeArgv?.length ? entry.resumeArgv : [entry.resumeCommand],
+      dir,
+      term.foreground?.cwd || pane?.cwd || term.cwd || "",
+    );
+    const finalCmd = entry.resumeArgv?.length
+      ? cmd
+      : (dir && dir !== normalizeDir(term.foreground?.cwd || pane?.cwd || term.cwd || "")
+        ? `cd ${shellQuote(dir)} && ${entry.resumeCommand}`
+        : String(entry.resumeCommand || ""));
+    return {
+      action: "in-place",
+      address: termAddr,
+      pane: pane?.pane || null,
+      tabId: pane?.tab || entry.tab || null,
+      tabName: entry.tabName || "",
+      tabNamed: Boolean(entry.tabNamed),
+      command: finalCmd,
+    };
+  }
+
+  // Original terminal/tab no longer exists -> recreate in original Space with exact folder & tab name
+  const matchSp = (entry.space && machineSpaces.find((s) => s.id === entry.space))
+    || (entry.spaceName && machineSpaces.find((s) => s.name === entry.spaceName))
+    || null;
+  const dir = normalizeDir(entry.cwd || entry.spaceFolder || matchSp?.folder || "");
+  const argv = entry.resumeArgv?.length
+    ? buildShellResumeArgv(entry.resumeArgv, dir)
+    : ["/bin/zsh", "-ilc", `${dir ? `cd ${shellQuote(dir)} && ` : ""}${entry.resumeCommand}; exec /bin/zsh -il`];
+  const name = (entry.tabName || entry.title || "").slice(0, 48);
+  if (matchSp) {
+    return {
+      action: "tab.new",
+      spaceId: matchSp.id,
+      folder: dir || matchSp.folder || "",
+      name,
+      argv,
+    };
+  }
+  return {
+    action: "space.new",
+    machine: wantMachine,
+    name: entry.spaceName || "",
+    folder: dir || "",
+    tab: name,
+    argv,
+  };
+}
+
+export function getSuspendButtonState({ snapshot = null, liveCount = 0, busyPhase = null, progress = null } = {}) {
+  const suspendedCount = Array.isArray(snapshot?.entries) ? snapshot.entries.length : 0;
+  if (busyPhase === "suspending") {
+    return { mode: "busy", action: "none", label: "挂起中…", compactLabel: "…", count: liveCount };
+  }
+  if (busyPhase === "resuming") {
+    const done = Number(progress?.done) || 0;
+    const total = Number(progress?.total) || suspendedCount;
+    return {
+      mode: "busy",
+      action: "none",
+      label: total > 0 ? `恢复 ${done}/${total}` : "恢复中…",
+      compactLabel: total > 0 ? `${done}/${total}` : "…",
+      count: suspendedCount,
+    };
+  }
+  if (suspendedCount > 0) {
+    return {
+      mode: "resume",
+      action: "resume",
+      label: `恢复 (${suspendedCount})`,
+      compactLabel: `${suspendedCount}`,
+      count: suspendedCount,
+    };
+  }
+  if (liveCount > 0) {
+    return {
+      mode: "suspend",
+      action: "suspend",
+      label: "挂起",
+      compactLabel: "",
+      count: liveCount,
+    };
+  }
+  return { mode: "idle", action: "none", label: "挂起", compactLabel: "", count: 0 };
+}
+

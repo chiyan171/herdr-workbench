@@ -8,17 +8,17 @@ import { v_flex, h_flex, Input, InputState, Scrollbar, ScrollHandle, v_virtual_l
 import {
   appHome, checking, exec, focused, home, machines, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
-import { readFile } from "fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { runRemotePython } from "./remote-exec.js";
 import {
-  agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, canDeleteSession,
-  canReconnectLiveTerminal, captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectVisibleSessionKeys,
+  agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, buildSuspendedIdSet, canDeleteSession,
+  canReconnectLiveTerminal, captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectSuspendCandidates, collectVisibleSessionKeys,
   computeSessionLayout, detectLiveSessionIds, extractTerminalMachine, formatRelativeTime,
-  groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
-  mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine,
-  partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, prepareSessions,
+  getMachineSuspendSnapshot, getSuspendButtonState, groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
+  mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine, normalizeSuspendStore,
+  partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, planSuspendRestoreBatches, prepareSessions,
   projectLabel, reconcileLiveTerminals, recordSessionOrigin, resolveActiveProjectDir, resolveRestoreTarget,
-  resolveSessionOriginView, resolveSessionTitle, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey,
+  resolveSessionOriginView, resolveSessionTitle, resolveSuspendedEntryAction, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey,
 } from "./core.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -48,6 +48,10 @@ if (!(cacheState.pinnedTermLinks instanceof Map)) cacheState.pinnedTermLinks = n
 if (!(cacheState.optimisticTabTitles instanceof Map)) cacheState.optimisticTabTitles = new Map();
 if (!cacheState.spaceOrigins || typeof cacheState.spaceOrigins !== "object") cacheState.spaceOrigins = {};
 if (typeof cacheState.spaceOriginsLoaded !== "boolean") cacheState.spaceOriginsLoaded = false;
+if (!cacheState.suspendStore || typeof cacheState.suspendStore !== "object") cacheState.suspendStore = normalizeSuspendStore(null);
+if (typeof cacheState.suspendLoaded !== "boolean") cacheState.suspendLoaded = false;
+if (!(cacheState.suspendBusy instanceof Map)) cacheState.suspendBusy = new Map();
+if (typeof cacheState.suspendRev !== "number") cacheState.suspendRev = 0;
 if (typeof cacheState.ts !== "number") cacheState.ts = 0;
 if (typeof cacheState.source !== "string") cacheState.source = "";
 if (typeof cacheState.diskLoaded !== "boolean") cacheState.diskLoaded = false;
@@ -127,6 +131,7 @@ async function findHb() {
 const cachePath = () => `${appHome()}/data/session-manager/cache.json`;
 const overridesPath = () => `${appHome()}/data/session-manager/overrides.json`;
 const spaceOriginsPath = () => `${appHome()}/data/session-manager/space-origins.json`;
+const suspendedPath = () => `${appHome()}/data/session-manager/suspended.json`;
 const parkedPath = () => `${appHome()}/data/session-park/parked.json`;
 
 function syncByMachineCache(sessions) {
@@ -203,6 +208,7 @@ export default class SessionManager extends View {
     this.syncing = false;
     this.error = null;
     this.rev = cacheState.rev || 0;
+    this.suspendRev = cacheState.suspendRev || 0;
 
     this.scope = localStorage.getItem("sm.scope") || "project"; // "project" | "all" | "archived"
     if (this.scope !== "project" && this.scope !== "all" && this.scope !== "archived") this.scope = "project";
@@ -303,6 +309,9 @@ export default class SessionManager extends View {
         const cmd = await nextCommand();
         try {
           if (cmd === "refresh") this.ensureLoaded(cx, { force: true });
+          else if (cmd === "toggle-suspend") this.toggleSuspendForMachine(this.selectedMachine, cx);
+          else if (cmd === "suspend") this.suspendMachine(this.selectedMachine, cx);
+          else if (cmd === "resume") this.resumeMachine(this.selectedMachine, cx);
         } catch {}
       }
     });
@@ -626,6 +635,17 @@ export default class SessionManager extends View {
         const rawParked = await readFile(parkedPath(), "utf8");
         this.parkedDb = JSON.parse(rawParked);
       } catch { this.parkedDb = null; }
+
+      // Load suspended.json for manual Suspend / Resume toggle state
+      if (!cacheState.suspendLoaded) {
+        try {
+          const rawSusp = JSON.parse(await readFile(suspendedPath(), "utf8"));
+          cacheState.suspendStore = normalizeSuspendStore(rawSusp);
+        } catch {
+          cacheState.suspendStore = normalizeSuspendStore(null);
+        }
+        cacheState.suspendLoaded = true;
+      }
 
       // Load space-origins.json BEFORE first capture so disk-pinned origins always take precedence
       if (!cacheState.spaceOriginsLoaded) {
@@ -1337,6 +1357,374 @@ export default class SessionManager extends View {
     });
   }
 
+  bumpSuspendRev() {
+    cacheState.suspendRev = (cacheState.suspendRev || 0) + 1;
+    this.suspendRev = cacheState.suspendRev;
+    if (!checking()) {
+      setShared("session-manager.suspend", { rev: cacheState.suspendRev, at: Date.now() });
+    }
+  }
+
+  async ensureSuspendStoreLoaded() {
+    if (cacheState.suspendLoaded) return cacheState.suspendStore;
+    try {
+      const raw = JSON.parse(await readFile(suspendedPath(), "utf8"));
+      cacheState.suspendStore = normalizeSuspendStore(raw);
+    } catch {
+      cacheState.suspendStore = normalizeSuspendStore(null);
+    }
+    cacheState.suspendLoaded = true;
+    return cacheState.suspendStore;
+  }
+
+  async runSuspendWorker(action, payload, timeoutMs = 90000) {
+    const node = await findNode();
+    if (!node) throw new Error("未找到 Node.js 运行时");
+    const script = `${appHome()}/mods/session-manager/session-suspend.mjs`;
+    const dataDir = `${appHome()}/data/session-manager`;
+    const reqFile = `${dataDir}/.suspend-req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.json`;
+    try {
+      await mkdir(dataDir, { recursive: true });
+      await writeFile(reqFile, JSON.stringify(payload ?? {}), "utf8");
+      const r = await exec(node, [script, suspendedPath(), action, reqFile], { timeout: timeoutMs })
+        .catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
+      let parsed = null;
+      try { parsed = JSON.parse((r.stdout || "").trim()); } catch {}
+      if (r.code !== 0 || !parsed?.ok) {
+        throw new Error(parsed?.reason || (r.stderr || "").trim().split("\n").pop() || `suspend worker failed (${r.code})`);
+      }
+      return parsed;
+    } finally {
+      await unlink(reqFile).catch(() => {});
+    }
+  }
+
+  toggleSuspendForMachine(machine, cx) {
+    const m = normalizeMachine(machine);
+    if (cacheState.suspendBusy.has(m)) return;
+    const snap = getMachineSuspendSnapshot(cacheState.suspendStore, m);
+    if (snap && snap.entries.length > 0) {
+      this.resumeMachine(m, cx);
+    } else {
+      this.suspendMachine(m, cx);
+    }
+  }
+
+  suspendMachine(machine, cx) {
+    const m = normalizeMachine(machine);
+    if (checking() || cacheState.suspendBusy.has(m)) return;
+
+    cx.spawn(async (cx) => {
+      await this.ensureSuspendStoreLoaded();
+      const effHome = m ? (cacheState.remoteHomes.get(m) || "") : home();
+      const captured = collectSuspendCandidates({
+        machine: m,
+        spacesList: spaces() ?? [],
+        panesList: panes() ?? [],
+        terminalsList: terminals() ?? [],
+        sessions: this.sessions ?? [],
+        liveMap: this.liveCache.map,
+        focusedInfo: focused(),
+        homeDir: effHome,
+      });
+
+      if (!captured.candidates.length) {
+        notify({
+          title: "会话管理",
+          body: `${m ? `[${m}] ` : ""}当前设备暂无运行中的 Agent 可挂起`,
+          level: "info",
+          timeout: 2400,
+        });
+        return;
+      }
+
+      cacheState.suspendBusy.set(m, { phase: "suspending", done: 0, total: captured.candidates.length });
+      this.bumpSuspendRev();
+      cx.notify();
+
+      try {
+        const sessionsHint = (this.sessions ?? [])
+          .filter((s) => s && !s._liveOnly && normalizeMachine(s.machine) === m && Array.isArray(s.resume_command) && s.resume_command.length)
+          .slice(0, 400)
+          .map((s) => ({
+            id: s.id,
+            agent: s.agent,
+            machine: m,
+            directory: s.directory || "",
+            title: s.title || "",
+            db_title: s.db_title || "",
+            original_title: s.original_title || "",
+            resume_command: s.resume_command,
+            timestamp: s.timestamp || 0,
+            message_count: Number(s.message_count) || 0,
+          }));
+
+        const res = await this.runSuspendWorker("suspend", {
+          machine: m,
+          activeSpace: captured.activeSpace,
+          activeTab: captured.activeTab,
+          focusedPane: captured.focusedPane,
+          candidates: captured.candidates,
+          sessionsHint,
+          concurrency: 8,
+        }, 90000);
+
+        if (res.store) {
+          cacheState.suspendStore = normalizeSuspendStore(res.store);
+        }
+
+        // Close genuine brand-new empty agents (no message sent, no session ID) cleanly
+        const livePanesNow = panes() ?? [];
+        const liveTabIdsNow = new Set((spaces() ?? []).flatMap((sp) => (sp.tabs ?? []).map((tb) => tb.id)));
+        for (const emptyItem of res.emptyToClose ?? []) {
+          if (!emptyItem?.shellAlive) continue;
+          const paneMatch = (emptyItem.pane && livePanesNow.find((p) => p.pane === emptyItem.pane))
+            || (emptyItem.address && livePanesNow.find((p) => p.terminal === emptyItem.address))
+            || null;
+          if (paneMatch?.pane) {
+            run("pane.close", { pane: paneMatch.pane });
+          } else if (emptyItem.tab && (emptyItem.panesInTab || 1) <= 1 && liveTabIdsNow.has(emptyItem.tab)) {
+            run("tab.close", { id: emptyItem.tab });
+          }
+        }
+
+        const parts = [];
+        if (res.suspendedCount > 0) parts.push(`已挂起 ${res.suspendedCount} 个 Agent`);
+        if (res.closedEmptyCount > 0) parts.push(`已关闭 ${res.closedEmptyCount} 个空白会话`);
+        if (res.failedCount > 0) parts.push(`${res.failedCount} 个未能终止`);
+        const prefix = m ? `[${m}] ` : "";
+        notify({
+          title: res.failedCount > 0 ? "部分 Agent 未能挂起" : "已挂起运行中 Agent",
+          body: `${prefix}${parts.join("，") || "无变更"}${res.suspendedCount > 0 ? "（Space、标签页与分屏已保留）" : ""}`,
+          level: res.failedCount > 0 ? "warning" : "success",
+          timeout: 4200,
+        });
+      } catch (e) {
+        notify({
+          title: "挂起失败",
+          body: String(e?.message || e || "未知错误"),
+          level: "error",
+          timeout: 4500,
+        });
+      } finally {
+        cacheState.suspendBusy.delete(m);
+        this.rebuildPrepared({ broadcast: true });
+        this.bumpSuspendRev();
+        cx.notify();
+      }
+    });
+  }
+
+  resumeMachine(machine, cx) {
+    const m = normalizeMachine(machine);
+    if (checking() || cacheState.suspendBusy.has(m)) return;
+
+    cx.spawn(async (cx) => {
+      await this.ensureSuspendStoreLoaded();
+      const snap = getMachineSuspendSnapshot(cacheState.suspendStore, m);
+      if (!snap || !snap.entries.length) {
+        notify({
+          title: "会话管理",
+          body: `${m ? `[${m}] ` : ""}当前设备暂无可恢复的挂起会话`,
+          level: "info",
+          timeout: 2400,
+        });
+        return;
+      }
+
+      const spacesListInit = spaces() ?? [];
+      const activeSpInit = spacesListInit.find((s) => s.active && normalizeMachine(s.machine) === m) || null;
+      const activeTbInit = activeSpInit?.tabs?.find((tb) => tb.active) || null;
+      const focInit = focused();
+
+      const { batches, total } = planSuspendRestoreBatches(snap.entries, {
+        activeSpace: activeSpInit?.id || snap.activeSpace || null,
+        activeTab: activeTbInit?.id || snap.activeTab || null,
+        focusedPane: focInit?.pane || snap.focusedPane || null,
+        batchSize: 4,
+      });
+      if (!total) {
+        await this.runSuspendWorker("save-state", { machine: m, snapshot: null }, 10000).catch(() => {});
+        delete cacheState.suspendStore.byMachine[m];
+        this.bumpSuspendRev();
+        cx.notify();
+        return;
+      }
+
+      cacheState.suspendBusy.set(m, { phase: "resuming", done: 0, total });
+      this.bumpSuspendRev();
+      cx.notify();
+
+      const entryKey = (e) => e.address || e.pane || e.tab || e.sessionId || e.resumeCommand;
+      const remaining = new Map(snap.entries.map((e) => [entryKey(e), e]));
+      const claimedAddresses = new Set();
+      let restored = 0;
+      let alreadyLive = 0;
+      let recreated = 0;
+      let failed = 0;
+      let done = 0;
+
+      try {
+        for (let b = 0; b < batches.length; b++) {
+          if (b > 0) await cx.sleep(450);
+
+          const batch = batches[b];
+          const inPlaceItems = [];
+          const recreateItems = [];
+
+          const curSpaces = spaces() ?? [];
+          const curPanes = panes() ?? [];
+          const curTerms = terminals() ?? [];
+
+          for (let i = 0; i < batch.length; i++) {
+            const entry = batch[i];
+            const key = entryKey(entry);
+            const act = resolveSuspendedEntryAction(entry, {
+              spacesList: curSpaces,
+              panesList: curPanes,
+              terminalsList: curTerms,
+              claimedAddresses,
+            });
+            if (act.action === "already-live") {
+              alreadyLive++;
+              done++;
+              remaining.delete(key);
+            } else if (act.action === "in-place") {
+              inPlaceItems.push({ key, entry, act });
+            } else if (act.action === "tab.new" || act.action === "space.new") {
+              recreateItems.push({ key, entry, act });
+            } else {
+              failed++;
+              done++;
+            }
+          }
+
+          if (inPlaceItems.length > 0) {
+            const sendRes = await this.runSuspendWorker("send-batch", {
+              items: inPlaceItems.map((it) => ({ address: it.act.address, command: it.act.command })),
+            }, 30000).catch(() => ({ ok: false, results: [] }));
+            const byAddr = new Map((sendRes.results ?? []).map((r) => [r.address, r]));
+            const liveTabsFlat = (spaces() ?? []).flatMap((sp) => sp.tabs ?? []);
+
+            for (const it of inPlaceItems) {
+              const r = byAddr.get(it.act.address);
+              if (r?.ok) {
+                if (r.alreadyLive) alreadyLive++;
+                else restored++;
+                remaining.delete(it.key);
+                done++;
+                if (it.act.tabId && it.act.tabName) {
+                  const liveTab = liveTabsFlat.find((tb) => tb.id === it.act.tabId);
+                  if (liveTab && (it.act.tabNamed || !liveTab.named) && liveTab.name !== it.act.tabName) {
+                    run("tab.rename", { id: it.act.tabId, name: it.act.tabName });
+                  }
+                }
+              } else if (r?.reason === "terminal-closed") {
+                // Terminal disappeared mid-resume -> fall back to recreating tab in original Space
+                const fallbackAct = resolveSuspendedEntryAction(it.entry, {
+                  spacesList: spaces() ?? [],
+                  panesList: [],
+                  terminalsList: [],
+                });
+                if (fallbackAct.action === "tab.new" || fallbackAct.action === "space.new") {
+                  recreateItems.push({ key: it.key, entry: it.entry, act: fallbackAct });
+                } else {
+                  failed++;
+                  done++;
+                }
+              } else {
+                failed++;
+                done++;
+              }
+            }
+          }
+
+          for (let rIdx = 0; rIdx < recreateItems.length; rIdx++) {
+            const { key, act } = recreateItems[rIdx];
+            if (rIdx > 0) await cx.sleep(120);
+            if (act.action === "tab.new") {
+              run("tab.new", {
+                space: act.spaceId,
+                name: act.name || undefined,
+                folder: act.folder || undefined,
+                argv: act.argv,
+                focus: false,
+              });
+              recreated++;
+              remaining.delete(key);
+              done++;
+            } else if (act.action === "space.new") {
+              run("space.new", {
+                ...(act.machine ? { machine: act.machine } : {}),
+                name: act.name || undefined,
+                folder: act.folder || undefined,
+                tab: act.tab || undefined,
+                argv: act.argv,
+                focus: false,
+              });
+              recreated++;
+              remaining.delete(key);
+              done++;
+            } else {
+              failed++;
+              done++;
+            }
+          }
+
+          cacheState.suspendBusy.set(m, { phase: "resuming", done, total });
+          const leftArr = [...remaining.values()];
+          const nextSnap = leftArr.length > 0 ? { ...snap, entries: leftArr } : null;
+          const saved = await this.runSuspendWorker("save-state", { machine: m, snapshot: nextSnap }, 10000).catch(() => null);
+          if (saved?.store) cacheState.suspendStore = normalizeSuspendStore(saved.store);
+          else if (!nextSnap) delete cacheState.suspendStore.byMachine[m];
+          this.bumpSuspendRev();
+          cx.notify();
+        }
+
+        // Restore exact pre-suspend Space / Tab / Pane focus if still present
+        const finalSpaces = spaces() ?? [];
+        const finalPanes = panes() ?? [];
+        const origSp = snap.activeSpace ? finalSpaces.find((sp) => sp.id === snap.activeSpace) : null;
+        if (origSp) {
+          run("space.select", { id: origSp.id });
+          if (snap.activeTab && (origSp.tabs ?? []).some((tb) => tb.id === snap.activeTab)) {
+            run("tab.select", { id: snap.activeTab });
+          }
+        }
+        if (snap.focusedPane && finalPanes.some((p) => p.pane === snap.focusedPane)) {
+          run("pane.focus", { pane: snap.focusedPane });
+        }
+
+        const okTotal = restored + alreadyLive + recreated;
+        const prefix = m ? `[${m}] ` : "";
+        const detailParts = [];
+        if (restored > 0) detailParts.push(`原位 ${restored}`);
+        if (recreated > 0) detailParts.push(`重建 ${recreated}`);
+        if (alreadyLive > 0) detailParts.push(`已存活 ${alreadyLive}`);
+        notify({
+          title: failed > 0 ? "部分挂起 Agent 恢复失败" : "已恢复全部挂起 Agent",
+          body: failed > 0
+            ? `${prefix}已恢复 ${okTotal}/${total} 个，${failed} 个未成功（可再次点击「恢复」仅重试失败项）`
+            : `${prefix}已恢复 ${okTotal} 个 Agent（${detailParts.join("，")}），Space 与标签页已原样还原`,
+          level: failed > 0 ? "warning" : "success",
+          timeout: 4500,
+        });
+      } catch (e) {
+        notify({
+          title: "恢复失败",
+          body: String(e?.message || e || "未知错误"),
+          level: "error",
+          timeout: 4500,
+        });
+      } finally {
+        cacheState.suspendBusy.delete(m);
+        this.rebuildPrepared({ broadcast: true });
+        this.bumpSuspendRev();
+        cx.notify();
+      }
+    });
+  }
+
   startRename(s, cx) {
     this.activeMenuKey = null;
     this.renaming = s;
@@ -1601,6 +1989,7 @@ export default class SessionManager extends View {
     const isDetailSelected = !this.batchMode && this.detailKey === itemKey;
     const isActionTarget = !this.batchMode && this.activeMenuKey === itemKey;
     const rowLk = liveSessionKey(s.machine, s.id);
+    const isRowSuspended = !row.live && Boolean(this._suspendedIdSet?.has(rowLk) || (!normalizeMachine(s.machine) && this._suspendedIdSet?.has(s.id)));
     const rowTabs = this.tabIdBySessionId.get(rowLk) || (!normalizeMachine(s.machine) ? this.tabIdBySessionId.get(s.id) : null) || [];
     const isCurrentTab = Boolean(this._activeTabId && (rowTabs.includes(this._activeTabId) || s._tabId === this._activeTabId));
 
@@ -1616,7 +2005,8 @@ export default class SessionManager extends View {
         // Line 1: status dot + agent badge + title + time
         .child(h_flex().w_full().min_w(0).gap(5).items_center()
           .when(row.live, (e) => e.child(div().flex_none().w(7).h(7).rounded(4).bg(t.ansi2)))
-          .when(!row.live && s.parked, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.blocked)))
+          .when(isRowSuspended, (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(t.blocked, "22")).text_size(9).font_medium().text_color(t.blocked).child("已挂起")))
+          .when(!row.live && !isRowSuspended && s.parked, (e) => e.child(div().flex_none().w(6).h(6).rounded(3).bg(t.blocked)))
           .when(isCurrentTab, (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(t.accent, "24")).text_size(9).font_semibold().text_color(t.accent).child("当前")))
           .when(Boolean(s.pinned), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("★")))
           .when(Boolean(s.archived || s.hidden), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(t.raised).text_size(9).text_color(t.dim).child("归档")))
@@ -2031,7 +2421,8 @@ export default class SessionManager extends View {
         .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
         .when(isLive, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.ansi2, "20")).text_size(10).text_color(t.ansi2).child("运行中")))
         .when(Boolean(this._activeTabId && ((this.tabIdBySessionId.get(sLiveKey) || (!sMachine ? this.tabIdBySessionId.get(s.id) : null) || []).includes(this._activeTabId) || s._tabId === this._activeTabId)), (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.accent, "24")).text_size(10).font_semibold().text_color(t.accent).child("当前标签页")))
-        .when(!isLive && s.parked, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "20")).text_size(10).text_color(t.blocked).child("已停靠")))
+        .when(!isLive && Boolean(this._suspendedIdSet?.has(sLiveKey) || (!sMachine && this._suspendedIdSet?.has(s.id))), (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "22")).text_size(10).font_medium().text_color(t.blocked).child("已挂起")))
+        .when(!isLive && !Boolean(this._suspendedIdSet?.has(sLiveKey) || (!sMachine && this._suspendedIdSet?.has(s.id))) && s.parked, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(t.blocked, "20")).text_size(10).text_color(t.blocked).child("已停靠")))
         .when(isArch, (e) => e.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("已归档")))
         .child(div().flex_1())
         .when(isThreePane, (e) => e.child(div().id("sm-d-close").px(5).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover((h) => h.bg(t.hover).text_color(t.foreground))
@@ -2046,6 +2437,10 @@ export default class SessionManager extends View {
       this.sessions = cacheState.sessions;
       this.rev = sharedRev.rev;
       this.scheduleDeferredRebuild(cx);
+    }
+    const sharedSuspRev = shared("session-manager.suspend");
+    if (sharedSuspRev?.rev && sharedSuspRev.rev > this.suspendRev) {
+      this.suspendRev = sharedSuspRev.rev;
     }
     const rawMachines = machines() ?? [];
     const curMachineFp = machinesFingerprint(rawMachines);
@@ -2115,7 +2510,25 @@ export default class SessionManager extends View {
     const detailSession = this.detailKey ? (this.sessionsByKey.get(this.detailKey) ?? null) : null;
     const activeMenuSession = this.activeMenuKey ? (this.sessionsByKey.get(this.activeMenuKey) ?? null) : null;
     const showStackedDetail = !isThreePane && !this.batchMode && Boolean(detailSession);
-    const compactHeader = wide > 0 && wide < 440;
+    const compactHeader = wide > 0 && wide < 460;
+    const machineSuspendSnap = getMachineSuspendSnapshot(cacheState.suspendStore, curHostMachine);
+    const machineSuspendBusy = cacheState.suspendBusy.get(curHostMachine) || null;
+    this._suspendedIdSet = buildSuspendedIdSet(cacheState.suspendStore, curHostMachine);
+    const suspendBtn = getSuspendButtonState({
+      snapshot: machineSuspendSnap,
+      liveCount: stats.liveTotal,
+      busyPhase: machineSuspendBusy?.phase || null,
+      progress: machineSuspendBusy,
+    });
+    const suspendTooltip = suspendBtn.mode === "busy"
+      ? (machineSuspendBusy?.phase === "resuming"
+        ? `正在分批恢复挂起的 Agent（${machineSuspendBusy.done}/${machineSuspendBusy.total}）…`
+        : `正在优雅终止并挂起当前设备全部 ${machineSuspendBusy?.total || stats.liveTotal} 个 Agent…`)
+      : suspendBtn.mode === "resume"
+        ? `点击一键按挂起前原样恢复 ${suspendBtn.count} 个 Agent（原 Space、标签页、分屏与目录）`
+        : suspendBtn.mode === "suspend"
+          ? `点击一键挂起当前设备全部 ${stats.liveTotal} 个运行中 Agent（强制中断并释放进程，完整保留 Space/标签页；空白会话自动关闭）`
+          : "当前设备暂无运行中的 Agent 可挂起";
 
     const pill = (id, label, active, fn, count = null, autoNotify = true) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
@@ -2144,14 +2557,32 @@ export default class SessionManager extends View {
         .child(curHostMachine)
       : null;
 
-    const header = h_flex().flex_none().h(36).px(10).gap(5).items_center().border_b(1).border_color(t.border)
+    const header = h_flex().flex_none().min_w(0).overflow_hidden().h(36).px(10).gap(4).items_center().border_b(1).border_color(t.border)
       .child(svg("mods/session-manager/sessions.svg").size(14).flex_none().text_color(t.accent))
-      .child(div().font_semibold().text_size(13).child("会话管理"))
+      .child(div().flex_none().font_semibold().text_size(13).child("会话管理"))
       .when(Boolean(remoteBadge), (e) => e.child(remoteBadge))
       .child(div().flex_none().px(5).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10).text_color(t.muted).child(`${stats.filteredTotal}/${stats.total}`))
       .when(stats.liveTotal > 0 && !compactHeader, (e) => e.child(h_flex().flex_none().px(6).h(18).gap(4).items_center().rounded(9).bg(tint(t.ansi2, "1a")).text_size(10.5).text_color(t.ansi2)
         .child(div().w(6).h(6).rounded(3).bg(t.ansi2)).child(`${stats.liveTotal} 运行中`)))
-      .child(div().flex_1())
+      .when(stats.liveTotal === 0 && suspendBtn.mode === "resume" && !compactHeader, (e) => e.child(h_flex().flex_none().px(6).h(18).gap(4).items_center().rounded(9).bg(tint(t.blocked, "1c")).text_size(10.5).text_color(t.blocked)
+        .child(div().w(6).h(6).rounded(3).bg(t.blocked)).child(`${suspendBtn.count} 已挂起`)))
+      .child(div().flex_1().min_w(0))
+      .child(h_flex().id("sm-suspend-toggle").h(24).px(6).gap(3).flex_none().items_center().rounded(6)
+        .when(suspendBtn.mode !== "busy", (e) => e.cursor_pointer())
+        .text_size(11)
+        .when(suspendBtn.mode === "resume", (e) => e.bg(tint(t.ansi2, "1e")).text_color(t.ansi2).font_medium().hover((s) => s.bg(tint(t.ansi2, "30"))))
+        .when(suspendBtn.mode === "busy", (e) => e.bg(tint(t.accent, "1a")).text_color(t.accent).font_medium())
+        .when(suspendBtn.mode === "suspend", (e) => e.text_color(t.muted).hover((s) => s.bg(tint(t.blocked, "1a")).text_color(t.blocked)))
+        .when(suspendBtn.mode === "idle", (e) => e.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.muted)))
+        .tooltip(suspendTooltip)
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.toggleSuspendForMachine(curHostMachine, cx);
+        })
+        .child(suspendBtn.mode === "busy"
+          ? svg(CHROME("spinner")).size(11).flex_none().spin(900)
+          : div().flex_none().child(suspendBtn.mode === "resume" ? "▶" : "⏸"))
+        .when(!compactHeader || suspendBtn.mode === "resume" || suspendBtn.mode === "busy", (e) => e.child(compactHeader ? suspendBtn.compactLabel : suspendBtn.label)))
       .child(h_flex().id("sm-batch-toggle").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
         .when(this.batchMode, (e) => e.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
         .when(!this.batchMode, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))

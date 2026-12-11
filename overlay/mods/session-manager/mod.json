@@ -20,6 +20,12 @@
       "command": "session-manager.refresh",
       "group": "Sessions",
       "words": "reload sync sessions"
+    },
+    {
+      "title": "Sessions: Suspend / Resume All Agents (Current Machine)",
+      "command": "session-manager.toggle-suspend",
+      "group": "Sessions",
+      "words": "suspend resume pause freeze agents sleep wake 挂起 恢复"
     }
   ]
 }
