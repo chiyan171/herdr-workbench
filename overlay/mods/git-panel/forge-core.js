@@ -280,6 +280,7 @@ export function filterForgeItems(items, { role = "all", query = "", me = "" } = 
   const out = [];
   for (let i = 0; i < list.length; i++) {
     const it = list[i];
+    if (!it || typeof it !== "object") continue;
     if (role === "draft" && !it.draft) continue;
     if (role === "authored" && u && String(it.author).toLowerCase() !== u) continue;
     if (role === "review" && u && !(it.reviewers ?? []).some((r) => String(r).toLowerCase() === u)) continue;
@@ -362,18 +363,22 @@ export function normalizeForgeConfig(raw) {
 
 export function buildForgeEnvPairs(provider, cfg) {
   const c = cfg && typeof cfg === "object" ? cfg : {};
+  const cleanVal = (v) => String(v ?? "").replace(/[\0\r\n]+/g, "").trim();
+  const host = cleanVal(c.host);
+  const token = cleanVal(c.token);
+  const proxy = cleanVal(c.proxy);
   const pairs = [];
   if (provider === "github") {
     pairs.push("GH_NO_UPDATE_NOTIFIER=1");
-    if (c.host && c.host !== "github.com") pairs.push(`GH_HOST=${c.host}`);
-    if (c.token) pairs.push(`GH_TOKEN=${c.token}`);
+    if (host && host !== "github.com") pairs.push(`GH_HOST=${host}`);
+    if (token) pairs.push(`GH_TOKEN=${token}`);
   } else if (provider === "gitlab") {
     pairs.push("GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false");
-    if (c.host) pairs.push(`GITLAB_HOST=${c.host}`);
-    if (c.token) pairs.push(`GITLAB_TOKEN=${c.token}`);
+    if (host) pairs.push(`GITLAB_HOST=${host}`);
+    if (token) pairs.push(`GITLAB_TOKEN=${token}`);
   }
-  if (c.proxy) {
-    pairs.push(`HTTPS_PROXY=${c.proxy}`, `HTTP_PROXY=${c.proxy}`, `ALL_PROXY=${c.proxy}`);
+  if (proxy) {
+    pairs.push(`HTTPS_PROXY=${proxy}`, `HTTP_PROXY=${proxy}`, `ALL_PROXY=${proxy}`);
   }
   return pairs;
 }
@@ -413,14 +418,36 @@ export function extractForgeImportSources({ magpieLibrary = null, glabConfigYml 
 
   const glRaw = String(glabConfigYml ?? "");
   if (glRaw) {
-    const topHost = /^\s*host:\s*([^\s#]+)/m.exec(glRaw);
-    if (topHost?.[1]) sources.gitlab.cli.host = cleanHost(topHost[1]);
-    if (sources.gitlab.cli.host) {
-      const esc = sources.gitlab.cli.host.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const sec = new RegExp(`^\\s{2,}${esc}:\\s*\\n([\\s\\S]*?)(?=^\\s{2,}[a-z0-9.-]+:\\s*$|$)`, "m").exec(glRaw);
-      if (sec?.[1]) {
-        const tm = /^\s+token:\s*([^\s#]+)/m.exec(sec[1]);
-        if (tm?.[1] && tm[1] !== '""' && tm[1] !== "''") sources.gitlab.cli.token = tm[1].replace(/^['"]|['"]$/g, "");
+    const lines = glRaw.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const m = /^\s*host:\s*([^\s#]+)/.exec(lines[i]);
+      if (m?.[1]) { sources.gitlab.cli.host = cleanHost(m[1]); break; }
+    }
+    const wantHost = sources.gitlab.cli.host;
+    if (wantHost) {
+      let inHost = false;
+      let hostIndent = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line.trim() || /^\s*#/.test(line)) continue;
+        const indent = line.length - line.trimStart().length;
+        if (inHost) {
+          if (indent <= hostIndent) { inHost = false; }
+          else {
+            const tm = /^\s+token:\s*([^\s#]+)/.exec(line);
+            if (tm?.[1] && tm[1] !== '""' && tm[1] !== "''") {
+              sources.gitlab.cli.token = tm[1].replace(/^['"]|['"]$/g, "");
+              break;
+            }
+          }
+        }
+        if (!inHost && indent >= 2) {
+          const hm = /^\s{2,}([^:\s#]+):\s*(?:#.*)?$/.exec(line);
+          if (hm?.[1] && cleanHost(hm[1]) === wantHost) {
+            inHost = true;
+            hostIndent = indent;
+          }
+        }
       }
     }
   }

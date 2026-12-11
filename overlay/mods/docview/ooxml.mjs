@@ -15,11 +15,22 @@ export const decodeXml = (s) => String(s ?? "").replace(/&(#x[0-9a-f]+|#\d+|[a-z
   return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
 });
 export const displayWidth = (s) => { let w = 0; for (const ch of String(s ?? "")) w += CJK.test(ch) ? 2 : 1; return w; };
-export const columnName = (n) => { let s = ""; for (n += 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
+export const columnName = (n) => {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v < 0) return "";
+  let cur = Math.floor(v) + 1;
+  let s = "";
+  while (cur > 0) {
+    s = String.fromCharCode(65 + ((cur - 1) % 26)) + s;
+    cur = Math.floor((cur - 1) / 26);
+  }
+  return s;
+};
 export const colIndex = (ref) => {
+  const str = typeof ref === "string" ? ref : "";
   let n = 0;
-  for (let i = 0; i < ref.length; i++) {
-    const c = ref.charCodeAt(i);
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
     if (c >= 65 && c <= 90) n = n * 26 + (c - 64);
     else if (c >= 97 && c <= 122) n = n * 26 + (c - 96);
     else break;

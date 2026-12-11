@@ -8,7 +8,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { resolveLogicalWidth, shouldNotifySizeChange } from "../overlay/mods/git-panel/git-state.js";
+import {
+  buildForgeEnvPairs,
+  extractForgeImportSources,
+  filterForgeItems,
+  parseRemoteUrl,
+} from "../overlay/mods/git-panel/forge-core.js";
 import { resolveRevealInFinderCommand, revealInFinderLabel } from "../overlay/mods/editor-links/link-router.js";
+import { normalizeTargetUrl, parseAgentTerminals } from "../overlay/mods/browser-annotator/annotator-core.js";
+import { colIndex, columnName, resolveZipPath } from "../overlay/mods/docview/ooxml.mjs";
+import { extractVariables, renderPromptTemplate } from "../overlay/mods/prompt-manager/core.js";
+import { computeNextRuns, parseCronField } from "../overlay/mods/scheduler/schedule-engine.js";
 import { HC_CALLER_ENV_KEYS, sanitizeHcEnv } from "../overlay/mods/session-manager/session-ops.mjs";
 import {
   buildInPlaceReconnectCommand,
@@ -373,4 +383,241 @@ test("HI-6 [I-RECONNECT-AND-RECONCILE-FUZZ]: buildInPlaceReconnectCommand & canR
   });
   assert.equal(r.liveMap.size, 20, "all 20 local+remote sessions must reconcile 1-to-1 without collision");
   assert.equal(r.spaceIdBySessionId.size, 20, "all 20 sessions must resolve exact spaceId");
+});
+
+// HI-7 [I-FORGE-CORE-HARDENED]: git-panel forge-core CRLF/linear YAML parse, env control-char strip, null-safe filtering (seed=0x63f0a9e7)
+test("HI-7 [I-FORGE-CORE-HARDENED]: forge-core handles CRLF glab configs in O(N), strips env control chars, and survives 300 hostile inputs", () => {
+  const SEED = 0x63f0a9e7;
+  const rng = makeRng(SEED);
+  const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+
+  // 1. CRLF glab config + linear O(N) scan (no dynamic RegExp [\s\S]*?)
+  const crlfGlab = "host: gitlab.example.com\r\nhosts:\r\n  gitlab.example.com:\r\n    api_protocol: https\r\n    token: glpat-crlf-token-123\r\n  other.example.com:\r\n    token: glpat-other\r\n";
+  const srcCrlf = extractForgeImportSources({ glabConfigYml: crlfGlab });
+  assert.equal(srcCrlf.gitlab.cli.host, "gitlab.example.com");
+  assert.equal(srcCrlf.gitlab.cli.token, "glpat-crlf-token-123", "CRLF glab config must extract exact host token");
+
+  const forgeSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/git-panel/forge-core.js"), "utf8");
+  assert.ok(!forgeSrc.includes("[\\\\s\\\\S]*?"), "forge-core.js must NOT hide [\\s\\S]*? inside new RegExp()");
+
+  // 50KB adversarial glab YAML stays strictly O(N) (<15ms)
+  const hugeGlab = `host: gitlab.example.com\nhosts:\n  gitlab.example.com:\n${"    k: v\n".repeat(4000)}    token: glpat-big-ok\n`;
+  const t0 = performance.now();
+  const bigRes = extractForgeImportSources({ glabConfigYml: hugeGlab });
+  assert.equal(bigRes.gitlab.cli.token, "glpat-big-ok");
+  assert.ok(performance.now() - t0 < 20, "extractForgeImportSources must stay O(N) <20ms on 50KB config");
+
+  // 2. buildForgeEnvPairs strips CR/LF/NUL control chars so pasted multiline tokens cannot break env
+  const dirtyPairs = buildForgeEnvPairs("gitlab", {
+    host: "gitlab.example.com\r\nEVIL=1",
+    token: "glpat-abc\nmalicious\0tail",
+    proxy: "http://127.0.0.1:7897\r\n",
+  });
+  for (const p of dirtyPairs) {
+    assert.ok(!/[\0\r\n]/.test(p), `env pair must never contain CR/LF/NUL: ${JSON.stringify(p)}`);
+  }
+
+  // 3. 300-round fuzz on filterForgeItems (with null/undefined rows) & parseRemoteUrl
+  const hosts = ["github.com", "gitlab.com", "gitlab.internal.test", "enterprise.github.test", "bitbucket.org"];
+  const paths = ["org/repo", "group/sub/repo.git", "a/b/c/", "", "single-segment"];
+  for (let i = 0; i < 300; i++) {
+    const u = i % 2 === 0
+      ? `https://${pick(hosts)}/${pick(paths)}`
+      : `git@${pick(hosts)}:${pick(paths)}`;
+    const parsed = parseRemoteUrl(u);
+    if (parsed) {
+      assert.ok(parsed.provider === "github" || parsed.provider === "gitlab");
+      assert.ok(parsed.repoPath.includes("/") && !parsed.repoPath.endsWith(".git"));
+    }
+    const items = [
+      null,
+      undefined,
+      { refLabel: `#${i}`, number: i, title: `Fix bug ${i}`, author: "alice", draft: i % 2 === 0, reviewers: ["bob"], assignees: ["alice"], sourceBranch: "feat/x", targetBranch: "main", labels: ["bug"] },
+    ];
+    const filtered = filterForgeItems(items, { role: pick(["all", "draft", "authored", "review", "assigned"]), query: pick(["", "fix", "alice", "nope"]), me: "alice" });
+    assert.ok(Array.isArray(filtered) && filtered.every((x) => x && typeof x === "object"));
+  }
+});
+
+// HI-8 [I-SCHEDULER-CRON-MONOTONIC]: Strict cron parsing (no ""->0 coercion) + bounded strictly-future computeNextRuns (seed=0x5c4ed008)
+test("HI-8 [I-SCHEDULER-CRON-MONOTONIC]: parseCronField rejects malformed ranges & computeNextRuns stays bounded and strictly > fromMs across 300 rounds", () => {
+  const SEED = 0x5c4ed008;
+  const rng = makeRng(SEED);
+  const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+
+  // 1. Adversarial malformed cron fields that previously coerced "" -> 0 or ignored extra dashes
+  const badFields = [
+    "", "   ", "-", "-5", "0-", "1-", "1-5-9", "0-10-20", "*/", "*/0", "*/-1",
+    "1/0", "1/2/3", "1.5", "0-5.5", "1-a", "a-5", "1,,2", ",1", "1,", "60", "0-60",
+  ];
+  for (const bad of badFields) {
+    assert.equal(parseCronField(bad, 0, 59), null, `malformed cron field ${JSON.stringify(bad)} must return null`);
+  }
+
+  // 2. Bounded count & non-finite fromMs safety (Infinity must NOT freeze or allocate 527k entries)
+  const everyMin = { mode: "interval", everyMinutes: 1, daysOfWeek: [0, 1, 2, 3, 4, 5, 6] };
+  assert.deepEqual(computeNextRuns(everyMin, NaN, 5), []);
+  assert.deepEqual(computeNextRuns(everyMin, Infinity, 5), []);
+  assert.deepEqual(computeNextRuns(everyMin, Date.now(), 0), []);
+  assert.deepEqual(computeNextRuns(everyMin, Date.now(), -5), []);
+  const tInf = performance.now();
+  const infRuns = computeNextRuns(everyMin, Date.UTC(2026, 11, 10, 0, 0, 0), Infinity);
+  assert.ok(performance.now() - tInf < 50, "computeNextRuns(..., Infinity) must stay bounded and fast");
+  assert.ok(infRuns.length <= 500, `count=Infinity must clamp <= 500, got ${infRuns.length}`);
+
+  // 3. mode="once" sub-minute strict monotonicity: returned timestamp MUST be strictly > fromMs!
+  const onceAt = "2026-12-10 10:00:30";
+  const fromSubMin = new Date(2026, 11, 10, 10, 0, 10, 0).getTime();
+  const onceRuns = computeNextRuns({ mode: "once", at: onceAt }, fromSubMin, 1);
+  assert.equal(onceRuns.length, 1);
+  assert.ok(onceRuns[0] > fromSubMin, `mode="once" returned ${onceRuns[0]} <= fromMs ${fromSubMin}!`);
+
+  // 4. 300-round fuzz: every computeNextRuns result is strictly increasing and strictly > fromMs
+  const modes = [
+    { mode: "interval", everyMinutes: 15, daysOfWeek: [1, 3, 5] },
+    { mode: "times", daysOfWeek: [0, 1, 2, 3, 4, 5, 6], daysOfMonth: [], times: ["09:00", "17:30"] },
+    { mode: "windows", daysOfWeek: [1, 2, 3, 4, 5], windows: [{ start: "09:00", end: "11:00" }], everyMinutes: 30, extraTimes: ["21:15"] },
+    { mode: "cron", expr: "*/20 9-17 * * 1-5" },
+  ];
+  for (let i = 0; i < 300; i++) {
+    const baseMs = Date.UTC(2026, 0, 1) + Math.floor(rng() * 300 * 86400 * 1000);
+    const count = 1 + Math.floor(rng() * 6);
+    const runs = computeNextRuns(pick(modes), baseMs, count);
+    assert.ok(runs.length <= count);
+    for (let j = 0; j < runs.length; j++) {
+      assert.ok(runs[j] > baseMs, `round ${i}: run[${j}]=${runs[j]} must be > fromMs=${baseMs}`);
+      if (j > 0) assert.ok(runs[j] > runs[j - 1], `round ${i}: runs must be strictly increasing`);
+    }
+  }
+});
+
+// HI-9 [I-ANNOTATOR-URL-AND-AGENTS-SAFE]: Case-insensitive file://, dangerous scheme rejection & null-safe terminal parsing (seed=0xba210009)
+test("HI-9 [I-ANNOTATOR-URL-AND-AGENTS-SAFE]: normalizeTargetUrl & parseAgentTerminals handle uppercase FILE://, hostile schemes, and null rows across 300 rounds", () => {
+  const SEED = 0xba210009;
+  const rng = makeRng(SEED);
+  const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+
+  // Case-insensitive FILE:// must classify as kind="file"
+  assert.deepEqual(normalizeTargetUrl("FILE:///tmp/demo.html"), { kind: "file", target: "FILE:///tmp/demo.html" });
+  assert.deepEqual(normalizeTargetUrl("File:///tmp/index.htm"), { kind: "file", target: "File:///tmp/index.htm" });
+
+  // Dangerous schemes & control-char URLs must be rejected with null
+  for (const bad of ["javascript:alert(1)", "JAVASCRIPT:void(0)", "data:text/html,<script>", "vbscript:msgbox(1)", "http://a\nb", "http://a\0b"]) {
+    assert.equal(normalizeTargetUrl(bad), null, `hostile target ${JSON.stringify(bad)} must return null`);
+  }
+
+  // parseAgentTerminals must survive null/undefined entries & classify fish/sh/nu/pwsh as non-agent shells
+  const parsed = parseAgentTerminals({
+    spaces: [
+      null,
+      {
+        id: "sp1",
+        name: "Work",
+        active: true,
+        tabs: [
+          null,
+          {
+            id: "tb1",
+            name: "Shell",
+            active: true,
+            terminals: [
+              null,
+              { terminal: "t1", app: "fish", status: "idle" },
+              { terminal: "t2", app: "sh", status: "idle" },
+              { terminal: "t3", app: "nu", status: "idle" },
+              { terminal: "t4", app: "pwsh", status: "idle" },
+              { terminal: "t5", app: "claude", status: "idle" },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(parsed.length, 5);
+  assert.equal(parsed[0].terminal, "t5", "active agent claude must sort ahead of shells");
+  assert.equal(parsed[0].isAgent, true);
+  for (const sh of parsed.slice(1)) {
+    assert.equal(sh.isAgent, false, `${sh.app} must NOT be classified as isAgent=true`);
+  }
+
+  // 200-round fuzz on normalizeTargetUrl
+  const samples = ["localhost:3000", "127.0.0.1:8080/a", "devbox.local:9000", ":5173", "./preview.html", "/tmp/a.html", "example.com/path", "https://example.org", "FILE:///tmp/x.html"];
+  for (let i = 0; i < 200; i++) {
+    const res = normalizeTargetUrl(pick(samples), "/home/demo/proj");
+    assert.ok(res && (res.kind === "file" || res.kind === "url") && typeof res.target === "string" && res.target.length > 0);
+  }
+});
+
+// HI-10 [I-OOXML-TOTAL-AND-BOUNDED]: columnName/colIndex total functions (no Infinity hang, no null crash) & zip path hygiene (seed=0xd0c20010)
+test("HI-10 [I-OOXML-TOTAL-AND-BOUNDED]: columnName never hangs on Infinity/NaN, colIndex handles null, and 500 round-trips + 400 zip paths hold", () => {
+  const SEED = 0xd0c20010;
+  const rng = makeRng(SEED);
+
+  // Explicit adversarial non-finite / negative / fractional checks (previously columnName(Infinity) hung forever!)
+  for (const bad of [Infinity, -Infinity, NaN, -1, -999, null, undefined, "bad"]) {
+    const out = columnName(bad);
+    assert.equal(typeof out, "string", `columnName(${String(bad)}) must terminate and return string`);
+  }
+  assert.equal(columnName(Infinity), "");
+  assert.equal(columnName(1.9), "B", "fractional index must floor cleanly without corrupt char code");
+  assert.equal(colIndex(null), 0);
+  assert.equal(colIndex(undefined), 0);
+  assert.equal(colIndex(""), 0);
+
+  // 500-round exact bijective round-trip across Excel's full 0..16383 column range (A..XFD)
+  for (let i = 0; i < 500; i++) {
+    const n = Math.floor(rng() * 16384);
+    const name = columnName(n);
+    assert.match(name, /^[A-Z]+$/, `round ${i}: columnName(${n})=${name} must be A-Z only`);
+    assert.equal(colIndex(`${name}${1 + (i % 999)}`), n, `round ${i}: colIndex(${name}) must equal ${n}`);
+  }
+
+  // 400-round zip path traversal normalization
+  const bases = ["xl/workbook.xml", "ppt/slides/slide1.xml", "word/document.xml", ""];
+  const segs = ["..", ".", "media", "sheet1.xml", "a\\b", "/xl/styles.xml", "../theme/theme1.xml"];
+  const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+  for (let i = 0; i < 400; i++) {
+    const target = `${pick(segs)}/${pick(segs)}/${pick(segs)}`;
+    const resolved = resolveZipPath(pick(bases), target);
+    assert.ok(!resolved.startsWith("/"), `resolved must never start with /: ${resolved}`);
+    assert.ok(!resolved.includes("\\"), `resolved must never contain backslash: ${resolved}`);
+    assert.ok(!resolved.split("/").includes(".."), `resolved must never retain ..: ${resolved}`);
+  }
+});
+
+// HI-11 [I-PROMPT-TEMPLATE-LINEAR-SAFE]: 300-round template fuzz with prototype keys & 50KB ReDoS budget (seed=0x90010011)
+test("HI-11 [I-PROMPT-TEMPLATE-LINEAR-SAFE]: extractVariables & renderPromptTemplate resist prototype pollution and stay <20ms on 50KB adversarial inputs", () => {
+  const SEED = 0x90010011;
+  const rng = makeRng(SEED);
+  const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+
+  // Prototype keys must never resolve Object.prototype methods (toString / constructor / __proto__)
+  const protoTpl = "Check {{toString}} and {{constructor}} and {{__proto__}} and {{real_var}} and 【中文变量】.";
+  const renderedProto = renderPromptTemplate(protoTpl, { real_var: "OK", 中文变量: "已填" });
+  assert.ok(renderedProto.includes("{{toString}}"), "inherited Object.prototype.toString must NOT substitute");
+  assert.ok(renderedProto.includes("{{constructor}}"), "inherited constructor must NOT substitute");
+  assert.ok(renderedProto.includes("{{__proto__}}"), "__proto__ must NOT substitute");
+  assert.ok(renderedProto.includes("OK") && renderedProto.includes("已填"));
+
+  // 50KB pathological unclosed braces/brackets stay strictly O(N) (<20ms)
+  const hostile50k = `${"{{".repeat(8000)}${"【".repeat(8000)}{{target}}【目标】`;
+  const t0 = performance.now();
+  const vars = extractVariables(hostile50k);
+  const out50k = renderPromptTemplate(hostile50k, { target: "DONE", 目标: "完成" });
+  assert.ok(performance.now() - t0 < 20, "50KB unclosed brace storm must run <20ms");
+  assert.deepEqual(vars, ["target", "目标"]);
+  assert.ok(out50k.endsWith("DONE完成"));
+
+  // 300-round fuzz: extractVariables & renderPromptTemplate consistency
+  const keys = ["MODULE_PATH", "SCOPE", "目标目录", "branch_name", "arg-1"];
+  for (let i = 0; i < 300; i++) {
+    const k1 = pick(keys), k2 = pick(keys);
+    const tpl = `Audit {{${k1}}} with 【${k2}】 and {{${k1}}} again.`;
+    const extracted = extractVariables(tpl);
+    assert.ok(extracted.includes(k1) && extracted.includes(k2));
+    assert.equal(new Set(extracted).size, extracted.length, "extractVariables must deduplicate");
+    const rendered = renderPromptTemplate(tpl, { [k1]: "VAL1", [k2]: "VAL2" });
+    assert.ok(!rendered.includes(`{{${k1}}}`) && !rendered.includes(`【${k2}】`));
+    assert.equal(renderPromptTemplate(rendered, { [k1]: "VAL1", [k2]: "VAL2" }), rendered, "renderPromptTemplate must be idempotent");
+  }
 });

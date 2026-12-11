@@ -5,9 +5,9 @@
 
 export function normalizeTargetUrl(raw, cwd = "") {
   const s = String(raw ?? "").trim();
-  if (!s) return null;
+  if (!s || /[\0\r\n]/.test(s) || /^(?:javascript|data|vbscript):/i.test(s)) return null;
   if (/^https?:\/\//i.test(s) || /^file:\/\//i.test(s)) {
-    return { kind: s.startsWith("file://") ? "file" : "url", target: s };
+    return { kind: /^file:\/\//i.test(s) ? "file" : "url", target: s };
   }
   if (
     /^localhost(?::\d+)?(?:\/|$)/i.test(s)
@@ -108,13 +108,18 @@ export function buildFixPrompt({
   return lines.join("\n");
 }
 
+const SHELL_APPS = new Set(["shell", "zsh", "bash", "sh", "fish", "nu", "pwsh", "powershell", "cmd"]);
+
 export function parseAgentTerminals(herdrLsData) {
   const out = [];
   const spaces = Array.isArray(herdrLsData?.spaces) ? herdrLsData.spaces : [];
   for (const sp of spaces) {
+    if (!sp || typeof sp !== "object") continue;
     for (const tb of sp.tabs ?? []) {
+      if (!tb || typeof tb !== "object") continue;
       for (const tm of tb.terminals ?? []) {
         if (!tm?.terminal) continue;
+        const appName = String(tm.app || "shell");
         out.push({
           terminal: String(tm.terminal),
           spaceId: sp.id || "",
@@ -123,11 +128,11 @@ export function parseAgentTerminals(herdrLsData) {
           tabId: tb.id || "",
           tabName: tb.name || "Tab",
           tabActive: Boolean(tb.active),
-          app: tm.app || "shell",
-          isAgent: Boolean(tm.app && tm.app !== "shell" && tm.app !== "zsh" && tm.app !== "bash"),
+          app: appName,
+          isAgent: Boolean(tm.app && !SHELL_APPS.has(appName.toLowerCase())),
           status: tm.status || "idle",
           machine: sp.machine || null,
-          label: `[${sp.name || "Space"}] ${tb.name || tm.terminal} (${tm.app || "shell"})`,
+          label: `[${sp.name || "Space"}] ${tb.name || tm.terminal} (${appName})`,
         });
       }
     }

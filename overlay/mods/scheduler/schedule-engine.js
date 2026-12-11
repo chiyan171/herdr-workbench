@@ -131,20 +131,22 @@ export function parseCronField(field, min, max, { mapSevenToZero = false } = {})
   for (const part of raw.split(",")) {
     const p = part.trim();
     if (!p) return null;
-    const [rangeStr, stepStr] = p.split("/");
-    if (p.split("/").length > 2) return null;
+    const slashParts = p.split("/");
+    if (slashParts.length > 2) return null;
+    const [rangeStr, stepStr] = slashParts;
+    if (stepStr !== undefined && !/^\d+$/.test(stepStr)) return null;
     const step = stepStr === undefined ? 1 : Number(stepStr);
     if (!Number.isInteger(step) || step < 1) return null;
     let lo, hi;
     if (rangeStr === "*") {
       lo = min; hi = max;
     } else if (rangeStr.includes("-")) {
-      const [a, b] = rangeStr.split("-").map(Number);
-      if (!Number.isInteger(a) || !Number.isInteger(b)) return null;
-      lo = a; hi = b;
+      const bounds = rangeStr.split("-");
+      if (bounds.length !== 2 || !/^\d+$/.test(bounds[0]) || !/^\d+$/.test(bounds[1])) return null;
+      lo = Number(bounds[0]); hi = Number(bounds[1]);
     } else {
+      if (!/^\d+$/.test(rangeStr)) return null;
       const n = Number(rangeStr);
-      if (!Number.isInteger(n)) return null;
       lo = n; hi = stepStr === undefined ? n : max;
     }
     const maxBound = mapSevenToZero ? Math.max(max, 7) : max;
@@ -320,9 +322,14 @@ export function matchesSchedule(schedule, date, preParsedCron = null) {
 // Pre-parses Cron ONCE and fast-skips unmatched months/days/hours so even impossible crons finish in <0.5ms!
 export function computeNextRuns(schedule, fromMs = Date.now(), count = 5) {
   if (validateSchedule(schedule) !== null) return [];
+  if (!Number.isFinite(fromMs)) return [];
+  const lim = Number.isFinite(count) ? Math.min(500, Math.floor(count)) : (count === Infinity ? 500 : 0);
+  if (lim <= 0) return [];
   if (schedule.mode === "once") {
     const t = parseOnceTimestamp(schedule.at);
-    return Number.isFinite(t) && t > fromMs ? [Math.floor(t / 60000) * 60000] : [];
+    if (!Number.isFinite(t) || t <= fromMs) return [];
+    const floored = Math.floor(t / 60000) * 60000;
+    return [floored > fromMs ? floored : t];
   }
   const out = [];
   const startMin = Math.floor(fromMs / 60000) + 1;
@@ -339,7 +346,7 @@ export function computeNextRuns(schedule, fromMs = Date.now(), count = 5) {
       for (const hr of r.hour) allowedHours.add(hr);
     }
     let curMin = startMin;
-    while (curMin < endMin && out.length < count) {
+    while (curMin < endMin && out.length < lim) {
       const d = new Date(curMin * 60000);
       const mon = d.getMonth() + 1;
       if (!allowedMonths.has(mon)) {
@@ -381,7 +388,7 @@ export function computeNextRuns(schedule, fromMs = Date.now(), count = 5) {
     ? new Set(schedule.daysOfWeek) : null;
 
   let curMin = startMin;
-  while (curMin < endMin && out.length < count) {
+  while (curMin < endMin && out.length < lim) {
     const d = new Date(curMin * 60000);
     if ((dows && !dows.has(d.getDay())) || (doms && !doms.has(d.getDate()))) {
       const nextDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0);
