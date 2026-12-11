@@ -525,6 +525,34 @@ export default class Files extends View {
   }
 }
 
+  // Lazily pre-warm macOS native herdr-webview daemon (0% idle CPU, 1 warm spare WKWebView) so first HTML/HTTP click is instant
+  prewarmWebViewer(cx) {
+    if (this._wvWarmed || (window()?.platform ?? "macos") !== "macos") return;
+    if (shared("web.engine") === "external" || shared("web.engine") === "terminal-browser") return;
+    this._wvWarmed = true;
+    const bin = `${appHome()}/data/web-viewer/herdr-webview`;
+    const root = `${appHome()}/data/web-viewer`;
+    const sf = `${root}/daemon.json`;
+    cx.spawn(async (cx) => {
+      const readWv = async () => {
+        try {
+          const st = JSON.parse(await readFile(sf, "utf8"));
+          if (st?.v !== 1 || !st.port || !st.token) return null;
+          const req = fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } });
+          req.catch(() => {});
+          const r = await Promise.race([req, cx.sleep(1500).then(() => { throw new Error("timeout"); })]);
+          return r.ok ? st : null;
+        } catch { return null; }
+      };
+      let st = await readWv();
+      if (!st) {
+        await exec("sh", ["-c", '[ -x "$1" ] && nohup "$1" "$2" "$3" </dev/null >/dev/null 2>&1 &', "warm-wv", bin, sf, root], { timeout: 2500 }).catch(() => {});
+        for (let i = 0; i < 30 && !st; i++) { await cx.sleep(30); st = await readWv(); }
+      }
+      if (st?.port && st?.token) setShared("web.daemon", { port: st.port, token: st.token });
+    });
+  }
+
   // Strictly asynchronous, non-blocking, SWR + two-tier cache (globalThis + disk JSON) for BOTH local & remote.
   // NEVER calls cx.notify() synchronously (safe when scheduled from render()/refresh()).
   ensureDocs(cx, { force = false, dirty = false, silent = false } = {}) {
@@ -579,6 +607,7 @@ export default class Files extends View {
         entry.index = nextIdx; entry.scannedAt = Date.now();
         if (this.current(context)) { this.doc.index = nextIdx; this.doc.error = null; this.doc.rev++; }
         if (nextIdx.items.length) this.prewarmDocview(cx, cwd, nextIdx.items, on).catch(() => {});
+        this.prewarmWebViewer(cx);
       } catch (e) {
         if (this.current(context) && !this.doc.index.items.length) this.doc.error = String(e?.message ?? e);
       } finally {

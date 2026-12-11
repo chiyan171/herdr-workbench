@@ -191,10 +191,25 @@ export default class BrowserAnnotator extends View {
     const tabName = norm.target.replace(/^https?:\/\//, "").slice(0, 32);
     cx.spawn(async (cx) => {
       const eng = String(shared("web.engine") || "auto");
-      const canNative = (app()?.platform ?? "macos") === "macos" && eng !== "terminal-browser" && eng !== "external"
-        && await exec("sh", ["-c", '[ -x "$1" ] || ([ -f "$2" ] && (command -v swiftc >/dev/null 2>&1 || [ -x /usr/bin/swiftc ]))', "ba-wv", `${appHome()}/data/web-viewer/herdr-webview`, `${appHome()}/mods/web-viewer/native/herdr-webview.swift`], { timeout: 1500 }).then((r) => r.code === 0, () => false);
+      let canNative = false;
+      if ((app()?.platform ?? "macos") === "macos" && eng !== "terminal-browser" && eng !== "external") {
+        if (this._nativeWvReady === undefined) {
+          this._nativeWvReady = await exec("sh", ["-c", '[ -x "$1" ] || ([ -f "$2" ] && (command -v swiftc >/dev/null 2>&1 || [ -x /usr/bin/swiftc ]))', "ba-wv", `${appHome()}/data/web-viewer/herdr-webview`, `${appHome()}/mods/web-viewer/native/herdr-webview.swift`], { timeout: 1500 }).then((r) => r.code === 0, () => false);
+        }
+        canNative = Boolean(this._nativeWvReady);
+      }
       if (canNative) {
         const wProps = norm.kind === "file" ? { file: norm.target } : { url: norm.target };
+        const wd = shared("web.daemon");
+        if (wd?.port && wd?.token && typeof fetch === "function") {
+          const req = fetch(`http://127.0.0.1:${wd.port}/preload`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-webview-token": String(wd.token) },
+            body: JSON.stringify(wProps),
+          });
+          req.catch(() => {});
+          Promise.race([req, Promise.resolve()]).catch(() => {});
+        }
         run("tab.new", { name: `🌐 ${tabName}`, space: sp?.id, mod: "web-viewer", props: wProps });
         return;
       }

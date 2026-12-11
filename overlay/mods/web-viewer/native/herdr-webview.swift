@@ -10,7 +10,9 @@ import WebKit
 
 let DAEMON_VERSION = 1
 let MAX_BODY_BYTES = 16 * 1024 * 1024
-let IDLE_EXIT_SECONDS: TimeInterval = 45.0
+let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
+let PRELOAD_TTL_SECONDS: TimeInterval = 15.0
+let MAX_PRELOAD_SLOTS = 2
 
 // MARK: - Minimal POSIX Loopback HTTP Server (127.0.0.1:0)
 
@@ -104,6 +106,7 @@ final class LoopbackHttpServer {
       _ = fcntl(cfd, F_SETFL, 0)
       var yes: Int32 = 1
       setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+      setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
       var tv = timeval(tv_sec: 4, tv_usec: 0)
       setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
       setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
@@ -307,7 +310,7 @@ struct StageRect {
 }
 
 final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
-  let tabId: String
+  var tabId: String
   let webView: WKWebView
   weak var owner: WebViewDaemon?
   var currentUrl: String = ""
@@ -351,6 +354,21 @@ final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     ucc.addUserScript(WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: false))
     wv.navigationDelegate = self
     wv.uiDelegate = self
+  }
+
+  func resetForReuse() {
+    webView.stopLoading()
+    webView.removeFromSuperview()
+    tabId = "__spare__"
+    currentUrl = ""
+    currentTitle = ""
+    lastError = ""
+    isLoading = false
+    pageZoom = 1.0
+    webView.pageZoom = 1.0
+    overlayMounted = false
+    pendingOverlayExpand = false
+    webView.loadHTMLString("<!doctype html><html><body></body></html>", baseURL: nil)
   }
 
   func dispose() {
@@ -440,6 +458,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var server: LoopbackHttpServer!
   private var panel: WebHostPanel!
   private var slots: [String: TabSlot] = [:]
+  private var spareSlot: TabSlot? = nil
+  private var preloadedSlots: [String: (slot: TabSlot, at: Date)] = [:]
   private var activeTabId: String = ""
   private var desiredVisible: Bool = false
   private var stageRect = StageRect(x: 272, y: 80, w: 1200, h: 800, vpW: 1600, vpH: 960)
@@ -467,6 +487,57 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     observeWorkspace()
     startServer()
     scheduleIdleWatch()
+    // Pre-warm 1 spare WKWebView asynchronously so WKWebContent/WKGPU/WKNetworking are already hot on first click
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+      self?.ensureSpareSlot()
+    }
+  }
+
+  private func ensureSpareSlot() {
+    if spareSlot != nil { return }
+    let s = TabSlot(tabId: "__spare__", owner: self, frame: NSRect(origin: .zero, size: panel.frame.size))
+    s.webView.loadHTMLString("<!doctype html><html><body></body></html>", baseURL: nil)
+    spareSlot = s
+  }
+
+  private func scheduleSpareReplenish() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+      self?.ensureSpareSlot()
+    }
+  }
+
+  private func targetKey(urlStr: String?, filePath: String?) -> String {
+    if let f = filePath, !f.isEmpty { return "file:\(URL(fileURLWithPath: f).path)" }
+    if let u = urlStr, !u.isEmpty { return "url:\(u)" }
+    return ""
+  }
+
+  private func reapExpiredPreloads() {
+    let now = Date()
+    for (k, entry) in preloadedSlots {
+      if now.timeIntervalSince(entry.at) > PRELOAD_TTL_SECONDS {
+        preloadedSlots.removeValue(forKey: k)
+        if spareSlot == nil {
+          entry.slot.resetForReuse()
+          spareSlot = entry.slot
+        } else {
+          entry.slot.dispose()
+        }
+      }
+    }
+  }
+
+  private func popWarmSlot(tabId: String) -> TabSlot {
+    if let s = spareSlot {
+      spareSlot = nil
+      s.tabId = tabId
+      s.webView.frame = NSRect(origin: .zero, size: panel.frame.size)
+      scheduleSpareReplenish()
+      return s
+    }
+    let s = TabSlot(tabId: tabId, owner: self, frame: NSRect(origin: .zero, size: panel.frame.size))
+    scheduleSpareReplenish()
+    return s
   }
 
   private func installEditMenu() {
@@ -533,7 +604,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private func scheduleIdleWatch() {
     idleTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
       guard let self = self else { return }
-      if self.slots.isEmpty && Date().timeIntervalSince(self.lastActivity) > IDLE_EXIT_SECONDS {
+      self.reapExpiredPreloads()
+      if self.slots.isEmpty && self.preloadedSlots.isEmpty && Date().timeIntervalSince(self.lastActivity) > IDLE_EXIT_SECONDS {
         self.shutdownClean()
       }
     }
@@ -900,6 +972,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
   private func route(_ req: HttpRequest, reply: @escaping (Int, Data) -> Void) {
     if req.method == "GET" && req.path == "/health" {
+      reapExpiredPreloads()
       reply(200, jsonData([
         "ok": true,
         "v": DAEMON_VERSION,
@@ -908,6 +981,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         "activeTabId": activeTabId,
         "visible": panel.isVisible,
         "herdrWinId": herdrWinId,
+        "spareReady": spareSlot != nil,
+        "preloaded": preloadedSlots.count,
         "panelFrame": [Int(panel.frame.origin.x), Int(panel.frame.origin.y), Int(panel.frame.size.width), Int(panel.frame.size.height)],
         "stageRect": [Int(stageRect.x), Int(stageRect.y), Int(stageRect.w), Int(stageRect.h), Int(stageRect.vpW), Int(stageRect.vpH)],
       ]))
@@ -937,6 +1012,31 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     parseRect(body["rect"] as? [String: Any])
 
     switch req.path {
+    case "/preload":
+      let urlStr = body["url"] as? String
+      let filePath = body["file"] as? String
+      let readRoot = body["readRoot"] as? String
+      let tKey = targetKey(urlStr: urlStr, filePath: filePath)
+      guard !tKey.isEmpty else {
+        reply(400, jsonData(["error": "Missing url or file"]))
+        return
+      }
+      reapExpiredPreloads()
+      if preloadedSlots[tKey] != nil {
+        reply(200, jsonData(["ok": true, "preloaded": true, "alreadyPreloaded": true, "preloadedCount": preloadedSlots.count]))
+        return
+      }
+      while preloadedSlots.count >= MAX_PRELOAD_SLOTS {
+        if let oldest = preloadedSlots.min(by: { $0.value.at < $1.value.at }) {
+          preloadedSlots.removeValue(forKey: oldest.key)
+          oldest.value.slot.dispose()
+        } else { break }
+      }
+      let slot = popWarmSlot(tabId: "__preload__")
+      slot.load(urlStr: urlStr, filePath: filePath, readRoot: readRoot)
+      preloadedSlots[tKey] = (slot: slot, at: Date())
+      reply(200, jsonData(["ok": true, "preloaded": true, "alreadyPreloaded": false, "preloadedCount": preloadedSlots.count]))
+
     case "/open":
       guard let tabId = body["tabId"] as? String, !tabId.isEmpty else {
         reply(400, jsonData(["error": "Missing tabId"]))
@@ -945,24 +1045,38 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       let urlStr = body["url"] as? String
       let filePath = body["file"] as? String
       let readRoot = body["readRoot"] as? String
+      let tKey = targetKey(urlStr: urlStr, filePath: filePath)
+      reapExpiredPreloads()
       let slot: TabSlot
+      var adoptedPreload = false
       if let existing = slots[tabId] {
         slot = existing
+      } else if !tKey.isEmpty, let pre = preloadedSlots.removeValue(forKey: tKey) {
+        slot = pre.slot
+        slot.tabId = tabId
+        slot.webView.frame = NSRect(origin: .zero, size: panel.frame.size)
+        slots[tabId] = slot
+        adoptedPreload = true
       } else {
-        slot = TabSlot(tabId: tabId, owner: self, frame: NSRect(origin: .zero, size: panel.frame.size))
+        slot = popWarmSlot(tabId: tabId)
         slots[tabId] = slot
       }
-      let targetChanged = (urlStr != nil && !urlStr!.isEmpty && urlStr != slot.currentUrl)
-        || (filePath != nil && !filePath!.isEmpty && URL(fileURLWithPath: filePath!).absoluteString != slot.currentUrl)
-        || (body["force"] as? Bool == true)
-      if targetChanged || slot.currentUrl.isEmpty {
-        slot.load(urlStr: urlStr, filePath: filePath, readRoot: readRoot)
+      let force = (body["force"] as? Bool == true)
+      if !adoptedPreload || force {
+        let targetChanged = (urlStr != nil && !urlStr!.isEmpty && urlStr != slot.currentUrl)
+          || (filePath != nil && !filePath!.isEmpty && URL(fileURLWithPath: filePath!).absoluteString != slot.currentUrl)
+          || force
+        if targetChanged || slot.currentUrl.isEmpty {
+          slot.load(urlStr: urlStr, filePath: filePath, readRoot: readRoot)
+        }
       }
       mountSlot(slot)
       lastActiveHeartbeat = Date()
       desiredVisible = (body["visible"] as? Bool) ?? true
       reconcileVisibilityAndFrame(forceOrder: true)
-      reply(200, jsonData(slotStateDict(slot)))
+      var st = slotStateDict(slot)
+      st["adoptedPreload"] = adoptedPreload
+      reply(200, jsonData(st))
 
     case "/sync":
       if let tid = body["activeTabId"] as? String, !tid.isEmpty, let slot = slots[tid] {
@@ -1053,7 +1167,12 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     case "/close":
       let tid = (body["tabId"] as? String) ?? ""
       if let slot = slots.removeValue(forKey: tid) {
-        slot.dispose()
+        if spareSlot == nil {
+          slot.resetForReuse()
+          spareSlot = slot
+        } else {
+          slot.dispose()
+        }
       }
       if activeTabId == tid {
         activeTabId = ""
@@ -1061,7 +1180,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         panel.orderOut(nil)
         stopTrackingTimer()
       }
-      reply(200, jsonData(["ok": true, "remaining": slots.count]))
+      reply(200, jsonData(["ok": true, "remaining": slots.count, "spareReady": spareSlot != nil]))
 
     case "/shutdown":
       reply(200, jsonData(["ok": true]))
@@ -1079,6 +1198,10 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     idleTimer?.invalidate()
     for (_, s) in slots { s.dispose() }
     slots.removeAll()
+    for (_, p) in preloadedSlots { p.slot.dispose() }
+    preloadedSlots.removeAll()
+    spareSlot?.dispose()
+    spareSlot = nil
     server?.stop()
     if let raw = try? Data(contentsOf: URL(fileURLWithPath: stateFile)),
        let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],

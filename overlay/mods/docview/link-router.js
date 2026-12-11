@@ -566,14 +566,14 @@ export async function openBuiltinWebOrHtml({
     return "reused";
   }
   const enginePref = normalizeWebEngine(shared("web.engine"));
-  const [nativeBin, tbBin] = await Promise.all([
-    platform === "macos" && (enginePref === "auto" || enginePref === "native")
-      ? findNativeWebView(exec, appHome)
-      : Promise.resolve(null),
-    enginePref === "terminal-browser" || enginePref === "auto" || enginePref === "native"
-      ? findTerminalBrowser(exec)
-      : Promise.resolve(null),
-  ]);
+  let nativeBin = null;
+  let tbBin = null;
+  if (platform === "macos" && (enginePref === "auto" || enginePref === "native")) {
+    nativeBin = await findNativeWebView(exec, appHome);
+  }
+  if (!nativeBin && (enginePref === "terminal-browser" || enginePref === "auto" || enginePref === "native")) {
+    tbBin = await findTerminalBrowser(exec);
+  }
   const chosen = resolveBuiltinWebEngine({
     platform,
     enginePref,
@@ -588,6 +588,17 @@ export async function openBuiltinWebOrHtml({
   if (key) setShared(pendingKey, pendingPayload);
   if (chosen === "web-viewer") {
     const props = kind === "web" ? { url: target } : { file: target };
+    // Speculative 0ms preload before tab.new spawns the new QuickJS VM (uses warm shared daemon if available)
+    const wd = shared("web.daemon");
+    if (wd?.port && wd?.token && typeof fetch === "function") {
+      const req = fetch(`http://127.0.0.1:${wd.port}/preload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-webview-token": String(wd.token) },
+        body: JSON.stringify(props),
+      });
+      req.catch(() => {});
+      Promise.race([req, Promise.resolve()]).catch(() => {});
+    }
     run("tab.new", { name, space: space?.id, mod: "web-viewer", props });
     return "web-viewer";
   }

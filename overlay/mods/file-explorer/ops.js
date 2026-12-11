@@ -91,6 +91,16 @@ export function openHtmlBrowserTab({ path, on = null }) {
   if (eng !== "terminal-browser") {
     hasNativeWebView().then((ok) => {
       if (ok) {
+        const wd = shared("web.daemon");
+        if (wd?.port && wd?.token && typeof fetch === "function") {
+          const req = fetch(`http://127.0.0.1:${wd.port}/preload`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-webview-token": String(wd.token) },
+            body: JSON.stringify({ file: path }),
+          });
+          req.catch(() => {});
+          Promise.race([req, Promise.resolve()]).catch(() => {});
+        }
         setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
         run("tab.new", { name, space: sp?.id, mod: "web-viewer", props: { file: path } });
         return;

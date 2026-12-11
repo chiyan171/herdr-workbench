@@ -6,7 +6,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState } from "gpui-base";
 import {
   appHome, checking, exec, focused, home, layout, nextCommand, notify, panes, props,
-  settings, shared, spaces, theme, window as app,
+  setShared, settings, shared, spaces, theme, window as app,
 } from "herdr";
 import { readFile, unlink } from "fs/promises";
 import {
@@ -55,9 +55,17 @@ let bootPromise = null;
 let cachedDaemon = null;
 
 async function ensureDaemon(sleepFn, forceRefresh = false) {
-  if (!forceRefresh && cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
+  if (!forceRefresh) {
+    if (cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
+    const sh = shared("web.daemon");
+    if (sh?.port && sh?.token) { cachedDaemon = sh; return sh; }
+  }
   const live = await readLiveDaemon(sleepFn);
-  if (live) { cachedDaemon = live; return live; }
+  if (live) {
+    cachedDaemon = live;
+    try { setShared("web.daemon", { port: live.port, token: live.token }); } catch {}
+    return live;
+  }
   if (!bootPromise) {
     bootPromise = (async () => {
       const bin = binaryPath();
@@ -77,10 +85,14 @@ nohup "$1" "$4" "$3" </dev/null >/dev/null 2>&1 &`;
       if (r.code !== 0) {
         throw new Error(r.stderr?.includes("swiftc_missing") ? "未检测到 Xcode Command Line Tools (swiftc)" : (r.stderr || "启动原生 WebView 引擎失败"));
       }
-      for (let i = 0; i < 35; i++) {
+      for (let i = 0; i < 80; i++) {
         const ok = await readLiveDaemon(sleepFn);
-        if (ok) { cachedDaemon = ok; return ok; }
-        if (sleepFn) { try { await sleepFn(80); } catch { break; } }
+        if (ok) {
+          cachedDaemon = ok;
+          try { setShared("web.daemon", { port: ok.port, token: ok.token }); } catch {}
+          return ok;
+        }
+        if (sleepFn) { try { await sleepFn(20); } catch { break; } }
       }
       throw new Error("herdr-webview 守护进程启动超时");
     })().finally(() => { bootPromise = null; });
@@ -101,6 +113,7 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
     const msg = String(e?.message ?? e ?? "");
     if (retry && !/host task limit|timeout|timed out|abort/i.test(msg) && (!e?.httpStatus || e.httpStatus === 401)) {
       cachedDaemon = null;
+      try { setShared("web.daemon", null); } catch {}
       if (e?.httpStatus === 401) await unlink(stateFile()).catch(() => {});
       return daemonReq(method, ep, payload, false, sleepFn);
     }
@@ -141,6 +154,17 @@ export default class WebViewer extends View {
 
     if (checking()) return;
 
+    // Capture viewport/appearance immediately and kick off /open at t=0ms (in parallel with Frame 1 layout!)
+    try {
+      const vp = globalThis.window?.viewport_size?.();
+      if (vp && vp.width > 0 && vp.height > 0) this.lastViewport = vp;
+      const ap = globalThis.window?.appearance?.();
+      if (ap) this.lastAppearance = ap;
+    } catch {}
+    if (this.targetUrl || this.targetFile) {
+      this.scheduleSync(cx, true);
+    }
+
     // 150ms local signature check (O(1), zero IPC when unchanged) + 1200ms remote state sync
     this._tickCount = 0;
     this._pollTimer = cx.timer.every(150, (cx) => {
@@ -148,9 +172,6 @@ export default class WebViewer extends View {
       this._tickCount += 1;
       this.scheduleSync(cx, false);
       if (this._tickCount % 8 === 0) this.syncStateTick(cx);
-    });
-    cx.timer.after(40, (cx) => {
-      if (!this.disposed) this.scheduleSync(cx, !this.opened);
     });
 
     cx.spawn(async (cx) => {

@@ -241,6 +241,30 @@ test("WV4 [E2E]: real compiled Swift herdr-webview daemon enforces 0600 state, 4
     assert.equal(syncBg.data.tabId, "e2e_2", "background tab sync must not hijack activeTabId");
     const closed2 = await req("POST", "/close", { tabId: "e2e_2" });
     assert.equal(closed2.data.remaining, 1);
+    assert.equal(closed2.data.spareReady, true, "closing tab must recycle WKWebView into spareSlot");
+
+    // Speculative /preload + 0.1ms adoption on /open + bounded MAX_PRELOAD_SLOTS <= 2 across burst
+    const preHtml = path.join(tmp, "preloaded.html");
+    fs.writeFileSync(preHtml, "<!doctype html><title>Preloaded Instant</title><h1>Instant</h1>");
+    const pre1 = await req("POST", "/preload", { file: preHtml });
+    assert.equal(pre1.status, 200);
+    assert.equal(pre1.data.preloaded, true);
+    assert.equal(pre1.data.alreadyPreloaded, false);
+    const preDup = await req("POST", "/preload", { file: preHtml });
+    assert.equal(preDup.data.alreadyPreloaded, true);
+    const adopted = await req("POST", "/open", { tabId: "e2e_pre", file: preHtml, visible: false });
+    assert.equal(adopted.status, 200);
+    assert.equal(adopted.data.adoptedPreload, true, "/open must adopt matching preloaded slot");
+    assert.equal((await req("POST", "/close", { tabId: "e2e_pre" })).data.remaining, 1);
+
+    // Burst 6 distinct preloads -> preloadedCount must stay strictly bounded <= 2
+    for (let i = 0; i < 6; i++) {
+      const p = path.join(tmp, `burst_${i}.html`);
+      fs.writeFileSync(p, `<!doctype html><title>B${i}</title>`);
+      const br = await req("POST", "/preload", { file: p });
+      assert.equal(br.status, 200);
+      assert.ok(br.data.preloadedCount <= 2, `preloadedCount exceeded cap: ${br.data.preloadedCount}`);
+    }
 
     // Close & shutdown cleans up stateFile
     const closed = await req("POST", "/close", { tabId: "e2e_1" });
@@ -303,7 +327,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
   const fn = new Function(
     "View", "div", "h_flex", "v_flex", "Input", "InputState",
     "appHome", "checking", "exec", "focused", "home", "layout", "nextCommand", "notify", "panes", "props",
-    "settings", "shared", "spaces", "theme", "app", "readFile", "unlink",
+    "setShared", "settings", "shared", "spaces", "theme", "app", "readFile", "unlink",
     "TOOLBAR_HEIGHT", "estimateStageRect", "normalizeWebInput", "rectSignature", "shouldShowLiveWebView", "webTabLabel",
     "resolveExternalOpenCommand", "resolveRevealInFinderCommand", "revealInFinderLabel",
     transformed,
@@ -313,7 +337,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     () => "/tmp/wv-smoke", () => false, async () => ({ code: 0, stdout: "", stderr: "" }),
     () => ({ tab: "t1", pane: "p1", cwd: "/tmp" }), () => "/tmp", () => ({ left: 220, right: 0 }),
     () => new Promise(() => {}), () => {}, () => [{ pane: "p1", tab: "t1", mod: "web-viewer", focused: true }],
-    () => ({ url: "http://127.0.0.1:3425/a/test/" }), () => ({}), () => false,
+    () => ({ url: "http://127.0.0.1:3425/a/test/" }), () => {}, () => ({}), () => false,
     () => [{ id: "sp1", active: true, tabs: [{ id: "t1", active: true }] }],
     () => ({ background: "#fff", foreground: "#000", chrome: "#eee", border: "#ddd", input: "#fff", raised: "#f5f5f5", hover: "#eaeaea", muted: "#666", dim: "#999", solid: "#111", solid_foreground: "#fff", blocked: "#c00" }),
     () => ({ visible: true, platform: "macos" }), async () => { throw new Error("ENOENT"); }, async () => {},
@@ -324,12 +348,11 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
   globalThis.window = { viewport_size: () => ({ width: 1440, height: 900 }), appearance: () => "light" };
   try {
     let inRender = false;
-    const afterCbs = [];
     const cx = {
       focus_handle: () => ({ focus: () => {} }),
       timer: {
         every: () => ({ cancel: () => {} }),
-        after: (_ms, cb) => { afterCbs.push(cb); return { cancel: () => {} }; },
+        after: () => { throw new Error("init() must fire /open at t=0ms without artificial timer delay"); },
       },
       spawn: (cb) => {
         if (inRender) throw new Error("cx.spawn() must never run during render()");
@@ -340,20 +363,63 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     };
     const v = new WebViewer();
     v.init({}, cx);
+    assert.ok(v.lastViewport && v.lastViewport.width === 1440, "init() must capture viewport immediately");
+    assert.ok(spawned.length >= 2, "init() must spawn /open at t=0ms + command loop immediately");
     v.stageSize = { width: 1200, height: 800 };
     inRender = true;
     v.render(cx);
     inRender = false;
-    assert.ok(v.lastViewport && v.lastViewport.width === 1440, "render must capture globalThis.window.viewport_size()");
-    // Fire deferred post-init sync timer (legal outside render)
-    for (const cb of afterCbs) cb(cx);
-    assert.ok(spawned.length >= 2, "init command loop + deferred sync must spawn cleanly outside render");
     v.exactBounds = { x: 240, y: 68, width: 1200, height: 800 };
     v.scheduleSync(cx, false);
-    v.close();
+    await v.close(cx);
     assert.equal(v.disposed, true);
   } finally {
     if (prevWin === undefined) delete globalThis.window;
     else globalThis.window = prevWin;
   }
+});
+
+test("WV7 [ZERO-WASTED-PROBES-AND-PRELOAD]: openBuiltinWebOrHtml skips terminal-browser probe when native exists, fires /preload, and persists warm daemon", async () => {
+  const routerMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/link-router.js")}?v=${Date.now()}`);
+  const execCalls = [];
+  const fetchCalls = [];
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => { fetchCalls.push({ url, init }); return { ok: true, json: async () => ({}) }; };
+  const tabNewCalls = [];
+  try {
+    const res = await routerMod.openBuiltinWebOrHtml({
+      kind: "web",
+      target: "http://127.0.0.1:3425/a/test/",
+      name: "Test",
+      space: { id: "sp1", tabs: [] },
+      key: "sp1\nweb\nhttp://127.0.0.1:3425/a/test/",
+      exec: async (cmd, args) => {
+        execCalls.push({ cmd, args });
+        if (args[2] === "wv-probe") return { code: 0, stdout: "/tmp/herdr-webview", stderr: "" };
+        return { code: 1, stdout: "", stderr: "" };
+      },
+      run: (name, payload) => tabNewCalls.push({ name, payload }),
+      setShared: () => {},
+      shared: (k) => (k === "web.daemon" ? { port: 51234, token: "tok123" } : k === "web.openPolicy" ? "builtin" : k === "web.engine" ? "auto" : null),
+      appHome: "/tmp/herdr-home",
+      platform: "macos",
+    });
+    assert.equal(res, "web-viewer");
+    assert.equal(execCalls.length, 1, "must NOT spawn redundant terminal-browser probe when native web-viewer is available");
+    assert.equal(fetchCalls.length, 1, "must fire speculative /preload via shared web.daemon before tab.new");
+    assert.equal(fetchCalls[0].url, "http://127.0.0.1:51234/preload");
+    assert.equal(tabNewCalls[0].payload.mod, "web-viewer");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  // Structural persistence & TCP_NODELAY & caching checks
+  const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
+  assert.ok(/IDLE_EXIT_SECONDS:\s*TimeInterval\s*=\s*1800/.test(swiftSrc), "herdr-webview idle timeout must be >= 1800s (not 45s)");
+  assert.ok(swiftSrc.includes("TCP_NODELAY"), "loopback HTTP server must enable TCP_NODELAY");
+  assert.ok(swiftSrc.includes("ensureSpareSlot()") && swiftSrc.includes("resetForReuse()"), "must maintain recycled spare WKWebView");
+  const baSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/browser-annotator/main.js"), "utf8");
+  assert.ok(baSrc.includes("this._nativeWvReady"), "browser-annotator must cache native web-viewer probe");
+  const feSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-explorer/main.js"), "utf8");
+  assert.ok(feSrc.includes("prewarmWebViewer("), "file-explorer must lazily warm-boot herdr-webview");
 });
