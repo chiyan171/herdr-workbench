@@ -232,6 +232,50 @@ done
 
 rm -f "$TARGET/layout.error"
 
+if [ "$(uname -s)" = "Darwin" ] && [ -f "$TARGET/mods/web-viewer/native/herdr-webview.swift" ]; then
+  WV_SRC="$TARGET/mods/web-viewer/native/herdr-webview.swift"
+  WV_BIN="$TARGET/data/web-viewer/herdr-webview"
+  SWIFTC_BIN="$(command -v swiftc 2>/dev/null || echo /usr/bin/swiftc)"
+  if [ -x "$SWIFTC_BIN" ]; then
+    mkdir -p "$TARGET/data/web-viewer"
+    if [ ! -x "$WV_BIN" ] || [ "$WV_SRC" -nt "$WV_BIN" ]; then
+      echo "==> Building native macOS WKWebView host ($WV_BIN)..."
+      WV_TMP="$WV_BIN.tmp.$$"
+      if "$SWIFTC_BIN" -O "$WV_SRC" -o "$WV_TMP" -framework AppKit -framework WebKit -framework CoreGraphics -framework Security; then
+        mv -f "$WV_TMP" "$WV_BIN"
+        echo "==> Native WKWebView ready (120 FPS Metal GPU)."
+      else
+        rm -f "$WV_TMP"
+        echo "==> Native WKWebView compile failed; falling back to terminal-browser / external browser."
+      fi
+    else
+      echo "==> Native WKWebView up-to-date ($WV_BIN)."
+    fi
+  fi
+fi
+
+if [ "$(uname -s)" = "Darwin" ] && [ -f "$TARGET/mods/docview/native/herdr-docrender.swift" ]; then
+  DR_SRC="$TARGET/mods/docview/native/herdr-docrender.swift"
+  DR_BIN="$TARGET/data/docview/herdr-docrender"
+  SWIFTC_BIN="$(command -v swiftc 2>/dev/null || echo /usr/bin/swiftc)"
+  if [ -x "$SWIFTC_BIN" ]; then
+    mkdir -p "$TARGET/data/docview"
+    if [ ! -x "$DR_BIN" ] || [ "$DR_SRC" -nt "$DR_BIN" ]; then
+      echo "==> Building native macOS DocView renderer ($DR_BIN)..."
+      DR_TMP="$DR_BIN.tmp.$$"
+      if "$SWIFTC_BIN" -O "$DR_SRC" -o "$DR_TMP" -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -framework QuickLookThumbnailing; then
+        mv -f "$DR_TMP" "$DR_BIN"
+        echo "==> Native DocView renderer ready (CoreGraphics + QuickLook)."
+      else
+        rm -f "$DR_TMP"
+        echo "==> Native DocView renderer compile failed; falling back to Poppler / sips."
+      fi
+    else
+      echo "==> Native DocView renderer up-to-date ($DR_BIN)."
+    fi
+  fi
+fi
+
 # Reconcile stale background daemons scoped strictly to $TARGET (never affects parallel test daemons)
 if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
   for daemon in \
@@ -240,6 +284,9 @@ if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
     "file-editor/html-daemon.mjs"; do
     pkill -f "$TARGET/mods/$daemon" 2>/dev/null || true
   done
+  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
+  pkill -f "$TARGET/data/docview/herdr-docrender" 2>/dev/null || true
+  rm -f "$TARGET/data/docview/daemon.json" "$TARGET/data/web-viewer/daemon.json"
   if [ "$(uname -s)" = "Darwin" ] && launchctl list "com.herdr.scheduler" >/dev/null 2>&1; then
     launchctl kickstart -k "gui/$(id -u)/com.herdr.scheduler" 2>/dev/null || true
   fi

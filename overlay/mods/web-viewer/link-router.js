@@ -1,0 +1,632 @@
+// Pure, zero-dependency, strict O(N) URL/document link scanner, Markdown autolinker, and target router.
+// Shared byte-identically across editor-links, file-editor, docview, and git-panel (RC2).
+// Zero nested-quantifier regexes: guaranteed linear-time even on adversarial inputs (QuickJS 50ms safe).
+
+export const DOCVIEW_EXT = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|pdf|png|jpe?g|gif|webp|svg|bmp|ico|icns|hei[cf]|avif|tiff?)$/i;
+export const HTML_EXT = /\.html?$/i;
+export const EXTERNAL_ONLY_EXT = /\.(psd|sketch|fig|ai|xd|indd|blend|key|pages|numbers|epub|zip|tar|gz|tgz|bz2|xz|zst|7z|rar|dmg|pkg|iso|exe|dll|so|dylib|apk|ipa|a|o|class|jar|wasm|pyc|woff2?|ttf|otf|eot|mp3|mp4|m4a|mov|avi|mkv|webm|wav|flac|ogg|sqlite3?|db)$/i;
+
+const KNOWN_TEXT_EXT = /\.(?:md|markdown|mdx|txt|log|json|jsonc|jsonl|ya?ml|toml|ini|cfg|conf|env|xml|css|scss|less|sass|js|mjs|cjs|jsx|ts|mts|cts|tsx|py|rb|go|rs|java|kt|kts|swift|c|h|cc|cpp|cxx|hpp|cs|php|sh|bash|zsh|fish|ps1|bat|sql|graphql|gql|vue|svelte|astro|lua|r|dart|ex|exs|erl|hs|ml|mli|clj|scala|zig|nim|proto|tf|tfvars|hcl|cmake|gradle|mk|tex|rst|adoc|org|diff|patch|plist|xcconfig|pbxproj|lock)$/i;
+
+const ANCHOR = /#L(\d+)(?:-L?\d+)?$/;
+const RANGE = /:(\d+)-L?\d+$/;
+const PLACE = /(?::(\d+)(?::(\d+))?|\((\d+)(?:,\s*(\d+))?\)):?$/;
+const count = (n) => (Number(n) > 0 ? Number(n) : null);
+
+export const isExternalOnlyFile = (p) => EXTERNAL_ONLY_EXT.test(String(p ?? ""));
+
+export function parseLinkPlace(raw) {
+  let text = String(raw ?? "");
+  if (text.endsWith(".")) text = text.slice(0, -1);
+  const lines = ANCHOR.exec(text) ?? RANGE.exec(text);
+  if (lines) return { line: count(lines[1]), col: null, rest: text.slice(0, lines.index) };
+  const m = PLACE.exec(text);
+  if (!m) return { line: null, col: null, rest: text };
+  return { line: count(m[1] ?? m[3]), col: count(m[2] ?? m[4]), rest: text.slice(0, m.index) };
+}
+
+export function normalizePosixPath(p) {
+  const s = String(p ?? "");
+  if (!s) return "";
+  const abs = s.startsWith("/");
+  const out = [];
+  for (const seg of s.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+      else if (!abs) out.push("..");
+    } else {
+      out.push(seg);
+    }
+  }
+  return (abs ? "/" : "") + out.join("/");
+}
+
+function parentDir(filePath) {
+  const s = String(filePath ?? "").replace(/\/+$/, "");
+  const idx = s.lastIndexOf("/");
+  return idx > 0 ? s.slice(0, idx) : idx === 0 ? "/" : "";
+}
+
+function validIpv4Port(hostPort) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{2,5})(?:$|[/?#])/.exec(hostPort);
+  if (!m) return false;
+  for (let i = 1; i <= 4; i++) if (Number(m[i]) > 255) return false;
+  const port = Number(m[5]);
+  return port >= 1 && port <= 65535;
+}
+
+function isValidWwwHost(s) {
+  if (s.length < 7 || !/^www\./i.test(s)) return false;
+  let end = s.length;
+  for (let i = 4; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "/" || ch === "?" || ch === "#") { end = i; break; }
+  }
+  const host = s.slice(4, end);
+  if (!host || !host.includes(".")) return false;
+  const labels = host.split(".");
+  if (labels.length < 2) return false;
+  for (let i = 0; i < labels.length; i++) {
+    const lb = labels[i];
+    if (!lb || !/^[a-z0-9-]+$/i.test(lb)) return false;
+  }
+  return true;
+}
+
+function decodeFileUri(rest) {
+  let body = rest.replace(/^file:\/\//i, "");
+  if (/^localhost\//i.test(body)) body = body.slice("localhost".length);
+  const cut = body.search(/[?#]/);
+  if (cut >= 0) body = body.slice(0, cut);
+  try { body = decodeURIComponent(body); } catch {}
+  return body.startsWith("/") ? normalizePosixPath(body) : "";
+}
+
+function classifyPath(path, { line = null, col = null, machine = null } = {}) {
+  if (!path) return { kind: "noop" };
+  if (EXTERNAL_ONLY_EXT.test(path)) return { kind: "external-file", path };
+  if (!line && DOCVIEW_EXT.test(path)) return { kind: "docview", path };
+  if (!line && HTML_EXT.test(path) && !machine) return { kind: "html", path };
+  return { kind: "editor", path, line, col };
+}
+
+export function classifyTarget(raw, { cwd = "", baseFile = "", machine = null, home = "" } = {}) {
+  let s = String(raw ?? "").trim();
+  if (s.startsWith("<") && s.endsWith(">")) s = s.slice(1, -1).trim();
+  if (!s || s.startsWith("#")) return { kind: "noop" };
+
+  if (/^https?:\/\//i.test(s)) return { kind: "web", url: s };
+  if (isValidWwwHost(s)) return { kind: "web", url: `https://${s}` };
+  if (/^localhost:\d{2,5}(?:[/?#].*)?$/i.test(s)) return { kind: "web", url: `http://${s}` };
+  if (validIpv4Port(s)) return { kind: "web", url: `http://${s}` };
+
+  if (/^file:\/\//i.test(s)) {
+    const place = parseLinkPlace(s);
+    const p = decodeFileUri(place.rest);
+    return classifyPath(p, { line: place.line, col: place.col, machine });
+  }
+
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[a-z]:[\\/]/i.test(s)) {
+    return { kind: "external-url", url: s };
+  }
+
+  const place = parseLinkPlace(s);
+  let rest = place.rest;
+  const q = rest.search(/[?#]/);
+  if (q >= 0) rest = rest.slice(0, q);
+  try { rest = decodeURIComponent(rest); } catch {}
+  if (!rest) return { kind: "noop" };
+
+  let resolved = "";
+  if (rest === "~" || rest.startsWith("~/")) {
+    const inferredHome = String(home || "").replace(/\/+$/, "")
+      || /^(\/(?:Users|home)\/[^/]+)/.exec(String(baseFile || cwd || ""))?.[1]
+      || "";
+    if (!inferredHome) return { kind: "noop" };
+    resolved = normalizePosixPath(rest === "~" ? inferredHome : `${inferredHome}${rest.slice(1)}`);
+  } else if (rest.startsWith("/")) {
+    resolved = normalizePosixPath(rest);
+  } else {
+    const baseDir = parentDir(baseFile) || String(cwd ?? "").replace(/\/+$/, "");
+    if (!baseDir) return { kind: "noop" };
+    resolved = normalizePosixPath(`${baseDir}/${rest}`);
+  }
+  return classifyPath(resolved, { line: place.line, col: place.col, machine });
+}
+
+function trimBalanced(token) {
+  let s = token.replace(/[.,:;!?*]+$/, "");
+  const balance = { ")": 0, "]": 0, "}": 0 };
+  const closes = { "(": ")", "[": "]", "{": "}" };
+  if (/[)\]}]/.test(s)) {
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (Object.hasOwn(balance, ch)) balance[ch]--;
+      else if (Object.hasOwn(closes, ch)) balance[closes[ch]]++;
+    }
+    while (s.length > 0 && balance[s[s.length - 1]] < 0) {
+      balance[s[s.length - 1]]++;
+      s = s.slice(0, -1).replace(/[.,:;!?*]+$/, "");
+    }
+  }
+  return s;
+}
+
+const isKnownPath = (p) => DOCVIEW_EXT.test(p) || HTML_EXT.test(p) || EXTERNAL_ONLY_EXT.test(p) || KNOWN_TEXT_EXT.test(p);
+
+function isTokenDelim(ch) {
+  const c = ch.charCodeAt(0);
+  return c <= 32 || ch === "<" || ch === ">" || ch === '"' || ch === "'" || ch === "`";
+}
+
+function isLeadWrap(ch) {
+  return ch === "(" || ch === "[" || ch === "{" || ch === "," || ch === ";" || ch === "（" || ch === "【" || ch === "《" || ch === "「" || ch === "『";
+}
+
+function classifyScannedToken(raw) {
+  if (!raw || raw.length < 4) return null;
+  const c0 = raw.charCodeAt(0);
+  // https:// or http://
+  if ((c0 === 104 || c0 === 72) && /^https?:\/\//i.test(raw)) {
+    if (!/^https?:\/\/(?:\[[0-9a-f:.]+\]|[^/?#()[\]{}\\]+)/i.test(raw)) return null;
+    return raw;
+  }
+  // file://
+  if ((c0 === 102 || c0 === 70) && /^file:\/\//i.test(raw)) {
+    if (!/^file:\/\/(?:localhost)?\/[^\s]+/i.test(raw)) return null;
+    return raw;
+  }
+  // www.<domain>
+  if ((c0 === 119 || c0 === 87) && isValidWwwHost(raw)) {
+    return `https://${raw}`;
+  }
+  // localhost:<port>
+  if ((c0 === 108 || c0 === 76) && /^localhost:\d{2,5}(?:$|[/?#])/i.test(raw)) {
+    const port = Number(/^localhost:(\d+)/i.exec(raw)?.[1]);
+    if (!(port >= 1 && port <= 65535)) return null;
+    return `http://${raw}`;
+  }
+  // IPv4:<port>
+  if (c0 >= 48 && c0 <= 57 && validIpv4Port(raw)) {
+    return `http://${raw}`;
+  }
+  // Standalone local absolute path /dir/file.ext
+  if (c0 === 47 /* '/' */ && raw.indexOf("/", 1) > 0 && !/[()[\]{}]/.test(raw)) {
+    const place = parseLinkPlace(raw);
+    if (!isKnownPath(place.rest)) return null;
+    const suffix = raw.slice(place.rest.length);
+    return `file://${encodeURI(place.rest)}${suffix}`;
+  }
+  // Standalone home-relative path ~/dir/file.ext
+  if (c0 === 126 /* '~' */ && raw.startsWith("~/") && raw.length > 3 && !/[()[\]{}]/.test(raw)) {
+    const place = parseLinkPlace(raw);
+    if (!isKnownPath(place.rest)) return null;
+    return raw;
+  }
+  return null;
+}
+
+// Strict O(N) single-pass link scanner: visits every char at most twice, zero regex backtracking.
+export function* scanLinks(text) {
+  const src = String(text ?? "");
+  const len = src.length;
+  if (!len) return;
+  let i = 0;
+  while (i < len) {
+    while (i < len && isTokenDelim(src[i])) i++;
+    if (i >= len) break;
+    const tokStart = i;
+    while (i < len && !isTokenDelim(src[i])) i++;
+    const tokEnd = i;
+
+    let start = tokStart;
+    while (start < tokEnd && isLeadWrap(src[start])) start++;
+    if (start >= tokEnd) continue;
+
+    let candidate = src.slice(start, tokEnd);
+    // Handle embedded scheme after prefix like `url=https://...` or `foo(https://...)`
+    if (!/^(?:https?|file):\/\//i.test(candidate)) {
+      const idx = candidate.indexOf("://");
+      if (idx >= 4) {
+        const prefix = candidate.slice(0, idx).toLowerCase();
+        let schemeLen = 0;
+        if (prefix.endsWith("https")) schemeLen = 5;
+        else if (prefix.endsWith("http") || prefix.endsWith("file")) schemeLen = 4;
+        if (schemeLen > 0) {
+          const schemeAt = idx - schemeLen;
+          if (schemeAt === 0 || !/[a-z0-9_]/i.test(candidate[schemeAt - 1])) {
+            start += schemeAt;
+            candidate = candidate.slice(schemeAt);
+          }
+        }
+      }
+    }
+
+    const raw = trimBalanced(candidate);
+    if (!raw) continue;
+    const url = classifyScannedToken(raw);
+    if (!url) continue;
+    yield { raw, url, start, end: start + raw.length };
+  }
+}
+
+// Strict O(N) deterministic scanner for protected Markdown spans:
+// inline backticks, <autolinks>, and [label](dest) / [label][ref] / [label].
+// Zero nested-quantifier regexes -> mathematically immune to ReDoS.
+function findProtectedSpans(line) {
+  const spans = [];
+  const n = line.length;
+  const unclosedTickLens = new Set();
+  let i = 0;
+  while (i < n) {
+    const ch = line[i];
+    if (ch === "`") {
+      let ticks = 1;
+      while (i + ticks < n && line[i + ticks] === "`") ticks++;
+      if (unclosedTickLens.has(ticks)) { i += ticks; continue; }
+      let j = i + ticks, found = -1;
+      while (j < n) {
+        const pos = line.indexOf("`", j);
+        if (pos < 0) break;
+        let run = 1;
+        while (pos + run < n && line[pos + run] === "`") run++;
+        if (run === ticks) { found = pos + run; break; }
+        j = pos + run;
+      }
+      if (found > 0) {
+        spans.push([i, found]);
+        i = found;
+      } else {
+        unclosedTickLens.add(ticks);
+        i += ticks;
+      }
+    } else if (ch === "<") {
+      let j = i + 1;
+      while (j < n && line[j] !== ">" && line[j] !== "<") j++;
+      if (j < n && line[j] === ">") {
+        spans.push([i, j + 1]);
+        i = j + 1;
+      } else {
+        i = j;
+      }
+    } else if (ch === "[") {
+      let j = i + 1;
+      while (j < n && line[j] !== "]" && line[j] !== "[") {
+        if (line[j] === "\\" && j + 1 < n) j += 2;
+        else j++;
+      }
+      if (j < n && line[j] === "]") {
+        let end = j + 1;
+        if (end < n && line[end] === "(") {
+          let k = end + 1, depth = 1;
+          while (k < n && depth > 0) {
+            const c = line[k];
+            if (c === "\\" && k + 1 < n) { k += 2; continue; }
+            if (c === "(") depth++;
+            else if (c === ")") depth--;
+            k++;
+          }
+          if (depth === 0) end = k;
+        } else if (end < n && line[end] === "[") {
+          let k = end + 1;
+          while (k < n && line[k] !== "]" && line[k] !== "[") k++;
+          if (k < n && line[k] === "]") end = k + 1;
+        }
+        spans.push([i, end]);
+        i = end;
+      } else {
+        i = j;
+      }
+    } else {
+      i++;
+    }
+  }
+  return spans;
+}
+
+const MAX_AUTOLINK_DOC = 400000;
+const MAX_AUTOLINK_LINE = 16384;
+
+export function autolinkMarkdown(text) {
+  const src = String(text ?? "");
+  if (!src || src.length > MAX_AUTOLINK_DOC) return null;
+  if (!src.includes("://") && !src.includes("www.") && !src.includes("WWW.") && !src.includes(":") && !src.includes("/")) return null;
+  const edits = []; // { pos, str }
+  let fence = null, offset = 0;
+  for (const line of src.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (marker) {
+      const mark = marker[1];
+      if (!fence) fence = mark;
+      else if (mark[0] === fence[0] && mark.length >= fence.length && !line.slice(marker[0].length).trim()) fence = null;
+    } else if (!fence && line.length <= MAX_AUTOLINK_LINE && !/^(?: {4}|\t|\s*\[[^\]]+\]:)/.test(line)) {
+      const spans = findProtectedSpans(line);
+      let sIdx = 0;
+      for (const { raw, url, start, end } of scanLinks(line)) {
+        while (sIdx < spans.length && spans[sIdx][1] <= start) sIdx++;
+        if (sIdx < spans.length && spans[sIdx][0] < end && spans[sIdx][1] > start) continue;
+        let prior = start;
+        while (prior && (line[prior - 1] === " " || line[prior - 1] === "\t")) prior--;
+        if (line.slice(prior - 2, prior) === "](" || raw.includes("\\") || url.includes("\\")) continue;
+        if (raw === url && /^(?:https?|file):\/\//i.test(raw)) {
+          edits.push({ pos: offset + start, str: "<" }, { pos: offset + end, str: ">" });
+        } else {
+          edits.push({ pos: offset + start, str: "[" }, { pos: offset + end, str: `](${url})` });
+        }
+      }
+    }
+    offset += line.length;
+  }
+  if (!edits.length) return null;
+
+  const chunks = [];
+  const srcPos = [];
+  const cumAfter = [];
+  const outStart = [];
+  const outEnd = [];
+  let at = 0, cum = 0;
+  for (let i = 0; i < edits.length; i++) {
+    const e = edits[i];
+    chunks.push(src.slice(at, e.pos), e.str);
+    at = e.pos;
+    const os = e.pos + cum;
+    cum += e.str.length;
+    srcPos.push(e.pos);
+    cumAfter.push(cum);
+    outStart.push(os);
+    outEnd.push(os + e.str.length);
+  }
+  chunks.push(src.slice(at));
+
+  const upperBound = (arr, target) => {
+    let lo = 0, hi = arr.length;
+    while (lo < hi) {
+      const m = (lo + hi) >>> 1;
+      if (arr[m] <= target) lo = m + 1; else hi = m;
+    }
+    return lo;
+  };
+  const lowerBound = (arr, target) => {
+    let lo = 0, hi = arr.length;
+    while (lo < hi) {
+      const m = (lo + hi) >>> 1;
+      if (arr[m] < target) lo = m + 1; else hi = m;
+    }
+    return lo;
+  };
+
+  return {
+    text: chunks.join(""),
+    start(pos) {
+      const idx = upperBound(srcPos, pos);
+      return pos + (idx > 0 ? cumAfter[idx - 1] : 0);
+    },
+    end(pos) {
+      const idx = lowerBound(srcPos, pos);
+      return pos + (idx > 0 ? cumAfter[idx - 1] : 0);
+    },
+    source(outPos) {
+      const idx = upperBound(outStart, outPos);
+      if (idx === 0) return outPos;
+      const k = idx - 1;
+      if (outPos < outEnd[k]) return srcPos[k];
+      return outPos - cumAfter[k];
+    },
+  };
+}
+
+export const WEB_OPEN_POLICIES = ["builtin", "split", "external"];
+export const WEB_VIEWPORT_PRESETS = ["auto", "zoom-110", "zoom-125"];
+
+export function isLocalOrLanUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return false;
+  if (s.startsWith("/") || s.startsWith("~/") || s.startsWith("file://")) return true;
+  try {
+    const u = new URL(/^https?:\/\//i.test(s) ? s : `http://${s}`);
+    const h = u.hostname.toLowerCase();
+    return h === "localhost"
+      || h === "127.0.0.1"
+      || h === "::1"
+      || h === "[::1]"
+      || h === "0.0.0.0"
+      || h.endsWith(".local")
+      || /^192\.168\.\d{1,3}\.\d{1,3}$/.test(h)
+      || /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)
+      || /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(h);
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeWebPrefs(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const openPolicy = WEB_OPEN_POLICIES.includes(r.openPolicy) ? r.openPolicy : "builtin";
+  const viewportPreset = WEB_VIEWPORT_PRESETS.includes(r.viewportPreset) ? r.viewportPreset : "auto";
+  const layoutFix = r.layoutFix !== false;
+  return { openPolicy, viewportPreset, layoutFix };
+}
+
+export function resolveWebOpenRoute({ kind = "web", target = "", policy = "builtin" } = {}) {
+  const p = WEB_OPEN_POLICIES.includes(policy) ? policy : "builtin";
+  if (p === "external") return "external";
+  if (p === "split") {
+    if (kind === "html") return "builtin";
+    return isLocalOrLanUrl(target) ? "builtin" : "external";
+  }
+  return "builtin";
+}
+
+export function formatExternalBrowserLabel(browserCfg) {
+  if (!browserCfg || browserCfg === "system" || browserCfg?.id === "system") return "系统默认浏览器";
+  const name = typeof browserCfg === "object" ? String(browserCfg.name ?? "").trim() : "";
+  return name || "系统默认浏览器";
+}
+
+export function resolveExternalOpenCommand(target, browserCfg = null, platform = "macos") {
+  const t = String(target ?? "").trim();
+  const sysCmd = platform === "linux" ? "xdg-open" : platform === "windows" ? "cmd" : "open";
+  const cfg = browserCfg && typeof browserCfg === "object" && browserCfg.id !== "system" ? browserCfg : null;
+  if (cfg?.bundle && platform === "macos") {
+    return {
+      command: "sh",
+      args: ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(cfg.bundle), t],
+      configured: true,
+      label: formatExternalBrowserLabel(cfg),
+    };
+  }
+  if (cfg?.command) {
+    const fallback = platform === "linux" ? 'xdg-open "$2"' : 'open "$2"';
+    return {
+      command: "sh",
+      args: ["-c", '"$1" "$2" 2>/dev/null || ' + fallback, "ext-open", String(cfg.command), t],
+      configured: true,
+      label: formatExternalBrowserLabel(cfg),
+    };
+  }
+  if (platform === "windows") {
+    return { command: "cmd", args: ["/c", "start", "", t], configured: false, label: "系统默认浏览器" };
+  }
+  return { command: sysCmd, args: [t], configured: false, label: "系统默认浏览器" };
+}
+
+export const TERMINAL_BROWSER_PROBE_SH = 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1';
+
+let cachedTbBin;
+export async function findTerminalBrowser(execFn) {
+  if (cachedTbBin !== undefined) return cachedTbBin;
+  const r = await execFn("sh", ["-c", TERMINAL_BROWSER_PROBE_SH], { timeout: 2000 }).catch(() => null);
+  cachedTbBin = r?.code === 0 && r.stdout?.trim() ? r.stdout.trim() : null;
+  return cachedTbBin;
+}
+
+export const WEB_ENGINES = ["auto", "native", "terminal-browser", "external"];
+
+export function normalizeWebEngine(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  return WEB_ENGINES.includes(s) ? s : "auto";
+}
+
+export function resolveBuiltinWebEngine({
+  platform = "macos",
+  enginePref = "auto",
+  hasNativeWebView = false,
+  hasTerminalBrowser = false,
+} = {}) {
+  const pref = normalizeWebEngine(enginePref);
+  if (pref === "external") return "external";
+  if (pref === "terminal-browser") return hasTerminalBrowser ? "terminal-browser" : "external";
+  if (platform === "macos" && hasNativeWebView) return "web-viewer";
+  if (hasTerminalBrowser) return "terminal-browser";
+  return "external";
+}
+
+let cachedNativeWv;
+export async function findNativeWebView(execFn, appHomePath = "") {
+  if (cachedNativeWv !== undefined) return cachedNativeWv;
+  if (!appHomePath) { cachedNativeWv = null; return null; }
+  const bin = `${String(appHomePath).replace(/\/+$/, "")}/data/web-viewer/herdr-webview`;
+  const src = `${String(appHomePath).replace(/\/+$/, "")}/mods/web-viewer/native/herdr-webview.swift`;
+  const r = await execFn(
+    "sh",
+    ["-c", 'if [ -x "$1" ]; then printf "%s" "$1"; exit 0; fi; if [ -f "$2" ] && (command -v swiftc >/dev/null 2>&1 || [ -x /usr/bin/swiftc ]); then printf "%s" "$1"; exit 0; fi; exit 1', "wv-probe", bin, src],
+    { timeout: 2000 },
+  ).catch(() => null);
+  cachedNativeWv = r?.code === 0 && r.stdout?.trim() ? r.stdout.trim() : null;
+  return cachedNativeWv;
+}
+
+export async function openBuiltinWebOrHtml({
+  kind = "web",
+  target = "",
+  name = "",
+  space = null,
+  key = "",
+  exec,
+  run,
+  setShared,
+  shared,
+  appHome = "",
+  platform = "macos",
+} = {}) {
+  const openExt = async () => {
+    const cmd = resolveExternalOpenCommand(target, shared("web.externalBrowser"), platform);
+    const r = await exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => null);
+    return r?.code === 0 ? "external" : "failed";
+  };
+  if (resolveWebOpenRoute({ kind, target, policy: shared("web.openPolicy") }) === "external") {
+    return openExt();
+  }
+  const mapKey = kind === "web" ? "herdr.webTabs" : "herdr.fileTabs";
+  const pendingKey = kind === "web" ? "herdr.pendingWebTab" : "herdr.pendingHtmlTab";
+  const existing = key ? shared(mapKey)?.[key] : null;
+  if (existing && space?.tabs?.some((t) => t.id === existing)) {
+    run("tab.select", { id: existing });
+    return "reused";
+  }
+  const enginePref = normalizeWebEngine(shared("web.engine"));
+  const [nativeBin, tbBin] = await Promise.all([
+    platform === "macos" && (enginePref === "auto" || enginePref === "native")
+      ? findNativeWebView(exec, appHome)
+      : Promise.resolve(null),
+    enginePref === "terminal-browser" || enginePref === "auto" || enginePref === "native"
+      ? findTerminalBrowser(exec)
+      : Promise.resolve(null),
+  ]);
+  const chosen = resolveBuiltinWebEngine({
+    platform,
+    enginePref,
+    hasNativeWebView: Boolean(nativeBin),
+    hasTerminalBrowser: Boolean(tbBin),
+  });
+  if (chosen === "external") return openExt();
+  const before = (space?.tabs ?? []).map((t) => t.id);
+  const pendingPayload = kind === "web"
+    ? { space: space?.id, key, name, url: target, before, at: Date.now() }
+    : { space: space?.id, key, name, path: target, before, at: Date.now() };
+  if (key) setShared(pendingKey, pendingPayload);
+  if (chosen === "web-viewer") {
+    const props = kind === "web" ? { url: target } : { file: target };
+    run("tab.new", { name, space: space?.id, mod: "web-viewer", props });
+    return "web-viewer";
+  }
+  run("tab.new", {
+    name,
+    space: space?.id,
+    argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tbBin, "open", target],
+  });
+  return "terminal-browser";
+}
+
+export function revealInFinderLabel(platform = "macos") {
+  if (platform === "windows") return "Show in File Explorer";
+  if (platform === "linux") return "Show in File Manager";
+  return "Reveal in Finder";
+}
+
+export function resolveRevealInFinderCommand(filePath, platform = "macos") {
+  let raw = typeof filePath === "string" ? filePath.trim() : "";
+  if (!raw || /[\0\r\n]/.test(raw)) return null;
+  if (/^file:\/\//i.test(raw)) {
+    const stripped = raw.replace(/^file:\/\/(?:localhost)?/i, "");
+    try { raw = decodeURIComponent(stripped); } catch { raw = stripped; }
+    raw = raw.trim();
+    if (!raw || /[\0\r\n]/.test(raw)) return null;
+  }
+  if (raw.startsWith("-")) return null;
+  if (platform === "windows") {
+    const winPath = raw.replace(/\//g, "\\");
+    if (/^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+\\?)$/i.test(winPath)) {
+      return { command: "explorer.exe", args: [winPath] };
+    }
+    return { command: "explorer.exe", args: [`/select,${winPath}`] };
+  }
+  if (platform === "linux") {
+    const clean = raw.replace(/\/+$/, "");
+    const slash = clean.lastIndexOf("/");
+    const dir = slash > 0 ? clean.slice(0, slash) : "/";
+    return { command: "xdg-open", args: [dir] };
+  }
+  return { command: "open", args: ["-R", raw] };
+}

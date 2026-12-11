@@ -501,6 +501,104 @@ export async function findTerminalBrowser(execFn) {
   return cachedTbBin;
 }
 
+export const WEB_ENGINES = ["auto", "native", "terminal-browser", "external"];
+
+export function normalizeWebEngine(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  return WEB_ENGINES.includes(s) ? s : "auto";
+}
+
+export function resolveBuiltinWebEngine({
+  platform = "macos",
+  enginePref = "auto",
+  hasNativeWebView = false,
+  hasTerminalBrowser = false,
+} = {}) {
+  const pref = normalizeWebEngine(enginePref);
+  if (pref === "external") return "external";
+  if (pref === "terminal-browser") return hasTerminalBrowser ? "terminal-browser" : "external";
+  if (platform === "macos" && hasNativeWebView) return "web-viewer";
+  if (hasTerminalBrowser) return "terminal-browser";
+  return "external";
+}
+
+let cachedNativeWv;
+export async function findNativeWebView(execFn, appHomePath = "") {
+  if (cachedNativeWv !== undefined) return cachedNativeWv;
+  if (!appHomePath) { cachedNativeWv = null; return null; }
+  const bin = `${String(appHomePath).replace(/\/+$/, "")}/data/web-viewer/herdr-webview`;
+  const src = `${String(appHomePath).replace(/\/+$/, "")}/mods/web-viewer/native/herdr-webview.swift`;
+  const r = await execFn(
+    "sh",
+    ["-c", 'if [ -x "$1" ]; then printf "%s" "$1"; exit 0; fi; if [ -f "$2" ] && (command -v swiftc >/dev/null 2>&1 || [ -x /usr/bin/swiftc ]); then printf "%s" "$1"; exit 0; fi; exit 1', "wv-probe", bin, src],
+    { timeout: 2000 },
+  ).catch(() => null);
+  cachedNativeWv = r?.code === 0 && r.stdout?.trim() ? r.stdout.trim() : null;
+  return cachedNativeWv;
+}
+
+export async function openBuiltinWebOrHtml({
+  kind = "web",
+  target = "",
+  name = "",
+  space = null,
+  key = "",
+  exec,
+  run,
+  setShared,
+  shared,
+  appHome = "",
+  platform = "macos",
+} = {}) {
+  const openExt = async () => {
+    const cmd = resolveExternalOpenCommand(target, shared("web.externalBrowser"), platform);
+    const r = await exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => null);
+    return r?.code === 0 ? "external" : "failed";
+  };
+  if (resolveWebOpenRoute({ kind, target, policy: shared("web.openPolicy") }) === "external") {
+    return openExt();
+  }
+  const mapKey = kind === "web" ? "herdr.webTabs" : "herdr.fileTabs";
+  const pendingKey = kind === "web" ? "herdr.pendingWebTab" : "herdr.pendingHtmlTab";
+  const existing = key ? shared(mapKey)?.[key] : null;
+  if (existing && space?.tabs?.some((t) => t.id === existing)) {
+    run("tab.select", { id: existing });
+    return "reused";
+  }
+  const enginePref = normalizeWebEngine(shared("web.engine"));
+  const [nativeBin, tbBin] = await Promise.all([
+    platform === "macos" && (enginePref === "auto" || enginePref === "native")
+      ? findNativeWebView(exec, appHome)
+      : Promise.resolve(null),
+    enginePref === "terminal-browser" || enginePref === "auto" || enginePref === "native"
+      ? findTerminalBrowser(exec)
+      : Promise.resolve(null),
+  ]);
+  const chosen = resolveBuiltinWebEngine({
+    platform,
+    enginePref,
+    hasNativeWebView: Boolean(nativeBin),
+    hasTerminalBrowser: Boolean(tbBin),
+  });
+  if (chosen === "external") return openExt();
+  const before = (space?.tabs ?? []).map((t) => t.id);
+  const pendingPayload = kind === "web"
+    ? { space: space?.id, key, name, url: target, before, at: Date.now() }
+    : { space: space?.id, key, name, path: target, before, at: Date.now() };
+  if (key) setShared(pendingKey, pendingPayload);
+  if (chosen === "web-viewer") {
+    const props = kind === "web" ? { url: target } : { file: target };
+    run("tab.new", { name, space: space?.id, mod: "web-viewer", props });
+    return "web-viewer";
+  }
+  run("tab.new", {
+    name,
+    space: space?.id,
+    argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tbBin, "open", target],
+  });
+  return "terminal-browser";
+}
+
 export function revealInFinderLabel(platform = "macos") {
   if (platform === "windows") return "Show in File Explorer";
   if (platform === "linux") return "Show in File Manager";

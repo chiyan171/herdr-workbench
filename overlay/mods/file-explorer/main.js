@@ -472,16 +472,18 @@ export default class Files extends View {
   if (this._prewarmBusy || !cwd || !Array.isArray(items) || !items.length) return;
   this._prewarmBusy = true;
   try {
-  const fast = [], office = [];
-  for (let i = 0; i < items.length && (fast.length < 16 || office.length < 8); i++) {
+  // Prewarm only ultra-fast native/OOXML formats (Spreadsheets & PDFs); never saturate LibreOffice queue on project open.
+  // Still wake docview-daemon proactively when Office docs exist so first click has 0ms daemon boot delay.
+  const fast = [];
+  let hasOffice = false;
+  for (let i = 0; i < items.length && fast.length < 18; i++) {
     const [rel, ci, , sz] = items[i];
     if (!(sz > 0 && sz <= 15 * 1024 * 1024)) continue;
-    const entry = on ? { path: ops.under(cwd, rel), on } : ops.under(cwd, rel);
-    if ((ci === 2 || ci === 4) && fast.length < 16) fast.push(entry);
-    else if (ci === 1 && office.length < 8) office.push(entry);
+    if (ci === 2 || ci === 4) fast.push(on ? { path: ops.under(cwd, rel), on } : ops.under(cwd, rel));
+    else if (ci === 1) hasOffice = true;
   }
-  const paths = [...fast, ...office];
-  if (!paths.length) return;
+  if (!fast.length && !hasOffice) return;
+  const paths = fast;
   const sf = `${appHome()}/data/docview/daemon.json`, root = `${appHome()}/data/docview`;
   const fetchWithTimeout = (u, init = {}, ms = 3000) => {
     const clean = {};
@@ -512,7 +514,7 @@ export default class Files extends View {
     await exec("sh", ["-c", 'mkdir -p "$4" && nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "boot-docview", node, `${appHome()}/mods/docview/docview-daemon.mjs`, sf, root], { timeout: 4000 }).catch(() => {});
     for (let i = 0; i < 20 && !st; i++) { await cx.sleep(80); st = await readLive(); }
   }
-  if (!st) return;
+  if (!st || !paths.length) return;
   await fetchWithTimeout(`http://127.0.0.1:${st.port}/prewarm`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-docview-token": st.token },

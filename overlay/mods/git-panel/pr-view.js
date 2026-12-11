@@ -4,13 +4,13 @@ import {
   v_flex, h_flex, Input, InputState, Textarea, TextareaState, TextView,
   Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
-import { exec, notify, run, spaces, shared, setShared, window as app } from "herdr";
+import { appHome, exec, notify, run, spaces, shared, setShared, window as app } from "herdr";
 import {
   extractForgeAttachments, filterForgeItems, filterForgeRepos, formatShortAge,
   normalizeForgeMarkdown, resolveForgeRepoTarget, resolveSelectedItem, shortRepoName,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
-import { autolinkMarkdown, classifyTarget, findTerminalBrowser, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
+import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";
 
 function webTabName(url) {
   try {
@@ -466,24 +466,13 @@ export class ForgeController {
     if (target.kind === "noop") return;
     if (target.kind === "web") {
       if (!on && !sp?.machine) {
-        if (resolveWebOpenRoute({ kind: "web", target: target.url, policy: shared("web.openPolicy") }) === "external") {
-          const cmd = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
-          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
-          return;
-        }
-        const wkey = `${sp?.id ?? ""}\nweb-browser\n${target.url}`;
-        const existing = shared("herdr.webTabs")?.[wkey];
-        if (existing && sp?.tabs?.some((t) => t.id === existing)) { run("tab.select", { id: existing }); return; }
         cx.spawn(async (cx) => {
-          const tb = await findTerminalBrowser(exec);
-          if (!tb) {
-            const c = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
-            exec(c.command, c.args, { timeout: 5000 }).catch(() => { try { cx.open_url(target.url); } catch {} });
-            return;
-          }
-          const name = webTabName(target.url);
-          setShared("herdr.pendingWebTab", { space: sp?.id, key: wkey, name, url: target.url, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-          run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.url] });
+          const res = await openBuiltinWebOrHtml({
+            kind: "web", target: target.url, name: webTabName(target.url), space: sp,
+            key: `${sp?.id ?? ""}\nweb-browser\n${target.url}`,
+            exec, run, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
+          });
+          if (res === "failed") { try { cx.open_url(target.url); } catch {} }
         });
         return;
       }
@@ -498,23 +487,12 @@ export class ForgeController {
     }
     const name = target.path.split("/").pop() || target.path;
     if (target.kind === "html" && !on && !sp?.machine) {
-      if (resolveWebOpenRoute({ kind: "html", target: target.path, policy: shared("web.openPolicy") }) === "external") {
-        const cmd = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
-        exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
-        return;
-      }
-      const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
-      const hexist = shared("herdr.fileTabs")?.[hkey];
-      if (hexist && sp?.tabs?.some((x) => x.id === hexist)) { run("tab.select", { id: hexist }); return; }
       cx.spawn(async () => {
-        const tb = await findTerminalBrowser(exec);
-        if (!tb) {
-          const cmd = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
-          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
-          return;
-        }
-        setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: target.path, before: (sp?.tabs ?? []).map((x) => x.id), at: Date.now() });
-        run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.path] });
+        await openBuiltinWebOrHtml({
+          kind: "html", target: target.path, name, space: sp,
+          key: `${sp?.id ?? ""}\nhtml-browser\n${target.path}`,
+          exec, run, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
+        });
       });
       return;
     }
@@ -529,23 +507,12 @@ export class ForgeController {
     const sp = (spaces() ?? []).find((s) => s.active);
     const name = att.name || localPath.split("/").pop() || "attachment";
     if (att.kind === "html") {
-      if (resolveWebOpenRoute({ kind: "html", target: localPath, policy: shared("web.openPolicy") }) === "external") {
-        const cmd = resolveExternalOpenCommand(localPath, shared("web.externalBrowser"), "macos");
-        exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
-        return;
-      }
-      const hkey = `${sp?.id ?? ""}\nhtml-browser\n${localPath}`;
-      const hexist = shared("herdr.fileTabs")?.[hkey];
-      if (hexist && sp?.tabs?.some((x) => x.id === hexist)) { run("tab.select", { id: hexist }); return; }
       cx.spawn(async () => {
-        const tb = await findTerminalBrowser(exec);
-        if (tb) {
-          setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: localPath, before: (sp?.tabs ?? []).map((x) => x.id), at: Date.now() });
-          run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", localPath] });
-        } else {
-          const cmd = resolveExternalOpenCommand(localPath, shared("web.externalBrowser"), "macos");
-          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
-        }
+        await openBuiltinWebOrHtml({
+          kind: "html", target: localPath, name, space: sp,
+          key: `${sp?.id ?? ""}\nhtml-browser\n${localPath}`,
+          exec, run, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
+        });
       });
       return;
     }

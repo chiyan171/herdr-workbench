@@ -1,4 +1,5 @@
-// Warm persistent DocView daemon: in-memory ooxml.mjs + warm soffice IPC + Poppler + background /prewarm queue.
+// Warm persistent DocView daemon: in-memory ooxml.mjs + persistent Swift CoreGraphics/QuickLook worker
+// + strictly preemptible LibreOffice queue + 1-RTT SSH stat+stream + background /prewarm.
 // Usage: node docview-daemon.mjs <stateFile> <dataRoot>
 import http from "node:http";
 import fs from "node:fs";
@@ -11,6 +12,7 @@ import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { openXlsxWorkbook, parseDelimitedBuffer, parseDocxBuffer, parsePptxBuffer } from "./ooxml.mjs";
 import {
   CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS,
@@ -21,12 +23,17 @@ const execFileAsync = promisify(execFile);
 const [, , stateFile, dataRoot] = process.argv;
 if (!stateFile || !dataRoot) process.exit(2);
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cacheDir = path.join(dataRoot, "cache");
+const thumbsDir = path.join(dataRoot, "thumbs");
 const loDir = path.join(dataRoot, "libreoffice");
 const loProfile = path.join(loDir, "profile");
 const loFonts = path.join(loDir, "fonts.conf");
-const PAGE_SIDE = 2160, IMAGE_LIMIT = 32 * 1024 * 1024, IMAGE_SIDE = 16384, PREWARM_MAX_BYTES = 15 * 1024 * 1024;
-const IDLE_MS = 20 * 60 * 1000;
+const nativeBin = path.join(dataRoot, "herdr-docrender");
+const nativeSrc = path.join(__dirname, "native", "herdr-docrender.swift");
+const PAGE_SIDE = 2160, THUMB_SIDE = 200, THUMB_MAX = 200, THUMB_DOCS = 40;
+const IMAGE_LIMIT = 32 * 1024 * 1024, IMAGE_SIDE = 16384, PREWARM_MAX_BYTES = 15 * 1024 * 1024;
+const IDLE_MS = 20 * 60 * 1000, REMOTE_TTL_MS = 8000;
 const CJK_LOCALE = `<?xml version="1.0" encoding="UTF-8"?>\n<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n<item oor:path="/org.openoffice.Office.Linguistic/General"><prop oor:name="DefaultLocale_CJK" oor:op="fuse"><value>zh-CN</value></prop></item>\n</oor:items>\n`;
 
 const pickBin = (list) => list.find((p) => p && fs.existsSync(p)) ?? null;
@@ -35,96 +42,48 @@ const PDFTOPPM = pickBin(["/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm
 const PDFINFO = pickBin(["/opt/homebrew/bin/pdfinfo", "/usr/local/bin/pdfinfo"]);
 const SIPS = pickBin(["/usr/bin/sips"]);
 const MAGICK = pickBin(["/opt/homebrew/bin/magick", "/usr/local/bin/magick"]);
+const SWIFTC = process.platform === "darwin" ? pickBin(["/usr/bin/swiftc"]) : null;
 const HC = pickBin([path.join(os.homedir(), ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc"]) || "hc";
 const REMOTE_LIMIT = 300 * 1000 * 1000;
 const COMPRESSIBLE_REMOTE_EXTS = new Set(["pdf", "csv", "tsv", "md", "markdown", "txt", "rtf", "svg", "html", "htm", "xml", "json", "bmp", "tiff", "tif", "log", "yaml", "yml"]);
-const REMOTE_STAT_SH = '[ -e "$1" ] || exit 2; [ -d "$1" ] && { echo "d 0 0 0"; exit 0; }; if [ "$(uname)" = Darwin ]; then s=$(stat -L -f "%z %.9Fm %i" "$1" 2>/dev/null) || exit 1; else s=$(stat -L -c "%s %Y.%N %i" "$1" 2>/dev/null || stat -L -c "%s %Y %i" "$1") || exit 1; fi; echo "f $s"';
-const REMOTE_STREAM_SH = 'if [ "$2" = "1" ] && command -v gzip >/dev/null 2>&1; then printf "G"; exec gzip -1 -c -- "$1"; else printf "R"; exec cat -- "$1"; fi';
+
+// True 1-RTT remote stat+stream protocol:
+// Args: $1=path, $2=wantGzip("1"|"0"), $3=prevStamp("size:mtimeKey:ino" or ""), $4=limitBytes
+// Output line 1:
+//   "U\n"                      -> unchanged vs prevStamp (0 bytes downloaded!)
+//   "D\n"                      -> is directory
+//   "M\n"                      -> missing
+//   "L <size>\n"               -> exceeds limit
+//   "G <size> <mtime> <ino>\n" -> followed immediately by gzip -1 stream
+//   "R <size> <mtime> <ino>\n" -> followed immediately by raw file stream
+const REMOTE_STAT_AND_STREAM_SH = `
+[ -e "$1" ] || { printf "M\\n"; exit 0; }
+[ -d "$1" ] && { printf "D\\n"; exit 0; }
+if [ "$(uname)" = Darwin ]; then
+  s=$(stat -L -f "%z %.9Fm %i" "$1" 2>/dev/null) || exit 1
+else
+  s=$(stat -L -c "%s %Y.%N %i" "$1" 2>/dev/null || stat -L -c "%s %Y %i" "$1") || exit 1
+fi
+set -- "$1" "$2" "$3" "$4" $s
+sz="$5"; mt="$6"; ino="$7"
+if [ -n "$4" ] && [ "$4" -gt 0 ] 2>/dev/null && [ "$sz" -gt "$4" ] 2>/dev/null; then
+  printf "L %s\\n" "$sz"; exit 0
+fi
+if [ -n "$3" ] && [ "$3" = "$sz:$mt:$ino" ]; then
+  printf "U\\n"; exit 0
+fi
+if [ "$2" = "1" ] && [ "$sz" -gt 1024 ] 2>/dev/null && command -v gzip >/dev/null 2>&1; then
+  printf "G %s %s %s\\n" "$sz" "$mt" "$ino"
+  exec gzip -1 -c -- "$1"
+else
+  printf "R %s %s %s\\n" "$sz" "$mt" "$ino"
+  exec cat -- "$1"
+fi`;
 
 const extOf = (p) => { const b = path.basename(p), i = b.lastIndexOf("."); return i > 0 ? b.slice(i + 1).toLowerCase() : ""; };
 const keyOf = (p, st, on = "") => crypto.createHash("sha256").update(`${on || ""}\0${p}\0${st.size}\0${st.mtimeKey ?? Math.round(st.mtimeMs ?? 0)}\0${st.ino ?? 0}`).digest("hex").slice(0, 32);
 const exists = (p) => fs.existsSync(p);
 
-async function statRemote(machine, remotePath) {
-  const r = await execFileAsync(HC, ["exec", "--on", machine, "--timeout", "10", "--", "sh", "-c", REMOTE_STAT_SH, "docview-stat", remotePath], { timeout: 15000, maxBuffer: 64 * 1024 }).catch((e) => {
-    throw new Error(String(e?.stderr || e?.message || "Remote stat failed").trim().split("\n")[0]);
-  });
-  const [kind, sizeStr, mtimeKey = "0", ino = "0"] = String(r.stdout || "").trim().split(/\s+/);
-  if (kind !== "f") throw new Error("File not found");
-  const size = Number(sizeStr);
-  if (!Number.isSafeInteger(size) || size < 0) throw new Error("Invalid remote file size");
-  return { size, mtimeKey, ino };
-}
-
-async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT) {
-  const st = await statRemote(machine, remotePath);
-  if (limit && st.size > limit) throw new Error("Too large to preview");
-  const ext = extOf(remotePath);
-  const key = keyOf(remotePath, st, machine);
-  const out = path.join(cacheDir, `${key}${ext ? "." + ext : ""}`);
-  if (exists(out)) {
-    try {
-      if (fs.statSync(out).size === st.size) return { local: out, key, st, cached: true };
-    } catch {}
-  }
-  return dedupe(`remote:${out}`, async () => {
-    if (exists(out)) {
-      try { if (fs.statSync(out).size === st.size) return { local: out, key, st, cached: true }; } catch {}
-    }
-    await fsp.mkdir(cacheDir, { recursive: true });
-    const tmp = `${out}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
-    const wantGzip = COMPRESSIBLE_REMOTE_EXTS.has(ext) && st.size > 1024 ? "1" : "0";
-    const proc = spawn(HC, ["exec", "--on", machine, "--timeout", "120", "--", "sh", "-c", REMOTE_STREAM_SH, "docview-get", remotePath, wantGzip], { stdio: ["ignore", "pipe", "pipe"] });
-    let stderr = "";
-    proc.stderr.on("data", (d) => { if (stderr.length < 4096) stderr += d.toString("utf8"); });
-    const exitPromise = new Promise((resolve, reject) => {
-      proc.on("error", reject);
-      proc.on("close", (code) => resolve(code ?? 1));
-    });
-    try {
-      const modeByte = await new Promise((resolve, reject) => {
-        const onData = (chunk) => {
-          if (!chunk || chunk.length === 0) return;
-          proc.stdout.pause();
-          proc.stdout.removeListener("data", onData);
-          proc.stdout.removeListener("end", onEnd);
-          proc.stdout.removeListener("error", onErr);
-          const mode = chunk[0];
-          const rest = chunk.subarray(1);
-          resolve({ mode, rest });
-        };
-        const onEnd = () => reject(new Error(stderr.trim().split("\n")[0] || "Empty remote stream"));
-        const onErr = (e) => reject(e);
-        proc.stdout.on("data", onData);
-        proc.stdout.once("end", onEnd);
-        proc.stdout.once("error", onErr);
-      });
-      const passthrough = new PassThrough();
-      if (modeByte.rest.length > 0) passthrough.write(modeByte.rest);
-      proc.stdout.pipe(passthrough);
-      proc.stdout.resume();
-      const ws = fs.createWriteStream(tmp);
-      if (modeByte.mode === 0x47) { // 'G' gzip stream
-        await pipeline(passthrough, zlib.createGunzip(), ws);
-      } else if (modeByte.mode === 0x52) { // 'R' raw stream
-        await pipeline(passthrough, ws);
-      } else {
-        ws.destroy();
-        throw new Error(`Invalid remote stream header (0x${modeByte.mode.toString(16)})`);
-      }
-      const code = await exitPromise;
-      if (code !== 0) throw new Error(stderr.trim().split("\n")[0] || `Remote fetch failed (${code})`);
-      const gotSize = fs.statSync(tmp).size;
-      if (gotSize !== st.size) throw new Error(`Remote file changed while fetching (${gotSize} != ${st.size})`);
-      await fsp.rename(tmp, out);
-      return { local: out, key, st, cached: false };
-    } catch (e) {
-      try { proc.kill("SIGKILL"); } catch {}
-      await fsp.rm(tmp, { force: true }).catch(() => {});
-      throw e;
-    }
-  });
-}
 const atomicWrite = async (dst, data) => {
   await fsp.mkdir(path.dirname(dst), { recursive: true });
   const tmp = `${dst}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
@@ -132,12 +91,275 @@ const atomicWrite = async (dst, data) => {
   await fsp.rename(tmp, dst);
 };
 
-// Serial LibreOffice queue + warm persistent soffice IPC instance
-let loTail = Promise.resolve();
-let warmLoProc = null;
-let warmLoReadyAt = 0;
+// MARK: - Deduplication
+
+const inFlight = new Map();
+function dedupe(k, fn) {
+  if (!inFlight.has(k)) {
+    const p = Promise.resolve().then(fn).finally(() => { if (inFlight.get(k) === p) inFlight.delete(k); });
+    inFlight.set(k, p);
+  }
+  return inFlight.get(k);
+}
+
+// MARK: - Persistent Native macOS Swift Renderer (CoreGraphics + QuickLookThumbnailing + ImageIO)
+
+class NativeRenderer {
+  constructor() {
+    this.proc = null;
+    this.buf = "";
+    this.seq = 0;
+    this.pending = new Map();
+    this.compilePromise = null;
+    this.disabled = process.platform !== "darwin" || process.env.DOCVIEW_NO_NATIVE === "1";
+  }
+
+  hasBinary() {
+    if (this.disabled) return false;
+    try {
+      fs.accessSync(nativeBin, fs.constants.X_OK);
+      if (exists(nativeSrc) && fs.statSync(nativeSrc).mtimeMs > fs.statSync(nativeBin).mtimeMs + 1000) return false;
+      return true;
+    } catch { return false; }
+  }
+
+  ensureCompiledBackground() {
+    if (this.disabled || this.hasBinary() || !SWIFTC || !exists(nativeSrc) || this.compilePromise) return;
+    this.compilePromise = (async () => {
+      try {
+        await fsp.mkdir(dataRoot, { recursive: true });
+        const tmp = `${nativeBin}.tmp.${process.pid}`;
+        await execFileAsync(SWIFTC, [
+          "-O", nativeSrc, "-o", tmp,
+          "-framework", "CoreGraphics", "-framework", "ImageIO",
+          "-framework", "UniformTypeIdentifiers", "-framework", "QuickLookThumbnailing",
+        ], { timeout: 30000 });
+        await fsp.rename(tmp, nativeBin);
+      } catch {
+        this.disabled = true;
+      } finally {
+        this.compilePromise = null;
+      }
+    })();
+  }
+
+  spawnWorker() {
+    if (this.proc && !this.proc.killed && this.proc.exitCode === null) return true;
+    if (!this.hasBinary()) {
+      this.ensureCompiledBackground();
+      return false;
+    }
+    try {
+      const child = spawn(nativeBin, [], { stdio: ["pipe", "pipe", "ignore"] });
+      this.proc = child;
+      this.buf = "";
+      child.stdout.on("data", (chunk) => {
+        this.buf += chunk.toString("utf8");
+        let idx;
+        while ((idx = this.buf.indexOf("\n")) >= 0) {
+          const line = this.buf.slice(0, idx);
+          this.buf = this.buf.slice(idx + 1);
+          if (!line.trim()) continue;
+          try {
+            const msg = JSON.parse(line);
+            const entry = this.pending.get(msg.id);
+            if (entry) {
+              this.pending.delete(msg.id);
+              clearTimeout(entry.timer);
+              entry.resolve(msg);
+            }
+          } catch {}
+        }
+      });
+      const onDead = () => {
+        if (this.proc === child) this.proc = null;
+        for (const [id, entry] of this.pending) {
+          clearTimeout(entry.timer);
+          entry.reject(new Error("Native renderer exited"));
+          this.pending.delete(id);
+        }
+      };
+      child.on("exit", onDead);
+      child.on("error", onDead);
+      return true;
+    } catch {
+      this.proc = null;
+      return false;
+    }
+  }
+
+  async request(payload, timeoutMs = 10000) {
+    if (!this.spawnWorker()) return null;
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Native renderer timeout (${payload.op})`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+      } catch (e) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(e);
+      }
+    }).catch(() => null);
+  }
+
+  close() {
+    if (this.proc && !this.proc.killed) {
+      try { this.proc.stdin.write('{"op":"quit"}\n'); } catch {}
+      try { this.proc.kill("SIGTERM"); } catch {}
+    }
+    this.proc = null;
+  }
+}
+
+const native = new NativeRenderer();
+
+// MARK: - 1-RTT Remote Stat+Stream Cache (0 RTT within 8s TTL, 1 RTT cold or revalidate)
+
+const remoteCacheIndex = new Map(); // `${machine}\0${remotePath}` -> { local, key, st, checkedAt }
+
+async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { fresh = false } = {}) {
+  const idxKey = `${machine}\0${remotePath}`;
+  const prev = remoteCacheIndex.get(idxKey);
+  if (!fresh && prev && (Date.now() - prev.checkedAt) < REMOTE_TTL_MS && exists(prev.local)) {
+    try {
+      if (fs.statSync(prev.local).size === prev.st.size) {
+        return { local: prev.local, key: prev.key, st: prev.st, cached: true, rtts: 0 };
+      }
+    } catch {}
+  }
+
+  return dedupe(`remote:${idxKey}`, async () => {
+    const prevNow = remoteCacheIndex.get(idxKey);
+    if (!fresh && prevNow && (Date.now() - prevNow.checkedAt) < REMOTE_TTL_MS && exists(prevNow.local)) {
+      try {
+        if (fs.statSync(prevNow.local).size === prevNow.st.size) {
+          return { local: prevNow.local, key: prevNow.key, st: prevNow.st, cached: true, rtts: 0 };
+        }
+      } catch {}
+    }
+    await fsp.mkdir(cacheDir, { recursive: true });
+    const ext = extOf(remotePath);
+    const wantGzip = COMPRESSIBLE_REMOTE_EXTS.has(ext) ? "1" : "0";
+    const prevStamp = (prevNow && exists(prevNow.local)) ? `${prevNow.st.size}:${prevNow.st.mtimeKey}:${prevNow.st.ino}` : "";
+    const proc = spawn(HC, [
+      "exec", "--on", machine, "--timeout", "120", "--",
+      "sh", "-c", REMOTE_STAT_AND_STREAM_SH, "docview-get",
+      remotePath, wantGzip, prevStamp, String(limit || REMOTE_LIMIT),
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    proc.stderr.on("data", (d) => { if (stderr.length < 4096) stderr += d.toString("utf8"); });
+    const exitPromise = new Promise((resolve, reject) => {
+      proc.on("error", reject);
+      proc.on("close", (code) => resolve(code ?? 1));
+    });
+    let tmp = null;
+    try {
+      // Read first header line terminated by '\n'
+      const header = await new Promise((resolve, reject) => {
+        let chunks = [];
+        let total = 0;
+        const onData = (chunk) => {
+          const nl = chunk.indexOf(0x0a);
+          if (nl >= 0) {
+            proc.stdout.pause();
+            proc.stdout.removeListener("data", onData);
+            proc.stdout.removeListener("end", onEnd);
+            proc.stdout.removeListener("error", onErr);
+            chunks.push(chunk.subarray(0, nl));
+            const line = Buffer.concat(chunks).toString("utf8").trim();
+            const rest = chunk.subarray(nl + 1);
+            resolve({ line, rest });
+            return;
+          }
+          total += chunk.length;
+          if (total > 1024) {
+            proc.stdout.pause();
+            proc.stdout.removeListener("data", onData);
+            reject(new Error("Invalid remote stream header"));
+            return;
+          }
+          chunks.push(chunk);
+        };
+        const onEnd = () => reject(new Error(stderr.trim().split("\n")[0] || "Empty remote stream"));
+        const onErr = (e) => reject(e);
+        proc.stdout.on("data", onData);
+        proc.stdout.once("end", onEnd);
+        proc.stdout.once("error", onErr);
+      });
+
+      const parts = header.line.split(/\s+/);
+      const tag = parts[0];
+      if (tag === "M" || tag === "D") {
+        await exitPromise.catch(() => {});
+        throw new Error("File not found");
+      }
+      if (tag === "L") {
+        await exitPromise.catch(() => {});
+        throw new Error("Too large to preview");
+      }
+      if (tag === "U" && prevNow && exists(prevNow.local)) {
+        await exitPromise.catch(() => {});
+        prevNow.checkedAt = Date.now();
+        return { local: prevNow.local, key: prevNow.key, st: prevNow.st, cached: true, rtts: 1 };
+      }
+      if (tag !== "G" && tag !== "R") {
+        throw new Error(`Invalid remote stream header (${header.line.slice(0, 32)})`);
+      }
+      const size = Number(parts[1]), mtimeKey = parts[2] || "0", ino = parts[3] || "0";
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error("Invalid remote file size");
+      const st = { size, mtimeKey, ino };
+      const key = keyOf(remotePath, st, machine);
+      const out = path.join(cacheDir, `${key}${ext ? "." + ext : ""}`);
+      if (exists(out)) {
+        try {
+          if (fs.statSync(out).size === size) {
+            try { proc.kill("SIGTERM"); } catch {}
+            const entry = { local: out, key, st, checkedAt: Date.now() };
+            remoteCacheIndex.set(idxKey, entry);
+            if (remoteCacheIndex.size > 200) remoteCacheIndex.delete(remoteCacheIndex.keys().next().value);
+            return { local: out, key, st, cached: true, rtts: 1 };
+          }
+        } catch {}
+      }
+
+      tmp = `${out}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
+      const passthrough = new PassThrough();
+      if (header.rest.length > 0) passthrough.write(header.rest);
+      proc.stdout.pipe(passthrough);
+      proc.stdout.resume();
+      const ws = fs.createWriteStream(tmp);
+      if (tag === "G") await pipeline(passthrough, zlib.createGunzip(), ws);
+      else await pipeline(passthrough, ws);
+      const code = await exitPromise;
+      if (code !== 0) throw new Error(stderr.trim().split("\n")[0] || `Remote fetch failed (${code})`);
+      const gotSize = fs.statSync(tmp).size;
+      if (gotSize !== size) throw new Error(`Remote file changed while fetching (${gotSize} != ${size})`);
+      await fsp.rename(tmp, out);
+      tmp = null;
+      const entry = { local: out, key, st, checkedAt: Date.now() };
+      remoteCacheIndex.set(idxKey, entry);
+      if (remoteCacheIndex.size > 200) remoteCacheIndex.delete(remoteCacheIndex.keys().next().value);
+      return { local: out, key, st, cached: false, rtts: 1 };
+    } catch (e) {
+      try { proc.kill("SIGKILL"); } catch {}
+      if (tmp) await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw e;
+    }
+  });
+}
+
+// MARK: - Strictly Preemptible LibreOffice Queue (Interactive ALWAYS preempts Prewarm -> 0ms starvation)
+
 let loSetupDone = false;
-const pipeName = `herdr-docview-${crypto.createHash("sha256").update(loProfile).digest("hex").slice(0, 10)}`;
+let loRunning = false;
+let currentPrewarmLo = null; // { proc, abort }
+const loInteractiveQueue = [];
+const loPrewarmQueue = [];
 
 async function ensureLoSetup() {
   if (loSetupDone || !SOFFICE) return;
@@ -156,47 +378,80 @@ async function ensureLoSetup() {
   }
 }
 
-function ensureWarmSoffice() {
-  if (!SOFFICE || (warmLoProc && !warmLoProc.killed && warmLoProc.exitCode === null)) return;
-  try {
-    warmLoProc = spawn(SOFFICE, [
-      `-env:UserInstallation=file://${loProfile}`,
-      "--headless", "--norestore", "--nologo", "--nodefault", "--nofirststartwizard",
-      `--accept=pipe,name=${pipeName};urp;`,
-    ], {
-      stdio: "ignore",
-      env: { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", FONTCONFIG_FILE: loFonts },
+function preemptPrewarmLo() {
+  if (!currentPrewarmLo) return;
+  try { currentPrewarmLo.aborted = true; currentPrewarmLo.proc?.kill("SIGTERM"); } catch {}
+}
+
+function pumpLoQueue() {
+  if (loRunning) return;
+  const job = loInteractiveQueue.shift() || loPrewarmQueue.shift();
+  if (!job) return;
+  loRunning = true;
+  Promise.resolve()
+    .then(() => job.run())
+    .then(job.resolve, job.reject)
+    .finally(() => {
+      loRunning = false;
+      pumpLoQueue();
     });
-    warmLoReadyAt = Date.now() + 1800;
-    warmLoProc.on("exit", () => { warmLoProc = null; warmLoReadyAt = 0; });
-    warmLoProc.unref();
-  } catch { warmLoProc = null; warmLoReadyAt = 0; }
 }
 
-const inFlight = new Map();
-function dedupe(k, fn) {
-  if (!inFlight.has(k)) {
-    const p = Promise.resolve().then(fn).finally(() => { if (inFlight.get(k) === p) inFlight.delete(k); });
-    inFlight.set(k, p);
-  }
-  return inFlight.get(k);
+function enqueueLo(run, priority = "interactive") {
+  return new Promise((resolve, reject) => {
+    if (priority === "interactive") {
+      preemptPrewarmLo();
+      loInteractiveQueue.push({ run, resolve, reject });
+    } else {
+      loPrewarmQueue.push({ run, resolve, reject });
+    }
+    pumpLoQueue();
+  });
 }
 
-function runLoQueued(fn) {
-  const next = loTail.then(fn, fn);
-  loTail = next.catch(() => {});
-  return next;
+function spawnSoffice(args, env, timeoutMs, isPrewarm) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(SOFFICE, args, { stdio: ["ignore", "ignore", "pipe"], env });
+    let stderr = "";
+    proc.stderr.on("data", (d) => { if (stderr.length < 4096) stderr += d.toString("utf8"); });
+    const handle = isPrewarm ? { proc, aborted: false } : null;
+    if (handle) currentPrewarmLo = handle;
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch {}
+      reject(new Error("LibreOffice conversion timed out"));
+    }, timeoutMs);
+    proc.on("error", (e) => {
+      clearTimeout(timer);
+      if (handle && currentPrewarmLo === handle) currentPrewarmLo = null;
+      reject(e);
+    });
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      if (handle && currentPrewarmLo === handle) currentPrewarmLo = null;
+      if (handle?.aborted) {
+        const err = new Error("Preempted by interactive open");
+        err.code = "preempted";
+        reject(err);
+        return;
+      }
+      resolve({ code: code ?? 1, stderr });
+    });
+  });
 }
 
-async function officeTo(input, ext, key, target) {
+async function officeTo(input, ext, key, target, { isPrewarm = false } = {}) {
   const out = path.join(cacheDir, `${key}.office.${target}`);
   if (exists(out)) return out;
-  return dedupe(`lo:${out}`, () => runLoQueued(async () => {
+  const dedupeKey = `lo:${out}`;
+  // If a prewarm conversion is in-flight for a DIFFERENT file, interactive preempts it;
+  // if it's the SAME file, interactive joins/replaces cleanly.
+  if (!isPrewarm) preemptPrewarmLo();
+  return dedupe(dedupeKey, () => enqueueLo(async () => {
     if (exists(out)) return out;
     if (!SOFFICE) throw new Error("LibreOffice not installed");
     await ensureLoSetup();
     await fsp.mkdir(cacheDir, { recursive: true });
-    const work = path.join(cacheDir, `${key}.work.${process.pid}`);
+    const work = path.join(cacheDir, `${key}.work.${process.pid}.${Math.random().toString(36).slice(2, 6)}`);
     await fsp.rm(work, { recursive: true, force: true });
     await fsp.mkdir(work, { recursive: true });
     try {
@@ -206,43 +461,65 @@ async function officeTo(input, ext, key, target) {
       const filter = target === "html" ? "html" : isSheet ? 'pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"}}' : "pdf";
       const env = { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", FONTCONFIG_FILE: loFonts };
       const built = path.join(work, `doc.${target}`);
-      // Wait if warm soffice is still booting, then convert via warm IPC profile; fall back to isolated profile if locked
-      if (warmLoProc && Date.now() < warmLoReadyAt) {
-        await new Promise((r) => setTimeout(r, Math.min(1800, warmLoReadyAt - Date.now())));
-      }
-      await execFileAsync(SOFFICE, [
+      await spawnSoffice([
         `-env:UserInstallation=file://${loProfile}`,
         "--headless", "--norestore", "--nologo", "--convert-to", filter, "--outdir", work, staged,
-      ], { timeout: 180000, env }).catch(() => {});
+      ], env, 180000, isPrewarm).catch((e) => { if (e?.code === "preempted") throw e; });
       if (!exists(built)) {
         const fbProf = path.join(work, "prof");
-        await execFileAsync(SOFFICE, [
+        await spawnSoffice([
           `-env:UserInstallation=file://${fbProf}`,
           "--headless", "--norestore", "--nologo", "--convert-to", filter, "--outdir", work, staged,
-        ], { timeout: 180000, env });
+        ], env, 180000, isPrewarm);
       }
       if (!exists(built)) throw new Error("LibreOffice conversion produced no output");
       await fsp.rename(built, out);
-      // Warm up persistent soffice AFTER profile is initialized so subsequent conversions reuse warm IPC!
-      ensureWarmSoffice();
       return out;
     } finally {
       await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
     }
-  }));
+  }, isPrewarm ? "prewarm" : "interactive"));
+}
+
+// MARK: - Native-First PDF Rendering & Thumbnails (10-50ms CoreGraphics, pdftoppm fallback)
+
+function findCachedPageFile(key, target) {
+  for (const ext of ["jpg", "png"]) {
+    const p = path.join(cacheDir, `${key}.p${target}.${ext}`);
+    if (exists(p)) return { path: p, ext };
+  }
+  return null;
 }
 
 async function renderPdfPage(pdf, key, page = 1) {
   const pagesFile = path.join(cacheDir, `${key}.pages`);
   let total = Number((await fsp.readFile(pagesFile, "utf8").catch(() => "")).trim()) || 0;
   let target = total > 0 ? Math.max(1, Math.min(page, total)) : Math.max(1, page);
-  const pngPath = path.join(cacheDir, `${key}.p${target}.png`);
-  if (total > 0 && exists(pngPath)) {
-    const sz = sizeFromBytes(await fsp.readFile(pngPath), "png");
-    if (sz?.width > 0) return { pdf, key, path: pngPath, page: target, pages: total, width: sz.width, height: sz.height };
+  const hit = total > 0 ? findCachedPageFile(key, target) : null;
+  if (hit) {
+    const sz = sizeFromBytes(await fsp.readFile(hit.path), hit.ext);
+    if (sz?.width > 0) return { pdf, key, path: hit.path, ext: hit.ext, page: target, pages: total, width: sz.width, height: sz.height };
   }
   return dedupe(`pdf:${key}:${target}`, async () => {
     await fsp.mkdir(cacheDir, { recursive: true });
+    // Fast Path: persistent native macOS Swift CGPDFDocument (~10-50ms, JPEG q=0.90)
+    if (native.hasBinary()) {
+      const outJpg = path.join(cacheDir, `${key}.p${target}.jpg`);
+      const nr = await native.request({ op: "pdf_page", pdf, page: target, side: PAGE_SIDE, out: outJpg, format: "jpg", quality: 0.90 }, 15000);
+      if (nr?.ok && nr.pages > 0 && nr.width > 0) {
+        if (nr.page !== target) {
+          const clampedOut = path.join(cacheDir, `${key}.p${nr.page}.jpg`);
+          if (clampedOut !== outJpg) await fsp.rename(outJpg, clampedOut).catch(() => {});
+          nr.path = clampedOut;
+        }
+        if (total !== nr.pages) await atomicWrite(pagesFile, String(nr.pages));
+        return { pdf, key, path: nr.path, ext: "jpg", page: nr.page, pages: nr.pages, width: nr.width, height: nr.height };
+      }
+    } else {
+      native.ensureCompiledBackground();
+    }
+
+    // Fallback: Poppler pdfinfo + pdftoppm PNG
     if (!(total > 0)) {
       if (!PDFINFO || !PDFTOPPM) throw new Error("Poppler (pdfinfo/pdftoppm) not installed");
       const info = await execFileAsync(PDFINFO, [pdf], { timeout: 30000 });
@@ -259,8 +536,67 @@ async function renderPdfPage(pdf, key, page = 1) {
     }
     const sz = sizeFromBytes(await fsp.readFile(finalPng), "png");
     if (!sz?.width) throw new Error("Failed to read rendered page PNG");
-    return { pdf, key, path: finalPng, page: target, pages: total, width: sz.width, height: sz.height };
+    return { pdf, key, path: finalPng, ext: "png", page: target, pages: total, width: sz.width, height: sz.height };
   });
+}
+
+async function renderPdfThumbs(pdf, key, maxPages = THUMB_MAX) {
+  const dir = path.join(thumbsDir, key);
+  const rel = `data/docview/thumbs/${key}`;
+  const metaPath = path.join(dir, "meta.json");
+  if (exists(metaPath)) {
+    try {
+      const meta = JSON.parse(await fsp.readFile(metaPath, "utf8"));
+      if (Array.isArray(meta?.thumbs) && meta.thumbs.length > 0 && exists(path.join(dir, path.basename(meta.thumbs[0].rel)))) {
+        return meta.thumbs;
+      }
+    } catch {}
+  }
+  return dedupe(`thumbs:${key}`, async () => {
+    await fsp.mkdir(dir, { recursive: true });
+    if (native.hasBinary()) {
+      const nr = await native.request({ op: "pdf_thumbs", pdf, dir, side: THUMB_SIDE, max: Math.min(THUMB_MAX, maxPages), format: "jpg", quality: 0.80 }, 20000);
+      if (nr?.ok && Array.isArray(nr.thumbs) && nr.thumbs.length > 0) {
+        const list = nr.thumbs.map((t) => ({ page: t.page, rel: `${rel}/${t.file}`, width: t.width, height: t.height }));
+        await atomicWrite(metaPath, JSON.stringify({ count: list.length, thumbs: list }));
+        pruneThumbDirs(key);
+        return list;
+      }
+    }
+    if (!PDFINFO || !PDFTOPPM) throw new Error("Poppler not installed");
+    const info = await execFileAsync(PDFINFO, [pdf], { timeout: 30000 });
+    const total = Number(/^Pages:\s+(\d+)/m.exec(info.stdout)?.[1] || 0);
+    if (!(total > 0)) return [];
+    const last = Math.min(total, Math.min(THUMB_MAX, maxPages));
+    await execFileAsync(PDFTOPPM, ["-png", "-cropbox", "-scale-to", String(THUMB_SIDE), "-f", "1", "-l", String(last), pdf, path.join(dir, "p")], { timeout: 120000 });
+    const raw = await fsp.readdir(dir);
+    for (const f of raw) {
+      const m = /^p-0*(\d+)\.png$/.exec(f);
+      if (m) await fsp.rename(path.join(dir, f), path.join(dir, `p${Number(m[1])}.png`)).catch(() => {});
+    }
+    const list = [];
+    for (let n = 1; n <= last; n++) {
+      const p = path.join(dir, `p${n}.png`);
+      const b = await fsp.readFile(p).catch(() => null);
+      const sz = b ? sizeFromBytes(b, "png") : null;
+      list.push({ page: n, rel: sz ? `${rel}/p${n}.png` : null, width: sz?.width, height: sz?.height });
+    }
+    await atomicWrite(metaPath, JSON.stringify({ count: list.length, thumbs: list }));
+    pruneThumbDirs(key);
+    return list;
+  });
+}
+
+const thumbOrder = [];
+function pruneThumbDirs(keepKey) {
+  const idx = thumbOrder.indexOf(keepKey);
+  if (idx >= 0) thumbOrder.splice(idx, 1);
+  thumbOrder.push(keepKey);
+  fsp.readdir(thumbsDir).then((all) => {
+    if (all.length <= THUMB_DOCS) return;
+    const keep = new Set(thumbOrder.slice(-THUMB_DOCS));
+    for (const d of all) if (!keep.has(d)) fsp.rm(path.join(thumbsDir, d), { recursive: true, force: true }).catch(() => {});
+  }).catch(() => {});
 }
 
 async function cacheImage(local, ext, key) {
@@ -269,6 +605,10 @@ async function cacheImage(local, ext, key) {
       const out = path.join(cacheDir, `${key}.img.png`);
       if (!exists(out)) {
         await fsp.mkdir(cacheDir, { recursive: true });
+        if (native.hasBinary()) {
+          const nr = await native.request({ op: "img_convert", file: local, out, format: "png", maxSide: 0 }, 15000);
+          if (nr?.ok && nr.width > 0) return { path: out, ext: "png", width: nr.width, height: nr.height };
+        }
         const tmp = `${out}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
         let ok = false;
         if (SIPS) { try { await execFileAsync(SIPS, ["-s", "format", "png", local, "--out", tmp], { timeout: 20000 }); ok = exists(tmp) && fs.statSync(tmp).size > 0; } catch {} }
@@ -292,6 +632,8 @@ async function cacheImage(local, ext, key) {
   });
 }
 
+// MARK: - In-Memory LRU Cache
+
 const memCache = new Map();
 const MEM_CACHE_MAX = 64;
 function memGet(k) {
@@ -308,15 +650,24 @@ function memSet(k, value, checkPath = null) {
   return value;
 }
 
-async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = null, isPrewarm = false } = {}) {
+// MARK: - Open & Instant Fast Preview
+
+async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = null, isPrewarm = false, forcePages = false } = {}) {
   const st = await fsp.stat(filePath).catch(() => null);
   if (!st || !st.isFile()) throw new Error("File not found");
   const ext = extOf(filePath);
   const key = keyOverride || keyOf(filePath, st);
-  const memKey = `${key}:s${sheetIdx}:p${page}`;
+  const mtime = Math.floor((st.mtimeMs ?? 0) / 1000);
+  const memKey = `${key}:s${sheetIdx}:p${page}${forcePages ? ":fp" : ""}`;
   const cached = memGet(memKey);
   if (cached) return cached;
   await fsp.mkdir(cacheDir, { recursive: true });
+
+  if (forcePages && (FAST_SHEETS.has(ext) || LEGACY_SHEETS.has(ext))) {
+    const pdf = await officeTo(filePath, ext, key, "pdf", { isPrewarm });
+    const pg = await renderPdfPage(pdf, key, page);
+    return memSet(memKey, { state: "ready", kind: "pages", size: st.size, mtime, ...pg }, pg.path);
+  }
 
   if (FAST_SHEETS.has(ext)) {
     const out = path.join(cacheDir, `${key}.v2.s${sheetIdx}.json`);
@@ -330,7 +681,6 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
         const wb = openXlsxWorkbook(buf);
         data = wb.parseSheet(sheetIdx);
         await atomicWrite(out, JSON.stringify(data));
-        // Background pre-parse sheets 1..min(N, 8) reusing parsed ZIP/sharedStrings/styles!
         if (!isPrewarm && sheetIdx === 0 && wb.sheetCount > 1) {
           const maxPre = Math.min(wb.sheetCount, 8);
           setImmediate(async () => {
@@ -342,17 +692,17 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
           });
         }
       } catch {
-        const htmlPath = await officeTo(filePath, ext, key, "html");
+        const htmlPath = await officeTo(filePath, ext, key, "html", { isPrewarm });
         const parsed = sheetsFromHtml(await fsp.readFile(htmlPath, "utf8"));
         if (parsed.length) {
-          return memSet(memKey, { state: "ready", kind: "sheet", sheets: parsed.map((s, i) => ({ name: s.name, index: i })), loaded: Object.fromEntries(parsed.map((s, i) => [i, s])), sheet: 0, local: filePath, key, ext, size: st.size, lazy: false }, htmlPath);
+          return memSet(memKey, { state: "ready", kind: "sheet", sheets: parsed.map((s, i) => ({ name: s.name, index: i })), loaded: Object.fromEntries(parsed.map((s, i) => [i, s])), sheet: 0, local: filePath, key, ext, size: st.size, mtime, lazy: false }, htmlPath);
         }
-        const pdf = await officeTo(filePath, ext, key, "pdf");
+        const pdf = await officeTo(filePath, ext, key, "pdf", { isPrewarm });
         const pg = await renderPdfPage(pdf, key, 1);
-        return memSet(memKey, { state: "ready", kind: "pages", size: st.size, ...pg }, pg.path);
+        return memSet(memKey, { state: "ready", kind: "pages", size: st.size, mtime, ...pg }, pg.path);
       }
     }
-    return memSet(memKey, { state: "ready", kind: "sheet", sheets: data.sheets, loaded: { [sheetIdx]: data.active }, sheet: sheetIdx, local: filePath, key, ext, size: st.size, lazy: true }, out);
+    return memSet(memKey, { state: "ready", kind: "sheet", sheets: data.sheets, loaded: { [sheetIdx]: data.active }, sheet: sheetIdx, local: filePath, key, ext, size: st.size, mtime, lazy: true }, out);
   }
 
   if (DELIMITED.has(ext)) {
@@ -365,7 +715,7 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
       data = parseDelimitedBuffer(await fsp.readFile(filePath), path.basename(filePath), ext === "tsv" ? "\t" : null);
       await atomicWrite(out, JSON.stringify(data));
     }
-    return memSet(memKey, { state: "ready", kind: "sheet", sheets: data.sheets, loaded: { 0: data.active }, sheet: 0, local: filePath, key, ext, size: st.size, lazy: false }, out);
+    return memSet(memKey, { state: "ready", kind: "sheet", sheets: data.sheets, loaded: { 0: data.active }, sheet: 0, local: filePath, key, ext, size: st.size, mtime, lazy: false }, out);
   }
 
   if (LEGACY_SHEETS.has(ext)) {
@@ -375,38 +725,39 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
       try { parsed = JSON.parse(await fsp.readFile(out, "utf8")); } catch { parsed = null; }
     }
     if (!parsed) {
-      const htmlPath = await officeTo(filePath, ext, key, "html");
+      const htmlPath = await officeTo(filePath, ext, key, "html", { isPrewarm });
       parsed = sheetsFromHtml(await fsp.readFile(htmlPath, "utf8"));
       if (parsed.length) await atomicWrite(out, JSON.stringify(parsed));
     }
     if (!parsed?.length) {
-      const pdf = await officeTo(filePath, ext, key, "pdf");
+      const pdf = await officeTo(filePath, ext, key, "pdf", { isPrewarm });
       const pg = await renderPdfPage(pdf, key, 1);
-      return memSet(memKey, { state: "ready", kind: "pages", size: st.size, ...pg }, pg.path);
+      return memSet(memKey, { state: "ready", kind: "pages", size: st.size, mtime, ...pg }, pg.path);
     }
-    return memSet(memKey, { state: "ready", kind: "sheet", sheets: parsed.map((s, i) => ({ name: s.name, index: i })), loaded: Object.fromEntries(parsed.map((s, i) => [i, s])), sheet: 0, local: filePath, key, ext, size: st.size, lazy: false }, out);
+    return memSet(memKey, { state: "ready", kind: "sheet", sheets: parsed.map((s, i) => ({ name: s.name, index: i })), loaded: Object.fromEntries(parsed.map((s, i) => [i, s])), sheet: 0, local: filePath, key, ext, size: st.size, mtime, lazy: false }, out);
   }
 
   if (IMAGES.has(ext)) {
     if (st.size > IMAGE_LIMIT) throw new Error("Image exceeds 32 MB");
     const res = await cacheImage(filePath, ext, key);
     if (!res || Math.max(res.width, res.height) > IMAGE_SIDE) throw new Error("Cannot read image");
-    return memSet(memKey, { state: "ready", kind: "image", size: st.size, ...res }, res.path);
+    return memSet(memKey, { state: "ready", kind: "image", size: st.size, mtime, ...res }, res.path);
   }
 
   if (ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext)) {
-    const pdf = ext === "pdf" ? filePath : await officeTo(filePath, ext, key, "pdf");
+    const pdf = ext === "pdf" ? filePath : await officeTo(filePath, ext, key, "pdf", { isPrewarm });
     const pg = await renderPdfPage(pdf, key, page);
     if (!isPrewarm && pg.pages > 1 && pg.page === 1) {
       setImmediate(() => { renderPdfPage(pdf, key, 2).catch(() => {}); });
     }
-    return memSet(memKey, { state: "ready", kind: "pages", size: st.size, ...pg }, pg.path);
+    return memSet(memKey, { state: "ready", kind: "pages", size: st.size, mtime, ...pg }, pg.path);
   }
 
   throw new Error(`Unsupported daemon format: .${ext}`);
 }
 
 const FAST_INSTANT_EXTS = new Set(["docx", "docm", "pptx", "pptm", "ppsx", "rtf"]);
+const QL_INSTANT_EXTS = new Set(["doc", "dot", "dotx", "odt", "ppt", "odp", "hwp", "hwpx", "hml"]);
 
 function parseRtfBuffer(buf) {
   const raw = buf.toString("latin1");
@@ -467,23 +818,52 @@ async function fastPreviewDocument(filePath, { keyOverride = null } = {}) {
   const st = await fsp.stat(filePath).catch(() => null);
   if (!st || !st.isFile()) throw new Error("File not found");
   const ext = extOf(filePath);
-  if (!FAST_INSTANT_EXTS.has(ext)) return { state: "unsupported" };
   const key = keyOverride || keyOf(filePath, st);
-  // If exact page 1 is already cached, skip fast text preview so /open returns exact pages immediately.
-  if (exists(path.join(cacheDir, `${key}.p1.png`)) && exists(path.join(cacheDir, `${key}.pages`))) {
-    return { state: "cached" };
+  const mtime = Math.floor((st.mtimeMs ?? 0) / 1000);
+
+  // 1-call cached fast path: if exact Page 1 is already cached, return the final pages payload directly!
+  const memHit = memGet(`${key}:s0:p1`);
+  if (memHit?.state === "ready" && memHit.kind === "pages") return memHit;
+  const cachedPage = findCachedPageFile(key, 1);
+  const pagesFile = path.join(cacheDir, `${key}.pages`);
+  const officePdf = path.join(cacheDir, `${key}.office.pdf`);
+  if (cachedPage && exists(pagesFile) && (ext === "pdf" || exists(officePdf))) {
+    const pages = Number((await fsp.readFile(pagesFile, "utf8").catch(() => "")).trim()) || 0;
+    const sz = pages > 0 ? sizeFromBytes(await fsp.readFile(cachedPage.path), cachedPage.ext) : null;
+    if (sz?.width > 0) {
+      const pdf = ext === "pdf" ? filePath : officePdf;
+      return memSet(`${key}:s0:p1`, { state: "ready", kind: "pages", pdf, key, path: cachedPage.path, ext: cachedPage.ext, page: 1, pages, width: sz.width, height: sz.height, size: st.size, mtime }, cachedPage.path);
+    }
   }
-  const fastKey = `fast:${key}`;
-  const hit = memGet(fastKey);
-  if (hit) return hit;
-  const buf = await fsp.readFile(filePath);
-  const text = ext === "rtf" ? parseRtfBuffer(buf)
-    : (ext === "pptx" || ext === "pptm" || ext === "ppsx") ? parsePptxBuffer(buf)
-    : parseDocxBuffer(buf);
-  return memSet(fastKey, { state: "ready", kind: "markdown", fast: true, upgrading: true, text, key, size: st.size });
+
+  // Instant OOXML / RTF text preview (2-15ms)
+  if (FAST_INSTANT_EXTS.has(ext)) {
+    const fastKey = `fast:${key}`;
+    const hit = memGet(fastKey);
+    if (hit) return hit;
+    const buf = await fsp.readFile(filePath);
+    const text = ext === "rtf" ? parseRtfBuffer(buf)
+      : (ext === "pptx" || ext === "pptm" || ext === "ppsx") ? parsePptxBuffer(buf)
+      : parseDocxBuffer(buf);
+    return memSet(fastKey, { state: "ready", kind: "markdown", fast: true, upgrading: true, text, key, size: st.size, mtime });
+  }
+
+  // Instant native macOS QuickLook visual preview for legacy Office (.doc/.ppt/.odt/.odp/.hwp) (~10-150ms)
+  if (QL_INSTANT_EXTS.has(ext) && native.hasBinary()) {
+    const qlOut = path.join(cacheDir, `${key}.ql.jpg`);
+    const nr = exists(qlOut)
+      ? (() => { const sz = sizeFromBytes(fs.readFileSync(qlOut), "jpg"); return sz?.width > 0 ? { ok: true, path: qlOut, ext: "jpg", width: sz.width, height: sz.height } : null; })()
+      : await native.request({ op: "ql_preview", file: filePath, side: 1600, out: qlOut, format: "jpg", quality: 0.90, timeoutSec: 3.0 }, 4000);
+    if (nr?.ok && nr.width > 0) {
+      return { state: "ready", kind: "image", fast: true, upgrading: true, path: nr.path, ext: "jpg", width: nr.width, height: nr.height, key, size: st.size, mtime };
+    }
+  }
+
+  return { state: "unsupported" };
 }
 
-// Low-priority background prewarm queue (preempted by interactive /open)
+// MARK: - Low-Priority Background Prewarm Queue (Strictly Preempted by Interactive /open)
+
 let activeInteractive = 0;
 let prewarmRunning = false;
 const prewarmQueue = [];
@@ -497,7 +877,7 @@ function isAlreadyCached(filePath) {
     if (FAST_SHEETS.has(ext)) return exists(path.join(cacheDir, `${key}.v2.s0.json`));
     if (DELIMITED.has(ext)) return exists(path.join(cacheDir, `${key}.delim.json`));
     if (LEGACY_SHEETS.has(ext)) return exists(path.join(cacheDir, `${key}.legacy.json`));
-    if (ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext)) return exists(path.join(cacheDir, `${key}.p1.png`)) && exists(path.join(cacheDir, `${key}.pages`));
+    if (ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext)) return Boolean(findCachedPageFile(key, 1)) && exists(path.join(cacheDir, `${key}.pages`));
     return true;
   } catch { return true; }
 }
@@ -529,9 +909,10 @@ async function pumpPrewarm() {
   } finally { prewarmRunning = false; }
 }
 
+// MARK: - HTTP Server & Lifecycle
+
 const token = crypto.randomBytes(24).toString("hex");
 let idleTimer = null;
-let warmBootTimer = null;
 const touchIdle = () => {
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = setTimeout(() => shutdown(0), IDLE_MS);
@@ -539,8 +920,8 @@ const touchIdle = () => {
 };
 
 function shutdown(code = 0) {
-  if (warmBootTimer) { clearTimeout(warmBootTimer); warmBootTimer = null; }
-  try { if (warmLoProc && !warmLoProc.killed) warmLoProc.kill("SIGTERM"); } catch {}
+  preemptPrewarmLo();
+  native.close();
   try { fs.unlinkSync(stateFile); } catch {}
   try { server.close(); } catch {}
   process.exit(code);
@@ -583,7 +964,13 @@ const server = http.createServer(async (req, res) => {
   if (req.headers["x-docview-token"] !== token) return send(401, { error: "Unauthorized" });
   try {
     if (req.method === "GET" && req.url === "/health") {
-      return send(200, { ok: true, pid: process.pid, warmLo: Boolean(warmLoProc), queued: prewarmQueue.length });
+      return send(200, {
+        ok: true,
+        pid: process.pid,
+        native: native.hasBinary(),
+        nativeAlive: Boolean(native.proc && native.proc.exitCode === null),
+        queued: prewarmQueue.length,
+      });
     }
     if (req.method === "POST" && req.url === "/shutdown") {
       send(200, { ok: true });
@@ -595,23 +982,10 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.path !== "string" || !body.path || typeof body.on !== "string" || !body.on) {
         return send(400, { error: "Missing path or on" });
       }
-      const fetched = await fetchRemoteToCache(body.on, body.path, Number(body.limit) || REMOTE_LIMIT);
-      return send(200, { local: fetched.local, key: fetched.key, size: fetched.st.size, mtime: fetched.st.mtimeKey, cached: fetched.cached });
+      const fetched = await fetchRemoteToCache(body.on, body.path, Number(body.limit) || REMOTE_LIMIT, { fresh: Boolean(body.fresh) });
+      return send(200, { local: fetched.local, key: fetched.key, size: fetched.st.size, mtime: fetched.st.mtimeKey, cached: fetched.cached, rtts: fetched.rtts });
     }
     if (req.method === "POST" && req.url === "/fast") {
-      const body = await readJson(req);
-      if (typeof body.path !== "string" || !body.path) return send(400, { error: "Missing path" });
-      let targetPath = body.path;
-      let keyOverride = typeof body.keyOverride === "string" && body.keyOverride ? body.keyOverride : null;
-      if (typeof body.on === "string" && body.on) {
-        const fetched = await fetchRemoteToCache(body.on, body.path);
-        targetPath = fetched.local;
-        keyOverride = keyOverride || fetched.key;
-      }
-      const result = await fastPreviewDocument(targetPath, { keyOverride });
-      return send(200, result);
-    }
-    if (req.method === "POST" && req.url === "/open") {
       const body = await readJson(req);
       if (typeof body.path !== "string" || !body.path) return send(400, { error: "Missing path" });
       activeInteractive++;
@@ -623,13 +997,47 @@ const server = http.createServer(async (req, res) => {
           targetPath = fetched.local;
           keyOverride = keyOverride || fetched.key;
         }
+        const result = await fastPreviewDocument(targetPath, { keyOverride });
+        return send(200, result);
+      } finally { activeInteractive--; }
+    }
+    if (req.method === "POST" && req.url === "/open") {
+      const body = await readJson(req);
+      if (typeof body.path !== "string" || !body.path) return send(400, { error: "Missing path" });
+      activeInteractive++;
+      preemptPrewarmLo();
+      try {
+        let targetPath = body.path;
+        let keyOverride = typeof body.keyOverride === "string" && body.keyOverride ? body.keyOverride : null;
+        if (typeof body.on === "string" && body.on) {
+          const fetched = await fetchRemoteToCache(body.on, body.path, REMOTE_LIMIT, { fresh: Boolean(body.fresh) });
+          targetPath = fetched.local;
+          keyOverride = keyOverride || fetched.key;
+        }
         const result = await openDocument(targetPath, {
           sheetIdx: Number(body.sheetIdx) || 0,
           page: Number(body.page) || 1,
           keyOverride,
+          forcePages: Boolean(body.forcePages),
         });
         return send(200, result);
       } finally { activeInteractive--; }
+    }
+    if (req.method === "POST" && req.url === "/page") {
+      const body = await readJson(req);
+      if (typeof body.pdf !== "string" || !body.pdf || typeof body.key !== "string" || !body.key) {
+        return send(400, { error: "Missing pdf or key" });
+      }
+      const pg = await renderPdfPage(body.pdf, body.key, Number(body.page) || 1);
+      return send(200, pg);
+    }
+    if (req.method === "POST" && req.url === "/thumbs") {
+      const body = await readJson(req);
+      if (typeof body.pdf !== "string" || !body.pdf || typeof body.key !== "string" || !body.key) {
+        return send(400, { error: "Missing pdf or key" });
+      }
+      const list = await renderPdfThumbs(body.pdf, body.key, Number(body.max) || THUMB_MAX);
+      return send(200, { thumbs: list });
     }
     if (req.method === "POST" && req.url === "/prewarm") {
       const body = await readJson(req);
@@ -680,11 +1088,7 @@ server.listen(0, "127.0.0.1", async () => {
   await fsp.writeFile(tmp, JSON.stringify({ v: 1, pid: process.pid, port, token }), { mode: 0o600 });
   await fsp.rename(tmp, stateFile);
   touchIdle();
-  if (SOFFICE && !process.env.DOCVIEW_NO_EAGER_LO) {
-    warmBootTimer = setTimeout(() => {
-      warmBootTimer = null;
-      ensureLoSetup().then(() => ensureWarmSoffice()).catch(() => {});
-    }, 2500);
-    warmBootTimer.unref?.();
-  }
+  // Proactively warm persistent native Swift worker (27ms) or compile in background if absent
+  if (native.hasBinary()) native.spawnWorker();
+  else native.ensureCompiledBackground();
 });

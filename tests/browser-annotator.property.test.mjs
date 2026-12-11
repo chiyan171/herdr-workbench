@@ -249,3 +249,322 @@ test("BA7: buildCompatPatchScript & annotator-daemon GET/POST /compat persist pr
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// Helper: deterministic PRNG + lightweight DOM VM harness for BA8/BA10
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function makeDomEnv({ isChild = false, selects = [] } = {}) {
+  const listeners = []; // { target, type, fn, passive, active }
+  const observers = []; // { cb, connected }
+  let getComputedStyleCalls = 0;
+
+  function makeEventTarget(name) {
+    return {
+      _name: name,
+      addEventListener(type, fn, opts) {
+        const passive = typeof opts === "object" ? opts?.passive : undefined;
+        const rec = { target: name, type, fn, passive, active: true };
+        listeners.push(rec);
+        const sig = typeof opts === "object" ? opts?.signal : null;
+        if (sig) {
+          if (sig.aborted) { rec.active = false; return; }
+          sig.addEventListener("abort", () => { rec.active = false; }, { once: true });
+        }
+      },
+      removeEventListener(type, fn) {
+        for (const r of listeners) if (r.target === name && r.type === type && r.fn === fn) r.active = false;
+      },
+      dispatch(type, ev = {}) {
+        for (const r of listeners) if (r.active && r.target === name && r.type === type) r.fn(ev);
+      },
+    };
+  }
+
+  function makeEl(tag, cls = "", extra = {}) {
+    const attrs = new Map();
+    const classSet = new Set(cls ? cls.split(/\s+/).filter(Boolean) : []);
+    const el = {
+      ...makeEventTarget(tag),
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      id: "",
+      className: cls,
+      style: { display: "", cssText: "", left: "", top: "", width: "", height: "" },
+      children: [],
+      textContent: "",
+      value: "",
+      firstChild: null,
+      classList: {
+        toggle(c, on) { if (on) classSet.add(c); else classSet.delete(c); },
+        contains(c) { return classSet.has(c); },
+        [Symbol.iterator]() { return classSet[Symbol.iterator](); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(c) { this.children.push(c); this.firstChild = this.children[0] || null; return c; },
+      remove() {},
+      querySelector(sel) {
+        if (sel === ".draw-canvas") return canvasEl;
+        return namedEls[sel] || makeEl("div");
+      },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 40 }; },
+      ...extra,
+    };
+    return el;
+  }
+
+  const canvasEl = makeEl("canvas", "draw-canvas", { getContext: () => ({ clearRect() {}, drawImage() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, closePath() {}, fill() {}, strokeRect() {}, fillText() {} }) });
+  const namedEls = {
+    ".hover-box": makeEl("div", "hover-box"),
+    ".hover-tag": makeEl("div", "hover-tag"),
+    ".pins": makeEl("div", "pins"),
+    ".panel": makeEl("div", "panel"),
+    ".plist": makeEl("div", "plist"),
+    ".hlist": makeEl("div", "hlist"),
+    ".pfoot": makeEl("div", "pfoot"),
+    ".cnt": makeEl("span", "cnt"),
+    ".agent-sel": makeEl("select", "agent-sel"),
+    ".global-note": makeEl("textarea", "global-note"),
+    ".status": makeEl("div", "status"),
+    ".canvas-wrap": makeEl("div", "canvas-wrap"),
+    ".draw-canvas": canvasEl,
+    ".text-pop": makeEl("div", "text-pop"),
+    ".text-pop-input": makeEl("input", "text-pop-input"),
+    ".color-pick": makeEl("input", "color-pick"),
+  };
+
+  let shadowRoot = null;
+  const hostEl = makeEl("div", "", {
+    attachShadow() {
+      shadowRoot = makeEl("shadow-root", "", {
+        adoptedStyleSheets: [],
+        querySelector: (s) => namedEls[s] || makeEl("div"),
+        querySelectorAll: () => [],
+      });
+      return shadowRoot;
+    },
+  });
+
+  const headEl = makeEl("head");
+  const docEl = makeEl("html");
+  const styleNodes = new Map();
+  const doc = {
+    ...makeEventTarget("document"),
+    readyState: "complete",
+    title: "Test Page",
+    head: headEl,
+    documentElement: docEl,
+    createElement(tag) {
+      if (tag === "div" && !shadowRoot) return hostEl;
+      const el = makeEl(tag);
+      if (tag === "style") {
+        let _id = "";
+        Object.defineProperty(el, "id", {
+          get: () => _id,
+          set: (v) => { _id = v; styleNodes.set(v, el); },
+        });
+      }
+      return el;
+    },
+    getElementById(id) { return styleNodes.get(id) || null; },
+    getElementsByTagName(tag) { return tag.toLowerCase() === "select" ? selects : []; },
+    querySelector(sel) { return sel === "select" ? (selects[0] || null) : null; },
+    querySelectorAll(sel) {
+      if (sel === "select") return selects;
+      if (sel === "#__herdr_annotator_host") return shadowRoot ? [hostEl] : [];
+      return [];
+    },
+    elementFromPoint() { return makeEl("p"); },
+  };
+
+  const bridgeCalls = [];
+  const win = {
+    ...makeEventTarget("window"),
+    innerWidth: 1440,
+    innerHeight: 900,
+    location: { href: "http://127.0.0.1:3425/a/demo/" },
+    document: doc,
+    CSSStyleSheet: class { replaceSync(t) { this.cssText = t; } },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; this.connected = false; observers.push(this); }
+      observe() { this.connected = true; }
+      disconnect() { this.connected = false; }
+    },
+    AbortController,
+    getComputedStyle(el) {
+      getComputedStyleCalls++;
+      return el._computedStyle || { backgroundImage: "none", paddingRight: "8px", color: "#000", backgroundColor: "#fff", fontSize: "13px", display: "block", padding: "0", margin: "0" };
+    },
+    __herdrAnnotatorBridge: (payload) => bridgeCalls.push(JSON.parse(payload)),
+    postMessage() {},
+  };
+  win.top = isChild ? { postMessage() {} } : win;
+
+  return {
+    win, doc, listeners, observers, namedEls, bridgeCalls,
+    getComputedStyleCalls: () => getComputedStyleCalls,
+    activeCount: (target, type, passiveFilter = null) => listeners.filter((r) =>
+      r.active && r.target === target && r.type === type && (passiveFilter === null || r.passive === passiveFilter)
+    ).length,
+    connectedObservers: () => observers.filter((o) => o.connected).length,
+    clickRootBtn(attrs) {
+      const btn = makeEl("button");
+      for (const [k, v] of Object.entries(attrs)) btn.setAttribute(k, v);
+      btn.closest = (s) => (s === "button" ? btn : null);
+      shadowRoot.dispatch("click", { target: btn });
+    },
+  };
+}
+
+test("BA8 [INV-1/INV-2]: zero passive:false wheel listeners & zero iframe MutationObserver when annotator is closed/idle (200-step state-machine fuzz)", async () => {
+  const vm = await import("node:vm");
+  const { OVERLAY_SCRIPT, CHILD_FRAME_PICKER_SCRIPT } = await import("../overlay/mods/browser-annotator/annotator-overlay.js");
+
+  // 1. Top frame invariant
+  const topEnv = makeDomEnv({ isChild: false });
+  vm.runInNewContext(OVERLAY_SCRIPT, {
+    window: topEnv.win,
+    document: topEnv.doc,
+    location: topEnv.win.location,
+    CSSStyleSheet: topEnv.win.CSSStyleSheet,
+    MutationObserver: topEnv.win.MutationObserver,
+    AbortController,
+    getComputedStyle: topEnv.win.getComputedStyle,
+    setTimeout: () => 0, clearTimeout: () => {}, requestAnimationFrame: (fn) => fn(),
+  });
+
+  // Immediately after mount (collapsed): MUST have 0 wheel listeners, 0 mousemove listeners, 0 connected MutationObservers
+  assert.equal(topEnv.activeCount("document", "wheel"), 0, "collapsed overlay MUST NOT attach any wheel listener");
+  assert.equal(topEnv.activeCount("document", "mousemove"), 0, "collapsed overlay MUST NOT attach mousemove capture listener");
+  assert.equal(topEnv.connectedObservers(), 0, "collapsed overlay MUST NOT keep MutationObserver running");
+
+  // 200-step randomized fuzz across visibility + mode transitions
+  const rnd = mulberry32(0xBA82026);
+  let open = false, hidden = false, mode = "inspect";
+  for (let step = 0; step < 200; step++) {
+    const r = rnd();
+    if (r < 0.25) { topEnv.win.__herdrAnnotatorSetVisibility("expand"); open = true; hidden = false; }
+    else if (r < 0.5) { topEnv.win.__herdrAnnotatorSetVisibility("collapse"); open = false; hidden = false; }
+    else if (r < 0.65) { topEnv.win.__herdrAnnotatorSetVisibility("hide"); open = false; hidden = true; }
+    else if (r < 0.8) { topEnv.clickRootBtn({ "data-mode": "idle" }); mode = "idle"; }
+    else { topEnv.clickRootBtn({ "data-mode": "inspect" }); mode = "inspect"; }
+
+    const expectInspect = !hidden && open && mode === "inspect";
+    assert.equal(
+      topEnv.activeCount("document", "wheel"),
+      expectInspect ? 1 : 0,
+      `step ${step}: wheel listener count mismatch (open=${open}, hidden=${hidden}, mode=${mode})`,
+    );
+    assert.equal(
+      topEnv.activeCount("document", "mousemove"),
+      expectInspect ? 1 : 0,
+      `step ${step}: mousemove listener count mismatch`,
+    );
+    assert.equal(
+      topEnv.connectedObservers(),
+      expectInspect ? 1 : 0,
+      `step ${step}: iframe MutationObserver must only run while inspecting`,
+    );
+  }
+  topEnv.win.__herdrAnnotatorCleanup();
+  assert.equal(topEnv.activeCount("document", "wheel"), 0);
+
+  // 2. Child frame picker invariant
+  const childEnv = makeDomEnv({ isChild: true });
+  vm.runInNewContext(CHILD_FRAME_PICKER_SCRIPT, {
+    window: childEnv.win,
+    document: childEnv.doc,
+    AbortController,
+    getComputedStyle: childEnv.win.getComputedStyle,
+  });
+  assert.equal(childEnv.activeCount("document", "wheel"), 0, "inactive child picker MUST NOT attach wheel listener");
+  assert.equal(childEnv.activeCount("document", "mousemove"), 0, "inactive child picker MUST NOT attach mousemove listener");
+
+  for (let step = 0; step < 100; step++) {
+    const active = rnd() < 0.5;
+    childEnv.win.dispatch("message", { data: { __herdrInspectState: active } });
+    assert.equal(childEnv.activeCount("document", "wheel"), active ? 1 : 0, `child step ${step} wheel mismatch`);
+    assert.equal(childEnv.activeCount("document", "mousemove"), active ? 1 : 0, `child step ${step} mousemove mismatch`);
+  }
+  childEnv.win.__herdrChildPickerCleanup();
+  assert.equal(childEnv.activeCount("document", "wheel"), 0);
+});
+
+test("BA9 [INV-3]: OVERLAY_SCRIPT HTML templates contain zero inline style=\"...\" attributes (prevents nonce-CSP error storm)", async () => {
+  const { OVERLAY_SCRIPT } = await import("../overlay/mods/browser-annotator/annotator-overlay.js");
+  // Any HTML attribute `style="` inside innerHTML triggers style-src-attr CSP errors on Magpie Artifacts
+  const inlineStyleAttrs = [...OVERLAY_SCRIPT.matchAll(/<[a-z][^>]*\bstyle\s*=\s*["']/gi)];
+  assert.equal(inlineStyleAttrs.length, 0, `Found ${inlineStyleAttrs.length} inline style="..." HTML attrs that trigger nonce-CSP violations: ${inlineStyleAttrs.map((m) => m[0]).slice(0, 3).join(", ")}`);
+});
+
+test("BA10 [INV-4/INV-5]: buildCompatPatchScript does 0 getComputedStyle calls on select-free pages, marks custom selects, and supports Alt+A lazy mount", async () => {
+  const vm = await import("node:vm");
+  const { buildCompatPatchScript } = await import("../overlay/mods/browser-annotator/annotator-daemon.mjs");
+  const script = buildCompatPatchScript({ layoutFix: true, viewportPreset: "auto" });
+
+  // 1. Select-free page + 500 non-select DOM mutations -> 0 getComputedStyle calls!
+  const env = makeDomEnv({ selects: [] });
+  const scheduled = [];
+  vm.runInNewContext(script, {
+    window: env.win,
+    document: env.doc,
+    MutationObserver: env.win.MutationObserver,
+    getComputedStyle: env.win.getComputedStyle,
+    setTimeout: (fn) => { scheduled.push(fn); return scheduled.length; },
+    clearTimeout: () => {},
+  });
+  assert.equal(env.getComputedStyleCalls(), 0, "must not call getComputedStyle when page has 0 <select> elements");
+  for (let i = 0; i < 500; i++) {
+    for (const obs of env.observers) {
+      if (obs.connected) obs.cb([{ addedNodes: [{ nodeType: 1, tagName: "DIV", querySelector: () => null }] }]);
+    }
+  }
+  while (scheduled.length) scheduled.shift()();
+  assert.equal(env.getComputedStyleCalls(), 0, "500 non-select mutations must cause 0 getComputedStyle calls");
+
+  // 2. Alt+A when overlay is not yet mounted triggers lazy_expand via bridge
+  env.doc.dispatch("keydown", { altKey: true, ctrlKey: false, metaKey: false, code: "KeyA", preventDefault() {} });
+  assert.ok(env.bridgeCalls.some((c) => c.action === "lazy_expand"), "Alt+A before overlay mount must request lazy_expand");
+
+  // 3. Page WITH a custom-styled <select> -> marks data-herdr-custom-select="1"
+  const customSel = {
+    tagName: "SELECT",
+    nodeType: 1,
+    _attrs: new Map(),
+    _computedStyle: { backgroundImage: "none", paddingRight: "28px" },
+    setAttribute(k, v) { this._attrs.set(k, v); },
+    removeAttribute(k) { this._attrs.delete(k); },
+    getAttribute(k) { return this._attrs.get(k) ?? null; },
+  };
+  const env2 = makeDomEnv({ selects: [customSel] });
+  vm.runInNewContext(script, {
+    window: env2.win,
+    document: env2.doc,
+    MutationObserver: env2.win.MutationObserver,
+    getComputedStyle: env2.win.getComputedStyle,
+    setTimeout: (fn) => { fn(); return 1; },
+    clearTimeout: () => {},
+  });
+  assert.equal(customSel.getAttribute("data-herdr-custom-select"), "1");
+});
+
+test("BA11 [INV-4/INV-6]: annotator-daemon uses lazy auto-attach (no eager overlay inject) & mtime-cached discovery", async () => {
+  const src = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/browser-annotator/annotator-daemon.mjs"),
+    "utf8",
+  );
+  // Structural contract: autoAttachPass calls attachTarget with mountOverlay: false (or expand: false without eager OVERLAY_SCRIPT)
+  assert.ok(src.includes("lazy_expand"), "annotator-daemon must handle lazy_expand from lightweight bootstrap");
+  assert.ok(src.includes("mountOverlay"), "attachTarget must separate lightweight compat attach from on-demand overlay mount");
+  assert.ok(!/autoAttachMs\s*=\s*500\b/.test(src), "autoAttachMs must not hammer SQLite/HTTP every 500ms");
+});

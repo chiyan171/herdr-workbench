@@ -34,7 +34,8 @@ export function buildCompatPatchScript(prefs = {}) {
     const STYLE_ID = "__herdr-tb-compat-style";
     const ATTR = "data-herdr-custom-select";
     function markCustomSelects(enabled) {
-      const list = document.querySelectorAll("select");
+      const list = document.getElementsByTagName ? document.getElementsByTagName("select") : document.querySelectorAll("select");
+      if (!list || !list.length) return;
       for (let i = 0; i < list.length; i++) {
         const el = list[i];
         if (!enabled) { el.removeAttribute(ATTR); continue; }
@@ -75,15 +76,36 @@ export function buildCompatPatchScript(prefs = {}) {
       markCustomSelects(c.layoutFix !== false);
     }
     window.__herdrTbCompatApply = apply;
+    if (!window.__herdrLazyKeyBound) {
+      window.__herdrLazyKeyBound = true;
+      document.addEventListener("keydown", (ev) => {
+        if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.code !== "KeyA") return;
+        if (window.__herdrAnnotatorSetVisibility) return;
+        ev.preventDefault();
+        if (window === window.top && typeof window.__herdrAnnotatorBridge === "function") {
+          try { window.__herdrAnnotatorBridge(JSON.stringify({ reqId: "lazy", action: "lazy_expand", payload: {} })); } catch {}
+        } else if (window !== window.top) {
+          try { window.top.postMessage({ __herdrChildPick: "shortcut", key: "AltA" }, "*"); } catch {}
+        }
+      }, true);
+    }
     if (!window.__herdrTbCompatObserver && typeof MutationObserver === "function") {
       let tm = null;
-      const obs = new MutationObserver(() => {
+      const obs = new MutationObserver((muts) => {
         if (tm) return;
-        tm = setTimeout(() => {
-          tm = null;
-          const cur = window.__herdrTbCompatPrefs;
-          if (cur && cur.layoutFix !== false) markCustomSelects(true);
-        }, 80);
+        const cur = window.__herdrTbCompatPrefs;
+        if (!cur || cur.layoutFix === false) return;
+        let hasSelect = false;
+        for (let i = 0; i < muts.length && !hasSelect; i++) {
+          const added = muts[i]?.addedNodes;
+          if (!added) continue;
+          for (let j = 0; j < added.length; j++) {
+            const n = added[j];
+            if (n?.nodeType === 1 && (n.tagName === "SELECT" || n.querySelector?.("select"))) { hasSelect = true; break; }
+          }
+        }
+        if (!hasSelect) return;
+        tm = setTimeout(() => { tm = null; markCustomSelects(true); }, 80);
       });
       const startObs = () => {
         if (document.documentElement) obs.observe(document.documentElement, { childList: true, subtree: true });
@@ -124,29 +146,48 @@ function findDbFiles(homeDir = HOME) {
   return out;
 }
 
-async function discoverCdpPorts(homeDir = HOME) {
+const dbPortsCache = new Map(); // dbFile -> { sig, rows: [{ pid, port }] }
+let sqliteModCache = undefined;
+
+async function discoverCdpPorts(homeDir = HOME, { fresh = false } = {}) {
   const ports = new Set();
-  let sqliteMod = null;
-  try { sqliteMod = await import("node:sqlite"); } catch { return []; }
+  if (sqliteModCache === undefined) {
+    try { sqliteModCache = await import("node:sqlite"); } catch { sqliteModCache = null; }
+  }
+  if (!sqliteModCache) return [];
   for (const dbFile of findDbFiles(homeDir)) {
-    let db = null;
+    let sig = "";
     try {
-      db = new sqliteMod.DatabaseSync(dbFile, { readOnly: true });
-      const rows = db.prepare("SELECT pid, cdp_port FROM instances WHERE cdp_port IS NOT NULL").all();
-      for (const r of rows) {
-        const pid = Number(r.pid), port = Number(r.cdp_port);
-        if (!port || port < 1024 || port > 65535) continue;
-        try { process.kill(pid, 0); ports.add(port); } catch {}
+      const st = fs.statSync(dbFile);
+      let walMt = 0;
+      try { walMt = fs.statSync(`${dbFile}-wal`).mtimeMs; } catch {}
+      sig = `${st.mtimeMs}:${st.size}:${walMt}`;
+    } catch { continue; }
+    let cached = !fresh ? dbPortsCache.get(dbFile) : null;
+    if (!cached || cached.sig !== sig) {
+      let db = null;
+      const rows = [];
+      try {
+        db = new sqliteModCache.DatabaseSync(dbFile, { readOnly: true });
+        for (const r of db.prepare("SELECT pid, cdp_port FROM instances WHERE cdp_port IS NOT NULL").all()) {
+          const pid = Number(r.pid), port = Number(r.cdp_port);
+          if (port >= 1024 && port <= 65535 && Number.isInteger(pid) && pid > 0) rows.push({ pid, port });
+        }
+      } catch {} finally {
+        try { db?.close(); } catch {}
       }
-    } catch {} finally {
-      try { db?.close(); } catch {}
+      cached = { sig, rows };
+      dbPortsCache.set(dbFile, cached);
+    }
+    for (const r of cached.rows) {
+      try { process.kill(r.pid, 0); ports.add(r.port); } catch {}
     }
   }
   return [...ports];
 }
 
-async function listCdpTargets(homeDir = HOME) {
-  const ports = await discoverCdpPorts(homeDir);
+async function listCdpTargets(homeDir = HOME, { fresh = false } = {}) {
+  const ports = await discoverCdpPorts(homeDir, { fresh });
   const targets = [];
   await Promise.all(ports.map(async (port) => {
     try {
@@ -268,7 +309,7 @@ export async function createAnnotatorDaemon({
   dataRoot,
   homeDir = HOME,
   disableAutoAttach = false,
-  autoAttachMs = 500,
+  autoAttachMs = 1500,
 } = {}) {
   const capturesDir = path.join(dataRoot, "captures");
   const historyFile = path.join(dataRoot, "history.jsonl");
@@ -359,15 +400,18 @@ export async function createAnnotatorDaemon({
     return rec;
   }
 
-  async function attachTarget(target, { expand = false } = {}) {
+  async function attachTarget(target, { expand = false, mountOverlay = expand } = {}) {
     const prev = attached.get(target.id);
     if (prev && prev.ws.readyState === 1) {
-      const check = await prev.send("Runtime.evaluate", { expression: `(window.__herdrAnnotatorMountedVersion || 0) >= ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
-      if (!check?.result?.value) {
-        await prev.send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
+      if (mountOverlay) {
+        prev.overlayMounted = true;
+        const check = await prev.send("Runtime.evaluate", { expression: `(window.__herdrAnnotatorMountedVersion || 0) >= ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
+        if (!check?.result?.value) {
+          await prev.send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
+        }
       }
       if (expand) await prev.send("Runtime.evaluate", { expression: "window.__herdrAnnotatorSetVisibility?.('expand')" }).catch(() => {});
-      return { attached: true, targetId: target.id };
+      return { attached: true, targetId: target.id, overlayMounted: Boolean(prev.overlayMounted) };
     }
     const ws = new WebSocket(target.wsUrl);
     await new Promise((res, rej) => {
@@ -383,6 +427,7 @@ export async function createAnnotatorDaemon({
       ws.send(JSON.stringify({ id, method, params }));
     });
     let mainFrameId = null;
+    const sessRecord = { ws, send, overlayMounted: Boolean(mountOverlay), close: () => { try { ws.close(); } catch {} } };
     ws.addEventListener("message", async (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
@@ -395,8 +440,10 @@ export async function createAnnotatorDaemon({
         const ctx = msg.params?.context;
         const fid = ctx?.auxData?.frameId;
         if (fid && ctx?.auxData?.isDefault && mainFrameId && fid !== mainFrameId) {
-          send("Runtime.evaluate", { contextId: ctx.id, expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
           send("Runtime.evaluate", { contextId: ctx.id, expression: buildCompatPatchScript(getWebPrefs()) }).catch(() => {});
+          if (sessRecord.overlayMounted) {
+            send("Runtime.evaluate", { contextId: ctx.id, expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+          }
         }
         return;
       }
@@ -406,12 +453,12 @@ export async function createAnnotatorDaemon({
           setTimeout(() => {
             if (ws.readyState === 1) {
               send("Runtime.evaluate", { expression: buildCompatPatchScript(getWebPrefs()) }).catch(() => {});
-              if (!hiddenTargets.has(target.id)) {
+              if (sessRecord.overlayMounted && !hiddenTargets.has(target.id)) {
                 send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
               }
             }
           }, 120);
-        } else {
+        } else if (sessRecord.overlayMounted) {
           setTimeout(() => {
             if (ws.readyState === 1) send("Runtime.evaluate", { expression: "window.__herdrAnnotatorScanIframes?.()" }).catch(() => {});
           }, 120);
@@ -425,7 +472,15 @@ export async function createAnnotatorDaemon({
           expression: `window.__herdrAnnotatorReply?.(${JSON.stringify(JSON.stringify({ reqId: req.reqId, data, error }))})`,
         }).catch(() => {});
         try {
-          if (req.action === "list_agents") {
+          if (req.action === "lazy_expand") {
+            hiddenTargets.delete(target.id);
+            sessRecord.overlayMounted = true;
+            const frames = (await listCdpTargets(homeDir, { fresh: true })).filter((t) => t.type === "iframe");
+            for (const f of frames) await attachChildFrameTarget(f, { mountOverlay: true }).catch(() => {});
+            await send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
+            await send("Runtime.evaluate", { expression: "window.__herdrAnnotatorSetVisibility?.('expand')" }).catch(() => {});
+            await reply({ ok: true });
+          } else if (req.action === "list_agents") {
             await reply(listLiveAgents());
           } else if (req.action === "capture_viewport") {
             const cap = await send("Page.captureScreenshot", { format: "png" });
@@ -468,23 +523,27 @@ export async function createAnnotatorDaemon({
     await send("Runtime.addBinding", { name: "__herdrAnnotatorBridge" });
     const compatScript = buildCompatPatchScript(getWebPrefs());
     await send("Page.addScriptToEvaluateOnNewDocument", { source: compatScript });
-    await send("Page.addScriptToEvaluateOnNewDocument", { source: OVERLAY_SCRIPT });
     await send("Runtime.evaluate", { expression: compatScript });
-    await send("Runtime.evaluate", { expression: OVERLAY_SCRIPT });
-    if (expand) await send("Runtime.evaluate", { expression: "window.__herdrAnnotatorSetVisibility?.('expand')" }).catch(() => {});
+    if (mountOverlay) {
+      await send("Runtime.evaluate", { expression: OVERLAY_SCRIPT });
+      if (expand) await send("Runtime.evaluate", { expression: "window.__herdrAnnotatorSetVisibility?.('expand')" }).catch(() => {});
+    }
 
-    attached.set(target.id, { ws, send, close: () => { try { ws.close(); } catch {} } });
-    return { attached: true, targetId: target.id };
+    attached.set(target.id, sessRecord);
+    return { attached: true, targetId: target.id, overlayMounted: Boolean(mountOverlay) };
   }
 
-  async function attachChildFrameTarget(target) {
+  async function attachChildFrameTarget(target, { mountOverlay = false } = {}) {
     const prev = attachedFrames.get(target.id);
     if (prev && prev.ws.readyState === 1) {
-      const check = await prev.send("Runtime.evaluate", { expression: `(window.__herdrChildPickerVersion || 0) >= ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
-      if (!check?.result?.value) {
-        await prev.send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+      if (mountOverlay) {
+        prev.overlayMounted = true;
+        const check = await prev.send("Runtime.evaluate", { expression: `(window.__herdrChildPickerVersion || 0) >= ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
+        if (!check?.result?.value) {
+          await prev.send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+        }
       }
-      return { attached: true, targetId: target.id, type: "iframe" };
+      return { attached: true, targetId: target.id, type: "iframe", overlayMounted: Boolean(prev.overlayMounted) };
     }
     const ws = new WebSocket(target.wsUrl);
     await new Promise((res, rej) => {
@@ -499,6 +558,7 @@ export async function createAnnotatorDaemon({
       pend.set(id, { res, rej });
       ws.send(JSON.stringify({ id, method, params }));
     });
+    const frameRecord = { ws, send, overlayMounted: Boolean(mountOverlay), close: () => { try { ws.close(); } catch {} } };
     ws.addEventListener("message", (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
@@ -511,7 +571,9 @@ export async function createAnnotatorDaemon({
         setTimeout(() => {
           if (ws.readyState === 1) {
             send("Runtime.evaluate", { expression: buildCompatPatchScript(getWebPrefs()) }).catch(() => {});
-            send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+            if (frameRecord.overlayMounted) {
+              send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+            }
           }
         }, 120);
       }
@@ -523,12 +585,13 @@ export async function createAnnotatorDaemon({
     await send("Page.setBypassCSP", { enabled: true }).catch(() => {});
     const compatScript = buildCompatPatchScript(getWebPrefs());
     await send("Page.addScriptToEvaluateOnNewDocument", { source: compatScript });
-    await send("Page.addScriptToEvaluateOnNewDocument", { source: CHILD_FRAME_PICKER_SCRIPT });
     await send("Runtime.evaluate", { expression: compatScript });
-    await send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT });
+    if (mountOverlay) {
+      await send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT });
+    }
 
-    attachedFrames.set(target.id, { ws, send, close: () => { try { ws.close(); } catch {} } });
-    return { attached: true, targetId: target.id, type: "iframe" };
+    attachedFrames.set(target.id, frameRecord);
+    return { attached: true, targetId: target.id, type: "iframe", overlayMounted: Boolean(mountOverlay) };
   }
 
   async function autoAttachPass() {
@@ -538,11 +601,11 @@ export async function createAnnotatorDaemon({
       const targets = await listCdpTargets(homeDir);
       for (const t of targets) {
         if (t.type === "iframe") {
-          if (!attachedFrames.has(t.id)) await attachChildFrameTarget(t).catch(() => {});
+          if (!attachedFrames.has(t.id)) await attachChildFrameTarget(t, { mountOverlay: false }).catch(() => {});
           continue;
         }
         if (hiddenTargets.has(t.id) || attached.has(t.id)) continue;
-        await attachTarget(t, { expand: false }).catch(() => {});
+        await attachTarget(t, { expand: false, mountOverlay: false }).catch(() => {});
       }
     } catch {} finally { scanning = false; }
   }
@@ -565,7 +628,7 @@ export async function createAnnotatorDaemon({
         return sendJson(200, { ok: true, pid: process.pid, version: OVERLAY_VERSION, attached: attached.size, attachedFrames: attachedFrames.size });
       }
       if (req.method === "GET" && u.pathname === "/tabs") {
-        const tabs = (await listCdpTargets(homeDir)).filter((t) => t.type === "page").map((t) => ({ ...t, attached: attached.has(t.id) }));
+        const tabs = (await listCdpTargets(homeDir, { fresh: true })).filter((t) => t.type === "page").map((t) => ({ ...t, attached: attached.has(t.id) }));
         return sendJson(200, { ok: true, tabs });
       }
       if (req.method === "GET" && u.pathname === "/agents") {
@@ -584,7 +647,7 @@ export async function createAnnotatorDaemon({
         return sendJson(200, { ok: true, prefs: next, applied });
       }
       if (req.method === "POST" && u.pathname === "/attach") {
-        const allTargets = await listCdpTargets(homeDir);
+        const allTargets = await listCdpTargets(homeDir, { fresh: true });
         const tabs = allTargets.filter((t) => t.type === "page");
         const frames = allTargets.filter((t) => t.type === "iframe");
         const matchUrl = String(body.urlMatch || "");
@@ -595,8 +658,8 @@ export async function createAnnotatorDaemon({
           ?? tabs[0];
         if (!target) return sendJson(404, { error: "未找到运行中的浏览器标签页，请先打开网页或 HTML" });
         hiddenTargets.delete(target.id);
-        for (const f of frames) await attachChildFrameTarget(f).catch(() => {});
-        const out = await attachTarget(target, { expand: body.expand !== false });
+        for (const f of frames) await attachChildFrameTarget(f, { mountOverlay: true }).catch(() => {});
+        const out = await attachTarget(target, { expand: body.expand !== false, mountOverlay: true });
         return sendJson(200, { ok: true, ...out, url: target.url, title: target.title });
       }
       if (req.method === "POST" && u.pathname === "/visibility") {
@@ -604,7 +667,7 @@ export async function createAnnotatorDaemon({
         if (!["expand", "collapse", "hide", "toggle"].includes(mode)) {
           return sendJson(400, { error: `Invalid visibility mode: ${mode}` });
         }
-        const allTargets = await listCdpTargets(homeDir);
+        const allTargets = await listCdpTargets(homeDir, { fresh: true });
         const tabs = allTargets.filter((t) => t.type === "page");
         const frames = allTargets.filter((t) => t.type === "iframe");
         const matchText = String(body.urlMatch || "");
@@ -632,8 +695,8 @@ export async function createAnnotatorDaemon({
           return sendJson(200, { ok: true, mode, targetId: target.id, hidden: true, url: target.url, title: target.title });
         }
         hiddenTargets.delete(target.id);
-        for (const f of frames) await attachChildFrameTarget(f).catch(() => {});
-        await attachTarget(target, { expand: mode === "expand" });
+        for (const f of frames) await attachChildFrameTarget(f, { mountOverlay: true }).catch(() => {});
+        await attachTarget(target, { expand: mode === "expand", mountOverlay: true });
         const sess = attached.get(target.id);
         if (sess && sess.ws.readyState === 1) {
           await sess.send("Runtime.evaluate", { expression: `window.__herdrAnnotatorSetVisibility?.(${JSON.stringify(mode)})` }).catch(() => {});
@@ -641,10 +704,10 @@ export async function createAnnotatorDaemon({
         return sendJson(200, { ok: true, mode, targetId: target.id, hidden: false, url: target.url, title: target.title });
       }
       if (req.method === "POST" && u.pathname === "/capture") {
-        const tabs = (await listCdpTargets(homeDir)).filter((t) => t.type === "page");
+        const tabs = (await listCdpTargets(homeDir, { fresh: true })).filter((t) => t.type === "page");
         const target = tabs.find((t) => t.id === body.targetId) ?? tabs[0];
         if (!target) return sendJson(404, { error: "未找到可截图的浏览器标签页" });
-        await attachTarget(target);
+        await attachTarget(target, { mountOverlay: false });
         const sess = attached.get(target.id);
         const cap = await sess.send("Page.captureScreenshot", { format: "png" });
         const screenshotPath = saveBase64Png(capturesDir, cap.data);

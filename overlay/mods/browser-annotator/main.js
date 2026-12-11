@@ -9,7 +9,7 @@ import {
   v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
-  appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, settings, spaces, theme, window as app,
+  appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, settings, shared, spaces, theme, window as app,
 } from "herdr";
 import { readFile, unlink } from "fs/promises";
 import { normalizeTargetUrl } from "./annotator-core.js";
@@ -190,6 +190,14 @@ export default class BrowserAnnotator extends View {
     if (!norm) return;
     const tabName = norm.target.replace(/^https?:\/\//, "").slice(0, 32);
     cx.spawn(async (cx) => {
+      const eng = String(shared("web.engine") || "auto");
+      const canNative = (app()?.platform ?? "macos") === "macos" && eng !== "terminal-browser" && eng !== "external"
+        && await exec("sh", ["-c", '[ -x "$1" ] || ([ -f "$2" ] && (command -v swiftc >/dev/null 2>&1 || [ -x /usr/bin/swiftc ]))', "ba-wv", `${appHome()}/data/web-viewer/herdr-webview`, `${appHome()}/mods/web-viewer/native/herdr-webview.swift`], { timeout: 1500 }).then((r) => r.code === 0, () => false);
+      if (canNative) {
+        const wProps = norm.kind === "file" ? { file: norm.target } : { url: norm.target };
+        run("tab.new", { name: `🌐 ${tabName}`, space: sp?.id, mod: "web-viewer", props: wProps });
+        return;
+      }
       const tbRes = await exec("sh", ["-c", 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1'], { timeout: 2000 }).catch(() => null);
       const tbBin = tbRes?.code === 0 ? tbRes.stdout.trim() : "";
       if (tbBin) {

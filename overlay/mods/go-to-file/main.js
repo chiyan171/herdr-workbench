@@ -19,7 +19,7 @@
 // keys and passes nothing on, so they come as commands; Enter is the field's own `submit`.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, theme, props, closeOverlay, run, shared, setShared, nextCommand, checking } from "herdr";
+import { appHome, spaces, panes, focused, exec, theme, props, closeOverlay, run, shared, setShared, nextCommand, checking, window as app } from "herdr";
 import * as match from "./match.js";
 import * as ops from "./ops.js";
 import * as fieldKeys from "./fieldkeys.js";
@@ -237,17 +237,28 @@ export default class GoToFile extends View {
         const extB = shared("web.externalBrowser");
         (extB?.bundle ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), full], { timeout: 5000 }) : exec("open", [full], { timeout: 5000 })).catch(() => {});
       };
-      if (shared("web.openPolicy") === "external") { openExt(); return; }
+      if (shared("web.openPolicy") === "external" || shared("web.engine") === "external") { openExt(); return; }
       const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];
       if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
       const hname = full.split("/").filter(Boolean).pop() || full;
-      probeTerminalBrowser().then((tb) => {
-        if (tb) {
+      const eng = String(shared("web.engine") || "auto");
+      const tryNative = (app()?.platform ?? "macos") === "macos" && eng !== "terminal-browser"
+        ? exec("sh", ["-c", '[ -x "$1" ] || ([ -f "$2" ] && (command -v swiftc >/dev/null 2>&1 || [ -x /usr/bin/swiftc ]))', "gtf-wv", `${appHome()}/data/web-viewer/herdr-webview`, `${appHome()}/mods/web-viewer/native/herdr-webview.swift`], { timeout: 1500 }).then((r) => r.code === 0, () => false)
+        : Promise.resolve(false);
+      tryNative.then((ok) => {
+        if (ok) {
           setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-          run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", full] });
-        } else {
-          openExt();
+          run("tab.new", { name: hname, space: sp?.id, mod: "web-viewer", props: { file: full } });
+          return;
         }
+        probeTerminalBrowser().then((tb) => {
+          if (tb) {
+            setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
+            run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", full] });
+          } else {
+            openExt();
+          }
+        }, () => openExt());
       }, () => openExt());
       return;
     }

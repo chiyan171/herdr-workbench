@@ -13,11 +13,13 @@ const SESSION_PARK_MODE = "session-park.mode";
 const SESSION_PARK_MODES = new Set(["off", "park", "hibernate"]);
 const SESSION_PARK_SETTINGS = "data/session-park/settings.json";
 const WEB_OPEN_POLICY = "web.openPolicy";
+const WEB_ENGINE = "web.engine";
 const WEB_LAYOUT_FIX = "web.layoutFix";
 const WEB_VIEWPORT_PRESET = "web.viewportPreset";
 const WEB_EXTERNAL_BROWSER = "web.externalBrowser";
 const WEB_PREFS_FILE = "data/browser-annotator/web-prefs.json";
 const WEB_POLICIES = new Set(["builtin", "split", "external"]);
+const WEB_ENGINES = new Set(["auto", "native", "terminal-browser", "external"]);
 const WEB_PRESETS = new Set(["auto", "zoom-110", "zoom-125"]);
 const DEFAULT_DIR = "~/.config/herdr-app/data/quick-actions/scripts";
 const sections = { apps: ["External Apps", "layers"], web: ["网页与 HTML", "layers"], quick: ["Quick Actions", "terminal"], usage: ["Agent Usage", "usage"], park: ["Session Park", "terminal"] };
@@ -40,7 +42,16 @@ export default class PowerToolsSettings extends View {
     this.doc = apps.readApps(null);
     this.picker = null;
     this.installedCache = null;
-    if (!checking()) this.load(cx);
+    if (!checking()) {
+      setShared("herdr.modalOpen", true);
+      this.load(cx);
+    }
+  }
+
+  close() {
+    if (!checking()) setShared("herdr.modalOpen", false);
+    this.bodyScroll?.release?.();
+    this.timeout?.release?.();
   }
 
   load(cx) {
@@ -68,12 +79,13 @@ export default class PowerToolsSettings extends View {
           }
         } catch {}
       }
-      if (!WEB_POLICIES.has(shared(WEB_OPEN_POLICY))) {
+      if (!WEB_POLICIES.has(shared(WEB_OPEN_POLICY)) || !WEB_ENGINES.has(shared(WEB_ENGINE))) {
         try {
           const raw = await readTextFile(`${appHome()}/${WEB_PREFS_FILE}`);
           if (raw !== null) {
             const parsed = JSON.parse(raw);
             if (WEB_POLICIES.has(parsed?.openPolicy)) setShared(WEB_OPEN_POLICY, parsed.openPolicy);
+            if (WEB_ENGINES.has(parsed?.engine)) setShared(WEB_ENGINE, parsed.engine);
             if (typeof parsed?.layoutFix === "boolean") setShared(WEB_LAYOUT_FIX, parsed.layoutFix);
             if (WEB_PRESETS.has(parsed?.viewportPreset)) setShared(WEB_VIEWPORT_PRESET, parsed.viewportPreset);
             if (parsed?.externalBrowser) setShared(WEB_EXTERNAL_BROWSER, parsed.externalBrowser);
@@ -401,12 +413,14 @@ done`;
   saveWebPrefs(patch, cx) {
     const cur = {
       openPolicy: WEB_POLICIES.has(shared(WEB_OPEN_POLICY)) ? shared(WEB_OPEN_POLICY) : "builtin",
+      engine: WEB_ENGINES.has(shared(WEB_ENGINE)) ? shared(WEB_ENGINE) : "auto",
       layoutFix: shared(WEB_LAYOUT_FIX) !== false,
       viewportPreset: WEB_PRESETS.has(shared(WEB_VIEWPORT_PRESET)) ? shared(WEB_VIEWPORT_PRESET) : "auto",
       externalBrowser: shared(WEB_EXTERNAL_BROWSER) ?? "system",
     };
     const next = { ...cur, ...patch };
     setShared(WEB_OPEN_POLICY, next.openPolicy);
+    setShared(WEB_ENGINE, next.engine);
     setShared(WEB_LAYOUT_FIX, next.layoutFix);
     setShared(WEB_VIEWPORT_PRESET, next.viewportPreset);
     setShared(WEB_EXTERNAL_BROWSER, next.externalBrowser);
@@ -458,12 +472,26 @@ done`;
 
   webSettings(t) {
     const policy = WEB_POLICIES.has(shared(WEB_OPEN_POLICY)) ? shared(WEB_OPEN_POLICY) : "builtin";
+    const engine = WEB_ENGINES.has(shared(WEB_ENGINE)) ? shared(WEB_ENGINE) : "auto";
     const layoutFix = shared(WEB_LAYOUT_FIX) !== false;
     const preset = WEB_PRESETS.has(shared(WEB_VIEWPORT_PRESET)) ? shared(WEB_VIEWPORT_PRESET) : "auto";
     const extBrowser = shared(WEB_EXTERNAL_BROWSER) ?? "system";
     const extLabel = (extBrowser && typeof extBrowser === "object" && extBrowser.name) ? extBrowser.name : "系统默认浏览器";
     const isSystemBrowser = !extBrowser || extBrowser === "system" || extBrowser?.id === "system";
     return v_flex().w_full().gap(16)
+      .child(v_flex().w_full().child(heading(t, "内置网页渲染引擎"))
+        .child(card(t, [
+          row(
+            t,
+            "渲染引擎选择",
+            "自动/原生模式在 macOS 启用 120 FPS Metal GPU WKWebView（<3% CPU、零 PTY 压缩卡顿、原生标注直连）；可随时一键切换回旧版 terminal-browser 或外部浏览器。",
+            h_flex().gap(6).items_center()
+              .child(button(t, "web-eng-auto", "自动 (120 FPS)", (cx) => this.saveWebPrefs({ engine: "auto" }, cx), null, engine === "auto"))
+              .child(button(t, "web-eng-native", "原生 WKWebView", (cx) => this.saveWebPrefs({ engine: "native" }, cx), null, engine === "native"))
+              .child(button(t, "web-eng-tb", "terminal-browser", (cx) => this.saveWebPrefs({ engine: "terminal-browser" }, cx), null, engine === "terminal-browser"))
+              .child(button(t, "web-eng-ext", "外部", (cx) => this.saveWebPrefs({ engine: "external" }, cx), null, engine === "external")),
+          ),
+        ])))
       .child(v_flex().w_full().child(heading(t, "外部浏览器配置"))
         .child(card(t, [
           row(

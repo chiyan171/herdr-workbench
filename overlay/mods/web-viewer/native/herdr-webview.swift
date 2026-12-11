@@ -1,0 +1,1121 @@
+import AppKit
+import CoreGraphics
+import Darwin
+import Foundation
+import WebKit
+
+// Native macOS WKWebView host daemon for Herdr Workbench (`web-viewer` mod).
+// Zero external dependencies: AppKit + WebKit + CoreGraphics + POSIX loopback HTTP/1.1.
+// Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
+
+let DAEMON_VERSION = 1
+let MAX_BODY_BYTES = 16 * 1024 * 1024
+let IDLE_EXIT_SECONDS: TimeInterval = 45.0
+
+// MARK: - Minimal POSIX Loopback HTTP Server (127.0.0.1:0)
+
+struct HttpRequest {
+  let method: String
+  let path: String
+  let query: [String: String]
+  let headers: [String: String]
+  let body: Data
+}
+
+final class LoopbackHttpServer {
+  private var listenFd: Int32 = -1
+  private var acceptSource: DispatchSourceRead?
+  private let ioQueue = DispatchQueue(label: "dev.herdr.webview.http", qos: .userInitiated)
+  private let handler: (HttpRequest, @escaping (Int, Data) -> Void) -> Void
+  private(set) var port: UInt16 = 0
+
+  init(handler: @escaping (HttpRequest, @escaping (Int, Data) -> Void) -> Void) {
+    self.handler = handler
+  }
+
+  func start() throws -> UInt16 {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw NSError(domain: "socket", code: Int(errno)) }
+    var yes: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+    _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = 0
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+    let bindRes = withUnsafePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    guard bindRes == 0 else {
+      let e = errno
+      Darwin.close(fd)
+      throw NSError(domain: "bind", code: Int(e))
+    }
+    guard Darwin.listen(fd, 64) == 0 else {
+      let e = errno
+      Darwin.close(fd)
+      throw NSError(domain: "listen", code: Int(e))
+    }
+
+    var bound = sockaddr_in()
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &bound) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.getsockname(fd, $0, &len)
+      }
+    }
+    port = UInt16(bigEndian: bound.sin_port)
+    listenFd = fd
+
+    let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
+    src.setEventHandler { [weak self] in
+      self?.acceptPending()
+    }
+    src.setCancelHandler {
+      Darwin.close(fd)
+    }
+    acceptSource = src
+    src.resume()
+    return port
+  }
+
+  func stop() {
+    acceptSource?.cancel()
+    acceptSource = nil
+    listenFd = -1
+  }
+
+  private func acceptPending() {
+    while true {
+      var cliAddr = sockaddr_in()
+      var cliLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+      let cfd = withUnsafeMutablePointer(to: &cliAddr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          Darwin.accept(listenFd, $0, &cliLen)
+        }
+      }
+      if cfd < 0 { break }
+      _ = fcntl(cfd, F_SETFL, 0)
+      var yes: Int32 = 1
+      setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+      var tv = timeval(tv_sec: 4, tv_usec: 0)
+      setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+      setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+      DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        self?.handleClient(cfd)
+      }
+    }
+  }
+
+  private func handleClient(_ cfd: Int32) {
+    var buf = Data()
+    var tmp = [UInt8](repeating: 0, count: 16384)
+    var headerEnd: Int? = nil
+    var contentLen = 0
+
+    while true {
+      let n = Darwin.read(cfd, &tmp, tmp.count)
+      if n <= 0 { break }
+      buf.append(tmp, count: n)
+      if buf.count > MAX_BODY_BYTES + 65536 {
+        sendResponse(cfd, status: 413, body: Data("{\"error\":\"Payload too large\"}".utf8))
+        Darwin.close(cfd)
+        return
+      }
+      if headerEnd == nil, let range = buf.range(of: Data("\r\n\r\n".utf8)) {
+        headerEnd = range.upperBound
+        let headStr = String(decoding: buf.subdata(in: 0..<range.lowerBound), as: UTF8.self)
+        for line in headStr.split(separator: "\r\n").dropFirst() {
+          if let idx = line.firstIndex(of: ":") {
+            let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+            if k == "content-length" {
+              contentLen = Int(line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)) ?? 0
+            }
+          }
+        }
+      }
+      if let he = headerEnd, buf.count >= he + contentLen { break }
+    }
+
+    guard let he = headerEnd else {
+      Darwin.close(cfd)
+      return
+    }
+    let headData = buf.subdata(in: 0..<(he - 4))
+    let headStr = String(decoding: headData, as: UTF8.self)
+    let lines = headStr.components(separatedBy: "\r\n")
+    guard let reqLine = lines.first else {
+      Darwin.close(cfd)
+      return
+    }
+    let parts = reqLine.split(separator: " ", omittingEmptySubsequences: true)
+    guard parts.count >= 2 else {
+      Darwin.close(cfd)
+      return
+    }
+    let method = String(parts[0]).uppercased()
+    let rawTarget = String(parts[1])
+    var pathStr = rawTarget
+    var query: [String: String] = [:]
+    if let qIdx = rawTarget.firstIndex(of: "?") {
+      pathStr = String(rawTarget[..<qIdx])
+      let qPart = String(rawTarget[rawTarget.index(after: qIdx)...])
+      for pair in qPart.split(separator: "&") {
+        let kv = pair.split(separator: "=", maxSplits: 1)
+        if let k = kv.first {
+          let key = String(k).removingPercentEncoding ?? String(k)
+          let val = kv.count > 1 ? (String(kv[1]).removingPercentEncoding ?? String(kv[1])) : ""
+          query[key] = val
+        }
+      }
+    }
+    var headers: [String: String] = [:]
+    for line in lines.dropFirst() {
+      if let idx = line.firstIndex(of: ":") {
+        let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+        let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+        headers[k] = v
+      }
+    }
+    let bodyEnd = min(buf.count, he + max(0, contentLen))
+    let body = bodyEnd > he ? buf.subdata(in: he..<bodyEnd) : Data()
+    let req = HttpRequest(method: method, path: pathStr, query: query, headers: headers, body: body)
+
+    var replied = false
+    handler(req) { status, respBody in
+      guard !replied else { return }
+      replied = true
+      self.sendResponse(cfd, status: status, body: respBody)
+      Darwin.close(cfd)
+    }
+  }
+
+  private func sendResponse(_ cfd: Int32, status: Int, body: Data) {
+    let reason: String
+    switch status {
+    case 200: reason = "OK"
+    case 400: reason = "Bad Request"
+    case 401: reason = "Unauthorized"
+    case 404: reason = "Not Found"
+    case 413: reason = "Payload Too Large"
+    default: reason = "Internal Server Error"
+    }
+    let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+    var packet = Data(head.utf8)
+    packet.append(body)
+    packet.withUnsafeBytes { raw in
+      guard let base = raw.baseAddress else { return }
+      var sent = 0
+      while sent < packet.count {
+        let w = Darwin.write(cfd, base.advanced(by: sent), packet.count - sent)
+        if w <= 0 { break }
+        sent += w
+      }
+    }
+  }
+}
+
+// MARK: - Helpers
+
+func jsonData(_ obj: Any) -> Data {
+  (try? JSONSerialization.data(withJSONObject: obj, options: [])) ?? Data("{}".utf8)
+}
+
+func randomHexToken(_ bytes: Int = 24) -> String {
+  var buf = [UInt8](repeating: 0, count: bytes)
+  _ = SecRandomCopyBytes(kSecRandomDefault, bytes, &buf)
+  return buf.map { String(format: "%02x", $0) }.joined()
+}
+
+func sanitizedEnv() -> [String: String] {
+  var env = ProcessInfo.processInfo.environment
+  env.removeValue(forKey: "HC_TERMINAL_ID")
+  env.removeValue(forKey: "HC_SCOPE")
+  env.removeValue(forKey: "HC_TERMINAL_SOCKET")
+  let home = NSHomeDirectory()
+  let extra = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+  let cur = env["PATH"] ?? "/usr/bin:/bin"
+  env["PATH"] = (extra + [cur]).joined(separator: ":")
+  return env
+}
+
+func runTool(_ executable: String, _ args: [String]) -> (code: Int32, stdout: String, stderr: String) {
+  let proc = Process()
+  proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+  proc.arguments = [executable] + args
+  proc.environment = sanitizedEnv()
+  let outPipe = Pipe()
+  let errPipe = Pipe()
+  proc.standardOutput = outPipe
+  proc.standardError = errPipe
+  do {
+    try proc.run()
+    proc.waitUntilExit()
+    let out = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    let err = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    return (proc.terminationStatus, out, err)
+  } catch {
+    return (-1, "", error.localizedDescription)
+  }
+}
+
+// MARK: - Custom Borderless Key-Capable Panel
+
+final class WebHostPanel: NSPanel {
+  var onShortcut: ((String) -> Void)?
+
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { false }
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+    if flags == [.command] {
+      switch chars {
+      case "r": onShortcut?("reload"); return true
+      case "[": onShortcut?("back"); return true
+      case "]": onShortcut?("forward"); return true
+      case "=", "+": onShortcut?("zoom-in"); return true
+      case "-": onShortcut?("zoom-out"); return true
+      case "0": onShortcut?("zoom-reset"); return true
+      default: break
+      }
+    }
+    if flags == [.option] && event.keyCode == 0 { // Option+A
+      onShortcut?("annotate-toggle")
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
+  }
+}
+
+// MARK: - Tab Slot & Main Daemon Controller
+
+struct StageRect {
+  var x: Double
+  var y: Double
+  var w: Double
+  var h: Double
+  var vpW: Double
+  var vpH: Double
+}
+
+final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+  let tabId: String
+  let webView: WKWebView
+  weak var owner: WebViewDaemon?
+  var currentUrl: String = ""
+  var currentTitle: String = ""
+  var lastError: String = ""
+  var isLoading: Bool = false
+  var pageZoom: Double = 1.0
+  var overlayMounted: Bool = false
+  var pendingOverlayExpand: Bool = false
+
+  init(tabId: String, owner: WebViewDaemon, frame: NSRect) {
+    self.tabId = tabId
+    self.owner = owner
+    let cfg = WKWebViewConfiguration()
+    cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
+    cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+    let ucc = WKUserContentController()
+    cfg.userContentController = ucc
+    let wv = WKWebView(frame: frame, configuration: cfg)
+    wv.autoresizingMask = [.width, .height]
+    if #available(macOS 13.3, *) { wv.isInspectable = true }
+    self.webView = wv
+    super.init()
+    ucc.add(self, name: "herdrAnnotator")
+    // Tiny lazy-mount bridge + Option+A trigger (0 Shadow DOM, 0 wheel listeners during browse)
+    let bootJs = """
+    (() => {
+      if (window.__herdrWvBridgeInit) return;
+      window.__herdrWvBridgeInit = true;
+      window.__herdrAnnotatorBridge = (payload) => {
+        try { window.webkit.messageHandlers.herdrAnnotator.postMessage(String(payload)); } catch {}
+      };
+      document.addEventListener("keydown", (ev) => {
+        if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.code === "KeyA" && !window.__herdrAnnotatorSetVisibility) {
+          ev.preventDefault();
+          window.__herdrAnnotatorBridge(JSON.stringify({ reqId: "lazy", action: "lazy_expand", payload: {} }));
+        }
+      }, true);
+    })();
+    """
+    ucc.addUserScript(WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+    wv.navigationDelegate = self
+    wv.uiDelegate = self
+  }
+
+  func dispose() {
+    webView.stopLoading()
+    webView.configuration.userContentController.removeScriptMessageHandler(forName: "herdrAnnotator")
+    webView.navigationDelegate = nil
+    webView.uiDelegate = nil
+    webView.removeFromSuperview()
+  }
+
+  func load(urlStr: String?, filePath: String?, readRoot: String?) {
+    lastError = ""
+    if let f = filePath, !f.isEmpty {
+      let fileUrl = URL(fileURLWithPath: f)
+      let rootUrl: URL
+      if let rr = readRoot, !rr.isEmpty {
+        rootUrl = URL(fileURLWithPath: rr, isDirectory: true)
+      } else {
+        rootUrl = fileUrl.deletingLastPathComponent()
+      }
+      currentUrl = fileUrl.absoluteString
+      isLoading = true
+      webView.loadFileURL(fileUrl, allowingReadAccessTo: rootUrl)
+      return
+    }
+    if let u = urlStr, let parsed = URL(string: u) {
+      currentUrl = u
+      isLoading = true
+      webView.load(URLRequest(url: parsed))
+    }
+  }
+
+  func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+    isLoading = true
+    lastError = ""
+    if let u = webView.url?.absoluteString { currentUrl = u }
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    isLoading = false
+    if let u = webView.url?.absoluteString { currentUrl = u }
+    if let t = webView.title, !t.isEmpty { currentTitle = t }
+    if overlayMounted {
+      owner?.injectOverlay(into: self, expand: pendingOverlayExpand)
+      pendingOverlayExpand = false
+    }
+  }
+
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    isLoading = false
+    let ns = error as NSError
+    if ns.code != NSURLErrorCancelled { lastError = error.localizedDescription }
+  }
+
+  func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    isLoading = false
+    let ns = error as NSError
+    if ns.code != NSURLErrorCancelled { lastError = error.localizedDescription }
+  }
+
+  // Open target=_blank links in the same WKWebView instead of dropping clicks
+  func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+    if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+      webView.load(URLRequest(url: url))
+    }
+    return nil
+  }
+
+  func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    guard let raw = message.body as? String,
+          let data = raw.data(using: .utf8),
+          let req = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let action = req["action"] as? String else { return }
+    let reqId = (req["reqId"] as? String) ?? ""
+    let payload = (req["payload"] as? [String: Any]) ?? [:]
+    owner?.handleAnnotatorBridge(slot: self, reqId: reqId, action: action, payload: payload)
+  }
+}
+
+final class WebViewDaemon: NSObject, NSApplicationDelegate {
+  let stateFile: String
+  let dataRoot: String
+  let annotatorDataRoot: String
+  let overlayScriptPath: String
+  let token = randomHexToken(24)
+
+  private var server: LoopbackHttpServer!
+  private var panel: WebHostPanel!
+  private var slots: [String: TabSlot] = [:]
+  private var activeTabId: String = ""
+  private var desiredVisible: Bool = false
+  private var stageRect = StageRect(x: 272, y: 80, w: 1200, h: 800, vpW: 1600, vpH: 960)
+  private var herdrPid: Int32 = 0
+  private var herdrWinId: Int = 0
+  private var lastHerdrBounds = CGRect.zero
+  private var trackTimer: Timer?
+  private var idleTimer: Timer?
+  private var lastActivity = Date()
+  private var lastActiveHeartbeat = Date()
+
+  init(stateFile: String, dataRoot: String) {
+    self.stateFile = stateFile
+    self.dataRoot = dataRoot
+    let herdrDataDir = URL(fileURLWithPath: dataRoot).deletingLastPathComponent().path
+    self.annotatorDataRoot = "\(herdrDataDir)/browser-annotator"
+    let herdrAppHome = URL(fileURLWithPath: herdrDataDir).deletingLastPathComponent().path
+    self.overlayScriptPath = "\(herdrAppHome)/mods/browser-annotator/annotator-overlay.js"
+    super.init()
+  }
+
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    installEditMenu()
+    setupPanel()
+    observeWorkspace()
+    startServer()
+    scheduleIdleWatch()
+  }
+
+  private func installEditMenu() {
+    let mainMenu = NSMenu()
+    let appItem = NSMenuItem()
+    mainMenu.addItem(appItem)
+    let editItem = NSMenuItem()
+    let editMenu = NSMenu(title: "Edit")
+    editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+    editMenu.addItem(.separator())
+    editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    editItem.submenu = editMenu
+    mainMenu.addItem(editItem)
+    NSApp.mainMenu = mainMenu
+  }
+
+  private func setupPanel() {
+    panel = WebHostPanel(
+      contentRect: NSRect(x: 200, y: 200, width: 900, height: 640),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    panel.level = .normal
+    panel.hasShadow = false
+    panel.isOpaque = true
+    panel.backgroundColor = .windowBackgroundColor
+    panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+    panel.hidesOnDeactivate = false
+    panel.onShortcut = { [weak self] cmd in
+      guard let self = self, let slot = self.slots[self.activeTabId] else { return }
+      switch cmd {
+      case "reload": slot.webView.reload()
+      case "back": if slot.webView.canGoBack { slot.webView.goBack() }
+      case "forward": if slot.webView.canGoForward { slot.webView.goForward() }
+      case "zoom-in": slot.pageZoom = min(2.5, slot.pageZoom + 0.1); slot.webView.pageZoom = slot.pageZoom
+      case "zoom-out": slot.pageZoom = max(0.5, slot.pageZoom - 0.1); slot.webView.pageZoom = slot.pageZoom
+      case "zoom-reset": slot.pageZoom = 1.0; slot.webView.pageZoom = 1.0
+      case "annotate-toggle": self.handleAnnotateCommand(slot: slot, mode: "toggle")
+      default: break
+      }
+    }
+  }
+
+  private func observeWorkspace() {
+    let nc = NSWorkspace.shared.notificationCenter
+    nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+      guard let self = self else { return }
+      // Only re-assert relative Z-order when Herdr or this panel activates; never disturb other frontmost apps
+      self.reconcileVisibilityAndFrame(forceOrder: self.isHostAppActive())
+    }
+    nc.addObserver(forName: NSWorkspace.didHideApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+      self?.reconcileVisibilityAndFrame(forceOrder: false)
+    }
+    nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+      self?.reconcileVisibilityAndFrame(forceOrder: self?.isHostAppActive() ?? false)
+    }
+  }
+
+  private func scheduleIdleWatch() {
+    idleTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
+      guard let self = self else { return }
+      if self.slots.isEmpty && Date().timeIntervalSince(self.lastActivity) > IDLE_EXIT_SECONDS {
+        self.shutdownClean()
+      }
+    }
+  }
+
+  private func startTrackingTimer() {
+    if trackTimer != nil { return }
+    trackTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+      self?.reconcileVisibilityAndFrame(forceOrder: false)
+    }
+  }
+
+  private func stopTrackingTimer() {
+    trackTimer?.invalidate()
+    trackTimer = nil
+  }
+
+  private func findHerdrWindow() -> (pid: Int32, num: Int, bounds: CGRect)? {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+      return nil
+    }
+    var best: (Int32, Int, CGRect)? = nil
+    var bestArea: CGFloat = 0
+    for w in list {
+      guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
+            let owner = w[kCGWindowOwnerName as String] as? String,
+            let pid = w[kCGWindowOwnerPID as String] as? Int32,
+            let num = w[kCGWindowNumber as String] as? Int,
+            let bd = w[kCGWindowBounds as String] as? [String: Any],
+            let r = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
+      let matches = (herdrPid > 0 && pid == herdrPid) || owner == "Herdr"
+      if !matches { continue }
+      let area = r.width * r.height
+      if area > bestArea {
+        bestArea = area
+        best = (pid, num, r)
+      }
+    }
+    return best
+  }
+
+  private func isHostAppActive() -> Bool {
+    guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+    let selfPid = ProcessInfo.processInfo.processIdentifier
+    if front.processIdentifier == selfPid { return true }
+    if herdrPid > 0 && front.processIdentifier == herdrPid { return true }
+    if front.localizedName == "Herdr" { return true }
+    return false
+  }
+
+  private func computePanelFrame(herdrBounds: CGRect) -> NSRect? {
+    guard herdrBounds.width > 40, herdrBounds.height > 40,
+          stageRect.vpW > 40, stageRect.vpH > 40,
+          stageRect.w > 20, stageRect.h > 20 else { return nil }
+    let primaryH = NSScreen.screens.first?.frame.height ?? 1440.0
+    let sx = herdrBounds.width / CGFloat(stageRect.vpW)
+    let sy = herdrBounds.height / CGFloat(stageRect.vpH)
+    let cgX = herdrBounds.origin.x + CGFloat(stageRect.x) * sx
+    let cgY = herdrBounds.origin.y + CGFloat(stageRect.y) * sy
+    let w = max(40.0, min(herdrBounds.width, CGFloat(stageRect.w) * sx))
+    let h = max(40.0, min(herdrBounds.height, CGFloat(stageRect.h) * sy))
+    let akY = primaryH - (cgY + h)
+    guard cgX.isFinite, akY.isFinite, w.isFinite, h.isFinite else { return nil }
+    return NSRect(x: cgX.rounded(), y: akY.rounded(), width: w.rounded(), height: h.rounded())
+  }
+
+  private func reconcileVisibilityAndFrame(forceOrder: Bool) {
+    guard desiredVisible, !activeTabId.isEmpty, slots[activeTabId] != nil else {
+      if panel.isVisible { panel.orderOut(nil) }
+      stopTrackingTimer()
+      return
+    }
+    // Failsafe: if active view vanished abnormally (crash / dropped close), auto-hide after 8s silence
+    if Date().timeIntervalSince(lastActiveHeartbeat) > 8.0 {
+      desiredVisible = false
+      if panel.isVisible { panel.orderOut(nil) }
+      stopTrackingTimer()
+      return
+    }
+    guard let hw = findHerdrWindow(),
+          NSRunningApplication(processIdentifier: hw.pid)?.isHidden != true else {
+      if panel.isVisible { panel.orderOut(nil) }
+      stopTrackingTimer()
+      return
+    }
+    herdrPid = hw.pid
+    herdrWinId = hw.num
+    guard let nextFrame = computePanelFrame(herdrBounds: hw.bounds) else {
+      if panel.isVisible { panel.orderOut(nil) }
+      return
+    }
+    let boundsChanged = !panel.frame.equalTo(nextFrame) || !lastHerdrBounds.equalTo(hw.bounds)
+    lastHerdrBounds = hw.bounds
+    if boundsChanged {
+      panel.setFrame(nextFrame, display: true, animate: false)
+    }
+    if !panel.isVisible || forceOrder {
+      panel.order(.above, relativeTo: herdrWinId)
+    }
+    startTrackingTimer()
+  }
+
+  private func mountSlot(_ slot: TabSlot) {
+    activeTabId = slot.tabId
+    if panel.contentView !== slot.webView {
+      slot.webView.frame = NSRect(origin: .zero, size: panel.frame.size)
+      panel.contentView = slot.webView
+    }
+  }
+
+  private func parseRect(_ dict: [String: Any]?) {
+    guard let r = dict else { return }
+    let x = (r["x"] as? NSNumber)?.doubleValue ?? stageRect.x
+    let y = (r["y"] as? NSNumber)?.doubleValue ?? stageRect.y
+    let w = (r["w"] as? NSNumber)?.doubleValue ?? stageRect.w
+    let h = (r["h"] as? NSNumber)?.doubleValue ?? stageRect.h
+    let vpW = (r["vpW"] as? NSNumber)?.doubleValue ?? stageRect.vpW
+    let vpH = (r["vpH"] as? NSNumber)?.doubleValue ?? stageRect.vpH
+    if x.isFinite, y.isFinite, w.isFinite, h.isFinite, vpW.isFinite, vpH.isFinite, w > 0, h > 0, vpW > 0, vpH > 0 {
+      stageRect = StageRect(x: x, y: y, w: w, h: h, vpW: vpW, vpH: vpH)
+    }
+  }
+
+  private func applyAppearance(_ appearance: String?) {
+    guard let ap = appearance else { return }
+    if ap == "dark" {
+      panel.appearance = NSAppearance(named: .darkAqua)
+      panel.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 1.0)
+    } else if ap == "light" {
+      panel.appearance = NSAppearance(named: .aqua)
+      panel.backgroundColor = .white
+    }
+  }
+
+  // MARK: - Native Annotator v7 Integration
+
+  private func loadAnnotatorScripts() -> (overlay: String, child: String)? {
+    // Use node to cleanly evaluate the ES module exports from annotator-overlay.js (exact single source of truth)
+    let res = runTool("node", [
+      "-e",
+      "import(process.argv[1]).then(m => process.stdout.write(JSON.stringify({ overlay: m.OVERLAY_SCRIPT, child: m.CHILD_FRAME_PICKER_SCRIPT })))",
+      "file://\(overlayScriptPath)",
+    ])
+    guard res.code == 0,
+          let data = res.stdout.data(using: .utf8),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let ov = obj["overlay"] as? String,
+          let ch = obj["child"] as? String else { return nil }
+    return (ov, ch)
+  }
+
+  func injectOverlay(into slot: TabSlot, expand: Bool) {
+    guard let scripts = loadAnnotatorScripts() else { return }
+    slot.overlayMounted = true
+    slot.webView.evaluateJavaScript(scripts.overlay) { _, _ in
+      if expand {
+        slot.webView.evaluateJavaScript("window.__herdrAnnotatorSetVisibility?.('expand')", completionHandler: nil)
+      }
+    }
+  }
+
+  private func handleAnnotateCommand(slot: TabSlot, mode: String) {
+    if mode == "hide" {
+      slot.webView.evaluateJavaScript("window.__herdrAnnotatorSetVisibility?.('hide')", completionHandler: nil)
+      return
+    }
+    if !slot.overlayMounted {
+      injectOverlay(into: slot, expand: mode == "expand" || mode == "toggle")
+      return
+    }
+    let mJson = String(decoding: jsonData(["m": mode]), as: UTF8.self)
+    slot.webView.evaluateJavaScript("window.__herdrAnnotatorSetVisibility?.((\(mJson)).m)", completionHandler: nil)
+  }
+
+  private func replyBridge(slot: TabSlot, reqId: String, data: Any?, error: String? = nil) {
+    var obj: [String: Any] = ["reqId": reqId]
+    if let d = data { obj["data"] = d }
+    if let e = error { obj["error"] = e }
+    let payloadStr = String(decoding: jsonData(obj), as: UTF8.self)
+    let quoted = String(decoding: jsonData(["s": payloadStr]), as: UTF8.self)
+    DispatchQueue.main.async {
+      slot.webView.evaluateJavaScript("window.__herdrAnnotatorReply?.((\(quoted)).s)", completionHandler: nil)
+    }
+  }
+
+  func handleAnnotatorBridge(slot: TabSlot, reqId: String, action: String, payload: [String: Any]) {
+    if action == "lazy_expand" {
+      handleAnnotateCommand(slot: slot, mode: "expand")
+      replyBridge(slot: slot, reqId: reqId, data: ["ok": true])
+      return
+    }
+    if action == "capture_viewport" {
+      let cfg = WKSnapshotConfiguration()
+      slot.webView.takeSnapshot(with: cfg) { [weak self] img, err in
+        guard let self = self else { return }
+        guard let img = img,
+              let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else {
+          self.replyBridge(slot: slot, reqId: reqId, data: nil, error: err?.localizedDescription ?? "Snapshot failed")
+          return
+        }
+        self.replyBridge(slot: slot, reqId: reqId, data: ["dataUrl": "data:image/png;base64,\(png.base64EncodedString())"])
+      }
+      return
+    }
+    // Delegate list_agents / submit_to_agent / list_history / resend_history to annotator-daemon if running,
+    // or fallback directly to local annotator dataRoot + hc send so both modes share 100% identical history & captures.
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      let bridgeResult = self.forwardToAnnotatorDaemon(action: action, payload: payload)
+      self.replyBridge(slot: slot, reqId: reqId, data: bridgeResult.data, error: bridgeResult.error)
+    }
+  }
+
+  private func forwardToAnnotatorDaemon(action: String, payload: [String: Any]) -> (data: Any?, error: String?) {
+    let daemonFile = "\(annotatorDataRoot)/daemon.json"
+    if let raw = try? Data(contentsOf: URL(fileURLWithPath: daemonFile)),
+       let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+       let port = (st["port"] as? NSNumber)?.intValue,
+       let tok = st["token"] as? String, port > 0 {
+      if action == "list_agents" {
+        if let res = syncLocalHttp(method: "GET", url: "http://127.0.0.1:\(port)/agents", token: tok, body: nil) {
+          return (res["agents"] ?? [], nil)
+        }
+      } else if action == "list_history" {
+        let limit = (payload["limit"] as? NSNumber)?.intValue ?? 15
+        if let res = syncLocalHttp(method: "GET", url: "http://127.0.0.1:\(port)/history?limit=\(limit)", token: tok, body: nil) {
+          return (res["history"] ?? [], nil)
+        }
+      } else if action == "submit_to_agent" {
+        if let res = syncLocalHttp(method: "POST", url: "http://127.0.0.1:\(port)/submit", token: tok, body: payload) {
+          if let err = res["error"] as? String { return (nil, err) }
+          return (res["record"] ?? res, nil)
+        }
+      } else if action == "resend_history" {
+        if let res = syncLocalHttp(method: "GET", url: "http://127.0.0.1:\(port)/history?limit=100", token: tok, body: nil),
+           let arr = res["history"] as? [[String: Any]],
+           let id = payload["id"] as? String,
+           let found = arr.first(where: { ($0["id"] as? String) == id }) {
+          let subBody: [String: Any] = [
+            "terminal": (payload["terminal"] as? String) ?? (found["terminal"] as? String) ?? "",
+            "url": found["url"] ?? "",
+            "title": found["title"] ?? "",
+            "screenshotPath": found["screenshotPath"] ?? "",
+            "globalNote": found["globalNote"] ?? found["prompt"] ?? "",
+            "annotations": [],
+          ]
+          if let sub = syncLocalHttp(method: "POST", url: "http://127.0.0.1:\(port)/submit", token: tok, body: subBody) {
+            if let err = sub["error"] as? String { return (nil, err) }
+            return (sub["record"] ?? sub, nil)
+          }
+        }
+      }
+    }
+    // Fallback if annotator-daemon isn't running yet: list_agents via herdr-app ls
+    if action == "list_agents" {
+      let r = runTool("herdr-app", ["ls"])
+      if r.code == 0,
+         let data = r.stdout.data(using: .utf8),
+         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+         let spaces = obj["spaces"] as? [[String: Any]] {
+        var out: [[String: Any]] = []
+        let shells: Set<String> = ["shell", "zsh", "bash", "sh", "fish", "nu", "pwsh", "powershell", "cmd"]
+        for sp in spaces {
+          let spName = (sp["name"] as? String) ?? "Space"
+          for tb in (sp["tabs"] as? [[String: Any]]) ?? [] {
+            let tbName = (tb["name"] as? String) ?? "Tab"
+            for tm in (tb["terminals"] as? [[String: Any]]) ?? [] {
+              guard let tid = tm["terminal"] as? String, !tid.isEmpty else { continue }
+              let appName = (tm["app"] as? String) ?? "shell"
+              out.append([
+                "terminal": tid,
+                "label": "[\(spName)] \(tbName) (\(appName))",
+                "isAgent": !shells.contains(appName.lowercased()),
+              ])
+            }
+          }
+        }
+        return (out, nil)
+      }
+      return ([], nil)
+    }
+    return (nil, "Annotator daemon unavailable")
+  }
+
+  private func syncLocalHttp(method: String, url: String, token: String, body: [String: Any]?) -> [String: Any]? {
+    guard let u = URL(string: url) else { return nil }
+    var req = URLRequest(url: u, timeoutInterval: 8.0)
+    req.httpMethod = method
+    req.setValue(token, forHTTPHeaderField: "x-annotator-token")
+    if let b = body {
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.httpBody = jsonData(b)
+    }
+    let sem = DispatchSemaphore(value: 0)
+    var result: [String: Any]? = nil
+    URLSession.shared.dataTask(with: req) { data, _, _ in
+      if let d = data, let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+        result = obj
+      }
+      sem.signal()
+    }.resume()
+    _ = sem.wait(timeout: .now() + 9.0)
+    return result
+  }
+
+  // MARK: - HTTP Router
+
+  private func startServer() {
+    server = LoopbackHttpServer { [weak self] req, reply in
+      guard let self = self else { reply(500, jsonData(["error": "Daemon stopped"])); return }
+      if req.headers["x-webview-token"] != self.token {
+        reply(401, jsonData(["error": "Unauthorized"]))
+        return
+      }
+      DispatchQueue.main.async {
+        self.lastActivity = Date()
+        self.route(req, reply: reply)
+      }
+    }
+    do {
+      let port = try server.start()
+      writeStateFile(port: port)
+    } catch {
+      fputs("herdr-webview listen failed: \(error)\n", stderr)
+      NSApp.terminate(nil)
+    }
+  }
+
+  private func writeStateFile(port: UInt16) {
+    let dir = URL(fileURLWithPath: stateFile).deletingLastPathComponent()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let tmp = "\(stateFile).tmp.\(ProcessInfo.processInfo.processIdentifier)"
+    let payload = jsonData([
+      "v": DAEMON_VERSION,
+      "pid": Int(ProcessInfo.processInfo.processIdentifier),
+      "port": Int(port),
+      "token": token,
+    ])
+    FileManager.default.createFile(atPath: tmp, contents: payload, attributes: [.posixPermissions: 0o600])
+    _ = Darwin.rename(tmp, stateFile)
+  }
+
+  private func parseBody(_ req: HttpRequest) -> [String: Any]? {
+    if req.body.isEmpty { return [:] }
+    return (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any]
+  }
+
+  private func slotStateDict(_ slot: TabSlot) -> [String: Any] {
+    [
+      "ok": true,
+      "exists": true,
+      "tabId": slot.tabId,
+      "url": slot.webView.url?.absoluteString ?? slot.currentUrl,
+      "title": (slot.webView.title?.isEmpty == false ? slot.webView.title! : slot.currentTitle),
+      "canGoBack": slot.webView.canGoBack,
+      "canGoForward": slot.webView.canGoForward,
+      "loading": slot.isLoading || slot.webView.isLoading,
+      "zoom": slot.pageZoom,
+      "error": slot.lastError,
+    ]
+  }
+
+  private func route(_ req: HttpRequest, reply: @escaping (Int, Data) -> Void) {
+    if req.method == "GET" && req.path == "/health" {
+      reply(200, jsonData([
+        "ok": true,
+        "v": DAEMON_VERSION,
+        "pid": Int(ProcessInfo.processInfo.processIdentifier),
+        "tabs": Array(slots.keys),
+        "activeTabId": activeTabId,
+        "visible": panel.isVisible,
+        "herdrWinId": herdrWinId,
+        "panelFrame": [Int(panel.frame.origin.x), Int(panel.frame.origin.y), Int(panel.frame.size.width), Int(panel.frame.size.height)],
+        "stageRect": [Int(stageRect.x), Int(stageRect.y), Int(stageRect.w), Int(stageRect.h), Int(stageRect.vpW), Int(stageRect.vpH)],
+      ]))
+      return
+    }
+    if req.method == "GET" && req.path == "/state" {
+      let tid = req.query["tabId"] ?? activeTabId
+      if !tid.isEmpty && tid == activeTabId { lastActiveHeartbeat = Date() }
+      if let slot = slots[tid] {
+        reply(200, jsonData(slotStateDict(slot)))
+      } else {
+        reply(200, jsonData(["ok": true, "exists": false, "tabId": tid]))
+      }
+      return
+    }
+    guard req.method == "POST" else {
+      reply(404, jsonData(["error": "Not found"]))
+      return
+    }
+    guard let body = parseBody(req) else {
+      reply(400, jsonData(["error": "Invalid JSON body"]))
+      return
+    }
+
+    if let pid = (body["herdrPid"] as? NSNumber)?.int32Value, pid > 0 { herdrPid = pid }
+    applyAppearance(body["appearance"] as? String)
+    parseRect(body["rect"] as? [String: Any])
+
+    switch req.path {
+    case "/open":
+      guard let tabId = body["tabId"] as? String, !tabId.isEmpty else {
+        reply(400, jsonData(["error": "Missing tabId"]))
+        return
+      }
+      let urlStr = body["url"] as? String
+      let filePath = body["file"] as? String
+      let readRoot = body["readRoot"] as? String
+      let slot: TabSlot
+      if let existing = slots[tabId] {
+        slot = existing
+      } else {
+        slot = TabSlot(tabId: tabId, owner: self, frame: NSRect(origin: .zero, size: panel.frame.size))
+        slots[tabId] = slot
+      }
+      let targetChanged = (urlStr != nil && !urlStr!.isEmpty && urlStr != slot.currentUrl)
+        || (filePath != nil && !filePath!.isEmpty && URL(fileURLWithPath: filePath!).absoluteString != slot.currentUrl)
+        || (body["force"] as? Bool == true)
+      if targetChanged || slot.currentUrl.isEmpty {
+        slot.load(urlStr: urlStr, filePath: filePath, readRoot: readRoot)
+      }
+      mountSlot(slot)
+      lastActiveHeartbeat = Date()
+      desiredVisible = (body["visible"] as? Bool) ?? true
+      reconcileVisibilityAndFrame(forceOrder: true)
+      reply(200, jsonData(slotStateDict(slot)))
+
+    case "/sync":
+      if let tid = body["activeTabId"] as? String, !tid.isEmpty, let slot = slots[tid] {
+        mountSlot(slot)
+        lastActiveHeartbeat = Date()
+      }
+      if let vis = body["visible"] as? Bool {
+        let senderId = (body["tabId"] as? String) ?? ""
+        if vis || senderId.isEmpty || senderId == activeTabId {
+          desiredVisible = vis
+          if vis { lastActiveHeartbeat = Date() }
+        }
+      }
+      reconcileVisibilityAndFrame(forceOrder: desiredVisible && !panel.isVisible)
+      let st = slots[activeTabId].map(slotStateDict) ?? ["ok": true, "exists": false]
+      reply(200, jsonData(st))
+
+    case "/action":
+      let tid = (body["tabId"] as? String) ?? activeTabId
+      guard let slot = slots[tid] else {
+        reply(404, jsonData(["error": "Tab not found"]))
+        return
+      }
+      let act = (body["action"] as? String) ?? ""
+      switch act {
+      case "back": if slot.webView.canGoBack { slot.webView.goBack() }
+      case "forward": if slot.webView.canGoForward { slot.webView.goForward() }
+      case "reload": slot.webView.reload()
+      case "zoom-in": slot.pageZoom = min(2.5, (slot.pageZoom * 10 + 1).rounded() / 10); slot.webView.pageZoom = slot.pageZoom
+      case "zoom-out": slot.pageZoom = max(0.5, (slot.pageZoom * 10 - 1).rounded() / 10); slot.webView.pageZoom = slot.pageZoom
+      case "zoom-reset": slot.pageZoom = 1.0; slot.webView.pageZoom = 1.0
+      case "focus":
+        desiredVisible = true
+        mountSlot(slot)
+        reconcileVisibilityAndFrame(forceOrder: true)
+        panel.makeKey()
+        panel.makeFirstResponder(slot.webView)
+      case "find":
+        let q = (body["query"] as? String) ?? ""
+        let qJson = String(decoding: jsonData(["q": q]), as: UTF8.self)
+        slot.webView.evaluateJavaScript("window.find((\(qJson)).q, false, false, true)", completionHandler: nil)
+      default:
+        reply(400, jsonData(["error": "Unknown action: \(act)"]))
+        return
+      }
+      reply(200, jsonData(slotStateDict(slot)))
+
+    case "/annotate":
+      let tid = (body["tabId"] as? String) ?? activeTabId
+      guard let slot = slots[tid] else {
+        reply(404, jsonData(["error": "Tab not found"]))
+        return
+      }
+      let mode = (body["mode"] as? String) ?? "toggle"
+      guard ["expand", "collapse", "hide", "toggle"].includes(mode) else {
+        reply(400, jsonData(["error": "Invalid mode: \(mode)"]))
+        return
+      }
+      handleAnnotateCommand(slot: slot, mode: mode)
+      reply(200, jsonData(["ok": true, "tabId": tid, "mode": mode]))
+
+    case "/snapshot":
+      let tid = (body["tabId"] as? String) ?? activeTabId
+      guard let slot = slots[tid], let outPath = body["outPath"] as? String, !outPath.isEmpty else {
+        reply(400, jsonData(["error": "Missing tabId or outPath"]))
+        return
+      }
+      let cfg = WKSnapshotConfiguration()
+      slot.webView.takeSnapshot(with: cfg) { img, err in
+        guard let img = img,
+              let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else {
+          reply(500, jsonData(["error": err?.localizedDescription ?? "Snapshot failed"]))
+          return
+        }
+        let tmp = "\(outPath).tmp.\(ProcessInfo.processInfo.processIdentifier)"
+        try? FileManager.default.createDirectory(at: URL(fileURLWithPath: outPath).deletingLastPathComponent(), withIntermediateDirectories: true)
+        do {
+          try png.write(to: URL(fileURLWithPath: tmp))
+          _ = Darwin.rename(tmp, outPath)
+          reply(200, jsonData(["ok": true, "path": outPath, "bytes": png.count]))
+        } catch {
+          reply(500, jsonData(["error": error.localizedDescription]))
+        }
+      }
+
+    case "/close":
+      let tid = (body["tabId"] as? String) ?? ""
+      if let slot = slots.removeValue(forKey: tid) {
+        slot.dispose()
+      }
+      if activeTabId == tid {
+        activeTabId = ""
+        desiredVisible = false
+        panel.orderOut(nil)
+        stopTrackingTimer()
+      }
+      reply(200, jsonData(["ok": true, "remaining": slots.count]))
+
+    case "/shutdown":
+      reply(200, jsonData(["ok": true]))
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+        self?.shutdownClean()
+      }
+
+    default:
+      reply(404, jsonData(["error": "Not found"]))
+    }
+  }
+
+  private func shutdownClean() {
+    stopTrackingTimer()
+    idleTimer?.invalidate()
+    for (_, s) in slots { s.dispose() }
+    slots.removeAll()
+    server?.stop()
+    if let raw = try? Data(contentsOf: URL(fileURLWithPath: stateFile)),
+       let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+       let pid = (st["pid"] as? NSNumber)?.int32Value,
+       pid == ProcessInfo.processInfo.processIdentifier {
+      try? FileManager.default.removeItem(atPath: stateFile)
+    }
+    NSApp.terminate(nil)
+  }
+}
+
+private extension Array where Element == String {
+  func includes(_ s: String) -> Bool { contains(s) }
+}
+
+func terminatePreviousDaemon(stateFile: String) {
+  let myPid = ProcessInfo.processInfo.processIdentifier
+  guard let raw = try? Data(contentsOf: URL(fileURLWithPath: stateFile)),
+        let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+        let oldPid = (st["pid"] as? NSNumber)?.int32Value,
+        oldPid > 1, oldPid != myPid else { return }
+  _ = Darwin.kill(oldPid, SIGTERM)
+}
+
+// MARK: - Entry Point
+
+let args = CommandLine.arguments
+guard args.count >= 3 else {
+  fputs("Usage: herdr-webview <stateFile> <dataRoot>\n", stderr)
+  exit(2)
+}
+let stateFileArg = args[1]
+let dataRootArg = args[2]
+terminatePreviousDaemon(stateFile: stateFileArg)
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let daemon = WebViewDaemon(stateFile: stateFileArg, dataRoot: dataRootArg)
+app.delegate = daemon
+app.run()

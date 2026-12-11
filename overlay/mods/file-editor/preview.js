@@ -24,7 +24,7 @@ export async function markdownImageStamps(folder, paths, on) {
 export async function directory(run = exec) { const r = cacheRoot(); await mkdir(r, { recursive: true }); return checked("mktemp", ["-d", `${r}/preview.XXXXXXXX`], { timeout: 3000 }, run); }
 export const discard = async (dir) => { if (isSafeDiscardDir(dir, cacheRoot())) await exec("rm", ["-rf", "--", dir], { timeout: 3000 }).catch(() => {}); };
 export const removePage = async (file) => { if (file) await exec("rm", ["-f", "--", file], { timeout: 3000 }).catch(() => {}); };
-let pruned = false, nodePath = null, daemonBoot = null;
+let pruned = false, nodePath = null, daemonBoot = null, cachedDaemon = null;
 export const prune = () => { if (pruned) return; pruned = true; exec("find", [cacheRoot(), "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-name", "preview.*", "-mtime", "+1", "-exec", "rm", "-rf", "--", "{}", "+"], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +241 | xargs rm -f -- 2>/dev/null || true', "prune-html", htmlCacheDir()], { timeout: 3000 }).catch(() => {}); };
 const pngSize = async (file) => { const sz = pngSizeFromBytes(await readFile(file)); if (!sz) throw new Error("Invalid PNG output"); return sz; };
 const stage = async (p, on, info, dst) => {
@@ -113,25 +113,26 @@ async function readLiveDaemon(sleepFn = null) {
   try { const st = JSON.parse(await readFile(daemonStateFile(), "utf8")); if (st?.v !== 3 || !st.port || !st.token) return null; const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-herdr-token": st.token } }, 3000, sleepFn); return r.ok ? st : null; } catch { return null; }
 }
 const shouldRetryDaemon = (e) => !(e && typeof e.httpStatus === "number" && e.httpStatus !== 401 && e.httpStatus !== 403);
-async function ensureDaemon(sleepFn = null) {
-  const live = await readLiveDaemon(sleepFn); if (live) return live;
+async function ensureDaemon(sleepFn = null, forceRefresh = false) {
+  if (!forceRefresh && cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
+  const live = await readLiveDaemon(sleepFn); if (live) { cachedDaemon = live; return live; }
   if (!daemonBoot) daemonBoot = (async () => {
     const node = await findNode(), sf = daemonStateFile(); await mkdir(cacheRoot(), { recursive: true });
     await exec("sh", ["-c", 'nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "start-html-daemon", node, `${appHome()}/mods/file-editor/html-daemon.mjs`, sf, home()], { timeout: 5000 });
-    for (let i = 0; i < 40; i++) { const ok = await readLiveDaemon(sleepFn); if (ok) return ok; if (sleepFn) await sleepFn(80); else await new Promise((r) => exec("sh", ["-c", "sleep 0.08"], { timeout: 1000 }).then(r, r)); }
+    for (let i = 0; i < 40; i++) { const ok = await readLiveDaemon(sleepFn); if (ok) { cachedDaemon = ok; return ok; } if (sleepFn) await sleepFn(80); else await new Promise((r) => exec("sh", ["-c", "sleep 0.08"], { timeout: 1000 }).then(r, r)); }
     throw new Error("HTML preview daemon failed to start");
   })().finally(() => { daemonBoot = null; });
   return daemonBoot;
 }
 async function daemonPost(ep, payload, retry = true, sleepFn = null) {
-  const st = await ensureDaemon(sleepFn);
+  const st = await ensureDaemon(sleepFn, false);
   try {
     const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": st.token }, body: JSON.stringify(payload) }, 12000, sleepFn);
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { const err = new Error(d?.error || `HTML preview HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
     return d;
   } catch (e) {
-    if (retry && shouldRetryDaemon(e)) { await unlink(daemonStateFile()).catch(() => {}); return daemonPost(ep, payload, false, sleepFn); }
+    if (retry && shouldRetryDaemon(e)) { cachedDaemon = null; await unlink(daemonStateFile()).catch(() => {}); return daemonPost(ep, payload, false, sleepFn); }
     throw e;
   }
 }

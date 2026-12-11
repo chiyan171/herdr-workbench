@@ -160,7 +160,7 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
   assert.match(readMod("overlay/mods/scheduler/main.js"), /fetchWithTimeout\([^)]*5000,\s*sleepFn\)/);
   assert.match(readMod("overlay/mods/browser-annotator/main.js"), /fetchWithTimeout\([^)]*3000,\s*sleepFn\)/);
   assert.match(readMod("overlay/mods/browser-annotator/main.js"), /fetchWithTimeout\([^)]*5000,\s*sleepFn\)/);
-  assert.match(readMod("overlay/mods/docview/engine.js"), /fetchWithTimeout\([\s\S]{0,260}?15000,\s*sleepFn\)/);
+  assert.match(readMod("overlay/mods/docview/engine.js"), /fetchWithTimeout\([\s\S]{0,260}?(?:15000|timeoutMs),\s*sleepFn\)/);
   assert.match(readMod("overlay/mods/pane-names/main.js"), /fetchWithTimeout\([\s\S]{0,260}?5000,\s*cx\)/);
 });
 

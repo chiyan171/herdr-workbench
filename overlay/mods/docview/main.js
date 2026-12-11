@@ -1,13 +1,13 @@
 // DocView: instant Office/PDF/spreadsheet preview pane for Herdr Desktop.
 import { View, div } from "gpui-kit";
 import { Editor, EditorState, Scrollbar, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
-import { checking, exec, focused, hc, layout, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder, window as app } from "herdr";
+import { appHome, checking, exec, focused, hc, layout, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder, window as app } from "herdr";
 import { resolveTargetMachine, shouldApplyExactUpgrade, shouldConsumeOpen } from "./core.js";
 import { address, baseName, cachedPageSync, extension, invalidateStat, isAbsolute, join, loadPreview, loadXlsxSheet, localCopy, openLocal, pageOf, pageText, pagesOf, saveToDownloads, statFile, thumbsOf } from "./engine.js";
 import { SheetView } from "./sheetview.js";
 import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { autolinkMarkdown, classifyTarget, findTerminalBrowser, resolveExternalOpenCommand, resolveRevealInFinderCommand, resolveWebOpenRoute, revealInFinderLabel } from "./link-router.js";
+import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
 function webTabName(url) {
   try {
@@ -92,29 +92,41 @@ export default class DocView extends View {
     if (!on) this.watchDir(parentDir(path), cx);
     const alive = () => this.token === token && this.file === source;
     cx.spawn(async (cx) => {
-      if (!on) { const st = await statFile(null, path).catch(() => null); if (alive() && st && !st.dir) this.fileStamp = { size: st.size, mtime: st.mtime }; }
-      await loadPreview(source, { alive, update: (next) => this.apply(next, source, alive, cx), sleep: (ms) => cx.sleep(ms) });
+      await loadPreview(source, {
+        alive,
+        update: (next) => this.apply(next, source, alive, cx),
+        sleep: (ms) => cx.sleep(ms),
+        fresh: Boolean(restore?.fresh),
+      });
     });
   }
   prefetchNext(p, token, cx) {
     if (!p || p.kind !== "pages" || !(p.page < p.pages) || cachedPageSync(p.pdf, p.key, p.page + 1, p.pages)) return;
-    cx.spawn(async () => { await cx.sleep(50); if (this.token === token && !this.currentNav()) await pageOf(p.pdf, p.key, p.page + 1, p.pages).catch(() => {}); });
+    cx.spawn(async (cx) => { await cx.sleep(40); if (this.token === token && !this.currentNav()) await pageOf(p.pdf, p.key, p.page + 1, p.pages, (ms) => cx.sleep(ms)).catch(() => {}); });
   }
   async apply(next, source, alive, cx) {
     if (!alive()) return;
+    if (!source.on && next.state === "ready" && Number.isFinite(next.size) && Number.isFinite(next.mtime)) {
+      this.fileStamp = { size: next.size, mtime: next.mtime };
+    }
     if (next.state === "loading") { this.status = next.total ? `${next.label} ${mb(next.got)}/${mb(next.total)} MB` : `${next.label}…`; if (this.preview.state === "loading") this.preview = next; cx.notify(); return; }
     if (next.state === "ready" && next.kind === "markdown" && next.fast) { this.fastBackup = { ...next, upgrading: false }; this.preview = next; this.status = next.upgrading ? "Rendering exact pages…" : null; cx.notify(); return; }
     if (next.state === "ready" && (next.kind === "pages" || next.kind === "image")) {
       if (next.kind === "pages" && !shouldApplyExactUpgrade(alive(), this.file === source, this.preferFast)) {
         this.exactBackup = next; this.status = null; if (this.preview.kind === "markdown") this.preview = { ...this.preview, upgrading: false }; cx.notify(); return;
       }
-      if (!(await this.viewer.show({ path: next.path, ext: next.kind === "pages" ? "png" : next.ext, width: next.width, height: next.height }, cx, alive))) return;
-      this.preview = next; this.exactBackup = next.kind === "pages" ? next : null; this.status = null; cx.notify();
-      const page = this.restore?.page; this.restore = null;
+      const ext = next.ext || "png";
+      if (!(await this.viewer.show({ path: next.path, ext, width: next.width, height: next.height }, cx, alive))) return;
+      this.preview = next;
+      if (next.kind === "pages") this.exactBackup = next;
+      this.status = next.fast && next.upgrading ? "Rendering exact pages…" : null;
+      cx.notify();
+      const page = this.restore?.page;
+      if (!next.fast) this.restore = null;
       if (next.kind === "pages") {
         if (page > 1 && page <= next.pages) await this.drawPages(this.selectPage(page), cx);
         if (alive()) this.prefetchNext(this.preview, this.token, cx);
-        if (alive()) await this.loadThumbs(next, cx);
+        if (alive()) cx.spawn(async (cx) => this.loadThumbs(next, cx));
       }
       return;
     }
@@ -149,7 +161,7 @@ export default class DocView extends View {
   async loadThumbs(p, cx) {
     if (!(p.pages > 1) || this.strip.key === p.key) return;
     const k = (this.strip.key = p.key); this.strip.thumbs = null;
-    const list = await thumbsOf(p).catch(() => null);
+    const list = await thumbsOf(p, (ms) => cx.sleep(ms)).catch(() => null);
     if (this.strip.key === k) { this.strip.thumbs = list; this.strip.scroll.scroll_to_item(Math.max(0, (this.targetPage() ?? 1) - 1)); cx.notify(); }
   }
   currentNav() { const n = this.nav; return n && n.token === this.token && n.key === this.preview.key && this.preview.kind === "pages" ? n : null; }
@@ -162,7 +174,7 @@ export default class DocView extends View {
     const running = this.currentNav();
     if (!running) {
       const c = cachedPageSync(p.pdf, p.key, page, p.pages);
-      if (c && this.viewer.showSyncIfReady({ path: c.path, ext: "png", width: c.width, height: c.height })) {
+      if (c && this.viewer.showSyncIfReady({ path: c.path, ext: c.ext || "png", width: c.width, height: c.height })) {
         this.preview = { ...p, ...c }; this.exactBackup = this.preview; this.strip.scroll.scroll_to_item(page - 1); this.prefetchNext(this.preview, this.token, cx); cx.notify(); return;
       }
     }
@@ -174,8 +186,8 @@ export default class DocView extends View {
     try {
       while (this.currentNav() === nav && this.preview.page !== nav.page) {
         const page = nav.page, p = this.preview, alive = () => this.currentNav() === nav && nav.page === page;
-        const next = await pageOf(p.pdf, p.key, page, p.pages);
-        if (!alive() || !(await this.viewer.show({ path: next.path, ext: "png", width: next.width, height: next.height }, cx, alive))) break;
+        const next = await pageOf(p.pdf, p.key, page, p.pages, (ms) => cx.sleep(ms));
+        if (!alive() || !(await this.viewer.show({ path: next.path, ext: next.ext || "png", width: next.width, height: next.height }, cx, alive))) break;
         this.preview = { ...this.preview, ...next }; this.exactBackup = this.preview; this.prefetchNext(this.preview, this.token, cx); cx.notify();
         if (nav.page === page) break;
       }
@@ -247,7 +259,7 @@ export default class DocView extends View {
       return;
     }
     if (action === "reveal") { this.revealInFiles(file); return; }
-    if (action === "refresh") { invalidateStat(file.on, file.path); this.showFile(file.path, cx, file.on, { page: this.targetPage(), sheet: this.preview.sheet }); return; }
+    if (action === "refresh") { invalidateStat(file.on, file.path); this.showFile(file.path, cx, file.on, { page: this.targetPage(), sheet: this.preview.sheet, fresh: true }); return; }
     if (action === "table" && this.table) { this.nav = null; this.preview = this.table; this.table = null; cx.notify(); return; }
     if (action === "fast" && this.fastBackup) { this.preferFast = true; this.preview = this.fastBackup; cx.notify(); return; }
     if (action === "exact" && this.exactBackup) {
@@ -255,7 +267,7 @@ export default class DocView extends View {
       const ex = this.exactBackup, tok = this.token;
       cx.spawn(async (cx) => {
         const alive = () => this.token === tok && this.file === file;
-        if (await this.viewer.show({ path: ex.path, ext: "png", width: ex.width, height: ex.height }, cx, alive)) {
+        if (await this.viewer.show({ path: ex.path, ext: ex.ext || "png", width: ex.width, height: ex.height }, cx, alive)) {
           this.preview = ex;
           cx.notify();
           await this.loadThumbs(ex, cx);
@@ -281,9 +293,9 @@ export default class DocView extends View {
         if (action === "agent") await this.askAgent(cx);
         else if (action === "pages") {
           const sh = this.preview; this.status = "Converting with LibreOffice…"; cx.notify();
-          const pages = await pagesOf(sh.local, sh.ext, sh.key, { size: sh.size }, () => this.file === file);
-          if (this.file === file && await this.viewer.show({ path: pages.path, ext: "png", width: pages.width, height: pages.height }, cx, () => this.file === file)) {
-            this.table = sh; this.preview = pages; cx.notify(); await this.loadThumbs(pages, cx);
+          const pages = await pagesOf(sh.local, sh.ext, sh.key, { size: sh.size }, () => this.file === file, (ms) => cx.sleep(ms));
+          if (this.file === file && await this.viewer.show({ path: pages.path, ext: pages.ext || "png", width: pages.width, height: pages.height }, cx, () => this.file === file)) {
+            this.table = sh; this.preview = pages; cx.notify(); cx.spawn(async (cx) => this.loadThumbs(pages, cx));
           }
         } else {
           const st = await statFile(file.on, file.path); if (!st) throw new Error("File not found");
@@ -324,24 +336,13 @@ export default class DocView extends View {
     if (target.kind === "noop") return;
     if (target.kind === "web") {
       if (!on && !sp?.machine) {
-        if (resolveWebOpenRoute({ kind: "web", target: target.url, policy: shared("web.openPolicy") }) === "external") {
-          const cmd = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
-          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
-          return;
-        }
-        const wkey = `${sp?.id ?? ""}\nweb-browser\n${target.url}`;
-        const existing = shared("herdr.webTabs")?.[wkey];
-        if (existing && sp?.tabs?.some((t) => t.id === existing)) { cmd("tab.select", { id: existing }); return; }
         cx.spawn(async (cx) => {
-          const tb = await findTerminalBrowser(exec);
-          if (!tb) {
-            const c = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
-            exec(c.command, c.args, { timeout: 5000 }).catch(() => { try { cx.open_url(target.url); } catch {} });
-            return;
-          }
-          const name = webTabName(target.url);
-          setShared("herdr.pendingWebTab", { space: sp?.id, key: wkey, name, url: target.url, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-          cmd("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.url] });
+          const res = await openBuiltinWebOrHtml({
+            kind: "web", target: target.url, name: webTabName(target.url), space: sp,
+            key: `${sp?.id ?? ""}\nweb-browser\n${target.url}`,
+            exec, run: cmd, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
+          });
+          if (res === "failed") { try { cx.open_url(target.url); } catch {} }
         });
         return;
       }
@@ -374,22 +375,11 @@ export default class DocView extends View {
       if (!exists) { notify({ title: "文件不存在", body: target.path, level: "warning", timeout: 2400 }); return; }
       const name = baseName(target.path) || target.path;
       if (target.kind === "html" && !on && !sp?.machine) {
-        if (resolveWebOpenRoute({ kind: "html", target: target.path, policy: shared("web.openPolicy") }) === "external") {
-          const cmd = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
-          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
-          return;
-        }
-        const tb = await findTerminalBrowser(exec);
-        if (tb) {
-          const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
-          const hexist = shared("herdr.fileTabs")?.[hkey];
-          if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { cmd("tab.select", { id: hexist }); return; }
-          setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name, path: target.path, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-          cmd("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.path] });
-          return;
-        }
-        const c = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
-        exec(c.command, c.args, { timeout: 5000 }).catch(() => {});
+        await openBuiltinWebOrHtml({
+          kind: "html", target: target.path, name, space: sp,
+          key: `${sp?.id ?? ""}\nhtml-browser\n${target.path}`,
+          exec, run: cmd, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
+        });
         return;
       }
       const targetMod = target.kind === "docview" ? "docview" : "file-editor";

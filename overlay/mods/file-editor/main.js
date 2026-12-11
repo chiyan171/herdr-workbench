@@ -36,7 +36,7 @@
 // line-up, line-down, duplicate, next-same, next-change, prev-change, search-project.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, TextareaState, Textarea, TextView, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
-import { props, shared, setShared, readTextFile, writeTextFile, exec, theme, settings, nextCommand, notify, keys, checking, panes, focused, layout, run, spaces, openOverlay, closeOverlay, window as app } from "herdr";
+import { appHome, props, shared, setShared, readTextFile, writeTextFile, exec, theme, settings, nextCommand, notify, keys, checking, panes, focused, layout, run, spaces, openOverlay, closeOverlay, window as app } from "herdr";
 import * as edit from "./edit.js";
 import * as diff from "./diff.js";
 import * as remote from "./remote.js";
@@ -46,7 +46,7 @@ import { formatShortcut } from "./shortcut.js";
 import { scanMarkdownImages } from "./markdown-images.mjs";
 import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { classifyTarget, findTerminalBrowser, resolveExternalOpenCommand, resolveRevealInFinderCommand, resolveWebOpenRoute, revealInFinderLabel } from "./link-router.js";
+import { classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
 const MOD = "file-editor";
 // The pane's name while it shows no file.
@@ -411,7 +411,8 @@ export default class FileEditor extends View {
       return;
     }
     if (d.kind === "html" && d.preview && (show || side.active === id)) this.refreshPreview(d, cx);
-    this.measure(d, cx);
+    // Avoid contending an extra shell `stat` before readTextFile on text/markdown files (especially over SSH).
+    if (d.kind === "html") this.measure(d, cx);
     cx.spawn(async cx => {
       try {
         const text = await readTextFile(d.path, { on: d.on });
@@ -451,7 +452,8 @@ export default class FileEditor extends View {
         if (this.shown(d)) this.found(d.side);
         if (show && this.shown(d) && d.side === this.cur) this.focus();
         reveal(d);
-        this.head(d, cx);
+        if (d.on) cx.timer.after(60, (cx) => { if (this.docs.includes(d)) this.head(d, cx); });
+        else this.head(d, cx);
         if (d.preview && this.shown(d) && (d.kind !== "html" || !d.media)) this.refreshPreview(d, cx);
         if (this.pageBeside(d)) this.refreshMarkdown(d, cx);
       } catch (e) {
@@ -1397,25 +1399,13 @@ export default class FileEditor extends View {
     if (name === "open-live-tab" && d?.kind === "html" && !d.on) {
       const { path } = d, sp = spaces().find(s => s.active);
       if (sp?.machine) return;
-      if (resolveWebOpenRoute({ kind: "html", target: path, policy: shared("web.openPolicy") }) === "external") {
-        const cmd = resolveExternalOpenCommand(path, shared("web.externalBrowser"), "macos");
-        exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
-        return;
-      }
-      const key = `${sp?.id ?? ""}\nhtml-browser\n${path}`;
-      const existing = shared("herdr.fileTabs")?.[key];
-      if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
       const tabName = path.split("/").filter(Boolean).pop() || path;
       cx.spawn(async () => {
-        const tb = await findTerminalBrowser(exec);
-        if (!tb) {
-          const cmd = resolveExternalOpenCommand(path, shared("web.externalBrowser"), "macos");
-          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
-          notify({ title: "未安装 terminal-browser，已改用系统外部浏览器打开", level: "info", timeout: 2400 });
-          return;
-        }
-        setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name: tabName, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
-        run("tab.new", { name: tabName, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", path] });
+        await openBuiltinWebOrHtml({
+          kind: "html", target: path, name: tabName, space: sp,
+          key: `${sp?.id ?? ""}\nhtml-browser\n${path}`,
+          exec, run, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
+        });
       });
       return;
     }
@@ -2136,24 +2126,13 @@ export default class FileEditor extends View {
     if (target.kind === "noop") return;
     if (target.kind === "web") {
       if (!on && !sp?.machine) {
-        if (resolveWebOpenRoute({ kind: "web", target: target.url, policy: shared("web.openPolicy") }) === "external") {
-          const cmd = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
-          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
-          return;
-        }
-        const wkey = `${sp?.id ?? ""}\nweb-browser\n${target.url}`;
-        const existing = shared("herdr.webTabs")?.[wkey];
-        if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
         cx.spawn(async (cx) => {
-          const tb = await findTerminalBrowser(exec);
-          if (!tb) {
-            const cmd = resolveExternalOpenCommand(target.url, shared("web.externalBrowser"), "macos");
-            exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => { try { cx.open_url(target.url); } catch {} });
-            return;
-          }
-          const name = webTabName(target.url);
-          setShared("herdr.pendingWebTab", { space: sp?.id, key: wkey, name, url: target.url, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
-          run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.url] });
+          const res = await openBuiltinWebOrHtml({
+            kind: "web", target: target.url, name: webTabName(target.url), space: sp,
+            key: `${sp?.id ?? ""}\nweb-browser\n${target.url}`,
+            exec, run, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
+          });
+          if (res === "failed") { try { cx.open_url(target.url); } catch {} }
         });
         return;
       }
@@ -2177,23 +2156,11 @@ export default class FileEditor extends View {
       const exists = await exec("test", ["-f", target.path], { on, timeout: 4000 }).then((r) => r.code === 0, () => false);
       if (!exists) { notify({ title: "文件不存在", body: target.path, level: "warning", timeout: 2400 }); return; }
       if (target.kind === "html" && !on && !sp?.machine) {
-        if (resolveWebOpenRoute({ kind: "html", target: target.path, policy: shared("web.openPolicy") }) === "external") {
-          const cmd = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
-          exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
-          return;
-        }
-        const tb = await findTerminalBrowser(exec);
-        if (tb) {
-          const hkey = `${sp?.id ?? ""}\nhtml-browser\n${target.path}`;
-          const hexist = shared("herdr.fileTabs")?.[hkey];
-          if (hexist && sp?.tabs?.some(t => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
-          const hname = base(target.path) || target.path;
-          setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: target.path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
-          run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", target.path] });
-          return;
-        }
-        const cmd = resolveExternalOpenCommand(target.path, shared("web.externalBrowser"), "macos");
-        exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => {});
+        await openBuiltinWebOrHtml({
+          kind: "html", target: target.path, name: base(target.path) || target.path, space: sp,
+          key: `${sp?.id ?? ""}\nhtml-browser\n${target.path}`,
+          exec, run, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
+        });
         return;
       }
       if (target.kind === "docview") {

@@ -820,7 +820,7 @@ if (fs.existsSync(installShPath)) {
 // LINT-RC2: Byte-identical duplicated helper files across mods
 for (const [file, groupMods] of [
   ["app-config.js", ["powertools-settings", "file-explorer", "project-search", "spaces-sidebar"]],
-  ["link-router.js", ["docview", "editor-links", "file-editor", "git-panel"]],
+  ["link-router.js", ["docview", "editor-links", "file-editor", "git-panel", "web-viewer"]],
   ["models.js", ["git-panel", "scheduler"]],
   ["tab-tools.js", ["pane-names", "tabs-names"]],
 ]) {
@@ -858,6 +858,23 @@ for (const modName of mods) {
     const m = src.match(/\btint\s*\(\s*t\.(?:selected|hover)\b/);
     if (m) {
       fail(rel, lineAt(src, m.index), "LINT-GPUI-TINT-SELECTED", "Never pass t.selected or t.hover to tint(): use t.selected directly or tint(t.accent, '16')");
+    }
+  }
+}
+
+// LINT-BA-1: browser-annotator overlay must never embed inline style="..." HTML attrs (causes nonce-CSP storm)
+// and must scope passive:false wheel listeners strictly inside dynamic inspect lifecycle helpers.
+{
+  const ovRel = "overlay/mods/browser-annotator/annotator-overlay.js";
+  const ovPath = path.join(REPO_ROOT, ovRel);
+  if (fs.existsSync(ovPath)) {
+    const ovSrc = fs.readFileSync(ovPath, "utf8");
+    const mStyle = ovSrc.match(/<[a-z][^>]*\bstyle\s*=\s*["']/i);
+    if (mStyle) {
+      fail(ovRel, lineAt(ovSrc, mStyle.index), "LINT-BA-1", "annotator-overlay HTML must use adoptedStyleSheets classes, never inline style=\"...\" attrs (breaks nonce-CSP pages)");
+    }
+    if (!ovSrc.includes("syncInspectListeners") || !ovSrc.includes("syncChildInspect")) {
+      fail(ovRel, 1, "LINT-BA-1", "annotator-overlay must scope passive:false wheel/mousemove listeners inside syncInspectListeners/syncChildInspect");
     }
   }
 }

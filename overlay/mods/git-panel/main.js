@@ -37,7 +37,7 @@ import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, de
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek } from "./remote-batch.js";
-import { findTerminalBrowser, resolveExternalOpenCommand, resolveRevealInFinderCommand } from "./link-router.js";
+import { openBuiltinWebOrHtml, resolveRevealInFinderCommand } from "./link-router.js";
 
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 const gitSizeCache = (globalThis[Symbol.for("git-panel.sizeCache.v1")] ??= { wide: 0, narrow: 0 });
@@ -1459,19 +1459,12 @@ export default class GitPanel extends View {
     const targetMod = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|pdf|png|jpe?g|gif|webp|svg|bmp|ico|icns|hei[cf]|avif|tiff?)$/i.test(path) ? "docview" : EDITOR;
     const sp = spaces().find((s) => s.active);
     if (targetMod === EDITOR && /\.html?$/i.test(full) && !on && !sp?.machine) {
-      const openExt = () => {
-        const c = resolveExternalOpenCommand(full, shared("web.externalBrowser"), "macos");
-        exec(c.command, c.args, { timeout: 5000 }).catch(() => {});
-      };
-      if (shared("web.openPolicy") === "external") { openExt(); return; }
-      const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];
-      if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
       const hname = full.split("/").filter(Boolean).pop() || full;
-      findTerminalBrowser(exec).then((tb) => {
-        if (!tb) { openExt(); return; }
-        setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-        run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", full] });
-      }, () => openExt());
+      openBuiltinWebOrHtml({
+        kind: "html", target: full, name: hname, space: sp,
+        key: `${sp?.id ?? ""}\nhtml-browser\n${full}`,
+        exec, run, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
+      }).catch(() => {});
       return;
     }
     const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${full}`;

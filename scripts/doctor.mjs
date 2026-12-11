@@ -109,14 +109,19 @@ export async function runDoctor({
     try { webPrefs = JSON.parse(fs.readFileSync(webPrefsPath, "utf8")); } catch {}
   }
   const hasTb = Boolean(checks.find((c) => c.id === "bin:terminal-browser")?.path);
-  const effectivePolicy = webPrefs?.openPolicy || (hasTb ? "builtin" : "external");
-  const webAligned = !(effectivePolicy === "builtin" && !hasTb);
+  const wvBin = path.join(targetDir, "data", "web-viewer", "herdr-webview");
+  const drBin = path.join(targetDir, "data", "docview", "herdr-docrender");
+  const hasSwiftc = Boolean(detectExecutable("swiftc", { pathEnv, extraDirs: [...extraDirs, "/usr/bin"] }));
+  const hasNativeWv = platform === "darwin" && (fs.existsSync(wvBin) || hasSwiftc);
+  const effectivePolicy = webPrefs?.openPolicy || ((hasNativeWv || hasTb) ? "builtin" : "external");
+  const effectiveEngine = webPrefs?.engine || "auto";
+  const webAligned = !(effectivePolicy === "builtin" && !hasNativeWv && !hasTb);
   checks.push({
     id: "web-browser-mode",
     level: "recommended",
     status: webAligned ? "ok" : "warn",
-    detail: `openPolicy=${effectivePolicy}, terminal-browser=${hasTb ? "installed" : "missing (auto-fallback to system external browser)"}`,
-    fix: webAligned ? null : "brew install --cask terminal-browser  # or switch Web & HTML policy to external in Power Tools Settings",
+    detail: `openPolicy=${effectivePolicy}, engine=${effectiveEngine}, native-webview=${fs.existsSync(wvBin) ? "compiled" : hasNativeWv ? "swiftc-ready" : "unavailable"}, native-docrender=${fs.existsSync(drBin) ? "compiled" : (platform === "darwin" && hasSwiftc) ? "swiftc-ready" : "poppler-fallback"}, terminal-browser=${hasTb ? "installed" : "missing"}`,
+    fix: webAligned ? null : "xcode-select --install  # or brew install --cask terminal-browser",
   });
 
   const summary = {

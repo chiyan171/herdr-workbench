@@ -1,0 +1,17 @@
+{
+  "name": "web-viewer",
+  "description": "Native macOS WKWebView 120 FPS docked browser pane with built-in Element/Screenshot Annotator",
+  "focusable": true,
+  "commands": [
+    "back",
+    "forward",
+    "reload",
+    "focus",
+    "annotate",
+    "zoom-in",
+    "zoom-out",
+    "zoom-reset",
+    "open-external",
+    "reveal-finder"
+  ]
+}

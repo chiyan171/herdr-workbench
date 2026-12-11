@@ -54,15 +54,25 @@ async function resolveBrowserBin() {
   return liveHtmlProbe;
 }
 
-// Open a local HTML file in its own dedicated top-level terminal-browser tab (deduplicated per space),
-// or externally in the configured/system browser when `web.openPolicy === "external"` or terminal-browser is absent.
+let nativeWvReady = undefined;
+async function hasNativeWebView() {
+  if (nativeWvReady !== undefined) return nativeWvReady;
+  if ((window()?.platform ?? "macos") !== "macos") return (nativeWvReady = false);
+  const bin = `${appHome()}/data/web-viewer/herdr-webview`;
+  const src = `${appHome()}/mods/web-viewer/native/herdr-webview.swift`;
+  const ok = await exec("sh", ["-c", '[ -x "$1" ] || ([ -f "$2" ] && (command -v swiftc >/dev/null 2>&1 || [ -x /usr/bin/swiftc ]))', "fe-wv", bin, src], { timeout: 1500 }).then((r) => r.code === 0, () => false);
+  return (nativeWvReady = ok);
+}
+
+// Open a local HTML file in native 120 FPS web-viewer (macOS WKWebView), falling back to terminal-browser or external browser.
 export function openHtmlBrowserTab({ path, on = null }) {
   const sp = spaces().find(s => s.active);
   const openExt = () => {
     const extB = shared("web.externalBrowser");
     (extB?.bundle ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 }) : exec("open", [path], { timeout: 5000 })).catch(() => {});
   };
-  if (!on && !sp?.machine && (shared("web.openPolicy") === "external" || liveHtmlBin === false)) {
+  const eng = String(shared("web.engine") || "auto");
+  if (!on && !sp?.machine && (shared("web.openPolicy") === "external" || eng === "external")) {
     openExt();
     return;
   }
@@ -73,13 +83,28 @@ export function openHtmlBrowserTab({ path, on = null }) {
   const name = base(path) || path;
   if (Date.now() - (pendingOpens.get(key) || 0) < OPEN_DEDUPE_MS) return;
   pendingOpens.set(key, Date.now());
-  const launch = (bin) => {
+  const launchTb = (bin) => {
     if (!bin) { pendingOpens.delete(key); openExt(); return; }
     setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
     run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", bin, "open", path] });
   };
-  if (typeof liveHtmlBin === "string") launch(liveHtmlBin);
-  else resolveBrowserBin().then(launch, () => launch(false));
+  if (eng !== "terminal-browser") {
+    hasNativeWebView().then((ok) => {
+      if (ok) {
+        setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
+        run("tab.new", { name, space: sp?.id, mod: "web-viewer", props: { file: path } });
+        return;
+      }
+      if (typeof liveHtmlBin === "string") launchTb(liveHtmlBin);
+      else resolveBrowserBin().then(launchTb, () => launchTb(false));
+    }, () => {
+      if (typeof liveHtmlBin === "string") launchTb(liveHtmlBin);
+      else resolveBrowserBin().then(launchTb, () => launchTb(false));
+    });
+    return;
+  }
+  if (typeof liveHtmlBin === "string") launchTb(liveHtmlBin);
+  else resolveBrowserBin().then(launchTb, () => launchTb(false));
 }
 
 // Open a file in its own dedicated top-level Herdr tab (deduplicated per space).

@@ -2,8 +2,8 @@
 // - Supported Files documents -> docview (Office/PDF/CSV/image), terminal-browser (local HTML), or file-editor (Markdown/code/text with :line:col / #L jump).
 // - Web URLs (http/https) -> deduplicated Herdr terminal-browser live tab (fallback "pass" if remote or unavailable).
 // - Unsupported document/binary formats & non-http(s) URI schemes -> external OS default app.
-import { setShared, shared, spaces, run, exec, home, window as app } from "herdr";
-import { classifyTarget, findTerminalBrowser, parseLinkPlace, resolveExternalOpenCommand, resolveWebOpenRoute } from "./link-router.js";
+import { appHome, setShared, shared, spaces, run, exec, home, window as app } from "herdr";
+import { classifyTarget, openBuiltinWebOrHtml, parseLinkPlace } from "./link-router.js";
 
 const pendingOpens = new Map();
 function isDuplicateOpen(key) {
@@ -31,39 +31,18 @@ function webTabName(url) {
   }
 }
 
-async function openInExternalBrowser(target) {
-  const cmd = resolveExternalOpenCommand(target, shared("web.externalBrowser"), app()?.platform ?? "macos");
-  const r = await exec(cmd.command, cmd.args, { timeout: CHECK_FOR }).catch(() => null);
-  return r?.code === 0 ? "handled" : "pass";
-}
-
 async function openWebInHerdr(url, sp) {
-  if (resolveWebOpenRoute({ kind: "web", target: url, policy: shared("web.openPolicy") }) === "external") {
-    return openInExternalBrowser(url);
-  }
-  const tb = await findTerminalBrowser(exec);
-  if (!tb) return openInExternalBrowser(url);
-  const wkey = `${sp?.id ?? ""}\nweb-browser\n${url}`;
-  const existing = shared("herdr.webTabs")?.[wkey];
-  if (existing && sp?.tabs?.some((t) => t.id === existing)) {
-    run("tab.select", { id: existing });
-    return "handled";
-  }
-  const name = webTabName(url);
-  setShared("herdr.pendingWebTab", {
-    space: sp?.id,
-    key: wkey,
-    name,
-    url,
-    before: (sp?.tabs ?? []).map((t) => t.id),
-    at: Date.now(),
+  const res = await openBuiltinWebOrHtml({
+    kind: "web",
+    target: url,
+    name: webTabName(url),
+    space: sp,
+    key: `${sp?.id ?? ""}\nweb-browser\n${url}`,
+    exec, run, setShared, shared,
+    appHome: appHome(),
+    platform: app()?.platform ?? "macos",
   });
-  run("tab.new", {
-    name,
-    space: sp?.id,
-    argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", url],
-  });
-  return "handled";
+  return res === "failed" ? "pass" : "handled";
 }
 
 async function openFileTarget(target, on, sp) {
@@ -85,32 +64,18 @@ async function openFileTarget(target, on, sp) {
     return "pass";
   }
   if (target.kind === "html" && !on && !sp?.machine) {
-    if (resolveWebOpenRoute({ kind: "html", target: path, policy: shared("web.openPolicy") }) === "external") {
-      return openInExternalBrowser(path);
-    }
-    const tb = await findTerminalBrowser(exec);
-    if (!tb) return openInExternalBrowser(path);
-    const hkey = `${sp?.id ?? ""}\nhtml-browser\n${path}`;
-    const hexist = shared("herdr.fileTabs")?.[hkey];
-    if (hexist && sp?.tabs?.some((t) => t.id === hexist)) {
-      run("tab.select", { id: hexist });
-      return "handled";
-    }
     const hname = path.split("/").filter(Boolean).pop() || path;
-    setShared("herdr.pendingHtmlTab", {
-      space: sp?.id,
-      key: hkey,
+    const res = await openBuiltinWebOrHtml({
+      kind: "html",
+      target: path,
       name: hname,
-      path,
-      before: (sp?.tabs ?? []).map((t) => t.id),
-      at: Date.now(),
+      space: sp,
+      key: `${sp?.id ?? ""}\nhtml-browser\n${path}`,
+      exec, run, setShared, shared,
+      appHome: appHome(),
+      platform: app()?.platform ?? "macos",
     });
-    run("tab.new", {
-      name: hname,
-      space: sp?.id,
-      argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", path],
-    });
-    return "handled";
+    return res === "failed" ? "pass" : "handled";
   }
   const targetMod = target.kind === "docview" ? DOCVIEW : EDITOR;
   const at = target.col ? target.col - 1 : 0;
