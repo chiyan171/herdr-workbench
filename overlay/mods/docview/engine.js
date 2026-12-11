@@ -126,7 +126,7 @@ async function ensureDaemon(sleepFn = null, forceRefresh = false) {
 }
 
 async function daemonPost(ep, payload, { retry = true, sleepFn = null, timeoutMs = 120000 } = {}) {
-  const st = await ensureDaemon(sleepFn, false);
+  const st = await ensureDaemon(sleepFn, !retry);
   try {
     const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, {
       method: "POST",

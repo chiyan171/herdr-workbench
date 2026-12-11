@@ -105,6 +105,7 @@ export function estimateStageRect({
   stageSize = null,
   viewportSize = null,
   layoutTree = null,
+  uiZoom = 1,
 } = {}) {
   const vpW = Number(viewportSize?.width);
   const vpH = Number(viewportSize?.height);
@@ -136,17 +137,18 @@ export function estimateStageRect({
   const sh = Number(stageSize?.height);
   if (!Number.isFinite(sw) || !Number.isFinite(sh) || sw <= 20 || sh <= 20) return null;
 
+  const z = Number.isFinite(Number(uiZoom)) && Number(uiZoom) > 0 ? Number(uiZoom) : 1;
   const sidebarNode = findLayoutNode(layoutTree, "sidebar");
   const sidebarHidden = Boolean(sidebarNode?.hidden);
-  const sidebarW = sidebarHidden ? 0 : (Number(sidebarNode?.size?.px) || 268);
+  const sidebarW = sidebarHidden ? 0 : (Number(sidebarNode?.size?.px) || 268) * z;
   const leftMarginNode = findLayoutNode(layoutTree, "sheet-left-margin");
-  const leftMargin = Number(leftMarginNode?.size?.px) || 0;
+  const leftMargin = leftMarginNode?.hidden ? 0 : (Number(leftMarginNode?.size?.px) || 0) * z;
   const statusNode = findLayoutNode(layoutTree, "status-row");
-  const statusH = statusNode?.hidden ? 0 : (Number(statusNode?.size?.px) || 28);
+  const statusH = statusNode?.hidden ? 0 : (Number(statusNode?.size?.px) || 28) * z;
 
-  const estX = Math.max(0, Math.min(vpW - sw, sidebarW + leftMargin + 4));
-  // Bottom of stage sits directly above status-row + 4px pane gap/border
-  const estY = Math.max(0, Math.min(vpH - sh, vpH - statusH - sh - 4));
+  const estX = Math.max(0, Math.min(vpW - sw, sidebarW + leftMargin + Math.round(z)));
+  // Bottom of stage sits directly above zoomed status-row (never shifts up into wv-bar)
+  const estY = Math.max(0, Math.min(vpH - sh, vpH - statusH - sh));
   return {
     x: Math.round(estX),
     y: Math.round(estY),
@@ -205,4 +207,59 @@ export function shouldShowLiveWebView({
 export function rectSignature(rect, visible, tabId, appearance = "") {
   if (!rect) return `none|${visible ? 1 : 0}|${tabId}|${appearance}`;
   return `${rect.x},${rect.y},${rect.w},${rect.h},${rect.vpW},${rect.vpH}|${visible ? 1 : 0}|${tabId}|${appearance}`;
+}
+
+// Strict multi-tab pane ownership resolver:
+// NEVER falls back to an arbitrary background web-viewer pane (fixes multi-tab invisible-panel hijack).
+// Only binds an unclaimed pane on the active/focused tab when allowBind is true.
+export function resolveOwnPane({
+  currentPaneId = "",
+  allPanes = [],
+  allSpaces = [],
+  focusedInfo = null,
+  claimedPanes = null,
+  ownTabId = "",
+  allowBind = false,
+} = {}) {
+  const panesArr = Array.isArray(allPanes) ? allPanes : [];
+  const spacesArr = Array.isArray(allSpaces) ? allSpaces : [];
+  const claimed = claimedPanes && typeof claimedPanes === "object" ? claimedPanes : {};
+  const activeSp = spacesArr.find((s) => s.active) || null;
+  const activeTab = (activeSp?.tabs ?? []).find((t) => t.active) || null;
+  const activeTabId = activeTab?.id || focusedInfo?.tab || "";
+
+  let me = currentPaneId ? panesArr.find((p) => p.pane === currentPaneId && p.mod === "web-viewer") : null;
+  let boundPaneId = me?.pane || "";
+
+  if (!me && allowBind && activeTabId) {
+    const isFree = (p) => !claimed[p.pane] || claimed[p.pane] === ownTabId;
+    const candidates = panesArr.filter((p) => p.mod === "web-viewer" && (p.tab === activeTabId || p.focused));
+    me = candidates.find((p) => p.tab === activeTabId && p.focused && isFree(p))
+      || candidates.find((p) => p.tab === activeTabId && isFree(p))
+      || candidates.find((p) => p.focused && isFree(p))
+      || null;
+    if (me?.pane) boundPaneId = me.pane;
+  }
+
+  const myTabId = me?.tab || "";
+  const inActiveSpace = Boolean(myTabId && (activeSp?.tabs ?? []).some((t) => t.id === myTabId));
+  const isActiveTab = Boolean(myTabId && activeTab?.id === myTabId);
+  return { paneId: boundPaneId, myTabId, inActiveSpace, isActiveTab };
+}
+
+// Formal macOS WindowServer Z-order invariant (mirrors herdr-webview.swift findHerdrWindow):
+// Given front-to-back layer-0 window IDs, panel is buried iff host is visible and panel is missing or behind host.
+export function isPanelBuriedBehindHost(layer0WindowIds = [], panelWinId = 0, hostWinId = 0) {
+  if (!Array.isArray(layer0WindowIds) || !hostWinId) return false;
+  const hostIdx = layer0WindowIds.indexOf(hostWinId);
+  if (hostIdx < 0) return false;
+  const panelIdx = panelWinId ? layer0WindowIds.indexOf(panelWinId) : -1;
+  return panelIdx < 0 || panelIdx > hostIdx;
+}
+
+// Formal macOS NSWindow.Level policy (mirrors herdr-webview.swift DOCKED_ACTIVE_LEVEL):
+// Level 1 (normal + 1) ONLY while Herdr is frontmost -> zero WindowServer flicker on toolbar clicks,
+// and strictly level 0 (.normal) whenever another app is frontmost -> never floats over other apps.
+export function desiredPanelWindowLevel({ hostAppActive = false, visible = false } = {}) {
+  return visible && hostAppActive ? 1 : 0;
 }

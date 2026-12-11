@@ -125,7 +125,7 @@ async function ensureDaemon(sleepFn = null, forceRefresh = false) {
   return daemonBoot;
 }
 async function daemonPost(ep, payload, retry = true, sleepFn = null) {
-  const st = await ensureDaemon(sleepFn, false);
+  const st = await ensureDaemon(sleepFn, !retry);
   try {
     const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": st.token }, body: JSON.stringify(payload) }, 12000, sleepFn);
     const d = await r.json().catch(() => ({}));

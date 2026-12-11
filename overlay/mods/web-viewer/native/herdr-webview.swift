@@ -13,6 +13,10 @@ let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 15.0
 let MAX_PRELOAD_SLOTS = 2
+// 1 level above .normal (0) while Herdr is frontmost: prevents WindowServer from burying panel behind
+// Herdr's L=0 window on toolbar mouseDown/mouseUp (0ms flicker), while staying below .floating (3) & menus (101).
+// Drops immediately back to .normal (0) whenever another app activates so it NEVER floats over other apps.
+let DOCKED_ACTIVE_LEVEL = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)
 
 // MARK: - Minimal POSIX Loopback HTTP Server (127.0.0.1:0)
 
@@ -320,8 +324,9 @@ final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
   var pageZoom: Double = 1.0
   var overlayMounted: Bool = false
   var pendingOverlayExpand: Bool = false
+  var childPickerRegistered: Bool = false
 
-  init(tabId: String, owner: WebViewDaemon, frame: NSRect) {
+  init(tabId: String, owner: WebViewDaemon, frame: NSRect, childPickerScript: String? = nil) {
     self.tabId = tabId
     self.owner = owner
     let cfg = WKWebViewConfiguration()
@@ -352,6 +357,10 @@ final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     })();
     """
     ucc.addUserScript(WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+    if let childJs = childPickerScript, !childJs.isEmpty {
+      ucc.addUserScript(WKUserScript(source: childJs, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+      self.childPickerRegistered = true
+    }
     wv.navigationDelegate = self
     wv.uiDelegate = self
   }
@@ -453,6 +462,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   let dataRoot: String
   let annotatorDataRoot: String
   let overlayScriptPath: String
+  let annotatorDaemonScriptPath: String
   let token = randomHexToken(24)
 
   private var server: LoopbackHttpServer!
@@ -470,6 +480,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var idleTimer: Timer?
   private var lastActivity = Date()
   private var lastActiveHeartbeat = Date()
+  private var cachedAnnotatorScripts: (mtime: Date, overlay: String, child: String)? = nil
 
   init(stateFile: String, dataRoot: String) {
     self.stateFile = stateFile
@@ -478,6 +489,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     self.annotatorDataRoot = "\(herdrDataDir)/browser-annotator"
     let herdrAppHome = URL(fileURLWithPath: herdrDataDir).deletingLastPathComponent().path
     self.overlayScriptPath = "\(herdrAppHome)/mods/browser-annotator/annotator-overlay.js"
+    self.annotatorDaemonScriptPath = "\(herdrAppHome)/mods/browser-annotator/annotator-daemon.mjs"
     super.init()
   }
 
@@ -495,7 +507,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
   private func ensureSpareSlot() {
     if spareSlot != nil { return }
-    let s = TabSlot(tabId: "__spare__", owner: self, frame: NSRect(origin: .zero, size: panel.frame.size))
+    let childJs = loadAnnotatorScripts()?.child
+    let s = TabSlot(tabId: "__spare__", owner: self, frame: NSRect(origin: .zero, size: panel.frame.size), childPickerScript: childJs)
     s.webView.loadHTMLString("<!doctype html><html><body></body></html>", baseURL: nil)
     spareSlot = s
   }
@@ -532,10 +545,15 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       spareSlot = nil
       s.tabId = tabId
       s.webView.frame = NSRect(origin: .zero, size: panel.frame.size)
+      if !s.childPickerRegistered, let childJs = loadAnnotatorScripts()?.child, !childJs.isEmpty {
+        s.webView.configuration.userContentController.addUserScript(WKUserScript(source: childJs, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+        s.childPickerRegistered = true
+      }
       scheduleSpareReplenish()
       return s
     }
-    let s = TabSlot(tabId: tabId, owner: self, frame: NSRect(origin: .zero, size: panel.frame.size))
+    let childJs = loadAnnotatorScripts()?.child
+    let s = TabSlot(tabId: tabId, owner: self, frame: NSRect(origin: .zero, size: panel.frame.size), childPickerScript: childJs)
     scheduleSpareReplenish()
     return s
   }
@@ -571,6 +589,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     panel.backgroundColor = .windowBackgroundColor
     panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
     panel.hidesOnDeactivate = false
+    panel.acceptsMouseMovedEvents = true
     panel.onShortcut = { [weak self] cmd in
       guard let self = self, let slot = self.slots[self.activeTabId] else { return }
       switch cmd {
@@ -623,17 +642,24 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     trackTimer = nil
   }
 
-  private func findHerdrWindow() -> (pid: Int32, num: Int, bounds: CGRect)? {
+  private func findHerdrWindow() -> (pid: Int32, num: Int, bounds: CGRect, buriedBehindHerdr: Bool)? {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
       return nil
     }
-    var best: (Int32, Int, CGRect)? = nil
+    let selfNum = panel?.windowNumber ?? 0
+    var panelZ: Int = -1
+    var best: (Int32, Int, CGRect, Int)? = nil
     var bestArea: CGFloat = 0
-    for w in list {
+    for (idx, w) in list.enumerated() {
+      guard let num = w[kCGWindowNumber as String] as? Int else { continue }
+      // Check our own panel BEFORE filtering layer == 0, because panel uses DOCKED_ACTIVE_LEVEL (layer 1) while Herdr is active
+      if selfNum > 0 && num == selfNum {
+        panelZ = idx
+        continue
+      }
       guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
             let owner = w[kCGWindowOwnerName as String] as? String,
             let pid = w[kCGWindowOwnerPID as String] as? Int32,
-            let num = w[kCGWindowNumber as String] as? Int,
             let bd = w[kCGWindowBounds as String] as? [String: Any],
             let r = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
       let matches = (herdrPid > 0 && pid == herdrPid) || owner == "Herdr"
@@ -641,10 +667,12 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       let area = r.width * r.height
       if area > bestArea {
         bestArea = area
-        best = (pid, num, r)
+        best = (pid, num, r, idx)
       }
     }
-    return best
+    guard let b = best else { return nil }
+    let buried = (panelZ < 0) || (panelZ > b.3)
+    return (b.0, b.1, b.2, buried)
   }
 
   private func isHostAppActive() -> Bool {
@@ -702,10 +730,31 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     if boundsChanged {
       panel.setFrame(nextFrame, display: true, animate: false)
     }
-    if !panel.isVisible || forceOrder {
+    applyDockedWindowPolicy(
+      hostActive: isHostAppActive(),
+      herdrWinId: herdrWinId,
+      buriedBehindHerdr: hw.buriedBehindHerdr,
+      forceOrder: forceOrder
+    )
+    startTrackingTimer()
+  }
+
+  // Single-source-of-truth window level & ordering policy:
+  // L1 (DOCKED_ACTIVE_LEVEL) uses orderFrontRegardless() (cross-level order(.above, relativeTo: L0) fails on macOS);
+  // L0 (.normal) uses order(.above, relativeTo: herdrWinId) so panel never floats over other foreground apps.
+  private func applyDockedWindowPolicy(hostActive: Bool, herdrWinId: Int, buriedBehindHerdr: Bool, forceOrder: Bool) {
+    let desiredLevel: NSWindow.Level = hostActive ? DOCKED_ACTIVE_LEVEL : .normal
+    let levelChanged = panel.level != desiredLevel
+    if levelChanged {
+      panel.level = desiredLevel
+    }
+    if desiredLevel == DOCKED_ACTIVE_LEVEL {
+      if !panel.isVisible || buriedBehindHerdr {
+        panel.orderFrontRegardless()
+      }
+    } else if !panel.isVisible || buriedBehindHerdr || levelChanged || forceOrder {
       panel.order(.above, relativeTo: herdrWinId)
     }
-    startTrackingTimer()
   }
 
   private func mountSlot(_ slot: TabSlot) {
@@ -743,6 +792,10 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   // MARK: - Native Annotator v7 Integration
 
   private func loadAnnotatorScripts() -> (overlay: String, child: String)? {
+    let mtime = (try? FileManager.default.attributesOfItem(atPath: overlayScriptPath)[.modificationDate] as? Date) ?? Date.distantPast
+    if let c = cachedAnnotatorScripts, c.mtime == mtime {
+      return (c.overlay, c.child)
+    }
     // Use node to cleanly evaluate the ES module exports from annotator-overlay.js (exact single source of truth)
     let res = runTool("node", [
       "-e",
@@ -754,6 +807,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
           let ov = obj["overlay"] as? String,
           let ch = obj["child"] as? String else { return nil }
+    cachedAnnotatorScripts = (mtime: mtime, overlay: ov, child: ch)
     return (ov, ch)
   }
 
@@ -821,12 +875,34 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     }
   }
 
-  private func forwardToAnnotatorDaemon(action: String, payload: [String: Any]) -> (data: Any?, error: String?) {
+  private func readLiveAnnotatorDaemon() -> (port: Int, token: String)? {
     let daemonFile = "\(annotatorDataRoot)/daemon.json"
-    if let raw = try? Data(contentsOf: URL(fileURLWithPath: daemonFile)),
-       let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
-       let port = (st["port"] as? NSNumber)?.intValue,
-       let tok = st["token"] as? String, port > 0 {
+    guard let raw = try? Data(contentsOf: URL(fileURLWithPath: daemonFile)),
+          let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          let port = (st["port"] as? NSNumber)?.intValue,
+          let tok = st["token"] as? String, port > 0 else { return nil }
+    if syncLocalHttp(method: "GET", url: "http://127.0.0.1:\(port)/health", token: tok, body: nil) != nil {
+      return (port, tok)
+    }
+    return nil
+  }
+
+  private func ensureAnnotatorDaemon() -> (port: Int, token: String)? {
+    if let live = readLiveAnnotatorDaemon() { return live }
+    guard FileManager.default.fileExists(atPath: annotatorDaemonScriptPath) else { return nil }
+    let boot = "mkdir -p \"$2\" && nohup node \"$1\" \"$2\" </dev/null >/dev/null 2>&1 &"
+    _ = runTool("sh", ["-c", boot, "wv-annot-boot", annotatorDaemonScriptPath, annotatorDataRoot])
+    for _ in 0..<40 {
+      usleep(60_000)
+      if let live = readLiveAnnotatorDaemon() { return live }
+    }
+    return nil
+  }
+
+  private func forwardToAnnotatorDaemon(action: String, payload: [String: Any]) -> (data: Any?, error: String?) {
+    if let st = ensureAnnotatorDaemon() {
+      let port = st.port
+      let tok = st.token
       if action == "list_agents" {
         if let res = syncLocalHttp(method: "GET", url: "http://127.0.0.1:\(port)/agents", token: tok, body: nil) {
           return (res["agents"] ?? [], nil)
@@ -967,6 +1043,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       "loading": slot.isLoading || slot.webView.isLoading,
       "zoom": slot.pageZoom,
       "error": slot.lastError,
+      "overlayMounted": slot.overlayMounted,
+      "childPickerRegistered": slot.childPickerRegistered,
     ]
   }
 
@@ -980,6 +1058,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         "tabs": Array(slots.keys),
         "activeTabId": activeTabId,
         "visible": panel.isVisible,
+        "panelWinId": panel?.windowNumber ?? 0,
+        "panelLevel": panel?.level.rawValue ?? 0,
         "herdrWinId": herdrWinId,
         "spareReady": spareSlot != nil,
         "preloaded": preloadedSlots.count,
@@ -1009,7 +1089,9 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
     if let pid = (body["herdrPid"] as? NSNumber)?.int32Value, pid > 0 { herdrPid = pid }
     applyAppearance(body["appearance"] as? String)
-    parseRect(body["rect"] as? [String: Any])
+    if (body["visible"] as? Bool) != false {
+      parseRect(body["rect"] as? [String: Any])
+    }
 
     switch req.path {
     case "/preload":
@@ -1070,10 +1152,16 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
           slot.load(urlStr: urlStr, filePath: filePath, readRoot: readRoot)
         }
       }
-      mountSlot(slot)
-      lastActiveHeartbeat = Date()
-      desiredVisible = (body["visible"] as? Bool) ?? true
-      reconcileVisibilityAndFrame(forceOrder: true)
+      let wantVis = (body["visible"] as? Bool) ?? true
+      if wantVis {
+        mountSlot(slot)
+        lastActiveHeartbeat = Date()
+        desiredVisible = true
+        reconcileVisibilityAndFrame(forceOrder: true)
+      } else if activeTabId == tabId {
+        desiredVisible = false
+        reconcileVisibilityAndFrame(forceOrder: false)
+      }
       var st = slotStateDict(slot)
       st["adoptedPreload"] = adoptedPreload
       reply(200, jsonData(st))
@@ -1122,6 +1210,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         reply(400, jsonData(["error": "Unknown action: \(act)"]))
         return
       }
+      lastActiveHeartbeat = Date()
+      reconcileVisibilityAndFrame(forceOrder: true)
       reply(200, jsonData(slotStateDict(slot)))
 
     case "/annotate":
@@ -1135,8 +1225,18 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         reply(400, jsonData(["error": "Invalid mode: \(mode)"]))
         return
       }
+      if mode != "hide" {
+        desiredVisible = true
+        mountSlot(slot)
+        lastActiveHeartbeat = Date()
+        reconcileVisibilityAndFrame(forceOrder: false)
+      }
       handleAnnotateCommand(slot: slot, mode: mode)
-      reply(200, jsonData(["ok": true, "tabId": tid, "mode": mode]))
+      if mode != "hide" && !panel.isKeyWindow {
+        panel.makeKey()
+        panel.makeFirstResponder(slot.webView)
+      }
+      reply(200, jsonData(["ok": true, "tabId": tid, "mode": mode, "childPickerRegistered": slot.childPickerRegistered]))
 
     case "/snapshot":
       let tid = (body["tabId"] as? String) ?? activeTabId

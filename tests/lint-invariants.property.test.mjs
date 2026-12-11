@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   LEGACY_MJS_SUBPROC_TIMEOUT_RATCHET,
   LEGACY_UNGUARDED_JSON_PARSE_RATCHET,
+  checkDaemonRetryInvariants,
   checkFetchTimeoutGuards,
   checkInstallScriptInvariants,
   checkMjsSubprocessCalls,
@@ -16,6 +17,7 @@ import {
   checkUnguardedJsonParse,
   checkUnguardedRenderSpawn,
   checkVirtualListInlineHandlers,
+  checkWebViewerHostInvariants,
   findUnguardedJsonParse,
   runLint,
 } from "../scripts/lint-invariants.mjs";
@@ -290,6 +292,58 @@ export default class Good {
   `;
   const vInst = checkInstallScriptInvariants(badInstall, "install.sh");
   assert.equal(vInst.length, 2, `expected 2 LINT-PORTABLE-3 violations, got ${JSON.stringify(vInst)}`);
+});
+
+test("LINT-DAEMON-RETRY & LINT-WV-1: counterfactual fail-before / pass-after proofs for all native WebView & daemon retry regressions", () => {
+  // 1. LINT-DAEMON-RETRY: pre-fix timeout suppression & hardcoded forceRefresh=false MUST fail; fixed code MUST pass
+  const badRetryTimeout = `
+    async function daemonReq(m, ep, p, retry = true, sleepFn = null) {
+      try { return await fetch("http://127.0.0.1:9" + ep); }
+      catch (e) { if (retry && !/host task limit|timeout|timed out/i.test(String(e))) return daemonReq(m, ep, p, false, sleepFn); throw e; }
+    }`;
+  const badHardFalse = `
+    async function ensureDaemon(sleepFn, forceRefresh = false) { return null; }
+    async function daemonPost(ep, p, retry = true, sleepFn = null) { const st = await ensureDaemon(sleepFn, false); return st; }`;
+  const goodRetry = `
+    async function ensureDaemon(sleepFn, forceRefresh = false) { return null; }
+    async function daemonReq(m, ep, p, retry = true, sleepFn = null) {
+      const st = await ensureDaemon(sleepFn, !retry);
+      try { return st; } catch (e) { if (retry && !/host task limit/i.test(String(e))) return daemonReq(m, ep, p, false, sleepFn); throw e; }
+    }`;
+  assert.equal(checkDaemonRetryInvariants(badRetryTimeout, "overlay/mods/x/main.js").length, 1);
+  assert.equal(checkDaemonRetryInvariants(badHardFalse, "overlay/mods/x/main.js").length, 1);
+  assert.deepEqual(checkDaemonRetryInvariants(goodRetry, "overlay/mods/x/main.js"), []);
+
+  // 2. LINT-WV-1: real repo files pass with 0 violations; every single pre-fix mutation MUST fail!
+  const realSwift = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
+  const realMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/main.js"), "utf8");
+  assert.deepEqual(checkWebViewerHostInvariants(realSwift, realMain), []);
+
+  const swiftMutations = [
+    ["L0-only flicker (no DOCKED_ACTIVE_LEVEL)", realSwift.replace("let DOCKED_ACTIVE_LEVEL = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)", "let DOCKED_ACTIVE_LEVEL = NSWindow.Level.normal")],
+    ["cross-level order(.above) on L1 (no orderFrontRegardless)", realSwift.replace("panel.orderFrontRegardless()", "panel.order(.above, relativeTo: herdrWinId)")],
+    ["missing CHILD_FRAME_PICKER_SCRIPT WKUserScript", realSwift.replaceAll("WKUserScript(source: childJs, injectionTime: .atDocumentEnd, forMainFrameOnly: false)", "// omitted")],
+    ["missing acceptsMouseMovedEvents", realSwift.replace("panel.acceptsMouseMovedEvents = true", "")],
+    ["missing ensureAnnotatorDaemon auto-boot", realSwift.replaceAll("ensureAnnotatorDaemon()", "readLiveAnnotatorDaemon()")],
+    ["background /open(visible:false) hijacking activeTabId", realSwift.replace("if wantVis {", "if true {")],
+  ];
+  for (const [label, mutated] of swiftMutations) {
+    const v = checkWebViewerHostInvariants(mutated, realMain);
+    assert.ok(v.length >= 1, `LINT-WV-1 MUST fail on pre-fix Swift mutation: ${label}`);
+  }
+
+  const mainMutations = [
+    ["stale shared('web.claimedPanes') hot-reload deadlock", realMain.replace("const livePaneOwners = new Map()", 'const x = shared("web.claimedPanes")')],
+    ["background web-viewer pane fallback hijack", realMain + '\nconst bad = x || allPanes.find((p) => p.mod === "web-viewer");'],
+    ["missing Frame-0 uiZoom scaling", realMain.replace("uiZoom: Number(settings()?.zoom) || 1", "")],
+    ["init() forceOpen=true discarding /preload", realMain.replace("this.scheduleSync(cx, false, { allowBind: false })", "this.scheduleSync(cx, true, { allowBind: false })")],
+    ["missing daemon-restart exists:false auto-heal", realMain.replace('ep === "/sync" && res?.exists === false', "false")],
+    ["toolbar clipping without min_w(0)", realMain.replace('id("wv-bar").h(TOOLBAR_HEIGHT).min_w(0)', 'id("wv-bar").h(TOOLBAR_HEIGHT)')],
+  ];
+  for (const [label, mutated] of mainMutations) {
+    const v = checkWebViewerHostInvariants(realSwift, mutated);
+    assert.ok(v.length >= 1, `LINT-WV-1 MUST fail on pre-fix main.js mutation: ${label}`);
+  }
 });
 
 test("Full repository runLint() passes with 0 violations across all 30 mods", () => {

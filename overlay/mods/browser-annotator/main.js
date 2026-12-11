@@ -96,8 +96,8 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
     return d;
   } catch (e) {
     const msg = String(e?.message ?? e ?? "");
-    if (retry && !/host task limit|timeout|timed out|abort/i.test(msg) && (!e?.httpStatus || e.httpStatus === 401)) {
-      if (e?.httpStatus === 401) await unlink(stateFile()).catch(() => {});
+    if (retry && !/host task limit/i.test(msg) && (!e?.httpStatus || e.httpStatus === 401)) {
+      await unlink(stateFile()).catch(() => {});
       return daemonReq(method, ep, payload, false, sleepFn);
     }
     throw e;

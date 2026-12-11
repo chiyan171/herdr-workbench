@@ -911,10 +911,116 @@ for (const modName of mods) {
     for (const v of checkRenderStateCreation(src, rel)) {
       fail(v.file, v.line, v.rule, v.msg);
     }
+    for (const v of checkDaemonRetryInvariants(src, rel)) {
+      fail(v.file, v.line, v.rule, v.msg);
+    }
+  }
+}
+
+// LINT-WV-1: Native macOS WKWebView host + web-viewer mod structural invariants
+{
+  const wvSwiftRel = "overlay/mods/web-viewer/native/herdr-webview.swift";
+  const wvMainRel = "overlay/mods/web-viewer/main.js";
+  const wvSwiftPath = path.join(REPO_ROOT, wvSwiftRel);
+  const wvMainPath = path.join(REPO_ROOT, wvMainRel);
+  if (fs.existsSync(wvSwiftPath) && fs.existsSync(wvMainPath)) {
+    const swiftSrc = fs.readFileSync(wvSwiftPath, "utf8");
+    const mainSrc = fs.readFileSync(wvMainPath, "utf8");
+    for (const v of checkWebViewerHostInvariants(swiftSrc, mainSrc, wvSwiftRel, wvMainRel)) {
+      fail(v.file, v.line, v.rule, v.msg);
+    }
   }
 }
 
   return { violations: [...violations], modCount: mods.length };
+}
+
+// LINT-DAEMON-RETRY: Loopback daemon request retries must never suppress timeout recovery or hardcode forceRefresh=false
+export function checkDaemonRetryInvariants(src, rel = "<inline>") {
+  const found = [];
+  if (/\b(?:daemonReq|daemonPost)\s*\(/.test(src)) {
+    const mTimeoutBlock = src.match(/!\s*\/[^/\n]*(?:timeout|timed out)[^/\n]*\/i\.test\s*\(/);
+    if (mTimeoutBlock) {
+      found.push({
+        file: rel,
+        line: lineAt(src, mTimeoutBlock.index),
+        rule: "LINT-DAEMON-RETRY",
+        msg: "Loopback daemon retry must NOT suppress retries on timeout (blocks stale-port recovery after daemon restart)",
+      });
+    }
+    if (/function\s+ensureDaemon\s*\([^)]*forceRefresh/.test(src)) {
+      const mHardFalse = src.match(/await\s+ensureDaemon\s*\(\s*sleepFn\s*,\s*false\s*\)/);
+      if (mHardFalse) {
+        found.push({
+          file: rel,
+          line: lineAt(src, mHardFalse.index),
+          rule: "LINT-DAEMON-RETRY",
+          msg: "daemonReq/daemonPost must pass !retry (not hardcoded false) to ensureDaemon(sleepFn, !retry) so retries bypass stale cached ports",
+        });
+      }
+    }
+  }
+  return found;
+}
+
+// LINT-WV-1: Structural enforcement for native macOS WKWebView docked panel (zero flicker, child-iframe picking, multi-tab isolation, hot-reload & daemon-restart auto-heal)
+export function checkWebViewerHostInvariants(swiftSrc, mainSrc, relSwift = "herdr-webview.swift", relMain = "web-viewer/main.js") {
+  const found = [];
+  // 1. Dynamic window level (normal + 1 when Herdr active, normal when inactive) + single-source-of-truth policy
+  if (!swiftSrc.includes("let DOCKED_ACTIVE_LEVEL = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)")) {
+    found.push({ file: relSwift, line: 1, rule: "LINT-WV-1", msg: "Must define DOCKED_ACTIVE_LEVEL = normal + 1 to prevent toolbar-click WindowServer white flicker" });
+  }
+  if (!swiftSrc.includes("applyDockedWindowPolicy(") || !swiftSrc.includes("panel.orderFrontRegardless()") || !swiftSrc.includes("panel.order(.above, relativeTo: herdrWinId)")) {
+    found.push({ file: relSwift, line: 1, rule: "LINT-WV-1", msg: "Must route all window level/order changes through applyDockedWindowPolicy() using orderFrontRegardless() for L1 and order(.above, relativeTo:) for L0" });
+  }
+  // 2. findHerdrWindow must record panelZ BEFORE filtering layer == 0
+  const findStart = swiftSrc.indexOf("private func findHerdrWindow()");
+  const findEnd = swiftSrc.indexOf("private func isHostAppActive()");
+  if (findStart >= 0 && findEnd > findStart) {
+    const findBody = swiftSrc.slice(findStart, findEnd);
+    const selfIdx = findBody.indexOf("if selfNum > 0 && num == selfNum");
+    const layerIdx = findBody.indexOf("guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0");
+    if (!(selfIdx > 0 && layerIdx > selfIdx)) {
+      found.push({ file: relSwift, line: lineAt(swiftSrc, findStart), rule: "LINT-WV-1", msg: "findHerdrWindow() must record panelZ BEFORE filtering layer == 0 so L1 panel is tracked accurately" });
+    }
+  }
+  // 3. Child/sandboxed iframe element picking + mouse hover + annotator-daemon auto-boot
+  if (!swiftSrc.includes("WKUserScript(source: childJs, injectionTime: .atDocumentEnd, forMainFrameOnly: false)")) {
+    found.push({ file: relSwift, line: 1, rule: "LINT-WV-1", msg: "TabSlot must register CHILD_FRAME_PICKER_SCRIPT with forMainFrameOnly: false so sandboxed/cross-origin iframes (e.g., Magpie Artifacts) support element picking" });
+  }
+  if (!swiftSrc.includes("panel.acceptsMouseMovedEvents = true")) {
+    found.push({ file: relSwift, line: 1, rule: "LINT-WV-1", msg: "Non-activating WebHostPanel must enable acceptsMouseMovedEvents = true for live hover highlight" });
+  }
+  if (!swiftSrc.includes("ensureAnnotatorDaemon()")) {
+    found.push({ file: relSwift, line: 1, rule: "LINT-WV-1", msg: "forwardToAnnotatorDaemon() must auto-boot annotator-daemon.mjs via ensureAnnotatorDaemon()" });
+  }
+  // 4. Background /open(visible:false) must never hijack activeTabId / desiredVisible / stageRect; /annotate hide must not show panel
+  if (!swiftSrc.includes('if (body["visible"] as? Bool) != false') || !swiftSrc.includes("if wantVis {")) {
+    found.push({ file: relSwift, line: 1, rule: "LINT-WV-1", msg: "Background /open(visible:false) must not hijack activeTabId, desiredVisible, or stageRect" });
+  }
+  if (!/if mode != "hide"[\s\S]{0,120}desiredVisible = true/.test(swiftSrc)) {
+    found.push({ file: relSwift, line: 1, rule: "LINT-WV-1", msg: "/annotate mode=hide must not set desiredVisible = true" });
+  }
+  // 5. web-viewer/main.js multi-tab ownership, hot-reload safety, Frame-0 zoom alignment, preload adoption, auto-heal & overflow clamping
+  if (mainSrc.includes('shared("web.claimedPanes")') || !mainSrc.includes("const livePaneOwners = new Map()")) {
+    found.push({ file: relMain, line: 1, rule: "LINT-WV-1", msg: "Pane ownership must use module-local livePaneOwners Map (never shared('web.claimedPanes') which deadlocks after mod hot-reload)" });
+  }
+  if (mainSrc.includes('|| allPanes.find((p) => p.mod === "web-viewer")')) {
+    found.push({ file: relMain, line: 1, rule: "LINT-WV-1", msg: "Never fall back to an arbitrary background web-viewer pane (causes 2nd tab invisible-panel hijack)" });
+  }
+  if (!mainSrc.includes("uiZoom: Number(settings()?.zoom) || 1")) {
+    found.push({ file: relMain, line: 1, rule: "LINT-WV-1", msg: "computeCurrentRect() must pass uiZoom so Frame-0 stageRect aligns at non-1.0 Herdr zoom" });
+  }
+  if (!mainSrc.includes("this.scheduleSync(cx, false, { allowBind: false })")) {
+    found.push({ file: relMain, line: 1, rule: "LINT-WV-1", msg: "init() must call scheduleSync(cx, false, { allowBind: false }) so /open adopts /preload instead of reloading" });
+  }
+  if (!mainSrc.includes('ep === "/sync" && res?.exists === false') || !mainSrc.includes("ensureTabOpenForCommand")) {
+    found.push({ file: relMain, line: 1, rule: "LINT-WV-1", msg: "web-viewer/main.js must auto-heal via /open on exists:false / 404 after daemon restart" });
+  }
+  if (!mainSrc.includes('id("wv-root").size_full().min_w(0).min_h(0).overflow_hidden()') || !mainSrc.includes('id("wv-bar").h(TOOLBAR_HEIGHT).min_w(0)')) {
+    found.push({ file: relMain, line: 1, rule: "LINT-WV-1", msg: "wv-root and wv-bar must clamp min_w(0) and overflow_hidden() so right-side toolbar controls never clip" });
+  }
+  return found;
 }
 
 // LINT-PORTABLE-1 & LINT-PORTABLE-2: Pure portable source checker (zero private apps/IDs, zero Apple-Silicon-only terminal-browser hardcoding)

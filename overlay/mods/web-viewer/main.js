@@ -11,7 +11,7 @@ import {
 import { readFile, unlink } from "fs/promises";
 import {
   TOOLBAR_HEIGHT, estimateStageRect, normalizeWebInput, rectSignature,
-  shouldShowLiveWebView, webTabLabel,
+  resolveOwnPane, shouldShowLiveWebView, webTabLabel,
 } from "./core.js";
 import { resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
@@ -46,13 +46,15 @@ async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
     if (st?.v !== 1 || !st.port || !st.token) return null;
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } }, 2000, sleepFn);
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } }, 600, sleepFn);
     return r.ok ? st : null;
   } catch { return null; }
 }
 
 let bootPromise = null;
 let cachedDaemon = null;
+// Module-local pane ownership table (automatically wiped clean on mod hot-reload; never leaves stale dead tabIds!)
+const livePaneOwners = new Map();
 
 async function ensureDaemon(sleepFn, forceRefresh = false) {
   if (!forceRefresh) {
@@ -101,17 +103,19 @@ nohup "$1" "$4" "$3" </dev/null >/dev/null 2>&1 &`;
 }
 
 async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
-  const st = await ensureDaemon(sleepFn, false);
+  const st = await ensureDaemon(sleepFn, !retry);
   try {
     const init = { method, headers: { "x-webview-token": st.token } };
     if (method === "POST") { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(payload ?? {}); }
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, init, 5000, sleepFn);
+    // Loopback herdr-webview replies in 1-6ms; 1500ms catches stale/dead cached ports fast on first attempt
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, init, retry ? 1500 : 5000, sleepFn);
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { const err = new Error(d?.error || `HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
     return d;
   } catch (e) {
     const msg = String(e?.message ?? e ?? "");
-    if (retry && !/host task limit|timeout|timed out|abort/i.test(msg) && (!e?.httpStatus || e.httpStatus === 401)) {
+    // On first attempt, retry ANY transport/timeout/401 failure with forceRefresh=true (evicts stale shared("web.daemon"))
+    if (retry && !/host task limit/i.test(msg) && (!e?.httpStatus || e.httpStatus === 401)) {
       cachedDaemon = null;
       try { setShared("web.daemon", null); } catch {}
       if (e?.httpStatus === 401) await unlink(stateFile()).catch(() => {});
@@ -155,6 +159,7 @@ export default class WebViewer extends View {
     if (checking()) return;
 
     // Capture viewport/appearance immediately and kick off /open at t=0ms (in parallel with Frame 1 layout!)
+    // allowBind=false in init() so we NEVER lock onto an existing background web-viewer tab before GPUI focuses us.
     try {
       const vp = globalThis.window?.viewport_size?.();
       if (vp && vp.width > 0 && vp.height > 0) this.lastViewport = vp;
@@ -162,16 +167,16 @@ export default class WebViewer extends View {
       if (ap) this.lastAppearance = ap;
     } catch {}
     if (this.targetUrl || this.targetFile) {
-      this.scheduleSync(cx, true);
+      this.scheduleSync(cx, false, { allowBind: false });
     }
 
-    // 150ms local signature check (O(1), zero IPC when unchanged) + 1200ms remote state sync
+    // 60ms local signature check (O(1), zero IPC when unchanged) + fast 180ms state sync while loading, 1200ms steady-state
     this._tickCount = 0;
-    this._pollTimer = cx.timer.every(150, (cx) => {
+    this._pollTimer = cx.timer.every(60, (cx) => {
       if (this.disposed || app()?.visible === false) return;
       this._tickCount += 1;
-      this.scheduleSync(cx, false);
-      if (this._tickCount % 8 === 0) this.syncStateTick(cx);
+      this.scheduleSync(cx, false, { allowBind: Boolean(this._renderedOnce) });
+      if (this._tickCount % (this.loading ? 3 : 20) === 0) this.syncStateTick(cx);
     });
 
     cx.spawn(async (cx) => {
@@ -193,15 +198,35 @@ export default class WebViewer extends View {
     });
   }
 
+  releaseClaimedPane() {
+    if (!this.paneId) return;
+    if (livePaneOwners.get(this.paneId) === this.tabId) {
+      livePaneOwners.delete(this.paneId);
+    }
+  }
+
+  claimPane(paneId) {
+    if (!paneId) return;
+    this.paneId = paneId;
+    try {
+      const all = new Set((panes() ?? []).map((p) => p.pane));
+      for (const k of Array.from(livePaneOwners.keys())) {
+        if (!all.has(k)) livePaneOwners.delete(k);
+      }
+    } catch {}
+    livePaneOwners.set(paneId, this.tabId);
+  }
+
   async close(cx) {
     this.disposed = true;
     this.pendingSync = null;
     this._pollTimer?.cancel?.();
     this.urlInput?.release?.();
+    this.releaseClaimedPane();
     const tid = this.tabId;
     const sleepFn = cx?.sleep ? (ms) => cx.sleep(ms) : null;
     try {
-      const st = cachedDaemon || await readLiveDaemon(sleepFn);
+      const st = cachedDaemon || shared("web.daemon") || await readLiveDaemon(sleepFn);
       if (!st) return;
       await fetchWithTimeout(`http://127.0.0.1:${st.port}/close`, {
         method: "POST",
@@ -211,20 +236,21 @@ export default class WebViewer extends View {
     } catch {}
   }
 
-  findOwnTab() {
-    const allPanes = panes() ?? [];
-    let me = this.paneId ? allPanes.find((p) => p.pane === this.paneId) : null;
-    if (!me) {
-      me = allPanes.find((p) => p.mod === "web-viewer" && (p.focused || p.tab === focused()?.tab))
-        || allPanes.find((p) => p.mod === "web-viewer");
+  findOwnTab(allowBind = false) {
+    const claimed = Object.fromEntries(livePaneOwners.entries());
+    const res = resolveOwnPane({
+      currentPaneId: this.paneId,
+      allPanes: panes() ?? [],
+      allSpaces: spaces() ?? [],
+      focusedInfo: focused(),
+      claimedPanes: claimed,
+      ownTabId: this.tabId,
+      allowBind,
+    });
+    if (res.paneId && res.paneId !== this.paneId) {
+      this.claimPane(res.paneId);
     }
-    if (me?.pane) this.paneId = me.pane;
-    const myTabId = me?.tab || "";
-    const activeSp = (spaces() ?? []).find((s) => s.active) || null;
-    const activeTab = (activeSp?.tabs ?? []).find((t) => t.active) || null;
-    const inActiveSpace = Boolean(myTabId && (activeSp?.tabs ?? []).some((t) => t.id === myTabId));
-    const isActiveTab = Boolean(myTabId && activeTab?.id === myTabId);
-    return { inActiveSpace, isActiveTab, myTabId };
+    return res;
   }
 
   computeCurrentRect() {
@@ -233,12 +259,13 @@ export default class WebViewer extends View {
       stageSize: this.stageSize,
       viewportSize: this.lastViewport,
       layoutTree: layout(),
+      uiZoom: Number(settings()?.zoom) || 1,
     });
   }
 
-  scheduleSync(cx, forceOpen = false) {
+  scheduleSync(cx, forceOpen = false, { allowBind = true } = {}) {
     if (this.disposed || checking()) return;
-    const { inActiveSpace, isActiveTab } = this.findOwnTab();
+    const { inActiveSpace, isActiveTab } = this.findOwnTab(allowBind);
     const rect = this.computeCurrentRect();
     const visible = shouldShowLiveWebView({
       isActiveSpace: inActiveSpace,
@@ -282,6 +309,13 @@ export default class WebViewer extends View {
             appearance: this.lastAppearance,
           };
         const res = await daemonReq("POST", ep, body, true, (ms) => cx.sleep(ms));
+        if (ep === "/sync" && res?.exists === false && (this.targetUrl || this.targetFile)) {
+          // Daemon restarted or evicted slot: transparently re-open on next flush
+          this.opened = false;
+          this.lastSyncSig = "";
+          this.pendingSync = { rect: job.rect, visible: job.visible, forceOpen: false, sig: job.sig };
+          return;
+        }
         this.opened = true;
         this.lastSyncSig = job.sig;
         this.applyRemoteState(res);
@@ -317,6 +351,12 @@ export default class WebViewer extends View {
     cx.spawn(async (cx) => {
       try {
         const res = await daemonReq("GET", `/state?tabId=${encodeURIComponent(this.tabId)}`, null, false, (ms) => cx.sleep(ms));
+        if (res?.exists === false && (this.targetUrl || this.targetFile)) {
+          this.opened = false;
+          this.lastSyncSig = "";
+          this.scheduleSync(cx, false);
+          return;
+        }
         const prevLoading = this.loading, prevTitle = this.title, prevBack = this.canGoBack, prevFwd = this.canGoForward;
         this.applyRemoteState(res);
         if (prevLoading !== this.loading || prevTitle !== this.title || prevBack !== this.canGoBack || prevFwd !== this.canGoForward) {
@@ -338,10 +378,37 @@ export default class WebViewer extends View {
     this.scheduleSync(cx, true);
   }
 
+  async ensureTabOpenForCommand(cx) {
+    if (!(this.targetUrl || this.targetFile)) return;
+    const rect = this.computeCurrentRect();
+    const res = await daemonReq("POST", "/open", {
+      tabId: this.tabId,
+      url: this.targetUrl || undefined,
+      file: this.targetFile || undefined,
+      readRoot: this.readRoot || undefined,
+      rect: rect || undefined,
+      visible: true,
+      appearance: this.lastAppearance,
+      force: false,
+    }, true, (ms) => cx.sleep(ms));
+    this.opened = true;
+    this.applyRemoteState(res);
+  }
+
   sendAction(action, cx, extra = {}) {
     cx.spawn(async (cx) => {
       try {
-        const res = await daemonReq("POST", "/action", { tabId: this.tabId, action, ...extra }, true, (ms) => cx.sleep(ms));
+        let res;
+        try {
+          res = await daemonReq("POST", "/action", { tabId: this.tabId, action, ...extra }, true, (ms) => cx.sleep(ms));
+        } catch (e) {
+          if (e?.httpStatus === 404 && (this.targetUrl || this.targetFile)) {
+            await this.ensureTabOpenForCommand(cx);
+            res = await daemonReq("POST", "/action", { tabId: this.tabId, action, ...extra }, true, (ms) => cx.sleep(ms));
+          } else {
+            throw e;
+          }
+        }
         this.applyRemoteState(res);
         cx.notify();
       } catch (e) {
@@ -353,7 +420,16 @@ export default class WebViewer extends View {
   toggleAnnotate(cx) {
     cx.spawn(async (cx) => {
       try {
-        await daemonReq("POST", "/annotate", { tabId: this.tabId, mode: "toggle" }, true, (ms) => cx.sleep(ms));
+        try {
+          await daemonReq("POST", "/annotate", { tabId: this.tabId, mode: "toggle" }, true, (ms) => cx.sleep(ms));
+        } catch (e) {
+          if (e?.httpStatus === 404 && (this.targetUrl || this.targetFile)) {
+            await this.ensureTabOpenForCommand(cx);
+            await daemonReq("POST", "/annotate", { tabId: this.tabId, mode: "toggle" }, true, (ms) => cx.sleep(ms));
+          } else {
+            throw e;
+          }
+        }
       } catch (e) {
         notify({ title: "开启标注失败", body: String(e?.message ?? e), level: "error", timeout: 2600 });
       }
@@ -379,6 +455,7 @@ export default class WebViewer extends View {
 
   render(_cx) {
     const t = theme();
+    this._renderedOnce = true;
     try {
       const vp = globalThis.window?.viewport_size?.();
       if (vp && vp.width > 0 && vp.height > 0) this.lastViewport = vp;
@@ -387,7 +464,7 @@ export default class WebViewer extends View {
     } catch {}
 
     const btn = (id, label, onClick, { disabled = false, accent = false } = {}) =>
-      h_flex().id(id).h(22).px(7).flex_none().items_center().rounded(5).text_size(11)
+      h_flex().id(id).h(22).px(7).flex_none().items_center().rounded(5).text_size(11).whitespace_nowrap()
         .when(disabled, (e) => e.text_color(t.dim).opacity(0.45))
         .when(!disabled && accent, (e) => e.cursor_pointer().bg(t.solid).text_color(t.solid_foreground).font_medium())
         .when(!disabled && !accent, (e) => e.cursor_pointer().bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
@@ -396,16 +473,16 @@ export default class WebViewer extends View {
 
     const zoomPct = `${Math.round((this.zoom || 1) * 100)}%`;
 
-    return v_flex().id("wv-root").size_full().bg(t.background).text_color(t.foreground)
+    return v_flex().id("wv-root").size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground)
       .track_focus(this.handle)
       .child(
-        h_flex().id("wv-bar").h(TOOLBAR_HEIGHT).w_full().px(8).gap(6).flex_none().items_center()
-          .bg(t.chrome).border_b_1().border_color(t.border)
+        h_flex().id("wv-bar").h(TOOLBAR_HEIGHT).min_w(0).px(8).gap(6).flex_none().items_center().overflow_hidden()
+          .bg(t.surface ?? t.background).border_b(1).border_color(t.border)
           .child(btn("wv-back", "←", (cx) => this.sendAction("back", cx), { disabled: !this.canGoBack }))
           .child(btn("wv-fwd", "→", (cx) => this.sendAction("forward", cx), { disabled: !this.canGoForward }))
           .child(btn("wv-reload", this.loading ? "…" : "↻", (cx) => this.sendAction("reload", cx)))
           .child(
-            h_flex().flex_1().min_w(0).h(24).px(8).items_center().rounded(6).bg(t.input).border_1().border_color(t.border)
+            h_flex().flex_1().min_w(0).h(24).px(8).items_center().overflow_hidden().rounded(6).bg(t.raised).border_1().border_color(t.border)
               .child(Input.new(this.urlInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))
           )
           .child(btn("wv-zout", "−", (cx) => this.sendAction("zoom-out", cx)))
@@ -416,7 +493,7 @@ export default class WebViewer extends View {
           .child(btn("wv-ext", "↗ 外部", (cx) => this.openExternal(cx)))
       )
       .child(
-        v_flex().id("wv-stage").flex_1().min_h(0).w_full().items_center().justify_center().gap(8).bg(t.background)
+        v_flex().id("wv-stage").flex_1().min_w(0).min_h(0).w_full().items_center().justify_center().gap(8).overflow_hidden().bg(t.background)
           .on_size_change((size, cx) => {
             if (!size || size.width <= 0 || size.height <= 0) return;
             try {

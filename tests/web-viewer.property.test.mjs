@@ -233,12 +233,16 @@ test("WV4 [E2E]: real compiled Swift herdr-webview daemon enforces 0600 state, 4
     const hdr = fs.readFileSync(snapFile).subarray(0, 4);
     assert.deepEqual([...hdr], [0x89, 0x50, 0x4E, 0x47], "snapshot must be valid PNG");
 
-    // Multi-tab isolation: background tab /sync(visible:false) must NOT steal activeTabId or hide foreground tab
+    // Multi-tab isolation: background /open(visible:false) and /sync(visible:false) must NEVER steal activeTabId or hide foreground tab
+    const syncFg = await req("POST", "/sync", { tabId: "e2e_1", activeTabId: "e2e_1", visible: true });
+    assert.equal(syncFg.status, 200);
     const opened2 = await req("POST", "/open", { tabId: "e2e_2", file: htmlFile, visible: false });
     assert.equal(opened2.status, 200);
-    const syncBg = await req("POST", "/sync", { tabId: "e2e_1", visible: false });
+    const hAfterBgOpen = await req("GET", "/health");
+    assert.equal(hAfterBgOpen.data.activeTabId, "e2e_1", "background /open(visible:false) must NEVER hijack activeTabId");
+    const syncBg = await req("POST", "/sync", { tabId: "e2e_2", visible: false });
     assert.equal(syncBg.status, 200);
-    assert.equal(syncBg.data.tabId, "e2e_2", "background tab sync must not hijack activeTabId");
+    assert.equal(syncBg.data.tabId, "e2e_1", "background /sync(visible:false) must NEVER hijack activeTabId");
     const closed2 = await req("POST", "/close", { tabId: "e2e_2" });
     assert.equal(closed2.data.remaining, 1);
     assert.equal(closed2.data.spareReady, true, "closing tab must recycle WKWebView into spareSlot");
@@ -328,26 +332,28 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     "View", "div", "h_flex", "v_flex", "Input", "InputState",
     "appHome", "checking", "exec", "focused", "home", "layout", "nextCommand", "notify", "panes", "props",
     "setShared", "settings", "shared", "spaces", "theme", "app", "readFile", "unlink",
-    "TOOLBAR_HEIGHT", "estimateStageRect", "normalizeWebInput", "rectSignature", "shouldShowLiveWebView", "webTabLabel",
+    "TOOLBAR_HEIGHT", "estimateStageRect", "normalizeWebInput", "rectSignature", "resolveOwnPane", "shouldShowLiveWebView", "webTabLabel",
     "resolveExternalOpenCommand", "resolveRevealInFinderCommand", "revealInFinderLabel",
     transformed,
   );
+  let inRender = false;
   const WebViewer = fn(
     class View {}, makeEl, makeEl, makeEl, { new: makeEl }, { new: () => ({ on: () => {}, value: () => "", set_value: () => {}, release: () => {} }) },
     () => "/tmp/wv-smoke", () => false, async () => ({ code: 0, stdout: "", stderr: "" }),
     () => ({ tab: "t1", pane: "p1", cwd: "/tmp" }), () => "/tmp", () => ({ left: 220, right: 0 }),
     () => new Promise(() => {}), () => {}, () => [{ pane: "p1", tab: "t1", mod: "web-viewer", focused: true }],
-    () => ({ url: "http://127.0.0.1:3425/a/test/" }), () => {}, () => ({}), () => false,
+    () => ({ url: "http://127.0.0.1:3425/a/test/" }),
+    () => { if (inRender) throw new Error("setShared() must never run during render()"); },
+    () => ({}), () => false,
     () => [{ id: "sp1", active: true, tabs: [{ id: "t1", active: true }] }],
-    () => ({ background: "#fff", foreground: "#000", chrome: "#eee", border: "#ddd", input: "#fff", raised: "#f5f5f5", hover: "#eaeaea", muted: "#666", dim: "#999", solid: "#111", solid_foreground: "#fff", blocked: "#c00" }),
+    () => ({ background: "#fff", surface: "#f8f8f8", foreground: "#000", border: "#ddd", raised: "#f5f5f5", hover: "#eaeaea", muted: "#666", dim: "#999", solid: "#111", solid_foreground: "#fff", blocked: "#c00" }),
     () => ({ visible: true, platform: "macos" }), async () => { throw new Error("ENOENT"); }, async () => {},
-    coreMod.TOOLBAR_HEIGHT, coreMod.estimateStageRect, coreMod.normalizeWebInput, coreMod.rectSignature, coreMod.shouldShowLiveWebView, coreMod.webTabLabel,
+    coreMod.TOOLBAR_HEIGHT, coreMod.estimateStageRect, coreMod.normalizeWebInput, coreMod.rectSignature, coreMod.resolveOwnPane, coreMod.shouldShowLiveWebView, coreMod.webTabLabel,
     routerMod.resolveExternalOpenCommand, routerMod.resolveRevealInFinderCommand, routerMod.revealInFinderLabel,
   );
   const prevWin = globalThis.window;
   globalThis.window = { viewport_size: () => ({ width: 1440, height: 900 }), appearance: () => "light" };
   try {
-    let inRender = false;
     const cx = {
       focus_handle: () => ({ focus: () => {} }),
       timer: {
@@ -422,4 +428,269 @@ test("WV7 [ZERO-WASTED-PROBES-AND-PRELOAD]: openBuiltinWebOrHtml skips terminal-
   assert.ok(baSrc.includes("this._nativeWvReady"), "browser-annotator must cache native web-viewer probe");
   const feSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-explorer/main.js"), "utf8");
   assert.ok(feSrc.includes("prewarmWebViewer("), "file-explorer must lazily warm-boot herdr-webview");
+});
+
+test("WV8 [MULTI-TAB-OWNERSHIP-AND-TOOLBAR]: 300-round fuzz proves 2nd web-viewer tab NEVER hijacks background pane and toolbar stays overflow-safe", async () => {
+  const { resolveOwnPane } = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/core.js")}`);
+  const mainSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/main.js"), "utf8");
+  assert.equal(mainSrc.includes('|| allPanes.find((p) => p.mod === "web-viewer")'), false, "must NEVER fall back to arbitrary background web-viewer pane");
+  assert.equal(mainSrc.includes('shared("web.claimedPanes")'), false, "pane ownership must stay module-local (livePaneOwners) so mod hot-reload never leaves stale dead tabIds");
+  assert.ok(mainSrc.includes("const livePaneOwners = new Map()"), "must track multi-tab pane ownership in module-local livePaneOwners Map");
+  assert.equal(mainSrc.includes("t.chrome"), false, "must not use undefined t.chrome theme key");
+  assert.equal(mainSrc.includes("t.input"), false, "must not use undefined t.input theme key");
+  assert.ok(mainSrc.includes('id("wv-root").size_full().min_w(0).min_h(0).overflow_hidden()'), "wv-root must clamp min_w(0) & overflow_hidden");
+  assert.ok(mainSrc.includes('id("wv-bar").h(TOOLBAR_HEIGHT).min_w(0)'), "wv-bar must clamp min_w(0) & overflow_hidden so right buttons never clip");
+  assert.ok(mainSrc.includes("ensureDaemon(sleepFn, !retry)"), "daemonReq retry must pass forceRefresh=!retry to bypass same-tick stale shared('web.daemon')");
+  assert.equal(/!\s*\/[^/]*timeout[^/]*\/i\.test\(msg\)/.test(mainSrc), false, "daemonReq retry must NOT block retrying on stale-port fetch timeout");
+
+  // Exact regression for user's 2-tab bug: old tab wv_old in background, new tab wv_new opening while focused() still lags
+  const claimed = { p_old: "wv_old" };
+  const spaces2 = [{ id: "sp1", active: true, tabs: [{ id: "t_old", active: false }, { id: "t_new", active: true }] }];
+  const panes2 = [
+    { pane: "p_old", tab: "t_old", mod: "web-viewer", focused: false },
+    { pane: "p_new", tab: "t_new", mod: "web-viewer", focused: true },
+  ];
+  // During init() (allowBind=false), wv_new must NOT bind to p_old
+  const initRes = resolveOwnPane({ currentPaneId: "", allPanes: panes2, allSpaces: spaces2, focusedInfo: { tab: "t_old" }, claimedPanes: claimed, ownTabId: "wv_new", allowBind: false });
+  assert.equal(initRes.paneId, "");
+  assert.equal(initRes.isActiveTab, false);
+  // Once render() runs (allowBind=true), wv_new binds strictly to p_new and becomes active & visible!
+  const renderRes = resolveOwnPane({ currentPaneId: "", allPanes: panes2, allSpaces: spaces2, focusedInfo: { tab: "t_new" }, claimedPanes: claimed, ownTabId: "wv_new", allowBind: true });
+  assert.equal(renderRes.paneId, "p_new");
+  assert.equal(renderRes.inActiveSpace, true);
+  assert.equal(renderRes.isActiveTab, true);
+
+  // 300-round multi-space / multi-tab fuzz: strict pane injectivity & exact active visibility
+  const rng = mulberry32(202612118);
+  for (let i = 0; i < 300; i++) {
+    const nTabs = 2 + Math.floor(rng() * 5);
+    const activeIdx = Math.floor(rng() * nTabs);
+    const tabs = Array.from({ length: nTabs }, (_, k) => ({ id: `tab_${k}`, active: k === activeIdx }));
+    const allPanes = tabs.map((t, k) => ({ pane: `pane_${k}`, tab: t.id, mod: "web-viewer", focused: k === activeIdx }));
+    const allSpaces = [{ id: "sp_0", active: true, tabs }];
+    const map = {};
+    // Claim all non-active tabs first
+    for (let k = 0; k < nTabs; k++) {
+      if (k !== activeIdx) map[`pane_${k}`] = `wv_${k}`;
+    }
+    const rActive = resolveOwnPane({
+      currentPaneId: "",
+      allPanes,
+      allSpaces,
+      focusedInfo: { tab: `tab_${activeIdx}` },
+      claimedPanes: map,
+      ownTabId: `wv_${activeIdx}`,
+      allowBind: true,
+    });
+    assert.equal(rActive.paneId, `pane_${activeIdx}`, "active tab must claim its own unclaimed pane");
+    assert.equal(rActive.isActiveTab, true);
+    assert.equal(rActive.inActiveSpace, true);
+    for (let k = 0; k < nTabs; k++) {
+      if (k === activeIdx) continue;
+      const rBg = resolveOwnPane({
+        currentPaneId: `pane_${k}`,
+        allPanes,
+        allSpaces,
+        focusedInfo: { tab: `tab_${activeIdx}` },
+        claimedPanes: map,
+        ownTabId: `wv_${k}`,
+        allowBind: true,
+      });
+      assert.equal(rBg.isActiveTab, false, "background web-viewer tab must report isActiveTab=false");
+    }
+  }
+});
+
+test("WV9 [FRAME0-ZOOM-ALIGNMENT]: Frame-0 estimateStageRect scales layout px by uiZoom and ignores hidden sheet-left-margin", async () => {
+  const { estimateStageRect } = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/core.js")}`);
+  const mainSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/main.js"), "utf8");
+  assert.ok(mainSrc.includes("uiZoom: Number(settings()?.zoom) || 1"), "computeCurrentRect must pass zoomed UI scale");
+
+  // Exact live empirical regression (Herdr zoom=0.8, sidebar=369px, hidden sheet-left-margin=8px, status-row=28px)
+  const liveLayout = {
+    id: "root",
+    children: [
+      { id: "sidebar", hidden: false, size: { px: 369 } },
+      { id: "sheet-left-margin", hidden: true, size: { px: 8 } },
+      { id: "status-row", hidden: false, size: { px: 28 } },
+    ],
+  };
+  const r = estimateStageRect({
+    exactBounds: null,
+    stageSize: { width: 1761, height: 1252 },
+    viewportSize: { width: 2560, height: 1366 },
+    layoutTree: liveLayout,
+    uiZoom: 0.8,
+  });
+  assert.ok(r && Math.abs(r.x - 296) <= 1, `expected Frame-0 x≈296 at zoom=0.8, got ${r?.x}`);
+  assert.ok(r && Math.abs(r.y - 91) <= 1, `expected Frame-0 y≈91 at zoom=0.8, got ${r?.y}`);
+
+  // 200-round fuzz over uiZoom [0.6..1.5] and hidden margin flag
+  const rng = mulberry32(202612119);
+  for (let i = 0; i < 200; i++) {
+    const z = 0.6 + rng() * 0.9;
+    const sb = 200 + Math.floor(rng() * 250);
+    const hiddenMargin = rng() > 0.5;
+    const marginPx = 8 + Math.floor(rng() * 16);
+    const vpW = 1600 + Math.floor(rng() * 1200);
+    const vpH = 900 + Math.floor(rng() * 600);
+    const sw = Math.floor(vpW * 0.6);
+    const sh = Math.floor(vpH * 0.8);
+    const layoutTree = {
+      id: "root",
+      children: [
+        { id: "sidebar", hidden: false, size: { px: sb } },
+        { id: "sheet-left-margin", hidden: hiddenMargin, size: { px: marginPx } },
+        { id: "status-row", hidden: false, size: { px: 28 } },
+      ],
+    };
+    const a = estimateStageRect({ stageSize: { width: sw, height: sh }, viewportSize: { width: vpW, height: vpH }, layoutTree, uiZoom: z });
+    assert.ok(a && a.x >= 0 && a.y >= 0 && a.x + a.w <= vpW && a.y + a.h <= vpH, "Frame-0 rect must stay inside viewport");
+    if (hiddenMargin) {
+      const b = estimateStageRect({
+        stageSize: { width: sw, height: sh },
+        viewportSize: { width: vpW, height: vpH },
+        layoutTree: { ...layoutTree, children: [layoutTree.children[0], { id: "sheet-left-margin", hidden: true, size: { px: 120 } }, layoutTree.children[2]] },
+        uiZoom: z,
+      });
+      assert.equal(a.x, b.x, "hidden sheet-left-margin must never shift Frame-0 x");
+    }
+  }
+});
+
+test("WV10 [ZORDER-NEVER-BURIED-ON-CLICK]: 300-round WindowServer Z-order fuzz + Swift re-order & preload-adoption guards", async () => {
+  const { isPanelBuriedBehindHost } = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/core.js")}`);
+  const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
+  const mainSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/main.js"), "utf8");
+
+  assert.ok(swiftSrc.includes("buriedBehindHerdr: Bool"), "findHerdrWindow must detect when WindowServer buries panel behind Herdr");
+  assert.ok(swiftSrc.includes("applyDockedWindowPolicy(") && swiftSrc.includes("!panel.isVisible || buriedBehindHerdr"), "applyDockedWindowPolicy must immediately re-order panel above Herdr when buried");
+  assert.ok(swiftSrc.includes("cachedAnnotatorScripts"), "loadAnnotatorScripts must cache scripts by mtime to avoid blocking main thread on every annotate click");
+  const annotateIdx = swiftSrc.indexOf('case "/annotate":');
+  const snapshotIdx = swiftSrc.indexOf('case "/snapshot":');
+  assert.ok(annotateIdx > 0 && snapshotIdx > annotateIdx);
+  const annotateBlock = swiftSrc.slice(annotateIdx, snapshotIdx);
+  assert.ok(annotateBlock.includes("reconcileVisibilityAndFrame("), "/annotate must reconcile panel visibility/level/order on toolbar click");
+  const actionIdx = swiftSrc.indexOf('case "/action":');
+  const actionBlock = swiftSrc.slice(actionIdx, annotateIdx);
+  assert.ok(actionBlock.includes("reconcileVisibilityAndFrame(forceOrder: true)"), "/action must immediately re-order panel above Herdr on toolbar click");
+  assert.ok(mainSrc.includes("this.scheduleSync(cx, false, { allowBind: false })"), "init() must NOT pass forceOpen=true so /open adopts /preload instead of reloading");
+  assert.ok(mainSrc.includes('ep === "/sync" && res?.exists === false'), "flushSync must auto-heal via /open when daemon restarted and returned exists:false");
+  assert.ok(mainSrc.includes("ensureTabOpenForCommand"), "toolbar action/annotate must auto-reopen on 404 after daemon restart");
+
+  // Exact regression: Herdr click raises Herdr (z=32) above herdr-webview (z=34) -> MUST detect buried!
+  assert.equal(isPanelBuriedBehindHost([100, 101, 15340, 200, 19258], 19258, 15340), true);
+  // Healthy: Chrome (100) on top, herdr-webview (19258) immediately above Herdr (15340) -> NOT buried!
+  assert.equal(isPanelBuriedBehindHost([100, 101, 19258, 15340, 200], 19258, 15340), false);
+  // Panel missing from on-screen list while Herdr is visible -> MUST detect buried!
+  assert.equal(isPanelBuriedBehindHost([100, 15340, 200], 19258, 15340), true);
+  // Herdr not on screen (hidden/other Space) -> NOT buried
+  assert.equal(isPanelBuriedBehindHost([100, 101, 200], 19258, 15340), false);
+
+  // 300-round fuzz over arbitrary multi-app WindowServer stacks
+  const rng = mulberry32(2026121110);
+  for (let i = 0; i < 300; i++) {
+    const nOthers = 1 + Math.floor(rng() * 12);
+    const others = Array.from({ length: nOthers }, (_, k) => 1000 + k);
+    const hostId = 15340;
+    const panelId = 19258;
+    const hasHost = rng() > 0.1;
+    const hasPanel = rng() > 0.15;
+    const stack = [...others];
+    if (hasHost) stack.splice(Math.floor(rng() * (stack.length + 1)), 0, hostId);
+    if (hasPanel) stack.splice(Math.floor(rng() * (stack.length + 1)), 0, panelId);
+    const buried = isPanelBuriedBehindHost(stack, panelId, hostId);
+    const hIdx = stack.indexOf(hostId);
+    const pIdx = stack.indexOf(panelId);
+    const expected = hIdx >= 0 && (pIdx < 0 || pIdx > hIdx);
+    assert.equal(buried, expected);
+  }
+});
+
+test("WV11 [ANNOTATOR-CHILD-IFRAME-PICKING]: WKWebView registers CHILD_FRAME_PICKER_SCRIPT for all frames, accepts mouse-moved hover, and auto-boots annotator-daemon", async () => {
+  const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
+  assert.ok(swiftSrc.includes("WKUserScript(source: childJs, injectionTime: .atDocumentEnd, forMainFrameOnly: false)"), "TabSlot MUST register CHILD_FRAME_PICKER_SCRIPT across all child/sandboxed iframes");
+  assert.ok(swiftSrc.includes("panel.acceptsMouseMovedEvents = true"), "nonactivating WebHostPanel MUST enable acceptsMouseMovedEvents for element hover boxes");
+  assert.ok(swiftSrc.includes("ensureAnnotatorDaemon()"), "forwardToAnnotatorDaemon MUST auto-boot annotator-daemon.mjs for submit/history");
+  assert.ok(/if mode != "hide"[\s\S]{0,120}desiredVisible = true/.test(swiftSrc), "/annotate hide must NOT force desiredVisible=true");
+
+  const { OVERLAY_SCRIPT, CHILD_FRAME_PICKER_SCRIPT } = await import(`file://${path.join(REPO_ROOT, "overlay/mods/browser-annotator/annotator-overlay.js")}`);
+  assert.ok(OVERLAY_SCRIPT.includes("__herdrChildPick"), "top overlay must listen for child iframe pick messages");
+  assert.ok(CHILD_FRAME_PICKER_SCRIPT.includes("__herdrInspectState"), "child picker must activate on top-frame inspect state broadcast");
+  assert.ok(CHILD_FRAME_PICKER_SCRIPT.includes('__herdrChildPick: "pick"'), "child picker must post clicked element payload to window.top");
+
+  if (process.platform === "darwin") {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wv11-"));
+    const dataRoot = path.join(tmp, "data/web-viewer");
+    const modDir = path.join(tmp, "mods/browser-annotator");
+    fs.mkdirSync(dataRoot, { recursive: true });
+    fs.mkdirSync(modDir, { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, "overlay/mods/browser-annotator/annotator-overlay.js"), path.join(modDir, "annotator-overlay.js"));
+    const sf = path.join(dataRoot, "daemon.json");
+    const src = path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift");
+    const installedBin = path.join(os.homedir(), ".config/herdr-app/data/web-viewer/herdr-webview");
+    let runBin = path.join(tmp, "herdr-webview");
+    if (fs.existsSync(installedBin) && fs.statSync(installedBin).mtimeMs >= fs.statSync(src).mtimeMs) {
+      runBin = installedBin;
+    } else {
+      execFileSync("/usr/bin/swiftc", ["-O", src, "-o", runBin, "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { timeout: 30000 });
+    }
+    const child = spawn(runBin, [sf, dataRoot], { stdio: "ignore" });
+    try {
+      let d = null;
+      for (let i = 0; i < 60; i++) {
+        if (fs.existsSync(sf)) { try { d = JSON.parse(fs.readFileSync(sf, "utf8")); break; } catch {} }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(d?.port && d?.token, "WV11 daemon failed to start");
+      const req = async (method, ep, body) => {
+        const r = await fetch(`http://127.0.0.1:${d.port}${ep}`, {
+          method,
+          headers: { "x-webview-token": d.token, ...(body ? { "Content-Type": "application/json" } : {}) },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        return { status: r.status, data: await r.json().catch(() => ({})) };
+      };
+      const html = path.join(tmp, "shell.html");
+      fs.writeFileSync(html, '<!doctype html><body><iframe id="page" sandbox="allow-scripts" srcdoc="<!doctype html><body><h1 id=t>Hello</h1></body>"></iframe></body>');
+      const op = await req("POST", "/open", { tabId: "wv11_tab", file: html, visible: false });
+      assert.equal(op.status, 200);
+      assert.equal(op.data.childPickerRegistered, true, "TabSlot MUST have CHILD_FRAME_PICKER_SCRIPT registered via WKUserScript before load");
+      const an = await req("POST", "/annotate", { tabId: "wv11_tab", mode: "expand" });
+      assert.equal(an.status, 200);
+      assert.equal(an.data.childPickerRegistered, true);
+      await req("POST", "/shutdown", {});
+      await new Promise((r) => setTimeout(r, 150));
+    } finally {
+      try { child.kill("SIGTERM"); } catch {}
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test("WV12 [ZERO-FLICKER-WINDOW-LEVEL]: panel uses normal+1 only while Herdr is frontmost (0ms toolbar-click flash) and drops to normal when another app activates", async () => {
+  const { desiredPanelWindowLevel } = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/core.js")}`);
+  const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
+
+  assert.ok(swiftSrc.includes("let DOCKED_ACTIVE_LEVEL = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)"), "must define DOCKED_ACTIVE_LEVEL = normal + 1");
+  assert.ok(swiftSrc.includes("let desiredLevel: NSWindow.Level = hostActive ? DOCKED_ACTIVE_LEVEL : .normal"), "must switch panel level dynamically based on hostAppActive");
+  assert.ok(swiftSrc.includes("panel.orderFrontRegardless()"), "L1 DOCKED_ACTIVE_LEVEL panel must use orderFrontRegardless() instead of cross-level order(.above, relativeTo: L0)");
+  // Ensure panelZ check runs BEFORE layer == 0 guard so layer-1 panel is never misclassified as missing/buried
+  const findFn = swiftSrc.slice(swiftSrc.indexOf("private func findHerdrWindow()"), swiftSrc.indexOf("private func isHostAppActive()"));
+  const selfIdx = findFn.indexOf("if selfNum > 0 && num == selfNum");
+  const layerIdx = findFn.indexOf("guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0");
+  assert.ok(selfIdx > 0 && layerIdx > selfIdx, "findHerdrWindow must record panelZ BEFORE filtering layer == 0");
+
+  // 300-round fuzz of macOS WindowServer level & burial invariants
+  const rng = mulberry32(2026121112);
+  for (let i = 0; i < 300; i++) {
+    const hostAppActive = rng() > 0.5;
+    const visible = rng() > 0.25;
+    const lvl = desiredPanelWindowLevel({ hostAppActive, visible });
+    if (visible && hostAppActive) {
+      assert.equal(lvl, 1, "active visible panel must sit at level 1 (strictly above Herdr L=0, strictly below floating L=3 & menus L=101)");
+    } else {
+      assert.equal(lvl, 0, "inactive or hidden panel must drop to level 0 (.normal) so it NEVER floats over other apps");
+    }
+  }
 });
