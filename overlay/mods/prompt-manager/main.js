@@ -295,27 +295,29 @@ export default class PromptManager extends View {
       try {
         const pickRes = await exec(
           "osascript",
-          ["-e", 'POSIX path of (choose file of type {"public.json","json"} with prompt "选择要导入的 Prompt JSON 备份文件")'],
+          ["-e", 'POSIX path of (choose file of type {"public.json","json","net.daringfireball.markdown","public.plain-text","md","markdown"} with prompt "选择要导入的 Prompt 备份文件（JSON / Markdown）")'],
           { timeout: 60000 },
         ).catch(() => null);
         const picked = String(pickRes?.stdout ?? "").trim();
         if (!picked) return;
+        await this.saveQueue;
         const node = await findNode();
         if (!node) return;
-        const r = await exec(node, ["--no-warnings", storeScriptPath(), "import-json", "--store", storeJsonPath(), "--in", picked], { timeout: 10000 });
+        const r = await exec(node, ["--no-warnings", storeScriptPath(), "import-file", "--store", storeJsonPath(), "--in", picked, "--mode", "align"], { timeout: 15000 });
         const data = JSON.parse(r.stdout || "{}");
         if (data?.ok && data.store) {
           this.store = normalizeStore(data.store);
           this.rebuildPrepared({ broadcast: true });
           if (this.detailId) this.syncVarSlots(this.byId.get(this.detailId));
+          const extra = data.trashSynced > 0 ? ` · 回收站 ${data.trashSynced} 条` : "";
           notify({
-            title: "已导入 Prompt JSON",
-            body: `新增 ${data.added || 0} 条 · 合并更新 ${data.updated || 0} 条 · 跳过 ${data.skipped || 0} 条`,
+            title: data.format === "json" ? "已导入并对齐 JSON" : "已导入并对齐 Markdown",
+            body: `新增 ${data.added || 0} 条 · 对齐更新 ${data.updated || 0} 条${extra} · 无变更 ${data.skipped || 0} 条`,
             level: "success",
-            timeout: 3200,
+            timeout: 3800,
           });
         } else {
-          notify({ title: "导入未完成", body: data?.error || r.stderr || "请检查 JSON 文件格式", level: "warning" });
+          notify({ title: "导入未完成", body: data?.error || r.stderr || "请检查 JSON / Markdown 文件格式", level: "warning" });
         }
       } catch (e) {
         notify({ title: "导入失败", body: String(e?.message ?? e), level: "error" });
@@ -329,12 +331,14 @@ export default class PromptManager extends View {
   exportJson(cx) {
     cx.spawn(async () => {
       try {
+        await this.saveQueue;
         const node = await findNode();
         if (!node) return;
         const r = await exec(node, ["--no-warnings", storeScriptPath(), "export-json", "--store", storeJsonPath()], { timeout: 8000 });
         const data = JSON.parse(r.stdout || "{}");
         if (data?.ok && data.path) {
-          notify({ title: "已导出 JSON 备份", body: data.path, level: "success", timeout: 3600 });
+          const st = data.stats ? `（活跃 ${data.stats.active} · 归档 ${data.stats.archived} · 回收站 ${data.stats.trash}）\n` : "";
+          notify({ title: "已导出全量 JSON 备份", body: `${st}${data.path}`, level: "success", timeout: 4000 });
         } else {
           notify({ title: "导出失败", body: data?.error || "未知错误", level: "error" });
         }
@@ -347,12 +351,14 @@ export default class PromptManager extends View {
   exportMarkdown(cx) {
     cx.spawn(async () => {
       try {
+        await this.saveQueue;
         const node = await findNode();
         if (!node) return;
         const r = await exec(node, ["--no-warnings", storeScriptPath(), "export-md", "--store", storeJsonPath()], { timeout: 8000 });
         const data = JSON.parse(r.stdout || "{}");
         if (data?.ok && data.path) {
-          notify({ title: "已导出 Markdown", body: data.path, level: "success", timeout: 3600 });
+          const st = data.stats ? `（活跃 ${data.stats.active} · 归档 ${data.stats.archived} · 回收站 ${data.stats.trash}）\n` : "";
+          notify({ title: "已导出全量无损 Markdown", body: `${st}${data.path}`, level: "success", timeout: 4000 });
         } else {
           notify({ title: "导出失败", body: data?.error || "未知错误", level: "error" });
         }
@@ -955,13 +961,13 @@ export default class PromptManager extends View {
           })))))
       .child(h_flex().flex_none().h(32).px(8).gap(4).items_center().border_t(1).border_color(t.border)
         .child(h_flex().id("pm-import-json").flex_1().h(22).px(5).items_center().justify_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("从本地 JSON 备份导入 Prompt（自动去重并保留本地编辑）")
-          .on_click((_e, cx) => this.importJson(cx)).child("↑ 导入 JSON"))
+          .tooltip("导入 JSON 或 Markdown 备份（100% 全字段对齐，自动保留 .bak）")
+          .on_click((_e, cx) => this.importJson(cx)).child("↑ 导入"))
         .child(h_flex().id("pm-export-json").h(22).px(6).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("导出全部 Prompt 为 JSON 备份到 Downloads（便于换机迁移）")
+          .tooltip("导出全量 JSON 备份到 Downloads（含全部字段、分类、归档与回收站）")
           .on_click((_e, cx) => this.exportJson(cx)).child("↓ JSON"))
         .child(h_flex().id("pm-export-md").h(22).px(6).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(10.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("导出全部 Prompt 为 Markdown 到 Downloads")
+          .tooltip("导出全量无损 Markdown 到 Downloads（含全部字段，支持再次导入 100% 对齐）")
           .on_click((_e, cx) => this.exportMarkdown(cx)).child("↓ MD")))
       .child(this.colSplitter(t, "left", lay.leftWidth));
   }
@@ -1282,7 +1288,7 @@ export default class PromptManager extends View {
                     : "已全文检索标题、正文、英文变体、适用时机、何时勿用、反模式、备注与标签，均无命中。")
                   : this.scope === "archived"
                     ? "在任意 Prompt 的详情页或行菜单「⋯」中点击「归档」后，条目会收纳到这里并可随时恢复。"
-                    : "点击右上角「+ 新建」收录新 Prompt，或点左下角「↑ 导入 JSON」恢复备份。",
+                    : "点击右上角「+ 新建」收录新 Prompt，或点左下角「↑ 导入」恢复 JSON / Markdown 备份。",
               ))
               .when(allHits > 0 || archHits > 0, (e) => e.child(h_flex().gap(6).flex_wrap().mt(4)
                 .when(allHits > 0, (x) => x.child(h_flex().id("pm-q-expand-all").h(24).px(9).flex_none().items_center().rounded(6).cursor_pointer().bg(tint(t.accent, "1c")).text_size(11).font_medium().text_color(t.accent).hover((s) => s.bg(tint(t.accent, "2c")))

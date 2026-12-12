@@ -9,6 +9,7 @@ import {
   formatExportMarkdown,
   mergeImportedStore,
   normalizeStore,
+  parseImportMarkdown,
 } from "./core.js";
 
 export const DEFAULT_STORE_PATH = path.join(os.homedir(), ".config", "herdr-app", "data", "prompt-manager", "prompts.json");
@@ -61,21 +62,92 @@ export function exportJsonFile(store, outPath = null) {
   return dest;
 }
 
-export async function importJsonFile({ storePath = DEFAULT_STORE_PATH, inPath }) {
-  if (!inPath || !fs.existsSync(inPath)) {
-    return { ok: false, error: "未找到要导入的 JSON 文件", added: 0, updated: 0, skipped: 0 };
-  }
+function parseJsonStorePayload(rawText) {
   let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(inPath, "utf8"));
+    parsed = JSON.parse(rawText);
   } catch (e) {
-    return { ok: false, error: `JSON 解析失败：${e?.message ?? e}`, added: 0, updated: 0, skipped: 0 };
+    return { ok: false, error: `JSON 解析失败：${e?.message ?? e}` };
+  }
+  if (Array.isArray(parsed)) {
+    return { ok: true, store: normalizeStore({ prompts: parsed }) };
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return { ok: false, error: "JSON 格式无效：顶层必须为对象或数组" };
+  }
+  const hasStoreShape = Array.isArray(parsed.prompts) || Array.isArray(parsed.trash) || Array.isArray(parsed.categories);
+  if (!hasStoreShape) {
+    return { ok: false, error: "JSON 缺少 prompts / categories / trash 字段，不是有效的 Prompt 备份" };
+  }
+  return { ok: true, store: normalizeStore(parsed) };
+}
+
+export async function importJsonFile({ storePath = DEFAULT_STORE_PATH, inPath, mode = "merge" }) {
+  if (!inPath || !fs.existsSync(inPath)) {
+    return { ok: false, error: "未找到要导入的 JSON 文件", added: 0, updated: 0, skipped: 0, trashSynced: 0, categoriesUpdated: 0 };
+  }
+  const parsedRes = parseJsonStorePayload(fs.readFileSync(inPath, "utf8"));
+  if (!parsedRes.ok) {
+    return { ok: false, error: parsedRes.error, added: 0, updated: 0, skipped: 0, trashSynced: 0, categoriesUpdated: 0 };
   }
   const curRes = await loadOrSeedStore({ storePath });
-  const incoming = normalizeStore(parsed);
-  const merged = mergeImportedStore(curRes.store, incoming);
-  const saved = (merged.added > 0 || merged.updated > 0) ? saveStoreAtomic(storePath, merged.store) : curRes.store;
-  return { ok: true, store: saved, added: merged.added, updated: merged.updated, skipped: merged.skipped };
+  const merged = mergeImportedStore(curRes.store, parsedRes.store, { mode });
+  const hasChanges = merged.added > 0 || merged.updated > 0 || merged.trashSynced > 0 || merged.categoriesUpdated > 0;
+  const saved = hasChanges ? saveStoreAtomic(storePath, merged.store) : curRes.store;
+  return {
+    ok: true,
+    format: "json",
+    mode,
+    store: saved,
+    added: merged.added,
+    updated: merged.updated,
+    skipped: merged.skipped,
+    trashSynced: merged.trashSynced,
+    categoriesUpdated: merged.categoriesUpdated,
+  };
+}
+
+export async function importMarkdownFile({ storePath = DEFAULT_STORE_PATH, inPath, mode = "align" }) {
+  if (!inPath || !fs.existsSync(inPath)) {
+    return { ok: false, error: "未找到要导入的 Markdown 文件", added: 0, updated: 0, skipped: 0, trashSynced: 0, categoriesUpdated: 0 };
+  }
+  const parsedRes = parseImportMarkdown(fs.readFileSync(inPath, "utf8"));
+  if (!parsedRes.ok) {
+    return { ok: false, error: parsedRes.error, added: 0, updated: 0, skipped: 0, trashSynced: 0, categoriesUpdated: 0 };
+  }
+  const curRes = await loadOrSeedStore({ storePath });
+  const merged = mergeImportedStore(curRes.store, parsedRes.store, { mode });
+  const hasChanges = merged.added > 0 || merged.updated > 0 || merged.trashSynced > 0 || merged.categoriesUpdated > 0;
+  const saved = hasChanges ? saveStoreAtomic(storePath, merged.store) : curRes.store;
+  return {
+    ok: true,
+    format: parsedRes.format,
+    mode,
+    store: saved,
+    added: merged.added,
+    updated: merged.updated,
+    skipped: merged.skipped,
+    trashSynced: merged.trashSynced,
+    categoriesUpdated: merged.categoriesUpdated,
+  };
+}
+
+export async function importFile({ storePath = DEFAULT_STORE_PATH, inPath, mode = "align" }) {
+  if (!inPath || !fs.existsSync(inPath)) {
+    return { ok: false, error: "未找到要导入的文件", added: 0, updated: 0, skipped: 0, trashSynced: 0, categoriesUpdated: 0 };
+  }
+  const ext = path.extname(inPath).toLowerCase();
+  if (ext === ".md" || ext === ".markdown") {
+    return importMarkdownFile({ storePath, inPath, mode });
+  }
+  if (ext === ".json") {
+    return importJsonFile({ storePath, inPath, mode });
+  }
+  const head = fs.readFileSync(inPath, "utf8").trimStart();
+  if (head.startsWith("{") || head.startsWith("[")) {
+    return importJsonFile({ storePath, inPath, mode });
+  }
+  return importMarkdownFile({ storePath, inPath, mode });
 }
 
 export function exportMarkdownFile(store, outPath = null) {
@@ -87,11 +159,12 @@ export function exportMarkdownFile(store, outPath = null) {
 }
 
 function parseCliArgs(argv) {
-  const args = { cmd: argv[0] || "load", store: DEFAULT_STORE_PATH, out: null, inFile: null };
+  const args = { cmd: argv[0] || "load", store: DEFAULT_STORE_PATH, out: null, inFile: null, mode: null };
   for (let i = 1; i < argv.length; i++) {
     if (argv[i] === "--store" && argv[i + 1]) args.store = argv[++i];
     else if (argv[i] === "--out" && argv[i + 1]) args.out = argv[++i];
     else if (argv[i] === "--in" && argv[i + 1]) args.inFile = argv[++i];
+    else if (argv[i] === "--mode" && argv[i + 1]) args.mode = argv[++i];
   }
   return args;
 }
@@ -119,7 +192,19 @@ async function main() {
     return;
   }
   if (args.cmd === "import-json") {
-    const res = await importJsonFile({ storePath: args.store, inPath: args.inFile });
+    const res = await importJsonFile({ storePath: args.store, inPath: args.inFile, mode: args.mode || "merge" });
+    process.stdout.write(JSON.stringify(res));
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+  if (args.cmd === "import-md") {
+    const res = await importMarkdownFile({ storePath: args.store, inPath: args.inFile, mode: args.mode || "align" });
+    process.stdout.write(JSON.stringify(res));
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+  if (args.cmd === "import-file") {
+    const res = await importFile({ storePath: args.store, inPath: args.inFile, mode: args.mode || "align" });
     process.stdout.write(JSON.stringify(res));
     if (!res.ok) process.exitCode = 1;
     return;
@@ -127,13 +212,17 @@ async function main() {
   if (args.cmd === "export-json") {
     const { store } = await loadOrSeedStore({ storePath: args.store });
     const outPath = exportJsonFile(store, args.out);
-    process.stdout.write(JSON.stringify({ ok: true, path: outPath }));
+    const active = store.prompts.filter((p) => !p.archived).length;
+    const archived = store.prompts.length - active;
+    process.stdout.write(JSON.stringify({ ok: true, path: outPath, stats: { active, archived, trash: store.trash.length, categories: store.categories.length } }));
     return;
   }
   if (args.cmd === "export-md") {
     const { store } = await loadOrSeedStore({ storePath: args.store });
     const outPath = exportMarkdownFile(store, args.out);
-    process.stdout.write(JSON.stringify({ ok: true, path: outPath }));
+    const active = store.prompts.filter((p) => !p.archived).length;
+    const archived = store.prompts.length - active;
+    process.stdout.write(JSON.stringify({ ok: true, path: outPath, stats: { active, archived, trash: store.trash.length, categories: store.categories.length } }));
     return;
   }
   process.stdout.write(JSON.stringify({ ok: false, error: `Unknown command: ${args.cmd}` }));

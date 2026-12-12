@@ -21,6 +21,7 @@ import {
   normalizePrompt,
   normalizeSearchText,
   normalizeStore,
+  parseImportMarkdown,
   preparePrompts,
   renderPromptTemplate,
   slugifyCategoryId,
@@ -30,7 +31,9 @@ import {
 import {
   exportJsonFile,
   exportMarkdownFile,
+  importFile,
   importJsonFile,
+  importMarkdownFile,
   loadOrSeedStore,
   saveStoreAtomic,
 } from "../overlay/mods/prompt-manager/store.mjs";
@@ -1183,5 +1186,179 @@ test("PM23: buildPromptNavModel enforces single unified narrow strip, concise wi
     assert.equal(nav.wideScopes.some((s) => s.id === "pinned" || s.id === "principles"), false);
     assert.equal(nav.narrowPills.some((p) => p.label === "全部分类"), false);
     assert.equal(nav.narrowPills.filter((p) => p.active).length, 1, `round ${r} (scope=${scope}, cat=${categoryId}) must have exactly 1 active narrow pill`);
+  }
+});
+
+test("PM26 [LOSSLESS-EXPORT-IMPORT-ROUNDTRIP]: 100% lossless JSON & Markdown round-trip (all 19 fields, archived, trash, adversarial fences, human MD edits, legacy MD, reject garbage)", async () => {
+  const richStore = normalizeStore({
+    categories: [
+      { id: "修bug", label: "修BUG", description: "线上排障与根因定位" },
+      { id: "yolo", label: "yolo", description: "中途不打断" },
+      { id: "empty-cat", label: "预留空分类", description: "即使暂时没条目也必须保留" },
+    ],
+    prompts: [
+      {
+        id: "P-01",
+        kind: "prompt",
+        title: "含反引号与多行元数据的 [极端测试] Prompt",
+        category: "修bug",
+        prompt: "先复现：\n```js\nconsole.log('hi');\n```\n再看嵌套四反引号：\n````markdown\n### [P-999] 假标题\n```yaml herdr-meta\nid: \"FAKE\"\n```\n#### 变体：假变体 [en]\n````\n---\n完成。",
+        variants: [
+          { label: "English · Pro", lang: "en", text: "Reproduce first:\n```sh\nset -euo pipefail\n```\nFix root cause." },
+          { label: "极简版", lang: "zh", text: "复现 -> 定位根因 -> 写测试。" },
+        ],
+        when_to_use: "复杂排障\n且涉及跨模块状态机",
+        dont_use_when: "一行拼写错误没必要走全流程",
+        anti_pattern: "不要在没复现前拍脑袋改 \"表面现象\"",
+        notes: "避坑说明第一行\n避坑说明第二行：含 ``` 反引号与 \\ 反斜杠",
+        source: "2026-12-12 实测沉淀",
+        tags: ["排障", "Root-Cause", "@poteto"],
+        lang: "bilingual",
+        pinned: true,
+        archived: false,
+        use_count: 17,
+        last_used_at: 1797075000000,
+        added_at: "2026-12-01",
+        updated_at: "2026-12-12",
+      },
+      {
+        id: "M-05",
+        kind: "principle",
+        title: "已归档思维心法（空正文边界）",
+        category: "yolo",
+        prompt: "",
+        variants: [],
+        when_to_use: "架构评审",
+        dont_use_when: "",
+        anti_pattern: "避免过度设计",
+        notes: "归档条目必须 100% 导出并还原",
+        source: "内部复盘",
+        tags: ["心法"],
+        lang: "zh",
+        pinned: false,
+        archived: true,
+        use_count: 3,
+        last_used_at: 1797000000000,
+        added_at: "2026-11-20",
+        updated_at: "2026-12-05",
+      },
+    ],
+    trash: [
+      { id: "P-02", kind: "prompt", title: "回收站旧版 A", category: "修bug", prompt: "旧正文 A", notes: "第一次删除", updated_at: "2026-12-07" },
+      { id: "P-02", kind: "prompt", title: "回收站新版 B（同 ID 不同快照）", category: "yolo", prompt: "旧正文 B", notes: "第二次删除", updated_at: "2026-12-09" },
+    ],
+    nextPromptNum: 120,
+    nextPrincipleNum: 25,
+  });
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-pm26-rt-"));
+  try {
+    // 1. Export JSON & MD -> restore onto brand-new clean stores (must be 100% identical, zero ghost DEFAULT_CATEGORIES)
+    const jsonPath = exportJsonFile(richStore, path.join(tmp, "full.json"));
+    const mdPath = exportMarkdownFile(richStore, path.join(tmp, "full.md"));
+
+    // CRLF resilience check (simulate Windows editor re-saving MD with \r\n)
+    const crlfMdPath = path.join(tmp, "full-crlf.md");
+    fs.writeFileSync(crlfMdPath, fs.readFileSync(mdPath, "utf8").replace(/\n/g, "\r\n"), "utf8");
+
+    const byId = (arr) => Object.fromEntries([...arr].sort((a, b) => a.id.localeCompare(b.id)).map((x) => [x.id, x]));
+    const trashSet = (arr) => new Set(arr.map((x) => JSON.stringify(x)));
+
+    for (const [tag, inPath] of [["JSON", jsonPath], ["MD", mdPath], ["MD-CRLF", crlfMdPath]]) {
+      const targetStore = path.join(tmp, `clean-${tag}.json`);
+      await loadOrSeedStore({ storePath: targetStore, seedStarter: false });
+      const res = await importFile({ storePath: targetStore, inPath, mode: "align" });
+      assert.equal(res.ok, true, `${tag} import must succeed`);
+      assert.deepEqual(res.store.categories, richStore.categories, `${tag}: categories must match 100% (no ghost DEFAULT_CATEGORIES)`);
+      assert.deepEqual(byId(res.store.prompts), byId(richStore.prompts), `${tag}: all 19 prompt fields + archived + variants must match 100%`);
+      assert.deepEqual(trashSet(res.store.trash), trashSet(richStore.trash), `${tag}: distinct trash snapshots sharing ID must match 100%`);
+      assert.equal(res.store.nextPromptNum, richStore.nextPromptNum);
+      assert.equal(res.store.nextPrincipleNum, richStore.nextPrincipleNum);
+
+      // Strict idempotency on second import
+      const res2 = await importFile({ storePath: targetStore, inPath, mode: "align" });
+      assert.equal(res2.added, 0, `${tag} second import added=0`);
+      assert.equal(res2.updated, 0, `${tag} second import updated=0`);
+      assert.equal(res2.trashSynced, 0, `${tag} second import trashSynced=0`);
+      assert.equal(res2.categoriesUpdated, 0, `${tag} second import categoriesUpdated=0`);
+    }
+
+    // 2. Human-edited Markdown round-trip (single source of truth inside MD; zero dual-truth drift)
+    //    Also verifies: unrelated local prompt is preserved + deleted prompt in trash is restored when present in incoming MD
+    const workStore = path.join(tmp, "human-edit-store.json");
+    const localExtra = structuredClone(richStore);
+    localExtra.prompts.push(normalizePrompt({ id: "P-777", title: "本地独有条目", category: "yolo", prompt: "绝不能被部分导入误删" }));
+    // Move P-01 to trash locally to verify explicit import restores it
+    const p01Idx = localExtra.prompts.findIndex((x) => x.id === "P-01");
+    const [removedP01] = localExtra.prompts.splice(p01Idx, 1);
+    localExtra.trash.push(removedP01);
+    saveStoreAtomic(workStore, localExtra);
+
+    let editedMd = fs.readFileSync(mdPath, "utf8");
+    editedMd = editedMd.replace('pinned: true', 'pinned: false');
+    editedMd = editedMd.replace(/notes: "避坑说明第一行[^"]*"/, 'notes: 人工手改无引号备注');
+    editedMd = editedMd.replace('tags: ["排障","Root-Cause","@poteto"]', 'tags: 排障, 新标签');
+    editedMd = editedMd.replace('复现 -> 定位根因 -> 写测试。', '复现 -> 写失败测试 -> 修复 -> 验证。');
+    const editedMdPath = path.join(tmp, "edited.md");
+    fs.writeFileSync(editedMdPath, editedMd, "utf8");
+
+    const rEdit = await importMarkdownFile({ storePath: workStore, inPath: editedMdPath, mode: "align" });
+    assert.equal(rEdit.ok, true);
+    const p01After = rEdit.store.prompts.find((x) => x.id === "P-01");
+    assert.ok(p01After, "P-01 explicitly present in MD must be restored from local trash");
+    assert.equal(rEdit.store.trash.some((t) => t.id === "P-01"), false, "restored P-01 must be removed from trash");
+    assert.equal(p01After.pinned, false, "human edit pinned: false must take effect");
+    assert.equal(p01After.notes, "人工手改无引号备注", "human unquoted notes edit must take effect");
+    assert.deepEqual(p01After.tags, ["排障", "新标签"], "human comma-separated tags edit must take effect");
+    assert.equal(p01After.variants[1].text, "复现 -> 写失败测试 -> 修复 -> 验证。", "human variant body edit must take effect");
+    assert.ok(rEdit.store.prompts.some((x) => x.id === "P-777"), "unrelated local-only prompt P-777 must stay intact");
+
+    // 3. Legacy v1 Markdown import compatibility
+    const legacyMd = [
+      "# Herdr Prompt 库导出",
+      "",
+      "## 运维场景 (1)",
+      "",
+      "### [P-88] 旧版导出条目",
+      "- **适用时机**：发版前检查",
+      "- **标签**：ops, release",
+      "",
+      "```text",
+      "检查磁盘与日志",
+      "```",
+      "",
+      "#### 变体：English · Pro",
+      "",
+      "```text",
+      "Check disk and logs.",
+      "```",
+    ].join("\n");
+    const legacyParsed = parseImportMarkdown(legacyMd);
+    assert.equal(legacyParsed.ok, true);
+    assert.equal(legacyParsed.format, "herdr-prompts-md-legacy");
+    assert.equal(legacyParsed.store.prompts[0].id, "P-88");
+    assert.equal(legacyParsed.store.prompts[0].when_to_use, "发版前检查");
+    assert.deepEqual(legacyParsed.store.prompts[0].tags, ["ops", "release"]);
+    assert.equal(legacyParsed.store.prompts[0].variants[0].text, "Check disk and logs.");
+
+    // 4. Random non-prompt MD / JSON must fail cleanly without mutating target store
+    const beforeSnap = fs.readFileSync(workStore, "utf8");
+    const bogusMd = path.join(tmp, "README.md");
+    fs.writeFileSync(bogusMd, "# Just a normal README\n\nNothing to see here.\n", "utf8");
+    const bogusJson = path.join(tmp, "package.json");
+    fs.writeFileSync(bogusJson, JSON.stringify({ name: "not-a-prompt-store", version: "1.0.0" }), "utf8");
+    const bad1 = await importFile({ storePath: workStore, inPath: bogusMd, mode: "align" });
+    const bad2 = await importFile({ storePath: workStore, inPath: bogusJson, mode: "align" });
+    assert.equal(bad1.ok, false);
+    assert.equal(bad2.ok, false);
+    assert.equal(fs.readFileSync(workStore, "utf8"), beforeSnap, "rejected imports must never touch prompts.json");
+
+    // 5. main.js contract: export/import must await saveQueue before spawning store.mjs and accept MD+JSON
+    const pmMainSrc = fs.readFileSync(new URL("../overlay/mods/prompt-manager/main.js", import.meta.url), "utf8");
+    assert.ok(pmMainSrc.includes("await this.saveQueue;"), "main.js export/import must await saveQueue to prevent stale exports");
+    assert.ok(pmMainSrc.includes('"import-file"') && pmMainSrc.includes('"align"'), "main.js import must use import-file --mode align");
+    assert.ok(pmMainSrc.includes("net.daringfireball.markdown"), "main.js picker must accept Markdown files");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

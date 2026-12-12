@@ -1051,18 +1051,124 @@ export function computePromptLayout(width, customLeftW = null, customDetailW = n
   return { isWide: false, isThreePane: false, leftWidth: 0, detailWidth: w };
 }
 
-export function mergeImportedStore(currentStore, incomingStore) {
+function clonePrompt(p) {
+  return {
+    ...p,
+    variants: (p.variants || []).map((v) => ({ ...v })),
+    tags: Array.isArray(p.tags) ? p.tags.slice() : [],
+  };
+}
+
+function promptEqual(a, b) {
+  if (!a || !b) return false;
+  if (
+    a.id !== b.id || a.kind !== b.kind || a.title !== b.title || a.category !== b.category
+    || a.prompt !== b.prompt || a.when_to_use !== b.when_to_use || a.dont_use_when !== b.dont_use_when
+    || a.anti_pattern !== b.anti_pattern || a.notes !== b.notes || a.source !== b.source
+    || a.lang !== b.lang || Boolean(a.pinned) !== Boolean(b.pinned) || Boolean(a.archived) !== Boolean(b.archived)
+    || a.use_count !== b.use_count || a.last_used_at !== b.last_used_at
+    || a.added_at !== b.added_at || a.updated_at !== b.updated_at
+  ) return false;
+  if (a.tags.length !== b.tags.length) return false;
+  for (let i = 0; i < a.tags.length; i++) if (a.tags[i] !== b.tags[i]) return false;
+  if (a.variants.length !== b.variants.length) return false;
+  for (let i = 0; i < a.variants.length; i++) {
+    const av = a.variants[i], bv = b.variants[i];
+    if (av.label !== bv.label || av.lang !== bv.lang || av.text !== bv.text) return false;
+  }
+  return true;
+}
+
+export function mergeImportedStore(currentStore, incomingStore, { mode = "merge" } = {}) {
   const cur = normalizeStore(currentStore);
   const inc = normalizeStore(incomingStore);
 
+  if (mode === "align") {
+    const isFreshEmpty = cur.prompts.length === 0 && cur.trash.length === 0 && inc.categories.length > 0;
+    const catMap = new Map();
+    let categoriesUpdated = 0;
+    if (isFreshEmpty) {
+      for (let i = 0; i < inc.categories.length; i++) {
+        const c = inc.categories[i];
+        catMap.set(c.id, { ...c });
+      }
+      if (inc.categories.length > 0) categoriesUpdated = inc.categories.length;
+    } else {
+      for (let i = 0; i < cur.categories.length; i++) {
+        catMap.set(cur.categories[i].id, { ...cur.categories[i] });
+      }
+      for (let i = 0; i < inc.categories.length; i++) {
+        const c = inc.categories[i];
+        const prev = catMap.get(c.id);
+        if (!prev || prev.label !== c.label || prev.description !== c.description) {
+          catMap.set(c.id, { ...c });
+          categoriesUpdated++;
+        }
+      }
+    }
+
+    const byId = new Map();
+    for (let i = 0; i < cur.prompts.length; i++) byId.set(cur.prompts[i].id, clonePrompt(cur.prompts[i]));
+    let trashList = cur.trash.map(clonePrompt);
+
+    let added = 0, updated = 0, skipped = 0, trashSynced = 0;
+    for (let i = 0; i < inc.prompts.length; i++) {
+      const p = inc.prompts[i];
+      if (trashList.length > 0) trashList = trashList.filter((t) => t.id !== p.id);
+      if (!catMap.has(p.category)) {
+        const incCat = inc.categories.find((c) => c.id === p.category);
+        catMap.set(p.category, incCat ? { ...incCat } : { id: p.category, label: p.category, description: "" });
+        categoriesUpdated++;
+      }
+      const orig = byId.get(p.id);
+      if (!orig) {
+        byId.set(p.id, clonePrompt(p));
+        added++;
+      } else if (promptEqual(orig, p)) {
+        skipped++;
+      } else {
+        byId.set(p.id, clonePrompt(p));
+        updated++;
+      }
+    }
+
+    for (let i = 0; i < inc.trash.length; i++) {
+      const t = inc.trash[i];
+      if (byId.has(t.id)) continue;
+      if (!trashList.some((existing) => promptEqual(existing, t))) {
+        trashList.push(clonePrompt(t));
+        trashSynced++;
+      }
+    }
+
+    const nextStore = {
+      version: 1,
+      categories: [...catMap.values()],
+      prompts: [...byId.values()],
+      trash: trashList.length > 200 ? trashList.slice(-200) : trashList,
+      nextPromptNum: Math.max(cur.nextPromptNum, inc.nextPromptNum),
+      nextPrincipleNum: Math.max(cur.nextPrincipleNum, inc.nextPrincipleNum),
+      updatedAt: new Date().toISOString(),
+    };
+    return { store: nextStore, added, updated, skipped, trashSynced, categoriesUpdated };
+  }
+
   const catMap = new Map();
   for (let i = 0; i < cur.categories.length; i++) {
-    catMap.set(cur.categories[i].id, cur.categories[i]);
+    catMap.set(cur.categories[i].id, { ...cur.categories[i] });
   }
   const incCatById = new Map();
   for (let i = 0; i < inc.categories.length; i++) {
     const c = inc.categories[i];
     if (!incCatById.has(c.id)) incCatById.set(c.id, c);
+  }
+  let categoriesUpdated = 0;
+  for (const [cid, curCat] of catMap) {
+    const incCat = incCatById.get(cid);
+    if (incCat && !curCat.description && incCat.description) {
+      catMap.set(cid, { ...curCat, description: incCat.description });
+      categoriesUpdated++;
+    }
   }
   const trashIds = new Set();
   for (let i = 0; i < cur.trash.length; i++) {
@@ -1088,11 +1194,11 @@ export function mergeImportedStore(currentStore, incomingStore) {
         skipped++;
         continue;
       }
-      const cloned = { ...p, variants: p.variants.slice(), tags: p.tags.slice() };
+      const cloned = clonePrompt(p);
       byId.set(p.id, cloned);
       if (!byTitleKind.has(tk)) byTitleKind.set(tk, p.id);
       if (!catMap.has(cloned.category)) {
-        catMap.set(cloned.category, incCatById.get(cloned.category) || { id: cloned.category, label: cloned.category, description: "" });
+        catMap.set(cloned.category, incCatById.get(cloned.category) ? { ...incCatById.get(cloned.category) } : { id: cloned.category, label: cloned.category, description: "" });
       }
       added++;
       continue;
@@ -1104,7 +1210,7 @@ export function mergeImportedStore(currentStore, incomingStore) {
 
     const ensureCloned = () => {
       if (target === orig) {
-        target = { ...orig, variants: orig.variants.slice(), tags: orig.tags.slice() };
+        target = clonePrompt(orig);
         byId.set(existingId, target);
       }
     };
@@ -1119,7 +1225,7 @@ export function mergeImportedStore(currentStore, incomingStore) {
         }
         if (!seenVarTexts.has(vt)) {
           ensureCloned();
-          target.variants.push(p.variants[v]);
+          target.variants.push({ ...p.variants[v] });
           seenVarTexts.add(vt);
           changed = true;
         }
@@ -1151,6 +1257,7 @@ export function mergeImportedStore(currentStore, incomingStore) {
     if (!target.dont_use_when && p.dont_use_when) { ensureCloned(); target.dont_use_when = p.dont_use_when; changed = true; }
     if (!target.anti_pattern && p.anti_pattern) { ensureCloned(); target.anti_pattern = p.anti_pattern; changed = true; }
     if (!target.notes && p.notes) { ensureCloned(); target.notes = p.notes; changed = true; }
+    if (!target.source && p.source) { ensureCloned(); target.source = p.source; changed = true; }
 
     if (changed) {
       target.lang = inferLang(target.prompt, target.variants);
@@ -1169,7 +1276,7 @@ export function mergeImportedStore(currentStore, incomingStore) {
     nextPrincipleNum: Math.max(cur.nextPrincipleNum, inc.nextPrincipleNum),
     updatedAt: new Date().toISOString(),
   };
-  return { store: nextStore, added, updated, skipped };
+  return { store: nextStore, added, updated, skipped, trashSynced: 0, categoriesUpdated };
 }
 
 export function mergeUndoState(prevUndo, nextUndo) {
@@ -1188,24 +1295,370 @@ export function mergeUndoState(prevUndo, nextUndo) {
   return { kind: nextUndo.kind, items, label };
 }
 
-export function formatExportMarkdown(store) {
-  const s = normalizeStore(store);
-  const lines = [`# Herdr Prompt 库导出`, ``, `> 导出时间：${todayIso()} · 共 ${s.prompts.filter((p) => !p.archived).length} 条活跃条目`, ``];
-  for (const cat of s.categories) {
-    const items = s.prompts.filter((p) => !p.archived && p.category === cat.id);
-    if (!items.length) continue;
-    lines.push(`## ${cat.label} (${items.length})`, ``);
-    for (const p of items) {
-      lines.push(`### [${p.id}] ${p.title}`);
-      if (p.when_to_use) lines.push(`- **适用时机**：${p.when_to_use}`);
-      if (p.tags.length) lines.push(`- **标签**：${p.tags.join(", ")}`);
-      lines.push(``, "```text", p.prompt, "```", ``);
-      for (const v of p.variants) {
-        lines.push(`#### 变体：${v.label}`, ``, "```text", v.text, "```", ``);
-      }
+function fenceForText(text) {
+  const s = String(text ?? "");
+  let maxRun = 0;
+  let cur = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) === 96) { // '`'
+      cur++;
+      if (cur > maxRun) maxRun = cur;
+    } else {
+      cur = 0;
     }
   }
+  return "`".repeat(Math.max(3, maxRun + 1));
+}
+
+function formatMetaBlock(p, bucket) {
+  const fields = [
+    ["id", p.id],
+    ["bucket", bucket],
+    ["kind", p.kind],
+    ["title", p.title],
+    ["category", p.category],
+    ["lang", p.lang],
+    ["pinned", Boolean(p.pinned)],
+    ["archived", Boolean(p.archived)],
+    ["use_count", p.use_count],
+    ["last_used_at", p.last_used_at],
+    ["added_at", p.added_at],
+    ["updated_at", p.updated_at],
+    ["tags", p.tags],
+    ["source", p.source],
+    ["when_to_use", p.when_to_use],
+    ["dont_use_when", p.dont_use_when],
+    ["anti_pattern", p.anti_pattern],
+    ["notes", p.notes],
+  ];
+  return fields.map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("\n");
+}
+
+function emitMarkdownItem(lines, p, bucket) {
+  const safeTitle = String(p.title ?? "").replace(/[\r\n]+/g, " ");
+  lines.push(`### [${p.id}] ${safeTitle}`, ``);
+  const metaText = formatMetaBlock(p, bucket);
+  const metaFence = fenceForText(metaText);
+  lines.push(`${metaFence}yaml herdr-meta`, metaText, metaFence, ``);
+  const bodyLabel = p.kind === "principle" ? "思维心法正文" : "Prompt 正文";
+  const bodyFence = fenceForText(p.prompt);
+  lines.push(`#### ${bodyLabel}`, ``, `${bodyFence}text herdr-body`);
+  if (p.prompt.length > 0) lines.push(p.prompt);
+  lines.push(bodyFence, ``);
+  for (let i = 0; i < p.variants.length; i++) {
+    const v = p.variants[i];
+    const vf = fenceForText(v.text);
+    const vInfo = JSON.stringify({ label: v.label, lang: v.lang });
+    lines.push(`#### 变体：${v.label} [${v.lang}]`, ``, `${vf}text herdr-variant ${vInfo}`);
+    if (v.text.length > 0) lines.push(v.text);
+    lines.push(vf, ``);
+  }
+}
+
+export function formatExportMarkdown(store) {
+  const s = normalizeStore(store);
+  const active = s.prompts.filter((p) => !p.archived);
+  const archived = s.prompts.filter((p) => p.archived);
+  const headerObj = {
+    format: "herdr-prompts-md-v2",
+    version: s.version,
+    nextPromptNum: s.nextPromptNum,
+    nextPrincipleNum: s.nextPrincipleNum,
+    updatedAt: s.updatedAt,
+    categories: s.categories,
+  };
+  const headerJson = JSON.stringify(headerObj, null, 2);
+  const headerFence = fenceForText(headerJson);
+
+  const lines = [
+    `# Herdr Prompt 库导出`,
+    ``,
+    `> 导出时间：${todayIso()} · 活跃 ${active.length} 条 · 已归档 ${archived.length} 条 · 回收站 ${s.trash.length} 条 · 分类 ${s.categories.length} 个`,
+    ``,
+    `${headerFence}json herdr-store`,
+    headerJson,
+    headerFence,
+    ``,
+  ];
+
+  const emittedActive = new Set();
+  for (const cat of s.categories) {
+    const items = active.filter((p) => p.category === cat.id);
+    if (!items.length) continue;
+    const desc = cat.description ? ` — ${cat.description}` : "";
+    lines.push(`## ${cat.label} (${items.length})${desc}`, ``);
+    for (const p of items) {
+      emittedActive.add(p.id);
+      emitMarkdownItem(lines, p, "prompts");
+    }
+  }
+  const orphanActive = active.filter((p) => !emittedActive.has(p.id));
+  if (orphanActive.length) {
+    lines.push(`## 未分类 (${orphanActive.length})`, ``);
+    for (const p of orphanActive) emitMarkdownItem(lines, p, "prompts");
+  }
+  if (archived.length) {
+    lines.push(`## 已归档 (${archived.length})`, ``);
+    for (const p of archived) emitMarkdownItem(lines, p, "prompts");
+  }
+  if (s.trash.length) {
+    lines.push(`## 回收站 (${s.trash.length})`, ``);
+    for (const t of s.trash) emitMarkdownItem(lines, t, "trash");
+  }
   return lines.join("\n");
+}
+
+function parseMetaLineValue(key, rawVal) {
+  const v = rawVal.trim();
+  if (!v) {
+    if (key === "tags") return [];
+    if (key === "pinned" || key === "archived") return false;
+    if (key === "use_count" || key === "last_used_at") return 0;
+    return "";
+  }
+  try {
+    return JSON.parse(v);
+  } catch {
+    if (key === "tags") {
+      return v.replace(/^\[|\]$/g, "").split(/[,，]/).map((x) => x.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+    }
+    if (key === "pinned" || key === "archived") return v.toLowerCase() === "true";
+    if (key === "use_count" || key === "last_used_at") {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    }
+    return v;
+  }
+}
+
+function parseMetaBlock(blockText) {
+  const out = {};
+  const lines = blockText.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim();
+    if (!key) continue;
+    out[key] = parseMetaLineValue(key, line.slice(colon + 1));
+  }
+  return out;
+}
+
+function parseLegacyMarkdown(lines) {
+  const categories = [];
+  const catByLabel = new Map();
+  const prompts = [];
+  let curCatId = "general";
+  let cur = null;
+  let expecting = null; // "body" | { variantLabel }
+  let inFence = false;
+  let fenceLen = 0;
+  let fenceBuf = [];
+
+  const flush = () => {
+    if (cur && cur.id) prompts.push(cur);
+    cur = null;
+    expecting = null;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (inFence) {
+      const closeRe = new RegExp(`^\`{${fenceLen}}\\s*$`);
+      if (closeRe.test(line)) {
+        const text = fenceBuf.join("\n");
+        if (cur) {
+          if (expecting === "body") cur.prompt = text;
+          else if (expecting && expecting.variantLabel) {
+            cur.variants.push({ label: expecting.variantLabel, lang: RE_CJK.test(text) ? "zh" : "en", text });
+          }
+        }
+        inFence = false;
+        fenceLen = 0;
+        fenceBuf = [];
+        expecting = null;
+      } else {
+        fenceBuf.push(line);
+      }
+      continue;
+    }
+    const openMatch = line.match(/^(`{3,})(.*)$/);
+    if (openMatch && cur) {
+      inFence = true;
+      fenceLen = openMatch[1].length;
+      fenceBuf = [];
+      if (!expecting) expecting = "body";
+      continue;
+    }
+    const h2 = line.match(/^##\s+(.+?)(?:\s*\(\d+\))?\s*$/);
+    if (h2) {
+      flush();
+      const label = h2[1].trim();
+      if (!catByLabel.has(label)) {
+        const id = label;
+        catByLabel.set(label, id);
+        categories.push({ id, label, description: "" });
+      }
+      curCatId = catByLabel.get(label);
+      continue;
+    }
+    const h3 = line.match(/^###\s+\[([^\]]+)\]\s+(.+)$/);
+    if (h3) {
+      flush();
+      cur = { id: h3[1].trim(), title: h3[2].trim(), category: curCatId, prompt: "", variants: [], tags: [] };
+      expecting = "body";
+      continue;
+    }
+    if (!cur) continue;
+    const h4 = line.match(/^####\s+变体[：:]\s*(.+)$/);
+    if (h4) {
+      expecting = { variantLabel: h4[1].trim() };
+      continue;
+    }
+    const metaBullet = line.match(/^-\s+\*\*([^*]+)\*\*[：:]\s*(.+)$/);
+    if (metaBullet) {
+      const k = metaBullet[1].trim();
+      const v = metaBullet[2].trim();
+      if (k === "适用时机") cur.when_to_use = v;
+      else if (k === "何时勿用") cur.dont_use_when = v;
+      else if (k === "常见反例") cur.anti_pattern = v;
+      else if (k === "备注" || k === "备注 / 避坑说明") cur.notes = v;
+      else if (k === "来源") cur.source = v;
+      else if (k === "标签") cur.tags = v.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+    }
+  }
+  flush();
+  if (!prompts.length) return { ok: false, error: "未在 Markdown 中识别到有效的 Prompt 数据" };
+  return {
+    ok: true,
+    format: "herdr-prompts-md-legacy",
+    store: normalizeStore({ categories: categories.length ? categories : undefined, prompts }),
+  };
+}
+
+export function parseImportMarkdown(markdownText) {
+  const src = String(markdownText ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (!src.trim()) return { ok: false, error: "Markdown 文件为空" };
+  const lines = src.split("\n");
+
+  let storeMeta = null;
+  const prompts = [];
+  const trash = [];
+  let currentItem = null;
+  let currentBucket = "prompts";
+  let lastHeading = null;
+  let lastVariantHeading = null;
+  let structuredBlocks = 0;
+
+  let inFence = false;
+  let fenceLen = 0;
+  let fenceInfo = "";
+  let fenceBuf = [];
+
+  const flushItem = () => {
+    if (!currentItem) return;
+    if (!currentItem.title && lastHeading?.title) currentItem.title = lastHeading.title;
+    if (!currentItem.id && lastHeading?.id) currentItem.id = lastHeading.id;
+    if (currentItem.id) {
+      if (currentBucket === "trash") trash.push(currentItem);
+      else prompts.push(currentItem);
+    }
+    currentItem = null;
+    currentBucket = "prompts";
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (inFence) {
+      const closeRe = new RegExp(`^\`{${fenceLen}}\\s*$`);
+      if (closeRe.test(line)) {
+        const content = fenceBuf.join("\n");
+        const info = fenceInfo.trim();
+        if (/\bherdr-store\b/.test(info)) {
+          structuredBlocks++;
+          try {
+            storeMeta = JSON.parse(content);
+          } catch (e) {
+            return { ok: false, error: `Markdown 元数据 herdr-store JSON 解析失败：${e?.message ?? e}` };
+          }
+        } else if (/\bherdr-meta\b/.test(info)) {
+          structuredBlocks++;
+          flushItem();
+          const meta = parseMetaBlock(content);
+          currentBucket = meta.bucket === "trash" ? "trash" : "prompts";
+          delete meta.bucket;
+          currentItem = {
+            ...meta,
+            prompt: "",
+            variants: [],
+          };
+        } else if (/\bherdr-body\b/.test(info) && currentItem) {
+          structuredBlocks++;
+          currentItem.prompt = content;
+        } else if (/\bherdr-variant\b/.test(info) && currentItem) {
+          structuredBlocks++;
+          let vMeta = null;
+          const jsonIdx = info.indexOf("{");
+          if (jsonIdx >= 0) {
+            try { vMeta = JSON.parse(info.slice(jsonIdx)); } catch {}
+          }
+          const label = String(vMeta?.label ?? lastVariantHeading?.label ?? `变体 ${currentItem.variants.length + 1}`).trim();
+          const lang = vMeta?.lang || lastVariantHeading?.lang || (RE_CJK.test(content) ? "zh" : "en");
+          currentItem.variants.push({ label, lang, text: content });
+        }
+        inFence = false;
+        fenceLen = 0;
+        fenceInfo = "";
+        fenceBuf = [];
+      } else {
+        fenceBuf.push(line);
+      }
+      continue;
+    }
+
+    const openMatch = line.match(/^(`{3,})(.*)$/);
+    if (openMatch) {
+      inFence = true;
+      fenceLen = openMatch[1].length;
+      fenceInfo = openMatch[2] || "";
+      fenceBuf = [];
+      continue;
+    }
+
+    const h3 = line.match(/^###\s+\[([^\]]+)\]\s+(.+)$/);
+    if (h3) {
+      lastHeading = { id: h3[1].trim(), title: h3[2].trim() };
+      continue;
+    }
+    const h4v = line.match(/^####\s+变体[：:]\s*(.+?)(?:\s+\[(zh|en|bilingual)\])?\s*$/);
+    if (h4v) {
+      lastVariantHeading = { label: h4v[1].trim(), lang: h4v[2] || "" };
+    }
+  }
+  flushItem();
+
+  if (structuredBlocks === 0) {
+    return parseLegacyMarkdown(lines);
+  }
+  if (!storeMeta && prompts.length === 0 && trash.length === 0) {
+    return { ok: false, error: "未在 Markdown 中识别到有效的 Prompt 数据" };
+  }
+
+  const rawStore = {
+    version: storeMeta?.version ?? 1,
+    categories: Array.isArray(storeMeta?.categories) ? storeMeta.categories : undefined,
+    prompts,
+    trash,
+    nextPromptNum: storeMeta?.nextPromptNum,
+    nextPrincipleNum: storeMeta?.nextPrincipleNum,
+    updatedAt: storeMeta?.updatedAt,
+  };
+  return {
+    ok: true,
+    format: String(storeMeta?.format || "herdr-prompts-md-v2"),
+    store: normalizeStore(rawStore),
+  };
 }
 
 export function isRowMenuBadgeHit(boundsWidth, localX, zoom = 1) {
