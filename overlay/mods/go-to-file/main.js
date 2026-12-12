@@ -27,17 +27,49 @@ import * as fieldKeys from "./fieldkeys.js";
 // The mod that shows a file, one pane a tab, and what it reads in shared state (its header).
 const EDITOR = "file-editor";
 const DOCVIEW = "docview";
-let cachedTbBin;
-let tbProbePromise = null;
-function probeTerminalBrowser() {
-  if (cachedTbBin !== undefined) return Promise.resolve(cachedTbBin);
-  if (!tbProbePromise) {
-    tbProbePromise = exec("sh", ["-c", 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1'], { timeout: 1500 })
-      .then((res) => (cachedTbBin = res.code === 0 ? res.stdout.trim() : ""), () => (cachedTbBin = ""));
+const PENDING_WORKSPACE_MS = 1500;
+function openInFilesWorkspace({ path, on = null, select = null, forceEditor = false }) {
+  const sp = spaces().find((s) => s.active);
+  if (!forceEditor && !select && /\.html?$/i.test(path) && !on && !sp?.machine) {
+    if (shared("web.openPolicy") === "external" || shared("web.engine") === "external") {
+      const extB = shared("web.externalBrowser");
+      (extB?.bundle
+        ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 })
+        : exec("open", [path], { timeout: 5000 })).catch(() => {});
+      return;
+    }
   }
-  return tbProbePromise;
+  const now = Date.now();
+  const tabIds = new Set((sp?.tabs ?? []).map((t) => t.id));
+  const tracked = sp?.id ? shared("herdr.toolTabs")?.[`${sp.id}\neditor`] : null;
+  const existing = (tracked && tabIds.has(tracked) ? tracked : null)
+    ?? panes().find((p) => p.mod === EDITOR && tabIds.has(p.tab))?.tab
+    ?? (sp?.tabs ?? []).find((t) => t.name === "Files" && !(Array.isArray(t.terminals) && t.terminals.length > 0))?.id
+    ?? null;
+  if (existing) {
+    setShared(`${EDITOR}.open`, { space: sp?.id ?? null, tab: existing, path, on, select, forceEditor, at: now });
+    run("tab.select", { id: existing });
+    return;
+  }
+  const pend = shared("herdr.pendingFilesWorkspace");
+  if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < PENDING_WORKSPACE_MS) {
+    const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
+    setShared("herdr.fileOpenQueue", [...curQ, { space: sp.id, path, on, select, forceEditor, at: now }]);
+    return;
+  }
+  if (sp?.id) setShared("herdr.pendingFilesWorkspace", { space: sp.id, at: now });
+  run("tab.new", {
+    name: "Files",
+    space: sp?.id,
+    mod: EDITOR,
+    props: {
+      workspace: sp?.id ?? null,
+      open: { path, on, select, forceEditor },
+      ...(on ? { on } : {}),
+      ...(sp?.folder ? { root: sp.folder } : {}),
+    },
+  });
 }
-const DOCVIEW_EXT = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|pdf|png|jpe?g|gif|webp|svg|bmp|ico|icns|hei[cf]|avif|tiff?)$/i;
 // A row's height, and how many rows show before the list scrolls.
 const ROW = 30, TALL = 10;
 // How long after the last key the machine is asked, when the project is not listed whole.
@@ -224,53 +256,13 @@ export default class GoToFile extends View {
   pick(r) {
     if (!r || !this.root || this.gone) return;
     const q = match.parse(this.input.value()), column = Math.max(0, (q.column ?? 1) - 1);
-    const targetMod = !q.line && DOCVIEW_EXT.test(r.path) ? DOCVIEW : EDITOR;
     // Enter may come twice, as the field's `submit` and as a key.
     this.gone = true;
     this.dismiss();
     ops.remember(this.project, r.path);
     const full = ops.under(this.root, r.path), on = this.on ?? null;
-    const select = targetMod === EDITOR && q.line ? { line: q.line, start: column, end: column } : null;
-    const sp = spaces().find((s) => s.active);
-    if (targetMod === EDITOR && !select && /\.html?$/i.test(full) && !on && !sp?.machine) {
-      const openExt = () => {
-        const extB = shared("web.externalBrowser");
-        (extB?.bundle ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), full], { timeout: 5000 }) : exec("open", [full], { timeout: 5000 })).catch(() => {});
-      };
-      if (shared("web.openPolicy") === "external" || shared("web.engine") === "external") { openExt(); return; }
-      const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];
-      if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
-      const hname = full.split("/").filter(Boolean).pop() || full;
-      const eng = String(shared("web.engine") || "auto");
-      const tryNative = (app()?.platform ?? "macos") === "macos" && eng !== "terminal-browser"
-        ? exec("sh", ["-c", '[ -x "$1" ] || ([ -f "$2" ] && (command -v swiftc >/dev/null 2>&1 || [ -x /usr/bin/swiftc ]))', "gtf-wv", `${appHome()}/data/web-viewer/herdr-webview`, `${appHome()}/mods/web-viewer/native/herdr-webview.swift`], { timeout: 1500 }).then((r) => r.code === 0, () => false)
-        : Promise.resolve(false);
-      tryNative.then((ok) => {
-        if (ok) {
-          setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-          run("tab.new", { name: hname, space: sp?.id, mod: "web-viewer", props: { file: full } });
-          return;
-        }
-        probeTerminalBrowser().then((tb) => {
-          if (tb) {
-            setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-            run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", full] });
-          } else {
-            openExt();
-          }
-        }, () => openExt());
-      }, () => openExt());
-      return;
-    }
-    const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${full}`;
-    const existing = shared("herdr.fileTabs")?.[key];
-    if (existing && sp?.tabs?.some((t) => t.id === existing)) {
-      if (select) setShared(`${EDITOR}.open`, { tab: existing, path: full, on, at: Date.now(), select });
-      run("tab.select", { id: existing });
-      return;
-    }
-    const name = full.split("/").filter(Boolean).pop() || full;
-    run("tab.new", { name, space: sp?.id, mod: targetMod, props: { file: full, on, ...(select ? { select } : {}) } });
+    const select = q.line ? { line: q.line, start: column, end: column } : null;
+    openInFilesWorkspace({ path: full, on, select, forceEditor: Boolean(select) });
   }
 
   // What the line under the list says.

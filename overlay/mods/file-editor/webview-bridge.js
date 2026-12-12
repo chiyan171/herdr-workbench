@@ -1,0 +1,169 @@
+// Self-contained native 120 FPS WKWebView daemon IPC bridge for local HTML tabs inside file-editor.
+// Shares the exact persistent `herdr-webview` Swift daemon with `web-viewer` (zero duplicate native host).
+
+import { mkdir, readFile, unlink } from "fs/promises";
+import { appHome, exec, setShared, shared } from "herdr";
+import { shouldRetryWebViewDaemonError } from "./workspace-core.js";
+
+const dataRoot = () => `${appHome()}/data/web-viewer`;
+const stateFile = () => `${dataRoot()}/daemon.json`;
+const binaryPath = () => `${dataRoot()}/herdr-webview`;
+const swiftSourcePath = () => `${appHome()}/mods/web-viewer/native/herdr-webview.swift`;
+
+let cachedDaemon = null;
+let daemonBoot = null;
+
+function cleanFetchInit(init = {}) {
+  const out = {};
+  if (init?.method) out.method = String(init.method);
+  if (init?.headers && typeof init.headers === "object") {
+    const h = {};
+    for (const [k, v] of Object.entries(init.headers)) {
+      if (v !== undefined && v !== null) h[String(k)] = String(v);
+    }
+    out.headers = h;
+  }
+  if (init?.body !== undefined) out.body = init.body;
+  return out;
+}
+
+function fetchWithTimeout(url, init = {}, ms = 4000, sleepFn = null) {
+  const req = fetch(url, cleanFetchInit(init));
+  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
+  if (!sleeper || !(ms > 0)) return req;
+  req.catch(() => {});
+  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
+}
+
+async function readLiveDaemon(sleepFn = null) {
+  try {
+    const st = JSON.parse(await readFile(stateFile(), "utf8"));
+    if (st?.v !== 1 || !st.port || !st.token) return null;
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, {
+      headers: { "x-webview-token": st.token },
+    }, 1500, sleepFn);
+    if (!r.ok) return null;
+    setShared("web.daemon", st);
+    return st;
+  } catch {
+    return null;
+  }
+}
+
+const shouldRetryDaemon = shouldRetryWebViewDaemonError;
+
+export async function ensureWebViewDaemon(sleepFn = null, forceRefresh = false) {
+  if (!forceRefresh) {
+    const sh = shared("web.daemon");
+    if (sh?.port && sh?.token) { cachedDaemon = sh; return sh; }
+    if (cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
+  }
+  const live = await readLiveDaemon(sleepFn);
+  if (live) { cachedDaemon = live; return live; }
+  if (!daemonBoot) {
+    daemonBoot = (async () => {
+      const root = dataRoot();
+      const bin = binaryPath();
+      const src = swiftSourcePath();
+      const sf = stateFile();
+      await mkdir(root, { recursive: true });
+      const needBuild = await exec("sh", ["-c", '[ -x "$1" ] && [ ! "$2" -nt "$1" ]', "wv-check", bin, src], { timeout: 2000 })
+        .then((r) => r.code !== 0, () => true);
+      if (needBuild) {
+        const build = await exec("sh", [
+          "-c",
+          'SWIFTC=$(command -v swiftc 2>/dev/null || echo /usr/bin/swiftc); [ -x "$SWIFTC" ] || exit 127; TMP="$1.tmp.$$"; "$SWIFTC" -O "$2" -o "$TMP" -framework AppKit -framework WebKit -framework CoreGraphics -framework Security && mv -f "$TMP" "$1"',
+          "wv-build",
+          bin,
+          src,
+        ], { timeout: 60000 });
+        if (build.code !== 0) throw new Error(build.stderr?.trim() || "Failed to compile native WKWebView host");
+      }
+      await exec("sh", [
+        "-c",
+        'nohup "$1" "$2" "$3" </dev/null >"$3/daemon.log" 2>&1 &',
+        "wv-boot",
+        bin,
+        sf,
+        root,
+      ], { timeout: 4000 });
+      for (let i = 0; i < 80; i++) {
+        const ok = await readLiveDaemon(sleepFn);
+        if (ok) { cachedDaemon = ok; return ok; }
+        if (sleepFn) await sleepFn(20);
+        else await exec("sh", ["-c", "sleep 0.02"], { timeout: 1000 }).catch(() => {});
+      }
+      throw new Error("Native WKWebView host failed to start");
+    })().finally(() => { daemonBoot = null; });
+  }
+  return daemonBoot;
+}
+
+export async function wvRequest(method, ep, body = null, { retry = true, sleepFn = null, timeoutMs = 4000 } = {}) {
+  const st = await ensureWebViewDaemon(sleepFn, !retry);
+  try {
+    const init = { method, headers: { "x-webview-token": st.token } };
+    if (body !== null) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    const effTimeout = retry ? Math.min(timeoutMs, 1500) : timeoutMs;
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, init, effTimeout, sleepFn);
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const err = new Error(d?.error || `WebView HTTP ${r.status}`);
+      err.httpStatus = r.status;
+      throw err;
+    }
+    return d;
+  } catch (e) {
+    if (retry && shouldRetryDaemon(e)) {
+      cachedDaemon = null;
+      setShared("web.daemon", null);
+      await unlink(stateFile()).catch(() => {});
+      return wvRequest(method, ep, body, { retry: false, sleepFn, timeoutMs });
+    }
+    throw e;
+  }
+}
+
+export async function wvOpen(tabId, filePath, rect, visible, appearance = "light", force = false, sleepFn = null, readRoot = null) {
+  return wvRequest("POST", "/open", {
+    tabId,
+    ...(visible ? { activeTabId: tabId } : {}),
+    file: filePath,
+    ...(readRoot ? { readRoot } : {}),
+    rect: rect || undefined,
+    visible: Boolean(visible),
+    appearance,
+    force: Boolean(force),
+  }, { sleepFn });
+}
+
+export async function wvSync(tabId, rect, visible, appearance = "light", sleepFn = null) {
+  return wvRequest("POST", "/sync", {
+    tabId,
+    ...(visible ? { activeTabId: tabId } : {}),
+    rect: rect || undefined,
+    visible: Boolean(visible),
+    appearance,
+  }, { sleepFn, timeoutMs: 2500 });
+}
+
+export async function wvState(tabId, sleepFn = null) {
+  if (!tabId) return null;
+  return wvRequest("GET", `/state?tabId=${encodeURIComponent(tabId)}`, null, { retry: false, sleepFn, timeoutMs: 2000 });
+}
+
+export async function wvAction(tabId, action, sleepFn = null) {
+  return wvRequest("POST", "/action", { tabId, action }, { sleepFn, timeoutMs: 3000 });
+}
+
+export async function wvAnnotate(tabId, mode = "toggle", sleepFn = null) {
+  return wvRequest("POST", "/annotate", { tabId, mode }, { sleepFn, timeoutMs: 6000 });
+}
+
+export async function wvClose(tabId, sleepFn = null) {
+  if (!tabId) return null;
+  return wvRequest("POST", "/close", { tabId }, { retry: false, sleepFn, timeoutMs: 2000 }).catch(() => null);
+}

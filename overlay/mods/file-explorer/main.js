@@ -70,6 +70,16 @@ const UNDO_FOR = 5 * 60000;
 // Whether this mod's block in the layout is inside the `sheet`, where Herdr 0.1.19 draws its own
 // Files bare (`props: { bare: true }`). This one takes no new props: views with the same props
 // share `localStorage`. One walk of the layout a draw, and only from `render()`.
+function findLayoutNode(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === id) return node;
+  for (const child of node.children ?? []) {
+    const found = findLayoutNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
 function inSheet() {
   const walk = (node, inside) => {
     if (!node || typeof node !== "object") return null;
@@ -357,13 +367,15 @@ export default class Files extends View {
     this.drag = null;
     this.over = null; // where it would land: { dir } (a folder's path, "" for the top), null: nowhere
     this.last = null; // the request that takes back the last move, rename or Trash, or null
+    this.wideDock = props()?.wideDock === true;
     this.lastAt = 0; // when it was done
     this.turn = 0; // counts the changes begun, so that one ending late doesn't speak for the last
-    this.refresh(cx);
+    if (!this.wideDock || !findLayoutNode(layout(), "wide-files-panel")?.hidden) this.refresh(cx);
     // Background work: not in a check, which would leave the timer and the loop stranded.
     if (checking()) return;
     this._pollTimer = cx.timer.every(500, cx => {
       if (window()?.visible === false) return;
+      if (this.wideDock && findLayoutNode(layout(), "wide-files-panel")?.hidden) return;
       this.refreshIfDue(cx);
     });
     cx.spawn(async cx => {
@@ -468,24 +480,23 @@ export default class Files extends View {
     return view;
   }
 
-  async prewarmDocview(cx, cwd, items, on = null) {
-  if (this._prewarmBusy || !cwd || !Array.isArray(items) || !items.length) return;
+  async prewarmDocview(cx, cwd, items = [], on = null) {
+  if (this._prewarmBusy) return;
   this._prewarmBusy = true;
   try {
-  // Prewarm only ultra-fast native/OOXML formats (Spreadsheets & PDFs); never saturate LibreOffice queue on project open.
-  // Still wake docview-daemon proactively when Office docs exist so first click has 0ms daemon boot delay.
+  // Always ensure docview-daemon + herdr-docrender is warm and published in shared("docview.daemon")
+  // so first PDF/Word/PPT/Excel click has 0ms daemon discovery/boot delay.
   const fast = [];
-  let hasOffice = false;
-  for (let i = 0; i < items.length && fast.length < 18; i++) {
-    const [rel, ci, , sz] = items[i];
-    if (!(sz > 0 && sz <= 15 * 1024 * 1024)) continue;
-    if (ci === 2 || ci === 4) fast.push(on ? { path: ops.under(cwd, rel), on } : ops.under(cwd, rel));
-    else if (ci === 1) hasOffice = true;
+  if (cwd && Array.isArray(items)) {
+    for (let i = 0; i < items.length && fast.length < 18; i++) {
+      const [rel, ci, , sz] = items[i];
+      if (!(sz > 0 && sz <= 15 * 1024 * 1024)) continue;
+      if (ci === 2 || ci === 4) fast.push(on ? { path: ops.under(cwd, rel), on } : ops.under(cwd, rel));
+    }
   }
-  if (!fast.length && !hasOffice) return;
   const paths = fast;
   const sf = `${appHome()}/data/docview/daemon.json`, root = `${appHome()}/data/docview`;
-  const fetchWithTimeout = (u, init = {}, ms = 3000) => {
+  const fetchWithTimeout = (u, init = {}, ms = 2000) => {
     const clean = {};
     if (init?.method) clean.method = String(init.method);
     if (init?.headers && typeof init.headers === "object") {
@@ -503,7 +514,7 @@ export default class Files extends View {
     try {
       const st = JSON.parse(await readFile(sf, "utf8"));
       if (st?.v !== 1 || !st.port || !st.token) return null;
-      const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } }, 3000);
+      const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } }, 1500);
       return r.ok ? st : null;
     } catch { return null; }
   };
@@ -511,19 +522,77 @@ export default class Files extends View {
   if (!st) {
     const node = await findNodeBin();
     if (!node) return;
-    await exec("sh", ["-c", 'mkdir -p "$4" && nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "boot-docview", node, `${appHome()}/mods/docview/docview-daemon.mjs`, sf, root], { timeout: 4000 }).catch(() => {});
-    for (let i = 0; i < 20 && !st; i++) { await cx.sleep(80); st = await readLive(); }
+    await exec("sh", ["-c", 'mkdir -p "$4" && LOCK="$4/boot.lock"; if ! mkdir "$LOCK" 2>/dev/null; then [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || exit 0; fi; trap \'rmdir "$LOCK" 2>/dev/null || true\' EXIT; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 & sleep 0.2', "boot-docview", node, `${appHome()}/mods/docview/docview-daemon.mjs`, sf, root], { timeout: 4000 }).catch(() => {});
+    for (let i = 0; i < 40 && !st; i++) { await cx.sleep(25); st = await readLive(); }
   }
-  if (!st || !paths.length) return;
-  await fetchWithTimeout(`http://127.0.0.1:${st.port}/prewarm`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-docview-token": st.token },
-    body: JSON.stringify({ paths }),
-  }, 5000).catch(() => {});
+  if (st?.port && st?.token) {
+    try { setShared("docview.daemon", { port: st.port, token: st.token }); } catch {}
+  }
+  if (!st) return;
+  if (paths.length) {
+    await fetchWithTimeout(`http://127.0.0.1:${st.port}/prewarm`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-docview-token": st.token },
+      body: JSON.stringify({ paths }),
+    }, 5000).catch(() => {});
+  }
+  if (!on && cwd && Array.isArray(items) && items.length) {
+    cx.spawn(async (cx2) => {
+      await cx2.sleep(1500);
+      await this.prewarmOfficeDocs(cx2, cwd, items, on).catch(() => {});
+    });
+  }
   } finally {
     this._prewarmBusy = false;
   }
 }
+
+  async prewarmOfficeDocs(cx, cwd, items = [], on = null) {
+    if (!cwd || on || !Array.isArray(items) || !items.length || this._officePrewarmBusy) return;
+    this._officePrewarmBusy = true;
+    try {
+      const sf = `${appHome()}/data/docview/daemon.json`;
+      let st = null;
+      try { st = JSON.parse(await readFile(sf, "utf8")); } catch { return; }
+      if (st?.v !== 1 || !st.port || !st.token) return;
+      const pollHealth = async () => {
+        const req = fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } });
+        req.catch(() => {});
+        const hr = cx?.sleep
+          ? await Promise.race([req, cx.sleep(1500).then(() => null)]).catch(() => null)
+          : await req.catch(() => null);
+        return hr?.ok ? await hr.json().catch(() => null) : null;
+      };
+      let health = await pollHealth();
+      if (health?.lok && !health?.lokReady && cx?.sleep) {
+        await cx.sleep(3000);
+        health = await pollHealth();
+      }
+      // Only background-prewarm Office decks when persistent in-memory LibreOfficeKit worker is live
+      // (zero soffice subprocess storms; ~1s/deck in background -> 10-15ms instant click-to-slide!).
+      if (!health?.lokReady) return;
+      const decks = [], others = [];
+      for (let i = 0; i < items.length && (decks.length + others.length) < 10; i++) {
+        const [rel, ci, , sz] = items[i];
+        if (ci !== 1 || !(sz > 0 && sz <= 15 * 1024 * 1024)) continue;
+        const abs = ops.under(cwd, rel);
+        if (/\.(pptx|pptm|ppsx|ppt|odp)$/i.test(rel)) {
+          if (decks.length < 8) decks.push(abs);
+        } else if (others.length < 4) {
+          others.push(abs);
+        }
+      }
+      const queued = [...decks, ...others].slice(0, 8);
+      if (!queued.length) return;
+      await fetch(`http://127.0.0.1:${st.port}/prewarm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-docview-token": st.token },
+        body: JSON.stringify({ paths: queued }),
+      }).catch(() => {});
+    } finally {
+      this._officePrewarmBusy = false;
+    }
+  }
 
   // Lazily pre-warm macOS native herdr-webview daemon (0% idle CPU, 1 warm spare WKWebView) so first HTML/HTTP click is instant
   prewarmWebViewer(cx) {
@@ -606,7 +675,7 @@ export default class Files extends View {
         const nextIdx = await entry.inFlight;
         entry.index = nextIdx; entry.scannedAt = Date.now();
         if (this.current(context)) { this.doc.index = nextIdx; this.doc.error = null; this.doc.rev++; }
-        if (nextIdx.items.length) this.prewarmDocview(cx, cwd, nextIdx.items, on).catch(() => {});
+        this.prewarmDocview(cx, cwd, nextIdx.items, on).catch(() => {});
         this.prewarmWebViewer(cx);
       } catch (e) {
         if (this.current(context) && !this.doc.index.items.length) this.doc.error = String(e?.message ?? e);
@@ -621,6 +690,10 @@ export default class Files extends View {
 
   openFullTextSearch() {
     setShared("project-search.ask", { query: this.doc.query.trim(), folder: this.root, on: this.on ?? null, at: Date.now() });
+    if (this.wideDock) {
+      run("layout.select", { stack: "wide-files-body", child: "wide-search" });
+      return;
+    }
     run(`${SEARCH}.open`);
   }
 
@@ -1235,7 +1308,7 @@ export default class Files extends View {
       ops.openPane(EDITOR, focused()?.tab, { path: abs, on: this.on ?? null, temporary: false, aside: true });
       return;
     }
-    ops.openFileTab(docs.isDocViewFile(path) ? DOCVIEW : EDITOR, { path: abs, on: this.on ?? null });
+    ops.openWorkspaceFile({ path: abs, on: this.on ?? null });
   }
 
   // The row that stands for the file the tab's editor shows (its `file-editor.shown`): the
@@ -1457,7 +1530,13 @@ export default class Files extends View {
       .on_click(onClick).child(text);
     const chipSpecs = [{ id: "all", label: "全部" }, { id: "fav", label: "★" }, { id: "recent", label: "最近" }, ...docs.DOC_CATEGORIES.slice(1)];
     const chips = chipSpecs.filter(c => c.id === "all" || c.id === "fav" || c.id === "recent" || (counts[c.id] ?? 0) > 0 || d.cat === c.id)
-      .map(c => pill(`docs-cat-${c.id}`, `${c.label} ${counts[c.id] ?? 0}`, d.cat === c.id, (_e, cx) => { if (d.cat === c.id) return; d.cat = c.id; d.scroll.scroll_to_item(0); cx.notify(); }));
+      .map(c => pill(`docs-cat-${c.id}`, `${c.label} ${counts[c.id] ?? 0}`, d.cat === c.id, (_e, cx) => {
+        if (d.cat === c.id) return;
+        d.cat = c.id; d.scroll.scroll_to_item(0); cx.notify();
+        if ((c.id === "office" || c.id === "recent") && this.root && !this.on && idx.items.length) {
+          this.prewarmOfficeDocs(cx, this.root, idx.items, this.on).catch(() => {});
+        }
+      }));
     const sorts = [["mtime", "时间"], ["name", "名称"], ["size", "大小"]].map(([id, label]) =>
       pill(`docs-sort-${id}`, d.sortBy === id ? `${label}${d.sortDir === "desc" ? "↓" : "↑"}` : label, d.sortBy === id, (_e, cx) => this.setDocSort(id, cx)));
     const renderCode = (code) => {
@@ -1509,12 +1588,15 @@ export default class Files extends View {
 
   render(cx) {
     if (this.other) return this.other.render(cx);
+    const widePanelHidden = Boolean(findLayoutNode(layout(), "wide-files-panel")?.hidden);
+    if (this.wideDock && widePanelHidden) return div();
+    const isActiveDock = this.wideDock ? !widePanelHidden : widePanelHidden;
     if (this.resolveKey() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
     // A menu or a dialog left something to do. Taken in a task: only one copy gets it.
     // Waits one step first, in its own scope and outside the draw: act() notifies. A second render
     // meanwhile finds nothing to take.
-    if (ops.waiting() && !this._opsScheduled) {
+    if (isActiveDock && ops.waiting() && !this._opsScheduled) {
       this._opsScheduled = true;
       cx.spawn(async cx => {
         await cx.sleep(0);
@@ -1527,7 +1609,7 @@ export default class Files extends View {
     const dark = settings().dark !== false;
     const active = this.activeFile(), shown = this.shown(active);
     const reveal = shared("file-explorer.reveal");
-    if (reveal && typeof reveal.path === "string" && reveal.at !== this.lastRevealAt && Date.now() - (reveal.at ?? 0) < 10000) {
+    if (isActiveDock && reveal && typeof reveal.path === "string" && reveal.at !== this.lastRevealAt && Date.now() - (reveal.at ?? 0) < 10000) {
       this.lastRevealAt = reveal.at;
       cx.spawn(async cx => {
         await cx.sleep(0);
@@ -1536,7 +1618,7 @@ export default class Files extends View {
       });
     }
     const switchReq = shared("file-explorer.switchMode");
-    if (switchReq && switchReq.at !== this.lastSwitchModeAt && Date.now() - (switchReq.at ?? 0) < 10000) {
+    if (isActiveDock && switchReq && switchReq.at !== this.lastSwitchModeAt && Date.now() - (switchReq.at ?? 0) < 10000) {
       this.lastSwitchModeAt = switchReq.at;
       const targetMode = switchReq.mode === "docs" ? "docs" : "tree";
       // Apply targetMode synchronously before first paint so Search -> Docs/Files never flashes the old tab for 1 frame!
@@ -1604,7 +1686,10 @@ export default class Files extends View {
           .child(h_flex().id("files-mode-search").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
             .text_color(t.muted).hover(st => st.bg(t.hover))
             .tooltip(keyOf(`${SEARCH}.open`) ? `项目全文搜索与替换 (${keyOf(`${SEARCH}.open`)})` : "项目全文搜索与替换")
-            .on_click(() => run(`${SEARCH}.open`))
+            .on_click(() => {
+              if (this.wideDock) run("layout.select", { stack: "wide-files-body", child: "wide-search" });
+              else run(`${SEARCH}.open`);
+            })
             .child("Search")))
         .when(Boolean(this.on), el => {
           const mInfo = (machines() ?? []).find((m) => m?.name === this.on);
@@ -1620,8 +1705,9 @@ export default class Files extends View {
           .child(svg("mods/file-explorer/reveal.svg").size(15).text_color(t.muted))))
         .child(h_flex().id("files-open-tab").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
           .hover(st => st.bg(t.hover).text_color(t.foreground))
-          .tooltip("在宽屏独立标签页打开文件编辑工作台 (Cmd+Shift+E)")
-          .on_click(() => run("tabs-names.open-editor")).child("↗ 宽屏")))
+          .tooltip(this.wideDock ? "收起宽屏左侧目录并停靠回右侧 Files 边栏（保留全部已开文档标签）" : "在宽屏 Files 工作台打开（左侧可调宽目录 + 右侧多文档标签）")
+          .on_click(() => run(this.wideDock ? "tabs-names.dock-files" : "tabs-names.open-files-wide"))
+          .child(this.wideDock ? "↙ 侧边栏" : "↗ 宽屏")))
       .when(Boolean(this.on), el => el.child(h_flex().id("fe-remote-path-bar").flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.background)
         .child(h_flex().id("fe-remote-up").h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).bg(t.raised).hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip("返回上一级目录")

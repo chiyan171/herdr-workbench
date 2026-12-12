@@ -499,6 +499,9 @@ test("HB9: tabs-names maintains strict single-surface exclusivity across 500 ran
         panesByTab.delete(dec.tabId);
         for (const [k, v] of Object.entries(toolTabs)) if (v === dec.tabId) delete toolTabs[k];
         selectedTabId = dec.backTabId ?? "tab-term-1";
+      } else if (dec.action === "leave-wide-and-show-panel") {
+        selectedTabId = dec.backTabId ?? "tab-term-1";
+        activePanel = dec.panelId;
       } else if (dec.action === "hide-panel") {
         activePanel = null;
       } else if (dec.action === "show-panel") {
@@ -562,13 +565,13 @@ test("HB9: tabs-names maintains strict single-surface exclusivity across 500 ran
     }
   }
 
-  // Files sidebar MUST be allowed to coexist with Editor wide tab
+  // 3A Strict 5-module mutex: Files wide tab auto-hides ANY right sidebar (zero dual-panel clutter)
   const edTab = "tab-ed-coexist";
   const coSpace = { id: "sp-co", tabs: [{ id: "tab-t" }, { id: edTab }] };
   const coPanes = new Map([["tab-t", [{ id: "pt", mod: null }]], [edTab, [{ id: "pe", mod: "file-editor" }]]]);
   assert.equal(shouldAutoHidePanelOnTab({
     activePanel: "files", space: coSpace, selectedTabId: edTab, panesByTab: coPanes, fileTabs: {}, toolTabs: { "sp-co\neditor": edTab },
-  }), false, "Files sidebar must coexist with Editor tab");
+  }), true, "Files wide tab must auto-hide right sidebar under strict 5-module mutex");
 });
 
 // ---------------------------------------------------------------------------

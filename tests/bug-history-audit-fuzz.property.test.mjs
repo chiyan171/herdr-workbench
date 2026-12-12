@@ -213,6 +213,10 @@ test("BH2: tabs-names 1B toggle closes active wide tab, focuses background wide 
           selectedTabId = dec.tabId;
         }
         if (dec.closePanel) activePanel = null;
+      } else if (dec.action === "leave-wide-and-show-panel") {
+        // 3A strict 5-module mutex: exits active wide module to working terminal before opening target sidebar
+        selectedTabId = dec.backTabId ?? space.tabs[0].id;
+        activePanel = dec.panelId;
       } else if (activePanel === slot) {
         assert.equal(dec.action, "hide-panel");
         activePanel = null;

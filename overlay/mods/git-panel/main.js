@@ -1456,22 +1456,44 @@ export default class GitPanel extends View {
   edit(path) {
     if (!this.root) return;
     const full = `${this.root}/${path}`, on = this.on ?? null;
-    const targetMod = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|pdf|png|jpe?g|gif|webp|svg|bmp|ico|icns|hei[cf]|avif|tiff?)$/i.test(path) ? "docview" : EDITOR;
     const sp = spaces().find((s) => s.active);
-    if (targetMod === EDITOR && /\.html?$/i.test(full) && !on && !sp?.machine) {
-      const hname = full.split("/").filter(Boolean).pop() || full;
-      openBuiltinWebOrHtml({
-        kind: "html", target: full, name: hname, space: sp,
-        key: `${sp?.id ?? ""}\nhtml-browser\n${full}`,
-        exec, run, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
-      }).catch(() => {});
+    if (/\.html?$/i.test(full) && !on && !sp?.machine && (shared("web.openPolicy") === "external" || shared("web.engine") === "external")) {
+      const extB = shared("web.externalBrowser");
+      (extB?.bundle
+        ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), full], { timeout: 5000 })
+        : exec("open", [full], { timeout: 5000 })).catch(() => {});
       return;
     }
-    const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${full}`;
-    const existing = shared("herdr.fileTabs")?.[key];
-    if (existing && sp?.tabs?.some((t) => t.id === existing)) { run("tab.select", { id: existing }); return; }
-    const name = full.split("/").filter(Boolean).pop() || full;
-    run("tab.new", { name, space: sp?.id, mod: targetMod, props: { file: full, on } });
+    const now = Date.now();
+    const tabIds = new Set((sp?.tabs ?? []).map((t) => t.id));
+    const tracked = sp?.id ? shared("herdr.toolTabs")?.[`${sp.id}\neditor`] : null;
+    const existing = (tracked && tabIds.has(tracked) ? tracked : null)
+      ?? panes().find((p) => p.mod === EDITOR && tabIds.has(p.tab))?.tab
+      ?? (sp?.tabs ?? []).find((t) => t.name === "Files" && !(Array.isArray(t.terminals) && t.terminals.length > 0))?.id
+      ?? null;
+    if (existing) {
+      setShared(`${EDITOR}.open`, { space: sp?.id ?? null, tab: existing, path: full, on, select: null, forceEditor: false, at: now });
+      run("tab.select", { id: existing });
+      return;
+    }
+    const pend = shared("herdr.pendingFilesWorkspace");
+    if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < 1500) {
+      const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
+      setShared("herdr.fileOpenQueue", [...curQ, { space: sp.id, path: full, on, select: null, forceEditor: false, at: now }]);
+      return;
+    }
+    if (sp?.id) setShared("herdr.pendingFilesWorkspace", { space: sp.id, at: now });
+    run("tab.new", {
+      name: "Files",
+      space: sp?.id,
+      mod: EDITOR,
+      props: {
+        workspace: sp?.id ?? null,
+        open: { path: full, on, select: null, forceEditor: false },
+        ...(on ? { on } : {}),
+        ...(sp?.folder ? { root: sp.folder } : {}),
+      },
+    });
   }
 
   // ---- drawing

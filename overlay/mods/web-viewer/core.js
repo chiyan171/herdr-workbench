@@ -263,3 +263,11 @@ export function isPanelBuriedBehindHost(layer0WindowIds = [], panelWinId = 0, ho
 export function desiredPanelWindowLevel({ hostAppActive = false, visible = false } = {}) {
   return visible && hostAppActive ? 1 : 0;
 }
+
+// Retry policy for loopback `herdr-webview` daemon HTTP calls (twin guard for proxy HTTP 502/503/504).
+export function shouldRetryWebViewDaemonError(err) {
+  const msg = String(err?.message ?? err ?? "");
+  if (/host task limit/i.test(msg)) return false;
+  const st = err?.httpStatus;
+  return typeof st !== "number" || st === 401 || st === 403 || st === 502 || st === 503 || st === 504;
+}

@@ -283,12 +283,13 @@ test("IC6 [CE-10/CE-11]: html-daemon returns 400 on malformed JSON without crash
   }
 });
 
-// IC7 [CE-7]: shouldRetryDaemonError retries transport/auth errors only, never HTTP 400/404/413/500 application errors
+// IC7 [CE-7]: shouldRetryDaemonError retries transport/auth/proxy-gateway errors (401/403/502/503/504), never HTTP 400/404/413/500 application errors
 test("IC7 [CE-7]: shouldRetryDaemonError never kills a healthy daemon on HTTP 400/404/413/500", () => {
   assert.equal(shouldRetryDaemonError(new Error("ECONNREFUSED")), true);
-  assert.equal(shouldRetryDaemonError(Object.assign(new Error("Unauthorized"), { httpStatus: 401 })), true);
-  assert.equal(shouldRetryDaemonError(Object.assign(new Error("Forbidden"), { httpStatus: 403 })), true);
-  for (const code of [400, 404, 413, 500, 502]) {
+  for (const code of [401, 403, 502, 503, 504]) {
+    assert.equal(shouldRetryDaemonError(Object.assign(new Error(`HTTP ${code}`), { httpStatus: code })), true, `HTTP ${code} must retry dead/proxied daemon`);
+  }
+  for (const code of [400, 404, 413, 500]) {
     assert.equal(shouldRetryDaemonError(Object.assign(new Error("app err"), { httpStatus: code })), false, `HTTP ${code} must not kill daemon`);
   }
 });

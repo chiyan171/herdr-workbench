@@ -2,7 +2,7 @@
 // (in-memory ooxml.mjs + persistent Swift CoreGraphics/QuickLook worker + preemptible LibreOffice + 1-RTT SSH).
 import * as fsp from "fs/promises";
 import { mkdir, readFile } from "fs/promises";
-import { appHome, exec, home, readTextFile } from "herdr";
+import { appHome, exec, home, readTextFile, setShared, shared } from "herdr";
 import {
   CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MARKDOWN, NATIVE_IMAGES,
   address, columnName, extractErrorLine, parseDelimited, shouldRetryDaemonError, sizeFromBytes,
@@ -41,7 +41,7 @@ let prunedAt = 0;
 export function pruneCache() {
   if (Date.now() - prunedAt < 60000) return;
   prunedAt = Date.now();
-  runSh('cd "$1" 2>/dev/null || exit 0; n=0; total=0; ls -t | while IFS= read -r f; do n=$((n+1)); s=$(du -sk -- "$f" | cut -f1); total=$((total+s)); if [ "$n" -gt 240 ] || [ "$total" -gt 1000000 ]; then rm -rf -- "$f"; fi; done', [dataDir("cache")]).catch(() => {});
+  runSh('cd "$1" 2>/dev/null || exit 0; n=0; total=0; ls -t | while IFS= read -r f; do case "$f" in *.work.*|*.tmp.*) continue;; esac; n=$((n+1)); s=$(du -sk -- "$f" | cut -f1); total=$((total+s)); if [ "$n" -gt 600 ] || [ "$total" -gt 1000000 ]; then rm -rf -- "$f"; fi; done', [dataDir("cache")]).catch(() => {});
 }
 
 export async function openLocal(p) { const r = await runSh('open "$1"', [p]); if (r.code !== 0) throw new Error(why(r, "Open failed")); }
@@ -79,9 +79,7 @@ function cleanFetchInit(init = {}) {
   const out = {};
   if (init?.method) out.method = String(init.method);
   if (init?.headers && typeof init.headers === "object") {
-    const h = {};
-    for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
-    out.headers = h;
+    out.headers = Object.fromEntries(Object.entries(init.headers).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [String(k), String(v)]));
   }
   if (init?.body !== undefined) out.body = init.body;
   return out;
@@ -99,26 +97,30 @@ async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(daemonStateFile(), "utf8"));
     if (st?.v !== 1 || !st.port || !st.token) return null;
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } }, 2500, sleepFn);
-    return r.ok ? st : null;
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } }, 1500, sleepFn);
+    if (!r.ok) return null;
+    try { setShared("docview.daemon", { port: st.port, token: st.token }); } catch {}
+    return st;
   } catch { return null; }
 }
-
 async function ensureDaemon(sleepFn = null, forceRefresh = false) {
-  if (!forceRefresh && cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
+  if (!forceRefresh) {
+    const sh = shared("docview.daemon");
+    if (sh?.port && sh?.token) return (cachedDaemon = sh);
+    if (cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
+  }
   const live = await readLiveDaemon(sleepFn);
-  if (live) { cachedDaemon = live; return live; }
+  if (live) return (cachedDaemon = live);
   if (!daemonBoot) daemonBoot = (async () => {
     const { node } = await findTools();
     if (!node) throw new Error("Node.js not found");
     const root = `${appHome()}/data/docview`, sf = daemonStateFile();
     await mkdir(root, { recursive: true });
-    await runSh('nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', [node, `${appHome()}/mods/docview/docview-daemon.mjs`, sf, root], { timeout: 5000 });
-    for (let i = 0; i < 40; i++) {
+    await runSh('LOCK="$4/boot.lock"; if ! mkdir "$LOCK" 2>/dev/null; then [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || exit 0; fi; trap \'rmdir "$LOCK" 2>/dev/null || true\' EXIT; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 & sleep 0.2', [node, `${appHome()}/mods/docview/docview-daemon.mjs`, sf, root], { timeout: 5000 });
+    for (let i = 0; i < 60; i++) {
       const ok = await readLiveDaemon(sleepFn);
-      if (ok) { cachedDaemon = ok; return ok; }
-      if (sleepFn) await sleepFn(40);
-      else await runSh("sleep 0.04", [], { timeout: 1000 }).catch(() => {});
+      if (ok) return (cachedDaemon = ok);
+      if (sleepFn) await sleepFn(25); else await runSh("sleep 0.025", [], { timeout: 1000 }).catch(() => {});
     }
     throw new Error("docview-daemon failed to start");
   })().finally(() => { daemonBoot = null; });
@@ -142,7 +144,10 @@ async function daemonPost(ep, payload, { retry = true, sleepFn = null, timeoutMs
     return d;
   } catch (e) {
     if (retry && shouldRetryDaemonError(e)) {
+      const live = await readLiveDaemon(sleepFn);
+      if (live && live.port === st.port) throw e;
       cachedDaemon = null;
+      try { setShared("docview.daemon", null); } catch {}
       await rmPath(daemonStateFile());
       return daemonPost(ep, payload, { retry: false, sleepFn, timeoutMs });
     }
@@ -159,13 +164,16 @@ export async function localCopy(src, st, _onProg, limit = PREVIEW_LIMIT) {
   return res.local;
 }
 
-// MARK: - Page & Thumbnail Cache (Format-Agnostic JPG/PNG)
-
-const pageMeta = new Map(), pageCounts = new Map(), thumbJobs = new Map();
+// MARK: - Page, Preview & Thumbnail Cache (Format-Agnostic JPG/PNG, Frame-0 Instant Reopen)
+const pageMeta = new Map(), pageCounts = new Map(), thumbJobs = new Map(), previewCache = new Map();
+const pKey = (on, p) => `${on ?? ""}\0${p ?? ""}`;
+const rememberPreview = (on, p, val) => { if (!p || val?.state !== "ready") return; const k = pKey(on, p); previewCache.delete(k); previewCache.set(k, { val, at: Date.now() }); if (previewCache.size > 120) previewCache.delete(previewCache.keys().next().value); };
+export const cachedDocPreviewSync = (on, p) => { const h = previewCache.get(pKey(on, p)); if (!h) return null; if (Date.now() - h.at > 300000) { previewCache.delete(pKey(on, p)); return null; } return h.val; };
+export const invalidatePreviewCache = (on, p) => previewCache.delete(pKey(on, p));
 const rememberPage = (k, n, pages, path, ext, width, height) => {
   if (pages > 0) pageCounts.set(k, pages);
   pageMeta.delete(`${k}:${n}`); pageMeta.set(`${k}:${n}`, { path, ext: ext || "png", width, height });
-  if (pageMeta.size > 500) pageMeta.delete(pageMeta.keys().next().value);
+  if (pageMeta.size > 1200) pageMeta.delete(pageMeta.keys().next().value);
 };
 
 export function cachedPageSync(pdf, key, page, pages) {
@@ -181,6 +189,15 @@ export async function pageOf(pdf, key, page, pages = 0, sleepFn = null) {
   const res = await daemonPost("/page", { pdf, key, page }, { sleepFn, timeoutMs: 45000 });
   rememberPage(key, res.page, res.pages, res.path, res.ext || "png", res.width, res.height);
   return res;
+}
+
+export async function prefetchPages(pdf, key, pagesList, total = 0, sleepFn = null) {
+  const missing = Array.isArray(pagesList) ? pagesList.filter((n) => n >= 1 && (total <= 0 || n <= total) && !pageMeta.has(`${key}:${n}`)) : [];
+  if (!pdf || !key || !missing.length) return [];
+  const res = await daemonPost("/prefetch", { pdf, key, pages: missing, total }, { sleepFn, timeoutMs: 25000 }).catch(() => null);
+  const rendered = Array.isArray(res?.rendered) ? res.rendered : [];
+  for (const r of rendered) if (r?.page > 0 && r?.path) rememberPage(key, r.page, r.pages || total, r.path, r.ext || "jpg", r.width, r.height);
+  return rendered;
 }
 
 export function thumbsOf(p, sleepFn = null) {
@@ -216,18 +233,19 @@ const isDaemonHandled = (ext) =>
   FAST_SHEETS.has(ext) || DELIMITED.has(ext) || LEGACY_SHEETS.has(ext) || IMAGES.has(ext) || ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext);
 const FAST_TRY = new Set(["docx", "docm", "pptx", "pptm", "ppsx", "rtf", "doc", "dot", "dotx", "odt", "ppt", "odp", "hwp", "hwpx", "hml"]);
 
-export async function loadPreview(source, { alive, update, sleep = null, fresh = false }) {
+export async function loadPreview(source, { alive, update, sleep = null, fresh = false, page = 1 }) {
   try {
     const ext = extension(source.path);
     if (isDaemonHandled(ext)) {
       const reqBase = source.on ? { path: source.path, on: source.on } : { path: source.path };
       let keyOverride = null;
-      if (FAST_TRY.has(ext)) {
+      if (FAST_TRY.has(ext) && !fresh) {
         const fast = await daemonPost("/fast", reqBase, { sleepFn: sleep, timeoutMs: 8000 }).catch(() => null);
         if (!alive()) return;
         if (fast?.state === "ready") {
           if (fast.kind === "pages" && !fast.fast) {
             if (fast.pages > 0) rememberPage(fast.key, fast.page, fast.pages, fast.path, fast.ext || "png", fast.width, fast.height);
+            rememberPreview(source.on, source.path, fast);
             pruneCache();
             return await update(fast);
           }
@@ -235,39 +253,31 @@ export async function loadPreview(source, { alive, update, sleep = null, fresh =
           await update(fast);
         }
       }
-      const openBody = { ...reqBase, sheetIdx: 0, page: 1, ...(keyOverride ? { keyOverride } : {}), ...(fresh ? { fresh: true } : {}) };
+      const openBody = { ...reqBase, sheetIdx: 0, page: Math.max(1, Number(page) || 1), ...(keyOverride ? { keyOverride } : {}), ...(fresh ? { fresh: true } : {}) };
       const res = await daemonPost("/open", openBody, { sleepFn: sleep, timeoutMs: 120000 });
       if (!alive()) return;
       if (res?.state === "ready") {
         if (res.kind === "pages" && res.pages > 0) rememberPage(res.key, res.page, res.pages, res.path, res.ext || "png", res.width, res.height);
+        const out = res.kind === "sheet" ? { ...res, source } : res;
+        rememberPreview(source.on, source.path, out);
         pruneCache();
-        return await update(res.kind === "sheet" ? { ...res, source } : res);
+        return await update(out);
       }
       return await update({ state: "error", message: res?.error || "Preview failed" });
     }
 
-    // Markdown & plain text fallback (rarely reached via DocView; usually handled by file-editor)
+    // Markdown & plain text fallback
     const stat = await statFile(source.on, source.path);
     if (!alive()) return;
     if (!stat || stat.dir) return await update({ state: "error", message: "File not found" });
     const local = await localCopy(source, stat);
     if (!alive()) return;
-    if (MARKDOWN.has(ext)) {
-      const text = await readFile(local, "utf8").catch(() => readTextFile(local));
-      if (!alive()) return;
-      return await update({ state: "ready", kind: "markdown", text: text ?? "", size: stat.size, mtime: stat.mtime });
-    }
-    if (DELIMITED.has(ext)) {
-      const text = await readTextFile(local);
-      if (!alive() || text === null) return;
-      const sh = parseDelimited(text, baseName(source.path), ext === "tsv" ? "\t" : ",");
-      return await update({ state: "ready", kind: "sheet", sheets: [{ name: sh.name, index: 0 }], loaded: { 0: sh }, sheet: 0, source, local, key: "", ext, size: stat.size, mtime: stat.mtime, lazy: false });
-    }
+    if (MARKDOWN.has(ext)) { const text = await readFile(local, "utf8").catch(() => readTextFile(local)); if (alive()) return await update({ state: "ready", kind: "markdown", text: text ?? "", size: stat.size, mtime: stat.mtime }); return; }
+    if (DELIMITED.has(ext)) { const text = await readTextFile(local); if (alive() && text !== null) { const sh = parseDelimited(text, baseName(source.path), ext === "tsv" ? "\t" : ","); return await update({ state: "ready", kind: "sheet", sheets: [{ name: sh.name, index: 0 }], loaded: { 0: sh }, sheet: 0, source, local, key: "", ext, size: stat.size, mtime: stat.mtime, lazy: false }); } return; }
     if (stat.size > TEXT_LIMIT) return await update({ state: "error", message: "Too large to show as text" });
     const text = await readTextFile(local);
     if (!alive()) return;
-    if (text === null || text.includes("\0")) return await update({ state: "error", message: "Binary file — use Open to view externally" });
-    return await update({ state: "ready", kind: "text", text, size: stat.size, mtime: stat.mtime });
+    return await update(text === null || text.includes("\0") ? { state: "error", message: "Binary file — use Open to view externally" } : { state: "ready", kind: "text", text, size: stat.size, mtime: stat.mtime });
   } catch (err) {
     if (err?.code === "cancelled" || !alive()) return;
     await update({ state: "error", message: err?.message || String(err) });

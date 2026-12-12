@@ -4,7 +4,7 @@ import {
   v_flex, h_flex, Input, InputState, Textarea, TextareaState, TextView,
   Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
-import { appHome, exec, notify, run, spaces, shared, setShared, window as app } from "herdr";
+import { appHome, exec, notify, panes, run, spaces, shared, setShared, window as app } from "herdr";
 import {
   extractForgeAttachments, filterForgeItems, filterForgeRepos, formatShortAge,
   normalizeForgeMarkdown, resolveForgeRepoTarget, resolveSelectedItem, shortRepoName,
@@ -485,49 +485,55 @@ export class ForgeController {
       if (!on) exec(opener, [target.path], { timeout: 5000 }).catch(() => {});
       return;
     }
-    const name = target.path.split("/").pop() || target.path;
-    if (target.kind === "html" && !on && !sp?.machine) {
-      cx.spawn(async () => {
-        await openBuiltinWebOrHtml({
-          kind: "html", target: target.path, name, space: sp,
-          key: `${sp?.id ?? ""}\nhtml-browser\n${target.path}`,
-          exec, run, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
-        });
-      });
+    this.openInFilesWorkspace({ path: target.path, on, sp });
+  }
+
+  openInFilesWorkspace({ path, on = null, sp = null }) {
+    const space = sp || (spaces() ?? []).find((s) => s.active);
+    if (/\.html?$/i.test(path) && !on && !space?.machine && (shared("web.openPolicy") === "external" || shared("web.engine") === "external")) {
+      const extB = shared("web.externalBrowser");
+      (extB?.bundle
+        ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 })
+        : exec("open", [path], { timeout: 5000 })).catch(() => {});
       return;
     }
-    const targetMod = target.kind === "docview" ? "docview" : "file-editor";
-    const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${target.path}`;
-    const exist = shared("herdr.fileTabs")?.[key];
-    if (exist && sp?.tabs?.some((x) => x.id === exist)) { run("tab.select", { id: exist }); return; }
-    run("tab.new", { name, space: sp?.id, mod: targetMod, props: { file: target.path, on } });
+    const now = Date.now();
+    const tabIds = new Set((space?.tabs ?? []).map((t) => t.id));
+    const tracked = space?.id ? shared("herdr.toolTabs")?.[`${space.id}\neditor`] : null;
+    const existing = (tracked && tabIds.has(tracked) ? tracked : null)
+      ?? panes().find((p) => p.mod === "file-editor" && tabIds.has(p.tab))?.tab
+      ?? (space?.tabs ?? []).find((t) => t.name === "Files" && !(Array.isArray(t.terminals) && t.terminals.length > 0))?.id
+      ?? null;
+    if (existing) {
+      setShared("file-editor.open", { space: space?.id ?? null, tab: existing, path, on, select: null, forceEditor: false, at: now });
+      run("tab.select", { id: existing });
+      return;
+    }
+    const pend = shared("herdr.pendingFilesWorkspace");
+    if (space?.id && pend && pend.space === space.id && now - (pend.at || 0) < 1500) {
+      const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
+      setShared("herdr.fileOpenQueue", [...curQ, { space: space.id, path, on, select: null, forceEditor: false, at: now }]);
+      return;
+    }
+    if (space?.id) setShared("herdr.pendingFilesWorkspace", { space: space.id, at: now });
+    run("tab.new", {
+      name: "Files",
+      space: space?.id,
+      mod: "file-editor",
+      props: {
+        workspace: space?.id ?? null,
+        open: { path, on, select: null, forceEditor: false },
+        ...(on ? { on } : {}),
+        ...(space?.folder ? { root: space.folder } : {}),
+      },
+    });
   }
 
   openLocalAttachment(att, localPath, cx) {
     const sp = (spaces() ?? []).find((s) => s.active);
     const name = att.name || localPath.split("/").pop() || "attachment";
-    if (att.kind === "html") {
-      cx.spawn(async () => {
-        await openBuiltinWebOrHtml({
-          kind: "html", target: localPath, name, space: sp,
-          key: `${sp?.id ?? ""}\nhtml-browser\n${localPath}`,
-          exec, run, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
-        });
-      });
-      return;
-    }
-    if (att.kind === "doc" || att.kind === "image") {
-      const key = `${sp?.id ?? ""}\ndocview\n\n${localPath}`;
-      const exist = shared("herdr.fileTabs")?.[key];
-      if (exist && sp?.tabs?.some((x) => x.id === exist)) { run("tab.select", { id: exist }); return; }
-      run("tab.new", { name, space: sp?.id, mod: "docview", props: { file: localPath, on: null } });
-      return;
-    }
-    if (att.kind === "text") {
-      const key = `${sp?.id ?? ""}\nfile-editor\n\n${localPath}`;
-      const exist = shared("herdr.fileTabs")?.[key];
-      if (exist && sp?.tabs?.some((x) => x.id === exist)) { run("tab.select", { id: exist }); return; }
-      run("tab.new", { name, space: sp?.id, mod: "file-editor", props: { file: localPath, on: null } });
+    if (att.kind === "html" || att.kind === "doc" || att.kind === "image" || att.kind === "text") {
+      this.openInFilesWorkspace({ path: localPath, on: null, sp });
       return;
     }
     if (localPath) {

@@ -17,7 +17,7 @@
 //   { op: "open",    app, path, on, dir, repo? }  an external-apps.js choice for an absolute path
 // `undo: true` on a request marks the reverse of an earlier one (main.js): it only changes the toast.
 
-import { appHome, exec, focused, home, panes, run, shared, setShared, spaces, window } from "herdr";
+import { appHome, exec, focused, home, layout, panes, run, shared, setShared, spaces, window } from "herdr";
 import * as external from "./external-apps.js";
 import { buildRemoteTrashScript, downloadRemoteAndOpenLocal, downloadRemoteToDownloads, parseRemoteTrashOutput, uploadLocalFile } from "./remote-batch.js";
 
@@ -33,108 +33,134 @@ export const base = (path) => path.slice(path.lastIndexOf("/") + 1);
 export const within = (path, dir) => path === dir || path.startsWith(`${dir}/`);
 
 export const isHtml = (path) => /\.html?$/i.test(String(path ?? ""));
-const BROWSER_CANDIDATES = ["/opt/homebrew/bin/terminal-browser", "/usr/local/bin/terminal-browser"];
-let liveHtmlBin = undefined;
-let liveHtmlProbe = null;
-const pendingOpens = new Map();
-const OPEN_DEDUPE_MS = 1200;
+const DOCVIEW_PREWARM_RE = /\.(pdf|docx?|docm|dotx?|rtf|odt|pptx?|pptm|ppsx?|odp|xlsx?|xlsm|xlsb|ods|hwp|hwpx|hml)$/i;
+const PENDING_WORKSPACE_MS = 1500;
 
-async function resolveBrowserBin() {
-  if (liveHtmlBin !== undefined) return liveHtmlBin;
-  if (!liveHtmlProbe) {
-    liveHtmlProbe = (async () => {
-      for (const bin of BROWSER_CANDIDATES) {
-        const ok = await exec("test", ["-x", bin], { timeout: 1500 }).then((r) => r.code === 0, () => false);
-        if (ok) return (liveHtmlBin = bin);
-      }
-      const found = await exec("sh", ["-c", "command -v terminal-browser"], { timeout: 1500 }).then((r) => (r.code === 0 ? r.stdout.trim() : ""), () => "");
-      return (liveHtmlBin = found || false);
-    })();
-  }
-  return liveHtmlProbe;
+function fetchWithTimeout(url, init, ms = 1200, sleepFn = null) {
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  const req = fetch(url, { ...init, ...(ac ? { signal: ac.signal } : {}) });
+  req.catch(() => {});
+  if (typeof sleepFn !== "function" || !(ms > 0)) return req;
+  return Promise.race([req, sleepFn(ms).then(() => { try { ac?.abort(); } catch {} })]);
 }
 
-let nativeWvReady = undefined;
-async function hasNativeWebView() {
-  if (nativeWvReady !== undefined) return nativeWvReady;
-  if ((window()?.platform ?? "macos") !== "macos") return (nativeWvReady = false);
-  const bin = `${appHome()}/data/web-viewer/herdr-webview`;
-  const src = `${appHome()}/mods/web-viewer/native/herdr-webview.swift`;
-  const ok = await exec("sh", ["-c", '[ -x "$1" ] || ([ -f "$2" ] && (command -v swiftc >/dev/null 2>&1 || [ -x /usr/bin/swiftc ]))', "fe-wv", bin, src], { timeout: 1500 }).then((r) => r.code === 0, () => false);
-  return (nativeWvReady = ok);
-}
-
-// Open a local HTML file in native 120 FPS web-viewer (macOS WKWebView), falling back to terminal-browser or external browser.
-export function openHtmlBrowserTab({ path, on = null }) {
-  const sp = spaces().find(s => s.active);
-  const openExt = () => {
-    const extB = shared("web.externalBrowser");
-    (extB?.bundle ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 }) : exec("open", [path], { timeout: 5000 })).catch(() => {});
-  };
-  const eng = String(shared("web.engine") || "auto");
-  if (!on && !sp?.machine && (shared("web.openPolicy") === "external" || eng === "external")) {
-    openExt();
-    return;
-  }
-  if (on || sp?.machine) { openFileTab("file-editor", { path, on, forceEditor: true }); return; }
-  const key = `${sp?.id ?? ""}\nhtml-browser\n${path}`;
-  const existing = shared("herdr.fileTabs")?.[key];
-  if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
-  const name = base(path) || path;
-  if (Date.now() - (pendingOpens.get(key) || 0) < OPEN_DEDUPE_MS) return;
-  pendingOpens.set(key, Date.now());
-  const launchTb = (bin) => {
-    if (!bin) { pendingOpens.delete(key); openExt(); return; }
-    setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
-    run("tab.new", { name, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", bin, "open", path] });
-  };
-  if (eng !== "terminal-browser") {
-    hasNativeWebView().then((ok) => {
-      if (ok) {
-        const wd = shared("web.daemon");
-        if (wd?.port && wd?.token && typeof fetch === "function") {
-          const req = fetch(`http://127.0.0.1:${wd.port}/preload`, {
+function speculativePreloadFile(path, on, sp, sleepFn = null) {
+  try {
+    if (!on && isHtml(path)) {
+      const d = shared("web.daemon");
+      if (d?.port && d?.token) {
+        fetchWithTimeout(
+          `http://127.0.0.1:${d.port}/preload`,
+          {
             method: "POST",
-            headers: { "Content-Type": "application/json", "x-webview-token": String(wd.token) },
-            body: JSON.stringify({ file: path }),
-          });
-          req.catch(() => {});
-          Promise.race([req, Promise.resolve()]).catch(() => {});
-        }
-        setShared("herdr.pendingHtmlTab", { space: sp?.id, key, name, path, before: (sp?.tabs ?? []).map(t => t.id), at: Date.now() });
-        run("tab.new", { name, space: sp?.id, mod: "web-viewer", props: { file: path } });
-        return;
+            headers: { "Content-Type": "application/json", "x-webview-token": String(d.token) },
+            body: JSON.stringify({ file: path, ...(sp?.folder ? { readRoot: sp.folder } : {}) }),
+          },
+          1200,
+          sleepFn,
+        ).catch(() => {});
       }
-      if (typeof liveHtmlBin === "string") launchTb(liveHtmlBin);
-      else resolveBrowserBin().then(launchTb, () => launchTb(false));
-    }, () => {
-      if (typeof liveHtmlBin === "string") launchTb(liveHtmlBin);
-      else resolveBrowserBin().then(launchTb, () => launchTb(false));
-    });
-    return;
-  }
-  if (typeof liveHtmlBin === "string") launchTb(liveHtmlBin);
-  else resolveBrowserBin().then(launchTb, () => launchTb(false));
+      return;
+    }
+    if (DOCVIEW_PREWARM_RE.test(String(path ?? ""))) {
+      const dv = shared("docview.daemon");
+      if (dv?.port && dv?.token) {
+        fetchWithTimeout(
+          `http://127.0.0.1:${dv.port}/prewarm`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-docview-token": String(dv.token) },
+            body: JSON.stringify({ paths: [on ? { path, on } : path] }),
+          },
+          1500,
+          sleepFn,
+        ).catch(() => {});
+      }
+    }
+  } catch {}
 }
 
-// Open a file in its own dedicated top-level Herdr tab (deduplicated per space).
-export function openFileTab(mod, { path, on = null, select = null, forceEditor = false }) {
-  const sp = spaces().find(s => s.active);
-  if (!forceEditor && mod === "file-editor" && !select && isHtml(path) && !on && !sp?.machine) {
-    openHtmlBrowserTab({ path, on });
-    return;
+function enterWideFilesOnOpen(sp) {
+  if (!sp?.id) return;
+  try {
+    const curW = shared("file-editor.wideTree");
+    if (!curW || !curW[sp.id]) {
+      setShared("file-editor.wideTree", { ...(curW && typeof curW === "object" ? curW : {}), [sp.id]: true });
+    }
+    const root = layout();
+    const findNode = (n, id) => {
+      if (!n || typeof n !== "object") return null;
+      if (n.id === id) return n;
+      for (const c of n.children ?? []) { const h = findNode(c, id); if (h) return h; }
+      return null;
+    };
+    const rightPanel = findNode(root, "panel");
+    if (rightPanel && !rightPanel.hidden) run("layout.hide", { id: "panel" });
+    const widePanel = findNode(root, "wide-files-panel");
+    if (widePanel && widePanel.hidden) run("layout.show", { id: "wide-files-panel" });
+  } catch {}
+}
+
+function findFilesWorkspaceTab(sp) {
+  if (!sp || !Array.isArray(sp.tabs)) return null;
+  const tabIds = new Set(sp.tabs.map((t) => t.id));
+  const tracked = shared("herdr.toolTabs")?.[`${sp.id}\neditor`];
+  if (tracked && tabIds.has(tracked)) return tracked;
+  const live = panes().find((p) => p.mod === "file-editor" && tabIds.has(p.tab));
+  if (live) return live.tab;
+  const named = sp.tabs.find((t) => t.name === "Files" && !(Array.isArray(t.terminals) && t.terminals.length > 0));
+  return named?.id ?? null;
+}
+
+// Open any workspace document (code, Markdown, PDF, Office, Excel, image, local HTML) inside the
+// Space's single outer `Files` tab A, managed as internal multi-tabs in strip B.
+export function openWorkspaceFile({ path, on = null, select = null, forceEditor = false, sleep = null }) {
+  if (!path) return;
+  const sp = spaces().find((s) => s.active);
+  if (!forceEditor && !select && isHtml(path) && !on && !sp?.machine) {
+    const eng = String(shared("web.engine") || "auto");
+    if (shared("web.openPolicy") === "external" || eng === "external") {
+      const extB = shared("web.externalBrowser");
+      (extB?.bundle
+        ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 })
+        : exec("open", [path], { timeout: 5000 })).catch(() => {});
+      return;
+    }
   }
-  const key = `${sp?.id ?? ""}\n${mod}\n${on ?? ""}\n${path}`;
-  const existing = shared("herdr.fileTabs")?.[key];
-  if (existing && sp?.tabs?.some(t => t.id === existing)) {
-    if (select && mod === "file-editor") setShared("file-editor.open", { tab: existing, path, on, select, at: Date.now() });
+  // Fire t=0ms speculative preload (/preload for HTML, /prewarm for PDF/Office/Excel) BEFORE tab switch!
+  if (!forceEditor) speculativePreloadFile(path, on, sp, sleep);
+  // 1A: Entering Files workspace from sidebar auto-docks directory to left wide-files-panel & hides right sidebar (zero duplicate dirs).
+  enterWideFilesOnOpen(sp);
+  const now = Date.now();
+  const existing = findFilesWorkspaceTab(sp);
+  if (existing) {
+    setShared("file-editor.open", {
+      space: sp?.id ?? null, tab: existing, path, on: on ?? null,
+      select: select ?? null, forceEditor: Boolean(forceEditor), at: now,
+    });
     run("tab.select", { id: existing });
     return;
   }
-  const name = base(path) || path;
-  if (Date.now() - (pendingOpens.get(key) || 0) < OPEN_DEDUPE_MS) return;
-  pendingOpens.set(key, Date.now());
-  run("tab.new", { name, space: sp?.id, mod, props: { file: path, on, ...(select ? { select } : {}) } });
+  const pend = shared("herdr.pendingFilesWorkspace");
+  if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < PENDING_WORKSPACE_MS) {
+    const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
+    setShared("herdr.fileOpenQueue", [...curQ, {
+      space: sp.id, path, on: on ?? null, select: select ?? null, forceEditor: Boolean(forceEditor), at: now,
+    }]);
+    return;
+  }
+  if (sp?.id) setShared("herdr.pendingFilesWorkspace", { space: sp.id, at: now });
+  run("tab.new", {
+    name: "Files",
+    space: sp?.id,
+    mod: "file-editor",
+    props: {
+      workspace: sp?.id ?? null,
+      open: { path, on: on ?? null, select: select ?? null, forceEditor: Boolean(forceEditor) },
+      ...(on ? { on } : {}),
+      ...(sp?.folder ? { root: sp.folder } : {}),
+    },
+  });
 }
 
 // The editor and diff viewer each keep one pane per tab and read a request from shared state.

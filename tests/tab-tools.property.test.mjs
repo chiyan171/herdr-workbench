@@ -84,8 +84,8 @@ test("TT2 [T2]: workspace Editor lookup strictly excludes single-file tabs acros
     assert.equal(dec.action, "create");
     assert.deepEqual(dec.props, { workspace: "s1" });
 
-    // Once workspace Editor tab exists, findToolTab finds IT and never a file tab
-    tabs.push({ id: "ws-ed", name: "Editor", active: false });
+    // Once workspace Files tab exists, findToolTab finds IT and never a file tab
+    tabs.push({ id: "ws-ed", name: "Files", active: false });
     allPanes.push({ pane: "p-ws", tab: "ws-ed", mod: "file-editor" });
     const panesByTab2 = indexPanesByTab(allPanes);
     assert.equal(findToolTab("editor", space, panesByTab2, fileTabs, {}), "ws-ed");
@@ -164,7 +164,7 @@ test("TT5 [T5]: resolveSpaceFolder resolves cwd & machine across terminal, mod p
 test("TT6 [T6]: claimPendingTab claims newly created tab, expires stale entries, and prunes closed tabs", () => {
   const allSpaces = [
     { id: "s1", tabs: [{ id: "t1", name: "zsh" }, { id: "t2", name: "Git" }] },
-    { id: "s2", tabs: [{ id: "t9", name: "Editor" }] },
+    { id: "s2", tabs: [{ id: "t9", name: "Files" }] },
   ];
   const pending = { space: "s1", key: "s1\ngit", name: "Git", before: ["t1"], at: 1000 };
   const currentMap = { "s1\neditor": "t-dead-closed", "s2\neditor": "t9" };
@@ -327,21 +327,25 @@ test("TT11 [I-SINGLE-SURFACE]: 200-step fuzz proves widescreen modules never ope
         assert.equal(dec.action, "select", `step ${step}: background wide click must jump to wide tab (1B)`);
         assert.equal(dec.tabId, wideId);
       }
-      assert.equal(Boolean(dec.closePanel), activePanel === target.panel);
+      assert.equal(Boolean(dec.closePanel), Boolean(activePanel));
+    } else if (findActiveWideKind(space, selectedTabId, panesByTab, {}, {})) {
+      assert.equal(dec.action, "leave-wide-and-show-panel", `step ${step}: clicking another module while in wide mode must enforce 3A strict mutex`);
+      assert.equal(dec.panelId, target.panel);
+      assert.equal(dec.hideWideFiles, true);
     } else {
       assert.equal(dec.action, activePanel === target.panel ? "hide-panel" : "show-panel");
     }
   }
 });
 
-// TT12: I-FILES-COEXIST + I-AUTO-HIDE
-test("TT12 [I-FILES-COEXIST/I-AUTO-HIDE]: Files coexists with Editor tab; switching to wide tab auto-hides matching sidebar only", () => {
+// TT12: Strict 5-module mutex (Files, 会话, Prompt, 定时, Git all unified — zero dual sidebars!)
+test("TT12 [I-5MOD-MUTEX/I-AUTO-HIDE]: Files shares identical wide/sidebar toggle & ALL 5 modules enforce strict mutual exclusion", () => {
   const space = {
     id: "s1",
     folder: "/repo",
     tabs: [
       { id: "t-term", name: "zsh" },
-      { id: "t-ed", name: "Editor" },
+      { id: "t-ed", name: "Files" },
       { id: "t-git", name: "Git" },
       { id: "t-sess", name: "Sessions" },
     ],
@@ -353,33 +357,36 @@ test("TT12 [I-FILES-COEXIST/I-AUTO-HIDE]: Files coexists with Editor tab; switch
     { pane: "p4", tab: "t-sess", mod: "session-manager" },
   ]);
 
-  // Files sidebar MUST still open/close even while Editor wide tab is active!
+  // Clicking Files while Files wide tab is active MUST close-wide cleanly (unified with other 4 modules!)
   assert.deepEqual(
-    decidePanelAction({ panelId: "files", activePanel: null, space, selectedTabId: "t-ed", panesByTab, fileTabs: {}, toolTabs: {} }),
-    { action: "show-panel", panelId: "files" },
+    decidePanelAction({ panelId: "files", activePanel: null, space, selectedTabId: "t-ed", panesByTab, fileTabs: {}, toolTabs: {}, lastReturnTab: "t-term" }),
+    { action: "close-wide", tabId: "t-ed", backTabId: "t-term", closePanel: false, hideWideFiles: true },
   );
+  // Clicking Prompt (not open in wide) while Files wide tab is active MUST exit Files wide to terminal & open Prompt sidebar (3A)
   assert.deepEqual(
-    decidePanelAction({ panelId: "files", activePanel: "files", space, selectedTabId: "t-ed", panesByTab, fileTabs: {}, toolTabs: {} }),
-    { action: "hide-panel" },
+    decidePanelAction({ panelId: "prompts", activePanel: null, space, selectedTabId: "t-ed", panesByTab, fileTabs: {}, toolTabs: {}, lastReturnTab: "t-term" }),
+    { action: "leave-wide-and-show-panel", leaveTabId: "t-ed", leaveKind: "editor", backTabId: "t-term", panelId: "prompts", hideWideFiles: true },
   );
-  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "files", space, selectedTabId: "t-ed", panesByTab, fileTabs: {}, toolTabs: {} }), false);
-
-  // Switching to Git wide tab auto-hides matching `changes` sidebar, NOT unrelated `files` or `prompts` sidebar.
+  // ANY wide tab (Files, Git, Sessions, Prompts, Scheduler) auto-hides ANY right sidebar (zero dual-panel clutter)
+  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "files", space, selectedTabId: "t-ed", panesByTab, fileTabs: {}, toolTabs: {} }), true);
+  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "prompts", space, selectedTabId: "t-ed", panesByTab, fileTabs: {}, toolTabs: {} }), true);
   assert.equal(shouldAutoHidePanelOnTab({ activePanel: "changes", space, selectedTabId: "t-git", panesByTab, fileTabs: {}, toolTabs: {} }), true);
-  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "files", space, selectedTabId: "t-git", panesByTab, fileTabs: {}, toolTabs: {} }), false);
-  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "prompts", space, selectedTabId: "t-git", panesByTab, fileTabs: {}, toolTabs: {} }), false);
+  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "files", space, selectedTabId: "t-git", panesByTab, fileTabs: {}, toolTabs: {} }), true);
+  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "prompts", space, selectedTabId: "t-git", panesByTab, fileTabs: {}, toolTabs: {} }), true);
   assert.equal(shouldAutoHidePanelOnTab({ activePanel: "sessions", space, selectedTabId: "t-sess", panesByTab, fileTabs: {}, toolTabs: {} }), true);
+  assert.equal(shouldAutoHidePanelOnTab({ activePanel: "prompts", space, selectedTabId: "t-term", panesByTab, fileTabs: {}, toolTabs: {} }), false);
   assert.equal(findActiveWideKind(space, "t-git", panesByTab, {}, {})?.panelSlot, "changes");
+  assert.equal(findActiveWideKind(space, "t-ed", panesByTab, {}, {})?.panelSlot, "files");
 });
 
-// TT13: I-RETURN-TAB (all 6 TOOL_SPEC tabs detected by isAnyToolTab)
-test("TT13 [I-RETURN-TAB]: isAnyToolTab recognizes all 6 tool tabs including sessions, scheduler, and browser", () => {
+// TT13: I-RETURN-TAB (all 6 TOOL_SPEC tabs detected by isAnyToolTab & unified WIDE_KIND_TO_PANEL)
+test("TT13 [I-RETURN-TAB]: isAnyToolTab recognizes all 6 tool tabs and Files is unified in PANEL_TO_WIDE_KIND", () => {
   const space = {
     id: "s1",
     folder: "/repo",
     tabs: [
       { id: "t-term", name: "zsh" },
-      { id: "t-ed", name: "Editor" },
+      { id: "t-ed", name: "Files" },
       { id: "t-git", name: "Git" },
       { id: "t-sess", name: "Sessions" },
       { id: "t-pr", name: "Prompts" },
@@ -400,8 +407,8 @@ test("TT13 [I-RETURN-TAB]: isAnyToolTab recognizes all 6 tool tabs including ses
   for (const tid of ["t-ed", "t-git", "t-sess", "t-pr", "t-sc", "t-br"]) {
     assert.equal(isAnyToolTab(tid, space, panesByTab, {}, {}), true, `${tid} must be recognized as a tool tab`);
   }
-  assert.equal(Object.keys(WIDE_KIND_TO_PANEL).length, 5);
-  assert.equal(PANEL_TO_WIDE_KIND.files, undefined);
+  assert.equal(Object.keys(WIDE_KIND_TO_PANEL).length, 6);
+  assert.equal(PANEL_TO_WIDE_KIND.files, "editor");
 });
 
 // TT14: Cross-mod dock-* contracts & LINT-RC2 tab-tools parity

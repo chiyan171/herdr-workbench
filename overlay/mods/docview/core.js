@@ -115,7 +115,12 @@ export function macFonts(dir, soffice, assetDirs = []) {
   return `<?xml version="1.0"?>\n<!-- ${MAC_FONTS_TAG} -->\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n<fontconfig>\n  <dir>/System/Library/Fonts</dir>\n  <dir>/System/Library/Fonts/Supplemental</dir>\n  <dir>/Library/Fonts</dir>\n  <dir>~/Library/Fonts</dir>\n${assetDirs.map((d) => `  <dir>${xmlEsc(d)}</dir>`).join("\n")}\n  <dir>${xmlEsc(own)}</dir>\n  <cachedir>${xmlEsc(dir)}/fontcache</cachedir>\n  <include ignore_missing="yes">${xmlEsc(own)}/fc_local.conf</include>\n${rules}\n  <alias><family>sans-serif</family><prefer><family>Helvetica Neue</family><family>PingFang SC</family><family>Hiragino Sans GB</family><family>Apple SD Gothic Neo</family></prefer></alias>\n  <alias><family>serif</family><prefer><family>Times New Roman</family><family>Songti SC</family><family>SimSong</family><family>AppleMyungjo</family></prefer></alias>\n  <alias><family>monospace</family><prefer><family>Menlo</family><family>PingFang SC</family><family>Apple SD Gothic Neo</family></prefer></alias>\n  <match target="pattern"><test name="lang" compare="contains"><string>zh-tw</string></test><edit name="family" mode="append"><string>PingFang TC</string></edit></match>\n  <match target="pattern"><test name="lang" compare="contains"><string>zh</string></test><edit name="family" mode="append"><string>PingFang SC</string></edit></match>\n  <match target="pattern"><test name="lang" compare="contains"><string>ko</string></test><edit name="family" mode="append"><string>Apple SD Gothic Neo</string></edit></match>\n</fontconfig>\n`;
 }
 
-export const shouldRetryDaemonError = (err) => !(err && typeof err.httpStatus === "number" && err.httpStatus !== 401 && err.httpStatus !== 403);
+export const shouldRetryDaemonError = (err) => {
+  const msg = String(err?.message ?? err ?? "");
+  if (/host task limit/i.test(msg)) return false;
+  const st = err?.httpStatus;
+  return typeof st !== "number" || st === 401 || st === 403 || st === 502 || st === 503 || st === 504;
+};
 const decodeHtml = (s) => s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
   if (e[0] !== "#") return ENT[e.toLowerCase()] ?? m;
   const cp = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : Number(e.slice(1));

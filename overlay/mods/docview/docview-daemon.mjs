@@ -31,7 +31,9 @@ const loProfile = path.join(loDir, "profile");
 const loFonts = path.join(loDir, "fonts.conf");
 const nativeBin = path.join(dataRoot, "herdr-docrender");
 const nativeSrc = path.join(__dirname, "native", "herdr-docrender.swift");
-const PAGE_SIDE = 2160, THUMB_SIDE = 200, THUMB_MAX = 200, THUMB_DOCS = 40;
+const lokBin = path.join(dataRoot, "herdr-loconvert");
+const lokSrc = path.join(__dirname, "native", "herdr-loconvert.c");
+const PAGE_SIDE = 2160, THUMB_SIDE = 200, THUMB_MAX = 200, THUMB_DOCS = 40, PAGE_RENDER_VER = "r2";
 const IMAGE_LIMIT = 32 * 1024 * 1024, IMAGE_SIDE = 16384, PREWARM_MAX_BYTES = 15 * 1024 * 1024;
 const IDLE_MS = 20 * 60 * 1000, REMOTE_TTL_MS = 8000;
 const CJK_LOCALE = `<?xml version="1.0" encoding="UTF-8"?>\n<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n<item oor:path="/org.openoffice.Office.Linguistic/General"><prop oor:name="DefaultLocale_CJK" oor:op="fuse"><value>zh-CN</value></prop></item>\n</oor:items>\n`;
@@ -43,6 +45,16 @@ const PDFINFO = pickBin(["/opt/homebrew/bin/pdfinfo", "/usr/local/bin/pdfinfo"])
 const SIPS = pickBin(["/usr/bin/sips"]);
 const MAGICK = pickBin(["/opt/homebrew/bin/magick", "/usr/local/bin/magick"]);
 const SWIFTC = process.platform === "darwin" ? pickBin(["/usr/bin/swiftc"]) : null;
+const CLANG = pickBin(["/usr/bin/clang", "/opt/homebrew/bin/clang", "/usr/local/bin/clang"]);
+const LO_FRAMEWORKS = (() => {
+  if (!SOFFICE) return null;
+  const fw = SOFFICE.replace(/\/MacOS\/soffice$/, "/Frameworks");
+  if (fw !== SOFFICE && fs.existsSync(path.join(fw, "libmergedlo.dylib"))) return fw;
+  const prog = path.dirname(SOFFICE);
+  if (fs.existsSync(path.join(prog, "libsofficeapp.so"))) return prog;
+  return null;
+})();
+const WARM_FODP = `<?xml version="1.0" encoding="UTF-8"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" office:version="1.2" office:mimetype="application/vnd.oasis.opendocument.presentation"><office:body><office:presentation><draw:page draw:name="s1"/></office:presentation></office:body></office:document>`;
 const HC = pickBin([path.join(os.homedir(), ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc"]) || "hc";
 const REMOTE_LIMIT = 300 * 1000 * 1000;
 const COMPRESSIBLE_REMOTE_EXTS = new Set(["pdf", "csv", "tsv", "md", "markdown", "txt", "rtf", "svg", "html", "htm", "xml", "json", "bmp", "tiff", "tif", "log", "yaml", "yml"]);
@@ -218,6 +230,239 @@ class NativeRenderer {
 
 const native = new NativeRenderer();
 
+// MARK: - Persistent In-Memory LibreOfficeKit Converter (eliminates ~2.5-3.5s per-file soffice cold boot)
+
+class LokConverter {
+  constructor() {
+    this.proc = null;
+    this.buf = "";
+    this.seq = 0;
+    this.ready = false;
+    this.readyPromise = null;
+    this.readyResolve = null;
+    this.warmed = false;
+    this.compilePromise = null;
+    this.activeReq = null; // { id, resolve, reject, timer }
+    this.interactiveQueue = [];
+    this.prewarmQueue = [];
+    this.closed = false;
+    this.disabled = !LO_FRAMEWORKS || process.env.DOCVIEW_NO_LOK === "1";
+  }
+
+  hasBinary() {
+    if (this.disabled) return false;
+    try {
+      fs.accessSync(lokBin, fs.constants.X_OK);
+      if (exists(lokSrc) && fs.statSync(lokSrc).mtimeMs > fs.statSync(lokBin).mtimeMs + 1000) return false;
+      return true;
+    } catch { return false; }
+  }
+
+  isReady() {
+    return Boolean(!this.disabled && this.ready && this.proc && !this.proc.killed && this.proc.exitCode === null);
+  }
+
+  ensureCompiledBackground() {
+    if (this.disabled || this.hasBinary() || !CLANG || !exists(lokSrc) || this.compilePromise) return;
+    this.compilePromise = (async () => {
+      try {
+        await fsp.mkdir(dataRoot, { recursive: true });
+        const tmp = `${lokBin}.tmp.${process.pid}`;
+        await execFileAsync(CLANG, ["-O2", lokSrc, "-o", tmp, "-ldl"], { timeout: 30000 });
+        if (this.closed) { await fsp.rm(tmp, { force: true }).catch(() => {}); return; }
+        await fsp.rename(tmp, lokBin);
+        if (!this.closed) this.spawnWorker().catch(() => {});
+      } catch {
+        this.disabled = true;
+      } finally {
+        this.compilePromise = null;
+      }
+    })();
+  }
+
+  async spawnWorker() {
+    if (this.disabled) return false;
+    if (this.proc && !this.proc.killed && this.proc.exitCode === null) return true;
+    if (!this.hasBinary()) {
+      this.ensureCompiledBackground();
+      return false;
+    }
+    try {
+      await ensureLoSetup();
+      const lokProf = path.join(loDir, "lok-prof");
+      const lokUser = path.join(lokProf, "user");
+      await fsp.mkdir(lokUser, { recursive: true });
+      const reg = path.join(lokUser, "registrymodifications.xcu");
+      if (needsRegistryWrite(await fsp.readFile(reg, "utf8").catch(() => ""))) await fsp.writeFile(reg, CJK_LOCALE);
+      await fsp.rm(path.join(lokProf, ".lock"), { force: true }).catch(() => {});
+      const env = { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", FONTCONFIG_FILE: loFonts };
+      const child = spawn(lokBin, [LO_FRAMEWORKS, `file://${lokProf}`], { stdio: ["pipe", "pipe", "ignore"], env });
+      this.proc = child;
+      this.buf = "";
+      this.ready = false;
+      this.warmed = false;
+      this.readyPromise = new Promise((resolve) => { this.readyResolve = resolve; });
+
+      child.stdout.on("data", (chunk) => {
+        this.buf += chunk.toString("utf8");
+        let idx;
+        while ((idx = this.buf.indexOf("\n")) >= 0) {
+          const line = this.buf.slice(0, idx);
+          this.buf = this.buf.slice(idx + 1);
+          if (!line.trim()) continue;
+          try {
+            const msg = JSON.parse(line);
+            if (typeof msg.ready === "boolean") {
+              this.ready = msg.ready;
+              const r = this.readyResolve;
+              this.readyResolve = null;
+              r?.(this.ready);
+              if (this.ready) {
+                this.pump();
+                this.scheduleWarmup();
+              }
+              continue;
+            }
+            if (this.activeReq && msg.id === this.activeReq.id) {
+              const cur = this.activeReq;
+              this.activeReq = null;
+              clearTimeout(cur.timer);
+              cur.resolve(msg);
+              this.pump();
+            }
+          } catch {}
+        }
+      });
+
+      const onDead = () => {
+        if (this.proc === child) {
+          this.proc = null;
+          this.ready = false;
+          const r = this.readyResolve;
+          this.readyResolve = null;
+          r?.(false);
+        }
+        if (this.activeReq) {
+          const cur = this.activeReq;
+          this.activeReq = null;
+          clearTimeout(cur.timer);
+          cur.reject(new Error("LibreOfficeKit worker exited"));
+        }
+        while (this.interactiveQueue.length) this.interactiveQueue.pop().reject(new Error("LibreOfficeKit worker exited"));
+        while (this.prewarmQueue.length) this.prewarmQueue.shift().reject(new Error("LibreOfficeKit worker exited"));
+      };
+      child.on("exit", onDead);
+      child.on("error", onDead);
+      return true;
+    } catch {
+      this.proc = null;
+      this.ready = false;
+      return false;
+    }
+  }
+
+  scheduleWarmup() {
+    if (this.warmed || !this.isReady()) return;
+    this.warmed = true;
+    setTimeout(async () => {
+      if (!this.isReady() || this.activeReq || this.interactiveQueue.length > 0) return;
+      const wIn = path.join(loDir, `warm-${process.pid}.fodp`);
+      const wOut = path.join(loDir, `warm-${process.pid}.pdf`);
+      try {
+        await fsp.writeFile(wIn, WARM_FODP);
+        await this.convert(wIn, wOut, "pdf", "", { isPrewarm: true, timeoutMs: 15000 }).catch(() => null);
+      } finally {
+        await fsp.rm(wIn, { force: true }).catch(() => {});
+        await fsp.rm(wOut, { force: true }).catch(() => {});
+      }
+    }, 50).unref?.();
+  }
+
+  async waitReady(maxWaitMs = 4000) {
+    if (this.disabled) return false;
+    if (this.isReady()) return true;
+    if (!this.proc) {
+      const ok = await this.spawnWorker();
+      if (!ok) return false;
+    }
+    if (!this.readyPromise) return this.isReady();
+    if (maxWaitMs <= 0) return this.isReady();
+    return Promise.race([
+      this.readyPromise,
+      new Promise((r) => setTimeout(() => r(this.isReady()), maxWaitMs)),
+    ]);
+  }
+
+  pump() {
+    if (!this.isReady() || this.activeReq) return;
+    let job = null;
+    while (this.interactiveQueue.length > 0) {
+      const cand = this.interactiveQueue.pop(); // LIFO: newest click first
+      if (cand.signal?.aborted) {
+        const err = new Error("Cancelled");
+        err.code = "cancelled";
+        cand.reject(err);
+        continue;
+      }
+      job = cand;
+      break;
+    }
+    if (!job && this.prewarmQueue.length > 0) job = this.prewarmQueue.shift();
+    if (!job) return;
+    const id = ++this.seq;
+    const timer = setTimeout(() => {
+      if (this.activeReq?.id === id) {
+        const cur = this.activeReq;
+        this.activeReq = null;
+        try { this.proc?.kill("SIGKILL"); } catch {}
+        cur.reject(new Error("LibreOfficeKit conversion timed out"));
+      }
+    }, job.timeoutMs);
+    this.activeReq = { id, resolve: job.resolve, reject: job.reject, timer };
+    try {
+      this.proc.stdin.write(`${JSON.stringify({ id, ...job.payload })}\n`);
+    } catch (e) {
+      this.activeReq = null;
+      clearTimeout(timer);
+      job.reject(e);
+    }
+  }
+
+  async convert(input, out, format, filterOptions = "", { isPrewarm = false, signal = null, timeoutMs = 120000 } = {}) {
+    if (this.disabled) return null;
+    const ready = await this.waitReady(isPrewarm ? 500 : 4000);
+    if (!ready) return null;
+    if (signal?.aborted) {
+      const err = new Error("Cancelled");
+      err.code = "cancelled";
+      throw err;
+    }
+    return new Promise((resolve, reject) => {
+      const payload = { op: "convert", input, out, format };
+      if (filterOptions) payload.filterOptions = filterOptions;
+      const entry = { payload, signal, timeoutMs, resolve, reject };
+      if (isPrewarm) this.prewarmQueue.push(entry);
+      else this.interactiveQueue.push(entry);
+      this.pump();
+    }).catch((e) => {
+      if (e?.code === "cancelled") throw e;
+      return null;
+    });
+  }
+
+  close() {
+    this.closed = true;
+    if (this.proc && !this.proc.killed) {
+      try { this.proc.stdin.write('{"op":"quit"}\n'); } catch {}
+      try { this.proc.kill("SIGTERM"); } catch {}
+    }
+    this.proc = null;
+    this.ready = false;
+  }
+}
+
+const lok = new LokConverter();
+
 // MARK: - 1-RTT Remote Stat+Stream Cache (0 RTT within 8s TTL, 1 RTT cold or revalidate)
 
 const remoteCacheIndex = new Map(); // `${machine}\0${remotePath}` -> { local, key, st, checkedAt }
@@ -353,21 +598,27 @@ async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { f
   });
 }
 
-// MARK: - Strictly Preemptible LibreOffice Queue (Interactive ALWAYS preempts Prewarm -> 0ms starvation)
+// MARK: - 2-Slot Warm Reusable LibreOffice Pool + Strictly Preemptible LIFO Queue
 
+const LO_CONCURRENCY = 2;
 let loSetupDone = false;
-let loRunning = false;
-let currentPrewarmLo = null; // { proc, abort }
+let loActiveCount = 0;
+const loFreeSlots = Array.from({ length: LO_CONCURRENCY }, (_, i) => i);
+const loProfSlot = (slot) => path.join(loDir, `prof-${slot}`);
+let currentPrewarmLo = null; // { proc, aborted }
 const loInteractiveQueue = [];
+const loInteractiveByKey = new Map();
 const loPrewarmQueue = [];
 
 async function ensureLoSetup() {
   if (loSetupDone || !SOFFICE) return;
   loSetupDone = true;
-  const userDir = path.join(loProfile, "user");
-  await fsp.mkdir(userDir, { recursive: true });
-  const reg = path.join(userDir, "registrymodifications.xcu");
-  if (needsRegistryWrite(await fsp.readFile(reg, "utf8").catch(() => ""))) await fsp.writeFile(reg, CJK_LOCALE);
+  for (let i = 0; i < LO_CONCURRENCY; i++) {
+    const userDir = path.join(loProfSlot(i), "user");
+    await fsp.mkdir(userDir, { recursive: true });
+    const reg = path.join(userDir, "registrymodifications.xcu");
+    if (needsRegistryWrite(await fsp.readFile(reg, "utf8").catch(() => ""))) await fsp.writeFile(reg, CJK_LOCALE);
+  }
   if (!(await fsp.readFile(loFonts, "utf8").catch(() => "")).includes(MAC_FONTS_TAG)) {
     let assets = [];
     try {
@@ -378,43 +629,93 @@ async function ensureLoSetup() {
   }
 }
 
-function preemptPrewarmLo() {
-  if (!currentPrewarmLo) return;
-  try { currentPrewarmLo.aborted = true; currentPrewarmLo.proc?.kill("SIGTERM"); } catch {}
+function preemptPrewarmLo(exceptKey = null) {
+  const h = currentPrewarmLo;
+  if (!h) return;
+  // Same-file interactive open promotes the already-running prewarm instead of killing 80%-done work!
+  if (exceptKey && h.key === exceptKey && !h.aborted) {
+    currentPrewarmLo = null;
+    return;
+  }
+  currentPrewarmLo = null;
+  h.aborted = true;
+  // Evict killed prewarm from inFlight immediately so a subsequent interactive open NEVER joins a dying promise
+  if (h.key) inFlight.delete(h.key);
+  try { h.proc?.kill("SIGTERM"); } catch {}
+}
+
+function bumpLoJobToTop(job) {
+  const idx = loInteractiveQueue.indexOf(job);
+  if (idx >= 0 && idx < loInteractiveQueue.length - 1) {
+    loInteractiveQueue.splice(idx, 1);
+    loInteractiveQueue.push(job);
+  }
+}
+
+function attachLoWaiter(job, signal) {
+  job.waiters++;
+  if (!signal) return;
+  if (signal.aborted) {
+    job.waiters = Math.max(0, job.waiters - 1);
+    return;
+  }
+  signal.onAbort.push(() => { job.waiters = Math.max(0, job.waiters - 1); });
 }
 
 function pumpLoQueue() {
-  if (loRunning) return;
-  const job = loInteractiveQueue.shift() || loPrewarmQueue.shift();
-  if (!job) return;
-  loRunning = true;
-  Promise.resolve()
-    .then(() => job.run())
-    .then(job.resolve, job.reject)
-    .finally(() => {
-      loRunning = false;
-      pumpLoQueue();
-    });
+  while (loActiveCount < LO_CONCURRENCY && loFreeSlots.length > 0) {
+    let job = null;
+    while (loInteractiveQueue.length > 0) {
+      // LIFO: the most recently opened document converts first (zero starvation behind abandoned tabs)
+      const cand = loInteractiveQueue.pop();
+      if (cand.key && loInteractiveByKey.get(cand.key) === cand) loInteractiveByKey.delete(cand.key);
+      if (cand.waiters <= 0) {
+        const err = new Error("Cancelled");
+        err.code = "cancelled";
+        cand.reject(err);
+        continue;
+      }
+      job = cand;
+      break;
+    }
+    if (!job && loActiveCount === 0) job = loPrewarmQueue.shift();
+    if (!job) break;
+    const slot = loFreeSlots.shift();
+    loActiveCount++;
+    Promise.resolve()
+      .then(() => job.run(slot))
+      .then(job.resolve, job.reject)
+      .finally(() => {
+        loFreeSlots.push(slot);
+        loActiveCount--;
+        pumpLoQueue();
+      });
+  }
 }
 
-function enqueueLo(run, priority = "interactive") {
+function enqueueLo(run, priority = "interactive", { dedupeKey = null, signal = null } = {}) {
+  if (priority === "interactive") {
+    preemptPrewarmLo(dedupeKey);
+    const job = { key: dedupeKey, run, waiters: 0, resolve: null, reject: null, promise: null };
+    job.promise = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
+    attachLoWaiter(job, signal);
+    if (dedupeKey) loInteractiveByKey.set(dedupeKey, job);
+    loInteractiveQueue.push(job);
+    pumpLoQueue();
+    return job.promise;
+  }
   return new Promise((resolve, reject) => {
-    if (priority === "interactive") {
-      preemptPrewarmLo();
-      loInteractiveQueue.push({ run, resolve, reject });
-    } else {
-      loPrewarmQueue.push({ run, resolve, reject });
-    }
+    loPrewarmQueue.push({ run, resolve, reject });
     pumpLoQueue();
   });
 }
 
-function spawnSoffice(args, env, timeoutMs, isPrewarm) {
+function spawnSoffice(args, env, timeoutMs, isPrewarm, dedupeKey = null) {
   return new Promise((resolve, reject) => {
     const proc = spawn(SOFFICE, args, { stdio: ["ignore", "ignore", "pipe"], env });
     let stderr = "";
     proc.stderr.on("data", (d) => { if (stderr.length < 4096) stderr += d.toString("utf8"); });
-    const handle = isPrewarm ? { proc, aborted: false } : null;
+    const handle = isPrewarm ? { proc, aborted: false, key: dedupeKey } : null;
     if (handle) currentPrewarmLo = handle;
     const timer = setTimeout(() => {
       try { proc.kill("SIGKILL"); } catch {}
@@ -439,53 +740,91 @@ function spawnSoffice(args, env, timeoutMs, isPrewarm) {
   });
 }
 
-async function officeTo(input, ext, key, target, { isPrewarm = false } = {}) {
+async function officeTo(input, ext, key, target, { isPrewarm = false, signal = null, _retriedPreempt = false } = {}) {
   const out = path.join(cacheDir, `${key}.office.${target}`);
   if (exists(out)) return out;
+  if (signal?.aborted) {
+    const err = new Error("Cancelled");
+    err.code = "cancelled";
+    throw err;
+  }
   const dedupeKey = `lo:${out}`;
-  // If a prewarm conversion is in-flight for a DIFFERENT file, interactive preempts it;
-  // if it's the SAME file, interactive joins/replaces cleanly.
-  if (!isPrewarm) preemptPrewarmLo();
-  return dedupe(dedupeKey, () => enqueueLo(async () => {
-    if (exists(out)) return out;
-    if (!SOFFICE) throw new Error("LibreOffice not installed");
-    await ensureLoSetup();
-    await fsp.mkdir(cacheDir, { recursive: true });
-    const work = path.join(cacheDir, `${key}.work.${process.pid}.${Math.random().toString(36).slice(2, 6)}`);
-    await fsp.rm(work, { recursive: true, force: true });
-    await fsp.mkdir(work, { recursive: true });
-    try {
-      const staged = path.join(work, `doc.${ext}`);
-      await fsp.copyFile(input, staged);
-      const isSheet = FAST_SHEETS.has(ext) || LEGACY_SHEETS.has(ext);
-      const filter = target === "html" ? "html" : isSheet ? 'pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"}}' : "pdf";
-      const env = { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", FONTCONFIG_FILE: loFonts };
-      const built = path.join(work, `doc.${target}`);
-      await spawnSoffice([
-        `-env:UserInstallation=file://${loProfile}`,
-        "--headless", "--norestore", "--nologo", "--convert-to", filter, "--outdir", work, staged,
-      ], env, 180000, isPrewarm).catch((e) => { if (e?.code === "preempted") throw e; });
-      if (!exists(built)) {
-        const fbProf = path.join(work, "prof");
-        await spawnSoffice([
-          `-env:UserInstallation=file://${fbProf}`,
-          "--headless", "--norestore", "--nologo", "--convert-to", filter, "--outdir", work, staged,
-        ], env, 180000, isPrewarm);
-      }
-      if (!exists(built)) throw new Error("LibreOffice conversion produced no output");
-      await fsp.rename(built, out);
-      return out;
-    } finally {
-      await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
+  if (!isPrewarm) {
+    preemptPrewarmLo(dedupeKey);
+    // If an identical interactive job is still queued, refcount + bump to LIFO top!
+    const queued = loInteractiveByKey.get(dedupeKey);
+    if (queued) {
+      attachLoWaiter(queued, signal);
+      bumpLoJobToTop(queued);
+      return queued.promise;
     }
-  }, isPrewarm ? "prewarm" : "interactive"));
+  }
+  try {
+    return await dedupe(dedupeKey, () => enqueueLo(async (slot) => {
+      if (exists(out)) return out;
+      if (!SOFFICE) throw new Error("LibreOffice not installed");
+      await ensureLoSetup();
+      await fsp.mkdir(cacheDir, { recursive: true });
+      const work = path.join(cacheDir, `${key}.work.${process.pid}.${Math.random().toString(36).slice(2, 6)}`);
+      await fsp.rm(work, { recursive: true, force: true });
+      await fsp.mkdir(work, { recursive: true });
+      try {
+        const staged = path.join(work, `doc.${ext}`);
+        await fsp.copyFile(input, staged);
+        const isSheet = FAST_SHEETS.has(ext) || LEGACY_SHEETS.has(ext);
+        const filter = target === "html" ? "html" : isSheet ? 'pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"}}' : "pdf";
+        const lokOpts = (isSheet && target === "pdf") ? '{"SinglePageSheets":{"type":"boolean","value":"true"}}' : "";
+        const env = { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", FONTCONFIG_FILE: loFonts };
+        const built = path.join(work, `doc.${target}`);
+        // Fast Path: persistent in-memory LibreOfficeKit worker (~0.8-1.5s warm vs ~3.5-5s soffice spawn!)
+        if (!lok.disabled && (lok.isReady() || lok.hasBinary())) {
+          const lr = await lok.convert(staged, built, target, lokOpts, { isPrewarm, signal, timeoutMs: 120000 });
+          if (lr?.ok && exists(built) && fs.statSync(built).size > 0) {
+            await fsp.rename(built, out);
+            return out;
+          }
+          await fsp.rm(built, { force: true }).catch(() => {});
+        }
+        // Fallback 1: warm pre-initialized slot profile (avoids 2.2s cold profile boot tax; exclusively owned by this slot)
+        const warmProf = loProfSlot(slot ?? 0);
+        await fsp.rm(path.join(warmProf, ".lock"), { force: true }).catch(() => {});
+        await spawnSoffice([
+          `-env:UserInstallation=file://${warmProf}`,
+          "--headless", "--norestore", "--nologo", "--convert-to", filter, "--outdir", work, staged,
+        ], env, 180000, isPrewarm, dedupeKey).catch((e) => { if (e?.code === "preempted") throw e; });
+        // Fallback: isolated per-job LO profile if warm slot failed or was locked
+        if (!exists(built)) {
+          const jobProf = path.join(work, "prof");
+          const jobUser = path.join(jobProf, "user");
+          await fsp.mkdir(jobUser, { recursive: true });
+          await fsp.writeFile(path.join(jobUser, "registrymodifications.xcu"), CJK_LOCALE);
+          await spawnSoffice([
+            `-env:UserInstallation=file://${jobProf}`,
+            "--headless", "--norestore", "--nologo", "--convert-to", filter, "--outdir", work, staged,
+          ], env, 180000, isPrewarm, dedupeKey);
+        }
+        if (!exists(built)) throw new Error("LibreOffice conversion produced no output");
+        await fsp.rename(built, out);
+        return out;
+      } finally {
+        await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
+      }
+    }, isPrewarm ? "prewarm" : "interactive", { dedupeKey, signal }));
+  } catch (e) {
+    // Interactive /open must NEVER surface "Preempted by interactive open" to the user
+    if (!isPrewarm && !_retriedPreempt && e?.code === "preempted") {
+      inFlight.delete(dedupeKey);
+      return officeTo(input, ext, key, target, { isPrewarm: false, signal, _retriedPreempt: true });
+    }
+    throw e;
+  }
 }
 
 // MARK: - Native-First PDF Rendering & Thumbnails (10-50ms CoreGraphics, pdftoppm fallback)
 
 function findCachedPageFile(key, target) {
   for (const ext of ["jpg", "png"]) {
-    const p = path.join(cacheDir, `${key}.p${target}.${ext}`);
+    const p = path.join(cacheDir, `${key}.${PAGE_RENDER_VER}.p${target}.${ext}`);
     if (exists(p)) return { path: p, ext };
   }
   return null;
@@ -504,11 +843,11 @@ async function renderPdfPage(pdf, key, page = 1) {
     await fsp.mkdir(cacheDir, { recursive: true });
     // Fast Path: persistent native macOS Swift CGPDFDocument (~10-50ms, JPEG q=0.90)
     if (native.hasBinary()) {
-      const outJpg = path.join(cacheDir, `${key}.p${target}.jpg`);
+      const outJpg = path.join(cacheDir, `${key}.${PAGE_RENDER_VER}.p${target}.jpg`);
       const nr = await native.request({ op: "pdf_page", pdf, page: target, side: PAGE_SIDE, out: outJpg, format: "jpg", quality: 0.90 }, 15000);
       if (nr?.ok && nr.pages > 0 && nr.width > 0) {
         if (nr.page !== target) {
-          const clampedOut = path.join(cacheDir, `${key}.p${nr.page}.jpg`);
+          const clampedOut = path.join(cacheDir, `${key}.${PAGE_RENDER_VER}.p${nr.page}.jpg`);
           if (clampedOut !== outJpg) await fsp.rename(outJpg, clampedOut).catch(() => {});
           nr.path = clampedOut;
         }
@@ -529,7 +868,7 @@ async function renderPdfPage(pdf, key, page = 1) {
       await atomicWrite(pagesFile, String(total));
     }
     target = Math.max(1, Math.min(page, total));
-    const finalPng = path.join(cacheDir, `${key}.p${target}.png`);
+    const finalPng = path.join(cacheDir, `${key}.${PAGE_RENDER_VER}.p${target}.png`);
     if (!exists(finalPng)) {
       const prefix = finalPng.slice(0, -4);
       await execFileAsync(PDFTOPPM, ["-png", "-cropbox", "-aa", "yes", "-aaVector", "yes", "-f", String(target), "-l", String(target), "-scale-to", String(PAGE_SIDE), "-singlefile", pdf, prefix], { timeout: 60000 });
@@ -538,6 +877,48 @@ async function renderPdfPage(pdf, key, page = 1) {
     if (!sz?.width) throw new Error("Failed to read rendered page PNG");
     return { pdf, key, path: finalPng, ext: "png", page: target, pages: total, width: sz.width, height: sz.height };
   });
+}
+
+async function prefetchPdfPages(pdf, key, pagesList, total = 0) {
+  if (!pdf || !key || !Array.isArray(pagesList) || !pagesList.length) return [];
+  const targets = [...new Set(pagesList.map((n) => Math.floor(Number(n) || 0)).filter((n) => n >= 1 && (total <= 0 || n <= total)))].slice(0, 16);
+  if (!targets.length) return [];
+  await fsp.mkdir(cacheDir, { recursive: true });
+  const prefix = `${key}.${PAGE_RENDER_VER}.p`;
+  if (native.hasBinary()) {
+    const nr = await native.request({
+      op: "pdf_pages_batch",
+      pdf,
+      pages: targets,
+      dir: cacheDir,
+      prefix,
+      side: PAGE_SIDE,
+      format: "jpg",
+      quality: 0.90,
+    }, 25000);
+    if (nr?.ok && Array.isArray(nr.rendered)) {
+      if (nr.pages > 0) {
+        const pagesFile = path.join(cacheDir, `${key}.pages`);
+        if (!exists(pagesFile)) await atomicWrite(pagesFile, String(nr.pages)).catch(() => {});
+      }
+      return nr.rendered.map((r) => ({ pdf, key, page: r.page, pages: nr.pages || total, path: r.path, ext: r.ext || "jpg", width: r.width, height: r.height }));
+    }
+  }
+  const out = [];
+  for (const n of targets.slice(0, 4)) {
+    const r = await renderPdfPage(pdf, key, n).catch(() => null);
+    if (r) out.push(r);
+  }
+  return out;
+}
+
+function schedulePageWindowPrefetch(pdf, key, centerPage, totalPages) {
+  if (!(totalPages > 1) || !pdf || !key) return;
+  const win = [];
+  for (let d = 1; d <= 8; d++) if (centerPage + d <= totalPages) win.push(centerPage + d);
+  if (centerPage > 1) win.push(centerPage - 1);
+  if (!win.length) return;
+  setImmediate(() => { prefetchPdfPages(pdf, key, win, totalPages).catch(() => {}); });
 }
 
 async function renderPdfThumbs(pdf, key, maxPages = THUMB_MAX) {
@@ -652,7 +1033,7 @@ function memSet(k, value, checkPath = null) {
 
 // MARK: - Open & Instant Fast Preview
 
-async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = null, isPrewarm = false, forcePages = false } = {}) {
+async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = null, isPrewarm = false, forcePages = false, signal = null } = {}) {
   const st = await fsp.stat(filePath).catch(() => null);
   if (!st || !st.isFile()) throw new Error("File not found");
   const ext = extOf(filePath);
@@ -664,7 +1045,7 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
   await fsp.mkdir(cacheDir, { recursive: true });
 
   if (forcePages && (FAST_SHEETS.has(ext) || LEGACY_SHEETS.has(ext))) {
-    const pdf = await officeTo(filePath, ext, key, "pdf", { isPrewarm });
+    const pdf = await officeTo(filePath, ext, key, "pdf", { isPrewarm, signal });
     const pg = await renderPdfPage(pdf, key, page);
     return memSet(memKey, { state: "ready", kind: "pages", size: st.size, mtime, ...pg }, pg.path);
   }
@@ -745,10 +1126,10 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
   }
 
   if (ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext)) {
-    const pdf = ext === "pdf" ? filePath : await officeTo(filePath, ext, key, "pdf", { isPrewarm });
+    const pdf = ext === "pdf" ? filePath : await officeTo(filePath, ext, key, "pdf", { isPrewarm, signal });
     const pg = await renderPdfPage(pdf, key, page);
-    if (!isPrewarm && pg.pages > 1 && pg.page === 1) {
-      setImmediate(() => { renderPdfPage(pdf, key, 2).catch(() => {}); });
+    if (!isPrewarm && pg.pages > 1) {
+      schedulePageWindowPrefetch(pdf, key, pg.page, pg.pages);
     }
     return memSet(memKey, { state: "ready", kind: "pages", size: st.size, mtime, ...pg }, pg.path);
   }
@@ -757,6 +1138,7 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
 }
 
 const FAST_INSTANT_EXTS = new Set(["docx", "docm", "pptx", "pptm", "ppsx", "rtf"]);
+const SLIDE_VISUAL_EXTS = new Set(["pptx", "pptm", "ppsx"]);
 const QL_INSTANT_EXTS = new Set(["doc", "dot", "dotx", "odt", "ppt", "odp", "hwp", "hwpx", "hml"]);
 
 function parseRtfBuffer(buf) {
@@ -821,19 +1203,24 @@ async function fastPreviewDocument(filePath, { keyOverride = null } = {}) {
   const key = keyOverride || keyOf(filePath, st);
   const mtime = Math.floor((st.mtimeMs ?? 0) / 1000);
 
-  // 1-call cached fast path: if exact Page 1 is already cached, return the final pages payload directly!
+  // 1-call cached fast path: if exact Page 1 OR converted .office.pdf / PDF already exists,
+  // render via Swift (~12ms) and return the final pages payload directly (zero raw Markdown flash!)
   const memHit = memGet(`${key}:s0:p1`);
   if (memHit?.state === "ready" && memHit.kind === "pages") return memHit;
-  const cachedPage = findCachedPageFile(key, 1);
-  const pagesFile = path.join(cacheDir, `${key}.pages`);
   const officePdf = path.join(cacheDir, `${key}.office.pdf`);
-  if (cachedPage && exists(pagesFile) && (ext === "pdf" || exists(officePdf))) {
-    const pages = Number((await fsp.readFile(pagesFile, "utf8").catch(() => "")).trim()) || 0;
-    const sz = pages > 0 ? sizeFromBytes(await fsp.readFile(cachedPage.path), cachedPage.ext) : null;
-    if (sz?.width > 0) {
-      const pdf = ext === "pdf" ? filePath : officePdf;
-      return memSet(`${key}:s0:p1`, { state: "ready", kind: "pages", pdf, key, path: cachedPage.path, ext: cachedPage.ext, page: 1, pages, width: sz.width, height: sz.height, size: st.size, mtime }, cachedPage.path);
+  if (ext === "pdf" || exists(officePdf)) {
+    const pdf = ext === "pdf" ? filePath : officePdf;
+    const pg = await renderPdfPage(pdf, key, 1).catch(() => null);
+    if (pg?.width > 0) {
+      if (pg.pages > 1) schedulePageWindowPrefetch(pdf, key, pg.page, pg.pages);
+      return memSet(`${key}:s0:p1`, { state: "ready", kind: "pages", size: st.size, mtime, ...pg }, pg.path);
     }
+  }
+
+  // Visual slide decks (PPTX/PPTM/PPSX): skip jarring raw Markdown bullet dump when LibreOffice is available
+  // so users go straight to crisp full-bleed rendered slides via warm LibreOfficeKit instead of flashing text first.
+  if (SLIDE_VISUAL_EXTS.has(ext) && SOFFICE) {
+    return { state: "unsupported", visualSlides: true, lokReady: lok.isReady() };
   }
 
   // Instant OOXML / RTF text preview (2-15ms)
@@ -921,6 +1308,7 @@ const touchIdle = () => {
 
 function shutdown(code = 0) {
   preemptPrewarmLo();
+  lok.close();
   native.close();
   try { fs.unlinkSync(stateFile); } catch {}
   try { server.close(); } catch {}
@@ -969,6 +1357,8 @@ const server = http.createServer(async (req, res) => {
         pid: process.pid,
         native: native.hasBinary(),
         nativeAlive: Boolean(native.proc && native.proc.exitCode === null),
+        lok: lok.hasBinary(),
+        lokReady: lok.isReady(),
         queued: prewarmQueue.length,
       });
     }
@@ -1005,7 +1395,14 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       if (typeof body.path !== "string" || !body.path) return send(400, { error: "Missing path" });
       activeInteractive++;
-      preemptPrewarmLo();
+      const signal = { aborted: false, onAbort: [] };
+      const onClose = () => {
+        if (res.writableEnded || signal.aborted) return;
+        signal.aborted = true;
+        for (const fn of signal.onAbort) { try { fn(); } catch {} }
+        signal.onAbort.length = 0;
+      };
+      res.on("close", onClose);
       try {
         let targetPath = body.path;
         let keyOverride = typeof body.keyOverride === "string" && body.keyOverride ? body.keyOverride : null;
@@ -1019,9 +1416,13 @@ const server = http.createServer(async (req, res) => {
           page: Number(body.page) || 1,
           keyOverride,
           forcePages: Boolean(body.forcePages),
+          signal,
         });
         return send(200, result);
-      } finally { activeInteractive--; }
+      } finally {
+        res.removeListener("close", onClose);
+        activeInteractive--;
+      }
     }
     if (req.method === "POST" && req.url === "/page") {
       const body = await readJson(req);
@@ -1029,7 +1430,16 @@ const server = http.createServer(async (req, res) => {
         return send(400, { error: "Missing pdf or key" });
       }
       const pg = await renderPdfPage(body.pdf, body.key, Number(body.page) || 1);
+      if (pg.pages > 1) schedulePageWindowPrefetch(body.pdf, body.key, pg.page, pg.pages);
       return send(200, pg);
+    }
+    if (req.method === "POST" && req.url === "/prefetch") {
+      const body = await readJson(req);
+      if (typeof body.pdf !== "string" || !body.pdf || typeof body.key !== "string" || !body.key || !Array.isArray(body.pages)) {
+        return send(400, { error: "Missing pdf, key, or pages" });
+      }
+      const rendered = await prefetchPdfPages(body.pdf, body.key, body.pages, Number(body.total) || 0);
+      return send(200, { ok: true, rendered });
     }
     if (req.method === "POST" && req.url === "/thumbs") {
       const body = await readJson(req);
@@ -1088,7 +1498,9 @@ server.listen(0, "127.0.0.1", async () => {
   await fsp.writeFile(tmp, JSON.stringify({ v: 1, pid: process.pid, port, token }), { mode: 0o600 });
   await fsp.rename(tmp, stateFile);
   touchIdle();
-  // Proactively warm persistent native Swift worker (27ms) or compile in background if absent
+  // Proactively warm persistent native Swift worker (27ms) + LibreOfficeKit converter in background
   if (native.hasBinary()) native.spawnWorker();
   else native.ensureCompiledBackground();
+  if (lok.hasBinary()) lok.spawnWorker().catch(() => {});
+  else lok.ensureCompiledBackground();
 });

@@ -29,15 +29,48 @@ import Confirm from "./confirm.js";
 import * as search from "./search.js";
 import * as ops from "./ops.js";
 
-let cachedTbBin;
-let tbProbePromise = null;
-function probeTerminalBrowser() {
-  if (cachedTbBin !== undefined) return Promise.resolve(cachedTbBin);
-  if (!tbProbePromise) {
-    tbProbePromise = exec("sh", ["-c", 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1'], { timeout: 1500 })
-      .then((res) => (cachedTbBin = res.code === 0 ? res.stdout.trim() : ""), () => (cachedTbBin = ""));
+const PENDING_WORKSPACE_MS = 1500;
+function openInFilesWorkspace({ path, on = null, select = null, forceEditor = false }) {
+  const sp = spaces().find((s) => s.active);
+  if (!forceEditor && !select && /\.html?$/i.test(path) && !on && !sp?.machine) {
+    if (shared("web.openPolicy") === "external" || shared("web.engine") === "external") {
+      const extB = shared("web.externalBrowser");
+      (extB?.bundle
+        ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 })
+        : exec("open", [path], { timeout: 5000 })).catch(() => {});
+      return;
+    }
   }
-  return tbProbePromise;
+  const now = Date.now();
+  const tabIds = new Set((sp?.tabs ?? []).map((t) => t.id));
+  const tracked = sp?.id ? shared("herdr.toolTabs")?.[`${sp.id}\neditor`] : null;
+  const existing = (tracked && tabIds.has(tracked) ? tracked : null)
+    ?? panes().find((p) => p.mod === EDITOR && tabIds.has(p.tab))?.tab
+    ?? (sp?.tabs ?? []).find((t) => t.name === "Files" && !(Array.isArray(t.terminals) && t.terminals.length > 0))?.id
+    ?? null;
+  if (existing) {
+    setShared(`${EDITOR}.open`, { space: sp?.id ?? null, tab: existing, path, on, select, forceEditor, at: now });
+    run("tab.select", { id: existing });
+    return;
+  }
+  const pend = shared("herdr.pendingFilesWorkspace");
+  if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < PENDING_WORKSPACE_MS) {
+    const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
+    setShared("herdr.fileOpenQueue", [...curQ, { space: sp.id, path, on, select, forceEditor, at: now }]);
+    return;
+  }
+  if (sp?.id) setShared("herdr.pendingFilesWorkspace", { space: sp.id, at: now });
+  run("tab.new", {
+    name: "Files",
+    space: sp?.id,
+    mod: EDITOR,
+    props: {
+      workspace: sp?.id ?? null,
+      open: { path, on, select, forceEditor },
+      ...(on ? { on } : {}),
+      ...(sp?.folder ? { root: sp.folder } : {}),
+    },
+  });
 }
 import * as external from "./external-apps.js";
 import * as fieldKeys from "./fieldkeys.js";
@@ -271,12 +304,28 @@ export default class ProjectSearch extends View {
       return { cwd: f.cwd, on: f.terminal.includes("/") ? f.terminal.split("/")[0] : null };
     }
     const tab = space?.tabs.find((t) => t.active)?.id;
-    const terminals = tab ? panes().filter((p) => p.tab === tab && p.terminal) : [];
+    const allPanes = panes();
+    const terminals = tab ? allPanes.filter((p) => p.tab === tab && p.terminal) : [];
     const pane = terminals.find((p) => p.pane === f?.pane);
     if (pane) this.held.set(tab, pane.pane);
     const last = terminals.find((p) => p.pane === this.held.get(tab));
     const first = terminals.find((p) => p.cwd);
-    return { cwd: pane?.cwd || (pane && f.cwd) || last?.cwd || first?.cwd || space?.folder || null, on: space?.machine ?? null };
+    let cwd = pane?.cwd || (pane && f.cwd) || last?.cwd || first?.cwd || null;
+    if (!cwd && space) {
+      const spTabIds = new Set((space.tabs ?? []).map((t) => t.id));
+      const spTerms = allPanes.filter((p) => p.terminal && p.cwd && spTabIds.has(p.tab));
+      const h = space.machine ? null : home();
+      const nonHome = spTerms.find((p) => !h || p.cwd !== h);
+      cwd = nonHome?.cwd || spTerms[0]?.cwd || null;
+      if (!cwd && tab) {
+        const shown = shared(`${EDITOR}.shown`)?.[tab];
+        if (shown?.path && (shown.on ?? null) === (space.machine ?? null) && shown.path.includes("/")) {
+          cwd = shown.path.slice(0, shown.path.lastIndexOf("/")) || "/";
+        }
+      }
+      if (!cwd) cwd = space.folder || null;
+    }
+    return { cwd, on: space?.machine ?? null };
   }
 
   // The top folder of the repository `cwd` is in, or null. Spelled as `cwd` is, where it can
@@ -527,48 +576,8 @@ export default class ProjectSearch extends View {
     this.cursor = m ? m.id : fileKey(f.path);
     this.remember();
     const full = ops.under(r.root, f.path), on = r.on ?? null;
-    const targetMod = !m && /\.(pdf|docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx?|pptm|ppsx?|odp|hwp|hwpx|hml|csv|tsv|png|jpe?g|gif|webp|svg|bmp|ico|icns|tiff?|hei[cf]|avif)$/i.test(f.path) ? "docview" : EDITOR;
-    const select = targetMod === EDITOR && m ? { line: m.line, start: Math.max(0, m.start), end: Math.max(0, m.end) } : null;
-    const sp = spaces().find((s) => s.active);
-    if (targetMod === EDITOR && !select && /\.html?$/i.test(full) && !on && !sp?.machine) {
-      const openExt = () => {
-        const extB = shared("web.externalBrowser");
-        (extB?.bundle ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), full], { timeout: 5000 }) : exec("open", [full], { timeout: 5000 })).catch(() => {});
-      };
-      if (shared("web.openPolicy") === "external" || shared("web.engine") === "external") { openExt(); return; }
-      const hkey = `${sp?.id ?? ""}\nhtml-browser\n${full}`, hexist = shared("herdr.fileTabs")?.[hkey];
-      if (hexist && sp?.tabs?.some((t) => t.id === hexist)) { run("tab.select", { id: hexist }); return; }
-      const hname = full.split("/").filter(Boolean).pop() || full;
-      const eng = String(shared("web.engine") || "auto");
-      const tryNative = (app()?.platform ?? "macos") === "macos" && eng !== "terminal-browser"
-        ? exec("sh", ["-c", '[ -x "$1" ] || ([ -f "$2" ] && (command -v swiftc >/dev/null 2>&1 || [ -x /usr/bin/swiftc ]))', "ps-wv", `${appHome()}/data/web-viewer/herdr-webview`, `${appHome()}/mods/web-viewer/native/herdr-webview.swift`], { timeout: 1500 }).then((r) => r.code === 0, () => false)
-        : Promise.resolve(false);
-      tryNative.then((ok) => {
-        if (ok) {
-          setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-          run("tab.new", { name: hname, space: sp?.id, mod: "web-viewer", props: { file: full } });
-          return;
-        }
-        probeTerminalBrowser().then((tb) => {
-          if (tb) {
-            setShared("herdr.pendingHtmlTab", { space: sp?.id, key: hkey, name: hname, path: full, before: (sp?.tabs ?? []).map((t) => t.id), at: Date.now() });
-            run("tab.new", { name: hname, space: sp?.id, argv: ["/usr/bin/env", "TERMINAL_BROWSER_NO_TELEMETRY=1", tb, "open", full] });
-          } else {
-            openExt();
-          }
-        }, () => openExt());
-      }, () => openExt());
-      return;
-    }
-    const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${full}`;
-    const existing = shared("herdr.fileTabs")?.[key];
-    if (existing && sp?.tabs?.some((t) => t.id === existing)) {
-      if (select) setShared(`${EDITOR}.open`, { tab: existing, path: full, on, at: Date.now(), select });
-      run("tab.select", { id: existing });
-      return;
-    }
-    const name = full.split("/").filter(Boolean).pop() || full;
-    run("tab.new", { name, space: sp?.id, mod: targetMod, props: { file: full, on, ...(select ? { select } : {}) } });
+    const select = m ? { line: m.line, start: Math.max(0, m.start), end: Math.max(0, m.end) } : null;
+    openInFilesWorkspace({ path: full, on, select, forceEditor: Boolean(select) });
   }
 
   // To the next match (`by` 1) or the one before (-1), from the cursor and going round: it
@@ -950,10 +959,15 @@ export default class ProjectSearch extends View {
     fieldKeys.watch(MOD, cx);
     if (this.other) return this.other.render(cx);
     if (this.keysOnly) return div();
+    const p = props();
+    const wideDock = p?.wideDock === true;
+    const widePanelHidden = Boolean(findBlock(layout(), "wide-files-panel")?.hidden);
+    if (wideDock && widePanelHidden) return div();
+    const isActiveDock = wideDock ? !widePanelHidden : widePanelHidden;
     this.place(cx);
-    this.asked(cx);
+    if (isActiveDock) this.asked(cx);
     // A menu or a dialog left something to do. Taken in a task: only one copy gets it.
-    if (ops.waiting(this.panelId) && !this._opsScheduled) {
+    if (isActiveDock && ops.waiting(this.panelId) && !this._opsScheduled) {
       this._opsScheduled = true;
       this.after(cx, async (cx) => { this._opsScheduled = false; const q = ops.take(this.panelId); if (q) this.act(q, cx); cx.notify(); });
     }
@@ -962,7 +976,7 @@ export default class ProjectSearch extends View {
     // Bare in the sheet, as Herdr's own Files and Changes: no frame of its own, a 32 px header
     // with no line. A window (`props().overlay`, a pinned folder) is never in the sheet;
     // `props().bare` says so outright.
-    const p = props(), bare = p?.bare === true || (!p?.overlay && !this.fixed && inSheet());
+    const bare = p?.bare === true || (!p?.overlay && !this.fixed && inSheet());
     return v_flex().id("project-search").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .when(!bare, (el) => el.rounded(10).border_1().border_color(t.border))
       .track_focus(this.handle)
@@ -997,7 +1011,11 @@ export default class ProjectSearch extends View {
           this.folded = all ? new Set() : new Set(r.files.map((f) => f.path));
           this.foldedRev++;
         }, { off: !r?.files.length }))
-        .child(this.icon(t, "ps-clear", ICON.x, "Clear the search", (cx) => { this.query.set_value(""); this.query.focus(); this.keep(); this.go(cx); }, { off: !this.query.value() })))
+        .child(this.icon(t, "ps-clear", ICON.x, "Clear the search", (cx) => { this.query.set_value(""); this.query.focus(); this.keep(); this.go(cx); }, { off: !this.query.value() }))
+        .when(wideDock, (el) => el.child(h_flex().id("ps-dock-files").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
+          .hover((st) => st.bg(t.hover).text_color(t.foreground))
+          .tooltip("收起宽屏左侧目录并停靠回右侧 Files 边栏（保留全部已开文档标签）")
+          .on_click(() => run("tabs-names.dock-files")).child("↙ 侧边栏"))))
       .child(this.form(t))
       .child(this.status(t))
       .child(this.list(t));

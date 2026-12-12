@@ -338,6 +338,55 @@
               },
               "children": [
                 {
+                  "id": "wide-files-panel",
+                  "type": "column",
+                  "hidden": true,
+                  "size": {
+                    "px": 348
+                  },
+                  "min": 200,
+                  "max": 680,
+                  "children": [
+                    {
+                      "id": "wide-files-body",
+                      "type": "stack",
+                      "active": "wide-files",
+                      "children": [
+                        {
+                          "id": "wide-files",
+                          "type": "block",
+                          "content": {
+                            "mod": "file-explorer",
+                            "props": {
+                              "bare": true,
+                              "wideDock": true
+                            }
+                          }
+                        },
+                        {
+                          "id": "wide-search",
+                          "type": "block",
+                          "content": {
+                            "mod": "project-search",
+                            "props": {
+                              "bare": true,
+                              "wideDock": true,
+                              "back": {
+                                "stack": "wide-files-body",
+                                "child": "wide-files"
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ],
+                  "padding": [
+                    1,
+                    0
+                  ]
+                },
+                {
                   "id": "main",
                   "type": "block",
                   "background": "border",

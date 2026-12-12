@@ -35,7 +35,7 @@
 // bold, italic, code, strike, link, bullets, numbers, tasks, comment,
 // line-up, line-down, duplicate, next-same, next-change, prev-change, search-project.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, InputState, Input, TextareaState, Textarea, TextView, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, InputState, Input, TextareaState, Textarea, TextView, v_virtual_list, VirtualListScrollHandle, Scrollbar, ScrollHandle } from "gpui-base";
 import { appHome, props, shared, setShared, readTextFile, writeTextFile, exec, theme, settings, nextCommand, notify, keys, checking, panes, focused, layout, run, spaces, openOverlay, closeOverlay, window as app } from "herdr";
 import * as edit from "./edit.js";
 import * as diff from "./diff.js";
@@ -47,11 +47,38 @@ import { scanMarkdownImages } from "./markdown-images.mjs";
 import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
 import { classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import {
+  classifyWorkspaceDoc, computeDocInitialScale, computeEmbeddedHtmlRect, computeImageScale,
+  computeTabStripScrollTarget, DEFAULT_LRU_LIMITS, embeddedWebViewSignature, IMAGE_ZOOM_STEPS,
+  MARKDOWN_WIDTH_PRESETS, needsHtmlReopenFromSync, normalizeViewPrefs, planHtmlSwitchSync,
+  planLruEvictions, planTabManagerAction, resolveFileEditorTab, resolveMarkdownLayout,
+  shouldSendWebViewHeartbeat, shouldShowEmbeddedWebView, stepZoomPreset, summarizeWorkspaceMemory,
+  tabChipMaxWidth, VIEW_PREFS_KEY, WV_HEARTBEAT_INTERVAL_MS,
+} from "./workspace-core.js";
+import {
+  address as dvAddress, cachedDocPreviewSync as dvCachedDocPreviewSync,
+  cachedPageSync as dvCachedPageSync, extension as dvExtension,
+  invalidatePreviewCache as dvInvalidatePreviewCache, invalidateStat as dvInvalidateStat,
+  loadPreview as dvLoadPreview, loadXlsxSheet as dvLoadXlsxSheet,
+  pageOf as dvPageOf, pagesOf as dvPagesOf, pageText as dvPageText,
+  prefetchPages as dvPrefetchPages, relAppPath as dvRelAppPath,
+  thumbsOf as dvThumbsOf,
+} from "./docview-engine.js";
+import { shouldApplyExactUpgrade as dvShouldApplyExactUpgrade } from "./docview-core.js";
+import { Viewer as DvViewer, markDecodedPath as dvMarkDecodedPath, renderStrip as dvRenderStrip, stripPlacement as dvStripPlacement } from "./docview-viewer.js";
+import { SheetView as DvSheetView } from "./docview-sheet.js";
+import { wvAction, wvAnnotate, wvClose, wvOpen, wvState, wvSync } from "./webview-bridge.js";
+import { autolinkMarkdown } from "./link-router.js";
+
+const DV_SLIDES = new Set(["ppt", "pptx", "pptm", "pps", "ppsx", "odp"]);
+const dvBytes = (n) => (n == null ? "" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 
 const MOD = "file-editor";
 // The pane's name while it shows no file.
-const TITLE = "File Editor";
+const TITLE = "Files";
 const OPEN = "file-editor.open", MOVED = "file-editor.moved", SHOWN = "file-editor.shown";
+const OPEN_QUEUE = "herdr.fileOpenQueue";
+const WIDE_TREE_KEY = "file-editor.wideTree";
 const TAB_ACTION = "file-editor.tab-action";
 const TAB_ACTIONS = {
   "close": "Close",
@@ -114,9 +141,8 @@ const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", 
 // A task begun by a click (sourceLink()) waits the same step, to keep one rule.
 const step = cx => cx.sleep(0);
 
-// The two sides. The share of the pane the first one may have, and the width under which a
-// side puts its buttons in a row of their own, under its tabs.
-const SHARE_MIN = 0.15, SHARE_MAX = 0.85, NARROW = 520;
+// The two sides. The share of the pane the first one may have.
+const SHARE_MIN = 0.15, SHARE_MAX = 0.85;
 const share = n => Math.max(SHARE_MIN, Math.min(SHARE_MAX, Number(n) || 0.5));
 // A tab is dragged once the pointer is this far from its press. With one side, a drop within
 // EDGE of the pane from an edge makes a side there; the strip (STRIP tall) takes none.
@@ -144,6 +170,9 @@ function hint(text, command) {
   return bound ? `${text} (${keyLabel(bound.keys)})` : text;
 }
 
+// Module-local tab ownership table (auto-cleared on mod hot-reload, prevents cross-Space tab hijack).
+const liveFileEditorTabs = new Map();
+
 export default class FileEditor extends View {
   init(_props, cx) {
     const menu = props()?.tabMenu;
@@ -154,12 +183,29 @@ export default class FileEditor extends View {
       this.handle.focus();
       return;
     }
+    const tabList = props()?.tabList;
+    if (tabList) {
+      this.tabList = tabList;
+      this.tabListAt = Math.max(0, (tabList.items ?? []).findIndex(item => item.active));
+      this.tabListScroll = ScrollHandle.new();
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      if (this.tabListAt > 0) cx.timer.after(0, () => { this.tabListScroll?.scroll_to_item?.(this.tabListAt); });
+      return;
+    }
     const initProps = props() ?? {};
     this.tab = initProps.tab ?? null;
-    this.workspaceMode = Boolean(initProps.workspace);
-    this.standalone = typeof initProps.file === "string" && Boolean(initProps.file);
-    this.initFile = this.standalone ? { path: initProps.file, on: initProps.on !== undefined ? initProps.on : null, select: initProps.select ?? null } : null;
-    this.ownTab = null; this.ownTabKey = null;
+    this.initWorkspace = typeof initProps.workspace === "string" && initProps.workspace ? initProps.workspace : null;
+    const activeSp = spaces().find(s => s.active) || null;
+    this.spaceId = this.initWorkspace ?? (focused()?.space ?? activeSp?.id ?? null);
+    this.workspaceMode = true;
+    this.root = initProps.root || activeSp?.folder || null;
+    this.on = initProps.on !== undefined ? initProps.on : (activeSp?.machine ?? null);
+    this.initOpen = initProps.open && typeof initProps.open.path === "string"
+      ? initProps.open
+      : (typeof initProps.file === "string" && initProps.file
+        ? { path: initProps.file, on: initProps.on !== undefined ? initProps.on : null, select: initProps.select ?? null, forceEditor: Boolean(initProps.forceEditor) }
+        : null);
     this.editor = `${Date.now()}-${Math.random()}`;
     this.docs = []; // the open files: each side's are its strip, in this order (see load())
     this.sides = [this.newSide()]; // one, or two: left and right, or one above the other
@@ -167,18 +213,30 @@ export default class FileEditor extends View {
     this.split = null; // with two sides: { dir: "right" | "down", ratio: the first side's share }
     this.drag = null; // a tab pressed, or being dragged (pointer())
     this.sizing = false; // the line between the sides is being dragged
+    this.lruSeq = 0;
+    this.wvLastSig = "";
+    this.wvSyncInFlight = false;
+    this.wvPendingSync = null;
+    this.wvLastTabId = null;
+    this.wvLastHeartbeatAt = 0;
+    this.wvHeartbeatInFlight = false;
+    this.wvStageSize = null;
+    this.wvExactBounds = null;
+    this.wvLastViewport = null;
+    this.wvLastAppearance = "light";
+    this.viewPrefs = (() => {
+      try { return normalizeViewPrefs(JSON.parse(localStorage.getItem(VIEW_PREFS_KEY) || "null")); }
+      catch { return normalizeViewPrefs(null); }
+    })();
+    this.disposed = false;
     this.closing = null;
     this.serial = 0;
     this.seen = { open: 0, moved: Date.now() };
-    // The pane's own place for the keyboard, for when no text can take it (the preview, no
-    // file): the keys in `mod:file-editor` count only while the keyboard is in this pane.
     this.handle = cx.focus_handle();
-    // Keys that need to win inside native text fields: see fieldkeys.js.
     fieldKeys.bind(MOD, cx);
     this.restore(cx);
-    // Background work: not in a check, which would leave the loop and the timer stranded.
     if (checking()) return;
-    if (this.initFile) this.load(this.initFile, cx);
+    if (this.initOpen) this.load(this.initOpen, cx, true);
     cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
@@ -186,9 +244,17 @@ export default class FileEditor extends View {
         cx.notify();
       }
     });
-    // A file on another machine is read again when its tab is shown, not on a timer.
     previews.prune();
     cx.timer.every(LOOK_TICK, cx => this.poll(cx));
+    this._wvTimer = cx.timer.every(60, cx => {
+      if (this.disposed || app()?.visible === false) return;
+      const curDoc = this.doc(this.cur);
+      const hasActiveHtml = Boolean(curDoc && !curDoc.of && curDoc.workspaceKind === "native-html" && !curDoc.hibernated && !curDoc.wvSourceMode);
+      if (this.wvLastTabId || hasActiveHtml) {
+        this.scheduleEmbeddedWebViewSync(cx, false);
+        this.tickEmbeddedWebViewHeartbeat(cx);
+      }
+    });
   }
 
   // The timed look at the file shown. Not while Herdr is not the active app; the first tick
@@ -209,25 +275,63 @@ export default class FileEditor extends View {
   // The pane is going (or the app): what was typed is kept for the next time.
   async close() {
     if (this.menu) return;
-    if (this.ownTabKey) {
-      const m = shared("herdr.fileTabs");
-      if (m?.[this.ownTabKey] === this.ownTab) { const next = { ...m }; delete next[this.ownTabKey]; setShared("herdr.fileTabs", next); }
+    if (this.tabList) {
+      this.tabListScroll?.release?.();
+      this.tabListScroll = null;
+      return;
     }
+    this.disposed = true;
+    this.wvPendingSync = null;
+    this._wvTimer?.cancel?.();
     this.store();
-    if (this.tab) this.say(null);
+    if (this.tab) {
+      if (liveFileEditorTabs.get(this.tab) === this.editor) liveFileEditorTabs.delete(this.tab);
+      this.say(null);
+      const tMap = shared("herdr.toolTabs");
+      if (tMap && this.spaceId && tMap[`${this.spaceId}\neditor`] === this.tab) {
+        const next = { ...tMap };
+        delete next[`${this.spaceId}\neditor`];
+        setShared("herdr.toolTabs", next);
+      }
+      const pend = shared("herdr.pendingFilesWorkspace");
+      if (pend && pend.space === this.spaceId) setShared("herdr.pendingFilesWorkspace", null);
+    }
     await Promise.all(this.docs.map(d => this.clearMarkdown(d)));
     await Promise.all(this.docs.map(d => previews.discard(d.media?.dir)));
-    for (const d of this.docs) { d.state?.release?.(); d.csvScroll?.release?.(); d.csvEdit?.state?.release?.(); }
-    for (const side of this.sides ?? []) { side.query?.release?.(); side.to?.release?.(); }
+    await Promise.all(this.docs.filter(d => d.wvTabId).map(d => wvClose(d.wvTabId)));
+    for (const d of this.docs) {
+      this.releaseDocViewSession(d);
+      d.state?.release?.();
+      d.csvEdit?.state?.release?.();
+    }
+    for (const side of this.sides ?? []) this.releaseSideHandles(side);
   }
 
-  // A side of the pane: the file it shows (`active`, an id), its find bar and the two fields
-  // of it. Its tabs are the docs whose `side` it is.
+  releaseSideHandles(side) {
+    if (!side) return;
+    side.query?.release?.();
+    side.to?.release?.();
+    side.tabsScroll?.release?.();
+    side.dvStripScroll?.release?.();
+    side.dvSheetTabsScroll?.release?.();
+    side.dvSheetXScroll?.release?.();
+    side.dvSheetYScroll?.release?.();
+    side.csvScroll?.release?.();
+  }
+
+  // A side of the pane: the file it shows (`active`, an id), its find bar, its two fields,
+  // and its O(1) pre-allocated GPUI scroll handles (shared across all tabs on this side).
   newSide() {
     const side = {
       k: this.sideSerial = (this.sideSerial ?? 0) + 1, active: null, mediaSize: null,
       find: { open: false, replacing: false, cs: false, regex: false, matches: [], at: -1, error: null, focused: null },
       query: InputState.new({ placeholder: "Find" }), to: InputState.new({ placeholder: "Replace" }),
+      tabsScroll: ScrollHandle.new(),
+      dvStripScroll: ScrollHandle.new(),
+      dvSheetTabsScroll: ScrollHandle.new(),
+      dvSheetXScroll: ScrollHandle.new(),
+      dvSheetYScroll: VirtualListScrollHandle.new(),
+      csvScroll: VirtualListScrollHandle.new(),
     };
     side.query.on("change", (_e, cx) => {
       const d = this.doc(side);
@@ -284,10 +388,14 @@ export default class FileEditor extends View {
     return d && d.state && !d.readonly && !d.preview ? d : null;
   }
 
-  // What is open and what is unsaved, in localStorage.
+  storeKey() {
+    return this.spaceId ? `${STORE}:${this.spaceId}` : STORE;
+  }
+
+  // What is open and what is unsaved, in localStorage (scoped per Space).
   store() {
     try {
-      localStorage.setItem(STORE, JSON.stringify({
+      localStorage.setItem(this.storeKey(), JSON.stringify({
         active: this.sides[0].active,
         ...(this.split ? { split: this.split, shown: this.sides.map(s => s.active), at: this.sides.indexOf(this.cur) } : {}),
         open: this.docs.map(d => {
@@ -295,15 +403,20 @@ export default class FileEditor extends View {
           if (d.of) return { path: d.path, on: d.on, page: true, ...side };
           const cell = this.csvReplacement(d);
           const draft = cell ? d.text.slice(0, cell.range.start) + cell.insert + d.text.slice(cell.range.end) : d.text;
-          return { path: d.path, on: d.on, preview: d.preview, wrap: d.wrap, pinned: d.pinned, temporary: d.temporary, ...side,
+          return {
+            path: d.path, on: d.on, preview: d.preview, wrap: d.wrap, pinned: d.pinned, temporary: d.temporary, ...side,
+            ...(d.workspaceKind ? { workspaceKind: d.workspaceKind } : {}),
+            ...(d.docPage > 1 ? { docPage: d.docPage } : {}),
+            ...(d.docSheet > 0 ? { docSheet: d.docSheet } : {}),
+            ...(d.wvSourceMode ? { wvSourceMode: true } : {}),
             ...(d.csvWidths ? { csvWidths: d.csvWidths } : {}),
-            ...(d.dirty || Boolean(cell) ? { draft, base: d.base } : {}) };
+            ...(d.dirty || Boolean(cell) ? { draft, base: d.base } : {}),
+          };
         }),
       }));
     } catch (e) { console.log(`${MOD}: could not keep the open files: ${e}`); }
   }
 
-  // Soon: once for a burst of typing.
   stash(cx) {
     if (this.stashing) return;
     this.stashing = true;
@@ -312,7 +425,9 @@ export default class FileEditor extends View {
 
   restore(cx) {
     let kept = null;
-    try { kept = JSON.parse(localStorage.getItem(STORE) ?? "null"); } catch { kept = null; }
+    try {
+      kept = JSON.parse(localStorage.getItem(this.storeKey()) ?? "null");
+    } catch { kept = null; }
     const two = kept?.split?.dir === "right" || kept?.split?.dir === "down";
     if (two) {
       this.sides.push(this.newSide());
@@ -323,7 +438,7 @@ export default class FileEditor extends View {
       if (typeof o?.path !== "string") continue;
       const side = this.sides[two && o.side === 1 ? 1 : 0];
       if (o.page) pages.push({ id: idOf(o.path, o.on), side });
-      else this.load({ ...o, side }, cx, false);
+      else this.load({ ...o, side, lazyRestore: true }, cx, false);
     }
     for (const p of pages) {
       const d = this.docs.find(d => d.id === p.id && d.markdown);
@@ -336,31 +451,64 @@ export default class FileEditor extends View {
     });
     this.cur = this.sides[two && kept.at === 1 ? 1 : 0];
     this.settle();
-    for (const side of this.sides) if (previews.binary(this.doc(side)?.kind)) this.refreshPreview(this.doc(side), cx);
+    if (!checking()) {
+      for (const side of this.sides) {
+        const activeDoc = this.doc(side);
+        if (activeDoc && (!this.initOpen || side !== this.cur)) this.hydrateDoc(activeDoc, cx);
+      }
+      cx.timer.after(0, () => {
+        for (const side of this.sides) this.scrollActiveTabIntoView(side);
+      });
+    }
+  }
+
+  setViewPref(key, val, cx) {
+    this.viewPrefs = normalizeViewPrefs({ ...this.viewPrefs, [key]: val });
+    try { localStorage.setItem(VIEW_PREFS_KEY, JSON.stringify(this.viewPrefs)); } catch {}
+    cx?.notify?.();
+  }
+
+  renderMarkdownFrame(t, id, content) {
+    const ml = resolveMarkdownLayout(this.viewPrefs?.markdownWidth);
+    const inner = ml.maxW
+      ? div().w_full().flex().justify_center().child(div().w_full().max_w(ml.maxW).child(content))
+      : div().w_full().child(content);
+    return div().id(id).flex_1().min_h(0).overflow_y_scrollbar().px(ml.maxW ? 28 : 20).py(22)
+      .on_mouse_down("left", () => this.handle.focus())
+      .child(inner);
   }
 
   // Opens `path` on the side the keyboard is on: on the other one for `aside` (made for it when
   // there is none), on `side` when it is given (restore()). One open already is shown where it is.
   // `kept`: what was unsaved the last time ({ draft, base: the file's text the draft began from }).
   load(o, cx, show = true) {
+    const wKind = classifyWorkspaceDoc(o.path, {
+      on: o.on ?? null,
+      forceEditor: Boolean(o.forceEditor),
+      webOpenPolicy: shared("web.openPolicy") || "builtin",
+      webEngine: shared("web.engine") || "auto",
+      platform: app()?.platform ?? "macos",
+    });
+    if (wKind === "external-html") {
+      this.openExternalFile({ path: o.path, on: o.on ?? null, name: base(o.path), kind: "html" }, cx);
+      return;
+    }
     const id = idOf(o.path, o.on);
     let d = this.docs.find(d => d.id === id);
-    // Herdr focuses the pane after the click that asked for the file, which can take the
-    // keyboard from the text again: so it is taken once more, a moment later.
     if (show) cx.timer.after(REFOCUS, () => {
-      const d = this.docs.find(d => d.id === id);
-      if (d && this.shown(d) && d.side === this.cur && !d.side.find.focused) this.focus();
+      const curDoc = this.docs.find(x => x.id === id);
+      if (curDoc && this.shown(curDoc) && curDoc.side === this.cur && !curDoc.side.find.focused) this.focus();
     });
-    // What a search found is gone to a moment later: once the text is drawn, and after
-    // Herdr has focused the pane, which takes the keyboard (and so the selection) from it.
-    const reveal = d => { if (show && o.select) cx.timer.after(REFOCUS_SOON, cx => { if (this.docs.includes(d) && this.shown(d)) this.reveal(d, o.select, cx); }); };
-    // Beside what is here: with nothing here there is nothing to be beside.
+    const reveal = doc => { if (show && o.select) cx.timer.after(REFOCUS_SOON, cx => { if (this.docs.includes(doc) && this.shown(doc)) this.reveal(doc, o.select, cx); }); };
     const aside = show && o.aside === true && this.of(this.cur).length > 0;
     if (d) {
+      if (o.forceEditor && d.workspaceKind === "native-html") {
+        d.wvSourceMode = true;
+        if (!d.state) this.hydrateDoc(d, cx, { show: true });
+      }
       if (show) {
         if (this.doc(d.side) !== d || o.select) this.finishCsv(this.doc(d.side), cx);
         if (!o.temporary) d.temporary = false;
-        // Where it is, also when asked for aside: a double click asks twice.
         this.show(d, cx);
         reveal(d);
       }
@@ -373,28 +521,32 @@ export default class FileEditor extends View {
     const autoPreview = o.preview !== undefined ? Boolean(o.preview) : (!o.select && Boolean(kind && !previews.binary(kind)));
     d = {
       id, side, n: ++this.serial, path: o.path, on: o.on ?? null, name: base(o.path), kind,
-      state: null, // Herdr's editor for it, once read
-      base: o.base ?? null, // the file's text as last read or saved: what a save must still find there. null: no file
-      text: draft ?? "", prev: draft ?? "", // preserve a restored draft even before the file is read
-      dirty: draft !== null && draft !== (o.base ?? null), readonly: null, // or why, as the pane says it
+      workspaceKind: o.workspaceKind && !o.forceEditor ? o.workspaceKind : wKind,
+      lastActiveAt: ++this.lruSeq,
+      hibernated: Boolean(o.lazyRestore && draft === null),
+      docview: null, docPage: Math.max(1, Number(o.docPage) || 1), docSheet: Math.max(0, Number(o.docSheet) || 0), docZoom: 1, docLoadSeq: 0,
+      wvTabId: null, wvOpened: false, wvZoom: 1, wvAnnotating: false, wvSourceMode: Boolean(o.wvSourceMode || o.forceEditor),
+      state: null,
+      base: o.base ?? null,
+      text: draft ?? "", prev: draft ?? "",
+      dirty: draft !== null && draft !== (o.base ?? null), readonly: null,
       preview: autoPreview, error: null,
       info: null, stats: null, media: null, mediaError: null, page: 1, csvPage: 0, csvColumnPage: 0,
       csvWidths: o.csvWidths && typeof o.csvWidths === "object" ? o.csvWidths : null,
-      wrap: o.wrap !== false, // long lines wrapped (the default), or scrolled sideways
+      wrap: o.wrap !== false,
       pinned: Boolean(o.pinned),
       temporary: o.temporary === true && !o.pinned && draft === null,
-      place: null, picked: "", // the preview's last selection: its range in the text, and what it says
-      notice: null, // "changed": on disk under unsaved text (`disk` has it); "gone": deleted on disk
+      place: null, picked: "",
+      notice: null,
       disk: null, saving: false, looking: false,
-      head: null, oid: null, // the file as the last commit has it, and git's name for that. null: git has none
-      diff: NO_MARKS, drawn: "", // the lines that differ from `head` (diff.js), and the same as drawn
+      head: null, oid: null,
+      diff: NO_MARKS, drawn: "",
       stale: false, marking: false, cost: 0, heading: false, headAt: 0,
+      _pendingReveal: o.select || null,
     };
     d.markdown = d.kind === "markdown";
     d.preview = Boolean(d.kind && !previews.binary(d.kind) && d.preview);
-    // Each side has one temporary tab, used again in place.
     const previous = d.temporary && this.docs.find(file => file.temporary && file.side === side);
-    // A native text change can already be visible before its change callback runs.
     if (previous?.state && !previous.readonly) this.changed(previous, cx);
     if (previous?.temporary && !previous.dirty && !previous.saving) {
       this.docs.splice(this.docs.indexOf(previous), 1, d);
@@ -405,39 +557,74 @@ export default class FileEditor extends View {
     }
     this.labels = null;
     if (show || !side.active) { side.active = id; this.found(side); }
-    if (show) { this.enter(side); this.store(); }
-    if (previews.binary(d.kind)) {
-      if (show || side.active === id) this.refreshPreview(d, cx);
+    if (show) { this.enter(side); this.scrollActiveTabIntoView(side); this.store(); }
+    if (d.hibernated && !show) return;
+    this.hydrateDoc(d, cx, { show, draft, origBase: o.base ?? null, select: o.select ?? null });
+    this.enforceLruBudget(cx);
+  }
+
+  hydrateDoc(d, cx, opts = {}) {
+    if (!d || !this.docs.includes(d)) return;
+    d.hibernated = false;
+    d._hydrating = false;
+    d.lastActiveAt = ++this.lruSeq;
+    const show = opts.show ?? this.shown(d);
+
+    if (d.workspaceKind === "docview") {
+      const stuckUpgrade = Boolean(d.dv && d.docview?.fast && d.docview?.upgrading && !d.dv.exactBackup && !d.dv.upgradingInFlight);
+      const readyAndDone = Boolean(
+        d.dv
+        && d.docview?.state === "ready"
+        && !d.docNeedsUpgrade
+        && !stuckUpgrade
+        && !(d.docview.fast && d.docview.upgrading && !d.dv.exactBackup && !d.dv.upgradingInFlight),
+      );
+      const activeLoading = Boolean(d.dv && d.dv.upgradingInFlight && !d.docNeedsUpgrade);
+      if (!opts.fresh && (readyAndDone || activeLoading)) return;
+      d.docNeedsUpgrade = false;
+      this.loadEmbeddedDocView(d, cx, { fresh: Boolean(opts.fresh) });
       return;
     }
-    if (d.kind === "html" && d.preview && (show || side.active === id)) this.refreshPreview(d, cx);
-    // Avoid contending an extra shell `stat` before readTextFile on text/markdown files (especially over SSH).
+
+    if (d.workspaceKind === "native-html" && !d.wvSourceMode) {
+      if (!d.wvTabId) d.wvTabId = `fe-wv-${this.spaceId || "local"}-${d.n}`;
+      this.wvLastSig = "";
+      this.scheduleEmbeddedWebViewSync(cx, false);
+      return;
+    }
+
+    if (previews.binary(d.kind)) {
+      if (show || this.shown(d)) this.refreshPreview(d, cx);
+      return;
+    }
+    if (d.state) return;
+    const draft = opts.draft !== undefined ? opts.draft : (d.dirty ? d.text : null);
+    const origBase = opts.origBase !== undefined ? opts.origBase : d.base;
+    const revealSel = opts.select ?? d._pendingReveal ?? null;
+    d._pendingReveal = null;
+    const reveal = doc => { if (show && revealSel) cx.timer.after(REFOCUS_SOON, cx => { if (this.docs.includes(doc) && this.shown(doc)) this.reveal(doc, revealSel, cx); }); };
+    if (d.kind === "html" && d.preview && !d.wvSourceMode && (show || this.shown(d))) this.refreshPreview(d, cx);
     if (d.kind === "html") this.measure(d, cx);
     cx.spawn(async cx => {
       try {
         const text = await readTextFile(d.path, { on: d.on });
-        if (!this.docs.includes(d)) return;
+        if (!this.docs.includes(d) || d.hibernated) return;
         if (text === null && draft === null) { d.error = "This file is no longer there"; return; }
         if (text?.includes("\0")) { d.error = "A binary file: there is no text to show"; return; }
         const long = (text?.length ?? 0) > MOST;
-        // From another machine the text comes decoded leniently: bytes that are not UTF-8 would
-        // be saved back as something else.
         d.readonly = long ? "Read-only: the file is too large to edit here"
           : d.on && text?.includes("\ufffd") ? "Read-only: the file is not plain UTF-8 text" : null;
         const shown = draft ?? (long ? text.slice(0, MOST) + "\n… (cut short)" : text);
-        d.base = draft !== null ? o.base ?? null : text;
+        d.base = draft !== null ? origBase : text;
         d.text = d.prev = shown;
         if (!long || draft !== null) this.textStats(d, draft ?? text);
         d.dirty = draft !== null && draft !== d.base;
-        // The file moved on while the unsaved text waited.
         if (draft !== null && text !== d.base) { if (text === null) { d.base = null; d.notice = "gone"; } else { d.notice = "changed"; d.disk = text; } }
         const t = theme(), ext = d.name.includes(".") ? d.name.split(".").pop().toLowerCase() : "txt";
         const indent = indentOf(d);
         d.state = EditorState.new({
           language: LANG[ext] ?? ext, value: shown, readonly: Boolean(d.readonly), soft_wrap: d.wrap,
           font_family: settings().font_family, font_size: textSize(), tab_size: indent.size, hard_tabs: indent.hard,
-          // Markdown's own as code's: headings and list marks as keywords, code as strings,
-          // quotes as comments, links as functions; bold and italic as types and constants.
           syntax: {
             keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6,
             heading: t.ansi5, list: t.ansi5, code: t.ansi2, quote: t.dim, link: t.ansi4, strong: t.ansi3, emphasis: t.ansi6,
@@ -452,10 +639,11 @@ export default class FileEditor extends View {
         if (this.shown(d)) this.found(d.side);
         if (show && this.shown(d) && d.side === this.cur) this.focus();
         reveal(d);
-        if (d.on) cx.timer.after(60, (cx) => { if (this.docs.includes(d)) this.head(d, cx); });
+        if (d.on) cx.timer.after(60, (cx) => { if (this.docs.includes(d) && !d.hibernated) this.head(d, cx); });
         else this.head(d, cx);
-        if (d.preview && this.shown(d) && (d.kind !== "html" || !d.media)) this.refreshPreview(d, cx);
+        if (d.preview && this.shown(d) && (d.kind !== "html" || (!d.media && d.workspaceKind !== "native-html"))) this.refreshPreview(d, cx);
         if (this.pageBeside(d)) this.refreshMarkdown(d, cx);
+        this.enforceLruBudget(cx);
       } catch (e) {
         if (d.kind === "html") {
           const info = await previews.stamp(d.path, d.on).catch(() => null);
@@ -463,7 +651,7 @@ export default class FileEditor extends View {
           if (info) {
             d.info = info; d.largeHtml = true; d.error = null;
             d.readonly = "Read-only: file is too large to edit here (full file previewed)";
-            if (d.preview && this.shown(d)) this.refreshPreview(d, cx);
+            if (d.preview && this.shown(d) && d.workspaceKind !== "native-html") this.refreshPreview(d, cx);
           } else {
             d.error = "This file is no longer there";
           }
@@ -504,6 +692,694 @@ export default class FileEditor extends View {
         }
       } finally {
         cx.notify();
+      }
+    });
+  }
+
+  // Pure JS session state for an embedded DocView tab (zero GPUI ScrollHandle allocations:
+  // all scroll handles are O(1) pre-allocated on `d.side` in `newSide()`).
+  ensureDocViewSession(d) {
+    if (d.dv) return d.dv;
+    const slot = String((d.n % 4) + 1);
+    const viewer = new DvViewer(slot, d.n, (orient) =>
+      orient === "landscape-doc" ? this.viewPrefs?.landscapeDocMode || "fit-page" : this.viewPrefs?.portraitDocMode || "auto");
+    viewer.onFlip = (dir, cx) => this.turnDocViewPage(d, dir, cx);
+    const strip = {
+      key: null,
+      thumbs: null,
+      box: null,
+      go: (n, cx) => this.goDocViewPage(d, n, cx),
+    };
+    const dv = {
+      viewer,
+      sheet: new DvSheetView(d.n, () => ({
+        x: d.side?.dvSheetXScroll ?? null,
+        y: d.side?.dvSheetYScroll ?? null,
+        sideKey: String(d.side?.k ?? "1"),
+      })),
+      strip,
+      preview: { state: "loading", label: "正在渲染文档…" },
+      fastBackup: null,
+      exactBackup: null,
+      table: null,
+      preferFast: false,
+      nav: null,
+      token: 0,
+      upgradingInFlight: false,
+      status: null,
+      busy: null,
+      mdSrc: null,
+      mdNorm: "",
+    };
+    d.dv = dv;
+    d.docview = dv.preview;
+    return dv;
+  }
+
+  releaseDocViewSession(d) {
+    if (!d?.dv) return;
+    d.dv.token++;
+    d.dv.upgradingInFlight = false;
+    d.dv.nav = null;
+    d.dv = null;
+    d.docview = null;
+  }
+
+  hibernateDoc(d) {
+    if (!d || d.of || d.dirty || d.csvEdit?.changed || d.saving) return false;
+    d.hibernated = true;
+    d._hydrating = false;
+    d.docNeedsUpgrade = false;
+    this.clearMarkdown(d);
+    d.state?.release?.();
+    d.state = null;
+    d.csv = null;
+    d.fullText = null;
+    d.text = "";
+    d.prev = "";
+    d.base = null;
+    d.head = null;
+    d.oid = null;
+    d.diff = NO_MARKS;
+    d.drawn = "";
+    d.sourceLinks = null;
+    d.stats = null;
+    d.info = null;
+    d.disk = null;
+    d.imageFailed = null;
+    if (d.media?.dir) previews.discard(d.media.dir);
+    d.media = null;
+    this.releaseDocViewSession(d);
+    if (d.wvTabId) {
+      const closingId = d.wvTabId;
+      d.wvOpened = false;
+      d.wvAnnotating = false;
+      if (this.wvLastTabId === closingId) this.wvLastTabId = null;
+      wvClose(closingId);
+    }
+    return true;
+  }
+
+  enforceLruBudget(cx) {
+    const activeIds = new Set(this.sides.map(s => s.active).filter(Boolean));
+    const toEvict = planLruEvictions(this.docs, activeIds, DEFAULT_LRU_LIMITS);
+    if (!toEvict.length) return;
+    for (const d of toEvict) this.hibernateDoc(d);
+    cx?.notify?.();
+  }
+
+  hibernateAllBackground(cx) {
+    const activeIds = new Set(this.sides.map(s => s.active).filter(Boolean));
+    let count = 0;
+    for (const d of this.docs) {
+      if (d.of || activeIds.has(d.id) || d.hibernated) continue;
+      if (this.hibernateDoc(d)) count++;
+    }
+    if (count > 0) {
+      notify({ title: "Files 工作区", body: `已释放 ${count} 个后台标签内存（标签已保留，点击即可秒恢复）`, level: "info", timeout: 2400 });
+    }
+    cx.notify();
+  }
+
+  loadDocViewThumbs(d, p, cx) {
+    const dv = d?.dv;
+    if (!dv || p.kind !== "pages" || !(p.pages > 1) || !this.shown(d)) return;
+    const tok = dv.token;
+    dv.strip.key = p.key;
+    dv.strip.thumbs = null;
+    cx.spawn(async (cx2) => {
+      await cx2.sleep(80);
+      if (this.disposed || !this.docs.includes(d) || d.hibernated || !this.shown(d) || d.dv !== dv || dv.token !== tok || dv.strip.key !== p.key) return;
+      dvThumbsOf(p, (ms) => cx2.sleep(ms)).then((list) => {
+        if (this.disposed || !this.docs.includes(d) || d.hibernated || d.dv !== dv || dv.token !== tok || dv.strip.key !== p.key) return;
+        dv.strip.thumbs = list.map((x) => (x?.path ? { ...x, rel: dvRelAppPath(x.path) || x.rel } : x));
+        cx2.notify();
+      }, () => {});
+    });
+  }
+
+  prefetchDocViewNext(d, p, tok, cx) {
+    const dv = d?.dv;
+    if (!dv || p.kind !== "pages" || !(p.pages > 1) || !this.shown(d)) return;
+    const win = [];
+    for (let k = 1; k <= 6; k++) if (p.page + k <= p.pages) win.push(p.page + k);
+    if (p.page > 1) win.push(p.page - 1);
+    if (!win.length) return;
+    cx.spawn(async (cx2) => {
+      await cx2.sleep(30);
+      if (this.disposed || !this.docs.includes(d) || d.hibernated || !this.shown(d) || d.dv !== dv || dv.token !== tok) return;
+      const rendered = await dvPrefetchPages(p.pdf, p.key, win, p.pages, (ms) => cx2.sleep(ms)).catch(() => []);
+      for (const r of rendered) if (r?.path) dvMarkDecodedPath(r.path);
+    });
+  }
+
+  loadEmbeddedDocView(d, cx, { fresh = false } = {}) {
+    const dv = this.ensureDocViewSession(d);
+    const tok = ++dv.token;
+    dv.nav = null;
+    dv.fastBackup = null;
+    dv.exactBackup = null;
+    dv.table = null;
+    dv.preferFast = false;
+    dv.status = null;
+    d.error = null;
+    if (fresh) {
+      dvInvalidateStat(d.on, d.path);
+      dvInvalidatePreviewCache(d.on, d.path);
+    }
+    const wantPage = Math.max(1, Number(d.docPage) || 1);
+    const wantSheet = Math.max(0, Number(d.docSheet) || 0);
+    // Frame-0 synchronous cache hit: re-opening / un-hibernating a hot PDF or Excel renders in 0ms with zero loading flash!
+    if (!fresh) {
+      const hot = dvCachedDocPreviewSync(d.on, d.path);
+      if (hot?.state === "ready" && hot.kind === "sheet") {
+        dv.preview = hot;
+        d.docview = hot;
+        dv.sheet.top();
+        if (wantSheet > 0 && wantSheet < (hot.sheets?.length ?? 0) && hot.loaded?.[wantSheet]) {
+          dv.preview = { ...hot, sheet: wantSheet };
+          d.docview = dv.preview;
+        }
+        cx.notify();
+        return;
+      }
+      if (hot?.state === "ready" && (hot.kind === "pages" || hot.kind === "image")) {
+        const pic = hot.kind === "pages" && wantPage !== hot.page
+          ? (dvCachedPageSync(hot.pdf, hot.key, wantPage, hot.pages) || hot)
+          : hot;
+        if (dv.viewer.showSyncIfReady({ path: pic.path, ext: pic.ext || "png", width: pic.width, height: pic.height })) {
+          const shown = { ...hot, ...pic };
+          dv.preview = shown;
+          dv.exactBackup = shown;
+          d.docview = shown;
+          if (shown.kind === "pages") {
+            this.loadDocViewThumbs(d, shown, cx);
+            this.prefetchDocViewNext(d, shown, tok, cx);
+          }
+          cx.notify();
+          return;
+        }
+      }
+    }
+    const slideExt = /\.(pptx|pptm|ppsx|ppt|odp)$/i.test(d.path || "");
+    dv.preview = { state: "loading", label: slideExt ? "正在渲染幻灯片…" : "正在渲染文档…" };
+    dv.upgradingInFlight = true;
+    d.docview = dv.preview;
+    cx.notify();
+    const alive = () => !this.disposed && this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.token === tok;
+    cx.spawn(async (cx) => {
+      try {
+        await dvLoadPreview({ path: d.path, on: d.on }, {
+          alive,
+          sleep: (ms) => cx.sleep(ms),
+          fresh,
+          page: wantPage,
+          update: async (next) => {
+            if (!alive()) return;
+            if (next.state === "ready" && next.fast) {
+              dv.fastBackup = next;
+              dv.preview = next;
+              d.docview = next;
+              cx.notify();
+              return;
+            }
+            if (next.state === "ready" && (next.kind === "pages" || next.kind === "image")) {
+              let shown = next;
+              if (next.kind === "pages" && wantPage > 1 && wantPage <= next.pages && wantPage !== next.page) {
+                const jumped = await dvPageOf(next.pdf, next.key, wantPage, next.pages, (ms) => cx.sleep(ms)).catch(() => null);
+                if (jumped && alive()) shown = { ...next, ...jumped };
+              }
+              dv.exactBackup = shown;
+              if (!dvShouldApplyExactUpgrade(alive(), true, dv.preferFast)) {
+                cx.notify();
+                return;
+              }
+              const ok = await dv.viewer.show({ path: shown.path, ext: shown.ext || "png", width: shown.width, height: shown.height }, cx, alive);
+              if (!ok || !alive()) return;
+              dv.preview = shown;
+              d.docview = shown;
+              if (shown.kind === "pages" && shown.page) d.docPage = shown.page;
+              if (shown.kind === "pages") {
+                this.loadDocViewThumbs(d, shown, cx);
+                this.prefetchDocViewNext(d, shown, tok, cx);
+              }
+              this.enforceLruBudget(cx);
+              cx.notify();
+              return;
+            }
+            if (next.state === "ready" && next.kind === "sheet") {
+              dv.preview = next;
+              d.docview = next;
+              dv.sheet.top();
+              if (wantSheet > 0 && wantSheet < (next.sheets?.length ?? 0)) {
+                this.selectDocViewSheet(d, wantSheet, cx);
+              }
+              this.enforceLruBudget(cx);
+              cx.notify();
+              return;
+            }
+            dv.preview = next;
+            d.docview = next;
+            cx.notify();
+          },
+        });
+      } finally {
+        if (d.dv === dv && dv.token === tok) {
+          dv.upgradingInFlight = false;
+          if (dv.preview?.fast && dv.preview?.upgrading && !dv.exactBackup) {
+            dv.preview = { ...dv.preview, upgrading: false };
+            d.docview = dv.preview;
+          }
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  docViewTargetPage(d) {
+    const dv = d?.dv;
+    if (!dv) return 1;
+    return dv.nav?.page ?? dv.preview?.page ?? d.docPage ?? 1;
+  }
+
+  turnDocViewPage(d, dir, cx) {
+    this.goDocViewPage(d, this.docViewTargetPage(d) + dir, cx);
+  }
+
+  goDocViewPage(d, nextPage, cx) {
+    const dv = d?.dv, p = dv?.preview;
+    if (!dv || !p || p.state !== "ready" || p.kind !== "pages") return;
+    const page = Math.max(1, Math.min(p.pages || 1, Number(nextPage) || 1));
+    if (page === this.docViewTargetPage(d)) return;
+    const running = dv.nav && dv.nav.token === dv.token ? dv.nav : null;
+    if (!running) {
+      const c = dvCachedPageSync(p.pdf, p.key, page, p.pages);
+      if (c && dv.viewer.showSyncIfReady({ path: c.path, ext: c.ext || "png", width: c.width, height: c.height })) {
+        dv.preview = { ...p, ...c };
+        dv.exactBackup = dv.preview;
+        d.docview = dv.preview;
+        d.docPage = page;
+        d.side?.dvStripScroll?.scroll_to_item(page - 1);
+        this.prefetchDocViewNext(d, dv.preview, dv.token, cx);
+        this.stash(cx);
+        cx.notify();
+        return;
+      }
+    }
+    // Mutate `nav.page` in place on the active worker's nav object so rapid flips coalesce
+    // seamlessly without breaking `dv.nav === nav` or stranding `dv.nav` forever!
+    const nav = running ?? { page, token: dv.token };
+    nav.page = page;
+    dv.nav = nav;
+    d.side?.dvStripScroll?.scroll_to_item(page - 1);
+    if (!running) {
+      cx.spawn(async (cx) => {
+        try {
+          const sessionAlive = () => !this.disposed && this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.nav === nav && dv.token === nav.token;
+          while (sessionAlive() && dv.preview.page !== nav.page) {
+            const pg = nav.page, cur = dv.preview;
+            const stillWanted = () => sessionAlive() && nav.page === pg;
+            const res = await dvPageOf(cur.pdf, cur.key, pg, cur.pages, (ms) => cx.sleep(ms));
+            if (!sessionAlive()) break;
+            if (nav.page !== pg) continue; // Coalesce directly to the newest requested page!
+            const shownOk = await dv.viewer.show({ path: res.path, ext: res.ext || "png", width: res.width, height: res.height }, cx, stillWanted);
+            if (!sessionAlive()) break;
+            if (!shownOk || nav.page !== pg) continue;
+            dv.preview = { ...dv.preview, ...res };
+            dv.exactBackup = dv.preview;
+            d.docview = dv.preview;
+            d.docPage = pg;
+            this.stash(cx);
+            this.prefetchDocViewNext(d, dv.preview, dv.token, cx);
+            cx.notify();
+          }
+        } catch (e) {
+          notify({ title: "翻页失败", body: String(e?.message ?? e), level: "error" });
+        } finally {
+          if (dv.nav === nav) { dv.nav = null; cx.notify(); }
+        }
+      });
+    }
+    cx.notify();
+  }
+
+  selectDocViewSheet(d, idx, cx) {
+    const dv = d?.dv, p = dv?.preview;
+    if (!dv || !p || p.kind !== "sheet" || idx < 0 || idx >= (p.sheets?.length ?? 0)) return;
+    d.docSheet = idx;
+    dv.preview = { ...p, sheet: idx };
+    d.docview = dv.preview;
+    dv.sheet.top();
+    d.side?.dvSheetTabsScroll?.scroll_to_item(idx);
+    if (p.loaded?.[idx]) {
+      this.stash(cx);
+      cx.notify();
+      return;
+    }
+    const tok = dv.token;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await dvLoadXlsxSheet(p.local || d.path, p.key, idx, (ms) => cx.sleep(ms));
+        if (!this.docs.includes(d) || d.hibernated || d.dv !== dv || dv.token !== tok) return;
+        const cur = dv.preview;
+        if (cur.kind !== "sheet") return;
+        dv.preview = { ...cur, loaded: { ...(cur.loaded ?? {}), [idx]: res.active } };
+        d.docview = dv.preview;
+        this.stash(cx);
+      } catch (e) {
+        notify({ title: "切换工作表失败", body: String(e?.message ?? e), level: "error" });
+      }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  docViewAct(d, action, cx) {
+    const dv = d?.dv;
+    if (!dv) return;
+    if (action === "table" && dv.table) {
+      dv.nav = null;
+      dv.preview = dv.table;
+      d.docview = dv.preview;
+      dv.table = null;
+      cx.notify();
+      return;
+    }
+    if (action === "fast" && dv.fastBackup) {
+      dv.preferFast = true;
+      dv.preview = dv.fastBackup;
+      d.docview = dv.preview;
+      cx.notify();
+      return;
+    }
+    if (action === "exact" && dv.exactBackup) {
+      dv.preferFast = false;
+      const ex = dv.exactBackup, tok = dv.token;
+      const alive = () => this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.token === tok;
+      cx.spawn(async (cx) => {
+        if (await dv.viewer.show({ path: ex.path, ext: ex.ext || "png", width: ex.width, height: ex.height }, cx, alive)) {
+          dv.preview = ex;
+          d.docview = ex;
+          cx.notify();
+          this.loadDocViewThumbs(d, ex, cx);
+        }
+      });
+      return;
+    }
+    if (action === "pages" && dv.preview?.kind === "sheet" && !dv.busy) {
+      const sh = dv.preview, tok = dv.token;
+      const alive = () => this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.token === tok;
+      dv.busy = "pages";
+      dv.status = "Converting with LibreOffice…";
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          const pages = await dvPagesOf(sh.local || d.path, sh.ext, sh.key, { size: sh.size }, alive, (ms) => cx.sleep(ms));
+          if (alive() && await dv.viewer.show({ path: pages.path, ext: pages.ext || "png", width: pages.width, height: pages.height }, cx, alive)) {
+            dv.table = sh;
+            dv.preview = pages;
+            d.docview = pages;
+            cx.notify();
+            this.loadDocViewThumbs(d, pages, cx);
+          }
+        } catch (e) {
+          notify({ title: "页面渲染失败", body: String(e?.message ?? e), level: "error" });
+        } finally {
+          dv.busy = null;
+          dv.status = null;
+          cx.notify();
+        }
+      });
+      return;
+    }
+    if (action === "agent" && !dv.busy) {
+      const sp = spaces().find(s => s.active);
+      const tids = new Set((sp?.tabs ?? []).map(t => t.id));
+      const p0 = panes().find(x => x.terminal && tids.has(x.tab));
+      if (!p0) { notify({ title: "请先在当前 Space 打开一个终端", level: "info" }); return; }
+      dv.busy = "agent";
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          const p = dv.preview, name = d.name, loc = d.on ? `on machine "${d.on}"` : "on this computer";
+          const out = [`[docview] ${name}`, `file: ${d.path} (${loc})`];
+          if (p.kind === "pages") {
+            const what = DV_SLIDES.has(dvExtension(d.path)) ? "slide" : "page";
+            out[0] = `[docview] ${name} — ${what} ${p.page} of ${p.pages}`;
+            out.push(`picture: ${p.path}`);
+            const txt = (await dvPageText(p.pdf, p.page)).slice(0, 3000);
+            if (txt) out.push(`text:\n${txt}`);
+          } else if (p.kind === "sheet") {
+            const sh = p.loaded?.[p.sheet], at = dv.sheet.sel;
+            if (at && sh) {
+              const c = sh.rows[at.row]?.[at.col];
+              out[0] = `[docview] ${name} — sheet "${sh.name}", cell ${dvAddress(at.row, at.col)}`;
+              out.push(`value: ${c?.text ?? "(empty)"}`);
+              if (c?.formula) out.push(`formula: ${c.formula}`);
+            } else {
+              out[0] = `[docview] ${name} — sheet "${p.sheets?.[p.sheet]?.name ?? ""}"`;
+            }
+          }
+          cx.write_to_clipboard(out.join("\n") + "\n");
+          run("pane.focus", { pane: p0.pane });
+          run("terminal.paste");
+        } catch (e) {
+          notify({ title: "Ask agent 失败", body: String(e?.message ?? e), level: "error" });
+        } finally {
+          dv.busy = null;
+          cx.notify();
+        }
+      });
+    }
+  }
+
+  docViewKey(d, e, cx) {
+    const dv = d?.dv, p = dv?.preview;
+    if (!dv || !p || p.state !== "ready") return false;
+    if (e.modifiers?.platform || e.modifiers?.control || e.modifiers?.alt) return false;
+    if (p.kind === "sheet") {
+      if (e.key === "escape" && dv.sheet.sel) { dv.sheet.sel = null; cx.stop_propagation(); cx.notify(); return true; }
+      const step = { left: [0, -1], right: [0, 1], up: [-1, 0], down: [1, 0], pageup: [-20, 0], pagedown: [20, 0], tab: [0, 1], enter: [1, 0] }[e.key];
+      const sh = step && p.loaded?.[p.sheet];
+      if (sh) { cx.stop_propagation(); dv.sheet.move(sh, ...step); cx.notify(); return true; }
+      return false;
+    }
+    if (p.kind === "pages" || p.kind === "image") {
+      if (e.key === "=" || e.key === "+") { cx.stop_propagation(); dv.viewer.stepZoom(1, cx); return true; }
+      if (e.key === "-") { cx.stop_propagation(); dv.viewer.stepZoom(-1, cx); return true; }
+      if (e.key === "0") { cx.stop_propagation(); dv.viewer.view = null; cx.notify(); return true; }
+    }
+    if (p.kind === "pages") {
+      const t = this.docViewTargetPage(d);
+      const pg = { left: t - 1, up: t - 1, pageup: t - 1, right: t + 1, down: t + 1, pagedown: t + 1, space: t + 1, home: 1, end: p.pages }[e.key];
+      if (pg != null) { cx.stop_propagation(); this.goDocViewPage(d, pg, cx); return true; }
+    }
+    return false;
+  }
+
+  resolveOwnTab(allowBind = false) {
+    const allPanes = panes() ?? [];
+    const liveTabIds = new Set(allPanes.filter(p => p.mod === MOD && p.tab).map(p => p.tab));
+    for (const k of Array.from(liveFileEditorTabs.keys())) {
+      if (!liveTabIds.has(k)) liveFileEditorTabs.delete(k);
+    }
+    const res = resolveFileEditorTab({
+      currentTabId: this.tab,
+      currentSpaceId: this.spaceId,
+      initWorkspace: this.initWorkspace,
+      allPanes,
+      allSpaces: spaces() ?? [],
+      focusedInfo: focused(),
+      claimedTabs: Object.fromEntries(liveFileEditorTabs.entries()),
+      ownEditorId: this.editor,
+      allowBind,
+      modName: MOD,
+    });
+    if (res.tabId && res.tabId !== this.tab) {
+      if (this.tab && liveFileEditorTabs.get(this.tab) === this.editor) liveFileEditorTabs.delete(this.tab);
+      this.tab = res.tabId;
+      liveFileEditorTabs.set(res.tabId, this.editor);
+    }
+    if (res.spaceId && res.spaceId !== this.spaceId) {
+      this.spaceId = res.spaceId;
+    }
+    return res;
+  }
+
+  scheduleEmbeddedWebViewSync(cx, forceOpen = false) {
+    if (checking() || this.disposed) return;
+    try {
+      const vp = globalThis.window?.viewport_size?.();
+      if (vp && vp.width > 0 && vp.height > 0) this.wvLastViewport = vp;
+      const ap = globalThis.window?.appearance?.();
+      if (ap) this.wvLastAppearance = ap;
+    } catch {}
+    const { isHostTabActive } = this.resolveOwnTab(Boolean(this._renderedOnce));
+    const curDoc = this.doc(this.cur);
+    const hasActiveHtmlDoc = Boolean(curDoc && !curDoc.of && curDoc.workspaceKind === "native-html" && !curDoc.hibernated);
+    const isHtmlSourceMode = Boolean(curDoc?.wvSourceMode);
+    const modalOpen = Boolean(shared("herdr.modalOpen") || this.closing);
+    const two = this.sides.length > 1;
+    const down = this.split?.dir === "down";
+    const ratio = this.split?.ratio ?? 0.5;
+    const sideIdx = this.sides.indexOf(this.cur);
+    const sideOffsetX = (two && !down && sideIdx === 1) ? (this.size?.width ?? 0) * ratio : 0;
+
+    const rect = hasActiveHtmlDoc
+      ? computeEmbeddedHtmlRect({
+          exactBounds: this.wvExactBounds,
+          stageSize: this.wvStageSize,
+          viewport: this.wvLastViewport,
+          layoutRoot: layout(),
+          uiZoom: Number(settings()?.zoom) || 1,
+          sideOffsetX,
+          bottomStatusPx: 24,
+        })
+      : null;
+
+    const visible = shouldShowEmbeddedWebView({
+      isHostTabActive,
+      hasActiveHtmlDoc,
+      isHtmlSourceMode,
+      appVisible: app()?.visible !== false,
+      modalOpen,
+      hasOverlay: false,
+      hasValidRect: Boolean(rect),
+    });
+
+    if (hasActiveHtmlDoc && !curDoc.wvTabId) {
+      curDoc.wvTabId = `fe-wv-${this.spaceId || "local"}-${curDoc.n}`;
+    }
+    const tid = visible ? curDoc.wvTabId : (this.wvLastTabId || curDoc?.wvTabId || null);
+    const sig = embeddedWebViewSignature(rect, visible, tid, this.wvLastAppearance);
+    if (!forceOpen && sig === this.wvLastSig && (!visible || (curDoc?.wvOpened && this.wvLastTabId === tid))) return;
+
+    this.wvPendingSync = {
+      doc: curDoc,
+      tid,
+      path: curDoc?.path || "",
+      rect,
+      visible,
+      appearance: this.wvLastAppearance,
+      forceOpen,
+      sig,
+    };
+    if (this.wvSyncInFlight) return;
+    this.flushEmbeddedWebViewSync(cx);
+  }
+
+  flushEmbeddedWebViewSync(cx) {
+    if (this.wvSyncInFlight || !this.wvPendingSync || this.disposed) return;
+    this.wvSyncInFlight = true;
+    cx.spawn(async (cx) => {
+      const sleepFn = (ms) => cx.sleep(ms);
+      try {
+        while (this.wvPendingSync && !this.disposed) {
+          const job = this.wvPendingSync;
+          this.wvPendingSync = null;
+          const safeRect = job.rect || { x: 0, y: 0, w: 100, h: 100, vpW: 1280, vpH: 800 };
+          const plan = planHtmlSwitchSync({
+            prevTabId: this.wvLastTabId,
+            nextTabId: job.visible ? job.tid : null,
+            visible: job.visible,
+          });
+          let ok = true;
+          for (const stepOp of plan) {
+            if (this.disposed) break;
+            if (stepOp.op === "hide") {
+              await wvSync(stepOp.tabId, safeRect, false, job.appearance, sleepFn).catch(() => {});
+              if (this.wvLastTabId === stepOp.tabId) this.wvLastTabId = null;
+            } else if (stepOp.op === "show") {
+              // Drop stale activation if user already switched to another tab while previous IPC ran
+              if (this.wvPendingSync) { ok = false; break; }
+              const curNow = this.doc(this.cur);
+              if (!curNow || curNow.wvTabId !== stepOp.tabId || curNow.hibernated || curNow.wvSourceMode) {
+                ok = false;
+                break;
+              }
+              try {
+                let res;
+                const readRoot = this.root && job.path && job.path.startsWith(`${this.root.replace(/\/+$/, "")}/`) ? this.root : null;
+                if (!job.doc?.wvOpened || job.forceOpen) {
+                  res = await wvOpen(stepOp.tabId, job.path, job.rect, true, job.appearance, job.forceOpen, sleepFn, readRoot);
+                  if (job.doc) job.doc.wvOpened = true;
+                } else {
+                  res = await wvSync(stepOp.tabId, job.rect, true, job.appearance, sleepFn);
+                  if (needsHtmlReopenFromSync(res, stepOp.tabId)) {
+                    res = await wvOpen(stepOp.tabId, job.path, job.rect, true, job.appearance, false, sleepFn, readRoot);
+                    if (job.doc) job.doc.wvOpened = true;
+                  }
+                }
+                if (job.doc) {
+                  job.doc.wvError = null;
+                  if (Number.isFinite(Number(res?.zoom)) && Number(res.zoom) > 0) {
+                    job.doc.wvZoom = Number(res.zoom);
+                  }
+                }
+                this.wvLastTabId = stepOp.tabId;
+                this.wvLastHeartbeatAt = Date.now();
+              } catch (err) {
+                const msg = String(err?.message ?? err ?? "原生 WebView 渲染失败");
+                console.log(`${MOD}: webview sync failed (${stepOp.tabId}): ${msg}`);
+                if (job.doc) {
+                  job.doc.wvOpened = false;
+                  job.doc.wvError = msg;
+                }
+                this.wvLastSig = "";
+                ok = false;
+                cx.notify();
+              }
+            }
+          }
+          if (ok) this.wvLastSig = job.sig;
+        }
+      } finally {
+        this.wvSyncInFlight = false;
+        if (this.wvPendingSync && !this.disposed) this.flushEmbeddedWebViewSync(cx);
+      }
+    });
+  }
+
+  // Periodic 1.2s heartbeat (`GET /state?tabId=...`) keeps `herdr-webview.swift`'s 8.0s failsafe
+  // alive while an embedded HTML tab is open and detects daemon restart/slot loss immediately.
+  tickEmbeddedWebViewHeartbeat(cx) {
+    if (this.disposed || this.wvSyncInFlight || this.wvHeartbeatInFlight) return;
+    const tid = this.wvLastTabId;
+    const curDoc = this.doc(this.cur);
+    const active = Boolean(tid && curDoc && curDoc.wvTabId === tid && !curDoc.hibernated && !curDoc.wvSourceMode);
+    const now = Date.now();
+    if (!shouldSendWebViewHeartbeat({
+      visible: active,
+      activeTabId: tid,
+      lastHeartbeatAt: this.wvLastHeartbeatAt,
+      now,
+      intervalMs: WV_HEARTBEAT_INTERVAL_MS,
+    })) return;
+    this.wvHeartbeatInFlight = true;
+    this.wvLastHeartbeatAt = now;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await wvState(tid, (ms) => cx.sleep(ms));
+        if (this.disposed || this.wvLastTabId !== tid) return;
+        if (needsHtmlReopenFromSync(res, tid)) {
+          if (curDoc && curDoc.wvTabId === tid) curDoc.wvOpened = false;
+          this.wvLastSig = "";
+          this.scheduleEmbeddedWebViewSync(cx, true);
+        } else if (curDoc && curDoc.wvTabId === tid && Number.isFinite(Number(res?.zoom)) && Number(res.zoom) > 0) {
+          const z = Number(res.zoom);
+          if (Math.abs((curDoc.wvZoom || 1) - z) > 0.005) {
+            curDoc.wvZoom = z;
+            cx.notify();
+          }
+        }
+      } catch {
+        // Daemon likely exited/restarted; force re-sync on next tick so it auto-recovers
+        if (!this.disposed && this.wvLastTabId === tid) {
+          if (curDoc && curDoc.wvTabId === tid) curDoc.wvOpened = false;
+          this.wvLastSig = "";
+        }
+      } finally {
+        this.wvHeartbeatInFlight = false;
       }
     });
   }
@@ -563,7 +1439,7 @@ export default class FileEditor extends View {
   // Reads the file again: a change made elsewhere is shown at once when nothing is unsaved
   // here, and asked about when something is.
   look(d, cx) {
-    if (!d) return;
+    if (!d || d.hibernated || d.workspaceKind === "docview" || (d.workspaceKind === "native-html" && !d.wvSourceMode)) return;
     // A page beside has no file of its own: its text's is the one to read.
     if (d.of) return this.look(d.of, cx);
     if (previews.binary(d.kind)) return this.refreshPreview(d, cx);
@@ -728,7 +1604,6 @@ export default class FileEditor extends View {
   loadCsv(d) {
     const src = d.fullText ?? (d.readonly && !d.dirty && d.base ? d.base : d.text) ?? "";
     if (!src || (d.csv?.text === src && d.csv.page === d.csvPage && d.csv.columnPage === d.csvColumnPage)) return;
-    d.csvScroll ??= VirtualListScrollHandle.new();
     let result = previews.csv(src, d.csvPage, d.csvColumnPage);
     const lastRowPage = Math.max(0, Math.ceil(result.rowCount / previews.CSV_ROWS) - 1);
     const lastColumnPage = Math.max(0, Math.ceil(result.columns / previews.CSV_COLS) - 1);
@@ -828,7 +1703,7 @@ export default class FileEditor extends View {
   // lines that differ from it are marked. A file git doesn't have, in a repository or outside
   // one, has no marks. Only whole files: one cut short would differ in its end.
   head(d, cx) {
-    if (!d?.state || d.readonly || d.heading || Date.now() - d.headAt < HEAD_EVERY) return;
+    if (!d?.state || d.hibernated || d.workspaceKind === "docview" || (d.workspaceKind === "native-html" && !d.wvSourceMode) || d.readonly || d.heading || Date.now() - d.headAt < HEAD_EVERY) return;
     d.heading = true; d.headAt = Date.now();
     const path = d.path, here = () => this.docs.includes(d) && d.path === path;
     const git = (...args) => exec("git", args, { cwd: path.slice(0, path.lastIndexOf("/")) || "/", on: d.on, timeout: 10000 });
@@ -953,7 +1828,7 @@ export default class FileEditor extends View {
         else notify({ title: `Couldn't save “${d.name}”`, body: String(e?.message ?? e), level: "error" });
       } finally {
         d.saving = false;
-        if (!d.dirty && this.closing?.files.includes(d)) this.advanceClose();
+        if (!d.dirty && this.closing?.files.includes(d)) this.advanceClose(null, cx);
         cx.notify();
       }
     });
@@ -961,14 +1836,14 @@ export default class FileEditor extends View {
 
   // Clean tabs close together. Ask about each remaining file before closing it. The files
   // are of one side.
-  closeFiles(files, preferred, bulk) {
+  closeFiles(files, preferred, bulk, cx = null) {
     if (!files.length) return;
     const side = files[0].side, active = this.doc(side);
     this.closing = { side, files, bulk, back: files.includes(active) ? preferred : active };
-    this.advanceClose();
+    this.advanceClose(null, cx);
   }
 
-  advanceClose(discard = null) {
+  advanceClose(discard = null, cx = null) {
     const closing = this.closing;
     const gone = new Set(closing.files.filter(d => !d.saving && (!d.dirty || d === discard)));
     const was = this.fronts();
@@ -976,7 +1851,7 @@ export default class FileEditor extends View {
     closing.files = closing.files.filter(d => !gone.has(d));
     if (closing.files.length) closing.side.active = closing.files[0].id;
     else this.closing = null;
-    this.resettle(was);
+    this.resettle(was, cx);
     this.store();
     if (gone.size && !this.docs.length && !this.closing) this.leave();
   }
@@ -1013,13 +1888,12 @@ export default class FileEditor extends View {
     this.split = null;
     if (this.cur === empty) this.cur = this.sides[0];
     if (this.closing?.side === empty) this.closing = null;
-    empty.query?.release();
-    empty.to?.release();
+    this.releaseSideHandles(empty);
   }
 
   // After tabs went or changed sides: an empty side goes, and a side that shows another file
-  // than in `was` (fronts()) finds again and looks at it. The keyboard follows when any did.
-  resettle(was) {
+  // than in `was` (fronts()) finds again, hydrates if hibernated, scrolls tab into view, and looks at it.
+  resettle(was, cx = null) {
     this.settle();
     let moved = this.sides.length !== was.size;
     for (const side of this.sides) {
@@ -1027,7 +1901,19 @@ export default class FileEditor extends View {
       if (now === was.get(side)) continue;
       moved = true;
       this.found(side);
-      if (now) now.needsLook = true;
+      if (now) {
+        now.lastActiveAt = ++this.lruSeq;
+        if (cx && (now.hibernated || now.docNeedsUpgrade || (now.workspaceKind === "docview" && !now.dv))) {
+          this.hydrateDoc(now, cx, { show: true });
+        } else {
+          now.needsLook = true;
+        }
+        this.scrollActiveTabIntoView(side);
+      }
+    }
+    if (cx && moved) {
+      this.enforceLruBudget(cx);
+      this.scheduleEmbeddedWebViewSync(cx);
     }
     if (moved) this.focus();
   }
@@ -1072,7 +1958,7 @@ export default class FileEditor extends View {
       from.active = page.id;
     }
     this.cur = to;
-    this.resettle(was);
+    this.resettle(was, cx);
     this.focus();
     this.store();
   }
@@ -1120,14 +2006,11 @@ export default class FileEditor extends View {
       to.active = pageOf(d.id);
       this.refreshMarkdown(d, cx);
     }
-    this.resettle(was);
+    this.resettle(was, cx);
     this.store();
   }
 
-  // The last file tab closed: the pane goes with it, as an editor group does in VS Code. Not
-  // when it is its Herdr tab's only pane, since closing that pane would close the tab.
   leave() {
-    if (this.standalone && this.ownTab) { run("tab.close", { id: this.ownTab }); return; }
     const here = panes().filter(p => p.tab === this.tab);
     const me = here.find(p => p.mod === MOD);
     if (me && here.length > 1) run("pane.close", { pane: me.pane });
@@ -1137,9 +2020,16 @@ export default class FileEditor extends View {
     const source = d.of ?? d;
     if (!d.of || !source.preview) this.clearMarkdown(source);
     d.state?.release();
-    d.csvScroll?.release();
     d.csvEdit?.state?.release?.();
     previews.discard(d.media?.dir);
+    this.releaseDocViewSession(d);
+    if (d.wvTabId) {
+      const id = d.wvTabId;
+      d.wvTabId = null;
+      d.wvOpened = false;
+      if (this.wvLastTabId === id) this.wvLastTabId = null;
+      wvClose(id);
+    }
   }
 
   cancelClose() {
@@ -1159,7 +2049,18 @@ export default class FileEditor extends View {
   }
 
   tabAction(action, d, cx) {
+    if (action === "hibernate-bg") return this.hibernateAllBackground(cx);
+    if (action === "close-hibernated") {
+      const side = d?.side ?? this.cur;
+      const targets = planTabManagerAction(this.of(side), { activeId: side.active, action: "close-hibernated" });
+      if (targets.length) {
+        this.closeFiles(targets, this.doc(side), true, cx);
+        notify({ title: "Files 工作区", body: `已关闭 ${targets.length} 个已休眠的干净标签`, level: "info", timeout: 2200 });
+      }
+      return;
+    }
     if (!d) return;
+    if (action === "select") { this.show(d, cx); return; }
     // What it asks, it asks on the tab's side: the keyboard goes there.
     this.enter(d.side);
     if (action === "reveal-in-files") return this.revealInFiles(d);
@@ -1175,14 +2076,14 @@ export default class FileEditor extends View {
       this.place(d);
       if (d.pinned && this.closing?.bulk && this.closing.files.includes(d)) {
         this.closing.files = this.closing.files.filter(o => o !== d);
-        this.advanceClose();
+        this.advanceClose(null, cx);
         return;
       }
       this.store();
       return;
     }
     this.finishCsv(this.doc(d.side), cx);
-    this.closeFiles(this.closeTargets(action, d), action === "close-others" || action === "close-right" ? d : null, action !== "close");
+    this.closeFiles(this.closeTargets(action, d), action === "close-others" || action === "close-right" ? d : null, action !== "close", cx);
   }
 
   // Back from the preview to the text, at `range` when there is one: selected and in sight. The
@@ -1338,16 +2239,31 @@ export default class FileEditor extends View {
 
   revealInFiles(d) {
     if (!d?.path) return;
+    const root = layout();
+    const findById = (node, id) => {
+      if (!node || typeof node !== "object") return null;
+      if (node.id === id) return node;
+      for (const child of node.children ?? []) {
+        const hit = findById(child, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const widePanel = findById(root, "wide-files-panel");
+    setShared("file-explorer.reveal", { tab: this.tab || focused()?.tab || null, path: d.path, on: d.on ?? null, at: Date.now() });
+    if (widePanel && !widePanel.hidden) {
+      run("layout.select", { stack: "wide-files-body", child: "wide-files" });
+      return;
+    }
     const find = (node) => {
-      if (node?.content?.mod === "file-explorer") return [node];
+      if (node?.content?.mod === "file-explorer" && !node?.content?.props?.wideDock) return [node];
       for (const child of node?.children ?? []) {
         const path = find(child);
         if (path) return [node, ...path];
       }
     };
-    const path = find(layout());
+    const path = find(root);
     if (!path) return notify({ title: "This layout has no File Explorer panel" });
-    setShared("file-explorer.reveal", { tab: this.tab || this.ownTab || focused()?.tab || null, path: d.path, on: d.on ?? null, at: Date.now() });
     for (let i = 0; i < path.length; i++) {
       const node = path[i];
       if (node.type === "stack") run("layout.select", { stack: node.id, child: path[i + 1].id });
@@ -1484,15 +2400,53 @@ export default class FileEditor extends View {
       });
     }
     const o = shared(OPEN);
-    if (o && o.tab === this.tab && o.at !== this.seen.open && typeof o.path === "string") {
+    if (o && (o.tab === this.tab || (this.spaceId && o.space === this.spaceId)) && o.at !== this.seen.open && typeof o.path === "string") {
       this.seen.open = o.at;
-      // Begun in the draw: it waits one step, or what it starts (a timer, a draw) is refused.
       cx.spawn(async cx => {
         await step(cx);
         if (shared(OPEN)?.at === o.at) setShared(OPEN, null);
-        if (Date.now() - o.at < FRESH) this.load({ path: o.path, on: o.on ?? null, select: o.select ?? null, temporary: o.temporary === true, aside: o.aside === true }, cx);
+        if (Date.now() - o.at < FRESH) {
+          this.load({
+            path: o.path, on: o.on ?? null, select: o.select ?? null,
+            temporary: o.temporary === true, aside: o.aside === true, forceEditor: Boolean(o.forceEditor),
+          }, cx);
+        }
         cx.notify();
       });
+    }
+    const q = shared(OPEN_QUEUE);
+    if (Array.isArray(q) && q.length > 0 && this.spaceId && !this._drainingQueue) {
+      const mine = q.filter(item => item && item.space === this.spaceId && typeof item.path === "string");
+      if (mine.length > 0) {
+        this._drainingQueue = true;
+        cx.spawn(async cx => {
+          try {
+            await step(cx);
+            const curQ = shared(OPEN_QUEUE);
+            if (!Array.isArray(curQ)) return;
+            const take = [];
+            const rest = [];
+            const now = Date.now();
+            for (const item of curQ) {
+              if (item && item.space === this.spaceId && typeof item.path === "string" && now - (item.at || 0) < FRESH) take.push(item);
+              else if (item && now - (item.at || 0) < FRESH) rest.push(item);
+            }
+            setShared(OPEN_QUEUE, rest.length ? rest : null);
+            for (let i = 0; i < take.length; i++) {
+              const item = take[i];
+              const isLast = i === take.length - 1;
+              this.load({
+                path: item.path, on: item.on ?? null, select: item.select ?? null,
+                forceEditor: Boolean(item.forceEditor),
+                lazyRestore: !isLast,
+              }, cx, isLast);
+            }
+            cx.notify();
+          } finally {
+            this._drainingQueue = false;
+          }
+        });
+      }
     }
     const m = shared(MOVED);
     if (m && m.at > this.seen.moved && typeof m.from === "string" && typeof m.to === "string") {
@@ -1563,14 +2517,72 @@ export default class FileEditor extends View {
     setShared(SHOWN, all);
   }
 
+  scrollActiveTabIntoView(side = this.cur) {
+    if (!side?.tabsScroll || !side.active) return;
+    const idx = this.of(side).findIndex(d => d.id === side.active);
+    if (idx >= 0) side.tabsScroll.scroll_to_item(idx);
+  }
+
+  stepTabStrip(side, dir, cx, stepItems = 3) {
+    const mine = this.of(side);
+    if (!mine.length || !side?.tabsScroll) return;
+    const activeIndex = Math.max(0, mine.findIndex(d => d.id === side.active));
+    const off = side.tabsScroll.offset?.() ?? { x: 0 };
+    const vp = side.tabsScroll.viewport_size?.() ?? { width: 0 };
+    const cs = side.tabsScroll.content_size?.() ?? { width: 0 };
+    const target = computeTabStripScrollTarget({
+      count: mine.length,
+      activeIndex,
+      offsetX: off.x,
+      viewportW: vp.width,
+      contentW: cs.width,
+      dir,
+      stepItems,
+    });
+    if (target >= 0) {
+      side.tabsScroll.scroll_to_item(target);
+      cx?.notify?.();
+    }
+  }
+
+  scrollTabStrip(side, e, cx) {
+    const dx = Number(e?.delta?.x) || 0, dy = Number(e?.delta?.y) || 0;
+    // Preserve native 120 FPS GPUI horizontal trackpad scrolling; only translate pure vertical mouse-wheel
+    if (Math.abs(dx) >= Math.abs(dy) || Math.abs(dy) < 0.5) return;
+    const now = Date.now();
+    if (now - (side._tabWheelAt ?? 0) < 40) return;
+    side._tabWheelAt = now;
+    this.stepTabStrip(side, dy < 0 ? 1 : -1, cx, 2);
+  }
+
   // Shows the open file `o`: a tab of the strip clicked, or a mouse's back or forward button.
   show(o, cx) {
     const side = o.side;
-    if (this.doc(side) !== o) this.finishCsv(this.doc(side), cx);
+    const prev = this.doc(side);
+    if (prev && prev !== o) {
+      this.finishCsv(prev, cx);
+      // Cancel unfinished background DocView upgrade when switching away so stale /open fetches
+      // do not saturate Herdr's host task limit; switching back seamlessly resumes exact rendering.
+      if (prev.workspaceKind === "docview" && prev.dv && (prev.docview?.state === "loading" || (prev.docview?.fast && prev.docview?.upgrading && !prev.dv.exactBackup))) {
+        prev.dv.token++;
+        prev.dv.upgradingInFlight = false;
+        prev.docNeedsUpgrade = true;
+      }
+    }
     side.active = o.id;
+    o.lastActiveAt = ++this.lruSeq;
     this.enter(side);
+    this.scrollActiveTabIntoView(side);
+    const stuckDvUpgrade = Boolean(o.workspaceKind === "docview" && o.dv && o.docview?.fast && !o.dv.exactBackup && !o.dv.upgradingInFlight);
+    if (o.hibernated || o.docNeedsUpgrade || stuckDvUpgrade || (o.workspaceKind === "docview" && (!o.dv || (o.docview?.state === "loading" && !o.dv.upgradingInFlight)))) {
+      this.hydrateDoc(o, cx, { show: true });
+    }
     this.found(side);
-    this.focus(); this.look(o, cx); this.head(o, cx); this.store();
+    this.focus();
+    if (o.workspaceKind === "text") { this.look(o, cx); this.head(o, cx); }
+    this.enforceLruBudget(cx);
+    this.scheduleEmbeddedWebViewSync(cx);
+    this.stash(cx);
   }
 
   // The tab of `side` before (`by` -1) or after (1) the one shown, not going round.
@@ -1646,43 +2658,154 @@ export default class FileEditor extends View {
       .child(label);
   }
 
-  // A side's row of tabs, with its buttons (acts()) beside them: `acts` is empty when they
-  // have a row of their own. With two sides, the tab shown on the side the keyboard is not on
-  // is drawn fainter.
-  strip(t, side, acts) {
+  openTabListMenu(side) {
+    const mine = this.of(side);
+    if (!mine.length) return;
+    const labels = this.labels ??= edit.tabLabels(this.docs.filter(o => !o.of));
+    const activeDoc = this.doc(side) ?? mine[0];
+    const items = mine.map(o => {
+      const src = o.of ?? o;
+      return {
+        tab: o.n,
+        label: labels.get(src.id) ?? src.name,
+        path: o.on ? `${o.on}: ${o.path}` : o.path,
+        active: o.id === side.active,
+        dirty: Boolean(o.dirty || o.csvEdit?.changed),
+        pinned: Boolean(o.pinned),
+        hibernated: Boolean(o.hibernated),
+        badge: o.of ? "MD" : o.workspaceKind === "docview" ? "DOC" : o.workspaceKind === "native-html" ? "WEB" : null,
+      };
+    });
+    const hibernatedClosable = planTabManagerAction(mine, { activeId: side.active, action: "close-hibernated" }).length;
+    const height = Math.min(440, Math.max(112, items.length * 30 + 68));
+    openOverlay({
+      mod: MOD, kind: "popup", width: 320, height,
+      props: {
+        tabList: {
+          editor: this.editor,
+          activeTab: activeDoc?.n ?? null,
+          hibernatedClosable,
+          items,
+        },
+      },
+    });
+  }
+
+  renderTabListMenu() {
+    const t = theme();
+    const { editor, activeTab, hibernatedClosable, items } = this.tabList;
+    const send = (name, tab = activeTab) => {
+      closeOverlay(props().overlay);
+      setShared(TAB_ACTION, { editor, tab, name });
+    };
+    const footerBtn = (id, label, on, fn) => h_flex().id(id).h(22).px(7).flex_none().items_center().rounded(5)
+      .text_size(11).text_color(on ? t.muted : t.dim).opacity(on ? 1 : 0.45)
+      .when(on, el => el.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).on_click(() => fn()))
+      .child(label);
+    return v_flex().id("fe-tab-list").size_full().p(6).gap(4).bg(t.popover).text_size(12.5).track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") closeOverlay(props().overlay);
+        else if (e.key === "enter" && items[this.tabListAt]) send("select", items[this.tabListAt].tab);
+        else if ((e.key === "up" || e.key === "down") && items.length) {
+          this.tabListAt = (this.tabListAt + (e.key === "up" ? -1 : 1) + items.length) % items.length;
+          this.tabListScroll?.scroll_to_item?.(this.tabListAt);
+          cx.notify();
+        } else return;
+        cx.stop_propagation();
+      })
+      .child(h_flex().h(24).px(6).flex_none().items_center().justify_between().text_size(11).text_color(t.dim)
+        .child(`全部打开标签 (${items.length})`)
+        .child("↑↓ 选择 · Enter 跳转"))
+      .child(div().relative().flex_1().min_h(0).w_full()
+        .child(v_flex().id("fe-tablist-scroll").size_full().gap(1).pr(6).overflow_y_scroll().track_scroll(this.tabListScroll)
+          .children(items.map((item, i) => h_flex().id(`fe-tl-${item.tab}`).h(28).px(8).gap(6).flex_none().items_center().rounded(5).cursor_pointer()
+            .text_color(item.active ? t.foreground : item.hibernated ? t.dim : t.muted)
+            .when(i === this.tabListAt || item.active, el => el.bg(i === this.tabListAt ? t.selected : t.hover))
+            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(item.path)
+            .on_click(() => send("select", item.tab))
+            .when(item.pinned, el => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.accent)))
+            .when(Boolean(item.badge), el => el.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3)
+              .bg(tint(item.badge === "WEB" ? t.ansi4 : t.accent, "1c")).text_size(8.5).font_semibold()
+              .text_color(item.badge === "WEB" ? t.ansi4 : t.accent).child(item.badge)))
+            .child(div().flex_1().min_w(0).truncate().child(item.label))
+            .when(item.hibernated, el => el.child(div().flex_none().text_size(10).text_color(t.dim).child("休眠")))
+            .child(h_flex().id(`fe-tl-x-${item.tab}`).size(18).flex_none().items_center().justify_center().rounded(4)
+              .text_size(item.dirty ? 9 : 12).text_color(item.dirty ? t.foreground : t.dim)
+              .hover(s => s.bg(t.raised).text_color(t.foreground))
+              .on_click((_e, cx) => { cx.stop_propagation(); send("close", item.tab); })
+              .child(item.dirty ? "●" : "×")))))
+        .child(Scrollbar.vertical("fe-tablist-scroll").viewport_from_layout().absolute().inset_0()))
+      .child(h_flex().h(28).flex_none().pt(4).gap(4).items_center().border_t(1).border_color(t.border)
+        .child(footerBtn("fe-tl-hib", "释放后台", items.some(x => !x.active && !x.hibernated && !x.dirty), () => send("hibernate-bg")))
+        .child(footerBtn("fe-tl-clhib", `关休眠(${hibernatedClosable})`, hibernatedClosable > 0, () => send("close-hibernated")))
+        .child(div().flex_1())
+        .child(footerBtn("fe-tl-others", "关其他", items.length > 1, () => send("close-others")))
+        .child(footerBtn("fe-tl-all", "关全部", items.some(x => !x.pinned), () => send("close-all"))));
+  }
+
+  // A side's full-width horizontal scrollable tab strip with pinned ‹ / › / tab-manager controls.
+  // File action buttons live in the dedicated `fe-acts-${k}` toolbar row below (zero CLS, 100% tab width).
+  strip(t, side) {
     const labels = this.labels ??= edit.tabLabels(this.docs.filter(o => !o.of));
     const k = side.k, here = side === this.cur;
-    return h_flex().id(`fe-strip-${k}`).h(STRIP).flex_none().pl(6).pr(8).gap(2).items_center().border_b(1).border_color(t.border).bg(t.background)
-      // On the click, not the press: the press gives the keyboard to the pane itself.
+    const mine = this.of(side);
+    const wideTreeOpen = Boolean(this.spaceId && shared(WIDE_TREE_KEY)?.[this.spaceId]);
+    const showTreeToggle = side === this.sides[0] && !wideTreeOpen;
+    // Hoist keys() shortcut lookup ONCE per strip (eliminates O(N) Rust IPC storm on high tab counts!)
+    const closeTip = hint("Close", "close");
+    const dirtyCloseTip = hint("Unsaved · close", "close");
+    const maxTabW = tabChipMaxWidth(mine.length);
+    const tabsId = `fe-tabs-${k}`;
+    const navBtn = (id, label, tip, fn) => h_flex().id(id).h(24).min_w(22).px(5).flex_none().items_center().justify_center()
+      .rounded(5).cursor_pointer().text_size(12).text_color(t.muted)
+      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(tip)
+      .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); })
+      .child(label);
+    return h_flex().id(`fe-strip-${k}`).w_full().min_w(0).h(STRIP).flex_none().pl(6).pr(6).gap(2).items_center().border_b(1).border_color(t.border).bg(t.background)
       .on_click(() => { this.enter(side); this.focus(); })
-      .child(h_flex().id(`fe-tabs-${k}`).flex_1().min_w(0).h_full().gap(2).items_center().overflow_x_scroll()
-        .children(this.of(side).map(o => {
-          const on = o.id === side.active;
-          const dirty = o.dirty || o.csvEdit?.changed;
-          // A page beside is named after its text.
-          const src = o.of ?? o, label = labels.get(src.id) ?? src.name, where = o.on ? `${o.on}: ${o.path}` : o.path;
-          return h_flex().id(`fe-tab-${o.n}`).h(26).flex_none().max_w(220).pl(9).pr(4).gap(6).items_center().rounded(7).cursor_pointer()
-            .text_size(12.5).text_color(on && here ? t.foreground : t.muted)
-            .when(on, el => el.bg(here ? t.selected : t.hover))
-            .when(!on, el => el.hover(s => s.bg(t.hover)))
-            .when(Boolean(this.drag?.moving && this.drag.doc === o), el => el.opacity(0.45))
-            .tooltip(o.of ? `The rendered page of ${where}` : `${o.pinned ? "Pinned · " : ""}${where}`)
-            // A press that then moves is a drag (pointer()): the tab goes to the other side.
-            .on_mouse_down("left", e => { this.drag = { doc: o, x: e.position.x, y: e.position.y, moving: false, zone: null, at: null }; })
-            .on_click((e, cx) => { if (e.click_count === 2) o.temporary = false; this.show(o, cx); cx.notify(); })
-            .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openTabMenu(o); })
-            .when(o.pinned, el => el.child(svg("mods/workspace-chrome/pin.svg").size(12).flex_none().text_color(t.accent)))
-            .when(Boolean(o.of), el => el.child(div().flex_none().text_color(t.dim).child("Preview")))
-            // Herdr bundles Geist Mono's italic face. Its default UI font only has an upright face.
-            .child(div().min_w(0).truncate().when(o.temporary, el => el.font_family("Geist Mono").italic()).child(label))
-            .child(h_flex().id(`fe-shut-${o.n}`).size(18).flex_none().items_center().justify_center().rounded(5)
-              .text_size(dirty ? 9 : 13).text_color(dirty ? t.foreground : t.dim)
-              .hover(s => s.bg(t.raised).text_color(t.foreground))
-              .tooltip(hint(dirty ? "Unsaved · close" : "Close", "close"))
-              .on_click((_e, cx) => { cx.stop_propagation(); this.tabAction("close", o, cx); cx.notify(); })
-              .child(dirty ? "●" : "×"));
-        })))
-      .children(acts);
+      .when(showTreeToggle, el => el.child(h_flex().id(`fe-tree-expand-${k}`).h(24).px(6).mr(2).flex_none().items_center().rounded(6).cursor_pointer()
+        .text_size(11).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("展开左侧宽屏目录树（宽屏工作台）")
+        .on_click((_e, cx) => { cx.stop_propagation(); run("tabs-names.open-files-wide"); })
+        .child("◧")))
+      .child(div().relative().flex_1().min_w(0).h_full()
+        .child(h_flex().id(tabsId).size_full().gap(2).pr(4).items_center().justify_start()
+          .overflow_x_scroll().track_scroll(side.tabsScroll)
+          .on_scroll_wheel((e, cx) => this.scrollTabStrip(side, e, cx))
+          .children(mine.map(o => {
+            const on = o.id === side.active;
+            const dirty = o.dirty || o.csvEdit?.changed;
+            const src = o.of ?? o, label = labels.get(src.id) ?? src.name, where = o.on ? `${o.on}: ${o.path}` : o.path;
+            const badge = o.workspaceKind === "docview" ? "DOC" : o.workspaceKind === "native-html" ? "WEB" : null;
+            return h_flex().id(`fe-tab-${o.n}`).h(26).flex_none().max_w(maxTabW).pl(8).pr(4).gap(5).items_center().rounded(7).cursor_pointer()
+              .text_size(12.5).text_color(on && here ? t.foreground : (o.hibernated ? t.dim : t.muted))
+              .when(on, el => el.bg(here ? t.selected : t.hover))
+              .when(!on, el => el.hover(s => s.bg(t.hover)))
+              .when(Boolean(this.drag?.moving && this.drag.doc === o), el => el.opacity(0.45))
+              .tooltip(o.of ? `The rendered page of ${where}` : `${o.pinned ? "Pinned · " : ""}${o.hibernated ? "已休眠释放内存（点击秒恢复）· " : ""}${where}`)
+              .on_mouse_down("left", e => { this.drag = { doc: o, x: e.position.x, y: e.position.y, moving: false, zone: null, at: null }; })
+              .on_click((e, cx) => { if (e.click_count === 2) o.temporary = false; this.show(o, cx); cx.notify(); })
+              .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openTabMenu(o); })
+              .when(o.pinned, el => el.child(svg("mods/workspace-chrome/pin.svg").size(12).flex_none().text_color(t.accent)))
+              .when(Boolean(o.of), el => el.child(div().flex_none().text_color(t.dim).child("Preview")))
+              .when(Boolean(badge && !o.of), el => el.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(tint(badge === "WEB" ? t.ansi4 : t.accent, "1c")).text_size(8.5).font_semibold().text_color(badge === "WEB" ? t.ansi4 : t.accent).child(badge)))
+              .child(div().min_w(0).truncate().when(o.temporary, el => el.font_family("Geist Mono").italic()).child(label))
+              .child(h_flex().id(`fe-shut-${o.n}`).size(18).flex_none().items_center().justify_center().rounded(5)
+                .text_size(dirty ? 9 : 13).text_color(dirty ? t.foreground : t.dim)
+                .hover(s => s.bg(t.raised).text_color(t.foreground))
+                .tooltip(dirty ? dirtyCloseTip : closeTip)
+                .on_click((_e, cx) => { cx.stop_propagation(); this.tabAction("close", o, cx); cx.notify(); })
+                .child(dirty ? "●" : "×"));
+          })))
+        .when(mine.length > 1, el => el.child(
+          Scrollbar.horizontal(tabsId).viewport_from_layout().absolute().bottom(0).left(0).right(0).h(5))))
+      .when(mine.length > 1, el => el
+        .child(div().w(1).h(16).mx(1).flex_none().bg(t.border))
+        .child(navBtn(`fe-tabs-prev-${k}`, "‹", "向左滚动标签栏", (cx) => this.stepTabStrip(side, -1, cx)))
+        .child(navBtn(`fe-tabs-next-${k}`, "›", "向右滚动标签栏", (cx) => this.stepTabStrip(side, 1, cx)))
+        .child(navBtn(`fe-tabs-all-${k}`, `${mine.length} ▾`, "查看并管理全部已打开标签", () => this.openTabListMenu(side))));
   }
 
   // The buttons of the file `side` shows: beside its tabs, or under them when the side is narrow.
@@ -1697,9 +2820,9 @@ export default class FileEditor extends View {
       out.push(this.button(t, `fe-copy-rel-${k}`, "相对路径", "复制相对于当前项目目录的路径", does("copy-rel-path")));
       out.push(this.button(t, `fe-open-ext-${k}`, "外部打开", `用系统默认软件打开 ${d.name}`, does("open-external")));
     }
-    if (d?.state) {
+    if (d?.state && !(d.workspaceKind === "native-html" && !d.wvSourceMode)) {
       if (!d.preview) out.push(this.button(t, `fe-wrap-${k}`, "Wrap", hint(d.wrap ? "Long lines wrap: scroll them sideways instead" : "Long lines scroll sideways: wrap them instead", "wrap"), does("wrap"), { on: d.wrap }));
-      if (d.kind) out.push(this.button(t, `fe-preview-${k}`, d.preview ? "Edit" : "Preview", hint(d.preview ? "Back to the text" : "Show it rendered", "preview"), does("preview"), { on: d.preview }));
+      if (d.kind && d.workspaceKind !== "native-html") out.push(this.button(t, `fe-preview-${k}`, d.preview ? "Edit" : "Preview", hint(d.preview ? "Back to the text" : "Show it rendered", "preview"), does("preview"), { on: d.preview }));
       if (d.diff.marks.length > 0 && !d.preview) out.push(this.button(t, `fe-changes-${k}`, `±${d.diff.marks.length}`,
         hint(`${d.diff.marks.length === 1 ? "1 change" : `${d.diff.marks.length} changes`} since the last commit: go to the next`, "next-change"), does("next-change")));
       out.push(this.button(t, `fe-find-${k}`, "Find", hint("Find in this file", "find"), does("find"), { on: side.find.open }));
@@ -1708,16 +2831,32 @@ export default class FileEditor extends View {
         out.push(this.button(t, `fe-save-${k}`, d.saving ? "Saving…" : "Save", hint(dirty ? "Save" : "Nothing to save", "save"), does("save"), { off: !dirty }));
       }
     }
-    if (d?.kind === "html") {
+    if (d?.kind && d.markdown && (d.preview || d.of)) {
+      const curW = resolveMarkdownLayout(this.viewPrefs?.markdownWidth).id;
+      for (const preset of Object.values(MARKDOWN_WIDTH_PRESETS)) {
+        out.push(this.button(t, `fe-md-w-${preset.id}-${k}`, preset.label,
+          `Markdown 阅读篇幅：${preset.label}${preset.maxW ? ` (${preset.maxW}px 居中)` : " (100% 左对齐)"}`,
+          (cx) => this.setViewPref("markdownWidth", preset.id, cx), { on: curW === preset.id }));
+      }
+    }
+    if (d?.workspaceKind === "native-html") {
+      out.push(this.button(t, `fe-html-src-${k}`, d.wvSourceMode ? "🌐 预览" : "</> 源码",
+        d.wvSourceMode ? "切回 120 FPS 原生网页渲染" : "切换到 HTML 源码编辑器", (cx) => {
+          d.wvSourceMode = !d.wvSourceMode;
+          this.wvLastSig = "";
+          if (d.wvSourceMode) {
+            this.scheduleEmbeddedWebViewSync(cx, false);
+            if (!d.state) this.hydrateDoc(d, cx, { show: true });
+          } else {
+            this.scheduleEmbeddedWebViewSync(cx, false);
+          }
+          this.store();
+          cx.notify();
+        }, { on: d.wvSourceMode }));
+    } else if (d?.kind === "html") {
       if (!d.on && !spaces().find(s => s.active)?.machine) {
         out.push(this.button(t, `fe-live-tab-${k}`, "Live Tab",
           "Open this HTML file as a live interactive browser tab in Herdr", does("open-live-tab")));
-        out.push(this.button(t, `fe-annotate-${k}`, "🎯 标注修复",
-          "打开实时网页并挂载元素/截图标注工具条，一键提交给 Agent 修复", (cx) => {
-            this.enter(side);
-            this.command("open-live-tab", cx);
-            cx.spawn(async (cx) => { await cx.sleep(900); run("browser-annotator.attach-active"); });
-          }));
       }
     }
     if (d?.kind === "image" && d.media && !d.mediaError) out.push(this.button(t, `fe-reload-image-${k}`, "Reload",
@@ -1876,7 +3015,7 @@ export default class FileEditor extends View {
     if (!result?.rowCount) return empty(d.readonly ? "Loading CSV preview…" : "This CSV file is empty");
     const firstCol = result.columnPage * previews.CSV_COLS;
     const cols = Math.min(result.columns - firstCol, previews.CSV_COLS);
-    const id = `fe-csv-${d.n}-${result.page}-${result.columnPage}`, first = result.page * previews.CSV_ROWS;
+    const id = `fe-csv-${d.side?.k ?? "a"}`, first = result.page * previews.CSV_ROWS;
     const widths = Array.from({ length: cols }, (_, i) => {
       const width = d.csvWidths?.[firstCol + i];
       return Number.isFinite(width) ? csvWidth(width) : CSV_WIDTH;
@@ -1919,7 +3058,7 @@ export default class FileEditor extends View {
       const zoom = settings().zoom || 1;
       let x = e.local_position.x / zoom - CSV_GUTTER;
       if (x < 0) return;
-      let y = e.local_position.y / zoom + d.csvScroll.offset().y;
+      let y = e.local_position.y / zoom + (d.side?.csvScroll?.offset?.()?.y ?? 0);
       let index = 0;
       while (index < result.rows.length && y >= (sizes?.[index] ?? CSV_ROW)) {
         y -= sizes?.[index] ?? CSV_ROW;
@@ -1972,7 +3111,7 @@ export default class FileEditor extends View {
               .child(v_virtual_list(id, result.rows.length, sizes ?? CSV_ROW,
                 i => String(first + i),
                 range => result.rows.slice(range.start, range.end).map((record, i) => row(record, i + range.start)))
-                .track_scroll(d.csvScroll).flex_1().min_h(0)))))
+                .track_scroll(d.side.csvScroll).flex_1().min_h(0)))))
         .child(Scrollbar.vertical(id).viewport_from_layout().absolute().top(CSV_ROW).right(0).bottom(12)))
       .child(h_flex().h(29).flex_none().items_center().px(8).gap(6).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
         .child(div().flex_1().min_w(0).truncate().child(editing ? "Editing cell · changes are saved with the file" : d.readonly ? "Read-only large CSV preview · drag a column edge to resize" : "Double-click a cell to edit · drag a column edge to resize"))
@@ -1992,9 +3131,16 @@ export default class FileEditor extends View {
     const shown = image(media.asset);
     const viewport = d.side.mediaSize ?? { width: 360, height: 360 };
     const width = media.displayWidth || media.width || 300, height = media.displayHeight || media.height || 150;
-    const scale = Math.min((viewport.width - 24) / width, (viewport.height - 24) / height);
-    const htmlWidth = Math.min(width, Math.max(20, viewport.width - 32));
     const isHtml = d.kind === "html";
+    const imgMode = d.imageZoomMode ?? this.viewPrefs?.imageMode ?? "fit-auto";
+    const imgLayout = computeImageScale(viewport, media, { mode: imgMode, customScale: d.imageZoomScale });
+    const htmlWidth = Math.min(width, Math.max(20, viewport.width - 32));
+    const setImgMode = (mode, customScale, cx) => {
+      d.imageZoomMode = mode;
+      d.imageZoomScale = customScale ?? null;
+      if (mode === "fit-auto" || mode === "actual") this.setViewPref("imageMode", mode, cx);
+      else cx.notify();
+    };
     const body = div().id(`fe-media-frame-${d.side?.k ?? "a"}`).flex_1().min_h(0).min_w(0)
       .on_size_change((size, cx) => {
         const zoom = settings().zoom || 1;
@@ -2006,11 +3152,22 @@ export default class FileEditor extends View {
       .when(isHtml, el => el.overflow_y_scrollbar().px(16).py(16)
         .child(div().w_full().flex().justify_center()
           .child(shown.w(htmlWidth).h(htmlWidth * height / width))))
-      .when(!isHtml, el => el.flex().items_center().justify_center().overflow_hidden()
-        .child(shown.w(Math.max(1, width * scale)).h(Math.max(1, height * scale))));
+      .when(!isHtml && !imgLayout.overflow, el => el.flex().items_center().justify_center().overflow_hidden().p(16)
+        .child(shown.w(imgLayout.width).h(imgLayout.height)))
+      .when(!isHtml && imgLayout.overflow, el => el.overflow_scroll().p(16)
+        .child(div().w(Math.max(viewport.width - 32, imgLayout.width)).min_h(Math.max(viewport.height - 32, imgLayout.height))
+          .flex().items_center().justify_center()
+          .child(shown.w(imgLayout.width).h(imgLayout.height))));
     return v_flex().flex_1().min_h(0)
       .when(d.kind === "pdf", el => el.child(this.pager(t, d, `Page ${media.page} of ${media.pages}`,
         !d.previewJob && media.page > 1, !d.previewJob && media.page < media.pages)))
+      .when(!isHtml && d.kind !== "pdf", el => el.child(h_flex().h(30).flex_none().px(10).gap(4).items_center().border_b(1).border_color(t.border).bg(t.surface)
+        .child(this.button(t, `fe-img-fit-${d.n}`, "自适应", "大图自适应画布，小图按 100% 原尺寸不拉糊", (cx) => setImgMode("fit-auto", null, cx), { on: imgMode === "fit-auto" }))
+        .child(this.button(t, `fe-img-100-${d.n}`, "100%", "100% 原始尺寸", (cx) => setImgMode("actual", null, cx), { on: imgMode === "actual" }))
+        .child(div().flex_1())
+        .child(this.button(t, `fe-img-zo-${d.n}`, "−", "缩小", (cx) => setImgMode("custom", stepZoomPreset(imgLayout.scale, -1, IMAGE_ZOOM_STEPS), cx)))
+        .child(div().px(4).text_size(11.5).text_color(t.muted).child(`${Math.round(imgLayout.scale * 100)}%`))
+        .child(this.button(t, `fe-img-zi-${d.n}`, "+", "放大", (cx) => setImgMode("custom", stepZoomPreset(imgLayout.scale, 1, IMAGE_ZOOM_STEPS), cx)))))
       .when(d.kind === "html", el => el.child(h_flex().h(32).flex_none().px(8).items_center()
         .border_b(1).border_color(t.border).bg(t.surface)
         .child(this.button(t, `fe-refresh-${d.n}`, d.previewJob ? "Rendering…" : "Refresh", "Refresh this HTML snapshot",
@@ -2043,10 +3200,21 @@ export default class FileEditor extends View {
     if (d.dirty || d.csvEdit?.changed) items.push(["Unsaved"]);
     else if (d.readonly) items.push(["Read-only"]);
     if (d.on) items.push(["SSH", "Remote file"]);
+    const mem = summarizeWorkspaceMemory(this.docs);
+    const activeCount = this.sides.filter(s => Boolean(this.doc(s))).length;
+    const canSweep = mem.active > activeCount;
     return h_flex().id(`fe-status-${sideKey}`).h(24).flex_none().min_w(0).px(10).gap(12).items_center().overflow_x_scroll()
       .border_t(1).border_color(t.border).bg(t.surface).text_color(t.muted).text_size(11)
       .children(items.map(([label, description], i) => div().id(`fe-stat-${sideKey}-${i}`).flex_none().whitespace_nowrap()
-        .when(Boolean(description), el => el.tooltip(description)).child(label)));
+        .when(Boolean(description), el => el.tooltip(description)).child(label)))
+      .child(div().flex_1().min_w(0))
+      .child(div().flex_none().whitespace_nowrap().text_size(10.5).text_color(t.dim)
+        .child(`${mem.total} 标签 · ${mem.active} 活跃${mem.hibernated > 0 ? ` · ${mem.hibernated} 已休眠` : ""}`))
+      .when(canSweep, el => el.child(div().id(`fe-sweep-${sideKey}`).flex_none().px(6).h(17).flex().items_center().rounded(4).cursor_pointer()
+        .bg(t.raised).text_size(10).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("释放所有非当前且已保存的后台标签内存（标签不关闭，点击瞬间恢复）")
+        .on_click((_e, cx) => { cx.stop_propagation(); this.hibernateAllBackground(cx); })
+        .child("释放后台")));
   }
 
   // A line that asks about a disk change or a pending close.
@@ -2059,15 +3227,15 @@ export default class FileEditor extends View {
     if (closing) {
       const cancel = act(`fe-n-cancel-${d.n}`, "Cancel", () => this.cancelClose());
       if (d.saving) return row(`Saving “${d.name}”…`, cancel);
-      if (!d.dirty) return row(`Close “${d.name}”?`, cancel, act(`fe-n-close-${d.n}`, "Close", () => this.advanceClose(), true));
-      const discard = act(`fe-n-discard-${d.n}`, "Discard", () => this.advanceClose(d));
+      if (!d.dirty) return row(`Close “${d.name}”?`, cancel, act(`fe-n-close-${d.n}`, "Close", cx => this.advanceClose(null, cx), true));
+      const discard = act(`fe-n-discard-${d.n}`, "Discard", cx => this.advanceClose(d, cx));
       if (!d.state || d.readonly || d.notice === "changed") return row(`“${d.name}” has unsaved changes.`, cancel, discard);
       return row(`“${d.name}” has unsaved changes.`, cancel, discard, act(`fe-n-save-${d.n}`, "Save", cx => this.save(d, cx), true));
     }
     if (d.notice === "changed") return row("This file changed on disk while it was being edited here.",
       act(`fe-n-theirs-${d.n}`, "Load the file", cx => {
         this.take(d, d.disk, cx);
-        if (!d.dirty && this.closing?.files.includes(d)) this.advanceClose();
+        if (!d.dirty && this.closing?.files.includes(d)) this.advanceClose(null, cx);
       }),
       // What is on disk now is what a save may replace.
       act(`fe-n-mine-${d.n}`, "Keep my text", () => { d.base = d.disk; d.disk = null; d.notice = null; d.dirty = d.text !== d.base; this.store(); this.focus(); }, true));
@@ -2155,32 +3323,217 @@ export default class FileEditor extends View {
     cx.spawn(async (cx) => {
       const exists = await exec("test", ["-f", target.path], { on, timeout: 4000 }).then((r) => r.code === 0, () => false);
       if (!exists) { notify({ title: "文件不存在", body: target.path, level: "warning", timeout: 2400 }); return; }
-      if (target.kind === "html" && !on && !sp?.machine) {
-        await openBuiltinWebOrHtml({
-          kind: "html", target: target.path, name: base(target.path) || target.path, space: sp,
-          key: `${sp?.id ?? ""}\nhtml-browser\n${target.path}`,
-          exec, run, setShared, shared, appHome: appHome(), platform: app()?.platform ?? "macos",
-        });
-        return;
-      }
-      if (target.kind === "docview") {
-        const key = `${sp?.id ?? ""}\ndocview\n${on ?? ""}\n${target.path}`;
-        const existing = shared("herdr.fileTabs")?.[key];
-        if (existing && sp?.tabs?.some(t => t.id === existing)) { run("tab.select", { id: existing }); return; }
-        run("tab.new", { name: base(target.path) || target.path, space: sp?.id, mod: "docview", props: { file: target.path, on } });
-        return;
-      }
       const at = target.col ? target.col - 1 : 0;
       const select = target.line ? { line: target.line, start: at, end: at } : null;
-      const key = `${sp?.id ?? ""}\n${MOD}\n${on ?? ""}\n${target.path}`;
-      const existing = shared("herdr.fileTabs")?.[key];
-      if (existing && sp?.tabs?.some(t => t.id === existing)) {
-        if (select) setShared(OPEN, { tab: existing, path: target.path, on, at: Date.now(), select });
-        run("tab.select", { id: existing });
-        return;
-      }
-      run("tab.new", { name: base(target.path) || target.path, space: sp?.id, mod: MOD, props: { file: target.path, on, ...(select ? { select } : {}) } });
+      this.load({ path: target.path, on, select }, cx, true);
+      cx.notify();
     });
+  }
+
+  renderEmbeddedDocView(t, side, d, empty) {
+    if (d.hibernated || !d.dv) {
+      return v_flex().flex_1().min_h(0).relative().child(empty("正在恢复文档…"));
+    }
+    const dv = d.dv;
+    const p = dv.preview;
+    const pfx = String(d.n);
+    const sk = String(side.k);
+    const dvBtn = (id, label, fn, strong = false, tip = null) =>
+      div().id(id).px(8).h(24).flex().items_center().rounded(5).text_size(12).cursor_pointer().flex_none()
+        .when(strong, (el) => el.bg(t.accent).text_color(t.background))
+        .when(!strong, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover)))
+        .when(Boolean(tip), (el) => el.tooltip(tip))
+        .on_click((_e, cx) => fn(cx)).child(label);
+
+    if (!p || p.state === "loading") {
+      return v_flex().flex_1().min_h(0).relative()
+        .child(empty(p?.label || "正在渲染文档…"))
+        .child(dv.viewer.render(false));
+    }
+    if (p.state === "error") {
+      return v_flex().flex_1().min_h(0).items_center().justify_center().gap(10).p(24)
+        .child(div().text_size(12.5).text_color(t.ansi1).child(p.message || "文档预览失败"))
+        .child(h_flex().gap(8)
+          .child(this.button(t, `fe-dv-retry-${pfx}`, "重试", "重新渲染文档", (cx) => this.loadEmbeddedDocView(d, cx, { fresh: true })))
+          .child(this.button(t, `fe-dv-ext-${pfx}`, "外部打开", "用系统默认软件打开", (cx) => this.openExternalFile(d, cx))));
+    }
+    if (p.kind === "markdown" && p.text) {
+      if (dv.mdSrc !== p.text) {
+        dv.mdSrc = p.text;
+        const norm = normalizeMarkdownForPreview(p.text);
+        dv.mdNorm = autolinkMarkdown(norm)?.text ?? norm;
+      }
+      return v_flex().flex_1().min_h(0).overflow_hidden()
+        .child(this.renderMarkdownFrame(t, `fe-dv-md-wrap-${sk}`,
+          TextView.markdown(`fe-dv-md-${pfx}`, dv.mdNorm)
+            .selectable(true)
+            .on_link_click((url, cx) => this.openLinkTarget(url, d, cx))))
+        .when(Boolean(p.fast || dv.exactBackup), (el) => el.child(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
+          .child(div().flex_1().text_color(t.dim).child(p.upgrading && dv.upgradingInFlight ? "Instant Preview · Rendering exact pages…" : "Fast Text Preview"))
+          .when(Boolean(dv.exactBackup), (b) => b.child(dvBtn(`fe-dv-exact-${pfx}`, "Exact Pages", (cx) => this.docViewAct(d, "exact", cx), true)))
+          .when(!dv.exactBackup && !dv.upgradingInFlight, (b) => b.child(dvBtn(`fe-dv-retry-ex-${pfx}`, "加载精确排版", (cx) => this.loadEmbeddedDocView(d, cx, { fresh: false }), true)))
+          .child(dvBtn(`fe-dv-agent-md-${pfx}`, "Ask agent", (cx) => this.docViewAct(d, "agent", cx)))))
+        .child(dv.viewer.render(false));
+    }
+    if (p.kind === "sheet") {
+      const sh = p.loaded?.[p.sheet], at = dv.sheet.sel, cell = at && sh ? sh.rows[at.row]?.[at.col] : null;
+      const multi = (p.sheets?.length ?? 0) > 1;
+      const stepBtn = (id, lbl, on, idx) => div().id(id).w(24).h(22).flex_none().flex().items_center().justify_center().rounded(4).text_size(14)
+        .text_color(on ? t.foreground : t.dim).opacity(on ? 1 : 0.35)
+        .when(on, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.selectDocViewSheet(d, idx, cx))).child(lbl);
+      const tabsId = `fe-dv-sh-tabs-${sk}`;
+      return v_flex().flex_1().min_h(0).overflow_hidden()
+        .child(sh ? dv.sheet.render(sh, t) : div().flex_1().p(14).text_color(t.dim).child("Loading sheet…"))
+        .child(h_flex().id(`fe-dv-sh-bar-${sk}`).h(32).flex_none().w_full().min_w(0).px(6).gap(4).items_center().border_t(1).border_color(t.border).bg(t.surface ?? t.background).text_size(12)
+          .when(multi, (el) => el
+            .child(stepBtn(`fe-dv-sh-prev-${pfx}`, "‹", p.sheet > 0, p.sheet - 1))
+            .child(stepBtn(`fe-dv-sh-next-${pfx}`, "›", p.sheet < p.sheets.length - 1, p.sheet + 1))
+            .child(div().flex_none().px(4).text_size(11).text_color(t.dim).whitespace_nowrap().child(`${p.sheet + 1} / ${p.sheets.length}`)))
+          .child(div().relative().flex_1().min_w(0).h_full()
+            .child(h_flex().id(tabsId).h_full().items_center().justify_start().gap(3).px(4).overflow_x_scroll().track_scroll(side.dvSheetTabsScroll)
+              .children((p.sheets ?? []).map((s, i) => div().id(`fe-dv-sh-tab-${pfx}-${i}`).flex_none().whitespace_nowrap().px(10).h(22).flex().items_center().rounded(5).cursor_pointer()
+                .when(i === p.sheet, (x) => x.bg(t.selected).text_color(t.foreground).font_medium())
+                .when(i !== p.sheet, (x) => x.text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground)))
+                .on_click((_e, cx) => this.selectDocViewSheet(d, i, cx)).child(s.name))))
+            .when(multi, (el) => el.child(Scrollbar.horizontal(tabsId).viewport_from_layout().absolute().bottom(0).left(0).right(0).h(6)))))
+        .child(h_flex().h(32).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
+          .child(div().flex_none().font_semibold().child(at ? dvAddress(at.row, at.col) : `${sh?.rows.length ?? 0} rows`))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(cell ? (cell.formula ? `${cell.text}   ${cell.formula}` : cell.text) : ""))
+          .when(Boolean(dv.status), (el) => el.child(div().flex_none().text_color(t.dim).child(dv.status)))
+          .when(Boolean(cell?.text), (el) => el.child(dvBtn(`fe-dv-copy-cell-${pfx}`, "Copy", (cx) => cx.write_to_clipboard(cell.text))))
+          .when(p.ext !== "csv" && p.ext !== "tsv", (el) => el.child(dvBtn(`fe-dv-pages-${pfx}`, dv.busy === "pages" ? "Converting…" : "Pages", (cx) => this.docViewAct(d, "pages", cx))))
+          .child(dvBtn(`fe-dv-ref-sh-${pfx}`, "↻", (cx) => this.loadEmbeddedDocView(d, cx, { fresh: true }), false, "刷新文档"))
+          .child(dvBtn(`fe-dv-agent-sh-${pfx}`, dv.busy === "agent" ? "Sending…" : "Ask agent", (cx) => this.docViewAct(d, "agent", cx), true)))
+        .child(dv.viewer.render(false));
+    }
+
+    // Full original DocView pages / image viewer (fit-to-canvas + thumbnail strip + pinch/wheel zoom + drag pan)
+    const paged = p.kind === "pages" && p.pages > 1;
+    const target = paged ? this.docViewTargetPage(d) : (p.page || 1);
+    const pending = paged && target !== p.page;
+    const thumb = paged && dv.strip.key === p.key ? dv.strip.thumbs?.[target - 1] : null;
+    const where = paged ? dvStripPlacement(dv.strip.box, p) : null;
+    const scale = dv.viewer.scale();
+    const stepBtn = (id, lbl, on, pg) => div().id(id).w(26).h(22).flex().items_center().justify_center().rounded(4).text_size(14)
+      .text_color(on ? t.foreground : t.dim).opacity(on ? 1 : 0.4)
+      .when(on, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.goDocViewPage(d, pg, cx))).child(lbl);
+    const stage = !paged ? dv.viewer.render(true)
+      : (where === "below" ? v_flex() : h_flex().items_stretch()).id(`fe-dv-stage-${sk}`).flex_1().min_w(0).min_h(0)
+        .on_size_change((sz, cx) => {
+          const z = settings().zoom || 1, box = { width: Math.round(sz.width / z), height: Math.round(sz.height / z) };
+          if (box.width >= 2 && box.height >= 2 && (dv.strip.box?.width !== box.width || dv.strip.box?.height !== box.height)) {
+            dv.strip.box = box;
+            cx.spawn(async (cx) => cx.notify());
+          }
+        })
+        .when(where === "beside", (el) => el.child(dvRenderStrip(pending ? { ...p, page: target } : p, dv.strip, where, pfx, side.dvStripScroll, sk)))
+        .child(dv.viewer.render(true, thumb, pending))
+        .when(where === "below", (el) => el.child(dvRenderStrip(pending ? { ...p, page: target } : p, dv.strip, where, pfx, side.dvStripScroll, sk)));
+
+    const curOrient = dv.viewer.orientation();
+    const prefKey = curOrient === "landscape-doc" ? "landscapeDocMode" : "portraitDocMode";
+    const curMode = dv.viewer.view ? null : dv.viewer.effectiveMode();
+    const activeFitMode = curMode === "auto" ? (curOrient === "landscape-doc" ? "fit-page" : "fit-width") : curMode;
+    const setDocMode = (mode, cx) => {
+      dv.viewer.setMode(mode, cx);
+      this.setViewPref(prefKey, mode, cx);
+    };
+    const modeChip = (id, lbl, mode, tip) => div().id(id).px(6).h(22).flex().items_center().rounded(4).cursor_pointer().flex_none()
+      .text_size(11).text_color(activeFitMode === mode ? t.foreground : t.muted)
+      .when(activeFitMode === mode, (el) => el.bg(t.selected))
+      .when(activeFitMode !== mode, (el) => el.hover((s) => s.bg(t.hover)))
+      .tooltip(tip)
+      .on_click((_e, cx) => setDocMode(mode, cx))
+      .child(lbl);
+
+    return v_flex().flex_1().min_h(0).overflow_hidden()
+      .on_mouse_down("left", () => this.handle.focus())
+      .child(stage)
+      .child(h_flex().h(32).flex_none().px(10).gap(6).items_center().border_t(1).border_color(t.border).bg(t.surface ?? t.background).text_size(12)
+        .when(p.kind === "pages", (el) => el
+          .child(stepBtn(`fe-dv-prev-${pfx}`, "‹", target > 1, target - 1).tooltip("上一页 (←/↑)"))
+          .child(div().text_color(t.muted).child(`${thumb?.rel ? target : p.page} / ${p.pages}`))
+          .child(stepBtn(`fe-dv-next-${pfx}`, "›", target < p.pages, target + 1).tooltip("下一页 (→/↓/Space)")))
+        .when(!pending, (el) => el
+          .child(div().w(1).h(14).mx(2).bg(t.border))
+          .child(modeChip(`fe-dv-m-page-${pfx}`, "适应页面", "fit-page", "整页居中完整显示（适合 PPT / 概览）"))
+          .child(modeChip(`fe-dv-m-width-${pfx}`, "适应宽度", "fit-width", "居中铺宽阅读（适合 A4 PDF / Word）"))
+          .child(modeChip(`fe-dv-m-100-${pfx}`, "100%", "actual", "原始 100% 大小"))
+          .child(div().id(`fe-dv-zout-${pfx}`).w(22).h(22).flex().items_center().justify_center().rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+            .tooltip("缩小 (-)").on_click((_e, cx) => dv.viewer.stepZoom(-1, cx)).child("−"))
+          .child(div().id(`fe-dv-zoom-${pfx}`).px(4).h(22).flex().items_center().rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+            .tooltip("切换适应页面 / 适应宽度 (0 重置)").on_click((_e, cx) => dv.viewer.toggleFit(null, cx))
+            .child(scale ? `${Math.round(scale * 100)}%` : ""))
+          .child(div().id(`fe-dv-zin-${pfx}`).w(22).h(22).flex().items_center().justify_center().rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+            .tooltip("放大 (+)").on_click((_e, cx) => dv.viewer.stepZoom(1, cx)).child("+")))
+        .child(div().flex_1())
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(dvBytes(p.size)))
+        .child(dvBtn(`fe-dv-ref-${pfx}`, "↻", (cx) => this.loadEmbeddedDocView(d, cx, { fresh: true }), false, "重新渲染"))
+        .when(Boolean(dv.fastBackup), (el) => el.child(dvBtn(`fe-dv-fast-${pfx}`, "Text", (cx) => this.docViewAct(d, "fast", cx))))
+        .when(Boolean(dv.table), (el) => el.child(dvBtn(`fe-dv-table-${pfx}`, "Table", (cx) => this.docViewAct(d, "table", cx))))
+        .when(p.kind === "pages" && !pending, (el) => el.child(dvBtn(`fe-dv-agent-${pfx}`, dv.busy === "agent" ? "Sending…" : "Ask agent", (cx) => this.docViewAct(d, "agent", cx), true))));
+  }
+
+  renderNativeHtmlView(t, side, d) {
+    const k = side.k;
+    const runWv = (act, cx) => {
+      if (!d.wvTabId) return;
+      cx.spawn(async (cx) => {
+        const res = await wvAction(d.wvTabId, act, (ms) => cx.sleep(ms)).catch(() => null);
+        if (Number.isFinite(Number(res?.zoom)) && Number(res.zoom) > 0) d.wvZoom = Number(res.zoom);
+        cx.notify();
+      });
+    };
+    return v_flex().flex_1().min_h(0).overflow_hidden()
+      .child(h_flex().h(32).px(8).gap(4).flex_none().items_center().border_b(1).border_color(t.border).bg(t.surface)
+        .child(this.button(t, `fe-wv-bk-${k}`, "←", "后退", (cx) => runWv("back", cx)))
+        .child(this.button(t, `fe-wv-fw-${k}`, "→", "前进", (cx) => runWv("forward", cx)))
+        .child(this.button(t, `fe-wv-rl-${k}`, "↻", "刷新", (cx) => runWv("reload", cx)))
+        .child(div().flex_1().min_w(0).px(6).truncate().text_size(11).text_color(t.dim).child(d.path))
+        .child(this.button(t, `fe-wv-zo-${k}`, "−", "缩小网页", (cx) => runWv("zoom-out", cx)))
+        .child(this.button(t, `fe-wv-zr-${k}`, `${Math.round((d.wvZoom || 1) * 100)}%`, "重置缩放", (cx) => runWv("zoom-reset", cx)))
+        .child(this.button(t, `fe-wv-zi-${k}`, "+", "放大网页", (cx) => runWv("zoom-in", cx)))
+        .child(this.button(t, `fe-wv-ann-${k}`, "🎯 标注", "切换网页元素/截图标注工具条", (cx) => {
+          if (!d.wvTabId) return;
+          cx.spawn(async (cx) => {
+            const res = await wvAnnotate(d.wvTabId, "toggle", (ms) => cx.sleep(ms)).catch(() => null);
+            if (typeof res?.annotating === "boolean") d.wvAnnotating = res.annotating;
+            cx.notify();
+          });
+        }, { on: d.wvAnnotating })))
+      .child(v_flex().id(`fe-wv-stage-${k}`).flex_1().min_w(0).min_h(0).w_full().items_center().justify_center().overflow_hidden().bg(t.background)
+        .on_size_change((size, cx) => {
+          if (!size || size.width <= 0 || size.height <= 0) return;
+          try {
+            const vp = globalThis.window?.viewport_size?.();
+            if (vp && vp.width > 0 && vp.height > 0) this.wvLastViewport = vp;
+          } catch {}
+          const changed = !this.wvStageSize || Math.abs(this.wvStageSize.width - size.width) > 0.5 || Math.abs(this.wvStageSize.height - size.height) > 0.5;
+          if (!changed) return;
+          this.wvStageSize = { width: size.width, height: size.height };
+          // Invalidate cached origin x/y so left wide-files-panel resize immediately recomputes x from live layout()
+          this.wvExactBounds = null;
+          this.wvLastSig = "";
+          this.scheduleEmbeddedWebViewSync(cx, false);
+        })
+        .on_window_mouse_move((ev, cx) => {
+          const b = ev?.bounds;
+          if (!b || !(b.width > 20) || !(b.height > 20)) return;
+          const prev = this.wvExactBounds;
+          if (prev && Math.abs(prev.x - b.x) < 1 && Math.abs(prev.y - b.y) < 1 && Math.abs(prev.width - b.width) < 1 && Math.abs(prev.height - b.height) < 1) return;
+          this.wvExactBounds = { x: b.x, y: b.y, width: b.width, height: b.height };
+          this.scheduleEmbeddedWebViewSync(cx, false);
+        })
+        .child(d.wvError
+          ? v_flex().gap(8).items_center().px(20)
+            .child(div().text_size(12).text_color(t.blocked).child(`原生 WebView 加载失败：${d.wvError}`))
+            .child(this.button(t, `fe-wv-retry-${k}`, "重试渲染", "重新启动并加载原生 WebView", (cx) => {
+              d.wvError = null;
+              d.wvOpened = false;
+              this.wvLastSig = "";
+              this.scheduleEmbeddedWebViewSync(cx, true);
+            }))
+          : div().text_size(12).text_color(t.dim).child(`正在以原生 120 FPS WebView 渲染 ${d.name}…`)));
   }
 
   // Herdr does the native hit test and places the caret, including on wrapped
@@ -2279,11 +3632,23 @@ export default class FileEditor extends View {
     return out;
   }
 
-  // One side: its tabs, the rows over the file it shows, the file, and the status bar.
-  // `narrow`: its buttons go under its tabs. `veil`: how much it fades while the keyboard is
-  // on the other side, as the panes around do.
-  sideView(t, side, narrow, veil, cx) {
+  // One side: its full-width scrollable tab strip, its dedicated action toolbar, the file, and status bar.
+  sideView(t, side, veil, cx) {
     const d = this.doc(side), k = side.k;
+    const stuckDv = Boolean(d?.workspaceKind === "docview" && d.dv && !d.dv.upgradingInFlight && ((d.docview?.state === "loading") || (d.docview?.fast && d.docview?.upgrading && !d.dv.exactBackup)));
+    if (d && !d.of && !checking() && !d._hydrating && (d.hibernated || d.docNeedsUpgrade || stuckDv || (d.workspaceKind === "docview" && !d.dv))) {
+      d._hydrating = true;
+      cx.spawn(async cx => {
+        await step(cx);
+        d._hydrating = false;
+        if (!this.disposed && this.docs.includes(d) && this.shown(d)) {
+          this.hydrateDoc(d, cx, { show: true });
+          this.enforceLruBudget(cx);
+          this.scheduleEmbeddedWebViewSync(cx);
+          cx.notify();
+        }
+      });
+    }
     if (d?.needsLook) {
       d.needsLook = false;
       cx.spawn(async cx => { await step(cx); if (this.docs.includes(d)) { this.look(d, cx); this.head(d, cx); } });
@@ -2297,23 +3662,19 @@ export default class FileEditor extends View {
       // A mouse's side buttons go through the strip's tabs.
       .on_mouse_down("back", (_e, cx) => { this.cycle(-1, cx, side); cx.notify(); })
       .on_mouse_down("forward", (_e, cx) => { this.cycle(1, cx, side); cx.notify(); })
-      .child(this.strip(t, side, narrow ? [] : acts))
-      .when(narrow && acts.length > 0, el => el.child(h_flex().id(`fe-acts-${k}`).h(30).flex_none().px(6).gap(2).items_center().justify_end()
-        .border_b(1).border_color(t.border).overflow_hidden().children(acts)))
+      .child(this.strip(t, side))
+      .when(acts.length > 0, el => el.child(h_flex().id(`fe-acts-${k}`).w_full().min_w(0).h(30).flex_none().px(8).gap(2).items_center().justify_end()
+        .border_b(1).border_color(t.border).bg(t.surface).overflow_x_scroll().children(acts)))
       .when(Boolean(d?.state && d.markdown && !d.preview && !d.readonly), el => el.child(this.tools(t, side)))
       .child(v_flex().relative().flex_1().min_w(0).min_h(0).overflow_hidden()
         .child(!d ? empty("Click a file in the Files panel to open it here")
-          : d.of ? div().id(`fe-view-${k}`).flex_1().min_h(0).overflow_y_scrollbar().px(28).py(24)
-              .on_mouse_down("left", () => this.handle.focus())
-              .child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(this.page(t, d.of, d))))
-          : previews.binary(d.kind) || (d.preview && d.kind === "html" && !d.error) || (d.preview && (d.state || d.fullText) && d.kind !== "markdown") ? this.previewContent(t, d, empty)
-          : d.preview && d.markdown && (d.state || d.fullText) ? div().id(`fe-view-${k}`).flex_1().min_h(0).overflow_y_scrollbar().px(28).py(24)
-              .on_mouse_down("left", () => this.handle.focus())
-              .child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(this.page(t, d))))
+          : d.of ? this.renderMarkdownFrame(t, `fe-view-${k}`, this.page(t, d.of, d))
+          : d.workspaceKind === "docview" ? this.renderEmbeddedDocView(t, side, d, empty)
+          : d.workspaceKind === "native-html" && !d.wvSourceMode ? this.renderNativeHtmlView(t, side, d)
+          : previews.binary(d.kind) || (d.preview && d.kind === "html" && !d.error && d.workspaceKind !== "native-html") || (d.preview && (d.state || d.fullText) && d.kind !== "markdown") ? this.previewContent(t, d, empty)
+          : d.preview && d.markdown && (d.state || d.fullText) ? this.renderMarkdownFrame(t, `fe-view-${k}`, this.page(t, d))
           : !d.state ? empty(d.error ?? "Loading…")
-          : d.preview ? div().id(`fe-view-${k}`).flex_1().min_h(0).overflow_y_scrollbar().px(28).py(24)
-              .on_mouse_down("left", () => this.handle.focus())
-              .child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(this.page(t, d))))
+          : d.preview ? this.renderMarkdownFrame(t, `fe-view-${k}`, this.page(t, d))
           : h_flex().flex_1().min_h(0).items_stretch()
               .child(v_flex().id(`fe-text-${d.n}`).flex_1().min_w(0).min_h(0).on_key_down((e, cx) => this.typed(d, e, cx))
                 .on_mouse_down("left", e => {
@@ -2345,50 +3706,78 @@ export default class FileEditor extends View {
 
   render(cx) {
     if (this.menu) return this.renderTabMenu();
-    if (this.workspaceMode && !this.tab) {
-      const f = focused();
-      if (f?.tab && panes().some(p => p.tab === f.tab && p.mod === MOD)) this.tab = f.tab;
+    if (this.tabList) return this.renderTabListMenu();
+    this._renderedOnce = true;
+    const prevSpace = this.spaceId;
+    this.resolveOwnTab(true);
+    if (this.spaceId && this.spaceId !== prevSpace && this.docs.length === 0 && !this.initOpen && !this._deferredRestoreSpace) {
+      this._deferredRestoreSpace = this.spaceId;
+      cx.spawn(async (cx) => {
+        await step(cx);
+        if (!this.disposed && this.docs.length === 0) {
+          this.restore(cx);
+          cx.notify();
+        }
+      });
     }
-    if (this.standalone && !this.ownTab && this.initFile) {
-      const f = focused(), here = f?.tab ? panes().filter(p => p.tab === f.tab) : [];
-      if (here.length === 1 && here[0].mod === MOD) {
-        this.ownTab = this.tab = f.tab;
-        this.ownTabKey = `${f.space ?? ""}\n${MOD}\n${this.initFile.on ?? ""}\n${this.initFile.path}`;
-        const tabKey = this.ownTabKey, tabId = this.ownTab;
-        cx.spawn(async () => { setShared("herdr.fileTabs", { ...(shared("herdr.fileTabs") ?? {}), [tabKey]: tabId }); });
+    if (this.tab) {
+      const ownerSp = (spaces() ?? []).find(s => s.tabs?.some(t => t.id === this.tab));
+      if (ownerSp?.id) this.spaceId = ownerSp.id;
+      const ownTabObj = ownerSp?.tabs?.find(t => t.id === this.tab);
+      if (!checking() && ownTabObj?.name === "Editor" && !this._renamedLegacyTab) {
+        this._renamedLegacyTab = true;
+        const tid = this.tab;
+        cx.spawn(async (cx) => { await step(cx); run("tab.rename", { id: tid, name: "Files" }); });
       }
+    }
+    if (!checking() && this.tab && this.spaceId && this._registeredToolTab !== this.tab) {
+      this._registeredToolTab = this.tab;
+      const spId = this.spaceId, tid = this.tab;
+      cx.spawn(async (cx) => {
+        await step(cx);
+        const cur = shared("herdr.toolTabs");
+        if (!cur || cur[`${spId}\neditor`] !== tid) {
+          setShared("herdr.toolTabs", { ...(cur && typeof cur === "object" ? cur : {}), [`${spId}\neditor`]: tid });
+        }
+        const pend = shared("herdr.pendingFilesWorkspace");
+        if (pend && pend.space === spId) setShared("herdr.pendingFilesWorkspace", null);
+      });
     }
     fieldKeys.watch(MOD, cx);
     this.requests(cx);
     this.arrived(cx);
     this.tell(cx);
+    this.scheduleEmbeddedWebViewSync(cx);
     const t = theme(), g = this.csvDrag?.doc;
     if (g && !(this.docs.includes(g) && this.shown(g) && g.kind === "csv" && g.preview)) this.csvDrag = null;
     const two = this.sides.length > 1, down = this.split?.dir === "down", ratio = this.split?.ratio ?? 1;
-    // A side fades like a pane that is not in use, while the keyboard is in this pane: Herdr
-    // fades the whole pane when it is not.
     const veil = two && this.wasFocused ? Math.min(1, veilOf(layout())) : 0;
-    const wide = i => (this.size?.width ?? Infinity) * (down || !two ? 1 : i ? 1 - ratio : ratio);
     const part = (side, i) => {
-      const el = this.sideView(t, side, wide(i) < NARROW, side === this.cur ? 0 : veil, cx);
+      const el = this.sideView(t, side, side === this.cur ? 0 : veil, cx);
       if (!two || i) return el.flex_1();
       const first = down ? el.h(`${ratio * 100}%`).border_b(1) : el.w(`${ratio * 100}%`).border_r(1);
       return first.flex_none().border_color(t.border);
     };
     return div().id("file-editor").relative().size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        const cur = this.doc(this.cur);
+        if (cur && !cur.of && cur.workspaceKind === "docview" && !cur.hibernated && !this.cur.find.focused) {
+          this.docViewKey(cur, e, cx);
+        }
+      })
       .on_size_change((size, cx) => {
         const zoom = settings().zoom || 1;
         const w = size.width / zoom, h = size.height / zoom;
         if (this.size && Math.abs(this.size.width - w) < 0.5 && Math.abs(this.size.height - h) < 0.5) return;
         this.size = { width: w, height: h };
+        this.wvLastSig = "";
+        this.scheduleEmbeddedWebViewSync(cx, false);
         cx.notify();
       })
       .on_window_mouse_move((e, cx) => this.pointer(e, cx))
       .on_window_mouse_up("left", (_e, cx) => this.released(cx))
       .child((down ? v_flex() : h_flex()).size_full().min_h(0).items_stretch().children(this.sides.map(part)))
-      // The line between the sides, to drag: over them, a few px into the second. Twice
-      // pressed, they share the pane evenly.
       .when(two, el => {
         const grip = div().id("fe-split-grip").absolute().hover(s => s.bg(tint(t.accent, "80")))
           .when(this.sizing, grip => grip.bg(tint(t.accent, "80")))

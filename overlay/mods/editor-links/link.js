@@ -2,7 +2,7 @@
 // - Supported Files documents -> docview (Office/PDF/CSV/image), terminal-browser (local HTML), or file-editor (Markdown/code/text with :line:col / #L jump).
 // - Web URLs (http/https) -> deduplicated Herdr terminal-browser live tab (fallback "pass" if remote or unavailable).
 // - Unsupported document/binary formats & non-http(s) URI schemes -> external OS default app.
-import { appHome, setShared, shared, spaces, run, exec, home, window as app } from "herdr";
+import { appHome, panes, setShared, shared, spaces, run, exec, home, window as app } from "herdr";
 import { classifyTarget, openBuiltinWebOrHtml, parseLinkPlace } from "./link-router.js";
 
 const pendingOpens = new Map();
@@ -63,32 +63,46 @@ async function openFileTarget(target, on, sp) {
     }
     return "pass";
   }
-  if (target.kind === "html" && !on && !sp?.machine) {
-    const hname = path.split("/").filter(Boolean).pop() || path;
-    const res = await openBuiltinWebOrHtml({
-      kind: "html",
-      target: path,
-      name: hname,
-      space: sp,
-      key: `${sp?.id ?? ""}\nhtml-browser\n${path}`,
-      exec, run, setShared, shared,
-      appHome: appHome(),
-      platform: app()?.platform ?? "macos",
-    });
-    return res === "failed" ? "pass" : "handled";
+  if (target.kind === "html" && !on && !sp?.machine && (shared("web.openPolicy") === "external" || shared("web.engine") === "external")) {
+    const extB = shared("web.externalBrowser");
+    const r = await (extB?.bundle
+      ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: CHECK_FOR })
+      : exec("open", [path], { timeout: CHECK_FOR })).catch(() => null);
+    return r?.code === 0 ? "handled" : "pass";
   }
-  const targetMod = target.kind === "docview" ? DOCVIEW : EDITOR;
   const at = target.col ? target.col - 1 : 0;
-  const select = targetMod === EDITOR && target.line ? { line: target.line, start: at, end: at } : null;
-  const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${path}`;
-  const existing = shared("herdr.fileTabs")?.[key];
-  if (existing && sp?.tabs?.some((t) => t.id === existing)) {
-    if (select) setShared(`${EDITOR}.open`, { tab: existing, path, on, at: Date.now(), select });
+  const select = target.line ? { line: target.line, start: at, end: at } : null;
+  const forceEditor = Boolean(select);
+  const now = Date.now();
+  const tabIds = new Set((sp?.tabs ?? []).map((t) => t.id));
+  const tracked = sp?.id ? shared("herdr.toolTabs")?.[`${sp.id}\neditor`] : null;
+  const existing = (tracked && tabIds.has(tracked) ? tracked : null)
+    ?? panes().find((p) => p.mod === EDITOR && tabIds.has(p.tab))?.tab
+    ?? (sp?.tabs ?? []).find((t) => t.name === "Files" && !(Array.isArray(t.terminals) && t.terminals.length > 0))?.id
+    ?? null;
+  if (existing) {
+    setShared(`${EDITOR}.open`, { space: sp?.id ?? null, tab: existing, path, on, select, forceEditor, at: now });
     run("tab.select", { id: existing });
     return "handled";
   }
-  const name = path.split("/").filter(Boolean).pop() || path;
-  run("tab.new", { name, space: sp?.id, mod: targetMod, props: { file: path, on, ...(select ? { select } : {}) } });
+  const pend = shared("herdr.pendingFilesWorkspace");
+  if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < 1500) {
+    const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
+    setShared("herdr.fileOpenQueue", [...curQ, { space: sp.id, path, on, select, forceEditor, at: now }]);
+    return "handled";
+  }
+  if (sp?.id) setShared("herdr.pendingFilesWorkspace", { space: sp.id, at: now });
+  run("tab.new", {
+    name: "Files",
+    space: sp?.id,
+    mod: EDITOR,
+    props: {
+      workspace: sp?.id ?? null,
+      open: { path, on, select, forceEditor },
+      ...(on ? { on } : {}),
+      ...(sp?.folder ? { root: sp.folder } : {}),
+    },
+  });
   return "handled";
 }
 

@@ -223,6 +223,26 @@ export default class BadView extends View {
   assert.equal(v.length, 1);
   assert.equal(v[0].rule, "LINT-GPUI-8");
   assert.match(v[0].msg, /render -> detailPanel -> ensureVarInput/);
+
+  // Regression guard for ScrollHandle.new() / VirtualListScrollHandle.new() called transitively during render()
+  const badScrollSrc = `
+export default class BadScrollView extends View {
+  ensureDocViewSession() {
+    return { a: ScrollHandle.new(), b: VirtualListScrollHandle.new() };
+  }
+  renderEmbeddedDocView() {
+    return this.ensureDocViewSession();
+  }
+  render(cx) {
+    return this.renderEmbeddedDocView();
+  }
+}
+`;
+  const sv = checkRenderStateCreation(badScrollSrc, "overlay/mods/test/bad-scroll.js");
+  assert.equal(sv.length, 2);
+  assert.equal(sv[0].rule, "LINT-GPUI-8");
+  assert.match(sv[0].msg, /ScrollHandle\.new\(\) cannot run during render\(\) \(via render -> renderEmbeddedDocView -> ensureDocViewSession\)/);
+  assert.match(sv[1].msg, /VirtualListScrollHandle\.new\(\) cannot run during render\(\)/);
 });
 
 test("Zero-ratchet invariant: both legacy ratchets remain empty (0 unguarded JSON.parse, 0 timeout-less subprocesses)", () => {

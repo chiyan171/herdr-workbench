@@ -58,12 +58,12 @@ function rows(m, apps, diffInstalled, docviewInstalled) {
       act: () => ops.openPane(DIFF, m.tab, { ...m.diff, on: m.on ?? null, source: { kind: "work" } }),
     });
     if (!m.dir && m.tab && docviewInstalled && DOCVIEW_EXT.test(m.path)) actions.unshift({
-      label: "Preview in DocView", icon: "open",
-      act: () => ops.openFileTab(DOCVIEW, { path: abs, on: m.on ?? null }),
+      label: "在 Files 工作台预览", icon: "open",
+      act: () => ops.openWorkspaceFile({ path: abs, on: m.on ?? null }),
     });
     if (!m.dir && SOURCE_EDITABLE_EXT.test(m.path)) actions.unshift({
-      label: "Open Source in Editor", icon: "open",
-      act: () => ops.openFileTab("file-editor", { path: abs, on: m.on ?? null, forceEditor: true }),
+      label: "在 Files 工作台编辑源码", icon: "open",
+      act: () => ops.openWorkspaceFile({ path: abs, on: m.on ?? null, forceEditor: true }),
     });
     if (!m.dir && m.isDoc) actions.unshift({
       label: m.fav ? "取消收藏" : "收藏文档", icon: m.fav ? "unpin" : "pin",

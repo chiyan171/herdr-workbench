@@ -144,21 +144,22 @@ export class Viewer {
   move(e, cx) { if (!this.drag) return; if (e.pressed_button !== "left") { this.drag = null; cx.notify(); return; } const layer = this.shown(), p = this.place(layer); if (!p) return; const q = pt(e.position); this.view = this.clamp({ s: p.s, x: this.drag.ox + q.x - this.drag.x, y: this.drag.oy + q.y - this.drag.y }, layer); cx.notify(); }
 
   render(visible, thumb = null, turning = false) {
+    const t = theme();
     const layerEl = (k, show) => {
       const l = this.layers[k]; if (!l) return null;
       const p = show ? this.place(l) : null, el = image(l.rel).absolute();
       return p ? el.left(p.x).top(p.y).w(l.width * p.s).h(l.height * p.s) : el.left(0).top(0).w(1).h(1).opacity(0);
     };
     const back = this.front === "a" ? "b" : "a";
-    const showThumb = visible && thumb?.rel && this.box;
-    const layers = [layerEl(back, false), layerEl(this.front, visible && !(turning && showThumb))].filter(Boolean);
+    const showThumb = Boolean(visible && turning && thumb?.rel && this.box && thumb.width > 0 && thumb.height > 0);
+    const layers = [layerEl(back, false), layerEl(this.front, visible && !showThumb)].filter(Boolean);
     if (!visible) return div().absolute().left(0).top(0).w(1).h(1).overflow_hidden().children(layers);
     if (showThumb) {
       const f = Math.min(this.box.width / thumb.width, this.box.height / thumb.height);
       const w = thumb.width * f, h = thumb.height * f;
       layers.unshift(image(thumb.rel).absolute().w(w).h(h).left((this.box.width - w) / 2).top((this.box.height - h) / 2));
     }
-    return div().id("docview-picture").flex_1().min_w(0).min_h(0).relative().overflow_hidden()
+    return div().id("docview-picture").flex_1().min_w(0).min_h(0).relative().overflow_hidden().bg(t.surface)
       .when(Boolean(this.drag), (el) => el.cursor_grabbing().on_window_mouse_up("left", (_e, cx) => { this.drag = null; cx.notify(); }))
       .when(!this.drag, (el) => el.cursor_grab())
       .on_size_change((sz, cx) => { const box = logicalBox(sz, settings().zoom); if (box && (this.box?.width !== box.width || this.box?.height !== box.height)) { this.box = box; cx.spawn(async (cx) => cx.notify()); } })

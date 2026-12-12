@@ -363,3 +363,361 @@ test("DV4/DV5/DV6 [STRUCTURAL-INVARIANTS]: preemption, zero dead warmLoProc, for
   assert.ok(engineSrc.includes("timeoutMs = 120000"), "docview/engine.js /open timeout must prevent 15s double-conversion");
   assert.ok(fePrevSrc.includes("cachedDaemon = null"), "file-editor/preview.js must cache html-daemon connection");
 });
+
+// Pure-Node PNG pixel sampler (supports RGB/RGBA 8-bit PNGs emitted by CoreGraphics ImageIO)
+function decodePngRgb(buf) {
+  let width = 0, height = 0, colorType = 0;
+  const idat = [];
+  for (let off = 8; off + 12 <= buf.length;) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString("ascii");
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === "IHDR") {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      colorType = data[9];
+    } else if (type === "IDAT") {
+      idat.push(data);
+    } else if (type === "IEND") break;
+    off += 12 + len;
+  }
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const pixels = Buffer.alloc(height * stride);
+  const paeth = (a, b, c) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  for (let y = 0; y < height; y++) {
+    const f = raw[y * (stride + 1)];
+    const srcOff = y * (stride + 1) + 1;
+    const dstOff = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const v = raw[srcOff + x];
+      const a = x >= bpp ? pixels[dstOff + x - bpp] : 0;
+      const b = y > 0 ? pixels[dstOff - stride + x] : 0;
+      const c = x >= bpp && y > 0 ? pixels[dstOff - stride + x - bpp] : 0;
+      const out = f === 0 ? v : f === 1 ? (v + a) : f === 2 ? (v + b) : f === 3 ? (v + ((a + b) >> 1)) : (v + paeth(a, b, c));
+      pixels[dstOff + x] = out & 0xff;
+    }
+  }
+  return {
+    width,
+    height,
+    at(x, y) {
+      const i = (y * width + x) * bpp;
+      return [pixels[i], pixels[i + 1], pixels[i + 2]];
+    },
+  };
+}
+
+function buildSolidPdf(pagesSpec) {
+  const objs = [];
+  const addObj = (body) => { objs.push(body); return objs.length; };
+  const catalogId = addObj("");
+  const pagesId = addObj("");
+  const kidIds = [];
+  for (const sp of pagesSpec) {
+    const [mx0, my0, mx1, my1] = sp.mediaBox;
+    const [cx0, cy0, cx1, cy1] = sp.cropBox ?? sp.mediaBox;
+    const stream = `q 0.08 0.25 0.18 rg ${cx0} ${cy0} ${cx1 - cx0} ${cy1 - cy0} re f Q`;
+    const contentId = addObj(`<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`);
+    const cropStr = sp.cropBox ? ` /CropBox [${cx0} ${cy0} ${cx1} ${cy1}]` : "";
+    const rotStr = sp.rotate ? ` /Rotate ${sp.rotate}` : "";
+    const pageId = addObj(`<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [${mx0} ${my0} ${mx1} ${my1}]${cropStr}${rotStr} /Contents ${contentId} 0 R >>`);
+    kidIds.push(pageId);
+  }
+  objs[catalogId - 1] = `<< /Type /Catalog /Pages ${pagesId} 0 R >>`;
+  objs[pagesId - 1] = `<< /Type /Pages /Kids [${kidIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${pagesSpec.length} >>`;
+  let pdf = "%PDF-1.4\n";
+  const offsets = [0];
+  for (let i = 0; i < objs.length; i++) {
+    offsets.push(Buffer.byteLength(pdf));
+    pdf += `${i + 1} 0 obj\n${objs[i]}\nendobj\n`;
+  }
+  const xrefOff = Buffer.byteLength(pdf);
+  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objs.length; i++) pdf += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objs.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefOff}\n%%EOF\n`;
+  return Buffer.from(pdf, "utf8");
+}
+
+// DV7 [UPSCALE-FULLBLEED-ALL-ROTATIONS]: Regression test for Apple CGPDFPage.getDrawingTransform <= 1.0 bug
+// plus viewer showThumb turning-only gate & daemon cache versioning.
+test("DV7 [UPSCALE-FULLBLEED-ALL-ROTATIONS]: herdr-docrender fills 100% edge-to-edge when upscaling 16:9 PPTX, A4 PDF, 0/90/180/270 rotations & offset CropBox", async (t) => {
+  // Structural invariants run on all platforms
+  const daemonSrc = fs.readFileSync(DAEMON_JS, "utf8");
+  assert.ok(daemonSrc.includes('PAGE_RENDER_VER = "r2"'), "docview-daemon must version rendered page cache to bypass old shrunk rasters");
+  for (const rel of ["overlay/mods/file-editor/docview-viewer.js", "overlay/mods/docview/viewer.js"]) {
+    const vSrc = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+    assert.ok(vSrc.includes("const showThumb = Boolean(visible && turning &&"), `${rel} must gate showThumb strictly on turning === true (no thumbnail halo behind active page)`);
+  }
+
+  if (process.platform !== "darwin") { t.skip("macOS CoreGraphics only"); return; }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dv-upscale-"));
+  const bin = getOrBuildNativeBin(tmp);
+  if (!bin) { fs.rmSync(tmp, { recursive: true, force: true }); t.skip("swiftc unavailable"); return; }
+
+  const cases = [
+    { name: "16:9 PPTX slide (960x540 -> 1600x900)", mediaBox: [0, 0, 960, 540], rotate: 0, expW: 1600, expH: 900 },
+    { name: "A4 portrait (595x842 -> 1131x1600)", mediaBox: [0, 0, 595, 842], rotate: 0, expW: 1131, expH: 1600 },
+    { name: "A4 rotated 90 (595x842 -> 1600x1131)", mediaBox: [0, 0, 595, 842], rotate: 90, expW: 1600, expH: 1131 },
+    { name: "A4 rotated 180 (595x842 -> 1131x1600)", mediaBox: [0, 0, 595, 842], rotate: 180, expW: 1131, expH: 1600 },
+    { name: "A4 rotated 270 (595x842 -> 1600x1131)", mediaBox: [0, 0, 595, 842], rotate: 270, expW: 1600, expH: 1131 },
+    { name: "Offset CropBox ([100 80 500 380] -> 1600x1200)", mediaBox: [0, 0, 800, 600], cropBox: [100, 80, 500, 380], rotate: 0, expW: 1600, expH: 1200 },
+  ];
+  const pdfPath = path.join(tmp, "solid.pdf");
+  fs.writeFileSync(pdfPath, buildSolidPdf(cases));
+
+  const child = spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
+  let buf = "";
+  const pending = new Map();
+  child.stdout.on("data", (d) => {
+    buf += d.toString("utf8");
+    let idx;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      const cb = pending.get(msg.id);
+      if (cb) { pending.delete(msg.id); cb(msg); }
+    }
+  });
+  let seq = 0;
+  const call = (req) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    const timer = setTimeout(() => reject(new Error(`timeout on ${req.op}`)), 10000);
+    pending.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    child.stdin.write(`${JSON.stringify({ id, ...req })}\n`);
+  });
+
+  try {
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i];
+      const out = path.join(tmp, `case-${i + 1}.png`);
+      const res = await call({ op: "pdf_page", pdf: pdfPath, page: i + 1, side: 1600, out, format: "png" });
+      assert.equal(res.ok, true, `${c.name}: render failed: ${res.error}`);
+      assert.ok(Math.abs(res.width - c.expW) <= 1 && Math.abs(res.height - c.expH) <= 1, `${c.name}: got ${res.width}x${res.height}, expected ${c.expW}x${c.expH}`);
+      const img = decodePngRgb(fs.readFileSync(out));
+      assert.equal(img.width, res.width);
+      assert.equal(img.height, res.height);
+      const pts = [
+        ["top-left", 8, 8],
+        ["top-right", img.width - 9, 8],
+        ["bottom-left", 8, img.height - 9],
+        ["bottom-right", img.width - 9, img.height - 9],
+        ["center", img.width >> 1, img.height >> 1],
+      ];
+      for (const [label, px, py] of pts) {
+        const [r, g, b] = img.at(px, py);
+        assert.ok(r < 60 && g < 110 && b < 90, `${c.name}: ${label} (${px},${py}) was rgb(${r},${g},${b}) instead of dark-green fill (page failed to upscale edge-to-edge!)`);
+      }
+    }
+  } finally {
+    try { child.stdin.write('{"op":"quit"}\n'); } catch {}
+    try { child.kill(); } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// DV8 [CONCURRENT-SWIFT & BATCH-PREFETCH]: Fires interactive pdf_page alongside background pdf_thumbs
+// & multi-core pdf_pages_batch concurrently and verifies daemon warm 2-slot LibreOffice pool & /prefetch.
+test("DV8 [CONCURRENT-SWIFT & BATCH-PREFETCH]: dual-queue herdr-docrender handles concurrent thumbs + batch + interactive page with zero HOL corruption", async (t) => {
+  const daemonSrc = fs.readFileSync(DAEMON_JS, "utf8");
+  assert.ok(daemonSrc.includes("LO_CONCURRENCY = 2") && daemonSrc.includes("loProfSlot"), "docview-daemon must use 2-slot warm LibreOffice profile pool");
+  assert.ok(daemonSrc.includes('req.url === "/prefetch"') && daemonSrc.includes("schedulePageWindowPrefetch"), "docview-daemon must expose /prefetch and auto-prefetch neighbor pages");
+  assert.ok(daemonSrc.includes('if (ext === "pdf" || exists(officePdf))'), "docview-daemon /fast must return Swift pages directly when .office.pdf exists (zero Markdown flash)");
+
+  if (process.platform !== "darwin") { t.skip("macOS CoreGraphics only"); return; }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dv-concurrent-"));
+  const bin = getOrBuildNativeBin(tmp);
+  if (!bin) { fs.rmSync(tmp, { recursive: true, force: true }); t.skip("swiftc unavailable"); return; }
+
+  const pdfPath = path.join(tmp, "deck.pdf");
+  fs.writeFileSync(pdfPath, buildPdf(8));
+  const child = spawn(bin, [], { stdio: ["pipe", "pipe", "pipe"] });
+  let buf = "";
+  const pending = new Map();
+  child.stdout.on("data", (d) => {
+    buf += d.toString("utf8");
+    let idx;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      const cb = pending.get(msg.id);
+      if (cb) { pending.delete(msg.id); cb(msg); }
+    }
+  });
+  let seq = 0;
+  const call = (req) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    const timer = setTimeout(() => reject(new Error(`timeout on ${req.op}`)), 15000);
+    pending.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    child.stdin.write(`${JSON.stringify({ id, ...req })}\n`);
+  });
+
+  try {
+    // Launch thumbs + 6-page batch prefetch + interactive page 5 + ping concurrently!
+    const [thumbs, batch, p5, pong] = await Promise.all([
+      call({ op: "pdf_thumbs", pdf: pdfPath, dir: path.join(tmp, "thumbs"), side: 160, max: 8, format: "jpg" }),
+      call({ op: "pdf_pages_batch", pdf: pdfPath, pages: [2, 3, 4, 6, 7, 8], dir: tmp, prefix: "deck.r2.p", side: 1000, format: "jpg" }),
+      call({ op: "pdf_page", pdf: pdfPath, page: 5, side: 1200, out: path.join(tmp, "deck.r2.p5.jpg"), format: "jpg" }),
+      call({ op: "ping" }),
+    ]);
+    assert.equal(pong.ok, true);
+    assert.equal(thumbs.ok, true);
+    assert.equal(thumbs.count, 8);
+    assert.equal(p5.ok, true);
+    assert.equal(p5.page, 5);
+    assert.equal(batch.ok, true);
+    assert.equal(batch.rendered.length, 6);
+    for (const r of batch.rendered) {
+      assert.ok(fs.existsSync(r.path) && r.width > 0 && r.height > 0, `batch page ${r.page} missing or invalid`);
+    }
+  } finally {
+    try { child.stdin.write('{"op":"quit"}\n'); } catch {}
+    try { child.kill(); } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// DV9 [PREEMPT-PROMOTE-NO-LEAK]: Proves interactive /open NEVER receives "Preempted by interactive open"
+// (promotes same-key prewarm instead of killing it, immediately evicts killed prewarm from inFlight, and retries defensively).
+test("DV9 [PREEMPT-PROMOTE-NO-LEAK]: 300-round prewarm/interactive race fuzz proves interactive /open never sees preempted error", async () => {
+  const daemonSrc = fs.readFileSync(DAEMON_JS, "utf8");
+  assert.ok(daemonSrc.includes("function preemptPrewarmLo(exceptKey = null)"), "preemptPrewarmLo must accept exceptKey");
+  assert.ok(daemonSrc.includes("if (exceptKey && h.key === exceptKey && !h.aborted)"), "same-key interactive open must promote running prewarm instead of killing it");
+  assert.ok(daemonSrc.includes("if (h.key) inFlight.delete(h.key);"), "killed prewarm must be evicted from inFlight immediately");
+  assert.ok(daemonSrc.includes('!isPrewarm && !_retriedPreempt && e?.code === "preempted"'), "interactive officeTo must never leak preempted error");
+  const openRoute = daemonSrc.slice(daemonSrc.indexOf('req.url === "/open"'), daemonSrc.indexOf('req.url === "/page"'));
+  assert.ok(!openRoute.includes("preemptPrewarmLo()"), "/open route must not blindly call preemptPrewarmLo() before resolving dedupeKey");
+
+  const rng = makeRng(202612119);
+  const keys = ["lo:a", "lo:b", "lo:c", "lo:d"];
+  for (let i = 0; i < 300; i++) {
+    const simInFlight = new Map();
+    let curPrewarm = null;
+    const preempt = (exceptKey) => {
+      const h = curPrewarm;
+      if (!h) return;
+      if (exceptKey && h.key === exceptKey && !h.aborted) { curPrewarm = null; return; }
+      curPrewarm = null;
+      h.aborted = true;
+      simInFlight.delete(h.key);
+    };
+    const startPrewarm = (k) => {
+      let finish;
+      const h = { key: k, aborted: false };
+      curPrewarm = h;
+      const p = new Promise((res, rej) => { finish = () => (h.aborted ? rej(Object.assign(new Error("Preempted by interactive open"), { code: "preempted" })) : res(k)); });
+      simInFlight.set(k, p);
+      return { p, h, finish };
+    };
+    const openInteractive = async (k) => {
+      preempt(k);
+      if (simInFlight.has(k)) return simInFlight.get(k);
+      const p = Promise.resolve(k);
+      simInFlight.set(k, p);
+      return p;
+    };
+
+    const preKey = keys[Math.floor(rng() * keys.length)];
+    const pre = startPrewarm(preKey);
+    const sameFile = rng() < 0.5;
+    const firstOpenKey = sameFile ? preKey : keys.find((k) => k !== preKey);
+    const r1Promise = openInteractive(firstOpenKey);
+    const r2Promise = sameFile ? r1Promise : openInteractive(preKey);
+    pre.finish();
+    pre.p.catch(() => {});
+    const [r1, r2] = await Promise.all([r1Promise, r2Promise]);
+    assert.equal(r1, firstOpenKey, `trial ${i}: first interactive open failed`);
+    assert.equal(r2, sameFile ? firstOpenKey : preKey, `trial ${i}: interactive open during SIGTERM lag window failed`);
+    if (sameFile) assert.equal(pre.h.aborted, false, `trial ${i}: same-file prewarm must be promoted, NOT killed!`);
+  }
+});
+
+// DV10 [LOK-PERSISTENT-CONVERTER]: Compiles & exercises persistent in-memory LibreOfficeKit worker
+// (herdr-loconvert.c), proves warm multi-file conversion + CJK UTF-8 paths + error resilience without crash,
+// and locks zero-Markdown-flash for PPTX + lokReady-gated Office prewarm wiring.
+test("DV10 [LOK-PERSISTENT-CONVERTER]: herdr-loconvert compiles, stays alive across errors, converts CJK decks fast, and skips PPTX Markdown flash", { timeout: 45000 }, async () => {
+  const lokSrc = path.join(REPO_ROOT, "overlay/mods/docview/native/herdr-loconvert.c");
+  const installSrc = fs.readFileSync(path.join(REPO_ROOT, "install.sh"), "utf8");
+  const daemonSrc = fs.readFileSync(DAEMON_JS, "utf8");
+  const feMainSrc = fs.readFileSync(FE_MAIN_JS, "utf8");
+
+  assert.ok(fs.existsSync(lokSrc), "herdr-loconvert.c must exist");
+  assert.ok(daemonSrc.includes("class LokConverter") && daemonSrc.includes("WARM_FODP"), "docview-daemon must integrate LokConverter + Impress warmup");
+  assert.ok(daemonSrc.includes("if (SLIDE_VISUAL_EXTS.has(ext) && SOFFICE)"), "PPTX /fast must skip jarring raw Markdown bullet flash when LibreOffice is available");
+  assert.ok(daemonSrc.includes("lokReady: lok.isReady()"), "/health must report lokReady");
+  assert.ok(installSrc.includes("herdr-loconvert.c") && installSrc.includes("pkill -f \"$TARGET/data/docview/herdr-loconvert\""), "install.sh must build and reconcile herdr-loconvert");
+  assert.ok(feMainSrc.includes("if (!health?.lokReady) return;"), "file-explorer Office prewarm must gate on lokReady");
+
+  const loFw = "/Applications/LibreOffice.app/Contents/Frameworks";
+  if (process.platform !== "darwin" || !fs.existsSync(path.join(loFw, "libmergedlo.dylib")) || !fs.existsSync("/usr/bin/clang")) return;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-dv10-"));
+  const bin = path.join(tmp, "herdr-loconvert");
+  const prof = path.join(tmp, "prof");
+  const fodp = `<?xml version="1.0" encoding="UTF-8"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2" office:mimetype="application/vnd.oasis.opendocument.presentation"><office:body><office:presentation><draw:page draw:name="s1"><draw:frame><draw:text-box><text:p>Slide 1 OK</text:p></draw:text-box></draw:frame></draw:page></office:presentation></office:body></office:document>`;
+  const in1 = path.join(tmp, "deck1.fodp");
+  const out1 = path.join(tmp, "deck1.pdf");
+  const in2 = path.join(tmp, "演示_测试.fodp");
+  const out2 = path.join(tmp, "输出_测试.pdf");
+  fs.writeFileSync(in1, fodp);
+  fs.writeFileSync(in2, fodp);
+
+  let child = null;
+  try {
+    execFileSync("/usr/bin/clang", ["-O2", lokSrc, "-o", bin, "-ldl"], { timeout: 25000 });
+    child = spawn(bin, [loFw, `file://${prof}`], { stdio: ["pipe", "pipe", "ignore"] });
+    let buf = "";
+    const waiters = [];
+    child.stdout.on("data", (d) => {
+      buf += d.toString("utf8");
+      let idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (!line.trim()) continue;
+        waiters.shift()?.(JSON.parse(line));
+      }
+    });
+    const next = (ms = 20000) => new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("herdr-loconvert timeout")), ms);
+      waiters.push((m) => { clearTimeout(t); resolve(m); });
+    });
+    const send = (obj) => { child.stdin.write(`${JSON.stringify(obj)}\n`); return next(); };
+
+    const boot = await next(25000);
+    assert.equal(boot.ready, true, `LOK boot failed: ${JSON.stringify(boot)}`);
+
+    const pong = await send({ id: 1, op: "ping" });
+    assert.equal(pong.ok, true);
+
+    // Corrupt / missing file must return ok:false cleanly without crashing the persistent worker
+    const miss = await send({ id: 2, op: "convert", input: path.join(tmp, "nope.pptx"), out: path.join(tmp, "nope.pdf"), format: "pdf" });
+    assert.equal(miss.ok, false);
+    assert.ok(typeof miss.error === "string" && miss.error.length > 0);
+
+    // 1st conversion warms Impress module; 2nd conversion (CJK UTF-8 paths) must be fast & valid PDF
+    const c1 = await send({ id: 3, op: "convert", input: in1, out: out1, format: "pdf" });
+    assert.equal(c1.ok, true, `conv1 failed: ${JSON.stringify(c1)}`);
+    assert.equal(fs.readFileSync(out1).subarray(0, 5).toString("latin1"), "%PDF-");
+
+    const c2 = await send({ id: 4, op: "convert", input: in2, out: out2, format: "pdf" });
+    assert.equal(c2.ok, true, `conv2 (CJK) failed: ${JSON.stringify(c2)}`);
+    assert.equal(fs.readFileSync(out2).subarray(0, 5).toString("latin1"), "%PDF-");
+    assert.ok(c2.ms < 1500, `2nd warm LOK conversion too slow: ${c2.ms}ms`);
+
+    const q = await send({ id: 5, op: "quit" });
+    assert.equal(q.ok, true);
+  } finally {
+    try { child?.kill(); } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

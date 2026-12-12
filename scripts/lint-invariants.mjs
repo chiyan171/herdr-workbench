@@ -671,8 +671,15 @@ if (prSrc.includes("fg-det-${this.provider}-${this.subTab}")) {
 }
 const feEditRel = "overlay/mods/file-editor/main.js";
 const feEditSrc = fs.readFileSync(path.join(REPO_ROOT, feEditRel), "utf8");
-if (feEditSrc.includes("fe-view-${d.n}") || feEditSrc.includes("fe-media-frame-${d.n}") || feEditSrc.includes("fe-source-links-${d.n}") || feEditSrc.includes("fe-status-${n}")) {
-  fail(feEditRel, 1, "LINT-GPUI-6", "file-editor/main.js preview/media/source-links/status scroll containers must use constant per-side IDs, never dynamic d.n");
+if (
+  feEditSrc.includes("fe-view-${d.n}")
+  || feEditSrc.includes("fe-media-frame-${d.n}")
+  || feEditSrc.includes("fe-source-links-${d.n}")
+  || feEditSrc.includes("fe-status-${n}")
+  || feEditSrc.includes("fe-dv-md-wrap-${pfx}")
+  || feEditSrc.includes("fe-dv-sh-tabs-${pfx}")
+) {
+  fail(feEditRel, 1, "LINT-GPUI-6", "file-editor/main.js preview/media/source-links/status/docview scroll containers must use constant per-side IDs, never dynamic d.n");
 }
 const psSetRel = "overlay/mods/powertools-settings/main.js";
 const psSetSrc = fs.readFileSync(path.join(REPO_ROOT, psSetRel), "utf8");
@@ -925,7 +932,7 @@ if (fs.existsSync(agentsPath)) {
   }
 }
 
-// LINT-GPUI-8: InputState.new / TextareaState.new / EditorState.new MUST NEVER run synchronously during render()
+// LINT-GPUI-8: InputState/TextareaState/EditorState/ScrollHandle/VirtualListScrollHandle.new() MUST NEVER run synchronously during render()
 for (const modName of mods) {
   const modDir = path.join(MODS_DIR, modName);
   for (const entry of fs.readdirSync(modDir)) {
@@ -1308,7 +1315,7 @@ export function checkRenderStateCreation(src, rel = "<inline>") {
       const entry = methods.get(name);
       if (!entry) continue;
       const syncBody = stripDeferredCalls(entry.body);
-      for (const m of syncBody.matchAll(/\b(InputState|TextareaState|EditorState)\.new\s*\(/g)) {
+      for (const m of syncBody.matchAll(/\b(InputState|TextareaState|EditorState|ScrollHandle|VirtualListScrollHandle)\.new\s*\(/g)) {
         const lineStart = syncBody.lastIndexOf("\n", m.index) + 1;
         if (/^\s*\/\//.test(syncBody.slice(lineStart, m.index))) continue;
         found.push({

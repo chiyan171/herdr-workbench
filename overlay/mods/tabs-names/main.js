@@ -109,6 +109,21 @@ export default class Tabs extends View {
             this.openToolTab("browser", command === "open-browser-tab" ? "open" : "toggle", cx);
           } else if (command === "dock-git" || command === "dock-sessions" || command === "dock-prompts" || command === "dock-scheduler" || command === "dock-browser") {
             this.dockToolToSidebar(command.slice(5), cx);
+          } else if (command === "dock-files") {
+            this.dockToolToSidebar("editor", cx);
+          } else if (command === "open-files-wide") {
+            const sp = spaces().find(p => p.active);
+            if (sp) {
+              const curW = shared("file-editor.wideTree");
+              setShared("file-editor.wideTree", { ...(curW && typeof curW === "object" ? curW : {}), [sp.id]: true });
+              const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
+              if (shownPanel(panel, body)) this.choosePanel(sp, null, cx);
+              if (findNode(root, "wide-files-panel")) {
+                run("layout.select", { stack: "wide-files-body", child: "wide-files" });
+                run("layout.show", { id: "wide-files-panel" });
+              }
+            }
+            this.openToolTab("editor", "open", cx);
           } else if (command === "toggle-editor" || command === "open-editor") {
             this.openToolTab("editor", command === "open-editor" ? "open" : "toggle", cx);
           }
@@ -129,10 +144,12 @@ export default class Tabs extends View {
       lastReturnTab: this.lastReturnTab.get(space.id) ?? null,
       command, now: Date.now(), pendingCreate: this.pendingTools.get(pendingKey) ?? null,
     });
-    const matchPanel = tabTools.WIDE_KIND_TO_PANEL[kind];
-    if (matchPanel && (dec.action === "select" || dec.action === "create" || dec.action === "focus")) {
+    if (dec.action === "select" || dec.action === "create" || dec.action === "focus") {
       const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
-      if (shownPanel(panel, body) === matchPanel) this.choosePanel(space, null, cx);
+      if (shownPanel(panel, body)) this.choosePanel(space, null, cx);
+      if (kind !== "editor" && findNode(root, "wide-files-panel")) {
+        run("layout.hide", { id: "wide-files-panel" });
+      }
     }
     if (dec.action === "select" || dec.action === "return") run("tab.select", { id: dec.tabId });
     else if (dec.action === "close-wide") {
@@ -149,6 +166,7 @@ export default class Tabs extends View {
 
   closeWideTab(space, wideTabId, backTabId, cx) {
     if (!space || !wideTabId) return;
+    if (findNode(layout(), "wide-files-panel")) run("layout.hide", { id: "wide-files-panel" });
     const curMap = shared("herdr.toolTabs");
     if (curMap && typeof curMap === "object") {
       let changed = false;
@@ -192,6 +210,11 @@ export default class Tabs extends View {
     const panelSlot = tabTools.WIDE_KIND_TO_PANEL[kind];
     const space = spaces().find(p => p.active);
     if (!panelSlot || !space) return;
+    if (kind === "editor") {
+      const curW = shared("file-editor.wideTree");
+      setShared("file-editor.wideTree", { ...(curW && typeof curW === "object" ? curW : {}), [space.id]: false });
+      if (findNode(layout(), "wide-files-panel")) run("layout.hide", { id: "wide-files-panel" });
+    }
     const allPanes = panes(), panesByTab = tabTools.indexPanesByTab(allPanes);
     const selectedTabId = (space.tabs ?? []).find(t => t.active)?.id ?? focused()?.tab ?? null;
     const wideTabId = tabTools.findToolTab(kind, space, panesByTab, shared("herdr.fileTabs"), shared("herdr.toolTabs"));
@@ -246,11 +269,20 @@ export default class Tabs extends View {
       toolTabs: shared("herdr.toolTabs"),
       lastReturnTab: space ? (this.lastReturnTab.get(space.id) ?? null) : null,
     });
+    if (dec.hideWideFiles && findNode(root, "wide-files-panel")) {
+      run("layout.hide", { id: "wide-files-panel" });
+    }
     if (dec.closePanel) this.choosePanel(space, null, cx);
     if (dec.action === "select" || dec.action === "return") {
       run("tab.select", { id: dec.tabId });
     } else if (dec.action === "close-wide") {
       this.closeWideTab(space, dec.tabId, dec.backTabId ?? null, cx);
+    } else if (dec.action === "leave-wide-and-show-panel") {
+      // 3A Strict 5-module mutex: exit the active wide module cleanly back to working terminal, then open target sidebar.
+      this._dockingUntil = Date.now() + 800;
+      if (dec.backTabId) run("tab.select", { id: dec.backTabId });
+      if (dec.panelId === "search") run("project-search.open");
+      else this.choosePanel(space, dec.panelId, cx);
     } else if (dec.action === "focus") {
       const pane = (panesByTab.get(dec.tabId) ?? [])[0];
       if (pane) run("pane.focus", { pane: pane.pane });
@@ -381,13 +413,27 @@ export default class Tabs extends View {
       if (sp) {
         const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
         const activePanelNow = shownPanel(panel, body);
+        const panesByTabNow = tabTools.indexPanesByTab(panes());
+        const fileTabsNow = shared("herdr.fileTabs"), toolTabsNow = shared("herdr.toolTabs");
+        const wideFilesNodeNow = findNode(root, "wide-files-panel");
+        const wantWideNext = tabTools.shouldShowWideFilesPanel({
+          wideTreeMap: shared("file-editor.wideTree"),
+          space: sp,
+          selectedTabId: c.id,
+          panesByTab: panesByTabNow,
+          fileTabs: fileTabsNow,
+          toolTabs: toolTabsNow,
+        });
+        if (wideFilesNodeNow && !wideFilesNodeNow.hidden && !wantWideNext) {
+          run("layout.hide", { id: "wide-files-panel" });
+        }
         if (activePanelNow && tabTools.shouldAutoHidePanelOnTab({
           activePanel: activePanelNow,
           space: sp,
           selectedTabId: c.id,
-          panesByTab: tabTools.indexPanesByTab(panes()),
-          fileTabs: shared("herdr.fileTabs"),
-          toolTabs: shared("herdr.toolTabs"),
+          panesByTab: panesByTabNow,
+          fileTabs: fileTabsNow,
+          toolTabs: toolTabsNow,
         })) {
           this.choosePanel(sp, null, cx);
         }
@@ -629,6 +675,18 @@ export default class Tabs extends View {
         .when(c.active && !compact, el => el.child(foot("right").right(0)));
     };
     this.syncPanel(space, panel, body, panelAllowed, cx);
+    const wideFilesNode = findNode(root, "wide-files-panel");
+    const wantWideFiles = tabTools.shouldShowWideFilesPanel({
+      wideTreeMap: shared("file-editor.wideTree"),
+      space,
+      selectedTabId: selected,
+      panesByTab,
+      fileTabs,
+      toolTabs,
+    });
+    if (!checking() && wideFilesNode && Boolean(wideFilesNode.hidden) === wantWideFiles) {
+      run(wantWideFiles ? "layout.show" : "layout.hide", { id: "wide-files-panel" });
+    }
     const activePanelNow = shownPanel(panel, body);
     if (!checking() && Date.now() > (this._dockingUntil ?? 0) && tabTools.shouldAutoHidePanelOnTab({ activePanel: activePanelNow, space, selectedTabId: selected, panesByTab, fileTabs, toolTabs })) {
       const ahKey = `${space.id}\0${selected}\0${activePanelNow}`;

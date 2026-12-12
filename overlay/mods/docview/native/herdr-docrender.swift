@@ -114,9 +114,17 @@ func renderPdfPage(doc: CGPDFDocument, pageNum: Int, maxSide: CGFloat, outPath: 
   ctx.interpolationQuality = .high
   ctx.setAllowsAntialiasing(true)
   ctx.setShouldAntialias(true)
-  let xform = page.getDrawingTransform(boxType, rect: CGRect(x: 0, y: 0, width: pw, height: ph), rotate: 0, preserveAspectRatio: true)
+  // NOTE: Apple's CGPDFPage.getDrawingTransform() clamps scale <= 1.0 and NEVER upscales when
+  // rect > page box (shrinking 72-DPI PDFs/slides into the center of a 2160px canvas).
+  // Pre-scaling the CGContext by (pw/rw, ph/rh) and passing the exact 1:1 rotated box rect
+  // preserves Apple's exact rotation & CropBox-origin handling while scaling cleanly up AND down.
+  ctx.saveGState()
+  ctx.scaleBy(x: CGFloat(pw) / rw, y: CGFloat(ph) / rh)
+  ctx.clip(to: CGRect(x: 0, y: 0, width: rw, height: rh))
+  let xform = page.getDrawingTransform(boxType, rect: CGRect(x: 0, y: 0, width: rw, height: rh), rotate: 0, preserveAspectRatio: true)
   ctx.concatenate(xform)
   ctx.drawPDFPage(page)
+  ctx.restoreGState()
   guard let img = ctx.makeImage() else { return nil }
   guard writeImageAtomically(img, to: outPath, format: format, quality: quality) else { return nil }
   return (pw, ph)
@@ -158,7 +166,8 @@ func handlePdfThumbs(_ req: [String: Any]) -> [String: Any] {
         let dir = req["dir"] as? String, !dir.isEmpty else {
     return ["ok": false, "error": "Missing pdf or dir"]
   }
-  guard let doc = pdfCache.open(pdf) else {
+  // Open an independent CGPDFDocument so background thumbnails NEVER contend with interactive pdf_page
+  guard let doc = CGPDFDocument(URL(fileURLWithPath: pdf) as CFURL), doc.numberOfPages > 0 else {
     return ["ok": false, "error": "Cannot open PDF"]
   }
   let total = doc.numberOfPages
@@ -184,6 +193,70 @@ func handlePdfThumbs(_ req: [String: Any]) -> [String: Any] {
   }
   let list = results.compactMap { $0 }
   return ["ok": true, "pages": total, "count": list.count, "ext": format, "thumbs": list]
+}
+
+func imagePixelSize(_ path: String) -> (width: Int, height: Int)? {
+  let url = URL(fileURLWithPath: path)
+  guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+        let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+        let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+        w > 0 && h > 0 else {
+    return nil
+  }
+  return (w, h)
+}
+
+func handlePdfPagesBatch(_ req: [String: Any]) -> [String: Any] {
+  guard let pdf = req["pdf"] as? String, !pdf.isEmpty,
+        let dir = req["dir"] as? String, !dir.isEmpty,
+        let prefix = req["prefix"] as? String, !prefix.isEmpty,
+        let rawPages = req["pages"] as? [Any], !rawPages.isEmpty else {
+    return ["ok": false, "error": "Missing pdf, dir, prefix or pages"]
+  }
+  // Independent CGPDFDocument so multi-core background prefetch has ZERO lock contention with interactive pdf_page
+  guard let doc = CGPDFDocument(URL(fileURLWithPath: pdf) as CFURL), doc.numberOfPages > 0 else {
+    return ["ok": false, "error": "Cannot open PDF"]
+  }
+  let total = doc.numberOfPages
+  let side = CGFloat((req["side"] as? NSNumber)?.doubleValue ?? 2160.0)
+  let format = (req["format"] as? String) == "png" ? "png" : "jpg"
+  let quality = (req["quality"] as? NSNumber)?.doubleValue ?? 0.90
+  var seen = Set<Int>()
+  var targets: [Int] = []
+  for item in rawPages {
+    let n = (item as? NSNumber)?.intValue ?? 0
+    if n >= 1 && n <= total && !seen.contains(n) {
+      seen.insert(n)
+      targets.append(n)
+      if targets.count >= 24 { break }
+    }
+  }
+  if targets.isEmpty { return ["ok": true, "pages": total, "rendered": []] }
+  try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+
+  var results = Array<[String: Any]?>(repeating: nil, count: targets.count)
+  let resLock = NSLock()
+  DispatchQueue.concurrentPerform(iterations: targets.count) { i in
+    autoreleasepool {
+      let pageNum = targets[i]
+      let outPath = "\(dir)/\(prefix)\(pageNum).\(format)"
+      let sz: (width: Int, height: Int)?
+      if FileManager.default.fileExists(atPath: outPath), let existing = imagePixelSize(outPath) {
+        sz = existing
+      } else {
+        sz = renderPdfPage(doc: doc, pageNum: pageNum, maxSide: max(32, side), outPath: outPath, format: format == "png" ? "png" : "jpeg", quality: quality)
+      }
+      if let sz = sz {
+        let entry: [String: Any] = ["page": pageNum, "path": outPath, "ext": format, "width": sz.width, "height": sz.height]
+        resLock.lock()
+        results[i] = entry
+        resLock.unlock()
+      }
+    }
+  }
+  let rendered = results.compactMap { $0 }
+  return ["ok": true, "pages": total, "rendered": rendered]
 }
 
 func handleQlPreview(_ req: [String: Any]) -> [String: Any] {
@@ -259,48 +332,68 @@ func handleImgConvert(_ req: [String: Any]) -> [String: Any] {
   return ["ok": true, "path": out, "ext": format, "width": img.width, "height": img.height]
 }
 
-// MARK: - Main NDJSON Loop
+// MARK: - Concurrent Dual-Queue NDJSON Loop (Zero Head-of-Line Blocking)
 
 let stdout = FileHandle.standardOutput
+let emitLock = NSLock()
+let interactiveQueue = DispatchQueue(label: "herdr.docrender.interactive", qos: .userInteractive, attributes: .concurrent)
+let backgroundQueue = DispatchQueue(label: "herdr.docrender.background", qos: .utility, attributes: .concurrent)
+let activeGroup = DispatchGroup()
+
 func emit(_ obj: [String: Any]) {
   if var data = try? JSONSerialization.data(withJSONObject: obj) {
     data.append(0x0A)
+    emitLock.lock()
     stdout.write(data)
+    emitLock.unlock()
   }
 }
 
 while let line = readLine(strippingNewline: true) {
-  autoreleasepool {
-    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty { return }
-    guard let data = trimmed.data(using: .utf8),
-          let req = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-      emit(["ok": false, "error": "Invalid JSON"])
-      return
-    }
-    let id = req["id"]
-    let op = (req["op"] as? String) ?? ""
-    var res: [String: Any]
-    switch op {
-    case "ping":
-      res = ["ok": true, "pid": Int(ProcessInfo.processInfo.processIdentifier)]
-    case "pdf_page":
-      res = handlePdfPage(req)
-    case "pdf_thumbs":
-      res = handlePdfThumbs(req)
-    case "ql_preview":
-      res = handleQlPreview(req)
-    case "img_convert":
-      res = handleImgConvert(req)
-    case "quit":
-      res = ["ok": true]
-      if let id = id { res["id"] = id }
-      emit(res)
-      exit(0)
-    default:
-      res = ["ok": false, "error": "Unknown op: \(op)"]
-    }
+  let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+  if trimmed.isEmpty { continue }
+  guard let data = trimmed.data(using: .utf8),
+        let req = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+    emit(["ok": false, "error": "Invalid JSON"])
+    continue
+  }
+  let id = req["id"]
+  let op = (req["op"] as? String) ?? ""
+  if op == "quit" {
+    var res: [String: Any] = ["ok": true]
     if let id = id { res["id"] = id }
     emit(res)
+    exit(0)
+  }
+  if op == "ping" {
+    var res: [String: Any] = ["ok": true, "pid": Int(ProcessInfo.processInfo.processIdentifier)]
+    if let id = id { res["id"] = id }
+    emit(res)
+    continue
+  }
+  let q = (op == "pdf_thumbs" || op == "pdf_pages_batch" || op == "ql_preview") ? backgroundQueue : interactiveQueue
+  activeGroup.enter()
+  q.async {
+    defer { activeGroup.leave() }
+    autoreleasepool {
+      var res: [String: Any]
+      switch op {
+      case "pdf_page":
+        res = handlePdfPage(req)
+      case "pdf_thumbs":
+        res = handlePdfThumbs(req)
+      case "pdf_pages_batch":
+        res = handlePdfPagesBatch(req)
+      case "ql_preview":
+        res = handleQlPreview(req)
+      case "img_convert":
+        res = handleImgConvert(req)
+      default:
+        res = ["ok": false, "error": "Unknown op: \(op)"]
+      }
+      if let id = id { res["id"] = id }
+      emit(res)
+    }
   }
 }
+activeGroup.wait()

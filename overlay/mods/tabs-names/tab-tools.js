@@ -1,16 +1,17 @@
 // Pure, zero-dependency toolbar tool-tab state machine & O(P) pane indexing for tabs-names.
 
 export const TOOL_SPEC = {
-  editor: { name: "Editor", mod: "file-editor" },
+  editor: { name: "Files", mod: "file-editor" },
   git: { name: "Git", mod: "git-panel" },
   sessions: { name: "Sessions", mod: "session-manager" },
   prompts: { name: "Prompts", mod: "prompt-manager" },
   scheduler: { name: "Scheduler", mod: "scheduler" },
   browser: { name: "Browser", mod: "browser-annotator" },
 };
-// Self-contained modules whose widescreen tab and right sidebar are mutually exclusive.
-// `files` and `search` are intentionally excluded so Files sidebar coexists with Editor tab.
+// Unified 5-module + browser mutex mapping: EVERY top-right module (Files, 会话, Prompt, 定时, Git)
+// shares the exact same wide-tab <-> right-sidebar toggle and strict mutual-exclusion state machine.
 export const PANEL_TO_WIDE_KIND = {
+  files: "editor",
   sessions: "sessions",
   prompts: "prompts",
   scheduler: "scheduler",
@@ -19,6 +20,7 @@ export const PANEL_TO_WIDE_KIND = {
   browser: "browser",
 };
 export const WIDE_KIND_TO_PANEL = {
+  editor: "files",
   sessions: "sessions",
   prompts: "prompts",
   scheduler: "scheduler",
@@ -283,26 +285,51 @@ export function decidePanelAction({
 }) {
   const slot = panelId === "git" ? "changes" : panelId;
   const wideKind = PANEL_TO_WIDE_KIND[slot] ?? null;
+  const activeWide = space ? findActiveWideKind(space, selectedTabId, panesByTab, fileTabs, toolTabs) : null;
+  const resolveBackTab = (excludeId) => {
+    if (!space || !Array.isArray(space.tabs)) return null;
+    if (lastReturnTab && lastReturnTab !== excludeId && space.tabs.some((t) => t.id === lastReturnTab)) {
+      return lastReturnTab;
+    }
+    const nonTool = space.tabs.find((t) => t.id !== excludeId && !isAnyToolTab(t.id, space, panesByTab, fileTabs, toolTabs));
+    return nonTool?.id ?? space.tabs.find((t) => t.id !== excludeId)?.id ?? null;
+  };
+
   if (wideKind && space) {
     const wideTabId = findToolTab(wideKind, space, panesByTab, fileTabs, toolTabs);
     if (wideTabId) {
-      const closePanel = activePanel === slot;
+      const closePanel = Boolean(activePanel);
       if (wideTabId === selectedTabId) {
-        const back = (lastReturnTab && lastReturnTab !== wideTabId && (space.tabs ?? []).some((t) => t.id === lastReturnTab))
-          ? lastReturnTab
-          : ((space.tabs ?? []).find((t) => t.id !== wideTabId)?.id ?? null);
-        return { action: "close-wide", tabId: wideTabId, backTabId: back, closePanel };
+        return { action: "close-wide", tabId: wideTabId, backTabId: resolveBackTab(wideTabId), closePanel, hideWideFiles: true };
       }
-      return { action: "select", tabId: wideTabId, closePanel };
+      return { action: "select", tabId: wideTabId, closePanel, hideWideFiles: wideKind !== "editor" };
     }
+  }
+  // 3A Strict 5-module mutex: clicking module B while module A is open in wide mode exits wide mode
+  // cleanly back to the working terminal and shows module B's right sidebar (zero dual-panel clutter).
+  if (activeWide && activeWide.kind !== wideKind) {
+    const backTabId = resolveBackTab(activeWide.tabId);
+    return {
+      action: "leave-wide-and-show-panel",
+      leaveTabId: activeWide.tabId,
+      leaveKind: activeWide.kind,
+      backTabId,
+      panelId: slot,
+      hideWideFiles: true,
+    };
   }
   if (activePanel === slot || (slot === "files" && activePanel === "search")) return { action: "hide-panel" };
   if (slot === "search") return { action: "search" };
-  return { action: "show-panel", panelId: slot };
+  return { action: "show-panel", panelId: slot, hideWideFiles: true };
 }
 
 export function shouldAutoHidePanelOnTab({ activePanel, space, selectedTabId, panesByTab, fileTabs, toolTabs }) {
   if (!activePanel || !space || !selectedTabId) return false;
-  const activeWide = findActiveWideKind(space, selectedTabId, panesByTab, fileTabs, toolTabs);
-  return Boolean(activeWide && activeWide.panelSlot === activePanel);
+  return Boolean(findActiveWideKind(space, selectedTabId, panesByTab, fileTabs, toolTabs));
+}
+
+export function shouldShowWideFilesPanel({ wideTreeMap, space, selectedTabId, panesByTab, fileTabs, toolTabs }) {
+  if (!space || !selectedTabId || !wideTreeMap || typeof wideTreeMap !== "object") return false;
+  if (!wideTreeMap[space.id]) return false;
+  return findToolTab("editor", space, panesByTab, fileTabs, toolTabs) === selectedTabId;
 }

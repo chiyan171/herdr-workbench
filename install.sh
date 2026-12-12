@@ -276,6 +276,28 @@ if [ "$(uname -s)" = "Darwin" ] && [ -f "$TARGET/mods/docview/native/herdr-docre
   fi
 fi
 
+if [ -f "$TARGET/mods/docview/native/herdr-loconvert.c" ]; then
+  LOK_SRC="$TARGET/mods/docview/native/herdr-loconvert.c"
+  LOK_BIN="$TARGET/data/docview/herdr-loconvert"
+  CLANG_BIN="$(command -v clang 2>/dev/null || echo /usr/bin/clang)"
+  if [ -x "$CLANG_BIN" ]; then
+    mkdir -p "$TARGET/data/docview"
+    if [ ! -x "$LOK_BIN" ] || [ "$LOK_SRC" -nt "$LOK_BIN" ]; then
+      echo "==> Building persistent LibreOfficeKit converter ($LOK_BIN)..."
+      LOK_TMP="$LOK_BIN.tmp.$$"
+      if "$CLANG_BIN" -O2 "$LOK_SRC" -o "$LOK_TMP" -ldl; then
+        mv -f "$LOK_TMP" "$LOK_BIN"
+        echo "==> Persistent LibreOfficeKit converter ready (in-memory Office->PDF)."
+      else
+        rm -f "$LOK_TMP"
+        echo "==> Persistent LibreOfficeKit converter compile failed; falling back to soffice pool."
+      fi
+    else
+      echo "==> Persistent LibreOfficeKit converter up-to-date ($LOK_BIN)."
+    fi
+  fi
+fi
+
 # Reconcile stale background daemons scoped strictly to $TARGET (never affects parallel test daemons)
 if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
   for daemon in \
@@ -286,6 +308,7 @@ if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
   done
   pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
   pkill -f "$TARGET/data/docview/herdr-docrender" 2>/dev/null || true
+  pkill -f "$TARGET/data/docview/herdr-loconvert" 2>/dev/null || true
   rm -f "$TARGET/data/docview/daemon.json" "$TARGET/data/web-viewer/daemon.json"
   if [ "$(uname -s)" = "Darwin" ] && launchctl list "com.herdr.scheduler" >/dev/null 2>&1; then
     launchctl kickstart -k "gui/$(id -u)/com.herdr.scheduler" 2>/dev/null || true

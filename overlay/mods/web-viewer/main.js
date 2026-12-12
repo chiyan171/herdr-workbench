@@ -11,7 +11,7 @@ import {
 import { readFile, unlink } from "fs/promises";
 import {
   TOOLBAR_HEIGHT, estimateStageRect, normalizeWebInput, rectSignature,
-  resolveOwnPane, shouldShowLiveWebView, webTabLabel,
+  resolveOwnPane, shouldRetryWebViewDaemonError, shouldShowLiveWebView, webTabLabel,
 } from "./core.js";
 import { resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
@@ -114,11 +114,11 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
     return d;
   } catch (e) {
     const msg = String(e?.message ?? e ?? "");
-    // On first attempt, retry ANY transport/timeout/401 failure with forceRefresh=true (evicts stale shared("web.daemon"))
-    if (retry && !/host task limit/i.test(msg) && (!e?.httpStatus || e.httpStatus === 401)) {
+    // On first attempt, retry ANY transport/timeout/401/403/5xx (incl. local proxy 502 on dead daemon port)
+    if (retry && shouldRetryWebViewDaemonError(e)) {
       cachedDaemon = null;
       try { setShared("web.daemon", null); } catch {}
-      if (e?.httpStatus === 401) await unlink(stateFile()).catch(() => {});
+      if (e?.httpStatus === 401 || e?.httpStatus === 403 || (e?.httpStatus >= 500)) await unlink(stateFile()).catch(() => {});
       return daemonReq(method, ep, payload, false, sleepFn);
     }
     throw e;
