@@ -142,6 +142,24 @@ export function detectExecutable(binName, { pathEnv = process.env.PATH || "", ex
   return null;
 }
 
+const MAX_GENERATIONS = 10;
+
+export function pruneGenerations(gensRoot, maxKeep = MAX_GENERATIONS) {
+  if (!gensRoot || !fs.existsSync(gensRoot) || maxKeep < 2) return { removed: 0, kept: 0 };
+  const gens = fs.readdirSync(gensRoot)
+    .filter((d) => d !== "latest" && fs.existsSync(path.join(gensRoot, d, "manifest.json")))
+    .sort();
+  if (gens.length <= maxKeep) return { removed: 0, kept: gens.length };
+  // Always preserve gens[0] (pre-install baseline for --uninstall) + newest (maxKeep - 1) generations
+  const keepSet = new Set([gens[0], ...gens.slice(-(maxKeep - 1))]);
+  let removed = 0;
+  for (const g of gens) {
+    if (keepSet.has(g)) continue;
+    try { fs.rmSync(path.join(gensRoot, g), { recursive: true, force: true }); removed++; } catch {}
+  }
+  return { removed, kept: gens.length - removed };
+}
+
 export function createGenerationSnapshot(targetDir, overlayDir, genId = null) {
   const id = genId || new Date().toISOString().replace(/[:.]/g, "-");
   const gensRoot = path.join(targetDir, "data", "herdr-recovery", "generations");
@@ -180,6 +198,7 @@ export function createGenerationSnapshot(targetDir, overlayDir, genId = null) {
   };
   writeJsonAtomic(path.join(genDir, "manifest.json"), manifest);
   fs.writeFileSync(path.join(gensRoot, "latest"), `${id}\n`, "utf8");
+  pruneGenerations(gensRoot);
   return { id, genDir, manifest };
 }
 

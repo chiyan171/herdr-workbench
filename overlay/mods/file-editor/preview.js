@@ -14,6 +14,26 @@ const FILE_STAMP = 'sys=$(uname); file_stamp(){ [ "$sys" = Darwin ] && stat -L -
 const sha256 = (s) => createHash("sha256").update(s).digest("hex"), cacheRoot = () => `${appHome()}/data/file-editor-preview`, htmlCacheDir = () => `${cacheRoot()}/html-cache`, daemonStateFile = () => `${cacheRoot()}/html-daemon.json`, asset = (p) => p.slice(appHome().length + 1);
 const exists = (p) => (typeof fsp.exists === "function" ? fsp.exists(p) : fsp.access(p).then(() => true)).catch(() => false);
 const checked = async (cmd, args, opts, run = exec) => { const r = await run(cmd, args, opts); if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0] || `${cmd} failed`); return r.stdout.trim(); };
+export function invalidateStamp(p, on) {
+  stampCache.delete(`${on ?? ""}\0${p}`);
+}
+export function invalidateRemoteCaches(p, on) {
+  invalidateStamp(p, on);
+  if (!p) return;
+  const ping = async (sf, hdr) => {
+    try {
+      const st = JSON.parse(await readFile(sf, "utf8"));
+      if (!st?.port || !st?.token) return;
+      await fetch(`http://127.0.0.1:${st.port}/invalidate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", [hdr]: String(st.token) },
+        body: JSON.stringify({ path: p, on: on ?? "" }),
+      }).catch(() => {});
+    } catch {}
+  };
+  ping(daemonStateFile(), "x-herdr-token");
+  ping(`${appHome()}/data/docview/daemon.json`, "x-docview-token");
+}
 export async function stamp(p, on, run = exec, { fresh = false } = {}) {
   const ck = `${on ?? ""}\0${p}`;
   if (!fresh && run === exec) {
@@ -248,6 +268,13 @@ export async function readTextPreview(kind, p, on, text, opts = {}) {
   return { dir: null, asset: asset(imgPath), key, ...dim };
 }
 export async function openBrowser(p, on, sleepFn = null) { return (await daemonPost("/browse", { path: p, on: on ?? "" }, true, sleepFn)).url; }
+export async function openBrowserMeta(p, on, sleepFn = null, { fresh = false } = {}) {
+  return daemonPost("/browse", { path: p, on: on ?? "", ...(fresh ? { fresh: true } : {}) }, true, sleepFn);
+}
+export async function revalidateRemoteHtml(p, on, prevSha, sleepFn = null) {
+  if (!p || !on) return { changed: false, sha: prevSha || "" };
+  return daemonPost("/revalidate", { path: p, on, prevSha: prevSha || "" }, false, sleepFn).catch(() => ({ changed: false, sha: prevSha || "" }));
+}
 export async function readLargeText(p, on, limit = 16 * 1024 * 1024) {
   if (!on) {
     const raw = await readFile(p, "utf8");

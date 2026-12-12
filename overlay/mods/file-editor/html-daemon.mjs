@@ -1,6 +1,7 @@
 // Warm persistent headless Chrome CDP + loopback server for instant HTML snapshots and Open in Browser.
 import http from "http"; import fs from "fs"; import path from "path"; import os from "os"; import zlib from "zlib";
-import { randomBytes } from "crypto"; import { execFile, execFileSync, spawn } from "child_process"; import { promisify } from "util"; import { pathToFileURL } from "url";
+import { createHash, randomBytes } from "crypto"; import { execFile, execFileSync, spawn } from "child_process"; import { promisify } from "util"; import { pathToFileURL } from "url";
+const shaOf = (buf) => createHash("sha256").update(buf || Buffer.alloc(0)).digest("hex").slice(0, 16);
 import { HTML_WIDTH, MAX_BYTES, buildHtmlCsp, clampHtmlHeight, resolveProjectPath } from "./preview-core.js";
 const execFileAsync = promisify(execFile);
 const HC_BIN = [path.join(os.homedir(), ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc"].find((p) => fs.existsSync(p)) || "hc";
@@ -73,7 +74,7 @@ async function readAsset(sess, rel) {
       const data = decodeTaggedPayload(stdout);
       if (!data || data.length > REMOTE_LIMIT) return null;
       remoteAssetCache.delete(ck);
-      remoteAssetCache.set(ck, { buf: data, at: Date.now() });
+      remoteAssetCache.set(ck, { buf: data, sha: shaOf(data), at: Date.now() });
       if (remoteAssetCache.size > REMOTE_ASSET_MAX) remoteAssetCache.delete(remoteAssetCache.keys().next().value);
       return data;
     });
@@ -105,9 +106,9 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
     return cdpBoot;
   }
   const MAX_SESSIONS = 64;
-async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true) {
+async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true, { fresh = false } = {}) {
   const rk = `${machine}\0${filePath}`;
-  const hitReal = realCache.get(rk);
+  const hitReal = !fresh ? realCache.get(rk) : null;
   const realFresh = hitReal && Date.now() - hitReal.at < 60000 ? hitReal.val : null;
   if (realFresh) {
     const dir = path.posix.dirname(realFresh);
@@ -116,11 +117,11 @@ async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true) {
       const ck = `${machine}\0${rootHit}\0${realFresh}`;
       const assetHit = remoteAssetCache.get(ck);
       if (!wantBytes || (assetHit && Date.now() - assetHit.at < REMOTE_ASSET_TTL_MS)) {
-        return { file: realFresh, root: rootHit };
+        return { file: realFresh, root: rootHit, cached: true, sha: assetHit?.sha || "" };
       }
     }
   }
-  return dedupe(`meta:${rk}:${wantBytes ? 1 : 0}`, async () => {
+  return dedupe(`meta:${rk}:${wantBytes ? 1 : 0}:${fresh ? "f" : "c"}`, async () => {
     try {
       const { stdout } = await execFileAsync(
         HC_BIN,
@@ -139,34 +140,36 @@ async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true) {
         if (realCache.size > 200) realCache.delete(realCache.keys().next().value);
         rootCache.set(`${machine}\0${dir}`, root);
         if (rootCache.size > 200) rootCache.delete(rootCache.keys().next().value);
+        let sha = "";
         if (wantBytes) {
           const rawTail = stdout.subarray(idx + marker.length);
           const body = rawTail.length ? decodeTaggedPayload(rawTail) : rawTail;
           if (body.length <= REMOTE_LIMIT) {
+            sha = shaOf(body);
             const ck = `${machine}\0${root}\0${file}`;
             remoteAssetCache.delete(ck);
-            remoteAssetCache.set(ck, { buf: body, at: now });
+            remoteAssetCache.set(ck, { buf: body, sha, at: now });
             if (remoteAssetCache.size > REMOTE_ASSET_MAX) remoteAssetCache.delete(remoteAssetCache.keys().next().value);
           }
         }
-        return { file, root };
+        return { file, root, cached: false, sha };
       }
     } catch {}
     const file = await resolveRemoteRealpath(filePath, machine);
     const root = await projectRoot(file, machine);
-    return { file, root };
+    return { file, root, cached: false, sha: "" };
   });
 }
-  const makeSession = async (filePath, machine, draft, staticMode) => {
-    const { file, root } = machine
-      ? await fetchRemoteMetaAndMain(filePath, machine, draft === null || draft === undefined)
-      : (() => { const f = fs.realpathSync(filePath); return { file: f, root: null }; })();
-    const finalRoot = root ?? await projectRoot(file, machine);
+  const makeSession = async (filePath, machine, draft, staticMode, { fresh = false } = {}) => {
+    const meta = machine
+      ? await fetchRemoteMetaAndMain(filePath, machine, draft === null || draft === undefined, { fresh })
+      : (() => { const f = fs.realpathSync(filePath); return { file: f, root: null, cached: false, sha: "" }; })();
+    const finalRoot = meta.root ?? await projectRoot(meta.file, machine);
     const sid = randomBytes(12).toString("hex"), tok = randomBytes(16).toString("hex");
-    const rel = path.posix.relative(finalRoot, file).split("/").map(encodeURIComponent).join("/");
-    sessions.set(sid, { file, root: finalRoot, machine: machine || "", draft: draft ?? null, staticMode, tok, exp: Date.now() + (staticMode ? 60000 : 900000) });
+    const rel = path.posix.relative(finalRoot, meta.file).split("/").map(encodeURIComponent).join("/");
+    sessions.set(sid, { file: meta.file, root: finalRoot, machine: machine || "", draft: draft ?? null, staticMode, tok, exp: Date.now() + (staticMode ? 60000 : 900000) });
     if (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
-    return { sid, url: `http://${host}/s/${sid}/${rel}?__herdr_preview=${tok}` };
+    return { sid, url: `http://${host}/s/${sid}/${rel}?__herdr_preview=${tok}`, cached: Boolean(meta.cached), sha: meta.sha || "" };
   };
   const readBody = (req) => new Promise((res, rej) => {
     const chunks = [];
@@ -204,7 +207,16 @@ async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true) {
     try {
       if (req.method === "GET" && u.pathname === "/health") return json(res, 200, { ok: true, pid: process.pid });
       const body = await readBody(req);
-      if (req.method === "POST" && u.pathname === "/browse") return json(res, 200, { url: (await makeSession(body.path, body.on, null, false)).url });
+      if (req.method === "POST" && u.pathname === "/browse") {
+        const s = await makeSession(body.path, body.on, null, false, { fresh: Boolean(body.fresh) });
+        return json(res, 200, { url: s.url, cached: s.cached, sha: s.sha });
+      }
+      if (req.method === "POST" && u.pathname === "/revalidate") {
+        if (!body.path || !body.on) return json(res, 400, { error: "Missing path or on" });
+        const meta = await fetchRemoteMetaAndMain(body.path, body.on, true, { fresh: true });
+        const prevSha = typeof body.prevSha === "string" ? body.prevSha : "";
+        return json(res, 200, { ok: true, changed: Boolean(meta.sha && prevSha && meta.sha !== prevSha), sha: meta.sha || "" });
+      }
       if (req.method === "POST" && u.pathname === "/prewarm") {
         const items = Array.isArray(body.items) ? body.items.slice(0, 6) : [];
         let queued = 0;
@@ -215,6 +227,23 @@ async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true) {
           }
         }
         return json(res, 200, { ok: true, queued });
+      }
+      if (req.method === "POST" && u.pathname === "/invalidate") {
+        const targetPath = typeof body.path === "string" ? body.path : "";
+        const machine = typeof body.on === "string" ? body.on : "";
+        let cleared = 0;
+        if (targetPath && machine) {
+          const rk = `${machine}\0${targetPath}`;
+          const resolved = realCache.get(rk)?.val || targetPath;
+          if (realCache.delete(rk)) cleared++;
+          for (const ck of [...remoteAssetCache.keys()]) {
+            if (ck.startsWith(`${machine}\0`) && (ck.endsWith(`\0${targetPath}`) || ck.endsWith(`\0${resolved}`))) {
+              remoteAssetCache.delete(ck);
+              cleared++;
+            }
+          }
+        }
+        return json(res, 200, { ok: true, cleared });
       }
       if (req.method === "POST" && u.pathname === "/snapshot") {
         const out = await serial(async () => {

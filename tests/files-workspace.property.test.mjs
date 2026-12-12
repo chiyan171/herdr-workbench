@@ -73,8 +73,10 @@ test("FW1: classifyWorkspaceDoc routes all workspace document types deterministi
   // Local HTML with external policy -> external-html
   assert.equal(classifyWorkspaceDoc("/proj/report.html", { platform: "macos", webOpenPolicy: "external" }), "external-html");
   assert.equal(classifyWorkspaceDoc("/proj/report.html", { platform: "macos", webEngine: "external" }), "external-html");
-  // Remote SSH HTML -> text (never local WKWebView)
-  assert.equal(classifyWorkspaceDoc("/srv/index.html", { platform: "macos", on: "remote-a" }), "text");
+  // Remote SSH HTML uses unified 120 FPS WKWebView on macOS (via html-daemon loopback URL, 0 Chrome spawn)
+  assert.equal(classifyWorkspaceDoc("/srv/index.html", { platform: "macos", on: "remote-a" }), "native-html");
+  assert.equal(classifyWorkspaceDoc("/srv/index.html", { platform: "macos", on: "remote-a", forceEditor: true }), "text");
+  assert.equal(classifyWorkspaceDoc("/srv/index.html", { platform: "macos", on: "remote-a", webEngine: "external" }), "text");
   // Linux fallback -> text
   assert.equal(classifyWorkspaceDoc("/home/dev/index.html", { platform: "linux" }), "text");
 });

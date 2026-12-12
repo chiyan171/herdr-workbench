@@ -231,6 +231,15 @@ class NativeRenderer {
 const native = new NativeRenderer();
 
 // MARK: - Persistent In-Memory LibreOfficeKit Converter (eliminates ~2.5-3.5s per-file soffice cold boot)
+// Includes periodic idle recycling (prevents long-run LOK RSS bloat) + 3-crash/60s circuit breaker.
+
+// Calibrated empirically from 30-round real PPTX stress bench (654 MB steady plateau, +0.13 MB/conv):
+// 1200 MB (~1.8x plateau) avoids false recycles while catching true leaks; 80 converts bounds drift <12 MB.
+const LOK_MAX_CONVERTS = 80;
+const LOK_MAX_RSS_KB = 1200 * 1024;
+const LOK_CRASH_WINDOW_MS = 60000;
+const LOK_CRASH_LIMIT = 3;
+const LOK_CIRCUIT_COOLDOWN_MS = 300000;
 
 class LokConverter {
   constructor() {
@@ -246,7 +255,16 @@ class LokConverter {
     this.interactiveQueue = [];
     this.prewarmQueue = [];
     this.closed = false;
+    this.convertCount = 0;
+    this.crashTimestamps = [];
+    this.circuitOpenUntil = 0;
+    this.intentionalExit = false;
+    this.recycling = false;
     this.disabled = !LO_FRAMEWORKS || process.env.DOCVIEW_NO_LOK === "1";
+  }
+
+  isCircuitOpen() {
+    return Date.now() < this.circuitOpenUntil;
   }
 
   hasBinary() {
@@ -259,7 +277,7 @@ class LokConverter {
   }
 
   isReady() {
-    return Boolean(!this.disabled && this.ready && this.proc && !this.proc.killed && this.proc.exitCode === null);
+    return Boolean(!this.disabled && !this.isCircuitOpen() && this.ready && this.proc && !this.proc.killed && this.proc.exitCode === null);
   }
 
   ensureCompiledBackground() {
@@ -281,7 +299,7 @@ class LokConverter {
   }
 
   async spawnWorker() {
-    if (this.disabled) return false;
+    if (this.disabled || this.closed || this.isCircuitOpen()) return false;
     if (this.proc && !this.proc.killed && this.proc.exitCode === null) return true;
     if (!this.hasBinary()) {
       this.ensureCompiledBackground();
@@ -335,12 +353,22 @@ class LokConverter {
       });
 
       const onDead = () => {
+        const expected = this.intentionalExit || this.closed;
+        this.intentionalExit = false;
         if (this.proc === child) {
           this.proc = null;
           this.ready = false;
           const r = this.readyResolve;
           this.readyResolve = null;
           r?.(false);
+        }
+        if (!expected) {
+          const now = Date.now();
+          this.crashTimestamps = this.crashTimestamps.filter((ts) => now - ts < LOK_CRASH_WINDOW_MS);
+          this.crashTimestamps.push(now);
+          if (this.crashTimestamps.length >= LOK_CRASH_LIMIT) {
+            this.circuitOpenUntil = now + LOK_CIRCUIT_COOLDOWN_MS;
+          }
         }
         if (this.activeReq) {
           const cur = this.activeReq;
@@ -379,7 +407,7 @@ class LokConverter {
   }
 
   async waitReady(maxWaitMs = 4000) {
-    if (this.disabled) return false;
+    if (this.disabled || this.closed || this.isCircuitOpen()) return false;
     if (this.isReady()) return true;
     if (!this.proc) {
       const ok = await this.spawnWorker();
@@ -428,8 +456,40 @@ class LokConverter {
     }
   }
 
+  maybeRecycleOnIdle() {
+    if (this.closed || this.recycling || !this.proc || this.activeReq || this.interactiveQueue.length > 0 || this.prewarmQueue.length > 0) return;
+    const doRecycle = () => {
+      if (this.closed || this.recycling || !this.proc || this.activeReq || this.interactiveQueue.length > 0 || this.prewarmQueue.length > 0) return;
+      this.recycling = true;
+      this.intentionalExit = true;
+      this.convertCount = 0;
+      const old = this.proc;
+      this.proc = null;
+      this.ready = false;
+      try { old.stdin.write('{"op":"quit"}\n'); } catch {}
+      setTimeout(() => { try { if (old.exitCode === null) old.kill("SIGTERM"); } catch {} }, 800).unref?.();
+      setTimeout(() => {
+        this.recycling = false;
+        if (!this.closed && !this.isCircuitOpen()) this.spawnWorker().catch(() => {});
+      }, 200).unref?.();
+    };
+    if (this.convertCount >= LOK_MAX_CONVERTS) {
+      doRecycle();
+      return;
+    }
+    if (this.convertCount > 0 && this.convertCount % 10 === 0 && this.proc?.pid) {
+      const pid = String(this.proc.pid);
+      execFileAsync("/bin/ps", ["-o", "rss=", "-p", pid], { timeout: 1500 })
+        .then(({ stdout }) => {
+          const rssKb = Number(String(stdout || "").trim()) || 0;
+          if (rssKb > LOK_MAX_RSS_KB) doRecycle();
+        })
+        .catch(() => {});
+    }
+  }
+
   async convert(input, out, format, filterOptions = "", { isPrewarm = false, signal = null, timeoutMs = 120000 } = {}) {
-    if (this.disabled) return null;
+    if (this.disabled || this.isCircuitOpen()) return null;
     const ready = await this.waitReady(isPrewarm ? 500 : 4000);
     if (!ready) return null;
     if (signal?.aborted) {
@@ -444,6 +504,12 @@ class LokConverter {
       if (isPrewarm) this.prewarmQueue.push(entry);
       else this.interactiveQueue.push(entry);
       this.pump();
+    }).then((res) => {
+      if (res?.ok) {
+        this.convertCount++;
+        setImmediate(() => this.maybeRecycleOnIdle());
+      }
+      return res;
     }).catch((e) => {
       if (e?.code === "cancelled") throw e;
       return null;
@@ -452,6 +518,7 @@ class LokConverter {
 
   close() {
     this.closed = true;
+    this.intentionalExit = true;
     if (this.proc && !this.proc.killed) {
       try { this.proc.stdin.write('{"op":"quit"}\n'); } catch {}
       try { this.proc.kill("SIGTERM"); } catch {}
@@ -1359,6 +1426,8 @@ const server = http.createServer(async (req, res) => {
         nativeAlive: Boolean(native.proc && native.proc.exitCode === null),
         lok: lok.hasBinary(),
         lokReady: lok.isReady(),
+        lokConverts: lok.convertCount,
+        lokCircuitOpen: lok.isCircuitOpen(),
         queued: prewarmQueue.length,
       });
     }
@@ -1366,6 +1435,30 @@ const server = http.createServer(async (req, res) => {
       send(200, { ok: true });
       setTimeout(() => shutdown(0), 10);
       return;
+    }
+    if (req.method === "POST" && req.url === "/invalidate") {
+      const body = await readJson(req);
+      const targetPath = typeof body.path === "string" ? body.path : "";
+      const machine = typeof body.on === "string" ? body.on : "";
+      let cleared = 0;
+      if (targetPath) {
+        if (machine) {
+          const idxKey = `${machine}\0${targetPath}`;
+          const prev = remoteCacheIndex.get(idxKey);
+          if (prev) {
+            remoteCacheIndex.delete(idxKey);
+            cleared++;
+            for (const mk of [...memCache.keys()]) {
+              if (mk.startsWith(`${prev.key}:`) || mk === `fast:${prev.key}`) { memCache.delete(mk); cleared++; }
+            }
+          }
+        } else {
+          for (const [mk, mv] of [...memCache.entries()]) {
+            if (mv?.value?.local === targetPath || mv?.value?.pdf === targetPath) { memCache.delete(mk); cleared++; }
+          }
+        }
+      }
+      return send(200, { ok: true, cleared });
     }
     if (req.method === "POST" && req.url === "/fetch") {
       const body = await readJson(req);
@@ -1382,13 +1475,15 @@ const server = http.createServer(async (req, res) => {
       try {
         let targetPath = body.path;
         let keyOverride = typeof body.keyOverride === "string" && body.keyOverride ? body.keyOverride : null;
+        let remoteCached = false;
         if (typeof body.on === "string" && body.on) {
           const fetched = await fetchRemoteToCache(body.on, body.path);
           targetPath = fetched.local;
           keyOverride = keyOverride || fetched.key;
+          remoteCached = Boolean(fetched.cached);
         }
         const result = await fastPreviewDocument(targetPath, { keyOverride });
-        return send(200, result);
+        return send(200, remoteCached ? { ...result, cached: true } : result);
       } finally { activeInteractive--; }
     }
     if (req.method === "POST" && req.url === "/open") {
@@ -1406,10 +1501,12 @@ const server = http.createServer(async (req, res) => {
       try {
         let targetPath = body.path;
         let keyOverride = typeof body.keyOverride === "string" && body.keyOverride ? body.keyOverride : null;
+        let remoteCached = false;
         if (typeof body.on === "string" && body.on) {
           const fetched = await fetchRemoteToCache(body.on, body.path, REMOTE_LIMIT, { fresh: Boolean(body.fresh) });
           targetPath = fetched.local;
           keyOverride = keyOverride || fetched.key;
+          remoteCached = Boolean(fetched.cached);
         }
         const result = await openDocument(targetPath, {
           sheetIdx: Number(body.sheetIdx) || 0,
@@ -1418,11 +1515,29 @@ const server = http.createServer(async (req, res) => {
           forcePages: Boolean(body.forcePages),
           signal,
         });
-        return send(200, result);
+        return send(200, remoteCached ? { ...result, cached: true } : result);
       } finally {
         res.removeListener("close", onClose);
         activeInteractive--;
       }
+    }
+    if (req.method === "POST" && req.url === "/revalidate") {
+      const body = await readJson(req);
+      if (typeof body.path !== "string" || !body.path || typeof body.on !== "string" || !body.on) {
+        return send(400, { error: "Missing path or on" });
+      }
+      const prevKey = typeof body.prevKey === "string" ? body.prevKey : "";
+      const fetched = await fetchRemoteToCache(body.on, body.path, REMOTE_LIMIT, { fresh: true });
+      if (prevKey && fetched.key === prevKey) {
+        return send(200, { changed: false, key: fetched.key });
+      }
+      const result = await openDocument(fetched.local, {
+        sheetIdx: Number(body.sheetIdx) || 0,
+        page: Number(body.page) || 1,
+        keyOverride: fetched.key,
+        forcePages: Boolean(body.forcePages),
+      });
+      return send(200, { changed: true, key: fetched.key, result });
     }
     if (req.method === "POST" && req.url === "/page") {
       const body = await readJson(req);

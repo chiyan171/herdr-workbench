@@ -146,9 +146,9 @@ export function classifyWorkspaceDoc(
 ) {
   const ext = fileExt(filePath);
   if (!forceEditor && DOCVIEW_EXTS.has(ext)) return "docview";
-  if (!forceEditor && !on && HTML_EXTS.has(ext)) {
-    if (webOpenPolicy === "external" || webEngine === "external") return "external-html";
-    if (platform === "macos" && webEngine !== "terminal-browser") return "native-html";
+  if (!forceEditor && HTML_EXTS.has(ext)) {
+    if (!on && (webOpenPolicy === "external" || webEngine === "external")) return "external-html";
+    if (platform === "macos" && webEngine !== "external" && webEngine !== "terminal-browser") return "native-html";
   }
   return "text";
 }

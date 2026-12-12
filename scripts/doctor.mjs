@@ -5,10 +5,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { detectExecutable } from "./install-lib.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const TESTED_HERDR_MIN = "0.1.16";
+const TESTED_HERDR_MAX_EXCL = "0.2.0";
 
 function parseSemver(v) {
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(v ?? ""));
@@ -122,6 +125,50 @@ export async function runDoctor({
     status: webAligned ? "ok" : "warn",
     detail: `openPolicy=${effectivePolicy}, engine=${effectiveEngine}, native-webview=${fs.existsSync(wvBin) ? "compiled" : hasNativeWv ? "swiftc-ready" : "unavailable"}, native-docrender=${fs.existsSync(drBin) ? "compiled" : (platform === "darwin" && hasSwiftc) ? "swiftc-ready" : "poppler-fallback"}, terminal-browser=${hasTb ? "installed" : "missing"}`,
     fix: webAligned ? null : "xcode-select --install  # or brew install --cask terminal-browser",
+  });
+
+  // Upstream Herdr host version compatibility guard (catches 0.2.x breaking host jumps early)
+  const herdrBin = checks.find((c) => c.id === "bin:herdr-app")?.path;
+  if (herdrBin) {
+    let rawVer = "";
+    try { rawVer = execFileSync(herdrBin, ["--version"], { encoding: "utf8", timeout: 3000 }).trim(); } catch {}
+    const parsed = parseSemver(rawVer);
+    const hasVer = parsed[0] > 0 || parsed[1] > 0 || parsed[2] > 0;
+    const inRange = hasVer && semverGte(rawVer, TESTED_HERDR_MIN) && !semverGte(rawVer, TESTED_HERDR_MAX_EXCL);
+    checks.push({
+      id: "herdr-host-compat",
+      level: "recommended",
+      status: !hasVer ? "warn" : inRange ? "ok" : "warn",
+      detail: hasVer
+        ? `${rawVer} (tested: >=${TESTED_HERDR_MIN} <${TESTED_HERDR_MAX_EXCL})`
+        : "could not parse herdr-app --version",
+      fix: inRange ? null : "Herdr upgraded outside tested 0.1.x range; run 'bash install.sh' and check all mods via 'herdr-app check'.",
+    });
+  }
+
+  // Disk budget guard for session-manager trash & recovery generations
+  const dirSize = (p) => {
+    let n = 0;
+    try {
+      const st = fs.lstatSync(p);
+      if (!st.isDirectory()) return st.size;
+      for (const e of fs.readdirSync(p)) n += dirSize(path.join(p, e));
+    } catch {}
+    return n;
+  };
+  const trashBytes = dirSize(path.join(targetDir, "data", "session-manager", "trash"));
+  const trashMb = +(trashBytes / (1024 * 1024)).toFixed(1);
+  const gensRoot = path.join(targetDir, "data", "herdr-recovery", "generations");
+  const genCount = fs.existsSync(gensRoot)
+    ? fs.readdirSync(gensRoot).filter((d) => d !== "latest" && fs.existsSync(path.join(gensRoot, d, "manifest.json"))).length
+    : 0;
+  const diskOk = trashMb <= 200 && genCount <= 15;
+  checks.push({
+    id: "data-disk-budget",
+    level: "optional",
+    status: diskOk ? "ok" : "warn",
+    detail: `session-trash=${trashMb} MB (cap 100 MB), recovery-generations=${genCount} (cap 10)`,
+    fix: diskOk ? null : "Run session-ops pruneTrashDir / bash install.sh to trim stale trash and generations.",
   });
 
   const summary = {

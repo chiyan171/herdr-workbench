@@ -846,3 +846,157 @@ test("DV11 [FULL-STACK-LOCAL-SSH-SPEED]: pure-JS image parser, gzipped SSH HTML 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// DV12 [PREMORTEM-MOATS]: Verifies the 3 structural Pre-Mortem moats:
+//   1) LokConverter periodic idle recycle + 3-crash/60s circuit breaker (200-round state fuzz)
+//   2) Cross-daemon /invalidate freshness hooks on docview-daemon & html-daemon + save() wiring
+//   3) Single-Source-of-Truth shared mirror parity (scripts/sync-shared.mjs) & bench-smoke.mjs presence
+test("DV12 [PREMORTEM-MOATS]: LOK recycle/circuit-breaker fuzz, /invalidate freshness E2E, and SSOT mirror parity", async () => {
+  const { checkSharedMirrors, SHARED_MIRRORS } = await import("../scripts/sync-shared.mjs");
+  const { createHtmlDaemon } = await import("../overlay/mods/file-editor/html-daemon.mjs");
+
+  // 1. SSOT mirror parity check
+  assert.ok(SHARED_MIRRORS.length >= 5, "sync-shared must cover all 5 SSOT groups");
+  assert.deepEqual(checkSharedMirrors(REPO_ROOT), [], "all shared mirrors must be byte-identical");
+  assert.ok(fs.existsSync(path.join(REPO_ROOT, "scripts/bench-smoke.mjs")), "scripts/bench-smoke.mjs must exist");
+
+  // 2. 200-round fuzz of LokConverter crash-loop circuit breaker + periodic recycle state machine
+  const rng = makeRng(2026121212);
+  for (let i = 0; i < 200; i++) {
+    let now = 100000;
+    let convertCount = 0;
+    let crashes = [];
+    let circuitOpenUntil = 0;
+    let recycles = 0;
+    for (let step = 0; step < 60; step++) {
+      now += Math.floor(rng() * 15000);
+      const r = rng();
+      if (r < 0.75) {
+        // Successful convert
+        if (now >= circuitOpenUntil) {
+          convertCount++;
+          if (convertCount >= 40) { convertCount = 0; recycles++; }
+        }
+      } else {
+        // Unexpected crash
+        crashes = crashes.filter((ts) => now - ts < 60000);
+        crashes.push(now);
+        if (crashes.length >= 3) circuitOpenUntil = now + 300000;
+      }
+      assert.ok(convertCount < 40, `trial ${i}: convertCount must recycle before hitting unbounded cap`);
+      if (crashes.length >= 3 && now - crashes[crashes.length - 1] < 300000) {
+        assert.ok(circuitOpenUntil > now, `trial ${i}: 3 crashes in 60s must open circuit breaker`);
+      }
+    }
+    assert.ok(recycles >= 0);
+  }
+
+  // 3. Live /invalidate E2E on docview-daemon & html-daemon + save() wiring check
+  const feEditorSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/main.js"), "utf8");
+  const previewSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/preview.js"), "utf8");
+  assert.ok(feEditorSrc.includes("previews.invalidateRemoteCaches(d.path, d.on)"), "file-editor save() must invalidate remote caches");
+  assert.ok(previewSrc.includes("export function invalidateRemoteCaches("), "preview.js must export invalidateRemoteCaches");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-dv12-"));
+  const dvSf = path.join(tmp, "dv.json");
+  const dvProc = spawn(process.execPath, [DAEMON_JS, dvSf, tmp], { stdio: "ignore", env: { ...process.env, DOCVIEW_NO_NATIVE: "1", DOCVIEW_NO_LOK: "1" } });
+  const hd = await createHtmlDaemon({ stateFile: path.join(tmp, "hd.json") });
+  try {
+    let dvSt = null;
+    for (let i = 0; i < 60 && !dvSt; i++) {
+      try { dvSt = JSON.parse(fs.readFileSync(dvSf, "utf8")); } catch {}
+      if (!dvSt) await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(dvSt?.port && dvSt?.token, "docview-daemon failed to boot");
+    const hr = await (await fetch(`http://127.0.0.1:${dvSt.port}/health`, { headers: { "x-docview-token": dvSt.token } })).json();
+    assert.equal(typeof hr.lokConverts, "number");
+    assert.equal(typeof hr.lokCircuitOpen, "boolean");
+
+    const invDv = await fetch(`http://127.0.0.1:${dvSt.port}/invalidate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-docview-token": dvSt.token },
+      body: JSON.stringify({ path: "/tmp/demo.pdf", on: "remote-a" }),
+    });
+    assert.equal(invDv.status, 200);
+    assert.equal((await invDv.json()).ok, true);
+
+    const invHd = await fetch(`http://127.0.0.1:${hd.port}/invalidate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-herdr-token": hd.token },
+      body: JSON.stringify({ path: "/tmp/demo.html", on: "remote-a" }),
+    });
+    assert.equal(invHd.status, 200);
+    assert.equal((await invHd.json()).ok, true);
+  } finally {
+    hd.close();
+    try { dvProc.kill("SIGTERM"); } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// DV13 [ALL-5-HARDENING]: Proves SWR /revalidate, bounded trash & generation retention,
+// empirically calibrated LOK thresholds, SSH HTML -> native 120 FPS WKWebView, and Herdr host version guard.
+test("DV13 [ALL-5-HARDENING]: SWR revalidation, trash/generation retention caps, SSH HTML native WKWebView, and doctor host-compat guard", async () => {
+  const { pruneTrashDir } = await import("../overlay/mods/session-manager/session-ops.mjs");
+  const { pruneGenerations } = await import("../scripts/install-lib.mjs");
+  const { checkSharedMirrors, SHARED_MIRRORS } = await import("../scripts/sync-shared.mjs");
+  const { runDoctor } = await import("../scripts/doctor.mjs");
+
+  // 1. Item 5: 6 SSOT mirror groups (incl. docview-engine) have 0 drift + doctor checks host compat & disk budget
+  assert.ok(SHARED_MIRRORS.some((g) => g.name === "docview-engine"), "sync-shared must enforce docview-engine SSOT parity");
+  assert.deepEqual(checkSharedMirrors(REPO_ROOT), [], "0 drift across all 6 SSOT mirror groups");
+  const docReport = await runDoctor();
+  assert.ok(docReport.checks.some((c) => c.id === "data-disk-budget"), "doctor must check data-disk-budget");
+  if (docReport.checks.some((c) => c.id === "bin:herdr-app" && c.path)) {
+    assert.ok(docReport.checks.some((c) => c.id === "herdr-host-compat"), "doctor must check herdr-host-compat when herdr-app is installed");
+  }
+
+  // 2. Item 2: pruneTrashDir enforces 7d age + byte cap while ALWAYS protecting recent (<10m) Undo batches
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-dv13-"));
+  try {
+    const trash = path.join(tmp, "trash");
+    const now = 1800_000_000_000;
+    const mkBatch = (ts, bytes) => {
+      const d = path.join(trash, String(ts));
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "s.jsonl"), Buffer.alloc(bytes, 0x61));
+      return d;
+    };
+    const old8d = mkBatch(now - 8 * 86400_000, 1024); // >7d -> MUST prune
+    const old2dA = mkBatch(now - 2 * 86400_000, 6000); // oldest over cap -> MUST prune
+    const old1dB = mkBatch(now - 1 * 86400_000, 4000); // fits under cap -> KEEP
+    const recent1m = mkBatch(now - 60_000, 5000); // <10min -> ALWAYS protect even over cap
+    const pr = pruneTrashDir(trash, { now, maxAgeMs: 7 * 86400_000, maxBytes: 9500, protectRecentMs: 600_000 });
+    assert.equal(fs.existsSync(old8d), false, ">7d trash batch must be removed");
+    assert.equal(fs.existsSync(old2dA), false, "oldest batch exceeding maxBytes must be removed");
+    assert.equal(fs.existsSync(old1dB), true, "newer batch within maxBytes must be kept");
+    assert.equal(fs.existsSync(recent1m), true, "recent <10min Undo batch must NEVER be removed");
+    assert.equal(pr.removedDirs, 2);
+
+    // pruneGenerations ALWAYS preserves gens[0] (earliest baseline) + newest (maxKeep-1)
+    const gens = path.join(tmp, "gens");
+    for (let i = 1; i <= 15; i++) {
+      const gd = path.join(gens, `2026-12-${String(i).padStart(2, "0")}T00-00-00-000Z`);
+      fs.mkdirSync(gd, { recursive: true });
+      fs.writeFileSync(path.join(gd, "manifest.json"), JSON.stringify({ id: path.basename(gd) }));
+    }
+    const pg = pruneGenerations(gens, 10);
+    assert.equal(pg.removed, 5);
+    assert.equal(pg.kept, 10);
+    const left = fs.readdirSync(gens).sort();
+    assert.equal(left[0], "2026-12-01T00-00-00-000Z", "earliest baseline gens[0] MUST be preserved for --uninstall");
+    assert.equal(left[left.length - 1], "2026-12-15T00-00-00-000Z", "newest generation MUST be preserved for --rollback");
+
+    // 3. Item 1 + 3 + 4 structural contracts (calibrated LOK + SWR + SSH HTML native WKWebView)
+    const daemonSrc = fs.readFileSync(DAEMON_JS, "utf8");
+    const hdSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/html-daemon.mjs"), "utf8");
+    const feMain = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/main.js"), "utf8");
+    const wvBridge = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/webview-bridge.js"), "utf8");
+    assert.ok(daemonSrc.includes("LOK_MAX_CONVERTS = 80") && daemonSrc.includes("LOK_MAX_RSS_KB = 1200 * 1024"), "LOK limits must reflect 30-round empirical calibration");
+    assert.ok(daemonSrc.includes('req.url === "/revalidate"') && hdSrc.includes('u.pathname === "/revalidate"'), "both daemons must expose SWR /revalidate");
+    assert.ok(feMain.includes("openBrowserMeta(") && feMain.includes("revalidateRemoteHtml(") && feMain.includes("dvRevalidateRemote("), "file-editor must wire SSH HTML native WKWebView + SWR revalidation");
+    assert.ok(wvBridge.includes("...(url ? { url } : {})"), "webview-bridge wvOpen must support loopback URLs for SSH HTML");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

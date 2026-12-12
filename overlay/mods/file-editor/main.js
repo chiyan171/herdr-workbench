@@ -62,7 +62,7 @@ import {
   loadPreview as dvLoadPreview, loadXlsxSheet as dvLoadXlsxSheet,
   pageOf as dvPageOf, pagesOf as dvPagesOf, pageText as dvPageText,
   prefetchPages as dvPrefetchPages, relAppPath as dvRelAppPath,
-  thumbsOf as dvThumbsOf,
+  revalidateRemote as dvRevalidateRemote, thumbsOf as dvThumbsOf,
 } from "./docview-engine.js";
 import { shouldApplyExactUpgrade as dvShouldApplyExactUpgrade } from "./docview-core.js";
 import { Viewer as DvViewer, markDecodedPath as dvMarkDecodedPath, renderStrip as dvRenderStrip, stripPlacement as dvStripPlacement } from "./docview-viewer.js";
@@ -862,6 +862,14 @@ export default class FileEditor extends View {
           d.docview = dv.preview;
         }
         cx.notify();
+        if (d.on && hot.key) {
+          cx.spawn(async (cx2) => {
+            const rv = await dvRevalidateRemote(d.on, d.path, hot.key, 1, wantSheet, (ms) => cx2.sleep(ms));
+            if (rv?.changed && !this.disposed && this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.token === tok) {
+              this.loadEmbeddedDocView(d, cx2, { fresh: true });
+            }
+          });
+        }
         return;
       }
       if (hot?.state === "ready" && (hot.kind === "pages" || hot.kind === "image")) {
@@ -878,6 +886,14 @@ export default class FileEditor extends View {
             this.prefetchDocViewNext(d, shown, tok, cx);
           }
           cx.notify();
+          if (d.on && shown.key) {
+            cx.spawn(async (cx2) => {
+              const rv = await dvRevalidateRemote(d.on, d.path, shown.key, shown.page || wantPage, 0, (ms) => cx2.sleep(ms));
+              if (rv?.changed && !this.disposed && this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.token === tok) {
+                this.loadEmbeddedDocView(d, cx2, { fresh: true });
+              }
+            });
+          }
           return;
         }
       }
@@ -1259,6 +1275,7 @@ export default class FileEditor extends View {
       doc: curDoc,
       tid,
       path: curDoc?.path || "",
+      on: curDoc?.on || null,
       rect,
       visible,
       appearance: this.wvLastAppearance,
@@ -1300,14 +1317,32 @@ export default class FileEditor extends View {
               }
               try {
                 let res;
-                const readRoot = this.root && job.path && job.path.startsWith(`${this.root.replace(/\/+$/, "")}/`) ? this.root : null;
+                const readRoot = !job.on && this.root && job.path && job.path.startsWith(`${this.root.replace(/\/+$/, "")}/`) ? this.root : null;
+                const openTarget = async (forceFlag) => {
+                  if (!job.on) {
+                    return wvOpen(stepOp.tabId, job.path, job.rect, true, job.appearance, forceFlag, sleepFn, readRoot);
+                  }
+                  const meta = await previews.openBrowserMeta(job.path, job.on, sleepFn, { fresh: Boolean(forceFlag) });
+                  if (job.doc) { job.doc.wvRemoteUrl = meta.url; job.doc.wvRemoteSha = meta.sha || ""; }
+                  const opened = await wvOpen(stepOp.tabId, { url: meta.url }, job.rect, true, job.appearance, forceFlag, sleepFn, null);
+                  if (meta?.cached && meta?.sha) {
+                    cx.spawn(async (cx2) => {
+                      const rv = await previews.revalidateRemoteHtml(job.path, job.on, meta.sha, (ms) => cx2.sleep(ms));
+                      if (rv?.changed && !this.disposed && job.doc === this.doc(this.cur) && job.doc.wvTabId === stepOp.tabId && !job.doc.wvSourceMode) {
+                        if (job.doc) job.doc.wvRemoteSha = rv.sha || "";
+                        await wvAction(stepOp.tabId, "reload", (ms) => cx2.sleep(ms)).catch(() => {});
+                      }
+                    });
+                  }
+                  return opened;
+                };
                 if (!job.doc?.wvOpened || job.forceOpen) {
-                  res = await wvOpen(stepOp.tabId, job.path, job.rect, true, job.appearance, job.forceOpen, sleepFn, readRoot);
+                  res = await openTarget(job.forceOpen);
                   if (job.doc) job.doc.wvOpened = true;
                 } else {
                   res = await wvSync(stepOp.tabId, job.rect, true, job.appearance, sleepFn);
                   if (needsHtmlReopenFromSync(res, stepOp.tabId)) {
-                    res = await wvOpen(stepOp.tabId, job.path, job.rect, true, job.appearance, false, sleepFn, readRoot);
+                    res = await openTarget(false);
                     if (job.doc) job.doc.wvOpened = true;
                   }
                 }
@@ -1844,8 +1879,10 @@ export default class FileEditor extends View {
       try {
         if (d.on) await remote.write(d.path, d.on, text, d.base); else await writeTextFile(d.path, text, d.base);
         d.base = text;
+        d.loadedAt = Date.now();
         d.dirty = d.state.value() !== text;
         d.notice = null; d.disk = null;
+        previews.invalidateRemoteCaches(d.path, d.on);
         this.measure(d, cx);
         this.store();
       } catch (e) {
@@ -3516,8 +3553,11 @@ export default class FileEditor extends View {
       .child(h_flex().h(32).px(8).gap(4).flex_none().items_center().border_b(1).border_color(t.border).bg(t.surface)
         .child(this.button(t, `fe-wv-bk-${k}`, "←", "后退", (cx) => runWv("back", cx)))
         .child(this.button(t, `fe-wv-fw-${k}`, "→", "前进", (cx) => runWv("forward", cx)))
-        .child(this.button(t, `fe-wv-rl-${k}`, "↻", "刷新", (cx) => runWv("reload", cx)))
-        .child(div().flex_1().min_w(0).px(6).truncate().text_size(11).text_color(t.dim).child(d.path))
+        .child(this.button(t, `fe-wv-rl-${k}`, "↻", "刷新", (cx) => {
+          if (d.on) { d.wvOpened = false; this.wvLastSig = ""; this.scheduleEmbeddedWebViewSync(cx, true); return; }
+          runWv("reload", cx);
+        }))
+        .child(div().flex_1().min_w(0).px(6).truncate().text_size(11).text_color(t.dim).child(d.on ? `[${d.on}] ${d.path}` : d.path))
         .child(this.button(t, `fe-wv-zo-${k}`, "−", "缩小网页", (cx) => runWv("zoom-out", cx)))
         .child(this.button(t, `fe-wv-zr-${k}`, `${Math.round((d.wvZoom || 1) * 100)}%`, "重置缩放", (cx) => runWv("zoom-reset", cx)))
         .child(this.button(t, `fe-wv-zi-${k}`, "+", "放大网页", (cx) => runWv("zoom-in", cx)))

@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkSharedMirrors } from "./sync-shared.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MODS_DIR = path.join(REPO_ROOT, "overlay", "mods");
@@ -985,6 +986,7 @@ for (const modName of mods) {
       [s.includes("SLIDE_VISUAL_EXTS") && s.includes("if (SLIDE_VISUAL_EXTS.has(ext) && SOFFICE)"), "must keep zero-Markdown-flash PPTX fast path when LibreOffice is installed"],
       [ttl >= 30000, `REMOTE_TTL_MS (${ttl}) must stay >= 30000ms to prevent redundant SSH revalidation RTTs on tab switch`],
       [s.includes("hasLiveSiblingDaemon") && s.includes("preemptPrewarmLo(exceptKey") && s.includes("LO_CONCURRENCY = 2"), "must keep single-daemon guard, same-key prewarm promotion, and 2-slot soffice fallback"],
+      [s.includes("LOK_MAX_CONVERTS") && s.includes("LOK_CRASH_LIMIT") && s.includes('req.url === "/invalidate"') && s.includes('req.url === "/revalidate"'), "must keep LokConverter periodic recycle, crash-loop circuit breaker, /invalidate, and SWR /revalidate"],
     ];
   });
   mustHave("overlay/mods/docview/native/herdr-docrender.swift", "LINT-PERF-2", (s) => [
@@ -997,7 +999,7 @@ for (const modName of mods) {
   mustHave("overlay/mods/file-editor/html-daemon.mjs", "LINT-PERF-3", (s) => {
     const ttl = Number(/REMOTE_ASSET_TTL_MS\s*=\s*(\d+)/.exec(s)?.[1] || 0);
     return [
-      [s.includes("REMOTE_META_AND_BODY_GZ") && s.includes("READ_REMOTE_GZ") && s.includes("function dedupe("), "must keep gzipped 1-RTT SSH HTML protocol and in-flight dedupe"],
+      [s.includes("REMOTE_META_AND_BODY_GZ") && s.includes("READ_REMOTE_GZ") && s.includes("function dedupe(") && s.includes('u.pathname === "/invalidate"'), "must keep gzipped 1-RTT SSH HTML protocol, in-flight dedupe, and /invalidate freshness hook"],
       [ttl >= 30000, `REMOTE_ASSET_TTL_MS (${ttl}) must stay >= 30000ms for SSH HTML cache hits`],
     ];
   });
@@ -1019,6 +1021,11 @@ for (const modName of mods) {
   mustHave("overlay/mods/file-explorer/main.js", "LINT-PERF-5", (s) => [
     [s.includes("async preloadHtmlDocs(") && s.includes("async prewarmOfficeDocs(") && s.includes("if (!health?.lokReady) return;"), "must keep HTML GPU preloading and lokReady-gated Office prewarm"],
   ]);
+}
+
+// LINT-SSOT-1: All shared cross-mod mirror files must stay byte-identical (prevents copy-paste drift)
+for (const d of checkSharedMirrors(REPO_ROOT)) {
+  fail(d.mirror, 1, "LINT-SSOT-1", `Shared mirror drifted from ${d.source} (${d.reason}) — run 'node scripts/sync-shared.mjs --sync'`);
 }
 
   return { violations: [...violations], modCount: mods.length };

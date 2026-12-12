@@ -311,6 +311,62 @@ async function updateAgyLiveApi(id, nextTitle) {
   }
 }
 
+const TRASH_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const TRASH_MAX_BYTES = 100 * 1024 * 1024;
+const TRASH_PROTECT_RECENT_MS = 10 * 60 * 1000;
+
+function dirBytesSync(p) {
+  let total = 0;
+  try {
+    const st = fs.lstatSync(p);
+    if (!st.isDirectory()) return st.size;
+    for (const e of fs.readdirSync(p)) total += dirBytesSync(path.join(p, e));
+  } catch {}
+  return total;
+}
+
+export function pruneTrashDir(trashBase, {
+  now = Date.now(),
+  maxAgeMs = TRASH_MAX_AGE_MS,
+  maxBytes = TRASH_MAX_BYTES,
+  protectRecentMs = TRASH_PROTECT_RECENT_MS,
+} = {}) {
+  if (!trashBase || !fs.existsSync(trashBase)) return { removedDirs: 0, freedBytes: 0, remainingBytes: 0 };
+  const batches = [];
+  for (const name of fs.readdirSync(trashBase)) {
+    const abs = path.join(trashBase, name);
+    let ts = Number(name);
+    try {
+      const st = fs.statSync(abs);
+      if (!Number.isFinite(ts) || ts <= 0) ts = st.mtimeMs;
+      batches.push({ name, abs, ts, bytes: dirBytesSync(abs) });
+    } catch {}
+  }
+  batches.sort((a, b) => a.ts - b.ts); // oldest first
+  let removedDirs = 0, freedBytes = 0;
+  const kept = [];
+  for (const b of batches) {
+    const age = now - b.ts;
+    if (age >= protectRecentMs && age > maxAgeMs) {
+      try { fs.rmSync(b.abs, { recursive: true, force: true }); removedDirs++; freedBytes += b.bytes; } catch {}
+    } else {
+      kept.push(b);
+    }
+  }
+  let total = kept.reduce((s, b) => s + b.bytes, 0);
+  for (const b of kept) {
+    if (total <= maxBytes) break;
+    if (now - b.ts < protectRecentMs) continue; // never break in-flight Undo toast
+    try {
+      fs.rmSync(b.abs, { recursive: true, force: true });
+      total -= b.bytes;
+      removedDirs++;
+      freedBytes += b.bytes;
+    } catch {}
+  }
+  return { removedDirs, freedBytes, remainingBytes: Math.max(0, total) };
+}
+
 function moveToTrash(srcPath, trashBatchDir) {
   if (!srcPath || !fs.existsSync(srcPath)) return null;
   try {
@@ -460,6 +516,9 @@ export async function applySessionOp({
   }
 
   writeJsonAtomic(overridesPath, ov);
+  if (action === "delete") {
+    try { pruneTrashDir(trashBase, { now }); } catch {}
+  }
 
   // Invalidate both index-meta fingerprint AND cache.json ts so restarts within 15s never serve stale pre-op state
   if (cachePath) {

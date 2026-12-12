@@ -144,8 +144,6 @@ async function daemonPost(ep, payload, { retry = true, sleepFn = null, timeoutMs
     return d;
   } catch (e) {
     if (retry && shouldRetryDaemonError(e)) {
-      // Probe /health before deleting daemon.json: if the daemon on st.port is alive (e.g. a heavy
-      // PPTX /open timed out while LibreOffice was busy), never kill/spawn a split-brain second daemon.
       const live = await readLiveDaemon(sleepFn);
       if (live && live.port === st.port) throw e;
       cachedDaemon = null;
@@ -235,11 +233,15 @@ const isDaemonHandled = (ext) =>
   FAST_SHEETS.has(ext) || DELIMITED.has(ext) || LEGACY_SHEETS.has(ext) || IMAGES.has(ext) || ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext);
 const FAST_TRY = new Set(["docx", "docm", "pptx", "pptm", "ppsx", "rtf", "doc", "dot", "dotx", "odt", "ppt", "odp", "hwp", "hwpx", "hml"]);
 
+export const revalidateRemote = (on, path, prevKey, page = 1, sheetIdx = 0, sleepFn = null) =>
+  (on && path ? daemonPost("/revalidate", { on, path, prevKey: prevKey || "", page, sheetIdx }, { retry: false, sleepFn, timeoutMs: 25000 }).catch(() => null) : Promise.resolve(null));
+
 export async function loadPreview(source, { alive, update, sleep = null, fresh = false, page = 1 }) {
   try {
     const ext = extension(source.path);
     if (isDaemonHandled(ext)) {
       const reqBase = source.on ? { path: source.path, on: source.on } : { path: source.path };
+      const kickSwr = (cur) => { if (!source.on || fresh || !cur?.cached || !cur?.key) return; revalidateRemote(source.on, source.path, cur.key, cur.page || page || 1, cur.sheet || 0, sleep).then((rv) => { if (!alive() || !rv?.changed || rv.result?.state !== "ready") return; const n = rv.result.kind === "sheet" ? { ...rv.result, source } : rv.result; if (n.kind === "pages" && n.pages > 0) rememberPage(n.key, n.page, n.pages, n.path, n.ext || "png", n.width, n.height); rememberPreview(source.on, source.path, n); update(n); }).catch(() => {}); };
       let keyOverride = null;
       if (FAST_TRY.has(ext) && !fresh) {
         const fast = await daemonPost("/fast", reqBase, { sleepFn: sleep, timeoutMs: 8000 }).catch(() => null);
@@ -247,9 +249,7 @@ export async function loadPreview(source, { alive, update, sleep = null, fresh =
         if (fast?.state === "ready") {
           if (fast.kind === "pages" && !fast.fast) {
             if (fast.pages > 0) rememberPage(fast.key, fast.page, fast.pages, fast.path, fast.ext || "png", fast.width, fast.height);
-            rememberPreview(source.on, source.path, fast);
-            pruneCache();
-            return await update(fast);
+            rememberPreview(source.on, source.path, fast); pruneCache(); await update(fast); kickSwr(fast); return;
           }
           if (fast.key) keyOverride = fast.key;
           await update(fast);
@@ -261,35 +261,23 @@ export async function loadPreview(source, { alive, update, sleep = null, fresh =
       if (res?.state === "ready") {
         if (res.kind === "pages" && res.pages > 0) rememberPage(res.key, res.page, res.pages, res.path, res.ext || "png", res.width, res.height);
         const out = res.kind === "sheet" ? { ...res, source } : res;
-        rememberPreview(source.on, source.path, out);
-        pruneCache();
-        return await update(out);
+        rememberPreview(source.on, source.path, out); pruneCache(); await update(out); kickSwr(out); return;
       }
       return await update({ state: "error", message: res?.error || "Preview failed" });
     }
 
-    // Markdown & plain text fallback (rarely reached via DocView; usually handled by file-editor)
+    // Markdown & plain text fallback
     const stat = await statFile(source.on, source.path);
     if (!alive()) return;
     if (!stat || stat.dir) return await update({ state: "error", message: "File not found" });
     const local = await localCopy(source, stat);
     if (!alive()) return;
-    if (MARKDOWN.has(ext)) {
-      const text = await readFile(local, "utf8").catch(() => readTextFile(local));
-      if (!alive()) return;
-      return await update({ state: "ready", kind: "markdown", text: text ?? "", size: stat.size, mtime: stat.mtime });
-    }
-    if (DELIMITED.has(ext)) {
-      const text = await readTextFile(local);
-      if (!alive() || text === null) return;
-      const sh = parseDelimited(text, baseName(source.path), ext === "tsv" ? "\t" : ",");
-      return await update({ state: "ready", kind: "sheet", sheets: [{ name: sh.name, index: 0 }], loaded: { 0: sh }, sheet: 0, source, local, key: "", ext, size: stat.size, mtime: stat.mtime, lazy: false });
-    }
+    if (MARKDOWN.has(ext)) { const text = await readFile(local, "utf8").catch(() => readTextFile(local)); if (alive()) return await update({ state: "ready", kind: "markdown", text: text ?? "", size: stat.size, mtime: stat.mtime }); return; }
+    if (DELIMITED.has(ext)) { const text = await readTextFile(local); if (alive() && text !== null) { const sh = parseDelimited(text, baseName(source.path), ext === "tsv" ? "\t" : ","); return await update({ state: "ready", kind: "sheet", sheets: [{ name: sh.name, index: 0 }], loaded: { 0: sh }, sheet: 0, source, local, key: "", ext, size: stat.size, mtime: stat.mtime, lazy: false }); } return; }
     if (stat.size > TEXT_LIMIT) return await update({ state: "error", message: "Too large to show as text" });
     const text = await readTextFile(local);
     if (!alive()) return;
-    if (text === null || text.includes("\0")) return await update({ state: "error", message: "Binary file — use Open to view externally" });
-    return await update({ state: "ready", kind: "text", text, size: stat.size, mtime: stat.mtime });
+    return await update(text === null || text.includes("\0") ? { state: "error", message: "Binary file — use Open to view externally" } : { state: "ready", kind: "text", text, size: stat.size, mtime: stat.mtime });
   } catch (err) {
     if (err?.code === "cancelled" || !alive()) return;
     await update({ state: "error", message: err?.message || String(err) });

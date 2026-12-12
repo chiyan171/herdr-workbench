@@ -1,0 +1,133 @@
+#!/usr/bin/env node
+// Single-Source-of-Truth (SSOT) mirror checker & syncer for cross-mod shared modules.
+// Herdr QuickJS forbids cross-mod `../` imports (LINT-ARCH-1); this script guarantees
+// every duplicated shared module stays byte-identical across all consuming mods.
+// Usage:
+//   node scripts/sync-shared.mjs --check   # verify 0 drift (default)
+//   node scripts/sync-shared.mjs --sync    # propagate canonical source -> all mirrors
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+export const SHARED_MIRRORS = [
+  {
+    name: "link-router.js",
+    source: "overlay/mods/file-editor/link-router.js",
+    mirrors: [
+      "overlay/mods/docview/link-router.js",
+      "overlay/mods/editor-links/link-router.js",
+      "overlay/mods/git-panel/link-router.js",
+      "overlay/mods/web-viewer/link-router.js",
+    ],
+  },
+  {
+    name: "app-config.js",
+    source: "overlay/mods/powertools-settings/app-config.js",
+    mirrors: [
+      "overlay/mods/file-explorer/app-config.js",
+      "overlay/mods/project-search/app-config.js",
+      "overlay/mods/spaces-sidebar/app-config.js",
+    ],
+  },
+  {
+    name: "tab-tools.js",
+    source: "overlay/mods/tabs-names/tab-tools.js",
+    mirrors: [
+      "overlay/mods/pane-names/tab-tools.js",
+    ],
+  },
+  {
+    name: "docview-core",
+    source: "overlay/mods/docview/core.js",
+    mirrors: [
+      "overlay/mods/file-editor/docview-core.js",
+    ],
+  },
+  {
+    name: "markdown-normalize.js",
+    source: "overlay/mods/file-editor/markdown-normalize.js",
+    mirrors: [
+      "overlay/mods/docview/markdown-normalize.js",
+    ],
+  },
+  {
+    name: "docview-engine",
+    source: "overlay/mods/docview/engine.js",
+    mirrors: [
+      "overlay/mods/file-editor/docview-engine.js",
+    ],
+    transform: (buf) => Buffer.from(buf.toString("utf8").replace('from "./core.js";', 'from "./docview-core.js";'), "utf8"),
+  },
+];
+
+const sha = (buf) => crypto.createHash("sha256").update(buf).digest("hex").slice(0, 12);
+
+export function checkSharedMirrors(root = REPO_ROOT) {
+  const drifts = [];
+  for (const group of SHARED_MIRRORS) {
+    const srcPath = path.join(root, group.source);
+    if (!fs.existsSync(srcPath)) {
+      drifts.push({ name: group.name, source: group.source, mirror: group.source, reason: "canonical source missing" });
+      continue;
+    }
+    const rawBuf = fs.readFileSync(srcPath);
+    const expectedBuf = typeof group.transform === "function" ? group.transform(rawBuf) : rawBuf;
+    const srcHash = sha(expectedBuf);
+    for (const rel of group.mirrors) {
+      const dstPath = path.join(root, rel);
+      if (!fs.existsSync(dstPath)) {
+        drifts.push({ name: group.name, source: group.source, mirror: rel, reason: "mirror missing" });
+        continue;
+      }
+      const dstBuf = fs.readFileSync(dstPath);
+      if (!expectedBuf.equals(dstBuf)) {
+        drifts.push({
+          name: group.name,
+          source: group.source,
+          mirror: rel,
+          reason: `hash mismatch (source=${srcHash}, mirror=${sha(dstBuf)})`,
+        });
+      }
+    }
+  }
+  return drifts;
+}
+
+export function syncSharedMirrors(root = REPO_ROOT) {
+  const updated = [];
+  for (const group of SHARED_MIRRORS) {
+    const rawBuf = fs.readFileSync(path.join(root, group.source));
+    const expectedBuf = typeof group.transform === "function" ? group.transform(rawBuf) : rawBuf;
+    for (const rel of group.mirrors) {
+      const dstPath = path.join(root, rel);
+      const cur = fs.existsSync(dstPath) ? fs.readFileSync(dstPath) : null;
+      if (!cur || !expectedBuf.equals(cur)) {
+        fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+        fs.writeFileSync(dstPath, expectedBuf);
+        updated.push(rel);
+      }
+    }
+  }
+  return updated;
+}
+
+const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isCli) {
+  const doSync = process.argv.includes("--sync");
+  if (doSync) {
+    const updated = syncSharedMirrors();
+    console.log(`[SYNC-SHARED] Synced ${updated.length} mirror file(s)${updated.length ? `: ${updated.join(", ")}` : " (already in sync)"}.`);
+    process.exit(0);
+  }
+  const drifts = checkSharedMirrors();
+  if (drifts.length > 0) {
+    console.error(`[SYNC-SHARED FAILED] Found ${drifts.length} drifted mirror(s) — run 'node scripts/sync-shared.mjs --sync':`);
+    for (const d of drifts) console.error(`  - ${d.mirror} != ${d.source} (${d.reason})`);
+    process.exit(1);
+  }
+  const totalMirrors = SHARED_MIRRORS.reduce((n, g) => n + g.mirrors.length, 0);
+  console.log(`[SYNC-SHARED PASS] 0 drift across ${SHARED_MIRRORS.length} groups (${totalMirrors} mirrors).`);
+}

@@ -127,12 +127,16 @@ export async function wvRequest(method, ep, body = null, { retry = true, sleepFn
   }
 }
 
-export async function wvOpen(tabId, filePath, rect, visible, appearance = "light", force = false, sleepFn = null, readRoot = null) {
+export async function wvOpen(tabId, target, rect, visible, appearance = "light", force = false, sleepFn = null, readRoot = null) {
+  const isObj = target && typeof target === "object";
+  const url = isObj ? target.url : (typeof target === "string" && /^https?:\/\//i.test(target) ? target : null);
+  const file = isObj ? target.file : (!url && typeof target === "string" ? target : null);
   return wvRequest("POST", "/open", {
     tabId,
     ...(visible ? { activeTabId: tabId } : {}),
-    file: filePath,
-    ...(readRoot ? { readRoot } : {}),
+    ...(url ? { url } : {}),
+    ...(file ? { file } : {}),
+    ...(file && readRoot ? { readRoot } : {}),
     rect: rect || undefined,
     visible: Boolean(visible),
     appearance,
