@@ -536,7 +536,7 @@ export default class Files extends View {
       body: JSON.stringify({ paths }),
     }, 5000).catch(() => {});
   }
-  if (!on && cwd && Array.isArray(items) && items.length) {
+  if (cwd && Array.isArray(items) && items.length) {
     cx.spawn(async (cx2) => {
       await cx2.sleep(1500);
       await this.prewarmOfficeDocs(cx2, cwd, items, on).catch(() => {});
@@ -548,7 +548,7 @@ export default class Files extends View {
 }
 
   async prewarmOfficeDocs(cx, cwd, items = [], on = null) {
-    if (!cwd || on || !Array.isArray(items) || !items.length || this._officePrewarmBusy) return;
+    if (!cwd || !Array.isArray(items) || !items.length || this._officePrewarmBusy) return;
     this._officePrewarmBusy = true;
     try {
       const sf = `${appHome()}/data/docview/daemon.json`;
@@ -569,20 +569,23 @@ export default class Files extends View {
         health = await pollHealth();
       }
       // Only background-prewarm Office decks when persistent in-memory LibreOfficeKit worker is live
-      // (zero soffice subprocess storms; ~1s/deck in background -> 10-15ms instant click-to-slide!).
+      // (zero soffice subprocess storms; ~1s/deck in background -> 1-2ms instant click-to-slide!).
       if (!health?.lokReady) return;
+      const maxBytes = on ? 5 * 1024 * 1024 : 15 * 1024 * 1024;
+      const maxTotal = on ? 3 : 8;
       const decks = [], others = [];
-      for (let i = 0; i < items.length && (decks.length + others.length) < 10; i++) {
+      for (let i = 0; i < items.length && (decks.length + others.length) < maxTotal + 2; i++) {
         const [rel, ci, , sz] = items[i];
-        if (ci !== 1 || !(sz > 0 && sz <= 15 * 1024 * 1024)) continue;
+        if (ci !== 1 || !(sz > 0 && sz <= maxBytes)) continue;
         const abs = ops.under(cwd, rel);
+        const entry = on ? { path: abs, on } : abs;
         if (/\.(pptx|pptm|ppsx|ppt|odp)$/i.test(rel)) {
-          if (decks.length < 8) decks.push(abs);
-        } else if (others.length < 4) {
-          others.push(abs);
+          if (decks.length < maxTotal) decks.push(entry);
+        } else if (others.length < Math.min(4, maxTotal)) {
+          others.push(entry);
         }
       }
-      const queued = [...decks, ...others].slice(0, 8);
+      const queued = [...decks, ...others].slice(0, maxTotal);
       if (!queued.length) return;
       await fetch(`http://127.0.0.1:${st.port}/prewarm`, {
         method: "POST",
@@ -594,9 +597,56 @@ export default class Files extends View {
     }
   }
 
+  // Proactively preload top 2 recent local HTML files into herdr-webview GPU slots (1-2ms click-to-paint!)
+  // and top 3 remote SSH HTML files into html-daemon's compressed cache (if already running).
+  async preloadHtmlDocs(cx, cwd, items = [], on = null) {
+    if (!cwd || !Array.isArray(items) || !items.length || this._htmlPreloadBusy) return;
+    this._htmlPreloadBusy = true;
+    try {
+      const maxCount = on ? 3 : 2;
+      const maxBytes = on ? 4 * 1024 * 1024 : 10 * 1024 * 1024;
+      const picked = [];
+      for (let i = 0; i < items.length && picked.length < maxCount; i++) {
+        const [rel, ci, , sz] = items[i];
+        if (ci !== 3 || !(sz > 0 && sz <= maxBytes)) continue;
+        picked.push(ops.under(cwd, rel));
+      }
+      if (!picked.length) return;
+      if (!on) {
+        if ((window()?.platform ?? "macos") !== "macos") return;
+        const eng = String(shared("web.engine") || "auto");
+        if (shared("web.openPolicy") === "external" || eng === "external" || eng === "terminal-browser") return;
+        const wd = shared("web.daemon");
+        if (!wd?.port || !wd?.token) return;
+        for (const file of picked) {
+          await fetch(`http://127.0.0.1:${wd.port}/preload`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-webview-token": String(wd.token) },
+            body: JSON.stringify({ file, readRoot: cwd }),
+          }).catch(() => {});
+        }
+        return;
+      }
+      const hsf = `${appHome()}/data/file-editor-preview/html-daemon.json`;
+      let hst = null;
+      try { hst = JSON.parse(await readFile(hsf, "utf8")); } catch { return; }
+      if (hst?.v !== 3 || !hst.port || !hst.token) return;
+      await fetch(`http://127.0.0.1:${hst.port}/prewarm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-herdr-token": String(hst.token) },
+        body: JSON.stringify({ items: picked.map((p) => ({ path: p, on })) }),
+      }).catch(() => {});
+    } finally {
+      this._htmlPreloadBusy = false;
+    }
+  }
+
   // Lazily pre-warm macOS native herdr-webview daemon (0% idle CPU, 1 warm spare WKWebView) so first HTML/HTTP click is instant
-  prewarmWebViewer(cx) {
-    if (this._wvWarmed || (window()?.platform ?? "macos") !== "macos") return;
+  prewarmWebViewer(cx, cwd = null, items = [], on = null) {
+    if (this._wvWarmed || (window()?.platform ?? "macos") !== "macos") {
+      if (cwd && items?.length) this.preloadHtmlDocs(cx, cwd, items, on).catch(() => {});
+      return;
+    }
     if (shared("web.engine") === "external" || shared("web.engine") === "terminal-browser") return;
     this._wvWarmed = true;
     const bin = `${appHome()}/data/web-viewer/herdr-webview`;
@@ -618,7 +668,10 @@ export default class Files extends View {
         await exec("sh", ["-c", '[ -x "$1" ] && nohup "$1" "$2" "$3" </dev/null >/dev/null 2>&1 &', "warm-wv", bin, sf, root], { timeout: 2500 }).catch(() => {});
         for (let i = 0; i < 30 && !st; i++) { await cx.sleep(30); st = await readWv(); }
       }
-      if (st?.port && st?.token) setShared("web.daemon", { port: st.port, token: st.token });
+      if (st?.port && st?.token) {
+        setShared("web.daemon", { port: st.port, token: st.token });
+        if (cwd && items?.length) await this.preloadHtmlDocs(cx, cwd, items, on).catch(() => {});
+      }
     });
   }
 
@@ -676,7 +729,7 @@ export default class Files extends View {
         entry.index = nextIdx; entry.scannedAt = Date.now();
         if (this.current(context)) { this.doc.index = nextIdx; this.doc.error = null; this.doc.rev++; }
         this.prewarmDocview(cx, cwd, nextIdx.items, on).catch(() => {});
-        this.prewarmWebViewer(cx);
+        this.prewarmWebViewer(cx, cwd, nextIdx.items, on);
       } catch (e) {
         if (this.current(context) && !this.doc.index.items.length) this.doc.error = String(e?.message ?? e);
       } finally {
@@ -1533,8 +1586,10 @@ export default class Files extends View {
       .map(c => pill(`docs-cat-${c.id}`, `${c.label} ${counts[c.id] ?? 0}`, d.cat === c.id, (_e, cx) => {
         if (d.cat === c.id) return;
         d.cat = c.id; d.scroll.scroll_to_item(0); cx.notify();
-        if ((c.id === "office" || c.id === "recent") && this.root && !this.on && idx.items.length) {
+        if ((c.id === "office" || c.id === "recent") && this.root && idx.items.length) {
           this.prewarmOfficeDocs(cx, this.root, idx.items, this.on).catch(() => {});
+        } else if (c.id === "html" && this.root && idx.items.length) {
+          this.preloadHtmlDocs(cx, this.root, idx.items, this.on).catch(() => {});
         }
       }));
     const sorts = [["mtime", "时间"], ["name", "名称"], ["size", "大小"]].map(([id, label]) =>

@@ -609,6 +609,7 @@ export default class FileEditor extends View {
       try {
         const text = await readTextFile(d.path, { on: d.on });
         if (!this.docs.includes(d) || d.hibernated) return;
+        d.loadedAt = Date.now();
         if (text === null && draft === null) { d.error = "This file is no longer there"; return; }
         if (text?.includes("\0")) { d.error = "A binary file: there is no text to show"; return; }
         const long = (text?.length ?? 0) > MOST;
@@ -1438,11 +1439,13 @@ export default class FileEditor extends View {
 
   // Reads the file again: a change made elsewhere is shown at once when nothing is unsaved
   // here, and asked about when something is.
-  look(d, cx) {
+  look(d, cx, opts = {}) {
     if (!d || d.hibernated || d.workspaceKind === "docview" || (d.workspaceKind === "native-html" && !d.wvSourceMode)) return;
     // A page beside has no file of its own: its text's is the one to read.
-    if (d.of) return this.look(d.of, cx);
+    if (d.of) return this.look(d.of, cx, opts);
     if (previews.binary(d.kind)) return this.refreshPreview(d, cx);
+    // Avoid immediate duplicate SSH RTTs triggered by focus/tab-switch right after readTextFile()
+    if (!opts.force && d.on && d.loadedAt && (Date.now() - d.loadedAt) < 4000) return;
     this.measure(d, cx);
     const page = d.markdown && this.pageBeside(d);
     if ((d.preview && this.shown(d)) || (page && this.shown(page))) this.refreshPreview(d, cx);
@@ -1453,6 +1456,7 @@ export default class FileEditor extends View {
       try {
         const text = await readTextFile(path, { on: d.on });
         if (!this.docs.includes(d) || d.path !== path || d.saving || d.csvEdit) return;
+        d.loadedAt = Date.now();
         if (text === null) {
           if (d.base !== null && !d.readonly) { d.base = null; d.dirty = true; d.temporary = false; d.notice = "gone"; this.store(); cx.notify(); }
           return;
@@ -1477,7 +1481,9 @@ export default class FileEditor extends View {
     cx.spawn(async cx => {
       try {
         const info = await previews.stamp(path, on);
-        if (!this.docs.includes(d) || d.path !== path || (d.info?.key === info?.key && !d.infoError)) return;
+        if (!this.docs.includes(d) || d.path !== path) return;
+        d.infoAt = Date.now();
+        if (d.info?.key === info?.key && !d.infoError) return;
         d.info = info; d.infoError = false;
         cx.notify();
       } catch {
@@ -1560,9 +1566,10 @@ export default class FileEditor extends View {
           if (kind === "image" && !force && d.imageFailed?.path === path && d.imageFailed.key === job.key) return;
           result = await previews.readMedia(path, on, kind, info, force ? null : old, d.page);
         } else if (isHtml) {
-          const info = await previews.stamp(path, on).catch(() => null);
+          const freshInfo = !force && d.info && d.infoAt && (Date.now() - d.infoAt) < 4000 ? d.info : null;
+          const info = freshInfo ?? await previews.stamp(path, on).catch(() => null);
           if (!current()) return;
-          if (info) d.info = info;
+          if (info) { d.info = info; d.infoAt = Date.now(); }
           result = await previews.readTextPreview("html", path, on, text, { useDraft: plan.useDraft, info, force, sleep: (ms) => cx.sleep(ms) });
         } else {
           if (d.readonly) throw new Error(d.readonly);
@@ -1703,12 +1710,33 @@ export default class FileEditor extends View {
   // lines that differ from it are marked. A file git doesn't have, in a repository or outside
   // one, has no marks. Only whole files: one cut short would differ in its end.
   head(d, cx) {
-    if (!d?.state || d.hibernated || d.workspaceKind === "docview" || (d.workspaceKind === "native-html" && !d.wvSourceMode) || d.readonly || d.heading || Date.now() - d.headAt < HEAD_EVERY) return;
+    const cooldown = d?.on ? 15000 : HEAD_EVERY;
+    if (!d?.state || d.hibernated || d.workspaceKind === "docview" || (d.workspaceKind === "native-html" && !d.wvSourceMode) || d.readonly || d.heading || Date.now() - d.headAt < cooldown) return;
     d.heading = true; d.headAt = Date.now();
     const path = d.path, here = () => this.docs.includes(d) && d.path === path;
-    const git = (...args) => exec("git", args, { cwd: path.slice(0, path.lastIndexOf("/")) || "/", on: d.on, timeout: 10000 });
+    const cwd = path.slice(0, path.lastIndexOf("/")) || "/";
+    const git = (...args) => exec("git", args, { cwd, on: d.on, timeout: 10000 });
     cx.spawn(async cx => {
       try {
+        if (d.on) {
+          // 1-RTT SSH git HEAD lookup: combines rev-parse + conditional cat-file blob into a single SSH exec
+          const r = await exec("sh", [
+            "-c",
+            'oid=$(git rev-parse --verify --quiet "HEAD:./$1" 2>/dev/null) || exit 0; printf "%s\\n" "$oid"; [ "$oid" = "$2" ] && exit 0; git cat-file blob "$oid" 2>/dev/null',
+            "git-head-1rtt",
+            d.name,
+            d.oid || "",
+          ], { cwd, on: d.on, timeout: 10000 });
+          if (!here() || r.code !== 0) return;
+          const nl = r.stdout.indexOf("\n");
+          const oid = (nl >= 0 ? r.stdout.slice(0, nl) : r.stdout).trim() || null;
+          if (oid === d.oid) return;
+          const body = nl >= 0 ? r.stdout.slice(nl + 1) : "";
+          const text = oid && !body.includes("\0") && body.length <= MOST ? body : null;
+          d.oid = oid; d.head = text;
+          if (this.mark(d)) cx.notify();
+          return;
+        }
         const at = await git("rev-parse", "--verify", "--quiet", `HEAD:./${d.name}`);
         const oid = at.code === 0 ? at.stdout.trim() : null;
         if (!here() || oid === d.oid) return;

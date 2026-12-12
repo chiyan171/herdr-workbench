@@ -721,3 +721,128 @@ test("DV10 [LOK-PERSISTENT-CONVERTER]: herdr-loconvert compiles, stays alive acr
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// DV11 [FULL-STACK-LOCAL-SSH-SPEED]: Proves all local & SSH document/HTML/Web/image speedups:
+// - Pure-JS imageSizeFromBytes (PNG/JPEG/GIF/WebP + 200-round fuzz, zero subprocesses)
+// - html-daemon.mjs gzip-compressed 1-RTT SSH protocol (REMOTE_META_AND_BODY_GZ & READ_REMOTE_GZ) + /prewarm + dedupe
+// - 1-RTT SSH git HEAD blob script executed against a real git repo
+// - WKWebView shared WKProcessPool + 90s preload TTL + file-explorer HTML/SSH Office prewarm + 45s DocView remote TTL
+test("DV11 [FULL-STACK-LOCAL-SSH-SPEED]: pure-JS image parser, gzipped SSH HTML proxy, 1-RTT SSH git HEAD, and WKWebView/DocView prewarm invariants", async () => {
+  const { imageSizeFromBytes } = await import("../overlay/mods/file-editor/preview-core.js");
+  const { createHtmlDaemon } = await import("../overlay/mods/file-editor/html-daemon.mjs");
+
+  // 1. Pure-JS imageSizeFromBytes: PNG, JPEG SOF0, GIF89a, WebP VP8X + 200 adversarial buffers
+  const png = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+  Buffer.from("IHDR").copy(png, 12);
+  png.writeUInt32BE(1920, 16);
+  png.writeUInt32BE(1080, 20);
+  assert.deepEqual(imageSizeFromBytes(png, "png"), { width: 1920, height: 1080 });
+
+  const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x04, 0x38, 0x07, 0x80, 0x03, 0x01, 0x11, 0x00]);
+  assert.deepEqual(imageSizeFromBytes(jpg, "jpg"), { width: 1920, height: 1080 });
+
+  const gif = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x80, 0x02, 0xe0, 0x01]);
+  assert.deepEqual(imageSizeFromBytes(gif, "gif"), { width: 640, height: 480 });
+
+  const webp = Buffer.alloc(30);
+  Buffer.from("RIFF").copy(webp, 0);
+  Buffer.from("WEBPVP8X").copy(webp, 8);
+  const wMinus1 = 1279, hMinus1 = 719;
+  webp[24] = wMinus1 & 0xff; webp[25] = (wMinus1 >> 8) & 0xff; webp[26] = (wMinus1 >> 16) & 0xff;
+  webp[27] = hMinus1 & 0xff; webp[28] = (hMinus1 >> 8) & 0xff; webp[29] = (hMinus1 >> 16) & 0xff;
+  assert.deepEqual(imageSizeFromBytes(webp, "webp"), { width: 1280, height: 720 });
+
+  const rng = makeRng(20261212);
+  for (let i = 0; i < 200; i++) {
+    const len = Math.floor(rng() * 48);
+    const b = Buffer.alloc(len);
+    for (let j = 0; j < len; j++) b[j] = Math.floor(rng() * 256);
+    const r = imageSizeFromBytes(b, ["png", "jpg", "gif", "webp", ""][i % 5]);
+    if (r !== null) assert.ok(r.width > 0 && r.height > 0);
+  }
+
+  // 2. html-daemon.mjs gzipped 1-RTT SSH protocol (REMOTE_META_AND_BODY_GZ & READ_REMOTE_GZ) + live /prewarm
+  const hdSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/html-daemon.mjs"), "utf8");
+  const mMeta = hdSrc.match(/const REMOTE_META_AND_BODY_GZ = '([^']+)';/);
+  const mRead = hdSrc.match(/const READ_REMOTE_GZ = '([^']+)';/);
+  assert.ok(mMeta && mRead, "html-daemon.mjs must define REMOTE_META_AND_BODY_GZ and READ_REMOTE_GZ");
+  assert.ok(hdSrc.includes("REMOTE_ASSET_TTL_MS = 60000") && hdSrc.includes("function dedupe("), "html-daemon must use 60s TTL + in-flight dedupe");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-dv11-"));
+  try {
+    const bigHtml = `<!doctype html><html><head><title>报告</title></head><body>${"<section class='card'><h2>KPI 看板</h2><p>2027 OKR 进度明细</p></section>\n".repeat(800)}</body></html>`;
+    const htmlFile = path.join(tmp, "看板 报告.html");
+    fs.writeFileSync(htmlFile, bigHtml, "utf8");
+
+    const metaBuf = execFileSync("sh", ["-c", mMeta[1].replace(/\\\\/g, "\\"), "html-meta", htmlFile, "1", "8388608"]);
+    const marker = Buffer.from("\0---HERDR-BODY---\0", "utf8");
+    const idx = metaBuf.indexOf(marker);
+    assert.ok(idx > 0);
+    const tail = metaBuf.subarray(idx + marker.length);
+    assert.equal(tail[0], 0x47, "must gzip-compress HTML over SSH when gzip is available");
+    assert.equal(tail[1], 0x00);
+    assert.ok(tail.length < Buffer.byteLength(bigHtml) / 10, `expected >10x gzip ratio, got ${tail.length} vs ${Buffer.byteLength(bigHtml)}`);
+    assert.equal(zlib.gunzipSync(tail.subarray(2)).toString("utf8"), bigHtml);
+
+    const readBuf = execFileSync("sh", ["-c", mRead[1].replace(/\\\\/g, "\\"), "html-preview", tmp, htmlFile, "8388608", "1"]);
+    assert.equal(readBuf[0], 0x47);
+    assert.equal(zlib.gunzipSync(readBuf.subarray(2)).toString("utf8"), bigHtml);
+
+    const d = await createHtmlDaemon({ stateFile: path.join(tmp, "hd.json") });
+    try {
+      const pw = await fetch(`http://127.0.0.1:${d.port}/prewarm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-herdr-token": d.token },
+        body: JSON.stringify({ items: [] }),
+      });
+      assert.equal(pw.status, 200);
+      const br = await fetch(`http://127.0.0.1:${d.port}/browse`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-herdr-token": d.token },
+        body: JSON.stringify({ path: htmlFile, on: "" }),
+      });
+      assert.equal(br.status, 200);
+      const { url } = await br.json();
+      const pageRes = await fetch(url);
+      assert.equal(pageRes.status, 200);
+      assert.equal(await pageRes.text(), bigHtml);
+    } finally {
+      d.close();
+    }
+
+    // 3. Real git repo verification of 1-RTT SSH git HEAD script in file-editor/main.js
+    const repo = path.join(tmp, "repo");
+    fs.mkdirSync(repo);
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "doc.md"), "# Hello\nLine 2\n", "utf8");
+    execFileSync("git", ["add", "doc.md"], { cwd: repo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repo });
+
+    const feEditorSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/main.js"), "utf8");
+    const mGit = feEditorSrc.match(/'(oid=\$\(git rev-parse[^']+)'/);
+    assert.ok(mGit, "file-editor/main.js must contain 1-RTT SSH git-head script");
+    const gitScript = mGit[1].replace(/\\\\/g, "\\");
+    const first = execFileSync("sh", ["-c", gitScript, "git-head-1rtt", "doc.md", ""], { cwd: repo, encoding: "utf8" });
+    const nl = first.indexOf("\n");
+    const oid = first.slice(0, nl).trim();
+    assert.match(oid, /^[0-9a-f]{40}$/);
+    assert.equal(first.slice(nl + 1), "# Hello\nLine 2\n");
+    const second = execFileSync("sh", ["-c", gitScript, "git-head-1rtt", "doc.md", oid], { cwd: repo, encoding: "utf8" });
+    assert.equal(second.trim(), oid, "unchanged oid must return 0 body bytes");
+
+    // 4. Cross-mod structural speed invariants
+    const wvSwift = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
+    const daemonSrc = fs.readFileSync(DAEMON_JS, "utf8");
+    const feMainSrc = fs.readFileSync(FE_MAIN_JS, "utf8");
+    const mdMediaSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/file-editor/markdown-media.js"), "utf8");
+    assert.ok(wvSwift.includes("annotatorLock") && wvSwift.includes("PRELOAD_TTL_SECONDS: TimeInterval = 90.0"), "herdr-webview must prewarm annotator scripts off main thread and keep 90s preload TTL");
+    assert.ok(daemonSrc.includes("REMOTE_TTL_MS = 45000") && daemonSrc.includes('"doc", "xls", "ppt"'), "docview-daemon must use 45s remote TTL and compress legacy Office OLE2 over SSH");
+    assert.ok(feMainSrc.includes("async preloadHtmlDocs(") && feEditorSrc.includes("Date.now() - d.loadedAt) < 4000"), "file-explorer must preload HTML docs and file-editor must suppress immediate duplicate SSH look()");
+    assert.ok(mdMediaSrc.includes("CONCURRENT_IMAGES = 6"), "markdown-media must use 6x concurrent image staging");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

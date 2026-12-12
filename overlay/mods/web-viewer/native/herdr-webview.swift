@@ -11,7 +11,7 @@ import WebKit
 let DAEMON_VERSION = 1
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
-let PRELOAD_TTL_SECONDS: TimeInterval = 15.0
+let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
 let MAX_PRELOAD_SLOTS = 2
 // 1 level above .normal (0) while Herdr is frontmost: prevents WindowServer from burying panel behind
 // Herdr's L=0 window on toolbar mouseDown/mouseUp (0ms flicker), while staying below .floating (3) & menus (101).
@@ -481,6 +481,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var lastActivity = Date()
   private var lastActiveHeartbeat = Date()
   private var cachedAnnotatorScripts: (mtime: Date, overlay: String, child: String)? = nil
+  private let annotatorLock = NSLock()
 
   init(stateFile: String, dataRoot: String) {
     self.stateFile = stateFile
@@ -499,9 +500,12 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     observeWorkspace()
     startServer()
     scheduleIdleWatch()
-    // Pre-warm 1 spare WKWebView asynchronously so WKWebContent/WKGPU/WKNetworking are already hot on first click
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-      self?.ensureSpareSlot()
+    // Pre-warm annotator scripts on background queue + 1 spare WKWebView so first HTML/Web click has 0ms cold boot
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      _ = self?.loadAnnotatorScripts()
+      DispatchQueue.main.async { [weak self] in
+        self?.ensureSpareSlot()
+      }
     }
   }
 
@@ -793,9 +797,12 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
   private func loadAnnotatorScripts() -> (overlay: String, child: String)? {
     let mtime = (try? FileManager.default.attributesOfItem(atPath: overlayScriptPath)[.modificationDate] as? Date) ?? Date.distantPast
+    annotatorLock.lock()
     if let c = cachedAnnotatorScripts, c.mtime == mtime {
+      annotatorLock.unlock()
       return (c.overlay, c.child)
     }
+    annotatorLock.unlock()
     // Use node to cleanly evaluate the ES module exports from annotator-overlay.js (exact single source of truth)
     let res = runTool("node", [
       "-e",
@@ -807,7 +814,9 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
           let ov = obj["overlay"] as? String,
           let ch = obj["child"] as? String else { return nil }
+    annotatorLock.lock()
     cachedAnnotatorScripts = (mtime: mtime, overlay: ov, child: ch)
+    annotatorLock.unlock()
     return (ov, ch)
   }
 

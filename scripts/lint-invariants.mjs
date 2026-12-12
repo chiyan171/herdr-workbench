@@ -964,6 +964,63 @@ for (const modName of mods) {
   }
 }
 
+// LINT-PERF-1..5: Instant-open & zero-regression performance guardrails across Local + SSH Docs, Images, HTML & WebView.
+// Prevents future features/refactors from reintroducing slow cold boots, duplicate SSH RTTs, shrunken renders, or page-flip deadlocks.
+{
+  const readRel = (rel) => {
+    const p = path.join(REPO_ROOT, rel);
+    return fs.existsSync(p) ? fs.readFileSync(p, "utf8") : "";
+  };
+  const mustHave = (rel, rule, checks) => {
+    const src = readRel(rel);
+    if (!src) return;
+    for (const [ok, msg] of checks(src)) {
+      if (!ok) fail(rel, 1, rule, msg);
+    }
+  };
+  mustHave("overlay/mods/docview/docview-daemon.mjs", "LINT-PERF-1", (s) => {
+    const ttl = Number(/REMOTE_TTL_MS\s*=\s*(\d+)/.exec(s)?.[1] || 0);
+    return [
+      [s.includes("class LokConverter") && s.includes("WARM_FODP"), "must keep persistent LokConverter + WARM_FODP warmup (prevents 3-5s soffice cold-boot regression)"],
+      [s.includes("SLIDE_VISUAL_EXTS") && s.includes("if (SLIDE_VISUAL_EXTS.has(ext) && SOFFICE)"), "must keep zero-Markdown-flash PPTX fast path when LibreOffice is installed"],
+      [ttl >= 30000, `REMOTE_TTL_MS (${ttl}) must stay >= 30000ms to prevent redundant SSH revalidation RTTs on tab switch`],
+      [s.includes("hasLiveSiblingDaemon") && s.includes("preemptPrewarmLo(exceptKey") && s.includes("LO_CONCURRENCY = 2"), "must keep single-daemon guard, same-key prewarm promotion, and 2-slot soffice fallback"],
+    ];
+  });
+  mustHave("overlay/mods/docview/native/herdr-docrender.swift", "LINT-PERF-2", (s) => [
+    [s.includes("interactiveQueue") && s.includes("backgroundQueue") && s.includes("emitLock") && s.includes("pdf_pages_batch"), "must keep dual-queue concurrent GCD Swift renderer + pdf_pages_batch (prevents head-of-line blocking)"],
+    [s.includes("ctx.scaleBy("), "must keep explicit ctx.scaleBy upscale before CGPDFPage drawing (prevents 72-DPI shrunken-canvas bug)"],
+  ]);
+  mustHave("overlay/mods/file-editor/preview.js", "LINT-PERF-3", (s) => [
+    [s.includes("NATIVE_FAST_IMAGES") && s.includes("imageSizeFromBytes") && s.includes("stampCache"), "must keep 0-subprocess native raster fast path and stampCache (prevents 7-spawn local image regression)"],
+  ]);
+  mustHave("overlay/mods/file-editor/html-daemon.mjs", "LINT-PERF-3", (s) => {
+    const ttl = Number(/REMOTE_ASSET_TTL_MS\s*=\s*(\d+)/.exec(s)?.[1] || 0);
+    return [
+      [s.includes("REMOTE_META_AND_BODY_GZ") && s.includes("READ_REMOTE_GZ") && s.includes("function dedupe("), "must keep gzipped 1-RTT SSH HTML protocol and in-flight dedupe"],
+      [ttl >= 30000, `REMOTE_ASSET_TTL_MS (${ttl}) must stay >= 30000ms for SSH HTML cache hits`],
+    ];
+  });
+  mustHave("overlay/mods/file-editor/markdown-media.js", "LINT-PERF-3", (s) => {
+    const conc = Number(/CONCURRENT_IMAGES\s*=\s*(\d+)/.exec(s)?.[1] || 0);
+    return [[conc >= 4, `CONCURRENT_IMAGES (${conc}) must stay >= 4 for multi-image Markdown performance`]];
+  });
+  mustHave("overlay/mods/file-editor/main.js", "LINT-PERF-4", (s) => [
+    [s.includes("git-head-1rtt") && s.includes("d.loadedAt = Date.now()"), "must keep 1-RTT SSH git HEAD lookup and d.loadedAt duplicate-look suppression"],
+    [s.includes("tabsScroll:") && s.includes("dvStripScroll:") && s.includes("dvSheetTabsScroll:"), "must keep O(1) side-owned scroll handles (zero per-tab ScrollHandle allocations)"],
+    [s.includes("nav.page = page"), "must keep in-place nav.page mutation (prevents permanent page-flip freeze deadlock)"],
+  ]);
+  mustHave("overlay/mods/web-viewer/native/herdr-webview.swift", "LINT-PERF-5", (s) => {
+    const ttl = Number(/PRELOAD_TTL_SECONDS:\s*TimeInterval\s*=\s*([0-9.]+)/.exec(s)?.[1] || 0);
+    return [
+      [s.includes("annotatorLock") && ttl >= 60, `herdr-webview must keep background annotator script warmup and PRELOAD_TTL_SECONDS >= 60 (got ${ttl})`],
+    ];
+  });
+  mustHave("overlay/mods/file-explorer/main.js", "LINT-PERF-5", (s) => [
+    [s.includes("async preloadHtmlDocs(") && s.includes("async prewarmOfficeDocs(") && s.includes("if (!health?.lokReady) return;"), "must keep HTML GPU preloading and lokReady-gated Office prewarm"],
+  ]);
+}
+
   return { violations: [...violations], modCount: mods.length };
 }
 

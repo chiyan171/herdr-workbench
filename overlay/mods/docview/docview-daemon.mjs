@@ -35,7 +35,7 @@ const lokBin = path.join(dataRoot, "herdr-loconvert");
 const lokSrc = path.join(__dirname, "native", "herdr-loconvert.c");
 const PAGE_SIDE = 2160, THUMB_SIDE = 200, THUMB_MAX = 200, THUMB_DOCS = 40, PAGE_RENDER_VER = "r2";
 const IMAGE_LIMIT = 32 * 1024 * 1024, IMAGE_SIDE = 16384, PREWARM_MAX_BYTES = 15 * 1024 * 1024;
-const IDLE_MS = 20 * 60 * 1000, REMOTE_TTL_MS = 8000;
+const IDLE_MS = 20 * 60 * 1000, REMOTE_TTL_MS = 45000;
 const CJK_LOCALE = `<?xml version="1.0" encoding="UTF-8"?>\n<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n<item oor:path="/org.openoffice.Office.Linguistic/General"><prop oor:name="DefaultLocale_CJK" oor:op="fuse"><value>zh-CN</value></prop></item>\n</oor:items>\n`;
 
 const pickBin = (list) => list.find((p) => p && fs.existsSync(p)) ?? null;
@@ -57,7 +57,7 @@ const LO_FRAMEWORKS = (() => {
 const WARM_FODP = `<?xml version="1.0" encoding="UTF-8"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" office:version="1.2" office:mimetype="application/vnd.oasis.opendocument.presentation"><office:body><office:presentation><draw:page draw:name="s1"/></office:presentation></office:body></office:document>`;
 const HC = pickBin([path.join(os.homedir(), ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc"]) || "hc";
 const REMOTE_LIMIT = 300 * 1000 * 1000;
-const COMPRESSIBLE_REMOTE_EXTS = new Set(["pdf", "csv", "tsv", "md", "markdown", "txt", "rtf", "svg", "html", "htm", "xml", "json", "bmp", "tiff", "tif", "log", "yaml", "yml"]);
+const COMPRESSIBLE_REMOTE_EXTS = new Set(["pdf", "csv", "tsv", "md", "markdown", "txt", "rtf", "svg", "html", "htm", "xml", "json", "bmp", "tiff", "tif", "log", "yaml", "yml", "doc", "xls", "ppt", "hml"]);
 
 // True 1-RTT remote stat+stream protocol:
 // Args: $1=path, $2=wantGzip("1"|"0"), $3=prevStamp("size:mtimeKey:ino" or ""), $4=limitBytes

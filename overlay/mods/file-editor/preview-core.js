@@ -29,6 +29,51 @@ export function pngSizeFromBytes(b) {
   const width = u32(16), height = u32(20);
   return width > 0 && height > 0 ? { width, height } : null;
 }
+export function imageSizeFromBytes(b, ext = "") {
+  if (!b || b.length < 10) return null;
+  const e = String(ext || "").toLowerCase().replace(/^\./, "");
+  if (e === "png" || (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47)) return pngSizeFromBytes(b);
+  if ((e === "gif" || (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46)) && b.length >= 10) {
+    const w = b[6] | (b[7] << 8), h = b[8] | (b[9] << 8);
+    return w > 0 && h > 0 ? { width: w, height: h } : null;
+  }
+  if ((e === "jpg" || e === "jpeg" || (b[0] === 0xff && b[1] === 0xd8)) && b.length >= 4) {
+    let i = 2;
+    while (i + 9 < b.length) {
+      if (b[i] !== 0xff) { i++; continue; }
+      while (i < b.length && b[i] === 0xff) i++;
+      if (i >= b.length) break;
+      const m = b[i++];
+      if (m === 0xd8 || m === 0xd9 || (m >= 0xd0 && m <= 0xd7)) continue;
+      if (i + 2 > b.length) break;
+      const len = (b[i] << 8) | b[i + 1];
+      if (len < 2 || i + len > b.length) break;
+      if ((m >= 0xc0 && m <= 0xc3) || (m >= 0xc5 && m <= 0xc7) || (m >= 0xc9 && m <= 0xcb) || (m >= 0xcd && m <= 0xcf)) {
+        const h = (b[i + 3] << 8) | b[i + 4], w = (b[i + 5] << 8) | b[i + 6];
+        return w > 0 && h > 0 ? { width: w, height: h } : null;
+      }
+      i += len;
+    }
+    return null;
+  }
+  if ((e === "webp" || (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46)) && b.length >= 30 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+    const c0 = String.fromCharCode(b[12], b[13], b[14], b[15]);
+    if (c0 === "VP8X") {
+      const w = 1 + (b[24] | (b[25] << 8) | (b[26] << 16)), h = 1 + (b[27] | (b[28] << 8) | (b[29] << 16));
+      return w > 0 && h > 0 ? { width: w, height: h } : null;
+    }
+    if (c0 === "VP8 " && b[23] === 0x9d && b[24] === 0x01 && b[25] === 0x2a) {
+      const w = (b[26] | (b[27] << 8)) & 0x3fff, h = (b[28] | (b[29] << 8)) & 0x3fff;
+      return w > 0 && h > 0 ? { width: w, height: h } : null;
+    }
+    if (c0 === "VP8L" && b[20] === 0x2f) {
+      const bits = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24);
+      const w = (bits & 0x3fff) + 1, h = ((bits >> 14) & 0x3fff) + 1;
+      return w > 0 && h > 0 ? { width: w, height: h } : null;
+    }
+  }
+  return null;
+}
 export function svgDimensions(text) {
   const root = /<svg\b([^>]*?)>/i.exec(text)?.[1]; if (!root) return null;
   const len = (n) => { const v = new RegExp(`(?:^|\\s)${n}\\s*=\\s*(["'])([^"']+)\\1`, "i").exec(root)?.[2]; return /^\d*\.?\d+(?:px)?$/i.test(v ?? "") ? parseFloat(v) : null; };

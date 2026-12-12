@@ -3,7 +3,7 @@ import { discard, format, markdownImageStamps, readMarkdownImage } from "./previ
 
 const documents = new WeakMap();
 const running = new WeakMap();
-const CONCURRENT_IMAGES = 2;
+const CONCURRENT_IMAGES = 6;
 const MAX_IMAGES = 32;
 const TIMEOUT_ERROR = "Image preview timed out";
 
@@ -54,7 +54,7 @@ function pump(state, cx) {
       cx.spawn(async cx => {
         try {
           await cx.sleep(0);
-          const media = current() ? await readMarkdownImage(state.folder, entry.path, state.machine, current, deadline) : null;
+          const media = current() ? await readMarkdownImage(state.folder, entry.path, state.machine, current, deadline, entry.key) : null;
           if (current()) entry.media = media;
           else if (media?.dir) await discard(media.dir);
         } catch (error) {
