@@ -9,7 +9,7 @@ import {
   Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, writeTextFile,
+  appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, window as app, writeTextFile,
 } from "herdr";
 import {
   applyPromptUsageBump, buildPromptNavModel, buildPromptPlan, computePromptLayout, extractVariables, findPromptMatchSnippet, inferLang, isRowMenuBadgeHit,
@@ -30,6 +30,11 @@ if (!cacheState.sizeByMode) cacheState.sizeByMode = { wide: 0, narrow: 0 };
 let cachedNode = null;
 async function findNode() {
   if (cachedNode) return cachedNode;
+  if (app()?.platform === "windows") {
+    const node = await exec("node.exe", ["-p", "process.execPath"], { timeout: 3000 }).catch(() => null);
+    cachedNode = node?.code === 0 ? node.stdout.trim() : null;
+    return cachedNode;
+  }
   const r = await exec("sh", ["-c", 'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; exit 1', "pm-node", home()], { timeout: 3000 }).catch(() => null);
   cachedNode = r?.code === 0 ? r.stdout.trim() : null;
   return cachedNode;
@@ -478,11 +483,18 @@ export default class PromptManager extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const pickRes = await exec(
+        const pickRes = await (app()?.platform === "windows" ? exec("powershell.exe", [
+          "-NoProfile", "-STA", "-Command",
+          `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+           Add-Type -AssemblyName System.Windows.Forms
+           $picker = New-Object System.Windows.Forms.OpenFileDialog
+           $picker.Filter = 'Prompt (*.json, *.md)|*.json;*.md;*.markdown'
+           if ($picker.ShowDialog() -eq 'OK') { $picker.FileName }`,
+        ], { timeout: 60000 }) : exec(
           "osascript",
           ["-e", 'POSIX path of (choose file of type {"public.json","json","net.daringfireball.markdown","public.plain-text","md","markdown"} with prompt "选择要导入的 Prompt 备份文件（JSON / Markdown）")'],
           { timeout: 60000 },
-        ).catch(() => null);
+        )).catch(() => null);
         const picked = String(pickRes?.stdout ?? "").trim();
         if (!picked) return;
         await this.saveQueue;

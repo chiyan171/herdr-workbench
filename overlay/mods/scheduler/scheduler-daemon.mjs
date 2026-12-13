@@ -28,7 +28,7 @@ const EXTRA_PATH = [
 ].filter(Boolean);
 const CHILD_ENV = {
   ...process.env,
-  PATH: [process.env.PATH || "", ...EXTRA_PATH].filter(Boolean).join(":"),
+  PATH: [process.env.PATH || "", ...EXTRA_PATH].filter(Boolean).join(path.delimiter),
 };
 delete CHILD_ENV.HC_TERMINAL_ID;
 delete CHILD_ENV.HC_SCOPE;
@@ -649,6 +649,17 @@ const isMainEntry = (() => {
 if (isMainEntry) {
   const [, , stateFile, dataRoot] = process.argv;
   if (!stateFile || !dataRoot) process.exit(2);
+  if (process.argv[4] === "--detach") {
+    const child = spawn(process.execPath, process.argv.slice(1, 4), {
+      detached: true, windowsHide: true, stdio: "ignore",
+    });
+    child.once("spawn", () => child.unref());
+  } else {
+    await boot(stateFile, dataRoot);
+  }
+}
+
+async function boot(stateFile, dataRoot) {
   const releaseLock = acquireBootLock(stateFile);
   if (!releaseLock) process.exit(0);
   try {

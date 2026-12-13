@@ -1540,7 +1540,7 @@ test("CA14 [R3-PROMPT-TRASH-FULL-ALIGN-QUEUE-DRAFT-AND-LOAD-EPOCH]: full backup 
           }
           if (u === "herdr-pm:///herdr.mjs") {
             return { format: "module", shortCircuit: true, source: \\\`
-              export const appHome = () => globalThis.__PM_TEST__.appHome;
+              export const window = () => ({ platform: 'macos' }); export const appHome = () => globalThis.__PM_TEST__.appHome;
               export const home = () => globalThis.__PM_TEST__.appHome;
               export const exec = (cmd, args, opts) => globalThis.__PM_TEST__.exec(cmd, args, opts);
               export const writeTextFile = async () => {};
@@ -2272,7 +2272,7 @@ test("CA19 [R4-PROMPT-SHARED-SYNC-DRAFT-HTML-SYMLINK-SEQ-AND-32CSS-PRIORITY]: sy
           if (u === "herdr-pm19:///base.mjs") return { format: "module", shortCircuit: true, source: "export const v_flex = () => ({}); export const h_flex = () => ({}); export const Input = {}; export const InputState = { new: () => ({ set_value() {}, value: () => '' }) }; export const Textarea = {}; export const TextareaState = { new: () => ({ set_value() {}, value: () => '' }) }; export const Scrollbar = {}; export const ScrollHandle = { new: () => ({ scroll_to_item() {} }) }; export const v_virtual_list = () => ({}); export const VirtualListScrollHandle = { new: () => ({ scroll_to_item() {} }) };" };
           if (u === "herdr-pm19:///herdr.mjs") {
             return { format: "module", shortCircuit: true, source: \\\`
-              export const appHome = () => globalThis.__PM19__.appHome;
+              export const window = () => ({ platform: 'macos' }); export const appHome = () => globalThis.__PM19__.appHome;
               export const home = () => globalThis.__PM19__.appHome;
               export const exec = (c, a, o) => globalThis.__PM19__.exec(c, a, o);
               export const writeTextFile = async () => {};
@@ -2872,7 +2872,7 @@ test("CA21 [R5-GIT-PAGINATED-SUBDIR-FORGE-CONCURRENT-FF-AND-PROMPT-DRAFTS-CAS]: 
           if (u === "herdr-pm21:///base.mjs") return { format: "module", shortCircuit: true, source: "export const v_flex = () => ({}); export const h_flex = () => ({}); export const Input = {}; export const InputState = { new: () => ({ set_value() {}, value: () => '' }) }; export const Textarea = {}; export const TextareaState = { new: () => ({ set_value() {}, value: () => '' }) }; export const Scrollbar = {}; export const ScrollHandle = { new: () => ({ scroll_to_item() {} }) }; export const v_virtual_list = () => ({}); export const VirtualListScrollHandle = { new: () => ({ scroll_to_item() {} }) };" };
           if (u === "herdr-pm21:///herdr.mjs") {
             return { format: "module", shortCircuit: true, source: \\\`
-              export const appHome = () => globalThis.__PM21__.appHome;
+              export const window = () => ({ platform: 'macos' }); export const appHome = () => globalThis.__PM21__.appHome;
               export const home = () => globalThis.__PM21__.appHome;
               export const exec = (c, a, o) => globalThis.__PM21__.exec(c, a, o);
               export const writeTextFile = async () => {};
@@ -3259,7 +3259,7 @@ test("CA24 [R6-PROMPT-DELETED-EDIT-NEW-DEDUPE-HTML-DIRTY-REVAL-AND-BG-TAB]: dele
           if (u === "herdr-pm24:///base.mjs") return { format: "module", shortCircuit: true, source: "export const v_flex = () => ({}); export const h_flex = () => ({}); export const Input = {}; export const InputState = { new: () => ({ set_value() {}, value: () => '' }) }; export const Textarea = {}; export const TextareaState = { new: () => ({ set_value() {}, value: () => '' }) }; export const Scrollbar = {}; export const ScrollHandle = { new: () => ({ scroll_to_item() {} }) }; export const v_virtual_list = () => ({}); export const VirtualListScrollHandle = { new: () => ({ scroll_to_item() {} }) };" };
           if (u === "herdr-pm24:///herdr.mjs") {
             return { format: "module", shortCircuit: true, source: \\\`
-              export const appHome = () => globalThis.__PM24__.appHome;
+              export const window = () => ({ platform: 'macos' }); export const appHome = () => globalThis.__PM24__.appHome;
               export const home = () => globalThis.__PM24__.appHome;
               export const exec = (c, a, o) => globalThis.__PM24__.exec(c, a, o);
               export const writeTextFile = async () => {};
@@ -3664,7 +3664,7 @@ test("CA25 [R7-LEGACY-EIO-NESTED-SCHEMA-GC-ERR-HWM-DRAFTSEQ-AND-RELOAD-TIMEOUT]:
         export async function load(u, c, next) {
           if (u === "herdr-pm25:///kit.mjs") return { format: "module", shortCircuit: true, source: "export class View {} export const div = () => ({}); export const svg = () => ({});" };
           if (u === "herdr-pm25:///base.mjs") return { format: "module", shortCircuit: true, source: "export const v_flex = () => ({}); export const h_flex = () => ({}); export const Input = {}; export const InputState = { new: () => ({ set_value() {}, value: () => '' }) }; export const Textarea = {}; export const TextareaState = { new: () => ({ set_value() {}, value: () => '' }) }; export const Scrollbar = {}; export const ScrollHandle = { new: () => ({ scroll_to_item() {} }) }; export const v_virtual_list = () => ({}); export const VirtualListScrollHandle = { new: () => ({ scroll_to_item() {} }) };" };
-          if (u === "herdr-pm25:///herdr.mjs") return { format: "module", shortCircuit: true, source: "export const appHome = () => globalThis.__PM25__.appHome; export const home = () => globalThis.__PM25__.appHome; export const exec = (c, a, o) => globalThis.__PM25__.exec(c, a, o); export const writeTextFile = async () => {}; export const checking = () => true; export const focused = () => null; export const nextCommand = () => {}; export const notify = () => {}; export const panes = () => []; export const props = () => ({}); export const run = () => {}; export const setShared = () => {}; export const settings = () => ({}); export const shared = () => null; export const spaces = () => []; export const theme = () => ({});" };
+          if (u === "herdr-pm25:///herdr.mjs") return { format: "module", shortCircuit: true, source: "export const window = () => ({ platform: 'macos' }); export const appHome = () => globalThis.__PM25__.appHome; export const home = () => globalThis.__PM25__.appHome; export const exec = (c, a, o) => globalThis.__PM25__.exec(c, a, o); export const writeTextFile = async () => {}; export const checking = () => true; export const focused = () => null; export const nextCommand = () => {}; export const notify = () => {}; export const panes = () => []; export const props = () => ({}); export const run = () => {}; export const setShared = () => {}; export const settings = () => ({}); export const shared = () => null; export const spaces = () => []; export const theme = () => ({});" };
           return next(u, c);
         }
       \`;
@@ -3959,7 +3959,7 @@ test("CA27 [R8-PM-STALE-DEQUEUE-HTML-BROWSE-REVAL-COLD-WAIT-GIT-LOADMORE-FORGE-S
         export async function load(u, c, next) {
           if (u === "herdr-pm27:///kit.mjs") return { format: "module", shortCircuit: true, source: "export class View {} export const div = () => ({}); export const svg = () => ({});" };
           if (u === "herdr-pm27:///base.mjs") return { format: "module", shortCircuit: true, source: "export const v_flex = () => ({}); export const h_flex = () => ({}); export const Input = {}; export const InputState = { new: () => ({ set_value() {}, value: () => '' }) }; export const Textarea = {}; export const TextareaState = { new: () => ({ set_value() {}, value: () => '' }) }; export const Scrollbar = {}; export const ScrollHandle = { new: () => ({ scroll_to_item() {} }) }; export const v_virtual_list = () => ({}); export const VirtualListScrollHandle = { new: () => ({ scroll_to_item() {} }) };" };
-          if (u === "herdr-pm27:///herdr.mjs") return { format: "module", shortCircuit: true, source: "export const appHome = () => globalThis.__PM27__.appHome; export const home = () => globalThis.__PM27__.appHome; export const exec = (c, a, o) => globalThis.__PM27__.exec(c, a, o); export const writeTextFile = async () => {}; export const checking = () => true; export const focused = () => null; export const nextCommand = () => {}; export const notify = () => {}; export const panes = () => []; export const props = () => ({}); export const run = () => {}; export const setShared = () => {}; export const settings = () => ({}); export const shared = () => null; export const spaces = () => []; export const theme = () => ({});" };
+          if (u === "herdr-pm27:///herdr.mjs") return { format: "module", shortCircuit: true, source: "export const window = () => ({ platform: 'macos' }); export const appHome = () => globalThis.__PM27__.appHome; export const home = () => globalThis.__PM27__.appHome; export const exec = (c, a, o) => globalThis.__PM27__.exec(c, a, o); export const writeTextFile = async () => {}; export const checking = () => true; export const focused = () => null; export const nextCommand = () => {}; export const notify = () => {}; export const panes = () => []; export const props = () => ({}); export const run = () => {}; export const setShared = () => {}; export const settings = () => ({}); export const shared = () => null; export const spaces = () => []; export const theme = () => ({});" };
           return next(u, c);
         }
       \`;

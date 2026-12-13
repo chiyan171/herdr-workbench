@@ -7,7 +7,7 @@
 // be committed, so whatever is in that diff goes to the program's provider.
 
 import { readFile } from "fs/promises";
-import { exec, home } from "herdr";
+import { exec, home, window as app } from "herdr";
 import { READ } from "./git.js";
 import { batchGatherForAiCommit } from "./remote-batch.js";
 import {
@@ -147,7 +147,10 @@ export function clean(text) {
 export async function write(who, text) {
   const [bin, args] = buildWriterArgv(who, text);
   try {
-    const r = await exec("/bin/sh", ["-c", RUN_WRITER_CMD, "writer", bin, ...args], { cwd: home(), timeout: TIMEOUT });
+    const opts = { cwd: home(), timeout: TIMEOUT };
+    const r = app()?.platform === "windows"
+      ? await exec(bin, args, opts)
+      : await exec("/bin/sh", ["-c", RUN_WRITER_CMD, "writer", bin, ...args], opts);
     const message = clean(r.stdout);
     if (r.code !== 0 || !message) {
       const said = r.stderr.split("\n").map((l) => l.trim()).filter(Boolean).pop();

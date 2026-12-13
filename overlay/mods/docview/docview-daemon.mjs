@@ -40,8 +40,8 @@ const CJK_LOCALE = `<?xml version="1.0" encoding="UTF-8"?>\n<oor:items xmlns:oor
 
 const pickBin = (list) => list.find((p) => p && fs.existsSync(p)) ?? null;
 const SOFFICE = pickBin(["/Applications/LibreOffice.app/Contents/MacOS/soffice", "/opt/homebrew/bin/soffice", "/usr/local/bin/soffice"]);
-const PDFTOPPM = pickBin(["/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm"]);
-const PDFINFO = pickBin(["/opt/homebrew/bin/pdfinfo", "/usr/local/bin/pdfinfo"]);
+const PDFTOPPM = pickBin(["/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm", "/usr/bin/pdftoppm"]);
+const PDFINFO = pickBin(["/opt/homebrew/bin/pdfinfo", "/usr/local/bin/pdfinfo", "/usr/bin/pdfinfo"]);
 const SIPS = pickBin(["/usr/bin/sips"]);
 const MAGICK = pickBin(["/opt/homebrew/bin/magick", "/usr/local/bin/magick"]);
 const SWIFTC = process.platform === "darwin" ? pickBin(["/usr/bin/swiftc"]) : null;

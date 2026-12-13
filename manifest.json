@@ -4,7 +4,7 @@
   "engines": {
     "node": ">=22.5.0",
     "os": ["darwin"],
-    "osExperimental": ["linux"]
+    "osExperimental": ["linux", "win32"]
   },
   "dependencies": {
     "required": [

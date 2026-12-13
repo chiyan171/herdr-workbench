@@ -223,7 +223,7 @@ test("DV2/DV7 [DAEMON-NATIVE-E2E]: docview-daemon renders PDF via native Swift w
 
     // Cold PDF /open
     const open1 = await call("/open", { path: pdfPath, page: 1 });
-    assert.equal(open1.status, 200);
+    assert.equal(open1.status, 200, open1.data.error);
     assert.equal(open1.data.kind, "pages");
     assert.equal(open1.data.pages, 4);
     assert.equal(open1.data.page, 1);

@@ -26,6 +26,12 @@ export const DOCVIEW_EXT = /\.(docx?|docm|dotx?|rtf|odt|xlsx?|xlsm|xlsb|ods|pptx
 export const SOURCE_EDITABLE_EXT = /\.(html?|csv|tsv|svg)$/i;
 export const EXTERNAL_ONLY_EXT = /\.(psd|sketch|fig|ai|xd|indd|blend|key|pages|numbers|epub|zip|tar|gz|tgz|bz2|xz|zst|7z|rar|dmg|pkg|iso|exe|dll|so|dylib|apk|ipa|a|o|class|jar|wasm|pyc|woff2?|ttf|otf|eot|mp3|mp4|m4a|mov|avi|mkv|webm|wav|flac|ogg|sqlite3?|db)$/i;
 export const isDocViewFile = (p) => DOCVIEW_EXT.test(String(p ?? ""));
+// Windows has no Swift document renderer. Use the registered app for local documents.
+export function windowsDocumentPath(file, platform, machine) {
+  if (platform !== "windows" || machine || !/^[a-z]:[\\/]/i.test(file)) return null;
+  if (!isDocViewFile(file) && !/\.html?$/i.test(file)) return null;
+  return file.replaceAll("/", "\\");
+}
 export const isExternalOnlyFile = (p) => EXTERNAL_ONLY_EXT.test(String(p ?? ""));
 
 export const IGNORE_DIRS = [

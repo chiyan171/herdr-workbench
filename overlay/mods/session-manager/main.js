@@ -112,6 +112,11 @@ function setDetailCached(s, val) {
 let cachedNode = null;
 async function findNode() {
   if (cachedNode) return cachedNode;
+  if (app()?.platform === "windows") {
+    const node = await exec("node.exe", ["-p", "process.execPath"], { timeout: 3000 }).catch(() => null);
+    cachedNode = node?.code === 0 ? node.stdout.trim() : null;
+    return cachedNode;
+  }
   const r = await exec("sh", ["-c", 'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; exit 1', "sm-node", home()], { timeout: 3000 }).catch(() => null);
   cachedNode = r?.code === 0 ? r.stdout.trim() : null;
   return cachedNode;

@@ -239,11 +239,18 @@ test("RF5: remote soft-trash moves file to ~/.herdr-trash and restores cleanly",
 test("RF6: go-to-file works 100% without rg (both git repo and plain folder)", () => {
   const tmpGit = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf6-git-"));
   const tmpPlain = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf6-plain-"));
+  const tmpBin = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf6-bin-"));
   try {
     const opsSrc = fs.readFileSync(new URL("../overlay/mods/go-to-file/ops.js", import.meta.url), "utf8");
     const m = /const LIST = `([\s\S]*?)`;/.exec(opsSrc);
     assert.ok(m, "LIST script must exist in go-to-file/ops.js");
-    const scriptNoRg = m[1].replace(/\\\\/g, "\\").replace('PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"', 'PATH="/usr/bin:/bin"');
+    const scriptNoRg = m[1].replace(/\\\\/g, "\\").replace('PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"', 'export PATH');
+
+    for (const bin of ["git", "sed", "find", "head", "sort", "cat"]) {
+      const source = execFileSync("sh", ["-c", 'command -v "$1"', "sh", bin], { encoding: "utf8" }).trim();
+      fs.symlinkSync(source, path.join(tmpBin, bin));
+    }
+    const env = { ...process.env, PATH: tmpBin };
 
     // Git repo test
     execFileSync("git", ["init", "-q"], { cwd: tmpGit });
@@ -251,8 +258,8 @@ test("RF6: go-to-file works 100% without rg (both git repo and plain folder)", (
     fs.writeFileSync(path.join(tmpGit, ".gitignore"), "ignored.log\n");
     fs.writeFileSync(path.join(tmpGit, "src/index.ts"), "export const x = 1;\n");
     fs.writeFileSync(path.join(tmpGit, "ignored.log"), "skip\n");
-    const r1 = spawnSync("sh", ["-c", scriptNoRg, "gtf", "100", "1000000"], { cwd: tmpGit, encoding: "utf8", env: { PATH: "/usr/bin:/bin" } });
-    assert.equal(r1.status, 0);
+    const r1 = spawnSync("/bin/sh", ["-c", scriptNoRg, "gtf", "100", "1000000"], { cwd: tmpGit, encoding: "utf8", env });
+    assert.equal(r1.status, 0, r1.stderr);
     const parsed1 = gtfMatch.read(r1.stdout, tmpGit);
     assert.ok(parsed1.paths.includes("src/index.ts"));
     assert.ok(!parsed1.paths.includes("ignored.log"), "git ls-files must respect .gitignore");
@@ -261,13 +268,14 @@ test("RF6: go-to-file works 100% without rg (both git repo and plain folder)", (
     fs.mkdirSync(path.join(tmpPlain, "node_modules/a"), { recursive: true });
     fs.writeFileSync(path.join(tmpPlain, "node_modules/a/b.js"), "skip");
     fs.writeFileSync(path.join(tmpPlain, "hello.txt"), "hi");
-    const r2 = spawnSync("sh", ["-c", scriptNoRg, "gtf", "100", "1000000"], { cwd: tmpPlain, encoding: "utf8", env: { PATH: "/usr/bin:/bin" } });
-    assert.equal(r2.status, 0);
+    const r2 = spawnSync("/bin/sh", ["-c", scriptNoRg, "gtf", "100", "1000000"], { cwd: tmpPlain, encoding: "utf8", env });
+    assert.equal(r2.status, 0, r2.stderr);
     const parsed2 = gtfMatch.read(r2.stdout, tmpPlain);
     assert.deepEqual(parsed2.paths, ["hello.txt"]);
   } finally {
     fs.rmSync(tmpGit, { recursive: true, force: true });
     fs.rmSync(tmpPlain, { recursive: true, force: true });
+    fs.rmSync(tmpBin, { recursive: true, force: true });
   }
 });
 

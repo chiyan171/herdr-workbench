@@ -1372,6 +1372,12 @@ export default class Files extends View {
     if (!this.root) return;
     this.touchDocRecent(path);
     const abs = ops.under(this.root, path);
+    const winDoc = docs.windowsDocumentPath(abs, window()?.platform, this.on);
+    if (winDoc) {
+      exec("explorer.exe", [winDoc], { timeout: 5000 }).catch((e) =>
+        notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
+      return;
+    }
     if (docs.isExternalOnlyFile(abs)) {
       if (this.on) {
         downloadRemoteAndOpenLocal(this.on, abs, exec, appHome()).then(() => {

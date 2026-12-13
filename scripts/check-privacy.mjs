@@ -17,7 +17,7 @@ const RULES = [
 ];
 
 const IGNORE_DIRS = new Set([".git", "node_modules"]);
-const TEXT_EXT = /\.(js|mjs|cjs|json|md|sh|yml|yaml|txt|svg|css|html|jxa)$/i;
+const TEXT_EXT = /\.(js|mjs|cjs|json|md|sh|ps1|swift|py|yml|yaml|txt|svg|css|html|jxa)$/i;
 
 const violations = [];
 
@@ -31,7 +31,7 @@ function walk(dir) {
     }
     const rel = path.relative(repoRoot, full);
     if (rel === "scripts/check-privacy.mjs") continue;
-    if (/\.svg$/i.test(entry.name)) continue;
+    if (/\.svg$/i.test(entry.name) && !rel.startsWith("docs" + path.sep)) continue;
     if (!TEXT_EXT.test(entry.name) && entry.name !== "LICENSE") continue;
     const st = fs.statSync(full);
     if (st.size > 2_000_000) continue;
@@ -45,8 +45,6 @@ function walk(dir) {
             file: rel,
             line: idx + 1,
             rule: rule.name,
-            matches: [...new Set(m)],
-            snippet: line.trim().slice(0, 110),
           });
         }
       }
@@ -59,7 +57,7 @@ walk(repoRoot);
 if (violations.length > 0) {
   console.error(`[PRIVACY GATE FAILED] Found ${violations.length} violation(s):`);
   for (const v of violations.slice(0, 50)) {
-    console.error(`  - ${v.file}:${v.line} [${v.rule}] ${v.matches.join(", ")} -> ${v.snippet}`);
+    console.error(`  - ${v.file}:${v.line} [${v.rule}]`);
   }
   process.exit(1);
 }

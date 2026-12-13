@@ -384,7 +384,7 @@ if [ "$SKIP_TESTS" -eq 0 ] && [ -n "$NODE_BIN" ]; then
   fi
   if [ -d "$TESTS_DIR" ]; then
     echo "==> Running property test suites..."
-    env -u HERDR_LOCKED_EXEC -u HERDR_LOCKED_TARGET -u HERDR_LOCK_OWNER_PID "$NODE_BIN" --test "$TESTS_DIR/"*.property.test.mjs
+    (cd "$SOURCE_ROOT" && env -u HERDR_LOCKED_EXEC -u HERDR_LOCKED_TARGET -u HERDR_LOCK_OWNER_PID "$NODE_BIN" --test --test-concurrency=4 tests/*.property.test.mjs)
   fi
 fi
 

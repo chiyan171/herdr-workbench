@@ -158,7 +158,7 @@ export function detectExecutable(binName, { pathEnv = process.env.PATH || "", ex
   for (const d of dirs) {
     if (seen.has(d)) continue;
     seen.add(d);
-    const cand = path.join(d, binName);
+    const cand = path.join(d, process.platform === "win32" && !path.extname(binName) ? `${binName}.exe` : binName);
     try {
       fs.accessSync(cand, fs.constants.X_OK);
       if (fs.statSync(cand).isFile()) return cand;
@@ -2122,6 +2122,23 @@ export function mergeInstallConfigs({ targetDir, overlayDir, applyUiPreset = fal
   };
 }
 
+export function writeRuntimeEnvironment(target, { nodeBin = "", tbBin = "" } = {}) {
+  const extraDirs = ["/opt/homebrew/bin", "/usr/local/bin", path.join(process.env.HOME || "", ".local/bin")];
+  const rt = {
+    node: nodeBin || detectExecutable("node", { extraDirs }) || process.execPath,
+    terminalBrowser: tbBin || detectExecutable("terminal-browser", { extraDirs }) || null,
+    rg: detectExecutable("rg", { extraDirs }),
+    gh: detectExecutable("gh", { extraDirs }),
+    glab: detectExecutable("glab", { extraDirs }),
+    platform: process.platform,
+    arch: process.arch,
+    updatedAt: new Date().toISOString(),
+  };
+  const outPath = path.join(target, "data", "herdr-workbench", "runtime-env.json");
+  writeJsonAtomic(outPath, rt);
+  return { ok: true, path: outPath, runtime: rt };
+}
+
 function parseArgs(argv) {
   const opts = { cmd: argv[0] || "", target: "", overlay: "", applyUiPreset: false, hasTerminalBrowser: false, nodeBin: "", tbBin: "", lockPid: 0, pgid: 0, genId: "", beginInstallTx: false, rest: [] };
   for (let i = 1; i < argv.length; i++) {
@@ -2234,20 +2251,7 @@ if (isMainCliEntry()) {
     });
     process.stdout.write(JSON.stringify({ ok: true, ...res }) + "\n");
   } else if (opts.cmd === "write-runtime") {
-    const extraDirs = ["/opt/homebrew/bin", "/usr/local/bin", path.join(process.env.HOME || "", ".local/bin")];
-    const rt = {
-      node: opts.nodeBin || detectExecutable("node", { extraDirs }) || process.execPath,
-      terminalBrowser: opts.tbBin || detectExecutable("terminal-browser", { extraDirs }) || null,
-      rg: detectExecutable("rg", { extraDirs }),
-      gh: detectExecutable("gh", { extraDirs }),
-      glab: detectExecutable("glab", { extraDirs }),
-      platform: process.platform,
-      arch: process.arch,
-      updatedAt: new Date().toISOString(),
-    };
-    const outPath = path.join(opts.target, "data", "herdr-workbench", "runtime-env.json");
-    writeJsonAtomic(outPath, rt);
-    process.stdout.write(JSON.stringify({ ok: true, path: outPath, runtime: rt }) + "\n");
+    process.stdout.write(JSON.stringify(writeRuntimeEnvironment(opts.target, opts)) + "\n");
   } else if (opts.cmd === "rollback") {
     const res = rollbackLatestGeneration(opts.target, { heldLockPid: opts.lockPid });
     process.stdout.write(JSON.stringify(res) + "\n");
