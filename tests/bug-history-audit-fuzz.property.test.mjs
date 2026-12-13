@@ -454,9 +454,35 @@ test("BH5: git-panel never leaks stale focused.cwd on mod panes, preserves SWR M
     assert.equal(hydrateRepoSnap(tgt, roundTrip), true);
     assert.ok(tgt.stagedSet instanceof Set && tgt.stagedSet.has(`s${i}.js`));
   }
-  // Verify non-repo 1-RTT skip in git-panel/main.js
+  // Verify byte-budgeted partialStatus/partialRefs disk snapshot hydration safety
+  const hugeDirty = Array.from({ length: 3000 }, (_, k) => ({ path: `packages/deep/module-${k}/very-long-filename-${k}.ts`, mark: "M" }));
+  const hugeRefs = Array.from({ length: 1500 }, (_, k) => ({ name: `feature/long-branch-name-${k}`, sha: String(k).padStart(40, "b") }));
+  const trimmed = serializeRepoSnapForDisk({
+    root: "/remote/mega",
+    on: "host-x",
+    common: "/remote/mega/.git",
+    status: { branch: "main", oid: "a".repeat(40), staged: hugeDirty, unstaged: hugeDirty },
+    heads: hugeRefs,
+    remotes: hugeRefs,
+    commits: [{ sha: "WORK", parents: ["a".repeat(40)] }, ...Array.from({ length: 250 }, (_, k) => ({ sha: String(k).padStart(40, "c"), parents: [], subject: `c${k}` }))],
+    pills: new Map(),
+    stamp: "s-orig",
+    remoteSig: "sig-orig",
+  });
+  const trimmedBytes = Buffer.byteLength(JSON.stringify(trimmed), "utf8");
+  assert.ok(trimmedBytes <= 180 * 1024, `disk snap must obey <=180KB budget, got ${trimmedBytes}B`);
+  assert.equal(trimmed.partialStatus, true);
+  assert.equal(trimmed.partialRefs, true);
+  const hydTrimmed = {};
+  assert.equal(hydrateRepoSnap(hydTrimmed, deserializeRepoSnapFromDisk(JSON.parse(JSON.stringify(trimmed)))), true);
+  assert.equal(hydTrimmed.stagedSet.size, 0, "partialStatus hydration must not synthesize misleading complete stagedSet");
+  assert.equal(hydTrimmed.stamp, null, "partialRefs hydration must clear stamp so next live read refreshes refs");
+  assert.equal(hydTrimmed.remoteSig, "", "partialRefs hydration must clear remoteSig");
+  // Verify confirmed non-repo 1-RTT skip (while subcmd_error/retry preserve graph)
   const gp = readMod("overlay/mods/git-panel/main.js");
-  assert.match(gp, /\} else \{\s*usedRemoteBatch = true;\s*at = null;\s*\}/);
+  assert.match(gp, /\} else if \(snap\.reason === "not_repo"\) \{\s*usedRemoteBatch = true;\s*at = null;\s*\}/);
+  assert.match(gp, /\} else if \(snap\.reason === "retry"\) \{/);
+  assert.match(gp, /\} else if \(snap\.reason === "subcmd_error"\) \{/);
 });
 
 // ---------------------------------------------------------------------------

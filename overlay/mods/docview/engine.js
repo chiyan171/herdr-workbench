@@ -78,16 +78,12 @@ let cachedDaemon = null;
 function cleanFetchInit(init = {}) {
   const out = {};
   if (init?.method) out.method = String(init.method);
-  if (init?.headers && typeof init.headers === "object") {
-    out.headers = Object.fromEntries(Object.entries(init.headers).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [String(k), String(v)]));
-  }
+  if (init?.headers && typeof init.headers === "object") out.headers = Object.fromEntries(Object.entries(init.headers).filter(([, v]) => v != null).map(([k, v]) => [String(k), String(v)]));
   if (init?.body !== undefined) out.body = init.body;
   return out;
 }
-
 function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
-  const req = fetch(url, cleanFetchInit(init));
-  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
+  const req = fetch(url, cleanFetchInit(init)), sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
   if (!sleeper || !(ms > 0)) return req;
   req.catch(() => {});
   return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
@@ -130,24 +126,15 @@ async function ensureDaemon(sleepFn = null, forceRefresh = false) {
 async function daemonPost(ep, payload, { retry = true, sleepFn = null, timeoutMs = 120000 } = {}) {
   const st = await ensureDaemon(sleepFn, !retry);
   try {
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-docview-token": st.token },
-      body: JSON.stringify(payload),
-    }, timeoutMs, sleepFn);
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-docview-token": st.token }, body: JSON.stringify(payload) }, timeoutMs, sleepFn);
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      const err = new Error(d?.error || `docview-daemon HTTP ${r.status}`);
-      err.httpStatus = r.status;
-      throw err;
-    }
+    if (!r.ok) { const err = new Error(d?.error || `docview-daemon HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
     return d;
   } catch (e) {
     if (retry && shouldRetryDaemonError(e)) {
       const live = await readLiveDaemon(sleepFn);
       if (live && live.port === st.port) throw e;
-      cachedDaemon = null;
-      try { setShared("docview.daemon", null); } catch {}
+      cachedDaemon = null; try { setShared("docview.daemon", null); } catch {}
       await rmPath(daemonStateFile());
       return daemonPost(ep, payload, { retry: false, sleepFn, timeoutMs });
     }
@@ -165,11 +152,13 @@ export async function localCopy(src, st, _onProg, limit = PREVIEW_LIMIT) {
 }
 
 // MARK: - Page, Preview & Thumbnail Cache (Format-Agnostic JPG/PNG, Frame-0 Instant Reopen)
-const pageMeta = new Map(), pageCounts = new Map(), thumbJobs = new Map(), previewCache = new Map();
+const pageMeta = new Map(), pageCounts = new Map(), thumbJobs = new Map(), previewCache = new Map(), docEpoch = new Map(), revalSeq = new Map();
 const pKey = (on, p) => `${on ?? ""}\0${p ?? ""}`;
-const rememberPreview = (on, p, val) => { if (!p || val?.state !== "ready") return; const k = pKey(on, p); previewCache.delete(k); previewCache.set(k, { val, at: Date.now() }); if (previewCache.size > 120) previewCache.delete(previewCache.keys().next().value); };
+export const docPreviewEpoch = (on, p) => docEpoch.get(pKey(on, p)) || 0;
+const bumpDocEpoch = (on, p) => { const k = pKey(on, p), n = (docEpoch.get(k) || 0) + 1; docEpoch.set(k, n); return n; };
+const rememberPreview = (on, p, val, ep = docPreviewEpoch(on, p)) => { if (!p || val?.state !== "ready" || docPreviewEpoch(on, p) !== ep) return false; const k = pKey(on, p); previewCache.delete(k); previewCache.set(k, { val, at: Date.now() }); if (previewCache.size > 120) previewCache.delete(previewCache.keys().next().value); return true; };
 export const cachedDocPreviewSync = (on, p) => { const h = previewCache.get(pKey(on, p)); if (!h) return null; if (Date.now() - h.at > 300000) { previewCache.delete(pKey(on, p)); return null; } return h.val; };
-export const invalidatePreviewCache = (on, p) => previewCache.delete(pKey(on, p));
+export const invalidatePreviewCache = (on, p) => { bumpDocEpoch(on, p); previewCache.delete(pKey(on, p)); };
 const rememberPage = (k, n, pages, path, ext, width, height) => {
   if (pages > 0) pageCounts.set(k, pages);
   pageMeta.delete(`${k}:${n}`); pageMeta.set(`${k}:${n}`, { path, ext: ext || "png", width, height });
@@ -233,35 +222,45 @@ const isDaemonHandled = (ext) =>
   FAST_SHEETS.has(ext) || DELIMITED.has(ext) || LEGACY_SHEETS.has(ext) || IMAGES.has(ext) || ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext);
 const FAST_TRY = new Set(["docx", "docm", "pptx", "pptm", "ppsx", "rtf", "doc", "dot", "dotx", "odt", "ppt", "odp", "hwp", "hwpx", "hml"]);
 
-export const revalidateRemote = (on, path, prevKey, page = 1, sheetIdx = 0, sleepFn = null) =>
-  (on && path ? daemonPost("/revalidate", { on, path, prevKey: prevKey || "", page, sheetIdx }, { retry: false, sleepFn, timeoutMs: 25000 }).catch(() => null) : Promise.resolve(null));
+export const revalidateRemote = (on, path, prevKey, page = 1, sheetIdx = 0, sleepFn = null) => {
+  if (!on || !path) return Promise.resolve(null);
+  const k = pKey(on, path), ep = docPreviewEpoch(on, path), seq = (revalSeq.get(k) || 0) + 1;
+  revalSeq.set(k, seq);
+  return daemonPost("/revalidate", { on, path, prevKey: prevKey || "", page, sheetIdx }, { retry: false, sleepFn, timeoutMs: 25000 }).then((rv) => {
+    if (docPreviewEpoch(on, path) !== ep || revalSeq.get(k) !== seq) return null;
+    const r = rv?.changed && rv.result?.state === "ready" ? { ...rv.result, _epoch: ep } : null;
+    if (r) { if (r.kind === "pages" && r.pages > 0) rememberPage(r.key, r.page, r.pages, r.path, r.ext || "png", r.width, r.height); rememberPreview(on, path, r, ep); return { ...rv, result: r }; }
+    return rv;
+  }).catch(() => null);
+};
 
 export async function loadPreview(source, { alive, update, sleep = null, fresh = false, page = 1 }) {
   try {
-    const ext = extension(source.path);
+    const ext = extension(source.path), ep = fresh ? bumpDocEpoch(source.on, source.path) : docPreviewEpoch(source.on, source.path);
     if (isDaemonHandled(ext)) {
       const reqBase = source.on ? { path: source.path, on: source.on } : { path: source.path };
-      const kickSwr = (cur) => { if (!source.on || fresh || !cur?.cached || !cur?.key) return; revalidateRemote(source.on, source.path, cur.key, cur.page || page || 1, cur.sheet || 0, sleep).then((rv) => { if (!alive() || !rv?.changed || rv.result?.state !== "ready") return; const n = rv.result.kind === "sheet" ? { ...rv.result, source } : rv.result; if (n.kind === "pages" && n.pages > 0) rememberPage(n.key, n.page, n.pages, n.path, n.ext || "png", n.width, n.height); rememberPreview(source.on, source.path, n); update(n); }).catch(() => {}); };
+      const kickSwr = (cur) => { if (!source.on || fresh || !cur?.cached || !cur?.key) return; revalidateRemote(source.on, source.path, cur.key, cur.page || page || 1, cur.sheet || 0, sleep).then((rv) => { if (!alive() || !rv?.changed || rv.result?.state !== "ready" || docPreviewEpoch(source.on, source.path) !== ep) return; update(rv.result.kind === "sheet" ? { ...rv.result, source } : rv.result); }).catch(() => {}); };
       let keyOverride = null;
       if (FAST_TRY.has(ext) && !fresh) {
         const fast = await daemonPost("/fast", reqBase, { sleepFn: sleep, timeoutMs: 8000 }).catch(() => null);
-        if (!alive()) return;
+        if (!alive() || docPreviewEpoch(source.on, source.path) !== ep) return;
         if (fast?.state === "ready") {
-          if (fast.kind === "pages" && !fast.fast) {
-            if (fast.pages > 0) rememberPage(fast.key, fast.page, fast.pages, fast.path, fast.ext || "png", fast.width, fast.height);
-            rememberPreview(source.on, source.path, fast); pruneCache(); await update(fast); kickSwr(fast); return;
+          const outFast = { ...fast, _epoch: ep };
+          if (outFast.kind === "pages" && !outFast.fast) {
+            if (outFast.pages > 0) rememberPage(outFast.key, outFast.page, outFast.pages, outFast.path, outFast.ext || "png", outFast.width, outFast.height);
+            rememberPreview(source.on, source.path, outFast, ep); pruneCache(); await update(outFast); kickSwr(outFast); return;
           }
-          if (fast.key) keyOverride = fast.key;
-          await update(fast);
+          if (outFast.key) keyOverride = outFast.key;
+          await update(outFast);
         }
       }
       const openBody = { ...reqBase, sheetIdx: 0, page: Math.max(1, Number(page) || 1), ...(keyOverride ? { keyOverride } : {}), ...(fresh ? { fresh: true } : {}) };
       const res = await daemonPost("/open", openBody, { sleepFn: sleep, timeoutMs: 120000 });
-      if (!alive()) return;
+      if (!alive() || docPreviewEpoch(source.on, source.path) !== ep) return;
       if (res?.state === "ready") {
         if (res.kind === "pages" && res.pages > 0) rememberPage(res.key, res.page, res.pages, res.path, res.ext || "png", res.width, res.height);
-        const out = res.kind === "sheet" ? { ...res, source } : res;
-        rememberPreview(source.on, source.path, out); pruneCache(); await update(out); kickSwr(out); return;
+        const out = res.kind === "sheet" ? { ...res, source, _epoch: ep } : { ...res, _epoch: ep };
+        rememberPreview(source.on, source.path, out, ep); pruneCache(); await update(out); kickSwr(out); return;
       }
       return await update({ state: "error", message: res?.error || "Preview failed" });
     }

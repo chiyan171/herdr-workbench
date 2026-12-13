@@ -36,7 +36,7 @@ import { detectSessionAgent, resolveDefaultWriter } from "./models.js";
 import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, deserializeRepoSnapFromDisk, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveLogicalWidth, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk, shouldNotifySizeChange } from "./git-state.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
-import { batchGitSnapshot, batchSurveyAndPeek } from "./remote-batch.js";
+import { batchGitSnapshot, batchSurveyAndPeek, extractSampledTips, readShallowSig, runPinnedGitLog } from "./remote-batch.js";
 import { openBuiltinWebOrHtml, resolveRevealInFinderCommand } from "./link-router.js";
 
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
@@ -45,6 +45,28 @@ const repoSnapCache = globalThis[Symbol.for("git-panel.repoSnap.v1")] instanceof
   ? globalThis[Symbol.for("git-panel.repoSnap.v1")]
   : (globalThis[Symbol.for("git-panel.repoSnap.v1")] = new Map());
 const lruSnapSet = (k, v) => { repoSnapCache.delete(k); repoSnapCache.set(k, v); if (repoSnapCache.size > 16) repoSnapCache.delete(repoSnapCache.keys().next().value); };
+const repoRootCache = globalThis[Symbol.for("git-panel.repoRootSnap.v1")] instanceof Map
+  ? globalThis[Symbol.for("git-panel.repoRootSnap.v1")]
+  : (globalThis[Symbol.for("git-panel.repoRootSnap.v1")] = new Map());
+const lruRootSnapSet = (on, root, v) => {
+  if (!root) return;
+  const k = `${on ?? ""}\0${root}`;
+  repoRootCache.delete(k);
+  repoRootCache.set(k, v);
+  if (repoRootCache.size > 20) repoRootCache.delete(repoRootCache.keys().next().value);
+};
+const findRepoRootSnap = (on, probePath) => {
+  if (!probePath) return null;
+  let best = null;
+  for (const snap of repoRootCache.values()) {
+    if ((snap?.on ?? null) !== (on ?? null) || !snap?.root) continue;
+    const r = snap.root.replace(/\/+$/, "") || "/";
+    if (probePath === r || probePath.startsWith(r === "/" ? "/" : `${r}/`)) {
+      if (!best || r.length > best.root.length) best = snap;
+    }
+  }
+  return best;
+};
 const snapDiskPath = (k) => `${appHome()}/data/git-panel/snap-cache/${createHash("sha256").update(k).digest("hex").slice(0, 16)}.json`;
 
 const MOD = "git-panel";
@@ -395,7 +417,10 @@ export default class GitPanel extends View {
     this.stats = { staged: {}, unstaged: {} };
     this.commits = []; this.rows = []; this.width = 1; this.index = new Map(); this.pills = new Map();
     this.baseCommits = [];
-    this.limit = PAGE; this.more = false; this.paged = null; this.stamp = null; this.stashStamp = null;
+    this.limit = PAGE; this.more = false; this.paged = null; this.stamp = null; this.remoteSig = ""; this.shallowSig = ""; this.sampledTips = []; this.loadedWindow = 0; this.loadedLimit = 0; this.partialStatus = false; this.partialRefs = false; this.stashStamp = null;
+    this.ctxGen = (this.ctxGen ?? 0) + 1;
+    this.windowGen = (this.windowGen ?? 0) + 1;
+    this.loadMoreSeq = (this.loadMoreSeq ?? 0) + 1;
     this.refsRev = (this.refsRev ?? 0) + 1;
     this.statusRev = (this.statusRev ?? 0) + 1;
     this.statsRev = (this.statsRev ?? 0) + 1;
@@ -486,7 +511,9 @@ export default class GitPanel extends View {
 
   saveSnap(context) {
     if (!this.root) return;
-    lruSnapSet(context, serializeRepoSnap(this));
+    const snap = serializeRepoSnap(this);
+    lruSnapSet(context, snap);
+    lruRootSnapSet(this.on, this.root, snap);
     if (this.on && !checking()) {
       const payload = JSON.stringify(serializeRepoSnapForDisk(this));
       mkdir(`${appHome()}/data/git-panel/snap-cache`, { recursive: true })
@@ -517,14 +544,14 @@ export default class GitPanel extends View {
         try {
           const parsed = JSON.parse(await readFile(snapDiskPath(context), "utf8"));
           const snap = deserializeRepoSnapFromDisk(parsed);
-          if (snap && this.key() === context && !this.root && hydrateRepoSnap(this, snap)) {
+          if (snap && this.key() === context && this.reqSeq === reqId && !this.root && hydrateRepoSnap(this, snap)) {
             this.showDraft(JSON.stringify([snap.on ?? null, snap.root]));
             lruSnapSet(context, snap);
             cx.notify();
           }
         } catch {}
       }
-      try { await this.read(cwd, on, context, cx); }
+      try { await this.read(cwd, on, context, reqId, cx); }
       catch (e) { if (this.key() === context && this.reqSeq === reqId) this.error = String(e?.message ?? e); }
       if (this.reqSeq !== reqId) return;
       this.loading = false; this.cost = Date.now() - this.last;
@@ -534,17 +561,30 @@ export default class GitPanel extends View {
     });
   }
 
-  async read(cwd, on, context, cx) {
+  async read(cwd, on, context, reqId, cx) {
+    const origCtxGen = this.ctxGen;
+    const origWindowGen = this.windowGen ?? 0;
+    const stale = () => this.ctxGen !== origCtxGen || this.key() !== context || (reqId != null && this.reqSeq !== reqId);
     const folder = this.folder(), chosen = this.choice[folder];
-    const limit = this.limit;
-    const cold = !this.stamp || (chosen ?? cwd) !== this.root;
+    const probeTarget = chosen ?? cwd;
+    const rootHint = (!this.root && on) ? findRepoRootSnap(on, probeTarget) : null;
+    const hintWin = Number(rootHint?.loadedWindow ?? rootHint?.loadedLimit) || 0;
+    const limit = Math.min(MOST, Math.max(this.limit, this.loadedWindow || 0, hintWin));
     let at, status, refs, stashes, remotes, worktreesRes, coldLog;
-    // 1-RTT batched remote snapshot (collapses probe + 6 parallel git execs + cold log into ONE SSH round-trip!)
+    let snapRemoteSig = "";
+    let snapShallowSig = "";
+    let snapSampledTips = null;
+    // 1-RTT batched remote snapshot (collapses probe + 6 parallel git execs + conditional log into ONE SSH round-trip!)
     let usedRemoteBatch = false;
     if (on) {
+      const sameRootLikely = Boolean(this.root && (probeTarget === this.root || probeTarget.startsWith(`${this.root}/`)));
+      const hintUsable = Boolean(rootHint && !rootHint.partialRefs && (rootHint.loadedWindow || 0) >= limit && rootHint.remoteSig);
+      const knownSig = (this.stamp && !this.partialRefs && sameRootLikely && this.loadedWindow >= limit && this.remoteSig)
+        ? this.remoteSig
+        : (hintUsable ? rootHint.remoteSig : "");
       try {
-        const snap = await batchGitSnapshot(chosen ?? cwd, on, { limit, wantLog: true, execFn: exec });
-        if (this.key() !== context) return;
+        const snap = await batchGitSnapshot(probeTarget, on, { limit, wantLog: true, knownSig, execFn: exec });
+        if (stale()) return;
         if (snap.ok) {
           usedRemoteBatch = true;
           at = snap.at;
@@ -554,24 +594,53 @@ export default class GitPanel extends View {
           remotes = snap.remotes;
           worktreesRes = snap.worktrees;
           coldLog = snap.log;
+          snapRemoteSig = snap.remoteSig || "";
+          snapShallowSig = snap.shallowSig || "";
+          snapSampledTips = Array.isArray(snap.sampledTips) ? snap.sampledTips : null;
           this.remoteVText = snap.remotes.remoteVText || "";
-        } else {
+          // Confirm repo identity before reusing (on, root) history window across subdirectories of the same repo!
+          if (!this.root && rootHint && snap.at.root === rootHint.root) {
+            hydrateRepoSnap(this, rootHint);
+          }
+        } else if (snap.reason === "not_repo") {
           usedRemoteBatch = true;
           at = null;
+        } else if (snap.reason === "retry") {
+          // History moved concurrently during git log: preserve previous valid graph & retry on next tick.
+          this.stale = true;
+          return;
+        } else if (snap.reason === "subcmd_error") {
+          // Confirmed permission/IO/subcommand error: never fall through to unchecked fallback or report "Not a git repository".
+          if (this.root) {
+            this.note = { error: snap.error || "git snapshot failed", at: Date.now() };
+            return;
+          }
+          const err = new Error(snap.error || "git snapshot failed");
+          err.confirmedSubcmdError = true;
+          throw err;
+        } else {
+          // Protocol/truncated frame error -> fall back cleanly to validated probe/local path
+          usedRemoteBatch = false;
         }
-      } catch {
+      } catch (err) {
+        if (stale()) return;
+        if (err?.confirmedSubcmdError) throw err;
+        if (this.root) {
+          this.note = { error: String(err?.message ?? err), at: Date.now() };
+          return;
+        }
         usedRemoteBatch = false;
       }
     }
     if (!usedRemoteBatch) {
-      at = await ops.probe(chosen ?? cwd, on);
-      if (this.key() !== context) return;
+      at = await ops.probe(probeTarget, on);
+      if (stale()) return;
     }
     if (!at) {
       // The repository chosen is gone: back to the folder's own. Or the folder is in none:
       // the first one under it is shown, and the others are in the header's list.
       const under = chosen ? [] : (await ops.below(cwd, on, DEPTH)).filter((d) => !this.bad.has(d));
-      if (this.key() !== context) return;
+      if (stale()) return;
       // One that can't be read is not tried again: it would be chosen, fail, and be chosen.
       if (chosen) { this.bad.add(chosen); delete this.choice[folder]; } else if (under.length) this.choice[folder] = under[0];
       if (chosen || under.length) { this.remember("choice", JSON.stringify(this.choice)); this.stale = true; return; }
@@ -579,35 +648,77 @@ export default class GitPanel extends View {
     }
     this.survey(cwd, on, folder);
     const ask = (args) => exec("git", [...git.READ, ...args], { cwd: at.root, on });
+    const rootChanged = at.root !== this.root;
     if (!usedRemoteBatch) {
-      [status, refs, stashes, remotes, worktreesRes, coldLog] = await Promise.all([
+      [status, refs, stashes, remotes, worktreesRes, snapShallowSig] = await Promise.all([
         ask(git.statusArgs), ask(git.refArgs), ask(git.stashArgs), ask(["remote"]),
         ask(["worktree", "list", "--porcelain"]).catch(() => ({ code: 1, stdout: "" })),
-        cold ? ask(git.logArgs(limit, true)).catch(() => null) : Promise.resolve(null),
+        readShallowSig(at.root, on, exec),
       ]);
+      if (stale()) return;
+      if (refs.code !== 0 || stashes.code !== 0 || remotes.code !== 0 || worktreesRes.code !== 0) {
+        if (this.root) {
+          this.note = { error: "git metadata read failed", at: Date.now() };
+          return;
+        }
+        throw new Error(refs.stderr?.trim() || stashes.stderr?.trim() || remotes.stderr?.trim() || worktreesRes.stderr?.trim() || "git metadata read failed");
+      }
     }
     if (status.code !== 0) throw new Error(status.stderr.trim() || "git status failed");
-    if (this.key() !== context) return;
+    if (stale()) return;
     const st = git.parseStatus(status.stdout), dirty = st.staged.length + st.unstaged.length > 0;
-    const logStamp = `${git.hash(refs.stdout)}:${st.oid}:${st.branch}:${limit}`;
+    const sampledTips = snapSampledTips ?? extractSampledTips(refs.stdout, st.oid);
+    const logStamp = `${git.hash(refs.stdout)}:${st.oid}:${st.branch}:${snapShallowSig}`;
     const stashStamp = String(git.hash(stashes.stdout));
     const wtStamp = String(git.hash(worktreesRes?.stdout ?? ""));
     let log = coldLog;
-    if (!log && (logStamp !== this.stamp || at.root !== this.root)) {
-      log = await ask(git.logArgs(limit, Boolean(st.oid)));
-      if (this.key() !== context) return;
+    const needHistory = logStamp !== this.stamp || this.partialRefs || rootChanged || this.loadedWindow < limit;
+    if (!log && needHistory) {
+      if (sampledTips.length === 0) {
+        // 0-commit empty repo: avoid `git log HEAD` exit-128 so stamp establishes on turn 1.
+        log = { code: 0, stdout: "" };
+      } else {
+        const pinned = await runPinnedGitLog({
+          root: at.root,
+          on,
+          tips: sampledTips,
+          skip: 0,
+          limit,
+          expectedShallowSig: snapShallowSig,
+          execFn: exec,
+        });
+        if (stale()) return;
+        if (pinned.shallowChanged) {
+          this.stale = true;
+          return;
+        }
+        log = { code: pinned.code, stdout: pinned.stdout };
+      }
     }
-    const rootChanged = at.root !== this.root;
+    if (rootChanged && log && log.code !== 0) {
+      // Repo identity changed and history read failed: NEVER mix old repo's graph/refs/tips with new repo's root/status!
+      const was = this.context;
+      this.reset();
+      this.context = was;
+      this.stale = false;
+      this.last = Date.now();
+      throw new Error("git log failed");
+    }
+    if (rootChanged) {
+      this.details = new Map();
+      this.sel = null;
+    }
     this.root = at.root; this.on = on; this.common = at.common; this.state = at.state; this.error = null;
     this.showDraft(JSON.stringify([on ?? null, at.root]));
     this.status = st;
+    this.partialStatus = false;
     this.statusRev++;
     this.stagedSet = new Set(st.staged.map((f) => f.path));
     this.unstagedSet = new Set(st.unstaged.map((f) => f.path));
     this.workPlanCache = null;
     if (!dirty) { this.stats = { unstaged: {}, staged: {} }; this.statsRev++; }
     this.remoteNames = remotes.stdout.split("\n").filter(Boolean);
-    if (stashStamp !== this.stashStamp || log) {
+    if (stashStamp !== this.stashStamp || rootChanged) {
       this.stashes = git.parseStashes(stashes.stdout);
       this.stashStamp = stashStamp;
       this.refsRev++;
@@ -620,15 +731,37 @@ export default class GitPanel extends View {
       this.refPlanCache = null;
     }
     if (log) {
-      const r = git.parseRefs(refs.stdout, this.remoteNames);
-      this.heads = r.heads; this.remotes = r.remotes; this.tags = r.tags.sort((a, b) => b.time - a.time);
-      this.history(log.code === 0 ? git.parseLog(log.stdout) : [], dirty, limit);
-      this.stamp = logStamp;
-      this.refsRev++;
-      this.refPlanCache = null;
-      this.graphFilterCache = null;
+      if (log.code === 0) {
+        const r = git.parseRefs(refs.stdout, this.remoteNames);
+        this.heads = r.heads; this.remotes = r.remotes; this.tags = r.tags.sort((a, b) => b.time - a.time);
+        this.partialRefs = false;
+        const windowGrew = !rootChanged && (this.windowGen ?? 0) !== origWindowGen;
+        if (windowGrew) {
+          // Preserve larger loadMore() window; never truncate back to a smaller in-flight read() limit!
+          this.updateWorkRow(dirty);
+          if (logStamp !== this.stamp) this.stale = true;
+        } else {
+          this.history(git.parseLog(log.stdout), dirty, limit);
+          this.stamp = logStamp;
+          this.shallowSig = snapShallowSig;
+          this.sampledTips = sampledTips;
+          this.limit = limit;
+          this.loadedWindow = limit;
+          this.loadedLimit = limit;
+          if (snapRemoteSig) this.remoteSig = snapRemoteSig;
+        }
+        this.refsRev++;
+        this.refPlanCache = null;
+        this.graphFilterCache = null;
+      } else {
+        // git log failed: preserve existing graph and do NOT advance stamp so next refresh retries
+        this.updateWorkRow(dirty);
+      }
     } else {
       // Fast path: ONLY dirty changed -> update WORK row in <0.1ms with 0 git log & 0 parseRefs!
+      if (snapRemoteSig) this.remoteSig = snapRemoteSig;
+      if (snapShallowSig) this.shallowSig = snapShallowSig;
+      if (sampledTips.length) this.sampledTips = sampledTips;
       this.updateWorkRow(dirty);
     }
     this.saveSnap(context);
@@ -640,7 +773,7 @@ export default class GitPanel extends View {
           st.unstaged.length ? ask(["diff", "--numstat", "-z", "--no-renames"]).catch(() => ({ stdout: "" })) : Promise.resolve({ stdout: "" }),
           st.staged.length ? ask(["diff", "--cached", "--numstat", "-z", "--no-renames"]).catch(() => ({ stdout: "" })) : Promise.resolve({ stdout: "" }),
         ]);
-        if (this.key() !== context || this.root !== rRoot) return;
+        if (stale() || this.root !== rRoot) return;
         this.stats = { unstaged: git.parseNumstat(u.stdout), staged: git.parseNumstat(s.stdout) };
         this.statsRev++;
         this.workPlanCache = null;
@@ -1265,24 +1398,55 @@ export default class GitPanel extends View {
     return s.offset().y + view >= high - Math.max(view, ROW * 20);
   }
 
-  // Incremental --skip pagination with adaptive step sizes (200 -> 500 -> 1000 -> 2500 -> 5000):
-  // never re-reads the first N commits from scratch on 100,000+ commit repositories.
+  // Incremental --skip pagination over pinned sampledTips with shallow-boundary verification:
+  // never splices new background-fetch history onto an old prefix and never mutates on failure.
   loadMore(cx) {
     if (!this.more || this.loadingMore || this.limit >= MOST || !this.root) return;
+    if (this.partialRefs) { this.stale = true; this.refresh(cx); return; }
+    const tips = Array.isArray(this.sampledTips) ? this.sampledTips.slice() : [];
+    if (!tips.length) { this.more = false; return; }
     const loaded = this.baseCommits.length;
     const step = loaded < 500 ? 500 : loaded < 2000 ? 1000 : loaded < 8000 ? 2500 : 5000;
     const nextLimit = Math.min(MOST, loaded + step);
     const askCount = nextLimit - loaded;
     if (askCount <= 0) { this.more = false; return; }
+    if (!this.context || this.key() !== this.context) { this.refresh(cx); return; }
+    const origCtxGen = this.ctxGen;
+    const origKey = this.context;
+    const origStamp = this.stamp;
+    const origShallowSig = this.shallowSig;
+    const seq = (this.loadMoreSeq = (this.loadMoreSeq ?? 0) + 1);
     this.loadingMore = true;
-    const root = this.root, on = this.on, head = Boolean(this.status?.oid);
+    const root = this.root, on = this.on;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const res = await exec("git", [...git.READ, ...git.logArgs(askCount, head, loaded)], { cwd: root, on, timeout: 20000 });
-        if (this.root !== root || this.on !== on) return;
-        this.limit = nextLimit;
-        const extra = res.code === 0 ? git.parseLog(res.stdout) : [];
+        const res = await runPinnedGitLog({
+          root,
+          on,
+          tips,
+          skip: loaded,
+          limit: askCount,
+          expectedShallowSig: origShallowSig,
+          execFn: exec,
+          timeout: 20000,
+        });
+        if (
+          this.ctxGen !== origCtxGen
+          || this.context !== origKey
+          || this.key() !== origKey
+          || this.stamp !== origStamp
+          || this.shallowSig !== origShallowSig
+          || this.root !== root
+          || this.on !== on
+          || this.loadMoreSeq !== seq
+        ) return;
+        if (res.shallowChanged) {
+          this.stale = true;
+          return;
+        }
+        if (res.code !== 0) return;
+        const extra = git.parseLog(res.stdout);
         const seen = new Set(this.baseCommits.map((c) => c.sha));
         const appended = [];
         for (let i = 0; i < extra.length; i++) {
@@ -1290,11 +1454,18 @@ export default class GitPanel extends View {
         }
         const merged = this.baseCommits.concat(appended);
         const dirty = this.status.staged.length + this.status.unstaged.length > 0;
+        this.limit = nextLimit;
+        this.loadedWindow = nextLimit;
+        this.loadedLimit = nextLimit;
+        this.windowGen = (this.windowGen ?? 0) + 1;
         this.history(merged, dirty, nextLimit);
         this.more = extra.length >= askCount && merged.length < MOST;
+        this.saveSnap(origKey);
       } catch {} finally {
-        this.loadingMore = false;
-        cx.notify();
+        if (this.loadMoreSeq === seq) {
+          this.loadingMore = false;
+          cx.notify();
+        }
       }
     });
   }

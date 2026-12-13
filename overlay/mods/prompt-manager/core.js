@@ -514,9 +514,12 @@ export function normalizeStore(raw) {
 
   const nextPromptNum = Math.max(sanitizeCounter(src.nextPromptNum), maxP + 1);
   const nextPrincipleNum = Math.max(sanitizeCounter(src.nextPrincipleNum), maxM + 1);
+  const revNum = Number(src.revision);
+  const revision = Number.isSafeInteger(revNum) && revNum >= 0 ? revNum : 0;
 
   return {
     version: 1,
+    revision,
     categories: [...catMap.values()],
     prompts,
     trash: trash.length > 200 ? trash.slice(-200) : trash,
@@ -1079,12 +1082,50 @@ function promptEqual(a, b) {
   return true;
 }
 
+function alignSparsePrompt(orig, normalizedIncoming, rawIncoming) {
+  if (!rawIncoming || typeof rawIncoming !== "object") return clonePrompt(normalizedIncoming);
+  const merged = clonePrompt(orig);
+  const has = (k) => HAS_OWN.call(rawIncoming, k);
+  const bodyChanged = has("prompt") || has("principle") || has("summary") || has("content");
+  const variantsChanged = has("variants");
+  if (has("kind")) merged.kind = normalizedIncoming.kind;
+  if (has("title")) merged.title = normalizedIncoming.title;
+  if (has("category")) merged.category = normalizedIncoming.category;
+  if (bodyChanged) merged.prompt = normalizedIncoming.prompt;
+  if (variantsChanged) merged.variants = normalizedIncoming.variants.map((v) => ({ ...v }));
+  if (has("when_to_use")) merged.when_to_use = normalizedIncoming.when_to_use;
+  if (has("dont_use_when")) merged.dont_use_when = normalizedIncoming.dont_use_when;
+  if (has("anti_pattern")) merged.anti_pattern = normalizedIncoming.anti_pattern;
+  if (has("notes")) merged.notes = normalizedIncoming.notes;
+  if (has("source")) merged.source = normalizedIncoming.source;
+  if (has("tags")) merged.tags = normalizedIncoming.tags.slice();
+  if (has("pinned")) merged.pinned = normalizedIncoming.pinned;
+  if (has("archived") || has("status")) merged.archived = normalizedIncoming.archived;
+  if (has("use_count")) merged.use_count = normalizedIncoming.use_count;
+  if (has("last_used_at")) merged.last_used_at = normalizedIncoming.last_used_at;
+  if (has("added_at")) merged.added_at = normalizedIncoming.added_at;
+  if (has("updated_at")) merged.updated_at = normalizedIncoming.updated_at;
+  if (has("lang")) merged.lang = normalizedIncoming.lang;
+  else if (bodyChanged || variantsChanged) merged.lang = inferLang(merged.prompt, merged.variants);
+  return merged;
+}
+
 export function mergeImportedStore(currentStore, incomingStore, { mode = "merge" } = {}) {
   const cur = normalizeStore(currentStore);
   const inc = normalizeStore(incomingStore);
+  const rawIncomingPrompts = Array.isArray(incomingStore?.prompts) ? incomingStore.prompts : null;
+  const rawById = new Map();
+  if (rawIncomingPrompts) {
+    for (let i = 0; i < rawIncomingPrompts.length; i++) {
+      const rp = rawIncomingPrompts[i];
+      const id = String(rp?.id ?? "").trim();
+      if (id && !rawById.has(id)) rawById.set(id, rp);
+    }
+  }
+  const hasExplicitCategories = Array.isArray(incomingStore?.categories) && incomingStore.categories.length > 0;
 
   if (mode === "align") {
-    const isFreshEmpty = cur.prompts.length === 0 && cur.trash.length === 0 && inc.categories.length > 0;
+    const isFreshEmpty = cur.prompts.length === 0 && cur.trash.length === 0 && hasExplicitCategories;
     const catMap = new Map();
     let categoriesUpdated = 0;
     if (isFreshEmpty) {
@@ -1097,12 +1138,14 @@ export function mergeImportedStore(currentStore, incomingStore, { mode = "merge"
       for (let i = 0; i < cur.categories.length; i++) {
         catMap.set(cur.categories[i].id, { ...cur.categories[i] });
       }
-      for (let i = 0; i < inc.categories.length; i++) {
-        const c = inc.categories[i];
-        const prev = catMap.get(c.id);
-        if (!prev || prev.label !== c.label || prev.description !== c.description) {
-          catMap.set(c.id, { ...c });
-          categoriesUpdated++;
+      if (hasExplicitCategories) {
+        for (let i = 0; i < inc.categories.length; i++) {
+          const c = inc.categories[i];
+          const prev = catMap.get(c.id);
+          if (!prev || prev.label !== c.label || prev.description !== c.description) {
+            catMap.set(c.id, { ...c });
+            categoriesUpdated++;
+          }
         }
       }
     }
@@ -1114,43 +1157,50 @@ export function mergeImportedStore(currentStore, incomingStore, { mode = "merge"
     let added = 0, updated = 0, skipped = 0, trashSynced = 0;
     for (let i = 0; i < inc.prompts.length; i++) {
       const p = inc.prompts[i];
+      const origActive = byId.get(p.id);
+      const origTrash = !origActive && trashList.length > 0 ? trashList.find((t) => t.id === p.id) : null;
+      const mergeBase = origActive ?? origTrash ?? null;
       if (trashList.length > 0) trashList = trashList.filter((t) => t.id !== p.id);
-      if (!catMap.has(p.category)) {
-        const incCat = inc.categories.find((c) => c.id === p.category);
-        catMap.set(p.category, incCat ? { ...incCat } : { id: p.category, label: p.category, description: "" });
+      const aligned = mergeBase ? alignSparsePrompt(mergeBase, p, rawById.get(p.id)) : clonePrompt(p);
+      if (!catMap.has(aligned.category)) {
+        const incCat = inc.categories.find((c) => c.id === aligned.category);
+        catMap.set(aligned.category, incCat ? { ...incCat } : { id: aligned.category, label: aligned.category, description: "" });
         categoriesUpdated++;
       }
-      const orig = byId.get(p.id);
-      if (!orig) {
-        byId.set(p.id, clonePrompt(p));
+      if (!origActive) {
+        byId.set(p.id, aligned);
         added++;
-      } else if (promptEqual(orig, p)) {
+      } else if (promptEqual(origActive, aligned)) {
         skipped++;
       } else {
-        byId.set(p.id, clonePrompt(p));
+        byId.set(p.id, aligned);
         updated++;
       }
     }
 
     for (let i = 0; i < inc.trash.length; i++) {
       const t = inc.trash[i];
-      if (byId.has(t.id)) continue;
       if (!trashList.some((existing) => promptEqual(existing, t))) {
         trashList.push(clonePrompt(t));
         trashSynced++;
       }
     }
 
+    const nextPromptNum = Math.max(cur.nextPromptNum, inc.nextPromptNum);
+    const nextPrincipleNum = Math.max(cur.nextPrincipleNum, inc.nextPrincipleNum);
+    const metaUpdated = nextPromptNum !== cur.nextPromptNum || nextPrincipleNum !== cur.nextPrincipleNum;
+
     const nextStore = {
       version: 1,
+      revision: cur.revision,
       categories: [...catMap.values()],
       prompts: [...byId.values()],
       trash: trashList.length > 200 ? trashList.slice(-200) : trashList,
-      nextPromptNum: Math.max(cur.nextPromptNum, inc.nextPromptNum),
-      nextPrincipleNum: Math.max(cur.nextPrincipleNum, inc.nextPrincipleNum),
+      nextPromptNum,
+      nextPrincipleNum,
       updatedAt: new Date().toISOString(),
     };
-    return { store: nextStore, added, updated, skipped, trashSynced, categoriesUpdated };
+    return { store: nextStore, added, updated, skipped, trashSynced, categoriesUpdated, metaUpdated };
   }
 
   const catMap = new Map();
@@ -1267,16 +1317,20 @@ export function mergeImportedStore(currentStore, incomingStore, { mode = "merge"
     }
   }
 
+  const nextPromptNum = Math.max(cur.nextPromptNum, inc.nextPromptNum);
+  const nextPrincipleNum = Math.max(cur.nextPrincipleNum, inc.nextPrincipleNum);
+  const metaUpdated = nextPromptNum !== cur.nextPromptNum || nextPrincipleNum !== cur.nextPrincipleNum;
   const nextStore = {
     version: 1,
+    revision: cur.revision,
     categories: [...catMap.values()],
     prompts: [...byId.values()],
     trash: cur.trash,
-    nextPromptNum: Math.max(cur.nextPromptNum, inc.nextPromptNum),
-    nextPrincipleNum: Math.max(cur.nextPrincipleNum, inc.nextPrincipleNum),
+    nextPromptNum,
+    nextPrincipleNum,
     updatedAt: new Date().toISOString(),
   };
-  return { store: nextStore, added, updated, skipped, trashSynced: 0, categoriesUpdated };
+  return { store: nextStore, added, updated, skipped, trashSynced: 0, categoriesUpdated, metaUpdated };
 }
 
 export function mergeUndoState(prevUndo, nextUndo) {
@@ -1310,6 +1364,21 @@ function fenceForText(text) {
   return "`".repeat(Math.max(3, maxRun + 1));
 }
 
+function safeJsonStringify(val, space = undefined) {
+  return JSON.stringify(val, null, space).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+}
+
+function mdHeadingSafe(s) {
+  return String(s ?? "")
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/`+/g, (m) => "'".repeat(m.length))
+    .trim();
+}
+
+function needsJsonTextEncoding(text) {
+  return typeof text === "string" && (text.includes("\r") || text.includes("\u2028") || text.includes("\u2029"));
+}
+
 function formatMetaBlock(p, bucket) {
   const fields = [
     ["id", p.id],
@@ -1331,34 +1400,42 @@ function formatMetaBlock(p, bucket) {
     ["anti_pattern", p.anti_pattern],
     ["notes", p.notes],
   ];
-  return fields.map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("\n");
+  return fields.map(([k, v]) => `${k}: ${safeJsonStringify(v)}`).join("\n");
 }
 
 function emitMarkdownItem(lines, p, bucket) {
-  const safeTitle = String(p.title ?? "").replace(/[\r\n]+/g, " ");
-  lines.push(`### [${p.id}] ${safeTitle}`, ``);
+  lines.push(`### [${mdHeadingSafe(p.id)}] ${mdHeadingSafe(p.title)}`, ``);
   const metaText = formatMetaBlock(p, bucket);
   const metaFence = fenceForText(metaText);
   lines.push(`${metaFence}yaml herdr-meta`, metaText, metaFence, ``);
   const bodyLabel = p.kind === "principle" ? "思维心法正文" : "Prompt 正文";
-  const bodyFence = fenceForText(p.prompt);
-  lines.push(`#### ${bodyLabel}`, ``, `${bodyFence}text herdr-body`);
-  if (p.prompt.length > 0) lines.push(p.prompt);
-  lines.push(bodyFence, ``);
+  if (needsJsonTextEncoding(p.prompt)) {
+    const encoded = safeJsonStringify(p.prompt);
+    const bodyFence = fenceForText(encoded);
+    lines.push(`#### ${bodyLabel}`, ``, `${bodyFence}json herdr-body {"json":true}`, encoded, bodyFence, ``);
+  } else {
+    const bodyFence = fenceForText(p.prompt);
+    lines.push(`#### ${bodyLabel}`, ``, `${bodyFence}text herdr-body`);
+    if (p.prompt.length > 0) lines.push(p.prompt);
+    lines.push(bodyFence, ``);
+  }
   for (let i = 0; i < p.variants.length; i++) {
     const v = p.variants[i];
-    const vf = fenceForText(v.text);
-    const vInfo = JSON.stringify({ label: v.label, lang: v.lang });
-    lines.push(`#### 变体：${v.label} [${v.lang}]`, ``, `${vf}text herdr-variant ${vInfo}`);
-    if (v.text.length > 0) lines.push(v.text);
+    const encodedMode = needsJsonTextEncoding(v.text);
+    const body = encodedMode ? safeJsonStringify(v.text) : v.text;
+    const vf = fenceForText(body);
+    const vInfo = safeJsonStringify(encodedMode ? { label: v.label, lang: v.lang, json: true } : { label: v.label, lang: v.lang });
+    const langTag = encodedMode ? "json" : "text";
+    lines.push(`#### 变体：${mdHeadingSafe(v.label)} [${v.lang}]`, ``, `${vf}${langTag} herdr-variant ${vInfo}`);
+    if (body.length > 0) lines.push(body);
     lines.push(vf, ``);
   }
 }
 
 export function formatExportMarkdown(store) {
   const s = normalizeStore(store);
-  const active = s.prompts.filter((p) => !p.archived);
-  const archived = s.prompts.filter((p) => p.archived);
+  const activeCount = s.prompts.filter((p) => !p.archived).length;
+  const archivedCount = s.prompts.length - activeCount;
   const headerObj = {
     format: "herdr-prompts-md-v2",
     version: s.version,
@@ -1367,13 +1444,13 @@ export function formatExportMarkdown(store) {
     updatedAt: s.updatedAt,
     categories: s.categories,
   };
-  const headerJson = JSON.stringify(headerObj, null, 2);
+  const headerJson = safeJsonStringify(headerObj, 2);
   const headerFence = fenceForText(headerJson);
 
   const lines = [
     `# Herdr Prompt 库导出`,
     ``,
-    `> 导出时间：${todayIso()} · 活跃 ${active.length} 条 · 已归档 ${archived.length} 条 · 回收站 ${s.trash.length} 条 · 分类 ${s.categories.length} 个`,
+    `> 导出时间：${todayIso()} · 活跃 ${activeCount} 条 · 已归档 ${archivedCount} 条 · 回收站 ${s.trash.length} 条 · 分类 ${s.categories.length} 个`,
     ``,
     `${headerFence}json herdr-store`,
     headerJson,
@@ -1381,25 +1458,19 @@ export function formatExportMarkdown(store) {
     ``,
   ];
 
-  const emittedActive = new Set();
-  for (const cat of s.categories) {
-    const items = active.filter((p) => p.category === cat.id);
-    if (!items.length) continue;
-    const desc = cat.description ? ` — ${cat.description}` : "";
-    lines.push(`## ${cat.label} (${items.length})${desc}`, ``);
-    for (const p of items) {
-      emittedActive.add(p.id);
-      emitMarkdownItem(lines, p, "prompts");
+  if (s.categories.length) {
+    lines.push(`## 分类目录 (${s.categories.length})`, ``);
+    for (const cat of s.categories) {
+      const desc = cat.description ? ` — ${mdHeadingSafe(cat.description)}` : "";
+      lines.push(`- ${mdHeadingSafe(cat.label)} (${mdHeadingSafe(cat.id)})${desc}`);
     }
+    lines.push(``);
   }
-  const orphanActive = active.filter((p) => !emittedActive.has(p.id));
-  if (orphanActive.length) {
-    lines.push(`## 未分类 (${orphanActive.length})`, ``);
-    for (const p of orphanActive) emitMarkdownItem(lines, p, "prompts");
-  }
-  if (archived.length) {
-    lines.push(`## 已归档 (${archived.length})`, ``);
-    for (const p of archived) emitMarkdownItem(lines, p, "prompts");
+
+  // Export in exact original store.prompts order (single truth, zero order drift).
+  if (s.prompts.length) {
+    lines.push(`## Prompt 列表 (${s.prompts.length})`, ``);
+    for (const p of s.prompts) emitMarkdownItem(lines, p, "prompts");
   }
   if (s.trash.length) {
     lines.push(`## 回收站 (${s.trash.length})`, ``);
@@ -1537,6 +1608,8 @@ function parseLegacyMarkdown(lines) {
   };
 }
 
+const FENCE_ROLE_RE = /^([a-z0-9_-]+)\s+(herdr-store|herdr-meta|herdr-body|herdr-variant)(?:\s+([\s\S]*))?$/i;
+
 export function parseImportMarkdown(markdownText) {
   const src = String(markdownText ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   if (!src.trim()) return { ok: false, error: "Markdown 文件为空" };
@@ -1545,7 +1618,10 @@ export function parseImportMarkdown(markdownText) {
   let storeMeta = null;
   const prompts = [];
   const trash = [];
+  const seenActiveIds = new Set();
   let currentItem = null;
+  let currentItemHeading = null;
+  let currentItemHasBody = false;
   let currentBucket = "prompts";
   let lastHeading = null;
   let lastVariantHeading = null;
@@ -1557,15 +1633,30 @@ export function parseImportMarkdown(markdownText) {
   let fenceBuf = [];
 
   const flushItem = () => {
-    if (!currentItem) return;
-    if (!currentItem.title && lastHeading?.title) currentItem.title = lastHeading.title;
-    if (!currentItem.id && lastHeading?.id) currentItem.id = lastHeading.id;
-    if (currentItem.id) {
-      if (currentBucket === "trash") trash.push(currentItem);
-      else prompts.push(currentItem);
+    if (!currentItem) return null;
+    if (!currentItemHasBody) {
+      return `条目 ${currentItem.id || "(无 ID)"} 缺少 herdr-body 正文块`;
+    }
+    if (!currentItem.title && currentItemHeading?.title) currentItem.title = currentItemHeading.title;
+    if (!currentItem.id && currentItemHeading?.id) currentItem.id = currentItemHeading.id;
+    // Full v2 store exports explicitly include variants:[] for 0-variant items; sparse MD snippets omit variants when absent.
+    if (storeMeta !== null && !HAS_OWN.call(currentItem, "variants")) {
+      currentItem.variants = [];
+    }
+    const itemId = String(currentItem.id ?? "").trim();
+    if (!itemId) return "Markdown 条目缺少有效 id";
+    if (currentBucket === "trash") {
+      trash.push(currentItem);
+    } else {
+      if (seenActiveIds.has(itemId)) return `Markdown 包含重复的活跃条目 ID：${itemId}`;
+      seenActiveIds.add(itemId);
+      prompts.push(currentItem);
     }
     currentItem = null;
+    currentItemHeading = null;
+    currentItemHasBody = false;
     currentBucket = "prompts";
+    return null;
   };
 
   for (let i = 0; i < lines.length; i++) {
@@ -1575,37 +1666,86 @@ export function parseImportMarkdown(markdownText) {
       if (closeRe.test(line)) {
         const content = fenceBuf.join("\n");
         const info = fenceInfo.trim();
-        if (/\bherdr-store\b/.test(info)) {
-          structuredBlocks++;
-          try {
-            storeMeta = JSON.parse(content);
-          } catch (e) {
-            return { ok: false, error: `Markdown 元数据 herdr-store JSON 解析失败：${e?.message ?? e}` };
+        const roleMatch = FENCE_ROLE_RE.exec(info);
+        if (roleMatch) {
+          const role = roleMatch[2].toLowerCase();
+          const rest = (roleMatch[3] || "").trim();
+          if (role === "herdr-store") {
+            structuredBlocks++;
+            if (storeMeta !== null) return { ok: false, error: "Markdown 包含重复的 herdr-store 元数据块" };
+            let parsed;
+            try {
+              parsed = JSON.parse(content);
+            } catch (e) {
+              return { ok: false, error: `Markdown 元数据 herdr-store JSON 解析失败：${e?.message ?? e}` };
+            }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              return { ok: false, error: "Markdown herdr-store 必须为 JSON 对象" };
+            }
+            if (parsed.format && parsed.format !== "herdr-prompts-md-v2") {
+              return { ok: false, error: `不支持的 Markdown 导出格式版本：${parsed.format}` };
+            }
+            if (parsed.version !== undefined && parsed.version !== 1) {
+              return { ok: false, error: `不支持的 Store 版本：${parsed.version}` };
+            }
+            storeMeta = parsed;
+          } else if (role === "herdr-meta") {
+            structuredBlocks++;
+            const err = flushItem();
+            if (err) return { ok: false, error: err };
+            const meta = parseMetaBlock(content);
+            const metaId = String(meta.id ?? "").trim();
+            if (!metaId) return { ok: false, error: "Markdown herdr-meta 缺少 id 字段" };
+            currentBucket = meta.bucket === "trash" ? "trash" : "prompts";
+            delete meta.bucket;
+            currentItemHeading = lastHeading;
+            lastHeading = null;
+            currentItem = { ...meta };
+            currentItemHasBody = false;
+          } else if (role === "herdr-body") {
+            structuredBlocks++;
+            if (!currentItem) return { ok: false, error: "发现孤立的 herdr-body 块（缺少前导 herdr-meta）" };
+            if (currentItemHasBody) return { ok: false, error: `条目 ${currentItem.id} 包含重复的 herdr-body 块` };
+            let bodyOpts = null;
+            if (rest) {
+              try { bodyOpts = JSON.parse(rest); }
+              catch (e) { return { ok: false, error: `herdr-body 头部 JSON 无效：${e?.message ?? e}` }; }
+            }
+            if (bodyOpts?.json === true) {
+              try {
+                const decoded = JSON.parse(content);
+                if (typeof decoded !== "string") return { ok: false, error: `条目 ${currentItem.id} JSON 正文必须为字符串` };
+                currentItem.prompt = decoded;
+              } catch (e) {
+                return { ok: false, error: `条目 ${currentItem.id} JSON 正文解析失败：${e?.message ?? e}` };
+              }
+            } else {
+              currentItem.prompt = content;
+            }
+            currentItemHasBody = true;
+          } else if (role === "herdr-variant") {
+            structuredBlocks++;
+            if (!currentItem) return { ok: false, error: "发现孤立的 herdr-variant 块（缺少前导 herdr-meta）" };
+            let vMeta = null;
+            if (rest) {
+              try { vMeta = JSON.parse(rest); }
+              catch (e) { return { ok: false, error: `herdr-variant 头部 JSON 无效：${e?.message ?? e}` }; }
+            }
+            let text = content;
+            if (vMeta?.json === true) {
+              try {
+                const decoded = JSON.parse(content);
+                if (typeof decoded !== "string") return { ok: false, error: `条目 ${currentItem.id} JSON 变体必须为字符串` };
+                text = decoded;
+              } catch (e) {
+                return { ok: false, error: `条目 ${currentItem.id} JSON 变体解析失败：${e?.message ?? e}` };
+              }
+            }
+            if (!Array.isArray(currentItem.variants)) currentItem.variants = [];
+            const label = String(vMeta?.label ?? lastVariantHeading?.label ?? `变体 ${currentItem.variants.length + 1}`).trim();
+            const lang = vMeta?.lang || lastVariantHeading?.lang || (RE_CJK.test(text) ? "zh" : "en");
+            currentItem.variants.push({ label, lang, text });
           }
-        } else if (/\bherdr-meta\b/.test(info)) {
-          structuredBlocks++;
-          flushItem();
-          const meta = parseMetaBlock(content);
-          currentBucket = meta.bucket === "trash" ? "trash" : "prompts";
-          delete meta.bucket;
-          currentItem = {
-            ...meta,
-            prompt: "",
-            variants: [],
-          };
-        } else if (/\bherdr-body\b/.test(info) && currentItem) {
-          structuredBlocks++;
-          currentItem.prompt = content;
-        } else if (/\bherdr-variant\b/.test(info) && currentItem) {
-          structuredBlocks++;
-          let vMeta = null;
-          const jsonIdx = info.indexOf("{");
-          if (jsonIdx >= 0) {
-            try { vMeta = JSON.parse(info.slice(jsonIdx)); } catch {}
-          }
-          const label = String(vMeta?.label ?? lastVariantHeading?.label ?? `变体 ${currentItem.variants.length + 1}`).trim();
-          const lang = vMeta?.lang || lastVariantHeading?.lang || (RE_CJK.test(content) ? "zh" : "en");
-          currentItem.variants.push({ label, lang, text: content });
         }
         inFence = false;
         fenceLen = 0;
@@ -1636,7 +1776,11 @@ export function parseImportMarkdown(markdownText) {
       lastVariantHeading = { label: h4v[1].trim(), lang: h4v[2] || "" };
     }
   }
-  flushItem();
+  if (inFence) {
+    return { ok: false, error: "Markdown 代码块在文件末尾未闭合（可能已截断）" };
+  }
+  const flushErr = flushItem();
+  if (flushErr) return { ok: false, error: flushErr };
 
   if (structuredBlocks === 0) {
     return parseLegacyMarkdown(lines);
@@ -1657,6 +1801,7 @@ export function parseImportMarkdown(markdownText) {
   return {
     ok: true,
     format: String(storeMeta?.format || "herdr-prompts-md-v2"),
+    rawStore,
     store: normalizeStore(rawStore),
   };
 }

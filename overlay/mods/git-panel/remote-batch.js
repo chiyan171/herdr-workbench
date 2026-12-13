@@ -48,24 +48,222 @@ export function stripLocalProxyEnv(envPairs = [], isRemote = false) {
   });
 }
 
-// 1-RTT parallel-inside-shell Git snapshot script.
-// Args: $1=boundary $2=cwd $3=limit $4=wantLog(1|0) $5=refFmt $6=stashFmt $7=logFmt
-export function buildGitSnapshotScript() {
-  return `B=$1; CWD=$2; LIMIT=$3; WANTLOG=$4; REFFMT=$5; STASHFMT=$6; LOGFMT=$7
-cd "$CWD" 2>/dev/null || { printf '\\n%s:PROBE\\nNOT_REPO\\n%s:END\\n' "$B" "$B"; exit 0; }
-OUT=$(git --no-optional-locks rev-parse --show-toplevel --git-dir --git-common-dir --is-inside-work-tree 2>/dev/null)
-if [ $? -ne 0 ] || [ -z "$OUT" ]; then
-  printf '\\n%s:PROBE\\nNOT_REPO\\n%s:END\\n' "$B" "$B"; exit 0
+// Extract unique commit/tag OIDs from `git for-each-ref` output + optional HEAD OID.
+export function extractSampledTips(refsStdout = "", headOid = "") {
+  const tips = new Set();
+  const hex = /^[0-9a-f]{40,64}$/i;
+  const head = String(headOid ?? "").trim();
+  if (hex.test(head)) tips.add(head);
+  for (const record of String(refsStdout ?? "").split("\x1e")) {
+    const f = record.replace(/^\n/, "").split("\x1f");
+    if (f.length < 3) continue;
+    const ref = f[0] || "";
+    if (ref.startsWith("refs/remotes/") && ref.endsWith("/HEAD")) continue;
+    const oid = hex.test(f[2]) ? f[2] : (hex.test(f[1]) ? f[1] : "");
+    if (oid) tips.add(oid);
+  }
+  return [...tips].sort();
+}
+
+// POSIX sh helper for pinned tip pagination with shallow-boundary verification.
+// Avoids unsupported Herdr exec `stdin` option (PM12) via `printf '%s\n' "$@" | git log --stdin`.
+// Exit 75 indicates the shallow boundary changed before/during pagination (caller must retry/refresh).
+export function buildPinnedLogScript() {
+  return `LC_ALL=C; export LC_ALL
+ROOT=$1; SKIP=$2; ASK=$3; FMT=$4; EXPECT_SHALLOW=$5; shift 5
+TMP=$(mktemp -d "\${TMPDIR:-/tmp}/herdr-git-page.XXXXXX") || exit 1
+trap 'rm -rf "$TMP"' EXIT
+SHALLOW_PATH=$(git -C "$ROOT" --no-optional-locks rev-parse --git-path shallow 2>/dev/null || true)
+case "$SHALLOW_PATH" in ""|/*) ;; *) SHALLOW_PATH="$ROOT/$SHALLOW_PATH" ;; esac
+shallow_sig() {
+  if [ -n "$SHALLOW_PATH" ] && [ -f "$SHALLOW_PATH" ]; then
+    cksum < "$SHALLOW_PATH" 2>/dev/null | awk '{print $1 "-" $2}'
+  else
+    printf 'none'
+  fi
+}
+S_BEFORE=$(shallow_sig)
+if [ -n "$EXPECT_SHALLOW" ] && [ "$S_BEFORE" != "$EXPECT_SHALLOW" ]; then
+  exit 75
 fi
-ROOT=$(printf '%s\\n' "$OUT" | sed -n '1p')
-GDIR=$(printf '%s\\n' "$OUT" | sed -n '2p')
-CDIR=$(printf '%s\\n' "$OUT" | sed -n '3p')
-INSIDE=$(printf '%s\\n' "$OUT" | sed -n '4p')
+if [ "$#" -eq 0 ]; then
+  exit 0
+fi
+printf '%s\\n' "$@" | git -C "$ROOT" --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=true -c diff.autoRefreshIndex=false -c core.quotepath=false log --stdin --date-order "--skip=$SKIP" "-n$ASK" "--format=$FMT" > "$TMP/out" 2>"$TMP/err"
+LC=$?
+S_AFTER=$(shallow_sig)
+if [ "$S_AFTER" != "$S_BEFORE" ]; then
+  exit 75
+fi
+if [ "$LC" -ne 0 ]; then
+  cat "$TMP/err" >&2
+  exit "$LC"
+fi
+cat "$TMP/out"`;
+}
+
+const PINNED_LOG_ARGV_CHUNK = 1500;
+
+export function buildPinnedLogFromFileScript() {
+  return `LC_ALL=C; export LC_ALL
+ROOT=$1; SKIP=$2; ASK=$3; FMT=$4; EXPECT_SHALLOW=$5; TIPS_FILE=$6
+TMP=$(mktemp -d "\${TMPDIR:-/tmp}/herdr-git-page.XXXXXX") || exit 1
+trap 'rm -rf "$TMP"' EXIT
+SHALLOW_PATH=$(git -C "$ROOT" --no-optional-locks rev-parse --git-path shallow 2>/dev/null || true)
+case "$SHALLOW_PATH" in ""|/*) ;; *) SHALLOW_PATH="$ROOT/$SHALLOW_PATH" ;; esac
+shallow_sig() {
+  if [ -n "$SHALLOW_PATH" ] && [ -f "$SHALLOW_PATH" ]; then
+    cksum < "$SHALLOW_PATH" 2>/dev/null | awk '{print $1 "-" $2}'
+  else
+    printf 'none'
+  fi
+}
+S_BEFORE=$(shallow_sig)
+if [ -n "$EXPECT_SHALLOW" ] && [ "$S_BEFORE" != "$EXPECT_SHALLOW" ]; then
+  exit 75
+fi
+if [ ! -s "$TIPS_FILE" ]; then
+  exit 0
+fi
+git -C "$ROOT" --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=true -c diff.autoRefreshIndex=false -c core.quotepath=false log --stdin --date-order "--skip=$SKIP" "-n$ASK" "--format=$FMT" < "$TIPS_FILE" > "$TMP/out" 2>"$TMP/err"
+LC=$?
+S_AFTER=$(shallow_sig)
+if [ "$S_AFTER" != "$S_BEFORE" ]; then
+  exit 75
+fi
+if [ "$LC" -ne 0 ]; then
+  cat "$TMP/err" >&2
+  exit "$LC"
+fi
+cat "$TMP/out"`;
+}
+
+export async function runPinnedGitLog({
+  root,
+  on = null,
+  tips = [],
+  skip = 0,
+  limit = 200,
+  expectedShallowSig = "",
+  execFn,
+  timeout = 20000,
+} = {}) {
+  const cleanTips = [...new Set((Array.isArray(tips) ? tips : []).map((s) => String(s ?? "").trim()).filter((s) => /^[0-9a-f]{40,64}$/i.test(s)))];
+  if (!cleanTips.length) return { code: 0, stdout: "", stderr: "", shallowChanged: false };
+  const logFmt = git.logArgs(limit, true).find((a) => a.startsWith("--format="))?.slice(9) ?? "";
+  if (cleanTips.length <= PINNED_LOG_ARGV_CHUNK) {
+    const r = await execFn("sh", [
+      "-c",
+      buildPinnedLogScript(),
+      "git-pinned-log",
+      root,
+      String(Math.max(0, Number(skip) || 0)),
+      String(Math.max(1, Number(limit) || 200)),
+      logFmt,
+      String(expectedShallowSig || ""),
+      ...cleanTips,
+    ], { on, timeout });
+    return {
+      code: r.code,
+      stdout: r.stdout ?? "",
+      stderr: r.stderr ?? "",
+      shallowChanged: r.code === 75,
+    };
+  }
+  const mk = await execFn("sh", ["-c", 'mktemp -d "${TMPDIR:-/tmp}/herdr-git-tips.XXXXXX"', "git-tips-mk"], { on, timeout: 10000 });
+  if (mk.code !== 0 || !String(mk.stdout ?? "").trim()) {
+    return { code: mk.code || 1, stdout: "", stderr: mk.stderr || "mktemp failed", shallowChanged: false };
+  }
+  const tipDir = String(mk.stdout).trim();
+  const tipFile = `${tipDir}/tips`;
+  try {
+    for (let i = 0; i < cleanTips.length; i += PINNED_LOG_ARGV_CHUNK) {
+      const chunk = cleanTips.slice(i, i + PINNED_LOG_ARGV_CHUNK);
+      const app = await execFn("sh", ["-c", 'f=$1; shift; printf "%s\\n" "$@" >> "$f"', "git-tips-append", tipFile, ...chunk], { on, timeout: 10000 });
+      if (app.code !== 0) return { code: app.code, stdout: "", stderr: app.stderr || "append tips failed", shallowChanged: false };
+    }
+    const r = await execFn("sh", [
+      "-c",
+      buildPinnedLogFromFileScript(),
+      "git-pinned-log-file",
+      root,
+      String(Math.max(0, Number(skip) || 0)),
+      String(Math.max(1, Number(limit) || 200)),
+      logFmt,
+      String(expectedShallowSig || ""),
+      tipFile,
+    ], { on, timeout });
+    return {
+      code: r.code,
+      stdout: r.stdout ?? "",
+      stderr: r.stderr ?? "",
+      shallowChanged: r.code === 75,
+    };
+  } finally {
+    await execFn("sh", ["-c", 'rm -rf -- "$1"', "git-tips-rm", tipDir], { on, timeout: 5000 }).catch(() => {});
+  }
+}
+
+export async function readShallowSig(root, on, execFn) {
+  const script = `LC_ALL=C; export LC_ALL
+ROOT=$1
+SP=$(git -C "$ROOT" --no-optional-locks rev-parse --git-path shallow 2>/dev/null || true)
+case "$SP" in ""|/*) ;; *) SP="$ROOT/$SP" ;; esac
+if [ -n "$SP" ] && [ -f "$SP" ]; then
+  cksum < "$SP" 2>/dev/null | awk '{print $1 "-" $2}'
+else
+  printf 'none'
+fi`;
+  const r = await execFn("sh", ["-c", script, "git-shallow-sig", root], { on, timeout: 5000 });
+  if (r.code !== 0) return "";
+  return String(r.stdout ?? "").trim() || "none";
+}
+
+// 1-RTT parallel-inside-shell Git snapshot script.
+// Args: $1=boundary $2=cwd $3=limit $4=wantLog(1|0) $5=refFmt $6=stashFmt $7=logFmt $8=knownSig(optional)
+export function buildGitSnapshotScript() {
+  return `LC_ALL=C; export LC_ALL
+B=$1; CWD=$2; LIMIT=$3; WANTLOG=$4; REFFMT=$5; STASHFMT=$6; LOGFMT=$7; KNOWNSIG=$8
+TMP=$(mktemp -d "\${TMPDIR:-/tmp}/herdr-git-snap.XXXXXX") || exit 1
+trap 'rm -rf "$TMP"' EXIT
+if ! cd "$CWD" 2>"$TMP/cd.err"; then
+  CD_ERR=$(cat "$TMP/cd.err" 2>/dev/null || true)
+  case "$CD_ERR" in
+    *"No such file"*|*"Not a directory"*|*"cannot find"*|*"does not exist"*)
+      printf '\\n%s:PROBE\\nNOT_REPO\\n%s:END\\n' "$B" "$B"; exit 0 ;;
+    *)
+      printf '\\n%s:PROBE\\nPROBE_ERR\\n%s\\n%s:END\\n' "$B" "$CD_ERR" "$B"; exit 0 ;;
+  esac
+fi
+git --no-optional-locks rev-parse --show-toplevel --git-dir --git-common-dir --is-inside-work-tree > "$TMP/probe.out" 2>"$TMP/probe.err"
+PC=$?
+if [ "$PC" -ne 0 ] || [ ! -s "$TMP/probe.out" ]; then
+  PERR=$(cat "$TMP/probe.err" 2>/dev/null || true)
+  case "$PERR" in
+    *"not a git repository"*|*"Not a git repository"*|*"must be run in a work tree"*)
+      printf '\\n%s:PROBE\\nNOT_REPO\\n%s:END\\n' "$B" "$B"; exit 0 ;;
+    *)
+      printf '\\n%s:PROBE\\nPROBE_ERR\\n%s\\n%s:END\\n' "$B" "$PERR" "$B"; exit 0 ;;
+  esac
+fi
+ROOT=$(sed -n '1p' "$TMP/probe.out")
+GDIR=$(sed -n '2p' "$TMP/probe.out")
+CDIR=$(sed -n '3p' "$TMP/probe.out")
+INSIDE=$(sed -n '4p' "$TMP/probe.out")
 if [ "$INSIDE" != "true" ] || [ -z "$ROOT" ]; then
   printf '\\n%s:PROBE\\nNOT_REPO\\n%s:END\\n' "$B" "$B"; exit 0
 fi
 case "$GDIR" in /*) ;; *) GDIR="$CWD/$GDIR" ;; esac
 case "$CDIR" in /*) ;; *) CDIR="$CWD/$CDIR" ;; esac
+SHALLOW_PATH=$(git -C "$ROOT" --no-optional-locks rev-parse --git-path shallow 2>/dev/null || true)
+case "$SHALLOW_PATH" in ""|/*) ;; *) SHALLOW_PATH="$ROOT/$SHALLOW_PATH" ;; esac
+shallow_sig() {
+  if [ -n "$SHALLOW_PATH" ] && [ -f "$SHALLOW_PATH" ]; then
+    cksum < "$SHALLOW_PATH" 2>/dev/null | awk '{print $1 "-" $2}'
+  else
+    printf 'none'
+  fi
+}
 STATE=""
 if [ -d "$GDIR/rebase-merge" ] || [ -d "$GDIR/rebase-apply" ]; then STATE="Rebase"
 elif [ -f "$GDIR/MERGE_HEAD" ]; then STATE="Merge"
@@ -73,39 +271,80 @@ elif [ -f "$GDIR/CHERRY_PICK_HEAD" ]; then STATE="Cherry-pick"
 elif [ -f "$GDIR/REVERT_HEAD" ]; then STATE="Revert"
 elif [ -f "$GDIR/BISECT_LOG" ]; then STATE="Bisect"
 fi
-TMP=$(mktemp -d "\${TMPDIR:-/tmp}/herdr-git-snap.XXXXXX") || exit 1
-trap 'rm -rf "$TMP"' EXIT
 git -C "$ROOT" --no-optional-locks -c core.quotepath=false status --porcelain=v2 -z --branch --untracked-files=normal > "$TMP/status" 2>"$TMP/status.err" &
 P1=$!
-git -C "$ROOT" --no-optional-locks -c core.quotepath=false for-each-ref "--format=$REFFMT" refs/heads refs/remotes refs/tags > "$TMP/refs" 2>/dev/null &
+git -C "$ROOT" --no-optional-locks -c core.quotepath=false for-each-ref "--format=$REFFMT" refs/heads refs/remotes refs/tags > "$TMP/refs" 2>"$TMP/refs.err" &
 P2=$!
-git -C "$ROOT" --no-optional-locks -c core.quotepath=false stash list "--format=$STASHFMT" > "$TMP/stashes" 2>/dev/null &
+git -C "$ROOT" --no-optional-locks -c core.quotepath=false stash list "--format=$STASHFMT" > "$TMP/stashes" 2>"$TMP/stashes.err" &
 P3=$!
-git -C "$ROOT" --no-optional-locks remote -v > "$TMP/remotesv" 2>/dev/null &
+git -C "$ROOT" --no-optional-locks remote -v > "$TMP/remotesv" 2>"$TMP/remotesv.err" &
 P4=$!
-git -C "$ROOT" --no-optional-locks worktree list --porcelain > "$TMP/wt" 2>/dev/null &
+git -C "$ROOT" --no-optional-locks worktree list --porcelain > "$TMP/wt" 2>"$TMP/wt.err" &
 P5=$!
-P6=""
-if [ "$WANTLOG" = "1" ]; then
-  if git -C "$ROOT" --no-optional-locks rev-parse -q --verify HEAD >/dev/null 2>&1; then
-    git -C "$ROOT" --no-optional-locks -c core.quotepath=false log --branches --tags --remotes HEAD --date-order -n "$LIMIT" "--format=$LOGFMT" > "$TMP/log" 2>/dev/null &
+HEAD_OID=$(git -C "$ROOT" --no-optional-locks rev-parse -q --verify HEAD 2>/dev/null || true)
+wait $P2; RC=$?
+SHALLOW_BEFORE=$(shallow_sig)
+HIST_SIG=$( (printf '%s\\n%s\\n' "$HEAD_OID" "$SHALLOW_BEFORE"; cat "$TMP/refs") | cksum | awk '{print $1 "-" $2}' )
+US=$(printf '\\037')
+{
+  [ -n "$HEAD_OID" ] && printf '%s\\n' "$HEAD_OID"
+  tr '\\036' '\\n' < "$TMP/refs" | awk -F "$US" '{
+    if ($1 ~ /^refs\\/remotes\\/.*\\/HEAD$/) next
+    o = ($3 ~ /^[0-9a-f]{40,64}$/) ? $3 : $2
+    if (o ~ /^[0-9a-f]{40,64}$/) print o
+  }'
+} | sort -u > "$TMP/tips"
+RUNLOG=0
+LOG_SKIPPED=0
+LC=0
+SIG_MISMATCH=0
+if [ "$WANTLOG" = "1" ] && [ "$RC" -eq 0 ]; then
+  if [ -n "$KNOWNSIG" ] && [ "$HIST_SIG" = "$KNOWNSIG" ]; then
+    LOG_SKIPPED=1
   else
-    git -C "$ROOT" --no-optional-locks -c core.quotepath=false log --branches --tags --remotes --date-order -n "$LIMIT" "--format=$LOGFMT" > "$TMP/log" 2>/dev/null &
+    RUNLOG=1
+    if [ -s "$TMP/tips" ]; then
+      git -C "$ROOT" --no-optional-locks -c core.quotepath=false log --stdin --date-order -n "$LIMIT" "--format=$LOGFMT" < "$TMP/tips" > "$TMP/log" 2>"$TMP/log.err"
+      LC=$?
+    else
+      : > "$TMP/log"
+      LC=0
+    fi
+    HEAD_AFTER=$(git -C "$ROOT" --no-optional-locks rev-parse -q --verify HEAD 2>/dev/null || true)
+    SHALLOW_AFTER=$(shallow_sig)
+    git -C "$ROOT" --no-optional-locks -c core.quotepath=false for-each-ref "--format=$REFFMT" refs/heads refs/remotes refs/tags > "$TMP/refs2" 2>"$TMP/refs2.err"
+    RC2=$?
+    if [ "$RC2" -ne 0 ]; then
+      RC=$RC2
+    else
+      HIST_SIG_AFTER=$( (printf '%s\\n%s\\n' "$HEAD_AFTER" "$SHALLOW_AFTER"; cat "$TMP/refs2") | cksum | awk '{print $1 "-" $2}' )
+      if [ "$HIST_SIG_AFTER" != "$HIST_SIG" ]; then
+        SIG_MISMATCH=1
+      fi
+    fi
   fi
-  P6=$!
 fi
 wait $P1; SC=$?
-wait $P2 $P3 $P4 $P5
-LC=1
-if [ -n "$P6" ]; then wait $P6; LC=$?; fi
+wait $P3; STC=$?
+wait $P4; RMC=$?
+wait $P5; WTC=$?
+if [ "$SIG_MISMATCH" = "1" ]; then
+  printf '\\n%s:PROBE\\nSIG_MISMATCH\\n%s:END\\n' "$B" "$B"
+  exit 0
+fi
 printf '\\n%s:PROBE\\nOK\\n%s\\n%s\\n%s\\n%s' "$B" "$ROOT" "$CDIR" "$STATE" "$SC"
+printf '\\n%s:SUB_CODES\\n%s %s %s %s' "$B" "$RC" "$STC" "$RMC" "$WTC"
+printf '\\n%s:HIST_SIG\\n%s' "$B" "$HIST_SIG"
+printf '\\n%s:SHALLOW_SIG\\n%s' "$B" "$SHALLOW_BEFORE"
+printf '\\n%s:TIPS\\n' "$B"; cat "$TMP/tips" 2>/dev/null || true
+printf '\\n%s:LOG_SKIPPED\\n%s' "$B" "$LOG_SKIPPED"
 printf '\\n%s:STATUS_ERR\\n' "$B"; cat "$TMP/status.err" 2>/dev/null || true
 printf '\\n%s:STATUS\\n' "$B"; cat "$TMP/status" 2>/dev/null || true
 printf '\\n%s:REFS\\n' "$B"; cat "$TMP/refs" 2>/dev/null || true
 printf '\\n%s:STASHES\\n' "$B"; cat "$TMP/stashes" 2>/dev/null || true
 printf '\\n%s:REMOTESV\\n' "$B"; cat "$TMP/remotesv" 2>/dev/null || true
 printf '\\n%s:WORKTREES\\n' "$B"; cat "$TMP/wt" 2>/dev/null || true
-if [ "$WANTLOG" = "1" ]; then
+if [ "$RUNLOG" = "1" ]; then
   printf '\\n%s:LOG_CODE\\n%s' "$B" "$LC"
   printf '\\n%s:LOG\\n' "$B"; cat "$TMP/log" 2>/dev/null || true
 fi
@@ -129,29 +368,82 @@ export function parseFramedSections(stdout, boundary) {
 }
 
 export function parseGitSnapshotOutput(stdout, boundary) {
-  const sec = parseFramedSections(stdout, boundary);
+  const text = String(stdout ?? "");
+  const sec = parseFramedSections(text, boundary);
+  const hasEnd = text.includes(`\n${boundary}:END\n`) || text.endsWith(`\n${boundary}:END`);
+  if (!sec.has("PROBE") || !hasEnd) return { ok: false, reason: "protocol_error", at: null };
   const probeRaw = sec.get("PROBE") ?? "";
   const probeLines = probeRaw.split("\n");
-  if (probeLines[0] !== "OK") return { ok: false, at: null };
+  if (probeLines[0] === "NOT_REPO") return { ok: false, reason: "not_repo", at: null };
+  if (probeLines[0] === "PROBE_ERR") {
+    return { ok: false, reason: "subcmd_error", at: null, error: probeLines.slice(1).join("\n").trim() || "git probe failed" };
+  }
+  if (probeLines[0] === "SIG_MISMATCH") return { ok: false, reason: "retry", at: null };
+  if (probeLines[0] !== "OK" || probeLines.length < 5) return { ok: false, reason: "protocol_error", at: null };
   const root = probeLines[1] || "";
   const common = probeLines[2] || "";
   const state = probeLines[3] || null;
-  const statusCode = Number(probeLines[4] ?? 0);
+  const statusCodeStr = (probeLines[4] ?? "").trim();
+  if (!root || !/^\d+$/.test(statusCodeStr)) return { ok: false, reason: "protocol_error", at: null };
+  for (const req of ["STATUS", "REFS", "STASHES", "REMOTESV", "WORKTREES", "SUB_CODES", "HIST_SIG", "SHALLOW_SIG", "TIPS", "LOG_SKIPPED"]) {
+    if (!sec.has(req)) return { ok: false, reason: "protocol_error", at: null };
+  }
+  const statusCode = Number(statusCodeStr);
+  const toks = (sec.get("SUB_CODES") ?? "").trim().split(/\s+/);
+  if (toks.length !== 4 || !toks.every((t) => /^\d+$/.test(t))) {
+    return { ok: false, reason: "protocol_error", at: null };
+  }
+  const [rc, stc, rmc, wtc] = toks.map(Number);
+  if (rc !== 0 || stc !== 0 || rmc !== 0 || wtc !== 0) {
+    return {
+      ok: false,
+      reason: "subcmd_error",
+      at: null,
+      codes: { status: statusCode, refs: rc, stashes: stc, remotes: rmc, worktrees: wtc },
+      error: `git snapshot subcommand failed (rc=${rc}, stc=${stc}, rmc=${rmc}, wtc=${wtc})`,
+    };
+  }
+  const logSkippedRaw = (sec.get("LOG_SKIPPED") ?? "").trim();
+  if (logSkippedRaw !== "0" && logSkippedRaw !== "1") {
+    return { ok: false, reason: "protocol_error", at: null };
+  }
+  const logSkipped = logSkippedRaw === "1";
+  if (logSkipped && (sec.has("LOG") || sec.has("LOG_CODE"))) {
+    return { ok: false, reason: "protocol_error", at: null };
+  }
+  if (sec.has("LOG_CODE") && !sec.has("LOG")) {
+    return { ok: false, reason: "protocol_error", at: null };
+  }
+  let log = null;
+  if (sec.has("LOG")) {
+    const lcStr = (sec.get("LOG_CODE") ?? "").trim();
+    if (!sec.has("LOG_CODE") || !/^\d+$/.test(lcStr)) return { ok: false, reason: "protocol_error", at: null };
+    log = { code: Number(lcStr), stdout: sec.get("LOG") ?? "" };
+  }
   const remoteVText = sec.get("REMOTESV") ?? "";
   const remoteNames = [...new Set(remoteVText.split("\n").map((l) => l.split(/\s+/)[0]).filter(Boolean))];
+  const sampledTips = (sec.get("TIPS") ?? "")
+    .split("\n")
+    .map((s) => s.trim())
+    .filter((s) => /^[0-9a-f]{40,64}$/i.test(s));
   return {
     ok: true,
+    reason: "ok",
     at: { root, common, state: state || null },
+    remoteSig: (sec.get("HIST_SIG") ?? "").trim(),
+    shallowSig: (sec.get("SHALLOW_SIG") ?? "").trim(),
+    sampledTips,
+    logSkipped,
     status: { code: statusCode, stdout: sec.get("STATUS") ?? "", stderr: sec.get("STATUS_ERR") ?? "" },
-    refs: { code: 0, stdout: sec.get("REFS") ?? "" },
-    stashes: { code: 0, stdout: sec.get("STASHES") ?? "" },
-    remotes: { code: 0, stdout: remoteNames.join("\n"), remoteVText },
-    worktrees: { code: 0, stdout: sec.get("WORKTREES") ?? "" },
-    log: sec.has("LOG") ? { code: Number(sec.get("LOG_CODE") ?? 0), stdout: sec.get("LOG") ?? "" } : null,
+    refs: { code: rc, stdout: sec.get("REFS") ?? "" },
+    stashes: { code: stc, stdout: sec.get("STASHES") ?? "" },
+    remotes: { code: rmc, stdout: remoteNames.join("\n"), remoteVText },
+    worktrees: { code: wtc, stdout: sec.get("WORKTREES") ?? "" },
+    log,
   };
 }
 
-export async function batchGitSnapshot(cwd, on, { limit = 200, wantLog = true, execFn } = {}) {
+export async function batchGitSnapshot(cwd, on, { limit = 200, wantLog = true, knownSig = "", execFn } = {}) {
   const boundary = makeBoundary();
   const refFmt = git.refArgs.find((a) => a.startsWith("--format="))?.slice(9) ?? "";
   const stashFmt = git.stashArgs.find((a) => a.startsWith("--format="))?.slice(9) ?? "";
@@ -167,6 +459,7 @@ export async function batchGitSnapshot(cwd, on, { limit = 200, wantLog = true, e
     refFmt,
     stashFmt,
     logFmt,
+    String(knownSig || ""),
   ], { on, timeout: 30000 });
   if (r.code !== 0) throw new Error(r.stderr?.trim() || "Remote git snapshot failed");
   return parseGitSnapshotOutput(r.stdout, boundary);

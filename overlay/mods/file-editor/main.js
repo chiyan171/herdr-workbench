@@ -57,7 +57,8 @@ import {
 } from "./workspace-core.js";
 import {
   address as dvAddress, cachedDocPreviewSync as dvCachedDocPreviewSync,
-  cachedPageSync as dvCachedPageSync, extension as dvExtension,
+  cachedPageSync as dvCachedPageSync, docPreviewEpoch as dvDocPreviewEpoch,
+  extension as dvExtension,
   invalidatePreviewCache as dvInvalidatePreviewCache, invalidateStat as dvInvalidateStat,
   loadPreview as dvLoadPreview, loadXlsxSheet as dvLoadXlsxSheet,
   pageOf as dvPageOf, pagesOf as dvPagesOf, pageText as dvPageText,
@@ -218,6 +219,7 @@ export default class FileEditor extends View {
     this.wvSyncInFlight = false;
     this.wvPendingSync = null;
     this.wvLastTabId = null;
+    this.wvVisibleTabId = null;
     this.wvLastHeartbeatAt = 0;
     this.wvHeartbeatInFlight = false;
     this.wvStageSize = null;
@@ -776,6 +778,7 @@ export default class FileEditor extends View {
       d.wvOpened = false;
       d.wvAnnotating = false;
       if (this.wvLastTabId === closingId) this.wvLastTabId = null;
+      if (this.wvVisibleTabId === closingId) this.wvVisibleTabId = null;
       wvClose(closingId);
     }
     return true;
@@ -834,6 +837,71 @@ export default class FileEditor extends View {
     });
   }
 
+  async applyEmbeddedDocViewUpdate(d, dv, next, tok, wantPage, wantSheet, cx, alive) {
+    if (!alive()) return;
+    if (next?._epoch != null && dvDocPreviewEpoch(d.on, d.path) !== next._epoch) return;
+    if (next.state === "ready" && next.fast) {
+      dv.fastBackup = next;
+      dv.preview = next;
+      d.docview = next;
+      cx.notify();
+      return;
+    }
+    if (next.state === "ready" && (next.kind === "pages" || next.kind === "image")) {
+      let shown = next;
+      if (next.kind === "pages") {
+        const readWant = () => Math.max(1, Math.min(next.pages || 1, Number(this.docViewTargetPage(d) || wantPage || next.page) || 1));
+        for (let tries = 0; tries < 3; tries++) {
+          const liveWant = readWant();
+          if (liveWant === shown.page) break;
+          const jumped = await dvPageOf(next.pdf, next.key, liveWant, next.pages, (ms) => cx.sleep(ms)).catch(() => null);
+          if (!alive() || (next._epoch != null && dvDocPreviewEpoch(d.on, d.path) !== next._epoch)) return;
+          if (!jumped) break;
+          shown = { ...next, ...jumped };
+        }
+      }
+      dv.exactBackup = shown;
+      if (!dvShouldApplyExactUpgrade(alive(), true, dv.preferFast)) {
+        cx.notify();
+        return;
+      }
+      const ok = await dv.viewer.show({ path: shown.path, ext: shown.ext || "png", width: shown.width, height: shown.height }, cx, alive);
+      if (!ok || !alive() || (next._epoch != null && dvDocPreviewEpoch(d.on, d.path) !== next._epoch)) return;
+      const handoffPage = shown.kind === "pages"
+        ? Math.max(1, Math.min(shown.pages || 1, Number(this.docViewTargetPage(d) || wantPage || shown.page) || 1))
+        : null;
+      if (dv.nav && dv.preview?.key !== shown.key) dv.nav = null;
+      dv.preview = shown;
+      d.docview = shown;
+      if (shown.kind === "pages" && shown.page) d.docPage = shown.page;
+      if (shown.kind === "pages") {
+        if (alive() && handoffPage && handoffPage !== shown.page) {
+          this.goDocViewPage(d, handoffPage, cx);
+        }
+        this.loadDocViewThumbs(d, shown, cx);
+        this.prefetchDocViewNext(d, shown, tok, cx);
+      }
+      this.enforceLruBudget(cx);
+      cx.notify();
+      return;
+    }
+    if (next.state === "ready" && next.kind === "sheet") {
+      const liveSheet = Math.max(0, Math.min((next.sheets?.length ?? 1) - 1, Number(d.docSheet ?? wantSheet) || 0));
+      dv.preview = next;
+      d.docview = next;
+      dv.sheet.top();
+      if (liveSheet > 0 && liveSheet < (next.sheets?.length ?? 0)) {
+        this.selectDocViewSheet(d, liveSheet, cx);
+      }
+      this.enforceLruBudget(cx);
+      cx.notify();
+      return;
+    }
+    dv.preview = next;
+    d.docview = next;
+    cx.notify();
+  }
+
   loadEmbeddedDocView(d, cx, { fresh = false } = {}) {
     const dv = this.ensureDocViewSession(d);
     const tok = ++dv.token;
@@ -850,6 +918,7 @@ export default class FileEditor extends View {
     }
     const wantPage = Math.max(1, Number(d.docPage) || 1);
     const wantSheet = Math.max(0, Number(d.docSheet) || 0);
+    const alive = () => !this.disposed && this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.token === tok;
     // Frame-0 synchronous cache hit: re-opening / un-hibernating a hot PDF or Excel renders in 0ms with zero loading flash!
     if (!fresh) {
       const hot = dvCachedDocPreviewSync(d.on, d.path);
@@ -864,9 +933,11 @@ export default class FileEditor extends View {
         cx.notify();
         if (d.on && hot.key) {
           cx.spawn(async (cx2) => {
-            const rv = await dvRevalidateRemote(d.on, d.path, hot.key, 1, wantSheet, (ms) => cx2.sleep(ms));
-            if (rv?.changed && !this.disposed && this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.token === tok) {
-              this.loadEmbeddedDocView(d, cx2, { fresh: true });
+            const rv = await dvRevalidateRemote(d.on, d.path, hot.key, 1, Number(d.docSheet ?? wantSheet) || 0, (ms) => cx2.sleep(ms));
+            if (!rv?.changed || !alive()) return;
+            // Preserve hot preview if background revalidation did not produce a ready payload.
+            if (rv.result?.state === "ready") {
+              await this.applyEmbeddedDocViewUpdate(d, dv, rv.result, tok, 1, Number(d.docSheet ?? wantSheet) || 0, cx2, alive);
             }
           });
         }
@@ -888,9 +959,10 @@ export default class FileEditor extends View {
           cx.notify();
           if (d.on && shown.key) {
             cx.spawn(async (cx2) => {
-              const rv = await dvRevalidateRemote(d.on, d.path, shown.key, shown.page || wantPage, 0, (ms) => cx2.sleep(ms));
-              if (rv?.changed && !this.disposed && this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.token === tok) {
-                this.loadEmbeddedDocView(d, cx2, { fresh: true });
+              const rv = await dvRevalidateRemote(d.on, d.path, shown.key, this.docViewTargetPage(d) || wantPage, 0, (ms) => cx2.sleep(ms));
+              if (!rv?.changed || !alive()) return;
+              if (rv.result?.state === "ready") {
+                await this.applyEmbeddedDocViewUpdate(d, dv, rv.result, tok, this.docViewTargetPage(d) || wantPage, 0, cx2, alive);
               }
             });
           }
@@ -903,7 +975,6 @@ export default class FileEditor extends View {
     dv.upgradingInFlight = true;
     d.docview = dv.preview;
     cx.notify();
-    const alive = () => !this.disposed && this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.token === tok;
     cx.spawn(async (cx) => {
       try {
         await dvLoadPreview({ path: d.path, on: d.on }, {
@@ -911,54 +982,7 @@ export default class FileEditor extends View {
           sleep: (ms) => cx.sleep(ms),
           fresh,
           page: wantPage,
-          update: async (next) => {
-            if (!alive()) return;
-            if (next.state === "ready" && next.fast) {
-              dv.fastBackup = next;
-              dv.preview = next;
-              d.docview = next;
-              cx.notify();
-              return;
-            }
-            if (next.state === "ready" && (next.kind === "pages" || next.kind === "image")) {
-              let shown = next;
-              if (next.kind === "pages" && wantPage > 1 && wantPage <= next.pages && wantPage !== next.page) {
-                const jumped = await dvPageOf(next.pdf, next.key, wantPage, next.pages, (ms) => cx.sleep(ms)).catch(() => null);
-                if (jumped && alive()) shown = { ...next, ...jumped };
-              }
-              dv.exactBackup = shown;
-              if (!dvShouldApplyExactUpgrade(alive(), true, dv.preferFast)) {
-                cx.notify();
-                return;
-              }
-              const ok = await dv.viewer.show({ path: shown.path, ext: shown.ext || "png", width: shown.width, height: shown.height }, cx, alive);
-              if (!ok || !alive()) return;
-              dv.preview = shown;
-              d.docview = shown;
-              if (shown.kind === "pages" && shown.page) d.docPage = shown.page;
-              if (shown.kind === "pages") {
-                this.loadDocViewThumbs(d, shown, cx);
-                this.prefetchDocViewNext(d, shown, tok, cx);
-              }
-              this.enforceLruBudget(cx);
-              cx.notify();
-              return;
-            }
-            if (next.state === "ready" && next.kind === "sheet") {
-              dv.preview = next;
-              d.docview = next;
-              dv.sheet.top();
-              if (wantSheet > 0 && wantSheet < (next.sheets?.length ?? 0)) {
-                this.selectDocViewSheet(d, wantSheet, cx);
-              }
-              this.enforceLruBudget(cx);
-              cx.notify();
-              return;
-            }
-            dv.preview = next;
-            d.docview = next;
-            cx.notify();
-          },
+          update: (next) => this.applyEmbeddedDocViewUpdate(d, dv, next, tok, wantPage, wantSheet, cx, alive),
         });
       } finally {
         if (d.dv === dv && dv.token === tok) {
@@ -1014,13 +1038,13 @@ export default class FileEditor extends View {
         try {
           const sessionAlive = () => !this.disposed && this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.nav === nav && dv.token === nav.token;
           while (sessionAlive() && dv.preview.page !== nav.page) {
-            const pg = nav.page, cur = dv.preview;
-            const stillWanted = () => sessionAlive() && nav.page === pg;
+            const pg = nav.page, cur = dv.preview, origKey = cur.key;
+            const stillWanted = () => sessionAlive() && nav.page === pg && dv.preview?.key === origKey;
             const res = await dvPageOf(cur.pdf, cur.key, pg, cur.pages, (ms) => cx.sleep(ms));
-            if (!sessionAlive()) break;
+            if (!sessionAlive() || dv.preview?.key !== origKey) break;
             if (nav.page !== pg) continue; // Coalesce directly to the newest requested page!
             const shownOk = await dv.viewer.show({ path: res.path, ext: res.ext || "png", width: res.width, height: res.height }, cx, stillWanted);
-            if (!sessionAlive()) break;
+            if (!sessionAlive() || dv.preview?.key !== origKey) break;
             if (!shownOk || nav.page !== pg) continue;
             dv.preview = { ...dv.preview, ...res };
             dv.exactBackup = dv.preview;
@@ -1053,13 +1077,13 @@ export default class FileEditor extends View {
       cx.notify();
       return;
     }
-    const tok = dv.token;
+    const tok = dv.token, origKey = p.key;
     cx.spawn(async (cx) => {
       try {
         const res = await dvLoadXlsxSheet(p.local || d.path, p.key, idx, (ms) => cx.sleep(ms));
         if (!this.docs.includes(d) || d.hibernated || d.dv !== dv || dv.token !== tok) return;
         const cur = dv.preview;
-        if (cur.kind !== "sheet") return;
+        if (cur.kind !== "sheet" || cur.key !== origKey) return;
         dv.preview = { ...cur, loaded: { ...(cur.loaded ?? {}), [idx]: res.active } };
         d.docview = dv.preview;
         this.stash(cx);
@@ -1269,7 +1293,9 @@ export default class FileEditor extends View {
     }
     const tid = visible ? curDoc.wvTabId : (this.wvLastTabId || curDoc?.wvTabId || null);
     const sig = embeddedWebViewSignature(rect, visible, tid, this.wvLastAppearance);
-    if (!forceOpen && sig === this.wvLastSig && (!visible || (curDoc?.wvOpened && this.wvLastTabId === tid))) return;
+    // Never dedupe against wvLastSig while a sync IPC is in flight or another sync is pending:
+    // wvLastSig reflects the state BEFORE the in-flight job (e.g. "hidden" while a reactivation show is in flight)!
+    if (!forceOpen && !this.wvSyncInFlight && !this.wvPendingSync && sig === this.wvLastSig && (!visible || (curDoc?.wvOpened && this.wvLastTabId === tid))) return;
 
     this.wvPendingSync = {
       doc: curDoc,
@@ -1295,6 +1321,7 @@ export default class FileEditor extends View {
         while (this.wvPendingSync && !this.disposed) {
           const job = this.wvPendingSync;
           this.wvPendingSync = null;
+          if (!job.visible) this.wvVisibleTabId = null;
           const safeRect = job.rect || { x: 0, y: 0, w: 100, h: 100, vpW: 1280, vpH: 800 };
           const plan = planHtmlSwitchSync({
             prevTabId: this.wvLastTabId,
@@ -1305,6 +1332,7 @@ export default class FileEditor extends View {
           for (const stepOp of plan) {
             if (this.disposed) break;
             if (stepOp.op === "hide") {
+              if (this.wvVisibleTabId === stepOp.tabId) this.wvVisibleTabId = null;
               await wvSync(stepOp.tabId, safeRect, false, job.appearance, sleepFn).catch(() => {});
               if (this.wvLastTabId === stepOp.tabId) this.wvLastTabId = null;
             } else if (stepOp.op === "show") {
@@ -1319,41 +1347,217 @@ export default class FileEditor extends View {
                 let res;
                 const readRoot = !job.on && this.root && job.path && job.path.startsWith(`${this.root.replace(/\/+$/, "")}/`) ? this.root : null;
                 const openTarget = async (forceFlag) => {
+                  const openSeq = job.doc ? (job.doc.wvOpenSeq = (job.doc.wvOpenSeq ?? 0) + 1) : 0;
+                  if (job.doc) job.doc.wvPendingReval = null;
                   if (!job.on) {
-                    return wvOpen(stepOp.tabId, job.path, job.rect, true, job.appearance, forceFlag, sleepFn, readRoot);
+                    const localOpened = await wvOpen(stepOp.tabId, job.path, job.rect, true, job.appearance, forceFlag, sleepFn, readRoot);
+                    if (!this.disposed && !(this.wvPendingSync && !this.wvPendingSync.visible)) {
+                      this.wvVisibleTabId = stepOp.tabId;
+                    }
+                    return localOpened;
                   }
                   const meta = await previews.openBrowserMeta(job.path, job.on, sleepFn, { fresh: Boolean(forceFlag) });
-                  if (job.doc) { job.doc.wvRemoteUrl = meta.url; job.doc.wvRemoteSha = meta.sha || ""; }
+                  if (this.disposed || (this.wvPendingSync && !this.wvPendingSync.visible)) {
+                    return { ok: false, cancelled: true };
+                  }
+                  if (job.doc) {
+                    job.doc.wvRemoteUrl = meta.url;
+                    job.doc.wvRemoteSid = meta.sid || "";
+                    job.doc.wvRemoteSha = meta.sha || "";
+                  }
                   const opened = await wvOpen(stepOp.tabId, { url: meta.url }, job.rect, true, job.appearance, forceFlag, sleepFn, null);
-                  if (meta?.cached && meta?.sha) {
+                  if (this.disposed || (this.wvPendingSync && !this.wvPendingSync.visible)) {
+                    this.wvVisibleTabId = null;
+                    await wvSync(stepOp.tabId, safeRect, false, job.appearance, sleepFn).catch(() => {});
+                    return { ok: false, cancelled: true };
+                  }
+                  this.wvVisibleTabId = stepOp.tabId;
+                  if (meta?.sid || ((meta?.cached || meta?.needsRevalidate) && meta?.sha)) {
                     cx.spawn(async (cx2) => {
-                      const rv = await previews.revalidateRemoteHtml(job.path, job.on, meta.sha, (ms) => cx2.sleep(ms));
-                      if (rv?.changed && !this.disposed && job.doc === this.doc(this.cur) && job.doc.wvTabId === stepOp.tabId && !job.doc.wvSourceMode) {
-                        if (job.doc) job.doc.wvRemoteSha = rv.sha || "";
-                        await wvAction(stepOp.tabId, "reload", (ms) => cx2.sleep(ms)).catch(() => {});
+                      const docAliveForSeq = () => !this.disposed
+                        && this.docs.includes(job.doc)
+                        && job.doc.wvTabId === stepOp.tabId
+                        && job.doc.wvOpenSeq === openSeq
+                        && !job.doc.hibernated;
+                      const canApplyNow = () => docAliveForSeq()
+                        && job.doc === this.doc(this.cur)
+                        && !job.doc.wvSourceMode
+                        && this.wvVisibleTabId === stepOp.tabId
+                        && !(this.wvPendingSync && !this.wvPendingSync.visible)
+                        && this.wvLastSig !== "hidden";
+                      const mergePendingRv = (rv) => {
+                        const prev = job.doc.wvPendingReval?.openSeq === openSeq ? job.doc.wvPendingReval.rv : null;
+                        return (prev?.reopen && prev?.url && !rv.reopen)
+                          ? { ...rv, reopen: true, url: prev.url, sid: rv.sid || prev.sid }
+                          : rv;
+                      };
+                      const applyReval = async (rv) => {
+                        if (!rv?.ok || !rv?.changed || !docAliveForSeq()) return false;
+                        const effRv = mergePendingRv(rv);
+                        if (!canApplyNow()) {
+                          // Tab or outer Herdr host panel is hidden/inactive: retain update for reactivation!
+                          job.doc.wvPendingReval = { openSeq, rv: effRv };
+                          return true;
+                        }
+                        if (effRv.reopen && effRv.url) {
+                          const openRes = await wvOpen(stepOp.tabId, { url: effRv.url }, job.rect, true, job.appearance, true, (ms) => cx2.sleep(ms), null).catch(() => null);
+                          if (!canApplyNow()) {
+                            // Outer tab/panel hid while reopen IPC was in flight: re-hide immediately so WKWebView never stays visible!
+                            await wvSync(stepOp.tabId, safeRect, false, job.appearance, (ms) => cx2.sleep(ms)).catch(() => {});
+                          }
+                          if (openRes && openRes.ok !== false && docAliveForSeq()) {
+                            job.doc.wvPendingReval = null;
+                            job.doc.wvRemoteUrl = effRv.url;
+                            job.doc.wvRemoteSid = effRv.sid || "";
+                            job.doc.wvRemoteSha = effRv.sha || "";
+                            return true;
+                          }
+                          if (docAliveForSeq()) {
+                            job.doc.wvPendingReval = { openSeq, rv: effRv };
+                            this.wvLastSig = "";
+                          }
+                          return false;
+                        } else {
+                          const actRes = await wvAction(stepOp.tabId, "reload", (ms) => cx2.sleep(ms)).catch(() => null);
+                          if (actRes && actRes.ok !== false && docAliveForSeq()) {
+                            job.doc.wvPendingReval = null;
+                            job.doc.wvRemoteSha = effRv.sha || "";
+                            return true;
+                          }
+                          if (docAliveForSeq()) {
+                            job.doc.wvPendingReval = { openSeq, rv: effRv };
+                            this.wvLastSig = "";
+                          }
+                          return false;
+                        }
+                      };
+                      let curSid = meta?.sid || "";
+                      if ((meta?.cached || meta?.needsRevalidate) && meta?.sha) {
+                        const first = await previews.revalidateRemoteHtml(job.path, job.on, meta.sha, curSid, (ms) => cx2.sleep(ms));
+                        if (first?.ok && first?.changed) {
+                          if (first.reopen && first.sid) curSid = first.sid;
+                          await applyReval(first);
+                        }
+                      }
+                      // Event-driven wait: stays alive across initial reload & subsequent shared-cache asset hits
+                      // (0 SSH cost while idle) until tab closes, switches openSeq, hibernates, or daemon closes!
+                      while (curSid && docAliveForSeq()) {
+                        const late = await previews.waitRemoteReval(curSid, (ms) => cx2.sleep(ms), 10000);
+                        if (late?.ok && late?.changed) {
+                          if (late.reopen && late.sid) curSid = late.sid;
+                          await applyReval(late);
+                          continue;
+                        }
+                        if (!late?.ok || late?.closed) break;
                       }
                     });
                   }
                   return opened;
                 };
+                let reloadApplyFailed = false;
                 if (!job.doc?.wvOpened || job.forceOpen) {
                   res = await openTarget(job.forceOpen);
+                  if (res?.cancelled) {
+                    if (this.wvVisibleTabId === stepOp.tabId) this.wvVisibleTabId = null;
+                    ok = false;
+                    break;
+                  }
                   if (job.doc) job.doc.wvOpened = true;
                 } else {
-                  res = await wvSync(stepOp.tabId, job.rect, true, job.appearance, sleepFn);
-                  if (needsHtmlReopenFromSync(res, stepOp.tabId)) {
-                    res = await openTarget(false);
-                    if (job.doc) job.doc.wvOpened = true;
+                  const pending = job.doc?.wvPendingReval;
+                  if (pending && pending.openSeq === job.doc.wvOpenSeq && pending.rv?.ok && pending.rv?.changed) {
+                    const rv = pending.rv;
+                    if (rv.reopen && rv.url) {
+                      try {
+                        res = await wvOpen(stepOp.tabId, { url: rv.url }, job.rect, true, job.appearance, true, sleepFn, null);
+                        if (!res || res.ok === false) throw new Error(res?.error || "WebView reopen failed");
+                        if (job.doc.wvOpenSeq === pending.openSeq) {
+                          job.doc.wvRemoteUrl = rv.url;
+                          job.doc.wvRemoteSid = rv.sid || "";
+                          job.doc.wvRemoteSha = rv.sha || "";
+                          if (job.doc.wvPendingReval === pending) {
+                            job.doc.wvPendingReval = null;
+                          } else if (job.doc.wvPendingReval) {
+                            // A newer reval event arrived concurrently while reopen was in flight; re-run sync immediately!
+                            ok = false;
+                            this.wvLastSig = "";
+                            if (!this.wvPendingSync) this.wvPendingSync = { ...job, forceOpen: false };
+                          }
+                        }
+                      } catch (reopenErr) {
+                        reloadApplyFailed = true;
+                        job.doc.wvError = String(reopenErr?.message ?? reopenErr);
+                        this.wvLastSig = "";
+                        ok = false;
+                        cx.notify();
+                      }
+                    } else {
+                      res = await wvSync(stepOp.tabId, job.rect, true, job.appearance, sleepFn);
+                      if (needsHtmlReopenFromSync(res, stepOp.tabId)) {
+                        res = await openTarget(false);
+                        if (res?.cancelled) {
+                          if (this.wvVisibleTabId === stepOp.tabId) this.wvVisibleTabId = null;
+                          if (job.doc) job.doc.wvOpened = false;
+                          ok = false;
+                          break;
+                        }
+                        if (job.doc) job.doc.wvOpened = true;
+                      } else {
+                        try {
+                          const reloadRes = await wvAction(stepOp.tabId, "reload", sleepFn);
+                          if (reloadRes && reloadRes.ok === false) throw new Error(reloadRes.error || "WebView reload failed");
+                          if (job.doc.wvOpenSeq === pending.openSeq) {
+                            if (job.doc.wvPendingReval === pending) {
+                              job.doc.wvPendingReval = null;
+                              job.doc.wvRemoteSha = rv.sha || "";
+                            } else if (job.doc.wvPendingReval) {
+                              // Preserve concurrently-arrived newer reopen/reload and apply it on the very next sync loop tick!
+                              ok = false;
+                              this.wvLastSig = "";
+                              if (!this.wvPendingSync) this.wvPendingSync = { ...job, forceOpen: false };
+                            }
+                          }
+                        } catch (reloadErr) {
+                          // Retain wvPendingReval & old wvRemoteSha on reload timeout/failure so next sync retries cleanly!
+                          reloadApplyFailed = true;
+                          job.doc.wvError = String(reloadErr?.message ?? reloadErr);
+                          this.wvLastSig = "";
+                          ok = false;
+                          cx.notify();
+                        }
+                      }
+                    }
+                  } else {
+                    res = await wvSync(stepOp.tabId, job.rect, true, job.appearance, sleepFn);
+                    if (needsHtmlReopenFromSync(res, stepOp.tabId)) {
+                      res = await openTarget(false);
+                      if (res?.cancelled) {
+                        if (this.wvVisibleTabId === stepOp.tabId) this.wvVisibleTabId = null;
+                        if (job.doc) job.doc.wvOpened = false;
+                        ok = false;
+                        break;
+                      }
+                      if (job.doc) job.doc.wvOpened = true;
+                    }
                   }
                 }
-                if (job.doc) {
+                if (job.doc && !reloadApplyFailed) {
                   job.doc.wvError = null;
                   if (Number.isFinite(Number(res?.zoom)) && Number(res.zoom) > 0) {
                     job.doc.wvZoom = Number(res.zoom);
                   }
                 }
-                this.wvLastTabId = stepOp.tabId;
-                this.wvLastHeartbeatAt = Date.now();
+                if (!(this.wvPendingSync && !this.wvPendingSync.visible)) {
+                  this.wvLastTabId = stepOp.tabId;
+                  this.wvVisibleTabId = stepOp.tabId;
+                  this.wvLastHeartbeatAt = Date.now();
+                } else {
+                  // The native view was just shown while a hide arrived concurrently: record wvLastTabId so the
+                  // queued hide job emits `{ op: "hide", tabId }` and immediately hides it on the next loop tick!
+                  this.wvLastTabId = stepOp.tabId;
+                  this.wvVisibleTabId = null;
+                  ok = false;
+                }
               } catch (err) {
                 const msg = String(err?.message ?? err ?? "原生 WebView 渲染失败");
                 console.log(`${MOD}: webview sync failed (${stepOp.tabId}): ${msg}`);
@@ -1361,6 +1565,7 @@ export default class FileEditor extends View {
                   job.doc.wvOpened = false;
                   job.doc.wvError = msg;
                 }
+                if (this.wvVisibleTabId === stepOp.tabId) this.wvVisibleTabId = null;
                 this.wvLastSig = "";
                 ok = false;
                 cx.notify();
@@ -2093,6 +2298,7 @@ export default class FileEditor extends View {
       d.wvTabId = null;
       d.wvOpened = false;
       if (this.wvLastTabId === id) this.wvLastTabId = null;
+      if (this.wvVisibleTabId === id) this.wvVisibleTabId = null;
       wvClose(id);
     }
   }

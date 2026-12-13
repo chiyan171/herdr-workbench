@@ -57,6 +57,7 @@ export function serializeRepoSnap(s) {
   const baseCommits = Array.isArray(s?.baseCommits) && s.baseCommits.length
     ? s.baseCommits.slice()
     : commits.filter((c) => c && c.sha !== "WORK");
+  const loadedWindow = Number(s.loadedWindow ?? s.loadedLimit) || 0;
   return {
     root: s.root,
     on: s.on,
@@ -79,16 +80,147 @@ export function serializeRepoSnap(s) {
     more: s.more,
     paged: s.paged,
     stamp: s.stamp,
+    remoteSig: s.remoteSig || "",
+    shallowSig: s.shallowSig || "",
+    sampledTips: Array.isArray(s.sampledTips) ? s.sampledTips.slice() : [],
+    loadedWindow,
+    loadedLimit: loadedWindow,
+    partialStatus: Boolean(s.partialStatus),
+    partialRefs: Boolean(s.partialRefs),
     stashStamp: s.stashStamp,
     wtStamp: s.wtStamp,
   };
 }
 
+export const DISK_SNAP_MAX_COMMITS = 200;
+export const DISK_SNAP_MAX_BYTES = 180 * 1024;
+
+function utf8JsonBytes(obj) {
+  const s = JSON.stringify(obj);
+  if (typeof Buffer !== "undefined") return Buffer.byteLength(s, "utf8");
+  return new TextEncoder().encode(s).length;
+}
+
+function applyCommitSlice(out, nextCount) {
+  const n = Math.max(0, nextCount);
+  const commits = out.commits.slice(0, n);
+  const baseCommits = commits.filter((c) => c && c.sha !== "WORK");
+  const rows = Array.isArray(out.rows) ? out.rows.slice(0, commits.length) : [];
+  const keepShas = new Set(commits.map((c) => c?.sha));
+  const pillsEntries = Array.isArray(out.pillsEntries)
+    ? out.pillsEntries.filter(([k]) => keepShas.has(k))
+    : [];
+  out.commits = commits;
+  out.baseCommits = baseCommits;
+  out.rows = rows;
+  out.pillsEntries = pillsEntries;
+  out.more = true;
+  out.loadedWindow = baseCommits.length;
+  out.loadedLimit = baseCommits.length;
+}
+
 export function serializeRepoSnapForDisk(s) {
   const snap = serializeRepoSnap(s);
-  const pillsEntries = snap.pills instanceof Map ? [...snap.pills.entries()] : [];
-  const { pills: _p, index: _i, ...rest } = snap;
-  return { ...rest, pillsEntries, ts: Date.now() };
+  const capped = snap.commits.length > DISK_SNAP_MAX_COMMITS;
+  const commits = capped ? snap.commits.slice(0, DISK_SNAP_MAX_COMMITS) : snap.commits.slice();
+  const baseCommits = capped
+    ? commits.filter((c) => c && c.sha !== "WORK")
+    : (snap.baseCommits.length > DISK_SNAP_MAX_COMMITS ? snap.baseCommits.slice(0, DISK_SNAP_MAX_COMMITS) : snap.baseCommits.slice());
+  const rows = capped && Array.isArray(snap.rows)
+    ? snap.rows.slice(0, commits.length)
+    : (Array.isArray(snap.rows) ? snap.rows.slice() : []);
+  const keepShas = capped ? new Set(commits.map((c) => c?.sha)) : null;
+  const pillsEntries = snap.pills instanceof Map
+    ? (keepShas ? [...snap.pills.entries()].filter(([k]) => keepShas.has(k)) : [...snap.pills.entries()])
+    : [];
+  const { pills: _p, index: _i, commits: _c, baseCommits: _b, rows: _r, ...rest } = snap;
+  const exactLoadedWindow = capped
+    ? baseCommits.length
+    : (snap.loadedWindow || baseCommits.length);
+  const out = {
+    ...rest,
+    status: snap.status && typeof snap.status === "object"
+      ? {
+          ...snap.status,
+          staged: Array.isArray(snap.status.staged) ? snap.status.staged.slice() : [],
+          unstaged: Array.isArray(snap.status.unstaged) ? snap.status.unstaged.slice() : [],
+        }
+      : snap.status,
+    stats: snap.stats && typeof snap.stats === "object"
+      ? { staged: { ...(snap.stats.staged ?? {}) }, unstaged: { ...(snap.stats.unstaged ?? {}) } }
+      : { staged: {}, unstaged: {} },
+    heads: Array.isArray(snap.heads) ? snap.heads.slice() : [],
+    remotes: Array.isArray(snap.remotes) ? snap.remotes.slice() : [],
+    tags: Array.isArray(snap.tags) ? snap.tags.slice() : [],
+    stashes: Array.isArray(snap.stashes) ? snap.stashes.slice() : [],
+    worktrees: Array.isArray(snap.worktrees) ? snap.worktrees.slice() : [],
+    sampledTips: Array.isArray(snap.sampledTips) ? snap.sampledTips.slice() : [],
+    commits,
+    baseCommits,
+    rows,
+    more: capped ? true : snap.more,
+    loadedWindow: exactLoadedWindow,
+    loadedLimit: exactLoadedWindow,
+    partialStatus: Boolean(snap.partialStatus),
+    partialRefs: Boolean(snap.partialRefs),
+    pillsEntries,
+    ts: Date.now(),
+  };
+
+  // Enforce hard byte budget (<= 180 KiB) with explicit partial flags so hydration never misleads live state.
+  if (utf8JsonBytes(out) > DISK_SNAP_MAX_BYTES) {
+    // Stage 1: trim commits/rows down to at most 40
+    while (out.commits.length > 40 && utf8JsonBytes(out) > DISK_SNAP_MAX_BYTES) {
+      applyCommitSlice(out, Math.max(40, Math.floor(out.commits.length / 2)));
+    }
+    // Stage 2: drop numstat details
+    if (utf8JsonBytes(out) > DISK_SNAP_MAX_BYTES) {
+      out.stats = { staged: {}, unstaged: {} };
+    }
+    // Stage 3: trim massive status file lists and mark partialStatus=true
+    if (utf8JsonBytes(out) > DISK_SNAP_MAX_BYTES && out.status) {
+      const staged = Array.isArray(out.status.staged) ? out.status.staged : [];
+      const unstaged = Array.isArray(out.status.unstaged) ? out.status.unstaged : [];
+      if (staged.length > 100 || unstaged.length > 100 || utf8JsonBytes(out) > DISK_SNAP_MAX_BYTES) {
+        out.status = {
+          ...out.status,
+          staged: staged.slice(0, 60),
+          unstaged: unstaged.slice(0, 60),
+        };
+        out.partialStatus = true;
+      }
+      if (utf8JsonBytes(out) > DISK_SNAP_MAX_BYTES) {
+        out.status = { ...out.status, staged: [], unstaged: [] };
+        out.partialStatus = true;
+      }
+    }
+    // Stage 4: trim massive refs/stashes/worktrees/tips and mark partialRefs=true + clear stamp/remoteSig!
+    if (utf8JsonBytes(out) > DISK_SNAP_MAX_BYTES) {
+      const curBranch = out.status?.branch;
+      const curHead = curBranch ? out.heads.find((h) => h?.name === curBranch) : null;
+      out.heads = curHead ? [curHead] : out.heads.slice(0, 10);
+      out.remotes = [];
+      out.tags = [];
+      out.stashes = [];
+      out.worktrees = [];
+      out.sampledTips = [];
+      out.partialRefs = true;
+      out.stamp = null;
+      out.remoteSig = "";
+      out.stashStamp = "";
+      out.wtStamp = "";
+    }
+    // Stage 5: final commit trim down to 0 if giant commit subjects still exceed budget
+    while (out.commits.length > 0 && utf8JsonBytes(out) > DISK_SNAP_MAX_BYTES) {
+      applyCommitSlice(out, Math.floor(out.commits.length / 2));
+    }
+    if (utf8JsonBytes(out) > DISK_SNAP_MAX_BYTES) {
+      out.pillsEntries = [];
+      out.heads = [];
+      out.remoteNames = [];
+    }
+  }
+  return out;
 }
 
 export function deserializeRepoSnapFromDisk(raw) {
@@ -100,6 +232,7 @@ export function deserializeRepoSnapFromDisk(raw) {
   const pillsEntries = Array.isArray(raw.pillsEntries)
     ? raw.pillsEntries.filter((pair) => Array.isArray(pair) && pair.length === 2)
     : [];
+  const loadedWindow = Number(raw.loadedWindow ?? raw.loadedLimit) || baseCommits.length || 0;
   return {
     ...raw,
     commits,
@@ -111,6 +244,16 @@ export function deserializeRepoSnapFromDisk(raw) {
     stashes: Array.isArray(raw.stashes) ? raw.stashes : [],
     worktrees: Array.isArray(raw.worktrees) ? raw.worktrees : [],
     remoteNames: Array.isArray(raw.remoteNames) ? raw.remoteNames : [],
+    sampledTips: Array.isArray(raw.sampledTips) ? raw.sampledTips : [],
+    shallowSig: typeof raw.shallowSig === "string" ? raw.shallowSig : "",
+    loadedWindow,
+    loadedLimit: loadedWindow,
+    partialStatus: Boolean(raw.partialStatus),
+    partialRefs: Boolean(raw.partialRefs),
+    stamp: raw.partialRefs ? null : raw.stamp,
+    remoteSig: raw.partialRefs ? "" : (raw.remoteSig || ""),
+    stashStamp: raw.partialRefs ? "" : (raw.stashStamp ?? ""),
+    wtStamp: raw.partialRefs ? "" : (raw.wtStamp ?? ""),
     pills: new Map(pillsEntries),
     index: new Map(commits.map((c, i) => [c?.sha, i]).filter(([k]) => typeof k === "string")),
   };
@@ -145,11 +288,20 @@ export function hydrateRepoSnap(target, snap) {
   target.width = snap.width;
   target.more = snap.more;
   target.paged = snap.paged;
-  target.stamp = snap.stamp;
-  target.stashStamp = snap.stashStamp;
-  target.wtStamp = snap.wtStamp;
-  target.stagedSet = new Set((snap.status?.staged ?? []).map((f) => f.path));
-  target.unstagedSet = new Set((snap.status?.unstaged ?? []).map((f) => f.path));
+  target.partialStatus = Boolean(snap.partialStatus);
+  target.partialRefs = Boolean(snap.partialRefs);
+  target.stamp = target.partialRefs ? null : snap.stamp;
+  target.remoteSig = target.partialRefs ? "" : (snap.remoteSig || "");
+  target.shallowSig = snap.shallowSig || "";
+  target.sampledTips = Array.isArray(snap.sampledTips) ? snap.sampledTips.slice() : [];
+  target.loadedWindow = Number(snap.loadedWindow ?? snap.loadedLimit) || target.baseCommits.length || 0;
+  target.loadedLimit = target.loadedWindow;
+  if (target.loadedWindow > (Number(target.limit) || 0)) target.limit = target.loadedWindow;
+  target.stashStamp = target.partialRefs ? "" : snap.stashStamp;
+  target.wtStamp = target.partialRefs ? "" : snap.wtStamp;
+  // When status was truncated to fit byte budget, do not synthesize misleading complete Sets.
+  target.stagedSet = target.partialStatus ? new Set() : new Set((snap.status?.staged ?? []).map((f) => f.path));
+  target.unstagedSet = target.partialStatus ? new Set() : new Set((snap.status?.unstaged ?? []).map((f) => f.path));
   target.statusRev = (target.statusRev ?? 0) + 1;
   target.refsRev = (target.refsRev ?? 0) + 1;
   target.workPlanCache = null;

@@ -70,13 +70,36 @@ export async function ensureWebViewDaemon(sleepFn = null, forceRefresh = false) 
       const needBuild = await exec("sh", ["-c", '[ -x "$1" ] && [ ! "$2" -nt "$1" ]', "wv-check", bin, src], { timeout: 2000 })
         .then((r) => r.code !== 0, () => true);
       if (needBuild) {
-        const build = await exec("sh", [
-          "-c",
-          'SWIFTC=$(command -v swiftc 2>/dev/null || echo /usr/bin/swiftc); [ -x "$SWIFTC" ] || exit 127; TMP="$1.tmp.$$"; "$SWIFTC" -O "$2" -o "$TMP" -framework AppKit -framework WebKit -framework CoreGraphics -framework Security && mv -f "$TMP" "$1"',
-          "wv-build",
-          bin,
-          src,
-        ], { timeout: 60000 });
+        const recRoot = `${appHome()}/data/herdr-recovery`;
+        const buildSh = `
+SWIFTC=$(command -v swiftc 2>/dev/null || echo /usr/bin/swiftc)
+[ -x "$SWIFTC" ] || exit 127
+[ -f "$2" ] || exit 1
+SRC_SIG=$(cksum "$2" 2>/dev/null || true)
+TMP="$1.tmp.$$"
+"$SWIFTC" -O "$2" -o "$TMP" -framework AppKit -framework WebKit -framework CoreGraphics -framework Security || { rm -f "$TMP"; exit 1; }
+mkdir -p "$3" && chmod 700 "$3" 2>/dev/null || true
+LOCK="$3/.op.lock"
+TOK="$$-$(date +%s)-$RANDOM"
+CAND="$LOCK.cand.$$.$RANDOM"
+(umask 077 && printf '{"pid":%s,"host":"%s","token":"%s"}\\n' "$$" "$(hostname)" "$TOK" > "$CAND")
+if ! ln "$CAND" "$LOCK" 2>/dev/null; then
+  rm -f "$CAND" "$TMP"
+  [ -x "$1" ] && exit 0 || exit 1
+fi
+rm -f "$CAND"
+cleanup_lock() {
+  if grep -q "\\"token\\":\\"$TOK\\"" "$LOCK" 2>/dev/null; then rm -f "$LOCK"; fi
+  rm -f "$TMP"
+}
+trap cleanup_lock EXIT
+if [ ! -f "$2" ] || [ "$(cksum "$2" 2>/dev/null || true)" != "$SRC_SIG" ]; then
+  exit 0
+fi
+if [ ! -x "$1" ] || [ "$2" -nt "$1" ]; then
+  mv -f "$TMP" "$1"
+fi`;
+        const build = await exec("sh", ["-c", buildSh, "wv-build", bin, src, recRoot], { timeout: 60000 });
         if (build.code !== 0) throw new Error(build.stderr?.trim() || "Failed to compile native WKWebView host");
       }
       await exec("sh", [

@@ -717,8 +717,16 @@ test("DV10 [LOK-PERSISTENT-CONVERTER]: herdr-loconvert compiles, stays alive acr
     const q = await send({ id: 5, op: "quit" });
     assert.equal(q.ok, true);
   } finally {
-    try { child?.kill(); } catch {}
-    fs.rmSync(tmp, { recursive: true, force: true });
+    if (child && child.exitCode === null) {
+      const exited = new Promise((res) => child.once("exit", res));
+      try { child.kill("SIGTERM"); } catch {}
+      await Promise.race([exited, new Promise((res) => setTimeout(res, 1500))]);
+      if (child.exitCode === null) {
+        try { child.kill("SIGKILL"); } catch {}
+        await Promise.race([exited, new Promise((res) => setTimeout(res, 500))]);
+      }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

@@ -325,6 +325,12 @@ function dirBytesSync(p) {
   return total;
 }
 
+export function trashBatchTimestampMs(name, absPath) {
+  const parsed = Number(name);
+  if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  try { return fs.lstatSync(absPath).mtimeMs; } catch { return 0; }
+}
+
 export function pruneTrashDir(trashBase, {
   now = Date.now(),
   maxAgeMs = TRASH_MAX_AGE_MS,
@@ -335,10 +341,9 @@ export function pruneTrashDir(trashBase, {
   const batches = [];
   for (const name of fs.readdirSync(trashBase)) {
     const abs = path.join(trashBase, name);
-    let ts = Number(name);
     try {
-      const st = fs.statSync(abs);
-      if (!Number.isFinite(ts) || ts <= 0) ts = st.mtimeMs;
+      fs.statSync(abs);
+      const ts = trashBatchTimestampMs(name, abs);
       batches.push({ name, abs, ts, bytes: dirBytesSync(abs) });
     } catch {}
   }
@@ -513,6 +518,11 @@ export async function applySessionOp({
         if (!fs.existsSync(entry.from)) fs.renameSync(entry.to, entry.from);
       } catch {}
     }
+  }
+
+  if (action === "prune") {
+    const pruned = pruneTrashDir(trashBase, { now });
+    return { ok: true, action: "prune", ...pruned };
   }
 
   writeJsonAtomic(overridesPath, ov);

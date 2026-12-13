@@ -135,22 +135,29 @@ export function classifyTarget(raw, { cwd = "", baseFile = "", machine = null, h
   return classifyPath(resolved, { line: place.line, col: place.col, machine });
 }
 
+const TRAILING_PUNCT = new Set([".", ",", ":", ";", "!", "?", "*"]);
+function trimTrailingPunctEnd(s, end) {
+  while (end > 0 && TRAILING_PUNCT.has(s[end - 1])) end--;
+  return end;
+}
+
 function trimBalanced(token) {
-  let s = token.replace(/[.,:;!?*]+$/, "");
+  let end = trimTrailingPunctEnd(token, token.length);
   const balance = { ")": 0, "]": 0, "}": 0 };
   const closes = { "(": ")", "[": "]", "{": "}" };
-  if (/[)\]}]/.test(s)) {
-    for (let i = 0; i < s.length; i++) {
-      const ch = s[i];
-      if (Object.hasOwn(balance, ch)) balance[ch]--;
-      else if (Object.hasOwn(closes, ch)) balance[closes[ch]]++;
-    }
-    while (s.length > 0 && balance[s[s.length - 1]] < 0) {
-      balance[s[s.length - 1]]++;
-      s = s.slice(0, -1).replace(/[.,:;!?*]+$/, "");
+  let hasClose = false;
+  for (let i = 0; i < end; i++) {
+    const ch = token[i];
+    if (Object.hasOwn(balance, ch)) { balance[ch]--; hasClose = true; }
+    else if (Object.hasOwn(closes, ch)) balance[closes[ch]]++;
+  }
+  if (hasClose) {
+    while (end > 0 && balance[token[end - 1]] < 0) {
+      balance[token[end - 1]]++;
+      end = trimTrailingPunctEnd(token, end - 1);
     }
   }
-  return s;
+  return end === token.length ? token : token.slice(0, end);
 }
 
 const isKnownPath = (p) => DOCVIEW_EXT.test(p) || HTML_EXT.test(p) || EXTERNAL_ONLY_EXT.test(p) || KNOWN_TEXT_EXT.test(p);
@@ -252,33 +259,132 @@ export function* scanLinks(text) {
 }
 
 // Strict O(N) deterministic scanner for protected Markdown spans:
-// inline backticks, <autolinks>, and [label](dest) / [label][ref] / [label].
-// Zero nested-quantifier regexes -> mathematically immune to ReDoS.
+// inline backticks (pre-indexed by run length), <autolinks>, and [label](dest "title") / [label][ref] / [label].
+// Zero nested-quantifier regexes & monotonic failure cursors -> mathematically O(N) on all inputs.
 function findProtectedSpans(line) {
   const spans = [];
   const n = line.length;
-  const unclosedTickLens = new Set();
+  // Pre-index all backtick runs by exact length in a single O(N) pass so varying unclosed runs never rescan.
+  let tickPosByLen = null;
+  let tickCursorByLen = null;
+  if (line.includes("`")) {
+    tickPosByLen = new Map();
+    tickCursorByLen = new Map();
+    let p = 0;
+    while (p < n) {
+      if (line[p] === "`") {
+        let run = 1;
+        while (p + run < n && line[p + run] === "`") run++;
+        let arr = tickPosByLen.get(run);
+        if (!arr) { arr = []; tickPosByLen.set(run, arr); }
+        arr.push(p);
+        p += run;
+      } else {
+        p++;
+      }
+    }
+  }
+  const matchBacktickFrom = (start) => {
+    let ticks = 1;
+    while (start + ticks < n && line[start + ticks] === "`") ticks++;
+    const list = tickPosByLen?.get(ticks);
+    if (!list) return { found: -1, ticks };
+    let c = tickCursorByLen.get(ticks) || 0;
+    while (c < list.length && list[c] <= start) c++;
+    tickCursorByLen.set(ticks, c);
+    return c < list.length ? { found: list[c] + ticks, ticks } : { found: -1, ticks };
+  };
+
+  let noCloseBracketFrom = n + 1;
+  let noCloseDQuoteFrom = n + 1;
+  let noCloseSQuoteFrom = n + 1;
+  const lastCloseParen = line.lastIndexOf(")");
+
+  // Parse Markdown link `(` dest [ws title] `)` starting at `openIdx` (where line[openIdx] === "(").
+  // CommonMark §6.3 caps balanced parens in destination at 32 -> strictly O(1) bail on pathological `(` floods.
+  const matchLinkDestAndTitle = (openIdx) => {
+    if (openIdx >= lastCloseParen) return -1;
+    let k = openIdx + 1;
+    while (k < n && (line[k] === " " || line[k] === "\t")) k++;
+    if (k >= n) return -1;
+    if (line[k] === ")") return k + 1;
+    // Destination: either `<...>` or balanced-paren non-whitespace token (depth <= 32).
+    if (line[k] === "<") {
+      k++;
+      while (k < n && line[k] !== ">" && line[k] !== "<" && line[k] !== "\n") {
+        if (line[k] === "\\" && k + 1 < n) k += 2;
+        else k++;
+      }
+      if (k >= n || line[k] !== ">") return -1;
+      k++;
+    } else {
+      let depth = 0;
+      while (k < n) {
+        const c = line[k];
+        if (c === "\\" && k + 1 < n) { k += 2; continue; }
+        if (c === " " || c === "\t" || c === "\r" || c === "\n") break;
+        if (c === "(") {
+          depth++;
+          if (depth > 32) return -1;
+          k++;
+        } else if (c === ")") {
+          if (depth === 0) return k + 1;
+          depth--;
+          k++;
+        } else {
+          k++;
+        }
+      }
+      if (depth !== 0) return -1;
+    }
+    const wsStart = k;
+    while (k < n && (line[k] === " " || line[k] === "\t")) k++;
+    if (k >= n) return -1;
+    if (line[k] === ")") return k + 1;
+    // Optional title requires separating whitespace after destination.
+    if (k === wsStart) return -1;
+    const q = line[k];
+    if (q === '"' || q === "'") {
+      const noClose = q === '"' ? noCloseDQuoteFrom : noCloseSQuoteFrom;
+      if (k >= noClose) return -1;
+      let t = k + 1;
+      while (t < n && line[t] !== q) {
+        if (line[t] === "\\" && t + 1 < n) t += 2;
+        else t++;
+      }
+      if (t >= n) {
+        if (q === '"') noCloseDQuoteFrom = Math.min(noCloseDQuoteFrom, k);
+        else noCloseSQuoteFrom = Math.min(noCloseSQuoteFrom, k);
+        return -1;
+      }
+      k = t + 1;
+    } else if (q === "(") {
+      let t = k + 1;
+      let tDepth = 1;
+      while (t < n && tDepth > 0) {
+        if (line[t] === "\\" && t + 1 < n) { t += 2; continue; }
+        if (line[t] === "(") { tDepth++; if (tDepth > 32) return -1; }
+        else if (line[t] === ")") tDepth--;
+        t++;
+      }
+      if (tDepth !== 0) return -1;
+      k = t;
+    } else {
+      return -1;
+    }
+    while (k < n && (line[k] === " " || line[k] === "\t")) k++;
+    return k < n && line[k] === ")" ? k + 1 : -1;
+  };
+
   let i = 0;
   while (i < n) {
     const ch = line[i];
     if (ch === "`") {
-      let ticks = 1;
-      while (i + ticks < n && line[i + ticks] === "`") ticks++;
-      if (unclosedTickLens.has(ticks)) { i += ticks; continue; }
-      let j = i + ticks, found = -1;
-      while (j < n) {
-        const pos = line.indexOf("`", j);
-        if (pos < 0) break;
-        let run = 1;
-        while (pos + run < n && line[pos + run] === "`") run++;
-        if (run === ticks) { found = pos + run; break; }
-        j = pos + run;
-      }
+      const { found, ticks } = matchBacktickFrom(i);
       if (found > 0) {
         spans.push([i, found]);
         i = found;
       } else {
-        unclosedTickLens.add(ticks);
         i += ticks;
       }
     } else if (ch === "<") {
@@ -293,25 +399,25 @@ function findProtectedSpans(line) {
     } else if (ch === "[") {
       let j = i + 1;
       while (j < n && line[j] !== "]" && line[j] !== "[") {
-        if (line[j] === "\\" && j + 1 < n) j += 2;
-        else j++;
+        if (line[j] === "\\" && j + 1 < n) {
+          j += 2;
+        } else if (line[j] === "`") {
+          const { found, ticks } = matchBacktickFrom(j);
+          j = found > 0 ? found : j + ticks;
+        } else {
+          j++;
+        }
       }
       if (j < n && line[j] === "]") {
         let end = j + 1;
         if (end < n && line[end] === "(") {
-          let k = end + 1, depth = 1;
-          while (k < n && depth > 0) {
-            const c = line[k];
-            if (c === "\\" && k + 1 < n) { k += 2; continue; }
-            if (c === "(") depth++;
-            else if (c === ")") depth--;
-            k++;
-          }
-          if (depth === 0) end = k;
-        } else if (end < n && line[end] === "[") {
+          const matchedEnd = matchLinkDestAndTitle(end);
+          if (matchedEnd > 0) end = matchedEnd;
+        } else if (end < n && line[end] === "[" && end < noCloseBracketFrom) {
           let k = end + 1;
           while (k < n && line[k] !== "]" && line[k] !== "[") k++;
           if (k < n && line[k] === "]") end = k + 1;
+          else if (k === n) noCloseBracketFrom = end;
         }
         spans.push([i, end]);
         i = end;

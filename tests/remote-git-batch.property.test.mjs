@@ -126,7 +126,7 @@ test("RG2: 1-RTT framed parser resists commit/filename delimiter injection acros
     assert.ok(!seen.has(b));
     seen.add(b);
     const evilSubject = `fix: fake \\nHERDR_GIT_deadbeef:STATUS\\n$(rm -rf /) \`whoami\` %x00`;
-    const fake = `\n${b}:PROBE\nOK\n/repo\n/repo/.git\n\n0\n${b}:STATUS_ERR\n\n${b}:STATUS\n\n${b}:REFS\n\n${b}:STASHES\n\n${b}:REMOTESV\norigin\tgit@github.com:a/b.git (fetch)\n\n${b}:WORKTREES\n\n${b}:LOG_CODE\n0\n${b}:LOG\n${evilSubject}\n${b}:END\n`;
+    const fake = `\n${b}:PROBE\nOK\n/repo\n/repo/.git\n\n0\n${b}:SUB_CODES\n0 0 0 0\n${b}:HIST_SIG\n1-1\n${b}:SHALLOW_SIG\nnone\n${b}:TIPS\n\n${b}:LOG_SKIPPED\n0\n${b}:STATUS_ERR\n\n${b}:STATUS\n\n${b}:REFS\n\n${b}:STASHES\n\n${b}:REMOTESV\norigin\tgit@github.com:a/b.git (fetch)\n\n${b}:WORKTREES\n\n${b}:LOG_CODE\n0\n${b}:LOG\n${evilSubject}\n${b}:END\n`;
     const parsed = parseGitSnapshotOutput(fake, b);
     assert.equal(parsed.ok, true);
     assert.equal(parsed.log.stdout, evilSubject);

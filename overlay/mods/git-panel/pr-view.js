@@ -7,7 +7,8 @@ import {
 import { appHome, exec, notify, panes, run, spaces, shared, setShared, window as app } from "herdr";
 import {
   extractForgeAttachments, filterForgeItems, filterForgeRepos, formatShortAge,
-  normalizeForgeMarkdown, resolveForgeRepoTarget, resolveSelectedItem, shortRepoName,
+  normalizeForgeMarkdown, resolveForgeRepoTarget, resolveSelectedItem,
+  resolveVerifiedRemote, shortRepoName,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";
@@ -273,10 +274,22 @@ export class ForgeController {
     });
   }
 
+  ctxToken(ctx, repo = "") {
+    const cfgEp = forge.getConfigEpoch();
+    return `${this.workspaceGen ?? 0}\0${ctx?.root ?? ""}\0${ctx?.on ?? ""}\0${repo || ""}\0${this.state}\0${cfgEp}`;
+  }
+
   ensureLoaded(ctx, cx) {
     this.lastCtx = ctx;
-    if (ctx?.root && ctx.root !== this.lastWorkspaceRoot) {
-      this.lastWorkspaceRoot = ctx.root;
+    const rootNow = ctx?.root || "";
+    const onNow = ctx?.on ?? null;
+    if (rootNow !== (this.lastWorkspaceRoot || "") || onNow !== (this.lastWorkspaceOn ?? null)) {
+      this.workspaceGen = (this.workspaceGen ?? 0) + 1;
+      this.loadGen++;
+      this.detailGen++;
+      this.meGen = (this.meGen ?? 0) + 1;
+      this.lastWorkspaceRoot = rootNow;
+      this.lastWorkspaceOn = onNow;
       this.repoMode = "current";
       this.explicitCurrent = false;
       this.selectedRepo = "";
@@ -290,6 +303,7 @@ export class ForgeController {
       this.detail = null;
       this.diffPreview = "";
       this.loadedKey = "";
+      this.me = "";
     }
     if (!this.cfgLoaded) {
       this.cfgLoaded = true;
@@ -303,10 +317,12 @@ export class ForgeController {
     }
     const target = this.repoTarget(ctx);
     const repo = target.repo;
-    const key = `${ctx?.root ?? ""}\0${ctx?.on ?? ""}\0${this.repoMode}\0${this.explicitCurrent ? 1 : 0}\0${repo}\0${this.state}`;
+    const key = `${ctx?.root ?? ""}\0${ctx?.on ?? ""}\0${this.repoMode}\0${this.explicitCurrent ? 1 : 0}\0${repo}\0${this.state}\0${forge.getConfigEpoch()}`;
     if (this.loadedKey === key) return;
     this.loadedKey = key;
-    if (target.missingCurrent) {
+    if (!ctx?.root || target.missingCurrent) {
+      this.loadGen++;
+      this.detailGen++;
       this.items = [];
       this.selectedKey = null;
       this.detail = null;
@@ -318,10 +334,20 @@ export class ForgeController {
   }
 
   load(ctx, cx, { force = false, fromRender = false } = {}) {
-    if (!ctx?.root) return;
+    if (!ctx?.root) {
+      this.loadGen++;
+      this.detailGen++;
+      this.items = [];
+      this.selectedKey = null;
+      this.detail = null;
+      this.loading = false;
+      return;
+    }
     this.lastCtx = ctx;
     const target = this.repoTarget(ctx);
     if (target.missingCurrent) {
+      this.loadGen++;
+      this.detailGen++;
       this.items = [];
       this.selectedKey = null;
       this.detail = null;
@@ -332,6 +358,7 @@ export class ForgeController {
     }
     const repo = target.repo;
     const label = this.provider === "gitlab" ? "GitLab MR" : "GitHub PR";
+    const startToken = this.ctxToken(ctx, repo);
     // Instant <1ms SWR paint from RAM/disk cache before network fetch!
     const cachedList = forge.peekCached(forge.listCacheKey(this.provider, { on: ctx.on, repo, state: this.state }));
     if (Array.isArray(cachedList)) {
@@ -349,7 +376,7 @@ export class ForgeController {
         }
       }
     }
-    const cachedMe = forge.peekCached(`me:${this.provider}:${ctx.on ?? ""}`);
+    const cachedMe = forge.peekCached(forge.meCacheKey(this.provider, { on: ctx.on }));
     if (cachedMe) this.me = cachedMe;
     const cachedRepos = forge.peekCached(forge.reposCacheKey(this.provider, { on: ctx.on }));
     if (Array.isArray(cachedRepos) && !this.repos.length) this.repos = cachedRepos;
@@ -359,12 +386,17 @@ export class ForgeController {
     this.error = null;
     const gen = ++this.loadGen;
     if (!fromRender) cx.notify();
-    // Non-blocking readMe (never delays PR/MR list rendering!)
-    if (!this.me) {
+    // Non-blocking readMe bound to meGen + configEpoch (never lets stale Account A overwrite Account B!)
+    if (!this.me || force) {
+      const mGen = ++this.meGen;
+      const startCfgEp = forge.getConfigEpoch();
       cx.spawn(async (cx) => {
         if (fromRender) await cx.sleep(0);
-        const me = await forge.readMe(this.provider, { cwd: ctx.root, on: ctx.on }).catch(() => "");
-        if (me && me !== this.me) { this.me = me; cx.notify(); }
+        const me = await forge.readMe(this.provider, { cwd: ctx.root, on: ctx.on, force }).catch(() => "");
+        if (this.meGen === mGen && forge.getConfigEpoch() === startCfgEp && me && me !== this.me) {
+          this.me = me;
+          cx.notify();
+        }
       });
     }
     cx.spawn(async (cx) => {
@@ -379,7 +411,7 @@ export class ForgeController {
       let changed = !hadItems || force;
       try {
         const items = await forge.listItems(this.provider, { cwd: ctx.root, on: ctx.on, repo, state: this.state, force });
-        if (this.loadGen !== gen) return;
+        if (this.loadGen !== gen || this.ctxToken(this.lastCtx, this.repoTarget(this.lastCtx).repo) !== startToken) return;
         const nextFp = items.map((x) => `${x.key}:${x.updatedAt}:${x.state}:${x.commentsCount || 0}`).join("|");
         if (nextFp !== prevFp) changed = true;
         this.items = items;
@@ -392,7 +424,7 @@ export class ForgeController {
         if (!this.selectedKey && items.length > 0) { this.selectedKey = items[0].key; changed = true; }
         if (this.selectedKey && (changed || !this.detail)) this.loadDetail(ctx, this.selectedKey, cx, { force });
       } catch (e) {
-        if (this.loadGen !== gen) return;
+        if (this.loadGen !== gen || this.ctxToken(this.lastCtx, this.repoTarget(this.lastCtx).repo) !== startToken) return;
         this.error = { kind: e?.kind || "error", message: String(e?.message ?? e) };
         changed = true;
         if (force) notify({ title: `加载 ${label} 失败`, body: this.error.message, level: "warning" });
@@ -635,15 +667,20 @@ export class ForgeController {
 
   runAction(ctx, label, fn, cx, { reloadList = false, reloadDetail = false, refreshGit = false } = {}) {
     if (this.busy) return;
+    const startToken = this.ctxToken(ctx, this.repoTarget(ctx).repo);
+    const startSel = this.selectedKey;
     this.busy = label;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
         await fn();
         notify({ title: `${label} 成功`, level: "info", timeout: 2200 });
-        if (reloadList) this.load(ctx, cx, { force: true });
-        else if (reloadDetail && this.selectedKey) this.loadDetail(ctx, this.selectedKey, cx, { force: true });
-        if (refreshGit) ctx.onGitChanged?.(cx);
+        const sameCtx = this.ctxToken(this.lastCtx, this.repoTarget(this.lastCtx).repo) === startToken;
+        if (sameCtx) {
+          if (reloadList) this.load(ctx, cx, { force: true });
+          else if (reloadDetail && this.selectedKey && this.selectedKey === startSel) this.loadDetail(ctx, this.selectedKey, cx, { force: true });
+          if (refreshGit) ctx.onGitChanged?.(cx);
+        }
       } catch (e) {
         notify({ title: `${label} 失败`, body: String(e?.message ?? e), level: "error" });
       } finally {
@@ -1025,10 +1062,10 @@ export class ForgeController {
           // Action toolbar
           .child(h_flex().gap(4).flex_wrap()
             .child((() => {
-              const curRemoteSpec = (isGl ? ctx?.remotes?.gitlab : ctx?.remotes?.github)?.spec || "";
-              const sameRepo = !itemRepo || !curRemoteSpec || itemRepo.toLowerCase() === curRemoteSpec.toLowerCase();
+              const verifiedFetch = resolveVerifiedRemote(ctx?.remotes, this.provider, itemRepo, { direction: "fetch" });
+              const sameRepo = Boolean(verifiedFetch);
               return actBtn(`fg-co-${it.key}`, "Checkout", (cx) => this.runAction(ctx, "Checkout", () => forge.checkoutItem(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo }), cx, { refreshGit: true }), { off: !sameRepo })
-                .tooltip(sameRepo ? `检出 ${kindName} 分支到本地工作区` : `此 ${kindName} 属于 ${shortRepoName(itemRepo)}，与当前工作区远端不一致`);
+                .tooltip(sameRepo ? `检出 ${kindName} 分支到本地工作区 (${verifiedFetch})` : `此 ${kindName} 属于 ${shortRepoName(itemRepo)}，与当前工作区 fetch 远端不一致`);
             })())
             .child(actBtn(`fg-wt-${it.key}`, "Worktree 打开", () => {
               setShared("agent-orchestrator.open", {

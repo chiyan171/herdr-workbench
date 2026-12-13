@@ -103,6 +103,66 @@ const atomicWrite = async (dst, data) => {
   await fsp.rename(tmp, dst);
 };
 
+function tryAcquireRecoveryLockForPublish() {
+  if (path.basename(path.dirname(dataRoot)) !== "data") return { acquired: false, bypass: true };
+  const herdrHome = path.resolve(dataRoot, "../..");
+  const recRoot = path.join(herdrHome, "data", "herdr-recovery");
+  const lockPath = path.join(recRoot, ".op.lock");
+  const token = `${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
+  const payload = JSON.stringify({ pid: process.pid, host: os.hostname(), token, createdAt: new Date().toISOString() }) + "\n";
+  const candPath = `${lockPath}.cand.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+  try {
+    fs.mkdirSync(recRoot, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(recRoot, 0o700); } catch {}
+    fs.writeFileSync(candPath, payload, { encoding: "utf8", mode: 0o600 });
+    try { fs.chmodSync(candPath, 0o600); } catch {}
+    try {
+      fs.linkSync(candPath, lockPath);
+      return { acquired: true, lockPath, token };
+    } catch (e) {
+      if (e?.code === "EEXIST") return { acquired: false, busy: true };
+      throw e;
+    }
+  } catch {
+    return { acquired: false, busy: true };
+  } finally {
+    try { fs.unlinkSync(candPath); } catch {}
+  }
+}
+
+function releaseRecoveryLock(lock) {
+  if (!lock?.acquired || !lock.lockPath) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(lock.lockPath, "utf8"));
+    if (raw?.token === lock.token) fs.unlinkSync(lock.lockPath);
+  } catch {}
+}
+
+async function publishCompiledBinary(tmpPath, dstBin, srcFile) {
+  const lock = tryAcquireRecoveryLockForPublish();
+  if (!lock.acquired && !lock.bypass) {
+    await fsp.rm(tmpPath, { force: true }).catch(() => {});
+    return false;
+  }
+  try {
+    if (!exists(srcFile)) {
+      await fsp.rm(tmpPath, { force: true }).catch(() => {});
+      return false;
+    }
+    try {
+      fs.accessSync(dstBin, fs.constants.X_OK);
+      if (fs.statSync(srcFile).mtimeMs <= fs.statSync(dstBin).mtimeMs + 1000) {
+        await fsp.rm(tmpPath, { force: true }).catch(() => {});
+        return true;
+      }
+    } catch {}
+    await fsp.rename(tmpPath, dstBin);
+    return true;
+  } finally {
+    releaseRecoveryLock(lock);
+  }
+}
+
 // MARK: - Deduplication
 
 const inFlight = new Map();
@@ -138,16 +198,17 @@ class NativeRenderer {
   ensureCompiledBackground() {
     if (this.disabled || this.hasBinary() || !SWIFTC || !exists(nativeSrc) || this.compilePromise) return;
     this.compilePromise = (async () => {
+      const tmp = `${nativeBin}.tmp.${process.pid}`;
       try {
         await fsp.mkdir(dataRoot, { recursive: true });
-        const tmp = `${nativeBin}.tmp.${process.pid}`;
         await execFileAsync(SWIFTC, [
           "-O", nativeSrc, "-o", tmp,
           "-framework", "CoreGraphics", "-framework", "ImageIO",
           "-framework", "UniformTypeIdentifiers", "-framework", "QuickLookThumbnailing",
         ], { timeout: 30000 });
-        await fsp.rename(tmp, nativeBin);
+        await publishCompiledBinary(tmp, nativeBin, nativeSrc);
       } catch {
+        await fsp.rm(tmp, { force: true }).catch(() => {});
         this.disabled = true;
       } finally {
         this.compilePromise = null;
@@ -183,7 +244,10 @@ class NativeRenderer {
           } catch {}
         }
       });
+      let deadHandled = false;
       const onDead = () => {
+        if (deadHandled) return;
+        deadHandled = true;
         if (this.proc === child) this.proc = null;
         for (const [id, entry] of this.pending) {
           clearTimeout(entry.timer);
@@ -191,6 +255,7 @@ class NativeRenderer {
           this.pending.delete(id);
         }
       };
+      child.stdin?.on?.("error", onDead);
       child.on("exit", onDead);
       child.on("error", onDead);
       return true;
@@ -210,7 +275,13 @@ class NativeRenderer {
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
-        this.proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+        this.proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`, (err) => {
+          if (err && this.pending.has(id)) {
+            this.pending.delete(id);
+            clearTimeout(timer);
+            reject(err);
+          }
+        });
       } catch (e) {
         this.pending.delete(id);
         clearTimeout(timer);
@@ -221,7 +292,7 @@ class NativeRenderer {
 
   close() {
     if (this.proc && !this.proc.killed) {
-      try { this.proc.stdin.write('{"op":"quit"}\n'); } catch {}
+      try { this.proc.stdin.write('{"op":"quit"}\n', () => {}); } catch {}
       try { this.proc.kill("SIGTERM"); } catch {}
     }
     this.proc = null;
@@ -244,21 +315,21 @@ const LOK_CIRCUIT_COOLDOWN_MS = 300000;
 class LokConverter {
   constructor() {
     this.proc = null;
-    this.buf = "";
     this.seq = 0;
     this.ready = false;
     this.readyPromise = null;
     this.readyResolve = null;
     this.warmed = false;
     this.compilePromise = null;
-    this.activeReq = null; // { id, resolve, reject, timer }
+    this.spawnPromise = null;
+    this.lastExitPromise = Promise.resolve();
+    this.activeReq = null; // { id, child, resolve, reject, timer }
     this.interactiveQueue = [];
     this.prewarmQueue = [];
     this.closed = false;
     this.convertCount = 0;
     this.crashTimestamps = [];
     this.circuitOpenUntil = 0;
-    this.intentionalExit = false;
     this.recycling = false;
     this.disabled = !LO_FRAMEWORKS || process.env.DOCVIEW_NO_LOK === "1";
   }
@@ -283,14 +354,15 @@ class LokConverter {
   ensureCompiledBackground() {
     if (this.disabled || this.hasBinary() || !CLANG || !exists(lokSrc) || this.compilePromise) return;
     this.compilePromise = (async () => {
+      const tmp = `${lokBin}.tmp.${process.pid}`;
       try {
         await fsp.mkdir(dataRoot, { recursive: true });
-        const tmp = `${lokBin}.tmp.${process.pid}`;
         await execFileAsync(CLANG, ["-O2", lokSrc, "-o", tmp, "-ldl"], { timeout: 30000 });
         if (this.closed) { await fsp.rm(tmp, { force: true }).catch(() => {}); return; }
-        await fsp.rename(tmp, lokBin);
-        if (!this.closed) this.spawnWorker().catch(() => {});
+        const published = await publishCompiledBinary(tmp, lokBin, lokSrc);
+        if (published && !this.closed) this.spawnWorker().catch(() => {});
       } catch {
+        await fsp.rm(tmp, { force: true }).catch(() => {});
         this.disabled = true;
       } finally {
         this.compilePromise = null;
@@ -301,92 +373,114 @@ class LokConverter {
   async spawnWorker() {
     if (this.disabled || this.closed || this.isCircuitOpen()) return false;
     if (this.proc && !this.proc.killed && this.proc.exitCode === null) return true;
+    if (this.spawnPromise) return this.spawnPromise;
     if (!this.hasBinary()) {
       this.ensureCompiledBackground();
       return false;
     }
-    try {
-      await ensureLoSetup();
-      const lokProf = path.join(loDir, "lok-prof");
-      const lokUser = path.join(lokProf, "user");
-      await fsp.mkdir(lokUser, { recursive: true });
-      const reg = path.join(lokUser, "registrymodifications.xcu");
-      if (needsRegistryWrite(await fsp.readFile(reg, "utf8").catch(() => ""))) await fsp.writeFile(reg, CJK_LOCALE);
-      await fsp.rm(path.join(lokProf, ".lock"), { force: true }).catch(() => {});
-      const env = { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", FONTCONFIG_FILE: loFonts };
-      const child = spawn(lokBin, [LO_FRAMEWORKS, `file://${lokProf}`], { stdio: ["pipe", "pipe", "ignore"], env });
-      this.proc = child;
-      this.buf = "";
-      this.ready = false;
-      this.warmed = false;
-      this.readyPromise = new Promise((resolve) => { this.readyResolve = resolve; });
+    this.spawnPromise = (async () => {
+      try {
+        // Wait for any previous worker using lok-prof to exit cleanly before spawning a replacement.
+        await this.lastExitPromise.catch(() => {});
+        if (this.disabled || this.closed || this.isCircuitOpen()) return false;
+        if (this.proc && !this.proc.killed && this.proc.exitCode === null) return true;
+        await ensureLoSetup();
+        if (this.disabled || this.closed || this.isCircuitOpen()) return false;
+        const lokProf = path.join(loDir, "lok-prof");
+        const lokUser = path.join(lokProf, "user");
+        await fsp.mkdir(lokUser, { recursive: true });
+        const reg = path.join(lokUser, "registrymodifications.xcu");
+        if (needsRegistryWrite(await fsp.readFile(reg, "utf8").catch(() => ""))) await fsp.writeFile(reg, CJK_LOCALE);
+        await fsp.rm(path.join(lokProf, ".lock"), { force: true }).catch(() => {});
+        if (this.disabled || this.closed || this.isCircuitOpen()) return false;
+        const env = { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", FONTCONFIG_FILE: loFonts };
+        const child = spawn(lokBin, [LO_FRAMEWORKS, `file://${lokProf}`], { stdio: ["pipe", "pipe", "ignore"], env });
+        child._intentionalExit = false;
+        this.proc = child;
+        this.ready = false;
+        this.warmed = false;
+        this.readyPromise = new Promise((resolve) => { this.readyResolve = resolve; });
+        let resolveExit;
+        this.lastExitPromise = new Promise((resolve) => { resolveExit = resolve; });
+        let childBuf = "";
 
-      child.stdout.on("data", (chunk) => {
-        this.buf += chunk.toString("utf8");
-        let idx;
-        while ((idx = this.buf.indexOf("\n")) >= 0) {
-          const line = this.buf.slice(0, idx);
-          this.buf = this.buf.slice(idx + 1);
-          if (!line.trim()) continue;
-          try {
-            const msg = JSON.parse(line);
-            if (typeof msg.ready === "boolean") {
-              this.ready = msg.ready;
-              const r = this.readyResolve;
-              this.readyResolve = null;
-              r?.(this.ready);
-              if (this.ready) {
-                this.pump();
-                this.scheduleWarmup();
+        child.stdout.on("data", (chunk) => {
+          if (this.proc !== child) return;
+          childBuf += chunk.toString("utf8");
+          let idx;
+          while ((idx = childBuf.indexOf("\n")) >= 0) {
+            const line = childBuf.slice(0, idx);
+            childBuf = childBuf.slice(idx + 1);
+            if (!line.trim()) continue;
+            try {
+              const msg = JSON.parse(line);
+              if (this.proc !== child) return;
+              if (typeof msg.ready === "boolean") {
+                this.ready = msg.ready;
+                const r = this.readyResolve;
+                this.readyResolve = null;
+                r?.(this.ready);
+                if (this.ready) {
+                  this.pump();
+                  this.scheduleWarmup();
+                }
+                continue;
               }
-              continue;
-            }
-            if (this.activeReq && msg.id === this.activeReq.id) {
-              const cur = this.activeReq;
-              this.activeReq = null;
-              clearTimeout(cur.timer);
-              cur.resolve(msg);
-              this.pump();
-            }
-          } catch {}
-        }
-      });
-
-      const onDead = () => {
-        const expected = this.intentionalExit || this.closed;
-        this.intentionalExit = false;
-        if (this.proc === child) {
-          this.proc = null;
-          this.ready = false;
-          const r = this.readyResolve;
-          this.readyResolve = null;
-          r?.(false);
-        }
-        if (!expected) {
-          const now = Date.now();
-          this.crashTimestamps = this.crashTimestamps.filter((ts) => now - ts < LOK_CRASH_WINDOW_MS);
-          this.crashTimestamps.push(now);
-          if (this.crashTimestamps.length >= LOK_CRASH_LIMIT) {
-            this.circuitOpenUntil = now + LOK_CIRCUIT_COOLDOWN_MS;
+              if (this.activeReq && this.activeReq.child === child && msg.id === this.activeReq.id) {
+                const cur = this.activeReq;
+                this.activeReq = null;
+                clearTimeout(cur.timer);
+                cur.resolve(msg);
+                this.pump();
+              }
+            } catch {}
           }
-        }
-        if (this.activeReq) {
-          const cur = this.activeReq;
-          this.activeReq = null;
-          clearTimeout(cur.timer);
-          cur.reject(new Error("LibreOfficeKit worker exited"));
-        }
-        while (this.interactiveQueue.length) this.interactiveQueue.pop().reject(new Error("LibreOfficeKit worker exited"));
-        while (this.prewarmQueue.length) this.prewarmQueue.shift().reject(new Error("LibreOfficeKit worker exited"));
-      };
-      child.on("exit", onDead);
-      child.on("error", onDead);
-      return true;
-    } catch {
-      this.proc = null;
-      this.ready = false;
-      return false;
-    }
+        });
+
+        let deadHandled = false;
+        const onDead = () => {
+          if (deadHandled) return;
+          deadHandled = true;
+          resolveExit?.();
+          const expected = Boolean(child._intentionalExit || this.closed);
+          const wasCurrent = this.proc === child;
+          if (wasCurrent) {
+            this.proc = null;
+            this.ready = false;
+            const r = this.readyResolve;
+            this.readyResolve = null;
+            r?.(false);
+          }
+          if (!expected) {
+            const now = Date.now();
+            this.crashTimestamps = this.crashTimestamps.filter((ts) => now - ts < LOK_CRASH_WINDOW_MS);
+            this.crashTimestamps.push(now);
+            if (this.crashTimestamps.length >= LOK_CRASH_LIMIT) {
+              this.circuitOpenUntil = now + LOK_CIRCUIT_COOLDOWN_MS;
+            }
+          }
+          if (this.activeReq && this.activeReq.child === child) {
+            const cur = this.activeReq;
+            this.activeReq = null;
+            clearTimeout(cur.timer);
+            cur.reject(new Error("LibreOfficeKit worker exited"));
+          }
+          if (wasCurrent) {
+            while (this.interactiveQueue.length) this.interactiveQueue.pop().reject(new Error("LibreOfficeKit worker exited"));
+            while (this.prewarmQueue.length) this.prewarmQueue.shift().reject(new Error("LibreOfficeKit worker exited"));
+          }
+        };
+        child.stdin?.on?.("error", onDead);
+        child.on("exit", onDead);
+        child.on("error", onDead);
+        return true;
+      } catch {
+        this.proc = null;
+        this.ready = false;
+        return false;
+      }
+    })().finally(() => { this.spawnPromise = null; });
+    return this.spawnPromise;
   }
 
   scheduleWarmup() {
@@ -437,18 +531,25 @@ class LokConverter {
     }
     if (!job && this.prewarmQueue.length > 0) job = this.prewarmQueue.shift();
     if (!job) return;
+    const activeChild = this.proc;
     const id = ++this.seq;
     const timer = setTimeout(() => {
-      if (this.activeReq?.id === id) {
+      if (this.activeReq?.id === id && this.activeReq.child === activeChild) {
         const cur = this.activeReq;
         this.activeReq = null;
-        try { this.proc?.kill("SIGKILL"); } catch {}
+        try { activeChild?.kill("SIGKILL"); } catch {}
         cur.reject(new Error("LibreOfficeKit conversion timed out"));
       }
     }, job.timeoutMs);
-    this.activeReq = { id, resolve: job.resolve, reject: job.reject, timer };
+    this.activeReq = { id, child: activeChild, resolve: job.resolve, reject: job.reject, timer };
     try {
-      this.proc.stdin.write(`${JSON.stringify({ id, ...job.payload })}\n`);
+      activeChild.stdin.write(`${JSON.stringify({ id, ...job.payload })}\n`, (err) => {
+        if (err && this.activeReq?.id === id && this.activeReq.child === activeChild) {
+          this.activeReq = null;
+          clearTimeout(timer);
+          job.reject(err);
+        }
+      });
     } catch (e) {
       this.activeReq = null;
       clearTimeout(timer);
@@ -457,41 +558,52 @@ class LokConverter {
   }
 
   maybeRecycleOnIdle() {
-    if (this.closed || this.recycling || !this.proc || this.activeReq || this.interactiveQueue.length > 0 || this.prewarmQueue.length > 0) return;
-    const doRecycle = () => {
-      if (this.closed || this.recycling || !this.proc || this.activeReq || this.interactiveQueue.length > 0 || this.prewarmQueue.length > 0) return;
+    const target = this.proc;
+    if (this.closed || this.recycling || !target || this.activeReq || this.interactiveQueue.length > 0 || this.prewarmQueue.length > 0) return;
+    const doRecycle = (childToRecycle) => {
+      if (this.closed || this.recycling || this.proc !== childToRecycle || this.activeReq || this.interactiveQueue.length > 0 || this.prewarmQueue.length > 0) return;
       this.recycling = true;
-      this.intentionalExit = true;
+      childToRecycle._intentionalExit = true;
       this.convertCount = 0;
-      const old = this.proc;
       this.proc = null;
       this.ready = false;
-      try { old.stdin.write('{"op":"quit"}\n'); } catch {}
-      setTimeout(() => { try { if (old.exitCode === null) old.kill("SIGTERM"); } catch {} }, 800).unref?.();
-      setTimeout(() => {
-        this.recycling = false;
-        if (!this.closed && !this.isCircuitOpen()) this.spawnWorker().catch(() => {});
-      }, 200).unref?.();
+      const r = this.readyResolve;
+      this.readyResolve = null;
+      r?.(false);
+      const waitExit = this.lastExitPromise;
+      try { childToRecycle.stdin.write('{"op":"quit"}\n', () => {}); } catch {}
+      const termTimer = setTimeout(() => { try { if (childToRecycle.exitCode === null) childToRecycle.kill("SIGTERM"); } catch {} }, 800);
+      termTimer.unref?.();
+      const killTimer = setTimeout(() => { try { if (childToRecycle.exitCode === null) childToRecycle.kill("SIGKILL"); } catch {} }, 2500);
+      killTimer.unref?.();
+      Promise.race([waitExit, new Promise((res) => setTimeout(res, 2800))])
+        .finally(() => {
+          clearTimeout(termTimer);
+          clearTimeout(killTimer);
+          this.recycling = false;
+          if (!this.closed && !this.isCircuitOpen()) this.spawnWorker().catch(() => {});
+        });
     };
     if (this.convertCount >= LOK_MAX_CONVERTS) {
-      doRecycle();
+      doRecycle(target);
       return;
     }
-    if (this.convertCount > 0 && this.convertCount % 10 === 0 && this.proc?.pid) {
-      const pid = String(this.proc.pid);
+    if (this.convertCount > 0 && this.convertCount % 10 === 0 && target.pid) {
+      const pid = String(target.pid);
       execFileAsync("/bin/ps", ["-o", "rss=", "-p", pid], { timeout: 1500 })
         .then(({ stdout }) => {
+          if (this.proc !== target) return;
           const rssKb = Number(String(stdout || "").trim()) || 0;
-          if (rssKb > LOK_MAX_RSS_KB) doRecycle();
+          if (rssKb > LOK_MAX_RSS_KB) doRecycle(target);
         })
         .catch(() => {});
     }
   }
 
   async convert(input, out, format, filterOptions = "", { isPrewarm = false, signal = null, timeoutMs = 120000 } = {}) {
-    if (this.disabled || this.isCircuitOpen()) return null;
+    if (this.disabled || this.closed || this.isCircuitOpen()) return null;
     const ready = await this.waitReady(isPrewarm ? 500 : 4000);
-    if (!ready) return null;
+    if (!ready || this.closed) return null;
     if (signal?.aborted) {
       const err = new Error("Cancelled");
       err.code = "cancelled";
@@ -518,13 +630,26 @@ class LokConverter {
 
   close() {
     this.closed = true;
-    this.intentionalExit = true;
-    if (this.proc && !this.proc.killed) {
-      try { this.proc.stdin.write('{"op":"quit"}\n'); } catch {}
-      try { this.proc.kill("SIGTERM"); } catch {}
+    const err = new Error("LibreOfficeKit closed");
+    if (this.activeReq) {
+      const cur = this.activeReq;
+      this.activeReq = null;
+      clearTimeout(cur.timer);
+      cur.reject(err);
     }
+    while (this.interactiveQueue.length) this.interactiveQueue.pop().reject(err);
+    while (this.prewarmQueue.length) this.prewarmQueue.shift().reject(err);
+    const r = this.readyResolve;
+    this.readyResolve = null;
+    r?.(false);
+    const old = this.proc;
     this.proc = null;
     this.ready = false;
+    if (old && !old.killed) {
+      old._intentionalExit = true;
+      try { old.stdin.write('{"op":"quit"}\n', () => {}); } catch {}
+      try { old.kill("SIGTERM"); } catch {}
+    }
   }
 }
 
@@ -533,9 +658,18 @@ const lok = new LokConverter();
 // MARK: - 1-RTT Remote Stat+Stream Cache (0 RTT within 8s TTL, 1 RTT cold or revalidate)
 
 const remoteCacheIndex = new Map(); // `${machine}\0${remotePath}` -> { local, key, st, checkedAt }
+const remoteFetchEpoch = new Map(); // `${machine}\0${remotePath}` -> monotonic int
+const getRemoteEpoch = (idxKey) => remoteFetchEpoch.get(idxKey) || 0;
+const bumpRemoteEpoch = (idxKey) => {
+  const next = getRemoteEpoch(idxKey) + 1;
+  remoteFetchEpoch.set(idxKey, next);
+  return next;
+};
 
 async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { fresh = false } = {}) {
   const idxKey = `${machine}\0${remotePath}`;
+  if (fresh) bumpRemoteEpoch(idxKey);
+  const fetchEp = getRemoteEpoch(idxKey);
   const prev = remoteCacheIndex.get(idxKey);
   if (!fresh && prev && (Date.now() - prev.checkedAt) < REMOTE_TTL_MS && exists(prev.local)) {
     try {
@@ -545,7 +679,7 @@ async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { f
     } catch {}
   }
 
-  return dedupe(`remote:${idxKey}`, async () => {
+  return dedupe(`remote:${idxKey}:e${fetchEp}`, async () => {
     const prevNow = remoteCacheIndex.get(idxKey);
     if (!fresh && prevNow && (Date.now() - prevNow.checkedAt) < REMOTE_TTL_MS && exists(prevNow.local)) {
       try {
@@ -616,7 +750,7 @@ async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { f
       }
       if (tag === "U" && prevNow && exists(prevNow.local)) {
         await exitPromise.catch(() => {});
-        prevNow.checkedAt = Date.now();
+        if (getRemoteEpoch(idxKey) === fetchEp) prevNow.checkedAt = Date.now();
         return { local: prevNow.local, key: prevNow.key, st: prevNow.st, cached: true, rtts: 1 };
       }
       if (tag !== "G" && tag !== "R") {
@@ -631,9 +765,11 @@ async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { f
         try {
           if (fs.statSync(out).size === size) {
             try { proc.kill("SIGTERM"); } catch {}
-            const entry = { local: out, key, st, checkedAt: Date.now() };
-            remoteCacheIndex.set(idxKey, entry);
-            if (remoteCacheIndex.size > 200) remoteCacheIndex.delete(remoteCacheIndex.keys().next().value);
+            if (getRemoteEpoch(idxKey) === fetchEp) {
+              const entry = { local: out, key, st, checkedAt: Date.now() };
+              remoteCacheIndex.set(idxKey, entry);
+              if (remoteCacheIndex.size > 200) remoteCacheIndex.delete(remoteCacheIndex.keys().next().value);
+            }
             return { local: out, key, st, cached: true, rtts: 1 };
           }
         } catch {}
@@ -653,9 +789,11 @@ async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { f
       if (gotSize !== size) throw new Error(`Remote file changed while fetching (${gotSize} != ${size})`);
       await fsp.rename(tmp, out);
       tmp = null;
-      const entry = { local: out, key, st, checkedAt: Date.now() };
-      remoteCacheIndex.set(idxKey, entry);
-      if (remoteCacheIndex.size > 200) remoteCacheIndex.delete(remoteCacheIndex.keys().next().value);
+      if (getRemoteEpoch(idxKey) === fetchEp) {
+        const entry = { local: out, key, st, checkedAt: Date.now() };
+        remoteCacheIndex.set(idxKey, entry);
+        if (remoteCacheIndex.size > 200) remoteCacheIndex.delete(remoteCacheIndex.keys().next().value);
+      }
       return { local: out, key, st, cached: false, rtts: 1 };
     } catch (e) {
       try { proc.kill("SIGKILL"); } catch {}
@@ -1444,6 +1582,7 @@ const server = http.createServer(async (req, res) => {
       if (targetPath) {
         if (machine) {
           const idxKey = `${machine}\0${targetPath}`;
+          bumpRemoteEpoch(idxKey);
           const prev = remoteCacheIndex.get(idxKey);
           if (prev) {
             remoteCacheIndex.delete(idxKey);

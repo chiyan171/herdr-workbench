@@ -9,20 +9,32 @@ const REMOTE_LIMIT = 8 * 1024 * 1024 - 1, READ_REMOTE = 'root=$(realpath -- "$1"
 const READ_REMOTE_GZ = 'root=$(realpath -- "$1") && file=$(realpath -- "$2") || exit 1; case "$file" in "${root%/}/"*) ;; *) exit 1 ;; esac; [ -f "$file" ] || exit 1; if [ "$4" = "1" ] && command -v gzip >/dev/null 2>&1; then printf "G\\0"; head -c "$3" "$file" | gzip -1 -c; else printf "R\\0"; head -c "$3" "$file"; fi';
 const REMOTE_META_AND_BODY = 'f=$(realpath -- "$1" 2>/dev/null || printf %s "$1"); d=$(dirname -- "$f"); r=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null || true); case "$d" in "$r"|"$r"/*) ;; *) r="$d" ;; esac; printf "%s\\0%s\\0---HERDR-BODY---\\0" "$f" "$r"; [ "$2" = "1" ] && [ -f "$f" ] && head -c "$3" "$f"';
 const REMOTE_META_AND_BODY_GZ = 'f=$(realpath -- "$1" 2>/dev/null || printf %s "$1"); d=$(dirname -- "$f"); r=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null || true); case "$d" in "$r"|"$r"/*) ;; *) r="$d" ;; esac; printf "%s\\0%s\\0---HERDR-BODY---\\0" "$f" "$r"; if [ "$2" = "1" ] && [ -f "$f" ]; then if command -v gzip >/dev/null 2>&1; then printf "G\\0"; head -c "$3" "$f" | gzip -1 -c; else printf "R\\0"; head -c "$3" "$f"; fi; fi';
+// 1-RTT batched revalidation script: resolves realpath+root, hashes up to 32 frozen sub-assets, and returns main HTML body.
+// Args: $1=filePath $2=limitPlusOne $3..=tracked asset absolute paths
+const REMOTE_REVALIDATE_GZ = `f=$(realpath -- "$1" 2>/dev/null) || exit 1
+[ -f "$f" ] || exit 1
+d=$(dirname -- "$f")
+r=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null || true)
+case "$d" in "$r"|"$r"/*) ;; *) r="$d" ;; esac
+lim=$2; shift 2
+hash_file() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1" 2>/dev/null | cut -c1-16
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- "$1" 2>/dev/null | cut -c1-16
+  else openssl dgst -sha256 -- "$1" 2>/dev/null | awk '{print substr($NF,1,16)}'
+  fi
+}
+printf '%s\\0%s\\0' "$f" "$r"
+for ap do
+  af=$(realpath -- "$ap" 2>/dev/null || true)
+  case "$af" in "\${r%/}/"*) [ -f "$af" ] && h=$(hash_file "$af") || h="MISSING" ;; *) h="MISSING" ;; esac
+  printf '%s\\0' "\${h:-MISSING}"
+done
+printf '%s\\0' "---HERDR-BODY---"
+if command -v gzip >/dev/null 2>&1; then printf "G\\0"; head -c "$lim" "$f" | gzip -1 -c; else printf "R\\0"; head -c "$lim" "$f"; fi`;
 const MIME = { ".html": "text/html", ".htm": "text/html", ".css": "text/css", ".js": "application/javascript", ".mjs": "application/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf" };
 const GZIP_EXTS = new Set([".html", ".htm", ".css", ".js", ".mjs", ".json", ".svg", ".xml", ".txt", ".map"]);
-const rootCache = new Map();
-const realCache = new Map();
-const remoteAssetCache = new Map();
-const inFlight = new Map();
+const MAX_TRACKED_ASSETS = 32;
 const REMOTE_ASSET_TTL_MS = 60000, REMOTE_ASSET_MAX = 256;
-function dedupe(k, fn) {
-  if (!inFlight.has(k)) {
-    const p = Promise.resolve().then(fn).finally(() => { if (inFlight.get(k) === p) inFlight.delete(k); });
-    inFlight.set(k, p);
-  }
-  return inFlight.get(k);
-}
 function decodeTaggedPayload(buf) {
   if (!buf || buf.length < 2 || buf[1] !== 0) return buf;
   if (buf[0] === 0x47) return zlib.gunzipSync(buf.subarray(2)); // 'G\0' + gzip
@@ -35,56 +47,191 @@ function findChrome(homeDir) {
   for (const n of ["google-chrome", "chromium", "chromium-browser", "msedge"]) { try { const p = execFileSync("which", [n], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }).trim(); if (p) return p; } catch {} }
   throw new Error("Install Chrome or Chromium for HTML previews");
 }
-async function resolveRemoteRealpath(filePath, machine) {
-  const k = `${machine}\0${filePath}`;
-  const hit = realCache.get(k);
-  if (hit && Date.now() - hit.at < 30000) return hit.val;
-  try {
-    const { stdout } = await execFileAsync(HC_BIN, ["exec", "--on", machine, "--timeout", "4", "--", "realpath", "--", filePath], { encoding: "utf8", timeout: 5000 });
-    const val = stdout.trim() || filePath;
-    realCache.set(k, { val, at: Date.now() });
-    if (realCache.size > 200) realCache.delete(realCache.keys().next().value);
-    return val;
-  } catch { return filePath; }
-}
-async function projectRoot(filePath, machine) {
-  const dir = machine ? path.posix.dirname(filePath) : path.dirname(fs.realpathSync(filePath)), k = `${machine}\0${dir}`;
-  if (rootCache.has(k)) return rootCache.get(k);
-  let root = dir;
-  try {
-    const cmd = machine ? [HC_BIN, ["exec", "--on", machine, "--timeout", "4", "--", "git", "-C", dir, "rev-parse", "--show-toplevel"]] : ["git", ["-C", dir, "rev-parse", "--show-toplevel"]];
-    const { stdout } = await execFileAsync(cmd[0], cmd[1], { encoding: "utf8", timeout: 5000 });
-    const out = stdout.trim();
-    if (out && (dir === out || dir.startsWith(out + "/"))) root = out;
-  } catch {}
-  rootCache.set(k, root); if (rootCache.size > 200) rootCache.delete(rootCache.keys().next().value); return root;
-}
-async function readAsset(sess, rel) {
-  const target = resolveProjectPath(sess.root, rel); if (!target) return null;
-  if (sess.draft !== null && target === sess.file) return Buffer.from(sess.draft, "utf8");
-  if (sess.machine) {
-    const ck = `${sess.machine}\0${sess.root}\0${target}`;
-    const cached = remoteAssetCache.get(ck);
-    if (cached && Date.now() - cached.at < REMOTE_ASSET_TTL_MS) return cached.buf;
-    return dedupe(`asset:${ck}`, async () => {
-      const hitNow = remoteAssetCache.get(ck);
-      if (hitNow && Date.now() - hitNow.at < REMOTE_ASSET_TTL_MS) return hitNow.buf;
-      const wantGz = GZIP_EXTS.has(path.extname(target).toLowerCase()) ? "1" : "0";
-      const { stdout } = await execFileAsync(HC_BIN, ["exec", "--on", sess.machine, "--timeout", "8", "--", "sh", "-c", READ_REMOTE_GZ, "html-preview", sess.root, target, String(REMOTE_LIMIT + 1), wantGz], { encoding: "buffer", maxBuffer: REMOTE_LIMIT + 8192, timeout: 10000 });
-      const data = decodeTaggedPayload(stdout);
-      if (!data || data.length > REMOTE_LIMIT) return null;
-      remoteAssetCache.delete(ck);
-      remoteAssetCache.set(ck, { buf: data, sha: shaOf(data), at: Date.now() });
-      if (remoteAssetCache.size > REMOTE_ASSET_MAX) remoteAssetCache.delete(remoteAssetCache.keys().next().value);
-      return data;
-    });
-  }
-  const real = fs.realpathSync(target);
-  if (real !== sess.root && !real.startsWith(sess.root + "/")) return null;
-  const st = fs.statSync(real); return st.isFile() && st.size <= MAX_BYTES ? fs.readFileSync(real) : null;
-}
-export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idleMs = 600000 }) {
+export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idleMs = 600000, execRemote = null }) {
   const token = randomBytes(24).toString("hex"), sessions = new Map(), serial = createSerialQueue();
+  const rootCache = new Map(), realCache = new Map(), remoteAssetCache = new Map(), inFlight = new Map();
+  const rootEpoch = new Map(), pathEpoch = new Map(), rootBumpSeq = new Map(), knownFileDeps = new Map();
+  const rawPathRevalSeq = new Map(), realFileRevalSeq = new Map(), extPathBumpSeq = new Map(), extRootBumpSeq = new Map();
+  let globalRootSeq = 0, globalExtRootSeq = 0, globalExtPathSeq = 0, globalRevalSeq = 0;
+  const getRootEpoch = (machine, root) => rootEpoch.get(`${machine}\0${root}`) || 0;
+  const getRootBumpSeq = (machine, root) => rootBumpSeq.get(`${machine}\0${root}`) || 0;
+  const getExtRootBumpSeq = (machine, root) => extRootBumpSeq.get(`${machine}\0${root}`) || 0;
+  const bumpRootEpoch = (machine, root, { external = false, opSeq = 0 } = {}) => {
+    const k = `${machine}\0${root}`;
+    const next = (rootEpoch.get(k) || 0) + 1;
+    rootEpoch.set(k, next);
+    const effSeq = opSeq > 0 ? opSeq : ++globalRevalSeq;
+    rootBumpSeq.set(k, Math.max(rootBumpSeq.get(k) || 0, effSeq));
+    if (external) extRootBumpSeq.set(k, ++globalExtRootSeq);
+    const prefix = `${machine}\0${root}\0`;
+    for (const ck of [...remoteAssetCache.keys()]) {
+      if (ck.startsWith(prefix)) remoteAssetCache.delete(ck);
+    }
+    return next;
+  };
+  const getPathEpoch = (machine, filePath) => pathEpoch.get(`${machine}\0${filePath}`) || 0;
+  const getExtPathBumpSeq = (machine, filePath) => extPathBumpSeq.get(`${machine}\0${filePath}`) || 0;
+  const bumpPathEpoch = (machine, filePath, { external = false } = {}) => {
+    const k = `${machine}\0${filePath}`;
+    const next = (pathEpoch.get(k) || 0) + 1;
+    pathEpoch.set(k, next);
+    if (external) extPathBumpSeq.set(k, ++globalExtPathSeq);
+    return next;
+  };
+  function dedupe(k, fn) {
+    if (!inFlight.has(k)) {
+      const p = Promise.resolve().then(fn).finally(() => { if (inFlight.get(k) === p) inFlight.delete(k); });
+      inFlight.set(k, p);
+    }
+    return inFlight.get(k);
+  }
+  const runRemoteExec = (args, opts) => (
+    typeof execRemote === "function"
+      ? execRemote(args, opts)
+      : execFileAsync(HC_BIN, args, opts)
+  );
+  async function resolveRemoteRealpath(filePath, machine) {
+    const k = `${machine}\0${filePath}`;
+    const pEp = getPathEpoch(machine, filePath);
+    const hit = realCache.get(k);
+    if (hit && Date.now() - hit.at < 30000) return hit.val;
+    try {
+      const { stdout } = await runRemoteExec(["exec", "--on", machine, "--timeout", "4", "--", "realpath", "--", filePath], { encoding: "utf8", timeout: 5000 });
+      const val = String(stdout ?? "").trim() || filePath;
+      if (getPathEpoch(machine, filePath) === pEp) {
+        realCache.set(k, { val, at: Date.now() });
+        if (realCache.size > 200) realCache.delete(realCache.keys().next().value);
+      }
+      return val;
+    } catch { return filePath; }
+  }
+  async function projectRoot(filePath, machine) {
+    const dir = machine ? path.posix.dirname(filePath) : path.dirname(fs.realpathSync(filePath)), k = `${machine}\0${dir}`;
+    if (rootCache.has(k)) return rootCache.get(k);
+    let root = dir;
+    try {
+      const { stdout } = machine
+        ? await runRemoteExec(["exec", "--on", machine, "--timeout", "4", "--", "git", "-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 5000 })
+        : await execFileAsync("git", ["-C", dir, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 5000 });
+      const out = String(stdout ?? "").trim();
+      if (out && (dir === out || dir.startsWith(out + "/"))) root = out;
+    } catch {}
+    rootCache.set(k, root); if (rootCache.size > 200) rootCache.delete(rootCache.keys().next().value); return root;
+  }
+  function trackSessionAsset(sess, rel, target, sha) {
+    if (!sess?.assetShas || !target || target === sess.file || !sha) return;
+    // Actual page-requested dependencies ALWAYS take priority over speculative same-root prefills!
+    if (!sess.assetShas.has(rel) && sess.assetShas.size >= MAX_TRACKED_ASSETS) {
+      for (const [k, v] of sess.assetShas.entries()) {
+        if (v?.speculative) {
+          sess.assetShas.delete(k);
+          break;
+        }
+      }
+    }
+    if (sess.assetShas.has(rel) || sess.assetShas.size < MAX_TRACKED_ASSETS) {
+      sess.assetShas.set(rel, { target, sha, speculative: false });
+    }
+    if (sess.machine && sess.file) {
+      const fk = `${sess.machine}\0${sess.file}`;
+      let deps = knownFileDeps.get(fk);
+      if (!deps) {
+        deps = new Map();
+        knownFileDeps.set(fk, deps);
+        if (knownFileDeps.size > 200) knownFileDeps.delete(knownFileDeps.keys().next().value);
+      }
+      if (deps.has(rel) || deps.size < MAX_TRACKED_ASSETS) {
+        deps.set(rel, { target, sha });
+      }
+    }
+  }
+  function disposeSession(sess) {
+    if (!sess) return;
+    if (sess.revalTimer) { clearTimeout(sess.revalTimer); sess.revalTimer = null; }
+    if (Array.isArray(sess.revalWaiters) && sess.revalWaiters.length) {
+      const ws = sess.revalWaiters.splice(0);
+      for (const fn of ws) { try { fn({ ok: false, changed: false, closed: true }); } catch {} }
+    }
+  }
+  function notifySessionReval(sess, rv) {
+    if (!sess || !rv?.ok || !rv?.changed) return;
+    sess.revalResult = rv;
+    if (Array.isArray(sess.revalWaiters) && sess.revalWaiters.length) {
+      const ws = sess.revalWaiters.splice(0);
+      sess.revalResult = null;
+      for (const fn of ws) { try { fn(rv); } catch {} }
+    }
+  }
+  function scheduleSessionAssetReval(sess) {
+    if (!sess || !sess.machine || !sess.sid || !sessions.has(sess.sid)) return;
+    if (sess.revalInFlight) { sess.revalDirty = true; return; }
+    if (sess.revalTimer) return;
+    sess.revalTimer = setTimeout(() => {
+      sess.revalTimer = null;
+      if (!sessions.has(sess.sid)) return;
+      sess.revalDirty = false;
+      sess.revalInFlight = revalidateRemoteSession(sess.origPath, sess.machine, sess.mainSha || "", sess.sid)
+        .then((rv) => {
+          sess.revalInFlight = null;
+          if (rv?.ok && rv?.changed) {
+            notifySessionReval(sess, rv);
+          } else if (sess.revalDirty && sessions.has(sess.sid)) {
+            sess.revalDirty = false;
+            scheduleSessionAssetReval(sess);
+          }
+        })
+        .catch(() => {
+          sess.revalInFlight = null;
+          if (sess.revalDirty && sessions.has(sess.sid)) {
+            sess.revalDirty = false;
+            scheduleSessionAssetReval(sess);
+          }
+        });
+    }, 15);
+    sess.revalTimer.unref?.();
+  }
+  async function readAsset(sess, rel) {
+    const target = resolveProjectPath(sess.root, rel); if (!target) return null;
+    if (sess.draft !== null && target === sess.file) return Buffer.from(sess.draft, "utf8");
+    if (sess.machine) {
+      const ck = `${sess.machine}\0${sess.root}\0${target}`;
+      const ep = getRootEpoch(sess.machine, sess.root);
+      const cached = remoteAssetCache.get(ck);
+      if (cached && cached.epoch === ep && Date.now() - cached.at < REMOTE_ASSET_TTL_MS) {
+        trackSessionAsset(sess, rel, target, cached.sha);
+        if (target !== sess.file && sess.verifiedAssets && !sess.verifiedAssets.has(target)) {
+          scheduleSessionAssetReval(sess);
+        }
+        return cached.buf;
+      }
+      const data = await dedupe(`asset:${ck}:e${ep}`, async () => {
+        const hitNow = remoteAssetCache.get(ck);
+        if (hitNow && hitNow.epoch === ep && Date.now() - hitNow.at < REMOTE_ASSET_TTL_MS) return hitNow.buf;
+        const wantGz = GZIP_EXTS.has(path.extname(target).toLowerCase()) ? "1" : "0";
+        const { stdout } = await runRemoteExec(
+          ["exec", "--on", sess.machine, "--timeout", "8", "--", "sh", "-c", READ_REMOTE_GZ, "html-preview", sess.root, target, String(REMOTE_LIMIT + 1), wantGz],
+          { encoding: "buffer", maxBuffer: REMOTE_LIMIT + 8192, timeout: 10000 },
+        );
+        const buf = decodeTaggedPayload(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout ?? ""));
+        if (!buf || buf.length > REMOTE_LIMIT) return null;
+        const sha = shaOf(buf);
+        if (getRootEpoch(sess.machine, sess.root) === ep) {
+          remoteAssetCache.delete(ck);
+          remoteAssetCache.set(ck, { buf, sha, at: Date.now(), epoch: ep });
+          if (remoteAssetCache.size > REMOTE_ASSET_MAX) remoteAssetCache.delete(remoteAssetCache.keys().next().value);
+        }
+        return buf;
+      });
+      if (data) {
+        if (target !== sess.file && sess.verifiedAssets) sess.verifiedAssets.add(target);
+        trackSessionAsset(sess, rel, target, shaOf(data));
+      }
+      return data;
+    }
+    const real = fs.realpathSync(target);
+    if (real !== sess.root && !real.startsWith(sess.root + "/")) return null;
+    const st = fs.statSync(real); return st.isFile() && st.size <= MAX_BYTES ? fs.readFileSync(real) : null;
+  }
   let lastAt = Date.now(), cdp = null, cdpBoot = null, chromeProc = null, profileDir = null, host = "";
   const killChrome = () => { try { cdp?.ws.close(); } catch {} cdp = null; try { chromeProc?.kill("SIGKILL"); } catch {} chromeProc = null; if (profileDir) { try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {} profileDir = null; } };
   async function ensureCdp() {
@@ -106,71 +253,265 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
     return cdpBoot;
   }
   const MAX_SESSIONS = 64;
-async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true, { fresh = false } = {}) {
-  const rk = `${machine}\0${filePath}`;
-  const hitReal = !fresh ? realCache.get(rk) : null;
-  const realFresh = hitReal && Date.now() - hitReal.at < 60000 ? hitReal.val : null;
-  if (realFresh) {
-    const dir = path.posix.dirname(realFresh);
-    const rootHit = rootCache.get(`${machine}\0${dir}`);
-    if (rootHit) {
-      const ck = `${machine}\0${rootHit}\0${realFresh}`;
-      const assetHit = remoteAssetCache.get(ck);
-      if (!wantBytes || (assetHit && Date.now() - assetHit.at < REMOTE_ASSET_TTL_MS)) {
-        return { file: realFresh, root: rootHit, cached: true, sha: assetHit?.sha || "" };
+  async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true, { fresh = false } = {}) {
+    const rk = `${machine}\0${filePath}`;
+    if (fresh) {
+      bumpPathEpoch(machine, filePath, { external: true });
+      const oldReal = realCache.get(rk)?.val;
+      knownFileDeps.delete(`${machine}\0${filePath}`);
+      if (oldReal) {
+        if (oldReal !== filePath) bumpPathEpoch(machine, oldReal, { external: true });
+        knownFileDeps.delete(`${machine}\0${oldReal}`);
+        const oldRoot = rootCache.get(`${machine}\0${path.posix.dirname(oldReal)}`);
+        if (oldRoot) bumpRootEpoch(machine, oldRoot, { external: true });
       }
     }
-  }
-  return dedupe(`meta:${rk}:${wantBytes ? 1 : 0}:${fresh ? "f" : "c"}`, async () => {
-    try {
-      const { stdout } = await execFileAsync(
-        HC_BIN,
-        ["exec", "--on", machine, "--timeout", "8", "--", "sh", "-c", REMOTE_META_AND_BODY_GZ, "html-meta", filePath, wantBytes ? "1" : "0", String(REMOTE_LIMIT + 1)],
-        { encoding: "buffer", maxBuffer: REMOTE_LIMIT + 8192, timeout: 10000 },
-      );
-      const marker = Buffer.from("\0---HERDR-BODY---\0", "utf8");
-      const idx = stdout.indexOf(marker);
-      if (idx > 0) {
-        const head = stdout.subarray(0, idx).toString("utf8").split("\0");
-        const file = (head[0] || filePath).trim();
-        const root = (head[1] || path.posix.dirname(file)).trim();
-        const dir = path.posix.dirname(file);
-        const now = Date.now();
-        realCache.set(rk, { val: file, at: now });
-        if (realCache.size > 200) realCache.delete(realCache.keys().next().value);
-        rootCache.set(`${machine}\0${dir}`, root);
-        if (rootCache.size > 200) rootCache.delete(rootCache.keys().next().value);
-        let sha = "";
-        if (wantBytes) {
-          const rawTail = stdout.subarray(idx + marker.length);
-          const body = rawTail.length ? decodeTaggedPayload(rawTail) : rawTail;
-          if (body.length <= REMOTE_LIMIT) {
-            sha = shaOf(body);
-            const ck = `${machine}\0${root}\0${file}`;
-            remoteAssetCache.delete(ck);
-            remoteAssetCache.set(ck, { buf: body, sha, at: now });
-            if (remoteAssetCache.size > REMOTE_ASSET_MAX) remoteAssetCache.delete(remoteAssetCache.keys().next().value);
-          }
+    const pEp = getPathEpoch(machine, filePath);
+    const startExtPathSeq = globalExtPathSeq;
+    const startExtRootSeq = globalExtRootSeq;
+    const hitReal = !fresh ? realCache.get(rk) : null;
+    const realFresh = hitReal && Date.now() - hitReal.at < 60000 ? hitReal.val : null;
+    if (realFresh) {
+      const dir = path.posix.dirname(realFresh);
+      const rootHit = rootCache.get(`${machine}\0${dir}`);
+      if (rootHit) {
+        const ck = `${machine}\0${rootHit}\0${realFresh}`;
+        const assetHit = remoteAssetCache.get(ck);
+        const rEp = getRootEpoch(machine, rootHit);
+        if (!wantBytes || (assetHit && assetHit.epoch === rEp && Date.now() - assetHit.at < REMOTE_ASSET_TTL_MS)) {
+          return { file: realFresh, root: rootHit, cached: true, sha: assetHit?.sha || "" };
         }
-        return { file, root, cached: false, sha };
       }
-    } catch {}
-    const file = await resolveRemoteRealpath(filePath, machine);
-    const root = await projectRoot(file, machine);
-    return { file, root, cached: false, sha: "" };
-  });
-}
+    }
+    return dedupe(`meta:${rk}:${wantBytes ? 1 : 0}:${fresh ? "f" : "c"}:e${pEp}`, async () => {
+      const myPubSeq = ++globalRevalSeq;
+      rawPathRevalSeq.set(rk, myPubSeq);
+      realFileRevalSeq.set(rk, myPubSeq);
+      const knownRealStart = realCache.get(rk)?.val;
+      if (knownRealStart) realFileRevalSeq.set(`${machine}\0${knownRealStart}`, myPubSeq);
+      try {
+        const { stdout } = await runRemoteExec(
+          ["exec", "--on", machine, "--timeout", "8", "--", "sh", "-c", REMOTE_META_AND_BODY_GZ, "html-meta", filePath, wantBytes ? "1" : "0", String(REMOTE_LIMIT + 1)],
+          { encoding: "buffer", maxBuffer: REMOTE_LIMIT + 8192, timeout: 10000 },
+        );
+        const outBuf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout ?? "");
+        const marker = Buffer.from("\0---HERDR-BODY---\0", "utf8");
+        const idx = outBuf.indexOf(marker);
+        if (idx > 0) {
+          const head = outBuf.subarray(0, idx).toString("utf8").split("\0");
+          const file = (head[0] || filePath).trim();
+          const root = (head[1] || path.posix.dirname(file)).trim();
+          const dir = path.posix.dirname(file);
+          const now = Date.now();
+          let sha = "";
+          let body = null;
+          if (wantBytes) {
+            const rawTail = outBuf.subarray(idx + marker.length);
+            const dec = rawTail.length ? decodeTaggedPayload(rawTail) : rawTail;
+            if (dec.length <= REMOTE_LIMIT) {
+              body = dec;
+              sha = shaOf(dec);
+            }
+          }
+          const canonKey = `${machine}\0${file}`;
+          // Canonical publish-sequence + external-invalidation gate:
+          // - Earlier /revalidate (seq < myPubSeq) must NEVER block a newer /browse (seq = myPubSeq) from publishing v2.
+          // - Newer /browse (via realpath or symlink), /revalidate, /fresh, or /invalidate strictly blocks stale writeback.
+          const canWrite = (rawPathRevalSeq.get(rk) || 0) <= myPubSeq
+            && (realFileRevalSeq.get(canonKey) || 0) <= myPubSeq
+            && getRootBumpSeq(machine, root) <= myPubSeq
+            && getExtPathBumpSeq(machine, filePath) <= startExtPathSeq
+            && getExtPathBumpSeq(machine, file) <= startExtPathSeq
+            && getExtRootBumpSeq(machine, root) <= startExtRootSeq;
+          if (canWrite) {
+            realFileRevalSeq.set(canonKey, myPubSeq);
+            realCache.set(rk, { val: file, at: now });
+            if (realCache.size > 200) realCache.delete(realCache.keys().next().value);
+            rootCache.set(`${machine}\0${dir}`, root);
+            if (rootCache.size > 200) rootCache.delete(rootCache.keys().next().value);
+            if (fresh && file !== filePath) bumpPathEpoch(machine, file, { external: true });
+            const rEp = fresh ? bumpRootEpoch(machine, root, { external: true, opSeq: myPubSeq }) : getRootEpoch(machine, root);
+            if (body) {
+              const ck = `${machine}\0${root}\0${file}`;
+              remoteAssetCache.delete(ck);
+              remoteAssetCache.set(ck, { buf: body, sha, at: now, epoch: rEp });
+              if (remoteAssetCache.size > REMOTE_ASSET_MAX) remoteAssetCache.delete(remoteAssetCache.keys().next().value);
+            }
+            return { file, root, cached: false, sha };
+          }
+          // Superseded writeback: never report an uncached SHA with needsRevalidate:false while cache holds another version.
+          const curHit = remoteAssetCache.get(`${machine}\0${root}\0${file}`);
+          return { file, root, cached: false, superseded: true, sha: curHit?.sha || sha };
+        }
+      } catch {}
+      const file = await resolveRemoteRealpath(filePath, machine);
+      const root = await projectRoot(file, machine);
+      return { file, root, cached: false, sha: "" };
+    });
+  }
+  const createSessionFromMeta = (meta, filePath, machine, draft, staticMode) => {
+    const sid = randomBytes(12).toString("hex"), tok = randomBytes(16).toString("hex");
+    const rel = path.posix.relative(meta.root, meta.file).split("/").map(encodeURIComponent).join("/");
+    const inheritedDeps = machine ? knownFileDeps.get(`${machine}\0${meta.file}`) : null;
+    const assetShas = new Map();
+    if (inheritedDeps) {
+      for (const [k, v] of inheritedDeps.entries()) assetShas.set(k, { ...v, speculative: false });
+    }
+    // Also detect & track live cached shared sub-assets under the same (machine, root) so cold-opening
+    // a sibling HTML triggers background SWR revalidation instead of serving stale cached CSS/JS!
+    let hasCachedSharedAssets = false;
+    if (machine && meta.root) {
+      const curEp = getRootEpoch(machine, meta.root);
+      const prefix = `${machine}\0${meta.root}\0`;
+      const now = Date.now();
+      for (const [ck, entry] of remoteAssetCache.entries()) {
+        if (!ck.startsWith(prefix)) continue;
+        if (entry.epoch !== curEp || now - entry.at >= REMOTE_ASSET_TTL_MS) continue;
+        const target = ck.slice(prefix.length);
+        if (!target || target === meta.file) continue;
+        hasCachedSharedAssets = true;
+        const relAsset = path.posix.relative(meta.root, target);
+        if (relAsset && !relAsset.startsWith("..") && !assetShas.has(relAsset) && assetShas.size < MAX_TRACKED_ASSETS) {
+          assetShas.set(relAsset, { target, sha: entry.sha, speculative: true });
+        }
+      }
+    }
+    sessions.set(sid, {
+      sid,
+      file: meta.file,
+      origPath: filePath,
+      root: meta.root,
+      machine: machine || "",
+      draft: draft ?? null,
+      staticMode,
+      tok,
+      mainSha: meta.sha || "",
+      assetShas,
+      verifiedAssets: new Set(),
+      revalTimer: null,
+      revalInFlight: null,
+      revalDirty: false,
+      revalResult: null,
+      revalWaiters: [],
+      exp: Date.now() + (staticMode ? 60000 : 900000),
+    });
+    if (sessions.size > MAX_SESSIONS) {
+      const oldestKey = sessions.keys().next().value;
+      disposeSession(sessions.get(oldestKey));
+      sessions.delete(oldestKey);
+    }
+    return {
+      sid,
+      url: `http://${host}/s/${sid}/${rel}?__herdr_preview=${tok}`,
+      cached: Boolean(meta.cached),
+      needsRevalidate: Boolean(meta.cached || meta.superseded || hasCachedSharedAssets),
+      sha: meta.sha || "",
+    };
+  };
   const makeSession = async (filePath, machine, draft, staticMode, { fresh = false } = {}) => {
     const meta = machine
       ? await fetchRemoteMetaAndMain(filePath, machine, draft === null || draft === undefined, { fresh })
       : (() => { const f = fs.realpathSync(filePath); return { file: f, root: null, cached: false, sha: "" }; })();
     const finalRoot = meta.root ?? await projectRoot(meta.file, machine);
-    const sid = randomBytes(12).toString("hex"), tok = randomBytes(16).toString("hex");
-    const rel = path.posix.relative(finalRoot, meta.file).split("/").map(encodeURIComponent).join("/");
-    sessions.set(sid, { file: meta.file, root: finalRoot, machine: machine || "", draft: draft ?? null, staticMode, tok, exp: Date.now() + (staticMode ? 60000 : 900000) });
-    if (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
-    return { sid, url: `http://${host}/s/${sid}/${rel}?__herdr_preview=${tok}`, cached: Boolean(meta.cached), sha: meta.sha || "" };
+    return createSessionFromMeta({ ...meta, root: finalRoot }, filePath, machine, draft, staticMode);
   };
+  async function revalidateRemoteSession(filePath, machine, prevSha, sid) {
+    const sess = sid ? sessions.get(sid) : null;
+    const rk = `${machine}\0${filePath}`;
+    const myRevalSeq = ++globalRevalSeq;
+    rawPathRevalSeq.set(rk, myRevalSeq);
+    const knownRealBefore = sess?.file || realCache.get(rk)?.val || "";
+    if (knownRealBefore) realFileRevalSeq.set(`${machine}\0${knownRealBefore}`, myRevalSeq);
+    const startExtPathSeq = globalExtPathSeq;
+    const startExtRootSeq = globalExtRootSeq;
+    // Prioritize actual page-requested dependencies ahead of speculative same-root prefills!
+    const allTracked = sess?.assetShas ? [...sess.assetShas.entries()] : [];
+    const tracked = [
+      ...allTracked.filter(([, info]) => !info?.speculative),
+      ...allTracked.filter(([, info]) => info?.speculative),
+    ].slice(0, MAX_TRACKED_ASSETS);
+    const trackedTargets = tracked.map(([, info]) => info.target);
+    try {
+      const { stdout } = await runRemoteExec(
+        ["exec", "--on", machine, "--timeout", "8", "--", "sh", "-c", REMOTE_REVALIDATE_GZ, "html-reval", filePath, String(REMOTE_LIMIT + 1), ...trackedTargets],
+        { encoding: "buffer", maxBuffer: REMOTE_LIMIT + 8192, timeout: 10000 },
+      );
+      const outBuf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout ?? "");
+      const marker = Buffer.from("\0---HERDR-BODY---\0", "utf8");
+      const idx = outBuf.indexOf(marker);
+      if (idx <= 0) return { ok: false, changed: false, sha: prevSha || "" };
+      const fields = outBuf.subarray(0, idx).toString("utf8").split("\0");
+      const file = (fields[0] || filePath).trim();
+      const root = (fields[1] || path.posix.dirname(file)).trim();
+      const assetHashes = fields.slice(2);
+      const rawTail = outBuf.subarray(idx + marker.length);
+      const body = rawTail.length ? decodeTaggedPayload(rawTail) : rawTail;
+      if (!body || body.length > REMOTE_LIMIT) return { ok: false, changed: false, sha: prevSha || "" };
+      const canonKey = `${machine}\0${file}`;
+      // Canonical (machine, realFile) request-sequence + external-invalidation gate:
+      // - Drop stale earlier /revalidate across BOTH raw path AND symlink/realpath aliases in EITHER completion order.
+      // - Drop stale /revalidate whenever a newer /browse fresh:true or /invalidate bumped raw/canonical path or root.
+      if (
+        (rawPathRevalSeq.get(rk) || 0) > myRevalSeq
+        || (realFileRevalSeq.get(canonKey) || 0) > myRevalSeq
+        || getExtPathBumpSeq(machine, filePath) > startExtPathSeq
+        || getExtPathBumpSeq(machine, file) > startExtPathSeq
+        || getExtRootBumpSeq(machine, root) > startExtRootSeq
+        || (sess?.root && getExtRootBumpSeq(machine, sess.root) > startExtRootSeq)
+      ) {
+        return { ok: true, changed: false, reopen: false, stale: true, sha: prevSha || "" };
+      }
+      realFileRevalSeq.set(canonKey, myRevalSeq);
+      const newMainSha = shaOf(body);
+      const reopenNeeded = Boolean(sess && (file !== sess.file || root !== sess.root));
+      let subAssetChanged = false;
+      for (let i = 0; i < tracked.length; i++) {
+        const expectedSha = tracked[i][1].sha;
+        const gotSha = (assetHashes[i] || "").trim();
+        if (gotSha && gotSha !== expectedSha) { subAssetChanged = true; break; }
+      }
+      const mainChanged = Boolean(newMainSha && prevSha && newMainSha !== prevSha);
+      const changed = reopenNeeded || mainChanged || subAssetChanged;
+      const now = Date.now();
+      const dir = path.posix.dirname(file);
+      if (changed) {
+        // Order invariant: bump epochs & evict old root cache and populate fresh main HTML BEFORE returning changed:true!
+        bumpPathEpoch(machine, filePath);
+        if (sess?.root && sess.root !== root) bumpRootEpoch(machine, sess.root, { opSeq: myRevalSeq });
+        const nextEp = bumpRootEpoch(machine, root, { opSeq: myRevalSeq });
+        knownFileDeps.delete(`${machine}\0${file}`);
+        if (sess?.file && sess.file !== file) knownFileDeps.delete(`${machine}\0${sess.file}`);
+        realCache.set(rk, { val: file, at: now });
+        if (realCache.size > 200) realCache.delete(realCache.keys().next().value);
+        rootCache.set(`${machine}\0${dir}`, root);
+        if (rootCache.size > 200) rootCache.delete(rootCache.keys().next().value);
+        const ck = `${machine}\0${root}\0${file}`;
+        remoteAssetCache.delete(ck);
+        remoteAssetCache.set(ck, { buf: body, sha: newMainSha, at: now, epoch: nextEp });
+        if (remoteAssetCache.size > REMOTE_ASSET_MAX) remoteAssetCache.delete(remoteAssetCache.keys().next().value);
+        if (reopenNeeded) {
+          const freshSess = createSessionFromMeta({ file, root, cached: false, sha: newMainSha }, filePath, machine, null, false);
+          return { ok: true, changed: true, reopen: true, sid: freshSess.sid, url: freshSess.url, sha: newMainSha };
+        }
+        if (sess?.assetShas) sess.assetShas.clear();
+        if (sess?.verifiedAssets) sess.verifiedAssets.clear();
+        if (sess) sess.mainSha = newMainSha;
+        return { ok: true, changed: true, reopen: false, sha: newMainSha };
+      }
+      if (sess?.verifiedAssets) {
+        for (const [, info] of tracked) {
+          if (info?.target) sess.verifiedAssets.add(info.target);
+        }
+      }
+      const curEp = getRootEpoch(machine, root);
+      const ck = `${machine}\0${root}\0${file}`;
+      const existing = remoteAssetCache.get(ck);
+      if (existing && existing.epoch === curEp) existing.at = now;
+      return { ok: true, changed: false, reopen: false, sha: newMainSha };
+    } catch {
+      return { ok: false, changed: false, reopen: false, sha: prevSha || "" };
+    }
+  }
   const readBody = (req) => new Promise((res, rej) => {
     const chunks = [];
     let size = 0, done = false;
@@ -209,13 +550,41 @@ async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true, { fre
       const body = await readBody(req);
       if (req.method === "POST" && u.pathname === "/browse") {
         const s = await makeSession(body.path, body.on, null, false, { fresh: Boolean(body.fresh) });
-        return json(res, 200, { url: s.url, cached: s.cached, sha: s.sha });
+        return json(res, 200, { sid: s.sid, url: s.url, cached: s.cached, needsRevalidate: Boolean(s.needsRevalidate), sha: s.sha });
       }
       if (req.method === "POST" && u.pathname === "/revalidate") {
         if (!body.path || !body.on) return json(res, 400, { error: "Missing path or on" });
-        const meta = await fetchRemoteMetaAndMain(body.path, body.on, true, { fresh: true });
         const prevSha = typeof body.prevSha === "string" ? body.prevSha : "";
-        return json(res, 200, { ok: true, changed: Boolean(meta.sha && prevSha && meta.sha !== prevSha), sha: meta.sha || "" });
+        const sid = typeof body.sid === "string" ? body.sid : "";
+        const rv = await revalidateRemoteSession(body.path, body.on, prevSha, sid);
+        return json(res, 200, rv);
+      }
+      if (req.method === "POST" && u.pathname === "/wait-reval") {
+        const sid = typeof body.sid === "string" ? body.sid : "";
+        const sess = sid ? sessions.get(sid) : null;
+        if (!sess) return json(res, 200, { ok: false, changed: false, closed: true });
+        if (sess.revalResult?.changed) {
+          const out = sess.revalResult;
+          sess.revalResult = null;
+          return json(res, 200, out);
+        }
+        const waitMs = Math.max(50, Math.min(15000, Number(body.timeoutMs) || 10000));
+        const out = await new Promise((resolve) => {
+          let settled = false;
+          const finish = (val) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(tm);
+            const idx = sess.revalWaiters.indexOf(finish);
+            if (idx >= 0) sess.revalWaiters.splice(idx, 1);
+            resolve(val);
+          };
+          const tm = setTimeout(() => finish({ ok: true, changed: false, timeout: true }), waitMs);
+          tm.unref?.();
+          req.on("close", () => finish({ ok: false, changed: false, closed: true }));
+          sess.revalWaiters.push(finish);
+        });
+        return json(res, 200, out);
       }
       if (req.method === "POST" && u.pathname === "/prewarm") {
         const items = Array.isArray(body.items) ? body.items.slice(0, 6) : [];
@@ -233,11 +602,18 @@ async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true, { fre
         const machine = typeof body.on === "string" ? body.on : "";
         let cleared = 0;
         if (targetPath && machine) {
+          bumpPathEpoch(machine, targetPath, { external: true });
           const rk = `${machine}\0${targetPath}`;
           const resolved = realCache.get(rk)?.val || targetPath;
+          if (resolved !== targetPath) bumpPathEpoch(machine, resolved, { external: true });
+          knownFileDeps.delete(`${machine}\0${targetPath}`);
+          knownFileDeps.delete(`${machine}\0${resolved}`);
+          const dir = path.posix.dirname(resolved);
+          const knownRoot = rootCache.get(`${machine}\0${dir}`);
+          if (knownRoot) bumpRootEpoch(machine, knownRoot, { external: true });
           if (realCache.delete(rk)) cleared++;
           for (const ck of [...remoteAssetCache.keys()]) {
-            if (ck.startsWith(`${machine}\0`) && (ck.endsWith(`\0${targetPath}`) || ck.endsWith(`\0${resolved}`))) {
+            if (ck.startsWith(`${machine}\0`) && (ck.endsWith(`\0${targetPath}`) || ck.endsWith(`\0${resolved}`) || /\.(html|htm)$/i.test(resolved))) {
               remoteAssetCache.delete(ck);
               cleared++;
             }
@@ -258,7 +634,7 @@ async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true, { fre
             fs.mkdirSync(path.dirname(body.outPath), { recursive: true });
             const tmp = `${body.outPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`; fs.writeFileSync(tmp, Buffer.from(data, "base64")); fs.renameSync(tmp, body.outPath);
             return { width: w, height };
-          } finally { sessions.delete(sid); }
+          } finally { disposeSession(sessions.get(sid)); sessions.delete(sid); }
         });
         return json(res, 200, out);
       }
@@ -273,9 +649,9 @@ async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true, { fre
     fs.writeFileSync(tmp, JSON.stringify({ port, token, pid: process.pid, v: 3 }), { mode: 0o600 });
     fs.renameSync(tmp, stateFile);
   }
-  const timer = setInterval(() => { const now = Date.now(); for (const [k, v] of sessions) if (v.exp < now) sessions.delete(k); if (now - lastAt > idleMs) close(); }, 30000);
+  const timer = setInterval(() => { const now = Date.now(); for (const [k, v] of sessions) if (v.exp < now) { disposeSession(v); sessions.delete(k); } if (now - lastAt > idleMs) close(); }, 30000);
   timer.unref();
-  const close = () => { clearInterval(timer); killChrome(); srv.close(); if (stateFile) try { fs.unlinkSync(stateFile); } catch {} };
+  const close = () => { clearInterval(timer); for (const v of sessions.values()) disposeSession(v); sessions.clear(); killChrome(); srv.close(); if (stateFile) try { fs.unlinkSync(stateFile); } catch {} };
   return { port, token, host, close };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

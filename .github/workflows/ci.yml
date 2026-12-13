@@ -47,6 +47,9 @@ jobs:
       - name: Run Property & Contract Tests
         run: node --test tests/*.property.test.mjs
 
+      - name: Run Latency Smoke Gate
+        run: node scripts/bench-smoke.mjs
+
   clean-room-macos:
     runs-on: macos-latest
     steps:
@@ -56,17 +59,59 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Clean-room idempotent install, doctor & rollback verification
+      - name: Clean-room idempotent install, doctor & full-mod rollback verification
         run: |
           CLEAN_HOME="$(mktemp -d)"
           TARGET="$CLEAN_HOME/.config/herdr-app"
-          mkdir -p "$TARGET"
+          mkdir -p "$TARGET/mods/git-panel/empty-sub" "$TARGET/mods/session-park" "$TARGET/data/docview"
           printf '{"zoom":1.15,"appearance":"dark"}\n' > "$TARGET/settings.json"
           printf '{"global":{"cmd-k":"custom.action"}}\n' > "$TARGET/keys.json"
+          printf '// pre-existing v0 mod\n' > "$TARGET/mods/git-panel/main.js"
+          ln -s main.js "$TARGET/mods/git-panel/link.js"
+          printf '// obsolete mod\n' > "$TARGET/mods/session-park/main.js"
+          printf '#!/bin/sh\necho pre-native\n' > "$TARGET/data/docview/herdr-docrender"
+          chmod +x "$TARGET/data/docview/herdr-docrender"
+          PRE_BIN_HASH="$(shasum -a 256 "$TARGET/data/docview/herdr-docrender" | awk '{print $1}')"
           HERDR_SKIP_CHECK=1 HOME="$CLEAN_HOME" bash install.sh --target "$TARGET" --skip-tests
+          printf '// v1-sentinel\n' >> "$TARGET/mods/git-panel/main.js"
+          OLD_HASH="$(shasum -a 256 "$TARGET/mods/git-panel/main.js" | awk '{print $1}')"
+          printf '#!/bin/sh\necho v1-bin-sentinel\n' > "$TARGET/data/docview/herdr-docrender"
+          chmod +x "$TARGET/data/docview/herdr-docrender"
+          touch -t 202001010000 "$TARGET/data/docview/herdr-docrender"
+          V1_BIN_HASH="$(shasum -a 256 "$TARGET/data/docview/herdr-docrender" | awk '{print $1}')"
           HERDR_SKIP_CHECK=1 HOME="$CLEAN_HOME" bash install.sh --target "$TARGET" --skip-tests
+          V2_HASH="$(shasum -a 256 "$TARGET/mods/git-panel/main.js" | awk '{print $1}')"
+          V2_BIN_HASH="$(shasum -a 256 "$TARGET/data/docview/herdr-docrender" | awk '{print $1}')"
+          test "$OLD_HASH" != "$V2_HASH"
+          test "$V1_BIN_HASH" != "$V2_BIN_HASH"
           node scripts/doctor.mjs --json --target "$TARGET"
+          node scripts/bench-smoke.mjs --target "$TARGET" --strict-native
           HOME="$CLEAN_HOME" bash install.sh --rollback --target "$TARGET"
+          NEW_HASH="$(shasum -a 256 "$TARGET/mods/git-panel/main.js" | awk '{print $1}')"
+          RB_BIN_HASH="$(shasum -a 256 "$TARGET/data/docview/herdr-docrender" | awk '{print $1}')"
+          test "$OLD_HASH" = "$NEW_HASH"
+          test "$V1_BIN_HASH" = "$RB_BIN_HASH"
+          node -e '
+            const { recoverInterruptedTx } = await import("./scripts/install-lib.mjs");
+            const fs = await import("node:fs"), path = await import("node:path");
+            const target = process.argv[1];
+            const rec = path.join(target, "data/herdr-recovery");
+            const undo = path.join(rec, ".undo-ci");
+            fs.mkdirSync(path.join(undo, "mods/git-panel"), { recursive: true });
+            fs.copyFileSync(path.join(target, "mods/git-panel/main.js"), path.join(undo, "mods/git-panel/main.js"));
+            fs.writeFileSync(path.join(target, "mods/git-panel/main.js"), "// half-applied\n");
+            fs.writeFileSync(path.join(rec, "tx.json"), JSON.stringify({ op: "rollback", phase: "applying", undoDir: undo, stageDir: path.join(rec, ".stage-ci"), plannedRels: ["mods/git-panel/main.js"], hadPrevMap: { "mods/git-panel/main.js": true }, swapped: [{ rel: "mods/git-panel/main.js", hadPrev: true }] }));
+            const r = recoverInterruptedTx(target);
+            if (!r.recovered) process.exit(1);
+          ' "$TARGET"
+          test "$(shasum -a 256 "$TARGET/mods/git-panel/main.js" | awk '{print $1}')" = "$OLD_HASH"
+          HOME="$CLEAN_HOME" bash install.sh --uninstall --target "$TARGET"
           grep -q '"zoom":1.15' "$TARGET/settings.json"
           grep -q '"cmd-k":"custom.action"' "$TARGET/keys.json"
+          test -L "$TARGET/mods/git-panel/link.js"
+          test -d "$TARGET/mods/git-panel/empty-sub"
+          test -f "$TARGET/mods/session-park/main.js"
+          test "$(shasum -a 256 "$TARGET/data/docview/herdr-docrender" | awk '{print $1}')" = "$PRE_BIN_HASH"
+          HOME="$CLEAN_HOME" bash install.sh --uninstall --target "$TARGET"
+          test "$(shasum -a 256 "$TARGET/data/docview/herdr-docrender" | awk '{print $1}')" = "$PRE_BIN_HASH"
           rm -rf "$CLEAN_HOME"

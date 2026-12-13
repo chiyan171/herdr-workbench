@@ -3,7 +3,7 @@ import { View, div } from "gpui-kit";
 import { Editor, EditorState, Scrollbar, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import { appHome, checking, exec, focused, hc, layout, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder, window as app } from "herdr";
 import { resolveTargetMachine, shouldApplyExactUpgrade, shouldConsumeOpen } from "./core.js";
-import { address, baseName, cachedPageSync, extension, invalidateStat, isAbsolute, join, loadPreview, loadXlsxSheet, localCopy, openLocal, pageOf, pageText, pagesOf, saveToDownloads, statFile, thumbsOf } from "./engine.js";
+import { address, baseName, cachedPageSync, docPreviewEpoch, extension, invalidateStat, isAbsolute, join, loadPreview, loadXlsxSheet, localCopy, openLocal, pageOf, pageText, pagesOf, saveToDownloads, statFile, thumbsOf } from "./engine.js";
 import { SheetView } from "./sheetview.js";
 import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
@@ -106,6 +106,7 @@ export default class DocView extends View {
   }
   async apply(next, source, alive, cx) {
     if (!alive()) return;
+    if (next?._epoch != null && docPreviewEpoch(source.on, source.path) !== next._epoch) return;
     if (!source.on && next.state === "ready" && Number.isFinite(next.size) && Number.isFinite(next.mtime)) {
       this.fileStamp = { size: next.size, mtime: next.mtime };
     }
@@ -115,23 +116,45 @@ export default class DocView extends View {
       if (next.kind === "pages" && !shouldApplyExactUpgrade(alive(), this.file === source, this.preferFast)) {
         this.exactBackup = next; this.status = null; if (this.preview.kind === "markdown") this.preview = { ...this.preview, upgrading: false }; cx.notify(); return;
       }
+      if (next.kind === "pages") {
+        const readWant = () => {
+          const curP = this.preview?.state === "ready" && this.preview.kind === "pages" ? this.targetPage() : this.restore?.page;
+          return Math.max(1, Math.min(next.pages, Number(curP) || next.page || 1));
+        };
+        for (let tries = 0; tries < 3; tries++) {
+          const want = readWant();
+          if (want === next.page) break;
+          const jumped = await pageOf(next.pdf, next.key, want, next.pages, (ms) => cx.sleep(ms)).catch(() => null);
+          if (!alive() || (next._epoch != null && docPreviewEpoch(source.on, source.path) !== next._epoch)) return;
+          if (!jumped) break;
+          next = { ...next, ...jumped };
+        }
+      }
       const ext = next.ext || "png";
       if (!(await this.viewer.show({ path: next.path, ext, width: next.width, height: next.height }, cx, alive))) return;
+      if (!alive() || (next._epoch != null && docPreviewEpoch(source.on, source.path) !== next._epoch)) return;
+      const handoffPage = next.kind === "pages"
+        ? Math.max(1, Math.min(next.pages || 1, Number(this.preview?.state === "ready" && this.preview.kind === "pages" ? this.targetPage() : this.restore?.page) || next.page || 1))
+        : null;
+      if (this.nav && this.preview?.key !== next.key) this.nav = null;
       this.preview = next;
       if (next.kind === "pages") this.exactBackup = next;
       this.status = next.fast && next.upgrading ? "Rendering exact pages…" : null;
-      cx.notify();
-      const page = this.restore?.page;
       if (!next.fast) this.restore = null;
+      cx.notify();
       if (next.kind === "pages") {
-        if (page > 1 && page <= next.pages) await this.drawPages(this.selectPage(page), cx);
+        if (alive() && handoffPage && handoffPage !== next.page) {
+          this.go(handoffPage, cx);
+        }
         if (alive()) this.prefetchNext(this.preview, this.token, cx);
         if (alive()) cx.spawn(async (cx) => this.loadThumbs(next, cx));
       }
       return;
     }
     if (next.state === "ready" && next.kind === "sheet") {
-      this.sheet.top(); this.table = null; const want = this.restore?.sheet; this.restore = null;
+      const liveSheet = this.preview?.state === "ready" && this.preview.kind === "sheet" ? this.preview.sheet : this.restore?.sheet;
+      const want = Math.max(0, Math.min((next.sheets?.length ?? 1) - 1, Number(liveSheet) || 0));
+      this.sheet.top(); this.table = null; this.restore = null;
       this.preview = next; this.status = null; this.sheetTabs.scroll_to_item(0); cx.notify();
       if (want > 0 && want < next.sheets.length) this.selectSheet(want, cx);
       return;
@@ -148,11 +171,11 @@ export default class DocView extends View {
     if (p.state !== "ready" || p.kind !== "sheet" || idx === p.sheet || idx < 0 || idx >= p.sheets.length) return;
     if (p.loaded[idx]) { this.preview = { ...p, sheet: idx }; this.sheet.top(); this.sheetTabs.scroll_to_item(idx); cx.notify(); return; }
     if (!p.lazy) return;
-    const token = this.token; this.status = `Loading ${p.sheets[idx].name}…`; cx.notify();
+    const token = this.token, origKey = p.key; this.status = `Loading ${p.sheets[idx].name}…`; cx.notify();
     cx.spawn(async (cx) => {
       try {
         const data = await loadXlsxSheet(p.local, p.key, idx, (ms) => cx.sleep(ms));
-        if (this.token !== token || this.preview.kind !== "sheet") return;
+        if (this.token !== token || this.preview.kind !== "sheet" || this.preview.key !== origKey) return;
         this.preview = { ...this.preview, loaded: { ...this.preview.loaded, [idx]: data.active }, sheet: idx }; this.sheet.top(); this.sheetTabs.scroll_to_item(idx);
       } catch (e) { if (this.token === token) notify({ title: "docview", body: e?.message || String(e), level: "error" }); }
       finally { if (this.token === token) { this.status = null; cx.notify(); } }
@@ -185,9 +208,10 @@ export default class DocView extends View {
   async drawPages(nav, cx) {
     try {
       while (this.currentNav() === nav && this.preview.page !== nav.page) {
-        const page = nav.page, p = this.preview, alive = () => this.currentNav() === nav && nav.page === page;
+        const page = nav.page, p = this.preview, origKey = p.key, alive = () => this.currentNav() === nav && nav.page === page && this.preview?.key === origKey;
         const next = await pageOf(p.pdf, p.key, page, p.pages, (ms) => cx.sleep(ms));
         if (!alive() || !(await this.viewer.show({ path: next.path, ext: next.ext || "png", width: next.width, height: next.height }, cx, alive))) break;
+        if (this.preview?.key !== origKey) break;
         this.preview = { ...this.preview, ...next }; this.exactBackup = this.preview; this.prefetchNext(this.preview, this.token, cx); cx.notify();
         if (nav.page === page) break;
       }

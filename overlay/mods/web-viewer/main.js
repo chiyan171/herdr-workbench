@@ -74,16 +74,36 @@ async function ensureDaemon(sleepFn, forceRefresh = false) {
       const src = swiftSourcePath();
       const root = dataRoot();
       const sf = stateFile();
-      // Compile on-demand if binary is missing or source changed, then launch daemon detached
+      const recRoot = `${appHome()}/data/herdr-recovery`;
+      // Compile on-demand if binary is missing or source changed (coordinated with .op.lock & source-sig), then launch daemon detached
       const bootSh = `mkdir -p "$3"
 if [ ! -x "$1" ] || [ "$2" -nt "$1" ]; then
   SWIFTC=$(command -v swiftc 2>/dev/null || echo /usr/bin/swiftc)
   [ -x "$SWIFTC" ] || { echo "swiftc_missing" >&2; exit 127; }
+  [ -f "$2" ] || exit 1
+  SRC_SIG=$(cksum "$2" 2>/dev/null || true)
   TMP="$1.tmp.$$"
-  "$SWIFTC" -O "$2" -o "$TMP" -framework AppKit -framework WebKit -framework CoreGraphics -framework Security && mv -f "$TMP" "$1" || { rm -f "$TMP"; exit 1; }
+  "$SWIFTC" -O "$2" -o "$TMP" -framework AppKit -framework WebKit -framework CoreGraphics -framework Security || { rm -f "$TMP"; exit 1; }
+  mkdir -p "$5" && chmod 700 "$5" 2>/dev/null || true
+  LOCK="$5/.op.lock"
+  TOK="$$-$(date +%s)-$RANDOM"
+  CAND="$LOCK.cand.$$.$RANDOM"
+  (umask 077 && printf '{"pid":%s,"host":"%s","token":"%s"}\\n' "$$" "$(hostname)" "$TOK" > "$CAND")
+  if ln "$CAND" "$LOCK" 2>/dev/null; then
+    rm -f "$CAND"
+    if [ -f "$2" ] && [ "$(cksum "$2" 2>/dev/null || true)" = "$SRC_SIG" ] && { [ ! -x "$1" ] || [ "$2" -nt "$1" ]; }; then
+      mv -f "$TMP" "$1"
+    else
+      rm -f "$TMP"
+    fi
+    if grep -q "\\"token\\":\\"$TOK\\"" "$LOCK" 2>/dev/null; then rm -f "$LOCK"; fi
+  else
+    rm -f "$CAND" "$TMP"
+  fi
 fi
+[ -x "$1" ] || exit 1
 nohup "$1" "$4" "$3" </dev/null >/dev/null 2>&1 &`;
-      const r = await exec("sh", ["-c", bootSh, "wv-boot", bin, src, root, sf], { timeout: 25000 });
+      const r = await exec("sh", ["-c", bootSh, "wv-boot", bin, src, root, sf, recRoot], { timeout: 25000 });
       if (r.code !== 0) {
         throw new Error(r.stderr?.includes("swiftc_missing") ? "未检测到 Xcode Command Line Tools (swiftc)" : (r.stderr || "启动原生 WebView 引擎失败"));
       }

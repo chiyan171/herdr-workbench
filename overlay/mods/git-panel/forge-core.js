@@ -3,59 +3,113 @@
 // - Normalizes gh & glab JSON payloads into a single unified model
 // - O(N) role/state/search filtering & structured Agent prompt builder
 
-const normHost = (h) => String(h ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").replace(/:\d+$/, "").toLowerCase();
+const normHostPort = (h) => String(h ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase();
+const normHost = (h) => normHostPort(h).replace(/:\d+$/, "");
+
+function splitHostPort(hostPort) {
+  const s = normHostPort(hostPort);
+  const m = /^([^:]+):(\d+)$/.exec(s);
+  return m ? { host: m[1], port: m[2] } : { host: s, port: "" };
+}
 
 export function parseRemoteUrl(rawUrl, configuredHosts = {}) {
-  const s = String(rawUrl ?? "").trim().replace(/\.git\/?$/i, "").replace(/\/+$/, "");
+  const raw = String(rawUrl ?? "").trim();
+  const s = raw.replace(/\.git\/?$/i, "").replace(/\/+$/, "");
   if (!s) return null;
 
-  let host = "", repoPath = "";
+  let scheme = "", host = "", port = "", repoPath = "";
   // HTTPS / HTTP / SSH scheme: https://host[:port]/group/sub/repo or ssh://git@host[:port]/group/repo
-  const urlMatch = /^(?:https?|ssh):\/\/(?:[^/@]+@)?([^/:]+)(?::\d+)?\/(.+)$/i.exec(s);
+  const urlMatch = /^(https?|ssh):\/\/(?:[^/@]+@)?([^/:]+)(?::(\d+))?\/(.+)$/i.exec(s);
   if (urlMatch) {
-    host = urlMatch[1].toLowerCase();
-    repoPath = urlMatch[2].replace(/^\/+|\/+$/g, "");
+    scheme = urlMatch[1].toLowerCase();
+    host = urlMatch[2].toLowerCase();
+    port = urlMatch[3] || "";
+    repoPath = urlMatch[4].replace(/^\/+|\/+$/g, "");
   } else {
     // SCP-like SSH: git@host:group/sub/repo
     const scpMatch = /^(?:[^/@]+@)?([^:/\s]+):(.+)$/.exec(s);
     if (!scpMatch) return null;
+    scheme = "ssh";
     host = scpMatch[1].toLowerCase();
     repoPath = scpMatch[2].replace(/^\/+|\/+$/g, "");
   }
 
   if (!host || !repoPath || !repoPath.includes("/")) return null;
-  const ghHost = normHost(configuredHosts?.github);
-  const glHost = normHost(configuredHosts?.gitlab);
+  const ghCfg = splitHostPort(configuredHosts?.github);
+  const glCfg = splitHostPort(configuredHosts?.gitlab);
   let provider = null;
-  if (host === "github.com" || host.includes("github") || (ghHost && host === ghHost)) provider = "github";
+  if (host === "github.com" || host.includes("github") || (ghCfg.host && host === ghCfg.host)) provider = "github";
   else if (
     host === "gitlab.com"
     || host.includes("gitlab")
-    || (glHost && (host === glHost || host === `gitlab-shell.${glHost.replace(/^gitlab\./, "")}`))
+    || (glCfg.host && (host === glCfg.host || host === `gitlab-shell.${glCfg.host.replace(/^gitlab\./, "")}`))
   ) provider = "gitlab";
   else return null;
 
   // GitLab SSH hosts sometimes use gitlab-shell.<domain> while API/web is gitlab.<domain>
   const webHost = provider === "gitlab" ? host.replace(/^gitlab-shell\./, "gitlab.") : host;
+  const isDefaultPort = !port || (scheme === "https" && port === "443") || (scheme === "http" && port === "80") || (scheme === "ssh" && port === "22");
+  // Preserve explicit non-default HTTP/HTTPS ports (:8443 vs :9443); map SSH custom ports (e.g. :2222) to configured web port if known
+  let webPort = "";
+  if (scheme === "http" || scheme === "https") {
+    webPort = isDefaultPort ? "" : port;
+  } else if (scheme === "ssh") {
+    const cfgForProv = provider === "gitlab" ? glCfg : ghCfg;
+    if (cfgForProv.host && cfgForProv.host === webHost && cfgForProv.port) webPort = cfgForProv.port;
+  }
+  const hostPort = webPort ? `${webHost}:${webPort}` : webHost;
+  const isPublicDefault = !webPort && (webHost === "github.com" || webHost === "gitlab.com");
+  const pathParts = repoPath.split("/");
+  // Keep explicit host prefix on any 3+-segment public GitLab namespace (e.g. forge/team/tool or team.release/apps/tool)
+  // so public GitLab subgroups NEVER collide with single-label or dotted self-hosted Forge hosts!
+  const needsExplicitPublicHost = pathParts.length >= 3;
+  const webScheme = scheme === "http" ? "http" : "https";
   return {
     provider,
+    scheme,
     host: webHost,
+    port: webPort,
+    hostPort,
+    instanceKey: `${provider}:${hostPort}`,
     repoPath,
-    spec: webHost === "github.com" || webHost === "gitlab.com" ? repoPath : `${webHost}/${repoPath}`,
-    webUrl: `https://${webHost}/${repoPath}`,
+    spec: (isPublicDefault && !needsExplicitPublicHost) ? repoPath : `${hostPort}/${repoPath}`,
+    webUrl: `${webScheme}://${hostPort}/${repoPath}`,
+    rawUrl: raw,
   };
+}
+
+export function repoMatchesConfiguredHost(repo, cfgHost, provider) {
+  const r = String(repo ?? "").trim().replace(/^https?:\/\//i, "").replace(/\.git\/?$/i, "").replace(/^\/+|\/+$/g, "");
+  if (!r) return true;
+  const rLower = r.toLowerCase();
+  const parts = rLower.split("/");
+  const defaultHost = provider === "gitlab" ? "gitlab.com" : "github.com";
+  const cfgHp = normHostPort(cfgHost) || defaultHost;
+  // Canonical 3+-segment specs ALWAYS carry the host in segment 0 (public GitLab subgroups include `gitlab.com/...`).
+  // Treating segment 0 as explicit host prevents self-hosted `forge/team/tool` or `gitlab.work.test/team/tool`
+  // from ever matching `gitlab.com` (and vice versa).
+  const repoHp = parts.length >= 3 ? parts[0] : defaultHost;
+  return repoHp === cfgHp;
 }
 
 export function detectRemotes(remoteVerboseText, configuredHosts = {}) {
   const seen = new Set();
   const list = [];
+  const byName = Object.create(null);
   for (const line of String(remoteVerboseText ?? "").split(/\r?\n/)) {
-    const m = /^(\S+)\s+(\S+)\s+\((fetch|push)\)$/.exec(line.trim());
+    const m = /^([^\t\s]+)\s+(.+?)\s+\((fetch|push)\)$/.exec(line.trim());
     if (!m) continue;
-    const [, name, url] = m;
+    const [, name, url, dir] = m;
     const parsed = parseRemoteUrl(url, configuredHosts);
+    if (!byName[name]) byName[name] = { remote: name, fetch: [], push: [] };
+    const dirEntry = parsed
+      ? { remote: name, direction: dir, ...parsed }
+      : { remote: name, direction: dir, provider: "", rawUrl: url, unparsed: true };
+    if (!byName[name][dir].some((e) => e.rawUrl === dirEntry.rawUrl)) {
+      byName[name][dir].push(dirEntry);
+    }
     if (!parsed) continue;
-    const key = `${name}\0${parsed.provider}\0${parsed.host}\0${parsed.repoPath}`;
+    const key = `${name}\0${parsed.provider}\0${parsed.hostPort}\0${parsed.repoPath}`;
     if (seen.has(key)) continue;
     seen.add(key);
     list.push({ remote: name, ...parsed });
@@ -67,7 +121,111 @@ export function detectRemotes(remoteVerboseText, configuredHosts = {}) {
       ?? matches.find((r) => r.remote === "upstream")
       ?? matches[0];
   };
-  return { all: list, github: pick("github"), gitlab: pick("gitlab") };
+  return { all: list, byName, github: pick("github"), gitlab: pick("gitlab") };
+}
+
+function matchRepoSpecQuality(entry, wantRepo, defaultHost, allowBareDefaultFallback = true) {
+  if (!wantRepo) return 2;
+  const entryHp = String(entry.hostPort || entry.host || "").toLowerCase();
+  const entryPath = String(entry.repoPath || "").toLowerCase();
+  // Exact host/path match (tier 2): unambiguous for single-label self-hosted hosts (forge/team/tool) and explicit host specs.
+  if (entryHp && wantRepo === `${entryHp}/${entryPath}`) return 2;
+  // Bare repoPath match on default public host (tier 1): only when wantRepo did NOT specify an explicit host/scheme/self-hosted host.
+  if (allowBareDefaultFallback && entryHp === defaultHost && wantRepo === entryPath) return 1;
+  return 0;
+}
+
+function entryMatchesRepoSpec(entry, wantRepo, defaultHost, allowBareDefaultFallback = true) {
+  return matchRepoSpecQuality(entry, wantRepo, defaultHost, allowBareDefaultFallback) > 0;
+}
+
+export function resolveVerifiedRemoteEntry(remotes, provider, repo = "", opts = {}) {
+  const o = typeof opts === "string" ? { preferredName: opts } : (opts || {});
+  const direction = o.direction === "push" ? "push" : "fetch";
+  const pref = String(o.preferredName ?? "").trim();
+  const rawRepo = String(repo ?? "").trim();
+  const hasExplicitScheme = /^https?:\/\//i.test(rawRepo);
+  const wantRepo = rawRepo.replace(/^https?:\/\//i, "").replace(/\.git\/?$/i, "").replace(/^\/+|\/+$/g, "").toLowerCase();
+  const defaultHost = provider === "gitlab" ? "gitlab.com" : "github.com";
+  const byName = remotes?.byName && typeof remotes.byName === "object" ? remotes.byName : null;
+  const wantParts = wantRepo ? wantRepo.split("/") : [];
+  // Strict canonical host invariant: ONLY bare 2-segment `owner/repo` (without explicit scheme) may fall back to
+  // the default public host (`github.com` / `gitlab.com`). Any 3+-segment spec (`forge/team/tool`,
+  // `gitlab.work.test/team/tool`, `gitlab.com/forge/team/tool`, `github.example.test/team/tool`) MUST match
+  // `hostPort/repoPath` explicitly (tier 2) and NEVER fall back to public `gitlab.com` / `github.com`!
+  const allowBareFallback = !hasExplicitScheme && wantParts.length === 2;
+
+  if (byName && Object.keys(byName).length > 0) {
+    const candidates = [];
+    for (const [rName, dirs] of Object.entries(byName)) {
+      const allDirEntries = Array.isArray(dirs?.[direction]) ? dirs[direction] : [];
+      const provEntries = allDirEntries.filter((e) => e?.provider === provider);
+      if (!provEntries.length) continue;
+      // For push, EVERY configured push URL on this remote (including unparsed local/archive paths or other hosts) must match!
+      if (direction === "push" && allDirEntries.length !== provEntries.length) continue;
+      let matchedEntry = provEntries[0];
+      let quality = 2;
+      if (wantRepo) {
+        const allMatch = direction === "push"
+          ? allDirEntries.every((e) => e?.provider === provider && entryMatchesRepoSpec(e, wantRepo, defaultHost, allowBareFallback))
+          : provEntries.some((e) => entryMatchesRepoSpec(e, wantRepo, defaultHost, allowBareFallback));
+        if (!allMatch) continue;
+        matchedEntry = provEntries.find((e) => matchRepoSpecQuality(e, wantRepo, defaultHost, allowBareFallback) === 2)
+          ?? provEntries.find((e) => entryMatchesRepoSpec(e, wantRepo, defaultHost, allowBareFallback))
+          ?? provEntries[0];
+        quality = direction === "push"
+          ? Math.min(...allDirEntries.map((e) => matchRepoSpecQuality(e, wantRepo, defaultHost, allowBareFallback)))
+          : matchRepoSpecQuality(matchedEntry, wantRepo, defaultHost, allowBareFallback);
+      }
+      candidates.push({ remote: rName, entry: matchedEntry, url: matchedEntry?.rawUrl || "", quality });
+    }
+    if (!candidates.length) return null;
+    // Prefer exact host/path matches (tier 2) over bare default-host fallback (tier 1) so self-hosted `forge/team/tool`
+    // NEVER resolves to public `gitlab.com/forge/team/tool`, and fail closed if multiple distinct instances tie!
+    const bestQ = Math.max(...candidates.map((c) => c.quality));
+    const best = candidates.filter((c) => c.quality === bestQ);
+    if (wantRepo) {
+      const distinctInstances = new Set(best.map((c) => `${c.entry?.hostPort || c.entry?.host}/${c.entry?.repoPath}`.toLowerCase()));
+      if (distinctInstances.size > 1) return null;
+    }
+    if (pref) {
+      const exact = best.find((c) => c.remote === pref);
+      if (exact) return { remote: exact.remote, entry: exact.entry, url: exact.url };
+    }
+    const chosen = best.find((c) => c.remote === "origin") ?? best[0];
+    return { remote: chosen.remote, entry: chosen.entry, url: chosen.url };
+  }
+
+  const list = Array.isArray(remotes?.all) ? remotes.all.filter((r) => r?.provider === provider && r?.remote) : [];
+  if (!list.length) return null;
+  if (wantRepo) {
+    const scored = list.map((r) => ({ r, q: matchRepoSpecQuality(r, wantRepo, defaultHost, allowBareFallback) })).filter((x) => x.q > 0);
+    if (!scored.length) return null;
+    const bestQ = Math.max(...scored.map((x) => x.q));
+    const matched = scored.filter((x) => x.q === bestQ).map((x) => x.r);
+    const distinctInstances = new Set(matched.map((r) => `${r.hostPort || r.host}/${r.repoPath}`.toLowerCase()));
+    if (distinctInstances.size > 1) return null;
+    const chosen = (pref ? matched.find((r) => r.remote === pref) : null)
+      ?? matched.find((r) => r.remote === "origin")
+      ?? matched[0];
+    return { remote: chosen.remote, entry: chosen, url: chosen.rawUrl || "" };
+  }
+  if (pref) {
+    const exact = list.find((r) => r.remote === pref);
+    if (exact) return { remote: exact.remote, entry: exact, url: exact.rawUrl || "" };
+  }
+  const picked = remotes?.[provider];
+  const chosen = (picked?.remote && list.find((r) => r.remote === picked.remote)) || list[0];
+  return chosen ? { remote: chosen.remote, entry: chosen, url: chosen.rawUrl || "" } : null;
+}
+
+export function resolveVerifiedRemote(remotes, provider, repo = "", opts = {}) {
+  return resolveVerifiedRemoteEntry(remotes, provider, repo, opts)?.remote ?? null;
+}
+
+export function isCliMissingError(err) {
+  if (!err || err.kind === "transport-error") return false;
+  return err.cliMissing === true || err.kind === "not-installed";
 }
 
 const CI_ORDER = ["fail", "running", "pass"];
@@ -146,11 +304,13 @@ export function normalizeGithubPr(raw) {
     : [];
 
   const urlStr = String(p.url ?? "");
-  const repoFromUrl = (() => {
-    const m = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/\d+/i.exec(urlStr);
-    return m ? m[1] : "";
-  })();
-  const repo = String(p.repository?.nameWithOwner || p.repository?.name || repoFromUrl || "");
+  const urlMatch = /^https?:\/\/([^/]+)\/([^/]+\/[^/]+)\/pull\/\d+/i.exec(urlStr);
+  const urlHost = urlMatch ? urlMatch[1].toLowerCase() : "";
+  const urlPath = urlMatch ? urlMatch[2] : "";
+  const rawRepo = String(p.repository?.nameWithOwner || p.repository?.name || urlPath || "").trim();
+  const repo = rawRepo
+    ? ((urlHost && urlHost !== "github.com" && !rawRepo.toLowerCase().startsWith(`${urlHost}/`)) ? `${urlHost}/${rawRepo}` : rawRepo)
+    : "";
 
   return {
     provider: "github",
@@ -298,8 +458,9 @@ export function classifyForgeError(stderr, code, provider) {
   const s = String(stderr ?? "").trim();
   const low = s.toLowerCase();
   const bin = provider === "gitlab" ? "glab" : "gh";
-  if (code === 127 || low.includes("command not found") || low.includes("enoent")) {
-    return { kind: "not-installed", message: `未安装 ${bin} CLI，请先安装：brew install ${bin}` };
+  const missingBinRe = new RegExp(`(?:^|[:\\s/])${bin}(?:[:\\s]|$).*(?:command not found|not found|no such file|enoent)`, "i");
+  if ((code === 127 && (missingBinRe.test(s) || low.includes("enoent") || low.includes(`${bin}: not found`))) || missingBinRe.test(s)) {
+    return { kind: "not-installed", cliMissing: true, message: `未安装 ${bin} CLI，请先安装：brew install ${bin}` };
   }
   if (low.includes("not logged") || low.includes("401") || low.includes("authentication") || low.includes("auth login") || low.includes("could not authenticate") || low.includes("invalid token")) {
     return { kind: "not-authenticated", message: `${bin} 未认证或 Token 失效，请在终端运行 \`${bin} auth login\`` };
@@ -364,14 +525,19 @@ export function normalizeForgeConfig(raw) {
 export function buildForgeEnvPairs(provider, cfg) {
   const c = cfg && typeof cfg === "object" ? cfg : {};
   const cleanVal = (v) => String(v ?? "").replace(/[\0\r\n]+/g, "").trim();
-  const host = cleanVal(c.host);
+  const host = normHostPort(cleanVal(c.host));
   const token = cleanVal(c.token);
   const proxy = cleanVal(c.proxy);
   const pairs = [];
   if (provider === "github") {
     pairs.push("GH_NO_UPDATE_NOTIFIER=1");
+    const isEnterpriseServer = Boolean(host && host !== "github.com" && !/\.ghe\.com$/i.test(host));
     if (host && host !== "github.com") pairs.push(`GH_HOST=${host}`);
-    if (token) pairs.push(`GH_TOKEN=${token}`);
+    if (token) {
+      // `gh` uses GH_ENTERPRISE_TOKEN for GitHub Enterprise Server hosts and ignores GH_TOKEN there;
+      // `github.com` and `*.ghe.com` use GH_TOKEN. Keep them isolated so GHES tokens never leak to github.com.
+      pairs.push(isEnterpriseServer ? `GH_ENTERPRISE_TOKEN=${token}` : `GH_TOKEN=${token}`);
+    }
   } else if (provider === "gitlab") {
     pairs.push("GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false");
     if (host) pairs.push(`GITLAB_HOST=${host}`);
@@ -502,20 +668,27 @@ export function resolveSelectedItem(items, selectedKey, detail = null) {
   return null;
 }
 
-export function normalizeGithubRepo(raw) {
+export function normalizeGithubRepo(raw, host = "") {
   const r = raw && typeof raw === "object" ? raw : {};
   const fullName = String(r.full_name || r.nameWithOwner || r.name || "").trim();
   const name = String(r.name || fullName.split("/").pop() || "").trim();
+  const htmlUrl = String(r.html_url || r.url || "");
+  let h = typeof host === "string" ? host.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase() : "";
+  if (!h && htmlUrl) {
+    const m = /^https?:\/\/([^/]+)/i.exec(htmlUrl);
+    if (m?.[1]) h = m[1].toLowerCase();
+  }
+  const spec = (!h || h === "github.com") ? fullName : `${h}/${fullName}`;
   return {
-    key: `gh-repo-${fullName}`,
+    key: `gh-repo-${spec}`,
     provider: "github",
-    spec: fullName,
+    spec,
     fullName,
     name,
     visibility: (r.private || r.isPrivate) ? "private" : "public",
     defaultBranch: String(r.default_branch || r.defaultBranchRef?.name || "main"),
     updatedAt: String(r.pushed_at || r.pushedAt || r.updated_at || r.updatedAt || ""),
-    url: String(r.html_url || r.url || ""),
+    url: htmlUrl,
     archived: Boolean(r.archived || r.isArchived),
   };
 }
@@ -524,12 +697,12 @@ export function normalizeGitlabRepo(raw, host = "") {
   const r = raw && typeof raw === "object" ? raw : {};
   const fullName = String(r.path_with_namespace || r.pathWithNamespace || r.name || "").trim();
   const webUrl = String(r.web_url || r.url || "");
-  let h = String(host ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase();
+  let h = typeof host === "string" ? host.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase() : "";
   if (!h && webUrl) {
     const m = /^https?:\/\/([^/]+)/i.exec(webUrl);
     if (m?.[1]) h = m[1].toLowerCase();
   }
-  const spec = (!h || h === "gitlab.com") ? fullName : `${h}/${fullName}`;
+  const spec = (!h || (h === "gitlab.com" && fullName.split("/").length < 3)) ? fullName : `${h}/${fullName}`;
   return {
     key: `gl-repo-${spec}`,
     provider: "gitlab",

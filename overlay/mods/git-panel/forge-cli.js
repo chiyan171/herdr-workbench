@@ -3,9 +3,10 @@ import { appHome, exec, hc, home, spaces, panes } from "herdr";
 import { mkdir, readFile, writeFile } from "fs/promises";
 import {
   buildForgeAgentPrompt, buildForgeEnvPairs, classifyForgeError, detectRemotes,
-  extractForgeImportSources,
+  extractForgeImportSources, isCliMissingError,
   normalizeForgeConfig, normalizeGithubPr, normalizeGithubRepo,
-  normalizeGitlabMr, normalizeGitlabRepo,
+  normalizeGitlabMr, normalizeGitlabRepo, repoMatchesConfiguredHost,
+  resolveVerifiedRemoteEntry,
 } from "./forge-core.js";
 import { buildPureGitCheckoutSpec, stripLocalProxyEnv } from "./remote-batch.js";
 
@@ -15,13 +16,42 @@ const ME_TTL_MS = 600000;     // 10 min cached username
 const STALE_MAX_MS = 1800000; // 30 min stale-usable for <1ms instant paint
 const TIMEOUT = 25000;
 
-const cache = globalThis[Symbol.for("git-panel.forgeCache.v1")] ??= new Map();
+const cache = globalThis[Symbol.for("git-panel.forgeCache.v2")] ??= new Map();
 const inFlight = new Map();
 const binCache = globalThis[Symbol.for("git-panel.forgeBins.v1")] ??= { gh: null, glab: null };
+const verifiedCliLogins = new Map();
 let forgeCfgCache = null;
-let diskHydrated = Boolean(globalThis[Symbol.for("git-panel.forgeDiskLoaded.v1")]);
+let configEpoch = 1;
+let diskHydrated = Boolean(globalThis[Symbol.for("git-panel.forgeDiskLoaded.v2")]);
 let diskSaving = false;
 let lastDiskSaveAt = 0;
+
+export function getConfigEpoch() { return configEpoch; }
+
+function fnv1aHex(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function accountNamespace(provider, cfg, on = null) {
+  const host = String(cfg?.host || (provider === "gitlab" ? "gitlab.com" : "github.com")).trim().toLowerCase();
+  const tok = String(cfg?.token || "").trim();
+  if (tok) {
+    // Non-sensitive deterministic namespace distinguishing accounts/tokens without writing any secret to disk
+    return `${host}#t:${fnv1aHex(`${provider}\0${host}\0${tok.length}\0${tok}`)}`;
+  }
+  const login = verifiedCliLogins.get(`${provider}\0${on ?? ""}\0${host}`) || "";
+  return login ? `${host}#u:${login.toLowerCase()}` : `${host}#anon`;
+}
+
+function isDiskCacheEligible(key) {
+  if (!(key.startsWith("list:") || key.startsWith("me:") || key.startsWith("repos:"))) return false;
+  return !key.includes("#anon:");
+}
 
 const cfgPath = () => `${appHome()}/data/git-panel/forge-config.json`;
 const cachePath = () => `${appHome()}/data/git-panel/forge-cache.json`;
@@ -29,7 +59,7 @@ const cachePath = () => `${appHome()}/data/git-panel/forge-cache.json`;
 async function hydrateDiskCache() {
   if (diskHydrated) return;
   diskHydrated = true;
-  globalThis[Symbol.for("git-panel.forgeDiskLoaded.v1")] = true;
+  globalThis[Symbol.for("git-panel.forgeDiskLoaded.v2")] = true;
   try {
     const raw = await readFile(cachePath(), "utf8").catch(() => null);
     if (!raw) return;
@@ -37,6 +67,7 @@ async function hydrateDiskCache() {
     const now = Date.now();
     for (const [k, entry] of Object.entries(obj || {})) {
       if (!entry || typeof entry.at !== "number" || now - entry.at > STALE_MAX_MS) continue;
+      if (!isDiskCacheEligible(k)) continue;
       if (!cache.has(k)) cache.set(k, entry);
     }
   } catch {}
@@ -55,7 +86,7 @@ function scheduleDiskCacheSave() {
       for (const [k, entry] of cache.entries()) {
         if (count >= 80) break;
         if (!entry || ts - entry.at > STALE_MAX_MS) continue;
-        if (k.startsWith("list:") || k.startsWith("me:") || k.startsWith("repos:")) { out[k] = entry; count++; }
+        if (isDiskCacheEligible(k)) { out[k] = entry; count++; }
       }
       await mkdir(`${appHome()}/data/git-panel`, { recursive: true }).catch(() => {});
       await writeFile(cachePath(), JSON.stringify(out), "utf8");
@@ -65,16 +96,29 @@ function scheduleDiskCacheSave() {
   })();
 }
 
-export function listCacheKey(provider, { on, repo = "", state = "open" } = {}) {
-  return `list:${provider}:${on ?? ""}:${repo || "__GLOBAL__"}:${state}`;
+function currentNsSync(provider, on = null) {
+  const cfg = forgeCfgCache?.[provider] ?? null;
+  return accountNamespace(provider, cfg, on);
 }
 
-export function reposCacheKey(provider, { on } = {}) {
-  return `repos:${provider}:${on ?? ""}`;
+export function listCacheKey(provider, { on, repo = "", state = "open", ns = null } = {}) {
+  const acct = ns ?? currentNsSync(provider, on);
+  return `list:${provider}:${acct}:${on ?? ""}:${repo || "__GLOBAL__"}:${state}`;
 }
 
-export function viewCacheKey(provider, number, { cwd, on, repo = "" } = {}) {
-  return `view:${provider}:${on ?? ""}:${repo || cwd}:${number}`;
+export function reposCacheKey(provider, { on, ns = null } = {}) {
+  const acct = ns ?? currentNsSync(provider, on);
+  return `repos:${provider}:${acct}:${on ?? ""}`;
+}
+
+export function viewCacheKey(provider, number, { cwd, on, repo = "", ns = null } = {}) {
+  const acct = ns ?? currentNsSync(provider, on);
+  return `view:${provider}:${acct}:${on ?? ""}:${repo || cwd}:${number}`;
+}
+
+export function meCacheKey(provider, { on, ns = null } = {}) {
+  const acct = ns ?? currentNsSync(provider, on);
+  return `me:${provider}:${acct}:${on ?? ""}`;
 }
 
 export function peekCached(key) {
@@ -142,6 +186,7 @@ export async function detectLocalForgeDefaults() {
 
 export async function loadForgeConfig(force = false) {
   if (!force && forgeCfgCache) return forgeCfgCache;
+  const startEpoch = configEpoch;
   let parsed = {};
   try {
     const raw = await readFile(cfgPath(), "utf8").catch(() => null);
@@ -157,16 +202,24 @@ export async function loadForgeConfig(force = false) {
       if (!norm.github.token && detected.github.token) norm.github.token = detected.github.token;
     }
   }
+  // Never publish or return a stale config snapshot if saveForgeConfig() advanced configEpoch while reading!
+  if (configEpoch !== startEpoch) {
+    return forgeCfgCache ?? loadForgeConfig(true);
+  }
   forgeCfgCache = norm;
   return forgeCfgCache;
 }
 
 export async function saveForgeConfig(next) {
   const norm = normalizeForgeConfig(next);
+  configEpoch++;
+  importSourcesCache.clear();
   await mkdir(`${appHome()}/data/git-panel`, { recursive: true }).catch(() => {});
   await writeFile(cfgPath(), JSON.stringify(norm, null, 2) + "\n", "utf8");
   await exec("chmod", ["600", cfgPath()], { timeout: 2000 }).catch(() => {});
   forgeCfgCache = norm;
+  configEpoch++;
+  verifiedCliLogins.clear();
   clearForgeCache();
   return norm;
 }
@@ -182,19 +235,29 @@ async function findBin(name, on) {
   return name;
 }
 
-async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, localOnly = true } = {}) {
+async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, localOnly = true, repo = "" } = {}) {
   const runOn = localOnly ? null : on;
   const runCwd = localOnly && on ? home() : cwd;
   const bin = await findBin(provider === "gitlab" ? "glab" : "gh", runOn);
-  const fullCfg = cfg ?? (await loadForgeConfig())[provider];
+  const rawCfg = cfg ?? (await loadForgeConfig())[provider];
+  const targetRepo = String(repo ?? "").trim();
+  // Never leak configured instance A's host/token into CLI calls targeting a different instance B!
+  // Uses explicit structured `repo` parameter (never argv parsing) so `--body "--repo=..."` can never spoof host matching.
+  const fullCfg = (targetRepo && !repoMatchesConfiguredHost(targetRepo, rawCfg?.host, provider))
+    ? { ...rawCfg, host: "", token: "" }
+    : rawCfg;
   const envPairs = stripLocalProxyEnv(buildForgeEnvPairs(provider, fullCfg), Boolean(runOn));
-  const r = await (envPairs.length
-    ? exec("env", [...envPairs, bin, ...args], { cwd: runCwd, on: runOn, timeout })
-    : exec(bin, args, { cwd: runCwd, on: runOn, timeout })
-  ).catch((e) => ({ code: 127, stdout: "", stderr: String(e?.message ?? e) }));
+  let r;
+  try {
+    r = await (envPairs.length
+      ? exec("env", [...envPairs, bin, ...args], { cwd: runCwd, on: runOn, timeout })
+      : exec(bin, args, { cwd: runCwd, on: runOn, timeout }));
+  } catch (e) {
+    throw Object.assign(new Error(String(e?.message ?? e)), { kind: "transport-error", code: -1, cliMissing: false });
+  }
   if (r.code !== 0) {
     const err = classifyForgeError(r.stderr || r.stdout, r.code, provider);
-    throw Object.assign(new Error(err.message), { kind: err.kind, code: r.code });
+    throw Object.assign(new Error(err.message), { kind: err.kind, code: r.code, cliMissing: Boolean(err.cliMissing) });
   }
   return r.stdout || "";
 }
@@ -228,26 +291,66 @@ export async function testForgeConnection(provider, cfg, { cwd, on } = {}) {
   }
 }
 
+function parseCliJson(text, expect = "array") {
+  const s = String(text ?? "").trim();
+  if (!s) throw new Error("CLI 返回空响应");
+  let val;
+  try {
+    val = JSON.parse(s);
+  } catch (e) {
+    throw new Error(`CLI 返回无效 JSON：${e?.message ?? e}`);
+  }
+  if (expect === "array") {
+    if (!Array.isArray(val)) throw new Error("CLI 返回的 JSON 不是数组");
+    return val;
+  }
+  if (!val || typeof val !== "object" || Array.isArray(val)) {
+    throw new Error("CLI 返回的 JSON 不是对象");
+  }
+  return val;
+}
+
+const inFlightSeq = new Map();
+
 function cached(key, fn, force = false, ttl = TTL_MS) {
   const hit = cache.get(key);
   if (!force && hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.val);
-  if (inFlight.has(key)) return inFlight.get(key);
+  if (!force && inFlight.has(key)) return inFlight.get(key);
+  const seq = (inFlightSeq.get(key) ?? 0) + 1;
+  inFlightSeq.set(key, seq);
+  const startEpoch = configEpoch;
   const p = fn().then((val) => {
-    cache.set(key, { val, at: Date.now() });
-    if (cache.size > 160) cache.delete(cache.keys().next().value);
-    if (key.startsWith("list:") || key.startsWith("me:") || key.startsWith("repos:")) scheduleDiskCacheSave();
+    if (inFlightSeq.get(key) === seq && configEpoch === startEpoch) {
+      cache.set(key, { val, at: Date.now() });
+      if (cache.size > 160) cache.delete(cache.keys().next().value);
+      if (isDiskCacheEligible(key)) scheduleDiskCacheSave();
+    }
     return val;
-  }).finally(() => inFlight.delete(key));
+  }).finally(() => {
+    if (inFlight.get(key) === p) inFlight.delete(key);
+  });
   inFlight.set(key, p);
   return p;
 }
 
 export function clearForgeCache(prefix = "") {
-  for (const k of cache.keys()) if (!prefix || k.startsWith(prefix)) cache.delete(k);
+  if (!prefix) {
+    configEpoch++;
+    verifiedCliLogins.clear();
+  }
+  for (const k of [...cache.keys()]) {
+    if (!prefix || k.startsWith(prefix)) cache.delete(k);
+  }
+  for (const k of [...inFlight.keys()]) {
+    if (!prefix || k.startsWith(prefix)) {
+      inFlight.delete(k);
+      inFlightSeq.set(k, (inFlightSeq.get(k) ?? 0) + 1);
+    }
+  }
 }
 
-export async function readRemotes(cwd, on) {
-  if (!cwd) return { all: [], github: null, gitlab: null };
+export async function readRemotes(cwd, on, { force = false } = {}) {
+  if (!cwd) return { all: [], byName: {}, github: null, gitlab: null };
   return cached(`rem:${on ?? ""}:${cwd}`, async () => {
     const [r, cfg] = await Promise.all([
       exec("git", ["remote", "-v"], { cwd, on, timeout: 6000 }).catch(() => ({ code: 1, stdout: "" })),
@@ -257,7 +360,7 @@ export async function readRemotes(cwd, on) {
       github: cfg?.github?.host,
       gitlab: cfg?.gitlab?.host,
     });
-  });
+  }, force);
 }
 
 const githubApiBase = (host) => (!host || host === "github.com" ? "https://api.github.com" : `https://${host}/api/v3`);
@@ -327,55 +430,79 @@ function mapGithubRestPr(p) {
   });
 }
 
-export async function readMe(provider, { cwd, on } = {}) {
+const meSeq = new Map();
+
+export async function readMe(provider, { cwd, on, force = false } = {}) {
   await hydrateDiskCache();
-  const key = `me:${provider}:${on ?? ""}`;
-  const hit = cache.get(key);
-  if (hit && hit.val && Date.now() - hit.at < ME_TTL_MS) return hit.val;
-  if (inFlight.has(key)) return inFlight.get(key);
-  const p = (async () => {
-    try {
-      const fullCfg = (await loadForgeConfig())[provider];
-      let user = "";
-      if (fullCfg?.token && !fullCfg.proxy) {
-        try {
-          if (provider === "github") {
-            const apiHost = !fullCfg.host || fullCfg.host === "github.com" ? "https://api.github.com" : `https://${fullCfg.host}/api/v3`;
-            const u = await fetchJson(`${apiHost}/user`, { Authorization: `Bearer ${fullCfg.token}`, Accept: "application/vnd.github+json", "User-Agent": "herdr-git-panel" });
-            user = String(u?.login || "");
-          } else if (fullCfg.host) {
-            const u = await fetchJson(`https://${fullCfg.host}/api/v4/user`, { "PRIVATE-TOKEN": fullCfg.token });
-            user = String(u?.username || u?.name || "");
-          }
-        } catch {}
-      }
-      if (!user) {
+  const startCfgEpoch = configEpoch;
+  const fullCfg = (await loadForgeConfig())[provider];
+  const host = String(fullCfg?.host || (provider === "gitlab" ? "gitlab.com" : "github.com")).trim().toLowerCase();
+  const lk = `${provider}\0${on ?? ""}\0${host}`;
+  const ns = accountNamespace(provider, fullCfg, on);
+  const key = meCacheKey(provider, { on, ns });
+  return cached(key, async () => {
+    // Advance identity sequence ONLY inside the actual executing fetcher so shared in-flight waiters never invalidate it!
+    const reqSeq = (meSeq.get(lk) || 0) + 1;
+    meSeq.set(lk, reqSeq);
+    let user = "";
+    if (fullCfg?.token && !fullCfg.proxy) {
+      try {
         if (provider === "github") {
-          user = (await runCli("github", ["api", "user", "--jq", ".login"], { cwd, on, timeout: 8000 })).trim();
-        } else {
-          const out = await runCli("gitlab", ["api", "user"], { cwd, on, timeout: 8000 });
-          const u = JSON.parse(out || "{}");
-          user = String(u.username || u.name || "");
+          const apiHost = !fullCfg.host || fullCfg.host === "github.com" ? "https://api.github.com" : `https://${fullCfg.host}/api/v3`;
+          const u = await fetchJson(`${apiHost}/user`, { Authorization: `Bearer ${fullCfg.token}`, Accept: "application/vnd.github+json", "User-Agent": "herdr-git-panel" });
+          user = String(u?.login || "");
+        } else if (fullCfg.host) {
+          const u = await fetchJson(`https://${fullCfg.host}/api/v4/user`, { "PRIVATE-TOKEN": fullCfg.token });
+          user = String(u?.username || u?.name || "");
         }
+      } catch {}
+    }
+    if (!user) {
+      if (provider === "github") {
+        user = (await runCli("github", ["api", "user", "--jq", ".login"], { cwd, on, timeout: 8000 })).trim();
+      } else {
+        const u = parseCliJson(await runCli("gitlab", ["api", "user"], { cwd, on, timeout: 8000 }), "object");
+        user = String(u.username || u.name || "");
       }
-      if (user) {
-        cache.set(key, { val: user, at: Date.now() });
-        scheduleDiskCacheSave();
-      }
-      return user;
-    } catch { return ""; }
-  })().finally(() => inFlight.delete(key));
-  inFlight.set(key, p);
-  return p;
+    }
+    if (!user) throw new Error("未获取到账号身份");
+    if (!fullCfg?.token && configEpoch === startCfgEpoch && meSeq.get(lk) === reqSeq) {
+      verifiedCliLogins.set(lk, user);
+    }
+    return user;
+  }, force, ME_TTL_MS).catch(() => "");
+}
+
+function restStrictError(msg) {
+  const err = new Error(msg);
+  err.noCliFallback = true;
+  return err;
+}
+
+async function resolveBoundNamespace(provider, fullCfg, { cwd, on, force = false } = {}) {
+  const host = String(fullCfg?.host || (provider === "gitlab" ? "gitlab.com" : "github.com")).trim().toLowerCase();
+  const tok = String(fullCfg?.token || "").trim();
+  if (!tok) {
+    const lk = `${provider}\0${on ?? ""}\0${host}`;
+    if (force || !verifiedCliLogins.has(lk)) {
+      if (force) verifiedCliLogins.delete(lk);
+      await readMe(provider, { cwd, on, force }).catch(() => "");
+    }
+  }
+  return accountNamespace(provider, fullCfg, on);
 }
 
 export async function listItems(provider, { cwd, on, repo = "", state = "open", force = false } = {}) {
   await hydrateDiskCache();
-  const key = listCacheKey(provider, { on, repo, state });
-  return cached(key, async () => {
-    const fullCfg = (await loadForgeConfig())[provider];
-    // Direct HTTPS fetch fast path (zero subprocess spawn, zero macOS Keychain IPC!)
-    if (fullCfg?.token && !fullCfg.proxy) {
+  const fullCfg = (await loadForgeConfig())[provider];
+  const hasBoundToken = Boolean(String(fullCfg?.token || "").trim())
+    && (!repo || repoMatchesConfiguredHost(repo, fullCfg?.host, provider));
+  const ns = hasBoundToken ? accountNamespace(provider, fullCfg, on) : await resolveBoundNamespace(provider, fullCfg, { cwd, on, force });
+  const key = listCacheKey(provider, { on, repo, state, ns });
+  const runFetch = async () => {
+    const restHostOk = repoMatchesConfiguredHost(repo, fullCfg?.host, provider);
+    // Direct HTTPS fetch fast path (only when target repo host matches configured Forge host!)
+    if (fullCfg?.token && !fullCfg.proxy && restHostOk) {
       try {
         if (provider === "gitlab" && fullCfg.host) {
           const glState = state === "merged" ? "merged" : state === "closed" ? "closed" : state === "all" ? "all" : "opened";
@@ -388,7 +515,8 @@ export async function listItems(provider, { cwd, on, repo = "", state = "open", 
             url = `https://${fullCfg.host}/api/v4/merge_requests?scope=all&state=${glState}&per_page=25`;
           }
           const raw = await fetchJson(url, { "PRIVATE-TOKEN": fullCfg.token });
-          return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
+          if (!Array.isArray(raw)) throw restStrictError("GitLab REST returned non-array MR list");
+          return raw.map(normalizeGitlabMr);
         }
         if (provider === "github") {
           const apiHost = githubApiBase(fullCfg.host);
@@ -396,7 +524,8 @@ export async function listItems(provider, { cwd, on, repo = "", state = "open", 
           if (repo) {
             const ghState = state === "all" ? "all" : state === "open" ? "open" : "closed";
             const raw = await fetchJson(`${apiHost}/repos/${stripHostPrefix(repo, fullCfg.host)}/pulls?state=${ghState}&per_page=30`, hdrs);
-            let list = (Array.isArray(raw) ? raw : []).map(mapGithubRestPr);
+            if (!Array.isArray(raw)) throw restStrictError("GitHub REST returned non-array PR list");
+            let list = raw.map(mapGithubRestPr);
             if (state === "merged") list = list.filter((x) => x.state === "merged");
             else if (state === "closed") list = list.filter((x) => x.state === "closed");
             return list;
@@ -406,8 +535,8 @@ export async function listItems(provider, { cwd, on, repo = "", state = "open", 
             const stQ = state === "merged" ? "is:merged" : state === "closed" ? "is:closed is:unmerged" : state === "all" ? "" : "is:open";
             const q = `is:pr involves:${me}${stQ ? ` ${stQ}` : ""}`;
             const res = await fetchJson(`${apiHost}/search/issues?q=${encodeURIComponent(q)}&sort=updated&order=desc&per_page=30`, hdrs);
-            const items = Array.isArray(res?.items) ? res.items : [];
-            return items.map((it) => {
+            if (!Array.isArray(res?.items)) throw restStrictError("GitHub Search REST returned invalid payload");
+            return res.items.map((it) => {
               const repoName = String(it.repository_url || "").replace(/^https?:\/\/[^/]+\/repos\//i, "");
               return normalizeGithubPr({
                 number: it.number,
@@ -426,44 +555,46 @@ export async function listItems(provider, { cwd, on, repo = "", state = "open", 
             });
           }
         }
-      } catch {}
+      } catch (err) {
+        if (err?.noCliFallback) throw err;
+      }
     }
     if (provider === "github") {
       if (repo) {
         const fields = "number,title,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,additions,deletions,changedFiles,mergeable,statusCheckRollup";
         const args = ["pr", "list", "--state", state, "--limit", "30", "--json", fields, "--repo", repo];
-        let raw = [];
-        try { raw = JSON.parse((await runCli("github", args, { cwd, on })) || "[]"); } catch { raw = []; }
-        return (Array.isArray(raw) ? raw : []).map(normalizeGithubPr);
+        const raw = parseCliJson(await runCli("github", args, { cwd, on, repo }));
+        return raw.map(normalizeGithubPr);
       }
       const args = ["search", "prs", "--involves", "@me", "--limit", "30", "--json", "number,title,state,isDraft,author,updatedAt,url,repository,labels,commentsCount"];
       if (state === "open" || state === "closed") args.push("--state", state);
       else if (state === "merged") args.push("--merged");
-      let raw = [];
-      try { raw = JSON.parse((await runCli("github", args, { cwd, on })) || "[]"); } catch { raw = []; }
-      return (Array.isArray(raw) ? raw : []).map(normalizeGithubPr);
+      const raw = parseCliJson(await runCli("github", args, { cwd, on }));
+      return raw.map(normalizeGithubPr);
     }
     if (repo) {
       const args = ["mr", "list", "-F", "json", "--per-page", "25", "-R", repo];
       if (state === "merged") args.push("--merged");
       else if (state === "closed") args.push("--closed");
       else if (state === "all") args.push("--all");
-      let raw = [];
-      try { raw = JSON.parse((await runCli("gitlab", args, { cwd, on })) || "[]"); } catch { raw = []; }
-      return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
+      const raw = parseCliJson(await runCli("gitlab", args, { cwd, on, repo }));
+      return raw.map(normalizeGitlabMr);
     }
     const glState = state === "merged" ? "merged" : state === "closed" ? "closed" : state === "all" ? "all" : "opened";
-    let raw = [];
-    try { raw = JSON.parse((await runCli("gitlab", ["api", `merge_requests?scope=all&state=${glState}&per_page=25`], { cwd, on })) || "[]"); } catch { raw = []; }
-    return (Array.isArray(raw) ? raw : []).map(normalizeGitlabMr);
-  }, force);
+    const raw = parseCliJson(await runCli("gitlab", ["api", `merge_requests?scope=all&state=${glState}&per_page=25`], { cwd, on }));
+    return raw.map(normalizeGitlabMr);
+  };
+  // Ambient CLI-only mode cannot atomically bind credentials between `api user` and list commands: skip shared cache.
+  return hasBoundToken ? cached(key, runFetch, force) : runFetch();
 }
 
 export async function listRepos(provider, { cwd, on, force = false } = {}) {
   await hydrateDiskCache();
-  const key = reposCacheKey(provider, { on });
-  return cached(key, async () => {
-    const fullCfg = (await loadForgeConfig())[provider];
+  const fullCfg = (await loadForgeConfig())[provider];
+  const hasBoundToken = Boolean(String(fullCfg?.token || "").trim());
+  const ns = hasBoundToken ? accountNamespace(provider, fullCfg, on) : await resolveBoundNamespace(provider, fullCfg, { cwd, on, force });
+  const key = reposCacheKey(provider, { on, ns });
+  const runFetch = async () => {
     const dedupe = (arr) => {
       const seen = new Set(), out = [];
       for (const r of arr) {
@@ -479,34 +610,49 @@ export async function listRepos(provider, { cwd, on, force = false } = {}) {
           const apiHost = githubApiBase(fullCfg.host);
           const hdrs = githubHeaders(fullCfg.token);
           const p1 = await fetchJson(`${apiHost}/user/repos?sort=pushed&direction=desc&per_page=100&affiliation=owner,collaborator,organization_member&page=1`, hdrs);
-          let raw = Array.isArray(p1) ? p1 : [];
+          if (!Array.isArray(p1)) throw restStrictError("GitHub REST repos page 1 non-array");
+          let raw = p1;
           if (raw.length === 100) {
-            const p2 = await fetchJson(`${apiHost}/user/repos?sort=pushed&direction=desc&per_page=100&affiliation=owner,collaborator,organization_member&page=2`, hdrs).catch(() => []);
-            if (Array.isArray(p2)) raw = raw.concat(p2);
+            let p2;
+            try {
+              p2 = await fetchJson(`${apiHost}/user/repos?sort=pushed&direction=desc&per_page=100&affiliation=owner,collaborator,organization_member&page=2`, hdrs);
+            } catch (e) {
+              throw restStrictError(`GitHub REST repos page 2 failed: ${e?.message ?? e}`);
+            }
+            if (!Array.isArray(p2)) throw restStrictError("GitHub REST repos page 2 non-array");
+            raw = raw.concat(p2);
           }
           return dedupe(raw.map(normalizeGithubRepo));
         }
         if (provider === "gitlab" && fullCfg.host) {
           const hdrs = { "PRIVATE-TOKEN": fullCfg.token };
           const p1 = await fetchJson(`https://${fullCfg.host}/api/v4/projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100&page=1`, hdrs);
-          let raw = Array.isArray(p1) ? p1 : [];
+          if (!Array.isArray(p1)) throw restStrictError("GitLab REST projects page 1 non-array");
+          let raw = p1;
           if (raw.length === 100) {
-            const p2 = await fetchJson(`https://${fullCfg.host}/api/v4/projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100&page=2`, hdrs).catch(() => []);
-            if (Array.isArray(p2)) raw = raw.concat(p2);
+            let p2;
+            try {
+              p2 = await fetchJson(`https://${fullCfg.host}/api/v4/projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100&page=2`, hdrs);
+            } catch (e) {
+              throw restStrictError(`GitLab REST projects page 2 failed: ${e?.message ?? e}`);
+            }
+            if (!Array.isArray(p2)) throw restStrictError("GitLab REST projects page 2 non-array");
+            raw = raw.concat(p2);
           }
           return dedupe(raw.map((p) => normalizeGitlabRepo(p, fullCfg.host)));
         }
-      } catch {}
+      } catch (err) {
+        if (err?.noCliFallback) throw err;
+      }
     }
     if (provider === "github") {
-      let raw = [];
-      try { raw = JSON.parse((await runCli("github", ["repo", "list", "--limit", "100", "--json", "nameWithOwner,name,defaultBranchRef,isPrivate,pushedAt,url,isArchived"], { cwd, on })) || "[]"); } catch { raw = []; }
-      return dedupe((Array.isArray(raw) ? raw : []).map(normalizeGithubRepo));
+      const raw = parseCliJson(await runCli("github", ["repo", "list", "--limit", "100", "--json", "nameWithOwner,name,defaultBranchRef,isPrivate,pushedAt,url,isArchived"], { cwd, on }));
+      return dedupe(raw.map(normalizeGithubRepo));
     }
-    let raw = [];
-    try { raw = JSON.parse((await runCli("gitlab", ["api", "projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100"], { cwd, on })) || "[]"); } catch { raw = []; }
-    return dedupe((Array.isArray(raw) ? raw : []).map((p) => normalizeGitlabRepo(p, fullCfg?.host || "")));
-  }, force, REPOS_TTL_MS);
+    const raw = parseCliJson(await runCli("gitlab", ["api", "projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100"], { cwd, on }));
+    return dedupe(raw.map((p) => normalizeGitlabRepo(p, fullCfg?.host || "")));
+  };
+  return hasBoundToken ? cached(key, runFetch, force, REPOS_TTL_MS) : runFetch();
 }
 
 export function prewarmForge(cwd, on, remotes) {
@@ -522,11 +668,16 @@ export function prewarmForge(cwd, on, remotes) {
 }
 
 export async function viewItem(provider, number, { cwd, on, repo = "", force = false } = {}) {
-  const key = viewCacheKey(provider, number, { cwd, on, repo });
-  return cached(key, async () => {
-    const fullCfg = (await loadForgeConfig())[provider];
-    // Direct HTTPS parallel fast path (5-10x faster than CLI spawn, zero macOS Keychain IPC)
-    if (fullCfg?.token && !fullCfg.proxy && repo) {
+  const fullCfg = (await loadForgeConfig())[provider];
+  const hasBoundToken = Boolean(String(fullCfg?.token || "").trim())
+    && (!repo || repoMatchesConfiguredHost(repo, fullCfg?.host, provider));
+  const ns = hasBoundToken ? accountNamespace(provider, fullCfg, on) : await resolveBoundNamespace(provider, fullCfg, { cwd, on, force });
+  const key = viewCacheKey(provider, number, { cwd, on, repo, ns });
+  const prevCached = hasBoundToken ? (cache.get(key)?.val ?? null) : null;
+  const runFetch = async () => {
+    const restHostOk = repoMatchesConfiguredHost(repo, fullCfg?.host, provider);
+    // Direct HTTPS parallel fast path (only when target repo host matches configured Forge host!)
+    if (fullCfg?.token && !fullCfg.proxy && repo && restHostOk) {
       try {
         if (provider === "github") {
           const apiHost = githubApiBase(fullCfg.host);
@@ -534,16 +685,17 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
           const rPath = stripHostPrefix(repo, fullCfg.host);
           const [pr, files, comments, reviews, commits] = await Promise.all([
             fetchJson(`${apiHost}/repos/${rPath}/pulls/${number}`, hdrs),
-            fetchJson(`${apiHost}/repos/${rPath}/pulls/${number}/files?per_page=100`, hdrs).catch(() => []),
-            fetchJson(`${apiHost}/repos/${rPath}/issues/${number}/comments?per_page=100`, hdrs).catch(() => []),
-            fetchJson(`${apiHost}/repos/${rPath}/pulls/${number}/reviews?per_page=100`, hdrs).catch(() => []),
-            fetchJson(`${apiHost}/repos/${rPath}/pulls/${number}/commits?per_page=100`, hdrs).catch(() => []),
+            fetchJson(`${apiHost}/repos/${rPath}/pulls/${number}/files?per_page=100`, hdrs).catch(() => null),
+            fetchJson(`${apiHost}/repos/${rPath}/issues/${number}/comments?per_page=100`, hdrs).catch(() => null),
+            fetchJson(`${apiHost}/repos/${rPath}/pulls/${number}/reviews?per_page=100`, hdrs).catch(() => null),
+            fetchJson(`${apiHost}/repos/${rPath}/pulls/${number}/commits?per_page=100`, hdrs).catch(() => null),
           ]);
+          if (!pr || !Number.isFinite(Number(pr.number))) throw new Error("Invalid GitHub PR payload");
           const checksRes = pr?.head?.sha
             ? await fetchJson(`${apiHost}/repos/${rPath}/commits/${pr.head.sha}/check-runs?per_page=50`, hdrs).catch(() => null)
             : null;
           const st = pr?.merged_at ? "MERGED" : String(pr?.state ?? "open").toUpperCase();
-          return normalizeGithubPr({
+          const norm = normalizeGithubPr({
             number: pr.number,
             title: pr.title,
             body: pr.body || "",
@@ -580,6 +732,14 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
             mergeable: pr.mergeable === false ? "CONFLICTING" : "MERGEABLE",
             repository: { nameWithOwner: rPath },
           });
+          // Preserve prior valid secondary fields if an optional endpoint transiently failed
+          if (prevCached) {
+            if (files === null && prevCached.files?.length) norm.files = prevCached.files;
+            if ((comments === null || reviews === null) && prevCached.discussions?.length) norm.discussions = prevCached.discussions;
+            if (commits === null && prevCached.commits?.length) norm.commits = prevCached.commits;
+            if (checksRes === null && prevCached.checks?.length) norm.checks = prevCached.checks;
+          }
+          return norm;
         }
         if (provider === "gitlab" && fullCfg.host) {
           const hdrs = { "PRIVATE-TOKEN": fullCfg.token };
@@ -588,17 +748,25 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
           const [mr, ch, notes, commits, pipes] = await Promise.all([
             fetchJson(base, hdrs),
             fetchJson(`${base}/changes`, hdrs).catch(() => null),
-            fetchJson(`${base}/notes?per_page=100`, hdrs).catch(() => []),
-            fetchJson(`${base}/commits?per_page=100`, hdrs).catch(() => []),
-            fetchJson(`${base}/pipelines?per_page=10`, hdrs).catch(() => []),
+            fetchJson(`${base}/notes?per_page=100`, hdrs).catch(() => null),
+            fetchJson(`${base}/commits?per_page=100`, hdrs).catch(() => null),
+            fetchJson(`${base}/pipelines?per_page=10`, hdrs).catch(() => null),
           ]);
-          return normalizeGitlabMr({
+          if (!mr || !Number.isFinite(Number(mr.iid))) throw new Error("Invalid GitLab MR payload");
+          const norm = normalizeGitlabMr({
             ...mr,
             changes: Array.isArray(ch?.changes) ? ch.changes : mr.changes,
             notes: Array.isArray(notes) ? notes : mr.notes,
             commits: Array.isArray(commits) ? commits : mr.commits,
             head_pipeline: mr.head_pipeline || (Array.isArray(pipes) ? pipes[0] : null),
           });
+          if (prevCached) {
+            if (ch === null && prevCached.files?.length) norm.files = prevCached.files;
+            if (notes === null && prevCached.discussions?.length) norm.discussions = prevCached.discussions;
+            if (commits === null && prevCached.commits?.length) norm.commits = prevCached.commits;
+            if (pipes === null && prevCached.checks?.length) norm.checks = prevCached.checks;
+          }
+          return norm;
         }
       } catch {}
     }
@@ -606,21 +774,22 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
       const fields = "number,title,body,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,reviews,files,commits,additions,deletions,changedFiles,mergeable,statusCheckRollup";
       const args = ["pr", "view", String(number), "--json", fields];
       if (repo) args.push("--repo", repo);
-      let raw = {};
-      try { raw = JSON.parse((await runCli("github", args, { cwd, on })) || "{}"); } catch { raw = {}; }
+      const raw = parseCliJson(await runCli("github", args, { cwd, on, repo }), "object");
+      if (!Number.isFinite(Number(raw.number)) || Number(raw.number) <= 0) throw new Error("GitHub CLI 返回无效 PR 详情");
       return normalizeGithubPr(raw);
     }
     const args = ["mr", "view", String(number), "--comments", "-F", "json"];
     if (repo) args.push("-R", repo);
-    let raw = {};
-    try { raw = JSON.parse((await runCli("gitlab", args, { cwd, on })) || "{}"); } catch { raw = {}; }
+    const raw = parseCliJson(await runCli("gitlab", args, { cwd, on, repo }), "object");
+    if (!Number.isFinite(Number(raw.iid ?? raw.number)) || Number(raw.iid ?? raw.number) <= 0) throw new Error("GitLab CLI 返回无效 MR 详情");
     return normalizeGitlabMr(raw);
-  }, force);
+  };
+  return hasBoundToken ? cached(key, runFetch, force) : runFetch();
 }
 
 export async function readItemDiff(provider, number, { cwd, on, repo = "" } = {}) {
   const fullCfg = (await loadForgeConfig())[provider];
-  if (fullCfg?.token && !fullCfg.proxy && repo) {
+  if (fullCfg?.token && !fullCfg.proxy && repo && repoMatchesConfiguredHost(repo, fullCfg.host, provider)) {
     try {
       if (provider === "github") {
         const apiHost = githubApiBase(fullCfg.host);
@@ -638,36 +807,98 @@ export async function readItemDiff(provider, number, { cwd, on, repo = "" } = {}
   if (provider === "github") {
     const args = ["pr", "diff", String(number), "--color=never"];
     if (repo) args.push("--repo", repo);
-    return runCli("github", args, { cwd, on, timeout: 30000 });
+    return runCli("github", args, { cwd, on, timeout: 30000, repo });
   }
   const args = ["mr", "diff", String(number), "--color=never"];
   if (repo) args.push("-R", repo);
-  return runCli("gitlab", args, { cwd, on, timeout: 30000 });
+  return runCli("gitlab", args, { cwd, on, timeout: 30000, repo });
 }
 
-export async function checkoutItem(provider, number, { cwd, on, repo = "", remoteName = "origin" } = {}) {
-  const tryCli = async () => {
-    if (provider === "github") {
-      const args = ["pr", "checkout", String(number)];
-      if (repo) args.push("--repo", repo);
-      return runCli("github", args, { cwd, on, timeout: 45000, localOnly: false });
+async function verifyLocalRemoteForAction(provider, repo, { cwd, on, direction = "fetch", remotes = null, requireTarget = false } = {}) {
+  // Always re-read live `git remote -v` when cwd is present so stale UI caches can NEVER bypass directional verification!
+  const rem = cwd ? await readRemotes(cwd, on, { force: true }) : remotes;
+  const trimmedRepo = String(repo ?? "").trim();
+  if (trimmedRepo) {
+    const verified = resolveVerifiedRemoteEntry(rem, provider, trimmedRepo, { direction });
+    if (!verified) {
+      throw new Error(`目标仓库与当前工作区 ${direction} 远端不匹配：${trimmedRepo}`);
     }
-    const args = ["mr", "checkout", String(number)];
-    if (repo) args.push("-R", repo);
-    return runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false });
-  };
+    return verified;
+  }
+  if (!requireTarget) return null;
+  // Empty repo (e.g. "All Repos" mode): require a SINGLE unique verified remote in `direction`, never invoke CLI unverified!
+  const byName = rem?.byName && typeof rem.byName === "object" ? rem.byName : {};
+  const valid = [];
+  const specs = new Set();
+  for (const [rName, dirs] of Object.entries(byName)) {
+    const allDir = Array.isArray(dirs?.[direction]) ? dirs[direction] : [];
+    const provDir = allDir.filter((e) => e?.provider === provider);
+    if (!provDir.length) continue;
+    if (direction === "push" && allDir.length !== provDir.length) continue;
+    const firstSpec = String(provDir[0]?.spec || "").trim();
+    if (!firstSpec) continue;
+    if (direction === "push" && !provDir.every((e) => e.spec === firstSpec)) continue;
+    specs.add(firstSpec.toLowerCase());
+    valid.push({ remote: rName, entry: provDir[0], url: provDir[0].rawUrl || "" });
+  }
+  if (specs.size !== 1 || valid.length === 0) {
+    throw new Error("请先选择或配置唯一已验证的目标仓库，再执行创建操作");
+  }
+  return valid.find((v) => v.remote === "origin") ?? valid[0];
+}
+
+export async function checkoutItem(provider, number, { cwd, on, repo = "", remotes = null } = {}) {
+  const verified = await verifyLocalRemoteForAction(provider, repo, { cwd, on, direction: "fetch", remotes });
+  const args = provider === "github"
+    ? ["pr", "checkout", String(number), ...(repo ? ["--repo", repo] : [])]
+    : ["mr", "checkout", String(number), ...(repo ? ["-R", repo] : [])];
   try {
-    return await tryCli();
+    return await runCli(provider, args, { cwd, on, timeout: 45000, localOnly: false, repo });
   } catch (err) {
-    if (!on) throw err;
-    // Pure-Git fallback on remote hosts without gh/glab installed!
-    const spec = buildPureGitCheckoutSpec(provider, number, remoteName);
+    // Only on SSH when CLI is explicitly confirmed missing on target host (`command -v` exit != 0),
+    // fetch into an exclusive temporary ref (never shared FETCH_HEAD) and protect existing local branches.
+    if (!on || !isCliMissingError(err) || !verified?.url) throw err;
+    const binName = provider === "gitlab" ? "glab" : "gh";
+    const probe = await exec("sh", ["-c", 'command -v "$1" >/dev/null 2>&1', "forge-cli-check", binName], { cwd, on, timeout: 5000 }).catch(() => null);
+    if (!probe || probe.code === 0) throw err;
+    const spec = buildPureGitCheckoutSpec(provider, number, verified.remote);
     if (!spec) throw err;
-    const f = await exec("env", ["GIT_TERMINAL_PROMPT=0", "git", "fetch", spec.remote, spec.refspec], { cwd, on, timeout: 45000 });
-    if (f.code !== 0) throw new Error(f.stderr?.trim() || err.message);
-    const sw = await exec("git", ["switch", spec.branch], { cwd, on, timeout: 15000 });
-    if (sw.code !== 0) throw new Error(sw.stderr?.trim() || "git switch failed");
-    return `Switched to branch ${spec.branch}`;
+    const tmpRef = `refs/herdr-tmp/co-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const srcRef = spec.refspec.split(":")[0];
+    const fetchRes = await exec("git", ["fetch", "--no-tags", "--", verified.url, `+${srcRef}:${tmpRef}`], { cwd, on, timeout: 45000 });
+    if (fetchRes.code !== 0) throw new Error((fetchRes.stderr || fetchRes.stdout || "git fetch checkout failed").trim());
+    try {
+      const existsRes = await exec("git", ["show-ref", "--verify", "--quiet", `refs/heads/${spec.branch}`], { cwd, on, timeout: 5000 }).catch(() => ({ code: 1 }));
+      let coRes;
+      if (existsRes.code === 0) {
+        const oldRefRes = await exec("git", ["rev-parse", "--verify", `refs/heads/${spec.branch}`], { cwd, on, timeout: 5000 }).catch(() => ({ code: 1, stdout: "" }));
+        const newRefRes = await exec("git", ["rev-parse", "--verify", tmpRef], { cwd, on, timeout: 5000 }).catch(() => ({ code: 1, stdout: "" }));
+        const oldOid = String(oldRefRes.stdout || "").trim();
+        const newOid = String(newRefRes.stdout || "").trim();
+        if (oldRefRes.code !== 0 || !oldOid || newRefRes.code !== 0 || !newOid) {
+          throw new Error(`无法解析分支 ${spec.branch} 或目标提交 OID`);
+        }
+        const ffCheck = await exec("git", ["merge-base", "--is-ancestor", oldOid, newOid], { cwd, on, timeout: 5000 }).catch(() => ({ code: 1 }));
+        if (ffCheck.code !== 0) {
+          throw new Error(`本地分支 ${spec.branch} 已存在且包含未合并提交，请先处理后再检出`);
+        }
+        if (oldOid !== newOid) {
+          // Bind fast-forward strictly to refs/heads/<branch> (NEVER ambient HEAD!) via local non-force fetch:
+          // atomically enforces fast-forward-only AND refuses updating any currently checked-out branch/worktree.
+          const ffRefRes = await exec("git", ["fetch", "--no-tags", "--", ".", `${tmpRef}:refs/heads/${spec.branch}`], { cwd, on, timeout: 15000 });
+          if (ffRefRes.code !== 0) {
+            throw new Error((ffRefRes.stderr || ffRefRes.stdout || `无法安全快进本地分支 ${spec.branch}（可能已检出或并发变更）`).trim());
+          }
+        }
+        coRes = await exec("git", ["checkout", spec.branch], { cwd, on, timeout: 15000 });
+      } else {
+        coRes = await exec("git", ["checkout", "-b", spec.branch, tmpRef], { cwd, on, timeout: 15000 });
+      }
+      if (coRes.code !== 0) throw new Error((coRes.stderr || coRes.stdout || "git checkout failed").trim());
+      return coRes.stdout || `Checked out ${spec.branch}`;
+    } finally {
+      await exec("git", ["update-ref", "-d", tmpRef], { cwd, on, timeout: 5000 }).catch(() => {});
+    }
   }
 }
 
@@ -677,13 +908,13 @@ export async function commentItem(provider, number, body, { cwd, on, repo = "" }
   if (provider === "github") {
     const args = ["pr", "comment", String(number), "--body", text];
     if (repo) args.push("--repo", repo);
-    const out = await runCli("github", args, { cwd, on });
+    const out = await runCli("github", args, { cwd, on, repo });
     clearForgeCache(`view:github:`);
     return out;
   }
   const args = ["mr", "note", String(number), "-m", text];
   if (repo) args.push("-R", repo);
-  const out = await runCli("gitlab", args, { cwd, on });
+  const out = await runCli("gitlab", args, { cwd, on, repo });
   clearForgeCache(`view:gitlab:`);
   return out;
 }
@@ -696,14 +927,14 @@ export async function reviewItem(provider, number, { action = "approve", body = 
     else args.push("--comment");
     if (body.trim()) args.push("--body", body.trim());
     if (repo) args.push("--repo", repo);
-    const out = await runCli("github", args, { cwd, on });
+    const out = await runCli("github", args, { cwd, on, repo });
     clearForgeCache("list:github:"); clearForgeCache("view:github:");
     return out;
   }
   const sub = action === "revoke" ? "revoke" : "approve";
   const args = ["mr", sub, String(number)];
   if (repo) args.push("-R", repo);
-  const out = await runCli("gitlab", args, { cwd, on });
+  const out = await runCli("gitlab", args, { cwd, on, repo });
   if (body.trim()) await commentItem("gitlab", number, body.trim(), { cwd, on, repo });
   clearForgeCache("list:gitlab:"); clearForgeCache("view:gitlab:");
   return out;
@@ -714,7 +945,7 @@ export async function mergeItem(provider, number, { method = "merge", deleteBran
     const args = ["pr", "merge", String(number), method === "squash" ? "--squash" : method === "rebase" ? "--rebase" : "--merge"];
     if (deleteBranch) args.push("--delete-branch");
     if (repo) args.push("--repo", repo);
-    const out = await runCli("github", args, { cwd, on, timeout: 45000 });
+    const out = await runCli("github", args, { cwd, on, timeout: 45000, repo });
     clearForgeCache("list:github:"); clearForgeCache("view:github:");
     return out;
   }
@@ -723,7 +954,7 @@ export async function mergeItem(provider, number, { method = "merge", deleteBran
   else if (method === "rebase") args.push("--rebase");
   if (deleteBranch) args.push("--remove-source-branch");
   if (repo) args.push("-R", repo);
-  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000 });
+  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000, repo });
   clearForgeCache("list:gitlab:"); clearForgeCache("view:gitlab:");
   return out;
 }
@@ -732,11 +963,11 @@ export async function updateBranch(provider, number, { cwd, on, repo = "" } = {}
   if (provider === "github") {
     const args = ["pr", "update-branch", String(number)];
     if (repo) args.push("--repo", repo);
-    return runCli("github", args, { cwd, on, timeout: 45000 });
+    return runCli("github", args, { cwd, on, timeout: 45000, repo });
   }
   const args = ["mr", "rebase", String(number)];
   if (repo) args.push("-R", repo);
-  return runCli("gitlab", args, { cwd, on, timeout: 45000 });
+  return runCli("gitlab", args, { cwd, on, timeout: 45000, repo });
 }
 
 export async function setDraftState(provider, number, makeDraft, { cwd, on, repo = "" } = {}) {
@@ -744,13 +975,13 @@ export async function setDraftState(provider, number, makeDraft, { cwd, on, repo
     const args = ["pr", "ready", String(number)];
     if (makeDraft) args.push("--undo");
     if (repo) args.push("--repo", repo);
-    const out = await runCli("github", args, { cwd, on });
+    const out = await runCli("github", args, { cwd, on, repo });
     clearForgeCache("list:github:"); clearForgeCache("view:github:");
     return out;
   }
   const args = ["mr", "update", String(number), makeDraft ? "--draft" : "--ready"];
   if (repo) args.push("-R", repo);
-  const out = await runCli("gitlab", args, { cwd, on });
+  const out = await runCli("gitlab", args, { cwd, on, repo });
   clearForgeCache("list:gitlab:"); clearForgeCache("view:gitlab:");
   return out;
 }
@@ -758,54 +989,30 @@ export async function setDraftState(provider, number, makeDraft, { cwd, on, repo
 export async function setCloseState(provider, number, close, { cwd, on, repo = "" } = {}) {
   const args = [provider === "gitlab" ? "mr" : "pr", close ? "close" : "reopen", String(number)];
   if (repo) args.push(provider === "gitlab" ? "-R" : "--repo", repo);
-  const out = await runCli(provider, args, { cwd, on });
+  const out = await runCli(provider, args, { cwd, on, repo });
   clearForgeCache(`list:${provider}:`); clearForgeCache(`view:${provider}:`);
   return out;
 }
 
-export async function createItem(provider, { title, body = "", base = "", draft = false } = {}, { cwd, on, repo = "" } = {}) {
+export async function createItem(provider, { title, body = "", base = "", draft = false } = {}, { cwd, on, repo = "", remotes = null } = {}) {
   if (!String(title ?? "").trim()) throw new Error("标题不能为空");
-  const runRemote = async () => {
-    if (provider === "github") {
-      const args = ["pr", "create", "--title", title.trim(), "--body", body.trim()];
-      if (base.trim()) args.push("--base", base.trim());
-      if (draft) args.push("--draft");
-      if (repo) args.push("--repo", repo);
-      return await runCli("github", args, { cwd, on, timeout: 45000, localOnly: false });
-    }
-    const args = ["mr", "create", "--title", title.trim(), "--description", body.trim(), "--yes"];
-    if (base.trim()) args.push("--target-branch", base.trim());
+  const verified = await verifyLocalRemoteForAction(provider, repo, { cwd, on, direction: "push", remotes, requireTarget: true });
+  const targetRepo = String(repo || verified?.entry?.spec || "").trim();
+  if (!targetRepo) throw new Error("请先选择或配置唯一已验证的目标仓库，再执行创建操作");
+  if (provider === "github") {
+    const args = ["pr", "create", "--title", title.trim(), "--body", body.trim(), "--repo", targetRepo];
+    if (base.trim()) args.push("--base", base.trim());
     if (draft) args.push("--draft");
-    if (repo) args.push("-R", repo);
-    return await runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false });
-  };
-  try {
-    const out = await runRemote();
-    clearForgeCache(`list:${provider}:`);
-    return out.trim();
-  } catch (err) {
-    if (!on || !repo) throw err;
-    // Remote lacks gh/glab: push current branch remotely, then create PR/MR via local CLI with --repo!
-    const brRes = await exec("git", ["symbolic-ref", "--short", "HEAD"], { cwd, on, timeout: 10000 });
-    const headBranch = brRes.code === 0 ? brRes.stdout.trim() : "";
-    if (!headBranch) throw err;
-    const pushRes = await exec("env", ["GIT_TERMINAL_PROMPT=0", "git", "push", "-u", "origin", headBranch], { cwd, on, timeout: 45000 });
-    if (pushRes.code !== 0) throw new Error(pushRes.stderr?.trim() || err.message);
-    if (provider === "github") {
-      const args = ["pr", "create", "--repo", repo, "--head", headBranch, "--title", title.trim(), "--body", body.trim()];
-      if (base.trim()) args.push("--base", base.trim());
-      if (draft) args.push("--draft");
-      const out = await runCli("github", args, { cwd, on, timeout: 45000, localOnly: true });
-      clearForgeCache("list:github:");
-      return out.trim();
-    }
-    const args = ["mr", "create", "-R", repo, "--source-branch", headBranch, "--title", title.trim(), "--description", body.trim(), "--yes"];
-    if (base.trim()) args.push("--target-branch", base.trim());
-    if (draft) args.push("--draft");
-    const out = await runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: true });
-    clearForgeCache("list:gitlab:");
+    const out = await runCli("github", args, { cwd, on, timeout: 45000, localOnly: false, repo: targetRepo });
+    clearForgeCache("list:github:");
     return out.trim();
   }
+  const args = ["mr", "create", "--title", title.trim(), "--description", body.trim(), "--yes", "-R", targetRepo];
+  if (base.trim()) args.push("--target-branch", base.trim());
+  if (draft) args.push("--draft");
+  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false, repo: targetRepo });
+  clearForgeCache("list:gitlab:");
+  return out.trim();
 }
 
 export async function sendItemToActiveAgent(item, { intent = "review", failedLog = "", repoPath = "" } = {}) {

@@ -91,6 +91,14 @@ export default class PromptManager extends View {
     this.delCatModal = null; // null | { cat, count }
     this.saveQueue = Promise.resolve();
     this.saveSeq = 0;
+    this.saveEpoch = 0;
+    this.diskRevision = Number(this.store?.revision) || 0;
+    this.queueChainEpoch = -1;
+    this.queueChainRev = null;
+    this.pendingConflictDrafts = [];
+    this.deferredConflictDrafts = [];
+    this.latestDraftSeqByKey = new Map();
+    this.draftSeq = 0;
 
     this.leftWidth = Number(localStorage.getItem("pm.leftW")) || null;
     this.detailWidth = Number(localStorage.getItem("pm.detailW")) || null;
@@ -162,14 +170,114 @@ export default class PromptManager extends View {
     this.varSlotNames = [];
   }
 
+  draftEntryKey(draft) {
+    if (!draft) return "";
+    if (draft.draftKey) return String(draft.draftKey);
+    if (draft.ed?.draftKey) return String(draft.ed.draftKey);
+    if (draft.ed?.id) return `id:${draft.ed.id}`;
+    this.draftSeq = (this.draftSeq || 0) + 1;
+    const key = `new:${this.draftSeq}`;
+    draft.draftKey = key;
+    return key;
+  }
+
+  enqueueDeferredDraft(draft, draftSeq = 0) {
+    if (!draft) return false;
+    if (!Array.isArray(this.deferredConflictDrafts)) this.deferredConflictDrafts = [];
+    const key = this.draftEntryKey(draft);
+    const seqNum = Number(draftSeq) || 0;
+    const latestKnown = (this.latestDraftSeqByKey instanceof Map) ? (this.latestDraftSeqByKey.get(key) || 0) : 0;
+    if (seqNum > 0 && latestKnown > seqNum) return false;
+    const existing = this.deferredConflictDrafts.find((x) => x.key === key);
+    if (existing && (existing.seq || 0) > seqNum) return false;
+    this.deferredConflictDrafts = this.deferredConflictDrafts.filter((x) => x.key !== key);
+    this.deferredConflictDrafts.push({ key, seq: seqNum, draft });
+    return true;
+  }
+
+  flushDeferredConflictDrafts({ notifyUser = true, cx = null, fromRender = false } = {}) {
+    let queue = Array.isArray(this.deferredConflictDrafts) ? this.deferredConflictDrafts : [];
+    // Prune any stale deferred drafts superseded by a newer save for the same entry key BEFORE restoring!
+    if (this.latestDraftSeqByKey instanceof Map && queue.length) {
+      queue = queue.filter((x) => {
+        const latest = this.latestDraftSeqByKey.get(x.key) || 0;
+        return !(latest > 0 && (x.seq || 0) < latest);
+      });
+      this.deferredConflictDrafts = queue;
+    }
+    if (!queue.length) return false;
+    if (this.editing) {
+      if (notifyUser) {
+        notify({
+          title: "Prompt 库已由外部更新",
+          body: `另有 ${queue.length} 份未落盘草稿暂存，将在当前编辑结束后自动恢复。`,
+          level: "warning",
+          timeout: 4500,
+        });
+      }
+      if (!fromRender) cx?.notify?.();
+      return true;
+    }
+    const next = queue.pop();
+    this.deferredConflictDrafts = queue;
+    const latestDraft = next.draft;
+    this.editing = { ...latestDraft.ed };
+    this.edTitle?.set_value?.(latestDraft.title || "");
+    this.edWhen?.set_value?.(latestDraft.when || "");
+    this.edTags?.set_value?.(latestDraft.tagsRaw || "");
+    this.edNotes?.set_value?.(latestDraft.notes || "");
+    this.edPrompt?.set_value?.(latestDraft.prompt || "");
+    this.edEnVariant?.set_value?.(latestDraft.enText || "");
+    if (notifyUser) {
+      const more = queue.length > 0 ? `（尚有 ${queue.length} 份待恢复）` : "";
+      notify({
+        title: "Prompt 库已由外部更新",
+        body: `已加载磁盘最新版本并恢复未落盘草稿${more}，请重新确认保存。`,
+        level: "warning",
+        timeout: 4500,
+      });
+    }
+    if (!fromRender) cx?.notify?.();
+    return true;
+  }
+
+  restorePendingConflictDraft(forEpoch, fallbackDraft = null, { fallbackSeq = 0, notifyUser = true, cx = null, fromRender = false } = {}) {
+    const queued = (this.pendingConflictDrafts || []).filter((x) => x.epoch === forEpoch);
+    this.pendingConflictDrafts = (this.pendingConflictDrafts || []).filter((x) => x.epoch !== forEpoch);
+    let added = false;
+    if (queued.length) {
+      for (const item of queued) {
+        if (this.enqueueDeferredDraft(item.draft, item.seq)) added = true;
+      }
+    } else if (fallbackDraft) {
+      added = this.enqueueDeferredDraft(fallbackDraft, fallbackSeq);
+    }
+    if (!added && !(this.deferredConflictDrafts?.length > 0)) return false;
+    if (!added && this.editing) return false;
+    return this.flushDeferredConflictDrafts({ notifyUser, cx, fromRender });
+  }
+
   syncFromSharedRev(sharedRev, cx, { fromRender = false } = {}) {
     if (!sharedRev?.rev || sharedRev.rev <= this.rev) return false;
     if (cacheState.store && cacheState.rev >= sharedRev.rev) {
-      this.store = normalizeStore(cacheState.store);
+      const nextStore = normalizeStore(cacheState.store);
+      const nextDiskRev = Number(nextStore.revision) || 0;
+      const prevEpoch = this.saveEpoch;
+      const revChanged = nextDiskRev !== this.diskRevision;
+      if (revChanged) {
+        this.saveEpoch++;
+        this.queueChainEpoch = -1;
+        this.queueChainRev = null;
+      }
+      this.store = nextStore;
+      this.diskRevision = nextDiskRev;
       this.prepared = preparePrompts(this.store);
       this.byId = new Map(this.prepared.items.map((x) => [x.id, x]));
       this.rev = cacheState.rev;
       this.planCache = null;
+      if (revChanged) {
+        this.restorePendingConflictDraft(prevEpoch, null, { notifyUser: true, cx, fromRender });
+      }
       if (!fromRender) cx.notify();
       return true;
     }
@@ -214,10 +322,25 @@ export default class PromptManager extends View {
     return true;
   }
 
-  persistStoreSilent(cx, onRollback = null) {
+  persistStoreSilent(cx, onRollback = null, { conflictDraft = null } = {}) {
     const payload = JSON.stringify(this.store);
     const seq = ++this.saveSeq;
+    const epoch = this.saveEpoch;
+    const baseRev = Number.isSafeInteger(this.diskRevision) ? this.diskRevision : 0;
+    if (!this.pendingConflictDrafts) this.pendingConflictDrafts = [];
+    if (!(this.latestDraftSeqByKey instanceof Map)) this.latestDraftSeqByKey = new Map();
+    if (conflictDraft) {
+      const key = this.draftEntryKey(conflictDraft);
+      this.latestDraftSeqByKey.set(key, Math.max(this.latestDraftSeqByKey.get(key) || 0, seq));
+      this.pendingConflictDrafts = this.pendingConflictDrafts.filter((x) => !(x.epoch === epoch && x.key === key));
+      this.pendingConflictDrafts.push({ seq, epoch, key, draft: conflictDraft });
+      // Also discard any older deferred conflict draft for this same entry now superseded by this newer save!
+      if (Array.isArray(this.deferredConflictDrafts) && this.deferredConflictDrafts.length) {
+        this.deferredConflictDrafts = this.deferredConflictDrafts.filter((x) => !(x.key === key && (x.seq || 0) < seq));
+      }
+    }
     const task = async () => {
+      if (this.saveEpoch !== epoch) return { ok: false, superseded: true };
       const node = await findNode();
       if (!node) return { ok: false, error: "未找到 Node.js 运行时" };
       let tmpPath = `${appHome()}/data/prompt-manager/.save-${Date.now()}-${seq}.tmp`;
@@ -227,13 +350,31 @@ export default class PromptManager extends View {
         tmpPath = `/tmp/herdr-pm-save-${Date.now()}-${seq}.tmp`;
         await writeTextFile(tmpPath, payload, null);
       }
-      const r = await exec(node, ["--no-warnings", storeScriptPath(), "save", "--store", storeJsonPath(), "--in", tmpPath], {
+      // Bind expectedRev strictly to this payload's baseRev or the previous successful receipt in the SAME saveEpoch chain!
+      const expectedRev = (this.queueChainEpoch === epoch && this.queueChainRev !== null) ? this.queueChainRev : baseRev;
+      const r = await exec(node, ["--no-warnings", storeScriptPath(), "save", "--store", storeJsonPath(), "--in", tmpPath, "--expected-rev", String(expectedRev)], {
         timeout: 8000,
       }).catch((e) => ({ code: 1, stderr: String(e) }));
       if (r.code !== 0) return { ok: false, error: r.stderr || `exit ${r.code}` };
       try {
         const j = JSON.parse(r.stdout || "{}");
-        return j.ok ? { ok: true } : { ok: false, error: j.error || "保存失败" };
+        if (j.ok) {
+          const revOk = !Number.isSafeInteger(j.revision) || j.revision >= this.diskRevision;
+          if (this.saveEpoch !== epoch || !revOk) {
+            return { ok: true, staleReceipt: true, revision: j.revision };
+          }
+          if (Number.isSafeInteger(j.revision)) {
+            this.queueChainEpoch = epoch;
+            this.queueChainRev = j.revision;
+            this.diskRevision = j.revision;
+            this.store.revision = j.revision;
+          }
+          return { ok: true, revision: j.revision };
+        }
+        if (j.conflict) {
+          return { ok: false, conflict: true, store: j.store, revision: j.revision };
+        }
+        return { ok: false, error: j.error || "保存失败" };
       } catch {
         return { ok: false, error: "保存响应解析失败" };
       }
@@ -242,15 +383,48 @@ export default class PromptManager extends View {
     this.saveQueue = next.catch(() => {});
     cx.spawn(async (cx) => {
       const res = await next;
+      if (res?.superseded) {
+        // Defensive: if saveEpoch was bumped externally while this draft was still queued, recover it cleanly!
+        this.restorePendingConflictDraft(epoch, null, { notifyUser: true, cx });
+        return;
+      }
       if (res?.ok) {
-        if (!checking()) {
+        this.pendingConflictDrafts = (this.pendingConflictDrafts || []).filter((x) => x.seq !== seq);
+        if (res.staleReceipt) return;
+        const revOk = !Number.isSafeInteger(res.revision) || res.revision >= this.diskRevision;
+        if (this.saveEpoch === epoch && revOk && !checking()) {
           cacheState.rev = Math.max(this.rev, cacheState.rev || 0) + 1;
           this.rev = cacheState.rev;
           setShared("prompt-manager.rev", { rev: cacheState.rev, at: Date.now(), saved: true });
         }
+      } else if (res?.conflict) {
+        const conflictRev = Number(res.store?.revision ?? res.revision) || 0;
+        const isStaleConflict = (this.saveEpoch !== epoch) || (conflictRev < this.diskRevision);
+        if (isStaleConflict) {
+          // Stale conflict receipt MUST NEVER regress diskRevision/store/cacheState or overwrite a newer draft for the same key!
+          this.restorePendingConflictDraft(epoch, conflictDraft, { fallbackSeq: seq, notifyUser: true, cx });
+          return;
+        }
+        this.saveEpoch++;
+        this.queueChainEpoch = -1;
+        this.queueChainRev = null;
+        ++this.undoSeq;
+        this.undoBanner = null;
+        if (res.store) {
+          this.store = normalizeStore(res.store);
+          this.diskRevision = Number(this.store.revision) || 0;
+          this.rebuildPrepared({ broadcast: true });
+          if (this.detailId) this.syncVarSlots(this.byId.get(this.detailId));
+        }
+        const restored = this.restorePendingConflictDraft(epoch, conflictDraft, { fallbackSeq: seq, notifyUser: true, cx });
+        if (!restored) {
+          cx.notify();
+          notify({ title: "Prompt 库已由外部更新", body: "已加载磁盘最新版本，避免覆盖并发更改，请重新确认修改。", level: "warning", timeout: 4500 });
+        }
       } else {
+        this.pendingConflictDrafts = (this.pendingConflictDrafts || []).filter((x) => x.seq !== seq);
         notify({ title: "Prompt 库保存失败", body: res?.error || "未知错误", level: "error" });
-        if (onRollback) {
+        if (onRollback && this.saveEpoch === epoch) {
           onRollback();
           ++this.undoSeq;
           this.undoBanner = null;
@@ -264,6 +438,8 @@ export default class PromptManager extends View {
   loadStore(cx) {
     if (this.syncing) return;
     this.syncing = true;
+    const loadStartEpoch = this.saveEpoch;
+    const loadStartSaveSeq = this.saveSeq;
     if (!cacheState.loaded) cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -273,7 +449,16 @@ export default class PromptManager extends View {
         if (r.code !== 0) { this.error = r.stderr || "加载失败"; return; }
         const data = JSON.parse(r.stdout || "{}");
         if (data?.ok && data.store) {
+          const incomingRev = Number(data.store.revision) || 0;
+          // Drop stale load results if a save/conflict/sync happened while loading or disk revision is older!
+          if (this.saveEpoch !== loadStartEpoch || this.saveSeq !== loadStartSaveSeq || incomingRev < (Number(this.diskRevision) || 0)) {
+            return;
+          }
+          this.saveEpoch++;
+          this.queueChainEpoch = -1;
+          this.queueChainRev = null;
           this.store = normalizeStore(data.store);
+          this.diskRevision = incomingRev;
           this.error = null;
           this.rebuildPrepared();
           if (this.detailId) this.syncVarSlots(this.byId.get(this.detailId));
@@ -306,7 +491,9 @@ export default class PromptManager extends View {
         const r = await exec(node, ["--no-warnings", storeScriptPath(), "import-file", "--store", storeJsonPath(), "--in", picked, "--mode", "align"], { timeout: 15000 });
         const data = JSON.parse(r.stdout || "{}");
         if (data?.ok && data.store) {
+          this.saveEpoch++;
           this.store = normalizeStore(data.store);
+          this.diskRevision = Number(this.store.revision) || 0;
           this.rebuildPrepared({ broadcast: true });
           if (this.detailId) this.syncVarSlots(this.byId.get(this.detailId));
           const extra = data.trashSynced > 0 ? ` · 回收站 ${data.trashSynced} 条` : "";
@@ -588,23 +775,34 @@ export default class PromptManager extends View {
       this.store.prompts.unshift(item);
     } else {
       const idx = this.store.prompts.findIndex((x) => x.id === ed.id);
-      if (idx >= 0) {
-        const cur = this.store.prompts[idx];
-        this.store.prompts[idx] = normalizePrompt({
-          ...cur,
-          kind: ed.kind,
-          title,
-          category: ed.category || cur.category || "general",
-          archived: Boolean(ed.archived),
-          prompt,
-          variants,
-          when_to_use: when,
-          notes,
-          tags,
-          lang: inferLang(prompt, variants),
-          updated_at: today,
+      if (idx < 0) {
+        // Original entry was deleted or moved to trash concurrently: keep draft open and offer Save-as-New instead of silent loss!
+        const missingId = ed.id;
+        this.editing = { ...ed, isNew: true, id: null, missingOriginalId: missingId };
+        cx.notify();
+        notify({
+          title: "原 Prompt 已被删除或移入回收站",
+          body: `已保留您的编辑草稿（原 ID: ${missingId}），请再次点击保存以另存为新条目，或先从回收站恢复原条目。`,
+          level: "warning",
+          timeout: 5500,
         });
+        return;
       }
+      const cur = this.store.prompts[idx];
+      this.store.prompts[idx] = normalizePrompt({
+        ...cur,
+        kind: ed.kind,
+        title,
+        category: ed.category || cur.category || "general",
+        archived: Boolean(ed.archived),
+        prompt,
+        variants,
+        when_to_use: when,
+        notes,
+        tags,
+        lang: inferLang(prompt, variants),
+        updated_at: today,
+      });
     }
 
     this.store.updatedAt = new Date().toISOString();
@@ -616,8 +814,23 @@ export default class PromptManager extends View {
     this.syncVarSlots(this.byId.get(savedId));
     cx.notify();
 
-    this.persistStoreSilent(cx, () => { this.store = prevStore; });
+    this.draftSeq = (this.draftSeq || 0) + 1;
+    const draftKey = ed.isNew
+      ? (ed.draftKey || `new:${savedId}:${this.draftSeq}`)
+      : `id:${ed.id}`;
+    const conflictDraft = {
+      draftKey,
+      ed: { ...ed, draftKey },
+      title,
+      when,
+      tagsRaw: this.edTags.value(),
+      notes,
+      prompt,
+      enText,
+    };
+    this.persistStoreSilent(cx, () => { this.store = prevStore; }, { conflictDraft });
     notify({ title: ed.isNew ? "已新增 Prompt" : "已保存修改", body: title, level: "success", timeout: 2000 });
+    this.flushDeferredConflictDrafts({ notifyUser: true, cx });
   }
 
   togglePin(p, cx) {
@@ -991,7 +1204,7 @@ export default class PromptManager extends View {
         .child(h_flex().flex_none().h(34).px(10).gap(6).items_center().border_b(1).border_color(t.border)
           .child(div().flex_1().text_size(12).font_semibold().child(ed.isNew ? "新建 Prompt" : `编辑 ${ed.id}`))
           .child(h_flex().id("pm-ed-cancel").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => { this.editing = null; cx.notify(); }).child("取消"))
+            .on_click((_e, cx) => { this.editing = null; this.flushDeferredConflictDrafts({ notifyUser: true, cx }); cx.notify(); }).child("取消"))
           .child(h_flex().id("pm-ed-save").h(22).px(10).items_center().rounded(5).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
             .on_click((_e, cx) => this.saveEditor(cx)).child("保存")))
         .child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(10).overflow_y_scrollbar().track_scroll(this.detailScroll)
@@ -1367,7 +1580,7 @@ export default class PromptManager extends View {
         if (e.key === "escape") {
           if (this.catModal) { this.catModal = null; cx.stop_propagation(); cx.notify(); }
           else if (this.delCatModal) { this.delCatModal = null; cx.stop_propagation(); cx.notify(); }
-          else if (this.editing) { this.editing = null; cx.stop_propagation(); cx.notify(); }
+          else if (this.editing) { this.editing = null; this.flushDeferredConflictDrafts({ notifyUser: true, cx }); cx.stop_propagation(); cx.notify(); }
           else if (this.armedDelete) { this.armedDelete = null; cx.stop_propagation(); cx.notify(); }
           else if (this.activeMenuId) { this.activeMenuId = null; cx.stop_propagation(); cx.notify(); }
           else if (this.batchMode) { this.batchMode = false; this.selectedIds.clear(); cx.stop_propagation(); cx.notify(); }

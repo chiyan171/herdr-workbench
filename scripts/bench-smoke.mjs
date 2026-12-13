@@ -15,6 +15,13 @@ import { fileURLToPath } from "node:url";
 import { imageSizeFromBytes } from "../overlay/mods/file-editor/preview-core.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const argv = process.argv.slice(2);
+let targetDir = path.join(os.homedir(), ".config/herdr-app");
+let strictNative = false;
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === "--target" && argv[i + 1]) targetDir = path.resolve(argv[++i]);
+  else if (argv[i] === "--strict-native") strictNative = true;
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
 let failed = 0;
@@ -24,6 +31,9 @@ function record(name, measured, budget, pass, detail = "") {
   if (!pass) failed++;
   const tag = pass ? "PASS" : "FAIL";
   console.log(`[BENCH ${tag}] ${name}: ${measured} (budget: ${budget})${detail ? ` — ${detail}` : ""}`);
+}
+function recordSkip(name, reason) {
+  console.log(`[BENCH SKIP] ${name}: ${reason}`);
 }
 
 function makeMinimalPdf(pages = 6) {
@@ -83,8 +93,12 @@ try {
   record("ssh-html-gzip-1rtt", `${gzMs} ms (${ratio}x)`, "< 80 ms & > 5x", decoded === bigHtml && gzMs < 80 && ratio > 5);
 
   // 3. Persistent Swift herdr-docrender (macOS)
-  const drBin = path.join(os.homedir(), ".config/herdr-app/data/docview/herdr-docrender");
-  if (process.platform === "darwin" && fs.existsSync(drBin)) {
+  const drBin = path.join(targetDir, "data/docview/herdr-docrender");
+  if (process.platform === "darwin") {
+    if (!fs.existsSync(drBin)) {
+      if (strictNative) record("swift-docrender-concurrent-5pages", "missing binary", "< 150 ms", false, drBin);
+      else recordSkip("swift-docrender-concurrent-5pages", `binary not built at ${drBin}`);
+    } else {
     const pdfPath = path.join(tmp, "deck.pdf");
     fs.writeFileSync(pdfPath, makeMinimalPdf(6));
     const child = spawn(drBin, [], { stdio: ["pipe", "pipe", "ignore"] });
@@ -120,11 +134,16 @@ try {
       try { child.stdin.write('{"op":"quit"}\n'); } catch {}
       try { child.kill(); } catch {}
     }
+    }
   }
 
   // 4. Persistent Swift herdr-webview /preload -> /open adoption (macOS)
-  const wvBin = path.join(os.homedir(), ".config/herdr-app/data/web-viewer/herdr-webview");
-  if (process.platform === "darwin" && fs.existsSync(wvBin)) {
+  const wvBin = path.join(targetDir, "data/web-viewer/herdr-webview");
+  if (process.platform === "darwin") {
+    if (!fs.existsSync(wvBin)) {
+      if (strictNative) record("wkwebview-preload-adopt", "missing binary", "< 30 ms", false, wvBin);
+      else recordSkip("wkwebview-preload-adopt", `binary not built at ${wvBin}`);
+    } else {
     const sf = path.join(tmp, "wv.json");
     const child = spawn(wvBin, [sf, tmp], { stdio: "ignore" });
     try {
@@ -148,12 +167,19 @@ try {
     } finally {
       try { child.kill(); } catch {}
     }
+    }
   }
 
   // 5. Persistent C herdr-loconvert warm conversion (macOS + LibreOffice)
-  const lokBin = path.join(os.homedir(), ".config/herdr-app/data/docview/herdr-loconvert");
+  const lokBin = path.join(targetDir, "data/docview/herdr-loconvert");
   const loFw = "/Applications/LibreOffice.app/Contents/Frameworks";
-  if (process.platform === "darwin" && fs.existsSync(lokBin) && fs.existsSync(path.join(loFw, "libmergedlo.dylib"))) {
+  if (process.platform === "darwin") {
+    if (!fs.existsSync(lokBin)) {
+      if (strictNative) record("lok-warm-deck-convert", "missing binary", "< 1500 ms", false, lokBin);
+      else recordSkip("lok-warm-deck-convert", `binary not built at ${lokBin}`);
+    } else if (!fs.existsSync(path.join(loFw, "libmergedlo.dylib"))) {
+      recordSkip("lok-warm-deck-convert", `LibreOffice framework absent (${loFw})`);
+    } else {
     const fodp = `<?xml version="1.0" encoding="UTF-8"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2" office:mimetype="application/vnd.oasis.opendocument.presentation"><office:body><office:presentation><draw:page draw:name="s1"><draw:frame><draw:text-box><text:p>Bench</text:p></draw:text-box></draw:frame></draw:page></office:presentation></office:body></office:document>`;
     const d1 = path.join(tmp, "w1.fodp"), d2 = path.join(tmp, "w2.fodp");
     fs.writeFileSync(d1, fodp); fs.writeFileSync(d2, fodp);
@@ -181,6 +207,7 @@ try {
       record("lok-warm-deck-convert", `${warm.ms} ms`, "< 1500 ms", Boolean(boot.ready && warm.ok && warm.ms < 1500));
     } finally {
       try { child.kill(); } catch {}
+    }
     }
   }
 } finally {

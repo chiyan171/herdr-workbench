@@ -241,15 +241,15 @@ async function ensureDaemon(sleepFn = null, forceRefresh = false) {
   })().finally(() => { daemonBoot = null; });
   return daemonBoot;
 }
-async function daemonPost(ep, payload, retry = true, sleepFn = null) {
+async function daemonPost(ep, payload, retry = true, sleepFn = null, timeoutMs = 12000) {
   const st = await ensureDaemon(sleepFn, !retry);
   try {
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": st.token }, body: JSON.stringify(payload) }, 12000, sleepFn);
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": st.token }, body: JSON.stringify(payload) }, timeoutMs, sleepFn);
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { const err = new Error(d?.error || `HTML preview HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
     return d;
   } catch (e) {
-    if (retry && shouldRetryDaemon(e)) { cachedDaemon = null; await unlink(daemonStateFile()).catch(() => {}); return daemonPost(ep, payload, false, sleepFn); }
+    if (retry && shouldRetryDaemon(e)) { cachedDaemon = null; await unlink(daemonStateFile()).catch(() => {}); return daemonPost(ep, payload, false, sleepFn, timeoutMs); }
     throw e;
   }
 }
@@ -271,9 +271,16 @@ export async function openBrowser(p, on, sleepFn = null) { return (await daemonP
 export async function openBrowserMeta(p, on, sleepFn = null, { fresh = false } = {}) {
   return daemonPost("/browse", { path: p, on: on ?? "", ...(fresh ? { fresh: true } : {}) }, true, sleepFn);
 }
-export async function revalidateRemoteHtml(p, on, prevSha, sleepFn = null) {
-  if (!p || !on) return { changed: false, sha: prevSha || "" };
-  return daemonPost("/revalidate", { path: p, on, prevSha: prevSha || "" }, false, sleepFn).catch(() => ({ changed: false, sha: prevSha || "" }));
+export async function revalidateRemoteHtml(p, on, prevSha, sid = "", sleepFn = null) {
+  if (typeof sid === "function") { sleepFn = sid; sid = ""; }
+  if (!p || !on) return { ok: false, changed: false, sha: prevSha || "" };
+  return daemonPost("/revalidate", { path: p, on, prevSha: prevSha || "", sid: sid || "" }, false, sleepFn)
+    .catch(() => ({ ok: false, changed: false, sha: prevSha || "" }));
+}
+export async function waitRemoteReval(sid, sleepFn = null, timeoutMs = 10000) {
+  if (!sid) return { ok: false, changed: false, closed: true };
+  return daemonPost("/wait-reval", { sid, timeoutMs }, false, sleepFn, timeoutMs + 3000)
+    .catch(() => ({ ok: false, changed: false, closed: true }));
 }
 export async function readLargeText(p, on, limit = 16 * 1024 * 1024) {
   if (!on) {

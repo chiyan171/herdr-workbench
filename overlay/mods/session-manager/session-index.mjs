@@ -14,6 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { pruneTrashDir } from "./session-ops.mjs";
 import {
   applySessionOverrides,
   cleanSessionTitle,
@@ -669,6 +670,21 @@ export async function collectSessions({
   const max = Math.max(20, Math.min(5000, Number(limit) || 2000));
   const metaPath = outJsonPath ? path.join(path.dirname(outJsonPath), "index-meta.json") : "";
   const appHomeDir = outJsonPath ? path.resolve(path.dirname(outJsonPath), "../..") : "";
+  if (appHomeDir) {
+    try {
+      const smDir = path.join(appHomeDir, "data/session-manager");
+      const trashBase = path.join(smDir, "trash");
+      if (fs.existsSync(trashBase)) {
+        const stampPath = path.join(smDir, ".trash-pruned-at");
+        let lastPrune = 0;
+        try { lastPrune = fs.statSync(stampPath).mtimeMs; } catch {}
+        if (Date.now() - lastPrune > 60000) {
+          pruneTrashDir(trashBase);
+          try { fs.writeFileSync(stampPath, String(Date.now()), "utf8"); } catch {}
+        }
+      }
+    } catch {}
+  }
   const fp = computeSourceFingerprint(homeDir, appHomeDir);
 
   let prevMeta = null;

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ $# -gt 0 ]; then
+  ORIG_ARGS=("$@")
+else
+  ORIG_ARGS=()
+fi
 REPO_SLUG="${HERDR_WORKBENCH_REPO:-chiyan171/herdr-workbench}"
 REPO_REF="${HERDR_WORKBENCH_REF:-main}"
 DEFAULT_TARGET="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
@@ -58,7 +63,18 @@ if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
 fi
 
 CLEANUP_DIR=""
-trap '[ -n "$CLEANUP_DIR" ] && rm -rf "$CLEANUP_DIR"' EXIT
+LOCK_HELD=0
+NODE_BIN=""
+INSTALL_LIB=""
+cleanup_on_exit() {
+  if [ "$LOCK_HELD" -eq 1 ] && [ -n "$NODE_BIN" ] && [ -f "$INSTALL_LIB" ]; then
+    "$NODE_BIN" "$INSTALL_LIB" release-lock --target "$TARGET" --lock-pid "$$" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$CLEANUP_DIR" ]; then
+    rm -rf "$CLEANUP_DIR"
+  fi
+}
+trap cleanup_on_exit EXIT
 
 if [ -n "$SCRIPT_DIR" ] && [ -d "$SCRIPT_DIR/overlay/mods" ] && [ -f "$SCRIPT_DIR/overlay/layouts/herdr-powertools.json" ]; then
   SOURCE_ROOT="$SCRIPT_DIR"
@@ -99,6 +115,31 @@ find_bin() {
 
 NODE_BIN="$(find_bin node || true)"
 
+canonical_target_path() {
+  local p="$1"
+  if [ -d "$p" ]; then
+    (cd "$p" 2>/dev/null && pwd -P) || printf '%s\n' "$p"
+  else
+    local d b
+    d="$(dirname "$p")"
+    b="$(basename "$p")"
+    if [ -d "$d" ]; then
+      printf '%s/%s\n' "$(cd "$d" 2>/dev/null && pwd -P)" "$b"
+    else
+      printf '%s\n' "$p"
+    fi
+  fi
+}
+
+LOCKED_FOR_TARGET=0
+if [ "${HERDR_LOCKED_EXEC:-0}" = "1" ]; then
+  CUR_TARGET_CANON="$(canonical_target_path "$TARGET")"
+  LOCKED_TARGET_CANON="${HERDR_LOCKED_TARGET:-}"
+  if [ -z "$LOCKED_TARGET_CANON" ] || [ "$CUR_TARGET_CANON" = "$LOCKED_TARGET_CANON" ] || [ "$TARGET" = "$LOCKED_TARGET_CANON" ]; then
+    LOCKED_FOR_TARGET=1
+  fi
+fi
+
 if [ "$ACTION" = "doctor" ]; then
   if [ -z "$NODE_BIN" ]; then
     echo "ERROR: node is required to run doctor.mjs (install Node >= 22.5 via 'brew install node')." >&2
@@ -112,8 +153,15 @@ if [ "$ACTION" = "rollback" ]; then
     echo "ERROR: node is required for --rollback." >&2
     exit 1
   fi
+  if [ "$LOCKED_FOR_TARGET" -ne 1 ]; then
+    "$NODE_BIN" "$INSTALL_LIB" run-locked --target "$TARGET" -- bash "$SOURCE_ROOT/install.sh" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+    exit $?
+  fi
+  LOCK_OWNER_PID="${HERDR_LOCK_OWNER_PID:-$$}"
   echo "==> Rolling back latest generation in $TARGET ..."
-  "$NODE_BIN" "$INSTALL_LIB" rollback --target "$TARGET"
+  pkill -f "$TARGET/mods/docview/docview-daemon.mjs" 2>/dev/null || true
+  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
+  "$NODE_BIN" "$INSTALL_LIB" rollback --target "$TARGET" --lock-pid "$LOCK_OWNER_PID"
   exit 0
 fi
 
@@ -122,14 +170,21 @@ if [ "$ACTION" = "uninstall" ]; then
     echo "ERROR: node is required for --uninstall." >&2
     exit 1
   fi
+  if [ "$LOCKED_FOR_TARGET" -ne 1 ]; then
+    "$NODE_BIN" "$INSTALL_LIB" run-locked --target "$TARGET" -- bash "$SOURCE_ROOT/install.sh" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+    exit $?
+  fi
+  LOCK_OWNER_PID="${HERDR_LOCK_OWNER_PID:-$$}"
   echo "==> Uninstalling Herdr Workbench from $TARGET (preserving personal data/) ..."
-  "$NODE_BIN" "$INSTALL_LIB" uninstall --target "$TARGET" --overlay "$OVERLAY_DIR"
+  pkill -f "$TARGET/mods/docview/docview-daemon.mjs" 2>/dev/null || true
+  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
+  "$NODE_BIN" "$INSTALL_LIB" uninstall --target "$TARGET" --overlay "$OVERLAY_DIR" --lock-pid "$LOCK_OWNER_PID"
   exit 0
 fi
 
 echo "==> Target Herdr home: $TARGET"
 
-if [ "$INSTALL_DEPS" -eq 1 ]; then
+if [ "$INSTALL_DEPS" -eq 1 ] && [ "$LOCKED_FOR_TARGET" -ne 1 ]; then
   if ! command -v brew >/dev/null 2>&1; then
     echo "ERROR: Homebrew not found. Install Homebrew first: https://brew.sh" >&2
     exit 1
@@ -175,40 +230,33 @@ fi
 
 mkdir -p "$TARGET/mods" "$TARGET/layouts" "$TARGET/data/herdr-recovery"
 
-if [ -n "$NODE_BIN" ] && [ -f "$INSTALL_LIB" ]; then
-  SNAP_JSON="$("$NODE_BIN" "$INSTALL_LIB" snapshot --target "$TARGET" --overlay "$OVERLAY_DIR")"
-  echo "==> Generation snapshot saved: $SNAP_JSON"
-else
-  TS="$(date +%Y%m%d-%H%M%S)"
-  BACKUP_DIR="$TARGET/data/herdr-recovery/pre-install-$TS"
-  mkdir -p "$BACKUP_DIR"
-  for rel in layouts/herdr-powertools.json keys.json settings.json; do
-    if [ -f "$TARGET/$rel" ]; then
-      mkdir -p "$BACKUP_DIR/$(dirname "$rel")"
-      cp "$TARGET/$rel" "$BACKUP_DIR/$rel"
-    fi
-  done
-  echo "==> Pre-install backup saved: $BACKUP_DIR"
+if [ -z "$NODE_BIN" ] || [ ! -f "$INSTALL_LIB" ]; then
+  echo "Error: Node.js (>=20) and scripts/install-lib.mjs are required for transactional install/recovery." >&2
+  exit 1
 fi
+
+if [ "$LOCKED_FOR_TARGET" -ne 1 ]; then
+  "$NODE_BIN" "$INSTALL_LIB" run-locked --target "$TARGET" -- bash "$SOURCE_ROOT/install.sh" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+  exit $?
+fi
+LOCK_OWNER_PID="${HERDR_LOCK_OWNER_PID:-$$}"
+
+SNAP_JSON="$("$NODE_BIN" "$INSTALL_LIB" snapshot --target "$TARGET" --overlay "$OVERLAY_DIR" --lock-pid "$LOCK_OWNER_PID" --begin-install-tx)"
+SNAP_GEN_ID="$("$NODE_BIN" -e 'console.log(JSON.parse(process.argv[1]).id || "")' "$SNAP_JSON")"
+echo "==> Generation snapshot saved: $SNAP_JSON"
 
 # Sync mods and layouts without blindly overwriting user's settings.json or keys.json
 rsync -rc --exclude=".DS_Store" --exclude="settings.json" --exclude="keys.json" "$OVERLAY_DIR/" "$TARGET/"
 
-if [ -n "$NODE_BIN" ] && [ -f "$INSTALL_LIB" ]; then
-  MERGE_ARGS=(merge-config --target "$TARGET" --overlay "$OVERLAY_DIR")
-  [ "$APPLY_UI_PRESET" -eq 1 ] && MERGE_ARGS+=(--apply-ui-preset)
-  [ -n "$TB_BIN" ] && MERGE_ARGS+=(--has-terminal-browser)
-  MERGE_OUT="$("$NODE_BIN" "$INSTALL_LIB" "${MERGE_ARGS[@]}")"
-  echo "==> Config merge: $MERGE_OUT"
+MERGE_ARGS=(merge-config --target "$TARGET" --overlay "$OVERLAY_DIR")
+[ "$APPLY_UI_PRESET" -eq 1 ] && MERGE_ARGS+=(--apply-ui-preset)
+[ -n "$TB_BIN" ] && MERGE_ARGS+=(--has-terminal-browser)
+MERGE_OUT="$("$NODE_BIN" "$INSTALL_LIB" "${MERGE_ARGS[@]}")"
+echo "==> Config merge: $MERGE_OUT"
 
-  RT_ARGS=(write-runtime --target "$TARGET" --node-bin "$NODE_BIN")
-  [ -n "$TB_BIN" ] && RT_ARGS+=(--tb-bin "$TB_BIN")
-  "$NODE_BIN" "$INSTALL_LIB" "${RT_ARGS[@]}" >/dev/null
-else
-  # Fallback only when node is absent
-  [ ! -f "$TARGET/settings.json" ] && cp "$OVERLAY_DIR/settings.json" "$TARGET/settings.json"
-  [ ! -f "$TARGET/keys.json" ] && cp "$OVERLAY_DIR/keys.json" "$TARGET/keys.json"
-fi
+RT_ARGS=(write-runtime --target "$TARGET" --node-bin "$NODE_BIN")
+[ -n "$TB_BIN" ] && RT_ARGS+=(--tb-bin "$TB_BIN")
+"$NODE_BIN" "$INSTALL_LIB" "${RT_ARGS[@]}" >/dev/null
 
 if [ -n "$TB_BIN" ]; then
   echo "==> terminal-browser ready ($TB_BIN): built-in Web/HTML preview enabled (unless customized)."
@@ -298,6 +346,8 @@ if [ -f "$TARGET/mods/docview/native/herdr-loconvert.c" ]; then
   fi
 fi
 
+"$NODE_BIN" "$INSTALL_LIB" commit-install --target "$TARGET" --gen-id "$SNAP_GEN_ID" --lock-pid "$LOCK_OWNER_PID" >/dev/null
+
 # Reconcile stale background daemons scoped strictly to $TARGET (never affects parallel test daemons)
 if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
   for daemon in \
@@ -334,7 +384,7 @@ if [ "$SKIP_TESTS" -eq 0 ] && [ -n "$NODE_BIN" ]; then
   fi
   if [ -d "$TESTS_DIR" ]; then
     echo "==> Running property test suites..."
-    "$NODE_BIN" --test "$TESTS_DIR/"*.property.test.mjs
+    env -u HERDR_LOCKED_EXEC -u HERDR_LOCKED_TARGET -u HERDR_LOCK_OWNER_PID "$NODE_BIN" --test "$TESTS_DIR/"*.property.test.mjs
   fi
 fi
 
