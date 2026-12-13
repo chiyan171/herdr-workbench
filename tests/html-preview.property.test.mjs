@@ -253,3 +253,41 @@ test("HP10 [H10]: Preserved preview-core exports pass randomized round-trip chec
   const ed = csvEdit(src, parsed.rows[0], parsed.rows[0].cells[0], 0, ",", "new,val");
   assert.equal(ed.insert, '"new,val"');
 });
+test("SSH prewarm serves bounded same-project CSS/JS without another round trip and respects invalidation", async () => {
+  const main = '<link rel="stylesheet" href="../outside.css"><script src="https://example.org/a.js"></script>' +
+    '<link rel="stylesheet" href="./style.css?v=1"><script defer src="app.js"></script><script src="third.js"></script>';
+  const calls = [];
+  let css = "old";
+  const d = await createHtmlDaemon({ execRemote: async (args) => {
+    if (args.includes("html-meta")) return { stdout: Buffer.from(`/site/page.html\0/site\0---HERDR-BODY---\0R\0${main}`) };
+    const file = args.at(-3);
+    calls.push(file);
+    return { stdout: Buffer.from(`R\0${file.endsWith(".css") ? css : "script"}`) };
+  } });
+  try {
+    const item = { path: "/site/page.html", on: "test" };
+    const post = async (name, body) => {
+      const res = await fetch(`http://${d.host}/${name}`, { method: "POST", headers: { "x-herdr-token": d.token }, body: JSON.stringify(body) });
+      assert.ok(res.ok);
+      return res.json();
+    };
+    await post("prewarm", { items: [item] });
+    for (let i = 0; i < 100 && calls.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(calls, ["/site/style.css", "/site/app.js"]);
+    const session = await post("browse", item);
+    assert.equal(session.cached, true);
+    const get = async name => {
+      const url = new URL(session.url);
+      url.pathname = url.pathname.replace("page.html", name);
+      const res = await fetch(url);
+      assert.ok(res.ok);
+      return res.text();
+    };
+    assert.equal(await get("style.css"), "old");
+    assert.equal(await get("app.js"), "script");
+    assert.equal(calls.length, 2);
+    css = "new";
+    await post("invalidate", item);
+    assert.equal(await get("style.css"), "new");
+  } finally { d.close(); }
+});

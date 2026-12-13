@@ -234,6 +234,25 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
   }
   let lastAt = Date.now(), cdp = null, cdpBoot = null, chromeProc = null, profileDir = null, host = "";
   const killChrome = () => { try { cdp?.ws.close(); } catch {} cdp = null; try { chromeProc?.kill("SIGKILL"); } catch {} chromeProc = null; if (profileDir) { try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {} profileDir = null; } };
+  // Warm only a bounded pair of local render blockers. Reuse the normal root and epoch checks.
+  async function prewarmHtml(filePath, machine) {
+    const { file, root, superseded } = await fetchRemoteMetaAndMain(filePath, machine);
+    if (superseded) return;
+    const entry = remoteAssetCache.get(`${machine}\0${root}\0${file}`);
+    if (!entry || entry.epoch !== getRootEpoch(machine, root)) return;
+    const head = entry.buf.toString("utf8", 0, 65536).split(/<\/head\s*>/i, 1)[0];
+    if (/<base\b/i.test(head)) return;
+    const dir = path.posix.relative(root, path.posix.dirname(file));
+    const assets = new Set();
+    for (const [tag] of head.matchAll(/<(?:link|script)\b[^<>]{1,2048}>/gi)) {
+      if (/^<link/i.test(tag) && !/\srel\s*=\s*["']stylesheet["']/i.test(tag)) continue;
+      const ref = /\s(?:href|src)\s*=\s*["'](?:\.\/)?([\w.-][\w. /-]*\.(?:css|m?js))(?:[?#][^"']*)?["']/i.exec(tag)?.[1];
+      if (!ref || !resolveProjectPath(root, ref)) continue;
+      assets.add(dir ? `${dir}/${ref}` : ref);
+      if (assets.size === 2) break;
+    }
+    await Promise.allSettled([...assets].map(rel => readAsset({ root, file, machine }, rel)));
+  }
   async function ensureCdp() {
     if (cdp && cdp.ws.readyState === 1) return cdp;
     if (cdpBoot) return cdpBoot;
@@ -592,7 +611,7 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
         for (const it of items) {
           if (it?.path && it?.on) {
             queued++;
-            setImmediate(() => { fetchRemoteMetaAndMain(it.path, it.on, true).catch(() => {}); });
+            setImmediate(() => { prewarmHtml(it.path, it.on).catch(() => {}); });
           }
         }
         return json(res, 200, { ok: true, queued });

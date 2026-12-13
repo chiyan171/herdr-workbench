@@ -85,6 +85,11 @@ test("PM2: O(N) preparePrompts & buildPromptPlan filter, sort, facet, and meet <
   assert.equal(plan.stats.archivedTotal, 50);
   assert.ok(plan.items.length > 0 && plan.items.every((p) => p.title.includes("性能重写") && !p.archived));
 
+  assert.equal(prepared._index.bigrams.size, 0);
+  const multi = buildPromptPlan(prepared, { query: "性能重写 Title", sortBy: "smart" });
+  assert.deepEqual(multi.items, plan.items);
+  assert.ok(prepared._index.bigrams.has("all"));
+  assert.deepEqual(buildPromptPlan(prepared, { query: "性能重写", sortBy: "smart" }).items, plan.items);
   const archPlan = buildPromptPlan(prepared, { scope: "archived" });
   assert.equal(archPlan.items.length, 50);
 });

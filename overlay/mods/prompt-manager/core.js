@@ -877,7 +877,8 @@ export function buildPromptPlan(prepared, {
       } else {
         // Use bigram inverted index when query has >=2-char tokens and source is non-trivial.
         let usedPostings = false;
-        if (tokens && source.length >= 64) {
+        // A single indexOf per item costs less than building all postings on first search.
+        if (tokens && source.length >= 64 && (tokens.length > 1 || index.bigrams.has(scopeKey))) {
           let hasBigramToken = false;
           for (let t = 0; t < tokens.length; t++) {
             if (tokens[t].length >= 2) { hasBigramToken = true; break; }

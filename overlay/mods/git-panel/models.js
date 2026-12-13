@@ -288,7 +288,19 @@ export function buildWriterArgv(who, text) {
 }
 
 // Discovery and execution must see the same inherited PATH (including active NVM bins).
-const MODEL_PATH = 'export PATH="${PATH:+$PATH:}$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"';
+// Finder launches lack shell initialization. Read pinned NVM versions without sourcing profiles.
+const MODEL_PATH = `
+nvm_root="\${NVM_DIR:-$HOME/.nvm}"
+if [ -f "$nvm_root/alias/default" ]; then
+  IFS= read -r version < "$nvm_root/alias/default"
+  version=\${version#v}
+  case "$version" in
+    ''|*[!0-9.]*) ;;
+    *) bin="$nvm_root/versions/node/v$version/bin"
+       if [ -x "$bin/node" ]; then PATH="\${PATH:+$PATH:}$bin"; fi ;;
+  esac
+fi
+export PATH="\${PATH:+$PATH:}$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"`;
 export const PROBE_TOOLS_CMD = `${MODEL_PATH}; for c in claude codex agy pi opencode gemini; do command -v "$c" >/dev/null 2>&1 && echo "$c"; done; true`;
 export const RUN_WRITER_CMD = `${MODEL_PATH}; exec "$@"`;
 

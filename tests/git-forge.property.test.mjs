@@ -582,6 +582,12 @@ test("AI commit discovery and execution share inherited NVM paths and preserve l
     const prompt = `diff '$HOME' "$(echo expanded)"\n* ; exit 1`;
     const [tool, args] = buildWriterArgv({ tool: "codex" }, prompt);
     assert.equal(execFileSync("/bin/sh", ["-c", RUN_WRITER_CMD, "writer", tool, ...args], opts), prompt);
+    fs.mkdirSync(path.join(dir, ".nvm/alias"));
+    fs.writeFileSync(path.join(dir, ".nvm/alias/default"), "22.0.0\n");
+    fs.symlinkSync(process.execPath, path.join(bin, "node"));
+    opts.env.PATH = "/usr/bin:/bin";
+    assert.match(execFileSync("/bin/sh", ["-c", PROBE_TOOLS_CMD], opts), /^codex$/m);
+    assert.equal(execFileSync("/bin/sh", ["-c", RUN_WRITER_CMD, "writer", tool, ...args], opts), prompt);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

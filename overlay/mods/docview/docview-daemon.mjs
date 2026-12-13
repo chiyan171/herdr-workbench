@@ -1422,6 +1422,23 @@ async function fastPreviewDocument(filePath, { keyOverride = null } = {}) {
     }
   }
 
+  // Show the first real slide while LibreOffice prepares the navigable deck.
+  const visualSlides = SLIDE_VISUAL_EXTS.has(ext) && SOFFICE;
+  if ((visualSlides || QL_INSTANT_EXTS.has(ext)) && native.hasBinary()) {
+    const qlOut = path.join(cacheDir, `${key}.ql.jpg`);
+    const nr = await dedupe(`ql:${key}`, async () => {
+      const bytes = await fsp.readFile(qlOut).catch(() => null);
+      const size = bytes && sizeFromBytes(bytes, "jpg");
+      if (size?.width > 0) return { ok: true, path: qlOut, ...size };
+      // The first request includes worker startup. A cold converter cannot beat QuickLook yet.
+      const warm = visualSlides && lok.isReady();
+      return native.request({ op: "ql_preview", file: filePath, side: 1600, out: qlOut, format: "jpg", quality: 0.90, timeoutSec: warm ? 0.8 : 3 }, warm ? 950 : 4000);
+    });
+    if (nr?.ok && nr.width > 0) {
+      return { state: "ready", kind: "image", fast: true, upgrading: true, path: nr.path, ext: "jpg", width: nr.width, height: nr.height, key, size: st.size, mtime };
+    }
+  }
+
   // Visual slide decks (PPTX/PPTM/PPSX): skip jarring raw Markdown bullet dump when LibreOffice is available
   // so users go straight to crisp full-bleed rendered slides via warm LibreOfficeKit instead of flashing text first.
   if (SLIDE_VISUAL_EXTS.has(ext) && SOFFICE) {
@@ -1438,17 +1455,6 @@ async function fastPreviewDocument(filePath, { keyOverride = null } = {}) {
       : (ext === "pptx" || ext === "pptm" || ext === "ppsx") ? parsePptxBuffer(buf)
       : parseDocxBuffer(buf);
     return memSet(fastKey, { state: "ready", kind: "markdown", fast: true, upgrading: true, text, key, size: st.size, mtime });
-  }
-
-  // Instant native macOS QuickLook visual preview for legacy Office (.doc/.ppt/.odt/.odp/.hwp) (~10-150ms)
-  if (QL_INSTANT_EXTS.has(ext) && native.hasBinary()) {
-    const qlOut = path.join(cacheDir, `${key}.ql.jpg`);
-    const nr = exists(qlOut)
-      ? (() => { const sz = sizeFromBytes(fs.readFileSync(qlOut), "jpg"); return sz?.width > 0 ? { ok: true, path: qlOut, ext: "jpg", width: sz.width, height: sz.height } : null; })()
-      : await native.request({ op: "ql_preview", file: filePath, side: 1600, out: qlOut, format: "jpg", quality: 0.90, timeoutSec: 3.0 }, 4000);
-    if (nr?.ok && nr.width > 0) {
-      return { state: "ready", kind: "image", fast: true, upgrading: true, path: nr.path, ext: "jpg", width: nr.width, height: nr.height, key, size: st.size, mtime };
-    }
   }
 
   return { state: "unsupported" };

@@ -564,8 +564,9 @@ export default class Files extends View {
         return hr?.ok ? await hr.json().catch(() => null) : null;
       };
       let health = await pollHealth();
-      if (health?.lok && !health?.lokReady && cx?.sleep) {
-        await cx.sleep(3000);
+      for (let i = 0; i < 5 && health?.lok && !health.lokReady && cx?.sleep; i++) {
+        await cx.sleep(500 * (i + 1));
+        if (cwd !== this.root || on !== this.on) return;
         health = await pollHealth();
       }
       // Only background-prewarm Office decks when persistent in-memory LibreOfficeKit worker is live
@@ -598,7 +599,7 @@ export default class Files extends View {
   }
 
   // Proactively preload top 2 recent local HTML files into herdr-webview GPU slots (1-2ms click-to-paint!)
-  // and top 3 remote SSH HTML files into html-daemon's compressed cache (if already running).
+  // and top 3 remote SSH HTML files into html-daemon's compressed cache.
   async preloadHtmlDocs(cx, cwd, items = [], on = null) {
     if (!cwd || !Array.isArray(items) || !items.length || this._htmlPreloadBusy) return;
     this._htmlPreloadBusy = true;
@@ -627,10 +628,28 @@ export default class Files extends View {
         }
         return;
       }
-      const hsf = `${appHome()}/data/file-editor-preview/html-daemon.json`;
-      let hst = null;
-      try { hst = JSON.parse(await readFile(hsf, "utf8")); } catch { return; }
-      if (hst?.v !== 3 || !hst.port || !hst.token) return;
+      const root = `${appHome()}/data/file-editor-preview`;
+      const hsf = `${root}/html-daemon.json`;
+      const readState = async () => {
+        const st = JSON.parse(await readFile(hsf, "utf8").catch(() => "null"));
+        if (st?.v !== 3 || !st.port || !st.token) return null;
+        const health = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-herdr-token": st.token } }).catch(() => null);
+        return health?.ok ? st : null;
+      };
+      let hst = await readState();
+      if (!hst) {
+        const node = await findNodeBin();
+        if (!node) return;
+        await mkdir(root, { recursive: true });
+        // Share the editor's launch lock so a click during prewarm cannot start a second daemon.
+        await exec("sh", ["-c", 'mkdir "$5/html-daemon.lock" 2>/dev/null || exit 0; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 & sleep 0.1; rmdir "$5/html-daemon.lock"',
+          "warm-html", node, `${appHome()}/mods/file-editor/html-daemon.mjs`, hsf, home(), root], { timeout: 3000 });
+        for (let i = 0; i < 30 && !hst; i++) {
+          await cx.sleep(30);
+          hst = await readState();
+        }
+        if (!hst) return;
+      }
       await fetch(`http://127.0.0.1:${hst.port}/prewarm`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-herdr-token": String(hst.token) },
@@ -702,7 +721,14 @@ export default class Files extends View {
         } catch {}
       }
       if (!this.current(context)) return;
-      if (!docs.shouldRefreshIndex(entry, Date.now(), { force, dirty })) return;
+      if (!docs.shouldRefreshIndex(entry, Date.now(), { force, dirty })) {
+        if (entry.index.items.length && this._warmedIndex !== entry.index) {
+          this._warmedIndex = entry.index;
+          this.prewarmDocview(cx, cwd, entry.index.items, on).catch(() => {});
+          this.prewarmWebViewer(cx, cwd, entry.index.items, on);
+        }
+        return;
+      }
       if (!entry.inFlight) {
         entry.inFlight = (async () => {
           const outFile = docCachePath(pk);
@@ -728,6 +754,8 @@ export default class Files extends View {
         const nextIdx = await entry.inFlight;
         entry.index = nextIdx; entry.scannedAt = Date.now();
         if (this.current(context)) { this.doc.index = nextIdx; this.doc.error = null; this.doc.rev++; }
+        if (!this.current(context)) return;
+        this._warmedIndex = nextIdx;
         this.prewarmDocview(cx, cwd, nextIdx.items, on).catch(() => {});
         this.prewarmWebViewer(cx, cwd, nextIdx.items, on);
       } catch (e) {
@@ -980,6 +1008,10 @@ export default class Files extends View {
     context.pollAt = context.watchAt = now + (on ? 15000 : 10000);
     // The scan, the watch and the git calls run for real: not in a check.
     if (checking()) return;
+    if (visiting && this.doc.mode === "tree") {
+      // Overlap the cached document index with the first SSH tree and git requests.
+      this.ensureDocs(cx, { silent: true });
+    }
     this.loading = true;
     this.limited = false;
     cx.spawn(async cx => {
@@ -1079,9 +1111,6 @@ export default class Files extends View {
         this.inIgnored = [...git.ignored].some(path => ops.within(cwd, path));
         this.treeRev++;
         lruSet(treeCache, context.key, { entries: new Map(this.entries), git, nestedGit: new Map(nestedGit), top: root, inIgnored: this.inIgnored }, 20);
-        if (this.doc.mode === "tree" && !docsCache.get(this.docProjKey(cwd, on))?.index?.items?.length) {
-          cx.timer.after(300, cx => { if (this.current(context)) this.ensureDocs(cx, { silent: true }); });
-        }
       } catch (e) { if (this.current(context)) this.error = String(e); }
       finally {
         if (this.context === context) {

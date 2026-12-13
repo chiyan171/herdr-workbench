@@ -840,7 +840,7 @@ export default class FileEditor extends View {
   async applyEmbeddedDocViewUpdate(d, dv, next, tok, wantPage, wantSheet, cx, alive) {
     if (!alive()) return;
     if (next?._epoch != null && dvDocPreviewEpoch(d.on, d.path) !== next._epoch) return;
-    if (next.state === "ready" && next.fast) {
+    if (next.state === "ready" && next.fast && next.kind === "markdown") {
       dv.fastBackup = next;
       dv.preview = next;
       d.docview = next;
@@ -860,7 +860,7 @@ export default class FileEditor extends View {
           shown = { ...next, ...jumped };
         }
       }
-      dv.exactBackup = shown;
+      if (!shown.fast) dv.exactBackup = shown;
       if (!dvShouldApplyExactUpgrade(alive(), true, dv.preferFast)) {
         cx.notify();
         return;

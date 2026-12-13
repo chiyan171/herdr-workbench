@@ -524,7 +524,14 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   }
 
   private func targetKey(urlStr: String?, filePath: String?) -> String {
-    if let f = filePath, !f.isEmpty { return "file:\(URL(fileURLWithPath: f).path)" }
+    if let f = filePath, !f.isEmpty {
+      let path = URL(fileURLWithPath: f).path
+      var info = stat()
+      guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return "" }
+      // A save may replace the file or rewrite it in place while its preview is loading.
+      let m = info.st_mtimespec, c = info.st_ctimespec
+      return "file:\(path):\(info.st_dev):\(info.st_ino):\(info.st_size):\(m.tv_sec):\(m.tv_nsec):\(c.tv_sec):\(c.tv_nsec)"
+    }
     if let u = urlStr, !u.isEmpty { return "url:\(u)" }
     return ""
   }

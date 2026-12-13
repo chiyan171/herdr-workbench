@@ -4,6 +4,7 @@
 // zero dead warmLoProc, and slimmed single-source-of-truth engine.js.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -261,6 +262,67 @@ test("DV2/DV7 [DAEMON-NATIVE-E2E]: docview-daemon renders PDF via native Swift w
     await new Promise((r) => setTimeout(r, 150));
   } finally {
     try { proc.kill("SIGTERM"); } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PPTX /fast serves a QuickLook slide before conversion and falls back without Markdown", async (t) => {
+  const soffice = ["/Applications/LibreOffice.app/Contents/MacOS/soffice", "/opt/homebrew/bin/soffice", "/usr/local/bin/soffice"].some((p) => fs.existsSync(p));
+  if (process.platform !== "darwin" || !soffice) return t.skip("requires macOS and LibreOffice");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dv-visual-slide-"));
+  const stateFile = path.join(tmp, "daemon.json");
+  const calls = path.join(tmp, "calls");
+  const deck = path.join(tmp, "deck.pptx");
+  const unsupportedDeck = path.join(tmp, "unsupported.pptx");
+  fs.writeFileSync(deck, "fixture handled by renderer stub");
+  fs.writeFileSync(unsupportedDeck, "fixture with no thumbnail");
+  fs.writeFileSync(path.join(tmp, "herdr-docrender"), `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const r = JSON.parse(line);
+  if (r.op === 'quit') process.exit(0);
+  if (r.op !== 'ql_preview') throw new Error(r.op);
+  fs.appendFileSync(${JSON.stringify(calls)}, r.file + '\\n');
+  if (r.file === ${JSON.stringify(unsupportedDeck)}) {
+    console.log(JSON.stringify({ id: r.id, ok: false }));
+    return;
+  }
+  fs.writeFileSync(r.out, Buffer.from('ffd8ffc00008080010002000ffd9', 'hex'));
+  console.log(JSON.stringify({ id: r.id, ok: true, path: r.out, width: 32, height: 16 }));
+});
+`, { mode: 0o755 });
+  const proc = spawn(process.execPath, [DAEMON_JS, stateFile, tmp], { env: { ...process.env, DOCVIEW_NO_LOK: "1", DOCVIEW_NO_NATIVE: "0" }, stdio: "inherit" });
+  try {
+    for (let i = 0; i < 100 && !fs.existsSync(stateFile); i++) await new Promise((r) => setTimeout(r, 20));
+    const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    const fast = async (file) => {
+      const res = await fetch(`http://127.0.0.1:${st.port}/fast`, {
+        method: "POST", headers: { "Content-Type": "application/json", "x-docview-token": st.token },
+        body: JSON.stringify({ path: file }), signal: AbortSignal.timeout(4000),
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    const first = await fast(deck);
+    assert.equal(first.state, "ready");
+    assert.equal(first.kind, "image");
+    assert.equal(first.fast, true);
+    assert.equal(first.upgrading, true);
+    assert.equal(first.width, 32);
+    assert.equal(first.height, 16);
+    assert.deepEqual(await fast(deck), first, "reuse the cached QuickLook image");
+    fs.appendFileSync(deck, " updated");
+    const changed = await fast(deck);
+    assert.equal(changed.kind, "image");
+    assert.notEqual(changed.path, first.path, "changed deck needs a fresh thumbnail");
+    assert.equal((await fast(unsupportedDeck)).state, "unsupported");
+    assert.equal(fs.readFileSync(calls, "utf8"), `${deck}\n${deck}\n${unsupportedDeck}\n`);
+  } finally {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      proc.kill("SIGTERM");
+      await once(proc, "exit");
+    }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
