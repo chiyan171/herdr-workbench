@@ -1,32 +1,79 @@
-# Herdr Workbench (`herdr-workbench`)
+# Herdr Workbench
 
-一套面向多项目与 AI Agent 协作的 **[Herdr Desktop](https://herdr.dev)** 扩展套件与一键恢复脚本：包含 **30 个** Mod、精简布局（`herdr-powertools`）、全格式文档预览（DocView v2）、原生 macOS `WKWebView` 120 FPS 内置网页查看器（`web-viewer`）、异步文档索引、Git + GitHub PR + GitLab MR 三合一工作台、统一会话管理、Prompt 库管理、单一持久会话定时任务、网页/HTML 标注、Agent 编排（Launch Profiles / Prompt Queue / Handoff / Worktree）与 Session Park 优雅退出恢复。
+在 Herdr Desktop 里查看项目文档、恢复 Agent 会话、管理 Prompt、安排任务和审查代码。安装器将 29 个 Mod 和 `herdr-powertools` 布局装进已有的桌面应用。
 
-## 一键安装 / 换机恢复（macOS-first：支持 Apple Silicon 与 Intel；Linux 实验性支持）
+[安装](#安装) · [五个工作区](#五个工作区) · [升级与恢复](#升级与恢复) · [版本下载](https://github.com/chiyan171/herdr-workbench/releases) · [三平台测试](https://github.com/chiyan171/herdr-workbench/actions/workflows/ci.yml)
+
+![工作台示意图，左侧选择项目和 Agent，中间阅读发布说明，右侧查看 Git 差异](docs/workbench.svg)
+
+*界面示意图使用虚构的 Atlas 项目和示例数据。实际界面随平台、布局和已安装工具变化。*
+
+## 安装
+
+先安装并打开一次 [Herdr Desktop](https://herdr.dev/download/)。保存正在编辑的文件。准备 Node.js 24 LTS 和 Git。以下在线命令会执行公开仓库 `main` 的安装脚本。要审阅或固定版本，请下载 Release 的 Source code，解压后在项目根目录运行本地命令。
+
+### macOS
+
+已安装 Homebrew 的新机器可自动安装依赖，包含 LibreOffice、Poppler、ripgrep 和 Git 平台工具。已有依赖时去掉 `-s -- --install-deps`。
 
 ```bash
-# 新 Mac（自动通过 Homebrew 安装 node / ripgrep / poppler / imagemagick / gh / glab / terminal-browser / libreoffice / hopback）
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash -s -- --install-deps
-
-# 依赖已装齐时，直接安装全部 30 个 Mod + 布局 + 非破坏式合并快捷键与设置
-curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash
-
-# 可选：套用工作台浅色/缩放外观预设（默认绝不覆盖你原有的 appearance / zoom / font_size）
-bash install.sh --apply-ui-preset
-
-# 预演检查 / 能力体检 / 原子回滚 / 无损卸载（保留个人 data/）
-bash install.sh --dry-run
-bash install.sh --doctor
-bash install.sh --rollback
-bash install.sh --uninstall
 ```
 
-安装后在 Herdr 内按 **`Cmd+Shift+L`** 选择 **`herdr-powertools`** 布局。脚本会自动：
-- **无损分层合并**：保留你原有的 `settings.json` 外观偏好与 `keys.json` 自定义快捷键，仅补充工作台快捷键；
-- **代际快照与原子回滚**：安装前自动保存代际快照到 `~/.config/herdr-app/data/herdr-recovery/generations/`，随时可 `--rollback` 逐字节还原；
-- **内置浏览器自动探测与降级**：macOS 默认自动编译并启用原生 `WKWebView`（120 FPS ProMotion 硬件加速 + 内置网页标注）；不可用时自动降级 `terminal-browser`，再降级系统默认外部浏览器，零报错；
-- **冷启动 Prompt 模板**：全新空白环境自动初始化 25 条精选「土豆姐」高频 Prompt 模板（已有本地 `prompts.json` 绝不覆盖）；
-- **全量校验**：自动重启陈旧守护进程、运行 `herdr-app check`、属性测试与 `scripts/doctor.mjs` 能力体检。
+按 `Cmd+Shift+L`，选择 **Power Tools**（`herdr-powertools`）。首次使用 Office 预览需要初始化转换器。可在本地源码目录运行 `bash install.sh --doctor` 查看缺少的工具。
+
+### Windows x86_64 · 实验支持
+
+在 PowerShell 5.1 或 7 中确认 `node.exe --version` 可用。若刚安装 Node.js，请重启终端和 Herdr。推荐安装 Git for Windows，并将其提供的 `sh.exe` 加入 Herdr 的 PATH，供 Git 仓库探测和部分文件操作使用。
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.ps1')))
+```
+
+重启 Herdr，从命令面板选择 `layout.switch` → **Power Tools**。可用 `herdr-app do layout.switch --name herdr-powertools` 切换。机器限制在线脚本时，按组织策略审阅并运行解压版 `./install.ps1`。
+
+| 能力 | macOS | Windows x64 | Linux |
+|---|---|---|---|
+| 安装、升级、回滚、卸载 | Bash | PowerShell | Bash，实验支持 |
+| 本地 PDF、Office、HTML | DocView、WKWebView | Files 调起系统关联应用 | 依赖 Poppler 等本地工具 |
+| 会话、Prompt、定时服务 | Node.js | Node.js，登录自启动需另行安排 | Node.js |
+| Git、SSH、Web 标注 | 按工具配置 | 部分路径依赖 Unix 工具，桌面交互待验证 | 部分功能依赖桌面环境 |
+
+Windows CI 在独立目录验证 PowerShell 生命周期、中文路径、Prompt 初始化、会话索引和定时服务启动。桌面交互和 SSH 远端工作流仍需 Windows 真机验证。Linux 请先安装 Node.js、Bash、rsync、ripgrep 和 poppler-utils，再从源码运行 `bash install.sh`。
+
+## 五个工作区
+
+| 入口 | 第一次可以这样使用 | 需要准备 |
+|---|---|---|
+| Files | 选择项目，打开 Docs，筛选 PDF 或演示文稿。用 Search 定位相关源码。 | SSH 项目先在 Herdr 连接远程机器 |
+| 会话 | 按项目筛选，搜索任务标题，选中历史记录继续工作。运行中和置顶会话优先显示。 | 对应 Agent CLI 和本机历史 |
+| Prompt | 从 25 条初始模板中选一条，填写变量，检查文本后发送。可导出 Markdown 或 JSON。 | 空库首次加载才初始化模板 |
+| 定时 | 先创建一次性检查，核对运行记录，再配置工作日和执行时段。 | 可运行的 Agent、工作目录和在线的调度服务 |
+| Git | 在仓库中选择变更，逐文件检查差异，生成并校对提交说明。 | PR / MR 分别需要已登录的 `gh` / `glab` |
+
+```mermaid
+flowchart LR
+  A[Files 阅读需求] --> B[会话 恢复项目上下文]
+  B --> C[Prompt 填写评审范围]
+  C --> D[Git 核对改动]
+  D --> E[定时 安排回归检查]
+  E --> B
+```
+
+**数据边界**　安装器合并快捷键和设置，保留已有外观偏好。账号、SSH 连接和模型凭据由使用者在自己的机器配置。AI 提交生成会将变更上下文交给选择的 CLI，使用前确认仓库允许该模型处理相关代码。展示或反馈问题时，用虚构项目替换会话、路径和仓库信息，检查终端正文和截图边角。
+
+## 升级与恢复
+
+重新执行安装命令可升级。运行前保存工作，安装器会建立恢复快照。下表命令在解压后的源码目录执行，每次选一项。自定义安装目录请在每次操作时传相同的 `--target` 或 `-Target`。
+
+| 操作 | Bash | PowerShell |
+|---|---|---|
+| 查看安装计划 | `bash install.sh --dry-run` | `./install.ps1 -DryRun` |
+| 安装或升级 | `bash install.sh` | `./install.ps1` |
+| 恢复至上一次安装前 | `bash install.sh --rollback` | `./install.ps1 -Rollback` |
+| 卸载并保留个人数据 | `bash install.sh --uninstall` | `./install.ps1 -Uninstall` |
+
+恢复后重启 Herdr。若找不到布局，核对 `HERDR_APP_HOME` 与安装器输出的目标目录。若找不到 Agent，先在同一环境确认该 CLI 能独立启动。预览耗时取决于文件大小、缓存、转换器和 SSH 链路。实测样例见[性能记录](FILES-DECISIONS.md)。
 
 ## 支持的文档格式（44 种扩展名，6 大分类）
 
@@ -48,7 +95,7 @@ bash install.sh --uninstall
 | **Hopback** | 2 | MIT | `hopback`、`hopback-continue` |
 | **Session / Prompt / Scheduler / Browser / Orchestrator（自研）** | 6 | Apache-2.0 | `session-manager`、`prompt-manager`、`scheduler`、`browser-annotator`、`web-viewer`、`agent-orchestrator` |
 
-## 核心快捷键
+## macOS 默认快捷键
 
 | 场景 | 快捷键 | 功能 |
 | :--- | :--- | :--- |
@@ -79,7 +126,7 @@ bash install.sh --uninstall
 ```bash
 node scripts/check-privacy.mjs          # 隐私/密钥扫描门禁
 node scripts/lint-invariants.mjs        # 静态不变量与性能门禁
-node --test tests/*.property.test.mjs   # 全部性质、模糊与契约测试
+node --test --test-concurrency=4 tests/*.test.mjs   # 全部性质、模糊与契约测试
 bash scripts/sync-from-local.sh         # 从 ~/.config/herdr-app 脱敏回同步
 ```
 

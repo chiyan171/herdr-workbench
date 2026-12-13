@@ -140,7 +140,7 @@ test("SM4: buildProjectFacets pins current project first and conserves session c
 });
 
 // SM5 [Perf]: 2,000 synthetic sessions across 100 projects & 6 CLIs build rows & facets in < 20ms
-test("SM5 [Perf]: buildSessionRows handles 2,000 sessions across 100 projects & 6 CLIs in <20ms", () => {
+test("SM5 [Perf]: buildSessionRows handles 2,000 sessions across 100 projects & 6 CLIs in <25ms", () => {
   const rng = makeRng(9105);
   const agents = ["antigravity", "claude", "codex", "opencode", "pi", "gemini"];
   const dirs = Array.from({ length: 100 }, (_, i) => `/tmp/work/proj_${i}`);
@@ -161,6 +161,15 @@ test("SM5 [Perf]: buildSessionRows handles 2,000 sessions across 100 projects & 
   const elapsed = performance.now() - t0;
   assert.equal(plan.stats.total, 2000);
   assert.ok(elapsed < 25, `buildSessionRows(2000) took ${elapsed.toFixed(2)}ms (budget <25ms)`);
+});
+
+test("Session sort preserves live, pinned, time and tie order without mutating raw rows", () => {
+  const sessions = ["a", "b", "c", "d", "e"].map((id, i) => Object.freeze({
+    id, directory: "/demo", agent: "codex", pinned: i === 1,
+    timestamp: new Date(1000 * Math.min(i, 3)).toISOString(),
+  }));
+  const plan = buildSessionRows({ sessions, liveIds: new Set(["a"]), scope: "by-project" });
+  assert.deepEqual(plan.rows.filter(row => row.type === "session").map(row => row.session.id), ["a", "b", "d", "e", "c"]);
 });
 
 // SM6: collectSessions produces valid normalized v2 schema + is_subagent & $HOME boundary invariants

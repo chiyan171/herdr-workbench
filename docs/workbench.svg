@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 422" width="1080" height="422" role="img" aria-labelledby="title desc">
+<title id="title">Herdr Workbench • Atlas</title>
+<desc id="desc">Illustrative workspace showing a release brief beside a Git diff, with project and agent navigation.</desc>
+<style>text{font:16px 'Segoe UI',Arial,sans-serif;fill:#263b51}.small{font-size:13px;fill:#5e7085}.strong{font-weight:bold}.blue{fill:#175ac0}.mono{font:15px Consolas,monospace}.green{fill:#08785f}</style>
+<rect width="1080" height="422" fill="#edf2f7"/><rect x="14" y="14" width="1052" height="394" rx="9" fill="white" stroke="#cedae5"/>
+<path d="M14 62H1066M210 62V408M728 62V408M210 105H1066M14 249H210" stroke="#dae2e9"/>
+<circle cx="37" cy="39" r="6" fill="#ef846e"/><circle cx="56" cy="39" r="6" fill="#f4c664"/><circle cx="75" cy="39" r="6" fill="#65bd9a"/>
+<text x="111" y="45" class="strong">Herdr Workbench</text><text x="599" y="45">Files</text><text x="665" y="45">Sessions</text><text x="763" y="45">Prompt</text><text x="852" y="45">Schedule</text><text x="986" y="45" class="strong blue">Git</text><path stroke="#2167cb" stroke-width="3" d="M966 61H1026"/>
+<text x="33" y="93" class="small">SPACES</text><rect x="24" y="109" width="176" height="36" fill="#e6f1ff" rx="5"/>
+<text x="40" y="133" class="blue strong">Atlas</text><text x="51" y="170">Release notes</text><text x="51" y="201">Mobile demo</text><text x="33" y="280" class="small">AGENTS</text>
+<circle cx="42" cy="310" r="5" fill="#16a17e"/><text x="57" y="316">Review changes</text><circle cx="42" cy="349" r="5" fill="#e1ad31"/><text x="57" y="355">Check docs</text>
+<text x="232" y="89" class="strong">Release.pdf</text><text x="580" y="89" class="small">3 / 12　 ·　 100%</text>
+<rect x="211" y="106" width="516" height="301" fill="#f4f6fa"/><rect x="241" y="132" width="456" height="248" fill="white" stroke="#dce4ea"/>
+<text x="271" y="173" class="small blue">ATLAS　 /　 FIELD NOTES</text><text x="270" y="218" style="font-size:32px;font-weight:bold">Release readiness</text><text x="271" y="249" class="small">Coverage by workflow</text>
+<path stroke="#ebf1f4" stroke-width="12" d="M369 280H665 M369 312H665 M369 344H665"/><path stroke="#2567cc" stroke-width="12" d="M369 280H661 M369 312H601"/><path stroke="#0b967d" stroke-width="12" d="M369 344H625"/>
+<text x="271" y="285">Install</text><text x="271" y="317">Upgrade</text><text x="271" y="349">Restore</text>
+<text x="749" y="89" class="strong">Git</text><text x="956" y="89" class="small">main</text><text x="749" y="137" class="small">CHANGES　 2</text><text x="749" y="170">release.md</text><text x="1017" y="170" class="blue">M</text><text x="749" y="202">plan.js</text><text x="1017" y="202" class="blue">M</text>
+<rect x="748" y="221" width="297" height="32" fill="#ffefed"/><rect x="748" y="253" width="297" height="32" fill="#ddf8ee"/><text x="759" y="242" class="mono" style="fill:#9f392e">- stage = 'draft'</text><text x="759" y="274" class="mono green">+ stage = 'review'</text><rect x="748" y="311" width="297" height="39" rx="5" fill="#fff" stroke="#cedae5"/><text x="759" y="336" class="small">Commit message</text><text x="749" y="383" class="blue">Generate with AI</text><text x="994" y="383" class="small">Demo</text>
+</svg>

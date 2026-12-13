@@ -1067,7 +1067,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private func route(_ req: HttpRequest, reply: @escaping (Int, Data) -> Void) {
     if req.method == "GET" && req.path == "/health" {
       reapExpiredPreloads()
-      reply(200, jsonData([
+      let health: [String: Any] = [
         "ok": true,
         "v": DAEMON_VERSION,
         "pid": Int(ProcessInfo.processInfo.processIdentifier),
@@ -1079,9 +1079,10 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         "herdrWinId": herdrWinId,
         "spareReady": spareSlot != nil,
         "preloaded": preloadedSlots.count,
-        "panelFrame": [Int(panel.frame.origin.x), Int(panel.frame.origin.y), Int(panel.frame.size.width), Int(panel.frame.size.height)],
+        "panelFrame": [Int(panel.frame.minX), Int(panel.frame.minY), Int(panel.frame.width), Int(panel.frame.height)],
         "stageRect": [Int(stageRect.x), Int(stageRect.y), Int(stageRect.w), Int(stageRect.h), Int(stageRect.vpW), Int(stageRect.vpH)],
-      ]))
+      ]
+      reply(200, jsonData(health))
       return
     }
     if req.method == "GET" && req.path == "/state" {

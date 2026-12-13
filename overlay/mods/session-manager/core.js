@@ -1646,14 +1646,14 @@ export function buildSessionRows({
     return matchesSession(s, tokens, homeDir);
   });
 
-  // Sort: live first, then pinned, then newest timestamp DESC
-  const sorted = filtered.slice().sort((a, b) => {
-    const al = isLiveInSet(liveSet, a) ? 1 : 0, bl = isLiveInSet(liveSet, b) ? 1 : 0;
-    if (al !== bl) return bl - al;
-    const ap = a.pinned ? 1 : 0, bp = b.pinned ? 1 : 0;
-    if (ap !== bp) return bp - ap;
-    return (b._tsMs ?? parseSessionTimeMs(b)) - (a._tsMs ?? parseSessionTimeMs(a));
-  });
+  // Raw sessions may lack _tsMs. Resolve time and liveness once per row, not per comparison.
+  const sorted = filtered.map(session => ({
+    session,
+    live: Number(isLiveInSet(liveSet, session)),
+    pinned: session.pinned ? 1 : 0,
+    time: session._tsMs ?? parseSessionTimeMs(session),
+  })).sort((a, b) => b.live - a.live || b.pinned - a.pinned || b.time - a.time)
+    .map(row => row.session);
 
   const rows = [];
   const useProjectGroups = !selectedProject && scope === "by-project";
