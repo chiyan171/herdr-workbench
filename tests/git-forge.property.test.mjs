@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -27,6 +29,8 @@ import {
 import {
   buildModelCatalog,
   buildWriterArgv,
+  PROBE_TOOLS_CMD,
+  RUN_WRITER_CMD,
   detectSessionAgent,
   parseAgyModels,
   parseClaudeModels,
@@ -565,4 +569,20 @@ test("GF14 [I-FORGE-MAGPIE-NO-FALSE-POS]: Magpie import never false-positives wi
   const prViewSrc = fs.readFileSync(path.resolve("overlay/mods/git-panel/pr-view.js"), "utf8");
   assert.ok(forgeCliSrc.includes("IMPORT_SOURCES_TTL_MS") && forgeCliSrc.includes("importSourcesCache"), "forge-cli.js must cache detectForgeImportSources with TTL");
   assert.ok(prViewSrc.includes("已检测到 Magpie，但未配置") && prViewSrc.includes("本机未安装第三方 Magpie"), "pr-view.js must distinguish uninstalled vs no-token Magpie");
+});
+
+test("AI commit discovery and execution share inherited NVM paths and preserve literal prompts", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "writer path-"));
+  try {
+    const bin = path.join(dir, ".nvm/versions/node/v22.0.0/bin");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, "codex"), '#!/bin/sh\nfor arg do last=$arg; done\nprintf %s "$last"\n', { mode: 0o755 });
+    const opts = { env: { HOME: dir, PATH: `${bin}:/usr/bin:/bin` }, encoding: "utf8" };
+    assert.match(execFileSync("/bin/sh", ["-c", PROBE_TOOLS_CMD], opts), /^codex$/m);
+    const prompt = `diff '$HOME' "$(echo expanded)"\n* ; exit 1`;
+    const [tool, args] = buildWriterArgv({ tool: "codex" }, prompt);
+    assert.equal(execFileSync("/bin/sh", ["-c", RUN_WRITER_CMD, "writer", tool, ...args], opts), prompt);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

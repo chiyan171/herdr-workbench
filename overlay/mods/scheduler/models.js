@@ -287,7 +287,10 @@ export function buildWriterArgv(who, text) {
   return ["claude", ["-p", text, ...(model ? ["--model", model] : []), "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--output-format", "text"]];
 }
 
-export const PROBE_TOOLS_CMD = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; for c in claude codex agy pi opencode gemini; do command -v "$c" >/dev/null 2>&1 && echo "$c"; done; true';
+// Discovery and execution must see the same inherited PATH (including active NVM bins).
+const MODEL_PATH = 'export PATH="${PATH:+$PATH:}$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"';
+export const PROBE_TOOLS_CMD = `${MODEL_PATH}; for c in claude codex agy pi opencode gemini; do command -v "$c" >/dev/null 2>&1 && echo "$c"; done; true`;
+export const RUN_WRITER_CMD = `${MODEL_PATH}; exec "$@"`;
 
 export function schedulerAgentToTool(agent) {
   const s = String(agent ?? "").trim().toLowerCase();
