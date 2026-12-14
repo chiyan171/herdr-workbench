@@ -626,8 +626,30 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     nc.addObserver(forName: NSWorkspace.didHideApplicationNotification, object: nil, queue: .main) { [weak self] _ in
       self?.reconcileVisibilityAndFrame(forceOrder: false)
     }
+    nc.addObserver(forName: NSWorkspace.didUnhideApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+      guard let self = self else { return }
+      if self.desiredVisible { self.lastActiveHeartbeat = Date() }
+      self.reconcileVisibilityAndFrame(forceOrder: self.isHostAppActive())
+    }
     nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-      self?.reconcileVisibilityAndFrame(forceOrder: self?.isHostAppActive() ?? false)
+      guard let self = self else { return }
+      if self.desiredVisible { self.lastActiveHeartbeat = Date() }
+      self.reconcileVisibilityAndFrame(forceOrder: self.isHostAppActive())
+      // Follow-up after Space transition animation settles in case findHerdrWindow() was momentarily nil
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+        guard let self = self, self.desiredVisible, (!self.panel.isVisible || !self.panel.isOnActiveSpace) else { return }
+        self.reconcileVisibilityAndFrame(forceOrder: true)
+      }
+    }
+    nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+      guard let self = self else { return }
+      if self.desiredVisible { self.lastActiveHeartbeat = Date() }
+      self.reconcileVisibilityAndFrame(forceOrder: self.isHostAppActive())
+    }
+    nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+      guard let self = self else { return }
+      if self.desiredVisible { self.lastActiveHeartbeat = Date() }
+      self.reconcileVisibilityAndFrame(forceOrder: self.isHostAppActive())
     }
   }
 
@@ -760,10 +782,10 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       panel.level = desiredLevel
     }
     if desiredLevel == DOCKED_ACTIVE_LEVEL {
-      if !panel.isVisible || buriedBehindHerdr {
+      if !panel.isVisible || buriedBehindHerdr || levelChanged || forceOrder || !panel.isOnActiveSpace {
         panel.orderFrontRegardless()
       }
-    } else if !panel.isVisible || buriedBehindHerdr || levelChanged || forceOrder {
+    } else if !panel.isVisible || buriedBehindHerdr || levelChanged || forceOrder || !panel.isOnActiveSpace {
       panel.order(.above, relativeTo: herdrWinId)
     }
   }
@@ -1061,6 +1083,9 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       "error": slot.lastError,
       "overlayMounted": slot.overlayMounted,
       "childPickerRegistered": slot.childPickerRegistered,
+      "activeTabId": activeTabId,
+      "desiredVisible": desiredVisible,
+      "panelVisible": panel.isVisible,
     ]
   }
 
@@ -1087,11 +1112,23 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     }
     if req.method == "GET" && req.path == "/state" {
       let tid = req.query["tabId"] ?? activeTabId
-      if !tid.isEmpty && tid == activeTabId { lastActiveHeartbeat = Date() }
+      if !tid.isEmpty && tid == activeTabId {
+        lastActiveHeartbeat = Date()
+        if desiredVisible && (!panel.isVisible || !panel.isOnActiveSpace || trackTimer == nil) {
+          reconcileVisibilityAndFrame(forceOrder: true)
+        }
+      }
       if let slot = slots[tid] {
         reply(200, jsonData(slotStateDict(slot)))
       } else {
-        reply(200, jsonData(["ok": true, "exists": false, "tabId": tid]))
+        reply(200, jsonData([
+          "ok": true,
+          "exists": false,
+          "tabId": tid,
+          "activeTabId": activeTabId,
+          "desiredVisible": desiredVisible,
+          "panelVisible": panel.isVisible,
+        ]))
       }
       return
     }
@@ -1184,7 +1221,19 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       reply(200, jsonData(st))
 
     case "/sync":
-      if let tid = body["activeTabId"] as? String, !tid.isEmpty, let slot = slots[tid] {
+      let reqActiveId = (body["activeTabId"] as? String) ?? ""
+      if !reqActiveId.isEmpty {
+        guard let slot = slots[reqActiveId] else {
+          reply(200, jsonData([
+            "ok": true,
+            "exists": false,
+            "tabId": reqActiveId,
+            "activeTabId": activeTabId,
+            "desiredVisible": desiredVisible,
+            "panelVisible": panel.isVisible,
+          ]))
+          return
+        }
         mountSlot(slot)
         lastActiveHeartbeat = Date()
       }
@@ -1195,8 +1244,14 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
           if vis { lastActiveHeartbeat = Date() }
         }
       }
-      reconcileVisibilityAndFrame(forceOrder: desiredVisible && !panel.isVisible)
-      let st = slots[activeTabId].map(slotStateDict) ?? ["ok": true, "exists": false]
+      reconcileVisibilityAndFrame(forceOrder: desiredVisible && (!panel.isVisible || !panel.isOnActiveSpace))
+      let st = slots[activeTabId].map(slotStateDict) ?? [
+        "ok": true,
+        "exists": false,
+        "activeTabId": activeTabId,
+        "desiredVisible": desiredVisible,
+        "panelVisible": panel.isVisible,
+      ]
       reply(200, jsonData(st))
 
     case "/action":

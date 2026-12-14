@@ -1606,6 +1606,9 @@ export default class FileEditor extends View {
           if (curDoc && curDoc.wvTabId === tid) curDoc.wvOpened = false;
           this.wvLastSig = "";
           this.scheduleEmbeddedWebViewSync(cx, true);
+        } else if (res && (res.desiredVisible === false || res.panelVisible === false || (typeof res.activeTabId === "string" && res.activeTabId !== tid))) {
+          this.wvLastSig = "";
+          this.scheduleEmbeddedWebViewSync(cx, false);
         } else if (curDoc && curDoc.wvTabId === tid && Number.isFinite(Number(res?.zoom)) && Number(res.zoom) > 0) {
           const z = Number(res.zoom);
           if (Math.abs((curDoc.wvZoom || 1) - z) > 0.005) {

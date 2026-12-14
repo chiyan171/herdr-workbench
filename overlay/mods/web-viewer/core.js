@@ -271,3 +271,31 @@ export function shouldRetryWebViewDaemonError(err) {
   const st = err?.httpStatus;
   return typeof st !== "number" || st === 401 || st === 403 || st === 502 || st === 503 || st === 504;
 }
+
+// Never dedupe against lastSyncSig while another sync is in flight or pending:
+// lastSyncSig holds the state BEFORE the in-flight job and would drop a visibility reversal.
+export function shouldSkipWebSync({
+  forceOpen = false,
+  opened = false,
+  syncInFlight = false,
+  hasPendingSync = false,
+  sig = "",
+  lastSyncSig = "",
+} = {}) {
+  return Boolean(!forceOpen && opened && !syncInFlight && !hasPendingSync && sig && sig === lastSyncSig);
+}
+
+// Detects visibility/ownership desync between GPUI view and native herdr-webview daemon
+// (e.g. after 8s heartbeat failsafe, macOS sleep/wake, Space switch, hide/unhide, or daemon restart).
+export function shouldResyncFromDaemonState({
+  expectVisible = false,
+  ownTabId = "",
+  daemonState = null,
+} = {}) {
+  if (!expectVisible || !ownTabId || !daemonState || typeof daemonState !== "object") return false;
+  if (daemonState.exists === false) return true;
+  if (typeof daemonState.activeTabId === "string" && daemonState.activeTabId !== ownTabId) return true;
+  if (daemonState.desiredVisible === false) return true;
+  if (daemonState.panelVisible === false) return true;
+  return false;
+}

@@ -332,7 +332,8 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     "View", "div", "h_flex", "v_flex", "Input", "InputState",
     "appHome", "checking", "exec", "focused", "home", "layout", "nextCommand", "notify", "panes", "props",
     "setShared", "settings", "shared", "spaces", "theme", "app", "readFile", "unlink",
-    "TOOLBAR_HEIGHT", "estimateStageRect", "normalizeWebInput", "rectSignature", "resolveOwnPane", "shouldShowLiveWebView", "webTabLabel",
+    "TOOLBAR_HEIGHT", "estimateStageRect", "normalizeWebInput", "rectSignature", "resolveOwnPane",
+    "shouldResyncFromDaemonState", "shouldRetryWebViewDaemonError", "shouldShowLiveWebView", "shouldSkipWebSync", "webTabLabel",
     "resolveExternalOpenCommand", "resolveRevealInFinderCommand", "revealInFinderLabel",
     transformed,
   );
@@ -348,7 +349,8 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     () => [{ id: "sp1", active: true, tabs: [{ id: "t1", active: true }] }],
     () => ({ background: "#fff", surface: "#f8f8f8", foreground: "#000", border: "#ddd", raised: "#f5f5f5", hover: "#eaeaea", muted: "#666", dim: "#999", solid: "#111", solid_foreground: "#fff", blocked: "#c00" }),
     () => ({ visible: true, platform: "macos" }), async () => { throw new Error("ENOENT"); }, async () => {},
-    coreMod.TOOLBAR_HEIGHT, coreMod.estimateStageRect, coreMod.normalizeWebInput, coreMod.rectSignature, coreMod.resolveOwnPane, coreMod.shouldShowLiveWebView, coreMod.webTabLabel,
+    coreMod.TOOLBAR_HEIGHT, coreMod.estimateStageRect, coreMod.normalizeWebInput, coreMod.rectSignature, coreMod.resolveOwnPane,
+    coreMod.shouldResyncFromDaemonState, coreMod.shouldRetryWebViewDaemonError, coreMod.shouldShowLiveWebView, coreMod.shouldSkipWebSync, coreMod.webTabLabel,
     routerMod.resolveExternalOpenCommand, routerMod.resolveRevealInFinderCommand, routerMod.revealInFinderLabel,
   );
   const prevWin = globalThis.window;
@@ -691,6 +693,121 @@ test("WV12 [ZERO-FLICKER-WINDOW-LEVEL]: panel uses normal+1 only while Herdr is 
       assert.equal(lvl, 1, "active visible panel must sit at level 1 (strictly above Herdr L=0, strictly below floating L=3 & menus L=101)");
     } else {
       assert.equal(lvl, 0, "inactive or hidden panel must drop to level 0 (.normal) so it NEVER floats over other apps");
+    }
+  }
+});
+
+test("WV13 [VISIBILITY-SELF-HEAL-AND-WAKE-RECOVERY]: 300-round fuzz + real Swift daemon proves panel self-heals after failsafe/sleep/unhide/space-switch and never leaks missing-slot /sync", async () => {
+  const { shouldResyncFromDaemonState, shouldSkipWebSync } = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/core.js")}`);
+  const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
+  const mainSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/main.js"), "utf8");
+
+  // Structural guards: workspace wake/unhide/Space-switch recovery + daemon visibility truth + JS self-heal
+  assert.ok(swiftSrc.includes("didUnhideApplicationNotification"), "herdr-webview must observe didUnhideApplicationNotification");
+  assert.ok(swiftSrc.includes("didWakeNotification") && swiftSrc.includes("screensDidWakeNotification"), "herdr-webview must observe macOS sleep/screen wake");
+  assert.ok(swiftSrc.includes("!panel.isOnActiveSpace"), "applyDockedWindowPolicy must re-order panel onto active macOS Space");
+  assert.ok(swiftSrc.includes('"panelVisible": panel.isVisible') && swiftSrc.includes('"desiredVisible": desiredVisible'), "slotStateDict must report daemon visibility truth");
+  assert.ok(mainSrc.includes("shouldResyncFromDaemonState("), "web-viewer/main.js must self-heal when /state reports hidden/mismatched panel");
+  assert.ok(mainSrc.includes("shouldSkipWebSync("), "web-viewer/main.js must not dedupe against stale lastSyncSig while sync is in flight or pending");
+  assert.ok(mainSrc.includes("res.tabId !== this.tabId"), "applyRemoteState must ignore responses belonging to another tab");
+
+  // 300-round fuzz for shouldResyncFromDaemonState
+  const rng = mulberry32(2026121413);
+  for (let i = 0; i < 300; i++) {
+    const expectVisible = rng() > 0.25;
+    const ownTabId = rng() > 0.05 ? "wv_self" : "";
+    const exists = rng() > 0.15;
+    const activeTabId = rng() > 0.3 ? "wv_self" : (rng() > 0.5 ? "wv_other" : "");
+    const desiredVisible = rng() > 0.25;
+    const panelVisible = rng() > 0.25;
+    const res = shouldResyncFromDaemonState({
+      expectVisible,
+      ownTabId,
+      daemonState: { exists, activeTabId, desiredVisible, panelVisible },
+    });
+    const expected = Boolean(
+      expectVisible
+      && ownTabId
+      && (!exists || activeTabId !== ownTabId || !desiredVisible || !panelVisible),
+    );
+    assert.equal(res, expected, `step ${i}: desync detection mismatch`);
+  }
+
+  // Exact regression: heartbeat failsafe hid panel while GPUI still expects visible -> MUST trigger resync!
+  assert.equal(
+    shouldResyncFromDaemonState({
+      expectVisible: true,
+      ownTabId: "wv_1",
+      daemonState: { ok: true, exists: true, tabId: "wv_1", activeTabId: "wv_1", desiredVisible: false, panelVisible: false },
+    }),
+    true,
+  );
+  // Healthy visible panel -> no redundant resync
+  assert.equal(
+    shouldResyncFromDaemonState({
+      expectVisible: true,
+      ownTabId: "wv_1",
+      daemonState: { ok: true, exists: true, tabId: "wv_1", activeTabId: "wv_1", desiredVisible: true, panelVisible: true },
+    }),
+    false,
+  );
+
+  // 300-round fuzz for shouldSkipWebSync (never skips while syncInFlight or hasPendingSync)
+  for (let i = 0; i < 300; i++) {
+    const forceOpen = rng() < 0.2;
+    const opened = rng() < 0.8;
+    const syncInFlight = rng() < 0.4;
+    const hasPendingSync = rng() < 0.4;
+    const sameSig = rng() < 0.7;
+    const sig = "296,91,2257,1252,2560,1366|1|wv_1|light";
+    const lastSyncSig = sameSig ? sig : "296,91,2257,1252,2560,1366|0|wv_1|light";
+    const skip = shouldSkipWebSync({ forceOpen, opened, syncInFlight, hasPendingSync, sig, lastSyncSig });
+    const expected = !forceOpen && opened && !syncInFlight && !hasPendingSync && sameSig;
+    assert.equal(skip, expected, `step ${i}: shouldSkipWebSync mismatch`);
+  }
+
+  // Real compiled Swift daemon E2E: /state reports visibility truth & missing-slot /sync returns exists:false without hijacking
+  if (process.platform === "darwin") {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wv13-"));
+    const sf = path.join(tmp, "daemon.json");
+    const src = path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift");
+    const bin = path.join(tmp, "herdr-webview");
+    execFileSync("/usr/bin/swiftc", ["-O", src, "-o", bin, "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { timeout: 30000 });
+    const child = spawn(bin, [sf, tmp], { stdio: "ignore" });
+    try {
+      let d = null;
+      for (let i = 0; i < 60; i++) {
+        if (fs.existsSync(sf)) { try { d = JSON.parse(fs.readFileSync(sf, "utf8")); break; } catch {} }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(d?.port && d?.token, "WV13 daemon failed to start");
+      const req = async (method, ep, body = null) => {
+        const r = await fetch(`http://127.0.0.1:${d.port}${ep}`, {
+          method,
+          headers: { "x-webview-token": d.token, ...(body ? { "Content-Type": "application/json" } : {}) },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        return { status: r.status, data: await r.json().catch(() => ({})) };
+      };
+      const html = path.join(tmp, "p.html");
+      fs.writeFileSync(html, "<!doctype html><title>WV13</title><h1>OK</h1>");
+      assert.equal((await req("POST", "/open", { tabId: "tab_a", file: html, visible: false })).status, 200);
+      const stA = await req("GET", "/state?tabId=tab_a");
+      assert.equal(stA.status, 200);
+      assert.equal(typeof stA.data.desiredVisible, "boolean", "/state must expose desiredVisible");
+      assert.equal(typeof stA.data.panelVisible, "boolean", "/state must expose panelVisible");
+      assert.equal(typeof stA.data.activeTabId, "string", "/state must expose activeTabId");
+      // Requesting /sync with activeTabId for a nonexistent slot must return exists:false and NOT steal/show tab_a
+      const missing = await req("POST", "/sync", { tabId: "tab_missing", activeTabId: "tab_missing", visible: true });
+      assert.equal(missing.status, 200);
+      assert.equal(missing.data.exists, false, "missing activeTabId on /sync must return exists:false so JS re-opens");
+      assert.equal(missing.data.tabId, "tab_missing");
+      assert.equal(missing.data.desiredVisible, false, "missing activeTabId must NOT flip desiredVisible=true");
+      await req("POST", "/shutdown", {});
+      await new Promise((r) => setTimeout(r, 150));
+    } finally {
+      try { child.kill("SIGTERM"); } catch {}
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   }
 });

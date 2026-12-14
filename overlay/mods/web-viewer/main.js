@@ -11,7 +11,8 @@ import {
 import { readFile, unlink } from "fs/promises";
 import {
   TOOLBAR_HEIGHT, estimateStageRect, normalizeWebInput, rectSignature,
-  resolveOwnPane, shouldRetryWebViewDaemonError, shouldShowLiveWebView, webTabLabel,
+  resolveOwnPane, shouldResyncFromDaemonState, shouldRetryWebViewDaemonError,
+  shouldShowLiveWebView, shouldSkipWebSync, webTabLabel,
 } from "./core.js";
 import { resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
@@ -193,8 +194,15 @@ export default class WebViewer extends View {
     // 60ms local signature check (O(1), zero IPC when unchanged) + fast 180ms state sync while loading, 1200ms steady-state
     this._tickCount = 0;
     this._pollTimer = cx.timer.every(60, (cx) => {
-      if (this.disposed || app()?.visible === false) return;
+      if (this.disposed) return;
       this._tickCount += 1;
+      if (app()?.visible === false) {
+        // Still flush one visible->hidden transition so daemon hides cleanly & lastSyncSig resets to hidden
+        if (this.lastSyncSig.includes("|1|")) {
+          this.scheduleSync(cx, false, { allowBind: Boolean(this._renderedOnce) });
+        }
+        return;
+      }
       this.scheduleSync(cx, false, { allowBind: Boolean(this._renderedOnce) });
       if (this._tickCount % (this.loading ? 3 : 20) === 0) this.syncStateTick(cx);
     });
@@ -274,6 +282,12 @@ export default class WebViewer extends View {
   }
 
   computeCurrentRect() {
+    try {
+      const vp = globalThis.window?.viewport_size?.();
+      if (vp && vp.width > 0 && vp.height > 0) this.lastViewport = vp;
+      const ap = globalThis.window?.appearance?.();
+      if (ap) this.lastAppearance = ap;
+    } catch {}
     return estimateStageRect({
       exactBounds: this.exactBounds,
       stageSize: this.stageSize,
@@ -296,7 +310,14 @@ export default class WebViewer extends View {
       disposed: this.disposed,
     });
     const sig = rectSignature(rect, visible, this.tabId, this.lastAppearance);
-    if (!forceOpen && this.opened && sig === this.lastSyncSig) return;
+    if (shouldSkipWebSync({
+      forceOpen,
+      opened: this.opened,
+      syncInFlight: this.syncInFlight,
+      hasPendingSync: Boolean(this.pendingSync),
+      sig,
+      lastSyncSig: this.lastSyncSig,
+    })) return;
     this.pendingSync = { rect, visible, forceOpen, sig };
     if (this.syncInFlight) return;
     this.flushSync(cx);
@@ -329,7 +350,8 @@ export default class WebViewer extends View {
             appearance: this.lastAppearance,
           };
         const res = await daemonReq("POST", ep, body, true, (ms) => cx.sleep(ms));
-        if (ep === "/sync" && res?.exists === false && (this.targetUrl || this.targetFile)) {
+        const slotMismatch = job.visible && typeof res?.tabId === "string" && res.tabId && res.tabId !== this.tabId;
+        if (((ep === "/sync" && res?.exists === false) || (ep === "/sync" && slotMismatch)) && (this.targetUrl || this.targetFile)) {
           // Daemon restarted or evicted slot: transparently re-open on next flush
           this.opened = false;
           this.lastSyncSig = "";
@@ -352,6 +374,7 @@ export default class WebViewer extends View {
 
   applyRemoteState(res) {
     if (!res || typeof res !== "object") return;
+    if (typeof res.tabId === "string" && res.tabId && res.tabId !== this.tabId) return;
     if (typeof res.canGoBack === "boolean") this.canGoBack = res.canGoBack;
     if (typeof res.canGoForward === "boolean") this.canGoForward = res.canGoForward;
     if (typeof res.loading === "boolean") this.loading = res.loading;
@@ -368,11 +391,21 @@ export default class WebViewer extends View {
     if (!this.opened || this.syncInFlight) return;
     const { inActiveSpace, isActiveTab } = this.findOwnTab();
     if (!inActiveSpace || !isActiveTab) return;
+    const expectVisible = shouldShowLiveWebView({
+      isActiveSpace: inActiveSpace,
+      isActiveTab,
+      windowVisible: app()?.visible !== false,
+      hasBlockingOverlay: Boolean(shared("herdr.modalOpen")),
+      hasValidRect: Boolean(this.computeCurrentRect()),
+      disposed: this.disposed,
+    });
     cx.spawn(async (cx) => {
       try {
         const res = await daemonReq("GET", `/state?tabId=${encodeURIComponent(this.tabId)}`, null, false, (ms) => cx.sleep(ms));
-        if (res?.exists === false && (this.targetUrl || this.targetFile)) {
-          this.opened = false;
+        if (shouldResyncFromDaemonState({ expectVisible, ownTabId: this.tabId, daemonState: res })) {
+          if (res?.exists === false && (this.targetUrl || this.targetFile)) {
+            this.opened = false;
+          }
           this.lastSyncSig = "";
           this.scheduleSync(cx, false);
           return;
@@ -382,7 +415,12 @@ export default class WebViewer extends View {
         if (prevLoading !== this.loading || prevTitle !== this.title || prevBack !== this.canGoBack || prevFwd !== this.canGoForward) {
           cx.notify();
         }
-      } catch {}
+      } catch {
+        // Daemon exited/restarted or heartbeat failed transiently: force re-sync on next tick
+        if (!this.disposed && expectVisible) {
+          this.lastSyncSig = "";
+        }
+      }
     });
   }
 
@@ -523,9 +561,15 @@ export default class WebViewer extends View {
             const changed = !this.stageSize || Math.abs(this.stageSize.width - size.width) > 0.5 || Math.abs(this.stageSize.height - size.height) > 0.5;
             if (!changed) return;
             this.stageSize = { width: size.width, height: size.height };
-            // Reset exactBounds width/height if layout resized until next mouse move refines origin
+            // Reset exactBounds if stage resized past viewport (e.g. sidebar collapsed / pane zoomed) until next pointer move
             if (this.exactBounds) {
-              this.exactBounds = { ...this.exactBounds, width: size.width, height: size.height };
+              const vpW = Number(this.lastViewport?.width) || 0;
+              const vpH = Number(this.lastViewport?.height) || 0;
+              if ((vpW > 0 && this.exactBounds.x + size.width > vpW + 2) || (vpH > 0 && this.exactBounds.y + size.height > vpH + 2)) {
+                this.exactBounds = null;
+              } else {
+                this.exactBounds = { ...this.exactBounds, width: size.width, height: size.height };
+              }
             }
             this.scheduleSync(cx, false);
           })
