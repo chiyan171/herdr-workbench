@@ -20,7 +20,8 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, agents, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, layoutOptions, props, home, nextCommand, notify, checking } from "herdr";
+import { visibleAgents } from "./agent-state.js";
+import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, layoutOptions, props, home, nextCommand, notify, checking } from "herdr";
 import * as model from "./model.js";
 import * as opening from "./open.js";
 import * as external from "./external-apps.js";
@@ -1110,7 +1111,7 @@ export default class Spaces extends View {
     const letters = lettersOn();
     const fill = markFill(t, (shared("space.colors") ?? {})[w.id], letters);
     const own = this.stackMap[w.id] ?? [];
-    const mine = agents().filter((a) => a.space === w.id);
+    const mine = this.visibleAgents.filter((a) => a.space === w.id);
     const sessions = mine.length;
     // An idle agent marked unread in the agents list (mark-agents-unread) counts as done here too.
     const unread = shared("agents.unread") ?? {};
@@ -1317,6 +1318,7 @@ export default class Spaces extends View {
 
   render(cx) {
     if (this.other) return this.other.render();
+    this.visibleAgents = visibleAgents(agents(), terminals());
     // The tasks begun here first wait `cx.sleep(0)`: out of the draw, and still this sidebar. Not
     // `await null`: that continuation waits in the job queue every mod shares and can run under
     // another mod, which would then own what it makes (a localStorage write, a task).

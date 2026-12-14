@@ -14,7 +14,7 @@ import {
   agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, buildSuspendedIdSet, canDeleteSession,
   canReconnectLiveTerminal, captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectSuspendCandidates, collectVisibleSessionKeys,
   computeSessionLayout, detectLiveSessionIds, extractTerminalMachine, formatRelativeTime,
-  getMachineSuspendSnapshot, getSuspendButtonState, groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
+  isConfirmedShell, pendingSuspendSnapshot, getMachineSuspendSnapshot, getSuspendButtonState, groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
   mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine, normalizeSuspendStore,
   partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, planSuspendRestoreBatches, prepareSessions,
   projectLabel, reconcileLiveTerminals, recordSessionOrigin, resolveActiveProjectDir, resolveRestoreTarget,
@@ -313,8 +313,8 @@ export default class SessionManager extends View {
         try {
           if (cmd === "refresh") this.ensureLoaded(cx, { force: true });
           else if (cmd === "toggle-suspend") this.toggleSuspendForMachine(this.selectedMachine, cx);
-          else if (cmd === "suspend") this.suspendMachine(this.selectedMachine, cx);
-          else if (cmd === "resume") this.resumeMachine(this.selectedMachine, cx);
+          else if (cmd === "suspend") this.toggleSuspendForMachine(this.selectedMachine, cx, "suspend");
+          else if (cmd === "resume") this.toggleSuspendForMachine(this.selectedMachine, cx, "resume");
         } catch {}
       }
     });
@@ -1400,134 +1400,19 @@ export default class SessionManager extends View {
     }
   }
 
-  toggleSuspendForMachine(machine, cx) {
+  toggleSuspendForMachine(machine, cx, requested = "toggle") {
     const m = normalizeMachine(machine);
-    if (cacheState.suspendBusy.has(m)) return;
-    const snap = getMachineSuspendSnapshot(cacheState.suspendStore, m);
-    if (snap && snap.entries.length > 0) {
-      this.resumeMachine(m, cx);
-    } else {
-      this.suspendMachine(m, cx);
-    }
-  }
-
-  suspendMachine(machine, cx) {
-    const m = normalizeMachine(machine);
-    if (checking() || cacheState.suspendBusy.has(m)) return;
-
+    // All machines share one snapshot file. Reserve it before the first async read.
+    if (checking() || cacheState.suspendBusy.size) return;
+    cacheState.suspendBusy.set(m, { phase: "loading", done: 0, total: 0 });
     cx.spawn(async (cx) => {
-      await this.ensureSuspendStoreLoaded();
-      const effHome = m ? (cacheState.remoteHomes.get(m) || "") : home();
-      const captured = collectSuspendCandidates({
-        machine: m,
-        spacesList: spaces() ?? [],
-        panesList: panes() ?? [],
-        terminalsList: terminals() ?? [],
-        sessions: this.sessions ?? [],
-        liveMap: this.liveCache.map,
-        focusedInfo: focused(),
-        homeDir: effHome,
-      });
-
-      if (!captured.candidates.length) {
-        notify({
-          title: "会话管理",
-          body: `${m ? `[${m}] ` : ""}当前设备暂无运行中的 Agent 可挂起`,
-          level: "info",
-          timeout: 2400,
-        });
-        return;
-      }
-
-      cacheState.suspendBusy.set(m, { phase: "suspending", done: 0, total: captured.candidates.length });
-      this.bumpSuspendRev();
-      cx.notify();
-
       try {
-        const sessionsHint = (this.sessions ?? [])
-          .filter((s) => s && !s._liveOnly && normalizeMachine(s.machine) === m && Array.isArray(s.resume_command) && s.resume_command.length)
-          .slice(0, 400)
-          .map((s) => ({
-            id: s.id,
-            agent: s.agent,
-            machine: m,
-            directory: s.directory || "",
-            title: s.title || "",
-            db_title: s.db_title || "",
-            original_title: s.original_title || "",
-            resume_command: s.resume_command,
-            timestamp: s.timestamp || 0,
-            message_count: Number(s.message_count) || 0,
-          }));
-
-        const res = await this.runSuspendWorker("suspend", {
-          machine: m,
-          activeSpace: captured.activeSpace,
-          activeTab: captured.activeTab,
-          focusedPane: captured.focusedPane,
-          candidates: captured.candidates,
-          sessionsHint,
-          concurrency: 8,
-        }, 90000);
-
-        if (res.store) {
-          cacheState.suspendStore = normalizeSuspendStore(res.store);
-        }
-
-        // One-shot tab title lock for unnamed suspended tabs (replaces old session-park 2s polling):
-        // preserves meaningful conversation titles on bare zsh tabs both while suspended and across force-quit restarts.
-        if (res.snapshot?.entries?.length) {
-          const liveTabsNow = new Map((spaces() ?? []).flatMap((sp) => (sp.tabs ?? []).map((tb) => [tb.id, tb])));
-          let renamedAny = false;
-          for (const ent of res.snapshot.entries) {
-            if (!ent?.tab || ent.tabNamed || !ent.title) continue;
-            const liveTb = liveTabsNow.get(ent.tab);
-            if (liveTb && !liveTb.named && liveTb.name !== ent.title) {
-              run("tab.rename", { id: ent.tab, name: ent.title });
-              ent.tabName = ent.title;
-              ent.tabNamed = true;
-              renamedAny = true;
-            }
-          }
-          if (renamedAny) {
-            const updated = await this.runSuspendWorker("save-state", { machine: m, snapshot: res.snapshot }, 10000).catch(() => null);
-            if (updated?.store) cacheState.suspendStore = normalizeSuspendStore(updated.store);
-          }
-        }
-
-        // Close genuine brand-new empty agents (no message sent, no session ID) cleanly
-        const livePanesNow = panes() ?? [];
-        const liveTabIdsNow = new Set((spaces() ?? []).flatMap((sp) => (sp.tabs ?? []).map((tb) => tb.id)));
-        for (const emptyItem of res.emptyToClose ?? []) {
-          if (!emptyItem?.shellAlive) continue;
-          const paneMatch = (emptyItem.pane && livePanesNow.find((p) => p.pane === emptyItem.pane))
-            || (emptyItem.address && livePanesNow.find((p) => p.terminal === emptyItem.address))
-            || null;
-          if (paneMatch?.pane) {
-            run("pane.close", { pane: paneMatch.pane });
-          } else if (emptyItem.tab && (emptyItem.panesInTab || 1) <= 1 && liveTabIdsNow.has(emptyItem.tab)) {
-            run("tab.close", { id: emptyItem.tab });
-          }
-        }
-
-        const parts = [];
-        if (res.suspendedCount > 0) parts.push(`已挂起 ${res.suspendedCount} 个 Agent`);
-        if (res.closedEmptyCount > 0) parts.push(`已关闭 ${res.closedEmptyCount} 个空白会话`);
-        if (res.failedCount > 0) parts.push(`${res.failedCount} 个未能终止`);
-        const prefix = m ? `[${m}] ` : "";
-        notify({
-          title: res.failedCount > 0 ? "部分 Agent 未能挂起" : "已挂起运行中 Agent",
-          body: `${prefix}${parts.join("，") || "无变更"}${res.suspendedCount > 0 ? "（Space、标签页与分屏已保留）" : ""}`,
-          level: res.failedCount > 0 ? "warning" : "success",
-          timeout: 4200,
-        });
+        await this.ensureSuspendStoreLoaded();
+        const snap = pendingSuspendSnapshot(getMachineSuspendSnapshot(cacheState.suspendStore, m), terminals() ?? []);
+        if (snap && requested !== "suspend") await this.restoreSnapshot(m, cx, snap);
+        else if (!snap && requested !== "resume") await this.captureSnapshot(m, cx);
       } catch (e) {
-        notify({
-          title: "挂起失败",
-          body: String(e?.message || e || "未知错误"),
-          level: "error",
-          timeout: 4500,
-        });
+        notify({ title: "会话操作失败", body: String(e?.message || e), level: "error", timeout: 4500 });
       } finally {
         cacheState.suspendBusy.delete(m);
         this.rebuildPrepared({ broadcast: true });
@@ -1537,224 +1422,294 @@ export default class SessionManager extends View {
     });
   }
 
-  resumeMachine(machine, cx) {
-    const m = normalizeMachine(machine);
-    if (checking() || cacheState.suspendBusy.has(m)) return;
+  async captureSnapshot(m, cx) {
+    const effHome = m ? (cacheState.remoteHomes.get(m) || "") : home();
+    const captured = collectSuspendCandidates({
+      machine: m,
+      spacesList: spaces() ?? [],
+      panesList: panes() ?? [],
+      terminalsList: terminals() ?? [],
+      sessions: this.sessions ?? [],
+      liveMap: this.liveCache.map,
+      focusedInfo: focused(),
+      homeDir: effHome,
+    });
 
-    cx.spawn(async (cx) => {
-      await this.ensureSuspendStoreLoaded();
-      const snap = getMachineSuspendSnapshot(cacheState.suspendStore, m);
-      if (!snap || !snap.entries.length) {
-        notify({
-          title: "会话管理",
-          body: `${m ? `[${m}] ` : ""}当前设备暂无可恢复的挂起会话`,
-          level: "info",
-          timeout: 2400,
-        });
-        return;
-      }
-
-      // Restart-safety: if user clicks Resume immediately after a force-quit / cold launch,
-      // wait briefly until target machine's layout & Spaces finish hydrating so we restore in-place instead of duplicating Spaces.
-      for (let w = 0; w < 16; w++) {
-        const mList = machines() ?? [];
-        const targetMachineInfo = mList.find((x) => normalizeMachine(x?.name) === m);
-        const ready = targetMachineInfo ? targetMachineInfo.layout === "ready" : mList.length > 0;
-        const hasSpaces = (spaces() ?? []).some((s) => normalizeMachine(s.machine) === m);
-        if (ready && hasSpaces) break;
-        await cx.sleep(250);
-      }
-
-      const spacesListInit = spaces() ?? [];
-      const activeSpInit = spacesListInit.find((s) => s.active && normalizeMachine(s.machine) === m) || null;
-      const activeTbInit = activeSpInit?.tabs?.find((tb) => tb.active) || null;
-      const focInit = focused();
-
-      const { batches, total } = planSuspendRestoreBatches(snap.entries, {
-        activeSpace: activeSpInit?.id || snap.activeSpace || null,
-        activeTab: activeTbInit?.id || snap.activeTab || null,
-        focusedPane: focInit?.pane || snap.focusedPane || null,
-        batchSize: 4,
+    if (!captured.candidates.length) {
+      notify({
+        title: "会话管理",
+        body: `${m ? `[${m}] ` : ""}当前设备暂无运行中的 Agent 可挂起`,
+        level: "info",
+        timeout: 2400,
       });
-      if (!total) {
-        await this.runSuspendWorker("save-state", { machine: m, snapshot: null }, 10000).catch(() => {});
-        delete cacheState.suspendStore.byMachine[m];
-        this.bumpSuspendRev();
-        cx.notify();
-        return;
-      }
+      return;
+    }
 
-      cacheState.suspendBusy.set(m, { phase: "resuming", done: 0, total });
+    cacheState.suspendBusy.set(m, { phase: "suspending", done: 0, total: captured.candidates.length });
+    this.bumpSuspendRev();
+    cx.notify();
+
+    const sessionsHint = (this.sessions ?? [])
+      .filter((s) => s && !s._liveOnly && normalizeMachine(s.machine) === m && Array.isArray(s.resume_command) && s.resume_command.length)
+      .slice(0, 400)
+      .map((s) => ({
+        id: s.id,
+        agent: s.agent,
+        machine: m,
+        directory: s.directory || "",
+        title: s.title || "",
+        db_title: s.db_title || "",
+        original_title: s.original_title || "",
+        resume_command: s.resume_command,
+        timestamp: s.timestamp || 0,
+        message_count: Number(s.message_count) || 0,
+      }));
+
+    const res = await this.runSuspendWorker("suspend", {
+      machine: m,
+      activeSpace: captured.activeSpace,
+      activeTab: captured.activeTab,
+      focusedPane: captured.focusedPane,
+      candidates: captured.candidates,
+      sessionsHint,
+      concurrency: 8,
+    }, 90000);
+
+    if (res.store) {
+      cacheState.suspendStore = normalizeSuspendStore(res.store);
+    }
+
+    // One-shot tab title lock for unnamed suspended tabs (replaces old session-park 2s polling):
+    // preserves meaningful conversation titles on bare zsh tabs both while suspended and across force-quit restarts.
+    if (res.snapshot?.entries?.length) {
+      const liveTabsNow = new Map((spaces() ?? []).flatMap((sp) => (sp.tabs ?? []).map((tb) => [tb.id, tb])));
+      let renamedAny = false;
+      for (const ent of res.snapshot.entries) {
+        if (!ent?.tab || ent.tabNamed || !ent.title) continue;
+        const liveTb = liveTabsNow.get(ent.tab);
+        if (liveTb && !liveTb.named && liveTb.name !== ent.title) {
+          run("tab.rename", { id: ent.tab, name: ent.title });
+          ent.tabName = ent.title;
+          ent.tabNamed = true;
+          renamedAny = true;
+        }
+      }
+      if (renamedAny) {
+        const updated = await this.runSuspendWorker("save-state", { machine: m, snapshot: res.snapshot }, 10000);
+        if (updated?.store) cacheState.suspendStore = normalizeSuspendStore(updated.store);
+      }
+    }
+
+    // Close genuine brand-new empty agents (no message sent, no session ID) cleanly
+    const livePanesNow = panes() ?? [];
+    const liveTermsNow = new Map((terminals() ?? []).map(t => [t.address || t.id, t]));
+    for (const item of res.emptyToClose ?? []) {
+      if (!item?.shellAlive || !isConfirmedShell(liveTermsNow.get(item.address))) continue;
+      const pane = livePanesNow.find(p => p.pane === item.pane && p.terminal === item.address && p.tab === item.tab);
+      if (pane?.pane) run("pane.close", { pane: pane.pane });
+    }
+
+    const parts = [];
+    if (res.suspendedCount > 0) parts.push(`已挂起 ${res.suspendedCount} 个 Agent`);
+    if (res.closedEmptyCount > 0) parts.push(`已关闭 ${res.closedEmptyCount} 个空白会话`);
+    if (res.failedCount > 0) parts.push(`${res.failedCount} 个未能终止`);
+    const prefix = m ? `[${m}] ` : "";
+    notify({
+      title: res.failedCount > 0 ? "部分 Agent 未能挂起" : "已挂起运行中 Agent",
+      body: `${prefix}${parts.join("，") || "无变更"}${res.suspendedCount > 0 ? "（Space、标签页与分屏已保留）" : ""}`,
+      level: res.failedCount > 0 ? "warning" : "success",
+      timeout: 4200,
+    });
+  }
+
+  async restoreSnapshot(m, cx, snap) {
+    // Restart-safety: if user clicks Resume immediately after a force-quit / cold launch,
+    // wait briefly until target machine's layout & Spaces finish hydrating so we restore in-place instead of duplicating Spaces.
+    for (let w = 0; w < 16; w++) {
+      const mList = machines() ?? [];
+      const targetMachineInfo = mList.find((x) => normalizeMachine(x?.name) === m);
+      const ready = targetMachineInfo ? targetMachineInfo.layout === "ready" : mList.length > 0;
+      const hasSpaces = (spaces() ?? []).some((s) => normalizeMachine(s.machine) === m);
+      if (ready && hasSpaces) break;
+      await cx.sleep(250);
+    }
+
+    if (m && !(machines() ?? []).some(x => normalizeMachine(x.name) === m && x.layout === "ready")) throw new Error("远端尚未就绪，请连接后重试");
+    const spacesListInit = spaces() ?? [];
+    const activeSpInit = spacesListInit.find((s) => s.active && normalizeMachine(s.machine) === m) || null;
+    const activeTbInit = activeSpInit?.tabs?.find((tb) => tb.active) || null;
+    const focInit = focused();
+
+    const { batches, total } = planSuspendRestoreBatches(snap.entries, {
+      activeSpace: activeSpInit?.id || snap.activeSpace || null,
+      activeTab: activeTbInit?.id || snap.activeTab || null,
+      focusedPane: focInit?.pane || snap.focusedPane || null,
+      batchSize: 4,
+    });
+    if (!total) {
+      await this.runSuspendWorker("save-state", { machine: m, snapshot: null }, 10000);
+      delete cacheState.suspendStore.byMachine[m];
       this.bumpSuspendRev();
       cx.notify();
+      return;
+    }
 
-      const entryKey = (e) => e.address || e.pane || e.tab || e.sessionId || e.resumeCommand;
-      const remaining = new Map(snap.entries.map((e) => [entryKey(e), e]));
-      const claimedAddresses = new Set();
-      let restored = 0;
-      let alreadyLive = 0;
-      let recreated = 0;
-      let failed = 0;
-      let done = 0;
+    cacheState.suspendBusy.set(m, { phase: "resuming", done: 0, total });
+    this.bumpSuspendRev();
+    cx.notify();
 
-      try {
-        for (let b = 0; b < batches.length; b++) {
-          if (b > 0) await cx.sleep(450);
+    const entryKey = (e) => e.address || e.pane || e.tab || e.sessionId || e.resumeCommand;
+    const remaining = new Map(snap.entries.map((e) => [entryKey(e), e]));
+    const claimedAddresses = new Set();
+    let restored = 0;
+    let alreadyLive = 0;
+    let recreated = 0;
+    let failed = 0;
+    let done = 0;
 
-          const batch = batches[b];
-          const inPlaceItems = [];
-          const recreateItems = [];
+    for (let b = 0; b < batches.length; b++) {
+      if (b > 0) await cx.sleep(450);
 
-          const curSpaces = spaces() ?? [];
-          const curPanes = panes() ?? [];
-          const curTerms = terminals() ?? [];
+      const batch = batches[b];
+      const inPlaceItems = [];
+      const recreateItems = [];
 
-          for (let i = 0; i < batch.length; i++) {
-            const entry = batch[i];
-            const key = entryKey(entry);
-            const act = resolveSuspendedEntryAction(entry, {
-              spacesList: curSpaces,
-              panesList: curPanes,
-              terminalsList: curTerms,
-              claimedAddresses,
-            });
-            if (act.action === "already-live") {
-              alreadyLive++;
-              done++;
-              remaining.delete(key);
-            } else if (act.action === "in-place") {
-              inPlaceItems.push({ key, entry, act });
-            } else if (act.action === "tab.new" || act.action === "space.new") {
-              recreateItems.push({ key, entry, act });
-            } else {
-              failed++;
-              done++;
-            }
-          }
+      const curSpaces = spaces() ?? [];
+      const curPanes = panes() ?? [];
+      const curTerms = terminals() ?? [];
 
-          if (inPlaceItems.length > 0) {
-            const sendRes = await this.runSuspendWorker("send-batch", {
-              items: inPlaceItems.map((it) => ({ address: it.act.address, command: it.act.command })),
-            }, 30000).catch(() => ({ ok: false, results: [] }));
-            const byAddr = new Map((sendRes.results ?? []).map((r) => [r.address, r]));
-            const liveTabsFlat = (spaces() ?? []).flatMap((sp) => sp.tabs ?? []);
+      for (let i = 0; i < batch.length; i++) {
+        const entry = batch[i];
+        const key = entryKey(entry);
+        const act = resolveSuspendedEntryAction(entry, {
+          spacesList: curSpaces,
+          panesList: curPanes,
+          terminalsList: curTerms,
+          claimedAddresses,
+        });
+        if (act.action === "already-live") {
+          alreadyLive++;
+          done++;
+          remaining.delete(key);
+        } else if (act.action === "in-place") {
+          inPlaceItems.push({ key, entry, act });
+        } else if (act.action === "tab.new" || act.action === "space.new") {
+          recreateItems.push({ key, entry, act });
+        } else {
+          failed++;
+          done++;
+        }
+      }
 
-            for (const it of inPlaceItems) {
-              const r = byAddr.get(it.act.address);
-              if (r?.ok) {
-                if (r.alreadyLive) alreadyLive++;
-                else restored++;
-                remaining.delete(it.key);
-                done++;
-                if (it.act.tabId && it.act.tabName) {
-                  const liveTab = liveTabsFlat.find((tb) => tb.id === it.act.tabId);
-                  if (liveTab && (it.act.tabNamed || !liveTab.named) && liveTab.name !== it.act.tabName) {
-                    run("tab.rename", { id: it.act.tabId, name: it.act.tabName });
-                  }
-                }
-              } else if (r?.reason === "terminal-closed") {
-                // Terminal disappeared mid-resume -> fall back to recreating tab in original Space
-                const fallbackAct = resolveSuspendedEntryAction(it.entry, {
-                  spacesList: spaces() ?? [],
-                  panesList: [],
-                  terminalsList: [],
-                });
-                if (fallbackAct.action === "tab.new" || fallbackAct.action === "space.new") {
-                  recreateItems.push({ key: it.key, entry: it.entry, act: fallbackAct });
-                } else {
-                  failed++;
-                  done++;
-                }
-              } else {
-                failed++;
-                done++;
+      if (inPlaceItems.length > 0) {
+        const sendRes = await this.runSuspendWorker("send-batch", {
+          items: inPlaceItems.map((it) => ({ address: it.act.address, command: it.act.command, sessionId: it.entry.sessionId })),
+        }, 30000).catch(() => ({ ok: false, results: [] }));
+        const byAddr = new Map((sendRes.results ?? []).map((r) => [r.address, r]));
+        const liveTabsFlat = (spaces() ?? []).flatMap((sp) => sp.tabs ?? []);
+
+        for (const it of inPlaceItems) {
+          const r = byAddr.get(it.act.address);
+          if (r?.ok) {
+            if (r.alreadyLive) alreadyLive++;
+            else restored++;
+            remaining.delete(it.key);
+            done++;
+            if (it.act.tabId && it.act.tabName) {
+              const liveTab = liveTabsFlat.find((tb) => tb.id === it.act.tabId);
+              if (liveTab && (it.act.tabNamed || !liveTab.named) && liveTab.name !== it.act.tabName) {
+                run("tab.rename", { id: it.act.tabId, name: it.act.tabName });
               }
             }
-          }
-
-          for (let rIdx = 0; rIdx < recreateItems.length; rIdx++) {
-            const { key, act } = recreateItems[rIdx];
-            if (rIdx > 0) await cx.sleep(120);
-            if (act.action === "tab.new") {
-              run("tab.new", {
-                space: act.spaceId,
-                name: act.name || undefined,
-                folder: act.folder || undefined,
-                argv: act.argv,
-                focus: false,
-              });
-              recreated++;
-              remaining.delete(key);
-              done++;
-            } else if (act.action === "space.new") {
-              run("space.new", {
-                ...(act.machine ? { machine: act.machine } : {}),
-                name: act.name || undefined,
-                folder: act.folder || undefined,
-                tab: act.tab || undefined,
-                argv: act.argv,
-                focus: false,
-              });
-              recreated++;
-              remaining.delete(key);
-              done++;
+          } else if (r?.reason === "terminal-closed") {
+            // Terminal disappeared mid-resume -> fall back to recreating tab in original Space
+            const fallbackAct = resolveSuspendedEntryAction(it.entry, {
+              spacesList: spaces() ?? [],
+              panesList: [],
+              terminalsList: [],
+            });
+            if (fallbackAct.action === "tab.new" || fallbackAct.action === "space.new") {
+              recreateItems.push({ key: it.key, entry: it.entry, act: fallbackAct });
             } else {
               failed++;
               done++;
             }
-          }
-
-          cacheState.suspendBusy.set(m, { phase: "resuming", done, total });
-          const leftArr = [...remaining.values()];
-          const nextSnap = leftArr.length > 0 ? { ...snap, entries: leftArr } : null;
-          const saved = await this.runSuspendWorker("save-state", { machine: m, snapshot: nextSnap }, 10000).catch(() => null);
-          if (saved?.store) cacheState.suspendStore = normalizeSuspendStore(saved.store);
-          else if (!nextSnap) delete cacheState.suspendStore.byMachine[m];
-          this.bumpSuspendRev();
-          cx.notify();
-        }
-
-        // Restore exact pre-suspend Space / Tab / Pane focus if still present
-        const finalSpaces = spaces() ?? [];
-        const finalPanes = panes() ?? [];
-        const origSp = snap.activeSpace ? finalSpaces.find((sp) => sp.id === snap.activeSpace) : null;
-        if (origSp) {
-          run("space.select", { id: origSp.id });
-          if (snap.activeTab && (origSp.tabs ?? []).some((tb) => tb.id === snap.activeTab)) {
-            run("tab.select", { id: snap.activeTab });
+          } else {
+            failed++;
+            done++;
           }
         }
-        if (snap.focusedPane && finalPanes.some((p) => p.pane === snap.focusedPane)) {
-          run("pane.focus", { pane: snap.focusedPane });
-        }
-
-        const okTotal = restored + alreadyLive + recreated;
-        const prefix = m ? `[${m}] ` : "";
-        const detailParts = [];
-        if (restored > 0) detailParts.push(`原位 ${restored}`);
-        if (recreated > 0) detailParts.push(`重建 ${recreated}`);
-        if (alreadyLive > 0) detailParts.push(`已存活 ${alreadyLive}`);
-        notify({
-          title: failed > 0 ? "部分挂起 Agent 恢复失败" : "已恢复全部挂起 Agent",
-          body: failed > 0
-            ? `${prefix}已恢复 ${okTotal}/${total} 个，${failed} 个未成功（可再次点击「恢复」仅重试失败项）`
-            : `${prefix}已恢复 ${okTotal} 个 Agent（${detailParts.join("，")}），Space 与标签页已原样还原`,
-          level: failed > 0 ? "warning" : "success",
-          timeout: 4500,
-        });
-      } catch (e) {
-        notify({
-          title: "恢复失败",
-          body: String(e?.message || e || "未知错误"),
-          level: "error",
-          timeout: 4500,
-        });
-      } finally {
-        cacheState.suspendBusy.delete(m);
-        this.rebuildPrepared({ broadcast: true });
-        this.bumpSuspendRev();
-        cx.notify();
       }
+
+      for (let rIdx = 0; rIdx < recreateItems.length; rIdx++) {
+        const { key, act } = recreateItems[rIdx];
+        if (rIdx > 0) await cx.sleep(120);
+        if (act.action === "tab.new") {
+          run("tab.new", {
+            space: act.spaceId,
+            name: act.name || undefined,
+            folder: act.folder || undefined,
+            argv: act.argv,
+            focus: false,
+          });
+          recreated++;
+          remaining.delete(key);
+          done++;
+        } else if (act.action === "space.new") {
+          run("space.new", {
+            ...(act.machine ? { machine: act.machine } : {}),
+            name: act.name || undefined,
+            folder: act.folder || undefined,
+            tab: act.tab || undefined,
+            argv: act.argv,
+            focus: false,
+          });
+          recreated++;
+          remaining.delete(key);
+          done++;
+        } else {
+          failed++;
+          done++;
+        }
+      }
+
+      cacheState.suspendBusy.set(m, { phase: "resuming", done, total });
+      const leftArr = [...remaining.values()];
+      const nextSnap = leftArr.length > 0 ? { ...snap, entries: leftArr } : null;
+      const saved = await this.runSuspendWorker("save-state", { machine: m, snapshot: nextSnap }, 10000);
+      if (saved?.store) cacheState.suspendStore = normalizeSuspendStore(saved.store);
+
+      this.bumpSuspendRev();
+      cx.notify();
+    }
+
+    // Restore exact pre-suspend Space / Tab / Pane focus if still present
+    const finalSpaces = spaces() ?? [];
+    const finalPanes = panes() ?? [];
+    const origSp = snap.activeSpace ? finalSpaces.find((sp) => sp.id === snap.activeSpace) : null;
+    if (origSp) {
+      run("space.select", { id: origSp.id });
+      if (snap.activeTab && (origSp.tabs ?? []).some((tb) => tb.id === snap.activeTab)) {
+        run("tab.select", { id: snap.activeTab });
+      }
+    }
+    if (snap.focusedPane && finalPanes.some((p) => p.pane === snap.focusedPane)) {
+      run("pane.focus", { pane: snap.focusedPane });
+    }
+
+    const okTotal = restored + alreadyLive + recreated;
+    const prefix = m ? `[${m}] ` : "";
+    const detailParts = [];
+    if (restored > 0) detailParts.push(`原位 ${restored}`);
+    if (recreated > 0) detailParts.push(`重建 ${recreated}`);
+    if (alreadyLive > 0) detailParts.push(`已存活 ${alreadyLive}`);
+    notify({
+      title: failed > 0 ? "部分挂起 Agent 恢复失败" : "已恢复全部挂起 Agent",
+      body: failed > 0
+        ? `${prefix}已恢复 ${okTotal}/${total} 个，${failed} 个未成功（可再次点击「恢复」仅重试失败项）`
+        : `${prefix}已恢复 ${okTotal} 个 Agent（${detailParts.join("，")}），Space 与标签页已原样还原`,
+      level: failed > 0 ? "warning" : "success",
+      timeout: 4500,
     });
   }
 
@@ -2542,9 +2497,9 @@ export default class SessionManager extends View {
     const activeMenuSession = this.activeMenuKey ? (this.sessionsByKey.get(this.activeMenuKey) ?? null) : null;
     const showStackedDetail = !isThreePane && !this.batchMode && Boolean(detailSession);
     const compactHeader = wide > 0 && wide < 460;
-    const machineSuspendSnap = getMachineSuspendSnapshot(cacheState.suspendStore, curHostMachine);
+    const machineSuspendSnap = pendingSuspendSnapshot(getMachineSuspendSnapshot(cacheState.suspendStore, curHostMachine), terminals() ?? []);
     const machineSuspendBusy = cacheState.suspendBusy.get(curHostMachine) || null;
-    this._suspendedIdSet = buildSuspendedIdSet(cacheState.suspendStore, curHostMachine);
+    this._suspendedIdSet = buildSuspendedIdSet({ byMachine: { [curHostMachine]: machineSuspendSnap } }, curHostMachine);
     const suspendBtn = getSuspendButtonState({
       snapshot: machineSuspendSnap,
       liveCount: stats.liveTotal,
@@ -2608,7 +2563,7 @@ export default class SessionManager extends View {
         .tooltip(suspendTooltip)
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          this.toggleSuspendForMachine(curHostMachine, cx);
+          this.toggleSuspendForMachine(curHostMachine, cx, suspendBtn.mode);
         })
         .child(suspendBtn.mode === "busy"
           ? svg(CHROME("spinner")).size(11).flex_none().spin(900)

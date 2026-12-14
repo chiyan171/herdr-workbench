@@ -1,5 +1,8 @@
 // Pure, zero-dependency unified CLI Session Manager engine (runs in QuickJS, Node, and property tests).
 
+import { SHELL_NAMES, isConfirmedShell } from "./agent-state.js";
+export { isConfirmedShell };
+
 export const AGENT_META = {
   antigravity: { label: "Antigravity", badge: "AGY", colorKey: "ansi4" },
   claude: { label: "Claude", badge: "Claude", colorKey: "ansi3" },
@@ -940,7 +943,7 @@ export function detectLiveSessionIds(terminalsList, knownIds = null) {
   const knownSet = knownIds ? (knownIds instanceof Set ? knownIds : new Set(knownIds)) : null;
   for (let i = 0; i < terminalsList.length; i++) {
     const t = terminalsList[i];
-    if (!t || (t.state && t.state !== "live")) continue;
+    if (!t || (t.state && t.state !== "live") || isConfirmedShell(t)) continue;
     const tm = extractTerminalMachine(t);
     const setLive = (rawId) => {
       const k = liveSessionKey(tm, rawId);
@@ -990,7 +993,6 @@ export function detectLiveSessionIds(terminalsList, knownIds = null) {
   return live;
 }
 
-const SHELL_NAMES = new Set(["zsh", "bash", "sh", "fish", "dash", "csh", "tcsh", "ksh", "nu", "pwsh", "cmd", "login"]);
 const AGENT_ALIASES = {
   agy: "antigravity",
   "antigravity-cli": "antigravity",
@@ -1179,7 +1181,7 @@ export function reconcileLiveTerminals({
   optimisticTabTitles = null,
 } = {}) {
   const list = Array.isArray(sessions) ? sessions.slice() : [];
-  const terms = Array.isArray(terminalsList) ? terminalsList : [];
+  const terms = Array.isArray(terminalsList) ? terminalsList.filter(t => !isConfirmedShell(t)) : [];
   const knownKeys = new Set();
   const sessionByLiveKey = new Map();
   for (let i = 0; i < list.length; i++) {
@@ -2263,6 +2265,7 @@ export function collectSuspendCandidates({
           title,
           shellWrapped,
           busy: isTerminalBusy(term),
+          fgPid: term.foreground?.pid || null,
           fgName: String(term.foreground?.name || ""),
           fgArgv,
           termArgv,
@@ -2390,6 +2393,18 @@ export function planSuspendRestoreBatches(
   return { batches, total: p0.length + rest.length };
 }
 
+export function matchesSuspendedSession(term, entry) {
+  const live = parseResumeFromArgv(term.foreground?.argv) || (!isShellWrappedTerminal(term) && parseResumeFromArgv(term.argv));
+  return Boolean(live && live.sessionId === entry.sessionId);
+}
+
+export function pendingSuspendSnapshot(snapshot, terms) {
+  if (!snapshot) return null;
+  const live = new Map(terms.filter(t => t.state === "live").map(t => [t.address || t.id, t]));
+  const entries = snapshot.entries.filter(e => !live.has(e.address) || !matchesSuspendedSession(live.get(e.address), e));
+  return entries.length ? { ...snapshot, entries } : null;
+}
+
 export function resolveSuspendedEntryAction(
   entry,
   { spacesList = [], panesList = [], terminalsList = [], claimedAddresses = null } = {},
@@ -2444,6 +2459,7 @@ export function resolveSuspendedEntryAction(
   if (term && termAddr && !(claimedAddresses && claimedAddresses.has(termAddr))) {
     if (claimedAddresses) claimedAddresses.add(termAddr);
     if (isSuspendableAgentTerminal(term, pane)) {
+      if (!matchesSuspendedSession(term, entry)) return { action: "skip", reason: "terminal-occupied" };
       return {
         action: "already-live",
         address: termAddr,

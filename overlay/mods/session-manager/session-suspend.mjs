@@ -16,6 +16,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   isLiveBackAtShell,
+  isConfirmedShell,
+  matchesSuspendedSession,
   isShellWrappedTerminal,
   isSuspendableAgentTerminal,
   isTerminalBusy,
@@ -113,8 +115,8 @@ function makeHcRunner({ hcBin = "hc", env, mockBinDir = "" }) {
   };
   const hcGet = async (addr) => {
     const r = await hcExec(["get", addr, "--json"], 4000);
-    if (r.code !== 0) return null;
     try {
+      if (r.code !== 0) return JSON.parse(r.stderr).error?.kind === "not_found" ? { state: "missing" } : null;
       return JSON.parse(r.stdout);
     } catch {
       return null;
@@ -151,8 +153,7 @@ export async function terminateAgentTerminal(
     escWait: timings.escWait ?? 120,
     busyCtrlC1: timings.busyCtrlC1 ?? 250,
     busyCtrlC2: timings.busyCtrlC2 ?? 450,
-    ctrlD1: timings.ctrlD1 ?? 220,
-    ctrlD2: timings.ctrlD2 ?? 550,
+    ctrlD1: timings.ctrlD1 ?? 650,
     ctrlC1: timings.ctrlC1 ?? 220,
     ctrlC2: timings.ctrlC2 ?? 550,
     sigIntWait: timings.sigIntWait ?? 450,
@@ -165,14 +166,22 @@ export async function terminateAgentTerminal(
   const canSignal = Boolean(allowSignals && !isRemote);
 
   let info = await hcGet(addr);
-  if (!info || info.state !== "live") {
+  const failed = { status: "failed-exit", method: "unconfirmed", exited: false };
+  if (!info?.state) return failed;
+  if (info.state !== "live") {
     return { status: "already-gone", reason: "terminal-not-live", screen: "", exited: true, shellAlive: false };
   }
   if (isLiveBackAtShell(info)) {
+    await sleep(t.settleWait);
+    info = await hcGet(addr);
+    if (!isConfirmedShell(info)) return failed;
     return { status: "already-shell", reason: "already-at-shell", screen: "", exited: true, shellAlive: true };
   }
 
   const shellWrapped = isShellWrappedTerminal(info);
+  const initialPid = candidate.fgPid || info.foreground?.pid || info.pid;
+  const sameProcess = cur => Boolean(cur && initialPid && (cur.foreground?.pid || cur.pid) === initialPid);
+  if (!sameProcess(info)) return failed;
   let preExitScreen = "";
   if (!shellWrapped && !candidate.preResume) {
     // Capture screen BEFORE terminating a direct-exec terminal (its buffer disappears on exit)
@@ -180,10 +189,10 @@ export async function terminateAgentTerminal(
   }
 
   const isDone = (cur) => {
-    if (!cur || cur.state !== "live") return true;
-    return shellWrapped ? isLiveBackAtShell(cur) : !isDirectAgentAlive(cur);
+    if (!cur?.state) return false;
+    return cur.state !== "live" || (shellWrapped && isLiveBackAtShell(cur));
   };
-  const canSendKey = (cur) => (shellWrapped ? isShellAgentSafeToKey(cur) : isDirectAgentAlive(cur));
+  const canSendKey = (cur) => sameProcess(cur) && (shellWrapped ? isShellAgentSafeToKey(cur) : isDirectAgentAlive(cur));
 
   const sendKeyAndCheck = async (key, waitMs) => {
     info = await hcGet(addr);
@@ -206,9 +215,10 @@ export async function terminateAgentTerminal(
   }
 
   // Phase 2: Graceful CLI exit keys (allows CLIs to flush state & print resume ID)
+  // Foreground metadata can lag exit. A second EOF would close the parent shell.
   const keySteps = [
     ["ctrl+d", t.ctrlD1, "ctrl+d#1"],
-    ["ctrl+d", t.ctrlD2, "ctrl+d#2"],
+
     ["ctrl+c", t.ctrlC1, "ctrl+c#1"],
     ["ctrl+c", t.ctrlC2, "ctrl+c#2"],
   ];
@@ -226,7 +236,7 @@ export async function terminateAgentTerminal(
     if (isDone(info)) {
       exited = true;
       method = "settled";
-    } else if (shellWrapped && isShellAgentSafeToKey(info) && info.foreground?.pid && info.pid && info.foreground.pid !== info.pid) {
+    } else if (shellWrapped && canSendKey(info) && info.foreground?.pid && info.pid && info.foreground.pid !== info.pid) {
       const targetPid = info.foreground.pid;
       const sigSteps = [
         ["SIGINT", t.sigIntWait],
@@ -241,7 +251,7 @@ export async function terminateAgentTerminal(
         if (isDone(info)) { exited = true; method = sig; break; }
         if (!isShellAgentSafeToKey(info) || info.foreground?.pid !== targetPid) break;
       }
-    } else if (!shellWrapped && isDirectAgentAlive(info)) {
+    } else if (!shellWrapped && canSendKey(info)) {
       const targetPid = info.foreground?.pid || info.pid;
       if (targetPid) {
         for (const [sig, waitMs] of [["SIGINT", t.sigIntWait], ["SIGTERM", t.sigTermWait]]) {
@@ -249,6 +259,7 @@ export async function terminateAgentTerminal(
           await sleep(waitMs);
           info = await hcGet(addr);
           if (isDone(info)) { exited = true; method = `direct-${sig}`; break; }
+          if (!canSendKey(info)) return failed;
         }
       }
       if (!exited) {
@@ -261,7 +272,7 @@ export async function terminateAgentTerminal(
   }
 
   // Remote direct-exec fallback
-  if (!exited && isRemote && !shellWrapped) {
+  if (!exited && isRemote && !shellWrapped && canSendKey(info)) {
     await hcExec(["kill", addr], 3000);
     await sleep(t.sigKillWait);
     info = await hcGet(addr);
@@ -270,9 +281,16 @@ export async function terminateAgentTerminal(
 
   // Final settle & screen capture for Tier 3 resume ID extraction
   let screen = preExitScreen;
+  if (exited && info?.state === "live") {
+    for (let i = 0; i < 4; i++) {
+      await sleep(t.settleWait);
+      info = await hcGet(addr);
+      if (isConfirmedShell(info)) break;
+    }
+    if (!isDone(info) || (info.state === "live" && !isConfirmedShell(info))) return failed;
+  }
   const shellAlive = Boolean(info && info.state === "live");
   if (exited && shellAlive && !candidate.preResume) {
-    await sleep(t.settleWait);
     screen = await hcRead(addr, 45);
   }
   // Restart-safety: ensure surviving local shell-wrapped terminals are marked `keep=true`
@@ -439,26 +457,29 @@ export async function runSendBatchAction({
     if (!addr || !cmd) return { address: addr, ok: false, alreadyLive: false, reason: "invalid-item" };
 
     let info = await hcGet(addr);
-    if (!info || info.state !== "live") {
-      return { address: addr, ok: false, alreadyLive: false, reason: "terminal-closed" };
-    }
-    if (isSuspendableAgentTerminal(info)) {
-      return { address: addr, ok: true, alreadyLive: true, reason: "already-live" };
-    }
-    for (let w = 0; w < maxPolls && info && info.state === "live" && !isLiveBackAtShell(info); w++) {
+    for (let w = 0; ; w++) {
+      if (info?.state && info.state !== "live") return { address: addr, ok: false, reason: "terminal-closed" };
+      if (isSuspendableAgentTerminal(info)) {
+        const ok = matchesSuspendedSession(info, item);
+        return { address: addr, ok, alreadyLive: ok, reason: ok ? "already-live" : "terminal-occupied" };
+      }
+      if (isConfirmedShell(info)) break;
+      if (w >= maxPolls) return { address: addr, ok: false, reason: info ? "terminal-busy" : "query-failed" };
       await sleep(pollWait);
       info = await hcGet(addr);
-    }
-    if (!info || info.state !== "live") {
-      return { address: addr, ok: false, alreadyLive: false, reason: "terminal-closed" };
-    }
-    if (isSuspendableAgentTerminal(info)) {
-      return { address: addr, ok: true, alreadyLive: true, reason: "already-live" };
     }
 
     const r = await hcExec(["send", addr, cmd], 5000);
     if (r.code !== 0) {
       return { address: addr, ok: false, alreadyLive: false, reason: r.stderr.trim() || `hc send exit ${r.code}` };
+    }
+    if (item.sessionId) {
+      for (let w = 0; w <= maxPolls; w++) {
+        await sleep(pollWait);
+        info = await hcGet(addr);
+        if (info?.state === "live" && matchesSuspendedSession(info, item)) return { address: addr, ok: true, reason: "started" };
+      }
+      return { address: addr, ok: false, reason: "start-unconfirmed" };
     }
     return { address: addr, ok: true, alreadyLive: false, reason: "sent" };
   }));

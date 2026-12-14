@@ -6,7 +6,8 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, theme, run, window, keys, shared, setShared, nextCommand, exec, checking } from "herdr";
+import { visibleAgents } from "./agent-state.js";
+import { spaces, agents, terminals, theme, run, window, keys, shared, setShared, nextCommand, exec, checking } from "herdr";
 import * as alias from "./alias.js";
 
 // names: the Herdr app's own process (its id and when it started), read through the parent of a
@@ -98,7 +99,7 @@ export default class WorkspaceStatus extends View {
   render() {
     const t = theme();
     const space = spaces().find(s => s.active);
-    const list = agents();
+    const list = visibleAgents(agents(), terminals());
     const needs = list.filter(a => a.status === "blocked").length;
     // names: a label gives way with an ellipsis, so the row never runs under the blocks to its right (zoom 2 and more).
     const label = (icon, text) => h_flex().min_w(0).gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13).flex_none())

@@ -14,6 +14,15 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 
 export const SHARED_MIRRORS = [
   {
+    name: "agent-state.js",
+    source: "overlay/mods/session-manager/agent-state.js",
+    mirrors: [
+      "overlay/mods/mark-agents-unread/agent-state.js",
+      "overlay/mods/spaces-sidebar/agent-state.js",
+      "overlay/mods/hide-names/agent-state.js",
+    ],
+  },
+  {
     name: "link-router.js",
     source: "overlay/mods/file-editor/link-router.js",
     mirrors: [

@@ -9,6 +9,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, machines, run, hc, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions, nextCommand, checking } from "herdr";
+import { visibleAgents } from "./agent-state.js";
 import Menu from "./menu.js";
 import { KEY as UNREAD, marks, toggle } from "./unread.js";
 import * as pins from "./pins.js";
@@ -384,14 +385,15 @@ export default class Agents extends View {
     // A pin or unpin just asked for shows at once (pins.js): the order, the Pinned group and the
     // buttons all go by it.
     const asked = pins.pending();
-    const core = agents();
+    // agents() may still include a previous foreground process after its shell returns.
+    const all = terminals();
+    const core = visibleAgents(agents(), all);
     if (!checking()) this.pinWork(asked, core, now, cx);
     const raw = pins.drawn(core, asked, now);
     const unread = this.settle(raw, now);
     // A marked idle agent reads as done from here on: its dot, its section, its place.
     let list = raw.map((a) => (a.status === "idle" && unread[a.address] ? { ...a, status: "done", unread: true } : a));
     this.listed = new Map(list.map((a) => [a.address, a.status]));
-    const all = terminals();
     this.migratePins(all);
     const shown = focused()?.agent;
     this.track(list, now);

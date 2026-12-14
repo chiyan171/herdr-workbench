@@ -15,6 +15,7 @@ import {
   normalizeSuspendStore,
   parseResumeFromArgv,
   parseResumeFromScreen,
+  pendingSuspendSnapshot,
   planSuspendRestoreBatches,
   resolveSuspendedEntryAction,
 } from "../overlay/mods/session-manager/core.js";
@@ -335,6 +336,7 @@ test("SS6: real session-suspend.mjs subprocess with mock hc handles idle, busy f
   // t_empty: brand-new empty agy with NO argv ID & NO screen ID -> must be flagged in emptyToClose!
   // remote-a/t_rem: remote agent on remote-a -> independent per-machine snapshot!
   const initialHcState = {
+    t_vim: { state: "live", argv: ["zsh"], pid: 41, foreground: { name: "vim", pid: 42 } },
     t_idle: {
       address: "t_idle", state: "live", pid: 100, argv: ["/bin/zsh", "-l"], cwd: "/work/a",
       foreground: { pid: 101, name: "agy", argv: ["agy", "--conversation=11111111-1111-1111-1111-111111111111"], cwd: "/work/a" },
@@ -390,7 +392,7 @@ const writeTerm = (obj) => {
 };
 const t = readTerm();
 if (cmd === "get") {
-  if (!t) process.exit(1);
+  if (!t) { process.stderr.write(JSON.stringify({error:{kind:"not_found"}})); process.exit(1); }
   process.stdout.write(JSON.stringify(t));
   process.exit(0);
 }
@@ -519,6 +521,7 @@ process.exit(0);
       items: [
         { address: "t_idle", command: "agy --conversation 11111111-1111-1111-1111-111111111111" },
         { address: "t_busy", command: "claude --resume 22222222-2222-2222-2222-222222222222" },
+        { address: "t_vim", command: "agy --conversation dead" },
         { address: "t_gone", command: "agy --conversation dead" },
       ],
     }));
@@ -526,6 +529,7 @@ process.exit(0);
     assert.equal(sendOut.ok, true);
     assert.equal(sendOut.results.find((r) => r.address === "t_idle")?.ok, true);
     assert.equal(sendOut.results.find((r) => r.address === "t_busy")?.ok, true);
+    assert.equal(sendOut.results.find((r) => r.address === "t_vim")?.reason, "terminal-busy");
     assert.equal(sendOut.results.find((r) => r.address === "t_gone")?.reason, "terminal-closed");
 
     // 4. Verify mock hc logs: ZERO dirty HC_* env vars, ZERO ctrl+d sent to zsh, and esc/ctrl+c sent to busy terminal!
@@ -679,5 +683,65 @@ test("SS8: force-quit / cold-restart survival (disk reload, regenerated hc addre
     assert.equal(JSON.parse(fs.readFileSync(path.join(fakeTarget, "keys.json"), "utf8")).global["cmd-q"], "app.quit");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Suspend requires stable exit evidence and never targets a replacement process', async () => {
+  const agent = { state: 'live', pid: 3, argv: ['zsh'], foreground: { name: 'agy', pid: 4, argv: ['agy', '--conversation', 'one'] } };
+  const shell = { ...agent, foreground: { name: 'zsh', pid: 3 } };
+  for (const transient of [null, shell]) {
+    const queue = [agent, agent, transient];
+    const keys = [];
+    const res = await terminateAgentTerminal({ address: 't1', preResume: {sessionId:'one'} }, {
+      hcGet: async () => queue.length ? queue.shift() : { ...agent, foreground: { ...agent.foreground, pid: 5 } },
+      hcExec: async args => keys.push(args), timings: { ctrlD1: 1, settleWait: 1 }, allowSignals: false,
+    });
+    assert.equal(res.exited, false);
+    assert.equal(keys.length, 1);
+  }
+});
+
+test('Restore retains the snapshot when a different session occupies its terminal', () => {
+  const entry = { address: 't1', sessionId: 'one', resumeArgv: ['agy','--conversation','one'] };
+  const term = { address: 't1', state: 'live', argv: ['zsh'], foreground: { name: 'agy', argv: ['agy','--conversation','two'] } };
+  assert.equal(resolveSuspendedEntryAction(entry, { terminalsList: [term] }).action, 'skip');
+});
+
+
+test("Only exact live sessions leave the pending set", () => {
+  const entries = [{ address: "t1", sessionId: "one" }, { address: "t2", sessionId: "two" }];
+  const term = { address: "t1", state: "live", foreground: { argv: ["agy", "--conversation", "one"] } };
+  assert.deepEqual(pendingSuspendSnapshot({ entries }, [term]).entries, [entries[1]]);
+  assert.equal(pendingSuspendSnapshot({ entries: [entries[0]] }, [term]), null);
+  assert.equal(entries.length, 2);
+});
+
+test("Lagging foreground metadata never triggers a second EOF", async () => {
+  const keys = [];
+  const term = { state: "live", pid: 3, argv: ["zsh"], foreground: { name: "agy", pid: 4, argv: ["agy"] } };
+  await terminateAgentTerminal({ address: "t1" }, {
+    hcGet: async () => term, hcExec: async args => keys.push(args[2]), allowSignals: false,
+    timings: { ctrlD1: 1, ctrlC1: 1, ctrlC2: 1 },
+  });
+  assert.equal(keys.filter(k => k === "ctrl+d").length, 1);
+});
+
+test("Nested interactive zsh with stale AGY idle status releases the terminal and preserves resume", async () => {
+  const shell = { address: "t1", state: "live", pid: 100, argv: ["zsh", "-lic", "wrapper"],
+    foreground: { pid: 101, name: "zsh", argv: ["/bin/zsh", "-il"] },
+    status: { app: "antigravity", state: "idle" }, program: { agent: true, key: "agy" } };
+  const agent = { ...shell, foreground: { pid: 102, name: "agy", argv: ["agy", "--conversation", "one"] } };
+  let current = agent;
+  const result = await terminateAgentTerminal({ address: "t1", preResume: { sessionId: "one" } }, {
+    hcGet: async () => current, hcExec: async () => { current = shell; },
+    timings: { ctrlD1: 1, settleWait: 1 }, allowSignals: false,
+  });
+  assert.equal(result.exited, true);
+  assert.equal(result.shellAlive, true);
+  const { visibleAgents } = await import("../overlay/mods/mark-agents-unread/agent-state.js");
+  const rows = [{ address: "t1" }, { address: "other/t1" }];
+  assert.deepEqual(visibleAgents(rows, [shell]), [rows[1]]);
+  for (const term of [agent, { ...shell, foreground: null }, { ...shell, foreground: { ...shell.foreground, argv: ["zsh", "-ilc", "agy"] } }]) {
+    assert.deepEqual(visibleAgents(rows, [term]), rows);
   }
 });
