@@ -1,30 +1,22 @@
 # Herdr Workbench
 
-在 Herdr Desktop 里查看项目文档、恢复 Agent 会话、管理 Prompt、安排任务和审查代码。安装器将 29 个 Mod 和 `herdr-powertools` 布局装进已有的桌面应用。
+在 Herdr Desktop 中一站式完成**项目文档预览、HTML 实时渲染、跨 Agent 会话管理、Prompt 模板化、定时自动化、Git 差异审查与 Worktree 多 Agent 编排**。安装器将 29 个 Mod 与 `herdr-powertools` 布局无损装入现有桌面应用，现已全面支持 **macOS (Apple Silicon / Intel)** 与 **Windows 11 x64** 双端原生体验。
 
-[安装](#安装) · [五个工作区](#五个工作区) · [升级与恢复](#升级与恢复) · [版本下载](https://github.com/chiyan171/herdr-workbench/releases) · [三平台测试](https://github.com/chiyan171/herdr-workbench/actions/workflows/ci.yml)
+[安装](#安装) · [模块图文导览](#模块图文导览) · [双端默认快捷键](#双端默认快捷键) · [升级与恢复](#升级与恢复) · [变更日志](CHANGELOG.md) · [版本下载](https://github.com/chiyan171/herdr-workbench/releases) · [三平台 CI](https://github.com/chiyan171/herdr-workbench/actions/workflows/ci.yml)
 
-![工作台示意图，左侧选择项目和 Agent，中间阅读发布说明，右侧查看 Git 差异](docs/workbench.svg)
+![Herdr Workbench Windows 11 实机总览：左侧栏顶部常驻会话/Prompt/定时导航与 Spaces 工作区树，中间终端与右侧 Files 文件面板协同，右上角极简双图标与 Windows Fluent 窗控](docs/images/01-workbench-overview.png)
 
-*界面示意图使用虚构的 Atlas 项目和示例数据。实际界面随平台、布局和已安装工具变化。*
+*本文全部实机截图均采自 Windows 11 真实运行环境（虚构公开示例仓库 `atlas-workbench` / `nova-cli`，无任何个人或私有数据）。实际界面随系统主题、缩放与已安装工具自适应。*
+
+---
 
 ## 安装
 
-先安装并打开一次 [Herdr Desktop](https://herdr.dev/download/)。保存正在编辑的文件。准备 Node.js 24 LTS 和 Git。以下在线命令会执行公开仓库 `main` 的安装脚本。要审阅或固定版本，请下载 Release 的 Source code，解压后在项目根目录运行本地命令。
+先安装并打开一次 [Herdr Desktop](https://herdr.dev/download/)，确认已准备 **Node.js `>= 22.5`（推荐 24 LTS）** 与 **Git**。安装前请保存正在编辑的文件；如需先审阅或固定版本，请从 [Releases](https://github.com/chiyan171/herdr-workbench/releases) 下载对应版本的 Source code，解压后在项目根目录运行本地命令。
 
-### macOS
+### Windows 11 x86_64（正式完整支持）
 
-已安装 Homebrew 的新机器可自动安装依赖，包含 LibreOffice、Poppler、ripgrep 和 Git 平台工具。已有依赖时去掉 `-s -- --install-deps`。
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash -s -- --install-deps
-```
-
-按 `Cmd+Shift+L`，选择 **Power Tools**（`herdr-powertools`）。首次使用 Office 预览需要初始化转换器。可在本地源码目录运行 `bash install.sh --doctor` 查看缺少的工具。
-
-### Windows 11 x86_64
-
-在 PowerShell 5.1 或 7 中确认 `node.exe --version`（Node.js `>=22.5`）和 `git --version` 可用。无需配置 `sh.exe` 或 `bash.exe` 即可完整使用全部本地工作区；安装便携版 `ripgrep`、`poppler`、`gh` 可进一步获得 PDF 逐页渲染、极速检索与 PR 面板。
+无需安装 `sh.exe` 或 `bash.exe` 即可完整运行全部 29 个 Mod 与本地工作区（零 `sh` 文件树/检索/Git/Diff、原生 PowerShell 调度、Chrome/Edge HTML 实时预览、Fluent 窗控与原生快捷键自动映射）。可选安装便携版 `ripgrep`、`poppler`、`LibreOffice`、`gh` 以解锁 PDF/Office 高清逐页渲染与 PR 面板。
 
 ```powershell
 & ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.ps1')))
@@ -36,51 +28,151 @@ curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/inst
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-重启 Herdr 后按 `Ctrl+Shift+L` 或运行 `herdr-app do layout.switch --name herdr-powertools` 切换至 **Power Tools**。快捷键自动映射为 Windows 原生 `Ctrl+...` / `Alt+...`（如 `Ctrl+O` 跳转文件、`Ctrl+Shift+F` 全局搜索、`Ctrl+Shift+G` Git 面板、`Ctrl+Shift+P` 命令面板）。
+重启 Herdr 后按 `Ctrl+Shift+L` 或执行 `herdr-app.exe do layout.switch --name herdr-powertools` 切换至 **Power Tools**。
 
-| 能力 | macOS | Windows 11 x64 | Linux |
-|---|---|---|---|
-| 安装、升级、回滚、卸载 | Bash (`install.sh`) | PowerShell 5.1/7 (`install.ps1`) | Bash，实验支持 |
-| 本地 PDF、Office、HTML | DocView、WKWebView | DocView（Poppler + 内置 OOXML）、Chrome/Edge CDP 实时预览 | 依赖 Poppler 等本地工具 |
-| 文件树、搜索、快速跳转 | `rg` + 原生脚本 | `rg` + 零 `sh` Node 引擎（支持中文路径与大小写重命名） | `rg` + POSIX 脚本 |
-| 会话、Prompt、定时服务 | Node.js + LaunchAgent | Node.js（支持原生 PowerShell 任务与 `::1` 双栈防端口耗尽） | Node.js |
-| Git、Diff、Web 标注 | 完整支持 | 零 `sh` 本地 Git/Diff、Browser Annotator（远端 SSH 复用远端 POSIX） | 部分功能依赖桌面环境 |
+### macOS
 
-Windows 11 真机已完成 29/29 Mod 加载校验、`install.ps1` 全生命周期、中文路径、全格式 DocView（PDF/PPTX/DOCX/XLSX/CSV/PNG/SVG）、Chrome/Edge HTML 实时预览、本地 Git 面板、PowerShell 定时任务与四大守护进程单例稳定性验收。Linux 请先安装 Node.js、Bash、rsync、ripgrep 和 poppler-utils，再从源码运行 `bash install.sh`。
+已安装 Homebrew 的机器可自动补齐推荐依赖（LibreOffice、Poppler、ripgrep、`gh`、`glab`）；已有依赖时去掉 `-s -- --install-deps`：
 
-## 五个工作区
+```bash
+curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash -s -- --install-deps
+```
 
-| 入口 | 第一次可以这样使用 | 需要准备 |
-|---|---|---|
-| Files | 选择项目，打开 Docs，筛选 PDF 或演示文稿。用 Search 定位相关源码。 | SSH 项目先在 Herdr 连接远程机器 |
-| 会话 | 按项目筛选，搜索任务标题，选中历史记录继续工作。运行中和置顶会话优先显示。 | 对应 Agent CLI 和本机历史 |
-| Prompt | 从 25 条初始模板中选一条，填写变量，检查文本后发送。可导出 Markdown 或 JSON。 | 空库首次加载才初始化模板 |
-| 定时 | 先创建一次性检查，核对运行记录，再配置工作日和执行时段。 | 可运行的 Agent、工作目录和在线的调度服务 |
-| Git | 在仓库中选择变更，逐文件检查差异，生成并校对提交说明。 | PR / MR 分别需要已登录的 `gh` / `glab` |
+按 `Cmd+Shift+L` 选择 **Power Tools**（`herdr-powertools`）。可在源码目录执行 `bash install.sh --doctor` 检查本机工具链就绪状态。
+
+### 平台支持矩阵
+
+| 能力 | macOS | Windows 11 x64 | Linux（实验） |
+| :--- | :--- | :--- | :--- |
+| **安装 / 升级 / 回滚 / 卸载** | Bash (`install.sh`)，原子快照 | PowerShell 5.1/7 (`install.ps1`)，原子快照 | Bash (`install.sh`) |
+| **导航与窗口外观** | Codex 风格侧栏全局导航 + 纯图标右上角 | 同左 + 原生 Fluent 分隔线与红悬停窗控 | 同左 |
+| **文档与 HTML 预览** | DocView（Poppler + LibreOffice）、原生 `WKWebView` | DocView（Poppler + LibreOffice 提速模式 + 内置 OOXML）、Chrome/Edge CDP 实时预览 | 依赖 Poppler / LibreOffice |
+| **文件树、搜索、快速跳转** | `rg` + 原生脚本 | `rg` + 零 `sh` Node 引擎（支持中文路径、大小写重命名与回收站） | `rg` + POSIX 脚本 |
+| **会话、Prompt、定时调度** | Node.js + LaunchAgent | Node.js + 原生 PowerShell 调度 + `[::1]` 双栈防端口耗尽 | Node.js |
+| **Git、Diff、Worktree、SSH** | 完整支持 + 跨平台 SSH `--stdin` 流式传输 | 零 `sh` 本地 Git/Diff + 跨平台 SSH 目标环境自动判定 | 基础支持 |
+
+---
+
+## 模块图文导览
 
 ```mermaid
 flowchart LR
-  A[Files 阅读需求] --> B[会话 恢复项目上下文]
-  B --> C[Prompt 填写评审范围]
-  C --> D[Git 核对改动]
-  D --> E[定时 安排回归检查]
+  A["Files & DocView\n阅读需求与文档"] --> B["会话管理\n恢复或续接上下文"]
+  B --> C["Prompt 模板库\n填空参数一键发送"]
+  C --> D["Git & Diff\n逐行审查与提交"]
+  D --> E["定时任务 & Orchestrator\n自动化巡检与多 Agent 编排"]
   E --> B
 ```
 
-**数据边界**　安装器合并快捷键和设置，保留已有外观偏好。账号、SSH 连接和模型凭据由使用者在自己的机器配置。AI 提交生成会将变更上下文交给选择的 CLI，使用前确认仓库允许该模型处理相关代码。展示或反馈问题时，用虚构项目替换会话、路径和仓库信息，检查终端正文和截图边角。
+### 1. 全局工作台与 Codex 风格侧栏导航（Sidebar & Titlebar）
+
+- **全局入口常驻左侧栏**：`会话 | Prompt | 定时` 固定在 `Spaces` 上方，随侧栏宽度无缝切换 **展开三等分胶囊 / 紧凑纯图标 / 44px 极窄轨条** 三态；隐藏侧栏时自动回退到右上角，永不丢失入口。
+- **右上角极简双图标**：仅保留当前工作区高频检查器（`Files | Git`），释放大面积标题栏拖拽区；Windows 11 配原生 1px 竖分隔线与 Fluent 最小化/最大化/红悬停关闭按钮。
+- **左键宽屏、右键侧栏**：左键直达宽屏工作台标签，右键随时开关右侧抽屉面板，单帧响应不闪烁。
+
+![全局工作台：左侧全局导航与 Spaces 树、中间终端、右侧 Files 抽屉与 Windows Fluent 标题栏](docs/images/01-workbench-overview.png)
+
+---
+
+### 2. Files 统一文件树与 DocView 多格式预览（`file-explorer` / `file-editor` / `docview`）
+
+- **44 种格式即点即看**：覆盖 PDF、Word/PPT、Excel/CSV、Markdown、HTML 与多格式图片，Docs 标签页自动按类型聚合项目文档。
+- **零 `sh` 原生加速**：Windows 11 下文件浏览、中文路径检索、大小写重命名与回收站恢复全程原生 Node 执行；PDF 与 Office 由 Poppler + LibreOffice 后台高 DPI 渲染并缓存复开，底部一键 **`Ask agent`** 直接让当前 Agent 解读文档。
+
+![Files 与 DocView：高 DPI PDF 页面渲染、顶部快捷定位/外部打开工具栏与底部 Ask agent 按钮](docs/images/02-files-docview.png)
+
+---
+
+### 3. HTML 实时渲染预览与网页标注（`file-editor` / `web-viewer` / `browser-annotator`）
+
+- **所见即所得网页预览**：macOS 走原生 `WKWebView`，Windows 11 走 Chrome/Edge Headless CDP 双栈守护进程（兼容高权限终端），打开本地 HTML 报告、原型页或文档即刻实时渲染。
+- **可视化标注闭环**：配合 Browser Annotator 直接在页面框选问题区域、批注说明并生成结构化修复 Prompt 发给对应 Agent 终端。
+
+![HTML 实时渲染预览：Windows 11 Chrome/Edge CDP 在 Herdr 内实时渲染交互式 HTML 架构概览页](docs/images/03-html-preview.png)
+
+---
+
+### 4. 跨 Agent 会话管理（`session-manager` / `hopback`）
+
+- **统一索引全部 Agent 历史**：自动聚合 Claude Code、Codex、OpenCode、Antigravity、Pi 的本机与 SSH 会话，支持按当前项目或全部会话筛选、全文关键词检索、置顶与重命名。
+- **一键恢复与挂起释放**：右侧即时预览对话内容与元数据，支持将任意历史会话恢复到现有 Space 或新建独立 Space；长时空闲会话可按需挂起释放资源并跨重启原样恢复。
+
+![会话管理：左侧按 CLI 与项目筛选、中间置顶与时间线列表、右侧对话内容预览与指定 Space 一键恢复](docs/images/04-sessions.png)
+
+---
+
+### 5. Prompt 模板库（`prompt-manager`）
+
+- **结构化复用工程提示词**：内置场景分类、常用置顶、高频标签过滤与 25 条开箱模板，所有数据纯本地 JSON 持久化并支持无损 Markdown / JSON 双向导入导出。
+- **智能 `{{变量}}` 填空与双语变体**：自动提取正文中的 `{{module}}`、`{{platform}}` 等占位符生成填空表单，支持中英变体一键切换、复制或直接 **`⚡ 填入终端`** 发送。
+
+![Prompt 模板库：左侧场景分类与常用统计、中间模板卡片、右侧智能占位符填空表单与双语变体预览](docs/images/05-prompts.png)
+
+---
+
+### 6. 定时任务调度（`scheduler`）
+
+- **灵活调度策略**：支持工作日双时段、多时刻、固定间隔、一次性定时与标准 5 段 Cron；支持前置条件检查（precheck）、防并发重叠（skip/queue）与漏跑宽限窗口。
+- **双端原生后台执行**：Windows 11 原生驱动 PowerShell 与各类 Agent CLI，macOS 支持 LaunchAgent 开机常驻；右侧实时查看下 3 次触发时间、手动立即运行与历史执行结果日志。
+
+![定时任务：多任务列表、调度规则详情、下次触发预告、立即运行操作条与通过执行日志](docs/images/06-scheduler.png)
+
+---
+
+### 7. Git 变更审查与语法高亮 Diff（`git-panel` / `git-diff`）
+
+- **零 `sh` 本地工作区审查**：左侧展示提交图谱与分支，右侧展示已暂存 / 未暂存变更与 AI 提交说明生成，支持逐文件与逐代码块（Hunk）暂存或撤销。
+- **语法高亮差异对比**：内置 Unified 与 Side-by-Side 两种视图，支持行内词级高亮、自动换行、快捷键 `J/K` 切文件与审阅标记，并集成 GitHub PR（`gh`）与 GitLab MR（`glab`）工作台。
+
+![Git 面板与 Diff 对比：左侧提交历史图谱与分支、中间变更文件列表、右侧语法高亮红绿行级差异视图](docs/images/07-git-diff.png)
+
+---
+
+### 8. `+` 新建菜单与 Agent 编排器（`workbench-new-menu` / `agent-orchestrator`）
+
+- **去重且防覆写的 `+` 菜单**：`workbench-new-menu` 不与 Herdr 内置 `new-menu` 冲突（冷重启/升级永不丢失），完整复用 Herdr 原生 `Start an agent`（按本机/SSH 自动探测与 `1–9` 快捷键），补充 `打开网页 / URL…` 与 `New worktree (+ Agent)…`，弹窗高度精确贴合内容零留白。
+- **多 Agent 编排三件套**：
+  - **隔离 Worktree Space**：输入分支名或 PR/MR 编号一键创建独立 Worktree 并自动拉起指定 Agent，关闭时自动检测未提交改动、锁与未合并分支防误删。
+  - **1-RTT Handoff & Prompt Queue**：一键采集终端上下文与 Git 摘要交接给已有或新开 Agent；终端忙碌/阻塞时指令自动 FIFO 安全排队。
+  - **Agent Launch Profiles**：通过命令面板（`Ctrl+Shift+P` / `Cmd+Shift+P` → `Agent Launch Profiles`）管理自定义模型、CLI 参数与环境变量预设，自动按本机与远端 SSH 平台切换 PowerShell / POSIX 环境变量注入。
+
+![+ 新建菜单：无重复 Agent 入口、包含打开网页与 New worktree (+ Agent) 入口，弹窗紧贴内容](docs/images/08-new-menu.png)
+
+| 新建隔离 Worktree Space（自动拉起自定义 Profile） | Agent Launch Profiles（命令面板统一管理预设） |
+| :---: | :---: |
+| ![新建隔离 Worktree Space 弹窗：支持分支/PR/MR 来源、完整可滚动 Profile 列表与默认项置顶](docs/images/09-worktree-agent.png) | ![Agent Launch Profiles 弹窗：管理模型参数与环境变量预设，支持一键启动、设默认、编辑与删除](docs/images/10-launch-profiles.png) |
+
+---
+
+## 双端默认快捷键
+
+| 场景 | macOS | Windows 11 | 功能 |
+| :--- | :--- | :--- | :--- |
+| **切换布局** | `Cmd+Shift+L` | `Ctrl+Shift+L` | 切换 `herdr-powertools` 布局 |
+| **命令面板** | `Cmd+Shift+P` | `Ctrl+Shift+P` | 打开命令面板（含 `Agent Launch Profiles`） |
+| **工作台宽屏标签** | `Ctrl+Cmd+G/S/K/T/B` | `Ctrl+Alt+G/S/K/T/B` | 独立宽屏 Git / 会话 / Prompt / 定时 / 网页 |
+| **右侧抽屉面板** | `Cmd+Shift+G/S/K/T/B` | `Ctrl+Shift+G/S` · `Alt+Shift+K/T/B` | 开关右侧 Git / 会话 / Prompt / 定时 / 网页面板 |
+| **会话极速检索** | `Cmd+Shift+R` / `Cmd+Shift+.` | `Ctrl+Shift+R` / `Ctrl+Shift+.` | Hopback 全文搜索 / 秒续当前目录最新会话 |
+| **文件与全局搜索** | `Cmd+O` / `Cmd+Shift+F` | `Ctrl+O` / `Ctrl+Shift+F` | Go to File / 全项目搜索替换（`F4` / `Shift+F4`） |
+| **编辑器操作** | `Cmd+S` / `Cmd+Shift+V` / `Cmd+\` | `Ctrl+S` / `Ctrl+Shift+V` / `Ctrl+\` | 保存 / 预览切换 / 左右分栏 |
+| **导航与实用工具** | `Cmd+Shift+←/→` · `Cmd+Shift+H/U` · `Alt+Q` | `Ctrl+Alt+←/→` · `Ctrl+Shift+H/U` · `Alt+Q` | 历史前后退 / 隐私脱敏 / Agent 用量 / Quick Actions |
+
+---
 
 ## 升级与恢复
 
-重新执行安装命令可升级。运行前保存工作，安装器会建立恢复快照。下表命令在解压后的源码目录执行，每次选一项。自定义安装目录请在每次操作时传相同的 `--target` 或 `-Target`。
+重新执行安装命令即可无损升级，安装器会自动合并设置与快捷键（保留个人外观与自定义键位）并生成恢复快照。以下命令在源码目录执行，若使用自定义目录请始终传入相同的 `--target` 或 `-Target`：
 
-| 操作 | Bash | PowerShell |
-|---|---|---|
-| 查看安装计划 | `bash install.sh --dry-run` | `./install.ps1 -DryRun` |
-| 安装或升级 | `bash install.sh` | `./install.ps1` |
-| 恢复至上一次安装前 | `bash install.sh --rollback` | `./install.ps1 -Rollback` |
-| 卸载并保留个人数据 | `bash install.sh --uninstall` | `./install.ps1 -Uninstall` |
+| 操作 | macOS / Linux (`Bash`) | Windows 11 (`PowerShell`) |
+| :--- | :--- | :--- |
+| 查看安装计划 | `bash install.sh --dry-run` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun` |
+| 安装或升级 | `bash install.sh` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` |
+| 回滚至上次安装前 | `bash install.sh --rollback` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Rollback` |
+| 卸载（保留个人数据） | `bash install.sh --uninstall` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall` |
 
-恢复后重启 Herdr。若找不到布局，核对 `HERDR_APP_HOME` 与安装器输出的目标目录。若找不到 Agent，先在同一环境确认该 CLI 能独立启动。预览耗时取决于文件大小、缓存、转换器和 SSH 链路。实测样例见[性能记录](FILES-DECISIONS.md)。
+**数据边界**：账号、SSH 连接与模型凭据均由使用者在本机独立配置；AI 提交生成会将变更上下文发送给所选 CLI，请确认仓库合规。本地守护进程仅监听回环地址并采用随机 Bearer Token 鉴权。性能实测样例见 [性能记录](FILES-DECISIONS.md)。
+
+---
 
 ## 支持的文档格式（44 种扩展名，6 大分类）
 
@@ -102,39 +194,27 @@ flowchart LR
 | **Hopback** | 2 | MIT | `hopback`、`hopback-continue` |
 | **Session / Prompt / Scheduler / Browser / Orchestrator（自研）** | 6 | Apache-2.0 | `session-manager`、`prompt-manager`、`scheduler`、`browser-annotator`、`web-viewer`、`agent-orchestrator` |
 
-## macOS 默认快捷键
-
-| 场景 | 快捷键 | 功能 |
-| :--- | :--- | :--- |
-| **退出与挂起** | `Cmd+Q` / 会话管理 `⏸ 挂起 / ▶ 恢复` | Herdr 默认关闭窗口保后台常驻 / 按需一键挂起释放 Agent 并跨重启原样恢复 |
-| **工作台标签** | `Ctrl+Cmd+G` / `Ctrl+Cmd+S` / `Ctrl+Cmd+K` / `Ctrl+Cmd+T` / `Ctrl+Cmd+B` | 独立顶层 Git / 会话 / Prompt 库 / 定时任务 / 网页标注标签 |
-| **侧栏面板** | `Cmd+Shift+G` / `Cmd+Shift+S` / `Cmd+Shift+K` / `Cmd+Shift+T` / `Cmd+Shift+B` | 右侧 Git / 会话 / Prompt 库 / 定时任务 / 网页标注面板 |
-| **会话检索** | `Cmd+Shift+R` / `Cmd+Shift+.` | Hopback 全文搜索 / 秒续当前目录最新会话 |
-| **文件与搜索** | `Cmd+O` / `Cmd+Shift+F` | Go to File / 全项目搜索替换（`F4` / `Shift+F4`） |
-| **编辑器** | `Cmd+S` / `Cmd+Shift+V` / `Cmd+\` | 保存 / Markdown 预览 / 左右分栏 |
-| **导航与工具** | `Cmd+Shift+Left/Right` / `Cmd+Shift+H` / `Cmd+Shift+U` / `Alt+Q` | 历史前后退 / 隐私脱敏 / Agent 用量 / Quick Actions |
-
 ## 外部依赖（详见 [`manifest.json`](./manifest.json)）
 
 | 工具 | 级别 | 用途 |
 | :--- | :---: | :--- |
-| **`node` (>= 22.5)** | 必需 | 渲染/索引/定时/标注守护进程与内置 `node:sqlite` |
+| **`node` (>= 22.5)** | 必需 | 渲染 / 索引 / 定时 / 标注守护进程与内置 `node:sqlite` |
 | **`ripgrep` (`rg`)** | 推荐 | Docs 索引、Go to File、Project Search |
-| **`terminal-browser`** | 可选 | 内置浏览器降级兜底（macOS 默认使用原生 `WKWebView`；缺失自动降级系统默认浏览器） |
-| **`libreoffice` (`soffice`)** + **`poppler` (`pdftoppm`)** | 推荐 | Office / PDF 高清直出预览 |
+| **`libreoffice` (`soffice`)** + **`poppler` (`pdftoppm`)** | 推荐 | Office / PDF 高清逐页预览（DocView） |
 | **`gh` / `glab`** | 推荐 | GitHub PR / GitLab MR 工作台 |
+| **`terminal-browser`** | 可选 | 内置浏览器降级兜底（macOS 默认 `WKWebView`，Windows 默认 Chrome/Edge CDP，缺失自动降级系统浏览器） |
 | **`sips` / `imagemagick`** | 可选 | `heic / avif / ico / tiff` 转码预览 |
 | **`hopback` (`hb`)** | 可选 | 跨 Agent 会话搜索与恢复兜底 |
 
 ## 校验与日常维护
 
-所有架构约束、跨 Mod 共享助手字节一致性、GPUI 布局/性能规则与隐私红线均由 CI 机械强校验（`.github/workflows/ci.yml`）：
+所有架构约束、Mod 命名防冲突（`LINT-MOD-2`）、资产完整性（`LINT-ASSET-1`）、跨 Mod 共享助手字节一致性（`LINT-RC2`）、性能门禁与隐私红线均由 CI 机械强校验（`.github/workflows/ci.yml`）：
 
 ```bash
-node scripts/check-privacy.mjs          # 隐私/密钥扫描门禁
-node scripts/lint-invariants.mjs        # 静态不变量与性能门禁
-node --test --test-concurrency=4 tests/*.test.mjs   # 全部性质、模糊与契约测试
-bash scripts/sync-from-local.sh         # 从 ~/.config/herdr-app 脱敏回同步
+node scripts/check-privacy.mjs                    # 隐私 / 密钥扫描门禁
+node scripts/lint-invariants.mjs                  # 静态不变量、防冲突与性能门禁
+node --test --test-concurrency=4 tests/*.test.mjs # 全部 460 项属性、模糊与契约测试
+bash install.sh --doctor                          # 本机依赖与运行状态体检
 ```
 
 ## 开源协议
