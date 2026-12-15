@@ -339,3 +339,26 @@ export function shouldShowWideFilesPanel({ wideTreeMap, space, selectedTabId, pa
   if (!wideTreeMap[space.id]) return false;
   return findToolTab("editor", space, panesByTab, fileTabs, toolTabs) === selectedTabId;
 }
+
+// D1 (Codex-style): workspace-scoped inspectors (Files, Git) stay at top-right as pure icons;
+// global tools (sessions, prompts, scheduler) live at the top of the left sidebar and only
+// fall back to top-right while the left sidebar is hidden so they are never unreachable.
+export function resolveTopRightTools({
+  enabled = [],
+  git = false,
+  hasSessions = false,
+  hasPrompts = false,
+  hasScheduler = false,
+  sidebarHidden = false,
+} = {}) {
+  const list = Array.isArray(enabled) ? enabled : [];
+  const tools = [];
+  if (sidebarHidden) {
+    if (hasSessions) tools.push("sessions");
+    if (hasPrompts) tools.push("prompts");
+    if (hasScheduler) tools.push("scheduler");
+  }
+  if (list.includes("files")) tools.push("files");
+  if (list.includes("changes")) tools.push(git ? "git" : "changes");
+  return tools;
+}

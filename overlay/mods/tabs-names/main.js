@@ -56,10 +56,8 @@ function savedPanels() {
   return {};
 }
 
-// names: each toolbar button's width with its label (its padding, icon, gap and text at 12.5 px),
-// and with only its icon, so the squeeze makes room for Power Tools' extra buttons.
-const TOOL_WIDTH = { editor: 71, files: 64, sessions: 68, prompts: 74, scheduler: 68, git: 54, changes: 86 };
-const TOOL_ICON_WIDTH = 32;
+// names: icon-only top-right workspace inspector slot width (28px button + 3px gap).
+const TOOL_ICON_WIDTH = 31;
 // names: how far (px at zoom 1) the pointer moves with a tab held before it is a drag, so a plain
 // click draws nothing new; and how a dragged tab and the place it would land look.
 const DRAG_FROM = 4;
@@ -579,29 +577,28 @@ export default class Tabs extends View {
       ...(hasBrowser && !enabled.includes("browser") ? ["browser"] : []),
     ];
     const git = findNode(body, "changes")?.content?.mod === "git-panel";
-    const tools = [
-      enabled.includes("files") && "files",
-      hasSessions && "sessions",
-      hasPrompts && "prompts",
-      hasScheduler && "scheduler",
-      enabled.includes("changes") && (git ? "git" : "changes"),
-    ].filter(Boolean);
+    const tools = tabTools.resolveTopRightTools({
+      enabled,
+      git,
+      hasSessions,
+      hasPrompts,
+      hasScheduler,
+      sidebarHidden: Boolean(sidebar?.hidden),
+    });
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
-    const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;
+    const fullDivider = w?.buttons && tools.length > 0 ? 17 : 0;
+    const fullCaptions = w?.buttons ? 3 * (windows ? 34 : 22) + 2 * (windows ? 2 : 8) + fullDivider : 0;
     const restore = sidebar?.hidden ? 28 : 0;
-    const compact = rowWidth - Math.max(11, lightsPadding) - 12 - captions - restore - 28 < 90;
+    const compact = rowWidth - Math.max(11, lightsPadding) - 12 - fullCaptions - restore - 28 < 90;
     const left = Math.max(compact ? 4 : 11, lightsPadding);
     const right = compact ? 4 : 12;
-    const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
+    const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 + (tools.length > 0 ? 9 : 0) : fullCaptions;
     const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
-    // Keep room for the active tab before giving any of it to the panels.
-    // names: the widths are Power Tools' buttons (see TOOL_WIDTH), not only Files and Changes.
-    const panelWidths = tools.reduce((sum, tool) => sum + TOOL_WIDTH[tool], 0);
+    // Keep room for the active tab before giving any of it to the right-side inspector icons.
     const iconWidths = tools.length * TOOL_ICON_WIDTH;
-    const panelLabels = tabRoom >= 110 + panelWidths;
-    const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
-    const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
+    const panelIcons = tabRoom >= 110 + iconWidths;
+    const tabWidth = tabRoom - (panelIcons ? iconWidths : 0);
     const narrowTab = tabWidth < 145;
 
     const stop = (_e, cx) => cx.stop_propagation();
@@ -709,12 +706,13 @@ export default class Tabs extends View {
     } else {
       this._autoHideKey = null;
     }
-    // names: Editor toggles a pane, while Files, Search and Git switch the side panel through togglePanel().
-    const toolButton = (id, label, icon, on, click, tip) => h_flex().id(id).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
-      .accessibility_label(label).when(Boolean(tip) || !panelLabels, el => el.tooltip(tip ?? label))
-      .text_size(12.5).when(on, el => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
-      .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-      .on_click(click).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
+    // names: Codex-style top-right pure icons (Files, Git; plus hidden-sidebar fallback for global tools).
+    const toolButton = (id, label, icon, on, click, tip, wideActive = false) => h_flex().id(id).size(28).flex_none()
+      .items_center().justify_center().rounded(6).cursor_pointer()
+      .accessibility_label(label).tooltip(tip ?? label)
+      .when(on, el => el.bg(t.selected)).text_color(wideActive ? t.accent : on ? t.foreground : t.muted)
+      .hover(s => s.bg(t.hover).text_color(wideActive ? t.accent : t.foreground)).on_mouse_down("left", stop)
+      .on_click(click).child(svg(icon).size(15));
     const panelButton = (id, label, icon) => {
       const wideKind = tabTools.PANEL_TO_WIDE_KIND[id] ?? null;
       const wideTabId = wideKind && space ? tabTools.findToolTab(wideKind, space, panesByTab, fileTabs, toolTabs) : null;
@@ -726,10 +724,20 @@ export default class Tabs extends View {
         : wideTabId
           ? `${label} · 切换至已打开的宽屏标签`
           : label;
-      return toolButton(`panel-${id}`, label, icon, on, (_e, cx) => this.togglePanel(id, cx), tip);
+      return toolButton(`panel-${id}`, label, icon, on, (_e, cx) => this.togglePanel(id, cx), tip, wideActive);
     };
-    const windowIcon = name => svg(`mods/tabs-names/win-${name}.svg`).size(windows && !compact ? 16 : 14);
-    const captionSize = compact ? 20 : windows ? 28 : 22;
+    const windowIcon = name => svg(`mods/tabs-names/win-${name}.svg`).size(windows && !compact ? 15 : 14);
+    const captionBtn = (id, icon, label, action, danger = false) => {
+      const el = div().id(id).flex_none().flex().items_center().justify_center().cursor_pointer()
+        .accessibility_label(label).tooltip(label).on_mouse_down("left", stop).on_click(action).child(icon);
+      if (windows) {
+        return el.w(compact ? 20 : 34).h(compact ? 20 : 28).rounded(6).text_color(t.muted)
+          .hover(s => danger ? s.bg("#c42b1c").text_color("#ffffff") : s.bg(t.hover).text_color(t.foreground));
+      }
+      const size = compact ? 20 : 22;
+      return el.size(size).rounded(size / 2).bg(t.raised).text_color(t.muted)
+        .hover(s => s.bg(t.hover).text_color(t.foreground));
+    };
     return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)
       .on_size_change(({ width }, cx) => {
         if (width === this.rowWidth) return;
@@ -774,17 +782,20 @@ export default class Tabs extends View {
         .when(shown.length > 0, el => el.child(Scrollbar.horizontal("tab-scroll").viewport_from_layout().absolute().top(6).left(0).right(0).h(9))))
       .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
-      .child(div().flex_1())
+      .child(div().flex_1().min_w(compact ? 4 : 16))
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
-        // names: Unified 5-pillar sidebar toggles (Files | 会话 | Prompt | 定时 | Git); each panel expands to wide tab via ↗ 宽屏.
-        .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
-        .when(panelIcons && hasSessions, el => el.child(panelButton("sessions", "会话", "mods/session-manager/sessions.svg")))
-        .when(panelIcons && hasPrompts, el => el.child(panelButton("prompts", "Prompt", "mods/prompt-manager/prompts.svg")))
-        .when(panelIcons && hasScheduler, el => el.child(panelButton("scheduler", "定时", "mods/scheduler/scheduler.svg")))
-        .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", git ? "Git" : "Changes", "mods/changes/changes.svg")))
-        .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
-          .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
-          .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))
-          .child(button("close-window", windowIcon("close"), "Close window", () => run("window.close"), !windows, captionSize)))));
+        // D1: workspace inspectors (Files, Git) stay at top-right as crisp pure icons;
+        // global tools (会话, Prompt, 定时) live in left sidebar and fall back here only when sidebar is hidden.
+        .when(panelIcons && tools.length > 0, el => el.child(h_flex().gap(3).items_center()
+          .when(tools.includes("sessions"), g => g.child(panelButton("sessions", "会话", "mods/session-manager/sessions.svg")))
+          .when(tools.includes("prompts"), g => g.child(panelButton("prompts", "Prompt", "mods/prompt-manager/prompts.svg")))
+          .when(tools.includes("scheduler"), g => g.child(panelButton("scheduler", "定时", "mods/scheduler/scheduler.svg")))
+          .when(tools.includes("files"), g => g.child(panelButton("files", "Files · 文件树与预览", "mods/files/file.svg")))
+          .when(tools.includes("git") || tools.includes("changes"), g => g.child(panelButton("changes", git ? "Git · 变更与提交" : "Changes", "mods/changes/changes.svg")))))
+        .when(w?.buttons && panelIcons && tools.length > 0, el => el.child(div().id("titlebar-caption-divider").mx(compact ? 4 : 8).w(1).h(14).flex_none().bg(t.border)))
+        .when(w?.buttons, el => el.child(h_flex().gap(compact ? 4 : windows ? 2 : 8).flex_none().items_center()
+          .child(captionBtn("minimize", windowIcon("min"), "Minimize", () => run("window.minimize")))
+          .child(captionBtn("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize")))
+          .child(captionBtn("close-window", windowIcon("close"), "Close window", () => run("window.close"), true)))));
   }
 }

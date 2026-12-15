@@ -30,6 +30,7 @@ import Menu, { naming, openMenu } from "./menu.js";
 import Naming from "./naming.js";
 import * as names from "./names.js";
 import { PALETTE, DEFAULT_COLOR, lettersOn, markFill } from "./colors.js";
+import { computeGlobalNavMode, resolveGlobalNavItems, resolveGlobalNavCommand } from "./global-nav.js";
 
 const MOD = "spaces-sidebar";
 const machineOf = model.machineOf;
@@ -1316,6 +1317,59 @@ export default class Spaces extends View {
       .child(svg(`mods/workspace-chrome/${glyph}.svg`).size(15).flex_none());
   }
 
+  // Global nav strip (会话 / Prompt / 定时) anchored at top of left sidebar (Codex-style):
+  // - expanded (>=220px): crisp single-row 3-pill strip (~34px tall)
+  // - compact (160..219px): single-row centered icon pills
+  // - rail (<160px): stacked centered rail cells matching Spaces icons
+  globalNav(t, width, root, sp) {
+    const activeSpace = sp.find((p) => p.active) ?? null;
+    const items = resolveGlobalNavItems({
+      root,
+      activeSpace,
+      allPanes: panes(),
+      toolTabs: shared("herdr.toolTabs"),
+    });
+    if (items.length === 0) return null;
+    const mode = computeGlobalNavMode(width);
+    const stop = (_e, cx) => cx.stop_propagation();
+    const activate = (item, btn) => {
+      const cmd = resolveGlobalNavCommand(item, btn);
+      if (cmd) run(cmd);
+    };
+
+    if (mode === "rail") {
+      return v_flex().id("sidebar-global-nav").flex_none().items_center().gap(2).pt(2).pb(5).mb(2)
+        .children(items.map((item) => railCell(h_flex().id(`global-nav-${item.id}`).relative()
+          .w(RAIL_CELL).h(26).rounded(6).justify_center().items_center().cursor_pointer()
+          .when(item.active, (el) => el.bg(t.selected))
+          .text_color(item.wideActive ? t.accent : item.active ? t.foreground : t.muted)
+          .hover((s) => s.bg(t.hover).text_color(item.wideActive ? t.accent : t.foreground))
+          .accessibility_label(item.label).tooltip(item.tip)
+          .on_mouse_down("left", stop).on_click(() => activate(item, "left"))
+          .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); activate(item, "right"); })
+          .child(svg(item.icon).size(14).flex_none())
+          .when(item.bgOpen, (el) => el.child(div().absolute().top(3).right(3).size(4).rounded(2).bg(t.accent))))))
+        .child(div().mt(3).w(20).h(1).bg(t.border));
+    }
+
+    const showLabel = mode === "expanded";
+    return div().id("sidebar-global-nav").flex_none().px(8).pt(1).pb(6).mb(2).border_b(1).border_color(t.border)
+      .child(h_flex().w_full().gap(3).items_center()
+        .children(items.map((item) => h_flex().id(`global-nav-${item.id}`).relative()
+          .h(28).flex_1().min_w(0).px(showLabel ? 4 : 0).gap(4).rounded(7)
+          .justify_center().items_center().cursor_pointer().text_size(11.8)
+          .when(item.active, (el) => el.bg(t.selected).font_medium())
+          .text_color(item.active ? t.foreground : t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .accessibility_label(item.label).tooltip(item.tip)
+          .on_mouse_down("left", stop).on_click(() => activate(item, "left"))
+          .on_mouse_down("right", (e, cx) => { cx.stop_propagation(); activate(item, "right"); })
+          .child(svg(item.icon).size(13.5).flex_none()
+            .when(item.wideActive, (el) => el.text_color(t.accent)))
+          .when(showLabel, (el) => el.child(div().min_w(0).truncate().line_height("14px").child(item.label)))
+          .when(item.bgOpen, (el) => el.child(div().size(4).rounded(2).flex_none().bg(t.accent))))));
+  }
+
   render(cx) {
     if (this.other) return this.other.render();
     this.visibleAgents = visibleAgents(agents(), terminals());
@@ -1362,9 +1416,12 @@ export default class Spaces extends View {
       });
     }
     const t = theme();
-    const collapsed = narrow();
+    const root = layout();
+    const sbWidth = find(root, "sidebar")?.size?.px ?? Infinity;
+    const collapsed = sbWidth < 160;
     const sp = spaces();
     this.assignColors(sp);
+    const navStrip = this.globalNav(t, sbWidth, root, sp);
     const list = this.grouped(t, collapsed);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;
@@ -1375,6 +1432,7 @@ export default class Spaces extends View {
     }
     // Sheet-side's heading: "Spaces", then this mod's New folder, then New space.
     return v_flex().size_full().min_h(0).text_size(13)
+      .when(Boolean(navStrip), (el) => el.child(navStrip))
       .child(h_flex().id("spaces-head").h(30).flex_none().mt(1).mx(collapsed ? 0 : 8).px(collapsed ? 0 : 8).items_center().justify_between()
         .text_size(11.5).font_medium().text_color(t.dim)
         .on_mouse_down("right", () => this.menu("root"))

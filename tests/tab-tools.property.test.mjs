@@ -21,7 +21,14 @@ import {
   claimPendingTab,
   isStandaloneGitVisible,
   computeRelativePath,
+  resolveTopRightTools,
 } from "../overlay/mods/tabs-names/tab-tools.js";
+import {
+  GLOBAL_NAV_SPECS,
+  computeGlobalNavMode,
+  resolveGlobalNavItems,
+  resolveGlobalNavCommand,
+} from "../overlay/mods/spaces-sidebar/global-nav.js";
 
 function makeRng(seed) {
   let a = seed >>> 0;
@@ -431,5 +438,100 @@ test("TT14 [I-DOCK-CONTRACTS]: all 5 standalone modules expose dock-* buttons an
     ["overlay/mods/browser-annotator/main.js", "tabs-names.dock-browser"],
   ]) {
     assert.ok(read(file).includes(cmd), `${file} must wire ${cmd}`);
+  }
+});
+
+// TT15: D1 Codex-style top-right inspector isolation + hidden-sidebar fallback + Windows caption divider/red-close
+test("TT15 [D1-TOP-RIGHT]: top-right keeps only Files/Git while sidebar visible and restores global tools only when sidebar hidden", () => {
+  assert.deepEqual(
+    resolveTopRightTools({ enabled: ["files", "changes"], git: true, hasSessions: true, hasPrompts: true, hasScheduler: true, sidebarHidden: false }),
+    ["files", "git"],
+  );
+  assert.deepEqual(
+    resolveTopRightTools({ enabled: ["files", "changes"], git: false, hasSessions: true, hasPrompts: true, hasScheduler: true, sidebarHidden: false }),
+    ["files", "changes"],
+  );
+  // When sidebar is completely hidden, global tools MUST fall back to top-right so nothing is unreachable
+  assert.deepEqual(
+    resolveTopRightTools({ enabled: ["files", "changes"], git: true, hasSessions: true, hasPrompts: true, hasScheduler: true, sidebarHidden: true }),
+    ["sessions", "prompts", "scheduler", "files", "git"],
+  );
+  assert.deepEqual(
+    resolveTopRightTools({ enabled: ["files"], git: true, hasSessions: false, hasPrompts: true, hasScheduler: false, sidebarHidden: true }),
+    ["prompts", "files"],
+  );
+
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const tabsMain = fs.readFileSync(path.join(root, "overlay/mods/tabs-names/main.js"), "utf8");
+  assert.match(tabsMain, /tabTools\.resolveTopRightTools\(/);
+  assert.match(tabsMain, /titlebar-caption-divider/);
+  assert.match(tabsMain, /#c42b1c/, "Windows close caption button must apply Fluent red hover");
+});
+
+// TT16: D1 Codex-style left-sidebar global navigation responsive modes, active states & left/right click semantics
+test("TT16 [D1-SIDEBAR-NAV]: left sidebar global nav adapts across rail/compact/expanded and enforces click/right-click contracts", () => {
+  assert.equal(computeGlobalNavMode(44), "rail");
+  assert.equal(computeGlobalNavMode(76), "rail");
+  assert.equal(computeGlobalNavMode(159), "rail");
+  assert.equal(computeGlobalNavMode(160), "compact");
+  assert.equal(computeGlobalNavMode(219), "compact");
+  assert.equal(computeGlobalNavMode(220), "expanded");
+  assert.equal(computeGlobalNavMode(268), "expanded");
+  assert.equal(computeGlobalNavMode(undefined), "expanded");
+
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  for (const spec of GLOBAL_NAV_SPECS) {
+    assert.ok(fs.existsSync(path.join(root, "overlay", spec.icon)), `Missing global nav icon: overlay/${spec.icon}`);
+  }
+
+  const makeRoot = (panelHidden, activeChild) => ({
+    id: "root",
+    children: [{
+      id: "panel",
+      hidden: panelHidden,
+      children: [{
+        id: "panel-body",
+        active: activeChild,
+        children: [
+          { id: "sessions", content: { mod: "session-manager" } },
+          { id: "prompts", content: { mod: "prompt-manager" } },
+          { id: "scheduler", content: { mod: "scheduler" } },
+        ],
+      }],
+    }],
+  });
+
+  const rng = makeRng(20261215);
+  for (let i = 0; i < 100; i++) {
+    const docked = rng() < 0.4 ? GLOBAL_NAV_SPECS[Math.floor(rng() * 3)].id : null;
+    const wideIdx = rng() < 0.5 ? Math.floor(rng() * 3) : -1;
+    const wideActive = wideIdx >= 0 && rng() < 0.5;
+    const tabs = [{ id: "t-term", name: "zsh", active: !wideActive }];
+    const allPanes = [{ pane: "p-term", tab: "t-term", terminal: "term1" }];
+    if (wideIdx >= 0) {
+      const sp = GLOBAL_NAV_SPECS[wideIdx];
+      tabs.push({ id: "t-wide", name: sp.tabName, active: wideActive });
+      allPanes.push({ pane: "p-wide", tab: "t-wide", mod: sp.mod });
+    }
+    const items = resolveGlobalNavItems({
+      root: makeRoot(!docked, docked ?? "files"),
+      activeSpace: { id: "s1", tabs },
+      allPanes,
+      toolTabs: {},
+    });
+    assert.equal(items.length, 3);
+    for (let j = 0; j < items.length; j++) {
+      const it = items[j];
+      const expectPanelOn = docked === it.id;
+      const expectWide = wideIdx === j;
+      assert.equal(it.panelOn, expectPanelOn);
+      assert.equal(it.wideActive, expectWide && wideActive);
+      assert.equal(it.bgOpen, expectWide && !wideActive);
+      assert.equal(it.active, expectPanelOn || (expectWide && wideActive));
+      // Right click ALWAYS toggles right sidebar drawer
+      assert.equal(resolveGlobalNavCommand(it, "right"), it.togglePanelCmd);
+      // Left click closes sidebar if currently docked open, otherwise toggles wide workspace tab
+      assert.equal(resolveGlobalNavCommand(it, "left"), expectPanelOn ? it.togglePanelCmd : it.toggleWideCmd);
+    }
   }
 });
