@@ -2,7 +2,8 @@
 // Preserves file mode, owner, and symlinks by replacing content in-place after verifying expected SHA-256.
 import { createHash } from "crypto";
 import { mkdir, unlink, writeFile } from "fs/promises";
-import { appHome, exec } from "herdr";
+import { appHome, exec, home, window as app } from "herdr";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
 
 const PIECE = 30000;
 const TIMEOUT = 60000;
@@ -93,17 +94,23 @@ export async function write(path, on, text, expected) {
   try {
     await mkdir(tmpDir, { recursive: true });
     await writeFile(localTmp, text, "utf8");
-    const r = await exec("sh", [
-      "-c",
-      'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 98; exec "$HC" exec --on "$1" --timeout 55 -- sh -c "$2" herdr-put "$3" "$4" "$5" < "$6"',
-      "remote-put",
-      on,
-      REMOTE_PUT,
-      path,
-      beside,
-      expHash,
-      localTmp,
-    ], { timeout: TIMEOUT });
+    const r = isWinPlatform(app()?.platform)
+      ? await (async () => {
+        const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
+        if (!node) return { code: 98, stdout: "", stderr: "Node.js not found" };
+        return exec(node, [`${appHome()}/mods/file-editor/hc-stream.mjs`, "put", on, path, beside, expHash, localTmp], { timeout: TIMEOUT });
+      })()
+      : await exec("sh", [
+        "-c",
+        'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 98; exec "$HC" exec --stdin --on "$1" --timeout 55 -- sh -c "$2" herdr-put "$3" "$4" "$5" < "$6"',
+        "remote-put",
+        on,
+        REMOTE_PUT,
+        path,
+        beside,
+        expHash,
+        localTmp,
+      ], { timeout: TIMEOUT });
     if (r.code === 0) return;
     if (r.code === 17) throw new Stale();
     if (r.code === 98) return await writeChunkedFallback(path, on, text, expected);

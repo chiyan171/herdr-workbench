@@ -1,6 +1,7 @@
 // Find spaces whose live terminals are in a checkout of the chosen local branch.
 // A space's original folder and a terminal's reported branch can both be stale.
-import { exec, panes, spaces } from "herdr";
+import { exec, panes, spaces, window as app } from "herdr";
+import { isWinPlatform, normSlash } from "./platform-runtime.js";
 
 // One call on the repository's machine. Compare Git's common directories by identity:
 // linked worktrees and symlinked paths match, independent clones and nested repos do not.
@@ -36,9 +37,25 @@ function candidates(on, spaceId) {
 export async function find({ root, on, branch, space }) {
   const dirs = [...new Set(candidates(on, space).map(({ p }) => p.cwd))];
   if (!dirs.length) return [];
-  const r = await exec("sh", ["-c", FIND, "checkouts", `refs/heads/${branch}`, ...dirs], { cwd: root, on });
-  if (r.code !== 0) throw new Error(r.stderr.trim() || "Could not read the branch’s checkouts.");
-  const matches = new Set(r.stdout.trim().split(/\s+/).filter(Boolean).map((i) => dirs[Number(i)]));
+  let matches;
+  if (!on && isWinPlatform(app()?.platform)) {
+    const cRes = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: root, timeout: 5000 });
+    if (cRes.code !== 0) throw new Error(cRes.stderr.trim() || "Could not read the branch’s checkouts.");
+    const common = normSlash(cRes.stdout.trim()).replace(/\/+$/, "").toLowerCase();
+    const targetRef = `refs/heads/${branch}`;
+    const checks = await Promise.all(dirs.map(async (dir) => {
+      const r = await exec("git", ["-C", dir, "rev-parse", "--symbolic-full-name", "HEAD", "--is-inside-work-tree", "--path-format=absolute", "--git-common-dir"], { timeout: 4000 }).catch(() => null);
+      if (!r || r.code !== 0) return null;
+      const [headRef = "", inside = "", otherCommon = ""] = r.stdout.replace(/\r/g, "").trim().split("\n");
+      if (headRef.trim() === targetRef && inside.trim() === "true" && normSlash(otherCommon.trim()).replace(/\/+$/, "").toLowerCase() === common) return dir;
+      return null;
+    }));
+    matches = new Set(checks.filter(Boolean));
+  } else {
+    const r = await exec("sh", ["-c", FIND, "checkouts", `refs/heads/${branch}`, ...dirs], { cwd: root, on });
+    if (r.code !== 0) throw new Error(r.stderr.trim() || "Could not read the branch’s checkouts.");
+    matches = new Set(r.stdout.trim().split(/\s+/).filter(Boolean).map((i) => dirs[Number(i)]));
+  }
   const best = new Map();
   // Reread the layout after the Git call: a pane may have moved, closed or changed folder.
   for (const { p, space: s, tab } of candidates(on, space)) {

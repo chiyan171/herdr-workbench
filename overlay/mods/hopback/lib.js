@@ -2,7 +2,8 @@
 // Herdr doesn't let a mod import from another mod's folder, so each has this same file:
 // change both copies together.
 
-import { exec, run, spaces, panes, terminals, home, notify } from "herdr";
+import * as fsp from "fs/promises";
+import { exec, run, spaces, panes, terminals, home, notify, window as app } from "herdr";
 
 export const NAMES = {
   claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", opencode: "OpenCode", kimi: "Kimi Code",
@@ -29,8 +30,9 @@ export function ago(iso) {
 
 // ~ for the home folder; a long path keeps its last three folders.
 export function tidy(dir) {
-  const h = home();
-  const p = h && (dir === h || dir.startsWith(h + "/")) ? "~" + dir.slice(h.length) : dir;
+  const d = String(dir ?? "").replace(/\\/g, "/");
+  const h = String(home() ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const p = h && (d === h || d.startsWith(h + "/")) ? "~" + d.slice(h.length) : d;
   const parts = p.split("/");
   return parts.length > 4 ? "…/" + parts.slice(-3).join("/") : p;
 }
@@ -111,11 +113,12 @@ export const selector = (s) => `${s.agent}:${s.id}`;
 
 // The space on this computer whose folder holds dir most closely.
 export function spaceFor(dir) {
+  const target = String(dir ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
   let best = null;
   for (const sp of spaces()) {
     if (sp.machine || !sp.folder) continue;
-    const f = sp.folder.replace(/\/$/, "");
-    if (dir === f || dir.startsWith(f + "/")) {
+    const f = sp.folder.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (target === f || target.startsWith(f + "/")) {
       if (!best || f.length > best.folder.length) best = sp;
     }
   }
@@ -176,7 +179,9 @@ export function jumpTo(t) {
 // Resolves to false when it couldn't (the folder is gone).
 export async function openIn(dir, argv, name) {
   dir = dir || home();
-  const there = await exec("test", ["-d", dir]).then((r) => r.code === 0, () => false);
+  const there = app()?.platform === "windows"
+    ? await (typeof fsp.exists === "function" ? fsp.exists(dir) : fsp.access(dir).then(() => true)).catch(() => false)
+    : await exec("test", ["-d", dir]).then((r) => r.code === 0, () => false);
   if (!there) {
     notify({ title: "That folder is gone", body: `${tidy(dir)} no longer exists, so the session can't start there.`, level: "warning" });
     return false;

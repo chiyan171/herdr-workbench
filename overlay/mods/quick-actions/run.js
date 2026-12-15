@@ -87,8 +87,9 @@ async function fileArgv(p, path) {
   const where = ctx.machine ?? "this computer";
   if (shell === "ps") {
     const file = ctx.windows ? path.replace(/\//g, "\\") : path;
+    const psBin = ctx.windows ? ((await windowsTools(ctx.machine)).ps || "powershell") : "pwsh";
     const cmd = `[Console]::OutputEncoding = [Text.Encoding]::UTF8; & ${psq(file)}; exit $LASTEXITCODE`;
-    return ["pwsh", "-NoProfile", ...(ctx.windows ? ["-ExecutionPolicy", "Bypass"] : []), "-Command", cmd];
+    return [psBin, "-NoProfile", ...(ctx.windows ? ["-ExecutionPolicy", "Bypass"] : []), "-Command", cmd];
   }
   if (shell === "node") return ["node", path];
   if (!ctx.windows) return [shell === "python" ? "python3" : shell, path];

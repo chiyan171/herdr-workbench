@@ -25,7 +25,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, props, openOverlay, run, shared, setShared, nextCommand, checking, window as app } from "herdr";
+import { appHome, spaces, panes, focused, exec, home, readTextFile, watchFolder, theme, settings, props, openOverlay, run, shared, setShared, nextCommand, checking, window as app } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
 import * as syntax from "./syntax.js";
@@ -33,6 +33,7 @@ import * as wrap from "./wrap.js";
 import { guard } from "./git-guard.js";
 import FilePicker, { FILE_PICK } from "./file-picker.js";
 import ReviewNotes from "./notes.js";
+import { findNodeBin, isWinPlatform, pathUnder } from "./platform-runtime.js";
 
 const MOD = "git-diff";
 // The pane's name: a mod pane's own title is its folder's name.
@@ -391,24 +392,38 @@ printf '\\n%s:END\\n' "$B"`;
     let parsed, raw;
     try {
       if (s.kind === "work" && f.mark === "U") {
-        const fullPath = `${req.root}/${f.path}`;
-        const sz = await exec("sh", ["-c", 'stat -f%z "$1" 2>/dev/null || stat -c%s "$1" 2>/dev/null || echo 0', "gd-sz", fullPath], { on: req.on, timeout: 3000 }).catch(() => ({ stdout: "0" }));
-        const bytes = Number(String(sz?.stdout ?? "0").trim()) || 0;
-        if (bytes > LARGE_FILE_BYTES) {
-          const headRes = await exec("head", ["-c", "262144", fullPath], { on: req.on, timeout: 5000 }).catch(() => null);
-          raw = headRes?.code === 0 ? headRes.stdout : null;
-          parsed = raw === null ? { note: `大文件 (${(bytes / 1048576).toFixed(1)} MB) 无法预览` }
-            : raw.includes("\0") ? { binary: true, hunks: [] }
-              : { ...diff.added(raw), cut: true, cutBytes: true };
-        } else {
-          raw = await readTextFile(fullPath, { on: req.on });
+        const fullPath = pathUnder(req.root, f.path);
+        const localWin = !req.on && isWinPlatform(app()?.platform);
+        if (localWin) {
+          raw = await readTextFile(fullPath).catch(() => null);
           if (raw === null) {
-            const probe = await exec("head", ["-c", "4096", fullPath], { on: req.on, timeout: 3000 }).catch(() => null);
-            parsed = probe?.code === 0 && probe.stdout.includes("\0")
-              ? { binary: true, hunks: [] }
-              : { note: "This file can't be shown (too large, binary, or gone)" };
+            parsed = { note: "This file can't be shown (too large, binary, or gone)" };
+          } else if (raw.includes("\0")) {
+            parsed = { binary: true, hunks: [] };
+          } else if (raw.length > LARGE_FILE_BYTES) {
+            parsed = { ...diff.added(raw.slice(0, 262144)), cut: true, cutBytes: true };
           } else {
-            parsed = raw.includes("\0") ? { binary: true, hunks: [] } : diff.added(raw);
+            parsed = diff.added(raw);
+          }
+        } else {
+          const sz = await exec("sh", ["-c", 'stat -f%z "$1" 2>/dev/null || stat -c%s "$1" 2>/dev/null || echo 0', "gd-sz", fullPath], { on: req.on, timeout: 3000 }).catch(() => ({ stdout: "0" }));
+          const bytes = Number(String(sz?.stdout ?? "0").trim()) || 0;
+          if (bytes > LARGE_FILE_BYTES) {
+            const headRes = await exec("head", ["-c", "262144", fullPath], { on: req.on, timeout: 5000 }).catch(() => null);
+            raw = headRes?.code === 0 ? headRes.stdout : null;
+            parsed = raw === null ? { note: `大文件 (${(bytes / 1048576).toFixed(1)} MB) 无法预览` }
+              : raw.includes("\0") ? { binary: true, hunks: [] }
+                : { ...diff.added(raw), cut: true, cutBytes: true };
+          } else {
+            raw = await readTextFile(fullPath, { on: req.on });
+            if (raw === null) {
+              const probe = await exec("head", ["-c", "4096", fullPath], { on: req.on, timeout: 3000 }).catch(() => null);
+              parsed = probe?.code === 0 && probe.stdout.includes("\0")
+                ? { binary: true, hunks: [] }
+                : { note: "This file can't be shown (too large, binary, or gone)" };
+            } else {
+              parsed = raw.includes("\0") ? { binary: true, hunks: [] } : diff.added(raw);
+            }
           }
         }
       } else if (cur.group === "untracked") {
@@ -491,9 +506,17 @@ printf '\\n%s:END\\n' "$B"`;
     this.gapBusy = { doc, hunk: row.hunk };
     cx.spawn(async (cx) => {
       try {
-        const result = await exec("sh", ["-c", READ_CONTEXT, "git-diff-context", doc.oldBlob, String(first), String(last)], { cwd: req.root, on: req.on });
-        const lines = result.stdout.replace(/\n$/, "").split("\n");
-        if (result.code !== 0 || lines.length !== count) throw new Error("Could not read the unchanged lines from Git.");
+        let lines;
+        if (!req.on && isWinPlatform(app()?.platform)) {
+          const blob = await this.gitOf(req, ["cat-file", "blob", doc.oldBlob]);
+          if (blob.code !== 0) throw new Error("Could not read the unchanged lines from Git.");
+          lines = blob.stdout.split("\n").slice(first - 1, last).map((l) => l.slice(0, 8004));
+        } else {
+          const result = await exec("sh", ["-c", READ_CONTEXT, "git-diff-context", doc.oldBlob, String(first), String(last)], { cwd: req.root, on: req.on });
+          lines = result.stdout.replace(/\n$/, "").split("\n");
+          if (result.code !== 0) throw new Error("Could not read the unchanged lines from Git.");
+        }
+        if (lines.length !== count) throw new Error("Could not read the unchanged lines from Git.");
         if (this.doc !== doc || this.req !== req) return;
         doc.expanded.set(row.hunk, [...lines.map((line) => diff.showLine(line.replace(/\r$/, ""))), ...visible]);
         rebuild();
@@ -523,7 +546,15 @@ printf '\\n%s:END\\n' "$B"`;
         if (why) throw new Error(why);
         const now = await git(patchArgs(staged ? ["--cached"] : [], CONTEXT, cur.path));
         if (now.code !== 0 || now.stdout !== stage.raw) throw new Error("The file changed. Review the refreshed diff and try again.");
-        const result = await exec("sh", ["-c", APPLY, "git-diff-apply", patch, ...(staged ? ["--reverse"] : [])], { cwd: req.root, on: req.on });
+        let result;
+        if (!req.on && isWinPlatform(app()?.platform)) {
+          const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
+          if (!node) throw new Error("Node.js not found to apply hunk.");
+          const script = 'const { spawnSync } = require("child_process"); const r = spawnSync("git", ["-c", "apply.ignoreWhitespace=no", "apply", "--cached", "--whitespace=nowarn", ...process.argv.slice(2), "-"], { input: process.argv[1], encoding: "utf8", timeout: 10000, windowsHide: true }); if (r.stdout) process.stdout.write(r.stdout); if (r.stderr) process.stderr.write(r.stderr); process.exit(r.status ?? 1);';
+          result = await exec(node, ["-e", script, patch, ...(staged ? ["--reverse"] : [])], { cwd: req.root, timeout: 12000 });
+        } else {
+          result = await exec("sh", ["-c", APPLY, "git-diff-apply", patch, ...(staged ? ["--reverse"] : [])], { cwd: req.root, on: req.on });
+        }
         if (result.code !== 0) throw new Error(result.stderr.trim() || "Git could not apply the hunk to the index.");
         setShared(INDEX_CHANGED, { root: req.root, on: req.on, at: Date.now() });
       } catch (e) {
@@ -952,7 +983,7 @@ printf '\\n%s:END\\n' "$B"`;
         .child(this.button(t, "gd-prev", CHROME("chevron-left"), "The previous file (K)", "prev"))
         .child(this.button(t, "gd-next", CHROME("chevron-right"), "The next file (J)", "next")))
       .when(f.mark !== "D", (e) => e.child(this.button(t, "gd-edit", ICON("edit"), "Open the file in the editor (O)", "edit")))
-      .when(f.mark !== "D" && !this.req?.on, (e) => e.child(this.button(t, "gd-finder", null, "Reveal in Finder", "reveal-finder", { label: "Finder" })))
+      .when(f.mark !== "D" && !this.req?.on, (e) => e.child(this.button(t, "gd-finder", null, isWinPlatform(app()?.platform) ? "在文件资源管理器中显示" : "Reveal in Finder", "reveal-finder", { label: isWinPlatform(app()?.platform) ? "资源管理器" : "Finder" })))
       .when(Boolean(this.doc?.hunks.length), (e) => e.child(this.button(t, "gd-wrap", null,
         this.wrap ? "Turn off line wrapping" : "Wrap long lines to fit the pane", "wrap", { label: "Wrap", on: this.wrap })))
       .child(this.button(t, "gd-viewed", CHROME("check"), viewed ? "Viewed: click to take the mark back (V)" : "Mark as viewed, and go to the next file (V)", "viewed", { label: "Viewed", on: viewed }));

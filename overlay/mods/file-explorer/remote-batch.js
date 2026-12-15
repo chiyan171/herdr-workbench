@@ -290,60 +290,85 @@ export function parseRemoteTrashOutput(stdout) {
   return p.startsWith("/") ? p : null;
 }
 
+const isWinOpt = (opts) => opts?.platform === "windows" || opts?.platform === "win32" || (!opts?.platform && typeof process !== "undefined" && process.platform === "win32");
+
 // 1-RTT streaming binary download from remote machine to local file (zero Base64).
-export async function downloadRemoteFile(on, remotePath, localDest, execFn) {
-  const dir = localDest.slice(0, localDest.lastIndexOf("/"));
+export async function downloadRemoteFile(on, remotePath, localDest, execFn, opts = {}) {
+  const norm = String(localDest || "").replace(/\\/g, "/");
+  const dir = norm.slice(0, norm.lastIndexOf("/"));
   if (dir) await mkdir(dir, { recursive: true });
-  const r = await execFn("sh", [
-    "-c",
-    'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 127; "$HC" exec --on "$1" --timeout 120 -- cat -- "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"',
-    "files-download",
-    on,
-    remotePath,
-    localDest,
-  ], { timeout: 130000 });
+  let r;
+  if (isWinOpt(opts) && opts.node && opts.appHome) {
+    r = await execFn(opts.node, [`${opts.appHome}/mods/file-editor/hc-stream.mjs`, "get", on, remotePath, localDest], { timeout: 130000 });
+  } else {
+    r = await execFn("sh", [
+      "-c",
+      'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 127; "$HC" exec --on "$1" --timeout 120 -- cat -- "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"',
+      "files-download",
+      on,
+      remotePath,
+      localDest,
+    ], { timeout: 130000 });
+  }
   if (r.code !== 0) throw new Error(r.stderr?.trim() || "Remote download failed");
   return localDest;
 }
 
-export async function downloadRemoteToDownloads(on, remotePath, execFn, homeDir) {
+export async function downloadRemoteToDownloads(on, remotePath, execFn, homeDir, opts = {}) {
   const name = remotePath.split("/").filter(Boolean).pop() || "download";
-  const pick = await execFn("sh", [
-    "-c",
-    'dir="$2/Downloads"; mkdir -p "$dir"; b="${1%.*}"; e="${1##*.}"; [ "$b" = "$1" ] && e="" || e=".$e"; d="$dir/$1"; n=1; while [ -e "$d" ]; do d="$dir/$b ($n)$e"; n=$((n+1)); done; printf %s "$d"',
-    "pick-dl",
-    name,
-    homeDir,
-  ], { timeout: 5000 });
+  let pick;
+  if (isWinOpt(opts) && opts.node && opts.appHome) {
+    pick = await execFn(opts.node, [`${opts.appHome}/mods/file-editor/hc-stream.mjs`, "pick-dl", homeDir, name], { timeout: 5000 });
+  } else {
+    pick = await execFn("sh", [
+      "-c",
+      'dir="$2/Downloads"; mkdir -p "$dir"; b="${1%.*}"; e="${1##*.}"; [ "$b" = "$1" ] && e="" || e=".$e"; d="$dir/$1"; n=1; while [ -e "$d" ]; do d="$dir/$b ($n)$e"; n=$((n+1)); done; printf %s "$d"',
+      "pick-dl",
+      name,
+      homeDir,
+    ], { timeout: 5000 });
+  }
   const dst = pick.stdout.trim();
   if (pick.code !== 0 || !dst) throw new Error("Cannot allocate Downloads path");
-  await downloadRemoteFile(on, remotePath, dst, execFn);
+  await downloadRemoteFile(on, remotePath, dst, execFn, opts);
   return dst;
 }
 
-export async function downloadRemoteAndOpenLocal(on, remotePath, execFn, appHomeDir) {
+export async function downloadRemoteAndOpenLocal(on, remotePath, execFn, appHomeDir, opts = {}) {
   const name = remotePath.split("/").filter(Boolean).pop() || "file";
   const safe = name.replace(/[^A-Za-z0-9._\u4e00-\u9fff-]+/g, "_");
   const cacheDir = `${appHomeDir}/data/file-explorer/remote-open`;
   const dst = `${cacheDir}/${Date.now().toString(36)}-${safe}`;
-  await downloadRemoteFile(on, remotePath, dst, execFn);
-  const r = await execFn("open", [dst], { timeout: 5000 });
+  const effOpts = { ...opts, appHome: opts.appHome || appHomeDir };
+  await downloadRemoteFile(on, remotePath, dst, execFn, effOpts);
+  let r;
+  if (isWinOpt(effOpts)) {
+    const winTarget = dst.replace(/\//g, "\\");
+    r = await execFn("cmd.exe", ["/c", "start", "", winTarget], { timeout: 5000 });
+  } else {
+    r = await execFn("open", [dst], { timeout: 5000 });
+  }
   if (r.code !== 0) throw new Error(r.stderr?.trim() || "Open failed");
   return dst;
 }
 
 // 1-RTT streaming binary upload from local file to remote destination (no-clobber).
-export async function uploadLocalFile(localPath, on, remoteDir, execFn) {
-  const name = localPath.split("/").filter(Boolean).pop() || "file";
+export async function uploadLocalFile(localPath, on, remoteDir, execFn, opts = {}) {
+  const name = String(localPath || "").replace(/\\/g, "/").split("/").filter(Boolean).pop() || "file";
   const remoteDest = `${remoteDir.endsWith("/") ? remoteDir : remoteDir + "/"}${name}`;
-  const r = await execFn("sh", [
-    "-c",
-    'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 127; "$HC" exec --on "$1" --timeout 120 -- sh -c \'[ -e "$1" ] && exit 17; cat > "$1.herdr-up" && mv -f "$1.herdr-up" "$1"\' up "$2" < "$3"',
-    "files-upload",
-    on,
-    remoteDest,
-    localPath,
-  ], { timeout: 130000 });
+  let r;
+  if (isWinOpt(opts) && opts.node && opts.appHome) {
+    r = await execFn(opts.node, [`${opts.appHome}/mods/file-editor/hc-stream.mjs`, "upload", on, remoteDest, localPath], { timeout: 130000 });
+  } else {
+    r = await execFn("sh", [
+      "-c",
+      'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 127; "$HC" exec --stdin --on "$1" --timeout 120 -- sh -c \'[ -e "$1" ] && exit 17; cat > "$1.herdr-up" && mv -f "$1.herdr-up" "$1"\' up "$2" < "$3"',
+      "files-upload",
+      on,
+      remoteDest,
+      localPath,
+    ], { timeout: 130000 });
+  }
   if (r.code === 17) throw new Error(`“${name}” already exists on ${on}`);
   if (r.code !== 0) throw new Error(r.stderr?.trim() || "Remote upload failed");
   return { name, path: remoteDest };

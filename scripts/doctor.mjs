@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { detectExecutable } from "./install-lib.mjs";
+import { defaultExtraDirs, detectExecutable } from "./install-lib.mjs";
 import { trashBatchTimestampMs } from "../overlay/mods/session-manager/session-ops.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -27,24 +27,46 @@ function semverGte(a, b) {
   return true;
 }
 
+const WIN_FIX_HINTS = {
+  node: "winget install OpenJS.NodeJS.LTS  # or download Node 24 LTS zip from https://nodejs.org",
+  "herdr-app": 'powershell -c "irm https://releases.herdr.dev/app/install.ps1 | iex"',
+  rg: "winget install BurntSushi.ripgrep.MSVC",
+  "terminal-browser": "Optional on Windows (Microsoft Edge / Chrome handles HTML previews)",
+  pdftoppm: "winget install oschwartz10612.Poppler  # or extract poppler-windows into %LOCALAPPDATA%\\Programs\\poppler",
+  soffice: "winget install TheDocumentFoundation.LibreOffice",
+  gh: "winget install GitHub.cli && gh auth login",
+  glab: "winget install GLab.GLab && glab auth login",
+  hb: "Install hopback (hb) from https://github.com/avgvi/hopback",
+  sips: "Optional on Windows (install ImageMagick: winget install ImageMagick.ImageMagick)",
+};
+
+function detectWindowsBrowser() {
+  const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+  const cands = [
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    path.join(localApp, "Google", "Chrome", "Application", "chrome.exe"),
+    path.join(localApp, "Microsoft", "Edge", "Application", "msedge.exe"),
+  ];
+  return cands.find((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } }) || null;
+}
+
 export async function runDoctor({
   targetDir = process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config", "herdr-app"),
   pathEnv = process.env.PATH || "",
-  extraDirs = [
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    path.join(os.homedir(), ".local", "bin"),
-    "/Applications/LibreOffice.app/Contents/MacOS",
-  ],
+  extraDirs = null,
   platform = process.platform,
   arch = process.arch,
   nodeVersion = process.versions.node,
 } = {}) {
+  const resolvedExtraDirs = Array.isArray(extraDirs) ? extraDirs : defaultExtraDirs(platform, process.env);
   let manifest = null;
   try {
     manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "manifest.json"), "utf8"));
   } catch {
-    manifest = { engines: { node: ">=22.5.0", os: ["darwin"], osExperimental: ["linux"] }, dependencies: {} };
+    manifest = { engines: { node: ">=22.5.0", os: ["darwin"], osExperimental: ["linux", "win32"] }, dependencies: {} };
   }
 
   let hasNodeSqlite = false;
@@ -62,8 +84,10 @@ export async function runDoctor({
     id: "platform",
     level: "required",
     status: osSupported ? "ok" : osExp ? "warn" : "fail",
-    detail: `${platform}/${arch}${osSupported ? " (supported)" : osExp ? " (experimental: macOS-first)" : " (unsupported)"}`,
-    fix: osSupported ? null : "Herdr Workbench is macOS-first (Apple Silicon & Intel); Linux support is experimental.",
+    detail: `${platform}/${arch}${osSupported ? " (supported)" : osExp ? " (experimental)" : " (unsupported)"}`,
+    fix: osSupported ? null : platform === "win32"
+      ? "Windows x64 support is active; run doctor after installing recommended tools."
+      : "Herdr Workbench is macOS-first (Apple Silicon & Intel); Linux support is experimental.",
   });
 
   const minNode = String(manifest.engines?.node ?? ">=22.5.0").replace(/^>=/, "");
@@ -73,13 +97,30 @@ export async function runDoctor({
     level: "required",
     status: nodeOk ? "ok" : "warn",
     detail: `Node v${nodeVersion} (node:sqlite: ${hasNodeSqlite ? "available" : "missing, requires >= 22.5.0"})`,
-    fix: nodeOk ? null : "brew install node  # upgrade to Node >= 22.5 for node:sqlite (Annotator CDP & SQLite sessions)",
+    fix: nodeOk ? null : platform === "win32"
+      ? WIN_FIX_HINTS.node
+      : "brew install node  # upgrade to Node >= 22.5 for node:sqlite (Annotator CDP & SQLite sessions)",
   });
 
   const deps = manifest.dependencies ?? {};
   for (const level of ["required", "recommended", "optional"]) {
     for (const dep of deps[level] ?? []) {
-      const binPath = detectExecutable(dep.bin, { pathEnv, extraDirs });
+      if (platform === "win32" && dep.bin === "sips") {
+        const magickPath = detectExecutable("magick", { pathEnv, extraDirs: resolvedExtraDirs, platform });
+        checks.push({
+          id: "bin:sips",
+          level,
+          status: "ok",
+          bin: dep.bin,
+          path: magickPath,
+          feature: dep.feature,
+          detail: magickPath ? `sips skipped on win32 (magick -> ${magickPath})` : "sips is macOS-only (native PNG/JPG/GIF/WebP/SVG work without sips)",
+          fix: null,
+        });
+        continue;
+      }
+      const binPath = detectExecutable(dep.bin, { pathEnv, extraDirs: resolvedExtraDirs, platform });
+      const fixHint = platform === "win32" ? (WIN_FIX_HINTS[dep.bin] || dep.install) : dep.install;
       checks.push({
         id: `bin:${dep.bin}`,
         level,
@@ -88,7 +129,7 @@ export async function runDoctor({
         path: binPath,
         feature: dep.feature,
         detail: binPath ? `${dep.bin} -> ${binPath}` : `${dep.bin} not found (${dep.feature})`,
-        fix: binPath ? null : dep.install,
+        fix: binPath ? null : fixHint,
       });
     }
   }
@@ -104,7 +145,7 @@ export async function runDoctor({
     level: "recommended",
     status: modCount >= 20 && layoutOk ? "ok" : "warn",
     detail: `${modCount} mod(s) in ${targetDir}, layout=${layoutOk ? "present" : "missing"}`,
-    fix: modCount >= 20 && layoutOk ? null : "bash install.sh",
+    fix: modCount >= 20 && layoutOk ? null : (platform === "win32" ? "powershell -ExecutionPolicy Bypass -File .\\install.ps1" : "bash install.sh"),
   });
 
   const webPrefsPath = path.join(targetDir, "data", "browser-annotator", "web-prefs.json");
@@ -115,8 +156,9 @@ export async function runDoctor({
   const hasTb = Boolean(checks.find((c) => c.id === "bin:terminal-browser")?.path);
   const wvBin = path.join(targetDir, "data", "web-viewer", "herdr-webview");
   const drBin = path.join(targetDir, "data", "docview", "herdr-docrender");
-  const hasSwiftc = Boolean(detectExecutable("swiftc", { pathEnv, extraDirs: [...extraDirs, "/usr/bin"] }));
+  const hasSwiftc = platform === "darwin" && Boolean(detectExecutable("swiftc", { pathEnv, extraDirs: [...resolvedExtraDirs, "/usr/bin"], platform }));
   const hasNativeWv = platform === "darwin" && (fs.existsSync(wvBin) || hasSwiftc);
+  const winBrowser = platform === "win32" ? detectWindowsBrowser() : null;
   const effectivePolicy = webPrefs?.openPolicy || ((hasNativeWv || hasTb) ? "builtin" : "external");
   const effectiveEngine = webPrefs?.engine || "auto";
   const webAligned = !(effectivePolicy === "builtin" && !hasNativeWv && !hasTb);
@@ -124,8 +166,10 @@ export async function runDoctor({
     id: "web-browser-mode",
     level: "recommended",
     status: webAligned ? "ok" : "warn",
-    detail: `openPolicy=${effectivePolicy}, engine=${effectiveEngine}, native-webview=${fs.existsSync(wvBin) ? "compiled" : hasNativeWv ? "swiftc-ready" : "unavailable"}, native-docrender=${fs.existsSync(drBin) ? "compiled" : (platform === "darwin" && hasSwiftc) ? "swiftc-ready" : "poppler-fallback"}, terminal-browser=${hasTb ? "installed" : "missing"}`,
-    fix: webAligned ? null : "xcode-select --install  # or brew install --cask terminal-browser",
+    detail: platform === "win32"
+      ? `openPolicy=${effectivePolicy}, engine=${effectiveEngine}, html-browser=${winBrowser ? path.basename(winBrowser) : "missing"}, docrender=${checks.find((c) => c.id === "bin:pdftoppm")?.path ? "poppler" : "pure-js-ooxml"}`
+      : `openPolicy=${effectivePolicy}, engine=${effectiveEngine}, native-webview=${fs.existsSync(wvBin) ? "compiled" : hasNativeWv ? "swiftc-ready" : "unavailable"}, native-docrender=${fs.existsSync(drBin) ? "compiled" : (platform === "darwin" && hasSwiftc) ? "swiftc-ready" : "poppler-fallback"}, terminal-browser=${hasTb ? "installed" : "missing"}`,
+    fix: webAligned ? null : (platform === "win32" ? "Set openPolicy=external in Power Tools Settings or install Microsoft Edge / Chrome" : "xcode-select --install  # or brew install --cask terminal-browser"),
   });
 
   // Upstream Herdr host version compatibility guard (catches 0.2.x breaking host jumps early)

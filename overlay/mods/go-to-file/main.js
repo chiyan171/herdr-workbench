@@ -23,6 +23,7 @@ import { appHome, spaces, panes, focused, exec, theme, props, closeOverlay, run,
 import * as match from "./match.js";
 import * as ops from "./ops.js";
 import * as fieldKeys from "./fieldkeys.js";
+import { openExternalTarget, pathBase } from "./platform-runtime.js";
 
 // The mod that shows a file, one pane a tab, and what it reads in shared state (its header).
 const EDITOR = "file-editor";
@@ -32,10 +33,7 @@ function openInFilesWorkspace({ path, on = null, select = null, forceEditor = fa
   const sp = spaces().find((s) => s.active);
   if (!forceEditor && !select && /\.html?$/i.test(path) && !on && !sp?.machine) {
     if (shared("web.openPolicy") === "external" || shared("web.engine") === "external") {
-      const extB = shared("web.externalBrowser");
-      (extB?.bundle
-        ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 })
-        : exec("open", [path], { timeout: 5000 })).catch(() => {});
+      openExternalTarget(path, { exec, platform: app()?.platform ?? "macos", browserCfg: shared("web.externalBrowser") });
       return;
     }
   }
@@ -302,7 +300,7 @@ export default class GoToFile extends View {
     fieldKeys.watch("go-to-file", cx);
     const t = theme(), rows = this.rows, q = match.parse(this.input.value());
     this.at = Math.max(0, Math.min(this.at, rows.length - 1));
-    const name = this.root ? `${this.root.split("/").pop() || this.root}${this.on ? ` on ${this.on}` : ""}` : "";
+    const name = this.root ? `${pathBase(this.root) || this.root}${this.on ? ` on ${this.on}` : ""}` : "";
     const says = this.status(q);
     return v_flex()
       .id("go-to-file")
@@ -338,8 +336,8 @@ export default class GoToFile extends View {
         ? v_flex().id("gtf-list").flex_none().h(TALL * ROW).overflow_y_scrollbar().track_scroll(this.scroll)
             .children(rows.map((r, i) => this.row(t, r, i)))
         : div().id("gtf-list").flex_none().h(TALL * ROW).px(10).py(12).text_size(12).text_color(this.error ? t.blocked : t.dim).child(says || "No files"))
-      .child(h_flex().flex_none().px(4).gap(10).text_size(11).text_color(this.error ? t.blocked : t.dim)
-        .child(div().flex_1().min_w(0).truncate().child(says))
+      .child(h_flex().flex_none().px(4).gap(10).text_size(11).text_color(this.error && rows.length > 0 ? t.blocked : t.dim)
+        .child(div().flex_1().min_w(0).truncate().child(rows.length === 0 && this.error ? "Esc to close" : says))
         .child(div().flex_none().text_color(t.dim).child("name:12 goes to a line")));
   }
 }

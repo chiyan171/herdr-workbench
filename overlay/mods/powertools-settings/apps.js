@@ -46,10 +46,16 @@ export function readApps(text) {
   return cleaned;
 }
 
-export function inactive(doc) {
+export function inactive(doc, platform = null) {
   const disabled = doc.disabledApps ?? [];
   const ids = new Set([...doc.apps, ...disabled].map(appId));
-  return [...disabled, ...presetIds.filter(id => !ids.has(id))];
+  const combined = [...disabled, ...presetIds.filter(id => !ids.has(id))];
+  if (!platform) return combined;
+  return combined.filter((entry) => {
+    if (typeof entry !== "string") return true;
+    const preset = presets[entry];
+    return !preset || Boolean(preset.launch?.[platform]);
+  });
 }
 
 export function toggle(doc, entry, on) {

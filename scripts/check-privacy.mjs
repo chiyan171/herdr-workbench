@@ -29,9 +29,9 @@ function walk(dir) {
       walk(full);
       continue;
     }
-    const rel = path.relative(repoRoot, full);
+    const rel = path.relative(repoRoot, full).split(path.sep).join("/");
     if (rel === "scripts/check-privacy.mjs") continue;
-    if (/\.svg$/i.test(entry.name) && !rel.startsWith("docs" + path.sep)) continue;
+    if (/\.svg$/i.test(entry.name) && !rel.startsWith("docs/")) continue;
     if (!TEXT_EXT.test(entry.name) && entry.name !== "LICENSE") continue;
     const st = fs.statSync(full);
     if (st.size > 2_000_000) continue;

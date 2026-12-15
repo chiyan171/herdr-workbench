@@ -138,7 +138,7 @@ test("CA1 [P0-FORGE-REMOTE-SAFETY]: directional fetch/push verification, distinc
   assert.ok(prViewSrc.includes("ctxToken"), "pr-view must guard async callbacks with unified ctxToken");
 });
 
-test("CA2 [P0-TRANSACTIONAL-ROLLBACK-UNINSTALL]: atomic tx recovery, corrupt-blob abort, mode-000 safety, symlink/empty-dir/obsolete-mod & v1->v2 uninstall", () => {
+test("CA2 [P0-TRANSACTIONAL-ROLLBACK-UNINSTALL]: atomic tx recovery, corrupt-blob abort, mode-000 safety, symlink/empty-dir/obsolete-mod & v1->v2 uninstall", { skip: process.platform === "win32" && "POSIX chmod/symlink/install.sh test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca2-rb-"));
   const target = path.join(tmp, "target");
   const overlay = path.join(tmp, "overlay");
@@ -240,7 +240,7 @@ test("CA2 [P0-TRANSACTIONAL-ROLLBACK-UNINSTALL]: atomic tx recovery, corrupt-blo
   }
 });
 
-test("CA3 [P1/P2-GIT-BATCH-0LOG-SHALLOW-PINNED-AND-ERRORS]: 0-log warm refresh, shallow HIST_SIG, pinned pagination, EACCES/subcmd/retry classification", async () => {
+test("CA3 [P1/P2-GIT-BATCH-0LOG-SHALLOW-PINNED-AND-ERRORS]: 0-log warm refresh, shallow HIST_SIG, pinned pagination, EACCES/subcmd/retry classification", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca3-git-"));
   const repo = path.join(tmp, "repo");
   const sub = path.join(repo, "packages/core/sub");
@@ -379,7 +379,7 @@ test("CA4 [P1-GIT-PANEL-CONTRACTS]: unified ctxGen/reqId guards, shallow logStam
   assert.ok(gpSrc.includes("if (this.loadMoreSeq === seq)"), "loadMore finally must guard by loadMoreSeq");
 });
 
-test("CA5 [P1-HTML-SUBASSET-REVALIDATE-SYMLINK-AND-DOCVIEW-EPOCH]: html-daemon detects sub-asset CSS change, symlink reopen & offline preservation; docview epoch & LOK drain", async () => {
+test("CA5 [P1-HTML-SUBASSET-REVALIDATE-SYMLINK-AND-DOCVIEW-EPOCH]: html-daemon detects sub-asset CSS change, symlink reopen & offline preservation; docview epoch & LOK drain", { skip: process.platform === "win32" && "POSIX #!/bin/sh hc shim + symlink test" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca5-html-"));
   const proj1 = path.join(tmp, "proj1");
   const proj2 = path.join(tmp, "proj2");
@@ -662,7 +662,7 @@ test("CA7 [P1-PROMPT-MANAGER-CAS-LOSSLESS-STRICT-SPARSE]: CAS revision conflict,
   }
 });
 
-test("CA8 [R2-INSTALL-TX-IDEMPOTENCY-LOCK-PERMS]: crash-proof compensation, idempotent 2nd uninstall, failed install tx retention, atomic lock race & 0700/0600 perms", async () => {
+test("CA8 [R2-INSTALL-TX-IDEMPOTENCY-LOCK-PERMS]: crash-proof compensation, idempotent 2nd uninstall, failed install tx retention, atomic lock race & 0700/0600 perms", { skip: process.platform === "win32" && "POSIX 0700/0600 perms + install.sh test" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca8-inst-"));
   try {
     // 1. Pre-swapped crash (dst moved to undoDir BEFORE swapped recorded) -> recoverInterruptedTx restores dst!
@@ -1059,7 +1059,7 @@ test("CA10 [R2-FORGE-RUNTIME-BEHAVIOR]: entrypoint remote verification, SSH veri
   }
 });
 
-test("CA11 [R2-GIT-PROTOCOL-PARTIALREFS-27K-TIPS-AND-WINDOWGEN]: strict mandatory sections, partialRefs stamp clearing, 27k OIDs zero E2BIG & windowGen guard", async () => {
+test("CA11 [R2-GIT-PROTOCOL-PARTIALREFS-27K-TIPS-AND-WINDOWGEN]: strict mandatory sections, partialRefs stamp clearing, 27k OIDs zero E2BIG & windowGen guard", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca11-git-"));
   try {
     // 1. parseGitSnapshotOutput rejects missing SUB_CODES/HIST_SIG/SHALLOW_SIG/TIPS/LOG_SKIPPED & inconsistent LOG_SKIPPED=1 + LOG (P2-1)
@@ -1333,7 +1333,7 @@ test("CA12 [R2-HTML-DOCVIEW-EPOCH-DEPS-EPIPE-AND-CI]: html-daemon rootBumpSeq/kn
   }
 });
 
-test("CA13 [R3-INSTALL-TX-PGID-RECLAIM-PERMS-DOCTOR]: isolated recovery tx, live reclaim lock, pgid orphan protection, 1-gen rollback, special mode bits & doctor/trash parity", async () => {
+test("CA13 [R3-INSTALL-TX-PGID-RECLAIM-PERMS-DOCTOR]: isolated recovery tx, live reclaim lock, pgid orphan protection, 1-gen rollback, special mode bits & doctor/trash parity", { skip: process.platform === "win32" && "POSIX pgid/mode bits/install.sh test" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca13-inst-"));
   const { spawn } = await import("node:child_process");
   try {
@@ -1919,7 +1919,7 @@ test("CA16 [R3-HTML-CONCURRENT-REVAL-SIBLING-CSS-DOCVIEW-KEY-AND-LINK-ON]: concu
   }
 });
 
-test("CA17 [R4-INSTALL-HANDSHAKE-FAILCLOSED-EIO-AND-SUBTX]: fd3 EOF aborts worker, fail-closed .reclaim.lock, EIO preserves undo/journal, committed subtx returns compensated-install & retries parent unlink", async () => {
+test("CA17 [R4-INSTALL-HANDSHAKE-FAILCLOSED-EIO-AND-SUBTX]: fd3 EOF aborts worker, fail-closed .reclaim.lock, EIO preserves undo/journal, committed subtx returns compensated-install & retries parent unlink", { skip: process.platform === "win32" && "POSIX fd3/install.sh test" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca17-inst-"));
   const { spawn } = await import("node:child_process");
   try {
@@ -2419,7 +2419,7 @@ test("CA19 [R4-PROMPT-SHARED-SYNC-DRAFT-HTML-SYMLINK-SEQ-AND-32CSS-PRIORITY]: sy
   }
 });
 
-test("CA20 [R5-INSTALL-STORE-EIO-GC-ROLLBACK-RECEIPT-AND-DEPS]: EIO never hijacks live locks/journals/GC/store, rollback retry stops at gen-B, subtx receipt separates removed & --install-deps runs once", async () => {
+test("CA20 [R5-INSTALL-STORE-EIO-GC-ROLLBACK-RECEIPT-AND-DEPS]: EIO never hijacks live locks/journals/GC/store, rollback retry stops at gen-B, subtx receipt separates removed & --install-deps runs once", { skip: process.platform === "win32" && "POSIX install.sh/chmod test" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca20-eio-"));
   const origReadFileSync = fs.readFileSync;
   const origUnlinkSync = fs.unlinkSync;
@@ -3784,7 +3784,7 @@ test("CA25 [R7-LEGACY-EIO-NESTED-SCHEMA-GC-ERR-HWM-DRAFTSEQ-AND-RELOAD-TIMEOUT]:
   }
 });
 
-test("CA26 [R8-INSTALL-BASH32-LOCKED-CA20-MODE000-GEN-TX-ORDER-AND-EMPTY-BASELINE]: /bin/bash 0-arg install, target-scoped lock env, mode-000 legacy gen, tx.json EIO before latest & empty baseline reject", async () => {
+test("CA26 [R8-INSTALL-BASH32-LOCKED-CA20-MODE000-GEN-TX-ORDER-AND-EMPTY-BASELINE]: /bin/bash 0-arg install, target-scoped lock env, mode-000 legacy gen, tx.json EIO before latest & empty baseline reject", { skip: process.platform === "win32" && "POSIX /bin/bash + mode-000 test" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca26-inst-"));
   const origRenameSync = fs.renameSync;
   try {
@@ -5760,7 +5760,7 @@ test("CA37 [R12-T112-DELETED-LEGACY-MANIFEST-KEEP-BASELINE]: rolling back gen-02
   }
 });
 
-test("CA38 [R13-T112-EMPTY-UNCOMMITTED-DIR-NEVER-STALES-BASELINE]: EIO on .pending cleans genDir AND stray pre-.pending empty dir never retains stale baseline after rollback", async () => {
+test("CA38 [R13-T112-EMPTY-UNCOMMITTED-DIR-NEVER-STALES-BASELINE]: EIO on .pending cleans genDir AND stray pre-.pending empty dir never retains stale baseline after rollback", { skip: process.platform === "win32" && "POSIX SIGKILL/EIO test" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca38-r13-"));
   const origWriteFileSync = fs.writeFileSync;
   try {
@@ -5812,7 +5812,7 @@ test("CA38 [R13-T112-EMPTY-UNCOMMITTED-DIR-NEVER-STALES-BASELINE]: EIO on .pendi
   }
 });
 
-test("CA39 [R14-T112-DUP-EXPLICIT-GENID-AND-FIRST-INSTALL-BASELINE-CLEANUP]: duplicate explicit genId rejected without touching existing backup & first-install .pending EIO removes newly created baseline.json", async () => {
+test("CA39 [R14-T112-DUP-EXPLICIT-GENID-AND-FIRST-INSTALL-BASELINE-CLEANUP]: duplicate explicit genId rejected without touching existing backup & first-install .pending EIO removes newly created baseline.json", { skip: process.platform === "win32" && "POSIX SIGKILL/EIO test" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca39-r14-"));
   const origWriteFileSync = fs.writeFileSync;
   try {
@@ -5869,7 +5869,7 @@ test("CA39 [R14-T112-DUP-EXPLICIT-GENID-AND-FIRST-INSTALL-BASELINE-CLEANUP]: dup
   }
 });
 
-test("CA40 [R15-T112-FAILED-UPGRADE-BASELINE-MKDIR-EIO-AND-RESERVED-LATEST-GENID]: failed/aborted upgrade never pollutes baseline with new mod, mkdir(genDir) EIO leaves no baseline & explicit genId 'latest' rejected", async () => {
+test("CA40 [R15-T112-FAILED-UPGRADE-BASELINE-MKDIR-EIO-AND-RESERVED-LATEST-GENID]: failed/aborted upgrade never pollutes baseline with new mod, mkdir(genDir) EIO leaves no baseline & explicit genId 'latest' rejected", { skip: process.platform === "win32" && "POSIX SIGKILL/EIO test" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca40-r15-"));
   const origWriteFileSync = fs.writeFileSync;
   const origMkdirSync = fs.mkdirSync;
@@ -5960,7 +5960,7 @@ test("CA40 [R15-T112-FAILED-UPGRADE-BASELINE-MKDIR-EIO-AND-RESERVED-LATEST-GENID
   }
 });
 
-test("CA41 [R16-T112-LEGACY-UPGRADE-ABORT-TX-UNLINK-EIO-NONTX-SIGKILL-AND-CASE-SPACE-GENID]: legacy upgrade abort preserves user files, tx unlink EIO preserves genDir, non-tx SIGKILL clears orphaned baseline & LATEST/trailing-space genId rejected", async () => {
+test("CA41 [R16-T112-LEGACY-UPGRADE-ABORT-TX-UNLINK-EIO-NONTX-SIGKILL-AND-CASE-SPACE-GENID]: legacy upgrade abort preserves user files, tx unlink EIO preserves genDir, non-tx SIGKILL clears orphaned baseline & LATEST/trailing-space genId rejected", { skip: process.platform === "win32" && "POSIX SIGKILL/EIO test" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca41-r16-"));
   const origWriteFileSync = fs.writeFileSync;
   const origUnlinkSync = fs.unlinkSync;
@@ -6079,7 +6079,7 @@ test("CA41 [R16-T112-LEGACY-UPGRADE-ABORT-TX-UNLINK-EIO-NONTX-SIGKILL-AND-CASE-S
   }
 });
 
-test("CA42 (Round-16 unified WAL): non-tx upgrade SIGKILL after baseline, first-install SIGKILL after latest, transient EIO during baseline cleanup, and committed-install roll-forward preserve all invariants", () => {
+test("CA42 (Round-16 unified WAL): non-tx upgrade SIGKILL after baseline, first-install SIGKILL after latest, transient EIO during baseline cleanup, and committed-install roll-forward preserve all invariants", { skip: process.platform === "win32" && "POSIX SIGKILL/EIO test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca42-"));
   const origRenameSync = fs.renameSync;
   const origReadFileSync = fs.readFileSync;
@@ -6304,7 +6304,7 @@ test("CA42 (Round-16 unified WAL): non-tx upgrade SIGKILL after baseline, first-
   }
 });
 
-test("CA43 (Round-18): pre-apply beginInstallTx SIGKILL preserves user edits, pending-last orphan delete blocks uchg promotion, and non-boolean metadataOnly fails closed", () => {
+test("CA43 (Round-18): pre-apply beginInstallTx SIGKILL preserves user edits, pending-last orphan delete blocks uchg promotion, and non-boolean metadataOnly fails closed", { skip: process.platform === "win32" && "POSIX SIGKILL/uchg test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca43-"));
   try {
     const ov = path.join(tmp, "ov");
@@ -6465,7 +6465,7 @@ test("CA43 (Round-18): pre-apply beginInstallTx SIGKILL preserves user edits, pe
   }
 });
 
-test("CA44 (Round-19): atomic staged genDir prevents empty-dir GC stall and metadataOnly recovery refuses deleting committed genIds", () => {
+test("CA44 (Round-19): atomic staged genDir prevents empty-dir GC stall and metadataOnly recovery refuses deleting committed genIds", { skip: process.platform === "win32" && "POSIX SIGKILL/EIO test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca44-"));
   try {
     const ov = path.join(tmp, "ov");
@@ -6552,7 +6552,7 @@ test("CA44 (Round-19): atomic staged genDir prevents empty-dir GC stall and meta
   }
 });
 
-test("CA45 (Round-20): SIGKILL mid-cleanup never leaves empty genDir (WAL retry + GC healthy) and applying-install forged genId refuses deleting committed backups", () => {
+test("CA45 (Round-20): SIGKILL mid-cleanup never leaves empty genDir (WAL retry + GC healthy) and applying-install forged genId refuses deleting committed backups", { skip: process.platform === "win32" && "POSIX SIGKILL test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca45-"));
   try {
     const ov = path.join(tmp, "ov");
@@ -6664,7 +6664,7 @@ test("CA45 (Round-20): SIGKILL mid-cleanup never leaves empty genDir (WAL retry 
   }
 });
 
-test("CA46 (Round-23): atomic trash-rename in pruneGenerations & rollback popGenDir prevents mid-delete SIGKILL from stalling object GC", () => {
+test("CA46 (Round-23): atomic trash-rename in pruneGenerations & rollback popGenDir prevents mid-delete SIGKILL from stalling object GC", { skip: process.platform === "win32" && "POSIX SIGKILL test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca46-"));
   try {
     const ov = path.join(tmp, "ov");
@@ -6740,7 +6740,7 @@ test("CA46 (Round-23): atomic trash-rename in pruneGenerations & rollback popGen
   }
 });
 
-test("CA47 (Round-24): mid-prune SIGKILL never orphans baseline on full rollback AND 250-byte generation IDs never hit ENAMETOOLONG", () => {
+test("CA47 (Round-24): mid-prune SIGKILL never orphans baseline on full rollback AND 250-byte generation IDs never hit ENAMETOOLONG", { skip: process.platform === "win32" && "POSIX SIGKILL/long-path test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca47-"));
   try {
     const ov = path.join(tmp, "ov");
@@ -7062,7 +7062,7 @@ test("CA48 (Round-27): legacy 7c64752 clock-rollback upgrade preserves known leg
   }
 });
 
-test("CA49 (Round-32): failed snapshot writes reclaim captured blobs via GC AND legacy upgrade verifies backup blob integrity before committing baseline", () => {
+test("CA49 (Round-32): failed snapshot writes reclaim captured blobs via GC AND legacy upgrade verifies backup blob integrity before committing baseline", { skip: process.platform === "win32" && "POSIX SIGKILL/EIO test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca49-"));
   const origWriteFileSync = fs.writeFileSync;
   try {
@@ -7131,7 +7131,7 @@ test("CA49 (Round-32): failed snapshot writes reclaim captured blobs via GC AND 
   }
 });
 
-test("CA50 (Round-33): storeBlob self-heals corrupted objects, mid-capture SIGKILL reclaims blobs on recovery, and createdObjects cleanup works despite another corrupt manifest", () => {
+test("CA50 (Round-33): storeBlob self-heals corrupted objects, mid-capture SIGKILL reclaims blobs on recovery, and createdObjects cleanup works despite another corrupt manifest", { skip: process.platform === "win32" && "POSIX SIGKILL test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca50-"));
   const origWriteFileSync = fs.writeFileSync;
   try {
@@ -7214,7 +7214,7 @@ test("CA50 (Round-33): storeBlob self-heals corrupted objects, mid-capture SIGKI
   }
 });
 
-test("CA51 (Round-34): storeBlob EACCES never misclassifies committed blobs as new, .created-objects reclaims mid-capture SIGKILL blobs under EIO/corrupt manifest, and renameSync EIO unlinks .tmp.*", () => {
+test("CA51 (Round-34): storeBlob EACCES never misclassifies committed blobs as new, .created-objects reclaims mid-capture SIGKILL blobs under EIO/corrupt manifest, and renameSync EIO unlinks .tmp.*", { skip: process.platform === "win32" && "POSIX SIGKILL/EACCES test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca51-"));
   const origLstatSync = fs.lstatSync;
   const origReadFileSync = fs.readFileSync;
@@ -7334,7 +7334,7 @@ test("CA51 (Round-34): storeBlob EACCES never misclassifies committed blobs as n
   }
 });
 
-test("CA52 (Round-35): fail-closed commit .created-objects unlink, uchg/trash never deletes retried live blobs, and EIO preserves retry log", () => {
+test("CA52 (Round-35): fail-closed commit .created-objects unlink, uchg/trash never deletes retried live blobs, and EIO preserves retry log", { skip: process.platform === "win32" && "POSIX SIGKILL/uchg test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca52-"));
   const origUnlinkSync = fs.unlinkSync;
   const origReadFileSync = fs.readFileSync;
@@ -7546,7 +7546,7 @@ test("CA52 (Round-35): fail-closed commit .created-objects unlink, uchg/trash ne
   }
 });
 
-test("CA53 (Round-36): delayed .unreclaimed-* fails closed when a newer retry manifest is temporarily corrupt, and self-heal SIGKILL never leaks .tmp.*", () => {
+test("CA53 (Round-36): delayed .unreclaimed-* fails closed when a newer retry manifest is temporarily corrupt, and self-heal SIGKILL never leaks .tmp.*", { skip: process.platform === "win32" && "POSIX SIGKILL test" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ca53-"));
   const origUnlinkSync = fs.unlinkSync;
   try {

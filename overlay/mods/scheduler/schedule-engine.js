@@ -481,7 +481,10 @@ export function buildRunSpec(job) {
   const tagName = `[定时] ${job.name || "Task"}`;
 
   if (agent === "shell") {
-    return { bin: "sh", args: ["-c", prompt], captureSession: false };
+    const isWin = typeof process !== "undefined" && process.platform === "win32";
+    return isWin
+      ? { bin: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-Command", `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${prompt}`], captureSession: false }
+      : { bin: "sh", args: ["-c", prompt], captureSession: false };
   }
   if (agent === "claude") {
     const args = ["-p"];
@@ -572,7 +575,7 @@ export function extractSessionIdFromOutput(agent, stdout, stderr = "") {
   return null;
 }
 
-export function buildInteractiveResumeArgv(job) {
+export function buildInteractiveResumeArgv(job, { platform = "" } = {}) {
   const agent = String(job?.agent || "").toLowerCase();
   const sid = job?.sessionId;
   if (!sid || agent === "shell") return [];
@@ -593,6 +596,11 @@ export function buildInteractiveResumeArgv(job) {
     argv = ["pi", ...(model ? ["--model", model] : []), ...(effort ? ["--thinking", effort] : []), "--session", sid];
   }
   if (!argv.length) return [];
+  if (platform === "windows" || platform === "win32") {
+    const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+    const psCmd = `& ${argv.map(psQuote).join(" ")}`;
+    return ["powershell.exe", "-NoExit", "-Command", psCmd];
+  }
   const line = argv.map(shellQuote).join(" ");
   return ["/bin/zsh", "-ilc", `${line}; exec /bin/zsh -il`];
 }

@@ -16,6 +16,7 @@ import {
   mergeUndoState, nextPromptId, normalizePrompt, normalizeStore, preparePrompts,
   renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
 } from "./core.js";
+import { findNodeBin } from "./platform-runtime.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const CACHE_KEY = "__herdrPromptManagerCache";
@@ -27,18 +28,7 @@ const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.te
 const cacheState = (globalThis[CACHE_KEY] ??= { store: null, loaded: false, rev: 0, sizeByMode: { wide: 0, narrow: 0 } });
 if (!cacheState.sizeByMode) cacheState.sizeByMode = { wide: 0, narrow: 0 };
 
-let cachedNode = null;
-async function findNode() {
-  if (cachedNode) return cachedNode;
-  if (app()?.platform === "windows") {
-    const node = await exec("node.exe", ["-p", "process.execPath"], { timeout: 3000 }).catch(() => null);
-    cachedNode = node?.code === 0 ? node.stdout.trim() : null;
-    return cachedNode;
-  }
-  const r = await exec("sh", ["-c", 'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; exit 1', "pm-node", home()], { timeout: 3000 }).catch(() => null);
-  cachedNode = r?.code === 0 ? r.stdout.trim() : null;
-  return cachedNode;
-}
+const findNode = () => findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
 
 const storeScriptPath = () => `${appHome()}/mods/prompt-manager/store.mjs`;
 const storeJsonPath = () => `${appHome()}/data/prompt-manager/prompts.json`;
@@ -109,7 +99,7 @@ export default class PromptManager extends View {
     this.detailWidth = Number(localStorage.getItem("pm.detailW")) || null;
     this.colDragging = null;
 
-    this.searchInput = InputState.new({ placeholder: "全文搜索标题、正文、英文变体、备注、时机、标签、ID…" });
+    this.searchInput = InputState.new({ placeholder: "搜索标题、正文、英文、标签、ID…" });
     this.searchInput.on("change", (_e, cx) => {
       this.query = this.searchInput.value();
       this.planCache = null;

@@ -58,6 +58,9 @@ let cachedDaemon = null;
 const livePaneOwners = new Map();
 
 async function ensureDaemon(sleepFn, forceRefresh = false) {
+  if ((app()?.platform ?? "macos") !== "macos") {
+    throw new Error("原生 WKWebView 仅支持 macOS；可点击「↗ 外部」在系统浏览器打开");
+  }
   if (!forceRefresh) {
     if (cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
     const sh = shared("web.daemon");
@@ -530,25 +533,27 @@ export default class WebViewer extends View {
         .child(label);
 
     const zoomPct = `${Math.round((this.zoom || 1) * 100)}%`;
+    const narrow = (this.stageSize?.width ?? 800) < 480;
 
     return v_flex().id("wv-root").size_full().min_w(0).min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground)
       .track_focus(this.handle)
       .child(
-        h_flex().id("wv-bar").h(TOOLBAR_HEIGHT).min_w(0).px(8).gap(6).flex_none().items_center().overflow_hidden()
+        h_flex().id("wv-bar").h(TOOLBAR_HEIGHT).min_w(0).px(narrow ? 6 : 8).gap(narrow ? 4 : 6).flex_none().items_center().overflow_hidden()
           .bg(t.surface ?? t.background).border_b(1).border_color(t.border)
           .child(btn("wv-back", "←", (cx) => this.sendAction("back", cx), { disabled: !this.canGoBack }))
           .child(btn("wv-fwd", "→", (cx) => this.sendAction("forward", cx), { disabled: !this.canGoForward }))
           .child(btn("wv-reload", this.loading ? "…" : "↻", (cx) => this.sendAction("reload", cx)))
           .child(
-            h_flex().flex_1().min_w(0).h(24).px(8).items_center().overflow_hidden().rounded(6).bg(t.raised).border_1().border_color(t.border)
+            h_flex().flex_1().min_w(48).h(24).px(narrow ? 6 : 8).items_center().overflow_hidden().rounded(6).bg(t.raised).border_1().border_color(t.border)
               .child(Input.new(this.urlInput).flex_1().min_w(0).text_size(11.5).text_color(t.foreground))
           )
-          .child(btn("wv-zout", "−", (cx) => this.sendAction("zoom-out", cx)))
-          .child(btn("wv-zrst", zoomPct, (cx) => this.sendAction("zoom-reset", cx)))
-          .child(btn("wv-zin", "+", (cx) => this.sendAction("zoom-in", cx)))
-          .child(btn("wv-annot", "🎯 标注", (cx) => this.toggleAnnotate(cx), { accent: true }))
-          .when(Boolean(this.targetFile), (el) => el.child(btn("wv-finder", revealInFinderLabel(app()?.platform ?? "macos"), (cx) => this.revealInFinder(cx))))
-          .child(btn("wv-ext", "↗ 外部", (cx) => this.openExternal(cx)))
+          .when(!narrow, (el) => el
+            .child(btn("wv-zout", "−", (cx) => this.sendAction("zoom-out", cx)))
+            .child(btn("wv-zrst", zoomPct, (cx) => this.sendAction("zoom-reset", cx)))
+            .child(btn("wv-zin", "+", (cx) => this.sendAction("zoom-in", cx)))
+            .child(btn("wv-annot", "🎯 标注", (cx) => this.toggleAnnotate(cx), { accent: true })))
+          .when(Boolean(this.targetFile) && !narrow, (el) => el.child(btn("wv-finder", revealInFinderLabel(app()?.platform ?? "macos"), (cx) => this.revealInFinder(cx))))
+          .child(btn("wv-ext", narrow ? "↗" : "↗ 外部", (cx) => this.openExternal(cx)))
       )
       .child(
         v_flex().id("wv-stage").flex_1().min_w(0).min_h(0).w_full().items_center().justify_center().gap(8).overflow_hidden().bg(t.background)
@@ -584,8 +589,8 @@ export default class WebViewer extends View {
             this.scheduleSync(cx, false);
           })
           .when(Boolean(this.error), (el) => el
-            .child(div().text_size(12.5).font_medium().text_color(t.blocked).child(`原生 WebView 加载失败：${this.error}`))
-            .child(h_flex().gap(8)
+            .child(div().w_full().max_w(520).px(16).text_center().text_size(12.5).font_medium().text_color(t.blocked).child(`原生 WebView 加载失败：${this.error}`))
+            .child(h_flex().gap(8).flex_wrap().justify_center().px(12)
               .child(btn("wv-err-retry", "重试", (cx) => this.scheduleSync(cx, true)))
               .child(btn("wv-err-ext", "↗ 外部浏览器打开", (cx) => this.openExternal(cx), { accent: true }))))
           .when(!this.error, (el) => el

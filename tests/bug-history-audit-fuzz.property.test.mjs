@@ -153,15 +153,50 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
+  // Also fuzz shared platform-runtime.js daemonFetch (strict ShellFetchOptions + Promise.race + zero unhandled rejections)
+  {
+    const prSrc = readMod("overlay/mods/file-editor/platform-runtime.js");
+    const dfSrc = extractFunction(prSrc, "export async function daemonFetch(").replace(/^export\s+/, "");
+    const baseSrc = "const daemonBaseUrl = (st) => `http://${st?.host || '127.0.0.1'}:${st?.port}`; const isWinPlatform = () => false;";
+    let mode = "fast";
+    const strictFetch = (url, opts) => {
+      if (opts !== undefined) {
+        for (const k of Object.keys(opts)) assert.ok(ALLOWED_KEYS.has(k), `platform-runtime.js daemonFetch: ILLEGAL fetch option '${k}'`);
+        if (opts.headers !== undefined) {
+          for (const [hk, hv] of Object.entries(opts.headers)) assert.equal(typeof hv, "string", `platform-runtime.js daemonFetch: header '${hk}' must be string`);
+        }
+      }
+      if (mode === "fast") return Promise.resolve({ ok: true, status: 200, url });
+      return new Promise((_res, rej) => setTimeout(() => rej(new Error("late network failure")), 18));
+    };
+    const daemonFetch = new Function("fetch", `${baseSrc}\n${dfSrc}\nreturn daemonFetch;`)(strictFetch);
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    for (let i = 0; i < 80; i++) {
+      mode = "fast";
+      const res = await daemonFetch(
+        { host: "127.0.0.1", port: 9999 },
+        `/p/${i}`,
+        { method: pick(rng, ["GET", "POST", undefined]), headers: { "X-Tok": `t${i}`, "X-Num": i, "X-Null": null }, body: i % 2 ? `{"i":${i}}` : undefined, timeout: 999, credentials: "include" },
+        { timeoutMs: 200, sleepFn: sleep, platform: "macos" },
+      );
+      assert.equal(res.ok, true);
+    }
+    mode = "hang-reject";
+    await assert.rejects(
+      () => daemonFetch({ host: "127.0.0.1", port: 9999 }, "/hang", { method: "GET" }, { timeoutMs: 5, sleepFn: sleep, platform: "macos" }),
+      /fetch timeout/,
+    );
+    await sleep(30);
+  }
   assert.equal(unhandledCount, 0, "post-timeout fetch rejection must NEVER cause unhandledRejection");
 
   // Verify callers actually thread sleepFn / cx (no dead timeout race)
-  assert.match(readMod("overlay/mods/scheduler/main.js"), /fetchWithTimeout\([^)]*3000,\s*sleepFn\)/);
-  assert.match(readMod("overlay/mods/scheduler/main.js"), /fetchWithTimeout\([^)]*5000,\s*sleepFn\)/);
-  assert.match(readMod("overlay/mods/browser-annotator/main.js"), /fetchWithTimeout\([^)]*3000,\s*sleepFn\)/);
-  assert.match(readMod("overlay/mods/browser-annotator/main.js"), /fetchWithTimeout\([^)]*5000,\s*sleepFn\)/);
-  assert.match(readMod("overlay/mods/docview/engine.js"), /fetchWithTimeout\([\s\S]{0,260}?(?:15000|timeoutMs),\s*sleepFn\)/);
-  assert.match(readMod("overlay/mods/pane-names/main.js"), /fetchWithTimeout\([\s\S]{0,260}?5000,\s*cx\)/);
+  assert.match(readMod("overlay/mods/scheduler/main.js"), /(?:fetchWithTimeout\([^)]*3000,\s*sleepFn\)|schedRpcOpts\(sleepFn,\s*3000\))/);
+  assert.match(readMod("overlay/mods/scheduler/main.js"), /(?:fetchWithTimeout\([^)]*5000,\s*sleepFn\)|schedRpcOpts\(sleepFn,\s*5000\))/);
+  assert.match(readMod("overlay/mods/browser-annotator/main.js"), /(?:fetchWithTimeout\([^)]*3000,\s*sleepFn\)|annRpcOpts\(sleepFn,\s*3000\))/);
+  assert.match(readMod("overlay/mods/browser-annotator/main.js"), /(?:fetchWithTimeout\([^)]*5000,\s*sleepFn\)|annRpcOpts\(sleepFn,\s*5000\))/);
+  assert.match(readMod("overlay/mods/docview/engine.js"), /(?:fetchWithTimeout\([\s\S]{0,260}?(?:15000|timeoutMs),\s*sleepFn\)|dvRpcOpts\(sleepFn,\s*timeoutMs\))/);
+  assert.match(readMod("overlay/mods/pane-names/main.js"), /(?:fetchWithTimeout\([\s\S]{0,260}?5000,\s*cx\)|_rpcOpts\(cx,\s*5000\))/);
 });
 
 // ---------------------------------------------------------------------------
@@ -276,7 +311,7 @@ test("BH2: tabs-names 1B toggle closes active wide tab, focuses background wide 
 // ---------------------------------------------------------------------------
 // BH3: file-explorer/docs.js Real Python3 BFS Execution on Adversarial Tree + 500 parseDocList Fuzz Rounds
 // ---------------------------------------------------------------------------
-test("BH3: remote BFS docs scanner executes cleanly on adversarial filesystem tree (symlinks, noise dirs, maxDepth, CJK, 0-byte, Office locks) + 500 parseDocList fuzz inputs", () => {
+test("BH3: remote BFS docs scanner executes cleanly on adversarial filesystem tree (symlinks, noise dirs, maxDepth, CJK, 0-byte, Office locks) + 500 parseDocList fuzz inputs", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
   const cmd = buildScanCommand(50, { remote: true, maxDepth: 3 });
   // Must NOT contain Python 3.9 illegal backslash inside f-string {...}
   assert.equal(/f"[^"]*\{[^}]*\\[^}]*\}/.test(cmd), false, "Python 3.9 rejects backslashes inside f-string {...}");
@@ -359,7 +394,7 @@ test("BH3: remote BFS docs scanner executes cleanly on adversarial filesystem tr
 // ---------------------------------------------------------------------------
 // BH4: html-daemon.mjs 1-RTT NUL-Delimited Protocol & resolveProjectPath Traversal Fuzz (500 rounds)
 // ---------------------------------------------------------------------------
-test("BH4: html-daemon REMOTE_META_AND_BODY NUL protocol handles 0-byte, fake markers, spaces/CJK & resolveProjectPath blocks 500 traversal attacks", () => {
+test("BH4: html-daemon REMOTE_META_AND_BODY NUL protocol handles 0-byte, fake markers, spaces/CJK & resolveProjectPath blocks 500 traversal attacks", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
   const rng = makeRng(0x47a104);
   const root = "/home/dev/project";
   const attacks = [

@@ -65,7 +65,7 @@ function gitRun(cwd, args) {
 }
 
 // RG1: 100% byte-for-byte equivalence proof between 1-RTT batchGitSnapshot and native individual git commands
-test("RG1: batchGitSnapshot (1-RTT) is 100% equivalent to individual git commands across dirty/unicode/stash/tag/unborn repos", async () => {
+test("RG1: batchGitSnapshot (1-RTT) is 100% equivalent to individual git commands across dirty/unicode/stash/tag/unborn repos", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rg1-"));
   const unborn = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rg1-unborn-"));
   try {
@@ -134,7 +134,7 @@ test("RG2: 1-RTT framed parser resists commit/filename delimiter injection acros
 });
 
 // RG3 & RG4: batchSurveyAndPeek & batchGatherForAiCommit real-git verification
-test("RG3-RG4: batchSurveyAndPeek discovers multi-repo tree and batchGatherForAiCommit skips binary untracked files", async () => {
+test("RG3-RG4: batchSurveyAndPeek discovers multi-repo tree and batchGatherForAiCommit skips binary untracked files", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rg34-"));
   try {
     const r1 = path.join(tmp, "repo-alpha");
@@ -172,7 +172,7 @@ test("RG3-RG4: batchSurveyAndPeek discovers multi-repo tree and batchGatherForAi
 });
 
 // RG5: git-diff 1-RTT work-list script & parser real-git equivalence
-test("RG5: git-diff 1-RTT work-list script returns exact staged/unstaged/untracked/branch/tip", async () => {
+test("RG5: git-diff 1-RTT work-list script returns exact staged/unstaged/untracked/branch/tip", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rg5-"));
   try {
     gitRun(tmp, ["init", "-q", "-b", "main"]);

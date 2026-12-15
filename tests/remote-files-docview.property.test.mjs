@@ -77,7 +77,7 @@ test("RF1: docview high-res cache key eliminates same-second same-size & cross-m
 });
 
 // RF2: 1-RTT batchRefreshRemote real-FS equivalence + delimiter-injection fuzz (150 iterations)
-test("RF2: file-explorer 1-RTT batchRefreshRemote matches real FS & resists delimiter injection", async () => {
+test("RF2: file-explorer 1-RTT batchRefreshRemote matches real FS & resists delimiter injection", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf2-"));
   try {
     execFileSync("git", ["init", "-q"], { cwd: tmp });
@@ -184,7 +184,7 @@ test("RF3: file-explorer strictly follows active Space without leaking cross-Spa
 });
 
 // RF4: docs.js no-rg pruned find + extension filter + python3 stat real execution
-test("RF4: docs.js no-rg fallback prunes node_modules/.git and emits accurate mtime/size", () => {
+test("RF4: docs.js no-rg fallback prunes node_modules/.git and emits accurate mtime/size", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf4-"));
   try {
     fs.mkdirSync(path.join(tmp, ".git"));
@@ -212,7 +212,7 @@ test("RF4: docs.js no-rg fallback prunes node_modules/.git and emits accurate mt
 });
 
 // RF5: Remote soft-trash & Undo restore round-trip on real temp filesystem
-test("RF5: remote soft-trash moves file to ~/.herdr-trash and restores cleanly", () => {
+test("RF5: remote soft-trash moves file to ~/.herdr-trash and restores cleanly", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf5-"));
   const fakeHome = path.join(tmp, "home");
   fs.mkdirSync(fakeHome);
@@ -236,7 +236,7 @@ test("RF5: remote soft-trash moves file to ~/.herdr-trash and restores cleanly",
 });
 
 // RF6: go-to-file no-rg fallback (git ls-files + pruned find + grep narrow) with rg stripped from PATH
-test("RF6: go-to-file works 100% without rg (both git repo and plain folder)", () => {
+test("RF6: go-to-file works 100% without rg (both git repo and plain folder)", { skip: process.platform === "win32" && "POSIX sh remote script (Windows covered by WR6)" }, () => {
   const tmpGit = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf6-git-"));
   const tmpPlain = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf6-plain-"));
   const tmpBin = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf6-bin-"));
@@ -280,7 +280,7 @@ test("RF6: go-to-file works 100% without rg (both git repo and plain folder)", (
 });
 
 // RF7: project-search no-rg Python 3 fallback emits exact rg --json format accepted by search.parse()
-test("RF7: project-search python3 fallback works without rg and matches search.parse() contract", () => {
+test("RF7: project-search python3 fallback works without rg and matches search.parse() contract", { skip: process.platform === "win32" && "POSIX python3 remote script (Windows covered by WR6)" }, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf7-"));
   try {
     execFileSync("git", ["init", "-q"], { cwd: tmp });
@@ -334,7 +334,7 @@ test("RF8-RF10: host contracts for 1-RTT remote.js, async html-daemon, remote HO
 });
 
 // RF11: 1-RTT Speculative Child Prefetch Invariants (100 random directory trees)
-test("RF11: batchPrefetchChildren skips heavy dirs, runs 0 execs when empty, <=1 RTT otherwise, and enforces perDirLimit", async () => {
+test("RF11: batchPrefetchChildren skips heavy dirs, runs 0 execs when empty, <=1 RTT otherwise, and enforces perDirLimit", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf11-"));
   try {
     for (const skip of [".git", "node_modules", "build", "dist", "target", ".venv"]) {

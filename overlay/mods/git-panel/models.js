@@ -339,10 +339,21 @@ export async function probeLocalModelEnv({
     if (!txt) return null;
     try { return JSON.parse(txt); } catch { return null; }
   };
+  const isWin = /^[a-zA-Z]:[\\/]/.test(String(homeDir ?? ""));
+  const probeTools = async () => {
+    if (typeof exec !== "function") return { code: 1, stdout: "" };
+    if (isWin) {
+      const found = [];
+      await Promise.all(["claude", "codex", "agy", "pi", "opencode", "gemini"].map(async (c) => {
+        const r = await exec("where.exe", [c], { timeout: 2000 }).catch(() => null);
+        if (r?.code === 0 && r.stdout?.trim()) found.push(c);
+      }));
+      return { code: 0, stdout: found.join("\n") };
+    }
+    return exec("sh", ["-c", PROBE_TOOLS_CMD], { cwd: homeDir, timeout: 3000 }).catch(() => ({ code: 1, stdout: "" }));
+  };
   const [whichRes, claudeSettings, codexToml, agySettings, piSettings, piModels, opencodeConfig, opencodeRecent, geminiSettings] = await Promise.all([
-    typeof exec === "function"
-      ? exec("sh", ["-c", PROBE_TOOLS_CMD], { cwd: homeDir, timeout: 3000 }).catch(() => ({ code: 1, stdout: "" }))
-      : Promise.resolve({ code: 1, stdout: "" }),
+    probeTools(),
     readJsonSafe(`${homeDir}/.claude/settings.json`),
     readTextSafe(`${homeDir}/.codex/config.toml`),
     readJsonSafe(`${homeDir}/.gemini/antigravity-cli/settings.json`),

@@ -28,16 +28,14 @@ import Menu from "./menu.js";
 import Confirm from "./confirm.js";
 import * as search from "./search.js";
 import * as ops from "./ops.js";
+import { openExternalTarget } from "./platform-runtime.js";
 
 const PENDING_WORKSPACE_MS = 1500;
 function openInFilesWorkspace({ path, on = null, select = null, forceEditor = false }) {
   const sp = spaces().find((s) => s.active);
   if (!forceEditor && !select && /\.html?$/i.test(path) && !on && !sp?.machine) {
     if (shared("web.openPolicy") === "external" || shared("web.engine") === "external") {
-      const extB = shared("web.externalBrowser");
-      (extB?.bundle
-        ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 })
-        : exec("open", [path], { timeout: 5000 })).catch(() => {});
+      openExternalTarget(path, { exec, platform: app()?.platform ?? "macos", browserCfg: shared("web.externalBrowser") });
       return;
     }
   }
@@ -235,28 +233,47 @@ export default class ProjectSearch extends View {
     this.scroll?.release?.();
   }
 
+  resolveTarget(show) {
+    if (!show) return show;
+    const root = layout();
+    if (findBlock(root, "wide-files-panel")) {
+      const f = focused();
+      const tabPanes = f?.tab ? panes().filter((p) => p.tab === f.tab) : [];
+      if (tabPanes.length > 0 && tabPanes.every((p) => p.mod === EDITOR || p.mod === "docview")) {
+        return { panel: "wide-files-panel", stack: "wide-files-body", child: "wide-search" };
+      }
+    }
+    return show;
+  }
+
   // The hidden copy's whole job: the panel is shown, and asked to take the keyboard unless
   // an ask is already waiting for it.
   summon(show) {
-    if (show?.stack && show.child) run("layout.select", { stack: show.stack, child: show.child });
-    if (show?.panel) run("layout.show", { id: show.panel });
+    const target = this.resolveTarget(show);
+    if (target?.panel === "wide-files-panel") {
+      const spId = focused()?.space || spaces().find((s) => s.active)?.id;
+      if (spId) setShared("file-editor.wideTree", { ...(shared("file-editor.wideTree") ?? {}), [spId]: true });
+    }
+    if (target?.stack && target.child) run("layout.select", { stack: target.stack, child: target.child });
+    if (target?.panel) run("layout.show", { id: target.panel });
     const a = shared(ASK);
     if (!a || Date.now() - (a.at ?? 0) > FRESH) setShared(ASK, { at: Date.now() });
   }
 
   toggle(show, cx) {
-    if (!show?.stack || !show.child) return;
+    const target = this.resolveTarget(show);
+    if (!target?.stack || !target.child) return;
     const a = shared(TOGGLE_ASK);
     if (a) setShared(TOGGLE_ASK, null);
-    const root = layout(), stack = findBlock(root, show.stack), panel = findBlock(root, show.panel);
-    if (stack?.active !== show.child || panel?.hidden) {
+    const root = layout(), stack = findBlock(root, target.stack), panel = findBlock(root, target.panel);
+    if (stack?.active !== target.child || panel?.hidden) {
       if (a && Date.now() - a.at < FRESH) setShared(ASK, a);
-      return this.summon(show);
+      return this.summon(target);
     }
-    const back = findBlock(stack, show.child)?.content?.props?.back;
+    const back = findBlock(stack, target.child)?.content?.props?.back;
     if (back?.stack && back.child) run("layout.select", { stack: back.stack, child: back.child });
-    else if (stack.children?.some(child => child.id === "files")) run("layout.select", { stack: show.stack, child: "files" });
-    else if (show.panel) run("layout.hide", { id: show.panel });
+    else if (stack.children?.some(child => child.id === "files")) run("layout.select", { stack: target.stack, child: "files" });
+    else if (target.panel) run("layout.hide", { id: target.panel });
     const id = focused()?.pane, pane = panes().find(p => p.pane === id);
     if (pane) {
       run("pane.focus", { pane: id });
@@ -361,7 +378,7 @@ export default class ProjectSearch extends View {
       if (where !== placeKey(this.location())) return this.place(cx);
       const root = top ?? at.cwd, key = root ? `${at.on ?? ""}\n${root}` : null;
       // Outside a repository nothing says where the project ends: the search waits for Enter.
-      this.ctx = root ? { key, root, on: at.on, name: root.split("/").pop() || root, repo: Boolean(top), auto: Boolean(top) && !(!at.on && root === home()) } : null;
+      this.ctx = root ? { key, root, on: at.on, name: ops.base(root) || root, repo: Boolean(top), auto: Boolean(top) && !(!at.on && root === home()) } : null;
       this.placed = true;
       const requested = this.searchWhenPlaced;
       this.searchWhenPlaced = false;

@@ -77,7 +77,7 @@ test("GD2: 200-round fuzz of rankAgentTargets enforces exited exclusion & determ
   assert.equal(ranked[1].blocked, true);
 });
 
-test("GD3: real-git --no-renames invariant prevents parseNameStatus desync on renamed files", () => {
+test("GD3: real-git --no-renames invariant prevents parseNameStatus desync on renamed files", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
   const dir = mkdtempSync(join(tmpdir(), "herdr-gd3-"));
   try {
     const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });

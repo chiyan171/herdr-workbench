@@ -10,6 +10,7 @@ import {
 } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { runRemotePython } from "./remote-exec.js";
+import { fileExists, findNodeBin, findToolBin, isWinPlatform } from "./platform-runtime.js";
 import {
   agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, buildSuspendedIdSet, canDeleteSession,
   canReconnectLiveTerminal, captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectSuspendCandidates, collectVisibleSessionKeys,
@@ -109,29 +110,10 @@ function setDetailCached(s, val) {
   }
 }
 
-let cachedNode = null;
 async function findNode() {
-  if (cachedNode) return cachedNode;
-  if (app()?.platform === "windows") {
-    const node = await exec("node.exe", ["-p", "process.execPath"], { timeout: 3000 }).catch(() => null);
-    cachedNode = node?.code === 0 ? node.stdout.trim() : null;
-    return cachedNode;
-  }
-  const r = await exec("sh", ["-c", 'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; exit 1', "sm-node", home()], { timeout: 3000 }).catch(() => null);
-  cachedNode = r?.code === 0 ? r.stdout.trim() : null;
-  return cachedNode;
+  return findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
 }
-
-let cachedHb = null;
-async function findHb() {
-  if (cachedHb) return cachedHb;
-  const h = home();
-  for (const bin of ["/opt/homebrew/bin/hb", "/usr/local/bin/hb", `${h}/.cargo/bin/hb`, `${h}/.local/bin/hb`, "hb"]) {
-    const r = await exec(bin, ["--version"], { timeout: 3000 }).catch(() => null);
-    if (r?.code === 0) { cachedHb = bin; return bin; }
-  }
-  return null;
-}
+const findHb = () => findToolBin("hb", { exec, home: home(), appHome: appHome(), platform: app()?.platform });
 
 const cachePath = () => `${appHome()}/data/session-manager/cache.json`;
 const overridesPath = () => `${appHome()}/data/session-manager/overrides.json`;
@@ -873,10 +855,8 @@ export default class SessionManager extends View {
   copyResumeCommand(session, cx) {
     const cmd = shellJoin(session?.resume_command);
     if (!cmd) return;
-    cx.spawn(async () => {
-      await exec("sh", ["-c", 'printf "%s" "$1" | pbcopy', "sm-copy", cmd], { timeout: 3000 }).catch(() => null);
-      notify({ title: "会话管理", body: "已复制恢复命令到剪贴板", level: "info", timeout: 2000 });
-    });
+    cx.write_to_clipboard(cmd);
+    notify({ title: "会话管理", body: "已复制恢复命令到剪贴板", level: "info", timeout: 2000 });
   }
 
   openSession(session, cx, { targetSpaceId = null, forceNewTab = false } = {}) {
@@ -912,13 +892,16 @@ export default class SessionManager extends View {
     }
     const dir = target.folder;
     cx.spawn(async (cx) => {
+      const localWin = !m && isWinPlatform(app()?.platform);
       const testOpts = m ? { on: m, timeout: 5000 } : { timeout: 3000 };
-      const exists = await exec("test", ["-d", dir], testOpts).then((r) => r.code === 0, () => false);
+      const exists = localWin
+        ? await fileExists(dir)
+        : await exec("test", ["-d", dir], testOpts).then((r) => r.code === 0, () => false);
       if (!exists) {
         notify({ title: "目录不存在", body: `${m ? `[${m}] ` : ""}${dir} 已被移除，无法恢复该会话。`, level: "warning" });
         return;
       }
-      const argv = buildShellResumeArgv(session.resume_command, dir);
+      const argv = buildShellResumeArgv(session.resume_command, dir, { platform: localWin ? "windows" : "" });
       if (!argv.length) {
         notify({ title: "无法恢复会话", body: "该会话缺少可用的恢复命令。", level: "error" });
         return;

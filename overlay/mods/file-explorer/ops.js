@@ -20,6 +20,7 @@
 import { appHome, exec, focused, home, layout, panes, run, shared, setShared, spaces, window } from "herdr";
 import * as external from "./external-apps.js";
 import { buildRemoteTrashScript, downloadRemoteAndOpenLocal, downloadRemoteToDownloads, parseRemoteTrashOutput, uploadLocalFile } from "./remote-batch.js";
+import { daemonBaseUrl, findNodeBin, isWinPlatform, normSlash, openExternalTarget, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
 
 const KEY = "file-explorer.request";
 // A request older than this was left by a window that closed before taking it.
@@ -27,10 +28,16 @@ const FRESH = 10000;
 
 export const join = (dir, name) => (dir ? `${dir}/${name}` : name);
 // A path under an absolute folder: a root of `/` would give `//x` (Herdr's Files, 0.1.19).
-export const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
-export const parent = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
-export const base = (path) => path.slice(path.lastIndexOf("/") + 1);
-export const within = (path, dir) => path === dir || path.startsWith(`${dir}/`);
+export const under = (root, path) => pathUnder(root, path);
+export const parent = (path) => {
+  const s = normSlash(path);
+  return s.includes("/") ? pathParent(s) : "";
+};
+export const base = (path) => pathBase(path);
+export const within = (path, dir) => {
+  const p = normSlash(path), d = normSlash(dir).replace(/\/+$/, "");
+  return p === d || p.startsWith(`${d}/`);
+};
 
 export const isHtml = (path) => /\.html?$/i.test(String(path ?? ""));
 const DOCVIEW_PREWARM_RE = /\.(pdf|docx?|docm|dotx?|rtf|odt|pptx?|pptm|ppsx?|odp|xlsx?|xlsm|xlsb|ods|hwp|hwpx|hml)$/i;
@@ -66,7 +73,7 @@ function speculativePreloadFile(path, on, sp, sleepFn = null) {
       const dv = shared("docview.daemon");
       if (dv?.port && dv?.token) {
         fetchWithTimeout(
-          `http://127.0.0.1:${dv.port}/prewarm`,
+          `${daemonBaseUrl(dv)}/prewarm`,
           {
             method: "POST",
             headers: { "Content-Type": "application/json", "x-docview-token": String(dv.token) },
@@ -120,10 +127,7 @@ export function openWorkspaceFile({ path, on = null, select = null, forceEditor 
   if (!forceEditor && !select && isHtml(path) && !on && !sp?.machine) {
     const eng = String(shared("web.engine") || "auto");
     if (shared("web.openPolicy") === "external" || eng === "external") {
-      const extB = shared("web.externalBrowser");
-      (extB?.bundle
-        ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 })
-        : exec("open", [path], { timeout: 5000 })).catch(() => {});
+      openExternalTarget(path, { exec, platform: window()?.platform ?? "macos", browserCfg: shared("web.externalBrowser") });
       return;
     }
   }
@@ -239,8 +243,8 @@ function trashedPath(out) {
   return path.startsWith("/") ? path : null;
 }
 
-// Trash works locally on macOS (/usr/bin/trash) AND remotely via reversible ~/.herdr-trash/ soft-trash.
-export const canTrash = (on) => Boolean(on) || window()?.platform === "macos";
+// Trash works locally on macOS (/usr/bin/trash), locally on Windows (~/.herdr-trash), AND remotely via soft-trash.
+export const canTrash = (on) => Boolean(on) || window()?.platform === "macos" || window()?.platform === "windows";
 export const canShare = (on) => !on && window()?.platform === "macos";
 
 // Files on the clipboard, as Finder puts them there and takes them: `write <path>…` replaces
@@ -275,9 +279,17 @@ export async function perform(r) {
     if (r.op === "open") return await external.open(r.app, r);
     const abs = (path) => under(r.root, path);
     const taken = (path) => ({ error: `“${base(path)}” already exists in ${parent(path) || "the top folder"}` });
+    const localWin = !r.on && isWinPlatform(window()?.platform);
+    const runWinFs = async (args, timeout = 15000) => {
+      const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: window()?.platform });
+      if (!node) return { code: 1, stdout: "", stderr: "Node.js not found" };
+      return exec(node, [`${appHome()}/mods/file-explorer/fs-ops.mjs`, ...args], { timeout });
+    };
     if (r.op === "move") {
       const recase = r.from !== r.to && r.from.toLowerCase() === r.to.toLowerCase() && parent(r.from) === parent(r.to);
-      const done = await exec("sh", ["-c", MOVE, "file-explorer", abs(r.from), abs(r.to), recase ? "case" : "move"], { on: r.on });
+      const done = localWin
+        ? await runWinFs(["move", abs(r.from), abs(r.to), recase ? "case" : "move"])
+        : await exec("sh", ["-c", MOVE, "file-explorer", abs(r.from), abs(r.to), recase ? "case" : "move"], { on: r.on });
       if (done.code === 17) return taken(r.to);
       if (done.code === 18) return { error: `“${base(r.from)}” is no longer there` };
       return done.code === 0 ? {} : { error: done.stderr.trim() || "It could not be moved" };
@@ -288,7 +300,9 @@ export async function perform(r) {
       if (add && !canShare(r.on)) return { error: "Only folders on this Mac can take files from it" };
       const { stem, ext, n } = add ? { stem: name, ext: "", n: 0 } : copyName(name, r.dir);
       const into = add ? (r.to ? abs(r.to) : r.root) : parent(from);
-      const done = await exec("sh", ["-c", COPY, "file-explorer", from, into, stem, ext, String(n)], { on: r.on, timeout: COPY_TIMEOUT });
+      const done = localWin
+        ? await runWinFs(["copy", from, into, stem, ext, String(n)], COPY_TIMEOUT)
+        : await exec("sh", ["-c", COPY, "file-explorer", from, into, stem, ext, String(n)], { on: r.on, timeout: COPY_TIMEOUT });
       if (done.code === 17) return taken(join(r.to, name));
       if (done.code === 18) return { error: `“${name}” is no longer there` };
       if (done.code === 19) return { error: "No free name could be made for the copy" };
@@ -297,7 +311,9 @@ export async function perform(r) {
       return done.code === 0 ? { name: done.stdout } : { error: done.stderr.trim() || "It could not be copied" };
     }
     if (r.op === "make") {
-      const done = await exec("sh", ["-c", MAKE, "file-explorer", abs(r.to), parent(abs(r.to)), r.dir ? "dir" : "file"], { on: r.on });
+      const done = localWin
+        ? await runWinFs(["make", abs(r.to), parent(abs(r.to)), r.dir ? "dir" : "file"])
+        : await exec("sh", ["-c", MAKE, "file-explorer", abs(r.to), parent(abs(r.to)), r.dir ? "dir" : "file"], { on: r.on });
       if (done.code === 17) return taken(r.to);
       if (done.code === 20) return { error: "The folder it was going to is no longer there" };
       return done.code === 0 ? {} : { error: done.stderr.trim() || "It could not be created" };
@@ -314,25 +330,37 @@ export async function perform(r) {
         if (done.code === 18) return { error: `“${base(r.from)}” is no longer there` };
         return done.code === 0 ? { trashed: parseRemoteTrashOutput(done.stdout) } : { error: done.stderr.trim() || "Could not move to remote trash" };
       }
+      if (localWin) {
+        const done = await runWinFs(["trash", abs(r.from), home()]);
+        if (done.code === 18) return { error: `“${base(r.from)}” is no longer there` };
+        return done.code === 0 ? { trashed: done.stdout.trim() || null } : { error: done.stderr.trim() || "It could not be moved to Trash" };
+      }
       if (!canTrash(r.on)) return { error: "Only files on this Mac can go to the Trash" };
       // The system's own, by its path: another `trash` on the PATH may not take `-v`, or not as this.
       const done = await exec("/usr/bin/trash", ["-v", abs(r.from)]);
       return done.code === 0 ? { trashed: trashedPath(`${done.stdout}\n${done.stderr}`) } : { error: done.stderr.trim() || "It could not be moved to the Trash" };
     }
+    const remoteIoOpts = async () => {
+      const plat = window()?.platform;
+      const node = isWinPlatform(plat) ? await findNodeBin({ exec, home: home(), appHome: appHome(), platform: plat }) : null;
+      return { platform: plat, appHome: appHome(), home: home(), node };
+    };
     if (r.op === "download" && r.on) {
-      const dst = await downloadRemoteToDownloads(r.on, abs(r.from), exec, home());
+      const dst = await downloadRemoteToDownloads(r.on, abs(r.from), exec, home(), await remoteIoOpts());
       return { note: `已下载到 ${dst}` };
     }
     if (r.op === "open-local" && r.on) {
-      await downloadRemoteAndOpenLocal(r.on, abs(r.from), exec, appHome());
+      await downloadRemoteAndOpenLocal(r.on, abs(r.from), exec, appHome(), await remoteIoOpts());
       return { note: `已用本机默认软件打开 ${base(r.from)}` };
     }
     if (r.op === "upload" && r.on && r.source) {
       const into = r.to ? abs(r.to) : r.root;
-      return await uploadLocalFile(r.source, r.on, into, exec);
+      return await uploadLocalFile(r.source, r.on, into, exec, await remoteIoOpts());
     }
     if (r.op === "restore") {
-      const done = await exec("sh", ["-c", MOVE, "file-explorer", r.trashed, abs(r.to), "move"], { on: r.on });
+      const done = localWin
+        ? await runWinFs(["restore", r.trashed, abs(r.to)])
+        : await exec("sh", ["-c", MOVE, "file-explorer", r.trashed, abs(r.to), "move"], { on: r.on });
       if (done.code === 17) return taken(r.to);
       if (done.code === 18) return { error: `“${base(r.to)}” is no longer in the Trash` };
       return done.code === 0 ? {} : { error: done.stderr.trim() || "It could not be put back" };

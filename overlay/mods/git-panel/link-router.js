@@ -26,11 +26,15 @@ export function parseLinkPlace(raw) {
 }
 
 export function normalizePosixPath(p) {
-  const s = String(p ?? "");
-  if (!s) return "";
-  const abs = s.startsWith("/");
+  const raw = String(p ?? "");
+  if (!raw) return "";
+  const winDrive = /^[a-zA-Z]:[\\/]/.test(raw);
+  const s = winDrive ? raw.replace(/\\/g, "/") : raw;
+  const drive = winDrive ? s.slice(0, 2) : "";
+  const rest = winDrive ? s.slice(2) : s;
+  const abs = rest.startsWith("/");
   const out = [];
-  for (const seg of s.split("/")) {
+  for (const seg of rest.split("/")) {
     if (!seg || seg === ".") continue;
     if (seg === "..") {
       if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
@@ -39,13 +43,17 @@ export function normalizePosixPath(p) {
       out.push(seg);
     }
   }
-  return (abs ? "/" : "") + out.join("/");
+  return `${drive}${abs ? "/" : ""}${out.join("/")}`;
 }
 
 function parentDir(filePath) {
-  const s = String(filePath ?? "").replace(/\/+$/, "");
+  const s = String(filePath ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
   const idx = s.lastIndexOf("/");
-  return idx > 0 ? s.slice(0, idx) : idx === 0 ? "/" : "";
+  if (idx > 0) {
+    const out = s.slice(0, idx);
+    return /^[a-zA-Z]:$/.test(out) ? `${out}/` : out;
+  }
+  return idx === 0 ? "/" : "";
 }
 
 function validIpv4Port(hostPort) {
@@ -80,7 +88,8 @@ function decodeFileUri(rest) {
   const cut = body.search(/[?#]/);
   if (cut >= 0) body = body.slice(0, cut);
   try { body = decodeURIComponent(body); } catch {}
-  return body.startsWith("/") ? normalizePosixPath(body) : "";
+  if (/^\/[a-zA-Z]:[\\/]/.test(body)) body = body.slice(1);
+  return body.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(body) ? normalizePosixPath(body) : "";
 }
 
 function classifyPath(path, { line = null, col = null, machine = null } = {}) {
@@ -119,18 +128,18 @@ export function classifyTarget(raw, { cwd = "", baseFile = "", machine = null, h
   if (!rest) return { kind: "noop" };
 
   let resolved = "";
-  if (rest === "~" || rest.startsWith("~/")) {
-    const inferredHome = String(home || "").replace(/\/+$/, "")
-      || /^(\/(?:Users|home)\/[^/]+)/.exec(String(baseFile || cwd || ""))?.[1]
+  if (rest === "~" || rest.startsWith("~/") || rest.startsWith("~\\")) {
+    const inferredHome = String(home || "").replace(/\\/g, "/").replace(/\/+$/, "")
+      || /^(\/(?:Users|home)\/[^/]+|[a-zA-Z]:\/Users\/[^/]+)/.exec(String(baseFile || cwd || "").replace(/\\/g, "/"))?.[1]
       || "";
     if (!inferredHome) return { kind: "noop" };
-    resolved = normalizePosixPath(rest === "~" ? inferredHome : `${inferredHome}${rest.slice(1)}`);
-  } else if (rest.startsWith("/")) {
+    resolved = normalizePosixPath(rest === "~" ? inferredHome : `${inferredHome}${rest.slice(1).replace(/\\/g, "/")}`);
+  } else if (rest.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(rest)) {
     resolved = normalizePosixPath(rest);
   } else {
-    const baseDir = parentDir(baseFile) || String(cwd ?? "").replace(/\/+$/, "");
+    const baseDir = parentDir(baseFile) || String(cwd ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
     if (!baseDir) return { kind: "noop" };
-    resolved = normalizePosixPath(`${baseDir}/${rest}`);
+    resolved = normalizePosixPath(`${baseDir}/${rest.replace(/\\/g, "/")}`);
   }
   return classifyPath(resolved, { line: place.line, col: place.col, machine });
 }
@@ -528,7 +537,7 @@ export const WEB_VIEWPORT_PRESETS = ["auto", "zoom-110", "zoom-125"];
 export function isLocalOrLanUrl(raw) {
   const s = String(raw ?? "").trim();
   if (!s) return false;
-  if (s.startsWith("/") || s.startsWith("~/") || s.startsWith("file://")) return true;
+  if (s.startsWith("/") || s.startsWith("~/") || s.startsWith("file://") || /^[a-zA-Z]:[\\/]/.test(s)) return true;
   try {
     const u = new URL(/^https?:\/\//i.test(s) ? s : `http://${s}`);
     const h = u.hostname.toLowerCase();
@@ -583,6 +592,14 @@ export function resolveExternalOpenCommand(target, browserCfg = null, platform =
     };
   }
   if (cfg?.command) {
+    if (platform === "windows") {
+      return {
+        command: String(cfg.command),
+        args: [t],
+        configured: true,
+        label: formatExternalBrowserLabel(cfg),
+      };
+    }
     const fallback = platform === "linux" ? 'xdg-open "$2"' : 'open "$2"';
     return {
       command: "sh",
@@ -592,7 +609,7 @@ export function resolveExternalOpenCommand(target, browserCfg = null, platform =
     };
   }
   if (platform === "windows") {
-    return { command: "cmd", args: ["/c", "start", "", t], configured: false, label: "系统默认浏览器" };
+    return { command: "explorer.exe", args: [t], configured: false, label: "系统默认浏览器" };
   }
   return { command: sysCmd, args: [t], configured: false, label: "系统默认浏览器" };
 }
@@ -600,7 +617,8 @@ export function resolveExternalOpenCommand(target, browserCfg = null, platform =
 export const TERMINAL_BROWSER_PROBE_SH = 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1';
 
 let cachedTbBin;
-export async function findTerminalBrowser(execFn) {
+export async function findTerminalBrowser(execFn, platform = "macos") {
+  if (platform === "windows" || platform === "win32") return null;
   if (cachedTbBin !== undefined) return cachedTbBin;
   const r = await execFn("sh", ["-c", TERMINAL_BROWSER_PROBE_SH], { timeout: 2000 }).catch(() => null);
   cachedTbBin = r?.code === 0 && r.stdout?.trim() ? r.stdout.trim() : null;
@@ -678,7 +696,7 @@ export async function openBuiltinWebOrHtml({
     nativeBin = await findNativeWebView(exec, appHome);
   }
   if (!nativeBin && (enginePref === "terminal-browser" || enginePref === "auto" || enginePref === "native")) {
-    tbBin = await findTerminalBrowser(exec);
+    tbBin = await findTerminalBrowser(exec, platform);
   }
   const chosen = resolveBuiltinWebEngine({
     platform,

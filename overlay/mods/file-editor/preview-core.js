@@ -6,7 +6,7 @@ export const binary = (k) => k === "image" || k === "pdf";
 export const clampHtmlHeight = (h) => { const n = Number(h); return Number.isFinite(n) && n > 0 ? Math.max(HTML_MIN_H, Math.min(HTML_MAX_H, Math.ceil(n))) : 1440; };
 export const buildHtmlCsp = (s) => (s ? "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'" : null);
 export function resolveProjectPath(rootPosix, rel) {
-  const root = String(rootPosix ?? "").replace(/\/+$/, "");
+  const root = String(rootPosix ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
   if (!root || !rel || rel.includes("\0") || rel.includes("\\") || rel.startsWith("/")) return null;
   const segs = rel.split("/");
   if (segs.some((s) => !s || s === "." || s === "..")) return null;

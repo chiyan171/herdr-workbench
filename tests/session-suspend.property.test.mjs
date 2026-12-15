@@ -320,7 +320,7 @@ test("SS5: getSuspendButtonState prioritizes resume over suspend when snapshot e
   assert.equal(busyRes.label, "恢复 5/32");
 });
 
-test("SS6: real session-suspend.mjs subprocess with mock hc handles idle, busy force-interrupt, empty-agent close, remote SSH isolation, and HC env sanitization", () => {
+test("SS6: real session-suspend.mjs subprocess with mock hc handles idle, busy force-interrupt, empty-agent close, remote SSH isolation, and HC env sanitization", { skip: process.platform === "win32" && "POSIX #!/bin/sh mock hc test" }, () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-suspend-test-"));
   const mockBinDir = path.join(tmpDir, "bin");
   const stateDir = path.join(tmpDir, "hc-state");
@@ -680,7 +680,13 @@ test("SS8: force-quit / cold-restart survival (disk reload, regenerated hc addre
     const mig = mergeInstallConfigs({ targetDir: fakeTarget, overlayDir: path.resolve("overlay"), hasTerminalBrowser: true });
     assert.deepEqual(mig.removedObsoleteMods, ["session-park"]);
     assert.equal(fs.existsSync(path.join(fakeTarget, "mods/session-park")), false);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(fakeTarget, "keys.json"), "utf8")).global["cmd-q"], "app.quit");
+    const migratedKeys = JSON.parse(fs.readFileSync(path.join(fakeTarget, "keys.json"), "utf8"));
+    if (process.platform === "win32") {
+      assert.equal(migratedKeys.global["cmd-q"], undefined, "Windows migration strips retired session-park cmd-q without injecting macOS cmd-q");
+      assert.equal(migratedKeys.global["ctrl-shift-g"], "tabs-names.toggle-git");
+    } else {
+      assert.equal(migratedKeys.global["cmd-q"], "app.quit");
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

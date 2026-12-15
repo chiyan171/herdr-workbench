@@ -46,7 +46,7 @@ for (const c of DOC_CATEGORIES) if (c.exts) for (const e of c.exts) { EXT_TO_CAT
 
 export function docCategory(relPath) {
   if (typeof relPath !== "string" || !relPath) return null;
-  const clean = relPath.replace(/\/+$/, ""), slash = clean.lastIndexOf("/"), base = slash >= 0 ? clean.slice(slash + 1) : clean;
+  const clean = relPath.replace(/\\/g, "/").replace(/\/+$/, ""), slash = clean.lastIndexOf("/"), base = slash >= 0 ? clean.slice(slash + 1) : clean;
   if (!base || base.startsWith("~$")) return null;
   const dot = base.lastIndexOf(".");
   return dot > 0 && dot < base.length - 1 ? (EXT_TO_CAT.get(base.slice(dot + 1).toLowerCase()) ?? null) : null;
@@ -514,13 +514,19 @@ export function shouldRefreshIndex(entry, now = Date.now(), { force = false, dir
 }
 
 export function computeRelativePath(filePath, rootPath) {
-  const f = String(filePath ?? "").trim().replace(/\/+$/, "") || (String(filePath ?? "").trim().startsWith("/") ? "/" : "");
-  const r = String(rootPath ?? "").trim().replace(/\/+$/, "") || (String(rootPath ?? "").trim().startsWith("/") ? "/" : "");
+  const fNorm = String(filePath ?? "").trim().replace(/\\/g, "/");
+  const rNorm = String(rootPath ?? "").trim().replace(/\\/g, "/");
+  const f = fNorm.replace(/\/+$/, "") || (fNorm.startsWith("/") ? "/" : "");
+  const r = rNorm.replace(/\/+$/, "") || (rNorm.startsWith("/") ? "/" : "");
   if (!f || !r) return null;
   if (f === r) return "";
   if (r === "/") return f.startsWith("/") ? f.slice(1) : null;
   const prefix = `${r}/`;
-  return f.startsWith(prefix) ? f.slice(prefix.length) : null;
+  if (f.startsWith(prefix)) return f.slice(prefix.length);
+  if (/^[a-zA-Z]:/.test(f) && /^[a-zA-Z]:/.test(r) && f.toLowerCase().startsWith(`${r.toLowerCase()}/`)) {
+    return f.slice(prefix.length);
+  }
+  return null;
 }
 
 export function ancestorDirs(relPath) {

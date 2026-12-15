@@ -968,7 +968,7 @@ test("SM19: session-ops rename persists natively to AGY pbtxt+sqlite, Codex sqli
 });
 
 // SM20: Scheme B safe in-place idle CLI reconnect — 200-case property test + mock hc E2E + main.js host contract
-test("SM20: safe in-place idle CLI reconnect enforces busy/shell-wrapped/no-ctrl-d-to-zsh invariants across 200 random states & mock hc E2E", async () => {
+test("SM20: safe in-place idle CLI reconnect enforces busy/shell-wrapped/no-ctrl-d-to-zsh invariants across 200 random states & mock hc E2E", { skip: process.platform === "win32" && "POSIX #!/bin/sh mock hc test" }, async () => {
   // 1. Property test across 200 randomized terminal & session states
   const rng = makeRng(0x5a20b001);
   const statuses = ["idle", "done", "working", "blocked", "running", "busy", "", null];
@@ -1283,7 +1283,7 @@ test("SM21: session-manager and scheduler exit stacked detail cleanly on left-me
 });
 
 // SM22: Multi-machine remote management + strict user-created vs subagent vs scheduled split + remote-agent.py E2E
-test("SM22: multi-machine isolation, 4-CLI user vs subagent vs scheduled classification, and remote-agent.py E2E", async () => {
+test("SM22: multi-machine isolation, 4-CLI user vs subagent vs scheduled classification, and remote-agent.py E2E", { skip: process.platform === "win32" && "POSIX python3 remote-agent.py test" }, async () => {
   // 1. Multi-machine key & Space isolation
   assert.equal(sessionItemKey({ agent: "claude", id: "s1", machine: "" }), "claude:s1");
   assert.equal(sessionItemKey({ agent: "claude", id: "s1", machine: "remote-a" }), "remote-a:claude:s1");

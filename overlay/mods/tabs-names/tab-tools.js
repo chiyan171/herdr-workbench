@@ -104,7 +104,7 @@ export function isWebTab(selectedTabId, selectedPanes, fileTabs, selectedTab = n
 }
 
 export function extractWebMatchHint(activeHtml, selectedPanes, selectedTab = null, activeWebUrl = null) {
-  let urlMatch = activeHtml?.path ? activeHtml.path.split("/").pop() : (typeof activeWebUrl === "string" && activeWebUrl.trim() ? activeWebUrl.trim() : "");
+  let urlMatch = activeHtml?.path ? activeHtml.path.split(/[/\\]/).pop() : (typeof activeWebUrl === "string" && activeWebUrl.trim() ? activeWebUrl.trim() : "");
   let titleMatch = "";
   if (Array.isArray(selectedPanes)) {
     for (let i = 0; i < selectedPanes.length; i++) {
@@ -254,12 +254,18 @@ export function isStandaloneGitVisible(standalone, activeSpace, allPanes, ownTab
 }
 
 export function computeRelativePath(filePath, rootPath) {
-  const f = String(filePath ?? "").trim().replace(/\/+$/, "") || (String(filePath ?? "").trim().startsWith("/") ? "/" : "");
-  const r = String(rootPath ?? "").trim().replace(/\/+$/, "") || (String(rootPath ?? "").trim().startsWith("/") ? "/" : "");
+  const fNorm = String(filePath ?? "").trim().replace(/\\/g, "/");
+  const rNorm = String(rootPath ?? "").trim().replace(/\\/g, "/");
+  const f = fNorm.replace(/\/+$/, "") || (fNorm.startsWith("/") ? "/" : "");
+  const r = rNorm.replace(/\/+$/, "") || (rNorm.startsWith("/") ? "/" : "");
   if (!f || !r) return null;
   if (f === r) return "";
   if (r === "/") return f.startsWith("/") ? f.slice(1) : null;
-  return f.startsWith(`${r}/`) ? f.slice(r.length + 1) : null;
+  if (f.startsWith(`${r}/`)) return f.slice(r.length + 1);
+  if (/^[a-zA-Z]:/.test(f) && /^[a-zA-Z]:/.test(r) && f.toLowerCase().startsWith(`${r.toLowerCase()}/`)) {
+    return f.slice(r.length + 1);
+  }
+  return null;
 }
 
 export function isAnyToolTab(tabId, space, panesByTab, fileTabs, toolTabs) {

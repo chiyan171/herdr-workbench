@@ -70,6 +70,33 @@ export const SHARED_MIRRORS = [
     ],
     transform: (buf) => Buffer.from(buf.toString("utf8").replace('from "./core.js";', 'from "./docview-core.js";'), "utf8"),
   },
+  {
+    name: "git-guard.js",
+    source: "overlay/mods/git-panel/git-guard.js",
+    mirrors: [
+      "overlay/mods/git-diff/git-guard.js",
+    ],
+  },
+  {
+    name: "platform-runtime.js",
+    source: "overlay/mods/file-editor/platform-runtime.js",
+    mirrors: [
+      "overlay/mods/agent-orchestrator/platform-runtime.js",
+      "overlay/mods/agent-usage/platform-runtime.js",
+      "overlay/mods/browser-annotator/platform-runtime.js",
+      "overlay/mods/docview/platform-runtime.js",
+      "overlay/mods/editor-links/platform-runtime.js",
+      "overlay/mods/file-explorer/platform-runtime.js",
+      "overlay/mods/git-diff/platform-runtime.js",
+      "overlay/mods/git-panel/platform-runtime.js",
+      "overlay/mods/go-to-file/platform-runtime.js",
+      "overlay/mods/pane-names/platform-runtime.js",
+      "overlay/mods/project-search/platform-runtime.js",
+      "overlay/mods/prompt-manager/platform-runtime.js",
+      "overlay/mods/scheduler/platform-runtime.js",
+      "overlay/mods/session-manager/platform-runtime.js",
+    ],
+  },
 ];
 
 const sha = (buf) => crypto.createHash("sha256").update(buf).digest("hex").slice(0, 12);

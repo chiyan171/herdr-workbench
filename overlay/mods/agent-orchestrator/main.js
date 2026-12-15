@@ -9,9 +9,10 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Textarea, TextareaState, Scrollbar } from "gpui-base";
 import {
   appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify,
-  openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme,
+  openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window as app,
 } from "herdr";
 import { mkdir, readFile, writeFile } from "fs/promises";
+import { fileExists, findToolBin, isWinPlatform, normSlash, psQuote } from "./platform-runtime.js";
 import {
   buildLaunchArgv, deleteProfile, formatEnvText, loadProfilesStore,
   parseEnvText, splitArgs, upsertProfile,
@@ -84,10 +85,27 @@ function dialogSize(mode) {
   return { width: 560, height: 440 };
 }
 
+function hcSendClean(addr, text) {
+  const plat = app()?.platform;
+  if (isWinPlatform(plat)) {
+    return (async () => {
+      const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: plat })) || "hc";
+      const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} send --json ${psQuote(addr)} ${psQuote(text)}`;
+      return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 10000 });
+    })();
+  }
+  return exec("env", [
+    "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
+    "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
+    "hc-send", "send", "--json", addr, text,
+  ], { timeout: 10000 });
+}
+
 export default class AgentOrchestrator extends View {
   init(_props, cx) {
     const p = props() ?? {};
-    this.mode = p.mode ?? null;
+    this.mode = p.mode ?? (p.overlay ? "profiles" : null);
+    this.genericOverlay = Boolean(p.overlay && !p.mode);
     this.overlayId = p.overlay ?? null;
     this.p = p;
     this.handle = cx.focus_handle();
@@ -100,7 +118,8 @@ export default class AgentOrchestrator extends View {
     this.inCmd = InputState.new({ placeholder: "可执行命令，如 claude / codex / agy / opencode" });
     this.inArgs = InputState.new({ placeholder: "启动参数，如 --model opus --dangerously-skip-permissions" });
     this.inEnv = TextareaState.new({ placeholder: "每行 KEY=VALUE（可选）" });
-    this.inQueueText = TextareaState.new({ placeholder: "输入待排队的指令（Cmd+Enter 加入队列）…" });
+    const submitHint = isWinPlatform(app()?.platform) ? "Ctrl+Enter" : "Cmd+Enter";
+    this.inQueueText = TextareaState.new({ placeholder: `输入待排队的指令（${submitHint} 加入队列）…` });
     this.inHandoffNote = TextareaState.new({ placeholder: "可选：补充交接目标（例如：请用 Codex 交叉 Review 上述改动并指出风险）…" });
     this.inWtBranch = InputState.new({ placeholder: "分支名（如 feat/auth）或 PR/MR 编号（如 123）" });
     this.inWtBase = InputState.new({ placeholder: "留空默认放在主仓库同级目录" });
@@ -343,7 +362,10 @@ export default class AgentOrchestrator extends View {
     cx.spawn(async (cx) => {
       try {
         // Independent fresh state verification via hc get --json (never trust stale snapshot).
-        const probe = await exec("hc", ["get", addr, "--json"], { timeout: 5000 });
+        const hcBin = isWinPlatform(app()?.platform)
+          ? ((await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "hc")
+          : "hc";
+        const probe = await exec(hcBin, ["get", addr, "--json"], { timeout: 5000 });
         if (probe.code !== 0) throw new Error((probe.stderr || "terminal unavailable").trim());
         let info = null;
         try { info = JSON.parse(probe.stdout); } catch { info = null; }
@@ -363,11 +385,7 @@ export default class AgentOrchestrator extends View {
         }
         // Send WITHOUT --force so hc still atomically rejects blocked & respects draft_wait.
         // Strip HC_TERMINAL_ID/HC_SCOPE/HC_TERMINAL_SOCKET so herdr-core never tags user-initiated UI sends as <hc from="...">.
-        const sendRes = await exec("env", [
-          "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
-          "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
-          "hc-send", "send", "--json", addr, item.text,
-        ], { timeout: 10000 });
+        const sendRes = await hcSendClean(addr, item.text);
         if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim());
         finishInFlight(this.queueStore, addr, true);
         notify({ title: "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
@@ -434,7 +452,7 @@ export default class AgentOrchestrator extends View {
   }
 
   launchProfileNow(prof) {
-    const argv = buildLaunchArgv(prof);
+    const argv = buildLaunchArgv(prof, { platform: app()?.platform });
     if (!argv) return;
     run("tab.new", { space: this.p.space ?? activeContext().space?.id, name: prof.name, argv });
     if (this.overlayId) closeOverlay(this.overlayId);
@@ -462,13 +480,44 @@ export default class AgentOrchestrator extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const boundary = `HERDR_HO_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-        const [readRes, gitRes] = await Promise.all([
-          srcAddr ? exec("hc", ["read", "--lines", "120", srcAddr], { timeout: 6000 }).catch(() => ({ code: 1, stdout: "" })) : Promise.resolve({ code: 1, stdout: "" }),
-          cwd ? exec("sh", ["-c", buildHandoffGitScript(), "handoff-git", boundary, cwd], { on, timeout: 8000 }).catch(() => ({ code: 1, stdout: "" })) : Promise.resolve({ code: 1, stdout: "" }),
-        ]);
-        this.handoffTail = readRes?.code === 0 ? (readRes.stdout ?? "") : "";
-        this.handoffGit = gitRes?.code === 0 ? parseHandoffGitOutput(gitRes.stdout, boundary) : null;
+        const localWin = !on && isWinPlatform(app()?.platform);
+        const hcBin = isWinPlatform(app()?.platform)
+          ? ((await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "hc")
+          : "hc";
+        const readPromise = srcAddr
+          ? exec(hcBin, ["read", "--lines", "120", srcAddr], { timeout: 6000 }).catch(() => ({ code: 1, stdout: "" }))
+          : Promise.resolve({ code: 1, stdout: "" });
+        if (localWin) {
+          const git = (args) => exec("git", ["--no-optional-locks", ...args], { cwd, timeout: 6000 }).catch(() => ({ code: 1, stdout: "" }));
+          const [readRes, inside] = await Promise.all([readPromise, cwd ? git(["rev-parse", "--is-inside-work-tree"]) : Promise.resolve({ code: 1, stdout: "" })]);
+          this.handoffTail = readRes?.code === 0 ? (readRes.stdout ?? "") : "";
+          if (inside?.code === 0 && inside.stdout.trim() === "true") {
+            const [br, headShort, st, diffStat, stagedStat] = await Promise.all([
+              git(["symbolic-ref", "--short", "-q", "HEAD"]),
+              git(["rev-parse", "--short", "HEAD"]),
+              git(["-c", "core.quotepath=false", "status", "--short"]),
+              git(["-c", "core.quotepath=false", "diff", "--stat"]),
+              git(["-c", "core.quotepath=false", "diff", "--cached", "--stat"]),
+            ]);
+            this.handoffGit = {
+              isGit: true,
+              branch: (br.code === 0 && br.stdout.trim()) || (headShort.code === 0 ? headShort.stdout.trim() : ""),
+              status: st.code === 0 ? st.stdout.split(/\r?\n/).slice(0, 40).join("\n").trim() : "",
+              diffStat: diffStat.code === 0 ? diffStat.stdout.split(/\r?\n/).slice(-30).join("\n").trim() : "",
+              stagedStat: stagedStat.code === 0 ? stagedStat.stdout.split(/\r?\n/).slice(-30).join("\n").trim() : "",
+            };
+          } else {
+            this.handoffGit = { isGit: false, branch: "", status: "", diffStat: "", stagedStat: "" };
+          }
+        } else {
+          const boundary = `HERDR_HO_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+          const [readRes, gitRes] = await Promise.all([
+            readPromise,
+            cwd ? exec("sh", ["-c", buildHandoffGitScript(), "handoff-git", boundary, cwd], { on, timeout: 8000 }).catch(() => ({ code: 1, stdout: "" })) : Promise.resolve({ code: 1, stdout: "" }),
+          ]);
+          this.handoffTail = readRes?.code === 0 ? (readRes.stdout ?? "") : "";
+          this.handoffGit = gitRes?.code === 0 ? parseHandoffGitOutput(gitRes.stdout, boundary) : null;
+        }
         this.rebuildHandoffPreview();
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -506,7 +555,7 @@ export default class AgentOrchestrator extends View {
 
     if (this.handoffDestKind === "new-tab") {
       const prof = this.profilesStore.profiles.find((x) => x.id === this.handoffProfileId) ?? this.profilesStore.profiles[0];
-      const argv = buildLaunchArgv(prof);
+      const argv = buildLaunchArgv(prof, { platform: app()?.platform });
       if (!argv) return;
       const before = new Set((terminals() ?? []).map((t) => String(t.address ?? t.id ?? "")));
       const spId = this.p.space ?? activeContext().space?.id;
@@ -567,11 +616,7 @@ export default class AgentOrchestrator extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const res = await exec("env", [
-          "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
-          "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
-          "hc-send", "send", "--json", destAddr, prompt,
-        ], { timeout: 10000 });
+        const res = await hcSendClean(destAddr, prompt);
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || `hc send exit ${res.code}`).trim());
         notify({ title: "Handoff 已直发", body: dest.title || destAddr, level: "success", timeout: 2400 });
         if (this.overlayId) closeOverlay(this.overlayId);
@@ -631,7 +676,7 @@ export default class AgentOrchestrator extends View {
         run("space.new", { folder: wtPath, on: on ?? undefined, name: branchName });
         if (this.wtStartAgent && this.wtProfileId) {
           const prof = this.profilesStore.profiles.find((x) => x.id === this.wtProfileId);
-          const argv = buildLaunchArgv(prof);
+          const argv = buildLaunchArgv(prof, { platform: app()?.platform });
           if (argv) {
             let newSp = null;
             for (let i = 0; i < 16; i++) {
@@ -664,10 +709,52 @@ export default class AgentOrchestrator extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const boundary = `HERDR_WT_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-        const res = await exec("sh", ["-c", buildWorktreeInspectScript(), "wt-inspect", boundary, wtPath], { on, timeout: 10000 });
-        if (res.code !== 0) throw new Error((res.stderr || "inspect failed").trim());
-        this.wtInspect = parseWorktreeInspectOutput(res.stdout, boundary);
+        if (!on && isWinPlatform(app()?.platform)) {
+          const exists = await fileExists(wtPath);
+          if (!exists) {
+            this.wtInspect = { exists: false, isWorktree: false, isMain: false, isLinked: false, top: "", branch: "", headOid: "", dirtyCount: 0, locked: false, merged: false };
+          } else {
+            const git = (args) => exec("git", ["--no-optional-locks", ...args], { cwd: wtPath, timeout: 6000 }).catch(() => ({ code: 1, stdout: "" }));
+            const [rev, br, head, st, baseRef] = await Promise.all([
+              git(["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"]),
+              git(["symbolic-ref", "--short", "-q", "HEAD"]),
+              git(["rev-parse", "-q", "--verify", "HEAD"]),
+              git(["status", "--porcelain"]),
+              git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]),
+            ]);
+            const lines = rev.code === 0 ? rev.stdout.trim().split(/\r?\n/) : [];
+            const top = lines[0]?.trim() ?? "";
+            const gdir = normSlash(lines[1]?.trim() ?? "");
+            const cdir = normSlash(lines[2]?.trim() ?? "");
+            const isWorktree = Boolean(top);
+            const isLinked = Boolean(isWorktree && gdir && cdir && gdir !== cdir && gdir.includes("/worktrees/"));
+            const branch = br.code === 0 ? br.stdout.trim() : "";
+            const locked = gdir ? await fileExists(`${gdir}/locked`) : false;
+            let merged = false;
+            if (branch) {
+              const base = (baseRef.code === 0 ? baseRef.stdout.trim().replace(/^origin\//, "") : "") || "main";
+              const anc = await git(["merge-base", "--is-ancestor", "HEAD", base]);
+              merged = anc.code === 0;
+            }
+            this.wtInspect = {
+              exists: true,
+              isWorktree,
+              isMain: isWorktree && !isLinked,
+              isLinked,
+              top,
+              branch,
+              headOid: head.code === 0 ? head.stdout.trim() : "",
+              dirtyCount: st.code === 0 ? st.stdout.split(/\r?\n/).filter(Boolean).length : 0,
+              locked,
+              merged,
+            };
+          }
+        } else {
+          const boundary = `HERDR_WT_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+          const res = await exec("sh", ["-c", buildWorktreeInspectScript(), "wt-inspect", boundary, wtPath], { on, timeout: 10000 });
+          if (res.code !== 0) throw new Error((res.stderr || "inspect failed").trim());
+          this.wtInspect = parseWorktreeInspectOutput(res.stdout, boundary);
+        }
       } catch (e) {
         this.error = String(e?.message ?? e);
       } finally {
@@ -801,7 +888,7 @@ export default class AgentOrchestrator extends View {
         .child(Scrollbar.vertical("ao-queue-scroll").absolute().inset_0()))
       .child(Textarea.new(this.inQueueText).h(64).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input))
       .child(h_flex().justify_end().gap(6)
-        .child(btn("ao-q-enq", "＋ 加入排队 (Cmd+Enter)", t, (_e, cx) => this.enqueueFromInput(cx), { enabled: Boolean(this.selectedTerminal && this.inQueueText.value().trim()), accent: true })));
+        .child(btn("ao-q-enq", `＋ 加入排队 (${isWinPlatform(app()?.platform) ? "Ctrl+Enter" : "Cmd+Enter"})`, t, (_e, cx) => this.enqueueFromInput(cx), { enabled: Boolean(this.selectedTerminal && this.inQueueText.value().trim()), accent: true })));
   }
 
   renderHandoff(t, cx) {
@@ -938,11 +1025,26 @@ export default class AgentOrchestrator extends View {
       return div();
     }
     const t = theme();
-    return v_flex().id("agent-orchestrator-dialog").track_focus(this.handle).size_full().min_h(0).p(14).gap(8)
+    const switchMode = (nextMode, cx) => {
+      if (this.mode === nextMode) return;
+      this.mode = nextMode;
+      this.error = null;
+      this.statusMsg = null;
+      if (nextMode === "handoff") this.loadHandoffContext(cx);
+      else if (nextMode === "worktree-close") this.loadWorktreeInspect(cx);
+      cx.notify();
+    };
+    return v_flex().id("agent-orchestrator-dialog").track_focus(this.handle).size_full().min_w(0).min_h(0).p(14).gap(8)
       .bg(t.popover).text_color(t.foreground).text_size(12.5)
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.overlayId) { closeOverlay(this.overlayId); cx.stop_propagation(); }
       })
+      .when(this.genericOverlay, (el) => el.child(h_flex().flex_none().gap(6).flex_wrap().pb(4).border_b(1).border_color(t.border)
+        .child(pill("ao-tab-profiles", "Profiles", t, this.mode === "profiles", (_e, cx) => switchMode("profiles", cx)))
+        .child(pill("ao-tab-queue", "Prompt Queue", t, this.mode === "queue", (_e, cx) => switchMode("queue", cx)))
+        .child(pill("ao-tab-handoff", "Handoff", t, this.mode === "handoff", (_e, cx) => switchMode("handoff", cx)))
+        .child(pill("ao-tab-wt-new", "新建 Worktree", t, this.mode === "worktree-create", (_e, cx) => switchMode("worktree-create", cx)))
+        .child(pill("ao-tab-wt-rm", "清理 Worktree", t, this.mode === "worktree-close", (_e, cx) => switchMode("worktree-close", cx)))))
       .child(
         this.mode === "profiles" ? this.renderProfiles(t, cx)
           : this.mode === "queue" ? this.renderQueue(t, cx)

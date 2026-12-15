@@ -112,10 +112,12 @@ export async function machineInfo(on) {
     if (r.code === 0 && uname && !/^(MINGW|MSYS|CYGWIN)/i.test(uname)) info = { windows: false, home: slash(h) };
   } catch { /* not a Unix machine */ }
   if (!info) {
-    try {
-      const r = await exec("pwsh", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$HOME"], { on, timeout: 15000 });
-      if (r.code === 0 && r.stdout.trim()) info = { windows: true, home: slash(r.stdout.trim()) };
-    } catch { /* no PowerShell */ }
+    for (const ps of ["pwsh", "powershell"]) {
+      try {
+        const r = await exec(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$HOME"], { on, timeout: 15000 });
+        if (r.code === 0 && r.stdout.trim()) { info = { windows: true, home: slash(r.stdout.trim()) }; break; }
+      } catch { /* try next PowerShell */ }
+    }
   }
   info ??= { windows: false, home: "~" };
   machineInfos.set(on, info);
@@ -219,18 +221,18 @@ const toolCache = new Map();
 export async function windowsTools(machine) {
   const key = machine ?? "";
   if (toolCache.has(key)) return toolCache.get(key);
-  let out = { bash: null, python: null };
+  let out = { bash: null, python: null, ps: "powershell" };
   for (const ps of ["pwsh", "powershell"]) {
     try {
       const r = await exec(ps, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", TOOLS_PS], { on: machine ?? undefined, timeout: 20000 });
       if (r.code !== 0) continue;
       const get = (k) => (new RegExp(`^${k}=(.*)$`, "m").exec(r.stdout)?.[1] ?? "").trim() || null;
-      out = { bash: get("bash"), python: get("python") };
+      out = { bash: get("bash"), python: get("python"), ps };
       break;
     } catch { /* try the next PowerShell */ }
   }
   // Keep only a full answer: a machine that was off is asked again next time.
-  if (out.bash || out.python) toolCache.set(key, out);
+  if (out.bash || out.python || out.ps) toolCache.set(key, out);
   return out;
 }
 

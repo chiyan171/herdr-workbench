@@ -1,7 +1,8 @@
 // Fast preview engine: <2ms cached HTML + warm Chrome CDP daemon, zero-od PNG probe, PDF/raster/SVG/CSV.
-import { createHash } from "crypto"; import * as fsp from "fs/promises"; import { mkdir, readFile, unlink, writeFile } from "fs/promises";
+import { createHash } from "crypto"; import * as fsp from "fs/promises"; import { mkdir, readdir, readFile, rmdir, unlink, writeFile } from "fs/promises";
 import { appHome, exec, home, window as app } from "herdr";
 import { HTML_WIDTH, MAX_BYTES, format, htmlCacheKey, imageSizeFromBytes, isSafeDiscardDir, pngSizeFromBytes, svgDimensions } from "./preview-core.js";
+import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash } from "./platform-runtime.js";
 export * from "./preview-core.js";
 const MAX_INLINE_BYTES = 8 * 1024 * 1024 - 1, MAX_INLINE_PIXELS = 40_000_000, INLINE_FORMAT = { png: "png", jpg: "jpeg", jpeg: "jpeg", gif: "gif", webp: "webp", bmp: "bmp", ico: "ico", icns: "icns", tif: "tiff", tiff: "tiff", heic: "heic", heif: "heic", avif: "avif" };
 const NATIVE_FAST_IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
@@ -11,7 +12,7 @@ const imgCacheDir = () => `${cacheRoot()}/img-cache`;
 const PROJECT_ROOT = 'base=$(realpath -- "$1") && [ -d "$base" ] || exit 1; root=$base; if wt=$(git -C "$base" rev-parse --show-toplevel 2>/dev/null); then wt=$(realpath -- "$wt") || exit 1; case "$base/" in "${wt%/}/"*) root=$wt ;; esac; fi; [ "$root" != / ] || exit 1; project_file(){ file=$(realpath -- "$1") || return 1; case "$file" in "${root%/}/"*) [ -f "$file" ] ;; *) return 1 ;; esac; }';
 const PROJECT_IMAGE = `${PROJECT_ROOT}; project_file "$2" || exit 1; exec 3<"$file" || exit 1; if [ "$(uname)" = Darwin ]; then [ -f /dev/fd/3 ] && [ "$(realpath -- "$file")" = "$file" ] || exit 1; d1=$(stat -L -f '%i %z %m %c' -- /dev/fd/3) && d2=$(stat -L -f '%i %z %m %c' -- "$file") || exit 1; [ "$d1" = "$d2" ] || exit 1; else op=$(realpath -- "/proc/$$/fd/3") && [ -f "/proc/$$/fd/3" ] || exit 1; case "$op" in "\${root%/}/"*) ;; *) exit 1 ;; esac; fi; exec head -c "$3" <&3`;
 const FILE_STAMP = 'sys=$(uname); file_stamp(){ [ "$sys" = Darwin ] && stat -L -f "%z %d %i %.9Fm %.9Fc" "$1" || stat -Lc "%s %d %i %y %z" -- "$1"; }';
-const sha256 = (s) => createHash("sha256").update(s).digest("hex"), cacheRoot = () => `${appHome()}/data/file-editor-preview`, htmlCacheDir = () => `${cacheRoot()}/html-cache`, daemonStateFile = () => `${cacheRoot()}/html-daemon.json`, asset = (p) => p.slice(appHome().length + 1);
+const sha256 = (s) => createHash("sha256").update(s).digest("hex"), cacheRoot = () => `${appHome()}/data/file-editor-preview`, htmlCacheDir = () => `${cacheRoot()}/html-cache`, daemonStateFile = () => `${cacheRoot()}/html-daemon.json`, asset = (p) => { const a = normSlash(appHome()).replace(/\/+$/, ""), f = normSlash(p); return f.toLowerCase().startsWith(`${a.toLowerCase()}/`) ? f.slice(a.length + 1) : p.slice(appHome().length + 1); };
 const exists = (p) => (typeof fsp.exists === "function" ? fsp.exists(p) : fsp.access(p).then(() => true)).catch(() => false);
 const checked = async (cmd, args, opts, run = exec) => { const r = await run(cmd, args, opts); if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0] || `${cmd} failed`); return r.stdout.trim(); };
 export function invalidateStamp(p, on) {
@@ -24,7 +25,7 @@ export function invalidateRemoteCaches(p, on) {
     try {
       const st = JSON.parse(await readFile(sf, "utf8"));
       if (!st?.port || !st?.token) return;
-      await fetch(`http://127.0.0.1:${st.port}/invalidate`, {
+      await fetch(`${daemonBaseUrl(st)}/invalidate`, {
         method: "POST",
         headers: { "Content-Type": "application/json", [hdr]: String(st.token) },
         body: JSON.stringify({ path: p, on: on ?? "" }),
@@ -40,6 +41,16 @@ export async function stamp(p, on, run = exec, { fresh = false } = {}) {
     const hit = stampCache.get(ck);
     if (hit && Date.now() - hit.at < STAMP_TTL_MS) return hit.val;
   }
+  if (!on && run === exec && isWinPlatform(app()?.platform)) {
+    const res = await daemonPost("/stat", { path: p }, true, null, 5000).catch(() => null);
+    if (!res?.ok) throw new Error("Could not read file information");
+    if (res.missing) { stampCache.delete(ck); return null; }
+    const val = { key: String(res.key), size: Number(res.size) };
+    stampCache.delete(ck);
+    stampCache.set(ck, { val, at: Date.now() });
+    if (stampCache.size > 200) stampCache.delete(stampCache.keys().next().value);
+    return val;
+  }
   const r = await run("sh", ["-c", `${FILE_STAMP}; [ -f "$1" ] || exit 2; file_stamp "$1"`, "preview-stat", p], { on, timeout: 5000 });
   if (r.code === 2) { if (run === exec) stampCache.delete(ck); return null; }
   const key = r.stdout.trim(), size = Number(key.split(" ")[0]);
@@ -53,31 +64,76 @@ export async function stamp(p, on, run = exec, { fresh = false } = {}) {
   return val;
 }
 export async function markdownImageStamps(folder, paths, on) {
+  if (!on && isWinPlatform(app()?.platform)) {
+    const node = await findNode();
+    const out = await checked(node, [`${appHome()}/mods/file-editor/hc-stream.mjs`, "md-stamps", folder, ...paths], { timeout: 5000 });
+    const keys = out ? out.split(/\r?\n/) : [];
+    if (keys.length !== paths.length) throw new Error("Could not check Markdown images");
+    return keys;
+  }
   const keys = (await checked("sh", ["-c", `${PROJECT_ROOT}; ${FILE_STAMP}; shift; for p do if project_file "$p" 2>/dev/null && k=$(file_stamp "$file"); then printf '%s\\n' "$k"; else printf '%s\\n' missing; fi; done`, "md-stamps", folder, ...paths], { on, timeout: 5000 })).split("\n");
   if (keys.length !== paths.length) throw new Error("Could not check Markdown images"); return keys;
 }
-export async function directory(run = exec) { const r = cacheRoot(); await mkdir(r, { recursive: true }); return checked("mktemp", ["-d", `${r}/preview.XXXXXXXX`], { timeout: 3000 }, run); }
-export const discard = async (dir) => { if (isSafeDiscardDir(dir, cacheRoot())) await exec("rm", ["-rf", "--", dir], { timeout: 3000 }).catch(() => {}); };
-export const removePage = async (file) => { if (file) await exec("rm", ["-f", "--", file], { timeout: 3000 }).catch(() => {}); };
+export async function directory(run = exec) {
+  const r = cacheRoot();
+  await mkdir(r, { recursive: true });
+  if (run === exec && isWinPlatform(app()?.platform)) {
+    const d = `${r}/preview.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    await mkdir(d, { recursive: true });
+    return d;
+  }
+  return checked("mktemp", ["-d", `${r}/preview.XXXXXXXX`], { timeout: 3000 }, run);
+}
+export const discard = async (dir) => {
+  if (!isSafeDiscardDir(dir, cacheRoot())) return;
+  if (isWinPlatform(app()?.platform)) {
+    try {
+      const ents = await readdir(dir).catch(() => []);
+      for (const e of ents) {
+        const name = typeof e === "string" ? e : e?.name;
+        if (name) await unlink(`${dir}/${name}`).catch(() => {});
+      }
+      await rmdir(dir).catch(() => {});
+    } catch {}
+    return;
+  }
+  await exec("rm", ["-rf", "--", dir], { timeout: 3000 }).catch(() => {});
+};
+export const removePage = async (file) => {
+  if (!file) return;
+  if (isWinPlatform(app()?.platform)) { await unlink(file).catch(() => {}); return; }
+  await exec("rm", ["-f", "--", file], { timeout: 3000 }).catch(() => {});
+};
 let pruned = false, nodePath = null, daemonBoot = null, cachedDaemon = null;
-export const prune = () => { if (pruned) return; pruned = true; exec("find", [cacheRoot(), "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-name", "preview.*", "-mtime", "+1", "-exec", "rm", "-rf", "--", "{}", "+"], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +241 | xargs rm -f -- 2>/dev/null || true', "prune-html", htmlCacheDir()], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +301 | xargs rm -f -- 2>/dev/null || true', "prune-img", imgCacheDir()], { timeout: 3000 }).catch(() => {}); };
+export const prune = () => { if (pruned) return; pruned = true; if (isWinPlatform(app()?.platform)) return; exec("find", [cacheRoot(), "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-name", "preview.*", "-mtime", "+1", "-exec", "rm", "-rf", "--", "{}", "+"], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +241 | xargs rm -f -- 2>/dev/null || true', "prune-html", htmlCacheDir()], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +301 | xargs rm -f -- 2>/dev/null || true', "prune-img", imgCacheDir()], { timeout: 3000 }).catch(() => {}); };
 const pngSize = async (file) => { const sz = pngSizeFromBytes(await readFile(file)); if (!sz) throw new Error("Invalid PNG output"); return sz; };
 const stage = async (p, on, info, dst) => {
   if (info.size > MAX_BYTES) throw new Error("This file exceeds the 50 MiB preview limit");
   if (!on) {
-    await checked("sh", ["-c", 'head -c "$3" "$1" > "$2"', "preview-copy", p, dst, String(info.size + 1)], { timeout: 10000 });
+    if (isWinPlatform(app()?.platform)) {
+      const buf = await readFile(p);
+      if (buf.length > MAX_BYTES) throw new Error("This file exceeds the 50 MiB preview limit");
+      await writeFile(dst, buf);
+    } else {
+      await checked("sh", ["-c", 'head -c "$3" "$1" > "$2"', "preview-copy", p, dst, String(info.size + 1)], { timeout: 10000 });
+    }
   } else {
     const cacheDir = `${cacheRoot()}/remote-media`;
     const cKey = sha256(`${on}\0${p}\0${info.key}`).slice(0, 32);
     const cached = `${cacheDir}/${cKey}`;
     if ((await exists(cached)) && (await stamp(cached, null))?.size === info.size) {
-      await checked("cp", ["-f", cached, dst], { timeout: 5000 });
+      await writeFile(dst, await readFile(cached));
       return;
     }
     await mkdir(cacheDir, { recursive: true });
-    await checked("sh", ["-c", 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); "$HC" exec --on "$1" --timeout 55 -- head -c "$4" -- "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"', "preview-copy", on, p, cached, String(info.size + 1)], { timeout: 60000 });
+    if (isWinPlatform(app()?.platform)) {
+      const node = await findNode();
+      await checked(node, [`${appHome()}/mods/file-editor/hc-stream.mjs`, "get", on, p, cached, String(info.size + 1)], { timeout: 60000 });
+    } else {
+      await checked("sh", ["-c", 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); "$HC" exec --on "$1" --timeout 55 -- head -c "$4" -- "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"', "preview-copy", on, p, cached, String(info.size + 1)], { timeout: 60000 });
+    }
     if ((await stamp(cached, null, exec, { fresh: true }))?.size !== info.size) throw new Error("The file changed while copying. Try again.");
-    await checked("cp", ["-f", cached, dst], { timeout: 5000 });
+    await writeFile(dst, await readFile(cached));
     return;
   }
   if ((await stamp(dst, null, exec, { fresh: true }))?.size !== info.size || (await stamp(p, on, exec, { fresh: true }))?.key !== info.key) throw new Error("The file changed while copying. Try again.");
@@ -128,7 +184,12 @@ export async function readMedia(p, on, kind, info, prev, page) {
         const rmFile = `${rmDir}/${cKey}`;
         if (!(await exists(rmFile)) || (await stamp(rmFile, null, exec, { fresh: true }))?.size !== info.size) {
           await mkdir(rmDir, { recursive: true });
-          await checked("sh", ["-c", 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); "$HC" exec --on "$1" --timeout 55 -- head -c "$4" -- "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"', "preview-copy", on, p, rmFile, String(info.size + 1)], { timeout: 60000 });
+          if (isWinPlatform(app()?.platform)) {
+            const node = await findNode();
+            await checked(node, [`${appHome()}/mods/file-editor/hc-stream.mjs`, "get", on, p, rmFile, String(info.size + 1)], { timeout: 60000 });
+          } else {
+            await checked("sh", ["-c", 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); "$HC" exec --on "$1" --timeout 55 -- head -c "$4" -- "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"', "preview-copy", on, p, rmFile, String(info.size + 1)], { timeout: 60000 });
+          }
         }
         buf = await readFile(rmFile);
       }
@@ -168,7 +229,10 @@ export async function readMarkdownImage(folder, p, on, current, deadline, stampK
   const dir = await directory(run); let kept = false;
   try {
     if (!current()) return null;
-    const src = `${dir}/file.${ext}`, r = await run("sh", ["-c", '[ -n "$1" ] && exec hc exec --on "$1" --timeout 12 -- sh -c "$2" md-img "$3" "$4" "$6" > "$5" || exec sh -c "$2" md-img "$3" "$4" "$6" > "$5"', "md-copy", on ?? "", PROJECT_IMAGE, folder, p, src, String(MAX_INLINE_BYTES + 1)], { timeout: on ? 15000 : 5000 });
+    const src = `${dir}/file.${ext}`;
+    const r = isWinPlatform(app()?.platform)
+      ? await run(await findNode(), [`${appHome()}/mods/file-editor/hc-stream.mjs`, "md-img", on ?? "", folder, p, src, String(MAX_INLINE_BYTES + 1)], { timeout: on ? 15000 : 5000 })
+      : await run("sh", ["-c", '[ -n "$1" ] && exec hc exec --on "$1" --timeout 12 -- sh -c "$2" md-img "$3" "$4" "$6" > "$5" || exec sh -c "$2" md-img "$3" "$4" "$6" > "$5"', "md-copy", on ?? "", PROJECT_IMAGE, folder, p, src, String(MAX_INLINE_BYTES + 1)], { timeout: on ? 15000 : 5000 });
     if (r.code !== 0) throw new Error("Image is missing, unreadable, or outside the document's project");
     const szBuf = NATIVE_FAST_IMAGES.has(ext) ? await readFile(src).catch(() => null) : null;
     if (!current()) return null;
@@ -205,8 +269,9 @@ export async function readMarkdownImage(folder, p, on, current, deadline, stampK
 }
 async function findNode() {
   if (nodePath) return nodePath;
-  const r = await exec("sh", ["-c", 'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; exit 1', "find-node", home()], { timeout: 3000 }).catch(() => null);
-  nodePath = r?.code === 0 ? r.stdout.trim() : null; if (!nodePath) throw new Error("Node.js not found for HTML preview"); return nodePath;
+  nodePath = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
+  if (!nodePath) throw new Error("Node.js not found for HTML preview");
+  return nodePath;
 }
 function cleanFetchInit(init = {}) {
   const out = {};
@@ -226,8 +291,9 @@ function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
   req.catch(() => {});
   return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
 }
+const htmlRpcOpts = (sleepFn, timeoutMs) => ({ timeoutMs, sleepFn, exec, home: home(), appHome: appHome(), platform: app()?.platform });
 async function readLiveDaemon(sleepFn = null) {
-  try { const st = JSON.parse(await readFile(daemonStateFile(), "utf8")); if (st?.v !== 3 || !st.port || !st.token) return null; const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-herdr-token": st.token } }, 3000, sleepFn); return r.ok ? st : null; } catch { return null; }
+  try { const st = JSON.parse(await readFile(daemonStateFile(), "utf8")); if (st?.v !== 3 || !st.port || !st.token) return null; const r = await daemonFetch(st, "/health", { headers: { "x-herdr-token": st.token } }, htmlRpcOpts(sleepFn, 3000)); return r.ok ? st : null; } catch { return null; }
 }
 const shouldRetryDaemon = (e) => !(e && typeof e.httpStatus === "number" && e.httpStatus !== 401 && e.httpStatus !== 403);
 async function ensureDaemon(sleepFn = null, forceRefresh = false) {
@@ -235,8 +301,19 @@ async function ensureDaemon(sleepFn = null, forceRefresh = false) {
   const live = await readLiveDaemon(sleepFn); if (live) { cachedDaemon = live; return live; }
   if (!daemonBoot) daemonBoot = (async () => {
     const node = await findNode(), sf = daemonStateFile(), root = cacheRoot(); await mkdir(root, { recursive: true });
-    await exec("sh", ["-c", 'LOCK="$5/html-daemon.lock"; if ! mkdir "$LOCK" 2>/dev/null; then [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || exit 0; fi; trap \'rmdir "$LOCK" 2>/dev/null || true\' EXIT; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 & sleep 0.1', "start-html-daemon", node, `${appHome()}/mods/file-editor/html-daemon.mjs`, sf, home(), root], { timeout: 5000 });
-    for (let i = 0; i < 60; i++) { const ok = await readLiveDaemon(sleepFn); if (ok) { cachedDaemon = ok; return ok; } if (sleepFn) await sleepFn(20); else await new Promise((r) => exec("sh", ["-c", "sleep 0.02"], { timeout: 1000 }).then(r, r)); }
+    if (isWinPlatform(app()?.platform)) {
+      const boot = await exec(node, [`${appHome()}/mods/file-editor/html-daemon.mjs`, sf, home(), root, "--detach"], { timeout: 5000 });
+      if (boot.code !== 0) throw new Error(boot.stderr || "HTML preview daemon launch failed");
+    } else {
+      await exec("sh", ["-c", 'LOCK="$5/html-daemon.lock"; if ! mkdir "$LOCK" 2>/dev/null; then [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || exit 0; fi; trap \'rmdir "$LOCK" 2>/dev/null || true\' EXIT; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 & sleep 0.1', "start-html-daemon", node, `${appHome()}/mods/file-editor/html-daemon.mjs`, sf, home(), root], { timeout: 5000 });
+    }
+    for (let i = 0; i < 60; i++) {
+      const ok = await readLiveDaemon(sleepFn);
+      if (ok) { cachedDaemon = ok; return ok; }
+      if (sleepFn) await sleepFn(20);
+      else if (isWinPlatform(app()?.platform)) await exec(node, ["-e", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20)"], { timeout: 1000 }).catch(() => {});
+      else await new Promise((r) => exec("sh", ["-c", "sleep 0.02"], { timeout: 1000 }).then(r, r));
+    }
     throw new Error("HTML preview daemon failed to start");
   })().finally(() => { daemonBoot = null; });
   return daemonBoot;
@@ -244,7 +321,7 @@ async function ensureDaemon(sleepFn = null, forceRefresh = false) {
 async function daemonPost(ep, payload, retry = true, sleepFn = null, timeoutMs = 12000) {
   const st = await ensureDaemon(sleepFn, !retry);
   try {
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": st.token }, body: JSON.stringify(payload) }, timeoutMs, sleepFn);
+    const r = await daemonFetch(st, ep, { method: "POST", headers: { "Content-Type": "application/json", "x-herdr-token": st.token }, body: JSON.stringify(payload) }, htmlRpcOpts(sleepFn, timeoutMs));
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { const err = new Error(d?.error || `HTML preview HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
     return d;
@@ -293,7 +370,9 @@ export async function readLargeText(p, on, limit = 16 * 1024 * 1024) {
   const tmp = `${tmpDir}/lt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}.tmp`;
   await mkdir(tmpDir, { recursive: true });
   try {
-    const r = await exec("sh", ["-c", 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); "$HC" exec --on "$1" --timeout 20 -- head -c "$3" -- "$2" > "$4"', "remote-large-text", on, p, String(limit), tmp], { timeout: 25000 });
+    const r = isWinPlatform(app()?.platform)
+      ? await exec(await findNode(), [`${appHome()}/mods/file-editor/hc-stream.mjs`, "get", on, p, tmp, String(limit)], { timeout: 25000 })
+      : await exec("sh", ["-c", 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); "$HC" exec --on "$1" --timeout 20 -- head -c "$3" -- "$2" > "$4"', "remote-large-text", on, p, String(limit), tmp], { timeout: 25000 });
     if (r.code !== 0) throw new Error(r.stderr.trim() || "Could not read remote file");
     const raw = await readFile(tmp, "utf8");
     return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;

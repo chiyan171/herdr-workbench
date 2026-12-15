@@ -23,6 +23,7 @@ import {
   probeLocalModelEnv, schedulerAgentToTool, toolToSchedulerAgent,
 } from "./models.js";
 import ModelMenu, { MODEL_PICK_KEY, modelMenuHeight } from "./model-menu.js";
+import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, pathBase } from "./platform-runtime.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const SCHED_AI_TOOLS = new Set(["claude", "codex", "agy", "pi", "opencode"]);
@@ -38,22 +39,7 @@ const dataRoot = () => `${appHome()}/data/scheduler`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const daemonScript = () => `${appHome()}/mods/scheduler/scheduler-daemon.mjs`;
 
-let cachedNode = null;
-async function findNode() {
-  if (cachedNode) return cachedNode;
-  if (app()?.platform === "windows") {
-    const node = await exec("node.exe", ["-p", "process.execPath"], { timeout: 3000 }).catch(() => null);
-    cachedNode = node?.code === 0 ? node.stdout.trim() : null;
-    return cachedNode;
-  }
-  const r = await exec(
-    "sh",
-    ["-c", 'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; exit 1', "sched-node", home()],
-    { timeout: 3000 },
-  ).catch(() => null);
-  cachedNode = r?.code === 0 ? r.stdout.trim() : null;
-  return cachedNode;
-}
+const findNode = () => findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
 
 function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
   const opts = {};
@@ -78,26 +64,29 @@ function shouldRetryDaemonError(e) {
   return !code || code === 401;
 }
 
+const schedRpcOpts = (sleepFn, timeoutMs) => ({ timeoutMs, sleepFn, exec, home: home(), appHome: appHome(), platform: app()?.platform });
 async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
     if (st?.v !== 1 || !st.port || !st.token) return null;
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, {
+    const r = await daemonFetch(st, "/health", {
       headers: { "x-sched-token": st.token },
-    }, 3000, sleepFn);
+    }, schedRpcOpts(sleepFn, 3000));
     return r.ok ? st : null;
   } catch { return null; }
 }
 
 let daemonBoot = null;
+let daemonBootFailAt = 0;
 async function ensureDaemon(sleepFn) {
   const live = await readLiveDaemon(sleepFn);
-  if (live) return live;
+  if (live) { daemonBootFailAt = 0; return live; }
+  if (Date.now() - daemonBootFailAt < 3000) throw new Error("scheduler-daemon 启动冷却中，请稍候");
   if (!daemonBoot) {
     daemonBoot = (async () => {
       const node = await findNode();
       if (!node) throw new Error("未找到 Node.js，无法启动定时任务守护进程");
-      if (app()?.platform === "windows") {
+      if (isWinPlatform(app()?.platform)) {
         const boot = await exec(node, [daemonScript(), stateFile(), dataRoot(), "--detach"], { timeout: 5000 });
         if (boot.code !== 0) throw new Error(boot.stderr || "Scheduler launch failed");
       } else await exec(
@@ -107,10 +96,13 @@ async function ensureDaemon(sleepFn) {
       );
       for (let i = 0; i < 30; i++) {
         const ok = await readLiveDaemon(sleepFn);
-        if (ok) return ok;
+        if (ok) { daemonBootFailAt = 0; return ok; }
         if (sleepFn) { try { await sleepFn(80); } catch { break; } }
       }
-      throw new Error("scheduler-daemon 启动超时");
+      daemonBootFailAt = Date.now();
+      const err = new Error("scheduler-daemon 启动超时");
+      err.bootFailed = true;
+      throw err;
     })().finally(() => { daemonBoot = null; });
   }
   return daemonBoot;
@@ -127,7 +119,7 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(payload ?? {});
     }
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, init, 5000, sleepFn);
+    const r = await daemonFetch(st, ep, init, schedRpcOpts(sleepFn, 5000));
     const d = await r.json().catch(() => ({}));
     if (!r.ok) {
       const err = new Error(d?.error || `HTTP ${r.status}`);
@@ -136,7 +128,7 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
     }
     return d;
   } catch (e) {
-    if (retry && shouldRetryDaemonError(e)) {
+    if (retry && !e?.bootFailed && shouldRetryDaemonError(e)) {
       if (e?.httpStatus === 401) await unlink(stateFile()).catch(() => {});
       return daemonReq(method, ep, payload, false, sleepFn);
     }
@@ -145,13 +137,14 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
 }
 
 function normalizeDir(p) {
-  return String(p ?? "").trim().replace(/\/+$/, "");
+  const s = normSlash(String(p ?? "").trim()).replace(/\/+$/, "");
+  return /^[a-zA-Z]:$/.test(s) ? `${s}/` : s;
 }
 
 function baseName(p) {
   const clean = normalizeDir(p);
   if (!clean) return "~";
-  return clean.split("/").filter(Boolean).pop() || clean;
+  return pathBase(clean) || clean;
 }
 
 function activeSpaceFolder() {
@@ -857,7 +850,7 @@ export default class SchedulerView extends View {
       notify({ title: "尚未建立持久会话", body: "请先点击「运行」执行一次，系统会自动绑定持久会话。", level: "warning" });
       return;
     }
-    const argv = buildInteractiveResumeArgv(job);
+    const argv = buildInteractiveResumeArgv(job, { platform: app()?.platform });
     if (!argv.length) {
       notify({ title: "不支持交互打开", body: `${job.agent} 任务无交互会话可恢复，请查看运行日志。`, level: "info" });
       return;

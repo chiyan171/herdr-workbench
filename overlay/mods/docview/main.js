@@ -8,6 +8,7 @@ import { SheetView } from "./sheetview.js";
 import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import { fileExists, isWinPlatform, pathParent } from "./platform-runtime.js";
 
 function webTabName(url) {
   try {
@@ -21,7 +22,7 @@ function webTabName(url) {
 
 const SLIDES = new Set(["ppt", "pptx", "pptm", "pps", "ppsx", "odp"]);
 let copies = 0;
-const parentDir = (p) => String(p ?? "").replace(/\/[^/]*$/, "") || p;
+const parentDir = (p) => pathParent(p) || p;
 const mb = (n) => (Number(n) / 1e6).toFixed(1);
 const bytes = (n) => !Number.isFinite(n) ? "" : n < 1e3 ? `${n} B` : n < 1e6 ? `${(n / 1e3).toFixed(n < 1e4 ? 1 : 0)} KB` : `${(n / 1e6).toFixed(1)} MB`;
 const ownProps = () => { let p = props(); if (typeof p === "string") try { p = JSON.parse(p); } catch { p = null; } return p && typeof p === "object" ? p : {}; };
@@ -147,7 +148,7 @@ export default class DocView extends View {
           this.go(handoffPage, cx);
         }
         if (alive()) this.prefetchNext(this.preview, this.token, cx);
-        if (alive()) cx.spawn(async (cx) => this.loadThumbs(next, cx));
+        if (alive()) await this.loadThumbs(next, cx);
       }
       return;
     }
@@ -319,7 +320,7 @@ export default class DocView extends View {
           const sh = this.preview; this.status = "Converting with LibreOffice…"; cx.notify();
           const pages = await pagesOf(sh.local, sh.ext, sh.key, { size: sh.size }, () => this.file === file, (ms) => cx.sleep(ms));
           if (this.file === file && await this.viewer.show({ path: pages.path, ext: pages.ext || "png", width: pages.width, height: pages.height }, cx, () => this.file === file)) {
-            this.table = sh; this.preview = pages; cx.notify(); cx.spawn(async (cx) => this.loadThumbs(pages, cx));
+            this.table = sh; this.preview = pages; this.busy = null; this.status = null; cx.notify(); await this.loadThumbs(pages, cx);
           }
         } else {
           const st = await statFile(file.on, file.path); if (!st) throw new Error("File not found");
@@ -395,7 +396,9 @@ export default class DocView extends View {
       return;
     }
     cx.spawn(async () => {
-      const exists = await exec("test", ["-f", target.path], { on, timeout: 4000 }).then((r) => r.code === 0, () => false);
+      const exists = !on && isWinPlatform(app()?.platform)
+        ? await fileExists(target.path)
+        : await exec("test", ["-f", target.path], { on, timeout: 4000 }).then((r) => r.code === 0, () => false);
       if (!exists) { notify({ title: "文件不存在", body: target.path, level: "warning", timeout: 2400 }); return; }
       const name = baseName(target.path) || target.path;
       if (target.kind === "html" && !on && !sp?.machine) {
@@ -473,7 +476,7 @@ export default class DocView extends View {
         .child(div().flex_1().min_w(0).truncate().font_semibold().child(name))
         .when(Boolean(this.file), (el) => el.child(this.btn("dv-refresh", "↻", (cx) => this.act("refresh", cx), t, false, "刷新预览"))
           .child(this.btn("dv-reveal", "定位", (cx) => this.act("reveal", cx), t, false, "在 Files 侧边栏定位"))
-          .when(!this.file?.on, (d) => d.child(this.btn("dv-finder", "Finder", (cx) => this.act("finder", cx), t, false, revealInFinderLabel(app()?.platform))))
+          .when(!this.file?.on, (d) => d.child(this.btn("dv-finder", isWinPlatform(app()?.platform) ? "资源管理器" : "Finder", (cx) => this.act("finder", cx), t, false, revealInFinderLabel(app()?.platform))))
           .child(this.btn("dv-copy", "绝对路径", (cx) => this.act("copy", cx), t, false, "复制绝对路径"))
           .child(this.btn("dv-copy-rel", "相对路径", (cx) => this.act("copy-rel", cx), t, false, "复制相对路径"))
           .child(this.btn("dv-open", this.busy === "open" ? "打开中…" : "外部打开", (cx) => this.act("open", cx), t, false, "用系统默认应用打开"))

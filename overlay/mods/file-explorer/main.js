@@ -25,6 +25,7 @@ import * as ops from "./ops.js";
 import * as docs from "./docs.js";
 import { batchGitStatusRemote, batchListDirsRemote, batchPrefetchChildren, downloadRemoteAndOpenLocal, PREFETCH_SKIP_DIRS, resolveSpaceLocationForFiles } from "./remote-batch.js";
 import { formatShortcut } from "./shortcut.js";
+import { daemonBaseUrl, findNodeBin as resolveNodeBin, isWinPlatform, openExternalTarget, pathBase } from "./platform-runtime.js";
 
 const MOD = "file-explorer";
 const DOC_ROW_H = 38;
@@ -43,14 +44,7 @@ const remoteHomeCache = globalThis[Symbol.for("file-explorer.remoteHomes.v1")] i
 const lruSet = (map, k, v, max = 20) => { map.delete(k); map.set(k, v); if (map.size > max) map.delete(map.keys().next().value); };
 const docCachePath = (pk) => `${appHome()}/data/file-explorer/docs-cache/${createHash("sha256").update(pk).digest("hex").slice(0, 16)}.json`;
 const treeCachePath = (tk) => `${appHome()}/data/file-explorer/tree-cache/${createHash("sha256").update(tk).digest("hex").slice(0, 16)}.json`;
-async function findNodeBin() {
-  const cached = globalThis[Symbol.for("file-explorer.nodeBin.v1")];
-  if (cached !== undefined) return cached;
-  const r = await exec("sh", ["-c", 'PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; command -v node 2>/dev/null || true'], { timeout: 2000 }).catch(() => null);
-  const bin = r?.code === 0 ? r.stdout.trim() || null : null;
-  globalThis[Symbol.for("file-explorer.nodeBin.v1")] = bin;
-  return bin;
-}
+const findNodeBin = () => resolveNodeBin({ exec, home: home(), appHome: appHome(), platform: window()?.platform });
 // The mod that shows a file, one pane a tab, and what it reads in shared state (its header).
 const EDITOR = "file-editor";
 const DOCVIEW = "docview";
@@ -514,7 +508,7 @@ export default class Files extends View {
     try {
       const st = JSON.parse(await readFile(sf, "utf8"));
       if (st?.v !== 1 || !st.port || !st.token) return null;
-      const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } }, 1500);
+      const r = await fetchWithTimeout(`${daemonBaseUrl(st)}/health`, { headers: { "x-docview-token": st.token } }, 1500);
       return r.ok ? st : null;
     } catch { return null; }
   };
@@ -522,15 +516,19 @@ export default class Files extends View {
   if (!st) {
     const node = await findNodeBin();
     if (!node) return;
-    await exec("sh", ["-c", 'mkdir -p "$4" && LOCK="$4/boot.lock"; if ! mkdir "$LOCK" 2>/dev/null; then [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || exit 0; fi; trap \'rmdir "$LOCK" 2>/dev/null || true\' EXIT; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 & sleep 0.2', "boot-docview", node, `${appHome()}/mods/docview/docview-daemon.mjs`, sf, root], { timeout: 4000 }).catch(() => {});
+    if (isWinPlatform(window()?.platform)) {
+      await exec(node, [`${appHome()}/mods/docview/docview-daemon.mjs`, sf, root, "--detach"], { timeout: 4000 }).catch(() => {});
+    } else {
+      await exec("sh", ["-c", 'mkdir -p "$4" && LOCK="$4/boot.lock"; if ! mkdir "$LOCK" 2>/dev/null; then [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || exit 0; fi; trap \'rmdir "$LOCK" 2>/dev/null || true\' EXIT; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 & sleep 0.2', "boot-docview", node, `${appHome()}/mods/docview/docview-daemon.mjs`, sf, root], { timeout: 4000 }).catch(() => {});
+    }
     for (let i = 0; i < 40 && !st; i++) { await cx.sleep(25); st = await readLive(); }
   }
   if (st?.port && st?.token) {
-    try { setShared("docview.daemon", { port: st.port, token: st.token }); } catch {}
+    try { setShared("docview.daemon", { port: st.port, host: st.host, token: st.token }); } catch {}
   }
   if (!st) return;
   if (paths.length) {
-    await fetchWithTimeout(`http://127.0.0.1:${st.port}/prewarm`, {
+    await fetchWithTimeout(`${daemonBaseUrl(st)}/prewarm`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-docview-token": st.token },
       body: JSON.stringify({ paths }),
@@ -556,7 +554,7 @@ export default class Files extends View {
       try { st = JSON.parse(await readFile(sf, "utf8")); } catch { return; }
       if (st?.v !== 1 || !st.port || !st.token) return;
       const pollHealth = async () => {
-        const req = fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token } });
+        const req = fetch(`${daemonBaseUrl(st)}/health`, { headers: { "x-docview-token": st.token } });
         req.catch(() => {});
         const hr = cx?.sleep
           ? await Promise.race([req, cx.sleep(1500).then(() => null)]).catch(() => null)
@@ -588,7 +586,7 @@ export default class Files extends View {
       }
       const queued = [...decks, ...others].slice(0, maxTotal);
       if (!queued.length) return;
-      await fetch(`http://127.0.0.1:${st.port}/prewarm`, {
+      await fetch(`${daemonBaseUrl(st)}/prewarm`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-docview-token": st.token },
         body: JSON.stringify({ paths: queued }),
@@ -633,7 +631,7 @@ export default class Files extends View {
       const readState = async () => {
         const st = JSON.parse(await readFile(hsf, "utf8").catch(() => "null"));
         if (st?.v !== 3 || !st.port || !st.token) return null;
-        const health = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-herdr-token": st.token } }).catch(() => null);
+        const health = await fetch(`${daemonBaseUrl(st)}/health`, { headers: { "x-herdr-token": st.token } }).catch(() => null);
         return health?.ok ? st : null;
       };
       let hst = await readState();
@@ -641,16 +639,20 @@ export default class Files extends View {
         const node = await findNodeBin();
         if (!node) return;
         await mkdir(root, { recursive: true });
-        // Share the editor's launch lock so a click during prewarm cannot start a second daemon.
-        await exec("sh", ["-c", 'mkdir "$5/html-daemon.lock" 2>/dev/null || exit 0; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 & sleep 0.1; rmdir "$5/html-daemon.lock"',
-          "warm-html", node, `${appHome()}/mods/file-editor/html-daemon.mjs`, hsf, home(), root], { timeout: 3000 });
+        if (isWinPlatform(window()?.platform)) {
+          await exec(node, [`${appHome()}/mods/file-editor/html-daemon.mjs`, hsf, home(), root, "--detach"], { timeout: 4000 }).catch(() => {});
+        } else {
+          // Share the editor's launch lock so a click during prewarm cannot start a second daemon.
+          await exec("sh", ["-c", 'mkdir "$5/html-daemon.lock" 2>/dev/null || exit 0; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 & sleep 0.1; rmdir "$5/html-daemon.lock"',
+            "warm-html", node, `${appHome()}/mods/file-editor/html-daemon.mjs`, hsf, home(), root], { timeout: 3000 });
+        }
         for (let i = 0; i < 30 && !hst; i++) {
           await cx.sleep(30);
           hst = await readState();
         }
         if (!hst) return;
       }
-      await fetch(`http://127.0.0.1:${hst.port}/prewarm`, {
+      await fetch(`${daemonBaseUrl(hst)}/prewarm`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-herdr-token": String(hst.token) },
         body: JSON.stringify({ items: picked.map((p) => ({ path: p, on })) }),
@@ -1372,23 +1374,19 @@ export default class Files extends View {
     if (!this.root) return;
     this.touchDocRecent(path);
     const abs = ops.under(this.root, path);
-    const winDoc = docs.windowsDocumentPath(abs, window()?.platform, this.on);
-    if (winDoc) {
-      exec("explorer.exe", [winDoc], { timeout: 5000 }).catch((e) =>
-        notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
-      return;
-    }
     if (docs.isExternalOnlyFile(abs)) {
       if (this.on) {
-        downloadRemoteAndOpenLocal(this.on, abs, exec, appHome()).then(() => {
-          notify({ title: "已下载并用本机默认软件打开", body: abs.split("/").pop(), level: "info", timeout: 2000 });
-        }, (e) => notify({ title: "远端文件外部打开失败", body: String(e?.message ?? e), level: "error" }));
+        const plat = window()?.platform;
+        (isWinPlatform(plat) ? resolveNodeBin({ exec, home: home(), appHome: appHome(), platform: plat }) : Promise.resolve(null))
+          .then((node) => downloadRemoteAndOpenLocal(this.on, abs, exec, appHome(), { platform: plat, appHome: appHome(), home: home(), node }))
+          .then(() => {
+            notify({ title: "已下载并用本机默认软件打开", body: pathBase(abs), level: "info", timeout: 2000 });
+          }, (e) => notify({ title: "远端文件外部打开失败", body: String(e?.message ?? e), level: "error" }));
         return;
       }
-      const opener = window()?.platform === "macos" ? "open" : "xdg-open";
-      exec(opener, [abs], { timeout: 5000 }).then((r) => {
-        if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || abs, level: "error" });
-        else notify({ title: "已用系统默认软件打开", body: abs.split("/").pop(), level: "info", timeout: 1800 });
+      openExternalTarget(abs, { exec, platform: window()?.platform ?? "macos" }).then((r) => {
+        if (r && r.code !== 0) notify({ title: "外部打开失败", body: r.stderr?.trim() || abs, level: "error" });
+        else notify({ title: "已用系统默认软件打开", body: pathBase(abs), level: "info", timeout: 1800 });
       }, (e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
       return;
     }

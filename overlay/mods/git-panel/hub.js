@@ -5,8 +5,9 @@
 // A repository that is not on GitHub, or a machine without `gh` or not logged in to it, has
 // no marks, and nothing says so: the panel is about git first.
 
-import { exec, home } from "herdr";
+import { appHome, exec, home, window as app } from "herdr";
 import { parseGitHubRepoFromRemotes } from "./remote-batch.js";
+import { findToolBin, isWinPlatform } from "./platform-runtime.js";
 
 const TIMEOUT = 20000;
 const MOST = 60;
@@ -16,11 +17,7 @@ const remoteGhAvail = globalThis[Symbol.for("git-panel.remoteGhAvail.v1")] insta
 let localGhBin = null;
 async function findLocalGh() {
   if (localGhBin) return localGhBin;
-  for (const p of ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]) {
-    const r = await exec("test", ["-x", p], { timeout: 1500 }).catch(() => null);
-    if (r?.code === 0) { localGhBin = p; return p; }
-  }
-  localGhBin = "gh";
+  localGhBin = (await findToolBin("gh", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "gh";
   return localGhBin;
 }
 
@@ -106,6 +103,14 @@ const LOG = `{
 
 export async function failedLog(id, cwd, on, repo) {
   const useLocal = Boolean(on && remoteGhAvail.get(on) === false);
+  if ((!on || useLocal) && isWinPlatform(app()?.platform)) {
+    const gh = await findLocalGh();
+    const r = await exec(gh, ["run", "view", "--job", String(id), "--repo", repo, "--log-failed"], { cwd: useLocal ? home() : cwd, timeout: 60000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+    const raw = `${r.stdout || ""}${r.stderr || ""}`.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trimEnd();
+    if (r.code !== 0) throw new Error(raw.slice(-700).trim() || "GitHub could not provide the job log.");
+    const lines = raw.split(/\r?\n/);
+    return (lines.length > 160 ? "… earlier output omitted …\n" : "") + lines.slice(-160).join("\n");
+  }
   const runOpts = useLocal ? { cwd: home(), on: null, timeout: 60000 } : { cwd, on, timeout: 60000 };
   let result = await exec("sh", ["-c", LOG, "gh-log", String(id), repo], runOpts).catch(() => ({ code: 127, stdout: "", stderr: "" }));
   if (on && !useLocal && (result.code !== 0 || !/\n0\n?$/.test(result.stdout || ""))) {

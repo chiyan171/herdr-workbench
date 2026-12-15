@@ -571,7 +571,7 @@ test("GF14 [I-FORGE-MAGPIE-NO-FALSE-POS]: Magpie import never false-positives wi
   assert.ok(prViewSrc.includes("已检测到 Magpie，但未配置") && prViewSrc.includes("本机未安装第三方 Magpie"), "pr-view.js must distinguish uninstalled vs no-token Magpie");
 });
 
-test("AI commit discovery and execution share inherited NVM paths and preserve literal prompts", () => {
+test("AI commit discovery and execution share inherited NVM paths and preserve literal prompts", { skip: process.platform === "win32" && "POSIX /bin/sh NVM test" }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "writer path-"));
   try {
     const bin = path.join(dir, ".nvm/versions/node/v22.0.0/bin");

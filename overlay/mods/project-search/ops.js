@@ -10,9 +10,10 @@
 //   { op: "replace",     path, id? }      one match, or every match listed in the file
 //   { op: "replace-all" }                 every match listed
 
-import { exec, shared, setShared, readTextFile, writeTextFile } from "herdr";
+import { appHome, exec, home, shared, setShared, readTextFile, writeTextFile, window as app } from "herdr";
 import * as search from "./search.js";
 import * as remote from "./remote.js";
+import { findNodeBin, isWinPlatform, normSlash, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
 
 const KEY = "project-search.request";
 // A request older than this was left by a window that closed before taking it.
@@ -20,8 +21,11 @@ const FRESH = 10000;
 // How long a search may take, and the most it may say, in bytes.
 const TIMEOUT = 20000, BYTES = 3000000;
 
-export const base = (path) => path.slice(path.lastIndexOf("/") + 1);
-export const parent = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
+export const base = (path) => pathBase(path);
+export const parent = (path) => {
+  const s = normSlash(path);
+  return s.includes("/") ? pathParent(s) : "";
+};
 
 export function request(r) {
   const now = Date.now(), pending = {};
@@ -150,6 +154,7 @@ export const token = () => `${Date.now().toString(36)}${Math.random().toString(3
 // cancel an exec, and a search of a big project can take seconds, which the next one would
 // wait for. Never rejects. Without pkill there, the search runs to its end, as before.
 export async function stop(id, on) {
+  if (!on && isWinPlatform(app()?.platform)) return;
   await exec("sh", ["-c", STOP, "project-search", id], { on, timeout: 5000 }).catch(() => null);
 }
 
@@ -159,7 +164,15 @@ export async function stop(id, on) {
 // is most of a search's time): { stale: true }.
 export async function find(root, on, o, stale, id) {
   let done;
-  try { done = await exec("sh", ["-c", FIND, "project-search", String(search.MOST), String(BYTES), id, KEEP, PY_FALLBACK, ...search.args(o)], { cwd: root, on, timeout: TIMEOUT }); }
+  try {
+    if (!on && isWinPlatform(app()?.platform)) {
+      const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
+      if (!node) return { error: "Node.js not found for project search" };
+      done = await exec(node, [`${appHome()}/mods/project-search/search-files.mjs`, root, String(search.MOST), String(BYTES), ...search.args(o)], { cwd: root, timeout: TIMEOUT });
+    } else {
+      done = await exec("sh", ["-c", FIND, "project-search", String(search.MOST), String(BYTES), id, KEEP, PY_FALLBACK, ...search.args(o)], { cwd: root, on, timeout: TIMEOUT });
+    }
+  }
   catch (e) {
     const said = String(e?.message ?? e), late = /tim(ed|e) ?out/i.test(said);
     // Herdr ends only the shell: ripgrep would go on.
@@ -184,7 +197,7 @@ function unfit(text) {
 
 // A path under an absolute folder: a root of `/` would give `//x` (Herdr's Files, 0.1.19).
 // The root keeps the terminal's spelling; only the one slash between is added.
-export const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
+export const under = (root, path) => pathUnder(root, path);
 
 const write = (path, on, text, expected) => (on ? remote.write(path, on, text, expected) : writeTextFile(path, text, expected));
 

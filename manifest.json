@@ -3,8 +3,8 @@
   "version": "1.0.0",
   "engines": {
     "node": ">=22.5.0",
-    "os": ["darwin"],
-    "osExperimental": ["linux", "win32"]
+    "os": ["darwin", "win32"],
+    "osExperimental": ["linux"]
   },
   "dependencies": {
     "required": [

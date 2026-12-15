@@ -267,8 +267,9 @@ export function nameError(name) {
 
 // Parse `git worktree list --porcelain` into normalized worktree records.
 export function parseWorktrees(porcelainText, currentRoot = "") {
-  const norm = (p) => String(p ?? "").replace(/\/+$/, "");
+  const norm = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
   const cur = norm(currentRoot);
+  const winDrive = /^[a-zA-Z]:\//;
   const blocks = String(porcelainText ?? "").replace(/\r/g, "").trim().split(/\n\s*\n/).filter(Boolean);
   const out = [];
   for (let i = 0; i < blocks.length; i++) {
@@ -303,7 +304,7 @@ export function parseWorktrees(porcelainText, currentRoot = "") {
     }
     if (!wt.path) continue;
     wt.name = wt.path.slice(wt.path.lastIndexOf("/") + 1) || wt.path;
-    wt.isCurrent = Boolean(cur) && wt.path === cur;
+    wt.isCurrent = Boolean(cur) && (wt.path === cur || (winDrive.test(wt.path) && winDrive.test(cur) && wt.path.toLowerCase() === cur.toLowerCase()));
     out.push(wt);
   }
   return out;

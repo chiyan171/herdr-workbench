@@ -22,24 +22,31 @@ curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/inst
 
 按 `Cmd+Shift+L`，选择 **Power Tools**（`herdr-powertools`）。首次使用 Office 预览需要初始化转换器。可在本地源码目录运行 `bash install.sh --doctor` 查看缺少的工具。
 
-### Windows x86_64 · 实验支持
+### Windows 11 x86_64
 
-在 PowerShell 5.1 或 7 中确认 `node.exe --version` 可用。若刚安装 Node.js，请重启终端和 Herdr。推荐安装 Git for Windows，并将其提供的 `sh.exe` 加入 Herdr 的 PATH，供 Git 仓库探测和部分文件操作使用。
+在 PowerShell 5.1 或 7 中确认 `node.exe --version`（Node.js `>=22.5`）和 `git --version` 可用。无需配置 `sh.exe` 或 `bash.exe` 即可完整使用全部本地工作区；安装便携版 `ripgrep`、`poppler`、`gh` 可进一步获得 PDF 逐页渲染、极速检索与 PR 面板。
 
 ```powershell
 & ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.ps1')))
 ```
 
-重启 Herdr，从命令面板选择 `layout.switch` → **Power Tools**。可用 `herdr-app do layout.switch --name herdr-powertools` 切换。机器限制在线脚本时，按组织策略审阅并运行解压版 `./install.ps1`。
+本地源码目录安装 / 升级 / 回滚 / 卸载（默认策略下使用 `-ExecutionPolicy Bypass`）：
 
-| 能力 | macOS | Windows x64 | Linux |
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+重启 Herdr 后按 `Ctrl+Shift+L` 或运行 `herdr-app do layout.switch --name herdr-powertools` 切换至 **Power Tools**。快捷键自动映射为 Windows 原生 `Ctrl+...` / `Alt+...`（如 `Ctrl+O` 跳转文件、`Ctrl+Shift+F` 全局搜索、`Ctrl+Shift+G` Git 面板、`Ctrl+Shift+P` 命令面板）。
+
+| 能力 | macOS | Windows 11 x64 | Linux |
 |---|---|---|---|
-| 安装、升级、回滚、卸载 | Bash | PowerShell | Bash，实验支持 |
-| 本地 PDF、Office、HTML | DocView、WKWebView | Files 调起系统关联应用 | 依赖 Poppler 等本地工具 |
-| 会话、Prompt、定时服务 | Node.js | Node.js，登录自启动需另行安排 | Node.js |
-| Git、SSH、Web 标注 | 按工具配置 | 部分路径依赖 Unix 工具，桌面交互待验证 | 部分功能依赖桌面环境 |
+| 安装、升级、回滚、卸载 | Bash (`install.sh`) | PowerShell 5.1/7 (`install.ps1`) | Bash，实验支持 |
+| 本地 PDF、Office、HTML | DocView、WKWebView | DocView（Poppler + 内置 OOXML）、Chrome/Edge CDP 实时预览 | 依赖 Poppler 等本地工具 |
+| 文件树、搜索、快速跳转 | `rg` + 原生脚本 | `rg` + 零 `sh` Node 引擎（支持中文路径与大小写重命名） | `rg` + POSIX 脚本 |
+| 会话、Prompt、定时服务 | Node.js + LaunchAgent | Node.js（支持原生 PowerShell 任务与 `::1` 双栈防端口耗尽） | Node.js |
+| Git、Diff、Web 标注 | 完整支持 | 零 `sh` 本地 Git/Diff、Browser Annotator（远端 SSH 复用远端 POSIX） | 部分功能依赖桌面环境 |
 
-Windows CI 在独立目录验证 PowerShell 生命周期、中文路径、Prompt 初始化、会话索引和定时服务启动。桌面交互和 SSH 远端工作流仍需 Windows 真机验证。Linux 请先安装 Node.js、Bash、rsync、ripgrep 和 poppler-utils，再从源码运行 `bash install.sh`。
+Windows 11 真机已完成 29/29 Mod 加载校验、`install.ps1` 全生命周期、中文路径、全格式 DocView（PDF/PPTX/DOCX/XLSX/CSV/PNG/SVG）、Chrome/Edge HTML 实时预览、本地 Git 面板、PowerShell 定时任务与四大守护进程单例稳定性验收。Linux 请先安装 Node.js、Bash、rsync、ripgrep 和 poppler-utils，再从源码运行 `bash install.sh`。
 
 ## 五个工作区
 

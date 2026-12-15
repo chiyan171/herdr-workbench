@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   buildFixPrompt, discoverDbRoots, normalizeAnnotation, normalizeWebPrefs, parseAgentTerminals,
@@ -121,13 +121,20 @@ export function buildCompatPatchScript(prefs = {}) {
   })();`;
 }
 
-const EXTRA_PATH = [
+const LOCAL_APP = process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local");
+const EXTRA_PATH = (process.platform === "win32" ? [
+  path.join(LOCAL_APP, "Programs", "herdr-core"),
+  path.join(LOCAL_APP, "Programs", "herdr-app"),
+  path.join(LOCAL_APP, "Programs", "nodejs"),
+  path.join(HOME, ".local", "bin"),
+  path.dirname(process.execPath),
+] : [
   path.join(HOME, ".local/bin"),
   "/opt/homebrew/bin",
   "/usr/local/bin",
   path.dirname(process.execPath),
-].filter(Boolean);
-const CHILD_ENV = { ...process.env, PATH: [...EXTRA_PATH, process.env.PATH || ""].filter(Boolean).join(":") };
+]).filter(Boolean);
+const CHILD_ENV = { ...process.env, PATH: [...EXTRA_PATH, process.env.PATH || ""].filter(Boolean).join(path.delimiter) };
 delete CHILD_ENV.HC_TERMINAL_ID;
 delete CHILD_ENV.HC_SCOPE;
 delete CHILD_ENV.HC_TERMINAL_SOCKET;
@@ -728,12 +735,41 @@ export async function createAnnotatorDaemon({
     }
   });
 
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const { port } = server.address();
+  const tryBind = (srv, p, h) => new Promise((resolve) => {
+    const onErr = () => { srv.removeListener("listening", onOk); resolve(false); };
+    const onOk = () => { srv.removeListener("error", onErr); resolve(true); };
+    srv.once("error", onErr);
+    srv.once("listening", onOk);
+    srv.listen(p, h);
+  });
+  let port = 0, bindHost = "127.0.0.1", compatSrv = null;
+  if (process.platform === "win32") {
+    for (let i = 0; i < 24 && !port; i++) {
+      const cand = 28000 + Math.floor(Math.random() * 19000);
+      if (await tryBind(server, cand, "::1")) { port = server.address().port; bindHost = "[::1]"; }
+    }
+    if (!port) {
+      for (let i = 0; i < 24 && !port; i++) {
+        const cand = 28000 + Math.floor(Math.random() * 19000);
+        if (await tryBind(server, cand, "127.0.0.1")) { port = server.address().port; bindHost = "127.0.0.1"; }
+      }
+    }
+    if (port && bindHost === "[::1]") {
+      const reqFn = server.listeners("request")[0];
+      if (reqFn) {
+        const s4 = http.createServer(reqFn);
+        if (await tryBind(s4, port, "127.0.0.1")) compatSrv = s4;
+      }
+    }
+  }
+  if (!port) {
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    port = server.address().port;
+  }
   if (stateFile) {
     fs.mkdirSync(path.dirname(stateFile), { recursive: true });
     const tmp = `${stateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-    fs.writeFileSync(tmp, JSON.stringify({ v: 1, pid: process.pid, port, token }), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ v: 1, pid: process.pid, port, host: bindHost, token }), { mode: 0o600 });
     fs.renameSync(tmp, stateFile);
   }
 
@@ -746,6 +782,7 @@ export async function createAnnotatorDaemon({
     for (const s of attached.values()) s.close();
     attached.clear();
     try { server.close(); } catch {}
+    try { compatSrv?.close(); } catch {}
     if (stateFile) try {
       const cur = JSON.parse(fs.readFileSync(stateFile, "utf8"));
       if (cur?.pid === process.pid) fs.unlinkSync(stateFile);
@@ -753,7 +790,7 @@ export async function createAnnotatorDaemon({
     if (exitProc) process.exit(0);
   };
 
-  return { port, token, host: `127.0.0.1:${port}`, autoAttachPass, close };
+  return { port, token, host: `${bindHost}:${port}`, autoAttachPass, close };
 }
 
 function installLaunchAgent({ stateFile, dataRoot, daemonScript }) {
@@ -797,28 +834,95 @@ function terminatePreviousDaemons(stateFile) {
       try { process.kill(oldPid, "SIGTERM"); } catch {}
     }
   } catch {}
-  try {
-    const r = spawnSync("pgrep", ["-f", "browser-annotator/annotator-daemon.mjs"], { encoding: "utf8", timeout: 2000 });
-    for (const line of String(r.stdout || "").split(/\r?\n/)) {
-      const pid = Number(line.trim());
-      if (pid && !seen.has(pid)) {
-        seen.add(pid);
-        try { process.kill(pid, "SIGTERM"); } catch {}
+  if (process.platform !== "win32") {
+    try {
+      const r = spawnSync("pgrep", ["-f", "browser-annotator/annotator-daemon.mjs"], { encoding: "utf8", timeout: 2000 });
+      for (const line of String(r.stdout || "").split(/\r?\n/)) {
+        const pid = Number(line.trim());
+        if (pid && !seen.has(pid)) {
+          seen.add(pid);
+          try { process.kill(pid, "SIGTERM"); } catch {}
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [, , arg1, arg2, arg3] = process.argv;
-  if (arg1 === "--install-launchagent" && arg2 && arg3) {
-    console.log(JSON.stringify(installLaunchAgent({ stateFile: arg2, dataRoot: arg3, daemonScript: fileURLToPath(import.meta.url) }), null, 2));
+function acquireBootLock(stateFile) {
+  const lockFile = `${stateFile}.boot.lock`;
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockFile, "wx", 0o600);
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      return () => { try { fs.unlinkSync(lockFile); } catch {} };
+    } catch (e) {
+      if (e?.code !== "EEXIST") return null;
+      try {
+        const st = fs.statSync(lockFile);
+        if (Date.now() - st.mtimeMs > 8000) fs.unlinkSync(lockFile);
+        else return null;
+      } catch { return null; }
+    }
+  }
+  return null;
+}
+
+async function hasLiveAnnotatorSibling(stateFile) {
+  try {
+    const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    if (st?.v !== 1 || !st.pid || !st.port || !st.token || st.pid === process.pid) return false;
+    process.kill(st.pid, 0);
+    const hostStr = String(st.host || "127.0.0.1").replace(/^\[|\]$/g, "");
+    for (let i = 0; i < (process.platform === "win32" ? 4 : 1); i++) {
+      const opts = {
+        host: hostStr, port: st.port, path: "/health", method: "GET",
+        headers: { "x-annotator-token": st.token }, timeout: 900,
+        ...(process.platform === "win32" ? { localPort: 18000 + Math.floor(Math.random() * 9000) } : {}),
+      };
+      const ok = await new Promise((resolve) => {
+        const req = http.request(opts, (res) => { res.resume(); resolve(res.statusCode >= 200 && res.statusCode < 300); });
+        req.on("error", () => resolve(false));
+        req.on("timeout", () => { req.destroy(); resolve(false); });
+        req.end();
+      });
+      if (ok) return true;
+    }
+  } catch {}
+  return false;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {
+  const rawArgs = process.argv.slice(2);
+  const wantDetach = rawArgs.includes("--detach");
+  const posArgs = rawArgs.filter((a) => a !== "--detach");
+  const [arg1, arg2] = posArgs;
+  if (arg1 === "--install-launchagent" && arg2 && posArgs[2]) {
+    console.log(JSON.stringify(installLaunchAgent({ stateFile: arg2, dataRoot: posArgs[2], daemonScript: fileURLToPath(import.meta.url) }), null, 2));
     process.exit(0);
   }
   const stateFile = arg1, dataRoot = arg2;
   if (!stateFile || !dataRoot) process.exit(2);
-  terminatePreviousDaemons(stateFile);
-  const d = await createAnnotatorDaemon({ stateFile, dataRoot });
-  process.on("SIGTERM", () => d.close(true));
-  process.on("SIGINT", () => d.close(true));
+  if (wantDetach) {
+    const child = spawn(process.execPath, [process.argv[1], stateFile, dataRoot], {
+      detached: true, windowsHide: true, stdio: "ignore",
+    });
+    child.once("spawn", () => { child.unref(); process.exit(0); });
+    child.once("error", () => process.exit(1));
+  } else {
+    const releaseLock = acquireBootLock(stateFile);
+    if (!releaseLock) process.exit(0);
+    if (await hasLiveAnnotatorSibling(stateFile)) { releaseLock(); process.exit(0); }
+    try {
+      terminatePreviousDaemons(stateFile);
+      const d = await createAnnotatorDaemon({ stateFile, dataRoot });
+      releaseLock();
+      process.on("SIGTERM", () => d.close(true));
+      process.on("SIGINT", () => d.close(true));
+    } catch (e) {
+      releaseLock();
+      throw e;
+    }
+  }
 }

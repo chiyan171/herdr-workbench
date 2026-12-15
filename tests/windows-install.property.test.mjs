@@ -8,9 +8,21 @@ import test from "node:test";
 const repo = path.resolve(import.meta.dirname, "..");
 const modes = { "dry-run": "-DryRun", install: "", rollback: "-Rollback", uninstall: "-Uninstall" };
 
+function pickWindowsPowerShell() {
+  for (const bin of ["pwsh", "powershell.exe"]) {
+    try {
+      execFileSync(bin, ["-NoProfile", "-Command", "exit 0"], { timeout: 5000, stdio: "ignore" });
+      return bin;
+    } catch {}
+  }
+  return "powershell.exe";
+}
+
+const winShell = process.platform === "win32" ? pickWindowsPowerShell() : null;
+
 function run(mode, target) {
   const args = process.platform === "win32"
-    ? ["pwsh", ["-NoProfile", "-File", path.join(repo, "install.ps1"), "-Target", target, ...[modes[mode]].filter(Boolean)]]
+    ? [winShell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(repo, "install.ps1"), "-Target", target, ...[modes[mode]].filter(Boolean)]]
     : [process.execPath, [path.join(repo, "scripts/install-overlay.mjs"), mode, target]];
   return JSON.parse(execFileSync(...args, { encoding: "utf8", timeout: 60000, stdio: "pipe" }));
 }

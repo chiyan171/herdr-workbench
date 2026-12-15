@@ -382,6 +382,17 @@ export function runLint() {
 
 for (const mod of mods) {
   const modDir = path.join(MODS_DIR, mod);
+  const modJsonPath = path.join(modDir, "mod.json");
+  if (fs.existsSync(modJsonPath)) {
+    try {
+      const mj = JSON.parse(fs.readFileSync(modJsonPath, "utf8"));
+      if (typeof mj?.place !== "string" || !mj.place.trim()) {
+        fail(`overlay/mods/${mod}/mod.json`, 1, "LINT-MOD-1", 'mod.json must explicitly declare "place" (e.g. "none") so Herdr Desktop never auto-docks an unintended sidebar column');
+      }
+    } catch (e) {
+      fail(`overlay/mods/${mod}/mod.json`, 1, "LINT-MOD-1", `Invalid mod.json: ${e.message}`);
+    }
+  }
   const files = fs.readdirSync(modDir).filter((f) => /\.(m?js)$/.test(f)).sort();
   for (const file of files) {
     const abs = path.join(modDir, file);
@@ -1028,7 +1039,87 @@ for (const d of checkSharedMirrors(REPO_ROOT)) {
   fail(d.mirror, 1, "LINT-SSOT-1", `Shared mirror drifted from ${d.source} (${d.reason}) — run 'node scripts/sync-shared.mjs --sync'`);
 }
 
+// LINT-ASSET-1: Every SVG/PNG asset referenced under an overlay-owned mod MUST exist in overlay/ (never rely on leftover host files)
+for (const v of checkOverlayAssetRefs(REPO_ROOT)) {
+  fail(v.file, v.line, v.rule, v.msg);
+}
+
   return { violations: [...violations], modCount: mods.length };
+}
+
+// LINT-ASSET-1 pure checker: verifies every static & template asset reference under overlay/mods/<overlayMod>/ exists in git
+export function checkOverlayAssetRefs(repoRoot = REPO_ROOT) {
+  const found = [];
+  const overlayDir = path.join(repoRoot, "overlay");
+  const modsDir = path.join(overlayDir, "mods");
+  if (!fs.existsSync(modsDir)) return found;
+  const overlayMods = new Set(
+    fs.readdirSync(modsDir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => e.name),
+  );
+  const existsAsset = (rel) => fs.existsSync(path.join(overlayDir, rel));
+
+  // Explicit required asset groups for dynamic template paths (e.g. win-${name}.svg, foot-${side}.svg, chevron-${open}.svg)
+  const requiredDynamic = [
+    ["overlay/mods/tabs-names/main.js", /mods\/tabs-names\/foot-\$\{/, ["mods/tabs-names/foot-left.svg", "mods/tabs-names/foot-right.svg"]],
+    ["overlay/mods/tabs-names/main.js", /mods\/tabs-names\/win-\$\{/, ["mods/tabs-names/win-min.svg", "mods/tabs-names/win-max.svg", "mods/tabs-names/win-restore.svg", "mods/tabs-names/win-close.svg"]],
+    ["overlay/mods/file-explorer/main.js", /mods\/file-explorer\/chevron-\$\{/, ["mods/file-explorer/chevron-down.svg", "mods/file-explorer/chevron-right.svg"]],
+  ];
+  for (const [srcRel, re, assets] of requiredDynamic) {
+    const full = path.join(repoRoot, srcRel);
+    if (!fs.existsSync(full)) continue;
+    const txt = fs.readFileSync(full, "utf8");
+    const m = re.exec(txt);
+    if (!m) continue;
+    const ln = lineAt(txt, m.index);
+    for (const asset of assets) {
+      if (!existsAsset(asset)) {
+        found.push({ file: srcRel, line: ln, rule: "LINT-ASSET-1", msg: `Missing overlay asset '${asset}' referenced by dynamic svg()/image() template (would render blank on fresh/Windows installs)` });
+      }
+    }
+  }
+
+  // Static literal paths `mods/<overlayMod>/.../*.svg|png` & `mods/${MOD}/literal.svg|png` across overlay/
+  const walk = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name === "node_modules" || ent.name.endsWith(".d.ts")) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) { walk(full); continue; }
+      if (!/\.(js|mjs|json)$/.test(ent.name)) continue;
+      const rel = path.relative(repoRoot, full).split(path.sep).join("/");
+      const modMatch = rel.match(/^overlay\/mods\/([^/]+)\//);
+      const curMod = modMatch ? modMatch[1] : null;
+      const txt = fs.readFileSync(full, "utf8");
+      for (const m of txt.matchAll(/(["'`])(mods\/([a-z0-9-]+)\/([a-zA-Z0-9._/-]+\.(?:svg|png)))\1/g)) {
+        const [, , assetRel, targetMod] = m;
+        if (overlayMods.has(targetMod) && !existsAsset(assetRel)) {
+          found.push({ file: rel, line: lineAt(txt, m.index), rule: "LINT-ASSET-1", msg: `Missing overlay asset '${assetRel}' (never rely on pre-existing host files)` });
+        }
+      }
+      if (curMod && overlayMods.has(curMod)) {
+        for (const m of txt.matchAll(/`mods\/\$\{MOD\}\/([a-zA-Z0-9._/-]+\.(?:svg|png))`/g)) {
+          const assetRel = `mods/${curMod}/${m[1]}`;
+          if (!existsAsset(assetRel)) {
+            found.push({ file: rel, line: lineAt(txt, m.index), rule: "LINT-ASSET-1", msg: `Missing overlay asset '${assetRel}' referenced via mods/\${MOD}/...` });
+          }
+        }
+      }
+    }
+  };
+  walk(overlayDir);
+
+  // Also verify every icon listed in file-explorer/icons/map.js exists in overlay/mods/file-explorer/icons/
+  const mapPath = path.join(modsDir, "file-explorer", "icons", "map.js");
+  const iconsDir = path.join(modsDir, "file-explorer", "icons");
+  if (fs.existsSync(mapPath) && fs.existsSync(iconsDir)) {
+    const mapTxt = fs.readFileSync(mapPath, "utf8");
+    const present = new Set(fs.readdirSync(iconsDir).filter((f) => f.endsWith(".svg")).map((f) => f.slice(0, -4)));
+    for (const m of mapTxt.matchAll(/:\s*"([a-z0-9_-]+)"/gi)) {
+      if (!present.has(m[1])) {
+        found.push({ file: "overlay/mods/file-explorer/icons/map.js", line: lineAt(mapTxt, m.index), rule: "LINT-ASSET-1", msg: `Missing file-explorer icon SVG '${m[1]}.svg'` });
+      }
+    }
+  }
+  return found;
 }
 
 // LINT-DAEMON-RETRY: Loopback daemon request retries must never suppress timeout recovery or hardcode forceRefresh=false

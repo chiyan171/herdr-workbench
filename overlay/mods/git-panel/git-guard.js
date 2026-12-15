@@ -1,5 +1,6 @@
 // Shared with git-diff. Check the checkout and any refs a write was based on.
-import { exec } from "herdr";
+import { exec, window as app } from "herdr";
+import { fileExists, isWinPlatform, normSlash } from "./platform-runtime.js";
 
 // Start the shell on the target machine even when the checkout has disappeared.
 // Git's C-locale discovery error distinguishes a missing folder from a denied chdir.
@@ -17,8 +18,33 @@ for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISEC
 done`;
 const UNDER_WAY = { "rebase-merge": "Rebase", "rebase-apply": "Rebase", MERGE_HEAD: "Merge", CHERRY_PICK_HEAD: "Cherry-pick", REVERT_HEAD: "Revert", BISECT_LOG: "Bisect" };
 
+const UNDER_WAY_KEYS = Object.keys(UNDER_WAY);
+
 export async function probe(cwd, on) {
   if (!cwd) return null;
+  if (!on && isWinPlatform(app()?.platform)) {
+    const r = await exec("git", ["--no-optional-locks", "-C", cwd, "rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"], { timeout: 5000 });
+    if (r.code !== 0) {
+      const message = r.stderr.trim();
+      if (
+        /fatal: cannot change to /i.test(message) ||
+        /^fatal: not a git repository(?: \(|:|$)/i.test(message) ||
+        /^fatal: this operation must be run in a work tree/i.test(message)
+      ) return null;
+      throw new Error(message || "Could not read the Git checkout");
+    }
+    const lines = r.stdout.replace(/\r/g, "").trim().split("\n");
+    const root = normSlash(lines[0] ?? "").replace(/\/+$/, "");
+    const dir = normSlash(lines[1] ?? "").replace(/\/+$/, "");
+    let common = normSlash(lines[2] ?? "").replace(/\/+$/, "");
+    if (common === ".git" || (common && !/^(?:\/|[a-zA-Z]:\/)/.test(common))) {
+      common = `${root}/${common}`.replace(/\/+/g, "/");
+    }
+    if (!root) return null;
+    const found = await Promise.all(UNDER_WAY_KEYS.map(async (f) => ((await fileExists(`${dir}/${f}`)) ? f : null)));
+    const state = UNDER_WAY[found.find(Boolean)] ?? null;
+    return { root, dir, common: common || dir, state };
+  }
   const r = await exec("sh", ["-c", PROBE, "git-probe", cwd], { on });
   if (r.code !== 0) {
     const message = r.stderr.trim();
@@ -38,7 +64,10 @@ export async function probe(cwd, on) {
 export async function guard(root, on, git, expect, checkOperation = true) {
   if (checkOperation) {
     const at = await probe(root, on);
-    if (!at || at.root !== root) return "This is no longer the same Git checkout";
+    const sameRoot = at && (isWinPlatform(app()?.platform) && !on
+      ? normSlash(at.root).replace(/\/+$/, "").toLowerCase() === normSlash(root).replace(/\/+$/, "").toLowerCase()
+      : at.root === root);
+    if (!sameRoot) return "This is no longer the same Git checkout";
     if (at.state) return `${at.state} in progress: finish or abort it in a terminal first`;
   }
   if (!expect) return null;

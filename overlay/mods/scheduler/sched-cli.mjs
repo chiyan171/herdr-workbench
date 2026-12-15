@@ -14,11 +14,13 @@ const DATA_ROOT = path.join(APP_HOME, "data/scheduler");
 const STATE_FILE = path.join(DATA_ROOT, "daemon.json");
 const DAEMON_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "scheduler-daemon.mjs");
 
+const daemonBase = (st) => `http://${st?.host || "127.0.0.1"}:${st?.port}`;
+
 async function readLive() {
   try {
     const st = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
     if (st?.v !== 1 || !st.port || !st.token) return null;
-    const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-sched-token": st.token }, signal: AbortSignal.timeout(1000) });
+    const r = await fetch(`${daemonBase(st)}/health`, { headers: { "x-sched-token": st.token }, signal: AbortSignal.timeout(1000) });
     return r.ok ? st : null;
   } catch { return null; }
 }
@@ -27,7 +29,7 @@ async function ensureDaemon() {
   let st = await readLive();
   if (st) return st;
   fs.mkdirSync(DATA_ROOT, { recursive: true });
-  const child = spawn(process.execPath, [DAEMON_SCRIPT, STATE_FILE, DATA_ROOT], { detached: true, stdio: "ignore" });
+  const child = spawn(process.execPath, [DAEMON_SCRIPT, STATE_FILE, DATA_ROOT], { detached: true, windowsHide: true, stdio: "ignore" });
   child.unref();
   for (let i = 0; i < 40; i++) {
     await new Promise((r) => setTimeout(r, 80));
@@ -39,7 +41,7 @@ async function ensureDaemon() {
 
 async function api(method, ep, body = null) {
   const st = await ensureDaemon();
-  const r = await fetch(`http://127.0.0.1:${st.port}${ep}`, {
+  const r = await fetch(`${daemonBase(st)}${ep}`, {
     method,
     headers: { "Content-Type": "application/json", "x-sched-token": st.token },
     ...(body !== null ? { body: JSON.stringify(body) } : {}),

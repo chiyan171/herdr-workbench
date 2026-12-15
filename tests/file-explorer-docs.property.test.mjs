@@ -248,7 +248,7 @@ test("D6 [I7]: favorites & recents maintain coherence across toggle, file/folder
 });
 
 // Performance & Synthetic Workspace Benchmarks (100x faster verification)
-test("D7 [Perf]: 8,000-doc sort+filter < 40 ms and synthetic multi-dir workspace scan < 500 ms with mtime/size", async () => {
+test("D7 [Perf]: 8,000-doc sort+filter < 40 ms and synthetic multi-dir workspace scan < 500 ms with mtime/size", { skip: process.platform === "win32" && "POSIX sh scan fallback (Windows doc-index.mjs covered by WR7)" }, async () => {
   const catExts = DOC_CATEGORIES.filter((c) => c.exts).map((c) => c.exts[0]);
   const bigRecs = [];
   for (let i = 0; i < 8000; i++) {

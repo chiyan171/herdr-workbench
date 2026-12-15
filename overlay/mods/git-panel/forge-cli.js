@@ -1,6 +1,9 @@
 // Unified GitHub (gh) & GitLab (glab) CLI bridge with 30s SWR cache, dedupe, and hc agent dispatch.
+import * as herdr from "herdr";
 import { appHome, exec, hc, home, spaces, panes } from "herdr";
-import { mkdir, readFile, writeFile } from "fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "fs/promises";
+import { fileExists, findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+const app = () => herdr.window?.();
 import {
   buildForgeAgentPrompt, buildForgeEnvPairs, classifyForgeError, detectRemotes,
   extractForgeImportSources, isCliMissingError,
@@ -135,24 +138,29 @@ export async function detectForgeImportSources(provider = "github", { force = fa
   const hit = importSourcesCache.get(key);
   if (!force && hit && Date.now() - hit.at < IMPORT_SOURCES_TTL_MS) return hit.val;
   const h = home();
-  const [magRaw, glabMac, glabXdg, ghRaw] = await Promise.all([
+  const [magRaw, glabMac, glabXdg, glabWin, ghRaw, ghWin] = await Promise.all([
     readFile(`${h}/.config/magpie/library.json`, "utf8").catch(() => null),
     readFile(`${h}/Library/Application Support/glab-cli/config.yml`, "utf8").catch(() => null),
     readFile(`${h}/.config/glab-cli/config.yml`, "utf8").catch(() => null),
+    readFile(`${h}/AppData/Roaming/glab-cli/config.yml`, "utf8").catch(() => null),
     readFile(`${h}/.config/gh/hosts.yml`, "utf8").catch(() => null),
+    readFile(`${h}/AppData/Roaming/GitHub CLI/hosts.yml`, "utf8").catch(() => null),
   ]);
   let magpieLibrary = null;
   if (magRaw) { try { magpieLibrary = JSON.parse(magRaw); } catch {} }
   const all = extractForgeImportSources({
     magpieLibrary,
-    glabConfigYml: glabMac || glabXdg || "",
-    ghHostsYml: ghRaw || "",
+    glabConfigYml: glabMac || glabXdg || glabWin || "",
+    ghHostsYml: ghRaw || ghWin || "",
   });
   const entry = all[key];
   if (key === "gitlab") {
     if (entry.cli.host && !entry.cli.token) {
       const glBin = await findBin("glab", null);
-      const r = await exec("env", ["GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false", glBin, "auth", "status", "--hostname", entry.cli.host, "--show-token"], { cwd: h, timeout: 5000 }).catch(() => null);
+      const glPromise = isWinPlatform(app()?.platform)
+        ? exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `$env:GLAB_CHECK_UPDATE='0'; $env:GLAB_SEND_TELEMETRY='false'; & ${psQuote(glBin)} auth status --hostname ${psQuote(entry.cli.host)} --show-token`], { cwd: h, timeout: 5000 })
+        : exec("env", ["GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false", glBin, "auth", "status", "--hostname", entry.cli.host, "--show-token"], { cwd: h, timeout: 5000 });
+      const r = await glPromise.catch(() => null);
       const comb = `${r?.stdout ?? ""}\n${r?.stderr ?? ""}`;
       const m = /keyring:\s*(\S+)/i.exec(comb) || /Token[^\n:]*:\s*(\S+)/i.exec(comb);
       if (m?.[1]) { entry.cli.token = m[1].trim(); entry.cli.source = "glab-keyring"; entry.cli.available = true; }
@@ -216,7 +224,7 @@ export async function saveForgeConfig(next) {
   importSourcesCache.clear();
   await mkdir(`${appHome()}/data/git-panel`, { recursive: true }).catch(() => {});
   await writeFile(cfgPath(), JSON.stringify(norm, null, 2) + "\n", "utf8");
-  await exec("chmod", ["600", cfgPath()], { timeout: 2000 }).catch(() => {});
+  if (!isWinPlatform(app()?.platform)) await exec("chmod", ["600", cfgPath()], { timeout: 2000 }).catch(() => {});
   forgeCfgCache = norm;
   configEpoch++;
   verifiedCliLogins.clear();
@@ -227,12 +235,19 @@ export async function saveForgeConfig(next) {
 async function findBin(name, on) {
   if (!on && binCache[name]) return binCache[name];
   if (on) return name;
-  for (const p of [`/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`]) {
-    const r = await exec("test", ["-x", p], { timeout: 1500 }).catch(() => null);
-    if (r?.code === 0) { binCache[name] = p; return p; }
+  const hit = await findToolBin(name, { exec, home: home(), appHome: appHome(), platform: app()?.platform, noSubprocess: true });
+  binCache[name] = hit || name;
+  return binCache[name];
+}
+
+function runWinEnvExec(envPairs, bin, args, { cwd, timeout }) {
+  const assigns = [];
+  for (const pair of envPairs) {
+    const eq = pair.indexOf("=");
+    if (eq > 0) assigns.push(`$env:${pair.slice(0, eq)}=${psQuote(pair.slice(eq + 1))}`);
   }
-  binCache[name] = name;
-  return name;
+  const cmd = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${assigns.join("; ")}${assigns.length ? "; " : ""}& ${[bin, ...args].map(psQuote).join(" ")}`;
+  return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { cwd, timeout });
 }
 
 async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, localOnly = true, repo = "" } = {}) {
@@ -249,9 +264,13 @@ async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, 
   const envPairs = stripLocalProxyEnv(buildForgeEnvPairs(provider, fullCfg), Boolean(runOn));
   let r;
   try {
-    r = await (envPairs.length
-      ? exec("env", [...envPairs, bin, ...args], { cwd: runCwd, on: runOn, timeout })
-      : exec(bin, args, { cwd: runCwd, on: runOn, timeout }));
+    if (envPairs.length) {
+      r = (!runOn && isWinPlatform(app()?.platform))
+        ? await runWinEnvExec(envPairs, bin, args, { cwd: runCwd, timeout })
+        : await exec("env", [...envPairs, bin, ...args], { cwd: runCwd, on: runOn, timeout });
+    } else {
+      r = await exec(bin, args, { cwd: runCwd, on: runOn, timeout });
+    }
   } catch (e) {
     throw Object.assign(new Error(String(e?.message ?? e)), { kind: "transport-error", code: -1, cliMissing: false });
   }
@@ -352,11 +371,24 @@ export function clearForgeCache(prefix = "") {
 export async function readRemotes(cwd, on, { force = false } = {}) {
   if (!cwd) return { all: [], byName: {}, github: null, gitlab: null };
   return cached(`rem:${on ?? ""}:${cwd}`, async () => {
-    const [r, cfg] = await Promise.all([
-      exec("git", ["remote", "-v"], { cwd, on, timeout: 6000 }).catch(() => ({ code: 1, stdout: "" })),
-      loadForgeConfig(false).catch(() => null),
-    ]);
-    return detectRemotes(r.code === 0 ? r.stdout : "", {
+    const r = await exec("git", ["remote", "-v"], { cwd, on, timeout: 6000 }).catch(() => ({ code: 1, stdout: "" }));
+    const rawOut = r.code === 0 ? String(r.stdout || "") : "";
+    if (!rawOut.trim()) return detectRemotes("");
+    let cfg = forgeCfgCache;
+    if (!cfg) {
+      let saved = null;
+      try {
+        const rawCfg = await readFile(cfgPath(), "utf8").catch(() => null);
+        if (rawCfg) saved = normalizeForgeConfig(JSON.parse(rawCfg));
+      } catch {}
+      const hasCustomHost = rawOut.split(/\r?\n/).some((line) => {
+        const m = /\t\s*(?:https?:\/\/(?:[^@/\s]+@)?|ssh:\/\/(?:[^@/\s]+@)?|[^@\s]+@)([a-z0-9.-]+)/i.exec(line);
+        const h = (m?.[1] || "").toLowerCase();
+        return Boolean(h && h !== "github.com" && h !== "gitlab.com");
+      });
+      cfg = hasCustomHost ? await loadForgeConfig(false).catch(() => saved) : saved;
+    }
+    return detectRemotes(rawOut, {
       github: cfg?.github?.host,
       gitlab: cfg?.gitlab?.host,
     });
@@ -1025,11 +1057,18 @@ export async function sendItemToActiveAgent(item, { intent = "review", failedLog
     ?? allPanes.find((p) => p.terminal);
   if (!target?.terminal) throw new Error("当前工作区未找到可用的 Agent 终端，请先打开一个 Agent 标签页");
   const prompt = buildForgeAgentPrompt(item, { intent, failedLog, repoPath });
-  const r = await exec("env", [
-    "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
-    "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
-    "hc-send", "send", String(target.terminal), prompt,
-  ], { timeout: 10000 });
+  let r;
+  if (isWinPlatform(app()?.platform)) {
+    const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "hc";
+    const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} send ${psQuote(String(target.terminal))} ${psQuote(prompt)}`;
+    r = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 10000 });
+  } else {
+    r = await exec("env", [
+      "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
+      "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
+      "hc-send", "send", String(target.terminal), prompt,
+    ], { timeout: 10000 });
+  }
   if (r.code !== 0) throw new Error((r.stderr || r.stdout || "hc send 失败").trim());
   return target;
 }
@@ -1055,8 +1094,10 @@ export async function downloadForgeAttachment(provider, attachment, { cwd, on } 
   const fileName = `${hashShort(url)}-${safeAttachName(attachment.name, attachment.ext)}`;
   const localPath = `${dir}/${fileName}`;
   const relPath = `data/git-panel/attachments/${fileName}`;
-  const exists = await exec("test", ["-s", localPath], { timeout: 1500 }).catch(() => null);
-  if (exists?.code === 0) return { localPath, relPath };
+  const exists = isWinPlatform(app()?.platform)
+    ? await fileExists(localPath)
+    : await exec("test", ["-s", localPath], { timeout: 1500 }).then((x) => x?.code === 0, () => false);
+  if (exists) return { localPath, relPath };
 
   await mkdir(dir, { recursive: true }).catch(() => {});
   const urlHost = (/^https?:\/\/([^/:]+)/i.exec(url)?.[1] ?? "").toLowerCase();
@@ -1069,11 +1110,18 @@ export async function downloadForgeAttachment(provider, attachment, { cwd, on } 
   }
   if (fullCfg.proxy) args.push("--proxy", fullCfg.proxy);
   args.push(url);
-  const r = await exec("curl", args, { cwd: home(), timeout: 35000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+  const curlBin = isWinPlatform(app()?.platform) ? "curl.exe" : "curl";
+  const r = await exec(curlBin, args, { cwd: home(), timeout: 35000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
   if (r.code !== 0) {
-    await exec("rm", ["-f", `${localPath}.tmp`], { timeout: 1500 }).catch(() => {});
+    await unlink(`${localPath}.tmp`).catch(() => {});
     throw new Error((r.stderr || `下载附件失败 (exit ${r.code})`).trim().slice(0, 180));
   }
-  await exec("mv", ["-f", `${localPath}.tmp`, localPath], { timeout: 2000 });
+  if (isWinPlatform(app()?.platform)) {
+    const buf = await readFile(`${localPath}.tmp`);
+    await writeFile(localPath, buf);
+    await unlink(`${localPath}.tmp`).catch(() => {});
+  } else {
+    await exec("mv", ["-f", `${localPath}.tmp`, localPath], { timeout: 2000 });
+  }
   return { localPath, relPath };
 }

@@ -4,6 +4,7 @@
 // - Unsupported document/binary formats & non-http(s) URI schemes -> external OS default app.
 import { appHome, panes, setShared, shared, spaces, run, exec, home, window as app } from "herdr";
 import { classifyTarget, openBuiltinWebOrHtml, parseLinkPlace } from "./link-router.js";
+import { fileExists, isWinPlatform, openExternalTarget } from "./platform-runtime.js";
 
 const pendingOpens = new Map();
 function isDuplicateOpen(key) {
@@ -49,25 +50,26 @@ async function openFileTarget(target, on, sp) {
   const path = target.path;
   if (!path) return "pass";
   // Only a regular file (not a folder, not a missing one): folders & missing files fall through.
+  const localWin = !on && isWinPlatform(app()?.platform);
   try {
-    const r = await exec("test", ["-f", path], { on, timeout: CHECK_FOR });
-    if (r.code !== 0) return "pass";
+    if (localWin) {
+      if (!(await fileExists(path))) return "pass";
+    } else {
+      const r = await exec("test", ["-f", path], { on, timeout: CHECK_FOR });
+      if (r.code !== 0) return "pass";
+    }
   } catch {
     return "pass";
   }
   if (target.kind === "external-file") {
     if (!on) {
-      const opener = app()?.platform === "macos" ? "open" : "xdg-open";
-      const r = await exec(opener, [path], { timeout: CHECK_FOR }).catch(() => null);
+      const r = await openExternalTarget(path, { exec, platform: app()?.platform ?? "macos" });
       return r?.code === 0 ? "handled" : "pass";
     }
     return "pass";
   }
   if (target.kind === "html" && !on && !sp?.machine && (shared("web.openPolicy") === "external" || shared("web.engine") === "external")) {
-    const extB = shared("web.externalBrowser");
-    const r = await (extB?.bundle
-      ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: CHECK_FOR })
-      : exec("open", [path], { timeout: CHECK_FOR })).catch(() => null);
+    const r = await openExternalTarget(path, { exec, platform: app()?.platform ?? "macos", browserCfg: shared("web.externalBrowser") });
     return r?.code === 0 ? "handled" : "pass";
   }
   const at = target.col ? target.col - 1 : 0;

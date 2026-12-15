@@ -70,6 +70,7 @@ import { Viewer as DvViewer, markDecodedPath as dvMarkDecodedPath, renderStrip a
 import { SheetView as DvSheetView } from "./docview-sheet.js";
 import { wvAction, wvAnnotate, wvClose, wvOpen, wvState, wvSync } from "./webview-bridge.js";
 import { autolinkMarkdown } from "./link-router.js";
+import { fileExists, isWinPlatform, openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
 
 const DV_SLIDES = new Set(["ppt", "pptx", "pptm", "pps", "ppsx", "odp"]);
 const dvBytes = (n) => (n == null ? "" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
@@ -150,7 +151,7 @@ const share = n => Math.max(SHARE_MIN, Math.min(SHARE_MAX, Number(n) || 0.5));
 const DRAG_FROM = 6, EDGE = 0.3, STRIP = 36;
 const SPLIT_SAYS = { left: "Split left", right: "Split right", up: "Split up", down: "Split down" };
 
-const base = path => path.slice(path.lastIndexOf("/") + 1);
+const base = path => pathBase(path);
 const same = (a, b) => Boolean(a && b) && a.start === b.start && a.end === b.end;
 const idOf = (path, on) => `${on ?? ""}\n${path}`;
 // The tab that shows a file's rendered page on the other side.
@@ -805,21 +806,20 @@ export default class FileEditor extends View {
     cx.notify();
   }
 
-  loadDocViewThumbs(d, p, cx) {
+  async loadDocViewThumbs(d, p, cx) {
     const dv = d?.dv;
     if (!dv || p.kind !== "pages" || !(p.pages > 1) || !this.shown(d)) return;
     const tok = dv.token;
     dv.strip.key = p.key;
     dv.strip.thumbs = null;
-    cx.spawn(async (cx2) => {
-      await cx2.sleep(80);
+    try {
+      await cx.sleep(80);
       if (this.disposed || !this.docs.includes(d) || d.hibernated || !this.shown(d) || d.dv !== dv || dv.token !== tok || dv.strip.key !== p.key) return;
-      dvThumbsOf(p, (ms) => cx2.sleep(ms)).then((list) => {
-        if (this.disposed || !this.docs.includes(d) || d.hibernated || d.dv !== dv || dv.token !== tok || dv.strip.key !== p.key) return;
-        dv.strip.thumbs = list.map((x) => (x?.path ? { ...x, rel: dvRelAppPath(x.path) || x.rel } : x));
-        cx2.notify();
-      }, () => {});
-    });
+      const list = await dvThumbsOf(p, (ms) => cx.sleep(ms));
+      if (this.disposed || !this.docs.includes(d) || d.hibernated || d.dv !== dv || dv.token !== tok || dv.strip.key !== p.key) return;
+      dv.strip.thumbs = list.map((x) => (x?.path ? { ...x, rel: dvRelAppPath(x.path) || x.rel } : x));
+      cx.notify();
+    } catch {}
   }
 
   prefetchDocViewNext(d, p, tok, cx) {
@@ -878,11 +878,12 @@ export default class FileEditor extends View {
         if (alive() && handoffPage && handoffPage !== shown.page) {
           this.goDocViewPage(d, handoffPage, cx);
         }
-        this.loadDocViewThumbs(d, shown, cx);
         this.prefetchDocViewNext(d, shown, tok, cx);
       }
+      if (!shown.fast) dv.upgradingInFlight = false;
       this.enforceLruBudget(cx);
       cx.notify();
+      if (shown.kind === "pages") await this.loadDocViewThumbs(d, shown, cx);
       return;
     }
     if (next.state === "ready" && next.kind === "sheet") {
@@ -953,7 +954,7 @@ export default class FileEditor extends View {
           dv.exactBackup = shown;
           d.docview = shown;
           if (shown.kind === "pages") {
-            this.loadDocViewThumbs(d, shown, cx);
+            cx.spawn(async (cx2) => { await this.loadDocViewThumbs(d, shown, cx2); });
             this.prefetchDocViewNext(d, shown, tok, cx);
           }
           cx.notify();
@@ -1122,7 +1123,7 @@ export default class FileEditor extends View {
           dv.preview = ex;
           d.docview = ex;
           cx.notify();
-          this.loadDocViewThumbs(d, ex, cx);
+          await this.loadDocViewThumbs(d, ex, cx);
         }
       });
       return;
@@ -1140,8 +1141,10 @@ export default class FileEditor extends View {
             dv.table = sh;
             dv.preview = pages;
             d.docview = pages;
+            dv.busy = null;
+            dv.status = null;
             cx.notify();
-            this.loadDocViewThumbs(d, pages, cx);
+            await this.loadDocViewThumbs(d, pages, cx);
           }
         } catch (e) {
           notify({ title: "页面渲染失败", body: String(e?.message ?? e), level: "error" });
@@ -1957,7 +1960,7 @@ export default class FileEditor extends View {
     if (!d?.state || d.hibernated || d.workspaceKind === "docview" || (d.workspaceKind === "native-html" && !d.wvSourceMode) || d.readonly || d.heading || Date.now() - d.headAt < cooldown) return;
     d.heading = true; d.headAt = Date.now();
     const path = d.path, here = () => this.docs.includes(d) && d.path === path;
-    const cwd = path.slice(0, path.lastIndexOf("/")) || "/";
+    const cwd = pathParent(path) || "/";
     const git = (...args) => exec("git", args, { cwd, on: d.on, timeout: 10000 });
     cx.spawn(async cx => {
       try {
@@ -3089,7 +3092,7 @@ export default class FileEditor extends View {
     const does = name => cx => { this.enter(side); this.command(name, cx); };
     if (d?.path) {
       out.push(this.button(t, `fe-reveal-${k}`, "定位", "打开 Files 侧边栏并定位此文件", does("reveal-in-files")));
-      if (!d.on) out.push(this.button(t, `fe-finder-${k}`, "Finder", revealInFinderLabel(app()?.platform), does("reveal-in-finder")));
+      if (!d.on) out.push(this.button(t, `fe-finder-${k}`, isWinPlatform(app()?.platform) ? "资源管理器" : "Finder", revealInFinderLabel(app()?.platform), does("reveal-in-finder")));
       out.push(this.button(t, `fe-copy-abs-${k}`, "绝对路径", `复制绝对路径: ${d.path}`, does("copy-path")));
       out.push(this.button(t, `fe-copy-rel-${k}`, "相对路径", "复制相对于当前项目目录的路径", does("copy-rel-path")));
       out.push(this.button(t, `fe-open-ext-${k}`, "外部打开", `用系统默认软件打开 ${d.name}`, does("open-external")));
@@ -3551,9 +3554,8 @@ export default class FileEditor extends View {
       notify({ title: "远端文件暂不支持直接调用本机外部软件，请先下载到本地", level: "info", timeout: 2200 });
       return;
     }
-    const opener = app()?.platform === "macos" ? "open" : "xdg-open";
-    exec(opener, [d.path], { timeout: 5000 }).then((r) => {
-      if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || d.path, level: "error" });
+    openExternalTarget(d.path, { exec, platform: app()?.platform ?? "macos" }).then((r) => {
+      if (r && r.code !== 0) notify({ title: "外部打开失败", body: r.stderr?.trim() || d.path, level: "error" });
     }, (e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
   }
 
@@ -3585,17 +3587,18 @@ export default class FileEditor extends View {
       try { cx.open_url(target.url); } catch { notify({ title: "无法打开链接", body: target.url, level: "info" }); }
       return;
     }
-    const opener = app()?.platform === "macos" ? "open" : "xdg-open";
     if (target.kind === "external-file") {
       if (on) { notify({ title: "远端非文本文件暂不支持外部软件打开", body: target.path, level: "info" }); return; }
-      exec(opener, [target.path], { timeout: 5000 }).then((r) => {
-        if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || target.path, level: "error" });
+      openExternalTarget(target.path, { exec, platform: app()?.platform ?? "macos" }).then((r) => {
+        if (r && r.code !== 0) notify({ title: "外部打开失败", body: r.stderr?.trim() || target.path, level: "error" });
         else notify({ title: "已用系统默认软件打开", body: base(target.path), level: "info", timeout: 1800 });
       }, (e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
       return;
     }
     cx.spawn(async (cx) => {
-      const exists = await exec("test", ["-f", target.path], { on, timeout: 4000 }).then((r) => r.code === 0, () => false);
+      const exists = !on && isWinPlatform(app()?.platform)
+        ? await fileExists(target.path)
+        : await exec("test", ["-f", target.path], { on, timeout: 4000 }).then((r) => r.code === 0, () => false);
       if (!exists) { notify({ title: "文件不存在", body: target.path, level: "warning", timeout: 2400 }); return; }
       const at = target.col ? target.col - 1 : 0;
       const select = target.line ? { line: target.line, start: at, end: at } : null;

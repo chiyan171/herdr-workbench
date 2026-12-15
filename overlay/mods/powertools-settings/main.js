@@ -269,7 +269,7 @@ done`;
     if (this.picker) return this.pickerView(t);
     if (!this.doc) return div().text_size(13).child(`Check ${FILE} and reload it to edit the menu.`);
     const act = fn => this.busy ? null : fn;
-    const disabled = apps.inactive(this.doc);
+    const disabled = apps.inactive(this.doc, this.platform);
     const enabled = this.doc.apps.map((entry, i) => this.appRow(t, entry, i, true));
     return v_flex().w_full().gap(26)
       .child(v_flex().w_full().child(heading(t, "Open in menus"))

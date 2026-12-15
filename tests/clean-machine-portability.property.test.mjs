@@ -166,7 +166,7 @@ test("CM5: zero private Magpie DB IDs, zero Magpie coupling in prompt-manager, z
 });
 
 // CM6 [I-CLEANROOM-IDEMPOTENT-ROLLBACK]: Clean-room install.sh preserves user settings/keys, is strictly idempotent, supports --apply-ui-preset, --rollback, and --uninstall
-test("CM6 [I-CLEANROOM-IDEMPOTENT-ROLLBACK]: install.sh is non-destructive, idempotent, reversible via --rollback, and preserves personal data on --uninstall", () => {
+test("CM6 [I-CLEANROOM-IDEMPOTENT-ROLLBACK]: install.sh is non-destructive, idempotent, reversible via --rollback, and preserves personal data on --uninstall", { skip: process.platform === "win32" && "POSIX install.sh test (Windows covered by windows-install.property.test.mjs)" }, () => {
   const cleanHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-clean-install-"));
   const target = path.join(cleanHome, ".config", "herdr-app");
   const personalPrompts = path.join(target, "data", "prompt-manager", "prompts.json");
@@ -343,7 +343,7 @@ test("CM10 [I-PORTABLE-FAIL-BEFORE-FIX]: structural checkers reject every histor
 });
 
 // CM11 [I-MINIMAL-PATH-NVM]: install.sh find_bin() discovers node under minimal PATH (/usr/bin:/bin) across NVM, Volta, and fnm
-test("CM11 [I-MINIMAL-PATH-NVM]: install.sh discovers node via NVM/Volta/fnm even under minimal PATH=/usr/bin:/bin", () => {
+test("CM11 [I-MINIMAL-PATH-NVM]: install.sh discovers node via NVM/Volta/fnm even under minimal PATH=/usr/bin:/bin", { skip: process.platform === "win32" && "POSIX install.sh test" }, () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-minpath-"));
   try {
     const cases = [

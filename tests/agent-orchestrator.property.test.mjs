@@ -155,7 +155,7 @@ test("AO2: 300-step adversarial Prompt Queue safety proof (NEVER drains on block
   assert.equal(pruneClosedTerminals(store, new Set(["t99"])), 2);
 });
 
-test("AO3: real-git 1-RTT Handoff script collects branch, status, staged & unstaged diff stat", () => {
+test("AO3: real-git 1-RTT Handoff script collects branch, status, staged & unstaged diff stat", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
   const dir = mkdtempSync(join(tmpdir(), "herdr-ao3-"));
   try {
     const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
@@ -206,7 +206,7 @@ test("AO4: 200-round ANSI strip & strict maxChars budget fuzz on packHandoffProm
   }
 });
 
-test("AO5: real-git Worktree inspect + safety proof (main NEVER removable; dirty/locked/unmerged gated by force)", () => {
+test("AO5: real-git Worktree inspect + safety proof (main NEVER removable; dirty/locked/unmerged gated by force)", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
   const dir = mkdtempSync(join(tmpdir(), "herdr-ao5-"));
   const mainRepo = join(dir, "repo");
   const wtDir = join(dir, "repo-wt-feat");

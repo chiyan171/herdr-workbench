@@ -1,8 +1,8 @@
-export const SHELL_NAMES = new Set(["zsh", "bash", "sh", "fish", "dash", "csh", "tcsh", "ksh", "nu", "pwsh", "cmd", "login"]);
+export const SHELL_NAMES = new Set(["zsh", "bash", "sh", "fish", "dash", "csh", "tcsh", "ksh", "nu", "pwsh", "powershell", "cmd", "login"]);
 
 export function isConfirmedShell(term) {
   const fg = term?.foreground;
-  const name = String(fg?.name || "").replace(/^-/, "").toLowerCase();
+  const name = String(fg?.name || "").replace(/^-/, "").replace(/\.exe$/i, "").toLowerCase();
   if (term?.state !== "live" || !SHELL_NAMES.has(name)) return false;
   // Herdr retains AGY idle on the nested login shell after `exec /bin/zsh -il`.
   const args = fg.argv?.slice(1) || [];

@@ -328,7 +328,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 });
 
 // DV3: 1-RTT REMOTE_STAT_AND_STREAM_SH protocol fuzz across 80 adversarial files (unchanged U, gzip G, raw R, missing M, dir D, over-limit L)
-test("DV3 [1-RTT-REMOTE-PROTOCOL]: REMOTE_STAT_AND_STREAM_SH handles U/G/R/M/D/L cleanly across CJK, spaces, 0-byte, and large payloads", () => {
+test("DV3 [1-RTT-REMOTE-PROTOCOL]: REMOTE_STAT_AND_STREAM_SH handles U/G/R/M/D/L cleanly across CJK, spaces, 0-byte, and large payloads", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
   const daemonSrc = fs.readFileSync(DAEMON_JS, "utf8");
   const m = /const REMOTE_STAT_AND_STREAM_SH = `([\s\S]*?)`;/.exec(daemonSrc);
   assert.ok(m, "REMOTE_STAT_AND_STREAM_SH must exist in docview-daemon.mjs");
@@ -797,7 +797,7 @@ test("DV10 [LOK-PERSISTENT-CONVERTER]: herdr-loconvert compiles, stays alive acr
 // - html-daemon.mjs gzip-compressed 1-RTT SSH protocol (REMOTE_META_AND_BODY_GZ & READ_REMOTE_GZ) + /prewarm + dedupe
 // - 1-RTT SSH git HEAD blob script executed against a real git repo
 // - WKWebView shared WKProcessPool + 90s preload TTL + file-explorer HTML/SSH Office prewarm + 45s DocView remote TTL
-test("DV11 [FULL-STACK-LOCAL-SSH-SPEED]: pure-JS image parser, gzipped SSH HTML proxy, 1-RTT SSH git HEAD, and WKWebView/DocView prewarm invariants", async () => {
+test("DV11 [FULL-STACK-LOCAL-SSH-SPEED]: pure-JS image parser, gzipped SSH HTML proxy, 1-RTT SSH git HEAD, and WKWebView/DocView prewarm invariants", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
   const { imageSizeFromBytes } = await import("../overlay/mods/file-editor/preview-core.js");
   const { createHtmlDaemon } = await import("../overlay/mods/file-editor/html-daemon.mjs");
 

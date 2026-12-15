@@ -12,7 +12,7 @@ import { PassThrough } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { openXlsxWorkbook, parseDelimitedBuffer, parseDocxBuffer, parsePptxBuffer } from "./ooxml.mjs";
 import {
   CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS,
@@ -20,8 +20,19 @@ import {
 } from "./core.js";
 
 const execFileAsync = promisify(execFile);
-const [, , stateFile, dataRoot] = process.argv;
+const rawArgs = process.argv.slice(2);
+const wantDetach = rawArgs.includes("--detach");
+const posArgs = rawArgs.filter((a) => a !== "--detach");
+const [stateFile, dataRoot] = posArgs;
 if (!stateFile || !dataRoot) process.exit(2);
+if (wantDetach) {
+  const child = spawn(process.execPath, [process.argv[1], stateFile, dataRoot], {
+    detached: true, windowsHide: true, stdio: "ignore",
+  });
+  child.once("spawn", () => { child.unref(); process.exit(0); });
+  child.once("error", () => process.exit(1));
+  await new Promise(() => {});
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cacheDir = path.join(dataRoot, "cache");
@@ -36,16 +47,66 @@ const lokSrc = path.join(__dirname, "native", "herdr-loconvert.c");
 const PAGE_SIDE = 2160, THUMB_SIDE = 200, THUMB_MAX = 200, THUMB_DOCS = 40, PAGE_RENDER_VER = "r2";
 const IMAGE_LIMIT = 32 * 1024 * 1024, IMAGE_SIDE = 16384, PREWARM_MAX_BYTES = 15 * 1024 * 1024;
 const IDLE_MS = 20 * 60 * 1000, REMOTE_TTL_MS = 45000;
-const CJK_LOCALE = `<?xml version="1.0" encoding="UTF-8"?>\n<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n<item oor:path="/org.openoffice.Office.Linguistic/General"><prop oor:name="DefaultLocale_CJK" oor:op="fuse"><value>zh-CN</value></prop></item>\n</oor:items>\n`;
+const CJK_LOCALE = `<?xml version="1.0" encoding="UTF-8"?>\n<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n<item oor:path="/org.openoffice.Office.Linguistic/General"><prop oor:name="DefaultLocale_CJK" oor:op="fuse"><value>zh-CN</value></prop></item>\n<item oor:path="/org.openoffice.Office.Common/VCL"><prop oor:name="UseSkia" oor:op="fuse"><value>false</value></prop></item>\n<item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="UseOpenCL" oor:op="fuse"><value>false</value></prop></item>\n</oor:items>\n`;
 
+const RUNTIME_ENV = (() => {
+  try {
+    const appDir = path.resolve(dataRoot, "..", "..");
+    const envFile = path.join(appDir, "data", "herdr-workbench", "runtime-env.json");
+    if (fs.existsSync(envFile)) return JSON.parse(fs.readFileSync(envFile, "utf8")) || {};
+  } catch {}
+  return {};
+})();
 const pickBin = (list) => list.find((p) => p && fs.existsSync(p)) ?? null;
-const SOFFICE = pickBin(["/Applications/LibreOffice.app/Contents/MacOS/soffice", "/opt/homebrew/bin/soffice", "/usr/local/bin/soffice"]);
-const PDFTOPPM = pickBin(["/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm", "/usr/bin/pdftoppm"]);
-const PDFINFO = pickBin(["/opt/homebrew/bin/pdfinfo", "/usr/local/bin/pdfinfo", "/usr/bin/pdfinfo"]);
-const SIPS = pickBin(["/usr/bin/sips"]);
-const MAGICK = pickBin(["/opt/homebrew/bin/magick", "/usr/local/bin/magick"]);
+const resolveTool = (name, fixedPaths = []) => {
+  const isWin = process.platform === "win32";
+  const exe = isWin && !path.extname(name) ? `${name}.exe` : name;
+  const fromEnv = RUNTIME_ENV?.[name];
+  if (typeof fromEnv === "string" && fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+  const fromFixed = pickBin(fixedPaths);
+  if (fromFixed) return fromFixed;
+  for (const d of String(process.env.PATH || "").split(path.delimiter).filter(Boolean)) {
+    const cand = path.join(d, exe);
+    if (fs.existsSync(cand)) return cand;
+  }
+  if (isWin) {
+    const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    const pf = process.env.ProgramFiles || "C:\\Program Files";
+    const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+    const winDirs = [
+      path.join(localApp, "Programs", "poppler", "Library", "bin"),
+      path.join(localApp, "Programs", "poppler", "bin"),
+      path.join(localApp, "Programs", "LibreOffice", "program"),
+      path.join(pf, "LibreOffice", "program"),
+      path.join(pf86, "LibreOffice", "program"),
+      path.join(localApp, "Programs", "herdr-core"),
+      path.join(localApp, "Programs", "ImageMagick"),
+      path.join(os.homedir(), "scoop", "shims"),
+      path.join(os.homedir(), ".local", "bin"),
+    ];
+    // Poppler Windows zip extracts into Programs\poppler\poppler-<ver>\Library\bin
+    const popRoot = path.join(localApp, "Programs", "poppler");
+    if (fs.existsSync(popRoot)) {
+      try {
+        for (const sub of fs.readdirSync(popRoot)) {
+          winDirs.unshift(path.join(popRoot, sub, "Library", "bin"), path.join(popRoot, sub, "bin"));
+        }
+      } catch {}
+    }
+    for (const d of winDirs) {
+      const cand = path.join(d, exe);
+      if (fs.existsSync(cand)) return cand;
+    }
+  }
+  return null;
+};
+const SOFFICE = resolveTool("soffice", ["/Applications/LibreOffice.app/Contents/MacOS/soffice", "/opt/homebrew/bin/soffice", "/usr/local/bin/soffice"]);
+const PDFTOPPM = resolveTool("pdftoppm", ["/opt/homebrew/bin/pdftoppm", "/usr/local/bin/pdftoppm", "/usr/bin/pdftoppm"]);
+const PDFINFO = resolveTool("pdfinfo", ["/opt/homebrew/bin/pdfinfo", "/usr/local/bin/pdfinfo", "/usr/bin/pdfinfo"]);
+const SIPS = process.platform === "darwin" ? pickBin(["/usr/bin/sips"]) : null;
+const MAGICK = resolveTool("magick", ["/opt/homebrew/bin/magick", "/usr/local/bin/magick"]);
 const SWIFTC = process.platform === "darwin" ? pickBin(["/usr/bin/swiftc"]) : null;
-const CLANG = pickBin(["/usr/bin/clang", "/opt/homebrew/bin/clang", "/usr/local/bin/clang"]);
+const CLANG = process.platform === "darwin" ? pickBin(["/usr/bin/clang", "/opt/homebrew/bin/clang", "/usr/local/bin/clang"]) : null;
 const LO_FRAMEWORKS = (() => {
   if (!SOFFICE) return null;
   const fw = SOFFICE.replace(/\/MacOS\/soffice$/, "/Frameworks");
@@ -55,7 +116,7 @@ const LO_FRAMEWORKS = (() => {
   return null;
 })();
 const WARM_FODP = `<?xml version="1.0" encoding="UTF-8"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" office:version="1.2" office:mimetype="application/vnd.oasis.opendocument.presentation"><office:body><office:presentation><draw:page draw:name="s1"/></office:presentation></office:body></office:document>`;
-const HC = pickBin([path.join(os.homedir(), ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc"]) || "hc";
+const HC = resolveTool("hc", [path.join(os.homedir(), ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc"]) || (process.platform === "win32" ? "hc.exe" : "hc");
 const REMOTE_LIMIT = 300 * 1000 * 1000;
 const COMPRESSIBLE_REMOTE_EXTS = new Set(["pdf", "csv", "tsv", "md", "markdown", "txt", "rtf", "svg", "html", "htm", "xml", "json", "bmp", "tiff", "tif", "log", "yaml", "yml", "doc", "xls", "ppt", "hml"]);
 
@@ -696,7 +757,7 @@ async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { f
       "exec", "--on", machine, "--timeout", "120", "--",
       "sh", "-c", REMOTE_STAT_AND_STREAM_SH, "docview-get",
       remotePath, wantGzip, prevStamp, String(limit || REMOTE_LIMIT),
-    ], { stdio: ["ignore", "pipe", "pipe"] });
+    ], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let stderr = "";
     proc.stderr.on("data", (d) => { if (stderr.length < 4096) stderr += d.toString("utf8"); });
     const exitPromise = new Promise((resolve, reject) => {
@@ -822,9 +883,10 @@ async function ensureLoSetup() {
     const userDir = path.join(loProfSlot(i), "user");
     await fsp.mkdir(userDir, { recursive: true });
     const reg = path.join(userDir, "registrymodifications.xcu");
-    if (needsRegistryWrite(await fsp.readFile(reg, "utf8").catch(() => ""))) await fsp.writeFile(reg, CJK_LOCALE);
+    const curReg = await fsp.readFile(reg, "utf8").catch(() => "");
+    if (needsRegistryWrite(curReg) || (process.platform === "win32" && !curReg.includes("UseOpenCL"))) await fsp.writeFile(reg, CJK_LOCALE);
   }
-  if (!(await fsp.readFile(loFonts, "utf8").catch(() => "")).includes(MAC_FONTS_TAG)) {
+  if (process.platform === "darwin" && !(await fsp.readFile(loFonts, "utf8").catch(() => "")).includes(MAC_FONTS_TAG)) {
     let assets = [];
     try {
       const base = "/System/Library/AssetsV2";
@@ -832,6 +894,14 @@ async function ensureLoSetup() {
     } catch {}
     await fsp.writeFile(loFonts, macFonts(loDir, SOFFICE, assets));
   }
+}
+
+function killProcessTree(proc, sig = "SIGTERM") {
+  if (!proc) return;
+  if (process.platform === "win32" && proc.pid) {
+    try { execFile("taskkill.exe", ["/F", "/T", "/PID", String(proc.pid)], { windowsHide: true, timeout: 5000 }, () => {}); } catch {}
+  }
+  try { proc.kill(sig); } catch {}
 }
 
 function preemptPrewarmLo(exceptKey = null) {
@@ -846,7 +916,7 @@ function preemptPrewarmLo(exceptKey = null) {
   h.aborted = true;
   // Evict killed prewarm from inFlight immediately so a subsequent interactive open NEVER joins a dying promise
   if (h.key) inFlight.delete(h.key);
-  try { h.proc?.kill("SIGTERM"); } catch {}
+  killProcessTree(h.proc, "SIGTERM");
 }
 
 function bumpLoJobToTop(job) {
@@ -917,13 +987,13 @@ function enqueueLo(run, priority = "interactive", { dedupeKey = null, signal = n
 
 function spawnSoffice(args, env, timeoutMs, isPrewarm, dedupeKey = null) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(SOFFICE, args, { stdio: ["ignore", "ignore", "pipe"], env });
+    const proc = spawn(SOFFICE, args, { stdio: ["ignore", "ignore", "pipe"], env, windowsHide: true });
     let stderr = "";
     proc.stderr.on("data", (d) => { if (stderr.length < 4096) stderr += d.toString("utf8"); });
     const handle = isPrewarm ? { proc, aborted: false, key: dedupeKey } : null;
     if (handle) currentPrewarmLo = handle;
     const timer = setTimeout(() => {
-      try { proc.kill("SIGKILL"); } catch {}
+      killProcessTree(proc, "SIGKILL");
       reject(new Error("LibreOffice conversion timed out"));
     }, timeoutMs);
     proc.on("error", (e) => {
@@ -979,7 +1049,12 @@ async function officeTo(input, ext, key, target, { isPrewarm = false, signal = n
         const isSheet = FAST_SHEETS.has(ext) || LEGACY_SHEETS.has(ext);
         const filter = target === "html" ? "html" : isSheet ? 'pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"}}' : "pdf";
         const lokOpts = (isSheet && target === "pdf") ? '{"SinglePageSheets":{"type":"boolean","value":"true"}}' : "";
-        const env = { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", FONTCONFIG_FILE: loFonts };
+        const env = process.platform === "darwin"
+          ? { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", FONTCONFIG_FILE: loFonts }
+          : process.platform === "win32"
+            ? { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8", SAL_DISABLE_OPENCL: "1", SAL_DISABLESKIA: "1" }
+            : { ...process.env, LANG: "en_US.UTF-8", LC_CTYPE: "en_US.UTF-8" };
+        const loProfUri = (dirPath) => (process.platform === "win32" ? pathToFileURL(dirPath).href : `file://${dirPath}`);
         const built = path.join(work, `doc.${target}`);
         // Fast Path: persistent in-memory LibreOfficeKit worker (~0.8-1.5s warm vs ~3.5-5s soffice spawn!)
         if (!lok.disabled && (lok.isReady() || lok.hasBinary())) {
@@ -994,7 +1069,7 @@ async function officeTo(input, ext, key, target, { isPrewarm = false, signal = n
         const warmProf = loProfSlot(slot ?? 0);
         await fsp.rm(path.join(warmProf, ".lock"), { force: true }).catch(() => {});
         await spawnSoffice([
-          `-env:UserInstallation=file://${warmProf}`,
+          `-env:UserInstallation=${loProfUri(warmProf)}`,
           "--headless", "--norestore", "--nologo", "--convert-to", filter, "--outdir", work, staged,
         ], env, 180000, isPrewarm, dedupeKey).catch((e) => { if (e?.code === "preempted") throw e; });
         // Fallback: isolated per-job LO profile if warm slot failed or was locked
@@ -1004,7 +1079,7 @@ async function officeTo(input, ext, key, target, { isPrewarm = false, signal = n
           await fsp.mkdir(jobUser, { recursive: true });
           await fsp.writeFile(path.join(jobUser, "registrymodifications.xcu"), CJK_LOCALE);
           await spawnSoffice([
-            `-env:UserInstallation=file://${jobProf}`,
+            `-env:UserInstallation=${loProfUri(jobProf)}`,
             "--headless", "--norestore", "--nologo", "--convert-to", filter, "--outdir", work, staged,
           ], env, 180000, isPrewarm, dedupeKey);
         }
@@ -1066,7 +1141,7 @@ async function renderPdfPage(pdf, key, page = 1) {
     // Fallback: Poppler pdfinfo + pdftoppm PNG
     if (!(total > 0)) {
       if (!PDFINFO || !PDFTOPPM) throw new Error("Poppler (pdfinfo/pdftoppm) not installed");
-      const info = await execFileAsync(PDFINFO, [pdf], { timeout: 30000 });
+      const info = await execFileAsync(PDFINFO, [pdf], { timeout: 30000, windowsHide: true });
       const m = /^Pages:\s+(\d+)/m.exec(info.stdout);
       total = Number(m?.[1] || 0);
       if (!(total > 0)) throw new Error("Invalid PDF page count");
@@ -1076,7 +1151,7 @@ async function renderPdfPage(pdf, key, page = 1) {
     const finalPng = path.join(cacheDir, `${key}.${PAGE_RENDER_VER}.p${target}.png`);
     if (!exists(finalPng)) {
       const prefix = finalPng.slice(0, -4);
-      await execFileAsync(PDFTOPPM, ["-png", "-cropbox", "-aa", "yes", "-aaVector", "yes", "-f", String(target), "-l", String(target), "-scale-to", String(PAGE_SIDE), "-singlefile", pdf, prefix], { timeout: 60000 });
+      await execFileAsync(PDFTOPPM, ["-png", "-cropbox", "-aa", "yes", "-aaVector", "yes", "-f", String(target), "-l", String(target), "-scale-to", String(PAGE_SIDE), "-singlefile", pdf, prefix], { timeout: 60000, windowsHide: true });
     }
     const sz = sizeFromBytes(await fsp.readFile(finalPng), "png");
     if (!sz?.width) throw new Error("Failed to read rendered page PNG");
@@ -1150,11 +1225,11 @@ async function renderPdfThumbs(pdf, key, maxPages = THUMB_MAX) {
       }
     }
     if (!PDFINFO || !PDFTOPPM) throw new Error("Poppler not installed");
-    const info = await execFileAsync(PDFINFO, [pdf], { timeout: 30000 });
+    const info = await execFileAsync(PDFINFO, [pdf], { timeout: 30000, windowsHide: true });
     const total = Number(/^Pages:\s+(\d+)/m.exec(info.stdout)?.[1] || 0);
     if (!(total > 0)) return [];
     const last = Math.min(total, Math.min(THUMB_MAX, maxPages));
-    await execFileAsync(PDFTOPPM, ["-png", "-cropbox", "-scale-to", String(THUMB_SIDE), "-f", "1", "-l", String(last), pdf, path.join(dir, "p")], { timeout: 120000 });
+    await execFileAsync(PDFTOPPM, ["-png", "-cropbox", "-scale-to", String(THUMB_SIDE), "-f", "1", "-l", String(last), pdf, path.join(dir, "p")], { timeout: 120000, windowsHide: true });
     const raw = await fsp.readdir(dir);
     for (const f of raw) {
       const m = /^p-0*(\d+)\.png$/.exec(f);
@@ -1198,7 +1273,7 @@ async function cacheImage(local, ext, key) {
         const tmp = `${out}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
         let ok = false;
         if (SIPS) { try { await execFileAsync(SIPS, ["-s", "format", "png", local, "--out", tmp], { timeout: 20000 }); ok = exists(tmp) && fs.statSync(tmp).size > 0; } catch {} }
-        if (!ok && MAGICK) { await execFileAsync(MAGICK, [`${local}[0]`, tmp], { timeout: 20000 }); ok = exists(tmp) && fs.statSync(tmp).size > 0; }
+        if (!ok && MAGICK) { await execFileAsync(MAGICK, [`${local}[0]`, tmp], { timeout: 20000, windowsHide: true }); ok = exists(tmp) && fs.statSync(tmp).size > 0; }
         if (!ok) { await fsp.rm(tmp, { force: true }).catch(() => {}); throw new Error("Cannot convert image"); }
         await fsp.rename(tmp, out);
       }
@@ -1331,6 +1406,15 @@ async function openDocument(filePath, { sheetIdx = 0, page = 1, keyOverride = nu
   }
 
   if (ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext)) {
+    // On machines without LibreOffice (e.g., stock Windows), fall back cleanly to pure-JS OOXML/RTF preview
+    // instead of failing with "LibreOffice not installed" (macOS/Linux with LibreOffice keeps exact slide/PDF path).
+    if (ext !== "pdf" && !SOFFICE && FAST_INSTANT_EXTS.has(ext)) {
+      const buf = await fsp.readFile(filePath);
+      const text = ext === "rtf" ? parseRtfBuffer(buf)
+        : (ext === "pptx" || ext === "pptm" || ext === "ppsx") ? parsePptxBuffer(buf)
+        : parseDocxBuffer(buf);
+      return memSet(memKey, { state: "ready", kind: "markdown", fast: false, upgrading: false, text, key, size: st.size, mtime }, null);
+    }
     const pdf = ext === "pdf" ? filePath : await officeTo(filePath, ext, key, "pdf", { isPrewarm, signal });
     const pg = await renderPdfPage(pdf, key, page);
     if (!isPrewarm && pg.pages > 1) {
@@ -1566,6 +1650,8 @@ const server = http.createServer(async (req, res) => {
       return send(200, {
         ok: true,
         pid: process.pid,
+        soffice: Boolean(SOFFICE),
+        sofficePath: SOFFICE || null,
         native: native.hasBinary(),
         nativeAlive: Boolean(native.proc && native.proc.exitCode === null),
         lok: lok.hasBinary(),
@@ -1604,6 +1690,24 @@ const server = http.createServer(async (req, res) => {
         }
       }
       return send(200, { ok: true, cleared });
+    }
+    if (req.method === "POST" && req.url === "/stat") {
+      const body = await readJson(req);
+      if (typeof body.path !== "string" || !body.path) return send(400, { error: "Missing path" });
+      try {
+        const st = await fsp.stat(body.path);
+        const mtimeSec = Math.floor((st.mtimeMs || 0) / 1000);
+        return send(200, {
+          exists: true,
+          dir: st.isDirectory(),
+          size: st.size,
+          mtime: mtimeSec,
+          mtimeKey: String(Math.round(st.mtimeMs || 0)),
+          ino: String(st.ino || 0),
+        });
+      } catch {
+        return send(200, { exists: false });
+      }
     }
     if (req.method === "POST" && req.url === "/fetch") {
       const body = await readJson(req);
@@ -1738,29 +1842,123 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+async function probeLoopbackHealth(st, hdrName, timeoutMs = 900) {
+  const host = String(st.host || "127.0.0.1").replace(/^\[|\]$/g, "");
+  if (process.platform !== "win32") {
+    const r = await fetch(`http://${st.host || "127.0.0.1"}:${st.port}/health`, { headers: { [hdrName]: st.token }, signal: AbortSignal.timeout(timeoutMs) });
+    return r.ok;
+  }
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const localPort = 18000 + Math.floor(Math.random() * 9000);
+    try {
+      const ok = await new Promise((resolve, reject) => {
+        const req = http.request({ host, port: st.port, path: "/health", method: "GET", localPort, headers: { [hdrName]: st.token }, timeout: timeoutMs }, (res) => {
+          res.resume();
+          resolve(res.statusCode >= 200 && res.statusCode < 300);
+        });
+        req.on("error", reject);
+        req.on("timeout", () => req.destroy(new Error("timeout")));
+        req.end();
+      });
+      if (ok) return true;
+    } catch (e) {
+      if (e?.code === "EADDRINUSE" && attempt < 3) continue;
+      return false;
+    }
+  }
+  return false;
+}
+
+function acquireBootLock(sf) {
+  const lockFile = `${sf}.boot.lock`;
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockFile, "wx", 0o600);
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      return () => { try { fs.unlinkSync(lockFile); } catch {} };
+    } catch (e) {
+      if (e?.code !== "EEXIST") return null;
+      try {
+        const st = fs.statSync(lockFile);
+        if (Date.now() - st.mtimeMs > 8000) fs.unlinkSync(lockFile);
+        else return null;
+      } catch { return null; }
+    }
+  }
+  return null;
+}
+
 async function hasLiveSiblingDaemon() {
+  let stalePid = 0;
   try {
     const st = JSON.parse(await fsp.readFile(stateFile, "utf8"));
     if (st?.v !== 1 || !st.pid || !st.port || !st.token || st.pid === process.pid) return false;
     process.kill(st.pid, 0);
-    const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-docview-token": st.token }, signal: AbortSignal.timeout(800) });
-    return r.ok;
+    stalePid = Number(st.pid) || 0;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (await probeLoopbackHealth(st, "x-docview-token", 900).catch(() => false)) return true;
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 150));
+    }
   } catch { return false; }
+  if (stalePid && stalePid !== process.pid) {
+    try { process.kill(stalePid, "SIGTERM"); } catch {}
+  }
+  return false;
 }
 
-if (await hasLiveSiblingDaemon()) process.exit(0);
+const releaseBootLock = acquireBootLock(stateFile);
+if (!releaseBootLock) process.exit(0);
+if (await hasLiveSiblingDaemon()) { releaseBootLock(); process.exit(0); }
 
-server.listen(0, "127.0.0.1", async () => {
+const tryBind = (srv, p, h) => new Promise((resolve) => {
+  const onErr = () => { srv.removeListener("listening", onOk); resolve(false); };
+  const onOk = () => { srv.removeListener("error", onErr); resolve(true); };
+  srv.once("error", onErr);
+  srv.once("listening", onOk);
+  srv.listen(p, h);
+});
+
+let bindHost = "127.0.0.1";
+let compatSrv = null;
+const onListening = async () => {
   const { port } = server.address();
   await fsp.mkdir(path.dirname(stateFile), { recursive: true });
   await fsp.mkdir(cacheDir, { recursive: true });
   const tmp = `${stateFile}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
-  await fsp.writeFile(tmp, JSON.stringify({ v: 1, pid: process.pid, port, token }), { mode: 0o600 });
+  await fsp.writeFile(tmp, JSON.stringify({ v: 1, pid: process.pid, port, host: bindHost, token }), { mode: 0o600 });
   await fsp.rename(tmp, stateFile);
+  releaseBootLock();
   touchIdle();
   // Proactively warm persistent native Swift worker (27ms) + LibreOfficeKit converter in background
   if (native.hasBinary()) native.spawnWorker();
   else native.ensureCompiledBackground();
   if (lok.hasBinary()) lok.spawnWorker().catch(() => {});
   else lok.ensureCompiledBackground();
-});
+};
+if (process.platform === "win32") {
+  let bound = false;
+  for (let i = 0; i < 24 && !bound; i++) {
+    const cand = 28000 + Math.floor(Math.random() * 19000);
+    if (await tryBind(server, cand, "::1")) { bound = true; bindHost = "[::1]"; }
+  }
+  if (!bound) {
+    for (let i = 0; i < 24 && !bound; i++) {
+      const cand = 28000 + Math.floor(Math.random() * 19000);
+      if (await tryBind(server, cand, "127.0.0.1")) { bound = true; bindHost = "127.0.0.1"; }
+    }
+  }
+  if (bound && bindHost === "[::1]") {
+    const reqFn = server.listeners("request")[0];
+    if (reqFn) {
+      const s4 = http.createServer(reqFn);
+      if (await tryBind(s4, server.address().port, "127.0.0.1")) compatSrv = s4;
+    }
+  }
+  if (bound) await onListening();
+  else server.listen(0, "127.0.0.1", onListening);
+} else {
+  server.listen(0, "127.0.0.1", onListening);
+}
+process.on("exit", () => { try { compatSrv?.close(); } catch {} });

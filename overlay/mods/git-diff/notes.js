@@ -5,9 +5,10 @@
 //   or zero-Enter paste into the Agent input (`terminal.paste`) or copy to clipboard.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Textarea, TextareaState, Scrollbar } from "gpui-base";
-import { closeOverlay, exec, notify, panes, run, setShared, shared, spaces, terminals, theme } from "herdr";
+import { appHome, closeOverlay, exec, home, notify, panes, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
+import { findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
 
 const read = (key) => shared(key) ?? {};
 const notesOf = (key) => read(key).notes ?? [];
@@ -156,11 +157,18 @@ export default class ReviewNotes {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const res = await exec("env", [
-          "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
-          "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
-          "hc-send", "send", "--json", target.address, prompt,
-        ], { timeout: 10000 });
+        let res;
+        if (isWinPlatform(app()?.platform)) {
+          const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "hc";
+          const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} send --json ${psQuote(target.address)} ${psQuote(prompt)}`;
+          res = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 10000 });
+        } else {
+          res = await exec("env", [
+            "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
+            "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
+            "hc-send", "send", "--json", target.address, prompt,
+          ], { timeout: 10000 });
+        }
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || `hc send exit ${res.code}`).trim());
         notify({ title: "已直发批注给 Agent", body: target.title, level: "success", timeout: 2400 });
         if (closeOnOk) closeOverlay(this.id);

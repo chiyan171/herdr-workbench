@@ -52,10 +52,12 @@ function isLiveInSet(liveSet, session) {
 }
 
 export function normalizeDir(p) {
-  const s = String(p ?? "").trim();
-  if (!s) return "";
+  const raw = String(p ?? "").trim();
+  if (!raw) return "";
+  const s = /^[a-zA-Z]:[\\/]/.test(raw) ? raw.replace(/\\/g, "/") : raw;
   if (s === "/") return "/";
-  return s.replace(/\/+$/, "");
+  const trimmed = s.replace(/\/+$/, "");
+  return /^[a-zA-Z]:$/.test(trimmed) ? `${trimmed}/` : trimmed;
 }
 
 export function isDirMatch(sessionDir, projectDir, homeDir = "") {
@@ -94,13 +96,24 @@ export function shellJoin(argv) {
   return argvOf(argv).map(shellQuote).join(" ");
 }
 
-// Launch CLI resume inside an interactive login zsh so user PATH (nvm/homebrew/cargo) loads,
-// exiting the agent returns cleanly to zsh instead of closing the tab, and Session Park works.
-// When `cwd` is provided, explicitly `cd <cwd>` first so ~/.zshrc never overrides the session folder.
-export function buildShellResumeArgv(cmd, cwd = "") {
-  const line = shellJoin(cmd);
-  if (!line) return [];
+function psQuoteArg(arg) {
+  return `'${String(arg ?? "").replace(/'/g, "''")}'`;
+}
+
+// Launch CLI resume inside an interactive login shell so user PATH loads,
+// exiting the agent returns cleanly to the shell instead of closing the tab, and Session Park works.
+// When `cwd` is provided, explicitly `cd <cwd>` first so shell rc files never override the session folder.
+export function buildShellResumeArgv(cmd, cwd = "", { platform = "" } = {}) {
+  const argv = argvOf(cmd);
+  if (!argv.length) return [];
   const dir = normalizeDir(cwd);
+  if (platform === "windows" || platform === "win32") {
+    const winDir = dir ? dir.replace(/\//g, "\\") : "";
+    const runExpr = `& ${argv.map(psQuoteArg).join(" ")}`;
+    const body = winDir ? `Set-Location -LiteralPath ${psQuoteArg(winDir)}; ${runExpr}` : runExpr;
+    return ["powershell.exe", "-NoExit", "-Command", body];
+  }
+  const line = argv.map(shellQuote).join(" ");
   const body = dir ? `cd ${shellQuote(dir)} && ${line}` : line;
   return ["/bin/zsh", "-ilc", `${body}; exec /bin/zsh -il`];
 }

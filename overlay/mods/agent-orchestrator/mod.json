@@ -2,6 +2,7 @@
   "place": "none",
   "title": "Agent Orchestrator",
   "focusable": true,
+  "overlay": { "kind": "dialog", "width": 680, "height": 500 },
   "palette": [
     { "title": "Agent Launch Profiles: 管理模型与启动预设", "command": "agent-orchestrator.profiles", "words": "profile agent model claude codex agy launch preset" },
     { "title": "Prompt Queue: 管理终端指令排队", "command": "agent-orchestrator.queue", "words": "queue prompt fifo agent terminal" },

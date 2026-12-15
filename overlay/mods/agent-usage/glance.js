@@ -17,6 +17,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { readTextFile, exec, home, appHome, theme, settings, layout, run, checking, agents, shared, setShared, window as app } from "herdr";
 import { fromCache, codexLast, codexPick, sampledCodexWeek, widgetRows, widgetForecast, levelColor } from "./limits.js";
 import { WEEK_MS } from "./pace.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
 
 const CACHE = () => `${home()}/.claude/statusline/.usage-cache.json`;
 const COLLECT = () => `${appHome()}/mods/agent-usage/collect.mjs`;
@@ -146,7 +147,8 @@ export default class Glance {
   // window, fromCache).
   async readClaude() {
     try {
-      const r = await exec("node", [COLLECT(), "--limits"], { timeout: LIMITS_TIMEOUT });
+      const nodeBin = (await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "node";
+      const r = await exec(nodeBin, [COLLECT(), "--limits"], { timeout: LIMITS_TIMEOUT });
       const c = r.code === 0 ? JSON.parse(r.stdout)?.limits?.claude : undefined;
       if (c === null) return null;
       if (c && typeof c === "object") {
@@ -157,22 +159,26 @@ export default class Glance {
     let reading, at = null;
     try { reading = fromCache(await readTextFile(CACHE())); } catch {}
     if (!reading) return null;
-    try {
-      const mac = app()?.platform !== "linux";
-      const r = await exec("stat", mac ? ["-f", "%m", CACHE()] : ["-c", "%Y", CACHE()], { timeout: 5000 });
-      const s = Number(r.stdout.trim());
-      if (r.code === 0 && Number.isFinite(s)) at = s * 1000;
-    } catch {}
+    if (!isWinPlatform(app()?.platform)) {
+      try {
+        const mac = app()?.platform !== "linux";
+        const r = await exec("stat", mac ? ["-f", "%m", CACHE()] : ["-c", "%Y", CACHE()], { timeout: 5000 });
+        const s = Number(r.stdout.trim());
+        if (r.code === 0 && Number.isFinite(s)) at = s * 1000;
+      } catch {}
+    }
     return { ...reading, at };
   }
 
   // Codex's reading: the newest session file's or the snapshot's, per window kind (codexPick).
   async readCodex() {
     let file = null, snap = shared(DASHBOARD_LIMITS)?.codex ?? null;
-    try {
-      const r = await exec("sh", ["-c", CODEX_READ, "sh", CODEX_SESSIONS()], { timeout: 5000 });
-      if (r.code === 0 && r.stdout.trim()) file = codexLast(r.stdout);
-    } catch {}
+    if (!isWinPlatform(app()?.platform)) {
+      try {
+        const r = await exec("sh", ["-c", CODEX_READ, "sh", CODEX_SESSIONS()], { timeout: 5000 });
+        if (r.code === 0 && r.stdout.trim()) file = codexLast(r.stdout);
+      } catch {}
+    }
     if (!snap) {
       try { snap = snapshotCodex(JSON.parse(await readTextFile(SNAPSHOT()) ?? "null")); } catch {}
     }

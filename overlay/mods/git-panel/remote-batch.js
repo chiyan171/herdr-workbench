@@ -1,7 +1,13 @@
 // Pure & 1-RTT remote Git batching engine: collapses 7–43 SSH execs into 1 single RTT.
 // Uses per-invocation 128-bit random boundary tokens so commit subjects/filenames can never inject delimiters.
-import { randomBytes } from "crypto";
+import { createHash, randomBytes } from "crypto";
+import { readFile } from "fs/promises";
 import * as git from "./git.js";
+const isWinPlat = (p) => {
+  const s = String(p ?? "").toLowerCase();
+  if (s) return s === "windows" || s === "win32";
+  return typeof process !== "undefined" && process.platform === "win32";
+};
 
 export function makeBoundary() {
   return `HERDR_GIT_${randomBytes(16).toString("hex")}`;
@@ -147,10 +153,34 @@ export async function runPinnedGitLog({
   expectedShallowSig = "",
   execFn,
   timeout = 20000,
+  platform = "",
 } = {}) {
   const cleanTips = [...new Set((Array.isArray(tips) ? tips : []).map((s) => String(s ?? "").trim()).filter((s) => /^[0-9a-f]{40,64}$/i.test(s)))];
   if (!cleanTips.length) return { code: 0, stdout: "", stderr: "", shallowChanged: false };
   const logFmt = git.logArgs(limit, true).find((a) => a.startsWith("--format="))?.slice(9) ?? "";
+  if (!on && isWinPlat(platform)) {
+    const preSig = expectedShallowSig ? await readShallowSig(root, null, execFn, { platform }) : "";
+    if (expectedShallowSig && preSig && preSig !== expectedShallowSig) {
+      return { code: 75, stdout: "", stderr: "", shallowChanged: true };
+    }
+    const cappedTips = cleanTips.slice(0, 400);
+    const args = [
+      "-C", root, "--no-optional-locks", "log",
+      "--date-order", "--decorate=full", "--decorate-refs-exclude=refs/stash",
+      `--skip=${Math.max(0, Number(skip) || 0)}`,
+      "-n", String(Math.max(1, Number(limit) || 200)),
+      `--format=${logFmt}`,
+      ...cappedTips, "--",
+    ];
+    const r = await execFn("git", args, { cwd: root, timeout });
+    if (r.code === 0 && expectedShallowSig) {
+      const postSig = await readShallowSig(root, null, execFn, { platform });
+      if (postSig && postSig !== expectedShallowSig) {
+        return { code: 75, stdout: "", stderr: "", shallowChanged: true };
+      }
+    }
+    return { code: r.code, stdout: r.stdout ?? "", stderr: r.stderr ?? "", shallowChanged: false };
+  }
   if (cleanTips.length <= PINNED_LOG_ARGV_CHUNK) {
     const r = await execFn("sh", [
       "-c",
@@ -204,7 +234,20 @@ export async function runPinnedGitLog({
   }
 }
 
-export async function readShallowSig(root, on, execFn) {
+export async function readShallowSig(root, on, execFn, { platform = "" } = {}) {
+  if (!on && isWinPlat(platform)) {
+    const r = await execFn("git", ["-C", root, "--no-optional-locks", "rev-parse", "--git-path", "shallow"], { cwd: root, timeout: 5000 }).catch(() => null);
+    if (!r || r.code !== 0) return "";
+    let sp = String(r.stdout ?? "").replace(/\r/g, "").trim();
+    if (!sp) return "none";
+    if (!/^(?:[a-zA-Z]:[\\/]|\/)/.test(sp)) sp = `${String(root).replace(/[\\/]+$/, "")}/${sp}`;
+    try {
+      const raw = await readFile(sp);
+      return `${createHash("sha256").update(raw).digest("hex").slice(0, 12)}-${raw.length}`;
+    } catch {
+      return "none";
+    }
+  }
   const script = `LC_ALL=C; export LC_ALL
 ROOT=$1
 SP=$(git -C "$ROOT" --no-optional-locks rev-parse --git-path shallow 2>/dev/null || true)

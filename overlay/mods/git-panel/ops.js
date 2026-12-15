@@ -32,9 +32,11 @@
 // have switched branch, or a stash may have moved down the list, between the click and the
 // run: then the request is refused and nothing is touched.
 
-import { exec, shared, setShared, home } from "herdr";
+import { exec, shared, setShared, home, window as app } from "herdr";
+import { readdir } from "fs/promises";
 import { READ, parseStatus } from "./git.js";
 import { guard, probe } from "./git-guard.js";
+import { fileExists, isWinPlatform, normSlash, pathParent } from "./platform-runtime.js";
 export { probe };
 
 const KEY = "git-panel.request";
@@ -65,12 +67,40 @@ export function take(mine) {
 // uploaded files (`uploads`: half a million of them in one WordPress site here, five seconds
 // to walk). The script has no values in it: the folder and the depth are its arguments.
 const BELOW = 'find "$1" -maxdepth "$2" \\( -name node_modules -o -name .venv -o -name venv -o -name target -o -name vendor -o -name uploads -o -name Library -o -name .cache -o -name .Trash \\) -prune -o -name .git -print -prune 2>/dev/null | head -n 80';
+const SKIP_BELOW = new Set(["node_modules", ".venv", "venv", "target", "vendor", "uploads", "Library", ".cache", ".Trash", ".git"]);
 // A folder that is not searched: a home folder, or the top of the disk, is too much to read.
-const tooWide = (dir) => dir === "/" || dir === home() || /^\/(Users|home)\/[^/]+\/?$/.test(dir) || dir === "/root";
+const tooWide = (dir) => {
+  const s = normSlash(dir).replace(/\/+$/, "") || "/";
+  const h = normSlash(home()).replace(/\/+$/, "");
+  return s === "/" || /^[a-zA-Z]:\/?$/.test(s) || (h && s.toLowerCase() === h.toLowerCase())
+    || /^\/(Users|home)\/[^/]+$/.test(s) || /^[a-zA-Z]:\/Users\/[^/]+$/i.test(s) || s === "/root";
+};
 
 // The repositories inside `dir` (not `dir` itself), as their top folders, sorted.
 export async function below(dir, on, depth) {
   if (tooWide(dir)) return [];
+  if (!on && isWinPlatform(app()?.platform)) {
+    const out = [];
+    const maxD = Math.min(Math.max(1, Number(depth) || 3), 4);
+    const rootClean = normSlash(dir).replace(/\/+$/, "");
+    const queue = [{ cur: rootClean, d: 0 }];
+    while (queue.length && out.length < 80) {
+      const { cur, d } = queue.shift();
+      if (d > 0 && await fileExists(`${cur}/.git`)) {
+        out.push(cur);
+        continue;
+      }
+      if (d >= maxD) continue;
+      let ents;
+      try { ents = await readdir(cur); } catch { continue; }
+      for (const e of ents) {
+        const name = typeof e === "string" ? e : e?.name;
+        if (!name || SKIP_BELOW.has(name) || name.startsWith(".")) continue;
+        queue.push({ cur: `${cur}/${name}`, d: d + 1 });
+      }
+    }
+    return out.sort();
+  }
   try {
     const r = await exec("sh", ["-c", BELOW, "git-panel", dir, String(depth)], { on, timeout: 10000 });
     return r.stdout.split("\n").filter((l) => l.endsWith("/.git")).map((l) => l.slice(0, -5)).filter((d) => d && d !== dir).sort();
@@ -80,12 +110,12 @@ export async function below(dir, on, depth) {
 // The repositories a repository is inside of, the outermost first: at most three.
 export async function around(root, on) {
   const out = [];
-  let dir = root;
+  let dir = normSlash(root).replace(/\/+$/, "");
   for (let i = 0; i < 3; i++) {
-    const up = dir.slice(0, dir.lastIndexOf("/"));
-    if (!up || tooWide(up)) break;
+    const up = pathParent(dir);
+    if (!up || up === dir || tooWide(up)) break;
     const r = await exec("git", [...READ, "rev-parse", "--show-toplevel"], { cwd: up, on }).catch(() => null);
-    const top = r?.code === 0 ? r.stdout.trim() : "";
+    const top = r?.code === 0 ? normSlash(r.stdout.trim()).replace(/\/+$/, "") : "";
     if (!top || top === dir || out.includes(top)) break;
     out.unshift(top);
     dir = top;
@@ -177,7 +207,10 @@ export async function perform(r) {
   // save untracked files but leave them in the worktree when it cleans up.
   const stash = (args) => exec("git", ["stash", "push", ...args], { ...at, timeout: LONG });
   // A prompt for a password would wait for ever: nobody is there to answer it.
-  const net = (args) => exec("env", ["GIT_TERMINAL_PROMPT=0", "git", ...args], { ...at, timeout: LONG });
+  const localWin = !r.on && isWinPlatform(app()?.platform);
+  const net = (args) => (localWin
+    ? exec("git", ["-c", "credential.interactive=never", "-c", "core.askPass=", ...args], { ...at, timeout: LONG })
+    : exec("env", ["GIT_TERMINAL_PROMPT=0", "git", ...args], { ...at, timeout: LONG }));
   const done = (result, fallback, note) => (result.code === 0 ? (note ? { note } : {}) : { error: complaint(result, fallback) });
   try {
     const why = await refused(r, git);
@@ -233,7 +266,9 @@ export async function perform(r) {
       case "state-continue": {
         const cmd = STATE_CMD[r.state];
         if (!cmd) return { error: `Cannot continue ${r.state || "operation"} from here` };
-        return done(await exec("env", ["GIT_EDITOR=true", "git", "-c", "core.editor=true", cmd, "--continue"], { ...at, timeout: LONG }), `Could not continue ${r.state}`);
+        return done(await (localWin
+          ? exec("git", ["-c", "core.editor=true", cmd, "--continue"], { ...at, timeout: LONG })
+          : exec("env", ["GIT_EDITOR=true", "git", "-c", "core.editor=true", cmd, "--continue"], { ...at, timeout: LONG })), `Could not continue ${r.state}`);
       }
       case "tag": return done(await write(["tag", "--", r.name, r.at]), "The tag could not be made");
       case "tag-delete": return done(await write(["tag", "-d", "--", r.name]), "The tag could not be deleted");

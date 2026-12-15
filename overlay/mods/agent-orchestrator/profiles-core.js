@@ -122,11 +122,17 @@ export function deleteProfile(store, id) {
   return { v: 1, defaultId, profiles };
 }
 
-export function buildLaunchArgv(profile) {
+export function buildLaunchArgv(profile, { platform = "" } = {}) {
   const norm = normalizeProfile(profile);
   if (!norm) return null;
   const envEntries = Object.entries(norm.env);
   if (envEntries.length > 0) {
+    if (platform === "windows" || platform === "win32") {
+      const psQ = (s) => `'${String(s ?? "").replace(/'/g, "''")}'`;
+      const assigns = envEntries.map(([k, v]) => `$env:${k}=${psQ(v)}`);
+      const cmd = `& ${[norm.command, ...norm.args].map(psQ).join(" ")}`;
+      return ["powershell.exe", "-NoProfile", "-Command", `${assigns.join("; ")}; ${cmd}`];
+    }
     return ["/usr/bin/env", ...envEntries.map(([k, v]) => `${k}=${v}`), norm.command, ...norm.args];
   }
   return [norm.command, ...norm.args];

@@ -13,6 +13,7 @@ import {
 } from "herdr";
 import { readFile, unlink } from "fs/promises";
 import { normalizeTargetUrl } from "./annotator-core.js";
+import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform } from "./platform-runtime.js";
 
 const WIDE_MIN = 760;
 const LEFT_W = 380;
@@ -24,17 +25,7 @@ const dataRoot = () => `${appHome()}/data/browser-annotator`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const daemonScript = () => `${appHome()}/mods/browser-annotator/annotator-daemon.mjs`;
 
-let cachedNode = null;
-async function findNode() {
-  if (cachedNode) return cachedNode;
-  const r = await exec(
-    "sh",
-    ["-c", 'for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$1/.volta/bin/node" "$1/.fnm/aliases/default/bin/node" $(ls -d "$1"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && { printf %s "$p"; exit 0; }; done; exit 1', "ba-node", home()],
-    { timeout: 3000 },
-  ).catch(() => null);
-  cachedNode = r?.code === 0 ? r.stdout.trim() : null;
-  return cachedNode;
-}
+const findNode = () => findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
 
 function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
   const opts = {};
@@ -52,11 +43,12 @@ function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
   return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
 }
 
+const annRpcOpts = (sleepFn, timeoutMs) => ({ timeoutMs, sleepFn, exec, home: home(), appHome: appHome(), platform: app()?.platform });
 async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
     if (st?.v !== 1 || !st.port || !st.token) return null;
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-annotator-token": st.token } }, 3000, sleepFn);
+    const r = await daemonFetch(st, "/health", { headers: { "x-annotator-token": st.token } }, annRpcOpts(sleepFn, 3000));
     return r.ok ? st : null;
   } catch { return null; }
 }
@@ -69,11 +61,16 @@ async function ensureDaemon(sleepFn) {
     bootPromise = (async () => {
       const node = await findNode();
       if (!node) throw new Error("未找到 Node.js，无法启动 Browser Annotator 守护进程");
-      await exec(
-        "sh",
-        ["-c", 'mkdir -p "$4" && nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "ba-boot", node, daemonScript(), stateFile(), dataRoot()],
-        { timeout: 5000 },
-      );
+      if (isWinPlatform(app()?.platform)) {
+        const boot = await exec(node, [daemonScript(), stateFile(), dataRoot(), "--detach"], { timeout: 5000 });
+        if (boot.code !== 0) throw new Error(boot.stderr || "annotator-daemon 启动失败");
+      } else {
+        await exec(
+          "sh",
+          ["-c", 'mkdir -p "$4" && nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "ba-boot", node, daemonScript(), stateFile(), dataRoot()],
+          { timeout: 5000 },
+        );
+      }
       for (let i = 0; i < 30; i++) {
         const ok = await readLiveDaemon(sleepFn);
         if (ok) return ok;
@@ -87,21 +84,28 @@ async function ensureDaemon(sleepFn) {
 
 async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
   const st = await ensureDaemon(sleepFn);
-  try {
-    const init = { method, headers: { "x-annotator-token": st.token } };
-    if (method === "POST") { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(payload ?? {}); }
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, init, 5000, sleepFn);
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) { const err = new Error(d?.error || `HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
-    return d;
-  } catch (e) {
-    const msg = String(e?.message ?? e ?? "");
-    if (retry && !/host task limit/i.test(msg) && (!e?.httpStatus || e.httpStatus === 401)) {
-      await unlink(stateFile()).catch(() => {});
-      return daemonReq(method, ep, payload, false, sleepFn);
+  const init = { method, headers: { "x-annotator-token": st.token } };
+  if (method === "POST") { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(payload ?? {}); }
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await daemonFetch(st, ep, init, annRpcOpts(sleepFn, 5000));
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { const err = new Error(d?.error || `HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
+      return d;
+    } catch (e) {
+      lastErr = e;
+      if (e?.httpStatus || attempt > 0) break;
+      if (sleepFn) await sleepFn(120).catch(() => {});
     }
-    throw e;
   }
+  const msg = String(lastErr?.message ?? lastErr ?? "");
+  if (retry && !/host task limit/i.test(msg) && (!lastErr?.httpStatus || lastErr.httpStatus === 401)) {
+    const stillAlive = await readLiveDaemon(sleepFn);
+    if (!stillAlive) await unlink(stateFile()).catch(() => {});
+    return daemonReq(method, ep, payload, false, sleepFn);
+  }
+  throw lastErr;
 }
 
 export default class BrowserAnnotator extends View {
@@ -163,11 +167,18 @@ export default class BrowserAnnotator extends View {
     cx.spawn(async (cx) => {
       if (!silent) { this.loading = true; this.error = null; cx.notify(); }
       try {
-        const [tRes, aRes, hRes] = await Promise.all([
-          daemonReq("GET", "/tabs", null, true, (ms) => cx.sleep(ms)),
-          daemonReq("GET", "/agents", null, true, (ms) => cx.sleep(ms)),
-          daemonReq("GET", "/history?limit=40", null, true, (ms) => cx.sleep(ms)),
-        ]);
+        let tRes, aRes, hRes;
+        if (isWinPlatform(app()?.platform)) {
+          tRes = await daemonReq("GET", "/tabs", null, true, (ms) => cx.sleep(ms));
+          aRes = await daemonReq("GET", "/agents", null, true, (ms) => cx.sleep(ms));
+          hRes = await daemonReq("GET", "/history?limit=40", null, true, (ms) => cx.sleep(ms));
+        } else {
+          [tRes, aRes, hRes] = await Promise.all([
+            daemonReq("GET", "/tabs", null, true, (ms) => cx.sleep(ms)),
+            daemonReq("GET", "/agents", null, true, (ms) => cx.sleep(ms)),
+            daemonReq("GET", "/history?limit=40", null, true, (ms) => cx.sleep(ms)),
+          ]);
+        }
         this.tabs = Array.isArray(tRes?.tabs) ? tRes.tabs : [];
         this.agents = Array.isArray(aRes?.agents) ? aRes.agents : [];
         this.history = Array.isArray(hRes?.history) ? hRes.history : [];
@@ -213,8 +224,10 @@ export default class BrowserAnnotator extends View {
         run("tab.new", { name: `🌐 ${tabName}`, space: sp?.id, mod: "web-viewer", props: wProps });
         return;
       }
-      const tbRes = await exec("sh", ["-c", 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1'], { timeout: 2000 }).catch(() => null);
-      const tbBin = tbRes?.code === 0 ? tbRes.stdout.trim() : "";
+      const tbBin = isWinPlatform(app()?.platform)
+        ? ""
+        : await exec("sh", ["-c", 'for p in "$(command -v terminal-browser 2>/dev/null)" /opt/homebrew/bin/terminal-browser /usr/local/bin/terminal-browser; do [ -x "$p" ] && printf "%s" "$p" && exit 0; done; exit 1'], { timeout: 2000 })
+          .then((r) => (r?.code === 0 ? r.stdout.trim() : ""), () => "");
       if (tbBin) {
         run("tab.new", {
           name: `🌐 ${tabName}`,
@@ -236,7 +249,7 @@ export default class BrowserAnnotator extends View {
         this.refresh(cx, { silent: true });
       } else {
         const st = await ensureDaemon((ms) => cx.sleep(ms));
-        cx.open_url(`http://127.0.0.1:${st.port}/workbench?tok=${st.token}`);
+        cx.open_url(`${daemonBaseUrl(st)}/workbench?tok=${st.token}`);
       }
     });
   }

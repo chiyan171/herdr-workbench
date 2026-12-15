@@ -1,5 +1,7 @@
 {
   "name": "web-viewer",
+  "place": "none",
+  "title": "Web Viewer",
   "description": "Native macOS WKWebView 120 FPS docked browser pane with built-in Element/Screenshot Annotator",
   "focusable": true,
   "commands": [

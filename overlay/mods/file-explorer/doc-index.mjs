@@ -2,6 +2,7 @@
 // Usage: node doc-index.mjs <rootDir> <outJsonPath> [maxDocs]
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -17,7 +18,19 @@ for (const c of DOC_CATEGORIES) {
 export { CAT_IDS, IGNORE_DIRS, EXT_TO_CI };
 
 const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-const findRg = () => ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "rg"].find((p) => p === "rg" || fs.existsSync(p));
+const findRg = () => {
+  if (process.platform === "win32") {
+    const h = os.homedir();
+    const cands = [
+      path.join(h, "AppData", "Local", "Programs", "ripgrep", "rg.exe"),
+      path.join(h, "scoop", "shims", "rg.exe"),
+      path.join(h, ".cargo", "bin", "rg.exe"),
+      "C:\\Program Files\\ripgrep\\rg.exe",
+    ];
+    return cands.find((p) => fs.existsSync(p)) || "rg.exe";
+  }
+  return ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "rg"].find((p) => p === "rg" || fs.existsSync(p));
+};
 
 const matchDocCi = (name) => {
   if (!name || name.startsWith("~$")) return undefined;
@@ -71,6 +84,7 @@ function collectCandidatePaths(rootDir, statCap, { forceFallback = false } = {})
   for (let i = 0; i < rawPaths.length; i++) {
     let p = rawPaths[i];
     if (!p) continue;
+    if (p.includes("\\")) p = p.replace(/\\/g, "/");
     while (p.startsWith("./")) p = p.slice(2);
     if (!p || seen.has(p)) continue;
     const slash = p.lastIndexOf("/");

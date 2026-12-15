@@ -1,7 +1,8 @@
 // What the popup runs: the listing of the project's files. And the files opened lately.
 
-import { exec, shared, setShared } from "herdr";
+import { appHome, exec, home, shared, setShared, window as app } from "herdr";
 import * as match from "./match.js";
+import { findNodeBin, isWinPlatform, pathUnder } from "./platform-runtime.js";
 
 // How long a listing may take, and the most it may say, in bytes.
 const TIMEOUT = 10000, BYTES = 4000000;
@@ -65,7 +66,15 @@ export function setCachedList(cwd, on, data, now = Date.now()) {
 // with { error }.
 export async function list(cwd, on, patterns = []) {
   let done;
-  try { done = await exec("sh", ["-c", LIST, "go-to-file", String(match.MOST + 1), String(BYTES), ...patterns], { cwd, on, timeout: TIMEOUT }); }
+  try {
+    if (!on && isWinPlatform(app()?.platform)) {
+      const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
+      if (!node) return { error: "Node.js not found to list files" };
+      done = await exec(node, [`${appHome()}/mods/go-to-file/list-files.mjs`, cwd, String(match.MOST + 1), String(BYTES), ...patterns], { cwd, timeout: TIMEOUT });
+    } else {
+      done = await exec("sh", ["-c", LIST, "go-to-file", String(match.MOST + 1), String(BYTES), ...patterns], { cwd, on, timeout: TIMEOUT });
+    }
+  }
   catch (e) {
     const said = String(e?.message ?? e);
     return { error: /tim(ed|e) ?out/i.test(said) ? "Listing the files took too long" : said };
@@ -80,7 +89,7 @@ export const key = (root, on) => `${on ?? ""}\n${root}`;
 
 // A path under an absolute folder: a root of `/` would give `//x` (Herdr's Files, 0.1.19).
 // The root keeps the terminal's spelling; only the one slash between is added.
-export const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
+export const under = (root, path) => pathUnder(root, path);
 
 // The files opened lately in a project, newest first.
 export function recent(project) {

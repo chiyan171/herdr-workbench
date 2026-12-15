@@ -56,8 +56,13 @@ test("RC2: duplicated helper files across mods remain byte-identical (zero silen
     "remote.js": ["file-editor", "project-search"],
     "git-guard.js": ["git-diff", "git-panel"],
     "lib.js": ["hopback", "hopback-continue"],
-    "link-router.js": ["docview", "editor-links", "file-editor", "git-panel"],
+    "link-router.js": ["docview", "editor-links", "file-editor", "git-panel", "web-viewer"],
     "models.js": ["git-panel", "scheduler"],
+    "platform-runtime.js": [
+      "agent-orchestrator", "agent-usage", "browser-annotator", "docview", "editor-links",
+      "file-editor", "file-explorer", "git-diff", "git-panel", "go-to-file",
+      "pane-names", "project-search", "prompt-manager", "scheduler", "session-manager",
+    ],
     "sidebar.js": ["side-names", "tabs-names"],
     "tab-tools.js": ["pane-names", "tabs-names"],
   };
@@ -137,8 +142,13 @@ test("RC5: README.md documented extensions, mod count, and test suites match rep
 
 // RC6: Shell scripts pass syntax check and referenced executable scripts exist
 test("RC6: install.sh and scripts/sync-from-local.sh pass bash -n and reference existing overlay scripts", () => {
-  for (const rel of ["install.sh", "scripts/sync-from-local.sh"]) {
-    execFileSync("bash", ["-n", path.join(REPO_ROOT, rel)], { stdio: "pipe" });
+  const bashBin = process.platform === "win32"
+    ? ["C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files\\Git\\usr\\bin\\bash.exe"].find((p) => fs.existsSync(p))
+    : "bash";
+  if (bashBin) {
+    for (const rel of ["install.sh", "scripts/sync-from-local.sh"]) {
+      execFileSync(bashBin, ["-n", path.join(REPO_ROOT, rel)], { stdio: "pipe" });
+    }
   }
   const install = fs.readFileSync(path.join(REPO_ROOT, "install.sh"), "utf8");
   for (const m of install.matchAll(/\$TARGET\/(mods\/[a-z0-9_/-]+\.mjs)/g)) {

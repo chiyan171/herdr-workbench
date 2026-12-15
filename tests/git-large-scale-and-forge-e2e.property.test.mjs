@@ -263,7 +263,8 @@ test("GS4 [Real Git E2E]: 1,200-file chunked stage, commit, branches, tags, stas
     gitRun(["worktree", "unlock", wtDir]);
     gitRun(["worktree", "move", wtDir, wtMoved]);
     const wts2 = parseWorktrees(gitRun([...READ, "worktree", "list", "--porcelain"]), dir);
-    assert.ok(wts2.some((w) => w.path === fs.realpathSync(wtMoved) || w.path === wtMoved));
+    const normWt = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    assert.ok(wts2.some((w) => normWt(w.path) === normWt(fs.realpathSync(wtMoved)) || normWt(w.path) === normWt(wtMoved)));
     gitRun(["worktree", "remove", "--force", wtMoved]);
     gitRun(["worktree", "prune"]);
 
@@ -297,7 +298,22 @@ test("GS5 [Forge HTTP E2E + UI Contracts]: mock GitHub/GitLab API normalization 
       res.end("{}");
     }
   });
-  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  if (process.platform === "win32") {
+    let bound = false;
+    for (let i = 0; i < 24 && !bound; i++) {
+      const cand = 28000 + Math.floor(Math.random() * 19000);
+      bound = await new Promise((resolve) => {
+        const onErr = () => { srv.removeListener("listening", onOk); resolve(false); };
+        const onOk = () => { srv.removeListener("error", onErr); resolve(true); };
+        srv.once("error", onErr);
+        srv.once("listening", onOk);
+        srv.listen(cand, "127.0.0.1");
+      });
+    }
+    if (!bound) await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  } else {
+    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  }
   try {
     const port = srv.address().port;
     const base = `http://127.0.0.1:${port}`;

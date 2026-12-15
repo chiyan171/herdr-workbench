@@ -107,9 +107,96 @@ export function mergeSettings(existing, preset, { applyUiPreset = false } = {}) 
 export const OBSOLETE_MODS = ["session-park"];
 export const OBSOLETE_KEY_COMMAND_PREFIXES = ["session-park."];
 
-export function mergeKeys(existing, overlayKeys) {
+// Conflict-free native Windows keybindings aligned with Herdr Windows defaults
+// (preserves vanilla ctrl-shift-p/l/b/t/k/n/w/o/e/x/z, ctrl-1..9, alt-1..9, terminal ctrl-shift-c/v/f).
+const WINDOWS_OVERLAY_KEYS = {
+  global: {
+    "ctrl-shift-r": "mod.open:hopback",
+    "ctrl-shift-.": "mod.open:hopback-continue",
+    "ctrl-o": "mod.open:go-to-file",
+    "ctrl-alt-e": "tabs-names.toggle-editor",
+    "ctrl-shift-s": "tabs-names.toggle-sessions",
+    "ctrl-alt-s": "tabs-names.toggle-sessions-tab",
+    "alt-shift-k": "tabs-names.toggle-prompts",
+    "ctrl-alt-k": "tabs-names.toggle-prompts-tab",
+    "alt-shift-t": "tabs-names.toggle-scheduler",
+    "ctrl-alt-t": "tabs-names.toggle-scheduler-tab",
+    "alt-shift-b": "tabs-names.toggle-browser",
+    "ctrl-alt-b": "tabs-names.toggle-browser-tab",
+    "ctrl-shift-g": "tabs-names.toggle-git",
+    "ctrl-alt-g": "tabs-names.toggle-git-tab",
+    "alt-q": "mod.open:quick-actions",
+    "ctrl-shift-u": "mod.open:agent-usage",
+    "ctrl-shift-h": "hide-names.toggle",
+    "ctrl-alt-left": "back-and-forward.back",
+    "ctrl-alt-right": "back-and-forward.forward",
+    "ctrl-alt-z": "file-explorer.undo",
+    "ctrl-shift-f": "project-search.toggle",
+    "ctrl-alt-f": "project-search.toggle",
+    "f4": "project-search.next",
+    "shift-f4": "project-search.prev",
+  },
+  "mod:file-editor": {
+    "ctrl-s": "file-editor.save",
+    "ctrl-w": "file-editor.close",
+    "ctrl-f": "file-editor.find",
+    "ctrl-h": "file-editor.replace",
+    "ctrl-alt-f": "file-editor.replace",
+    "ctrl-g": "file-editor.find-next",
+    "ctrl-shift-g": "file-editor.find-prev",
+    "escape": "file-editor.escape",
+    "ctrl-shift-v": "file-editor.preview",
+    "ctrl-b": "file-editor.bold",
+    "ctrl-i": "file-editor.italic",
+    "ctrl-e": "file-editor.code",
+    "ctrl-k": "file-editor.link",
+    "ctrl-shift-x": "file-editor.strike",
+    "ctrl-shift-8": "file-editor.bullets",
+    "ctrl-shift-7": "file-editor.numbers",
+    "ctrl-shift-9": "file-editor.tasks",
+    "ctrl-/": "file-editor.comment",
+    "alt-up": "file-editor.line-up",
+    "alt-down": "file-editor.line-down",
+    "ctrl-shift-d": "file-editor.duplicate",
+    "ctrl-d": "file-editor.next-same",
+    "alt-f3": "file-editor.next-change",
+    "alt-shift-f3": "file-editor.prev-change",
+    "ctrl-\\": "file-editor.split-right",
+    "ctrl-alt-\\": "file-editor.other-side",
+    "ctrl-shift-f": "file-editor.search-project",
+  },
+  "mod:file-editor > Input": {
+    "ctrl-f": "file-editor.find",
+    "ctrl-shift-f": "file-editor.search-project",
+    "ctrl-w": "file-editor.close",
+    "ctrl-shift-v": "file-editor.preview",
+    "ctrl-\\": "file-editor.split-right",
+    "ctrl-alt-\\": "file-editor.other-side",
+  },
+  "mod:project-search": {
+    "alt-up": "project-search.older",
+    "alt-down": "project-search.newer",
+  },
+  "mod:project-search > Input": {
+    "ctrl-shift-f": "project-search.toggle",
+    "down": "project-search.list",
+    "tab": "project-search.tab",
+    "shift-tab": "project-search.back-tab",
+  },
+  "mod:go-to-file > Input": {
+    "up": "go-to-file.up",
+    "down": "go-to-file.down",
+  },
+};
+
+export function adaptKeysForPlatform(overlayKeys, platform = process.platform) {
+  if (platform === "win32") return WINDOWS_OVERLAY_KEYS;
+  return isPlainObject(overlayKeys) ? overlayKeys : {};
+}
+
+export function mergeKeys(existing, overlayKeys, { platform = "darwin" } = {}) {
   const cur = isPlainObject(existing) ? existing : {};
-  const add = isPlainObject(overlayKeys) ? overlayKeys : {};
+  const add = adaptKeysForPlatform(overlayKeys, platform);
   const out = {};
   for (const [scope, bindings] of Object.entries(cur)) {
     if (!isPlainObject(bindings)) {
@@ -120,6 +207,11 @@ export function mergeKeys(existing, overlayKeys) {
     for (const [combo, cmd] of Object.entries(bindings)) {
       const cmdStr = typeof cmd === "string" ? cmd : "";
       if (OBSOLETE_KEY_COMMAND_PREFIXES.some((p) => cmdStr.startsWith(p))) continue;
+      // On Windows upgrades from earlier overlays, clean previously injected macOS-only cmd-* overlay bindings
+      // when an equivalent Windows binding is being installed (keeps custom user bindings intact).
+      if (platform === "win32" && /(?:^|-)cmd(?:-|$)/i.test(combo) && isPlainObject(overlayKeys?.[scope]) && overlayKeys[scope][combo] === cmd) {
+        continue;
+      }
       cleaned[combo] = cmd;
     }
     out[scope] = cleaned;
@@ -149,20 +241,62 @@ export function resolveInitialWebPrefs(existingPrefs, { hasTerminalBrowser = fal
   };
 }
 
-export function detectExecutable(binName, { pathEnv = process.env.PATH || "", extraDirs = [] } = {}) {
+export function defaultExtraDirs(platform = process.platform, env = process.env) {
+  const homeDir = env.USERPROFILE || env.HOME || os.homedir();
+  if (platform === "win32") {
+    const localApp = env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local");
+    const progFiles = env.ProgramFiles || "C:\\Program Files";
+    const progFilesX86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+    return [
+      path.join(localApp, "Programs", "nodejs"),
+      path.join(progFiles, "nodejs"),
+      path.join(localApp, "Programs", "herdr-app"),
+      path.join(localApp, "Programs", "herdr-core"),
+      path.join(localApp, "Programs", "ripgrep"),
+      path.join(localApp, "Programs", "poppler", "Library", "bin"),
+      path.join(localApp, "Programs", "poppler", "bin"),
+      path.join(localApp, "Programs", "LibreOffice", "program"),
+      path.join(progFiles, "LibreOffice", "program"),
+      path.join(progFilesX86, "LibreOffice", "program"),
+      path.join(localApp, "Programs", "gh", "bin"),
+      path.join(progFiles, "GitHub CLI"),
+      path.join(localApp, "Programs", "glab", "bin"),
+      path.join(localApp, "Programs", "ImageMagick"),
+      path.join(homeDir, ".volta", "bin"),
+      path.join(homeDir, "scoop", "shims"),
+      path.join(homeDir, ".cargo", "bin"),
+      path.join(homeDir, ".local", "bin"),
+      path.join(progFiles, "Git", "cmd"),
+      path.join(progFiles, "Git", "bin"),
+    ].filter(Boolean);
+  }
+  return [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    path.join(homeDir, ".local", "bin"),
+    "/Applications/LibreOffice.app/Contents/MacOS",
+  ].filter(Boolean);
+}
+
+export function detectExecutable(binName, { pathEnv = process.env.PATH || "", extraDirs = [], platform = process.platform } = {}) {
   const dirs = [
-    ...String(pathEnv).split(path.delimiter).filter(Boolean),
+    ...String(pathEnv).split(platform === "win32" ? ";" : ":").filter(Boolean),
     ...extraDirs,
   ];
   const seen = new Set();
+  const hasExt = Boolean(path.extname(binName));
+  const exts = platform === "win32" && !hasExt ? [".exe", ".cmd", ".bat", ".com"] : [""];
   for (const d of dirs) {
-    if (seen.has(d)) continue;
-    seen.add(d);
-    const cand = path.join(d, process.platform === "win32" && !path.extname(binName) ? `${binName}.exe` : binName);
-    try {
-      fs.accessSync(cand, fs.constants.X_OK);
-      if (fs.statSync(cand).isFile()) return cand;
-    } catch {}
+    const key = platform === "win32" ? d.toLowerCase() : d;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    for (const ext of exts) {
+      const cand = path.join(d, `${binName}${ext}`);
+      try {
+        if (platform !== "win32") fs.accessSync(cand, fs.constants.X_OK);
+        if (fs.statSync(cand).isFile()) return cand;
+      } catch {}
+    }
   }
   return null;
 }
@@ -207,6 +341,7 @@ function isPidAlive(pid) {
 }
 
 function isProcessGroupAlive(pgid) {
+  if (process.platform === "win32") return false;
   if (!Number.isInteger(pgid) || pgid <= 1) return false;
   try {
     process.kill(-pgid, 0);
@@ -2088,7 +2223,7 @@ export function uninstallWorkbench(targetDir, overlayDir, { heldLockPid = 0, fau
   });
 }
 
-export function mergeInstallConfigs({ targetDir, overlayDir, applyUiPreset = false, hasTerminalBrowser = false }) {
+export function mergeInstallConfigs({ targetDir, overlayDir, applyUiPreset = false, hasTerminalBrowser = false, platform = process.platform }) {
   const existingSettings = readJsonSafe(path.join(targetDir, "settings.json"), null);
   const presetSettings = readJsonSafe(path.join(overlayDir, "settings.json"), {});
   const nextSettings = mergeSettings(existingSettings, presetSettings, { applyUiPreset });
@@ -2096,7 +2231,7 @@ export function mergeInstallConfigs({ targetDir, overlayDir, applyUiPreset = fal
 
   const existingKeys = readJsonSafe(path.join(targetDir, "keys.json"), null);
   const overlayKeys = readJsonSafe(path.join(overlayDir, "keys.json"), {});
-  const nextKeys = mergeKeys(existingKeys, overlayKeys);
+  const nextKeys = mergeKeys(existingKeys, overlayKeys, { platform });
   const keysChanged = writeJsonAtomic(path.join(targetDir, "keys.json"), nextKeys);
 
   const webPrefsPath = path.join(targetDir, "data", "browser-annotator", "web-prefs.json");
@@ -2123,13 +2258,18 @@ export function mergeInstallConfigs({ targetDir, overlayDir, applyUiPreset = fal
 }
 
 export function writeRuntimeEnvironment(target, { nodeBin = "", tbBin = "" } = {}) {
-  const extraDirs = ["/opt/homebrew/bin", "/usr/local/bin", path.join(process.env.HOME || "", ".local/bin")];
+  const extraDirs = defaultExtraDirs(process.platform, process.env);
   const rt = {
     node: nodeBin || detectExecutable("node", { extraDirs }) || process.execPath,
     terminalBrowser: tbBin || detectExecutable("terminal-browser", { extraDirs }) || null,
     rg: detectExecutable("rg", { extraDirs }),
     gh: detectExecutable("gh", { extraDirs }),
     glab: detectExecutable("glab", { extraDirs }),
+    pdftoppm: detectExecutable("pdftoppm", { extraDirs }),
+    pdfinfo: detectExecutable("pdfinfo", { extraDirs }),
+    pdftotext: detectExecutable("pdftotext", { extraDirs }),
+    soffice: detectExecutable("soffice", { extraDirs }),
+    hc: detectExecutable("hc", { extraDirs }),
     platform: process.platform,
     arch: process.arch,
     updatedAt: new Date().toISOString(),

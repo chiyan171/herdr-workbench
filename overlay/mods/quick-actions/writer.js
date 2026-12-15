@@ -5,7 +5,7 @@
 
 import { exec, run, notify, shared, setShared, home, window, spaces, terminals, readTextFile } from "herdr";
 import { KEY, dataDir, ensureDir } from "./store.js";
-import { VARIABLES, psq, shq } from "./vars.js";
+import { VARIABLES, psq, shq, windowsTools } from "./vars.js";
 import { jobKey, jobOf, isRunning, addJob, startTerminal, fileSignature } from "./jobs.js";
 import { expandHome, fileShell } from "./run.js";
 import { agentStart } from "./core.js";
@@ -45,8 +45,10 @@ export function writerPath(d, list = []) {
 async function makeDir(dir) {
   try { await fs.mkdir(dir, { recursive: true }); return; } catch { /* outside the home folder */ }
   try {
-    if (isWin()) await exec("pwsh", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `New-Item -ItemType Directory -Force -Path ${psq(dir)} | Out-Null`], { timeout: 15000 });
-    else await exec("mkdir", ["-p", dir], { timeout: 15000 });
+    if (isWin()) {
+      const psBin = (await windowsTools(null)).ps || "powershell";
+      await exec(psBin, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `New-Item -ItemType Directory -Force -Path ${psq(dir)} | Out-Null`], { timeout: 15000 });
+    } else await exec("mkdir", ["-p", dir], { timeout: 15000 });
   } catch { /* the tab shows the error */ }
 }
 
@@ -152,7 +154,8 @@ async function prepareWork(work, workFile, from) {
     `if (Test-Path -LiteralPath ${psq(workFile)}) { Remove-Item -LiteralPath ${psq(workFile)} -Force }`,
     ...(from ? [`Copy-Item -LiteralPath ${psq(from)} -Destination ${psq(workFile)} -Force`] : []),
   ];
-  const r = await exec("pwsh", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", lines.join("; ")], { timeout: 20000 });
+  const psBin = (await windowsTools(null)).ps || "powershell";
+  const r = await exec(psBin, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", lines.join("; ")], { timeout: 20000 });
   if (r.code !== 0) throw new Error(`Cannot make the work folder ${work}: ${(r.stderr || r.stdout || "").trim()}`);
 }
 
@@ -192,7 +195,8 @@ export async function startWriterBackground({ mode, path, what, agent, name, act
       "",
     ].join("\n");
     await fs.writeFile(`${dir}/agent.ps1`, `﻿${body}`);
-    argv = ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `${dir}/agent.ps1`];
+    const psBin = (await windowsTools(null)).ps || "powershell";
+    argv = [psBin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `${dir}/agent.ps1`];
   } else {
     const line = words.map((w) => (w === "{prompt}" ? '"$prompt"' : shq(w))).join(" ");
     await fs.writeFile(`${dir}/agent.sh`, `prompt=$(cat ${shq(promptFile)})\n${line} > ${shq(outFile)} 2>&1\n`);

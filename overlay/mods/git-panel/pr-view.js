@@ -12,6 +12,7 @@ import {
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";
+import { openExternalTarget, pathBase } from "./platform-runtime.js";
 
 function webTabName(url) {
   try {
@@ -512,9 +513,8 @@ export class ForgeController {
       return;
     }
     if (target.kind === "external-url") { try { cx.open_url(target.url); } catch {} return; }
-    const opener = app()?.platform === "macos" ? "open" : "xdg-open";
     if (target.kind === "external-file") {
-      if (!on) exec(opener, [target.path], { timeout: 5000 }).catch(() => {});
+      if (!on) openExternalTarget(target.path, { exec, platform: app()?.platform ?? "macos" });
       return;
     }
     this.openInFilesWorkspace({ path: target.path, on, sp });
@@ -523,10 +523,7 @@ export class ForgeController {
   openInFilesWorkspace({ path, on = null, sp = null }) {
     const space = sp || (spaces() ?? []).find((s) => s.active);
     if (/\.html?$/i.test(path) && !on && !space?.machine && (shared("web.openPolicy") === "external" || shared("web.engine") === "external")) {
-      const extB = shared("web.externalBrowser");
-      (extB?.bundle
-        ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), path], { timeout: 5000 })
-        : exec("open", [path], { timeout: 5000 })).catch(() => {});
+      openExternalTarget(path, { exec, platform: app()?.platform ?? "macos", browserCfg: shared("web.externalBrowser") });
       return;
     }
     const now = Date.now();
@@ -563,17 +560,16 @@ export class ForgeController {
 
   openLocalAttachment(att, localPath, cx) {
     const sp = (spaces() ?? []).find((s) => s.active);
-    const name = att.name || localPath.split("/").pop() || "attachment";
+    const name = att.name || pathBase(localPath) || "attachment";
     if (att.kind === "html" || att.kind === "doc" || att.kind === "image" || att.kind === "text") {
       this.openInFilesWorkspace({ path: localPath, on: null, sp });
       return;
     }
     if (localPath) {
-      const opener = app()?.platform === "macos" ? "open" : "xdg-open";
       cx.spawn(async (cx) => {
         try {
-          const r = await exec(opener, [localPath], { timeout: 5000 });
-          if (r.code !== 0) cx.open_url(att.url);
+          const r = await openExternalTarget(localPath, { exec, platform: app()?.platform ?? "macos" });
+          if (!r || r.code !== 0) cx.open_url(att.url);
           else notify({ title: "已用系统默认软件打开", body: name, level: "info", timeout: 1800 });
         } catch {
           cx.open_url(att.url);

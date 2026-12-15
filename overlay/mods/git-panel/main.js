@@ -38,6 +38,7 @@ import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek, extractSampledTips, readShallowSig, runPinnedGitLog } from "./remote-batch.js";
 import { openBuiltinWebOrHtml, resolveRevealInFinderCommand } from "./link-router.js";
+import { normSlash, openExternalTarget, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
 
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 const gitSizeCache = (globalThis[Symbol.for("git-panel.sizeCache.v1")] ??= { wide: 0, narrow: 0 });
@@ -113,8 +114,11 @@ const PEEK_EVERY = 30000, PEEK_MOST = 12, PEEK_AT_ONCE = 4, STRIP_MOST = 6;
 const BUSY_MOST = 135000;
 
 const short = (sha) => sha.slice(0, 7);
-const base = (path) => path.slice(path.lastIndexOf("/") + 1);
-const parent = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
+const base = (path) => pathBase(path);
+const parent = (path) => {
+  const s = normSlash(path);
+  return s.includes("/") ? pathParent(s) : "";
+};
 // A commit's message is wrapped for a terminal: its paragraphs are joined again, to wrap at
 // the panel's width. Lists, quotes, trailers and indented lines stay as they are.
 function unwrap(text) {
@@ -653,7 +657,7 @@ export default class GitPanel extends View {
       [status, refs, stashes, remotes, worktreesRes, snapShallowSig] = await Promise.all([
         ask(git.statusArgs), ask(git.refArgs), ask(git.stashArgs), ask(["remote"]),
         ask(["worktree", "list", "--porcelain"]).catch(() => ({ code: 1, stdout: "" })),
-        readShallowSig(at.root, on, exec),
+        readShallowSig(at.root, on, exec, { platform: app()?.platform }),
       ]);
       if (stale()) return;
       if (refs.code !== 0 || stashes.code !== 0 || remotes.code !== 0 || worktreesRes.code !== 0) {
@@ -686,6 +690,7 @@ export default class GitPanel extends View {
           limit,
           expectedShallowSig: snapShallowSig,
           execFn: exec,
+          platform: app()?.platform,
         });
         if (stale()) return;
         if (pinned.shallowChanged) {
@@ -1430,6 +1435,7 @@ export default class GitPanel extends View {
           expectedShallowSig: origShallowSig,
           execFn: exec,
           timeout: 20000,
+          platform: app()?.platform,
         });
         if (
           this.ctxGen !== origCtxGen
@@ -1626,13 +1632,10 @@ export default class GitPanel extends View {
 
   edit(path) {
     if (!this.root) return;
-    const full = `${this.root}/${path}`, on = this.on ?? null;
+    const full = pathUnder(this.root, path), on = this.on ?? null;
     const sp = spaces().find((s) => s.active);
     if (/\.html?$/i.test(full) && !on && !sp?.machine && (shared("web.openPolicy") === "external" || shared("web.engine") === "external")) {
-      const extB = shared("web.externalBrowser");
-      (extB?.bundle
-        ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(extB.bundle), full], { timeout: 5000 })
-        : exec("open", [full], { timeout: 5000 })).catch(() => {});
+      openExternalTarget(full, { exec, platform: app()?.platform ?? "macos", browserCfg: shared("web.externalBrowser") });
       return;
     }
     const now = Date.now();

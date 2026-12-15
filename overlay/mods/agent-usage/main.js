@@ -41,6 +41,7 @@ import { verdict, limitBlock, paceWords, levelColor, dayWord, clock, dur, dryAt,
 import Glance, { agentIcon, publishLimits } from "./glance.js";
 import * as alias from "./alias.js";
 import { runRemote } from "./remote-run.js";
+import { findNodeBin } from "./platform-runtime.js";
 
 const HERE = () => `${appHome()}/mods/agent-usage`;
 const SNAPSHOT = () => `${home()}/.local/state/herdr-usage/view.json`;
@@ -333,7 +334,8 @@ export default class Usage extends View {
       const tz = this.localTz ?? null;
       const withDevcontainers = collectDevcontainers();
       const flags = withDevcontainers ? [] : ["--no-devcontainers"];
-      const local = exec("node", [`${dir}/collect.mjs`, ...flags], { timeout: COLLECT_TIMEOUT })
+      const nodeBin = (await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "node";
+      const local = exec(nodeBin, [`${dir}/collect.mjs`, ...flags], { timeout: COLLECT_TIMEOUT })
         .then((r) => ({ machine: null, r }), (e) => ({ machine: null, error: String(e?.message ?? e) }));
       // The other machines' rows are given this Mac's time zone (TZ), so their days and hours
       // line up with these. Their history is kept there, in their own state folder.
@@ -1864,7 +1866,7 @@ export default class Usage extends View {
         if (!this.dims || Math.abs(d.width - this.dims.width) > 1 || Math.abs(d.height - this.dims.height) > 1) { this.dims = d; cx.notify(); }
       })
       .child(this.header(t));
-    const body = v_flex().id("usage-body").flex_1().min_h(0).overflow_y_scroll();
+    const body = v_flex().id("usage-body").flex_1().min_h(0).overflow_y_scroll().pb(20);
     // Zone one: will it last.
     body.child(this.headline(t, lay));
     body.child(this.rulers(t));

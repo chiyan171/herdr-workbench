@@ -10,24 +10,31 @@ export function slugifyBranch(raw) {
   return (s || "worktree").slice(0, 64);
 }
 
+const isWinDrivePath = (p) => /^[a-zA-Z]:[\\/]/.test(String(p ?? ""));
+
 export function computeWorktreePath(repoRoot, branchOrPr, baseDir = "") {
-  const cleanRoot = String(repoRoot ?? "").replace(/\/+$/, "");
-  if (!cleanRoot || !cleanRoot.startsWith("/") || /[\0\r\n]/.test(cleanRoot)) {
+  const rawRoot = String(repoRoot ?? "");
+  const winStyle = isWinDrivePath(rawRoot);
+  const normRoot = winStyle ? rawRoot.replace(/\\/g, "/") : rawRoot;
+  const cleanRoot = normRoot.replace(/\/+$/, "");
+  if (!cleanRoot || (!cleanRoot.startsWith("/") && !isWinDrivePath(cleanRoot)) || /[\0\r\n]/.test(cleanRoot)) {
     throw new Error("Invalid repository root path.");
   }
   const slash = cleanRoot.lastIndexOf("/");
-  const parent = slash > 0 ? cleanRoot.slice(0, slash) : "/";
+  const parent = slash > 0 ? cleanRoot.slice(0, slash) : (winStyle ? `${cleanRoot.slice(0, 2)}/` : "/");
   const repoName = cleanRoot.slice(slash + 1) || "repo";
   const slug = slugifyBranch(branchOrPr);
-  const targetParent = String(baseDir ?? "").trim().replace(/\/+$/, "") || parent;
-  if (!targetParent.startsWith("/") || targetParent.split("/").includes("..") || /[\0\r\n]/.test(targetParent)) {
+  const rawBase = String(baseDir ?? "").trim();
+  const normBase = rawBase ? (isWinDrivePath(rawBase) || winStyle ? rawBase.replace(/\\/g, "/") : rawBase) : "";
+  const targetParent = normBase.replace(/\/+$/, "") || parent;
+  if ((!targetParent.startsWith("/") && !isWinDrivePath(targetParent)) || targetParent.split("/").includes("..") || /[\0\r\n]/.test(targetParent)) {
     throw new Error("Invalid worktree base directory.");
   }
   const candidate = `${targetParent === "/" ? "" : targetParent}/${repoName}-wt-${slug}`;
   if (candidate === cleanRoot || candidate.split("/").includes("..")) {
     throw new Error("Unsafe worktree destination path.");
   }
-  return candidate;
+  return winStyle && !rawBase ? candidate.replace(/\//g, "\\") : candidate;
 }
 
 export function buildPrRefspec(prNumber, forgeKind = "github") {
@@ -89,8 +96,10 @@ export function parseWorktreeInspectOutput(stdout, boundary) {
   const top = sec.get("TOP") ?? "";
   const gdir = sec.get("GDIR") ?? "";
   const cdir = sec.get("CDIR") ?? "";
+  const gdirNorm = gdir.replace(/\\/g, "/");
+  const cdirNorm = cdir.replace(/\\/g, "/");
   const isWorktree = Boolean(exists && top);
-  const isLinked = Boolean(isWorktree && gdir && cdir && gdir !== cdir && gdir.includes("/worktrees/"));
+  const isLinked = Boolean(isWorktree && gdirNorm && cdirNorm && gdirNorm !== cdirNorm && gdirNorm.includes("/worktrees/"));
   return {
     exists,
     isWorktree,

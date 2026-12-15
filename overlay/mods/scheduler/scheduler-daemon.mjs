@@ -19,13 +19,21 @@ import {
 } from "./schedule-engine.js";
 
 const HOME = os.homedir();
-const EXTRA_PATH = [
+const LOCAL_APP = process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local");
+const EXTRA_PATH = (process.platform === "win32" ? [
+  path.join(LOCAL_APP, "Programs", "herdr-core"),
+  path.join(LOCAL_APP, "Programs", "herdr-app"),
+  path.join(LOCAL_APP, "Programs", "nodejs"),
+  path.join(HOME, ".local", "bin"),
+  path.join(HOME, ".cargo", "bin"),
+  path.dirname(process.execPath),
+] : [
   path.join(HOME, ".local/bin"),
   "/opt/homebrew/bin",
   "/usr/local/bin",
   path.join(HOME, ".cargo/bin"),
   path.dirname(process.execPath),
-].filter(Boolean);
+]).filter(Boolean);
 const CHILD_ENV = {
   ...process.env,
   PATH: [process.env.PATH || "", ...EXTRA_PATH].filter(Boolean).join(path.delimiter),
@@ -172,6 +180,11 @@ function summarizeOutput(stdout, stderr) {
 
 function killProcTree(proc, sig = "SIGTERM") {
   if (!proc?.pid) return;
+  if (process.platform === "win32") {
+    try { spawnSync("taskkill", ["/F", "/T", "/PID", String(proc.pid)], { windowsHide: true, timeout: 4000, stdio: "ignore" }); } catch {}
+    try { proc.kill(); } catch {}
+    return;
+  }
   try { process.kill(-proc.pid, sig); } catch {
     try { proc.kill(sig); } catch {}
   }
@@ -185,7 +198,13 @@ function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
     const TAIL_CAP = 192 * 1024;
     let proc;
     try {
-      proc = spawn(bin, args, { cwd: cwd || HOME, env: CHILD_ENV, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+      proc = spawn(bin, args, {
+        cwd: cwd || HOME,
+        env: CHILD_ENV,
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
     } catch (e) {
       return resolve({ code: 127, stdout: "", stderr: String(e?.message ?? e), timedOut: false, durationMs: 0 });
     }
@@ -278,7 +297,10 @@ export async function createSchedulerDaemon({
     try {
       // Optional precheck (skipped on manual run for easy testing)
       if (!manual && job.precheck) {
-        const pc = await runSpawnCapture("sh", ["-c", job.precheck], {
+        const pcCmd = process.platform === "win32"
+          ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${job.precheck}`]]
+          : ["sh", ["-c", job.precheck]];
+        const pc = await runSpawnCapture(pcCmd[0], pcCmd[1], {
           cwd: job.cwd || HOME,
           timeoutMs: 60000,
           onProc: (p) => { runState.proc = p; },
@@ -583,12 +605,41 @@ export async function createSchedulerDaemon({
     }
   });
 
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const { port } = server.address();
+  const tryBind = (srv, p, h) => new Promise((resolve) => {
+    const onErr = () => { srv.removeListener("listening", onOk); resolve(false); };
+    const onOk = () => { srv.removeListener("error", onErr); resolve(true); };
+    srv.once("error", onErr);
+    srv.once("listening", onOk);
+    srv.listen(p, h);
+  });
+  let port = 0, bindHost = "127.0.0.1", compatSrv = null;
+  if (process.platform === "win32") {
+    for (let i = 0; i < 24 && !port; i++) {
+      const cand = 28000 + Math.floor(Math.random() * 19000);
+      if (await tryBind(server, cand, "::1")) { port = server.address().port; bindHost = "[::1]"; }
+    }
+    if (!port) {
+      for (let i = 0; i < 24 && !port; i++) {
+        const cand = 28000 + Math.floor(Math.random() * 19000);
+        if (await tryBind(server, cand, "127.0.0.1")) { port = server.address().port; bindHost = "127.0.0.1"; }
+      }
+    }
+    if (port && bindHost === "[::1]") {
+      const reqFn = server.listeners("request")[0];
+      if (reqFn) {
+        const s4 = http.createServer(reqFn);
+        if (await tryBind(s4, port, "127.0.0.1")) compatSrv = s4;
+      }
+    }
+  }
+  if (!port) {
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    port = server.address().port;
+  }
   if (stateFile) {
     fs.mkdirSync(path.dirname(stateFile), { recursive: true });
     const tmp = `${stateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-    fs.writeFileSync(tmp, JSON.stringify({ v: 1, pid: process.pid, port, token }), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ v: 1, pid: process.pid, port, host: bindHost, token }), { mode: 0o600 });
     fs.renameSync(tmp, stateFile);
   }
 
@@ -599,6 +650,7 @@ export async function createSchedulerDaemon({
     if (timer) clearInterval(timer);
     for (const rs of running.values()) try { rs.proc?.kill("SIGTERM"); } catch {}
     try { server.close(); } catch {}
+    try { compatSrv?.close(); } catch {}
     if (stateFile) try {
       const cur = readJsonSafe(stateFile, null);
       if (cur?.pid === process.pid) fs.unlinkSync(stateFile);
@@ -606,17 +658,52 @@ export async function createSchedulerDaemon({
     if (exitProc) process.exit(0);
   };
 
-  return { port, token, host: `127.0.0.1:${port}`, executeJob, tick, close };
+  return { port, token, host: `${bindHost}:${port}`, executeJob, tick, close };
+}
+
+async function probeSchedHealth(st) {
+  const hostStr = String(st.host || "127.0.0.1").replace(/^\[|\]$/g, "");
+  if (process.platform !== "win32") {
+    const r = await fetch(`http://${st.host || "127.0.0.1"}:${st.port}/health`, { headers: { "x-sched-token": st.token }, signal: AbortSignal.timeout(900) });
+    return r.ok;
+  }
+  for (let i = 0; i < 4; i++) {
+    const localPort = 18000 + Math.floor(Math.random() * 9000);
+    try {
+      const ok = await new Promise((resolve, reject) => {
+        const req = http.request({ host: hostStr, port: st.port, path: "/health", method: "GET", localPort, headers: { "x-sched-token": st.token }, timeout: 900 }, (res) => {
+          res.resume(); resolve(res.statusCode >= 200 && res.statusCode < 300);
+        });
+        req.on("error", reject);
+        req.on("timeout", () => req.destroy(new Error("timeout")));
+        req.end();
+      });
+      if (ok) return true;
+    } catch (e) {
+      if (e?.code === "EADDRINUSE" && i < 3) continue;
+      return false;
+    }
+  }
+  return false;
 }
 
 async function hasLiveSibling(stateFile) {
+  let stalePid = 0;
   try {
     const st = JSON.parse(await fsp.readFile(stateFile, "utf8"));
     if (st?.v !== 1 || !st.pid || !st.port || !st.token || st.pid === process.pid) return false;
     process.kill(st.pid, 0);
-    const r = await fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-sched-token": st.token }, signal: AbortSignal.timeout(800) });
-    return r.ok;
+    stalePid = Number(st.pid) || 0;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (await probeSchedHealth(st).catch(() => false)) return true;
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 150));
+    }
   } catch { return false; }
+  // Stale hung sibling holds live PID but fails health: terminate it cleanly so we never leak zombie daemons
+  if (stalePid && stalePid !== process.pid) {
+    try { process.kill(stalePid, "SIGTERM"); } catch {}
+  }
+  return false;
 }
 
 function acquireBootLock(stateFile) {
@@ -647,13 +734,17 @@ const isMainEntry = (() => {
 })();
 
 if (isMainEntry) {
-  const [, , stateFile, dataRoot] = process.argv;
+  const rawArgs = process.argv.slice(2);
+  const wantDetach = rawArgs.includes("--detach");
+  const posArgs = rawArgs.filter((a) => a !== "--detach");
+  const [stateFile, dataRoot] = posArgs;
   if (!stateFile || !dataRoot) process.exit(2);
-  if (process.argv[4] === "--detach") {
-    const child = spawn(process.execPath, process.argv.slice(1, 4), {
+  if (wantDetach) {
+    const child = spawn(process.execPath, [process.argv[1], stateFile, dataRoot], {
       detached: true, windowsHide: true, stdio: "ignore",
     });
-    child.once("spawn", () => child.unref());
+    child.once("spawn", () => { child.unref(); process.exit(0); });
+    child.once("error", () => process.exit(1));
   } else {
     await boot(stateFile, dataRoot);
   }

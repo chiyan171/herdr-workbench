@@ -18,6 +18,7 @@ import { appHome, checking, exec, focused, home, layout, notify, panes, props, r
 // names: a made-up folder, branch and name while shared `names.hidden` is on.
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
+import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, openExternalTarget } from "./platform-runtime.js";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
   const clean = {};
@@ -59,8 +60,9 @@ function icon(p, size, color) {
 
 function folder(cwd) {
   if (!cwd) return "";
-  const h = home();
-  return cwd === h ? "~" : cwd.startsWith(h + "/") ? "~" + cwd.slice(h.length) : cwd;
+  const c = normSlash(cwd);
+  const h = normSlash(home()).replace(/\/+$/, "");
+  return c === h ? "~" : c.startsWith(h + "/") ? "~" + c.slice(h.length) : cwd;
 }
 
 function programInk(theme, background) {
@@ -111,13 +113,13 @@ export default class Pane extends View {
     if (!target) return;
     const cfg = shared("web.externalBrowser");
     const plat = app()?.platform ?? "macos";
-    const sysCmd = plat === "linux" ? "xdg-open" : "open";
-    const p = (cfg && typeof cfg === "object" && cfg.bundle && plat === "macos")
-      ? exec("sh", ["-c", 'open -b "$1" "$2" 2>/dev/null || open "$2"', "ext-open", String(cfg.bundle), target], { timeout: 5000 })
-      : exec(sysCmd, [target], { timeout: 5000 });
-    p.then((r) => {
-      if (r.code !== 0) notify({ title: "外部打开失败", body: r.stderr.trim() || target, level: "error" });
+    openExternalTarget(target, { exec, platform: plat, browserCfg: cfg }).then((r) => {
+      if (r && r.code !== 0) notify({ title: "外部打开失败", body: r.stderr?.trim() || target, level: "error" });
     }, (e) => notify({ title: "外部打开失败", body: String(e?.message ?? e), level: "error" }));
+  }
+
+  _rpcOpts(cx, timeoutMs) {
+    return { timeoutMs, sleepFn: cx, exec, home: home(), appHome: appHome(), platform: app()?.platform };
   }
 
   openInBrowser(html, cx) {
@@ -129,11 +131,11 @@ export default class Pane extends View {
     cx.spawn(async (cx) => {
       try {
         const st = JSON.parse(await readTextFile(`${appHome()}/data/file-editor-preview/html-daemon.json`));
-        const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/browse`, {
+        const r = await daemonFetch(st, "/browse", {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-herdr-token": st.token },
           body: JSON.stringify({ path: html.path, on: html.on }),
-        }, 5000, cx);
+        }, this._rpcOpts(cx, 5000));
         const d = await r.json();
         if (!r.ok || !d?.url) throw new Error(d?.error || `HTTP ${r.status}`);
         this.openExternalBrowser(d.url, cx);
@@ -153,11 +155,11 @@ export default class Pane extends View {
       try {
         const st = await this.ensureAnnotatorDaemon(cx);
         if (!st) return;
-        await fetchWithTimeout(`http://127.0.0.1:${st.port}/compat`, {
+        await daemonFetch(st, "/compat", {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-annotator-token": st.token },
           body: JSON.stringify({ viewportPreset: next, layoutFix: shared("web.layoutFix") !== false }),
-        }, 4000, cx);
+        }, this._rpcOpts(cx, 4000));
       } catch {}
     });
   }
@@ -207,7 +209,7 @@ export default class Pane extends View {
         if (!raw) return null;
         const st = JSON.parse(raw);
         if (!st?.port || !st?.token) return null;
-        const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-annotator-token": st.token } }, 3000, cx);
+        const r = await daemonFetch(st, "/health", { headers: { "x-annotator-token": st.token } }, this._rpcOpts(cx, 3000));
         return r.ok ? st : null;
       } catch { return null; }
     };
@@ -217,12 +219,18 @@ export default class Pane extends View {
       this._annBooting = (async () => {
         const dataRoot = `${appHome()}/data/browser-annotator`;
         const script = `${appHome()}/mods/browser-annotator/annotator-daemon.mjs`;
-        const hDir = appHome().replace(/\/\.config\/herdr-app\/?$/, "");
-        await exec("sh", [
-          "-c",
-          'mkdir -p "$2" && NODE="" && for p in "$(command -v node 2>/dev/null)" /opt/homebrew/bin/node /usr/local/bin/node "$4/.volta/bin/node" "$4/.fnm/aliases/default/bin/node" $(ls -d "$4"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V | tail -n 1); do [ -x "$p" ] && NODE="$p" && break; done && [ -n "$NODE" ] && nohup "$NODE" "$1" "$3" "$2" </dev/null >/dev/null 2>&1 &',
-          "ann", script, dataRoot, sf, hDir,
-        ], { timeout: 5000 }).catch(() => {});
+        const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
+        if (node) {
+          if (isWinPlatform(app()?.platform)) {
+            await exec(node, [script, sf, dataRoot, "--detach"], { timeout: 5000 }).catch(() => {});
+          } else {
+            await exec("sh", [
+              "-c",
+              'mkdir -p "$2" && nohup "$1" "$3" "$4" "$2" </dev/null >/dev/null 2>&1 &',
+              "ann", node, dataRoot, script, sf,
+            ], { timeout: 5000 }).catch(() => {});
+          }
+        }
         for (let i = 0; i < 20; i++) {
           const ok = await check();
           if (ok) return ok;
@@ -245,11 +253,11 @@ export default class Pane extends View {
       try {
         const st = await this.ensureAnnotatorDaemon(cx);
         if (!st) throw new Error("annotator-daemon 启动失败");
-        const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/visibility`, {
+        const r = await daemonFetch(st, "/visibility", {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-annotator-token": st.token },
           body: JSON.stringify({ urlMatch, titleMatch, mode: nextOn ? "expand" : "hide" }),
-        }, 5000, cx);
+        }, this._rpcOpts(cx, 5000));
         const d = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(d?.error || `HTTP ${r.status}`);
       } catch (e) {
@@ -349,8 +357,8 @@ export default class Pane extends View {
       .when(Boolean(paneHtml), el => el
         .child(this.actionPill(t, `reveal-active-html-${pane}`, "定位", "mods/file-explorer/reveal.svg", false,
           `在 Files 侧边栏中定位 ${paneHtml.path.split("/").pop()}`, () => this.revealHtmlInFiles(paneHtml, p.tab)))
-        .when(!paneHtml.on, x => x.child(this.actionPill(t, `reveal-html-finder-${pane}`, "Finder", "mods/file-explorer/open.svg", false,
-          `Reveal in Finder: ${paneHtml.path.split("/").pop()}`, () => this.revealHtmlInFinder(paneHtml))))
+        .when(!paneHtml.on, x => x.child(this.actionPill(t, `reveal-html-finder-${pane}`, isWinPlatform(app()?.platform) ? "资源管理器" : "Finder", "mods/file-explorer/open.svg", false,
+          `${isWinPlatform(app()?.platform) ? "在资源管理器中显示" : "Reveal in Finder"}: ${paneHtml.path.split("/").pop()}`, () => this.revealHtmlInFinder(paneHtml))))
         .child(this.actionPill(t, `copy-html-abs-${pane}`, "绝对路径", "mods/files/file.svg", false,
           `复制绝对路径: ${paneHtml.path}`, (_e, cx) => this.copyHtmlPath(paneHtml, space, false, cx)))
         .child(this.actionPill(t, `copy-html-rel-${pane}`, "相对路径", "mods/files/file.svg", false,
