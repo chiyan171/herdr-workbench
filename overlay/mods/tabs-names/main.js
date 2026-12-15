@@ -781,7 +781,7 @@ export default class Tabs extends View {
           .children(shown.map(item)))
         .when(shown.length > 0, el => el.child(Scrollbar.horizontal("tab-scroll").viewport_from_layout().absolute().top(6).left(0).right(0).h(9))))
       .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
-        .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
+        .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "workbench-new-menu", kind: "popup", width: 250 }))))
       .child(div().flex_1().min_w(compact ? 4 : 16))
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         // D1: workspace inspectors (Files, Git) stay at top-right as crisp pure icons;

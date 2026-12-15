@@ -376,11 +376,21 @@ function countCallArgs(src, openIdx) {
   return -1;
 }
 
+const HERDR_BUILTIN_MODS = new Set([
+  "agents", "changes", "confirm", "files", "help", "machine-add", "menu", "new-menu",
+  "pane", "peek", "picker", "prompt", "sheet-pane", "sheet-side", "sheet-tabs",
+  "spaces", "tabs", "terminals-bar", "terminals-pane", "toast", "win98",
+  "workspace-chrome", "workspace-status", "worktree",
+]);
+
 export function runLint() {
   violations.length = 0;
   const mods = fs.readdirSync(MODS_DIR).filter((d) => fs.statSync(path.join(MODS_DIR, d)).isDirectory()).sort();
 
 for (const mod of mods) {
+  if (HERDR_BUILTIN_MODS.has(mod)) {
+    fail(`overlay/mods/${mod}`, 1, "LINT-MOD-2", `Mod name "${mod}" collides with a Herdr built-in mod; Herdr startup/upgrade overwrites built-in mods in installed.json`);
+  }
   const modDir = path.join(MODS_DIR, mod);
   const modJsonPath = path.join(modDir, "mod.json");
   if (fs.existsSync(modJsonPath)) {

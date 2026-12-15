@@ -1,7 +1,11 @@
-// Modified from Herdr's `new-menu` mod (Apache-2.0): adds an "打开网页 / URL…" row right below Terminal.
+// Modified from Herdr's `new-menu` mod (Apache-2.0): adds "打开网页 / URL…" and routes New worktree to agent-orchestrator.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared } from "herdr";
+import {
+  ROW_HEIGHT, computeNewMenuHeight, readCachedAgents, resolveShortcutAgent,
+  selectAgentChoices, writeCachedAgents,
+} from "./menu-core.js";
 
 // The last agents each machine reported, shown at once while knownAgents() checks again.
 const KNOWN = "new-menu.agents";
@@ -62,14 +66,15 @@ export default class NewMenu extends View {
   init(_props, cx) {
     this.overlay = props()?.overlay;
     const machine = spaces().find(s => s.active)?.machine;
-    const where = machine ?? "";
-    this.agents = shared(KNOWN)?.[where] ?? [];
+    this.agents = readCachedAgents(shared(KNOWN), machine);
+    this.failed = false;
     this.handle = cx.focus_handle();
     this.handle.focus();
     cx.spawn(async cx => {
       try {
         this.agents = await knownAgents({ on: machine });
-        setShared(KNOWN, { ...shared(KNOWN), [where]: this.agents });
+        this.failed = false;
+        setShared(KNOWN, writeCachedAgents(shared(KNOWN), machine, this.agents));
       }
       catch { this.failed = true; }
       cx.notify();
@@ -77,7 +82,7 @@ export default class NewMenu extends View {
   }
   row(id, icon, name, action, hint = "", enabled = true) {
     const t = theme();
-    return h_flex().id(id).h(31).px(9).gap(10).rounded(7).items_center().flex_none()
+    return h_flex().id(id).h(ROW_HEIGHT).px(9).gap(10).rounded(7).items_center().flex_none()
       .text_color(enabled ? t.foreground : t.dim).when(enabled, el => el.hover(s => s.bg(t.selected)))
       .on_click(() => { if (enabled) { closeOverlay(this.overlay ?? props()?.overlay); action(); } })
       .child(icon).child(div().flex_1().child(name)).child(div().text_size(11).text_color(t.dim).child(hint));
@@ -86,42 +91,23 @@ export default class NewMenu extends View {
     const t = theme();
     const space = spaces().find(s => s.active);
     const startAgent = agent => run("tab.new", { space: space?.id, argv: agent.run });
-    const installed = this.agents.filter(a => a.installed);
-    const choices = this.failed ? installed : [...installed, ...this.agents.filter(a => !a.installed).slice(0, 2)];
-    const profiles = (shared("agent-orchestrator.profiles")?.profiles ?? []).slice(0, 4);
-    const launchProfile = (prof) => {
-      const envEntries = Object.entries(prof.env ?? {});
-      const argv = envEntries.length
-        ? ["/usr/bin/env", ...envEntries.map(([k, v]) => `${k}=${v}`), prof.command, ...(prof.args ?? [])]
-        : [prof.command, ...(prof.args ?? [])];
-      run("tab.new", { space: space?.id, name: prof.name, argv });
-    };
-    const stableRows = Math.max(4, choices.length + (this.failed ? 1 : 0)) + (profiles.length ? profiles.length + 1 : 0);
-    return v_flex().min_h(0).w_full().h(Math.min(580, 230 + stableRows * 31)).bg(t.popover).p(5).text_size(12.8)
+    const { installed, choices, statusText } = selectAgentChoices(this.agents, this.failed);
+    const { menuHeight } = computeNewMenuHeight(choices.length, Boolean(statusText));
+    return v_flex().min_h(0).w_full().h(menuHeight).rounded(10).bg(t.popover).p(5).text_size(12.8)
       .id("new-menu").track_focus(this.handle)
       .on_key_down((e) => {
-        if (e.modifiers.control || e.modifiers.platform || e.modifiers.alt) return;
-        const agent = /^[1-9]$/.test(e.key) ? installed[Number(e.key) - 1] : null;
+        const agent = resolveShortcutAgent(e.key, e.modifiers, installed);
         if (!agent) return;
         closeOverlay(this.overlay ?? props()?.overlay);
         startAgent(agent);
       })
       .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => run("tab.new", { space: space?.id }), shortcut("tab.new")))
       .child(this.row("open-url", svg("mods/browser-annotator/browser.svg").size(14), "打开网页 / URL…", () => openOverlay({ mod: "browser-annotator", kind: "dialog", width: 460, height: 152, props: { openUrlDialog: true, space: space?.id } })))
-      .when(profiles.length > 0, (el) => el
-        .child(h_flex().px(9).pt(8).pb(4).items_center().justify_between()
-          .child(div().text_size(11).text_color(t.dim).child("Launch Profiles"))
-          .child(div().id("nm-manage-profiles").text_size(11).text_color(t.accent).cursor_pointer()
-            .on_click(() => {
-              closeOverlay(this.overlay ?? props()?.overlay);
-              setShared("agent-orchestrator.open", { mode: "profiles", space: space?.id, at: Date.now() });
-            }).child("管理…")))
-        .children(profiles.map((pf) => this.row(`prof-${pf.id}`, svg("icons/shell.svg").size(14).text_color(t.accent), pf.name, () => launchProfile(pf), pf.badge || ""))))
       .child(div().px(9).pt(8).pb(4).text_size(11).text_color(t.dim).child("Start an agent"))
-      .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()
+      .child(v_flex().id("nm-agents").flex_1().min_h(0).overflow_y_scrollbar()
         .children(choices.map((a, i) => this.row(a.key, a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14), a.name,
           () => startAgent(a), a.installed ? (i < 9 ? String(i + 1) : "") : "not installed", a.installed)))
-        .when(this.failed || this.agents.length === 0, el => el.child(div().px(9).py(6).text_color(t.dim).child(this.failed ? "Could not check installed agents" : "Checking installed agents…"))))
+        .when(Boolean(statusText), el => el.child(div().h(ROW_HEIGHT).px(9).flex().items_center().text_color(t.dim).child(statusText))))
       .child(div().h(1).mx(4).my(5).bg(t.border))
       .child(this.row("space", div().w(14).child("+"), "New space", () => run("space.new"), shortcut("space.new")))
       .child(this.row("worktree", svg("mods/workspace-chrome/branch.svg").size(14), "New worktree (+ Agent)…", () => setShared("agent-orchestrator.open", {

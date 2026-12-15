@@ -9,7 +9,8 @@ import { execFileSync } from "node:child_process";
 
 import {
   DEFAULT_PROFILES, buildLaunchArgv, deleteProfile, formatEnvText,
-  loadProfilesStore, parseEnvText, splitArgs, upsertProfile,
+  loadProfilesStore, parseEnvText, resolvePickerProfiles, resolveTargetPlatform,
+  splitArgs, upsertProfile,
 } from "../overlay/mods/agent-orchestrator/profiles-core.js";
 import {
   canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem,
@@ -304,10 +305,111 @@ test("AO7: cross-mod integration contracts (layout, sidebar, git-panel, new-menu
   checkFile("../overlay/mods/spaces-sidebar/menu.js", /agent-orchestrator\.open/, "spaces-sidebar must open worktree-create/close");
   checkFile("../overlay/mods/git-panel/pr-view.js", /fg-wt-/, "git-panel PR/MR view must expose Worktree 打开 button");
   checkFile("../overlay/mods/git-panel/menu.js", /agent-orchestrator\.open/, "git-panel menu must expose Worktree Space (+ Agent)");
-  checkFile("../overlay/mods/new-menu/main.js", /agent-orchestrator\.profiles/, "new-menu must render Launch Profiles");
+  const newMenuSrc = readFileSync(new URL("../overlay/mods/workbench-new-menu/main.js", import.meta.url), "utf8");
+  assert.doesNotMatch(newMenuSrc, /agent-orchestrator\.profiles|Launch Profiles/, "workbench-new-menu must delegate agents to native Start an agent instead of duplicating Launch Profiles");
+  checkFile("../overlay/mods/agent-orchestrator/mod.json", /"command":\s*"agent-orchestrator\.profiles"/, "command palette must keep agent-orchestrator.profiles reachable");
+  const aoMainSrc = readFileSync(new URL("../overlay/mods/agent-orchestrator/main.js", import.meta.url), "utf8");
+  assert.doesNotMatch(aoMainSrc, /profilesStore\.profiles\.slice\(\s*0\s*,\s*6\s*\)/, "Handoff and Worktree pickers must not truncate custom profiles at 6");
   checkFile("../overlay/mods/pane-names/main.js", /ph-queue-/, "pane-names must render Queue actionPill");
   checkFile("../overlay/mods/pane-names/main.js", /ph-handoff-/, "pane-names must render Handoff actionPill");
   checkFile("../overlay/mods/mark-agents-unread/main.js", /agent-orchestrator\.queue-counts/, "mark-agents-unread must render Q·N badge");
   checkFile("../overlay/mods/mark-agents-unread/menu.js", /Prompt Queue/, "mark-agents-unread menu must expose Prompt Queue");
   checkFile("../install.sh", /"\$OVERLAY_DIR"\/mods\/\*\/|agent-orchestrator/, "install.sh must check all overlay mods including agent-orchestrator");
+});
+
+test("AO8: Handoff & Worktree profile picker keeps all custom profiles reachable and pins default visibly without click jumps", () => {
+  let store = loadProfilesStore(null);
+  assert.equal(store.profiles.length, DEFAULT_PROFILES.length);
+
+  // Add the 7th profile (1st user custom profile) — previously invisible due to .slice(0, 6).
+  const added = upsertProfile(store, {
+    id: "custom-deep-review",
+    name: "Claude · Deep Review",
+    command: "claude",
+    args: ["--model", "opus"],
+    env: { CLAUDE_EFFORT: "high" },
+    badge: "Custom",
+    builtin: false,
+  });
+  assert.equal(added.ok, true);
+  store = added.store;
+  assert.equal(store.profiles.length, 7);
+
+  // Even before making it default, 7th custom profile is present right after defaultId.
+  const picker1 = resolvePickerProfiles(store, "");
+  assert.equal(picker1.items.length, 7);
+  assert.equal(picker1.items[0].id, store.defaultId);
+  assert.equal(picker1.items[1].id, "custom-deep-review");
+  assert.equal(picker1.activeId, store.defaultId);
+
+  // Making the 7th custom profile default pins it to index 0 and selects it visibly.
+  const storeDefCustom = { ...store, defaultId: "custom-deep-review" };
+  const picker2 = resolvePickerProfiles(storeDefCustom, "custom-deep-review");
+  assert.equal(picker2.items[0].id, "custom-deep-review");
+  assert.equal(picker2.activeId, "custom-deep-review");
+  assert.equal(picker2.activeProfile?.name, "Claude · Deep Review");
+
+  // Clicking a different pill must NOT reorder items (zero jump on click).
+  const picker3 = resolvePickerProfiles(storeDefCustom, "codex-default");
+  assert.deepEqual(picker3.items.map((p) => p.id), picker2.items.map((p) => p.id));
+  assert.equal(picker3.activeId, "codex-default");
+
+  // Randomized 100-round fuzz with up to 24 profiles: zero drops, default always index 0.
+  const rng = mulberry32(0x70f11e5);
+  for (let r = 0; r < 100; r++) {
+    let s = loadProfilesStore(null);
+    const extra = 1 + Math.floor(rng() * 18);
+    for (let i = 0; i < extra; i++) {
+      s = upsertProfile(s, { id: `c-${r}-${i}`, name: `Custom ${i}`, command: "claude", args: [], env: {}, builtin: false }).store;
+    }
+    const defIdx = Math.floor(rng() * s.profiles.length);
+    const selIdx = Math.floor(rng() * s.profiles.length);
+    s = { ...s, defaultId: s.profiles[defIdx].id };
+    const picked = resolvePickerProfiles(s, s.profiles[selIdx].id);
+    assert.equal(picked.items.length, s.profiles.length, "picker must never drop profiles");
+    assert.equal(picked.items[0].id, s.defaultId, "default profile must always be pinned at index 0");
+    assert.equal(picked.activeId, s.profiles[selIdx].id);
+    assert.equal(picked.activeProfile?.id, picked.activeId);
+  }
+});
+
+test("AO9: cross-platform SSH resolveTargetPlatform & buildLaunchArgv handle all 4 client/host quadrants", () => {
+  const profWithEnv = {
+    id: "env-prof",
+    name: "Claude Env",
+    command: "claude",
+    args: ["--model", "opus"],
+    env: { ANTHROPIC_MODEL: "claude-opus-4-6", CUSTOM_MSG: "don't break’s" },
+    builtin: false,
+  };
+  const profNoEnv = { id: "plain", name: "Codex", command: "codex", args: ["--full-auto"], env: {}, builtin: false };
+
+  // 1. Local macOS
+  const pLocalMac = resolveTargetPlatform({ on: null, folder: "/srv/demo/repo", appPlatform: "macos" });
+  assert.equal(pLocalMac, "macos");
+  assert.equal(buildLaunchArgv(profWithEnv, { platform: pLocalMac })[0], "/usr/bin/env");
+
+  // 2. Local Windows
+  const pLocalWin = resolveTargetPlatform({ on: null, folder: "C:\\work\\repo", appPlatform: "windows" });
+  assert.equal(pLocalWin, "windows");
+  const winArgv = buildLaunchArgv(profWithEnv, { platform: pLocalWin });
+  assert.equal(winArgv[0], "powershell.exe");
+  assert.match(winArgv[3], /don''t break’’s/);
+
+  // 3. Windows client -> POSIX SSH host (CRITICAL: must NOT emit powershell.exe!)
+  const pWinToPosix = resolveTargetPlatform({ on: "remote-posix", folder: "/srv/demo/repo", appPlatform: "windows" });
+  assert.equal(pWinToPosix, "posix");
+  assert.equal(buildLaunchArgv(profWithEnv, { platform: pWinToPosix })[0], "/usr/bin/env");
+
+  // 4. macOS client -> Windows SSH host (drive path and UNC path)
+  const pMacToWinDrive = resolveTargetPlatform({ on: "remote-win", folder: "C:\\work\\repo", appPlatform: "macos" });
+  const pMacToWinUnc = resolveTargetPlatform({ on: "remote-win", folder: "\\\\server\\share\\repo", appPlatform: "macos" });
+  assert.equal(pMacToWinDrive, "windows");
+  assert.equal(pMacToWinUnc, "windows");
+  assert.equal(buildLaunchArgv(profWithEnv, { platform: pMacToWinDrive })[0], "powershell.exe");
+
+  // 5. Bare profile without env never wraps with env/powershell on any platform.
+  for (const plat of ["macos", "windows", "posix", ""]) {
+    assert.deepEqual(buildLaunchArgv(profNoEnv, { platform: plat }), ["codex", "--full-auto"]);
+  }
 });

@@ -97,7 +97,7 @@ flowchart LR
 
 | 套件 | 数量 | 协议 | Mod 列表 |
 | :--- | :---: | :---: | :--- |
-| **Power Tools（增强版）** | 19 | Apache-2.0 | `file-explorer`、`file-editor`、`git-panel`、`tabs-names`、`pane-names`、`go-to-file`、`editor-links`、`project-search`、`git-diff`、`spaces-sidebar`、`mark-agents-unread`、`side-names`、`back-and-forward`、`agent-usage`、`quick-actions`、`hide-names`、`toast-names`、`powertools-settings`、`new-menu` |
+| **Power Tools（增强版）** | 19 | Apache-2.0 | `file-explorer`、`file-editor`、`git-panel`、`tabs-names`、`pane-names`、`go-to-file`、`editor-links`、`project-search`、`git-diff`、`spaces-sidebar`、`mark-agents-unread`、`side-names`、`back-and-forward`、`agent-usage`、`quick-actions`、`hide-names`、`toast-names`、`powertools-settings`、`workbench-new-menu` |
 | **DocView（自研）** | 2 | Apache-2.0 | `docview`、`docview-slots` |
 | **Hopback** | 2 | MIT | `hopback`、`hopback-continue` |
 | **Session / Prompt / Scheduler / Browser / Orchestrator（自研）** | 6 | Apache-2.0 | `session-manager`、`prompt-manager`、`scheduler`、`browser-annotator`、`web-viewer`、`agent-orchestrator` |

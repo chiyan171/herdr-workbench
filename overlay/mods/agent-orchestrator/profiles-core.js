@@ -122,13 +122,42 @@ export function deleteProfile(store, id) {
   return { v: 1, defaultId, profiles };
 }
 
+export function resolveTargetPlatform({ on = null, folder = "", appPlatform = "" } = {}) {
+  const remote = typeof on === "string" && on.trim().length > 0;
+  if (!remote) return String(appPlatform ?? "");
+  const f = String(folder ?? "").trim();
+  if (/^[A-Za-z]:[\\/]/.test(f) || /^\\\\/.test(f)) return "windows";
+  return "posix";
+}
+
+export function resolvePickerProfiles(store, selectedId = "") {
+  const raw = Array.isArray(store?.profiles) ? store.profiles.filter(Boolean) : [];
+  if (!raw.length) {
+    return { items: [], defaultId: "", activeId: "", activeProfile: null };
+  }
+  const defaultId = raw.some((p) => p.id === store?.defaultId) ? store.defaultId : raw[0].id;
+  // Pin default first, then user custom profiles, then remaining built-ins so newly added custom
+  // presets and the active default are always immediately visible without jumping on pill click.
+  const defItem = raw.find((p) => p.id === defaultId);
+  const custom = raw.filter((p) => p.id !== defaultId && !p.builtin);
+  const builtins = raw.filter((p) => p.id !== defaultId && Boolean(p.builtin));
+  const items = defItem ? [defItem, ...custom, ...builtins] : [...custom, ...builtins];
+  const activeProfile = items.find((p) => p.id === selectedId) ?? defItem ?? items[0] ?? null;
+  return {
+    items,
+    defaultId,
+    activeId: activeProfile?.id ?? "",
+    activeProfile,
+  };
+}
+
 export function buildLaunchArgv(profile, { platform = "" } = {}) {
   const norm = normalizeProfile(profile);
   if (!norm) return null;
   const envEntries = Object.entries(norm.env);
   if (envEntries.length > 0) {
     if (platform === "windows" || platform === "win32") {
-      const psQ = (s) => `'${String(s ?? "").replace(/'/g, "''")}'`;
+      const psQ = (s) => `'${String(s ?? "").replace(/['‘’‚‛]/g, "$&$&")}'`;
       const assigns = envEntries.map(([k, v]) => `$env:${k}=${psQ(v)}`);
       const cmd = `& ${[norm.command, ...norm.args].map(psQ).join(" ")}`;
       return ["powershell.exe", "-NoProfile", "-Command", `${assigns.join("; ")}; ${cmd}`];

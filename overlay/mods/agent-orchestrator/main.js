@@ -15,7 +15,7 @@ import { mkdir, readFile, writeFile } from "fs/promises";
 import { fileExists, findToolBin, isWinPlatform, normSlash, psQuote } from "./platform-runtime.js";
 import {
   buildLaunchArgv, deleteProfile, formatEnvText, loadProfilesStore,
-  parseEnvText, splitArgs, upsertProfile,
+  parseEnvText, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
 } from "./profiles-core.js";
 import {
   canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem,
@@ -45,7 +45,7 @@ const btn = (id, label, t, action, { enabled = true, accent = false, danger = fa
     .text_color(!enabled ? t.dim : accent ? t.solid_foreground : danger ? t.ansi1 : t.foreground)
     .when(enabled && accent, (e) => e.bg(t.solid).font_medium().cursor_pointer().on_click(action))
     .when(enabled && !accent, (e) => e.bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(action))
-    .when(!enabled, (e) => e.bg(t.surface))
+    .when(!enabled, (e) => e.bg(t.raised).border_1().border_color(t.border).opacity(0.65))
     .child(label);
 
 const pill = (id, label, t, active, action) =>
@@ -80,7 +80,7 @@ function dialogSize(mode) {
   if (mode === "profiles") return { width: 640, height: 470 };
   if (mode === "queue") return { width: 580, height: 470 };
   if (mode === "handoff") return { width: 620, height: 510 };
-  if (mode === "worktree-create") return { width: 560, height: 430 };
+  if (mode === "worktree-create") return { width: 560, height: 420 };
   if (mode === "worktree-close") return { width: 520, height: 340 };
   return { width: 560, height: 440 };
 }
@@ -342,9 +342,15 @@ export default class AgentOrchestrator extends View {
       this.profilesStore = loadProfilesStore(op.store);
       pDirty = true;
     } else if (op.kind === "launch-profile" && op.profile) {
-      const argv = buildLaunchArgv(op.profile);
+      const sp = op.space ?? activeContext().space?.id;
+      const spObj = (spaces() ?? []).find((s) => s.id === sp) ?? activeContext().space;
+      const targetPlat = resolveTargetPlatform({
+        on: op.on ?? spObj?.machine ?? null,
+        folder: op.folder || spObj?.folder || "",
+        appPlatform: app()?.platform,
+      });
+      const argv = buildLaunchArgv(op.profile, { platform: targetPlat });
       if (argv) {
-        const sp = op.space ?? activeContext().space?.id;
         run("tab.new", { space: sp, name: op.profile.name, argv });
       }
     }
@@ -452,9 +458,16 @@ export default class AgentOrchestrator extends View {
   }
 
   launchProfileNow(prof) {
-    const argv = buildLaunchArgv(prof, { platform: app()?.platform });
+    const spId = this.p.space ?? activeContext().space?.id;
+    const spObj = (spaces() ?? []).find((s) => s.id === spId) ?? activeContext().space;
+    const targetPlat = resolveTargetPlatform({
+      on: this.p.on ?? spObj?.machine ?? null,
+      folder: this.p.folder || spObj?.folder || "",
+      appPlatform: app()?.platform,
+    });
+    const argv = buildLaunchArgv(prof, { platform: targetPlat });
     if (!argv) return;
-    run("tab.new", { space: this.p.space ?? activeContext().space?.id, name: prof.name, argv });
+    run("tab.new", { space: spId, name: prof.name, argv });
     if (this.overlayId) closeOverlay(this.overlayId);
   }
 
@@ -554,11 +567,17 @@ export default class AgentOrchestrator extends View {
     }
 
     if (this.handoffDestKind === "new-tab") {
-      const prof = this.profilesStore.profiles.find((x) => x.id === this.handoffProfileId) ?? this.profilesStore.profiles[0];
-      const argv = buildLaunchArgv(prof, { platform: app()?.platform });
+      const prof = resolvePickerProfiles(this.profilesStore, this.handoffProfileId).activeProfile;
+      const spId = this.p.space ?? activeContext().space?.id;
+      const spObj = (spaces() ?? []).find((s) => s.id === spId) ?? activeContext().space;
+      const targetPlat = resolveTargetPlatform({
+        on: this.p.on ?? spObj?.machine ?? null,
+        folder: this.p.folder || spObj?.folder || "",
+        appPlatform: app()?.platform,
+      });
+      const argv = buildLaunchArgv(prof, { platform: targetPlat });
       if (!argv) return;
       const before = new Set((terminals() ?? []).map((t) => String(t.address ?? t.id ?? "")));
-      const spId = this.p.space ?? activeContext().space?.id;
       cx.write_to_clipboard(prompt);
       run("tab.new", { space: spId, name: `Handoff · ${prof.name}`, argv });
       this.busy = true;
@@ -674,9 +693,10 @@ export default class AgentOrchestrator extends View {
         }
         const beforeIds = new Set((spaces() ?? []).map((s) => s.id));
         run("space.new", { folder: wtPath, on: on ?? undefined, name: branchName });
-        if (this.wtStartAgent && this.wtProfileId) {
-          const prof = this.profilesStore.profiles.find((x) => x.id === this.wtProfileId);
-          const argv = buildLaunchArgv(prof, { platform: app()?.platform });
+        if (this.wtStartAgent) {
+          const prof = resolvePickerProfiles(this.profilesStore, this.wtProfileId).activeProfile;
+          const targetPlat = resolveTargetPlatform({ on, folder: wtPath || repoRoot, appPlatform: app()?.platform });
+          const argv = buildLaunchArgv(prof, { platform: targetPlat });
           if (argv) {
             let newSp = null;
             for (let i = 0; i < 16; i++) {
@@ -898,14 +918,14 @@ export default class AgentOrchestrator extends View {
     const preview = this.rebuildHandoffPreview();
 
     return v_flex().flex_1().min_h(0).gap(9)
-      .child(h_flex().items_center().justify_between()
+      .child(h_flex().flex_none().items_center().justify_between()
         .child(div().font_semibold().text_size(14.5).child("Agent Handoff · 一键上下文交接"))
         .child(btn("ao-ho-ref", this.busy ? "采集中…" : "↻ 重新采集", t, (_e, cx) => this.loadHandoffContext(cx), { enabled: !this.busy })))
-      .child(h_flex().gap(6).items_center()
+      .child(h_flex().flex_none().gap(6).items_center()
         .child(div().text_size(11).text_color(t.dim).child("交接方式:"))
         .child(pill("ao-ho-existing", "发给已有 Agent", t, this.handoffDestKind === "existing", (_e, cx) => { this.handoffDestKind = "existing"; cx.notify(); }))
         .child(pill("ao-ho-newtab", "按 Profile 新开 Agent", t, this.handoffDestKind === "new-tab", (_e, cx) => { this.handoffDestKind = "new-tab"; cx.notify(); })))
-      .when(this.handoffDestKind === "existing", (e) => e.child(h_flex().gap(5).items_center().flex_wrap()
+      .when(this.handoffDestKind === "existing", (e) => e.child(h_flex().flex_none().gap(5).items_center().flex_wrap()
         .child(div().text_size(11).text_color(t.dim).child("目标 Agent:"))
         .when(!destTerms.length, (x) => x.child(div().text_size(11).text_color(t.muted).child("无其他运行中终端（可切换「按 Profile 新开」或复制）")))
         .children(destTerms.slice(0, 5).map((tm) => {
@@ -913,10 +933,25 @@ export default class AgentOrchestrator extends View {
           return pill(`ao-hd-${addr.replace(/[^a-zA-Z0-9_-]/g, "_")}`, `${tm.title || addr} (${tm.status || "idle"})`, t, addr === this.handoffTarget,
             (_e, cx) => { this.handoffTarget = addr; cx.notify(); });
         }))))
-      .when(this.handoffDestKind === "new-tab", (e) => e.child(h_flex().gap(5).items_center().flex_wrap()
-        .child(div().text_size(11).text_color(t.dim).child("启动 Profile:"))
-        .children(this.profilesStore.profiles.slice(0, 6).map((pf) =>
-          pill(`ao-hp-${pf.id}`, pf.name, t, pf.id === this.handoffProfileId, (_e, cx) => { this.handoffProfileId = pf.id; cx.notify(); })))))
+      .when(this.handoffDestKind === "new-tab", (e) => {
+        const picker = resolvePickerProfiles(this.profilesStore, this.handoffProfileId);
+        const listH = Math.min(84, Math.max(28, Math.ceil(picker.items.length / 3) * 28));
+        return e.child(v_flex().flex_none().gap(4)
+          .child(h_flex().items_center().justify_between()
+            .child(div().text_size(11).text_color(t.dim).child(`启动 Profile${picker.activeProfile ? ` · 已选: ${picker.activeProfile.name}` : ""}`))
+            .when(picker.items.length > 6, (x) => x.child(div().text_size(10.5).text_color(t.dim).child(`共 ${picker.items.length} 项 · 可滚动`))))
+          .child(div().h(listH).relative()
+            .child(v_flex().id("ao-handoff-profiles-scroll").absolute().inset_0().overflow_y_scroll().pr(8)
+              .child(h_flex().gap(5).flex_wrap()
+                .children(picker.items.map((pf) => pill(
+                  `ao-hp-${pf.id}`,
+                  pf.id === picker.defaultId ? `★ ${pf.name}` : pf.name,
+                  t,
+                  pf.id === picker.activeId,
+                  (_e, cx) => { this.handoffProfileId = pf.id; cx.notify(); },
+                )))))
+            .child(Scrollbar.vertical("ao-handoff-profiles-scroll").absolute().inset_0())));
+      })
       .child(Textarea.new(this.inHandoffNote).h(54).px(8).py(5).rounded(6).bg(t.background).border_1().border_color(t.input))
       .child(div().flex_1().min_h(0).relative().rounded(6).bg(t.surface).border_1().border_color(t.border)
         .child(v_flex().id("ao-handoff-scroll").absolute().inset_0().overflow_y_scroll().p(8)
@@ -941,34 +976,52 @@ export default class AgentOrchestrator extends View {
       }
     } catch {}
 
-    return v_flex().flex_1().min_h(0).gap(10)
-      .child(div().font_semibold().text_size(14.5).child("新建隔离 Worktree Space"))
-      .child(div().text_size(11).text_color(t.dim).truncate().child(`主仓库: ${repoRoot}${this.p.on ? ` (${this.p.on})` : ""}`))
-      .child(h_flex().gap(6).items_center()
-        .child(div().text_size(11).text_color(t.dim).child("来源:"))
-        .child(pill("ao-wt-branch", "分支 (新建/已有)", t, this.wtSourceKind === "branch", (_e, cx) => { this.wtSourceKind = "branch"; cx.notify(); }))
-        .child(pill("ao-wt-pr", "PR / MR 编号", t, this.wtSourceKind === "pr", (_e, cx) => { this.wtSourceKind = "pr"; cx.notify(); }))
-        .when(this.wtSourceKind === "pr", (e) => e
-          .child(pill("ao-wt-gh", "GitHub PR", t, this.wtForgeKind === "github", (_e, cx) => { this.wtForgeKind = "github"; cx.notify(); }))
-          .child(pill("ao-wt-gl", "GitLab MR", t, this.wtForgeKind === "gitlab", (_e, cx) => { this.wtForgeKind = "gitlab"; cx.notify(); }))))
-      .child(v_flex().gap(3)
-        .child(div().text_size(11).text_color(t.dim).child(this.wtSourceKind === "pr" ? "PR / MR 编号（纯 Git fetch，本机与 SSH 通用）" : "分支名称"))
-        .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input)
-          .child(Input.new(this.inWtBranch).flex_1().min_w(0).text_size(12.5))))
-      .child(v_flex().gap(3)
-        .child(div().text_size(11).text_color(t.dim).child("Worktree 存放父目录（可选，留空放主仓库同级）"))
-        .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input)
-          .child(Input.new(this.inWtBase).flex_1().min_w(0).text_size(12))))
-      .when(Boolean(previewPath), (e) => e.child(div().text_size(11).text_color(t.ansi2).truncate().child(`目标路径: ${previewPath}`)))
-      .child(v_flex().gap(5)
-        .child(h_flex().gap(6).items_center()
-          .child(pill("ao-wt-auto", this.wtStartAgent ? "✓ 创建后自动拉起 Agent" : "□ 仅创建 Space", t, this.wtStartAgent,
-            (_e, cx) => { this.wtStartAgent = !this.wtStartAgent; cx.notify(); })))
-        .when(this.wtStartAgent, (e) => e.child(h_flex().gap(5).flex_wrap()
-          .children(this.profilesStore.profiles.slice(0, 6).map((pf) =>
-            pill(`ao-wp-${pf.id}`, pf.name, t, pf.id === this.wtProfileId, (_e, cx) => { this.wtProfileId = pf.id; cx.notify(); }))))))
-      .child(div().flex_1())
-      .child(h_flex().justify_end().gap(6)
+    return v_flex().flex_1().min_h(0).justify_between().gap(8)
+      .child(v_flex().flex_none().gap(8)
+        .child(div().flex_none().font_semibold().text_size(14.5).child("新建隔离 Worktree Space"))
+        .child(div().flex_none().text_size(11).text_color(t.dim).truncate().child(`主仓库: ${repoRoot}${this.p.on ? ` (${this.p.on})` : ""}`))
+        .child(h_flex().flex_none().gap(6).items_center()
+          .child(div().text_size(11).text_color(t.dim).child("来源:"))
+          .child(pill("ao-wt-branch", "分支 (新建/已有)", t, this.wtSourceKind === "branch", (_e, cx) => { this.wtSourceKind = "branch"; cx.notify(); }))
+          .child(pill("ao-wt-pr", "PR / MR 编号", t, this.wtSourceKind === "pr", (_e, cx) => { this.wtSourceKind = "pr"; cx.notify(); }))
+          .when(this.wtSourceKind === "pr", (e) => e
+            .child(pill("ao-wt-gh", "GitHub PR", t, this.wtForgeKind === "github", (_e, cx) => { this.wtForgeKind = "github"; cx.notify(); }))
+            .child(pill("ao-wt-gl", "GitLab MR", t, this.wtForgeKind === "gitlab", (_e, cx) => { this.wtForgeKind = "gitlab"; cx.notify(); }))))
+        .child(v_flex().flex_none().gap(3)
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(this.wtSourceKind === "pr" ? "PR / MR 编号（纯 Git fetch，本机与 SSH 通用）" : "分支名称"))
+          .child(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input)
+            .child(Input.new(this.inWtBranch).flex_1().min_w(0).text_size(12.5))))
+        .child(v_flex().flex_none().gap(3)
+          .child(div().flex_none().text_size(11).text_color(t.dim).child("Worktree 存放父目录（可选，留空放主仓库同级）"))
+          .child(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input)
+            .child(Input.new(this.inWtBase).flex_1().min_w(0).text_size(12))))
+        .when(Boolean(previewPath), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).truncate().child(`目标路径: ${previewPath}`)))
+        .child(v_flex().flex_none().gap(5)
+          .child(h_flex().flex_none().gap(6).items_center().justify_between()
+            .child(pill("ao-wt-auto", this.wtStartAgent ? "✓ 创建后自动拉起 Agent" : "□ 仅创建 Space", t, this.wtStartAgent,
+              (_e, cx) => { this.wtStartAgent = !this.wtStartAgent; cx.notify(); }))
+            .when(this.wtStartAgent, (x) => {
+              const picker = resolvePickerProfiles(this.profilesStore, this.wtProfileId);
+              return x.child(div().flex_1().min_w(0).text_size(10.5).text_color(t.dim).truncate().child(
+                `${picker.activeProfile ? `已选: ${picker.activeProfile.name}` : ""}${picker.items.length > 6 ? ` · 共 ${picker.items.length} 项可滚动` : ""}`,
+              ));
+            }))
+          .when(this.wtStartAgent, (e) => {
+            const picker = resolvePickerProfiles(this.profilesStore, this.wtProfileId);
+            const listH = Math.min(84, Math.max(28, Math.ceil(picker.items.length / 3) * 28));
+            return e.child(div().flex_none().h(listH).relative()
+              .child(v_flex().id("ao-wt-profiles-scroll").absolute().inset_0().overflow_y_scroll().pr(8)
+                .child(h_flex().gap(5).flex_wrap()
+                  .children(picker.items.map((pf) => pill(
+                    `ao-wp-${pf.id}`,
+                    pf.id === picker.defaultId ? `★ ${pf.name}` : pf.name,
+                    t,
+                    pf.id === picker.activeId,
+                    (_e, cx) => { this.wtProfileId = pf.id; cx.notify(); },
+                  )))))
+              .child(Scrollbar.vertical("ao-wt-profiles-scroll").absolute().inset_0()));
+          })))
+      .child(h_flex().flex_none().justify_end().gap(6)
         .child(btn("ao-wt-create-go", this.busy ? "创建中…" : "⚡ 创建 Worktree Space", t, (_e, cx) => this.createWorktree(cx),
           { enabled: !this.busy && Boolean(raw), accent: true })));
   }
@@ -977,8 +1030,8 @@ export default class AgentOrchestrator extends View {
     const info = this.wtInspect;
     const plan = info ? evaluateWorktreeCleanup(info, { force: this.wtForce, deleteBranch: this.wtDeleteBranch }) : null;
     return v_flex().flex_1().min_h(0).gap(10)
-      .child(div().font_semibold().text_size(14.5).child("关闭并清理 Worktree Space"))
-      .child(div().text_size(11.5).text_color(t.dim).truncate().child(`路径: ${this.p.folder || ""}`))
+      .child(div().flex_none().font_semibold().text_size(14.5).child("关闭并清理 Worktree Space"))
+      .child(div().flex_none().text_size(11.5).text_color(t.dim).truncate().child(`路径: ${this.p.folder || ""}`))
       .when(this.busy && !info, (e) => e.child(div().text_size(12).text_color(t.muted).child("正在检测 Worktree 脏状态、锁与分支合并情况…")))
       .when(Boolean(info), (e) => e.child(v_flex().p(10).gap(5).rounded(6).bg(t.surface).border_1().border_color(t.border)
         .child(div().text_size(12).child(`分支: ${info.branch || "(detached)"} · ${info.isLinked ? "Linked Worktree" : "主仓库（禁止移除）"}`))
@@ -1035,7 +1088,7 @@ export default class AgentOrchestrator extends View {
       cx.notify();
     };
     return v_flex().id("agent-orchestrator-dialog").track_focus(this.handle).size_full().min_w(0).min_h(0).p(14).gap(8)
-      .bg(t.popover).text_color(t.foreground).text_size(12.5)
+      .rounded(10).bg(t.popover).text_color(t.foreground).text_size(12.5)
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.overlayId) { closeOverlay(this.overlayId); cx.stop_propagation(); }
       })
