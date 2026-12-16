@@ -502,24 +502,182 @@ export function buildForgeAgentPrompt(item, { intent = "review", failedLog = "",
   return header.join("\n");
 }
 
+function cleanForgeProfile(e, defHost, fallbackId = "default", fallbackName = "") {
+  const o = e && typeof e === "object" ? e : {};
+  const host = String(o.host ?? defHost).trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  const rawId = String(o.id ?? "").trim().replace(/[^a-zA-Z0-9._-]+/g, "-");
+  const id = rawId || fallbackId;
+  const username = String(o.username ?? "").trim();
+  const defaultName = fallbackName || (username && host ? `${username} · ${host}` : (host || "默认账号"));
+  const name = String(o.name ?? "").trim() || defaultName;
+  const preferredProtocol = o.preferredProtocol === "ssh" ? "ssh" : "https";
+  return {
+    id,
+    name,
+    host,
+    repo: String(o.repo ?? "").trim(),
+    token: String(o.token ?? "").trim(),
+    proxy: String(o.proxy ?? "").trim(),
+    defaultBase: String(o.defaultBase ?? "").trim(),
+    defaultMergeMethod: ["merge", "squash", "rebase"].includes(o.defaultMergeMethod) ? o.defaultMergeMethod : "merge",
+    username,
+    preferredProtocol,
+  };
+}
+
+function normalizeSyncHistory(list, defaultSyncDir) {
+  const out = [];
+  const seen = new Set();
+  const push = (v) => {
+    const s = String(v ?? "").trim().replace(/[\\/]+$/, "");
+    if (!s) return;
+    const key = s.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(s);
+  };
+  if (defaultSyncDir) push(defaultSyncDir);
+  if (Array.isArray(list)) {
+    for (const item of list) {
+      push(item);
+      if (out.length >= 6) break;
+    }
+  }
+  return out;
+}
+
+function normalizeProviderConfig(rawEntry, defHost) {
+  const o = rawEntry && typeof rawEntry === "object" ? rawEntry : {};
+  const defaultSyncDir = String(o.defaultSyncDir ?? "").trim().replace(/[\\/]+$/, "");
+  const syncHistory = normalizeSyncHistory(o.syncHistory, defaultSyncDir);
+  let profiles = [];
+  if (Array.isArray(o.profiles) && o.profiles.length > 0) {
+    const seenIds = new Set();
+    for (let i = 0; i < o.profiles.length; i++) {
+      const p = cleanForgeProfile(o.profiles[i], i === 0 ? defHost : "", `profile-${i + 1}`);
+      let uniqueId = p.id;
+      let n = 2;
+      while (seenIds.has(uniqueId)) { uniqueId = `${p.id}-${n++}`; }
+      seenIds.add(uniqueId);
+      profiles.push({ ...p, id: uniqueId });
+    }
+  } else {
+    profiles = [cleanForgeProfile(o, defHost, "default")];
+  }
+  const wantId = String(o.activeProfileId ?? "").trim();
+  const active = profiles.find((p) => p.id === wantId) || profiles[0];
+  return {
+    host: active.host,
+    repo: active.repo,
+    token: active.token,
+    proxy: active.proxy,
+    defaultBase: active.defaultBase,
+    defaultMergeMethod: active.defaultMergeMethod,
+    username: active.username,
+    preferredProtocol: active.preferredProtocol,
+    activeProfileId: active.id,
+    defaultSyncDir: defaultSyncDir || syncHistory[0] || "",
+    syncHistory,
+    profiles,
+  };
+}
+
 export function normalizeForgeConfig(raw) {
   const r = raw && typeof raw === "object" ? raw : {};
-  const cleanEntry = (e, defHost) => {
-    const o = e && typeof e === "object" ? e : {};
-    return {
-      host: String(o.host ?? defHost).trim().replace(/^https?:\/\//i, "").replace(/\/+$/, ""),
-      repo: String(o.repo ?? "").trim(),
-      token: String(o.token ?? "").trim(),
-      proxy: String(o.proxy ?? "").trim(),
-      defaultBase: String(o.defaultBase ?? "").trim(),
-      defaultMergeMethod: ["merge", "squash", "rebase"].includes(o.defaultMergeMethod) ? o.defaultMergeMethod : "merge",
-    };
-  };
   return {
-    v: 1,
-    github: cleanEntry(r.github, "github.com"),
-    gitlab: cleanEntry(r.gitlab, ""),
+    v: 2,
+    github: normalizeProviderConfig(r.github, "github.com"),
+    gitlab: normalizeProviderConfig(r.gitlab, ""),
   };
+}
+
+export function maskForgeToken(token) {
+  const s = String(token ?? "").trim();
+  if (!s) return "";
+  if (s.length <= 10) return "••••••";
+  const prefixMatch = /^(glpat-|ghp_|gho_|ghu_|ghs_|github_pat_)/i.exec(s);
+  const prefix = prefixMatch ? prefixMatch[1] : s.slice(0, 4);
+  return `${prefix}••••••${s.slice(-4)}`;
+}
+
+export function upsertForgeProfile(providerCfg, patch, { setActive = true, defHost = "" } = {}) {
+  const base = normalizeProviderConfig(providerCfg, defHost);
+  const p = patch && typeof patch === "object" ? patch : {};
+  const wantId = String(p.id ?? "").trim();
+  const idx = wantId ? base.profiles.findIndex((x) => x.id === wantId) : -1;
+  const nextProfiles = base.profiles.slice();
+  let finalId = wantId;
+  if (idx >= 0) {
+    const merged = cleanForgeProfile({ ...nextProfiles[idx], ...p, id: nextProfiles[idx].id }, defHost, nextProfiles[idx].id);
+    nextProfiles[idx] = merged;
+    finalId = merged.id;
+  } else {
+    const baseId = wantId || `p-${Date.now().toString(36)}-${nextProfiles.length + 1}`;
+    const cleaned = cleanForgeProfile({ ...p, id: baseId }, defHost, baseId);
+    nextProfiles.push(cleaned);
+    finalId = cleaned.id;
+  }
+  return normalizeProviderConfig({
+    ...base,
+    activeProfileId: setActive ? finalId : base.activeProfileId,
+    profiles: nextProfiles,
+  }, defHost);
+}
+
+export function deleteForgeProfile(providerCfg, profileId, { defHost = "" } = {}) {
+  const base = normalizeProviderConfig(providerCfg, defHost);
+  const id = String(profileId ?? "").trim();
+  const rest = base.profiles.filter((p) => p.id !== id);
+  const nextProfiles = rest.length > 0 ? rest : [cleanForgeProfile({}, defHost, "default")];
+  const nextActive = nextProfiles.some((p) => p.id === base.activeProfileId) ? base.activeProfileId : nextProfiles[0].id;
+  return normalizeProviderConfig({
+    ...base,
+    activeProfileId: nextActive,
+    profiles: nextProfiles,
+  }, defHost);
+}
+
+export function selectForgeProfile(providerCfg, profileId, { defHost = "" } = {}) {
+  const base = normalizeProviderConfig(providerCfg, defHost);
+  const id = String(profileId ?? "").trim();
+  if (!base.profiles.some((p) => p.id === id)) return base;
+  return normalizeProviderConfig({
+    ...base,
+    activeProfileId: id,
+  }, defHost);
+}
+
+export function recordSyncDirectory(providerCfg, dirPath, { defHost = "" } = {}) {
+  const base = normalizeProviderConfig(providerCfg, defHost);
+  const clean = String(dirPath ?? "").trim().replace(/[\\/]+$/, "");
+  if (!clean) return base;
+  return normalizeProviderConfig({
+    ...base,
+    defaultSyncDir: clean,
+    syncHistory: [clean, ...base.syncHistory],
+  }, defHost);
+}
+
+export function resolveRepoCloneUrl(repo, profile = {}, protocol = "") {
+  const r = repo && typeof repo === "object" ? repo : {};
+  const proto = protocol === "ssh" || (!protocol && profile?.preferredProtocol === "ssh") ? "ssh" : "https";
+  if (proto === "ssh") {
+    if (r.sshUrl) return String(r.sshUrl).trim();
+    const spec = String(r.spec || r.fullName || "").trim();
+    const host = String(profile?.host || (r.provider === "github" ? "github.com" : "gitlab.com")).trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+    const pathPart = spec.startsWith(`${host}/`) ? spec.slice(host.length + 1) : spec;
+    if (host && pathPart) return `git@${host}:${pathPart.replace(/\.git$/i, "")}.git`;
+  }
+  if (r.httpUrl) return String(r.httpUrl).trim();
+  if (r.url && /^https?:\/\//i.test(r.url)) {
+    const clean = String(r.url).trim().replace(/\/+$/, "");
+    return clean.endsWith(".git") ? clean : `${clean}.git`;
+  }
+  const spec = String(r.spec || r.fullName || "").trim();
+  const host = String(profile?.host || (r.provider === "github" ? "github.com" : "gitlab.com")).trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+  const pathPart = spec.startsWith(`${host}/`) ? spec.slice(host.length + 1) : spec;
+  if (host && pathPart) return `https://${host}/${pathPart.replace(/\.git$/i, "")}.git`;
+  return "";
 }
 
 export function buildForgeEnvPairs(provider, cfg) {
@@ -689,6 +847,8 @@ export function normalizeGithubRepo(raw, host = "") {
     defaultBranch: String(r.default_branch || r.defaultBranchRef?.name || "main"),
     updatedAt: String(r.pushed_at || r.pushedAt || r.updated_at || r.updatedAt || ""),
     url: htmlUrl,
+    httpUrl: String(r.clone_url || (htmlUrl ? `${htmlUrl.replace(/\/+$/, "")}.git` : "")),
+    sshUrl: String(r.ssh_url || (fullName ? `git@${h || "github.com"}:${fullName}.git` : "")),
     archived: Boolean(r.archived || r.isArchived),
   };
 }
@@ -713,6 +873,8 @@ export function normalizeGitlabRepo(raw, host = "") {
     defaultBranch: String(r.default_branch || "main"),
     updatedAt: String(r.last_activity_at || r.updated_at || ""),
     url: webUrl,
+    httpUrl: String(r.http_url_to_repo || (webUrl ? `${webUrl.replace(/\/+$/, "")}.git` : "")),
+    sshUrl: String(r.ssh_url_to_repo || (fullName && h ? `git@${h}:${fullName}.git` : "")),
     archived: Boolean(r.archived),
   };
 }

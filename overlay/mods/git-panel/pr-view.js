@@ -6,13 +6,14 @@ import {
 } from "gpui-base";
 import { appHome, exec, notify, panes, run, spaces, shared, setShared, window as app } from "herdr";
 import {
-  extractForgeAttachments, filterForgeItems, filterForgeRepos, formatShortAge,
-  normalizeForgeMarkdown, resolveForgeRepoTarget, resolveSelectedItem,
-  resolveVerifiedRemote, shortRepoName,
+  deleteForgeProfile, extractForgeAttachments, filterForgeItems, filterForgeRepos,
+  formatShortAge, maskForgeToken, normalizeForgeMarkdown, resolveForgeRepoTarget,
+  resolveRepoCloneUrl, resolveSelectedItem, resolveVerifiedRemote, shortRepoName,
+  upsertForgeProfile,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";
-import { openExternalTarget, pathBase } from "./platform-runtime.js";
+import { openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
 
 function webTabName(url) {
   try {
@@ -57,9 +58,21 @@ export class ForgeController {
     this.subTab = "overview"; // overview | files | ci | commits
     this.creating = false;
     this.configuring = false;
+    this.pickingProfile = false;
     this.cfgLoaded = false;
     this.cfg = null;
+    this.cfgProfiles = [];
+    this.cfgEditingId = "";
+    this.cfgTokenVisible = false;
+    this.cfgProtocol = "https";
     this.testResult = null;
+    this.syncingRepo = null; // repo object currently opened in sync panel
+    this.syncMode = "default"; // "default" | "full"
+    this.syncProtocol = "https"; // "https" | "ssh"
+    this.syncInspect = null;
+    this.syncInspectGen = 0;
+    this.syncRunning = false;
+    this.syncResult = null;
     this.mergeConfirm = false;
     this.mergeMethod = "merge";
     this.mergeDeleteBranch = false;
@@ -75,12 +88,18 @@ export class ForgeController {
     this.searchInput = InputState.new({ placeholder: provider === "gitlab" ? "搜索 !MR 标题/作者/分支…" : "搜索 #PR 标题/作者/分支…" });
     this.repoFilterInput = InputState.new({ placeholder: "搜索我的仓库…" });
     this.repoInput = InputState.new({ placeholder: provider === "gitlab" ? "自定义仓库（如 group/project 或 host/group/project）" : "自定义仓库（如 owner/repo）" });
+    this.cfgName = InputState.new({ placeholder: provider === "gitlab" ? "配置名称（如 公司主账号 / 客户实例）" : "配置名称（如 个人账号 / 企业 GHE）" });
     this.cfgHost = InputState.new({ placeholder: provider === "gitlab" ? "GitLab 域名（如 gitlab.com 或自建域名）" : "github.com（或 GHE 域名）" });
     this.cfgRepo = InputState.new({ placeholder: provider === "gitlab" ? "默认仓库（留空自动取 git remote）" : "默认仓库（留空自动取 git remote）" });
     this.cfgToken = InputState.new({ placeholder: provider === "gitlab" ? "可选：覆盖 GITLAB_TOKEN（留空用 glab 登录态）" : "可选：覆盖 GH_TOKEN（留空用 gh 登录态）" });
+    this.cfgToken.set_masked?.(true);
     this.cfgProxy = InputState.new({ placeholder: "可选：代理地址（如 http://127.0.0.1:7897 或 socks5://127.0.0.1:10880）" });
     this.cfgBase = InputState.new({ placeholder: "默认目标分支（如 main / develop）" });
+    this.cfgSyncDir = InputState.new({ placeholder: "可选：默认本地同步根目录（如 ~/Workspaces）" });
     this.cfgMerge = "merge";
+    this.syncDirInput = InputState.new({ placeholder: "选择或输入本地父目录（如 ~/Workspaces）" });
+    this.syncFolderInput = InputState.new({ placeholder: "本地文件夹名（默认仓库名）" });
+    this.syncBranchInput = InputState.new({ placeholder: "留空自动使用默认分支（如 master / main）" });
     this.commentInput = TextareaState.new({ placeholder: "输入评论或评审意见…", rows: 3 });
     this.createTitle = InputState.new({ placeholder: provider === "gitlab" ? "MR 标题…" : "PR 标题…" });
     this.createBase = InputState.new({ placeholder: "目标分支（留空使用默认分支）" });
@@ -95,13 +114,16 @@ export class ForgeController {
       if (!val) return;
       this.selectRepoScope(this.lastCtx, "repo", val, cx);
     });
+    this.syncDirInput.on("change", (_e, cx) => { this.refreshSyncInspect(cx); });
+    this.syncFolderInput.on("change", (_e, cx) => { this.refreshSyncInspect(cx); });
   }
 
   close() {
     for (const h of [
       this.scroll, this.repoScroll, this.detailScroll,
       this.searchInput, this.repoFilterInput, this.repoInput,
-      this.cfgHost, this.cfgRepo, this.cfgToken, this.cfgProxy, this.cfgBase,
+      this.cfgName, this.cfgHost, this.cfgRepo, this.cfgToken, this.cfgProxy, this.cfgBase, this.cfgSyncDir,
+      this.syncDirInput, this.syncFolderInput, this.syncBranchInput,
       this.commentInput, this.createTitle, this.createBase, this.createBody,
     ]) {
       h?.release?.();
@@ -128,8 +150,10 @@ export class ForgeController {
     this.explicitCurrent = mode === "current" && explicit;
     this.selectedRepo = mode === "repo" ? String(repoSpec ?? "").trim() : "";
     this.pickingRepo = false;
+    this.pickingProfile = false;
     this.creating = false;
     this.configuring = false;
+    this.syncingRepo = null;
     this.mergeConfirm = false;
     this.items = [];
     this.error = null;
@@ -169,9 +193,37 @@ export class ForgeController {
     });
   }
 
-  openConfig(ctx, cx) {
+  applyProfileToForm(profile) {
+    const p = profile || {};
+    this.cfgEditingId = p.id || "";
+    this.cfgName.set_value(p.name || "");
+    this.cfgHost.set_value(p.host || "");
+    this.cfgRepo.set_value(p.repo || "");
+    this.cfgToken.set_value(p.token || "");
+    this.cfgTokenVisible = false;
+    this.cfgToken.set_masked?.(true);
+    this.cfgProxy.set_value(p.proxy || "");
+    this.cfgBase.set_value(p.defaultBase || "");
+    this.cfgMerge = p.defaultMergeMethod || "merge";
+    this.cfgProtocol = p.preferredProtocol === "ssh" ? "ssh" : "https";
+  }
+
+  commitFormToLocalProfiles() {
+    if (!this.cfgEditingId) return;
+    const draft = this.draftConfigObj();
+    const idx = this.cfgProfiles.findIndex((p) => p.id === this.cfgEditingId);
+    if (idx >= 0) {
+      this.cfgProfiles[idx] = { ...this.cfgProfiles[idx], ...draft, id: this.cfgEditingId };
+    } else {
+      this.cfgProfiles.push({ ...draft, id: this.cfgEditingId });
+    }
+  }
+
+  openConfig(ctx, cx, { addNew = false } = {}) {
     this.configuring = true;
     this.creating = false;
+    this.syncingRepo = null;
+    this.pickingProfile = false;
     this.testResult = null;
     this.importSources = null;
     cx.spawn(async (cx) => {
@@ -179,12 +231,14 @@ export class ForgeController {
       const c = full[this.provider];
       this.cfg = c;
       this.cfgLoaded = true;
-      this.cfgHost.set_value(c.host || "");
-      this.cfgRepo.set_value(c.repo || "");
-      this.cfgToken.set_value(c.token || "");
-      this.cfgProxy.set_value(c.proxy || "");
-      this.cfgBase.set_value(c.defaultBase || "");
-      this.cfgMerge = c.defaultMergeMethod || "merge";
+      this.cfgProfiles = (Array.isArray(c.profiles) ? c.profiles : []).map((p) => ({ ...p }));
+      this.cfgSyncDir.set_value(c.defaultSyncDir || "");
+      if (addNew) {
+        this.addNewProfileDraft(cx);
+      } else {
+        const active = this.cfgProfiles.find((p) => p.id === c.activeProfileId) || this.cfgProfiles[0] || c;
+        this.applyProfileToForm(active);
+      }
       cx.notify();
       const sources = await forge.detectForgeImportSources(this.provider).catch(() => null);
       this.importSources = sources;
@@ -193,33 +247,124 @@ export class ForgeController {
     cx.notify();
   }
 
+  selectEditingProfile(profileId, cx) {
+    this.commitFormToLocalProfiles();
+    const found = this.cfgProfiles.find((p) => p.id === profileId);
+    if (!found) return;
+    this.testResult = null;
+    this.applyProfileToForm(found);
+    cx.notify();
+  }
+
+  addNewProfileDraft(cx) {
+    this.commitFormToLocalProfiles();
+    const id = `p-${Date.now().toString(36)}-${this.cfgProfiles.length + 1}`;
+    const defHost = this.provider === "github" ? "github.com" : "";
+    const fresh = {
+      id,
+      name: `${this.provider === "gitlab" ? "GitLab" : "GitHub"} 账号 ${this.cfgProfiles.length + 1}`,
+      host: defHost,
+      repo: "",
+      token: "",
+      proxy: "",
+      defaultBase: "",
+      defaultMergeMethod: "merge",
+      username: "",
+      preferredProtocol: "https",
+    };
+    this.cfgProfiles.push(fresh);
+    this.testResult = null;
+    this.applyProfileToForm(fresh);
+    cx?.notify?.();
+  }
+
+  deleteEditingProfile(ctx, cx) {
+    if (this.busy || !this.cfgEditingId) return;
+    const delId = this.cfgEditingId;
+    const defHost = this.provider === "github" ? "github.com" : "";
+    const base = { ...(this.cfg || {}), profiles: this.cfgProfiles, activeProfileId: this.cfg?.activeProfileId || delId };
+    const nextProv = deleteForgeProfile(base, delId, { defHost });
+    this.cfgProfiles = nextProv.profiles.map((p) => ({ ...p }));
+    const nextEdit = this.cfgProfiles.find((p) => p.id === nextProv.activeProfileId) || this.cfgProfiles[0];
+    this.applyProfileToForm(nextEdit);
+    this.testResult = { ok: true, detail: "已移除该配置（点击「保存配置」生效）" };
+    cx.notify();
+  }
+
+  switchProfile(ctx, profileId, cx) {
+    if (this.busy || !profileId) return;
+    this.pickingProfile = false;
+    if (this.cfg?.activeProfileId === profileId) { cx.notify(); return; }
+    cx.spawn(async (cx) => {
+      try {
+        const saved = await forge.switchForgeProfile(this.provider, profileId);
+        this.cfg = saved[this.provider];
+        this.mergeMethod = this.cfg.defaultMergeMethod || "merge";
+        this.loadedKey = "";
+        this.selectedKey = null;
+        this.detail = null;
+        this.error = null;
+        this.me = this.cfg.username || "";
+        // Instant <1ms paint from per-account SWR cache
+        const target = this.repoTarget(ctx);
+        const cachedItems = forge.peekCached(forge.listCacheKey(this.provider, { on: ctx?.on, repo: target.repo, state: this.state }));
+        const cachedRepos = forge.peekCached(forge.reposCacheKey(this.provider, { on: ctx?.on }));
+        this.items = Array.isArray(cachedItems) ? cachedItems : [];
+        this.repos = Array.isArray(cachedRepos) ? cachedRepos : [];
+        notify({ title: `已切换至 ${this.cfg.profiles?.find((p) => p.id === profileId)?.name || this.cfg.host || "账号"}`, level: "info", timeout: 1800 });
+        cx.notify();
+        this.load(ctx, cx, { force: false });
+        if (this.pickingRepo) this.loadRepos(ctx, cx, { force: false });
+      } catch (e) {
+        notify({ title: "切换账号失败", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+    cx.notify();
+  }
+
   draftConfigObj() {
+    const existing = this.cfgProfiles.find((p) => p.id === this.cfgEditingId) || {};
     return {
+      id: this.cfgEditingId || existing.id || "default",
+      name: this.cfgName.value().trim(),
       host: this.cfgHost.value().trim(),
       repo: this.cfgRepo.value().trim(),
       token: this.cfgToken.value().trim(),
       proxy: this.cfgProxy.value().trim(),
       defaultBase: this.cfgBase.value().trim(),
       defaultMergeMethod: this.cfgMerge,
+      username: existing.username || "",
+      preferredProtocol: this.cfgProtocol === "ssh" ? "ssh" : "https",
     };
   }
 
   saveConfig(ctx, cx) {
     if (this.busy) return;
-    const entry = this.draftConfigObj();
+    this.commitFormToLocalProfiles();
+    const defHost = this.provider === "github" ? "github.com" : "";
+    const activeId = this.cfgEditingId || this.cfgProfiles[0]?.id || "default";
+    const defaultSyncDir = this.cfgSyncDir.value().trim();
     this.busy = "保存配置";
     cx.notify();
     cx.spawn(async (cx) => {
       try {
         const full = await forge.loadForgeConfig(false);
-        const saved = await forge.saveForgeConfig({ ...full, [this.provider]: entry });
+        const prevProv = full[this.provider] || {};
+        const nextProv = {
+          ...prevProv,
+          activeProfileId: activeId,
+          defaultSyncDir,
+          syncHistory: defaultSyncDir ? [defaultSyncDir, ...(prevProv.syncHistory || [])] : (prevProv.syncHistory || []),
+          profiles: this.cfgProfiles.length > 0 ? this.cfgProfiles : [this.draftConfigObj()],
+        };
+        const saved = await forge.saveForgeConfig({ ...full, [this.provider]: nextProv }, { preserveCache: true });
         this.cfg = saved[this.provider];
         this.mergeMethod = this.cfg.defaultMergeMethod || "merge";
         this.configuring = false;
         this.loadedKey = "";
-        forge.clearForgeCache("rem:");
         notify({ title: `已保存 ${this.provider === "gitlab" ? "GitLab" : "GitHub"} 配置`, level: "info", timeout: 2200 });
         this.load(ctx, cx, { force: true });
+        this.loadRepos(ctx, cx, { force: true });
       } catch (e) {
         notify({ title: "保存配置失败", body: String(e?.message ?? e), level: "error" });
       } finally {
@@ -234,8 +379,125 @@ export class ForgeController {
     this.testResult = { ok: null, detail: "正在测试连接…" };
     cx.notify();
     cx.spawn(async (cx) => {
-      this.testResult = await forge.testForgeConnection(this.provider, entry, { cwd: ctx?.root, on: ctx?.on });
+      const res = await forge.testForgeConnection(this.provider, entry, { cwd: ctx?.root, on: ctx?.on });
+      this.testResult = res;
+      if (res?.ok) {
+        const m = /@([a-zA-Z0-9._-]+)/.exec(String(res.detail || ""));
+        if (m?.[1]) {
+          const idx = this.cfgProfiles.findIndex((p) => p.id === this.cfgEditingId);
+          if (idx >= 0) this.cfgProfiles[idx] = { ...this.cfgProfiles[idx], username: m[1] };
+        }
+      }
       cx.notify();
+    });
+  }
+
+  pickConfigSyncDir(cx) {
+    cx.spawn(async (cx) => {
+      const picked = await forge.pickLocalDirectory({ title: "选择默认本地同步根目录", initialDir: this.cfgSyncDir.value().trim() });
+      if (picked) {
+        this.cfgSyncDir.set_value(picked);
+        cx.notify();
+      }
+    });
+  }
+
+  openRepoSync(ctx, repoObj, cx) {
+    if (!repoObj) return;
+    this.syncingRepo = repoObj;
+    this.configuring = false;
+    this.creating = false;
+    this.pickingProfile = false;
+    this.syncResult = null;
+    this.syncInspect = null;
+    const defDir = this.cfg?.defaultSyncDir || (ctx?.root ? pathParent(ctx.root) : "");
+    this.syncDirInput.set_value(defDir || "");
+    const folderName = repoObj.name || shortRepoName(repoObj.spec || repoObj.fullName).split("/").pop() || "repo";
+    this.syncFolderInput.set_value(folderName);
+    const preferredBranch = repoObj.defaultBranch || this.cfg?.defaultBase || "main";
+    this.syncBranchInput.set_value(preferredBranch);
+    this.syncProtocol = this.cfg?.preferredProtocol === "ssh" ? "ssh" : "https";
+    this.refreshSyncInspect(cx);
+    cx.notify();
+  }
+
+  pickSyncParentDir(cx) {
+    cx.spawn(async (cx) => {
+      const picked = await forge.pickLocalDirectory({ title: "选择仓库同步目标目录", initialDir: this.syncDirInput.value().trim() });
+      if (picked) {
+        this.syncDirInput.set_value(picked);
+        this.refreshSyncInspect(cx);
+        cx.notify();
+      }
+    });
+  }
+
+  refreshSyncInspect(cx) {
+    const gen = ++this.syncInspectGen;
+    const parent = this.syncDirInput.value().trim();
+    const folder = this.syncFolderInput.value().trim();
+    if (!parent || !folder) {
+      this.syncInspect = { status: "invalid", targetDir: "", message: "请填写本地父目录与文件夹名" };
+      cx?.notify?.();
+      return;
+    }
+    cx.spawn(async (cx) => {
+      const info = await forge.inspectSyncTarget(parent, folder);
+      if (gen !== this.syncInspectGen) return;
+      this.syncInspect = info;
+      cx.notify();
+    });
+  }
+
+  runRepoSync(ctx, cx) {
+    if (this.syncRunning || !this.syncingRepo) return;
+    const parentDir = this.syncDirInput.value().trim();
+    const folderName = this.syncFolderInput.value().trim();
+    const branch = this.syncBranchInput.value().trim();
+    const repoObj = this.syncingRepo;
+    if (!parentDir || !folderName) {
+      notify({ title: "请选择本地同步目录", level: "warning", timeout: 2200 });
+      return;
+    }
+    this.syncRunning = true;
+    this.syncResult = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await forge.syncRepoToLocal({
+          provider: this.provider,
+          repo: repoObj,
+          parentDir,
+          folderName,
+          mode: this.syncMode,
+          branch: this.syncMode === "default" ? branch : "",
+          protocol: this.syncProtocol,
+          profile: this.cfg,
+        });
+        this.syncResult = res;
+        if (res?.ok) {
+          const latest = await forge.loadForgeConfig(false).catch(() => null);
+          if (latest?.[this.provider]) this.cfg = latest[this.provider];
+          const brMsg = this.syncMode === "full"
+            ? `共 ${res.localBranchCount} 个本地分支（新建 ${res.createdBranches?.length || 0} / 更新 ${res.updatedBranches?.length || 0}）`
+            : `分支 ${res.currentBranch || branch || "default"}`;
+          notify({
+            title: `${res.action === "clone" ? "克隆完成" : "增量同步完成"} · ${folderName}`,
+            body: brMsg,
+            level: "info",
+            timeout: 3200,
+          });
+          this.refreshSyncInspect(cx);
+        } else {
+          notify({ title: "仓库同步失败", body: String(res?.error || "未知错误"), level: "error", timeout: 4500 });
+        }
+      } catch (e) {
+        this.syncResult = { ok: false, error: String(e?.message ?? e) };
+        notify({ title: "仓库同步异常", body: String(e?.message ?? e), level: "error", timeout: 4500 });
+      } finally {
+        this.syncRunning = false;
+        cx.notify();
+      }
     });
   }
 
@@ -735,19 +997,83 @@ export class ForgeController {
         .child(actBtn(`fg-${this.provider}-cfg`, "⚙ 配置", (cx) => this.openConfig(ctx, cx)))
         .child(actBtn(`fg-${this.provider}-ref`, this.loading ? "…" : "↻", (cx) => this.load(ctx, cx, { force: true }))))
       // Repo scope & picker bar (always visible: default = current repo, 1-click switch to All Repos or pick from my repos)
+      .when(isGl || (Array.isArray(this.cfg?.profiles) && this.cfg.profiles.length > 1), (e) => {
+        const profiles = Array.isArray(this.cfg?.profiles) ? this.cfg.profiles : [];
+        const activeProf = profiles.find((p) => p.id === this.cfg?.activeProfileId) || profiles[0] || this.cfg || {};
+        const profLabel = activeProf.name || activeProf.host || (isGl ? "未配置 GitLab" : "默认账号");
+        const profMeta = activeProf.username ? `@${activeProf.username}` : (activeProf.host || "");
+        return e.child(h_flex().flex_none().h(26).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(tint(t.raised, "38"))
+          .child(h_flex().id(`fg-${this.provider}-prof-pick`).flex_1().min_w(0).h(20).px(6).gap(4).items_center().rounded(5)
+            .bg(this.pickingProfile ? t.selected : t.background).border_1().border_color(this.pickingProfile ? t.accent : t.border).cursor_pointer().text_size(10.5)
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => {
+              this.pickingProfile = !this.pickingProfile;
+              if (this.pickingProfile) this.pickingRepo = false;
+              cx.notify();
+            })
+            .child(div().flex_none().w(6).h(6).rounded(3).bg(activeProf.token ? t.ansi2 : t.dim))
+            .child(div().flex_none().max_w(130).truncate().font_medium().text_color(t.foreground).child(profLabel))
+            .when(Boolean(profMeta && profMeta !== profLabel), (c) => c.child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(profMeta)))
+            .when(!profMeta || profMeta === profLabel, (c) => c.child(div().flex_1()))
+            .when(profiles.length > 1, (c) => c.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9).text_color(t.muted).child(`${profiles.length}`)))
+            .child(div().flex_none().text_size(9).text_color(t.dim).child(this.pickingProfile ? "▴" : "▾")))
+          .child(div().id(`fg-${this.provider}-prof-add`).flex_none().h(20).px(6).flex().items_center().rounded(5).bg(t.raised).text_size(10).text_color(t.muted).cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("新增 Token 配置")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.openConfig(ctx, cx, { addNew: true }); }).child("+ Token")));
+      })
+      .when(this.pickingProfile, (e) => {
+        const profiles = Array.isArray(this.cfg?.profiles) ? this.cfg.profiles : [];
+        return e.child(v_flex().flex_none().px(6).py(4).gap(2).border_b(1).border_color(t.border).bg(t.popover)
+          .children(profiles.map((p) => {
+            const isAct = p.id === this.cfg?.activeProfileId;
+            return h_flex().id(`fg-${this.provider}-pf-${p.id}`).h(28).px(8).gap(6).items_center().rounded(5).cursor_pointer()
+              .when(isAct, (s) => s.bg(t.selected))
+              .when(!isAct, (s) => s.hover((h) => h.bg(t.hover)))
+              .on_click((_e, cx) => this.switchProfile(ctx, p.id, cx))
+              .child(div().flex_none().w(12).text_size(10.5).text_color(t.accent).child(isAct ? "✓" : ""))
+              .child(v_flex().flex_1().min_w(0).gap(0)
+                .child(div().truncate().text_size(11).font_medium().text_color(t.foreground).child(p.name || p.host || "默认账号"))
+                .child(div().truncate().text_size(9.5).text_color(t.dim).child(`${p.host || "(未设域名)"}${p.username ? ` · @${p.username}` : ""}${p.token ? ` · ${maskForgeToken(p.token)}` : " · CLI登录态"}`)));
+          }))
+          .child(h_flex().id(`fg-${this.provider}-pf-mgr`).h(24).px(8).mt(2).gap(6).items_center().rounded(5).border_t(1).border_color(t.border).cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.openConfig(ctx, cx, { addNew: true }))
+            .child(div().text_size(10.5).text_color(t.accent).child("+ 新增 / 管理多账号 Token…"))));
+      })
       .child(h_flex().flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(tint(t.raised, "55"))
         .child(h_flex().id(`fg-${this.provider}-repo-pick`).flex_1().min_w(0).h(21).px(6).gap(4).items_center().rounded(5).bg(this.pickingRepo ? t.selected : t.background).border_1().border_color(this.pickingRepo ? t.accent : t.border).cursor_pointer().text_size(11).text_color(t.foreground)
           .hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => {
             this.pickingRepo = !this.pickingRepo;
-            if (this.pickingRepo) this.loadRepos(ctx, cx, { force: false });
+            if (this.pickingRepo) { this.pickingProfile = false; this.loadRepos(ctx, cx, { force: false }); }
             cx.notify();
           })
           .child(div().flex_none().text_size(10.5).text_color(t.accent).child(target.mode === "all" ? "🌐" : "📁"))
           .child(div().flex_1().min_w(0).truncate().child(target.mode === "current" ? (target.missingCurrent ? "当前: 未绑定远端" : `当前: ${target.label}`) : target.label))
           .child(div().flex_none().text_size(9.5).text_color(t.dim).child(this.pickingRepo ? "▴" : "▾")))
         .child(pill(`fg-${this.provider}-rp-cur`, "当前", target.mode === "current", (cx) => this.selectRepoScope(ctx, "current", "", cx, { explicit: true })))
-        .child(pill(`fg-${this.provider}-rp-all`, "全部", target.mode === "all", (cx) => this.selectRepoScope(ctx, "all", "", cx))))
+        .child(pill(`fg-${this.provider}-rp-all`, "全部", target.mode === "all", (cx) => this.selectRepoScope(ctx, "all", "", cx)))
+        .child(div().id(`fg-${this.provider}-rp-sync`).flex_none().h(21).px(6).flex().items_center().rounded(5).bg(t.raised).text_size(10.5).text_color(t.accent).cursor_pointer()
+          .hover((s) => s.bg(t.hover)).tooltip(repo ? "一键同步当前仓库到本地" : "选择仓库一键同步到本地")
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            if (repo) {
+              const found = this.repos.find((x) => x.spec === repo) || {
+                provider: this.provider,
+                spec: repo,
+                fullName: shortRepoName(repo),
+                name: shortRepoName(repo).split("/").pop() || "repo",
+                defaultBranch: this.cfg?.defaultBase || ctx?.branch || "main",
+              };
+              this.openRepoSync(ctx, found, cx);
+            } else {
+              this.pickingRepo = true;
+              this.pickingProfile = false;
+              this.repoPickForSync = true;
+              this.loadRepos(ctx, cx, { force: false });
+              cx.notify();
+            }
+          }).child("⬇ 同步")))
       // State filter strip (hidden while repo picker is open)
       .when(!this.pickingRepo, (e) => e
         .child(h_flex().flex_none().px(8).py(4).gap(2).border_b(1).border_color(t.border)
@@ -773,6 +1099,7 @@ export class ForgeController {
                 .child(Input.new(this.repoFilterInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
                 .when(Boolean(this.repoQuery || this.repoFilterInput.value()), (c) => c.child(div().id(`fg-${this.provider}-rq-clr`).flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空仓库搜索")
                   .on_click((_e, cx) => { cx.stop_propagation(); this.repoFilterInput.set_value(""); this.repoQuery = ""; this.repoScroll.scroll_to_item(0); this.repoFilterInput.focus(); cx.notify(); }).child("✕"))))
+              .child(pill(`fg-${this.provider}-rp-syncmode`, "⬇ 点击同步", Boolean(this.repoPickForSync), () => { this.repoPickForSync = !this.repoPickForSync; }))
               .child(actBtn(`fg-${this.provider}-rp-ref`, this.reposLoading ? "…" : "↻", (cx) => this.loadRepos(ctx, cx, { force: true })))
               .child(actBtn(`fg-${this.provider}-rp-close`, "✕", () => { this.pickingRepo = false; })))
             .child(h_flex().id(`fg-${this.provider}-rp-pin-cur`).flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border).cursor_pointer()
@@ -807,12 +1134,20 @@ export class ForgeController {
                         .child(h_flex().w_full().min_w(0).gap(6).items_center()
                           .child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9).text_color(t.muted).child(r.visibility))
                           .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(r.defaultBranch))
-                          .when(r.archived, (e) => e.child(div().flex_none().text_size(9.5).text_color(t.blocked).child("已归档")))));
+                          .when(r.archived, (e) => e.child(div().flex_none().text_size(9.5).text_color(t.blocked).child("已归档")))
+                          .when(Boolean(this.repoPickForSync), (e) => e.child(div().flex_none().px(5).rounded(4).bg(t.selected).text_size(9.5).text_color(t.accent).child("⬇ 同步")))));
                     }
                     return out;
                   }).track_scroll(this.repoScroll).size_full().on_item_click((key, cx) => {
                     const r = filteredRepos.find((x) => x.key === key);
-                    if (r) this.selectRepoScope(ctx, "repo", r.spec, cx);
+                    if (!r) return;
+                    if (this.repoPickForSync) {
+                      this.pickingRepo = false;
+                      this.repoPickForSync = false;
+                      this.openRepoSync(ctx, r, cx);
+                    } else {
+                      this.selectRepoScope(ctx, "repo", r.spec, cx);
+                    }
                   })))
                 .child(Scrollbar.vertical(`fg-rlist-${this.provider}`).viewport_from_layout().absolute().inset_0()))
             .child(h_flex().flex_none().px(8).py(5).gap(4).items_center().border_t(1).border_color(t.border).bg(tint(t.raised, "66"))
@@ -873,17 +1208,19 @@ export class ForgeController {
               })))
             .child(Scrollbar.vertical(`fg-vlist-${this.provider}`).viewport_from_layout().absolute().inset_0()));
 
-    // Right pane: Config form OR Create form OR Selected PR/MR detail
+    // Right pane: Config form OR Sync panel OR Create form OR Selected PR/MR detail
     let rightPane;
     if (this.configuring) {
-      const cfgField = (lbl, st) => v_flex().flex_none().gap(4)
+      const cfgField = (lbl, st, trailing = null) => v_flex().flex_none().gap(4)
         .child(div().text_size(11).text_color(t.muted).child(lbl))
-        .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-          .child(Input.new(st).flex_1().min_w(0).text_size(12).text_color(t.foreground)));
+        .child(h_flex().h(28).px(8).gap(6).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+          .child(Input.new(st).flex_1().min_w(0).text_size(12).text_color(t.foreground))
+          .when(Boolean(trailing), (e) => e.child(trailing)));
+      const profiles = Array.isArray(this.cfgProfiles) ? this.cfgProfiles : [];
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-cfg-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(10)
           .child(h_flex().flex_none().gap(8).items_center().flex_wrap()
-            .child(div().font_semibold().text_size(13.5).child(`${isGl ? "GitLab MR" : "GitHub PR"} 连接与偏好配置`))
+            .child(div().font_semibold().text_size(13.5).child(`${isGl ? "GitLab" : "GitHub"} 多账号 Token 与偏好配置`))
             .child(div().flex_1())
             .child(div().when(this.importSources && !this.importSources.cli?.available, (e) => e.opacity(0.48))
               .child(actBtn(`fg-cfg-imp-cli-${this.provider}`, `⚡ 从 ${isGl ? "glab" : "gh"} CLI 导入`, (cx) => this.importLocalConfig(cx, "cli"))
@@ -899,18 +1236,63 @@ export class ForgeController {
                     : "本机未安装第三方 Magpie（可选）")))
             .child(actBtn(`fg-cfg-test-${this.provider}`, "测试连接", (cx) => this.testConfig(ctx, cx)))
             .child(actBtn(`fg-cfg-cancel-${this.provider}`, "取消", () => { this.configuring = false; }))
-            .child(actBtn(`fg-cfg-save-${this.provider}`, "保存配置", (cx) => this.saveConfig(ctx, cx), { accent: true, noNotify: true })))
+            .child(actBtn(`fg-cfg-save-${this.provider}`, "保存并激活", (cx) => this.saveConfig(ctx, cx), { accent: true, noNotify: true })))
+          // Multi-profile strip
+          .child(v_flex().flex_none().gap(5).p(8).rounded(8).bg(tint(t.raised, "66")).border_1().border_color(t.border)
+            .child(h_flex().gap(6).items_center()
+              .child(div().text_size(11).font_medium().text_color(t.foreground).child(`账号配置列表 (${profiles.length})`))
+              .child(div().flex_1())
+              .child(actBtn(`fg-cfg-add-prof-${this.provider}`, "+ 新增账号/Token", (cx) => this.addNewProfileDraft(cx)))
+              .when(profiles.length > 1, (e) => e.child(actBtn(`fg-cfg-del-prof-${this.provider}`, "删除当前", (cx) => this.deleteEditingProfile(ctx, cx), { danger: true }))))
+            .child(h_flex().gap(5).flex_wrap()
+              .children(profiles.map((p) => {
+                const editing = p.id === this.cfgEditingId;
+                const active = p.id === this.cfg?.activeProfileId;
+                return h_flex().id(`fg-cfg-tab-${p.id}`).h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer().text_size(11)
+                  .border_1().border_color(editing ? t.accent : t.border)
+                  .bg(editing ? t.selected : t.background)
+                  .hover((s) => s.bg(editing ? t.selected : t.hover))
+                  .on_click((_e, cx) => this.selectEditingProfile(p.id, cx))
+                  .when(active, (c) => c.child(div().w(6).h(6).rounded(3).bg(t.ansi2)))
+                  .child(div().font_medium().text_color(t.foreground).child(p.name || p.host || "默认账号"))
+                  .when(Boolean(p.host && p.host !== p.name), (c) => c.child(div().text_size(10).text_color(t.dim).child(p.host)));
+              }))))
+          .child(cfgField("配置名称（便于多 Token 快速区分，如 公司主账号 / 客户实例）", this.cfgName))
           .child(cfgField(isGl ? "GitLab 实例域名 (GITLAB_HOST)" : "GitHub 域名 (GH_HOST)", this.cfgHost))
+          .child(cfgField(
+            isGl ? "个人访问令牌 GITLAB_TOKEN（默认脱敏掩码，仅保存在本机 0600 配置文件）" : "个人访问令牌 GH_TOKEN（默认脱敏掩码，仅保存在本机 0600 配置文件）",
+            this.cfgToken,
+            div().id(`fg-cfg-tok-vis-${this.provider}`).flex_none().px(5).py(2).rounded(4).text_size(10.5).text_color(t.muted).cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.cfgTokenVisible = !this.cfgTokenVisible;
+                this.cfgToken.set_masked?.(!this.cfgTokenVisible);
+                cx.notify();
+              }).child(this.cfgTokenVisible ? "🙈 隐藏" : "👁 显示")
+          ))
           .child(cfgField("默认仓库路径（留空自动识别 git remote）", this.cfgRepo))
-          .child(cfgField(isGl ? "个人访问令牌 GITLAB_TOKEN（可选，仅保存在本机 0600 配置文件）" : "个人访问令牌 GH_TOKEN（可选，仅保存在本机 0600 配置文件）", this.cfgToken))
-          .child(cfgField("HTTP / SOCKS 代理（可选，解决公司内网/VPN 连通问题）", this.cfgProxy))
+          .child(cfgField("HTTP / SOCKS 代理（可选，同时作用于 MR 查询与本地仓库同步）", this.cfgProxy))
+          .child(cfgField(
+            "默认本地同步根目录（一键同步仓库时的默认父文件夹）",
+            this.cfgSyncDir,
+            div().id(`fg-cfg-syncdir-pick-${this.provider}`).flex_none().px(6).py(2).rounded(4).bg(t.background).border_1().border_color(t.border).text_size(10.5).text_color(t.foreground).cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => { cx.stop_propagation(); this.pickConfigSyncDir(cx); }).child("📁 浏览…")
+          ))
           .child(cfgField("默认目标分支（新建 PR/MR 时预填）", this.cfgBase))
-          .child(v_flex().flex_none().gap(4)
-            .child(div().text_size(11).text_color(t.muted).child("默认合并策略"))
-            .child(h_flex().gap(4)
-              .child(pill(`fg-cfg-mm-m`, "Merge", this.cfgMerge === "merge", () => { this.cfgMerge = "merge"; }))
-              .child(pill(`fg-cfg-mm-s`, "Squash", this.cfgMerge === "squash", () => { this.cfgMerge = "squash"; }))
-              .child(pill(`fg-cfg-mm-r`, "Rebase", this.cfgMerge === "rebase", () => { this.cfgMerge = "rebase"; })))))
+          .child(h_flex().flex_none().gap(16).flex_wrap()
+            .child(v_flex().flex_none().gap(4)
+              .child(div().text_size(11).text_color(t.muted).child("默认同步协议"))
+              .child(h_flex().gap(4)
+                .child(pill(`fg-cfg-pr-https`, "HTTPS (Token)", this.cfgProtocol === "https", () => { this.cfgProtocol = "https"; }))
+                .child(pill(`fg-cfg-pr-ssh`, "SSH", this.cfgProtocol === "ssh", () => { this.cfgProtocol = "ssh"; }))))
+            .child(v_flex().flex_none().gap(4)
+              .child(div().text_size(11).text_color(t.muted).child("默认合并策略"))
+              .child(h_flex().gap(4)
+                .child(pill(`fg-cfg-mm-m`, "Merge", this.cfgMerge === "merge", () => { this.cfgMerge = "merge"; }))
+                .child(pill(`fg-cfg-mm-s`, "Squash", this.cfgMerge === "squash", () => { this.cfgMerge = "squash"; }))
+                .child(pill(`fg-cfg-mm-r`, "Rebase", this.cfgMerge === "rebase", () => { this.cfgMerge = "rebase"; }))))))
         .child(Scrollbar.vertical(`fg-cfg-${this.provider}`).absolute().inset_0())
         .when(Boolean(this.testResult), (e) => e.child(h_flex().id(`fg-cfg-tr-${this.provider}`).absolute().bottom(12).left(14).right(14).px(10).py(7).gap(8).items_center().rounded(8).bg(t.popover).border_1()
           .border_color(this.testResult.ok === true ? tint(t.ansi2, "66") : this.testResult.ok === false ? tint(t.ansi1, "66") : t.border).shadow_md()
@@ -921,6 +1303,122 @@ export class ForgeController {
             .child(this.testResult.detail))
           .child(div().id(`fg-cfg-tr-x-${this.provider}`).px(4).cursor_pointer().text_size(11).text_color(t.dim)
             .on_click((_e, cx) => { cx.stop_propagation(); this.testResult = null; cx.notify(); }).child("✕"))));
+    } else if (this.syncingRepo) {
+      const sr = this.syncingRepo;
+      const insp = this.syncInspect;
+      const isExistingGit = insp?.status === "existing-git";
+      const isConflict = insp?.status === "conflict";
+      const cloneUrlPreview = resolveRepoCloneUrl(sr, this.cfg, this.syncProtocol);
+      const historyDirs = Array.from(new Set([
+        ...(Array.isArray(this.cfg?.syncHistory) ? this.cfg.syncHistory : []),
+        ...(ctx?.root ? [pathParent(ctx.root)] : []),
+      ].filter(Boolean))).slice(0, 5);
+      const modeCard = (id, modeVal, title, desc) => {
+        const on = this.syncMode === modeVal;
+        return v_flex().id(id).flex_1().min_w(160).p(10).gap(3).rounded(8).cursor_pointer()
+          .border_1().border_color(on ? t.accent : t.border)
+          .bg(on ? tint(t.accent, "16") : t.raised)
+          .hover((s) => s.bg(on ? tint(t.accent, "20") : t.hover))
+          .on_click((_e, cx) => { this.syncMode = modeVal; cx.notify(); })
+          .child(h_flex().gap(6).items_center()
+            .child(div().w(10).h(10).rounded(5).border_1().border_color(on ? t.accent : t.dim).when(on, (c) => c.bg(t.accent)))
+            .child(div().text_size(12).font_semibold().text_color(t.foreground).child(title)))
+          .child(div().text_size(10.5).text_color(t.muted).child(desc));
+      };
+      rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
+        .child(v_flex().id(`fg-sync-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(12)
+          .child(h_flex().flex_none().gap(8).items_center()
+            .child(v_flex().flex_1().min_w(0).gap(2)
+              .child(div().font_semibold().text_size(13.5).text_color(t.foreground).child(`⬇ 一键同步仓库到本地`))
+              .child(div().truncate().text_size(11).text_color(t.muted).child(`${sr.fullName || sr.spec} · ${cloneUrlPreview}`)))
+            .child(actBtn(`fg-sync-close-${this.provider}`, "✕ 返回", () => { this.syncingRepo = null; this.syncResult = null; })))
+          // Sync mode cards
+          .child(v_flex().flex_none().gap(5)
+            .child(div().text_size(11).font_medium().text_color(t.muted).child("同步模式"))
+            .child(h_flex().gap(8).flex_wrap()
+              .child(modeCard(`fg-sync-m-def-${this.provider}`, "default", "⚡ 默认同步（当前 / 默认分支）", `仅同步指定分支（默认 ${sr.defaultBranch || "master"}），体积最小、速度最快`))
+              .child(modeCard(`fg-sync-m-full-${this.provider}`, "full", "🌿 全量同步（所有远程分支）", "1 个本地仓库，自动为全部远程分支建同名本地分支，同步完直接切分支"))))
+          // Branch picker (for default mode) + Protocol
+          .child(h_flex().flex_none().gap(10).flex_wrap().items_end()
+            .when(this.syncMode === "default", (e) => e.child(v_flex().flex_1().min_w(180).gap(4)
+              .child(h_flex().gap(6).items_center()
+                .child(div().text_size(11).text_color(t.muted).child("目标分支"))
+                .when(Boolean(sr.defaultBranch), (c) => c.child(pill(`fg-sync-br-def`, sr.defaultBranch, this.syncBranchInput.value().trim() === sr.defaultBranch, () => { this.syncBranchInput.set_value(sr.defaultBranch); })))
+                .when(Boolean(ctx?.branch && ctx.branch !== sr.defaultBranch), (c) => c.child(pill(`fg-sync-br-cur`, `当前: ${ctx.branch}`, this.syncBranchInput.value().trim() === ctx.branch, () => { this.syncBranchInput.set_value(ctx.branch); }))))
+              .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+                .child(Input.new(this.syncBranchInput).flex_1().min_w(0).text_size(12).text_color(t.foreground)))))
+            .child(v_flex().flex_none().gap(4)
+              .child(div().text_size(11).text_color(t.muted).child("克隆协议"))
+              .child(h_flex().gap(4).h(28).items_center()
+                .child(pill(`fg-sync-p-https`, "HTTPS (Token)", this.syncProtocol === "https", () => { this.syncProtocol = "https"; }))
+                .child(pill(`fg-sync-p-ssh`, "SSH", this.syncProtocol === "ssh", () => { this.syncProtocol = "ssh"; })))))
+          // Local parent directory + native folder chooser + history chips
+          .child(v_flex().flex_none().gap(5)
+            .child(div().text_size(11).text_color(t.muted).child("本地存放目录（父文件夹）"))
+            .child(h_flex().gap(6).items_center()
+              .child(h_flex().flex_1().min_w(0).h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+                .child(Input.new(this.syncDirInput).flex_1().min_w(0).text_size(12).text_color(t.foreground)))
+              .child(actBtn(`fg-sync-browse-${this.provider}`, "📁 选择文件夹…", (cx) => this.pickSyncParentDir(cx))))
+            .when(historyDirs.length > 0, (e) => e.child(h_flex().gap(4).flex_wrap().items_center()
+              .child(div().text_size(10).text_color(t.dim).child("常用:"))
+              .children(historyDirs.map((dir, i) => div().id(`fg-sync-hd-${i}`).px(6).py(2).rounded(4).bg(t.raised).border_1().border_color(t.border).text_size(10).text_color(t.muted).cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(dir)
+                .on_click((_e, cx) => { this.syncDirInput.set_value(dir); this.refreshSyncInspect(cx); cx.notify(); })
+                .child(pathBase(dir) || dir))))))
+          // Folder name
+          .child(v_flex().flex_none().gap(4)
+            .child(div().text_size(11).text_color(t.muted).child("本地仓库文件夹名"))
+            .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
+              .child(Input.new(this.syncFolderInput).flex_1().min_w(0).text_size(12).text_color(t.foreground))))
+          // Live target path inspection banner
+          .when(Boolean(insp), (e) => e.child(v_flex().flex_none().p(9).gap(3).rounded(7)
+            .bg(isConflict ? tint(t.ansi1, "14") : isExistingGit ? tint(t.accent, "12") : tint(t.ansi2, "12"))
+            .border_1().border_color(isConflict ? tint(t.ansi1, "55") : isExistingGit ? tint(t.accent, "44") : tint(t.ansi2, "44"))
+            .child(div().text_size(11).font_medium().text_color(isConflict ? t.ansi1 : isExistingGit ? t.accent : t.ansi2).child(insp.message || ""))
+            .when(Boolean(insp.targetDir), (c) => c.child(div().truncate().text_size(10.5).text_color(t.muted).child(`目标路径: ${insp.targetDir}`)))))
+          // Action button
+          .child(h_flex().flex_none().gap(8).items_center()
+            .child(actBtn(
+              `fg-sync-go-${this.provider}`,
+              this.syncRunning
+                ? "⏳ 正在同步中（凭据仅临时注入，不写入 .git/config）…"
+                : isExistingGit
+                  ? (this.syncMode === "full" ? "🔄 开始全量增量同步" : "🔄 开始增量同步")
+                  : (this.syncMode === "full" ? "⬇ 开始全量克隆到本地" : "⬇ 开始克隆到本地"),
+              (cx) => this.runRepoSync(ctx, cx),
+              { accent: true, off: this.syncRunning || isConflict || insp?.status === "invalid" }
+            )))
+          // Sync result card
+          .when(Boolean(this.syncResult), (e) => {
+            const res = this.syncResult;
+            return v_flex().flex_none().p(11).gap(8).rounded(8)
+              .bg(res.ok ? tint(t.ansi2, "12") : tint(t.ansi1, "12"))
+              .border_1().border_color(res.ok ? tint(t.ansi2, "55") : tint(t.ansi1, "55"))
+              .child(div().text_size(12).font_semibold().text_color(res.ok ? t.ansi2 : t.ansi1)
+                .child(res.ok
+                  ? `✓ ${res.action === "clone" ? "克隆成功" : "增量同步成功"} (${((res.durationMs || 0) / 1000).toFixed(1)}s)`
+                  : `✕ 同步失败`))
+              .when(!res.ok, (c) => c.child(div().text_size(11).text_color(t.foreground).child(res.error || "未知错误")))
+              .when(res.ok, (c) => c
+                .child(div().text_size(11).text_color(t.foreground).child(
+                  `本地路径: ${res.targetDir} · 当前分支: ${res.currentBranch || "-"} · 本地分支数: ${res.localBranchCount ?? 1}`
+                ))
+                .when((res.createdBranches?.length || 0) > 0, (x) => x.child(div().text_size(10.5).text_color(t.muted).child(`新建本地分支 (${res.createdBranches.length}): ${res.createdBranches.slice(0, 8).join(", ")}${res.createdBranches.length > 8 ? " …" : ""}`)))
+                .when((res.updatedBranches?.length || 0) > 0, (x) => x.child(div().text_size(10.5).text_color(t.muted).child(`快进更新 (${res.updatedBranches.length}): ${res.updatedBranches.slice(0, 8).join(", ")}`)))
+                .when((res.skippedBranches?.length || 0) > 0, (x) => x.child(div().text_size(10.5).text_color(t.blocked).child(`安全跳过 (${res.skippedBranches.length}，保护本地未提交/分叉): ${res.skippedBranches.slice(0, 5).map((s) => `${s.branch}(${s.reason})`).join(", ")}`)))
+                .child(h_flex().gap(6).flex_wrap()
+                  .child(actBtn(`fg-sync-open-sp-${this.provider}`, "🚀 在 Herdr 打开为 Space", () => {
+                    run("space.new", { folder: res.targetDir, focus: true });
+                  }, { accent: true }))
+                  .child(actBtn(`fg-sync-open-fs-${this.provider}`, "📂 在文件管理器打开", () => {
+                    openExternalTarget(res.targetDir, { platform: app()?.platform, exec });
+                  }))
+                  .child(actBtn(`fg-sync-copy-path-${this.provider}`, "📋 复制路径", () => {
+                    app()?.write_clipboard?.(res.targetDir);
+                    notify({ title: "已复制本地路径", body: res.targetDir, level: "info", timeout: 1800 });
+                  }))));
+          }))
+        .child(Scrollbar.vertical(`fg-sync-${this.provider}`).absolute().inset_0());
     } else if (this.creating) {
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(10)

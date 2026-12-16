@@ -2,14 +2,15 @@
 import * as herdr from "herdr";
 import { appHome, exec, hc, home, spaces, panes } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
-import { fileExists, findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+import { fileExists, findNodeBin, findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
 const app = () => herdr.window?.();
 import {
   buildForgeAgentPrompt, buildForgeEnvPairs, classifyForgeError, detectRemotes,
   extractForgeImportSources, isCliMissingError,
   normalizeForgeConfig, normalizeGithubPr, normalizeGithubRepo,
-  normalizeGitlabMr, normalizeGitlabRepo, repoMatchesConfiguredHost,
-  resolveVerifiedRemoteEntry,
+  normalizeGitlabMr, normalizeGitlabRepo, recordSyncDirectory,
+  repoMatchesConfiguredHost, resolveRepoCloneUrl, resolveVerifiedRemoteEntry,
+  selectForgeProfile,
 } from "./forge-core.js";
 import { buildPureGitCheckoutSpec, stripLocalProxyEnv } from "./remote-batch.js";
 
@@ -200,14 +201,20 @@ export async function loadForgeConfig(force = false) {
     const raw = await readFile(cfgPath(), "utf8").catch(() => null);
     parsed = raw ? JSON.parse(raw) : {};
   } catch { parsed = {}; }
-  const norm = normalizeForgeConfig(parsed);
+  let norm = normalizeForgeConfig(parsed);
   if (!norm.gitlab.host || !norm.github.host) {
     const detected = await detectLocalForgeDefaults().catch(() => null);
     if (detected) {
-      if (!norm.gitlab.host && detected.gitlab.host) norm.gitlab.host = detected.gitlab.host;
-      if (!norm.gitlab.token && detected.gitlab.token) norm.gitlab.token = detected.gitlab.token;
-      if (!norm.github.host && detected.github.host) norm.github.host = detected.github.host;
-      if (!norm.github.token && detected.github.token) norm.github.token = detected.github.token;
+      let changed = false;
+      if (!norm.gitlab.host && detected.gitlab.host) {
+        norm.gitlab.profiles[0] = { ...norm.gitlab.profiles[0], host: detected.gitlab.host, token: norm.gitlab.profiles[0].token || detected.gitlab.token || "" };
+        changed = true;
+      }
+      if (!norm.github.host && detected.github.host) {
+        norm.github.profiles[0] = { ...norm.github.profiles[0], host: detected.github.host, token: norm.github.profiles[0].token || detected.github.token || "" };
+        changed = true;
+      }
+      if (changed) norm = normalizeForgeConfig(norm);
     }
   }
   // Never publish or return a stale config snapshot if saveForgeConfig() advanced configEpoch while reading!
@@ -218,7 +225,7 @@ export async function loadForgeConfig(force = false) {
   return forgeCfgCache;
 }
 
-export async function saveForgeConfig(next) {
+export async function saveForgeConfig(next, { preserveCache = false } = {}) {
   const norm = normalizeForgeConfig(next);
   configEpoch++;
   importSourcesCache.clear();
@@ -228,8 +235,19 @@ export async function saveForgeConfig(next) {
   forgeCfgCache = norm;
   configEpoch++;
   verifiedCliLogins.clear();
-  clearForgeCache();
+  if (!preserveCache) {
+    clearForgeCache();
+  } else {
+    clearForgeCache("rem:");
+  }
   return norm;
+}
+
+export async function switchForgeProfile(provider, profileId) {
+  const full = await loadForgeConfig(false);
+  const defHost = provider === "github" ? "github.com" : "";
+  const updatedProvider = selectForgeProfile(full[provider], profileId, { defHost });
+  return saveForgeConfig({ ...full, [provider]: updatedProvider }, { preserveCache: true });
 }
 
 async function findBin(name, on) {
@@ -1124,4 +1142,106 @@ export async function downloadForgeAttachment(provider, attachment, { cwd, on } 
     await exec("mv", ["-f", `${localPath}.tmp`, localPath], { timeout: 2000 });
   }
   return { localPath, relPath };
+}
+
+function repoSyncScriptPath() {
+  return `${appHome()}/mods/git-panel/repo-sync.mjs`;
+}
+
+export async function pickLocalDirectory({ title = "选择本地同步目录", initialDir = "" } = {}) {
+  const plat = app()?.platform;
+  const cleanTitle = String(title || "选择本地同步目录").replace(/["`\r\n]/g, " ");
+  const cleanInit = String(initialDir || "").replace(/^~(?=$|[\\/])/, home()).trim();
+  if (isWinPlatform(plat)) {
+    const ps = [
+      "[Console]::OutputEncoding=[Text.Encoding]::UTF8",
+      "Add-Type -AssemblyName System.Windows.Forms",
+      "$d = New-Object System.Windows.Forms.FolderBrowserDialog",
+      `$d.Description = ${psQuote(cleanTitle)}`,
+      "$d.UseDescriptionForTitle = $true",
+      "$d.ShowNewFolderButton = $true",
+      cleanInit ? `if (Test-Path -LiteralPath ${psQuote(cleanInit)}) { $d.SelectedPath = ${psQuote(cleanInit)} }` : "",
+      "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }",
+    ].filter(Boolean).join("; ");
+    const r = await exec("powershell.exe", ["-NoProfile", "-STA", "-Command", ps], { cwd: home(), timeout: 120000 }).catch(() => null);
+    const picked = String(r?.stdout ?? "").trim().split(/\r?\n/).pop()?.trim() || "";
+    return picked || null;
+  }
+  if (plat === "linux") {
+    const z = await exec("zenity", ["--file-selection", "--directory", `--title=${cleanTitle}`, ...(cleanInit ? [`--filename=${cleanInit}/`] : [])], { cwd: home(), timeout: 120000 }).catch(() => null);
+    if (z?.code === 0 && z.stdout?.trim()) return z.stdout.trim();
+    const k = await exec("kdialog", ["--getexistingdirectory", cleanInit || home(), "--title", cleanTitle], { cwd: home(), timeout: 120000 }).catch(() => null);
+    if (k?.code === 0 && k.stdout?.trim()) return k.stdout.trim();
+    return null;
+  }
+  // macOS native Finder folder chooser
+  const safeInit = cleanInit.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const script = cleanInit
+    ? `try\nset defLoc to POSIX file "${safeInit}"\nPOSIX path of (choose folder with prompt "${cleanTitle}" default location defLoc)\non error\nPOSIX path of (choose folder with prompt "${cleanTitle}")\nend try`
+    : `POSIX path of (choose folder with prompt "${cleanTitle}")`;
+  const r = await exec("osascript", ["-e", script], { cwd: home(), timeout: 120000 }).catch(() => null);
+  if (r?.code !== 0) return null;
+  const picked = String(r?.stdout ?? "").trim().replace(/\/+$/, "");
+  return picked || null;
+}
+
+export async function inspectSyncTarget(parentDir, folderName) {
+  const nodeBin = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
+  if (!nodeBin) return { status: "invalid", targetDir: "", message: "未找到 Node.js 运行时" };
+  const r = await exec(nodeBin, [repoSyncScriptPath(), "--inspect", String(parentDir || ""), String(folderName || "")], { cwd: home(), timeout: 15000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+  try {
+    return JSON.parse(String(r?.stdout ?? "").trim() || "{}");
+  } catch {
+    return { status: "invalid", targetDir: "", message: (r?.stderr || "无法检测目标目录").trim().slice(0, 160) };
+  }
+}
+
+export async function syncRepoToLocal({ provider = "gitlab", repo, parentDir, folderName, mode = "default", branch = "", protocol = "", profile = null } = {}) {
+  const full = await loadForgeConfig(false);
+  const prof = profile || full[provider] || {};
+  const cloneUrl = resolveRepoCloneUrl(repo, prof, protocol);
+  if (!cloneUrl) return { ok: false, error: "无法解析该仓库的克隆地址" };
+  const nodeBin = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
+  if (!nodeBin) return { ok: false, error: "未找到 Node.js 运行时，无法执行同步" };
+
+  const tmpDir = `${appHome()}/data/git-panel`;
+  await mkdir(tmpDir, { recursive: true }).catch(() => {});
+  const jobFile = `${tmpDir}/sync-job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}.json`;
+  const payload = {
+    provider,
+    cloneUrl,
+    host: prof.host || "",
+    token: prof.token || "",
+    proxy: prof.proxy || "",
+    parentDir: String(parentDir || "").trim(),
+    folderName: String(folderName || repo?.name || "").trim(),
+    mode: mode === "full" ? "full" : "default",
+    branch: String(branch || "").trim(),
+  };
+  await writeFile(jobFile, JSON.stringify(payload), "utf8");
+  if (!isWinPlatform(app()?.platform)) await exec("chmod", ["600", jobFile], { timeout: 2000 }).catch(() => {});
+
+  let result = null;
+  try {
+    const r = await exec(nodeBin, [repoSyncScriptPath(), "--job", jobFile], { cwd: home(), timeout: 200000 });
+    try {
+      result = JSON.parse(String(r?.stdout ?? "").trim() || "{}");
+    } catch {
+      result = { ok: false, error: (r?.stderr || r?.stdout || `同步失败 (exit ${r?.code ?? 1})`).trim().slice(0, 260) };
+    }
+  } catch (e) {
+    result = { ok: false, error: String(e?.message ?? e) };
+  } finally {
+    await unlink(jobFile).catch(() => {});
+  }
+
+  if (result?.ok && payload.parentDir) {
+    try {
+      const latest = await loadForgeConfig(false);
+      const defHost = provider === "github" ? "github.com" : "";
+      const nextProv = recordSyncDirectory(latest[provider], payload.parentDir, { defHost });
+      await saveForgeConfig({ ...latest, [provider]: nextProv }, { preserveCache: true });
+    } catch {}
+  }
+  return result;
 }
