@@ -19,7 +19,7 @@
 // and the layout's Space marks option (a color dot, or the lettered square; letters without it).
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import { visibleAgents } from "./agent-state.js";
 import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, layoutOptions, props, home, nextCommand, notify, checking } from "herdr";
 import * as model from "./model.js";
@@ -31,11 +31,24 @@ import Naming from "./naming.js";
 import * as names from "./names.js";
 import { PALETTE, DEFAULT_COLOR, lettersOn, markFill } from "./colors.js";
 import { computeGlobalNavMode, resolveGlobalNavItems, resolveGlobalNavCommand } from "./global-nav.js";
+import {
+  PREFS_KEY, buildMachineView, canonPrefs, isMachineRowFolded, maxUrgencyStatus, migrateMachineIdentity,
+  normalizePrefs, reconcilePrefsWithMachines, resolveCreationMachine, resolveEscapeAction,
+  resolveFocusSyncOnSpaceChange, setFocusedMachine, stableMachineKey, toggleFoldGroup, togglePinMachine,
+} from "./machine-view-core.js";
 
 const MOD = "spaces-sidebar";
+const FOLD_CMD_KEY = "spaces-sidebar.foldCmd";
+const tint = (c, aa) => {
+  const s = String(c ?? "");
+  return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s;
+};
 const machineOf = model.machineOf;
-// The machine new folders go on when nothing else says: the shown space's.
-const here = () => spaces().find((s) => s.active)?.machine ?? null;
+// The machine new folders/spaces go on when nothing else says: Focus > active space > This computer.
+const here = () => resolveCreationMachine({
+  focusedMachine: normalizePrefs(shared(PREFS_KEY)).focusedMachine,
+  activeSpaceMachine: spaces().find((s) => s.active)?.machine ?? null,
+});
 // A closed space leaves the folders once its machine's layout has been readable this long:
 // while a layout loads, its spaces aren't gone, only not listed yet.
 const QUIET = 5000;
@@ -213,6 +226,27 @@ export default class Spaces extends View {
     this.acting = {}; // stack id -> "starting" | "stopping", while that runs
     this.hot = null; // "<space>:<stack|dev>": the stack button the pointer is on
     this.hotFolder = null; // the folder whose header the pointer is on: its + shows
+    this.hotMachine = null; // stable key of hovered machine row (shows quick Focus/Pin/+)
+    this.searchOpen = false;
+    this.searchQuery = "";
+    this.searchAllMachines = false;
+    this.searchSelectedSpace = false;
+    this.searchInput = InputState.new({ value: "", placeholder: "筛选设备、Space 或分支…" });
+    this.searchInput.on("change", (_e, cx) => {
+      const next = this.searchInput.value();
+      if (next !== this.searchQuery) {
+        this.searchQuery = next;
+        cx.notify();
+      }
+    });
+    this.handle = cx.focus_handle();
+    this._lastActiveSpaceId = spaces().find((s) => s.active)?.id ?? null;
+    this._mouseDownGuard = false;
+    this._frozenPlan = null;
+    this._reconcileScheduled = false;
+    this._focusSyncScheduled = false;
+    this._foldCmdScheduled = false;
+    this._pendingMigration = null;
     // Background work: not in a check, which would run `hc` for real and leave the host calls,
     // timers and loop stranded. What the first draw needs is set above.
     if (checking()) return;
@@ -387,6 +421,70 @@ export default class Spaces extends View {
     for (const pending of this.watching?.values?.() ?? []) pending?.cancel?.();
     this.watching?.clear?.();
     this.scroll?.release?.();
+    this.searchInput?.release?.();
+  }
+
+  prefs() {
+    return normalizePrefs(shared(PREFS_KEY));
+  }
+
+  savePrefs(next) {
+    const clean = normalizePrefs(next);
+    if (canonPrefs(clean) === canonPrefs(this.prefs())) return false;
+    setShared(PREFS_KEY, clean);
+    return true;
+  }
+
+  openSearch(cx) {
+    if (this.searchOpen) {
+      this.closeSearch(cx);
+      return;
+    }
+    this.searchOpen = true;
+    this.searchSelectedSpace = false;
+    this.searchAllMachines = false;
+    cx.notify();
+    this.searchInput?.focus?.();
+  }
+
+  closeSearch(cx, { keepScroll = false } = {}) {
+    if (!this.searchOpen && !this.searchQuery) return;
+    this.searchOpen = false;
+    this.searchQuery = "";
+    this.searchAllMachines = false;
+    try { this.searchInput?.set_value?.(""); } catch {}
+    if (!keepScroll && !this.searchSelectedSpace && this.activeAt >= 0) {
+      this.scroll?.scroll_to_item?.(this.activeAt);
+    }
+    this.searchSelectedSpace = false;
+    cx.notify();
+  }
+
+  applyFoldCmd(req) {
+    if (!req?.op) return;
+    const allKnown = [null, ...new Set([
+      ...spaces().map((s) => s.machine).filter(Boolean),
+      ...this.machines.map((m) => m.name).filter(Boolean),
+    ])];
+    if (req.op === "all") {
+      this.folded = new Set(allKnown);
+    } else if (req.op === "none") {
+      this.folded = new Set();
+    } else if (req.op === "only") {
+      const target = req.machine ?? null;
+      this.folded = new Set(allKnown.filter((m) => m !== target));
+    } else if (req.op === "fold-members") {
+      for (const m of req.members ?? []) this.folded.add(m);
+    } else if (req.op === "unfold-members") {
+      for (const m of req.members ?? []) this.folded.delete(m);
+      if (req.groupId) {
+        const pr = this.prefs();
+        if (pr.foldedGroupIds.includes(req.groupId)) {
+          this.savePrefs({ ...pr, foldedGroupIds: pr.foldedGroupIds.filter((id) => id !== req.groupId) });
+        }
+      }
+    }
+    localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
   }
 
   refreshMachines(cx) {
@@ -408,6 +506,18 @@ export default class Spaces extends View {
             repaired = true;
           }
           if (repaired) localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting));
+          // Reconcile stable machine IDs (renames, recycled names, removed focused machine) & explicit reconnect migration.
+          let pr = this.prefs();
+          if (this._pendingMigration) {
+            const mig = this._pendingMigration;
+            const liveNew = this.machines.find((m) => m.name === mig.name && m.id && m.id !== mig.oldId);
+            if (liveNew) {
+              pr = migrateMachineIdentity(pr, mig.oldId, liveNew.id, mig.name);
+              this._pendingMigration = null;
+            }
+          }
+          const rec = reconcilePrefsWithMachines(pr, this.machines, spaces().map((s) => s.machine), { machinesLoaded: true });
+          if (rec.changed || pr !== this.prefs()) this.savePrefs(rec.prefs);
         }
       } catch {}
       finally {
@@ -424,6 +534,7 @@ export default class Spaces extends View {
   reconnect(machine, cx) {
     const name = machine.name;
     if (this.reconnecting[name]?.busy) return;
+    if (machine?.id) this._pendingMigration = { name, oldId: machine.id };
     const state = this.reconnecting[name] ??= { machine, removed: false };
     state.busy = true;
     state.error = null;
@@ -748,16 +859,22 @@ export default class Spaces extends View {
 
   // One machine's part of the sidebar (`only`; all of it when there is one machine): its loose
   // spaces, and its own folders. With one machine, that is this computer's folders.
+  // `matchSet`: null (show all) or Set<spaceId> (search filter; temporarily unfolds matching folders in display only).
   // Returns [{ el, reveal }]: `reveal` marks what to bring into view for the active space.
-  section(top, t, collapsed, only) {
-    const mine = (n) => this.shown.has(n.r.w.id) && (only === undefined || (n.r.w.machine ?? null) === only);
+  section(top, t, collapsed, only, matchSet = null, extraIndent = 0) {
+    const mine = (n) => {
+      if (!this.shown.has(n.r.w.id)) return false;
+      if (only !== undefined && (n.r.w.machine ?? null) !== only) return false;
+      if (!matchSet) return true;
+      return matchSet.has(n.r.w.id) || n.kids.some((k) => matchSet.has(k.w.id));
+    };
     const out = [];
     const block = (n, f, closes) => {
-      const kids = n.kids.filter((k) => this.shown.has(k.w.id));
+      const kids = n.kids.filter((k) => this.shown.has(k.w.id) && (!matchSet || matchSet.has(k.w.id) || matchSet.has(n.r.w.id)));
       const rows = [{ ...n.r, tree: null }, ...kids.map((k, j) => ({ ...k, tree: j === kids.length - 1 ? "└─" : "├─" }))];
       rows.forEach((r, j) => {
         const last = j === rows.length - 1;
-        const at = { node: n.r.w.id, kids: n.kids.map((k) => k.w.id), folder: f?.id ?? null, first: j === 0, last, closes: closes && last };
+        const at = { node: n.r.w.id, kids: n.kids.map((k) => k.w.id), folder: f?.id ?? null, first: j === 0, last, closes: closes && last, extraIndent };
         out.push({ el: collapsed ? this.compact(r, t) : this.row(r, t, at), reveal: r.w.active });
       });
     };
@@ -768,11 +885,16 @@ export default class Spaces extends View {
       }
       if (e.f.on !== (only ?? null)) continue;
       const members = e.members.filter(mine);
+      if (matchSet && members.length === 0) continue;
       const inside = members.flatMap((n) => [n.r.w, ...n.kids.map((k) => k.w)]);
-      out.push({ el: this.folderRow(e.f, inside, t, collapsed), reveal: e.f.folded && inside.some((w) => w.active) });
-      if (e.f.folded) continue;
+      const displayFolded = matchSet ? false : e.f.folded;
+      out.push({
+        el: this.folderRow({ ...e.f, folded: displayFolded, _realFolded: e.f.folded }, inside, t, collapsed, extraIndent),
+        reveal: displayFolded && inside.some((w) => w.active),
+      });
+      if (displayFolded) continue;
       if (!members.length) {
-        if (!collapsed) out.push({ el: this.emptyRow(e.f, t), reveal: false });
+        if (!collapsed) out.push({ el: this.emptyRow(e.f, t, extraIndent), reveal: false });
         continue;
       }
       members.forEach((n, j) => block(n, e.f, j === members.length - 1));
@@ -780,92 +902,420 @@ export default class Spaces extends View {
     return out;
   }
 
-  // The rows, under a header per machine once one isn't this computer.
+  // Distinct urgency mark for machine & host-group headers (never confused with green connection dot).
+  machineUrgencyMark(t, status) {
+    if (!status || status === "idle") return null;
+    if (status === "blocked") {
+      return h_flex().h(15).px(4).flex_none().items_center().justify_center().rounded(4)
+        .bg(tint(t.blocked, "26")).text_size(9.5).font_semibold().text_color(t.blocked).child("!");
+    }
+    if (status === "working") {
+      return svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900);
+    }
+    if (status === "done") {
+      return div().size(6).flex_none().rounded_full().bg(t.done);
+    }
+    return null;
+  }
+
+  // Render one machine block (header + optional guidance + spaces/loading/empty).
+  renderMachineBlock(rec, { top, t, collapsed, inGroup, extraIndent, searching, loadingFn, loadingRowFn, prefs }) {
+    const m = rec.name;
+    const repair = this.reconnecting[m];
+    const machine = rec._rawMachine;
+    const connected = rec.connected;
+    const rebuilt = rec.rebuilt;
+    const login = rec.needsLogin ? `hc machine login ${m}` : null;
+    const shownM = rec.displayName;
+    const shownLogin = login && `hc machine login ${shownM}`;
+    const isFocused = Boolean(prefs.focusedMachine && prefs.focusedMachine.key === rec.key);
+    const folded = isMachineRowFolded({ folded: this.folded.has(m), searching, isFocused });
+    const mine = this.section(top, t, collapsed, m, rec.matchedSpaceIds, extraIndent);
+    const isHot = !collapsed && !this.drag && this.hotMachine === rec.key;
+    const iconSvg = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
+    // Connection indicator stays docked on the machine icon (distinct from Agent urgency on the right).
+    const connBadge = div().absolute().right(-2).bottom(-2).size(5).rounded(3).border_1().border_color(t.chrome)
+      .bg(connected ? t.ansi2 : rec.isException ? t.blocked : t.dim);
+    const iconWithConn = div().relative().flex_none().child(iconSvg).when(Boolean(m), (el) => el.child(connBadge));
+    const urgMark = this.machineUrgencyMark(t, rec.urgentStatus);
+
+    const head = h_flex()
+      .id(`machine-${m ?? "local"}`)
+      .on_mouse_down("right", () => this.menu("machine", {
+        machine: m,
+        key: rec.key,
+        displayName: shownM,
+        inGroup,
+      }))
+      .h(26)
+      .flex_none()
+      .pl(collapsed ? 0 : 8 + extraIndent)
+      .pr(collapsed ? 0 : 6)
+      .gap(6)
+      .items_center()
+      .rounded(7)
+      .text_size(11.5)
+      .text_color(rec.hasActiveSpace || isFocused ? t.foreground : t.dim)
+      .when(collapsed, (el) => el.mt(4).w(RAIL_CELL).justify_center().rounded(6)
+        .tooltip(login ? `${shownM} needs a login: run ${shownLogin}. Click for Copy.` : m ? `${shownM} · ${connected ? "connected" : (rec.state || "asleep").replace(/_/g, " ")}${rec.spaceCount ? ` · ${rec.spaceCount} spaces` : ""}` : "This computer"))
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_hover((hovered, cx) => {
+        const next = hovered ? rec.key : this.hotMachine === rec.key ? null : this.hotMachine;
+        if (next !== this.hotMachine) { this.hotMachine = next; cx.notify(); }
+      })
+      .on_mouse_down("left", () => { this._mouseDownGuard = true; })
+      .on_mouse_up("left", () => { this._mouseDownGuard = false; })
+      .on_click((_e, cx) => {
+        this._mouseDownGuard = false;
+        if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
+        if (searching || isFocused) return;
+        folded ? this.folded.delete(m) : this.folded.add(m);
+        localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+        cx.notify();
+      })
+      .when(rec.logoutWarning, (el) => el.child(div().id(`machine-logout-${m}`)
+        .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
+        .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))
+      .child(iconWithConn)
+      .when(!collapsed, (el) => el
+        .child(div().flex_1().min_w(0).truncate().when(rec.pinned, (x) => x.font_medium()).child(shownM))
+        .when(rec.pinned && !isHot, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10.5).flex_none().text_color(t.dim)))
+        .when(!connected && !rebuilt && !login, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.blocked).child((rec.state || "asleep").replace(/_/g, " "))))
+        .when(rebuilt, (el) => el.child(h_flex().flex_none().gap(3).items_center()
+          .child(div().max_w(110).truncate().child(repair?.error || "rebuilt ·"))
+          .child(div().id(`machine-connect-${m}`).text_color(repair?.error ? t.blocked : t.muted)
+            .hover((s) => s.text_color(t.foreground))
+            .tooltip(repair?.error || "This machine was rebuilt or replaced. Click to connect to the new one.")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
+            .child(repair?.busy ? "Connecting…" : "Connect"))))
+        .when(isHot && !rebuilt, (el) => el
+          .child(h_flex().id(`machine-focus-${m ?? "local"}`).size(18).flex_none().rounded(4).items_center().justify_center()
+            .text_color(isFocused ? t.accent : t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .tooltip(isFocused ? "退出单机聚焦" : `仅看 ${shownM}`)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.savePrefs(setFocusedMachine(this.prefs(), isFocused ? null : { key: rec.key, name: m }));
+              cx.notify();
+            })
+            .child(svg("mods/workspace-chrome/layers.svg").size(11.5)))
+          .when(!rec.isLocal, (x) => x.child(h_flex().id(`machine-pin-${m}`).size(18).flex_none().rounded(4).items_center().justify_center()
+            .text_color(rec.pinned ? t.accent : t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .tooltip(rec.pinned ? "取消置顶" : "置顶此机")
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.savePrefs(togglePinMachine(this.prefs(), rec.key));
+              cx.notify();
+            })
+            .child(svg(`mods/workspace-chrome/${rec.pinned ? "pin-off" : "pin"}.svg`).size(11.5))))
+          .when(connected, (x) => x.child(h_flex().id(`machine-add-${m ?? "local"}`).size(18).flex_none().rounded(4).items_center().justify_center()
+            .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground))
+            .tooltip(`在 ${shownM} 新建 Space`)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); })
+            .child(svg("mods/workspace-chrome/plus.svg").size(11.5)))))
+        .when(rec.spaceCount > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(rec.spaceCount))))
+        .when(Boolean(urgMark), (el) => el.child(urgMark))
+        .when(!searching && !isFocused, (el) => el.child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none())));
+
+    const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none()
+      .pl(collapsed ? 0 : 8 + extraIndent).pr(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
+      .text_size(12).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click(() => run("space.new", { machine: m ?? "" }))
+      .when(collapsed, (el) => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${shownM}`)
+        .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
+          .child(svg("mods/workspace-chrome/plus.svg").size(10))))
+      .when(!collapsed, (el) => el.child(svg("mods/workspace-chrome/plus.svg").size(12)).child("New space there"));
+
+    if (!collapsed && rebuilt) return { items: [head], activeOffset: -1 };
+    const cell = collapsed ? railCell : (el) => el;
+    const guidance = !collapsed && login ? [v_flex().pl(8 + extraIndent).pr(8).pb(6).gap(3).flex_none()
+      .child(div().text_size(11).text_color(t.blocked).child("needs a login: run"))
+      .child(h_flex().gap(5).items_center()
+        .child(div().flex_1().min_w(0).truncate().tooltip(shownLogin).text_size(11).text_color(t.muted).child(shownLogin))
+        .child(div().id(`machine-login-copy-${m}`).flex_none().px(5).py(2).rounded(4)
+          .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
+          .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
+    const body = folded ? [] : (mine.length ? mine.map((p) => p.el) : (searching ? [] : [loadingFn(m) ? loadingRowFn(m) : cell(empty)]));
+    const items = [cell(head), ...guidance, ...body];
+    const first = folded ? -1 : mine.findIndex((p) => p.reveal);
+    const activeOffset = first >= 0 ? 1 + guidance.length + first : (folded && rec.hasActiveSpace ? 0 : -1);
+    return { items, activeOffset };
+  }
+
+  // Render a Host/Custom Group entry (collapsed shows total spaces + urgent mark + account count; expanded shows active + local idle drawer).
+  renderHostGroupBlock(group, ctx) {
+    const { t, collapsed, searching } = ctx;
+    if (collapsed) {
+      // Narrow rail stays clean: render member machines directly as compact rail icons.
+      const items = [];
+      let activeOffset = -1;
+      for (const m of [...group.activeMembers, ...group.idleMembers]) {
+        const sub = this.renderMachineBlock(m, { ...ctx, inGroup: true, extraIndent: 0 });
+        if (activeOffset < 0 && sub.activeOffset >= 0) activeOffset = items.length + sub.activeOffset;
+        items.push(...sub.items);
+      }
+      return { items, activeOffset };
+    }
+    const urgMark = this.machineUrgencyMark(t, group.urgentStatus);
+    const allMembers = [...group.activeMembers, ...group.idleMembers];
+    const head = h_flex()
+      .id(`host-group-${group.id}`)
+      .h(26)
+      .flex_none()
+      .pl(8)
+      .pr(6)
+      .gap(6)
+      .items_center()
+      .rounded(7)
+      .text_size(11.5)
+      .font_medium()
+      .text_color(group.hasActiveSpace ? t.foreground : t.muted)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_mouse_down("right", () => this.menu("host-group", {
+        groupId: group.id,
+        rawLabel: group.rawLabel,
+        displayLabel: group.displayLabel,
+        groupKind: group.groupKind,
+        memberNames: allMembers.map((m) => m.name).filter(Boolean),
+      }))
+      .on_click((_e, cx) => {
+        if (searching) return;
+        this.savePrefs(toggleFoldGroup(this.prefs(), group.id));
+        cx.notify();
+      })
+      .child(svg("mods/workspace-chrome/server.svg").size(13).flex_none().text_color(group.hasException ? t.blocked : t.dim))
+      .child(div().flex_1().min_w(0).truncate().child(group.displayLabel))
+      .when(group.pinned, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10.5).flex_none().text_color(t.dim)))
+      .child(div().flex_none().text_size(10.5).text_color(t.dim).child(group.totalSpaces > 0 ? `${group.totalCount} 台 · ${group.totalSpaces}` : `${group.totalCount} 台`))
+      .when(group.hasException && !urgMark, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.blocked).child("⚠")))
+      .when(Boolean(urgMark), (el) => el.child(urgMark))
+      .child(svg(`mods/workspace-chrome/chevron-${group.folded ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim));
+
+    if (group.folded) {
+      return { items: [head], activeOffset: group.hasActiveSpace ? 0 : -1 };
+    }
+    const items = [head];
+    let activeOffset = -1;
+    for (const m of group.activeMembers) {
+      const sub = this.renderMachineBlock(m, { ...ctx, inGroup: true, extraIndent: 12 });
+      if (activeOffset < 0 && sub.activeOffset >= 0) activeOffset = items.length + sub.activeOffset;
+      items.push(...sub.items);
+    }
+    if (group.idleMembers.length > 0) {
+      const idleOpen = group.idleOpen;
+      const drawerHead = h_flex()
+        .id(`group-idle-${group.id}`)
+        .h(24)
+        .flex_none()
+        .pl(20)
+        .pr(6)
+        .gap(6)
+        .items_center()
+        .rounded(6)
+        .text_size(11)
+        .text_color(t.dim)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.muted))
+        .on_click((_e, cx) => {
+          const pr = this.prefs();
+          this.savePrefs({ ...pr, groupIdleOpen: { ...pr.groupIdleOpen, [group.id]: !idleOpen } });
+          cx.notify();
+        })
+        .child(svg(`mods/workspace-chrome/chevron-${idleOpen ? "down" : "right"}.svg`).size(10.5).flex_none())
+        .child(div().flex_1().truncate().child(`其他账号 (${group.idleMembers.length})`));
+      items.push(drawerHead);
+      if (idleOpen) {
+        for (const m of group.idleMembers) {
+          const sub = this.renderMachineBlock(m, { ...ctx, inGroup: true, extraIndent: 12 });
+          if (activeOffset < 0 && sub.activeOffset >= 0) activeOffset = items.length + sub.activeOffset;
+          items.push(...sub.items);
+        }
+      }
+    }
+    return { items, activeOffset };
+  }
+
+  // The rows, under a smart grouped/focusable presentation layer once any remote machine is known.
+  // Layer 1: `arrange()` ALWAYS runs on full unfiltered spaces (never perturbed by search/focus/folding!).
   grouped(t, collapsed) {
     const top = this.arrange();
     // Hide names: the folders' made-up names, distinct among them (names.js).
     this.fakeFolders = names.hidden() ? names.folderNames(top.filter((e) => e.f).map((e) => e.f)) : null;
-    // Where the active space's row lands among the children this returns: the list scrolls by its direct
-    // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
-    let before = 0;
-    const remote = [...new Set([...spaces().filter(s => this.shown.has(s.id)).map(s => s.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
-    const loading = m => {
-      const layout = machines().find(k => k.name === m)?.layout;
-      return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
-        || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
+
+    const sp = spaces();
+    const ms = machines();
+    const prefs = this.prefs();
+    const remote = [...new Set([
+      ...sp.filter((s) => this.shown.has(s.id)).map((s) => s.machine).filter(Boolean),
+      ...this.machines.map((m) => m.name).filter(Boolean),
+      ...Object.keys(this.reconnecting),
+    ])].sort();
+
+    const loadingFn = (m) => {
+      const mLayout = ms.find((k) => k.name === m)?.layout;
+      return mLayout === "loading"
+        || (!mLayout && this.machines.some((k) => k.name === m && k.state === "connected"))
+        || sp.some((s) => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
-    const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
+    const loadingRowFn = (m) => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none()
+      .px(collapsed ? 0 : 8).items_center().when(collapsed, (el) => el.justify_center())
+      .text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
+
     if (!remote.length) {
-      const all = this.section(top, t, collapsed);
-      if (loading(null) && !all.length) return [loadingRow(null)];
-      this.activeAt = all.findIndex(p => p.reveal);
-      return all.map(p => p.el);
+      const q = String(this.searchQuery || "").trim().toLowerCase();
+      let matchSet = null;
+      if (q) {
+        matchSet = new Set();
+        const { locations } = spaceLocations(sp, panes());
+        for (const s of sp) {
+          const g = this.git[locations.get(s.id)?.key];
+          const text = [names.space(s.name), g ? names.repo(g.name) : "", g?.branch ? names.branch(g.branch) : ""].join(" ").toLowerCase();
+          if (text.includes(q)) matchSet.add(s.id);
+        }
+      }
+      const all = this.section(top, t, collapsed, undefined, matchSet, 0);
+      if (loadingFn(null) && !all.length) return { items: [loadingRowFn(null)], view: null };
+      this.activeAt = all.findIndex((p) => p.reveal);
+      return { items: all.map((p) => p.el), view: null };
     }
+
+    // Build normalized machine records for Layer 2 (`buildMachineView`).
+    const { locations } = spaceLocations(sp, panes());
+    const unread = shared("agents.unread") ?? {};
+    const agentsByMachine = new Map();
+    for (const a of this.visibleAgents ?? []) {
+      const am = a.address?.includes("/") ? a.address.split("/")[0] : null;
+      if (!agentsByMachine.has(am)) agentsByMachine.set(am, []);
+      const effStatus = a.status === "idle" && unread[a.address] ? "done" : a.status;
+      agentsByMachine.get(am).push(effStatus);
+    }
+
+    const folderNameBySpace = new Map();
+    for (const e of top) {
+      if (!e.f) continue;
+      const fn = this.fakeFolders?.get(e.f.id) ?? e.f.name;
+      for (const n of e.members) {
+        folderNameBySpace.set(n.r.w.id, fn);
+        for (const k of n.kids) folderNameBySpace.set(k.w.id, fn);
+      }
+    }
+
     const machineNames = [null, ...remote];
-    return machineNames.flatMap((m) => {
-      const mine = this.section(top, t, collapsed, m);
+    const records = machineNames.map((m) => {
       const repair = this.reconnecting[m];
-      const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
-      const connected = !m || machine?.state === "connected";
-      const rebuilt = this.rebuilt(machine) || !!repair;
-      const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
-      // Hide names: what is drawn of the machine (the Copy button still copies the real command).
-      const shownM = names.machine(m);
-      const shownLogin = login && `hc machine login ${shownM}`;
-      const folded = this.folded.has(m);
-      const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
-      const badge = div().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
-      const head = h_flex().id(`machine-${m ?? "local"}`).on_mouse_down("right", () => this.menu("root", { machine: m })).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim)
-        .when(collapsed, el => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${shownM} needs a login: run ${shownLogin}. Click for Copy.` : m ? `${shownM} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer"))
-        .cursor_pointer().hover(s => s.bg(t.hover))
+      const coreM = this.machines.find((k) => k.name === m) ?? repair?.machine ?? null;
+      const layoutInfo = ms.find((k) => k.name === m);
+      const mySpaces = sp.filter((s) => this.shown.has(s.id) && (s.machine ?? null) === m);
+      const stList = agentsByMachine.get(m) ?? [];
+      const urgentStatus = maxUrgencyStatus(stList);
+      const urgentCount = stList.filter((s) => s === "blocked" || s === "done").length;
+      const key = stableMachineKey(m, coreM, prefs.nameToId);
+      const searchableSpaces = mySpaces.map((s) => {
+        const g = this.git[locations.get(s.id)?.key];
+        const parts = [
+          names.space(s.name),
+          folderNameBySpace.get(s.id) || "",
+          g ? names.repo(g.name) : "",
+          g?.branch ? names.branch(g.branch) : "",
+        ];
+        return { id: s.id, text: parts.filter(Boolean).join(" ") };
+      });
+      return {
+        name: m,
+        key,
+        displayName: m ? names.machine(m) : "This computer",
+        host: String(coreM?.host ?? "").trim().toLowerCase(),
+        connected: !m || coreM?.state === "connected",
+        layoutReady: !m || layoutInfo?.layout === "ready",
+        loading: loadingFn(m),
+        rebuilt: this.rebuilt(coreM) || Boolean(repair),
+        reconnecting: Boolean(repair),
+        needsLogin: coreM?.state === "needs_login",
+        logoutWarning: coreM?.keeps_running_after_logout === false,
+        state: coreM?.state || (m ? "asleep" : "connected"),
+        spaceCount: mySpaces.length,
+        hasActiveSpace: mySpaces.some((s) => s.active),
+        urgentStatus,
+        urgentCount,
+        searchableSpaces,
+        _rawMachine: coreM,
+      };
+    });
+
+    const aliasGroupLabel = names.hidden()
+      ? (rawLabel) => names.machine(rawLabel)
+      : null;
+
+    // Anti-misclick freeze: while dragging or pressing a row, keep prior structural grouping stable.
+    let view;
+    if ((this.drag || this._mouseDownGuard) && this._frozenPlan) {
+      view = this._frozenPlan;
+    } else {
+      view = buildMachineView({
+        records,
+        prefs,
+        machinesLoaded: this.machinesLoaded,
+        searchQuery: this.searchOpen ? this.searchQuery : "",
+        searchAllMachines: this.searchAllMachines,
+        aliasGroupLabel,
+      });
+      this._frozenPlan = view;
+    }
+
+    const ctx = { top, t, collapsed, searching: view.searching, loadingFn, loadingRowFn, prefs };
+    const items = [];
+    const appendEntry = (entry) => {
+      const res = entry.kind === "group"
+        ? this.renderHostGroupBlock(entry, ctx)
+        : this.renderMachineBlock(entry.machine, { ...ctx, inGroup: false, extraIndent: 0 });
+      if (this.activeAt < 0 && res.activeOffset >= 0) this.activeAt = items.length + res.activeOffset;
+      items.push(...res.items);
+    };
+
+    for (const entry of view.activeEntries) appendEntry(entry);
+
+    if (view.globalIdleEntries.length > 0 && !collapsed) {
+      const open = view.idleDrawerOpen;
+      const drawerHead = h_flex()
+        .id("machines-idle-drawer")
+        .mt(4)
+        .h(26)
+        .flex_none()
+        .px(8)
+        .gap(6)
+        .items_center()
+        .rounded(7)
+        .text_size(11.5)
+        .text_color(t.dim)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.muted))
         .on_click((_e, cx) => {
-          if (collapsed && login) { run("app.settings", { section: "machines" }); return; }
-          folded ? this.folded.delete(m) : this.folded.add(m);
-          localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+          const pr = this.prefs();
+          this.savePrefs({ ...pr, idleDrawerOpen: !open });
           cx.notify();
         })
-        .when(machine?.keeps_running_after_logout === false, el => el.child(div().id(`machine-logout-${m}`)
-          .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
-          .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))
-        .when(!collapsed, el => el.child(icon))
-        .when(collapsed, el => el.child(div().relative().flex_none().child(icon).when(Boolean(m), el => el.child(badge))))
-        .when(!collapsed, el => el.child(div().flex_1().truncate().child(shownM ?? "This computer"))
-          .when(!connected && !rebuilt && !login, el => el.child(div().flex_none().child((machine?.state ?? "asleep").replace(/_/g, " "))))
-          .when(rebuilt, el => el.child(h_flex().flex_none().gap(3).items_center()
-            .child(div().max_w(140).truncate().child(repair?.error || "rebuilt ·"))
-            .child(div().id(`machine-connect-${m}`).text_color(repair?.error ? t.blocked : t.muted)
-              .hover(s => s.text_color(t.foreground))
-              .tooltip(repair?.error || "This machine was rebuilt or replaced. Click to connect to the new one.")
-              .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
-              .child(repair?.busy ? "Connecting…" : "Connect"))))
-          .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); }).child("+")))
-          .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
-          .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
-      const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
-        .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
-        .on_click(() => run("space.new", { machine: m ?? "" }))
-        .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${shownM ?? "this computer"}`)
-          .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
-            .child(svg("mods/workspace-chrome/plus.svg").size(10))))
-        .when(!collapsed, el => el.child(svg("mods/workspace-chrome/plus.svg").size(12)).child("New space there"));
-      if (!collapsed && rebuilt) { before += 1; return [head]; }
-      const cell = collapsed ? railCell : (el) => el;
-      const guidance = !collapsed && login ? [v_flex().px(8).pb(6).gap(3).flex_none()
-        .child(div().text_size(11).text_color(t.blocked).child("needs a login: run"))
-        .child(h_flex().gap(5).items_center()
-          .child(div().flex_1().min_w(0).truncate().tooltip(shownLogin).text_size(11).text_color(t.muted).child(shownLogin))
-          .child(div().id(`machine-login-copy-${m}`).flex_none().px(5).py(2).rounded(4)
-            .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover))
-            .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
-            .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(p => p.el) : [loading(m) ? loadingRow(m) : cell(empty)])];
-      const first = folded ? -1 : mine.findIndex(p => p.reveal);
-      if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
-      before += items.length;
-      return items;
-    });
+        .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
+        .child(div().flex_1().truncate().child(`其他设备 (${view.globalIdleMachineCount})`));
+      items.push(drawerHead);
+      if (open) {
+        for (const entry of view.globalIdleEntries) appendEntry(entry);
+      }
+    } else if (view.globalIdleEntries.length > 0 && collapsed) {
+      // Narrow rail keeps compact icon access to idle machines too.
+      for (const entry of view.globalIdleEntries) appendEntry(entry);
+    }
+
+    if (view.searching && items.length === 0 && !collapsed) {
+      items.push(div().px(12).py(10).text_size(11.5).text_color(t.dim).child("没有匹配的设备或 Space"));
+    }
+
+    return { items, view };
   }
 
   // Only what's unusual, after the name: "herdr \u00b7 spike \u21912 \u21931". The repo or
@@ -971,13 +1421,13 @@ export default class Spaces extends View {
   // A folder's header: click folds, drag reorders it, a space dropped on it goes in (on its top
   // edge: before it). Folded, it speaks for its spaces: how many, and a dot when one needs you.
   // Hovered (and nothing dragged), a + makes a new space in it.
-  folderRow(f, inside, t, collapsed) {
+  folderRow(f, inside, t, collapsed, extraIndent = 0) {
     const d = this.drag, o = this.over;
     const aimed = o?.on === "folder" && o.id === f.id;
     const into = aimed && o.pos === "into";
     const urgent = f.folded ? ["blocked", "done"].find((s) => inside.some((w) => w.status === s)) : null;
     const active = f.folded && inside.some((w) => w.active);
-    const toggle = () => this.change((m) => model.setFolded(m, f.id, !f.folded));
+    const toggle = () => this.change((m) => model.setFolded(m, f.id, !(f._realFolded ?? f.folded)));
     const open = () => this.menu("folder", { id: f.id });
     const label = this.fakeFolders?.get(f.id) ?? f.name; // hide names
     if (collapsed)
@@ -1001,7 +1451,8 @@ export default class Spaces extends View {
       .id(`folder-${f.id}`)
       .h(28)
       .flex_none()
-      .px(8)
+      .pl(8 + extraIndent)
+      .pr(8)
       .gap(9)
       .items_center()
       .rounded(7)
@@ -1057,7 +1508,7 @@ export default class Spaces extends View {
   }
 
   // An open folder with nothing in it: somewhere to drop the first space.
-  emptyRow(f, t) {
+  emptyRow(f, t, extraIndent = 0) {
     const o = this.over;
     const aimed = o?.on === "folder" && o.id === f.id;
     return h_flex()
@@ -1065,7 +1516,7 @@ export default class Spaces extends View {
       .id(`folder-empty-${f.id}`)
       .h(24)
       .flex_none()
-      .pl(8 + INDENT + 27)
+      .pl(8 + extraIndent + INDENT + 27)
       .pr(8)
       .items_center()
       .rounded(7)
@@ -1108,7 +1559,7 @@ export default class Spaces extends View {
     const on = w.active;
     const d = this.drag, o = this.over;
     const aimed = o?.on === "space" && o.id === at.node;
-    const inset = at.folder ? INDENT : 0;
+    const inset = (at.extraIndent || 0) + (at.folder ? INDENT : 0);
     const letters = lettersOn();
     const fill = markFill(t, (shared("space.colors") ?? {})[w.id], letters);
     const own = this.stackMap[w.id] ?? [];
@@ -1156,7 +1607,12 @@ export default class Spaces extends View {
         } else if (!d.fixed && d.id !== at.node) next = { on: "space", id: at.node, folder: at.folder, pos };
         this.aim(next, cx);
       })
-      .on_mouse_up("left", (_e, cx) => this.release(cx, (d) => { if (d.row === w.id) run("space.select", { id: w.id }); }))
+      .on_mouse_up("left", (_e, cx) => this.release(cx, (d) => {
+        if (d.row === w.id) {
+          if (this.searchOpen) this.searchSelectedSpace = true;
+          run("space.select", { id: w.id });
+        }
+      }))
       .on_mouse_down("right", () => this.menu("space", { id: w.id, git: g ? (g.linked ? "linked" : "main") : null, folder: g?.top || w.folder || null, branch: g?.branch || null, nested: Boolean(tree), kids: tree ? [] : at.kids, open: this.project(w, g), stacks: own.map((s) => ({ ...s, acting: this.acting[s.id] ?? null })), on: w.machine ?? null, local: !w.machine }))
       .child(
         h_flex()
@@ -1415,31 +1871,120 @@ export default class Spaces extends View {
         this.runStacks(r.op, r.stacks, r.on ?? null, cx);
       });
     }
+    // Deferred one-shot fold command from right-click menu.
+    if (shared(FOLD_CMD_KEY) && !this._foldCmdScheduled) {
+      this._foldCmdScheduled = true;
+      cx.spawn(async (cx) => {
+        await cx.sleep(0);
+        this._foldCmdScheduled = false;
+        const req = shared(FOLD_CMD_KEY);
+        if (!req) return;
+        setShared(FOLD_CMD_KEY, null);
+        if (Date.now() - (req.at || 0) < 10000) this.applyFoldCmd(req);
+        cx.notify();
+      });
+    }
     const t = theme();
     const root = layout();
     const sbWidth = find(root, "sidebar")?.size?.px ?? Infinity;
     const collapsed = sbWidth < 160;
     const sp = spaces();
     this.assignColors(sp);
+
+    // Cross-machine active-space jump: automatically clear Focus so user sees the newly focused target machine.
+    const activeSpaceObj = sp.find((p) => p.active) ?? null;
+    const focusSync = resolveFocusSyncOnSpaceChange({
+      focusedMachine: this.prefs().focusedMachine,
+      activeSpace: activeSpaceObj,
+      lastActiveSpaceId: this._lastActiveSpaceId,
+    });
+    this._lastActiveSpaceId = activeSpaceObj?.id ?? null;
+    if (focusSync && !this._focusSyncScheduled) {
+      this._focusSyncScheduled = true;
+      cx.spawn(async (cx) => {
+        await cx.sleep(0);
+        this._focusSyncScheduled = false;
+        this.savePrefs(setFocusedMachine(this.prefs(), null));
+        cx.notify();
+      });
+    }
+
     const navStrip = this.globalNav(t, sbWidth, root, sp);
-    const list = this.grouped(t, collapsed);
+    const { items: list, view } = this.grouped(t, collapsed);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
-    const active = sp.find(p => p.active)?.id;
+    const active = activeSpaceObj?.id;
     if (active !== this.revealed || this.activeAt !== this.revealedAt) {
       this.revealed = active;
       this.revealedAt = this.activeAt;
       if (this.activeAt >= 0) this.scroll.scroll_to_item(this.activeAt);
     }
-    // Sheet-side's heading: "Spaces", then this mod's New folder, then New space.
+
+    const targetMachine = here();
+    const focusedView = !collapsed ? view?.focused : null;
+    const otherUrg = view?.otherMachinesUrgentCount ?? 0;
+    const otherUrgTone = view?.otherMachinesUrgentStatus === "blocked" ? t.blocked : t.done;
+
+    // Sheet-side's heading: "Spaces", plus ONLY 1 new permanent button (🔍 Search), then New folder, then New space.
     return v_flex().size_full().min_h(0).text_size(13)
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key !== "escape") return;
+        const act = resolveEscapeAction({ searchOpen: this.searchOpen, focusedMachine: this.prefs().focusedMachine });
+        if (act === "close-search") {
+          cx.stop_propagation();
+          this.closeSearch(cx);
+        } else if (act === "exit-focus") {
+          cx.stop_propagation();
+          this.savePrefs(setFocusedMachine(this.prefs(), null));
+          cx.notify();
+        }
+      })
       .when(Boolean(navStrip), (el) => el.child(navStrip))
       .child(h_flex().id("spaces-head").h(30).flex_none().mt(1).mx(collapsed ? 0 : 8).px(collapsed ? 0 : 8).items_center().justify_between()
         .text_size(11.5).font_medium().text_color(t.dim)
         .on_mouse_down("right", () => this.menu("root"))
-        .when(collapsed, el => el.justify_center())
-        .when(!collapsed, el => el.child(div().flex_1().child("Spaces"))
-          .child(this.button(t, "folder-new", "folder-plus", "New folder", () => naming({ title: "New folder", on: here() }))))
-        .child(this.button(t, "space-new", "plus", "New space", () => run("space.new"))))
+        .when(collapsed, (el) => el.justify_center())
+        .when(!collapsed, (el) => el
+          .child(div().flex_1().child("Spaces"))
+          .child(this.button(t, "spaces-search-toggle", "search", this.searchOpen ? "关闭搜索 (Esc)" : "搜索设备、Space 或分支", (_e, cx) => this.openSearch(cx))
+            .when(this.searchOpen, (b) => b.bg(t.selected).text_color(t.foreground)))
+          .child(this.button(t, "folder-new", "folder-plus", targetMachine ? `New folder on ${names.machine(targetMachine)}` : "New folder", () => naming({ title: targetMachine ? `New folder on ${names.machine(targetMachine)}` : "New folder", on: targetMachine }))))
+        .child(this.button(t, "space-new", "plus", targetMachine ? `New space on ${names.machine(targetMachine)}` : "New space", () => run("space.new", { machine: targetMachine ?? "" }))))
+      .when(Boolean(focusedView), (el) => el.child(
+        h_flex().id("spaces-focus-bar").h(26).flex_none().mx(8).mb(2).px(7).gap(6).items_center().rounded(7)
+          .bg(t.raised).border_1().border_color(t.border).text_size(11)
+          .child(h_flex().id("spaces-focus-back").gap(3).flex_none().items_center().cursor_pointer()
+            .text_color(t.muted).hover((s) => s.text_color(t.foreground)).tooltip("返回全部设备 (Esc)")
+            .on_click((_e, cx) => { this.savePrefs(setFocusedMachine(this.prefs(), null)); cx.notify(); })
+            .child(svg("mods/workspace-chrome/chevron-left.svg").size(12).flex_none())
+            .child("全部"))
+          .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(focusedView.displayName))
+          .when(otherUrg > 0, (x) => x.child(
+            h_flex().id("spaces-focus-other-urg").h(16).px(5).flex_none().items_center().rounded(4).cursor_pointer()
+              .bg(tint(otherUrgTone, "24")).text_size(10).font_semibold().text_color(otherUrgTone)
+              .tooltip("其他设备有待处理 Agent，点击查看全部设备")
+              .on_click((_e, cx) => { this.savePrefs(setFocusedMachine(this.prefs(), null)); cx.notify(); })
+              .child(`其他 ${otherUrg}!`),
+          )),
+      ))
+      .when(!collapsed && this.searchOpen, (el) => el.child(
+        h_flex().id("spaces-search-row").h(28).flex_none().mx(8).mb(3).px(6).gap(4).items_center().rounded(7)
+          .bg(t.background).border_1().border_color(t.input)
+          .child(svg("mods/workspace-chrome/search.svg").size(12).flex_none().text_color(t.dim))
+          .child(Input.new(this.searchInput).flex_1().min_w(0).h(22).text_size(12).text_color(t.foreground))
+          .when(Boolean(focusedView), (x) => x.child(
+            div().id("spaces-search-scope").flex_none().px(5).py(1).rounded(4).cursor_pointer().text_size(10.5)
+              .when(this.searchAllMachines, (b) => b.bg(t.selected).text_color(t.foreground))
+              .when(!this.searchAllMachines, (b) => b.bg(t.raised).text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+              .tooltip(this.searchAllMachines ? "当前搜索全部设备，点击切回仅当前聚焦设备" : "点击扩展到搜索全部设备")
+              .on_click((_e, cx) => { this.searchAllMachines = !this.searchAllMachines; cx.notify(); })
+              .child(this.searchAllMachines ? "全部" : "本机"),
+          ))
+          .child(h_flex().id("spaces-search-clear").size(18).flex_none().items_center().justify_center().rounded(4)
+            .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip("关闭搜索 (Esc)")
+            .on_click((_e, cx) => this.closeSearch(cx))
+            .child(svg("mods/workspace-chrome/x.svg").size(11))),
+      ))
       .child(v_flex().id("spaces-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(4).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
         .on_size_change((size, cx) => {
@@ -1449,8 +1994,8 @@ export default class Spaces extends View {
         })
         // A drag ends where the button goes up, or when the pointer leaves the list: a release
         // elsewhere never reaches it, and must not turn the next one here into a drop.
-        .on_hover((hovered, cx) => { if (!hovered && this.drag) { this.drag = null; this.over = null; cx.notify(); } })
-        .on_mouse_up("left", (_e, cx) => { this.drag = null; this.over = null; cx.notify(); })
+        .on_hover((hovered, cx) => { if (!hovered && (this.drag || this._mouseDownGuard)) { this.drag = null; this.over = null; this._mouseDownGuard = false; cx.notify(); } })
+        .on_mouse_up("left", (_e, cx) => { this.drag = null; this.over = null; this._mouseDownGuard = false; cx.notify(); })
         .children([...list, this.tail(t)]));
   }
 }

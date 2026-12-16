@@ -1,0 +1,628 @@
+#!/usr/bin/env node
+// Cross-platform In-Place Session Restart worker for Herdr pane-names / session-manager.
+//
+// Actions:
+// - "preflight":             fresh `hc get` + 3-tier recoverability & confirmation classification
+// - "restart-shell-wrapped": 8-stage verified in-place restart on a shell-wrapped PTY (never closes tab/pane,
+//                            preserves original `keep` flag via ensureKeep=false, aborts on TOCTOU state change,
+//                            verifies old process exit + new process/agent/sessionId readback + settle check)
+// - "retry-launch":          safe 1-shot retry when terminal is already sitting at shell after a failed launch
+// - "lock-acquire" / "lock-release": atomic cross-process restart lock management for Direct-Exec fallback
+//
+// Usage: node session-restart.mjs <lockFilePath> <action> <payloadFilePath>
+
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import {
+  isConfirmedShell,
+  isLiveBackAtShell,
+  parseResumeFromScreen,
+} from "./core.js";
+import {
+  HC_CALLER_ENV_KEYS,
+  readJsonSafe,
+  sanitizeHcEnv,
+  terminateAgentTerminal,
+  writeJsonAtomic,
+} from "./session-suspend.mjs";
+import {
+  buildPreservedRestartArgv,
+  buildShellResetCommand,
+  buildShellRestartCommand,
+  classifyRestartPreflight,
+  detectTargetShell,
+  encodePiSessionDirName,
+  inferCanonicalAgent,
+  normalizeBinName,
+  redactCommandForLog,
+  verifyRestartedSession,
+} from "./restart-core.js";
+
+const execFileAsync = promisify(execFile);
+const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
+const HC_STRIP_KEYS = ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"];
+
+function buildSafeEnv(homeDir = os.homedir(), baseEnv = process.env) {
+  const dirs = process.platform === "win32"
+    ? [
+      path.join(homeDir, "AppData", "Local", "Programs", "herdr-core"),
+      path.join(homeDir, "AppData", "Local", "Programs", "nodejs"),
+      path.join(homeDir, ".cargo", "bin"),
+      path.join(homeDir, ".local", "bin"),
+    ]
+    : [
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      `${homeDir}/.cargo/bin`,
+      `${homeDir}/.local/bin`,
+      "/usr/bin",
+      "/bin",
+    ];
+  const extra = dirs.join(path.delimiter);
+  const cur = baseEnv?.PATH || baseEnv?.Path || "";
+  const cleaned = sanitizeHcEnv({ ...baseEnv, PATH: cur ? `${cur}${path.delimiter}${extra}` : extra });
+  for (const k of [...HC_CALLER_ENV_KEYS, ...HC_STRIP_KEYS]) delete cleaned[k];
+  return cleaned;
+}
+
+function resolveBin(bin, mockBinDir = process.env.HERDR_RESTART_MOCK_BIN_DIR || "") {
+  if (!mockBinDir) return bin;
+  const candidate = path.join(mockBinDir, bin);
+  if (!fs.existsSync(candidate)) {
+    throw new Error(`HERDR_RESTART_MOCK_BIN_DIR refused unmocked binary: ${bin}`);
+  }
+  return candidate;
+}
+
+function makeHcRunner({ hcBin = "hc", env, mockBinDir = "" }) {
+  const bin = resolveBin(hcBin, mockBinDir);
+  const hcExec = async (args, timeoutMs = 4500) => {
+    try {
+      const { stdout, stderr } = await execFileAsync(bin, args, {
+        encoding: "utf8",
+        timeout: timeoutMs,
+        env,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+      });
+      return { code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
+    } catch (e) {
+      return {
+        code: typeof e?.code === "number" ? e.code : (e?.code === "ENOENT" ? 127 : 1),
+        stdout: String(e?.stdout ?? ""),
+        stderr: String(e?.stderr ?? e?.message ?? ""),
+      };
+    }
+  };
+  const hcGet = async (addr) => {
+    const r = await hcExec(["get", addr, "--json"], 4000);
+    if (r.code !== 0) {
+      try {
+        if (JSON.parse(r.stderr)?.error?.kind === "not_found") return { state: "missing" };
+      } catch {}
+      return null;
+    }
+    try { return JSON.parse(r.stdout); } catch { return null; }
+  };
+  const hcRead = async (addr, lines = 45) => {
+    const r = await hcExec(["read", addr, "--lines", String(lines)], 4000);
+    return r.code === 0 ? r.stdout : "";
+  };
+  return { hcExec, hcGet, hcRead };
+}
+
+export function readLockFile(lockPath, now = Date.now()) {
+  const raw = readJsonSafe(lockPath, null);
+  const locks = {};
+  if (raw && typeof raw.locks === "object" && raw.locks) {
+    for (const [addr, entry] of Object.entries(raw.locks)) {
+      if (!addr || !entry || typeof entry !== "object" || !entry.token) continue;
+      const exp = Number(entry.expiresAt);
+      if (Number.isFinite(exp) && exp <= now) continue;
+      locks[addr] = entry;
+    }
+  }
+  return { v: 1, locks };
+}
+
+export function acquireRestartLock(lockPath, { address, token, mode = "resume", machine = "", agent = "", ttlMs = 120000, now = Date.now() }) {
+  if (!lockPath || !address || !token) return { ok: false, code: "invalid-lock-args", reason: "锁参数无效" };
+  try {
+    const store = readLockFile(lockPath, now);
+    const existing = store.locks[address];
+    if (existing && existing.token !== token) {
+      return { ok: false, code: "already-locked", reason: "该终端已在重启流程中，请稍候" };
+    }
+    store.locks[address] = {
+      address,
+      token,
+      mode,
+      machine,
+      agent,
+      startedAt: now,
+      expiresAt: now + Math.max(5000, Number(ttlMs) || 120000),
+    };
+    writeJsonAtomic(lockPath, store);
+    return { ok: true, code: "acquired", lock: store.locks[address] };
+  } catch (e) {
+    return { ok: false, code: "lock-write-failed", reason: `重启锁持久化失败: ${String(e?.message ?? e)}` };
+  }
+}
+
+export function releaseRestartLock(lockPath, { address, token, now = Date.now() }) {
+  if (!lockPath || !address) return { ok: true };
+  try {
+    const store = readLockFile(lockPath, now);
+    const existing = store.locks[address];
+    if (existing && (!token || existing.token === token)) {
+      delete store.locks[address];
+      writeJsonAtomic(lockPath, store);
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+}
+
+async function waitForRestartReadback(hcGet, expected, { maxAttempts = 20, pollMs = 300, settleVerifyMs = 450 } = {}) {
+  let lastCheck = { ok: false, code: "timeout", reason: "等待新进程启动超时" };
+  for (let i = 0; i < maxAttempts; i++) {
+    await sleep(pollMs);
+    const cur = await hcGet(expected.address);
+    const chk = verifyRestartedSession(cur, expected);
+    if (chk.ok) {
+      // Stability settle check: confirm CLI did not immediately crash back to shell (e.g. bad flag/auth error).
+      if (settleVerifyMs > 0) {
+        await sleep(settleVerifyMs);
+        const settled = await hcGet(expected.address);
+        const chk2 = verifyRestartedSession(settled, expected);
+        if (!chk2.ok) {
+          return { ok: false, code: "crashed-after-launch", reason: `新会话启动后立即退出（${chk2.reason}）`, lastInfo: settled };
+        }
+        return { ok: true, verified: true, newFgPid: chk2.newFgPid, agent: chk2.agent, lastInfo: settled };
+      }
+      return { ok: true, verified: true, newFgPid: chk.newFgPid, agent: chk.agent, lastInfo: cur };
+    }
+    lastCheck = chk;
+  }
+  return { ok: false, verified: false, code: lastCheck.code || "verify-timeout", reason: lastCheck.reason || "重启后未能确认目标会话恢复" };
+}
+
+/**
+ * Resolve an exact local Pi session ID from `~/.pi/agent/sessions/--<encoded-cwd>--/*.jsonl`
+ * before exiting, so fresh-launched Pi terminals upgrade to Tier A 1-click resume (`pi --session <id>`).
+ * Conservative matching: prefers a session whose header timestamp is within +-120s of terminal `created_ms`,
+ * or (if the user created a newer session via `/new` after terminal launch) the newest session created after
+ * `created_ms - 5000`; falls back to the sole file only if there is exactly 1 session file in that directory.
+ */
+export function resolvePiSessionIdFromDisk({ cwd = "", createdMs = 0, homeDir = os.homedir(), sessionDir = "" } = {}) {
+  const encoded = encodePiSessionDirName(cwd);
+  if (!encoded) return "";
+  const baseDir = sessionDir || process.env.PI_CODING_AGENT_SESSION_DIR || path.join(homeDir, ".pi", "agent", "sessions");
+  const dirPath = path.join(baseDir, encoded);
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath).filter((f) => f.endsWith(".jsonl"));
+  } catch {
+    return "";
+  }
+  if (!entries.length) return "";
+  const candidates = [];
+  for (const name of entries) {
+    const full = path.join(dirPath, name);
+    try {
+      const fd = fs.openSync(full, "r");
+      const buf = Buffer.alloc(1024);
+      const n = fs.readSync(fd, buf, 0, 1024, 0);
+      fs.closeSync(fd);
+      const firstLine = buf.subarray(0, n).toString("utf8").split("\n")[0]?.trim();
+      if (!firstLine) continue;
+      const meta = JSON.parse(firstLine);
+      if (meta?.type !== "session" || typeof meta.id !== "string" || !meta.id.trim()) continue;
+      const st = fs.statSync(full);
+      const parsedTs = meta.timestamp ? Date.parse(meta.timestamp) : NaN;
+      const ts = Number.isFinite(parsedTs) ? parsedTs : (st.birthtimeMs || st.mtimeMs || 0);
+      candidates.push({ id: meta.id.trim(), ts, mtimeMs: st.mtimeMs || ts });
+    } catch {}
+  }
+  if (!candidates.length) return "";
+  const created = Number(createdMs) || 0;
+  if (created > 0) {
+    // 1) Exact launch-time match (+-120s of terminal creation)
+    const near = candidates
+      .map((c) => ({ ...c, delta: Math.abs(c.ts - created) }))
+      .filter((c) => c.delta <= 120_000)
+      .sort((a, b) => a.delta - b.delta);
+    if (near.length) return near[0].id;
+    // 2) Session created inside this live terminal after launch (e.g. `/new`)
+    const after = candidates
+      .filter((c) => c.ts >= created - 5000)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    if (after.length) return after[0].id;
+  }
+  // 3) Unambiguous sole session in this workspace
+  if (candidates.length === 1) return candidates[0].id;
+  return "";
+}
+
+export async function runPreflightAction({
+  lockPath,
+  payload = {},
+  hcBin = "hc",
+  homeDir = os.homedir(),
+  env = null,
+  mockBinDir = process.env.HERDR_RESTART_MOCK_BIN_DIR || "",
+} = {}) {
+  const addr = String(payload.address ?? "").trim();
+  if (!addr) return { ok: false, allowed: false, code: "missing-address", reason: "缺少终端地址" };
+  const runEnv = sanitizeHcEnv(env || buildSafeEnv(homeDir));
+  const { hcGet, hcRead } = makeHcRunner({ hcBin, env: runEnv, mockBinDir });
+  const locks = readLockFile(lockPath).locks;
+  if (locks[addr]) {
+    return { ok: true, allowed: false, code: "already-restarting", reason: "该会话正在重启中，请稍候" };
+  }
+  const info = await hcGet(addr);
+  // Note: Herdr `hc get --json` returns `info.screen: "exact"` (screen accuracy enum, NOT text!).
+  // Only treat `info.screen` as pre-supplied text when it contains newlines; otherwise read via `hc read`.
+  const inlineScreen = typeof info?.screen === "string" && info.screen.includes("\n") ? info.screen : "";
+  const screenText = inlineScreen || (info?.state === "live" ? await hcRead(addr, 60) : "");
+  let exactSessionId = String(payload.exactSessionId || "").trim();
+  if (!exactSessionId && info?.state === "live" && !addr.includes("/") && inferCanonicalAgent(info) === "pi") {
+    exactSessionId = resolvePiSessionIdFromDisk({
+      cwd: info?.foreground?.cwd || info?.cwd || payload.cwd || "",
+      createdMs: info?.created_ms || 0,
+      homeDir,
+    });
+  }
+  const verdict = classifyRestartPreflight({
+    termInfo: info,
+    machineConnected: payload.machineConnected !== false,
+    isRestarting: false,
+    requestedMode: payload.requestedMode || "resume",
+    exactSessionId,
+    screenText,
+  });
+  return {
+    ok: true,
+    ...verdict,
+    cwd: info?.foreground?.cwd || info?.cwd || payload.cwd || "",
+  };
+}
+
+export async function runShellWrappedRestart({
+  lockPath,
+  payload = {},
+  hcBin = "hc",
+  homeDir = os.homedir(),
+  env = null,
+  mockBinDir = process.env.HERDR_RESTART_MOCK_BIN_DIR || "",
+  allowSignals = true,
+  killFn = process.kill,
+} = {}) {
+  const addr = String(payload.address ?? "").trim();
+  const token = String(payload.token || `rst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`);
+  const requestedMode = payload.mode || "resume"; // "resume" | "fresh" | "shell-reset"
+  const timings = payload.timings && typeof payload.timings === "object" ? payload.timings : {};
+  const runEnv = sanitizeHcEnv(env || buildSafeEnv(homeDir));
+  const { hcExec, hcGet, hcRead } = makeHcRunner({ hcBin, env: runEnv, mockBinDir });
+
+  // Stage 1: Acquire cross-process atomic lock BEFORE any destructive step (abort if disk write fails!).
+  const lockRes = acquireRestartLock(lockPath, {
+    address: addr,
+    token,
+    mode: requestedMode,
+    machine: String(payload.machine || ""),
+    agent: String(payload.agent || ""),
+    ttlMs: payload.ttlMs || 120000,
+  });
+  if (!lockRes.ok) {
+    return { ok: false, verified: false, code: lockRes.code, reason: lockRes.reason, shellAlive: false };
+  }
+
+  try {
+    // Stage 2: Fresh `hc get` pre-exit verification
+    const info = await hcGet(addr);
+    if (!info || info.state !== "live") {
+      return { ok: false, verified: false, code: "not-live", reason: "目标终端未运行或已关闭", shellAlive: false };
+    }
+    const shellKind = detectTargetShell(info);
+    if (shellKind === "none") {
+      return { ok: false, verified: false, code: "not-shell-wrapped", reason: "该终端为 Direct-Exec 裸进程，需走兼容路径", shellAlive: false };
+    }
+
+    // Pure Shell Reset path
+    if (requestedMode === "shell-reset") {
+      if (!isConfirmedShell(info) && !isLiveBackAtShell(info)) {
+        return { ok: false, verified: false, code: "shell-busy", reason: "终端前台正在运行程序，已中止重置 Shell", shellAlive: true };
+      }
+      const resetCmd = buildShellResetCommand(shellKind);
+      const sendRes = await hcExec(["send", "--force", addr, resetCmd], 5000);
+      if (sendRes.code !== 0) {
+        return { ok: false, verified: false, code: "send-failed", reason: sendRes.stderr.trim() || "发送清屏命令失败", shellAlive: true };
+      }
+      return { ok: true, verified: true, mode: "shell-reset", shellAlive: true, code: "ok", reason: "" };
+    }
+
+    const expectedFgPid = payload.expectedFgPid || info.foreground?.pid || info.pid || null;
+    const expectedFgName = normalizeBinName(payload.expectedFgName || info.foreground?.name || "");
+    const expectedSessionId = String(payload.sessionId || "").trim();
+    const fgArgv = Array.isArray(info.foreground?.argv) && info.foreground.argv.length
+      ? info.foreground.argv
+      : (Array.isArray(payload.fgArgv) ? payload.fgArgv : []);
+    const targetDir = info.foreground?.cwd || payload.cwd || info.cwd || "";
+    const shellCwd = info.cwd || "";
+
+    // Verify confirmed process identity before touching keys (cross-platform: strips .exe/.cmd)
+    const livePid = info.foreground?.pid || info.pid || null;
+    const liveName = normalizeBinName(info.foreground?.name || "");
+    if (expectedFgPid && livePid && livePid !== expectedFgPid) {
+      return { ok: false, verified: false, code: "process-changed", reason: "检测到前台进程已变化，已安全取消重启", shellAlive: true };
+    }
+    if (expectedFgName && liveName && liveName !== expectedFgName) {
+      return { ok: false, verified: false, code: "process-changed", reason: "检测到前台程序已变化，已安全取消重启", shellAlive: true };
+    }
+
+    // Stage 3 & 4: Terminate ONLY foreground agent with `ensureKeep: false` + TOCTOU state-escalation guard!
+    const termRes = await terminateAgentTerminal(
+      {
+        address: addr,
+        fgPid: expectedFgPid,
+        fgName: expectedFgName,
+        preResume: expectedSessionId ? { sessionId: expectedSessionId } : null,
+      },
+      {
+        hcExec,
+        hcGet,
+        hcRead,
+        timings,
+        allowSignals,
+        killFn,
+        ensureKeep: false, // NEVER mutate user's original `keep` flag!
+        abortIfEscalatedFromIdle: Boolean(payload.abortIfEscalatedFromIdle),
+        expectedSessionId,
+        allowExplicitProcess: true, // Preflight + inferCanonicalAgent already verified exact Node/npm/native Agent process!
+      },
+    );
+
+    if (termRes.status === "aborted-became-busy") {
+      return { ok: false, verified: false, code: "became-busy", reason: "检测到会话在退出前进入忙碌/等待状态，已中止重启，请重新确认", shellAlive: true, abortedBeforeExit: true };
+    }
+    if (termRes.status === "aborted-process-changed" || termRes.status === "aborted-session-changed") {
+      return { ok: false, verified: false, code: termRes.method || "state-changed", reason: "检测到前台进程或会话已变化，已安全中止重启", shellAlive: true, abortedBeforeExit: true };
+    }
+    if (!termRes.exited || !termRes.shellAlive) {
+      return {
+        ok: false,
+        verified: false,
+        code: termRes.exited ? "shell-exited" : "exit-failed",
+        reason: termRes.exited ? "外层 Shell 已关闭，无法原位恢复" : `等待旧 Agent 退出失败（${termRes.method || "timeout"}）`,
+        shellAlive: Boolean(termRes.shellAlive),
+      };
+    }
+
+    // Stage 5: Finalize exact Session ID & preserved launch argv (NEVER silently fall back to Fresh!)
+    let finalSessionId = expectedSessionId;
+    if (requestedMode === "resume" && !finalSessionId) {
+      const fromScreen = parseResumeFromScreen(termRes.screen || "");
+      if (fromScreen?.sessionId) {
+        finalSessionId = fromScreen.sessionId;
+      } else {
+        return {
+          ok: false,
+          verified: false,
+          code: "exit-id-missing",
+          reason: "已安全退出旧进程，但退出输出未捕获到精确 Session ID；已停留在当前 Shell，禁止静默覆盖为新会话",
+          shellAlive: true,
+          retryAvailable: false,
+        };
+      }
+    }
+
+    const launchArgv = buildPreservedRestartArgv({
+      fgArgv,
+      agent: payload.agent || "",
+      sessionId: finalSessionId,
+      mode: requestedMode,
+      fallbackResumeArgv: Array.isArray(payload.targetArgv) ? payload.targetArgv : [],
+    });
+    if (!launchArgv.length) {
+      return {
+        ok: false,
+        verified: false,
+        code: "empty-launch-argv",
+        reason: "未能构造有效的原位启动命令，已停留在当前 Shell",
+        shellAlive: true,
+        retryAvailable: false,
+      };
+    }
+
+    // Stage 6: Build target-shell-specific clear + cd + launch command and send ONCE
+    const postExitInfo = await hcGet(addr);
+    const launchCmd = buildShellRestartCommand(launchArgv, {
+      shellKind,
+      targetDir,
+      currentCwd: postExitInfo?.cwd || shellCwd,
+      clearScreen: true,
+    });
+    if (!launchCmd) {
+      return { ok: false, verified: false, code: "empty-command", reason: "恢复命令为空", shellAlive: true };
+    }
+
+    const sendRes = await hcExec(["send", "--force", addr, launchCmd], 6000);
+    if (sendRes.code !== 0) {
+      return {
+        ok: false,
+        verified: false,
+        code: "send-failed",
+        reason: sendRes.stderr.trim() || "发送恢复命令失败",
+        shellAlive: true,
+        retryAvailable: true,
+        retrySpec: { address: addr, machine: payload.machine || "", agent: payload.agent || "", mode: requestedMode, sessionId: finalSessionId, launchCmd, oldFgPid: expectedFgPid },
+        safeCommandPreview: redactCommandForLog(launchCmd),
+      };
+    }
+
+    // Stage 7: Multi-dimensional readback verification + stability settle check
+    const readback = await waitForRestartReadback(
+      hcGet,
+      {
+        address: addr,
+        machine: payload.machine || "",
+        agent: payload.agent || "",
+        mode: requestedMode,
+        sessionId: finalSessionId,
+        oldFgPid: expectedFgPid,
+      },
+      {
+        maxAttempts: timings.verifyAttempts ?? 30,
+        pollMs: timings.verifyPollMs ?? 300,
+        settleVerifyMs: timings.settleVerifyMs ?? 450,
+      },
+    );
+
+    if (!readback.ok) {
+      const afterFail = await hcGet(addr);
+      const stillAtShell = Boolean(afterFail?.state === "live" && (isConfirmedShell(afterFail) || isLiveBackAtShell(afterFail)));
+      return {
+        ok: false,
+        verified: false,
+        code: readback.code,
+        reason: readback.reason,
+        shellAlive: stillAtShell,
+        retryAvailable: stillAtShell,
+        retrySpec: stillAtShell ? { address: addr, machine: payload.machine || "", agent: payload.agent || "", mode: requestedMode, sessionId: finalSessionId, launchCmd, oldFgPid: expectedFgPid } : null,
+        safeCommandPreview: redactCommandForLog(launchCmd),
+      };
+    }
+
+    return {
+      ok: true,
+      verified: true,
+      mode: requestedMode,
+      sessionId: finalSessionId,
+      agent: readback.agent,
+      newFgPid: readback.newFgPid,
+      shellAlive: true,
+      exitMethod: termRes.method || "",
+      code: "ok",
+      reason: "",
+    };
+  } finally {
+    releaseRestartLock(lockPath, { address: addr, token });
+  }
+}
+
+export async function runRetryLaunchAction({
+  lockPath,
+  payload = {},
+  hcBin = "hc",
+  homeDir = os.homedir(),
+  env = null,
+  mockBinDir = process.env.HERDR_RESTART_MOCK_BIN_DIR || "",
+} = {}) {
+  const addr = String(payload.address ?? "").trim();
+  const explicitCmd = String(payload.launchCmd ?? "").trim();
+  const launchArgv = Array.isArray(payload.launchArgv) ? payload.launchArgv.map(String).filter(Boolean) : [];
+  const token = String(payload.token || `retry-${Date.now().toString(36)}`);
+  const timings = payload.timings && typeof payload.timings === "object" ? payload.timings : {};
+  if (!addr || (!explicitCmd && !launchArgv.length)) return { ok: false, verified: false, code: "invalid-retry", reason: "缺少重试参数" };
+
+  const runEnv = sanitizeHcEnv(env || buildSafeEnv(homeDir));
+  const { hcExec, hcGet } = makeHcRunner({ hcBin, env: runEnv, mockBinDir });
+  const lockRes = acquireRestartLock(lockPath, {
+    address: addr,
+    token,
+    mode: payload.mode || "resume",
+    machine: String(payload.machine || ""),
+    agent: String(payload.agent || ""),
+  });
+  if (!lockRes.ok) return { ok: false, verified: false, code: lockRes.code, reason: lockRes.reason };
+
+  try {
+    const info = await hcGet(addr);
+    if (!info || info.state !== "live") {
+      return { ok: false, verified: false, code: "not-live", reason: "终端已关闭，无法重试" };
+    }
+    if (!isConfirmedShell(info) && !isLiveBackAtShell(info)) {
+      return { ok: false, verified: false, code: "not-at-shell", reason: "终端当前已有前台程序运行，已中止重试恢复" };
+    }
+    const shellKind = detectTargetShell(info);
+    const launchCmd = explicitCmd || buildShellRestartCommand(launchArgv, {
+      shellKind: shellKind === "none" ? "posix" : shellKind,
+      targetDir: payload.cwd || "",
+      currentCwd: info.cwd || "",
+      clearScreen: true,
+    });
+    if (!launchCmd) {
+      return { ok: false, verified: false, code: "empty-command", reason: "未能构造目标 Shell 的启动命令" };
+    }
+    const sendRes = await hcExec(["send", "--force", addr, launchCmd], 6000);
+    if (sendRes.code !== 0) {
+      return { ok: false, verified: false, code: "send-failed", reason: sendRes.stderr.trim() || "重试发送命令失败" };
+    }
+    const readback = await waitForRestartReadback(
+      hcGet,
+      {
+        address: addr,
+        machine: payload.machine || "",
+        agent: payload.agent || "",
+        mode: payload.mode || "resume",
+        sessionId: payload.sessionId || "",
+        oldFgPid: payload.oldFgPid || null,
+      },
+      {
+        maxAttempts: timings.verifyAttempts ?? 30,
+        pollMs: timings.verifyPollMs ?? 300,
+        settleVerifyMs: timings.settleVerifyMs ?? 450,
+      },
+    );
+    return {
+      ok: Boolean(readback.ok),
+      verified: Boolean(readback.verified),
+      code: readback.ok ? "ok" : readback.code,
+      reason: readback.ok ? "" : readback.reason,
+      newFgPid: readback.newFgPid || null,
+      agent: readback.agent || payload.agent || "",
+      sessionId: payload.sessionId || "",
+      mode: payload.mode || "resume",
+    };
+  } finally {
+    releaseRestartLock(lockPath, { address: addr, token });
+  }
+}
+
+async function main() {
+  const [, , lockPath, action, payloadFile] = process.argv;
+  if (!lockPath || !action) {
+    process.stdout.write(JSON.stringify({ ok: false, reason: "usage: session-restart.mjs <lockPath> <action> <payloadFile>" }));
+    process.exit(1);
+  }
+  const payload = payloadFile ? readJsonSafe(payloadFile, {}) : {};
+  let res;
+  if (action === "preflight") {
+    res = await runPreflightAction({ lockPath, payload });
+  } else if (action === "restart-shell-wrapped") {
+    res = await runShellWrappedRestart({ lockPath, payload });
+  } else if (action === "retry-launch") {
+    res = await runRetryLaunchAction({ lockPath, payload });
+  } else if (action === "lock-acquire") {
+    res = acquireRestartLock(lockPath, payload);
+  } else if (action === "lock-release") {
+    res = releaseRestartLock(lockPath, payload);
+  } else {
+    res = { ok: false, code: "unknown-action", reason: `unknown action: ${action}` };
+  }
+  process.stdout.write(JSON.stringify(res));
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  main().catch((e) => {
+    process.stdout.write(JSON.stringify({ ok: false, code: "worker-crash", reason: String(e?.message ?? e) }));
+    process.exit(1);
+  });
+}

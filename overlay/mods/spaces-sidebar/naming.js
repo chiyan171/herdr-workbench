@@ -4,13 +4,15 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, closeOverlay, theme } from "herdr";
+import { props, closeOverlay, theme, shared, setShared } from "herdr";
 import * as model from "./model.js";
+import { PREFS_KEY, normalizePrefs, renameMachineGroup, setMachineCustomGroup } from "./machine-view-core.js";
 
 export default class Naming {
   init(cx) {
-    this.text = props()?.naming?.value ?? "";
-    this.input = InputState.new({ value: this.text, placeholder: "Folder name" });
+    const n = props()?.naming ?? {};
+    this.text = n.value ?? "";
+    this.input = InputState.new({ value: this.text, placeholder: n.placeholder || "Folder name" });
     if (this.text) this.input.set_selected_range({ start: 0, end: this.text.length });
     this.input.on("change", (_e, cx) => { this.text = this.input.value(); cx.notify(); });
     this.input.on("submit", () => this.submit());
@@ -27,6 +29,19 @@ export default class Naming {
     const n = p.naming ?? {};
     const name = model.clean(this.text);
     if (!name) return;
+    if (n.renameGroup) {
+      const next = renameMachineGroup(normalizePrefs(shared(PREFS_KEY)), n.renameGroup, name);
+      setShared(PREFS_KEY, next);
+      closeOverlay(p.overlay);
+      return;
+    }
+    if (n.assignGroup && n.machineKey) {
+      const gid = `g${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      const next = setMachineCustomGroup(normalizePrefs(shared(PREFS_KEY)), n.machineKey, { groupId: gid, name });
+      setShared(PREFS_KEY, next);
+      closeOverlay(p.overlay);
+      return;
+    }
     const m = model.load();
     if (n.folder) model.renameFolder(m, n.folder, name);
     else {
@@ -52,7 +67,7 @@ export default class Naming {
       .hover((s) => s.opacity(0.88)).on_click(action).child(text);
     return v_flex().id("naming").track_focus(this.handle)
       .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(p.overlay); cx.stop_propagation(); } })
-      .w_full().min_h(0).p(18).bg(t.popover).text_color(t.foreground)
+      .w_full().min_h(0).p(18).rounded(10).bg(t.popover).text_color(t.foreground)
       .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().child(n.title ?? "Folder"))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
       .child(div().pt(16).pb(7).text_size(11.5).text_color(t.dim).child("Name"))

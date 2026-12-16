@@ -18,6 +18,12 @@ import * as opening from "./open.js";
 import * as external from "./external-apps.js";
 import * as stacks from "./stacks.js";
 import * as names from "./names.js";
+import {
+  PREFS_KEY, UNGROUPED_SENTINEL, normalizePrefs, resolveCreationMachine,
+  setFocusedMachine, setMachineCustomGroup, togglePinMachine,
+} from "./machine-view-core.js";
+
+const FOLD_CMD_KEY = "spaces-sidebar.foldCmd";
 
 const MOD = "spaces-sidebar";
 // Herdr's icons, and this mod's one own.
@@ -56,6 +62,16 @@ function change(fn) {
   const m = model.load();
   fn(m);
   model.save(m);
+}
+
+function changePrefs(fn) {
+  const cur = normalizePrefs(shared(PREFS_KEY));
+  const next = fn(cur);
+  if (next) setShared(PREFS_KEY, next);
+}
+
+function sendFoldCmd(op, extra = {}) {
+  setShared(FOLD_CMD_KEY, { op, ...extra, at: Date.now() });
 }
 
 // Rows: { label, icon, act, hint?, rule? (a line above), many? (one of a list that may be long),
@@ -127,10 +143,138 @@ function rows(p, apps, adminer) {
       { label: "Remove folder", icon: "x", rule: true, hint: f.spaces.length ? "spaces stay" : "", act: () => change((m) => model.removeFolder(m, f.id)) },
     ];
   }
-  const on = tg.machine !== undefined ? tg.machine : spaces().find((s) => s.active)?.machine ?? null;
+  if (p.menu === "machine") {
+    const prefs = normalizePrefs(shared(PREFS_KEY));
+    const mName = tg.machine ?? null;
+    const mKey = tg.key || (mName ? `name:${mName}` : "local");
+    const isLocal = mName === null;
+    const isFocused = Boolean(prefs.focusedMachine && prefs.focusedMachine.key === mKey);
+    const isPinned = !isLocal && prefs.pinnedIds.includes(mKey);
+    const cg = prefs.customGroups[mKey];
+    const existingCustomGroups = [];
+    const seenCg = new Set();
+    for (const v of Object.values(prefs.customGroups)) {
+      if (v && typeof v === "object" && v.groupId && !seenCg.has(v.groupId)) {
+        seenCg.add(v.groupId);
+        existingCustomGroups.push({
+          groupId: v.groupId,
+          label: prefs.groupLabels[`custom:${v.groupId}`] || v.name || v.groupId,
+        });
+      }
+    }
+    const items = [
+      {
+        label: isFocused ? "退出单机聚焦" : "仅看此机 (Focus)",
+        icon: "layers",
+        act: () => changePrefs((pr) => setFocusedMachine(pr, isFocused ? null : { key: mKey, name: mName })),
+      },
+      ...(!isLocal ? [{
+        label: isPinned ? "取消置顶" : "置顶此机",
+        icon: isPinned ? "pin-off" : "pin",
+        act: () => changePrefs((pr) => togglePinMachine(pr, mKey)),
+      }] : []),
+      {
+        label: "仅展开此机（折叠其他）",
+        icon: "chevron-down",
+        act: () => sendFoldCmd("only", { machine: mName }),
+      },
+      { label: "新建 Space", icon: "plus", rule: true, act: () => run("space.new", { machine: mName ?? "" }) },
+      {
+        label: "新建 Folder",
+        icon: "folder-plus",
+        act: () => naming({ title: mName ? `New folder on ${names.machine(mName)}` : "New folder", on: mName }),
+      },
+    ];
+    if (!isLocal) {
+      items.push({ section: "分组管理", rule: true });
+      for (const g of existingCustomGroups) {
+        if (cg && typeof cg === "object" && cg.groupId === g.groupId) continue;
+        items.push({
+          key: `move-cg-${g.groupId}`,
+          label: `移入「${names.hidden() ? names.machine(g.label) : g.label}」`,
+          icon: "folder",
+          many: true,
+          act: () => changePrefs((pr) => setMachineCustomGroup(pr, mKey, { groupId: g.groupId, name: g.label })),
+        });
+      }
+      items.push({
+        label: "移入新分组…",
+        icon: "folder-plus",
+        act: () => naming({ title: "新建设备分组", placeholder: "分组名称", assignGroup: true, machineKey: mKey }),
+      });
+      if (tg.inGroup || (cg && typeof cg === "object")) {
+        items.push({
+          label: "从分组独立显示",
+          icon: "minus",
+          act: () => changePrefs((pr) => setMachineCustomGroup(pr, mKey, UNGROUPED_SENTINEL)),
+        });
+      }
+      if (cg) {
+        items.push({
+          label: "恢复自动宿主分组",
+          icon: "server",
+          act: () => changePrefs((pr) => setMachineCustomGroup(pr, mKey, null)),
+        });
+      }
+    }
+    items.push({ label: "管理 Machines…", icon: "settings", rule: true, act: () => run("app.settings", { section: "machines" }) });
+    return items;
+  }
+  if (p.menu === "host-group") {
+    const prefs = normalizePrefs(shared(PREFS_KEY));
+    const flat = prefs.groupMode === "flat";
+    return [
+      {
+        label: "重命名分组…",
+        icon: "square-pen",
+        act: () => naming({ title: "重命名设备分组", placeholder: "分组名称", renameGroup: tg.groupId, value: tg.rawLabel || "" }),
+      },
+      {
+        label: "展开组内全部机器",
+        icon: "chevron-down",
+        act: () => sendFoldCmd("unfold-members", { members: tg.memberNames ?? [], groupId: tg.groupId }),
+      },
+      {
+        label: "折叠组内全部机器",
+        icon: "chevron-right",
+        act: () => sendFoldCmd("fold-members", { members: tg.memberNames ?? [], groupId: tg.groupId }),
+      },
+      {
+        label: flat ? "恢复按宿主机自动分组" : "切换为平铺列表",
+        icon: "layers",
+        rule: true,
+        act: () => changePrefs((pr) => ({ ...pr, groupMode: flat ? "auto" : "flat" })),
+      },
+      { label: "管理 Machines…", icon: "settings", rule: true, act: () => run("app.settings", { section: "machines" }) },
+    ];
+  }
+  const prefs = normalizePrefs(shared(PREFS_KEY));
+  const activeMachine = spaces().find((s) => s.active)?.machine ?? null;
+  const on = resolveCreationMachine({
+    explicitMachine: tg.machine !== undefined ? tg.machine : undefined,
+    focusedMachine: prefs.focusedMachine,
+    activeSpaceMachine: activeMachine,
+  });
+  const flat = prefs.groupMode === "flat";
   return [
     { label: "New folder", icon: "folder-plus", hint: names.machine(on) ?? "", act: () => naming({ title: on ? `New folder on ${names.machine(on)}` : "New folder", on }) },
     { label: "New space", icon: "plus", hint: shortcut("space.new"), act: () => run("space.new", { machine: on ?? "" }) },
+    ...(prefs.focusedMachine ? [{
+      label: "退出单机聚焦",
+      icon: "layers",
+      rule: true,
+      act: () => changePrefs((pr) => setFocusedMachine(pr, null)),
+    }] : []),
+    {
+      label: flat ? "按宿主机自动分组" : "切换为平铺显示",
+      icon: "layers",
+      rule: !prefs.focusedMachine,
+      act: () => changePrefs((pr) => ({ ...pr, groupMode: flat ? "auto" : "flat" })),
+    },
+    { label: "折叠全部设备", icon: "chevron-right", act: () => sendFoldCmd("all") },
+    { label: "展开全部设备", icon: "chevron-down", act: () => sendFoldCmd("none") },
+    { label: "Add machine…", icon: "server", rule: true, act: () => run("mod.open", { name: "machine-add" }) },
+    { label: "Manage machines…", icon: "settings", act: () => run("app.settings", { section: "machines" }) },
   ];
 }
 
@@ -240,6 +384,7 @@ export default class Menu {
       .w_full()
       .min_h(0)
       .p(5)
+      .rounded(10)
       .bg(t.popover)
       .text_size(12.8)
       .on_key_down((e, cx) => {

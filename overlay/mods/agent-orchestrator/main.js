@@ -9,7 +9,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Textarea, TextareaState, Scrollbar } from "gpui-base";
 import {
   appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify,
-  openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window as app,
+  openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
 import { mkdir, readFile, writeFile } from "fs/promises";
 import { fileExists, findToolBin, isWinPlatform, normSlash, psQuote } from "./platform-runtime.js";
@@ -19,8 +19,9 @@ import {
 } from "./profiles-core.js";
 import {
   canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem,
-  extractTerminalStatus, finishInFlight, moveItem, normalizeQueueStore, observeTerminalStatus,
-  pruneClosedTerminals, queueCountsMap, removeItem, setPaused,
+  extractTerminalStatus, finishInFlight, hasActiveRestartLock, holdQueueForRestart,
+  moveItem, normalizeQueueStore, observeTerminalStatus, pruneClosedTerminals,
+  queueCountsMap, releaseQueueRestartHold, removeItem, resolveHandoffDestination, setPaused,
 } from "./queue-core.js";
 import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
 import {
@@ -34,6 +35,8 @@ const SH_PROFILES = `${MOD}.profiles`;
 const SH_QCOUNTS = `${MOD}.queue-counts`;
 const SH_QSTATE = `${MOD}.queues-state`;
 const SH_QOP = `${MOD}.queue-op`;
+const SH_RESTART_ACK = `${MOD}.restart-ack`;
+const SH_RESTARTING = "session-manager.restarting";
 const SH_DGEN = `${MOD}.dialog-gen`;
 
 const dataDir = () => `${appHome()}/data/${MOD}`;
@@ -229,10 +232,28 @@ export default class AgentOrchestrator extends View {
   }
 
   async saveQueuesDisk() {
-    try {
-      await mkdir(dataDir(), { recursive: true });
-      await writeFile(queuesFile(), JSON.stringify(this.queueStore, null, 2), "utf8");
-    } catch {}
+    const file = queuesFile();
+    const payload = JSON.stringify(this.queueStore, null, 2) + "\n";
+    const runSave = async () => {
+      try {
+        await mkdir(dataDir(), { recursive: true });
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const current = await readTextFile(file).catch(() => null);
+          try {
+            await writeTextFile(file, payload, current);
+            return { ok: true, error: null };
+          } catch (e) {
+            if (attempt === 1) return { ok: false, error: String(e?.message ?? e) };
+          }
+        }
+        return { ok: false, error: "atomic queue write failed" };
+      } catch (e) {
+        return { ok: false, error: String(e?.message ?? e) };
+      }
+    };
+    const chained = (this._queueSaveChain || Promise.resolve()).then(runSave, runSave);
+    this._queueSaveChain = chained.then(() => {}, () => {});
+    return chained;
   }
 
   publishProfiles() {
@@ -304,7 +325,8 @@ export default class AgentOrchestrator extends View {
       if (addr) byAddr.set(addr, t);
     }
     const now = Date.now();
-    const pruned = pruneClosedTerminals(this.queueStore, byAddr.keys());
+    const restartLocks = shared(SH_RESTARTING);
+    const pruned = pruneClosedTerminals(this.queueStore, byAddr.keys(), now);
     if (pruned > 0) {
       this.publishQueues();
       cx.spawn(async () => { await this.saveQueuesDisk(); });
@@ -312,9 +334,9 @@ export default class AgentOrchestrator extends View {
 
     for (const addr of Object.keys(this.queueStore.byTerminal)) {
       const liveTerm = byAddr.get(addr) ?? null;
-      observeTerminalStatus(this.queueStore, addr, liveTerm, now);
-      if (canDrainTerminal(this.queueStore, addr, liveTerm, now)) {
-        const item = claimNextItem(this.queueStore, addr);
+      observeTerminalStatus(this.queueStore, addr, liveTerm, now, restartLocks);
+      if (canDrainTerminal(this.queueStore, addr, liveTerm, now, undefined, restartLocks)) {
+        const item = claimNextItem(this.queueStore, addr, now);
         if (item) {
           this.publishQueues();
           this.deliverQueuedItem(addr, item, cx);
@@ -338,6 +360,36 @@ export default class AgentOrchestrator extends View {
     } else if (op.kind === "pause") {
       setPaused(this.queueStore, op.terminal, op.paused);
       qDirty = true;
+    } else if (op.kind === "restart-hold") {
+      const held = holdQueueForRestart(this.queueStore, op.terminal, op.token, Date.now(), op.ttlMs);
+      if (!held.ok) {
+        setShared(SH_RESTART_ACK, { token: op.token, kind: "hold", ok: false, code: held.code, reason: held.reason || "", at: Date.now() });
+      } else {
+        this.publishQueues();
+        cx.spawn(async () => {
+          const saved = await this.saveQueuesDisk();
+          if (!saved.ok) {
+            releaseQueueRestartHold(this.queueStore, op.terminal, op.token, { sameSession: true });
+            this.publishQueues();
+            setShared(SH_RESTART_ACK, { token: op.token, kind: "hold", ok: false, code: "persist-failed", reason: saved.error || "队列状态持久化失败", at: Date.now() });
+          } else {
+            setShared(SH_RESTART_ACK, { token: op.token, kind: "hold", ok: true, prevPaused: held.prevPaused, queuedCount: held.queuedCount, at: Date.now() });
+          }
+        });
+      }
+      return;
+    } else if (op.kind === "restart-release") {
+      const rel = releaseQueueRestartHold(this.queueStore, op.terminal, op.token, {
+        sameSession: Boolean(op.sameSession),
+        newAddr: op.newTerminal || null,
+        reason: op.reason || "",
+      });
+      this.publishQueues();
+      cx.spawn(async () => {
+        const saved = await this.saveQueuesDisk();
+        setShared(SH_RESTART_ACK, { token: op.token, kind: "release", ok: Boolean(rel.ok && saved.ok), ...rel, error: saved.error, at: Date.now() });
+      });
+      return;
     } else if (op.kind === "profiles-save" && op.store) {
       this.profilesStore = loadProfilesStore(op.store);
       pDirty = true;
@@ -367,6 +419,24 @@ export default class AgentOrchestrator extends View {
   deliverQueuedItem(addr, item, cx) {
     cx.spawn(async (cx) => {
       try {
+        // Persist inFlightItem atomically BEFORE network/process send so crash mid-dispatch never drops the prompt.
+        const persisted = await this.saveQueuesDisk();
+        if (!persisted.ok) throw new Error(`队列状态写入失败: ${persisted.error || "disk error"}`);
+
+        // Re-check restart lock right before dispatch.
+        if (hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) {
+          const entry = this.queueStore.byTerminal[addr];
+          if (entry) {
+            entry.items.unshift(item);
+            entry.inFlight = false;
+            entry.inFlightItem = null;
+            entry.idleSince = null;
+          }
+          this.publishQueues();
+          cx.notify();
+          return;
+        }
+
         // Independent fresh state verification via hc get --json (never trust stale snapshot).
         const hcBin = isWinPlatform(app()?.platform)
           ? ((await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "hc")
@@ -377,12 +447,13 @@ export default class AgentOrchestrator extends View {
         try { info = JSON.parse(probe.stdout); } catch { info = null; }
         const st = extractTerminalStatus(info);
         const isLive = info?.state === "live" || info?.state == null;
-        if (!isLive || (st !== "idle" && st !== "done")) {
-          // Status transitioned right before send (e.g. working/blocked): requeue WITHOUT pausing.
+        if (!isLive || (st !== "idle" && st !== "done") || hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) {
+          // Status transitioned right before send (e.g. working/blocked/restarting): requeue WITHOUT pausing.
           const entry = this.queueStore.byTerminal[addr];
           if (entry) {
             entry.items.unshift(item);
             entry.inFlight = false;
+            entry.inFlightItem = null;
             entry.idleSince = null;
           }
           this.publishQueues();
@@ -610,19 +681,22 @@ export default class AgentOrchestrator extends View {
     }
 
     const targets = (terminals() ?? []).filter((t) => t && t.state !== "exited" && String(t.address ?? t.id) !== this.selectedTerminal);
-    const dest = targets.find((t) => String(t.address ?? t.id) === this.handoffTarget) ?? targets[0];
-    if (!dest) {
-      cx.write_to_clipboard(prompt);
-      this.error = "没有其他运行中的目标终端，已复制到剪贴板。";
+    const resolved = resolveHandoffDestination({
+      targets,
+      wantedTarget: this.handoffTarget,
+      mode,
+      restartLocks: shared(SH_RESTARTING),
+      now: Date.now(),
+    });
+    if (!resolved.ok) {
+      if (resolved.code === "no-targets" || resolved.code === "target-missing") {
+        cx.write_to_clipboard(prompt);
+      }
+      this.error = resolved.reason;
       cx.notify();
       return;
     }
-    const destAddr = String(dest.address ?? dest.id);
-    if (String(dest.status || "").toLowerCase() === "blocked") {
-      this.error = `目标 ${dest.title || destAddr} 正处于 blocked 状态，已拒绝直发。`;
-      cx.notify();
-      return;
-    }
+    const { dest, destAddr } = resolved;
     if (mode === "enqueue" || String(dest.status || "").toLowerCase() === "working") {
       this.sendOp({ kind: "enqueue", terminal: destAddr, text: prompt });
       notify({ title: "已加入目标 Agent 队列", body: `${dest.title || destAddr} 空闲后自动投递`, level: "success", timeout: 2600 });
@@ -635,6 +709,9 @@ export default class AgentOrchestrator extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
+        if (hasActiveRestartLock(shared(SH_RESTARTING), destAddr, Date.now())) {
+          throw new Error(`目标 ${dest.title || destAddr} 正在重启会话，已阻止直发。`);
+        }
         const res = await hcSendClean(destAddr, prompt);
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || `hc send exit ${res.code}`).trim());
         notify({ title: "Handoff 已直发", body: dest.title || destAddr, level: "success", timeout: 2400 });

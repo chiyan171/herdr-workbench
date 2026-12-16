@@ -13,12 +13,22 @@
 // the Back and Forward commands.
 
 import { View, div, svg, image } from "gpui-kit";
-import { h_flex } from "gpui-base";
-import { appHome, checking, exec, focused, home, layout, notify, panes, props, readTextFile, run, setShared, shared, spaces, theme, window as app } from "herdr";
+import { h_flex, v_flex } from "gpui-base";
+import { appHome, checking, closeOverlay, exec, focused, home, layout, machines, notify, openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
+import { mkdir, unlink, writeFile } from "fs/promises";
 // names: a made-up folder, branch and name while shared `names.hidden` is on.
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
 import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, openExternalTarget } from "./platform-runtime.js";
+import {
+  buildRestartMenuItems, createArmedConfirm, matchesArmedConfirm, resolveRestartButtonPresentation,
+} from "./restart-ui.js";
+
+const SH_RESTARTING = "session-manager.restarting";
+const SH_RESTART_REQ = "pane-names.restart-req";
+const SH_QOP = "agent-orchestrator.queue-op";
+const SH_QCOUNTS = "agent-orchestrator.queue-counts";
+const SH_RESTART_ACK = "agent-orchestrator.restart-ack";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
   const clean = {};
@@ -103,10 +113,432 @@ function terminalHistoryTarget(bottom) {
 }
 
 export default class Pane extends View {
-  init() {
+  init(_props, cx) {
     this.annotatorOpenTabs = new Set();
     this._annBooting = null;
     this._annAutoStarted = false;
+    this.restartingTerminals = new Set();
+    this.armedConfirmByTerm = new Map();
+    this.retrySpecByTerm = new Map();
+    this._restartReqScheduled = false;
+    if (props()?.restartMenu) {
+      this.menuFocus = cx.focus_handle();
+      this.menuFocus.focus();
+    }
+  }
+
+  _restartLockFile() {
+    return `${appHome()}/data/session-manager/restarting.json`;
+  }
+
+  _restartScript() {
+    return `${appHome()}/mods/session-manager/session-restart.mjs`;
+  }
+
+  _setRestartLockMirror(addr, entry) {
+    const cur = shared(SH_RESTARTING);
+    const next = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
+    if (entry) next[addr] = entry;
+    else delete next[addr];
+    setShared(SH_RESTARTING, next);
+  }
+
+  _sendQueueOp(op) {
+    const cur = Array.isArray(shared(SH_QOP)) ? shared(SH_QOP) : [];
+    setShared(SH_QOP, [...cur, { ...op, seq: Date.now() + Math.random() }]);
+  }
+
+  async _runRestartWorker(action, payload, timeoutMs = 45000) {
+    const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
+    if (!node) return { ok: false, code: "no-node", reason: "未找到 Node.js 运行时" };
+    const dataDir = `${appHome()}/data/session-manager`;
+    const reqFile = `${dataDir}/.restart-req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.json`;
+    try {
+      await mkdir(dataDir, { recursive: true });
+      await writeFile(reqFile, JSON.stringify(payload ?? {}), "utf8");
+      const r = await exec(node, [this._restartScript(), this._restartLockFile(), action, reqFile], { timeout: timeoutMs })
+        .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+      let parsed = null;
+      try { parsed = JSON.parse((r.stdout || "").trim()); } catch {}
+      if (parsed && typeof parsed === "object") return parsed;
+      return {
+        ok: false,
+        code: "worker-parse-error",
+        reason: (r.stderr || r.stdout || `restart worker exit ${r.code}`).trim().split("\n").pop(),
+      };
+    } finally {
+      await unlink(reqFile).catch(() => {});
+    }
+  }
+
+  async _acquireQueueHold(addr, token, cx) {
+    const hasQueue = Boolean((shared(SH_QCOUNTS)?.[addr]?.count ?? 0) > 0);
+    this._sendQueueOp({ kind: "restart-hold", terminal: addr, token, ttlMs: 120000 });
+    const deadline = Date.now() + (hasQueue ? 1500 : 350);
+    while (Date.now() < deadline) {
+      const ack = shared(SH_RESTART_ACK);
+      if (ack && ack.token === token && ack.kind === "hold") {
+        return ack;
+      }
+      await cx.sleep(30);
+    }
+    if (hasQueue) {
+      return { ok: false, code: "hold-timeout", reason: "等待 Prompt Queue 暂停落盘确认超时，已中止重启" };
+    }
+    return { ok: true, code: "no-queue" };
+  }
+
+  _releaseQueueHold(addr, token, { sameSession = false, newTerminal = null, reason = "" } = {}) {
+    this._setRestartLockMirror(addr, null);
+    if (newTerminal && newTerminal !== addr) this._setRestartLockMirror(newTerminal, null);
+    this._sendQueueOp({
+      kind: "restart-release",
+      terminal: addr,
+      token,
+      sameSession: Boolean(sameSession),
+      newTerminal: newTerminal || null,
+      reason: reason || "",
+    });
+  }
+
+  _exactSessionIdForTerminal(addr) {
+    try {
+      const liveInfo = shared("session-manager.live");
+      const pinned = liveInfo?.pinnedLinks;
+      if (pinned && typeof pinned === "object" && typeof pinned[addr] === "string") {
+        return pinned[addr];
+      }
+    } catch {}
+    return "";
+  }
+
+  openRestartMenu(paneObj, spaceObj) {
+    const addr = paneObj?.terminal;
+    if (!addr) return;
+    const term = (terminals() ?? []).find((t) => String(t.address ?? t.id) === addr);
+    const isShell = Boolean(paneObj?.program?.shell && !paneObj?.status && (!term?.status));
+    openOverlay({
+      mod: "pane-names",
+      kind: "popup",
+      width: 296,
+      props: {
+        restartMenu: {
+          pane: paneObj.pane,
+          terminal: addr,
+          space: spaceObj?.id ?? null,
+          machine: spaceObj?.machine ?? null,
+          isShell,
+          hasRetry: Boolean(this.retrySpecByTerm.get(addr)),
+          isRestarting: this.restartingTerminals.has(addr) || Boolean(shared(SH_RESTARTING)?.[addr]),
+        },
+      },
+    });
+  }
+
+  renderRestartMenu(t) {
+    const rm = props()?.restartMenu;
+    const overlayId = props()?.overlay;
+    const items = buildRestartMenuItems({
+      isShell: Boolean(rm?.isShell),
+      hasRetry: Boolean(rm?.hasRetry),
+      isRestarting: Boolean(rm?.isRestarting),
+    });
+    const choose = (item) => {
+      if (item.disabled) return;
+      closeOverlay(overlayId);
+      setShared(SH_RESTART_REQ, {
+        pane: rm.pane,
+        terminal: rm.terminal,
+        action: item.id,
+        at: Date.now(),
+      });
+    };
+    return v_flex()
+      .id("pane-restart-menu")
+      .track_focus(this.menuFocus)
+      .w_full()
+      .p(5)
+      .rounded(10)
+      .bg(t.popover)
+      .text_size(12.5)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          closeOverlay(overlayId);
+          cx.stop_propagation();
+        }
+      })
+      .child(div().flex_none().px(8).pt(3).pb(5).text_size(11).text_color(t.dim).child("会话重启选项"))
+      .children(items.map((item, i) => v_flex()
+        .flex_none()
+        .when(Boolean(item.separated), (el) => el.child(div().mx(6).my(4).h(1).bg(t.border)))
+        .child(h_flex()
+          .id(`restart-mi-${i}`)
+          .flex_none()
+          .h(30)
+          .px(8)
+          .gap(8)
+          .rounded(7)
+          .items_center()
+          .text_color(item.disabled ? t.dim : t.foreground)
+          .when(!item.disabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
+          .on_click(() => choose(item))
+          .child(svg(item.icon).size(13.5).flex_none().text_color(item.disabled ? t.dim : t.muted))
+          .child(div().flex_1().min_w(0).truncate().child(item.label))
+          .when(Boolean(item.hint), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(item.hint))))));
+  }
+
+  triggerSessionRestart(paneObj, spaceObj, requestedMode, cx) {
+    const addr = paneObj?.terminal;
+    if (!addr || checking()) return;
+    if (this.restartingTerminals.has(addr) || shared(SH_RESTARTING)?.[addr]?.token) {
+      notify({ title: "会话重启", body: "该会话正在重启中，请稍候。", level: "info", timeout: 2200 });
+      return;
+    }
+
+    // Check explicit retry path first
+    const savedRetry = this.retrySpecByTerm.get(addr);
+    if (requestedMode === "retry" || (requestedMode === "resume" && savedRetry)) {
+      if (!savedRetry) return;
+      this.runRetryLaunch(paneObj, savedRetry, cx);
+      return;
+    }
+
+    const machineName = spaceObj?.machine ?? (addr.includes("/") ? addr.split("/")[0] : null);
+    const machineInfo = machineName ? (machines() ?? []).find((m) => m.name === machineName) : null;
+    const machineConnected = !machineName || !machineInfo || machineInfo.layout === "ready";
+
+    // Acquire immediate local in-flight lock to prevent double-clicks racing through preflight!
+    this.restartingTerminals.add(addr);
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      const token = `rst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+      let heldQueue = false;
+      let finalSameSession = false;
+      let migratedTerminal = null;
+      let releaseReason = "";
+      try {
+        // Stage 1: Fresh `hc get` preflight classification (Tier A / B / B-empty / C / Shell / Busy / Blocked / Draft)
+        const pre = await this._runRestartWorker("preflight", {
+          address: addr,
+          machineConnected,
+          requestedMode,
+          exactSessionId: this._exactSessionIdForTerminal(addr),
+          cwd: paneObj.cwd || spaceObj?.folder || "",
+        }, 10000);
+
+        if (!pre.ok || !pre.allowed) {
+          notify({ title: "无法重启会话", body: pre.reason || "当前状态不允许自动重启", level: "warning", timeout: 4200 });
+          return;
+        }
+
+        // Stage 2: Process-bound 3-second inline confirmation for Working / Blocked / Draft / Tier B
+        if (pre.needsConfirm) {
+          const existingArm = this.armedConfirmByTerm.get(addr);
+          if (!matchesArmedConfirm(existingArm, pre, Date.now())) {
+            const arm = createArmedConfirm(pre, Date.now());
+            this.armedConfirmByTerm.set(addr, arm);
+            notify({ title: "确认重启会话", body: arm.reason, level: "warning", timeout: 3200 });
+            cx.timer.after(3200, (cx) => {
+              if (this.armedConfirmByTerm.get(addr) === arm) {
+                this.armedConfirmByTerm.delete(addr);
+                cx.notify();
+              }
+            });
+            return;
+          }
+          this.armedConfirmByTerm.delete(addr);
+        } else {
+          this.armedConfirmByTerm.delete(addr);
+        }
+
+        // Stage 3: Cross-module lock mirror + Prompt Queue restart-hold (with disk persistence verification!)
+        this._setRestartLockMirror(addr, { token, mode: pre.mode, startedAt: Date.now(), expiresAt: Date.now() + 120000 });
+        const holdAck = await this._acquireQueueHold(addr, token, cx);
+        if (!holdAck.ok) {
+          this._setRestartLockMirror(addr, null);
+          notify({ title: "已中止重启", body: holdAck.reason || "未能锁定 Prompt Queue", level: "warning", timeout: 3800 });
+          return;
+        }
+        heldQueue = true;
+
+        // Stage 4: Execute Shell-Wrapped primary path OR Direct-Exec compatibility path
+        if (pre.shellWrapped) {
+          const res = await this._runRestartWorker("restart-shell-wrapped", {
+            address: addr,
+            token,
+            mode: pre.mode,
+            machine: pre.machine || "",
+            agent: pre.agent || "",
+            sessionId: pre.sessionId || "",
+            fgArgv: pre.fgArgv || [],
+            targetArgv: pre.targetArgv || [],
+            cwd: pre.cwd || paneObj.cwd || "",
+            expectedFgPid: pre.fgPid || null,
+            expectedFgName: pre.fgName || "",
+            abortIfEscalatedFromIdle: Boolean(pre.abortIfEscalatedFromIdle),
+          }, 45000);
+
+          if (res.ok && res.verified) {
+            this.retrySpecByTerm.delete(addr);
+            finalSameSession = pre.mode === "resume" || pre.mode === "shell-reset";
+            run("pane.focus", { pane: paneObj.pane });
+            if (pre.mode === "fresh") {
+              notify({ title: "已全新重启会话", body: `${pre.agent || "Agent"} 已在原标签页启动新会话（原队列已暂停）`, level: "success", timeout: 3000 });
+            } else if (pre.mode === "shell-reset") {
+              notify({ title: "已重置终端屏幕", body: addr, level: "info", timeout: 1800 });
+            } else {
+              notify({ title: "会话已原位重启", body: `${pre.agent || "Agent"} 已恢复原会话`, level: "success", timeout: 2400 });
+            }
+          } else {
+            // If aborted BEFORE exit (TOCTOU Idle->Working), original session is intact -> restore queue!
+            finalSameSession = Boolean(res.abortedBeforeExit);
+            releaseReason = res.reason || "重启未完成";
+            if (res.retryAvailable && res.retrySpec) {
+              this.retrySpecByTerm.set(addr, res.retrySpec);
+            }
+            notify({
+              title: res.abortedBeforeExit ? "已安全取消重启" : "会话重启未完成",
+              body: res.retryAvailable
+                ? `${res.reason || "恢复失败"}（可再次点击刷新图标重试恢复）`
+                : (res.reason || "请检查终端状态"),
+              level: "warning",
+              timeout: 4800,
+            });
+          }
+        } else {
+          // Direct-Exec compatibility path (non-atomic split + close, ONLY for Tier A exact ID or explicit Fresh)
+          if (pre.mode === "resume" && !pre.sessionId) {
+            finalSameSession = true;
+            notify({ title: "已保留原会话", body: "Direct-Exec 终端缺少退出前 Session ID，已阻止关闭窗格", level: "warning", timeout: 4200 });
+            return;
+          }
+          const lockAcq = await this._runRestartWorker("lock-acquire", {
+            address: addr, token, mode: pre.mode, machine: pre.machine || "", agent: pre.agent || "",
+          }, 8000);
+          if (!lockAcq.ok) {
+            finalSameSession = true;
+            notify({ title: "已中止重启", body: lockAcq.reason || "无法获取重启锁", level: "warning", timeout: 3600 });
+            return;
+          }
+          try {
+            const oldTerm = (terminals() ?? []).find((t) => String(t.address ?? t.id) === addr);
+            const oldPaneName = paneObj.name;
+            const wasZoomed = Boolean(paneObj.zoomed);
+            const wasPinned = Boolean(oldTerm?.labels?.["herdr.pinned"]);
+            const wasUnread = Boolean(shared("agents.unread")?.[addr]);
+            const beforePanes = new Set((panes() ?? []).map((x) => x.pane));
+
+            // Create clean shell-wrapped sibling pane in the SAME tab FIRST (tab never closes!)
+            run("pane.split", { direction: "right", pane: paneObj.pane });
+            let newPane = null;
+            for (let i = 0; i < 25; i++) {
+              await cx.sleep(80);
+              newPane = (panes() ?? []).find((x) => x.tab === paneObj.tab && !beforePanes.has(x.pane) && x.terminal);
+              if (newPane) break;
+            }
+            if (!newPane?.terminal) {
+              finalSameSession = true;
+              notify({ title: "兼容重启失败", body: "未能创建替代窗格，已保留原会话", level: "error", timeout: 4000 });
+              return;
+            }
+            const newAddr = newPane.terminal;
+            this._setRestartLockMirror(newAddr, { token, mode: pre.mode, startedAt: Date.now(), expiresAt: Date.now() + 120000 });
+
+            // Close old direct-exec pane cleanly so old process terminates & releases session lock
+            run("pane.close", { pane: paneObj.pane });
+            for (let i = 0; i < 30; i++) {
+              await cx.sleep(100);
+              const stillAlive = (terminals() ?? []).some((t) => String(t.address ?? t.id) === addr && t.state === "live");
+              if (!stillAlive) break;
+            }
+
+            // Launch preserved command into the new shell-wrapped pane using its ACTUAL detected target shell
+            const res = await this._runRestartWorker("retry-launch", {
+              address: newAddr,
+              token: `${token}-compat`,
+              machine: pre.machine || "",
+              agent: pre.agent || "",
+              mode: pre.mode,
+              sessionId: pre.sessionId || "",
+              launchArgv: pre.targetArgv || [],
+              cwd: pre.cwd || paneObj.cwd || "",
+              oldFgPid: pre.fgPid || null,
+            }, 40000);
+
+            // Migrate pane metadata cleanly
+            if (oldPaneName) run("pane.rename", { pane: newPane.pane, name: oldPaneName });
+            if (wasPinned) run("terminal.pin", { terminal: newAddr, pinned: true });
+            if (wasUnread) {
+              const curU = { ...(shared("agents.unread") ?? {}) };
+              delete curU[addr];
+              curU[newAddr] = { left: true };
+              setShared("agents.unread", curU);
+            }
+            if (wasZoomed) run("pane.zoom", { pane: newPane.pane });
+            run("pane.focus", { pane: newPane.pane });
+
+            migratedTerminal = newAddr;
+            finalSameSession = Boolean(res.ok && res.verified && pre.mode === "resume");
+            if (res.ok && res.verified) {
+              notify({ title: "已通过兼容路径重启会话", body: `${pre.agent || "Agent"} 已在原标签页恢复`, level: "success", timeout: 2800 });
+            } else {
+              releaseReason = res.reason || "兼容路径恢复未确认";
+              notify({ title: "兼容重启未完成", body: releaseReason, level: "warning", timeout: 4500 });
+            }
+          } finally {
+            await this._runRestartWorker("lock-release", { address: addr, token }, 5000);
+          }
+        }
+      } finally {
+        if (heldQueue) {
+          this._releaseQueueHold(addr, token, {
+            sameSession: finalSameSession,
+            newTerminal: migratedTerminal,
+            reason: releaseReason,
+          });
+        } else {
+          this._setRestartLockMirror(addr, null);
+        }
+        this.restartingTerminals.delete(addr);
+        cx.notify();
+      }
+    });
+  }
+
+  runRetryLaunch(paneObj, retrySpec, cx) {
+    const addr = paneObj?.terminal;
+    if (!addr || !retrySpec) return;
+    this.restartingTerminals.add(addr);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const token = `retry-${Date.now().toString(36)}`;
+      let held = false;
+      let okSame = false;
+      try {
+        this._setRestartLockMirror(addr, { token, mode: retrySpec.mode, startedAt: Date.now(), expiresAt: Date.now() + 90000 });
+        const holdAck = await this._acquireQueueHold(addr, token, cx);
+        if (!holdAck.ok) {
+          notify({ title: "无法重试恢复", body: holdAck.reason || "队列锁定失败", level: "warning", timeout: 3200 });
+          return;
+        }
+        held = true;
+        const res = await this._runRestartWorker("retry-launch", { ...retrySpec, token }, 40000);
+        if (res.ok && res.verified) {
+          this.retrySpecByTerm.delete(addr);
+          okSame = retrySpec.mode === "resume";
+          run("pane.focus", { pane: paneObj.pane });
+          notify({ title: "重试恢复成功", body: `${retrySpec.agent || "Agent"} 已重新启动`, level: "success", timeout: 2400 });
+        } else {
+          notify({ title: "重试恢复失败", body: res.reason || "仍未能确认启动", level: "warning", timeout: 4200 });
+        }
+      } finally {
+        if (held) this._releaseQueueHold(addr, token, { sameSession: okSame });
+        else this._setRestartLockMirror(addr, null);
+        this.restartingTerminals.delete(addr);
+        cx.notify();
+      }
+    });
   }
 
   openExternalBrowser(target, cx) {
@@ -298,12 +730,29 @@ export default class Pane extends View {
   }
 
   render(cx) {
+    if (props()?.restartMenu) return this.renderRestartMenu(theme());
     const pane = props()?.pane;
     // names: the opt-in for the side-button target.
     const terminalHistory = props()?.terminalHistory === true;
     const all = panes();
     const p = all.find(p => p.pane === pane);
     if (!p) return div();
+    const space = spaces().find((s) => s.tabs?.some((c) => c.id === p.tab)) ?? null;
+    // Consume deferred right-click restart menu command targeted at THIS pane.
+    const req = shared(SH_RESTART_REQ);
+    if (req && req.pane === pane && !this._restartReqScheduled && !checking()) {
+      this._restartReqScheduled = true;
+      cx.spawn(async (cx) => {
+        await cx.sleep(0);
+        this._restartReqScheduled = false;
+        const latest = shared(SH_RESTART_REQ);
+        if (!latest || latest.pane !== pane) return;
+        setShared(SH_RESTART_REQ, null);
+        if (Date.now() - (latest.at || 0) < 10000) {
+          this.triggerSessionRestart(p, space, latest.action, cx);
+        }
+      });
+    }
     const base = theme();
     const background = p.program_background;
     const t = background ? programInk(base, background) : base;
@@ -313,7 +762,6 @@ export default class Pane extends View {
     // names: never the terminal's own title while hidden; a mod pane's name stays.
     const hidden = shared("names.hidden") === true;
     const name = !hidden || !p.terminal ? real : p.name ? alias.label(p.name, p.program?.name) : p.program?.name || "terminal";
-    const space = spaces().find((s) => s.tabs?.some((c) => c.id === p.tab)) ?? null;
     const tabObj = space?.tabs?.find((c) => c.id === p.tab) ?? null;
     const where = hidden ? alias.path(p.cwd, home(), space?.name) : folder(p.cwd);
     const branch = hidden ? alias.branch(p.branch) : p.branch;
@@ -380,13 +828,42 @@ export default class Pane extends View {
       .when(Boolean(p.terminal) && !p.mod && !isWeb, el => {
         const qInfo = shared("agent-orchestrator.queue-counts")?.[p.terminal];
         const qCount = qInfo?.count ?? 0;
+        const isRestarting = this.restartingTerminals.has(p.terminal) || Boolean(shared(SH_RESTARTING)?.[p.terminal]?.token);
+        const armed = this.armedConfirmByTerm.get(p.terminal) ?? null;
+        const retrySpec = this.retrySpecByTerm.get(p.terminal) ?? null;
+        const rp = resolveRestartButtonPresentation({ isRestarting, armed, retrySpec, status: st, now: Date.now() });
+        const rstColor = rp.state === "restarting"
+          ? t.accent
+          : (rp.state === "armed" || rp.state === "retry")
+            ? t.blocked
+            : t.dim;
         return el
           .child(this.actionPill(t, `ph-queue-${pane}`, qCount > 0 ? `Queue · ${qCount}` : "Queue", "mods/workspace-chrome/clock.svg", qCount > 0,
             "Prompt Queue：为此终端排队指令，idle/done 稳定后自动发送",
             () => setShared("agent-orchestrator.open", { mode: "queue", terminal: p.terminal, space: space?.id, folder: p.cwd, on: space?.machine ?? null, at: Date.now() })))
           .child(this.actionPill(t, `ph-handoff-${pane}`, "Handoff", "mods/pane-names/split-right.svg", false,
             "一键打包终端输出与 Git 摘要交接给其他 Agent",
-            () => setShared("agent-orchestrator.open", { mode: "handoff", terminal: p.terminal, space: space?.id, folder: p.cwd, on: space?.machine ?? null, at: Date.now() })));
+            () => setShared("agent-orchestrator.open", { mode: "handoff", terminal: p.terminal, space: space?.id, folder: p.cwd, on: space?.machine ?? null, at: Date.now() })))
+          .child(h_flex()
+            .id(`ph-restart-${pane}`)
+            .when(rp.state === "armed" || rp.state === "retry", (b) => b.px(7).gap(4))
+            .when(rp.state !== "armed" && rp.state !== "retry", (b) => b.w(24))
+            .h(22)
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(5)
+            .cursor_pointer()
+            .text_color(rstColor)
+            .when(rp.state === "armed" || rp.state === "retry", (b) => b.bg(tint(t.blocked, "22")).hover((s) => s.bg(tint(t.blocked, "34"))))
+            .when(rp.state !== "armed" && rp.state !== "retry", (b) => b.hover((s) => s.bg(t.hover).text_color(t.foreground)))
+            .tooltip(rp.tip)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openRestartMenu(p, space); })
+            .on_click((_e, cx) => { cx.stop_propagation(); this.triggerSessionRestart(p, space, "resume", cx); })
+            .child(svg("mods/pane-names/restart.svg").size(14).flex_none().when(isRestarting, (s) => s.spin(900)))
+            .when(rp.state === "armed", (b) => b.child(div().text_size(11).font_semibold().child("再点确认")))
+            .when(rp.state === "retry", (b) => b.child(div().text_size(11).font_semibold().child("重试恢复"))));
       })
       .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }, "向右分屏"))
       .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }, "向下分屏"))

@@ -382,7 +382,7 @@ const envDirty = ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"].filter((k)
 fs.appendFileSync(logFile, JSON.stringify({ args, envDirty }) + "\\n");
 
 const cmd = args[0];
-const addr = args[1];
+const addr = (cmd === "send" && args[1] === "--force") ? args[2] : args[1];
 const fp = path.join(stateDir, encodeURIComponent(addr || "") + ".json");
 const readTerm = () => (fs.existsSync(fp) ? JSON.parse(fs.readFileSync(fp, "utf8")) : null);
 const writeTerm = (obj) => {
@@ -420,7 +420,7 @@ if (cmd === "read") {
 }
 if (cmd === "send") {
   if (!t || t.state !== "live") process.exit(1);
-  t.lastSent = args[2];
+  t.lastSent = args[1] === "--force" ? args[3] : args[2];
   writeTerm(t);
   process.exit(0);
 }

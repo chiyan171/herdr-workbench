@@ -59,6 +59,21 @@ function readJsonSafe(file, fallback) {
   catch { return fallback; }
 }
 
+/**
+ * Check cross-process in-place session restart lock (`data/session-manager/restarting.json`)
+ * so scheduled `live-terminal` runs NEVER inject prompts into a terminal mid-restart.
+ */
+export function readActiveRestartLock(dataRoot, addr, now = Date.now()) {
+  if (!dataRoot || !addr) return null;
+  const lockFile = path.join(path.dirname(dataRoot), "session-manager", "restarting.json");
+  const data = readJsonSafe(lockFile, null);
+  const lock = data?.locks?.[addr];
+  if (!lock || typeof lock !== "object" || !lock.token) return null;
+  const exp = Number(lock.expiresAt);
+  if (Number.isFinite(exp) && exp <= now) return null;
+  return lock;
+}
+
 function xmlEsc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -331,29 +346,42 @@ export async function createSchedulerDaemon({
 
       let res;
       if (job.sessionMode === "live-terminal" && job.agent !== "shell") {
-        // Reuse live Herdr terminal via `hc send`
+        // Reuse live Herdr terminal via `hc send`, guarded by cross-process session restart lock!
         let addr = job.liveTerminal;
-        let alive = false;
-        if (addr) {
-          const g = spawnSync("hc", ["get", addr, "--json"], { encoding: "utf8", env: CHILD_ENV, timeout: 4000 });
-          if (g.status === 0) {
-            try { alive = JSON.parse(g.stdout)?.state === "live"; } catch {}
-          }
-        }
-        if (!alive) {
-          const safeName = `sched-${job.id.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "task"}`;
-          const st = spawnSync("hc", ["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", job.cwd || HOME, "--name", safeName, "--", job.agent === "antigravity" ? "agy" : job.agent], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
-          if (st.status === 0) {
-            try { const o = JSON.parse(st.stdout); addr = o?.address || o?.id || st.stdout.trim(); } catch { addr = st.stdout.trim(); }
-            const liveJob = jobs.find((j) => j.id === jobId);
-            if (liveJob) liveJob.liveTerminal = addr || null;
-            if (addr) await new Promise((r) => setTimeout(r, 1500));
-          }
-        }
-        if (!addr) {
-          res = { code: 1, stdout: "", stderr: "Failed to acquire live hc terminal", timedOut: false, durationMs: 0 };
+        const activeLock = addr ? readActiveRestartLock(dataRoot, addr, Date.now()) : null;
+        if (activeLock) {
+          res = {
+            code: 1,
+            stdout: "",
+            stderr: `Skipped live-terminal send: ${addr} is currently restarting (token=${activeLock.token})`,
+            timedOut: false,
+            durationMs: 0,
+          };
         } else {
-          res = await runSpawnCapture("hc", ["send", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 15000, onProc: (p) => { runState.proc = p; } });
+          let alive = false;
+          if (addr) {
+            const g = spawnSync("hc", ["get", addr, "--json"], { encoding: "utf8", env: CHILD_ENV, timeout: 4000 });
+            if (g.status === 0) {
+              try { alive = JSON.parse(g.stdout)?.state === "live"; } catch {}
+            }
+          }
+          if (!alive) {
+            const safeName = `sched-${job.id.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "task"}`;
+            const st = spawnSync("hc", ["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", job.cwd || HOME, "--name", safeName, "--", job.agent === "antigravity" ? "agy" : job.agent], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
+            if (st.status === 0) {
+              try { const o = JSON.parse(st.stdout); addr = o?.address || o?.id || st.stdout.trim(); } catch { addr = st.stdout.trim(); }
+              const liveJob = jobs.find((j) => j.id === jobId);
+              if (liveJob) liveJob.liveTerminal = addr || null;
+              if (addr) await new Promise((r) => setTimeout(r, 1500));
+            }
+          }
+          if (!addr) {
+            res = { code: 1, stdout: "", stderr: "Failed to acquire live hc terminal", timedOut: false, durationMs: 0 };
+          } else if (readActiveRestartLock(dataRoot, addr, Date.now())) {
+            res = { code: 1, stdout: "", stderr: `Skipped live-terminal send: ${addr} entered restart`, timedOut: false, durationMs: 0 };
+          } else {
+            res = await runSpawnCapture("hc", ["send", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 15000, onProc: (p) => { runState.proc = p; } });
+          }
         }
       } else {
         const spec = buildRunSpec(job);

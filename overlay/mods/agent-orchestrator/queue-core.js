@@ -1,13 +1,26 @@
-// Pure per-terminal FIFO Prompt Queue state machine with formal delivery safety invariants.
+// Pure per-terminal FIFO Prompt Queue state machine with formal delivery safety invariants,
+// crash-safe in-flight recovery, cross-module restart-hold locking, and safe Handoff destination checks.
 // Zero Herdr/GPUI dependencies — 100% testable under Node.
 
 export const DEFAULT_SETTLE_MS = 800;
+export const DEFAULT_RESTART_HOLD_TTL_MS = 120000;
 
 export function createQueueStore() {
   return { v: 1, byTerminal: {} };
 }
 
-export function normalizeQueueStore(raw) {
+function normalizeQueueItem(it) {
+  if (!it || typeof it !== "object" || typeof it.text !== "string" || !it.text.trim()) return null;
+  const out = {
+    id: String(it.id || `q-${Date.now().toString(36)}`),
+    text: it.text,
+    createdAt: Number(it.createdAt) || 0,
+  };
+  if (it.uncertainDispatch) out.uncertainDispatch = true;
+  return out;
+}
+
+export function normalizeQueueStore(raw, now = Date.now()) {
   let parsed = raw;
   if (typeof raw === "string") {
     try { parsed = JSON.parse(raw); } catch { parsed = null; }
@@ -17,21 +30,47 @@ export function normalizeQueueStore(raw) {
     for (const [addr, entry] of Object.entries(parsed.byTerminal)) {
       if (!addr || !entry || typeof entry !== "object") continue;
       const items = Array.isArray(entry.items)
-        ? entry.items
-            .filter((it) => it && typeof it.text === "string" && it.text.trim())
-            .map((it) => ({
-              id: String(it.id || `q-${Date.now().toString(36)}`),
-              text: it.text,
-              createdAt: Number(it.createdAt) || 0,
-            }))
+        ? entry.items.map(normalizeQueueItem).filter(Boolean)
         : [];
+      let paused = Boolean(entry.paused);
+      let lastError = typeof entry.lastError === "string" && entry.lastError ? entry.lastError : null;
+
+      // Crash/reload recovery: an item persisted as `inFlightItem` was mid-dispatch when the app closed.
+      // NEVER drop it and NEVER silently auto-resend it (side effects unknown): restore at head, paused for confirmation.
+      const recoveredInFlight = normalizeQueueItem(entry.inFlightItem);
+      if (recoveredInFlight) {
+        if (!items.some((x) => x.id === recoveredInFlight.id)) {
+          items.unshift({ ...recoveredInFlight, uncertainDispatch: true });
+        }
+        paused = true;
+        lastError = "上次投递途中应用中断，已暂停并在队首保留该指令待确认";
+      }
+
+      // Crash/reload recovery: if a restartHold was persisted when the app closed, keep queue paused safely.
+      let restartHold = null;
+      if (entry.restartHold && typeof entry.restartHold === "object" && entry.restartHold.token) {
+        paused = true;
+        if (!lastError) lastError = "上次会话重启中断，队列已保持暂停，请确认会话后继续";
+        if (Number(entry.restartHold.expiresAt) > now) {
+          restartHold = {
+            token: String(entry.restartHold.token),
+            prevPaused: Boolean(entry.restartHold.prevPaused),
+            startedAt: Number(entry.restartHold.startedAt) || now,
+            expiresAt: Number(entry.restartHold.expiresAt),
+          };
+        }
+      }
+
+      if (items.length === 0 && !paused && !restartHold) continue;
       byTerminal[addr] = {
         items,
-        paused: Boolean(entry.paused),
+        paused,
         inFlight: false,
+        inFlightItem: null,
+        restartHold,
         lastStatus: "",
         idleSince: null,
-        lastError: null,
+        lastError,
       };
     }
   }
@@ -44,12 +83,25 @@ function ensureEntry(store, addr) {
       items: [],
       paused: false,
       inFlight: false,
+      inFlightItem: null,
+      restartHold: null,
       lastStatus: "",
       idleSince: null,
       lastError: null,
     };
   }
   return store.byTerminal[addr];
+}
+
+export function isLockActive(lock, now = Date.now()) {
+  if (!lock || typeof lock !== "object" || !lock.token) return false;
+  const exp = Number(lock.expiresAt);
+  return Number.isFinite(exp) ? exp > now : true;
+}
+
+export function hasActiveRestartLock(locksMap, addr, now = Date.now()) {
+  if (!addr || !locksMap || typeof locksMap !== "object") return false;
+  return isLockActive(locksMap[addr], now);
 }
 
 export function enqueueItem(store, addr, text, now = Date.now()) {
@@ -93,9 +145,101 @@ export function clearQueue(store, addr) {
   entry.lastError = null;
 }
 
-export function setPaused(store, addr, paused) {
+export function setPaused(store, addr, paused, now = Date.now()) {
   const entry = ensureEntry(store, addr);
+  if (!paused && isLockActive(entry.restartHold, now)) {
+    // Never unpause while an active restart hold is protecting the terminal.
+    entry.paused = true;
+    return false;
+  }
   entry.paused = Boolean(paused);
+  if (!entry.paused) {
+    // Clearing uncertain flag only once user explicitly chooses to resume.
+    for (const it of entry.items) delete it.uncertainDispatch;
+    entry.lastError = null;
+  }
+  return true;
+}
+
+/**
+ * Freeze a terminal's Prompt Queue before starting an in-place session restart.
+ * - Rejects if an item is currently `inFlight` (caller must wait/abort to avoid split-brain delivery).
+ * - Rejects if already held by a different active token.
+ * - Shields the queue from `pruneClosedTerminals()` while held.
+ */
+export function holdQueueForRestart(store, addr, token, now = Date.now(), ttlMs = DEFAULT_RESTART_HOLD_TTL_MS) {
+  if (!addr || !token) return { ok: false, code: "invalid-args" };
+  const existing = store.byTerminal[addr];
+  if (existing?.inFlight) {
+    return { ok: false, code: "in-flight", reason: "队列中有指令正在投递，请稍后再试" };
+  }
+  if (existing && isLockActive(existing.restartHold, now) && existing.restartHold.token !== token) {
+    return { ok: false, code: "already-held", reason: "该终端已在重启流程中" };
+  }
+  const entry = ensureEntry(store, addr);
+  const prevPaused = isLockActive(entry.restartHold, now)
+    ? Boolean(entry.restartHold.prevPaused)
+    : Boolean(entry.paused);
+  entry.paused = true;
+  entry.idleSince = null;
+  entry.restartHold = {
+    token: String(token),
+    prevPaused,
+    startedAt: now,
+    expiresAt: now + Math.max(5000, Number(ttlMs) || DEFAULT_RESTART_HOLD_TTL_MS),
+  };
+  return { ok: true, code: "held", prevPaused, queuedCount: entry.items.length };
+}
+
+/**
+ * Release restart hold once restart finishes or aborts.
+ * - `sameSession === true`: restores prior pause state (`prevPaused`) ONLY after verified same-session recovery.
+ * - `sameSession === false` (Fresh or Failed): ALWAYS keeps queue paused & preserves all queued items untouched!
+ * - `newAddr`: migrates queue atomically to the replacement terminal address (Direct-Exec compatibility path).
+ */
+export function releaseQueueRestartHold(store, addr, token, { sameSession = false, newAddr = null, reason = "" } = {}) {
+  const entry = store?.byTerminal?.[addr];
+  if (!entry) return { ok: true, migrated: false, paused: false };
+  if (token && entry.restartHold?.token && entry.restartHold.token !== token) {
+    return { ok: false, code: "token-mismatch" };
+  }
+  const prevPaused = Boolean(entry.restartHold?.prevPaused);
+  entry.restartHold = null;
+  entry.idleSince = null;
+
+  if (sameSession) {
+    entry.paused = prevPaused;
+    if (!entry.paused) entry.lastError = null;
+  } else {
+    entry.paused = true;
+    if (entry.items.length > 0) {
+      entry.lastError = reason || "会话已变更或未恢复原对话，队列已保持暂停等待确认";
+    }
+  }
+
+  let targetAddr = addr;
+  let migrated = false;
+  if (newAddr && newAddr !== addr && (entry.items.length > 0 || entry.paused)) {
+    const dest = store.byTerminal[newAddr];
+    if (dest) {
+      dest.items = [...entry.items, ...dest.items];
+      dest.paused = dest.paused || entry.paused;
+      dest.lastError = entry.lastError || dest.lastError;
+      dest.idleSince = null;
+    } else {
+      store.byTerminal[newAddr] = { ...entry };
+    }
+    delete store.byTerminal[addr];
+    targetAddr = newAddr;
+    migrated = true;
+  }
+
+  // Clean up empty ephemeral hold shell so it doesn't clutter queues.json.
+  const finalEntry = store.byTerminal[targetAddr];
+  if (finalEntry && finalEntry.items.length === 0 && !finalEntry.inFlight && !finalEntry.restartHold && !finalEntry.lastError) {
+    delete store.byTerminal[targetAddr];
+  }
+  return { ok: true, migrated, targetAddr, paused: Boolean(store.byTerminal[targetAddr]?.paused) };
 }
 
 // Normalize terminal status across BOTH `terminals()`/`hc ls --json` (string) and `hc get --json` ({ app, msg, state }).
@@ -115,10 +259,15 @@ export function isTerminalReady(liveTerminal) {
   return st === "idle" || st === "done";
 }
 
-// Observe current live terminal status; resets idleSince on any non-ready state (working/blocked/exited).
-export function observeTerminalStatus(store, addr, liveTerminal, now = Date.now()) {
+// Observe current live terminal status; resets idleSince on any non-ready state (working/blocked/exited/held).
+export function observeTerminalStatus(store, addr, liveTerminal, now = Date.now(), restartLocks = null) {
   const entry = store.byTerminal[addr];
   if (!entry) return;
+  if (isLockActive(entry.restartHold, now) || hasActiveRestartLock(restartLocks, addr, now)) {
+    entry.lastStatus = "restarting";
+    entry.idleSince = null;
+    return;
+  }
   const st = liveTerminal ? extractTerminalStatus(liveTerminal) : "missing";
   entry.lastStatus = st;
   if (isTerminalReady(liveTerminal)) {
@@ -128,22 +277,24 @@ export function observeTerminalStatus(store, addr, liveTerminal, now = Date.now(
   }
 }
 
-// Formal safety predicate: NEVER returns true on blocked, working, exited, paused, inFlight, or unsettled terminals.
-export function canDrainTerminal(store, addr, liveTerminal, now = Date.now(), settleMs = DEFAULT_SETTLE_MS) {
+// Formal safety predicate: NEVER returns true on blocked, working, exited, paused, inFlight, restarting, or unsettled terminals.
+export function canDrainTerminal(store, addr, liveTerminal, now = Date.now(), settleMs = DEFAULT_SETTLE_MS, restartLocks = null) {
   const entry = store?.byTerminal?.[addr];
   if (!entry) return false;
   if (entry.paused || entry.inFlight || entry.items.length === 0) return false;
+  if (isLockActive(entry.restartHold, now) || hasActiveRestartLock(restartLocks, addr, now)) return false;
   if (!isTerminalReady(liveTerminal)) return false;
   if (entry.idleSince == null) return false;
   return (now - entry.idleSince) >= settleMs;
 }
 
-// Atomically pops the head item and marks inFlight=true + resets idleSince.
-export function claimNextItem(store, addr) {
+// Atomically pops the head item, persists `inFlightItem` for crash recovery, and resets idleSince.
+export function claimNextItem(store, addr, now = Date.now()) {
   const entry = store?.byTerminal?.[addr];
-  if (!entry || entry.inFlight || entry.paused || !entry.items.length) return null;
+  if (!entry || entry.inFlight || entry.paused || isLockActive(entry.restartHold, now) || !entry.items.length) return null;
   const item = entry.items.shift();
   entry.inFlight = true;
+  entry.inFlightItem = { ...item, dispatchedAt: now };
   entry.idleSince = null;
   entry.lastError = null;
   return item;
@@ -152,10 +303,15 @@ export function claimNextItem(store, addr) {
 export function finishInFlight(store, addr, ok, err = null, itemToRequeue = null) {
   const entry = store?.byTerminal?.[addr];
   if (!entry) return;
+  const prevItem = entry.inFlightItem;
   entry.inFlight = false;
+  entry.inFlightItem = null;
   entry.idleSince = null;
   if (!ok) {
-    if (itemToRequeue) entry.items.unshift(itemToRequeue);
+    const restore = itemToRequeue || prevItem;
+    if (restore && !entry.items.some((x) => x.id === restore.id)) {
+      entry.items.unshift(restore);
+    }
     entry.paused = true;
     entry.lastError = String(err || "Delivery failed");
   } else {
@@ -163,12 +319,12 @@ export function finishInFlight(store, addr, ok, err = null, itemToRequeue = null
   }
 }
 
-export function pruneClosedTerminals(store, liveAddresses) {
+export function pruneClosedTerminals(store, liveAddresses, now = Date.now()) {
   const liveSet = liveAddresses instanceof Set ? liveAddresses : new Set(liveAddresses ?? []);
   let pruned = 0;
   for (const addr of Object.keys(store.byTerminal)) {
     const entry = store.byTerminal[addr];
-    if (!liveSet.has(addr) && !entry.inFlight) {
+    if (!liveSet.has(addr) && !entry.inFlight && !isLockActive(entry.restartHold, now)) {
       delete store.byTerminal[addr];
       pruned++;
     }
@@ -176,11 +332,56 @@ export function pruneClosedTerminals(store, liveAddresses) {
   return pruned;
 }
 
-export function queueCountsMap(store) {
+export function queueCountsMap(store, now = Date.now()) {
   const out = {};
   for (const [addr, entry] of Object.entries(store?.byTerminal ?? {})) {
     const n = (entry?.items?.length ?? 0) + (entry?.inFlight ? 1 : 0);
-    if (n > 0) out[addr] = { count: n, paused: Boolean(entry.paused), inFlight: Boolean(entry.inFlight) };
+    const held = isLockActive(entry?.restartHold, now);
+    if (n > 0 || held) {
+      out[addr] = { count: n, paused: Boolean(entry.paused || held), inFlight: Boolean(entry.inFlight), restartHeld: held };
+    }
   }
   return out;
+}
+
+/**
+ * Safe Handoff destination selector:
+ * - If caller explicitly chose `wantedTarget`, NEVER silently fall back to `targets[0]` when it disappears!
+ * - Blocks direct send if target is blocked or actively restarting.
+ */
+export function resolveHandoffDestination({ targets = [], wantedTarget = "", mode = "send", restartLocks = null, now = Date.now() } = {}) {
+  const list = Array.isArray(targets) ? targets : [];
+  const wanted = String(wantedTarget || "").trim();
+  let dest = null;
+  if (wanted) {
+    dest = list.find((t) => String(t?.address ?? t?.id ?? "") === wanted) ?? null;
+    if (!dest) {
+      return { ok: false, code: "target-missing", dest: null, reason: `指定的目标终端 (${wanted}) 已离线或已关闭，已阻止自动切换到其他终端` };
+    }
+  } else {
+    dest = list[0] ?? null;
+    if (!dest) {
+      return { ok: false, code: "no-targets", dest: null, reason: "没有其他运行中的目标终端，已复制到剪贴板。" };
+    }
+  }
+  const destAddr = String(dest.address ?? dest.id ?? "");
+  if (hasActiveRestartLock(restartLocks, destAddr, now)) {
+    return {
+      ok: false,
+      code: "target-restarting",
+      dest,
+      destAddr,
+      reason: `目标 ${dest.title || destAddr} 正在重启会话，已阻止${mode === "enqueue" ? "直发" : "直接发送"}，请稍后再试。`,
+    };
+  }
+  if (extractTerminalStatus(dest) === "blocked") {
+    return {
+      ok: false,
+      code: "target-blocked",
+      dest,
+      destAddr,
+      reason: `目标 ${dest.title || destAddr} 正处于 blocked 状态，已拒绝直发。`,
+    };
+  }
+  return { ok: true, code: "ok", dest, destAddr, reason: "" };
 }

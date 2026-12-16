@@ -7,13 +7,16 @@
 // `helpers.folded`, defaulting to the layout's Helpers option), and its instant pin (pins.js).
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, machines, run, hc, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions, nextCommand, checking } from "herdr";
 import { visibleAgents } from "./agent-state.js";
 import Menu from "./menu.js";
 import { KEY as UNREAD, marks, toggle } from "./unread.js";
 import * as pins from "./pins.js";
 import * as alias from "./alias.js";
+import {
+  RANK, SORTS, buildAgentGroups, detectBackgroundFinishAddresses, isSpaceGroupedMode, resolveAutoUnfoldTargets, resolveSortMeta,
+} from "./sort-core.js";
 
 const MOD = "mark-agents-unread";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
@@ -81,7 +84,6 @@ function title(tab, l) {
   const telling = live && live !== (l?.terminal ?? l?.address) && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
 }
-const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
 // blocked. It's never done: it reports to its parent, and the parent's done is the news.
 // A kept sub-agent (one with a pane) is in agents() too: it keeps its own status, done included.
@@ -90,13 +92,7 @@ const kidStatus = (k, listed) => {
   const s = k.status;
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 };
-const SORTS = [
-  { id: "priority", label: "Priority", icon: "clock" },
-  { id: "grouped", label: "Grouped by space", icon: "layers" },
-];
-const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
-const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
-const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
+const sortOf = () => resolveSortMeta(shared("agents.sort"));
 
 function duration(ms) {
   const m = Math.floor(ms / 60000);
@@ -124,6 +120,11 @@ export default class Agents extends View {
     this.folded = new Set(); // groups folded this session (the Idle section is `idleOpen`)
     // The Idle section starts folded and remembers whether it is open (as sheet-side).
     this.idleOpen = localStorage.getItem("idle.open") === "true";
+    this.scroll = ScrollHandle.new();
+    this._lastFocusedAddr = null;
+    this._agentSnapshots = new Map(); // addr -> last known agent object (keeps row stable during in-place restart)
+    this._prevRawStatus = new Map();  // addr -> previous raw status (detects unfocused working -> idle finish)
+    this._suppressScrollUntil = 0;    // suppresses sidebar scroll jumps during & right after in-place session restart
     this.missing = {}; // marked agent -> since when it hasn't been listed
     // Each agent's last state and when it changed (ms), kept across restarts.
     try { this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}"); } catch { this.changed = {}; }
@@ -144,6 +145,10 @@ export default class Agents extends View {
     });
     // The ages move on: redrawn only while the window shows and there are agents (as sheet-side).
     cx.timer.every(30000, (cx) => { if (window()?.visible && agents().length) cx.notify(); });
+  }
+
+  close() {
+    this.scroll?.release?.();
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
@@ -299,11 +304,13 @@ export default class Agents extends View {
     return v_flex()
       .w_full()
       .p(5)
+      .rounded(10)
       .bg(t.popover)
       .text_size(12.8)
-      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Sort agents"))
+      .child(div().flex_none().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Sort agents"))
       .children(SORTS.map((s) => h_flex()
         .id(`sort-${s.id}`)
+        .flex_none()
         .h(31)
         .px(8)
         .gap(9)
@@ -315,8 +322,8 @@ export default class Agents extends View {
           setShared("agents.sort", s.id);
           closeOverlay(props().overlay);
         })
-        .child(svg(`mods/workspace-chrome/${s.icon}.svg`).size(14).flex_none().text_color(t.muted))
-        .child(div().flex_1().child(s.label))
+        .child(svg(s.icon).size(14).flex_none().text_color(t.muted))
+        .child(div().flex_1().min_w(0).truncate().child(s.label))
         .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))));
   }
 
@@ -387,9 +394,52 @@ export default class Agents extends View {
     const asked = pins.pending();
     // agents() may still include a previous foreground process after its shell returns.
     const all = terminals();
+    const restartingMap = shared("pane-names.restarting") ?? {};
+    const activeRestarts = new Set(
+      Object.entries(restartingMap)
+        .filter(([, meta]) => meta && Number(meta.expiresAt || 0) > now)
+        .map(([addr]) => addr),
+    );
+    if (activeRestarts.size > 0) {
+      this._suppressScrollUntil = Math.max(this._suppressScrollUntil, now + 2500);
+    }
     const core = visibleAgents(agents(), all);
+    const liveTermAddrs = new Set(all.filter((t) => t.state === "live").map((t) => String(t.address ?? t.id ?? "")));
+    for (const a of core) this._agentSnapshots.set(a.address, a);
+    for (const addr of this._agentSnapshots.keys()) {
+      if (!liveTermAddrs.has(addr)) this._agentSnapshots.delete(addr);
+    }
+    // Keep any restarting agent's row stably in place during the brief exit-to-shell -> relaunch gap
+    // so the sidebar NEVER flickers, shifts height, or jumps scroll position on session restart.
+    if (activeRestarts.size > 0) {
+      const present = new Set(core.map((a) => a.address));
+      const focusedPaneId = focused()?.pane;
+      for (const addr of activeRestarts) {
+        if (present.has(addr) || !liveTermAddrs.has(addr)) continue;
+        const snap = this._agentSnapshots.get(addr);
+        if (snap) core.push({ ...snap, focused: Boolean(focusedPaneId && snap.pane === focusedPaneId) });
+      }
+    }
     if (!checking()) this.pinWork(asked, core, now, cx);
     const raw = pins.drawn(core, asked, now);
+    const curFocused = focused();
+    const autoDoneAddrs = detectBackgroundFinishAddresses(raw, this._prevRawStatus, {
+      focusedPane: curFocused?.pane ?? null,
+      focusedAgent: curFocused?.agent ?? null,
+      activeRestarts,
+      existingMarks: marks(),
+    });
+    if (autoDoneAddrs.length > 0) {
+      const nextMarks = { ...marks() };
+      for (const addr of autoDoneAddrs) nextMarks[addr] = { left: true };
+      setShared(UNREAD, nextMarks);
+    }
+    for (const a of raw) {
+      if (a?.address) this._prevRawStatus.set(a.address, a.status);
+    }
+    for (const addr of this._prevRawStatus.keys()) {
+      if (!liveTermAddrs.has(addr)) this._prevRawStatus.delete(addr);
+    }
     const unread = this.settle(raw, now);
     // A marked idle agent reads as done from here on: its dot, its section, its place.
     let list = raw.map((a) => (a.status === "idle" && unread[a.address] ? { ...a, status: "done", unread: true } : a));
@@ -404,15 +454,44 @@ export default class Agents extends View {
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
+    const bySpacePriority = sort.id === "space-priority";
+    const groupedBySpace = isSpaceGroupedMode(sort.id);
     // A helper's done is its own row's news: it doesn't pull a working parent out of Working.
     const kidRank = (k) => { const s = kidStatus(k, this.listed); return RANK[s === "done" ? "idle" : s] ?? 0; };
-    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));
-    const rankOf = (a) => urgency.get(a.address);
-    if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
-    const pinned = list.filter((a) => a.pinned);
-    const rest = list.filter((a) => !a.pinned);
-    list = [...pinned, ...rest];
-    setAgentOrder(list.map((a) => a.address));
+    const subsByParent = new Map(list.map((a) => [a.address, collapsed ? [] : this.tree(all, a.address)]));
+    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...(subsByParent.get(a.address) ?? []).map((s) => kidRank(s.t)))]));
+    const rankOf = (a) => urgency.get(a.address) ?? 0;
+    const { groups, orderedAgents, agentOrder } = buildAgentGroups(list, {
+      mode: sort.id,
+      rankOf,
+      sinceOf: (a) => this.since(a),
+      labelOfSpace: (a) => (hidden ? alias.project(a.space_name || "") : a.space_name || ""),
+    });
+    list = orderedAgents;
+    setAgentOrder(agentOrder);
+
+    // Map focused agent (or focused sub-agent) back to its owning top-level row for auto-unfold & scroll reveal.
+    let focusedTopAddr = list.find((a) => a.focused || a.address === shown)?.address ?? null;
+    if (!focusedTopAddr && shown) {
+      for (const [parentAddr, subs] of subsByParent) {
+        if (subs.some((s) => s.t.address === shown)) { focusedTopAddr = parentAddr; break; }
+      }
+    }
+    const isRestartScrollSuppressed = activeRestarts.size > 0 || now < this._suppressScrollUntil;
+    const unfoldTargets = isRestartScrollSuppressed
+      ? { unfoldIdle: false, unfoldIds: [] }
+      : resolveAutoUnfoldTargets(groups, focusedTopAddr, this._lastFocusedAddr, this.folded, this.idleOpen);
+    if (unfoldTargets.unfoldIdle) {
+      this.idleOpen = true;
+      localStorage.setItem("idle.open", "true");
+    }
+    for (const id of unfoldTargets.unfoldIds) {
+      this.folded.delete(id);
+    }
+    const focusChanged = Boolean(!isRestartScrollSuppressed && focusedTopAddr && focusedTopAddr !== this._lastFocusedAddr);
+    if (focusedTopAddr || !isRestartScrollSuppressed) {
+      this._lastFocusedAddr = focusedTopAddr;
+    }
 
     // Helper folds, as the person chose them (localStorage `helpers.folded`). Until they choose, the
     // layout's Helpers option decides; a helper that needs you always shows (as sheet-side).
@@ -428,12 +507,12 @@ export default class Agents extends View {
       cx.notify();
     };
 
-    const withKids = (a, i) => {
-      const subs = collapsed ? [] : this.tree(all, a.address);
+    const withKids = (a, i, compactBlocked = byPriority) => {
+      const subs = subsByParent.get(a.address) ?? [];
       const helpers = helpersOf(a, subs);
-      const r = row(a, i, subs, helpers);
+      const r = row(a, i, subs, helpers, compactBlocked);
       if (helpers.folded) return [r];
-      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, compactBlocked))];
     };
 
     // The fold chevron; folded, the count too, colored by the most urgent one. Forced open by a
@@ -479,7 +558,7 @@ export default class Agents extends View {
       if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
     }
 
-    const row = (a, i, subs = [], helpers = { folded: false, forced: false }) => {
+    const row = (a, i, subs = [], helpers = { folded: false, forced: false }, compactBlocked = byPriority) => {
       const more = detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
@@ -548,7 +627,7 @@ export default class Agents extends View {
       const full = byPriority || isPinned;
       // The ring of an idle agent marks it unread; the dot of a marked one, read again.
       // A wider target than the dot, in the same room: the mark's 14 px slot.
-      const dot = this.status(t, a, byPriority && !isPinned);
+      const dot = this.status(t, a, compactBlocked && !isPinned);
       const mark = a.unread || a.status === "idle"
         ? h_flex()
           .id(`mark-${a.address}`)
@@ -596,7 +675,7 @@ export default class Agents extends View {
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`).flex_none()
           .when(subs.length > 0 && !helpers.forced, el => el.on_click(toggleHelpers(a, helpers.folded))).child(pic)))
         .child(h_flex().flex_1().min_w(0).items_center().gap(5)
-          .child(div().min_w(0).max_w(full && more ? 112 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(shownName))
+          .child(div().min_w(0).when(full && Boolean(more), (el) => el.max_w(130)).when(!full || !more, (el) => el.flex_1()).truncate().text_color(idle ? t.muted : t.foreground).child(shownName))
           .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${shownMore}`))))
         .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(shownMachine)))
         .when((shared("agent-orchestrator.queue-counts")?.[a.address]?.count ?? 0) > 0, el => {
@@ -611,22 +690,71 @@ export default class Agents extends View {
         .child(mark);
     };
 
-    // Groups in list order: spaces (grouped) or priority sections. Agents of a
-    // space are next to each other in agents(), so neighbours make a group.
-    const groups = pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : [];
-    for (const a of rest) {
-      const r = rankOf(a) || RANK.idle;
-      const id = byPriority ? `sec-${r}` : `sp-${a.space}`;
-      if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
-      else groups.push({ id, label: byPriority ? SECTION[r] : hidden ? alias.project(a.space_name || "") : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, idle: byPriority && r === RANK.idle, members: [a] });
-    }
-
     // A group's header, as sheet-side draws it; it folds the group. Folded, it says how many and the
-    // most urgent state. The Idle section starts folded and remembers whether it is open.
+    // most urgent state (including sub-agent urgency via g.topStatus). The Idle section starts folded.
+    // In `space-priority`, each space is rendered as a crisp 3-level tree (inspired by Codex/ZCode/Orca):
+    //   Level 1: High-contrast semibold Scope header with left chevron + right active pill (or muted count)
+    //   Level 2: Indented tree-rail status pill (Working/Done/Needs you/Idle) only when the Scope has active agents
+    //   Level 3: Indented session rows along a continuous 1px vertical tree rail
     const isOpen = (g) => (g.idle ? this.idleOpen : !this.folded.has(g.id));
-    const header = (g) => {
+    const isSubOpen = (sub) => !this.folded.has(sub.id);
+    const spaceSummary = (g) => {
+      const c = g.statusCounts;
+      if (!c) return null;
+      if (!g.hasActive) {
+        return c.idle > 0
+          ? div().flex_none().text_size(11).text_color(t.dim).child(String(c.idle))
+          : null;
+      }
+      const items = [];
+      if (c.blocked > 0) {
+        items.push(h_flex().h(18).px(6).gap(3).flex_none().items_center().rounded(9)
+          .bg(tint(t.blocked, "22")).text_color(t.blocked).text_size(10.5).font_semibold()
+          .child(`! ${c.blocked}`));
+      }
+      if (c.done > 0) {
+        items.push(h_flex().h(18).px(6).gap(4).flex_none().items_center().rounded(9)
+          .bg(tint(t.done, "1E")).text_color(t.done).text_size(10.5).font_semibold()
+          .child(div().size(6).rounded_full().bg(t.done))
+          .child(String(c.done)));
+      }
+      if (c.working > 0) {
+        items.push(h_flex().h(18).px(6).gap(4).flex_none().items_center().rounded(9)
+          .bg(tint(t.working, "20")).text_color(t.working).text_size(10.5).font_semibold()
+          .child(svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.working).spin(900))
+          .child(String(c.working)));
+      }
+      return items.length ? h_flex().gap(5).flex_none().items_center().children(items) : null;
+    };
+    const header = (g, isFirstSpace = false) => {
       const open = isOpen(g);
-      const top = g.members.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
+      const top = g.topStatus;
+      const showSpaceTree = bySpacePriority && g.id !== "pinned";
+      const summary = showSpaceTree ? spaceSummary(g) : null;
+      if (showSpaceTree) {
+        return h_flex()
+          .id(g.id)
+          .mt(isFirstSpace ? 4 : 6)
+          .h(28)
+          .pl(6)
+          .pr(10)
+          .gap(5)
+          .flex_none()
+          .items_center()
+          .rounded(7)
+          .text_size(12)
+          .text_color(t.foreground)
+          .hover((s) => s.bg(t.hover))
+          .cursor_pointer()
+          .on_click((_e, cx) => {
+            if (open) this.folded.add(g.id);
+            else this.folded.delete(g.id);
+            cx.notify();
+          })
+          .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
+          .child(div().flex_1().min_w(0).font_semibold().truncate().child(g.label))
+          .when(Boolean(summary), (el) => el.child(summary));
+      }
       return h_flex()
         .id(g.id)
         .mt(4)
@@ -651,12 +779,99 @@ export default class Agents extends View {
           cx.notify();
         })
         .child(div().flex_1())
-        .when(!open && !byPriority && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
+        .when(!open && groupedBySpace && top && top !== "idle", (el) => el.child(this.status(t, { status: top }, true)))
         .when(!open || g.idle, (el) => el.child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(13).flex_none().text_color(t.dim)));
     };
-    const rows = collapsed
-      ? list.flatMap(withKids)
-      : groups.flatMap((g) => [header(g), ...(isOpen(g) ? g.members.flatMap(withKids) : [])]);
+    const treeWrap = (el, extraPl = 0) => div()
+      .ml(11)
+      .pl(7 + extraPl)
+      .border_l(1)
+      .border_color(tint(t.dim, "28"))
+      .flex_none()
+      .child(el);
+    const subHeader = (sub) => {
+      const open = isSubOpen(sub);
+      const accent = sub.idle ? t.dim : (t[sub.status] ?? t.dim);
+      const glyph = sub.status === "working"
+        ? svg("mods/workspace-chrome/spinner.svg").size(9.5).flex_none().text_color(accent).spin(900)
+        : sub.status === "blocked"
+          ? div().flex_none().text_size(10).font_bold().text_color(accent).child("!")
+          : sub.idle
+            ? div().size(5.5).flex_none().rounded_full().border(1.3).border_color(t.dim)
+            : div().size(5.5).flex_none().rounded_full().bg(accent);
+      const inner = h_flex()
+        .id(sub.id)
+        .h(24)
+        .px(2)
+        .flex_none()
+        .items_center()
+        .rounded(6)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          if (open) this.folded.add(sub.id);
+          else this.folded.delete(sub.id);
+          cx.notify();
+        })
+        .child(h_flex()
+          .h(18)
+          .px(7)
+          .gap(5)
+          .flex_none()
+          .items_center()
+          .rounded(9)
+          .bg(tint(accent, sub.idle ? "14" : "1C"))
+          .text_size(10.5)
+          .font_semibold()
+          .text_color(sub.idle ? t.muted : accent)
+          .child(glyph)
+          .child(`${sub.label} · ${sub.members.length}`))
+        .child(div().flex_1())
+        .when(!open || sub.idle, (el) => el.child(div().pr(6).child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim))));
+      return treeWrap(inner, 0);
+    };
+    let focusedRowIdx = -1;
+    let rows;
+    if (collapsed) {
+      rows = list.flatMap((a, idx) => {
+        if (a.address === focusedTopAddr) focusedRowIdx = idx;
+        return withKids(a, idx);
+      });
+    } else {
+      rows = [];
+      let spaceIndex = 0;
+      for (const g of groups) {
+        const showSpaceTree = bySpacePriority && g.id !== "pinned";
+        const isFirstSpace = showSpaceTree && spaceIndex === 0;
+        if (showSpaceTree && spaceIndex > 0) {
+          rows.push(div().mx(6).mt(6).h(1).flex_none().bg(tint(t.dim, "1A")));
+        }
+        if (showSpaceTree) spaceIndex++;
+        rows.push(header(g, isFirstSpace));
+        if (!isOpen(g)) continue;
+        if (g.showSubSections) {
+          for (const sub of g.subSections) {
+            rows.push(subHeader(sub));
+            if (!isSubOpen(sub)) continue;
+            for (let mIdx = 0; mIdx < sub.members.length; mIdx++) {
+              const a = sub.members[mIdx];
+              if (a.address === focusedTopAddr) focusedRowIdx = rows.length;
+              rows.push(...withKids(a, mIdx, true).map((el) => treeWrap(el, 4)));
+            }
+          }
+        } else {
+          for (let mIdx = 0; mIdx < g.members.length; mIdx++) {
+            const a = g.members[mIdx];
+            if (a.address === focusedTopAddr) focusedRowIdx = rows.length;
+            const built = withKids(a, mIdx);
+            rows.push(...(showSpaceTree ? built.map((el) => treeWrap(el, 0)) : built));
+          }
+        }
+      }
+    }
+    if (focusChanged && focusedRowIdx >= 0) {
+      this.scroll?.scroll_to_item?.(focusedRowIdx);
+    }
 
     // Sheet-side's heading: "Agents 12", and grouped by space (no "Needs you" group then), how many need you.
     const needs = byPriority ? 0 : raw.filter((a) => a.status === "blocked").length;
@@ -685,8 +900,8 @@ export default class Agents extends View {
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .cursor_pointer()
         .tooltip(`Sort agents: ${sort.label}`)
-        .on_click(() => openOverlay({ mod: MOD, kind: "popup", width: 200, height: 140, props: { sortMenu: true } }))
-        .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(15).flex_none()));
+        .on_click(() => openOverlay({ mod: MOD, kind: "popup", width: 244, props: { sortMenu: true } }))
+        .child(svg(sort.icon).size(15).flex_none()));
 
     return v_flex()
       .size_full()
@@ -698,7 +913,7 @@ export default class Agents extends View {
           .tooltip("Older versions and agents inside tmux may not report it.")
           .child("Agents show up here once they report their status.")),
       )
-      .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).overflow_y_scrollbar().mode("hover").children(rows))
+      .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(4).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll).children(rows))
       .when(collapsed, (el) =>
         el.child(h_flex().h(28).flex_none().items_center().justify_center()
           .child(div().id("collapse").text_color(t.dim).hover((s) => s.text_color(t.foreground)).tooltip("Expand sidebar")

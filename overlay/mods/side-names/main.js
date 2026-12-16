@@ -30,6 +30,7 @@ export default class SheetSide extends View {
 
   close() {
     this.spaces?.close?.();
+    this.menu?.close?.();
     this.scroll?.release?.();
   }
 
@@ -85,7 +86,7 @@ export default class SheetSide extends View {
     const machine = spaces().find(s => s.active)?.machine ?? null;
     // names: made up while hidden; this computer's label stays.
     const label = machine ? (shared("names.hidden") === true ? alias.machine(machine) : machine) : "This computer";
-    const openMachines = () => openOverlay({ mod: "side-names", kind: "popup", width: 220, height: 320,
+    const openMachines = () => openOverlay({ mod: "side-names", kind: "popup", width: 256,
       props: { menu: "machines" } });
     const settings = this.button(t, "sheet-settings", "settings", "Settings", () => run("app.settings"))
       .relative().when(Boolean(updates().app.ready), el => el.child(div().absolute().top(3).right(3).size(5).rounded_full().bg(t.accent)));
@@ -145,10 +146,12 @@ export default class SheetSide extends View {
   }
 
   agentList(t, narrow) {
+    const sortMode = shared("agents.sort");
     const grouped = groupedBySpace();
+    const sortLabel = sortMode === "space-priority" ? "Grouped by space · Priority" : grouped ? "Grouped by space" : "Priority";
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
-      `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
-      () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
+      `Sort agents: ${sortLabel}`,
+      () => openOverlay({ mod: "mark-agents-unread", kind: "popup", width: 244, props: { sortMenu: true } }));
     return v_flex().size_full().min_h(0).text_size(13)
       .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t)).mx(8).mt(6).child(sort)))
       .when(!narrow && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)

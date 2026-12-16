@@ -111,6 +111,7 @@ function makeHcRunner({ hcBin = "hc", env, mockBinDir = "" }) {
         timeout: timeoutMs,
         env,
         maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
       });
       return { code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
     } catch (e) {
@@ -152,7 +153,18 @@ function isShellAgentSafeToKey(info) {
 // Re-verifies `hc get` before EVERY keystroke so `ctrl+d` is NEVER sent to bare zsh!
 export async function terminateAgentTerminal(
   candidate,
-  { hcExec, hcGet, hcRead, timings = {}, allowSignals = true, killFn = process.kill } = {},
+  {
+    hcExec,
+    hcGet,
+    hcRead,
+    timings = {},
+    allowSignals = true,
+    killFn = process.kill,
+    ensureKeep = true,
+    abortIfEscalatedFromIdle = false,
+    expectedSessionId = "",
+    allowExplicitProcess = false,
+  } = {},
 ) {
   const addr = String(candidate?.address || "").trim();
   if (!addr) return { status: "skipped", reason: "missing-address", screen: "", exited: false };
@@ -161,9 +173,9 @@ export async function terminateAgentTerminal(
     escWait: timings.escWait ?? 120,
     busyCtrlC1: timings.busyCtrlC1 ?? 250,
     busyCtrlC2: timings.busyCtrlC2 ?? 450,
-    ctrlD1: timings.ctrlD1 ?? 650,
+    ctrlD1: timings.ctrlD1 ?? 450,
     ctrlC1: timings.ctrlC1 ?? 220,
-    ctrlC2: timings.ctrlC2 ?? 550,
+    ctrlC2: timings.ctrlC2 ?? 1200,
     sigIntWait: timings.sigIntWait ?? 450,
     sigTermWait: timings.sigTermWait ?? 650,
     sigKillWait: timings.sigKillWait ?? 300,
@@ -186,10 +198,40 @@ export async function terminateAgentTerminal(
     return { status: "already-shell", reason: "already-at-shell", screen: "", exited: true, shellAlive: true };
   }
 
+  const normProc = (s) => String(s ?? "").trim().split(/[\\/]/).pop().replace(/^-/, "").replace(/\.(?:exe|cmd|bat|ps1)$/i, "").toLowerCase();
   const shellWrapped = isShellWrappedTerminal(info);
   const initialPid = candidate.fgPid || info.foreground?.pid || info.pid;
-  const sameProcess = cur => Boolean(cur && initialPid && (cur.foreground?.pid || cur.pid) === initialPid);
-  if (!sameProcess(info)) return failed;
+  const initialFgName = normProc(candidate.fgName || info.foreground?.name || "");
+  const sameProcess = (cur) => {
+    if (!cur || !initialPid) return false;
+    if ((cur.foreground?.pid || cur.pid) !== initialPid) return false;
+    const curFgName = normProc(cur.foreground?.name || "");
+    if (initialFgName && curFgName && curFgName !== initialFgName) {
+      return false;
+    }
+    return true;
+  };
+  if (!sameProcess(info)) return { status: "aborted-process-changed", method: "process-changed", exited: false };
+
+  // Pre-exit TOCTOU guard: if caller did NOT confirm interrupting a busy/blocked turn,
+  // abort immediately if the same PID escalated from Idle/Done into Working/Blocked or switched session ID!
+  const checkToctou = (cur) => {
+    if (!cur || cur.state !== "live") return null;
+    if (!sameProcess(cur)) return { status: "aborted-process-changed", method: "process-changed", exited: false };
+    if (abortIfEscalatedFromIdle && isTerminalBusy(cur)) {
+      return { status: "aborted-became-busy", method: "became-busy", exited: false };
+    }
+    if (expectedSessionId) {
+      const liveResume = parseResumeFromArgv(cur.foreground?.argv) || (!shellWrapped ? parseResumeFromArgv(cur.argv) : null);
+      if (liveResume?.sessionId && liveResume.sessionId !== expectedSessionId) {
+        return { status: "aborted-session-changed", method: "session-changed", exited: false };
+      }
+    }
+    return null;
+  };
+  const initialToctou = checkToctou(info);
+  if (initialToctou) return initialToctou;
+
   let preExitScreen = "";
   if (!shellWrapped && !candidate.preResume) {
     // Capture screen BEFORE terminating a direct-exec terminal (its buffer disappears on exit)
@@ -200,15 +242,36 @@ export async function terminateAgentTerminal(
     if (!cur?.state) return false;
     return cur.state !== "live" || (shellWrapped && isLiveBackAtShell(cur));
   };
-  const canSendKey = (cur) => sameProcess(cur) && (shellWrapped ? isShellAgentSafeToKey(cur) : isDirectAgentAlive(cur));
+  // When caller explicitly verified foreground identity (e.g. Node-wrapped npm CLI like `node .../codex.js`),
+  // `allowExplicitProcess` lets `sameProcess(cur)` authorize exit keys even if `cur.status` hasn't reported OSC 7501 yet.
+  const canSendKey = (cur) => sameProcess(cur) && (
+    allowExplicitProcess
+      ? Boolean(cur && cur.state === "live" && (!shellWrapped || !isLiveBackAtShell(cur)))
+      : (shellWrapped ? isShellAgentSafeToKey(cur) : isDirectAgentAlive(cur))
+  );
 
+  let abortedResult = null;
+  let sentFirstKey = false;
   const sendKeyAndCheck = async (key, waitMs) => {
     info = await hcGet(addr);
     if (isDone(info)) return true;
+    // Before sending the very first exit keystroke, enforce strict TOCTOU check so Idle->Working never gets killed silently!
+    if (!sentFirstKey) {
+      const guard = checkToctou(info);
+      if (guard) { abortedResult = guard; return false; }
+    }
     if (!canSendKey(info)) return isDone(info);
+    sentFirstKey = true;
     await hcExec(["keys", addr, key], 3000);
-    await sleep(waitMs);
-    info = await hcGet(addr);
+    const sliceMs = waitMs > 180 ? 150 : waitMs;
+    let elapsed = 0;
+    while (elapsed < waitMs) {
+      const step = Math.min(sliceMs, waitMs - elapsed);
+      await sleep(step);
+      elapsed += step;
+      info = await hcGet(addr);
+      if (isDone(info)) return true;
+    }
     return isDone(info);
   };
 
@@ -218,24 +281,35 @@ export async function terminateAgentTerminal(
   // Phase 1: Force-interrupt busy/working agent cleanly
   if (isTerminalBusy(info)) {
     if (await sendKeyAndCheck("esc", t.escWait)) { exited = true; method = "esc"; }
+    if (abortedResult) return abortedResult;
     if (!exited && await sendKeyAndCheck("ctrl+c", t.busyCtrlC1)) { exited = true; method = "busy-ctrl+c#1"; }
+    if (abortedResult) return abortedResult;
     if (!exited && await sendKeyAndCheck("ctrl+c", t.busyCtrlC2)) { exited = true; method = "busy-ctrl+c#2"; }
+    if (abortedResult) return abortedResult;
   }
 
   // Phase 2: Graceful CLI exit keys (allows CLIs to flush state & print resume ID)
   // Foreground metadata can lag exit. A second EOF would close the parent shell.
-  const keySteps = [
-    ["ctrl+d", t.ctrlD1, "ctrl+d#1"],
+  // On Windows shells (PowerShell/PSReadLine/CMD), skip ctrl+d so PSReadLine never closes the parent shell.
+  const isWinShell = ["powershell", "pwsh", "cmd"].includes(normProc((info.argv ?? [])[0] || ""));
+  const keySteps = isWinShell
+    ? [
+      ["ctrl+c", t.ctrlC1, "ctrl+c#1"],
+      ["ctrl+c", t.ctrlC2, "ctrl+c#2"],
+    ]
+    : [
+      ["ctrl+d", t.ctrlD1, "ctrl+d#1"],
 
-    ["ctrl+c", t.ctrlC1, "ctrl+c#1"],
-    ["ctrl+c", t.ctrlC2, "ctrl+c#2"],
-  ];
+      ["ctrl+c", t.ctrlC1, "ctrl+c#1"],
+      ["ctrl+c", t.ctrlC2, "ctrl+c#2"],
+    ];
   for (let i = 0; i < keySteps.length && !exited; i++) {
     const [key, waitMs, label] = keySteps[i];
     if (await sendKeyAndCheck(key, waitMs)) {
       exited = true;
       method = label;
     }
+    if (abortedResult) return abortedResult;
   }
 
   // Phase 3: OS signal escalation for stubborn local agents (never kills parent shell!)
@@ -257,7 +331,7 @@ export async function terminateAgentTerminal(
         await sleep(waitMs);
         info = await hcGet(addr);
         if (isDone(info)) { exited = true; method = sig; break; }
-        if (!isShellAgentSafeToKey(info) || info.foreground?.pid !== targetPid) break;
+        if (!canSendKey(info) || info.foreground?.pid !== targetPid) break;
       }
     } else if (!shellWrapped && canSendKey(info)) {
       const targetPid = info.foreground?.pid || info.pid;
@@ -301,9 +375,9 @@ export async function terminateAgentTerminal(
   if (exited && shellAlive && !candidate.preResume) {
     screen = await hcRead(addr, 45);
   }
-  // Restart-safety: ensure surviving local shell-wrapped terminals are marked `keep=true`
-  // so even if Herdr or `hc` server is force-quit / crashes / reboots, tabs respawn at zsh ready for in-place Resume!
-  if (exited && shellWrapped && shellAlive && !isRemote && info && !info.keep) {
+  // Restart-safety: ensure surviving local shell-wrapped terminals are marked `keep=true` ONLY when requested
+  // (Suspend sets ensureKeep=true; single-session Restart sets ensureKeep=false to preserve original keep lifecycle).
+  if (ensureKeep && exited && shellWrapped && shellAlive && !isRemote && info && !info.keep) {
     await hcExec(["keep", addr], 3000);
   }
 
@@ -477,7 +551,7 @@ export async function runSendBatchAction({
       info = await hcGet(addr);
     }
 
-    const r = await hcExec(["send", addr, cmd], 5000);
+    const r = await hcExec(["send", "--force", addr, cmd], 5000);
     if (r.code !== 0) {
       return { address: addr, ok: false, alreadyLive: false, reason: r.stderr.trim() || `hc send exit ${r.code}` };
     }

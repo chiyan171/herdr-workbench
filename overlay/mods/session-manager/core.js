@@ -1062,12 +1062,16 @@ export function isTerminalBusy(term) {
   return st === "working" || st === "blocked" || st === "running" || st === "busy";
 }
 
+function normShellBin(raw) {
+  return String(raw ?? "").trim().split(/[\\/]/).pop().replace(/^-/, "").replace(/\.exe$/i, "").toLowerCase();
+}
+
 export function isLiveBackAtShell(info) {
   if (!info || info.state !== "live") return false;
-  const fgName = String(info.foreground?.name ?? "").trim().toLowerCase();
+  const fgName = normShellBin(info.foreground?.name ?? "");
   if (fgName && SHELL_NAMES.has(fgName)) return true;
   if (!fgName && !info.status) return true;
-  const argv0 = String((info.argv ?? [])[0] ?? "").split("/").pop().replace(/^-/, "").toLowerCase();
+  const argv0 = normShellBin((info.argv ?? [])[0] ?? "");
   if (info.foreground?.pid && info.pid && info.foreground.pid === info.pid && SHELL_NAMES.has(argv0)) return true;
   return false;
 }
@@ -1945,7 +1949,7 @@ export const SUSPEND_STORE_VERSION = 1;
 
 export function isShellWrappedTerminal(term) {
   if (!term || (term.state && term.state !== "live")) return false;
-  const argv0 = String((term.argv ?? [])[0] ?? "").split("/").pop().replace(/^-/, "").toLowerCase();
+  const argv0 = normShellBin((term.argv ?? [])[0] ?? "");
   if (SHELL_NAMES.has(argv0)) return true;
   return Boolean(term.foreground?.pid && term.pid && term.foreground.pid !== term.pid);
 }
@@ -1953,7 +1957,7 @@ export function isShellWrappedTerminal(term) {
 export function isSuspendableAgentTerminal(term, pane = null) {
   if (!term || (term.state && term.state !== "live")) return false;
   if (pane?.mod) return false;
-  const fgName = String(term.foreground?.name ?? "").trim().toLowerCase();
+  const fgName = normShellBin(term.foreground?.name ?? "");
   if (fgName && SHELL_NAMES.has(fgName)) return false;
   if (isLiveBackAtShell(term)) return false;
   if (inferAgentFromTerminal(term, { allowRemote: true })) return true;
