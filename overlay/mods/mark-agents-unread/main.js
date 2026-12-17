@@ -261,7 +261,7 @@ export default class Agents extends View {
   }
 
   menu(a) {
-    openOverlay({ mod: MOD, kind: "popup", width: 210, height: 185, props: { menu: { address: a.address } } });
+    openOverlay({ mod: MOD, kind: "popup", width: 248, props: { menu: { address: a.address } } });
   }
 
   // The unread marks, less the ones that have served: the agent was opened again after the

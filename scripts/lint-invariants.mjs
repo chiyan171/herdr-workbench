@@ -877,6 +877,7 @@ for (const [file, groupMods] of [
   ["link-router.js", ["docview", "editor-links", "file-editor", "git-panel", "web-viewer"]],
   ["models.js", ["git-panel", "scheduler"]],
   ["tab-tools.js", ["pane-names", "tabs-names"]],
+  ["session-ref.js", ["session-manager", "mark-agents-unread", "pane-names"]],
 ]) {
   const base = fs.readFileSync(path.join(MODS_DIR, groupMods[0], file), "utf8");
   for (let i = 1; i < groupMods.length; i++) {

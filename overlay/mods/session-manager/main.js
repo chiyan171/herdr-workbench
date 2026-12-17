@@ -11,6 +11,7 @@ import {
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { runRemotePython } from "./remote-exec.js";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform } from "./platform-runtime.js";
+import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
 import {
   agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, buildSuspendedIdSet, canDeleteSession,
   canReconnectLiveTerminal, captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectSuspendCandidates, collectVisibleSessionKeys,
@@ -850,6 +851,54 @@ export default class SessionManager extends View {
         cx.notify();
       }
     });
+  }
+
+  _sessionCopyInfo(session, liveMap) {
+    const m = normalizeMachine(session?.machine);
+    const lk = liveSessionKey(m, session?.id);
+    const liveTerm = liveMap?.get(lk) || (!m ? liveMap?.get(session?.id) : null) || null;
+    const addr = liveTerm ? String(liveTerm.address ?? liveTerm.id ?? "") : "";
+    const paneObj = addr ? (panes() ?? []).find((p) => p.terminal === addr) || null : null;
+    const tabId = paneObj?.tab || liveTerm?.labels?.["herdr.tab"] || "";
+    const spaceObj = tabId ? (spaces() ?? []).find((sp) => (sp.tabs ?? []).some((tb) => tb.id === tabId)) || null : null;
+    const rawId = session?._liveOnly ? resolveLiveSessionId(liveTerm) : String(session?.id ?? "").trim();
+    const loc = formatHerdrLocation({ address: addr, machine: m, pane: paneObj?.pane || "", tab: tabId, space: spaceObj?.id || "" });
+    const ref = buildSessionReference({
+      title: session?.title || liveTerm?.title || "",
+      agent: agentMeta(session?.agent)?.label || session?.agent || "",
+      sessionId: rawId,
+      address: addr,
+      machine: m,
+      pane: paneObj?.pane || "",
+      tab: tabId,
+      space: spaceObj?.id || "",
+      cwd: session?.directory || liveTerm?.cwd || "",
+    });
+    return { rawId, loc, ref, addr };
+  }
+
+  copySessionRef(session, liveMap, cx) {
+    const { ref } = this._sessionCopyInfo(session, liveMap);
+    if (!ref) return;
+    cx.write_to_clipboard(ref);
+    notify({ title: "已复制跨会话引用", body: ref, level: "info", timeout: 2200 });
+  }
+
+  copySessionId(session, liveMap, cx) {
+    const { rawId, loc } = this._sessionCopyInfo(session, liveMap);
+    if (!rawId) {
+      notify({ title: "会话 ID 暂不可用", body: loc.terminalRef ? `新会话尚未写入 ID，可复制位置 ID (${loc.terminalRef})` : "新会话尚未写入 ID", level: "warning", timeout: 2600 });
+      return;
+    }
+    cx.write_to_clipboard(rawId);
+    notify({ title: "已复制会话 ID", body: rawId, level: "info", timeout: 2200 });
+  }
+
+  copySessionLocation(session, liveMap, cx) {
+    const { loc } = this._sessionCopyInfo(session, liveMap);
+    if (!loc.terminalRef) return;
+    cx.write_to_clipboard(loc.terminalRef);
+    notify({ title: "已复制 Herdr 位置 ID", body: loc.terminalRef, level: "info", timeout: 2200 });
   }
 
   copyResumeCommand(session, cx) {
@@ -2273,6 +2322,12 @@ export default class SessionManager extends View {
           .child(btn("sm-d-pin", s.pinned ? "取消置顶" : "置顶", Boolean(s.pinned), (cx) => this.togglePin(s, cx), false, Boolean(s._liveOnly), s._liveOnly ? "新会话尚未写入磁盘历史" : null))
           .child(btn("sm-d-arch", isArch ? "取消归档" : "归档", isArch, (cx) => this.toggleArchive(s, cx), false, Boolean(s._liveOnly), s._liveOnly ? "新会话尚未写入磁盘历史" : null))
           .child(btn("sm-d-copy", "复制命令", false, (cx) => this.copyResumeCommand(s, cx), false, Boolean(s._liveOnly), s._liveOnly ? "新会话尚未生成恢复命令" : null))
+          .child(btn("sm-d-copy-ref", "复制引用", false, (cx) => this.copySessionRef(s, liveMap, cx), false, false, "复制跨会话引用（可直接粘贴给其他 Agent）"))
+          .child(btn("sm-d-copy-id", "复制 ID", false, (cx) => this.copySessionId(s, liveMap, cx), false, Boolean(s._liveOnly) && !resolveLiveSessionId(liveTerm), s._liveOnly ? "新会话尚未生成会话 ID" : `复制会话 ID: ${s.id}`))
+          .when(isLive, (e) => {
+            const locAddr = formatHerdrLocation({ address: String(liveTerm?.address ?? liveTerm?.id ?? ""), machine: sMachine }).terminalRef;
+            return e.child(btn("sm-d-copy-loc", "复制位置", false, (cx) => this.copySessionLocation(s, liveMap, cx), false, false, `复制 Herdr 位置 ID: ${locAddr}`));
+          })
           .child(btn(
             "sm-d-del",
             "删除",
@@ -2793,12 +2848,13 @@ export default class SessionManager extends View {
         const canDel = canDeleteSession(s, liveMap);
         const guardOverlay = (cx) => { this.overlayClickGuardUntil = Date.now() + 240; cx.stop_propagation(); };
         return e.child(h_flex().id("sm-row-dock").absolute().bottom(14).left(0).right(0).justify_center().px(12)
-          .child(h_flex().max_w(540).px(10).h(36).gap(5).items_center().rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+          .child(h_flex().max_w(640).px(10).h(36).gap(5).items_center().rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
             .child(div().max_w(140).min_w(0).truncate().text_size(11).font_medium().text_color(t.foreground).child(s.title || s.id))
             .child(div().w(1).h(14).bg(t.border))
             .child(pill("sm-act-open", "打开", false, (cx) => { guardOverlay(cx); this.activeMenuKey = null; this.openSession(s, cx); cx.notify(); }, null, false))
+            .child(pill("sm-act-ref", "复制引用", false, (cx) => { guardOverlay(cx); this.copySessionRef(s, liveMap, cx); this.activeMenuKey = null; cx.notify(); }, null, false))
             .child(pill("sm-act-ren", "改标题", false, (cx) => { guardOverlay(cx); this.startRename(s, cx); }, null, false))
             .child(pill("sm-act-pin", s.pinned ? "取消置顶" : "置顶", Boolean(s.pinned), (cx) => { guardOverlay(cx); this.togglePin(s, cx); }, null, false))
             .child(pill("sm-act-arch", isArch ? "取消归档" : "归档", isArch, (cx) => { guardOverlay(cx); this.toggleArchive(s, cx); }, null, false))

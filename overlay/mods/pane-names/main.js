@@ -23,9 +23,11 @@ import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, open
 import {
   buildRestartMenuItems, createArmedConfirm, matchesArmedConfirm, resolveRestartButtonPresentation,
 } from "./restart-ui.js";
+import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
 
 const SH_RESTARTING = "session-manager.restarting";
 const SH_RESTART_REQ = "pane-names.restart-req";
+const SH_COPY_REQ = "pane-names.copy-req";
 const SH_QOP = "agent-orchestrator.queue-op";
 const SH_QCOUNTS = "agent-orchestrator.queue-counts";
 const SH_RESTART_ACK = "agent-orchestrator.restart-ack";
@@ -121,7 +123,8 @@ export default class Pane extends View {
     this.armedConfirmByTerm = new Map();
     this.retrySpecByTerm = new Map();
     this._restartReqScheduled = false;
-    if (props()?.restartMenu) {
+    this._copyReqScheduled = false;
+    if (props()?.restartMenu || props()?.copyMenu) {
       this.menuFocus = cx.focus_handle();
       this.menuFocus.focus();
     }
@@ -210,6 +213,126 @@ export default class Pane extends View {
       }
     } catch {}
     return "";
+  }
+
+  _paneCopyInfo(paneObj, spaceObj) {
+    const addr = String(paneObj?.terminal ?? "").trim();
+    const term = addr ? (terminals() ?? []).find((t) => String(t.address ?? t.id ?? "") === addr) || null : null;
+    const machine = spaceObj?.machine || "";
+    const sessionId = resolveLiveSessionId(term);
+    const loc = formatHerdrLocation({
+      address: addr,
+      machine,
+      pane: paneObj?.pane || "",
+      tab: paneObj?.tab || "",
+      space: spaceObj?.id || "",
+    });
+    const ref = buildSessionReference({
+      title: term?.title || paneObj?.title || paneObj?.name || "",
+      agent: paneObj?.program?.name || term?.status?.app || "",
+      sessionId,
+      address: addr,
+      machine,
+      pane: paneObj?.pane || "",
+      tab: paneObj?.tab || "",
+      space: spaceObj?.id || "",
+      cwd: term?.foreground?.cwd || paneObj?.cwd || term?.cwd || "",
+    });
+    return { addr, sessionId, loc, ref };
+  }
+
+  copyPaneRef(paneObj, spaceObj, mode, cx) {
+    const { addr, sessionId, loc, ref } = this._paneCopyInfo(paneObj, spaceObj);
+    if (!addr) return;
+    if (mode === "session") {
+      if (!sessionId) {
+        notify({ title: "会话 ID 暂不可用", body: `新会话尚未写入可解析 ID，可直接复制位置 ID (${loc.terminalRef || addr})`, level: "warning", timeout: 2800 });
+        return;
+      }
+      cx.write_to_clipboard(sessionId);
+      notify({ title: "已复制会话 ID", body: sessionId, level: "info", timeout: 2200 });
+      return;
+    }
+    if (mode === "location") {
+      cx.write_to_clipboard(loc.terminalRef || loc.fullLocation);
+      notify({ title: "已复制 Herdr 位置 ID", body: loc.terminalRef || loc.fullLocation, level: "info", timeout: 2200 });
+      return;
+    }
+    if (mode === "full-location") {
+      cx.write_to_clipboard(loc.fullLocation);
+      notify({ title: "已复制完整位置", body: loc.fullLocation, level: "info", timeout: 2200 });
+      return;
+    }
+    cx.write_to_clipboard(ref);
+    notify({ title: "已复制跨会话引用", body: ref, level: "info", timeout: 2200 });
+  }
+
+  openCopyMenu(paneObj, spaceObj) {
+    if (!paneObj?.terminal) return;
+    const info = this._paneCopyInfo(paneObj, spaceObj);
+    openOverlay({
+      mod: "pane-names",
+      kind: "popup",
+      width: 268,
+      props: {
+        copyMenu: {
+          terminalRef: info.loc.terminalRef || info.addr,
+          fullLocation: info.loc.fullLocation,
+          sessionId: info.sessionId,
+          ref: info.ref,
+        },
+      },
+    });
+  }
+
+  renderCopyMenu(t) {
+    const cm = props()?.copyMenu;
+    const overlayId = props()?.overlay;
+    const items = [
+      { label: "复制引用（给 Agent）", hint: cm?.terminalRef || "", value: cm?.ref, title: "已复制跨会话引用" },
+      { label: "复制位置 ID", hint: cm?.terminalRef || "", value: cm?.terminalRef, title: "已复制 Herdr 位置 ID" },
+      { label: "复制完整位置", hint: "space/tab/pane", value: cm?.fullLocation, title: "已复制完整位置" },
+      { label: "复制会话 ID", hint: cm?.sessionId ? cm.sessionId.slice(0, 8) : "未生成", value: cm?.sessionId, title: "已复制会话 ID", missingMsg: `新会话尚未写入可解析 ID，可直接复制位置 ID (${cm?.terminalRef || ""})` },
+    ];
+    return v_flex()
+      .id("pane-copy-menu")
+      .track_focus(this.menuFocus)
+      .w_full()
+      .p(5)
+      .rounded(10)
+      .bg(t.popover)
+      .text_size(12.5)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          closeOverlay(overlayId);
+          cx.stop_propagation();
+        }
+      })
+      .child(div().flex_none().px(8).pt(3).pb(5).text_size(11).text_color(t.dim).child("复制会话标识"))
+      .children(items.map((item, i) => h_flex()
+        .id(`copy-mi-${i}`)
+        .flex_none()
+        .h(30)
+        .px(8)
+        .gap(8)
+        .rounded(7)
+        .items_center()
+        .justify_between()
+        .cursor_pointer()
+        .text_color(item.value ? t.foreground : t.dim)
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          closeOverlay(overlayId);
+          if (!item.value) {
+            if (item.missingMsg) notify({ title: "会话 ID 暂不可用", body: item.missingMsg, level: "warning", timeout: 2800 });
+            return;
+          }
+          cx.write_to_clipboard(item.value);
+          notify({ title: item.title, body: item.value, level: "info", timeout: 2200 });
+        })
+        .child(svg("mods/file-explorer/copy.svg").size(13).flex_none().text_color(t.muted))
+        .child(div().flex_1().min_w(0).truncate().child(item.label))
+        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(item.hint))));
   }
 
   openRestartMenu(paneObj, spaceObj) {
@@ -731,6 +854,7 @@ export default class Pane extends View {
 
   render(cx) {
     if (props()?.restartMenu) return this.renderRestartMenu(theme());
+    if (props()?.copyMenu) return this.renderCopyMenu(theme());
     const pane = props()?.pane;
     // names: the opt-in for the side-button target.
     const terminalHistory = props()?.terminalHistory === true;
@@ -750,6 +874,33 @@ export default class Pane extends View {
         setShared(SH_RESTART_REQ, null);
         if (Date.now() - (latest.at || 0) < 10000) {
           this.triggerSessionRestart(p, space, latest.action, cx);
+        }
+      });
+    }
+    // Consume deferred right-click copy command after the popup overlay finishes closing.
+    const copyReq = shared(SH_COPY_REQ);
+    const copyMatches = Boolean(copyReq && (copyReq.pane === pane || (copyReq.terminal && copyReq.terminal === p.terminal)));
+    if (copyMatches && !this._copyReqScheduled && !checking()) {
+      this._copyReqScheduled = true;
+      cx.spawn(async (cx) => {
+        await cx.sleep(40);
+        this._copyReqScheduled = false;
+        const latest = shared(SH_COPY_REQ);
+        if (!latest || (latest.pane !== pane && !(latest.terminal && latest.terminal === p.terminal))) return;
+        setShared(SH_COPY_REQ, null);
+        if (Date.now() - (latest.at || 0) < 5000) {
+          const tuiSel = shared("menu-names.tui-sel");
+          if (tuiSel && tuiSel.terminal === latest.terminal && !tuiSel.pending && tuiSel.text && Date.now() - (tuiSel.at || 0) < 5000) {
+            cx.write_to_clipboard(tuiSel.text);
+            setShared("menu-names.tui-sel", null);
+            return;
+          }
+          run("pane.focus", { pane });
+          await cx.sleep(60);
+          run("terminal.copy", {});
+          if (latest.isAgent && latest.terminal) {
+            run("terminal.send_key", { terminal: latest.terminal, keys: "ctrl-shift-c" });
+          }
         }
       });
     }
@@ -844,6 +995,22 @@ export default class Pane extends View {
           .child(this.actionPill(t, `ph-handoff-${pane}`, "Handoff", "mods/pane-names/split-right.svg", false,
             "一键打包终端输出与 Git 摘要交接给其他 Agent",
             () => setShared("agent-orchestrator.open", { mode: "handoff", terminal: p.terminal, space: space?.id, folder: p.cwd, on: space?.machine ?? null, at: Date.now() })))
+          .child(h_flex()
+            .id(`ph-copy-${pane}`)
+            .w(24)
+            .h(22)
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(5)
+            .cursor_pointer()
+            .text_color(t.dim)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(`左键复制跨会话引用（给 Agent） · 右键更多（位置 ID ${p.terminal} / 会话 ID）`)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openCopyMenu(p, space); })
+            .on_click((_e, cx) => { cx.stop_propagation(); this.copyPaneRef(p, space, "ref", cx); })
+            .child(svg("mods/file-explorer/copy.svg").size(13).flex_none()))
           .child(h_flex()
             .id(`ph-restart-${pane}`)
             .when(rp.state === "armed" || rp.state === "retry", (b) => b.px(7).gap(4))

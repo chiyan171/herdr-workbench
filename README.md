@@ -1,6 +1,6 @@
 # Herdr Workbench
 
-在 Herdr Desktop 中一站式完成**项目文档预览、HTML 实时渲染、跨 Agent 会话管理、Prompt 模板化、定时自动化、Git 差异审查与 Worktree 多 Agent 编排**。安装器将 29 个 Mod 与 `herdr-powertools` 布局无损装入现有桌面应用，现已全面支持 **macOS (Apple Silicon / Intel)** 与 **Windows 11 x64** 双端原生体验。
+在 Herdr Desktop 中一站式完成**项目文档预览、HTML 实时渲染、跨 Agent 会话管理、Prompt 模板化、定时自动化、Git 差异审查与 Worktree 多 Agent 编排**。安装器将 30 个 Mod 与 `herdr-powertools` 布局无损装入现有桌面应用，现已全面支持 **macOS (Apple Silicon / Intel)** 与 **Windows 11 x64** 双端原生体验。
 
 [安装](#安装) · [模块图文导览](#模块图文导览) · [双端默认快捷键](#双端默认快捷键) · [升级与恢复](#升级与恢复) · [变更日志](CHANGELOG.md) · [版本下载](https://github.com/chiyan171/herdr-workbench/releases) · [三平台 CI](https://github.com/chiyan171/herdr-workbench/actions/workflows/ci.yml)
 
@@ -16,7 +16,7 @@
 
 ### Windows 11 x86_64（正式完整支持）
 
-无需安装 `sh.exe` 或 `bash.exe` 即可完整运行全部 29 个 Mod 与本地工作区（零 `sh` 文件树/检索/Git/Diff、原生 PowerShell 调度、Chrome/Edge HTML 实时预览、Fluent 窗控与原生快捷键自动映射）。可选安装便携版 `ripgrep`、`poppler`、`LibreOffice`、`gh` 以解锁 PDF/Office 高清逐页渲染与 PR 面板。
+无需安装 `sh.exe` 或 `bash.exe` 即可完整运行全部 30 个 Mod 与本地工作区（零 `sh` 文件树/检索/Git/Diff、原生 PowerShell 调度、Chrome/Edge HTML 实时预览、Fluent 窗控与原生快捷键自动映射）。可选安装便携版 `ripgrep`、`poppler`、`LibreOffice`、`gh` 以解锁 PDF/Office 高清逐页渲染与 PR 面板。
 
 ```powershell
 & ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.ps1')))
@@ -185,7 +185,7 @@ flowchart LR
 | **PDF** | `.pdf` |
 | **图片** | `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.bmp`, `.ico`, `.icns`, `.heic`, `.heif`, `.avif`, `.tif`, `.tiff` |
 
-## 29 个 Mod 清单
+## 30 个 Mod 清单
 
 | 套件 | 数量 | 协议 | Mod 列表 |
 | :--- | :---: | :---: | :--- |

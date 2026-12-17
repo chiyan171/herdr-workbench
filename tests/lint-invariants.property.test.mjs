@@ -366,8 +366,18 @@ test("LINT-DAEMON-RETRY & LINT-WV-1: counterfactual fail-before / pass-after pro
   }
 });
 
-test("Full repository runLint() passes with 0 violations across all 29 mods", () => {
+test("Full repository runLint() passes with 0 violations across all 30 mods", () => {
   const { violations, modCount } = runLint();
-  assert.equal(modCount, 29);
+  assert.equal(modCount, 30);
   assert.deepEqual(violations, []);
+});
+
+test("menu-names starts with no pre-selected item (this.at = -1) and preserves Copy wiring", () => {
+  const menuSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/menu-names/main.js"), "utf8");
+  const paneSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/pane-names/main.js"), "utf8");
+  assert.ok(menuSrc.includes("this.at = -1;"), "menu-names must not pre-select Copy on open");
+  assert.ok(menuSrc.includes('["Copy", "terminal.copy"'), "menu-names must expose Copy item on pane menu");
+  assert.ok(menuSrc.includes("readSelectedText("), "menu-names must capture Herdr selection in init()");
+  assert.ok(paneSrc.includes('SH_COPY_REQ = "pane-names.copy-req"'), "pane-names must consume deferred copy-req");
+  assert.ok(paneSrc.includes('keys: "ctrl-shift-c"'), "pane-names must forward ctrl-shift-c for TUI selections");
 });

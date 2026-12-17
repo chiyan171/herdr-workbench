@@ -1,6 +1,7 @@
 {
   "id": "root",
   "title": "Power Tools",
+  "terminal_menu": "menu-names",
   "preview": "mods/powertools-settings/layout-preview.svg",
   "cloned_from": {
     "name": "main",
