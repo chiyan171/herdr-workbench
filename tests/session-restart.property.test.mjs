@@ -9,9 +9,11 @@ import {
   buildShellRestartCommand,
   classifyRestartPreflight,
   detectBrandNewEmptyAgent,
+  detectCodexSessionLockedScreen,
   detectTargetShell,
   detectUnsentDraftHeuristic,
   encodePiSessionDirName,
+  extractLiveSessionIdFromScreen,
   normalizeBinName,
   parseSessionFromArgv,
   redactCommandForLog,
@@ -21,6 +23,7 @@ import {
   acquireRestartLock,
   readLockFile,
   releaseRestartLock,
+  resolveClaudeSessionIdFromDisk,
   resolvePiSessionIdFromDisk,
   runRetryLaunchAction,
   runShellWrappedRestart,
@@ -66,11 +69,11 @@ test("SR1: cross-platform binary/shell detection & lossless flag-preserving resu
     ["claude", "--model", "claude-opus-4-6", "--dangerously-skip-permissions", "--effort", "high", "--resume", "sess-9999"],
   );
 
-  // Codex preserves -p profile & -m model and ensures --no-daemon before resume <id>
+  // Codex preserves -p profile & -m model WITHOUT force-injecting --no-daemon (prevents daemon lock conflict)
   const codexArgv = ["codex", "-p", "work", "-m", "gpt-5.4", "resume", "codex-7777"];
   assert.deepEqual(
     buildPreservedRestartArgv({ fgArgv: codexArgv, agent: "codex", sessionId: "codex-7777", mode: "resume" }),
-    ["codex", "--no-daemon", "-p", "work", "-m", "gpt-5.4", "resume", "codex-7777"],
+    ["codex", "-p", "work", "-m", "gpt-5.4", "resume", "codex-7777"],
   );
 
   // Windows npm/node-wrapped Claude CLI (`node.exe C:\...\@anthropic-ai\claude-code\cli.js`) unwraps & preserves flags!
@@ -814,4 +817,76 @@ test("SR10: brand-new empty Agent TUI (even with shell turn > 0) 1-click fresh r
   assert.match(agentsMain, /pane-names\.restarting/);
   assert.match(agentsMain, /_agentSnapshots/);
   assert.match(agentsMain, /_suppressScrollUntil/);
+});
+
+test("SR11: Codex never force-injects --no-daemon, normalizes vendor path, extracts wrapped status-bar UUID for 1-click Tier A, detects lock screen, and resolves Claude disk sessions", () => {
+  // 1. Internal npm vendor binary path normalizes back to canonical `codex`, preserving user flags without forcing `--no-daemon`
+  const vendorCodex = [
+    "/opt/nvm/versions/node/v24.13.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+  ];
+  assert.deepEqual(
+    buildPreservedRestartArgv({ fgArgv: vendorCodex, agent: "codex", sessionId: "01a2814a-14ec-7292-b977-62f5673a0c45", mode: "resume" }),
+    ["codex", "resume", "01a2814a-14ec-7292-b977-62f5673a0c45"],
+  );
+  // Preserves --no-daemon if originally passed, UNLESS stripNoDaemon is set (lock recovery)
+  const noDaemonCodex = [...vendorCodex, "--no-daemon", "resume", "01a2814a-14ec-7292-b977-62f5673a0c45"];
+  assert.deepEqual(
+    buildPreservedRestartArgv({ fgArgv: noDaemonCodex, agent: "codex", sessionId: "01a2814a-14ec-7292-b977-62f5673a0c45", mode: "resume" }),
+    ["codex", "--no-daemon", "resume", "01a2814a-14ec-7292-b977-62f5673a0c45"],
+  );
+  assert.deepEqual(
+    buildPreservedRestartArgv({ fgArgv: noDaemonCodex, agent: "codex", sessionId: "01a2814a-14ec-7292-b977-62f5673a0c45", mode: "resume", stripNoDaemon: true }),
+    ["codex", "resume", "01a2814a-14ec-7292-b977-62f5673a0c45"],
+  );
+
+  // 2. Soft-wrapped Codex status-bar UUID extraction upgrades fresh Codex (1+ turns) to Tier A 1-click resume!
+  const wrappedCodexScreen = [
+    "› reply with ok",
+    "• ok",
+    "",
+    "› Ask Codex to do anything",
+    "",
+    "  GPT-6.3 · custom high · Context 1% used · 0.178.0 · 01a2814a-14ec-7292-",
+    "  b977-62f5673a0c45 · Reply with ok",
+    "  ← for agents · ? for shortcuts",
+  ].join("\n");
+  assert.equal(extractLiveSessionIdFromScreen("codex", wrappedCodexScreen), "01a2814a-14ec-7292-b977-62f5673a0c45");
+
+  const preCodex = classifyRestartPreflight({
+    termInfo: {
+      address: "t12b",
+      state: "live",
+      turn: 1,
+      argv: ["/bin/zsh", "-ilc", "codex; exec /bin/zsh -il"],
+      status: { app: "codex", state: "done" },
+      foreground: { pid: 91036, name: "codex", argv: vendorCodex },
+    },
+    requestedMode: "resume",
+    screenText: wrappedCodexScreen,
+  });
+  assert.equal(preCodex.allowed, true);
+  assert.equal(preCodex.tier, "A");
+  assert.equal(preCodex.needsConfirm, false);
+  assert.equal(preCodex.sessionId, "01a2814a-14ec-7292-b977-62f5673a0c45");
+  assert.deepEqual(preCodex.targetArgv, ["codex", "resume", "01a2814a-14ec-7292-b977-62f5673a0c45"]);
+
+  // 3. Codex exclusive-lock screen detection
+  const lockedScreen = "  🔒  This conversation is open in another app   r to retry\n      Close it there and press R to continue here.";
+  assert.equal(detectCodexSessionLockedScreen(lockedScreen), true);
+  assert.equal(detectCodexSessionLockedScreen(wrappedCodexScreen), false);
+
+  // 4. Claude disk session ID resolution
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-claude-sess-"));
+  try {
+    const cwd = "/tmp/demo_proj";
+    const enc = cwd.replace(/[^a-zA-Z0-9-]/g, "-");
+    const dir = path.join(tmp, enc);
+    fs.mkdirSync(dir, { recursive: true });
+    const sid = "11111111-2222-3333-4444-555555555555";
+    fs.writeFileSync(path.join(dir, `${sid}.jsonl`), '{"type":"user"}\n', "utf8");
+    const found = resolveClaudeSessionIdFromDisk({ cwd, createdMs: Date.now(), projectsDir: tmp });
+    assert.equal(found, sid);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

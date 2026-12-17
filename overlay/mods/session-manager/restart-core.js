@@ -260,6 +260,7 @@ export function buildPreservedRestartArgv({
   sessionId = "",
   mode = "resume",
   fallbackResumeArgv = [],
+  stripNoDaemon = false,
 } = {}) {
   const srcArgv = Array.isArray(fgArgv) && fgArgv.length > 0
     ? fgArgv.map((x) => String(x ?? "")).filter(Boolean)
@@ -270,19 +271,25 @@ export function buildPreservedRestartArgv({
   const canonicalAgent = CANONICAL_AGENT_BY_BIN[normalizeBinName(inferredAgent)] || inferredAgent;
   if (!canonicalAgent) return [];
 
-  // Preserve original launch prefix (including node/bun wrapper if used) when it matches the agent; else canonical CLI name.
-  const launchPrefix = (unwrapped && unwrapped.agent === canonicalAgent)
+  // Preserve original launch prefix (including node/bun wrapper if used) when it matches the agent;
+  // EXCEPT normalize npm package-internal vendor binaries (`.../node_modules/.../vendor/.../bin/codex`)
+  // back to the canonical CLI name (`codex`) so we never bypass the npm wrapper or pin an old nvm version.
+  const isInternalVendorBin = Boolean(
+    unwrapped?.launchPrefix?.length === 1
+    && /[\\/]node_modules[\\/].*[\\/]vendor[\\/]/i.test(unwrapped.launchPrefix[0]),
+  );
+  const launchPrefix = (unwrapped && unwrapped.agent === canonicalAgent && !isInternalVendorBin)
     ? unwrapped.launchPrefix
     : [DEFAULT_BIN_BY_AGENT[canonicalAgent] || canonicalAgent];
 
-  const preservedFlags = (unwrapped && unwrapped.agent === canonicalAgent)
+  let preservedFlags = (unwrapped && unwrapped.agent === canonicalAgent)
     ? stripSessionFlags(canonicalAgent, unwrapped.rest)
     : [];
+  if (canonicalAgent === "codex" && stripNoDaemon) {
+    preservedFlags = preservedFlags.filter((f) => f !== "--no-daemon");
+  }
 
   if (mode === "fresh") {
-    if (canonicalAgent === "codex" && !preservedFlags.includes("--no-daemon")) {
-      return [...launchPrefix, "--no-daemon", ...preservedFlags];
-    }
     return [...launchPrefix, ...preservedFlags];
   }
 
@@ -297,10 +304,10 @@ export function buildPreservedRestartArgv({
     return [...launchPrefix, ...preservedFlags, "--resume", sid];
   }
   if (canonicalAgent === "codex") {
-    const flags = preservedFlags.includes("--no-daemon")
-      ? preservedFlags
-      : ["--no-daemon", ...preservedFlags];
-    return [...launchPrefix, ...flags, "resume", sid];
+    // NEVER force-inject `--no-daemon`: Codex 0.178+ runs an `app-server-daemon` by default,
+    // and forcing `--no-daemon` on a daemon-hosted session triggers "This conversation is open in another app"!
+    // Preserve `--no-daemon` ONLY when the original process explicitly had it (unless stripNoDaemon is set).
+    return [...launchPrefix, ...preservedFlags, "resume", sid];
   }
   if (canonicalAgent === "opencode") {
     return [...launchPrefix, ...preservedFlags, "--session", sid];
@@ -391,6 +398,35 @@ export function encodePiSessionDirName(cwd) {
   if (!clean || clean === "(Unknown)") return "";
   const body = clean.replace(/^[/\\]+/, "").replace(/[/\\]+$/, "").replace(/[/\\:]/g, "-");
   return body ? `--${body}--` : "";
+}
+
+/**
+ * Extract an exact live session ID already displayed on screen BEFORE exiting.
+ * - Codex CLI (0.177+) prints its exact UUIDv7 in the bottom status bar (`· 0.178.0 · 01a2814a-...`),
+ *   even when launched fresh as `codex` without `resume <id>`, and handles soft-wrapped UUID lines.
+ */
+export function extractLiveSessionIdFromScreen(agent, screenText = "") {
+  const clean = stripAnsiCodes(screenText || "");
+  if (!clean) return "";
+  if (agent === "codex") {
+    // Inspect bottom 14 lines (status bar area) and rejoin soft-wrapped UUID fragments (`01a2814a-14ec-\n  7292-...`).
+    const tail = clean.split("\n").slice(-14).join("\n");
+    const unwrapped = tail.replace(/([0-9a-f]{4,}-)\s*\n\s*([0-9a-f]{4,})/gi, "$1$2");
+    // Match UUID following Codex's status-bar bullet separator `· <uuid>` (preferring last occurrence on screen)
+    const matches = [...unwrapped.matchAll(/·\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi)];
+    if (matches.length) return matches[matches.length - 1][1];
+  }
+  return "";
+}
+
+/**
+ * Detect Codex CLI's "This conversation is open in another app" exclusive-lock screen.
+ */
+export function detectCodexSessionLockedScreen(screenText = "") {
+  const clean = stripAnsiCodes(screenText || "");
+  if (!clean) return false;
+  return /This conversation is open in another app/i.test(clean)
+    || /Close it there and press R to continue here/i.test(clean);
 }
 
 /**
@@ -579,12 +615,16 @@ export function classifyRestartPreflight({
   }
 
   const parsedArgv = parseSessionFromArgv(fgArgv);
-  const trustedSessionId = parsedArgv?.sessionId || String(exactSessionId || "").trim();
+  const liveScreenSessionId = (!parsedArgv?.sessionId && !exactSessionId)
+    ? extractLiveSessionIdFromScreen(agent, screenText)
+    : "";
+  const trustedSessionId = parsedArgv?.sessionId || String(exactSessionId || "").trim() || liveScreenSessionId;
   const draft = detectUnsentDraftHeuristic(agent, screenText);
+  const codexLocked = agent === "codex" && detectCodexSessionLockedScreen(screenText);
 
   // Explicit Fresh Restart mode (always requires confirmation when busy/blocked/draft, or explicit menu selection)
   if (requestedMode === "fresh") {
-    const freshArgv = buildPreservedRestartArgv({ fgArgv, agent, mode: "fresh" });
+    const freshArgv = buildPreservedRestartArgv({ fgArgv, agent, mode: "fresh", stripNoDaemon: codexLocked });
     if (!freshArgv.length) {
       return { allowed: false, code: "no-launch-argv", reason: "未能识别该 Agent 的启动命令" };
     }
@@ -618,8 +658,39 @@ export function classifyRestartPreflight({
   }
 
   // Default Resume mode: strict 3-tier classification!
+  // Note: If the terminal is brand-new & empty (0 turns / 0% context, no user prompt), prefer 1-click fresh restart
+  // even if Codex already printed a brand-new empty session UUID on its status bar, so config/MCP edits reload cleanly.
+  if (!parsedArgv?.sessionId && !busy && !blocked && !draft.hasDraft && detectBrandNewEmptyAgent(agent, screenText, termInfo)) {
+    const freshArgv = buildPreservedRestartArgv({ fgArgv, agent, mode: "fresh", stripNoDaemon: codexLocked });
+    if (freshArgv.length) {
+      return {
+        allowed: true,
+        code: "ok",
+        tier: "B-empty",
+        mode: "fresh",
+        shellKind,
+        shellWrapped,
+        address,
+        machine,
+        agent,
+        fgPid,
+        fgName,
+        fgArgv,
+        status,
+        sessionId: "",
+        targetArgv: freshArgv,
+        busy: false,
+        blocked: false,
+        hasDraft: false,
+        needsConfirm: false,
+        confirmReason: "",
+        abortIfEscalatedFromIdle: true,
+      };
+    }
+  }
+
   if (trustedSessionId) {
-    const targetArgv = buildPreservedRestartArgv({ fgArgv, agent, sessionId: trustedSessionId, mode: "resume" });
+    const targetArgv = buildPreservedRestartArgv({ fgArgv, agent, sessionId: trustedSessionId, mode: "resume", stripNoDaemon: codexLocked });
     if (!targetArgv.length) {
       return { allowed: false, code: "unsupported-resume", tier: "C", reason: `暂不支持为 ${agent} 构造原位恢复命令` };
     }

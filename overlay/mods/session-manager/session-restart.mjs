@@ -34,6 +34,7 @@ import {
   buildShellResetCommand,
   buildShellRestartCommand,
   classifyRestartPreflight,
+  detectCodexSessionLockedScreen,
   detectTargetShell,
   encodePiSessionDirName,
   inferCanonicalAgent,
@@ -249,6 +250,55 @@ export function resolvePiSessionIdFromDisk({ cwd = "", createdMs = 0, homeDir = 
   return "";
 }
 
+/**
+ * Resolve an exact local Claude Code session ID from `~/.claude/projects/<encoded-cwd>/<uuid>.jsonl`
+ * before exiting, so fresh-launched Claude terminals upgrade to Tier A 1-click resume (`claude --resume <id>`).
+ */
+export function resolveClaudeSessionIdFromDisk({ cwd = "", createdMs = 0, homeDir = os.homedir(), projectsDir = "" } = {}) {
+  const clean = String(cwd ?? "").trim().replace(/[\\/]+$/, "");
+  if (!clean || clean === "(Unknown)") return "";
+  const baseDir = projectsDir || path.join(homeDir, ".claude", "projects");
+  // Claude Code encodes project dirs by replacing path separators, colons, spaces, underscores, and non-ASCII with `-`.
+  const candidatesDirNames = new Set([
+    clean.replace(/[^a-zA-Z0-9-]/g, "-"),
+    clean.replace(/[\\/:_\s]/g, "-"),
+  ]);
+  const uuidRe = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+  const candidates = [];
+  for (const dirName of candidatesDirNames) {
+    const dirPath = path.join(baseDir, dirName);
+    let entries;
+    try { entries = fs.readdirSync(dirPath); } catch { continue; }
+    for (const name of entries) {
+      const m = uuidRe.exec(name);
+      if (!m) continue;
+      const full = path.join(dirPath, name);
+      try {
+        const st = fs.statSync(full);
+        if (st.size <= 0) continue;
+        const ts = st.birthtimeMs || st.mtimeMs || 0;
+        candidates.push({ id: m[1], ts, mtimeMs: st.mtimeMs || ts });
+      } catch {}
+    }
+    if (candidates.length) break;
+  }
+  if (!candidates.length) return "";
+  const created = Number(createdMs) || 0;
+  if (created > 0) {
+    const near = candidates
+      .map((c) => ({ ...c, delta: Math.abs(c.ts - created) }))
+      .filter((c) => c.delta <= 120_000)
+      .sort((a, b) => a.delta - b.delta);
+    if (near.length) return near[0].id;
+    const after = candidates
+      .filter((c) => c.ts >= created - 5000)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    if (after.length) return after[0].id;
+  }
+  if (candidates.length === 1) return candidates[0].id;
+  return "";
+}
+
 export async function runPreflightAction({
   lockPath,
   payload = {},
@@ -271,12 +321,14 @@ export async function runPreflightAction({
   const inlineScreen = typeof info?.screen === "string" && info.screen.includes("\n") ? info.screen : "";
   const screenText = inlineScreen || (info?.state === "live" ? await hcRead(addr, 60) : "");
   let exactSessionId = String(payload.exactSessionId || "").trim();
-  if (!exactSessionId && info?.state === "live" && !addr.includes("/") && inferCanonicalAgent(info) === "pi") {
-    exactSessionId = resolvePiSessionIdFromDisk({
-      cwd: info?.foreground?.cwd || info?.cwd || payload.cwd || "",
-      createdMs: info?.created_ms || 0,
-      homeDir,
-    });
+  const canonicalAgent = info?.state === "live" ? inferCanonicalAgent(info) : null;
+  if (!exactSessionId && info?.state === "live" && !addr.includes("/")) {
+    const termCwd = info?.foreground?.cwd || info?.cwd || payload.cwd || "";
+    if (canonicalAgent === "pi") {
+      exactSessionId = resolvePiSessionIdFromDisk({ cwd: termCwd, createdMs: info?.created_ms || 0, homeDir });
+    } else if (canonicalAgent === "claude") {
+      exactSessionId = resolveClaudeSessionIdFromDisk({ cwd: termCwd, createdMs: info?.created_ms || 0, homeDir });
+    }
   }
   const verdict = classifyRestartPreflight({
     termInfo: info,
@@ -366,6 +418,9 @@ export async function runShellWrappedRestart({
       return { ok: false, verified: false, code: "process-changed", reason: "检测到前台程序已变化，已安全取消重启", shellAlive: true };
     }
 
+    const preExitScreen = (payload.agent === "codex" && info?.state === "live") ? await hcRead(addr, 16) : "";
+    const codexWasLocked = payload.agent === "codex" && detectCodexSessionLockedScreen(preExitScreen);
+
     // Stage 3 & 4: Terminate ONLY foreground agent with `ensureKeep: false` + TOCTOU state-escalation guard!
     const termRes = await terminateAgentTerminal(
       {
@@ -428,6 +483,7 @@ export async function runShellWrappedRestart({
       sessionId: finalSessionId,
       mode: requestedMode,
       fallbackResumeArgv: Array.isArray(payload.targetArgv) ? payload.targetArgv : [],
+      stripNoDaemon: codexWasLocked,
     });
     if (!launchArgv.length) {
       return {
@@ -499,13 +555,92 @@ export async function runShellWrappedRestart({
       };
     }
 
+    // Stage 8: Post-launch session-lock verification (specifically guards Codex's "This conversation is open in another app").
+    // If `--no-daemon` collided with `app-server-daemon`, auto-exit once (`q`), strip `--no-daemon`, and relaunch cleanly.
+    let finalReadback = readback;
+    if (readback.agent === "codex" && requestedMode === "resume" && finalSessionId) {
+      await sleep(timings.codexLockCheckMs ?? 600);
+      const postScreen = await hcRead(addr, 18);
+      if (detectCodexSessionLockedScreen(postScreen)) {
+        // Exit the locked Codex screen cleanly (`q`, fallback `ctrl+c`)
+        await hcExec(["keys", addr, "q"], 3000);
+        let backAtShell = false;
+        for (let i = 0; i < 12; i++) {
+          await sleep(200);
+          const cur = await hcGet(addr);
+          if (cur?.state === "live" && (isConfirmedShell(cur) || isLiveBackAtShell(cur))) { backAtShell = true; break; }
+          if (i === 5) await hcExec(["keys", addr, "ctrl+c"], 3000);
+        }
+        if (backAtShell && launchArgv.includes("--no-daemon")) {
+          const daemonArgv = buildPreservedRestartArgv({
+            fgArgv,
+            agent: "codex",
+            sessionId: finalSessionId,
+            mode: "resume",
+            fallbackResumeArgv: Array.isArray(payload.targetArgv) ? payload.targetArgv : [],
+            stripNoDaemon: true,
+          });
+          const daemonCmd = buildShellRestartCommand(daemonArgv, {
+            shellKind,
+            targetDir,
+            currentCwd: postExitInfo?.cwd || shellCwd,
+            clearScreen: true,
+          });
+          if (daemonCmd) {
+            await hcExec(["send", "--force", addr, daemonCmd], 6000);
+            const retryRb = await waitForRestartReadback(
+              hcGet,
+              {
+                address: addr,
+                machine: payload.machine || "",
+                agent: "codex",
+                mode: "resume",
+                sessionId: finalSessionId,
+                oldFgPid: readback.newFgPid || expectedFgPid,
+              },
+              {
+                maxAttempts: timings.verifyAttempts ?? 30,
+                pollMs: timings.verifyPollMs ?? 300,
+                settleVerifyMs: timings.settleVerifyMs ?? 450,
+              },
+            );
+            if (retryRb.ok) {
+              await sleep(timings.codexLockCheckMs ?? 600);
+              const postScreen2 = await hcRead(addr, 18);
+              if (!detectCodexSessionLockedScreen(postScreen2)) {
+                finalReadback = retryRb;
+              } else {
+                return {
+                  ok: false,
+                  verified: false,
+                  code: "session-occupied",
+                  reason: "该 Codex 会话仍被其他窗口/客户端占用，请先关闭其他占用的窗口后再重试",
+                  shellAlive: true,
+                  retryAvailable: false,
+                };
+              }
+            }
+          }
+        } else {
+          return {
+            ok: false,
+            verified: false,
+            code: "session-occupied",
+            reason: "该 Codex 会话仍被其他窗口/客户端占用，请先关闭其他占用的窗口后再重试",
+            shellAlive: true,
+            retryAvailable: false,
+          };
+        }
+      }
+    }
+
     return {
       ok: true,
       verified: true,
       mode: requestedMode,
       sessionId: finalSessionId,
-      agent: readback.agent,
-      newFgPid: readback.newFgPid,
+      agent: finalReadback.agent,
+      newFgPid: finalReadback.newFgPid,
       shellAlive: true,
       exitMethod: termRes.method || "",
       code: "ok",
