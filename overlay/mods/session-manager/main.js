@@ -1383,6 +1383,32 @@ export default class SessionManager extends View {
     }
   }
 
+  clearSuspendSnapshot(machine, cx) {
+    const m = normalizeMachine(machine);
+    if (checking() || cacheState.suspendBusy.size) return;
+    cacheState.suspendBusy.set(m, { phase: "loading", done: 0, total: 0 });
+    cx.spawn(async (cx) => {
+      try {
+        const saved = await this.runSuspendWorker("save-state", { machine: m, snapshot: null }, 10000);
+        if (saved?.store) cacheState.suspendStore = normalizeSuspendStore(saved.store);
+        else delete cacheState.suspendStore.byMachine[m];
+        notify({
+          title: "已清空待恢复队列",
+          body: `${m ? `[${m}] ` : ""}已丢弃挂起记录，不再显示恢复提示`,
+          level: "info",
+          timeout: 2400,
+        });
+      } catch (e) {
+        notify({ title: "清空挂起记录失败", body: String(e?.message || e), level: "error", timeout: 4000 });
+      } finally {
+        cacheState.suspendBusy.delete(m);
+        this.rebuildPrepared({ broadcast: true });
+        this.bumpSuspendRev();
+        cx.notify();
+      }
+    });
+  }
+
   toggleSuspendForMachine(machine, cx, requested = "toggle") {
     const m = normalizeMachine(machine);
     // All machines share one snapshot file. Reserve it before the first async read.
@@ -1549,6 +1575,7 @@ export default class SessionManager extends View {
     let recreated = 0;
     let failed = 0;
     let done = 0;
+    const failReasons = new Set();
 
     for (let b = 0; b < batches.length; b++) {
       if (b > 0) await cx.sleep(450);
@@ -1604,8 +1631,8 @@ export default class SessionManager extends View {
                 run("tab.rename", { id: it.act.tabId, name: it.act.tabName });
               }
             }
-          } else if (r?.reason === "terminal-closed") {
-            // Terminal disappeared mid-resume -> fall back to recreating tab in original Space
+          } else if (r?.reason === "terminal-closed" || r?.reason === "terminal-occupied" || r?.reason === "terminal-busy") {
+            // Terminal disappeared or became occupied/busy mid-resume -> fall back to recreating tab in original Space
             const fallbackAct = resolveSuspendedEntryAction(it.entry, {
               spacesList: spaces() ?? [],
               panesList: [],
@@ -1615,10 +1642,12 @@ export default class SessionManager extends View {
               recreateItems.push({ key: it.key, entry: it.entry, act: fallbackAct });
             } else {
               failed++;
+              if (r?.reason) failReasons.add(r.reason);
               done++;
             }
           } else {
             failed++;
+            if (r?.reason) failReasons.add(r.reason);
             done++;
           }
         }
@@ -1686,10 +1715,11 @@ export default class SessionManager extends View {
     if (restored > 0) detailParts.push(`原位 ${restored}`);
     if (recreated > 0) detailParts.push(`重建 ${recreated}`);
     if (alreadyLive > 0) detailParts.push(`已存活 ${alreadyLive}`);
+    const failSuffix = failReasons.size > 0 ? ` [${[...failReasons].join(", ")}]` : "";
     notify({
       title: failed > 0 ? "部分挂起 Agent 恢复失败" : "已恢复全部挂起 Agent",
       body: failed > 0
-        ? `${prefix}已恢复 ${okTotal}/${total} 个，${failed} 个未成功（可再次点击「恢复」仅重试失败项）`
+        ? `${prefix}已恢复 ${okTotal}/${total} 个，${failed} 个未成功${failSuffix}（可重试恢复或点击旁侧 × 清空队列）`
         : `${prefix}已恢复 ${okTotal} 个 Agent（${detailParts.join("，")}），Space 与标签页已原样还原`,
       level: failed > 0 ? "warning" : "success",
       timeout: 4500,
@@ -2489,12 +2519,16 @@ export default class SessionManager extends View {
       busyPhase: machineSuspendBusy?.phase || null,
       progress: machineSuspendBusy,
     });
+    const pendingPreview = (machineSuspendSnap?.entries ?? [])
+      .slice(0, 3)
+      .map((e) => `[${e.agent || "agent"}] ${e.title || e.tabName || e.sessionId?.slice(0, 8) || "未命名"}`)
+      .join(" / ");
     const suspendTooltip = suspendBtn.mode === "busy"
       ? (machineSuspendBusy?.phase === "resuming"
         ? `正在分批恢复挂起的 Agent（${machineSuspendBusy.done}/${machineSuspendBusy.total}）…`
         : `正在优雅终止并挂起当前设备全部 ${machineSuspendBusy?.total || stats.liveTotal} 个 Agent…`)
       : suspendBtn.mode === "resume"
-        ? `点击一键按挂起前原样恢复 ${suspendBtn.count} 个 Agent（原 Space、标签页、分屏与目录）`
+        ? `点击恢复 ${suspendBtn.count} 个挂起 Agent${pendingPreview ? `：${pendingPreview}${suspendBtn.count > 3 ? " …" : ""}` : ""}`
         : suspendBtn.mode === "suspend"
           ? `点击一键挂起当前设备全部 ${stats.liveTotal} 个运行中 Agent（强制中断并释放进程，完整保留 Space/标签页；空白会话自动关闭）`
           : "当前设备暂无运行中的 Agent 可挂起";
@@ -2552,6 +2586,14 @@ export default class SessionManager extends View {
           ? svg(CHROME("spinner")).size(11).flex_none().spin(900)
           : div().flex_none().child(suspendBtn.mode === "resume" ? "▶" : "⏸"))
         .when(!compactHeader || suspendBtn.mode === "resume" || suspendBtn.mode === "busy", (e) => e.child(compactHeader ? suspendBtn.compactLabel : suspendBtn.label)))
+      .when(suspendBtn.mode === "resume", (e) => e.child(h_flex().id("sm-suspend-clear").h(24).w(22).flex_none().items_center().justify_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted)
+        .hover((s) => s.bg(tint(t.blocked, "1c")).text_color(t.blocked))
+        .tooltip(`清空待恢复队列（丢弃这 ${suspendBtn.count} 条挂起记录，不关闭任何已运行会话）`)
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.clearSuspendSnapshot(curHostMachine, cx);
+        })
+        .child("×")))
       .child(h_flex().id("sm-batch-toggle").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
         .when(this.batchMode, (e) => e.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
         .when(!this.batchMode, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))

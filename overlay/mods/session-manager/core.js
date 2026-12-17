@@ -2417,8 +2417,20 @@ export function matchesSuspendedSession(term, entry) {
 
 export function pendingSuspendSnapshot(snapshot, terms) {
   if (!snapshot) return null;
-  const live = new Map(terms.filter(t => t.state === "live").map(t => [t.address || t.id, t]));
-  const entries = snapshot.entries.filter(e => !live.has(e.address) || !matchesSuspendedSession(live.get(e.address), e));
+  const liveTerms = (Array.isArray(terms) ? terms : []).filter((t) => t && (!t.state || t.state === "live"));
+  const liveByAddr = new Map(liveTerms.map((t) => [String(t.address || t.id || ""), t]));
+  const entries = snapshot.entries.filter((e) => {
+    const byAddr = e.address ? liveByAddr.get(e.address) : null;
+    if (byAddr && matchesSuspendedSession(byAddr, e)) return false;
+    if (e.sessionId) {
+      const wantMachine = normalizeMachine(e.machine);
+      const liveElsewhere = liveTerms.some(
+        (t) => extractTerminalMachine(t) === wantMachine && matchesSuspendedSession(t, e),
+      );
+      if (liveElsewhere) return false;
+    }
+    return true;
+  });
   return entries.length ? { ...snapshot, entries } : null;
 }
 
@@ -2441,69 +2453,96 @@ export function resolveSuspendedEntryAction(
   const allTerms = (Array.isArray(terminalsList) ? terminalsList : []).filter(
     (t) => t && (!t.state || t.state === "live") && extractTerminalMachine(t) === wantMachine,
   );
+  const termByAddr = new Map(allTerms.map((t) => [String(t.address ?? t.id ?? ""), t]));
 
-  let term = entry.address ? allTerms.find((t) => String(t.address ?? t.id ?? "") === entry.address) : null;
+  // Tier 0: session is already live anywhere on this machine -> idempotent already-live (zero duplicate tabs)
+  if (entry.sessionId) {
+    const alreadyRunningTerm = allTerms.find((t) => {
+      const addr = String(t.address ?? t.id ?? "");
+      return addr && !(claimedAddresses && claimedAddresses.has(addr)) && matchesSuspendedSession(t, entry);
+    });
+    if (alreadyRunningTerm) {
+      const addr = String(alreadyRunningTerm.address ?? alreadyRunningTerm.id ?? "");
+      if (claimedAddresses) claimedAddresses.add(addr);
+      const matchedPane = allPanes.find((p) => p.terminal === addr) || null;
+      return {
+        action: "already-live",
+        address: addr,
+        pane: matchedPane?.pane || null,
+        tabId: matchedPane?.tab || entry.tab || null,
+      };
+    }
+  }
+
+  const singlePaneTab = (Number(entry.panesInTab) || 1) <= 1;
+  let term = entry.address ? (termByAddr.get(entry.address) || null) : null;
   let pane = entry.pane ? allPanes.find((p) => p.pane === entry.pane) : null;
   if (!pane && term) {
     const addr = String(term.address ?? term.id ?? "");
     pane = allPanes.find((p) => p.terminal === addr) || null;
   }
-  if (!pane && entry.tab && (Number(entry.panesInTab) || 1) <= 1) {
+  if (!pane && entry.tab && singlePaneTab) {
     pane = allPanes.find((p) => p.tab === entry.tab && p.terminal && !p.mod) || null;
   }
-  // Restart-safe Tier 4 match: if a force-quit / hc restart regenerated terminal/pane/tab IDs,
-  // locate the exact surviving tab by original Space + tabName so we still restore in-place without duplicate tabs.
-  if (!pane && !term && entry.tabName) {
+  // Restart-safe Tier 4 match: only for single-pane tabs whose surviving pane is an idle shell
+  // (never hijack a sibling pane in a multi-pane tab or a pane occupied by a different live agent).
+  if (!pane && !term && entry.tabName && singlePaneTab) {
     const matchSpForTab = (entry.space && machineSpaces.find((s) => s.id === entry.space))
       || (entry.spaceName && machineSpaces.find((s) => s.name === entry.spaceName))
       || null;
     if (matchSpForTab) {
-      const sameNameTab = (matchSpForTab.tabs ?? []).find((tb) => {
-        if (!tb?.id || tb.name !== entry.tabName) return false;
-        const candPane = allPanes.find((p) => p.tab === tb.id && p.terminal && !p.mod && !(claimedAddresses && claimedAddresses.has(p.terminal)));
-        return Boolean(candPane);
-      });
-      if (sameNameTab) {
-        pane = allPanes.find((p) => p.tab === sameNameTab.id && p.terminal && !p.mod && !(claimedAddresses && claimedAddresses.has(p.terminal))) || null;
-      }
+      const findIdlePaneInTab = (tabId) => allPanes.find((p) => {
+        if (p.tab !== tabId || !p.terminal || p.mod) return false;
+        if (claimedAddresses && claimedAddresses.has(p.terminal)) return false;
+        const t = termByAddr.get(p.terminal);
+        return Boolean(t && !isSuspendableAgentTerminal(t, p));
+      }) || null;
+      const sameNameTab = (matchSpForTab.tabs ?? []).find((tb) => Boolean(tb?.id && tb.name === entry.tabName && findIdlePaneInTab(tb.id)));
+      if (sameNameTab) pane = findIdlePaneInTab(sameNameTab.id);
     }
   }
   if (!term && pane?.terminal) {
-    term = allTerms.find((t) => String(t.address ?? t.id ?? "") === pane.terminal) || null;
+    term = termByAddr.get(pane.terminal) || null;
   }
 
   const termAddr = term ? String(term.address ?? term.id ?? "") : "";
   if (term && termAddr && !(claimedAddresses && claimedAddresses.has(termAddr))) {
-    if (claimedAddresses) claimedAddresses.add(termAddr);
     if (isSuspendableAgentTerminal(term, pane)) {
-      if (!matchesSuspendedSession(term, entry)) return { action: "skip", reason: "terminal-occupied" };
+      if (matchesSuspendedSession(term, entry)) {
+        if (claimedAddresses) claimedAddresses.add(termAddr);
+        return {
+          action: "already-live",
+          address: termAddr,
+          pane: pane?.pane || null,
+          tabId: pane?.tab || entry.tab || null,
+        };
+      }
+      // Occupied by a DIFFERENT agent: never clobber it, and never deadlock in `skip`!
+      // Leave the occupied terminal untouched and fall through to recreate in a fresh tab/space.
+      term = null;
+    } else {
+      if (claimedAddresses) claimedAddresses.add(termAddr);
+      const dir = normalizeDir(entry.cwd);
+      const cmd = buildInPlaceReconnectCommand(
+        entry.resumeArgv?.length ? entry.resumeArgv : [entry.resumeCommand],
+        dir,
+        term.foreground?.cwd || pane?.cwd || term.cwd || "",
+      );
+      const finalCmd = entry.resumeArgv?.length
+        ? cmd
+        : (dir && dir !== normalizeDir(term.foreground?.cwd || pane?.cwd || term.cwd || "")
+          ? `cd ${shellQuote(dir)} && ${entry.resumeCommand}`
+          : String(entry.resumeCommand || ""));
       return {
-        action: "already-live",
+        action: "in-place",
         address: termAddr,
         pane: pane?.pane || null,
         tabId: pane?.tab || entry.tab || null,
+        tabName: entry.tabName || "",
+        tabNamed: Boolean(entry.tabNamed),
+        command: finalCmd,
       };
     }
-    const dir = normalizeDir(entry.cwd);
-    const cmd = buildInPlaceReconnectCommand(
-      entry.resumeArgv?.length ? entry.resumeArgv : [entry.resumeCommand],
-      dir,
-      term.foreground?.cwd || pane?.cwd || term.cwd || "",
-    );
-    const finalCmd = entry.resumeArgv?.length
-      ? cmd
-      : (dir && dir !== normalizeDir(term.foreground?.cwd || pane?.cwd || term.cwd || "")
-        ? `cd ${shellQuote(dir)} && ${entry.resumeCommand}`
-        : String(entry.resumeCommand || ""));
-    return {
-      action: "in-place",
-      address: termAddr,
-      pane: pane?.pane || null,
-      tabId: pane?.tab || entry.tab || null,
-      tabName: entry.tabName || "",
-      tabNamed: Boolean(entry.tabNamed),
-      command: finalCmd,
-    };
   }
 
   // Original terminal/tab no longer exists -> recreate in original Space with exact folder & tab name

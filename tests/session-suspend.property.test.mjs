@@ -707,10 +707,46 @@ test('Suspend requires stable exit evidence and never targets a replacement proc
   }
 });
 
-test('Restore retains the snapshot when a different session occupies its terminal', () => {
-  const entry = { address: 't1', sessionId: 'one', resumeArgv: ['agy','--conversation','one'] };
-  const term = { address: 't1', state: 'live', argv: ['zsh'], foreground: { name: 'agy', argv: ['agy','--conversation','two'] } };
-  assert.equal(resolveSuspendedEntryAction(entry, { terminalsList: [term] }).action, 'skip');
+test('Restore never clobbers an occupied terminal and falls back to recreating a new tab/space (zero deadlock)', () => {
+  const entry = {
+    address: 't1', pane: 'p1', tab: 'tb1', tabName: 'Work', panesInTab: 2,
+    space: 'sp1', spaceName: 'Work', cwd: '/proj',
+    sessionId: 'one', resumeArgv: ['agy', '--conversation', 'one'],
+  };
+  const occupiedTerm = { address: 't1', state: 'live', argv: ['zsh'], foreground: { name: 'agy', argv: ['agy', '--conversation', 'two'] } };
+  // 1) Even if original address is occupied by another agent, never return `in-place` or dead-end `skip`: recreate in original Space
+  const actWithSpace = resolveSuspendedEntryAction(entry, {
+    spacesList: [{ id: 'sp1', name: 'Work', machine: '', tabs: [{ id: 'tb1', name: 'Work' }] }],
+    panesList: [{ pane: 'p1', tab: 'tb1', terminal: 't1' }],
+    terminalsList: [occupiedTerm],
+  });
+  assert.equal(actWithSpace.action, 'tab.new');
+  assert.equal(actWithSpace.spaceId, 'sp1');
+
+  // 2) Without original Space, fall back to `space.new` (still never clobbering `t1`)
+  const actNoSpace = resolveSuspendedEntryAction(entry, { terminalsList: [occupiedTerm] });
+  assert.equal(actNoSpace.action, 'space.new');
+
+  // 3) Multi-pane tab whose original pane/terminal disappeared must NEVER hijack a sibling pane occupied by another agent
+  const siblingOccupied = { address: 't58', state: 'live', argv: ['zsh'], foreground: { name: 'agy', argv: ['agy', '--conversation', 'other'] } };
+  const actMultiPane = resolveSuspendedEntryAction(entry, {
+    spacesList: [{ id: 'sp1', name: 'Work', machine: '', tabs: [{ id: 'tb1', name: 'Work' }] }],
+    panesList: [{ pane: 'p-sibling', tab: 'tb1', terminal: 't58' }],
+    terminalsList: [siblingOccupied],
+  });
+  assert.equal(actMultiPane.action, 'tab.new');
+  assert.equal(actMultiPane.spaceId, 'sp1');
+
+  // 4) If the suspended session is already live in a DIFFERENT terminal on the same machine, mark `already-live` (and drop from pending)
+  const movedTerm = { address: 't99', state: 'live', argv: ['zsh'], foreground: { name: 'agy', argv: ['agy', '--conversation', 'one'] } };
+  const actMoved = resolveSuspendedEntryAction(entry, {
+    spacesList: [{ id: 'sp1', name: 'Work', machine: '', tabs: [{ id: 'tb9', name: 'Work' }] }],
+    panesList: [{ pane: 'p99', tab: 'tb9', terminal: 't99' }],
+    terminalsList: [occupiedTerm, movedTerm],
+  });
+  assert.equal(actMoved.action, 'already-live');
+  assert.equal(actMoved.address, 't99');
+  assert.equal(pendingSuspendSnapshot({ entries: [entry] }, [occupiedTerm, movedTerm]), null);
 });
 
 
