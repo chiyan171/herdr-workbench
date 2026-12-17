@@ -12,7 +12,7 @@ import * as tabTools from "./tab-tools.js";
 
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
-const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+const clean = (s) => (s ?? "").replace(/^(?:π\s*-\s*|\[ [!.] \] )/, "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
 
 // A tab Herdr named (unnamed, or after its program) follows its agent's live

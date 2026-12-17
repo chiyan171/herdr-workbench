@@ -63,7 +63,7 @@ const saveHelperChoices = (choices) => localStorage.setItem("helpers.folded", JS
 // after it ("✦  Working", "⠋ - Thinking"), and Codex's blinking "[ ! ] " / "[ . ] " mark.
 // Stops at an opening bracket or quote, so a title that starts with one ("[web] login") keeps it,
 // and at an emoji ("🔴 login", "❤️ deploy"), except for known status marks.
-const clean = (s) => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
+const clean = (s) => (s ?? "").replace(/^(?:π\s*-\s*|\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
 function leadPanes(all) {
   const leads = new Map();
