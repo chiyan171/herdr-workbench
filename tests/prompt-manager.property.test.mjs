@@ -23,6 +23,7 @@ import {
   normalizeStore,
   parseImportMarkdown,
   preparePrompts,
+  promptBodyMarkdown,
   renderPromptTemplate,
   slugifyCategoryId,
   toggleBatchKey,
@@ -1366,4 +1367,59 @@ test("PM26 [LOSSLESS-EXPORT-IMPORT-ROUNDTRIP]: 100% lossless JSON & Markdown rou
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("PM27 [SELECTABLE-VERBATIM-BODY]: detail body renders as selectable TextView whose Markdown decodes back to the exact prompt lines (no markup, no &nbsp;) across 500 fuzz rounds", () => {
+  const PUNCT = /[!-\/:-@\[-`{-~]/;
+  // Minimal CommonMark inline decoder for our output: `\<punct>` -> punct, trailing lone `\` -> hard break.
+  const decode = (md) => (md === "" ? [] : md.split("\n")).map((line) => {
+    let text = "", hardBreak = false;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (c === "\\") {
+        if (i === line.length - 1) { hardBreak = true; break; }
+        assert.ok(PUNCT.test(line[i + 1]), `backslash must escape ASCII punctuation: ${JSON.stringify(line)}`);
+        text += line[++i];
+        continue;
+      }
+      assert.ok(!PUNCT.test(c), `unescaped Markdown punctuation ${JSON.stringify(c)} in ${JSON.stringify(line)}`);
+      text += c;
+    }
+    return { text, hardBreak };
+  });
+  const expected = (src) => {
+    const out = [];
+    for (const l of String(src).replace(/\r\n?/g, "\n").split("\n").map((x) => x.replace(/^[ \t]+|[ \t]+$/g, ""))) {
+      if (l || (out.length && out[out.length - 1] !== "")) out.push(l);
+    }
+    while (out.length && out[out.length - 1] === "") out.pop();
+    return out;
+  };
+  const alphabet = ["a", "Z", "9", " ", "  ", "\t", "\n", "\n\n", "\r\n", "#", "-", "*", "_", "`", ">", "<", "&", "[", "]", "(", ")", "!", "|", "~", "+", ".", "1.", "\\", "{{x}}", "【变量】", "中文", "—", "\u00a0", "https://a.b/c?d=e&f", "---", "```", "<b>"];
+  const check = (src) => {
+    const md = promptBodyMarkdown(src);
+    assert.ok(!md.includes("&nbsp;"), "must never introduce &nbsp; (copied commands must stay shell-safe)");
+    const lines = decode(md);
+    const want = expected(src);
+    assert.deepEqual(lines.map((l) => l.text), want, `verbatim mismatch for ${JSON.stringify(src)}`);
+    lines.forEach((l, i) => {
+      assert.ok(!/^[ \t]/.test(md.split("\n")[i]), "no leading indentation (would become a code block)");
+      const nextHasText = i + 1 < lines.length && lines[i + 1].text !== "";
+      assert.equal(l.hardBreak, nextHasText && l.text !== "", "hard break exactly between consecutive non-empty lines (never before a gap/end)");
+    });
+    assert.equal((md.match(/\u00a0/g) || []).length, (String(src).match(/\u00a0/g) || []).length, "no-break spaces are neither added nor dropped");
+  };
+  check("");
+  check("# 1. 查看状态\nmytool status          # 全部项目\n\n\n---\n  mytool sync list -l demo-session\n");
+  let seed = 0x5eed27;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  for (let round = 0; round < 500; round++) {
+    let src = "";
+    for (let k = rnd(40); k > 0; k--) src += alphabet[rnd(alphabet.length)];
+    check(src);
+  }
+
+  const mainSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods/prompt-manager/main.js"), "utf8");
+  assert.match(mainSrc, /TextView\.markdown\("pm-d-body", promptBodyMarkdown\(rendered\)\)\.raw_html\(false\)\.selectable\(true\)/, "detail body must be a selectable verbatim TextView");
+  assert.ok(!/text_color\(t\.foreground\)\.child\(rendered\)/.test(mainSrc), "detail body must not regress to an unselectable plain div");
 });

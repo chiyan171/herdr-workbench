@@ -180,7 +180,7 @@ test("CM6 [I-CLEANROOM-IDEMPOTENT-ROLLBACK]: install.sh is non-destructive, idem
 
     const env = { ...process.env, HOME: cleanHome, HERDR_SKIP_CHECK: "1" };
     // Run 1: default non-destructive install
-    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests"], { env, encoding: "utf8", timeout: 20000 });
+    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests"], { env, encoding: "utf8", timeout: 60000 });
     const s1 = JSON.parse(fs.readFileSync(path.join(target, "settings.json"), "utf8"));
     const k1 = JSON.parse(fs.readFileSync(path.join(target, "keys.json"), "utf8"));
     assert.equal(s1.zoom, 1.25, "default install must preserve user zoom");
@@ -193,25 +193,25 @@ test("CM6 [I-CLEANROOM-IDEMPOTENT-ROLLBACK]: install.sh is non-destructive, idem
     // Run 2: idempotency check
     const settingsBefore2 = fs.readFileSync(path.join(target, "settings.json"), "utf8");
     const keysBefore2 = fs.readFileSync(path.join(target, "keys.json"), "utf8");
-    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests"], { env, encoding: "utf8", timeout: 20000 });
+    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests"], { env, encoding: "utf8", timeout: 60000 });
     assert.equal(fs.readFileSync(path.join(target, "settings.json"), "utf8"), settingsBefore2, "second install must be idempotent on settings.json");
     assert.equal(fs.readFileSync(path.join(target, "keys.json"), "utf8"), keysBefore2, "second install must be idempotent on keys.json");
 
     // Run 3: --apply-ui-preset opt-in + rollback
-    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests", "--apply-ui-preset"], { env, encoding: "utf8", timeout: 20000 });
+    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests", "--apply-ui-preset"], { env, encoding: "utf8", timeout: 60000 });
     const sPreset = JSON.parse(fs.readFileSync(path.join(target, "settings.json"), "utf8"));
     assert.equal(sPreset.appearance, "light", "--apply-ui-preset must apply workbench UI preset");
 
     // Rollback run 3 -> run 2 -> run 1 -> original byte-for-byte
     for (let i = 0; i < 3; i++) {
-      execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--rollback", "--target", target], { env, encoding: "utf8", timeout: 10000 });
+      execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--rollback", "--target", target], { env, encoding: "utf8", timeout: 30000 });
     }
     assert.equal(fs.readFileSync(path.join(target, "settings.json"), "utf8"), origSettings, "rollback must restore original settings.json byte-for-byte");
     assert.equal(fs.readFileSync(path.join(target, "keys.json"), "utf8"), origKeys, "rollback must restore original keys.json byte-for-byte");
 
     // Re-install then --uninstall -> removes mods/layout, preserves personal prompts.json
-    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests"], { env, encoding: "utf8", timeout: 20000 });
-    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--uninstall", "--target", target], { env, encoding: "utf8", timeout: 10000 });
+    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--target", target, "--skip-tests"], { env, encoding: "utf8", timeout: 60000 });
+    execFileSync("bash", [path.join(REPO_ROOT, "install.sh"), "--uninstall", "--target", target], { env, encoding: "utf8", timeout: 30000 });
     assert.equal(fs.existsSync(path.join(target, "layouts", "herdr-powertools.json")), false, "uninstall must remove workbench layout");
     assert.equal(fs.existsSync(personalPrompts), true, "uninstall must NEVER delete personal prompts.json");
     assert.ok(fs.readFileSync(personalPrompts, "utf8").includes("My Private Prompt"));

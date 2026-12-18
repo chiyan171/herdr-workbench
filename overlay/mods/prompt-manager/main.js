@@ -5,7 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import {
-  v_flex, h_flex, Input, InputState, Textarea, TextareaState,
+  v_flex, h_flex, Input, InputState, Textarea, TextareaState, TextView,
   ScrollHandle, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
@@ -13,7 +13,7 @@ import {
 } from "herdr";
 import {
   applyPromptUsageBump, buildPromptNavModel, buildPromptPlan, computePromptLayout, extractVariables, findPromptMatchSnippet, inferLang, isRowMenuBadgeHit,
-  mergeUndoState, nextPromptId, normalizePrompt, normalizeStore, preparePrompts,
+  mergeUndoState, nextPromptId, normalizePrompt, normalizeStore, preparePrompts, promptBodyMarkdown,
   renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
 } from "./core.js";
 import { findNodeBin } from "./platform-runtime.js";
@@ -1333,7 +1333,8 @@ export default class PromptManager extends View {
           .child(h_flex().items_center().gap(6)
             .child(div().flex_1().text_size(11).font_semibold().text_color(t.dim).child(this.activeVariantIdx >= 0 ? `变体正文 · ${p.variants[this.activeVariantIdx]?.label}` : "Prompt 正文"))
             .child(div().text_size(10).text_color(t.dim).child(`${rendered.length} 字`)))
-          .child(div().w_full().min_w(0).text_size(12).text_color(t.foreground).child(rendered)))
+          .child(div().w_full().min_w(0).text_size(12).text_color(t.foreground)
+            .child(TextView.markdown("pm-d-body", promptBodyMarkdown(rendered)).raw_html(false).selectable(true))))
         // Usage Guidance Card
         .when(Boolean(p.when_to_use || p.dont_use_when || p.anti_pattern || p.notes || p.tags.length), (e) => e.child(v_flex().w_full().min_w(0).p(10).gap(6).rounded(8).bg(t.raised).border_1().border_color(t.border)
           .when(Boolean(p.when_to_use), (x) => x.child(v_flex().gap(2)

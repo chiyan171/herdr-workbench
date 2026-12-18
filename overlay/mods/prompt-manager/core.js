@@ -265,6 +265,29 @@ export function extractVariables(text) {
   return out;
 }
 
+// Plain prompt text -> Markdown that a selectable TextView shows verbatim (copyable without stray markup).
+// Every ASCII punctuation is backslash-escaped (no headings/lists/rules/links/HTML/entities), leading
+// indentation is dropped (no indented code blocks), lines inside a paragraph join with `\` hard breaks,
+// and blank-line runs become one paragraph gap (a trailing `\` before a gap would render literally).
+// Spaces are never turned into &nbsp;, so copied commands stay shell-safe.
+const MD_PUNCT_RE = /[!-\/:-@\[-`{-~]/g;
+export function promptBodyMarkdown(text) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n")
+    .map((l) => l.replace(/^[ \t]+/, "").replace(/[ \t]+$/, ""));
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) {
+      if (out.length && out[out.length - 1] !== "") out.push("");
+      continue;
+    }
+    const nextHasText = i + 1 < lines.length && lines[i + 1] !== "";
+    out.push(line.replace(MD_PUNCT_RE, "\\$&") + (nextHasText ? "\\" : ""));
+  }
+  while (out.length && out[out.length - 1] === "") out.pop();
+  return out.join("\n");
+}
+
 // Substitute filled {{var}} / 【var】 values cleanly while keeping unfilled/malformed placeholders intact.
 // Prototype-pollution safe and strictly O(N).
 export function renderPromptTemplate(text, values = {}) {

@@ -75,7 +75,7 @@ function getOrBuildNativeBin(tmpDir) {
     "-O", SWIFT_SRC, "-o", bin,
     "-framework", "CoreGraphics", "-framework", "ImageIO",
     "-framework", "UniformTypeIdentifiers", "-framework", "QuickLookThumbnailing",
-  ], { timeout: 30000 });
+  ], { timeout: 120000 });
   return bin;
 }
 

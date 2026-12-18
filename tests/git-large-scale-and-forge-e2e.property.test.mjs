@@ -192,6 +192,10 @@ test("GS4 [Real Git E2E]: 1,200-file chunked stage, commit, branches, tags, stas
     gitRun(["init", "-b", "main"]);
     gitRun(["config", "user.name", "Test Bot"]);
     gitRun(["config", "user.email", "test@example.com"]);
+    // Git >=2.5x spawns detached `maintenance run --auto` (repack -d --cruft --write-midx) after commits;
+    // racing it against the next commit can drop still-indexed loose objects. Isolate from host maintenance.
+    gitRun(["config", "gc.auto", "0"]);
+    gitRun(["config", "maintenance.auto", "false"]);
 
     // 1. Create 1,200 files across nested dirs and verify parseStatus + buildChangeTree + chunkPaths
     const createdPaths = [];
