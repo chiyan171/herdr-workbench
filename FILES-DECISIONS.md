@@ -124,3 +124,67 @@
 
 - 新增 CT6：`targetListHeight` 行高与上限、`liveFolderSpaceCount` 过滤已关闭 space、确认移除固定 height、render 实时读取与滚动接线。
 - `node scripts/lint-invariants.mjs`：0 violations；`node scripts/check-privacy.mjs`：PASS；全量测试 516/516 pass；`install.sh --skip-tests` doctor 16 ok / 0 fail；真机打开 New space 对话框截图确认随当前 8 台设备自适应高度、无半行裁切，`herdr-app status.errors == []`。
+
+## 2026-12-18 · 修复 pi 会话恢复后仍显示「恢复 (N)」
+
+### 根因
+
+- `pi` 启动后会把进程标题/argv 改写为 `["pi", "", "", ""]`，Herdr 采集到的 `foreground.argv` 不再包含 `--session <id>`。
+- `matchesSuspendedSession` 只按 argv 解析 sessionId，导致：恢复后 `pendingSuspendSnapshot` 仍把因 argv 无法比对的 `pi` 条目计为待恢复；`send-batch` 因 `start-unconfirmed` 误报失败并保留挂起记录；再次点击恢复还可能把已恢复的 `pi` 当作占用终端而重复重建标签页/空间。`agy` 因 argv 保留 `--conversation <id>` 不受影响，所以剩余数字恰好只有 `pi` 数量。
+
+### 决策
+
+- 在 `core.js` 的 `matchesSuspendedSession` 增加受限回退：**仅当 argv 中解析不到任何 resume 会话信息**（不会覆盖「明确是另一个会话」的判断）、条目 agent 为已知会改写 argv 的 `pi`、终端地址与挂起记录完全一致、且终端仍运行同一 agent（`status.app`/`program.key`/`agent`/argv0）并且屏幕标题包含挂起标题时，才判定为同一会话；跨终端或不同标题绝不猜测。
+- `restoreSnapshot` 传给 `send-batch` 的条目补上 `agent` 与 `title`，使恢复确认逻辑复用同一判定，不再把已成功启动的 `pi` 误判为 `start-unconfirmed`。
+- 在实机核验当前挂起队列 7 条全部已存活后，清空该陈旧队列文件并重载 session-manager，防止后续误触恢复生成重复会话。
+
+### 验证
+
+- 新增 `SS21`：覆盖 `pi` argv 被改写时的 pending 过滤、already-live 判定、不同标题/不同终端不误匹配，以及 `runSendBatchAction` 对 `pi` 恢复启动的确认。
+- 用当前实机 7 个终端的真实 `hc get` 输出调用 `pendingSuspendSnapshot`：挂起队列从 7 降为 0；`suspended.json` 已清空；`herdr-app status` 的 `errors` 为 `[]`。
+- `node scripts/lint-invariants.mjs` 0 violations；`node scripts/check-privacy.mjs` PASS；全量测试 517/517 pass；`bash install.sh --skip-tests` doctor 16 ok / 0 fail。
+
+## 2026-12-18 · 统一主题化滚动条
+
+### 背景与根因
+
+- 原 UI 大量直接用 gpui-base 的 `overflow_*_scrollbar()` / `Scrollbar`，其默认绘制为 6pt 乌黑实心方块（paper 主题下约 `#959594`），不跟随界面分隔的轻量层级，也没有悬停过渡。
+- gpui-base 的 `Scrollbar` 忽略元素样式，颜色由内部主题 token 决定，且明确不支持通过 JS 样式重绘，因此改为在原生 `Scrollbar` 外统一加一层受控滚动轨道。
+
+### 决策
+
+- 新增共享模块 `scroll-lane.js`（canonical 在 `overlay/mods/spaces-sidebar/scroll-lane.js`，经 `scripts/sync-shared.mjs` 镜像到 19 个使用 mod）。
+- `scrollLane(id, axis, options)` 用 `w(10)` 的绝对定位轨道包裹原生 `Scrollbar`，默认 `mode:"hover"`、`opacity:0.42`、`hover:0.86`；在 paper 主题下静默态约 `#d2d2cf`，与 Herdr 1px 分隔线同层级，悬停时加深；纵向/横向分别贴右/贴底，支持 `top/bottom/left/right` 定位。
+- 全仓 36 个 mod 文件、全部滚动条统一迁移：`overflow_*_scrollbar()` 改为 `overflow_*_scroll()` + 同级 `scrollLane(...)`；显式 `Scrollbar` 改为 `scrollLane(...)`（含虚拟列表、CSV 横纵滚动、菜单、弹窗、预览等）。保留各自原有的 `ScrollHandle`/`VirtualListScrollHandle` 与滚动行为。
+- 新增 GPUI-7 守卫测试，禁止再直接使用原始 base scrollbar，并要求所有 `scrollLane` 引用导入共享模块。
+
+### 验证
+
+- 实机检查：临时将 lane 设为 always 截图确认静默色 `#d2d2cf`、约 3pt 宽，无方块黑条；恢复 `mode:"hover"` 后 `herdr-app status.errors == []`。
+- `node scripts/lint-invariants.mjs` 0 violations；`node scripts/sync-shared.mjs --check` 0 drift；`node scripts/check-privacy.mjs` PASS；全量测试通过；`install.sh --skip-tests` doctor 16 ok / 0 fail。
+- 未逐一打开全部弹窗做交互回归；各 mod `herdr-app check` 均通过。
+
+## 2026-12-18 · 改名后原位重启改为复用会话重启校验链路
+
+### 根因
+
+- 改名弹窗默认勾选「保存后原位重连空闲 CLI 刷新底部标题」，但 `reconnectLiveSession` 走的是旧的 `session-ops.mjs reconnect`：
+  - 先等 rename worker（Node）完成，再串行跑第二个 Node worker；
+  - `reconnectLiveTerminal` 固定等待 `ctrl+d 350ms + 900ms + ctrl+c 250ms + 900ms`，再加 4×150ms settle，总时长常达数秒；
+  - `hc send` 不带 `--force` 且返回 0 就上报 `ok:true`，完全不验证新 agent/sessionId 是否真正启动；失败会把人留在裸 shell，只能手动再点恢复。
+- 实机时间线佐证：改名写入 `overrides.json` 为 10:47:17，而成功的 agy 进程 10:48:10 由新标签页 shell 包装命令启动；`restarting.json` 仍停在 09:15，说明并非 pane-names 重启，而是改名自动重连失败。
+
+### 决策
+
+- 将改名后的自动同步 CLI 标题统一到已验证的会话重启链路：`session-manager/main.js` 的 `reconnectLiveSession` 改为调用 `session-restart.mjs restart-shell-wrapped`（与 pane-names 会话重启共用同一 worker），在当前标签页原位重启：
+  - 传入精确 sessionId（优先从 `resume_command` 解析）、agent、目录，开启 `abortIfEscalatedFromIdle`；
+  - 验证新 PID/agent/sessionId/稳定 settle，才认定成功；
+  - 若失败且终端安全回到 shell，自动执行一次 `retry-launch`，不再静默停在 shell；
+  - 设置 `session-manager.restarting` 跨 mod 镜像，防止并发重启。
+- 性能：跳过 pane-names 外层 preflight/队列等待的额外开销，只在 rename 持久化后启动一次 restart worker，使用 `verifyPollMs:150, settleVerifyMs:350`；实测 mock 全流程约 1.8s（旧路径固定等待即 2.4s+，另有两次 Node 启动与 4×150ms settle），真实 `hc` 二进制下预计约 1s 级。
+- 保留 `session-ops.mjs reconnect` 旧函数供既有兼容测试使用，但 UI 主路径不再调用。
+
+### 验证
+
+- 新增 SM28 守卫：主流程不得再出现 `session-ops.mjs reconnect`，必须调用 `restart-shell-wrapped`、`retry-launch`、精确 sessionId、跨 mod 镜像和更快 timings。
+- 全量测试通过；`install.sh --skip-tests` 全部 mod check 通过；`herdr-app status.errors == []`。

@@ -164,6 +164,6 @@ test("CT6: target dialog sizes lists by live row counts, scrolls at the cap, and
   assert.match(targetSrc, /liveFolderSpaceCount\(f, currentSpaces\)/);
   assert.match(targetSrc, /\.h\(targetListHeight\(devices\.length\)\)/);
   assert.match(targetSrc, /\.h\(targetListHeight\(folderRows\)\)/);
-  assert.match(targetSrc, /\.overflow_y_scrollbar\(\)/);
+  assert.match(targetSrc, /\.overflow_y_scroll\(\)/);
   assert.match(targetSrc, /this\.machineScroll\?\.scroll_to_item\(selectedDevice\)/);
 });

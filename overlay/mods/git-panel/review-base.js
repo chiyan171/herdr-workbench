@@ -1,8 +1,9 @@
 // The two branch pickers use the refs the panel has already read on the checkout's machine.
 import { div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
 import { props, closeOverlay, theme, nextCommand, keys } from "herdr";
 import { request } from "./ops.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
@@ -113,7 +114,7 @@ export default class BranchPicker {
             (range) => rows.slice(range.start, range.end).map((row, i) => this.row(t, row, range.start + i === selected)))
             .size_full().track_scroll(this.scroll).on_item_click((ref) => this.pick(rows.find((row) => row.ref === ref)))
           : div().p(6).text_color(t.dim).child("No matching branches")))
-        .when(rows.length > 0, (e) => e.child(Scrollbar.vertical("git-branch-matches").viewport_from_layout().absolute().inset_0())))
+        .when(rows.length > 0, (e) => e.child(scrollLane("git-branch-matches"))))
       .child(div().px(6).text_size(11).text_color(t.dim).child(this.review
         ? "↑ ↓  Navigate   ·   Enter to compare from the common ancestor"
         : `↑ ↓  Navigate   ·   Enter to ${action}`));

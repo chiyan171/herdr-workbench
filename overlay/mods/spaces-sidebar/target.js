@@ -10,6 +10,7 @@ import { PREFS_KEY, normalizePrefs } from "./machine-view-core.js";
 import {
   creationDevices, foldersForDevice, liveFolderSpaceCount, normalizeTargetSelection, targetListHeight,
 } from "./create-target-core.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "spaces-sidebar";
 const FOLD_CMD_KEY = "spaces-sidebar.foldCmd";
@@ -161,7 +162,7 @@ export default class TargetPicker {
         .child(div().flex_1().text_size(15).font_semibold().child(isSpace ? "New space" : "New folder"))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
       .child(div().pt(14).pb(6).text_size(11.5).font_medium().text_color(t.dim).child("Device"))
-      .child(v_flex().id("tp-machines").flex_none().min_h(0).h(targetListHeight(devices.length)).track_scroll(this.machineScroll).overflow_y_scrollbar()
+      .child(v_flex().relative().w_full().flex_none().child(v_flex().id("tp-machines").flex_none().min_h(0).h(targetListHeight(devices.length)).track_scroll(this.machineScroll).overflow_y_scroll()
         .children(devices.map((m, i) => this.row(
           `tp-machine-${m === null ? "local" : i}`,
           this.machine === m,
@@ -169,10 +170,10 @@ export default class TargetPicker {
           machineLabel(m),
           machineHint(m),
           (_e, cx) => this.chooseMachine(m, cx),
-        ))))
+        )))).child(scrollLane("tp-machines")))
       .when(isSpace, (el) => el
         .child(div().pt(14).pb(6).text_size(11.5).font_medium().text_color(t.dim).child("Folder"))
-        .child(v_flex().id("tp-folders").flex_none().min_h(0).h(targetListHeight(folderRows)).track_scroll(this.folderScroll).overflow_y_scrollbar()
+        .child(v_flex().relative().w_full().flex_none().child(v_flex().id("tp-folders").flex_none().min_h(0).h(targetListHeight(folderRows)).track_scroll(this.folderScroll).overflow_y_scroll()
           .child(this.row("tp-folder-none", activeFolderId === null, "folder", "No folder", "device root",
             (_e, cx) => this.chooseFolder(null, cx)))
           .when(folders.length === 0, (x) => x.child(h_flex().h(31).flex_none().px(9).items_center().text_size(11.5).text_color(t.dim).child("No folders on this device yet")))
@@ -183,7 +184,7 @@ export default class TargetPicker {
             folderLabel(f),
             folderHint(f),
             (_e, cx) => this.chooseFolder(f.id, cx),
-          )))))
+          )))).child(scrollLane("tp-folders"))))
       .when(!isSpace, (el) => el
         .child(div().pt(14).pb(6).text_size(11.5).font_medium().text_color(t.dim).child("Name"))
         .child(Input.new(this.input).h(36).px(10).rounded(9).border_1()

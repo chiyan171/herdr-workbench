@@ -6,7 +6,7 @@
 import { View, div, svg } from "gpui-kit";
 import {
   v_flex, h_flex, Input, InputState, Textarea, TextareaState,
-  Scrollbar, v_virtual_list, VirtualListScrollHandle,
+  v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
   appHome, checking, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, setShared, settings, shared, spaces, terminals, theme, window as app,
@@ -24,6 +24,7 @@ import {
 } from "./models.js";
 import ModelMenu, { MODEL_PICK_KEY, modelMenuHeight } from "./model-menu.js";
 import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, pathBase } from "./platform-runtime.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const SCHED_AI_TOOLS = new Set(["claude", "codex", "agy", "pi", "opencode"]);
@@ -1112,7 +1113,7 @@ export default class SchedulerView extends View {
       .child(h_flex().flex_none().gap(8)
         .child(v_flex().flex_1().min_w(0).gap(3).child(label("前置条件 Shell（可选，非0则跳过本次）")).child(inputBox(this.edPrecheck)))
         .child(v_flex().w(130).gap(3).child(label("满 N 轮自动归档")).child(inputBox(this.edMaxTurns)))))
-      .child(Scrollbar.vertical("sc-editor-scroll").absolute().inset_0());
+      .child(scrollLane("sc-editor-scroll"));
   }
 
   runsPane(t, isWide) {
@@ -1179,7 +1180,7 @@ export default class SchedulerView extends View {
                 }
                 return out;
               }).track_scroll(this.runsScroll).size_full()))
-            .child(Scrollbar.vertical("sc-runs-vlist").viewport_from_layout().absolute().inset_0()));
+            .child(scrollLane("sc-runs-vlist")));
   }
 
   render(cx) {
@@ -1282,7 +1283,7 @@ export default class SchedulerView extends View {
                 }
                 return out;
               }).track_scroll(this.listScroll).size_full().on_item_click((id, cx) => this.loadRuns(id, cx))))
-            .child(Scrollbar.vertical("sc-jobs-vlist").viewport_from_layout().absolute().inset_0()))
+            .child(scrollLane("sc-jobs-vlist")))
       .when(isWide, (e) => e.child(div().id("sc-left-split").absolute().top(0).bottom(0).right(-4).w(7).cursor_col_resize()
         .hover((s) => s.bg(tint(t.accent, "35")))
         .on_mouse_down("left", (ev, cx) => {

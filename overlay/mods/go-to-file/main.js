@@ -24,6 +24,7 @@ import * as match from "./match.js";
 import * as ops from "./ops.js";
 import * as fieldKeys from "./fieldkeys.js";
 import { openExternalTarget, pathBase } from "./platform-runtime.js";
+import { scrollLane } from "./scroll-lane.js";
 
 // The mod that shows a file, one pane a tab, and what it reads in shared state (its header).
 const EDITOR = "file-editor";
@@ -333,8 +334,8 @@ export default class GoToFile extends View {
         .when(Boolean(this.input.value()), (el) => el.child(div().id("gtf-clear").flex_none().px(5).py(1).rounded(4).text_size(13).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Clear").on_click((_e, cx) => { this.input.set_value(""); this.typed(cx); }).child("×")))
         .when(Boolean(q.line), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(`line ${num(q.line)}`))))
       .child(rows.length > 0
-        ? v_flex().id("gtf-list").flex_none().h(TALL * ROW).overflow_y_scrollbar().track_scroll(this.scroll)
-            .children(rows.map((r, i) => this.row(t, r, i)))
+        ? v_flex().relative().w_full().flex_none().h(TALL * ROW).child(v_flex().id("gtf-list").h_full().overflow_y_scroll().track_scroll(this.scroll)
+            .children(rows.map((r, i) => this.row(t, r, i)))).child(scrollLane("gtf-list"))
         : div().id("gtf-list").flex_none().h(TALL * ROW).px(10).py(12).text_size(12).text_color(this.error ? t.blocked : t.dim).child(says || "No files"))
       .child(h_flex().flex_none().px(4).gap(10).text_size(11).text_color(this.error && rows.length > 0 ? t.blocked : t.dim)
         .child(div().flex_1().min_w(0).truncate().child(rows.length === 0 && this.error ? "Esc to close" : says))

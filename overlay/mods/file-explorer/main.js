@@ -15,7 +15,7 @@
 import { createHash } from "crypto";
 import { mkdir, readFile, writeFile } from "fs/promises";
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { appHome, spaces, panes, focused, exec, home, machines, watchFolder, pickFiles, theme, settings, window, props, layout, openOverlay, notify, nextCommand, keys, checking, run, shared, setShared } from "herdr";
 import Menu, { any } from "./menu.js";
 import Naming from "./naming.js";
@@ -26,6 +26,7 @@ import * as docs from "./docs.js";
 import { batchGitStatusRemote, batchListDirsRemote, batchPrefetchChildren, downloadRemoteAndOpenLocal, PREFETCH_SKIP_DIRS, resolveSpaceLocationForFiles } from "./remote-batch.js";
 import { formatShortcut } from "./shortcut.js";
 import { daemonBaseUrl, findNodeBin as resolveNodeBin, isWinPlatform, openExternalTarget, pathBase } from "./platform-runtime.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "file-explorer";
 const DOC_ROW_H = 38;
@@ -1669,7 +1670,7 @@ export default class Files extends View {
               .track_scroll(d.scroll).size_full()
               .on_item_click((k, cx) => { if (k.startsWith("g:")) { const id = k.slice(2); d.collapsed.has(id) ? d.collapsed.delete(id) : d.collapsed.add(id); d.rev++; cx.notify(); } else if (k.startsWith("f:")) this.open(k.slice(2)); })
               .on_item_secondary_click((k) => { if (!k.startsWith("f:") || !this.root) return; const path = k.slice(2), ch = this.git.marks[ops.under(this.root, path)]; this.menu({ path, dir: false, diff: ch ? { root: this.git.checkout, path: ch.path, group: ch.group } : null }); })))
-          .child(Scrollbar.vertical("files-docs-list").viewport_from_layout().absolute().inset_0())
+          .child(scrollLane("files-docs-list"))
         : v_flex().flex_1().min_h(0).p(12).child(div().text_size(12).text_color(t.dim).child(emptyText)))
       .when(idx.truncated, el => el.child(div().px(10).py(4).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim).child(`最多展示 ${docs.MAX_DOCS.toLocaleString()} 个文档`)));
   }
@@ -1842,7 +1843,7 @@ export default class Files extends View {
                     const diff = !r.entry.dir && r.change ? { root: r.git.checkout, path: r.change.path, group: r.change.group } : null;
                     this.menu({ path: r.path, dir: r.entry.dir, diff });
                   })))
-              .child(Scrollbar.vertical("files-tree-vlist").viewport_from_layout().absolute().inset_0())
+              .child(scrollLane("files-tree-vlist"))
             : div().flex_1().p(8).text_size(12).text_color(t.dim).on_mouse_down("right", () => this.menu()).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder")))
           .when(this.limited, el => el.child(div().flex_none().px(8).py(4).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))));
   }

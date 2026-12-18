@@ -14,6 +14,31 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 
 export const SHARED_MIRRORS = [
   {
+    name: "scroll-lane.js",
+    source: "overlay/mods/spaces-sidebar/scroll-lane.js",
+    mirrors: [
+      "overlay/mods/agent-orchestrator/scroll-lane.js",
+      "overlay/mods/back-and-forward/scroll-lane.js",
+      "overlay/mods/browser-annotator/scroll-lane.js",
+      "overlay/mods/docview/scroll-lane.js",
+      "overlay/mods/file-editor/scroll-lane.js",
+      "overlay/mods/file-explorer/scroll-lane.js",
+      "overlay/mods/git-diff/scroll-lane.js",
+      "overlay/mods/git-panel/scroll-lane.js",
+      "overlay/mods/go-to-file/scroll-lane.js",
+      "overlay/mods/mark-agents-unread/scroll-lane.js",
+      "overlay/mods/powertools-settings/scroll-lane.js",
+      "overlay/mods/project-search/scroll-lane.js",
+      "overlay/mods/prompt-manager/scroll-lane.js",
+      "overlay/mods/quick-actions/scroll-lane.js",
+      "overlay/mods/scheduler/scroll-lane.js",
+      "overlay/mods/session-manager/scroll-lane.js",
+      "overlay/mods/side-names/scroll-lane.js",
+      "overlay/mods/tabs-names/scroll-lane.js",
+      "overlay/mods/workbench-new-menu/scroll-lane.js",
+    ],
+  },
+  {
     name: "agent-state.js",
     source: "overlay/mods/session-manager/agent-state.js",
     mirrors: [

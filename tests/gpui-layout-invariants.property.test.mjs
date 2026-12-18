@@ -84,3 +84,22 @@ test("GPUI-6: v_virtual_list item builders never assign .id(...) on roots or inn
   const jobCardBody = sc.slice(sc.indexOf("  jobCard(t, job"), sc.indexOf("  editorPane(t, isWide)"));
   assert.ok(!jobCardBody.includes(".id("), "scheduler jobCard() must not contain .id() descendants inside v_virtual_list");
 });
+
+test("GPUI-7: every mod scrollbar goes through the shared theme-soft lane", () => {
+  const root = path.resolve("overlay/mods");
+  const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? walk(path.join(dir, e.name)) : e.name.endsWith(".js") ? [path.join(dir, e.name)] : []);
+  for (const abs of walk(root)) {
+    const base = path.basename(abs);
+    if (base === "gpui-kit.d.ts" || base === "scroll-lane.js") continue;
+    const raw = fs.readFileSync(abs, "utf8").split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+    assert.ok(!/overflow_[xy]?_?scrollbar\s*\(/.test(raw), `${path.relative(".", abs)} must use the shared scroll lane instead of a raw base scrollbar`);
+    assert.ok(!/Scrollbar\.(?:vertical|horizontal)\s*\(/.test(raw), `${path.relative(".", abs)} must not paint the raw base Scrollbar`);
+    if (raw.includes("scrollLane(")) assert.ok(raw.includes('from "./scroll-lane.js"'), `${path.relative(".", abs)} must import the shared scroll lane`);
+  }
+  const helper = fs.readFileSync(path.resolve(root, "spaces-sidebar/scroll-lane.js"), "utf8");
+  assert.match(helper, /export function scrollLane\(id, axis = "vertical"/);
+  assert.match(helper, /\.opacity\(o\.opacity\)/);
+  assert.match(helper, /\.hover\(\(s\) => s\.opacity\(o\.hover\)\)/);
+  assert.match(helper, /SCROLL_LANE = \{\s*width: 10,\s*opacity: 0\.42,\s*hover: 0\.86,\s*mode: "hover"/);
+});

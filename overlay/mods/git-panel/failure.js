@@ -4,6 +4,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
 import { closeOverlay, props, settings, theme } from "herdr";
 import { failedJobs, failedLog } from "./hub.js";
+import { scrollLane } from "./scroll-lane.js";
 
 function button(t, id, label, click) {
   return div().id(id).flex_none().px(9).py(5).rounded(5).cursor_pointer().bg(t.raised)
@@ -67,13 +68,13 @@ export default class Failure {
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(15).child(run.name || "Failed workflow"))
         .child(button(t, "ci-web", "Open on GitHub", (cx) => cx.open_url(run.url)))
         .child(button(t, "ci-close", "Close", () => closeOverlay(this.overlay))))
-      .when(this.jobs.length > 0, (el) => el.child(v_flex().id("ci-jobs").flex_none().h(Math.min(116, 27 * this.jobs.length)).overflow_y_scrollbar()
+      .when(this.jobs.length > 0, (el) => el.child(v_flex().relative().w_full().flex_none().child(v_flex().id("ci-jobs").flex_none().h(Math.min(116, 27 * this.jobs.length)).overflow_y_scroll()
         .children(this.jobs.map((j) => h_flex().id(`ci-job-${j.id}`).h(27).flex_none().items_center().px(7).gap(6)
           .rounded(4).cursor_pointer().when(j.id === job?.id, (row) => row.bg(t.selected)).hover((row) => row.bg(t.hover))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => this.select(j, cx))
           .child(div().w(6).h(6).rounded(3).bg(t.blocked))
           .child(div().flex_1().min_w(0).truncate().child(j.name))
-          .child(div().flex_none().text_color(t.muted).child(j.conclusion))))))
+          .child(div().flex_none().text_color(t.muted).child(j.conclusion))))).child(scrollLane("ci-jobs"))))
       .when(Boolean(job), (el) => el.child(h_flex().items_center().gap(6)
         .child(div().flex_1().min_w(0).truncate().tooltip(job.steps.join("\n") || job.name).font_medium()
           .child(job.steps.join(" · ") || job.name))

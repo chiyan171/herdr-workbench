@@ -4,6 +4,7 @@ import { agents, closeOverlay, exec, keys, machines, openOverlay, panes, props, 
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 // names: a made-up machine name while shared `names.hidden` is on.
 import * as alias from "./alias.js";
+import { scrollLane } from "./scroll-lane.js";
 
 export function formatShortcut(keys, mac) {
   const labels = mac
@@ -324,7 +325,7 @@ export class SidebarMenu {
           .child(icon("search", 12).text_color(t.dim))
           .child(Input.new(this.searchInput).flex_1().min_w(0).h(22).text_size(12).text_color(t.foreground)),
       ))
-      .when(scrollable, el => el.child(v_flex().id("sheet-side-menu-list").h(248).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll).children(listBody)))
+      .when(scrollable, el => el.child(v_flex().relative().w_full().h(248).child(v_flex().id("sheet-side-menu-list").h_full().overflow_y_scroll().track_scroll(this.scroll).children(listBody)).child(scrollLane("sheet-side-menu-list"))))
       .when(!scrollable, el => el.children(listBody))
       .when(footerBody.length > 0, el => el.child(v_flex().flex_none().child(div().mx(7).my(4).h(1).bg(t.border)).children(footerBody)));
   }

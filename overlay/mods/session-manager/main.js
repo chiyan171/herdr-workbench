@@ -4,7 +4,7 @@
 // - Single click opens Session Detail (anti-misclick) with manual left-sidebar Space picker & instant preview.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Input, InputState, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Input, InputState, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import {
   appHome, checking, exec, focused, home, machines, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
@@ -19,9 +19,10 @@ import {
   isConfirmedShell, pendingSuspendSnapshot, getMachineSuspendSnapshot, getSuspendButtonState, groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
   mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine, normalizeSuspendStore,
   partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, planSuspendRestoreBatches, prepareSessions,
-  projectLabel, reconcileLiveTerminals, recordSessionOrigin, resolveActiveProjectDir, resolveRestoreTarget,
+  parseResumeFromArgv, projectLabel, reconcileLiveTerminals, recordSessionOrigin, resolveActiveProjectDir, resolveRestoreTarget,
   resolveSessionOriginView, resolveSessionTitle, resolveSuspendedEntryAction, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey,
 } from "./core.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const CACHE_KEY = "__herdrSessionManagerCache";
@@ -1325,7 +1326,31 @@ export default class SessionManager extends View {
     });
   }
 
-  reconnectLiveSession(s, cx, { fromRename = false } = {}) {
+  async runRestartWorker(action, payload, timeoutMs = 30000) {
+    const node = await findNode();
+    if (!node) return { ok: false, verified: false, code: "no-node", reason: "未找到 Node.js 运行时" };
+    const dataDir = `${appHome()}/data/session-manager`;
+    const reqFile = `${dataDir}/.restart-req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.json`;
+    try {
+      await mkdir(dataDir, { recursive: true });
+      await writeFile(reqFile, JSON.stringify(payload ?? {}), "utf8");
+      const r = await exec(node, [
+        `${appHome()}/mods/session-manager/session-restart.mjs`,
+        `${dataDir}/restarting.json`,
+        action,
+        reqFile,
+      ], { timeout: timeoutMs }).catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
+      let parsed = null;
+      try { parsed = JSON.parse((r.stdout || "").trim()); } catch {}
+      return parsed && typeof parsed === "object"
+        ? parsed
+        : { ok: false, verified: false, code: "worker-parse-error", reason: (r.stderr || r.stdout || `restart worker exit ${r.code}`).trim().split("\n").pop() };
+    } finally {
+      await unlink(reqFile).catch(() => {});
+    }
+  }
+
+  reconnectLiveSession(s, cx, { fromRename = false, title = "" } = {}) {
     if (!s) return;
     const itemKey = sessionItemKey(s);
     if (this.reconnectingKeys.has(itemKey)) return;
@@ -1344,7 +1369,9 @@ export default class SessionManager extends View {
       notify({ title: "会话管理", body: "该会话正在执行任务，为防打断已跳过重连，请等空闲后再试。", level: "warning", timeout: 3200 });
       return;
     }
-    if (s._liveOnly || !Array.isArray(s.resume_command) || !s.resume_command.length) {
+    const parsedResume = !s._liveOnly && Array.isArray(s.resume_command) ? parseResumeFromArgv(s.resume_command) : null;
+    const exactId = String(parsedResume?.sessionId || s.id || "").trim();
+    if (s._liveOnly || !exactId || !Array.isArray(s.resume_command) || !s.resume_command.length) {
       notify({ title: "会话管理", body: "该会话尚未生成可恢复命令，请先发送一条消息后再试。", level: "warning", timeout: 2800 });
       return;
     }
@@ -1353,36 +1380,65 @@ export default class SessionManager extends View {
     cx.notify();
 
     cx.spawn(async (cx) => {
-      try {
-        const node = await findNode();
-        if (!node) {
-          notify({ title: "重连失败", body: "未找到 Node.js 运行时。", level: "error" });
-          return;
+      const token = `ren-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+      const timings = { verifyPollMs: 150, settleVerifyMs: 350 };
+      const finish = (entry) => {
+        const cur = shared("session-manager.restarting");
+        if (cur && typeof cur === "object" && !Array.isArray(cur) && cur[address]?.token === token) {
+          const next = { ...cur };
+          delete next[address];
+          setShared("session-manager.restarting", next);
         }
-        const script = `${appHome()}/mods/session-manager/session-ops.mjs`;
-        const payload = { address, resumeCommand: s.resume_command, directory: s.directory || "", machine: m, allowRemote: Boolean(m) };
-        const r = await exec(node, [script, overridesPath(), cachePath(), "reconnect", JSON.stringify(payload)], { timeout: 20000 })
-          .catch((e) => ({ code: 1, stderr: String(e), stdout: "" }));
-        let parsed = null;
-        try { parsed = JSON.parse((r.stdout || "").trim()); } catch {}
-        if (r.code === 0 && parsed?.ok && parsed?.reconnected) {
+      };
+      try {
+        const cur = shared("session-manager.restarting");
+        setShared("session-manager.restarting", {
+          ...(cur && typeof cur === "object" && !Array.isArray(cur) ? cur : {}),
+          [address]: { token, mode: "resume", startedAt: Date.now(), expiresAt: Date.now() + 120000 },
+        });
+        const payload = {
+          address,
+          token,
+          mode: "resume",
+          machine: m,
+          agent: s.agent || "",
+          sessionId: exactId,
+          targetArgv: s.resume_command,
+          cwd: s.directory || "",
+          abortIfEscalatedFromIdle: true,
+          timings,
+        };
+        let res = await this.runRestartWorker("restart-shell-wrapped", payload, 30000);
+        // Verification failed while the terminal is safely back at its shell: retry once automatically
+        // instead of leaving the user stuck at a bare prompt (the exact symptom this path must prevent).
+        if (!res?.ok && res?.retryAvailable && res?.retrySpec) {
+          const retry = await this.runRestartWorker("retry-launch", {
+            ...res.retrySpec,
+            token: `${token}-retry`,
+            timings,
+          }, 20000);
+          if (retry?.ok && retry?.verified) res = retry;
+        }
+        if (res?.ok && res?.verified) {
+          const shown = title || s.title || "";
           notify({
-            title: "会话管理",
+            title: fromRename ? "已改标题并原位重启会话" : "会话已原位重启",
             body: fromRename
-              ? "已改标题并原位重连空闲 CLI，底部标题约 1-2 秒内刷新"
-              : "已原位重连空闲 CLI，标题与状态约 1-2 秒内刷新",
+              ? `标题已同步到标签页与 CLI 底部栏${shown ? `：${shown}` : ""}`
+              : `CLI 底部标题与状态已刷新${shown ? `：${shown}` : ""}`,
             level: "success",
-            timeout: 3200,
+            timeout: 3000,
           });
         } else {
           notify({
-            title: "未自动重连",
-            body: parsed?.reason || (r.stderr || "").trim().split("\n").pop() || "未能自动重连，请手动退出并恢复会话",
+            title: "会话重启未完成",
+            body: `${res?.reason || "未能确认会话恢复"}${res?.shellAlive ? "（终端已回到 Shell）" : ""}`,
             level: "warning",
-            timeout: 3800,
+            timeout: 4500,
           });
         }
       } finally {
+        finish();
         this.reconnectingKeys.delete(itemKey);
         this.rebuildPrepared({ broadcast: true });
         cx.notify();
@@ -1662,7 +1718,13 @@ export default class SessionManager extends View {
 
       if (inPlaceItems.length > 0) {
         const sendRes = await this.runSuspendWorker("send-batch", {
-          items: inPlaceItems.map((it) => ({ address: it.act.address, command: it.act.command, sessionId: it.entry.sessionId })),
+          items: inPlaceItems.map((it) => ({
+            address: it.act.address,
+            command: it.act.command,
+            sessionId: it.entry.sessionId,
+            agent: it.entry.agent,
+            title: it.entry.title,
+          })),
         }, 30000).catch(() => ({ ok: false, results: [] }));
         const byAddr = new Map((sendRes.results ?? []).map((r) => [r.address, r]));
         const liveTabsFlat = (spaces() ?? []).flatMap((sp) => sp.tabs ?? []);
@@ -1891,7 +1953,7 @@ export default class SessionManager extends View {
             title: next,
           }, null, cx, { silent: true });
           if (ok && autoReconnect && Array.isArray(real.resume_command) && real.resume_command.length > 0) {
-            this.reconnectLiveSession(real, cx, { fromRename: true });
+            this.reconnectLiveSession(real, cx, { fromRename: true, title: updatedTitle });
             return;
           }
           if (ok) {
@@ -1914,7 +1976,7 @@ export default class SessionManager extends View {
       if (ok) {
         const isLiveSession = tabIds.length > 0 || this.liveCache.map.has(lk) || (!m && this.liveCache.map.has(s.id));
         if (autoReconnect && isLiveSession && Array.isArray(s.resume_command) && s.resume_command.length > 0) {
-          this.reconnectLiveSession(s, cx, { fromRename: true });
+          this.reconnectLiveSession(s, cx, { fromRename: true, title: updatedTitle });
           return;
         }
         const msg = isLiveSession
@@ -2264,7 +2326,7 @@ export default class SessionManager extends View {
               const proj = projects.find((x) => x.dir === dir);
               this.requestDeleteSingleProject(dir, proj?.name, liveMap, cx);
             })))
-        .child(Scrollbar.vertical("sm-proj-vlist").viewport_from_layout().absolute().inset_0()))
+        .child(scrollLane("sm-proj-vlist")))
       .child(this.colSplitter(t, "left", lay.leftWidth));
   }
 
@@ -2313,7 +2375,7 @@ export default class SessionManager extends View {
     const firstPrompt = detail?.firstPrompt || s.preview || "";
     const isDetailLoading = !detail && this.detailInFlight.has(detailCacheKey(s));
 
-    const body = v_flex().id("sm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(12).overflow_y_scrollbar().track_scroll(this.detailScroll)
+    const body = v_flex().relative().flex_1().w_full().min_w(0).min_h(0).child(v_flex().id("sm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(12).overflow_y_scroll().track_scroll(this.detailScroll)
       // Title & quick actions
       .child(v_flex().w_full().min_w(0).gap(6)
         .child(div().w_full().min_w(0).text_size(14).font_semibold().text_color(t.foreground).child(s.title || s.id))
@@ -2461,7 +2523,7 @@ export default class SessionManager extends View {
               .child(div().text_size(10).font_semibold().text_color(isUser ? t.accent : t.muted).child(isUser ? "你" : meta.label))
               .child(div().w_full().min_w(0).text_size(11.5).text_color(t.foreground).child(turn.text));
           }))))
-        .when(!previewTurns.length && !firstPrompt && !isDetailLoading, (e) => e.child(div().p(10).rounded(8).bg(t.raised).text_size(11).text_color(t.dim).child("暂无可预览的文本记录"))));
+        .when(!previewTurns.length && !firstPrompt && !isDetailLoading, (e) => e.child(div().p(10).rounded(8).bg(t.raised).text_size(11).text_color(t.dim).child("暂无可预览的文本记录")))).child(scrollLane("sm-d-scroll")));
 
     return v_flex().relative()
       .when(isThreePane, (e) => e.flex_none().w(lay.detailWidth).border_l(1).border_color(this.colDragging?.side === "right" ? t.accent : t.border))
@@ -2787,7 +2849,7 @@ export default class SessionManager extends View {
                     cx.notify();
                   }
                 })))
-            .child(Scrollbar.vertical("sm-vlist").viewport_from_layout().absolute().inset_0()));
+            .child(scrollLane("sm-vlist")));
 
     const showRowDock = !this.batchMode && Boolean(activeMenuSession);
     return v_flex().id("session-manager").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)

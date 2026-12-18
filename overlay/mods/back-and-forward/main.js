@@ -8,6 +8,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { checking, closeOverlay, focused, layout, nextCommand, openOverlay, panes, props, run, shared, spaces, theme } from "herdr";
 import * as alias from "./alias.js";
 import * as H from "./history.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const ROW_HEIGHT = 28;
 const STORE = "history";
@@ -110,7 +111,7 @@ export default class BackForward extends View {
       .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); closeOverlay(this.menu.overlay); } })
       .child(div().px(7).py(4).flex_none().text_size(11).font_semibold().text_color(t.muted).child("Recent workspaces"))
       .child(recent.length
-        ? v_flex().id("recent-list").min_h(0).h(ROW_HEIGHT * Math.min(10, recent.length)).overflow_y_scrollbar().children(recent.map(row))
+        ? v_flex().relative().w_full().h(ROW_HEIGHT * Math.min(10, recent.length)).child(v_flex().id("recent-list").h_full().min_h(0).overflow_y_scroll().children(recent.map(row))).child(scrollLane("recent-list"))
         : div().px(7).py(6).text_color(t.muted).child("No recent workspaces"));
   }
 

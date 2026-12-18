@@ -9,6 +9,7 @@ import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { props, closeOverlay, run, theme } from "herdr";
 import * as ops from "./ops.js";
 import * as external from "./external-apps.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "project-search";
 const ROW = 31;
@@ -109,6 +110,6 @@ export default class Menu {
         if (long && (e.key === "up" || e.key === "down")) this.scroll.scroll_to_item(list.indexOf(choices[this.at]));
         cx.notify();
       })
-      .children(long ? [v_flex().id("menu-rows").h(520).overflow_y_scrollbar().track_scroll(this.scroll).children(items)] : items);
+      .children(long ? [v_flex().relative().w_full().child(v_flex().id("menu-rows").h(520).overflow_y_scroll().track_scroll(this.scroll).children(items)).child(scrollLane("menu-rows"))] : items);
   }
 }

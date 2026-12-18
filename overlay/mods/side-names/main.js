@@ -13,6 +13,7 @@ import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
+import { scrollLane } from "./scroll-lane.js";
 
 export default class SheetSide extends View {
   init(_props, cx) {
@@ -132,8 +133,8 @@ export default class SheetSide extends View {
       .child(this.heading(t, narrow ? "" : "Spaces").mt(1).mx(narrow ? 0 : 8)
         .when(narrow, el => el.justify_center().px(0))
         .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new"))))
-      .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
-        .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
+      .child(v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
+        .overflow_y_scroll().track_scroll(this.scroll)
         .on_size_change((size, cx) => {
           if (this._spSize?.width === size.width && this._spSize?.height === size.height) return;
           this._spSize = size;
@@ -142,7 +143,7 @@ export default class SheetSide extends View {
           cx.notify();
         })
         .on_mouse_up("left", (_e, cx) => this.cancelSpaceDrag(cx))
-        .children(spaceRows));
+        .children(spaceRows)).child(scrollLane("sheet-spaces")));
   }
 
   agentList(t, narrow) {
@@ -157,8 +158,8 @@ export default class SheetSide extends View {
       .when(!narrow && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .tooltip("Older versions and agents inside tmux may not report it.")
         .child("Agents show up here once they report their status.")))
-      .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
-        .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow)))
+      .child(v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
+        .overflow_y_scroll().children(this.agents.rows(t, narrow))).child(scrollLane("sheet-agents")))
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
         .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
           .on_click(toggleSidebar).child("»"))));

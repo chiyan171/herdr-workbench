@@ -23,6 +23,7 @@ import {
   PREFS_KEY, UNGROUPED_SENTINEL, normalizePrefs, resolveCreationMachine,
   setFocusedMachine, setMachineCustomGroup, togglePinMachine,
 } from "./machine-view-core.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const FOLD_CMD_KEY = "spaces-sidebar.foldCmd";
 
@@ -369,11 +370,11 @@ export default class Menu {
     const long = tall - Math.max(0, many.length - MANY) * ROW > MAX_HEIGHT;
     let parts;
     if (long) {
-      parts = [v_flex().id("mi-scroll").h(MAX_HEIGHT - 10).track_scroll(this.scroll).overflow_y_scrollbar().children(list.map(draw))];
+      parts = [v_flex().relative().w_full().child(v_flex().id("mi-scroll").h(MAX_HEIGHT - 10).track_scroll(this.scroll).overflow_y_scroll().children(list.map(draw))).child(scrollLane("mi-scroll"))];
     } else if (many.length > MANY) {
       parts = [
         ...list.slice(0, first).map(draw),
-        v_flex().id("mi-scroll").flex_none().h(MANY * ROW).track_scroll(this.scroll).overflow_y_scrollbar().children(many.map((r, j) => draw(r, first + j))),
+        v_flex().relative().w_full().flex_none().child(v_flex().id("mi-scroll").flex_none().h(MANY * ROW).track_scroll(this.scroll).overflow_y_scroll().children(many.map((r, j) => draw(r, first + j)))).child(scrollLane("mi-scroll")),
         ...list.slice(first + many.length).map((r, j) => draw(r, first + many.length + j)),
       ];
     } else {

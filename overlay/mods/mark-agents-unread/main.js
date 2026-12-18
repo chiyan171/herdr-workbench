@@ -17,6 +17,7 @@ import * as alias from "./alias.js";
 import {
   ACTIVE_SORT, RANK, SORTS, buildAgentGroups, detectBackgroundFinishAddresses, isSectionOpen, isSpaceGroupedMode, resolveAutoUnfoldTargets, resolveSortMeta, toggleSectionOpen,
 } from "./sort-core.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "mark-agents-unread";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
@@ -932,7 +933,7 @@ export default class Agents extends View {
           .tooltip("Older versions and agents inside tmux may not report it.")
           .child("Agents show up here once they report their status.")),
       )
-      .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(4).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll).children(rows))
+      .child(v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(4).overflow_y_scroll().track_scroll(this.scroll).children(rows)).child(scrollLane("ag-list")))
       .when(collapsed, (el) =>
         el.child(h_flex().h(28).flex_none().items_center().justify_center()
           .child(div().id("collapse").text_color(t.dim).hover((s) => s.text_color(t.foreground)).tooltip("Expand sidebar")

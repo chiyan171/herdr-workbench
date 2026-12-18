@@ -5,8 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import {
-  v_flex, h_flex, Input, InputState, Scrollbar,
-  v_virtual_list, VirtualListScrollHandle,
+  v_flex, h_flex, Input, InputState, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
   appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, settings, shared, spaces, theme, window as app,
@@ -14,6 +13,7 @@ import {
 import { readFile, unlink } from "fs/promises";
 import { normalizeTargetUrl } from "./annotator-core.js";
 import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const WIDE_MIN = 760;
 const LEFT_W = 380;
@@ -382,7 +382,7 @@ export default class BrowserAnnotator extends View {
               }).track_scroll(this.tabsScroll).size_full()
                 .on_item_click((id, cx) => { const tb = this.tabs.find((x) => x.id === id); if (tb) this.attachTab(tb, cx); })
                 .on_item_secondary_click((id, cx) => { const tb = this.tabs.find((x) => x.id === id); if (tb) this.captureTab(tb, cx); })))
-            .child(Scrollbar.vertical("ba-tabs-vlist").viewport_from_layout().absolute().inset_0()));
+            .child(scrollLane("ba-tabs-vlist")));
 
     const histPane = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
       .child(h_flex().flex_none().h(28).px(10).gap(6).items_center().border_b(1).border_color(t.border)
@@ -407,7 +407,7 @@ export default class BrowserAnnotator extends View {
             }).track_scroll(this.histScroll).size_full()
               .on_item_click((id, cx) => { const h = this.history.find((x) => x.id === id); if (h) this.resendHistory(h, cx); })
               .on_item_secondary_click((id, cx) => { const h = this.history.find((x) => x.id === id); if (h) { cx.write_to_clipboard(h.prompt || ""); notify({ title: "已复制标注修复 Prompt", level: "info", timeout: 1800 }); } })))
-          .child(Scrollbar.vertical("ba-hist-vlist").viewport_from_layout().absolute().inset_0()));
+          .child(scrollLane("ba-hist-vlist")));
 
     return v_flex().id("browser-annotator").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)

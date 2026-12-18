@@ -5,6 +5,7 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { jobs, isRunning } from "./jobs.js";
 import * as U from "./ui.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const MAX_LINES = 600; // the last lines that the view draws
 
@@ -57,9 +58,9 @@ export function outputView(v, t) {
       .child(div().text_size(11.5).text_color(t.dim).truncate().child([where, st.text].filter(Boolean).join(" · "))))
     .when(Boolean(U.closeX(t)), (e) => e.child(U.closeX(t)));
 
-  const body = v_flex().id("qa-output").flex_1().min_h(0).overflow_y_scrollbar().p(16).gap(10)
+  const body = v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("qa-output").flex_1().min_h(0).overflow_y_scroll().p(16).gap(10)
     .when(Boolean(j?.reason) && !isRunning(j) && j.status !== "stopped", (e) => e.child(U.errorLine(t, j.reason)))
-    .child(div().w_full().p(10).rounded(7).bg(t.background).border_1().border_color(t.border).child(text));
+    .child(div().w_full().p(10).rounded(7).bg(t.background).border_1().border_color(t.border).child(text))).child(scrollLane("qa-output"));
 
   const footer = h_flex().w_full().px(16).py(12).gap(8).items_center().justify_end().flex_none().border_t(1).border_color(t.border).bg(t.surface)
     .child(div().flex_1().text_size(11).text_color(t.dim).child(isRunning(j) ? "The output follows the job. A background job cannot answer a question." : ""))

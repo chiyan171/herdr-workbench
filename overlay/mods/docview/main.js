@@ -1,6 +1,6 @@
 // DocView: instant Office/PDF/spreadsheet preview pane for Herdr Desktop.
 import { View, div } from "gpui-kit";
-import { Editor, EditorState, Scrollbar, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
+import { Editor, EditorState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import { appHome, checking, exec, focused, hc, layout, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder, window as app } from "herdr";
 import { resolveTargetMachine, shouldApplyExactUpgrade, shouldConsumeOpen } from "./core.js";
 import { address, baseName, cachedPageSync, docPreviewEpoch, extension, invalidateStat, isAbsolute, join, loadPreview, loadXlsxSheet, localCopy, openLocal, pageOf, pageText, pagesOf, saveToDownloads, statFile, thumbsOf } from "./engine.js";
@@ -9,6 +9,7 @@ import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 import { fileExists, isWinPlatform, pathParent } from "./platform-runtime.js";
+import { scrollLane } from "./scroll-lane.js";
 
 function webTabName(url) {
   try {
@@ -461,7 +462,7 @@ export default class DocView extends View {
           const norm = normalizeMarkdownForPreview(p.text);
           this._mdNorm = autolinkMarkdown(norm)?.text ?? norm;
         }
-        return v_flex().flex_1().min_h(0).child(div().id("docview-md-wrap").flex_1().min_h(0).overflow_y_scrollbar().px(28).py(22).child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(TextView.markdown("docview-md", this._mdNorm).selectable(true).on_link_click((url, cx) => this.openMarkdownLink(url, cx))))))
+        return v_flex().relative().flex_1().min_h(0).child(v_flex().id("docview-md-wrap").flex_1().min_h(0).overflow_y_scroll().px(28).py(22).child(div().w_full().flex().justify_center().child(div().w_full().max_w(960).child(TextView.markdown("docview-md", this._mdNorm).selectable(true).on_link_click((url, cx) => this.openMarkdownLink(url, cx)))))).child(scrollLane("docview-md-wrap"))
         .when(Boolean(p.fast || this.exactBackup), (el) => el.child(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
           .child(div().flex_1().text_color(t.dim).child(p.upgrading ? "Instant Preview · Rendering exact pages…" : "Fast Text Preview"))
           .when(Boolean(this.exactBackup), (b) => b.child(this.btn("dv-exact", "Exact Pages", (cx) => this.act("exact", cx), t, true)))
@@ -503,7 +504,7 @@ export default class DocView extends View {
               .when(i === p.sheet, (x) => x.bg(t.selected).text_color(t.foreground).font_medium())
               .when(i !== p.sheet, (x) => x.text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground)))
               .on_click((_e, cx) => this.selectSheet(i, cx)).child(s.name))))
-          .when(multi, (el) => el.child(Scrollbar.horizontal("docview-sheet-tabs").viewport_from_layout().absolute().bottom(0).left(0).right(0).h(6)))))
+          .when(multi, (el) => el.child(scrollLane("docview-sheet-tabs", "horizontal", { bottom: 0 })))))
       .child(h_flex().h(32).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
         .child(div().flex_none().font_semibold().child(at ? address(at.row, at.col) : `${sh?.rows.length ?? 0} rows`))
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(cell ? (cell.formula ? `${cell.text}   ${cell.formula}` : cell.text) : ""))

@@ -24,7 +24,7 @@
 // what it makes (key bindings, a localStorage write) and release it when it reloads.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { appHome, spaces, panes, focused, exec, home, readTextFile, watchFolder, theme, settings, props, openOverlay, run, shared, setShared, nextCommand, checking, window as app } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
@@ -34,6 +34,7 @@ import { guard } from "./git-guard.js";
 import FilePicker, { FILE_PICK } from "./file-picker.js";
 import ReviewNotes from "./notes.js";
 import { findNodeBin, isWinPlatform, pathUnder } from "./platform-runtime.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "git-diff";
 // The pane's name: a mod pane's own title is its folder's name.
@@ -953,7 +954,7 @@ printf '\\n%s:END\\n' "$B"`;
           const r = this._listRowByKey?.get(key);
           if (r?.kind === "file") { this.toggleViewedFile(r.file, cx, false); cx.notify(); }
         })))
-      .child(Scrollbar.vertical("gd-files-vlist").viewport_from_layout().absolute().inset_0());
+      .child(scrollLane("gd-files-vlist"));
   }
 
   counts(t, file) {
@@ -1174,8 +1175,8 @@ printf '\\n%s:END\\n' "$B"`;
         else this.noteLine(row, side);
       });
     return div().size_full().relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(SIZE)
-      .child(side || this.wrap ? lines : div().id("gd-x").size_full().overflow_x_scrollbar().child(div().w_full().min_w(width).h_full().child(lines)))
-      .child(Scrollbar.vertical("gd-rows").viewport_from_layout().absolute().inset_0())
+      .child(side || this.wrap ? lines : v_flex().relative().size_full().child(v_flex().id("gd-x").size_full().overflow_x_scroll().child(div().w_full().min_w(width).h_full().child(lines))).child(scrollLane("gd-x", "horizontal")))
+      .child(scrollLane("gd-rows"))
       .when(doc.cut, (e) => e.child(div().absolute().bottom(8).right(16).px(8).py(3).rounded(6).bg(t.raised).text_size(11).text_color(t.muted).child(doc.cutBytes ? "Only the first 256 KB are shown" : `Only the first ${diff.MOST} lines are shown`)));
   }
 

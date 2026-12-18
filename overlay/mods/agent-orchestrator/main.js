@@ -6,7 +6,7 @@
 //   - worktree-close:  Safe Worktree cleanup dialog (dirty/locked/unmerged protection)
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, Input, InputState, Textarea, TextareaState, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import {
   appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify,
   openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as app, writeTextFile,
@@ -28,6 +28,7 @@ import {
   buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
   evaluateWorktreeCleanup, parseWorktreeInspectOutput,
 } from "./worktree-core.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "agent-orchestrator";
 const SH_OPEN = `${MOD}.open`;
@@ -940,7 +941,7 @@ export default class AgentOrchestrator extends View {
               .child(btn(`ao-pf-ed-${pf.id}`, "编辑", t, (_e, cx) => { this.startEditProfile(pf); cx.notify(); }))
               .child(btn(`ao-pf-del-${pf.id}`, "删", t, (_e, cx) => this.removeProfile(pf.id, cx), { danger: true }));
           })))
-        .child(Scrollbar.vertical("ao-profiles-scroll").absolute().inset_0()));
+        .child(scrollLane("ao-profiles-scroll")));
   }
 
   renderQueue(t, cx) {
@@ -982,7 +983,7 @@ export default class AgentOrchestrator extends View {
             .child(btn(`ao-qu-${it.id}`, "↑", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: -1 }); cx.notify(); }, { enabled: idx > 0 }))
             .child(btn(`ao-qd-${it.id}`, "↓", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: 1 }); cx.notify(); }, { enabled: idx < qState.items.length - 1 }))
             .child(btn(`ao-qr-${it.id}`, "删", t, (_e, cx) => { this.sendOp({ kind: "remove", terminal: this.selectedTerminal, itemId: it.id }); cx.notify(); }, { danger: true })))))
-        .child(Scrollbar.vertical("ao-queue-scroll").absolute().inset_0()))
+        .child(scrollLane("ao-queue-scroll")))
       .child(Textarea.new(this.inQueueText).h(64).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input))
       .child(h_flex().justify_end().gap(6)
         .child(btn("ao-q-enq", `＋ 加入排队 (${isWinPlatform(app()?.platform) ? "Ctrl+Enter" : "Cmd+Enter"})`, t, (_e, cx) => this.enqueueFromInput(cx), { enabled: Boolean(this.selectedTerminal && this.inQueueText.value().trim()), accent: true })));
@@ -1027,13 +1028,13 @@ export default class AgentOrchestrator extends View {
                   pf.id === picker.activeId,
                   (_e, cx) => { this.handoffProfileId = pf.id; cx.notify(); },
                 )))))
-            .child(Scrollbar.vertical("ao-handoff-profiles-scroll").absolute().inset_0())));
+            .child(scrollLane("ao-handoff-profiles-scroll"))));
       })
       .child(Textarea.new(this.inHandoffNote).h(54).px(8).py(5).rounded(6).bg(t.background).border_1().border_color(t.input))
       .child(div().flex_1().min_h(0).relative().rounded(6).bg(t.surface).border_1().border_color(t.border)
         .child(v_flex().id("ao-handoff-scroll").absolute().inset_0().overflow_y_scroll().p(8)
           .child(div().text_size(11).text_color(t.muted).child(preview || "正在采集最近终端输出与 Git 摘要…")))
-        .child(Scrollbar.vertical("ao-handoff-scroll").absolute().inset_0()))
+        .child(scrollLane("ao-handoff-scroll")))
       .child(h_flex().justify_end().gap(6)
         .child(btn("ao-ho-copy", "复制上下文", t, (_e, cx) => this.executeHandoff("copy", cx)))
         .when(this.handoffDestKind === "existing" && destTerms.length > 0, (e) =>
@@ -1096,7 +1097,7 @@ export default class AgentOrchestrator extends View {
                     pf.id === picker.activeId,
                     (_e, cx) => { this.wtProfileId = pf.id; cx.notify(); },
                   )))))
-              .child(Scrollbar.vertical("ao-wt-profiles-scroll").absolute().inset_0()));
+              .child(scrollLane("ao-wt-profiles-scroll")));
           })))
       .child(h_flex().flex_none().justify_end().gap(6)
         .child(btn("ao-wt-create-go", this.busy ? "创建中…" : "⚡ 创建 Worktree Space", t, (_e, cx) => this.createWorktree(cx),

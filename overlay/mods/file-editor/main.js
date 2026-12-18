@@ -35,7 +35,7 @@
 // bold, italic, code, strike, link, bullets, numbers, tasks, comment,
 // line-up, line-down, duplicate, next-same, next-change, prev-change, search-project.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, InputState, Input, TextareaState, Textarea, TextView, v_virtual_list, VirtualListScrollHandle, Scrollbar, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, InputState, Input, TextareaState, Textarea, TextView, v_virtual_list, VirtualListScrollHandle, ScrollHandle } from "gpui-base";
 import { appHome, props, shared, setShared, readTextFile, writeTextFile, exec, theme, settings, nextCommand, notify, keys, checking, panes, focused, layout, run, spaces, openOverlay, closeOverlay, window as app } from "herdr";
 import * as edit from "./edit.js";
 import * as diff from "./diff.js";
@@ -71,6 +71,7 @@ import { SheetView as DvSheetView } from "./docview-sheet.js";
 import { wvAction, wvAnnotate, wvClose, wvOpen, wvState, wvSync } from "./webview-bridge.js";
 import { autolinkMarkdown } from "./link-router.js";
 import { fileExists, isWinPlatform, openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const DV_SLIDES = new Set(["ppt", "pptx", "pptm", "pps", "ppsx", "odp"]);
 const dvBytes = (n) => (n == null ? "" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
@@ -476,9 +477,9 @@ export default class FileEditor extends View {
     const inner = ml.maxW
       ? div().w_full().flex().justify_center().child(div().w_full().max_w(ml.maxW).child(content))
       : div().w_full().child(content);
-    return div().id(id).flex_1().min_h(0).overflow_y_scrollbar().px(ml.maxW ? 28 : 20).py(22)
+    return v_flex().relative().flex_1().min_h(0).child(v_flex().id(id).flex_1().min_h(0).overflow_y_scroll().px(ml.maxW ? 28 : 20).py(22)
       .on_mouse_down("left", () => this.handle.focus())
-      .child(inner);
+      .child(inner)).child(scrollLane(id));
   }
 
   // Opens `path` on the side the keyboard is on: on the other one for `aside` (made for it when
@@ -3012,7 +3013,7 @@ export default class FileEditor extends View {
               .hover(s => s.bg(t.raised).text_color(t.foreground))
               .on_click((_e, cx) => { cx.stop_propagation(); send("close", item.tab); })
               .child(item.dirty ? "●" : "×")))))
-        .child(Scrollbar.vertical("fe-tablist-scroll").viewport_from_layout().absolute().inset_0()))
+        .child(scrollLane("fe-tablist-scroll")))
       .child(h_flex().h(28).flex_none().pt(4).gap(4).items_center().border_t(1).border_color(t.border)
         .child(footerBtn("fe-tl-hib", "释放后台", items.some(x => !x.active && !x.hibernated && !x.dirty), () => send("hibernate-bg")))
         .child(footerBtn("fe-tl-clhib", `关休眠(${hibernatedClosable})`, hibernatedClosable > 0, () => send("close-hibernated")))
@@ -3077,7 +3078,7 @@ export default class FileEditor extends View {
                 .child(dirty ? "●" : "×"));
           })))
         .when(mine.length > 1, el => el.child(
-          Scrollbar.horizontal(tabsId).viewport_from_layout().absolute().bottom(0).left(0).right(0).h(5))))
+          scrollLane(tabsId, "horizontal", { bottom: 0 }))))
       .when(mine.length > 1, el => el
         .child(div().w(1).h(16).mx(1).flex_none().bg(t.border))
         .child(navBtn(`fe-tabs-prev-${k}`, "‹", "向左滚动标签栏", (cx) => this.stepTabStrip(side, -1, cx)))
@@ -3381,7 +3382,7 @@ export default class FileEditor extends View {
       .when(result.clipped || result.unclosed, el => el.child(div().px(8).py(4).flex_none().text_size(11).text_color(t.muted)
         .child([result.clipped ? "Long cells shortened in the grid" : "", result.unclosed ? "Fix the unclosed quote in source to edit cells" : ""].filter(Boolean).join(" · "))))
       .child(div().relative().flex_1().min_h(0).min_w(0)
-        .child(div().id(`fe-csv-scroll-${d.side?.k ?? "a"}`).size_full().overflow_x_scrollbar()
+        .child(div().id(`fe-csv-scroll-${d.side?.k ?? "a"}`).size_full().overflow_x_scroll()
           .child(v_flex().w(CSV_GUTTER + widths.reduce((sum, width) => sum + width, 0)).h_full().min_h(0)
             .child(header)
             .child(v_flex().id(`${id}-body`).relative().flex_1().min_h(0).on_mouse_down("left", hitCell)
@@ -3389,7 +3390,8 @@ export default class FileEditor extends View {
                 i => String(first + i),
                 range => result.rows.slice(range.start, range.end).map((record, i) => row(record, i + range.start)))
                 .track_scroll(d.side.csvScroll).flex_1().min_h(0)))))
-        .child(Scrollbar.vertical(id).viewport_from_layout().absolute().top(CSV_ROW).right(0).bottom(12)))
+        .child(scrollLane(`fe-csv-scroll-${d.side?.k ?? "a"}`, "horizontal", { bottom: 4 }))
+        .child(scrollLane(id, "vertical", { top: CSV_ROW, bottom: 12 })))
       .child(h_flex().h(29).flex_none().items_center().px(8).gap(6).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
         .child(div().flex_1().min_w(0).truncate().child(editing ? "Editing cell · changes are saved with the file" : d.readonly ? "Read-only large CSV preview · drag a column edge to resize" : "Double-click a cell to edit · drag a column edge to resize"))
         .when(Boolean(editing), el => el
@@ -3426,9 +3428,9 @@ export default class FileEditor extends View {
         d.side.mediaSize = { width: w, height: h };
         cx.notify();
       })
-      .when(isHtml, el => el.overflow_y_scrollbar().px(16).py(16)
+      .when(isHtml, el => el.child(v_flex().relative().size_full().child(v_flex().id(`fe-html-scroll-${d.side?.k ?? "a"}`).size_full().overflow_y_scroll().px(16).py(16)
         .child(div().w_full().flex().justify_center()
-          .child(shown.w(htmlWidth).h(htmlWidth * height / width))))
+          .child(shown.w(htmlWidth).h(htmlWidth * height / width)))).child(scrollLane(`fe-html-scroll-${d.side?.k ?? "a"}`))))
       .when(!isHtml && !imgLayout.overflow, el => el.flex().items_center().justify_center().overflow_hidden().p(16)
         .child(shown.w(imgLayout.width).h(imgLayout.height)))
       .when(!isHtml && imgLayout.overflow, el => el.overflow_scroll().p(16)
@@ -3672,7 +3674,7 @@ export default class FileEditor extends View {
                 .when(i === p.sheet, (x) => x.bg(t.selected).text_color(t.foreground).font_medium())
                 .when(i !== p.sheet, (x) => x.text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground)))
                 .on_click((_e, cx) => this.selectDocViewSheet(d, i, cx)).child(s.name))))
-            .when(multi, (el) => el.child(Scrollbar.horizontal(tabsId).viewport_from_layout().absolute().bottom(0).left(0).right(0).h(6)))))
+            .when(multi, (el) => el.child(scrollLane(tabsId, "horizontal", { bottom: 0 })))))
         .child(h_flex().h(32).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
           .child(div().flex_none().font_semibold().child(at ? dvAddress(at.row, at.col) : `${sh?.rows.length ?? 0} rows`))
           .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(cell ? (cell.formula ? `${cell.text}   ${cell.formula}` : cell.text) : ""))

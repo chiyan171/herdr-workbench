@@ -6,7 +6,7 @@
 import { View, div, svg } from "gpui-kit";
 import {
   v_flex, h_flex, Input, InputState, Textarea, TextareaState,
-  Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle,
+  ScrollHandle, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
   appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, window as app, writeTextFile,
@@ -17,6 +17,7 @@ import {
   renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
 } from "./core.js";
 import { findNodeBin } from "./platform-runtime.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const CACHE_KEY = "__herdrPromptManagerCache";
@@ -1167,7 +1168,7 @@ export default class PromptManager extends View {
               const cat = this.store.categories.find((c) => c.id === catId);
               if (cat) this.openRenameCatModal(cat, cx);
             })))
-        .child(Scrollbar.vertical("pm-cat-vlist").viewport_from_layout().absolute().inset_0()))
+        .child(scrollLane("pm-cat-vlist")))
       .when(tagFacets.length > 0, (e) => e.child(v_flex().flex_none().max_h(120).px(8).py(6).gap(4).border_t(1).border_color(t.border).overflow_hidden()
         .child(div().text_size(10).font_semibold().text_color(t.dim).child("高频标签"))
         .child(h_flex().gap(4).flex_wrap()
@@ -1214,7 +1215,7 @@ export default class PromptManager extends View {
             .on_click((_e, cx) => { this.editing = null; this.flushDeferredConflictDrafts({ notifyUser: true, cx }); cx.notify(); }).child("取消"))
           .child(h_flex().id("pm-ed-save").h(22).px(10).items_center().rounded(5).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
             .on_click((_e, cx) => this.saveEditor(cx)).child("保存")))
-        .child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(10).overflow_y_scrollbar().track_scroll(this.detailScroll)
+        .child(v_flex().relative().flex_1().w_full().min_w(0).min_h(0).child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(10).overflow_y_scroll().track_scroll(this.detailScroll)
           .child(v_flex().gap(4)
             .child(div().text_size(11).text_color(t.muted).child("标题 *"))
             .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
@@ -1253,6 +1254,7 @@ export default class PromptManager extends View {
             .child(div().text_size(11).text_color(t.muted).child("备注 / 避坑说明"))
             .child(h_flex().h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
               .child(Input.new(this.edNotes).flex_1().min_w(0).text_size(11.5).text_color(t.foreground)))))
+        .child(scrollLane("pm-d-scroll")))
         .when(isThreePane, (e) => e.child(this.colSplitter(t, "right", lay.detailWidth)));
     }
 
@@ -1289,7 +1291,7 @@ export default class PromptManager extends View {
         .child(div().flex_1())
         .when(isThreePane, (e) => e.child(div().id("pm-d-close").px(5).py(2).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { this.detailId = null; cx.notify(); }).child("✕"))))
-      .child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(10).overflow_y_scrollbar().track_scroll(this.detailScroll)
+      .child(v_flex().relative().flex_1().w_full().min_w(0).min_h(0).child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(10).overflow_y_scroll().track_scroll(this.detailScroll)
         .child(v_flex().w_full().min_w(0).gap(6)
           .child(div().w_full().min_w(0).text_size(14).font_semibold().text_color(t.foreground).child(p.title))
           .child(h_flex().w_full().min_w(0).gap(5).flex_wrap()
@@ -1347,7 +1349,8 @@ export default class PromptManager extends View {
             .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("备注"))
             .child(div().text_size(11.5).text_color(t.muted).child(p.notes))))
           .when(p.tags.length > 0, (x) => x.child(h_flex().gap(4).flex_wrap().pt(2)
-            .children(p.tags.map((tg) => div().px(6).h(18).flex().items_center().rounded(5).bg(t.background).text_size(10).text_color(t.muted).child(`#${tg}`))))))))
+            .children(p.tags.map((tg) => div().px(6).h(18).flex().items_center().rounded(5).bg(t.background).text_size(10).text_color(t.muted).child(`#${tg}`)))))))
+        .child(scrollLane("pm-d-scroll"))))
       .when(isThreePane, (e) => e.child(this.colSplitter(t, "right", lay.detailWidth)));
   }
 
@@ -1564,7 +1567,7 @@ export default class PromptManager extends View {
                   this.activeMenuId = id;
                   cx.notify();
                 })))
-            .child(Scrollbar.vertical("pm-vlist").viewport_from_layout().absolute().inset_0()));
+            .child(scrollLane("pm-vlist")));
 
     const showRowDock = !this.batchMode && Boolean(activeMenuItem);
     return v_flex().id("prompt-manager").relative().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)

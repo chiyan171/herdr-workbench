@@ -908,7 +908,7 @@ test("FW19 [HORIZONTAL-TAB-STRIP & TAB-MANAGER]: 300-round fuzz (seed=2026121119
   // Structural verification: scrollable strip + scrollbar + wheel + tab manager + hoisted hint() outside .map()
   const feMain = readRepo("overlay/mods/file-editor/main.js");
   assert.ok(feMain.includes(".overflow_x_scroll().track_scroll(side.tabsScroll)"), "tab strip must bind side.tabsScroll");
-  assert.ok(feMain.includes("Scrollbar.horizontal(tabsId).viewport_from_layout()"), "tab strip must pair Scrollbar.horizontal");
+  assert.ok(feMain.includes('scrollLane(tabsId, "horizontal"'), "tab strip must pair its horizontal scrollbar lane");
   assert.ok(feMain.includes(".on_scroll_wheel((e, cx) => this.scrollTabStrip(side, e, cx))"), "tab strip must translate vertical wheel to horizontal scroll");
   assert.ok(feMain.includes("openTabListMenu(side)") && feMain.includes("renderTabListMenu()"), "tab strip must provide overflow tab manager popup");
   const stripStart = feMain.indexOf("strip(t, side) {");

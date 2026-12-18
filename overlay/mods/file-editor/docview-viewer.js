@@ -1,11 +1,12 @@
 // Full original DocView Viewer (zoom/pan/pinch/wheel/flip) + thumbnail strip,
 // parameterized by `idPrefix` so multiple PDF/Office B tabs inside file-editor stay 100% isolated.
 import { div, image } from "gpui-kit";
-import { Scrollbar, h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import { appHome, settings, theme } from "herdr";
 import { copyLocal, relAppPath } from "./docview-engine.js";
 import { MAX_ZOOM, clampView, logicalBox } from "./docview-core.js";
 import { DOC_ZOOM_STEPS, classifyDocOrientation, computeDocInitialScale, stepZoomPreset } from "./workspace-core.js";
+import { scrollLane } from "./scroll-lane.js";
 const pt = (p) => { if (!p) return null; const z = settings().zoom || 1; return { x: p.x / z, y: p.y / z }; };
 
 const MAX_DECODED_LRU = 400, SWIPE_PX = 20, WHEEL_LINES = 3, GESTURE_GAP = 250;
@@ -55,8 +56,8 @@ export function renderStrip(p, strip, where, idPrefix = "0", scrollHandle = null
   const handle = scrollHandle ?? strip.scroll ?? null;
   if (handle) scroller = scroller.track_scroll(handle);
   return box.child(scroller).child(vertical
-    ? Scrollbar.vertical(listId).viewport_from_layout().absolute().inset_0()
-    : Scrollbar.horizontal(listId).viewport_from_layout().absolute().inset_0());
+    ? scrollLane(listId)
+    : scrollLane(listId, "horizontal"));
 }
 
 export class Viewer {

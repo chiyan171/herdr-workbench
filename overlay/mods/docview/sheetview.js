@@ -1,8 +1,9 @@
 // Virtualized spreadsheet grid with merged cells, column headers, and keyboard navigation.
 import { div } from "gpui-kit";
-import { Scrollbar, ScrollHandle, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list } from "gpui-base";
+import { ScrollHandle, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list } from "gpui-base";
 import { settings } from "herdr";
 import { columnName } from "./engine.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const ROW_H = 26, HEAD_W = 48;
 
@@ -84,7 +85,7 @@ export class SheetView {
           this.box = box; cx.spawn(async (cx) => cx.notify());
         }
       })
-      .child(div().id("docview-sheet-x").absolute().top(0).left(0).right(0).bottom(0).overflow_x_scrollbar().track_scroll(this.x)
+      .child(div().id("docview-sheet-x").absolute().top(0).left(0).right(0).bottom(0).overflow_x_scroll().track_scroll(this.x)
         .child(v_flex().id("docview-sheet-grid").w(total).h(height)
           .on_mouse_down("left", (e, cx) => { const at = this.pick(e, sheet); if (at) { this.sel = at; onPick?.(at, cx); cx.notify(); } })
           .child(head)
@@ -92,6 +93,7 @@ export class SheetView {
             .child(v_virtual_list("docview-sheet-rows", sheet.rows.length, ROW_H, (i) => String(i),
               (range) => { const out = []; for (let r = range.start; r < range.end; r++) out.push(rowEl(r)); return out; })
               .track_scroll(this.y).w(total).h(height - ROW_H)))))
-      .child(Scrollbar.vertical("docview-sheet-rows").viewport_from_layout().absolute().top(ROW_H).right(0).bottom(12));
+      .child(scrollLane("docview-sheet-x", "horizontal", { bottom: 4 }))
+      .child(scrollLane("docview-sheet-rows", "vertical", { top: ROW_H, bottom: 12 }));
   }
 }

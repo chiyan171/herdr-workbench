@@ -1,7 +1,8 @@
 // Search the file list belonging to the pane that opened this dialog.
 import { div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
 import { closeOverlay, theme, setShared, nextCommand, keys } from "herdr";
+import { scrollLane } from "./scroll-lane.js";
 
 export const FILE_PICK = "git-diff.file-pick";
 const ROW = 30;
@@ -77,6 +78,6 @@ export default class FilePicker {
           }))
             .track_scroll(this.scroll).size_full().on_item_click((key) => this.pick(rows[Number(key)]))
           : div().p(6).text_color(t.dim).child("No matching files")))
-        .when(rows.length > 0, (e) => e.child(Scrollbar.vertical("gd-file-matches").viewport_from_layout().absolute().inset_0())));
+        .when(rows.length > 0, (e) => e.child(scrollLane("gd-file-matches"))));
   }
 }

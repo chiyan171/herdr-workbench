@@ -341,7 +341,7 @@ test("GS5 [Forge HTTP E2E + UI Contracts]: mock GitHub/GitLab API normalization 
     for (let i = 0; i < lines.length; i++) {
       if (!lines[i].includes("v_virtual_list(")) continue;
       const win = lines.slice(Math.max(0, i - 6), Math.min(lines.length, i + 25)).join("\n");
-      assert.ok(win.includes(".absolute().inset_0()"), `${rel}:${i + 1} v_virtual_list must be inside div().absolute().inset_0()`);
+      assert.ok(win.includes(".absolute().inset_0()") || win.includes("scrollLane("), `${rel}:${i + 1} v_virtual_list must sit in an absolute overlay or a themed scroll lane`);
     }
     const badIds = [...src.matchAll(/out\.push\(\s*(?:h_flex|v_flex|div)\(\)\.id\(/g)];
     assert.equal(badIds.length, 0, `${rel} must not put .id() on v_virtual_list root items`);

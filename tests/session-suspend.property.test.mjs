@@ -787,3 +787,70 @@ test("Nested interactive zsh with stale AGY idle status releases the terminal an
     assert.deepEqual(visibleAgents(rows, [term]), rows);
   }
 });
+
+test("SS21: pi scrubbed argv still counts as live, pending, and resumed for the recorded terminal", async () => {
+  const entry = {
+    address: "t12s", pane: "p1", tab: "tb1", tabName: "Clash", space: "sp1", spaceName: "Clash",
+    cwd: "/records", agent: "pi", sessionId: "01a2827a-8b9e-7536-b0e8-1fc63e6d14af",
+    title: "SSH跳板机加速GitLab拉取配置 - records",
+    resumeArgv: ["pi", "--session", "01a2827a-8b9e-7536-b0e8-1fc63e6d14af"],
+    resumeCommand: "pi --session 01a2827a-8b9e-7536-b0e8-1fc63e6d14af",
+  };
+  const piTerm = {
+    address: "t12s", state: "live", argv: ["/bin/zsh", "-ilc", "pi"],
+    foreground: { pid: 9, name: "node", argv: ["pi", "", "", ""] },
+    status: "idle", program: { key: "pi", name: "Pi", agent: true, shell: false },
+    title: "π - SSH跳板机加速GitLab拉取配置 - records",
+  };
+  const otherPi = { ...piTerm, title: "π - 另一个会话 - records" };
+  const otherAddr = { ...piTerm, address: "t99" };
+
+  assert.equal(pendingSuspendSnapshot({ entries: [entry] }, [piTerm]), null);
+  assert.deepEqual(pendingSuspendSnapshot({ entries: [entry] }, [otherPi]).entries, [entry], "another pi session never clears the pending entry");
+  assert.deepEqual(pendingSuspendSnapshot({ entries: [entry] }, [otherAddr]).entries, [entry], "another terminal never matches by title alone");
+
+  const spacesList = [{ id: "sp1", name: "Clash", machine: "", tabs: [{ id: "tb1", name: "Clash", terminals: [] }] }];
+  const panesList = [{ pane: "p1", tab: "tb1", terminal: "t12s" }];
+  assert.equal(resolveSuspendedEntryAction(entry, { spacesList, panesList, terminalsList: [piTerm] }).action, "already-live");
+  assert.equal(resolveSuspendedEntryAction(entry, { spacesList, panesList, terminalsList: [otherPi] }).action, "tab.new");
+
+  // Worker send-batch confirmation: after hc send, hc get reports scrubbed pi argv + same title -> started.
+  if (process.platform === "win32") return;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-pi-resume-"));
+  try {
+    const mockBinDir = path.join(tmpDir, "bin");
+    fs.mkdirSync(mockBinDir);
+    const state = path.join(tmpDir, "state.json");
+    const after = path.join(tmpDir, "after.json");
+    const shellTerm = {
+      address: "t12s", state: "live", pid: 1, argv: ["/bin/zsh", "-il"],
+      foreground: { pid: 1, name: "zsh", argv: ["-zsh"] },
+    };
+    fs.writeFileSync(state, JSON.stringify(shellTerm));
+    fs.writeFileSync(after, JSON.stringify(piTerm));
+    fs.writeFileSync(path.join(mockBinDir, "hc"), `#!/bin/sh
+if [ "$1" = get ]; then cat ${JSON.stringify(state)}; exit 0; fi
+if [ "$1" = send ]; then cp ${JSON.stringify(after)} ${JSON.stringify(state)}; exit 0; fi
+exit 0
+`, { mode: 0o755 });
+    const res = await runSendBatchAction({
+      payload: {
+        timings: { shellPollWait: 1, shellMaxPolls: 2 },
+        items: [
+          { address: "t12s", command: entry.resumeCommand, sessionId: entry.sessionId, agent: "pi", title: entry.title },
+          { address: "t99", command: entry.resumeCommand, sessionId: entry.sessionId, agent: "pi", title: "wrong title" },
+        ],
+      },
+      mockBinDir,
+      env: process.env,
+      homeDir: tmpDir,
+    });
+    const started = res.results.find((r) => r.address === "t12s");
+    assert.equal(started?.ok, true);
+    assert.equal(started?.reason, "started");
+    const wrong = res.results.find((r) => r.address === "t99");
+    assert.equal(wrong?.ok, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -4,11 +4,12 @@
 // - Batch view/filter notes, select target Agent, and either direct-send (`hc send --json`)
 //   or zero-Enter paste into the Agent input (`terminal.paste`) or copy to clipboard.
 import { div } from "gpui-kit";
-import { v_flex, h_flex, Textarea, TextareaState, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, Textarea, TextareaState } from "gpui-base";
 import { appHome, closeOverlay, exec, home, notify, panes, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
 import { findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const read = (key) => shared(key) ?? {};
 const notesOf = (key) => read(key).notes ?? [];
@@ -315,7 +316,7 @@ export default class ReviewNotes {
               .child(button("remove-" + n.id, "删除", t, (_e, cx) => this.drop(n.id, cx))))
             .child(div().text_color(t.dim).truncate().child(n.anchor.text || "(empty line)"))
             .child(div().child(n.body));
-        }))).child(Scrollbar.vertical("review-note-list").absolute().inset_0()))
+        }))).child(scrollLane("review-note-list")))
       .when(Boolean(this.feedback), (e) => e.child(div().text_size(11).text_color(this.feedback.ok ? t.ansi2 : t.ansi1).child(this.feedback.text)))
       .child(h_flex().justify_end().gap(5).flex_wrap()
         .child(button("close", "关闭", t, () => closeOverlay(this.id)))

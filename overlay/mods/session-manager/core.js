@@ -2410,9 +2410,49 @@ export function planSuspendRestoreBatches(
   return { batches, total: p0.length + rest.length };
 }
 
+function canonicalAgentName(raw) {
+  const base = String(raw ?? "").trim().split(/[\\/]/).pop().toLowerCase();
+  if (!base) return "";
+  return AGENT_ALIASES[base] || base;
+}
+
+// Agents such as pi overwrite their argv/process title, erasing "--session" from the process table.
+// Only trust the fallback when the args really were scrubbed, never when they name another session.
+function scrubbedAgentName(term) {
+  if (!term || (term.state && term.state !== "live")) return "";
+  const fg = Array.isArray(term.foreground?.argv) ? term.foreground.argv : [];
+  if (!fg.length || parseResumeFromArgv(fg)) return "";
+  const candidates = [
+    typeof term.status === "object" ? term.status?.app : "",
+    term.program?.key,
+    term.agent,
+    term.program?.name,
+    fg[0],
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    const name = canonicalAgentName(candidates[i]);
+    if (name && (AGENT_ALIASES[name] || AGENT_META[name] || name === "pi")) return name;
+  }
+  return "";
+}
+
+function titleMatchesEntry(term, entry) {
+  const want = String(entry?.title || "").trim();
+  if (want.length < 4) return false;
+  const title = String(term?.title || "").trim();
+  return Boolean(title && (title === want || title.includes(want)));
+}
+
 export function matchesSuspendedSession(term, entry) {
   const live = parseResumeFromArgv(term.foreground?.argv) || (!isShellWrappedTerminal(term) && parseResumeFromArgv(term.argv));
-  return Boolean(live && live.sessionId === entry.sessionId);
+  if (live) return live.sessionId === entry.sessionId;
+  // pi-style scrubbed argv: require the exact recorded terminal, same agent kind, and its screen title.
+  const wantAgent = canonicalAgentName(entry.agent);
+  if (!wantAgent || wantAgent !== "pi") return false;
+  const addr = String(term.address ?? term.id ?? "");
+  if (!entry.address || addr !== String(entry.address)) return false;
+  if (scrubbedAgentName(term) !== wantAgent) return false;
+  return titleMatchesEntry(term, entry);
 }
 
 export function pendingSuspendSnapshot(snapshot, terms) {

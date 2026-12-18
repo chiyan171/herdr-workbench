@@ -17,7 +17,7 @@
 import { createHash } from "crypto";
 import { mkdir, readFile, writeFile } from "fs/promises";
 import { View, div, svg, PathBuilder } from "gpui-kit";
-import { v_flex, h_flex, Input, InputState, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Input, InputState, TextareaState, Textarea, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { appHome, spaces, panes, focused, exec, home, machines, readTextFile, watchFolder, theme, settings, props, openOverlay, nextCommand, run, shared, setShared, layout, checking, window as app } from "herdr";
 import Menu, { any, height } from "./menu.js";
 import Naming from "./naming.js";
@@ -39,6 +39,7 @@ import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek, extractSampledTips, readShallowSig, runPinnedGitLog } from "./remote-batch.js";
 import { openBuiltinWebOrHtml, resolveRevealInFinderCommand } from "./link-router.js";
 import { normSlash, openExternalTarget, pathBase, pathParent, pathUnder } from "./platform-runtime.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 const gitSizeCache = (globalThis[Symbol.for("git-panel.sizeCache.v1")] ??= { wide: 0, narrow: 0 });
@@ -1840,7 +1841,7 @@ export default class GitPanel extends View {
                 this.menu({ kind: "commit", sha, subject: c.subject, branches, selected, run: this.hub?.runs?.[sha] ?? null });
               }
             })))
-        .child(Scrollbar.vertical("git-panel").viewport_from_layout().absolute().inset_0())))
+        .child(scrollLane("git-panel"))))
       .when(this.more && !filtered && !useHits, (el) => el.child(h_flex().id("git-more").flex_none().h(26).px(12).items_center().border_t(1).border_color(t.border).text_size(11.5).text_color(t.muted).cursor_pointer()
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.loadMore(cx))
         .child(!this.loadingMore ? `${commits.length} commits shown · Load more` : `${commits.length} commits shown · Loading more…`)));
@@ -2216,7 +2217,7 @@ export default class GitPanel extends View {
                 else if (row.type === "stash") this.menu({ kind: "stash", ref: row.item.ref, sha: row.item.sha, subject: row.item.subject });
                 else if (row.type === "worktree") this.menu({ kind: "worktree", ...row.item });
               })))
-          .child(Scrollbar.vertical("git-refs-vlist").viewport_from_layout().absolute().inset_0()));
+          .child(scrollLane("git-refs-vlist")));
   }
 
   setFileView(next) {
@@ -2463,7 +2464,7 @@ export default class GitPanel extends View {
                     if (paths.length) this.ask({ op: row.group === "staged" ? "unstage" : "stage", paths, expect: here }, cx);
                   }
                 })))
-            .child(Scrollbar.vertical("git-work-vlist").viewport_from_layout().absolute().inset_0()))
+            .child(scrollLane("git-work-vlist")))
       .child(v_flex().flex_none().p(10).gap(6).border_t(1).border_color(t.border)
         // Explicit AI Commit Writer toolbar: visible model selector + 1-click AI generate (cancelable, non-blocking switch)
         .child(h_flex().w_full().gap(6).items_center()
@@ -2547,7 +2548,7 @@ export default class GitPanel extends View {
                     if (paths.length) this.ask({ op: row.group === "staged" ? "unstage" : "stage", paths, expect: here }, cx);
                   }
                 })))
-            .child(Scrollbar.vertical("git-changed-vlist").viewport_from_layout().absolute().inset_0()));
+            .child(scrollLane("git-changed-vlist")));
   }
 
   // The files of a commit or a stash, virtualized (supports 50,000+ files per commit).
@@ -2595,7 +2596,7 @@ export default class GitPanel extends View {
                 const row = rows.find((r) => r.key === key);
                 if (row?.type === "file") this.menu({ kind: "file", path: row.file.path, mark: row.file.mark, staged: false, work: false });
               })))
-          .child(Scrollbar.vertical("git-changed-vlist").viewport_from_layout().absolute().inset_0()));
+          .child(scrollLane("git-changed-vlist")));
   }
 
   detail(t) {

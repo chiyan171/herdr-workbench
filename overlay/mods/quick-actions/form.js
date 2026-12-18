@@ -11,6 +11,7 @@ import { writerPath, shortPath, headlessOf } from "./writer.js";
 import { jobOf, isRunning } from "./jobs.js";
 import { jobState } from "./output.js";
 import * as U from "./ui.js";
+import { scrollLane } from "./scroll-lane.js";
 
 /** The errors of a draft: { name?, script?, file? }. */
 export function errors(d) {
@@ -39,9 +40,9 @@ function preview(v, t) {
   else if (p.error) body = U.errorLine(t, p.error, p.filtered || p.info ? t.muted : t.blocked);
   else body = v_flex().gap(6).w_full()
     .child(div().text_size(11.2).text_color(t.dim).child(howText(p)))
-    .child(div().id("qa-preview").w_full().max_h(150).overflow_y_scrollbar().p(8).rounded(7).bg(t.background)
+    .child(v_flex().relative().w_full().max_h(150).child(v_flex().id("qa-preview").w_full().max_h(150).overflow_y_scroll().p(8).rounded(7).bg(t.background)
       .border_1().border_color(t.border).font_family(U.mono()).text_size(11).text_color(t.foreground).whitespace_normal()
-      .child(p.expanded));
+      .child(p.expanded)).child(scrollLane("qa-preview")));
   return body;
 }
 
@@ -144,7 +145,7 @@ export function editView(v, t) {
         .child(svg(U.icon(d.icon)).size(16).text_color(t.accent)))
       .child(div().flex_1().min_w(0).text_size(15).font_semibold().truncate().child(live.name || (v.isNew ? "New action" : "(no name)")))
       .when(Boolean(U.closeX(t)), (e) => e.child(U.closeX(t))))
-    .child(v_flex().id("qa-form").flex_1().min_h(0).overflow_y_scrollbar().px(24).py(4).child(body))
+    .child(v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("qa-form").flex_1().min_h(0).overflow_y_scroll().px(24).py(4).child(body)).child(scrollLane("qa-form")))
     .child(h_flex().w_full().px(16).py(12).gap(8).items_center().flex_none().border_t(1).border_color(t.border).bg(t.surface)
       .child(h_flex().flex_1().min_w(0).gap(6).items_center()
         .when(Boolean(firstError), (el) => el
@@ -186,7 +187,7 @@ export function confirmView(v, t) {
         .child(div().text_size(15).font_semibold().truncate().child(a ? `Run ${a.name}?` : v.loaded ? "The action is gone." : "Reading…"))
         .child(div().text_size(11.5).text_color(t.dim).truncate().child(p && !p.error ? howText(p) : "")))
       .when(Boolean(U.closeX(t)), (e) => e.child(U.closeX(t))))
-    .child(v_flex().id("qa-confirm-body").flex_1().min_h(0).overflow_y_scrollbar().p(16).gap(8)
+    .child(v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("qa-confirm-body").flex_1().min_h(0).overflow_y_scroll().p(16).gap(8)
       .when(Boolean(v.askFields?.length), (el) => el.child(v_flex().w_full().gap(10).pb(6)
         .children(v.askFields.map((f) => v_flex().w_full().gap(4)
           .child(div().text_size(11.5).font_medium().text_color(t.muted).child(f.label))
@@ -194,7 +195,7 @@ export function confirmView(v, t) {
       .child(!p ? div().text_size(11.5).text_color(t.dim).child("Reading the terminal…")
         : p.error ? U.errorLine(t, p.error)
         : div().w_full().p(10).rounded(7).bg(t.background).border_1().border_color(t.border)
-          .font_family(U.mono()).text_size(11.5).text_color(t.foreground).whitespace_normal().child(p.expanded)))
+          .font_family(U.mono()).text_size(11.5).text_color(t.foreground).whitespace_normal().child(p.expanded))).child(scrollLane("qa-confirm-body")))
     .child(h_flex().w_full().px(16).py(12).gap(8).items_center().justify_end().flex_none().border_t(1).border_color(t.border).bg(t.surface)
       .child(U.button(t, "qa-no", "Cancel", (cx) => (v.props.confirm ? v.close_() : v.back(cx))))
       .child(U.button(t, "qa-yes", "Run", (cx) => v.confirmRun(cx), { kind: "primary", iconName: "play", disabled: !p || Boolean(p.error) || Boolean(v.running) })));

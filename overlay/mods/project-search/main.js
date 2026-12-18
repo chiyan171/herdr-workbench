@@ -22,7 +22,7 @@
 // Key commands (keys.json): toggle, open, next, prev (to the next result, from anywhere), undo (the
 // last replace), and for the panel's own keys: list, tab, back-tab, older, newer.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, VirtualListScrollHandle, v_virtual_list, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, VirtualListScrollHandle, v_virtual_list } from "gpui-base";
 import { appHome, spaces, panes, focused, exec, theme, settings, props, openOverlay, notify, nextCommand, run, shared, setShared, home, checking, layout, window as app } from "herdr";
 import Menu from "./menu.js";
 import Confirm from "./confirm.js";
@@ -72,6 +72,7 @@ function openInFilesWorkspace({ path, on = null, select = null, forceEditor = fa
 }
 import * as external from "./external-apps.js";
 import * as fieldKeys from "./fieldkeys.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "project-search";
 // The mod that shows a file, one pane a tab, and what it reads in shared state (its header).
@@ -969,7 +970,7 @@ export default class ProjectSearch extends View {
             const row = rows.find((x) => x.key === key);
             if (row) { this.menu(row.f, row.m); cx.notify(); }
           })))
-      .child(Scrollbar.vertical("ps-results-vlist").viewport_from_layout().absolute().inset_0());
+      .child(scrollLane("ps-results-vlist"));
   }
 
   render(cx) {

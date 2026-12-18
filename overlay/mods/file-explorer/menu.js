@@ -10,6 +10,7 @@ import { appHome, props, closeOverlay, openOverlay, notify, readTextFile, theme,
 import * as ops from "./ops.js";
 import * as external from "./external-apps.js";
 import { DOCVIEW_EXT, SOURCE_EDITABLE_EXT } from "./docs.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "file-explorer";
 const DIFF = "git-diff";
@@ -211,6 +212,6 @@ export default class Menu {
         if (long && (e.key === "up" || e.key === "down")) this.scroll.scroll_to_item(list.indexOf(choices[this.at]));
         cx.notify();
       })
-      .children(long ? [v_flex().id("menu-rows").h(610).overflow_y_scrollbar().track_scroll(this.scroll).children(items)] : items);
+      .children(long ? [v_flex().relative().w_full().child(v_flex().id("menu-rows").h(610).overflow_y_scroll().track_scroll(this.scroll).children(items)).child(scrollLane("menu-rows"))] : items);
   }
 }

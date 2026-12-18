@@ -43,6 +43,7 @@ import {
   normalizePrefs, reconcilePrefsWithMachines, resolveCreationMachine, resolveEscapeAction,
   resolveFocusSyncOnSpaceChange, setAllGroupFold, setFocusedMachine, stableMachineKey, toggleFoldGroup, togglePinMachine,
 } from "./machine-view-core.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "spaces-sidebar";
 const FOLD_CMD_KEY = "spaces-sidebar.foldCmd";
@@ -2205,7 +2206,7 @@ export default class Spaces extends View {
             .on_click((_e, cx) => this.closeSearch(cx))
             .child(svg("mods/workspace-chrome/x.svg").size(11))),
       ))
-      .child(v_flex().id("spaces-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(4).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
+      .child(v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("spaces-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(4).overflow_y_scroll().track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
         .on_size_change((size, cx) => {
           if (this._listSize?.width === size.width && this._listSize?.height === size.height) return;
@@ -2218,6 +2219,7 @@ export default class Spaces extends View {
         // elsewhere never reaches it, and must not turn the next one here into a drop.
         .on_hover((hovered, cx) => { if (!hovered && (this.drag || this._mouseDownGuard)) { this.drag = null; this.over = null; this._mouseDownGuard = false; cx.notify(); } })
         .on_mouse_up("left", (_e, cx) => { this.drag = null; this.over = null; this._mouseDownGuard = false; cx.notify(); })
-        .children([...list, this.tail(t)]));
+        .children([...list, this.tail(t)]))
+        .child(scrollLane("spaces-list")));
   }
 }

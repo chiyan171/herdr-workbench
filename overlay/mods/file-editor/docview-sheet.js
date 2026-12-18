@@ -1,9 +1,10 @@
 // Full original DocView virtualized SheetView using side-owned O(1) GPUI scroll handles
 // (zero ScrollHandle/VirtualListScrollHandle allocations per doc; safe across split/hibernation).
 import { div } from "gpui-kit";
-import { Scrollbar, h_flex, v_flex, v_virtual_list } from "gpui-base";
+import { h_flex, v_flex, v_virtual_list } from "gpui-base";
 import { settings } from "herdr";
 import { columnName } from "./docview-engine.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const ROW_H = 26, HEAD_W = 48;
 
@@ -85,7 +86,7 @@ export class SheetView {
         .children(cells);
     };
     const rowsId = `fe-dv-sh-rows-${sk}`;
-    let xWrap = div().id(`fe-dv-sh-x-${sk}`).absolute().top(0).left(0).right(0).bottom(0).overflow_x_scrollbar();
+    let xWrap = div().id(`fe-dv-sh-x-${sk}`).absolute().top(0).left(0).right(0).bottom(0).overflow_x_scroll();
     if (h?.x) xWrap = xWrap.track_scroll(h.x);
     let rowsList = v_virtual_list(rowsId, sheet.rows.length, ROW_H, (i) => String(i),
       (range) => { const out = []; for (let r = range.start; r < range.end; r++) out.push(rowEl(r)); return out; })
@@ -103,6 +104,7 @@ export class SheetView {
           .on_mouse_down("left", (e, cx) => { const at = this.pick(e, sheet); if (at) { this.sel = at; onPick?.(at, cx); cx.notify(); } })
           .child(head)
           .child(div().relative().w(total).h(height - ROW_H).child(rowsList))))
-      .child(Scrollbar.vertical(rowsId).viewport_from_layout().absolute().top(ROW_H).right(0).bottom(12));
+      .child(scrollLane(`fe-dv-sh-x-${sk}`, "horizontal", { bottom: 4 }))
+      .child(scrollLane(rowsId, "vertical", { top: ROW_H, bottom: 12 }));
   }
 }

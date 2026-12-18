@@ -1,10 +1,11 @@
 // Image & PDF page viewer (zoom/pan/pinch/wheel/flip) + thumbnail page strip.
 // Zero artificial SWAP_MS sleep on cached/appHome direct images; finite scale guards.
 import { div, image } from "gpui-kit";
-import { Scrollbar, h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import { appHome, settings, theme } from "herdr";
 import { copyLocal, relAppPath } from "./engine.js";
 import { MAX_ZOOM, clampView, logicalBox } from "./core.js";
+import { scrollLane } from "./scroll-lane.js";
 const pt = (p) => { if (!p) return null; const z = settings().zoom || 1; return { x: p.x / z, y: p.y / z }; };
 
 const MAX_DECODED_LRU = 160, SWIPE_PX = 20, WHEEL_LINES = 3, GESTURE_GAP = 250;
@@ -45,8 +46,8 @@ export function renderStrip(p, strip, where) {
   const scroller = (vertical ? v_flex().overflow_y_scroll() : h_flex().overflow_x_scroll())
     .id("docview-strip-list").size_full().p(STRIP_PAD).gap(STRIP_GAP).track_scroll(strip.scroll).children(items);
   return box.child(scroller).child(vertical
-    ? Scrollbar.vertical("docview-strip-list").viewport_from_layout().absolute().inset_0()
-    : Scrollbar.horizontal("docview-strip-list").viewport_from_layout().absolute().inset_0());
+    ? scrollLane("docview-strip-list")
+    : scrollLane("docview-strip-list", "horizontal"));
 }
 
 export class Viewer {

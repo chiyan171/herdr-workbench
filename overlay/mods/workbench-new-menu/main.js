@@ -6,6 +6,7 @@ import {
   ROW_HEIGHT, computeNewMenuHeight, readCachedAgents, resolveShortcutAgent,
   selectAgentChoices, writeCachedAgents,
 } from "./menu-core.js";
+import { scrollLane } from "./scroll-lane.js";
 
 // The last agents each machine reported, shown at once while knownAgents() checks again.
 const KNOWN = "new-menu.agents";
@@ -105,10 +106,10 @@ export default class NewMenu extends View {
       .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => run("tab.new", { space: space?.id }), shortcut("tab.new")))
       .child(this.row("open-url", svg("mods/browser-annotator/browser.svg").size(14), "打开网页 / URL…", () => openOverlay({ mod: "browser-annotator", kind: "dialog", width: 460, height: 152, props: { openUrlDialog: true, space: space?.id } })))
       .child(div().px(9).pt(8).pb(4).text_size(11).text_color(t.dim).child("Start an agent"))
-      .child(v_flex().id("nm-agents").flex_1().min_h(0).overflow_y_scrollbar()
+      .child(v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("nm-agents").flex_1().min_h(0).overflow_y_scroll()
         .children(choices.map((a, i) => this.row(a.key, a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14), a.name,
           () => startAgent(a), a.installed ? (i < 9 ? String(i + 1) : "") : "not installed", a.installed)))
-        .when(Boolean(statusText), el => el.child(div().h(ROW_HEIGHT).px(9).flex().items_center().text_color(t.dim).child(statusText))))
+        .when(Boolean(statusText), el => el.child(div().h(ROW_HEIGHT).px(9).flex().items_center().text_color(t.dim).child(statusText)))).child(scrollLane("nm-agents")))
       .child(div().h(1).mx(4).my(5).bg(t.border))
       .child(this.row("space", div().w(14).child("+"), "New space", () => run("space.new"), shortcut("space.new")))
       .child(this.row("worktree", svg("mods/workspace-chrome/branch.svg").size(14), "New worktree (+ Agent)…", () => setShared("agent-orchestrator.open", {

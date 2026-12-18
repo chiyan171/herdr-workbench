@@ -4,6 +4,7 @@ import { appHome, checking, closeOverlay, exec, pickFolder, props, readTextFile,
 import * as fs from "fs/promises";
 import * as apps from "./apps.js";
 import { button, caption, card, heading, icon, input, row, toggle } from "./ui.js";
+import { scrollLane } from "./scroll-lane.js";
 
 const FILE = "external-apps.json";
 const DIR = "quick-actions.scriptDir", TIMEOUT = "quick-actions.timeoutMin";
@@ -495,9 +496,10 @@ done`;
           else closeOverlay(this.overlay);
         }
       })
-      .child(div().id("nav").flex_none().w(compact ? 148 : 190).h_full().min_h(0).border_r(1).border_color(t.border)
-        .overflow_y_scrollbar().child(nav))
-      .child(div().id("settings-body").flex_1().min_w(0).h_full().overflow_y_scrollbar().track_scroll(this.bodyScroll).child(body))
+      .child(v_flex().relative().flex_none().w(compact ? 148 : 190).h_full().min_h(0).child(v_flex().id("nav").h_full().min_h(0)
+        .overflow_y_scroll().child(nav)).child(scrollLane("nav")))
+      .child(v_flex().relative().flex_1().min_w(0).h_full().min_h(0).child(v_flex().id("settings-body").flex_1().min_h(0)
+        .overflow_y_scroll().track_scroll(this.bodyScroll).child(body)).child(scrollLane("settings-body")))
       .when(Boolean(this.error), el => el.child(h_flex().id("settings-error-toast").absolute().bottom(14).left(20).right(20).px(12).py(8).gap(10).items_center().rounded(9).bg(t.popover).border_1().border_color(t.ansi1).shadow_md()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_mouse_up("left", (_e, cx) => cx.stop_propagation())

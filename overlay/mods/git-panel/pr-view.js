@@ -2,7 +2,7 @@
 import { div, image } from "gpui-kit";
 import {
   v_flex, h_flex, Input, InputState, Textarea, TextareaState, TextView,
-  Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle,
+  ScrollHandle, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import { appHome, exec, notify, panes, run, spaces, shared, setShared, window as app } from "herdr";
 import {
@@ -14,6 +14,7 @@ import {
 import * as forge from "./forge-cli.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";
 import { openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
+import { scrollLane } from "./scroll-lane.js";
 
 function webTabName(url) {
   try {
@@ -1149,7 +1150,7 @@ export class ForgeController {
                       this.selectRepoScope(ctx, "repo", r.spec, cx);
                     }
                   })))
-                .child(Scrollbar.vertical(`fg-rlist-${this.provider}`).viewport_from_layout().absolute().inset_0()))
+                .child(scrollLane(`fg-rlist-${this.provider}`)))
             .child(h_flex().flex_none().px(8).py(5).gap(4).items_center().border_t(1).border_color(t.border).bg(tint(t.raised, "66"))
               .child(h_flex().flex_1().min_w(0).h(22).pl(6).pr(3).gap(3).items_center().rounded(5).bg(t.background).border_1().border_color(t.border)
                 .child(Input.new(this.repoInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
@@ -1206,7 +1207,7 @@ export class ForgeController {
                 const it = filtered.find((x) => x.key === key);
                 if (it) this.loadDetail(ctx, it.key, cx);
               })))
-            .child(Scrollbar.vertical(`fg-vlist-${this.provider}`).viewport_from_layout().absolute().inset_0()));
+            .child(scrollLane(`fg-vlist-${this.provider}`)));
 
     // Right pane: Config form OR Sync panel OR Create form OR Selected PR/MR detail
     let rightPane;
@@ -1293,7 +1294,7 @@ export class ForgeController {
                 .child(pill(`fg-cfg-mm-m`, "Merge", this.cfgMerge === "merge", () => { this.cfgMerge = "merge"; }))
                 .child(pill(`fg-cfg-mm-s`, "Squash", this.cfgMerge === "squash", () => { this.cfgMerge = "squash"; }))
                 .child(pill(`fg-cfg-mm-r`, "Rebase", this.cfgMerge === "rebase", () => { this.cfgMerge = "rebase"; }))))))
-        .child(Scrollbar.vertical(`fg-cfg-${this.provider}`).absolute().inset_0())
+        .child(scrollLane(`fg-cfg-${this.provider}`))
         .when(Boolean(this.testResult), (e) => e.child(h_flex().id(`fg-cfg-tr-${this.provider}`).absolute().bottom(12).left(14).right(14).px(10).py(7).gap(8).items_center().rounded(8).bg(t.popover).border_1()
           .border_color(this.testResult.ok === true ? tint(t.ansi2, "66") : this.testResult.ok === false ? tint(t.ansi1, "66") : t.border).shadow_md()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -1418,7 +1419,7 @@ export class ForgeController {
                     notify({ title: "已复制本地路径", body: res.targetDir, level: "info", timeout: 1800 });
                   }))));
           }))
-        .child(Scrollbar.vertical(`fg-sync-${this.provider}`).absolute().inset_0());
+        .child(scrollLane(`fg-sync-${this.provider}`));
     } else if (this.creating) {
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(10)
@@ -1449,7 +1450,7 @@ export class ForgeController {
           .child(v_flex().flex_none().gap(4)
             .child(div().text_size(11).text_color(t.muted).child("描述 (Markdown)"))
             .child(Textarea.new(this.createBody).w_full().h(160).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground))))
-        .child(Scrollbar.vertical(`fg-create-${this.provider}`).absolute().inset_0());
+        .child(scrollLane(`fg-create-${this.provider}`));
     } else if (!selItem) {
       rightPane = v_flex().flex_1().h_full().min_w(0).min_h(0).p(16).gap(6)
         .child(div().text_size(13).font_semibold().child(`${isGl ? "GitLab MR" : "GitHub PR"} 工作台`))
@@ -1541,7 +1542,7 @@ export class ForgeController {
                   .child(div().flex_none().text_size(10.5).text_color(t.accent).child(String(c.sha).slice(0, 7)))
                   .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(c.subject))
                   .child(div().flex_none().text_size(10).text_color(t.dim).child(c.author))))))
-        .child(Scrollbar.vertical(`fg-det-${this.provider}`).absolute().inset_0());
+        .child(scrollLane(`fg-det-${this.provider}`));
 
       rightPane = v_flex().relative().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
         // Detail header
