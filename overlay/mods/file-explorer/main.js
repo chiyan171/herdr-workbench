@@ -101,6 +101,9 @@ function failed(r) {
   if (r.op === "copy") return "Couldn't duplicate it";
   if (r.op === "make") return `Couldn't create the ${r.dir ? "folder" : "file"}`;
   if (r.op === "restore") return "Couldn't put it back";
+  if (r.op === "download") return "Couldn't download it";
+  if (r.op === "open-local") return "Couldn't open it locally";
+  if (r.op === "upload") return "Couldn't upload it";
   const what = ops.parent(r.from) === ops.parent(r.to) ? "rename" : "move";
   return r.undo ? `Couldn't undo the ${what}` : `Couldn't ${what} it`;
 }
@@ -1214,6 +1217,7 @@ export default class Files extends View {
         sources = got;
       }
       const made = [], missed = [];
+      const isUpload = Boolean(r.on);
       // As in act(): nothing to take back while this runs, nor after it unless it all failed.
       const before = this.last, turn = ++this.turn;
       this.last = null;
@@ -1225,10 +1229,14 @@ export default class Files extends View {
       if (made.length) {
         // The folder that took them opens, so they are seen.
         if (r.to && r.root === this.root && (r.on ?? null) === (this.on ?? null)) this.folders.add(r.to);
-        notify({ title: made.length === 1 ? `Copied “${made[0]}”` : `Copied ${made.length} items`, body: `to ${r.to || ops.base(r.root)}` });
+        const what = isUpload ? "Uploaded" : "Copied";
+        notify({ title: made.length === 1 ? `${what} “${made[0]}”` : `${what} ${made.length} items`, body: `to ${r.to || ops.base(r.root)}` });
       }
       else if (turn === this.turn) this.last = before;
-      if (missed.length) notify({ title: missed.length === 1 ? `Couldn't copy “${missed[0].name}”` : `Couldn't copy ${missed.length} items`, body: missed[0].error, level: "error" });
+      if (missed.length) {
+        const errVerb = isUpload ? "upload" : "copy";
+        notify({ title: missed.length === 1 ? `Couldn't ${errVerb} “${missed[0].name}”` : `Couldn't ${errVerb} ${missed.length} items`, body: missed[0].error, level: "error" });
+      }
       this.refresh(cx, true);
       cx.notify();
     });

@@ -237,3 +237,41 @@
   - 打开宽屏标签时 panel 临时隐藏但 dock 仍保留 `open:true, active, width`；返回终端标签后同一 panel 自动恢复（验证后关闭测试宽屏标签，Space 标签数与初始一致）。
   - 最终恢复原 Space / Tab / Prompt 侧栏可见状态，无测试残留。
 - 最终代码检查：lint 0 violations、privacy PASS、sync-shared 0 drift、`install.sh --skip-tests` doctor 16 ok / 0 fail；全量 `node --test --test-concurrency=4 tests/*.test.mjs` **525/525 pass**（既有 `GD4` 并发微基准单独运行 390x 通过）。
+
+## 2026-12-18 · SSH 远端文件下载/上传根治
+
+### 根因
+
+- 远端文件右键「下载到本机 Downloads」进入 `file-explorer/ops.js` 的 download 分支，走 `remote-batch.js` 的 `downloadRemoteToDownloads` → `downloadRemoteFile`。
+- 旧 `downloadRemoteFile` 在调用本地传输 shell 之前，先用 QuickJS 侧的 `import { mkdir } from "fs/promises"` 对目标目录执行 `mkdir(dir, { recursive: true })`。
+- Herdr mod 的 `fs` 能力默认只授予该 mod 自己的数据目录；用户 Downloads 不在 granted write roots 中，因此 Host 直接抛出：
+  - `` `/Users/<user>/Downloads` is outside every granted write root; add its directory to capabilities.fs.write in the manifest ``。
+- 该错误被 `ops.perform` 捕获后，`main.js` 的 `failed(r)` 没有为 `op: "download"` / `"open-local"` / `"upload"` 分类，落入默认的 move/rename 兜底，于是 Toast 显示误导性的 `Couldn't move it`。
+- 上传链路本身走本地 shell 流式 stdin（不调用 QuickJS fs），但同一类临时文件命名/失败清理和成功/失败文案与下载不对称；Windows 的 `hc-stream.mjs` 上传临时文件也未按进程唯一化。
+
+### 决策
+
+- 移除 `remote-batch.js` 的 `fs/promises` 导入与 QuickJS `mkdir`；POSIX 下载改由本地 `sh` 在写临时文件前执行 `mkdir -p "$d"`，和文件管理器的 move/copy/make/trash 走同一受用户授权的本地 shell 路径，不放宽 Herdr 的全局 fs 能力。
+- 下载临时文件改为 `"$dst.herdr-dl.$$"`，任何 hc 失败或 `mv` 失败都删除临时文件并返回非零；上传远端临时文件改为 `"$1.herdr-up.$$"`，失败清理；同步更新 `file-editor/hc-stream.mjs` 的 Windows `runUpload` 远端脚本。
+- 下载/打开本机/上传失败 Toast 分类明确（`Couldn't download it` / `Couldn't open it locally` / `Couldn't upload it`）；`bring()` 区分本地 `Copied` 与远端 `Uploaded` 的成功/失败文案。
+- 明确隐含不变量：
+  1. mod 的 QuickJS `fs/promises` 不得用于用户目录写入（Downloads、选中文件所在目录等），只有纯状态/自有 app data 目录可用；
+  2. 本地路径守卫与远端路径传输层不可混用；跨主机文件传输必须走独立流式 shell/Node helper；
+  3. 临时文件必须按进程唯一命名并在失败时清理，不能留下半截目标或 `.herdr-dl` / `.herdr-up` 残留；
+  4. 远端上传必须保留文件名与字节内容、默认拒绝覆盖同名文件（exit 17）；
+  5. 文案降级不能把传输错误误归类为 move/rename。
+- 性能：保留原 1-RTT 零 Base64 流式 cat/stdin 传输，没有增加网络往返；原本失败的根因是本地目录创建 API 被沙箱拒绝，不是 SSH 吞吐问题。
+
+### 验证
+
+- 新增 `tests/remote-transfer.property.test.mjs`（RT1–RT5）：
+  - RT1 源码契约：`remote-batch.js` 不再导入/调用 `fs/promises`，下载/上传必须含唯一临时路径与失败清理，错误标题正确，`hc-stream.mjs` 同步唯一临时路径；
+  - RT2 真实本地 shell + fake hc：下载自动创建缺失父目录、保留任意二进制与含中文/空格/括号文件名、成功后无临时文件；
+  - RT3 Downloads 同名碰撞自动分配 `name (1)` / `name (2)`，不覆盖已有本地文件；
+  - RT4 上传保留二进制与中文/空格文件名，第二次同名上传被拒绝且不覆盖、无 `.herdr-up` 残留；
+  - RT5 下载失败不产生目标文件或 `.herdr-dl` 残留，并保留远端 stderr。
+- 实机（真实 Herdr app + 真实 SSH 远端）验证：
+  - 在已显示的 Files 面板中经真实 `ops.perform` 下载远端 `Downloads` 下的 PDF 到本机 Downloads：文件 36,674 字节，SHA-256 `f433bb480d4da102b713991597074b99e15f5c9bb1ff51b22816a0ca7a231c2d` 与远端完全一致；`herdr-app status.errors == []`。
+  - 上传本机临时文件到远端 `/tmp`：远端字节内容一致；再次上传同名文件返回 already exists 错误 Toast，远端原内容未被覆盖；测试后清理远端与本机临时文件。
+  - 临时注入到已安装面板的测试命令已完全移除并重新安装最终源码。
+- 全量测试 530/530 pass（新增 5 项）；lint-invariants 0 violations；check-privacy PASS；sync-shared 0 drift；install.sh --skip-tests doctor 16 ok / 0 fail。

@@ -188,7 +188,7 @@ function runUpload(on, remoteDest, localSrc) {
   try {
     const r = spawnSync(hc, [
       "exec", "--stdin", "--on", on, "--timeout", "120", "--",
-      "sh", "-c", '[ -e "$1" ] && exit 17; cat > "$1.herdr-up" && mv -f "$1.herdr-up" "$1"', "up", remoteDest,
+      "sh", "-c", '[ -e "$1" ] && exit 17; tmp="$1.herdr-up.$$"; cat > "$tmp" && mv -f "$tmp" "$1" || { rm -f "$tmp"; exit 1; }', "up", remoteDest,
     ], {
       stdio: [inFd, "pipe", "pipe"],
       timeout: 125000,

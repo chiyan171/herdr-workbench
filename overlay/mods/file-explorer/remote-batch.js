@@ -1,7 +1,6 @@
 // Pure & 1-RTT remote file-explorer helpers: fast dir batching, speculative child prefetch,
 // lightweight async git status, reversible ~/.herdr-trash/ soft-trash, and streaming download/upload.
 import { randomBytes } from "crypto";
-import { mkdir } from "fs/promises";
 
 export function makeBoundary() {
   return `HERDR_FE_${randomBytes(16).toString("hex")}`;
@@ -294,16 +293,19 @@ const isWinOpt = (opts) => opts?.platform === "windows" || opts?.platform === "w
 
 // 1-RTT streaming binary download from remote machine to local file (zero Base64).
 export async function downloadRemoteFile(on, remotePath, localDest, execFn, opts = {}) {
-  const norm = String(localDest || "").replace(/\\/g, "/");
-  const dir = norm.slice(0, norm.lastIndexOf("/"));
-  if (dir) await mkdir(dir, { recursive: true });
   let r;
   if (isWinOpt(opts) && opts.node && opts.appHome) {
     r = await execFn(opts.node, [`${opts.appHome}/mods/file-editor/hc-stream.mjs`, "get", on, remotePath, localDest], { timeout: 130000 });
   } else {
+    // Do not mkdir localDest via the mod's fs/promises: Herdr grants fs writes only to the
+    // mod data root, so Downloads is rejected with "outside every granted write root".
+    // The local shell runs as the user (same path as move/copy) and creates the destination.
     r = await execFn("sh", [
       "-c",
-      'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 127; "$HC" exec --on "$1" --timeout 120 -- cat -- "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"',
+      'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 127; '
+      + 'dst=$3; d=${dst%/*}; [ "$d" = "$dst" ] && d=.; [ -z "$d" ] && d=/; mkdir -p "$d" || exit 1; '
+      + 'tmp="$dst.herdr-dl.$$"; "$HC" exec --on "$1" --timeout 120 -- cat -- "$2" > "$tmp" '
+      + '&& mv -f "$tmp" "$dst" || { rm -f "$tmp"; exit 1; }',
       "files-download",
       on,
       remotePath,
@@ -362,7 +364,7 @@ export async function uploadLocalFile(localPath, on, remoteDir, execFn, opts = {
   } else {
     r = await execFn("sh", [
       "-c",
-      'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 127; "$HC" exec --stdin --on "$1" --timeout 120 -- sh -c \'[ -e "$1" ] && exit 17; cat > "$1.herdr-up" && mv -f "$1.herdr-up" "$1"\' up "$2" < "$3"',
+      'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 127; "$HC" exec --stdin --on "$1" --timeout 120 -- sh -c \'[ -e "$1" ] && exit 17; tmp="$1.herdr-up.$$"; cat > "$tmp" && mv -f "$tmp" "$1" || { rm -f "$tmp"; exit 1; }\' up "$2" < "$3"',
       "files-upload",
       on,
       remoteDest,
