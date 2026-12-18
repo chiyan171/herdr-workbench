@@ -188,3 +188,52 @@
 
 - 新增 SM28 守卫：主流程不得再出现 `session-ops.mjs reconnect`，必须调用 `restart-shell-wrapped`、`retry-launch`、精确 sessionId、跨 mod 镜像和更快 timings。
 - 全量测试通过；`install.sh --skip-tests` 全部 mod check 通过；`herdr-app status.errors == []`。
+
+## 2026-12-18 · 右侧边栏持久 Dock、上下文分层与宽屏兼容
+
+### 根因
+
+- `tabs-names` 把右侧边栏的开关与当前 Space 绑定在 `localStorage["panels"]` 中，`syncPanel` 在每次空间切换时恢复该 Space 的旧面板（没有就隐藏 `panel`），导致切换 scope 时侧边栏忽隐忽现、内容被重置。
+- 打开/选中宽屏标签、点击普通标签以及自动隐藏逻辑都会调用旧的 `choosePanel(space, null)`，把“用户打开面板的意图”主动抹掉；离开宽屏后侧边栏不会恢复。
+- 右侧面板宽度未纳入持久 dock 状态；大宽度受模板 `max: 900` 限制，重开或模块切换存在被夹取的风险。
+- `scheduler` 在窄侧栏模式用 `lastHostContextKey` 监听 Space/Tab/文件夹变化，切换项目时把运行记录视图重置为列表，违反“定时不跟项目/scope 走”的全局语义。
+
+### 决策
+
+- 新增纯状态模块 `overlay/mods/tabs-names/dock-core.js`：
+  - 持久状态存 shared `tabs-names.dock` = `{v:1, open, active, width}`；`normalizeDockState` 拒绝非法 slot、规范 alias（`git`→`changes`）并约束宽度。
+  - 可见性只由 `dockVisible(state, wideActive)` 派生：`open && active && !wideActive`。scope/space/tab 切换只改变解析上下文，绝不写 dock 状态。
+  - `toggleDockState` / `openDockState` / `closeDockState`：点击可见的当前模块是显式关闭；即使该模块在后台存在宽屏副本，也先关闭可见 dock，不跳到旧宽屏副本；再次点击打开；切换模块原位替换 active 且不改变宽度。
+  - `rememberDockWidth` 只记录真实用户拖拽/布局几何变化；显示、隐藏、模块切换、scope 切换不改宽度。
+  - 声明式内容绑定 `DOCK_BINDINGS`：`prompts` = global；`sessions` / `scheduler` = device；`files` / `changes` / `search` = project；`browser` = scope。`dockContextKey` 对 global 永远返回 null，device 只看机器名，project 同时看机器与目录。
+- `tabs-names/main.js`：
+  - 移除 `savedPanels` / `savePanel` / `showPanel` / `choosePanel` 和按 Space 恢复逻辑，改为 `ensureDock` + `syncPanel` 派生协调；首次升级用当前实际可见的 panel 迁移，不会从旧 per-space 映射突然打开别的面板。
+  - 新增 `openDockPanel` / `closeDockPanel` / `hidePanelForWide` / `showDockImmediately`。宽屏与侧栏互斥仍保持单表面：宽屏标签激活时只临时执行 `layout.hide(panel)`，不改 `dock.open/active`；离开宽屏回到终端后自动恢复同一模块与宽度。
+  - 宽度：仅在面板显示时从真实 layout 节点捕获宽度；从隐藏打开时若实际宽度与记录不同才 `layout.resize` 恢复；`overlay/layouts/herdr-powertools.json` 的 `panel.max` 从 900 提升到 1800，避免宽面板恢复被旧上限截断。
+  - `toggleSidebarPanel` 复用 `togglePanel` 统一状态机，修复在另一个宽屏模块激活时左侧全局入口直接开侧栏导致的短暂双表面竞态。
+- 内容语义：
+  - Prompt 侧栏保持模块内部全局 store 与状态，不读取 scope 作为列表上下文；切项目/设备/scope 只保留同一实例与相同列表。
+  - Scheduler 删除 `lastHostContextKey` 与按 host context 自动退出运行视图的逻辑，切项目/scope 不再重置视图或中断全局任务列表；原有显式“全部任务 / 当前项目”筛选保留为用户主动选择，不删除旧功能。
+  - Sessions 维持设备维度（active space 的 machine 变化时由现有 selectedMachine 切换）；Files / Git / Search 继续由各自 workspace location / scope folder resolver 随当前 scope 更新。
+- 全局导航元数据 `GLOBAL_NAV_SPECS` 补 `binding` 字段（sessions=device、prompts=global、scheduler=device），与 dock 绑定表一致，不改动左右键命令、tooltips 或既有入口。
+
+### 历史 Git 能力回盘（不回退核对）
+
+- `c210336` Files 工作区 / wide-files-panel / docview：未改 files-workspace、file-editor、docview；`FW11` 单表面、`FW16` 400 轮状态机、`FW6/FW12` tab 绑定、`FW17` 性能守卫均保留。
+- `8b7101a` Codex 风格全局导航：保留 expanded/compact/rail、sidebar hidden 顶层回退、左键侧栏/右键宽屏命令；仅新增 binding 元数据。
+- `40e9dcd` 会话重启、队列保护、Spaces 机器视图、Agent 排序：未触及；相关测试通过。
+- `7de2e5e` Git 面板 forge profiles / local sync / PR/MR / worktree / tree/refs：未改 git-panel；历史测试通过。
+- `d40685f` 主题滚动条、会话恢复：未改 scroll-lane；session/scheduler 相关断言按新 dock 语义更新。
+- `tabs-names` 原有 tab 拖拽、tab 右键菜单、close/return tab 安全、`tab-tools` 字节一致、单表面互斥（TT11/TT12/TT13/HB9）、top-right 图标与窗口控制、workbench 新菜单、链接/HTML/Web 路径均保持；仅将 `RS3` 的“openToolTab 关闭侧栏”断言更新为“临时隐藏 side 栏且保留 dock 意图”，以及 `SM21` 的 scheduler host-context 重置断言更新为“不再重置”。
+- 新增 `tests/dock-persistence.property.test.mjs`（DP1-DP6）：非法/迁移状态、显式开关与宽度不变、1000 步 scope/tab/wide fuzz、上下文绑定、源码接线与历史守卫、10 万次状态转换 O(1) 性能（实测约 13ms）。
+
+### 验证
+
+- 实机安装后验证（`herdr-app status.errors` 全程 `[]`）：
+  - 打开 Prompt 侧栏后切换本地不同 scope，面板保持可见、active 仍为 prompts、宽度始终 980。
+  - 点击当前功能显式关闭后 dock `open:false`，切换两个不同 scope 仍保持关闭；再次打开后恢复原宽度 980。
+  - 在 Prompt → Git → 定时 间切换模块，body active 依次变更，panel 宽度始终 980。
+  - 用户拖拽/调整宽度到 700 后关闭并切换 scope，再打开恢复 700；恢复 980 后最终状态回到 Prompt 可见 / 宽度 980。
+  - 打开宽屏标签时 panel 临时隐藏但 dock 仍保留 `open:true, active, width`；返回终端标签后同一 panel 自动恢复（验证后关闭测试宽屏标签，Space 标签数与初始一致）。
+  - 最终恢复原 Space / Tab / Prompt 侧栏可见状态，无测试残留。
+- 最终代码检查：lint 0 violations、privacy PASS、sync-shared 0 drift、`install.sh --skip-tests` doctor 16 ok / 0 fail；全量 `node --test --test-concurrency=4 tests/*.test.mjs` **525/525 pass**（既有 `GD4` 并发微基准单独运行 390x 通过）。

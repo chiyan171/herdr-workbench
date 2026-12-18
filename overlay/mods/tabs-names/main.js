@@ -10,6 +10,7 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarM
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
 import { scrollLane } from "./scroll-lane.js";
+import * as dock from "./dock-core.js";
 
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
@@ -49,14 +50,6 @@ function shownPanel(panel, body) {
   return panel && !panel.hidden ? body?.active ?? null : null;
 }
 
-function savedPanels() {
-  try {
-    const panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
-    if (panels && typeof panels === "object" && !Array.isArray(panels)) return panels;
-  } catch {}
-  return {};
-}
-
 // names: icon-only top-right workspace inspector slot width (28px button + 3px gap).
 const TOOL_ICON_WIDTH = 31;
 // names: how far (px at zoom 1) the pointer moves with a tab held before it is a drag, so a plain
@@ -76,7 +69,8 @@ export default class Tabs extends View {
     this.keys = cx.focus_handle();
     this.scroll = ScrollHandle.new();
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
-    this.panelsCache = savedPanels();
+    this.dock = null;
+    this._dockPersistToken = null;
     this.lastReturnTab = new Map();
     this.pendingTools = new Map();
     // names: Hide Names can also be installed without File Editor.
@@ -122,7 +116,7 @@ export default class Tabs extends View {
               const curW = shared("file-editor.wideTree");
               setShared("file-editor.wideTree", { ...(curW && typeof curW === "object" ? curW : {}), [sp.id]: true });
               const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
-              if (shownPanel(panel, body)) this.choosePanel(sp, null, cx);
+              if (shownPanel(panel, body)) this.hidePanelForWide(cx);
               if (findNode(root, "wide-files-panel")) {
                 run("layout.select", { stack: "wide-files-body", child: "wide-files" });
                 run("layout.show", { id: "wide-files-panel" });
@@ -151,7 +145,9 @@ export default class Tabs extends View {
     });
     if (dec.action === "select" || dec.action === "create" || dec.action === "focus") {
       const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
-      if (shownPanel(panel, body)) this.choosePanel(space, null, cx);
+      // Wide workspace takes the whole sheet: hide the dock for now without changing its
+      // persistent open/active state, so returning to a terminal restores the same sidebar.
+      if (shownPanel(panel, body)) this.hidePanelForWide(cx);
       if (kind !== "editor" && findNode(root, "wide-files-panel")) {
         run("layout.hide", { id: "wide-files-panel" });
       }
@@ -239,7 +235,7 @@ export default class Tabs extends View {
             if ((spNow?.tabs ?? []).some(t => t.id !== wideTabId)) break;
           }
           run("tab.close", { id: wideTabId });
-          this.choosePanel(space, panelSlot, cx);
+          this.openDockPanel(panelSlot, cx);
           cx.notify();
         });
         return;
@@ -247,12 +243,12 @@ export default class Tabs extends View {
       if (back && selectedTabId === wideTabId) run("tab.select", { id: back });
       run("tab.close", { id: wideTabId });
     }
-    this.choosePanel(space, panelSlot, cx);
+    this.openDockPanel(panelSlot, cx);
   }
 
-  // Sidebar-first entry points (global nav 会话 / Prompt / 定时): open the right drawer by default.
-  // If that module is currently open as a wide tab, dock it back into the sidebar instead of
-  // leaving two copies visible; a second click closes the drawer.
+  // Sidebar-first entry points (global nav 会话 / Prompt / 定时): open the persistent right dock.
+  // If that module exists as a wide tab, dock it back instead of leaving two copies visible; a
+  // second click on the active dock module closes the dock explicitly.
   toggleSidebarPanel(kind, cx) {
     const panelSlot = tabTools.WIDE_KIND_TO_PANEL[kind];
     const space = spaces().find(p => p.active);
@@ -260,13 +256,19 @@ export default class Tabs extends View {
     const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
     if (!body) return;
     if (shownPanel(panel, body) === panelSlot) {
-      this.choosePanel(space, null, cx);
+      this.closeDockPanel(panelSlot, cx);
       return;
     }
     const panesByTab = tabTools.indexPanesByTab(panes());
-    const wideTabId = tabTools.findToolTab(kind, space, panesByTab, shared("herdr.fileTabs"), shared("herdr.toolTabs"));
-    if (wideTabId) this.dockToolToSidebar(kind, cx);
-    else this.choosePanel(space, panelSlot, cx);
+    const fileTabs = shared("herdr.fileTabs"), toolTabs = shared("herdr.toolTabs");
+    const wideTabId = tabTools.findToolTab(kind, space, panesByTab, fileTabs, toolTabs);
+    if (wideTabId) {
+      this.dockToolToSidebar(kind, cx);
+      return;
+    }
+    // No wide copy for this tool: use the same shared sidebar state machine as toolbar buttons,
+    // including leaving another active wide module cleanly before showing this dock.
+    this.togglePanel(panelSlot, cx);
   }
 
   // names: the toolbar and the Git shortcut use the same panel switch. Search opens
@@ -279,12 +281,20 @@ export default class Tabs extends View {
       if (!enabled.includes("changes") || findNode(body, "changes")?.content?.mod !== "git-panel") return;
       id = "changes";
     }
-    const space = spaces().find(p => p.active);
+    const slot = dock.normalizeSlot(id);
+    if (!slot) return;
     const activePanel = shownPanel(panel, body);
+    // Explicit close wins for the visible dock module: never jump to a stale/background wide
+    // copy just because the same module still has one open elsewhere in this Space.
+    if (activePanel === slot) {
+      this.closeDockPanel(slot, cx);
+      return;
+    }
+    const space = spaces().find(p => p.active);
     const allPanes = panes(), panesByTab = tabTools.indexPanesByTab(allPanes);
     const selectedTabId = (space?.tabs ?? []).find(t => t.active)?.id ?? focused()?.tab ?? null;
     const dec = tabTools.decidePanelAction({
-      panelId: id,
+      panelId: slot === "changes" && id === "git" ? "git" : slot,
       activePanel,
       space,
       selectedTabId,
@@ -296,7 +306,7 @@ export default class Tabs extends View {
     if (dec.hideWideFiles && findNode(root, "wide-files-panel")) {
       run("layout.hide", { id: "wide-files-panel" });
     }
-    if (dec.closePanel) this.choosePanel(space, null, cx);
+    if (dec.closePanel) this.hidePanelForWide(cx);
     if (dec.action === "select" || dec.action === "return") {
       run("tab.select", { id: dec.tabId });
     } else if (dec.action === "close-wide") {
@@ -305,50 +315,122 @@ export default class Tabs extends View {
       // 3A Strict 5-module mutex: exit the active wide module cleanly back to working terminal, then open target sidebar.
       this._dockingUntil = Date.now() + 800;
       if (dec.backTabId) run("tab.select", { id: dec.backTabId });
+      this.openDockPanel(dec.panelId, cx);
       if (dec.panelId === "search") run("project-search.open");
-      else this.choosePanel(space, dec.panelId, cx);
     } else if (dec.action === "focus") {
       const pane = (panesByTab.get(dec.tabId) ?? [])[0];
       if (pane) run("pane.focus", { pane: pane.pane });
     } else if (dec.action === "hide-panel") {
-      this.choosePanel(space, null, cx);
+      this.closeDockPanel(slot, cx);
     } else if (dec.action === "search") {
+      this.openDockPanel("search", cx);
       run("project-search.open");
     } else if (dec.action === "show-panel") {
-      this.choosePanel(space, dec.panelId, cx);
+      this.openDockPanel(dec.panelId, cx);
     }
   }
 
-  savePanel(space, value) {
-    const panels = this.panelsCache ?? (this.panelsCache = savedPanels());
-    if (checking() || panels[space] === value) return;
-    this.panelsCache = { ...panels, [space]: value };
-    try { localStorage.setItem("panels", JSON.stringify(this.panelsCache)); } catch {}
-  }
+  // --- Persistent right dock state (shared across scopes, tabs and devices) ---------------
 
-  // names: back-and-forward puts a step's panel back 300 ms after its space switch; the 1 s
-  // `pending` window below keeps this restore from recording the state it is replacing.
-  showPanel(value, cx) {
-    const pending = { want: value };
-    this.pending = pending;
-    // The commands and a reset can both land before the next paint.
-    cx.timer.after(1000, cx => {
-      if (this.pending !== pending) return;
-      this.pending = null;
-      cx.notify();
-    });
-    if (value) {
-      const curPanel = findNode(layout(), "panel");
-      run("layout.select", { stack: "panel-body", child: value });
-      if (!curPanel || curPanel.hidden) run("layout.show", { id: "panel" });
-    } else {
-      run("layout.hide", { id: "panel" });
+  ensureDock(panel, body, enabled, cx) {
+    let st = this.dock;
+    if (!st) {
+      const raw = shared(dock.DOCK_KEY);
+      if (raw && typeof raw === "object" && raw.v === dock.DOCK_SCHEMA_VERSION) {
+        st = dock.normalizeDockState(raw, { width: panel?.size?.px || dock.DOCK_DEFAULT_WIDTH });
+      } else {
+        st = dock.initialDockState({
+          visibleSlot: shownPanel(panel, body),
+          width: panel?.size?.px || dock.DOCK_DEFAULT_WIDTH,
+          enabled,
+        });
+        this.dock = st;
+        this.persistDock(st, cx);
+      }
+      this.dock = st;
     }
+    if (st.active && !enabled.includes(st.active)) {
+      st = dock.normalizeDockState({ ...st, open: false, active: null });
+      this.dock = st;
+      this.persistDock(st, cx);
+    }
+    return st;
   }
 
-  choosePanel(space, value, cx) {
-    if (space) this.savePanel(space.id, value);
-    this.showPanel(value, cx);
+  persistDock(st, cx) {
+    if (checking()) return;
+    const token = JSON.stringify(st);
+    this._dockPersistToken = token;
+    const write = () => {
+      if (this._dockPersistToken !== token) return;
+      setShared(dock.DOCK_KEY, st);
+    };
+    if (cx?.spawn) cx.spawn(async (cx2) => { await cx2.sleep(0); write(); });
+    else write();
+  }
+
+  updateDock(patch, cx) {
+    const base = this.dock ?? dock.normalizeDockState(shared(dock.DOCK_KEY));
+    const next = dock.normalizeDockState({ ...base, ...patch });
+    if (JSON.stringify(next) === JSON.stringify(base)) { this.dock = next; return next; }
+    this.dock = next;
+    this.persistDock(next, cx);
+    return next;
+  }
+
+  captureDockWidth(panel, cx) {
+    if (!panel || panel.hidden || !this.dock?.open) return;
+    const px = panel.size?.px;
+    if (!Number.isFinite(px) || px <= 0) return;
+    const next = dock.rememberDockWidth(this.dock, px);
+    if (next.width !== this.dock.width) this.updateDock({ width: next.width }, cx);
+  }
+
+  hidePanelForWide(cx) {
+    const curPanel = findNode(layout(), "panel");
+    if (!curPanel) return;
+    this.captureDockWidth(curPanel, cx);
+    if (!curPanel.hidden && !checking()) run("layout.hide", { id: "panel" });
+  }
+
+  showDockImmediately(slot, cx) {
+    if (checking()) return;
+    const panel = findNode(layout(), "panel"), body = findNode(panel, "panel-body");
+    if (!body || !findNode(body, slot)) return;
+    const curWidth = panel?.size?.px ?? 0;
+    const savedWidth = this.dock?.width ?? 0;
+    if (panel?.hidden && savedWidth > 0 && Math.abs(curWidth - savedWidth) > 1) {
+      run("layout.resize", { id: "panel", px: savedWidth });
+    }
+    if (body.active !== slot) run("layout.select", { stack: "panel-body", child: slot });
+    const curPanel = panel;
+    if (!curPanel || curPanel.hidden) run("layout.show", { id: "panel" });
+    cx?.notify?.();
+  }
+
+  dockCoveredByWide() {
+    const space = spaces().find(p => p.active);
+    if (!space) return false;
+    const selected = (space.tabs ?? []).find(t => t.active)?.id ?? focused()?.tab ?? null;
+    if (!selected) return false;
+    const panesByTab = tabTools.indexPanesByTab(panes());
+    return Boolean(tabTools.findActiveWideKind(space, selected, panesByTab, shared("herdr.fileTabs"), shared("herdr.toolTabs")));
+  }
+
+  openDockPanel(slot, cx) {
+    const target = dock.normalizeSlot(slot);
+    if (!target) return;
+    this.updateDock({ open: true, active: target }, cx);
+    if (!this.dockCoveredByWide()) this.showDockImmediately(target, cx);
+    cx?.notify?.();
+  }
+
+  closeDockPanel(slot, cx) {
+    const panel = findNode(layout(), "panel");
+    this.captureDockWidth(panel, cx);
+    this.updateDock({ open: false, ...(dock.normalizeSlot(slot) ? { active: dock.normalizeSlot(slot) } : {}) }, cx);
+    if (panel && !panel.hidden && !checking()) run("layout.hide", { id: "panel" });
+    cx?.notify?.();
   }
 
   syncSidebar(sidebar) {
@@ -459,7 +541,7 @@ export default class Tabs extends View {
           fileTabs: fileTabsNow,
           toolTabs: toolTabsNow,
         })) {
-          this.choosePanel(sp, null, cx);
+          this.hidePanelForWide(cx);
         }
       }
       run("tab.select", { id: c.id });
@@ -497,27 +579,29 @@ export default class Tabs extends View {
     run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
-  // The first space follows the saved layout clicks. Only a space switch
-  // restores a panel from the tab row's own store.
-  syncPanel(space, panel, body, enabled, cx) {
+  // Persistent dock reconciliation: visibility derives from (dock.open, dock.active, wideActive)
+  // only; scope/space changes never open, close, switch or resize the dock. Modules resolve their
+  // own content context from the active scope/focus/device each render.
+  syncPanel(space, panel, body, enabled, cx, selectedTabId = null, panesByTab = null, fileTabs = null, toolTabs = null) {
     if (!space || !panel) return;
-    const now = shownPanel(panel, body);
-    const stored = (this.panelsCache ?? (this.panelsCache = savedPanels()))[space.id];
-    if (space.id !== this.space) {
-      const switching = this.space !== undefined;
-      this.space = space.id;
-      this.pending = null;
-      const want = enabled.includes(stored) ? stored : null;
-      if (switching && want !== now) {
-        this.showPanel(want, cx);
-        return;
-      }
+    const st = this.ensureDock(panel, body, enabled, cx);
+    if (!st.active || !enabled.includes(st.active)) {
+      this.captureDockWidth(panel, cx);
+      if (!panel.hidden && !checking()) run("layout.hide", { id: "panel" });
+      return;
     }
-    if (this.pending && this.pending.want !== now) return;
-    this.pending = null;
-    // Keep choices for panels available in a different composition.
-    if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
-      this.savePanel(space.id, now);
+    const wideActive = Boolean(selectedTabId && tabTools.findActiveWideKind(space, selectedTabId, panesByTab ?? tabTools.indexPanesByTab(panes()), fileTabs ?? shared("herdr.fileTabs"), toolTabs ?? shared("herdr.toolTabs")));
+    const wantVisible = dock.dockVisible(st, wideActive);
+    if (wantVisible) {
+      if (panel.hidden) {
+        if (st.width > 0 && Math.abs((panel.size?.px ?? 0) - st.width) > 1) run("layout.resize", { id: "panel", px: st.width });
+      }
+      if (body?.active !== st.active) run("layout.select", { stack: "panel-body", child: st.active });
+      if (panel.hidden) run("layout.show", { id: "panel" });
+      else this.captureDockWidth(panel, cx);
+    } else {
+      this.captureDockWidth(panel, cx);
+      if (!panel.hidden && !checking()) run("layout.hide", { id: "panel" });
     }
   }
 
@@ -697,7 +781,7 @@ export default class Tabs extends View {
         .when(c.active && !compact, el => el.child(foot("left").left(0)))
         .when(c.active && !compact, el => el.child(foot("right").right(0)));
     };
-    this.syncPanel(space, panel, body, panelAllowed, cx);
+    this.syncPanel(space, panel, body, panelAllowed, cx, selected, panesByTab, fileTabs, toolTabs);
     const wideFilesNode = findNode(root, "wide-files-panel");
     const wantWideFiles = tabTools.shouldShowWideFilesPanel({
       wideTreeMap: shared("file-editor.wideTree"),
@@ -709,28 +793,6 @@ export default class Tabs extends View {
     });
     if (!checking() && wideFilesNode && Boolean(wideFilesNode.hidden) === wantWideFiles) {
       run(wantWideFiles ? "layout.show" : "layout.hide", { id: "wide-files-panel" });
-    }
-    const activePanelNow = shownPanel(panel, body);
-    if (!checking() && Date.now() > (this._dockingUntil ?? 0) && tabTools.shouldAutoHidePanelOnTab({ activePanel: activePanelNow, space, selectedTabId: selected, panesByTab, fileTabs, toolTabs })) {
-      const ahKey = `${space.id}\0${selected}\0${activePanelNow}`;
-      if (this._autoHideKey !== ahKey) {
-        this._autoHideKey = ahKey;
-        const sp = space;
-        const selId = selected;
-        const panelSlot = activePanelNow;
-        cx.spawn(async (cx) => {
-          await cx.sleep(0);
-          const rootNow = layout(), pNow = findNode(rootNow, "panel"), bNow = findNode(pNow, "panel-body");
-          const spNow = spaces().find(p => p.active);
-          const curSel = (spNow?.tabs ?? []).find(t => t.active)?.id ?? focused()?.tab ?? null;
-          if (spNow?.id === sp.id && curSel === selId && shownPanel(pNow, bNow) === panelSlot) {
-            this.choosePanel(spNow, null, cx);
-            cx.notify();
-          }
-        });
-      }
-    } else {
-      this._autoHideKey = null;
     }
     // names: Codex-style top-right pure icons (Files, Git; plus hidden-sidebar fallback for global tools).
     const toolButton = (id, label, icon, on, click, tip, wideActive = false) => h_flex().id(id).size(28).flex_none()

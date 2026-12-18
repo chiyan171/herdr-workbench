@@ -1278,8 +1278,8 @@ test("SM21: session-manager and scheduler exit stacked detail cleanly on left-me
   assert.ok(batchSlice.includes("this.detailKey = null;"), "sm-batch-toggle must clear detailKey when entering batch mode");
 
   const scSrc = fs.readFileSync(new URL("../overlay/mods/scheduler/main.js", import.meta.url), "utf8");
-  assert.ok(scSrc.includes("this.lastHostContextKey"), "scheduler must track lastHostContextKey in docked narrow mode");
-  assert.ok(scSrc.includes('this.view === "runs"'), "scheduler host-switch auto-exit must only close runs detail and never discard unsaved edit drafts");
+  assert.ok(!scSrc.includes("lastHostContextKey"), "scheduler must stay global across project/scope switches and not auto-reset view on host context changes");
+  assert.ok(scSrc.includes('this.view === "runs"'), "scheduler keeps explicit runs/edit views (never discarding unsaved edit drafts on scope change)");
 });
 
 // SM22: Multi-machine remote management + strict user-created vs subagent vs scheduled split + remote-agent.py E2E

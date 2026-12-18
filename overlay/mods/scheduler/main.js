@@ -221,7 +221,6 @@ export default class SchedulerView extends View {
     if (this.scope !== "project" && this.scope !== "all") this.scope = "all";
 
     this.view = "list"; // "list" | "edit" | "runs"
-    this.lastHostContextKey = "";
     this.selectedId = null;
     this.runs = [];
     this.runsLoading = false;
@@ -1213,14 +1212,6 @@ export default class SchedulerView extends View {
     this._renderedWide = wide;
     this._renderedStandalone = isStandaloneNow;
     const isWide = wide >= WIDE_MIN;
-    if (!isStandaloneNow) {
-      const hostContextKey = `${activeSp?.id || ""}\0${activeTabId}\0${activeSpaceFolder()}`;
-      if (this.lastHostContextKey && hostContextKey !== this.lastHostContextKey && !isWide && this.scope === "project" && this.view === "runs") {
-        this.view = "list";
-        this.confirmAction = null;
-      }
-      this.lastHostContextKey = hostContextKey;
-    }
     const compactHeader = wide > 0 && wide < 400;
     const curLeftW = Math.max(260, Math.min(540, Math.min(wide - 320, this.leftWidth || LEFT_W)));
     const list = this.filteredJobs();

@@ -134,8 +134,8 @@ test("RS3: tabs-names focus/dock exclusivity & dynamic isStandaloneNow on all 5 
   const openToolIdx = tn.indexOf("  openToolTab(");
   assert.ok(openToolIdx >= 0, "tabs-names must define openToolTab");
   const openToolSlice = tn.slice(openToolIdx, openToolIdx + 1800);
-  assert.ok(openToolSlice.includes("choosePanel(space, null, cx)") && openToolSlice.includes('dec.action === "focus"'),
-    "openToolTab must close duplicate sidebar even when reusing an existing wide tab");
+  assert.ok(openToolSlice.includes("this.hidePanelForWide(") && openToolSlice.includes('dec.action === "focus"'),
+    "openToolTab must hide the conflicting sidebar for a wide tab without erasing persistent dock intent");
   assert.ok(!tn.includes("this.hasEditor = true"),
     "tabs-names must not keep fragile hasEditor latch that blocks open-editor after close");
 
