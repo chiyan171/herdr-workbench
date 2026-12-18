@@ -18,3 +18,109 @@
 ## 复核
 
 `node scripts/bench-doc-open.mjs <files>` 用隔离缓存测量，可通过 HERDR_BENCH_ON 指定已连接机器及对应绝对路径。`node scripts/bench-web-open.mjs` 复核 WebKit 加载及交互。最终全量 423/423，原生冒烟 5/5，安装健康检查 16/16。跨主机时延、任意公网网页和全部格式的首次打开仍无统一秒开保证。
+
+## 2026-12-17 · Spaces 树与 Agent 列表交互
+
+### 决策
+
+- **子 Agent 折叠与长列表收敛**：每个 space 的 Agent 子行可独立折叠，状态存 shared `spaces-sidebar.agentFold`；默认有 `blocked/done/working` 的 space 展开、纯 idle 折叠；单组默认最多显示 5 行，超出提供 `Show N more` / `Show less`。折叠只影响展示，space 头像计数与紧急徽标仍按全部 Agent 统计。
+- **父子选中分层**：点击子 Agent 后父 space 不再使用同色 selected 底色；子行保留主选中，父行降为 `raised` 轻提示，消除“两行同时高亮”的误解。
+- **全局一键展开/折叠**：Spaces 标题右侧新增按钮，同时控制全部文件夹与 space 内 Agent 组；折叠全部重置 `showAll`，展开全部展开文件夹并显示所有 Agent。原有按文件夹的折叠数据与拖拽模型不变。
+- **平台标识**：布局树内 Agent 子行显示 `program.icon`（tinted 用单色 svg，图片图标用 image），缺图回退程序首字母；行 tooltip 带平台名。
+- **Space 行新建入口**：space 行悬停显示 `+`，复用 `workbench-new-menu` 并通过 `props.space` 指定目标 space；`workbench-new-menu` 的 Agent / URL / worktree 入口均使用该目标 space，而不是退回到当前 active space。
+- **Agents 默认视图**：保留原有 `priority` / `grouped` / `space-priority` 三种排序不变，新增并默认 `Active · Priority`（仅 `blocked > done > working`，隐藏 idle）。本机验收时 shared 里已是 `priority` 且迁移标记为 true，使用排序菜单切回 `Active · Priority`。
+- **一处实现**：新过滤/折叠逻辑复用 `spaces-sidebar/space-agents.js` 的纯函数，避免在渲染层复制优先级规则。
+
+### 验证
+
+- `node scripts/lint-invariants.mjs`：0 violations（30 mods）。
+- `node scripts/check-privacy.mjs`：PASS。
+- `node --test --test-concurrency=4 tests/*.test.mjs`：509/509 pass。
+- `bash install.sh --skip-tests`：60 mods，doctor 16 ok / 0 warn / 0 fail。
+- 真机 GUI（`herdr-app status` 始终 `errors: []`）逐项验证：单 space 折叠/展开并持久化、全局折叠与展开、子行平台图标、space 行 `+` 打开目标菜单、`pane.focus` 后仅子行强选中、Active · Priority 隐藏 idle。
+
+
+## 2026-12-17 · Spaces 树交互修正第二轮
+
+### 决策
+
+- **局部折叠不再触发自动滚动**：`Show more` / `Show less`、单 space 折叠、全局折叠展开都会短暂设置 `scrollHoldUntil`，渲染层跳过 active space 的 `scroll_to_item`，避免行索引变化把列表拉回 active 位置；`on_size_change` 在 hold 窗口内也不强制滚动。
+- **`+` 常驻**：文件夹行与 space 行的新建 `+` 不再依赖 hover，始终预留位置显示，避免悬停时出现布局位移并提高可发现性。
+- **scope 点击语义**：有 Agent 子行的 scope 行点击只做展开/折叠，不再切 space；只有点击子 Agent 行才 `pane.focus` 切换目标 tab/pane/space。没有子 Agent 的空 space 仍保留点击 `space.select`。折叠时父行不再因隐藏的 focused 子行而弱化选中。
+- **全局折叠覆盖两层**：标题按钮同时折叠/展开所有文件夹与所有已知 space 的 Agent 组；折叠时重置 `showAll=false`，展开时设置 `folded=false, showAll=true`。tooltip 改为“折叠/展开全部文件夹与 Space”。
+- **全局导航默认侧栏**：`会话 / Prompt / 定时` 左键默认 `toggle-sidebar-*` 打开右侧边栏抽屉；若同模块已有宽屏标签，则先 dock 回侧栏；右键保留显式宽屏路径。新增 `tabs-names.toggle-sidebar-*` 命令及 `toggleSidebarPanel`，不改动 `tab-tools` 的原有状态机。
+
+### 验证
+
+- `node scripts/lint-invariants.mjs`：0 violations（30 mods）；`node scripts/check-privacy.mjs`：PASS；`node --test --test-concurrency=4 tests/*.test.mjs`：509/509 pass；`herdr-app check` 两个 mod 均 passed。
+- 真机 GUI（全程 `errors: []`）：
+  - 点击 `日常琐事` scope 行折叠后 active space 保持 `git-herdr-workbench`；点击 `数据同步相关` 下的 `pms 版本每日同步` 子行后 active space 切为 `spd75203e53f884e45873214be96231d1f`、focused pane 切到该 Agent。
+  - 全局按钮点击一次后 3 个文件夹全部 folded=true、24/24 scope 全部 folded=true；再点一次后文件夹全部展开、0/24 scope 折叠、0 个 `showAll=false`。
+  - 点击 `Show less` 后 `showAll` 变 false，active space 未变，顶部列表位置保持不变（无跳回 active）。
+  - 常驻 `+` 点击后 `status.overlays == ['workbench-new-menu']`，菜单锚定在该 space 行且 active space 未变。
+  - 依次点击顶部 `会话`、`Prompt`、`定时` 均打开右侧边栏模式，`tab`/active space 保持原终端不变。
+
+## 2026-12-17 · Spaces 全局折叠同步 SSH 机器视图
+
+### 决策
+
+- **全局按钮覆盖 SSH 全部层级**：Spaces 标题的一键折叠/展开除本机文件夹和 Agent 组外，还同步折叠/展开机器视图的主机组、自定义组、组内 idle 抽屉、全局 idle 抽屉与每台机器行；因此 SSH 视图与本机使用同一按钮语义。
+- **渲染期采集折叠目标**：`grouped()` 在构建机器视图时记录当前机器行名称（含本机 `null`）与 host/custom group id；`allCollapsed()` 把这些状态的合集作为按钮当前是否已折叠的判据，避免混合状态点击反向。
+- **纯函数收口**：`machine-view-core.js` 新增 `setAllGroupFold` / `allGroupsFolded`，统一处理 `foldedGroupIds`、`groupIdleOpen` 与 `idleDrawerOpen`；机器行仍存 `machines.folded`，沿用既有 per-machine 折叠存储。
+- **展开行为**：全部展开会打开所有组内与全局 idle 抽屉；全部折叠会关闭它们，保持折叠后的树紧凑且再次点击能一致展开全部。
+
+### 验证
+
+- `node scripts/lint-invariants.mjs`：0 violations（30 mods）；`node scripts/check-privacy.mjs`：PASS；`node --test --test-concurrency=4 tests/*.test.mjs`：510/510 pass；`herdr-app check overlay/mods/spaces-sidebar`：passed；`bash install.sh --skip-tests`：doctor 16 ok / 0 warn / 0 fail。
+- 新增 MV6 属性测试：覆盖 `setAllGroupFold` / `allGroupsFolded` 的折叠/展开、idle 抽屉状态，以及 `main.js` 对机器名、组 id、`machines.folded` 和全局折叠调用的接线。
+- 真机 GUI（`herdr-app status` 全程 `errors: []`）：
+  - 点击全局折叠后：3 个文件夹全部 folded=true、24/24 scope folded=true 且 `showAll=false`、SSH 主机组 `foldedGroupIds` 恢复为折叠、`idleDrawerOpen=false`；截图确认本机与所有 SSH 机器行均收起。
+  - 再点击展开后：文件夹全部展开、24/24 scope 全部展开、`foldedGroupIds=[]`、`idleDrawerOpen=true`、组 idle 抽屉全部开启；截图确认本机与 SSH 分组展开。
+  - 再次点击恢复紧凑全折叠状态。
+
+## 2026-12-17 · 显式创建目标与 Power Tools 布局锁定
+
+### 决策
+
+- **新增文件夹/ Space 必须显式选择目标设备**：Spaces 标题栏、机器/根右键菜单、`Cmd+N` 与命令面板统一打开创建目标对话框，不再直接落到隐式 Focus/active space 机器。纯逻辑收口在 `spaces-sidebar/create-target-core.js`（设备列表本机优先并汇总 `machines()` / `spaces()` / 已知机器名；文件夹按 `on` 归属过滤；选择跨设备时回落为空），界面在 `target.js`。
+- **Space 目标包含设备与文件夹**：New space 对话框先选设备，再列出该设备下的文件夹（含 `No folder / device root`）；文件夹列表随设备切换实时刷新。创建时仍沿用该设备 home 作为新 space 的初始目录，成功拿到 space id 后调用 `model.moveSpace` 归档到所选文件夹；仅当选择了文件夹才归档。创建后自动展开目标机器行与文件夹，确保新 space 可见。
+- **新建文件夹指定归属**：New folder 对话框选择设备并输入名称，`model.addFolder(..., selection.machine)` 写入 `on` 字段；保存后通过 `foldCmd` 展开对应机器行。创建成功才关闭对话框，空名称时 Save 不可用。
+- **旧入口兼容**：文件夹行 `+` 和既有 `folder` 创建请求仍通过 `resolveCreateRequest` 解析到文件夹所属机器；`naming` 只保留重命名、围绕已有 space 建文件夹、机器分组命名等场景。
+- **Power Tools 布局锁定**：安装配置合并将 `shared.json.layout` 强制为 `herdr-powertools`，并将旧默认快捷键 `cmd-shift-l: layout.switch`、`cmd-n: space.new` 迁移为 `spaces-sidebar.layout-locked` 与 `spaces-sidebar.new-space`（只迁移旧默认值，用户自定义绑定不覆盖）；`Cmd+Shift+L` 仅弹 toast 提示，不再切换布局。安装输出不再提示按快捷键换布局。
+- **已知边界**：该锁定由安装配置与快捷键层实施，不拦截应用内命令面板/窗口菜单主动切换布局；如需要物理级锁定需额外平台守护进程。
+
+### 验证
+
+- 新增 `tests/spaces-create-target.property.test.mjs`（CT1-C4）：设备列表去重排序、跨设备文件夹拒绝、创建请求解析、对话框接线断言、安装器布局锁定与快捷键迁移/自定义保留。`node --test tests/spaces-create-target.property.test.mjs` 4/4 pass。
+- `node scripts/lint-invariants.mjs`：0 violations（30 mods）；`node scripts/check-privacy.mjs`：PASS；全量 property tests 514/514（其中 `docview` P20 偶发一次 76.1ms 阈值抖动，单独复跑 20/20 pass）。
+- `bash install.sh --skip-tests`：doctor 16 ok / 0 warn / 0 fail；`herdr-app check .../spaces-sidebar` passed；`herdr-app status` 全程 `errors: []`、`layout: herdr-powertools`。
+- 真机 GUI（截图 + 桌面点击 + 状态回读）：
+  - `Cmd+N` 打开 New space 对话框，显示 This computer 与全部 SSH 机器行；切换远端设备后文件夹区变为空并显示“No folders on this device yet”，确认设备联动。
+  - 标题栏“新增文件夹”打开 New folder 对话框，输入名称后 Save 由不可用变可用；Esc 关闭未产生文件夹。
+  - 选择本机已有文件夹创建测试 space，`herdr-app ls` 从 24 增至 25，`shared.json` 中目标文件夹 spaces 数 9→10；随后 `space.close` 关闭测试 space，spaces 回到 24、目标文件夹回到 9，确认无残留。
+  - 按 `Cmd+Shift+L` 后 `status.layout` 仍为 `herdr-powertools`，仅出现提示 toast，未切换布局。
+
+## 2026-12-17 · 创建对话框排版统一与 Spaces 会话右键
+
+### 决策
+
+- **对话框字号统一**：`.target-picker` 根节点继承菜单字号 `12.8`，设备/文件夹行名称显式 `12.8`，与 `menu.js` 和 `naming.js` 的 11.5 标签、12.5 按钮、15 标题形成统一层级，修复此前行名继承默认大字号导致的突兀。
+- **复用 Agents 会话菜单**：Spaces 树的 Agent 子行（会话行）新增右键处理，直接以现有 `mark-agents-unread` popup 打开原菜单（`props.menu.address`），复用“设为未读/置顶/复制引用/复制位置 ID/复制会话 ID/Prompt Queue/Handoff/Close”全部动作与图标，不在 spaces-sidebar 复制一份菜单实现，也不跨 mod import。
+
+### 验证
+
+- 新增 CT5 源码断言：目标对话框字号继承与行名称字号、会话行右键打开 `mark-agents-unread` 菜单的接线。
+- `node scripts/lint-invariants.mjs`：0 violations（30 mods）；`node scripts/check-privacy.mjs`：PASS；`node --test --test-concurrency=4 tests/*.test.mjs`：515/515 pass；`bash install.sh --skip-tests`：doctor 16 ok / 0 warn / 0 fail；`herdr-app check .../spaces-sidebar` passed；真机打开 New space 对话框截图确认字号与 Herdr 菜单/输入框统一，全程 `herdr-app status.errors == []`。
+
+## 2026-12-17 · 创建对话框自适应高度、实时数据与滚动
+
+### 决策
+
+- **对话框按内容自适应**：移除 `openTargetDialog` 的固定 `height`（不再固定 360/440），由内容决定高度；设备/文件夹列表按完整行数 `targetListHeight(rows, 8, 31)` 计算高度，最多 8 行后固定并启用 `overflow_y_scrollbar` 滚动，避免半行裁切与固定空白。
+- **数据实时同源**：对话框每次 `render()` 重新读取 `machines()`、`spaces()`、shared 机器偏好与 `model.folders(model.load())`，不再在 `init` 缓存设备列表；选择状态每次按最新设备/文件夹集合归一化。文件夹计数改为 `liveFolderSpaceCount`，与侧边栏一样只统计当前仍在 `spaces()` 中的成员，避免已关闭 space 的陈旧计数。
+- **列表适配细节**：行样式对齐 `menu.js`（`px(8)/gap(9)/h(31)`），各分区标签统一 `pt(14)/pb(6)` + `font_medium`；设备默认选择不在可视区时在初始化后滚动到选中行；无文件夹时提示行也按 31px 固定行高参与列表高度计算。
+
+### 验证
+
+- 新增 CT6：`targetListHeight` 行高与上限、`liveFolderSpaceCount` 过滤已关闭 space、确认移除固定 height、render 实时读取与滚动接线。
+- `node scripts/lint-invariants.mjs`：0 violations；`node scripts/check-privacy.mjs`：PASS；全量测试 516/516 pass；`install.sh --skip-tests` doctor 16 ok / 0 fail；真机打开 New space 对话框截图确认随当前 8 台设备自适应高度、无半行裁切，`herdr-app status.errors == []`。

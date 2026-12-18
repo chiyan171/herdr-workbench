@@ -395,5 +395,5 @@ fi
 
 echo ""
 echo "Herdr Workbench installed successfully."
-echo "In Herdr: press Cmd+Shift+L (layout.switch) and select 'herdr-powertools'."
+echo "Herdr is locked to the 'herdr-powertools' (Power Tools) layout."
 echo "Rollback anytime: bash install.sh --rollback | Health check: bash install.sh --doctor"

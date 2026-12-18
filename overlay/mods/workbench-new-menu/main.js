@@ -65,7 +65,8 @@ function shortcut(name) {
 export default class NewMenu extends View {
   init(_props, cx) {
     this.overlay = props()?.overlay;
-    const machine = spaces().find(s => s.active)?.machine;
+    const target = spaces().find(s => s.id === props()?.space);
+    const machine = (target ?? spaces().find(s => s.active))?.machine;
     this.agents = readCachedAgents(shared(KNOWN), machine);
     this.failed = false;
     this.handle = cx.focus_handle();
@@ -89,7 +90,7 @@ export default class NewMenu extends View {
   }
   render() {
     const t = theme();
-    const space = spaces().find(s => s.active);
+    const space = spaces().find(s => s.id === props()?.space) ?? spaces().find(s => s.active);
     const startAgent = agent => run("tab.new", { space: space?.id, argv: agent.run });
     const { installed, choices, statusText } = selectAgentChoices(this.agents, this.failed);
     const { menuHeight } = computeNewMenuHeight(choices.length, Boolean(statusText));

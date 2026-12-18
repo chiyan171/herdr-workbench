@@ -1,8 +1,9 @@
 // Pure, zero-dependency Agents sorting & grouping core (runs in QuickJS and Node property tests).
-// Supports 3 modes:
-//   - "priority":       Global priority sections (Needs you > Done > Working > Idle)
-//   - "grouped":        Grouped by space (preserving stable space & tab/pane order)
-//   - "space-priority": Grouped by space (stable outer space order), sorted by priority inside each space
+// Supports 4 modes:
+//   - "priority":        Global priority sections (Needs you > Done > Working > Idle)
+//   - "grouped":         Grouped by space (outer spaces sorted by priority, same tier keeps original order; inner agents sorted by priority; flat rows)
+//   - "space-priority":  Grouped by space (outer spaces sorted by priority, same tier keeps original order; inner agents sorted by priority with adaptive status sub-sections & default-folded Idle)
+//   - "active-priority": Priority sections filtered to active agents only (blocked > done > working; idle hidden)
 
 export const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 export const RANK_TO_STATUS = { 4: "blocked", 3: "done", 2: "working", 1: "idle" };
@@ -10,15 +11,18 @@ export const RANK_TO_STATUS = { 4: "blocked", 3: "done", 2: "working", 1: "idle"
 export const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
 export const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
 
+export const ACTIVE_SORT = "active-priority";
+
 export const SORTS = [
   { id: "priority", label: "Priority", icon: "mods/workspace-chrome/clock.svg" },
   { id: "grouped", label: "Grouped by space", icon: "mods/workspace-chrome/layers.svg" },
   { id: "space-priority", label: "Grouped by space · Priority", icon: "mods/mark-agents-unread/space-priority.svg" },
+  { id: ACTIVE_SORT, label: "Active · Priority", icon: "mods/mark-agents-unread/active.svg" },
 ];
 
 export function normalizeSortMode(raw) {
-  if (raw === "grouped" || raw === "space-priority" || raw === "priority") return raw;
-  return "priority";
+  if (raw === "grouped" || raw === "space-priority" || raw === "priority" || raw === ACTIVE_SORT) return raw;
+  return ACTIVE_SORT;
 }
 
 export function resolveSortMeta(raw) {
@@ -73,19 +77,22 @@ export function buildAgentGroups(list, {
   }
 
   const cmp = (a, b) => comparePriority(a, b, { rankOf, sinceOf, indexOf });
-  const pinned = deduped.filter((a) => a.pinned);
-  const rest = deduped.filter((a) => !a.pinned);
+  // Active-only view hides idle agents (including pinned idle ones); parents whose sub-agent is
+  // active stay through rankOf, which already rolls sub-agent urgency up.
+  const eligible = sortId === ACTIVE_SORT
+    ? deduped.filter((a) => (rankOf(a) || RANK.idle) >= RANK.working)
+    : deduped;
+  const pinned = eligible.filter((a) => a.pinned);
+  const rest = eligible.filter((a) => !a.pinned);
 
-  if (sortId === "priority" || sortId === "space-priority") {
-    pinned.sort(cmp);
-  }
+  pinned.sort(cmp);
 
   const groups = [];
   if (pinned.length > 0) {
     groups.push({ id: "pinned", label: "Pinned", status: null, idle: false, members: pinned });
   }
 
-  if (sortId === "priority") {
+  if (sortId === "priority" || sortId === ACTIVE_SORT) {
     const sortedRest = [...rest].sort(cmp);
     const byRank = new Map();
     for (let i = 0; i < sortedRest.length; i++) {
@@ -108,7 +115,10 @@ export function buildAgentGroups(list, {
     }
   } else {
     // Group strictly by space ID (which includes `<machine>/` for remote machines, separating same-named spaces).
+    // Both "grouped" and "space-priority" sort inner agents by priority and float more urgent spaces to the top
+    // (Needs you > Done > Working > Idle), preserving original space order within the same priority tier.
     const bySpace = new Map();
+    const spaceGroups = [];
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i];
       const spKey = String(a.space ?? "");
@@ -122,16 +132,29 @@ export function buildAgentGroups(list, {
           status: null,
           idle: false,
           members: [],
+          _origOrder: spaceGroups.length,
         };
         bySpace.set(id, g);
-        groups.push(g);
+        spaceGroups.push(g);
       }
       g.members.push(a);
     }
-    if (sortId === "space-priority") {
-      for (const g of bySpace.values()) {
-        g.members.sort(cmp);
+    for (let i = 0; i < spaceGroups.length; i++) {
+      const g = spaceGroups[i];
+      g.members.sort(cmp);
+      let maxRank = 0;
+      for (let j = 0; j < g.members.length; j++) {
+        const r = rankOf(g.members[j]) || RANK.idle;
+        if (r > maxRank) maxRank = r;
       }
+      g._sortRank = maxRank;
+    }
+    spaceGroups.sort((a, b) => (b._sortRank - a._sortRank) || (a._origOrder - b._origOrder));
+    for (let i = 0; i < spaceGroups.length; i++) {
+      const g = spaceGroups[i];
+      delete g._origOrder;
+      delete g._sortRank;
+      groups.push(g);
     }
   }
 
@@ -161,6 +184,7 @@ export function buildAgentGroups(list, {
             status: st,
             label: SECTION[r] ?? SECTION[RANK.idle],
             idle: r === RANK.idle,
+            defaultFolded: r === RANK.idle,
             members: [],
           };
           subMap.set(subId, sub);
@@ -181,9 +205,51 @@ export function buildAgentGroups(list, {
     // Adaptive rule (Option 1): show status sub-section headers inside a space ONLY when the space
     // has at least one active agent (blocked/done/working); all-idle spaces stay clean with a header summary.
     g.showSubSections = Boolean(subMap && g.hasActive);
+    // In `space-priority`, all-idle spaces collapse by default so active spaces (Needs you / Done / Working)
+    // stand out immediately; the moment any agent in the space becomes active, `defaultFolded` flips false.
+    g.defaultFolded = Boolean(subMap && !g.hasActive);
   }
 
   return { mode: sortId, groups, orderedAgents, agentOrder };
+}
+
+/**
+ * Determine whether a group or status sub-section is currently expanded.
+ * - Priority mode's top-level Idle section (`item.idle && !item.defaultFolded`): controlled by persisted `idleOpen`.
+ * - Default-folded items in `space-priority` (`Idle` sub-sections and all-idle spaces): collapsed by default,
+ *   expanded only when explicitly present in `idleExpandedSet`.
+ * - Everything else (Pinned, active spaces, `Needs you` / `Done` / `Working`): expanded by default,
+ *   collapsed only when explicitly present in `foldedSet`.
+ */
+export function isSectionOpen(item, { foldedSet, idleExpandedSet, idleOpen = false } = {}) {
+  if (!item) return false;
+  if (item.idle && !item.defaultFolded) return Boolean(idleOpen);
+  if (item.defaultFolded) return Boolean(idleExpandedSet?.has?.(item.id));
+  return !foldedSet?.has?.(item.id);
+}
+
+/**
+ * Toggle a section's open/folded state in place, keeping `foldedSet` and `idleExpandedSet`
+ * mutually consistent across dynamic active <-> all-idle transitions.
+ */
+export function toggleSectionOpen(item, { foldedSet, idleExpandedSet, idleOpen = false } = {}) {
+  const open = isSectionOpen(item, { foldedSet, idleExpandedSet, idleOpen });
+  if (item.idle && !item.defaultFolded) {
+    return { open: !open, persistIdleOpen: !open };
+  }
+  if (item.defaultFolded) {
+    if (open) idleExpandedSet?.delete?.(item.id);
+    else idleExpandedSet?.add?.(item.id);
+    foldedSet?.delete?.(item.id);
+  } else {
+    if (open) {
+      foldedSet?.add?.(item.id);
+      idleExpandedSet?.delete?.(item.id);
+    } else {
+      foldedSet?.delete?.(item.id);
+    }
+  }
+  return { open: !open, persistIdleOpen: null };
 }
 
 /**
@@ -203,27 +269,35 @@ export function resolveAutoUnfoldGroup(groups, focusedAddress, lastFocusedAddres
 
 /**
  * Resolve all folded ancestors (outer group + adaptive status sub-section) that must unfold
- * when focus transitions onto a hidden agent. Never fights manual folding when focus is unchanged.
+ * when focus transitions onto a hidden agent. Never fights manual folding when focus is unchanged,
+ * and never auto-unfolds default-folded Idle spaces or Idle sub-sections in `space-priority`.
  */
-export function resolveAutoUnfoldTargets(groups, focusedAddress, lastFocusedAddress, foldedSet, idleOpen) {
+export function resolveAutoUnfoldTargets(groups, focusedAddress, lastFocusedAddress, foldedSet, idleOpen, idleExpandedSet = null) {
   if (!focusedAddress || focusedAddress === lastFocusedAddress) return { unfoldIdle: false, unfoldIds: [] };
   let unfoldIdle = false;
   const unfoldIds = [];
   for (let i = 0; i < (groups?.length ?? 0); i++) {
     const g = groups[i];
     if (!g?.members?.some((a) => a.address === focusedAddress)) continue;
-    if (g.idle) {
-      if (!idleOpen) unfoldIdle = true;
-    } else if (foldedSet?.has?.(g.id)) {
-      unfoldIds.push(g.id);
-    }
+    if (g.defaultFolded) break;
+    let hiddenInsideDefaultFoldedSub = false;
     if (g.showSubSections && Array.isArray(g.subSections)) {
       for (let j = 0; j < g.subSections.length; j++) {
         const sub = g.subSections[j];
-        if (sub?.members?.some((a) => a.address === focusedAddress) && foldedSet?.has?.(sub.id)) {
+        if (!sub?.members?.some((a) => a.address === focusedAddress)) continue;
+        if (sub.defaultFolded && !idleExpandedSet?.has?.(sub.id)) {
+          hiddenInsideDefaultFoldedSub = true;
+        } else if (!sub.defaultFolded && foldedSet?.has?.(sub.id)) {
           unfoldIds.push(sub.id);
         }
+        break;
       }
+    }
+    if (hiddenInsideDefaultFoldedSub) break;
+    if (g.idle && !g.defaultFolded) {
+      if (!idleOpen) unfoldIdle = true;
+    } else if (foldedSet?.has?.(g.id)) {
+      unfoldIds.unshift(g.id);
     }
     break;
   }

@@ -12,6 +12,11 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const WEB_POLICIES = new Set(["builtin", "split", "external"]);
+const POWERTOOLS_LAYOUT = "herdr-powertools";
+const REPLACED_DEFAULT_KEYS = {
+  "cmd-shift-l": { from: "layout.switch", to: "spaces-sidebar.layout-locked" },
+  "cmd-n": { from: "space.new", to: "spaces-sidebar.new-space" },
+};
 const MANAGED_CONFIG_FILES = [
   "settings.json",
   "keys.json",
@@ -223,7 +228,11 @@ export function mergeKeys(existing, overlayKeys, { platform = "darwin" } = {}) {
     }
     const target = isPlainObject(out[scope]) ? { ...out[scope] } : {};
     for (const [combo, cmd] of Object.entries(bindings)) {
-      if (!Object.hasOwn(target, combo)) target[combo] = cmd;
+      // Default app shortcuts whose behavior the workbench now routes explicitly.
+      const replaced = REPLACED_DEFAULT_KEYS[combo];
+      if (replaced && target[combo] === replaced.from && cmd === replaced.to) {
+        target[combo] = cmd;
+      } else if (!Object.hasOwn(target, combo)) target[combo] = cmd;
     }
     out[scope] = target;
   }
@@ -2239,6 +2248,12 @@ export function mergeInstallConfigs({ targetDir, overlayDir, applyUiPreset = fal
   const nextWebPrefs = resolveInitialWebPrefs(existingWebPrefs, { hasTerminalBrowser });
   const webPrefsChanged = writeJsonAtomic(webPrefsPath, nextWebPrefs);
 
+  // The workbench mods are built on the Power Tools layout; keep the app on it.
+  const sharedPath = path.join(targetDir, "shared.json");
+  const existingShared = readJsonSafe(sharedPath, null);
+  const layoutChanged = !isPlainObject(existingShared) || existingShared.layout !== POWERTOOLS_LAYOUT;
+  if (layoutChanged) writeJsonAtomic(sharedPath, { ...(isPlainObject(existingShared) ? existingShared : {}), layout: POWERTOOLS_LAYOUT });
+
   const removedObsoleteMods = [];
   for (const modName of OBSOLETE_MODS) {
     const modDir = path.join(targetDir, "mods", modName);
@@ -2252,6 +2267,7 @@ export function mergeInstallConfigs({ targetDir, overlayDir, applyUiPreset = fal
     settingsChanged,
     keysChanged,
     webPrefsChanged,
+    layoutChanged,
     openPolicy: nextWebPrefs.openPolicy,
     removedObsoleteMods,
   };

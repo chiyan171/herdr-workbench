@@ -18,6 +18,7 @@ import * as opening from "./open.js";
 import * as external from "./external-apps.js";
 import * as stacks from "./stacks.js";
 import * as names from "./names.js";
+import { openTargetDialog } from "./target.js";
 import {
   PREFS_KEY, UNGROUPED_SENTINEL, normalizePrefs, resolveCreationMachine,
   setFocusedMachine, setMachineCustomGroup, togglePinMachine,
@@ -178,11 +179,11 @@ function rows(p, apps, adminer) {
         icon: "chevron-down",
         act: () => sendFoldCmd("only", { machine: mName }),
       },
-      { label: "新建 Space", icon: "plus", rule: true, act: () => run("space.new", { machine: mName ?? "" }) },
+      { label: "新建 Space…", icon: "plus", rule: true, act: () => openTargetDialog({ kind: "space", machine: mName }) },
       {
-        label: "新建 Folder",
+        label: "新建 Folder…",
         icon: "folder-plus",
-        act: () => naming({ title: mName ? `New folder on ${names.machine(mName)}` : "New folder", on: mName }),
+        act: () => openTargetDialog({ kind: "folder", machine: mName }),
       },
     ];
     if (!isLocal) {
@@ -257,8 +258,8 @@ function rows(p, apps, adminer) {
   });
   const flat = prefs.groupMode === "flat";
   return [
-    { label: "New folder", icon: "folder-plus", hint: names.machine(on) ?? "", act: () => naming({ title: on ? `New folder on ${names.machine(on)}` : "New folder", on }) },
-    { label: "New space", icon: "plus", hint: shortcut("space.new"), act: () => run("space.new", { machine: on ?? "" }) },
+    { label: "New folder…", icon: "folder-plus", hint: on ? (names.machine(on) ?? "") : "This computer", act: () => openTargetDialog({ kind: "folder", machine: on }) },
+    { label: "New space…", icon: "plus", hint: shortcut("space.new"), act: () => openTargetDialog({ kind: "space", machine: on }) },
     ...(prefs.focusedMachine ? [{
       label: "退出单机聚焦",
       icon: "layers",

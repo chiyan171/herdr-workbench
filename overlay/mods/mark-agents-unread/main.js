@@ -15,7 +15,7 @@ import { KEY as UNREAD, marks, toggle } from "./unread.js";
 import * as pins from "./pins.js";
 import * as alias from "./alias.js";
 import {
-  RANK, SORTS, buildAgentGroups, detectBackgroundFinishAddresses, isSpaceGroupedMode, resolveAutoUnfoldTargets, resolveSortMeta,
+  ACTIVE_SORT, RANK, SORTS, buildAgentGroups, detectBackgroundFinishAddresses, isSectionOpen, isSpaceGroupedMode, resolveAutoUnfoldTargets, resolveSortMeta, toggleSectionOpen,
 } from "./sort-core.js";
 
 const MOD = "mark-agents-unread";
@@ -117,7 +117,8 @@ export default class Agents extends View {
       this.other.init(cx);
       return;
     }
-    this.folded = new Set(); // groups folded this session (the Idle section is `idleOpen`)
+    this.folded = new Set(); // non-idle groups/sub-sections folded this session
+    this.idleExpanded = new Set(); // space-priority default-folded Idle spaces/sub-sections expanded this session
     // The Idle section starts folded and remembers whether it is open (as sheet-side).
     this.idleOpen = localStorage.getItem("idle.open") === "true";
     this.scroll = ScrollHandle.new();
@@ -136,6 +137,11 @@ export default class Agents extends View {
     this.writingPins = new Set(); // addresses whose pin this copy is writing now: one write per row
     // Background work: not in a check, which would leave the loop and the timer stranded.
     if (checking()) return;
+    // One-time default: the new active-only priority view; the previous three modes stay selectable.
+    if (shared("agents.sort.defaultActiveMigrated") !== true) {
+      setShared("agents.sort", ACTIVE_SORT);
+      setShared("agents.sort.defaultActiveMigrated", true);
+    }
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
@@ -453,7 +459,7 @@ export default class Agents extends View {
     list = list.filter((a) => a.pinned || !nested.has(a.address));
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
-    const byPriority = sort.id === "priority";
+    const byPriority = sort.id === "priority" || sort.id === ACTIVE_SORT;
     const bySpacePriority = sort.id === "space-priority";
     const groupedBySpace = isSpaceGroupedMode(sort.id);
     // A helper's done is its own row's news: it doesn't pull a working parent out of Working.
@@ -480,7 +486,7 @@ export default class Agents extends View {
     const isRestartScrollSuppressed = activeRestarts.size > 0 || now < this._suppressScrollUntil;
     const unfoldTargets = isRestartScrollSuppressed
       ? { unfoldIdle: false, unfoldIds: [] }
-      : resolveAutoUnfoldTargets(groups, focusedTopAddr, this._lastFocusedAddr, this.folded, this.idleOpen);
+      : resolveAutoUnfoldTargets(groups, focusedTopAddr, this._lastFocusedAddr, this.folded, this.idleOpen, this.idleExpanded);
     if (unfoldTargets.unfoldIdle) {
       this.idleOpen = true;
       localStorage.setItem("idle.open", "true");
@@ -696,14 +702,24 @@ export default class Agents extends View {
     //   Level 1: High-contrast semibold Scope header with left chevron + right active pill (or muted count)
     //   Level 2: Indented tree-rail status pill (Working/Done/Needs you/Idle) only when the Scope has active agents
     //   Level 3: Indented session rows along a continuous 1px vertical tree rail
-    const isOpen = (g) => (g.idle ? this.idleOpen : !this.folded.has(g.id));
-    const isSubOpen = (sub) => !this.folded.has(sub.id);
+    const foldCtx = { foldedSet: this.folded, idleExpandedSet: this.idleExpanded, idleOpen: this.idleOpen };
+    const isOpen = (g) => isSectionOpen(g, foldCtx);
+    const isSubOpen = (sub) => isSectionOpen(sub, foldCtx);
+    const toggleItem = (item) => {
+      const res = toggleSectionOpen(item, foldCtx);
+      if (res.persistIdleOpen !== null) {
+        this.idleOpen = res.persistIdleOpen;
+        localStorage.setItem("idle.open", String(this.idleOpen));
+      }
+    };
     const spaceSummary = (g) => {
       const c = g.statusCounts;
       if (!c) return null;
       if (!g.hasActive) {
         return c.idle > 0
-          ? div().flex_none().text_size(11).text_color(t.dim).child(String(c.idle))
+          ? h_flex().gap(4).flex_none().items_center().text_size(11).text_color(t.dim)
+            .child(div().size(5.5).flex_none().rounded_full().border(1.3).border_color(t.dim))
+            .child(String(c.idle))
           : null;
       }
       const items = [];
@@ -726,15 +742,16 @@ export default class Agents extends View {
       }
       return items.length ? h_flex().gap(5).flex_none().items_center().children(items) : null;
     };
-    const header = (g, isFirstSpace = false) => {
+    const header = (g, isFirstSpace = false, compactTop = false) => {
       const open = isOpen(g);
       const top = g.topStatus;
       const showSpaceTree = bySpacePriority && g.id !== "pinned";
       const summary = showSpaceTree ? spaceSummary(g) : null;
       if (showSpaceTree) {
+        const quietIdle = !g.hasActive && !open;
         return h_flex()
           .id(g.id)
-          .mt(isFirstSpace ? 4 : 6)
+          .mt(isFirstSpace ? 4 : compactTop ? 1 : 6)
           .h(28)
           .pl(6)
           .pr(10)
@@ -743,12 +760,11 @@ export default class Agents extends View {
           .items_center()
           .rounded(7)
           .text_size(12)
-          .text_color(t.foreground)
-          .hover((s) => s.bg(t.hover))
+          .text_color(quietIdle ? t.muted : t.foreground)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .cursor_pointer()
           .on_click((_e, cx) => {
-            if (open) this.folded.add(g.id);
-            else this.folded.delete(g.id);
+            toggleItem(g);
             cx.notify();
           })
           .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
@@ -771,11 +787,7 @@ export default class Agents extends View {
         .hover((s) => s.bg(t.hover))
         .cursor_pointer()
         .on_click((_e, cx) => {
-          if (g.idle) {
-            this.idleOpen = !open;
-            localStorage.setItem("idle.open", String(this.idleOpen));
-          } else if (open) this.folded.add(g.id);
-          else this.folded.delete(g.id);
+          toggleItem(g);
           cx.notify();
         })
         .child(div().flex_1())
@@ -809,8 +821,7 @@ export default class Agents extends View {
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => {
-          if (open) this.folded.add(sub.id);
-          else this.folded.delete(sub.id);
+          toggleItem(sub);
           cx.notify();
         })
         .child(h_flex()
@@ -840,15 +851,22 @@ export default class Agents extends View {
     } else {
       rows = [];
       let spaceIndex = 0;
+      let prevSpaceOpen = false;
       for (const g of groups) {
         const showSpaceTree = bySpacePriority && g.id !== "pinned";
         const isFirstSpace = showSpaceTree && spaceIndex === 0;
-        if (showSpaceTree && spaceIndex > 0) {
+        const open = isOpen(g);
+        const showDivider = showSpaceTree && spaceIndex > 0 && (prevSpaceOpen || open);
+        if (showDivider) {
           rows.push(div().mx(6).mt(6).h(1).flex_none().bg(tint(t.dim, "1A")));
         }
-        if (showSpaceTree) spaceIndex++;
-        rows.push(header(g, isFirstSpace));
-        if (!isOpen(g)) continue;
+        const compactTop = showSpaceTree && spaceIndex > 0 && !showDivider;
+        if (showSpaceTree) {
+          spaceIndex++;
+          prevSpaceOpen = open;
+        }
+        rows.push(header(g, isFirstSpace, compactTop));
+        if (!open) continue;
         if (g.showSubSections) {
           for (const sub of g.subSections) {
             rows.push(subHeader(sub));
@@ -875,6 +893,7 @@ export default class Agents extends View {
 
     // Sheet-side's heading: "Agents 12", and grouped by space (no "Needs you" group then), how many need you.
     const needs = byPriority ? 0 : raw.filter((a) => a.status === "blocked").length;
+    const shownCount = sort.id === ACTIVE_SORT ? list.length : raw.length;
     const heading = h_flex()
       .h(30)
       .flex_none()
@@ -887,7 +906,7 @@ export default class Agents extends View {
       .font_medium()
       .text_color(t.dim)
       .child(h_flex().gap(6).items_center().child("Agents")
-        .when(raw.length > 0, (el) => el.child(div().text_color(t.dim).opacity(0.8).child(String(raw.length))))
+        .when(raw.length > 0, (el) => el.child(div().text_color(t.dim).opacity(0.8).child(String(shownCount))))
         .when(needs > 0, (el) => el.child(div().text_color(t.blocked).child(`${needs} ${needs === 1 ? "needs" : "need"} you`))))
       .child(h_flex()
         .id("ag-sort")

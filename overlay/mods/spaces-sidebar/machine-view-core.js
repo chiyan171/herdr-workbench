@@ -267,6 +267,26 @@ export function toggleFoldGroup(prefs, groupId) {
   return next;
 }
 
+// Fold/unfold every host/custom group and its idle drawer together with the global Spaces control.
+export function setAllGroupFold(prefs, groupIds = [], folded = true) {
+  const next = normalizePrefs(prefs);
+  const ids = [...new Set([...(groupIds ?? []), ...next.foldedGroupIds])].filter((id) => typeof id === "string" && id);
+  next.foldedGroupIds = folded ? ids : [];
+  const groupIdleOpen = { ...next.groupIdleOpen };
+  for (const id of ids) groupIdleOpen[id] = !folded;
+  next.groupIdleOpen = groupIdleOpen;
+  next.idleDrawerOpen = !folded;
+  return next;
+}
+
+export function allGroupsFolded(prefs, groupIds = []) {
+  const p = normalizePrefs(prefs);
+  const ids = [...new Set([...(groupIds ?? []), ...p.foldedGroupIds])].filter((id) => typeof id === "string" && id);
+  if (!ids.every((id) => p.foldedGroupIds.includes(id))) return false;
+  if (p.idleDrawerOpen) return false;
+  return ids.every((id) => !p.groupIdleOpen[id]);
+}
+
 /**
  * Derive a clean human label for an auto host group:
  * - User custom label wins (`groupLabels[groupId]`).

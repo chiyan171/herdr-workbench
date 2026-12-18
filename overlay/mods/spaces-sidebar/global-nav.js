@@ -9,7 +9,7 @@ export const GLOBAL_NAV_SPECS = [
     mod: "session-manager",
     tabName: "Sessions",
     toggleWideCmd: "tabs-names.toggle-sessions-tab",
-    togglePanelCmd: "tabs-names.toggle-sessions",
+    togglePanelCmd: "tabs-names.toggle-sidebar-sessions",
   },
   {
     id: "prompts",
@@ -18,7 +18,7 @@ export const GLOBAL_NAV_SPECS = [
     mod: "prompt-manager",
     tabName: "Prompts",
     toggleWideCmd: "tabs-names.toggle-prompts-tab",
-    togglePanelCmd: "tabs-names.toggle-prompts",
+    togglePanelCmd: "tabs-names.toggle-sidebar-prompts",
   },
   {
     id: "scheduler",
@@ -27,7 +27,7 @@ export const GLOBAL_NAV_SPECS = [
     mod: "scheduler",
     tabName: "Scheduler",
     toggleWideCmd: "tabs-names.toggle-scheduler-tab",
-    togglePanelCmd: "tabs-names.toggle-scheduler",
+    togglePanelCmd: "tabs-names.toggle-sidebar-scheduler",
   },
 ];
 
@@ -101,12 +101,12 @@ export function resolveGlobalNavItems({ root, activeSpace, allPanes = [], toolTa
     const bgOpen = Boolean(wideTabId && !wideActive);
     const active = panelOn || wideActive;
     const tip = wideActive
-      ? `${spec.label} · 宽屏打开中（左键关闭返回终端 · 右键切右侧边栏）`
+      ? `${spec.label} · 宽屏打开中（左键切回右侧边栏 · 右键关闭返回终端）`
       : panelOn
-        ? `${spec.label} · 右侧边栏打开中（左键关闭）`
+        ? `${spec.label} · 右侧边栏打开中（左键关闭 · 右键宽屏工作台）`
         : bgOpen
-          ? `${spec.label} · 左键切换至已打开的宽屏标签 · 右键右侧边栏`
-          : `${spec.label} · 左键宽屏工作台 · 右键右侧边栏`;
+          ? `${spec.label} · 左键打开右侧边栏 · 右键切换至宽屏标签`
+          : `${spec.label} · 左键右侧边栏 · 右键宽屏工作台`;
     items.push({ ...spec, panelOn, wideTabId, wideActive, bgOpen, active, tip });
   }
   return items;
@@ -114,7 +114,6 @@ export function resolveGlobalNavItems({ root, activeSpace, allPanes = [], toolTa
 
 export function resolveGlobalNavCommand(item, button = "left") {
   if (!item) return null;
-  if (button === "right") return item.togglePanelCmd;
-  if (item.panelOn) return item.togglePanelCmd;
-  return item.toggleWideCmd;
+  // Left = sidebar drawer (the default). Right keeps the explicit wide-workspace path.
+  return button === "right" ? item.toggleWideCmd : item.togglePanelCmd;
 }

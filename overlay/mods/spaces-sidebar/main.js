@@ -18,9 +18,13 @@
 // opened the palette: Cmd+Shift+P and the status bar do that),
 // and the layout's Space marks option (a color dot, or the lettered square; letters without it).
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import { visibleAgents } from "./agent-state.js";
+import {
+  AGENT_FOLD_KEY, AGENT_VISIBLE_LIMIT, agentLabel, isSpaceAgentsFolded,
+  setAgentFold, setAllAgentFold, sortSpaceAgents, spaceAgentView,
+} from "./space-agents.js";
 import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, layoutOptions, props, home, nextCommand, notify, checking } from "herdr";
 import * as model from "./model.js";
 import * as opening from "./open.js";
@@ -28,13 +32,16 @@ import * as external from "./external-apps.js";
 import * as stacks from "./stacks.js";
 import Menu, { naming, openMenu } from "./menu.js";
 import Naming from "./naming.js";
+import TargetPicker, { openTargetDialog } from "./target.js";
 import * as names from "./names.js";
+import * as alias from "./alias.js";
 import { PALETTE, DEFAULT_COLOR, lettersOn, markFill } from "./colors.js";
 import { computeGlobalNavMode, resolveGlobalNavItems, resolveGlobalNavCommand } from "./global-nav.js";
+import { resolveCreateRequest } from "./create-target-core.js";
 import {
-  PREFS_KEY, buildMachineView, canonPrefs, isMachineRowFolded, maxUrgencyStatus, migrateMachineIdentity,
+  PREFS_KEY, allGroupsFolded, buildMachineView, canonPrefs, isMachineRowFolded, maxUrgencyStatus, migrateMachineIdentity,
   normalizePrefs, reconcilePrefsWithMachines, resolveCreationMachine, resolveEscapeAction,
-  resolveFocusSyncOnSpaceChange, setFocusedMachine, stableMachineKey, toggleFoldGroup, togglePinMachine,
+  resolveFocusSyncOnSpaceChange, setAllGroupFold, setFocusedMachine, stableMachineKey, toggleFoldGroup, togglePinMachine,
 } from "./machine-view-core.js";
 
 const MOD = "spaces-sidebar";
@@ -181,7 +188,7 @@ export default class Spaces extends View {
   init(_props, cx) {
     // Opened by itself as a popup or a dialog: the menu, the naming prompt.
     const p = props();
-    const Other = p?.menu ? Menu : p?.naming ? Naming : null;
+    const Other = p?.menu ? Menu : p?.naming ? Naming : p?.createTarget ? TargetPicker : null;
     if (Other) {
       this.other = new Other();
       this.other.init(cx);
@@ -225,7 +232,9 @@ export default class Spaces extends View {
     this.stackMap = {}; // space -> its stacks, as last drawn
     this.acting = {}; // stack id -> "starting" | "stopping", while that runs
     this.hot = null; // "<space>:<stack|dev>": the stack button the pointer is on
-    this.hotFolder = null; // the folder whose header the pointer is on: its + shows
+    this.scrollHoldUntil = 0; // local fold/expand changes keep the scroll anchor instead of re-revealing active
+    this.foldMachineNames = []; // every machine row currently in the Spaces tree (null = local)
+    this.foldGroupIds = []; // host/custom group ids visible in the current machine view
     this.hotMachine = null; // stable key of hovered machine row (shows quick Focus/Pin/+)
     this.searchOpen = false;
     this.searchQuery = "";
@@ -664,7 +673,9 @@ export default class Spaces extends View {
 
   // Key commands, e.g. "cmd-shift-n": "spaces-sidebar.new-folder" in keys.json.
   command(name) {
-    if (name === "new-folder") naming({ title: "New folder", on: here() });
+    if (name === "new-folder") openTargetDialog({ kind: "folder", machine: here() });
+    else if (name === "new-space") openTargetDialog({ kind: "space", machine: here() });
+    else if (name === "layout-locked") notify({ title: "Layout locked", message: "Herdr stays on the Power Tools layout.", level: "info" });
     else if (name === "fold-all" || name === "unfold-all") this.change((m) => model.folders(m).forEach((f) => model.setFolded(m, f.id, name === "fold-all")));
   }
 
@@ -876,6 +887,9 @@ export default class Spaces extends View {
         const last = j === rows.length - 1;
         const at = { node: n.r.w.id, kids: n.kids.map((k) => k.w.id), folder: f?.id ?? null, first: j === 0, last, closes: closes && last, extraIndent };
         out.push({ el: collapsed ? this.compact(r, t) : this.row(r, t, at), reveal: r.w.active });
+        if (!collapsed) {
+          for (const el of this.agentRows(r.w, t, at)) out.push({ el, reveal: false });
+        }
       });
     };
     for (const e of top) {
@@ -1179,6 +1193,8 @@ export default class Spaces extends View {
           if (text.includes(q)) matchSet.add(s.id);
         }
       }
+      this.foldMachineNames = [];
+      this.foldGroupIds = [];
       const all = this.section(top, t, collapsed, undefined, matchSet, 0);
       if (loadingFn(null) && !all.length) return { items: [loadingRowFn(null)], view: null };
       this.activeAt = all.findIndex((p) => p.reveal);
@@ -1268,6 +1284,10 @@ export default class Spaces extends View {
       this._frozenPlan = view;
     }
 
+    this.foldMachineNames = machineNames;
+    this.foldGroupIds = [...view.activeEntries, ...view.globalIdleEntries]
+      .filter((entry) => entry.kind === "group")
+      .map((entry) => entry.id);
     const ctx = { top, t, collapsed, searching: view.searching, loadingFn, loadingRowFn, prefs };
     const items = [];
     const appendEntry = (entry) => {
@@ -1392,14 +1412,16 @@ export default class Spaces extends View {
     });
   }
 
-  // The folder header's +: a new space in that machine's home folder, filed straight into the folder.
+  // Creates a space on the chosen machine (home folder) and files it into the chosen folder.
   // Through `herdr-app do`, which says the new space's id (`run()` says nothing), so the space filed is
-  // the one made here, not whichever new space shows up next. The folder unfolds so it is seen.
-  newSpaceIn(f, cx) {
-    this.change((m) => model.setFolded(m, f.id, false));
+  // the one made here, not whichever new space shows up next. The target machine and folder unfold so it is seen.
+  newSpaceTarget({ machine = null, folderId = null }, cx) {
+    const on = machine ?? null;
+    this.folded.delete(on);
+    localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+    if (folderId) this.change((m) => model.setFolded(m, folderId, false));
     cx.spawn(async (cx) => {
       try {
-        const on = f.on ?? null;
         const dir = on
           ? (await exec("sh", ["-c", 'printf %s "$HOME"'], { on, timeout: 15000 })).stdout.trim()
           : home();
@@ -1410,12 +1432,15 @@ export default class Spaces extends View {
         if (!said?.space) throw new Error(said?.error || r.stderr.trim() || "no space was made");
         // A space on another machine is known by "<machine>/<id>" here.
         const id = on && model.machineOf(said.space) === null ? `${on}/${said.space}` : said.space;
-        this.change((m) => model.moveSpace(m, id, { folder: f.id }));
+        if (folderId) this.change((m) => model.moveSpace(m, id, { folder: folderId }));
       } catch (e) {
         notify({ title: "New space failed", body: String(e?.message ?? e), level: "error" });
       }
       cx.notify();
     });
+  }
+  newSpaceIn(f, cx) {
+    this.newSpaceTarget({ machine: f.on ?? null, folderId: f.id }, cx);
   }
 
   // A folder's header: click folds, drag reorders it, a space dropped on it goes in (on its top
@@ -1480,16 +1505,12 @@ export default class Spaces extends View {
       })
       .on_mouse_up("left", (_e, cx) => this.release(cx, (d) => { if (d.kind === "folder" && d.id === f.id) toggle(); }))
       .on_mouse_down("right", open)
-      .on_hover((hovered, cx) => {
-        const next = hovered ? f.id : this.hotFolder === f.id ? null : this.hotFolder;
-        if (next !== this.hotFolder) { this.hotFolder = next; cx.notify(); }
-      })
       .child(h_flex().size(18).flex_none().items_center().justify_center()
         .child(svg("mods/workspace-chrome/folder.svg").size(14).flex_none().text_color(active ? t.muted : t.dim)))
       .child(div().flex_1().min_w(0).truncate().font_medium().child(label))
       .when(Boolean(urgent), (el) => el.child(div().flex_none().text_color(tone(t, urgent)).child(glyph(urgent))))
       .when(f.folded && inside.length > 0, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(String(inside.length))))
-      .when(this.hotFolder === f.id && !d, (el) => el.child(h_flex()
+      .child(h_flex()
         .id(`folder-new-${f.id}`)
         .size(18)
         .mx(-3)
@@ -1503,7 +1524,7 @@ export default class Spaces extends View {
         // Its own press: the row's would begin a drag, and the release would fold the folder.
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.newSpaceIn(f, cx); })
-        .child(svg("mods/workspace-chrome/plus.svg").size(12))))
+        .child(svg("mods/workspace-chrome/plus.svg").size(12)))
       .child(svg(`mods/workspace-chrome/chevron-${f.folded ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim));
   }
 
@@ -1552,6 +1573,129 @@ export default class Spaces extends View {
       .on_mouse_down("right", () => this.menu("root"));
   }
 
+  // Agents of a space under its row: priority order blocked > done > working > idle.
+  // Folded groups default to active spaces open and all-idle spaces folded; long groups cap at 5 rows.
+  agentRows(w, t, at) {
+    const mine = this.agentsBySpace?.get(w.id) ?? [];
+    if (!mine.length) return [];
+    const inset = (at.extraIndent || 0) + (at.folder ? INDENT : 0);
+    const store = shared(AGENT_FOLD_KEY);
+    const view = spaceAgentView(store, w.id, mine);
+    if (view.folded) return [];
+    const rows = view.visible.map((a) => {
+      const label = agentLabel(a);
+      const shown = names.hidden() ? alias.label(label, a.program?.name) : label;
+      const idle = a.status === "idle";
+      const platform = String(a.program?.name ?? a.program?.key ?? "").trim();
+      return h_flex()
+        .id(`space-agent-${a.address}`)
+        .h(24)
+        .flex_none()
+        .pl(8 + inset + 27)
+        .pr(8)
+        .gap(7)
+        .items_center()
+        .rounded(6)
+        .when(a.focused, (el) => el.bg(t.selected))
+        .when(!a.focused, (el) => el.hover((s) => s.bg(t.hover)))
+        .cursor_pointer()
+        .tooltip([names.space(w.name), shown, platform].filter(Boolean).join(" · "))
+        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          openOverlay({ mod: "mark-agents-unread", kind: "popup", width: 248, props: { menu: { address: a.address } } });
+        })
+        .child(this.agentMark(t, a))
+        .child(this.agentPlatform(a, t))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(idle ? t.muted : t.foreground).child(shown));
+    });
+    if (view.hidden > 0) {
+      rows.push(h_flex()
+        .id(`space-agent-more-${w.id}`)
+        .h(22)
+        .flex_none()
+        .pl(8 + inset + 27)
+        .pr(8)
+        .gap(5)
+        .items_center()
+        .rounded(6)
+        .cursor_pointer()
+        .text_size(11.5)
+        .text_color(t.dim)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(`Show all ${mine.length} agents in ${names.space(w.name)}`)
+        .on_click((_e, cx) => {
+          this.scrollHoldUntil = Date.now() + 250;
+          setShared(AGENT_FOLD_KEY, setAgentFold(shared(AGENT_FOLD_KEY), w.id, { showAll: true }));
+          cx.notify();
+        })
+        .child(svg("mods/workspace-chrome/chevron-down.svg").size(10).flex_none())
+        .child(`Show ${view.hidden} more`));
+    } else if (view.showAll && mine.length > AGENT_VISIBLE_LIMIT) {
+      rows.push(h_flex()
+        .id(`space-agent-less-${w.id}`)
+        .h(22)
+        .flex_none()
+        .pl(8 + inset + 27)
+        .pr(8)
+        .gap(5)
+        .items_center()
+        .rounded(6)
+        .cursor_pointer()
+        .text_size(11.5)
+        .text_color(t.dim)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(`Show fewer agents in ${names.space(w.name)}`)
+        .on_click((_e, cx) => {
+          this.scrollHoldUntil = Date.now() + 250;
+          setShared(AGENT_FOLD_KEY, setAgentFold(shared(AGENT_FOLD_KEY), w.id, { showAll: false }));
+          cx.notify();
+        })
+        .child(svg("mods/workspace-chrome/chevron-right.svg").size(10).flex_none())
+        .child("Show less"));
+    }
+    return rows;
+  }
+
+  // Platform icon beside each agent row, with the program name in the tooltip (and a letter fallback).
+  agentPlatform(a, t) {
+    const p = a?.program;
+    const name = String(p?.name ?? p?.key ?? "").trim();
+    if (!p?.icon && !name) return div().w(12).flex_none();
+    const glyph = p?.icon
+      ? (p.tint ? svg(p.icon).size(12).flex_none().text_color(t.muted) : image(p.icon).w(12).h(12).flex_none())
+      : div().text_size(9).font_semibold().text_color(t.dim).child(name.slice(0, 1).toUpperCase());
+    return h_flex().size(14).flex_none().items_center().justify_center()
+      .when(Boolean(name), (el) => el.tooltip(name))
+      .child(glyph);
+  }
+
+  agentFoldButton(w, t, folded, label) {
+    return h_flex()
+      .id(`space-fold-${w.id}`)
+      .size(18)
+      .flex_none()
+      .rounded(4)
+      .items_center()
+      .justify_center()
+      .text_color(t.dim)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(folded ? `Expand agents in ${label}` : `Collapse agents in ${label}`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); this.toggleAgentFold(w.id, cx); })
+      .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none());
+  }
+
+  agentMark(t, a) {
+    if (a.status === "blocked") return h_flex().h(16).px(4).flex_none().items_center().justify_center().rounded(4)
+      .bg(tint(t.blocked, "26")).text_size(9.5).font_semibold().text_color(t.blocked).child("!");
+    const slot = h_flex().w(14).flex_none().items_center().justify_center();
+    if (a.status === "working") return slot.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900));
+    const dot = div().size(6).rounded_full();
+    if (a.status === "idle") return slot.child(dot.border(1.5).border_color(t.idle ?? t.dim));
+    return slot.child(dot.bg(t.done));
+  }
+
   // `at`: the row's place. { node: the space it's drawn under (itself, or its repo's for a worktree
   // row), kids: the worktree spaces under that one, folder, first/last: of its node's rows,
   // closes: the last row of its folder }.
@@ -1563,11 +1707,13 @@ export default class Spaces extends View {
     const letters = lettersOn();
     const fill = markFill(t, (shared("space.colors") ?? {})[w.id], letters);
     const own = this.stackMap[w.id] ?? [];
-    const mine = this.visibleAgents.filter((a) => a.space === w.id);
+    const mine = this.agentsBySpace?.get(w.id) ?? [];
     const sessions = mine.length;
-    // An idle agent marked unread in the agents list (mark-agents-unread) counts as done here too.
-    const unread = shared("agents.unread") ?? {};
-    const urgent = ["blocked", "done", "working"].find((st) => mine.some((a) => (a.status === "idle" && unread[a.address] ? "done" : a.status) === st)) ?? "idle";
+    // An idle agent marked unread was already turned into done by sortSpaceAgents.
+    const urgent = ["blocked", "done", "working"].find((st) => mine.some((a) => a.status === st)) ?? "idle";
+    const store = shared(AGENT_FOLD_KEY);
+    const agentsFolded = isSpaceAgentsFolded(store, w.id, mine);
+    const childFocused = !agentsFolded && mine.some((a) => a.focused);
     const label = names.space(w.name); // hide names
     // With dots, a leading emoji is the mark and leaves the name (as sheet-side).
     const emoji = !letters && !tree ? EMOJI.exec(label)?.[0] : null;
@@ -1581,7 +1727,9 @@ export default class Spaces extends View {
       .flex_none()
       .justify_center()
       .rounded(7)
-      .when(on, (el) => el.bg(t.selected))
+      // The focused child row owns the strong selection; its parent space only gets a quiet active tint.
+      .when(on && !childFocused, (el) => el.bg(t.selected))
+      .when(on && childFocused, (el) => el.bg(t.raised))
       .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
       .when(Boolean(o) && d?.kind === "space" && d.id === at.node, (el) => el.opacity(0.5))
       .when(aimed && o.pos === "before" && at.first, (el) => el.child(this.line(t, "top", inset)))
@@ -1610,7 +1758,8 @@ export default class Spaces extends View {
       .on_mouse_up("left", (_e, cx) => this.release(cx, (d) => {
         if (d.row === w.id) {
           if (this.searchOpen) this.searchSelectedSpace = true;
-          run("space.select", { id: w.id });
+          if (sessions > 0) this.toggleAgentFold(w.id, cx);
+          else run("space.select", { id: w.id });
         }
       }))
       .on_mouse_down("right", () => this.menu("space", { id: w.id, git: g ? (g.linked ? "linked" : "main") : null, folder: g?.top || w.folder || null, branch: g?.branch || null, nested: Boolean(tree), kids: tree ? [] : at.kids, open: this.project(w, g), stacks: own.map((s) => ({ ...s, acting: this.acting[s.id] ?? null })), on: w.machine ?? null, local: !w.machine }))
@@ -1628,7 +1777,25 @@ export default class Spaces extends View {
           .child(g ? this.gitTail(g, tree, w.name, t, w.id) : div().flex_1())
           // A dev container's stacks have a button of their own, after the project's.
           .when(own.some((s) => !s.dev), el => el.child(this.stackButton(w, own.filter((s) => !s.dev), t, "stack")))
-          .when(own.some((s) => s.dev), el => el.child(this.stackButton(w, own.filter((s) => s.dev), t, "dev"))),
+          .when(own.some((s) => s.dev), el => el.child(this.stackButton(w, own.filter((s) => s.dev), t, "dev")))
+          .child(h_flex()
+            .id(`space-new-agent-${w.id}`)
+            .size(18)
+            .mx(-3)
+            .flex_none()
+            .rounded(4)
+            .items_center()
+            .justify_center()
+            .text_color(t.dim)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(`New agent in ${label}`)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              openOverlay({ mod: "workbench-new-menu", kind: "popup", width: 250, props: { space: w.id } });
+            })
+            .child(svg("mods/workspace-chrome/plus.svg").size(12)))
+          .when(sessions > 0, el => el.child(this.agentFoldButton(w, t, agentsFolded, label))),
       );
   }
 
@@ -1767,10 +1934,49 @@ export default class Spaces extends View {
 
   // A heading button, as sheet-side draws them.
   button(t, id, glyph, label, action) {
+    const path = glyph.includes("/") ? glyph : `mods/workspace-chrome/${glyph}.svg`;
     return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(7)
       .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(label)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action)
-      .child(svg(`mods/workspace-chrome/${glyph}.svg`).size(15).flex_none());
+      .child(svg(path).size(15).flex_none());
+  }
+
+  allCollapsed() {
+    const folders = model.folders(model.load());
+    const groups = [...(this.agentsBySpace?.entries?.() ?? [])];
+    const machineNames = this.foldMachineNames ?? [];
+    const groupIds = this.foldGroupIds ?? [];
+    if (!folders.length && !groups.length && !machineNames.length && !groupIds.length) return false;
+    const store = shared(AGENT_FOLD_KEY);
+    return folders.every((f) => f.folded)
+      && groups.every(([id, list]) => isSpaceAgentsFolded(store, id, list))
+      && machineNames.every((m) => this.folded.has(m))
+      && allGroupsFolded(this.prefs(), groupIds);
+  }
+
+  toggleAgentFold(spaceId, cx) {
+    const mine = this.agentsBySpace?.get(spaceId) ?? [];
+    const store = shared(AGENT_FOLD_KEY);
+    const folded = isSpaceAgentsFolded(store, spaceId, mine);
+    this.scrollHoldUntil = Date.now() + 250;
+    setShared(AGENT_FOLD_KEY, setAgentFold(store, spaceId, { folded: !folded }));
+    cx.notify();
+  }
+
+  toggleAllFolded(cx) {
+    const collapse = !this.allCollapsed();
+    this.scrollHoldUntil = Date.now() + 250;
+    this.change((m) => model.folders(m).forEach((f) => model.setFolded(m, f.id, collapse)));
+    const ids = [...new Set([...spaces().map((s) => s.id), ...(this.agentsBySpace?.keys?.() ?? [])])];
+    setShared(AGENT_FOLD_KEY, setAllAgentFold(shared(AGENT_FOLD_KEY), ids, collapse));
+    // SSH side: host/custom groups, idle drawers and individual machine rows fold with the same button.
+    for (const m of this.foldMachineNames ?? []) {
+      if (collapse) this.folded.add(m);
+      else this.folded.delete(m);
+    }
+    localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+    this.savePrefs(setAllGroupFold(this.prefs(), this.foldGroupIds ?? [], collapse));
+    cx.notify();
   }
 
   // Global nav strip (会话 / Prompt / 定时) anchored at top of left sidebar (Codex-style):
@@ -1829,6 +2035,14 @@ export default class Spaces extends View {
   render(cx) {
     if (this.other) return this.other.render();
     this.visibleAgents = visibleAgents(agents(), terminals());
+    const unreadAgents = shared("agents.unread") ?? {};
+    const agentsBySpace = new Map();
+    for (const a of sortSpaceAgents(this.visibleAgents, unreadAgents)) {
+      if (!a?.space) continue;
+      const list = agentsBySpace.get(a.space);
+      if (list) list.push(a); else agentsBySpace.set(a.space, [a]);
+    }
+    this.agentsBySpace = agentsBySpace;
     // The tasks begun here first wait `cx.sleep(0)`: out of the draw, and still this sidebar. Not
     // `await null`: that continuation waits in the job queue every mod shares and can run under
     // another mod, which would then own what it makes (a localStorage write, a task).
@@ -1840,8 +2054,8 @@ export default class Spaces extends View {
         const request = shared(model.CREATE);
         if (!request) return;
         setShared(model.CREATE, null);
-        const f = model.folder(model.load(), request.folder);
-        if (f && Date.now() - request.at < 10000) this.newSpaceIn(f, cx);
+        const target = resolveCreateRequest(request, model.folders(model.load()));
+        if (target && Date.now() - request.at < 10000) this.newSpaceTarget(target, cx);
       });
     }
     // The menu left a project to open. Taken in a task: only one copy gets it.
@@ -1912,11 +2126,16 @@ export default class Spaces extends View {
     const navStrip = this.globalNav(t, sbWidth, root, sp);
     const { items: list, view } = this.grouped(t, collapsed);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
+    // Local fold/expand/overflow toggles change row indexes without changing where the user is looking.
     const active = activeSpaceObj?.id;
-    if (active !== this.revealed || this.activeAt !== this.revealedAt) {
+    const holdScroll = Date.now() < this.scrollHoldUntil;
+    if (this.scrollHoldUntil && !holdScroll) this.scrollHoldUntil = 0;
+    if (active !== this.revealed || (this.activeAt !== this.revealedAt && !holdScroll)) {
       this.revealed = active;
       this.revealedAt = this.activeAt;
       if (this.activeAt >= 0) this.scroll.scroll_to_item(this.activeAt);
+    } else if (this.activeAt !== this.revealedAt) {
+      this.revealedAt = this.activeAt;
     }
 
     const targetMachine = here();
@@ -1946,10 +2165,11 @@ export default class Spaces extends View {
         .when(collapsed, (el) => el.justify_center())
         .when(!collapsed, (el) => el
           .child(div().flex_1().child("Spaces"))
+          .child(this.button(t, "spaces-fold-toggle", this.allCollapsed() ? "mods/spaces-sidebar/expand-all.svg" : "mods/spaces-sidebar/collapse-all.svg", this.allCollapsed() ? "展开全部设备、文件夹与 Space" : "折叠全部设备、文件夹与 Space", (_e, cx) => this.toggleAllFolded(cx)))
           .child(this.button(t, "spaces-search-toggle", "search", this.searchOpen ? "关闭搜索 (Esc)" : "搜索设备、Space 或分支", (_e, cx) => this.openSearch(cx))
             .when(this.searchOpen, (b) => b.bg(t.selected).text_color(t.foreground)))
-          .child(this.button(t, "folder-new", "folder-plus", targetMachine ? `New folder on ${names.machine(targetMachine)}` : "New folder", () => naming({ title: targetMachine ? `New folder on ${names.machine(targetMachine)}` : "New folder", on: targetMachine }))))
-        .child(this.button(t, "space-new", "plus", targetMachine ? `New space on ${names.machine(targetMachine)}` : "New space", () => run("space.new", { machine: targetMachine ?? "" }))))
+          .child(this.button(t, "folder-new", "folder-plus", "New folder…", () => openTargetDialog({ kind: "folder", machine: targetMachine }))))
+        .child(this.button(t, "space-new", "plus", "New space…", () => openTargetDialog({ kind: "space", machine: targetMachine }))))
       .when(Boolean(focusedView), (el) => el.child(
         h_flex().id("spaces-focus-bar").h(26).flex_none().mx(8).mb(2).px(7).gap(6).items_center().rounded(7)
           .bg(t.raised).border_1().border_color(t.border).text_size(11)
@@ -1990,7 +2210,9 @@ export default class Spaces extends View {
         .on_size_change((size, cx) => {
           if (this._listSize?.width === size.width && this._listSize?.height === size.height) return;
           this._listSize = size;
-          if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); }
+          if (Date.now() >= this.scrollHoldUntil) {
+            if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); }
+          }
         })
         // A drag ends where the button goes up, or when the pointer leaves the list: a release
         // elsewhere never reaches it, and must not turn the next one here into a drop.

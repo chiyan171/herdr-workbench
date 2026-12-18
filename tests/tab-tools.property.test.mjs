@@ -528,10 +528,11 @@ test("TT16 [D1-SIDEBAR-NAV]: left sidebar global nav adapts across rail/compact/
       assert.equal(it.wideActive, expectWide && wideActive);
       assert.equal(it.bgOpen, expectWide && !wideActive);
       assert.equal(it.active, expectPanelOn || (expectWide && wideActive));
-      // Right click ALWAYS toggles right sidebar drawer
-      assert.equal(resolveGlobalNavCommand(it, "right"), it.togglePanelCmd);
-      // Left click closes sidebar if currently docked open, otherwise toggles wide workspace tab
-      assert.equal(resolveGlobalNavCommand(it, "left"), expectPanelOn ? it.togglePanelCmd : it.toggleWideCmd);
+      // Left click is the default: toggle the right sidebar drawer (closing it when open)
+      assert.equal(resolveGlobalNavCommand(it, "left"), it.togglePanelCmd);
+      assert.match(it.togglePanelCmd, /-sidebar-/);
+      // Right click opens/toggles the explicit wide workspace tab
+      assert.equal(resolveGlobalNavCommand(it, "right"), it.toggleWideCmd);
     }
   }
 });

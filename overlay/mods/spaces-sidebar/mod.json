@@ -13,6 +13,12 @@
       "words": "folder group"
     },
     {
+      "title": "New Space",
+      "command": "spaces-sidebar.new-space",
+      "group": "Spaces",
+      "words": "space new"
+    },
+    {
       "title": "Fold All Folders",
       "command": "spaces-sidebar.fold-all",
       "group": "Spaces",

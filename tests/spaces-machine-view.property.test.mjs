@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   UNGROUPED_SENTINEL,
+  allGroupsFolded,
   buildMachineView,
   defaultPrefs,
   deriveHostGroupLabel,
@@ -15,6 +16,7 @@ import {
   resolveCreationMachine,
   resolveEscapeAction,
   resolveFocusSyncOnSpaceChange,
+  setAllGroupFold,
   setFocusedMachine,
   setMachineCustomGroup,
   stableMachineKey,
@@ -273,4 +275,31 @@ test("MV5: custom groups, ungrouping, renaming, hide-names isolation, and 50-mac
   assert.match(mainSrc, /resolveCreationMachine/);
   assert.match(mainSrc, /spaces-search-toggle/);
   assert.match(mainSrc, /spaces-focus-bar/);
+});
+
+
+test("MV6: global fold controls SSH host groups, idle drawers and machine rows too", () => {
+  let prefs = defaultPrefs();
+  const ids = ["host:1012", "custom:gpu"];
+  prefs = setAllGroupFold(prefs, ids, true);
+  assert.deepEqual(prefs.foldedGroupIds.slice().sort(), ids.slice().sort());
+  assert.equal(prefs.idleDrawerOpen, false);
+  assert.equal(prefs.groupIdleOpen["host:1012"], false);
+  assert.equal(prefs.groupIdleOpen["custom:gpu"], false);
+  assert.equal(allGroupsFolded(prefs, ids), true);
+  assert.equal(allGroupsFolded(prefs, ["host:1012", "host:other"]), false);
+
+  const expanded = setAllGroupFold(prefs, [...ids, "host:other"], false);
+  assert.deepEqual(expanded.foldedGroupIds, []);
+  assert.equal(expanded.idleDrawerOpen, true);
+  assert.equal(expanded.groupIdleOpen["host:1012"], true);
+  assert.equal(expanded.groupIdleOpen["host:other"], true);
+  assert.equal(allGroupsFolded(expanded, ids), false);
+
+  const mainSrc = fs.readFileSync(path.join(REPO, "overlay/mods/spaces-sidebar/main.js"), "utf8");
+  assert.match(mainSrc, /this\.foldMachineNames/);
+  assert.match(mainSrc, /this\.foldGroupIds/);
+  assert.match(mainSrc, /localStorage\.setItem\("machines\.folded"/);
+  assert.match(mainSrc, /setAllGroupFold\(this\.prefs\(\), this\.foldGroupIds/);
+  assert.match(mainSrc, /allGroupsFolded\(this\.prefs\(\), groupIds\)/);
 });

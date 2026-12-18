@@ -91,14 +91,20 @@ export default class Tabs extends View {
             this.openToolTab("git", command === "open-git-tab" ? "open" : "toggle", cx);
           } else if (command === "toggle-sessions") {
             this.togglePanel("sessions", cx);
+          } else if (command === "toggle-sidebar-sessions") {
+            this.toggleSidebarPanel("sessions", cx);
           } else if (command === "toggle-sessions-tab" || command === "open-sessions-tab") {
             this.openToolTab("sessions", command === "open-sessions-tab" ? "open" : "toggle", cx);
           } else if (command === "toggle-prompts") {
             this.togglePanel("prompts", cx);
+          } else if (command === "toggle-sidebar-prompts") {
+            this.toggleSidebarPanel("prompts", cx);
           } else if (command === "toggle-prompts-tab" || command === "open-prompts-tab") {
             this.openToolTab("prompts", command === "open-prompts-tab" ? "open" : "toggle", cx);
           } else if (command === "toggle-scheduler") {
             this.togglePanel("scheduler", cx);
+          } else if (command === "toggle-sidebar-scheduler") {
+            this.toggleSidebarPanel("scheduler", cx);
           } else if (command === "toggle-scheduler-tab" || command === "open-scheduler-tab") {
             this.openToolTab("scheduler", command === "open-scheduler-tab" ? "open" : "toggle", cx);
           } else if (command === "toggle-browser") {
@@ -241,6 +247,25 @@ export default class Tabs extends View {
       run("tab.close", { id: wideTabId });
     }
     this.choosePanel(space, panelSlot, cx);
+  }
+
+  // Sidebar-first entry points (global nav 会话 / Prompt / 定时): open the right drawer by default.
+  // If that module is currently open as a wide tab, dock it back into the sidebar instead of
+  // leaving two copies visible; a second click closes the drawer.
+  toggleSidebarPanel(kind, cx) {
+    const panelSlot = tabTools.WIDE_KIND_TO_PANEL[kind];
+    const space = spaces().find(p => p.active);
+    if (!panelSlot || !space) return;
+    const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
+    if (!body) return;
+    if (shownPanel(panel, body) === panelSlot) {
+      this.choosePanel(space, null, cx);
+      return;
+    }
+    const panesByTab = tabTools.indexPanesByTab(panes());
+    const wideTabId = tabTools.findToolTab(kind, space, panesByTab, shared("herdr.fileTabs"), shared("herdr.toolTabs"));
+    if (wideTabId) this.dockToolToSidebar(kind, cx);
+    else this.choosePanel(space, panelSlot, cx);
   }
 
   // names: the toolbar and the Git shortcut use the same panel switch. Search opens

@@ -148,7 +148,7 @@ export default class SheetSide extends View {
   agentList(t, narrow) {
     const sortMode = shared("agents.sort");
     const grouped = groupedBySpace();
-    const sortLabel = sortMode === "space-priority" ? "Grouped by space · Priority" : grouped ? "Grouped by space" : "Priority";
+    const sortLabel = sortMode === "space-priority" ? "Grouped by space · Priority" : sortMode === "active-priority" ? "Active · Priority" : grouped ? "Grouped by space" : "Priority";
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
       `Sort agents: ${sortLabel}`,
       () => openOverlay({ mod: "mark-agents-unread", kind: "popup", width: 244, props: { sortMenu: true } }));
