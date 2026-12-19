@@ -19,6 +19,7 @@ import {
 } from "./sort-core.js";
 import { scrollLane } from "./scroll-lane.js";
 import { hostTint } from "./host.js";
+import { base, tidyTitle } from "./row-label.js";
 
 const MOD = "mark-agents-unread";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
@@ -548,11 +549,12 @@ export default class Agents extends View {
         .when(folded, (el) => el.child(String(subs.length)));
     };
 
-    // A row reads "space \u00b7 detail": the detail is a tab someone named or the
-    // agent's own title, never an automatic tab number unless two rows would
-    // otherwise read the same.
+    // A row's detail is a tab someone named or the agent's own title, never an automatic
+    // tab number unless two rows would otherwise read the same.
     // Read the pane snapshot once: every host read copies the whole list into JS.
-    const leads = leadPanes(panes());
+    const paneList = panes();
+    const leads = leadPanes(paneList);
+    const cwdOf = new Map(paneList.map((p) => [p.pane, p.cwd]));
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     const labels = new Map(list.map(a => {
       const tab = tabs.get(a.tab);
@@ -670,9 +672,15 @@ export default class Agents extends View {
           })
           .child(dot)
         : dot;
-      const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      // The session's title leads; where no space header above says it, its space follows in
+      // small muted type (row-label.js drops a title's tail that only repeats space or folder).
+      // A flat row with nothing but a tab number reads its space instead.
+      const scoped = full && Boolean(a.space_name) && more != null;
+      const own = more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const name = full && !scoped ? a.space_name || label(a) : tidyTitle(own, [a.space_name, base(cwdOf.get(a.pane))]);
       // Hide names: what the row says, made up.
-      const shownName = !hidden ? name : full && a.space_name ? alias.project(name) : alias.label(name, a.program?.name);
+      const shownName = !hidden ? name : full && !scoped && a.space_name ? alias.project(name) : alias.label(name, a.program?.name);
+      const shownScope = hidden ? alias.project(a.space_name || "") : a.space_name;
       const shownMore = hidden && more ? alias.label(more, a.program?.name) : more;
       const shownMachine = hidden && machine ? alias.machine(machine) : machine;
       const tip = [hidden ? alias.project(a.space_name || "") : a.space_name, shownMore, shownMachine].filter(Boolean).join(" · ");
@@ -698,11 +706,11 @@ export default class Agents extends View {
         // The icon folds the helpers too, unless one needs you.
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`).flex_none()
           .when(subs.length > 0 && !helpers.forced, el => el.on_click(toggleHelpers(a, helpers.folded))).child(pic)))
-        .child(h_flex().flex_1().min_w(0).items_center().gap(5)
-          .child(div().min_w(0).when(full && Boolean(more), (el) => el.max_w(130)).when(!full || !more, (el) => el.flex_1()).truncate().text_color(idle ? t.muted : t.foreground).child(shownName))
-          // One line, "space [host] · session": the host reads with the space it belongs to.
-          .when(Boolean(machine) && !underHeader, el => el.child(hostChip(machine, `host-${a.address}`)))
-          .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${shownMore}`))))
+        .child(h_flex().flex_1().min_w(0).items_center().gap(6)
+          .child(div().flex_1().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(shownName))
+          // One line, "title  space [host]": the title first, then what it belongs to, small and muted.
+          .when(scoped, el => el.child(div().flex_none().max_w(96).truncate().text_size(11).text_color(t.dim).child(shownScope)))
+          .when(Boolean(machine) && !underHeader, el => el.child(hostChip(machine, `host-${a.address}`))))
         .when((shared("agent-orchestrator.queue-counts")?.[a.address]?.count ?? 0) > 0, el => {
           const qc = shared("agent-orchestrator.queue-counts")[a.address];
           return el.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10)

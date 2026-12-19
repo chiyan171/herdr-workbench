@@ -299,6 +299,37 @@ export function resolveClaudeSessionIdFromDisk({ cwd = "", createdMs = 0, homeDi
   return "";
 }
 
+// Claude Code keeps `<config dir>/sessions/<pid>.json` ({ pid, sessionId, ... }) for every running CLI:
+// the exact session of that very process, updated by Claude itself. Read by the foreground PID, on this
+// computer or (through `hc exec --on`) on the terminal's machine, it needs no guessing from file times.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function parseClaudePidSession(text, pid) {
+  try {
+    const d = JSON.parse(String(text ?? ""));
+    if (!d || Number(d.pid) !== Number(pid)) return "";
+    const sid = String(d.sessionId ?? "").trim();
+    return UUID_RE.test(sid) ? sid : "";
+  } catch {
+    return "";
+  }
+}
+
+export function claudeSessionsDir({ homeDir = os.homedir(), env = process.env } = {}) {
+  return path.join(env?.CLAUDE_CONFIG_DIR || path.join(homeDir, ".claude"), "sessions");
+}
+
+export async function resolveClaudeSessionIdByPid({ pid, machine = "", homeDir = os.homedir(), env = process.env, hcExec = null } = {}) {
+  const p = String(pid ?? "").trim();
+  if (!/^\d+$/.test(p)) return "";
+  if (!machine) {
+    try { return parseClaudePidSession(fs.readFileSync(path.join(claudeSessionsDir({ homeDir, env }), `${p}.json`), "utf8"), p); } catch { return ""; }
+  }
+  if (typeof hcExec !== "function") return "";
+  // No shell on the machine (Windows) or no file: no exact ID, and the restart asks before relying on the exit screen.
+  const r = await hcExec(["exec", "--on", machine, "--timeout", "5", "sh", "-c", `cat "\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions/${p}.json"`], 7000);
+  return r.code === 0 ? parseClaudePidSession(r.stdout, p) : "";
+}
+
 export async function runPreflightAction({
   lockPath,
   payload = {},
@@ -310,7 +341,7 @@ export async function runPreflightAction({
   const addr = String(payload.address ?? "").trim();
   if (!addr) return { ok: false, allowed: false, code: "missing-address", reason: "缺少终端地址" };
   const runEnv = sanitizeHcEnv(env || buildSafeEnv(homeDir));
-  const { hcGet, hcRead } = makeHcRunner({ hcBin, env: runEnv, mockBinDir });
+  const { hcExec, hcGet, hcRead } = makeHcRunner({ hcBin, env: runEnv, mockBinDir });
   const locks = readLockFile(lockPath).locks;
   if (locks[addr]) {
     return { ok: true, allowed: false, code: "already-restarting", reason: "该会话正在重启中，请稍候" };
@@ -322,12 +353,18 @@ export async function runPreflightAction({
   const screenText = inlineScreen || (info?.state === "live" ? await hcRead(addr, 60) : "");
   let exactSessionId = String(payload.exactSessionId || "").trim();
   const canonicalAgent = info?.state === "live" ? inferCanonicalAgent(info) : null;
-  if (!exactSessionId && info?.state === "live" && !addr.includes("/")) {
+  if (!exactSessionId && info?.state === "live") {
+    const machine = addr.includes("/") ? addr.slice(0, addr.lastIndexOf("/")) : "";
     const termCwd = info?.foreground?.cwd || info?.cwd || payload.cwd || "";
-    if (canonicalAgent === "pi") {
+    if (canonicalAgent === "claude") {
+      // Exact, here and on SSH machines: Claude's own record for the foreground process.
+      exactSessionId = await resolveClaudeSessionIdByPid({ pid: info?.foreground?.pid || info?.pid, machine, homeDir, env: runEnv, hcExec });
+      // Claude Code from before those records, this computer only: the project's session files by time.
+      if (!exactSessionId && !machine && !fs.existsSync(claudeSessionsDir({ homeDir, env: runEnv }))) {
+        exactSessionId = resolveClaudeSessionIdFromDisk({ cwd: termCwd, createdMs: info?.created_ms || 0, homeDir });
+      }
+    } else if (canonicalAgent === "pi" && !machine) {
       exactSessionId = resolvePiSessionIdFromDisk({ cwd: termCwd, createdMs: info?.created_ms || 0, homeDir });
-    } else if (canonicalAgent === "claude") {
-      exactSessionId = resolveClaudeSessionIdFromDisk({ cwd: termCwd, createdMs: info?.created_ms || 0, homeDir });
     }
   }
   const verdict = classifyRestartPreflight({

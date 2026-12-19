@@ -210,12 +210,47 @@ export function parseSessionFromArgv(argv) {
   return { agent, bin, sessionId: sessionId || "" };
 }
 
+// Per CLI, from its own `--help` (claude 2.1, codex 0.174, agy 1.5, opencode 2.4): flags whose next token is
+// their value, and flags taking every token up to the next flag. Any other bare token is a launch prompt
+// (claude/codex/agy; opencode's is its directory and stays).
+const VALUE_FLAGS = {
+  claude: ["--agent", "--agents", "--append-system-prompt", "--autocompact", "--cloud", "--debug-file", "--effort", "--environment",
+    "--fallback-model", "--from-pr", "--input-format", "--json-schema", "--max-budget-usd", "--model", "--output-format",
+    "--permission-mode", "--permission-prompts", "--plugin-dir", "--plugin-url", "--prompt-suggestions", "--remote-control",
+    "--remote-control-session-name-prefix", "--session-id", "--setting-sources", "--settings", "--system-prompt",
+    "--system-prompt-snapshot", "--teleport", "-d", "--debug", "-n", "--name", "-r", "--resume", "-w", "--worktree"],
+  codex: ["-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env", "--env", "-m", "--model",
+    "--local-provider", "-p", "--profile", "-s", "--sandbox", "-C", "--cd", "--add-dir", "-a", "--ask-for-approval"],
+  antigravity: ["--add-dir", "--agent", "--effort", "--input-format", "--json-schema", "--log-file", "--mode", "--model",
+    "--output-format", "--print-timeout", "--project", "--settings", "--conversation", "-r", "--resume", "-i", "--prompt-interactive"],
+};
+const MANY_FLAGS = {
+  claude: ["--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools", "--disallowed-tools", "--file", "--mcp-config", "--tools"],
+  codex: ["-i", "--image"],
+};
+// "Continue the last one" fights a named session (resume) and isn't a fresh start: dropped in both modes.
+const CONTINUE_FLAGS = { claude: ["--fork-session", "--continue", "-c"], antigravity: ["--continue", "-c"], opencode: ["--continue", "-c"] };
+// Dropped on resume only, with their value: they would act again on the resumed conversation.
+const RESUME_DROP_VALUE_FLAGS = { antigravity: ["-i", "--prompt-interactive"], opencode: ["--prompt", "-p"] };
+const RESUME_DROP_FLAGS = { antigravity: ["--new-project"] };
+
 /**
  * Strip ONLY session-binding flags from an argv while preserving ALL user model/profile/approval/sandbox flags.
+ * On resume also the launch prompt (`claude "fix the bug"`), which would otherwise be sent again into the
+ * resumed conversation.
  */
-function stripSessionFlags(agent, rawArgs) {
+function stripSessionFlags(agent, rawArgs, mode = "resume") {
   const args = rawArgs.map((a) => String(a ?? "")).filter(Boolean);
   const out = [];
+  const resume = mode === "resume";
+  const valueFlags = new Set(VALUE_FLAGS[agent] ?? []);
+  const manyFlags = new Set(MANY_FLAGS[agent] ?? []);
+  const continueFlags = new Set(CONTINUE_FLAGS[agent] ?? []);
+  const dropValue = new Set(resume ? RESUME_DROP_VALUE_FLAGS[agent] ?? [] : []);
+  const dropBool = new Set(resume ? RESUME_DROP_FLAGS[agent] ?? [] : []);
+  const promptIsPositional = resume && Boolean(VALUE_FLAGS[agent]);
+  const isFlag = (t) => t.startsWith("-") && t !== "-";
+  let afterCodexResume = false;
   const valueFlagsByAgent = {
     antigravity: ["--conversation", "--resume", "-r"],
     claude: ["--resume", "-r", "--session-id"],
@@ -227,22 +262,32 @@ function stripSessionFlags(agent, rawArgs) {
 
   for (let i = 0; i < args.length; i++) {
     const tok = args[i];
-    if (agent === "claude" && (tok === "--fork-session" || tok === "--continue" || tok === "-c")) {
-      continue;
-    }
+    if (continueFlags.has(tok) || dropBool.has(tok)) continue;
     if (agent === "codex" && tok === "resume") {
       if (i + 1 < args.length && !args[i + 1].startsWith("-")) i++;
+      afterCodexResume = true;
       continue;
     }
-    if (dropValFlags.has(tok)) {
+    // `codex resume --last|--all` pick a session themselves.
+    if (afterCodexResume && (tok === "--last" || tok === "--all")) continue;
+    if (dropValFlags.has(tok) || dropValue.has(tok)) {
       if (i + 1 < args.length && !args[i + 1].startsWith("-")) i++;
       continue;
     }
     let matchedEq = false;
-    for (const fl of dropValFlags) {
+    for (const fl of [...dropValFlags, ...dropValue]) {
       if (tok.startsWith(`${fl}=`)) { matchedEq = true; break; }
     }
     if (matchedEq) continue;
+    if (isFlag(tok)) {
+      out.push(tok);
+      if (tok.includes("=")) continue;
+      if (valueFlags.has(tok) && i + 1 < args.length && !isFlag(args[i + 1])) out.push(args[++i]);
+      else if (manyFlags.has(tok)) while (i + 1 < args.length && !isFlag(args[i + 1])) out.push(args[++i]);
+      continue;
+    }
+    // A bare token: the launch prompt, not sent again into the resumed conversation.
+    if (promptIsPositional) continue;
     out.push(tok);
   }
   return out;
@@ -283,7 +328,7 @@ export function buildPreservedRestartArgv({
     : [DEFAULT_BIN_BY_AGENT[canonicalAgent] || canonicalAgent];
 
   let preservedFlags = (unwrapped && unwrapped.agent === canonicalAgent)
-    ? stripSessionFlags(canonicalAgent, unwrapped.rest)
+    ? stripSessionFlags(canonicalAgent, unwrapped.rest, mode)
     : [];
   if (canonicalAgent === "codex" && stripNoDaemon) {
     preservedFlags = preservedFlags.filter((f) => f !== "--no-daemon");
@@ -755,7 +800,8 @@ export function classifyRestartPreflight({
 
   // Tier B: Shell-wrapped agent without pre-exit ID whose CLI prints resume ID on exit -> MUST confirm risk BEFORE exiting!
   if (shellWrapped && EXIT_SCREEN_PRINTING_AGENTS.has(agent)) {
-    const reasons = ["首次启动未带命令行 ID，将依赖退出时捕获 ID（若失败会停在 Shell 不覆盖）"];
+    // Shown in a toast that cuts long text: the ask first, the why after.
+    const reasons = ["会话 ID 要等退出后才能取回，取不到会停在 Shell、不覆盖原会话"];
     if (blocked) reasons.unshift("正等待你确认/输入");
     else if (busy) reasons.unshift("正在执行任务");
     if (draft.hasDraft) reasons.push("检测到未发送草稿");
@@ -779,7 +825,7 @@ export function classifyRestartPreflight({
       blocked,
       hasDraft: draft.hasDraft,
       needsConfirm: true,
-      confirmReason: `${reasons.join("；")}，3 秒内再点确认继续`,
+      confirmReason: `3 秒内再点一次确认：${reasons.join("；")}`,
       abortIfEscalatedFromIdle: !(busy || blocked),
     };
   }

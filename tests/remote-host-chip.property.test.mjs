@@ -46,8 +46,8 @@ test("HC1: one host, one color in Agents, Files and Git; always a theme tint; ho
 test("HC2: Agents marks only SSH hosts, right after the space on flat rows or on the space header; Files/Git use the same chip", () => {
   const agents = read("overlay/mods/mark-agents-unread/main.js");
   assert.match(agents, /const underHeader = groupedBySpace && !isPinned;/);
-  // "space [host] · session": the chip sits between the space name and the session detail.
-  assert.match(agents, /\.child\(shownName\)\)\n[^\n]*\n\s*\.when\(Boolean\(machine\) && !underHeader, el => el\.child\(hostChip\(machine, `host-\$\{a\.address\}`\)\)\)\n\s*\.when\(full && Boolean\(more\)/);
+  // "title  space [host]": the chip follows the muted space, after the session's title.
+  assert.match(agents, /\.child\(shownName\)\)\n[^\n]*\n\s*\.when\(scoped, [^\n]*\.child\(shownScope\)\)\)\n\s*\.when\(Boolean\(machine\) && !underHeader, el => el\.child\(hostChip\(machine, `host-\$\{a\.address\}`\)\)\)\)/);
   assert.equal((agents.match(/hostChip\(machineOfSpace\(g\.space\), `host-\$\{g\.id\}`\)/g) ?? []).length, 2, "both space header styles");
   const chip = agents.slice(agents.indexOf("const hostChip = (name, id) => {"), agents.indexOf("const row = (a, i, subs"));
   for (const s of ["readyHosts.has(name)", "hostTint(name)", "t.dim", "mods/workspace-chrome/server.svg", "已连接", "未连接", "alias.machine(name)"]) assert.ok(chip.includes(s), s);

@@ -461,7 +461,7 @@ export default class Pane extends View {
           if (!matchesArmedConfirm(existingArm, pre, Date.now())) {
             const arm = createArmedConfirm(pre, Date.now());
             this.armedConfirmByTerm.set(addr, arm);
-            notify({ title: "确认重启会话", body: arm.reason, level: "warning", timeout: 3200 });
+            notify({ title: "再点一次确认重启", body: arm.reason, level: "warning", timeout: 3200 });
             cx.timer.after(3200, (cx) => {
               if (this.armedConfirmByTerm.get(addr) === arm) {
                 this.armedConfirmByTerm.delete(addr);

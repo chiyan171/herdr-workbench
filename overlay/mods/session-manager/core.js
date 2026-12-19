@@ -2047,24 +2047,53 @@ export function parseResumeFromArgv(argv) {
   return { argv: outArgv, command: shellJoin(outArgv), sessionId };
 }
 
+// The session ID starting at `from`: a UUID, also one a narrow pane wrapped over lines (whitespace inside
+// is dropped), else a plain ID token on the same line. `end`: where it ends in `text`.
+function wrappedId(text, from, joined = false) {
+  const head = text.slice(from, from + 120);
+  let hex = "", consumed = 0;
+  for (; consumed < head.length && hex.length < 36; consumed++) {
+    const ch = head[consumed];
+    if (/[0-9a-fA-F-]/.test(ch)) hex += ch;
+    else if (!/\s/.test(ch)) break;
+  }
+  // Joined lines (below) glue the next line on: a UUID's fixed length is where it ends.
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(hex) && (joined || !/^[A-Za-z0-9_]/.test(head.slice(consumed)))) {
+    return { id: hex, end: from + consumed };
+  }
+  if (joined) return null;
+  const plain = /^([A-Za-z0-9_-]{8,})\b/.exec(head);
+  return plain ? { id: plain[1], end: from + plain[0].length } : null;
+}
+
 export function parseResumeFromScreen(screen) {
   if (!screen) return null;
   const clean = stripAnsiCodes(screen);
+  let joinedPass = false;
   const rules = [
     {
       re: /\bagy\s+(?:--conversation(?:=|\s+)|--resume(?:=|\s+)|-r\s+)([A-Za-z0-9_-]{8,})\b/g,
       build: (m) => ({ argv: ["agy", "--conversation", m[1]], sessionId: m[1] }),
     },
     {
-      re: /\bclaude\s+(--dangerously-skip-permissions\s+)?--resume\s+([A-Za-z0-9_-]{8,})\b/g,
-      build: (m) => ({
-        argv: m[1] ? ["claude", "--dangerously-skip-permissions", "--resume", m[2]] : ["claude", "--resume", m[2]],
-        sessionId: m[2],
-      }),
+      // Any flags before `--resume`; a UUID the pane wrapped onto the next line is read whole (wrappedId).
+      re: /\bclaude\b([^\n]{0,200}?)\s--resume(?:=|[ \t]+)/g,
+      build: (m, text) => {
+        const id = wrappedId(text, m.index + m[0].length, joinedPass);
+        if (!id) return null;
+        return {
+          argv: /--dangerously-skip-permissions/.test(m[1]) ? ["claude", "--dangerously-skip-permissions", "--resume", id.id] : ["claude", "--resume", id.id],
+          sessionId: id.id,
+          end: id.end,
+        };
+      },
     },
     {
-      re: /\bcodex\s+(?:--no-daemon\s+)?resume\s+([A-Za-z0-9_-]{8,})\b/g,
-      build: (m) => ({ argv: ["codex", "--no-daemon", "resume", m[1]], sessionId: m[1] }),
+      re: /\bcodex\s+(?:--no-daemon\s+)?resume[ \t]+/g,
+      build: (m, text) => {
+        const id = wrappedId(text, m.index + m[0].length, joinedPass);
+        return id ? { argv: ["codex", "--no-daemon", "resume", id.id], sessionId: id.id, end: id.end } : null;
+      },
     },
     {
       re: /\bopencode\s+(?:[^\n]*\s+)?--session\s+([A-Za-z0-9_-]{6,})\b/g,
@@ -2089,10 +2118,27 @@ export function parseResumeFromScreen(screen) {
     rule.re.lastIndex = 0;
     let m;
     while ((m = rule.re.exec(clean)) !== null) {
-      const built = rule.build(m);
-      if (built && m.index + m[0].length >= bestEnd) {
-        bestEnd = m.index + m[0].length;
+      const built = rule.build(m, clean);
+      const end = built?.end ?? m.index + m[0].length;
+      if (built && end >= bestEnd) {
+        bestEnd = end;
         best = { argv: built.argv, command: shellJoin(built.argv), sessionId: built.sessionId };
+      }
+    }
+  }
+  // A pane narrow enough to wrap inside `claude`/`--resume` itself: read the lines joined, a UUID only.
+  if (!best) {
+    joinedPass = true;
+    const joined = clean.replace(/\r?\n/g, "");
+    for (const rule of rules.slice(1, 3)) {
+      rule.re.lastIndex = 0;
+      let m;
+      while ((m = rule.re.exec(joined)) !== null) {
+        const built = rule.build(m, joined);
+        if (built && built.end >= bestEnd) {
+          bestEnd = built.end;
+          best = { argv: built.argv, command: shellJoin(built.argv), sessionId: built.sessionId };
+        }
       }
     }
   }
