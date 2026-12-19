@@ -94,6 +94,15 @@ test("RG1: batchGitSnapshot (1-RTT) is 100% equivalent to individual git command
     gitRun(tmp, ["add", "README.md"]);
     fs.writeFileSync(path.join(tmp, "中文 空格.txt"), "line1\nline2\n");
     fs.writeFileSync(path.join(tmp, "brand-new.js"), "export const v = 1;\n");
+    // Untracked directories must expand to files (SSH Git panel showed bare "artifact"/"poc" folders).
+    // Staged rename must survive (remote parser has no "2" record support; status must use --no-renames).
+    fs.writeFileSync(path.join(tmp, "old-name.txt"), "rename me please, enough content\n");
+    gitRun(tmp, ["add", "old-name.txt"]);
+    gitRun(tmp, ["commit", "-q", "-m", "add old-name"]);
+    gitRun(tmp, ["mv", "old-name.txt", "new-name.txt"]);
+    fs.mkdirSync(path.join(tmp, "artifact", "deep"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "artifact", "deep", "a.md"), "a\n");
+    fs.writeFileSync(path.join(tmp, "artifact", "b.md"), "b\n");
 
     const snap = await batchGitSnapshot(tmp, "host-a", { limit: 50, wantLog: true, execFn: localExec });
     assert.equal(snap.ok, true);
@@ -107,6 +116,11 @@ test("RG1: batchGitSnapshot (1-RTT) is 100% equivalent to individual git command
     const nativeLog = gitRun(tmp, [...git.READ, ...git.logArgs(50, true)]);
 
     assert.deepEqual(git.parseStatus(snap.status.stdout), git.parseStatus(nativeStatus));
+    const untrackedPaths = git.parseStatus(snap.status.stdout).unstaged.filter((f) => f.mark === "U").map((f) => f.path).sort();
+    assert.ok(untrackedPaths.includes("artifact/deep/a.md") && untrackedPaths.includes("artifact/b.md"), untrackedPaths.join(","));
+    assert.ok(!untrackedPaths.some((p) => p.endsWith("/")), untrackedPaths.join(","));
+    const stagedPaths = git.parseStatus(snap.status.stdout).staged.map((f) => f.path);
+    assert.ok(stagedPaths.includes("new-name.txt") && stagedPaths.includes("old-name.txt"), stagedPaths.join(","));
     assert.deepEqual(git.parseRefs(snap.refs.stdout, ["origin"]), git.parseRefs(nativeRefs, ["origin"]));
     assert.deepEqual(git.parseStashes(snap.stashes.stdout), git.parseStashes(nativeStashes));
     assert.deepEqual(git.parseLog(snap.log.stdout), git.parseLog(nativeLog));

@@ -314,7 +314,7 @@ elif [ -f "$GDIR/CHERRY_PICK_HEAD" ]; then STATE="Cherry-pick"
 elif [ -f "$GDIR/REVERT_HEAD" ]; then STATE="Revert"
 elif [ -f "$GDIR/BISECT_LOG" ]; then STATE="Bisect"
 fi
-git -C "$ROOT" --no-optional-locks -c core.quotepath=false status --porcelain=v2 -z --branch --untracked-files=normal > "$TMP/status" 2>"$TMP/status.err" &
+git -C "$ROOT" --no-optional-locks -c core.quotepath=false status --porcelain=v2 -z --branch --no-renames --untracked-files=all > "$TMP/status" 2>"$TMP/status.err" &
 P1=$!
 git -C "$ROOT" --no-optional-locks -c core.quotepath=false for-each-ref "--format=$REFFMT" refs/heads refs/remotes refs/tags > "$TMP/refs" 2>"$TMP/refs.err" &
 P2=$!
