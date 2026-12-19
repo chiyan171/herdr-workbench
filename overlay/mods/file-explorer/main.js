@@ -931,6 +931,26 @@ export default class Files extends View {
     cx.notify();
   }
 
+  // The ↻ button: re-reads the folder shown now, local or SSH, keeping the path (跳转 records an
+  // override). Folders not expanded drop what was read before: on SSH their listing times, so
+  // opening one re-reads it over the cached rows; locally their rows, which are read again fast.
+  manualRefresh(cx) {
+    if (!this.root) return;
+    if (this.on) this.entryTimes = new Map();
+    else for (const path of [...this.entries.keys()]) if (path && !this.folders.has(path)) this.entries.delete(path);
+    this.refresh(cx, true);
+    cx.notify();
+  }
+
+  refreshButton(t, id) {
+    return h_flex().id(id).size(this.on ? 20 : 24).flex_none().items_center().justify_center().rounded(this.on ? 4 : 6).cursor_pointer()
+      .text_size(this.on ? 12 : 14).text_color(this.loading ? t.accent : t.muted).when(Boolean(this.on), el => el.bg(t.raised))
+      .hover(st => st.bg(t.hover).text_color(t.foreground))
+      .tooltip(this.loading ? "正在刷新…" : this.on ? `刷新目录（重新读取 SSH 远程机 ${this.on}）` : "刷新目录")
+      .on_click((_e, cx) => this.manualRefresh(cx))
+      .child("↻");
+  }
+
   resetSpaceDir(spaceId, cx) {
     if (!spaceId || !this.spacePathOverrides[spaceId]) return;
     const next = { ...this.spacePathOverrides };
@@ -1797,6 +1817,7 @@ export default class Files extends View {
             .child(this.on));
         })
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11.5).text_color(t.dim).child(this.root?.split(/[\\/]/).pop() ?? ""))
+        .when(!this.on && !isDocs && Boolean(this.root), el => el.child(this.refreshButton(t, "files-refresh")))
         .when(Boolean(active), el => el.child(h_flex().id("files-reveal").size(24).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
           .hover(st => st.bg(t.hover)).tooltip("Reveal active file in Files").on_click((_e, cx) => this.reveal(cx))
           .child(svg("mods/file-explorer/reveal.svg").size(15).text_color(t.muted))))
@@ -1818,6 +1839,7 @@ export default class Files extends View {
             const nextDir = this.remotePathInput.value().trim();
             if (nextDir) this.setSpaceDir(this.context?.space, nextDir, cx);
           }).child("跳转"))
+        .child(this.refreshButton(t, "fe-remote-refresh"))
         .when(Boolean(this.context?.space && this.spacePathOverrides[this.context.space]), x => x.child(h_flex().id("fe-remote-reset").h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip("回到当前 Space 默认目录")
           .on_click((_e, cx) => this.resetSpaceDir(this.context?.space, cx)).child("重置")))))
