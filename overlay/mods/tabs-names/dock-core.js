@@ -66,6 +66,24 @@ export function toggleDockState(state, slot) {
   return { ...st, open: true, active: target };
 }
 
+// The dock toggle (title-bar button, ⌘⌥B): hides the dock and keeps its module, or shows the
+// module last hidden. With none remembered, or one no longer enabled: Files, else the first
+// enabled module. `visible` is what is on screen: a dock covered by a wide tool tab is hidden.
+export function dockRestoreSlot(state, enabled = DOCK_SLOTS) {
+  const st = normalizeDockState(state);
+  const allowed = (Array.isArray(enabled) ? enabled : DOCK_SLOTS).map(normalizeSlot).filter(Boolean);
+  if (st.active && allowed.includes(st.active)) return st.active;
+  if (allowed.includes("files")) return "files";
+  return allowed[0] ?? null;
+}
+
+export function toggleDockVisibility(state, { visible = false, enabled = DOCK_SLOTS } = {}) {
+  const st = normalizeDockState(state);
+  if (visible) return { ...st, open: false };
+  const slot = dockRestoreSlot(st, enabled);
+  return slot ? { ...st, open: true, active: slot } : st;
+}
+
 export function openDockState(state, slot) {
   const st = normalizeDockState(state);
   const target = normalizeSlot(slot);

@@ -78,7 +78,9 @@ export default class Tabs extends View {
       for (;;) {
         const command = await nextCommand();
         try {
-          if (command === "toggle-files") {
+          if (command === "toggle-dock") {
+            this.toggleRightDock(cx);
+          } else if (command === "toggle-files") {
             this.togglePanel("files", cx);
           } else if (command === "toggle-git") {
             this.togglePanel("git", cx);
@@ -269,6 +271,22 @@ export default class Tabs extends View {
     // No wide copy for this tool: use the same shared sidebar state machine as toolbar buttons,
     // including leaving another active wide module cleanly before showing this dock.
     this.togglePanel(panelSlot, cx);
+  }
+
+  // names: the title-bar dock button and ⌘⌥B. Shown → hide it, keeping its module. Hidden (closed,
+  // or covered by a wide tool tab) → show the module last hidden, by the same sidebar-first path
+  // as 会话 / Prompt / 定时: a wide copy of that module docks back, another wide tab is left.
+  toggleRightDock(cx) {
+    const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
+    if (!body) return;
+    const shown = shownPanel(panel, body);
+    if (shown) { this.closeDockPanel(shown, cx); return; }
+    const enabled = this.panelAllowed ?? shared("workspace.panels") ?? ["files", "changes"];
+    const next = dock.toggleDockVisibility(this.dock ?? shared(dock.DOCK_KEY), { visible: false, enabled });
+    if (!next.open || !next.active) return;
+    const kind = tabTools.PANEL_TO_WIDE_KIND[next.active];
+    if (kind) this.toggleSidebarPanel(kind, cx);
+    else this.togglePanel(next.active, cx);
   }
 
   // names: the toolbar and the Git shortcut use the same panel switch. Search opens
@@ -700,11 +718,15 @@ export default class Tabs extends View {
     const fullDivider = w?.buttons && tools.length > 0 ? 17 : 0;
     const fullCaptions = w?.buttons ? 3 * (windows ? 34 : 22) + 2 * (windows ? 2 : 8) + fullDivider : 0;
     const restore = sidebar?.hidden ? 28 : 0;
-    const compact = rowWidth - Math.max(11, lightsPadding) - 12 - fullCaptions - restore - 28 < 90;
+    // names: the right-dock toggle stays even when the window is too narrow for the module icons.
+    this.panelAllowed = panelAllowed;
+    const dockToggle = Boolean(body) && panelAllowed.length > 0;
+    const dockRoom = dockToggle ? 28 + 9 : 0;
+    const compact = rowWidth - Math.max(11, lightsPadding) - 12 - fullCaptions - restore - dockRoom - 28 < 90;
     const left = Math.max(compact ? 4 : 11, lightsPadding);
     const right = compact ? 4 : 12;
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 + (tools.length > 0 ? 9 : 0) : fullCaptions;
-    const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
+    const tabRoom = rowWidth - left - right - restore - dockRoom - captionWidth - 28;
     // Keep room for the active tab before giving any of it to the right-side inspector icons.
     const iconWidths = tools.length * TOOL_ICON_WIDTH;
     const panelIcons = tabRoom >= 110 + iconWidths;
@@ -880,6 +902,16 @@ export default class Tabs extends View {
           .when(tools.includes("scheduler"), g => g.child(panelButton("scheduler", "定时", "mods/scheduler/scheduler.svg")))
           .when(tools.includes("files"), g => g.child(panelButton("files", "Files · 文件树与预览", "mods/files/file.svg")))
           .when(tools.includes("git") || tools.includes("changes"), g => g.child(panelButton("changes", git ? "Git · 变更与提交" : "Changes", "mods/changes/changes.svg")))))
+        // names: one switch for the whole right dock, mirroring the left sidebar's (Codex / VS Code).
+        .when(dockToggle, el => {
+          const dockShown = Boolean(shownPanel(panel, body));
+          const keys = windows ? "Ctrl+Alt+Shift+B" : "⌘⌥B";
+          return el
+            .when(panelIcons && tools.length > 0, x => x.child(div().id("dock-toggle-divider").mx(4).w(1).h(14).flex_none().bg(t.border)))
+            .child(toolButton("dock-toggle", dockShown ? "隐藏右侧边栏" : "显示右侧边栏",
+              dockShown ? "mods/tabs-names/dock-right-on.svg" : "mods/tabs-names/dock-right.svg",
+              dockShown, (_e, cx) => this.toggleRightDock(cx), `${dockShown ? "隐藏右侧边栏" : "显示右侧边栏"} (${keys})`));
+        })
         .when(w?.buttons && panelIcons && tools.length > 0, el => el.child(div().id("titlebar-caption-divider").mx(compact ? 4 : 8).w(1).h(14).flex_none().bg(t.border)))
         .when(w?.buttons, el => el.child(h_flex().gap(compact ? 4 : windows ? 2 : 8).flex_none().items_center()
           .child(captionBtn("minimize", windowIcon("min"), "Minimize", () => run("window.minimize")))

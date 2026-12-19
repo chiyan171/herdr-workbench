@@ -938,17 +938,37 @@ export default class Files extends View {
     if (!this.root) return;
     if (this.on) this.entryTimes = new Map();
     else for (const path of [...this.entries.keys()]) if (path && !this.folders.has(path)) this.entries.delete(path);
+    this.refreshNote = { state: "running" };
     this.refresh(cx, true);
+    if (!this.loading) this.finishRefreshNote(cx);
     cx.notify();
   }
 
+  // Ends the ↻ feedback once no load is left of the one it asked for: "✓ 已刷新" (or "刷新失败",
+  // the error in its tooltip) for a moment, then ↻ again. A later click's note is never cleared
+  // by an earlier one's timer.
+  finishRefreshNote(cx) {
+    if (this.refreshNote?.state !== "running" || this.loading) return;
+    const note = this.error ? { state: "error", error: this.error } : { state: "done" };
+    this.refreshNote = note;
+    if (checking()) return;
+    cx.spawn(async cx2 => {
+      await cx2.sleep(note.state === "error" ? 4000 : 1600);
+      if (this.refreshNote === note) { this.refreshNote = null; cx2.notify(); }
+    });
+  }
+
   refreshButton(t, id) {
-    return h_flex().id(id).size(this.on ? 20 : 24).flex_none().items_center().justify_center().rounded(this.on ? 4 : 6).cursor_pointer()
-      .text_size(this.on ? 12 : 14).text_color(this.loading ? t.accent : t.muted).when(Boolean(this.on), el => el.bg(t.raised))
-      .hover(st => st.bg(t.hover).text_color(t.foreground))
-      .tooltip(this.loading ? "正在刷新…" : this.on ? `刷新目录（重新读取 SSH 远程机 ${this.on}）` : "刷新目录")
+    const note = this.refreshNote?.state, busy = this.loading || note === "running", size = this.on ? 20 : 24;
+    const label = note === "done" ? "✓ 已刷新" : note === "error" ? "刷新失败" : null;
+    return h_flex().id(id).h(size).when(!label, el => el.w(size)).when(Boolean(label), el => el.px(6)).flex_none().items_center().justify_center()
+      .rounded(this.on ? 4 : 6).cursor_pointer().when(Boolean(this.on), el => el.bg(t.raised))
+      .text_size(label ? (this.on ? 10.5 : 11) : (this.on ? 12 : 14))
+      .text_color(note === "done" ? t.ansi2 : note === "error" ? t.error : busy ? t.accent : t.muted)
+      .hover(st => st.bg(t.hover).text_color(note === "done" ? t.ansi2 : note === "error" ? t.error : t.foreground))
+      .tooltip(note === "error" ? `刷新失败：${this.refreshNote.error}` : busy ? "正在刷新…" : this.on ? `刷新目录（重新读取 SSH 远程机 ${this.on}）` : "刷新目录")
       .on_click((_e, cx) => this.manualRefresh(cx))
-      .child("↻");
+      .child(label ?? "↻");
   }
 
   resetSpaceDir(spaceId, cx) {
@@ -1002,6 +1022,7 @@ export default class Files extends View {
       // What undo takes back is of the folder that was shown.
       this.last = null;
       this.loading = false; this.again = false;
+      this.refreshNote = null; // ↻ spoke of the folder that was shown
       if (this.pendingReveal && this.root) {
         const pr = this.pendingReveal;
         this.pendingReveal = null;
@@ -1142,6 +1163,7 @@ export default class Files extends View {
         if (this.context === context) {
           this.loading = false;
           if (this.again) { const forced = this.again === "force"; this.again = false; this.refresh(cx, forced); }
+          this.finishRefreshNote(cx);
         }
         cx.notify();
       }

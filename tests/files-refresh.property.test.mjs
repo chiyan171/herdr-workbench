@@ -51,6 +51,7 @@ test("FR1: ↻ forces exactly one re-read of the shown folder and never changes 
       on, root, entries, folders, entryTimes, loading: rng() < 0.3,
       spacePathOverrides: overrides,
       refresh: (_cx, force) => calls.push(force),
+      finishRefreshNote() {},
     };
     const before = { overrides: JSON.stringify(overrides), shown: [...entries.keys()].filter(k => !k || folders.has(k)) };
     manualRefresh.call(panel, { notify: () => notified++ });
@@ -74,4 +75,50 @@ test("FR2: ↻ is wired in the local header (tree mode) and the SSH path bar, bo
   const btn = SRC.slice(SRC.indexOf("\n  refreshButton(t, id) {"), SRC.indexOf("\n  resetSpaceDir(spaceId, cx) {"));
   assert.ok(btn.includes(".on_click((_e, cx) => this.manualRefresh(cx))"));
   assert.ok(!/setSpaceDir|spacePathOverrides/.test(btn));
+});
+
+test("FR3: ↻ always ends in visible feedback (✓ 已刷新 / 刷新失败) for the last click only, over 600 random load timelines", async () => {
+  const manualRefresh = new Function("cx", methodBody("manualRefresh"));
+  const finishRefreshNote = new Function("checking", "cx", methodBody("finishRefreshNote"));
+  const rng = makeRng(2026121904);
+  for (let round = 0; round < 600; round++) {
+    const timers = [];
+    const cx = { notify() {}, spawn: (fn) => { timers.push(fn); } };
+    const panel = {
+      on: rng() < 0.5 ? "devbox" : null, root: "/r", entries: new Map(), folders: new Set(), entryTimes: new Map(),
+      loading: false, error: null, refreshNote: null,
+      // A load either ends at once (local, fast) or stays running until finished below.
+      refresh() { if (rng() < 0.6) this.loading = true; },
+      finishRefreshNote(cx) { return finishRefreshNote.call(this, () => false, cx); },
+    };
+    const clicks = 1 + Math.floor(rng() * 3);
+    for (let c = 0; c < clicks; c++) {
+      manualRefresh.call(panel, cx);
+      assert.ok(panel.refreshNote, "a click is acknowledged at once");
+      if (panel.loading) {
+        assert.equal(panel.refreshNote.state, "running", "running while the load runs");
+        // The load ends (refresh()'s finally): loading off, then finishRefreshNote.
+        panel.error = rng() < 0.25 ? "ssh: timeout" : null;
+        panel.loading = false;
+        panel.finishRefreshNote(cx);
+      }
+      const want = panel.error ? "error" : "done";
+      assert.equal(panel.refreshNote.state, want);
+      if (want === "error") assert.equal(panel.refreshNote.error, panel.error, "the error is kept for the tooltip");
+      panel.error = null;
+    }
+    const last = panel.refreshNote;
+    // Earlier timers fire late: only the last click's note may clear itself.
+    for (const fn of timers.slice(0, -1)) await fn({ sleep: async () => {}, notify() {} });
+    assert.equal(panel.refreshNote, last, "an earlier click's timer never clears the latest feedback");
+    await timers.at(-1)({ sleep: async () => {}, notify() {} });
+    assert.equal(panel.refreshNote, null, "feedback goes back to ↻");
+  }
+});
+
+test("FR4: refresh() ends the ↻ feedback after its last load and drops it when the folder shown changes", () => {
+  assert.match(SRC, /this\.refresh\(cx, forced\); \}\n\s*this\.finishRefreshNote\(cx\);\n\s*\}/);
+  assert.match(SRC, /this\.loading = false; this\.again = false;\n\s*this\.refreshNote = null;/);
+  const btn = SRC.slice(SRC.indexOf("\n  refreshButton(t, id) {"), SRC.indexOf("\n  resetSpaceDir(spaceId, cx) {"));
+  for (const s of ['"✓ 已刷新"', '"刷新失败"', '"正在刷新…"', "this.refreshNote.error"]) assert.ok(btn.includes(s), s);
 });

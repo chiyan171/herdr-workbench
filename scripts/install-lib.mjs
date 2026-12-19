@@ -128,6 +128,7 @@ const WINDOWS_OVERLAY_KEYS = {
     "ctrl-alt-t": "tabs-names.toggle-scheduler-tab",
     "alt-shift-b": "tabs-names.toggle-browser",
     "ctrl-alt-b": "tabs-names.toggle-browser-tab",
+    "ctrl-alt-shift-b": "tabs-names.toggle-dock",
     "ctrl-shift-g": "tabs-names.toggle-git",
     "ctrl-alt-g": "tabs-names.toggle-git-tab",
     "alt-q": "mod.open:quick-actions",
