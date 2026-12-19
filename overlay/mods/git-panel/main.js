@@ -442,6 +442,7 @@ export default class GitPanel extends View {
     this.treeFolded = new Set(); this.workFolded = new Set();
     this.job = null;
     this.error = null; this.note = null; this.busy = null; this.stale = true; this.last = 0;
+    this.refreshNote = null; // ↻ spoke of the repository that was shown
     this.turn = (this.turn ?? 0) + 1;
     this.hub = null; this.hubAt = 0; this.hubRoot = null;
     for (const w of this.watches ?? []) w?.cancel?.();
@@ -560,7 +561,9 @@ export default class GitPanel extends View {
       catch (e) { if (this.key() === context && this.reqSeq === reqId) this.error = String(e?.message ?? e); }
       if (this.reqSeq !== reqId) return;
       this.loading = false; this.cost = Date.now() - this.last;
-      if (this.again) { this.again = false; this.stale = true; }
+      // A ↻ that came during this read reads again now, not at a throttled tick.
+      if (this.again) { this.again = false; this.stale = true; if (this.refreshNote?.state === "running") this.refresh(cx); }
+      this.finishRefreshNote(cx);
       cx.notify();
       if (this.key() === context) this.watch(cx);
     });
@@ -1150,6 +1153,46 @@ export default class GitPanel extends View {
   }
 
   say(text) { this.note = { text, at: Date.now() }; }
+
+  // ↻: reads status, refs, stashes (and the log if they moved) again now, with no network: for
+  // a copy another tool writes to (Mutagen, an agent on another machine) that the watch or the
+  // timer has not caught yet. A read already running is followed by one more at once.
+  manualRefresh(cx) {
+    if (!this.where().cwd) return;
+    this.refresh(cx);
+    this.refreshNote = { state: "running", before: this.note };
+    if (!this.loading) this.finishRefreshNote(cx);
+  }
+
+  // Ends the ↻ feedback when no read is left of the one it asked for: "✓ 已刷新", or "刷新失败"
+  // with the error in its tooltip, for a moment. Only this read's errors count, not an older note.
+  finishRefreshNote(cx) {
+    const asked = this.refreshNote;
+    if (asked?.state !== "running" || this.loading) return;
+    const error = this.error || (this.note !== asked.before && this.note?.error) || null;
+    const note = error ? { state: "error", error: String(error) } : { state: "done" };
+    this.refreshNote = note;
+    if (checking()) return;
+    cx.spawn(async (cx2) => {
+      await cx2.sleep(error ? 4000 : 1600);
+      if (this.refreshNote === note) { this.refreshNote = null; cx2.notify(); }
+    });
+  }
+
+  refreshButton(t) {
+    const note = this.refreshNote?.state, running = note === "running";
+    const ink = note === "done" ? t.ansi2 : note === "error" ? t.ansi1 : t.muted;
+    const tip = note === "error" ? `刷新失败：${this.refreshNote.error}`
+      : running ? "正在刷新…"
+      : this.on ? `刷新：重新读取 SSH 远程机 ${this.on} 上的 Git 状态（不联网）` : "刷新：重新读取本地 Git 状态（不联网）";
+    return h_flex().id("git-refresh").flex_none().h(24).px(note === "done" || note === "error" ? 6 : 5).gap(3).items_center().rounded(6).text_size(11)
+      .text_color(ink).tooltip(tip).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(note ? ink : t.foreground))
+      .on_click((_e, cx) => { cx.stop_propagation(); this.manualRefresh(cx); cx.notify(); })
+      .when(note !== "done", (e) => e.child(running ? svg(CHROME("spinner")).size(13).flex_none().spin(900) : svg(ICON("refresh")).size(13).flex_none()))
+      .when(note === "done", (e) => e.child(div().child("✓ 已刷新")))
+      .when(note === "error", (e) => e.child(div().child("刷新失败")));
+  }
 
   current() { return this.heads.find((h) => h.name === this.status.branch) ?? null; }
 
@@ -1929,7 +1972,8 @@ export default class GitPanel extends View {
             .child(svg(CHROME("chevron-down")).size(9).flex_none().text_color(t.dim))))
           .when(!this.root, (e) => e.child(div().flex_1()))
           .when(Boolean(this.root), (e) => e
-            .child(this.button(t, "git-fetch", ICON("fetch"), "Fetch every remote", (cx) => this.ask({ op: "fetch" }, cx), { spin: this.busy === "fetch" }))
+            .child(this.refreshButton(t))
+            .child(this.button(t, "git-fetch", ICON("fetch"), "Fetch：从所有远端拉取最新提交（联网，git fetch --all --prune）", (cx) => this.ask({ op: "fetch" }, cx), { spin: this.busy === "fetch" }))
             .child(this.button(t, "git-pull", ICON("down"), h?.upstream ? `Pull from ${h.upstream}` : "No upstream branch", (cx) => this.pull(cx),
               { off: !h?.upstream || h.gone, label: st.behind ? String(st.behind) : null, spin: this.busy === "pull" }))
             .child(this.button(t, "git-push", ICON("up"), to ? `Push to ${to.label}` : "No remote to push to", (cx) => this.push(cx),
@@ -1997,7 +2041,8 @@ export default class GitPanel extends View {
               cx.notify();
             }
           }, { label: this.stashes.length ? `贮藏(${this.stashes.length})` : "贮藏" }))
-          .child(this.button(t, "git-fetch", ICON("fetch"), "Fetch every remote", (cx) => this.ask({ op: "fetch" }, cx), { spin: this.busy === "fetch" }))
+          .child(this.refreshButton(t))
+          .child(this.button(t, "git-fetch", ICON("fetch"), "Fetch：从所有远端拉取最新提交（联网，git fetch --all --prune）", (cx) => this.ask({ op: "fetch" }, cx), { spin: this.busy === "fetch" }))
           .child(this.button(t, "git-pull", ICON("down"), h?.upstream ? `Pull from ${h.upstream} (fast-forward only)` : "No upstream branch to pull from", (cx) => this.pull(cx),
             { off: !h?.upstream || h.gone, label: st.behind ? String(st.behind) : null, spin: this.busy === "pull" }))
           .child(this.button(t, "git-push", ICON("up"), to ? `Push to ${to.label}` : "No remote to push to", (cx) => this.push(cx),
