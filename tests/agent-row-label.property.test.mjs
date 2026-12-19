@@ -63,14 +63,15 @@ test("RL3: base() is the last folder for / and \\ paths", () => {
   assert.equal(base("~/records"), "records");
 });
 
-test("RL4: rows lead with the title; space is muted after it only without a header; title never capped", () => {
+test("RL4: rows read title, host, space, time; space is muted only without a header; title never capped", () => {
   const row = src.slice(src.indexOf("const row = (a, i, subs"), src.indexOf("// A group's header, as sheet-side draws it"));
   assert.match(row, /const scoped = full && Boolean\(a\.space_name\) && more != null;/);
   assert.match(row, /tidyTitle\(own, \[a\.space_name, base\(cwdOf\.get\(a\.pane\)\)\]\)/);
   assert.match(row, /div\(\)\.flex_1\(\)\.min_w\(0\)\.truncate\(\)\.text_color\(idle \? t\.muted : t\.foreground\)\.child\(shownName\)/);
   assert.match(row, /\.when\(scoped, el => el\.child\(div\(\)\.flex_none\(\)\.max_w\(\d+\)\.truncate\(\)\.text_size\(11\)\.text_color\(t\.dim\)\.child\(shownScope\)\)\)/);
   assert.ok(!row.includes("max_w(130)") && !row.includes("`· ${shownMore}`"), "the old 'space · title' line is gone");
-  assert.ok(row.indexOf(".child(shownName)") < row.indexOf(".child(shownScope)"), "title before space");
+  assert.ok(row.indexOf(".child(shownName)") < row.indexOf("hostChip(machine,"), "title before host");
+  assert.ok(row.indexOf("hostChip(machine,") < row.indexOf(".child(shownScope)"), "host before space: spaces line up beside the time");
   // The hover tip keeps the untouched title.
   assert.match(row, /const tip = \[[^\n]*shownMore[^\n]*\]/);
   assert.match(row, /const shownMore = hidden && more \? alias\.label\(more, a\.program\?\.name\) : more;/);

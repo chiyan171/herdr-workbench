@@ -708,9 +708,10 @@ export default class Agents extends View {
           .when(subs.length > 0 && !helpers.forced, el => el.on_click(toggleHelpers(a, helpers.folded))).child(pic)))
         .child(h_flex().flex_1().min_w(0).items_center().gap(6)
           .child(div().flex_1().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(shownName))
-          // One line, "title  space [host]": the title first, then what it belongs to, small and muted.
-          .when(scoped, el => el.child(div().flex_none().max_w(96).truncate().text_size(11).text_color(t.dim).child(shownScope)))
-          .when(Boolean(machine) && !underHeader, el => el.child(hostChip(machine, `host-${a.address}`))))
+          // One line, "title  [host] space": the title first, then where it runs and what it belongs to;
+          // the space sits last, beside the time, so local and remote rows line their spaces up.
+          .when(Boolean(machine) && !underHeader, el => el.child(hostChip(machine, `host-${a.address}`)))
+          .when(scoped, el => el.child(div().flex_none().max_w(96).truncate().text_size(11).text_color(t.dim).child(shownScope))))
         .when((shared("agent-orchestrator.queue-counts")?.[a.address]?.count ?? 0) > 0, el => {
           const qc = shared("agent-orchestrator.queue-counts")[a.address];
           return el.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10)
