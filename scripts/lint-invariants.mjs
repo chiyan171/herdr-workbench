@@ -19,6 +19,30 @@ export const LEGACY_UNGUARDED_JSON_PARSE_RATCHET = Object.freeze({});
 
 export const LEGACY_MJS_SUBPROC_TIMEOUT_RATCHET = Object.freeze({});
 
+// LINT-DOC-2 inputs. Instant-open/stability guards that must never be deleted or renamed away: each ID has to
+// stay a lint rule (`"LINT-PERF-1"`) or a test title (`test("DV7 ...`, `"DV4/DV5/DV6 [...]"`).
+const idRange = (prefix, from, to) => Array.from({ length: to - from + 1 }, (_, i) => `${prefix}${from + i}`);
+export const PROTECTED_INVARIANT_IDS = Object.freeze([
+  ...idRange("LINT-PERF-", 1, 5), ...idRange("DV", 1, 11), ...idRange("FW", 18, 21), ...idRange("WV", 1, 12),
+]);
+
+// IDs a doc names, ranges spelled out: "LINT-PERF-1..5", "DV1..DV11", "LINT-RC2".
+export function citedInvariantIds(text) {
+  const out = new Set();
+  for (const m of String(text).matchAll(/\b(LINT-[A-Z0-9]+(?:-[A-Z0-9]+)*?-?|[A-Z]{2,3})(\d+)(?:\.\.(?:\1)?(\d+))?\b/g)) {
+    if (!m[1].startsWith("LINT-") && !m[3]) continue; // bare "DV7" in prose is too ambiguous; ranges and LINT-* are not
+    const lo = Number(m[2]), hi = m[3] ? Number(m[3]) : lo;
+    for (let i = lo; i <= Math.min(hi, lo + 200); i++) out.add(`${m[1]}${i}`);
+  }
+  return [...out];
+}
+
+// The IDs with no lint rule or test of that name in `sources` (the lint script and the test files).
+export function missingInvariantIds(ids, sources) {
+  const all = sources.join("\n");
+  return ids.filter((id) => !new RegExp(`["'\`(/]${id.replace(/-/g, "\\-")}(?![0-9])`).test(all));
+}
+
 // Zero-dependency JS tokenizer skipping comments, strings, template literals (with ${} nesting), and regex literals.
 export function tokenizeJs(src) {
   const tokens = [];
@@ -952,6 +976,33 @@ if (fs.existsSync(agentsPath)) {
   const agentsBytes = fs.statSync(agentsPath).size;
   if (agentsBytes > 600) {
     fail("AGENTS.md", 1, "LINT-DOC-1", `AGENTS.md is ${agentsBytes} B (> 600 B budget); convert enforceable rules into lints/tests instead of adding prose`);
+  }
+}
+
+// LINT-DOC-2: what docs claim about checks is itself checked — protected guards still exist, every invariant
+// a doc cites exists, and the README's mod count is the real one.
+{
+  const testsDir = path.join(REPO_ROOT, "tests");
+  const sources = [fs.readFileSync(fileURLToPath(import.meta.url), "utf8")];
+  if (fs.existsSync(testsDir)) {
+    for (const f of fs.readdirSync(testsDir)) if (f.endsWith(".mjs")) sources.push(fs.readFileSync(path.join(testsDir, f), "utf8"));
+  }
+  for (const id of missingInvariantIds(PROTECTED_INVARIANT_IDS, sources)) {
+    fail("scripts/lint-invariants.mjs", 1, "LINT-DOC-2", `protected invariant ${id} no longer exists as a lint rule or test; restore it instead of deleting the guard`);
+  }
+  for (const doc of ["AGENTS.md", "README.md"]) {
+    const abs = path.join(REPO_ROOT, doc);
+    if (!fs.existsSync(abs)) continue;
+    const text = fs.readFileSync(abs, "utf8");
+    for (const id of missingInvariantIds(citedInvariantIds(text), sources)) {
+      fail(doc, 1, "LINT-DOC-2", `${doc} cites ${id}, which no lint rule or test defines`);
+    }
+    if (doc === "README.md") {
+      const claimed = /(\d+) 个 Mod/.exec(text);
+      if (claimed && Number(claimed[1]) !== mods.length) fail(doc, lineAt(text, claimed.index), "LINT-DOC-2", `README says ${claimed[1]} mods; overlay/mods has ${mods.length}`);
+      const count = /全部 (\d+) 项/.exec(text);
+      if (count) fail(doc, lineAt(text, count.index), "LINT-DOC-2", "README hardcodes a test count that goes stale; say what the command runs instead");
+    }
   }
 }
 

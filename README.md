@@ -170,7 +170,7 @@ flowchart LR
 | 回滚至上次安装前 | `bash install.sh --rollback` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Rollback` |
 | 卸载（保留个人数据） | `bash install.sh --uninstall` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall` |
 
-**数据边界**：账号、SSH 连接与模型凭据均由使用者在本机独立配置；AI 提交生成会将变更上下文发送给所选 CLI，请确认仓库合规。本地守护进程仅监听回环地址并采用随机 Bearer Token 鉴权。性能实测样例见 [性能记录](FILES-DECISIONS.md)。
+**数据边界**：账号、SSH 连接与模型凭据均由使用者在本机独立配置；AI 提交生成会将变更上下文发送给所选 CLI，请确认仓库合规。本地守护进程仅监听回环地址并采用随机 Bearer Token 鉴权。
 
 ---
 
@@ -213,7 +213,7 @@ flowchart LR
 ```bash
 node scripts/check-privacy.mjs                    # 隐私 / 密钥扫描门禁
 node scripts/lint-invariants.mjs                  # 静态不变量、防冲突与性能门禁
-node --test --test-concurrency=4 tests/*.test.mjs # 全部 460 项属性、模糊与契约测试
+node --test --test-concurrency=4 tests/*.test.mjs # 全部属性、模糊与契约测试
 bash install.sh --doctor                          # 本机依赖与运行状态体检
 ```
 
