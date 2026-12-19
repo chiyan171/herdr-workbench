@@ -15,9 +15,10 @@ import { KEY as UNREAD, marks, toggle } from "./unread.js";
 import * as pins from "./pins.js";
 import * as alias from "./alias.js";
 import {
-  ACTIVE_SORT, RANK, SORTS, buildAgentGroups, detectBackgroundFinishAddresses, isSectionOpen, isSpaceGroupedMode, resolveAutoUnfoldTargets, resolveSortMeta, toggleSectionOpen,
+  ACTIVE_SORT, RANK, SORTS, buildAgentGroups, detectBackgroundFinishAddresses, isSectionOpen, isSpaceGroupedMode, resolveAutoUnfoldTargets, resolveSortMeta, machineOfSpace, sidebarScopeOrder, toggleSectionOpen,
 } from "./sort-core.js";
 import { scrollLane } from "./scroll-lane.js";
+import { hostTint } from "./host.js";
 
 const MOD = "mark-agents-unread";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
@@ -473,6 +474,7 @@ export default class Agents extends View {
       rankOf,
       sinceOf: (a) => this.since(a),
       labelOfSpace: (a) => (hidden ? alias.project(a.space_name || "") : a.space_name || ""),
+      scopeOrder: sidebarScopeOrder(shared("space.folders")?.root, spaces().map((s) => s.id)),
     });
     list = orderedAgents;
     setAgentOrder(agentOrder);
@@ -565,13 +567,26 @@ export default class Agents extends View {
       if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
     }
 
+    // An SSH host's chip (host.js): marked where the row or header doesn't sit under one already.
+    const readyHosts = new Set((machines() ?? []).filter((m) => m?.layout === "ready").map((m) => m.name));
+    const hostChip = (name, id) => {
+      const on = readyHosts.has(name), ink = on ? (t[hostTint(name)] ?? t.accent) : t.dim;
+      const shown = hidden ? alias.machine(name) : name;
+      return h_flex().id(id).h(16).px(5).gap(3).flex_none().items_center().rounded(4)
+        .bg(tint(ink, "1F")).text_color(ink).text_size(10).font_medium()
+        .tooltip(`SSH 远程机 ${shown} · ${on ? "已连接" : "未连接"}`)
+        .child(svg("mods/workspace-chrome/server.svg").size(10).flex_none())
+        .child(div().max_w(96).truncate().child(shown));
+    };
+
     const row = (a, i, subs = [], helpers = { folded: false, forced: false }, compactBlocked = byPriority) => {
       const more = detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
       if (collapsed) {
         // A fixed cell centered in the rail (as sheet-side): the rail is wider where window buttons sit above it.
-        const where = hidden ? `${alias.project(a.space_name || "")} · ${alias.label(a.tab_name || "", a.program?.name)}` : `${a.space_name} · ${a.tab_name}`;
+        const where = (hidden ? `${alias.project(a.space_name || "")} · ${alias.label(a.tab_name || "", a.program?.name)}` : `${a.space_name} · ${a.tab_name}`)
+          + (machine ? ` · SSH ${hidden ? alias.machine(machine) : machine}` : "");
         return h_flex().flex_none().justify_center().child(h_flex()
           .id(`ag-${a.address}`)
           .w(36)
@@ -631,6 +646,8 @@ export default class Agents extends View {
         .child(svg("mods/pane/close.svg").size(13));
       // Under a space header the space goes without saying; an automatic tab number says nothing.
       // Without a space header above (priority, pinned) the row names its space.
+      // Under a space header the header carries the host; a flat row says it after its space.
+      const underHeader = groupedBySpace && !isPinned;
       const full = byPriority || isPinned;
       // The ring of an idle agent marks it unread; the dot of a marked one, read again.
       // A wider target than the dot, in the same room: the mark's 14 px slot.
@@ -683,8 +700,9 @@ export default class Agents extends View {
           .when(subs.length > 0 && !helpers.forced, el => el.on_click(toggleHelpers(a, helpers.folded))).child(pic)))
         .child(h_flex().flex_1().min_w(0).items_center().gap(5)
           .child(div().min_w(0).when(full && Boolean(more), (el) => el.max_w(130)).when(!full || !more, (el) => el.flex_1()).truncate().text_color(idle ? t.muted : t.foreground).child(shownName))
+          // One line, "space [host] · session": the host reads with the space it belongs to.
+          .when(Boolean(machine) && !underHeader, el => el.child(hostChip(machine, `host-${a.address}`)))
           .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${shownMore}`))))
-        .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(shownMachine)))
         .when((shared("agent-orchestrator.queue-counts")?.[a.address]?.count ?? 0) > 0, el => {
           const qc = shared("agent-orchestrator.queue-counts")[a.address];
           return el.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(t.raised).text_size(10)
@@ -770,6 +788,7 @@ export default class Agents extends View {
           })
           .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
           .child(div().flex_1().min_w(0).font_semibold().truncate().child(g.label))
+          .when(Boolean(machineOfSpace(g.space)), (el) => el.child(hostChip(machineOfSpace(g.space), `host-${g.id}`)))
           .when(Boolean(summary), (el) => el.child(summary));
       }
       return h_flex()
@@ -783,6 +802,7 @@ export default class Agents extends View {
         .text_size(11.5)
         .text_color(g.idle ? t.muted : t[g.status] ?? t.dim)
         .child(div().font_medium().truncate().child(g.label))
+        .when(Boolean(g.space && machineOfSpace(g.space)), (el) => el.child(hostChip(machineOfSpace(g.space), `host-${g.id}`)))
         .when(byPriority || !open, (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
         .rounded(7)
         .hover((s) => s.bg(t.hover))
@@ -881,6 +901,8 @@ export default class Agents extends View {
         } else {
           for (let mIdx = 0; mIdx < g.members.length; mIdx++) {
             const a = g.members[mIdx];
+            // Pinned stays flat, one line a session, scope by scope: a small gap where the scope changes.
+            if (g.id === "pinned" && mIdx > 0 && a.space !== g.members[mIdx - 1].space) rows.push(div().h(4).flex_none());
             if (a.address === focusedTopAddr) focusedRowIdx = rows.length;
             const built = withKids(a, mIdx);
             rows.push(...(showSpaceTree ? built.map((el) => treeWrap(el, 0)) : built));

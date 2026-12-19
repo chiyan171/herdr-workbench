@@ -49,6 +49,52 @@ export function comparePriority(a, b, { rankOf, sinceOf, indexOf }) {
   return (indexOf.get(a.address) ?? 0) - (indexOf.get(b.address) ?? 0);
 }
 
+// A space id says its machine: "<machine>/<id>" away, bare on this computer.
+export const machineOfSpace = (id) => {
+  const s = String(id ?? "");
+  return s.includes("/") ? s.slice(0, s.lastIndexOf("/")) : null;
+};
+
+/**
+ * The left Spaces sidebar's order as space id -> index: shared `space.folders`.root top to bottom
+ * (a folder's spaces in place), then spaces it doesn't list yet in `spaceIds` order; this
+ * computer's spaces first, then each machine's, machines in the order they first appear.
+ */
+export function sidebarScopeOrder(root, spaceIds = []) {
+  const flat = [];
+  const seen = new Set();
+  const add = (id) => { if (typeof id === "string" && id && !seen.has(id)) { seen.add(id); flat.push(id); } };
+  for (const e of Array.isArray(root) ? root : []) {
+    if (typeof e === "string") add(e);
+    else if (e && typeof e === "object" && Array.isArray(e.spaces)) e.spaces.forEach(add);
+  }
+  (Array.isArray(spaceIds) ? spaceIds : []).forEach(add);
+  const machines = [null];
+  for (const id of flat) { const m = machineOfSpace(id); if (!machines.includes(m)) machines.push(m); }
+  const order = new Map();
+  for (const m of machines) for (const id of flat) if (machineOfSpace(id) === m) order.set(id, order.size);
+  return order;
+}
+
+// Pinned agents by scope (space): scopes in `scopeOrder` (sidebar) order, ones it doesn't know
+// after them as first seen; agents in a scope by priority (`cmp`).
+export function groupPinnedByScope(pinned, { cmp, scopeOrder = null, labelOfSpace = (a) => a?.space_name || "" } = {}) {
+  const byKey = new Map();
+  for (const a of pinned) {
+    const key = String(a.space ?? "");
+    let sc = byKey.get(key);
+    if (!sc) {
+      sc = { id: `pin-sp-${key}`, space: key, label: labelOfSpace(a), machine: machineOfSpace(key), members: [], _seen: byKey.size };
+      byKey.set(key, sc);
+    }
+    sc.members.push(a);
+  }
+  const at = (sc) => (scopeOrder?.has?.(sc.space) ? scopeOrder.get(sc.space) : Infinity);
+  const scopes = [...byKey.values()].sort((x, y) => (at(x) - at(y)) || (x._seen - y._seen));
+  for (const sc of scopes) { sc.members.sort(cmp); delete sc._seen; }
+  return scopes;
+}
+
 /**
  * Group and sort visible top-level agents deterministically.
  * - Never global-sorts before space grouping (prevents splitting a space into multiple headers).
@@ -60,6 +106,7 @@ export function buildAgentGroups(list, {
   rankOf = (a) => RANK[a?.status] ?? 0,
   sinceOf = () => 0,
   labelOfSpace = (a) => a?.space_name || "",
+  scopeOrder = null,
 } = {}) {
   const sortId = normalizeSortMode(mode);
   const src = Array.isArray(list) ? list : [];
@@ -85,11 +132,12 @@ export function buildAgentGroups(list, {
   const pinned = eligible.filter((a) => a.pinned);
   const rest = eligible.filter((a) => !a.pinned);
 
-  pinned.sort(cmp);
+  // Pinned: flat rows, scope by scope (sidebar order), by priority inside each scope.
+  const scopes = groupPinnedByScope(pinned, { cmp, scopeOrder, labelOfSpace });
 
   const groups = [];
   if (pinned.length > 0) {
-    groups.push({ id: "pinned", label: "Pinned", status: null, idle: false, members: pinned });
+    groups.push({ id: "pinned", label: "Pinned", status: null, idle: false, members: scopes.flatMap((sc) => sc.members), scopes });
   }
 
   if (sortId === "priority" || sortId === ACTIVE_SORT) {

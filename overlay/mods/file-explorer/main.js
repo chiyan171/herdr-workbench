@@ -23,7 +23,8 @@ import Confirm from "./confirm.js";
 import { fileIcon, folderIcon } from "./icons.js";
 import * as ops from "./ops.js";
 import * as docs from "./docs.js";
-import { batchGitStatusRemote, batchListDirsRemote, batchPrefetchChildren, downloadRemoteAndOpenLocal, PREFETCH_SKIP_DIRS, resolveSpaceLocationForFiles } from "./remote-batch.js";
+import { batchGitStatusRemote, batchListDirsRemote, batchPrefetchChildren, downloadRemoteAndOpenLocal, hostTint, PREFETCH_SKIP_DIRS, resolveSpaceLocationForFiles } from "./remote-batch.js";
+const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 import { formatShortcut } from "./shortcut.js";
 import { daemonBaseUrl, findNodeBin as resolveNodeBin, isWinPlatform, openExternalTarget, pathBase } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -968,7 +969,8 @@ export default class Files extends View {
       .hover(st => st.bg(t.hover).text_color(note === "done" ? t.ansi2 : note === "error" ? t.error : t.foreground))
       .tooltip(note === "error" ? `刷新失败：${this.refreshNote.error}` : busy ? "正在刷新…" : this.on ? `刷新目录（重新读取 SSH 远程机 ${this.on}）` : "刷新目录")
       .on_click((_e, cx) => this.manualRefresh(cx))
-      .child(label ?? "↻");
+      // Same icon and spinner as Git's ↻.
+      .child(label ?? (busy ? svg("mods/workspace-chrome/spinner.svg").size(this.on ? 12 : 13).flex_none().spin(900) : svg("mods/file-explorer/refresh.svg").size(this.on ? 12 : 13).flex_none()));
   }
 
   resetSpaceDir(spaceId, cx) {
@@ -1833,9 +1835,11 @@ export default class Files extends View {
         .when(Boolean(this.on), el => {
           const mInfo = (machines() ?? []).find((m) => m?.name === this.on);
           const ready = !mInfo || mInfo.layout === "ready";
-          return el.child(h_flex().id("fe-remote-badge").h(18).px(5).gap(4).flex_none().items_center().rounded(5).bg(t.raised).text_size(10.5).text_color(t.muted)
-            .tooltip(ready ? `当前跟随 SSH 远程机 ${this.on}` : `SSH 远程机 ${this.on} 未连接 (${mInfo.layout})`)
-            .child(div().flex_none().w(5).h(5).rounded(3).bg(ready ? t.ansi2 : t.dim))
+          // The SSH host chip shared with Agents and Git (hostTint): server icon, one color per host, grey offline.
+          const ink = ready ? (t[hostTint(this.on)] ?? t.accent) : t.dim;
+          return el.child(h_flex().id("fe-remote-badge").h(18).px(5).gap(3).flex_none().items_center().rounded(5).bg(tint(ink, "1F")).text_size(10.5).font_medium().text_color(ink)
+            .tooltip(ready ? `SSH 远程机 ${this.on} · 已连接` : `SSH 远程机 ${this.on} · 未连接 (${mInfo.layout})`)
+            .child(svg("mods/workspace-chrome/server.svg").size(10).flex_none())
             .child(this.on));
         })
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12 : 11.5).text_color(t.dim).child(this.root?.split(/[\\/]/).pop() ?? ""))

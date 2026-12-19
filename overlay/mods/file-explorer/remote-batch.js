@@ -375,3 +375,11 @@ export async function uploadLocalFile(localPath, on, remoteDir, execFn, opts = {
   if (r.code !== 0) throw new Error(r.stderr?.trim() || "Remote upload failed");
   return { name, path: remoteDest };
 }
+
+// SSH host chip color: one theme color per host, the same as Agents (mark-agents-unread/host.js).
+export const HOST_TINTS = ["ansi4", "ansi5", "ansi6", "ansi3"];
+export function hostTint(name) {
+  let h = 2166136261;
+  for (const ch of String(name ?? "")) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }
+  return HOST_TINTS[h % HOST_TINTS.length];
+}

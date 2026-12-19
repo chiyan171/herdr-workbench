@@ -33,7 +33,7 @@ import { layout as lanes, TOP, MID } from "./lanes.js";
 import { buildChangeTree, collectDirKeys, flattenChangeTree } from "./tree.js";
 import { buildRefRows, collectReachableShas, computeGitLayout, filterCommitIndices } from "./refs-tree.js";
 import { detectSessionAgent, resolveDefaultWriter } from "./models.js";
-import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, deserializeRepoSnapFromDisk, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveLogicalWidth, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk, shouldNotifySizeChange } from "./git-state.js";
+import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, hostTint, deserializeRepoSnapFromDisk, formatRepoIdentity, hydrateRepoSnap, isGitPanelVisible, isStageBadgeHit, resolveDiffSource, resolveEmptyRepoLabel, resolveLogicalWidth, resolveWideSelection, resolveWorkspaceLocation, serializeRepoSnap, serializeRepoSnapForDisk, shouldNotifySizeChange } from "./git-state.js";
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek, extractSampledTips, readShallowSig, runPinnedGitLog } from "./remote-batch.js";
@@ -1941,9 +1941,11 @@ export default class GitPanel extends View {
     const mInfo = activeOn ? (machines() ?? []).find((m) => m?.name === activeOn) : null;
     const mReady = mInfo?.layout === "ready";
     const remoteBadge = activeOn
-      ? h_flex().id("git-remote-badge").h(18).px(5).gap(4).flex_none().items_center().rounded(5).bg(t.raised).text_size(10.5).text_color(t.muted)
-        .tooltip(mReady ? `当前 Space 远程主机：${activeOn}（已连接）` : `当前 Space 远程主机：${activeOn}（${mInfo?.layout || "离线"}）`)
-        .child(div().flex_none().w(6).h(6).rounded(3).bg(mReady ? t.ansi2 : t.dim))
+      // The SSH host chip shared with Agents and Files (hostTint): server icon, one color per host, grey offline.
+      ? h_flex().id("git-remote-badge").h(18).px(5).gap(3).flex_none().items_center().rounded(5).bg(tint(mReady ? (t[hostTint(activeOn)] ?? t.accent) : t.dim, "1F")).text_size(10.5).font_medium()
+        .text_color(mReady ? (t[hostTint(activeOn)] ?? t.accent) : t.dim)
+        .tooltip(mReady ? `SSH 远程机 ${activeOn} · 已连接` : `SSH 远程机 ${activeOn} · 未连接（${mInfo?.layout || "离线"}）`)
+        .child(svg("mods/workspace-chrome/server.svg").size(10).flex_none())
         .child(activeOn)
       : null;
 

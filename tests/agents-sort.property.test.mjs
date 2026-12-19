@@ -144,8 +144,12 @@ test("AS4: Pinned stays top, deduplicates pinned sub-agents, and preserves compl
   });
 
   assert.deepEqual(res.groups.map((g) => g.id), ["pinned", "sp-s1", "sp-s2"]);
-  assert.deepEqual(res.groups[0].members.map((a) => a.address), ["t-pin-blocked", "t-pin-idle"]);
-  assert.deepEqual(res.agentOrder, ["t-pin-blocked", "t-pin-idle", "t-b", "t-a", "t-c"]);
+  // Pins are grouped by scope (sidebar order; first seen without one), priority inside a scope.
+  assert.deepEqual(res.groups[0].members.map((a) => a.address), ["t-pin-idle", "t-pin-blocked"]);
+  assert.deepEqual(res.groups[0].scopes.map((sc) => sc.space), ["s1", "s2"]);
+  assert.deepEqual(res.agentOrder, ["t-pin-idle", "t-pin-blocked", "t-b", "t-a", "t-c"]);
+  const ordered = buildAgentGroups(list, { mode: "space-priority", rankOf: (a) => RANK[a.status], sinceOf: () => 1000, scopeOrder: new Map([["s2", 0], ["s1", 1]]) });
+  assert.deepEqual(ordered.groups[0].members.map((a) => a.address), ["t-pin-blocked", "t-pin-idle"], "sidebar order wins over first seen");
   assert.equal(new Set(res.agentOrder).size, res.agentOrder.length);
 });
 
@@ -437,7 +441,7 @@ test("AS11: both grouped and space-priority float spaces by priority (Needs you 
     });
 
     // Expected outer group order:
-    //   pinned (sorted: done > idle)
+    //   pinned (by scope, first seen without a sidebar order: s1 then s3)
     //   sp-s5  (rank 4 via sub-agent blocked)
     //   sp-s3  (rank 3 done)
     //   sp-s2  (rank 2 working, original order 1 before s4)
@@ -449,13 +453,13 @@ test("AS11: both grouped and space-priority float spaces by priority (Needs you 
       ["pinned", "sp-s5", "sp-s3", "sp-s2", "sp-s4", "sp-s1", "sp-s6"],
       `outer space order mismatch in mode=${mode}`,
     );
-    assert.deepEqual(res.groups[0].members.map((a) => a.address), ["t-pin-done", "t-pin-idle"]);
+    assert.deepEqual(res.groups[0].members.map((a) => a.address), ["t-pin-idle", "t-pin-done"]);
     // Inner members inside s2 and s4 MUST sort working before idle even when idle has newer sinceOf
     assert.deepEqual(res.groups[3].members.map((a) => a.address), ["t-s2-work-old", "t-s2-idle-new"]);
     assert.deepEqual(res.groups[4].members.map((a) => a.address), ["t-s4-work-a", "t-s4-idle"]);
     // agentOrder matches visual order 1:1
     assert.deepEqual(res.agentOrder, [
-      "t-pin-done", "t-pin-idle",
+      "t-pin-idle", "t-pin-done",
       "t-s5-sub-blocked",
       "t-s3-done",
       "t-s2-work-old", "t-s2-idle-new",
