@@ -15,7 +15,7 @@ import { KEY as UNREAD, marks, toggle } from "./unread.js";
 import * as pins from "./pins.js";
 import * as alias from "./alias.js";
 import {
-  ACTIVE_SORT, RANK, SORTS, buildAgentGroups, detectBackgroundFinishAddresses, isSectionOpen, isSpaceGroupedMode, resolveAutoUnfoldTargets, resolveSortMeta, machineOfSpace, sidebarScopeOrder, toggleSectionOpen,
+  ACTIVE_SORT, RANK, SORTS, buildAgentGroups, stampScopeActivity, detectBackgroundFinishAddresses, isSectionOpen, isSpaceGroupedMode, resolveAutoUnfoldTargets, resolveSortMeta, machineOfSpace, sidebarScopeOrder, toggleSectionOpen,
 } from "./sort-core.js";
 import { scrollLane } from "./scroll-lane.js";
 import { hostTint } from "./host.js";
@@ -133,6 +133,10 @@ export default class Agents extends View {
     // Each agent's last state and when it changed (ms), kept across restarts.
     try { this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}"); } catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
+    // Each space's last start (an agent in it began working or asked), for the grouped views' order;
+    // kept across restarts.
+    try { this.scopeStarted = JSON.parse(localStorage.getItem("scopes.started") ?? "{}"); } catch { this.scopeStarted = {}; }
+    if (!this.scopeStarted || typeof this.scopeStarted !== "object" || Array.isArray(this.scopeStarted)) this.scopeStarted = {};
     try { this.pendingPins = JSON.parse(localStorage.getItem("pins") ?? "[]"); } catch { this.pendingPins = []; }
     if (!Array.isArray(this.pendingPins)) this.pendingPins = [];
     if (!this.pendingPins.length) localStorage.removeItem("pins");
@@ -181,6 +185,15 @@ export default class Agents extends View {
     const choices = helperChoices();
     const stale = Object.keys(choices).filter((k) => !listed.has(k) && !(k in this.changed));
     if (stale.length) { for (const k of stale) delete choices[k]; saveHelperChoices(choices); }
+  }
+
+  // Moves the spaces whose agents started (working, or blocked asking) to the top of the grouped
+  // views, at the time they started (track() stamps it); a finish leaves them where they are.
+  trackScopes(list, now) {
+    const { next, dirty } = stampScopeActivity(this.scopeStarted, list, { enteredAt: (a) => this.since(a), now });
+    if (!dirty) return;
+    this.scopeStarted = next;
+    localStorage.setItem("scopes.started", JSON.stringify(next));
   }
 
   // Keep offline pins until their terminal returns, and keep each pending until
@@ -456,6 +469,7 @@ export default class Agents extends View {
     this.migratePins(all);
     const shown = focused()?.agent;
     this.track(list, now);
+    this.trackScopes(list, now);
     // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
     // it, it gets no row of its own, unless it's pinned.
     const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
@@ -476,6 +490,7 @@ export default class Agents extends View {
       sinceOf: (a) => this.since(a),
       labelOfSpace: (a) => (hidden ? alias.project(a.space_name || "") : a.space_name || ""),
       scopeOrder: sidebarScopeOrder(shared("space.folders")?.root, spaces().map((s) => s.id)),
+      scopeActiveAt: this.scopeStarted,
     });
     list = orderedAgents;
     setAgentOrder(agentOrder);

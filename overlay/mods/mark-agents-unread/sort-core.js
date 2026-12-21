@@ -1,8 +1,10 @@
 // Pure, zero-dependency Agents sorting & grouping core (runs in QuickJS and Node property tests).
 // Supports 4 modes:
 //   - "priority":        Global priority sections (Needs you > Done > Working > Idle)
-//   - "grouped":         Grouped by space (outer spaces sorted by priority, same tier keeps original order; inner agents sorted by priority; flat rows)
-//   - "space-priority":  Grouped by space (outer spaces sorted by priority, same tier keeps original order; inner agents sorted by priority with adaptive status sub-sections & default-folded Idle)
+//   - "grouped":         Grouped by space (outer spaces most recently started first, see stampScopeActivity; never-started
+//                        spaces after them by priority, same tier keeps original order; inner agents sorted by priority; flat rows)
+//   - "space-priority":  Grouped by space (outer spaces ordered as in "grouped"; inner agents sorted by priority with
+//                        adaptive status sub-sections & default-folded Idle)
 //   - "active-priority": Priority sections filtered to active agents only (blocked > done > working; idle hidden)
 
 export const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
@@ -47,6 +49,41 @@ export function comparePriority(a, b, { rankOf, sinceOf, indexOf }) {
   const qd = (b.seq ?? 0) - (a.seq ?? 0);
   if (qd !== 0) return qd;
   return (indexOf.get(a.address) ?? 0) - (indexOf.get(b.address) ?? 0);
+}
+
+// The states that move a space up in the grouped views: an agent starting work, or stopping to ask.
+// Finishing (done) and being looked at (idle) never do, so a finished space stays where it rose to.
+export const SCOPE_STARTS = new Set(["working", "blocked"]);
+// A space no longer listed keeps its place this long, then is forgotten.
+export const SCOPE_KEEP_MS = 30 * 86400000;
+
+/**
+ * Most-recently-started order for the grouped views, as Codex, Claude Code and Paseo float the project
+ * last worked in: `prev` (space id -> ms) is moved on by every listed agent now working or blocked, to
+ * the time it entered that state (`enteredAt(a)`, else `now`). Never moved back: a space keeps its
+ * place when its agents finish, and leaves it only when another space starts after it. A space with
+ * no record yet is placed once by a done agent, at its finish (it ran unwatched).
+ * Returns { next, dirty } (dirty: something to persist).
+ */
+export function stampScopeActivity(prev, list, { enteredAt = () => 0, now = Date.now(), keepMs = SCOPE_KEEP_MS } = {}) {
+  const next = prev && typeof prev === "object" && !Array.isArray(prev) ? { ...prev } : {};
+  let dirty = false;
+  for (const [k, v] of Object.entries(next)) if (!Number.isFinite(v)) { delete next[k]; dirty = true; }
+  const listed = new Set();
+  for (const a of Array.isArray(list) ? list : []) {
+    const key = String(a?.space ?? "");
+    if (!key) continue;
+    listed.add(key);
+    // A done agent places a space with no record yet (it ran while no window watched it, or before
+    // this order existed), once, at when it finished; a space with a record never moves on a finish.
+    if (!SCOPE_STARTS.has(a.status) && !(a.status === "done" && !(key in next))) continue;
+    const t = Number(enteredAt(a));
+    const at = Number.isFinite(t) && t > 0 ? Math.min(t, now) : now;
+    if (!(next[key] >= at)) { next[key] = at; dirty = true; }
+  }
+  // Gone and old only: the list alone is empty right after a start.
+  for (const [k, v] of Object.entries(next)) if (!listed.has(k) && now - v > keepMs) { delete next[k]; dirty = true; }
+  return { next, dirty };
 }
 
 // A space id says its machine: "<machine>/<id>" away, bare on this computer.
@@ -107,6 +144,7 @@ export function buildAgentGroups(list, {
   sinceOf = () => 0,
   labelOfSpace = (a) => a?.space_name || "",
   scopeOrder = null,
+  scopeActiveAt = null,
 } = {}) {
   const sortId = normalizeSortMode(mode);
   const src = Array.isArray(list) ? list : [];
@@ -163,8 +201,8 @@ export function buildAgentGroups(list, {
     }
   } else {
     // Group strictly by space ID (which includes `<machine>/` for remote machines, separating same-named spaces).
-    // Both "grouped" and "space-priority" sort inner agents by priority and float more urgent spaces to the top
-    // (Needs you > Done > Working > Idle), preserving original space order within the same priority tier.
+    // Both "grouped" and "space-priority" sort inner agents by priority and order spaces most recently started
+    // first; spaces never started float by urgency (Needs you > Done > Working > Idle), then original order.
     const bySpace = new Map();
     const spaceGroups = [];
     for (let i = 0; i < rest.length; i++) {
@@ -197,11 +235,22 @@ export function buildAgentGroups(list, {
       }
       g._sortRank = maxRank;
     }
-    spaceGroups.sort((a, b) => (b._sortRank - a._sortRank) || (a._origOrder - b._origOrder));
+    // Most recently started space first (stampScopeActivity); spaces never started (or no record
+    // given) after them by priority tier, then in original order. Started spaces tied on the same
+    // moment keep original order, not urgency: a finish must never move a started space.
+    const startedAt = (g) => {
+      const v = scopeActiveAt instanceof Map ? scopeActiveAt.get(g.space) : scopeActiveAt?.[g.space];
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    };
+    for (const g of spaceGroups) g._startedAt = startedAt(g);
+    spaceGroups.sort((a, b) => (b._startedAt - a._startedAt)
+      || (a._startedAt === 0 ? b._sortRank - a._sortRank : 0)
+      || (a._origOrder - b._origOrder));
     for (let i = 0; i < spaceGroups.length; i++) {
       const g = spaceGroups[i];
       delete g._origOrder;
       delete g._sortRank;
+      delete g._startedAt;
       groups.push(g);
     }
   }

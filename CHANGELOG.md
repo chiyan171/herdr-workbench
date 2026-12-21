@@ -8,6 +8,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ### Added
 - **Files 进入此目录**: Any folder in the Files tree can become its top folder, local and SSH alike: the `进入 ›` pill at the end of the selected folder row, a double-click, the folder's right-click `进入此目录`, or ⌘↓ (Ctrl+↓ elsewhere); ⌘↑ / `↑` go to the parent and `重置` back to the Space's own folder. The path bar (↑ / path / 跳转 / 重置) now also shows locally once the top folder has been changed. Locked by `FE1–FE6`.
 
+### Changed
+- **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
+
 ## [1.1.0] - 2026-12-15
 
 ### Added
