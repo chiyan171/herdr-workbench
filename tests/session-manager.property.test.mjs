@@ -32,6 +32,7 @@ import {
   isRowMenuBadgeHit,
   isScheduledSession,
   isSlashControlCommand,
+  isStaleInFlight,
   isTerminalBusy,
   liveSessionKey,
   machinesFingerprint,
@@ -40,9 +41,11 @@ import {
   pickDefaultTargetSpaceId,
   planRemoteMachineSync,
   prepareSessions,
+  pruneStaleRemoteInFlight,
   reconcileLiveTerminals,
   recordSessionOrigin,
   resolveActiveProjectDir,
+  resolveHeaderSyncState,
   resolveRestoreTarget,
   resolveSessionOriginView,
   resolveSessionTitle,
@@ -53,6 +56,7 @@ import {
 } from "../overlay/mods/session-manager/core.js";
 import { collectSessions } from "../overlay/mods/session-manager/session-index.mjs";
 import { applySessionOp } from "../overlay/mods/session-manager/session-ops.mjs";
+import { runRemotePython } from "../overlay/mods/session-manager/remote-exec.js";
 import { readSessionDetailsBatch } from "../overlay/mods/session-manager/session-detail.mjs";
 
 function makeRng(seed) {
@@ -2028,4 +2032,89 @@ test("SM28: rename auto-restart uses the verified same-tab restart worker with o
   assert.ok(commit.includes("this.reconnectLiveSession(s, cx, { fromRename: true, title: updatedTitle })"), "commitRename must restart the current tab automatically after title persistence");
   assert.ok(commit.includes("this.reconnectLiveSession(real, cx, { fromRename: true, title: updatedTitle })"), "promoted live-only rename must restart via the same verified path");
   assert.ok(smSrc.includes("this.renameAutoReconnect = canAuto;"), "rename modal must keep auto CLI title sync enabled by default for idle resumable live sessions");
+});
+
+test("SM29: SSH remote sync never wedges '同步中' — decoupled local/remote, manual trigger, stale inFlight eviction, and hung-RPC deadline", async () => {
+  // 1. isStaleInFlight catches legacy bare Promises, missing deadlines, and expired entries
+  const now = 1_000_000;
+  assert.equal(isStaleInFlight(null, now), true);
+  assert.equal(isStaleInFlight(Promise.resolve([]), now), true, "legacy bare Promise from hot-reload must be treated as stale");
+  assert.equal(isStaleInFlight({ promise: Promise.resolve([]), startedAt: now - 5000, deadlineAt: 0 }, now), true);
+  assert.equal(isStaleInFlight({ promise: Promise.resolve([]), startedAt: now - 30000, deadlineAt: now - 1 }, now), true);
+  assert.equal(isStaleInFlight({ promise: Promise.resolve([]), startedAt: now - 2000, deadlineAt: now + 20000 }, now), false);
+
+  // 2. pruneStaleRemoteInFlight evicts wedged entries AND clears orphaned syncing: true flags
+  const inFlightMap = new Map([
+    ["host-fresh", { promise: Promise.resolve([]), startedAt: now - 1000, deadlineAt: now + 20000 }],
+    ["host-wedged", { promise: new Promise(() => {}), startedAt: now - 40000, deadlineAt: now - 5000 }],
+    ["host-legacy", new Promise(() => {})],
+  ]);
+  const statusMap = new Map([
+    ["host-fresh", { ok: true, syncing: true, count: 3, syncedAt: now - 5000, failCount: 0, retryAfter: 0 }],
+    ["host-wedged", { ok: true, syncing: true, count: 7, syncedAt: now - 60000, failCount: 0, retryAfter: 0 }],
+    ["host-legacy", { ok: false, syncing: true, count: 0, syncedAt: 0, failCount: 1, retryAfter: 0 }],
+    ["host-orphan", { ok: true, syncing: true, count: 2, syncedAt: now - 10000, failCount: 0, retryAfter: 0 }],
+  ]);
+  const res = pruneStaleRemoteInFlight(inFlightMap, statusMap, now, 25000);
+  assert.equal(res.changed, true);
+  assert.deepEqual(res.pruned.sort(), ["host-legacy", "host-wedged"]);
+  assert.deepEqual(res.clearedOrphans, ["host-orphan"]);
+  assert.equal(inFlightMap.has("host-fresh"), true);
+  assert.equal(inFlightMap.has("host-wedged"), false);
+  assert.equal(inFlightMap.has("host-legacy"), false);
+  assert.equal(statusMap.get("host-fresh").syncing, true, "fresh in-flight machine must remain syncing");
+  assert.equal(statusMap.get("host-wedged").syncing, false, "wedged machine must reset syncing=false");
+  assert.equal(statusMap.get("host-wedged").count, 7, "wedged machine must preserve cached count");
+  assert.equal(statusMap.get("host-orphan").syncing, false, "orphaned syncing flag without inFlight must clear");
+
+  // 3. planRemoteMachineSync handles trigger='manual' (bypasses ok/backoff, targets specific ready machine)
+  const manualStatus = new Map([
+    ["host-ok", { ok: true, error: null, offline: false, syncing: false, syncedAt: now - 1000, failCount: 0, retryAfter: 0 }],
+    ["host-fail", { ok: false, error: "timeout", offline: false, syncing: false, syncedAt: 0, failCount: 3, retryAfter: now + 999999 }],
+  ]);
+  const pManualOk = planRemoteMachineSync({
+    machinesList: [{ name: null, layout: "ready" }, { name: "host-ok", layout: "ready" }, { name: "host-fail", layout: "ready" }],
+    remoteStatus: manualStatus,
+    diskHydrated: new Set(["host-ok", "host-fail"]),
+    now,
+    trigger: "manual",
+    targetMachine: "host-ok",
+  });
+  assert.deepEqual(pManualOk.toSync, ["host-ok"], "manual refresh must re-sync an already-ok target host immediately");
+  const pManualBackoff = planRemoteMachineSync({
+    machinesList: [{ name: null, layout: "ready" }, { name: "host-ok", layout: "ready" }, { name: "host-fail", layout: "ready" }],
+    remoteStatus: manualStatus,
+    diskHydrated: new Set(["host-ok", "host-fail"]),
+    now,
+    trigger: "manual",
+    targetMachine: "host-fail",
+  });
+  assert.deepEqual(pManualBackoff.toSync, ["host-fail"], "manual refresh must bypass exponential backoff for the clicked host");
+
+  // 4. resolveHeaderSyncState isolates local vs remote header '同步中' state
+  assert.equal(resolveHeaderSyncState({ curHostMachine: "", localSyncing: false, curMachineStatus: { syncing: true } }), false, "local header must never spin for remote sync");
+  assert.equal(resolveHeaderSyncState({ curHostMachine: "", localSyncing: true, curMachineStatus: null }), true);
+  assert.equal(resolveHeaderSyncState({ curHostMachine: "ssh-box", localSyncing: true, curMachineStatus: { syncing: false } }), false, "remote header must track only its own machine sync");
+  assert.equal(resolveHeaderSyncState({ curHostMachine: "ssh-box", localSyncing: false, curMachineStatus: { syncing: true } }), true);
+
+  // 5. runRemotePython with sleepFn rejects promptly when an SSH exec RPC hangs forever
+  const hungExec = () => new Promise(() => {});
+  const t0 = Date.now();
+  await assert.rejects(
+    runRemotePython(hungExec, "ssh-box", "print('ok')\n", ["index", "ssh-box", "100"], {
+      timeout: 3000,
+      totalTimeout: 3000,
+      sleepFn: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 40))),
+    }),
+    /timeout/i,
+  );
+  assert.ok(Date.now() - t0 < 2000, "hung remote exec must reject promptly via sleepFn deadline");
+
+  // 6. Host-contract assertions on session-manager/main.js
+  const smSrc = fs.readFileSync(new URL("../overlay/mods/session-manager/main.js", import.meta.url), "utf8");
+  assert.equal(smSrc.includes("Promise.allSettled([localJob, ...remoteJobs])"), false, "ensureLoaded must never couple local sync to all remote SSH machines");
+  assert.equal(smSrc.includes("writeTextFile(remoteCachePath("), false, "remote disk cache must not use create-only writeTextFile(..., null)");
+  assert.equal(smSrc.includes("writeTextFile(\n      spaceOriginsPath("), false, "space-origins.json must not use create-only writeTextFile(..., null)");
+  assert.ok(smSrc.includes("pruneStaleRemoteInFlight("), "main.js must self-heal stale remote in-flight entries");
+  assert.ok(smSrc.includes("resolveHeaderSyncState("), "main.js must isolate header '同步中' state per active machine");
 });

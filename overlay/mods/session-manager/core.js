@@ -1845,11 +1845,75 @@ export function mergeUndoState(prevUndo, nextUndo) {
 export const REMOTE_BACKOFF_BASE_MS = 30000;
 export const REMOTE_BACKOFF_MAX_MS = 300000;
 export const REMOTE_SELECT_STALE_MS = 60000;
+export const REMOTE_SYNC_EXEC_TIMEOUT_MS = 15000;
+export const REMOTE_SYNC_DEADLINE_MS = 25000;
+export const LOCAL_SYNC_DEADLINE_MS = 30000;
 
 export function nextRemoteBackoffMs(failCount) {
   const n = Math.floor(Number(failCount) || 0);
   if (n <= 0) return 0;
   return Math.min(REMOTE_BACKOFF_MAX_MS, REMOTE_BACKOFF_BASE_MS * (2 ** Math.min(4, n - 1)));
+}
+
+export function isStaleInFlight(entry, now = Date.now(), maxAgeMs = REMOTE_SYNC_DEADLINE_MS) {
+  if (!entry || typeof entry !== "object") return true;
+  if (typeof entry.promise?.then !== "function") return true;
+  const deadline = Number(entry.deadlineAt) || 0;
+  const started = Number(entry.startedAt) || 0;
+  if (!(deadline > 0)) return true;
+  if (now >= deadline) return true;
+  if (started > 0 && maxAgeMs > 0 && now - started >= maxAgeMs) return true;
+  return false;
+}
+
+export function pruneStaleRemoteInFlight(
+  machineInFlight,
+  remoteStatus,
+  now = Date.now(),
+  maxAgeMs = REMOTE_SYNC_DEADLINE_MS,
+) {
+  const pruned = [];
+  const clearedOrphans = [];
+  if (machineInFlight instanceof Map) {
+    for (const [name, entry] of [...machineInFlight.entries()]) {
+      if (!isStaleInFlight(entry, now, maxAgeMs)) continue;
+      machineInFlight.delete(name);
+      pruned.push(name);
+      if (remoteStatus instanceof Map) {
+        const prev = remoteStatus.get(name) || {};
+        const failCount = (prev.failCount || 0) + 1;
+        remoteStatus.set(name, {
+          ok: Boolean(prev.ok),
+          error: "同步超时（已自动重置）",
+          offline: false,
+          syncing: false,
+          count: prev.count ?? 0,
+          syncedAt: prev.syncedAt || 0,
+          failCount,
+          retryAfter: now + nextRemoteBackoffMs(failCount),
+        });
+      }
+    }
+  }
+  if (remoteStatus instanceof Map) {
+    for (const [name, st] of [...remoteStatus.entries()]) {
+      if (!st?.syncing) continue;
+      if (machineInFlight instanceof Map && machineInFlight.has(name)) continue;
+      remoteStatus.set(name, { ...st, syncing: false });
+      clearedOrphans.push(name);
+    }
+  }
+  return { pruned, clearedOrphans, changed: pruned.length > 0 || clearedOrphans.length > 0 };
+}
+
+export function resolveHeaderSyncState({
+  curHostMachine = "",
+  localSyncing = false,
+  curMachineStatus = null,
+} = {}) {
+  const host = normalizeMachine(curHostMachine);
+  if (host) return Boolean(curMachineStatus?.syncing);
+  return Boolean(localSyncing);
 }
 
 export function machinesFingerprint(machinesList = []) {
@@ -1919,6 +1983,15 @@ export function planRemoteMachineSync({
   if (trigger === "force") {
     for (const [name, layout] of present.entries()) {
       if (layout === "ready" && !inFlight?.has?.(name)) toSync.push(name);
+    }
+  } else if (trigger === "manual") {
+    const want = normalizeMachine(targetMachine);
+    if (want) {
+      if (present.get(want) === "ready" && !inFlight?.has?.(want)) toSync.push(want);
+    } else {
+      for (const [name, layout] of present.entries()) {
+        if (layout === "ready" && !inFlight?.has?.(name)) toSync.push(name);
+      }
     }
   } else if (trigger === "select") {
     const want = normalizeMachine(targetMachine);

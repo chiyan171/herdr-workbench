@@ -6,20 +6,21 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, machines, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, terminals, theme, window as app, writeTextFile,
+  appHome, checking, exec, focused, home, machines, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, terminals, theme, window as app,
 } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { runRemotePython } from "./remote-exec.js";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform } from "./platform-runtime.js";
 import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
 import {
+  LOCAL_SYNC_DEADLINE_MS, REMOTE_SYNC_DEADLINE_MS, REMOTE_SYNC_EXEC_TIMEOUT_MS,
   agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, buildSuspendedIdSet, canDeleteSession,
   canReconnectLiveTerminal, captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectSuspendCandidates, collectVisibleSessionKeys,
   computeSessionLayout, detectLiveSessionIds, extractTerminalMachine, formatRelativeTime,
-  isConfirmedShell, pendingSuspendSnapshot, getMachineSuspendSnapshot, getSuspendButtonState, groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
+  isConfirmedShell, isStaleInFlight, pendingSuspendSnapshot, getMachineSuspendSnapshot, getSuspendButtonState, groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
   mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine, normalizeSuspendStore,
-  partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, planSuspendRestoreBatches, prepareSessions,
-  parseResumeFromArgv, projectLabel, reconcileLiveTerminals, recordSessionOrigin, resolveActiveProjectDir, resolveRestoreTarget,
+  partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, planSuspendRestoreBatches, prepareSessions, pruneStaleRemoteInFlight,
+  parseResumeFromArgv, projectLabel, reconcileLiveTerminals, recordSessionOrigin, resolveActiveProjectDir, resolveHeaderSyncState, resolveRestoreTarget,
   resolveSessionOriginView, resolveSessionTitle, resolveSuspendedEntryAction, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey,
 } from "./core.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -60,10 +61,35 @@ if (typeof cacheState.source !== "string") cacheState.source = "";
 if (typeof cacheState.diskLoaded !== "boolean") cacheState.diskLoaded = false;
 if (typeof cacheState.rev !== "number") cacheState.rev = 0;
 if (!cacheState.sizeByMode) cacheState.sizeByMode = { wide: 0, narrow: 0 };
-if (cacheState.inFlight === undefined) cacheState.inFlight = null;
+// On module load / hot-reload, drop any inherited in-flight promises whose old View cx may be torn down,
+// and clear orphaned syncing flags so a dead SSH RPC can never permanently wedge the UI on "同步中".
+cacheState.inFlight = null;
+cacheState.localInFlight = null;
+cacheState.machineInFlight.clear();
+for (const [mKey, st] of [...cacheState.remoteStatus.entries()]) {
+  if (st?.syncing) cacheState.remoteStatus.set(mKey, { ...st, syncing: false });
+}
 if (!(globalThis[DETAIL_CACHE_KEY] instanceof Map)) globalThis[DETAIL_CACHE_KEY] = new Map();
 const detailCache = globalThis[DETAIL_CACHE_KEY];
 let cachedRemotePyScript = null;
+
+function withDeadline(promise, ms, sleepFn, label = "sync timeout") {
+  if (typeof sleepFn !== "function" || !(ms > 0)) return promise;
+  promise.catch(() => {});
+  return Promise.race([
+    promise,
+    Promise.resolve(sleepFn(ms)).then(() => {
+      throw new Error(`${label} (${ms}ms)`);
+    }),
+  ]);
+}
+
+async function writeJsonFile(filePath, obj, pretty = false) {
+  const dir = String(filePath || "").replace(/[/\\][^/\\]+$/, "");
+  if (dir) await mkdir(dir, { recursive: true });
+  const text = pretty ? JSON.stringify(obj, null, 2) + "\n" : JSON.stringify(obj);
+  await writeFile(filePath, text, "utf8");
+}
 
 async function loadRemotePyScript() {
   if (cachedRemotePyScript) return cachedRemotePyScript;
@@ -269,18 +295,35 @@ export default class SessionManager extends View {
     this.ensureLoaded(cx, { force: false });
     this._pollTimer = cx.timer.every(5000, (cx) => {
       if (app()?.visible === false) return;
+      const nowMs = Date.now();
+      let healed = false;
+      if (cacheState.localInFlight && isStaleInFlight(cacheState.localInFlight, nowMs, LOCAL_SYNC_DEADLINE_MS)) {
+        cacheState.localInFlight = null;
+        healed = true;
+      }
+      if (this._ensureLoading && this._ensureLoadingStartedAt > 0 && nowMs - this._ensureLoadingStartedAt >= LOCAL_SYNC_DEADLINE_MS + 2000) {
+        this._ensureLoading = false;
+        this._ensureLoadingStartedAt = 0;
+        this.syncing = false;
+        healed = true;
+      }
+      if (pruneStaleRemoteInFlight(cacheState.machineInFlight, cacheState.remoteStatus, nowMs, REMOTE_SYNC_DEADLINE_MS).changed) {
+        healed = true;
+      }
       const fp = this.terminalFingerprint();
       const fpChanged = fp !== this.lastTermFp;
       if (fpChanged) {
         this.lastTermFp = fp;
         this.rebuildPrepared({ broadcast: false });
         cx.notify();
+      } else if (healed) {
+        cx.notify();
       }
       const auto = shouldAutoRefreshSessions({
         prepared: this.prepared,
         liveMap: this.liveCache.map,
         cacheTs: cacheState.ts || 0,
-        nowMs: Date.now(),
+        nowMs,
         swrMs: SWR_COOLDOWN_MS,
         fpChanged,
       });
@@ -295,7 +338,14 @@ export default class SessionManager extends View {
       for (;;) {
         const cmd = await nextCommand();
         try {
-          if (cmd === "refresh") this.ensureLoaded(cx, { force: true });
+          if (cmd === "refresh") {
+            if (this.selectedMachine) {
+              this.reconcileRemoteMachines(cx, { trigger: "manual", targetMachine: this.selectedMachine, notifyUser: true });
+              this.ensureLoaded(cx, { force: false, silent: true });
+            } else {
+              this.ensureLoaded(cx, { force: true, notifyUser: true });
+            }
+          }
           else if (cmd === "toggle-suspend") this.toggleSuspendForMachine(this.selectedMachine, cx);
           else if (cmd === "suspend") this.toggleSuspendForMachine(this.selectedMachine, cx, "suspend");
           else if (cmd === "resume") this.toggleSuspendForMachine(this.selectedMachine, cx, "resume");
@@ -379,11 +429,7 @@ export default class SessionManager extends View {
 
   persistSpaceOrigins() {
     if (checking() || !cacheState.spaceOriginsLoaded) return;
-    writeTextFile(
-      spaceOriginsPath(),
-      JSON.stringify({ version: 1, origins: cacheState.spaceOrigins }, null, 2) + "\n",
-      null,
-    ).catch(() => {});
+    writeJsonFile(spaceOriginsPath(), { version: 1, origins: cacheState.spaceOrigins }, true).catch(() => {});
   }
 
   syncSessionOrigins(spaceIdBySessionId = null) {
@@ -464,11 +510,17 @@ export default class SessionManager extends View {
     return hydrated;
   }
 
-  syncRemoteMachine(name, { force = false } = {}) {
+  syncRemoteMachine(name, { force = false, sleepFn = null } = {}) {
     const mName = normalizeMachine(name);
     if (!mName) return Promise.resolve([]);
-    if (!force && cacheState.machineInFlight.has(mName)) {
-      return cacheState.machineInFlight.get(mName);
+    const now = Date.now();
+    const existingEntry = cacheState.machineInFlight.get(mName);
+    if (existingEntry) {
+      if (isStaleInFlight(existingEntry, now, REMOTE_SYNC_DEADLINE_MS)) {
+        cacheState.machineInFlight.delete(mName);
+      } else if (!force) {
+        return existingEntry.promise;
+      }
     }
     const prev = cacheState.remoteStatus.get(mName) || {};
     cacheState.remoteStatus.set(mName, {
@@ -481,10 +533,21 @@ export default class SessionManager extends View {
       failCount: prev.failCount || 0,
       retryAfter: prev.retryAfter || 0,
     });
+    const entry = { promise: null, startedAt: now, deadlineAt: now + REMOTE_SYNC_DEADLINE_MS };
     const p = (async () => {
       try {
         const pyText = await loadRemotePyScript();
-        const r = await runRemotePython(exec, mName, pyText, ["index", mName, "1000"], { timeout: 25000 });
+        const r = await withDeadline(
+          runRemotePython(exec, mName, pyText, ["index", mName, "1000"], {
+            timeout: REMOTE_SYNC_EXEC_TIMEOUT_MS,
+            totalTimeout: REMOTE_SYNC_DEADLINE_MS,
+            sleepFn,
+          }),
+          REMOTE_SYNC_DEADLINE_MS,
+          sleepFn,
+          `远程同步超时 (${mName})`,
+        );
+        if (cacheState.machineInFlight.get(mName) !== entry) return cacheState.byMachine.get(mName) || [];
         if (r.code !== 0) throw new Error((r.stderr || "").trim().split("\n")[0] || `exit ${r.code}`);
         const data = JSON.parse((r.stdout || "").trim());
         const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: mName }));
@@ -500,9 +563,10 @@ export default class SessionManager extends View {
           failCount: 0,
           retryAfter: 0,
         });
-        writeTextFile(remoteCachePath(mName), JSON.stringify(data), null).catch(() => {});
+        writeJsonFile(remoteCachePath(mName), data, false).catch(() => {});
         return list;
       } catch (e) {
+        if (cacheState.machineInFlight.get(mName) !== entry) return cacheState.byMachine.get(mName) || [];
         const failCount = (prev.failCount || 0) + 1;
         const retryAfter = Date.now() + nextRemoteBackoffMs(failCount);
         const existing = cacheState.byMachine.get(mName) || [];
@@ -519,16 +583,38 @@ export default class SessionManager extends View {
         return existing;
       }
     })().finally(() => {
-      if (cacheState.machineInFlight.get(mName) === p) cacheState.machineInFlight.delete(mName);
+      if (cacheState.machineInFlight.get(mName) === entry) {
+        cacheState.machineInFlight.delete(mName);
+        const curSt = cacheState.remoteStatus.get(mName);
+        if (curSt?.syncing) cacheState.remoteStatus.set(mName, { ...curSt, syncing: false });
+      }
     });
-    cacheState.machineInFlight.set(mName, p);
+    entry.promise = p;
+    cacheState.machineInFlight.set(mName, entry);
     return p;
   }
 
-  reconcileRemoteMachines(cx, { trigger = "auto", targetMachine = null } = {}) {
+  reconcileRemoteMachines(cx, { trigger = "auto", targetMachine = null, notifyUser = false } = {}) {
     if (checking()) return;
+    const now = Date.now();
+    const pruned = pruneStaleRemoteInFlight(cacheState.machineInFlight, cacheState.remoteStatus, now, REMOTE_SYNC_DEADLINE_MS);
+    const machinesList = machines() ?? [];
+    const wantTarget = normalizeMachine(targetMachine);
+    if (trigger === "manual" && wantTarget) {
+      const mInfo = machinesList.find((m) => m && normalizeMachine(m.name) === wantTarget);
+      if (mInfo && mInfo.layout !== "ready") {
+        if (notifyUser) {
+          notify({
+            title: "会话管理",
+            body: `远程机 ${wantTarget} 当前未连接 (${mInfo.layout || "offline"})`,
+            level: "warning",
+            timeout: 2600,
+          });
+        }
+      }
+    }
     const plan = planRemoteMachineSync({
-      machinesList: machines() ?? [],
+      machinesList,
       remoteStatus: cacheState.remoteStatus,
       inFlight: new Set(cacheState.machineInFlight.keys()),
       diskHydrated: cacheState.diskHydratedMachines,
@@ -539,18 +625,20 @@ export default class SessionManager extends View {
         ...cacheState.diskHydratedMachines,
       ],
       selectedMachine: this.selectedMachine,
-      now: Date.now(),
+      now,
       trigger,
       targetMachine,
     });
     const { toHydrate, toSync, markOffline, toRemove, fallbackSelectedMachine } = plan;
     if (!toHydrate.length && !toSync.length && !markOffline.length && !toRemove.length && fallbackSelectedMachine === null) {
+      if (pruned.changed) cx.notify();
       return;
     }
 
-    let syncChanged = false;
+    let syncChanged = pruned.changed;
     for (const name of markOffline) {
       const prev = cacheState.remoteStatus.get(name) || {};
+      cacheState.machineInFlight.delete(name);
       cacheState.remoteStatus.set(name, {
         ok: Boolean(prev.ok),
         error: prev.error === "offline" ? null : (prev.error ?? null),
@@ -564,6 +652,7 @@ export default class SessionManager extends View {
       syncChanged = true;
     }
     for (const name of toRemove) {
+      cacheState.machineInFlight.delete(name);
       cacheState.byMachine.delete(name);
       cacheState.remoteStatus.delete(name);
       cacheState.remoteHomes.delete(name);
@@ -596,11 +685,31 @@ export default class SessionManager extends View {
           }
         }
         if (toSync.length) {
-          const jobs = toSync.map((name) => this.syncRemoteMachine(name, { force: trigger === "force" }));
+          const sleepFn = (ms) => cx2.sleep(ms);
+          const forceSync = trigger === "force" || trigger === "manual";
+          const jobs = toSync.map((name) => this.syncRemoteMachine(name, { force: forceSync, sleepFn }));
           cx2.notify();
           await Promise.allSettled(jobs);
           this.sessions = mergeMachineCaches();
           this.rebuildPrepared({ broadcast: true });
+          if (notifyUser && wantTarget && toSync.includes(wantTarget)) {
+            const st = cacheState.remoteStatus.get(wantTarget);
+            if (st?.ok) {
+              notify({
+                title: "会话管理",
+                body: `已刷新 ${wantTarget}：共 ${st.count} 条会话`,
+                level: "success",
+                timeout: 2200,
+              });
+            } else if (st?.error) {
+              notify({
+                title: "会话管理",
+                body: `远程同步失败 (${wantTarget})：${st.error}`,
+                level: "error",
+                timeout: 3600,
+              });
+            }
+          }
           cx2.notify();
         }
       });
@@ -609,11 +718,18 @@ export default class SessionManager extends View {
 
   ensureLoaded(cx, { force = false, notifyUser = false, silent = false } = {}) {
     if (checking()) return;
+    const now0 = Date.now();
+    if (this._ensureLoading && this._ensureLoadingStartedAt > 0 && now0 - this._ensureLoadingStartedAt >= LOCAL_SYNC_DEADLINE_MS + 2000) {
+      this._ensureLoading = false;
+      this._ensureLoadingStartedAt = 0;
+      this.syncing = false;
+    }
     if (this._ensureLoading) {
       if (force) this._pendingForceLoad = true;
       return;
     }
     this._ensureLoading = true;
+    this._ensureLoadingStartedAt = now0;
     cx.spawn(async (cx) => {
       try {
       await cx.sleep(0);
@@ -669,57 +785,48 @@ export default class SessionManager extends View {
         cx.notify();
       }
 
+      // Always reconcile remote machines independently in the background — never couple local sync to SSH hosts!
+      this.reconcileRemoteMachines(cx, { trigger: "auto" });
+
       const age = Date.now() - (cacheState.ts || 0);
-      if (!force && cacheState.sessions.length > 0 && age < SWR_COOLDOWN_MS) {
+      if (!force && (cacheState.byMachine.get("") || []).length > 0 && age < SWR_COOLDOWN_MS) {
         this.rebuildPrepared({ broadcast: false });
         cx.notify();
-        this.reconcileRemoteMachines(cx, { trigger: "auto" });
         return;
       }
 
-      if (!cacheState.inFlight) {
-        cacheState.inFlight = (async () => {
-          const localJob = (async () => {
-            const node = await findNode();
-            if (!node) throw new Error("Node.js not found");
-            const outFile = cachePath();
-            const args = [`${appHome()}/mods/session-manager/session-index.mjs`, outFile, "2000"];
-            if (this.includeHidden) args.push("--include-hidden");
-            if (force) args.push("--force");
-            const r = await exec(node, args, { timeout: 30000 });
-            if (r.code !== 0) throw new Error(r.stderr?.trim() || `session-index failed (${r.code})`);
-            const data = JSON.parse(await readFile(outFile, "utf8"));
-            const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: "" }));
-            cacheState.byMachine.set("", list);
-            cacheState.ts = Number(data?.ts) || Date.now();
-            cacheState.source = data?.source || "sqlite-direct";
-            return list;
-          })();
-
-          const remoteJobs = remoteList.map(async (m) => {
-            if (m.layout !== "ready") {
-              const prev = cacheState.remoteStatus.get(m.name) || {};
-              cacheState.remoteStatus.set(m.name, {
-                ok: Boolean(prev.ok),
-                error: prev.error === "offline" ? null : (prev.error ?? null),
-                offline: true,
-                syncing: false,
-                count: (cacheState.byMachine.get(m.name) || []).length,
-                syncedAt: prev.syncedAt || 0,
-                failCount: prev.failCount || 0,
-                retryAfter: 0,
-              });
-              return cacheState.byMachine.get(m.name) || [];
-            }
-            return this.syncRemoteMachine(m.name, { force });
-          });
-
-          const [localRes] = await Promise.allSettled([localJob, ...remoteJobs]);
-          if (localRes.status === "rejected" && !cacheState.byMachine.size) {
-            throw localRes.reason;
-          }
+      const sleepFn = (ms) => cx.sleep(ms);
+      const now = Date.now();
+      if (cacheState.localInFlight && isStaleInFlight(cacheState.localInFlight, now, LOCAL_SYNC_DEADLINE_MS)) {
+        cacheState.localInFlight = null;
+      }
+      if (!cacheState.localInFlight) {
+        const entry = { promise: null, startedAt: now, deadlineAt: now + LOCAL_SYNC_DEADLINE_MS };
+        const p = (async () => {
+          const node = await findNode();
+          if (!node) throw new Error("Node.js not found");
+          const outFile = cachePath();
+          const args = [`${appHome()}/mods/session-manager/session-index.mjs`, outFile, "2000"];
+          if (this.includeHidden) args.push("--include-hidden");
+          if (force) args.push("--force");
+          const r = await withDeadline(
+            exec(node, args, { timeout: LOCAL_SYNC_DEADLINE_MS - 2000 }),
+            LOCAL_SYNC_DEADLINE_MS,
+            sleepFn,
+            "本地会话索引超时",
+          );
+          if (r.code !== 0) throw new Error(r.stderr?.trim() || `session-index failed (${r.code})`);
+          const data = JSON.parse(await readFile(outFile, "utf8"));
+          const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: "" }));
+          cacheState.byMachine.set("", list);
+          cacheState.ts = Number(data?.ts) || Date.now();
+          cacheState.source = data?.source || "sqlite-direct";
           return mergeMachineCaches();
-        })().finally(() => { cacheState.inFlight = null; });
+        })().finally(() => {
+          if (cacheState.localInFlight === entry) cacheState.localInFlight = null;
+        });
+        entry.promise = p;
+        cacheState.localInFlight = entry;
       }
 
       if (!silent || !this.sessions.length) {
@@ -728,7 +835,12 @@ export default class SessionManager extends View {
         cx.notify();
       }
       try {
-        this.sessions = await cacheState.inFlight;
+        this.sessions = await withDeadline(
+          cacheState.localInFlight.promise,
+          LOCAL_SYNC_DEADLINE_MS + 1000,
+          sleepFn,
+          "本地会话同步超时",
+        );
         this.rebuildPrepared({ broadcast: true });
         if (notifyUser) {
           const liveCount = this.liveCache.map?.size || 0;
@@ -741,12 +853,21 @@ export default class SessionManager extends View {
         }
       } catch (e) {
         if (!this.sessions.length) this.error = String(e?.message ?? e);
+        if (notifyUser) {
+          notify({
+            title: "会话管理",
+            body: `本地刷新失败：${String(e?.message ?? e)}`,
+            level: "error",
+            timeout: 3400,
+          });
+        }
       } finally {
         this.syncing = false;
         cx.notify();
       }
       } finally {
         this._ensureLoading = false;
+        this._ensureLoadingStartedAt = 0;
         if (this._pendingForceLoad) {
           this._pendingForceLoad = false;
           this.ensureLoaded(cx, { force: true, silent: true });
@@ -2612,6 +2733,7 @@ export default class SessionManager extends View {
     const curMachineReady = curMachineInfo?.layout === "ready";
     const curMachineStatus = curHostMachine ? cacheState.remoteStatus?.get(curHostMachine) : null;
     const curMachineSyncing = Boolean(curMachineStatus?.syncing);
+    const headerSyncing = resolveHeaderSyncState({ curHostMachine, localSyncing: this.syncing, curMachineStatus });
     this._lastRenderCtx = { rows, liveMap, isThreePane };
     if (!isStandaloneNow) {
       const hostContextKey = `${activeSpNow?.id || ""}\0${this._activeTabId}\0${projectDir}`;
@@ -2669,7 +2791,7 @@ export default class SessionManager extends View {
               : `当前 Space 远程主机：${curHostMachine}（已连接）· 点击立即同步`)
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          this.reconcileRemoteMachines(cx, { trigger: "manual", targetMachine: curHostMachine });
+          this.reconcileRemoteMachines(cx, { trigger: "manual", targetMachine: curHostMachine, notifyUser: true });
         })
         .child(curMachineSyncing
           ? svg(CHROME("spinner")).size(10).flex_none().spin(900).text_color(t.accent)
@@ -2732,13 +2854,17 @@ export default class SessionManager extends View {
           cx.notify();
         })
         .child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量")))
-      .child(h_flex().id("sm-refresh").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("立即重新扫描当前设备全部 Agent CLI 会话")
+      .child(h_flex().id("sm-refresh").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(curHostMachine ? `立即重新同步远程机 ${curHostMachine} 的全部 Agent CLI 会话` : "立即重新扫描当前设备全部 Agent CLI 会话")
         .on_click((_e, cx) => {
-          this.ensureLoaded(cx, { force: true, notifyUser: true });
-          if (curHostMachine) this.reconcileRemoteMachines(cx, { trigger: "manual", targetMachine: curHostMachine });
+          if (curHostMachine) {
+            this.reconcileRemoteMachines(cx, { trigger: "manual", targetMachine: curHostMachine, notifyUser: true });
+            this.ensureLoaded(cx, { force: false, silent: true });
+          } else {
+            this.ensureLoaded(cx, { force: true, notifyUser: true });
+          }
         })
-        .child(this.syncing ? svg(CHROME("spinner")).size(12).spin(900) : div().child("↻"))
-        .when(!compactHeader, (e) => e.child(this.syncing ? "同步中" : "刷新")))
+        .child(headerSyncing ? svg(CHROME("spinner")).size(12).spin(900) : div().child("↻"))
+        .when(!compactHeader, (e) => e.child(headerSyncing ? "同步中" : "刷新")))
       .when(!isStandaloneNow, (e) => e.child(h_flex().id("sm-open-tab").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("在宽屏独立标签页打开（Orca 三栏模式）")
         .on_click(() => run("tabs-names.open-sessions-tab"))
         .child(compactHeader ? "↗" : "↗ 宽屏")))
@@ -2804,10 +2930,20 @@ export default class SessionManager extends View {
             .child(pill("sm-b-arm-no", "取消", false, () => { this.armedDelete = null; }))));
       })
       // Session virtual list
-      .child(this.error && !this.sessions.length
+      .child(this.error && !this.sessions.length && !curHostMachine
         ? div().flex_1().p(14).text_size(12).text_color(t.ansi1).child(this.error)
         : rows.length === 0
-          ? div().flex_1().p(14).text_size(12).text_color(t.dim).child(this.syncing ? "正在加载全部 Agent CLI 会话…" : "当前筛选条件下没有会话")
+          ? div().flex_1().p(14).text_size(12).text_color(curHostMachine && curMachineStatus?.error && !curMachineSyncing ? t.ansi1 : t.dim).child(
+            curHostMachine
+              ? (curMachineSyncing
+                ? `正在同步远程机 ${curHostMachine} 的会话…`
+                : !curMachineReady
+                  ? `远程机 ${curHostMachine} 当前离线 (${curMachineInfo?.layout || "offline"})`
+                  : curMachineStatus?.error
+                    ? `远程机 ${curHostMachine} 同步失败：${curMachineStatus.error}（点击右上角「刷新」重试）`
+                    : "当前筛选条件下没有会话")
+              : (headerSyncing ? "正在加载全部 Agent CLI 会话…" : "当前筛选条件下没有会话"),
+          )
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
             .on_mouse_down("left", (e) => {
               this.hitMenuBadge = !this.batchMode && isRowMenuBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom);
