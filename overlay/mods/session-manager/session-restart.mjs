@@ -39,6 +39,7 @@ import {
   encodePiSessionDirName,
   inferCanonicalAgent,
   normalizeBinName,
+  parseSessionFromArgv,
   redactCommandForLog,
   verifyRestartedSession,
 } from "./restart-core.js";
@@ -100,7 +101,8 @@ function makeHcRunner({ hcBin = "hc", env, mockBinDir = "" }) {
     }
   };
   const hcGet = async (addr) => {
-    const r = await hcExec(["get", addr, "--json"], 4000);
+    const isRem = String(addr ?? "").includes("/");
+    const r = await hcExec(["get", addr, "--json"], isRem ? 10000 : 4000);
     if (r.code !== 0) {
       try {
         if (JSON.parse(r.stderr)?.error?.kind === "not_found") return { state: "missing" };
@@ -110,7 +112,8 @@ function makeHcRunner({ hcBin = "hc", env, mockBinDir = "" }) {
     try { return JSON.parse(r.stdout); } catch { return null; }
   };
   const hcRead = async (addr, lines = 45) => {
-    const r = await hcExec(["read", addr, "--lines", String(lines)], 4000);
+    const isRem = String(addr ?? "").includes("/");
+    const r = await hcExec(["read", addr, "--lines", String(lines)], isRem ? 10000 : 4000);
     return r.code === 0 ? r.stdout : "";
   };
   return { hcExec, hcGet, hcRead };
@@ -169,9 +172,13 @@ export function releaseRestartLock(lockPath, { address, token, now = Date.now() 
   }
 }
 
-async function waitForRestartReadback(hcGet, expected, { maxAttempts = 20, pollMs = 300, settleVerifyMs = 450 } = {}) {
+async function waitForRestartReadback(hcGet, expected, { maxAttempts = 20, pollMs = 300, settleVerifyMs = 450, maxWaitMs = 0 } = {}) {
+  const isRem = String(expected?.address ?? "").includes("/");
+  const budgetMs = Number(maxWaitMs) > 0 ? Number(maxWaitMs) : (isRem ? 24000 : 15000);
+  const deadline = Date.now() + budgetMs;
   let lastCheck = { ok: false, code: "timeout", reason: "等待新进程启动超时" };
   for (let i = 0; i < maxAttempts; i++) {
+    if (i > 0 && Date.now() >= deadline) break;
     await sleep(pollMs);
     const cur = await hcGet(expected.address);
     const chk = verifyRestartedSession(cur, expected);
@@ -179,7 +186,11 @@ async function waitForRestartReadback(hcGet, expected, { maxAttempts = 20, pollM
       // Stability settle check: confirm CLI did not immediately crash back to shell (e.g. bad flag/auth error).
       if (settleVerifyMs > 0) {
         await sleep(settleVerifyMs);
-        const settled = await hcGet(expected.address);
+        let settled = await hcGet(expected.address);
+        if (!settled && isRem) {
+          await sleep(250);
+          settled = await hcGet(expected.address);
+        }
         const chk2 = verifyRestartedSession(settled, expected);
         if (!chk2.ok) {
           return { ok: false, code: "crashed-after-launch", reason: `新会话启动后立即退出（${chk2.reason}）`, lastInfo: settled };
@@ -188,7 +199,7 @@ async function waitForRestartReadback(hcGet, expected, { maxAttempts = 20, pollM
       }
       return { ok: true, verified: true, newFgPid: chk.newFgPid, agent: chk.agent, lastInfo: cur };
     }
-    lastCheck = chk;
+    if (cur) lastCheck = chk;
   }
   return { ok: false, verified: false, code: lastCheck.code || "verify-timeout", reason: lastCheck.reason || "重启后未能确认目标会话恢复" };
 }
@@ -326,7 +337,7 @@ export async function resolveClaudeSessionIdByPid({ pid, machine = "", homeDir =
   }
   if (typeof hcExec !== "function") return "";
   // No shell on the machine (Windows) or no file: no exact ID, and the restart asks before relying on the exit screen.
-  const r = await hcExec(["exec", "--on", machine, "--timeout", "5", "sh", "-c", `cat "\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions/${p}.json"`], 7000);
+  const r = await hcExec(["exec", "--on", machine, "--timeout", "5", "sh", "-c", `cat "\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions/${p}.json"`], 9000);
   return r.code === 0 ? parseClaudePidSession(r.stdout, p) : "";
 }
 
@@ -350,20 +361,34 @@ export async function runPreflightAction({
   // Note: Herdr `hc get --json` returns `info.screen: "exact"` (screen accuracy enum, NOT text!).
   // Only treat `info.screen` as pre-supplied text when it contains newlines; otherwise read via `hc read`.
   const inlineScreen = typeof info?.screen === "string" && info.screen.includes("\n") ? info.screen : "";
-  const screenText = inlineScreen || (info?.state === "live" ? await hcRead(addr, 60) : "");
   let exactSessionId = String(payload.exactSessionId || "").trim();
   const canonicalAgent = info?.state === "live" ? inferCanonicalAgent(info) : null;
+  const shellWrapped = info?.state === "live" && detectTargetShell(info) !== "none";
+  const liveArgv = shellWrapped
+    ? (Array.isArray(info?.foreground?.argv) ? info.foreground.argv : [])
+    : (Array.isArray(info?.argv) ? info.argv : []);
+  const argvSessionId = parseSessionFromArgv(liveArgv)?.sessionId || "";
+  const machine = addr.includes("/") ? addr.slice(0, addr.lastIndexOf("/")) : "";
+  const termCwd = info?.foreground?.cwd || info?.cwd || payload.cwd || "";
+
+  // Run `hc read` and remote Claude PID lookup in parallel (skip remote PID exec completely when argv already carries `--resume <id>`!)
+  const needScreenRead = !inlineScreen && info?.state === "live";
+  const needClaudePidLookup = !exactSessionId && !argvSessionId && info?.state === "live" && canonicalAgent === "claude";
+  const [readScreen, claudePidSid] = await Promise.all([
+    needScreenRead ? hcRead(addr, 60) : Promise.resolve(""),
+    needClaudePidLookup
+      ? resolveClaudeSessionIdByPid({ pid: info?.foreground?.pid || info?.pid, machine, homeDir, env: runEnv, hcExec })
+      : Promise.resolve(""),
+  ]);
+  const screenText = inlineScreen || readScreen;
   if (!exactSessionId && info?.state === "live") {
-    const machine = addr.includes("/") ? addr.slice(0, addr.lastIndexOf("/")) : "";
-    const termCwd = info?.foreground?.cwd || info?.cwd || payload.cwd || "";
     if (canonicalAgent === "claude") {
-      // Exact, here and on SSH machines: Claude's own record for the foreground process.
-      exactSessionId = await resolveClaudeSessionIdByPid({ pid: info?.foreground?.pid || info?.pid, machine, homeDir, env: runEnv, hcExec });
+      exactSessionId = claudePidSid;
       // Claude Code from before those records, this computer only: the project's session files by time.
-      if (!exactSessionId && !machine && !fs.existsSync(claudeSessionsDir({ homeDir, env: runEnv }))) {
+      if (!exactSessionId && !argvSessionId && !machine && !fs.existsSync(claudeSessionsDir({ homeDir, env: runEnv }))) {
         exactSessionId = resolveClaudeSessionIdFromDisk({ cwd: termCwd, createdMs: info?.created_ms || 0, homeDir });
       }
-    } else if (canonicalAgent === "pi" && !machine) {
+    } else if (canonicalAgent === "pi" && !argvSessionId && !machine) {
       exactSessionId = resolvePiSessionIdFromDisk({ cwd: termCwd, createdMs: info?.created_ms || 0, homeDir });
     }
   }
@@ -533,7 +558,12 @@ export async function runShellWrappedRestart({
       };
     }
 
-    // Stage 6: Build target-shell-specific clear + cd + launch command and send ONCE
+    const isRemote = addr.includes("/");
+    const sendTimeoutMs = isRemote ? 12000 : 6000;
+    const keyTimeoutMs = isRemote ? 8000 : 3000;
+
+    // Stage 6: Build target-shell-specific clear + cd + launch command, flush any residual mouse/Kitty
+    // escape garbage sitting in the shell's line buffer (critical on high-RTT SSH!), and send ONCE.
     const postExitInfo = await hcGet(addr);
     const launchCmd = buildShellRestartCommand(launchArgv, {
       shellKind,
@@ -545,7 +575,13 @@ export async function runShellWrappedRestart({
       return { ok: false, verified: false, code: "empty-command", reason: "恢复命令为空", shellAlive: true };
     }
 
-    const sendRes = await hcExec(["send", "--force", addr, launchCmd], 6000);
+    if (!postExitInfo || isConfirmedShell(postExitInfo) || isLiveBackAtShell(postExitInfo)) {
+      await hcExec(["keys", addr, shellKind === "cmd" ? "esc" : "ctrl+c"], keyTimeoutMs);
+      const clearDelay = timings.preSendClearMs ?? (isRemote ? 150 : 60);
+      if (clearDelay > 0) await sleep(clearDelay);
+    }
+
+    const sendRes = await hcExec(["send", "--force", addr, launchCmd], sendTimeoutMs);
     if (sendRes.code !== 0) {
       return {
         ok: false,
@@ -574,6 +610,7 @@ export async function runShellWrappedRestart({
         maxAttempts: timings.verifyAttempts ?? 30,
         pollMs: timings.verifyPollMs ?? 300,
         settleVerifyMs: timings.settleVerifyMs ?? 450,
+        maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
       },
     );
 
@@ -624,7 +661,7 @@ export async function runShellWrappedRestart({
             clearScreen: true,
           });
           if (daemonCmd) {
-            await hcExec(["send", "--force", addr, daemonCmd], 6000);
+            await hcExec(["send", "--force", addr, daemonCmd], sendTimeoutMs);
             const retryRb = await waitForRestartReadback(
               hcGet,
               {
@@ -639,6 +676,7 @@ export async function runShellWrappedRestart({
                 maxAttempts: timings.verifyAttempts ?? 30,
                 pollMs: timings.verifyPollMs ?? 300,
                 settleVerifyMs: timings.settleVerifyMs ?? 450,
+                maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
               },
             );
             if (retryRb.ok) {
@@ -722,6 +760,7 @@ export async function runRetryLaunchAction({
     if (!isConfirmedShell(info) && !isLiveBackAtShell(info)) {
       return { ok: false, verified: false, code: "not-at-shell", reason: "终端当前已有前台程序运行，已中止重试恢复" };
     }
+    const isRemote = addr.includes("/");
     const shellKind = detectTargetShell(info);
     const launchCmd = explicitCmd || buildShellRestartCommand(launchArgv, {
       shellKind: shellKind === "none" ? "posix" : shellKind,
@@ -732,7 +771,10 @@ export async function runRetryLaunchAction({
     if (!launchCmd) {
       return { ok: false, verified: false, code: "empty-command", reason: "未能构造目标 Shell 的启动命令" };
     }
-    const sendRes = await hcExec(["send", "--force", addr, launchCmd], 6000);
+    await hcExec(["keys", addr, shellKind === "cmd" ? "esc" : "ctrl+c"], isRemote ? 8000 : 3000);
+    const clearDelay = timings.preSendClearMs ?? (isRemote ? 150 : 60);
+    if (clearDelay > 0) await sleep(clearDelay);
+    const sendRes = await hcExec(["send", "--force", addr, launchCmd], isRemote ? 12000 : 6000);
     if (sendRes.code !== 0) {
       return { ok: false, verified: false, code: "send-failed", reason: sendRes.stderr.trim() || "重试发送命令失败" };
     }
@@ -750,6 +792,7 @@ export async function runRetryLaunchAction({
         maxAttempts: timings.verifyAttempts ?? 30,
         pollMs: timings.verifyPollMs ?? 300,
         settleVerifyMs: timings.settleVerifyMs ?? 450,
+        maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
       },
     );
     return {

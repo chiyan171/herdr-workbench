@@ -427,6 +427,7 @@ export default class Pane extends View {
     }
 
     const machineName = spaceObj?.machine ?? (addr.includes("/") ? addr.split("/")[0] : null);
+    const isRemote = Boolean(machineName || addr.includes("/"));
     const machineInfo = machineName ? (machines() ?? []).find((m) => m.name === machineName) : null;
     const machineConnected = !machineName || !machineInfo || machineInfo.layout === "ready";
 
@@ -448,7 +449,7 @@ export default class Pane extends View {
           requestedMode,
           exactSessionId: this._exactSessionIdForTerminal(addr),
           cwd: paneObj.cwd || spaceObj?.folder || "",
-        }, 10000);
+        }, isRemote ? 25000 : 10000);
 
         if (!pre.ok || !pre.allowed) {
           notify({ title: "无法重启会话", body: pre.reason || "当前状态不允许自动重启", level: "warning", timeout: 4200 });
@@ -500,7 +501,12 @@ export default class Pane extends View {
             expectedFgPid: pre.fgPid || null,
             expectedFgName: pre.fgName || "",
             abortIfEscalatedFromIdle: Boolean(pre.abortIfEscalatedFromIdle),
-          }, 45000);
+          }, isRemote ? 90000 : 45000);
+
+          // Safety net: if worker timed out / crashed before its finally block ran, release disk lock so user isn't stuck 120s!
+          if (res.code === "worker-parse-error" || res.code === "worker-crash") {
+            await this._runRestartWorker("lock-release", { address: addr, token }, 5000).catch(() => {});
+          }
 
           if (res.ok && res.verified) {
             this.retrySpecByTerm.delete(addr);
@@ -587,7 +593,7 @@ export default class Pane extends View {
               launchArgv: pre.targetArgv || [],
               cwd: pre.cwd || paneObj.cwd || "",
               oldFgPid: pre.fgPid || null,
-            }, 40000);
+            }, isRemote ? 65000 : 40000);
 
             // Migrate pane metadata cleanly
             if (oldPaneName) run("pane.rename", { pane: newPane.pane, name: oldPaneName });
@@ -646,7 +652,11 @@ export default class Pane extends View {
           return;
         }
         held = true;
-        const res = await this._runRestartWorker("retry-launch", { ...retrySpec, token }, 40000);
+        const isRemote = addr.includes("/");
+        const res = await this._runRestartWorker("retry-launch", { ...retrySpec, token }, isRemote ? 65000 : 40000);
+        if (res.code === "worker-parse-error" || res.code === "worker-crash") {
+          await this._runRestartWorker("lock-release", { address: addr, token }, 5000).catch(() => {});
+        }
         if (res.ok && res.verified) {
           this.retrySpecByTerm.delete(addr);
           okSame = retrySpec.mode === "resume";

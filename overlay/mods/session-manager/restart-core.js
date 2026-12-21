@@ -405,27 +405,25 @@ export function buildShellRestartCommand(argv, {
   }
 
   if (shellKind === "cmd") {
-    const parts = [];
-    if (clearScreen) parts.push("cls");
-    if (needCd) parts.push(`cd /d ${cmdQuoteArg(dir.replace(/\//g, "\\"))}`);
-    parts.push(arr.map(cmdQuoteArg).join(" "));
-    return parts.join(" && ");
+    const launch = needCd
+      ? `cd /d ${cmdQuoteArg(dir.replace(/\//g, "\\"))} && ${arr.map(cmdQuoteArg).join(" ")}`
+      : arr.map(cmdQuoteArg).join(" ");
+    return clearScreen ? `cls & ${launch}` : launch;
   }
 
   if (shellKind === "fish") {
-    const parts = [];
-    if (clearScreen) parts.push("clear");
-    if (needCd) parts.push(`cd ${shellQuote(dir)}`);
-    parts.push(arr.map(shellQuote).join(" "));
-    return parts.join("; and ");
+    const launch = needCd
+      ? `cd ${shellQuote(dir)}; and ${arr.map(shellQuote).join(" ")}`
+      : arr.map(shellQuote).join(" ");
+    return clearScreen ? `clear; ${launch}` : launch;
   }
 
   // Default: POSIX (zsh/bash/sh/dash/ksh)
-  const parts = [];
-  if (clearScreen) parts.push("clear");
-  if (needCd) parts.push(`cd ${shellQuote(dir)}`);
-  parts.push(arr.map(shellQuote).join(" "));
-  return parts.join(" && ");
+  // NEVER gate agent launch on `clear &&`: if `clear` fails (broken terminfo or stray prefix), `&&` would abort launch!
+  const launch = needCd
+    ? `cd ${shellQuote(dir)} && ${arr.map(shellQuote).join(" ")}`
+    : arr.map(shellQuote).join(" ");
+  return clearScreen ? `clear; ${launch}` : launch;
 }
 
 export function buildShellResetCommand(shellKind = "posix") {

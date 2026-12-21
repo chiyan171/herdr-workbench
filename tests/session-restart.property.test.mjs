@@ -25,6 +25,7 @@ import {
   releaseRestartLock,
   resolveClaudeSessionIdFromDisk,
   resolvePiSessionIdFromDisk,
+  runPreflightAction,
   runRetryLaunchAction,
   runShellWrappedRestart,
 } from "../overlay/mods/session-manager/session-restart.mjs";
@@ -97,13 +98,13 @@ test("SR1: cross-platform binary/shell detection & lossless flag-preserving resu
   assert.match(psCmd, /^Clear-Host; Set-Location -LiteralPath 'C:\\demo\\my repo'; & 'agy' '--conversation' 'id-1'$/);
 
   const cmdCmd = buildShellRestartCommand(["agy", "--conversation", "id-1"], { shellKind: "cmd", targetDir: "C:/demo/my repo", currentCwd: "C:/" });
-  assert.match(cmdCmd, /^cls && cd \/d "C:\\demo\\my repo" && agy --conversation id-1$/);
+  assert.match(cmdCmd, /^cls & cd \/d "C:\\demo\\my repo" && agy --conversation id-1$/);
 
   const fishCmd = buildShellRestartCommand(["agy", "--conversation", "id-1"], { shellKind: "fish", targetDir: "/srv/my repo", currentCwd: "/srv" });
-  assert.equal(fishCmd, "clear; and cd '/srv/my repo'; and agy --conversation id-1");
+  assert.equal(fishCmd, "clear; cd '/srv/my repo'; and agy --conversation id-1");
 
   const posixCmd = buildShellRestartCommand(["agy", "--conversation", "id-1"], { shellKind: "posix", targetDir: "/srv/my repo", currentCwd: "/srv" });
-  assert.equal(posixCmd, "clear && cd '/srv/my repo' && agy --conversation id-1");
+  assert.equal(posixCmd, "clear; cd '/srv/my repo' && agy --conversation id-1");
 
   assert.equal(buildShellResetCommand("powershell"), "Clear-Host");
   assert.equal(buildShellResetCommand("cmd"), "cls");
@@ -329,7 +330,7 @@ process.exit(0);
     assert.equal(okRes.newFgPid, 999);
     const stAfterOk = JSON.parse(fs.readFileSync(statePath, "utf8"));
     assert.equal(stAfterOk.keepCalled, false, "Single-session restart MUST NOT mutate keep=false via hc keep!");
-    assert.match(stAfterOk.lastSent, /clear && agy --model pro --conversation conv-8888/);
+    assert.match(stAfterOk.lastSent, /clear; agy --model pro --conversation conv-8888/);
     // Lock MUST be cleanly released
     assert.deepEqual(readLockFile(lockPath).locks, {});
     // Verify HC_* env vars were stripped on every call
@@ -651,7 +652,7 @@ if (args[0] === "get") {
     const finalState = JSON.parse(fs.readFileSync(stateFile, "utf8"));
     assert.equal(finalState.sentCmds.length, 1);
     assert.equal(finalState.sentCmds[0].hasForce, true, "hc send MUST pass --force after confirming shell so stale blocked status never blocks relaunch");
-    assert.equal(finalState.sentCmds[0].cmd, `clear && agy --conversation ${convId}`);
+    assert.equal(finalState.sentCmds[0].cmd, `clear; agy --conversation ${convId}`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -888,5 +889,170 @@ test("SR11: Codex never force-injects --no-daemon, normalizes vendor path, extra
     assert.equal(found, sid);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("SR12: SSH remote restart uses single-RPC double-ctrl+c, remote POSIX signal escalation, pre-send line flush, delayed zsh-init settle, and skips redundant preflight PID exec", { skip: process.platform === "win32" && "POSIX #!/bin/sh mock hc test" }, async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sr12-"));
+  const lockPath = path.join(tmpDir, "restarting.json");
+  const statePath = path.join(tmpDir, "mock-state.json");
+  const logPath = path.join(tmpDir, "mock-log.jsonl");
+  const mockBinDir = path.join(tmpDir, "bin");
+  fs.mkdirSync(mockBinDir, { recursive: true });
+
+  const mockHc = path.join(mockBinDir, "hc");
+  fs.writeFileSync(mockHc, `#!/usr/bin/env node
+const fs = require("fs");
+const statePath = ${JSON.stringify(statePath)};
+const logPath = ${JSON.stringify(logPath)};
+const args = process.argv.slice(2);
+const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+fs.appendFileSync(logPath, JSON.stringify({ args }) + "\\n");
+
+if (args[0] === "get") {
+  st.getCalls = (st.getCalls || 0) + 1;
+  // Simulate 1 transient SSH jitter (null response) and delayed nested .zshrc init (6 polls before zsh settles)
+  if (st.jitterOnce && st.getCalls === 2) {
+    st.jitterOnce = false;
+    fs.writeFileSync(statePath, JSON.stringify(st));
+    process.exit(1);
+  }
+  if (st.exiting && st.settleDelay > 0) {
+    st.settleDelay -= 1;
+    st.term.foreground = st.settleDelay > 0
+      ? { pid: 15092, name: "zsh", argv: ["/bin/zsh", "-ilc", "wrapper"], cwd: "/srv/demo" }
+      : { pid: 15092, name: "zsh", argv: ["/bin/zsh", "-li"], cwd: "/srv/demo" };
+    if (st.settleDelay === 0) {
+      st.exiting = false;
+      st.term.status = null;
+    }
+    fs.writeFileSync(statePath, JSON.stringify(st));
+  }
+  process.stdout.write(JSON.stringify(st.term));
+  process.exit(0);
+}
+if (args[0] === "keys") {
+  // Single-RPC double ctrl+c exits in "double-ctrlc" scenario; stubborn scenario ignores all keys!
+  if (st.scenario === "double-ctrlc" && args[2] === "ctrl+c" && args[3] === "ctrl+c") {
+    st.exiting = true;
+    st.term.foreground = { pid: 15092, name: "zsh", argv: ["/bin/zsh", "-ilc", "wrapper"], cwd: "/srv/demo" };
+    st.term.status = null;
+    fs.writeFileSync(statePath, JSON.stringify(st));
+  }
+  process.exit(0);
+}
+if (args[0] === "exec") {
+  // Remote signal escalation: hc exec --on ssh-box --timeout 6 sh -c "kill -INT 52569"
+  const cmdStr = args[args.length - 1] || "";
+  if (st.scenario === "remote-signal" && /kill -(?:INT|TERM|KILL) 52569/.test(cmdStr)) {
+    st.term.foreground = { pid: 15092, name: "zsh", argv: ["/bin/zsh", "-li"], cwd: "/srv/demo" };
+    st.term.status = null;
+    fs.writeFileSync(statePath, JSON.stringify(st));
+  }
+  process.exit(0);
+}
+if (args[0] === "send") {
+  const sendIdx = args[1] === "--force" ? 3 : 2;
+  st.lastSent = args[sendIdx];
+  st.term.status = { app: "claude-code", state: "idle" };
+  st.term.foreground = { pid: 66001, name: "claude", argv: ["claude", "--resume", "1708d870-88a2-4de5-b1ca-2a625d9c240e"], cwd: "/srv/demo" };
+  fs.writeFileSync(statePath, JSON.stringify(st));
+  process.exit(0);
+}
+if (args[0] === "read") { process.stdout.write("claude ready\\n❯ "); process.exit(0); }
+process.exit(0);
+`, { mode: 0o755 });
+
+  const fastTimings = {
+    escWait: 5, busyCtrlC1: 5, busyCtrlC2: 5, ctrlD1: 15, ctrlC1: 10, ctrlC2: 20,
+    sigIntWait: 15, sigTermWait: 15, sigKillWait: 15, settleWait: 5, preSendClearMs: 5,
+    verifyAttempts: 5, verifyPollMs: 10, settleVerifyMs: 10,
+  };
+  const baseTerm = {
+    address: "ssh-box/t9",
+    state: "live",
+    keep: true,
+    pid: 15092,
+    argv: ["sh", "-c", 'exec "$shell" -lic \'"$@"; exec "$0" -li\'', "sh", "claude"],
+    cwd: "/srv/demo",
+    status: { app: "claude-code", state: "idle" },
+    foreground: { pid: 52569, name: "claude", argv: ["claude", "--resume", "1708d870-88a2-4de5-b1ca-2a625d9c240e"], cwd: "/srv/demo" },
+  };
+
+  try {
+    // 1) Preflight skips redundant `hc exec` PID lookup when `--resume <uuid>` is already in foreground.argv!
+    fs.writeFileSync(statePath, JSON.stringify({ scenario: "preflight", term: baseTerm }));
+    fs.writeFileSync(logPath, "");
+    const pre = await runPreflightAction({
+      lockPath,
+      mockBinDir,
+      payload: { address: "ssh-box/t9", machineConnected: true, requestedMode: "resume" },
+    });
+    assert.equal(pre.ok, true);
+    assert.equal(pre.allowed, true);
+    assert.equal(pre.tier, "A");
+    assert.equal(pre.sessionId, "1708d870-88a2-4de5-b1ca-2a625d9c240e");
+    const preLogs = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
+    assert.equal(preLogs.some((a) => a[0] === "exec"), false, "Preflight MUST skip remote hc exec when argv already has --resume <uuid>!");
+
+    // 2) Remote double-ctrl+c single-RPC + 1 transient SSH jitter + delayed 6-poll zsh init settle + pre-send ctrl+c flush + `clear; ` launch!
+    fs.writeFileSync(statePath, JSON.stringify({ scenario: "double-ctrlc", jitterOnce: true, settleDelay: 6, term: structuredClone(baseTerm) }));
+    fs.writeFileSync(logPath, "");
+    const res1 = await runShellWrappedRestart({
+      lockPath,
+      mockBinDir,
+      payload: {
+        address: "ssh-box/t9",
+        token: "tok-ssh-1",
+        mode: "resume",
+        machine: "ssh-box",
+        agent: "claude",
+        sessionId: "1708d870-88a2-4de5-b1ca-2a625d9c240e",
+        expectedFgPid: 52569,
+        expectedFgName: "claude",
+        abortIfEscalatedFromIdle: true,
+        timings: fastTimings,
+      },
+    });
+    assert.equal(res1.ok, true, `Expected remote double-ctrl+c restart ok, got: ${JSON.stringify(res1)}`);
+    assert.equal(res1.verified, true);
+    assert.equal(res1.newFgPid, 66001);
+    const logs1 = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
+    assert.ok(logs1.some((a) => a[0] === "keys" && a[1] === "ssh-box/t9" && a[2] === "ctrl+c" && a[3] === "ctrl+c"), "Remote exit MUST send double ctrl+c in ONE RPC!");
+    assert.equal(logs1.filter((a) => a[0] === "keys" && a[2] === "ctrl+d").length, 1, "MUST send ctrl+d at most once!");
+    // Pre-send line flush (`keys ssh-box/t9 ctrl+c`) MUST appear immediately before `send`!
+    const sendIdx1 = logs1.findIndex((a) => a[0] === "send");
+    assert.ok(sendIdx1 > 0 && logs1[sendIdx1 - 1][0] === "keys" && logs1[sendIdx1 - 1][2] === "ctrl+c", "MUST flush residual shell garbage with ctrl+c before hc send!");
+    const st1 = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.match(st1.lastSent, /^clear; claude --resume 1708d870-88a2-4de5-b1ca-2a625d9c240e$/);
+
+    // 3) Stubborn remote shell-wrapped agent -> remote POSIX `hc exec --on ssh-box ... kill -INT 52569` escalation (NEVER touches shell pid 15092!)
+    fs.writeFileSync(statePath, JSON.stringify({ scenario: "remote-signal", term: structuredClone(baseTerm) }));
+    fs.writeFileSync(logPath, "");
+    const res2 = await runShellWrappedRestart({
+      lockPath,
+      mockBinDir,
+      payload: {
+        address: "ssh-box/t9",
+        token: "tok-ssh-2",
+        mode: "resume",
+        machine: "ssh-box",
+        agent: "claude",
+        sessionId: "1708d870-88a2-4de5-b1ca-2a625d9c240e",
+        expectedFgPid: 52569,
+        expectedFgName: "claude",
+        abortIfEscalatedFromIdle: true,
+        timings: fastTimings,
+      },
+    });
+    assert.equal(res2.ok, true, `Expected remote signal escalation restart ok, got: ${JSON.stringify(res2)}`);
+    assert.equal(res2.verified, true);
+    assert.equal(res2.exitMethod, "remote-SIGINT");
+    const logs2 = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
+    const sigExec = logs2.find((a) => a[0] === "exec" && a[2] === "ssh-box" && /kill -INT 52569/.test(a[a.length - 1] || ""));
+    assert.ok(sigExec, "Stubborn remote agent MUST escalate via `hc exec --on <machine> ... kill -INT <fgPid>`!");
+    assert.equal(logs2.some((a) => a[0] === "exec" && /15092/.test(a[a.length - 1] || "")), false, "Remote kill MUST NEVER target parent shell PID!");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

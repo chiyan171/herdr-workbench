@@ -123,7 +123,8 @@ function makeHcRunner({ hcBin = "hc", env, mockBinDir = "" }) {
     }
   };
   const hcGet = async (addr) => {
-    const r = await hcExec(["get", addr, "--json"], 4000);
+    const isRem = String(addr ?? "").includes("/");
+    const r = await hcExec(["get", addr, "--json"], isRem ? 10000 : 4000);
     try {
       if (r.code !== 0) return JSON.parse(r.stderr).error?.kind === "not_found" ? { state: "missing" } : null;
       return JSON.parse(r.stdout);
@@ -132,7 +133,8 @@ function makeHcRunner({ hcBin = "hc", env, mockBinDir = "" }) {
     }
   };
   const hcRead = async (addr, lines = 45) => {
-    const r = await hcExec(["read", addr, "--lines", String(lines)], 4000);
+    const isRem = String(addr ?? "").includes("/");
+    const r = await hcExec(["read", addr, "--lines", String(lines)], isRem ? 10000 : 4000);
     return r.code === 0 ? r.stdout : "";
   };
   return { hcExec, hcGet, hcRead };
@@ -169,23 +171,38 @@ export async function terminateAgentTerminal(
   const addr = String(candidate?.address || "").trim();
   if (!addr) return { status: "skipped", reason: "missing-address", screen: "", exited: false };
 
+  const isRemote = addr.includes("/");
+  const machine = isRemote ? addr.slice(0, addr.lastIndexOf("/")) : "";
+  const canSignal = Boolean(allowSignals && !isRemote);
+  const keyTimeoutMs = isRemote ? 8000 : 3000;
+  const remoteExecTimeoutSec = 6;
+  const remoteExecTimeoutMs = 9000;
+
   const t = {
     escWait: timings.escWait ?? 120,
     busyCtrlC1: timings.busyCtrlC1 ?? 250,
     busyCtrlC2: timings.busyCtrlC2 ?? 450,
-    ctrlD1: timings.ctrlD1 ?? 450,
+    // Remote SSH agents (e.g. Claude Code over tailcat) often take 0.5-1.2s to flush JSONL on EOF;
+    // waiting slightly longer before sending Ctrl+C prevents late Kitty Ctrl+C (`9;5u`) leaking into zsh.
+    ctrlD1: timings.ctrlD1 ?? (isRemote ? 1200 : 450),
     ctrlC1: timings.ctrlC1 ?? 220,
-    ctrlC2: timings.ctrlC2 ?? 1200,
-    sigIntWait: timings.sigIntWait ?? 450,
-    sigTermWait: timings.sigTermWait ?? 650,
-    sigKillWait: timings.sigKillWait ?? 300,
+    ctrlC2: timings.ctrlC2 ?? (isRemote ? 1500 : 1200),
+    sigIntWait: timings.sigIntWait ?? (isRemote ? 800 : 450),
+    sigTermWait: timings.sigTermWait ?? (isRemote ? 950 : 650),
+    sigKillWait: timings.sigKillWait ?? (isRemote ? 600 : 300),
     settleWait: timings.settleWait ?? 250,
+    settleMaxAttempts: timings.settleMaxAttempts ?? (isRemote ? 10 : 4),
   };
 
-  const isRemote = addr.includes("/");
-  const canSignal = Boolean(allowSignals && !isRemote);
+  // Tolerate a single transient SSH jitter (`hcGet === null`) on remote machines.
+  const hcGetRetry = async (targetAddr) => {
+    const first = await hcGet(targetAddr);
+    if (first || !isRemote) return first;
+    await sleep(Math.min(250, t.settleWait || 250));
+    return await hcGet(targetAddr);
+  };
 
-  let info = await hcGet(addr);
+  let info = await hcGetRetry(addr);
   const failed = { status: "failed-exit", method: "unconfirmed", exited: false };
   if (!info?.state) return failed;
   if (info.state !== "live") {
@@ -193,7 +210,7 @@ export async function terminateAgentTerminal(
   }
   if (isLiveBackAtShell(info)) {
     await sleep(t.settleWait);
-    info = await hcGet(addr);
+    info = await hcGetRetry(addr);
     if (!isConfirmedShell(info)) return failed;
     return { status: "already-shell", reason: "already-at-shell", screen: "", exited: true, shellAlive: true };
   }
@@ -252,8 +269,9 @@ export async function terminateAgentTerminal(
 
   let abortedResult = null;
   let sentFirstKey = false;
-  const sendKeyAndCheck = async (key, waitMs) => {
-    info = await hcGet(addr);
+  const sendKeyAndCheck = async (keysArg, waitMs) => {
+    const keyList = Array.isArray(keysArg) ? keysArg : [keysArg];
+    info = await hcGetRetry(addr);
     if (isDone(info)) return true;
     // Before sending the very first exit keystroke, enforce strict TOCTOU check so Idle->Working never gets killed silently!
     if (!sentFirstKey) {
@@ -262,15 +280,19 @@ export async function terminateAgentTerminal(
     }
     if (!canSendKey(info)) return isDone(info);
     sentFirstKey = true;
-    await hcExec(["keys", addr, key], 3000);
-    const sliceMs = waitMs > 180 ? 150 : waitMs;
-    let elapsed = 0;
-    while (elapsed < waitMs) {
-      const step = Math.min(sliceMs, waitMs - elapsed);
-      await sleep(step);
-      elapsed += step;
-      info = await hcGet(addr);
+    await hcExec(["keys", addr, ...keyList], keyTimeoutMs);
+    // Use real wall-clock deadline so slow SSH hcGet RTTs (200ms-2400ms) never multiply loop duration by 10x!
+    const sliceMs = isRemote ? Math.min(300, Math.max(20, waitMs)) : (waitMs > 180 ? 150 : waitMs);
+    const deadline = Date.now() + Math.max(0, waitMs);
+    let checkedOnce = false;
+    while (!checkedOnce || Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      const step = checkedOnce ? Math.min(sliceMs, Math.max(10, remaining)) : Math.min(sliceMs, Math.max(0, waitMs));
+      if (step > 0) await sleep(step);
+      checkedOnce = true;
+      info = await hcGetRetry(addr);
       if (isDone(info)) return true;
+      if (Date.now() >= deadline) break;
     }
     return isDone(info);
   };
@@ -291,18 +313,29 @@ export async function terminateAgentTerminal(
   // Phase 2: Graceful CLI exit keys (allows CLIs to flush state & print resume ID)
   // Foreground metadata can lag exit. A second EOF would close the parent shell.
   // On Windows shells (PowerShell/PSReadLine/CMD), skip ctrl+d so PSReadLine never closes the parent shell.
+  // On remote SSH machines, send double `ctrl+c` in ONE RPC (`hc keys <addr> ctrl+c ctrl+c`) so SSH RTT never
+  // expires Claude/Codex/AGY's ~1s "Press Ctrl-C again to exit" confirmation window!
   const isWinShell = ["powershell", "pwsh", "cmd"].includes(normProc((info.argv ?? [])[0] || ""));
   const keySteps = isWinShell
-    ? [
-      ["ctrl+c", t.ctrlC1, "ctrl+c#1"],
-      ["ctrl+c", t.ctrlC2, "ctrl+c#2"],
-    ]
-    : [
-      ["ctrl+d", t.ctrlD1, "ctrl+d#1"],
-
-      ["ctrl+c", t.ctrlC1, "ctrl+c#1"],
-      ["ctrl+c", t.ctrlC2, "ctrl+c#2"],
-    ];
+    ? (isRemote
+      ? [
+        [["ctrl+c", "ctrl+c"], t.ctrlC2, "ctrl+c*2#1"],
+        [["ctrl+c", "ctrl+c"], t.ctrlC2, "ctrl+c*2#2"],
+      ]
+      : [
+        ["ctrl+c", t.ctrlC1, "ctrl+c#1"],
+        ["ctrl+c", t.ctrlC2, "ctrl+c#2"],
+      ])
+    : (isRemote
+      ? [
+        ["ctrl+d", t.ctrlD1, "ctrl+d#1"],
+        [["ctrl+c", "ctrl+c"], t.ctrlC2, "ctrl+c*2#1"],
+      ]
+      : [
+        ["ctrl+d", t.ctrlD1, "ctrl+d#1"],
+        ["ctrl+c", t.ctrlC1, "ctrl+c#1"],
+        ["ctrl+c", t.ctrlC2, "ctrl+c#2"],
+      ]);
   for (let i = 0; i < keySteps.length && !exited; i++) {
     const [key, waitMs, label] = keySteps[i];
     if (await sendKeyAndCheck(key, waitMs)) {
@@ -314,7 +347,7 @@ export async function terminateAgentTerminal(
 
   // Phase 3: OS signal escalation for stubborn local agents (never kills parent shell!)
   if (!exited && canSignal) {
-    info = await hcGet(addr);
+    info = await hcGetRetry(addr);
     if (isDone(info)) {
       exited = true;
       method = "settled";
@@ -329,7 +362,7 @@ export async function terminateAgentTerminal(
         const [sig, waitMs] = sigSteps[i];
         try { killFn(targetPid, sig); } catch {}
         await sleep(waitMs);
-        info = await hcGet(addr);
+        info = await hcGetRetry(addr);
         if (isDone(info)) { exited = true; method = sig; break; }
         if (!canSendKey(info) || info.foreground?.pid !== targetPid) break;
       }
@@ -339,7 +372,7 @@ export async function terminateAgentTerminal(
         for (const [sig, waitMs] of [["SIGINT", t.sigIntWait], ["SIGTERM", t.sigTermWait]]) {
           try { killFn(targetPid, sig); } catch {}
           await sleep(waitMs);
-          info = await hcGet(addr);
+          info = await hcGetRetry(addr);
           if (isDone(info)) { exited = true; method = `direct-${sig}`; break; }
           if (!canSendKey(info)) return failed;
         }
@@ -347,26 +380,71 @@ export async function terminateAgentTerminal(
       if (!exited) {
         await hcExec(["kill", addr], 3000);
         await sleep(t.sigKillWait);
-        info = await hcGet(addr);
+        info = await hcGetRetry(addr);
         if (isDone(info)) { exited = true; method = "hc-kill"; }
+      }
+    }
+  }
+
+  // Phase 3b: Remote POSIX signal escalation for stubborn shell-wrapped SSH agents (targets ONLY verified foreground PID, NEVER parent shell!)
+  if (!exited && allowSignals && isRemote && machine && shellWrapped && !isWinShell) {
+    info = await hcGetRetry(addr);
+    if (isDone(info)) {
+      exited = true;
+      method = "settled";
+    } else if (
+      canSendKey(info)
+      && info.foreground?.pid
+      && info.pid
+      && info.foreground.pid !== info.pid
+      && /^\d+$/.test(String(info.foreground.pid))
+    ) {
+      const targetPid = info.foreground.pid;
+      const remoteSigSteps = [
+        ["INT", t.sigIntWait],
+        ["TERM", t.sigTermWait],
+        ["KILL", t.sigKillWait],
+      ];
+      for (let i = 0; i < remoteSigSteps.length && !exited; i++) {
+        const [sig, waitMs] = remoteSigSteps[i];
+        await hcExec(
+          ["exec", "--on", machine, "--timeout", String(remoteExecTimeoutSec), "sh", "-c", `kill -${sig} ${targetPid}`],
+          remoteExecTimeoutMs,
+        );
+        const deadline = Date.now() + Math.max(0, waitMs);
+        let checked = false;
+        while (!checked || Date.now() < deadline) {
+          const step = checked ? Math.min(300, Math.max(10, deadline - Date.now())) : Math.min(300, Math.max(0, waitMs));
+          if (step > 0) await sleep(step);
+          checked = true;
+          info = await hcGetRetry(addr);
+          if (isDone(info)) { exited = true; method = `remote-SIG${sig}`; break; }
+          if (Date.now() >= deadline) break;
+        }
+        if (exited) break;
+        if (!canSendKey(info) || info.foreground?.pid !== targetPid) break;
       }
     }
   }
 
   // Remote direct-exec fallback
   if (!exited && isRemote && !shellWrapped && canSendKey(info)) {
-    await hcExec(["kill", addr], 3000);
+    await hcExec(["kill", addr], keyTimeoutMs);
     await sleep(t.sigKillWait);
-    info = await hcGet(addr);
+    info = await hcGetRetry(addr);
     if (isDone(info)) { exited = true; method = "remote-hc-kill"; }
   }
 
-  // Final settle & screen capture for Tier 3 resume ID extraction
+  // Final settle & screen capture for Tier 3 resume ID extraction.
+  // Remote Herdr SSH tabs wrap agents with `sh -c '... "$@"; exec "$0" -li'`, so after the agent exits,
+  // `exec /bin/zsh -li` needs time to run `.zprofile`/`.zshrc` before `isConfirmedShell(info)` stabilizes.
   let screen = preExitScreen;
   if (exited && info?.state === "live") {
-    for (let i = 0; i < 4; i++) {
+    const maxSettle = Math.max(4, Number(t.settleMaxAttempts) || 4);
+    for (let i = 0; i < maxSettle; i++) {
       await sleep(t.settleWait);
-      info = await hcGet(addr);
+      const next = await hcGetRetry(addr);
+      if (next) info = next;
       if (isConfirmedShell(info)) break;
     }
     if (!isDone(info) || (info.state === "live" && !isConfirmedShell(info))) return failed;
