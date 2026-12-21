@@ -3,6 +3,11 @@
 All notable changes to **Herdr Workbench** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Files 进入此目录**: Any folder in the Files tree can become its top folder, local and SSH alike: the `进入 ›` pill at the end of the selected folder row, a double-click, the folder's right-click `进入此目录`, or ⌘↓ (Ctrl+↓ elsewhere); ⌘↑ / `↑` go to the parent and `重置` back to the Space's own folder. The path bar (↑ / path / 跳转 / 重置) now also shows locally once the top folder has been changed. Locked by `FE1–FE6`.
+
 ## [1.1.0] - 2026-12-15
 
 ### Added

@@ -23,7 +23,7 @@ import Confirm from "./confirm.js";
 import { fileIcon, folderIcon } from "./icons.js";
 import * as ops from "./ops.js";
 import * as docs from "./docs.js";
-import { batchGitStatusRemote, batchListDirsRemote, batchPrefetchChildren, downloadRemoteAndOpenLocal, hostTint, PREFETCH_SKIP_DIRS, resolveSpaceLocationForFiles } from "./remote-batch.js";
+import { batchGitStatusRemote, batchListDirsRemote, batchPrefetchChildren, downloadRemoteAndOpenLocal, hostTint, parentDir, PREFETCH_SKIP_DIRS, resolveSpaceLocationForFiles } from "./remote-batch.js";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 import { formatShortcut } from "./shortcut.js";
 import { daemonBaseUrl, findNodeBin as resolveNodeBin, isWinPlatform, openExternalTarget, pathBase } from "./platform-runtime.js";
@@ -59,6 +59,9 @@ const DRAG_FROM = 2;
 // The header's height with its border: under it, the pointer is over the list. Bare (in the
 // sheet, as Herdr 0.1.19 draws its own Files there) it is 32 and has no border.
 const HEAD = 43, BARE_HEAD = 32;
+// The 进入 pill on the selected folder row: its width, and how far from the tree's right edge a
+// press counts as on it (the tree's border and padding, the row's own, the pill; panel pixels).
+const ENTER_W = 42, ENTER_HIT = 62;
 // How long the last change can be taken back. The key for it works wherever the keyboard is,
 // so one pressed by habit, long after, must find nothing.
 const UNDO_FOR = 5 * 60000;
@@ -345,11 +348,11 @@ export default class Files extends View {
     this.doc.input.on("focus", (_e, cx) => { this.doc.focused = true; cx.notify(); });
     this.doc.input.on("blur", (_e, cx) => { this.doc.focused = false; cx.notify(); });
     this.spacePathOverrides = {};
-    this.remotePathInput = InputState.new({ placeholder: "输入远程目录路径后回车跳转…" });
+    this.remotePathInput = InputState.new({ placeholder: "输入目录路径后回车跳转…" });
     this.remotePathInput.on("submit", (_e, cx) => {
       const nextDir = this.remotePathInput.value().trim();
       const spId = this.context?.space;
-      if (!nextDir || !this.on || !spId) return;
+      if (!nextDir || !spId) return;
       this.setSpaceDir(spId, nextDir, cx);
     });
     this.tree = [];
@@ -932,6 +935,27 @@ export default class Files extends View {
     cx.notify();
   }
 
+  // 进入: a folder of the tree (`path`, under root) becomes its top folder, as 跳转 to its path
+  // would make it: the Space's override, so ↑ and 重置 lead back. Local and SSH alike.
+  enterDir(path, cx) {
+    const space = this.context?.space;
+    if (!path || !this.root || !space) return;
+    this.setSpaceDir(space, ops.under(this.root, path), cx);
+  }
+
+  // ↑: the parent of the top folder, by the same override.
+  upDir(cx) {
+    const space = this.context?.space;
+    if (!this.root || !space) return;
+    this.setSpaceDir(space, parentDir(this.root), cx);
+  }
+
+  // The path bar (↑, the path, 跳转, 重置): always over SSH; locally once the top folder was
+  // changed (进入, ↑, 跳转), until 重置.
+  pathBarShown() {
+    return Boolean(this.on || (this.context?.space && this.spacePathOverrides[this.context.space]));
+  }
+
   // The ↻ button: re-reads the folder shown now, local or SSH, keeping the path (跳转 records an
   // override). Folders not expanded drop what was read before: on SSH their listing times, so
   // opening one re-reads it over the cached rows; locally their rows, which are read again fast.
@@ -996,7 +1020,7 @@ export default class Files extends View {
       this.cursor = this.scrollTo = null;
       const saved = this.saved.get(next), cachedTree = treeCache.get(next);
       this.context = { key: next, cwd, on, space, dirtyAt: 0 }; this.root = cwd; this.on = on;
-      if (on && cwd && this.remotePathInput) this.remotePathInput.set_value(cwd);
+      if (cwd && this.remotePathInput) this.remotePathInput.set_value(cwd);
       if (on && !cwd && !remoteHomeCache.has(on) && !checking()) {
         cx.spawn(async (cx2) => {
           const r = await exec("sh", ["-c", 'printf %s "$HOME"'], { on, timeout: 5000 }).catch(() => null);
@@ -1190,6 +1214,11 @@ export default class Files extends View {
   // Runs what the menu, a dialog or a drop asked for (ops.js), then shows what became of it.
   act(r, cx) {
     if (r.op === "fav") { this.toggleDocFav(r.path, r.root, r.on); cx.notify(); return; }
+    // Only into the tree the menu was opened on: the Space may have moved on since.
+    if (r.op === "enter") {
+      if (r.root === this.root && (r.on ?? null) === (this.on ?? null)) this.enterDir(r.path, cx);
+      return;
+    }
     if (r.op === "add" || r.op === "paste" || r.op === "pick") return this.bring(r, cx);
     // These change no file: the tree, and what undo takes back, stay as they are.
     const quiet = r.op === "open" || r.op === "clip";
@@ -1543,6 +1572,15 @@ export default class Files extends View {
       return;
     }
     if (this.doc.mode === "docs" || this.doc.focused) return;
+    // ⌘↓ goes into the selected folder, ⌘↑ to the top folder's parent, as in Finder (Ctrl elsewhere).
+    const m = e.modifiers ?? {};
+    if (this.handle.is_focused() && (e.key === "down" || e.key === "up") && (m.platform || m.control) && !m.shift && !m.alt) {
+      if (e.key === "up") this.upDir(cx);
+      else if (this.cursor && this.entry(this.cursor)?.dir) this.enterDir(this.cursor, cx);
+      else return;
+      cx.stop_propagation();
+      return;
+    }
     if (!this.handle.is_focused() || Object.values(e.modifiers ?? {}).some(Boolean)) return;
     const at = this.tree.indexOf(this.cursor), path = this.tree[at];
     let next = path;
@@ -1606,7 +1644,29 @@ export default class Files extends View {
       .child(image(icon).size(16).flex_none().when(ignored, el => el.opacity(0.45)))
       .child(div().flex_1().min_w(0).truncate().text_color(ignored ? t.dim : t.foreground).child(entry.name))
       .when(Boolean(entry.repo) && ignored, el => el.child(div().size(14).flex_none().child(image("mods/file-explorer/icons/git.svg").size(14))))
-      .when(Boolean(mark), el => el.child(entry.dir ? div().size(7).mx(1).flex_none().rounded(4).bg(markColor(t, mark)) : div().text_size(11).text_color(markColor(t, mark)).child(mark)));
+      .when(Boolean(mark), el => el.child(entry.dir ? div().size(7).mx(1).flex_none().rounded(4).bg(markColor(t, mark)) : div().text_size(11).text_color(markColor(t, mark)).child(mark)))
+      // 进入 on the selected folder, at the row's end. No handler can live in a virtual list's
+      // row: the list's on_item_click takes it, by where the press was (treePress()).
+      .when(entry.dir && isSel, el => el.child(h_flex().w(ENTER_W).h(20).flex_none().items_center().justify_center().rounded(4)
+        .bg(t.raised).text_size(10.5).text_color(t.muted).hover(st => st.bg(t.hover).text_color(t.foreground))
+        .child("进入 ›")));
+  }
+
+  // A press on the tree, kept for the click it becomes: on_item_click knows the row, not where in
+  // it, nor a double-click. `edge` is how far left of the tree's right edge, in panel pixels.
+  treePress(e) {
+    const zoom = Number(settings()?.zoom) || 1, w = e.bounds?.width, x = e.local_position?.x;
+    const edge = Number.isFinite(w) && Number.isFinite(x) ? (w - x) / zoom : Infinity;
+    this.press = { edge, count: e.click_count ?? 1, at: Date.now(), shown: this.treeShownSel };
+  }
+
+  // Whether the click on folder row `path` asks to go into it: on its 进入 pill (drawn then on the
+  // row pressed), or a double-click.
+  entering(path) {
+    const p = this.press;
+    this.press = null;
+    if (!p || Date.now() - p.at > 2000) return false;
+    return p.count >= 2 || (p.shown === path && p.edge >= 0 && p.edge <= ENTER_HIT);
   }
 
   // The room under the list: a drop there goes to the top folder. Right-click: the project.
@@ -1781,6 +1841,7 @@ export default class Files extends View {
       treeHighlight = this.handle.is_focused() ? this.cursor ?? shown ?? this.entries.get("")?.[0]?.name : shown;
       treeRows = this.flatTreeRows(dark);
       this.tree = treeRows.map((r) => r.path);
+      this.treeShownSel = treeHighlight;
       if (this.scrollTo) {
         const index = this.tree.indexOf(this.scrollTo);
         if (index >= 0) { this.treeScroll.scroll_to_item(index, "center"); this.scrollTo = null; }
@@ -1852,26 +1913,25 @@ export default class Files extends View {
           .tooltip(this.wideDock ? "收起宽屏左侧目录并停靠回右侧 Files 边栏（保留全部已开文档标签）" : "在宽屏 Files 工作台打开（左侧可调宽目录 + 右侧多文档标签）")
           .on_click(() => run(this.wideDock ? "tabs-names.dock-files" : "tabs-names.open-files-wide"))
           .child(this.wideDock ? "↙ 侧边栏" : "↗ 宽屏")))
-      .when(Boolean(this.on), el => el.child(h_flex().id("fe-remote-path-bar").flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.background)
+      .when(this.pathBarShown(), el => el.child(h_flex().id("fe-remote-path-bar").flex_none().h(28).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(t.background)
         .child(h_flex().id("fe-remote-up").h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).bg(t.raised).hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip("返回上一级目录")
-          .on_click((_e, cx) => {
-            const up = this.root && this.root !== "/" ? (this.root.replace(/\/+$/, "").slice(0, this.root.replace(/\/+$/, "").lastIndexOf("/")) || "/") : "/";
-            this.setSpaceDir(this.context?.space, up, cx);
-          }).child("↑"))
+          .on_click((_e, cx) => this.upDir(cx)).child("↑"))
         .child(div().flex_1().min_w(0).child(Input.new(this.remotePathInput).h(21).text_size(11)))
         .child(h_flex().id("fe-remote-go").h(20).px(6).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).bg(t.raised).hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => {
             const nextDir = this.remotePathInput.value().trim();
             if (nextDir) this.setSpaceDir(this.context?.space, nextDir, cx);
           }).child("跳转"))
-        .child(this.refreshButton(t, "fe-remote-refresh"))
+        // Locally the header has ↻ already.
+        .when(Boolean(this.on), x => x.child(this.refreshButton(t, "fe-remote-refresh")))
         .when(Boolean(this.context?.space && this.spacePathOverrides[this.context.space]), x => x.child(h_flex().id("fe-remote-reset").h(20).px(5).flex_none().items_center().rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip("回到当前 Space 默认目录")
           .on_click((_e, cx) => this.resetSpaceDir(this.context?.space, cx)).child("重置")))))
       .child(isDocs
         ? this.renderDocs(t, active, dark, cx)
         : v_flex().id("files-tree").flex_1().min_h(0).overflow_hidden().border_1().border_color(this.over?.dir === "" ? t.accent : CLEAR).rounded_b(10)
+          .on_mouse_down("left", (e) => this.treePress(e))
           .on_mouse_up("left", (_e, cx) => this.still(cx))
           .on_drop((e, cx) => this.dropped(e.paths, "", cx))
           .child(treeRows.length > 0
@@ -1889,7 +1949,8 @@ export default class Files extends View {
                     if (!r) return;
                     this.cursor = path;
                     this.handle.focus();
-                    if (r.entry.dir) this.toggle(path, cx);
+                    if (r.entry.dir && this.entering(path)) this.enterDir(path, cx);
+                    else if (r.entry.dir) this.toggle(path, cx);
                     else this.open(path);
                     cx.notify();
                   })

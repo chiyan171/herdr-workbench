@@ -61,6 +61,14 @@ export function resolveSpaceLocationForFiles({
   return at;
 }
 
+// An absolute folder's parent, for ↑: `/` stays `/`, and a Windows drive's top stays `C:\`.
+export function parentDir(dir) {
+  const cur = String(dir ?? "").replace(/[\\/]+$/, "");
+  const at = Math.max(cur.lastIndexOf("/"), cur.lastIndexOf("\\"));
+  const up = at > 0 ? cur.slice(0, at) : at === 0 ? "/" : cur;
+  return /^[A-Za-z]:$/.test(up) ? `${up}\\` : up || "/";
+}
+
 // 1-RTT POSIX sh script: lists requested folders (up to $3 entries each) with ZERO git status blocking.
 // Args: $1 = boundary, $2 = root, $3 = perDirLimit, $4..$N = relative folder paths ("." for root).
 export function buildBatchDirsScript() {

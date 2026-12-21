@@ -15,6 +15,8 @@
 //                                           the system's file picker when it takes this
 //   { op: "clip",    root, on, from }       onto the clipboard, as a file Finder can paste
 //   { op: "open",    app, path, on, dir, repo? }  an external-apps.js choice for an absolute path
+//   { op: "enter",   root, on, path }       make the folder `path` (under root) the panel's top folder:
+//                                           the Space's directory override, as 跳转 sets it
 // `undo: true` on a request marks the reverse of an earlier one (main.js): it only changes the toast.
 
 import { appHome, exec, focused, home, layout, panes, run, shared, setShared, spaces, window } from "herdr";

@@ -24,6 +24,7 @@ const ICON = {
   file: `mods/${MOD}/file-plus.svg`, folder: "mods/workspace-chrome/folder-plus.svg",
   rename: "mods/workspace-chrome/square-pen.svg", duplicate: "mods/workspace-chrome/layers.svg", reveal: "mods/workspace-chrome/folder.svg",
   find: "mods/workspace-chrome/search.svg", add: "mods/workspace-chrome/files.svg", diff: "mods/workspace-chrome/git-compare.svg",
+  enter: "mods/workspace-chrome/folder.svg",
   pin: "mods/workspace-chrome/pin.svg", unpin: "mods/workspace-chrome/pin-off.svg",
 };
 
@@ -70,9 +71,12 @@ function rows(m, apps, diffInstalled, docviewInstalled) {
       label: m.fav ? "取消收藏" : "收藏文档", icon: m.fav ? "unpin" : "pin",
       act: () => ops.request({ op: "fav", root: m.root, on: m.on, path: m.path }),
     });
-    out.push({ section: name }, ...actions);
+    out.push({ section: name });
+    // A folder can become the panel's top folder: the same as 跳转 to its path.
+    if (m.dir) out.push({ label: "进入此目录", icon: "enter", act: () => ops.request({ op: "enter", root: m.root, on: m.on, path: m.path }) });
+    out.push(...actions);
     // In the folder clicked, or next to the file clicked.
-    out.push(...create(m.dir ? m.path : ops.parent(m.path), actions.length > 0));
+    out.push(...create(m.dir ? m.path : ops.parent(m.path), actions.length > 0 || m.dir));
     if (m.dir) out.push(find(m.path));
     out.push({ label: "Rename…", icon: "rename", rule: true, act: () => naming({ path: m.path }) });
     out.push({ label: "Duplicate", icon: "duplicate", act: () => ops.request({ op: "copy", root: m.root, on: m.on, from: m.path, dir: m.dir }) });

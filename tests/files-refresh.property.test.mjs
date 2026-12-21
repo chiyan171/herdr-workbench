@@ -71,7 +71,8 @@ test("FR1: ↻ forces exactly one re-read of the shown folder and never changes 
 
 test("FR2: ↻ is wired in the local header (tree mode) and the SSH path bar, both through manualRefresh", () => {
   assert.match(SRC, /\.when\(!this\.on && !isDocs && Boolean\(this\.root\), el => el\.child\(this\.refreshButton\(t, "files-refresh"\)\)\)/);
-  assert.match(SRC, /\.child\("跳转"\)\)\n\s*\.child\(this\.refreshButton\(t, "fe-remote-refresh"\)\)/);
+  // The path bar also shows locally after 进入/跳转; its ↻ only over SSH (the local header has one).
+  assert.match(SRC, /\.child\("跳转"\)\)\n(\s*\/\/[^\n]*\n)?\s*\.when\(Boolean\(this\.on\), x => x\.child\(this\.refreshButton\(t, "fe-remote-refresh"\)\)\)/);
   const btn = SRC.slice(SRC.indexOf("\n  refreshButton(t, id) {"), SRC.indexOf("\n  resetSpaceDir(spaceId, cx) {"));
   assert.ok(btn.includes(".on_click((_e, cx) => this.manualRefresh(cx))"));
   assert.ok(!/setSpaceDir|spacePathOverrides/.test(btn));
