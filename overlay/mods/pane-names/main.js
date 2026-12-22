@@ -30,7 +30,24 @@ const SH_RESTART_REQ = "pane-names.restart-req";
 const SH_COPY_REQ = "pane-names.copy-req";
 const SH_QOP = "agent-orchestrator.queue-op";
 const SH_QCOUNTS = "agent-orchestrator.queue-counts";
+const SH_COMPACT_STATE = "agent-orchestrator.compact-state";
 const SH_RESTART_ACK = "agent-orchestrator.restart-ack";
+const COMPACT_PRESETS = [
+  { id: "default", label: "立即压缩上下文", focus: "", hint: "/compact" },
+  {
+    id: "code",
+    label: "压缩并保留代码改动与验证要点",
+    focus: "保留当前代码改动、关键决策、未完成事项与验证结论",
+    hint: "代码要点",
+  },
+  {
+    id: "todo",
+    label: "压缩并聚焦剩余待办",
+    focus: "仅保留目标、当前进展与下一步待办，丢弃已解决的排查细节",
+    hint: "剩余待办",
+  },
+  { id: "queue", label: "完成后自动压缩（入队）", focus: "", forceQueue: true, hint: "队首入队" },
+];
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
   const clean = {};
@@ -124,7 +141,7 @@ export default class Pane extends View {
     this.retrySpecByTerm = new Map();
     this._restartReqScheduled = false;
     this._copyReqScheduled = false;
-    if (props()?.restartMenu || props()?.copyMenu) {
+    if (props()?.restartMenu || props()?.copyMenu || props()?.compactMenu) {
       this.menuFocus = cx.focus_handle();
       this.menuFocus.focus();
     }
@@ -333,6 +350,86 @@ export default class Pane extends View {
         .child(svg("mods/file-explorer/copy.svg").size(13).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(item.label))
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(item.hint))));
+  }
+
+  openCompactMenu(paneObj, spaceObj) {
+    const addr = paneObj?.terminal;
+    if (!addr) return;
+    const rawKey = String(paneObj?.app || paneObj?.program?.key || paneObj?.program?.name || "").trim().toLowerCase();
+    const isGemini = rawKey === "gemini" || rawKey === "gemini-cli" || rawKey === "gemini cli";
+    const isOpencode = rawKey === "opencode" || rawKey === "open-code" || rawKey === "open code";
+    const isCodex = rawKey === "codex" || rawKey === "codex-cli" || rawKey === "codex cli" || rawKey === "openai codex" || rawKey === "openai-codex";
+    openOverlay({
+      mod: "pane-names",
+      kind: "popup",
+      width: 304,
+      props: {
+        compactMenu: {
+          pane: paneObj.pane,
+          terminal: addr,
+          space: spaceObj?.id ?? null,
+          agent: paneObj?.program?.key || "",
+          status: paneObj?.status || "",
+          cmdHint: isGemini ? "/compress" : "/compact",
+          supportsFocus: !isGemini && !isOpencode && !isCodex,
+        },
+      },
+    });
+  }
+
+  renderCompactMenu(t) {
+    const cm = props()?.compactMenu;
+    const overlayId = props()?.overlay;
+    const choose = (item) => {
+      closeOverlay(overlayId);
+      this._sendQueueOp({
+        kind: "compact",
+        terminal: cm?.terminal || "",
+        preset: item.id,
+        focus: item.focus,
+        forceQueue: Boolean(item.forceQueue),
+        agent: cm?.agent || "",
+        at: Date.now(),
+      });
+    };
+    return v_flex()
+      .id("pane-compact-menu")
+      .track_focus(this.menuFocus)
+      .w_full()
+      .p(5)
+      .rounded(10)
+      .bg(t.popover)
+      .text_size(12.5)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          closeOverlay(overlayId);
+          cx.stop_propagation();
+        }
+      })
+      .child(div().flex_none().px(8).pt(3).pb(5).text_size(11).text_color(t.dim).child("压缩上下文预设"))
+      .children(COMPACT_PRESETS.map((item, i) => {
+        const hint = item.id === "default"
+          ? (cm?.cmdHint || item.hint)
+          : (item.focus && cm?.supportsFocus === false ? "仅发基础指令" : item.hint);
+        return v_flex()
+          .flex_none()
+          .when(Boolean(item.forceQueue), (el) => el.child(div().mx(6).my(4).h(1).bg(t.border)))
+          .child(h_flex()
+            .id(`compact-mi-${i}`)
+            .flex_none()
+            .h(30)
+            .px(8)
+            .gap(8)
+            .rounded(7)
+            .items_center()
+            .cursor_pointer()
+            .text_color(t.foreground)
+            .hover((s) => s.bg(t.hover))
+            .on_click(() => choose(item))
+            .child(svg(item.forceQueue ? "mods/workspace-chrome/clock.svg" : "mods/pane-names/compact.svg").size(13.5).flex_none().text_color(t.muted))
+            .child(div().flex_1().min_w(0).truncate().child(item.label))
+            .when(Boolean(hint), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(hint))));
+      }));
   }
 
   openRestartMenu(paneObj, spaceObj) {
@@ -857,7 +954,8 @@ export default class Pane extends View {
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => {
         cx.stop_propagation();
-        run(command, args);
+        if (typeof command === "function") command(cx);
+        else run(command, args);
       })
       .child(svg(`mods/pane-names/${icon}.svg`).size(14));
   }
@@ -865,6 +963,7 @@ export default class Pane extends View {
   render(cx) {
     if (props()?.restartMenu) return this.renderRestartMenu(theme());
     if (props()?.copyMenu) return this.renderCopyMenu(theme());
+    if (props()?.compactMenu) return this.renderCompactMenu(theme());
     const pane = props()?.pane;
     // names: the opt-in for the side-button target.
     const terminalHistory = props()?.terminalHistory === true;
@@ -989,6 +1088,18 @@ export default class Pane extends View {
       .when(Boolean(p.terminal) && !p.mod && !isWeb, el => {
         const qInfo = shared("agent-orchestrator.queue-counts")?.[p.terminal];
         const qCount = qInfo?.count ?? 0;
+        const isAgentPane = Boolean((p.program?.agent || st) && !p.program?.shell);
+        const compactState = shared(SH_COMPACT_STATE)?.[p.terminal]?.status || "";
+        const shortcutHint = isWinPlatform(app()?.platform) ? "Alt+Shift+C" : "⌘⌥K";
+        const compactTip = compactState === "sending"
+          ? "正在发送压缩指令…"
+          : compactState === "queued"
+            ? "已排入队首，本轮结束后自动压缩 · 右键更多选项"
+            : st === "blocked"
+              ? "当前等待审批/输入，请处理后再压缩"
+              : st === "working"
+                ? "运行中：左键插入队首（本轮结束后自动压缩）· 右键更多选项"
+                : `一键压缩上下文 (${shortcutHint}) · 右键更多压缩预设`;
         const isRestarting = this.restartingTerminals.has(p.terminal) || Boolean(shared(SH_RESTARTING)?.[p.terminal]?.token);
         const armed = this.armedConfirmByTerm.get(p.terminal) ?? null;
         const retrySpec = this.retrySpecByTerm.get(p.terminal) ?? null;
@@ -1005,6 +1116,35 @@ export default class Pane extends View {
           .child(this.actionPill(t, `ph-handoff-${pane}`, "Handoff", "mods/pane-names/split-right.svg", false,
             "一键打包终端输出与 Git 摘要交接给其他 Agent",
             () => setShared("agent-orchestrator.open", { mode: "handoff", terminal: p.terminal, space: space?.id, folder: p.cwd, on: space?.machine ?? null, at: Date.now() })))
+          .when(isAgentPane, (x) => x.child(h_flex()
+            .id(`ph-compact-${pane}`)
+            .w(24)
+            .h(22)
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(5)
+            .cursor_pointer()
+            .text_color(compactState === "sending" || compactState === "queued" ? t.accent : t.dim)
+            .when(compactState === "queued", (b) => b.bg(tint(t.accent, "18")))
+            .when(st === "blocked" && compactState !== "sending" && compactState !== "queued", (b) => b.opacity(0.45))
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(compactTip)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openCompactMenu(p, space); })
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this._sendQueueOp({
+                kind: "compact",
+                terminal: p.terminal,
+                preset: "default",
+                agent: p.program?.key || "",
+                at: Date.now(),
+              });
+            })
+            .child(compactState === "sending"
+              ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.accent).spin(900)
+              : svg("mods/pane-names/compact.svg").size(13.5).flex_none())))
           .child(h_flex()
             .id(`ph-copy-${pane}`)
             .w(24)
@@ -1040,11 +1180,12 @@ export default class Pane extends View {
             .on_click((_e, cx) => { cx.stop_propagation(); this.triggerSessionRestart(p, space, "resume", cx); })
             .child(svg("mods/pane-names/restart.svg").size(14).flex_none().when(isRestarting, (s) => s.spin(900)))
             .when(rp.state === "armed", (b) => b.child(div().text_size(11).font_semibold().child("再点确认")))
-            .when(rp.state === "retry", (b) => b.child(div().text_size(11).font_semibold().child("重试恢复"))));
+            .when(rp.state === "retry", (b) => b.child(div().text_size(11).font_semibold().child("重试恢复"))))
+          .child(div().w(1).h(12).mx(2).flex_none().bg(t.border));
       })
       .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }, "向右分屏"))
       .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }, "向下分屏"))
       .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }, p.zoomed ? "退出全屏" : "放大当前窗格"))
-      .child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane }, "关闭窗格"));
+      .child(this.button(t, `ph-x-${pane}`, "close", () => setShared(tabTools.SAFE_CLOSE_KEY, { kind: "pane", paneId: pane, at: Date.now() }), null, "关闭窗格"));
   }
 }

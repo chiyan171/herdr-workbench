@@ -1,6 +1,6 @@
 # Herdr Workbench
 
-在 Herdr Desktop 中一站式完成**项目文档预览、HTML 实时渲染、跨 Agent 会话管理、Prompt 模板化、定时自动化、Git 差异审查与 Worktree 多 Agent 编排**。安装器将 30 个 Mod 与 `herdr-powertools` 布局无损装入现有桌面应用，现已全面支持 **macOS (Apple Silicon / Intel)** 与 **Windows 11 x64** 双端原生体验。
+在 Herdr Desktop 中一站式完成**项目文档预览、HTML 实时渲染、跨 Agent 会话管理、Prompt 模板化、定时自动化、Git 差异审查与 Worktree 多 Agent 编排**。安装器将 31 个 Mod 与 `herdr-powertools` 布局无损装入现有桌面应用，现已全面支持 **macOS (Apple Silicon / Intel)** 与 **Windows 11 x64** 双端原生体验。
 
 [安装](#安装) · [模块图文导览](#模块图文导览) · [双端默认快捷键](#双端默认快捷键) · [升级与恢复](#升级与恢复) · [变更日志](CHANGELOG.md) · [版本下载](https://github.com/chiyan171/herdr-workbench/releases) · [三平台 CI](https://github.com/chiyan171/herdr-workbench/actions/workflows/ci.yml)
 
@@ -16,7 +16,7 @@
 
 ### Windows 11 x86_64（正式完整支持）
 
-无需安装 `sh.exe` 或 `bash.exe` 即可完整运行全部 30 个 Mod 与本地工作区（零 `sh` 文件树/检索/Git/Diff、原生 PowerShell 调度、Chrome/Edge HTML 实时预览、Fluent 窗控与原生快捷键自动映射）。可选安装便携版 `ripgrep`、`poppler`、`LibreOffice`、`gh` 以解锁 PDF/Office 高清逐页渲染与 PR 面板。
+无需安装 `sh.exe` 或 `bash.exe` 即可完整运行全部 31 个 Mod 与本地工作区（零 `sh` 文件树/检索/Git/Diff、原生 PowerShell 调度、Chrome/Edge HTML 实时预览、Fluent 窗控与原生快捷键自动映射）。可选安装便携版 `ripgrep`、`poppler`、`LibreOffice`、`gh` 以解锁 PDF/Office 高清逐页渲染与 PR 面板。
 
 ```powershell
 & ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.ps1')))
@@ -67,6 +67,7 @@ flowchart LR
 ### 1. 全局工作台与 Codex 风格侧栏导航（Sidebar & Titlebar）
 
 - **全局入口常驻左侧栏**：`会话 | Prompt | 定时` 固定在 `Spaces` 上方，随侧栏宽度无缝切换 **展开三等分胶囊 / 紧凑纯图标 / 44px 极窄轨条** 三态；隐藏侧栏时自动回退到右上角，永不丢失入口。
+- **Space 就是会话目录**：每个 Space 下列出它的全部会话，已打开的在前，未打开的变灰。点 Space 名字切换过去，点行尾箭头展开或收起；点已打开的会话跳到标签页，点未打开的在原标签页恢复，右键可选择到哪个 Space 继续；鼠标移上去出现的 `×` 只结束会话，记录和标签页都保留。子代理和定时任务不显示；同一文件夹里分不清归属的旧会话收在 `未归类会话`，恢复时选一个 Space 即可归位。
 - **右上角极简双图标**：仅保留当前工作区高频检查器（`Files | Git`），释放大面积标题栏拖拽区；Windows 11 配原生 1px 竖分隔线与 Fluent 最小化/最大化/红悬停关闭按钮。
 - **左键宽屏、右键侧栏**：左键直达宽屏工作台标签，右键随时开关右侧抽屉面板，单帧响应不闪烁。
 
@@ -185,11 +186,11 @@ flowchart LR
 | **PDF** | `.pdf` |
 | **图片** | `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.bmp`, `.ico`, `.icns`, `.heic`, `.heif`, `.avif`, `.tif`, `.tiff` |
 
-## 30 个 Mod 清单
+## 31 个 Mod 清单
 
 | 套件 | 数量 | 协议 | Mod 列表 |
 | :--- | :---: | :---: | :--- |
-| **Power Tools（增强版）** | 19 | Apache-2.0 | `file-explorer`、`file-editor`、`git-panel`、`tabs-names`、`pane-names`、`go-to-file`、`editor-links`、`project-search`、`git-diff`、`spaces-sidebar`、`mark-agents-unread`、`side-names`、`back-and-forward`、`agent-usage`、`quick-actions`、`hide-names`、`toast-names`、`powertools-settings`、`workbench-new-menu` |
+| **Power Tools（增强版）** | 20 | Apache-2.0 | `file-explorer`、`file-editor`、`git-panel`、`tabs-names`、`pane-names`、`go-to-file`、`editor-links`、`project-search`、`git-diff`、`spaces-sidebar`、`mark-agents-unread`、`side-names`、`back-and-forward`、`agent-usage`、`quick-actions`、`hide-names`、`toast-names`、`powertools-settings`、`workbench-new-menu`、`machine-add-isolated` |
 | **DocView（自研）** | 2 | Apache-2.0 | `docview`、`docview-slots` |
 | **Hopback** | 2 | MIT | `hopback`、`hopback-continue` |
 | **Session / Prompt / Scheduler / Browser / Orchestrator（自研）** | 6 | Apache-2.0 | `session-manager`、`prompt-manager`、`scheduler`、`browser-annotator`、`web-viewer`、`agent-orchestrator` |

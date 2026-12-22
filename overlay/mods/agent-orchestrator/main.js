@@ -18,11 +18,15 @@ import {
   parseEnvText, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
 } from "./profiles-core.js";
 import {
-  canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem,
-  extractTerminalStatus, finishInFlight, hasActiveRestartLock, holdQueueForRestart,
-  moveItem, normalizeQueueStore, observeTerminalStatus, pruneClosedTerminals,
+  canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem, enqueueItemFront,
+  extractTerminalStatus, finishInFlight, hasActiveRestartLock, hasQueuedCompact, holdQueueForRestart,
+  isLockActive, moveItem, normalizeQueueStore, observeTerminalStatus, pruneClosedTerminals,
   queueCountsMap, releaseQueueRestartHold, removeItem, resolveHandoffDestination, setPaused,
 } from "./queue-core.js";
+import {
+  SH_COMPACT_STATE, decideCompactAction, detectTerminalAgent, findCompactPreset,
+  isCompactCommandText, planCompactTransport,
+} from "./compact-core.js";
 import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
 import {
   buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
@@ -64,10 +68,20 @@ function activeContext() {
   const sp = (spaces() ?? []).find((s) => s.active) ?? null;
   const tab = sp?.tabs?.find((tb) => tb.active) ?? null;
   const foc = focused() ?? {};
-  const liveTerms = (terminals() ?? []).filter((t) => t && t.state !== "exited");
-  const curTerm = liveTerms.find((t) => t.pane && t.pane === foc.pane)
-    ?? liveTerms.find((t) => tab && t.tab === tab.id)
-    ?? liveTerms.find((t) => sp && t.space === sp.id)
+  const allPanes = panes() ?? [];
+  const liveTerms = (terminals() ?? []).filter((t) => t && t.state !== "exited" && t.state !== "finished");
+  const spaceTabIds = sp ? new Set((sp.tabs ?? []).map((tb) => tb.id)) : null;
+  const focAddr = String(
+    foc.shown
+    || foc.terminal
+    || allPanes.find((p) => foc.pane && p.pane === foc.pane && p.terminal)?.terminal
+    || allPanes.find((p) => tab && p.tab === tab.id && p.terminal)?.terminal
+    || (spaceTabIds ? allPanes.find((p) => spaceTabIds.has(p.tab) && p.terminal)?.terminal : "")
+    || "",
+  ).trim();
+  const curTerm = (focAddr
+    ? (liveTerms.find((t) => String(t.address ?? t.id ?? "") === focAddr) ?? { address: focAddr, id: focAddr })
+    : null)
     ?? liveTerms[0]
     ?? null;
   return {
@@ -89,20 +103,55 @@ function dialogSize(mode) {
   return { width: 560, height: 440 };
 }
 
+// herdr-core `terminal.send` can legitimately wait up to `draft_wait` (default 60s)
+// plus ~3s quiet pause, ~6.5s post-Enter status confirmation, and remote SSH RTT.
+const HC_SEND_TIMEOUT_MS = 75000;
+const HC_KEYS_TIMEOUT_MS = 15000;
+
 function hcSendClean(addr, text) {
   const plat = app()?.platform;
   if (isWinPlatform(plat)) {
     return (async () => {
       const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: plat })) || "hc";
       const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} send --json ${psQuote(addr)} ${psQuote(text)}`;
-      return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 10000 });
+      return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: HC_SEND_TIMEOUT_MS });
     })();
   }
   return exec("env", [
     "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
     "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
     "hc-send", "send", "--json", addr, text,
-  ], { timeout: 10000 });
+  ], { timeout: HC_SEND_TIMEOUT_MS });
+}
+
+function hcKeysClean(addr, keys) {
+  const keyList = Array.isArray(keys) ? keys.map(String) : [];
+  const plat = app()?.platform;
+  if (isWinPlatform(plat)) {
+    return (async () => {
+      const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: plat })) || "hc";
+      const quotedKeys = keyList.map((k) => psQuote(k)).join(" ");
+      const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} keys --json ${psQuote(addr)} ${quotedKeys}`;
+      return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: HC_KEYS_TIMEOUT_MS });
+    })();
+  }
+  return exec("env", [
+    "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
+    "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
+    "hc-keys", "keys", "--json", addr, ...keyList,
+  ], { timeout: HC_KEYS_TIMEOUT_MS });
+}
+
+async function hcGetJson(addr) {
+  const plat = app()?.platform;
+  if (isWinPlatform(plat)) {
+    const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: plat })) || "hc";
+    return exec(hcBin, ["get", addr, "--json"], { timeout: 5000 });
+  }
+  return exec("sh", [
+    "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc get "$1" --json',
+    "hc-get", addr,
+  ], { timeout: 5000 });
 }
 
 export default class AgentOrchestrator extends View {
@@ -139,6 +188,7 @@ export default class AgentOrchestrator extends View {
       // Headless single-controller daemon (size: 0px in layout).
       this.profilesStore = loadProfilesStore(null);
       this.queueStore = createQueueStore();
+      this.compactSending = new Map();
       this.lastOpenSeq = 0;
       this._busScheduled = false;
       this.publishProfiles();
@@ -202,7 +252,9 @@ export default class AgentOrchestrator extends View {
       for (;;) {
         const cmd = await nextCommand();
         try {
-          if (["profiles", "queue", "handoff", "worktree-create", "worktree-close"].includes(cmd)) {
+          if (cmd === "compact-active") {
+            this.executeCompactOp({ kind: "compact", preset: "default" }, cx);
+          } else if (["profiles", "queue", "handoff", "worktree-create", "worktree-close"].includes(cmd)) {
             this.openDialog({ mode: cmd });
           }
         } catch {}
@@ -266,9 +318,34 @@ export default class AgentOrchestrator extends View {
     });
   }
 
+  publishCompactState() {
+    const out = {};
+    for (const [addr, entry] of Object.entries(this.queueStore?.byTerminal ?? {})) {
+      if (!hasQueuedCompact(this.queueStore, addr, isCompactCommandText)) continue;
+      const queuedItem = (entry.items ?? []).find((x) => isCompactCommandText(x?.text))
+        || (entry.inFlight && isCompactCommandText(entry.inFlightItem?.text) ? entry.inFlightItem : null);
+      out[addr] = {
+        status: "queued",
+        at: queuedItem?.createdAt || Date.now(),
+        text: queuedItem?.text || "",
+      };
+    }
+    if (this.compactSending) {
+      for (const [addr, info] of this.compactSending.entries()) {
+        out[addr] = {
+          status: "sending",
+          at: info.at,
+          text: info.text || "",
+        };
+      }
+    }
+    setShared(SH_COMPACT_STATE, out);
+  }
+
   publishQueues() {
     setShared(SH_QCOUNTS, queueCountsMap(this.queueStore));
     setShared(SH_QSTATE, { v: 1, byTerminal: this.queueStore.byTerminal, at: Date.now() });
+    this.publishCompactState();
   }
 
   openDialog(req) {
@@ -349,6 +426,10 @@ export default class AgentOrchestrator extends View {
   applyControllerOp(op, cx) {
     let qDirty = false;
     let pDirty = false;
+    if (op.kind === "compact") {
+      this.executeCompactOp(op, cx);
+      return;
+    }
     if (op.kind === "enqueue") {
       if (enqueueItem(this.queueStore, op.terminal, op.text, Date.now())) qDirty = true;
     } else if (op.kind === "remove") {
@@ -417,6 +498,199 @@ export default class AgentOrchestrator extends View {
     }
   }
 
+  async deliverCompactCommand(addr, text, { pane = null, isRemote = false, interactive = true } = {}, cx) {
+    const plan = planCompactTransport({ text, hasPane: Boolean(pane), isRemote, interactive });
+    if (plan.transport === "send-key") {
+      try {
+        for (let i = 0; i < plan.keys.length; i++) {
+          const key = plan.keys[i];
+          if (i === plan.keys.length - 1 && key === "enter") {
+            await cx.sleep(plan.enterDelayMs);
+          }
+          run("terminal.send_key", { keys: key, terminal: addr });
+        }
+        return { code: 0, stdout: "", stderr: "", transport: "send-key" };
+      } catch {
+        const res = await hcKeysClean(addr, plan.keys);
+        return { ...res, transport: "hc-keys" };
+      }
+    }
+    if (plan.transport === "hc-keys") {
+      const res = await hcKeysClean(addr, plan.keys);
+      return { ...res, transport: "hc-keys" };
+    }
+    if (plan.transport === "paste-enter") {
+      let prevClip;
+      try {
+        prevClip = typeof cx?.read_from_clipboard === "function" ? cx.read_from_clipboard() : undefined;
+      } catch {
+        prevClip = undefined;
+      }
+      try {
+        cx.write_to_clipboard(plan.text);
+        const sp = (spaces() ?? []).find((s) => (s.tabs ?? []).some((tb) => tb.id === pane.tab));
+        if (sp && !sp.active && sp.id) {
+          run("space.select", { id: sp.id });
+          await cx.sleep(60);
+        }
+        const activeTabId = (sp?.tabs ?? []).find((tb) => tb.active)?.id;
+        if (pane.tab && pane.tab !== activeTabId) {
+          run("tab.select", { id: pane.tab });
+          await cx.sleep(60);
+        }
+        if (pane.pane) {
+          run("pane.focus", { pane: pane.pane });
+          await cx.sleep(40);
+        }
+        run("terminal.paste");
+        await cx.sleep(plan.gapMs);
+        run("terminal.send_key", { keys: "enter", terminal: addr });
+        await cx.sleep(plan.restoreDelayMs);
+        return { code: 0, stdout: "", stderr: "", transport: "paste-enter" };
+      } catch {
+        const res = await hcSendClean(addr, plan.text);
+        return { ...res, transport: "hc-send" };
+      } finally {
+        if (typeof prevClip === "string" && typeof cx?.write_to_clipboard === "function") {
+          try { cx.write_to_clipboard(prevClip); } catch {}
+        }
+      }
+    }
+    const res = await hcSendClean(addr, plan.text);
+    return { ...res, transport: "hc-send" };
+  }
+
+  executeCompactOp(op, cx) {
+    if (checking()) return;
+    const ctx = activeContext();
+    const addr = String(op?.terminal || ctx.terminal?.address || ctx.terminal?.id || "").trim();
+    if (!addr) {
+      const dec = decideCompactAction({ terminal: "" });
+      notify({ title: "无法压缩上下文", body: dec.reason, level: "warning", timeout: 2400 });
+      return;
+    }
+    if (this.compactSending?.has(addr)) {
+      notify({ title: "正在发送压缩指令", body: `${addr} 正在执行压缩，请稍候`, level: "info", timeout: 2000 });
+      return;
+    }
+    const preset = op?.preset ? findCompactPreset(op.preset) : null;
+    const focusNote = typeof op?.focus === "string" ? op.focus : (preset?.focus ?? "");
+    const forceQueue = Boolean(op?.forceQueue || preset?.forceQueue);
+
+    cx.spawn(async (cx) => {
+      try {
+        const liveTerms = terminals() ?? [];
+        const allPanes = panes() ?? [];
+        const term = liveTerms.find((t) => String(t?.address ?? t?.id ?? "") === addr) ?? null;
+        const pane = allPanes.find((p) => String(p?.terminal ?? "") === addr) ?? null;
+
+        const probe = await hcGetJson(addr).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+        if (probe.code !== 0) {
+          notify({
+            title: "无法压缩上下文",
+            body: `${addr}: ${(probe.stderr || probe.stdout || "终端不可用或已退出").trim().slice(0, 120)}`,
+            level: "warning",
+            timeout: 2800,
+          });
+          return;
+        }
+        let info = null;
+        try { info = JSON.parse(probe.stdout); } catch { info = null; }
+        if (info?.state && info.state !== "live") {
+          notify({ title: "无法压缩上下文", body: `${addr} 会话已退出`, level: "warning", timeout: 2400 });
+          return;
+        }
+
+        const now = Date.now();
+        const detected = detectTerminalAgent(info, { pane, term, hintAgent: op?.agent || "" });
+        const status = extractTerminalStatus(info)
+          || extractTerminalStatus(term)
+          || String(pane?.status ?? "").toLowerCase();
+        const entry = this.queueStore.byTerminal[addr];
+        const isRestarting = hasActiveRestartLock(shared(SH_RESTARTING), addr, now)
+          || isLockActive(entry?.restartHold, now);
+        const existingQueueItems = [
+          ...(entry?.inFlight && entry?.inFlightItem ? [entry.inFlightItem] : []),
+          ...(entry?.items ?? []),
+        ];
+
+        const decision = decideCompactAction({
+          terminal: addr,
+          status,
+          agentKey: detected.agentKey,
+          isShell: detected.isShell,
+          isRestarting,
+          existingQueueItems,
+          focusNote,
+          forceQueue,
+        });
+
+        if (decision.action === "reject") {
+          notify({ title: "无法压缩上下文", body: decision.reason, level: "warning", timeout: 2800 });
+          return;
+        }
+        if (decision.action === "noop") {
+          notify({ title: "压缩已在队列中", body: decision.reason, level: "info", timeout: 2200 });
+          return;
+        }
+        if (decision.action === "enqueue-front") {
+          const res = enqueueItemFront(this.queueStore, addr, decision.text, Date.now());
+          if (!res || res.duplicate) {
+            notify({ title: "压缩已在队列中", body: "已排入压缩队列，无需重复触发", level: "info", timeout: 2200 });
+            return;
+          }
+          this.publishQueues();
+          await this.saveQueuesDisk();
+          notify({
+            title: "已排入压缩队列",
+            body: `${addr}: 本轮结束后将优先发送 ${decision.text}`,
+            level: "info",
+            timeout: 2600,
+          });
+          cx.notify();
+          return;
+        }
+
+        // action === "send-now"
+        this.compactSending.set(addr, { status: "sending", at: Date.now(), text: decision.text });
+        this.publishCompactState();
+        cx.notify();
+        try {
+          const sendRes = await this.deliverCompactCommand(
+            addr,
+            decision.text,
+            { pane, isRemote: addr.includes("/"), interactive: true },
+            cx,
+          );
+          if (sendRes.code === 0) {
+            notify({ title: "已发送压缩指令", body: `${addr}: ${decision.text}`, level: "info", timeout: 2200 });
+          } else {
+            const rawErr = (sendRes.stderr || sendRes.stdout || `${sendRes.transport || "hc send"} exit ${sendRes.code}`).trim();
+            const isDraft = /draft|unsent|input|typing|not empty/i.test(rawErr);
+            const isBusy = /busy|working|blocked|approval|waiting/i.test(rawErr);
+            const body = isDraft
+              ? `${addr} 输入框存在未发送草稿，已保留草稿未强发；请先处理草稿后再压缩。`
+              : isBusy
+                ? `${addr} 终端正忙或等待输入，未强发压缩指令；可右键选择「完成后自动压缩（入队）」。`
+                : `${addr}: ${rawErr.slice(0, 120)}`;
+            notify({
+              title: isDraft ? "检测到未发送草稿，未强发" : "发送压缩指令未完成",
+              body,
+              level: "warning",
+              timeout: 3600,
+            });
+          }
+        } finally {
+          this.compactSending.delete(addr);
+          this.publishCompactState();
+          cx.notify();
+        }
+      } catch (e) {
+        notify({ title: "压缩上下文失败", body: `${addr}: ${String(e?.message ?? e)}`, level: "warning", timeout: 3000 });
+      }
+    });
+  }
+
   deliverQueuedItem(addr, item, cx) {
     cx.spawn(async (cx) => {
       try {
@@ -461,10 +735,22 @@ export default class AgentOrchestrator extends View {
           cx.notify();
           return;
         }
-        // Send WITHOUT --force so hc still atomically rejects blocked & respects draft_wait.
+        // Queued bare compact commands use fast zero-focus-steal delivery (interactive: false);
+        // queued CJK focus compacts & normal prompts stay on hcSendClean (WITHOUT --force so hc rejects blocked & respects draft_wait).
         // Strip HC_TERMINAL_ID/HC_SCOPE/HC_TERMINAL_SOCKET so herdr-core never tags user-initiated UI sends as <hc from="...">.
-        const sendRes = await hcSendClean(addr, item.text);
-        if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim());
+        let sendRes;
+        if (isCompactCommandText(item.text)) {
+          const pane = (panes() ?? []).find((p) => String(p?.terminal ?? "") === addr) ?? null;
+          sendRes = await this.deliverCompactCommand(
+            addr,
+            item.text,
+            { pane, isRemote: addr.includes("/"), interactive: false },
+            cx,
+          );
+        } else {
+          sendRes = await hcSendClean(addr, item.text);
+        }
+        if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `${sendRes.transport || "hc send"} exit ${sendRes.code}`).trim());
         finishInFlight(this.queueStore, addr, true);
         notify({ title: "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
       } catch (e) {
@@ -1135,7 +1421,11 @@ export default class AgentOrchestrator extends View {
       // Subscribe to shared bus keys so cross-mod open & queue ops execute in 1 frame (<16ms).
       const openReq = shared(SH_OPEN);
       const ops = shared(SH_QOP);
-      const hasWork = Boolean((openReq && openReq.at && openReq.at !== this.lastOpenSeq) || (Array.isArray(ops) && ops.length > 0));
+      const hasWork = Boolean(
+        (openReq && openReq.at && openReq.at !== this.lastOpenSeq)
+        || (Array.isArray(ops) && ops.length > 0)
+        || (ops && !Array.isArray(ops) && ops.kind),
+      );
       if (hasWork && !this._busScheduled && !checking()) {
         this._busScheduled = true;
         cx.spawn(async (cx) => {

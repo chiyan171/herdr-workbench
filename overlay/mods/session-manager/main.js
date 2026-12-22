@@ -1034,7 +1034,7 @@ export default class SessionManager extends View {
     if (!session) return;
     const guardKey = `${session.agent}:${session.id}:${targetSpaceId || "auto"}`;
     const lastOpen = this.openingGuard.get(guardKey) || 0;
-    if (Date.now() - lastOpen < 1500) return;
+    if (Date.now() - lastOpen < 5000) return;
     this.openingGuard.set(guardKey, Date.now());
 
     const m = normalizeMachine(session.machine);
@@ -1072,12 +1072,37 @@ export default class SessionManager extends View {
         notify({ title: "目录不存在", body: `${m ? `[${m}] ` : ""}${dir} 已被移除，无法恢复该会话。`, level: "warning" });
         return;
       }
-      const argv = buildShellResumeArgv(session.resume_command, dir, { platform: localWin ? "windows" : "" });
+      const argv = buildShellResumeArgv(session.resume_command, dir, {
+        platform: localWin ? "windows" : (m ? "posix-remote" : ""),
+        shell: !localWin && !m ? "sh" : "",
+      });
       if (!argv.length) {
         notify({ title: "无法恢复会话", body: "该会话缺少可用的恢复命令。", level: "error" });
         return;
       }
       if (target.action === "tab.new") {
+        // If this session currently holds an active suspended shell slot (`suspended.json`), resume it via
+        // `spaces-sidebar.openSession` so `runOpen` restores in-place and prunes the suspended record.
+        if (!forceNewTab) {
+          const suspEntries = cacheState.suspendStore?.byMachine?.[m]?.entries ?? [];
+          const suspMatch = suspEntries.find((e) => String(e?.sessionId || "") === String(session.id)
+            && String(e?.agent || "").toLowerCase() === String(session.agent || "").toLowerCase());
+          if (suspMatch) {
+            setShared("spaces-sidebar.openSession", {
+              item: {
+                key: sessionItemKey(session),
+                id: String(session.id),
+                agent: session.agent,
+                machine: m,
+                title: session.title || target.name,
+              },
+              space: suspMatch.spaceId || target.spaceId,
+              at: Date.now(),
+            });
+            cx.notify();
+            return;
+          }
+        }
         // Record origin ONLY for previously unrecorded legacy sessions; never overwrite an existing origin Space A!
         this.setOriginSpace(session, target.spaceId, cx, { force: false });
         run("space.select", { id: target.spaceId });
@@ -1735,13 +1760,20 @@ export default class SessionManager extends View {
       }
     }
 
-    // Close genuine brand-new empty agents (no message sent, no session ID) cleanly
+    // Close genuine brand-new empty agents (no message sent, no session ID) cleanly via Space-guarded safeClose
     const livePanesNow = panes() ?? [];
     const liveTermsNow = new Map((terminals() ?? []).map(t => [t.address || t.id, t]));
+    const emptyPaneIds = [];
     for (const item of res.emptyToClose ?? []) {
       if (!item?.shellAlive || !isConfirmedShell(liveTermsNow.get(item.address))) continue;
       const pane = livePanesNow.find(p => p.pane === item.pane && p.terminal === item.address && p.tab === item.tab);
-      if (pane?.pane) run("pane.close", { pane: pane.pane });
+      if (pane?.pane) emptyPaneIds.push(pane.pane);
+    }
+    if (emptyPaneIds.length > 0) {
+      setShared("tabs-names.safeClose", {
+        items: emptyPaneIds.map(paneId => ({ kind: "pane", paneId })),
+        at: Date.now(),
+      });
     }
 
     const parts = [];

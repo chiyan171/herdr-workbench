@@ -6,7 +6,7 @@
 // Modified from Herdr's `spaces` mod (version 0.1.16, Apache-2.0): see NOTICE at the repository root.
 // A clone of Herdr's `spaces` with folders: one level of named, foldable groups of spaces
 // (model.js). Drag a space onto a folder or out of it, drag a folder to reorder it, or use the
-// right-click menus (menu.js) and the naming dialog (naming.js): this mod opens itself for both.
+// right-click menus (menu.js) and the naming and confirm dialogs (naming.js, confirm.js): this mod opens itself for them.
 // The real space order follows the sidebar, so space.next and space.select:N do too.
 // Keys can run `spaces-sidebar.new-folder`, `spaces-sidebar.fold-all` and `spaces-sidebar.unfold-all`.
 // A space's menu also opens its local project (the repo's top folder, else where it is) in a desktop app.
@@ -14,6 +14,9 @@
 // end, a button that starts or stops them (stacks.js); its menu does it one stack at a time. The
 // avatar carries how many agent sessions the space has, in the color of the most urgent one (an idle
 // one marked unread in mark-agents-unread counts as done).
+// Under a space, folded only by its row's arrow: its agents, then its sessions that aren't open (space-sessions.js). Click one to go to its tab
+// or to resume it; an agent's × ends the session and keeps the tab. Sessions of a folder's project whose space
+// isn't known are in the folder's last group. Agents started by another agent aren't listed.
 // Drawn as Herdr 0.1.19's sheet-side spaces list: its heading (not its "Search or run" field, which only
 // opened the palette: Cmd+Shift+P and the status bar do that),
 // and the layout's Space marks option (a color dot, or the lettered square; letters without it).
@@ -22,9 +25,15 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import { visibleAgents } from "./agent-state.js";
 import {
-  AGENT_FOLD_KEY, AGENT_VISIBLE_LIMIT, agentLabel, isSpaceAgentsFolded,
-  setAgentFold, setAllAgentFold, sortSpaceAgents, spaceAgentView,
+  AGENT_FOLD_KEY, AGENT_VISIBLE_LIMIT, agentLabel, isSpaceAgentsFolded, resolveSpaceRowClick,
+  setAgentFold, setAllAgentFold, sortSpaceAgents, spaceRowsView, helperAddresses, shortAge, unfiledId, CLOSED_PAGE,
 } from "./space-agents.js";
+import { SpaceSessions, CLOSE_KEY, DELETE_KEY, OPEN_KEY } from "./space-sessions.js";
+import {
+  BATCH_CLOSE_KEY, BATCH_DELETE_KEY, BATCH_OPEN_KEY,
+  closedSelId, groupSelectionState, liveSelId, pruneSelection, selectRange, summarizeSelection,
+  toggleGroupSelection, toggleSelectOne,
+} from "./space-batch.js";
 import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, layoutOptions, props, home, nextCommand, notify, checking } from "herdr";
 import * as model from "./model.js";
 import * as opening from "./open.js";
@@ -32,6 +41,7 @@ import * as external from "./external-apps.js";
 import * as stacks from "./stacks.js";
 import Menu, { naming, openMenu } from "./menu.js";
 import Naming from "./naming.js";
+import Confirm from "./confirm.js";
 import TargetPicker, { openTargetDialog } from "./target.js";
 import * as names from "./names.js";
 import * as alias from "./alias.js";
@@ -43,6 +53,13 @@ import {
   normalizePrefs, reconcilePrefsWithMachines, resolveCreationMachine, resolveEscapeAction,
   resolveFocusSyncOnSpaceChange, setAllGroupFold, setFocusedMachine, stableMachineKey, toggleFoldGroup, togglePinMachine,
 } from "./machine-view-core.js";
+import {
+  MACHINE_META_KEY, MUTED_AGENTS_KEY, OPEN_ISOLATION_KEY, PEER_PROBE_RETRY_MS, PEER_PROBE_TTL_MS,
+  SHARED_DISMISSED_KEY, SWITCH_SESSION_KEY, buildRemoteCarryOverShellArgv, buildSwitchSessionPlan,
+  classifySharedDefaultRisk, collectCarryOverCandidates, defaultIsolatedSessionName,
+  groupCarryOverBySpace, isAgentMuted, isMachineMuted, isSharedDefaultSession,
+  normalizeMachineMetaMap, normalizeMutedStore, parseDefaultPeersJson,
+} from "./machine-isolation-core.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "spaces-sidebar";
@@ -51,6 +68,7 @@ const tint = (c, aa) => {
   const s = String(c ?? "");
   return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s;
 };
+const treeRail = (x, t, alpha = "80") => div().absolute().left(x).top(0).bottom(0).w(1).bg(tint(t.border, alpha));
 const machineOf = model.machineOf;
 // The machine new folders/spaces go on when nothing else says: Focus > active space > This computer.
 const here = () => resolveCreationMachine({
@@ -189,7 +207,7 @@ export default class Spaces extends View {
   init(_props, cx) {
     // Opened by itself as a popup or a dialog: the menu, the naming prompt.
     const p = props();
-    const Other = p?.menu ? Menu : p?.naming ? Naming : p?.createTarget ? TargetPicker : null;
+    const Other = p?.menu ? Menu : p?.naming ? Naming : p?.confirm ? Confirm : p?.createTarget ? TargetPicker : null;
     if (Other) {
       this.other = new Other();
       this.other.init(cx);
@@ -219,6 +237,12 @@ export default class Spaces extends View {
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
     this.machinesLoaded = false; // `hc machine ls` has answered once
+    this.peerProbes = {}; // machineName -> { ok, peerCount, peers, at }
+    this._peerProbing = new Set();
+    try {
+      const rawDismissed = JSON.parse(localStorage.getItem(SHARED_DISMISSED_KEY) ?? "[]");
+      this.dismissedSharedHosts = new Set(Array.isArray(rawDismissed) ? rawDismissed.filter((x) => typeof x === "string" && x.trim()) : []);
+    } catch { this.dismissedSharedHosts = new Set(); }
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
       if (!this.reconnecting || typeof this.reconnecting !== "object" || Array.isArray(this.reconnecting)) this.reconnecting = {};
@@ -236,6 +260,7 @@ export default class Spaces extends View {
     this.scrollHoldUntil = 0; // local fold/expand changes keep the scroll anchor instead of re-revealing active
     this.foldMachineNames = []; // every machine row currently in the Spaces tree (null = local)
     this.foldGroupIds = []; // host/custom group ids visible in the current machine view
+    this.hotAgent = null; // address of the agent row under the mouse (shows its ×)
     this.hotMachine = null; // stable key of hovered machine row (shows quick Focus/Pin/+)
     this.searchOpen = false;
     this.searchQuery = "";
@@ -249,6 +274,28 @@ export default class Spaces extends View {
         cx.notify();
       }
     });
+    this.sessions = new SpaceSessions();
+    this.batchMode = false;
+    this.selected = new Set();
+    this.selectionAnchor = null;
+    this._visibleEntries = [];
+    this._batchEntryById = new Map();
+    this.sessions.onBatchDone = ({ doneKeys = [], doneAddresses = [], delKeys = null } = {}) => {
+      const drop = new Set();
+      for (const k of doneKeys) drop.add(closedSelId(k));
+      for (const a of doneAddresses) drop.add(liveSelId(a));
+      if (delKeys) {
+        for (const k of delKeys) drop.add(closedSelId(k));
+        for (const [selId, entry] of this._batchEntryById.entries()) {
+          if (entry.key && delKeys.has(entry.key)) drop.add(selId);
+        }
+      }
+      if (drop.size) {
+        const next = new Set(this.selected);
+        for (const id of drop) next.delete(id);
+        this.selected = next;
+      }
+    };
     this.handle = cx.focus_handle();
     this._lastActiveSpaceId = spaces().find((s) => s.active)?.id ?? null;
     this._mouseDownGuard = false;
@@ -256,6 +303,8 @@ export default class Spaces extends View {
     this._reconcileScheduled = false;
     this._focusSyncScheduled = false;
     this._foldCmdScheduled = false;
+    this._switchSessionScheduled = false;
+    this._openIsolationScheduled = false;
     this._pendingMigration = null;
     // Background work: not in a check, which would run `hc` for real and leave the host calls,
     // timers and loop stranded. What the first draw needs is set above.
@@ -267,6 +316,7 @@ export default class Spaces extends View {
         cx.notify();
       }
     });
+    this.sessions.start(cx);
     this.refreshMachines(cx);
     // Only while the window shows (as sheet-side): a hidden window has nothing to draw.
     cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
@@ -497,6 +547,59 @@ export default class Spaces extends View {
     localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
   }
 
+  publishMachineMeta() {
+    const enriched = this.machines.map((m) => {
+      const probe = this.peerProbes[m.name];
+      return probe
+        ? { ...m, peerProbeOk: Boolean(probe.ok), peerCount: probe.peerCount, peers: probe.peers }
+        : m;
+    });
+    setShared(MACHINE_META_KEY, normalizeMachineMetaMap(enriched));
+  }
+
+  probeSharedPeers(cx) {
+    if (checking()) return;
+    const now = Date.now();
+    const due = this.machines.filter((m) => {
+      if (!m || m.state !== "connected" || !isSharedDefaultSession(m)) return false;
+      if (this._peerProbing.has(m.name)) return false;
+      const prev = this.peerProbes[m.name];
+      if (!prev) return true;
+      const ttl = prev.ok ? PEER_PROBE_TTL_MS : PEER_PROBE_RETRY_MS;
+      return now - prev.at >= ttl;
+    });
+    if (!due.length) return;
+    for (const m of due) this._peerProbing.add(m.name);
+    cx.spawn(async (cx) => {
+      let idx = 0;
+      const workers = Math.min(2, due.length);
+      try {
+        await Promise.all(Array.from({ length: workers }, async () => {
+          while (idx < due.length) {
+            const m = due[idx++];
+            try {
+              const r = await exec(
+                "sh",
+                ["-c", 'cat "${XDG_STATE_HOME:-$HOME/.local/state}/herdr-core/default/peers.json" 2>/dev/null || true'],
+                { on: m.name, timeout: 6000 },
+              ).catch(() => null);
+              const parsed = parseDefaultPeersJson(r?.stdout ?? "");
+              this.peerProbes[m.name] = { ...parsed, at: Date.now() };
+            } catch {
+              this.peerProbes[m.name] = { ok: false, peerCount: 0, peers: [], at: Date.now() };
+            } finally {
+              this._peerProbing.delete(m.name);
+            }
+          }
+        }));
+      } finally {
+        for (const m of due) this._peerProbing.delete(m.name);
+        this.publishMachineMeta();
+        cx.notify();
+      }
+    });
+  }
+
   refreshMachines(cx) {
     if (this._machinesBusy) return;
     this._machinesBusy = true;
@@ -506,6 +609,8 @@ export default class Spaces extends View {
         if (r.code === 0) {
           this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
           this.machinesLoaded = true;
+          this.publishMachineMeta();
+          this.probeSharedPeers(cx);
           // Connected again (another copy or Herdr's own sidebar may have re-paired it): its
           // reconnect record has served, unless a reconnect of this copy's is still running.
           let repaired = false;
@@ -578,6 +683,210 @@ export default class Spaces extends View {
       } catch (e) {
         state.error = String(e.message ?? e);
         state.busy = false;
+      }
+      localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting));
+      this.refreshMachines(cx);
+      cx.notify();
+    });
+  }
+
+  openIsolationDialog(machineName) {
+    const name = String(machineName ?? "").trim();
+    if (!name) return;
+    const metaMap = normalizeMachineMetaMap(shared(MACHINE_META_KEY));
+    const machineObj = this.machines.find((m) => m.name === name)
+      ?? metaMap[name]
+      ?? null;
+    if (!machineObj?.target) {
+      notify({
+        title: "暂无法读取远端连接信息",
+        body: `请先在 Machines 设置中确认 ${names.machine(name)} 的连接状态。`,
+        level: "warning",
+        timeout: 2800,
+      });
+      return;
+    }
+    const currentSession = String(machineObj.session ?? "").trim();
+    const displayName = names.machine(name);
+    const meta = metaMap[name] ?? null;
+    const peerProbe = this.peerProbes[name]
+      ?? (meta?.peerProbeOk ? { ok: true, peerCount: meta.peerCount, peers: meta.peers } : null);
+    const peerRisk = classifySharedDefaultRisk(machineObj, peerProbe);
+    const candidates = collectCarryOverCandidates(
+      name,
+      {
+        terminals: terminals(),
+        agents: agents(),
+        panes: panes(),
+        spaces: spaces(),
+        catalogLinks: this.sessions?.catalog?.links ?? null,
+      },
+      { defaultChecked: !peerRisk.isMultiPeer },
+    );
+    const subtitle = peerRisk.isMultiPeer
+      ? `检测到 ${peerRisk.peerCount} 人共享 default（${peerRisk.peers.join("、")}）。切换仅新建你的独立实例，绝不触碰原 default 中的他人进程。`
+      : "切换后将在远端启用独立 herdr-core 实例，彻底隔离他人的活终端与标签页，绝不触碰原 default 中正在运行的进程。";
+    naming({
+      title: `隔离远端 Session · ${displayName}`,
+      subtitle,
+      placeholder: "输入专属 Session 名（如个人英文名）",
+      value: currentSession || defaultIsolatedSessionName(home()),
+      switchSession: true,
+      candidates,
+      peerRisk,
+      dialogWidth: candidates.length ? 496 : 440,
+      dialogHeight: candidates.length ? Math.min(540, 316 + Math.min(candidates.length, 5) * 42) : 276,
+      machine: {
+        name: machineObj.name,
+        id: machineObj.id || null,
+        target: machineObj.target,
+        via: Boolean(machineObj.via),
+        temporary: Boolean(machineObj.temporary),
+        session: currentSession || null,
+      },
+    });
+  }
+
+  async restoreCarriedSessions(name, carryOver, cx) {
+    const items = Array.isArray(carryOver) ? carryOver : [];
+    if (!items.length) return { restoredCount: 0, failedCount: 0 };
+    let ready = false;
+    for (let i = 0; i < 48; i++) {
+      if ((machines() ?? []).some((m) => m.name === name && m.layout === "ready")) {
+        ready = true;
+        break;
+      }
+      await cx.sleep(250);
+    }
+    if (!ready) return { restoredCount: 0, failedCount: items.length };
+
+    const groups = groupCarryOverBySpace(items);
+    let restoredCount = 0;
+    let failedCount = 0;
+    for (const group of groups) {
+      const existing = group.cwd
+        ? (spaces() ?? []).find((s) => s.machine === name && s.folder === group.cwd)
+        : null;
+      let spaceId = existing?.id ?? null;
+      let startIdx = 0;
+      if (!spaceId) {
+        const first = group.items[0];
+        const argv = first ? buildRemoteCarryOverShellArgv(first.resumeArgv, first.cwd) : null;
+        const beforeIds = new Set((spaces() ?? []).filter((s) => s.machine === name).map((s) => s.id));
+        try {
+          run("space.new", {
+            machine: name,
+            ...(group.cwd ? { folder: group.cwd } : {}),
+            ...(group.spaceName ? { name: group.spaceName } : {}),
+            ...(argv ? { argv, tab: String(first.title || "").slice(0, 44) } : {}),
+            focus: false,
+          });
+        } catch {
+          failedCount += group.items.length;
+          continue;
+        }
+        for (let w = 0; w < 34; w++) {
+          await cx.sleep(120);
+          const created = (spaces() ?? []).find((s) => s.machine === name && !beforeIds.has(s.id));
+          if (created?.id) {
+            spaceId = created.id;
+            break;
+          }
+        }
+        if (!spaceId) {
+          failedCount += group.items.length;
+          continue;
+        }
+        restoredCount += 1;
+        startIdx = 1;
+      }
+      for (let j = startIdx; j < group.items.length; j++) {
+        const item = group.items[j];
+        const argv = buildRemoteCarryOverShellArgv(item.resumeArgv, item.cwd);
+        try {
+          run("tab.new", {
+            space: spaceId,
+            ...(item.cwd ? { folder: item.cwd } : {}),
+            ...(argv ? { argv } : {}),
+            ...(item.title ? { name: String(item.title).slice(0, 44) } : {}),
+            focus: false,
+          });
+          restoredCount += 1;
+        } catch {
+          failedCount += 1;
+        }
+        if (j + 1 < group.items.length) await cx.sleep(120);
+      }
+    }
+    return { restoredCount, failedCount };
+  }
+
+  switchMachineSession(machine, sessionName, cx, carryOver = []) {
+    const plan = buildSwitchSessionPlan(machine, sessionName);
+    if (plan.noop) {
+      notify({ title: "Session 未变更", body: plan.reason, level: "info", timeout: 2400 });
+      return;
+    }
+    const name = plan.name;
+    if (this.reconnecting[name]?.busy) {
+      notify({ title: "设备正在重连中", body: `${names.machine(name)} 正在执行连接操作，请稍候。`, level: "warning", timeout: 2400 });
+      return;
+    }
+    if (machine?.id) this._pendingMigration = { name, oldId: machine.id };
+    const nextMachine = { ...machine, session: plan.targetSession || undefined };
+    const state = this.reconnecting[name] = { machine: nextMachine, removed: false, busy: true, error: null };
+    localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting));
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const ask = async (args) => {
+          const r = await hc([...args, "--json"]);
+          if (r.code !== 0) {
+            let error;
+            try { error = JSON.parse(r.stdout || r.stderr).error?.message; } catch {}
+            throw new Error(error || r.stderr || r.stdout || "Couldn't switch session.");
+          }
+        };
+        await ask(plan.rmArgs);
+        state.removed = true;
+        localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting));
+        await ask(plan.addArgs);
+        this.folded.delete(name);
+        localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+        delete this.reconnecting[name];
+        delete this.peerProbes[name];
+        if (this.dismissedSharedHosts.delete(name)) {
+          try { localStorage.setItem(SHARED_DISMISSED_KEY, JSON.stringify([...this.dismissedSharedHosts])); } catch {}
+        }
+        const selectedCarry = Array.isArray(carryOver) ? carryOver : [];
+        if (selectedCarry.length > 0) {
+          const { restoredCount, failedCount } = await this.restoreCarriedSessions(name, selectedCarry, cx);
+          const sessLabel = plan.targetSession ? `@${plan.targetSession}` : "default";
+          notify({
+            title: plan.targetSession ? `已切换到专属 Session @${plan.targetSession}` : "已切回共享 default",
+            body: failedCount > 0
+              ? `已切换到 ${sessLabel}，已自动随迁恢复 ${restoredCount} 个自有会话（${failedCount} 个待手动打开，原 default 他人进程未受影响）`
+              : `已切换到专属 Session ${sessLabel}，已自动随迁恢复 ${restoredCount} 个自有会话（原 default 他人进程未受影响）`,
+            level: "info",
+            timeout: 4200,
+          });
+        } else {
+          notify({
+            title: plan.targetSession ? `已切换到专属 Session @${plan.targetSession}` : "已切回共享 default",
+            body: `${names.machine(name)} 已重新连接，置顶与分组已自动保留。`,
+            level: "info",
+            timeout: 3200,
+          });
+        }
+      } catch (e) {
+        state.error = String(e?.message ?? e);
+        state.busy = false;
+        notify({
+          title: "切换远端 Session 失败",
+          body: `${names.machine(name)}: ${state.error}`,
+          level: "error",
+          timeout: 4500,
+        });
       }
       localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting));
       this.refreshMachines(cx);
@@ -873,7 +1182,7 @@ export default class Spaces extends View {
   // spaces, and its own folders. With one machine, that is this computer's folders.
   // `matchSet`: null (show all) or Set<spaceId> (search filter; temporarily unfolds matching folders in display only).
   // Returns [{ el, reveal }]: `reveal` marks what to bring into view for the active space.
-  section(top, t, collapsed, only, matchSet = null, extraIndent = 0) {
+  section(top, t, collapsed, only, matchSet = null, extraIndent = 0, machineRailX = null) {
     const mine = (n) => {
       if (!this.shown.has(n.r.w.id)) return false;
       if (only !== undefined && (n.r.w.machine ?? null) !== only) return false;
@@ -886,7 +1195,7 @@ export default class Spaces extends View {
       const rows = [{ ...n.r, tree: null }, ...kids.map((k, j) => ({ ...k, tree: j === kids.length - 1 ? "└─" : "├─" }))];
       rows.forEach((r, j) => {
         const last = j === rows.length - 1;
-        const at = { node: n.r.w.id, kids: n.kids.map((k) => k.w.id), folder: f?.id ?? null, first: j === 0, last, closes: closes && last, extraIndent };
+        const at = { node: n.r.w.id, kids: n.kids.map((k) => k.w.id), folder: f?.id ?? null, first: j === 0, last, closes: closes && last, extraIndent, machineRailX };
         out.push({ el: collapsed ? this.compact(r, t) : this.row(r, t, at), reveal: r.w.active });
         if (!collapsed) {
           for (const el of this.agentRows(r.w, t, at)) out.push({ el, reveal: false });
@@ -904,15 +1213,16 @@ export default class Spaces extends View {
       const inside = members.flatMap((n) => [n.r.w, ...n.kids.map((k) => k.w)]);
       const displayFolded = matchSet ? false : e.f.folded;
       out.push({
-        el: this.folderRow({ ...e.f, folded: displayFolded, _realFolded: e.f.folded }, inside, t, collapsed, extraIndent),
+        el: this.folderRow({ ...e.f, folded: displayFolded, _realFolded: e.f.folded }, inside, t, collapsed, extraIndent, machineRailX),
         reveal: displayFolded && inside.some((w) => w.active),
       });
       if (displayFolded) continue;
       if (!members.length) {
-        if (!collapsed) out.push({ el: this.emptyRow(e.f, t, extraIndent), reveal: false });
+        if (!collapsed) out.push({ el: this.emptyRow(e.f, t, extraIndent, machineRailX), reveal: false });
         continue;
       }
       members.forEach((n, j) => block(n, e.f, j === members.length - 1));
+      if (!collapsed && !matchSet) for (const el of this.unfiledRows(e.f, inside, t, extraIndent, machineRailX)) out.push({ el, reveal: false });
     }
     return out;
   }
@@ -934,7 +1244,7 @@ export default class Spaces extends View {
   }
 
   // Render one machine block (header + optional guidance + spaces/loading/empty).
-  renderMachineBlock(rec, { top, t, collapsed, inGroup, extraIndent, searching, loadingFn, loadingRowFn, prefs }) {
+  renderMachineBlock(rec, { top, t, collapsed, inGroup, extraIndent, isFirst = false, searching, loadingFn, loadingRowFn, prefs }) {
     const m = rec.name;
     const repair = this.reconnecting[m];
     const machine = rec._rawMachine;
@@ -945,7 +1255,9 @@ export default class Spaces extends View {
     const shownLogin = login && `hc machine login ${shownM}`;
     const isFocused = Boolean(prefs.focusedMachine && prefs.focusedMachine.key === rec.key);
     const folded = isMachineRowFolded({ folded: this.folded.has(m), searching, isFocused });
-    const mine = this.section(top, t, collapsed, m, rec.matchedSpaceIds, extraIndent);
+    const machineChildIndent = collapsed ? 0 : extraIndent + 12;
+    const machineRailX = collapsed ? null : (8 + extraIndent + 5);
+    const mine = this.section(top, t, collapsed, m, rec.matchedSpaceIds, machineChildIndent, machineRailX);
     const isHot = !collapsed && !this.drag && this.hotMachine === rec.key;
     const iconSvg = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
     // Connection indicator stays docked on the machine icon (distinct from Agent urgency on the right).
@@ -953,6 +1265,19 @@ export default class Spaces extends View {
       .bg(connected ? t.ansi2 : rec.isException ? t.blocked : t.dim);
     const iconWithConn = div().relative().flex_none().child(iconSvg).when(Boolean(m), (el) => el.child(connBadge));
     const urgMark = this.machineUrgencyMark(t, rec.urgentStatus);
+    const isolatedSession = String(machine?.session ?? "").trim();
+    const sharedDefault = isSharedDefaultSession(machine);
+    const peerRisk = classifySharedDefaultRisk(machine, m ? (this.peerProbes[m] ?? null) : null);
+    const machineMuted = Boolean(m && isMachineMuted(shared(MUTED_AGENTS_KEY), m));
+    const rowTooltip = !m ? null
+      : isolatedSession ? `${shownM} · 专属 Session @${isolatedSession}（已与共享 default 隔离）`
+      : peerRisk.isMultiPeer ? `${shownM} · 共享 default（${peerRisk.peerCount}人：${peerRisk.peers.join(", ")}）· 点击隔离或右键静音`
+      : peerRisk.kind === "solo-default" ? `${shownM} · default（当前仅 1 人接入）`
+      : sharedDefault ? `${shownM} · default（右键可切换专属 Session 隔离）`
+      : null;
+    const divider = !collapsed && !inGroup && !isFirst
+      ? [div().id(`machine-divider-${m ?? "local"}`).mx(8).mt(8).mb(4).h(1).flex_none().bg(tint(t.border, "70"))]
+      : [];
 
     const head = h_flex()
       .id(`machine-${m ?? "local"}`)
@@ -961,18 +1286,22 @@ export default class Spaces extends View {
         key: rec.key,
         displayName: shownM,
         inGroup,
+        machineObj: machine,
       }))
-      .h(26)
+      .h(28)
       .flex_none()
+      .when(!collapsed && !inGroup && isFirst, (el) => el.mt(2))
       .pl(collapsed ? 0 : 8 + extraIndent)
       .pr(collapsed ? 0 : 6)
       .gap(6)
       .items_center()
       .rounded(7)
-      .text_size(11.5)
-      .text_color(rec.hasActiveSpace || isFocused ? t.foreground : t.dim)
+      .text_size(12)
+      .font_semibold()
+      .text_color(rec.hasActiveSpace || isFocused || !folded || connected ? t.foreground : t.muted)
+      .when(!collapsed && Boolean(rowTooltip), (el) => el.tooltip(rowTooltip))
       .when(collapsed, (el) => el.mt(4).w(RAIL_CELL).justify_center().rounded(6)
-        .tooltip(login ? `${shownM} needs a login: run ${shownLogin}. Click for Copy.` : m ? `${shownM} · ${connected ? "connected" : (rec.state || "asleep").replace(/_/g, " ")}${rec.spaceCount ? ` · ${rec.spaceCount} spaces` : ""}` : "This computer"))
+        .tooltip(login ? `${shownM} needs a login: run ${shownLogin}. Click for Copy.` : m ? `${shownM} · ${connected ? "connected" : (rec.state || "asleep").replace(/_/g, " ")}${isolatedSession ? ` · @${isolatedSession}` : ""}${rec.spaceCount ? ` · ${rec.spaceCount} spaces` : ""}` : "This computer"))
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .on_hover((hovered, cx) => {
@@ -989,15 +1318,26 @@ export default class Spaces extends View {
         localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
         cx.notify();
       })
+      .when(!collapsed && !searching && !isFocused, (el) => el.child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim)))
       .when(rec.logoutWarning, (el) => el.child(div().id(`machine-logout-${m}`)
         .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
-        .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))
+        .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add-isolated", kind: "dialog", width: 560 }); }).child("⚠")))
       .child(iconWithConn)
       .when(!collapsed, (el) => el
-        .child(div().flex_1().min_w(0).truncate().when(rec.pinned, (x) => x.font_medium()).child(shownM))
+        .child(div().flex_1().min_w(0).truncate().child(shownM))
+        .when(Boolean(isolatedSession) && !isHot, (el) => el.child(div().flex_none().max_w(72).truncate().text_size(10.5).font_normal().text_color(t.dim).child(`@${isolatedSession}`)))
+        .when(peerRisk.isMultiPeer && connected && !machineMuted && !isHot, (el) => el.child(h_flex()
+          .id(`machine-shared-${m}`).h(16).px(5).flex_none().items_center().rounded(4).cursor_pointer()
+          .bg(tint(t.working, "1F")).text_color(t.working).text_size(10).font_medium()
+          .hover((s) => s.bg(tint(t.working, "33")))
+          .tooltip(`${peerRisk.peers.join(", ")} · 点击立即切换专属 Session 隔离`)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); this.openIsolationDialog(m); })
+          .child(`共享·${peerRisk.peerCount}人`)))
+        .when(machineMuted && !isHot, (el) => el.child(div().flex_none().text_size(10.5).font_normal().text_color(t.dim).child("静音")))
         .when(rec.pinned && !isHot, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10.5).flex_none().text_color(t.dim)))
-        .when(!connected && !rebuilt && !login, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.blocked).child((rec.state || "asleep").replace(/_/g, " "))))
-        .when(rebuilt, (el) => el.child(h_flex().flex_none().gap(3).items_center()
+        .when(!connected && !rebuilt && !login, (el) => el.child(div().flex_none().text_size(10.5).font_normal().text_color(t.blocked).child((rec.state || "asleep").replace(/_/g, " "))))
+        .when(rebuilt, (el) => el.child(h_flex().flex_none().gap(3).items_center().font_normal()
           .child(div().max_w(110).truncate().child(repair?.error || "rebuilt ·"))
           .child(div().id(`machine-connect-${m}`).text_color(repair?.error ? t.blocked : t.muted)
             .hover((s) => s.text_color(t.foreground))
@@ -1031,22 +1371,23 @@ export default class Spaces extends View {
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); })
             .child(svg("mods/workspace-chrome/plus.svg").size(11.5)))))
-        .when(rec.spaceCount > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(rec.spaceCount))))
-        .when(Boolean(urgMark), (el) => el.child(urgMark))
-        .when(!searching && !isFocused, (el) => el.child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none())));
+        .when(rec.spaceCount > 0, (el) => el.child(h_flex().h(16).px(5).flex_none().items_center().justify_center().rounded(8).bg(t.raised).text_size(10.5).font_normal().text_color(t.dim).child(String(rec.spaceCount))))
+        .when(Boolean(urgMark), (el) => el.child(urgMark)));
 
-    const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none()
-      .pl(collapsed ? 0 : 8 + extraIndent).pr(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
+    const empty = h_flex().relative().id(`machine-new-${m ?? "local"}`).h(28).flex_none()
+      .pl(collapsed ? 0 : 8 + machineChildIndent).pr(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
       .text_size(12).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click(() => run("space.new", { machine: m ?? "" }))
+      .when(!collapsed && machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
       .when(collapsed, (el) => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${shownM}`)
         .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
           .child(svg("mods/workspace-chrome/plus.svg").size(10))))
       .when(!collapsed, (el) => el.child(svg("mods/workspace-chrome/plus.svg").size(12)).child("New space there"));
 
-    if (!collapsed && rebuilt) return { items: [head], activeOffset: -1 };
+    if (!collapsed && rebuilt) return { items: [...divider, head], activeOffset: -1 };
     const cell = collapsed ? railCell : (el) => el;
-    const guidance = !collapsed && login ? [v_flex().pl(8 + extraIndent).pr(8).pb(6).gap(3).flex_none()
+    const guidance = !collapsed && login ? [v_flex().relative().pl(8 + machineChildIndent).pr(8).pb(6).gap(3).flex_none()
+      .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
       .child(div().text_size(11).text_color(t.blocked).child("needs a login: run"))
       .child(h_flex().gap(5).items_center()
         .child(div().flex_1().min_w(0).truncate().tooltip(shownLogin).text_size(11).text_color(t.muted).child(shownLogin))
@@ -1054,22 +1395,22 @@ export default class Spaces extends View {
           .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
           .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
-    const body = folded ? [] : (mine.length ? mine.map((p) => p.el) : (searching ? [] : [loadingFn(m) ? loadingRowFn(m) : cell(empty)]));
-    const items = [cell(head), ...guidance, ...body];
+    const body = folded ? [] : (mine.length ? mine.map((p) => p.el) : (searching ? [] : [loadingFn(m) ? loadingRowFn(m, machineChildIndent, machineRailX) : cell(empty)]));
+    const items = [...divider, cell(head), ...guidance, ...body];
     const first = folded ? -1 : mine.findIndex((p) => p.reveal);
-    const activeOffset = first >= 0 ? 1 + guidance.length + first : (folded && rec.hasActiveSpace ? 0 : -1);
+    const activeOffset = first >= 0 ? divider.length + 1 + guidance.length + first : (folded && rec.hasActiveSpace ? divider.length : -1);
     return { items, activeOffset };
   }
 
   // Render a Host/Custom Group entry (collapsed shows total spaces + urgent mark + account count; expanded shows active + local idle drawer).
   renderHostGroupBlock(group, ctx) {
-    const { t, collapsed, searching } = ctx;
+    const { t, collapsed, searching, isFirst = false } = ctx;
     if (collapsed) {
       // Narrow rail stays clean: render member machines directly as compact rail icons.
       const items = [];
       let activeOffset = -1;
       for (const m of [...group.activeMembers, ...group.idleMembers]) {
-        const sub = this.renderMachineBlock(m, { ...ctx, inGroup: true, extraIndent: 0 });
+        const sub = this.renderMachineBlock(m, { ...ctx, inGroup: true, extraIndent: 0, isFirst: false });
         if (activeOffset < 0 && sub.activeOffset >= 0) activeOffset = items.length + sub.activeOffset;
         items.push(...sub.items);
       }
@@ -1077,18 +1418,22 @@ export default class Spaces extends View {
     }
     const urgMark = this.machineUrgencyMark(t, group.urgentStatus);
     const allMembers = [...group.activeMembers, ...group.idleMembers];
+    const divider = !isFirst
+      ? [div().id(`host-group-divider-${group.id}`).mx(8).mt(8).mb(4).h(1).flex_none().bg(tint(t.border, "70"))]
+      : [];
     const head = h_flex()
       .id(`host-group-${group.id}`)
-      .h(26)
+      .mt(isFirst ? 2 : 0)
+      .h(28)
       .flex_none()
       .pl(8)
       .pr(6)
       .gap(6)
       .items_center()
       .rounded(7)
-      .text_size(11.5)
-      .font_medium()
-      .text_color(group.hasActiveSpace ? t.foreground : t.muted)
+      .text_size(12)
+      .font_semibold()
+      .text_color(group.hasActiveSpace || !group.folded || group.activeMembers.length > 0 ? t.foreground : t.muted)
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .on_mouse_down("right", () => this.menu("host-group", {
@@ -1103,21 +1448,21 @@ export default class Spaces extends View {
         this.savePrefs(toggleFoldGroup(this.prefs(), group.id));
         cx.notify();
       })
+      .child(svg(`mods/workspace-chrome/chevron-${group.folded ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
       .child(svg("mods/workspace-chrome/server.svg").size(13).flex_none().text_color(group.hasException ? t.blocked : t.dim))
       .child(div().flex_1().min_w(0).truncate().child(group.displayLabel))
       .when(group.pinned, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10.5).flex_none().text_color(t.dim)))
-      .child(div().flex_none().text_size(10.5).text_color(t.dim).child(group.totalSpaces > 0 ? `${group.totalCount} 台 · ${group.totalSpaces}` : `${group.totalCount} 台`))
+      .child(h_flex().h(16).px(5).flex_none().items_center().justify_center().rounded(8).bg(t.raised).text_size(10.5).font_normal().text_color(t.dim).child(group.totalSpaces > 0 ? `${group.totalCount} 台 · ${group.totalSpaces}` : `${group.totalCount} 台`))
       .when(group.hasException && !urgMark, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.blocked).child("⚠")))
-      .when(Boolean(urgMark), (el) => el.child(urgMark))
-      .child(svg(`mods/workspace-chrome/chevron-${group.folded ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim));
+      .when(Boolean(urgMark), (el) => el.child(urgMark));
 
     if (group.folded) {
-      return { items: [head], activeOffset: group.hasActiveSpace ? 0 : -1 };
+      return { items: [...divider, head], activeOffset: group.hasActiveSpace ? divider.length : -1 };
     }
-    const items = [head];
+    const items = [...divider, head];
     let activeOffset = -1;
     for (const m of group.activeMembers) {
-      const sub = this.renderMachineBlock(m, { ...ctx, inGroup: true, extraIndent: 12 });
+      const sub = this.renderMachineBlock(m, { ...ctx, inGroup: true, extraIndent: 12, isFirst: false });
       if (activeOffset < 0 && sub.activeOffset >= 0) activeOffset = items.length + sub.activeOffset;
       items.push(...sub.items);
     }
@@ -1146,7 +1491,7 @@ export default class Spaces extends View {
       items.push(drawerHead);
       if (idleOpen) {
         for (const m of group.idleMembers) {
-          const sub = this.renderMachineBlock(m, { ...ctx, inGroup: true, extraIndent: 12 });
+          const sub = this.renderMachineBlock(m, { ...ctx, inGroup: true, extraIndent: 12, isFirst: false });
           if (activeOffset < 0 && sub.activeOffset >= 0) activeOffset = items.length + sub.activeOffset;
           items.push(...sub.items);
         }
@@ -1162,6 +1507,9 @@ export default class Spaces extends View {
     // Hide names: the folders' made-up names, distinct among them (names.js).
     this.fakeFolders = names.hidden() ? names.folderNames(top.filter((e) => e.f).map((e) => e.f)) : null;
     this.activeAt = -1;
+    this._visibleEntries = [];
+    this._batchEntryById = this.buildBatchEntryMap(top);
+    if (this.selected.size) this.selected = pruneSelection(this.selected, this._batchEntryById);
 
     const sp = spaces();
     const ms = machines();
@@ -1178,8 +1526,9 @@ export default class Spaces extends View {
         || (!mLayout && this.machines.some((k) => k.name === m && k.state === "connected"))
         || sp.some((s) => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
-    const loadingRowFn = (m) => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none()
-      .px(collapsed ? 0 : 8).items_center().when(collapsed, (el) => el.justify_center())
+    const loadingRowFn = (m, indent = 0, railX = null) => h_flex().relative().id(`machine-loading-${m ?? "local"}`).h(28).flex_none()
+      .pl(collapsed ? 0 : 8 + indent).pr(collapsed ? 0 : 8).items_center().when(collapsed, (el) => el.justify_center())
+      .when(!collapsed && railX != null, (el) => el.child(treeRail(railX, t)))
       .text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
 
     if (!remote.length) {
@@ -1205,8 +1554,10 @@ export default class Spaces extends View {
     // Build normalized machine records for Layer 2 (`buildMachineView`).
     const { locations } = spaceLocations(sp, panes());
     const unread = shared("agents.unread") ?? {};
+    const mutedStore = normalizeMutedStore(shared(MUTED_AGENTS_KEY));
     const agentsByMachine = new Map();
     for (const a of this.visibleAgents ?? []) {
+      if (isAgentMuted(mutedStore, a)) continue;
       const am = a.address?.includes("/") ? a.address.split("/")[0] : null;
       if (!agentsByMachine.has(am)) agentsByMachine.set(am, []);
       const effStatus = a.status === "idle" && unread[a.address] ? "done" : a.status;
@@ -1291,15 +1642,15 @@ export default class Spaces extends View {
       .map((entry) => entry.id);
     const ctx = { top, t, collapsed, searching: view.searching, loadingFn, loadingRowFn, prefs };
     const items = [];
-    const appendEntry = (entry) => {
+    const appendEntry = (entry, isFirst = false) => {
       const res = entry.kind === "group"
-        ? this.renderHostGroupBlock(entry, ctx)
-        : this.renderMachineBlock(entry.machine, { ...ctx, inGroup: false, extraIndent: 0 });
+        ? this.renderHostGroupBlock(entry, { ...ctx, isFirst })
+        : this.renderMachineBlock(entry.machine, { ...ctx, inGroup: false, extraIndent: 0, isFirst });
       if (this.activeAt < 0 && res.activeOffset >= 0) this.activeAt = items.length + res.activeOffset;
       items.push(...res.items);
     };
 
-    for (const entry of view.activeEntries) appendEntry(entry);
+    view.activeEntries.forEach((entry, idx) => appendEntry(entry, idx === 0));
 
     if (view.globalIdleEntries.length > 0 && !collapsed) {
       const open = view.idleDrawerOpen;
@@ -1325,11 +1676,11 @@ export default class Spaces extends View {
         .child(div().flex_1().truncate().child(`其他设备 (${view.globalIdleMachineCount})`));
       items.push(drawerHead);
       if (open) {
-        for (const entry of view.globalIdleEntries) appendEntry(entry);
+        view.globalIdleEntries.forEach((entry, idx) => appendEntry(entry, idx === 0));
       }
     } else if (view.globalIdleEntries.length > 0 && collapsed) {
       // Narrow rail keeps compact icon access to idle machines too.
-      for (const entry of view.globalIdleEntries) appendEntry(entry);
+      for (const entry of view.globalIdleEntries) appendEntry(entry, false);
     }
 
     if (view.searching && items.length === 0 && !collapsed) {
@@ -1447,7 +1798,7 @@ export default class Spaces extends View {
   // A folder's header: click folds, drag reorders it, a space dropped on it goes in (on its top
   // edge: before it). Folded, it speaks for its spaces: how many, and a dot when one needs you.
   // Hovered (and nothing dragged), a + makes a new space in it.
-  folderRow(f, inside, t, collapsed, extraIndent = 0) {
+  folderRow(f, inside, t, collapsed, extraIndent = 0, machineRailX = null) {
     const d = this.drag, o = this.over;
     const aimed = o?.on === "folder" && o.id === f.id;
     const into = aimed && o.pos === "into";
@@ -1488,6 +1839,7 @@ export default class Spaces extends View {
       .when(Boolean(o) && d?.kind === "folder" && d.id === f.id, (el) => el.opacity(0.5))
       .when(aimed && o.pos === "before", (el) => el.child(this.line(t, "top", 0)))
       .when(aimed && o.pos === "after" && f.folded, (el) => el.child(this.line(t, "bottom", 0)))
+      .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
       .on_mouse_down("left", () => {
         this.drag = { kind: "folder", id: f.id, on: f.on };
         this.over = null;
@@ -1530,7 +1882,7 @@ export default class Spaces extends View {
   }
 
   // An open folder with nothing in it: somewhere to drop the first space.
-  emptyRow(f, t, extraIndent = 0) {
+  emptyRow(f, t, extraIndent = 0, machineRailX = null) {
     const o = this.over;
     const aimed = o?.on === "folder" && o.id === f.id;
     return h_flex()
@@ -1546,6 +1898,7 @@ export default class Spaces extends View {
       .text_color(t.dim)
       .when(aimed && o.pos === "into", (el) => el.bg(t.selected))
       .when(aimed && o.pos === "after", (el) => el.child(this.line(t, "bottom", 0)))
+      .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
       .on_mouse_move((_e, cx) => {
         const d = this.drag;
         if (!d) return;
@@ -1578,17 +1931,27 @@ export default class Spaces extends View {
   // Folded groups default to active spaces open and all-idle spaces folded; long groups cap at 5 rows.
   agentRows(w, t, at) {
     const mine = this.agentsBySpace?.get(w.id) ?? [];
-    if (!mine.length) return [];
+    const closed = this.sessions.closed(w.id);
+    const total = mine.length + closed.length;
+    if (!total) return [];
     const inset = (at.extraIndent || 0) + (at.folder ? INDENT : 0);
+    const machineRailX = at.machineRailX ?? null;
+    const spaceRailX = 8 + inset + 6;
     const store = shared(AGENT_FOLD_KEY);
-    const view = spaceAgentView(store, w.id, mine);
+    const pages = this.sessions.pages.get(w.id) ?? 1;
+    const view = spaceRowsView(store, w.id, mine, closed, pages);
     if (view.folded) return [];
-    const rows = view.visible.map((a) => {
+    const rows = view.live.map((a) => {
       const label = agentLabel(a);
       const shown = names.hidden() ? alias.label(label, a.program?.name) : label;
       const idle = a.status === "idle";
       const platform = String(a.program?.name ?? a.program?.key ?? "").trim();
+      const selId = liveSelId(a.address);
+      const isSelected = this.batchMode && this.selected.has(selId);
+      const entry = this._batchEntryById.get(selId);
+      if (entry) this._visibleEntries.push(entry);
       return h_flex()
+        .relative()
         .id(`space-agent-${a.address}`)
         .h(24)
         .flex_none()
@@ -1597,64 +1960,477 @@ export default class Spaces extends View {
         .gap(7)
         .items_center()
         .rounded(6)
-        .when(a.focused, (el) => el.bg(t.selected))
-        .when(!a.focused, (el) => el.hover((s) => s.bg(t.hover)))
+        .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
+        .child(treeRail(spaceRailX, t, "65"))
+        .when(isSelected, (el) => el.bg(tint(t.accent, "1f")))
+        .when(!isSelected && a.focused, (el) => el.bg(t.selected))
+        .when(!isSelected && !a.focused, (el) => el.hover((s) => s.bg(t.hover)))
         .cursor_pointer()
         .tooltip([names.space(w.name), shown, platform].filter(Boolean).join(" · "))
-        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_hover((hovered, cx) => {
+          const next = hovered ? a.address : this.hotAgent === a.address ? null : this.hotAgent;
+          if (next !== this.hotAgent) { this.hotAgent = next; cx.notify(); }
+        })
+        .on_click((e, cx) => {
+          if (this.handleSessionSelectClick(e, selId, cx)) return;
+          run("pane.focus", { pane: a.pane });
+        })
         .on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
           openOverlay({ mod: "mark-agents-unread", kind: "popup", width: 248, props: { menu: { address: a.address } } });
         })
+        .when(this.batchMode, (el) => el.child(this.batchCheckbox(isSelected ? "all" : "none", t, { id: `sel-${selId}`, tooltip: isSelected ? "取消勾选" : "勾选会话" })))
         .child(this.agentMark(t, a))
         .child(this.agentPlatform(a, t))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(idle ? t.muted : t.foreground).child(shown));
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(idle ? t.muted : t.foreground).child(shown))
+        .when(!this.batchMode, (el) => el.child(this.closeButton(a, label, t)));
     });
-    if (view.hidden > 0) {
-      rows.push(h_flex()
-        .id(`space-agent-more-${w.id}`)
-        .h(22)
-        .flex_none()
-        .pl(8 + inset + 27)
-        .pr(8)
-        .gap(5)
-        .items_center()
-        .rounded(6)
-        .cursor_pointer()
-        .text_size(11.5)
-        .text_color(t.dim)
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip(`Show all ${mine.length} agents in ${names.space(w.name)}`)
-        .on_click((_e, cx) => {
-          this.scrollHoldUntil = Date.now() + 250;
-          setShared(AGENT_FOLD_KEY, setAgentFold(shared(AGENT_FOLD_KEY), w.id, { showAll: true }));
-          cx.notify();
-        })
-        .child(svg("mods/workspace-chrome/chevron-down.svg").size(10).flex_none())
-        .child(`Show ${view.hidden} more`));
-    } else if (view.showAll && mine.length > AGENT_VISIBLE_LIMIT) {
-      rows.push(h_flex()
-        .id(`space-agent-less-${w.id}`)
-        .h(22)
-        .flex_none()
-        .pl(8 + inset + 27)
-        .pr(8)
-        .gap(5)
-        .items_center()
-        .rounded(6)
-        .cursor_pointer()
-        .text_size(11.5)
-        .text_color(t.dim)
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip(`Show fewer agents in ${names.space(w.name)}`)
-        .on_click((_e, cx) => {
-          this.scrollHoldUntil = Date.now() + 250;
-          setShared(AGENT_FOLD_KEY, setAgentFold(shared(AGENT_FOLD_KEY), w.id, { showAll: false }));
-          cx.notify();
-        })
-        .child(svg("mods/workspace-chrome/chevron-right.svg").size(10).flex_none())
-        .child("Show less"));
+    for (const s of view.closed) {
+      rows.push(this.closedRow(s, t, 8 + inset + 27, names.space(w.name), (cx) => this.sessions.open(s, w.id, cx), () => this.chooseSpace(s, w.id), { machineRailX, spaceRailX }));
     }
+    const more = (id, icon, label, tip, act) => h_flex()
+      .relative()
+      .id(id)
+      .h(22)
+      .flex_none()
+      .pl(8 + inset + 27)
+      .pr(8)
+      .gap(5)
+      .items_center()
+      .rounded(6)
+      .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
+      .child(treeRail(spaceRailX, t, "65"))
+      .cursor_pointer()
+      .text_size(11.5)
+      .text_color(t.dim)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(tip)
+      .on_click((_e, cx) => {
+        this.scrollHoldUntil = Date.now() + 250;
+        act();
+        cx.notify();
+      })
+      .child(svg(`mods/workspace-chrome/chevron-${icon}.svg`).size(10).flex_none())
+      .child(label);
+    const showAll = (on) => setShared(AGENT_FOLD_KEY, setAgentFold(shared(AGENT_FOLD_KEY), w.id, { showAll: on }));
+    if (view.hidden > 0) {
+      const step = view.showAll ? Math.min(view.hidden, CLOSED_PAGE) : view.hidden;
+      rows.push(more(`space-agent-more-${w.id}`, "down", `Show ${step} more`, `Show more of the ${total} sessions in ${names.space(w.name)}`, () => {
+        if (view.showAll) this.sessions.pages.set(w.id, pages + 1);
+        else showAll(true);
+      }));
+    }
+    if (view.showAll && total > AGENT_VISIBLE_LIMIT) {
+      rows.push(more(`space-agent-less-${w.id}`, "right", "Show less", `Show fewer sessions in ${names.space(w.name)}`, () => {
+        this.sessions.pages.delete(w.id);
+        showAll(false);
+      }));
+    }
+    return rows;
+  }
+
+  // Multi-select & batch session helpers (Spaces sidebar).
+  buildBatchEntryMap(top) {
+    const map = new Map();
+    for (const [spaceId, list] of (this.agentsBySpace ?? new Map()).entries()) {
+      for (const a of list ?? []) {
+        const selId = liveSelId(a.address);
+        const label = agentLabel(a);
+        map.set(selId, {
+          selId,
+          kind: "live",
+          groupId: spaceId,
+          spaceId,
+          address: a.address,
+          pane: a.pane ?? "",
+          tab: a.tab ?? "",
+          status: a.status ?? "idle",
+          title: label,
+          machine: model.machineOf(String(a.address ?? "")) ?? "",
+          key: this.sessions.catalog.links[a.address] ?? "",
+          agent: a.program?.key ?? "",
+        });
+      }
+    }
+    for (const [spaceId, list] of Object.entries(this.sessions.catalog.bySpace ?? {})) {
+      for (const s of this.sessions.closed(spaceId) ?? list ?? []) {
+        const selId = closedSelId(s.key);
+        if (map.has(selId)) continue;
+        map.set(selId, {
+          selId,
+          kind: "closed",
+          groupId: spaceId,
+          spaceId,
+          item: s,
+          machine: s.machine ?? "",
+          title: s.title || s.id,
+          key: s.key,
+          agent: s.agent,
+          id: s.id,
+        });
+      }
+    }
+    for (const e of top ?? []) {
+      if (!e?.f) continue;
+      const inside = (e.members ?? []).flatMap((n) => [n.r.w, ...(n.kids ?? []).map((k) => k.w)]);
+      const groupId = unfiledId(e.f.id);
+      for (const s of this.sessions.unfiled(e.f.id)) {
+        const selId = closedSelId(s.key);
+        if (map.has(selId)) continue;
+        const candidates = inside.filter((w) => (w.machine ?? "") === (s.machine ?? "")).map((w) => w.id);
+        map.set(selId, {
+          selId,
+          kind: "closed",
+          groupId,
+          spaceId: "",
+          folderId: e.f.id,
+          candidateSpaceIds: candidates,
+          item: s,
+          machine: s.machine ?? "",
+          title: s.title || s.id,
+          key: s.key,
+          agent: s.agent,
+          id: s.id,
+        });
+      }
+    }
+    return map;
+  }
+
+  visibleIdsForSpace(spaceId) {
+    const mine = this.agentsBySpace?.get(spaceId) ?? [];
+    const closed = this.sessions.closed(spaceId);
+    if (!mine.length && !closed.length) return [];
+    const store = shared(AGENT_FOLD_KEY);
+    const pages = this.sessions.pages.get(spaceId) ?? 1;
+    const view = spaceRowsView(store, spaceId, mine, closed, pages);
+    if (view.folded) return [];
+    return [...view.live.map((a) => liveSelId(a.address)), ...view.closed.map((s) => closedSelId(s.key))];
+  }
+
+  toggleBatchMode(cx) {
+    if (this.batchMode) this.exitBatchMode(cx);
+    else {
+      this.batchMode = true;
+      this.handle.focus();
+      cx.notify();
+    }
+  }
+
+  exitBatchMode(cx) {
+    this.batchMode = false;
+    this.selected = new Set();
+    this.selectionAnchor = null;
+    cx.notify();
+  }
+
+  toggleGroupSelect(visibleIds, cx) {
+    this.scrollHoldUntil = Date.now() + 250;
+    this.selected = toggleGroupSelection(this.selected, visibleIds);
+    this.selectionAnchor = visibleIds[visibleIds.length - 1] ?? null;
+    cx.notify();
+  }
+
+  handleSessionSelectClick(e, selId, cx) {
+    const modKey = window()?.platform === "macos" ? Boolean(e?.modifiers?.platform) : Boolean(e?.modifiers?.control);
+    const shiftKey = Boolean(e?.modifiers?.shift);
+    if (!this.batchMode) {
+      if (!modKey) return false;
+      this.batchMode = true;
+      this.selected = toggleSelectOne(this.selected, selId);
+      this.selectionAnchor = selId;
+      this.handle.focus();
+      cx.notify();
+      return true;
+    }
+    this.scrollHoldUntil = Date.now() + 250;
+    if (shiftKey && this.selectionAnchor) {
+      this.selected = selectRange(this.selected, this._visibleEntries, this.selectionAnchor, selId);
+    } else {
+      this.selected = toggleSelectOne(this.selected, selId);
+      this.selectionAnchor = selId;
+    }
+    cx.notify();
+    return true;
+  }
+
+  batchCheckbox(state, t, { id, tooltip = "", onClick = null } = {}) {
+    const checked = state === "all";
+    const partial = state === "partial";
+    let box = h_flex()
+      .id(id)
+      .size(14)
+      .flex_none()
+      .rounded(4)
+      .border_1()
+      .items_center()
+      .justify_center()
+      .when(checked, (el) => el.bg(t.accent).border_color(t.accent))
+      .when(partial, (el) => el.bg(tint(t.accent, "24")).border_color(t.accent))
+      .when(!checked && !partial, (el) => el.bg(t.background).border_color(t.dim).hover((s) => s.border_color(t.accent)))
+      .when(checked, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(9).flex_none().text_color("#ffffff")))
+      .when(partial, (el) => el.child(svg("mods/workspace-chrome/minus.svg").size(9).flex_none().text_color(t.accent)));
+    if (tooltip) box = box.tooltip(tooltip);
+    if (onClick) {
+      box = box
+        .cursor_pointer()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); });
+    }
+    return box;
+  }
+
+  batchBar(t) {
+    const sum = summarizeSelection(this.selected, this._batchEntryById);
+    const busy = this.sessions.batchBusy;
+    const danger = t.blocked ?? t.ansi1 ?? t.foreground;
+    const actionBtn = (id, label, iconPath, enabled, spinning, opts, onAct) => {
+      const active = enabled && !busy;
+      return h_flex()
+        .id(id)
+        .flex_1()
+        .min_w(0)
+        .h(24)
+        .px(6)
+        .gap(4)
+        .rounded(6)
+        .border_1()
+        .items_center()
+        .justify_center()
+        .text_size(11)
+        .font_medium()
+        .when(opts?.danger && active, (el) => el.bg(tint(danger, "1a")).border_color(tint(danger, "44")).text_color(danger).hover((s) => s.bg(tint(danger, "2a"))))
+        .when(!opts?.danger && active, (el) => el.bg(t.background).border_color(t.border).text_color(t.foreground).hover((s) => s.bg(t.hover)))
+        .when(!active, (el) => el.bg(t.background).border_color(t.border).text_color(t.dim).opacity(0.45))
+        .when(active, (el) => el.cursor_pointer().on_click((_e, cx) => { cx.stop_propagation(); onAct(cx); }))
+        .child(spinning
+          ? svg("mods/workspace-chrome/spinner.svg").size(10.5).flex_none().text_color(opts?.danger ? danger : t.working).spin(900)
+          : svg(iconPath).size(10.5).flex_none())
+        .child(div().truncate().child(label));
+    };
+    const breakdown = sum.total > 0
+      ? [sum.liveCount ? `运行 ${sum.liveCount}` : "", sum.closedCount ? `历史 ${sum.closedCount}` : ""].filter(Boolean).join(" · ")
+      : "勾选会话或组标题";
+    return v_flex()
+      .id("spaces-batch-bar")
+      .flex_none()
+      .mx(8)
+      .mb(3)
+      .px(7)
+      .py(5)
+      .gap(5)
+      .rounded(8)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .child(h_flex()
+        .items_center()
+        .gap(5)
+        .text_size(11)
+        .child(div().flex_none().font_semibold().text_color(t.foreground).child(`已选 ${sum.total}`))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(breakdown))
+        .when(sum.total > 0 && !busy, (el) => el.child(div()
+          .id("spaces-batch-clear")
+          .flex_none()
+          .px(4)
+          .py(1)
+          .rounded(4)
+          .cursor_pointer()
+          .text_color(t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.selected = new Set(); this.selectionAnchor = null; cx.notify(); })
+          .child("清空")))
+        .child(div()
+          .id("spaces-batch-done")
+          .flex_none()
+          .px(5)
+          .py(1)
+          .rounded(4)
+          .cursor_pointer()
+          .font_medium()
+          .text_color(t.accent)
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.exitBatchMode(cx))
+          .child("完成")))
+      .child(h_flex()
+        .gap(5)
+        .items_center()
+        .child(actionBtn(
+          "spaces-batch-open",
+          sum.closedCount ? `启动(${sum.closedCount})` : "启动",
+          "mods/spaces-sidebar/play.svg",
+          sum.closedCount > 0,
+          busy === "open",
+          {},
+          (cx) => this.sessions.batchOpen(sum.closedItems, cx, { onDone: this.sessions.onBatchDone }),
+        ))
+        .child(actionBtn(
+          "spaces-batch-close",
+          sum.liveCount ? `关闭(${sum.liveCount})` : "关闭",
+          "mods/workspace-chrome/x.svg",
+          sum.liveCount > 0,
+          busy === "close",
+          {},
+          (cx) => this.sessions.batchClose(sum.liveItems, cx, { onDone: this.sessions.onBatchDone }),
+        ))
+        .child(actionBtn(
+          "spaces-batch-delete",
+          sum.total ? `删除(${sum.total})` : "删除",
+          "mods/file-explorer/trash.svg",
+          sum.total > 0,
+          busy === "delete",
+          { danger: true },
+          (cx) => this.sessions.batchDelete([...sum.liveItems, ...sum.closedItems], cx, { onDone: this.sessions.onBatchDone }),
+        )));
+  }
+
+  // What a space lists: its agents and its sessions that aren't open.
+  rowsOf(spaceId) {
+    return [...(this.agentsBySpace?.get(spaceId) ?? []), ...this.sessions.closed(spaceId)];
+  }
+
+  // Ends the session and closes its pane/tab (protecting the last tab of a Space). Always keeps a stable
+  // clickable node mounted (toggling opacity only) so periodic redraws or hover jitter never drop a click.
+  closeButton(a, title, t) {
+    const slot = h_flex().size(18).flex_none().rounded(4).items_center().justify_center();
+    if (this.sessions.closing.has(a.address) || this.sessions.deleting.has(a.address)) return slot.child(svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.dim).spin(900));
+    const shown = Boolean(a.focused || this.hotAgent === a.address);
+    return slot
+      .id(`space-agent-close-${a.address}`)
+      .text_color(t.dim)
+      .opacity(shown ? 1 : 0)
+      .hover((s) => s.opacity(1).bg(t.hover).text_color(t.foreground))
+      .tooltip("关闭会话")
+      .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.hotAgent = a.address; })
+      .on_click((_e, cx) => { cx.stop_propagation(); this.sessions.close(a, title, cx); })
+      .child(svg("mods/workspace-chrome/x.svg").size(10));
+  }
+
+  // A session that isn't open: dimmed, with how long ago it was used where an open one has its ×.
+  // Right-click: its menu, to resume it here or in another space (its space from then on).
+  closedRow(s, t, indent, where, open, choose, { machineRailX = null, spaceRailX = null } = {}) {
+    const program = this.sessions.programs[s.agent] ?? { name: s.agent };
+    const shown = names.hidden() ? alias.label(s.title, program.name) : s.title;
+    const opening = this.sessions.opening.has(s.key);
+    const deleting = this.sessions.deleting.has(s.key);
+    const busy = opening || deleting;
+    const selId = closedSelId(s.key);
+    const isSelected = this.batchMode && this.selected.has(selId);
+    const entry = this._batchEntryById.get(selId);
+    if (entry) this._visibleEntries.push(entry);
+    return h_flex()
+      .relative()
+      .id(`space-session-${s.key}`)
+      .h(24)
+      .flex_none()
+      .pl(indent)
+      .pr(8)
+      .gap(7)
+      .items_center()
+      .rounded(6)
+      .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
+      .when(spaceRailX != null, (el) => el.child(treeRail(spaceRailX, t, "65")))
+      .when(isSelected, (el) => el.bg(tint(t.accent, "1f")))
+      .when(busy, (el) => el.opacity(0.65))
+      .cursor_pointer()
+      .when(!isSelected, (el) => el.hover((el) => el.bg(t.hover)))
+      .tooltip([where, shown, program.name, deleting ? "正在彻底删除…" : opening ? "正在恢复…" : ""].filter(Boolean).join(" · "))
+      .on_click((e, cx) => {
+        if (this.handleSessionSelectClick(e, selId, cx)) return;
+        if (!busy) open(cx);
+      })
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); if (!busy) choose(); })
+      .when(this.batchMode, (el) => el.child(this.batchCheckbox(isSelected ? "all" : "none", t, { id: `sel-${selId}`, tooltip: isSelected ? "取消勾选" : "勾选会话" })))
+      .child(h_flex().w(14).flex_none().items_center().justify_center()
+        .when(busy, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(deleting ? (t.blocked ?? t.ansi1 ?? t.working) : t.working).spin(900))))
+      .child(div().flex_none().opacity(0.55).child(this.agentPlatform({ program }, t)))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(shown))
+      .child(div().flex_none().text_size(10.5).text_color(t.dim).child(shortAge(s.ts)));
+  }
+
+  // Every space on the session's machine: `near` (its own space, or its folder's) first, then the rest.
+  chooseSpace(s, home, near = home ? [home] : []) {
+    const ids = spaces().filter((w) => (w.machine ?? "") === s.machine).map((w) => w.id);
+    const folder = home && model.folderOf(model.load(), home);
+    const first = new Set([...near, ...(folder?.spaces ?? [])]);
+    this.menu("session", { item: s, home, spaces: [...[...first].filter((id) => ids.includes(id)), ...ids.filter((id) => !first.has(id))] });
+  }
+
+  // A folder's sessions whose space isn't known, folded until opened: its spaces share the project. Resuming
+  // one asks for the space, and it is that space's from then on.
+  unfiledRows(f, inside, t, extraIndent, machineRailX = null) {
+    const list = this.sessions.unfiled(f.id);
+    if (!list.length) return [];
+    const id = unfiledId(f.id);
+    const store = shared(AGENT_FOLD_KEY);
+    const folded = store?.[id]?.folded !== false;
+    const left = 8 + extraIndent + INDENT;
+    const pages = this.sessions.pages.get(id) ?? 1;
+    const visibleUnfiled = folded ? [] : list.slice(0, pages * CLOSED_PAGE);
+    const visibleUnfiledIds = visibleUnfiled.map((s) => closedSelId(s.key));
+    const unfiledSelState = this.batchMode && visibleUnfiledIds.length ? groupSelectionState(this.selected, visibleUnfiledIds) : "none";
+    const rows = [h_flex()
+      .relative()
+      .id(`folder-${id}`)
+      .h(26)
+      .flex_none()
+      .pl(left)
+      .pr(8)
+      .gap(9)
+      .items_center()
+      .rounded(7)
+      .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
+      .cursor_pointer()
+      .text_color(t.dim)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip("这个项目的旧会话，没有记录属于哪个 Space。点开后可以选一个 Space 继续")
+      .on_click((_e, cx) => {
+        this.scrollHoldUntil = Date.now() + 250;
+        this.sessions.pages.delete(id);
+        setShared(AGENT_FOLD_KEY, setAgentFold(shared(AGENT_FOLD_KEY), id, { folded: !folded }));
+        cx.notify();
+      })
+      .child(h_flex().w(18).flex_none().items_center().justify_center().child(svg("mods/workspace-chrome/clock.svg").size(12).flex_none()))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).child("未归类会话"))
+      .when(this.batchMode && visibleUnfiledIds.length > 0, (el) => el.child(this.batchCheckbox(unfiledSelState, t, {
+        id: `group-sel-${id}`,
+        tooltip: unfiledSelState === "all" ? `取消勾选当前可见 ${visibleUnfiledIds.length} 条` : `勾选当前可见 ${visibleUnfiledIds.length} 条`,
+        onClick: (cx) => this.toggleGroupSelect(visibleUnfiledIds, cx),
+      })))
+      .child(div().flex_none().text_size(11.5).child(String(list.length)))
+      .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none())];
+    if (folded) return rows;
+    const targets = (s) => inside.filter((w) => (w.machine ?? "") === s.machine);
+    for (const s of visibleUnfiled) {
+      rows.push(this.closedRow(s, t, left + 27, names.hidden() ? alias.folder(f.name) : f.name, (cx) => {
+        const to = targets(s);
+        if (to.length === 1) this.sessions.open(s, to[0].id, cx);
+        else this.chooseSpace(s, null, to.map((w) => w.id));
+      }, () => this.chooseSpace(s, null, targets(s).map((w) => w.id)), { machineRailX }));
+    }
+    const hidden = list.length - pages * CLOSED_PAGE;
+    if (hidden > 0) rows.push(h_flex()
+      .relative()
+      .id(`folder-more-${id}`)
+      .h(22)
+      .flex_none()
+      .pl(left + 27)
+      .pr(8)
+      .gap(5)
+      .items_center()
+      .rounded(6)
+      .when(machineRailX != null, (el) => el.child(treeRail(machineRailX, t)))
+      .cursor_pointer()
+      .text_size(11.5)
+      .text_color(t.dim)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => {
+        this.scrollHoldUntil = Date.now() + 250;
+        this.sessions.pages.set(id, pages + 1);
+        cx.notify();
+      })
+      .child(svg("mods/workspace-chrome/chevron-down.svg").size(10).flex_none())
+      .child(`Show ${Math.min(hidden, CLOSED_PAGE)} more`));
     return rows;
   }
 
@@ -1671,20 +2447,26 @@ export default class Spaces extends View {
       .child(glyph);
   }
 
-  agentFoldButton(w, t, folded, label) {
+  spaceJumpButton(w, t, label) {
     return h_flex()
-      .id(`space-fold-${w.id}`)
+      .id(`space-jump-${w.id}`)
       .size(18)
+      .mx(-2)
       .flex_none()
       .rounded(4)
       .items_center()
       .justify_center()
-      .text_color(t.dim)
+      .cursor_pointer()
+      .text_color(w.active ? t.accent : t.dim)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(folded ? `Expand agents in ${label}` : `Collapse agents in ${label}`)
+      .tooltip(`切换到「${label}」`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); this.toggleAgentFold(w.id, cx); })
-      .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none());
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        if (this.searchOpen) this.searchSelectedSpace = true;
+        run("space.select", { id: w.id });
+      })
+      .child(svg("mods/spaces-sidebar/open.svg").size(11.5).flex_none());
   }
 
   agentMark(t, a) {
@@ -1713,7 +2495,8 @@ export default class Spaces extends View {
     // An idle agent marked unread was already turned into done by sortSpaceAgents.
     const urgent = ["blocked", "done", "working"].find((st) => mine.some((a) => a.status === st)) ?? "idle";
     const store = shared(AGENT_FOLD_KEY);
-    const agentsFolded = isSpaceAgentsFolded(store, w.id, mine);
+    const listed = this.rowsOf(w.id);
+    const agentsFolded = isSpaceAgentsFolded(store, w.id, listed);
     const childFocused = !agentsFolded && mine.some((a) => a.focused);
     const label = names.space(w.name); // hide names
     // With dots, a leading emoji is the mark and leaves the name (as sheet-side).
@@ -1736,6 +2519,7 @@ export default class Spaces extends View {
       .when(aimed && o.pos === "before" && at.first, (el) => el.child(this.line(t, "top", inset)))
       .when(aimed && o.pos === "after" && at.last, (el) => el.child(this.line(t, "bottom", inset)))
       .when(o?.on === "folder" && o.pos === "after" && at.closes && o.id === at.folder, (el) => el.child(this.line(t, "bottom", 0)))
+      .when(at.machineRailX != null, (el) => el.child(treeRail(at.machineRailX, t)))
       .on_mouse_down("left", () => {
         // A worktree row stays under its repo's space: it's clicked, never dragged.
         this.drag = { kind: "space", id: at.node, kids: at.kids, fixed: Boolean(tree), row: w.id, on: w.machine ?? null };
@@ -1758,45 +2542,71 @@ export default class Spaces extends View {
       })
       .on_mouse_up("left", (_e, cx) => this.release(cx, (d) => {
         if (d.row === w.id) {
-          if (this.searchOpen) this.searchSelectedSpace = true;
-          if (sessions > 0) this.toggleAgentFold(w.id, cx);
-          else run("space.select", { id: w.id });
+          if (resolveSpaceRowClick({ hasSessions: listed.length > 0 }) === "toggle") {
+            this.toggleAgentFold(w.id, cx);
+          } else {
+            if (this.searchOpen) this.searchSelectedSpace = true;
+            run("space.select", { id: w.id });
+          }
         }
       }))
       .on_mouse_down("right", () => this.menu("space", { id: w.id, git: g ? (g.linked ? "linked" : "main") : null, folder: g?.top || w.folder || null, branch: g?.branch || null, nested: Boolean(tree), kids: tree ? [] : at.kids, open: this.project(w, g), stacks: own.map((s) => ({ ...s, acting: this.acting[s.id] ?? null })), on: w.machine ?? null, local: !w.machine }))
       .child(
         h_flex()
-          .gap(9)
+          .gap(6)
           .items_center()
-          .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
+          .when(Boolean(tree), (el) => el.pl(22))
+          .child(h_flex()
+            .w(12)
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .when(listed.length > 0, (el) => el
+              .id(`space-fold-${w.id}`)
+              .tooltip(agentsFolded ? `Expand sessions in ${label}` : `Collapse sessions in ${label}`)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.toggleAgentFold(w.id, cx); })
+              .child(svg(`mods/workspace-chrome/chevron-${agentsFolded ? "right" : "down"}.svg`).size(10.5).flex_none().text_color(t.dim))))
+          .when(Boolean(tree), (el) => el.child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
           .when(!tree && letters, el => el.child(div().relative().size(18).flex_none()
             .child(this.letterMark(label, fill))
             .when(sessions > 0, el => el.child(this.sessionBadge(sessions, urgent, on, t)))))
           .when(!tree && !letters, el => el.child(this.dotMark(emoji, fill, sessions > 0 ? this.sessionBadge(sessions, urgent, on, t, "dot") : null)))
           .when(Boolean(tree) && sessions > 0, el => el.child(this.sessionBadge(sessions, urgent, on, t, "inline")))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(text))
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().when(on || !agentsFolded, (el) => el.font_medium()).text_color(on ? t.foreground : t.muted).child(text))
           .child(g ? this.gitTail(g, tree, w.name, t, w.id) : div().flex_1())
           // A dev container's stacks have a button of their own, after the project's.
           .when(own.some((s) => !s.dev), el => el.child(this.stackButton(w, own.filter((s) => !s.dev), t, "stack")))
           .when(own.some((s) => s.dev), el => el.child(this.stackButton(w, own.filter((s) => s.dev), t, "dev")))
-          .child(h_flex()
-            .id(`space-new-agent-${w.id}`)
-            .size(18)
-            .mx(-3)
-            .flex_none()
-            .rounded(4)
-            .items_center()
-            .justify_center()
-            .text_color(t.dim)
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip(`New agent in ${label}`)
-            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-            .on_click((_e, cx) => {
-              cx.stop_propagation();
-              openOverlay({ mod: "workbench-new-menu", kind: "popup", width: 250, props: { space: w.id } });
-            })
-            .child(svg("mods/workspace-chrome/plus.svg").size(12)))
-          .when(sessions > 0, el => el.child(this.agentFoldButton(w, t, agentsFolded, label))),
+          .when(this.batchMode && !agentsFolded, (el) => {
+            const visIds = this.visibleIdsForSpace(w.id);
+            if (!visIds.length) return el;
+            const st = groupSelectionState(this.selected, visIds);
+            return el.child(this.batchCheckbox(st, t, {
+              id: `group-sel-${w.id}`,
+              tooltip: st === "all" ? `取消勾选「${label}」当前可见 ${visIds.length} 条` : `勾选「${label}」当前可见 ${visIds.length} 条`,
+              onClick: (cx) => this.toggleGroupSelect(visIds, cx),
+            }));
+          })
+          .when(!this.batchMode, (el) => el
+            .child(h_flex()
+              .id(`space-new-agent-${w.id}`)
+              .size(18)
+              .mx(-3)
+              .flex_none()
+              .rounded(4)
+              .items_center()
+              .justify_center()
+              .text_color(t.dim)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(`New agent in ${label}`)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                openOverlay({ mod: "workbench-new-menu", kind: "popup", width: 250, props: { space: w.id } });
+              })
+              .child(svg("mods/workspace-chrome/plus.svg").size(12)))
+            .child(this.spaceJumpButton(w, t, label))),
       );
   }
 
@@ -1944,7 +2754,7 @@ export default class Spaces extends View {
 
   allCollapsed() {
     const folders = model.folders(model.load());
-    const groups = [...(this.agentsBySpace?.entries?.() ?? [])];
+    const groups = spaces().map((s) => [s.id, this.rowsOf(s.id)]).filter(([, list]) => list.length);
     const machineNames = this.foldMachineNames ?? [];
     const groupIds = this.foldGroupIds ?? [];
     if (!folders.length && !groups.length && !machineNames.length && !groupIds.length) return false;
@@ -1956,9 +2766,8 @@ export default class Spaces extends View {
   }
 
   toggleAgentFold(spaceId, cx) {
-    const mine = this.agentsBySpace?.get(spaceId) ?? [];
     const store = shared(AGENT_FOLD_KEY);
-    const folded = isSpaceAgentsFolded(store, spaceId, mine);
+    const folded = isSpaceAgentsFolded(store, spaceId, this.rowsOf(spaceId));
     this.scrollHoldUntil = Date.now() + 250;
     setShared(AGENT_FOLD_KEY, setAgentFold(store, spaceId, { folded: !folded }));
     cx.notify();
@@ -1969,6 +2778,8 @@ export default class Spaces extends View {
     this.scrollHoldUntil = Date.now() + 250;
     this.change((m) => model.folders(m).forEach((f) => model.setFolded(m, f.id, collapse)));
     const ids = [...new Set([...spaces().map((s) => s.id), ...(this.agentsBySpace?.keys?.() ?? [])])];
+    // Opening everything leaves the unfiled groups as they are: they can be long.
+    if (collapse) ids.push(...model.folders(model.load()).map((f) => unfiledId(f.id)));
     setShared(AGENT_FOLD_KEY, setAllAgentFold(shared(AGENT_FOLD_KEY), ids, collapse));
     // SSH side: host/custom groups, idle drawers and individual machine rows fold with the same button.
     for (const m of this.foldMachineNames ?? []) {
@@ -2035,7 +2846,10 @@ export default class Spaces extends View {
 
   render(cx) {
     if (this.other) return this.other.render();
-    this.visibleAgents = visibleAgents(agents(), terminals());
+    const terms = terminals();
+    const helpers = helperAddresses(terms);
+    this.visibleAgents = visibleAgents(agents(), terms).filter((a) => !helpers.has(a.address));
+    this.sessions.beforeDraw(this.visibleAgents, terms);
     const unreadAgents = shared("agents.unread") ?? {};
     const agentsBySpace = new Map();
     for (const a of sortSpaceAgents(this.visibleAgents, unreadAgents)) {
@@ -2057,6 +2871,15 @@ export default class Spaces extends View {
         setShared(model.CREATE, null);
         const target = resolveCreateRequest(request, model.folders(model.load()));
         if (target && Date.now() - request.at < 10000) this.newSpaceTarget(target, cx);
+      });
+    }
+    // A menu or the confirm dialog asked to resume, close, delete, or run a batch session action.
+    if ((shared(OPEN_KEY) || shared(CLOSE_KEY) || shared(DELETE_KEY) || shared(BATCH_OPEN_KEY) || shared(BATCH_CLOSE_KEY) || shared(BATCH_DELETE_KEY)) && !this._sessionScheduled) {
+      this._sessionScheduled = true;
+      cx.spawn(async (cx) => {
+        await cx.sleep(0);
+        this._sessionScheduled = false;
+        this.sessions.takeRequest(cx);
       });
     }
     // The menu left a project to open. Taken in a task: only one copy gets it.
@@ -2096,6 +2919,36 @@ export default class Spaces extends View {
         if (!req) return;
         setShared(FOLD_CMD_KEY, null);
         if (Date.now() - (req.at || 0) < 10000) this.applyFoldCmd(req);
+        cx.notify();
+      });
+    }
+    // Deferred one-shot remote session isolation switch from naming dialog.
+    if (shared(SWITCH_SESSION_KEY) && !this._switchSessionScheduled) {
+      this._switchSessionScheduled = true;
+      cx.spawn(async (cx) => {
+        await cx.sleep(0);
+        this._switchSessionScheduled = false;
+        const req = shared(SWITCH_SESSION_KEY);
+        if (!req) return;
+        setShared(SWITCH_SESSION_KEY, null);
+        if (Date.now() - (req.at || 0) < 10000 && req.machine) {
+          this.switchMachineSession(req.machine, req.session ?? null, cx, Array.isArray(req.carryOver) ? req.carryOver : []);
+        }
+        cx.notify();
+      });
+    }
+    // Deferred one-shot request from `mark-agents-unread` to open Session isolation dialog for a remote host.
+    if (shared(OPEN_ISOLATION_KEY) && !this._openIsolationScheduled) {
+      this._openIsolationScheduled = true;
+      cx.spawn(async (cx) => {
+        await cx.sleep(0);
+        this._openIsolationScheduled = false;
+        const req = shared(OPEN_ISOLATION_KEY);
+        if (!req) return;
+        setShared(OPEN_ISOLATION_KEY, null);
+        if (Date.now() - (req.at || 0) < 10000 && req.machine) {
+          this.openIsolationDialog(req.machine);
+        }
         cx.notify();
       });
     }
@@ -2143,12 +2996,22 @@ export default class Spaces extends View {
     const focusedView = !collapsed ? view?.focused : null;
     const otherUrg = view?.otherMachinesUrgentCount ?? 0;
     const otherUrgTone = view?.otherMachinesUrgentStatus === "blocked" ? t.blocked : t.done;
+    const mutedStoreBanner = normalizeMutedStore(shared(MUTED_AGENTS_KEY));
+    const multiPeerHosts = collapsed ? [] : this.machines
+      .filter((m) => m.state === "connected" && !isMachineMuted(mutedStoreBanner, m.name) && !this.dismissedSharedHosts.has(m.name))
+      .map((m) => ({ machine: m, risk: classifySharedDefaultRisk(m, this.peerProbes[m.name] ?? null) }))
+      .filter((x) => x.risk.isMultiPeer);
 
     // Sheet-side's heading: "Spaces", plus ONLY 1 new permanent button (🔍 Search), then New folder, then New space.
     return v_flex().size_full().min_h(0).text_size(13)
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key !== "escape") return;
+        if (this.batchMode) {
+          cx.stop_propagation();
+          this.exitBatchMode(cx);
+          return;
+        }
         const act = resolveEscapeAction({ searchOpen: this.searchOpen, focusedMachine: this.prefs().focusedMachine });
         if (act === "close-search") {
           cx.stop_propagation();
@@ -2166,11 +3029,14 @@ export default class Spaces extends View {
         .when(collapsed, (el) => el.justify_center())
         .when(!collapsed, (el) => el
           .child(div().flex_1().child("Spaces"))
+          .child(this.button(t, "spaces-batch-toggle", "circle-check", this.batchMode ? "退出批量选择 (Esc)" : "批量选择会话（⌘/Ctrl+点击会话也可快速进入）", (_e, cx) => this.toggleBatchMode(cx))
+            .when(this.batchMode, (b) => b.bg(t.selected).text_color(t.accent)))
           .child(this.button(t, "spaces-fold-toggle", this.allCollapsed() ? "mods/spaces-sidebar/expand-all.svg" : "mods/spaces-sidebar/collapse-all.svg", this.allCollapsed() ? "展开全部设备、文件夹与 Space" : "折叠全部设备、文件夹与 Space", (_e, cx) => this.toggleAllFolded(cx)))
           .child(this.button(t, "spaces-search-toggle", "search", this.searchOpen ? "关闭搜索 (Esc)" : "搜索设备、Space 或分支", (_e, cx) => this.openSearch(cx))
             .when(this.searchOpen, (b) => b.bg(t.selected).text_color(t.foreground)))
           .child(this.button(t, "folder-new", "folder-plus", "New folder…", () => openTargetDialog({ kind: "folder", machine: targetMachine }))))
         .child(this.button(t, "space-new", "plus", "New space…", () => openTargetDialog({ kind: "space", machine: targetMachine }))))
+      .when(!collapsed && this.batchMode, (el) => el.child(this.batchBar(t)))
       .when(Boolean(focusedView), (el) => el.child(
         h_flex().id("spaces-focus-bar").h(26).flex_none().mx(8).mb(2).px(7).gap(6).items_center().rounded(7)
           .bg(t.raised).border_1().border_color(t.border).text_size(11)
@@ -2188,6 +3054,37 @@ export default class Spaces extends View {
               .child(`其他 ${otherUrg}!`),
           )),
       ))
+      .when(multiPeerHosts.length > 0, (el) => {
+        const first = multiPeerHosts[0];
+        const shownFirst = names.machine(first.machine.name);
+        const bannerText = multiPeerHosts.length > 1
+          ? `${shownFirst} 等 ${multiPeerHosts.length} 台共享 default`
+          : `${shownFirst} 共享 default（${first.risk.peerCount}人）`;
+        const bannerTip = multiPeerHosts
+          .map((x) => `${names.machine(x.machine.name)} (${x.risk.peerCount}人: ${x.risk.peers.join(", ")})`)
+          .join(" · ");
+        return el.child(
+          h_flex().id("spaces-shared-banner").h(26).flex_none().mx(8).mb(3).px(7).gap(5).items_center().rounded(7)
+            .bg(tint(t.working, "18")).border_1().border_color(tint(t.working, "40")).text_size(11)
+            .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).tooltip(bannerTip).child(bannerText))
+            .child(div().id("spaces-shared-isolate").flex_none().px(6).py(2).rounded(5).cursor_pointer()
+              .bg(t.working).text_color(t.solid_foreground ?? t.background).text_size(10.5).font_semibold()
+              .hover((s) => s.opacity(0.88))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.openIsolationDialog(first.machine.name); })
+              .child("一键隔离"))
+            .child(h_flex().id("spaces-shared-dismiss").size(16).flex_none().items_center().justify_center().rounded(4)
+              .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip("暂不提示")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                for (const item of multiPeerHosts) this.dismissedSharedHosts.add(item.machine.name);
+                try { localStorage.setItem(SHARED_DISMISSED_KEY, JSON.stringify([...this.dismissedSharedHosts])); } catch {}
+                cx.notify();
+              })
+              .child("×")),
+        );
+      })
       .when(!collapsed && this.searchOpen, (el) => el.child(
         h_flex().id("spaces-search-row").h(28).flex_none().mx(8).mb(3).px(6).gap(4).items_center().rounded(7)
           .bg(t.background).border_1().border_color(t.input)

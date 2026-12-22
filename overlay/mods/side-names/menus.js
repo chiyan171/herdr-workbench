@@ -219,7 +219,7 @@ export class SidebarMenu {
       out.push(e);
     }
     const footerActions = [
-      { label: "Add machine", icon: "plus", pinnedFooter: true, action: () => { close(); run("mod.open", { name: "machine-add" }); } },
+      { label: "Add machine", icon: "plus", pinnedFooter: true, action: () => { close(); run("mod.open", { name: "machine-add-isolated" }); } },
       { label: "Manage machines", icon: "settings", pinnedFooter: true, action: () => { close(); run("app.settings", { section: "machines" }); } },
     ];
     return [...out, ...footerActions];

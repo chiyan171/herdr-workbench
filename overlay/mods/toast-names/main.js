@@ -10,10 +10,11 @@
 
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, run, theme, shared, spaces, machines, panes, terminals, agents, home } from "herdr";
+import { props, closeOverlay, run, theme, shared, spaces, machines, panes, terminals, agents, home, checking } from "herdr";
 // names: made-up names while shared `names.hidden` is on.
 import * as alias from "./alias.js";
 import * as names from "./names.js";
+import { MUTED_AGENTS_KEY, normalizeMutedStore, shouldSuppressToast } from "./machine-isolation-core.js";
 
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 
@@ -21,6 +22,17 @@ export default class Toast extends View {
   render(cx) {
     const t = theme();
     const p = props() ?? {};
+    const mutedStore = normalizeMutedStore(shared(MUTED_AGENTS_KEY));
+    if (shouldSuppressToast(p, mutedStore, { agents: agents(), panes: panes() })) {
+      if (!checking() && !this._suppressed && p.overlay) {
+        this._suppressed = true;
+        cx.spawn(async (cx) => {
+          await cx.sleep(0);
+          closeOverlay(p.overlay);
+        });
+      }
+      return div().size(0);
+    }
     const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run hc machine login \1$/.exec(p.body ?? "");
     const command = login ? `hc machine login ${login[1]}` : null;
     // names: what is drawn; the action and the copied command stay real.

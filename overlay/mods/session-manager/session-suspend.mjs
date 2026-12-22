@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { SHELL_NAMES } from "./agent-state.js";
 import {
   isLiveBackAtShell,
   isConfirmedShell,
@@ -43,7 +44,7 @@ export function sanitizeHcEnv(envObj) {
   return out;
 }
 
-function buildSafeEnv(homeDir = os.homedir(), baseEnv = process.env) {
+export function buildSafeEnv(homeDir = os.homedir(), baseEnv = process.env) {
   const dirs = process.platform === "win32"
     ? [
       path.join(homeDir, "AppData", "Local", "Programs", "herdr-core"),
@@ -102,7 +103,7 @@ async function runPool(items, concurrency, worker) {
   return results;
 }
 
-function makeHcRunner({ hcBin = "hc", env, mockBinDir = "" }) {
+export function makeHcRunner({ hcBin = "hc", env, mockBinDir = "" }) {
   const bin = resolveBin(hcBin, mockBinDir);
   const hcExec = async (args, timeoutMs = 4500) => {
     try {
@@ -191,7 +192,9 @@ export async function terminateAgentTerminal(
     sigTermWait: timings.sigTermWait ?? (isRemote ? 950 : 650),
     sigKillWait: timings.sigKillWait ?? (isRemote ? 600 : 300),
     settleWait: timings.settleWait ?? 250,
-    settleMaxAttempts: timings.settleMaxAttempts ?? (isRemote ? 10 : 4),
+    // Both local and remote shells may source `.zshrc`/`.bashrc` after `exec $SHELL -li` (often 1-2.5s);
+    // 12 attempts * 250ms = 3s avoids falsely failing after the agent already exited.
+    settleMaxAttempts: timings.settleMaxAttempts ?? 12,
   };
 
   // Tolerate a single transient SSH jitter (`hcGet === null`) on remote machines.
@@ -353,6 +356,7 @@ export async function terminateAgentTerminal(
       method = "settled";
     } else if (shellWrapped && canSendKey(info) && info.foreground?.pid && info.pid && info.foreground.pid !== info.pid) {
       const targetPid = info.foreground.pid;
+      const fgIsWrapperShell = SHELL_NAMES.has(normProc(info.foreground?.name || ""));
       const sigSteps = [
         ["SIGINT", t.sigIntWait],
         ["SIGTERM", t.sigTermWait],
@@ -360,7 +364,11 @@ export async function terminateAgentTerminal(
       ];
       for (let i = 0; i < sigSteps.length && !exited; i++) {
         const [sig, waitMs] = sigSteps[i];
-        try { killFn(targetPid, sig); } catch {}
+        if (fgIsWrapperShell) {
+          try { killFn(-targetPid, sig); } catch { try { killFn(targetPid, sig); } catch {} }
+        } else {
+          try { killFn(targetPid, sig); } catch {}
+        }
         await sleep(waitMs);
         info = await hcGetRetry(addr);
         if (isDone(info)) { exited = true; method = sig; break; }
@@ -400,6 +408,7 @@ export async function terminateAgentTerminal(
       && /^\d+$/.test(String(info.foreground.pid))
     ) {
       const targetPid = info.foreground.pid;
+      const fgIsWrapperShell = SHELL_NAMES.has(normProc(info.foreground?.name || ""));
       const remoteSigSteps = [
         ["INT", t.sigIntWait],
         ["TERM", t.sigTermWait],
@@ -407,8 +416,11 @@ export async function terminateAgentTerminal(
       ];
       for (let i = 0; i < remoteSigSteps.length && !exited; i++) {
         const [sig, waitMs] = remoteSigSteps[i];
+        const killCmd = fgIsWrapperShell
+          ? `kill -${sig} -- -${targetPid} 2>/dev/null || kill -${sig} ${targetPid}`
+          : `kill -${sig} ${targetPid}`;
         await hcExec(
-          ["exec", "--on", machine, "--timeout", String(remoteExecTimeoutSec), "sh", "-c", `kill -${sig} ${targetPid}`],
+          ["exec", "--on", machine, "--timeout", String(remoteExecTimeoutSec), "sh", "-c", killCmd],
           remoteExecTimeoutMs,
         );
         const deadline = Date.now() + Math.max(0, waitMs);

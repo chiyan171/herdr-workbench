@@ -103,11 +103,11 @@ function psQuoteArg(arg) {
 // Launch CLI resume inside an interactive login shell so user PATH loads,
 // exiting the agent returns cleanly to the shell instead of closing the tab, and Session Park works.
 // When `cwd` is provided, explicitly `cd <cwd>` first so shell rc files never override the session folder.
-export function buildShellResumeArgv(cmd, cwd = "", { platform = "" } = {}) {
+export function buildShellResumeArgv(cmd, cwd = "", { platform = "", shell = "" } = {}) {
   const argv = argvOf(cmd);
   if (!argv.length) return [];
   const dir = normalizeDir(cwd);
-  if (platform === "windows" || platform === "win32") {
+  if (platform === "windows" || platform === "win32" || /^[a-zA-Z]:[\\/]/.test(dir)) {
     const winDir = dir ? dir.replace(/\//g, "\\") : "";
     const runExpr = `& ${argv.map(psQuoteArg).join(" ")}`;
     const body = winDir ? `Set-Location -LiteralPath ${psQuoteArg(winDir)}; ${runExpr}` : runExpr;
@@ -115,6 +115,15 @@ export function buildShellResumeArgv(cmd, cwd = "", { platform = "" } = {}) {
   }
   const line = argv.map(shellQuote).join(" ");
   const body = dir ? `cd ${shellQuote(dir)} && ${line}` : line;
+  // Remote POSIX / Linux machines may not have /bin/zsh installed (e.g. Ubuntu with /bin/bash).
+  // Herdr's `tab.new`/`space.new` already wraps POSIX argv in the user's interactive login shell
+  // (`exec "$shell" -lic '"$@"; exec "$0" -li'`), so `/bin/sh -c "cd ... && exec <agent>"` avoids
+  // double-sourcing `.zshrc` AND replaces `/bin/sh` with the agent process directly (preserving
+  // `foreground.name`/`pid`/`argv` for close/suspend/restart).
+  if (shell === "sh" || platform === "linux" || platform === "posix-remote") {
+    const execBody = dir ? `cd ${shellQuote(dir)} && exec ${line}` : `exec ${line}`;
+    return ["/bin/sh", "-c", execBody];
+  }
   return ["/bin/zsh", "-ilc", `${body}; exec /bin/zsh -il`];
 }
 
@@ -970,38 +979,56 @@ export function detectLiveSessionIds(terminalsList, knownIds = null) {
     const front = Array.isArray(t.foreground?.argv) ? t.foreground.argv : null;
     const argv = Array.isArray(t.argv) ? t.argv : null;
     const checkArgv = (arr) => {
-      if (!arr || !arr.length) return;
+      let matched = false;
+      if (!arr || !arr.length) return false;
       const hasFork = arr.includes("--fork-session");
-      if (knownSet) {
-        for (let j = 0; j < arr.length; j++) {
-          const tok = String(arr[j] ?? "");
-          if (!tok) continue;
-          if (matchKnown(tok)) {
-            if (hasFork && j > 0 && arr[j - 1] === "--resume") continue;
-            setLive(tok);
-          } else {
-            const eq = tok.indexOf("=");
-            if (eq > 0) {
-              const val = tok.slice(eq + 1);
-              if (matchKnown(val)) setLive(val);
+      const checkTokens = (tokens) => {
+        if (knownSet) {
+          for (let j = 0; j < tokens.length; j++) {
+            const tok = String(tokens[j] ?? "");
+            if (!tok) continue;
+            if (matchKnown(tok)) {
+              if (hasFork && j > 0 && tokens[j - 1] === "--resume") continue;
+              setLive(tok);
+              matched = true;
+            } else {
+              const eq = tok.indexOf("=");
+              if (eq > 0) {
+                const val = tok.slice(eq + 1);
+                if (matchKnown(val)) { setLive(val); matched = true; }
+              }
             }
           }
+          return;
         }
-        return;
-      }
-      for (let j = 0; j < arr.length; j++) {
-        const cur = String(arr[j] ?? "");
-        if ((cur === "--resume" || cur === "--conversation" || cur === "--session" || cur === "resume" || cur === "-r") && arr[j + 1]) {
-          const id = String(arr[j + 1]);
-          if (!(cur === "--resume" && hasFork)) setLive(id);
-        } else if (cur.startsWith("--resume=") || cur.startsWith("--conversation=") || cur.startsWith("--session=")) {
-          const val = cur.slice(cur.indexOf("=") + 1);
-          if (val) setLive(val);
+        for (let j = 0; j < tokens.length; j++) {
+          const cur = String(tokens[j] ?? "");
+          if ((cur === "--resume" || cur === "--conversation" || cur === "--session" || cur === "resume" || cur === "-r") && tokens[j + 1]) {
+            const id = String(tokens[j + 1]);
+            if (!(cur === "--resume" && hasFork)) { setLive(id); matched = true; }
+          } else if (cur.startsWith("--resume=") || cur.startsWith("--conversation=") || cur.startsWith("--session=")) {
+            const val = cur.slice(cur.indexOf("=") + 1);
+            if (val) { setLive(val); matched = true; }
+          }
+        }
+      };
+      checkTokens(arr);
+      // Also inspect embedded `-c` / `-ilc` / `-lic` / `-Command` launch strings (e.g. while shell is starting up
+      // or when an agent like Pi scrubs foreground.argv or is running a child tool subprocess).
+      if (!matched) {
+        for (let j = 0; j < arr.length; j++) {
+          const s = String(arr[j] ?? "");
+          if (!s.includes(" ")) continue;
+          const words = s.split(/[\s;'"]+/).filter(Boolean);
+          if (words.length >= 2) checkTokens(words);
         }
       }
+      return matched;
     };
-    checkArgv(front);
-    if (t.program && t.program.shell === false) checkArgv(argv);
+    const frontMatched = checkArgv(front);
+    if (!frontMatched && ((t.program && t.program.shell === false) || (argv && argv.length > 2))) {
+      checkArgv(argv);
+    }
   }
   return live;
 }
@@ -1033,9 +1060,12 @@ export function inferAgentFromTerminal(term, { allowRemote = false } = {}) {
   if (!term || (term.state && term.state !== "live")) return null;
   const addr = String(term.address ?? term.id ?? "");
   if (!allowRemote && (term.machine || addr.includes("/"))) return null;
+  if (isConfirmedShell(term)) return null;
+  const statusApp = typeof term.status === "object" ? term.status?.app : "";
   const cands = [
     term.program?.key,
     term.agent,
+    statusApp,
     term.program?.name,
     Array.isArray(term.foreground?.argv) ? term.foreground.argv[0] : "",
     Array.isArray(term.argv) ? term.argv[0] : "",
@@ -1043,10 +1073,16 @@ export function inferAgentFromTerminal(term, { allowRemote = false } = {}) {
   for (let i = 0; i < cands.length; i++) {
     const raw = String(cands[i] ?? "").trim();
     if (!raw) continue;
-    const base = raw.split("/").pop().toLowerCase();
-    if (SHELL_NAMES.has(base)) continue;
+    const base = normShellBin(raw);
+    if (!base || SHELL_NAMES.has(base)) continue;
     if (AGENT_ALIASES[base]) return AGENT_ALIASES[base];
     if (term.program?.agent && AGENT_META[base]) return base;
+  }
+  const wrapped = parseResumeFromArgv(term.foreground?.argv);
+  if (wrapped?.argv?.[0]) {
+    const base = normShellBin(wrapped.argv[0]);
+    if (AGENT_ALIASES[base]) return AGENT_ALIASES[base];
+    if (AGENT_META[base]) return base;
   }
   return null;
 }
@@ -1069,7 +1105,14 @@ function normShellBin(raw) {
 export function isLiveBackAtShell(info) {
   if (!info || info.state !== "live") return false;
   const fgName = normShellBin(info.foreground?.name ?? "");
-  if (fgName && SHELL_NAMES.has(fgName)) return true;
+  if (fgName && SHELL_NAMES.has(fgName)) {
+    const sameRoot = Boolean(info.foreground?.pid && info.pid && info.foreground.pid === info.pid);
+    if (sameRoot) return true;
+    // Reject non-interactive child command shells (`zsh -ilc "agy ..."`, `sh -c "..."`, `bash -c ...`).
+    const fgArgs = Array.isArray(info.foreground?.argv) ? info.foreground.argv.slice(1).map(String) : [];
+    const hasExecFlag = fgArgs.some((a) => /^-[ilf]*c$/i.test(a) || /^-(?:command|c)$/i.test(a));
+    return !hasExecFlag;
+  }
   if (!fgName && !info.status) return true;
   const argv0 = normShellBin((info.argv ?? [])[0] ?? "");
   if (info.foreground?.pid && info.pid && info.foreground.pid === info.pid && SHELL_NAMES.has(argv0)) return true;
@@ -2030,9 +2073,13 @@ export function isShellWrappedTerminal(term) {
 export function isSuspendableAgentTerminal(term, pane = null) {
   if (!term || (term.state && term.state !== "live")) return false;
   if (pane?.mod) return false;
+  if (isConfirmedShell(term) || isLiveBackAtShell(term)) return false;
   const fgName = normShellBin(term.foreground?.name ?? "");
-  if (fgName && SHELL_NAMES.has(fgName)) return false;
-  if (isLiveBackAtShell(term)) return false;
+  if (fgName && SHELL_NAMES.has(fgName)) {
+    // Non-interactive `-c` wrapper shells (e.g. `/bin/sh -c "cd ... && agy ..."`) count as live agents
+    // only after the child agent reports status, keeping booting/generic shell commands as busy.
+    return Boolean(term.status && !term.program?.shell);
+  }
   if (inferAgentFromTerminal(term, { allowRemote: true })) return true;
   if (term.status && !term.program?.shell) return true;
   if (pane && !pane.program?.shell && (pane.status || pane.program?.agent)) return true;
@@ -2074,8 +2121,13 @@ export function extractSessionIdFromResumeArgv(rawArgv) {
 
 export function parseResumeFromArgv(argv) {
   if (!Array.isArray(argv) || argv.length < 2) return null;
-  const bin = String(argv[0] ?? "").split("/").pop().replace(/^-/, "").toLowerCase();
+  const bin = normShellBin(argv[0]);
   const rest = argv.slice(1).map((a) => String(a ?? ""));
+  // Unwrap non-interactive command-shell wrappers (e.g. `["/bin/sh", "-c", "cd ... && agy --conversation <id>; ..."]`).
+  // Herdr's outer `"$@"; exec "$0" -li` trampoline never matches `parseResumeFromScreen`, so returned shells stay null.
+  if (SHELL_NAMES.has(bin) && rest.length >= 2 && /^-[ilf]*c$/i.test(rest[0])) {
+    return parseResumeFromScreen(rest[1]);
+  }
   const readFlagValue = (flags) => {
     for (let i = 0; i < rest.length; i++) {
       const tok = rest[i];

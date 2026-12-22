@@ -366,9 +366,9 @@ test("LINT-DAEMON-RETRY & LINT-WV-1: counterfactual fail-before / pass-after pro
   }
 });
 
-test("Full repository runLint() passes with 0 violations across all 30 mods", () => {
+test("Full repository runLint() passes with 0 violations across all 31 mods", () => {
   const { violations, modCount } = runLint();
-  assert.equal(modCount, 30);
+  assert.equal(modCount, 31);
   assert.deepEqual(violations, []);
 });
 

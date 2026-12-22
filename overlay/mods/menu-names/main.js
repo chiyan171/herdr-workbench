@@ -91,14 +91,14 @@ function items(p, git) {
             ]
           : []),
         ...(parent ? [[`Send back to ${parent.name || parent.address}`, "terminal.park", { terminal: term.address }]] : []),
-        ...(inTab ? [["Close pane", "pane.close", { pane: tg.pane }]] : []),
+        ...(inTab ? [["Close pane", "tabs-names.close-pane", { pane: tg.pane }]] : []),
       ];
     }
     case "tab":
       return [
         ["Rename", "tab.rename", { id: tg.id }],
         ["New tab", "tab.new", { space: tg.space }],
-        ["Close", "tab.close", { id: tg.id }],
+        ["Close", "tabs-names.close-tab", { id: tg.id }],
       ];
     case "space":
       return [
@@ -119,9 +119,13 @@ function items(p, git) {
   }
 }
 
+function isCloseCommand(command) {
+  return command.endsWith(".close") || command === "tabs-names.close-tab" || command === "tabs-names.close-pane";
+}
+
 function menuIcon(command, args) {
   if (command === "terminal.copy") return "mods/file-explorer/copy.svg";
-  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
+  const name = isCloseCommand(command) ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
 
@@ -244,6 +248,10 @@ export default class Menu extends View {
       } else {
         run("terminal.copy", {});
       }
+    } else if (it[1] === "tabs-names.close-tab") {
+      setShared("tabs-names.safeClose", { kind: "tab", tabId: it[2]?.id, at: Date.now() });
+    } else if (it[1] === "tabs-names.close-pane") {
+      setShared("tabs-names.safeClose", { kind: "pane", paneId: it[2]?.pane, at: Date.now() });
     } else if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
     else run(it[1], it[2]);
   }
@@ -272,7 +280,7 @@ export default class Menu extends View {
       .children(
         list.map((it, i) =>
           v_flex()
-            .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme") || list[i - 1][1] === "terminal.copy"), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+            .when(i > 0 && (isCloseCommand(it[1]) || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme") || list[i - 1][1] === "terminal.copy"), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
             .child(h_flex()
             .id(`mi-${i}`)
             .h(31)

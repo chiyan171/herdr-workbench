@@ -598,7 +598,7 @@ test("AS15: sidebar wires fold-all, per-space +, platform badges, overflow rows 
   assert.match(mainSrc, /space-agent-less-/);
   assert.match(mainSrc, /childFocused/);
   assert.match(mainSrc, /on && childFocused, \(el\) => el\.bg\(t\.raised\)/);
-  assert.match(mainSrc, /if \(sessions > 0\) this\.toggleAgentFold\(w\.id, cx\)/);
+  assert.doesNotMatch(mainSrc, /if \(sessions > 0\) this\.toggleAgentFold/, "a click on a space row selects it; only its arrow folds");
   assert.match(mainSrc, /scrollHoldUntil/);
   assert.doesNotMatch(mainSrc, /this\.hotSpace === w\.id/);
   assert.doesNotMatch(mainSrc, /this\.hotFolder === f\.id/);

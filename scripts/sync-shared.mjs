@@ -120,6 +120,16 @@ export const SHARED_MIRRORS = [
       "overlay/mods/prompt-manager/platform-runtime.js",
       "overlay/mods/scheduler/platform-runtime.js",
       "overlay/mods/session-manager/platform-runtime.js",
+      "overlay/mods/spaces-sidebar/platform-runtime.js",
+    ],
+  },
+  {
+    name: "machine-isolation-core.js",
+    source: "overlay/mods/spaces-sidebar/machine-isolation-core.js",
+    mirrors: [
+      "overlay/mods/mark-agents-unread/machine-isolation-core.js",
+      "overlay/mods/toast-names/machine-isolation-core.js",
+      "overlay/mods/machine-add-isolated/machine-isolation-core.js",
     ],
   },
 ];

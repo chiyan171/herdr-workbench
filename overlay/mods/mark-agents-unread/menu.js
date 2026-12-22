@@ -3,11 +3,15 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, run, props, closeOverlay, setShared, theme, keys, window, terminals, panes, spaces, notify } from "herdr";
+import { agents, run, props, closeOverlay, shared, setShared, theme, keys, window, terminals, panes, spaces, notify } from "herdr";
 import { marked, mark, unmark } from "./unread.js";
 import { formatShortcut } from "./shortcut.js";
 import * as pins from "./pins.js";
 import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
+import {
+  MACHINE_META_KEY, MUTED_AGENTS_KEY, OPEN_ISOLATION_KEY, classifySharedDefaultRisk, isMachineMuted,
+  isSharedDefaultSession, normalizeMachineMetaMap, normalizeMutedStore, toggleMutedAgent, toggleMutedMachine,
+} from "./machine-isolation-core.js";
 
 const MOD = "mark-agents-unread";
 
@@ -26,6 +30,7 @@ function rows(address) {
   const term = (terminals() ?? []).find((t) => String(t.address ?? t.id ?? "") === address) || null;
   const paneObj = (panes() ?? []).find((p) => (a.pane && p.pane === a.pane) || p.terminal === address) || null;
   const tabId = paneObj?.tab || a.tab || term?.labels?.["herdr.tab"] || "";
+  const isSplitTab = Boolean(tabId && (panes() ?? []).filter((p) => p.tab === tabId).length > 1);
   const spaceObj = (spaces() ?? []).find((s) => (tabId && (s.tabs ?? []).some((tb) => tb.id === tabId)) || s.id === term?.labels?.["herdr.space"]) || null;
   const machine = spaceObj?.machine || a.machine || "";
   const sessionId = resolveLiveSessionId(term);
@@ -35,6 +40,7 @@ function rows(address) {
     cx.write_to_clipboard(text);
     notify({ title, body: body || text, level: "info", timeout: 2200 });
   };
+  const sessionTitle = term?.title || a.title || a.name || "";
   return [
     ...(unread ? [{ label: "Mark as read", icon: `mods/${MOD}/read.svg`, hint, act: () => unmark(address) }]
       : a.status === "idle" ? [{ label: "Mark as unread", icon: `mods/${MOD}/unread.svg`, hint, act: () => mark(address) }] : []),
@@ -43,10 +49,11 @@ function rows(address) {
       label: "复制引用（给 Agent）",
       icon: "mods/file-explorer/copy.svg",
       hint: loc.terminalRef || "",
+      rule: true,
       act: (cx) => copyText(
         cx,
         buildSessionReference({
-          title: term?.title || a.title || a.name || "",
+          title: sessionTitle,
           agent: a.program?.name || term?.status?.app || "",
           sessionId,
           address,
@@ -79,7 +86,102 @@ function rows(address) {
     },
     { label: "Prompt Queue…", icon: "mods/workspace-chrome/clock.svg", act: () => setShared("agent-orchestrator.open", { mode: "queue", terminal: address, at: Date.now() }) },
     { label: "Handoff 交接…", icon: "mods/pane-names/split-right.svg", act: () => setShared("agent-orchestrator.open", { mode: "handoff", terminal: address, at: Date.now() }) },
-    ...(!a.pinned && a.status === "idle" && !unread && a.pane ? [{ label: "Close", icon: "mods/pane/close.svg", act: () => run("pane.close", { pane: a.pane }) }] : []),
+    {
+      label: "压缩上下文 (/compact)",
+      icon: "mods/pane-names/compact.svg",
+      hint: "",
+      act: () => {
+        const cur = shared("agent-orchestrator.queue-op");
+        const ops = Array.isArray(cur) ? cur : (cur ? [cur] : []);
+        setShared("agent-orchestrator.queue-op", [...ops, {
+          kind: "compact",
+          terminal: address,
+          preset: "default",
+          agent: a.program?.key || "",
+          at: Date.now(),
+        }]);
+      },
+    },
+    ...(() => {
+      const remoteMachine = machine || (address.includes("/") ? address.split("/")[0] : "");
+      if (!remoteMachine) return [];
+      const curMuted = normalizeMutedStore(shared(MUTED_AGENTS_KEY));
+      const hostMuted = isMachineMuted(curMuted, remoteMachine);
+      const machineMeta = normalizeMachineMetaMap(shared(MACHINE_META_KEY))[remoteMachine] ?? null;
+      const curSess = String(machineMeta?.session ?? "").trim();
+      const sharedDef = isSharedDefaultSession(machineMeta);
+      const peerRisk = classifySharedDefaultRisk(machineMeta, { ok: machineMeta?.peerProbeOk, peerCount: machineMeta?.peerCount, peers: machineMeta?.peers });
+      return [
+        {
+          label: "屏蔽此远端会话",
+          hint: remoteMachine,
+          icon: "mods/workspace-chrome/minus.svg",
+          rule: true,
+          act: () => {
+            const cur = normalizeMutedStore(shared(MUTED_AGENTS_KEY));
+            const next = toggleMutedAgent(cur, address, { title: sessionTitle, machine: remoteMachine });
+            try { localStorage.setItem(MUTED_AGENTS_KEY, JSON.stringify(next)); } catch {}
+            setShared(MUTED_AGENTS_KEY, next);
+            notify({ title: "已屏蔽远端会话", body: "可在 Agents 顶栏恢复", level: "info", timeout: 2600 });
+          },
+        },
+        {
+          label: hostMuted ? `取消静音 (${remoteMachine})` : `静音此机 (${remoteMachine})`,
+          hint: hostMuted ? "已静音" : "屏蔽全部",
+          icon: hostMuted ? "mods/workspace-chrome/check.svg" : "mods/workspace-chrome/server.svg",
+          act: () => {
+            const cur = normalizeMutedStore(shared(MUTED_AGENTS_KEY));
+            const next = toggleMutedMachine(cur, remoteMachine);
+            try { localStorage.setItem(MUTED_AGENTS_KEY, JSON.stringify(next)); } catch {}
+            setShared(MUTED_AGENTS_KEY, next);
+            notify({
+              title: hostMuted ? `已取消静音 ${remoteMachine}` : `已静音整台机器 ${remoteMachine}`,
+              body: hostMuted ? "该设备远端会话已恢复显示" : "Agents 列表、通知弹窗与角标已全部静音（可在顶栏恢复）",
+              level: "info",
+              timeout: 3000,
+            });
+          },
+        },
+        {
+          label: "专属 Session 隔离…",
+          hint: curSess ? `@${curSess}` : (peerRisk.isMultiPeer ? `共享·${peerRisk.peerCount}人` : (sharedDef ? "default" : "彻底隔离")),
+          icon: "mods/workspace-chrome/layers.svg",
+          act: () => setShared(OPEN_ISOLATION_KEY, { machine: remoteMachine, at: Date.now() }),
+        },
+      ];
+    })(),
+    // Unified session lifecycle (spaces-sidebar/space-sessions.js): graceful exit + pane/tab cleanup (Space-guarded),
+    // optional low-frequency detach to shell, and permanent deletion. No conflicting `Close pane`.
+    ...(a.pane ? [
+      {
+        label: "关闭会话",
+        hint: isSplitTab ? "关闭窗格" : "关闭标签页",
+        icon: "mods/workspace-chrome/x.svg",
+        rule: true,
+        act: () => setShared("spaces-sidebar.closeSession", { address, title: sessionTitle, at: Date.now() }),
+      },
+      {
+        label: "退回到 Shell",
+        hint: "保留标签页",
+        icon: "mods/quick-actions/terminal.svg",
+        act: () => setShared("spaces-sidebar.closeSession", { address, title: sessionTitle, keepShell: true, at: Date.now() }),
+      },
+      {
+        label: "彻底删除会话…",
+        hint: "不可恢复",
+        icon: "mods/file-explorer/trash.svg",
+        rule: true,
+        danger: true,
+        act: () => setShared("spaces-sidebar.deleteSession", {
+          address,
+          title: sessionTitle,
+          agent: a.program?.key || (typeof term?.status === "object" ? term?.status?.app : "") || "",
+          id: sessionId || "",
+          machine,
+          at: Date.now(),
+        }),
+      },
+    ] : []),
   ];
 }
 
@@ -118,21 +220,24 @@ export default class Menu {
         cx.stop_propagation();
         cx.notify();
       })
-      .children(list.map((r, i) => h_flex()
-        .id(`mi-${i}`)
+      .children(list.map((r, i) => v_flex()
         .flex_none()
-        .h(31)
-        .px(8)
-        .gap(9)
-        .rounded(7)
-        .items_center()
-        .justify_between()
-        .text_color(t.foreground)
-        .when(i === this.at, (el) => el.bg(t.selected))
-        .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => choose(r, cx))
-        .child(svg(r.icon).size(14).flex_none().text_color(t.muted))
-        .child(div().flex_1().min_w(0).truncate().child(r.label))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(r.hint ?? ""))));
+        .when(Boolean(r.rule) && i > 0, (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+        .child(h_flex()
+          .id(`mi-${i}`)
+          .flex_none()
+          .h(31)
+          .px(8)
+          .gap(9)
+          .rounded(7)
+          .items_center()
+          .justify_between()
+          .text_color(r.danger ? (t.blocked ?? t.ansi1 ?? t.foreground) : t.foreground)
+          .when(i === this.at, (el) => el.bg(t.selected))
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => choose(r, cx))
+          .child(svg(r.icon).size(14).flex_none().text_color(r.danger ? (t.blocked ?? t.ansi1 ?? t.muted) : t.muted))
+          .child(div().flex_1().min_w(0).truncate().child(r.label))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(r.hint ?? "")))));
   }
 }

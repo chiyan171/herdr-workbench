@@ -20,6 +20,11 @@ import {
 import { scrollLane } from "./scroll-lane.js";
 import { hostTint } from "./host.js";
 import { base, tidyTitle } from "./row-label.js";
+import {
+  MACHINE_META_KEY, MUTED_AGENTS_KEY, canonMutedStore, classifySharedDefaultRisk, clearMutedAll,
+  filterMutedAgents, isAgentMuted, isSharedDefaultSession, normalizeMachineMetaMap,
+  normalizeMutedStore, toggleMutedAgent, toggleMutedMachine,
+} from "./machine-isolation-core.js";
 
 const MOD = "mark-agents-unread";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
@@ -61,6 +66,23 @@ function helperChoices() {
   } catch { return {}; }
 }
 const saveHelperChoices = (choices) => localStorage.setItem("helpers.folded", JSON.stringify(choices));
+
+function readMutedStore() {
+  const fromShared = shared(MUTED_AGENTS_KEY);
+  if (fromShared && typeof fromShared === "object") return normalizeMutedStore(fromShared);
+  try {
+    return normalizeMutedStore(JSON.parse(localStorage.getItem(MUTED_AGENTS_KEY) ?? "{}"));
+  } catch {
+    return normalizeMutedStore(null);
+  }
+}
+
+function writeMutedStore(next) {
+  const norm = normalizeMutedStore(next);
+  try { localStorage.setItem(MUTED_AGENTS_KEY, JSON.stringify(norm)); } catch {}
+  setShared(MUTED_AGENTS_KEY, norm);
+  return norm;
+}
 
 // Drops what an agent puts before its title: a status glyph or spinner and the separator
 // after it ("✦  Working", "⠋ - Thinking"), and Codex's blinking "[ ! ] " / "[ . ] " mark.
@@ -114,6 +136,10 @@ function icon(p, size, color) {
 export default class Agents extends View {
   init(_props, cx) {
     if (props()?.sortMenu) return;
+    if (props()?.mutedMenu) {
+      this.mutedScroll = ScrollHandle.new();
+      return;
+    }
     // Opened by itself as a popup: a row's menu.
     if (props()?.menu) {
       this.other = new Menu();
@@ -142,6 +168,22 @@ export default class Agents extends View {
     if (!this.pendingPins.length) localStorage.removeItem("pins");
     this.migratingPins = new Set();
     this.writingPins = new Set(); // addresses whose pin this copy is writing now: one write per row
+    let persistedMuted = normalizeMutedStore(null);
+    try { persistedMuted = normalizeMutedStore(JSON.parse(localStorage.getItem(MUTED_AGENTS_KEY) ?? "{}")); } catch {}
+    const sharedMutedRaw = shared(MUTED_AGENTS_KEY);
+    if (sharedMutedRaw && typeof sharedMutedRaw === "object") {
+      this._muted = normalizeMutedStore(sharedMutedRaw);
+      this._mutedCanon = canonMutedStore(this._muted);
+      if (!checking() && this._mutedCanon !== canonMutedStore(persistedMuted)) {
+        try { localStorage.setItem(MUTED_AGENTS_KEY, JSON.stringify(this._muted)); } catch {}
+      }
+    } else {
+      this._muted = persistedMuted;
+      this._mutedCanon = canonMutedStore(persistedMuted);
+      if (!checking() && (Object.keys(persistedMuted.agents).length || Object.keys(persistedMuted.machines).length)) {
+        setShared(MUTED_AGENTS_KEY, persistedMuted);
+      }
+    }
     // Background work: not in a check, which would leave the loop and the timer stranded.
     if (checking()) return;
     // One-time default: the new active-only priority view; the previous three modes stay selectable.
@@ -162,6 +204,27 @@ export default class Agents extends View {
 
   close() {
     this.scroll?.release?.();
+    this.mutedScroll?.release?.();
+  }
+
+  mutedStore() {
+    const fromShared = shared(MUTED_AGENTS_KEY);
+    if (fromShared && typeof fromShared === "object") {
+      const norm = normalizeMutedStore(fromShared);
+      const c = canonMutedStore(norm);
+      if (c !== this._mutedCanon) {
+        this._muted = norm;
+        this._mutedCanon = c;
+        if (!checking()) {
+          try { localStorage.setItem(MUTED_AGENTS_KEY, JSON.stringify(norm)); } catch {}
+        }
+      }
+      return this._muted;
+    }
+    if (!checking() && (Object.keys(this._muted.agents).length || Object.keys(this._muted.machines).length)) {
+      setShared(MUTED_AGENTS_KEY, this._muted);
+    }
+    return this._muted;
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
@@ -349,6 +412,82 @@ export default class Agents extends View {
         .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))));
   }
 
+  mutedMenu(t) {
+    const hidden = shared("names.hidden") === true;
+    const store = readMutedStore();
+    const mutedMachines = Object.entries(store.machines).sort(([, a], [, b]) => (b.at || 0) - (a.at || 0));
+    const mutedAgents = Object.entries(store.agents).sort(([, a], [, b]) => (b.at || 0) - (a.at || 0));
+    const hasAny = mutedMachines.length > 0 || mutedAgents.length > 0;
+    const finishIfEmpty = (next, cx) => {
+      if (Object.keys(next.machines).length === 0 && Object.keys(next.agents).length === 0) {
+        closeOverlay(props().overlay);
+      } else {
+        cx.notify();
+      }
+    };
+    const rows = [];
+    if (mutedMachines.length > 0) {
+      rows.push(div().flex_none().px(8).pt(4).pb(3).text_size(10.5).text_color(t.dim).child("已静音设备"));
+      for (const [mName] of mutedMachines) {
+        const shown = hidden ? alias.machine(mName) : mName;
+        rows.push(h_flex()
+          .id(`unmute-m-${mName}`)
+          .flex_none().h(30).px(8).gap(8).rounded(7).items_center().justify_between()
+          .text_color(t.foreground).hover((el) => el.bg(t.hover)).cursor_pointer()
+          .on_click((_e, cx) => {
+            const next = writeMutedStore(toggleMutedMachine(store, mName));
+            finishIfEmpty(next, cx);
+          })
+          .child(svg("mods/workspace-chrome/server.svg").size(13).flex_none().text_color(t.muted))
+          .child(div().flex_1().min_w(0).truncate().child(shown))
+          .child(div().flex_none().text_size(11).text_color(t.accent).child("恢复")));
+      }
+    }
+    if (mutedAgents.length > 0) {
+      rows.push(div().flex_none().px(8).pt(mutedMachines.length ? 8 : 4).pb(3).text_size(10.5).text_color(t.dim).child("已屏蔽会话"));
+      for (const [addr, meta] of mutedAgents) {
+        const machine = meta?.machine || (addr.includes("/") ? addr.split("/")[0] : "");
+        const shownTitle = hidden ? alias.label(meta?.title || addr) : (meta?.title || addr);
+        const shownMachine = machine ? (hidden ? alias.machine(machine) : machine) : "";
+        const chipInk = machine ? (t[hostTint(machine)] ?? t.accent) : t.dim;
+        rows.push(h_flex()
+          .id(`unmute-a-${addr}`)
+          .flex_none().h(30).px(8).gap(8).rounded(7).items_center().justify_between()
+          .text_color(t.foreground).hover((el) => el.bg(t.hover)).cursor_pointer()
+          .on_click((_e, cx) => {
+            const next = writeMutedStore(toggleMutedAgent(store, addr));
+            finishIfEmpty(next, cx);
+          })
+          .child(div().flex_1().min_w(0).truncate().child(shownTitle))
+          .when(Boolean(shownMachine), (el) => el.child(h_flex().h(16).px(5).gap(3).flex_none().items_center().rounded(4)
+            .bg(tint(chipInk, "1F")).text_color(chipInk).text_size(10).font_medium()
+            .child(svg("mods/workspace-chrome/server.svg").size(10).flex_none())
+            .child(div().max_w(84).truncate().child(shownMachine))))
+          .child(div().flex_none().text_size(11).text_color(t.accent).child("恢复")));
+      }
+    }
+    const listBody = rows.length > 8
+      ? v_flex().relative().w_full().child(v_flex().id("muted-scroll").max_h(280).overflow_y_scroll().track_scroll(this.mutedScroll).children(rows)).child(scrollLane("muted-scroll"))
+      : v_flex().w_full().children(rows);
+    return v_flex()
+      .w_full()
+      .p(5)
+      .rounded(10)
+      .bg(t.popover)
+      .text_size(12.5)
+      .child(h_flex().flex_none().px(8).pt(4).pb(6).items_center().justify_between()
+        .child(div().text_size(11).font_medium().text_color(t.dim).child("已屏蔽远端会话"))
+        .when(hasAny, (el) => el.child(div().id("muted-clear-all").text_size(11).text_color(t.accent).cursor_pointer()
+          .hover((s) => s.opacity(0.8))
+          .on_click(() => {
+            writeMutedStore(clearMutedAll(store));
+            closeOverlay(props().overlay);
+          })
+          .child("全部恢复"))))
+      .when(!hasAny, (el) => el.child(div().px(8).py(10).text_size(12).text_color(t.dim).child("暂无已屏蔽的远端设备或会话")))
+      .when(hasAny, (el) => el.child(listBody));
+  }
+
   peek(addr) {
     run("terminal.peek", { terminal: addr });
   }
@@ -406,6 +545,7 @@ export default class Agents extends View {
     const t = theme();
     if (this.other) return this.other.render();
     if (props()?.sortMenu) return this.sortMenu(t);
+    if (props()?.mutedMenu) return this.mutedMenu(t);
     const collapsed = narrow();
     const sort = sortOf();
     // Hide names: read here, used by subRow() too.
@@ -425,11 +565,12 @@ export default class Agents extends View {
     if (activeRestarts.size > 0) {
       this._suppressScrollUntil = Math.max(this._suppressScrollUntil, now + 2500);
     }
-    const core = visibleAgents(agents(), all);
+    const mutedStore = this.mutedStore();
+    const { visible: core, muted: mutedList } = filterMutedAgents(visibleAgents(agents(), all), mutedStore);
     const liveTermAddrs = new Set(all.filter((t) => t.state === "live").map((t) => String(t.address ?? t.id ?? "")));
     for (const a of core) this._agentSnapshots.set(a.address, a);
     for (const addr of this._agentSnapshots.keys()) {
-      if (!liveTermAddrs.has(addr)) this._agentSnapshots.delete(addr);
+      if (!liveTermAddrs.has(addr) || isAgentMuted(mutedStore, addr)) this._agentSnapshots.delete(addr);
     }
     // Keep any restarting agent's row stably in place during the brief exit-to-shell -> relaunch gap
     // so the sidebar NEVER flickers, shifts height, or jumps scroll position on session restart.
@@ -437,9 +578,9 @@ export default class Agents extends View {
       const present = new Set(core.map((a) => a.address));
       const focusedPaneId = focused()?.pane;
       for (const addr of activeRestarts) {
-        if (present.has(addr) || !liveTermAddrs.has(addr)) continue;
+        if (present.has(addr) || !liveTermAddrs.has(addr) || isAgentMuted(mutedStore, addr)) continue;
         const snap = this._agentSnapshots.get(addr);
-        if (snap) core.push({ ...snap, focused: Boolean(focusedPaneId && snap.pane === focusedPaneId) });
+        if (snap && !isAgentMuted(mutedStore, snap)) core.push({ ...snap, focused: Boolean(focusedPaneId && snap.pane === focusedPaneId) });
       }
     }
     if (!checking()) this.pinWork(asked, core, now, cx);
@@ -460,7 +601,7 @@ export default class Agents extends View {
       if (a?.address) this._prevRawStatus.set(a.address, a.status);
     }
     for (const addr of this._prevRawStatus.keys()) {
-      if (!liveTermAddrs.has(addr)) this._prevRawStatus.delete(addr);
+      if (!liveTermAddrs.has(addr) || isAgentMuted(mutedStore, addr)) this._prevRawStatus.delete(addr);
     }
     const unread = this.settle(raw, now);
     // A marked idle agent reads as done from here on: its dot, its section, its place.
@@ -586,12 +727,22 @@ export default class Agents extends View {
 
     // An SSH host's chip (host.js): marked where the row or header doesn't sit under one already.
     const readyHosts = new Set((machines() ?? []).filter((m) => m?.layout === "ready").map((m) => m.name));
+    const machineMetaMap = normalizeMachineMetaMap(shared(MACHINE_META_KEY));
     const hostChip = (name, id) => {
       const on = readyHosts.has(name), ink = on ? (t[hostTint(name)] ?? t.accent) : t.dim;
       const shown = hidden ? alias.machine(name) : name;
+      const meta = machineMetaMap[name];
+      const peerRisk = classifySharedDefaultRisk(meta, { ok: meta?.peerProbeOk, peerCount: meta?.peerCount, peers: meta?.peers });
+      const sessTag = meta?.session
+        ? ` · @${meta.session}`
+        : peerRisk.isMultiPeer
+          ? ` · 共享·${peerRisk.peerCount}人（右键可隔离/静音）`
+          : isSharedDefaultSession(meta)
+            ? " · default（右键可隔离/静音）"
+            : "";
       return h_flex().id(id).h(16).px(5).gap(3).flex_none().items_center().rounded(4)
         .bg(tint(ink, "1F")).text_color(ink).text_size(10).font_medium()
-        .tooltip(`SSH 远程机 ${shown} · ${on ? "已连接" : "未连接"}`)
+        .tooltip(`SSH 远程机 ${shown} · ${on ? "已连接" : "未连接"}${sessTag}`)
         .child(svg("mods/workspace-chrome/server.svg").size(10).flex_none())
         .child(div().max_w(96).truncate().child(shown));
     };
@@ -643,7 +794,7 @@ export default class Agents extends View {
           cx.notify();
         })
         .child(svg(`mods/workspace-chrome/${isPinned ? "pin-off" : "pin"}.svg`).size(13));
-      // Closing the pane ends the terminal. Offer it only for unpinned agents shown as idle.
+      // Unified graceful session close (keeps anti-misclick guard: inline × only shown for unpinned idle agents).
       const closable = !isPinned && a.status === "idle" && Boolean(a.pane);
       const close = div()
         .id(`close-${a.address}`)
@@ -653,10 +804,10 @@ export default class Agents extends View {
         .text_color(t.dim)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .tooltip("Close")
+        .tooltip("关闭会话")
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          run("pane.close", { pane: a.pane });
+          setShared("spaces-sidebar.closeSession", { address: a.address, title: name, at: Date.now() });
           this.hovered = null;
           cx.notify();
         })
@@ -941,6 +1092,10 @@ export default class Agents extends View {
     // Sheet-side's heading: "Agents 12", and grouped by space (no "Needs you" group then), how many need you.
     const needs = byPriority ? 0 : raw.filter((a) => a.status === "blocked").length;
     const shownCount = sort.id === ACTIVE_SORT ? list.length : raw.length;
+    const mutedMachineCount = Object.keys(mutedStore.machines).length;
+    const mutedAgentRuleCount = Object.keys(mutedStore.agents).length;
+    const hasMuted = mutedList.length > 0 || mutedMachineCount > 0 || mutedAgentRuleCount > 0;
+    const totalMuted = Math.max(mutedList.length, mutedMachineCount + mutedAgentRuleCount);
     const heading = h_flex()
       .h(30)
       .flex_none()
@@ -955,19 +1110,36 @@ export default class Agents extends View {
       .child(h_flex().gap(6).items_center().child("Agents")
         .when(raw.length > 0, (el) => el.child(div().text_color(t.dim).opacity(0.8).child(String(shownCount))))
         .when(needs > 0, (el) => el.child(div().text_color(t.blocked).child(`${needs} ${needs === 1 ? "needs" : "need"} you`))))
-      .child(h_flex()
-        .id("ag-sort")
-        .size(26)
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded(7)
-        .text_color(t.dim)
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .cursor_pointer()
-        .tooltip(`Sort agents: ${sort.label}`)
-        .on_click(() => openOverlay({ mod: MOD, kind: "popup", width: 244, props: { sortMenu: true } }))
-        .child(svg(sort.icon).size(15).flex_none()));
+      .child(h_flex().gap(4).items_center()
+        .when(hasMuted, (el) => el.child(h_flex()
+          .id("ag-muted-pill")
+          .h(18)
+          .px(6)
+          .flex_none()
+          .items_center()
+          .justify_center()
+          .rounded(9)
+          .bg(t.raised)
+          .text_size(10.5)
+          .text_color(t.dim)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .cursor_pointer()
+          .tooltip("管理已屏蔽的远端设备与会话")
+          .on_click(() => openOverlay({ mod: MOD, kind: "popup", width: 288, props: { mutedMenu: true } }))
+          .child(`已屏蔽 ${totalMuted}`)))
+        .child(h_flex()
+          .id("ag-sort")
+          .size(26)
+          .flex_none()
+          .items_center()
+          .justify_center()
+          .rounded(7)
+          .text_color(t.dim)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .cursor_pointer()
+          .tooltip(`Sort agents: ${sort.label}`)
+          .on_click(() => openOverlay({ mod: MOD, kind: "popup", width: 244, props: { sortMenu: true } }))
+          .child(svg(sort.icon).size(15).flex_none())));
 
     return v_flex()
       .size_full()

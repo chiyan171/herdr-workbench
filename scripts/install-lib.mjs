@@ -16,6 +16,8 @@ const POWERTOOLS_LAYOUT = "herdr-powertools";
 const REPLACED_DEFAULT_KEYS = {
   "cmd-shift-l": { from: "layout.switch", to: "spaces-sidebar.layout-locked" },
   "cmd-n": { from: "space.new", to: "spaces-sidebar.new-space" },
+  "cmd-w": { from: "tab.close", to: "tabs-names.close-tab" },
+  "cmd-shift-w": { from: "pane.close", to: "tabs-names.close-pane" },
 };
 const MANAGED_CONFIG_FILES = [
   "settings.json",
@@ -124,6 +126,7 @@ const WINDOWS_OVERLAY_KEYS = {
     "ctrl-alt-s": "tabs-names.toggle-sessions-tab",
     "alt-shift-k": "tabs-names.toggle-prompts",
     "ctrl-alt-k": "tabs-names.toggle-prompts-tab",
+    "alt-shift-c": "agent-orchestrator.compact-active",
     "alt-shift-t": "tabs-names.toggle-scheduler",
     "ctrl-alt-t": "tabs-names.toggle-scheduler-tab",
     "alt-shift-b": "tabs-names.toggle-browser",

@@ -86,3 +86,84 @@ export function spaceAgentView(store, spaceId, agents, limit = AGENT_VISIBLE_LIM
   const visible = folded ? [] : showAll ? list : list.slice(0, max);
   return { folded, showAll, visible, hidden: list.length - visible.length };
 }
+
+// A space's sessions that aren't open are listed after its agents, newest first, a page at a time.
+export const CLOSED_PAGE = 20;
+export const unfiledId = (folderId) => `unfiled:${folderId}`;
+
+export function spaceRowsView(store, spaceId, live, closed, pages = 1) {
+  const open = Array.isArray(live) ? live : [];
+  const rest = Array.isArray(closed) ? closed : [];
+  const total = open.length + rest.length;
+  const { folded, showAll } = spaceAgentView(store, spaceId, [...open, ...rest]);
+  if (folded) return { folded, showAll, live: [], closed: [], hidden: total };
+  const shownLive = showAll ? open : open.slice(0, AGENT_VISIBLE_LIMIT);
+  const shownClosed = rest.slice(0, showAll ? CLOSED_PAGE * Math.max(1, pages) : AGENT_VISIBLE_LIMIT - shownLive.length);
+  return { folded, showAll, live: shownLive, closed: shownClosed, hidden: total - shownLive.length - shownClosed.length };
+}
+
+// Agents that another agent started in a terminal of their own (`hc run` from inside one) are its helpers.
+export function helperAddresses(terminals) {
+  const byAddress = new Map((terminals ?? []).map((t) => [String(t?.address ?? ""), t]));
+  const out = new Set();
+  for (const [address, t] of byAddress) {
+    const parent = t?.parent ? byAddress.get(String(t.parent)) : null;
+    if (parent && (parent.program?.agent || parent.status)) out.add(address);
+  }
+  return out;
+}
+
+// The pane to resume a closed session in: its own terminal, else its pane, else the only terminal of its
+// tab, and only when that is back at its shell.
+export function shellPaneFor(item, tabs, panes, terminals, isShell) {
+  if (!item?.tab || !(tabs ?? []).some((tab) => tab.id === item.tab)) return null;
+  const termOf = new Map((terminals ?? []).map((t) => [String(t.address ?? ""), t]));
+  const mine = (panes ?? []).filter((p) => p.tab === item.tab && p.terminal);
+  const pane = mine.find((p) => p.terminal === item.terminal) ?? mine.find((p) => p.pane === item.pane) ?? (mine.length === 1 ? mine[0] : null);
+  return pane && isShell(termOf.get(String(pane.terminal))) ? pane : null;
+}
+
+// Session ids named in the live terminals' commands, per machine: a session just resumed is open before
+// the next catalog says so. Inspects foreground.argv first, then t.argv (e.g. while a slow shell is still
+// starting it, while an agent runs a child tool, or when an agent like Pi scrubs foreground.argv).
+export function runningTokens(terminals, isShell) {
+  const out = new Set();
+  const collect = (machine, arr) => {
+    let sawSessionFlag = false;
+    for (const arg of arr ?? []) {
+      const s = String(arg);
+      out.add(`${machine}\0${s}`);
+      if (s === "--resume" || s === "--conversation" || s === "--session" || s === "resume") sawSessionFlag = true;
+      if (s.startsWith("--") && s.includes("=")) {
+        const val = s.slice(s.indexOf("=") + 1);
+        out.add(`${machine}\0${val}`);
+        if (s.startsWith("--resume=") || s.startsWith("--conversation=") || s.startsWith("--session=")) sawSessionFlag = true;
+      } else if (s.includes(" ")) {
+        for (const word of s.split(/[^\w.-]+/)) {
+          if (word.length >= 8) out.add(`${machine}\0${word}`);
+        }
+      }
+    }
+    return sawSessionFlag;
+  };
+  for (const t of terminals ?? []) {
+    if (t?.state !== "live" || isShell(t)) continue;
+    const address = String(t.address ?? "");
+    const machine = address.includes("/") ? address.slice(0, address.lastIndexOf("/")) : "";
+    const hasFgSession = collect(machine, t.foreground?.argv);
+    if (!hasFgSession && Array.isArray(t.argv) && t.argv.length > 2) {
+      collect(machine, t.argv);
+    }
+  }
+  return out;
+}
+
+export function resolveSpaceRowClick({ hasSessions = false } = {}) {
+  return hasSessions ? "toggle" : "select";
+}
+
+export function shortAge(ts, now = Date.now()) {
+  const m = Math.floor((now - (Number(ts) || 0)) / 60000);
+  if (!ts || m < 0) return "";
+  return m < 1 ? "<1m" : m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
+}

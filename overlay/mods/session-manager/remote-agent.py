@@ -600,6 +600,90 @@ def scan_claude(home_dir, machine):
     return out
 
 
+def scan_pi(home_dir, machine):
+    pi_root = os.path.join(home_dir, ".pi", "agent", "sessions")
+    if not os.path.isdir(pi_root):
+        return []
+    out = []
+    for pdir in glob.glob(os.path.join(pi_root, "*")):
+        if not os.path.isdir(pdir):
+            continue
+        for fp in glob.glob(os.path.join(pdir, "*.jsonl")):
+            try:
+                mtime = os.path.getmtime(fp)
+            except Exception:
+                continue
+            text, _ = read_bounded_text(fp)
+            sid = ""
+            cwd = ""
+            custom_t = ""
+            first_u = ""
+            user_cnt = 0
+            for line in text.split("\n"):
+                if len(line) < 2 or line[0] != "{":
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                t = obj.get("type")
+                if t == "session":
+                    if not sid and obj.get("id"):
+                        sid = str(obj["id"]).strip()
+                    if not cwd and obj.get("cwd"):
+                        cwd = str(obj["cwd"]).strip()
+                elif t == "session_info" and isinstance(obj.get("name"), str) and obj["name"].strip():
+                    custom_t = obj["name"].strip()
+                elif t == "message" and isinstance(obj.get("message"), dict) and obj["message"].get("role") == "user":
+                    c = obj["message"].get("content")
+                    txt = ""
+                    if isinstance(c, str):
+                        txt = c
+                    elif isinstance(c, list):
+                        for b in c:
+                            if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
+                                txt = str(b["text"])
+                                break
+                    tr = txt.strip()
+                    if tr and not tr.startswith("<") and not is_slash_ctrl(tr):
+                        user_cnt += 1
+                        if not first_u:
+                            first_u = tr
+            if not sid:
+                sid = os.path.basename(fp)[:-6].split("_")[-1]
+            if not sid:
+                continue
+            directory = cwd or home_dir
+            best_db = clean_title(custom_t, "")
+            fb = clean_title(first_u, "")
+            display = best_db or fb or sid
+            is_helper = is_automated(custom_t or first_u)
+            is_sched = is_scheduled_title(custom_t or first_u)
+            is_sub = bool(is_ephemeral_dir(directory) or is_helper)
+            out.append({
+                "id": sid,
+                "machine": machine,
+                "remote_home": home_dir,
+                "agent": "pi",
+                "title": display,
+                "db_title": best_db or fb,
+                "original_title": custom_t or first_u or sid,
+                "preview": re.sub(r"\s+", " ", first_u or custom_t).strip()[:220],
+                "source_path": fp,
+                "directory": directory,
+                "timestamp": to_iso(mtime),
+                "message_count": user_cnt,
+                "pinned": False,
+                "hidden": False,
+                "is_scheduled": is_sched,
+                "is_subagent": False if is_sched else is_sub,
+                "is_empty": bool(user_cnt == 0 and not best_db and not fb),
+                "forked_from": None,
+                "resume_command": ["pi", "--session", sid],
+            })
+    return out
+
+
 def apply_overrides(sessions, ov):
     deleted = ov.get("deleted") or {}
     archived = ov.get("archived") or {}
@@ -634,6 +718,7 @@ def cmd_index(machine, limit):
         scan_codex(home_dir, machine, limit),
         scan_opencode(home_dir, machine, limit),
         scan_claude(home_dir, machine),
+        scan_pi(home_dir, machine),
     ):
         for s in arr:
             by_key["%s:%s" % (s["agent"], s["id"])] = s
@@ -753,6 +838,21 @@ def detail_jsonl(fp, agent):
                 elif pt == "agent_message":
                     role = "assistant"
                     txt = str(obj["payload"].get("message") or "")
+        elif agent == "pi":
+            if obj.get("type") == "model_change" and not model and obj.get("modelId"):
+                model = str(obj["modelId"])
+            elif obj.get("type") == "message" and isinstance(obj.get("message"), dict):
+                mr = str(obj["message"].get("role") or "").lower()
+                if mr in ("user", "assistant"):
+                    role = mr
+                    c = obj["message"].get("content")
+                    if isinstance(c, str):
+                        txt = c
+                    elif isinstance(c, list):
+                        for b in c:
+                            if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
+                                txt = str(b["text"])
+                                break
         else:
             r = str(obj.get("role") or obj.get("type") or "").lower()
             if r in ("user", "user_input"):
@@ -865,6 +965,205 @@ def update_agy_pbtxt(home_dir, sid, next_title):
         return False
 
 
+def is_safe_sid(sid):
+    s = str(sid or "").strip()
+    return bool(s and s not in (".", "..") and re.match(r"^[A-Za-z0-9._-]+$", s))
+
+
+def is_inside(target, root):
+    if not target or not root:
+        return False
+    rt = os.path.realpath(os.path.abspath(target))
+    rr = os.path.realpath(os.path.abspath(root))
+    return rt.startswith(rr + os.sep)
+
+
+def rm_safe(target, root, removed):
+    if not is_inside(target, root) or not os.path.exists(target):
+        return False
+    try:
+        if os.path.isdir(target) and not os.path.islink(target):
+            import shutil
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            os.remove(target)
+        removed.append(target)
+        return True
+    except Exception:
+        return False
+
+
+def prune_jsonl(fp, drop_fn):
+    if not fp or not os.path.isfile(fp):
+        return False
+    try:
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().split("\n")
+        dropped = 0
+        kept = []
+        for l in lines:
+            tr = l.strip()
+            if tr.startswith("{"):
+                try:
+                    if drop_fn(json.loads(tr)):
+                        dropped += 1
+                        continue
+                except Exception:
+                    pass
+            kept.append(l)
+        if not dropped:
+            return False
+        tmp = "%s.tmp.%d" % (fp, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(kept))
+        os.replace(tmp, fp)
+        return True
+    except Exception:
+        return False
+
+
+def purge_session_on_host(home_dir, ag, sid, source_path=""):
+    removed = []
+    db_rows = 0
+    if not is_safe_sid(sid):
+        return removed, db_rows
+    if ag == "antigravity":
+        root = os.path.join(home_dir, ".gemini", "antigravity-cli")
+        db_p = os.path.join(root, "conversation_summaries.db")
+        if os.path.isfile(db_p):
+            conn = None
+            try:
+                conn = sqlite3.connect(db_p, timeout=3.0)
+                conn.execute("PRAGMA busy_timeout = 3000;")
+                for sql, params in (
+                    ("DELETE FROM conversation_summaries WHERE conversation_id = ?", (sid,)),
+                    ("DELETE FROM conversation_parents WHERE conversation_id = ? OR parent_id = ?", (sid, sid)),
+                    ("DELETE FROM conversations_fts WHERE conversation_id = ?", (sid,)),
+                ):
+                    try:
+                        db_rows += conn.execute(sql, params).rowcount or 0
+                    except Exception:
+                        pass
+                conn.commit()
+            except Exception:
+                pass
+            finally:
+                if conn:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        for rel in (
+            os.path.join("conversations", sid + ".db"),
+            os.path.join("conversations", sid + ".db-wal"),
+            os.path.join("conversations", sid + ".db-shm"),
+            os.path.join("conversations", sid + ".pb"),
+            os.path.join("brain", sid),
+            os.path.join("annotations", sid + ".pbtxt"),
+            os.path.join("presence", sid + ".lock"),
+            os.path.join("implicit", sid + ".pb"),
+        ):
+            rm_safe(os.path.join(root, rel), root, removed)
+    elif ag == "claude":
+        root = os.path.join(home_dir, ".claude")
+        for fp in glob.glob(os.path.join(root, "projects", "*", sid + ".jsonl")):
+            rm_safe(fp, root, removed)
+            rm_safe(fp[:-6], root, removed)
+        if source_path:
+            rm_safe(source_path, root, removed)
+        prune_jsonl(os.path.join(root, "history.jsonl"), lambda o: str(o.get("sessionId") or "").strip() == sid)
+    elif ag == "codex":
+        root = os.path.join(home_dir, ".codex")
+        db_p = os.path.join(root, "state_5.sqlite")
+        rollout = ""
+        if os.path.isfile(db_p):
+            conn = None
+            try:
+                conn = sqlite3.connect(db_p, timeout=3.0)
+                conn.execute("PRAGMA busy_timeout = 3000;")
+                conn.execute("PRAGMA foreign_keys = ON;")
+                try:
+                    row = conn.execute("SELECT rollout_path FROM threads WHERE id = ?", (sid,)).fetchone()
+                    if row and row[0]:
+                        rollout = str(row[0])
+                except Exception:
+                    pass
+                for sql, params in (
+                    ("DELETE FROM thread_dynamic_tools WHERE thread_id = ?", (sid,)),
+                    ("DELETE FROM thread_spawn_edges WHERE parent_thread_id = ? OR child_thread_id = ?", (sid, sid)),
+                    ("DELETE FROM thread_attachments WHERE thread_id = ?", (sid,)),
+                    ("DELETE FROM guardian_review_feedback WHERE thread_id = ?", (sid,)),
+                    ("DELETE FROM thread_read_receipts WHERE thread_id = ?", (sid,)),
+                    ("DELETE FROM session_model_ids WHERE session_id = ?", (sid,)),
+                    ("DELETE FROM threads WHERE id = ?", (sid,)),
+                ):
+                    try:
+                        db_rows += conn.execute(sql, params).rowcount or 0
+                    except Exception:
+                        pass
+                conn.commit()
+            except Exception:
+                pass
+            finally:
+                if conn:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        for cand in (rollout, source_path):
+            if cand:
+                rm_safe(cand, root, removed)
+        prune_jsonl(os.path.join(root, "session_index.jsonl"), lambda o: str(o.get("id") or "").strip() == sid)
+        prune_jsonl(os.path.join(root, "history.jsonl"), lambda o: str(o.get("session_id") or "").strip() == sid)
+    elif ag == "opencode":
+        db_p = os.path.join(home_dir, ".local", "share", "opencode", "opencode.db")
+        if os.path.isfile(db_p):
+            conn = None
+            try:
+                conn = sqlite3.connect(db_p, timeout=3.0)
+                conn.execute("PRAGMA busy_timeout = 3000;")
+                conn.execute("PRAGMA foreign_keys = ON;")
+                for sql, params in (
+                    ("UPDATE automation SET session_id = NULL WHERE session_id = ?", (sid,)),
+                    ("DELETE FROM instruction_entry WHERE session_id = ?", (sid,)),
+                    ("DELETE FROM instruction_state WHERE session_id = ?", (sid,)),
+                    ("DELETE FROM session_inbox WHERE session_id = ?", (sid,)),
+                    ("DELETE FROM blob_ref WHERE session_id = ?", (sid,)),
+                    ("DELETE FROM session_part WHERE session_id = ?", (sid,)),
+                    ("DELETE FROM session_message WHERE session_id = ?", (sid,)),
+                    ("DELETE FROM job WHERE session_id = ? OR child_session_id = ?", (sid, sid)),
+                    ("DELETE FROM blob_v2 WHERE session_id = ?", (sid,)),
+                    ("DELETE FROM event WHERE aggregate_id = ?", (sid,)),
+                    ("DELETE FROM event_sequence WHERE aggregate_id = ?", (sid,)),
+                    ("DELETE FROM session_v2 WHERE id = ?", (sid,)),
+                ):
+                    try:
+                        db_rows += conn.execute(sql, params).rowcount or 0
+                    except Exception:
+                        pass
+                conn.commit()
+            except Exception:
+                pass
+            finally:
+                if conn:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+    elif ag == "pi":
+        root = os.path.join(home_dir, ".pi", "agent", "sessions")
+        targets = set()
+        if source_path and is_inside(source_path, root) and os.path.isfile(source_path):
+            targets.add(source_path)
+        for fp in glob.glob(os.path.join(root, "*", "*.jsonl")):
+            base = os.path.basename(fp)
+            if base == sid + ".jsonl" or base.endswith("_" + sid + ".jsonl"):
+                targets.add(fp)
+        for fp in targets:
+            rm_safe(fp, root, removed)
+    return removed, db_rows
+
+
 def cmd_op(action, json_str):
     home_dir = get_home()
     payload = json.loads(json_str or "{}")
@@ -877,6 +1176,8 @@ def cmd_op(action, json_str):
     now = int(time.time() * 1000)
     trash_batch = os.path.join(get_data_dir(home_dir), "trash", str(now))
     moved = []
+    removed_files = []
+    removed_db_rows = 0
     affected = 0
     native_synced = False
     for it in items:
@@ -938,6 +1239,13 @@ def cmd_op(action, json_str):
             ov["pinned"][key] = True
         elif action == "unpin":
             ov["pinned"][key] = False
+        elif action == "purge":
+            for field in ("titles", "archived", "deleted", "pinned", "deletedMeta"):
+                ov[field].pop(key, None)
+            rf, rd = purge_session_on_host(home_dir, ag, sid, str(it.get("source_path") or ""))
+            removed_files.extend(rf)
+            removed_db_rows += rd
+            native_synced = True
         elif action == "delete":
             ov["deletedMeta"][key] = {
                 "archived": ov["archived"].get(key),
@@ -990,6 +1298,8 @@ def cmd_op(action, json_str):
         "action": action,
         "affected": affected,
         "movedTrashFiles": moved,
+        "removedFiles": removed_files,
+        "removedDbRows": removed_db_rows,
         "nativeSynced": native_synced,
         "nativeLiveApi": False,
     }, ensure_ascii=False))

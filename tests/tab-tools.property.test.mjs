@@ -22,7 +22,12 @@ import {
   isStandaloneGitVisible,
   computeRelativePath,
   resolveTopRightTools,
+  SAFE_CLOSE_KEY,
+  isIdleShellPlaceholder,
+  decideSafeClose,
+  processSafeCloseQueue,
 } from "../overlay/mods/tabs-names/tab-tools.js";
+import { mergeKeys } from "../scripts/install-lib.mjs";
 import {
   GLOBAL_NAV_SPECS,
   computeGlobalNavMode,
@@ -535,4 +540,282 @@ test("TT16 [D1-SIDEBAR-NAV]: left sidebar global nav adapts across rail/compact/
       assert.equal(resolveGlobalNavCommand(it, "right"), it.toggleWideCmd);
     }
   }
+});
+
+// TT17: Space-Guarded Safe Close (closing all tabs/panes/agents NEVER destroys a Space)
+test("TT17 [I-SPACE-GUARD-CLOSE]: decideSafeClose, serialized queue & cross-mod wiring never destroy a Space", async () => {
+  assert.equal(SAFE_CLOSE_KEY, "tabs-names.safeClose");
+
+  const idleZshTerm = {
+    address: "term-zsh",
+    pid: 1001,
+    state: "live",
+    status: null,
+    program: null,
+    foreground: { name: "-zsh", pid: 1001, argv: ["-zsh", "-l"] },
+  };
+  const idleWinRootTerm = {
+    address: "term-pwsh-root",
+    pid: 2001,
+    state: "live",
+    status: null,
+    program: null,
+    foreground: {
+      name: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      pid: 2001,
+      argv: ["powershell.exe", "-NoExit", "-Command", "$global:__hc_prompt = {}"],
+    },
+  };
+  const idlePwshFlagsTerm = {
+    address: "term-pwsh-clean",
+    pid: 2002,
+    state: "live",
+    status: null,
+    program: null,
+    foreground: { name: "pwsh.exe", pid: 2099, argv: ["pwsh.exe", "-NoLogo", "-NoProfile"] },
+  };
+  const busyWinTerm = {
+    address: "term-pwsh-busy",
+    pid: 2003,
+    state: "live",
+    status: null,
+    program: null,
+    foreground: { name: "pwsh.exe", pid: 2999, argv: ["pwsh.exe", "-Command", "npm test"] },
+  };
+  const busyPosixTerm = {
+    address: "term-zsh-busy",
+    pid: 1002,
+    state: "live",
+    status: null,
+    program: null,
+    foreground: { name: "/bin/zsh", pid: 1002, argv: ["/bin/zsh", "-ilc", "sleep 60"] },
+  };
+  const agentTerm = {
+    address: "term-claude",
+    pid: 1003,
+    state: "live",
+    status: "idle",
+    program: { key: "claude", name: "Claude", agent: true },
+    foreground: { name: "claude", pid: 1004, argv: ["claude"] },
+  };
+  const staleStatusTerm = {
+    address: "term-stale",
+    pid: 1005,
+    state: "live",
+    status: "done",
+    program: null,
+    foreground: { name: "zsh", pid: 1005, argv: ["zsh"] },
+  };
+  const allTerms = [
+    idleZshTerm,
+    idleWinRootTerm,
+    idlePwshFlagsTerm,
+    busyWinTerm,
+    busyPosixTerm,
+    agentTerm,
+    staleStatusTerm,
+  ];
+
+  // Missing target -> noop
+  assert.deepEqual(decideSafeClose({ kind: "tab", tabId: "missing", spacesList: [], panesList: [], terminalsList: allTerms }), { action: "noop" });
+  assert.deepEqual(decideSafeClose({ kind: "pane", paneId: "missing", spacesList: [], panesList: [], terminalsList: allTerms }), { action: "noop" });
+
+  // Multi-tab Space -> close-direct
+  const multiSpace = {
+    id: "s-multi",
+    name: "Multi",
+    tabs: [
+      { id: "t1", name: "zsh", named: false, active: true },
+      { id: "t2", name: "Claude", named: false, active: false },
+    ],
+  };
+  const multiPanes = [
+    { pane: "p1", tab: "t1", terminal: "term-zsh" },
+    { pane: "p2", tab: "t2", terminal: "term-claude" },
+  ];
+  assert.deepEqual(
+    decideSafeClose({ kind: "tab", tabId: "t1", spacesList: [multiSpace], panesList: multiPanes, terminalsList: allTerms }),
+    { action: "close-direct", kind: "tab", paneId: "", tabId: "t1", spaceId: "s-multi" },
+  );
+  assert.deepEqual(
+    decideSafeClose({ kind: "pane", paneId: "p2", spacesList: [multiSpace], panesList: multiPanes, terminalsList: allTerms }),
+    { action: "close-direct", kind: "pane", paneId: "p2", tabId: "t2", spaceId: "s-multi" },
+  );
+
+  // Split pane in single-tab Space: closing one pane -> close-direct; closing whole tab -> replace-and-close
+  const splitSpace = { id: "s-split", name: "Split", tabs: [{ id: "ts1", name: "zsh", named: false, active: true }] };
+  const splitPanes = [
+    { pane: "ps1", tab: "ts1", terminal: "term-zsh" },
+    { pane: "ps2", tab: "ts1", terminal: "term-zsh" },
+  ];
+  assert.deepEqual(
+    decideSafeClose({ kind: "pane", paneId: "ps1", spacesList: [splitSpace], panesList: splitPanes, terminalsList: allTerms }),
+    { action: "close-direct", kind: "pane", paneId: "ps1", tabId: "ts1", spaceId: "s-split" },
+  );
+  assert.deepEqual(
+    decideSafeClose({ kind: "tab", tabId: "ts1", spacesList: [splitSpace], panesList: splitPanes, terminalsList: allTerms }),
+    { action: "replace-and-close", kind: "tab", spaceId: "s-split", tabId: "ts1", paneId: "" },
+  );
+
+  // Single-tab Space with clean unnamed idle shell (macOS zsh & Windows PowerShell) -> keep-placeholder
+  for (const [label, termAddr] of [
+    ["macOS zsh", "term-zsh"],
+    ["Windows PowerShell root shell", "term-pwsh-root"],
+    ["Windows pwsh clean flags", "term-pwsh-clean"],
+  ]) {
+    const sp = { id: "s-idle", name: "Workspace A", tabs: [{ id: "ti1", name: "zsh", named: false, active: true }] };
+    const pn = [{ pane: "pi1", tab: "ti1", terminal: termAddr }];
+    assert.equal(isIdleShellPlaceholder(sp.tabs[0], pn, allTerms), true, `${label} must be recognized as idle shell placeholder`);
+    assert.deepEqual(
+      decideSafeClose({ kind: "tab", tabId: "ti1", spacesList: [sp], panesList: pn, terminalsList: allTerms }),
+      { action: "keep-placeholder", spaceId: "s-idle", spaceName: "Workspace A", tabId: "ti1", paneId: "" },
+      `${label} tab close must keep placeholder`,
+    );
+    assert.deepEqual(
+      decideSafeClose({ kind: "pane", paneId: "pi1", spacesList: [sp], panesList: pn, terminalsList: allTerms }),
+      { action: "keep-placeholder", spaceId: "s-idle", spaceName: "Workspace A", tabId: "ti1", paneId: "pi1" },
+      `${label} pane close must keep placeholder`,
+    );
+  }
+
+  // Single-tab Space with Agent, mod tab, named shell, busy command, or stale status -> replace-and-close
+  const replaceCases = [
+    ["agent tab", { id: "tr", name: "Claude", named: false }, [{ pane: "pr", tab: "tr", terminal: "term-claude" }]],
+    ["mod tab", { id: "tr", name: "Git", named: false }, [{ pane: "pr", tab: "tr", mod: "git-panel" }]],
+    ["named shell", { id: "tr", name: "My Shell", named: true }, [{ pane: "pr", tab: "tr", terminal: "term-zsh" }]],
+    ["busy posix shell", { id: "tr", name: "zsh", named: false }, [{ pane: "pr", tab: "tr", terminal: "term-zsh-busy" }]],
+    ["busy win shell", { id: "tr", name: "pwsh", named: false }, [{ pane: "pr", tab: "tr", terminal: "term-pwsh-busy" }]],
+    ["stale status shell", { id: "tr", name: "zsh", named: false }, [{ pane: "pr", tab: "tr", terminal: "term-stale" }]],
+  ];
+  for (const [label, tab, pn] of replaceCases) {
+    const sp = { id: "s-rep", name: "Work", tabs: [tab] };
+    assert.equal(isIdleShellPlaceholder(tab, pn, allTerms), false, `${label} must NOT be treated as idle placeholder`);
+    assert.deepEqual(
+      decideSafeClose({ kind: "tab", tabId: tab.id, spacesList: [sp], panesList: pn, terminalsList: allTerms }),
+      { action: "replace-and-close", kind: "tab", spaceId: "s-rep", tabId: tab.id, paneId: "" },
+      `${label} must replace-and-close`,
+    );
+  }
+
+  // Serialized queue test: closing 2 tabs of a 2-tab Space back-to-back closes 1st directly & replace-and-closes 2nd,
+  // then closing the resulting idle placeholder keeps it without destroying the Space.
+  const liveSpaces = [{
+    id: "s-q",
+    name: "QueueSpace",
+    tabs: [
+      { id: "tq1", name: "Claude", named: false, active: true },
+      { id: "tq2", name: "Named Shell", named: true, active: false },
+    ],
+  }];
+  const livePanes = [
+    { pane: "pq1", tab: "tq1", terminal: "term-claude" },
+    { pane: "pq2", tab: "tq2", terminal: "term-zsh" },
+  ];
+  const liveTerms = [agentTerm, idleZshTerm];
+  const actions = [];
+  const toasts = [];
+  let nextSeq = 1;
+  const runAction = (cmd, args) => {
+    actions.push([cmd, args]);
+    if (cmd === "tab.close") {
+      liveSpaces[0].tabs = liveSpaces[0].tabs.filter((t) => t.id !== args.id);
+      for (let i = livePanes.length - 1; i >= 0; i--) {
+        if (livePanes[i].tab === args.id) livePanes.splice(i, 1);
+      }
+    } else if (cmd === "tab.new") {
+      const newTabId = `t-guard-${nextSeq++}`;
+      liveSpaces[0].tabs.push({ id: newTabId, name: "zsh", named: false, active: true });
+      livePanes.push({ pane: `p-guard-${nextSeq}`, tab: newTabId, terminal: "term-zsh" });
+    }
+  };
+  const queue = [
+    { kind: "tab", tabId: "tq1" },
+    { kind: "tab", tabId: "tq2" },
+  ];
+  await processSafeCloseQueue(queue, {
+    getSpaces: () => liveSpaces,
+    getPanes: () => livePanes,
+    getTerminals: () => liveTerms,
+    runAction,
+    sleep: async () => {},
+    onKeepPlaceholder: (dec) => toasts.push(dec),
+    settleMs: 0,
+    pollIntervalMs: 0,
+  });
+  assert.deepEqual(actions, [
+    ["tab.close", { id: "tq1" }],
+    ["tab.new", { space: "s-q" }],
+    ["tab.close", { id: "tq2" }],
+  ]);
+  assert.equal(liveSpaces[0].tabs.length, 1, "Space must NEVER become empty after back-to-back closes");
+  assert.equal(liveSpaces[0].tabs[0].id, "t-guard-1");
+  assert.equal(toasts.length, 0);
+
+  // Closing the sole clean idle placeholder tab MUST keep it in place and fire keep-placeholder toast
+  await processSafeCloseQueue([{ kind: "tab", tabId: "t-guard-1" }], {
+    getSpaces: () => liveSpaces,
+    getPanes: () => livePanes,
+    getTerminals: () => liveTerms,
+    runAction,
+    sleep: async () => {},
+    onKeepPlaceholder: (dec) => toasts.push(dec),
+    settleMs: 0,
+    pollIntervalMs: 0,
+  });
+  assert.equal(actions.length, 3, "keep-placeholder must issue zero close or tab.new actions");
+  assert.equal(liveSpaces[0].tabs.length, 1);
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].spaceName, "QueueSpace");
+
+  // Replacement failure safety: if tab.new never creates a replacement tab, close MUST abort so Space survives
+  const stuckSpaces = [{ id: "s-stuck", name: "Stuck", tabs: [{ id: "t-only", name: "Git", named: false }] }];
+  const stuckPanes = [{ pane: "p-only", tab: "t-only", mod: "git-panel" }];
+  const stuckActions = [];
+  await processSafeCloseQueue([{ kind: "tab", tabId: "t-only" }], {
+    getSpaces: () => stuckSpaces,
+    getPanes: () => stuckPanes,
+    getTerminals: () => [],
+    runAction: (cmd, args) => stuckActions.push([cmd, args]),
+    sleep: async () => {},
+    pollAttempts: 3,
+    pollIntervalMs: 0,
+    settleMs: 0,
+  });
+  assert.deepEqual(stuckActions, [["tab.new", { space: "s-stuck" }]], "must abort close when replacement tab never appears");
+
+  // Source wiring & keybinding checks
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
+  const overlayKeys = JSON.parse(read("overlay/keys.json"));
+  assert.equal(overlayKeys.global["cmd-w"], "tabs-names.close-tab");
+  assert.equal(overlayKeys.global["cmd-shift-w"], "tabs-names.close-pane");
+
+  const upgraded = mergeKeys(
+    { global: { "cmd-w": "tab.close", "cmd-shift-w": "pane.close", "cmd-t": "my.custom" } },
+    overlayKeys,
+  );
+  assert.equal(upgraded.global["cmd-w"], "tabs-names.close-tab");
+  assert.equal(upgraded.global["cmd-shift-w"], "tabs-names.close-pane");
+  assert.equal(upgraded.global["cmd-t"], "my.custom");
+
+  const tabsMain = read("overlay/mods/tabs-names/main.js");
+  assert.match(tabsMain, /command === "close-tab"/);
+  assert.match(tabsMain, /command === "close-pane"/);
+  assert.match(tabsMain, /enqueueSafeClose\(\{ kind: "tab", tabId: c\.id \}, cx\)/);
+  assert.match(tabsMain, /drainSharedSafeClose\(cx\)/);
+  assert.match(tabsMain, /tabTools\.decideSafeClose/);
+
+  const paneMain = read("overlay/mods/pane-names/main.js");
+  assert.match(paneMain, /ph-x-\$\{pane\}[\s\S]*tabTools\.SAFE_CLOSE_KEY/);
+  assert.ok(!paneMain.includes('"pane.close", { pane }'), "pane-names header close button must not call raw pane.close");
+
+  const menuMain = read("overlay/mods/menu-names/main.js");
+  assert.ok(menuMain.includes('["Close pane", "tabs-names.close-pane", { pane: tg.pane }]'));
+  assert.ok(menuMain.includes('["Close", "tabs-names.close-tab", { id: tg.id }]'));
+  assert.ok(menuMain.includes('["Close", "space.close", { id: tg.id }]'), "explicit Space Close must remain space.close");
+  assert.ok(menuMain.includes('setShared("tabs-names.safeClose"'), "menu-names must route close-tab/close-pane via tabs-names.safeClose");
+
+  const smMain = read("overlay/mods/session-manager/main.js");
+  assert.match(smMain, /emptyPaneIds[\s\S]*setShared\("tabs-names\.safeClose"/);
+  assert.ok(!smMain.includes('if (pane?.pane) run("pane.close"'), "session-manager emptyToClose must not call raw pane.close");
 });

@@ -28,7 +28,8 @@ import {
 
 const HOME = os.homedir();
 const CLAUDE_PARSER_VER = 6;
-const INDEX_PARSER_VER = 5;
+const PI_PARSER_VER = 1;
+const INDEX_PARSER_VER = 6;
 let sqliteMod = null;
 async function getSqlite() {
   if (sqliteMod !== null) return sqliteMod;
@@ -70,17 +71,59 @@ export function computeSourceFingerprint(homeDir = HOME, appHomeDir = "") {
     const ents = fs.readdirSync(claudeDir, { withFileTypes: true });
     let maxMtime = 0;
     let count = 0;
+    let fileCount = 0;
+    let totalSize = 0;
     for (let i = 0; i < ents.length; i++) {
       if (!ents[i].isDirectory()) continue;
       count++;
+      const pDir = path.join(claudeDir, ents[i].name);
       try {
-        const m = fs.statSync(path.join(claudeDir, ents[i].name)).mtimeMs;
+        const m = fs.statSync(pDir).mtimeMs;
         if (m > maxMtime) maxMtime = m;
+        // Parent dir mtime does not change when an existing .jsonl is appended on POSIX.
+        const files = fs.readdirSync(pDir);
+        for (let j = 0; j < files.length; j++) {
+          if (!files[j].endsWith(".jsonl") || files[j].startsWith("agent-")) continue;
+          try {
+            const fst = fs.statSync(path.join(pDir, files[j]));
+            fileCount++;
+            totalSize += fst.size;
+            if (fst.mtimeMs > maxMtime) maxMtime = fst.mtimeMs;
+          } catch {}
+        }
       } catch {}
     }
-    parts.push(`${count}:${Math.floor(maxMtime)}`);
+    parts.push(`${count}:${fileCount}:${Math.floor(maxMtime)}:${totalSize}`);
   } catch {
-    parts.push("0:0");
+    parts.push("0:0:0:0");
+  }
+  const piDir = path.join(homeDir, ".pi/agent/sessions");
+  try {
+    const ents = fs.readdirSync(piDir, { withFileTypes: true });
+    let maxMtime = 0;
+    let fileCount = 0;
+    let totalSize = 0;
+    for (let i = 0; i < ents.length; i++) {
+      if (!ents[i].isDirectory()) continue;
+      const pDir = path.join(piDir, ents[i].name);
+      try {
+        const dm = fs.statSync(pDir).mtimeMs;
+        if (dm > maxMtime) maxMtime = dm;
+        const files = fs.readdirSync(pDir);
+        for (let j = 0; j < files.length; j++) {
+          if (!files[j].endsWith(".jsonl")) continue;
+          try {
+            const fst = fs.statSync(path.join(pDir, files[j]));
+            fileCount++;
+            totalSize += fst.size;
+            if (fst.mtimeMs > maxMtime) maxMtime = fst.mtimeMs;
+          } catch {}
+        }
+      } catch {}
+    }
+    parts.push(`pi:${fileCount}:${Math.floor(maxMtime)}:${totalSize}`);
+  } catch {
+    parts.push("pi:0:0:0");
   }
   return parts.join("|");
 }
@@ -644,11 +687,143 @@ function readClaudeIncremental(homeDir, prevClaudeCache = {}, scheduledIds = nul
   return { sessions, subIds, nextCache };
 }
 
-// O(1) SQLite + incremental Claude subagent detector (replaces 297ms brute-force tree walk -> <10ms!).
+function extractPiMetaFromLines(text) {
+  let id = "";
+  let cwd = "";
+  let customTitle = "";
+  let firstUser = "";
+  let hasRealUser = false;
+  let userCount = 0;
+  const lines = String(text ?? "").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i].trim();
+    if (!l || l.charCodeAt(0) !== 123) continue;
+    let obj;
+    try { obj = JSON.parse(l); } catch { continue; }
+    if (obj.type === "session") {
+      if (!id && obj.id) id = String(obj.id).trim();
+      if (!cwd && obj.cwd) cwd = String(obj.cwd).trim();
+    } else if (obj.type === "session_info" && typeof obj.name === "string" && obj.name.trim()) {
+      customTitle = obj.name.trim();
+    } else if (obj.type === "message" && obj.message?.role === "user") {
+      let txt = "";
+      const c = obj.message.content;
+      if (typeof c === "string") txt = c;
+      else if (Array.isArray(c)) {
+        for (let b = 0; b < c.length; b++) {
+          if (c[b]?.type === "text" && c[b]?.text) { txt = String(c[b].text); break; }
+        }
+      }
+      const tr = txt.trim();
+      if (tr && !tr.startsWith("<") && !isSlashControlCommand(tr)) {
+        hasRealUser = true;
+        userCount++;
+        if (!firstUser) firstUser = tr;
+      }
+    }
+  }
+  return { id, cwd, customTitle, firstUser, hasRealUser, userCount };
+}
+
+function parsePiJsonl(fullPath, size) {
+  try {
+    let text;
+    if (size <= 262144) {
+      text = fs.readFileSync(fullPath, "utf8");
+    } else {
+      const fd = fs.openSync(fullPath, "r");
+      try {
+        const chunk = 98304;
+        const headBuf = Buffer.allocUnsafe(chunk);
+        const tailBuf = Buffer.allocUnsafe(chunk);
+        const hRead = fs.readSync(fd, headBuf, 0, chunk, 0);
+        const tRead = fs.readSync(fd, tailBuf, 0, chunk, Math.max(0, size - chunk));
+        text = headBuf.subarray(0, hRead).toString("utf8") + "\n" + tailBuf.subarray(0, tRead).toString("utf8");
+      } finally {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
+    return extractPiMetaFromLines(text);
+  } catch {
+    return { id: "", cwd: "", customTitle: "", firstUser: "", hasRealUser: false, userCount: 0 };
+  }
+}
+
+function readPiIncremental(homeDir, prevPiCache = {}, scheduledIds = null) {
+  const piDir = path.join(homeDir, ".pi/agent/sessions");
+  const nextCache = {};
+  const subIds = new Set();
+  const sessions = [];
+  if (!fs.existsSync(piDir)) return { sessions, subIds, nextCache };
+
+  let projDirs = [];
+  try { projDirs = fs.readdirSync(piDir, { withFileTypes: true }); } catch { return { sessions, subIds, nextCache }; }
+  for (let i = 0; i < projDirs.length; i++) {
+    const pEnt = projDirs[i];
+    if (!pEnt.isDirectory()) continue;
+    const pDir = path.join(piDir, pEnt.name);
+    let files = [];
+    try { files = fs.readdirSync(pDir, { withFileTypes: true }); } catch { continue; }
+    for (let j = 0; j < files.length; j++) {
+      const fEnt = files[j];
+      if (!fEnt.isFile() || !fEnt.name.endsWith(".jsonl")) continue;
+      const full = path.join(pDir, fEnt.name);
+      let st;
+      try { st = fs.statSync(full); } catch { continue; }
+      const sig = `v${PI_PARSER_VER}:${Math.floor(st.mtimeMs)}:${st.size}`;
+      let rec = prevPiCache[full];
+      if (!rec || rec.sig !== sig) {
+        const parsed = parsePiJsonl(full, st.size);
+        rec = { sig, mtimeMs: st.mtimeMs, ...parsed };
+      }
+      nextCache[full] = rec;
+      const fallbackId = fEnt.name.replace(/\.jsonl$/, "").split("_").pop() || "";
+      const id = rec.id || fallbackId;
+      if (!id) continue;
+      const dir = rec.cwd || homeDir;
+      const dbTitle = cleanSessionTitle(rec.customTitle, "");
+      const fallbackTitle = cleanSessionTitle(rec.firstUser, "");
+      const display = dbTitle || fallbackTitle || id;
+      const isHelper = isAutomatedHelperPrompt(rec.customTitle || rec.firstUser || "");
+      const isEmpty = !rec.hasRealUser && !dbTitle && !fallbackTitle;
+      const isScheduled = isScheduledSession({ id, title: display, original_title: rec.customTitle || rec.firstUser || "" }, scheduledIds);
+      const isSub = Boolean(isEphemeralDir(dir) || isHelper);
+      if (isSub && !isScheduled) subIds.add(id);
+      sessions.push({
+        id,
+        machine: "",
+        agent: "pi",
+        title: display,
+        db_title: dbTitle || fallbackTitle,
+        original_title: rec.customTitle || rec.firstUser || id,
+        preview: (rec.firstUser || rec.customTitle || "").replace(/\s+/g, " ").trim().slice(0, 220),
+        source_path: full,
+        directory: dir,
+        timestamp: new Date(rec.mtimeMs).toISOString(),
+        message_count: rec.userCount || 0,
+        pinned: false,
+        hidden: false,
+        is_scheduled: isScheduled,
+        is_subagent: isScheduled ? false : isSub,
+        is_empty: isEmpty,
+        forked_from: null,
+        resume_command: ["pi", "--session", id],
+      });
+    }
+  }
+  return { sessions, subIds, nextCache };
+}
+
+// O(1) SQLite + incremental Claude/Pi subagent detector (replaces 297ms brute-force tree walk -> <10ms!).
 export async function detectSubagentIds(homeDir = HOME, metaPath = "") {
   let prevClaude = {};
+  let prevPi = {};
   if (metaPath) {
-    try { prevClaude = JSON.parse(fs.readFileSync(metaPath, "utf8"))?.claudeFiles || {}; } catch {}
+    try {
+      const m = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      prevClaude = m?.claudeFiles || {};
+      prevPi = m?.piFiles || {};
+    } catch {}
   }
   const [agy, codex, oc] = await Promise.all([
     readAgySqlite(homeDir, 5000),
@@ -656,7 +831,8 @@ export async function detectSubagentIds(homeDir = HOME, metaPath = "") {
     readOpenCodeSqlite(homeDir, 5000, true),
   ]);
   const claude = readClaudeIncremental(homeDir, prevClaude);
-  const subIds = new Set([...agy.subIds, ...codex.subIds, ...oc.subIds, ...claude.subIds]);
+  const pi = readPiIncremental(homeDir, prevPi);
+  const subIds = new Set([...agy.subIds, ...codex.subIds, ...oc.subIds, ...claude.subIds, ...pi.subIds]);
   return subIds;
 }
 
@@ -710,6 +886,7 @@ export async function collectSessions({
     readOpenCodeSqlite(homeDir, max, true, scheduledIds),
   ]);
   const claude = readClaudeIncremental(homeDir, prevMeta?.claudeFiles || {}, scheduledIds);
+  const pi = readPiIncremental(homeDir, prevMeta?.piFiles || {}, scheduledIds);
 
   const byKey = new Map();
   const mergeList = (arr) => {
@@ -723,6 +900,7 @@ export async function collectSessions({
   mergeList(codex.sessions);
   mergeList(oc.sessions);
   mergeList(claude.sessions);
+  mergeList(pi.sessions);
 
   let overrides = null;
   if (appHomeDir) {
@@ -736,7 +914,7 @@ export async function collectSessions({
     try {
       fs.mkdirSync(path.dirname(metaPath), { recursive: true });
       const tmpMeta = `${metaPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
-      fs.writeFileSync(tmpMeta, JSON.stringify({ v: 2, parserVer: INDEX_PARSER_VER, fp, includeHidden: Boolean(includeHidden), claudeFiles: claude.nextCache }), "utf8");
+      fs.writeFileSync(tmpMeta, JSON.stringify({ v: 2, parserVer: INDEX_PARSER_VER, fp, includeHidden: Boolean(includeHidden), claudeFiles: claude.nextCache, piFiles: pi.nextCache }), "utf8");
       fs.renameSync(tmpMeta, metaPath);
     } catch {}
   }

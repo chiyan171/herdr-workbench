@@ -211,6 +211,344 @@ function writeJsonAtomic(file, obj) {
   fs.renameSync(tmp, file);
 }
 
+export function isSafeSessionId(id) {
+  const s = String(id ?? "").trim();
+  return Boolean(s && s !== "." && s !== ".." && /^[A-Za-z0-9._-]+$/.test(s));
+}
+
+function isPathInside(targetPath, rootDir) {
+  if (!targetPath || !rootDir) return false;
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedRoot = path.resolve(rootDir);
+  return resolvedTarget.startsWith(resolvedRoot + path.sep);
+}
+
+function removePathSafe(targetPath, rootDir, removedFiles) {
+  if (!targetPath || !isPathInside(targetPath, rootDir) || !fs.existsSync(targetPath)) return false;
+  try {
+    fs.rmSync(targetPath, { recursive: true, force: true });
+    removedFiles.push(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pruneJsonlLines(filePath, shouldDrop) {
+  if (!filePath || !fs.existsSync(filePath)) return false;
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const lines = raw.split("\n");
+    let dropped = 0;
+    const kept = [];
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const tr = l.trim();
+      if (tr && tr.charCodeAt(0) === 123) {
+        try {
+          if (shouldDrop(JSON.parse(tr))) { dropped++; continue; }
+        } catch {}
+      }
+      kept.push(l);
+    }
+    if (!dropped) return false;
+    const tmp = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
+    fs.writeFileSync(tmp, kept.join("\n"), "utf8");
+    fs.renameSync(tmp, filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findAllClaudeJsonls(homeDir, id) {
+  const root = path.join(homeDir, ".claude/projects");
+  const out = [];
+  if (!fs.existsSync(root)) return out;
+  try {
+    for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const cand = path.join(root, ent.name, `${id}.jsonl`);
+      if (fs.existsSync(cand)) out.push(cand);
+    }
+  } catch {}
+  return out;
+}
+
+function findPiJsonls(homeDir, id, sourcePath = "") {
+  const root = path.join(homeDir, ".pi/agent/sessions");
+  const found = new Set();
+  if (sourcePath && isPathInside(sourcePath, root) && fs.existsSync(sourcePath)) found.add(path.resolve(sourcePath));
+  if (!fs.existsSync(root)) return [...found];
+  try {
+    for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const pDir = path.join(root, ent.name);
+      let files = [];
+      try { files = fs.readdirSync(pDir); } catch { continue; }
+      for (const f of files) {
+        if (!f.endsWith(".jsonl")) continue;
+        const full = path.join(pDir, f);
+        if (f === `${id}.jsonl` || f.endsWith(`_${id}.jsonl`)) {
+          found.add(path.resolve(full));
+          continue;
+        }
+        // Fallback: inspect first line session header if filename differs from session id
+        try {
+          const fd = fs.openSync(full, "r");
+          try {
+            const buf = Buffer.allocUnsafe(512);
+            const n = fs.readSync(fd, buf, 0, buf.length, 0);
+            const firstLine = buf.subarray(0, n).toString("utf8").split("\n")[0];
+            if (firstLine && firstLine.includes(id)) {
+              const obj = JSON.parse(firstLine);
+              if (obj?.type === "session" && String(obj.id || "").trim() === id) found.add(path.resolve(full));
+            }
+          } finally {
+            try { fs.closeSync(fd); } catch {}
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+  return [...found];
+}
+
+async function runSqliteTx(dbPath, fn) {
+  if (!fs.existsSync(dbPath)) return 0;
+  const sqlite = await getSqlite();
+  if (!sqlite) return 0;
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath);
+    db.exec("PRAGMA busy_timeout = 3000;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("BEGIN;");
+    try {
+      const count = fn(db);
+      db.exec("COMMIT;");
+      return count;
+    } catch (e) {
+      try { db.exec("ROLLBACK;"); } catch {}
+      throw e;
+    }
+  } catch {
+    return 0;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
+export function cleanWorkbenchMetadataForSession(dataDir, { machine = "", agent, id }) {
+  if (!dataDir || !agent || !id) return;
+  const normAgent = String(agent).toLowerCase();
+  const key = sessionItemKey({ machine, agent: normAgent, id });
+  const localKey = sessionItemKey({ agent: normAgent, id });
+
+  // 1. space-homes.json
+  const homesPath = path.join(dataDir, "space-homes.json");
+  if (fs.existsSync(homesPath)) {
+    const sh = readJson(homesPath, null);
+    if (sh && typeof sh === "object") {
+      let changed = false;
+      if (sh.homes && Object.prototype.hasOwnProperty.call(sh.homes, key)) { delete sh.homes[key]; changed = true; }
+      if (sh.links && typeof sh.links === "object") {
+        for (const [addr, v] of Object.entries(sh.links)) {
+          if (v?.key === key) { delete sh.links[addr]; changed = true; }
+        }
+      }
+      if (changed) writeJsonAtomic(homesPath, sh);
+    }
+  }
+
+  // 2. space-origins.json
+  const originsPath = path.join(dataDir, "space-origins.json");
+  if (fs.existsSync(originsPath)) {
+    const so = readJson(originsPath, null);
+    if (so?.origins && Object.prototype.hasOwnProperty.call(so.origins, key)) {
+      delete so.origins[key];
+      writeJsonAtomic(originsPath, so);
+    }
+  }
+
+  // 3. overrides.json (local only — remote overrides live on remote host)
+  if (!machine) {
+    const ovPath = path.join(dataDir, "overrides.json");
+    if (fs.existsSync(ovPath)) {
+      const ov = readJson(ovPath, null);
+      if (ov && typeof ov === "object") {
+        let changed = false;
+        for (const field of ["titles", "archived", "deleted", "pinned", "deletedMeta"]) {
+          if (ov[field] && Object.prototype.hasOwnProperty.call(ov[field], localKey)) {
+            delete ov[field][localKey];
+            changed = true;
+          }
+        }
+        if (changed) writeJsonAtomic(ovPath, ov);
+      }
+    }
+  }
+
+  // 4. suspended.json
+  const suspPath = path.join(dataDir, "suspended.json");
+  if (fs.existsSync(suspPath)) {
+    const ss = readJson(suspPath, null);
+    const snap = ss?.byMachine?.[machine || ""];
+    if (snap && Array.isArray(snap.entries)) {
+      const nextEntries = snap.entries.filter((e) => !(String(e?.sessionId || "") === id && String(e?.agent || "").toLowerCase() === normAgent));
+      if (nextEntries.length !== snap.entries.length) {
+        if (nextEntries.length) snap.entries = nextEntries;
+        else delete ss.byMachine[machine || ""];
+        writeJsonAtomic(suspPath, ss);
+      }
+    }
+  }
+
+  // 5. cache.json or cache-remote-<machine>.json + index-meta.json
+  if (machine) {
+    const rf = path.join(dataDir, `cache-remote-${String(machine).replace(/[^A-Za-z0-9._-]+/g, "_")}.json`);
+    if (fs.existsSync(rf)) {
+      const rj = readJson(rf, null);
+      if (Array.isArray(rj?.sessions)) {
+        const next = rj.sessions.filter((s) => !(String(s?.id || "") === id && String(s?.agent || "").toLowerCase() === normAgent));
+        if (next.length !== rj.sessions.length) {
+          rj.sessions = next;
+          writeJsonAtomic(rf, rj);
+        }
+      }
+    }
+  } else {
+    const metaPath = path.join(dataDir, "index-meta.json");
+    if (fs.existsSync(metaPath)) {
+      const meta = readJson(metaPath, {});
+      meta.fp = "";
+      writeJsonAtomic(metaPath, meta);
+    }
+    const cachePath = path.join(dataDir, "cache.json");
+    if (fs.existsSync(cachePath)) {
+      const cached = readJson(cachePath, null);
+      if (cached && typeof cached === "object") {
+        cached.ts = 0;
+        if (Array.isArray(cached.sessions)) {
+          cached.sessions = cached.sessions.filter((s) => !(String(s?.id || "") === id && String(s?.agent || "").toLowerCase() === normAgent));
+        }
+        writeJsonAtomic(cachePath, cached);
+      }
+    }
+  }
+}
+
+/**
+ * Permanently delete a session from local disk & CLI SQLite stores (irreversible).
+ * Strictly validates `id` and confines every filesystem removal to its CLI root directory.
+ */
+export async function purgeLocalSession({ homeDir = os.homedir(), dataDir = "", agent, id, sourcePath = "" } = {}) {
+  const normAgent = String(agent ?? "").trim().toLowerCase();
+  const sid = String(id ?? "").trim();
+  if (!normAgent || !isSafeSessionId(sid)) {
+    return { ok: false, reason: "无效的会话类型或 ID，已拒绝删除" };
+  }
+  const removedFiles = [];
+  let removedDbRows = 0;
+
+  if (normAgent === "antigravity") {
+    const agyRoot = path.join(homeDir, ".gemini/antigravity-cli");
+    removedDbRows += await runSqliteTx(path.join(agyRoot, "conversation_summaries.db"), (db) => {
+      let n = 0;
+      for (const [sql, params] of [
+        ["DELETE FROM conversation_summaries WHERE conversation_id = ?", [sid]],
+        ["DELETE FROM conversation_parents WHERE conversation_id = ? OR parent_id = ?", [sid, sid]],
+        ["DELETE FROM conversations_fts WHERE conversation_id = ?", [sid]],
+      ]) {
+        try { n += Number(db.prepare(sql).run(...params)?.changes) || 0; } catch {}
+      }
+      return n;
+    });
+    for (const rel of [
+      `conversations/${sid}.db`,
+      `conversations/${sid}.db-wal`,
+      `conversations/${sid}.db-shm`,
+      `conversations/${sid}.pb`,
+      `brain/${sid}`,
+      `annotations/${sid}.pbtxt`,
+      `presence/${sid}.lock`,
+      `implicit/${sid}.pb`,
+    ]) {
+      removePathSafe(path.join(agyRoot, rel), agyRoot, removedFiles);
+    }
+  } else if (normAgent === "claude") {
+    const claudeRoot = path.join(homeDir, ".claude");
+    for (const fp of findAllClaudeJsonls(homeDir, sid)) {
+      removePathSafe(fp, claudeRoot, removedFiles);
+      removePathSafe(fp.slice(0, -6), claudeRoot, removedFiles);
+    }
+    if (sourcePath && isPathInside(sourcePath, claudeRoot)) {
+      removePathSafe(sourcePath, claudeRoot, removedFiles);
+    }
+    pruneJsonlLines(path.join(claudeRoot, "history.jsonl"), (o) => String(o?.sessionId || "").trim() === sid);
+  } else if (normAgent === "codex") {
+    const codexRoot = path.join(homeDir, ".codex");
+    const dbPath = path.join(codexRoot, "state_5.sqlite");
+    let rolloutPath = "";
+    removedDbRows += await runSqliteTx(dbPath, (db) => {
+      try {
+        const row = db.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(sid);
+        if (row?.rollout_path) rolloutPath = String(row.rollout_path);
+      } catch {}
+      let n = 0;
+      for (const [sql, params] of [
+        ["DELETE FROM thread_dynamic_tools WHERE thread_id = ?", [sid]],
+        ["DELETE FROM thread_spawn_edges WHERE parent_thread_id = ? OR child_thread_id = ?", [sid, sid]],
+        ["DELETE FROM thread_attachments WHERE thread_id = ?", [sid]],
+        ["DELETE FROM guardian_review_feedback WHERE thread_id = ?", [sid]],
+        ["DELETE FROM thread_read_receipts WHERE thread_id = ?", [sid]],
+        ["DELETE FROM session_model_ids WHERE session_id = ?", [sid]],
+        ["DELETE FROM threads WHERE id = ?", [sid]],
+      ]) {
+        try { n += Number(db.prepare(sql).run(...params)?.changes) || 0; } catch {}
+      }
+      return n;
+    });
+    for (const cand of [rolloutPath, sourcePath]) {
+      if (cand && isPathInside(cand, codexRoot)) removePathSafe(cand, codexRoot, removedFiles);
+    }
+    pruneJsonlLines(path.join(codexRoot, "session_index.jsonl"), (o) => String(o?.id || "").trim() === sid);
+    pruneJsonlLines(path.join(codexRoot, "history.jsonl"), (o) => String(o?.session_id || "").trim() === sid);
+  } else if (normAgent === "opencode") {
+    const ocDb = path.join(homeDir, ".local/share/opencode/opencode.db");
+    removedDbRows += await runSqliteTx(ocDb, (db) => {
+      let n = 0;
+      for (const [sql, params] of [
+        ["UPDATE automation SET session_id = NULL WHERE session_id = ?", [sid]],
+        ["DELETE FROM instruction_entry WHERE session_id = ?", [sid]],
+        ["DELETE FROM instruction_state WHERE session_id = ?", [sid]],
+        ["DELETE FROM session_inbox WHERE session_id = ?", [sid]],
+        ["DELETE FROM blob_ref WHERE session_id = ?", [sid]],
+        ["DELETE FROM session_part WHERE session_id = ?", [sid]],
+        ["DELETE FROM session_message WHERE session_id = ?", [sid]],
+        ["DELETE FROM job WHERE session_id = ? OR child_session_id = ?", [sid, sid]],
+        ["DELETE FROM blob_v2 WHERE session_id = ?", [sid]],
+        ["DELETE FROM event WHERE aggregate_id = ?", [sid]],
+        ["DELETE FROM event_sequence WHERE aggregate_id = ?", [sid]],
+        ["DELETE FROM session_v2 WHERE id = ?", [sid]],
+      ]) {
+        try { n += Number(db.prepare(sql).run(...params)?.changes) || 0; } catch {}
+      }
+      return n;
+    });
+  } else if (normAgent === "pi") {
+    const piRoot = path.join(homeDir, ".pi/agent/sessions");
+    for (const fp of findPiJsonls(homeDir, sid, sourcePath)) {
+      removePathSafe(fp, piRoot, removedFiles);
+    }
+  }
+
+  if (dataDir) {
+    cleanWorkbenchMetadataForSession(dataDir, { machine: "", agent: normAgent, id: sid });
+  }
+  return { ok: true, agent: normAgent, id: sid, removedFiles, removedDbRows };
+}
+
 function findClaudeJsonl(homeDir, id) {
   const root = path.join(homeDir, ".claude/projects");
   if (!fs.existsSync(root)) return null;
@@ -531,6 +869,15 @@ export async function applySessionOp({
   if (action === "prune") {
     const pruned = pruneTrashDir(trashBase, { now });
     return { ok: true, action: "prune", ...pruned };
+  }
+  if (action === "purge") {
+    const dataDir = path.dirname(overridesPath);
+    const purged = [];
+    for (const item of items) {
+      if (!item?.id || !item?.agent) continue;
+      purged.push(await purgeLocalSession({ homeDir, dataDir, agent: item.agent, id: item.id, sourcePath: item.source_path || "" }));
+    }
+    return { ok: purged.every((r) => r.ok), action: "purge", affected: purged.length, results: purged };
   }
 
   writeJsonAtomic(overridesPath, ov);

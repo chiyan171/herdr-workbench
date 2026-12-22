@@ -118,6 +118,37 @@ export function enqueueItem(store, addr, text, now = Date.now()) {
   return item;
 }
 
+export function enqueueItemFront(store, addr, text, now = Date.now()) {
+  const clean = String(text ?? "").trim();
+  if (!addr || !clean) return null;
+  const entry = ensureEntry(store, addr);
+  const existing = entry.items.find((x) => String(x?.text ?? "").trim() === clean);
+  if (existing) {
+    return { item: existing, duplicate: true };
+  }
+  const item = {
+    id: `q-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    text: clean,
+    createdAt: now,
+  };
+  entry.items.unshift(item);
+  entry.lastError = null;
+  return { item, duplicate: false };
+}
+
+const DEFAULT_COMPACT_RE = /^\/(?:compact|compress)(?:\s+[\s\S]*)?$/i;
+
+export function hasQueuedCompact(store, addr, predicate = null) {
+  const entry = store?.byTerminal?.[addr];
+  if (!entry) return false;
+  const match = typeof predicate === "function"
+    ? predicate
+    : (text) => typeof text === "string" && DEFAULT_COMPACT_RE.test(text.trim());
+  if (Array.isArray(entry.items) && entry.items.some((x) => match(x?.text))) return true;
+  if (entry.inFlight && entry.inFlightItem && match(entry.inFlightItem.text)) return true;
+  return false;
+}
+
 export function removeItem(store, addr, itemId) {
   const entry = store.byTerminal[addr];
   if (!entry) return false;

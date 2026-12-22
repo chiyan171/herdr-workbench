@@ -29,6 +29,13 @@ export const WIDE_KIND_TO_PANEL = {
 };
 export const PENDING_CREATE_MS = 1200;
 export const PENDING_CLAIM_MS = 10000;
+export const SAFE_CLOSE_KEY = "tabs-names.safeClose";
+
+const IDLE_SHELL_NAMES = new Set([
+  "zsh", "bash", "sh", "fish", "dash", "csh", "tcsh", "ksh", "nu",
+  "pwsh", "powershell", "cmd", "login",
+]);
+const WIN_SHELL_NAMES = new Set(["powershell", "pwsh", "cmd"]);
 
 export const isHtml = (p) => /\.html?$/i.test(String(p ?? ""));
 
@@ -361,4 +368,138 @@ export function resolveTopRightTools({
   if (list.includes("files")) tools.push("files");
   if (list.includes("changes")) tools.push(git ? "git" : "changes");
   return tools;
+}
+
+export function isIdleShellPlaceholder(tab, tabPanes, terminalsList) {
+  if (!tab || tab.named) return false;
+  if (!Array.isArray(tabPanes) || tabPanes.length !== 1) return false;
+  const pane = tabPanes[0];
+  if (!pane || pane.mod || !pane.terminal || pane.program?.agent) return false;
+  const terms = Array.isArray(terminalsList) ? terminalsList : [];
+  const term = terms.find((t) => t && (t.address === pane.terminal || t.id === pane.terminal));
+  if (!term || term.state !== "live" || term.status || term.program?.agent) return false;
+  const fg = term.foreground;
+  const name = String(fg?.name || "")
+    .split(/[\\/]/)
+    .pop()
+    .replace(/^-/, "")
+    .replace(/\.exe$/i, "")
+    .toLowerCase();
+  if (!IDLE_SHELL_NAMES.has(name)) return false;
+  const args = Array.isArray(fg?.argv) ? fg.argv.slice(1).map(String) : [];
+  if (WIN_SHELL_NAMES.has(name)) {
+    const sameRootShell = Boolean(fg?.pid && term?.pid && fg.pid === term.pid);
+    if (!sameRootShell && !args.every((arg) => /^-(?:noexit|nologo|noprofile|sta|mta)$/i.test(arg))) return false;
+  } else {
+    if (!args.every((arg) => /^(?:-[ilf]+|--(?:login|interactive))$/.test(arg))) return false;
+  }
+  return true;
+}
+
+export function decideSafeClose({
+  kind = "tab",
+  tabId = "",
+  paneId = "",
+  spacesList = [],
+  panesList = [],
+  terminalsList = [],
+} = {}) {
+  const sList = Array.isArray(spacesList) ? spacesList : [];
+  const pList = Array.isArray(panesList) ? panesList : [];
+  const tList = Array.isArray(terminalsList) ? terminalsList : [];
+  const mode = kind === "pane" ? "pane" : "tab";
+  const pane = mode === "pane" && paneId ? (pList.find((p) => p?.pane === paneId) ?? null) : null;
+  if (mode === "pane" && !pane) return { action: "noop" };
+  const resolvedTabId = mode === "pane" ? (pane?.tab || tabId || "") : (tabId || "");
+  if (!resolvedTabId) return { action: "noop" };
+  const space = sList.find((s) => Array.isArray(s?.tabs) && s.tabs.some((t) => t?.id === resolvedTabId)) ?? null;
+  if (!space) return { action: "noop" };
+  const spTabs = space.tabs ?? [];
+  const tab = spTabs.find((t) => t?.id === resolvedTabId) ?? null;
+  if (!tab) return { action: "noop" };
+  const tabPanes = pList.filter((p) => p?.tab === resolvedTabId);
+  if (mode === "pane" && tabPanes.length > 1) {
+    return { action: "close-direct", kind: "pane", paneId: pane.pane, tabId: resolvedTabId, spaceId: space.id };
+  }
+  if (spTabs.length > 1) {
+    return { action: "close-direct", kind: mode, paneId: mode === "pane" ? pane.pane : paneId, tabId: resolvedTabId, spaceId: space.id };
+  }
+  if (isIdleShellPlaceholder(tab, tabPanes, tList)) {
+    return {
+      action: "keep-placeholder",
+      spaceId: space.id,
+      spaceName: space.name || "",
+      tabId: resolvedTabId,
+      paneId: mode === "pane" ? pane.pane : paneId,
+    };
+  }
+  return {
+    action: "replace-and-close",
+    kind: mode,
+    spaceId: space.id,
+    tabId: resolvedTabId,
+    paneId: mode === "pane" ? pane.pane : paneId,
+  };
+}
+
+export async function processSafeCloseQueue(queue, {
+  getSpaces,
+  getPanes,
+  getTerminals,
+  runAction,
+  sleep,
+  onKeepPlaceholder = null,
+  onBeforeReplace = null,
+  onAfterReplace = null,
+  decide = decideSafeClose,
+  pollAttempts = 18,
+  pollIntervalMs = 60,
+  settleMs = 30,
+} = {}) {
+  while (queue.length > 0) {
+    const item = queue.shift();
+    if (!item || typeof item !== "object") continue;
+    const dec = decide({
+      kind: item.kind,
+      tabId: item.tabId,
+      paneId: item.paneId,
+      spacesList: getSpaces?.() ?? [],
+      panesList: getPanes?.() ?? [],
+      terminalsList: getTerminals?.() ?? [],
+    });
+    if (!dec || dec.action === "noop") continue;
+    if (dec.action === "close-direct") {
+      runAction(
+        dec.kind === "pane" ? "pane.close" : "tab.close",
+        dec.kind === "pane" ? { pane: dec.paneId } : { id: dec.tabId },
+      );
+      if (settleMs > 0) await sleep(settleMs);
+      continue;
+    }
+    if (dec.action === "keep-placeholder") {
+      onKeepPlaceholder?.(dec);
+      continue;
+    }
+    if (dec.action === "replace-and-close") {
+      onBeforeReplace?.(dec);
+      runAction("tab.new", { space: dec.spaceId });
+      let replaced = false;
+      for (let i = 0; i < pollAttempts; i++) {
+        await sleep(pollIntervalMs);
+        const spNow = (getSpaces?.() ?? []).find((s) => s?.id === dec.spaceId);
+        if ((spNow?.tabs ?? []).some((t) => t?.id && t.id !== dec.tabId)) {
+          replaced = true;
+          break;
+        }
+      }
+      if (replaced) {
+        runAction(
+          dec.kind === "pane" ? "pane.close" : "tab.close",
+          dec.kind === "pane" ? { pane: dec.paneId } : { id: dec.tabId },
+        );
+        onAfterReplace?.(dec);
+        if (queue.length > 0 && settleMs > 0) await sleep(settleMs);
+      }
+    }
+  }
 }

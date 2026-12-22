@@ -509,11 +509,23 @@ export function detectUnsentDraftHeuristic(agent, screenText = "") {
  * Strictly conservative: returns false if ANY non-placeholder user prompt appears above the active input box.
  */
 export function detectBrandNewEmptyAgent(agent, screenText = "", termInfo = null) {
-  const turnCount = Number(termInfo?.turn);
-  if (Number.isFinite(turnCount) && turnCount === 0) return true;
   const clean = stripAnsiCodes(screenText || "");
-  if (!clean) return false;
-  const lines = clean.split("\n").map((l) => l.trim()).filter(Boolean);
+  const lines = clean ? clean.split("\n").map((l) => l.trim()).filter(Boolean) : [];
+  const joined = lines.join("\n");
+  // Resumed sessions start with Herdr turn === 0 even when loaded with huge conversation history!
+  const resumed = Boolean(
+    parseSessionFromArgv(termInfo?.foreground?.argv)?.sessionId
+    || parseSessionFromArgv(termInfo?.argv)?.sessionId,
+  );
+  const turnCount = Number(termInfo?.turn);
+  if (Number.isFinite(turnCount) && turnCount === 0 && !resumed) {
+    // Still guard against a non-empty screen showing active history or non-zero cost/context.
+    const hasNonZeroHistory = /\bCost\s+\$(?:[1-9]\d*|0\.(?:0*[1-9]))/i.test(joined)
+      || /\bContext\b[^\n]*\b[1-9]\d*%\s*\(/i.test(joined)
+      || /\bctx\s+[1-9]\d*(?:\.\d+)?%/i.test(joined)
+      || /(?:^|\s)[1-9]\d*(?:\.\d+)?%\/[0-9.]+[kKmM]\b/.test(joined);
+    if (!hasNonZeroHistory) return true;
+  }
   if (!lines.length) return false;
 
   // Find the bottom-most active prompt line; if any earlier non-placeholder prompt exists above it, NOT empty!
@@ -536,7 +548,6 @@ export function detectBrandNewEmptyAgent(agent, screenText = "", termInfo = null
     }
   }
 
-  const joined = lines.join("\n");
   if (agent === "claude") {
     // Claude Code brand-new screen: `Context ... 0% (0/1.0M)` or `Cost $0.0000` / `$0.00  0s`
     return /Context\b[^\n]*\b0%\s*\(0\//i.test(joined)
@@ -549,7 +560,10 @@ export function detectBrandNewEmptyAgent(agent, screenText = "", termInfo = null
     return /\bctx\s+0(?:\.0)?%/i.test(joined) && /\bREADY\b/.test(joined);
   }
   if (agent === "pi") {
-    return /\b0(?:\.0)?%/.test(joined) && !/messages?\s*:\s*[1-9]/i.test(joined);
+    // Pi does not use `>`/`❯` prefixes for user messages, and status bars can display `0.0%` quota!
+    // Never classify a multi-turn Pi terminal as empty, and require Pi's actual `0.0%/<ctx>` indicator.
+    if (resumed || (Number.isFinite(turnCount) && turnCount > 0)) return false;
+    return /(?:^|\s)0(?:\.0)?%\/[0-9.]+[kKmM]\b/.test(joined) && !/messages?\s*:\s*[1-9]/i.test(joined);
   }
   return false;
 }

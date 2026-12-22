@@ -4,7 +4,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, ScrollHandle } from "gpui-base";
 // names: appHome, readTextFile, focused, nextCommand and notify serve the Editor button and the key commands.
-import { appHome, readTextFile, focused, nextCommand, spaces, panes, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
+import { appHome, readTextFile, focused, nextCommand, notify, spaces, panes, terminals, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 // names: made-up tab names while shared `names.hidden` is on.
 import * as alias from "./alias.js";
@@ -73,64 +73,157 @@ export default class Tabs extends View {
     this._dockPersistToken = null;
     this.lastReturnTab = new Map();
     this.pendingTools = new Map();
+    this._safeCloseQueue = [];
+    this._safeClosing = false;
+    this._lastPlaceholderToastAt = 0;
+    this._safeCloseDrainScheduled = false;
     // names: Hide Names can also be installed without File Editor.
-    if (!checking()) cx.spawn(async cx => {
-      for (;;) {
-        const command = await nextCommand();
-        try {
-          if (command === "toggle-dock") {
-            this.toggleRightDock(cx);
-          } else if (command === "toggle-files") {
-            this.togglePanel("files", cx);
-          } else if (command === "toggle-git") {
-            this.togglePanel("git", cx);
-          } else if (command === "toggle-git-tab" || command === "open-git-tab") {
-            this.openToolTab("git", command === "open-git-tab" ? "open" : "toggle", cx);
-          } else if (command === "toggle-sessions") {
-            this.togglePanel("sessions", cx);
-          } else if (command === "toggle-sidebar-sessions") {
-            this.toggleSidebarPanel("sessions", cx);
-          } else if (command === "toggle-sessions-tab" || command === "open-sessions-tab") {
-            this.openToolTab("sessions", command === "open-sessions-tab" ? "open" : "toggle", cx);
-          } else if (command === "toggle-prompts") {
-            this.togglePanel("prompts", cx);
-          } else if (command === "toggle-sidebar-prompts") {
-            this.toggleSidebarPanel("prompts", cx);
-          } else if (command === "toggle-prompts-tab" || command === "open-prompts-tab") {
-            this.openToolTab("prompts", command === "open-prompts-tab" ? "open" : "toggle", cx);
-          } else if (command === "toggle-scheduler") {
-            this.togglePanel("scheduler", cx);
-          } else if (command === "toggle-sidebar-scheduler") {
-            this.toggleSidebarPanel("scheduler", cx);
-          } else if (command === "toggle-scheduler-tab" || command === "open-scheduler-tab") {
-            this.openToolTab("scheduler", command === "open-scheduler-tab" ? "open" : "toggle", cx);
-          } else if (command === "toggle-browser") {
-            this.togglePanel("browser", cx);
-          } else if (command === "toggle-browser-tab" || command === "open-browser-tab") {
-            this.openToolTab("browser", command === "open-browser-tab" ? "open" : "toggle", cx);
-          } else if (command === "dock-git" || command === "dock-sessions" || command === "dock-prompts" || command === "dock-scheduler" || command === "dock-browser") {
-            this.dockToolToSidebar(command.slice(5), cx);
-          } else if (command === "dock-files") {
-            this.dockToolToSidebar("editor", cx);
-          } else if (command === "open-files-wide") {
-            const sp = spaces().find(p => p.active);
-            if (sp) {
-              const curW = shared("file-editor.wideTree");
-              setShared("file-editor.wideTree", { ...(curW && typeof curW === "object" ? curW : {}), [sp.id]: true });
-              const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
-              if (shownPanel(panel, body)) this.hidePanelForWide(cx);
-              if (findNode(root, "wide-files-panel")) {
-                run("layout.select", { stack: "wide-files-body", child: "wide-files" });
-                run("layout.show", { id: "wide-files-panel" });
+    if (!checking()) {
+      cx.timer.every(120, (cx) => this.drainSharedSafeClose(cx));
+      cx.spawn(async cx => {
+        for (;;) {
+          const command = await nextCommand();
+          try {
+            if (command === "close-tab") {
+              const sp = spaces().find(p => p.active);
+              const tabId = (sp?.tabs ?? []).find(t => t.active)?.id ?? focused()?.tab ?? "";
+              if (tabId) this.enqueueSafeClose({ kind: "tab", tabId }, cx);
+            } else if (command === "close-pane") {
+              const paneId = focused()?.pane ?? "";
+              if (paneId) this.enqueueSafeClose({ kind: "pane", paneId }, cx);
+            } else if (command === "toggle-dock") {
+              this.toggleRightDock(cx);
+            } else if (command === "toggle-files") {
+              this.togglePanel("files", cx);
+            } else if (command === "toggle-git") {
+              this.togglePanel("git", cx);
+            } else if (command === "toggle-git-tab" || command === "open-git-tab") {
+              this.openToolTab("git", command === "open-git-tab" ? "open" : "toggle", cx);
+            } else if (command === "toggle-sessions") {
+              this.togglePanel("sessions", cx);
+            } else if (command === "toggle-sidebar-sessions") {
+              this.toggleSidebarPanel("sessions", cx);
+            } else if (command === "toggle-sessions-tab" || command === "open-sessions-tab") {
+              this.openToolTab("sessions", command === "open-sessions-tab" ? "open" : "toggle", cx);
+            } else if (command === "toggle-prompts") {
+              this.togglePanel("prompts", cx);
+            } else if (command === "toggle-sidebar-prompts") {
+              this.toggleSidebarPanel("prompts", cx);
+            } else if (command === "toggle-prompts-tab" || command === "open-prompts-tab") {
+              this.openToolTab("prompts", command === "open-prompts-tab" ? "open" : "toggle", cx);
+            } else if (command === "toggle-scheduler") {
+              this.togglePanel("scheduler", cx);
+            } else if (command === "toggle-sidebar-scheduler") {
+              this.toggleSidebarPanel("scheduler", cx);
+            } else if (command === "toggle-scheduler-tab" || command === "open-scheduler-tab") {
+              this.openToolTab("scheduler", command === "open-scheduler-tab" ? "open" : "toggle", cx);
+            } else if (command === "toggle-browser") {
+              this.togglePanel("browser", cx);
+            } else if (command === "toggle-browser-tab" || command === "open-browser-tab") {
+              this.openToolTab("browser", command === "open-browser-tab" ? "open" : "toggle", cx);
+            } else if (command === "dock-git" || command === "dock-sessions" || command === "dock-prompts" || command === "dock-scheduler" || command === "dock-browser") {
+              this.dockToolToSidebar(command.slice(5), cx);
+            } else if (command === "dock-files") {
+              this.dockToolToSidebar("editor", cx);
+            } else if (command === "open-files-wide") {
+              const sp = spaces().find(p => p.active);
+              if (sp) {
+                const curW = shared("file-editor.wideTree");
+                setShared("file-editor.wideTree", { ...(curW && typeof curW === "object" ? curW : {}), [sp.id]: true });
+                const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
+                if (shownPanel(panel, body)) this.hidePanelForWide(cx);
+                if (findNode(root, "wide-files-panel")) {
+                  run("layout.select", { stack: "wide-files-body", child: "wide-files" });
+                  run("layout.show", { id: "wide-files-panel" });
+                }
               }
+              this.openToolTab("editor", "open", cx);
+            } else if (command === "toggle-editor" || command === "open-editor") {
+              this.openToolTab("editor", command === "open-editor" ? "open" : "toggle", cx);
             }
-            this.openToolTab("editor", "open", cx);
-          } else if (command === "toggle-editor" || command === "open-editor") {
-            this.openToolTab("editor", command === "open-editor" ? "open" : "toggle", cx);
+          } catch {}
+        }
+      });
+    }
+  }
+
+  drainSharedSafeClose(cx) {
+    const req = shared(tabTools.SAFE_CLOSE_KEY);
+    if (!req || typeof req !== "object") return;
+    setShared(tabTools.SAFE_CLOSE_KEY, null);
+    const items = Array.isArray(req.items) ? req.items : [req];
+    this.enqueueSafeClose(items, cx);
+  }
+
+  enqueueSafeClose(reqOrList, cx) {
+    const list = Array.isArray(reqOrList) ? reqOrList : [reqOrList];
+    let added = 0;
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const kind = item.kind === "pane" ? "pane" : "tab";
+      const tabId = typeof item.tabId === "string" ? item.tabId : "";
+      const paneId = typeof item.paneId === "string" ? item.paneId : "";
+      if (kind === "pane" ? !paneId : !tabId) continue;
+      this._safeCloseQueue.push({ kind, tabId, paneId });
+      added++;
+    }
+    if (added > 0 && !this._safeClosing) {
+      cx.spawn((cx2) => this.drainSafeCloseQueue(cx2));
+    }
+  }
+
+  async drainSafeCloseQueue(cx) {
+    if (this._safeClosing) return;
+    this._safeClosing = true;
+    try {
+      await tabTools.processSafeCloseQueue(this._safeCloseQueue, {
+        getSpaces: () => spaces(),
+        getPanes: () => panes(),
+        getTerminals: () => terminals(),
+        runAction: (cmd, args) => run(cmd, args),
+        sleep: (ms) => cx.sleep(ms),
+        decide: tabTools.decideSafeClose,
+        onKeepPlaceholder: (dec) => {
+          const now = Date.now();
+          if (now - this._lastPlaceholderToastAt > 2500) {
+            this._lastPlaceholderToastAt = now;
+            notify({
+              title: "已保留占位终端以维持 Space",
+              body: dec.spaceName
+                ? `如需移除「${dec.spaceName}」，请在左侧 Space 右键选择 Close`
+                : "如需移除 Space，请在左侧 Space 右键选择 Close",
+              level: "info",
+              timeout: 3000,
+            });
           }
-        } catch {}
-      }
-    });
+        },
+        onBeforeReplace: (dec) => {
+          const curMap = shared("herdr.toolTabs");
+          let wasWideTool = false;
+          if (curMap && typeof curMap === "object") {
+            let changed = false;
+            const nextMap = {};
+            for (const [k, tid] of Object.entries(curMap)) {
+              if (tid === dec.tabId) { changed = true; wasWideTool = true; }
+              else nextMap[k] = tid;
+            }
+            if (changed) setShared("herdr.toolTabs", nextMap);
+          }
+          const spNow = spaces().find((s) => s.id === dec.spaceId);
+          if (!wasWideTool && spNow) {
+            wasWideTool = tabTools.isAnyToolTab(dec.tabId, spNow, tabTools.indexPanesByTab(panes()), shared("herdr.fileTabs"), curMap);
+          }
+          if (wasWideTool && findNode(layout(), "wide-files-panel")) {
+            run("layout.hide", { id: "wide-files-panel" });
+          }
+        },
+        onAfterReplace: () => {
+          cx.notify();
+        },
+      });
+    } finally {
+      this._safeClosing = false;
+    }
   }
 
   openToolTab(kind, command, cx) {
@@ -655,6 +748,14 @@ export default class Tabs extends View {
         for (const [k, v] of batch) setShared(k, v);
       });
     }
+    if (!checking() && shared(tabTools.SAFE_CLOSE_KEY) && !this._safeCloseDrainScheduled) {
+      this._safeCloseDrainScheduled = true;
+      cx.spawn(async (cx2) => {
+        await cx2.sleep(0);
+        this._safeCloseDrainScheduled = false;
+        this.drainSharedSafeClose(cx2);
+      });
+    }
     const hidden = shared("names.hidden") === true; // names:
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
@@ -783,7 +884,7 @@ export default class Tabs extends View {
         .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
         .when(c.active && !squeeze, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
-          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+          .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.enqueueSafeClose({ kind: "tab", tabId: c.id }, cx); }).child(svg("mods/pane/close.svg").size(12))));
       return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_start().flex_none()
         .when(c.active && !compact, el => el.px(9))
         // names: the dragged tab fades, feet and all, as if lifted out of the row; the gap it
