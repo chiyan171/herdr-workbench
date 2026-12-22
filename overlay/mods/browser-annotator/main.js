@@ -67,7 +67,7 @@ async function ensureDaemon(sleepFn) {
       } else {
         await exec(
           "sh",
-          ["-c", 'mkdir -p "$4" && nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "ba-boot", node, daemonScript(), stateFile(), dataRoot()],
+          ["-c", 'mkdir -p "$4"; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "ba-boot", node, daemonScript(), stateFile(), dataRoot()],
           { timeout: 5000 },
         );
       }

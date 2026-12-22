@@ -140,6 +140,9 @@ export default class Tabs extends View {
               this.openToolTab("editor", "open", cx);
             } else if (command === "toggle-editor" || command === "open-editor") {
               this.openToolTab("editor", command === "open-editor" ? "open" : "toggle", cx);
+            } else {
+              const tell = tabTools.parseTell(command);
+              if (tell) this.tellPanel(tell, cx);
             }
           } catch {}
         }
@@ -374,12 +377,21 @@ export default class Tabs extends View {
     if (!body) return;
     const shown = shownPanel(panel, body);
     if (shown) { this.closeDockPanel(shown, cx); return; }
-    const enabled = this.panelAllowed ?? shared("workspace.panels") ?? ["files", "changes"];
-    const next = dock.toggleDockVisibility(this.dock ?? shared(dock.DOCK_KEY), { visible: false, enabled });
+    const next = dock.toggleDockVisibility(this.dock ?? shared(dock.DOCK_KEY), { visible: false, enabled: dock.layoutSlots(body) });
     if (!next.open || !next.active) return;
     const kind = tabTools.PANEL_TO_WIDE_KIND[next.active];
     if (kind) this.toggleSidebarPanel(kind, cx);
     else this.togglePanel(next.active, cx);
+  }
+
+  // names: see `tabTools.parseTell`.
+  tellPanel({ kind, command }, cx) {
+    const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
+    const space = spaces().find(p => p.active);
+    const selected = (space?.tabs ?? []).find(t => t.active)?.id ?? null;
+    const wide = tabTools.findActiveWideKind(space, selected, tabTools.indexPanesByTab(panes()), shared("herdr.fileTabs"), shared("herdr.toolTabs"));
+    if (wide?.kind !== kind && shownPanel(panel, body) !== tabTools.WIDE_KIND_TO_PANEL[kind]) this.togglePanel(kind, cx);
+    run(command);
   }
 
   // names: the toolbar and the Git shortcut use the same panel switch. Search opens
@@ -388,8 +400,7 @@ export default class Tabs extends View {
     const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
     if (!body) return;
     if (id === "git") {
-      const enabled = shared("workspace.panels") ?? ["files", "changes"];
-      if (!enabled.includes("changes") || findNode(body, "changes")?.content?.mod !== "git-panel") return;
+      if (findNode(body, "changes")?.content?.mod !== "git-panel") return;
       id = "changes";
     }
     const slot = dock.normalizeSlot(id);
@@ -789,22 +800,14 @@ export default class Tabs extends View {
       this.selectedIndex = active;
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
-    const enabled = shared("workspace.panels") ?? ["files", "changes"];
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
+    const enabled = dock.layoutSlots(body);
     // names: the Power Tools panel has a Search child and Git in the Changes slot,
     // and Editor (with File Editor installed and a tab selected) toggles a pane left of Files.
     const search = findNode(body, "search")?.content?.mod === "project-search";
     const hasSessions = findNode(body, "sessions")?.content?.mod === "session-manager";
     const hasPrompts = findNode(body, "prompts")?.content?.mod === "prompt-manager";
     const hasScheduler = findNode(body, "scheduler")?.content?.mod === "scheduler";
-    const hasBrowser = findNode(body, "browser")?.content?.mod === "browser-annotator";
-    const panelAllowed = [
-      ...enabled,
-      ...(hasSessions && !enabled.includes("sessions") ? ["sessions"] : []),
-      ...(hasPrompts && !enabled.includes("prompts") ? ["prompts"] : []),
-      ...(hasScheduler && !enabled.includes("scheduler") ? ["scheduler"] : []),
-      ...(hasBrowser && !enabled.includes("browser") ? ["browser"] : []),
-    ];
     const git = findNode(body, "changes")?.content?.mod === "git-panel";
     const tools = tabTools.resolveTopRightTools({
       enabled,
@@ -820,8 +823,7 @@ export default class Tabs extends View {
     const fullCaptions = w?.buttons ? 3 * (windows ? 34 : 22) + 2 * (windows ? 2 : 8) + fullDivider : 0;
     const restore = sidebar?.hidden ? 28 : 0;
     // names: the right-dock toggle stays even when the window is too narrow for the module icons.
-    this.panelAllowed = panelAllowed;
-    const dockToggle = Boolean(body) && panelAllowed.length > 0;
+    const dockToggle = enabled.length > 0;
     const dockRoom = dockToggle ? 28 + 9 : 0;
     const compact = rowWidth - Math.max(11, lightsPadding) - 12 - fullCaptions - restore - dockRoom - 28 < 90;
     const left = Math.max(compact ? 4 : 11, lightsPadding);
@@ -904,7 +906,7 @@ export default class Tabs extends View {
         .when(c.active && !compact, el => el.child(foot("left").left(0)))
         .when(c.active && !compact, el => el.child(foot("right").right(0)));
     };
-    this.syncPanel(space, panel, body, panelAllowed, cx, selected, panesByTab, fileTabs, toolTabs);
+    this.syncPanel(space, panel, body, enabled, cx, selected, panesByTab, fileTabs, toolTabs);
     const wideFilesNode = findNode(root, "wide-files-panel");
     const wantWideFiles = tabTools.shouldShowWideFilesPanel({
       wideTreeMap: shared("file-editor.wideTree"),

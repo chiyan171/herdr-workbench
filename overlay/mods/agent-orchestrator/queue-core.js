@@ -2,6 +2,8 @@
 // crash-safe in-flight recovery, cross-module restart-hold locking, and safe Handoff destination checks.
 // Zero Herdr/GPUI dependencies — 100% testable under Node.
 
+import { isAgentTerminal } from "./compact-core.js";
+
 export const DEFAULT_SETTLE_MS = 800;
 export const DEFAULT_RESTART_HOLD_TTL_MS = 120000;
 
@@ -381,18 +383,18 @@ export function queueCountsMap(store, now = Date.now()) {
  * - Blocks direct send if target is blocked or actively restarting.
  */
 export function resolveHandoffDestination({ targets = [], wantedTarget = "", mode = "send", restartLocks = null, now = Date.now() } = {}) {
-  const list = Array.isArray(targets) ? targets : [];
+  const list = Array.isArray(targets) ? targets.filter(isAgentTerminal) : [];
   const wanted = String(wantedTarget || "").trim();
   let dest = null;
   if (wanted) {
     dest = list.find((t) => String(t?.address ?? t?.id ?? "") === wanted) ?? null;
     if (!dest) {
-      return { ok: false, code: "target-missing", dest: null, reason: `指定的目标终端 (${wanted}) 已离线或已关闭，已阻止自动切换到其他终端` };
+      return { ok: false, code: "target-missing", dest: null, reason: `指定的目标终端 (${wanted}) 已关闭或已不在运行 Agent，已阻止自动切换到其他终端` };
     }
   } else {
     dest = list[0] ?? null;
     if (!dest) {
-      return { ok: false, code: "no-targets", dest: null, reason: "没有其他运行中的目标终端，已复制到剪贴板。" };
+      return { ok: false, code: "no-targets", dest: null, reason: "没有其他运行中的 Agent，已复制到剪贴板。" };
     }
   }
   const destAddr = String(dest.address ?? dest.id ?? "");

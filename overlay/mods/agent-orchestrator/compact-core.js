@@ -306,3 +306,10 @@ export function decideCompactAction({
     text: resolved.text,
   };
 }
+
+// Whether text handed to this terminal reaches an agent: a shell would run it as commands. The app
+// flags an agent only once it reports its status, so a known program counts too.
+export function isAgentTerminal(info) {
+  if (!info || info.program?.shell) return false;
+  return Object.hasOwn(COMPACT_AGENT_REGISTRY, normalizeAgentKey(info.program?.key)) || !detectTerminalAgent(info).isShell;
+}

@@ -1439,7 +1439,7 @@ function parseRtfBuffer(buf) {
     if (ch === "{") {
       depth++;
       const ahead = raw.slice(i + 1, i + 24);
-      if (skipDepth < 0 && /^\\(?:\*|fonttbl|colortbl|stylesheet|info|pict|object|header|footer|listtable|listoverridetable)\b/.test(ahead)) {
+      if (skipDepth < 0 && /^\\(?:\*|(?:fonttbl|colortbl|stylesheet|info|pict|object|header|footer|listtable|listoverridetable)\b)/.test(ahead)) {
         skipDepth = depth;
       }
       continue;

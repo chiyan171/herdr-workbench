@@ -792,7 +792,7 @@ export default class Files extends View {
       };
       let st = await readWv();
       if (!st) {
-        await exec("sh", ["-c", '[ -x "$1" ] && nohup "$1" "$2" "$3" </dev/null >/dev/null 2>&1 &', "warm-wv", bin, sf, root], { timeout: 2500 }).catch(() => {});
+        await exec("sh", ["-c", '[ -x "$1" ] || exit 0; nohup "$1" "$2" "$3" </dev/null >/dev/null 2>&1 &', "warm-wv", bin, sf, root], { timeout: 2500 }).catch(() => {});
         for (let i = 0; i < 30 && !st; i++) { await cx.sleep(30); st = await readWv(); }
       }
       if (st?.port && st?.token) {

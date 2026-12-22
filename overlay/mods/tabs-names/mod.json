@@ -4,5 +4,109 @@
   "cloned_from": {
     "name": "sheet-tabs",
     "version": "0.1.19"
-  }
+  },
+  "palette": [
+    {
+      "title": "Git: Switch Branch",
+      "command": "tabs-names.tell-git-branches",
+      "group": "Git",
+      "words": "checkout refs find"
+    },
+    {
+      "title": "Git: Fetch",
+      "command": "tabs-names.tell-git-fetch",
+      "group": "Git",
+      "words": "remote"
+    },
+    {
+      "title": "Git: Pull",
+      "command": "tabs-names.tell-git-pull",
+      "group": "Git",
+      "words": "remote fast-forward"
+    },
+    {
+      "title": "Git: Push",
+      "command": "tabs-names.tell-git-push",
+      "group": "Git",
+      "words": "remote"
+    },
+    {
+      "title": "Git: Refresh",
+      "command": "tabs-names.tell-git-refresh",
+      "group": "Git",
+      "words": "reload"
+    },
+    {
+      "title": "Git: Write Commit Message",
+      "command": "tabs-names.tell-git-write",
+      "group": "Git",
+      "words": "generate ai commit message"
+    },
+    {
+      "title": "Browser: Open URL in Herdr…",
+      "command": "tabs-names.tell-browser-open-url",
+      "group": "Browser",
+      "words": "open url web browser localhost html"
+    },
+    {
+      "title": "Browser: Open Annotator Panel",
+      "command": "tabs-names.toggle-browser",
+      "group": "Browser",
+      "words": "browser html web annotate inspect screenshot fix agent"
+    },
+    {
+      "title": "Browser: Open Full Workspace Tab",
+      "command": "tabs-names.toggle-browser-tab",
+      "group": "Browser",
+      "words": "browser workspace tab annotate"
+    },
+    {
+      "title": "Browser: Refresh Live Tabs",
+      "command": "tabs-names.tell-browser-refresh",
+      "group": "Browser",
+      "words": "reload browser cdp tabs"
+    },
+    {
+      "title": "Scheduler: Open Panel",
+      "command": "tabs-names.toggle-scheduler",
+      "group": "Scheduler",
+      "words": "cron schedule automation timer"
+    },
+    {
+      "title": "Scheduler: Open Full Workspace Tab",
+      "command": "tabs-names.toggle-scheduler-tab",
+      "group": "Scheduler",
+      "words": "schedule automation workspace"
+    },
+    {
+      "title": "Scheduler: Refresh Jobs",
+      "command": "tabs-names.tell-scheduler-refresh",
+      "group": "Scheduler",
+      "words": "reload schedule"
+    },
+    {
+      "title": "Sessions: Open Panel",
+      "command": "tabs-names.toggle-sessions",
+      "group": "Sessions",
+      "words": "session history resume orca agent cli"
+    },
+    {
+      "title": "Sessions: Open Full Workspace Tab",
+      "command": "tabs-names.toggle-sessions-tab",
+      "group": "Sessions",
+      "words": "sessions workspace tab projects"
+    },
+    {
+      "title": "Sessions: Refresh All CLI Sessions",
+      "command": "tabs-names.tell-sessions-refresh",
+      "group": "Sessions",
+      "words": "reload sync sessions"
+    },
+    {
+      "title": "Sessions: Suspend / Resume All Agents (Current Machine)",
+      "command": "tabs-names.tell-sessions-toggle-suspend",
+      "group": "Sessions",
+      "words": "suspend resume pause freeze agents sleep wake 挂起 恢复"
+    }
+  ]
 }

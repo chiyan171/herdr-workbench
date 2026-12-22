@@ -326,6 +326,11 @@ export default class GitPanel extends View {
       for (;;) {
         const c = await nextCommand();
         try {
+          // Just shown for this command, it holds no repository yet, or the last folder's.
+          if (c !== "refresh") {
+            if (this.key() !== this.context) this.refresh(cx);
+            for (let i = 0; i < 100 && !this.root && !this.error; i++) await cx.sleep(50);
+          }
           if (c === "refresh") { this.stale = true; this.refresh(cx); }
           else if (c === "fetch") this.ask({ op: "fetch" }, cx);
           else if (c === "pull") this.pull(cx);

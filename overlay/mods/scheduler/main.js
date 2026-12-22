@@ -92,7 +92,7 @@ async function ensureDaemon(sleepFn) {
         if (boot.code !== 0) throw new Error(boot.stderr || "Scheduler launch failed");
       } else await exec(
         "sh",
-        ["-c", 'mkdir -p "$4" && nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "sched-boot", node, daemonScript(), stateFile(), dataRoot()],
+        ["-c", 'mkdir -p "$4"; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "sched-boot", node, daemonScript(), stateFile(), dataRoot()],
         { timeout: 5000 },
       );
       for (let i = 0; i < 30; i++) {

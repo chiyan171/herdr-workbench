@@ -1069,7 +1069,7 @@ export default class Pane extends View {
           } else {
             await exec("sh", [
               "-c",
-              'mkdir -p "$2" && nohup "$1" "$3" "$4" "$2" </dev/null >/dev/null 2>&1 &',
+              'mkdir -p "$2"; nohup "$1" "$3" "$4" "$2" </dev/null >/dev/null 2>&1 &',
               "ann", node, dataRoot, script, sf,
             ], { timeout: 5000 }).catch(() => {});
           }

@@ -928,7 +928,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private func ensureAnnotatorDaemon() -> (port: Int, token: String)? {
     if let live = readLiveAnnotatorDaemon() { return live }
     guard FileManager.default.fileExists(atPath: annotatorDaemonScriptPath) else { return nil }
-    let boot = "mkdir -p \"$2\" && nohup node \"$1\" \"$2\" </dev/null >/dev/null 2>&1 &"
+    let boot = "mkdir -p \"$2\"; nohup node \"$1\" \"$2\" </dev/null >/dev/null 2>&1 &"
     _ = runTool("sh", ["-c", boot, "wv-annot-boot", annotatorDaemonScriptPath, annotatorDataRoot])
     for _ in 0..<40 {
       usleep(60_000)

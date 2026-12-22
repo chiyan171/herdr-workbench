@@ -16,6 +16,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **点 Space 折叠展开，点右侧跳转图标切换 Space（三级树形层级）**: Clicking a Space row with sessions now toggles expand/collapse of its session list (empty 0-session Spaces still select directly), while the dedicated right-side jump button (`open.svg`) always switches to that Space without changing fold state. Multi-machine Spaces also render a clear 3-level visual hierarchy (Level 1 semibold Device/Group headers with top divider, left chevron, and count pill; Level 2 indented Spaces with left fold chevron along a continuous 1px machine tree rail; Level 3 session rows along an inner 1px Space rail). Locked by `SL10`, `SL24`.
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
+### Fixed
+- **`Files | Git` missing from the title bar**: the dock now takes its modules from the layout. Herdr's welcome page saves an empty `workspace.panels` just by being looked at, which hid both buttons and made `Cmd+Shift+G` do nothing.
+- **Scheduler stuck on its first open**: launching a background service no longer keeps the caller's output pipe open for the service's lifetime (scheduler, browser annotator, native web viewer).
+- **Palette entries that were missing or did nothing**: entries for Git, Browser, Sessions and Scheduler are now declared by `tabs-names`, which shows the module before passing the command on.
+- **Handoff offered plain shells**: only terminals running an agent can be picked or sent to.
+- **RTF preview showed hidden groups as text** (`;;`, generator names).
+
 ## [1.1.0] - 2026-12-15
 
 ### Added

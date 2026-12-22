@@ -25,7 +25,7 @@ import {
 } from "./queue-core.js";
 import {
   SH_COMPACT_STATE, decideCompactAction, detectTerminalAgent, findCompactPreset,
-  isCompactCommandText, planCompactTransport,
+  isAgentTerminal, isCompactCommandText, planCompactTransport,
 } from "./compact-core.js";
 import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
 import {
@@ -1277,7 +1277,7 @@ export default class AgentOrchestrator extends View {
 
   renderHandoff(t, cx) {
     const liveTerms = (terminals() ?? []).filter((x) => x && x.state !== "exited");
-    const destTerms = liveTerms.filter((x) => String(x.address ?? x.id) !== this.selectedTerminal);
+    const destTerms = liveTerms.filter((x) => isAgentTerminal(x) && String(x.address ?? x.id) !== this.selectedTerminal);
     if (!this.handoffTarget && destTerms[0]) this.handoffTarget = String(destTerms[0].address ?? destTerms[0].id);
     const preview = this.rebuildHandoffPreview();
 
@@ -1291,7 +1291,7 @@ export default class AgentOrchestrator extends View {
         .child(pill("ao-ho-newtab", "按 Profile 新开 Agent", t, this.handoffDestKind === "new-tab", (_e, cx) => { this.handoffDestKind = "new-tab"; cx.notify(); })))
       .when(this.handoffDestKind === "existing", (e) => e.child(h_flex().flex_none().gap(5).items_center().flex_wrap()
         .child(div().text_size(11).text_color(t.dim).child("目标 Agent:"))
-        .when(!destTerms.length, (x) => x.child(div().text_size(11).text_color(t.muted).child("无其他运行中终端（可切换「按 Profile 新开」或复制）")))
+        .when(!destTerms.length, (x) => x.child(div().text_size(11).text_color(t.muted).child("无其他运行中 Agent（可切换「按 Profile 新开」或复制）")))
         .children(destTerms.slice(0, 5).map((tm) => {
           const addr = String(tm.address ?? tm.id);
           return pill(`ao-hd-${addr.replace(/[^a-zA-Z0-9_-]/g, "_")}`, `${tm.title || addr} (${tm.status || "idle"})`, t, addr === this.handoffTarget,

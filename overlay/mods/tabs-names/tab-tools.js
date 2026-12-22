@@ -8,6 +8,12 @@ export const TOOL_SPEC = {
   scheduler: { name: "Scheduler", mod: "scheduler" },
   browser: { name: "Browser", mod: "browser-annotator" },
 };
+// A palette command for a dock module ("tell-git-fetch"): Herdr delivers a mod's commands only
+// while it is on screen, so the title bar takes them and shows the module first.
+export function parseTell(command) {
+  const [, kind, rest] = /^tell-(git|sessions|scheduler|browser)-(.+)$/.exec(command) ?? [];
+  return kind ? { kind, command: `${TOOL_SPEC[kind].mod}.${rest}` } : null;
+}
 // Unified 5-module + browser mutex mapping: EVERY top-right module (Files, 会话, Prompt, 定时, Git)
 // shares the exact same wide-tab <-> right-sidebar toggle and strict mutual-exclusion state machine.
 export const PANEL_TO_WIDE_KIND = {

@@ -13,6 +13,13 @@ export const DOCK_MAX_WIDTH = 2000;
 // "changes". Unknown slots are rejected so stale persisted state can never target a missing node.
 export const DOCK_SLOTS = ["files", "changes", "search", "sessions", "prompts", "scheduler", "browser"];
 
+// The modules the layout's dock has. Herdr's own `workspace.panels` is not asked: its welcome page
+// saves an empty list just by being looked at, which would hide Files and Git for good.
+export function layoutSlots(body) {
+  const ids = (body?.children ?? []).map((c) => c?.id);
+  return DOCK_SLOTS.filter((slot) => ids.includes(slot));
+}
+
 // Where each tool's CONTENT comes from. Visibility is never bound here: all slots keep the same
 // persistent dock open state; switching scope only re-resolves the content of project-scoped
 // tools, while global/device tools ignore project/scope changes.
