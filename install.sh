@@ -38,7 +38,7 @@ Usage:
   bash install.sh [options]
 
 Options:
-  --install-deps     Install Homebrew runtime dependencies (node, ripgrep, poppler, imagemagick, gh, glab, terminal-browser, libreoffice, hopback)
+  --install-deps     Install Homebrew runtime dependencies (node, ripgrep, poppler, imagemagick, gh, glab, terminal-browser, libreoffice, hopback, and google-chrome when no Chromium browser is installed)
   --apply-ui-preset  Opt-in to apply the workbench light-theme/zoom UI preset to settings.json (default: preserve user settings)
   --dry-run          Validate source & print planned actions without modifying target
   --skip-tests       Skip running the property & contract test suites after install
@@ -115,6 +115,20 @@ find_bin() {
 
 NODE_BIN="$(find_bin node || true)"
 
+# HTML and Mermaid previews use the same browsers as findChrome() in overlay/mods/file-editor/html-daemon.mjs.
+find_browser() {
+  local dir name
+  for dir in /Applications "$HOME/Applications"; do
+    for name in "Google Chrome" "Chromium" "Brave Browser" "Microsoft Edge"; do
+      if [ -x "$dir/$name.app/Contents/MacOS/$name" ]; then printf "%s" "$dir/$name.app"; return 0; fi
+    done
+  done
+  for name in google-chrome chromium chromium-browser msedge; do
+    find_bin "$name" && return 0
+  done
+  return 1
+}
+
 canonical_target_path() {
   local p="$1"
   if [ -d "$p" ]; then
@@ -184,22 +198,48 @@ fi
 
 echo "==> Target Herdr home: $TARGET"
 
-if [ "$INSTALL_DEPS" -eq 1 ] && [ "$LOCKED_FOR_TARGET" -ne 1 ]; then
-  if ! command -v brew >/dev/null 2>&1; then
-    echo "ERROR: Homebrew not found. Install Homebrew first: https://brew.sh" >&2
+BREW_BIN="$(find_bin brew || true)"
+if [ "$LOCKED_FOR_TARGET" -ne 1 ]; then
+  NEEDED=""
+  BLOCKED=0
+  if ! find_bin herdr-app >/dev/null; then
+    NEEDED="$NEEDED
+  - Herdr Desktop: https://herdr.dev/download/ (install it and open it once)"
+  fi
+  if [ "$INSTALL_DEPS" -eq 1 ] && [ -z "$BREW_BIN" ]; then
+    NEEDED="$NEEDED
+  - Homebrew: https://brew.sh"
+    BLOCKED=1
+  elif [ "$INSTALL_DEPS" -eq 0 ] && [ -z "$NODE_BIN" ]; then
+    NEEDED="$NEEDED
+  - Node.js >= 22.5: run this installer again with --install-deps, or see https://nodejs.org"
+    BLOCKED=1
+  fi
+  if [ -n "$NEEDED" ]; then
+    echo "==> Install these yourself:$NEEDED" >&2
+  fi
+  if [ "$BLOCKED" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
+    echo "ERROR: Nothing was installed or changed. Run the same command again once they are in place." >&2
     exit 1
   fi
+fi
+
+if [ "$INSTALL_DEPS" -eq 1 ] && [ "$LOCKED_FOR_TARGET" -ne 1 ]; then
+  BROWSER_BIN="$(find_browser || true)"
   echo "==> Installing Homebrew runtime dependencies..."
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run] brew install node ripgrep poppler imagemagick gh glab"
     echo "[dry-run] brew install --cask terminal-browser || true"
     echo "[dry-run] brew install --cask libreoffice || true"
     echo "[dry-run] brew install avgvi/tap/hopback || true"
+    [ -n "$BROWSER_BIN" ] || echo "[dry-run] brew install --cask google-chrome || true"
   else
-    brew install node ripgrep poppler imagemagick gh glab
-    brew install --cask terminal-browser || true
-    brew install --cask libreoffice || true
-    brew install avgvi/tap/hopback || true
+    # Under `curl | bash` this script is stdin, so brew must not read from it.
+    "$BREW_BIN" install node ripgrep poppler imagemagick gh glab </dev/null
+    "$BREW_BIN" install --cask terminal-browser </dev/null || true
+    "$BREW_BIN" install --cask libreoffice </dev/null || true
+    "$BREW_BIN" install avgvi/tap/hopback </dev/null || true
+    [ -n "$BROWSER_BIN" ] || "$BREW_BIN" install --cask google-chrome </dev/null || true
     NODE_BIN="$(find_bin node || true)"
   fi
 fi
@@ -214,6 +254,11 @@ for bin in node rg terminal-browser pdftoppm soffice sips gh glab herdr-app hc h
     echo "  [MISSING] $bin (pass --install-deps on a fresh macOS setup)"
   fi
 done
+if p="$(find_browser)"; then
+  echo "  [OK] browser -> $p"
+else
+  echo "  [MISSING] browser for HTML and Mermaid previews: Chrome, Chromium, Brave or Edge (pass --install-deps)"
+fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   MOD_COUNT="$(find "$OVERLAY_DIR/mods" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"

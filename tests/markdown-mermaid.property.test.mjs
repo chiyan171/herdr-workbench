@@ -14,13 +14,16 @@ import {
 } from "../overlay/mods/file-editor/mermaid-core.js";
 import { scanMarkdownBlocks, scanMarkdownImages } from "../overlay/mods/file-editor/markdown-images.mjs";
 import { previewHighlights } from "../overlay/mods/file-editor/edit.js";
-import { createHtmlDaemon } from "../overlay/mods/file-editor/html-daemon.mjs";
+import { createHtmlDaemon, findChrome } from "../overlay/mods/file-editor/html-daemon.mjs";
 import { pngSizeFromBytes } from "../overlay/mods/file-editor/preview-core.js";
 import {
   MARKDOWN_WIDTH_PRESETS,
   computeMarkdownDiagramMaxWidth,
   computeMarkdownFrameWidth,
 } from "../overlay/mods/file-editor/workspace-core.js";
+
+// Without a browser the previews cannot render at all, and the installer runs this suite on the user's machine.
+const NO_BROWSER = (() => { try { findChrome(os.homedir()); return false; } catch (e) { return e.message; } })();
 
 test("MM1: mermaid-core fence matching, deterministic hashing, display sizing, theme & error classification", () => {
   // Fence info matching
@@ -178,7 +181,7 @@ test("MM3: responsive Markdown width presets scale cleanly across narrow, deskto
   }
 });
 
-test("MM4: live html-daemon /mermaid renders complex CJK 4-layer diagram (light + dark), hits <20ms cache, enforces auth, and survives syntax errors", async () => {
+test("MM4: live html-daemon /mermaid renders complex CJK 4-layer diagram (light + dark), hits <20ms cache, enforces auth, and survives syntax errors", { skip: NO_BROWSER }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-mermaid-test-"));
   const stateFile = path.join(tmp, "html-daemon.json");
   const daemon = await createHtmlDaemon({ stateFile, cacheRoot: tmp });

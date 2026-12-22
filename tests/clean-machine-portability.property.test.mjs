@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 import {
   exportJsonFile,
@@ -365,5 +365,46 @@ test("CM11 [I-MINIMAL-PATH-NVM]: install.sh discovers node via NVM/Volta/fnm eve
     }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// CM12 [I-FRESH-MAC-PREFLIGHT]: a Mac with nothing on it is told everything it lacks at once, and is left untouched.
+test("CM12 [I-FRESH-MAC-PREFLIGHT]: install.sh lists every missing prerequisite before it changes anything, and installs Chrome only when no browser is there", { skip: process.platform !== "darwin" && "macOS sandbox-exec test" }, () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-fresh-mac-"));
+  const hidden = ["/opt/homebrew", "/usr/local/bin", ...["Google Chrome", "Chromium", "Brave Browser", "Microsoft Edge"].map((n) => `/Applications/${n}.app`)];
+  const profile = `(version 1)(allow default)(deny file-read* file-test-existence ${hidden.map((p) => `(subpath "${p}")`).join("")})`;
+  const install = (...args) => {
+    const r = spawnSync("sandbox-exec", ["-p", profile, "/bin/bash", path.join(REPO_ROOT, "install.sh"), ...args], {
+      env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8", timeout: 30000,
+    });
+    return { code: r.status, out: r.stdout + r.stderr };
+  };
+  const addProgram = (rel) => {
+    const p = path.join(home, rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  };
+  try {
+    const bare = install("--install-deps");
+    assert.equal(bare.code, 1);
+    assert.match(bare.out, /Homebrew/);
+    assert.match(bare.out, /Herdr Desktop/);
+    const noDeps = install();
+    assert.equal(noDeps.code, 1);
+    assert.match(noDeps.out, /Node\.js/);
+    assert.match(noDeps.out, /Herdr Desktop/);
+    assert.deepEqual(fs.readdirSync(home), [], "a blocked install must not write anything");
+
+    addProgram(".local/bin/brew");
+    addProgram(".local/bin/herdr-app");
+    const ready = install("--install-deps", "--dry-run");
+    assert.equal(ready.code, 0, ready.out);
+    assert.doesNotMatch(ready.out, /Install these yourself/);
+    assert.match(ready.out, /brew install --cask google-chrome/);
+
+    addProgram("Applications/Brave Browser.app/Contents/MacOS/Brave Browser");
+    assert.doesNotMatch(install("--install-deps", "--dry-run").out, /google-chrome/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

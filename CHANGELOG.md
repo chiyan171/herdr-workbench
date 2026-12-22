@@ -22,6 +22,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Palette entries that were missing or did nothing**: entries for Git, Browser, Sessions and Scheduler are now declared by `tabs-names`, which shows the module before passing the command on.
 - **Handoff offered plain shells**: only terminals running an agent can be picked or sent to.
 - **RTF preview showed hidden groups as text** (`;;`, generator names).
+- **Fresh Mac setup**: `install.sh` lists missing prerequisites (Herdr Desktop, Homebrew, Node.js) together before it changes anything, stops there without Homebrew or Node.js, finds Homebrew before it is on `PATH`, and `--install-deps` adds Chrome when no supported browser is installed. A missing browser no longer makes the install end in an error, and `--doctor` reports it.
 
 ## [1.1.0] - 2026-12-15
 

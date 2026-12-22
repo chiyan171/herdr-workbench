@@ -12,8 +12,11 @@ import {
   svgDimensions, textInfo,
 } from "../overlay/mods/file-editor/preview-core.js";
 import {
-  createHtmlDaemon, createSerialQueue,
+  createHtmlDaemon, createSerialQueue, findChrome,
 } from "../overlay/mods/file-editor/html-daemon.mjs";
+
+// Without a browser the previews cannot render at all, and the installer runs this suite on the user's machine.
+const NO_BROWSER = (() => { try { findChrome(os.homedir()); return false; } catch (e) { return e.message; } })();
 
 function makeRng(seed) {
   let a = seed >>> 0;
@@ -166,7 +169,7 @@ test("HP8 [H8]: pngSizeFromBytes parses 200 valid PNG headers and rejects 200 co
 });
 
 // HP9 [H9]: Live html-daemon.mjs concurrent snapshot + auth + browse + real 1.46MB HTML speed test.
-test("HP9 [H9]: html-daemon handles 3 concurrent real HTML snapshots, enforces auth, and shuts down cleanly", async () => {
+test("HP9 [H9]: html-daemon handles 3 concurrent real HTML snapshots, enforces auth, and shuts down cleanly", { skip: NO_BROWSER }, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "html-daemon-test-"));
   const daemon = await createHtmlDaemon({ stateFile: path.join(tmp, "daemon.json"), idleMs: 60000 });
   try {

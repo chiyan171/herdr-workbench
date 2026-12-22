@@ -281,7 +281,7 @@ async function pickFreeCdpPort() {
   }
   return 0;
 }
-function findChrome(homeDir) {
+export function findChrome(homeDir) {
   if (process.platform === "win32") {
     const localApp = process.env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local");
     const pf = process.env.ProgramFiles || "C:\\Program Files";

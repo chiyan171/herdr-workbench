@@ -8,6 +8,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { defaultExtraDirs, detectExecutable } from "./install-lib.mjs";
+import { findChrome } from "../overlay/mods/file-editor/html-daemon.mjs";
 import { trashBatchTimestampMs } from "../overlay/mods/session-manager/session-ops.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -132,6 +133,18 @@ export async function runDoctor({
         fix: binPath ? null : fixHint,
       });
     }
+  }
+
+  if (platform === "darwin") {
+    let browser = null;
+    try { browser = findChrome(os.homedir()); } catch {}
+    checks.push({
+      id: "html-browser",
+      level: "recommended",
+      status: browser ? "ok" : "warn",
+      detail: browser ? `browser -> ${browser}` : "no Chrome, Chromium, Brave or Edge (HTML and Mermaid previews)",
+      fix: browser ? null : "brew install --cask google-chrome",
+    });
   }
 
   // Check installed overlay state

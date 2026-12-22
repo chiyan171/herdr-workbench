@@ -32,13 +32,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 ### macOS
 
-已安装 Homebrew 的机器可自动补齐推荐依赖（LibreOffice、Poppler、ripgrep、`gh`、`glab`）；已有依赖时去掉 `-s -- --install-deps`：
+全新 Mac 只需先装好两样：[Herdr Desktop](https://herdr.dev/download/)（安装后打开一次）和 [Homebrew](https://brew.sh)。下面这条命令会自动补齐其余依赖（Node.js、ripgrep、Poppler、LibreOffice、`gh`、`glab` 等；没有 Chrome、Chromium、Brave 或 Edge 时还会安装 Chrome）。它会先列出缺少的前置软件；没有 Homebrew 时直接退出，不改动任何文件。已有依赖时去掉 `-s -- --install-deps`：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/chiyan171/herdr-workbench/main/install.sh | bash -s -- --install-deps
 ```
 
-按 `Cmd+Shift+L` 选择 **Power Tools**（`herdr-powertools`）。可在源码目录执行 `bash install.sh --doctor` 检查本机工具链就绪状态。
+装完重启 Herdr，会自动使用 **Power Tools**（`herdr-powertools`）布局。PR / MR 面板需要再执行 `gh auth login` / `glab auth login`。可在源码目录执行 `bash install.sh --doctor` 检查本机工具链就绪状态。
 
 ### 平台支持矩阵
 
@@ -202,6 +202,7 @@ flowchart LR
 | **`node` (>= 22.5)** | 必需 | 渲染 / 索引 / 定时 / 标注守护进程与内置 `node:sqlite` |
 | **`ripgrep` (`rg`)** | 推荐 | Docs 索引、Go to File、Project Search |
 | **`libreoffice` (`soffice`)** + **`poppler` (`pdftoppm`)** | 推荐 | Office / PDF 高清逐页预览（DocView） |
+| **Chrome / Chromium / Brave / Edge**（任一） | 推荐 | HTML 快照与 Mermaid 图预览 |
 | **`gh` / `glab`** | 推荐 | GitHub PR / GitLab MR 工作台 |
 | **`terminal-browser`** | 可选 | 内置浏览器降级兜底（macOS 默认 `WKWebView`，Windows 默认 Chrome/Edge CDP，缺失自动降级系统浏览器） |
 | **`sips` / `imagemagick`** | 可选 | `heic / avif / ico / tiff` 转码预览 |
