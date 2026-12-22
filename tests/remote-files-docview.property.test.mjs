@@ -12,16 +12,27 @@ import {
   batchListDirsRemote,
   batchPrefetchChildren,
   batchRefreshRemote,
+  batchSyncRemote,
+  buildBatchDirsWindowsScript,
   buildBatchTreeScript,
   buildGitStatusRemoteScript,
   buildRemoteTrashScript,
+  buildSuperSyncScript,
+  computeRemoteBackoffMs,
+  decideRemoteTreeSync,
+  isStaleInFlight,
   makeBoundary,
+  parseBatchDirsWindowsOutput,
   parseBatchTreeOutput,
   parseRemoteTrashOutput,
+  parseSuperSyncOutput,
   PREFETCH_SKIP_DIRS,
+  pruneStaleInFlightMap,
+  raceWithSleep,
+  REMOTE_FRESH_TTL_MS,
   resolveSpaceLocationForFiles,
 } from "../overlay/mods/file-explorer/remote-batch.js";
-import { buildScanCommand, parseDocList } from "../overlay/mods/file-explorer/docs.js";
+import { buildScanCommand, parseDocList, scanDocuments } from "../overlay/mods/file-explorer/docs.js";
 import * as gtfMatch from "../overlay/mods/go-to-file/match.js";
 import * as psSearch from "../overlay/mods/project-search/search.js";
 
@@ -390,9 +401,254 @@ test("RF12: file-explorer toggle() preserves cached entries on collapse and avoi
   assert.ok(!toggleBody.includes("this.entries.delete("), "collapse must NOT delete cached entries (enables 0.01ms re-expand)");
   assert.ok(toggleBody.includes("if (this.on)"), "remote expand must use fast cache/prefetch path without triggering full refresh()");
 
-  const loadIdx = feMain.indexOf("  async loadFolder(path, context) {");
+  const loadIdx = feMain.indexOf("  async loadFolder(path, context");
   assert.ok(loadIdx > 0);
   const loadBody = feMain.slice(loadIdx, feMain.indexOf("\n  entry(", loadIdx));
-  assert.ok(loadBody.includes("if (on)") && loadBody.indexOf("batchListDirsRemote(") < loadBody.indexOf("await gitRoot("),
+  assert.ok(loadBody.includes("if (on)") && loadBody.indexOf("batchListDirsRemote(") < loadBody.indexOf("gitRoot("),
     "remote loadFolder must bypass serial per-entry gitRoot() SSH loops");
+});
+
+// RF13: 1-RTT batchSyncRemote Super-Snapshot + Built-in Depth-2 Child Prefetch + Conditional UNCHANGED Delta + POSIX sh fallback
+test("RF13: batchSyncRemote performs 1-RTT super-snapshot, 0-extra-RTT child prefetch, conditional UNCHANGED skip, and POSIX sh fallback", { skip: process.platform === "win32" && "POSIX sh remote script" }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf13-"));
+  const tmpBin = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf13-bin-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: tmp });
+    fs.mkdirSync(path.join(tmp, "src", "nested"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "docs"));
+    fs.mkdirSync(path.join(tmp, "node_modules", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "README.md"), "# hello\n");
+    fs.writeFileSync(path.join(tmp, "src", "index.js"), "export const v = 1;\n");
+    fs.writeFileSync(path.join(tmp, "docs", "guide.md"), "# guide\n");
+    fs.writeFileSync(path.join(tmp, "node_modules", "pkg", "junk.js"), "skip\n");
+
+    let calls = 0;
+    const countingExec = (cmd, args, opts) => { calls++; return localExec(cmd, args, opts); };
+
+    // 1. Cold 1-RTT super-sync fetches root + prefetches non-skipped child dirs (src, docs) + discovers gitTop & gitFingerprint
+    const cold = await batchSyncRemote(tmp, [], "host-fast", countingExec, { prefetchMax: 16 });
+    assert.equal(calls, 1, "cold super-sync must complete in exactly 1 RTT");
+    assert.equal(cold.engine, "python3");
+    assert.equal(cold.unchanged, false);
+    assert.equal(cold.hasGitInfo, true);
+    assert.ok(cold.gitTop && fs.realpathSync(cold.gitTop) === fs.realpathSync(tmp));
+    assert.ok(cold.gitFingerprint.length > 0, "gitFingerprint must be computed without spawning git");
+    assert.ok(cold.dirs.get("").some((e) => e.name === "README.md" && !e.dir));
+    assert.ok(cold.dirs.get("src")?.some((e) => e.name === "index.js"), "src must be prefetched in the exact same 1 RTT");
+    assert.ok(cold.dirs.get("docs")?.some((e) => e.name === "guide.md"), "docs must be prefetched in the exact same 1 RTT");
+    assert.equal(cold.dirs.has("node_modules"), false, "PREFETCH_SKIP_DIRS must not be prefetched");
+    assert.ok(cold.fingerprints.get(""), "root fingerprint must be returned");
+
+    // 2. Conditional delta sync with unchanged fingerprints returns unchanged=true & 0 changed dirs
+    calls = 0;
+    const warm = await batchSyncRemote(tmp, ["src"], "host-fast", countingExec, { prevFingerprints: cold.fingerprints });
+    assert.equal(calls, 1);
+    assert.equal(warm.unchanged, true, "unchanged remote dirs must return unchanged=true");
+    assert.equal(warm.dirs.size, 0, "unchanged delta sync must transfer 0 directory entries");
+    assert.equal(warm.gitFingerprint, cold.gitFingerprint);
+
+    // 3. Mutate ONLY docs/ -> delta sync returns ONLY changed dir (root unchanged if only docs mutated!)
+    fs.writeFileSync(path.join(tmp, "docs", "new-file.md"), "new\n");
+    const delta = await batchSyncRemote(tmp, ["src", "docs"], "host-fast", countingExec, { prevFingerprints: cold.fingerprints });
+    assert.equal(delta.unchanged, false);
+    assert.ok(delta.dirs.get("docs")?.some((e) => e.name === "new-file.md"), "mutated docs dir must be returned");
+    assert.equal(delta.dirs.has("src"), false, "unchanged src dir must be skipped in delta sync");
+
+    // 4. POSIX sh fallback when python3 is absent from PATH
+    const shOnlyExec = (cmd, args, opts) => localExec(cmd === "sh" ? "/bin/sh" : cmd, args, { ...opts, env: { PATH: tmpBin } });
+    const shRes = await batchSyncRemote(tmp, ["src"], "host-nopy", shOnlyExec);
+    assert.equal(shRes.engine, "sh");
+    assert.equal(shRes.hasGitInfo, false);
+    assert.ok(shRes.dirs.get("").some((e) => e.name === "README.md"));
+    assert.ok(shRes.dirs.get("src").some((e) => e.name === "index.js"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tmpBin, { recursive: true, force: true });
+  }
+});
+
+// RF14: Remote sync planner (offline skip, SWR fresh hit, backoff, force bypass) & stranded-inFlight eviction fuzz
+test("RF14: decideRemoteTreeSync, computeRemoteBackoffMs, and pruneStaleInFlightMap hold invariants over 300 random states", () => {
+  assert.equal(computeRemoteBackoffMs(0), 0);
+  assert.equal(computeRemoteBackoffMs(1), 15000);
+  assert.equal(computeRemoteBackoffMs(2), 30000);
+  assert.equal(computeRemoteBackoffMs(3), 60000);
+  assert.equal(computeRemoteBackoffMs(4), 120000);
+  assert.equal(computeRemoteBackoffMs(99), 120000);
+
+  // Legacy bare Promise (stranded across reload) is ALWAYS treated as stale
+  assert.equal(isStaleInFlight(Promise.resolve(), 1000, 20000), true);
+  assert.equal(isStaleInFlight({ startedAt: 1000, deadlineAt: 20000 }, 5000, 20000), false);
+  assert.equal(isStaleInFlight({ startedAt: 1000, deadlineAt: 20000 }, 20000, 20000), true);
+
+  const map = new Map([
+    ["legacy", Promise.resolve()],
+    ["expired", { startedAt: 1000, deadlineAt: 4000 }],
+    ["fresh", { startedAt: 4500, deadlineAt: 20000 }],
+  ]);
+  const evicted = pruneStaleInFlightMap(map, 5000, 20000);
+  assert.deepEqual(evicted.sort(), ["expired", "legacy"]);
+  assert.equal(map.has("fresh"), true);
+  assert.equal(map.size, 1);
+
+  const rng = makeRng(2026122201);
+  for (let i = 0; i < 300; i++) {
+    const now = 1_000_000;
+    const isOnline = rng() < 0.75;
+    const force = rng() < 0.2;
+    const visiting = rng() < 0.5;
+    const hasEntries = rng() < 0.7;
+    const syncedAt = rng() < 0.6 ? now - Math.floor(rng() * 40000) : 0;
+    const backoffUntil = rng() < 0.3 ? now + Math.floor(rng() * 60000) - 10000 : 0;
+    const decision = decideRemoteTreeSync({ isOnline, force, visiting, hasEntries, syncedAt, backoffUntil, now, freshTtlMs: REMOTE_FRESH_TTL_MS });
+    if (force) assert.equal(decision, "full-sync", "manual force must ALWAYS bypass offline/backoff/fresh cache");
+    else if (!isOnline) assert.equal(decision, "skip-offline", "offline machine must NEVER fire background SSH execs");
+    else if (backoffUntil > now) assert.equal(decision, "skip-backoff", "active backoff must suppress background SSH storms");
+    else if (hasEntries && syncedAt > 0 && (now - syncedAt) < REMOTE_FRESH_TTL_MS) assert.equal(decision, "fresh-hit", "fresh SWR hit must cost 0 SSH execs");
+    else assert.ok(decision === "delta-sync" || decision === "full-sync");
+  }
+});
+
+// RF15: Hung SSH RPCs ALWAYS reject via raceWithSleep deadline + docs.scanDocuments rejects nonexistent remote cwd cleanly
+test("RF15: hung SSH RPCs reject cleanly via sleepFn deadline and missing remote cwd fails fast in docs.scanDocuments", async () => {
+  const fastSleep = () => new Promise((r) => setTimeout(r, 15));
+  const neverExec = () => new Promise(() => {});
+
+  await assert.rejects(
+    () => raceWithSleep(new Promise(() => {}), 15, fastSleep, "test-op"),
+    /timed out/,
+  );
+  await assert.rejects(
+    () => batchSyncRemote("/r", [], "stuck-host", neverExec, { sleepFn: fastSleep, timeoutMs: 2000 }),
+    /timed out/,
+  );
+  await assert.rejects(
+    () => batchListDirsRemote("/r", ["."], "stuck-host", neverExec, { sleepFn: fastSleep, timeoutMs: 2000 }),
+    /timed out/,
+  );
+  await assert.rejects(
+    () => batchGitStatusRemote("/r", "stuck-host", neverExec, { sleepFn: fastSleep, timeoutMs: 2000 }),
+    /timed out/,
+  );
+  await assert.rejects(
+    () => scanDocuments("/r", "stuck-host", neverExec, 100, { sleepFn: fastSleep, timeoutMs: 2000 }),
+    /timed out/,
+  );
+
+  if (process.platform !== "win32") {
+    const missingPath = path.join(os.tmpdir(), `herdr-nonexistent-${Date.now()}`);
+    await assert.rejects(
+      () => scanDocuments(missingPath, "host-a", localExec, 100),
+      /Not a directory/,
+      "remote docs scan on nonexistent cwd must fail fast instead of scanning $HOME",
+    );
+  }
+});
+
+// RF16: Windows SSH remote 1-RTT PowerShell fallback parser & automatic capability switch
+test("RF16: batchSyncRemote falls back to 1-RTT PowerShell when remote SSH lacks POSIX sh", async () => {
+  const psScript = buildBatchDirsWindowsScript("C:\\Users\\dev\\proj", [".", "src"], 200);
+  assert.ok(psScript.includes("ConvertTo-Json") && psScript.includes("Get-ChildItem"));
+  const parsed = parseBatchDirsWindowsOutput(JSON.stringify({
+    c: { "": [["src", 1], ["README.md", 0], ["subrepo", 2]], src: [["app.ts", 0]], gone: null },
+  }));
+  assert.deepEqual(parsed.get(""), [
+    { name: "src", dir: true, gitMarker: false },
+    { name: "README.md", dir: false, gitMarker: false },
+    { name: "subrepo", dir: true, gitMarker: true },
+  ]);
+  assert.deepEqual(parsed.get("src"), [{ name: "app.ts", dir: false, gitMarker: false }]);
+  assert.equal(parsed.get("gone"), null);
+
+  let seenCmds = [];
+  const winRemoteExec = async (cmd) => {
+    seenCmds.push(cmd);
+    if (cmd === "sh") throw new Error("cannot start sh: program not found");
+    return { code: 0, stdout: JSON.stringify({ c: { "": [["win.txt", 0]] } }), stderr: "" };
+  };
+  const r1 = await batchSyncRemote("C:\\proj", [], "win-ssh-rf16", winRemoteExec);
+  assert.equal(r1.engine, "powershell");
+  assert.deepEqual(r1.dirs.get(""), [{ name: "win.txt", dir: false, gitMarker: false }]);
+  // Second call goes straight to powershell (0 wasted sh RTT!)
+  seenCmds = [];
+  const r2 = await batchSyncRemote("C:\\proj", [], "win-ssh-rf16", winRemoteExec);
+  assert.deepEqual(seenCmds, ["powershell"]);
+  assert.equal(r2.engine, "powershell");
+});
+
+// RF17: file-editor 1-RTT conditional readFast script (OK / UNCHANGED / MISSING / BINARY / TOOLARGE / sh fallback) & host contracts
+test("RF17: file-editor 1-RTT readFast protocol & SWR/deadline host contracts", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
+  const feRemSrc = fs.readFileSync(new URL("../overlay/mods/file-editor/remote.js", import.meta.url), "utf8");
+  const feMainSrc = fs.readFileSync(new URL("../overlay/mods/file-editor/main.js", import.meta.url), "utf8");
+  const explMainSrc = fs.readFileSync(new URL("../overlay/mods/file-explorer/main.js", import.meta.url), "utf8");
+
+  // Host contract assertions
+  assert.ok(explMainSrc.includes("treeSyncInFlight.clear()") && explMainSrc.includes("entry.inFlight = null"), "file-explorer must sanitize stranded reload Promises");
+  assert.ok(explMainSrc.includes("batchSyncRemote(") && explMainSrc.includes("decideRemoteTreeSync("), "file-explorer must use 1-RTT batchSyncRemote + SWR planner");
+  assert.ok(explMainSrc.includes("cachedTree?.entryTimes ? new Map(cachedTree.entryTimes)"), "file-explorer must preserve entryTimes across Space switches");
+  assert.ok(feRemSrc.includes("remoteTextInFlight.clear()") && feRemSrc.includes("export async function readFast("), "file-editor/remote.js must export readFast and clear stranded inFlight on reload");
+  assert.ok(feMainSrc.includes("remote.getCachedRemoteText(") && feMainSrc.includes("remote.readFast(") && feMainSrc.includes("remote.withDeadline("), "file-editor/main.js must wire L1/L2 SWR cache, 1-RTT conditional look, and bounded SSH deadlines");
+
+  // Extract pure buildReadFastScript + parseReadFastOutput and verify on real filesystem
+  const pyMatch = /const READ_FAST_PY = `([\s\S]*?)`\.trim\(\);/.exec(feRemSrc);
+  assert.ok(pyMatch, "READ_FAST_PY must exist");
+  const pyBody = pyMatch[1].replace(/\\\\/g, "\\");
+  const pyEscaped = pyBody.replace(/'/g, "'\"'\"'");
+  const script = `B=$1; P=$2; MAXB=$3; PREV=$4
+printf '\\n%s:RESP\\n' "$B"
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c '${pyEscaped}' "$P" "$MAXB" "$PREV"
+  exit $?
+fi
+if [ ! -e "$P" ] && [ ! -L "$P" ]; then printf 'MISSING\\n'; exit 0; fi
+[ -f "$P" ] || { echo "Not a regular file" >&2; exit 2; }
+sys=$(uname)
+if [ "$sys" = Darwin ]; then stamp=$(stat -L -f "%z %d %i %.9Fm" "$P" 2>/dev/null)
+else stamp=$(stat -Lc "%s %d %i %Y" -- "$P" 2>/dev/null); fi
+sz=$(printf '%s' "$stamp" | awk '{print $1}')
+if [ -n "$PREV" ] && [ "$PREV" = "$stamp" ]; then printf 'UNCHANGED %s %s\\n' "$sz" "$stamp"; exit 0; fi
+if [ -n "$sz" ] && [ "$sz" -gt "$MAXB" ]; then printf 'TOOLARGE %s %s\\n' "$sz" "$stamp"; exit 0; fi
+printf 'OK %s %s\\n' "\${sz:-0}" "$stamp"
+cat -- "$P"`;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rf17-"));
+  try {
+    const txtFile = path.join(tmp, "hello.md");
+    const binFile = path.join(tmp, "raw.bin");
+    const bigFile = path.join(tmp, "big.txt");
+    fs.writeFileSync(txtFile, "# Hello 世界\nline2\n");
+    fs.writeFileSync(binFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    fs.writeFileSync(bigFile, "x".repeat(500));
+
+    const runOne = (file, maxB = 1048576, prev = "") => {
+      const r = spawnSync("sh", ["-c", script, "fe-read", "B17", file, String(maxB), prev], { encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      const marker = "\nB17:RESP\n";
+      const payload = r.stdout.slice(r.stdout.indexOf(marker) + marker.length);
+      const nl = payload.indexOf("\n");
+      return { header: payload.slice(0, nl).trim(), body: payload.slice(nl + 1) };
+    };
+
+    const ok = runOne(txtFile);
+    assert.ok(ok.header.startsWith("OK "));
+    assert.equal(ok.body, "# Hello 世界\nline2\n");
+    const stamp = ok.header.split(" ").slice(2).join(" ");
+
+    const unch = runOne(txtFile, 1048576, stamp);
+    assert.ok(unch.header.startsWith("UNCHANGED "), "same stamp must return UNCHANGED with 0 body bytes");
+    assert.equal(unch.body, "");
+
+    const miss = runOne(path.join(tmp, "missing.txt"));
+    assert.equal(miss.header, "MISSING");
+
+    const bin = runOne(binFile);
+    assert.ok(bin.header.startsWith("BINARY "), "binary file must be rejected in 0 body bytes");
+    assert.equal(bin.body, "");
+
+    const large = runOne(bigFile, 100);
+    assert.ok(large.header.startsWith("TOOLARGE "), "oversized file must return TOOLARGE in 0 body bytes");
+    assert.equal(large.body, "");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

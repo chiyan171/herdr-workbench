@@ -23,7 +23,13 @@ import Confirm from "./confirm.js";
 import { fileIcon, folderIcon } from "./icons.js";
 import * as ops from "./ops.js";
 import * as docs from "./docs.js";
-import { batchGitStatusRemote, batchListDirsRemote, batchPrefetchChildren, downloadRemoteAndOpenLocal, hostTint, parentDir, PREFETCH_SKIP_DIRS, resolveSpaceLocationForFiles } from "./remote-batch.js";
+import {
+  batchGitStatusRemote, batchListDirsRemote, batchPrefetchChildren, batchSyncRemote,
+  computeRemoteBackoffMs, decideRemoteTreeSync, downloadRemoteAndOpenLocal, hostTint,
+  isStaleInFlight, parentDir, PREFETCH_SKIP_DIRS, pruneStaleInFlightMap, raceWithSleep,
+  REMOTE_ENTRY_TTL_MS, REMOTE_EXEC_TIMEOUT_MS, REMOTE_FRESH_TTL_MS,
+  REMOTE_POLL_INTERVAL_MS, REMOTE_SYNC_DEADLINE_MS, resolveSpaceLocationForFiles,
+} from "./remote-batch.js";
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 import { formatShortcut } from "./shortcut.js";
 import { daemonBaseUrl, findNodeBin as resolveNodeBin, isWinPlatform, openExternalTarget, pathBase } from "./platform-runtime.js";
@@ -40,10 +46,57 @@ const docsCache = globalThis[Symbol.for("file-explorer.docsCache.v2")] instanceo
 const treeCache = globalThis[Symbol.for("file-explorer.treeCache.v1")] instanceof Map
   ? globalThis[Symbol.for("file-explorer.treeCache.v1")]
   : (globalThis[Symbol.for("file-explorer.treeCache.v1")] = new Map());
+const treeSyncInFlight = globalThis[Symbol.for("file-explorer.treeSyncInFlight.v1")] instanceof Map
+  ? globalThis[Symbol.for("file-explorer.treeSyncInFlight.v1")]
+  : (globalThis[Symbol.for("file-explorer.treeSyncInFlight.v1")] = new Map());
+const remoteHealth = globalThis[Symbol.for("file-explorer.remoteHealth.v1")] instanceof Map
+  ? globalThis[Symbol.for("file-explorer.remoteHealth.v1")]
+  : (globalThis[Symbol.for("file-explorer.remoteHealth.v1")] = new Map());
 const remoteHomeCache = globalThis[Symbol.for("file-explorer.remoteHomes.v1")] instanceof Map
   ? globalThis[Symbol.for("file-explorer.remoteHomes.v1")]
   : (globalThis[Symbol.for("file-explorer.remoteHomes.v1")] = new Map());
-const lruSet = (map, k, v, max = 20) => { map.delete(k); map.set(k, v); if (map.size > max) map.delete(map.keys().next().value); };
+// Hot-reload sanitizer: clear any QuickJS Promises stranded by `herdr-app reload` so UI never sticks on 同步中 / 正在刷新.
+treeSyncInFlight.clear();
+for (const entry of docsCache.values()) {
+  if (entry && typeof entry === "object") entry.inFlight = null;
+}
+const lruSet = (map, k, v, max = 40) => { map.delete(k); map.set(k, v); if (map.size > max) map.delete(map.keys().next().value); };
+const DOC_SCAN_DEADLINE_MS = 16000;
+const isRemoteMachineOnline = (on) => {
+  if (!on) return true;
+  const mInfo = (machines() ?? []).find((m) => m?.name === on);
+  return !mInfo || mInfo.layout === "ready";
+};
+const recordRemoteSuccess = (on) => {
+  if (!on) return;
+  remoteHealth.set(on, { failures: 0, backoffUntil: 0, lastError: null, lastOkAt: Date.now() });
+};
+const recordRemoteFailure = (on, err) => {
+  if (!on) return 0;
+  const prev = remoteHealth.get(on) ?? { failures: 0, backoffUntil: 0, lastError: null, lastOkAt: 0 };
+  const failures = (prev.failures || 0) + 1;
+  const delay = computeRemoteBackoffMs(failures);
+  const backoffUntil = Date.now() + delay;
+  remoteHealth.set(on, { failures, backoffUntil, lastError: String(err?.message ?? err), lastOkAt: prev.lastOkAt });
+  return backoffUntil;
+};
+const serializeGit = (git) => ({
+  checkout: git?.checkout ?? null,
+  marks: git?.marks ?? {},
+  changed: git?.changed ?? {},
+  ignored: git?.ignored instanceof Set ? [...git.ignored].slice(0, 1000) : [],
+  rootMark: git?.rootMark ?? null,
+});
+const hydrateGit = (raw) => {
+  if (!raw || typeof raw !== "object") return EMPTY_GIT;
+  return {
+    checkout: raw.checkout ?? null,
+    marks: raw.marks && typeof raw.marks === "object" ? raw.marks : {},
+    changed: raw.changed && typeof raw.changed === "object" ? raw.changed : {},
+    ignored: new Set(Array.isArray(raw.ignored) ? raw.ignored : []),
+    rootMark: raw.rootMark ?? undefined,
+  };
+};
 const docCachePath = (pk) => `${appHome()}/data/file-explorer/docs-cache/${createHash("sha256").update(pk).digest("hex").slice(0, 16)}.json`;
 const treeCachePath = (tk) => `${appHome()}/data/file-explorer/tree-cache/${createHash("sha256").update(tk).digest("hex").slice(0, 16)}.json`;
 const findNodeBin = () => resolveNodeBin({ exec, home: home(), appHome: appHome(), platform: window()?.platform });
@@ -210,6 +263,9 @@ async function gitRoot(cwd, on, atRoot = false) {
 // The key is this mod's own: its scan lists what git ignores too (`--ignored=matching`), which
 // Herdr's (`herdr.repoStatus.v2`) doesn't. Made once, and found again after a reload.
 const scans = globalThis[Symbol.for("file-explorer.repoStatus.v1")] ??= new Map();
+for (const [k, s] of [...scans.entries()]) {
+  if (!s?.pollAt) scans.delete(k);
+}
 
 async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
   const repo = JSON.stringify([on, root]), now = Date.now();
@@ -359,7 +415,12 @@ export default class Files extends View {
     this.cursor = null;
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set();
-    this.entryTimes = new Map(); this.prefetching = new Set();
+    this.entryTimes = new Map(); this.fingerprints = new Map(); this.prefetching = new Set();
+    this.pendingTimes = new Map();
+    this.loadingStartedAt = 0;
+    this.gitFingerprint = ""; this.gitSynced = false;
+    this._lastMachineOnline = null;
+    this._diskPersistAt = 0;
     this.git = EMPTY_GIT;
     this.nestedGit = new Map(); // status for expanded checkouts, by their tree path
     this.inIgnored = false; // the folder shown is itself inside an ignored one
@@ -378,6 +439,43 @@ export default class Files extends View {
     this._pollTimer = cx.timer.every(500, cx => {
       if (window()?.visible === false) return;
       if (this.wideDock && findLayoutNode(layout(), "wide-files-panel")?.hidden) return;
+      const now = Date.now();
+      // Self-heal stranded in-flight remote promises so loading / pending / docs syncing can never deadlock.
+      pruneStaleInFlightMap(treeSyncInFlight, now);
+      if (this.loading && this.loadingStartedAt > 0 && (now - this.loadingStartedAt) > REMOTE_SYNC_DEADLINE_MS + 4000) {
+        this.loading = false;
+        this.loadingStartedAt = 0;
+        if (this.on) recordRemoteFailure(this.on, "Remote refresh timed out");
+        if (!this.entries.size) this.error = "远端同步超时，请点击刷新重试";
+        this.finishRefreshNote(cx);
+        cx.notify();
+      }
+      if (this.pendingTimes?.size) {
+        for (const [p, t0] of [...this.pendingTimes.entries()]) {
+          if (now - t0 > REMOTE_EXEC_TIMEOUT_MS + 4000) {
+            this.pending.delete(p);
+            this.pendingTimes.delete(p);
+          }
+        }
+      }
+      if (this.doc?.syncing && this.root) {
+        const dEntry = docsCache.get(this.docProjKey());
+        if (!dEntry?.inFlight || isStaleInFlight(dEntry.inFlight, now, DOC_SCAN_DEADLINE_MS + 2000)) {
+          if (dEntry) dEntry.inFlight = null;
+          this.doc.syncing = false;
+          if (this.doc.mode === "docs") cx.notify();
+        }
+      }
+      if (this.on) {
+        const online = isRemoteMachineOnline(this.on);
+        if (this._lastMachineOnline === false && online) {
+          remoteHealth.delete(this.on);
+          if (this.context) this.context.catchUp = true;
+        }
+        this._lastMachineOnline = online;
+      } else {
+        this._lastMachineOnline = null;
+      }
       this.refreshIfDue(cx);
     });
     cx.spawn(async cx => {
@@ -731,6 +829,14 @@ export default class Files extends View {
         } catch {}
       }
       if (!this.current(context)) return;
+      if (entry.inFlight && isStaleInFlight(entry.inFlight, Date.now(), DOC_SCAN_DEADLINE_MS + 2000)) {
+        entry.inFlight = null;
+      }
+      if (on && !force) {
+        if (!isRemoteMachineOnline(on)) return;
+        const health = remoteHealth.get(on);
+        if (health?.backoffUntil && Date.now() < health.backoffUntil) return;
+      }
       if (!docs.shouldRefreshIndex(entry, Date.now(), { force, dirty })) {
         if (entry.index.items.length && this._warmedIndex !== entry.index) {
           this._warmedIndex = entry.index;
@@ -740,28 +846,40 @@ export default class Files extends View {
         return;
       }
       if (!entry.inFlight) {
-        entry.inFlight = (async () => {
+        const startedAt = Date.now();
+        const flight = {
+          startedAt,
+          deadlineAt: startedAt + DOC_SCAN_DEADLINE_MS,
+          promise: null,
+        };
+        flight.promise = (async () => {
           const outFile = docCachePath(pk);
           const node = !on ? await findNodeBin() : null;
           if (!on && node) {
-            const r = await exec(node, [`${appHome()}/mods/file-explorer/doc-index.mjs`, cwd, outFile, String(docs.MAX_DOCS)], { timeout: 15000 });
+            const r = await raceWithSleep(
+              exec(node, [`${appHome()}/mods/file-explorer/doc-index.mjs`, cwd, outFile, String(docs.MAX_DOCS)], { timeout: 15000 }),
+              DOC_SCAN_DEADLINE_MS,
+              (ms) => cx.sleep(ms),
+              "local doc-index",
+            );
             if (r.code !== 0) throw new Error(r.stderr?.trim() || `doc-index failed (exit ${r.code})`);
             let parsedIdx = null;
             try { parsedIdx = JSON.parse(await readFile(outFile, "utf8")); } catch { parsedIdx = null; }
             if (parsedIdx) return docs.normalizeIndex(parsedIdx);
           }
-          const scanned = await docs.scanDocuments(cwd, on, exec);
+          const scanned = await docs.scanDocuments(cwd, on, exec, docs.MAX_DOCS, { sleepFn: (ms) => cx.sleep(ms), timeoutMs: 12000 });
           const idx = docs.buildIndexFromItems(scanned.items, scanned.truncated);
           mkdir(`${appHome()}/data/file-explorer/docs-cache`, { recursive: true })
             .then(() => writeFile(outFile, JSON.stringify(idx), "utf8"))
             .catch(() => {});
           return idx;
-        })().finally(() => { entry.inFlight = null; });
+        })().finally(() => { if (entry.inFlight === flight) entry.inFlight = null; });
+        entry.inFlight = flight;
       }
       this.doc.syncing = true; this.doc.error = null;
       if (!silent && this.doc.mode === "docs") cx.notify();
       try {
-        const nextIdx = await entry.inFlight;
+        const nextIdx = await raceWithSleep(entry.inFlight.promise, DOC_SCAN_DEADLINE_MS + 1000, (ms) => cx.sleep(ms), "docs sync");
         entry.index = nextIdx; entry.scannedAt = Date.now();
         if (this.current(context)) { this.doc.index = nextIdx; this.doc.error = null; this.doc.rev++; }
         if (!this.current(context)) return;
@@ -830,22 +948,44 @@ export default class Files extends View {
     return this.context === context && this.resolveKey() === context.key;
   }
 
-  persistRemoteTreeCache(context) {
-    if (!context?.on) return;
+  persistRemoteTreeCache(context, { writeDisk = true } = {}) {
+    if (!context?.key) return;
+    const now = Date.now();
+    const syncedAt = context.syncedAt || now;
     lruSet(treeCache, context.key, {
       entries: new Map(this.entries),
+      entryTimes: new Map(this.entryTimes),
+      fingerprints: new Map(this.fingerprints),
       git: this.git,
+      gitFingerprint: this.gitFingerprint || "",
+      gitSynced: Boolean(this.gitSynced),
       nestedGit: new Map(this.nestedGit),
       top: this.top,
       inIgnored: this.inIgnored,
-    }, 20);
+      syncedAt,
+    }, 40);
+    if (!writeDisk) return;
+    if (now - (this._diskPersistAt || 0) < 600 && this._diskPersistKey === context.key) return;
+    this._diskPersistAt = now;
+    this._diskPersistKey = context.key;
+    const payload = {
+      v: 2,
+      entries: [...this.entries.entries()],
+      entryTimes: [...this.entryTimes.entries()],
+      fingerprints: [...this.fingerprints.entries()],
+      git: serializeGit(this.git),
+      gitFingerprint: this.gitFingerprint || "",
+      top: this.top,
+      inIgnored: Boolean(this.inIgnored),
+      ts: syncedAt,
+    };
     mkdir(`${appHome()}/data/file-explorer/tree-cache`, { recursive: true })
-      .then(() => writeFile(treeCachePath(context.key), JSON.stringify({ entries: [...this.entries.entries()], top: this.top, ts: Date.now() }), "utf8"))
+      .then(() => writeFile(treeCachePath(context.key), JSON.stringify(payload), "utf8"))
       .catch(() => {});
   }
 
   prefetchVisibleChildren(parentRels, context, cx) {
-    if (!context?.on || checking()) return;
+    if (!context?.on || checking() || !isRemoteMachineOnline(context.on)) return;
     const parents = Array.isArray(parentRels) ? parentRels : [parentRels];
     const targets = [];
     for (const parentRel of parents) {
@@ -856,15 +996,17 @@ export default class Files extends View {
         const childRel = parentRel ? `${parentRel}/${e.name}` : e.name;
         if (this.entries.has(childRel) || this.prefetching.has(childRel)) continue;
         targets.push(childRel);
-        if (targets.length >= 16) break;
+        if (targets.length >= 20) break;
       }
-      if (targets.length >= 16) break;
+      if (targets.length >= 20) break;
     }
     if (!targets.length) return;
     for (const t of targets) this.prefetching.add(t);
     cx.spawn(async (cx2) => {
       try {
-        const fetched = await batchPrefetchChildren(context.cwd, targets, context.on, exec, { maxDirs: 16, perDirLimit: 300 });
+        const fetched = await batchPrefetchChildren(context.cwd, targets, context.on, exec, {
+          maxDirs: 20, perDirLimit: 300, sleepFn: (ms) => cx2.sleep(ms),
+        });
         if (!this.current(context)) return;
         const now = Date.now();
         let touchedExpanded = false;
@@ -886,19 +1028,22 @@ export default class Files extends View {
     });
   }
 
-  async loadFolder(path, context) {
+  async loadFolder(path, context, sleepFn = null) {
     const { on, cwd: root } = context;
     let entries;
     if (on) {
-      const dirs = await batchListDirsRemote(root, [path || "."], on, exec, { perDirLimit: PER_FOLDER, includeRoot: !path });
+      const dirs = await batchListDirsRemote(root, [path || "."], on, exec, {
+        perDirLimit: PER_FOLDER, includeRoot: !path, sleepFn,
+      });
       entries = dirs.get(path) ?? [];
     } else {
       const cwd = path ? ops.under(root, path) : root;
       entries = await directory(cwd, on);
-      for (const entry of entries) {
-        if (!entry.gitMarker) continue;
+      const gitEntries = entries.filter((e) => e.gitMarker);
+      if (gitEntries.length) {
+        const roots = await Promise.all(gitEntries.map((e) => gitRoot(ops.under(cwd, e.name), on, true)));
         if (!this.current(context) || (path && !this.folders.has(path))) return;
-        entry.repo = await gitRoot(ops.under(cwd, entry.name), on, true);
+        for (let i = 0; i < gitEntries.length; i++) gitEntries[i].repo = roots[i];
       }
     }
     if (!this.current(context) || (path && !this.folders.has(path))) return;
@@ -961,8 +1106,12 @@ export default class Files extends View {
   // opening one re-reads it over the cached rows; locally their rows, which are read again fast.
   manualRefresh(cx) {
     if (!this.root) return;
-    if (this.on) this.entryTimes = new Map();
-    else for (const path of [...this.entries.keys()]) if (path && !this.folders.has(path)) this.entries.delete(path);
+    if (this.on) {
+      this.entryTimes = new Map();
+      this.fingerprints?.clear?.();
+      this.gitFingerprint = "";
+      this.gitSynced = false;
+    } else for (const path of [...this.entries.keys()]) if (path && !this.folders.has(path)) this.entries.delete(path);
     this.refreshNote = { state: "running" };
     this.refresh(cx, true);
     if (!this.loading) this.finishRefreshNote(cx);
@@ -1019,11 +1168,16 @@ export default class Files extends View {
       }
       this.cursor = this.scrollTo = null;
       const saved = this.saved.get(next), cachedTree = treeCache.get(next);
-      this.context = { key: next, cwd, on, space, dirtyAt: 0 }; this.root = cwd; this.on = on;
+      this.context = { key: next, cwd, on, space, dirtyAt: 0, syncedAt: cachedTree?.syncedAt || 0 }; this.root = cwd; this.on = on;
       if (cwd && this.remotePathInput) this.remotePathInput.set_value(cwd);
-      if (on && !cwd && !remoteHomeCache.has(on) && !checking()) {
+      if (on && !cwd && !remoteHomeCache.has(on) && !checking() && isRemoteMachineOnline(on)) {
         cx.spawn(async (cx2) => {
-          const r = await exec("sh", ["-c", 'printf %s "$HOME"'], { on, timeout: 5000 }).catch(() => null);
+          const r = await raceWithSleep(
+            exec("sh", ["-c", 'printf %s "$HOME"'], { on, timeout: 5000 }),
+            6000,
+            (ms) => cx2.sleep(ms),
+            `remote home (${on})`,
+          ).catch(() => null);
           const h = r?.code === 0 ? r.stdout.trim() : "";
           if (h.startsWith("/")) {
             remoteHomeCache.set(on, h);
@@ -1037,9 +1191,13 @@ export default class Files extends View {
       this.entries = cachedTree ? new Map(cachedTree.entries) : new Map();
       this.folders = new Set(saved?.folders);
       this.pending = new Set();
-      this.entryTimes = new Map();
+      this.pendingTimes = new Map();
+      this.entryTimes = cachedTree?.entryTimes ? new Map(cachedTree.entryTimes) : new Map();
+      this.fingerprints = cachedTree?.fingerprints ? new Map(cachedTree.fingerprints) : new Map();
       this.prefetching = new Set();
       this.git = cachedTree?.git ?? EMPTY_GIT;
+      this.gitFingerprint = cachedTree?.gitFingerprint ?? "";
+      this.gitSynced = Boolean(cachedTree?.gitSynced);
       this.nestedGit = cachedTree ? new Map(cachedTree.nestedGit) : new Map();
       this.error = null; this.limited = false;
       this.inIgnored = Boolean(cachedTree?.inIgnored); this.top = cachedTree?.top ?? null;
@@ -1049,6 +1207,7 @@ export default class Files extends View {
       this.last = null;
       this.loading = false; this.again = false;
       this.refreshNote = null; // ↻ spoke of the folder that was shown
+      this.loadingStartedAt = 0;
       if (this.pendingReveal && this.root) {
         const pr = this.pendingReveal;
         this.pendingReveal = null;
@@ -1056,7 +1215,7 @@ export default class Files extends View {
       }
       const pk = this.docProjKey(cwd, on), cachedDocs = cwd ? docsCache.get(pk) : null;
       this.doc.index = cachedDocs?.index ?? docs.EMPTY_INDEX;
-      this.doc.syncing = Boolean(cachedDocs?.inFlight);
+      this.doc.syncing = Boolean(cachedDocs?.inFlight && !isStaleInFlight(cachedDocs.inFlight, Date.now(), DOC_SCAN_DEADLINE_MS + 2000));
       this.doc.error = null; this.doc.rev++;
     }
     const context = this.context;
@@ -1070,6 +1229,37 @@ export default class Files extends View {
     // A change that lands while a load runs (a move just made) is read by one more load, forced
     // if any of the asks was.
     if (this.loading) { this.again = this.again === "force" || force ? "force" : true; return; }
+    if (on) {
+      if (force) remoteHealth.delete(on);
+      const online = isRemoteMachineOnline(on);
+      const health = remoteHealth.get(on);
+      const decision = decideRemoteTreeSync({
+        isOnline: online,
+        force,
+        visiting,
+        hasEntries: this.entries.size > 0,
+        syncedAt: context.syncedAt || 0,
+        backoffUntil: health?.backoffUntil || 0,
+        now,
+        freshTtlMs: REMOTE_FRESH_TTL_MS,
+      });
+      if (decision === "skip-offline") {
+        context.catchUp = false;
+        context.pollAt = context.watchAt = now + 5000;
+        if (!this.entries.size) this.error = `SSH 远程机 ${on} 当前未连接`;
+        return;
+      }
+      if (decision === "fresh-hit") {
+        context.catchUp = false;
+        context.pollAt = context.watchAt = (context.syncedAt || now) + REMOTE_POLL_INTERVAL_MS;
+        return;
+      }
+      if (decision === "skip-backoff") {
+        context.catchUp = false;
+        context.pollAt = context.watchAt = health.backoffUntil;
+        return;
+      }
+    }
     if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
     const request = {
       after: visiting ? now + 1 : context.dirtyAt,
@@ -1078,80 +1268,150 @@ export default class Files extends View {
       allowInactive: force || visiting,
     };
     context.catchUp = false;
-    context.pollAt = context.watchAt = now + (on ? 15000 : 10000);
+    context.pollAt = context.watchAt = now + (on ? REMOTE_POLL_INTERVAL_MS : 10000);
     // The scan, the watch and the git calls run for real: not in a check.
     if (checking()) return;
-    if (visiting && this.doc.mode === "tree") {
-      // Overlap the cached document index with the first SSH tree and git requests.
+    if (!on && visiting && this.doc.mode === "tree") {
+      // Overlap local cached document index with the tree load (on SSH, defer until Phase 1 finishes to avoid channel contention).
       this.ensureDocs(cx, { silent: true });
     }
     this.loading = true;
+    this.loadingStartedAt = now;
     this.limited = false;
     cx.spawn(async cx => {
       try {
-        // Tier-2 disk cache hydration (<2ms) for remote trees on cold visit
-        if (on && visiting && !treeCache.has(context.key)) {
+        // Tier-2 disk cache hydration (<2ms) for BOTH remote and local trees on cold visit
+        if (visiting && !treeCache.has(context.key)) {
           try {
             const disk = JSON.parse(await readFile(treeCachePath(context.key), "utf8"));
             if (Array.isArray(disk?.entries) && this.current(context) && !this.entries.size) {
               this.entries = new Map(disk.entries);
+              if (Array.isArray(disk.entryTimes)) this.entryTimes = new Map(disk.entryTimes);
+              if (Array.isArray(disk.fingerprints)) this.fingerprints = new Map(disk.fingerprints);
+              if (disk.git) this.git = hydrateGit(disk.git);
+              this.gitFingerprint = typeof disk.gitFingerprint === "string" ? disk.gitFingerprint : "";
               this.top = disk.top ?? null;
+              this.inIgnored = Boolean(disk.inIgnored);
               this.treeRev++;
               cx.notify();
             }
           } catch {}
         }
-        // Phase 1 (FAST 1-RTT): list root + expanded folders with ZERO git status blocking!
+        // Phase 1 (FAST 1-RTT Super-Snapshot + Conditional Delta Sync + Built-in Depth-2 Prefetch + Git Fingerprint)
         if (on) {
-          const dirs = await batchListDirsRemote(cwd, [...this.folders], on, exec, { perDirLimit: PER_FOLDER });
-          if (!this.current(context)) return;
-          const nowTs = Date.now();
-          let used = 0;
-          for (const [rel, list] of dirs.entries()) {
-            if (list === null) {
-              this.folders.delete(rel);
-              this.entries.delete(rel);
-              continue;
-            }
-            const sliced = list.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used)))
-              .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
-            this.entries.set(rel, sliced);
-            this.entryTimes.set(rel, nowTs);
-            used += sliced.length;
-            if (list.length > PER_FOLDER || used >= TOTAL) this.limited = true;
+          const sleepFn = (ms) => cx.sleep(ms);
+          pruneStaleInFlightMap(treeSyncInFlight, Date.now());
+          const flightKey = `${context.key}\0${[...this.folders].sort().join("\n")}`;
+          let flight = !force ? treeSyncInFlight.get(flightKey) : null;
+          if (!flight) {
+            const startedAt = Date.now();
+            flight = {
+              startedAt,
+              deadlineAt: startedAt + REMOTE_SYNC_DEADLINE_MS,
+              promise: batchSyncRemote(cwd, [...this.folders], on, exec, {
+                perDirLimit: PER_FOLDER,
+                prefetchMax: 24,
+                prefetchLimit: 300,
+                prevFingerprints: force ? null : this.fingerprints,
+                force,
+                sleepFn,
+              }).finally(() => {
+                if (treeSyncInFlight.get(flightKey) === flight) treeSyncInFlight.delete(flightKey);
+              }),
+            };
+            treeSyncInFlight.set(flightKey, flight);
           }
-          this.nestedGit = new Map();
-          this.error = null;
-          this.treeRev++;
-          context.pollAt = nowTs + 15000;
-          context.watchAt = context.pollAt;
-          context.dirtyAt = 0;
-          this.persistRemoteTreeCache(context);
-          // Phase 2 (non-blocking background): lightweight git status (no --ignored=matching) + speculative child prefetch!
-          this.prefetchVisibleChildren(["", ...this.folders], context, cx);
-          cx.spawn(async (cx2) => {
-            try {
-              const gs = await batchGitStatusRemote(cwd, on, exec);
-              if (!this.current(context)) return;
-              const git = gs.gitRoot ? gitMarks(gs.gitStatus, gs.gitRoot) : EMPTY_GIT;
-              this.git = git;
-              this.top = gs.gitRoot;
-              this.inIgnored = [...git.ignored].some((p) => ops.within(cwd, p));
+          const res = await raceWithSleep(flight.promise, REMOTE_SYNC_DEADLINE_MS + 1000, sleepFn, `remote sync (${on})`);
+          if (!this.current(context)) return;
+          recordRemoteSuccess(on);
+          const nowTs = Date.now();
+          for (const [rel, fp] of res.fingerprints.entries()) this.fingerprints.set(rel, fp);
+          if (res.unchanged && this.entries.size > 0) {
+            for (const rel of ["", ...this.folders]) {
+              if (this.entries.has(rel)) this.entryTimes.set(rel, nowTs);
+            }
+            context.syncedAt = nowTs;
+            context.pollAt = nowTs + REMOTE_POLL_INTERVAL_MS;
+            context.watchAt = context.pollAt;
+            context.dirtyAt = 0;
+            this.error = null;
+            this.persistRemoteTreeCache(context, { writeDisk: false });
+          } else {
+            let used = 0;
+            for (const [rel, list] of res.dirs.entries()) {
+              if (list === null) {
+                this.folders.delete(rel);
+                this.entries.delete(rel);
+                this.entryTimes.delete(rel);
+                this.fingerprints.delete(rel);
+                continue;
+              }
+              const sliced = list.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used)))
+                .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+              this.entries.set(rel, sliced);
+              this.entryTimes.set(rel, nowTs);
+              used += sliced.length;
+              if (list.length > PER_FOLDER || used >= TOTAL) this.limited = true;
+            }
+            this.nestedGit = new Map();
+            this.error = null;
+            this.treeRev++;
+            context.syncedAt = nowTs;
+            context.pollAt = nowTs + REMOTE_POLL_INTERVAL_MS;
+            context.watchAt = context.pollAt;
+            context.dirtyAt = 0;
+            this.persistRemoteTreeCache(context);
+          }
+          // Phase 2: Only run separate child prefetch when remote fell back to POSIX sh (Python3 super-sync already prefetched 24 child dirs in Phase 1!)
+          if (!res.hasGitInfo) {
+            this.prefetchVisibleChildren(["", ...this.folders], context, cx);
+          }
+          // Phase 2 Git: Skip completely when not in a git repo OR when git fingerprint is unchanged!
+          const needGit = !res.hasGitInfo
+            ? true
+            : Boolean(res.gitTop && (force || !this.gitSynced || res.gitTop !== this.top || res.gitFingerprint !== this.gitFingerprint));
+          if (res.hasGitInfo && !res.gitTop) {
+            if (this.top !== null || this.git !== EMPTY_GIT) {
+              this.git = EMPTY_GIT;
+              this.top = null;
+              this.gitFingerprint = "";
+              this.gitSynced = true;
+              this.inIgnored = false;
               this.treeRev++;
               this.persistRemoteTreeCache(context);
-              cx2.notify();
-            } catch {}
-          });
+            } else {
+              this.gitSynced = true;
+            }
+          } else if (needGit) {
+            const targetGitFp = res.gitFingerprint || "";
+            cx.spawn(async (cx2) => {
+              try {
+                const gs = await batchGitStatusRemote(cwd, on, exec, { sleepFn: (ms) => cx2.sleep(ms) });
+                if (!this.current(context)) return;
+                const git = gs.gitRoot ? gitMarks(gs.gitStatus, gs.gitRoot) : EMPTY_GIT;
+                this.git = git;
+                this.top = gs.gitRoot;
+                this.gitFingerprint = targetGitFp;
+                this.gitSynced = true;
+                this.inIgnored = [...git.ignored].some((p) => ops.within(cwd, p));
+                this.treeRev++;
+                this.persistRemoteTreeCache(context);
+                cx2.notify();
+              } catch {}
+            });
+          }
+          if (visiting && this.doc.mode === "tree") {
+            this.ensureDocs(cx, { silent: true });
+          }
           return;
         }
         this.watchRoot(cwd, context, cx);
         const dirtyAtListing = context.dirtyAt;
-        for (const path of ["", ...this.folders]) {
-          if (!this.current(context)) return;
-          // Moved or put in the Trash since the load began: there is nothing to list.
-          if (path && !this.folders.has(path)) continue;
-          await this.loadFolder(path, context);
-        }
+        const localTargets = ["", ...this.folders].filter((p) => !p || this.folders.has(p));
+        await Promise.all(localTargets.map((p) => this.loadFolder(p, context)));
+        if (!this.current(context)) return;
+        // Paint local directory rows immediately without waiting behind slow git status!
+        cx.notify();
         const root = await gitRoot(cwd, on);
         if (!this.current(context)) return;
         const repos = new Map();
@@ -1179,15 +1439,28 @@ export default class Files extends View {
         // Retry a watch that reused an older scan when that repository's cooldown ends.
         context.watchAt = Number.isFinite(deferredWatchAt) ? deferredWatchAt : Number.isFinite(watchAt) ? watchAt : Date.now();
         context.pollAt = Number.isFinite(pollAt) ? pollAt : Date.now() + 10000;
+        context.syncedAt = Date.now();
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
         this.git = git; this.nestedGit = nestedGit; this.top = root; this.error = null;
         this.inIgnored = [...git.ignored].some(path => ops.within(cwd, path));
         this.treeRev++;
-        lruSet(treeCache, context.key, { entries: new Map(this.entries), git, nestedGit: new Map(nestedGit), top: root, inIgnored: this.inIgnored }, 20);
-      } catch (e) { if (this.current(context)) this.error = String(e); }
+        this.persistRemoteTreeCache(context);
+      } catch (e) {
+        if (this.current(context)) {
+          if (on) {
+            const backoffUntil = recordRemoteFailure(on, e);
+            context.pollAt = Math.max(context.pollAt || 0, backoffUntil);
+            // Keep cached remote tree visible on transient background sync errors; surface error on cold empty or manual refresh.
+            if (!this.entries.size || force) this.error = String(e?.message ?? e);
+          } else {
+            this.error = String(e);
+          }
+        }
+      }
       finally {
         if (this.context === context) {
           this.loading = false;
+          this.loadingStartedAt = 0;
           if (this.again) { const forced = this.again === "force"; this.again = false; this.refresh(cx, forced); }
           this.finishRefreshNote(cx);
         }
@@ -1416,32 +1689,35 @@ export default class Files extends View {
         if (this.entries.has(path)) {
           this.prefetchVisibleChildren(path, context, cx);
           const age = Date.now() - (this.entryTimes.get(path) || 0);
-          if (age > 15000 && !this.pending.has(path)) {
+          if (age > REMOTE_ENTRY_TTL_MS && !this.pending.has(path) && isRemoteMachineOnline(this.on)) {
             this.pending.add(path);
+            this.pendingTimes.set(path, Date.now());
             cx.spawn(async (cx2) => {
-              try { await this.loadFolder(path, context); }
+              try { await this.loadFolder(path, context, (ms) => cx2.sleep(ms)); }
               catch {}
-              finally { if (this.context === context) this.pending.delete(path); cx2.notify(); }
+              finally { if (this.context === context) { this.pending.delete(path); this.pendingTimes.delete(path); } cx2.notify(); }
             });
           }
         } else if (!this.pending.has(path)) {
           this.pending.add(path);
+          this.pendingTimes.set(path, Date.now());
           cx.spawn(async (cx2) => {
             try {
-              await this.loadFolder(path, context);
+              await this.loadFolder(path, context, (ms) => cx2.sleep(ms));
               if (this.current(context)) this.prefetchVisibleChildren(path, context, cx2);
-            } catch (e) { if (this.current(context)) this.error = String(e); }
-            finally { if (this.context === context) this.pending.delete(path); cx2.notify(); }
+            } catch (e) { if (this.current(context) && !this.entries.size) this.error = String(e?.message ?? e); }
+            finally { if (this.context === context) { this.pending.delete(path); this.pendingTimes.delete(path); } cx2.notify(); }
           });
         }
       } else if (this.entry(path)?.repo) {
         this.refresh(cx);
       } else if (!this.entries.has(path) && !this.pending.has(path)) {
         this.pending.add(path);
+        this.pendingTimes.set(path, Date.now());
         cx.spawn(async cx => {
           try { await this.loadFolder(path, context); }
           catch (e) { if (this.current(context)) this.error = String(e); }
-          finally { if (this.context === context) this.pending.delete(path); cx.notify(); }
+          finally { if (this.context === context) { this.pending.delete(path); this.pendingTimes.delete(path); } cx.notify(); }
         });
       }
     }
@@ -1542,8 +1818,28 @@ export default class Files extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await Promise.all(missing.map((dir) => this.loadFolder(dir, context)));
-      } finally {
+        if (context.on && missing.length > 0) {
+          // 1-RTT batched ancestor load on SSH instead of N parallel SSH execs!
+          const dirs = await batchListDirsRemote(context.cwd, missing.map((d) => d || "."), context.on, exec, {
+            perDirLimit: PER_FOLDER,
+            includeRoot: missing.includes(""),
+            sleepFn: (ms) => cx.sleep(ms),
+          });
+          if (this.current(context)) {
+            const nowTs = Date.now();
+            for (const [rel, list] of dirs.entries()) {
+              if (!Array.isArray(list)) continue;
+              this.entries.set(rel, list.slice(0, PER_FOLDER).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
+              this.entryTimes.set(rel, nowTs);
+            }
+            this.treeRev++;
+            this.persistRemoteTreeCache(context);
+          }
+        } else {
+          await Promise.all(missing.map((dir) => this.loadFolder(dir, context)));
+        }
+      } catch {}
+      finally {
         this.revealing = false;
         this.treePlanCache = null;
         cx.notify();

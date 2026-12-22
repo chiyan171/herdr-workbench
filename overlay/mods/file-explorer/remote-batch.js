@@ -6,11 +6,84 @@ export function makeBoundary() {
   return `HERDR_FE_${randomBytes(16).toString("hex")}`;
 }
 
+export const REMOTE_FRESH_TTL_MS = 20000;
+export const REMOTE_POLL_INTERVAL_MS = 30000;
+export const REMOTE_ENTRY_TTL_MS = 60000;
+export const REMOTE_EXEC_TIMEOUT_MS = 12000;
+export const REMOTE_SYNC_DEADLINE_MS = 18000;
+
 export const PREFETCH_SKIP_DIRS = new Set([
   ".git", "node_modules", "build", "dist", "target", ".venv", "venv",
   ".cache", "__pycache__", ".next", ".nuxt", "vendor", ".Trash", "Library",
   "DerivedData", "Pods",
 ]);
+
+const remoteShellCaps = globalThis[Symbol.for("file-explorer.remoteShellCaps.v1")] instanceof Map
+  ? globalThis[Symbol.for("file-explorer.remoteShellCaps.v1")]
+  : (globalThis[Symbol.for("file-explorer.remoteShellCaps.v1")] = new Map());
+
+export function raceWithSleep(promise, ms, sleepFn, label = "remote operation") {
+  const p = Promise.resolve(promise);
+  if (typeof sleepFn !== "function" || !(ms > 0)) return p;
+  p.catch(() => {});
+  let settled = false;
+  return new Promise((resolve, reject) => {
+    p.then(
+      (v) => { if (!settled) { settled = true; resolve(v); } },
+      (e) => { if (!settled) { settled = true; reject(e); } },
+    );
+    Promise.resolve(sleepFn(ms)).then(
+      () => { if (!settled) { settled = true; reject(new Error(`${label} timed out after ${ms}ms`)); } },
+      () => {},
+    );
+  });
+}
+
+export function computeRemoteBackoffMs(failures) {
+  const n = Math.max(0, Math.floor(Number(failures) || 0));
+  if (n <= 0) return 0;
+  return Math.min(120000, 15000 * (2 ** Math.min(n - 1, 3)));
+}
+
+export function isStaleInFlight(entry, now = Date.now(), maxAgeMs = REMOTE_SYNC_DEADLINE_MS + 4000) {
+  if (!entry) return false;
+  if (typeof entry.then === "function") return true; // legacy bare Promise stranded across reload
+  const startedAt = Number(entry.startedAt) || 0;
+  const deadlineAt = Number(entry.deadlineAt) || 0;
+  if (!(startedAt > 0) || !(deadlineAt > 0)) return true;
+  if (now >= deadlineAt) return true;
+  return (now - startedAt) >= maxAgeMs;
+}
+
+export function pruneStaleInFlightMap(map, now = Date.now(), maxAgeMs = REMOTE_SYNC_DEADLINE_MS + 4000) {
+  const evicted = [];
+  if (!(map instanceof Map)) return evicted;
+  for (const [key, entry] of [...map.entries()]) {
+    if (isStaleInFlight(entry, now, maxAgeMs)) {
+      map.delete(key);
+      evicted.push(key);
+    }
+  }
+  return evicted;
+}
+
+export function decideRemoteTreeSync({
+  isOnline = true,
+  force = false,
+  visiting = false,
+  hasEntries = false,
+  syncedAt = 0,
+  backoffUntil = 0,
+  now = Date.now(),
+  freshTtlMs = REMOTE_FRESH_TTL_MS,
+} = {}) {
+  if (force) return "full-sync";
+  if (!isOnline) return "skip-offline";
+  if (backoffUntil > 0 && now < backoffUntil) return "skip-backoff";
+  if (hasEntries && syncedAt > 0 && (now - syncedAt) < freshTtlMs) return "fresh-hit";
+  if (hasEntries && !visiting) return "delta-sync";
+  return hasEntries ? "delta-sync" : "full-sync";
+}
 
 // Strict Space-following location resolver for Files:
 // - Active local Space -> on = null, local cwd (never leaks stale SSH focused() or held state)
@@ -128,18 +201,36 @@ export function parseBatchDirsOutput(stdout, boundary) {
   return dirs;
 }
 
-export async function batchListDirsRemote(root, relFolders, on, execFn, { perDirLimit = 500, includeRoot = true } = {}) {
+export async function batchListDirsRemote(root, relFolders, on, execFn, { perDirLimit = 500, includeRoot = true, sleepFn = null, timeoutMs = REMOTE_EXEC_TIMEOUT_MS } = {}) {
   const boundary = makeBoundary();
   const extra = [...new Set((relFolders ?? []).filter((f) => typeof f === "string" && f && f !== "."))];
   const rels = includeRoot ? [".", ...extra] : (extra.length ? extra : ["."]);
   const cap = Math.max(1, Number(perDirLimit) || 500);
-  const r = await execFn("sh", ["-c", buildBatchDirsScript(), "files-dirs", boundary, root, String(cap), ...rels], { on, timeout: 20000 });
+  const effTimeout = Math.max(2000, Number(timeoutMs) || REMOTE_EXEC_TIMEOUT_MS);
+  if (on && remoteShellCaps.get(on) === "windows") {
+    return batchListDirsRemoteWindows(root, rels, on, execFn, { perDirLimit: cap, sleepFn, timeoutMs: effTimeout });
+  }
+  let r;
+  try {
+    r = await raceWithSleep(
+      execFn("sh", ["-c", buildBatchDirsScript(), "files-dirs", boundary, root, String(cap), ...rels], { on, timeout: effTimeout }),
+      effTimeout + 2000,
+      sleepFn,
+      `remote dir list (${on || "local"})`,
+    );
+  } catch (e) {
+    if (on && /cannot start sh|program not found/i.test(String(e?.message ?? e))) {
+      remoteShellCaps.set(on, "windows");
+      return batchListDirsRemoteWindows(root, rels, on, execFn, { perDirLimit: cap, sleepFn, timeoutMs: effTimeout });
+    }
+    throw e;
+  }
   if (r.code !== 0) throw new Error(r.stderr?.trim() || "Cannot list remote folder");
   return parseBatchDirsOutput(r.stdout, boundary);
 }
 
 // 1-RTT speculative prefetch of up to maxDirs visible child folders (skips heavy/ignored dirs; 0 execs when empty).
-export async function batchPrefetchChildren(root, childDirs, on, execFn, { maxDirs = 16, perDirLimit = 300 } = {}) {
+export async function batchPrefetchChildren(root, childDirs, on, execFn, { maxDirs = 16, perDirLimit = 300, sleepFn = null, timeoutMs = REMOTE_EXEC_TIMEOUT_MS } = {}) {
   const targets = [];
   const seen = new Set();
   for (const raw of (childDirs ?? [])) {
@@ -153,7 +244,341 @@ export async function batchPrefetchChildren(root, childDirs, on, execFn, { maxDi
     if (targets.length >= maxDirs) break;
   }
   if (!targets.length) return new Map();
-  return batchListDirsRemote(root, targets, on, execFn, { perDirLimit, includeRoot: false });
+  return batchListDirsRemote(root, targets, on, execFn, { perDirLimit, includeRoot: false, sleepFn, timeoutMs });
+}
+
+// 1-RTT PowerShell fallback when an SSH remote runs Windows (no POSIX sh).
+export function buildBatchDirsWindowsScript(root, rels, perDirLimit = 500) {
+  const q = (s) => `'${String(s ?? "").replace(/['‘’‚‛]/g, "$&$&")}'`;
+  const listExpr = (rels ?? ["."]).map(q).join(",");
+  const cap = Math.max(1, Number(perDirLimit) || 500) + 1;
+  return `[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
+$root=${q(root)}
+if(-not (Test-Path -LiteralPath $root -PathType Container)){ [Console]::Error.WriteLine("Not a directory: $root"); exit 2 }
+$rels=@(${listExpr})
+$out=@{}
+foreach($rel in $rels){
+  $key = if($rel -eq '.' -or -not $rel){ '' } else { $rel.Trim('/\\') }
+  $dir = if($key){ Join-Path $root $key } else { $root }
+  if(-not (Test-Path -LiteralPath $dir -PathType Container)){ $out[$key]=$null; continue }
+  $items=@(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Where-Object Name -ne '.git' | Select-Object -First ${cap} | ForEach-Object {
+    $d = [bool]$_.PSIsContainer
+    $g = $d -and (Test-Path -LiteralPath (Join-Path $_.FullName '.git'))
+    @($_.Name, $(if($g){2}elseif($d){1}else{0}))
+  })
+  $out[$key]=$items
+}
+@{c=$out} | ConvertTo-Json -Depth 4 -Compress`;
+}
+
+export function parseBatchDirsWindowsOutput(stdout) {
+  const dirs = new Map();
+  let parsed = null;
+  try { parsed = JSON.parse(String(stdout ?? "").trim() || "{}"); } catch { return dirs; }
+  const mapObj = parsed?.c && typeof parsed.c === "object" ? parsed.c : {};
+  for (const [rel, arr] of Object.entries(mapObj)) {
+    if (arr === null) { dirs.set(rel, null); continue; }
+    const out = [];
+    if (Array.isArray(arr)) {
+      for (const row of arr) {
+        if (!Array.isArray(row) || !row[0]) continue;
+        const kind = Number(row[1]) || 0;
+        out.push({ name: String(row[0]), dir: kind > 0, gitMarker: kind === 2 });
+      }
+    }
+    dirs.set(rel, out);
+  }
+  return dirs;
+}
+
+async function batchListDirsRemoteWindows(root, rels, on, execFn, { perDirLimit = 500, sleepFn = null, timeoutMs = REMOTE_EXEC_TIMEOUT_MS } = {}) {
+  const script = buildBatchDirsWindowsScript(root, rels, perDirLimit);
+  const r = await raceWithSleep(
+    execFn("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { on, timeout: timeoutMs }),
+    timeoutMs + 2000,
+    sleepFn,
+    `remote win dir list (${on || "local"})`,
+  );
+  if (r.code !== 0) throw new Error(r.stderr?.trim() || "Cannot list remote Windows folder");
+  return parseBatchDirsWindowsOutput(r.stdout);
+}
+
+// 1-RTT Super-Snapshot + Conditional Delta Sync + Built-in Depth-2 Child Prefetch + 0-Subprocess Git Fingerprint.
+// Uses Python3 os.scandir (C-speed d_type, zero extra per-file stat) with automatic zero-extra-RTT POSIX sh fallback.
+// Args: $1=boundary, $2=root, $3=perDirLimit, $4=prefetchMax, $5=prefetchLimit, $6=prevFpJson, $7..$N=relFolders ("." for root).
+const SUPER_SYNC_PY = `
+import os, sys, json
+root = sys.argv[1]
+limit = int(sys.argv[2])
+pf_max = int(sys.argv[3])
+pf_limit = int(sys.argv[4])
+prev_json = sys.argv[5]
+rels = sys.argv[6:]
+if not os.path.isdir(root):
+    sys.stderr.write("Not a directory: " + root + "\\n")
+    sys.exit(2)
+skip = ${JSON.stringify([...PREFETCH_SKIP_DIRS])}
+skip_set = set(skip)
+prev_fp = {}
+if prev_json:
+    try:
+        loaded = json.loads(prev_json)
+        if isinstance(loaded, dict): prev_fp = loaded
+    except Exception:
+        prev_fp = {}
+def dir_fp(p):
+    try:
+        st = os.stat(p)
+        return "%d:%d:%d" % (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size, st.st_ino)
+    except OSError:
+        return None
+def list_one(p, cap):
+    out = []
+    try:
+        with os.scandir(p) as it:
+            for e in it:
+                n = e.name
+                if n == ".git": continue
+                try:
+                    is_d = e.is_dir(follow_symlinks=True)
+                except OSError:
+                    is_d = False
+                g = False
+                if is_d:
+                    g = os.path.exists(os.path.join(p, n, ".git"))
+                out.append([n, 2 if g else (1 if is_d else 0)])
+                if len(out) > cap:
+                    break
+    except OSError:
+        return None
+    return out
+req_rels = []
+seen = set()
+for r in rels:
+    rel = "" if r in ("", ".") else r.strip("/")
+    if rel not in seen:
+        seen.add(rel)
+        req_rels.append(rel)
+fps = {}
+changed = {}
+missing = []
+all_unchanged = bool(prev_fp)
+for rel in req_rels:
+    full = root if not rel else os.path.join(root, rel)
+    fp = dir_fp(full)
+    if fp is None:
+        missing.append(rel)
+        all_unchanged = False
+        continue
+    fps[rel] = fp
+    if prev_fp.get(rel) != fp:
+        all_unchanged = False
+        lst = list_one(full, limit)
+        if lst is None:
+            missing.append(rel)
+        else:
+            changed[rel] = lst
+if pf_max > 0 and changed:
+    pf_seen = set(seen)
+    pf_targets = []
+    for rel, lst in changed.items():
+        for item in lst:
+            if item[1] == 0 or item[0] in skip_set: continue
+            child = (rel + "/" + item[0]) if rel else item[0]
+            if child in pf_seen: continue
+            pf_seen.add(child)
+            pf_targets.append(child)
+            if len(pf_targets) >= pf_max: break
+        if len(pf_targets) >= pf_max: break
+    for child in pf_targets:
+        full = os.path.join(root, child)
+        fp = dir_fp(full)
+        if fp is None: continue
+        fps[child] = fp
+        if prev_fp.get(child) != fp:
+            lst = list_one(full, pf_limit)
+            if lst is not None:
+                changed[child] = lst
+git_top = None
+try:
+    cur = os.path.realpath(root)
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            git_top = cur
+            break
+        par = os.path.dirname(cur)
+        if par == cur: break
+        cur = par
+except OSError:
+    git_top = None
+git_fp = ""
+if git_top:
+    gd = os.path.join(git_top, ".git")
+    if os.path.isfile(gd):
+        try:
+            with open(gd, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read().strip()
+            if txt.startswith("gitdir:"):
+                gd = os.path.normpath(os.path.join(git_top, txt[7:].strip()))
+        except OSError:
+            pass
+    gparts = []
+    for fn in ("HEAD", "index", "packed-refs"):
+        fp_g = dir_fp(os.path.join(gd, fn))
+        if fp_g: gparts.append(fp_g)
+    git_fp = "|".join(gparts)
+sys.stdout.write(json.dumps({"u": all_unchanged and not changed and not missing, "f": fps, "c": changed, "m": missing, "gt": git_top, "gf": git_fp}, separators=(",", ":")))
+`.trim();
+
+export function buildSuperSyncScript() {
+  const pyEscaped = SUPER_SYNC_PY.replace(/'/g, "'\"'\"'");
+  return `B=$1; ROOT=$2; LIMIT=$3; PFMAX=$4; PFLIMIT=$5; PREVFP=$6; shift 6
+if command -v python3 >/dev/null 2>&1; then
+  printf '\\n%s:PYJSON\\n' "$B"
+  python3 -c '${pyEscaped}' "$ROOT" "$LIMIT" "$PFMAX" "$PFLIMIT" "$PREVFP" "$@"
+  code=$?
+  printf '\\n%s:END\\n' "$B"
+  exit $code
+fi
+[ -d "$ROOT" ] || { echo "Not a directory: $ROOT" >&2; exit 2; }
+for arg do
+  if [ "$arg" = "." ] || [ -z "$arg" ]; then dir="$ROOT"; rel=""; else dir="$ROOT/$arg"; rel="$arg"; fi
+  printf '\\n%s:DIR:%s\\n' "$B" "$rel"
+  if [ -d "$dir" ]; then
+    n=0
+    for p in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+      [ -e "$p" ] || [ -L "$p" ] || continue
+      name=\${p##*/}
+      [ "$name" = .git ] && continue
+      kind=f
+      if [ -d "$p" ]; then
+        kind=d
+        if [ -d "$p/.git" ] || [ -f "$p/.git" ]; then kind=g; fi
+      fi
+      printf '%s\\0%s\\0' "$kind" "$name"
+      n=$((n+1)); [ "$n" -gt "$LIMIT" ] && break
+    done
+  else
+    printf '__MISSING__'
+  fi
+done
+printf '\\n%s:END\\n' "$B"`;
+}
+
+export function parseSuperSyncOutput(stdout, boundary) {
+  const text = String(stdout ?? "");
+  const marker = `\n${boundary}:`;
+  const parts = text.split(marker);
+  for (let i = 1; i < parts.length; i++) {
+    const chunk = parts[i];
+    const nl = chunk.indexOf("\n");
+    if (nl < 0) continue;
+    const header = chunk.slice(0, nl);
+    const body = chunk.slice(nl + 1);
+    if (header === "PYJSON") {
+      let raw = null;
+      try { raw = JSON.parse(body.trim()); } catch { raw = null; }
+      if (!raw || typeof raw !== "object") break;
+      const dirs = new Map();
+      const missing = Array.isArray(raw.m) ? raw.m.filter((x) => typeof x === "string") : [];
+      for (const m of missing) dirs.set(m, null);
+      const changedObj = raw.c && typeof raw.c === "object" ? raw.c : {};
+      for (const [rel, arr] of Object.entries(changedObj)) {
+        if (!Array.isArray(arr)) { dirs.set(rel, null); continue; }
+        const out = [];
+        for (let j = 0; j < arr.length; j++) {
+          const row = arr[j];
+          if (!Array.isArray(row) || !row[0]) continue;
+          const k = Number(row[1]) || 0;
+          out.push({ name: String(row[0]), dir: k > 0, gitMarker: k === 2 });
+        }
+        dirs.set(rel, out);
+      }
+      const fingerprints = new Map();
+      const fpObj = raw.f && typeof raw.f === "object" ? raw.f : {};
+      for (const [rel, fp] of Object.entries(fpObj)) {
+        if (typeof fp === "string" && fp) fingerprints.set(rel, fp);
+      }
+      return {
+        unchanged: Boolean(raw.u),
+        dirs,
+        missing,
+        fingerprints,
+        gitTop: typeof raw.gt === "string" && raw.gt ? raw.gt : null,
+        gitFingerprint: typeof raw.gf === "string" ? raw.gf : "",
+        hasGitInfo: true,
+        engine: "python3",
+      };
+    }
+  }
+  const fallbackDirs = parseBatchDirsOutput(stdout, boundary);
+  const missing = [];
+  for (const [rel, list] of fallbackDirs.entries()) if (list === null) missing.push(rel);
+  return {
+    unchanged: false,
+    dirs: fallbackDirs,
+    missing,
+    fingerprints: new Map(),
+    gitTop: null,
+    gitFingerprint: "",
+    hasGitInfo: false,
+    engine: "sh",
+  };
+}
+
+export async function batchSyncRemote(root, relFolders, on, execFn, {
+  perDirLimit = 500,
+  prefetchMax = 24,
+  prefetchLimit = 300,
+  prevFingerprints = null,
+  force = false,
+  sleepFn = null,
+  timeoutMs = REMOTE_EXEC_TIMEOUT_MS,
+} = {}) {
+  const extra = [...new Set((relFolders ?? []).filter((f) => typeof f === "string" && f && f !== "."))];
+  const rels = [".", ...extra];
+  const cap = Math.max(1, Number(perDirLimit) || 500);
+  const effTimeout = Math.max(2000, Number(timeoutMs) || REMOTE_EXEC_TIMEOUT_MS);
+  if (on && remoteShellCaps.get(on) === "windows") {
+    const dirs = await batchListDirsRemoteWindows(root, rels, on, execFn, { perDirLimit: cap, sleepFn, timeoutMs: effTimeout });
+    const missing = [];
+    for (const [rel, list] of dirs.entries()) if (list === null) missing.push(rel);
+    return { unchanged: false, dirs, missing, fingerprints: new Map(), gitTop: null, gitFingerprint: "", hasGitInfo: false, engine: "powershell" };
+  }
+  const boundary = makeBoundary();
+  let prevFpJson = "";
+  if (!force && prevFingerprints && prevFingerprints.size > 0) {
+    const subset = {};
+    for (const r of rels) {
+      const k = r === "." ? "" : r.replace(/^\/+|\/+$/g, "");
+      if (prevFingerprints.has(k)) subset[k] = prevFingerprints.get(k);
+    }
+    if (Object.keys(subset).length > 0) prevFpJson = JSON.stringify(subset);
+  }
+  let r;
+  try {
+    r = await raceWithSleep(
+      execFn(
+        "sh",
+        ["-c", buildSuperSyncScript(), "files-sync", boundary, root, String(cap), String(Math.max(0, Number(prefetchMax) || 0)), String(Math.max(1, Number(prefetchLimit) || 300)), prevFpJson, ...rels],
+        { on, timeout: effTimeout },
+      ),
+      effTimeout + 2000,
+      sleepFn,
+      `remote sync (${on || "local"})`,
+    );
+  } catch (e) {
+    if (on && /cannot start sh|program not found/i.test(String(e?.message ?? e))) {
+      remoteShellCaps.set(on, "windows");
+      const dirs = await batchListDirsRemoteWindows(root, rels, on, execFn, { perDirLimit: cap, sleepFn, timeoutMs: effTimeout });
+      const missing = [];
+      for (const [rel, list] of dirs.entries()) if (list === null) missing.push(rel);
+      return { unchanged: false, dirs, missing, fingerprints: new Map(), gitTop: null, gitFingerprint: "", hasGitInfo: false, engine: "powershell" };
+    }
+    throw e;
+  }
+  if (r.code !== 0) throw new Error(r.stderr?.trim() || "Cannot list remote folder");
+  return parseSuperSyncOutput(r.stdout, boundary);
 }
 
 // 1-RTT lightweight remote git status (NO --ignored=matching, avoiding 49KB/+1.1s remote stalls).
@@ -188,9 +613,16 @@ export function parseGitStatusRemoteOutput(stdout, boundary) {
   return { gitRoot, gitStatus };
 }
 
-export async function batchGitStatusRemote(root, on, execFn) {
+export async function batchGitStatusRemote(root, on, execFn, { sleepFn = null, timeoutMs = REMOTE_EXEC_TIMEOUT_MS } = {}) {
+  if (on && remoteShellCaps.get(on) === "windows") return { gitRoot: null, gitStatus: "" };
   const boundary = makeBoundary();
-  const r = await execFn("sh", ["-c", buildGitStatusRemoteScript(), "files-git", boundary, root], { on, timeout: 15000 });
+  const effTimeout = Math.max(2000, Number(timeoutMs) || REMOTE_EXEC_TIMEOUT_MS);
+  const r = await raceWithSleep(
+    execFn("sh", ["-c", buildGitStatusRemoteScript(), "files-git", boundary, root], { on, timeout: effTimeout }),
+    effTimeout + 2000,
+    sleepFn,
+    `remote git status (${on || "local"})`,
+  );
   if (r.code !== 0) return { gitRoot: null, gitStatus: "" };
   return parseGitStatusRemoteOutput(r.stdout, boundary);
 }
@@ -272,10 +704,16 @@ export function parseBatchTreeOutput(stdout, boundary) {
   return { dirs, gitRoot, gitStatus };
 }
 
-export async function batchRefreshRemote(root, relFolders, on, execFn) {
+export async function batchRefreshRemote(root, relFolders, on, execFn, { sleepFn = null, timeoutMs = REMOTE_SYNC_DEADLINE_MS } = {}) {
   const boundary = makeBoundary();
   const rels = [".", ...new Set((relFolders ?? []).filter((f) => typeof f === "string" && f && f !== "."))];
-  const r = await execFn("sh", ["-c", buildBatchTreeScript(), "files-batch", boundary, root, ...rels], { on, timeout: 25000 });
+  const effTimeout = Math.max(2000, Number(timeoutMs) || REMOTE_SYNC_DEADLINE_MS);
+  const r = await raceWithSleep(
+    execFn("sh", ["-c", buildBatchTreeScript(), "files-batch", boundary, root, ...rels], { on, timeout: effTimeout }),
+    effTimeout + 2000,
+    sleepFn,
+    `remote tree refresh (${on || "local"})`,
+  );
   if (r.code !== 0) throw new Error(r.stderr?.trim() || "Cannot list remote folder");
   return parseBatchTreeOutput(r.stdout, boundary);
 }

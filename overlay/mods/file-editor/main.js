@@ -609,46 +609,111 @@ export default class FileEditor extends View {
     const reveal = doc => { if (show && revealSel) cx.timer.after(REFOCUS_SOON, cx => { if (this.docs.includes(doc) && this.shown(doc)) this.reveal(doc, revealSel, cx); }); };
     if (d.kind === "html" && d.preview && !d.wvSourceMode && (show || this.shown(d))) this.refreshPreview(d, cx);
     if (d.kind === "html") this.measure(d, cx);
+    const mountEditorText = (text, cx) => {
+      const long = (text?.length ?? 0) > MOST;
+      d.readonly = long ? "Read-only: the file is too large to edit here"
+        : d.on && text?.includes("\ufffd") ? "Read-only: the file is not plain UTF-8 text" : null;
+      const shown = draft ?? (long ? text.slice(0, MOST) + "\n… (cut short)" : text);
+      d.base = draft !== null ? origBase : text;
+      d.text = d.prev = shown;
+      if (!long || draft !== null) this.textStats(d, draft ?? text);
+      d.dirty = draft !== null && draft !== d.base;
+      if (draft !== null && text !== d.base) { if (text === null) { d.base = null; d.notice = "gone"; } else { d.notice = "changed"; d.disk = text; } }
+      const t = theme(), ext = d.name.includes(".") ? d.name.split(".").pop().toLowerCase() : "txt";
+      const indent = indentOf(d);
+      d.state = EditorState.new({
+        language: LANG[ext] ?? ext, value: shown, readonly: Boolean(d.readonly), soft_wrap: d.wrap,
+        font_family: settings().font_family, font_size: textSize(), tab_size: indent.size, hard_tabs: indent.hard,
+        syntax: {
+          keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6,
+          heading: t.ansi5, list: t.ansi5, code: t.ansi2, quote: t.dim, link: t.ansi4, strong: t.ansi3, emphasis: t.ansi6,
+        },
+      });
+      d.state.on("change", (_e, cx) => this.changed(d, cx));
+      d.state.on("submit", (e, cx) => this.entered(d, e, cx));
+      d.state.on("focus", (_e, cx) => {
+        if (this.cur !== d.side) { this.enter(d.side); cx.notify(); }
+        this.look(d, cx); this.head(d, cx);
+      });
+      if (this.shown(d)) this.found(d.side);
+      if (show && this.shown(d) && d.side === this.cur) this.focus();
+      reveal(d);
+      if (d.on) cx.timer.after(60, (cx) => { if (this.docs.includes(d) && !d.hibernated) this.head(d, cx); });
+      else this.head(d, cx);
+      if (d.preview && this.shown(d) && (d.kind !== "html" || (!d.media && d.workspaceKind !== "native-html"))) this.refreshPreview(d, cx);
+      if (this.pageBeside(d)) this.refreshMarkdown(d, cx);
+      this.enforceLruBudget(cx);
+    };
+    // Frame-0 L1 synchronous SWR hit for remote text files: 0ms open + background 1-RTT conditional revalidation!
+    const l1Cached = d.on ? remote.getCachedRemoteText(d.path, d.on) : null;
+    if (l1Cached) {
+      d.loadedAt = Date.now();
+      if (l1Cached.stampKey) { d.info = { key: l1Cached.stampKey, size: l1Cached.size }; d.infoAt = Date.now(); }
+      mountEditorText(l1Cached.text, cx);
+      cx.notify();
+      cx.spawn(async cx => {
+        try {
+          const rv = await remote.readFast(d.path, d.on, { prevStamp: l1Cached.stampKey || "", maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) });
+          if (!this.docs.includes(d) || d.hibernated || d.saving || d.csvEdit) return;
+          d.loadedAt = Date.now();
+          if (rv.stampKey) { d.info = { key: rv.stampKey, size: rv.size }; d.infoAt = Date.now(); }
+          if (rv.status === "missing") {
+            if (d.base !== null && !d.readonly) { d.base = null; d.dirty = true; d.temporary = false; d.notice = "gone"; this.store(); cx.notify(); }
+          } else if (rv.status === "ok" && rv.text !== d.base && rv.text.length <= MOST) {
+            if (d.dirty && d.text !== rv.text) { d.notice = "changed"; d.disk = rv.text; cx.notify(); }
+            else { this.take(d, rv.text, cx); cx.notify(); }
+          }
+        } catch {}
+      });
+      return;
+    }
     cx.spawn(async cx => {
       try {
-        const text = await readTextFile(d.path, { on: d.on });
-        if (!this.docs.includes(d) || d.hibernated) return;
-        d.loadedAt = Date.now();
-        if (text === null && draft === null) { d.error = "This file is no longer there"; return; }
-        if (text?.includes("\0")) { d.error = "A binary file: there is no text to show"; return; }
-        const long = (text?.length ?? 0) > MOST;
-        d.readonly = long ? "Read-only: the file is too large to edit here"
-          : d.on && text?.includes("\ufffd") ? "Read-only: the file is not plain UTF-8 text" : null;
-        const shown = draft ?? (long ? text.slice(0, MOST) + "\n… (cut short)" : text);
-        d.base = draft !== null ? origBase : text;
-        d.text = d.prev = shown;
-        if (!long || draft !== null) this.textStats(d, draft ?? text);
-        d.dirty = draft !== null && draft !== d.base;
-        if (draft !== null && text !== d.base) { if (text === null) { d.base = null; d.notice = "gone"; } else { d.notice = "changed"; d.disk = text; } }
-        const t = theme(), ext = d.name.includes(".") ? d.name.split(".").pop().toLowerCase() : "txt";
-        const indent = indentOf(d);
-        d.state = EditorState.new({
-          language: LANG[ext] ?? ext, value: shown, readonly: Boolean(d.readonly), soft_wrap: d.wrap,
-          font_family: settings().font_family, font_size: textSize(), tab_size: indent.size, hard_tabs: indent.hard,
-          syntax: {
-            keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6,
-            heading: t.ansi5, list: t.ansi5, code: t.ansi2, quote: t.dim, link: t.ansi4, strong: t.ansi3, emphasis: t.ansi6,
-          },
-        });
-        d.state.on("change", (_e, cx) => this.changed(d, cx));
-        d.state.on("submit", (e, cx) => this.entered(d, e, cx));
-        d.state.on("focus", (_e, cx) => {
-          if (this.cur !== d.side) { this.enter(d.side); cx.notify(); }
-          this.look(d, cx); this.head(d, cx);
-        });
-        if (this.shown(d)) this.found(d.side);
-        if (show && this.shown(d) && d.side === this.cur) this.focus();
-        reveal(d);
-        if (d.on) cx.timer.after(60, (cx) => { if (this.docs.includes(d) && !d.hibernated) this.head(d, cx); });
-        else this.head(d, cx);
-        if (d.preview && this.shown(d) && (d.kind !== "html" || (!d.media && d.workspaceKind !== "native-html"))) this.refreshPreview(d, cx);
-        if (this.pageBeside(d)) this.refreshMarkdown(d, cx);
-        this.enforceLruBudget(cx);
+        let text;
+        if (d.on) {
+          // L2 disk cache hydration (<2ms) before SSH RTT
+          const l2 = await remote.loadCachedRemoteText(d.path, d.on);
+          if (!this.docs.includes(d) || d.hibernated) return;
+          if (l2) {
+            d.loadedAt = Date.now();
+            if (l2.stampKey) { d.info = { key: l2.stampKey, size: l2.size }; d.infoAt = Date.now(); }
+            mountEditorText(l2.text, cx);
+            cx.notify();
+            const rv = await remote.readFast(d.path, d.on, { prevStamp: l2.stampKey || "", maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) }).catch(() => null);
+            if (!rv || !this.docs.includes(d) || d.hibernated || d.saving || d.csvEdit) return;
+            d.loadedAt = Date.now();
+            if (rv.stampKey) { d.info = { key: rv.stampKey, size: rv.size }; d.infoAt = Date.now(); }
+            if (rv.status === "missing") {
+              if (d.base !== null && !d.readonly) { d.base = null; d.dirty = true; d.temporary = false; d.notice = "gone"; this.store(); }
+            } else if (rv.status === "ok" && rv.text !== d.base && rv.text.length <= MOST) {
+              if (d.dirty && d.text !== rv.text) { d.notice = "changed"; d.disk = rv.text; }
+              else this.take(d, rv.text, cx);
+            }
+            return;
+          }
+          // Cold 1-RTT read + stat (eliminates separate measure() RTT & detects binary/too-large in 0 body bytes)
+          const res = await remote.readFast(d.path, d.on, { maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) });
+          if (!this.docs.includes(d) || d.hibernated) return;
+          d.loadedAt = Date.now();
+          if (res.stampKey) { d.info = { key: res.stampKey, size: res.size }; d.infoAt = Date.now(); }
+          if (res.status === "missing") {
+            if (draft === null) { d.error = "This file is no longer there"; return; }
+            text = null;
+          } else if (res.status === "binary") {
+            d.error = "A binary file: there is no text to show"; return;
+          } else if (res.status === "too-large") {
+            throw new Error("Remote file exceeds 1 MiB fast read limit");
+          } else {
+            text = res.text;
+          }
+        } else {
+          text = await readTextFile(d.path, { on: d.on });
+          if (!this.docs.includes(d) || d.hibernated) return;
+          d.loadedAt = Date.now();
+          if (text === null && draft === null) { d.error = "This file is no longer there"; return; }
+          if (text?.includes("\0")) { d.error = "A binary file: there is no text to show"; return; }
+        }
+        mountEditorText(text, cx);
       } catch (e) {
         if (d.kind === "html") {
           const info = await previews.stamp(d.path, d.on).catch(() => null);
@@ -1693,7 +1758,7 @@ export default class FileEditor extends View {
     if (previews.binary(d.kind)) return this.refreshPreview(d, cx);
     // Avoid immediate duplicate SSH RTTs triggered by focus/tab-switch right after readTextFile()
     if (!opts.force && d.on && d.loadedAt && (Date.now() - d.loadedAt) < 4000) return;
-    this.measure(d, cx);
+    if (!d.on) this.measure(d, cx);
     const page = d.markdown && this.pageBeside(d);
     if ((d.preview && this.shown(d)) || (page && this.shown(page))) this.refreshPreview(d, cx);
     if (!d.state || d.looking || d.saving || d.csvEdit || d.notice === "changed") return;
@@ -1701,9 +1766,20 @@ export default class FileEditor extends View {
     d.looking = true;
     cx.spawn(async cx => {
       try {
-        const text = await readTextFile(path, { on: d.on });
-        if (!this.docs.includes(d) || d.path !== path || d.saving || d.csvEdit) return;
-        d.loadedAt = Date.now();
+        let text;
+        if (d.on) {
+          // 1-RTT conditional remote check (combines stat + conditional read -> 0 body bytes when unchanged!)
+          const rv = await remote.readFast(path, d.on, { prevStamp: d.info?.key || "", maxBytes: 1048576, sleepFn: (ms) => cx.sleep(ms) });
+          if (!this.docs.includes(d) || d.path !== path || d.saving || d.csvEdit) return;
+          d.loadedAt = Date.now();
+          if (rv.stampKey) { d.info = { key: rv.stampKey, size: rv.size }; d.infoAt = Date.now(); }
+          if (rv.status === "unchanged" || rv.status === "too-large" || rv.status === "binary") return;
+          text = rv.status === "missing" ? null : rv.text;
+        } else {
+          text = await readTextFile(path, { on: d.on });
+          if (!this.docs.includes(d) || d.path !== path || d.saving || d.csvEdit) return;
+          d.loadedAt = Date.now();
+        }
         if (text === null) {
           if (d.base !== null && !d.readonly) { d.base = null; d.dirty = true; d.temporary = false; d.notice = "gone"; this.store(); cx.notify(); }
           return;
@@ -1727,7 +1803,7 @@ export default class FileEditor extends View {
     d.measuring = path;
     cx.spawn(async cx => {
       try {
-        const info = await previews.stamp(path, on);
+        const info = await remote.withDeadline(previews.stamp(path, on), on ? 8000 : 5000, (ms) => cx.sleep(ms), "file stamp");
         if (!this.docs.includes(d) || d.path !== path) return;
         d.infoAt = Date.now();
         if (d.info?.key === info?.key && !d.infoError) return;
@@ -1967,13 +2043,18 @@ export default class FileEditor extends View {
       try {
         if (d.on) {
           // 1-RTT SSH git HEAD lookup: combines rev-parse + conditional cat-file blob into a single SSH exec
-          const r = await exec("sh", [
-            "-c",
-            'oid=$(git rev-parse --verify --quiet "HEAD:./$1" 2>/dev/null) || exit 0; printf "%s\\n" "$oid"; [ "$oid" = "$2" ] && exit 0; git cat-file blob "$oid" 2>/dev/null',
-            "git-head-1rtt",
-            d.name,
-            d.oid || "",
-          ], { cwd, on: d.on, timeout: 10000 });
+          const r = await remote.withDeadline(
+            exec("sh", [
+              "-c",
+              'oid=$(git rev-parse --verify --quiet "HEAD:./$1" 2>/dev/null) || exit 0; printf "%s\\n" "$oid"; [ "$oid" = "$2" ] && exit 0; git cat-file blob "$oid" 2>/dev/null',
+              "git-head-1rtt",
+              d.name,
+              d.oid || "",
+            ], { cwd, on: d.on, timeout: 10000 }),
+            12000,
+            (ms) => cx.sleep(ms),
+            "remote git HEAD",
+          );
           if (!here() || r.code !== 0) return;
           const nl = r.stdout.indexOf("\n");
           const oid = (nl >= 0 ? r.stdout.slice(0, nl) : r.stdout).trim() || null;
@@ -2089,17 +2170,18 @@ export default class FileEditor extends View {
     d.saving = true;
     cx.spawn(async cx => {
       try {
-        if (d.on) await remote.write(d.path, d.on, text, d.base); else await writeTextFile(d.path, text, d.base);
+        if (d.on) await remote.write(d.path, d.on, text, d.base, { sleepFn: (ms) => cx.sleep(ms) }); else await writeTextFile(d.path, text, d.base);
         d.base = text;
         d.loadedAt = Date.now();
         d.dirty = d.state.value() !== text;
         d.notice = null; d.disk = null;
+        if (d.on) d.info = null;
         previews.invalidateRemoteCaches(d.path, d.on);
         this.measure(d, cx);
         this.store();
       } catch (e) {
         // Refused: the file is not what was read. See what it is now, and ask.
-        const disk = await readTextFile(d.path, { on: d.on }).catch(() => undefined);
+        const disk = await remote.withDeadline(readTextFile(d.path, { on: d.on }), 12000, (ms) => cx.sleep(ms), "conflict read").catch(() => undefined);
         if (disk === null) { d.base = null; d.notice = "gone"; }
         else if (typeof disk === "string" && disk !== d.base) { d.notice = "changed"; d.disk = disk; }
         else notify({ title: `Couldn't save “${d.name}”`, body: String(e?.message ?? e), level: "error" });

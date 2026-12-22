@@ -224,7 +224,7 @@ export function buildScanCommand(maxDocs = MAX_DOCS, { remote = false, maxDepth 
   const findPrune = IGNORE_DIRS.map((d) => `-name '${d}'`).join(" -o ");
   const findExt = ALL_DOC_EXTS.map((e) => `-iname '*.${e}'`).join(" -o ");
   const perl = `perl -0ne 'my @s=stat($_); if(@s){ print "$s[9]\\t$s[7]\\t$_\\0"; last if ++$n >= ${limit}; }'`;
-  const pyBfs = `python3 -c 'import os,sys\nexts=set(${JSON.stringify(ALL_DOC_EXTS)})\nskip=set(${JSON.stringify(IGNORE_DIRS)})\nlim=${limit}; maxd=${depth}; out=[]; q=[(".",0,"")]\nwhile q and len(out)<lim:\n  d,dp,rel=q.pop(0)\n  try: it=os.scandir(d)\n  except OSError: continue\n  with it:\n    for e in it:\n      n=e.name\n      if n.startswith("~$"): continue\n      try:\n        if e.is_dir(follow_symlinks=False):\n          if dp<maxd and n not in skip and not (dp==0 and n.startswith(".")):\n            q.append((e.path,dp+1,rel+"/"+n if rel else n))\n        elif e.is_file(follow_symlinks=False):\n          dot=n.rfind(".")\n          if dot>0 and n[dot+1:].lower() in exts:\n            s=e.stat(follow_symlinks=False)\n            p=rel+"/"+n if rel else n\n            out.append(f"{int(s.st_mtime)}\\t{s.st_size}\\t./{p}")\n            if len(out)>=lim: break\n      except OSError: pass\nsys.stdout.buffer.write(("\\0".join(out)+("\\0" if out else "")).encode("utf-8","replace"))'`;
+  const pyBfs = `python3 -c 'import os,sys\nfrom collections import deque\nexts=set(${JSON.stringify(ALL_DOC_EXTS)})\nskip=set(${JSON.stringify(IGNORE_DIRS)})\nlim=${limit}; maxd=${depth}; out=[]; q=deque([(".",0,"")])\nwhile q and len(out)<lim:\n  d,dp,rel=q.popleft()\n  try: it=os.scandir(d)\n  except OSError: continue\n  with it:\n    for e in it:\n      n=e.name\n      if n.startswith("~$"): continue\n      try:\n        if e.is_dir(follow_symlinks=False):\n          if dp<maxd and n not in skip and not (dp==0 and n.startswith(".")):\n            q.append((e.path,dp+1,rel+"/"+n if rel else n))\n        elif e.is_file(follow_symlinks=False):\n          dot=n.rfind(".")\n          if dot>0 and n[dot+1:].lower() in exts:\n            s=e.stat(follow_symlinks=False)\n            p=rel+"/"+n if rel else n\n            out.append(f"{int(s.st_mtime)}\\t{s.st_size}\\t./{p}")\n            if len(out)>=lim: break\n      except OSError: pass\nsys.stdout.buffer.write(("\\0".join(out)+("\\0" if out else "")).encode("utf-8","replace"))'`;
   if (remote) {
     return [
       'PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"',
@@ -252,11 +252,26 @@ export function buildScanCommand(maxDocs = MAX_DOCS, { remote = false, maxDepth 
   ].join("\n");
 }
 
-export async function scanDocuments(root, on, execFn, maxDocs = MAX_DOCS) {
+export async function scanDocuments(root, on, execFn, maxDocs = MAX_DOCS, { sleepFn = null, timeoutMs = SCAN_TIMEOUT_MS } = {}) {
   if (!root) return { items: [], truncated: false };
   const isRemote = Boolean(on);
   const effMax = isRemote ? Math.min(Math.max(1, Number(maxDocs) || REMOTE_MAX_DOCS), REMOTE_MAX_DOCS) : maxDocs;
-  const res = await execFn("sh", ["-c", buildScanCommand(effMax, { remote: isRemote }), "file-explorer-docs"], { cwd: root, on: on ?? null, timeout: SCAN_TIMEOUT_MS });
+  const effTimeout = Math.max(2000, Number(timeoutMs) || SCAN_TIMEOUT_MS);
+  const cmd = isRemote
+    ? `cd "$1" 2>/dev/null || { echo "Not a directory: $1" >&2; exit 2; }\n${buildScanCommand(effMax, { remote: true })}`
+    : buildScanCommand(effMax, { remote: false });
+  const args = isRemote ? ["-c", cmd, "file-explorer-docs", root] : ["-c", cmd, "file-explorer-docs"];
+  const runPromise = execFn("sh", args, { cwd: isRemote ? undefined : root, on: on ?? null, timeout: effTimeout });
+  let res;
+  if (typeof sleepFn === "function") {
+    runPromise.catch(() => {});
+    res = await Promise.race([
+      runPromise,
+      Promise.resolve(sleepFn(effTimeout + 2000)).then(() => { throw new Error(`Document scan timed out (${effTimeout}ms)`); }),
+    ]);
+  } else {
+    res = await runPromise;
+  }
   const code = res?.code ?? 0, stdout = String(res?.stdout ?? ""), stderr = String(res?.stderr ?? "").trim();
   if (code !== 0 && !(code === 1 && !stderr) && !(code === 141 && stdout.length > 0)) {
     throw new Error(stderr || `Document scan failed (exit ${code})`);
