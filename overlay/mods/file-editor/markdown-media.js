@@ -1,11 +1,17 @@
 import { dirname, resolve } from "path";
+import * as previewMod from "./preview.js";
 import { discard, format, markdownImageStamps, readMarkdownImage } from "./preview.js";
+import { MERMAID_MAX_BLOCKS, classifyMermaidError, hashMermaidDiagram } from "./mermaid-core.js";
 
 const documents = new WeakMap();
 const running = new WeakMap();
+const mermaidDocs = new WeakMap();
+const mermaidRunning = new WeakMap();
 const CONCURRENT_IMAGES = 6;
+const CONCURRENT_MERMAID = 2;
 const MAX_IMAGES = 32;
 const TIMEOUT_ERROR = "Image preview timed out";
+const MERMAID_TIMEOUT_MS = 25000;
 
 function imagePath(folder, path) {
   if (!path || /[\0\r\n]/.test(path) || path.startsWith("/") || /^[a-z][a-z\d+.-]*:/i.test(path)) return null;
@@ -184,4 +190,177 @@ export async function closeMedia(doc, renderContext) {
   } else {
     await discardAll(dirs);
   }
+}
+
+function unchangedMermaid(state, gen) {
+  return mermaidDocs.get(state.doc) === state && state.gen === gen;
+}
+
+function nextMermaidEntry(state) {
+  while (state.queueHead < state.queue.length) {
+    const entry = state.queue[state.queueHead++];
+    if (state.entries.get(entry.hash) === entry) return entry;
+  }
+  state.queue = [];
+  state.queueHead = 0;
+  return null;
+}
+
+function pumpMermaid(state, cx) {
+  const doc = state.doc;
+  const gen = state.gen;
+  while (unchangedMermaid(state, gen) && (mermaidRunning.get(doc) ?? 0) < CONCURRENT_MERMAID) {
+    const entry = nextMermaidEntry(state);
+    if (!entry) break;
+    mermaidRunning.set(doc, (mermaidRunning.get(doc) ?? 0) + 1);
+    const active = () => unchangedMermaid(state, gen) && state.entries.get(entry.hash) === entry;
+    let timedOut = false;
+    const timer = cx.timer.after(MERMAID_TIMEOUT_MS, (cx) => {
+      timedOut = true;
+      if (!active()) return;
+      entry.loading = false;
+      entry.error = classifyMermaidError("Mermaid render timed out");
+      entry.syntaxError = false;
+      entry.retryable = true;
+      cx.notify();
+    });
+    const settled = new Promise((done) => {
+      cx.spawn(async (cx) => {
+        try {
+          await cx.sleep(0);
+          if (!active() || timedOut) return;
+          if (typeof previewMod.renderMermaidDiagram !== "function") {
+            entry.loading = false;
+            entry.error = classifyMermaidError("Mermaid renderer unavailable");
+            entry.retryable = true;
+            return;
+          }
+          const res = await previewMod.renderMermaidDiagram(entry.code, {
+            dark: state.dark,
+            key: entry.hash,
+            sleepFn: (ms) => cx.sleep(ms),
+            force: Boolean(entry.force),
+          });
+          if (!active() || timedOut) return;
+          entry.loading = false;
+          if (res?.ok && res.asset) {
+            entry.media = {
+              file: res.file,
+              asset: res.asset,
+              width: res.width,
+              height: res.height,
+              displayWidth: res.displayWidth,
+              displayHeight: res.displayHeight,
+            };
+            entry.error = null;
+            entry.syntaxError = false;
+            entry.retryable = false;
+          } else {
+            entry.media = null;
+            entry.error = classifyMermaidError(res);
+            entry.syntaxError = Boolean(res?.syntaxError);
+            entry.retryable = !res?.syntaxError;
+          }
+        } catch (err) {
+          if (active() && !timedOut) {
+            entry.loading = false;
+            entry.media = null;
+            entry.error = classifyMermaidError(err);
+            entry.syntaxError = false;
+            entry.retryable = true;
+          }
+        } finally {
+          timer.cancel();
+          mermaidRunning.set(doc, Math.max(0, (mermaidRunning.get(doc) ?? 1) - 1));
+          done();
+        }
+      }, { owner: null });
+    });
+    cx.spawn(async (cx) => {
+      await settled;
+      await cx.sleep(0);
+      const latest = mermaidDocs.get(doc);
+      if (!latest || !unchangedMermaid(latest, latest.gen)) return;
+      cx.notify();
+      pumpMermaid(latest, cx);
+    });
+  }
+}
+
+export function prepareMermaid(doc, blocks, dark, cx, mode) {
+  const isDark = Boolean(dark);
+  const list = Array.isArray(blocks) ? blocks.filter((b) => b && b.type === "mermaid" && typeof b.code === "string" && b.code.trim()) : [];
+  let state = mermaidDocs.get(doc);
+  if (!state) {
+    state = { doc, dark: isDark, gen: 1, sources: new Map(), entries: new Map(), queue: [], queueHead: 0 };
+    mermaidDocs.set(doc, state);
+  }
+  const themeChanged = state.dark !== isDark;
+  const forceReload = mode === "reload";
+  if (themeChanged || forceReload) {
+    state.dark = isDark;
+    state.gen++;
+    state.entries.clear();
+    state.queue = [];
+    state.queueHead = 0;
+  }
+  const nextSources = new Map();
+  for (const block of list) {
+    if (nextSources.size >= MERMAID_MAX_BLOCKS) break;
+    const hash = hashMermaidDiagram(block.code, { dark: isDark });
+    if (!nextSources.has(hash)) nextSources.set(hash, block.code);
+  }
+  state.sources = nextSources;
+  for (const key of [...state.entries.keys()]) {
+    if (!nextSources.has(key)) state.entries.delete(key);
+  }
+  let enqueued = false;
+  for (const [hash, code] of nextSources.entries()) {
+    if (state.entries.has(hash)) continue;
+    const entry = { hash, code, loading: true, media: null, error: null, syntaxError: false, retryable: true, force: forceReload };
+    state.entries.set(hash, entry);
+    state.queue.push(entry);
+    enqueued = true;
+  }
+  if (enqueued) pumpMermaid(state, cx);
+}
+
+export function mermaidFor(doc, hash) {
+  const state = mermaidDocs.get(doc);
+  if (!state || !state.entries.has(hash)) return null;
+  const entry = state.entries.get(hash);
+  if (!entry) return null;
+  if (entry.media) return { status: "ready", ...entry.media };
+  if (entry.error) {
+    return {
+      status: "error",
+      error: entry.error,
+      syntaxError: Boolean(entry.syntaxError),
+      retryable: entry.retryable !== false,
+    };
+  }
+  return { status: "loading" };
+}
+
+export function retryMermaid(doc, hash, cx) {
+  const state = mermaidDocs.get(doc);
+  if (!state || mermaidDocs.get(doc) !== state) return;
+  const prev = state.entries.get(hash);
+  if (!prev) return;
+  const retry = { hash, code: prev.code, loading: true, media: null, error: null, syntaxError: false, retryable: true, force: true };
+  state.entries.set(hash, retry);
+  state.queue.push(retry);
+  cx.notify();
+  pumpMermaid(state, cx);
+}
+
+export function closeMermaid(doc) {
+  const state = mermaidDocs.get(doc);
+  if (!state) return;
+  state.gen++;
+  state.queue = [];
+  state.queueHead = 0;
+  state.entries.clear();
+  state.sources.clear();
+  mermaidDocs.delete(doc);
 }

@@ -27,16 +27,16 @@ export const DOC_ZOOM_STEPS = [0.5, 0.75, 0.9, 1.0, 1.25, 1.5, 1.75, 2.0];
 export const IMAGE_ZOOM_STEPS = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
 export const HTML_ZOOM_STEPS = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5];
 export const MARKDOWN_WIDTH_PRESETS = {
-  comfort: { id: "comfort", label: "舒适", maxW: 880, align: "center" },
-  wide: { id: "wide", label: "宽幅", maxW: 1160, align: "center" },
-  full: { id: "full", label: "铺满", maxW: null, align: "left" },
+  comfort: { id: "comfort", label: "舒适", maxW: 1000, minW: 860, maxCapW: 1120, ratio: 0.74, align: "center" },
+  wide: { id: "wide", label: "宽幅", maxW: 1440, minW: 1180, maxCapW: 1760, ratio: 0.90, align: "center" },
+  full: { id: "full", label: "铺满", maxW: null, ratio: 1.0, align: "left" },
 };
 export const FORMAT_VIEW_POLICIES = {
   "portrait-doc": { align: "center", defaultMode: "auto", presets: ["fit-page", "fit-width", "actual"] },
   "landscape-doc": { align: "center", defaultMode: "fit-page", presets: ["fit-page", "fit-width", "actual"] },
   sheet: { align: "left", defaultMode: "fill", presets: [] },
   code: { align: "left", defaultMode: "fill", presets: ["wrap"] },
-  markdown: { align: "center", defaultMode: "comfort", presets: ["comfort", "wide", "full"] },
+  markdown: { align: "center", defaultMode: "wide", presets: ["comfort", "wide", "full"] },
   image: { align: "center", defaultMode: "fit-auto", presets: ["fit-auto", "actual"] },
   html: { align: "fill", defaultMode: "fill", presets: HTML_ZOOM_STEPS },
 };
@@ -47,7 +47,7 @@ export function normalizeViewPrefs(raw) {
   return {
     portraitDocMode: validDoc(o.portraitDocMode, "auto"),
     landscapeDocMode: validDoc(o.landscapeDocMode, "fit-page"),
-    markdownWidth: Object.hasOwn(MARKDOWN_WIDTH_PRESETS, o.markdownWidth) ? o.markdownWidth : "comfort",
+    markdownWidth: Object.hasOwn(MARKDOWN_WIDTH_PRESETS, o.markdownWidth) ? o.markdownWidth : "wide",
     imageMode: o.imageMode === "actual" ? "actual" : "fit-auto",
   };
 }
@@ -126,7 +126,30 @@ export function stepZoomPreset(current, dir, steps = DOC_ZOOM_STEPS) {
 }
 
 export function resolveMarkdownLayout(mode) {
-  return MARKDOWN_WIDTH_PRESETS[mode] ?? MARKDOWN_WIDTH_PRESETS.comfort;
+  return MARKDOWN_WIDTH_PRESETS[mode] ?? MARKDOWN_WIDTH_PRESETS.wide;
+}
+
+export function computeMarkdownFrameWidth(mode, viewportWidth = 0) {
+  const preset = resolveMarkdownLayout(mode);
+  if (!preset.maxW) return null;
+  const vw = Number(viewportWidth);
+  if (!(vw > 0)) return preset.maxW;
+  const usable = Math.max(320, vw - 48);
+  const target = Math.max(
+    preset.minW ?? preset.maxW,
+    Math.min(preset.maxCapW ?? preset.maxW, Math.round(vw * (preset.ratio ?? 0.85))),
+  );
+  return Math.min(usable, target);
+}
+
+export function computeMarkdownDiagramMaxWidth(mode, viewportWidth = 0, frameWidth = null) {
+  const vw = Number(viewportWidth);
+  const fw = Number(frameWidth);
+  if (vw > 0) {
+    const breakout = Math.max(320, Math.min(vw - 48, 1760));
+    return fw > 0 ? Math.max(fw, breakout) : breakout;
+  }
+  return fw > 0 ? Math.max(fw, 1160) : 1440;
 }
 
 export function fileExt(filePath) {

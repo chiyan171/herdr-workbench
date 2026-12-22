@@ -9,6 +9,7 @@ const NATIVE_FAST_IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
 const STAMP_TTL_MS = 4000;
 const stampCache = new Map();
 const imgCacheDir = () => `${cacheRoot()}/img-cache`;
+const mermaidCacheDir = () => `${cacheRoot()}/mermaid-cache`;
 const PROJECT_ROOT = 'base=$(realpath -- "$1") && [ -d "$base" ] || exit 1; root=$base; if wt=$(git -C "$base" rev-parse --show-toplevel 2>/dev/null); then wt=$(realpath -- "$wt") || exit 1; case "$base/" in "${wt%/}/"*) root=$wt ;; esac; fi; [ "$root" != / ] || exit 1; project_file(){ file=$(realpath -- "$1") || return 1; case "$file" in "${root%/}/"*) [ -f "$file" ] ;; *) return 1 ;; esac; }';
 const PROJECT_IMAGE = `${PROJECT_ROOT}; project_file "$2" || exit 1; exec 3<"$file" || exit 1; if [ "$(uname)" = Darwin ]; then [ -f /dev/fd/3 ] && [ "$(realpath -- "$file")" = "$file" ] || exit 1; d1=$(stat -L -f '%i %z %m %c' -- /dev/fd/3) && d2=$(stat -L -f '%i %z %m %c' -- "$file") || exit 1; [ "$d1" = "$d2" ] || exit 1; else op=$(realpath -- "/proc/$$/fd/3") && [ -f "/proc/$$/fd/3" ] || exit 1; case "$op" in "\${root%/}/"*) ;; *) exit 1 ;; esac; fi; exec head -c "$3" <&3`;
 const FILE_STAMP = 'sys=$(uname); file_stamp(){ [ "$sys" = Darwin ] && stat -L -f "%z %d %i %.9Fm %.9Fc" "$1" || stat -Lc "%s %d %i %y %z" -- "$1"; }';
@@ -105,7 +106,7 @@ export const removePage = async (file) => {
   await exec("rm", ["-f", "--", file], { timeout: 3000 }).catch(() => {});
 };
 let pruned = false, nodePath = null, daemonBoot = null, cachedDaemon = null;
-export const prune = () => { if (pruned) return; pruned = true; if (isWinPlatform(app()?.platform)) return; exec("find", [cacheRoot(), "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-name", "preview.*", "-mtime", "+1", "-exec", "rm", "-rf", "--", "{}", "+"], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +241 | xargs rm -f -- 2>/dev/null || true', "prune-html", htmlCacheDir()], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +301 | xargs rm -f -- 2>/dev/null || true', "prune-img", imgCacheDir()], { timeout: 3000 }).catch(() => {}); };
+export const prune = () => { if (pruned) return; pruned = true; if (isWinPlatform(app()?.platform)) return; exec("find", [cacheRoot(), "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-name", "preview.*", "-mtime", "+1", "-exec", "rm", "-rf", "--", "{}", "+"], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +241 | xargs rm -f -- 2>/dev/null || true', "prune-html", htmlCacheDir()], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +301 | xargs rm -f -- 2>/dev/null || true', "prune-img", imgCacheDir()], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +401 | xargs rm -f -- 2>/dev/null || true', "prune-mermaid", mermaidCacheDir()], { timeout: 3000 }).catch(() => {}); };
 const pngSize = async (file) => { const sz = pngSizeFromBytes(await readFile(file)); if (!sz) throw new Error("Invalid PNG output"); return sz; };
 const stage = async (p, on, info, dst) => {
   if (info.size > MAX_BYTES) throw new Error("This file exceeds the 50 MiB preview limit");
@@ -295,7 +296,7 @@ const htmlRpcOpts = (sleepFn, timeoutMs) => ({ timeoutMs, sleepFn, exec, home: h
 async function readLiveDaemon(sleepFn = null) {
   try { const st = JSON.parse(await readFile(daemonStateFile(), "utf8")); if (st?.v !== 3 || !st.port || !st.token) return null; const r = await daemonFetch(st, "/health", { headers: { "x-herdr-token": st.token } }, htmlRpcOpts(sleepFn, 3000)); return r.ok ? st : null; } catch { return null; }
 }
-const shouldRetryDaemon = (e) => !(e && typeof e.httpStatus === "number" && e.httpStatus !== 401 && e.httpStatus !== 403);
+const shouldRetryDaemon = (e, ep = "") => !(e && typeof e.httpStatus === "number" && e.httpStatus !== 401 && e.httpStatus !== 403 && !(ep === "/mermaid" && e.httpStatus === 404));
 async function ensureDaemon(sleepFn = null, forceRefresh = false) {
   if (!forceRefresh && cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
   const live = await readLiveDaemon(sleepFn); if (live) { cachedDaemon = live; return live; }
@@ -326,9 +327,52 @@ async function daemonPost(ep, payload, retry = true, sleepFn = null, timeoutMs =
     if (!r.ok) { const err = new Error(d?.error || `HTML preview HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
     return d;
   } catch (e) {
-    if (retry && shouldRetryDaemon(e)) { cachedDaemon = null; await unlink(daemonStateFile()).catch(() => {}); return daemonPost(ep, payload, false, sleepFn, timeoutMs); }
+    if (retry && shouldRetryDaemon(e, ep)) { cachedDaemon = null; await unlink(daemonStateFile()).catch(() => {}); return daemonPost(ep, payload, false, sleepFn, timeoutMs); }
     throw e;
   }
+}
+export async function renderMermaidDiagram(code, { dark = false, key = "", sleepFn = null, force = false } = {}) {
+  const normCode = String(code ?? "").replace(/\r\n?/g, "\n");
+  const isDark = Boolean(dark);
+  const hash = sha256(`v1\0${isDark ? "1" : "0"}\0${normCode}`).slice(0, 32);
+  const cache = mermaidCacheDir();
+  const pngPath = `${cache}/${hash}.png`;
+  const metaPath = `${cache}/${hash}.json`;
+  if (!force && (await exists(pngPath)) && (await exists(metaPath))) {
+    try {
+      const m = JSON.parse(await readFile(metaPath, "utf8"));
+      if (m?.width > 0 && m?.height > 0 && m?.displayWidth > 0 && m?.displayHeight > 0) {
+        return {
+          ok: true,
+          file: pngPath,
+          asset: asset(pngPath),
+          width: m.width,
+          height: m.height,
+          displayWidth: m.displayWidth,
+          displayHeight: m.displayHeight,
+          cached: true,
+        };
+      }
+    } catch {}
+  }
+  const res = await daemonPost("/mermaid", { code: normCode, dark: isDark, key: key || hash }, true, sleepFn, 20000);
+  if (!res?.ok || !res.file) {
+    return {
+      ok: false,
+      syntaxError: Boolean(res?.syntaxError),
+      error: String(res?.error || "Mermaid render failed"),
+    };
+  }
+  return {
+    ok: true,
+    file: res.file,
+    asset: asset(res.file),
+    width: res.width,
+    height: res.height,
+    displayWidth: res.displayWidth,
+    displayHeight: res.displayHeight,
+    cached: Boolean(res.cached),
+  };
 }
 export async function readTextPreview(kind, p, on, text, opts = {}) {
   if (kind === "svg") { const dir = await directory(); try { const f = `${dir}/image.svg`; await writeFile(f, text); return { dir, asset: asset(f), ...svgDimensions(text) }; } catch (e) { await discard(dir); throw e; } }

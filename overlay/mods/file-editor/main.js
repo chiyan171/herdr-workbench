@@ -43,12 +43,14 @@ import * as remote from "./remote.js";
 import * as fieldKeys from "./fieldkeys.js";
 import * as previews from "./preview.js";
 import { formatShortcut } from "./shortcut.js";
-import { scanMarkdownImages } from "./markdown-images.mjs";
-import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
+import { scanMarkdownBlocks } from "./markdown-images.mjs";
+import { closeMedia, closeMermaid, mediaFor, mermaidFor, prepareMedia, prepareMermaid, retryMedia, retryMermaid } from "./markdown-media.js";
+import { computeMermaidDisplaySize, hashMermaidDiagram, isDarkThemeColor } from "./mermaid-core.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
 import { classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 import {
   classifyWorkspaceDoc, computeDocInitialScale, computeEmbeddedHtmlRect, computeImageScale,
+  computeMarkdownDiagramMaxWidth, computeMarkdownFrameWidth,
   computeTabStripScrollTarget, DEFAULT_LRU_LIMITS, embeddedWebViewSignature, IMAGE_ZOOM_STEPS,
   MARKDOWN_WIDTH_PRESETS, needsHtmlReopenFromSync, normalizeViewPrefs, planHtmlSwitchSync,
   planLruEvictions, planTabManagerAction, resolveFileEditorTab, resolveMarkdownLayout,
@@ -162,6 +164,7 @@ const veilOf = node => (node?.content?.tab ? Number(node.content.pane?.veil) || 
   : (node?.children ?? []).reduce((found, child) => found || veilOf(child), 0));
 // A theme color at `alpha` (two hex digits), when it is a plain #rrggbb.
 const tint = (color, alpha) => (/^#[0-9a-f]{6}$/i.test(color ?? "") ? color + alpha : color);
+const isDarkTheme = (t) => isDarkThemeColor(t?.background, globalThis.window?.appearance?.() ?? "");
 // The editor's indent for a text (edit.indent()).
 const indentOf = d => edit.indent(d.text, d.name);
 
@@ -472,12 +475,34 @@ export default class FileEditor extends View {
     cx?.notify?.();
   }
 
-  renderMarkdownFrame(t, id, content) {
-    const ml = resolveMarkdownLayout(this.viewPrefs?.markdownWidth);
-    const inner = ml.maxW
-      ? div().w_full().flex().justify_center().child(div().w_full().max_w(ml.maxW).child(content))
-      : div().w_full().child(content);
-    return v_flex().relative().flex_1().min_h(0).child(v_flex().id(id).flex_1().min_h(0).overflow_y_scroll().px(ml.maxW ? 28 : 20).py(22)
+  sideViewportWidth(side = null) {
+    if (side?.viewportWidth > 0) return side.viewportWidth;
+    const totalW = Number(this.size?.width) || 0;
+    if (!(totalW > 0)) return 0;
+    if (this.sides.length > 1 && this.split?.dir !== "down" && side) {
+      const ratio = this.split?.ratio ?? 0.5;
+      return Math.floor(totalW * (side === this.sides[0] ? ratio : 1 - ratio));
+    }
+    return Math.floor(totalW);
+  }
+
+  renderMarkdownFrame(t, id, content, side = null, { selfFramed = false } = {}) {
+    const vpW = this.sideViewportWidth(side);
+    const frameW = computeMarkdownFrameWidth(this.viewPrefs?.markdownWidth, vpW);
+    const inner = selfFramed
+      ? div().w_full().child(content)
+      : frameW
+        ? div().w_full().flex().justify_center().child(div().w_full().max_w(frameW).child(content))
+        : div().w_full().child(content);
+    return v_flex().relative().flex_1().min_h(0).child(v_flex().id(id).flex_1().min_h(0).overflow_y_scroll().px(frameW ? 24 : 20).py(22)
+      .on_size_change((size, cx) => {
+        if (!side) return;
+        const w = Math.floor(size.width / (settings().zoom || 1));
+        if (w > 0 && Math.abs((side.viewportWidth ?? 0) - w) >= 2) {
+          side.viewportWidth = w;
+          cx.notify();
+        }
+      })
       .on_mouse_down("left", () => this.handle.focus())
       .child(inner)).child(scrollLane(id));
   }
@@ -1328,7 +1353,7 @@ export default class FileEditor extends View {
     const curDoc = this.doc(this.cur);
     const hasActiveHtmlDoc = Boolean(curDoc && !curDoc.of && curDoc.workspaceKind === "native-html" && !curDoc.hibernated);
     const isHtmlSourceMode = Boolean(curDoc?.wvSourceMode);
-    const modalOpen = Boolean(shared("herdr.modalOpen") || this.closing);
+    const modalOpen = Boolean(shared("herdr.modalOpen") || this.closing || this.mermaidLightbox);
     const two = this.sides.length > 1;
     const down = this.split?.dir === "down";
     const ratio = this.split?.ratio ?? 0.5;
@@ -1823,24 +1848,35 @@ export default class FileEditor extends View {
   refreshMarkdown(d, cx, mode) {
     if (!d.markdown) return;
     const raw = d.fullText ?? (d.readonly && !d.dirty && d.base ? d.base : d.text) ?? "";
+    const dark = isDarkTheme(theme());
     let preview = d.markdownPreview;
     if (preview?.source !== raw) {
       const normalized = normalizeMarkdownForPreview(raw);
       const links = edit.markdownLinks(normalized);
       const rendered = links?.text ?? normalized;
-      const blocks = rendered.includes("![") && app()?.platform !== "windows" ? scanMarkdownImages(rendered) : null;
+      const allowImages = app()?.platform !== "windows";
+      const maybeRich = (allowImages && rendered.includes("!["))
+        || ((rendered.includes("```") || rendered.includes("~~~")) && /mermaid/i.test(rendered));
+      const blocks = maybeRich ? scanMarkdownBlocks(rendered, { allowImages, allowMermaid: true }) : null;
       const paths = blocks?.filter(block => block.type === "image").map(block => block.path) ?? [];
-      if (!paths.length && preview?.paths.length) closeMedia(d);
-      preview = d.markdownPreview = { source: raw, normalized, links, blocks, paths };
+      const mermaids = blocks?.filter(block => block.type === "mermaid") ?? [];
+      if (!paths.length && preview?.paths?.length) closeMedia(d);
+      if (!mermaids.length && preview?.mermaids?.length) closeMermaid(d);
+      preview = d.markdownPreview = { source: raw, normalized, links, blocks, paths, mermaids, dark };
       this.indexPreviewMatches(d);
+    } else if (preview) {
+      preview.dark = dark;
     }
     if (preview.paths.length) prepareMedia(d, preview.paths, cx, mode);
+    if (preview.mermaids?.length) prepareMermaid(d, preview.mermaids, dark, cx, mode);
   }
 
   clearMarkdown(d, cx) {
     const preview = d.markdownPreview;
     d.markdownPreview = null;
-    if (preview?.paths.length) return closeMedia(d, cx);
+    if (this.mermaidLightbox?.docId === d.id) this.mermaidLightbox = null;
+    if (preview?.mermaids?.length) closeMermaid(d);
+    if (preview?.paths?.length) return closeMedia(d, cx);
   }
 
   // Text previews use the draft. Raster and PDF data is refreshed when the file changes.
@@ -2696,7 +2732,8 @@ export default class FileEditor extends View {
     if (name === "find-next") return this.step(1);
     if (name === "find-prev") return this.step(-1);
     if (name === "escape") {
-      if (this.drag?.moving) this.drag = null;
+      if (this.mermaidLightbox) this.mermaidLightbox = null;
+      else if (this.drag?.moving) this.drag = null;
       else if (d?.csvEdit) this.finishCsv(d, cx, true);
       else if (this.closing) this.cancelClose();
       else if (f.open) this.closeFind();
@@ -3195,7 +3232,7 @@ export default class FileEditor extends View {
       const curW = resolveMarkdownLayout(this.viewPrefs?.markdownWidth).id;
       for (const preset of Object.values(MARKDOWN_WIDTH_PRESETS)) {
         out.push(this.button(t, `fe-md-w-${preset.id}-${k}`, preset.label,
-          `Markdown 阅读篇幅：${preset.label}${preset.maxW ? ` (${preset.maxW}px 居中)` : " (100% 左对齐)"}`,
+          `Markdown 阅读篇幅：${preset.label}${preset.maxW ? ` (自适应宽幅，基准 ${preset.maxW}px 居中)` : " (100% 左对齐)"}`,
           (cx) => this.setViewPref("markdownWidth", preset.id, cx), { on: curW === preset.id }));
       }
     }
@@ -3313,32 +3350,158 @@ export default class FileEditor extends View {
   // `tab`: the tab that shows the page. Another one than `d` is its page beside, on the other
   // side: what is selected there is not a place in a preview to go back from, and the matches
   // lit are those of the find bar over the text, while the text is what its side shows.
-  page(t, d, tab = d) {
+  renderMermaidBlock(t, d, tab, block, dark, diagramMaxW) {
+    const hash = hashMermaidDiagram(block.code, { dark });
+    const state = mermaidFor(d, hash);
+    const showSource = Boolean(d.mermaidSourceToggle?.has(hash));
+    const ready = state?.status === "ready";
+    const isErr = state?.status === "error";
+    const statusText = ready
+      ? `${state.displayWidth} × ${state.displayHeight}`
+      : isErr
+        ? (state.syntaxError ? "语法错误" : "渲染失败")
+        : "渲染中…";
+    const openLightbox = (cx) => {
+      if (!ready) return;
+      this.mermaidLightbox = { docId: d.id, title: d.name, code: block.code, media: state, mode: "fit", customScale: null, dark, box: null };
+      cx.notify();
+    };
+    const header = h_flex().h(30).px(10).gap(6).items_center().border_b(1).border_color(t.border).bg(t.surface)
+      .child(div().px(6).py(1).rounded(4).bg(tint(t.accent, "1c")).text_size(10.5).font_semibold().text_color(t.accent).child("Mermaid"))
+      .child(div().text_size(11).text_color(isErr ? t.ansi1 : t.dim).child(statusText))
+      .child(div().flex_1())
+      .child(this.button(t, `fe-mmd-src-${tab.n}-${block.start}`, showSource ? "图表" : "源码",
+        showSource ? "切回 Mermaid 图表视图" : "查看 Mermaid 源码", (cx) => {
+          if (!d.mermaidSourceToggle) d.mermaidSourceToggle = new Set();
+          if (d.mermaidSourceToggle.has(hash)) d.mermaidSourceToggle.delete(hash);
+          else d.mermaidSourceToggle.add(hash);
+          cx.notify();
+        }, { on: showSource }))
+      .when(ready && !showSource, el => el.child(this.button(t, `fe-mmd-zoom-${tab.n}-${block.start}`, "放大",
+        "全屏交互放大查看图表", openLightbox)))
+      .child(this.button(t, `fe-mmd-copy-${tab.n}-${block.start}`, "复制", "复制 Mermaid 源码", (cx) => {
+        cx.write_to_clipboard(block.code);
+        notify({ title: "Mermaid", body: "已复制 Mermaid 源码", level: "info", timeout: 1800 });
+      }));
+    let body;
+    if (showSource) {
+      body = div().w_full().p(12).bg(t.background).child(
+        TextView.markdown(`fe-mmd-code-${tab.n}-${block.start}`, "```mermaid\n" + block.code + "\n```")
+          .raw_html(false).selectable(true).scrollable(false)
+          .on_link_click((url, cx) => this.openLinkTarget(url, d, cx)));
+    } else if (!state || state.status === "loading") {
+      body = h_flex().w_full().py(24).px(16).items_center().justify_center().bg(t.background)
+        .child(div().text_size(12).text_color(t.muted).child("正在离线渲染 Mermaid 图表…"));
+    } else if (isErr) {
+      body = v_flex().w_full().bg(t.background)
+        .child(h_flex().w_full().px(12).py(8).gap(8).items_center().bg(tint(t.ansi1, "14")).border_b(1).border_color(t.border)
+          .child(div().flex_1().min_w(0).text_size(12).text_color(t.ansi1).child(state.error))
+          .child(this.button(t, `fe-mmd-retry-${tab.n}-${block.start}`, "重试", "重新渲染此 Mermaid 图表",
+            (cx) => retryMermaid(d, hash, cx))))
+        .child(div().w_full().p(12).child(
+          TextView.markdown(`fe-mmd-errsrc-${tab.n}-${block.start}`, "```mermaid\n" + block.code + "\n```")
+            .raw_html(false).selectable(true).scrollable(false)
+            .on_link_click((url, cx) => this.openLinkTarget(url, d, cx))));
+    } else {
+      const availCardW = Math.max(240, (tab.markdownWidth ? Math.min(tab.markdownWidth, diagramMaxW) : diagramMaxW) - 24);
+      const sz = computeMermaidDisplaySize(state, availCardW, { maxHeight: 1400 });
+      body = div().id(`fe-mmd-img-${tab.n}-${block.start}`).w_full().p(12).flex().items_center().justify_center()
+        .bg(dark ? "#18181b" : "#ffffff").cursor_pointer().tooltip("点击放大查看图表")
+        .on_click((_e, cx) => { cx.stop_propagation(); openLightbox(cx); })
+        .child(image(state.asset).w(sz.width).h(sz.height));
+    }
+    return v_flex().id(`fe-mmd-card-${tab.n}-${block.start}`).w_full().min_w(0).flex_none()
+      .rounded(6).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
+      .child(header)
+      .child(body);
+  }
+
+  renderMermaidLightbox(t) {
+    const lb = this.mermaidLightbox;
+    if (!lb?.media?.asset) return null;
+    const dark = isDarkTheme(t);
+    const box = lb.box ?? { width: Math.max(400, (this.size?.width ?? 1200) - 48), height: Math.max(300, (this.size?.height ?? 800) - 96) };
+    const layout = computeImageScale(box, lb.media, {
+      mode: lb.mode === "fit" ? "fit-auto" : lb.mode,
+      customScale: lb.customScale,
+    });
+    const setMode = (mode, customScale, cx) => {
+      if (!this.mermaidLightbox) return;
+      this.mermaidLightbox.mode = mode;
+      this.mermaidLightbox.customScale = customScale ?? null;
+      cx.notify();
+    };
+    const closeLb = (cx) => {
+      this.mermaidLightbox = null;
+      cx.notify();
+    };
+    return v_flex().id("fe-mmd-lightbox").absolute().inset_0().bg(tint(t.background, "f2"))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+      .child(h_flex().h(38).flex_none().px(12).gap(6).items_center().border_b(1).border_color(t.border).bg(t.surface)
+        .child(div().px(6).py(1).rounded(4).bg(tint(t.accent, "1c")).text_size(11).font_semibold().text_color(t.accent).child("Mermaid"))
+        .child(div().text_size(12).font_medium().text_color(t.foreground).child(lb.title || "图表预览"))
+        .child(div().text_size(11).text_color(t.dim).child(`${lb.media.displayWidth} × ${lb.media.displayHeight}`))
+        .child(div().flex_1())
+        .child(this.button(t, "fe-mmd-lb-fit", "适配", "自适应窗口大小", (cx) => setMode("fit", null, cx), { on: lb.mode === "fit" }))
+        .child(this.button(t, "fe-mmd-lb-100", "100%", "100% 原始清晰度", (cx) => setMode("actual", null, cx), { on: lb.mode === "actual" }))
+        .child(this.button(t, "fe-mmd-lb-zo", "−", "缩小", (cx) => setMode("custom", stepZoomPreset(layout.scale, -1, IMAGE_ZOOM_STEPS), cx)))
+        .child(div().px(4).text_size(11.5).text_color(t.muted).child(`${Math.round(layout.scale * 100)}%`))
+        .child(this.button(t, "fe-mmd-lb-zi", "+", "放大", (cx) => setMode("custom", stepZoomPreset(layout.scale, 1, IMAGE_ZOOM_STEPS), cx)))
+        .child(this.button(t, "fe-mmd-lb-copy", "复制源码", "复制 Mermaid 源码", (cx) => {
+          cx.write_to_clipboard(lb.code);
+          notify({ title: "Mermaid", body: "已复制 Mermaid 源码", level: "info", timeout: 1800 });
+        }))
+        .child(this.button(t, "fe-mmd-lb-close", "关闭", "关闭预览 (Esc)", closeLb)))
+      .child(div().id("fe-mmd-lb-stage").flex_1().min_h(0).min_w(0).overflow_scroll().p(20).bg(dark ? "#18181b" : "#ffffff")
+        .on_size_change((size, cx) => {
+          if (!this.mermaidLightbox) return;
+          const zoom = settings().zoom || 1;
+          const w = size.width / zoom, h = size.height / zoom;
+          if (lb.box && Math.abs(lb.box.width - w) < 1 && Math.abs(lb.box.height - h) < 1) return;
+          this.mermaidLightbox.box = { width: w, height: h };
+          cx.notify();
+        })
+        .child(div().w(Math.max(box.width - 40, layout.width)).min_h(Math.max(box.height - 40, layout.height))
+          .flex().items_center().justify_center()
+          .child(image(lb.media.asset).w(layout.width).h(layout.height))));
+  }
+
+  page(t, d, tab = d, side = tab.side) {
     const raw = d.fullText ?? (d.readonly && !d.dirty && d.base ? d.base : d.text) ?? "";
     const preview = d.markdownPreview?.source === raw ? d.markdownPreview : (d.markdownPreview ?? null);
     const links = preview?.links;
     const source = links?.text ?? preview?.normalized ?? normalizeMarkdownForPreview(raw);
     const blocks = preview?.blocks;
-    if (!blocks) return this.markdownText(t, d, tab, links, { text: source, start: 0, end: source.length });
-    return v_flex().id(`fe-md-page-${tab.n}`).w_full().min_w(0).gap(8)
+    const mode = this.viewPrefs?.markdownWidth;
+    const vpW = this.sideViewportWidth(side);
+    const frameW = computeMarkdownFrameWidth(mode, vpW);
+    const diagramMaxW = computeMarkdownDiagramMaxWidth(mode, vpW, frameW);
+    const wrapProse = (el) => (frameW ? div().w_full().flex().justify_center().child(div().w_full().max_w(frameW).child(el)) : div().w_full().child(el));
+    const wrapDiagram = (el) => (frameW ? div().w_full().flex().justify_center().child(div().w_full().max_w(diagramMaxW).child(el)) : div().w_full().child(el));
+    if (!blocks) return wrapProse(this.markdownText(t, d, tab, links, { text: source, start: 0, end: source.length }));
+    const dark = isDarkTheme(t);
+    return v_flex().id(`fe-md-page-${tab.n}`).w_full().min_w(0).gap(10)
       .on_size_change((size, cx) => {
         const width = Math.floor(size.width / (settings().zoom || 1));
         if (width > 0 && width !== tab.markdownWidth) { tab.markdownWidth = width; cx.notify(); }
       })
       .children(blocks.map(block => {
-        if (block.type === "text") return this.markdownText(t, d, tab, links, block).scrollable(false);
+        if (block.type === "text") return wrapProse(this.markdownText(t, d, tab, links, block).scrollable(false));
+        if (block.type === "mermaid") return wrapDiagram(this.renderMermaidBlock(t, d, tab, block, dark, diagramMaxW));
         const media = mediaFor(d, block.path);
         const label = block.alt || block.path;
         const figure = div().id(`fe-md-figure-${tab.n}-${block.start}`).min_w(0).flex_none();
-        if (!media) return figure.text_color(t.muted).child(label);
-        if (media.error) return figure.child(h_flex().gap(8).items_center()
+        if (!media) return wrapDiagram(figure.text_color(t.muted).child(label));
+        if (media.error) return wrapDiagram(figure.child(h_flex().gap(8).items_center()
           .child(div().text_color(t.muted).child(label + " — " + media.error))
           .when(media.retryable, el => el.child(this.button(t, `fe-md-retry-${tab.n}-${block.start}`, "Retry",
-            "Reload this image", cx => retryMedia(d, block.path, cx)))));
+            "Reload this image", cx => retryMedia(d, block.path, cx))))));
         const natural = Math.min(media.width, media.displayWidth);
-        const width = Math.min(tab.markdownWidth || 600, natural);
+        const availW = tab.markdownWidth ? Math.min(tab.markdownWidth, diagramMaxW) : diagramMaxW;
+        const width = Math.min(availW || 960, natural);
         const height = width * media.displayHeight / media.displayWidth;
-        return figure.child(image(media.asset).w(width).h(height)).tooltip(label);
+        return wrapDiagram(figure.flex().justify_center().child(image(media.asset).w(width).h(height)).tooltip(label));
       }));
   }
 
@@ -3728,7 +3891,7 @@ export default class FileEditor extends View {
         .child(this.renderMarkdownFrame(t, `fe-dv-md-wrap-${sk}`,
           TextView.markdown(`fe-dv-md-${pfx}`, dv.mdNorm)
             .selectable(true)
-            .on_link_click((url, cx) => this.openLinkTarget(url, d, cx))))
+            .on_link_click((url, cx) => this.openLinkTarget(url, d, cx)), side))
         .when(Boolean(p.fast || dv.exactBackup), (el) => el.child(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_t(1).border_color(t.border).text_size(12)
           .child(div().flex_1().text_color(t.dim).child(p.upgrading && dv.upgradingInFlight ? "Instant Preview · Rendering exact pages…" : "Fast Text Preview"))
           .when(Boolean(dv.exactBackup), (b) => b.child(dvBtn(`fe-dv-exact-${pfx}`, "Exact Pages", (cx) => this.docViewAct(d, "exact", cx), true)))
@@ -4017,6 +4180,19 @@ export default class FileEditor extends View {
       d.needsLook = false;
       cx.spawn(async cx => { await step(cx); if (this.docs.includes(d)) { this.look(d, cx); this.head(d, cx); } });
     }
+    const mdDoc = d?.of ?? d;
+    const curDark = isDarkTheme(t);
+    if (mdDoc?.markdownPreview?.mermaids?.length && mdDoc.markdownPreview.dark !== curDark && !checking()) {
+      mdDoc.markdownPreview.dark = curDark;
+      const previewRef = mdDoc.markdownPreview;
+      cx.spawn(async cx => {
+        await step(cx);
+        if (!this.disposed && this.docs.includes(mdDoc) && mdDoc.markdownPreview === previewRef) {
+          prepareMermaid(mdDoc, previewRef.mermaids, curDark, cx, "theme");
+          cx.notify();
+        }
+      });
+    }
     const empty = text => v_flex().id(`fe-empty-${k}`).flex_1().min_h(0).items_center().justify_center().p(24).text_size(13).text_color(t.dim)
       .on_mouse_down("left", () => this.handle.focus()).child(text);
     const acts = this.acts(t, side, d);
@@ -4032,13 +4208,13 @@ export default class FileEditor extends View {
       .when(Boolean(d?.state && d.markdown && !d.preview && !d.readonly), el => el.child(this.tools(t, side)))
       .child(v_flex().relative().flex_1().min_w(0).min_h(0).overflow_hidden()
         .child(!d ? empty("Click a file in the Files panel to open it here")
-          : d.of ? this.renderMarkdownFrame(t, `fe-view-${k}`, this.page(t, d.of, d))
+          : d.of ? this.renderMarkdownFrame(t, `fe-view-${k}`, this.page(t, d.of, d, side), side, { selfFramed: true })
           : d.workspaceKind === "docview" ? this.renderEmbeddedDocView(t, side, d, empty)
           : d.workspaceKind === "native-html" && !d.wvSourceMode ? this.renderNativeHtmlView(t, side, d)
           : previews.binary(d.kind) || (d.preview && d.kind === "html" && !d.error && d.workspaceKind !== "native-html") || (d.preview && (d.state || d.fullText) && d.kind !== "markdown") ? this.previewContent(t, d, empty)
-          : d.preview && d.markdown && (d.state || d.fullText) ? this.renderMarkdownFrame(t, `fe-view-${k}`, this.page(t, d))
+          : d.preview && d.markdown && (d.state || d.fullText) ? this.renderMarkdownFrame(t, `fe-view-${k}`, this.page(t, d, d, side), side, { selfFramed: true })
           : !d.state ? empty(d.error ?? "Loading…")
-          : d.preview ? this.renderMarkdownFrame(t, `fe-view-${k}`, this.page(t, d))
+          : d.preview ? this.renderMarkdownFrame(t, `fe-view-${k}`, this.page(t, d, d, side), side, { selfFramed: true })
           : h_flex().flex_1().min_h(0).items_stretch()
               .child(v_flex().id(`fe-text-${d.n}`).flex_1().min_w(0).min_h(0).on_key_down((e, cx) => this.typed(d, e, cx))
                 .on_mouse_down("left", e => {
@@ -4125,6 +4301,12 @@ export default class FileEditor extends View {
     return div().id("file-editor").relative().size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
+        if (e.key === "escape" && this.mermaidLightbox) {
+          this.mermaidLightbox = null;
+          cx.stop_propagation();
+          cx.notify();
+          return;
+        }
         const cur = this.doc(this.cur);
         if (cur && !cur.of && cur.workspaceKind === "docview" && !cur.hibernated && !this.cur.find.focused) {
           this.docViewKey(cur, e, cx);
@@ -4154,6 +4336,7 @@ export default class FileEditor extends View {
         return el.child(down ? grip.left(0).right(0).top(`${ratio * 100}%`).h(5).cursor_row_resize()
           : grip.top(0).bottom(0).left(`${ratio * 100}%`).w(5).cursor_col_resize());
       })
+      .when(Boolean(this.mermaidLightbox), el => el.child(this.renderMermaidLightbox(t)))
       .children(this.dragged(t));
   }
 }

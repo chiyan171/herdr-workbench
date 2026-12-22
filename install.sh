@@ -268,6 +268,9 @@ fi
 for script in \
   "$TARGET/mods/session-manager/session-index.mjs" \
   "$TARGET/mods/session-manager/session-suspend.mjs" \
+  "$TARGET/mods/session-manager/session-restart.mjs" \
+  "$TARGET/mods/session-manager/session-daemon.mjs" \
+  "$TARGET/mods/session-manager/space-sessions.mjs" \
   "$TARGET/mods/prompt-manager/store.mjs" \
   "$TARGET/mods/scheduler/scheduler-daemon.mjs" \
   "$TARGET/mods/scheduler/sched-cli.mjs" \
@@ -353,13 +356,14 @@ if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
   for daemon in \
     "browser-annotator/annotator-daemon.mjs" \
     "docview/docview-daemon.mjs" \
-    "file-editor/html-daemon.mjs"; do
+    "file-editor/html-daemon.mjs" \
+    "session-manager/session-daemon.mjs"; do
     pkill -f "$TARGET/mods/$daemon" 2>/dev/null || true
   done
   pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
   pkill -f "$TARGET/data/docview/herdr-docrender" 2>/dev/null || true
   pkill -f "$TARGET/data/docview/herdr-loconvert" 2>/dev/null || true
-  rm -f "$TARGET/data/docview/daemon.json" "$TARGET/data/web-viewer/daemon.json"
+  rm -f "$TARGET/data/docview/daemon.json" "$TARGET/data/web-viewer/daemon.json" "$TARGET/data/session-manager/daemon.json" "$TARGET/data/file-editor-preview/html-daemon.json"
   if [ "$(uname -s)" = "Darwin" ] && launchctl list "com.herdr.scheduler" >/dev/null 2>&1; then
     launchctl kickstart -k "gui/$(id -u)/com.herdr.scheduler" 2>/dev/null || true
   fi

@@ -22,6 +22,7 @@ import {
   isLiveBackAtShell,
   parseResumeFromScreen,
 } from "./core.js";
+import { createFastHcRunner } from "./hc-rpc.mjs";
 import {
   HC_CALLER_ENV_KEYS,
   readJsonSafe,
@@ -80,43 +81,8 @@ function resolveBin(bin, mockBinDir = process.env.HERDR_RESTART_MOCK_BIN_DIR || 
   return candidate;
 }
 
-function makeHcRunner({ hcBin = "hc", env, mockBinDir = "" }) {
-  const bin = resolveBin(hcBin, mockBinDir);
-  const hcExec = async (args, timeoutMs = 4500) => {
-    try {
-      const { stdout, stderr } = await execFileAsync(bin, args, {
-        encoding: "utf8",
-        timeout: timeoutMs,
-        env,
-        maxBuffer: 8 * 1024 * 1024,
-        windowsHide: true,
-      });
-      return { code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
-    } catch (e) {
-      return {
-        code: typeof e?.code === "number" ? e.code : (e?.code === "ENOENT" ? 127 : 1),
-        stdout: String(e?.stdout ?? ""),
-        stderr: String(e?.stderr ?? e?.message ?? ""),
-      };
-    }
-  };
-  const hcGet = async (addr) => {
-    const isRem = String(addr ?? "").includes("/");
-    const r = await hcExec(["get", addr, "--json"], isRem ? 10000 : 4000);
-    if (r.code !== 0) {
-      try {
-        if (JSON.parse(r.stderr)?.error?.kind === "not_found") return { state: "missing" };
-      } catch {}
-      return null;
-    }
-    try { return JSON.parse(r.stdout); } catch { return null; }
-  };
-  const hcRead = async (addr, lines = 45) => {
-    const isRem = String(addr ?? "").includes("/");
-    const r = await hcExec(["read", addr, "--lines", String(lines)], isRem ? 10000 : 4000);
-    return r.code === 0 ? r.stdout : "";
-  };
-  return { hcExec, hcGet, hcRead };
+function makeHcRunner({ hcBin = "hc", env, mockBinDir = "", homeDir = os.homedir() }) {
+  return createFastHcRunner({ hcBin, env, mockBinDir, homeDir, resolveBinFn: resolveBin });
 }
 
 export function readLockFile(lockPath, now = Date.now()) {
@@ -172,14 +138,16 @@ export function releaseRestartLock(lockPath, { address, token, now = Date.now() 
   }
 }
 
-async function waitForRestartReadback(hcGet, expected, { maxAttempts = 20, pollMs = 300, settleVerifyMs = 450, maxWaitMs = 0 } = {}) {
+async function waitForRestartReadback(hcGet, expected, { maxAttempts = 30, pollMs = null, settleVerifyMs = 450, maxWaitMs = 0 } = {}) {
   const isRem = String(expected?.address ?? "").includes("/");
   const budgetMs = Number(maxWaitMs) > 0 ? Number(maxWaitMs) : (isRem ? 24000 : 15000);
   const deadline = Date.now() + budgetMs;
+  const adaptiveSchedule = isRem ? [80, 120, 180, 250] : [25, 40, 60, 80, 120, 180];
   let lastCheck = { ok: false, code: "timeout", reason: "等待新进程启动超时" };
   for (let i = 0; i < maxAttempts; i++) {
     if (i > 0 && Date.now() >= deadline) break;
-    await sleep(pollMs);
+    const stepMs = pollMs != null ? pollMs : adaptiveSchedule[Math.min(i, adaptiveSchedule.length - 1)];
+    await sleep(stepMs);
     const cur = await hcGet(expected.address);
     const chk = verifyRestartedSession(cur, expected);
     if (chk.ok) {
@@ -348,11 +316,12 @@ export async function runPreflightAction({
   homeDir = os.homedir(),
   env = null,
   mockBinDir = process.env.HERDR_RESTART_MOCK_BIN_DIR || "",
+  runner = null,
 } = {}) {
   const addr = String(payload.address ?? "").trim();
   if (!addr) return { ok: false, allowed: false, code: "missing-address", reason: "缺少终端地址" };
   const runEnv = sanitizeHcEnv(env || buildSafeEnv(homeDir));
-  const { hcExec, hcGet, hcRead } = makeHcRunner({ hcBin, env: runEnv, mockBinDir });
+  const { hcExec, hcGet, hcRead } = runner || makeHcRunner({ hcBin, env: runEnv, mockBinDir, homeDir });
   const locks = readLockFile(lockPath).locks;
   if (locks[addr]) {
     return { ok: true, allowed: false, code: "already-restarting", reason: "该会话正在重启中，请稍候" };
@@ -416,13 +385,16 @@ export async function runShellWrappedRestart({
   mockBinDir = process.env.HERDR_RESTART_MOCK_BIN_DIR || "",
   allowSignals = true,
   killFn = process.kill,
+  runner = null,
+  onBackgroundTask = null,
 } = {}) {
   const addr = String(payload.address ?? "").trim();
   const token = String(payload.token || `rst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`);
   const requestedMode = payload.mode || "resume"; // "resume" | "fresh" | "shell-reset"
   const timings = payload.timings && typeof payload.timings === "object" ? payload.timings : {};
+  const earlyReturn = payload.earlyReturn === true;
   const runEnv = sanitizeHcEnv(env || buildSafeEnv(homeDir));
-  const { hcExec, hcGet, hcRead } = makeHcRunner({ hcBin, env: runEnv, mockBinDir });
+  const { hcExec, hcGet, hcRead, hcKill } = runner || makeHcRunner({ hcBin, env: runEnv, mockBinDir, homeDir });
 
   // Stage 1: Acquire cross-process atomic lock BEFORE any destructive step (abort if disk write fails!).
   const lockRes = acquireRestartLock(lockPath, {
@@ -484,6 +456,7 @@ export async function runShellWrappedRestart({
     const codexWasLocked = payload.agent === "codex" && detectCodexSessionLockedScreen(preExitScreen);
 
     // Stage 3 & 4: Terminate ONLY foreground agent with `ensureKeep: false` + TOCTOU state-escalation guard!
+    const reuseInitial = payload.reuseInitialInfo === true || payload.fastPath === true;
     const termRes = await terminateAgentTerminal(
       {
         address: addr,
@@ -495,6 +468,7 @@ export async function runShellWrappedRestart({
         hcExec,
         hcGet,
         hcRead,
+        hcKill,
         timings,
         allowSignals,
         killFn,
@@ -502,6 +476,9 @@ export async function runShellWrappedRestart({
         abortIfEscalatedFromIdle: Boolean(payload.abortIfEscalatedFromIdle),
         expectedSessionId,
         allowExplicitProcess: true, // Preflight + inferCanonicalAgent already verified exact Node/npm/native Agent process!
+        initialInfo: reuseInitial ? info : null,
+        initialInfoFreshMs: reuseInitial ? 10 : 0,
+        preferSignalExit: Boolean(payload.preferSignalExit && expectedSessionId),
       },
     );
 
@@ -564,7 +541,9 @@ export async function runShellWrappedRestart({
 
     // Stage 6: Build target-shell-specific clear + cd + launch command, flush any residual mouse/Kitty
     // escape garbage sitting in the shell's line buffer (critical on high-RTT SSH!), and send ONCE.
-    const postExitInfo = await hcGet(addr);
+    const postExitInfo = (termRes.lastInfo && termRes.lastInfo.state === "live" && isConfirmedShell(termRes.lastInfo))
+      ? termRes.lastInfo
+      : await hcGet(addr);
     const launchCmd = buildShellRestartCommand(launchArgv, {
       shellKind,
       targetDir,
@@ -595,21 +574,24 @@ export async function runShellWrappedRestart({
       };
     }
 
+    const expectedReadback = {
+      address: addr,
+      machine: payload.machine || "",
+      agent: payload.agent || "",
+      mode: requestedMode,
+      sessionId: finalSessionId,
+      oldFgPid: expectedFgPid,
+    };
+    const settleVerifyMs = timings.settleVerifyMs ?? 450;
+
     // Stage 7: Multi-dimensional readback verification + stability settle check
     const readback = await waitForRestartReadback(
       hcGet,
+      expectedReadback,
       {
-        address: addr,
-        machine: payload.machine || "",
-        agent: payload.agent || "",
-        mode: requestedMode,
-        sessionId: finalSessionId,
-        oldFgPid: expectedFgPid,
-      },
-      {
-        maxAttempts: timings.verifyAttempts ?? 30,
-        pollMs: timings.verifyPollMs ?? 300,
-        settleVerifyMs: timings.settleVerifyMs ?? 450,
+        maxAttempts: timings.verifyAttempts ?? 35,
+        pollMs: timings.verifyPollMs ?? null,
+        settleVerifyMs: earlyReturn ? 0 : settleVerifyMs,
         maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
       },
     );
@@ -629,85 +611,115 @@ export async function runShellWrappedRestart({
       };
     }
 
-    // Stage 8: Post-launch session-lock verification (specifically guards Codex's "This conversation is open in another app").
-    // If `--no-daemon` collided with `app-server-daemon`, auto-exit once (`q`), strip `--no-daemon`, and relaunch cleanly.
-    let finalReadback = readback;
-    if (readback.agent === "codex" && requestedMode === "resume" && finalSessionId) {
+    const runCodexLockCheck = async (rb) => {
+      if (rb.agent !== "codex" || requestedMode !== "resume" || !finalSessionId) {
+        return { ok: true, readback: rb };
+      }
       await sleep(timings.codexLockCheckMs ?? 600);
       const postScreen = await hcRead(addr, 18);
-      if (detectCodexSessionLockedScreen(postScreen)) {
-        // Exit the locked Codex screen cleanly (`q`, fallback `ctrl+c`)
-        await hcExec(["keys", addr, "q"], 3000);
-        let backAtShell = false;
-        for (let i = 0; i < 12; i++) {
-          await sleep(200);
-          const cur = await hcGet(addr);
-          if (cur?.state === "live" && (isConfirmedShell(cur) || isLiveBackAtShell(cur))) { backAtShell = true; break; }
-          if (i === 5) await hcExec(["keys", addr, "ctrl+c"], 3000);
-        }
-        if (backAtShell && launchArgv.includes("--no-daemon")) {
-          const daemonArgv = buildPreservedRestartArgv({
-            fgArgv,
-            agent: "codex",
-            sessionId: finalSessionId,
-            mode: "resume",
-            fallbackResumeArgv: Array.isArray(payload.targetArgv) ? payload.targetArgv : [],
-            stripNoDaemon: true,
-          });
-          const daemonCmd = buildShellRestartCommand(daemonArgv, {
-            shellKind,
-            targetDir,
-            currentCwd: postExitInfo?.cwd || shellCwd,
-            clearScreen: true,
-          });
-          if (daemonCmd) {
-            await hcExec(["send", "--force", addr, daemonCmd], sendTimeoutMs);
-            const retryRb = await waitForRestartReadback(
-              hcGet,
-              {
-                address: addr,
-                machine: payload.machine || "",
-                agent: "codex",
-                mode: "resume",
-                sessionId: finalSessionId,
-                oldFgPid: readback.newFgPid || expectedFgPid,
-              },
-              {
-                maxAttempts: timings.verifyAttempts ?? 30,
-                pollMs: timings.verifyPollMs ?? 300,
-                settleVerifyMs: timings.settleVerifyMs ?? 450,
-                maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
-              },
-            );
-            if (retryRb.ok) {
-              await sleep(timings.codexLockCheckMs ?? 600);
-              const postScreen2 = await hcRead(addr, 18);
-              if (!detectCodexSessionLockedScreen(postScreen2)) {
-                finalReadback = retryRb;
-              } else {
-                return {
-                  ok: false,
-                  verified: false,
-                  code: "session-occupied",
-                  reason: "该 Codex 会话仍被其他窗口/客户端占用，请先关闭其他占用的窗口后再重试",
-                  shellAlive: true,
-                  retryAvailable: false,
-                };
-              }
+      if (!detectCodexSessionLockedScreen(postScreen)) {
+        return { ok: true, readback: rb };
+      }
+      // Exit the locked Codex screen cleanly (`q`, fallback `ctrl+c`)
+      await hcExec(["keys", addr, "q"], 3000);
+      let backAtShell = false;
+      for (let i = 0; i < 12; i++) {
+        await sleep(isRemote ? 150 : 80);
+        const cur = await hcGet(addr);
+        if (cur?.state === "live" && (isConfirmedShell(cur) || isLiveBackAtShell(cur))) { backAtShell = true; break; }
+        if (i === 5) await hcExec(["keys", addr, "ctrl+c"], 3000);
+      }
+      if (backAtShell && launchArgv.includes("--no-daemon")) {
+        const daemonArgv = buildPreservedRestartArgv({
+          fgArgv,
+          agent: "codex",
+          sessionId: finalSessionId,
+          mode: "resume",
+          fallbackResumeArgv: Array.isArray(payload.targetArgv) ? payload.targetArgv : [],
+          stripNoDaemon: true,
+        });
+        const daemonCmd = buildShellRestartCommand(daemonArgv, {
+          shellKind,
+          targetDir,
+          currentCwd: postExitInfo?.cwd || shellCwd,
+          clearScreen: true,
+        });
+        if (daemonCmd) {
+          await hcExec(["send", "--force", addr, daemonCmd], sendTimeoutMs);
+          const retryRb = await waitForRestartReadback(
+            hcGet,
+            {
+              address: addr,
+              machine: payload.machine || "",
+              agent: "codex",
+              mode: "resume",
+              sessionId: finalSessionId,
+              oldFgPid: rb.newFgPid || expectedFgPid,
+            },
+            {
+              maxAttempts: timings.verifyAttempts ?? 35,
+              pollMs: timings.verifyPollMs ?? null,
+              settleVerifyMs,
+              maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
+            },
+          );
+          if (retryRb.ok) {
+            await sleep(timings.codexLockCheckMs ?? 600);
+            const postScreen2 = await hcRead(addr, 18);
+            if (!detectCodexSessionLockedScreen(postScreen2)) {
+              return { ok: true, readback: retryRb };
             }
           }
-        } else {
-          return {
-            ok: false,
-            verified: false,
-            code: "session-occupied",
-            reason: "该 Codex 会话仍被其他窗口/客户端占用，请先关闭其他占用的窗口后再重试",
-            shellAlive: true,
-            retryAvailable: false,
-          };
         }
       }
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          verified: false,
+          code: "session-occupied",
+          reason: "该 Codex 会话仍被其他窗口/客户端占用，请先关闭其他占用的窗口后再重试",
+          shellAlive: true,
+          retryAvailable: false,
+        },
+      };
+    };
+
+    // Early-return mode (used by warm session-daemon.mjs for live UI):
+    // Return immediately once new foreground agent PID is confirmed live, while running
+    // settle crash verification + Codex lock-screen auto-recovery asynchronously in the background.
+    if (earlyReturn) {
+      const bgTask = (async () => {
+        try {
+          if (settleVerifyMs > 0) {
+            await sleep(settleVerifyMs);
+            const settled = await hcGet(addr);
+            const chk2 = verifyRestartedSession(settled, expectedReadback);
+            if (!chk2.ok) return;
+          }
+          await runCodexLockCheck(readback);
+        } catch {}
+      })();
+      if (typeof onBackgroundTask === "function") onBackgroundTask(bgTask);
+      return {
+        ok: true,
+        verified: true,
+        earlyReturned: true,
+        mode: requestedMode,
+        sessionId: finalSessionId,
+        agent: readback.agent,
+        newFgPid: readback.newFgPid,
+        shellAlive: true,
+        exitMethod: termRes.method || "",
+        code: "ok",
+        reason: "",
+      };
     }
+
+    // Stage 8: Post-launch session-lock verification (specifically guards Codex's "This conversation is open in another app").
+    const lockCheck = await runCodexLockCheck(readback);
+    if (!lockCheck.ok) return lockCheck.result;
+    const finalReadback = lockCheck.readback;
 
     return {
       ok: true,
@@ -733,6 +745,7 @@ export async function runRetryLaunchAction({
   homeDir = os.homedir(),
   env = null,
   mockBinDir = process.env.HERDR_RESTART_MOCK_BIN_DIR || "",
+  runner = null,
 } = {}) {
   const addr = String(payload.address ?? "").trim();
   const explicitCmd = String(payload.launchCmd ?? "").trim();
@@ -742,7 +755,7 @@ export async function runRetryLaunchAction({
   if (!addr || (!explicitCmd && !launchArgv.length)) return { ok: false, verified: false, code: "invalid-retry", reason: "缺少重试参数" };
 
   const runEnv = sanitizeHcEnv(env || buildSafeEnv(homeDir));
-  const { hcExec, hcGet } = makeHcRunner({ hcBin, env: runEnv, mockBinDir });
+  const { hcExec, hcGet } = runner || makeHcRunner({ hcBin, env: runEnv, mockBinDir, homeDir });
   const lockRes = acquireRestartLock(lockPath, {
     address: addr,
     token,
@@ -789,8 +802,8 @@ export async function runRetryLaunchAction({
         oldFgPid: payload.oldFgPid || null,
       },
       {
-        maxAttempts: timings.verifyAttempts ?? 30,
-        pollMs: timings.verifyPollMs ?? 300,
+        maxAttempts: timings.verifyAttempts ?? 35,
+        pollMs: timings.verifyPollMs ?? null,
         settleVerifyMs: timings.settleVerifyMs ?? 450,
         maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
       },

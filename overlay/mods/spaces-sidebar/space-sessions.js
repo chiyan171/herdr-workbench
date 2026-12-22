@@ -4,13 +4,13 @@
 
 import { mkdir, unlink, writeFile } from "fs/promises";
 import {
-  agents, appHome, exec, home, knownAgents, machines, notify, openOverlay, panes, run, setShared, shared, spaces, terminals, window,
+  agents, appHome, exec, home, knownAgents, machines, notify, openOverlay, panes, readTextFile, run, setShared, shared, spaces, terminals, window,
 } from "herdr";
 import { isConfirmedShell } from "./agent-state.js";
 import * as alias from "./alias.js";
 import * as model from "./model.js";
 import * as names from "./names.js";
-import { findNodeBin } from "./platform-runtime.js";
+import { daemonFetch, findNodeBin, isWinPlatform } from "./platform-runtime.js";
 import {
   AGENT_FOLD_KEY, agentLabel, isSpaceAgentsFolded, runningTokens, setAgentFold, unfiledId,
 } from "./space-agents.js";
@@ -29,6 +29,40 @@ const FOLLOW = 5000; // the session manager read the sessions again
 const PERIOD = 60000;
 const REMOTE_PERIOD = 300000;
 const PENDING_OPEN_MS = 20000;
+const SH_SESSION_DAEMON = "session-manager.daemon";
+const AGENT_KEY_MAP = {
+  agy: "antigravity", antigravity: "antigravity", "antigravity-cli": "antigravity",
+  claude: "claude", "claude-code": "claude", codex: "codex", opencode: "opencode", pi: "pi", gemini: "gemini",
+};
+function normAgentKey(raw) {
+  const base = (String(raw ?? "").trim().split(/[\\/]/).pop() || "").replace(/^-/, "").replace(/\.(exe|cmd|bat|ps1|com)$/i, "").toLowerCase();
+  return AGENT_KEY_MAP[base] || "";
+}
+function extractSessionIdFast(argv) {
+  if (!Array.isArray(argv) || !argv.length) return "";
+  const parts = argv.map((x) => String(x ?? "").trim()).filter(Boolean);
+  const valFlags = new Set(["--conversation", "--resume", "--session-id", "--session", "-r", "-s"]);
+  for (let i = 0; i < parts.length; i++) {
+    const cur = parts[i];
+    if (valFlags.has(cur) && i + 1 < parts.length && parts[i + 1] && !parts[i + 1].startsWith("-")) return parts[i + 1];
+    const eq = cur.indexOf("=");
+    if (eq > 0 && valFlags.has(cur.slice(0, eq)) && cur.slice(eq + 1) && !cur.slice(eq + 1).startsWith("-")) return cur.slice(eq + 1);
+  }
+  const hasCodex = parts.some((p) => normAgentKey(p) === "codex");
+  if (hasCodex) {
+    const idx = parts.indexOf("resume");
+    if (idx >= 0 && idx + 1 < parts.length && parts[idx + 1] && !parts[idx + 1].startsWith("-")) return parts[idx + 1];
+  }
+  return "";
+}
+function parseKeyMeta(key, machine = "") {
+  const k = String(key || "").trim();
+  if (!k) return { agent: "", id: "" };
+  const body = machine && k.startsWith(`${machine}:`) ? k.slice(machine.length + 1) : k;
+  const sep = body.indexOf(":");
+  if (sep <= 0) return { agent: "", id: "" };
+  return { agent: body.slice(0, sep).toLowerCase(), id: body.slice(sep + 1) };
+}
 const CONFIRM_CLOSE = {
   busy: "它正在执行任务或等你回复，关闭会中断它并关闭对应标签页（分屏仅关当前窗格），之后可从历史恢复。",
   draft: "输入框里还有没发送的内容，关闭后会丢失并关闭对应标签页，之后可从历史恢复。",
@@ -59,6 +93,7 @@ export class SpaceSessions {
     this.opening = new Set(); // session keys currently restoring
     this.pendingOpen = new Map(); // session key -> expiresAtMs (hides row right after launch until catalog catches up)
     this.closing = new Set(); // terminal addresses
+    this.optimisticClosed = new Set(); // terminal addresses optimistically closed (<16ms UI feedback)
     this.deleting = new Set(); // session keys or terminal addresses currently being permanently deleted
     this.batchBusy = ""; // "" | "open" | "close" | "delete"
     this.tokens = new Set();
@@ -70,6 +105,8 @@ export class SpaceSessions {
     this.running = false;
     this.again = false;
     this._loadPromise = null;
+    this._sessionDaemon = null;
+    this._sessionDaemonBoot = null;
     this.remoteAt = {}; // machine -> when it was last asked
   }
 
@@ -77,6 +114,9 @@ export class SpaceSessions {
     cx.spawn(async (cx) => {
       try { for (const p of await knownAgents()) this.learn(p); } catch {}
       cx.notify();
+      // Pre-warm session-daemon lazily after initial render so the first close/restart is 0ms cold-start.
+      if (cx?.sleep) await cx.sleep(250);
+      await this._ensureSessionDaemon(cx).catch(() => {});
     });
     cx.timer.every(TICK, (cx) => this.tick(cx));
   }
@@ -90,7 +130,14 @@ export class SpaceSessions {
   // Once a draw, before the lists are read.
   beforeDraw(list, terms) {
     for (const a of list) this.learn(a.program);
-    this.tokens = runningTokens(terms, isConfirmedShell);
+    if (this.optimisticClosed.size) {
+      const liveSet = new Set(terms.filter((t) => t?.state === "live").map((t) => t.address));
+      for (const addr of [...this.optimisticClosed]) {
+        if (!liveSet.has(addr) && !this.closing.has(addr)) this.optimisticClosed.delete(addr);
+      }
+    }
+    const effectiveTerms = this.optimisticClosed.size ? terms.filter((t) => !this.optimisticClosed.has(t.address)) : terms;
+    this.tokens = runningTokens(effectiveTerms, isConfirmedShell);
     this.drawn = new Map(); // a draw asks for the same list several times
   }
 
@@ -194,8 +241,116 @@ export class SpaceSessions {
     });
   }
 
+  _sessionDaemonStateFile() {
+    return `${appHome()}/data/session-manager/daemon.json`;
+  }
+
+  _rpcOpts(cx, timeoutMs) {
+    return { timeoutMs, sleepFn: cx, exec, home: home(), appHome: appHome(), platform: window()?.platform };
+  }
+
+  async _readLiveSessionDaemon(cx = null) {
+    try {
+      const raw = await readTextFile(this._sessionDaemonStateFile());
+      if (!raw) return null;
+      let st = null;
+      try { st = JSON.parse(raw); } catch { return null; }
+      if (st?.v !== 1 || !st.port || !st.token) return null;
+      const r = await daemonFetch(st, "/health", { headers: { "x-herdr-token": st.token } }, this._rpcOpts(cx, 1200));
+      if (!r.ok) return null;
+      this._sessionDaemon = st;
+      try { setShared(SH_SESSION_DAEMON, { port: st.port, host: st.host, token: st.token }); } catch {}
+      return st;
+    } catch {
+      return null;
+    }
+  }
+
+  async _ensureSessionDaemon(cx = null, forceRefresh = false) {
+    if (!forceRefresh) {
+      const sh = shared(SH_SESSION_DAEMON);
+      if (sh?.port && sh?.token) return (this._sessionDaemon = sh);
+      if (this._sessionDaemon?.port && this._sessionDaemon?.token) return this._sessionDaemon;
+    }
+    const live = await this._readLiveSessionDaemon(cx);
+    if (live) return live;
+    if (!this._sessionDaemonBoot) {
+      this._sessionDaemonBoot = (async () => {
+        const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: window()?.platform });
+        if (!node) return null;
+        const dataDir = `${appHome()}/data/session-manager`;
+        const sf = this._sessionDaemonStateFile();
+        const script = `${appHome()}/mods/session-manager/session-daemon.mjs`;
+        await mkdir(dataDir, { recursive: true }).catch(() => {});
+        if (isWinPlatform(window()?.platform)) {
+          await exec(node, [script, sf, dataDir, "--detach"], { timeout: 5000 }).catch(() => {});
+        } else {
+          await exec("sh", [
+            "-c",
+            'LOCK="$4/daemon-boot.lock"; if ! mkdir "$LOCK" 2>/dev/null; then [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || exit 0; fi; trap \'rmdir "$LOCK" 2>/dev/null || true\' EXIT; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 & sleep 0.08',
+            "sdaemon", node, script, sf, dataDir,
+          ], { timeout: 5000 }).catch(() => {});
+        }
+        for (let i = 0; i < 32; i++) {
+          const ok = await this._readLiveSessionDaemon(cx);
+          if (ok) return ok;
+          if (cx?.sleep) await cx.sleep(25);
+          else break;
+        }
+        return null;
+      })().finally(() => { this._sessionDaemonBoot = null; });
+    }
+    return this._sessionDaemonBoot;
+  }
+
+  async _postSessionDaemon(action, payload, timeoutMs, cx = null, retry = true) {
+    const st = await this._ensureSessionDaemon(cx, !retry);
+    if (!st) return null;
+    try {
+      const r = await daemonFetch(st, "/space-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-herdr-token": st.token },
+        body: JSON.stringify({ action, dataDir: `${appHome()}/data/session-manager`, payload }),
+      }, this._rpcOpts(cx, timeoutMs));
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d || typeof d !== "object") {
+        if (retry && (r.status === 401 || r.status >= 500)) {
+          this._sessionDaemon = null;
+          try { setShared(SH_SESSION_DAEMON, null); } catch {}
+          return this._postSessionDaemon(action, payload, timeoutMs, cx, false);
+        }
+        return null;
+      }
+      return d;
+    } catch {
+      if (retry) {
+        this._sessionDaemon = null;
+        try { setShared(SH_SESSION_DAEMON, null); } catch {}
+        return this._postSessionDaemon(action, payload, timeoutMs, cx, false);
+      }
+      return null;
+    }
+  }
+
+  _resolveKnownKey(address, machine, a = null) {
+    if (this.catalog.links[address]) return this.catalog.links[address];
+    const term = terminals().find((t) => t.address === address && t.state === "live");
+    if (!term) return "";
+    const sid = extractSessionIdFast(term.foreground?.argv) || extractSessionIdFast(term.argv);
+    if (!sid) return "";
+    const agent = normAgentKey(a?.program?.key)
+      || normAgentKey(term.program?.key)
+      || normAgentKey(typeof term.status === "object" ? term.status?.app : "")
+      || normAgentKey(term.foreground?.name || term.foreground?.argv?.[0] || term.argv?.[0]);
+    if (!agent) return "";
+    return machine ? `${machine}:${agent}:${sid}` : `${agent}:${sid}`;
+  }
+
   async worker(action, payload, timeout, cx = null) {
     const dir = `${appHome()}/data/session-manager`;
+    const sleepFn = cx?.sleep ? cx.sleep.bind(cx) : null;
+    const daemonRes = await this._postSessionDaemon(action, payload, Number(timeout) || 40000, cx);
+    if (daemonRes && typeof daemonRes === "object") return daemonRes;
     const file = `${dir}/.space-req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.json`;
     try {
       const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: window()?.platform });
@@ -207,7 +362,6 @@ export class SpaceSessions {
           try { return JSON.parse(r.stdout.trim()); } catch {}
           return { ok: false, reason: r.stderr.trim().split("\n").pop() || `exit ${r.code}` };
         });
-      const sleepFn = cx?.sleep ? cx.sleep.bind(cx) : null;
       return await raceWithSleep(execPromise, (Number(timeout) || 40000) + 4000, sleepFn, `session-${action}`);
     } catch (e) {
       return { ok: false, reason: String(e?.message ?? e) };
@@ -348,11 +502,65 @@ export class SpaceSessions {
         const spTabs = spaces().find((s) => s.id === spaceId)?.tabs ?? [];
         const tabPanes = panes().filter((p) => p.tab === tabId);
         const isOnlyTabInSpace = spTabs.length <= 1 && tabPanes.length <= 1;
+        const machine = machineOfAddress(address);
+        const knownKey = this._resolveKnownKey(address, machine, a);
+        const paneId = pane?.pane ?? a.pane ?? "";
         const ask = {
-          address, force, keepShell, isOnlyTabInSpace, title, key: this.catalog.links[address] ?? "", machine: machineOfAddress(address),
-          space: spaceId, folder: model.folderOf(model.load(), spaceId)?.id ?? "", tab: tabId, pane: pane?.pane ?? a.pane,
+          address, force, keepShell, isOnlyTabInSpace, title, key: knownKey, machine,
+          space: spaceId, folder: model.folderOf(model.load(), spaceId)?.id ?? "", tab: tabId, pane: paneId,
         };
-        let r = await this.worker("close", ask, 60000, cx);
+
+        // 1-Frame Optimistic Fast Close (<16ms UI feedback) when closing pane (not keepShell),
+        // session ID is already known, and session is idle/done (or force-confirmed).
+        const canOptimisticClose = !keepShell && Boolean(knownKey) && Boolean(paneId)
+          && (force || (a.status !== "working" && a.status !== "blocked"));
+        if (canOptimisticClose) {
+          if (isOnlyTabInSpace && spaceId) {
+            const guarded = await this.ensureSpaceGuard(spaceId, tabId, cx);
+            if (!guarded) {
+              notify({ title: "没有关闭会话", body: "没能在当前 Space 准备好备用终端，已保持原样", level: "warning", timeout: 4500 });
+              return;
+            }
+          }
+          const prevList = spaceId ? [...(this.catalog.bySpace[spaceId] ?? [])] : null;
+          const prevLink = this.catalog.links[address];
+          const parsed = parseKeyMeta(knownKey, machine);
+          const agentKey = parsed.agent || normAgentKey(a?.program?.key) || "";
+          this.optimisticClosed.add(address);
+          this.pendingOpen.delete(knownKey);
+          delete this.catalog.links[address];
+          if (spaceId) {
+            const list = (this.catalog.bySpace[spaceId] ?? []).filter((s) => s.key !== knownKey);
+            list.unshift({
+              key: knownKey, id: parsed.id, agent: agentKey, machine, title, ts: Date.now(),
+              tab: "", pane: "", terminal: "",
+            });
+            this.catalog.bySpace[spaceId] = list;
+          }
+          cx.notify();
+          if (panes().some((p) => p.pane === paneId)) run("pane.close", { pane: paneId });
+
+          const r = await this.worker("close", {
+            ...ask,
+            dir: pane?.cwd || "",
+            agent: agentKey,
+            fastClose: true,
+            skipDraftCheck: true,
+            hasSpaceGuard: isOnlyTabInSpace,
+          }, 60000, cx);
+          if (!r.ok) {
+            this.optimisticClosed.delete(address);
+            if (prevLink !== undefined) this.catalog.links[address] = prevLink;
+            if (spaceId && prevList) this.catalog.bySpace[spaceId] = prevList;
+            if (r.confirm) { this.confirm(a, title, r.confirm, keepShell); return; }
+            notify({ title: "没有关闭会话", body: r.reason || "关闭失败", level: "warning", timeout: 4500 });
+            return;
+          }
+          if (ask.machine) this.syncRemote([ask.machine], cx, { force: true });
+          return;
+        }
+
+        let r = await this.worker("close", { ...ask, fastClose: Boolean(force && !keepShell) }, 60000, cx);
         if (r.needsSpaceGuard) {
           const guarded = await this.ensureSpaceGuard(spaceId, tabId, cx);
           r = guarded
@@ -729,15 +937,19 @@ export class SpaceSessions {
             foldStore = setAgentFold(foldStore, spId, { folded: false });
             foldChanged = true;
           }
+          const itemMachine = machineOfAddress(e.address);
+          const itemKey = this._resolveKnownKey(e.address, itemMachine, e) || e.key || "";
           askItems.push({
             address: e.address,
             force,
             keepShell: false,
+            fastClose: Boolean(force || itemKey),
+            skipDraftCheck: Boolean(force || itemKey),
             isOnlyTabInSpace: false,
             hasSpaceGuard: guardedSpaces.has(spId),
             title: e.title || e.address,
-            key: this.catalog.links[e.address] ?? e.key ?? "",
-            machine: machineOfAddress(e.address),
+            key: itemKey,
+            machine: itemMachine,
             space: spId,
             folder: model.folderOf(modModel, spId)?.id ?? "",
             tab: tabId,
@@ -745,7 +957,7 @@ export class SpaceSessions {
           });
         }
         if (foldChanged) setShared(AGENT_FOLD_KEY, foldStore);
-        const r = await this.worker("batch-close", { items: askItems, force }, 120000, cx);
+        const r = await this.worker("batch-close", { items: askItems, force, fastClose: true }, 120000, cx);
         if (!r.ok) {
           notify({ title: "批量关闭失败", body: r.reason || "未知错误", level: "warning", timeout: 4500 });
           return;

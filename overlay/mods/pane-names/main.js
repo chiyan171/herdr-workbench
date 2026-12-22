@@ -23,9 +23,23 @@ import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, open
 import {
   buildRestartMenuItems, createArmedConfirm, matchesArmedConfirm, resolveRestartButtonPresentation,
 } from "./restart-ui.js";
-import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
+import { buildSessionReference, extractSessionIdFromArgv, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
 
 const SH_RESTARTING = "session-manager.restarting";
+const SH_SESSION_DAEMON = "session-manager.daemon";
+const SHELL_KINDS_BY_BIN = {
+  zsh: "posix", bash: "posix", sh: "posix", dash: "posix", ash: "posix", ksh: "posix", mksh: "posix", tcsh: "posix", csh: "posix",
+  fish: "fish", powershell: "powershell", pwsh: "powershell", cmd: "cmd",
+};
+const AGENT_BY_BIN = {
+  agy: "antigravity", antigravity: "antigravity", "antigravity-cli": "antigravity",
+  claude: "claude", "claude-code": "claude", codex: "codex", opencode: "opencode", pi: "pi", gemini: "gemini",
+};
+function normProcBin(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  return (s.split(/[\\/]/).pop() || "").replace(/^-/, "").replace(/\.(exe|cmd|bat|ps1|com)$/i, "").toLowerCase();
+}
 const SH_RESTART_REQ = "pane-names.restart-req";
 const SH_COPY_REQ = "pane-names.copy-req";
 const SH_QOP = "agent-orchestrator.queue-op";
@@ -136,6 +150,8 @@ export default class Pane extends View {
     this.annotatorOpenTabs = new Set();
     this._annBooting = null;
     this._annAutoStarted = false;
+    this._sessionDaemon = null;
+    this._sessionDaemonBoot = null;
     this.restartingTerminals = new Set();
     this.armedConfirmByTerm = new Map();
     this.retrySpecByTerm = new Map();
@@ -155,6 +171,161 @@ export default class Pane extends View {
     return `${appHome()}/mods/session-manager/session-restart.mjs`;
   }
 
+  _sessionDaemonStateFile() {
+    return `${appHome()}/data/session-manager/daemon.json`;
+  }
+
+  _sessionDaemonScript() {
+    return `${appHome()}/mods/session-manager/session-daemon.mjs`;
+  }
+
+  async _readLiveSessionDaemon(cx = null) {
+    try {
+      const raw = await readTextFile(this._sessionDaemonStateFile());
+      if (!raw) return null;
+      let st = null;
+      try { st = JSON.parse(raw); } catch { return null; }
+      if (st?.v !== 1 || !st.port || !st.token) return null;
+      const r = await daemonFetch(st, "/health", { headers: { "x-herdr-token": st.token } }, this._rpcOpts(cx, 1200));
+      if (!r.ok) return null;
+      this._sessionDaemon = st;
+      try { setShared(SH_SESSION_DAEMON, { port: st.port, host: st.host, token: st.token }); } catch {}
+      return st;
+    } catch {
+      return null;
+    }
+  }
+
+  async _ensureSessionDaemon(cx = null, forceRefresh = false) {
+    if (!forceRefresh) {
+      const sh = shared(SH_SESSION_DAEMON);
+      if (sh?.port && sh?.token) return (this._sessionDaemon = sh);
+      if (this._sessionDaemon?.port && this._sessionDaemon?.token) return this._sessionDaemon;
+    }
+    const live = await this._readLiveSessionDaemon(cx);
+    if (live) return live;
+    if (!this._sessionDaemonBoot) {
+      this._sessionDaemonBoot = (async () => {
+        const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
+        if (!node) return null;
+        const dataDir = `${appHome()}/data/session-manager`;
+        const sf = this._sessionDaemonStateFile();
+        const script = this._sessionDaemonScript();
+        await mkdir(dataDir, { recursive: true }).catch(() => {});
+        if (isWinPlatform(app()?.platform)) {
+          await exec(node, [script, sf, dataDir, "--detach"], { timeout: 5000 }).catch(() => {});
+        } else {
+          await exec("sh", [
+            "-c",
+            'LOCK="$4/daemon-boot.lock"; if ! mkdir "$LOCK" 2>/dev/null; then [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || exit 0; fi; trap \'rmdir "$LOCK" 2>/dev/null || true\' EXIT; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 & sleep 0.08',
+            "sdaemon", node, script, sf, dataDir,
+          ], { timeout: 5000 }).catch(() => {});
+        }
+        for (let i = 0; i < 32; i++) {
+          const ok = await this._readLiveSessionDaemon(cx);
+          if (ok) return ok;
+          if (cx?.sleep) await cx.sleep(25);
+          else break;
+        }
+        return null;
+      })().finally(() => { this._sessionDaemonBoot = null; });
+    }
+    return this._sessionDaemonBoot;
+  }
+
+  async _postSessionDaemon(ep, body, timeoutMs = 45000, cx = null, retry = true) {
+    const st = await this._ensureSessionDaemon(cx, !retry);
+    if (!st) return null;
+    try {
+      const r = await daemonFetch(st, ep, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-herdr-token": st.token },
+        body: JSON.stringify(body),
+      }, this._rpcOpts(cx, timeoutMs));
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d || typeof d !== "object") {
+        if (retry && (r.status === 401 || r.status >= 500)) {
+          this._sessionDaemon = null;
+          try { setShared(SH_SESSION_DAEMON, null); } catch {}
+          return this._postSessionDaemon(ep, body, timeoutMs, cx, false);
+        }
+        return null;
+      }
+      return d;
+    } catch {
+      if (retry) {
+        this._sessionDaemon = null;
+        try { setShared(SH_SESSION_DAEMON, null); } catch {}
+        return this._postSessionDaemon(ep, body, timeoutMs, cx, false);
+      }
+      return null;
+    }
+  }
+
+  _inMemoryRestartPreflight(paneObj, spaceObj, requestedMode, machineConnected) {
+    const addr = String(paneObj?.terminal || "").trim();
+    if (!addr || !machineConnected) return null;
+    if (shared(SH_RESTARTING)?.[addr]?.token) {
+      return { ok: true, allowed: false, code: "already-restarting", reason: "该会话正在重启中，请稍候" };
+    }
+    const term = (terminals() ?? []).find((t) => String(t.address ?? t.id) === addr);
+    if (!term || term.state !== "live") return null;
+    const shellKind = SHELL_KINDS_BY_BIN[normProcBin(Array.isArray(term.argv) ? term.argv[0] : "")] || "none";
+    if (shellKind === "none") return null;
+
+    const fgArgv = Array.isArray(term.foreground?.argv) ? term.foreground.argv : [];
+    const fgBin = normProcBin(term.foreground?.name || fgArgv[0] || "");
+    const fgPid = term.foreground?.pid || term.pid || null;
+    const machine = spaceObj?.machine || (addr.includes("/") ? addr.slice(0, addr.lastIndexOf("/")) : "");
+    const cwd = term.foreground?.cwd || paneObj.cwd || term.cwd || spaceObj?.folder || "";
+    const isSubshellCmd = Boolean(SHELL_KINDS_BY_BIN[fgBin] && fgArgv.some((a) => /^-[a-z]*c$/i.test(String(a ?? ""))));
+    const atShell = Boolean(
+      (SHELL_KINDS_BY_BIN[fgBin] && !isSubshellCmd && !term.status)
+      || (paneObj?.program?.shell && !paneObj?.status && !term.status),
+    );
+
+    if (requestedMode === "shell-reset" || atShell) {
+      if (requestedMode === "shell-reset" && !atShell) {
+        return { ok: true, allowed: false, code: "shell-busy", reason: `当前前台正在运行 ${fgBin || "程序"}，请先退出后再重置 Shell` };
+      }
+      return {
+        ok: true, allowed: true, code: "ok", tier: "shell", mode: "shell-reset",
+        shellKind, shellWrapped: true, address: addr, machine, fgPid, fgName: fgBin,
+        needsConfirm: false, confirmReason: "", status: "shell", cwd, fastPreflight: true,
+      };
+    }
+
+    const agent = AGENT_BY_BIN[fgBin]
+      || AGENT_BY_BIN[normProcBin(paneObj?.program?.key)]
+      || AGENT_BY_BIN[normProcBin(typeof term.status === "object" ? term.status?.app : "")]
+      || AGENT_BY_BIN[normProcBin(term.agent)]
+      || "";
+    if (!agent) return null;
+
+    const exactSid = extractSessionIdFromArgv(fgArgv)
+      || this._exactSessionIdForTerminal(addr)
+      || resolveLiveSessionId(term);
+    if (!exactSid && requestedMode !== "fresh") return null;
+
+    const stState = typeof term.status === "string" ? term.status : (term.status?.state || paneObj?.status || "");
+    const busy = stState === "working" || stState === "running" || stState === "blocked";
+    const blocked = stState === "blocked";
+    const mode = requestedMode === "fresh" ? "fresh" : "resume";
+    const reasons = [];
+    if (blocked) reasons.push(mode === "fresh" ? "存在待处理确认 (Needs you)" : "正等待你确认/输入 (Needs you)");
+    else if (busy) reasons.push("正在执行任务");
+    const confirmReason = reasons.length
+      ? (mode === "fresh" ? `全新重启提醒：${reasons.join("、")}，再点确认强制重启` : `${reasons.join("、")}，3 秒内再点确认重启`)
+      : "";
+    return {
+      ok: true, allowed: true, code: "ok", tier: mode === "fresh" ? "fresh" : "A", mode,
+      shellKind, shellWrapped: true, address: addr, machine, agent, fgPid, fgName: fgBin, fgArgv,
+      status: stState || "idle", sessionId: mode === "fresh" ? "" : exactSid, targetArgv: [],
+      busy, blocked, hasDraft: false, needsConfirm: Boolean(busy || blocked), confirmReason,
+      abortIfEscalatedFromIdle: !(busy || blocked), cwd, fastPreflight: true,
+    };
+  }
+
   _setRestartLockMirror(addr, entry) {
     const cur = shared(SH_RESTARTING);
     const next = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
@@ -168,7 +339,13 @@ export default class Pane extends View {
     setShared(SH_QOP, [...cur, { ...op, seq: Date.now() + Math.random() }]);
   }
 
-  async _runRestartWorker(action, payload, timeoutMs = 45000) {
+  async _runRestartWorker(action, payload, timeoutMs = 45000, cx = null) {
+    const daemonRes = await this._postSessionDaemon("/restart", {
+      action,
+      lockPath: this._restartLockFile(),
+      payload: payload ?? {},
+    }, timeoutMs, cx);
+    if (daemonRes && typeof daemonRes === "object") return daemonRes;
     const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
     if (!node) return { ok: false, code: "no-node", reason: "未找到 Node.js 运行时" };
     const dataDir = `${appHome()}/data/session-manager`;
@@ -194,18 +371,16 @@ export default class Pane extends View {
   async _acquireQueueHold(addr, token, cx) {
     const hasQueue = Boolean((shared(SH_QCOUNTS)?.[addr]?.count ?? 0) > 0);
     this._sendQueueOp({ kind: "restart-hold", terminal: addr, token, ttlMs: 120000 });
-    const deadline = Date.now() + (hasQueue ? 1500 : 350);
+    if (!hasQueue) return { ok: true, code: "no-queue" };
+    const deadline = Date.now() + 1500;
     while (Date.now() < deadline) {
       const ack = shared(SH_RESTART_ACK);
       if (ack && ack.token === token && ack.kind === "hold") {
         return ack;
       }
-      await cx.sleep(30);
+      await cx.sleep(10);
     }
-    if (hasQueue) {
-      return { ok: false, code: "hold-timeout", reason: "等待 Prompt Queue 暂停落盘确认超时，已中止重启" };
-    }
-    return { ok: true, code: "no-queue" };
+    return { ok: false, code: "hold-timeout", reason: "等待 Prompt Queue 暂停落盘确认超时，已中止重启" };
   }
 
   _releaseQueueHold(addr, token, { sameSession = false, newTerminal = null, reason = "" } = {}) {
@@ -539,14 +714,16 @@ export default class Pane extends View {
       let migratedTerminal = null;
       let releaseReason = "";
       try {
-        // Stage 1: Fresh `hc get` preflight classification (Tier A / B / B-empty / C / Shell / Busy / Blocked / Draft)
-        const pre = await this._runRestartWorker("preflight", {
-          address: addr,
-          machineConnected,
-          requestedMode,
-          exactSessionId: this._exactSessionIdForTerminal(addr),
-          cwd: paneObj.cwd || spaceObj?.folder || "",
-        }, isRemote ? 25000 : 10000);
+        // Stage 1: 0ms in-memory QuickJS preflight when exactSessionId/fresh/shell-reset is confirmed,
+        // otherwise warm session-daemon `preflight` (Tier A / B / B-empty / C / Shell / Busy / Blocked / Draft).
+        const pre = this._inMemoryRestartPreflight(paneObj, spaceObj, requestedMode, machineConnected)
+          ?? await this._runRestartWorker("preflight", {
+            address: addr,
+            machineConnected,
+            requestedMode,
+            exactSessionId: this._exactSessionIdForTerminal(addr),
+            cwd: paneObj.cwd || spaceObj?.folder || "",
+          }, isRemote ? 25000 : 10000, cx);
 
         if (!pre.ok || !pre.allowed) {
           notify({ title: "无法重启会话", body: pre.reason || "当前状态不允许自动重启", level: "warning", timeout: 4200 });
@@ -598,11 +775,15 @@ export default class Pane extends View {
             expectedFgPid: pre.fgPid || null,
             expectedFgName: pre.fgName || "",
             abortIfEscalatedFromIdle: Boolean(pre.abortIfEscalatedFromIdle),
-          }, isRemote ? 90000 : 45000);
+            fastPath: true,
+            earlyReturn: true,
+            reuseInitialInfo: true,
+            preferSignalExit: !isRemote && Boolean(pre.sessionId),
+          }, isRemote ? 90000 : 45000, cx);
 
           // Safety net: if worker timed out / crashed before its finally block ran, release disk lock so user isn't stuck 120s!
           if (res.code === "worker-parse-error" || res.code === "worker-crash") {
-            await this._runRestartWorker("lock-release", { address: addr, token }, 5000).catch(() => {});
+            await this._runRestartWorker("lock-release", { address: addr, token }, 5000, cx).catch(() => {});
           }
 
           if (res.ok && res.verified) {
@@ -641,7 +822,7 @@ export default class Pane extends View {
           }
           const lockAcq = await this._runRestartWorker("lock-acquire", {
             address: addr, token, mode: pre.mode, machine: pre.machine || "", agent: pre.agent || "",
-          }, 8000);
+          }, 8000, cx);
           if (!lockAcq.ok) {
             finalSameSession = true;
             notify({ title: "已中止重启", body: lockAcq.reason || "无法获取重启锁", level: "warning", timeout: 3600 });
@@ -690,7 +871,7 @@ export default class Pane extends View {
               launchArgv: pre.targetArgv || [],
               cwd: pre.cwd || paneObj.cwd || "",
               oldFgPid: pre.fgPid || null,
-            }, isRemote ? 65000 : 40000);
+            }, isRemote ? 65000 : 40000, cx);
 
             // Migrate pane metadata cleanly
             if (oldPaneName) run("pane.rename", { pane: newPane.pane, name: oldPaneName });
@@ -713,7 +894,7 @@ export default class Pane extends View {
               notify({ title: "兼容重启未完成", body: releaseReason, level: "warning", timeout: 4500 });
             }
           } finally {
-            await this._runRestartWorker("lock-release", { address: addr, token }, 5000);
+            await this._runRestartWorker("lock-release", { address: addr, token }, 5000, cx);
           }
         }
       } finally {
@@ -750,9 +931,9 @@ export default class Pane extends View {
         }
         held = true;
         const isRemote = addr.includes("/");
-        const res = await this._runRestartWorker("retry-launch", { ...retrySpec, token }, isRemote ? 65000 : 40000);
+        const res = await this._runRestartWorker("retry-launch", { ...retrySpec, token }, isRemote ? 65000 : 40000, cx);
         if (res.code === "worker-parse-error" || res.code === "worker-crash") {
-          await this._runRestartWorker("lock-release", { address: addr, token }, 5000).catch(() => {});
+          await this._runRestartWorker("lock-release", { address: addr, token }, 5000, cx).catch(() => {});
         }
         if (res.ok && res.verified) {
           this.retrySpecByTerm.delete(addr);

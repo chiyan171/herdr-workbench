@@ -16,6 +16,7 @@
 - `overlay/mods/back-and-forward/LICENSE`: MIT License, Copyright (c) 2026 PostHog Inc.
 - `overlay/mods/file-explorer/icons/LICENSE`: MIT License, Copyright (c) 2025 Material Extensions
 - `overlay/mods/quick-actions/LICENSE`: MIT License, Copyright (c) 2026 Douglas Cunha
+- `overlay/mods/file-editor/vendor/mermaid.min.js.gz`: Mermaid v11.12.2, MIT License, Copyright (c) 2014 - 2022 Knut Sveidqvist (https://github.com/mermaid-js/mermaid)
 
 ## 4. Original Modules & Tooling (Apache-2.0)
 - Original Herdr Workbench modules (`docview`, `docview-slots`, `session-manager`, `prompt-manager`, `scheduler`, `browser-annotator`, `web-viewer`, `agent-orchestrator`), installer/doctor/lint scripts under `scripts/` and `install.sh`, and test suites under `tests/`.

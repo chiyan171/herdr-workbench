@@ -13,6 +13,8 @@ import {
   classifyWorkspaceDoc,
   computeDocInitialScale,
   computeImageScale,
+  computeMarkdownDiagramMaxWidth,
+  computeMarkdownFrameWidth,
   computeTabStripScrollTarget,
   docMemoryPool,
   isDocWarm,
@@ -693,13 +695,29 @@ test("FW15 [2A FORMAT-SCALE-ALIGNMENT]: 300-round fuzz (seed=2026121115) proves 
   assert.deepEqual(resolveMarkdownLayout("wide"), MARKDOWN_WIDTH_PRESETS.wide);
   assert.equal(resolveMarkdownLayout("full").maxW, null);
   assert.equal(resolveMarkdownLayout("full").align, "left");
-  assert.equal(resolveMarkdownLayout("garbage").id, "comfort");
+  assert.equal(resolveMarkdownLayout("garbage").id, "wide");
   assert.deepEqual(normalizeViewPrefs({ portraitDocMode: "bad", markdownWidth: "wide", imageMode: "actual" }), {
     portraitDocMode: "auto",
     landscapeDocMode: "fit-page",
     markdownWidth: "wide",
     imageMode: "actual",
   });
+  assert.equal(normalizeViewPrefs({}).markdownWidth, "wide");
+  // Responsive widescreen Markdown width invariants across narrow/standard/ultrawide monitors
+  assert.equal(computeMarkdownFrameWidth("full", 2560), null);
+  assert.equal(computeMarkdownFrameWidth("wide", 0), MARKDOWN_WIDTH_PRESETS.wide.maxW);
+  assert.equal(computeMarkdownFrameWidth("comfort", 0), MARKDOWN_WIDTH_PRESETS.comfort.maxW);
+  for (const vw of [420, 900, 1280, 1440, 1920, 2560, 3440]) {
+    const cw = computeMarkdownFrameWidth("comfort", vw);
+    const ww = computeMarkdownFrameWidth("wide", vw);
+    const dw = computeMarkdownDiagramMaxWidth("comfort", vw, cw);
+    assert.ok(cw <= Math.max(320, vw - 48), `comfort width ${cw} must fit viewport ${vw}`);
+    assert.ok(ww <= Math.max(320, vw - 48), `wide width ${ww} must fit viewport ${vw}`);
+    assert.ok(ww >= cw, `wide (${ww}) must be >= comfort (${cw}) at viewport ${vw}`);
+    assert.ok(dw >= cw, `diagram breakout (${dw}) must be >= comfort (${cw}) at viewport ${vw}`);
+  }
+  assert.ok(computeMarkdownFrameWidth("wide", 1920) >= 1440, "wide mode on 1920px should use spacious width >= 1440px");
+  assert.ok(computeMarkdownDiagramMaxWidth("comfort", 1920, 1120) >= 1600, "diagrams in comfort mode on 1920px should break out cleanly");
   // Structural guard: .when() in previewContent MUST append child (`el.child(h_flex()...)`), never replace parent v_flex
   const feMain = readRepo("overlay/mods/file-editor/main.js");
   assert.ok(feMain.includes('.when(!isHtml && d.kind !== "pdf", el => el.child(h_flex()'), "image zoom toolbar must attach as child of parent v_flex");

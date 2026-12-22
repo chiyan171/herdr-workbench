@@ -2,7 +2,192 @@
 import http from "http"; import fs from "fs"; import path from "path"; import os from "os"; import zlib from "zlib";
 import { createHash, randomBytes } from "crypto"; import { execFile, execFileSync, spawn, spawnSync } from "child_process"; import { promisify } from "util"; import { fileURLToPath, pathToFileURL } from "url";
 const shaOf = (buf) => createHash("sha256").update(buf || Buffer.alloc(0)).digest("hex").slice(0, 16);
-import { HTML_WIDTH, MAX_BYTES, buildHtmlCsp, clampHtmlHeight, resolveProjectPath } from "./preview-core.js";
+import { HTML_WIDTH, MAX_BYTES, buildHtmlCsp, clampHtmlHeight, pngSizeFromBytes, resolveProjectPath } from "./preview-core.js";
+const MERMAID_VENDOR_GZ = path.join(path.dirname(fileURLToPath(import.meta.url)), "vendor", "mermaid.min.js.gz");
+const MERMAID_RENDER_VERSION = "v3";
+const MERMAID_MAX_CODE_BYTES = 200_000;
+const MERMAID_MAX_DIM = 4096;
+let mermaidVendorBuf = null;
+function loadMermaidVendorJs() {
+  if (mermaidVendorBuf) return mermaidVendorBuf;
+  if (!fs.existsSync(MERMAID_VENDOR_GZ)) throw new Error("Missing offline vendor/mermaid.min.js.gz");
+  mermaidVendorBuf = zlib.gunzipSync(fs.readFileSync(MERMAID_VENDOR_GZ));
+  return mermaidVendorBuf;
+}
+function buildMermaidHostHtml(mmdTok) {
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: #ffffff;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif;
+  }
+  #stage {
+    display: inline-block;
+    padding: 20px;
+    box-sizing: border-box;
+    transform-origin: top left;
+  }
+  #stage svg {
+    display: block;
+    max-width: none !important;
+  }
+  .cluster-label foreignObject > div,
+  .cluster-label span,
+  .cluster-label p {
+    max-width: 680px !important;
+    white-space: nowrap !important;
+  }
+</style>
+<script src="/vendor/mermaid.min.js?__herdr_mmd=${mmdTok}"></script>
+</head>
+<body>
+<div id="stage"></div>
+<script>
+(() => {
+  const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif';
+  let curDark = null;
+  let seq = 0;
+  function initTheme(dark) {
+    if (curDark === dark) return;
+    curDark = dark;
+    const themeVariables = dark ? {
+      background: "#18181b",
+      primaryColor: "#27272a",
+      primaryTextColor: "#f4f4f5",
+      primaryBorderColor: "#52525b",
+      secondaryColor: "#1f2937",
+      secondaryTextColor: "#e4e4e7",
+      secondaryBorderColor: "#4b5563",
+      tertiaryColor: "#1e1b4b",
+      tertiaryTextColor: "#e4e4e7",
+      tertiaryBorderColor: "#4338ca",
+      lineColor: "#a1a1aa",
+      textColor: "#f4f4f5",
+      mainBkg: "#27272a",
+      nodeBorder: "#52525b",
+      clusterBkg: "#202026",
+      clusterBorder: "#3f3f46",
+      titleColor: "#f4f4f5",
+      edgeLabelBackground: "#18181b",
+      fontFamily: FONT,
+      fontSize: "14px",
+    } : {
+      background: "#ffffff",
+      primaryColor: "#f8fafc",
+      primaryTextColor: "#0f172a",
+      primaryBorderColor: "#94a3b8",
+      secondaryColor: "#f1f5f9",
+      secondaryTextColor: "#0f172a",
+      secondaryBorderColor: "#cbd5e1",
+      tertiaryColor: "#eef2ff",
+      tertiaryTextColor: "#1e293b",
+      tertiaryBorderColor: "#a5b4fc",
+      lineColor: "#475569",
+      textColor: "#0f172a",
+      mainBkg: "#f8fafc",
+      nodeBorder: "#94a3b8",
+      clusterBkg: "#f8fafc",
+      clusterBorder: "#cbd5e1",
+      titleColor: "#0f172a",
+      edgeLabelBackground: "#ffffff",
+      fontFamily: FONT,
+      fontSize: "14px",
+    };
+    window.mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: "strict",
+      theme: dark ? "dark" : "default",
+      themeVariables,
+      fontFamily: FONT,
+      flowchart: {
+        htmlLabels: true,
+        useMaxWidth: false,
+        wrappingWidth: 460,
+        padding: 18,
+        nodeSpacing: 48,
+        rankSpacing: 58,
+        subGraphTitleMargin: { top: 10, bottom: 18 },
+      },
+      sequence: { useMaxWidth: false },
+      er: { useMaxWidth: false },
+      class: { useMaxWidth: false },
+      gantt: { useMaxWidth: false },
+      state: { useMaxWidth: false },
+      journey: { useMaxWidth: false },
+    });
+  }
+  function cleanupStrays(stage) {
+    for (const el of Array.from(document.body.children)) {
+      if (el !== stage) el.remove();
+    }
+  }
+  window.__renderMermaid = async function(code, dark) {
+    const stage = document.getElementById("stage");
+    stage.style.transform = "";
+    stage.innerHTML = "";
+    cleanupStrays(stage);
+    const bg = dark ? "#18181b" : "#ffffff";
+    document.documentElement.style.background = bg;
+    document.body.style.background = bg;
+    if (!window.mermaid || typeof window.mermaid.render !== "function") {
+      return { ok: false, syntaxError: false, error: "Mermaid runtime failed to initialize" };
+    }
+    try {
+      initTheme(Boolean(dark));
+      const id = "mmd_" + (++seq);
+      const rendered = await window.mermaid.render(id, String(code || ""));
+      stage.innerHTML = rendered.svg || "";
+      cleanupStrays(stage);
+      if (document.fonts && document.fonts.ready) {
+        try { await document.fonts.ready; } catch {}
+      }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const svgEl = stage.querySelector("svg");
+      if (!svgEl) {
+        return { ok: false, syntaxError: true, error: "Mermaid produced no SVG output" };
+      }
+      const svgRect = svgEl.getBoundingClientRect();
+      let vbW = 0, vbH = 0;
+      const vb = svgEl.getAttribute("viewBox");
+      if (vb) {
+        const parts = vb.trim().split(/[\\s,]+/).map(Number);
+        if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+          vbW = parts[2];
+          vbH = parts[3];
+        }
+      }
+      const stageRect = stage.getBoundingClientRect();
+      const rawW = Math.ceil(Math.max(stageRect.width || 0, (svgRect.width || 0) + 40, vbW > 0 ? vbW + 40 : 0));
+      const rawH = Math.ceil(Math.max(stageRect.height || 0, (svgRect.height || 0) + 40, vbH > 0 ? vbH + 40 : 0));
+      let displayWidth = Math.max(40, rawW);
+      let displayHeight = Math.max(40, rawH);
+      const MAX_DIM = ${MERMAID_MAX_DIM};
+      if (displayWidth > MAX_DIM || displayHeight > MAX_DIM) {
+        const sc = Math.min(MAX_DIM / displayWidth, MAX_DIM / displayHeight);
+        stage.style.transform = "scale(" + sc + ")";
+        displayWidth = Math.max(40, Math.round(displayWidth * sc));
+        displayHeight = Math.max(40, Math.round(displayHeight * sc));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }
+      return { ok: true, displayWidth, displayHeight };
+    } catch (err) {
+      stage.innerHTML = "";
+      cleanupStrays(stage);
+      const msg = String((err && (err.str || err.message)) || err || "Mermaid syntax error");
+      return { ok: false, syntaxError: true, error: msg };
+    }
+  };
+})();
+</script>
+</body>
+</html>`;
+}
 const execFileAsync = promisify(execFile);
 const HC_BIN = (() => {
   if (process.env.HERDR_HC_BIN && fs.existsSync(process.env.HERDR_HC_BIN)) return process.env.HERDR_HC_BIN;
@@ -124,8 +309,10 @@ function findChrome(homeDir) {
   for (const n of ["google-chrome", "chromium", "chromium-browser", "msedge"]) { try { const p = execFileSync("which", [n], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }).trim(); if (p) return p; } catch {} }
   throw new Error("Install Chrome or Chromium for HTML previews");
 }
-export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idleMs = 600000, execRemote = null }) {
-  const token = randomBytes(24).toString("hex"), sessions = new Map(), serial = createSerialQueue();
+export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idleMs = 600000, execRemote = null, cacheRoot = null }) {
+  const token = randomBytes(24).toString("hex"), mermaidTok = randomBytes(16).toString("hex"), sessions = new Map(), serial = createSerialQueue();
+  const effectiveCacheRoot = cacheRoot || (stateFile ? path.dirname(stateFile) : path.join(os.tmpdir(), "herdr-file-editor-preview"));
+  const mermaidCacheDir = path.join(effectiveCacheRoot, "mermaid-cache");
   const rootCache = new Map(), realCache = new Map(), remoteAssetCache = new Map(), inFlight = new Map();
   const rootEpoch = new Map(), pathEpoch = new Map(), rootBumpSeq = new Map(), knownFileDeps = new Map();
   const rawPathRevalSeq = new Map(), realFileRevalSeq = new Map(), extPathBumpSeq = new Map(), extRootBumpSeq = new Map();
@@ -317,9 +504,12 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
     const st = fs.statSync(real); return st.isFile() && st.size <= MAX_BYTES ? fs.readFileSync(real) : null;
   }
   let lastAt = Date.now(), cdp = null, cdpBoot = null, chromeProc = null, profileDir = null, host = "", allowedHosts = new Set();
+  let mermaidSessionId = null, mermaidReady = false;
   const killChrome = () => {
     try { cdp?.ws.close(); } catch {}
     cdp = null;
+    mermaidSessionId = null;
+    mermaidReady = false;
     if (chromeProc) {
       const pid = chromeProc.pid;
       try {
@@ -368,13 +558,127 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
       const ws = new WebSocket(wsUrl); await new Promise((res, rej) => { ws.addEventListener("open", res, { once: true }); ws.addEventListener("error", () => rej(new Error("CDP WS failed")), { once: true }); });
       let mid = 0; const pend = new Map(), subs = new Set();
       ws.addEventListener("message", (ev) => { let m; try { m = JSON.parse(ev.data); } catch { return; } if (m.id && pend.has(m.id)) { const p = pend.get(m.id); pend.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); } else for (const fn of [...subs]) fn(m); });
-      ws.addEventListener("close", () => { cdp = null; for (const p of pend.values()) p.rej(new Error("CDP closed")); pend.clear(); });
+      ws.addEventListener("close", () => { cdp = null; mermaidSessionId = null; mermaidReady = false; for (const p of pend.values()) p.rej(new Error("CDP closed")); pend.clear(); });
       const send = (method, params = {}, sid) => new Promise((res, rej) => { const i = ++mid; pend.set(i, { res, rej }); ws.send(JSON.stringify(sid ? { id: i, method, params, sessionId: sid } : { id: i, method, params })); });
       const { targetId } = await send("Target.createTarget", { url: "about:blank" }), { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
       await send("Page.enable", {}, sessionId); await send("Network.enable", {}, sessionId); await send("Network.setBlockedURLs", { urls: ["https://*"] }, sessionId);
       cdp = { ws, send, sessionId, subs }; return cdp;
     })().finally(() => { cdpBoot = null; });
     return cdpBoot;
+  }
+  async function ensureMermaidSession() {
+    const c = await ensureCdp();
+    if (mermaidSessionId && mermaidReady) return { c, sessionId: mermaidSessionId };
+    mermaidSessionId = null;
+    mermaidReady = false;
+    const { targetId } = await c.send("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await c.send("Target.attachToTarget", { targetId, flatten: true });
+    await c.send("Page.enable", {}, sessionId);
+    await c.send("Network.enable", {}, sessionId);
+    await c.send("Network.setBlockedURLs", { urls: ["https://*"] }, sessionId);
+    const loaded = new Promise((r) => {
+      const tm = setTimeout(() => { c.subs.delete(fn); r(); }, 12000);
+      const fn = (ev) => {
+        if (ev.sessionId === sessionId && ev.method === "Page.loadEventFired") {
+          clearTimeout(tm);
+          c.subs.delete(fn);
+          r();
+        }
+      };
+      c.subs.add(fn);
+    });
+    await c.send("Page.navigate", { url: `http://${host}/mermaid-host?__herdr_mmd=${mermaidTok}` }, sessionId);
+    await loaded;
+    const check = await c.send("Runtime.evaluate", {
+      expression: "typeof window.__renderMermaid === 'function' && typeof window.mermaid?.render === 'function'",
+      returnByValue: true,
+    }, sessionId);
+    if (!check?.result?.value) throw new Error("Mermaid host page failed to load vendor bundle");
+    mermaidSessionId = sessionId;
+    mermaidReady = true;
+    return { c, sessionId };
+  }
+  async function renderMermaidPng(code, dark) {
+    const normCode = String(code ?? "").replace(/\r\n?/g, "\n");
+    const isDark = Boolean(dark);
+    const hash = createHash("sha256").update(`${MERMAID_RENDER_VERSION}\0${isDark ? "1" : "0"}\0${normCode}`).digest("hex").slice(0, 32);
+    const pngPath = path.join(mermaidCacheDir, `${hash}.png`);
+    const metaPath = path.join(mermaidCacheDir, `${hash}.json`);
+    const tryCache = () => {
+      if (!fs.existsSync(pngPath) || !fs.existsSync(metaPath)) return null;
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+        if (meta?.width > 0 && meta?.height > 0 && meta?.displayWidth > 0 && meta?.displayHeight > 0) {
+          return {
+            ok: true,
+            file: pngPath,
+            width: meta.width,
+            height: meta.height,
+            displayWidth: meta.displayWidth,
+            displayHeight: meta.displayHeight,
+            cached: true,
+          };
+        }
+      } catch {}
+      return null;
+    };
+    const hit = tryCache();
+    if (hit) return hit;
+    return dedupe(`mermaid:${hash}`, () => serial(async () => {
+      const hitInside = tryCache();
+      if (hitInside) return hitInside;
+      // Validate vendored bundle before launching Chrome.
+      loadMermaidVendorJs();
+      const { c, sessionId } = await ensureMermaidSession();
+      await c.send("Emulation.setDeviceMetricsOverride", { width: 2400, height: 1800, deviceScaleFactor: 2, mobile: false }, sessionId);
+      const evalPromise = c.send("Runtime.evaluate", {
+        awaitPromise: true,
+        returnByValue: true,
+        expression: `window.__renderMermaid(${JSON.stringify(normCode)}, ${isDark ? "true" : "false"})`,
+      }, sessionId);
+      let tm = null;
+      const ev = await Promise.race([
+        evalPromise,
+        new Promise((_, rej) => {
+          tm = setTimeout(() => rej(new Error("Mermaid render timed out")), 15000);
+          tm.unref?.();
+        }),
+      ]).finally(() => { if (tm) clearTimeout(tm); }).catch((err) => {
+        mermaidReady = false;
+        mermaidSessionId = null;
+        throw err;
+      });
+      if (ev?.exceptionDetails) {
+        const msg = ev.exceptionDetails.exception?.description || ev.exceptionDetails.text || "Mermaid render error";
+        return { ok: false, syntaxError: true, error: String(msg) };
+      }
+      const rendered = ev?.result?.value;
+      if (!rendered?.ok) {
+        return {
+          ok: false,
+          syntaxError: Boolean(rendered?.syntaxError),
+          error: String(rendered?.error || "Mermaid render failed"),
+        };
+      }
+      const dw = Math.max(40, Math.min(MERMAID_MAX_DIM, Math.ceil(Number(rendered.displayWidth) || 400)));
+      const dh = Math.max(40, Math.min(MERMAID_MAX_DIM, Math.ceil(Number(rendered.displayHeight) || 200)));
+      await c.send("Emulation.setDeviceMetricsOverride", { width: dw, height: dh, deviceScaleFactor: 2, mobile: false }, sessionId);
+      const { data } = await c.send("Page.captureScreenshot", {
+        format: "png",
+        clip: { x: 0, y: 0, width: dw, height: dh, scale: 1 },
+      }, sessionId);
+      const pngBuf = Buffer.from(data, "base64");
+      const sz = pngSizeFromBytes(pngBuf) ?? { width: dw * 2, height: dh * 2 };
+      fs.mkdirSync(mermaidCacheDir, { recursive: true });
+      const tmpPng = `${pngPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+      fs.writeFileSync(tmpPng, pngBuf);
+      fs.renameSync(tmpPng, pngPath);
+      const meta = { width: sz.width, height: sz.height, displayWidth: dw, displayHeight: dh };
+      const tmpMeta = `${metaPath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+      fs.writeFileSync(tmpMeta, JSON.stringify(meta));
+      fs.renameSync(tmpMeta, metaPath);
+      return { ok: true, file: pngPath, ...meta, cached: false };
+    }));
   }
   const MAX_SESSIONS = 64;
   async function fetchRemoteMetaAndMain(filePath, machine, wantBytes = true, { fresh = false } = {}) {
@@ -671,9 +975,38 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
       const csp = buildHtmlCsp(sess.staticMode); if (csp) hdr["Content-Security-Policy"] = csp;
       res.writeHead(200, hdr); return res.end(data);
     }
+    if (req.method === "GET" && u.pathname === "/mermaid-host") {
+      if (u.searchParams.get("__herdr_mmd") !== mermaidTok) { res.writeHead(403); return res.end(); }
+      const html = Buffer.from(buildMermaidHostHtml(mermaidTok), "utf8");
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": html.length,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Set-Cookie": `herdr_mmd=${mermaidTok}; Path=/; HttpOnly; SameSite=Strict`,
+        "Content-Security-Policy": "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:",
+      });
+      return res.end(html);
+    }
+    if (req.method === "GET" && u.pathname === "/vendor/mermaid.min.js") {
+      const mmdCookie = (req.headers.cookie ?? "").split(";").map((c) => c.trim()).includes(`herdr_mmd=${mermaidTok}`);
+      if (u.searchParams.get("__herdr_mmd") !== mermaidTok && !mmdCookie) { res.writeHead(403); return res.end(); }
+      try {
+        const jsBuf = loadMermaidVendorJs();
+        res.writeHead(200, {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Content-Length": jsBuf.length,
+          "Cache-Control": "private, max-age=3600",
+          "X-Content-Type-Options": "nosniff",
+        });
+        return res.end(jsBuf);
+      } catch (e) {
+        return json(res, 500, { error: String(e?.message ?? e) });
+      }
+    }
     if (req.headers["x-herdr-token"] !== token) { res.writeHead(403); return res.end(); }
     try {
-      if (req.method === "GET" && u.pathname === "/health") return json(res, 200, { ok: true, pid: process.pid });
+      if (req.method === "GET" && u.pathname === "/health") return json(res, 200, { ok: true, pid: process.pid, mermaid: true });
       const body = await readBody(req);
       if (req.method === "POST" && u.pathname === "/stat") {
         const fp = typeof body?.path === "string" ? body.path : "";
@@ -759,6 +1092,15 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
           }
         }
         return json(res, 200, { ok: true, cleared });
+      }
+      if (req.method === "POST" && u.pathname === "/mermaid") {
+        const code = typeof body?.code === "string" ? body.code : "";
+        if (!code.trim()) return json(res, 400, { ok: false, error: "Missing Mermaid diagram code" });
+        if (Buffer.byteLength(code, "utf8") > MERMAID_MAX_CODE_BYTES) {
+          return json(res, 200, { ok: false, syntaxError: false, error: "Mermaid diagram exceeds 200 KB size limit" });
+        }
+        const out = await renderMermaidPng(code, Boolean(body?.dark));
+        return json(res, 200, out);
       }
       if (req.method === "POST" && u.pathname === "/snapshot") {
         const out = await serial(async () => {
@@ -865,7 +1207,7 @@ if (isMainHtmlEntry) {
           try { process.kill(stalePid, "SIGTERM"); } catch {}
         }
       }
-      const d = await createHtmlDaemon({ stateFile: sf, homeDir: posArgs[1] });
+      const d = await createHtmlDaemon({ stateFile: sf, homeDir: posArgs[1], cacheRoot: posArgs[2] || (sf ? path.dirname(sf) : null) });
       releaseLock();
       const bye = () => { d.close(); process.exit(0); };
       process.on("SIGTERM", bye);

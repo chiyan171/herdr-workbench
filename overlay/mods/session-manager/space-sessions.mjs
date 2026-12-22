@@ -425,11 +425,13 @@ function saveHome(dataDir, key, payload, { preserveTab = false } = {}) {
   });
 }
 
+export const saveSpaceHome = saveHome;
+
 // Only fall back to opening a new tab when the previous shell terminal is definitively gone or running something else.
 // Never silently open a duplicate tab on `terminal-busy` or `query-failed`!
 const FALLBACK_NEW_TAB = new Set(["terminal-closed", "terminal-occupied", "invalid-item"]);
 
-export async function runOpen({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir }) {
+export async function runOpen({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, runner = null }) {
   const machine = normalizeMachine(payload.machine);
   const { sessions } = loadSessions(dataDir, machine ? [machine] : []);
   let s = findSession(sessions, payload.key);
@@ -450,7 +452,8 @@ export async function runOpen({ dataDir, payload = {}, homeDir = os.homedir(), h
   const argv = normalizeResumeArgv(s.resume_command);
   if (!argv.length) return { ok: false, reason: "这个会话没有可用的恢复命令" };
   const env = buildSafeEnv(homeDir);
-  const { hcExec, hcGet } = makeHcRunner({ hcBin, env, mockBinDir });
+  const activeRunner = runner || makeHcRunner({ hcBin, env, mockBinDir, homeDir });
+  const { hcExec, hcGet } = activeRunner;
   const dir = normalizeDir(s.directory) || homeDir;
   const isWinDir = /^[a-zA-Z]:[\\/]/.test(dir);
   let exists = true;
@@ -480,7 +483,7 @@ export async function runOpen({ dataDir, payload = {}, homeDir = os.homedir(), h
           items: [{ address: inPlaceAddr, command, sessionId: String(s.id), agent: s.agent, title: s.title }],
           timings: payload.timings ?? { shellPollWait: 250, shellMaxPolls: machine ? 40 : 24 },
         },
-        homeDir, hcBin, env, ...(mockBinDir ? { mockBinDir } : {}),
+        homeDir, hcBin, env, ...(mockBinDir ? { mockBinDir } : {}), runner: activeRunner,
       });
       const r = sent.results[0];
       if (r?.ok) {
@@ -527,19 +530,68 @@ export async function runOpen({ dataDir, payload = {}, homeDir = os.homedir(), h
   };
 }
 
-export async function runClose({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, killFn = process.kill }) {
+function parseKeyParts(key, machine = "") {
+  const k = String(key || "").trim();
+  if (!k) return { agent: "", id: "" };
+  const body = machine && k.startsWith(`${machine}:`) ? k.slice(machine.length + 1) : k;
+  const sep = body.indexOf(":");
+  if (sep <= 0) return { agent: "", id: "" };
+  return { agent: body.slice(0, sep).toLowerCase(), id: body.slice(sep + 1) };
+}
+
+export async function runClose({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, killFn = process.kill, runner = null }) {
   const { address } = payload;
-  const { hcExec, hcGet, hcRead } = makeHcRunner({ hcBin, env: buildSafeEnv(homeDir), mockBinDir });
+  const keepShell = payload.keepShell === true;
+  const fastCloseRequested = payload.fastClose === true && !keepShell;
+  const machine = normalizeMachine(payload.machine);
+  const { hcExec, hcGet, hcRead, hcKill } = runner || makeHcRunner({ hcBin, env: buildSafeEnv(homeDir), mockBinDir, homeDir });
   const info = await hcGet(address);
-  if (!info?.state) return { ok: false, reason: "连不上这个终端，请稍后再试" };
+  if (!info?.state) {
+    if (fastCloseRequested && payload.key) {
+      const parsed = parseKeyParts(payload.key, machine);
+      saveHome(dataDir, payload.key, {
+        space: payload.space,
+        folder: payload.folder,
+        tab: "",
+        pane: "",
+        address: "",
+        closedAt: Date.now(),
+        id: parsed.id,
+        agent: parsed.agent || payload.agent || "",
+        machine,
+        title: payload.title || parsed.id,
+        dir: normalizeDir(payload.dir || ""),
+      });
+      return { ok: true, key: payload.key, id: parsed.id, agent: parsed.agent || payload.agent || "", shellAlive: false, closePane: true, keepShell: false, optimisticAlreadyGone: true };
+    }
+    return { ok: false, reason: "连不上这个终端，请稍后再试" };
+  }
   // Use strict `isConfirmedShell` (never `isLiveBackAtShell`), so an agent running a bash/sh tool or
   // booting inside `zsh -ilc` is NEVER silently treated as already exited!
-  if (info.state !== "live" || isConfirmedShell(info)) return { ok: true, already: true };
+  if (info.state !== "live" || isConfirmedShell(info)) {
+    if (fastCloseRequested && payload.key) {
+      const parsed = parseKeyParts(payload.key, machine);
+      saveHome(dataDir, payload.key, {
+        space: payload.space,
+        folder: payload.folder,
+        tab: "",
+        pane: "",
+        address: "",
+        closedAt: Date.now(),
+        id: parsed.id,
+        agent: parsed.agent || payload.agent || "",
+        machine,
+        title: payload.title || info.title || parsed.id,
+        dir: normalizeDir(info.foreground?.cwd || info.cwd || payload.dir || ""),
+      });
+      return { ok: true, key: payload.key, id: parsed.id, agent: parsed.agent || payload.agent || "", shellAlive: info.state === "live", closePane: true, keepShell: false, optimisticAlreadyGone: info.state !== "live" };
+    }
+    return { ok: true, already: true };
+  }
 
   const wrapped = isShellWrappedTerminal(info);
   const running = parseResumeFromArgv(info.foreground?.argv) || (!wrapped ? parseResumeFromArgv(info.argv) : null);
   const agent = inferAgentFromTerminal(info, { allowRemote: true }) || "";
-  const machine = normalizeMachine(payload.machine);
   const findFallbackKey = () => {
     if (!agent) return "";
     const { sessions } = loadSessions(dataDir, machine ? [machine] : []);
@@ -557,12 +609,14 @@ export async function runClose({ dataDir, payload = {}, homeDir = os.homedir(), 
   if (!preKey && running && agent) preKey = sessionItemKey({ machine, agent, id: running.sessionId });
   if (!preKey && agent) preKey = findFallbackKey();
 
-  const keepShell = payload.keepShell === true;
+  const skipDraftCheck = payload.skipDraftCheck === true && Boolean(preKey);
   if (!payload.force) {
     if (isTerminalBusy(info)) return { ok: false, confirm: "busy" };
-    const screen = await hcRead(address, 45);
-    if (detectUnsentDraftHeuristic(agent, screen).hasDraft) return { ok: false, confirm: "draft" };
-    if (!preKey && !running && !detectBrandNewEmptyAgent(agent, screen, info)) return { ok: false, confirm: "unknown" };
+    if (!skipDraftCheck) {
+      const screen = await hcRead(address, 45);
+      if (detectUnsentDraftHeuristic(agent, screen).hasDraft) return { ok: false, confirm: "draft" };
+      if (!preKey && !running && !detectBrandNewEmptyAgent(agent, screen, info)) return { ok: false, confirm: "unknown" };
+    }
   }
   // Low-frequency `keepShell` ("退回到 Shell"): if there is no shell under the agent, split one beside it first so the tab stays.
   if (keepShell && !wrapped && !payload.hasShell) return { ok: false, needsShell: true };
@@ -570,12 +624,21 @@ export async function runClose({ dataDir, payload = {}, homeDir = os.homedir(), 
   // replacement shell tab first so terminating the agent cannot cause Herdr to destroy the Space itself.
   if (!keepShell && !wrapped && payload.isOnlyTabInSpace && !payload.hasSpaceGuard) return { ok: false, needsSpaceGuard: true };
 
+  const useFastClose = Boolean(fastCloseRequested && (preKey || payload.force));
   const res = await terminateAgentTerminal(
-    { address, fgPid: info.foreground?.pid || info.pid, fgName: info.foreground?.name || "" },
     {
-      hcExec, hcGet, hcRead, killFn, timings: payload.timings ?? {}, ensureKeep: false,
+      address,
+      fgPid: info.foreground?.pid || info.pid,
+      fgName: info.foreground?.name || "",
+      preResume: preKey ? { sessionId: running?.sessionId || parseKeyParts(preKey, machine).id } : null,
+    },
+    {
+      hcExec, hcGet, hcRead, hcKill, killFn, timings: payload.timings ?? {}, ensureKeep: false,
       abortIfEscalatedFromIdle: !payload.force, expectedSessionId: running?.sessionId ?? "",
       allowExplicitProcess: Boolean(agent),
+      initialInfo: info,
+      initialInfoFreshMs: 10,
+      fastClose: useFastClose,
     },
   );
   if (!res.exited) {
@@ -605,10 +668,10 @@ export async function runClose({ dataDir, payload = {}, homeDir = os.homedir(), 
   return { ok: true, key, id, agent, shellAlive: Boolean(res.shellAlive), closePane: !keepShell, keepShell };
 }
 
-export async function runDelete({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, killFn = process.kill }) {
+export async function runDelete({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, killFn = process.kill, runner = null }) {
   const machine = normalizeMachine(payload.machine);
   const env = buildSafeEnv(homeDir);
-  const { hcExec, hcGet, hcRead } = makeHcRunner({ hcBin, env, mockBinDir });
+  const { hcExec, hcGet, hcRead, hcKill } = runner || makeHcRunner({ hcBin, env, mockBinDir, homeDir });
   let agent = String(payload.agent || "").trim().toLowerCase();
   let id = String(payload.id || "").trim();
   let key = String(payload.key || "").trim();
@@ -639,9 +702,12 @@ export async function runDelete({ dataDir, payload = {}, homeDir = os.homedir(),
       const res = await terminateAgentTerminal(
         { address, fgPid: info.foreground?.pid || info.pid, fgName: info.foreground?.name || "" },
         {
-          hcExec, hcGet, hcRead, killFn, timings: payload.timings ?? {}, ensureKeep: false,
+          hcExec, hcGet, hcRead, hcKill, killFn, timings: payload.timings ?? {}, ensureKeep: false,
           abortIfEscalatedFromIdle: false, expectedSessionId: running?.sessionId ?? "",
           allowExplicitProcess: Boolean(agent),
+          initialInfo: info,
+          initialInfoFreshMs: 10,
+          fastClose: Boolean(id),
         },
       );
       if (!res.exited) {
@@ -722,20 +788,25 @@ async function runPool(items, concurrency, fn) {
   return results;
 }
 
-export async function runBatchClose({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, killFn = process.kill }) {
+export async function runBatchClose({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, killFn = process.kill, runner = null }) {
   const items = Array.isArray(payload.items) ? payload.items : [];
   if (!items.length) return { ok: true, closed: [], skippedConfirm: [], failed: [] };
   const forceAll = payload.force === true;
   const keepShell = payload.keepShell === true;
+  const fastCloseAll = payload.fastClose === true;
+  const skipDraftAll = payload.skipDraftCheck === true;
   const concurrency = Math.max(1, Math.min(6, Number(payload.concurrency) || 4));
+  const sharedRunner = runner || makeHcRunner({ hcBin, env: buildSafeEnv(homeDir), mockBinDir, homeDir });
   const raw = await runPool(items, concurrency, async (item) => {
     try {
       const r = await runClose({
-        dataDir, homeDir, hcBin, mockBinDir, killFn,
+        dataDir, homeDir, hcBin, mockBinDir, killFn, runner: sharedRunner,
         payload: {
           ...item,
           force: forceAll || item.force === true,
           keepShell,
+          fastClose: fastCloseAll || item.fastClose === true,
+          skipDraftCheck: skipDraftAll || item.skipDraftCheck === true,
           timings: payload.timings ?? item.timings,
         },
       });
@@ -783,11 +854,11 @@ export async function runBatchClose({ dataDir, payload = {}, homeDir = os.homedi
   return { ok: true, closed, skippedConfirm, failed };
 }
 
-export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, killFn = process.kill }) {
+export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, killFn = process.kill, runner = null }) {
   const items = Array.isArray(payload.items) ? payload.items : [];
   if (!items.length) return { ok: true, deleted: [], failed: [] };
   const env = buildSafeEnv(homeDir);
-  const { hcExec, hcGet, hcRead } = makeHcRunner({ hcBin, env, mockBinDir });
+  const { hcExec, hcGet, hcRead, hcKill } = runner || makeHcRunner({ hcBin, env, mockBinDir, homeDir });
   const concurrency = Math.max(1, Math.min(6, Number(payload.concurrency) || 4));
   const cacheByMachine = new Map();
   const sessionsOf = (m) => {
@@ -821,9 +892,12 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
         const res = await terminateAgentTerminal(
           { address, fgPid: info.foreground?.pid || info.pid, fgName: info.foreground?.name || "" },
           {
-            hcExec, hcGet, hcRead, killFn, timings: payload.timings ?? {}, ensureKeep: false,
+            hcExec, hcGet, hcRead, hcKill, killFn, timings: payload.timings ?? {}, ensureKeep: false,
             abortIfEscalatedFromIdle: false, expectedSessionId: running?.sessionId ?? "",
             allowExplicitProcess: Boolean(agent),
+            initialInfo: info,
+            initialInfoFreshMs: 10,
+            fastClose: Boolean(id),
           },
         );
         if (!res.exited) {
@@ -918,8 +992,8 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
   return { ok: true, deleted, failed };
 }
 
-export async function runSyncRemote({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir }) {
-  const { hcExec } = makeHcRunner({ hcBin, env: buildSafeEnv(homeDir), mockBinDir });
+export async function runSyncRemote({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, runner = null }) {
+  const { hcExec } = runner || makeHcRunner({ hcBin, env: buildSafeEnv(homeDir), mockBinDir, homeDir });
   const script = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "remote-agent.py"), "utf8");
   const execFn = (cmd, args, { on, timeout }) =>
     hcExec(["exec", "--on", on, "--timeout", String(Math.ceil(timeout / 1000)), cmd, ...args], timeout + 2000);

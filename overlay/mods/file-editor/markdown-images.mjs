@@ -1,3 +1,5 @@
+import { MERMAID_MAX_BLOCKS, isMermaidFenceInfo } from "./mermaid-core.js";
+
 // The same raster extensions as the editor's image preview in preview.js.
 const RASTER = /\.(png|jpe?g|gif|webp|bmp|ico|icns|tiff?|hei[cf]|avif)$/i;
 const SCHEME = /^[a-z][a-z\d+.-]*:/i;
@@ -26,15 +28,20 @@ function relativeRaster(destination) {
   return path;
 }
 
-// Promote only single-line paragraphs whose surrounding context is clear.
+// Promote single-line image paragraphs and fenced Mermaid diagrams whose surrounding context is clear.
 // Let TextView parse every other Markdown construct in the original source.
-export function scanMarkdownImages(display) {
-  if (!display.includes("![")) return null;
+export function scanMarkdownBlocks(display, { allowImages = true, allowMermaid = true } = {}) {
+  const hasImages = allowImages && display.includes("![");
+  const hasMermaid = allowMermaid
+    && (display.includes("```") || display.includes("~~~"))
+    && /mermaid/i.test(display);
+  if (!hasImages && !hasMermaid) return null;
   const breaks = /[\r\n]+/g, nextBlank = /[ \t]*(?:\r|\n|$)/y;
-  const images = [], definitions = [];
+  const embeds = [], definitions = [];
   const deadline = performance.now() + SCAN_BUDGET_MS;
   let previousBlank = true, previousDefinition = false, fence = null, htmlEnd = null;
-  let openDefinition = false;
+  let openDefinition = false, mermaidBlock = null;
+  let imageCount = 0, mermaidCount = 0;
 
   for (let offset = 0, lines = 0; offset < display.length;) {
     // Leave time for the rest of the editor's task before Herdr's interrupt.
@@ -52,6 +59,23 @@ export function scanMarkdownImages(display) {
     previousBlank = blank || blankAfter;
     previousDefinition = false;
     openDefinition = false;
+
+    if (mermaidBlock) {
+      const closeLine = FENCE.exec(line);
+      if (closeLine) {
+        const marker = closeLine[1], rest = line.slice(closeLine[0].length);
+        if (marker[0] === mermaidBlock.marker[0] && marker.length >= mermaidBlock.marker.length && BLANK.test(rest)) {
+          const code = display.slice(mermaidBlock.codeStart, start).replace(/\r?\n$/, "");
+          if (code.trim().length > 0) {
+            embeds.push({ type: "mermaid", start: mermaidBlock.blockStart, end, code, lang: "mermaid" });
+            mermaidCount++;
+          }
+          mermaidBlock = null;
+        }
+      }
+      continue;
+    }
+
     if (blank) continue;
 
     const longLine = line.length > MAX_MARKUP_LINE;
@@ -79,7 +103,20 @@ export function scanMarkdownImages(display) {
         continue;
       }
       // Backtick and math fences cannot repeat their marker in the opening line's metadata.
-      if (marker[0] === "~" || !rest.includes(marker[0])) { fence = marker; continue; }
+      if (marker[0] === "~" || !rest.includes(marker[0])) {
+        if (
+          allowMermaid
+          && !continuing
+          && (marker[0] === "`" || marker[0] === "~")
+          && mermaidCount < MERMAID_MAX_BLOCKS
+          && isMermaidFenceInfo(rest)
+        ) {
+          mermaidBlock = { marker, blockStart: start, codeStart: offset };
+          continue;
+        }
+        fence = marker;
+        continue;
+      }
     }
     if (fence) continue;
     const html = HTML.exec(line);
@@ -110,7 +147,7 @@ export function scanMarkdownImages(display) {
     }
 
     // Keep the remaining images inside the native text view after the last image block.
-    if (images.length === MAX_IMAGES || !afterBlank || !line.startsWith("![")) continue;
+    if (!allowImages || imageCount === MAX_IMAGES || !afterBlank || !line.startsWith("![")) continue;
     if (!blankAfter) {
       nextBlank.lastIndex = offset;
       if (!nextBlank.test(display)) continue;
@@ -119,14 +156,15 @@ export function scanMarkdownImages(display) {
     if (!image) continue;
     const path = relativeRaster(image[2] ?? image[3]);
     if (!path) continue;
-    images.push({ type: "image", start, end, path, alt: image[1].trim() });
+    embeds.push({ type: "image", start, end, path, alt: image[1].trim() });
+    imageCount++;
   }
-  if (!images.length || performance.now() >= deadline) return null;
+  if (!embeds.length || performance.now() >= deadline) return null;
 
   // TextViews have independent reference scopes. Copy the original definitions in order,
-  // with a linear bound on total copied text even in documents with many images and links.
+  // with a linear bound on total copied text even in documents with many embeds and links.
   const prefix = definitions.length ? definitions.join("\n") + "\n\n" : "";
-  if (prefix.length * (images.length + 1) > Math.max(display.length, 16384)) return null;
+  if (prefix.length * (embeds.length + 1) > Math.max(display.length, 16384)) return null;
   const blocks = [];
   function appendText(start, end) {
     if (start === end) return;
@@ -135,11 +173,15 @@ export function scanMarkdownImages(display) {
     blocks.push({ type: "text", start, end, text, prefixLength: prefix.length });
   }
   let start = 0;
-  for (const image of images) {
-    appendText(start, image.start);
-    blocks.push(image);
-    start = image.end;
+  for (const embed of embeds) {
+    appendText(start, embed.start);
+    blocks.push(embed);
+    start = embed.end;
   }
   appendText(start, display.length);
   return blocks;
+}
+
+export function scanMarkdownImages(display, opts) {
+  return scanMarkdownBlocks(display, opts);
 }
