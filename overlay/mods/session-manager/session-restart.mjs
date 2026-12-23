@@ -430,7 +430,7 @@ export async function runShellWrappedRestart({
         return { ok: false, verified: false, code: "shell-busy", reason: "终端前台正在运行程序，已中止重置 Shell", shellAlive: true };
       }
       const resetCmd = buildShellResetCommand(shellKind);
-      const sendRes = await hcExec(["send", "--force", addr, resetCmd], 5000);
+      const sendRes = await hcExec(["send", "--force", addr, resetCmd], addr.includes("/") ? 12000 : 8000);
       if (sendRes.code !== 0) {
         return { ok: false, verified: false, code: "send-failed", reason: sendRes.stderr.trim() || "发送清屏命令失败", shellAlive: true };
       }

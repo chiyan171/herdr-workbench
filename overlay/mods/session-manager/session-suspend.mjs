@@ -766,7 +766,8 @@ export async function runSendBatchAction({
       info = await hcGet(addr);
     }
 
-    const r = await hcExec(["send", "--force", addr, cmd], 5000);
+    // Where an agent has run before, the core waits about 5.2 s for a turn to start before it answers.
+    const r = await hcExec(["send", "--force", addr, cmd], addr.includes("/") ? 12000 : 8000);
     if (r.code !== 0) {
       return { address: addr, ok: false, alreadyLive: false, reason: r.stderr.trim() || `hc send exit ${r.code}` };
     }

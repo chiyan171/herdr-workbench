@@ -6,13 +6,15 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeSourceFingerprint } from "../overlay/mods/session-manager/session-index.mjs";
 import { runBatchClose, runOpen } from "../overlay/mods/session-manager/space-sessions.mjs";
-import { runPreflightAction } from "../overlay/mods/session-manager/session-restart.mjs";
-import { runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
+import { createFastHcRunner } from "../overlay/mods/session-manager/hc-rpc.mjs";
+import { runPreflightAction, runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
+import { runSendBatchAction, runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
 
 const MODS = path.join(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods");
 const FLAG = "--dangerously-skip-permissions";
@@ -577,6 +579,49 @@ test("NL9: an agent that only shares the folder does not make a closed session l
     assert.equal(await opened(["claude"], { turn: 1, created_ms: minutes(60) }), 0);
     assert.equal(await opened(["claude", "--continue"], { turn: 0, created_ms: minutes(1) }), 0);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+// ---- Resuming types the command once ----
+
+test("NL10: the resume command is typed once, even when the core is slow to answer", posix, async () => {
+  const home = tmpHome();
+  const typed = [], late = 3000;
+  let runner;
+  // A core that types at once and answers late, and an `hc` that types too.
+  const server = net.createServer((sock) => {
+    sock.unref();
+    sock.on("error", () => {});
+    sock.on("data", (d) => {
+      for (const line of String(d).split("\n").filter(Boolean)) {
+        const { id, method, params } = JSON.parse(line);
+        if (method === "terminal.send" || method === "terminal.keys") typed.push(params.text ?? params.keys.join(" "));
+        setTimeout(() => sock.writable && sock.write(`${JSON.stringify({ id, result: {} })}\n`), late).unref();
+      }
+    });
+  });
+  try {
+    const socketPath = path.join(home, "s"), log = path.join(home, "cli.log"), hc = path.join(home, "hc");
+    fs.writeFileSync(hc, `#!/bin/sh\necho "$*" >> '${log}'\necho screen\n`, { mode: 0o755 });
+    // macOS holds up the first run of a new file for longer than the limits below.
+    execFileSync(hc); fs.rmSync(log);
+    await new Promise((r) => server.listen(socketPath, r));
+    runner = createFastHcRunner({ socketPath, resolveBinFn: () => hc, homeDir: home });
+    const cli = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "");
+    assert.equal((await runner.hcExec(["send", "--force", "t1", "claude --resume x"], 200)).code, 1);
+    await runner.hcExec(["keys", "t1", "ctrl+c"], 200);
+    assert.deepEqual([typed, cli()], [["claude --resume x", "ctrl+c"], ""]);
+    // Reading twice does no harm, so that still falls back.
+    assert.equal((await runner.hcExec(["read", "t1"], 1500)).stdout, "screen\n");
+
+    // The core's own wait, measured at 5.2 s, fits in what a resume allows it.
+    let live = shellTerm("t1");
+    const slow = { hcGet: async () => live, hcExec: async (args, ms) => { live = agentTerm("t1", ["claude", "--resume", "sess-0001"]); return ms > 5200 ? { code: 0, stdout: "", stderr: "" } : { code: 1, stdout: "", stderr: "timeout" }; } };
+    const r = await runSendBatchAction({ runner: slow, homeDir: home, payload: { items: [{ address: "t1", command: "claude --resume sess-0001", sessionId: "sess-0001", agent: "claude" }], timings: { shellPollWait: 1 } } });
+    assert.deepEqual(r.results, [{ address: "t1", ok: true, reason: "started" }]);
+    live = shellTerm("t1");
+    const reset = await runShellWrappedRestart({ runner: slow, homeDir: home, lockPath: path.join(home, "lock.json"), payload: { address: "t1", mode: "shell-reset" } });
+    assert.deepEqual([reset.ok, reset.reason], [true, ""]);
+  } finally { runner?.close(); server.close(); fs.rmSync(home, { recursive: true, force: true }); }
 });
 
 // ---- Item: a deleted session can be restored after the undo bar is gone ----

@@ -142,7 +142,7 @@ class PersistentJsonRpcSocket {
         if (!this.pending.has(id)) return;
         this.pending.delete(id);
         this._updateRef();
-        reject(new RpcTransportError(`rpc timeout (${ms}ms) on ${method}`));
+        reject(Object.assign(new RpcTransportError(`rpc timeout (${ms}ms) on ${method}`), { timedOut: true }));
       }, ms);
       if (typeof timer.unref === "function") timer.unref();
       this.pending.set(id, { resolve, reject, timer });
@@ -315,6 +315,8 @@ export function createFastHcRunner({
           if (err instanceof RpcMethodError) {
             return { code: 1, stdout: "", stderr: rpcErrStderr(err) };
           }
+          // Typed already, only the answer is late: typing it again would go to whatever runs there by now.
+          if (err.timedOut && (spec.method === "terminal.send" || spec.method === "terminal.keys")) return { code: 1, stdout: "", stderr: err.message };
           // Transport/socket failure: transparently fall back to CLI.
         }
       }
