@@ -58,11 +58,11 @@ const herdr = `
   const W = globalThis.__noLossGit, no = () => null;
   export const exec = (...a) => (W.exec ?? W.run)(...a), hc = async () => ({ code: 1, stdout: "", stderr: "" });
   export const spaces = () => (W.folder ? [{ id: "s1", active: true, folder: W.folder, machine: null, tabs: [{ id: "t1", active: true }] }] : []);
-  export const panes = () => [], terminals = panes, machines = () => [], focused = () => ({ tab: "t1" }), layout = () => ({}), keys = () => ({});
+  export const panes = () => [], terminals = panes, machines = () => [], focused = () => ({ tab: "t1" }), layout = () => ({}), keys = () => [];
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
   export const openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = no, run = no, notify = no, nextCommand = () => new Promise(() => {}), watchFolder = nextCommand;
   export const props = () => ({}), settings = () => ({}), checking = () => false;
-  export const theme = () => new Proxy({}, { get: () => "#808080" });
+  export const theme = () => W.theme;
   export const home = () => W.home, appHome = () => W.home, window = () => ({ active: true, visible: true, platform: process.platform === "win32" ? "windows" : "macos" });
   export const readTextFile = async (p) => W.read(p), writeTextFile = async (p, text, base) => W.write(p, text, base);`;
 
@@ -91,7 +91,7 @@ const cx = W.cx = {
   notify() {}, stop_propagation() {}, open_url() {}, write_to_clipboard() {},
   focus_handle: () => ({ focus() {} }),
   sleep: () => new Promise((r) => setTimeout(r, 0)),
-  timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) },
+  timer: { every: () => ({ cancel() {} }), after: (_ms, fn) => { const t = setTimeout(() => fn(cx), 0); t.unref(); return { cancel: () => clearTimeout(t) }; } },
   spawn: (fn) => { Promise.resolve().then(() => fn(cx)); },
 };
 // Waits until no program runs and none was started for a while.
@@ -104,16 +104,26 @@ registerHooks({
   resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base") ? { url: url(kit), shortCircuit: true }
     : spec === "herdr" ? { url: url(herdr), shortCircuit: true } : next(spec, ctx),
 });
-globalThis.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
+const kept = new Map();
+Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+  getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => { kept.set(k, String(v)); }, removeItem: (k) => { kept.delete(k); },
+} });
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-no-loss-")));
 W.home = tmp;
 W.read = (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return null; } };
+// Herdr writes a file only while it is still what the writer read.
+W.write = (p, text, base) => {
+  if (W.read(p) !== base) throw new Error("The file changed");
+  fs.writeFileSync(p, text);
+};
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
+W.theme = new Proxy({}, { get: () => "#808080" });
 const { default: GitPanel } = await import("../overlay/mods/git-panel/main.js");
 const { perform } = await import("../overlay/mods/git-panel/ops.js");
 const { default: GitDiff } = await import("../overlay/mods/git-diff/main.js");
+const { default: FileEditor } = await import("../overlay/mods/file-editor/main.js");
 
 const find = (el, id) => {
   const n = el?.node;
@@ -274,4 +284,81 @@ test("NLG5: a hunk of a file that is not in conflict can be staged from the diff
   assert.equal(d.actionError, null);
   assert.equal(r.git("show", ":notes.txt").out, "a\nB");
   assert.ok(inConflict(r));
+});
+
+function editor() {
+  const e = new FileEditor();
+  e.init({}, cx);
+  return e;
+}
+const pressNotice = (e, d, id) => click(e.notice(W.theme, d), `${id}-${d.n}`);
+
+test("NLG6: loading the file from disk is one undo step, and a save after the undo asks again", async () => {
+  const pairs = [
+    ["one\ntwo\nthree\n", "one\n2\nthree\n"], ["a\r\nb \u{1f600}\r\n", "a\r\nb \u{1f601}\r\nc\r\n"],
+    ["\n\nx", "y\n\nx"], ["", "new\n"], ["gone\n", ""], ["same", "same\n"],
+  ];
+  for (const [i, [old, theirs]] of pairs.entries()) {
+    const file = path.join(tmp, `edited-${i}.js`);
+    fs.writeFileSync(file, old);
+    const e = editor();
+    e.load({ path: file }, cx); await settle();
+    const d = e.doc();
+    d.state.type("// mine");
+    const mine = d.state.value();
+    assert.equal(mine, `${old}// mine`);
+    fs.writeFileSync(file, theirs);
+    e.look(d, cx); await settle();
+    assert.equal(d.notice, "changed");
+    assert.equal(d.state.value(), mine);
+
+    await pressNotice(e, d, "fe-n-theirs");
+    assert.equal(d.state.value(), theirs);
+    assert.deepEqual([d.dirty, d.notice], [false, null]);
+
+    d.state.undo();
+    assert.equal(d.state.value(), mine, "undo brings the person's text back");
+    assert.deepEqual([d.dirty, d.notice], [true, "changed"]);
+    e.save(d, cx); await settle();
+    assert.equal(W.read(file), theirs, "a save does not replace the file unasked");
+    assert.deepEqual([d.dirty, d.notice], [true, "changed"]);
+
+    d.state.redo();
+    assert.equal(d.state.value(), theirs);
+    assert.deepEqual([d.dirty, d.notice], [false, null]);
+
+    d.state.undo();
+    await pressNotice(e, d, "fe-n-mine");
+    e.save(d, cx); await settle();
+    assert.equal(W.read(file), mine, "kept on purpose, it is saved");
+    assert.deepEqual([d.dirty, d.notice], [false, null]);
+  }
+});
+
+test("NLG7: saved text that another program replaced comes back with undo, unsaved, also after a restart", async () => {
+  kept.clear();
+  const file = path.join(tmp, "saved.js");
+  fs.writeFileSync(file, "start\n");
+  let e = editor();
+  e.load({ path: file }, cx); await settle();
+  let d = e.doc();
+  d.state.type("mine\n");
+  e.save(d, cx); await settle();
+  fs.writeFileSync(file, "agent\n");
+  e.look(d, cx); await settle();
+  assert.equal(d.state.value(), "agent\n");
+  assert.deepEqual([d.dirty, d.notice], [false, null], "nothing was unsaved: it is shown without a question");
+
+  const back = () => {
+    assert.equal(d.state.value(), "start\nmine\n");
+    assert.deepEqual([d.dirty, d.notice], [true, "changed"]);
+  };
+  d.state.undo(); back();
+  e.save(d, cx); await settle();
+  assert.equal(W.read(file), "agent\n");
+  back();
+
+  e = editor(); await settle();
+  d = e.doc();
+  back();
 });

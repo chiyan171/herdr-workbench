@@ -27,6 +27,23 @@ export function commentOf(name) {
   return NAMED[lower] ?? COMMENT[dot >= 0 ? lower.slice(dot + 1) : ""] ?? null;
 }
 
+// The largest n up to `most` that `same` holds for: it holds up to some n, and for none after it.
+function reach(most, same) {
+  let n = 0;
+  while (n < most) { const mid = (n + most + 1) >> 1; if (same(mid)) n = mid; else most = mid - 1; }
+  return n;
+}
+
+// Turns `before` into `after`: only the lines that differ, so that undo keeps no copy of the rest.
+export function become(before, after) {
+  const least = Math.min(before.length, after.length);
+  const head = reach(least, (n) => before.startsWith(after.slice(0, n)));
+  const tail = reach(least - head, (n) => before.endsWith(after.slice(after.length - n)));
+  const start = before.slice(0, head).lastIndexOf("\n") + 1;
+  const stop = before.indexOf("\n", before.length - tail), end = stop < 0 ? before.length : stop;
+  return { range: { start, end }, insert: after.slice(start, after.length - (before.length - end)) };
+}
+
 // The lines the selection touches: from the first one's start to the last one's end, without its
 // line break. A selection that ends at the start of a line doesn't take that line.
 export function lines(text, sel) {

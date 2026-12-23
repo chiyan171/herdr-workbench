@@ -558,7 +558,7 @@ export default class FileEditor extends View {
       state: null,
       base: o.base ?? null,
       text: draft ?? "", prev: draft ?? "",
-      dirty: draft !== null && draft !== (o.base ?? null), readonly: null,
+      dirty: draft !== null, readonly: null,
       preview: autoPreview, error: null,
       info: null, stats: null, media: null, mediaError: null, page: 1, csvPage: 0, csvColumnPage: 0,
       csvWidths: o.csvWidths && typeof o.csvWidths === "object" ? o.csvWidths : null,
@@ -567,7 +567,7 @@ export default class FileEditor extends View {
       temporary: o.temporary === true && !o.pinned && draft === null,
       place: null, picked: "",
       notice: null,
-      disk: null, saving: false, looking: false,
+      disk: null, taken: null, saving: false, looking: false,
       head: null, oid: null,
       diff: NO_MARKS, drawn: "",
       stale: false, marking: false, cost: 0, heading: false, headAt: 0,
@@ -642,7 +642,7 @@ export default class FileEditor extends View {
       d.base = draft !== null ? origBase : text;
       d.text = d.prev = shown;
       if (!long || draft !== null) this.textStats(d, draft ?? text);
-      d.dirty = draft !== null && draft !== d.base;
+      d.dirty = draft !== null && (draft !== d.base || draft !== text);
       if (draft !== null && text !== d.base) { if (text === null) { d.base = null; d.notice = "gone"; } else { d.notice = "changed"; d.disk = text; } }
       const t = theme(), ext = d.name.includes(".") ? d.name.split(".").pop().toLowerCase() : "txt";
       const indent = indentOf(d);
@@ -861,6 +861,7 @@ export default class FileEditor extends View {
     d.stats = null;
     d.info = null;
     d.disk = null;
+    d.taken = null;
     d.imageFailed = null;
     if (d.media?.dir) previews.discard(d.media.dir);
     d.media = null;
@@ -1737,7 +1738,11 @@ export default class FileEditor extends View {
     if (text === d.text) return;
     d.prev = d.text;
     d.text = text;
-    const dirty = !d.readonly && text !== d.base;
+    // Undo went back over take(), or redo over it again: a save must not replace what is on disk
+    // unasked, so what the text was based on, and the question, are as they were on that side.
+    if (text === d.taken?.mine) { d.base = d.taken.base; d.disk = d.taken.theirs; d.notice = "changed"; }
+    else if (text === d.taken?.theirs) { d.base = text; d.disk = null; d.notice = null; }
+    const dirty = !d.readonly && (text !== d.base || d.notice === "changed");
     if (dirty) d.temporary = false;
     const searching = d.side.find.open && this.shown(d);
     if (searching) this.search(false, d.side);
@@ -2046,13 +2051,16 @@ export default class FileEditor extends View {
     this.loadCsv(d);
   }
 
-  // The file's text, as it is on disk, becomes the editor's.
+  // The file's text, as it is on disk, becomes the editor's. It is one step for undo, so the text
+  // that was here can be brought back: changed() then asks about the disk again.
   take(d, text, cx) {
-    const sel = d.state.selected_range();
+    const sel = d.state.selected_range(), mine = d.state.value();
+    if (mine !== text) d.taken = { mine, base: d.base, theirs: text };
     d.base = d.text = d.prev = text;
     this.textStats(d);
     d.dirty = false; d.notice = null; d.disk = null;
-    d.state.set_value(text);
+    if (d.readonly) d.state.set_value(text);
+    else if (mine !== text) this.apply(d, edit.become(mine, text));
     const indent = indentOf(d);
     d.state.set_tab_size(indent.size, indent.hard);
     d.place = null;
@@ -2210,7 +2218,7 @@ export default class FileEditor extends View {
         d.base = text;
         d.loadedAt = Date.now();
         d.dirty = d.state.value() !== text;
-        d.notice = null; d.disk = null;
+        d.notice = null; d.disk = null; d.taken = null;
         if (d.on) d.info = null;
         previews.invalidateRemoteCaches(d.path, d.on);
         this.measure(d, cx);
@@ -3762,7 +3770,7 @@ export default class FileEditor extends View {
         if (!d.dirty && this.closing?.files.includes(d)) this.advanceClose(null, cx);
       }),
       // What is on disk now is what a save may replace.
-      act(`fe-n-mine-${d.n}`, "Keep my text", () => { d.base = d.disk; d.disk = null; d.notice = null; d.dirty = d.text !== d.base; this.store(); this.focus(); }, true));
+      act(`fe-n-mine-${d.n}`, "Keep my text", () => { d.base = d.disk; d.disk = null; d.notice = null; d.taken = null; d.dirty = d.text !== d.base; this.store(); this.focus(); }, true));
     if (d.notice === "gone") return row("This file is no longer on disk: it was moved or deleted. Saving writes it again.",
       act(`fe-n-ok-${d.n}`, "OK", () => { d.notice = null; this.focus(); }));
     return null;
