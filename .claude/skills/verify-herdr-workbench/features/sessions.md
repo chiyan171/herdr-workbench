@@ -29,6 +29,7 @@ Preconditions:
 - **Resume the queue.** The button at the top right now reads `▶ 恢复 (n)`. Take its point from `node $V text`, then `click` it. `$L` shows a new `start --resume`.
 - **Close with a draft.** Fresh `up`, `node $V agent`, `node $V type "half draft"`. Open the space with `node $V click 22,130`, then `node $V click 243,157`, the `×` on the row of the session in front. A dialog says the agent holds unsent text. Enter and Esc keep it: `node $V ls` still lists the terminal. With an empty input box the tab closes at once.
 - **Resume one that is running.** Fresh `up`, `node $V agent`, `node $V key ctrl-cmd-s`, `node $V click "Explain the seed answer"`. The detail offers only `运行中 · 跳转标签页`; `node $V gone "恢复对话到"` passes.
+- **Running outside the window.** Fresh `up`, then start the seeded session in a process of its own: `R=~/.cache/wb-verify/run; (cd $R/home/demo; sleep 900 | HOME=$R/home $R/bin/claude --resume 11111111-1111-4111-8111-111111111111 >/dev/null &)`. The detail says `会话正在别处运行` and offers no restore, delete is off, and the sidebar row reads `运行中`; clicking that row starts nothing (`grep -c start $L`). End the process, `node $V click "重新检查"`, and `恢复对话到` is back.
 - **Restore a deleted one.** In the detail of a closed session `node $V click "删除"`, wait 8 s for the undo bar to go, `node $V restart`, then `node $V click "回收站"` and the `恢复` button at the right end of the row. The transcript is back in its project folder with the same bytes.
 - **Delete with Enter.** Do **Close with a draft** first, so the row under the space is a closed session. `node $V click 152,157 --right`, `node $V click "彻底删除"`, `node $V shot delete-dialog`, `node $V key enter`. Enter cancels, and the transcript stays under `~/.cache/wb-verify/run/home/.claude/projects/-demo`. Only the red button deletes it.
 
@@ -36,5 +37,6 @@ Preconditions:
 
 - `session-manager.*` commands fail with `unknown command` unless the Sessions panel is showing.
 - The stub reads whole lines, so ctrl+d hands it an unfinished draft as if it had been sent. A `got` line at the moment of a suspend comes from the stub, not from the mod.
+- The stub leaves `~/.claude/sessions/<pid>.json` while it runs, as Claude does. Killed instead of quit, it leaves the file behind, like a crash.
 - Every `agent` tab resumes the same seeded session. The first one takes its title; the others are listed as `新建 Claude 会话`.
 - Sessions in `/tmp` or `/var/folders` are filed under `子代理` and hidden. Keep `WBV_DIR` out of them.

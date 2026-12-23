@@ -5,12 +5,14 @@ Supports:
   python3 remote-agent.py detail <jsonArray>
   python3 remote-agent.py op <action> <jsonPayload>
 """
+import calendar
 import datetime
 import glob
 import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -743,6 +745,30 @@ def list_trashed(rows, ov, trash_base, home_dir):
     return list(out.values())
 
 
+def running_claude(home_dir):
+    """Session id -> pid of every Claude running on this machine. See runningClaude in session-ops.mjs."""
+    running = {}
+    started = None
+    for fp in glob.glob(os.path.join(home_dir, ".claude", "sessions", "*.json")):
+        try:
+            with open(fp, encoding="utf-8") as f:
+                note = json.load(f)
+            if started is None:
+                out = subprocess.run(
+                    ["ps", "-A", "-o", "pid=", "-o", "lstart="],
+                    env=dict(os.environ, LC_ALL="C", TZ="UTC"), stdout=subprocess.PIPE, timeout=8, check=True,
+                ).stdout.decode("utf-8", "replace")
+                started = {}
+                for line in out.splitlines():
+                    pid, at = line.strip().split(None, 1)
+                    started[int(pid)] = calendar.timegm(time.strptime(at.strip(), "%a %b %d %H:%M:%S %Y"))
+            if note.get("sessionId") and started[note["pid"]] <= os.path.getmtime(fp) + 10:
+                running[str(note["sessionId"])] = note["pid"]
+        except Exception:
+            pass
+    return running
+
+
 def cmd_index(machine, limit):
     home_dir = get_home()
     by_key = {}
@@ -761,6 +787,10 @@ def cmd_index(machine, limit):
     sessions = apply_overrides(list(by_key.values()), ov)
     sessions.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
     sessions = sessions[:limit]
+    running = running_claude(home_dir)
+    for s in sessions:
+        if s["agent"] == "claude" and s["id"] in running:
+            s["running_pid"] = running[s["id"]]
     print(json.dumps({
         "v": 2,
         "ts": int(time.time() * 1000),
@@ -1202,6 +1232,10 @@ def purge_session_on_host(home_dir, ag, sid, source_path=""):
 
 def cmd_op(action, json_str):
     home_dir = get_home()
+    running = running_claude(home_dir) if action in ("running", "delete") else {}
+    if action == "running":
+        print(json.dumps({"ok": True, "action": action, "running": [{"agent": "claude", "id": k, "pid": v} for k, v in running.items()]}))
+        return
     payload = json.loads(json_str or "{}")
     ov_path = get_overrides_path(home_dir)
     ov = read_json(ov_path, {"titles": {}, "archived": {}, "deleted": {}, "pinned": {}, "deletedMeta": {}})
@@ -1286,6 +1320,9 @@ def cmd_op(action, json_str):
         elif action == "delete":
             # Deleted twice, for example from two windows: the first one noted what restore needs.
             if ov["deleted"].get(key):
+                continue
+            if ag == "claude" and sid in running:
+                failed.append({"agent": ag, "id": sid})
                 continue
             matches = glob.glob(os.path.join(home_dir, ".claude", "projects", "*", sid + ".jsonl")) if ag == "claude" else []
             ov["deletedMeta"][key] = {

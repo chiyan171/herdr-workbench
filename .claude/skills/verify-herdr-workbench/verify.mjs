@@ -282,6 +282,8 @@ async function down() {
 function sync() {
   run();
   for (const m of MODS) { const r = syncMod(m); if (r.status !== 0) die(r.stderr); }
+  // Its programs keep the code they started with. The mods start them again when needed.
+  spawnSync("/usr/bin/pkill", ["-f", `${APP}/mods/.*-daemon\\.mjs`]);
 }
 
 const USAGE = `verify.mjs up | doctor | sync | restart | down

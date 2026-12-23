@@ -2334,7 +2334,7 @@ export default class Spaces extends View {
       .when(busy, (el) => el.opacity(0.65))
       .cursor_pointer()
       .when(!isSelected, (el) => el.hover((el) => el.bg(t.hover)))
-      .tooltip([where, shown, program.name, deleting ? "正在彻底删除…" : opening ? "正在恢复…" : ""].filter(Boolean).join(" · "))
+      .tooltip([where, shown, program.name, deleting ? "正在彻底删除…" : opening ? "正在恢复…" : s.running ? "正在别处运行，先在那边退出才能恢复" : ""].filter(Boolean).join(" · "))
       .on_click((e, cx) => {
         if (this.handleSessionSelectClick(e, selId, cx)) return;
         if (!busy) open(cx);
@@ -2345,7 +2345,7 @@ export default class Spaces extends View {
         .when(busy, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(deleting ? (t.blocked ?? t.ansi1 ?? t.working) : t.working).spin(900))))
       .child(div().flex_none().opacity(0.55).child(this.agentPlatform({ program }, t)))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(shown))
-      .child(div().flex_none().text_size(10.5).text_color(t.dim).child(shortAge(s.ts)));
+      .child(div().flex_none().text_size(10.5).text_color(s.running ? t.ansi2 : t.dim).child(s.running ? "运行中" : shortAge(s.ts)));
   }
 
   // Every space on the session's machine: `near` (its own space, or its folder's) first, then the rest.

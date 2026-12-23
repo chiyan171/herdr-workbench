@@ -14,7 +14,7 @@ import { runRemotePython } from "./remote-exec.js";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform } from "./platform-runtime.js";
 import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
 import {
-  LOCAL_SYNC_DEADLINE_MS, REMOTE_SYNC_DEADLINE_MS, REMOTE_SYNC_EXEC_TIMEOUT_MS,
+  LOCAL_SYNC_DEADLINE_MS, REMOTE_SYNC_DEADLINE_MS, REMOTE_SYNC_EXEC_TIMEOUT_MS, RUNNING_ELSEWHERE,
   agentMeta, buildSessionRows, buildShellResumeArgv, buildSpacePickerItems, buildSuspendedIdSet, canDeleteSession,
   canReconnectLiveTerminal, captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectSuspendCandidates, collectVisibleSessionKeys,
   computeSessionLayout, detectLiveSessionIds, extractTerminalMachine, formatRelativeTime,
@@ -52,6 +52,7 @@ if (!(cacheState.remoteStatus instanceof Map)) cacheState.remoteStatus = new Map
 if (!(cacheState.machineInFlight instanceof Map)) cacheState.machineInFlight = new Map();
 if (!(cacheState.diskHydratedMachines instanceof Set)) cacheState.diskHydratedMachines = new Set();
 if (!(cacheState.pinnedTermLinks instanceof Map)) cacheState.pinnedTermLinks = new Map();
+cacheState.seenPids ??= new Set();
 if (!(cacheState.optimisticTabTitles instanceof Map)) cacheState.optimisticTabTitles = new Map();
 if (!Array.isArray(cacheState.trashed)) cacheState.trashed = [];
 if (!cacheState.spaceOrigins || typeof cacheState.spaceOrigins !== "object") cacheState.spaceOrigins = {};
@@ -385,6 +386,7 @@ export default class SessionManager extends View {
       homeDir: home(),
       includeRemote: true,
       pinnedLinks: cacheState.pinnedTermLinks,
+      seenPids: cacheState.seenPids,
       optimisticTabTitles: cacheState.optimisticTabTitles,
     });
     this.prepared = prepareSessions(rec.sessions, home(), rec.liveTabTitles);
@@ -859,7 +861,7 @@ export default class SessionManager extends View {
         );
         this.rebuildPrepared({ broadcast: true });
         if (notifyUser) {
-          const liveCount = this.liveCache.map?.size || 0;
+          const liveCount = this.prepared.filter((s) => !canDeleteSession(s, this.liveCache.map)).length;
           notify({
             title: "会话管理",
             body: `已刷新：共 ${this.prepared.length} 条会话（${liveCount} 运行中）`,
@@ -1077,6 +1079,18 @@ export default class SessionManager extends View {
     this.openingGuard.set(guardKey, Date.now());
     const dir = target.folder;
     cx.spawn(async (cx) => {
+      // The list can be a minute old, and a second copy would write to the same session.
+      const { ok, res } = await this.runSessionOp("running", { items: [{ agent: session.agent, id: session.id, machine: m }] }, null, cx, { silent: true });
+      const running = res?.running.find((r) => r.agent === session.agent && r.id === String(session.id));
+      if (!ok || running) {
+        this.openingGuard.delete(guardKey);
+        if (!running) return;
+        const here = (terminals() ?? []).find((t) => extractTerminalMachine(t) === m && t.foreground?.pid === running.pid);
+        if (here) jumpToTerminal(here);
+        else notify({ title: "没有恢复", body: RUNNING_ELSEWHERE, level: "warning" });
+        this.recheckRunning(m, cx);
+        return;
+      }
       const localWin = !m && isWinPlatform(app()?.platform);
       const testOpts = m ? { on: m, timeout: 5000 } : { timeout: 3000 };
       const exists = localWin
@@ -1145,7 +1159,7 @@ export default class SessionManager extends View {
       }
       if (!groups.size) groups.set("", []);
 
-      const failed = [];
+      const failed = [], running = [];
       let anyLiveApi = false;
       let anyNative = false;
       let totalAffected = 0;
@@ -1174,12 +1188,13 @@ export default class SessionManager extends View {
         let parsed = null;
         try { parsed = JSON.parse((r.stdout || "").trim()); } catch {}
         for (const f of parsed?.failed ?? []) failed.push(sessionItemKey({ ...f, machine: m }));
+        for (const r of parsed?.running ?? []) running.push({ ...r, machine: m });
         if (parsed?.nativeLiveApi) anyLiveApi = true;
         if (parsed?.nativeSynced) anyNative = true;
         totalAffected += Number(parsed?.affected) || 0;
       }
 
-      const finalParsed = { ok: true, action, affected: totalAffected, failed, nativeSynced: anyNative, nativeLiveApi: anyLiveApi };
+      const finalParsed = { ok: true, action, affected: totalAffected, failed, running, nativeSynced: anyNative, nativeLiveApi: anyLiveApi };
       onLocalUpdate?.(finalParsed);
       if (!silent) {
         cacheState.sessions = this.sessions;
@@ -1251,6 +1266,11 @@ export default class SessionManager extends View {
         cx.notify();
       }
     });
+  }
+
+  recheckRunning(machine, cx, { notifyUser = false } = {}) {
+    if (machine) this.reconcileRemoteMachines(cx, { trigger: "manual", targetMachine: machine, notifyUser });
+    else this.ensureLoaded(cx, { force: true, notifyUser, silent: !notifyUser });
   }
 
   armInlineDelete(scope, items, liveMap, cx, extra = {}) {
@@ -1359,17 +1379,24 @@ export default class SessionManager extends View {
 
     // Persist delete to disk silently in background (0 extra repaints on success; full rollback on failure)
     cx.spawn(async (cx) => {
-      const { ok } = await this.runSessionOp("delete", { items: itemsPayload }, null, cx, { silent: true });
-      if (!ok) {
+      const { ok, res } = await this.runSessionOp("delete", { items: itemsPayload }, null, cx, { silent: true });
+      // Kept, because it turned out to be running somewhere else.
+      const kept = ok ? new Set(res.failed) : delKeys;
+      if (kept.size) {
         const curKeys = new Set(this.sessions.map(sessionItemKey));
-        const restoreMissing = prevSessions.filter((x) => delKeys.has(sessionItemKey(x)) && !curKeys.has(sessionItemKey(x)));
+        const restoreMissing = prevSessions.filter((x) => kept.has(sessionItemKey(x)) && !curKeys.has(sessionItemKey(x)));
         if (restoreMissing.length) {
           this.sessions = [...restoreMissing, ...this.sessions];
         }
-        cacheState.trashed = cacheState.trashed.filter((x) => !delKeys.has(sessionItemKey(x)));
+        cacheState.trashed = cacheState.trashed.filter((x) => !kept.has(sessionItemKey(x)));
         this.detailKey = prevDetailKey;
         this.selectedProject = prevSelectedProject;
-        this.undoBanner = prevUndo;
+        const gone = snapshots.filter((x) => !kept.has(sessionItemKey(x)));
+        this.undoBanner = gone.length ? mergeUndoState(prevUndo, { kind: "delete", items: gone, label: `已删除 ${gone.length} 条会话` }) : prevUndo;
+        if (ok) {
+          notify({ title: `${kept.size} 条会话没有删除`, body: RUNNING_ELSEWHERE, level: "warning" });
+          for (const m of new Set(restoreMissing.map((x) => normalizeMachine(x.machine)))) this.recheckRunning(m, cx);
+        }
         cacheState.sessions = this.sessions;
         syncByMachineCache(this.sessions);
         this.rebuildPrepared();
@@ -1851,6 +1878,11 @@ export default class SessionManager extends View {
       return;
     }
 
+    // Suspended here, and since then opened somewhere else.
+    const { ok, res } = await this.runSessionOp("running", { items: [{ machine: m }] }, null, cx, { silent: true });
+    if (!ok) return;
+    const elsewhere = new Set(res.running.map((r) => r.id));
+
     cacheState.suspendBusy.set(m, { phase: "resuming", done: 0, total });
     this.bumpSuspendRev();
     cx.notify();
@@ -1889,6 +1921,10 @@ export default class SessionManager extends View {
           alreadyLive++;
           done++;
           remaining.delete(key);
+        } else if (elsewhere.has(entry.sessionId)) {
+          failed++;
+          done++;
+          failReasons.add("正在别处运行");
         } else if (act.action === "in-place") {
           inPlaceItems.push({ key, entry, act });
         } else if (act.action === "tab.new" || act.action === "space.new") {
@@ -2009,6 +2045,7 @@ export default class SessionManager extends View {
     if (restored > 0) detailParts.push(`原位 ${restored}`);
     if (recreated > 0) detailParts.push(`重建 ${recreated}`);
     if (alreadyLive > 0) detailParts.push(`已存活 ${alreadyLive}`);
+    if (failReasons.has("正在别处运行")) this.recheckRunning(m, cx);
     const failSuffix = failReasons.size > 0 ? ` [${[...failReasons].join(", ")}]` : "";
     notify({
       title: failed > 0 ? "部分挂起 Agent 恢复失败" : "已恢复全部挂起 Agent",
@@ -2532,7 +2569,8 @@ export default class SessionManager extends View {
     const sMachine = normalizeMachine(s.machine);
     const sLiveKey = liveSessionKey(sMachine, s.id);
     const liveTerm = liveMap.get(sLiveKey) || (!sMachine ? liveMap.get(s.id) : null) || null;
-    const isLive = Boolean(liveTerm);
+    const elsewhere = !liveTerm && Boolean(s.running_pid);
+    const isLive = Boolean(liveTerm) || elsewhere;
     const isArch = Boolean(s.archived || s.hidden);
     const effHome = sMachine ? (s.remote_home || cacheState.remoteHomes.get(sMachine) || "") : home();
     const { name: projName, tidy } = projectLabel(s.directory, effHome);
@@ -2574,7 +2612,7 @@ export default class SessionManager extends View {
           .child(btn("sm-d-copy", "复制命令", false, (cx) => this.copyResumeCommand(s, cx), false, Boolean(s._liveOnly), s._liveOnly ? "新会话尚未生成恢复命令" : null))
           .child(btn("sm-d-copy-ref", "复制引用", false, (cx) => this.copySessionRef(s, liveMap, cx), false, false, "复制跨会话引用（可直接粘贴给其他 Agent）"))
           .child(btn("sm-d-copy-id", "复制 ID", false, (cx) => this.copySessionId(s, liveMap, cx), false, Boolean(s._liveOnly) && !resolveLiveSessionId(liveTerm), s._liveOnly ? "新会话尚未生成会话 ID" : `复制会话 ID: ${s.id}`))
-          .when(isLive, (e) => {
+          .when(Boolean(liveTerm), (e) => {
             const locAddr = formatHerdrLocation({ address: String(liveTerm?.address ?? liveTerm?.id ?? ""), machine: sMachine }).terminalRef;
             return e.child(btn("sm-d-copy-loc", "复制位置", false, (cx) => this.copySessionLocation(s, liveMap, cx), false, false, `复制 Herdr 位置 ID: ${locAddr}`));
           })
@@ -2585,12 +2623,12 @@ export default class SessionManager extends View {
             (cx) => this.deleteSessionsImmediate([s], liveMap, cx, { visibleRows: rows, isThreePane }),
             true,
             !canDel || Boolean(s._liveOnly),
-            canDel && !s._liveOnly ? "移入回收站（无二次确认，之后可在「回收站」恢复）" : "会话正在运行中，请先关闭标签页后再删除",
+            canDel && !s._liveOnly ? "移入回收站（无二次确认，之后可在「回收站」恢复）" : elsewhere ? RUNNING_ELSEWHERE : "会话正在运行中，请先关闭标签页后再删除",
           ))))
       // Restore to Target Space Bento Card (ALL Spaces listed unclipped, grouped by sidebar folder!)
       .child(v_flex().w_full().min_w(0).p(11).gap(8).rounded(9).bg(t.raised).border_1().border_color(t.border).shadow_xs()
         .child(h_flex().w_full().items_center().gap(6)
-          .child(div().text_size(12).font_semibold().text_color(t.foreground).child(isLive ? "会话正在运行" : "恢复对话到指定 Space"))
+          .child(div().text_size(12).font_semibold().text_color(t.foreground).child(elsewhere ? "会话正在别处运行" : isLive ? "会话正在运行" : "恢复对话到指定 Space"))
           .child(div().flex_1())
           .when(!isLive, (e) => e.child(div().px(6).h(17).flex().items_center().rounded(8).bg(t.background).text_size(10).text_color(t.muted).child(`共 ${spaceItems.length} 个${sMachine ? ` ${sMachine}` : "本地"} Space`))))
         // Remembered origin sidebar Folder + Space banner (origin-pinned: never overwritten by accidental restore)
@@ -2617,7 +2655,15 @@ export default class SessionManager extends View {
             .tooltip(`手动将原属位置设为「${selectedSpace.groupName ? `${selectedSpace.groupName} / ` : ""}${selectedSpace.name}」`)
             .on_click((_e, cx) => this.setOriginSpace(s, selectedSpace.id, cx, { force: true }))
             .child(originView.recorded ? "改归属" : "设为原属"))))
-        .when(isLive, (e) => {
+        .when(elsewhere, (e) => e
+          .child(div().w_full().min_w(0).text_size(11.5).text_color(t.muted)
+            .child(`它开在另一个窗口或终端里（进程 ${s.running_pid}），这里没有它的标签页。先在那边退出，再回来恢复：两边同时打开，会写进同一份对话记录。`))
+          .child(h_flex().id("sm-d-recheck").w_full().h(30).px(10).items_center().justify_center().rounded(7).cursor_pointer()
+            .bg(t.background).border_1().border_color(t.border).text_size(12).font_medium().text_color(t.foreground)
+            .hover((h) => h.bg(t.hover).border_color(t.accent))
+            .on_click((_e, cx) => this.recheckRunning(sMachine, cx, { notifyUser: true }))
+            .child("↻ 已在那边退出，重新检查")))
+        .when(Boolean(liveTerm), (e) => {
           const liveBusy = liveTerm ? isTerminalBusy(liveTerm) : false;
           const canOfferReconnect = Boolean(!s._liveOnly && Array.isArray(s.resume_command) && s.resume_command.length > 0);
           const isReconnecting = this.reconnectingKeys.has(sessionItemKey(s));
@@ -2828,7 +2874,7 @@ export default class SessionManager extends View {
     this._suspendedIdSet = buildSuspendedIdSet({ byMachine: { [curHostMachine]: machineSuspendSnap } }, curHostMachine);
     const suspendBtn = getSuspendButtonState({
       snapshot: machineSuspendSnap,
-      liveCount: stats.liveTotal,
+      liveCount: stats.openHereTotal,
       busyPhase: machineSuspendBusy?.phase || null,
       progress: machineSuspendBusy,
     });
@@ -2841,11 +2887,11 @@ export default class SessionManager extends View {
         ? `正在分批恢复挂起的 Agent（${machineSuspendBusy.done}/${machineSuspendBusy.total}）…`
         : machineSuspendBusy?.phase === "checking"
         ? "正在检查各个 Agent 有没有没发送的内容…"
-        : `正在优雅终止并挂起当前设备全部 ${machineSuspendBusy?.total || stats.liveTotal} 个 Agent…`)
+        : `正在优雅终止并挂起当前设备全部 ${machineSuspendBusy?.total || stats.openHereTotal} 个 Agent…`)
       : suspendBtn.mode === "resume"
         ? `点击恢复 ${suspendBtn.count} 个挂起 Agent${pendingPreview ? `：${pendingPreview}${suspendBtn.count > 3 ? " …" : ""}` : ""}`
         : suspendBtn.mode === "suspend"
-          ? `挂起当前设备全部 ${stats.liveTotal} 个运行中 Agent（停止前会先确认；Space 和标签页保留，空白会话会关闭）`
+          ? `挂起当前设备全部 ${stats.openHereTotal} 个运行中 Agent（停止前会先确认；Space 和标签页保留，空白会话会关闭）`
           : "当前设备暂无运行中的 Agent 可挂起";
 
     const pill = (id, label, active, fn, count = null, autoNotify = true) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)

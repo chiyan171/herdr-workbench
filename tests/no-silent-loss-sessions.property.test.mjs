@@ -1,9 +1,9 @@
-// NL1-NL12: closing, suspending or resuming an agent never silently loses a draft, interrupts work, starts a second
+// NL1-NL13: closing, suspending or resuming an agent never silently loses a draft, interrupts work, starts a second
 // copy, or drops permission checks, and a deleted session can be restored later. The mods run for real against a stubbed `herdr`; the assertions are what Herdr
 // is asked to do and what the person is shown.
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
 import net from "node:net";
@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeSourceFingerprint } from "../overlay/mods/session-manager/session-index.mjs";
-import { runBatchClose, runOpen } from "../overlay/mods/session-manager/space-sessions.mjs";
+import { runBatchClose, runBatchDelete, runCatalog, runDelete, runOpen, runSyncRemote } from "../overlay/mods/session-manager/space-sessions.mjs";
 import { createFastHcRunner } from "../overlay/mods/session-manager/hc-rpc.mjs";
 import { runPreflightAction, runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
 import { runSendBatchAction, runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
@@ -143,7 +143,7 @@ test("NL1: after an upgrade, no saved session list still resumes Claude with its
 
     // The sidebar: a listed session, one on another machine, and one known only from its closing.
     writeJson(path.join(data, "space-homes.json"), { version: 1, homes: { "claude:gone-0001": { space: "s1", at: Date.now(), id: "gone-0001", agent: "claude", dir: work } } });
-    const runner = { hcExec: async () => ({ code: 0, stdout: "", stderr: "" }), hcGet: async () => null };
+    const runner = { hcExec: async () => ({ code: 0, stdout: '{"running":[]}', stderr: "" }), hcGet: async () => null };
     for (const [key, machine] of [[`claude:${ID}`, ""], ["devbox:claude:remote-0001", "devbox"], ["claude:gone-0001", ""]]) {
       const r = await runOpen({ dataDir: data, homeDir: home, runner, payload: { key, machine, space: "s1" } });
       assert.equal(r.ok, true, `${key}: ${r.reason}`);
@@ -484,6 +484,7 @@ test("NL7: suspending says how many agents stop, are interrupted or lose text, a
 
     // Resuming goes ahead without a question.
     await open();
+    S.exec = async () => ({ code: 0, stdout: '{"running":[]}', stderr: "" });
     S.D.terminals = S.D.terminals.map((t) => shellTerm(t.address));
     writeJson(path.join(S.appHome, "data/session-manager/suspended.json"), { version: 2, byMachine: { "": { suspendedAt: 1, entries: [{ address: "t1", pane: "p1", tab: "tb1", space: "s1", agent: "claude", cwd: "/w", sessionId: "sess-0001", resumeArgv: ["claude", "--resume", "sess-0001"], resumeCommand: "claude --resume sess-0001" }] } } });
     // A module of its own, because the list is read from disk once.
@@ -825,5 +826,142 @@ for (const M of MACHINES) {
       assert.deepEqual((await listed())[1], []);
       assert.equal(fs.existsSync(path.join(trash, String(week))), false);
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
+}
+
+// ---- Item: a session running outside this window is running too ----
+
+for (const M of MACHINES) {
+  test(`NL13: a session running on ${M.name} outside this window is shown as running, and is neither started again nor deleted`, posix, async () => {
+    const home = tmpHome(), children = [];
+    try {
+      // A folder that exists everywhere and is not a temporary one, which would count as a subagent's. Nothing is written there.
+      const box = M.home(home), work = "/usr/share", data = path.join(home, "app/data/session-manager"), key = (id) => `${M.prefix}claude:${id}`;
+      const REUSED = "0c0c0c0c-1111-4222-8333-444444444444";
+      const file = transcript(box, "-work", ID, work, "Explain the build");
+      const other = transcript(box, "-work", OTHER, work, "Write the notes");
+      transcript(box, "-work", REUSED, work, "Fix the lamp");
+      const start = () => { const c = spawn("sleep", ["300"], { stdio: "ignore" }); children.push(c); return c; };
+      const stop = (c) => new Promise((r) => { c.on("exit", r); c.kill("SIGKILL"); });
+      // What Claude leaves in its own folder for each process it runs.
+      const note = ({ pid }, sessionId) => {
+        const at = path.join(box, ".claude/sessions", `${pid}.json`);
+        writeJson(at, { pid, sessionId, cwd: work, kind: "interactive" });
+        return at;
+      };
+      const starts = () => S.runs.filter((r) => r[0] === "tab.new" || r[0] === "space.new");
+      const said = () => `${S.notifies.at(-1)?.title} ${S.notifies.at(-1)?.body}`;
+      const detail = (w, id) => { w.view.detailKey = key(id); return w.ui(); };
+
+      // Two notes a crash left behind: one process is gone, and the other's number went to a program started since.
+      const dead = start(), young = start();
+      await stop(dead);
+      note(dead, OTHER);
+      const hourAgo = new Date(Date.now() - 3600000);
+      fs.utimesSync(note(young, REUSED), hourAgo, hourAgo);
+
+      // The window has its list. Then the session is opened somewhere else.
+      let w = await openSessions(home, M);
+      for (const id of [ID, OTHER, REUSED]) assert.ok(find(detail(w, id), "sm-d-restore"), id);
+      const child = start();
+      note(child, ID);
+      detail(w, ID);
+      await w.press("sm-d-restore");
+      assert.deepEqual(starts(), [], "a stale list starts no second copy");
+      assert.match(said(), /没有恢复.*另一个窗口或终端/);
+
+      // The list has caught up.
+      const shown = detail(w, ID);
+      assert.match(words(shown), /会话正在别处运行/);
+      for (const gone of ["sm-d-restore", "sm-d-spaces", "sm-d-jump", "sm-d-reconnect"]) assert.equal(find(shown, gone), undefined, gone);
+      assert.match(words(find(shown, "sm-b-__LIVE__")), /运行中 1$/);
+      assert.equal(find(shown, "sm-d-del").on.on_click, undefined, "delete is off");
+
+      // Delete from a list made before that, together with one that may go.
+      w = await openSessions(home, M);
+      for (const s of w.view.sessions) s.running_pid = 0;
+      w.view.rebuildPrepared();
+      w.view.deleteSessionsImmediate(w.view.sessions.filter((s) => s.id !== REUSED), new Map(), w.cx);
+      await w.cx.idle();
+      assert.deepEqual([fs.existsSync(file), fs.existsSync(other)], [true, false]);
+      assert.match(said(), /1 条会话没有删除.*另一个窗口或终端/);
+      assert.deepEqual(w.view.sessions.map((s) => s.id).sort(), [ID, REUSED]);
+      assert.match(words(find(w.ui(), "sm-undo-toast")), /已删除 1 条会话/);
+      await w.press("sm-undo-run");
+      assert.ok(fs.existsSync(other));
+
+      // The sidebar's worker, with the list a new window makes here and its own of another machine.
+      w = await openSessions(home, M);
+      const runner = { hcGet: async () => null, hcExec: async (args) => S.exec(args[5], args.slice(6), { on: args[2] }) };
+      const ask = (fn, payload) => fn({ dataDir: data, homeDir: home, runner, refresh() {}, payload: { machine: M.machine ?? "", space: "s1", ...payload } });
+      const catalog = async () => (await ask(runCatalog, { machines: M.machine ? [M.machine] : [], spaces: S.D.spaces.map((s) => ({ ...s, folder: work })), panes: [], terminals: [] })).bySpace.s1;
+      if (M.machine) assert.equal((await ask(runSyncRemote, { machines: [M.machine] })).machines[0].ok, true);
+      assert.deepEqual((await catalog()).map((s) => [s.id, Boolean(s.running)]).sort(), [[ID, true], [OTHER, false], [REUSED, false]]);
+      for (const fn of [runOpen, runDelete]) {
+        const r = await ask(fn, { key: key(ID) });
+        assert.equal(r.ok, false, fn.name);
+        assert.match(r.reason, /另一个窗口或终端/, fn.name);
+      }
+      const many = await ask(runBatchDelete, { items: [ID, "gone-0001"].map((id) => ({ key: key(id), machine: M.machine ?? "" })) });
+      assert.deepEqual([many.failed.map((f) => f.key), many.deleted.map((d) => d.key)], [[key(ID)], [key("gone-0001")]]);
+      assert.ok(fs.existsSync(file));
+      assert.equal((await ask(runOpen, { key: key(OTHER) })).ok, true);
+
+      // Suspended here, then opened elsewhere: resuming all of them leaves it in the queue.
+      S.D.spaces[0].tabs = [{ id: "tb1", name: "First" }];
+      const at = M.machine ? `${M.machine}/t1` : "t1";
+      const queue = { version: 2, byMachine: { [M.machine ?? ""]: { suspendedAt: 1, entries: [{ address: at, pane: "p1", tab: "tb1", space: "s1", agent: "claude", cwd: work, sessionId: ID, resumeArgv: ["claude", "--resume", ID], resumeCommand: `claude --resume ${ID}` }] } } };
+      writeJson(path.join(data, "suspended.json"), queue);
+      w = await openSessions(home, M);
+      S.D.spaces[0].tabs = [{ id: "tb1", name: "First" }];
+      S.D.terminals = [shellTerm(at)];
+      S.D.panes = [{ pane: "p1", tab: "tb1", terminal: at, cwd: work }];
+      const worker = w.view.runSuspendWorker.bind(w.view), typed = [];
+      w.view.runSuspendWorker = (action, payload, ms) => (action === "send-batch" ? (typed.push(payload), { ok: true, results: [] }) : worker(action, payload, ms));
+      w.view.toggleSuspendForMachine(M.machine ?? "", w.cx, "resume");
+      await w.cx.idle();
+      assert.deepEqual([typed, starts()], [[], []]);
+      assert.match(said(), /正在别处运行/);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(data, "suspended.json"), "utf8")).byMachine[M.machine ?? ""].entries.length, 1);
+      fs.rmSync(path.join(data, "suspended.json"));
+
+      // The scheduler's "open" for a job that keeps its conversation in this session. Its jobs run on this computer.
+      if (!M.machine) {
+        const { default: Scheduler } = await import("../overlay/mods/scheduler/main.js");
+        const open = (id) => { const sched = Object.create(Scheduler.prototype); sched.openJobSession({ name: "Nightly", agent: "claude", sessionId: id, cwd: work }, w.cx); return w.cx.idle(); };
+        S.D.terminals = [];
+        await open(ID);
+        assert.deepEqual(starts(), []);
+        assert.match(said(), /没有打开.*另一个窗口或终端/);
+        await open(OTHER);
+        assert.equal(starts().length, 1);
+      }
+
+      // The same process in one of this window's tabs, started without naming a session: go to it.
+      w = await openSessions(home, M);
+      S.D.spaces[0].tabs = [{ id: "tb1", name: "First" }, { id: "tb2", name: "Second" }];
+      S.D.panes = [{ pane: "p1", tab: "tb1", terminal: at, cwd: work }];
+      S.D.terminals = [agentTerm(at, ["claude"], { turn: 1, title: "Something else", foreground: { pid: child.pid, name: "claude", argv: ["claude"], cwd: work } })];
+      w.view.rebuildPrepared();
+      detail(w, ID);
+      await w.press("sm-d-jump");
+      assert.ok(S.runs.some((r) => r[0] === "pane.focus" && r[1].pane === "p1"));
+      // Its tab closes: it can be restored at once, though the list is from before that.
+      await stop(child);
+      if (!M.machine) {
+        // Nothing but the process changed, so the list on disk is not good enough to reuse.
+        const list = path.join(data, "cache.json"), index = () => { execFileSync(process.execPath, [path.join(MODS, "session-manager/session-index.mjs"), list, "50"], { env: { ...process.env, HOME: home } }); return JSON.parse(fs.readFileSync(list, "utf8")).sessions.find((x) => x.id === ID).running_pid; };
+        const again = start();
+        note(again, ID);
+        assert.equal(index(), again.pid);
+        await stop(again);
+        assert.equal(index(), undefined);
+      }
+      S.D.terminals = []; S.D.panes = [];
+      w.view.rebuildPrepared();
+      detail(w, ID);
+      await w.press("sm-d-restore");
+      assert.deepEqual(starts().map((r) => r[0]), ["tab.new"]);
+    } finally { for (const c of children) c.kill("SIGKILL"); fs.rmSync(home, { recursive: true, force: true }); }
   });
 }

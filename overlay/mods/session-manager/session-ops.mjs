@@ -3,7 +3,7 @@
 // Persists overrides.json atomically + best-effort native store sync + safe trash move on delete.
 // Usage: node session-ops.mjs <overridesPath> <cachePath> <action> <jsonPayload>
 
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -657,6 +657,35 @@ async function updateAgyLiveApi(id, nextTitle) {
   }
 }
 
+// pid -> when it started. Windows does not say when, so there the program's name has to do.
+function runningProcesses() {
+  if (process.platform === "win32") {
+    const out = execFileSync("tasklist", ["/FO", "CSV", "/NH"], { encoding: "utf8", timeout: 8000, windowsHide: true });
+    return new Map([...out.matchAll(/^"(?:claude|node|bun)[^"]*","(\d+)"/gim)].map((m) => [Number(m[1]), 0]));
+  }
+  const out = execFileSync("ps", ["-A", "-o", "pid=", "-o", "lstart="], { encoding: "utf8", timeout: 8000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } });
+  return new Map([...out.matchAll(/^\s*(\d+)\s+(.+?)\s*$/gm)].map((m) => [Number(m[1]), Date.parse(`${m[2]} UTC`)]));
+}
+
+// Session id -> pid of every Claude running on this computer, in whichever window or terminal: Claude keeps a note per process.
+// A note a crash left behind does not count: its pid is gone, or belongs to a process that started after the note was last written.
+// shortcut: only Claude leaves such notes; other agents are seen only in this window's terminals, until they do too.
+export function runningClaude(homeDir = os.homedir()) {
+  const dir = path.join(homeDir, ".claude/sessions");
+  const running = new Map();
+  let names = [], started = null;
+  try { names = fs.readdirSync(dir).filter((n) => /^\d+\.json$/.test(n)); } catch {}
+  for (const name of names) {
+    try {
+      const file = path.join(dir, name);
+      const { pid, sessionId } = JSON.parse(fs.readFileSync(file, "utf8"));
+      started ??= runningProcesses();
+      if (sessionId && started.get(pid) <= fs.statSync(file).mtimeMs + 10000) running.set(String(sessionId), pid);
+    } catch {}
+  }
+  return running;
+}
+
 const TRASH_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const TRASH_MAX_BYTES = 100 * 1024 * 1024;
 const TRASH_PROTECT_RECENT_MS = 10 * 60 * 1000;
@@ -747,6 +776,8 @@ export async function applySessionOp({
   if (action === "reconnect") {
     return reconnectLiveTerminal({ ...payload, homeDir });
   }
+  const running = action === "running" || action === "delete" ? runningClaude(homeDir) : null;
+  if (action === "running") return { ok: true, action, running: [...running].map(([id, pid]) => ({ agent: "claude", id, pid })) };
   const ov = readJson(overridesPath, { titles: {}, archived: {}, deleted: {}, pinned: {}, deletedMeta: {} });
   ov.titles ??= {};
   ov.archived ??= {};
@@ -819,6 +850,7 @@ export async function applySessionOp({
     } else if (action === "delete") {
       // Deleted twice, for example from two windows: the first one noted what restore needs.
       if (ov.deleted[key]) continue;
+      if (agent === "claude" && running.has(id)) { failed.push({ agent, id }); continue; }
       const file = agent === "claude" ? findClaudeJsonl(homeDir, id) : null;
       ov.deletedMeta[key] = {
         archived: ov.archived[key] ?? (item.archived ? now : null),

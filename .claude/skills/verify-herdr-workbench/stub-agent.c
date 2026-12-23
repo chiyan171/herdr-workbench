@@ -1,10 +1,11 @@
 // Stands in for Claude Code in the test window. Compiled, not a script, because the mods identify an agent by its
 // process name. It reports status the way agents do (OSC 7501), echoes what it is sent and works 6 s per message.
-// ctrl+c stops the work, and quits when idle. Every event goes to $HOME/stub-agent.log.
+// ctrl+c stops the work, and quits when idle. It leaves the note Claude leaves about each running process. Every event goes to $HOME/stub-agent.log.
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -19,6 +20,17 @@ static void note(const char *what, const char *text) {
   FILE *f = fopen(path, "a");
   if (f) { fprintf(f, "%s pid=%d %s %s\n", at, getpid(), what, text); fclose(f); }
 }
+// Claude keeps ~/.claude/sessions/<pid>.json while it runs, whichever window or terminal it is in.
+static char record[1024];
+static void forget(void) { unlink(record); }
+static void remember(const char *id) {
+  char dir[1000];
+  snprintf(dir, sizeof dir, "%s/.claude", getenv("HOME")); mkdir(dir, 0700);
+  strlcat(dir, "/sessions", sizeof dir); mkdir(dir, 0700);
+  snprintf(record, sizeof record, "%s/%d.json", dir, getpid());
+  FILE *f = fopen(record, "w");
+  if (f) { fprintf(f, "{\"pid\":%d,\"sessionId\":\"%s\",\"kind\":\"interactive\"}", getpid(), id); fclose(f); atexit(forget); }
+}
 static void state(const char *s) { printf("\033]7501;state=%s:app=claude-code\033\\", s); fflush(stdout); }
 static void box(void) { printf("\n────────────────────────────\n❯ "); fflush(stdout); }
 
@@ -30,6 +42,7 @@ int main(int argc, char **argv) {
   note("start", args);
   // `claude -p` answers once and leaves: the Git panel asks for a commit message this way.
   for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-p") || !strcmp(argv[i], "--print")) { usleep(1500000); puts("feat: message from the stub"); return 0; }
+  for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--resume")) remember(argv[i + 1]);
   printf("\033]0;✳ Claude Code\007Stub agent\n");
   state("idle"); box();
   for (;;) {

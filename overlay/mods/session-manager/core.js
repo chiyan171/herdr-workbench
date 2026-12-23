@@ -45,7 +45,14 @@ export function extractTerminalMachine(term) {
   return slash > 0 ? normalizeMachine(addr.slice(0, slash)) : "";
 }
 
+export const RUNNING_ELSEWHERE = "正在另一个窗口或终端里运行，先在那边退出";
+
+// Open in one of this window's terminals, or running anywhere else on its machine.
 function isLiveInSet(liveSet, session) {
+  return Boolean(session?.running_pid) || isOpenHere(liveSet, session);
+}
+
+function isOpenHere(liveSet, session) {
   if (!liveSet || !session?.id) return false;
   const lk = liveSessionKey(session.machine, session.id);
   if (liveSet.has(lk)) return true;
@@ -1225,6 +1232,7 @@ export function shouldAutoRefreshSessions({
 }
 
 // Reconcile ALL live Herdr Agent terminals against persisted sessions:
+//   Pass 0:   the process itself, for sessions that say which one they run in (`running_pid`)
 //   Pass 1:   exact argv ID match (--resume / --conversation / --session)
 //   Pass 1.5: sticky pinnedLinks preservation (renaming a session/tab NEVER detaches a live terminal)
 //   Pass 2:   1-to-1 multi-candidate title & timestamp-proximity match for bare CLI sessions
@@ -1238,6 +1246,7 @@ export function reconcileLiveTerminals({
   nowMs = Date.now(),
   includeRemote = false,
   pinnedLinks = null,
+  seenPids = null,
   optimisticTabTitles = null,
 } = {}) {
   const list = Array.isArray(sessions) ? sessions.slice() : [];
@@ -1314,11 +1323,21 @@ export function reconcileLiveTerminals({
     }
   };
 
+  // Pass 0: the process itself. It stays right when another session was opened inside the agent, where the argv does not.
+  const byPid = new Map(list.filter((s) => s?.running_pid).map((s) => [`${normalizeMachine(s.machine)}\0${s.running_pid}`, s]));
+  for (const t of byPid.size ? terms : []) {
+    if (!t || (t.state && t.state !== "live")) continue;
+    const tm = extractTerminalMachine(t);
+    const s = byPid.get(`${tm}\0${t.foreground?.pid}`);
+    if (s && (includeRemote || !tm)) linkTerm(liveSessionKey(tm, s.id), t);
+  }
+
   // Pass 1: exact argv ID match (per-machine isolated via liveSessionKey)
   const exactMap = detectLiveSessionIds(terms, knownKeys);
   for (const [lk, term] of exactMap.entries()) {
     const tm = extractTerminalMachine(term);
     if (!includeRemote && tm) continue;
+    if (matchedAddrs.has(String(term.address ?? term.id ?? ""))) continue;
     linkTerm(lk, term);
   }
 
@@ -1464,6 +1483,13 @@ export function reconcileLiveTerminals({
       list.unshift(synth);
       linkTerm(liveSessionKey(u.machine, synthId), u.term, { persistPin: false });
     }
+  }
+
+  // The list can be a minute old. A process that was in this window and no longer is has ended with its tab; it did not move elsewhere.
+  for (const s of seenPids ? byPid.values() : []) {
+    const lk = liveSessionKey(s.machine, s.id), seen = `${lk}\0${s.running_pid}`;
+    if (liveMap.has(lk)) seenPids.add(seen);
+    else if (seenPids.has(seen)) s.running_pid = 0;
   }
 
   // Prune dead terminal addresses from pinnedLinks so exited terminals never accumulate
@@ -1681,12 +1707,13 @@ export function buildSessionRows({
     visiblePool.push(s);
   }
 
-  let projectTotal = 0, liveTotal = 0, pinnedTotal = 0;
+  let projectTotal = 0, liveTotal = 0, openHereTotal = 0, pinnedTotal = 0;
   for (let i = 0; i < visiblePool.length; i++) {
     const s = visiblePool[i];
     const effHome = s.remote_home || homeDir;
     if (projectDir && isDirMatch(s.directory, projectDir, effHome)) projectTotal++;
     if (isLiveInSet(liveSet, s)) liveTotal++;
+    if (isOpenHere(liveSet, s)) openHereTotal++;
     if (s.pinned) pinnedTotal++;
   }
 
@@ -1819,6 +1846,7 @@ export function buildSessionRows({
       total: visiblePool.length,
       projectTotal,
       liveTotal,
+      openHereTotal,
       pinnedTotal,
       archivedTotal,
       trashTotal: trash.length,

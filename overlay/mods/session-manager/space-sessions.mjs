@@ -22,7 +22,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildShellResumeArgv, cleanSessionTitle, collectCandidateTitles, inferAgentFromTerminal, isDirMatch, isLiveBackAtShell, isShellWrappedTerminal, isTerminalBusy,
-  liveSessionKey, matchStrictSessionFallback, normalizeDir, normalizeMachine, normalizeResumeArgv, parseResumeFromArgv, parseResumeFromScreen, prepareSessions,
+  liveSessionKey, matchStrictSessionFallback, normalizeDir, normalizeMachine, normalizeResumeArgv, parseResumeFromArgv, parseResumeFromScreen, prepareSessions, RUNNING_ELSEWHERE,
   isAutomatedHelperPrompt, isConfirmedShell, isScheduledSession, reconcileLiveTerminals, sessionItemKey, SUSPEND_STORE_VERSION, withoutSkipPermissions,
 } from "./core.js";
 import {
@@ -30,7 +30,7 @@ import {
 } from "./restart-core.js";
 import { runRemotePython } from "./remote-exec.js";
 import { collectSessions } from "./session-index.mjs";
-import { cleanWorkbenchMetadataForSession, isSafeSessionId, purgeLocalSession } from "./session-ops.mjs";
+import { cleanWorkbenchMetadataForSession, isSafeSessionId, purgeLocalSession, runningClaude } from "./session-ops.mjs";
 import {
   buildSafeEnv, makeHcRunner, readJsonSafe, runSendBatchAction, terminateAgentTerminal, writeJsonAtomic,
 } from "./session-suspend.mjs";
@@ -325,6 +325,8 @@ export function buildCatalog({
     listedKeys.add(key);
     group.push({
       key, id: String(s.id), agent: s.agent, machine: s.machine, title: s.title, ts: closedTsOf(s), dir: s._normDir,
+      // A list made before it was closed here says nothing about now.
+      ...(s.running_pid && !(h?.closedAt >= s.listed_at) ? { running: true } : {}),
       ...(h && h.space === at.space ? { tab: h.tab, pane: h.pane, terminal: h.terminal } : {}),
     });
   }
@@ -359,13 +361,13 @@ export function buildCatalog({
 
 function loadSessions(dataDir, machines) {
   const local = readJsonSafe(path.join(dataDir, "cache.json"), null);
-  const sessions = (Array.isArray(local?.sessions) ? local.sessions : []).map((s) => ({ ...s, machine: "", resume_command: withoutSkipPermissions(s.resume_command) }));
+  const sessions = (Array.isArray(local?.sessions) ? local.sessions : []).map((s) => ({ ...s, machine: "", listed_at: local.ts, resume_command: withoutSkipPermissions(s.resume_command) }));
   const remoteHomes = {};
   for (const m of machines) {
     const raw = readJsonSafe(remotePath(dataDir, m), null);
     if (!Array.isArray(raw?.sessions)) continue;
     if (raw.homeDir) remoteHomes[m] = raw.homeDir;
-    for (const s of raw.sessions) sessions.push({ ...s, machine: m, resume_command: withoutSkipPermissions(s.resume_command) });
+    for (const s of raw.sessions) sessions.push({ ...s, machine: m, listed_at: raw.ts, resume_command: withoutSkipPermissions(s.resume_command) });
   }
   return { sessions, remoteHomes };
 }
@@ -394,6 +396,31 @@ export async function runCatalog({ dataDir, payload = {}, homeDir = os.homedir()
     state.links = built.state.links;
   });
   return { ok: true, warning, bySpace: built.bySpace, byFolder: built.byFolder, links: built.links };
+}
+
+function remotePython(hcExec, machine, args, timeout) {
+  const script = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "remote-agent.py"), "utf8");
+  const execFn = (cmd, argv, { on, timeout: ms }) => hcExec(["exec", "--on", on, "--timeout", String(Math.ceil(ms / 1000)), cmd, ...argv], ms + 2000);
+  return runRemotePython(execFn, machine, script, args, { timeout });
+}
+
+// Says why a session may not be started or erased now: it is running, in whatever window or terminal. The lists can be minutes
+// old, so this asks each machine, once. No answer is a no too, except where the question cannot be asked: without sh or python3.
+function busyCheck({ homeDir, hcExec }) {
+  const asked = new Map();
+  return async ({ machine, agent, id, dir = "" }) => {
+    if (agent !== "claude" || (machine && /^[a-zA-Z]:/.test(dir))) return "";
+    if (!machine) return runningClaude(homeDir).has(id) ? RUNNING_ELSEWHERE : "";
+    if (!asked.has(machine)) asked.set(machine, remotePython(hcExec, machine, ["op", "running", "{}"], 15000));
+    try {
+      const r = await asked.get(machine);
+      if (r.code === 127) return "";
+      if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0] || `exit ${r.code}`);
+      return JSON.parse(r.stdout).running.some((x) => x.id === id) ? RUNNING_ELSEWHERE : "";
+    } catch (e) {
+      return `没能确认会话是否正在 ${machine} 上运行：${e?.message ?? e}`;
+    }
+  };
 }
 
 const findSession = (sessions, key) => sessions.find((s) => sessionItemKey(s) === key) ?? null;
@@ -457,6 +484,8 @@ export async function runOpen({ dataDir, payload = {}, homeDir = os.homedir(), h
   const env = buildSafeEnv(homeDir);
   const activeRunner = runner || makeHcRunner({ hcBin, env, mockBinDir, homeDir });
   const { hcExec, hcGet } = activeRunner;
+  const busy = await busyCheck({ homeDir, hcExec })({ machine, agent: s.agent, id: String(s.id), dir: s.directory });
+  if (busy) return { ok: false, reason: busy };
   const dir = normalizeDir(s.directory) || homeDir;
   const isWinDir = /^[a-zA-Z]:[\\/]/.test(dir);
   let exists = true;
@@ -690,7 +719,7 @@ export async function runDelete({ dataDir, payload = {}, homeDir = os.homedir(),
 
   // If this session is currently open in a live terminal, terminate the agent process FIRST
   // so it never writes back to SQLite/files after deletion.
-  let shellAlive = false;
+  let shellAlive = false, stopped = false;
   if (address) {
     const info = await hcGet(address);
     if (info?.state === "live" && !isConfirmedShell(info)) {
@@ -714,6 +743,7 @@ export async function runDelete({ dataDir, payload = {}, homeDir = os.homedir(),
         return { ok: false, reason: "无法终止运行中的会话进程，为防数据损坏已取消删除" };
       }
       shellAlive = Boolean(res.shellAlive);
+      stopped = true;
       if (!id) {
         const fromScreen = parseResumeFromScreen(res.screen);
         if (fromScreen?.sessionId) id = fromScreen.sessionId;
@@ -737,6 +767,9 @@ export async function runDelete({ dataDir, payload = {}, homeDir = os.homedir(),
   if (!agent || !isSafeSessionId(id)) {
     return { ok: false, reason: "找不到可删除的会话 ID 或类型（可能是尚未落盘的新建空会话）" };
   }
+  // The one stopped above may take a moment more to be gone.
+  const busy = stopped ? "" : await busyCheck({ homeDir, hcExec })({ machine, agent, id });
+  if (busy) return { ok: false, reason: busy };
   if (!key) key = sessionItemKey({ machine, agent, id });
   if (!sourcePath) {
     const { sessions } = loadSessions(dataDir, machine ? [machine] : []);
@@ -745,14 +778,7 @@ export async function runDelete({ dataDir, payload = {}, homeDir = os.homedir(),
   }
 
   if (machine) {
-    const script = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "remote-agent.py"), "utf8");
-    const execFn = (cmd, args, { on, timeout }) =>
-      hcExec(["exec", "--on", on, "--timeout", String(Math.ceil(timeout / 1000)), cmd, ...args], timeout + 2000);
-    const r = await runRemotePython(
-      execFn, machine, script,
-      ["op", "purge", JSON.stringify({ items: [{ agent, id, source_path: sourcePath }] })],
-      { timeout: 20000 },
-    );
+    const r = await remotePython(hcExec, machine, ["op", "purge", JSON.stringify({ items: [{ agent, id, source_path: sourcePath }] })], 20000);
     if (r.code !== 0) {
       return { ok: false, reason: r.stderr.trim().split("\n")[0] || `远端删除失败 (exit ${r.code})` };
     }
@@ -864,6 +890,7 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
     return cacheByMachine.get(m);
   };
 
+  const whyBusy = busyCheck({ homeDir, hcExec });
   // Phase 1: Terminate any live agents in bounded parallel and resolve canonical (machine, agent, id, sourcePath).
   const prepared = await runPool(items, concurrency, async (item) => {
     const machine = normalizeMachine(item.machine);
@@ -872,6 +899,7 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
     let key = String(item.key || "").trim();
     let sourcePath = String(item.sourcePath || "").trim();
     const address = String(item.address || "").trim();
+    let stopped = false;
     if (key && (!agent || !id)) {
       const body = machine && key.startsWith(`${machine}:`) ? key.slice(machine.length + 1) : key;
       const sep = body.indexOf(":");
@@ -901,6 +929,7 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
         if (!res.exited) {
           return { ok: false, item, reason: "无法终止运行中的会话进程，为防数据损坏已取消删除" };
         }
+        stopped = true;
         if (!id) {
           const fromScreen = parseResumeFromScreen(res.screen);
           if (fromScreen?.sessionId) id = fromScreen.sessionId;
@@ -919,6 +948,8 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
     if (!agent || !isSafeSessionId(id)) {
       return { ok: false, item, reason: "找不到可删除的会话 ID 或类型（可能是尚未落盘的新建空会话）" };
     }
+    const busy = stopped ? "" : await whyBusy({ machine, agent, id });
+    if (busy) return { ok: false, item, reason: busy };
     if (!key) key = sessionItemKey({ machine, agent, id });
     if (!sourcePath) {
       const rec = findSession(sessionsOf(machine), key);
@@ -962,15 +993,8 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
 
   // Phase 2b: Purge remote SSH items in ONE batched remote-agent.py call per machine.
   if (remoteByMachine.size > 0) {
-    const script = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "remote-agent.py"), "utf8");
-    const execFn = (cmd, args, { on, timeout }) =>
-      hcExec(["exec", "--on", on, "--timeout", String(Math.ceil(timeout / 1000)), cmd, ...args], timeout + 2000);
     await Promise.all([...remoteByMachine.entries()].map(async ([machine, batch]) => {
-      const r = await runRemotePython(
-        execFn, machine, script,
-        ["op", "purge", JSON.stringify({ items: batch.map((p) => ({ agent: p.agent, id: p.id, source_path: p.sourcePath })) })],
-        { timeout: 30000 },
-      );
+      const r = await remotePython(hcExec, machine, ["op", "purge", JSON.stringify({ items: batch.map((p) => ({ agent: p.agent, id: p.id, source_path: p.sourcePath })) })], 30000);
       if (r.code !== 0) {
         const reason = r.stderr.trim().split("\n")[0] || `远端删除失败 (exit ${r.code})`;
         for (const p of batch) failed.push({ key: p.key, address: p.address, title: p.item.title || p.id, reason });
@@ -992,9 +1016,6 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
 
 export async function runSyncRemote({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, runner = null }) {
   const { hcExec } = runner || makeHcRunner({ hcBin, env: buildSafeEnv(homeDir), mockBinDir, homeDir });
-  const script = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "remote-agent.py"), "utf8");
-  const execFn = (cmd, args, { on, timeout }) =>
-    hcExec(["exec", "--on", on, "--timeout", String(Math.ceil(timeout / 1000)), cmd, ...args], timeout + 2000);
   const machines = (payload.machines ?? []).map(normalizeMachine).filter(Boolean);
   const done = await Promise.all(machines.map(async (m) => {
     const file = remotePath(dataDir, m);
@@ -1003,7 +1024,7 @@ export async function runSyncRemote({ dataDir, payload = {}, homeDir = os.homedi
       if (Date.now() - fs.statSync(file).mtimeMs < (payload.maxAgeMs ?? 0)) return { machine: m, ok: true, fresh: true };
     } catch {}
     try {
-      const r = await runRemotePython(execFn, m, script, ["index", m, "1000"], { timeout: 15000 });
+      const r = await remotePython(hcExec, m, ["index", m, "1000"], 15000);
       if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0] || `exit ${r.code}`);
       const data = JSON.parse(r.stdout.trim());
       if (!Array.isArray(data?.sessions)) throw new Error("no sessions in the answer");

@@ -893,6 +893,21 @@ export default class SchedulerView extends View {
       notify({ title: "不支持交互打开", body: `${job.agent} 任务无交互会话可恢复，请查看运行日志。`, level: "info" });
       return;
     }
+    cx.spawn(async (cx) => {
+      // Running in another window or terminal? A second copy would write to the same session.
+      let running = null;
+      if (job.agent === "claude") try {
+        const r = await exec(await findNode(), [`${appHome()}/mods/session-manager/session-ops.mjs`, "-", "", "running"], { timeout: 15000 });
+        running = JSON.parse(r.stdout).running.find((x) => x.id === job.sessionId);
+      } catch {}
+      const here = running && (terminals() ?? []).find((tm) => !String(tm.address).includes("/") && tm.foreground?.pid === running.pid);
+      if (here) jumpToTerminal(here);
+      else if (running) notify({ title: "没有打开", body: "正在另一个窗口或终端里运行，先在那边退出", level: "warning" });
+      else this.startJobSession(job, argv, cx);
+    });
+  }
+
+  startJobSession(job, argv, cx) {
     const dir = normalizeDir(job.cwd) || home();
     const name = `[定时] ${job.name}`.slice(0, 44);
     const sp = spaceForDir(dir);

@@ -14,7 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { pruneTrashDir, trashedClaudeOrigin } from "./session-ops.mjs";
+import { pruneTrashDir, runningClaude, trashedClaudeOrigin } from "./session-ops.mjs";
 import {
   applySessionOverrides,
   cleanSessionTitle,
@@ -47,8 +47,9 @@ function statKey(p) {
   }
 }
 
-export function computeSourceFingerprint(homeDir = HOME, appHomeDir = "") {
+export function computeSourceFingerprint(homeDir = HOME, appHomeDir = "", running = runningClaude(homeDir)) {
   const parts = [
+    [...running].join(";"),
     statKey(path.join(homeDir, ".gemini/antigravity-cli/conversation_summaries.db")),
     statKey(path.join(homeDir, ".gemini/antigravity-cli/conversation_summaries.db-wal")),
     statKey(path.join(homeDir, ".gemini/antigravity-cli/annotations")),
@@ -884,7 +885,8 @@ export async function collectSessions({
       }
     } catch {}
   }
-  const fp = computeSourceFingerprint(homeDir, appHomeDir);
+  const running = runningClaude(homeDir);
+  const fp = computeSourceFingerprint(homeDir, appHomeDir, running);
 
   let prevMeta = null;
   if (metaPath) {
@@ -935,6 +937,7 @@ export async function collectSessions({
   const { sessions: overridden, archivedCount } = applySessionOverrides([...byKey.values()], overrides, { includeArchived: true });
   overridden.sort((a, b) => (Date.parse(b.timestamp || "") || 0) - (Date.parse(a.timestamp || "") || 0));
   const sessions = overridden.slice(0, max);
+  for (const s of sessions) if (s.agent === "claude" && running.has(s.id)) s.running_pid = running.get(s.id);
 
   if (metaPath) {
     try {
