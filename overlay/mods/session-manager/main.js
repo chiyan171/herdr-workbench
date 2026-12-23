@@ -255,6 +255,7 @@ export default class SessionManager extends View {
     this.projBatchMode = false;
     this.selectedProjects = new Set();
     this.hitProjDeleteBadge = false;
+    this.suspendModal = null; // { machine, candidates, unsent, unread }
     this.projectDeleteModal = null; // { items, skippedLiveCount, projectDirs, projectCount, projectName }
     this.armedDelete = null; // { scope: "batch-sessions" | "batch-projects", items, skippedLiveCount, projectDirs?, projectCount?, seq }
     this.armSeq = 0;
@@ -1672,7 +1673,8 @@ export default class SessionManager extends View {
     });
   }
 
-  toggleSuspendForMachine(machine, cx, requested = "toggle") {
+  // `agreed`: the agents the person said yes to in the dialog. Without it, suspending only asks.
+  toggleSuspendForMachine(machine, cx, requested = "toggle", agreed = null) {
     const m = normalizeMachine(machine);
     // All machines share one snapshot file. Reserve it before the first async read.
     if (checking() || cacheState.suspendBusy.size) return;
@@ -1682,7 +1684,7 @@ export default class SessionManager extends View {
         await this.ensureSuspendStoreLoaded();
         const snap = pendingSuspendSnapshot(getMachineSuspendSnapshot(cacheState.suspendStore, m), terminals() ?? []);
         if (snap && requested !== "suspend") await this.restoreSnapshot(m, cx, snap);
-        else if (!snap && requested !== "resume") await this.captureSnapshot(m, cx);
+        else if (!snap && requested !== "resume") await this.captureSnapshot(m, cx, agreed);
       } catch (e) {
         notify({ title: "会话操作失败", body: String(e?.message || e), level: "error", timeout: 4500 });
       } finally {
@@ -1694,7 +1696,7 @@ export default class SessionManager extends View {
     });
   }
 
-  async captureSnapshot(m, cx) {
+  async captureSnapshot(m, cx, agreed) {
     const effHome = m ? (cacheState.remoteHomes.get(m) || "") : home();
     const captured = collectSuspendCandidates({
       machine: m,
@@ -1706,6 +1708,7 @@ export default class SessionManager extends View {
       focusedInfo: focused(),
       homeDir: effHome,
     });
+    if (agreed) captured.candidates = captured.candidates.filter((c) => agreed.has(c.address));
 
     if (!captured.candidates.length) {
       notify({
@@ -1714,6 +1717,22 @@ export default class SessionManager extends View {
         level: "info",
         timeout: 2400,
       });
+      return;
+    }
+
+    if (!agreed) {
+      cacheState.suspendBusy.set(m, { phase: "checking", done: 0, total: 0 });
+      this.bumpSuspendRev();
+      cx.notify();
+      const drafts = await Promise.all(captured.candidates.map((c) => draftState(hc, c.address, (ms) => cx.sleep(ms))));
+      this.suspendModal = {
+        machine: m,
+        candidates: captured.candidates,
+        unsent: drafts.filter((d) => d === "draft").length,
+        unread: drafts.filter((d) => d === "unread").length,
+      };
+      // Keys go to this panel now, not to the agent the person was typing to.
+      this.handle.focus();
       return;
     }
 
@@ -2809,11 +2828,13 @@ export default class SessionManager extends View {
     const suspendTooltip = suspendBtn.mode === "busy"
       ? (machineSuspendBusy?.phase === "resuming"
         ? `正在分批恢复挂起的 Agent（${machineSuspendBusy.done}/${machineSuspendBusy.total}）…`
+        : machineSuspendBusy?.phase === "checking"
+        ? "正在检查各个 Agent 有没有没发送的内容…"
         : `正在优雅终止并挂起当前设备全部 ${machineSuspendBusy?.total || stats.liveTotal} 个 Agent…`)
       : suspendBtn.mode === "resume"
         ? `点击恢复 ${suspendBtn.count} 个挂起 Agent${pendingPreview ? `：${pendingPreview}${suspendBtn.count > 3 ? " …" : ""}` : ""}`
         : suspendBtn.mode === "suspend"
-          ? `点击一键挂起当前设备全部 ${stats.liveTotal} 个运行中 Agent（强制中断并释放进程，完整保留 Space/标签页；空白会话自动关闭）`
+          ? `挂起当前设备全部 ${stats.liveTotal} 个运行中 Agent（停止前会先确认；Space 和标签页保留，空白会话会关闭）`
           : "当前设备暂无运行中的 Agent 可挂起";
 
     const pill = (id, label, active, fn, count = null, autoNotify = true) => h_flex().id(id).h(22).px(7).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
@@ -3049,7 +3070,9 @@ export default class SessionManager extends View {
         cx.notify();
       })
       .on_key_down((e, cx) => {
-        if (e.key === "escape") {
+        if (this.suspendModal && (e.key === "escape" || e.key === "enter")) {
+          this.suspendModal = null; cx.stop_propagation(); cx.notify();
+        } else if (e.key === "escape") {
           if (this.renaming) { this.renaming = null; cx.stop_propagation(); cx.notify(); }
           else if (this.projectDeleteModal) { this.projectDeleteModal = null; cx.stop_propagation(); cx.notify(); }
           else if (this.armedDelete) { this.armedDelete = null; cx.stop_propagation(); cx.notify(); }
@@ -3198,6 +3221,41 @@ export default class SessionManager extends View {
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => { guardOverlay(cx); this.deleteSessionsImmediate(m.items, liveMap, cx, { visibleRows: rows, isThreePane, projectCount: m.projectCount, projectDirs: m.projectDirs }); })
                 .child(`确认删除 (${m.items.length})`)))));
+      })
+      .when(Boolean(this.suspendModal), (e) => {
+        const m = this.suspendModal;
+        const guardOverlay = (cx) => { this.overlayClickGuardUntil = Date.now() + 240; cx.stop_propagation(); };
+        const cancel = (cx) => { guardOverlay(cx); this.suspendModal = null; cx.notify(); };
+        const count = m.candidates.length;
+        const now = new Map((terminals() ?? []).map((x) => [x.address ?? x.id, x]));
+        const busy = m.candidates.filter((c) => isTerminalBusy(now.get(c.address))).length;
+        const stops = [
+          `${count} 个 Agent 会停止`,
+          busy && `${busy} 个正在执行任务或等你回复，会被中断`,
+          m.unsent && `${m.unsent} 个有没发送的内容，会丢失`,
+          m.unread && `${m.unread} 个没能读到屏幕，可能也有没发送的内容`,
+        ].filter(Boolean).join("；");
+        const blank = m.candidates.some((c) => !c.preResume?.sessionId);
+        return e.child(div().id("sm-suspend-modal").absolute().inset_0().px(12).flex().items_center().justify_center().bg("#00000038")
+          .on_mouse_down("left", (_e, cx) => cancel(cx))
+          .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+          .child(v_flex().id("sm-suspend-card").w_full().max_w(340).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+            .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+            .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
+            .child(div().text_size(13).font_semibold().text_color(t.foreground).child(`挂起${m.machine ? ` ${m.machine} 上` : "这台电脑上"}的 ${count} 个 Agent？`))
+            .child(div().text_size(11.5).text_color(t.muted).child(`${stops}。`))
+            .child(div().text_size(11.5).text_color(t.muted).child(`Space、标签页和分屏都会保留，之后可以一键恢复。${blank ? "没有对话记录的空白会话会直接关闭。" : ""}`))
+            .child(h_flex().pt(4).gap(8).justify_end()
+              .child(h_flex().id("sm-sus-no").h(26).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).border_1().border_color(t.accent).text_size(11.5).text_color(t.foreground).hover((h) => h.bg(t.hover))
+                .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+                .on_click((_e, cx) => cancel(cx)).child("取消"))
+              .child(h_flex().id("sm-sus-ok").h(26).px(12).items_center().rounded(6).cursor_pointer().bg(t.ansi1).text_size(11.5).font_semibold().text_color(t.background).hover((h) => h.bg(tint(t.ansi1, "dd")))
+                .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
+                .on_click((_e, cx) => {
+                  cancel(cx);
+                  this.toggleSuspendForMachine(m.machine, cx, "suspend", new Set(m.candidates.map((c) => c.address)));
+                })
+                .child(`停止并挂起 (${count})`)))));
       });
   }
 }

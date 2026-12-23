@@ -2790,6 +2790,9 @@ export function resolveSuspendedEntryAction(
 
 export function getSuspendButtonState({ snapshot = null, liveCount = 0, busyPhase = null, progress = null } = {}) {
   const suspendedCount = Array.isArray(snapshot?.entries) ? snapshot.entries.length : 0;
+  if (busyPhase === "checking") {
+    return { mode: "busy", action: "none", label: "检查中…", compactLabel: "…", count: liveCount };
+  }
   if (busyPhase === "suspending") {
     return { mode: "busy", action: "none", label: "挂起中…", compactLabel: "…", count: liveCount };
   }

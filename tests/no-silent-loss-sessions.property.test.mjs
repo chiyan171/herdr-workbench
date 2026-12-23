@@ -26,7 +26,7 @@ const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
 const KIT = url(`
   // An element that keeps what it was given: text, id, handlers and children.
   const el = () => { const n = { on: {}, kids: [], id: "" }; const p = new Proxy(n, { get: (_t, k) => {
-    if (k in n || typeof k === "symbol") return n[k];
+    if (k in n || k === "then" || typeof k === "symbol") return n[k];
     return (...a) => {
       if (k === "id") n.idName = String(a[0]);
       else if (k === "child") n.kids.push(a[0]);
@@ -211,6 +211,9 @@ const DRAFT = `Stub agent\n${RULE}\n❯ half a thought\n${RULE}\n  ? for shortcu
 const read = (stdout) => async () => ({ code: 0, stdout, stderr: "" });
 // Every way the screen can stay unknown: hc fails, hc cannot start, hc never answers, the screen comes back blank.
 const UNREADABLE = { failed: async () => ({ code: 1, stdout: "", stderr: "no such terminal" }), "not started": async () => { throw new Error("hc not found"); }, "no answer": () => new Promise(() => {}), blank: read("\n\n") };
+const find = (node, id) => (node?.idName === id ? node : (node?.kids ?? []).map((k) => find(k, id)).find(Boolean));
+const words = (node) => (typeof node === "string" ? node : (node?.kids ?? []).map(words).join(" "));
+const click = { stop_propagation() {} };
 const asked = () => S.overlays.at(-1)?.props?.confirm;
 const ends = () => S.runs.filter((r) => ["pane.close", "tab.close", "terminal.send_key", "terminal.paste"].includes(r[0]));
 
@@ -295,8 +298,6 @@ test("NL5: a tab or pane is not closed over an agent's unsent text or running wo
   const home = tmpHome();
   try {
     const { default: Tabs } = await import("../overlay/mods/tabs-names/main.js");
-    const find = (node, id) => (node?.idName === id ? node : (node?.kids ?? []).map((k) => find(k, id)).find(Boolean));
-    const click = { stop_propagation() {} };
     const command = (name) => async (view, cx) => { S.waiting.shift()(name); };
     const routes = {
       x: async (view, cx) => find(view.render(cx), "close-tb1").on.on_click(click, cx),
@@ -412,5 +413,84 @@ test("NL6: restart, reconnect and compact do not throw away or send what is in t
       assert.deepEqual([ends(), typed], [[], []]);
       assert.equal(S.notifies.at(-1).level, "warning");
     }
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+// ---- Item: suspending asks first ----
+
+test("NL7: suspending says how many agents stop, are interrupted or lose text, and stops none of them before a yes", posix, async () => {
+  const home = tmpHome();
+  try {
+    const { default: SessionManager } = await import("../overlay/mods/session-manager/main.js");
+    const screens = { t1: EMPTY, t2: DRAFT, t3: EMPTY };
+    let view, cx, sent;
+    const open = async () => {
+      reset(home); twoAgents();
+      S.exec = async () => ({ code: 1, stdout: "", stderr: "" });
+      S.hc = async ([, address]) => ({ code: 0, stdout: screens[address], stderr: "" });
+      cx = makeCx(); view = new SessionManager(); sent = [];
+      view.init({}, cx);
+      await cx.idle();
+      view.sessions = [catalogSession("sess-0001", "/w"), catalogSession("sess-0002", "/w")];
+      view.rebuildPrepared();
+      view.runSuspendWorker = async (action, payload) => { sent.push([action, payload]); return { ok: true, suspendedCount: payload.candidates?.length ?? 0 }; };
+    };
+    const routes = {
+      button: async () => find(view.render(cx), "sm-suspend-toggle").on.on_click(click, cx),
+      "session-manager.suspend": async () => S.waiting.shift()("suspend"),
+      "session-manager.toggle-suspend": async () => S.waiting.shift()("toggle-suspend"),
+    };
+    const ask = async (route) => { await routes[route](); await cx.idle(); return find(view.render(cx), "sm-suspend-card"); };
+    const suspended = () => sent.filter(([a]) => a === "suspend").map(([, p]) => p.candidates.map((c) => c.address));
+
+    for (const route of Object.keys(routes)) {
+      await open();
+      S.D.terminals[0].status = "working";
+      const card = await ask(route);
+      assert.deepEqual(suspended(), [], `${route}: nothing stops before the answer`);
+      const text = words(card);
+      for (const part of [/2 个 Agent 会停止/, /1 个正在执行任务或等你回复/, /1 个有没发送的内容/, /Space、标签页和分屏都会保留.*恢复/]) assert.match(text, part, route);
+      assert.doesNotMatch(text, /没能读到|空白会话/, route);
+      // Enter and Escape are both a no.
+      for (const key of ["enter", "escape"]) {
+        view.render(cx).on.on_key_down({ key }, cx);
+        await cx.idle();
+        assert.equal(find(view.render(cx), "sm-suspend-card"), undefined, key);
+        assert.deepEqual(suspended(), [], key);
+        await ask(route);
+      }
+      // An agent that starts while the question is up was not in it.
+      S.D.spaces[0].tabs.push({ id: "tb3", name: "Third" });
+      S.D.terminals.push(agentTerm("t3", ["claude", "--resume", "sess-0003"]));
+      S.D.panes.push({ ...S.D.panes[0], pane: "p3", tab: "tb3", terminal: "t3" });
+      find(view.render(cx), "sm-sus-ok").on.on_click(click, cx);
+      await cx.idle();
+      assert.deepEqual(suspended(), [["t1", "t2"]], route);
+    }
+
+    // Counts that are zero are left out, and a screen nobody could read is said.
+    await open();
+    S.hc = read(EMPTY);
+    assert.doesNotMatch(words(await ask("button")), /正在执行|没发送|没能读到/);
+    await open();
+    S.hc = UNREADABLE.failed;
+    S.D.terminals.forEach((t) => { t.foreground.argv = ["claude"]; });
+    view.sessions = []; view.rebuildPrepared();
+    assert.match(words(await ask("button")), /2 个没能读到屏幕.*没有对话记录的空白会话会直接关闭/);
+
+    // Resuming goes ahead without a question.
+    await open();
+    S.D.terminals = S.D.terminals.map((t) => shellTerm(t.address));
+    writeJson(path.join(S.appHome, "data/session-manager/suspended.json"), { version: 2, byMachine: { "": { suspendedAt: 1, entries: [{ address: "t1", pane: "p1", tab: "tb1", space: "s1", agent: "claude", cwd: "/w", sessionId: "sess-0001", resumeArgv: ["claude", "--resume", "sess-0001"], resumeCommand: "claude --resume sess-0001" }] } } });
+    // A module of its own, because the list is read from disk once.
+    const { default: Fresh } = await import("../overlay/mods/session-manager/main.js?resume");
+    S.waiting.length = 0;
+    cx = makeCx(); view = new Fresh();
+    view.init({}, cx);
+    view.runSuspendWorker = async (action, payload) => { sent.push([action, payload]); return { ok: true, results: [] }; };
+    await cx.idle();
+    await routes["session-manager.toggle-suspend"]();
+    await cx.idle();
+    assert.deepEqual(sent.filter(([a]) => a === "send-batch").map(([, p]) => p.items.map((i) => i.address)), [["t1"]]);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
