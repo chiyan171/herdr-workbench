@@ -31,7 +31,7 @@ import {
   parseResumeFromArgv,
   parseResumeFromScreen,
   shellJoin,
-  SUSPEND_STORE_VERSION,
+  SKIP_PERMISSIONS,
 } from "./core.js";
 
 const execFileAsync = promisify(execFile);
@@ -657,6 +657,11 @@ export async function runSuspendAction({
     }
     if (!resolved) {
       resolved = matchStrictSessionFallback(sessionsHint, cand, usedSessionIds);
+    }
+    // Only the live process knows the person started it with this flag: the catalog and the exit screen do not carry it.
+    if (resolved?.argv?.[0] === "claude" && !resolved.argv.includes(SKIP_PERMISSIONS) && cand.fgArgv?.includes(SKIP_PERMISSIONS)) {
+      const argv = ["claude", SKIP_PERMISSIONS, ...resolved.argv.slice(1)];
+      resolved = { ...resolved, argv, command: shellJoin(argv) };
     }
 
     if (resolved && resolved.command && resolved.sessionId) {

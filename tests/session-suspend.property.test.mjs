@@ -554,7 +554,7 @@ process.exit(0);
 test("SS7: normalizeSuspendStore & sanitizeHcEnv are resilient to adversarial/corrupt inputs", () => {
   for (const bad of [null, undefined, "", 42, [], { byMachine: null }, { byMachine: { "": { entries: [null, {}, { resumeCommand: "" }] } } }]) {
     const norm = normalizeSuspendStore(bad);
-    assert.deepEqual(norm, { version: 1, byMachine: {} });
+    assert.deepEqual(norm, { version: 2, byMachine: {} });
   }
   const clean = sanitizeHcEnv({ PATH: "/usr/bin", HC_TERMINAL_ID: "t1", HC_SCOPE: "s1", HC_TERMINAL_SOCKET: "/tmp/a.sock", HOME: "/home/testuser" });
   assert.equal(clean.HC_TERMINAL_ID, undefined);

@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildShellResumeArgv, cleanSessionTitle, collectCandidateTitles, inferAgentFromTerminal, isDirMatch, isLiveBackAtShell, isShellWrappedTerminal, isTerminalBusy,
   liveSessionKey, matchStrictSessionFallback, normalizeDir, normalizeMachine, normalizeResumeArgv, parseResumeFromArgv, parseResumeFromScreen, prepareSessions,
-  isAutomatedHelperPrompt, isConfirmedShell, isScheduledSession, reconcileLiveTerminals, sessionItemKey,
+  isAutomatedHelperPrompt, isConfirmedShell, isScheduledSession, reconcileLiveTerminals, sessionItemKey, SUSPEND_STORE_VERSION, withoutSkipPermissions,
 } from "./core.js";
 import {
   buildShellRestartCommand, detectBrandNewEmptyAgent, detectTargetShell, detectUnsentDraftHeuristic,
@@ -53,7 +53,9 @@ function findSuspendedEntry(dataDir, { machine = "", agent = "", id = "" }) {
   const raw = readJsonSafe(suspendedPath(dataDir), null);
   const entries = raw?.byMachine?.[m]?.entries;
   if (!Array.isArray(entries)) return null;
-  return entries.find((e) => String(e?.sessionId || "") === sid && String(e?.agent || "").toLowerCase() === normAgent) ?? null;
+  const entry = entries.find((e) => String(e?.sessionId || "") === sid && String(e?.agent || "").toLowerCase() === normAgent);
+  if (!entry) return null;
+  return Number(raw.version) >= SUSPEND_STORE_VERSION ? entry : { ...entry, resumeArgv: withoutSkipPermissions(entry.resumeArgv) };
 }
 
 function removeSuspendedEntry(dataDir, { machine = "", agent = "", id = "" }) {
@@ -357,13 +359,13 @@ export function buildCatalog({
 
 function loadSessions(dataDir, machines) {
   const local = readJsonSafe(path.join(dataDir, "cache.json"), null);
-  const sessions = (Array.isArray(local?.sessions) ? local.sessions : []).map((s) => ({ ...s, machine: "" }));
+  const sessions = (Array.isArray(local?.sessions) ? local.sessions : []).map((s) => ({ ...s, machine: "", resume_command: withoutSkipPermissions(s.resume_command) }));
   const remoteHomes = {};
   for (const m of machines) {
     const raw = readJsonSafe(remotePath(dataDir, m), null);
     if (!Array.isArray(raw?.sessions)) continue;
     if (raw.homeDir) remoteHomes[m] = raw.homeDir;
-    for (const s of raw.sessions) sessions.push({ ...s, machine: m });
+    for (const s of raw.sessions) sessions.push({ ...s, machine: m, resume_command: withoutSkipPermissions(s.resume_command) });
   }
   return { sessions, remoteHomes };
 }
@@ -439,7 +441,7 @@ export async function runOpen({ dataDir, payload = {}, homeDir = os.homedir(), h
     // Fallback for recently-closed sessions recorded in space-homes.json before remote cache caught up.
     const h = cleanState(readJsonSafe(statePath(dataDir), null)).homes[payload.key];
     if (h?.id && h?.agent) {
-      const cmd = h.agent === "claude" ? ["claude", "--dangerously-skip-permissions", "--resume", h.id]
+      const cmd = h.agent === "claude" ? ["claude", "--resume", h.id]
         : h.agent === "antigravity" ? ["agy", "--conversation", h.id]
         : h.agent === "codex" ? ["codex", "--no-daemon", "resume", h.id]
         : h.agent === "opencode" ? ["opencode", h.dir || homeDir, "--session", h.id]
@@ -449,7 +451,8 @@ export async function runOpen({ dataDir, payload = {}, homeDir = os.homedir(), h
     }
   }
   if (!s) return { ok: false, reason: "找不到这个会话的记录，它可能已被删除" };
-  const argv = normalizeResumeArgv(s.resume_command);
+  const suspEntry = findSuspendedEntry(dataDir, { machine, agent: s.agent, id: String(s.id) });
+  const argv = normalizeResumeArgv(suspEntry?.resumeArgv?.length ? suspEntry.resumeArgv : s.resume_command);
   if (!argv.length) return { ok: false, reason: "这个会话没有可用的恢复命令" };
   const env = buildSafeEnv(homeDir);
   const activeRunner = runner || makeHcRunner({ hcBin, env, mockBinDir, homeDir });
@@ -469,7 +472,6 @@ export async function runOpen({ dataDir, payload = {}, homeDir = os.homedir(), h
 
   // In-place shell resume: ONLY for active suspended slots (`suspended.json`) or when caller explicitly provides a target shell address.
   // Regular closed sessions have already closed their old tab, so they go straight to a clean single `tab.new`.
-  const suspEntry = findSuspendedEntry(dataDir, { machine, agent: s.agent, id: String(s.id) });
   const inPlaceAddr = payload.address || suspEntry?.address || "";
   if (inPlaceAddr) {
     const info = await hcGet(inPlaceAddr);

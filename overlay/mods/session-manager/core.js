@@ -2061,7 +2061,8 @@ export function planRemoteMachineSync({
 // Manual Agent Suspend / Resume (per-machine scope-preserving snapshot engine)
 // ---------------------------------------------------------------------------
 
-export const SUSPEND_STORE_VERSION = 1;
+// 2: `--dangerously-skip-permissions` in an entry comes from the process that was suspended.
+export const SUSPEND_STORE_VERSION = 2;
 
 export function isShellWrappedTerminal(term) {
   if (!term || (term.state && term.state !== "live")) return false;
@@ -2092,6 +2093,13 @@ export function stripAnsiCodes(text) {
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
     .replace(/\x1b[@-Z\\-_]/g, "")
     .replace(/\r/g, "");
+}
+
+export const SKIP_PERMISSIONS = "--dangerously-skip-permissions";
+
+// Session catalogs, and suspend queues before version 2, were saved with this flag on every Claude session.
+export function withoutSkipPermissions(argv) {
+  return Array.isArray(argv) ? argv.filter((a) => a !== SKIP_PERMISSIONS) : argv;
 }
 
 export function normalizeResumeArgv(rawArgv) {
@@ -2476,6 +2484,7 @@ export function collectSuspendCandidates({
 export function normalizeSuspendStore(raw) {
   const out = { version: SUSPEND_STORE_VERSION, byMachine: {} };
   if (!raw || typeof raw !== "object") return out;
+  const flagTrusted = Number(raw.version) >= SUSPEND_STORE_VERSION;
   const src = raw.byMachine && typeof raw.byMachine === "object" ? raw.byMachine : {};
   for (const [k, snap] of Object.entries(src)) {
     if (!snap || typeof snap !== "object" || !Array.isArray(snap.entries)) continue;
@@ -2483,8 +2492,10 @@ export function normalizeSuspendStore(raw) {
     const entries = snap.entries
       .filter((e) => e && typeof e === "object" && (String(e.resumeCommand || "").trim() || (Array.isArray(e.resumeArgv) && e.resumeArgv.length > 0)))
       .map((e) => {
-        const resumeArgv = normalizeResumeArgv(e.resumeArgv);
-        const resumeCommand = String(e.resumeCommand || "").trim() || shellJoin(resumeArgv);
+        const savedArgv = normalizeResumeArgv(e.resumeArgv);
+        const savedCommand = String(e.resumeCommand || "").trim() || shellJoin(savedArgv);
+        const resumeArgv = flagTrusted ? savedArgv : withoutSkipPermissions(savedArgv);
+        const resumeCommand = flagTrusted ? savedCommand : savedCommand.replace(` ${SKIP_PERMISSIONS}`, "");
         const sessionId = String(e.sessionId || extractSessionIdFromResumeArgv(resumeArgv) || "");
         return {
           address: String(e.address || ""),

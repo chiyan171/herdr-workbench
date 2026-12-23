@@ -595,7 +595,7 @@ def scan_claude(home_dir, machine):
                 "is_subagent": False if is_sched else is_sub,
                 "is_empty": bool(not best_db and not fb),
                 "forked_from": None,
-                "resume_command": ["claude", "--dangerously-skip-permissions", "--resume", sid],
+                "resume_command": ["claude", "--resume", sid],
             })
     return out
 

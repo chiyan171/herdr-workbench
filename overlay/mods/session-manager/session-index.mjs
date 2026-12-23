@@ -29,7 +29,7 @@ import {
 const HOME = os.homedir();
 const CLAUDE_PARSER_VER = 6;
 const PI_PARSER_VER = 1;
-const INDEX_PARSER_VER = 6;
+const INDEX_PARSER_VER = 7;
 let sqliteMod = null;
 async function getSqlite() {
   if (sqliteMod !== null) return sqliteMod;
@@ -680,7 +680,7 @@ function readClaudeIncremental(homeDir, prevClaudeCache = {}, scheduledIds = nul
         is_subagent: isScheduled ? false : isSub,
         is_empty: isEmpty,
         forked_from: null,
-        resume_command: ["claude", "--dangerously-skip-permissions", "--resume", id],
+        resume_command: ["claude", "--resume", id],
       });
     }
   }

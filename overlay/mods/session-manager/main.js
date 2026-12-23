@@ -21,12 +21,13 @@ import {
   mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine, normalizeSuspendStore,
   partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, planSuspendRestoreBatches, prepareSessions, pruneStaleRemoteInFlight,
   parseResumeFromArgv, projectLabel, reconcileLiveTerminals, recordSessionOrigin, resolveActiveProjectDir, resolveHeaderSyncState, resolveRestoreTarget,
-  resolveSessionOriginView, resolveSessionTitle, resolveSuspendedEntryAction, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey,
+  resolveSessionOriginView, resolveSessionTitle, resolveSuspendedEntryAction, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey, withoutSkipPermissions,
 } from "./core.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
-const CACHE_KEY = "__herdrSessionManagerCache";
+// 2: a reload into this version drops commands an older one kept in memory.
+const CACHE_KEY = "__herdrSessionManagerCache2";
 const DETAIL_CACHE_KEY = "__herdrSessionDetailCache";
 const DETAIL_CACHE_MAX = 256;
 const SWR_COOLDOWN_MS = 15000;
@@ -501,7 +502,7 @@ export default class SessionManager extends View {
       try {
         const rawR = JSON.parse(await readFile(remoteCachePath(name), "utf8"));
         if (Array.isArray(rawR?.sessions)) {
-          cacheState.byMachine.set(name, rawR.sessions.map((s) => ({ ...s, machine: name })));
+          cacheState.byMachine.set(name, rawR.sessions.map((s) => ({ ...s, machine: name, resume_command: withoutSkipPermissions(s.resume_command) })));
           if (rawR.homeDir) cacheState.remoteHomes.set(name, rawR.homeDir);
           hydrated = true;
         }
@@ -768,7 +769,7 @@ export default class SessionManager extends View {
         try {
           const raw = JSON.parse(await readFile(cachePath(), "utf8"));
           if (Array.isArray(raw?.sessions) && raw.sessions.length) {
-            cacheState.byMachine.set("", raw.sessions.map((s) => ({ ...s, machine: normalizeMachine(s.machine) })));
+            cacheState.byMachine.set("", raw.sessions.map((s) => ({ ...s, machine: normalizeMachine(s.machine), resume_command: withoutSkipPermissions(s.resume_command) })));
             cacheState.ts = Number(raw.ts) || Date.now();
             cacheState.source = raw.source || "cache";
             hydrated = true;
