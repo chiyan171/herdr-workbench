@@ -1,0 +1,36 @@
+# Herdr Workbench verification map
+
+How to reach and prove each user-facing feature. Read the matching file before driving.
+
+## Baseline preconditions
+
+- `node $V up` has returned and `node $V doctor` shows no `FAIL`.
+- `V`, the seed data and the evidence folder are described in [SKILL.md](../SKILL.md).
+- `D=~/.cache/wb-verify/run/home/demo` is the fixture repo.
+- Never drive a window that this run did not start.
+
+## Driving conventions
+
+- Start each recipe from a fresh `up` unless it says otherwise. Edited files and stopped agents carry over.
+- Steps that begin with `click` need an unlocked screen. If it is locked, report them as not run.
+- Panels open in a tab with `ctrl-cmd-<letter>` and in the right dock with `cmd-shift-<letter>`. The two layouts differ, so say which one you drove. These keys are toggles: pressed on the panel that is showing, they close it.
+- After `restart` the last tab is showing again, so go straight to `see`.
+
+## Proof and skip reporting
+
+- Name the feature ID and the entry point with every screenshot.
+- A step reached with `do` proves the action, not its button. Say so.
+- Report a path you could not reach with the command you tried and what was missing.
+
+## Feature entry contract
+
+One H1 and a paragraph, then `Sub-features`, `How to get to it (user POV)`, `Driving it with verify.mjs`, `Gotchas`. A line marked **Not driven yet** was written from the code and the screen and has never been run; remove the mark once it passes.
+
+## Features
+
+- [Open, edit and save a file](edit-file.md)
+- [Sessions: running, suspend, close](sessions.md)
+- [Prompt library](prompts.md)
+- [Commit from the Git panel](git-commit.md)
+
+Not mapped: Scheduler, Browser annotator, document previews, project search, pull requests, Quick Actions, Hopback, SSH machines.

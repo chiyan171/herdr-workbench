@@ -1,0 +1,46 @@
+// Stands in for Claude Code in the test window. Compiled, not a script, because the mods identify an agent by its
+// process name. It reports status the way agents do (OSC 7501), echoes what it is sent and works 6 s per message.
+// ctrl+c stops the work, and quits when idle. Every event goes to $HOME/stub-agent.log.
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t stop;
+static void on_int(int s) { (void)s; stop = 1; }
+
+static void note(const char *what, const char *text) {
+  char path[1024], at[16];
+  time_t now = time(NULL);
+  snprintf(path, sizeof path, "%s/stub-agent.log", getenv("HOME"));
+  strftime(at, sizeof at, "%T", localtime(&now));
+  FILE *f = fopen(path, "a");
+  if (f) { fprintf(f, "%s pid=%d %s %s\n", at, getpid(), what, text); fclose(f); }
+}
+static void state(const char *s) { printf("\033]7501;state=%s:app=claude-code\033\\", s); fflush(stdout); }
+static void box(void) { printf("\n────────────────────────────\n❯ "); fflush(stdout); }
+
+int main(int argc, char **argv) {
+  char line[4096], args[1024] = "";
+  for (int i = 1; i < argc; i++) { strlcat(args, argv[i], sizeof args); strlcat(args, " ", sizeof args); }
+  struct sigaction sa = { .sa_handler = on_int }; // no SA_RESTART: ctrl+c must end the read
+  sigaction(SIGINT, &sa, NULL);
+  note("start", args);
+  // `claude -p` answers once and leaves: the Git panel asks for a commit message this way.
+  for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-p") || !strcmp(argv[i], "--print")) { usleep(1500000); puts("feat: message from the stub"); return 0; }
+  printf("\033]0;✳ Claude Code\007Stub agent\n");
+  state("idle"); box();
+  for (;;) {
+    stop = 0;
+    if (!fgets(line, sizeof line, stdin)) { note("exit", stop ? "ctrl+c" : "eof"); return 0; }
+    line[strcspn(line, "\n")] = 0;
+    if (!*line) { box(); continue; }
+    note("got", line);
+    state("working"); printf("⏺ working on: %s\n", line); fflush(stdout);
+    for (int i = 0; i < 60 && !stop; i++) usleep(100000);
+    if (stop) note("interrupted", line);
+    printf(stop ? "⏺ interrupted\n" : "⏺ done\n"); state("idle"); box();
+  }
+}
