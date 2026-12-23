@@ -628,7 +628,7 @@ export class SpaceSessions {
     const shown = names.hidden() ? alias.label(title, a.program?.name) : title;
     const copy = keepShell ? CONFIRM_SHELL : CONFIRM_CLOSE;
     openOverlay({ mod: "spaces-sidebar", kind: "dialog", width: 440, height: 192, props: { confirm: {
-      key: CLOSE_KEY,
+      key: CLOSE_KEY, danger: true,
       title: keepShell ? `将「${shown}」退回到 Shell？` : `关闭会话「${shown}」？`,
       detail: copy[why] ?? "",
       button: keepShell ? "退回到 Shell" : "关闭会话",

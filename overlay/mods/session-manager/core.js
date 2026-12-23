@@ -1612,10 +1612,11 @@ function matchesSession(s, tokens, homeDir) {
 
 export function buildSessionRows({
   sessions = [],
+  trashed = [],
   liveIds = null,
-  scope = "project",      // "project" | "all"
+  scope = "project",      // "project" | "all" | "archived" | "trash"
   projectDir = "",
-  selectedProject = null, // wide-mode left sidebar selection: null | "__ALL__" | "__LIVE__" | "__PINNED__" | "__CURRENT__" | "<dir>"
+  selectedProject = null, // wide-mode left sidebar selection: null | "__ALL__" | "__LIVE__" | "__PINNED__" | "__CURRENT__" | "__TRASH__" | "<dir>"
   selectedMachine = "__ALL__", // "__ALL__" | "" (local) | "<remote-machine>"
   agentFilter = null,
   onlyLive = false,
@@ -1689,9 +1690,14 @@ export function buildSessionRows({
     if (s.pinned) pinnedTotal++;
   }
 
+  const trash = trashed.filter((s) => machineFilter === "__ALL__" || normalizeMachine(s.machine) === machineFilter);
+  const viewingTrash = selectedProject ? selectedProject === "__TRASH__" : scope === "trash";
+
   // First narrow by project / smart bucket (so agent facets reflect current project/bucket!)
   let scoped = visiblePool;
-  if (selectedProject === "__ARCHIVED__") {
+  if (viewingTrash) {
+    scoped = trash;
+  } else if (selectedProject === "__ARCHIVED__") {
     scoped = archivedPool;
   } else if (selectedProject && selectedProject !== "__ALL__") {
     if (selectedProject === "__LIVE__") scoped = visiblePool.filter((s) => isLiveInSet(liveSet, s));
@@ -1709,6 +1715,7 @@ export function buildSessionRows({
 
   const filtered = scoped.filter((s) => {
     if (agentFilter && s.agent !== agentFilter) return false;
+    if (viewingTrash) return matchesSession(s, tokens, homeDir);
     if (onlyLive && !isLiveInSet(liveSet, s)) return false;
     if (onlyPinned && !s.pinned) return false;
     return matchesSession(s, tokens, homeDir);
@@ -1726,7 +1733,10 @@ export function buildSessionRows({
   const rows = [];
   const useProjectGroups = !selectedProject && scope === "by-project";
 
-  if (useProjectGroups) {
+  if (viewingTrash) {
+    filtered.sort((a, b) => b.deleted_at - a.deleted_at);
+    for (const s of filtered) rows.push({ type: "trash", key: `trash:${sessionItemKey(s)}`, session: s });
+  } else if (useProjectGroups) {
     const byDir = new Map();
     for (const s of sorted) {
       const dir = normalizeDir(s.directory) || "(Unknown)";
@@ -1811,6 +1821,7 @@ export function buildSessionRows({
       liveTotal,
       pinnedTotal,
       archivedTotal,
+      trashTotal: trash.length,
       emptyTotal,
       subagentTotal,
       scheduledTotal,
@@ -1864,15 +1875,6 @@ export function mergeUndoState(prevUndo, nextUndo) {
     mergedItems.push(s);
   }
 
-  const seenTrash = new Set();
-  const mergedTrash = [];
-  for (const tf of [...(prevUndo.movedTrashFiles || []), ...(nextUndo.movedTrashFiles || [])]) {
-    const k = tf?.to || `${tf?.from || ""}`;
-    if (!k || seenTrash.has(k)) continue;
-    seenTrash.add(k);
-    mergedTrash.push(tf);
-  }
-
   const projectCount = (prevUndo.projectCount || 0) + (nextUndo.projectCount || 0);
   const skippedLiveCount = (prevUndo.skippedLiveCount || 0) + (nextUndo.skippedLiveCount || 0);
   const label = nextUndo.kind === "archive"
@@ -1884,7 +1886,6 @@ export function mergeUndoState(prevUndo, nextUndo) {
   return {
     kind: nextUndo.kind,
     items: mergedItems,
-    movedTrashFiles: mergedTrash,
     projectCount,
     skippedLiveCount,
     label,

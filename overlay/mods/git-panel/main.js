@@ -3038,7 +3038,7 @@ export default class GitPanel extends View {
                 this.openConfirm({
                   title: `Abort ${this.state}?`,
                   detail: `确定中止当前正在进行的 ${this.state} 操作并回退工作区状态吗？`,
-                  button: `Abort ${this.state}`,
+                  button: `Abort ${this.state}`, danger: true,
                   request: { op: "state-abort", state: this.state },
                 });
               }).child("Abort")))));

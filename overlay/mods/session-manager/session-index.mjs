@@ -14,7 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { pruneTrashDir } from "./session-ops.mjs";
+import { pruneTrashDir, trashedClaudeOrigin } from "./session-ops.mjs";
 import {
   applySessionOverrides,
   cleanSessionTitle,
@@ -24,12 +24,13 @@ import {
   isEphemeralDir,
   isScheduledSession,
   isSlashControlCommand,
+  sessionItemKey,
 } from "./core.js";
 
 const HOME = os.homedir();
 const CLAUDE_PARSER_VER = 6;
 const PI_PARSER_VER = 1;
-const INDEX_PARSER_VER = 7;
+const INDEX_PARSER_VER = 8;
 let sqliteMod = null;
 async function getSqlite() {
   if (sqliteMod !== null) return sqliteMod;
@@ -63,6 +64,7 @@ export function computeSourceFingerprint(homeDir = HOME, appHomeDir = "") {
   if (appHomeDir) {
     parts.push(statKey(path.join(appHomeDir, "data/session-manager/suspended.json")));
     parts.push(statKey(path.join(appHomeDir, "data/session-manager/overrides.json")));
+    parts.push(statKey(path.join(appHomeDir, "data/session-manager/trash")));
     parts.push(statKey(path.join(appHomeDir, "data/scheduler/jobs.json")));
     parts.push(statKey(path.join(appHomeDir, "data/scheduler/runs")));
   }
@@ -610,14 +612,14 @@ function parseClaudeJsonl(fullPath, size, histEntry) {
   }
 }
 
-function readClaudeIncremental(homeDir, prevClaudeCache = {}, scheduledIds = null) {
-  const claudeDir = path.join(homeDir, ".claude/projects");
+// A folder in the trash holds transcripts the way a project folder does.
+function readClaudeIncremental(homeDir, prevClaudeCache = {}, scheduledIds = null, claudeDir = path.join(homeDir, ".claude/projects"), histMap = null) {
   const nextCache = {};
   const subIds = new Set();
   const sessions = [];
   if (!fs.existsSync(claudeDir)) return { sessions, subIds, nextCache };
 
-  const histMap = readClaudeHistoryMap(homeDir);
+  histMap ??= readClaudeHistoryMap(homeDir);
   let projDirs = [];
   try { projDirs = fs.readdirSync(claudeDir, { withFileTypes: true }); } catch { return { sessions, subIds, nextCache }; }
   for (let i = 0; i < projDirs.length; i++) {
@@ -684,7 +686,7 @@ function readClaudeIncremental(homeDir, prevClaudeCache = {}, scheduledIds = nul
       });
     }
   }
-  return { sessions, subIds, nextCache };
+  return { sessions, subIds, nextCache, histMap };
 }
 
 function extractPiMetaFromLines(text) {
@@ -836,6 +838,27 @@ export async function detectSubagentIds(homeDir = HOME, metaPath = "") {
   return subIds;
 }
 
+/** The deleted sessions that can still be restored, as they will be once they are back. */
+function listTrashed(rows, overrides, trashBase, homeDir) {
+  const out = new Map();
+  for (const s of rows) {
+    const k = sessionItemKey(s), at = overrides?.deleted?.[k];
+    if (!at) continue;
+    const meta = overrides.deletedMeta?.[k] ?? {};
+    let source_path = s.source_path;
+    if (source_path.startsWith(trashBase + path.sep)) {
+      if (path.basename(path.dirname(source_path)) !== String(at)) continue;
+      source_path = trashedClaudeOrigin({ homeDir, id: s.id, directory: s.directory, meta });
+      if (!source_path) continue;
+    }
+    const { sessions: [row] } = applySessionOverrides([{ ...s, source_path, archived: false, hidden: false, deleted_at: at }], {
+      titles: { [k]: meta.title }, archived: { [k]: meta.archived }, pinned: meta.pinned == null ? {} : { [k]: meta.pinned },
+    }, { includeArchived: true });
+    out.set(k, row);
+  }
+  return [...out.values()];
+}
+
 export async function collectSessions({
   limit = 2000,
   includeHidden = false,
@@ -906,6 +929,9 @@ export async function collectSessions({
   if (appHomeDir) {
     try { overrides = JSON.parse(fs.readFileSync(path.join(appHomeDir, "data/session-manager/overrides.json"), "utf8")); } catch {}
   }
+  const trashBase = path.join(appHomeDir, "data/session-manager/trash");
+  const trash = appHomeDir ? readClaudeIncremental(homeDir, prevMeta?.claudeFiles || {}, scheduledIds, trashBase, claude.histMap) : { sessions: [], nextCache: {} };
+  const trashed = listTrashed([...byKey.values(), ...trash.sessions], overrides, trashBase, homeDir);
   const { sessions: overridden, archivedCount } = applySessionOverrides([...byKey.values()], overrides, { includeArchived: true });
   overridden.sort((a, b) => (Date.parse(b.timestamp || "") || 0) - (Date.parse(a.timestamp || "") || 0));
   const sessions = overridden.slice(0, max);
@@ -914,12 +940,12 @@ export async function collectSessions({
     try {
       fs.mkdirSync(path.dirname(metaPath), { recursive: true });
       const tmpMeta = `${metaPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
-      fs.writeFileSync(tmpMeta, JSON.stringify({ v: 2, parserVer: INDEX_PARSER_VER, fp, includeHidden: Boolean(includeHidden), claudeFiles: claude.nextCache, piFiles: pi.nextCache }), "utf8");
+      fs.writeFileSync(tmpMeta, JSON.stringify({ v: 2, parserVer: INDEX_PARSER_VER, fp, includeHidden: Boolean(includeHidden), claudeFiles: { ...claude.nextCache, ...trash.nextCache }, piFiles: pi.nextCache }), "utf8");
       fs.renameSync(tmpMeta, metaPath);
     } catch {}
   }
 
-  return { v: 2, ts: Date.now(), source: "sqlite-direct", archivedCount, sessions };
+  return { v: 2, ts: Date.now(), source: "sqlite-direct", archivedCount, sessions, trashed };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

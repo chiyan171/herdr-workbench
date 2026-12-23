@@ -197,7 +197,7 @@ export default class Tabs extends View {
     const tab = spaces().flatMap((s) => s.tabs ?? []).find((x) => x.id === dec.tabId) ?? { name: "" };
     const name = shared("names.hidden") === true ? alias.label(label(tab, lead), lead.program?.name) : label(tab, lead);
     openOverlay({ mod: "spaces-sidebar", kind: "dialog", width: 440, height: 170 + 24 * said.length, props: { confirm: {
-      key: tabTools.SAFE_CLOSE_KEY,
+      key: tabTools.SAFE_CLOSE_KEY, danger: true,
       title: `关闭${dec.kind === "pane" ? "窗格" : "标签页"}「${name}」？`,
       detail: `${said.map((k) => `${held.length > 1 ? `${why.filter((w) => w === k).length} 个 ` : ""}Agent ${CLOSE_WHY[k]}`).join("；")}。对话之后可从历史恢复。`,
       button: "关闭",

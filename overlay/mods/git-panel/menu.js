@@ -155,7 +155,7 @@ function rows(m) {
         act: confirm({
           title: `Force delete “${m.name}”?`,
           detail: "Deletes this local branch even if it has unmerged commits. Nothing on a remote is touched.",
-          button: "Force Delete",
+          button: "Force Delete", danger: true,
           request: { ...at, op: "branch-force-delete", name: m.name, expect: { refs: tip } },
         }),
       });
@@ -178,7 +178,7 @@ function rows(m) {
       act: confirm({
         title: `Delete remote branch “${m.name}”?`,
         detail: `Runs git push ${m.remote} --delete ${m.short}. This removes the branch on the remote server.`,
-        button: "Delete Remote",
+        button: "Delete Remote", danger: true,
         request: { ...at, op: "remote-delete", remote: m.remote, branch: m.short },
       }),
     });
@@ -194,7 +194,7 @@ function rows(m) {
       act: confirm({
         title: `Delete the tag “${m.name}”?`,
         detail: "It is deleted here only: a tag already pushed stays on the remote.",
-        button: "Delete Tag",
+        button: "Delete Tag", danger: true,
         request: { ...at, op: "tag-delete", name: m.name, expect: { refs: [[`refs/tags/${m.name}^{commit}`, m.sha]] } },
       }),
     });
@@ -209,7 +209,7 @@ function rows(m) {
       act: confirm({
         title: "Drop this stash?",
         detail: `“${m.subject || m.ref}” is deleted without being applied. This can't be undone from here.`,
-        button: "Drop Stash",
+        button: "Drop Stash", danger: true,
         request: { ...at, op: "stash-drop", ref: m.ref, expect: same },
       }),
     });
@@ -289,7 +289,7 @@ function rows(m) {
           act: confirm({
             title: `移除 Worktree “${m.name}”?`,
             detail: `将删除目录 ${m.path} 及其 worktree 注册信息（若有未提交更改会被 Git 拒绝，保障安全）。`,
-            button: "移除 Worktree",
+            button: "移除 Worktree", danger: true,
             request: { ...at, op: "worktree-remove", path: m.path, force: false },
           }),
         });
@@ -298,7 +298,7 @@ function rows(m) {
           act: confirm({
             title: `强制移除 Worktree “${m.name}”?`,
             detail: `即使 ${m.path} 中存在未提交更改也将被彻底移除，不可撤销。`,
-            button: "强制移除",
+            button: "强制移除", danger: true,
             request: { ...at, op: "worktree-remove", path: m.path, force: true },
           }),
         });

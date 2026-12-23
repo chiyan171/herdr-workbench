@@ -429,8 +429,8 @@ export function cleanWorkbenchMetadataForSession(dataDir, { machine = "", agent,
       const cached = readJson(cachePath, null);
       if (cached && typeof cached === "object") {
         cached.ts = 0;
-        if (Array.isArray(cached.sessions)) {
-          cached.sessions = cached.sessions.filter((s) => !(String(s?.id || "") === id && String(s?.agent || "").toLowerCase() === normAgent));
+        for (const list of ["sessions", "trashed"]) {
+          if (Array.isArray(cached[list])) cached[list] = cached[list].filter((s) => !(String(s?.id || "") === id && String(s?.agent || "").toLowerCase() === normAgent));
         }
         writeJsonAtomic(cachePath, cached);
       }
@@ -718,18 +718,23 @@ export function pruneTrashDir(trashBase, {
   return { removedDirs, freedBytes, remainingBytes: Math.max(0, total) };
 }
 
-function moveToTrash(srcPath, trashBatchDir) {
-  if (!srcPath || !fs.existsSync(srcPath)) return null;
+// Never over a file that is already there.
+function moveFile(from, to) {
+  if (!fs.existsSync(from) || fs.existsSync(to)) return false;
   try {
-    fs.mkdirSync(trashBatchDir, { recursive: true });
-    const base = path.basename(srcPath);
-    let dst = path.join(trashBatchDir, base);
-    if (fs.existsSync(dst)) dst = path.join(trashBatchDir, `${Date.now()}-${base}`);
-    fs.renameSync(srcPath, dst);
-    return { from: srcPath, to: dst };
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.renameSync(from, to);
+    return true;
   } catch {
-    return null;
+    return false;
   }
+}
+
+/** Where a deleted Claude session's file belongs. Older deletes did not note it; Claude names the folder after the directory. */
+export function trashedClaudeOrigin({ homeDir, id, directory, meta }) {
+  if (meta?.from) return meta.from;
+  const projectDir = path.join(homeDir, ".claude/projects", String(directory ?? "").replace(/[^A-Za-z0-9]/g, "-"));
+  return directory && fs.existsSync(projectDir) ? path.join(projectDir, `${id}.jsonl`) : "";
 }
 
 export async function applySessionOp({
@@ -754,6 +759,7 @@ export async function applySessionOp({
   const trashBase = payload.trashDir || path.join(path.dirname(overridesPath), "trash");
   const trashBatchDir = path.join(trashBase, String(now));
   const movedTrashFiles = [];
+  const failed = [];
   let affected = 0;
   let nativeSynced = false;
   let nativeLiveApi = false;
@@ -811,26 +817,26 @@ export async function applySessionOp({
     } else if (action === "unpin") {
       ov.pinned[key] = false;
     } else if (action === "delete") {
+      // Deleted twice, for example from two windows: the first one noted what restore needs.
+      if (ov.deleted[key]) continue;
+      const file = agent === "claude" ? findClaudeJsonl(homeDir, id) : null;
       ov.deletedMeta[key] = {
-        archived: ov.archived[key] ?? null,
+        archived: ov.archived[key] ?? (item.archived ? now : null),
         title: ov.titles[key] ?? null,
         pinned: Object.prototype.hasOwnProperty.call(ov.pinned, key) ? ov.pinned[key] : null,
+        from: file,
       };
       ov.deleted[key] = now;
       delete ov.archived[key];
       delete ov.titles[key];
       delete ov.pinned[key];
 
-      if (agent === "claude") {
-        const fp = findClaudeJsonl(homeDir, id);
-        if (fp) {
-          const moved = moveToTrash(fp, trashBatchDir);
-          if (moved) movedTrashFiles.push(moved);
-          const subDir = fp.slice(0, -6);
-          if (fs.existsSync(subDir)) {
-            const movedSub = moveToTrash(subDir, trashBatchDir);
-            if (movedSub) movedTrashFiles.push(movedSub);
-          }
+      if (file) {
+        // Saved before the file moves, so a delete that is cut short can still be restored.
+        writeJsonAtomic(overridesPath, ov);
+        for (const from of [file, file.slice(0, -6)]) {
+          const to = path.join(trashBatchDir, path.basename(from));
+          if (moveFile(from, to)) movedTrashFiles.push({ from, to });
         }
       } else if (agent === "codex") {
         await runSqliteWrite(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", [Math.floor(now / 1000), id]);
@@ -839,8 +845,21 @@ export async function applySessionOp({
       }
       // Antigravity: soft-delete via ov.deleted[key] only (never hard-DELETE SQLite row so Undo restore is 100% lossless!)
     } else if (action === "restore") {
-      delete ov.deleted[key];
       const prevMeta = ov.deletedMeta[key] || null;
+      if (agent === "claude") {
+        const from = trashedClaudeOrigin({ homeDir, id, directory: item.directory, meta: prevMeta });
+        const to = path.join(trashBase, String(ov.deleted[key]), `${id}.jsonl`);
+        // The transcript goes last: while it is still in the trash, this can be run again.
+        if (from && !fs.existsSync(from)) {
+          moveFile(to.slice(0, -6), from.slice(0, -6));
+          moveFile(to, from);
+        }
+        if (fs.existsSync(to) || !findClaudeJsonl(homeDir, id)) {
+          failed.push({ agent, id });
+          continue;
+        }
+      }
+      delete ov.deleted[key];
       delete ov.deletedMeta[key];
       if (prevMeta) {
         if (prevMeta.archived) ov.archived[key] = prevMeta.archived;
@@ -853,16 +872,6 @@ export async function applySessionOp({
       } else if (agent === "opencode" && !wasArchived) {
         await runSqliteWrite(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", [id]);
       }
-    }
-  }
-
-  if (action === "restore" && Array.isArray(payload.movedTrashFiles)) {
-    for (const entry of payload.movedTrashFiles) {
-      if (!entry?.from || !entry?.to || !fs.existsSync(entry.to)) continue;
-      try {
-        fs.mkdirSync(path.dirname(entry.from), { recursive: true });
-        if (!fs.existsSync(entry.from)) fs.renameSync(entry.to, entry.from);
-      } catch {}
     }
   }
 
@@ -906,7 +915,7 @@ export async function applySessionOp({
     }
   }
 
-  return { ok: true, action, affected, movedTrashFiles, nativeSynced, nativeLiveApi };
+  return { ok: true, action, affected, movedTrashFiles, failed, nativeSynced, nativeLiveApi };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

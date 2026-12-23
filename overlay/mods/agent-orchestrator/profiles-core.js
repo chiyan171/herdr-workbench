@@ -122,6 +122,14 @@ export function deleteProfile(store, id) {
   return { v: 1, defaultId, profiles };
 }
 
+/** Takes one `deleteProfile` back. `heir` is the profile that became the default by it, `last` when it was the only one. */
+export function putBackProfile(store, { profile, at, heir = null, last = false }) {
+  // Deleting the only one brought the built-in ones, and undo takes them away again.
+  const profiles = store.profiles.filter((p) => p.id !== profile.id && !(last && p.builtin));
+  profiles.splice(at, 0, profile);
+  return { v: 1, defaultId: heir && (last || store.defaultId === heir) ? profile.id : store.defaultId, profiles };
+}
+
 export function resolveTargetPlatform({ on = null, folder = "", appPlatform = "" } = {}) {
   const remote = typeof on === "string" && on.trim().length > 0;
   if (!remote) return String(appPlatform ?? "");

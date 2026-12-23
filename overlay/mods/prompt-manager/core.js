@@ -1849,6 +1849,13 @@ export function toggleBatchKey(set, id) {
 // and wide 3-pane sidebar (concise top scopes + scenario categories).
 // Eliminates redundant `全部` vs `全部分类`, drops `已置顶`/`思维心法` tabs, and progressively
 // reveals `已归档` only when archived items exist (or archived view is active).
+/** The deleted prompts that match, the last one deleted first. Of two with one number, the newer. */
+export function listTrash(store, query = "") {
+  const prepared = preparePrompts({ ...store, prompts: [...store.trash].reverse().map((p) => ({ ...p, archived: false })) });
+  const hits = new Set(buildPromptPlan(prepared, { scope: "all", categoryId: "__ALL__", query }).items.map((p) => p.id));
+  return prepared.items.filter((p) => hits.has(p.id));
+}
+
 export function buildPromptNavModel({
   stats = {},
   categoryFacets = [],
@@ -1856,12 +1863,14 @@ export function buildPromptNavModel({
   categoryId = "__ALL__",
   tagFilter = null,
 } = {}) {
-  const effScope = scope === "archived" || scope === "recent" ? scope : "all";
+  const effScope = scope === "archived" || scope === "recent" || scope === "trash" ? scope : "all";
   const effCat = categoryId || "__ALL__";
   const total = Math.max(0, Number(stats?.total) || 0);
   const recentTotal = Math.max(0, Number(stats?.recentTotal) || 0);
   const archivedTotal = Math.max(0, Number(stats?.archivedTotal) || 0);
   const showArchived = archivedTotal > 0 || effScope === "archived";
+  const trashTotal = Math.max(0, Number(stats?.trashTotal) || 0);
+  const showTrash = trashTotal > 0 || effScope === "trash";
 
   const wideScopes = [
     { id: "all", domId: "pm-sc-all", label: "全部 Prompt", count: total, active: effScope === "all" && effCat === "__ALL__" && !tagFilter },
@@ -1876,6 +1885,7 @@ export function buildPromptNavModel({
       active: effScope === "archived" && effCat === "__ALL__" && !tagFilter,
     });
   }
+  if (showTrash) wideScopes.push({ id: "trash", domId: "pm-sc-trash", label: "🗑 回收站", count: trashTotal, active: effScope === "trash" });
 
   const narrowPills = [
     { kind: "scope", id: "all", domId: "pm-n-all", label: "全部", count: total, active: effScope === "all" && effCat === "__ALL__" },
@@ -1906,6 +1916,7 @@ export function buildPromptNavModel({
       active: effScope === "archived",
     });
   }
+  if (showTrash) narrowPills.push({ kind: "scope", id: "trash", domId: "pm-n-trash", label: "回收站", count: trashTotal, active: effScope === "trash" });
 
   return { wideScopes, narrowPills, showArchived };
 }

@@ -12,7 +12,7 @@ import {
   appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, window as app, writeTextFile,
 } from "herdr";
 import {
-  applyPromptUsageBump, buildPromptNavModel, buildPromptPlan, computePromptLayout, extractVariables, findPromptMatchSnippet, inferLang, isRowMenuBadgeHit,
+  applyPromptUsageBump, buildPromptNavModel, buildPromptPlan, computePromptLayout, extractVariables, findPromptMatchSnippet, inferLang, isRowMenuBadgeHit, listTrash,
   mergeUndoState, nextPromptId, normalizePrompt, normalizeStore, preparePrompts, promptBodyMarkdown,
   renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
 } from "./core.js";
@@ -60,7 +60,7 @@ export default class PromptManager extends View {
     this.rev = cacheState.rev || 0;
     this.planCache = null;
 
-    this.scope = "all"; // all | recent | archived
+    this.scope = "all"; // all | recent | archived | trash
     this.categoryId = "__ALL__";
     this.tagFilter = null;
     this.langFilter = null; // null | bilingual | zh | en
@@ -367,6 +367,7 @@ export default class PromptManager extends View {
     if (this.scope === nextScope && this.categoryId === "__ALL__" && !this.tagFilter && !this.activeMenuId && !this.armedDelete && (isThreePane || (!this.detailId && !this.editing))) return false;
     this.exitStackedSubView(isThreePane);
     this.scope = nextScope;
+    if (nextScope === "trash") { this.batchMode = false; this.selectedIds.clear(); }
     this.categoryId = "__ALL__";
     this.tagFilter = null;
     this.scroll.scroll_to_item(0);
@@ -620,7 +621,7 @@ export default class PromptManager extends View {
     if (this.planLruRev !== this.rev) { this.planLru.clear(); this.planLruRev = this.rev; }
     const hit = this.planLru.get(key);
     if (hit) { this.planLru.delete(key); this.planLru.set(key, hit); return hit; }
-    const plan = buildPromptPlan(this.prepared, {
+    let plan = buildPromptPlan(this.prepared, {
       scope: this.scope,
       categoryId: this.categoryId,
       tagFilter: this.tagFilter,
@@ -628,6 +629,8 @@ export default class PromptManager extends View {
       query: this.query,
       sortBy: this.sortBy,
     });
+    plan = { ...plan, stats: { ...plan.stats, trashTotal: new Set(this.store.trash.map((p) => p.id)).size } };
+    if (this.scope === "trash") plan.items = listTrash(this.store, this.query);
     this.planLru.set(key, plan);
     if (this.planLru.size > 12) this.planLru.delete(this.planLru.keys().next().value);
     this.planCache = { key, plan };
@@ -1018,6 +1021,27 @@ export default class PromptManager extends View {
     this.persistStoreSilent(cx, () => { this.store = prevStore; });
   }
 
+  // One prompt out of the trash, to where it was. The undo bar is for what was deleted just now.
+  restoreDeleted(id, cx) {
+    const at = (this.store.trash || []).map((p) => p.id).lastIndexOf(id);
+    if (at < 0) return;
+    const prevStore = JSON.parse(JSON.stringify(this.store));
+    const [p] = this.store.trash.splice(at, 1);
+    if (this.store.prompts.some((x) => x.id === p.id)) p.id = nextPromptId(this.store, p.kind).id;
+    if (!this.store.categories.some((c) => c.id === p.category)) p.category = "general"; // deleted since
+    this.store.prompts.unshift(p);
+    this.undoBanner = null;
+    if (!this.store.trash.length) this.scope = "all";
+    this.rebuildPrepared({ broadcast: true });
+    if (this.deletedDraft?.ed.id === p.id) {
+      this.reopenDraft(this.deletedDraft, cx);
+      this.deletedDraft = null;
+    }
+    cx.notify();
+    this.persistStoreSilent(cx, () => { this.store = prevStore; });
+    notify({ title: "已恢复 Prompt", body: `「${p.title}」已放回「${p.archived ? "已归档" : this.byId.get(p.id)._catLabel}」`, level: "success", timeout: 2400 });
+  }
+
   armBatchDelete(items, cx) {
     if (!items.length) return;
     const seq = ++this.armSeq;
@@ -1158,12 +1182,13 @@ export default class PromptManager extends View {
 
   // Virtual list item renderer (ZERO inline event handlers per LINT-GPUI-4!)
   promptRow(t, p) {
-    const sel = this.detailId === p.id;
+    const trash = this.scope === "trash";
+    const sel = !trash && this.detailId === p.id;
     const checked = this.selectedIds.has(p.id);
     const activeMenu = this.activeMenuId === p.id;
     const isPrinciple = p.kind === "principle";
     const matchHit = this.query ? findPromptMatchSnippet(p, this.query) : null;
-    return v_flex().w_full().min_w(0).h(ROW_H).flex_none().px(10).py(7).gap(4).cursor_pointer()
+    return v_flex().w_full().min_w(0).h(ROW_H).flex_none().px(10).py(7).gap(4).when(!trash, (e) => e.cursor_pointer())
       .border_b(1).border_color(t.border)
       .when(activeMenu, (e) => e.bg(tint(t.accent, "16")))
       .when(!activeMenu && sel, (e) => e.bg(t.selected))
@@ -1179,7 +1204,8 @@ export default class PromptManager extends View {
         .when(p.archived && this.scope !== "archived", (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9).text_color(t.dim).child("归档")))
         .child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9).text_color(t.muted).child(langBadge(p.lang)))
         .when(p.use_count > 0, (e) => e.child(div().flex_none().text_size(9.5).text_color(t.dim).child(`${p.use_count}次`)))
-        .when(!this.batchMode, (e) => e.child(div().flex_none().w(24).h(20).flex().items_center().justify_center().rounded(4).text_size(12).text_color(activeMenu ? t.accent : t.dim).child("⋯"))))
+        .when(trash, (e) => e.child(div().flex_none().w(32).h(20).flex().items_center().justify_center().rounded(5).cursor_pointer().bg(tint(t.accent, "1c")).text_size(10.5).font_medium().text_color(t.accent).child("恢复")))
+        .when(!trash && !this.batchMode, (e) => e.child(div().flex_none().w(24).h(20).flex().items_center().justify_center().rounded(4).text_size(12).text_color(activeMenu ? t.accent : t.dim).child("⋯"))))
       .child(h_flex().w_full().min_w(0).gap(6).items_center()
         .child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(p._catLabel))
         .when(Boolean(matchHit), (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "1c")).text_size(9.5).font_medium().text_color(t.accent).child(matchHit.field)))
@@ -1252,7 +1278,7 @@ export default class PromptManager extends View {
             return h_flex().id(`pm-tg-${tf.tag}`).h(19).px(6).items_center().rounded(5).cursor_pointer().text_size(10)
               .when(on, (x) => x.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
               .when(!on, (x) => x.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover)))
-              .on_click((_e, cx) => this.changeList(lay.isThreePane, cx, () => { this.exitStackedSubView(lay.isThreePane); this.tagFilter = on ? null : tf.tag; this.planCache = null; this.scroll.scroll_to_item(0); }))
+              .on_click((_e, cx) => this.changeList(lay.isThreePane, cx, () => { this.exitStackedSubView(lay.isThreePane); if (this.scope === "trash") this.scope = "all"; this.tagFilter = on ? null : tf.tag; this.planCache = null; this.scroll.scroll_to_item(0); }))
               .child(`#${tf.tag}`);
           })))))
       .child(h_flex().flex_none().h(32).px(8).gap(4).items_center().border_t(1).border_color(t.border)
@@ -1336,8 +1362,8 @@ export default class PromptManager extends View {
     if (!p) {
       return wrapBase.items_center().justify_center().p(20).gap(6)
         .child(svg("mods/prompt-manager/prompts.svg").size(22).text_color(t.dim))
-        .child(div().text_size(12.5).font_medium().text_color(t.muted).child("点击左侧任意 Prompt 查看详情"))
-        .child(div().text_size(11).text_color(t.dim).child("支持变量填空、双语变体切换、一键复制与无回车填入终端"))
+        .child(div().text_size(12.5).font_medium().text_color(t.muted).child(this.scope === "trash" ? "点「恢复」把 Prompt 放回原来的分类" : "点击左侧任意 Prompt 查看详情"))
+        .when(this.scope !== "trash", (e) => e.child(div().text_size(11).text_color(t.dim).child("支持变量填空、双语变体切换、一键复制与无回车填入终端")))
         .when(isThreePane, (e) => e.child(this.colSplitter(t, "right", lay.detailWidth)));
     }
 
@@ -1375,7 +1401,7 @@ export default class PromptManager extends View {
             .child(btn("pm-d-edit", "✎ 编辑", (cx) => this.openEditEditor(p, cx)))
             .child(btn("pm-d-pin", p.pinned ? "取消置顶" : "置顶", (cx) => this.togglePin(p, cx), { on: p.pinned }))
             .child(btn("pm-d-arch", p.archived ? "取消归档" : "归档", (cx) => this.toggleArchive([p], !p.archived, cx), { on: p.archived }))
-            .child(btn("pm-d-del", "删除", (cx) => this.deleteImmediate([p], cx), { danger: true, tip: "移入本地回收站（8秒内可撤销）" }))))
+            .child(btn("pm-d-del", "删除", (cx) => this.deleteImmediate([p], cx), { danger: true, tip: "移入回收站，之后仍可从「回收站」恢复" }))))
         // Variant switcher
         .when((p.variants || []).length > 0, (e) => e.child(h_flex().w_full().gap(4).flex_wrap().items_center()
           .child(btn("pm-var-main", "主正文", (cx) => { this.activeVariantIdx = -1; this.syncVarSlots(p); cx.notify(); }, { on: this.activeVariantIdx === -1 }))
@@ -1467,12 +1493,12 @@ export default class PromptManager extends View {
       .child(svg("mods/prompt-manager/prompts.svg").size(14).flex_none().text_color(t.accent))
       .child(div().font_semibold().text_size(13).child("Prompt 库"))
       .child(div().flex_none().px(5).h(18).flex().items_center().rounded(9).bg(t.raised).text_size(10).text_color(t.muted).child(
-        this.scope === "archived" ? `归档 ${stats.filteredTotal}/${stats.archivedTotal}` : `${stats.filteredTotal}/${stats.total}`,
+        this.scope === "trash" ? `回收站 ${items.length}/${stats.trashTotal}` : this.scope === "archived" ? `归档 ${stats.filteredTotal}/${stats.archivedTotal}` : `${stats.filteredTotal}/${stats.total}`,
       ))
       .child(div().flex_1())
       .child(h_flex().id("pm-new").h(23).px(7).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
         .on_click((_e, cx) => this.openNewEditor(cx)).child(compactHeader ? "+" : "+ 新建"))
-      .child(h_flex().id("pm-batch").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+      .when(this.scope !== "trash", (h) => h.child(h_flex().id("pm-batch").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
         .when(this.batchMode, (e) => e.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
         .when(!this.batchMode, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .tooltip("批量归类 / 归档 / 删除")
@@ -1482,7 +1508,7 @@ export default class PromptManager extends View {
           this.armedDelete = null;
           if (this.batchMode) this.detailId = null;
           else this.selectedIds.clear();
-        })).child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量")))
+        })).child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量"))))
       .child(h_flex().id("pm-sync").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("刷新本地 Prompt 列表")
         .on_click((_e, cx) => this.loadStore(cx))
@@ -1570,7 +1596,9 @@ export default class PromptManager extends View {
               .child(div().text_size(12.5).font_medium().text_color(t.muted).child(
                 this.query
                   ? "未找到匹配的 Prompt"
-                  : this.scope === "archived"
+                  : this.scope === "trash"
+                    ? "回收站是空的"
+                    : this.scope === "archived"
                     ? "暂无已归档 Prompt"
                     : this.scope === "recent"
                       ? "暂无常用 Prompt"
@@ -1623,7 +1651,9 @@ export default class PromptManager extends View {
                   if (Date.now() < (this.overlayClickGuardUntil || 0)) return;
                   const hitMenu = this.hitMenuBadge;
                   this.hitMenuBadge = false;
-                  if (this.batchMode) {
+                  if (this.scope === "trash") {
+                    if (hitMenu) this.restoreDeleted(id, cx);
+                  } else if (this.batchMode) {
                     this.selectedIds = toggleBatchKey(this.selectedIds, id);
                     this.armedDelete = null;
                     cx.notify();
@@ -1635,6 +1665,7 @@ export default class PromptManager extends View {
                   }
                 })
                 .on_item_secondary_click((id, _e, cx) => {
+                  if (this.scope === "trash") return;
                   this.batchMode = false;
                   this.activeMenuId = id;
                   cx.notify();

@@ -178,6 +178,11 @@ export function clearQueue(store, addr) {
   entry.lastError = null;
 }
 
+/** Puts items that were taken off the queue back at `at`. */
+export function putBackItems(store, addr, items, at) {
+  ensureEntry(store, addr).items.splice(at, 0, ...items);
+}
+
 export function setPaused(store, addr, paused, now = Date.now()) {
   const entry = ensureEntry(store, addr);
   if (!paused && isLockActive(entry.restartHold, now)) {

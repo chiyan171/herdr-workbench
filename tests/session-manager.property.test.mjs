@@ -639,7 +639,7 @@ test("SM13: computeSessionLayout, batch project deletion, groupSpacePickerItems 
 
     const undoRes = await applySessionOp({
       overridesPath, cachePath, action: "restore",
-      payload: { items: [{ agent: "claude", id: "u_999" }], movedTrashFiles: delRes.movedTrashFiles },
+      payload: { items: [{ agent: "claude", id: "u_999" }] },
       homeDir: fakeHome,
     });
     assert.equal(undoRes.ok, true);
@@ -723,11 +723,10 @@ test("SM15: nextDetailKeyAfterDelete auto-advances across 200 random lists, merg
 
   // 3. mergeUndoState accumulates sequential deletes and resets when kind switches
   let u = null;
-  u = mergeUndoState(u, { kind: "delete", items: [{ agent: "claude", id: "1" }], movedTrashFiles: [{ from: "/a/1", to: "/t/1" }], label: "已删除 1 条会话" });
-  u = mergeUndoState(u, { kind: "delete", items: [{ agent: "claude", id: "2" }], movedTrashFiles: [{ from: "/a/2", to: "/t/2" }], label: "已删除 1 条会话" });
-  u = mergeUndoState(u, { kind: "delete", items: [{ agent: "claude", id: "2" }, { agent: "claude", id: "3" }], movedTrashFiles: [{ from: "/a/2", to: "/t/2" }, { from: "/a/3", to: "/t/3" }], label: "已删除 2 条会话" });
+  u = mergeUndoState(u, { kind: "delete", items: [{ agent: "claude", id: "1" }], label: "已删除 1 条会话" });
+  u = mergeUndoState(u, { kind: "delete", items: [{ agent: "claude", id: "2" }], label: "已删除 1 条会话" });
+  u = mergeUndoState(u, { kind: "delete", items: [{ agent: "claude", id: "2" }, { agent: "claude", id: "3" }], label: "已删除 2 条会话" });
   assert.equal(u.items.length, 3);
-  assert.equal(u.movedTrashFiles.length, 3);
   assert.equal(u.label, "已删除 3 条会话");
   const switched = mergeUndoState(u, { kind: "archive", items: [{ agent: "codex", id: "9" }], label: "已归档 1 条会话" });
   assert.equal(switched.kind, "archive");
@@ -760,16 +759,14 @@ test("SM15: nextDetailKeyAfterDelete auto-advances across 200 random lists, merg
       accUndo = mergeUndoState(accUndo, {
         kind: "delete",
         items: [{ agent: "claude", id: f.id }],
-        movedTrashFiles: delRes.movedTrashFiles,
         label: "已删除 1 条会话",
       });
     }
     assert.equal(accUndo.items.length, 3);
-    assert.equal(accUndo.movedTrashFiles.length, 3);
 
     const restRes = await applySessionOp({
       overridesPath, cachePath, action: "restore",
-      payload: { items: accUndo.items, movedTrashFiles: accUndo.movedTrashFiles },
+      payload: { items: accUndo.items },
       homeDir: fakeHome,
     });
     assert.equal(restRes.ok, true);

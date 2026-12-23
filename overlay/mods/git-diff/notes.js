@@ -29,6 +29,7 @@ export default class ReviewNotes {
     this.info = p.reviewNotes;
     this.git = git;
     this.excluded = new Set();
+    this.dropped = []; // the notes deleted while this is open, with where each one was
     this.checked = new Map();
     this.inflight = new Set();
     this.sending = false;
@@ -248,9 +249,17 @@ export default class ReviewNotes {
   }
 
   drop(id, cx) {
-    const key = this.info.key, state = read(key);
+    const key = this.info.key, notes = [...notesOf(key)], at = notes.findIndex((n) => n.id === id);
     this.copied = false;
-    setShared(key, { ...state, notes: (state.notes ?? []).filter((n) => n.id !== id) });
+    this.dropped.push({ at, note: notes.splice(at, 1)[0] });
+    setShared(key, { ...read(key), notes });
+    cx.notify();
+  }
+
+  undrop(cx) {
+    const key = this.info.key, notes = [...notesOf(key)], { at, note } = this.dropped.pop();
+    notes.splice(at, 0, note);
+    setShared(key, { ...read(key), notes });
     cx.notify();
   }
 
@@ -333,6 +342,9 @@ export default class ReviewNotes {
             .child(div().text_color(t.dim).truncate().child(n.anchor.text || "(empty line)"))
             .child(div().child(n.body));
         }))).child(scrollLane("review-note-list")))
+      .when(this.dropped.length > 0, (e) => e.child(h_flex().flex_none().gap(8).items_center().text_size(11.5)
+        .child(div().min_w(0).truncate().text_color(t.muted).child(`已删除「${this.dropped.at(-1).note.body}」`))
+        .child(button("undo-remove", "↩ 撤销", t, (_e, cx) => this.undrop(cx)))))
       .when(Boolean(this.feedback), (e) => e.child(div().text_size(11).text_color(this.feedback.ok ? t.ansi2 : t.ansi1).child(this.feedback.text)))
       .child(h_flex().justify_end().gap(5).flex_wrap()
         .child(button("close", "关闭", t, () => closeOverlay(this.id)))

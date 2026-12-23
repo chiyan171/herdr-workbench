@@ -568,3 +568,29 @@ test("BA11 [INV-4/INV-6]: annotator-daemon uses lazy auto-attach (no eager overl
   assert.ok(src.includes("mountOverlay"), "attachTarget must separate lightweight compat attach from on-demand overlay mount");
   assert.ok(!/autoAttachMs\s*=\s*500\b/.test(src), "autoAttachMs must not hammer SQLite/HTTP every 500ms");
 });
+
+test("BA-UNDO: 清空 and 删除 can be taken back, one step at a time", async () => {
+  const vm = await import("node:vm");
+  const { OVERLAY_SCRIPT } = await import("../overlay/mods/browser-annotator/annotator-overlay.js");
+  const env = makeDomEnv();
+  env.namedEls[".undo-drop"] = { hidden: true };
+  env.namedEls[".draw-canvas"].toDataURL = () => "data:image/png;base64,eA==";
+  vm.runInNewContext(OVERLAY_SCRIPT, {
+    window: env.win, document: env.doc, location: env.win.location, CSSStyleSheet: env.win.CSSStyleSheet,
+    MutationObserver: env.win.MutationObserver, AbortController, getComputedStyle: env.win.getComputedStyle,
+    setTimeout: () => 0, clearTimeout: () => {}, requestAnimationFrame: (fn) => fn(),
+  });
+  const act = (name) => env.clickRootBtn({ "data-act": name });
+  const count = () => env.namedEls[".cnt"].textContent;
+  const offered = () => !env.namedEls[".undo-drop"].hidden;
+  act("save-draw"); act("save-draw");
+  assert.deepEqual([count(), offered()], ["2", false]);
+  act("clear");
+  assert.deepEqual([count(), offered()], ["0", true]);
+  act("save-draw");
+  act("undo-drop");
+  assert.deepEqual([count(), offered()], ["3", false], "what was added since stays too");
+  act("clear"); act("clear");
+  act("undo-drop");
+  assert.deepEqual([count(), offered()], ["3", false], "clearing an empty list is no step");
+});

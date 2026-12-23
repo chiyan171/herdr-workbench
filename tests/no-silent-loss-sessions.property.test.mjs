@@ -1,5 +1,5 @@
-// NL1-NL10: closing, suspending or resuming an agent never silently loses a draft, interrupts work, starts a second
-// copy, or drops permission checks. The mods run for real against a stubbed `herdr`; the assertions are what Herdr
+// NL1-NL12: closing, suspending or resuming an agent never silently loses a draft, interrupts work, starts a second
+// copy, or drops permission checks, and a deleted session can be restored later. The mods run for real against a stubbed `herdr`; the assertions are what Herdr
 // is asked to do and what the person is shown.
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
@@ -37,7 +37,9 @@ const KIT = url(`
     };
   } }); delete n.id; return p; };
   export class View {}
-  export const div = el, svg = el, image = el, v_flex = el, h_flex = el, v_virtual_list = el;
+  export const div = el, svg = el, image = el, v_flex = el, h_flex = el;
+  // Draws every row, each with the key a click on it reports.
+  export const v_virtual_list = (id, count, _size, key, draw) => { const e = el().id(id); draw({ start: 0, end: count }).forEach((row, i) => { row.rowKey = key(i); e.child(row); }); return e; };
   class Scroll { static new() { return new Scroll(); } scroll_to_item() {} release() {} }
   export const ScrollHandle = Scroll, VirtualListScrollHandle = Scroll;
   export class InputState { static new() { return new InputState(); } on() {} value() { return this.v ?? ""; } set_value(v) { this.v = v; } focus() {} release() {} }
@@ -576,3 +578,207 @@ test("NL9: an agent that only shares the folder does not make a closed session l
     assert.equal(await opened(["claude", "--continue"], { turn: 0, created_ms: minutes(1) }), 0);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
+
+// ---- Item: a deleted session can be restored after the undo bar is gone ----
+
+const OTHER = "0b0b0b0b-1111-4222-8333-444444444444";
+// This computer, and one reached over SSH: a folder that commands for "devbox" run in.
+const MACHINES = [null, "devbox"].map((machine) => ({
+  name: machine ?? "this computer", machine, prefix: machine ? `${machine}:` : "",
+  home: (home) => (machine ? path.join(home, "devbox") : home),
+  data: (home) => (machine ? path.join(home, "devbox/.config/herdr-session-manager") : path.join(home, "app/data/session-manager")),
+}));
+const transcript = (box, folder, id, cwd, text) => {
+  const file = path.join(box, ".claude/projects", folder, `${id}.jsonl`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify({ type: "user", cwd, sessionId: id, entrypoint: "cli", message: { role: "user", content: text } })}\n`);
+  return file;
+};
+let windows = 0;
+// A new window on what is on disk: nothing an earlier one kept in memory is left.
+async function openSessions(home, { machine }, width = 1400) {
+  reset(home);
+  fs.cpSync(path.join(MODS, "session-manager"), path.join(S.appHome, "mods/session-manager"), { recursive: true });
+  S.D.spaces = [{ id: "s1", name: "work", folder: "/srv/shop", machine, active: true, tabs: [] }];
+  S.D.machines = [{ name: null, layout: "ready" }, { name: "devbox", layout: "ready" }];
+  S.exec = (cmd, args, o = {}) => (o.on
+    ? new Promise((resolve) => { execFile(cmd, args, { cwd: path.join(home, o.on), env: { PATH: process.env.PATH, HOME: path.join(home, o.on) } }, (e, stdout, stderr) => resolve({ code: e ? (Number(e.code) || 1) : 0, stdout, stderr })); })
+    : realExec(cmd, args, o));
+  fs.mkdirSync(path.join(home, "devbox"), { recursive: true });
+  const { default: SessionManager } = await import(`../overlay/mods/session-manager/main.js?window=${++windows}`);
+  const cx = makeCx(), view = new SessionManager();
+  cx.sleep = (ms) => new Promise((r) => setTimeout(r, ms).unref());
+  view.init({}, cx);
+  view.size = { width, height: 900 };
+  await cx.idle();
+  const w = {
+    view, cx, ui: () => view.render(cx),
+    // A handler's `cx` is good only until it returns.
+    act: async (handler, ...args) => {
+      let live = true;
+      handler(...args, { ...cx, notify() { assert.ok(live, "a cx was used after its call"); } });
+      live = false;
+      await cx.idle();
+    },
+    press: (id) => { const el = find(w.ui(), id); assert.ok(el, `${id} is on screen`); return w.act(el.on.on_click, click); },
+    rows: () => find(w.ui(), "sm-vlist")?.kids ?? [],
+    // `x` from the right edge, where the button is.
+    pressRow: (key, x) => {
+      const ui = w.ui();
+      const holder = (n) => (n?.on?.["on_mouse_down:left"] && n.idName !== "session-manager" && find(n, "sm-vlist") ? n : (n?.kids ?? []).map(holder).find(Boolean));
+      holder(ui).on["on_mouse_down:left"]({ bounds: { width: 500 }, local_position: { x: 500 - x } });
+      return w.act(find(ui, "sm-vlist").on.on_item_click, key);
+    },
+    remove: async (key) => { view.detailKey = key; await w.press("sm-d-del"); },
+  };
+  return w;
+}
+
+for (const M of MACHINES) {
+  test(`NL11: a session deleted on ${M.name} comes back from the trash as it was, long after the undo bar and the window are gone`, posix, async () => {
+    const home = tmpHome();
+    try {
+      const { DatabaseSync } = await import("node:sqlite");
+      const box = M.home(home), key = (id) => `${M.prefix}claude:${id}`;
+      // A folder name nobody could work out from the directory.
+      const file = transcript(box, "moved-by-hand", ID, "/srv/shop", "Explain the build"), body = fs.readFileSync(file, "utf8");
+      const other = transcript(box, "moved-by-hand", OTHER, "/srv/shop", "Write the notes");
+      const sideFile = path.join(file.slice(0, -6), "tool-results/1.txt");
+      fs.mkdirSync(path.dirname(sideFile), { recursive: true });
+      fs.writeFileSync(sideFile, "kept");
+      // Codex keeps its own list, where the person archived this one before Herdr saw it.
+      fs.mkdirSync(path.join(box, ".codex"));
+      const codex = (sql) => { const db = new DatabaseSync(path.join(box, ".codex/state_5.sqlite")); try { return sql.startsWith("SELECT") ? db.prepare(sql).get() : db.exec(sql); } finally { db.close(); } };
+      codex(`CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, name TEXT, preview TEXT, first_user_message TEXT, rollout_path TEXT, has_user_event INTEGER, tokens_used INTEGER, updated_at INTEGER, updated_at_ms INTEGER, source TEXT, is_pinned INTEGER, archived INTEGER, archived_at INTEGER, attached_thread_parent_id TEXT);
+        INSERT INTO threads VALUES ('cx-1', '/srv/shop', 'Old codex work', '', '', 'Old codex work', '', 1, 50, 1700000000, 1700000000000, 'cli', 0, 1, 1700000000, '')`);
+
+      let w = await openSessions(home, M);
+      assert.equal(find(w.ui(), "sm-b-__TRASH__"), undefined, "no trash row while it is empty");
+      w.view.detailKey = key(ID);
+      await w.press("sm-d-ren");
+      w.view.renameInput.set_value("Build, explained");
+      await w.press("sm-ren-ok");
+      await w.press("sm-d-pin");
+      await w.press("sm-d-arch");
+      for (const k of [key(ID), key(OTHER), `${M.prefix}codex:cx-1`]) await w.remove(k);
+      assert.ok(!fs.existsSync(file) && !fs.existsSync(other));
+
+      w = await openSessions(home, M);
+      assert.equal(find(w.ui(), "sm-undo-toast"), undefined);
+      assert.match(words(find(w.ui(), "sm-b-__TRASH__")), /回收站 3/);
+      await w.press("sm-b-__TRASH__");
+      const rows = w.rows().map(words);
+      assert.deepEqual(rows.map((r) => /Old codex work|Write the notes|Build, explained/.exec(r)?.[0]), ["Old codex work", "Write the notes", "Build, explained"], "newest deletion first");
+      for (const r of rows) assert.match(r, /shop.*刚刚删除|刚刚删除.*shop/);
+      assert.match(words(find(w.ui(), "sm-trash-note")), M.machine ? /不会自动清理/ : /7 天/);
+
+      // The row is not a session to open, rename, pin or select. Only its button does something.
+      await w.pressRow(`trash:${key(ID)}`, 200);
+      await w.act(find(w.ui(), "sm-vlist").on.on_item_secondary_click, `trash:${key(ID)}`, {});
+      for (const id of ["sm-row-dock", "sm-d-back", "sm-d-restore", "sm-batch-toggle"]) assert.equal(find(w.ui(), id), undefined, id);
+      assert.equal(w.rows().length, 3);
+
+      await w.pressRow(`trash:${key(ID)}`, 20);
+      await w.pressRow(`trash:${M.prefix}codex:cx-1`, 20);
+      assert.equal(fs.readFileSync(file, "utf8").startsWith(body), true);
+      assert.equal(fs.readFileSync(sideFile, "utf8"), "kept");
+      assert.equal(codex("SELECT archived FROM threads").archived, 1);
+
+      // The narrow layout, for the last one.
+      w = await openSessions(home, M, 380);
+      const back = w.view.sessions.find((s) => s.id === ID);
+      assert.deepEqual([back.title, back.pinned, back.archived, back.source_path], ["Build, explained", true, true, file]);
+      assert.equal(w.view.sessions.find((s) => s.id === "cx-1").archived, true);
+      await w.press("sm-sc-trash");
+      assert.equal(w.rows().length, 1);
+      await w.pressRow(`trash:${key(OTHER)}`, 20);
+      assert.ok(fs.existsSync(other));
+      assert.equal(find(w.ui(), "sm-sc-trash"), undefined);
+      assert.match(w.rows().map(words).join(" "), /Write the notes/, "the emptied trash gives way to the sessions");
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
+
+  test(`NL12: on ${M.name}, the trash lists only what can be restored, and says so when a restore fails`, posix, async () => {
+    const home = tmpHome();
+    try {
+      const box = M.home(home), data = M.data(home), key = (id) => `${M.prefix}claude:${id}`;
+      const trash = path.join(data, "trash"), overrides = () => JSON.parse(fs.readFileSync(path.join(data, "overrides.json"), "utf8"));
+      const op = (action, items) => JSON.parse(M.machine
+        ? execFileSync("python3", [path.join(MODS, "session-manager/remote-agent.py"), "op", action, JSON.stringify({ items })], { env: { ...process.env, HOME: box } })
+        : execFileSync(process.execPath, [path.join(MODS, "session-manager/session-ops.mjs"), path.join(data, "overrides.json"), path.join(data, "cache.json"), action, JSON.stringify({ items })], { env: { ...process.env, HOME: box } }));
+      const claude = (id) => ({ agent: "claude", id });
+      const listed = async () => { const w = await openSessions(home, M); if (find(w.ui(), "sm-b-__TRASH__")) await w.press("sm-b-__TRASH__"); return [w, w.rows().map((r) => r.rowKey).filter((k) => k.startsWith("trash:"))]; };
+
+      // Deleted by the version before this one, which noted no origin. The folder of the second is gone.
+      const at = Date.now() - 3600000, week = Date.now() - 8 * 86400000;
+      const old = transcript(box, "-srv-my-shop", ID, "/srv/my.shop", "Old one");
+      const lost = transcript(box, "-srv-gone", "gone-0001", "/srv/gone", "No place to go");
+      for (const f of [old, lost]) { fs.mkdirSync(path.join(trash, String(at)), { recursive: true }); fs.renameSync(f, path.join(trash, String(at), path.basename(f))); }
+      fs.rmdirSync(path.dirname(lost));
+      const meta = { archived: null, title: null, pinned: null };
+      writeJson(path.join(data, "overrides.json"), { titles: {}, archived: {}, pinned: {}, deleted: { [`claude:${ID}`]: at, "claude:gone-0001": at }, deletedMeta: { [`claude:${ID}`]: meta, "claude:gone-0001": meta } });
+      let [w, keys] = await listed();
+      assert.deepEqual(keys, [`trash:${key(ID)}`]);
+      await w.pressRow(keys[0], 20);
+      assert.ok(fs.existsSync(old));
+
+      // Undoing the second delete leaves the first one in the trash, where it can still be restored.
+      const other = transcript(box, "-srv-my-shop", OTHER, "/srv/my.shop", "Second one");
+      w = await openSessions(home, M);
+      await w.remove(key(ID));
+      await w.press("sm-undo-x");
+      await w.remove(key(OTHER));
+      await w.press("sm-undo-run");
+      assert.deepEqual([fs.existsSync(old), fs.existsSync(other)], [false, true]);
+      // A second window that still shows it deletes it again.
+      op("delete", [claude(ID)]);
+      [w, keys] = await listed();
+      assert.deepEqual(keys, [`trash:${key(ID)}`]);
+
+      // Something else took its place: nothing is overwritten, and it stays in the trash.
+      fs.writeFileSync(old, "newer");
+      await w.pressRow(keys[0], 20);
+      assert.match(`${S.notifies.at(-1).title} ${S.notifies.at(-1).body}`, /没能恢复.*同名文件/);
+      assert.equal(fs.readFileSync(old, "utf8"), "newer");
+      assert.deepEqual(w.rows().map((r) => r.rowKey), keys);
+      fs.rmSync(old);
+      await w.pressRow(keys[0], 20);
+      assert.match(fs.readFileSync(old, "utf8"), /Old one/);
+
+      // Cut short after it was noted and before the file moved.
+      op("delete", [claude(ID)]);
+      fs.renameSync(path.join(trash, String(overrides().deleted[`claude:${ID}`]), `${ID}.jsonl`), old);
+      [w, keys] = await listed();
+      await w.pressRow(keys[0], 20);
+      assert.ok(w.view.sessions.some((s) => s.id === ID));
+
+      // The file goes while the list is open.
+      op("delete", [claude(ID)]);
+      [w, keys] = await listed();
+      fs.rmSync(path.join(trash, String(overrides().deleted[`claude:${ID}`])), { recursive: true });
+      await w.pressRow(keys[0], 20);
+      assert.match(S.notifies.at(-1).body, /文件已被清理/);
+      assert.equal(w.view.sessions.some((s) => s.id === ID), false);
+      assert.deepEqual((await listed())[1], []);
+
+      // Deleted for good from the sidebar.
+      op("delete", [claude(OTHER)]);
+      assert.equal((await listed())[1].length, 1);
+      op("purge", [claude(OTHER)]);
+      assert.deepEqual((await listed())[1], []);
+
+      if (M.machine) return;
+      // Kept for a week, then cleaned up by the index, which must not go on listing it.
+      transcript(box, "-srv-my-shop", "week-0001", "/srv/my.shop", "Last week");
+      op("delete", [claude("week-0001")]);
+      const ov = overrides(), from = String(ov.deleted["claude:week-0001"]);
+      assert.equal((await listed())[1].length, 1);
+      fs.renameSync(path.join(trash, from), path.join(trash, String(week)));
+      ov.deleted["claude:week-0001"] = week;
+      writeJson(path.join(data, "overrides.json"), ov);
+      fs.rmSync(path.join(data, ".trash-pruned-at"));
+      assert.deepEqual((await listed())[1], []);
+      assert.equal(fs.existsSync(path.join(trash, String(week))), false);
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
+}

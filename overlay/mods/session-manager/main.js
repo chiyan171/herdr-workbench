@@ -34,6 +34,7 @@ const DETAIL_CACHE_MAX = 256;
 const SWR_COOLDOWN_MS = 15000;
 const ROW_H = 52;
 const PROJ_ROW_H = 30;
+const TRASH_BTN_W = 44;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
 const cacheState = (globalThis[CACHE_KEY] ??= {});
@@ -52,6 +53,7 @@ if (!(cacheState.machineInFlight instanceof Map)) cacheState.machineInFlight = n
 if (!(cacheState.diskHydratedMachines instanceof Set)) cacheState.diskHydratedMachines = new Set();
 if (!(cacheState.pinnedTermLinks instanceof Map)) cacheState.pinnedTermLinks = new Map();
 if (!(cacheState.optimisticTabTitles instanceof Map)) cacheState.optimisticTabTitles = new Map();
+if (!Array.isArray(cacheState.trashed)) cacheState.trashed = [];
 if (!cacheState.spaceOrigins || typeof cacheState.spaceOrigins !== "object") cacheState.spaceOrigins = {};
 if (typeof cacheState.spaceOriginsLoaded !== "boolean") cacheState.spaceOriginsLoaded = false;
 if (!cacheState.suspendStore || typeof cacheState.suspendStore !== "object") cacheState.suspendStore = normalizeSuspendStore(null);
@@ -112,6 +114,13 @@ function mergeMachineCaches() {
   merged.sort((a, b) => (Date.parse(b.timestamp || "") || 0) - (Date.parse(a.timestamp || "") || 0));
   cacheState.sessions = merged;
   return merged;
+}
+
+function setTrashed(machine, list) {
+  cacheState.trashed = [
+    ...cacheState.trashed.filter((s) => normalizeMachine(s.machine) !== machine),
+    ...(Array.isArray(list) ? list : []).map((s) => ({ ...s, machine })),
+  ];
 }
 
 function detailCacheKey(s) {
@@ -225,7 +234,7 @@ export default class SessionManager extends View {
     this.rev = cacheState.rev || 0;
     this.suspendRev = cacheState.suspendRev || 0;
 
-    this.scope = localStorage.getItem("sm.scope") || "project"; // "project" | "all" | "archived"
+    this.scope = localStorage.getItem("sm.scope") || "project"; // "project" | "all" | "archived" | "trash" (not kept across a restart)
     if (this.scope !== "project" && this.scope !== "all" && this.scope !== "archived") this.scope = "project";
     const initSp = (spaces() ?? []).find((s) => s.active) || null;
     this.selectedMachine = normalizeMachine(initSp?.machine);
@@ -260,8 +269,7 @@ export default class SessionManager extends View {
     this.armedDelete = null; // { scope: "batch-sessions" | "batch-projects", items, skippedLiveCount, projectDirs?, projectCount?, seq }
     this.armSeq = 0;
     this.undoSeq = 0;
-    this.undoBanner = null; // { kind: "delete" | "archive", items: Session[], movedTrashFiles?: [], projectCount?, skippedLiveCount?, label: string }
-    this.trashByKey = new Map();
+    this.undoBanner = null; // { kind: "delete" | "archive", items: Session[], projectCount?, skippedLiveCount?, label: string }
     this.overlayClickGuardUntil = 0;
     this._lastRenderCtx = null;
     this.hitMenuBadge = false;
@@ -505,6 +513,7 @@ export default class SessionManager extends View {
         const rawR = JSON.parse(await readFile(remoteCachePath(name), "utf8"));
         if (Array.isArray(rawR?.sessions)) {
           cacheState.byMachine.set(name, rawR.sessions.map((s) => ({ ...s, machine: name, resume_command: withoutSkipPermissions(s.resume_command) })));
+          setTrashed(name, rawR.trashed);
           if (rawR.homeDir) cacheState.remoteHomes.set(name, rawR.homeDir);
           hydrated = true;
         }
@@ -555,6 +564,7 @@ export default class SessionManager extends View {
         const data = JSON.parse((r.stdout || "").trim());
         const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: mName }));
         cacheState.byMachine.set(mName, list);
+        setTrashed(mName, data?.trashed);
         if (data?.homeDir) cacheState.remoteHomes.set(mName, data.homeDir);
         cacheState.remoteStatus.set(mName, {
           ok: true,
@@ -657,6 +667,7 @@ export default class SessionManager extends View {
     for (const name of toRemove) {
       cacheState.machineInFlight.delete(name);
       cacheState.byMachine.delete(name);
+      setTrashed(name, []);
       cacheState.remoteStatus.delete(name);
       cacheState.remoteHomes.delete(name);
       cacheState.diskHydratedMachines.delete(name);
@@ -772,7 +783,8 @@ export default class SessionManager extends View {
           const raw = JSON.parse(await readFile(cachePath(), "utf8"));
           if (Array.isArray(raw?.sessions) && raw.sessions.length) {
             cacheState.byMachine.set("", raw.sessions.map((s) => ({ ...s, machine: normalizeMachine(s.machine), resume_command: withoutSkipPermissions(s.resume_command) })));
-            cacheState.ts = Number(raw.ts) || Date.now();
+            setTrashed("", raw.trashed);
+            cacheState.ts = Number(raw.ts) || 0;
             cacheState.source = raw.source || "cache";
             hydrated = true;
           }
@@ -822,6 +834,7 @@ export default class SessionManager extends View {
           const data = JSON.parse(await readFile(outFile, "utf8"));
           const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: "" }));
           cacheState.byMachine.set("", list);
+          setTrashed("", data?.trashed);
           cacheState.ts = Number(data?.ts) || Date.now();
           cacheState.source = data?.source || "sqlite-direct";
           return mergeMachineCaches();
@@ -1121,9 +1134,8 @@ export default class SessionManager extends View {
     return key ? (this.sessions.find((x) => sessionItemKey(x) === key) || null) : null;
   }
 
-  runSessionOp(action, payloadOrFn, onLocalUpdate, cx, { silent = false } = {}) {
+  runSessionOp(action, payload, onLocalUpdate, cx, { silent = false } = {}) {
     const task = async () => {
-      const payload = typeof payloadOrFn === "function" ? payloadOrFn() : payloadOrFn;
       const allItems = Array.isArray(payload?.items) ? payload.items : [];
       const groups = new Map();
       for (const it of allItems) {
@@ -1133,16 +1145,13 @@ export default class SessionManager extends View {
       }
       if (!groups.size) groups.set("", []);
 
-      let mergedMoved = [];
+      const failed = [];
       let anyLiveApi = false;
       let anyNative = false;
       let totalAffected = 0;
 
       for (const [m, items] of groups.entries()) {
         const subPayload = { ...payload, items };
-        if (Array.isArray(payload?.movedTrashFiles)) {
-          subPayload.movedTrashFiles = payload.movedTrashFiles.filter((tf) => normalizeMachine(tf?.machine) === m);
-        }
         let r;
         if (!m) {
           const node = await findNode();
@@ -1164,15 +1173,13 @@ export default class SessionManager extends View {
         }
         let parsed = null;
         try { parsed = JSON.parse((r.stdout || "").trim()); } catch {}
-        if (Array.isArray(parsed?.movedTrashFiles)) {
-          for (const tf of parsed.movedTrashFiles) mergedMoved.push({ ...tf, machine: m });
-        }
+        for (const f of parsed?.failed ?? []) failed.push(sessionItemKey({ ...f, machine: m }));
         if (parsed?.nativeLiveApi) anyLiveApi = true;
         if (parsed?.nativeSynced) anyNative = true;
         totalAffected += Number(parsed?.affected) || 0;
       }
 
-      const finalParsed = { ok: true, action, affected: totalAffected, movedTrashFiles: mergedMoved, nativeSynced: anyNative, nativeLiveApi: anyLiveApi };
+      const finalParsed = { ok: true, action, affected: totalAffected, failed, nativeSynced: anyNative, nativeLiveApi: anyLiveApi };
       onLocalUpdate?.(finalParsed);
       if (!silent) {
         cacheState.sessions = this.sessions;
@@ -1307,7 +1314,7 @@ export default class SessionManager extends View {
     }
     const snapshots = deletable.map((x) => ({ ...x }));
     const delKeys = new Set(deletable.map(sessionItemKey));
-    const itemsPayload = deletable.map((s) => ({ agent: s.agent, id: s.id, directory: s.directory, machine: normalizeMachine(s.machine) }));
+    const itemsPayload = deletable.map((s) => ({ agent: s.agent, id: s.id, directory: s.directory, machine: normalizeMachine(s.machine), archived: Boolean(s.archived || s.hidden) }));
     const delDirs = projectDirs ? new Set(projectDirs.map(normalizeDir)) : null;
     const prevSessions = this.sessions;
     const prevDetailKey = this.detailKey;
@@ -1320,6 +1327,7 @@ export default class SessionManager extends View {
     this.projectDeleteModal = null;
     this.activeMenuKey = null;
     this.sessions = this.sessions.filter((x) => !delKeys.has(sessionItemKey(x)));
+    cacheState.trashed = [...snapshots.map((x) => ({ ...x, deleted_at: Date.now() })), ...cacheState.trashed];
     for (const k of delKeys) this.selectedKeys.delete(k);
     this.detailKey = nextDetail;
     if (this.renaming && delKeys.has(sessionItemKey(this.renaming))) this.renaming = null;
@@ -1342,7 +1350,6 @@ export default class SessionManager extends View {
     this.undoBanner = mergeUndoState(this.undoBanner, {
       kind: "delete",
       items: snapshots,
-      movedTrashFiles: [],
       projectCount,
       skippedLiveCount: skippedLive.length,
       label: `已删除 ${projPrefix}`,
@@ -1352,29 +1359,14 @@ export default class SessionManager extends View {
 
     // Persist delete to disk silently in background (0 extra repaints on success; full rollback on failure)
     cx.spawn(async (cx) => {
-      const { ok, res } = await this.runSessionOp("delete", { items: itemsPayload }, null, cx, { silent: true });
-      if (ok) {
-        const moved = Array.isArray(res?.movedTrashFiles) ? res.movedTrashFiles : [];
-        if (moved.length) {
-          for (const tf of moved) {
-            if (tf?.to) this.trashByKey.set(tf.to, tf);
-          }
-          if (this.undoBanner?.kind === "delete") {
-            const seen = new Set((this.undoBanner.movedTrashFiles || []).map((x) => x?.to));
-            for (const tf of moved) {
-              if (tf?.to && !seen.has(tf.to)) {
-                seen.add(tf.to);
-                this.undoBanner.movedTrashFiles.push(tf);
-              }
-            }
-          }
-        }
-      } else {
+      const { ok } = await this.runSessionOp("delete", { items: itemsPayload }, null, cx, { silent: true });
+      if (!ok) {
         const curKeys = new Set(this.sessions.map(sessionItemKey));
         const restoreMissing = prevSessions.filter((x) => delKeys.has(sessionItemKey(x)) && !curKeys.has(sessionItemKey(x)));
         if (restoreMissing.length) {
           this.sessions = [...restoreMissing, ...this.sessions];
         }
+        cacheState.trashed = cacheState.trashed.filter((x) => !delKeys.has(sessionItemKey(x)));
         this.detailKey = prevDetailKey;
         this.selectedProject = prevSelectedProject;
         this.undoBanner = prevUndo;
@@ -1391,20 +1383,12 @@ export default class SessionManager extends View {
     if (!u?.items?.length) return;
     ++this.undoSeq;
     this.undoBanner = null;
+    if (u.kind === "delete") { this.restoreSessions(u.items, cx); return; }
     const prevSessions = this.sessions;
     const itemsPayload = u.items.map((s) => ({ agent: s.agent, id: s.id, directory: s.directory, machine: normalizeMachine(s.machine) }));
-    const action = u.kind === "archive" ? "unarchive" : "restore";
-
-    // Synchronous 1-frame optimistic restore
-    if (action === "restore") {
-      const existing = new Set(this.sessions.map(sessionItemKey));
-      const toAdd = u.items.filter((s) => !existing.has(sessionItemKey(s)));
-      this.sessions = [...toAdd, ...this.sessions];
-    } else {
-      const keys = new Set(u.items.map(sessionItemKey));
-      for (const s of this.sessions) {
-        if (keys.has(sessionItemKey(s))) { s.archived = false; s.hidden = false; }
-      }
+    const keys = new Set(u.items.map(sessionItemKey));
+    for (const s of this.sessions) {
+      if (keys.has(sessionItemKey(s))) { s.archived = false; s.hidden = false; }
     }
     cacheState.sessions = this.sessions;
     syncByMachineCache(this.sessions);
@@ -1412,22 +1396,8 @@ export default class SessionManager extends View {
     cx.notify();
 
     cx.spawn(async (cx) => {
-      let sentTrash = [];
-      const { ok } = await this.runSessionOp(action, () => {
-        if (action !== "restore") return { items: itemsPayload };
-        const seen = new Set();
-        const moved = [];
-        for (const tf of [...(u.movedTrashFiles || []), ...this.trashByKey.values()]) {
-          if (!tf?.to || seen.has(tf.to)) continue;
-          seen.add(tf.to);
-          moved.push(tf);
-        }
-        sentTrash = moved;
-        return { items: itemsPayload, movedTrashFiles: moved };
-      }, null, cx, { silent: true });
-      if (ok) {
-        for (const tf of sentTrash) if (tf?.to) this.trashByKey.delete(tf.to);
-      } else {
+      const { ok } = await this.runSessionOp("unarchive", { items: itemsPayload }, null, cx, { silent: true });
+      if (!ok) {
         this.sessions = prevSessions;
         cacheState.sessions = this.sessions;
         syncByMachineCache(this.sessions);
@@ -1436,6 +1406,37 @@ export default class SessionManager extends View {
         this.scheduleUndoDismiss(cx);
         cx.notify();
       }
+    });
+  }
+
+  // The undo bar and the trash list both end here. A session that could not be put back stays in the list.
+  restoreSessions(items, cx) {
+    const without = (list, keys) => list.filter((s) => !keys.has(sessionItemKey(s)));
+    const show = (sessions, trashed, cx) => {
+      this.sessions = cacheState.sessions = sessions;
+      cacheState.trashed = trashed;
+      syncByMachineCache(sessions);
+      this.rebuildPrepared();
+      cx.notify();
+    };
+    const keys = new Set(items.map(sessionItemKey));
+    const rows = cacheState.trashed;
+    const view = { scope: this.scope, selectedProject: this.selectedProject };
+    show([...items, ...without(this.sessions, keys)], without(rows, keys), cx);
+    cx.spawn(async (cx) => {
+      const { ok, res } = await this.runSessionOp("restore", {
+        items: items.map((s) => ({ agent: s.agent, id: s.id, directory: s.directory, machine: normalizeMachine(s.machine) })),
+      }, null, cx, { silent: true });
+      const failed = ok ? new Set(res.failed) : keys;
+      if (!failed.size) {
+        notify({ title: "会话管理", body: `已恢复 ${items.length} 条会话`, level: "info", timeout: 2200 });
+        return;
+      }
+      Object.assign(this, view);
+      show(without(this.sessions, failed), [...rows.filter((s) => failed.has(sessionItemKey(s))), ...without(cacheState.trashed, failed)], cx);
+      if (ok) notify({ title: `${failed.size} 条会话没能恢复`, body: "文件已被清理，或者原来的位置已经有同名文件。", level: "error" });
+      // Takes the ones whose file is gone off the list.
+      this.ensureLoaded(cx, { force: true, silent: true });
     });
   }
 
@@ -2229,6 +2230,7 @@ export default class SessionManager extends View {
       : home();
     const plan = buildSessionRows({
       sessions: this.prepared,
+      trashed: prepareSessions(cacheState.trashed, home()),
       liveIds: liveMap,
       scope: this.scope,
       projectDir,
@@ -2275,6 +2277,7 @@ export default class SessionManager extends View {
     }
 
     const s = row.session, meta = agentMeta(s.agent);
+    const inTrash = row.type === "trash";
     const projName = s._projName ?? projectLabel(s.directory, home()).name;
     const tidy = s._projTidy ?? projectLabel(s.directory, home()).tidy;
     const badgeColor = t[meta.colorKey] ?? t.muted;
@@ -2288,10 +2291,10 @@ export default class SessionManager extends View {
     const isCurrentTab = Boolean(this._activeTabId && (rowTabs.includes(this._activeTabId) || s._tabId === this._activeTabId));
 
     return h_flex().w_full().min_w(0).overflow_hidden().h(ROW_H).flex_none()
-      .pl(row.indent ? 20 : 8).pr(8).gap(8).items_center().rounded(7).cursor_pointer()
+      .pl(row.indent ? 20 : 8).pr(8).gap(8).items_center().rounded(7)
+      .when(!inTrash, (e) => e.cursor_pointer().hover((x) => x.bg(t.hover)))
       .when(isChecked || isDetailSelected || isActionTarget, (e) => e.bg(tint(t.accent, "18")))
       .when(!isChecked && !isDetailSelected && !isActionTarget && row.live, (e) => e.bg(tint(t.ansi2, "10")))
-      .hover((x) => x.bg(t.hover))
       .when(this.batchMode, (e) => e.child(div().flex_none().w(16).h(16).flex().items_center().justify_center().rounded(4)
         .border_1().border_color(isChecked ? t.accent : t.border).bg(isChecked ? t.accent : t.background)
         .text_size(10).font_semibold().text_color(isChecked ? t.background : t.dim).child(isChecked ? "✓" : "")))
@@ -2307,14 +2310,16 @@ export default class SessionManager extends View {
           .when(Boolean(s.is_subagent && !s.is_scheduled), (e) => e.child(div().flex_none().px(4).h(14).flex().items_center().rounded(3).bg(t.raised).text_size(9).text_color(t.dim).child("子代理")))
           .child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).bg(tint(badgeColor, "20")).text_size(10).font_medium().text_color(badgeColor).child(meta.badge))
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(s.title || s.id))
-          .child(div().flex_none().text_size(10.5).text_color(t.dim).child(formatRelativeTime(s.timestamp))))
+          .child(div().flex_none().text_size(10.5).text_color(t.dim).child(inTrash ? `${formatRelativeTime(s.deleted_at)}删除` : formatRelativeTime(s.timestamp))))
         // Line 2: project + msg count
         .child(h_flex().w_full().min_w(0).gap(6).items_center()
           .child(div().flex_shrink(1).min_w(0).truncate().text_size(10.5).text_color(t.muted).child(projName))
           .when(Boolean(tidy && tidy !== projName), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(tidy)))
           .when(!tidy || tidy === projName, (e) => e.child(div().flex_1()))
           .when(s.message_count > 0, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`${s.message_count} 条`)))))
-      .when(!this.batchMode, (e) => e.child(div().flex_none().w(20).h(20).flex().items_center().justify_center().rounded(4)
+      .when(inTrash, (e) => e.child(h_flex().flex_none().w(TRASH_BTN_W).h(23).items_center().justify_center().rounded(6).cursor_pointer()
+        .bg(t.raised).border_1().border_color(t.border).text_size(11).font_medium().text_color(t.foreground).hover((h) => h.bg(t.selected)).child("恢复")))
+      .when(!inTrash && !this.batchMode, (e) => e.child(div().flex_none().w(20).h(20).flex().items_center().justify_center().rounded(4)
         .text_size(13).text_color(isActionTarget ? t.accent : t.dim).hover((s) => s.bg(t.selected).text_color(t.foreground)).child("⋯")));
   }
 
@@ -2411,7 +2416,8 @@ export default class SessionManager extends View {
         .when(Boolean(projectDir), (e) => e.child(bucketRow("__CURRENT__", "当前项目", stats.projectTotal, t.accent)))
         .child(bucketRow("__LIVE__", "运行中", stats.liveTotal, t.ansi2))
         .child(bucketRow("__PINNED__", "已置顶", stats.pinnedTotal, t.blocked))
-        .child(bucketRow("__ARCHIVED__", "已归档", stats.archivedTotal ?? 0, t.dim)))
+        .child(bucketRow("__ARCHIVED__", "已归档", stats.archivedTotal ?? 0, t.dim))
+        .when(stats.trashTotal > 0, (e) => e.child(bucketRow("__TRASH__", "回收站", stats.trashTotal, t.dim))))
       .child(h_flex().flex_none().h(32).px(8).gap(5).items_center().border_b(1).border_color(t.border)
         .child(div().flex_none().text_size(11).font_semibold().text_color(t.dim).child(`项目 (${plan.projectFacets.length})`))
         .child(h_flex().flex_1().min_w(0).h(22).pl(6).pr(3).gap(3).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
@@ -2579,7 +2585,7 @@ export default class SessionManager extends View {
             (cx) => this.deleteSessionsImmediate([s], liveMap, cx, { visibleRows: rows, isThreePane }),
             true,
             !canDel || Boolean(s._liveOnly),
-            canDel && !s._liveOnly ? "移入本地回收站（无二次确认，底部可随时撤销）" : "会话正在运行中，请先关闭标签页后再删除",
+            canDel && !s._liveOnly ? "移入回收站（无二次确认，之后可在「回收站」恢复）" : "会话正在运行中，请先关闭标签页后再删除",
           ))))
       // Restore to Target Space Bento Card (ALL Spaces listed unclipped, grouped by sidebar folder!)
       .child(v_flex().w_full().min_w(0).p(11).gap(8).rounded(9).bg(t.raised).border_1().border_color(t.border).shadow_xs()
@@ -2784,6 +2790,12 @@ export default class SessionManager extends View {
         });
       }
     }
+    if (!cacheState.trashed.some((s) => normalizeMachine(s.machine) === curHostMachine)) {
+      if (this.selectedProject === "__TRASH__") this.selectedProject = "__ALL__";
+      if (this.scope === "trash") this.scope = "all";
+    }
+    const viewingTrash = isWide ? this.selectedProject === "__TRASH__" : this.scope === "trash";
+    if (viewingTrash) this.batchMode = false;
     let { plan, liveMap, projectDir } = this.getPlan(isWide, cx, snap);
     if (this.agentFilter && !plan.agentFacets.some((a) => a.id === this.agentFilter)) {
       this.agentFilter = null;
@@ -2897,7 +2909,7 @@ export default class SessionManager extends View {
           this.clearSuspendSnapshot(curHostMachine, cx);
         })
         .child("×")))
-      .child(h_flex().id("sm-batch-toggle").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
+      .when(!viewingTrash, (e) => e.child(h_flex().id("sm-batch-toggle").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
         .when(this.batchMode, (e) => e.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
         .when(!this.batchMode, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .tooltip("开启/关闭批量处理模式（批量归档 / 删除会话）")
@@ -2917,7 +2929,7 @@ export default class SessionManager extends View {
           }
           cx.notify();
         })
-        .child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量")))
+        .child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量"))))
       .child(h_flex().id("sm-refresh").h(24).px(6).gap(3).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(curHostMachine ? `立即重新同步远程机 ${curHostMachine} 的全部 Agent CLI 会话` : "立即重新扫描当前设备全部 Agent CLI 会话")
         .on_click((_e, cx) => {
           if (curHostMachine) {
@@ -2941,7 +2953,8 @@ export default class SessionManager extends View {
       .when(!isWide, (e) => e.child(h_flex().flex_none().px(8).py(5).gap(3).border_b(1).border_color(t.border)
         .when(Boolean(projectDir), (x) => x.child(pill("sm-sc-proj", "当前项目", this.scope === "project", () => this.setScope("project"), stats.projectTotal)))
         .child(pill("sm-sc-all", "全部项目", this.scope === "all" || (!projectDir && this.scope === "project"), () => this.setScope("all"), stats.total))
-        .child(pill("sm-sc-arch", "已归档", this.scope === "archived", () => this.setScope("archived"), stats.archivedTotal ?? 0))))
+        .child(pill("sm-sc-arch", "已归档", this.scope === "archived", () => this.setScope("archived"), stats.archivedTotal ?? 0))
+        .when(stats.trashTotal > 0, (x) => x.child(pill("sm-sc-trash", "回收站", this.scope === "trash", () => this.setScope("trash"), stats.trashTotal)))))
       // Search bar
       .child(h_flex().flex_none().h(34).px(8).gap(6).items_center().border_b(1).border_color(t.border)
         .child(h_flex().flex_1().min_w(0).h(24).pl(8).pr(4).gap(4).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
@@ -2993,6 +3006,10 @@ export default class SessionManager extends View {
             .child(div().flex_1())
             .child(pill("sm-b-arm-no", "取消", false, () => { this.armedDelete = null; }))));
       })
+      .when(viewingTrash, (e) => e.child(div().id("sm-trash-note").flex_none().px(10).py(6).border_b(1).border_color(t.border).text_size(11).text_color(t.dim)
+        .child(curHostMachine
+          ? `${curHostMachine} 上的会话文件不会自动清理，随时可以恢复。`
+          : "Claude 会话的文件最多保留 7 天，回收站超过 100 MB 时会提前清理。其他会话只是隐藏，随时可以恢复。")))
       // Session virtual list
       .child(this.error && !this.sessions.length && !curHostMachine
         ? div().flex_1().p(14).text_size(12).text_color(t.ansi1).child(this.error)
@@ -3010,7 +3027,7 @@ export default class SessionManager extends View {
           )
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
             .on_mouse_down("left", (e) => {
-              this.hitMenuBadge = !this.batchMode && isRowMenuBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom);
+              this.hitMenuBadge = !this.batchMode && isRowMenuBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom, viewingTrash ? TRASH_BTN_W + 8 : 28);
             })
             .child(div().absolute().inset_0()
               .child(v_virtual_list("sm-vlist", rows.length, ROW_H, (i) => rows[i].key, (range) => {
@@ -3027,6 +3044,7 @@ export default class SessionManager extends View {
                   const row = rows.find((r) => r.key === key);
                   if (!row) return;
                   if (row.type === "project") { this.toggleFold(row.foldKey); cx.notify(); return; }
+                  if (row.type === "trash" && hitMenu) this.restoreSessions([row.session], cx);
                   if (row.type !== "session") return;
                   if (this.batchMode) {
                     this.selectedKeys = toggleBatchKey(this.selectedKeys, sessionItemKey(row.session));

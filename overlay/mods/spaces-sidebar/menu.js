@@ -152,7 +152,12 @@ function rows(p, apps, adminer) {
     return [
       { label: "New space here", icon: "plus", act: () => setShared(model.CREATE, { folder: f.id, at: Date.now() }) },
       { label: "Rename", icon: "square-pen", act: () => naming({ title: "Rename folder", folder: f.id, value: f.name }) },
-      { label: "Remove folder", icon: "x", rule: true, hint: f.spaces.length ? "spaces stay" : "", act: () => change((m) => model.removeFolder(m, f.id)) },
+      f.spaces.length
+        ? { label: "Remove folder…", icon: "x", rule: true, hint: "spaces stay", act: () => openOverlay({ mod: MOD, kind: "dialog", width: 420, height: 180, props: { confirm: {
+          folder: f.id, danger: true, title: `移除文件夹「${fake?.get(f.id) ?? f.name}」？`, button: "移除文件夹",
+          detail: `里面的 ${f.spaces.length} 个 Space 会保留，但不再分组。移除后不能撤销。`,
+        } } }) }
+        : { label: "Remove folder", icon: "x", rule: true, act: () => change((m) => model.removeFolder(m, f.id)) },
     ];
   }
   if (p.menu === "session") {

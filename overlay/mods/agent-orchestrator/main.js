@@ -16,13 +16,13 @@ import { draftState } from "./agent-draft.js";
 import { fileExists, findToolBin, isWinPlatform, normSlash, psQuote } from "./platform-runtime.js";
 import {
   buildLaunchArgv, deleteProfile, formatEnvText, loadProfilesStore,
-  parseEnvText, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
+  parseEnvText, putBackProfile, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
 } from "./profiles-core.js";
 import {
   canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem, enqueueItemFront,
   extractTerminalStatus, finishInFlight, hasActiveRestartLock, hasQueuedCompact, holdQueueForRestart,
   isLockActive, moveItem, normalizeQueueStore, observeTerminalStatus, pruneClosedTerminals,
-  queueCountsMap, releaseQueueRestartHold, removeItem, resolveHandoffDestination, setPaused,
+  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, resolveHandoffDestination, setPaused,
 } from "./queue-core.js";
 import {
   SH_COMPACT_STATE, decideCompactAction, detectTerminalAgent, findCompactPreset,
@@ -456,6 +456,9 @@ export default class AgentOrchestrator extends View {
     } else if (op.kind === "clear") {
       clearQueue(this.queueStore, op.terminal);
       qDirty = true;
+    } else if (op.kind === "put-back") {
+      putBackItems(this.queueStore, op.terminal, op.items, op.at);
+      qDirty = true;
     } else if (op.kind === "pause") {
       setPaused(this.queueStore, op.terminal, op.paused);
       qDirty = true;
@@ -853,10 +856,38 @@ export default class AgentOrchestrator extends View {
   }
 
   removeProfile(id, cx) {
+    const { profiles, defaultId } = this.profilesStore, at = profiles.findIndex((p) => p.id === id), profile = profiles[at];
     this.profilesStore = deleteProfile(this.profilesStore, id);
-    if (this.editingProfileId === id) this.editingProfileId = null;
+    const gone = { profile, at, last: profiles.length === 1, heir: id === defaultId ? this.profilesStore.defaultId : null };
+    const typed = this.editingProfileId === id && this.unsaved() ? { id, values: this.profileFields().map((f) => f.value()) } : null;
+    if (this.editingProfileId === id) this.endForm();
     this.sendOp({ kind: "profiles-save", store: this.profilesStore });
+    this.offerUndo("个 Profile", profile.name, 1, () => {
+      this.profilesStore = putBackProfile(this.profilesStore, gone);
+      this.sendOp({ kind: "profiles-save", store: this.profilesStore });
+      if (typed && this.editingProfileId === null) this.openKeptProfile(typed);
+    }, cx);
+  }
+
+  /** The undo bar, for 8 s after the last delete. Deletes of one kind in a row are undone together. */
+  offerUndo(unit, name, count, back, cx) {
+    const before = this.undo?.unit === unit ? this.undo : { count: 0, steps: [] };
+    const undo = this.undo = { unit, count: before.count + count, steps: [back, ...before.steps] };
+    undo.label = undo.count === 1 ? `已删除「${name}」` : `已删除 ${undo.count} ${unit}`;
     cx.notify();
+    cx.timer.after(8000, (cx) => { if (this.undo === undo) { this.undo = null; cx.notify(); } });
+  }
+
+  undoBar(t) {
+    const hold = (el) => el.on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_mouse_up("left", (_e, cx) => cx.stop_propagation());
+    return h_flex().id("ao-undo-toast").absolute().bottom(14).left(0).right(0).justify_center().px(12)
+      .child(hold(h_flex()).max_w(360).px(12).h(36).gap(10).items_center().rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
+        .child(div().flex_none().w(7).h(7).rounded(4).bg(t.accent))
+        .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(this.undo.label))
+        .child(h_flex().id("ao-undo-ok").h(23).px(9).flex_none().items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
+          .on_click((_e, cx) => { cx.stop_propagation(); const { steps } = this.undo; this.undo = null; for (const back of steps) back(); cx.notify(); }).child("↩ 撤销"))
+        .child(div().id("ao-undo-x").px(4).flex_none().cursor_pointer().text_size(11).text_color(t.dim).hover((h) => h.text_color(t.foreground))
+          .on_click((_e, cx) => { cx.stop_propagation(); this.undo = null; cx.notify(); }).child("✕")));
   }
 
   setDefaultProfile(id, cx) {
@@ -880,6 +911,12 @@ export default class AgentOrchestrator extends View {
   }
 
   // ---- Dialog Actions: Prompt Queue
+
+  removeQueued(op, items, at, cx) {
+    const terminal = this.selectedTerminal;
+    this.sendOp({ ...op, terminal });
+    this.offerUndo("条指令", items[0].text, items.length, () => this.sendOp({ kind: "put-back", terminal, items, at }), cx);
+  }
 
   enqueueFromInput(cx) {
     const text = this.inQueueText.value().trim();
@@ -1302,10 +1339,7 @@ export default class AgentOrchestrator extends View {
             this.sendOp({ kind: "pause", terminal: this.selectedTerminal, paused: !qState.paused });
             cx.notify();
           }, { enabled: Boolean(this.selectedTerminal) }))
-          .child(btn("ao-q-clear", "清空", t, (_e, cx) => {
-            this.sendOp({ kind: "clear", terminal: this.selectedTerminal });
-            cx.notify();
-          }, { enabled: qState.items.length > 0, danger: true }))))
+          .child(btn("ao-q-clear", "清空", t, (_e, cx) => this.removeQueued({ kind: "clear" }, qState.items, 0, cx), { enabled: qState.items.length > 0, danger: true }))))
       .child(h_flex().gap(5).items_center().flex_wrap()
         .child(div().text_size(11).text_color(t.dim).child("目标终端:"))
         .children(liveTerms.slice(0, 6).map((tm) => {
@@ -1324,7 +1358,7 @@ export default class AgentOrchestrator extends View {
             .child(div().flex_1().min_w(0).text_size(12).truncate().child(it.text))
             .child(btn(`ao-qu-${it.id}`, "↑", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: -1 }); cx.notify(); }, { enabled: idx > 0 }))
             .child(btn(`ao-qd-${it.id}`, "↓", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: 1 }); cx.notify(); }, { enabled: idx < qState.items.length - 1 }))
-            .child(btn(`ao-qr-${it.id}`, "删", t, (_e, cx) => { this.sendOp({ kind: "remove", terminal: this.selectedTerminal, itemId: it.id }); cx.notify(); }, { danger: true })))))
+            .child(btn(`ao-qr-${it.id}`, "删", t, (_e, cx) => this.removeQueued({ kind: "remove", itemId: it.id }, [it], idx, cx), { danger: true })))))
         .child(scrollLane("ao-queue-scroll")))
       .child(Textarea.new(this.inQueueText).h(64).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input))
       .child(h_flex().justify_end().gap(6)
@@ -1536,6 +1570,7 @@ export default class AgentOrchestrator extends View {
       .when(Boolean(this.statusMsg && !this.error), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).child(this.statusMsg)))
       .child(h_flex().flex_none().justify_end()
         .child(btn("ao-close", "关闭 (Esc)", t, (_e, cx) => this.closeDialog(cx))))
+      .when(Boolean(this.undo), (e) => e.child(this.undoBar(t)))
       .when(Boolean(this.leaving), (e) => e.child(leaveQuestion(this, t)));
   }
 }

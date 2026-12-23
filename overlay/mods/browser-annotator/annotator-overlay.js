@@ -4,7 +4,7 @@
 // - Zero passive:false wheel/mousemove/click listeners & zero iframe MutationObserver when closed/idle
 // - Strict DOM + listener singleton & anti-downgrade guard
 
-export const OVERLAY_VERSION = 7;
+export const OVERLAY_VERSION = 8;
 
 const SHARED_CSS_SEL = `function cssSelector(el) {
     if (!el || el.nodeType !== 1) return "";
@@ -85,6 +85,7 @@ export const OVERLAY_SCRIPT = `(() => {
     open: false, hidden: false, canvasOpen: false, view: "annotate", mode: "inspect",
     tool: "rect", color: "#ef4444", annotations: [], history: [], agents: [],
     selectedAgent: "", screenshotDataUrl: "", drawings: [], drawingNow: null, submitting: false, pendingTextPt: null,
+    dropped: [], // what 删除 and 清空 took away, for 撤销
   };
 
   let reqSeq = 0;
@@ -233,6 +234,7 @@ export const OVERLAY_SCRIPT = `(() => {
           <textarea class="global-note" rows="2" placeholder="可选：补充整体修复要求…"></textarea>
           <div class="row">
             <button class="btn flex-none" data-act="clear">清空</button>
+            <button class="btn flex-none undo-drop" data-act="undo-drop" hidden>↩ 撤销</button>
             <button class="btn primary flex-1" data-act="submit">🤖 提交给 Agent 修复</button>
           </div>
           <div class="status"></div>
@@ -451,8 +453,15 @@ export const OVERLAY_SCRIPT = `(() => {
     }
     agentSel.addEventListener("change", () => { state.selectedAgent = agentSel.value; });
 
+    function drop(at, count) {
+      const items = state.annotations.splice(at, count);
+      if (items.length) state.dropped.push({ at, items, shot: state.screenshotDataUrl });
+      renderPinsAndList();
+    }
+
     function renderPinsAndList() {
       cntEl.textContent = String(state.annotations.length);
+      q(".undo-drop").hidden = !state.dropped.length;
       pinsEl.innerHTML = ""; listEl.innerHTML = "";
       if (!state.annotations.length) {
         listEl.innerHTML = '<div class="empty">点击页面任意元素添加标注，或点击下方「截图标注」涂鸦。</div>';
@@ -473,7 +482,7 @@ export const OVERLAY_SCRIPT = `(() => {
         const ta = card.querySelector("textarea");
         ta.value = a.comment || "";
         ta.addEventListener("input", () => { a.comment = ta.value; });
-        card.querySelector("button").addEventListener("click", () => { state.annotations.splice(i, 1); renderPinsAndList(); });
+        card.querySelector("button").addEventListener("click", () => drop(i, 1));
         listEl.appendChild(card);
       });
     }
@@ -640,7 +649,13 @@ export const OVERLAY_SCRIPT = `(() => {
       if (act === "expand") window.__herdrAnnotatorSetVisibility("expand");
       else if (act === "close") window.__herdrAnnotatorSetVisibility("collapse");
       else if (act === "hide") window.__herdrAnnotatorSetVisibility("hide");
-      else if (act === "clear") { state.annotations = []; state.screenshotDataUrl = ""; renderPinsAndList(); }
+      else if (act === "clear") { drop(0, state.annotations.length); state.screenshotDataUrl = ""; }
+      else if (act === "undo-drop") {
+        const { at, items, shot } = state.dropped.pop();
+        state.annotations.splice(at, 0, ...items);
+        state.screenshotDataUrl ||= shot;
+        renderPinsAndList();
+      }
       else if (act === "capture") openCaptureCanvas();
       else if (act === "undo-draw") { state.drawings.pop(); redrawCanvas(); }
       else if (act === "cancel-draw") { closeTextPop(); state.canvasOpen = false; applyVisibility(); }

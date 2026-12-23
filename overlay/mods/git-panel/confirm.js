@@ -1,5 +1,6 @@
 // Asks before something is deleted or discarded. Opened as a dialog with props { confirm: { title, detail,
-// button, request } }: Enter confirms (leaves `request` for the panel, see ops.js), Esc cancels.
+// button, request, danger } }: Enter confirms (leaves `request` for the panel, see ops.js), Esc cancels.
+// `danger` is for what can't be undone: there Enter cancels too.
 // Drawn like Herdr's own confirm, which can only run an app command.
 
 import { div, svg } from "gpui-kit";
@@ -35,8 +36,8 @@ export default class Confirm {
       .id("confirm")
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
-        // Not the Enter that chose this in the menu, still held down.
-        if (e.key === "enter") { if (!e.is_held) this.yes(); }
+        // Not the Enter that chose this in the menu, still held down. What can't be undone needs a click.
+        if (e.key === "enter") { if (!e.is_held) { if (c.danger) closeOverlay(p.overlay); else this.yes(); } }
         else if (e.key === "escape") closeOverlay(p.overlay);
         else return;
         cx.stop_propagation();
@@ -48,7 +49,7 @@ export default class Confirm {
       .rounded(8)
       .bg(t.popover)
       .text_size(13)
-      .child(h_flex().items_center().gap(8).child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().text_color(t.foreground).child(c.title ?? "Are you sure?")).child(div().flex_none().text_size(11).text_color(t.dim).child("Esc")))
+      .child(h_flex().items_center().gap(8).child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().text_color(t.foreground).child(c.title ?? "Are you sure?")).child(div().flex_none().text_size(11).text_color(t.dim).child(c.danger ? "Enter / Esc cancels" : "Esc")))
       .child(div().flex_1().min_h(0).text_color(t.muted).child(c.detail ?? ""))
       .when(discardAll, (el) => el.child(
         Checkbox.new("include-untracked").checked(this.includeUntracked).flex_none()
@@ -68,7 +69,7 @@ export default class Confirm {
           .gap(8)
           .text_size(12)
           .child(button("no", "Cancel", t.raised, t.foreground, () => closeOverlay(p.overlay)))
-          .child(button("yes", c.button ?? "Confirm", t.solid, t.solid_foreground, () => this.yes(), Boolean(blocked))),
+          .child(button("yes", c.button ?? "Confirm", c.danger ? t.blocked : t.solid, c.danger ? "#ffffff" : t.solid_foreground, () => this.yes(), Boolean(blocked))),
       );
   }
 }

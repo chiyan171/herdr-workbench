@@ -37,8 +37,8 @@ const kit = `
   }
   const field = { new: (o) => new Field(o) }, made = { new: () => el("state") };
   export class View {}
-  export const div = () => el("div"), svg = (p) => el(p), v_flex = div, h_flex = div;
-  export const InputState = field, TextareaState = field;
+  export const div = () => el("div"), svg = (p) => el(p), image = svg, v_flex = div, h_flex = div;
+  export const InputState = field, TextareaState = field, Checkbox = { new: div }, Editor = made, EditorState = made, PathBuilder = made;
   export const TextView = { markdown: (_id, text) => { const e = el("text"); e.kids.push(String(text)); return e; } };
   export const Input = { new: (state) => { const e = el("input"); e.props.state = state; return e; } }, Textarea = Input;
   export const ScrollHandle = made, VirtualListScrollHandle = made, Scrollbar = { vertical: div, horizontal: div };
@@ -47,7 +47,7 @@ const herdr = `
   const S = globalThis.__loss, none = () => null, list = () => [];
   export const appHome = () => ${JSON.stringify(appHome)}, home = () => "/Users/me", checking = () => false, settings = () => ({}), keys = list;
   export const app = () => ({ platform: S.platform, visible: true, active: true }), window = app, theme = () => new Proxy({}, { get: () => "#112233" });
-  export const spaces = list, panes = list, terminals = () => S.terminals, focused = none, props = () => S.props;
+  export const spaces = list, panes = list, agents = list, machines = list, layout = none, layoutOptions = () => ({}), terminals = () => S.terminals, focused = none, props = () => S.props;
   export const shared = (k) => S.shared[k] ?? null, setShared = (k, v) => { S.shared[k] = v; };
   export const notify = (n) => { S.notes.push(n); }, run = (...a) => { S.runs.push(a); };
   export const openOverlay = (o) => { S.opened.push(o); }, closeOverlay = (id) => { S.closed.push(id); };
@@ -118,16 +118,19 @@ async function open(mod, { props = {}, width = 1300 } = {}) {
   const view = new Mod();
   view.init(props, S.cx);
   const draw = () => {
-    const byId = new Map(), texts = [];
+    const byId = new Map(), texts = [], clicks = [], held = new Map();
     const root = view.render(S.cx);
-    (function walk(n) {
+    (function walk(n, down) {
       if (typeof n === "string") texts.push(n);
       if (n?.tag === "input") { texts.push(n.props.state.value()); if (n.props.state.value()) byId.set(n.props.state.value(), n); }
       if (!n?.kids) return;
       if (n.props.id) byId.set(n.props.id, n);
-      n.kids.forEach(walk);
+      if (n.handlers.on_click) clicks.push(n);
+      const near = n.handlers["on_mouse_down:left"] ?? down;
+      held.set(n, near);
+      n.kids.forEach((k) => walk(k, near));
     })(root);
-    return { root, byId, texts };
+    return { root, byId, texts, clicks, held };
   };
   const size = () => draw().root.handlers.on_size_change?.({ width, height: 800 }, S.cx);
   size();
@@ -144,6 +147,20 @@ async function open(mod, { props = {}, width = 1300 } = {}) {
       await S.settle();
     },
     async row(list, id) { draw().byId.get(list).handlers.on_item_click(id, S.cx, {}); await S.settle(); },
+    /** The button at a row's right end, which the row draws and the list handles. */
+    async rowEnd(list, id) {
+      const { byId, held } = draw(), el = byId.get(list);
+      held.get(el)({ bounds: { width: 300 }, local_position: { x: 280 } }, S.cx);
+      el.handlers.on_item_click(id, S.cx, {});
+      await S.settle();
+    },
+    async choose(label) {
+      const text = (n) => (typeof n === "string" ? n : (n?.kids ?? []).map(text).join(""));
+      const el = draw().clicks.find((n) => text(n) === label);
+      assert.ok(el, `${label} is on the screen`);
+      el.handlers.on_click({}, S.cx);
+      await S.settle();
+    },
     /** Types over the text field that reads `was`. */
     type(was, now) { const f = draw().byId.get(was).props.state; f.focus(); f.set_value(now); },
     /** In a dialog Esc comes as the action that leave-guard.js binds it to. */
@@ -430,4 +447,159 @@ test("A note on a diff line and a custom launcher ask on Cancel, and keep their 
   await ui.click("close-settings");
   await ui.click("leave-save");
   assert.deepEqual([S.closed, JSON.parse(S.files[`${appHome}/external-apps.json`]).apps.at(-1).label], [["o2"], "Zed"]);
+});
+
+test("Launch Profiles: undo puts deleted ones back in their places, with the default mark", async () => {
+  const ui = await open("agent-orchestrator", { props: { mode: "profiles", overlay: "o1" } });
+  const saved = () => { const { defaultId, profiles } = S.shared["agent-orchestrator.queue-op"].at(-1).store; return [defaultId, ...profiles.map((p) => p.id)]; };
+  const all = ["claude-default", "claude-opus", "claude-sonnet", "codex-default", "agy-default", "opencode-default"];
+  await ui.click("ao-pf-ed-claude-default");
+  ui.view.inArgs.set_value("--typed");
+  await ui.click("ao-pf-del-claude-default");
+  assert.ok(!ui.has("ao-pf-ed-claude-default") && ui.shows("已删除「Claude Code」"));
+  await ui.click("ao-pf-del-claude-sonnet");
+  assert.deepEqual(saved(), ["claude-opus", "claude-opus", "codex-default", "agy-default", "opencode-default"]);
+  await ui.click("ao-undo-ok");
+  assert.deepEqual(saved(), ["claude-default", ...all]);
+  assert.ok(!ui.has("ao-pf-def-claude-default") && ui.shows("--typed") && !ui.has("ao-undo-ok"), "it is the default again, and the unsaved text is back");
+  await ui.click("ao-prof-cancel");
+  await ui.click("leave-drop");
+
+  // Without any left the built-in ones come back, and undo knows that they are not his.
+  await ui.click("ao-prof-new");
+  ui.view.inName.set_value("Mine");
+  ui.view.inCmd.set_value("mine");
+  await ui.click("ao-prof-save");
+  const mine = saved().at(-1);
+  for (const id of all) await ui.click(`ao-pf-del-${id}`);
+  await ui.click("ao-undo-x");
+  await ui.click(`ao-pf-del-${mine}`);
+  assert.deepEqual(saved(), ["claude-default", ...all]);
+  await ui.click("ao-undo-ok");
+  assert.deepEqual(saved(), [mine, mine]);
+});
+
+test("Prompt Queue: undo puts back what was deleted or cleared, in order", async () => {
+  const controller = await open("agent-orchestrator");
+  S.terminals = [{ address: "t1", title: "zsh" }];
+  const ui = await open("agent-orchestrator", { props: { mode: "queue", overlay: "o1" } });
+  const step = async (id) => { await ui.click(id); controller.view.drainSharedBus(S.cx); };
+  const queued = () => S.shared["agent-orchestrator.queues-state"].byTerminal.t1.items;
+  for (const text of ["alpha", "beta", "gamma"]) {
+    ui.view.inQueueText.set_value(text);
+    await step("ao-q-enq");
+  }
+  await step(`ao-qr-${queued()[1].id}`);
+  await step(`ao-qr-${queued()[0].id}`);
+  assert.ok(!ui.shows("alpha") && !ui.shows("beta") && ui.shows("已删除 2 条指令"));
+  await step("ao-undo-ok");
+  assert.deepEqual(queued().map((x) => x.text), ["alpha", "beta", "gamma"]);
+  await step("ao-q-clear");
+  assert.ok(ui.shows("当前队列为空") && ui.shows("已删除 3 条指令"));
+  await step("ao-undo-ok");
+  assert.deepEqual(queued().map((x) => x.text), ["alpha", "beta", "gamma"]);
+});
+
+test("Prompts: what was deleted is in 回收站 after the undo bar is gone, and 恢复 puts it back", async () => {
+  let ui = await open("prompt-manager", { props: { standalone: true } });
+  assert.ok(!ui.has("pm-sc-trash"), "no row for an empty trash");
+  for (const id of ["P-01", "P-02"]) {
+    await ui.row("pm-vlist", id);
+    await ui.click("pm-d-del");
+  }
+  await ui.close();
+  Object.assign(globalThis.__herdrPromptManagerCache, { store: null, loaded: false });
+  ui = await open("prompt-manager", { props: { standalone: true } });
+  assert.ok(!ui.shows("Second"));
+  await ui.click("pm-sc-trash");
+  assert.ok(["回收站 2/2", "First", "Second", "Work", "恢复"].every(ui.shows) && !ui.has("pm-batch"));
+  ui.view.searchInput.set_value("second");
+  assert.ok(ui.shows("回收站 1/2") && !ui.shows("First"), "it can be searched");
+  ui.view.searchInput.set_value("");
+  await ui.row("pm-vlist", "P-02");
+  assert.equal(S.store.trash.length, 2, "only the button restores");
+  await ui.rowEnd("pm-vlist", "P-02");
+  assert.deepEqual(S.store.prompts.map((p) => [p.id, p.category]), [["P-02", "work"]]);
+  assert.ok(ui.shows("回收站 1/1") && S.notes.at(-1).body.includes("Work"));
+
+  // A category that was deleted meanwhile, and a number that is in use again.
+  S.store = { ...S.store, trash: [{ ...prompt("P-02", "Third"), category: "gone" }] };
+  Object.assign(globalThis.__herdrPromptManagerCache, { store: null, loaded: false });
+  ui = await open("prompt-manager", { width: 380 });
+  await ui.click("pm-n-trash");
+  await ui.rowEnd("pm-vlist", "P-02");
+  assert.deepEqual(S.store.prompts.map((p) => [p.id, p.title, p.category]), [["P-03", "Third", "general"], ["P-02", "Second", "work"]]);
+  assert.ok(!ui.has("pm-n-trash") && ui.shows("Second"), "the empty trash gives way to the whole list");
+});
+
+test("Enter cancels in a dialog for what can't be undone, and goes on in the others", async () => {
+  const branch = { kind: "branch", name: "old", branch: "main", sha: "a1", remotes: ["origin"] };
+  const tree = { kind: "worktree", name: "w", path: "/w2", branch: "w" };
+  const file = { kind: "file", path: "a.txt", work: true, mark: "M" };
+  for (const [menu, label, forever] of [
+    [branch, "Force Delete Branch (-D)…", true], [branch, "Delete Branch…", false],
+    [{ kind: "remote", name: "origin/old", short: "old", remote: "origin" }, "Delete Remote Branch…", true],
+    [{ kind: "tag", name: "v1", sha: "a1" }, "Delete Tag…", true],
+    [{ kind: "stash", ref: "stash@{0}", sha: "a1" }, "Drop Stash…", true],
+    [tree, "移除 Worktree…", true], [tree, "强制移除 Worktree (-f)…", true],
+    [file, "Discard Changes…", false], [file, "Discard All…", false],
+    [{ kind: "commit", sha: "b2", head: "a1", branches: [] }, "Reset Current Branch Here (Mixed)…", false],
+  ]) {
+    await (await open("git-panel", { props: { overlay: "m", menu: { root: "/w", ...menu } } })).choose(label);
+    S.shared = {};
+    S.closed = [];
+    const props = { overlay: "c", ...S.opened.at(-1).props };
+    let ui = await open("git-panel", { props });
+    assert.equal(ui.shows("Enter / Esc cancels"), forever, label);
+    await ui.key("enter");
+    assert.deepEqual(S.closed, ["c"]);
+    assert.equal(Object.keys(S.shared).length, forever ? 0 : 1, `${label}: ${forever ? "nothing was asked for" : "it is carried out"}`);
+    if (!forever) continue;
+    ui = await open("git-panel", { props });
+    await ui.click("yes");
+    assert.equal(Object.keys(S.shared).length, 1);
+  }
+
+  const { SpaceSessions } = await import("../overlay/mods/spaces-sidebar/space-sessions.js");
+  const sessions = new SpaceSessions();
+  for (const [ask, title] of [
+    [() => sessions.remove({ item: { key: "claude:c1", id: "c1", agent: "claude", title: "Old one" } }, S.cx), "彻底删除会话「Old one」？"],
+    [() => sessions.confirm({ address: "t1" }, "Busy one", "busy"), "关闭会话「Busy one」？"],
+  ]) {
+    ask();
+    S.shared = {};
+    const ui = await open("spaces-sidebar", { props: { overlay: "c", ...S.opened.at(-1).props } });
+    assert.ok(ui.shows(title) && ui.shows("Enter / Esc 取消"));
+    await ui.key("enter");
+    assert.deepEqual(S.shared, {}, "the session stays");
+  }
+});
+
+test("A deleted diff note can be put back", async () => {
+  const note = (id) => ({ id, body: `note ${id}`, path: "a.js", revision: "HEAD", fork: null, anchor: { side: "new", line: 1, text: "x" } });
+  S.shared.notes = { notes: ["a", "b", "c"].map(note) };
+  const ui = await open("git-diff", { props: { overlay: "o1", reviewNotes: { key: "notes", root: "/w", tip: "HEAD", source: { kind: "work" } } } });
+  await ui.click("remove-b");
+  await ui.click("remove-a");
+  await ui.click("undo-remove");
+  await ui.click("undo-remove");
+  assert.deepEqual(S.shared.notes.notes.map((n) => n.id), ["a", "b", "c"]);
+  assert.ok(!ui.has("undo-remove"));
+});
+
+test("A sidebar folder that holds spaces is removed only after a click in the dialog", async () => {
+  const folder = (id, spaces) => ({ id, name: id, on: null, folded: false, spaces });
+  const menu = (id) => open("spaces-sidebar", { props: { overlay: "m", menu: "folder", target: { id } } });
+  const left = () => S.shared["space.folders"].root.map((e) => e.id ?? e);
+  S.shared["space.folders"] = { root: [folder("work", ["s1", "s2"]), folder("empty", [])], projects: {} };
+  await (await menu("empty")).choose("Remove folder");
+  assert.deepEqual(left(), ["work"], "an empty one holds nothing to lose");
+  const ui = await menu("work");
+  await ui.choose("Remove folder…spaces stay");
+  assert.deepEqual(left(), ["work"]);
+  const props = { overlay: "c", ...S.opened.at(-1).props };
+  await (await open("spaces-sidebar", { props })).key("enter");
+  assert.deepEqual(left(), ["work"], "Enter keeps it");
+  await (await open("spaces-sidebar", { props })).click("yes");
+  assert.deepEqual(left(), ["s1", "s2"], "its spaces stay");
 });

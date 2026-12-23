@@ -1,5 +1,7 @@
-// Asks before a session is closed. Opened as a dialog with props { confirm: { title, detail,
-// button, request } }: Enter confirms (leaves `request` for the sidebar, see space-sessions.js), Esc cancels.
+// Asks before a session is closed or a folder removed. Opened as a dialog with props { confirm: { title, detail,
+// button, request, danger } }: Enter confirms (leaves `request` for the sidebar, see space-sessions.js), Esc cancels.
+// With `folder` instead of `request`, that folder is removed here.
+// `danger` is for what can't be undone: there Enter cancels too.
 // Drawn like Herdr's own confirm, which can only run an app command.
 
 import { div } from "gpui-kit";
@@ -7,6 +9,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, setShared, theme, window } from "herdr";
 import { formatShortcut } from "./shortcut.js";
 import { CLOSE_KEY } from "./space-sessions.js";
+import * as model from "./model.js";
 
 export default class Confirm {
   init(cx) {
@@ -20,6 +23,12 @@ export default class Confirm {
     const c = p.confirm ?? {};
     const key = c.key || CLOSE_KEY;
     closeOverlay(this.overlay ?? p.overlay);
+    if (c.folder) {
+      const m = model.load();
+      model.removeFolder(m, c.folder);
+      model.save(m);
+      return;
+    }
     setShared(key, { ...(reqOverride ?? c.request), at: Date.now() });
   }
 
@@ -36,8 +45,8 @@ export default class Confirm {
       .id("confirm")
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
-        // Not the Enter that chose this in the menu, still held down.
-        if (e.key === "enter") { if (!e.is_held) this.yes(); }
+        // Not the Enter that chose this in the menu, still held down. What can't be undone needs a click.
+        if (e.key === "enter") { if (!e.is_held) { if (c.danger) closeOverlay(this.overlay ?? p.overlay); else this.yes(); } }
         else if (e.key === "escape") closeOverlay(this.overlay ?? p.overlay);
         else return;
         cx.stop_propagation();
@@ -49,7 +58,7 @@ export default class Confirm {
       .rounded(8)
       .bg(t.popover)
       .text_size(13)
-      .child(h_flex().items_center().gap(8).child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().text_color(t.foreground).child(c.title ?? "Are you sure?")).child(div().flex_none().text_size(11).text_color(t.dim).child(formatShortcut("escape", window()?.platform === "macos"))))
+      .child(h_flex().items_center().gap(8).child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().text_color(t.foreground).child(c.title ?? "Are you sure?")).child(div().flex_none().text_size(11).text_color(t.dim).child(c.danger ? "Enter / Esc 取消" : formatShortcut("escape", window()?.platform === "macos"))))
       .child(div().flex_1().min_h(0).text_color(t.muted).child(c.detail ?? ""))
       .child(
         h_flex()

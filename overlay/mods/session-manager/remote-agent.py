@@ -479,8 +479,9 @@ def scan_opencode(home_dir, machine, limit):
     return out
 
 
-def scan_claude(home_dir, machine):
-    proj_root = os.path.join(home_dir, ".claude", "projects")
+def scan_claude(home_dir, machine, proj_root=None):
+    # A folder in the trash holds transcripts the way a project folder does.
+    proj_root = proj_root or os.path.join(home_dir, ".claude", "projects")
     if not os.path.isdir(proj_root):
         return []
     hist_map = {}
@@ -710,6 +711,38 @@ def apply_overrides(sessions, ov):
     return out
 
 
+def trashed_claude_origin(home_dir, sid, directory, meta):
+    """Where a deleted Claude session's file belongs. Older deletes did not note it; Claude names the folder after the directory."""
+    if meta.get("from"):
+        return meta["from"]
+    project_dir = os.path.join(home_dir, ".claude", "projects", re.sub(r"[^A-Za-z0-9]", "-", str(directory or "")))
+    return os.path.join(project_dir, sid + ".jsonl") if directory and os.path.isdir(project_dir) else ""
+
+
+def list_trashed(rows, ov, trash_base, home_dir):
+    """The deleted sessions that can still be restored, as they will be once they are back."""
+    out = {}
+    for s in rows:
+        k = "%s:%s" % (s["agent"], s["id"])
+        at = (ov.get("deleted") or {}).get(k)
+        if not at:
+            continue
+        meta = (ov.get("deletedMeta") or {}).get(k) or {}
+        src = s["source_path"]
+        if src.startswith(trash_base + os.sep):
+            if os.path.basename(os.path.dirname(src)) != str(at):
+                continue
+            src = trashed_claude_origin(home_dir, s["id"], s["directory"], meta)
+            if not src:
+                continue
+        out[k] = apply_overrides([dict(s, source_path=src, archived=False, hidden=False, deleted_at=at)], {
+            "titles": {k: meta.get("title")},
+            "archived": {k: meta.get("archived")},
+            "pinned": {} if meta.get("pinned") is None else {k: meta["pinned"]},
+        })[0]
+    return list(out.values())
+
+
 def cmd_index(machine, limit):
     home_dir = get_home()
     by_key = {}
@@ -723,6 +756,8 @@ def cmd_index(machine, limit):
         for s in arr:
             by_key["%s:%s" % (s["agent"], s["id"])] = s
     ov = read_json(get_overrides_path(home_dir), {})
+    trash_base = os.path.join(get_data_dir(home_dir), "trash")
+    trashed = list_trashed(list(by_key.values()) + scan_claude(home_dir, machine, trash_base), ov, trash_base, home_dir)
     sessions = apply_overrides(list(by_key.values()), ov)
     sessions.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
     sessions = sessions[:limit]
@@ -733,6 +768,7 @@ def cmd_index(machine, limit):
         "machine": machine,
         "homeDir": home_dir,
         "sessions": sessions,
+        "trashed": trashed,
     }, ensure_ascii=False))
 
 
@@ -1174,8 +1210,9 @@ def cmd_op(action, json_str):
             ov[field] = {}
     items = payload.get("items") or []
     now = int(time.time() * 1000)
-    trash_batch = os.path.join(get_data_dir(home_dir), "trash", str(now))
+    trash_base = os.path.join(get_data_dir(home_dir), "trash")
     moved = []
+    failed = []
     removed_files = []
     removed_db_rows = 0
     affected = 0
@@ -1247,30 +1284,47 @@ def cmd_op(action, json_str):
             removed_db_rows += rd
             native_synced = True
         elif action == "delete":
+            # Deleted twice, for example from two windows: the first one noted what restore needs.
+            if ov["deleted"].get(key):
+                continue
+            matches = glob.glob(os.path.join(home_dir, ".claude", "projects", "*", sid + ".jsonl")) if ag == "claude" else []
             ov["deletedMeta"][key] = {
-                "archived": ov["archived"].get(key),
+                "archived": ov["archived"].get(key) or (now if it.get("archived") else None),
                 "title": ov["titles"].get(key),
                 "pinned": ov["pinned"].get(key) if key in ov["pinned"] else None,
+                "from": matches[0] if matches else None,
             }
             ov["deleted"][key] = now
             ov["archived"].pop(key, None)
             ov["titles"].pop(key, None)
             ov["pinned"].pop(key, None)
-            if ag == "claude":
-                matches = glob.glob(os.path.join(home_dir, ".claude", "projects", "*", sid + ".jsonl"))
-                for src in matches:
-                    try:
-                        os.makedirs(trash_batch, exist_ok=True)
-                        dst = os.path.join(trash_batch, os.path.basename(src))
-                        os.replace(src, dst)
-                        moved.append({"from": src, "to": dst})
-                    except Exception:
-                        pass
+            if matches:
+                # Saved before the file moves, so a delete that is cut short can still be restored.
+                write_json_atomic(ov_path, ov)
+                dst = os.path.join(trash_base, str(now), sid + ".jsonl")
+                try:
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    os.replace(matches[0], dst)
+                    moved.append({"from": matches[0], "to": dst})
+                except Exception:
+                    pass
             elif ag == "codex":
                 run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", (now // 1000, sid))
             elif ag == "opencode":
                 run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = ? WHERE id = ?", (now, sid))
         elif action == "restore":
+            if ag == "claude":
+                dst = trashed_claude_origin(home_dir, sid, it.get("directory"), ov["deletedMeta"].get(key) or {})
+                src = os.path.join(trash_base, str(ov["deleted"].get(key)), sid + ".jsonl")
+                if dst and os.path.exists(src) and not os.path.exists(dst):
+                    try:
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        os.replace(src, dst)
+                    except Exception:
+                        pass
+                if os.path.exists(src) or not glob.glob(os.path.join(home_dir, ".claude", "projects", "*", sid + ".jsonl")):
+                    failed.append({"agent": ag, "id": sid})
+                    continue
             ov["deleted"].pop(key, None)
             prev = ov["deletedMeta"].pop(key, None) or {}
             if prev.get("archived"):
@@ -1284,20 +1338,13 @@ def cmd_op(action, json_str):
                     run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 0, archived_at = NULL WHERE id = ?", (sid,))
                 elif ag == "opencode":
                     run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", (sid,))
-    if action == "restore":
-        for ent in (payload.get("movedTrashFiles") or []):
-            if isinstance(ent, dict) and ent.get("from") and ent.get("to") and os.path.exists(ent["to"]) and not os.path.exists(ent["from"]):
-                try:
-                    os.makedirs(os.path.dirname(ent["from"]), exist_ok=True)
-                    os.replace(ent["to"], ent["from"])
-                except Exception:
-                    pass
     write_json_atomic(ov_path, ov)
     print(json.dumps({
         "ok": True,
         "action": action,
         "affected": affected,
         "movedTrashFiles": moved,
+        "failed": failed,
         "removedFiles": removed_files,
         "removedDbRows": removed_db_rows,
         "nativeSynced": native_synced,
