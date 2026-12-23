@@ -900,7 +900,7 @@ export function extractPreviewTurnsFromLines(agent, rawText, maxTurns = 6) {
 }
 
 // Rule B + explicit manual Space target resolution:
-// 1) If already live in a terminal (and not forcing new tab) -> jump to that terminal.
+// 1) If already live in a terminal -> jump to that terminal, whatever Space was picked: a second copy would write to the same session.
 // 2) If targetSpaceId === "__NEW__" -> create a new local Space at session folder.
 // 3) If targetSpaceId matches a local Space -> restore into that exact Space with session's original folder.
 // 4) Otherwise restore into the currently selected local Space on the left sidebar with session's original folder.
@@ -910,9 +910,8 @@ export function resolveRestoreTarget({
   liveTerm = null,
   homeDir = "",
   targetSpaceId = null,
-  forceNewTab = false,
 } = {}) {
-  if (liveTerm && !forceNewTab) return { action: "jump", terminal: liveTerm };
+  if (liveTerm) return { action: "jump", terminal: liveTerm };
   const wantMachine = normalizeMachine(session?.machine);
   const dir = normalizeDir(session?.directory) || normalizeDir(homeDir) || "/";
   const name = resolveSessionTitle(session).slice(0, 44);
@@ -1368,7 +1367,13 @@ export function reconcileLiveTerminals({
       const low = cand.toLowerCase();
       if (low && !liveTitles.includes(low)) liveTitles.push(low);
     }
-    unmatchedAgentTerms.push({ term: t, addr, machine: tm, agent, pane, tb, normCwd, cleanLiveTitle, rawTabTitle, liveTitles });
+    // Folder and time alone are a guess, and a session called running can only be jumped to. So the guess never falls on
+    // one this terminal cannot be running: it names another, nothing was said in it yet, or it opened after that one went quiet.
+    const argv = (t.foreground?.argv ?? t.argv ?? []).map(String);
+    const guessFrom = parseResumeFromArgv(argv) ? Infinity
+      : argv.some((a) => /^(-c|--continue|-r|--resume|resume)$/.test(a)) ? 0
+      : t.turn === 0 ? Infinity : Number(t.created_ms) || 0;
+    unmatchedAgentTerms.push({ term: t, addr, machine: tm, agent, pane, tb, normCwd, cleanLiveTitle, rawTabTitle, liveTitles, guessFrom });
   }
 
   const SIX_HOURS_MS = 6 * 3600 * 1000;
@@ -1410,13 +1415,13 @@ export function reconcileLiveTerminals({
           }
         }
       }
-      if (score < 0 && exactDir && Number(u.term.turn) > 0 && termRefMs > 0 && ts > 0) {
+      if (score < 0 && exactDir && ts >= u.guessFrom && Number(u.term.turn) > 0 && termRefMs > 0 && ts > 0) {
         const deltaMs = Math.abs(termRefMs - ts);
         if (deltaMs <= TWO_MINUTES_MS) {
           score = 300 - (deltaMs / 1000);
         }
       }
-      if (score < 0 && exactDir && recent && !u.liveTitles.length) {
+      if (score < 0 && exactDir && ts >= u.guessFrom && recent && !u.liveTitles.length) {
         score = 200 + (ts / 1e14);
       }
       if (score > bestScore) {

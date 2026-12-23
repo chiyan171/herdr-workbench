@@ -173,7 +173,8 @@ function findLiveTerminalForJob(job) {
   for (const tm of terms) {
     if (job.liveTerminal && (tm.address === job.liveTerminal || tm.id === job.liveTerminal)) return tm;
     if (job.sessionId) {
-      const hay = `${tm.command ?? ""} ${(tm.argv ?? []).join(" ")} ${tm.title ?? ""}`;
+      // Resumed inside a shell, only the foreground program names the session.
+      const hay = `${tm.command ?? ""} ${(tm.argv ?? []).join(" ")} ${(tm.foreground?.argv ?? []).join(" ")} ${tm.title ?? ""}`;
       if (hay.includes(job.sessionId)) return tm;
     }
   }

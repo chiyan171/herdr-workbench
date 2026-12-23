@@ -514,7 +514,6 @@ test("SM12: Space Picker mirrors left sidebar folders, honors manual targetSpace
       liveTerm: null,
       homeDir,
       targetSpaceId: picked,
-      forceNewTab: true,
     });
     if (picked === "__NEW__") {
       assert.equal(res.action, "space.new");
@@ -1306,7 +1305,6 @@ test("SM22: multi-machine isolation, 4-CLI user vs subagent vs scheduled classif
     session: { id: "oc-1", agent: "opencode", machine: "remote-a", directory: "/home/dev/proj", title: "Remote Work" },
     spacesList,
     targetSpaceId: "__NEW__",
-    forceNewTab: true,
   });
   assert.equal(restoreNew.action, "space.new");
   assert.equal(restoreNew.machine, "remote-a");

@@ -1,4 +1,4 @@
-// NL1-NL9: closing, suspending or resuming an agent never silently loses a draft, interrupts work, starts a second
+// NL1-NL10: closing, suspending or resuming an agent never silently loses a draft, interrupts work, starts a second
 // copy, or drops permission checks. The mods run for real against a stubbed `herdr`; the assertions are what Herdr
 // is asked to do and what the person is shown.
 import test, { after } from "node:test";
@@ -492,5 +492,87 @@ test("NL7: suspending says how many agents stop, are interrupted or lose text, a
     await routes["session-manager.toggle-suspend"]();
     await cx.idle();
     assert.deepEqual(sent.filter(([a]) => a === "send-batch").map(([, p]) => p.items.map((i) => i.address)), [["t1"]]);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+// ---- Item: a running session is only ever jumped to ----
+
+test("NL8: a running session offers no restore and cannot be started a second time; a closed one starts once", posix, async () => {
+  const home = tmpHome();
+  try {
+    const { default: SessionManager } = await import("../overlay/mods/session-manager/main.js");
+    const { default: Scheduler } = await import("../overlay/mods/scheduler/main.js");
+    const starts = () => S.runs.filter((r) => r[0] === "tab.new" || r[0] === "space.new");
+    let view, cx;
+    const open = async (id) => {
+      reset(home); twoAgents();
+      S.D.spaces.push({ id: "s2", name: "other", folder: "/w2", machine: null, tabs: [] });
+      S.exec = async () => ({ code: 0, stdout: "", stderr: "" });
+      cx = makeCx(); view = new SessionManager();
+      view.init({}, cx);
+      await cx.idle();
+      view.sessions = ["sess-0001", "sess-0002", "sess-0009"].map((id) => catalogSession(id, "/w"));
+      view.rebuildPrepared();
+      view.detailKey = `claude:${id}`;
+      return view.render(cx);
+    };
+
+    const running = await open("sess-0001");
+    for (const gone of ["sm-d-restore", "sm-d-spaces", "sm-sp-new", "sm-d-origin-back", "sm-d-origin-set"]) assert.equal(find(running, gone), undefined, gone);
+    assert.doesNotMatch(words(running), /恢复对话|新建标签页/);
+    assert.ok(find(running, "sm-d-reconnect"));
+    find(running, "sm-d-jump").on.on_click(click, cx);
+    // Whoever asks, and whatever Space they name.
+    for (const targetSpaceId of [null, "s2", "__NEW__"]) view.openSession(view.sessions[0], cx, { targetSpaceId });
+    await cx.idle();
+    assert.deepEqual(starts(), []);
+    assert.equal(S.runs.filter((r) => r[0] === "pane.focus" && r[1].pane === "p1").length, 4, "every click goes to it");
+
+    // Not running: it starts where the person chose, and once, even when they change their mind while it starts.
+    const closed = await open("sess-0009");
+    find(closed, "sm-sp-s2").on.on_click(click, cx);
+    find(view.render(cx), "sm-d-restore").on.on_click(click, cx);
+    find(view.render(cx), "sm-sp-new").on.on_click(click, cx);
+    find(view.render(cx), "sm-d-restore").on.on_click(click, cx);
+    await cx.idle();
+    assert.deepEqual(starts().map((r) => [r[0], r[1].space]), [["tab.new", "s2"]]);
+
+    // The scheduler's "open" for a job whose session is running.
+    reset(home); twoAgents();
+    Scheduler.prototype.openJobSession({ name: "Nightly", agent: "claude", sessionId: "sess-0001", cwd: "/w" }, makeCx());
+    assert.deepEqual(starts(), []);
+    assert.ok(S.runs.some((r) => r[0] === "pane.focus" && r[1].pane === "p1"));
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("NL9: an agent that only shares the folder does not make a closed session look running, so it can still be opened", posix, async () => {
+  const home = tmpHome();
+  try {
+    const minutes = (n) => Date.now() - n * 60000;
+    // One session, last used 10 minutes ago, and one other agent in its folder.
+    const opened = async (argv, extra) => {
+      reset(home); twoAgents();
+      S.D.spaces[0].tabs.pop(); S.D.panes.pop();
+      S.D.terminals = [{ ...agentTerm("t1", argv, { status: "idle", title: "Claude Code" }), ...extra }];
+      S.exec = async () => ({ code: 0, stdout: "", stderr: "" });
+      // Links are remembered per terminal: a module of its own for each case.
+      const { default: SessionManager } = await import(`../overlay/mods/session-manager/main.js?nl9=${encodeURIComponent(JSON.stringify([argv, extra]))}`);
+      const cx = makeCx(), view = new SessionManager();
+      view.init({}, cx);
+      await cx.idle();
+      view.sessions = [catalogSession("sess-0009", "/w", { timestamp: new Date(minutes(10)).toISOString() })];
+      view.rebuildPrepared();
+      view.detailKey = "claude:sess-0009";
+      const restore = find(view.render(cx), "sm-d-restore");
+      restore?.on.on_click(click, cx);
+      await cx.idle();
+      return S.runs.filter((r) => r[0] === "tab.new").length;
+    };
+    assert.equal(await opened(["claude", "--resume", "sess-0002"], { turn: 3, created_ms: minutes(60) }), 1, "it runs another session");
+    assert.equal(await opened(["claude"], { turn: 0, created_ms: minutes(60) }), 1, "nothing was said in it yet");
+    assert.equal(await opened(["claude"], { turn: 1, created_ms: minutes(9) }), 1, "it opened after the session went quiet");
+    // These may well be running it, and starting a second copy is worse than a jump.
+    assert.equal(await opened(["claude"], { turn: 1, created_ms: minutes(60) }), 0);
+    assert.equal(await opened(["claude", "--continue"], { turn: 0, created_ms: minutes(1) }), 0);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });

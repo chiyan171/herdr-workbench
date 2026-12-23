@@ -1033,13 +1033,8 @@ export default class SessionManager extends View {
     notify({ title: "会话管理", body: "已复制恢复命令到剪贴板", level: "info", timeout: 2000 });
   }
 
-  openSession(session, cx, { targetSpaceId = null, forceNewTab = false } = {}) {
+  openSession(session, cx, { targetSpaceId = null } = {}) {
     if (!session) return;
-    const guardKey = `${session.agent}:${session.id}:${targetSpaceId || "auto"}`;
-    const lastOpen = this.openingGuard.get(guardKey) || 0;
-    if (Date.now() - lastOpen < 5000) return;
-    this.openingGuard.set(guardKey, Date.now());
-
     const m = normalizeMachine(session.machine);
     const lk = liveSessionKey(m, session.id);
     const liveTerm = this.liveCache.map?.get(lk)
@@ -1058,12 +1053,15 @@ export default class SessionManager extends View {
       liveTerm,
       homeDir: effHome,
       targetSpaceId,
-      forceNewTab,
     });
     if (target.action === "jump") {
       jumpToTerminal(target.terminal);
       return;
     }
+    // Not per Space: picking another one while the first is still starting would start it twice.
+    const guardKey = sessionItemKey(session);
+    if (Date.now() - (this.openingGuard.get(guardKey) || 0) < 5000) return;
+    this.openingGuard.set(guardKey, Date.now());
     const dir = target.folder;
     cx.spawn(async (cx) => {
       const localWin = !m && isWinPlatform(app()?.platform);
@@ -1086,7 +1084,7 @@ export default class SessionManager extends View {
       if (target.action === "tab.new") {
         // If this session currently holds an active suspended shell slot (`suspended.json`), resume it via
         // `spaces-sidebar.openSession` so `runOpen` restores in-place and prunes the suspended record.
-        if (!forceNewTab) {
+        if (!targetSpaceId) {
           const suspEntries = cacheState.suspendStore?.byMachine?.[m]?.entries ?? [];
           const suspMatch = suspEntries.find((e) => String(e?.sessionId || "") === String(session.id)
             && String(e?.agent || "").toLowerCase() === String(session.agent || "").toLowerCase());
@@ -2586,9 +2584,9 @@ export default class SessionManager extends View {
       // Restore to Target Space Bento Card (ALL Spaces listed unclipped, grouped by sidebar folder!)
       .child(v_flex().w_full().min_w(0).p(11).gap(8).rounded(9).bg(t.raised).border_1().border_color(t.border).shadow_xs()
         .child(h_flex().w_full().items_center().gap(6)
-          .child(div().text_size(12).font_semibold().text_color(t.foreground).child("恢复对话到指定 Space"))
+          .child(div().text_size(12).font_semibold().text_color(t.foreground).child(isLive ? "会话正在运行" : "恢复对话到指定 Space"))
           .child(div().flex_1())
-          .child(div().px(6).h(17).flex().items_center().rounded(8).bg(t.background).text_size(10).text_color(t.muted).child(`共 ${spaceItems.length} 个${sMachine ? ` ${sMachine}` : "本地"} Space`)))
+          .when(!isLive, (e) => e.child(div().px(6).h(17).flex().items_center().rounded(8).bg(t.background).text_size(10).text_color(t.muted).child(`共 ${spaceItems.length} 个${sMachine ? ` ${sMachine}` : "本地"} Space`))))
         // Remembered origin sidebar Folder + Space banner (origin-pinned: never overwritten by accidental restore)
         .child(h_flex().id("sm-d-origin").w_full().min_w(0).px(8).py(5).gap(6).items_center().rounded(7).border_1()
           .when(originView.recorded && originView.exists, (e) => e.bg(tint(t.accent, "10")).border_color(tint(t.accent, "38")))
@@ -2603,12 +2601,12 @@ export default class SessionManager extends View {
             .child(originView.recorded
               ? (originView.exists ? originView.label : `${originView.label}（原 Space 已不存在）`)
               : "未记录（运行或恢复一次后自动记住）"))
-          .when(originView.recorded && originView.exists && selectedSpaceId !== originView.spaceId, (e) => e.child(div().id("sm-d-origin-back").flex_none().px(6).h(18).flex().items_center().rounded(5).cursor_pointer()
+          .when(!isLive && originView.recorded && originView.exists && selectedSpaceId !== originView.spaceId, (e) => e.child(div().id("sm-d-origin-back").flex_none().px(6).h(18).flex().items_center().rounded(5).cursor_pointer()
             .bg(tint(t.accent, "20")).text_size(10).font_medium().text_color(t.accent).hover((h) => h.bg(tint(t.accent, "32")))
             .tooltip(`切回原属 Space：${originView.label}`)
             .on_click((_e, cx) => { this.targetSpaceManual = true; this.targetSpaceId = originView.spaceId; cx.notify(); })
             .child("回到原属")))
-          .when(Boolean(selectedSpace) && (!originView.recorded || !originView.exists || selectedSpace.id !== originView.spaceId) && !s._liveOnly, (e) => e.child(div().id("sm-d-origin-set").flex_none().px(6).h(18).flex().items_center().rounded(5).cursor_pointer()
+          .when(!isLive && Boolean(selectedSpace) && (!originView.recorded || !originView.exists || selectedSpace.id !== originView.spaceId) && !s._liveOnly, (e) => e.child(div().id("sm-d-origin-set").flex_none().px(6).h(18).flex().items_center().rounded(5).cursor_pointer()
             .bg(t.background).border_1().border_color(t.border).text_size(10).text_color(t.muted).hover((h) => h.bg(t.hover).text_color(t.foreground))
             .tooltip(`手动将原属位置设为「${selectedSpace.groupName ? `${selectedSpace.groupName} / ` : ""}${selectedSpace.name}」`)
             .on_click((_e, cx) => this.setOriginSpace(s, selectedSpace.id, cx, { force: true }))
@@ -2621,7 +2619,7 @@ export default class SessionManager extends View {
             .child(h_flex().id("sm-d-jump").flex_1().min_w(0).h(30).px(10).gap(6).items_center().justify_center().rounded(7).cursor_pointer()
               .bg(tint(t.ansi2, "20")).border_1().border_color(tint(t.ansi2, "55")).text_size(12).font_semibold().text_color(t.ansi2)
               .hover((h) => h.bg(tint(t.ansi2, "30")))
-              .on_click((_e, cx) => this.openSession(s, cx, { forceNewTab: false }))
+              .on_click((_e, cx) => this.openSession(s, cx))
               .child(canOfferReconnect ? "↗ 运行中 · 跳转标签页" : "↗ 该会话正在运行中 · 立即跳转到标签页"))
             .when(canOfferReconnect, (r) => r.child(h_flex().id("sm-d-reconnect").flex_none().h(30).px(10).gap(4).items_center().justify_center().rounded(7)
               .text_size(11.5).font_medium().border_1()
@@ -2634,49 +2632,50 @@ export default class SessionManager extends View {
               .child(isReconnecting ? "重连中…" : (liveBusy ? "任务中禁重连" : "↻ 重连刷新标题")))));
         })
         // Primary CTA & launch summary pinned at top of Space card so user never has to scroll past 19 Spaces
-        .child(h_flex().id("sm-d-restore").w_full().h(32).px(12).gap(6).items_center().justify_center().rounded(7).cursor_pointer()
-          .bg(t.accent).text_color(t.background).text_size(12).font_semibold().shadow_xs()
-          .hover((h) => h.bg(tint(t.accent, "dd")))
-          .on_click((_e, cx) => this.openSession(s, cx, { targetSpaceId: selectedSpaceId, forceNewTab: true }))
-          .child(selectedSpace ? `▶ 恢复对话到「${selectedSpace.name}」` : "▶ 在新 Space 恢复对话"))
-        .child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim)
-          .child(selectedSpace
-            ? `将在「${selectedSpace.name}」新建标签页 · 终端目录 ${tidy || projName}`
-            : `将在新 Space 启动 · 终端目录 ${tidy || projName}`))
-        .when(spaceItems.length > 6, (e) => e.child(h_flex().w_full().h(24).pl(7).pr(4).gap(4).items_center().rounded(6).bg(t.background).border_1().border_color(t.border)
-          .child(svg(CHROME("search")).size(11).flex_none().text_color(t.dim))
-          .child(Input.new(this.spaceSearchInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
-          .when(Boolean(this.spaceQuery || this.spaceSearchInput.value()), (x) => x.child(div().id("sm-sp-q-clear").flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空 Space 筛选")
-            .on_click((_e, cx) => { cx.stop_propagation(); this.spaceQuery = ""; this.spaceSearchInput.set_value(""); this.spaceSearchInput.focus(); cx.notify(); }).child("✕")))))
-        // Full unclipped grouped Space list (ZERO nested overflow_y_scrollbar!)
-        .child(v_flex().id("sm-d-spaces").w_full().gap(6)
-          .children(groupedSpaces.map((grp, gi) => v_flex().id(`sm-spg-${gi}`).w_full().gap(2)
-            .when(Boolean(grp.group), (e) => e.child(h_flex().w_full().px(4).pt(gi > 0 ? 4 : 0).gap(5).items_center()
-              .child(div().text_size(10).font_semibold().text_color(t.dim).child(grp.group))
-              .child(div().text_size(9.5).text_color(t.dim).child(`(${grp.items.length})`))
-              .child(div().flex_1().h(1).bg(t.border))))
-            .children(grp.items.map((sp) => {
-              const on = selectedSpaceId === sp.id;
-              return h_flex().id(`sm-sp-${sp.id}`).w_full().min_w(0).h(26).px(7).gap(6).items_center().rounded(6).cursor_pointer()
-                .when(on, (e) => e.bg(tint(t.accent, "20")).border_1().border_color(tint(t.accent, "55")))
-                .when(!on, (e) => e.hover((h) => h.bg(t.hover)))
-                .on_click((_e, cx) => { this.targetSpaceManual = true; this.targetSpaceId = sp.id; cx.notify(); })
-                .child(div().flex_none().w(12).h(12).flex().items_center().justify_center().rounded(6).border_1()
-                  .border_color(on ? t.accent : t.border).bg(on ? t.accent : t.background)
-                  .text_size(8).text_color(t.background).child(on ? "✓" : ""))
-                .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(on ? t.foreground : t.muted).child(sp.name))
-                .when(originView.recorded && originView.spaceId === sp.id, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "26")).border_1().border_color(tint(t.accent, "50")).text_size(9.5).font_semibold().text_color(t.accent).child("原属")))
-                .when(sp.matchedDir, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "1e")).text_size(9.5).text_color(t.accent).child("同目录")))
-                .when(sp.active, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.ansi2, "1c")).text_size(9.5).text_color(t.ansi2).child("当前")));
-            }))))
-          .child(h_flex().id("sm-sp-new").w_full().min_w(0).h(26).px(7).mt(2).gap(6).items_center().rounded(6).cursor_pointer().border_1().border_color(t.border)
-            .when(selectedSpaceId === "__NEW__", (e) => e.bg(tint(t.accent, "20")).border_color(tint(t.accent, "55")))
-            .when(selectedSpaceId !== "__NEW__", (e) => e.bg(t.background).hover((h) => h.bg(t.hover)))
-            .on_click((_e, cx) => { this.targetSpaceManual = true; this.targetSpaceId = "__NEW__"; cx.notify(); })
-            .child(div().flex_none().w(12).h(12).flex().items_center().justify_center().rounded(6).border_1()
-              .border_color(selectedSpaceId === "__NEW__" ? t.accent : t.border).bg(selectedSpaceId === "__NEW__" ? t.accent : t.background)
-              .text_size(8).text_color(t.background).child(selectedSpaceId === "__NEW__" ? "✓" : ""))
-            .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child("+ 新建独立 Space")))))
+        .when(!isLive, (card) => card
+          .child(h_flex().id("sm-d-restore").w_full().h(32).px(12).gap(6).items_center().justify_center().rounded(7).cursor_pointer()
+            .bg(t.accent).text_color(t.background).text_size(12).font_semibold().shadow_xs()
+            .hover((h) => h.bg(tint(t.accent, "dd")))
+            .on_click((_e, cx) => this.openSession(s, cx, { targetSpaceId: selectedSpaceId }))
+            .child(selectedSpace ? `▶ 恢复对话到「${selectedSpace.name}」` : "▶ 在新 Space 恢复对话"))
+          .child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim)
+            .child(selectedSpace
+              ? `将在「${selectedSpace.name}」新建标签页 · 终端目录 ${tidy || projName}`
+              : `将在新 Space 启动 · 终端目录 ${tidy || projName}`))
+          .when(spaceItems.length > 6, (e) => e.child(h_flex().w_full().h(24).pl(7).pr(4).gap(4).items_center().rounded(6).bg(t.background).border_1().border_color(t.border)
+            .child(svg(CHROME("search")).size(11).flex_none().text_color(t.dim))
+            .child(Input.new(this.spaceSearchInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
+            .when(Boolean(this.spaceQuery || this.spaceSearchInput.value()), (x) => x.child(div().id("sm-sp-q-clear").flex_none().px(3).rounded(4).text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空 Space 筛选")
+              .on_click((_e, cx) => { cx.stop_propagation(); this.spaceQuery = ""; this.spaceSearchInput.set_value(""); this.spaceSearchInput.focus(); cx.notify(); }).child("✕")))))
+          // Full unclipped grouped Space list (ZERO nested overflow_y_scrollbar!)
+          .child(v_flex().id("sm-d-spaces").w_full().gap(6)
+            .children(groupedSpaces.map((grp, gi) => v_flex().id(`sm-spg-${gi}`).w_full().gap(2)
+              .when(Boolean(grp.group), (e) => e.child(h_flex().w_full().px(4).pt(gi > 0 ? 4 : 0).gap(5).items_center()
+                .child(div().text_size(10).font_semibold().text_color(t.dim).child(grp.group))
+                .child(div().text_size(9.5).text_color(t.dim).child(`(${grp.items.length})`))
+                .child(div().flex_1().h(1).bg(t.border))))
+              .children(grp.items.map((sp) => {
+                const on = selectedSpaceId === sp.id;
+                return h_flex().id(`sm-sp-${sp.id}`).w_full().min_w(0).h(26).px(7).gap(6).items_center().rounded(6).cursor_pointer()
+                  .when(on, (e) => e.bg(tint(t.accent, "20")).border_1().border_color(tint(t.accent, "55")))
+                  .when(!on, (e) => e.hover((h) => h.bg(t.hover)))
+                  .on_click((_e, cx) => { this.targetSpaceManual = true; this.targetSpaceId = sp.id; cx.notify(); })
+                  .child(div().flex_none().w(12).h(12).flex().items_center().justify_center().rounded(6).border_1()
+                    .border_color(on ? t.accent : t.border).bg(on ? t.accent : t.background)
+                    .text_size(8).text_color(t.background).child(on ? "✓" : ""))
+                  .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(on ? t.foreground : t.muted).child(sp.name))
+                  .when(originView.recorded && originView.spaceId === sp.id, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "26")).border_1().border_color(tint(t.accent, "50")).text_size(9.5).font_semibold().text_color(t.accent).child("原属")))
+                  .when(sp.matchedDir, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "1e")).text_size(9.5).text_color(t.accent).child("同目录")))
+                  .when(sp.active, (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.ansi2, "1c")).text_size(9.5).text_color(t.ansi2).child("当前")));
+              }))))
+            .child(h_flex().id("sm-sp-new").w_full().min_w(0).h(26).px(7).mt(2).gap(6).items_center().rounded(6).cursor_pointer().border_1().border_color(t.border)
+              .when(selectedSpaceId === "__NEW__", (e) => e.bg(tint(t.accent, "20")).border_color(tint(t.accent, "55")))
+              .when(selectedSpaceId !== "__NEW__", (e) => e.bg(t.background).hover((h) => h.bg(t.hover)))
+              .on_click((_e, cx) => { this.targetSpaceManual = true; this.targetSpaceId = "__NEW__"; cx.notify(); })
+              .child(div().flex_none().w(12).h(12).flex().items_center().justify_center().rounded(6).border_1()
+                .border_color(selectedSpaceId === "__NEW__" ? t.accent : t.border).bg(selectedSpaceId === "__NEW__" ? t.accent : t.background)
+                .text_size(8).text_color(t.background).child(selectedSpaceId === "__NEW__" ? "✓" : ""))
+              .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child("+ 新建独立 Space"))))))
       // Metadata Bento Card
       .child(v_flex().w_full().min_w(0).p(10).gap(5).rounded(9).bg(t.raised).border_1().border_color(t.border).shadow_xs()
         .child(div().text_size(11).font_semibold().text_color(t.dim).child("会话元数据"))
