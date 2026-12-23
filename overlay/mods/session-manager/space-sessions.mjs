@@ -611,14 +611,12 @@ export async function runClose({ dataDir, payload = {}, homeDir = os.homedir(), 
   if (!preKey && running && agent) preKey = sessionItemKey({ machine, agent, id: running.sessionId });
   if (!preKey && agent) preKey = findFallbackKey();
 
-  const skipDraftCheck = payload.skipDraftCheck === true && Boolean(preKey);
   if (!payload.force) {
     if (isTerminalBusy(info)) return { ok: false, confirm: "busy" };
-    if (!skipDraftCheck) {
-      const screen = await hcRead(address, 45);
-      if (detectUnsentDraftHeuristic(agent, screen).hasDraft) return { ok: false, confirm: "draft" };
-      if (!preKey && !running && !detectBrandNewEmptyAgent(agent, screen, info)) return { ok: false, confirm: "unknown" };
-    }
+    const screen = await hcRead(address, 45);
+    if (!screen.trim()) return { ok: false, confirm: "unread" };
+    if (detectUnsentDraftHeuristic(agent, screen).hasDraft) return { ok: false, confirm: "draft" };
+    if (!preKey && !running && !detectBrandNewEmptyAgent(agent, screen, info)) return { ok: false, confirm: "unknown" };
   }
   // Low-frequency `keepShell` ("退回到 Shell"): if there is no shell under the agent, split one beside it first so the tab stays.
   if (keepShell && !wrapped && !payload.hasShell) return { ok: false, needsShell: true };
@@ -796,7 +794,6 @@ export async function runBatchClose({ dataDir, payload = {}, homeDir = os.homedi
   const forceAll = payload.force === true;
   const keepShell = payload.keepShell === true;
   const fastCloseAll = payload.fastClose === true;
-  const skipDraftAll = payload.skipDraftCheck === true;
   const concurrency = Math.max(1, Math.min(6, Number(payload.concurrency) || 4));
   const sharedRunner = runner || makeHcRunner({ hcBin, env: buildSafeEnv(homeDir), mockBinDir, homeDir });
   const raw = await runPool(items, concurrency, async (item) => {
@@ -808,7 +805,6 @@ export async function runBatchClose({ dataDir, payload = {}, homeDir = os.homedi
           force: forceAll || item.force === true,
           keepShell,
           fastClose: fastCloseAll || item.fastClose === true,
-          skipDraftCheck: skipDraftAll || item.skipDraftCheck === true,
           timings: payload.timings ?? item.timings,
         },
       });

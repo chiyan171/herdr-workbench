@@ -376,6 +376,7 @@ test("AC6: executeCompactOp survives herdr-core draft_wait + post-Enter confirma
               export const notify = (n) => S().notifications.push(n);
               export const readTextFile = async () => null;
               export const writeTextFile = async () => null;
+              export const hc = async () => ({ code: 0, stdout: "> ", stderr: "" });
               export const exec = async (cmd, args = [], opts = {}) => {
                 const s = S();
                 s.execCalls.push({ cmd, args, opts });
@@ -593,6 +594,7 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
               export const notify = (n) => S().notifications.push(n);
               export const readTextFile = async () => null;
               export const writeTextFile = async () => null;
+              export const hc = async () => ({ code: 0, stdout: "> ", stderr: "" });
               export const exec = async (cmd, args = [], opts = {}) => {
                 const s = S();
                 s.execCalls.push({ cmd, args, opts });
@@ -664,7 +666,7 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
       state.runCalls,
       ["/", "c", "o", "m", "p", "a", "c", "t", "enter"].map((keys) => ({ cmd: "terminal.send_key", args: { keys, terminal: "t158" } })),
     );
-    assert.deepEqual(state.sleepCalls, [20]);
+    assert.deepEqual(state.sleepCalls, [4000, 20], "4000 is the limit on reading the input box");
     assert.equal(state.clipboardReads, 0, "default /compact must not read clipboard");
     assert.deepEqual(state.clipboardWrites, [], "default /compact must not write clipboard");
     assert.equal(state.clipboard, "keep-my-clipboard");
@@ -729,7 +731,7 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
       { cmd: "terminal.paste", args: undefined },
       { cmd: "terminal.send_key", args: { keys: "enter", terminal: "t158" } },
     ]);
-    assert.deepEqual(state.sleepCalls, [60, 40, 60, 60]);
+    assert.deepEqual(state.sleepCalls, [4000, 60, 40, 60, 60]);
     assert.equal(
       state.execCalls.some((c) => [c.cmd, ...c.args].join(" ").includes("send --json")),
       false,

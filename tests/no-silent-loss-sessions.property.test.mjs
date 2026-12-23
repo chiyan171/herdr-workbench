@@ -10,7 +10,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeSourceFingerprint } from "../overlay/mods/session-manager/session-index.mjs";
-import { runOpen } from "../overlay/mods/session-manager/space-sessions.mjs";
+import { runBatchClose, runOpen } from "../overlay/mods/session-manager/space-sessions.mjs";
+import { runPreflightAction } from "../overlay/mods/session-manager/session-restart.mjs";
 import { runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
 
 const MODS = path.join(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods");
@@ -40,16 +41,17 @@ const KIT = url(`
   class Scroll { static new() { return new Scroll(); } scroll_to_item() {} release() {} }
   export const ScrollHandle = Scroll, VirtualListScrollHandle = Scroll;
   export class InputState { static new() { return new InputState(); } on() {} value() { return this.v ?? ""; } set_value(v) { this.v = v; } focus() {} release() {} }
-  export const Input = { new: el }, Button = { new: el }, Scrollbar = { vertical: el, horizontal: el };`);
+  export const Input = { new: el }, Button = { new: el }, Textarea = Input, TextareaState = InputState, Scrollbar = { vertical: el, horizontal: el };`);
 const HERDR = url(`
   const S = globalThis.__nls, D = S.D;
-  export const spaces = () => D.spaces ?? [], panes = () => D.panes ?? [], terminals = () => D.terminals ?? [], agents = () => [];
+  export const spaces = () => D.spaces ?? [], panes = () => D.panes ?? [], terminals = () => D.terminals ?? [], agents = () => D.agents ?? [];
   export const machines = () => D.machines ?? [{ name: null, layout: "ready" }], focused = () => D.focused ?? null, props = () => D.props ?? {};
   export const shared = (k) => S.shared[k] ?? null, setShared = (k, v) => { S.shared[k] = v; };
   export const run = (...a) => { S.runs.push(a); }, notify = (n) => { S.notifies.push(n); };
   export const openOverlay = (o) => { S.overlays.push(o); return S.overlays.length; }, closeOverlay = () => {};
   export const exec = (...a) => S.exec(...a), hc = (args) => S.hc(args), nextCommand = () => new Promise((r) => { S.waiting.push(r); });
   export const home = () => S.home, appHome = () => S.appHome, checking = () => false, settings = () => ({});
+  export const terminalRows = () => [];
   export const window = () => ({ visible: true, platform: "macos", width: 1400, height: 900 }), app = window;
   export const theme = () => new Proxy({}, { get: () => "#112233" }), layout = () => ({}), layoutOptions = () => ({}), keys = () => [];
   export const readTextFile = async () => null, writeTextFile = async () => null, watchFolder = () => {}, knownAgents = async () => [];`);
@@ -198,5 +200,217 @@ test("NL2: a session the person started with the flag keeps it through suspend; 
     const r = await runOpen({ dataDir: home, homeDir: home, runner, payload: { key: "claude:sess-0003", space: "s1", timings } });
     assert.equal(r.mode, "in-place", r.reason);
     assert.ok(sent.at(-1).endsWith("claude --resume sess-0003"), sent.at(-1));
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+// ---- Item: closing never loses unsent text without asking ----
+
+const RULE = "─".repeat(40);
+const EMPTY = `Stub agent\n${RULE}\n❯ \n${RULE}\n  ? for shortcuts`;
+const DRAFT = `Stub agent\n${RULE}\n❯ half a thought\n${RULE}\n  ? for shortcuts`;
+const read = (stdout) => async () => ({ code: 0, stdout, stderr: "" });
+// Every way the screen can stay unknown: hc fails, hc cannot start, hc never answers, the screen comes back blank.
+const UNREADABLE = { failed: async () => ({ code: 1, stdout: "", stderr: "no such terminal" }), "not started": async () => { throw new Error("hc not found"); }, "no answer": () => new Promise(() => {}), blank: read("\n\n") };
+const asked = () => S.overlays.at(-1)?.props?.confirm;
+const ends = () => S.runs.filter((r) => ["pane.close", "tab.close", "terminal.send_key", "terminal.paste"].includes(r[0]));
+
+// Two tabs with an agent each, so nothing here is the last tab of its space.
+function twoAgents(state = "idle") {
+  S.D.spaces = [{ id: "s1", name: "work", folder: "/w", machine: null, active: true, tabs: [{ id: "tb1", name: "First", active: true }, { id: "tb2", name: "Second" }] }];
+  S.D.terminals = ["1", "2"].map((n) => agentTerm(`t${n}`, ["claude", "--resume", `sess-000${n}`], { status: state }));
+  S.D.panes = ["1", "2"].map((n) => ({ pane: `p${n}`, tab: `tb${n}`, terminal: `t${n}`, status: state, cwd: "/w", program: { key: "claude", name: "Claude", agent: true, shell: false } }));
+  S.D.agents = ["1", "2"].map((n) => ({ address: `t${n}`, pane: `p${n}`, tab: `tb${n}`, space: "s1", status: state, title: `Work ${n}`, program: { key: "claude", name: "Claude" } }));
+}
+
+test("NL3: the sidebar's x asks before unsent text is lost, and closes nothing it could not check", async () => {
+  const home = tmpHome();
+  try {
+    const { SpaceSessions, CLOSE_KEY } = await import("../overlay/mods/spaces-sidebar/space-sessions.js");
+    const press = async (hc, { state = "idle", answer = false } = {}) => {
+      reset(home); twoAgents(state); S.hc = hc;
+      const cx = makeCx(), ss = new SpaceSessions();
+      ss.refresh = () => {};
+      ss.catalog = { bySpace: {}, byFolder: {}, links: { t1: "claude:sess-0001" } };
+      ss.worker = async () => ({ ok: true, key: "claude:sess-0001", id: "sess-0001", agent: "claude" });
+      ss.close(S.D.agents[0], "Work 1", cx);
+      await cx.idle();
+      if (answer) {
+        assert.equal(asked().key, CLOSE_KEY);
+        S.shared[CLOSE_KEY] = { ...asked().request, at: Date.now() };
+        ss.takeRequest(cx);
+        await cx.idle();
+      }
+    };
+    await press(read(EMPTY));
+    assert.deepEqual(ends(), [["pane.close", { pane: "p1" }]]);
+    assert.equal(S.overlays.length, 0);
+
+    // The first line of a long text is far above the bottom of the screen.
+    const long = `Stub agent\n${RULE}\n❯ first line\n${Array.from({ length: 30 }, (_, i) => `  line ${i}`).join("\n")}\n${RULE}\n  ? for shortcuts`;
+    for (const screen of [DRAFT, long, EMPTY.replace("❯ ", "❯ x")]) {
+      await press(read(screen));
+      assert.deepEqual(ends(), [], screen);
+      assert.match(asked().detail, /没发送的内容/);
+    }
+    for (const [how, hc] of Object.entries(UNREADABLE)) {
+      await press(hc);
+      assert.deepEqual(ends(), [], how);
+      assert.match(asked().detail, /没能读到|无法确认/, how);
+    }
+    // Work that starts while the screen is read is not interrupted either.
+    await press(async () => { S.D.agents[0].status = "working"; return { code: 0, stdout: EMPTY, stderr: "" }; });
+    assert.deepEqual(ends(), []);
+    assert.match(asked().detail, /正在执行任务/);
+    await press(read(DRAFT), { answer: true });
+    assert.deepEqual(ends(), [["pane.close", { pane: "p1" }]], "yes closes it");
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("NL4: closing many at once leaves the ones with unsent text or an unreadable screen open, and says how many", posix, async () => {
+  const home = tmpHome();
+  try {
+    reset(home);
+    const { SpaceSessions } = await import("../overlay/mods/spaces-sidebar/space-sessions.js");
+    const n = [1, 2, 3], screens = { t1: EMPTY, t2: DRAFT, t3: "" }, killed = [];
+    S.D.spaces = [{ id: "s1", name: "work", machine: null, tabs: [...n.map((i) => ({ id: `tb${i}` })), { id: "tb4" }] }];
+    S.D.panes = n.map((i) => ({ pane: `p${i}`, tab: `tb${i}`, terminal: `t${i}` }));
+    S.D.terminals = n.map((i) => agentTerm(`t${i}`, ["claude", "--resume", `sess-000${i}`]));
+    const runner = {
+      isRpcEnabled: true, hcGet: async (a) => S.D.terminals.find((t) => t.address === a) ?? null, hcRead: async (a) => screens[a],
+      hcExec: async () => ({ code: 0, stdout: "", stderr: "" }), hcKill: async (a) => { killed.push(a); return { code: 0, viaRpc: true, result: { state: "finished" } }; },
+    };
+    const cx = makeCx(), ss = new SpaceSessions();
+    ss.refresh = () => {};
+    ss.catalog = { bySpace: {}, byFolder: {}, links: Object.fromEntries(n.map((i) => [`t${i}`, `claude:sess-000${i}`])) };
+    ss.worker = (action, payload) => { assert.equal(action, "batch-close"); return runBatchClose({ dataDir: home, homeDir: home, runner, payload }); };
+    ss.batchClose(n.map((i) => ({ address: `t${i}`, pane: `p${i}`, tab: `tb${i}`, spaceId: "s1", status: "idle", title: `Work ${i}` })), cx);
+    await cx.idle();
+    assert.deepEqual(killed, ["t1"]);
+    assert.deepEqual(ends(), [["pane.close", { pane: "p1" }]]);
+    assert.match(S.notifies.at(-1).body, /已关闭 1 个.*跳过 2 个/);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("NL5: a tab or pane is not closed over an agent's unsent text or running work: x, Cmd+W, Cmd+Shift+W, right-click", async () => {
+  const home = tmpHome();
+  try {
+    const { default: Tabs } = await import("../overlay/mods/tabs-names/main.js");
+    const find = (node, id) => (node?.idName === id ? node : (node?.kids ?? []).map((k) => find(k, id)).find(Boolean));
+    const click = { stop_propagation() {} };
+    const command = (name) => async (view, cx) => { S.waiting.shift()(name); };
+    const routes = {
+      x: async (view, cx) => find(view.render(cx), "close-tb1").on.on_click(click, cx),
+      "Cmd+W": command("close-tab"),
+      "Cmd+Shift+W": command("close-pane"),
+      "right-click": async (view, cx) => {
+        find(view.render(cx), "tab-tb1").on["on_mouse_down:right"](click, cx);
+        const menu = S.overlays.pop();
+        const { default: Menu } = await import(`../overlay/mods/${menu.mod}/main.js`);
+        S.D.props = menu.props;
+        const m = new Menu();
+        m.init({}, cx);
+        m.choose(2, cx);
+        view.drainSharedSafeClose(cx);
+      },
+    };
+    const go = async (route, hc, state) => {
+      reset(home); twoAgents(state); S.hc = hc;
+      S.D.focused = { pane: "p1", tab: "tb1", terminal: "t1" };
+      const cx = makeCx(), view = new Tabs();
+      view.init({}, cx);
+      await cx.idle();
+      await routes[route](view, cx);
+      await cx.idle();
+      return { view, cx };
+    };
+    for (const route of Object.keys(routes)) {
+      const kind = route === "Cmd+Shift+W" ? ["pane.close", { pane: "p1" }] : ["tab.close", { id: "tb1" }];
+      await go(route, read(EMPTY));
+      assert.deepEqual(ends(), [kind], `${route}: an empty box closes without a question`);
+      assert.equal(S.overlays.length, 0, route);
+
+      const { view, cx } = await go(route, read(DRAFT));
+      assert.deepEqual(ends(), [], route);
+      assert.match(asked().detail, /没发送的内容/, route);
+      S.shared[asked().key] = { ...asked().request, at: Date.now() };
+      view.drainSharedSafeClose(cx);
+      await cx.idle();
+      assert.deepEqual(ends(), [kind], `${route}: yes closes it`);
+
+      await go(route, read(EMPTY), "working");
+      assert.deepEqual(ends(), [], route);
+      assert.match(asked().detail, /正在执行任务/, route);
+    }
+    for (const [how, hc] of Object.entries(UNREADABLE)) {
+      await go("x", hc);
+      assert.deepEqual(ends(), [], how);
+      assert.match(asked().detail, /没能读到/, how);
+    }
+    // A plain shell has nothing to ask about, and its screen is not read.
+    reset(home); twoAgents();
+    S.D.terminals[0] = shellTerm("t1"); Object.assign(S.D.panes[0], { status: null, program: { key: "zsh", shell: true } });
+    S.hc = async () => assert.fail("a shell was read");
+    const cx = makeCx(), view = new Tabs();
+    view.init({}, cx);
+    view.enqueueSafeClose({ kind: "tab", tabId: "tb1" }, cx);
+    await cx.idle();
+    assert.deepEqual(ends(), [["tab.close", { id: "tb1" }]]);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("NL6: restart, reconnect and compact do not throw away or send what is in the input box", posix, async () => {
+  const home = tmpHome();
+  try {
+    const { default: Pane } = await import("../overlay/mods/pane-names/main.js");
+    const { default: SessionManager } = await import("../overlay/mods/session-manager/main.js");
+    const { default: Orchestrator } = await import("../overlay/mods/agent-orchestrator/main.js");
+    const setup = (hc) => { reset(home); twoAgents(); S.hc = hc; };
+
+    for (const [hc, said] of [[read(DRAFT), /未发送草稿/], [UNREADABLE["no answer"], /没能读到屏幕/]]) {
+      // The restart button asks for a second click first.
+      setup(hc);
+      const started = [];
+      const cx = makeCx(), pane = new Pane();
+      pane.init?.({}, cx);
+      pane._runRestartWorker = async (action) => { started.push(action); return { ok: true, verified: true }; };
+      pane._acquireQueueHold = async () => ({ ok: true });
+      pane.triggerSessionRestart(S.D.panes[0], S.D.spaces[0], "resume", cx);
+      await cx.idle();
+      assert.deepEqual(started, []);
+      assert.match(S.notifies.at(-1).body, said);
+      pane.triggerSessionRestart(S.D.panes[0], S.D.spaces[0], "resume", cx);
+      await cx.idle();
+      assert.ok(started.includes("restart-shell-wrapped"), "the second click restarts it");
+
+      // The slower check, for a session whose id the window does not know.
+      const screen = hc === UNREADABLE["no answer"] ? "" : DRAFT;
+      const pre = await runPreflightAction({ homeDir: home, runner: { hcGet: async () => S.D.terminals[0], hcRead: async () => screen }, payload: { address: "t1", requestedMode: "resume" } });
+      assert.equal(pre.needsConfirm, true);
+      assert.match(pre.confirmReason, said);
+
+      // Reconnecting to show a new title.
+      setup(hc);
+      const view = new SessionManager(), ran = [], cx2 = makeCx();
+      S.exec = async () => ({ code: 1, stdout: "", stderr: "" });
+      view.init({}, cx2);
+      await cx2.idle();
+      view.runRestartWorker = async (action) => { ran.push(action); return { ok: true, verified: true }; };
+      view.sessions = [catalogSession("sess-0001", "/w")];
+      view.reconnectLiveSession(view.sessions[0], cx2);
+      await cx2.idle();
+      assert.deepEqual(ran, []);
+      assert.match(S.notifies.at(-1).body, /没发送的内容/);
+
+      // Compact types into the box and presses Enter.
+      setup(hc);
+      const typed = [], cx3 = makeCx(), ao = new Orchestrator();
+      S.exec = async (cmd, args) => { const line = [cmd, ...args].join(" "); if (/ (keys|send) /.test(line)) typed.push(line); return { code: 0, stdout: / get /.test(line) ? JSON.stringify(agentTerm("t1", ["claude"])) : "hc", stderr: "" }; };
+      ao.init({}, cx3);
+      await cx3.idle();
+      ao.executeCompactOp({ kind: "compact", terminal: "t1", preset: "default" }, cx3);
+      await cx3.idle();
+      assert.deepEqual([ends(), typed], [[], []]);
+      assert.equal(S.notifies.at(-1).level, "warning");
+    }
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });

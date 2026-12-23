@@ -165,11 +165,11 @@ test("SL8: closing asks before it interrupts or loses anything, closes pane/tab 
   assert.deepEqual(r, { ok: false, confirm: "draft" });
   const unwrapped = { ...idle, argv: ["claude"], program: { key: "claude", shell: false, agent: true }, foreground: { name: "claude", pid: 1, argv: ["claude", "--resume", "sess-0001"] } };
   // Default close on unwrapped agent that is the ONLY tab in its Space requests Space-Guard first (never destroys Space).
-  ({ r, hc } = await run(unwrapped, "", { isOnlyTabInSpace: true }));
+  ({ r, hc } = await run(unwrapped, "❯ ", { isOnlyTabInSpace: true }));
   assert.deepEqual(r, { ok: false, needsSpaceGuard: true });
   assert.doesNotMatch(hc.log(), /^keys/m);
   // Low-frequency `keepShell` ("退回到 Shell") on unwrapped agent requests a companion shell pane first.
-  ({ r, hc } = await run(unwrapped, "", { keepShell: true }));
+  ({ r, hc } = await run(unwrapped, "❯ ", { keepShell: true }));
   assert.deepEqual(r, { ok: false, needsShell: true });
   assert.doesNotMatch(hc.log(), /^keys/m);
   // Default close on shell-wrapped idle agent exits cleanly, clears stale tab binding, and signals closePane.
@@ -802,7 +802,7 @@ test("SL19: Space-Guard protects the last tab of a Space on close/delete, multi-
     export const window = () => ({ visible: true, active: true, platform: "macos" }), layout = () => ({ id: "root", children: [{ id: "sidebar", size: { px: 320 } }] });
     export const layoutOptions = () => ({}), props = () => D.props ?? ({}), home = () => "/Users/me", appHome = () => "/none", checking = () => true, keys = () => [], settings = () => ({});
     export const notify = none, closeOverlay = none, focused = none, watchFolder = none, nextCommand = none, readTextFile = async () => null, writeTextFile = none, pickFolder = none;
-    export const exec = soon, hc = soon, knownAgents = async () => [], app = window, setAgentOrder = none;`;
+    export const exec = soon, hc = async () => ({ code: 0, stdout: "❯ ", stderr: "" }), knownAgents = async () => [], app = window, setAgentOrder = none;`;
   const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
   const hooks = registerHooks({ resolve: (spec, ctx, next) =>
     spec === "gpui-kit" || spec === "gpui-base" ? { url: url(kit), shortCircuit: true } : spec === "herdr" ? { url: url(herdr), shortCircuit: true } : next(spec, ctx) });
@@ -1109,7 +1109,7 @@ test("SL23: runBatchClose skips busy/draft safely, runBatchDelete purges mixed l
 const fs = require("fs"), a = process.argv.slice(2), f = ${JSON.stringify(stateFile)};
 const db = JSON.parse(fs.readFileSync(f, "utf8"));
 if (a[0] === "get") console.log(JSON.stringify(db[a[1]] || { state: "missing" }));
-else if (a[0] === "read") console.log(a[1] === "t-draft" ? "❯ unsent draft text" : "");
+else if (a[0] === "read") console.log(a[1] === "t-draft" ? "❯ unsent draft text" : "❯ ");
 else if (a[0] === "keys" && a.includes("ctrl+d")) {
   const t = db[a[1]];
   if (t) { t.foreground = { name: "zsh", pid: t.pid, argv: ["/bin/zsh", "-l"] }; t.status = null; fs.writeFileSync(f, JSON.stringify(db)); }

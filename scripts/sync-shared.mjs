@@ -45,6 +45,17 @@ export const SHARED_MIRRORS = [
       "overlay/mods/mark-agents-unread/agent-state.js",
       "overlay/mods/spaces-sidebar/agent-state.js",
       "overlay/mods/hide-names/agent-state.js",
+      "overlay/mods/tabs-names/agent-state.js",
+    ],
+  },
+  {
+    name: "agent-draft.js",
+    source: "overlay/mods/session-manager/agent-draft.js",
+    mirrors: [
+      "overlay/mods/agent-orchestrator/agent-draft.js",
+      "overlay/mods/pane-names/agent-draft.js",
+      "overlay/mods/spaces-sidebar/agent-draft.js",
+      "overlay/mods/tabs-names/agent-draft.js",
     ],
   },
   {

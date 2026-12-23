@@ -1,5 +1,6 @@
 // Pure, zero-dependency unified CLI Session Manager engine (runs in QuickJS, Node, and property tests).
 
+import { stripAnsiCodes } from "./agent-draft.js";
 import { SHELL_NAMES, isConfirmedShell } from "./agent-state.js";
 export { isConfirmedShell };
 
@@ -2085,14 +2086,6 @@ export function isSuspendableAgentTerminal(term, pane = null) {
   if (term.status && !term.program?.shell) return true;
   if (pane && !pane.program?.shell && (pane.status || pane.program?.agent)) return true;
   return false;
-}
-
-export function stripAnsiCodes(text) {
-  return String(text ?? "")
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1b[@-Z\\-_]/g, "")
-    .replace(/\r/g, "");
 }
 
 export const SKIP_PERMISSIONS = "--dangerously-skip-permissions";

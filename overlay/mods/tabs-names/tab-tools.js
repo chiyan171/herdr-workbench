@@ -457,6 +457,7 @@ export async function processSafeCloseQueue(queue, {
   onKeepPlaceholder = null,
   onBeforeReplace = null,
   onAfterReplace = null,
+  mayClose = null,
   decide = decideSafeClose,
   pollAttempts = 18,
   pollIntervalMs = 60,
@@ -474,6 +475,11 @@ export async function processSafeCloseQueue(queue, {
       terminalsList: getTerminals?.() ?? [],
     });
     if (!dec || dec.action === "noop") continue;
+    if (dec.action !== "keep-placeholder" && !item.force && mayClose) {
+      // Decided again afterwards: tabs can come and go while the screen is read.
+      if (await mayClose(dec)) queue.unshift({ ...item, force: true });
+      continue;
+    }
     if (dec.action === "close-direct") {
       runAction(
         dec.kind === "pane" ? "pane.close" : "tab.close",

@@ -8,10 +8,11 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import {
-  appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify,
+  appHome, checking, closeOverlay, exec, focused, hc, home, nextCommand, notify,
   openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
 import { mkdir, readFile, writeFile } from "fs/promises";
+import { draftState } from "./agent-draft.js";
 import { fileExists, findToolBin, isWinPlatform, normSlash, psQuote } from "./platform-runtime.js";
 import {
   buildLaunchArgv, deleteProfile, formatEnvText, loadProfilesStore,
@@ -500,6 +501,14 @@ export default class AgentOrchestrator extends View {
 
   async deliverCompactCommand(addr, text, { pane = null, isRemote = false, interactive = true } = {}, cx) {
     const plan = planCompactTransport({ text, hasPane: Boolean(pane), isRemote, interactive });
+    // `hc send` waits for a person's draft by itself. Keys and paste would land after it and send both.
+    if (plan.transport !== "hc-send") {
+      const why = await draftState(hc, addr, (ms) => cx.sleep(ms));
+      if (why) {
+        const stderr = why === "draft" ? "输入框里还有没发送的内容，压缩指令没有发出" : "没能读到它的屏幕，压缩指令没有发出";
+        return { code: 1, stdout: "", stderr, transport: plan.transport };
+      }
+    }
     if (plan.transport === "send-key") {
       try {
         for (let i = 0; i < plan.keys.length; i++) {
@@ -666,7 +675,7 @@ export default class AgentOrchestrator extends View {
             notify({ title: "已发送压缩指令", body: `${addr}: ${decision.text}`, level: "info", timeout: 2200 });
           } else {
             const rawErr = (sendRes.stderr || sendRes.stdout || `${sendRes.transport || "hc send"} exit ${sendRes.code}`).trim();
-            const isDraft = /draft|unsent|input|typing|not empty/i.test(rawErr);
+            const isDraft = /draft|unsent|input|typing|not empty|没发送的内容/i.test(rawErr);
             const isBusy = /busy|working|blocked|approval|waiting/i.test(rawErr);
             const body = isDraft
               ? `${addr} 输入框存在未发送草稿，已保留草稿未强发；请先处理草稿后再压缩。`

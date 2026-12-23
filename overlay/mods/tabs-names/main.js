@@ -4,9 +4,11 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, ScrollHandle } from "gpui-base";
 // names: appHome, readTextFile, focused, nextCommand and notify serve the Editor button and the key commands.
-import { appHome, readTextFile, focused, nextCommand, notify, spaces, panes, terminals, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
+import { appHome, readTextFile, focused, hc, nextCommand, notify, spaces, panes, terminals, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 // names: made-up tab names while shared `names.hidden` is on.
+import { draftState } from "./agent-draft.js";
+import { isConfirmedShell } from "./agent-state.js";
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -49,6 +51,13 @@ function mix(background, foreground, weight) {
 function shownPanel(panel, body) {
   return panel && !panel.hidden ? body?.active ?? null : null;
 }
+
+// Why a tab or pane is asked about before it closes with its agent.
+const CLOSE_WHY = {
+  busy: "正在执行任务或等你回复，关闭会中断它，没发送的内容也会丢失",
+  draft: "的输入框里还有没发送的内容，关闭后会丢失",
+  unread: "的屏幕没能读到，无法确认输入框里有没有没发送的内容",
+};
 
 // names: icon-only top-right workspace inspector slot width (28px button + 3px gap).
 const TOOL_ICON_WIDTH = 31;
@@ -167,12 +176,34 @@ export default class Tabs extends View {
       const tabId = typeof item.tabId === "string" ? item.tabId : "";
       const paneId = typeof item.paneId === "string" ? item.paneId : "";
       if (kind === "pane" ? !paneId : !tabId) continue;
-      this._safeCloseQueue.push({ kind, tabId, paneId });
+      this._safeCloseQueue.push({ kind, tabId, paneId, force: item.force === true });
       added++;
     }
     if (added > 0 && !this._safeClosing) {
       cx.spawn((cx2) => this.drainSafeCloseQueue(cx2));
     }
+  }
+
+  // Whether a tab or pane may close now. False: an agent in it is busy or holds unsent text, and the person was asked.
+  async mayClose(dec, cx) {
+    const held = panes().filter((p) => p.terminal && (p.status || p.program?.agent)
+      && (dec.kind === "pane" ? p.pane === dec.paneId : p.tab === dec.tabId)
+      && !isConfirmedShell(terminals().find((t) => t.address === p.terminal)));
+    const why = await Promise.all(held.map((p) => (p.status === "working" || p.status === "blocked"
+      ? "busy" : draftState(hc, p.terminal, (ms) => cx.sleep(ms)))));
+    const said = Object.keys(CLOSE_WHY).filter((k) => why.includes(k));
+    if (!said.length) return true;
+    const lead = held[why.indexOf(said[0])];
+    const tab = spaces().flatMap((s) => s.tabs ?? []).find((x) => x.id === dec.tabId) ?? { name: "" };
+    const name = shared("names.hidden") === true ? alias.label(label(tab, lead), lead.program?.name) : label(tab, lead);
+    openOverlay({ mod: "spaces-sidebar", kind: "dialog", width: 440, height: 170 + 24 * said.length, props: { confirm: {
+      key: tabTools.SAFE_CLOSE_KEY,
+      title: `关闭${dec.kind === "pane" ? "窗格" : "标签页"}「${name}」？`,
+      detail: `${said.map((k) => `${held.length > 1 ? `${why.filter((w) => w === k).length} 个 ` : ""}Agent ${CLOSE_WHY[k]}`).join("；")}。对话之后可从历史恢复。`,
+      button: "关闭",
+      request: { kind: dec.kind, tabId: dec.tabId, paneId: dec.paneId, force: true },
+    } } });
+    return false;
   }
 
   async drainSafeCloseQueue(cx) {
@@ -186,6 +217,7 @@ export default class Tabs extends View {
         runAction: (cmd, args) => run(cmd, args),
         sleep: (ms) => cx.sleep(ms),
         decide: tabTools.decideSafeClose,
+        mayClose: (dec) => this.mayClose(dec, cx),
         onKeepPlaceholder: (dec) => {
           const now = Date.now();
           if (now - this._lastPlaceholderToastAt > 2500) {
@@ -877,7 +909,7 @@ export default class Tabs extends View {
         })
         // names: the drop lands at the gap drawn (release()), not on the tab released over.
         .on_mouse_up("left", (_e, cx) => this.release(c, shown, cx))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu-names", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))

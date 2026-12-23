@@ -4,8 +4,9 @@
 
 import { mkdir, unlink, writeFile } from "fs/promises";
 import {
-  agents, appHome, exec, home, knownAgents, machines, notify, openOverlay, panes, readTextFile, run, setShared, shared, spaces, terminals, window,
+  agents, appHome, exec, hc, home, knownAgents, machines, notify, openOverlay, panes, readTextFile, run, setShared, shared, spaces, terminals, window,
 } from "herdr";
+import { draftState } from "./agent-draft.js";
 import { isConfirmedShell } from "./agent-state.js";
 import * as alias from "./alias.js";
 import * as model from "./model.js";
@@ -64,13 +65,15 @@ function parseKeyMeta(key, machine = "") {
   return { agent: body.slice(0, sep).toLowerCase(), id: body.slice(sep + 1) };
 }
 const CONFIRM_CLOSE = {
-  busy: "它正在执行任务或等你回复，关闭会中断它并关闭对应标签页（分屏仅关当前窗格），之后可从历史恢复。",
-  draft: "输入框里还有没发送的内容，关闭后会丢失并关闭对应标签页，之后可从历史恢复。",
+  busy: "它正在执行任务或等你回复，关闭会中断它并关闭对应标签页（分屏仅关当前窗格），输入框里没发送的内容也会丢失。对话之后可从历史恢复。",
+  draft: "输入框里还有没发送的内容，关闭后会丢失并关闭对应标签页，对话之后可从历史恢复。",
+  unread: "没能读到它的屏幕，无法确认输入框里有没有没发送的内容。关闭后这些内容会丢失，对话之后可从历史恢复。",
   unknown: "还找不到它的会话记录，关闭后可能无法恢复。",
 };
 const CONFIRM_SHELL = {
-  busy: "它正在执行任务或等你回复，退回到 Shell 会中断它，标签页会保留，之后可从历史恢复。",
-  draft: "输入框里还有没发送的内容，退回到 Shell 后会丢失，标签页会保留，之后可从历史恢复。",
+  busy: "它正在执行任务或等你回复，退回到 Shell 会中断它，输入框里没发送的内容也会丢失。标签页会保留，对话之后可从历史恢复。",
+  draft: "输入框里还有没发送的内容，退回到 Shell 后会丢失，标签页会保留，对话之后可从历史恢复。",
+  unread: "没能读到它的屏幕，无法确认输入框里有没有没发送的内容。退回到 Shell 后这些内容会丢失，标签页会保留。",
   unknown: "还找不到它的会话记录，退回到 Shell 后可能无法恢复。",
 };
 
@@ -510,11 +513,17 @@ export class SpaceSessions {
           space: spaceId, folder: model.folderOf(model.load(), spaceId)?.id ?? "", tab: tabId, pane: paneId,
         };
 
-        // 1-Frame Optimistic Fast Close (<16ms UI feedback) when closing pane (not keepShell),
-        // session ID is already known, and session is idle/done (or force-confirmed).
+        // Optimistic Fast Close when closing pane (not keepShell), session ID is already known, and session is
+        // idle/done with an empty input box (or force-confirmed).
         const canOptimisticClose = !keepShell && Boolean(knownKey) && Boolean(paneId)
           && (force || (a.status !== "working" && a.status !== "blocked"));
         if (canOptimisticClose) {
+          if (!force) {
+            const unsent = await draftState(hc, address, (ms) => cx.sleep(ms));
+            const status = agents().find((x) => x.address === address)?.status;
+            const why = status === "working" || status === "blocked" ? "busy" : unsent;
+            if (why) { this.confirm(a, title, why); return; }
+          }
           if (isOnlyTabInSpace && spaceId) {
             const guarded = await this.ensureSpaceGuard(spaceId, tabId, cx);
             if (!guarded) {
@@ -542,17 +551,16 @@ export class SpaceSessions {
 
           const r = await this.worker("close", {
             ...ask,
+            force: true,
             dir: pane?.cwd || "",
             agent: agentKey,
             fastClose: true,
-            skipDraftCheck: true,
             hasSpaceGuard: isOnlyTabInSpace,
           }, 60000, cx);
           if (!r.ok) {
             this.optimisticClosed.delete(address);
             if (prevLink !== undefined) this.catalog.links[address] = prevLink;
             if (spaceId && prevList) this.catalog.bySpace[spaceId] = prevList;
-            if (r.confirm) { this.confirm(a, title, r.confirm, keepShell); return; }
             notify({ title: "没有关闭会话", body: r.reason || "关闭失败", level: "warning", timeout: 4500 });
             return;
           }
@@ -876,7 +884,7 @@ export class SpaceSessions {
             confirm: {
               key: BATCH_CLOSE_KEY,
               title: `批量关闭 ${items.length} 个会话？`,
-              detail: `其中 ${busy.length} 个正在执行任务或等你回复，${safe.length} 个为空闲/已完成。可先仅关闭安全项，或强制关闭全部（关闭后均可从历史恢复）。`,
+              detail: `其中 ${busy.length} 个正在执行任务或等你回复，${safe.length} 个为空闲/已完成。可先仅关闭安全项，或强制关闭全部（没发送的内容会丢失，对话均可从历史恢复）。`,
               button: `仅关闭安全项 (${safe.length})`,
               request: { items: safe, skipBusy: true, force: false },
               altButton: `强制关闭全部 (${items.length})`,
@@ -896,7 +904,7 @@ export class SpaceSessions {
               key: BATCH_CLOSE_KEY,
               danger: true,
               title: `强制关闭 ${busy.length} 个运行中会话？`,
-              detail: "所选会话均正在执行任务或等你回复，强制关闭会中断当前轮次并关闭对应标签页，之后仍可从历史恢复。",
+              detail: "所选会话均正在执行任务或等你回复，强制关闭会中断当前轮次并关闭对应标签页，没发送的内容会丢失，对话之后仍可从历史恢复。",
               button: `强制关闭 (${busy.length})`,
               request: { items, force: true },
             },
@@ -944,7 +952,6 @@ export class SpaceSessions {
             force,
             keepShell: false,
             fastClose: Boolean(force || itemKey),
-            skipDraftCheck: Boolean(force || itemKey),
             isOnlyTabInSpace: false,
             hasSpaceGuard: guardedSpaces.has(spId),
             title: e.title || e.address,
@@ -985,7 +992,7 @@ export class SpaceSessions {
         const failedN = (r.failed ?? []).length;
         const parts = [];
         if (closedN) parts.push(`已关闭 ${closedN} 个`);
-        if (skippedN) parts.push(`跳过 ${skippedN} 个（运行中/有草稿）`);
+        if (skippedN) parts.push(`跳过 ${skippedN} 个（运行中、有没发送的内容或无法确认）`);
         if (failedN) parts.push(`${failedN} 个失败`);
         notify({
           title: failedN && !closedN ? "批量关闭失败" : "批量关闭完成",

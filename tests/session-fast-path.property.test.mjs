@@ -217,7 +217,6 @@ test("SF2: session-daemon.mjs enforces loopback + token auth, serves warm /resta
           space: "sp1",
           title: "Test Session",
           fastClose: true,
-          skipDraftCheck: true,
         },
       },
     });
@@ -467,7 +466,6 @@ test("SF5: space-sessions.mjs fastClose persists closedAt even when optimistic p
         title: "Optimistic Close Session",
         dir: "/work/repo",
         fastClose: true,
-        skipDraftCheck: true,
       },
     });
     assert.equal(r1.ok, true);
@@ -476,7 +474,7 @@ test("SF5: space-sessions.mjs fastClose persists closedAt even when optimistic p
     const saved = cleanState(JSON.parse(fs.readFileSync(path.join(dir, "space-homes.json"), "utf8"))).homes["claude:sess-opt-1"];
     assert.ok(saved && saved.space === "sp1" && saved.closedAt > 0 && saved.title === "Optimistic Close Session");
 
-    // Case 2: runBatchClose forwards fastClose & skipDraftCheck and reuses 1 shared runner
+    // Case 2: runBatchClose forwards fastClose, reuses 1 shared runner, and leaves an agent with unsent text open
     const kills = [];
     const liveRunner = {
       isRpcEnabled: true,
@@ -485,7 +483,7 @@ test("SF5: space-sessions.mjs fastClose persists closedAt even when optimistic p
         status: { app: "claude-code", state: "idle" },
         foreground: { pid: 201, name: "claude", argv: ["claude", "--resume", `sid-${addr}`], cwd: "/work/repo" },
       }),
-      hcRead: async () => { throw new Error("skipDraftCheck must skip hcRead for known-key fast batch close"); },
+      hcRead: async (addr) => (addr === "t93" ? "❯ half a thought" : "❯ "),
       hcExec: async () => ({ code: 0, stdout: "", stderr: "" }),
       hcKill: async (addr) => { kills.push(addr); return { code: 0, viaRpc: true, result: { state: "finished" } }; },
     };
@@ -495,22 +493,23 @@ test("SF5: space-sessions.mjs fastClose persists closedAt even when optimistic p
       runner: liveRunner,
       payload: {
         fastClose: true,
-        skipDraftCheck: true,
         items: [
           { address: "t91", key: "claude:sid-t91", space: "sp1", pane: "p91", tab: "tb91", title: "One" },
           { address: "t92", key: "claude:sid-t92", space: "sp1", pane: "p92", tab: "tb92", title: "Two" },
+          { address: "t93", key: "claude:sid-t93", space: "sp1", pane: "p93", tab: "tb93", title: "Three" },
         ],
       },
     });
     assert.equal(br.ok, true);
     assert.equal(br.closed.length, 2);
     assert.deepEqual(kills.sort(), ["t91", "t92"]);
+    assert.deepEqual(br.skippedConfirm.map((x) => [x.address, x.confirm]), [["t93", "draft"]]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("SF6: spaces-sidebar 1-frame optimistic close updates catalog & closes pane immediately (with rollback on error) and pane-names 0ms in-memory preflight skips worker on Tier A", async () => {
+test("SF6: spaces-sidebar optimistic close reads the input box, then updates catalog & closes pane without waiting for the worker (with rollback on error) and pane-names 0ms in-memory preflight skips worker on Tier A", async () => {
   globalThis.__sf6 = { shared: {}, runs: [], notifies: [], data: {} };
   const kit = `
     export class View {}
@@ -521,7 +520,7 @@ test("SF6: spaces-sidebar 1-frame optimistic close updates catalog & closes pane
     export const machines = () => [{ name: null, layout: "ready" }], shared = (k) => S.shared[k] ?? null, setShared = (k, v) => { S.shared[k] = v; };
     export const run = (...a) => { S.runs.push(a); }, notify = (n) => { S.notifies.push(n); }, openOverlay = () => {}, closeOverlay = () => {};
     export const theme = () => ({}), window = () => ({ visible: true, platform: "macos" }), layout = () => ({}), props = () => ({}), focused = () => null;
-    export const home = () => "/tmp", appHome = () => "/none", checking = () => false, readTextFile = async () => null, exec = soon, knownAgents = async () => [];
+    export const home = () => "/tmp", appHome = () => "/none", checking = () => false, readTextFile = async () => null, exec = soon, hc = (args) => S.hc(args), knownAgents = async () => [];
     export const app = window;`;
   const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
   const hooks = registerHooks({
@@ -552,26 +551,31 @@ test("SF6: spaces-sidebar 1-frame optimistic close updates catalog & closes pane
       workerArgs = { action, payload };
       return new Promise((res) => { resolveWorker = res; });
     };
+    let screen;
+    S.hc = (args) => { assert.deepEqual(args, ["read", "t1"]); return new Promise((res) => { screen = (stdout) => res({ code: 0, stdout, stderr: "" }); }); };
     let notifyCount = 0;
     let job;
     const cx = {
       notify: () => { notifyCount++; },
-      sleep: () => Promise.resolve(),
+      sleep: () => new Promise(() => {}),
       spawn: (fn) => { job = fn(cx); },
     };
 
     ss.close({ address: "t1", pane: "p1", tab: "tb1", space: "sp1", status: "idle", program: { key: "claude" } }, "Fast Close Task", cx);
-    // Wait 1 microtask for spawn body to execute up to `await this.worker(...)`
-    await Promise.resolve();
-    await Promise.resolve();
+    // Nothing is closed until the input box was seen to be empty.
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(S.runs, []);
+    assert.equal(workerArgs, null);
+    screen("❯ ");
+    await new Promise((r) => setImmediate(r));
 
-    // BEFORE worker resolves: sidebar already has the closed row AND pane.close already fired (<16ms)!
+    // BEFORE worker resolves: sidebar already has the closed row AND pane.close already fired!
     assert.ok(ss.optimisticClosed.has("t1"));
     assert.equal(ss.catalog.bySpace.sp1[0]?.id, "uuid-1111");
     assert.deepEqual(S.runs.at(-1), ["pane.close", { pane: "p1" }]);
     assert.equal(workerArgs?.action, "close");
     assert.equal(workerArgs?.payload?.fastClose, true);
-    assert.equal(workerArgs?.payload?.skipDraftCheck, true);
+    assert.equal(workerArgs?.payload?.force, true, "the pane is gone, the worker has nothing left to ask about");
     assert.ok(notifyCount >= 2);
 
     // Simulate worker failure -> optimistic state MUST roll back cleanly!

@@ -369,6 +369,10 @@ export async function runPreflightAction({
     exactSessionId,
     screenText,
   });
+  if (verdict.allowed && verdict.agent && !verdict.needsConfirm && !screenText.trim()) {
+    verdict.needsConfirm = true;
+    verdict.confirmReason = "没能读到屏幕，无法确认有没有未发送草稿，3 秒内再点确认重启";
+  }
   return {
     ok: true,
     ...verdict,

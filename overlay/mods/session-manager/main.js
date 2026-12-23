@@ -6,9 +6,10 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, machines, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, terminals, theme, window as app,
+  appHome, checking, exec, focused, hc, home, machines, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, terminals, theme, window as app,
 } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
+import { draftState } from "./agent-draft.js";
 import { runRemotePython } from "./remote-exec.js";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform } from "./platform-runtime.js";
 import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
@@ -1538,6 +1539,16 @@ export default class SessionManager extends View {
         }
       };
       try {
+        const unsent = await draftState(hc, address, (ms) => cx.sleep(ms));
+        if (unsent) {
+          notify({
+            title: fromRename ? "标题已改，会话没有重连" : "会话没有重连",
+            body: `${unsent === "draft" ? "输入框里还有没发送的内容" : "没能读到它的屏幕，无法确认输入框里有没有没发送的内容"}，重连会丢掉这些内容。处理后可点「重连刷新标题」。`,
+            level: "warning",
+            timeout: 4500,
+          });
+          return;
+        }
         const cur = shared("session-manager.restarting");
         setShared("session-manager.restarting", {
           ...(cur && typeof cur === "object" && !Array.isArray(cur) ? cur : {}),

@@ -15,9 +15,11 @@ import {
   normalizeDir,
   normalizeMachine,
   shellQuote,
-  stripAnsiCodes,
   terminalStatusState,
 } from "./core.js";
+import { detectUnsentDraftHeuristic, PLACEHOLDER_INPUT_RE, stripAnsiCodes } from "./agent-draft.js";
+
+export { detectUnsentDraftHeuristic };
 
 const KNOWN_SHELL_KINDS = {
   zsh: "posix",
@@ -470,37 +472,6 @@ export function detectCodexSessionLockedScreen(screenText = "") {
   if (!clean) return false;
   return /This conversation is open in another app/i.test(clean)
     || /Close it there and press R to continue here/i.test(clean);
-}
-
-/**
- * Conservative heuristic for detecting unsent user draft text in known CLI TUI input boxes.
- * NOTE: Herdr Core does not expose a native `draft` field in `hc get`; this is a best-effort
- * soft guard used ONLY to elevate 1-click restart into a 3-second inline confirmation.
- */
-const PLACEHOLDER_INPUT_RE = /^(?:ask\s+codex|ask\s+anything|ask\s+claude|type\s+a\s+message|send\s+a\s+message|try\s+"|enter\s+a\s+prompt|write\s+a\s+message|message\s+|what\s+would\s+you\s+like|\?\s+for\s+shortcuts|for\s+agents|\/\s+for\s+commands|press\s+|(?:auto|plan|normal|accept[- ]edits?)\s+mode:)|\(shift\+tab\s+to\s+cycle\)$/i;
-
-export function detectUnsentDraftHeuristic(agent, screenText = "") {
-  const clean = stripAnsiCodes(screenText || "");
-  if (!clean) return { hasDraft: false, sample: "" };
-  const lines = clean.split("\n").slice(-18);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const raw = lines[i].trim();
-    if (!raw) continue;
-    // Match the bottom-most active CLI prompt line (`›`, `❯`, `>`).
-    // If that active input box is empty (or placeholder), STOP immediately so we never
-    // walk upward into historical sent messages (e.g. `> /compact`) in scrollback!
-    const m = /^(?:›|❯|>)(?:\s*(.*))?$/.exec(raw);
-    if (!m) continue;
-    let body = (m[1] || "").trim();
-    // Strip trailing right-aligned UI hints if any
-    body = body.replace(/\s{4,}(?:tab|esc|enter|ctrl|shift|\?).*$/i, "").trim();
-    // Ignore shell prompts (`user@host ... >`)
-    if (/^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+/.test(body)) continue;
-    if (!body || body.length < 2) return { hasDraft: false, sample: "" };
-    if (PLACEHOLDER_INPUT_RE.test(body)) return { hasDraft: false, sample: "" };
-    return { hasDraft: true, sample: body.slice(0, 60) };
-  }
-  return { hasDraft: false, sample: "" };
 }
 
 /**

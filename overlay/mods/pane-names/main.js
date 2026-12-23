@@ -14,9 +14,10 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { appHome, checking, closeOverlay, exec, focused, home, layout, machines, notify, openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
+import { appHome, checking, closeOverlay, exec, focused, hc, home, layout, machines, notify, openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
 import { mkdir, unlink, writeFile } from "fs/promises";
 // names: a made-up folder, branch and name while shared `names.hidden` is on.
+import { draftState } from "./agent-draft.js";
 import * as alias from "./alias.js";
 import * as tabTools from "./tab-tools.js";
 import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, openExternalTarget } from "./platform-runtime.js";
@@ -324,6 +325,15 @@ export default class Pane extends View {
       busy, blocked, hasDraft: false, needsConfirm: Boolean(busy || blocked), confirmReason,
       abortIfEscalatedFromIdle: !(busy || blocked), cwd, fastPreflight: true,
     };
+  }
+
+  // The in-memory preflight cannot see the input box.
+  async _askAboutDraft(pre, cx) {
+    if (!pre?.allowed || pre.tier === "shell") return pre;
+    const why = await draftState(hc, pre.address, (ms) => cx.sleep(ms));
+    if (!why) return pre;
+    const said = why === "draft" ? "检测到未发送草稿" : "没能读到屏幕，无法确认有没有未发送草稿";
+    return { ...pre, hasDraft: why === "draft", needsConfirm: true, confirmReason: pre.confirmReason ? `${said}；${pre.confirmReason}` : `${said}，3 秒内再点确认重启` };
   }
 
   _setRestartLockMirror(addr, entry) {
@@ -714,9 +724,9 @@ export default class Pane extends View {
       let migratedTerminal = null;
       let releaseReason = "";
       try {
-        // Stage 1: 0ms in-memory QuickJS preflight when exactSessionId/fresh/shell-reset is confirmed,
+        // Stage 1: in-memory QuickJS preflight plus one screen read when exactSessionId/fresh/shell-reset is confirmed,
         // otherwise warm session-daemon `preflight` (Tier A / B / B-empty / C / Shell / Busy / Blocked / Draft).
-        const pre = this._inMemoryRestartPreflight(paneObj, spaceObj, requestedMode, machineConnected)
+        const pre = await this._askAboutDraft(this._inMemoryRestartPreflight(paneObj, spaceObj, requestedMode, machineConnected), cx)
           ?? await this._runRestartWorker("preflight", {
             address: addr,
             machineConnected,
