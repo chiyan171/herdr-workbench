@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **AI 提交信息不再盖掉手写内容**: `AI 生成提交` leaves a commit message you typed alone and offers the generated one beside it; undo brings yours back after `采用建议`. Text typed in a new PR or MR stays until it is sent.
 - **离开表单前先问**: Prompts, scheduled tasks, Launch Profiles, Quick Actions, the custom launcher and diff notes ask before unsaved text goes: keep editing, discard or save. The text also survives closing the tab or quitting.
 - **运行中的会话不会再开第二份**: A running session can only be jumped to. The restore button and the Space list are gone from its detail, and the scheduler finds a session that was resumed inside a shell.
 - **挂起前先确认**: Suspending every agent on a device asks first and says how many stop, how many are interrupted and how many hold unsent text. Enter and Escape cancel. Resuming does not ask.

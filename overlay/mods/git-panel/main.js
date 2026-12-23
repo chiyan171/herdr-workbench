@@ -411,12 +411,21 @@ export default class GitPanel extends View {
     if (key === this.draftKey) this.showDraft(key);
   }
 
-  useGenerated() {
-    const draft = this.drafts.get(this.draftKey);
-    if (!draft?.suggestion) return;
-    const text = draft.suggestion;
+  // A generated message goes in, in the field as typing would: undo brings back what was there.
+  fill(key, text) {
+    const draft = this.drafts.get(key);
     delete draft.suggestion;
-    this.setDraft(this.draftKey, text);
+    draft.generated = text;
+    if (key === this.draftKey) {
+      this.input.set_selected_range({ start: 0, end: this.input.value().length });
+      this.input.replace(text);
+    }
+    this.setDraft(key, text);
+  }
+
+  useGenerated() {
+    const text = this.drafts.get(this.draftKey)?.suggestion;
+    if (text) this.fill(this.draftKey, text);
   }
 
   // Nothing is known about the repository shown: another one is, or none.
@@ -1317,14 +1326,15 @@ export default class GitPanel extends View {
     });
   }
 
-  // Asks the chosen program for the commit message, and puts what it wrote in the field.
+  // Asks the chosen program for the commit message, and puts what it wrote in the field. Text a
+  // person wrote stays: the message is then offered beside it (useGenerated()).
   generate(cx) {
     const st = this.status, root = this.root, on = this.on;
     if (this.writing || !root || !(st.staged.length + st.unstaged.length)) return;
     const who = this.activeWriter(), key = this.draftKey;
     const draft = this.drafts.get(key) ?? { text: "", revision: 0 };
     this.drafts.set(key, draft);
-    const revision = draft.revision, job = { at: Date.now(), who };
+    const job = { at: Date.now(), who };
     this.writers.set(key, job); this.note = null;
     cx.spawn(async (cx) => {
       let done;
@@ -1340,9 +1350,8 @@ export default class GitPanel extends View {
       this.writers.delete(key);
       if (done.error) {
         if (key === this.draftKey) this.note = { error: done.error, at: Date.now() };
-      } else if (draft.revision === revision) {
-        delete draft.suggestion;
-        this.setDraft(key, done.message);
+      } else if (!draft.text.trim() || draft.text === draft.generated) {
+        this.fill(key, done.message);
       } else {
         draft.suggestion = done.message;
       }
@@ -2461,7 +2470,7 @@ export default class GitPanel extends View {
     const to = this.pushTarget(), h = this.current();
     const offering = Boolean(this.offer && !this.message.trim() && to && h && h.sha === st.oid && (st.ahead > 0 || to.track) && !this.state);
     const pushable = offering && !this.busy;
-    const writingJob = this.writing;
+    const writingJob = this.writing, suggestion = this.drafts.get(this.draftKey)?.suggestion;
     const selectedWho = this.activeWriter();
     const cat = this.modelCatalog;
     const chooseWriter = () => this.menu({
@@ -2536,8 +2545,10 @@ export default class GitPanel extends View {
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); chooseWriter(); cx.notify(); })
             .child(div().flex_1().min_w(0).truncate().child(`模型: ${selectedWho.label}`))
-            .child(svg(CHROME("chevron-down")).size(11).flex_none().text_color(t.dim)))
-          .when(Boolean(this.drafts.get(this.draftKey)?.suggestion), (e) => e.child(this.button(t, "git-use-generated", ICON("write"), "Replace the draft with the generated message", () => this.useGenerated(), { label: "采用建议" }))))
+            .child(svg(CHROME("chevron-down")).size(11).flex_none().text_color(t.dim))))
+        .when(Boolean(suggestion), (e) => e.child(h_flex().w_full().pl(8).gap(6).items_center().rounded(6).bg(tint(t.accent, "14"))
+          .child(div().id("git-generated").flex_1().min_w(0).truncate().text_size(11).text_color(t.foreground).tooltip(suggestion).child(`AI 建议：${suggestion.split("\n")[0]}`))
+          .child(this.button(t, "git-use-generated", ICON("write"), "用 AI 建议替换输入框内容，撤销可恢复原文", () => this.useGenerated(), { label: "采用建议" }))))
         .child(h_flex().w_full().gap(8).items_end()
           .child(h_flex().id("git-message").flex_1().min_w(0).min_h(32).px(10).py(3).items_start().rounded(8).border_1().border_color(this.commitTyping ? t.accent : t.border).cursor_text()
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())

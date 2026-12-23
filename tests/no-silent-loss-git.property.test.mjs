@@ -362,3 +362,87 @@ test("NLG7: saved text that another program replaced comes back with undo, unsav
   d = e.doc();
   back();
 });
+
+test("NLG8: a generated commit message never replaces what a person wrote, and undo takes back using it", async () => {
+  const r = repo();
+  r.put("src/app.js", "one\nCHANGED\nthree\n");
+  const p = await panel(r.root), field = p.input;
+  let answer, meanwhile = () => {};
+  W.exec = async (cmd, ...rest) => (["git", "sh", "env"].includes(cmd) ? W.run(cmd, ...rest) : (meanwhile(), { code: 0, stdout: `${answer}\n`, stderr: "" }));
+  const generate = async (text) => { answer = text; await click(p.work(W.theme), "git-write"); };
+  const write = (text) => { field.set_selected_range({ start: 0, end: field.value().length }); field.type(text); };
+  const offered = () => Boolean(find(p.work(W.theme), "git-use-generated"));
+  try {
+    await generate("feat: one");
+    assert.equal(field.value(), "feat: one", "an empty field is filled");
+    await generate("feat: two");
+    assert.equal(field.value(), "feat: two", "so is one that still holds the last generated message");
+    assert.equal(offered(), false);
+
+    write("my own words");
+    await generate("feat: three");
+    assert.equal(field.value(), "my own words");
+    assert.equal(p.message, "my own words", "what Commit would use");
+    await click(p.work(W.theme), "git-use-generated");
+    assert.equal(field.value(), "feat: three");
+    assert.equal(p.message, "feat: three");
+    assert.equal(offered(), false);
+    await generate("feat: four");
+    assert.equal(field.value(), "feat: four");
+    field.undo(); field.undo();
+    assert.equal(field.value(), "my own words", "what was written is still there to undo to");
+    await generate("feat: five");
+    assert.equal(field.value(), "my own words");
+
+    write("");
+    meanwhile = () => write("typed during the run");
+    await generate("feat: six");
+    assert.equal(field.value(), "typed during the run");
+    assert.equal(offered(), true);
+  } finally { W.exec = null; }
+});
+
+test("NLG9: a typed pull request and a comment stay until they are sent", async () => {
+  const r = repo();
+  r.git("remote", "add", "origin", "https://github.com/o/r.git");
+  const p = await panel(r.root), f = p.ghForge, sent = [];
+  let meanwhile = () => {};
+  // Only git is real here: what would reach GitHub is kept, and answered.
+  W.exec = async (cmd, args, opts) => {
+    if (cmd === "git") return W.run(cmd, args, opts);
+    const said = args.join(" ");
+    if (/pr (create|comment)/.test(said)) { sent.push(said); meanwhile(); }
+    return { code: 0, stdout: /pr list/.test(said) ? "[]" : "https://github.com/o/r/pull/7", stderr: "" };
+  };
+  const ctx = { root: r.root, on: null, branch: "main", remotes: p.forgeRemotes, onGitChanged() {} };
+  const open = (branch) => click(f.render(W.theme, { ...ctx, branch }, true, cx), "fg-github-new");
+  const press = (id) => click(f.render(W.theme, ctx, true, cx), id);
+  const form = () => [f.createTitle.value(), f.createBody.value()];
+  try {
+    await press("fg-github-new");
+    assert.deepEqual(form(), ["main", ""]);
+    f.createTitle.set_value("My title"); f.createBody.set_value("What I wrote");
+    await press("fg-github-new");
+    assert.deepEqual(form(), ["My title", "What I wrote"], "pressed again with the form open");
+    await press("fg-cr-cancel-github");
+    await press("fg-github-new");
+    assert.deepEqual(form(), ["My title", "What I wrote"], "closed and opened again");
+    await open("other");
+    assert.deepEqual(form(), ["other", ""], "another branch has a form of its own");
+    await open("main");
+    assert.deepEqual(form(), ["My title", "What I wrote"], "and back");
+    await press("fg-cr-submit-github");
+    assert.match(sent[0] ?? "", /My title.*What I wrote/);
+    await press("fg-github-new");
+    assert.deepEqual(form(), ["main", ""], "sent: the next one starts empty");
+
+    f.creating = false;
+    f.items = [{ key: "github:7", number: 7, title: "PR", state: "open", author: "a", repo: "o/r", updatedAt: "2026-01-01T00:00:00Z" }];
+    f.selectedKey = "github:7"; f.detail = { ...f.items[0], body: "", files: [], discussions: [] };
+    f.commentInput.set_value("first");
+    meanwhile = () => f.commentInput.set_value("second, typed while the first was sent");
+    await press("fg-send-cm-github:7");
+    assert.match(sent.at(-1), /first/);
+    assert.equal(f.commentInput.value(), "second, typed while the first was sent");
+  } finally { W.exec = null; }
+});
