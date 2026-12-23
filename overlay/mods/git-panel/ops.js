@@ -17,7 +17,8 @@
 //   { op: "tag", name, at }   { op: "tag-delete", name }   { op: "tag-push", name, remote }
 //   { op: "stash", message? }                    everything uncommitted, untracked files too
 //   { op: "stash-apply", ref }   { op: "stash-pop", ref }   { op: "stash-drop", ref }
-//   { op: "stage", paths }  { op: "unstage", paths }     paths under root; none: everything
+//   { op: "stage", paths, anyway? }  { op: "unstage", paths }   paths under root; none: everything;
+//                                                anyway: also a file that still looks unresolved
 //   { op: "discard", path }                      the file's changes, staged ones too, kept as a stash
 //   { op: "discard-all", includeUntracked }      both tracked groups, optionally untracked, kept as one stash
 //   { op: "commit", message, all }               all: stage everything first
@@ -132,15 +133,56 @@ const HARMLESS = new Set([
 ]);
 const STATE_CMD = { Merge: "merge", Rebase: "rebase", "Cherry-pick": "cherry-pick", Revert: "revert" };
 
-// Why a request can't run now: a message, or null.
+// The lines git writes around the two sides of a conflict, at its default width or wider.
+const MARKS = "^(<{7,}|>{7,}|[|]{7,})([[:space:]]|$)|^={7}[[:space:]]*$";
+
+// The files git holds as in conflict, each with the versions it has of it: "123" is the common
+// one and both sides, "12" a file the other side deleted.
+async function conflicts(git) {
+  const out = new Map();
+  const index = await git(["ls-files", "--unmerged", "-z"]);
+  for (const entry of index.stdout.split("\0")) {
+    const tab = entry.indexOf("\t"), path = entry.slice(tab + 1);
+    if (tab > 0) out.set(path, (out.get(path) ?? "") + entry[tab - 1]);
+  }
+  return out;
+}
+
+// Those of `paths` (none: of all) that nobody has clearly resolved: conflict marks are left in
+// the text, or git wrote none (a binary file, or one side deleted it) and left one side's version.
+async function unresolved(git, paths) {
+  const named = paths?.length ? new Set(paths) : null, sides = await conflicts(git);
+  const all = [...sides.keys()].filter((path) => !named || named.has(path)), clean = new Set();
+  for (const batch of chunkPaths(all.filter((path) => sides.get(path).endsWith("23")))) {
+    const text = await git(["--literal-pathspecs", "grep", "-I", "-L", "-z", "-E", "-e", MARKS, "--", ...batch]);
+    if (text.code > 1) throw new Error(complaint(text, "The files in conflict could not be read"));
+    for (const path of text.stdout.split("\0")) clean.add(path);
+  }
+  return all.filter((path) => !clean.has(path));
+}
+
+const some = (paths) => paths.slice(0, 3).join(", ") + (paths.length > 3 ? ` and ${paths.length - 3} more` : "");
+
+// Why a request can't run now: { error }, with `confirm` when the person may say yes to it, or null.
 async function refused(r, git) {
-  const reason = await guard(r.root, r.on, git, r.expect, !HARMLESS.has(r.op));
-  if (reason) return reason;
-  // A stash applied over other changes leaves files in conflict with nothing "under way":
-  // staging or committing everything would commit the conflict marks.
-  if ((r.op === "commit" && r.all) || (r.op === "stage" && !r.paths?.length)) {
-    const unmerged = await git(["ls-files", "--unmerged"]);
-    if (unmerged.stdout.trim()) return "Some files are in conflict: resolve them, and stage each one, first";
+  const named = Boolean(r.paths?.length);
+  // Staging a file is how a conflict is marked as resolved. Unstaging everything is not let
+  // through: git ends the merge with it.
+  const resolving = r.op === "stage" || (r.op === "unstage" && named);
+  const reason = await guard(r.root, r.on, git, r.expect, !HARMLESS.has(r.op) && !resolving);
+  if (reason) return { error: reason };
+  if (r.op === "state-continue" || (r.op === "commit" && !r.all)) {
+    const left = await conflicts(git);
+    if (left.size) return { error: `Resolve and stage first: ${some([...left.keys()])}` };
+  }
+  if ((r.op === "commit" && r.all) || (r.op === "stage" && !r.anyway)) {
+    const left = await unresolved(git, r.paths);
+    if (left.length && named) return { error: `Not resolved yet: ${some(left)}`, confirm: {
+      title: "Stage a file that looks unresolved?",
+      detail: `${some(left)} still has conflict marks in it, or holds only one side's version. Staging it tells Git that it is final as it is now.`,
+      button: "Stage Anyway", request: { ...r, anyway: true },
+    } };
+    if (left.length) return { error: `Resolve first, or stage by itself: ${some(left)}` };
   }
   return null;
 }
@@ -196,7 +238,8 @@ export function chunkPaths(paths, maxBytes = 64000, maxCount = 500) {
   return chunks;
 }
 
-// Runs a request. Resolves with { error }, or with {} or { note } (something to say).
+// Runs a request. Resolves with { error }, or with {} or { note } (something to say). An error
+// may have `confirm`: the question to ask (confirm.js) whose yes makes the request run.
 export async function perform(r) {
   const at = { cwd: r.root, on: r.on };
   const git = (args) => exec("git", [...READ, ...args], at);
@@ -214,7 +257,7 @@ export async function perform(r) {
   const done = (result, fallback, note) => (result.code === 0 ? (note ? { note } : {}) : { error: complaint(result, fallback) });
   try {
     const why = await refused(r, git);
-    if (why) return { error: why };
+    if (why) return why;
     switch (r.op) {
       case "fetch": return done(await net(["fetch", "--all", "--prune"]), "The fetch failed");
       case "pull": return done(await net(["pull", "--ff-only"]), "The pull failed");
@@ -288,9 +331,14 @@ export async function perform(r) {
       // `reset` and not `restore --staged`: it also works before the first commit.
       case "unstage": {
         if (!r.paths?.length) return done(await write(["reset", "-q"]), "It could not be unstaged");
+        // Not outside a merge: git keeps what it knew about an old, finished conflict.
+        const underWay = (await probe(r.root, r.on))?.state;
         for (const batch of chunkPaths(r.paths)) {
           const res = await write(["reset", "-q", "--", ...batch]);
           if (res.code !== 0) return done(res, "It could not be unstaged");
+          // A resolved file goes back to being in conflict. Left as HEAD has it, Continue would
+          // commit without the other side's change. Git before 2.42 does it in a merge only.
+          if (underWay) await write(["update-index", "--unresolve", "--", ...batch]);
         }
         return {};
       }

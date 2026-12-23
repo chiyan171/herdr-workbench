@@ -1,0 +1,277 @@
+// A person's work is never lost without a question: finishing a merge from the Git panel,
+// loading a file that changed on disk, and the AI commit message.
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { registerHooks } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+
+const W = globalThis.__noLossGit = { folder: null, overlays: [], shared: {}, exec: null };
+
+// Runs the git a mod asks for, for real, in the folder it names. Nothing else is found: not an
+// agent's or a forge's program of whoever runs the tests.
+let busy = 0;
+const env = { ...process.env, LC_ALL: "C", GIT_CONFIG_GLOBAL: os.devNull };
+W.run = (cmd, args, opts = {}) => new Promise((resolve, reject) => {
+  if (!["git", "sh", "env"].includes(cmd)) return resolve({ code: 127, stdout: "", stderr: `${cmd}: not found` });
+  const child = spawn(cmd, args, { cwd: opts.cwd, env });
+  busy++;
+  child.on("close", () => { busy--; });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", (d) => { stdout += d; });
+  child.stderr.on("data", (d) => { stderr += d; });
+  child.on("error", reject);
+  child.on("close", (code) => resolve({ code, stdout, stderr }));
+});
+
+// An element that remembers its children and handlers, so a test can press a button by its id.
+W.el = () => {
+  const node = { id: null, kids: [], click: null, text: [] };
+  const self = new Proxy(node, {
+    get(t, k) {
+      if (k === "node") return t;
+      if (typeof k === "symbol" || k === "then") return undefined;
+      return (...a) => {
+        if (k === "id") t.id = a[0];
+        else if (k === "child") t.kids.push(a[0]);
+        else if (k === "children") t.kids.push(...a[0]);
+        else if (k === "when") { if (a[0]) a[1](self); }
+        else if (k === "on_click") t.click = a[0];
+        return self;
+      };
+    },
+  });
+  return self;
+};
+
+const kit = `
+  const W = globalThis.__noLossGit;
+  export class View { spawn(fn) { W.cx.spawn(fn); } }
+  export const div = W.el, svg = W.el, image = W.el, v_flex = W.el, h_flex = W.el, v_virtual_list = W.el;
+  const wrap = { new: W.el }, handle = { new: () => ({ scroll_to_item() {}, release() {} }) };
+  export const PathBuilder = wrap, Input = wrap, Textarea = wrap, Editor = wrap, TextView = wrap, Checkbox = wrap, Scrollbar = { vertical: W.el, horizontal: W.el };
+  export const VirtualListScrollHandle = handle, ScrollHandle = handle;
+  export const InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
+const herdr = `
+  const W = globalThis.__noLossGit, no = () => null;
+  export const exec = (...a) => (W.exec ?? W.run)(...a), hc = async () => ({ code: 1, stdout: "", stderr: "" });
+  export const spaces = () => (W.folder ? [{ id: "s1", active: true, folder: W.folder, machine: null, tabs: [{ id: "t1", active: true }] }] : []);
+  export const panes = () => [], terminals = panes, machines = () => [], focused = () => ({ tab: "t1" }), layout = () => ({}), keys = () => ({});
+  export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
+  export const openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = no, run = no, notify = no, nextCommand = () => new Promise(() => {}), watchFolder = nextCommand;
+  export const props = () => ({}), settings = () => ({}), checking = () => false;
+  export const theme = () => new Proxy({}, { get: () => "#808080" });
+  export const home = () => W.home, appHome = () => W.home, window = () => ({ active: true, visible: true, platform: process.platform === "win32" ? "windows" : "macos" });
+  export const readTextFile = async (p) => W.read(p), writeTextFile = async (p, text, base) => W.write(p, text, base);`;
+
+// The text field and the editor: typing and replace() are undo steps.
+W.Text = class Text {
+  static new(o = {}) { return new Text(o.value ?? ""); }
+  constructor(text) { this.text = text; this.sel = { start: text.length, end: text.length }; this.past = []; this.future = []; this.on_ = {}; }
+  on(event, fn) { this.on_[event] = fn; return true; }
+  value() { return this.text; }
+  selected_range() { return this.sel; }
+  set_selected_range(range) { this.sel = range; }
+  put(text) { this.text = text; this.sel = { start: text.length, end: text.length }; this.on_.change?.({}, cx); }
+  replace(text) {
+    this.past.push(this.text); this.future = [];
+    this.put(this.text.slice(0, this.sel.start) + text + this.text.slice(this.sel.end));
+  }
+  type(text) { this.replace(text); }
+  // Herdr drops the undo history here.
+  set_value(text) { this.past = []; this.future = []; this.put(text); }
+  undo() { if (this.past.length) { this.future.push(this.text); this.put(this.past.pop()); } }
+  redo() { if (this.future.length) { this.past.push(this.text); this.put(this.future.pop()); } }
+  set_auto_grow() {} set_tab_size() {} set_soft_wrap() {} focus() {} blur() {} release() { return true; }
+};
+
+const cx = W.cx = {
+  notify() {}, stop_propagation() {}, open_url() {}, write_to_clipboard() {},
+  focus_handle: () => ({ focus() {} }),
+  sleep: () => new Promise((r) => setTimeout(r, 0)),
+  timer: { every: () => ({ cancel() {} }), after: () => ({ cancel() {} }) },
+  spawn: (fn) => { Promise.resolve().then(() => fn(cx)); },
+};
+// Waits until no program runs and none was started for a while.
+const settle = async () => {
+  for (let calm = 0; calm < 10; calm = busy ? 0 : calm + 1) await new Promise((r) => setTimeout(r, 3));
+};
+
+const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
+registerHooks({
+  resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base") ? { url: url(kit), shortCircuit: true }
+    : spec === "herdr" ? { url: url(herdr), shortCircuit: true } : next(spec, ctx),
+});
+globalThis.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
+
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-no-loss-")));
+W.home = tmp;
+W.read = (p) => { try { return fs.readFileSync(p, "utf8"); } catch { return null; } };
+after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+const { default: GitPanel } = await import("../overlay/mods/git-panel/main.js");
+const { perform } = await import("../overlay/mods/git-panel/ops.js");
+const { default: GitDiff } = await import("../overlay/mods/git-diff/main.js");
+
+const find = (el, id) => {
+  const n = el?.node;
+  if (!n) return null;
+  if (n.id === id) return n;
+  for (const kid of n.kids) { const hit = find(kid, id); if (hit) return hit; }
+  return null;
+};
+const click = async (el, id) => {
+  const n = find(el, id);
+  assert.ok(n?.click, `no button ${id}`);
+  n.click({}, cx);
+  await settle();
+};
+
+let made = 0;
+// A repository where `main` and `side` both changed the same line of src/app.js, and `side`
+// another file too. `more` adds to a side's commit.
+function repo(more = () => {}) {
+  const root = path.join(tmp, `r${++made}`);
+  fs.mkdirSync(path.join(root, "src"), { recursive: true });
+  const git = (...args) => {
+    const r = spawnSync("git", args, { cwd: root, encoding: "utf8", env });
+    return { ...r, out: r.stdout.trimEnd() };
+  };
+  const put = (file, text) => fs.writeFileSync(path.join(root, file), text);
+  const commit = (subject) => { git("add", "-A"); git("commit", "-q", "-m", subject); };
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "T"); git("config", "user.email", "t@example.invalid"); git("config", "commit.gpgsign", "false"); git("config", "core.autocrlf", "false");
+  put("src/app.js", "one\ntwo\nthree\n"); more("base", put); commit("base");
+  git("switch", "-q", "-c", "side");
+  put("src/app.js", "one\nSIDE\nthree\n"); put("side.txt", "side\n"); more("side", put, git); commit("side work");
+  git("switch", "-q", "main");
+  put("src/app.js", "one\nMAIN\nthree\n"); more("main", put, git); commit("main work");
+  return { root, git, put, read: (file) => fs.readFileSync(path.join(root, file), "utf8"), status: () => git("status", "--short").out };
+}
+
+const start = {
+  Merge: (r) => r.git("merge", "side"),
+  "Cherry-pick": (r) => r.git("cherry-pick", "side"),
+  Rebase: (r) => { r.git("switch", "-q", "side"); r.git("rebase", "main"); },
+};
+const inConflict = (r) => /^(UU|AA) src\/app\.js$/m.test(r.status());
+
+for (const state of Object.keys(start)) {
+  test(`NLG1: a ${state} with a conflict is finished from the panel, and a file with conflict marks is never staged unasked`, async () => {
+    const r = repo();
+    start[state](r);
+    assert.ok(inConflict(r), r.status());
+    const ask = (op, more = {}) => perform({ op, root: r.root, on: null, state, ...more });
+    const before = [r.status(), r.git("rev-parse", "HEAD").out, r.git("stash", "list").out];
+
+    // Nothing passes while the marks are there, and each answer names the file.
+    for (const [op, more] of [["stage"], ["stage", { paths: ["src/app.js"] }], ["state-continue"]]) {
+      const said = await ask(op, more);
+      assert.match(said.error ?? "", /src\/app\.js/, `${op}: ${JSON.stringify(said)}`);
+    }
+    // What would leave or lose the operation stays refused, and the way out is in the panel.
+    for (const [op, more] of [["switch", { branch: "main" }], ["pull"], ["merge", { ref: "side" }], ["reset-soft", { sha: "HEAD~1" }], ["reset-mixed", { sha: "HEAD~1" }],
+      ["stash"], ["discard", { path: "src/app.js" }], ["discard-all"], ["commit", { message: "x", all: true }], ["unstage"]]) {
+      const said = await ask(op, more);
+      assert.match(said.error ?? "", /Continue or Abort/, `${op}: ${JSON.stringify(said)}`);
+    }
+    assert.deepEqual([r.status(), r.git("rev-parse", "HEAD").out, r.git("stash", "list").out], before);
+
+    // Resolved: Stage all works, and unstaging the file puts the conflict back, text untouched.
+    r.put("src/app.js", "one\nBOTH\nthree\n");
+    assert.match((await ask("state-continue")).error ?? "", /src\/app\.js/);
+    assert.deepEqual(await ask("stage"), {});
+    assert.equal(inConflict(r), false);
+    assert.deepEqual(await ask("unstage", { paths: ["src/app.js"] }), {});
+    assert.ok(inConflict(r), r.status());
+    assert.equal(r.read("src/app.js"), "one\nBOTH\nthree\n");
+    assert.deepEqual(await ask("stage", { paths: ["src/app.js"] }), {});
+    assert.deepEqual(await ask("state-continue"), {});
+
+    assert.equal(r.status(), "");
+    assert.equal(r.git("show", "HEAD:src/app.js").out, "one\nBOTH\nthree");
+    assert.equal(r.git("show", "HEAD:side.txt").out, "side");
+    const parents = r.git("log", "-1", "--format=%P").out.split(" ");
+    assert.equal(parents.length, state === "Merge" ? 2 : 1);
+    assert.equal(r.git("log", "-1", "--format=%s").out, state === "Merge" ? "Merge branch 'side'" : "side work");
+    assert.match(r.git("status").out, /nothing to commit/);
+    assert.doesNotMatch(r.git("status").out, /merg|rebas|cherry/i);
+  });
+}
+
+test("NLG2: Stage all names a file git could not merge or one with a stray mark, and staging one by itself asks first", async () => {
+  const r = repo((who, put, git) => {
+    put("logo.bin", `\0${who}`);
+    if (who === "base") put("gone.txt", "a\n");
+    if (who === "side") git("rm", "-q", "-f", "gone.txt");
+    if (who === "main") put("gone.txt", "a\nmine\n");
+  });
+  r.git("merge", "side");
+  // The sides are chosen, but one line of git's was left behind.
+  r.put("src/app.js", "one\nMAIN\n=======\nthree\n");
+  const ask = (paths, more) => perform({ op: "stage", root: r.root, on: null, paths, ...more });
+  const left = () => r.git("diff", "--name-only", "--diff-filter=U").out.split("\n").filter(Boolean);
+  assert.match((await ask()).error, /gone\.txt.*logo\.bin.*src\/app\.js/);
+  assert.equal(left().length, 3);
+  for (const file of ["gone.txt", "logo.bin", "src/app.js"]) {
+    const { confirm } = await ask([file]);
+    assert.ok(confirm.detail.includes(file));
+    assert.ok(left().includes(file), "nothing is staged before the answer");
+    assert.deepEqual(await perform(confirm.request), {});
+    assert.ok(!left().includes(file));
+  }
+  assert.deepEqual(await perform({ op: "state-continue", state: "Merge", root: r.root, on: null }), {});
+  assert.equal(r.status(), "");
+});
+
+test("NLG3: a conflict from a stash can be committed once it is resolved, and not before", async () => {
+  const r = repo();
+  r.put("src/app.js", "one\nSTASHED\nthree\n"); r.git("stash");
+  r.put("src/app.js", "one\nNEWER\nthree\n"); r.git("commit", "-qam", "newer");
+  r.git("stash", "pop");
+  const commit = () => perform({ op: "commit", all: true, message: "done", root: r.root, on: null });
+  assert.match((await commit()).error, /src\/app\.js/);
+  assert.equal(r.git("log", "-1", "--format=%s").out, "newer");
+  r.put("src/app.js", "one\nBOTH\nthree\n");
+  assert.deepEqual(await commit(), {});
+  assert.equal(r.git("show", "HEAD:src/app.js").out, "one\nBOTH\nthree");
+});
+
+// The panel on a real repository, read as it reads it.
+async function panel(root) {
+  W.folder = root; W.overlays = [];
+  const p = new GitPanel();
+  p.init({}, cx);
+  await settle();
+  p.refresh(cx); await settle();
+  assert.equal(p.root, root, p.error ?? "the panel reads the repository");
+  return p;
+}
+
+test("NLG4: the + of a file in conflict asks in the panel's dialog, and its yes stages the file", async () => {
+  const r = repo();
+  r.git("merge", "side");
+  const p = await panel(r.root);
+  const row = p.getWorkFilePlan().rows.find((x) => x.file?.path === "src/app.js");
+  p.handleWorkRowClick(row, true, { branch: "main" }, cx); await settle();
+  const asked = W.overlays.at(-1);
+  assert.equal(asked?.kind, "dialog");
+  assert.ok(inConflict(r));
+  p.ask(asked.props.confirm.request, cx); await settle();
+  assert.equal(inConflict(r), false);
+});
+
+test("NLG5: a hunk of a file that is not in conflict can be staged from the diff during a merge", async () => {
+  const r = repo((who, put) => { if (who === "base") put("notes.txt", "a\nb\n"); });
+  r.put("notes.txt", "a\nB\n");
+  r.git("merge", "side");
+  const d = new GitDiff();
+  d.init({}, cx);
+  d.take({ root: r.root, on: null, source: { kind: "work" }, path: "notes.txt", group: "unstaged" }, cx); await settle();
+  d.stageHunk(d.doc, 0, cx); await settle();
+  assert.equal(d.actionError, null);
+  assert.equal(r.git("show", ":notes.txt").out, "a\nB");
+  assert.ok(inConflict(r));
+});

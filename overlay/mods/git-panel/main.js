@@ -1143,7 +1143,8 @@ export default class GitPanel extends View {
         this.statusRev++;
         this.workPlanCache = null;
       }
-      this.note = { error: done.error, at: Date.now() };
+      if (done.confirm) this.openConfirm(done.confirm);
+      else this.note = { error: done.error, at: Date.now() };
     } else {
       if (done.note) this.say(done.note);
       // A commit offers its push in the Commit button's place, until something else is chosen.
@@ -2407,14 +2408,13 @@ export default class GitPanel extends View {
     const isTree = Boolean(row.tree);
     const dir = isTree ? "" : parent(f.path);
     const padL = isTree ? 8 + (row.depth ?? 0) * 14 + 14 : 8;
-    const canStage = workMode && f.mark !== "!";
     return h_flex().w_full().min_w(0).h(FILE_ROW).flex_none().pl(padL).pr(8).gap(6).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
       .child(div().w(10).flex_none().text_size(11).text_color(markColor(t, f.mark)).child(f.mark))
       .child(isTree ? div().flex_1().min_w(0).truncate().text_size(12).child(base(f.path)) : div().flex_none().max_w(180).truncate().text_size(12).child(base(f.path)))
       .when(!isTree, (e) => e.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(dir)))
       .when(f.add > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
       .when(f.del > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)))
-      .when(canStage, (e) => e.child(div().flex_none().w(18).h(18).flex().items_center().justify_center().rounded(4).text_size(12).text_color(t.muted)
+      .when(workMode, (e) => e.child(div().flex_none().w(18).h(18).flex().items_center().justify_center().rounded(4).text_size(12).text_color(t.muted)
         .hover((s) => s.bg(t.selected).text_color(t.foreground))
         .child(row.group === "staged" ? "−" : "+")));
   }
@@ -2437,7 +2437,7 @@ export default class GitPanel extends View {
       this.workPlanCache = null;
       cx.notify();
     } else if (row.type === "file") {
-      if (hitStage && row.file.mark !== "!") {
+      if (hitStage) {
         this.ask({ op: row.group === "staged" ? "unstage" : "stage", paths: [row.file.path], expect: here }, cx);
         return;
       }
@@ -3033,7 +3033,7 @@ export default class GitPanel extends View {
               }).child("Abort")))));
     }
     if (this.note) {
-      el.child(h_flex().id("git-note").absolute().bottom(12).left(0).right(0).justify_center().px(12)
+      el.child(h_flex().id("git-note").absolute().bottom(12).left(0).right(0).justify_center().px(12).tooltip(this.note.error ?? this.note.text ?? "")
         .child(h_flex().max_w(520).px(12).h(34).gap(8).items_center().rounded(9).bg(t.popover).border_1().border_color(this.note?.error ? tint(t.ansi1, "66") : t.border).shadow_md().text_size(11.5)
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())

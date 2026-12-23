@@ -62,13 +62,14 @@ export async function probe(cwd, on) {
 }
 
 export async function guard(root, on, git, expect, checkOperation = true) {
-  if (checkOperation) {
-    const at = await probe(root, on);
-    const sameRoot = at && (isWinPlatform(app()?.platform) && !on
-      ? normSlash(at.root).replace(/\/+$/, "").toLowerCase() === normSlash(root).replace(/\/+$/, "").toLowerCase()
-      : at.root === root);
-    if (!sameRoot) return "This is no longer the same Git checkout";
-    if (at.state) return `${at.state} in progress: finish or abort it in a terminal first`;
+  const at = await probe(root, on);
+  const sameRoot = at && (isWinPlatform(app()?.platform) && !on
+    ? normSlash(at.root).replace(/\/+$/, "").toLowerCase() === normSlash(root).replace(/\/+$/, "").toLowerCase()
+    : at.root === root);
+  if (!sameRoot) return "This is no longer the same Git checkout";
+  if (checkOperation && at.state) {
+    // The panel has no buttons for a bisect.
+    return at.state === "Bisect" ? "Bisect in progress: end it with “git bisect reset” first" : `${at.state} in progress: press Continue or Abort first`;
   }
   if (!expect) return null;
   if ("branch" in expect) {

@@ -543,7 +543,8 @@ printf '\\n%s:END\\n' "$B"`;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const why = await guard(req.root, req.on, git, stage.expect);
+        // A hunk may be staged during a merge: only a file that is not in conflict has any.
+        const why = await guard(req.root, req.on, git, stage.expect, false);
         if (why) throw new Error(why);
         const now = await git(patchArgs(staged ? ["--cached"] : [], CONTEXT, cur.path));
         if (now.code !== 0 || now.stdout !== stage.raw) throw new Error("The file changed. Review the refreshed diff and try again.");
