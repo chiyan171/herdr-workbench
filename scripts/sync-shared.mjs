@@ -69,6 +69,17 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "leave-guard.js",
+    source: "overlay/mods/prompt-manager/leave-guard.js",
+    mirrors: [
+      "overlay/mods/agent-orchestrator/leave-guard.js",
+      "overlay/mods/git-diff/leave-guard.js",
+      "overlay/mods/powertools-settings/leave-guard.js",
+      "overlay/mods/quick-actions/leave-guard.js",
+      "overlay/mods/scheduler/leave-guard.js",
+    ],
+  },
+  {
     name: "app-config.js",
     source: "overlay/mods/powertools-settings/app-config.js",
     mirrors: [

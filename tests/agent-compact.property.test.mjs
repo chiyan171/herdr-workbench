@@ -364,6 +364,7 @@ test("AC6: executeCompactOp survives herdr-core draft_wait + post-Enter confirma
               export const openOverlay = () => {};
               export const run = () => {};
               export const nextCommand = () => new Promise(() => {});
+              export const keys = () => [];
               export const focused = () => S().focused || { pane: "p1", terminal: "t158", cwd: "/tmp" };
               export const props = () => ({});
               export const spaces = () => [{ id: "sp1", active: true, folder: "/tmp", tabs: [{ id: "tb1", active: true }] }];
@@ -580,6 +581,7 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
                 if (cmd === "terminal.paste" && s.failPaste) throw new Error("paste unavailable");
               };
               export const nextCommand = () => new Promise(() => {});
+              export const keys = () => [];
               export const focused = () => S().focused || { pane: "p1", terminal: "t158", cwd: "/tmp" };
               export const props = () => ({});
               export const spaces = () => S().spaces;

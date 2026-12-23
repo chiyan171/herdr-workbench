@@ -16,11 +16,13 @@ import {
   mergeUndoState, nextPromptId, normalizePrompt, normalizeStore, preparePrompts, promptBodyMarkdown,
   renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
 } from "./core.js";
+import { formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { findNodeBin } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const CACHE_KEY = "__herdrPromptManagerCache";
+const DRAFTS_KEY = "prompt-manager.drafts"; // texts of editors that were closed unsaved (leave-guard.js)
 const ROW_H = 62;
 const CAT_ROW_H = 28;
 const MAX_VAR_SLOTS = 12;
@@ -118,6 +120,9 @@ export default class PromptManager extends View {
     this.edNotes = InputState.new({ placeholder: "可选：补充备注或防踩坑提示" });
     this.edPrompt = TextareaState.new({ placeholder: "输入 Prompt 正文，支持 {{变量}} 或 【变量】 占位符…", rows: 8 });
     this.edEnVariant = TextareaState.new({ placeholder: "可选：English · Pro 专业英文变体（留空不生成）", rows: 5 });
+    for (const f of [this.catNameInput, this.catDescInput, this.edTitle, this.edWhen, this.edTags, this.edNotes, this.edPrompt, this.edEnVariant]) {
+      f.on("focus", () => { this.field = f; });
+    }
 
     // Pre-allocate variable fill-in InputState pool in init() (GPUI forbids InputState.new during render).
     for (let i = 0; i < MAX_VAR_SLOTS; i++) {
@@ -146,6 +151,8 @@ export default class PromptManager extends View {
   }
 
   close() {
+    for (const x of this.deferredConflictDrafts) keepDraft(DRAFTS_KEY, x.draft);
+    if (this.editing && this.editorText() !== this.editing.opened) keepDraft(DRAFTS_KEY, this.editorDraft());
     this.scroll?.release?.();
     this.catScroll?.release?.();
     this.detailScroll?.release?.();
@@ -299,13 +306,61 @@ export default class PromptManager extends View {
     }
   }
 
+  // What the editor holds, in the shape the conflict drafts have.
+  editorDraft() {
+    return {
+      ed: this.editing, title: this.edTitle.value(), when: this.edWhen.value(), tagsRaw: this.edTags.value(),
+      notes: this.edNotes.value(), prompt: this.edPrompt.value(), enText: this.edEnVariant.value(),
+    };
+  }
+
+  editorText() {
+    const { ed, ...text } = this.editorDraft();
+    return JSON.stringify([text, ed.kind, ed.category, ed.archived]);
+  }
+
+  // leave-guard.js: the form is the category dialog while it is open, else the prompt editor.
+  unsaved() {
+    if (this.catModal) return this.catModal.mode !== "batch-move" && this.catText() !== this.catModal.opened;
+    return Boolean(this.editing) && this.editorText() !== this.editing.opened;
+  }
+
+  saveForm(cx) {
+    if (this.catModal) this.commitCatModal(cx);
+    else this.saveEditor(cx);
+  }
+
+  endForm() {
+    if (this.catModal) this.catModal = null;
+    else this.editing = null;
+  }
+
+  // The one way out of the editor, for whatever was clicked.
+  leaveEditor(cx, go = () => {}) {
+    const was = this.editing;
+    leaveForm(this, cx, (cx) => {
+      go(cx);
+      if (was) this.flushDeferredConflictDrafts({ notifyUser: true, cx });
+    });
+  }
+
+  // Another list closes an editor stacked over it. Beside three panes the editor stays open.
+  changeList(isThreePane, cx, go) {
+    if (!isThreePane) { this.leaveEditor(cx, go); return; }
+    go(cx);
+    cx.notify();
+  }
+
+  // The editor again with this text, or as soon as the one that is open now is done.
+  reopenDraft(draft, cx) {
+    this.enqueueDeferredDraft({ ...draft, draftKey: `kept:${Date.now()}` });
+    this.flushDeferredConflictDrafts({ notifyUser: false, cx });
+  }
+
   exitStackedSubView(isThreePane = false) {
     this.activeMenuId = null;
     this.armedDelete = null;
-    if (!isThreePane) {
-      this.detailId = null;
-      this.editing = null;
-    }
+    if (!isThreePane) this.detailId = null;
   }
 
   switchScope(nextScope, { isThreePane = false } = {}) {
@@ -378,7 +433,7 @@ export default class PromptManager extends View {
     const next = this.saveQueue.then(task, task);
     this.saveQueue = next.catch(() => {});
     cx.spawn(async (cx) => {
-      const res = await next;
+      const res = await next.catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
       if (res?.superseded) {
         // Defensive: if saveEpoch was bumped externally while this draft was still queued, recover it cleanly!
         this.restorePendingConflictDraft(epoch, null, { notifyUser: true, cx });
@@ -425,6 +480,7 @@ export default class PromptManager extends View {
           ++this.undoSeq;
           this.undoBanner = null;
           this.rebuildPrepared({ broadcast: true });
+          if (conflictDraft) this.reopenDraft(conflictDraft, cx);
           cx.notify();
         }
       }
@@ -579,8 +635,8 @@ export default class PromptManager extends View {
   }
 
   selectDetail(id, cx) {
+    if (this.editing) { this.leaveEditor(cx, (cx) => this.selectDetail(id, cx)); return; }
     this.activeMenuId = null;
-    this.editing = null;
     if (this.detailId !== id) {
       this.detailId = id;
       this.activeVariantIdx = -1;
@@ -685,6 +741,7 @@ export default class PromptManager extends View {
   }
 
   openNewEditor(cx) {
+    if (this.editing) { this.leaveEditor(cx, (cx) => this.openNewEditor(cx)); return; }
     const defCat = this.categoryId !== "__ALL__" ? this.categoryId : (this.store.categories[0]?.id || "general");
     this.batchMode = false;
     this.selectedIds.clear();
@@ -705,6 +762,7 @@ export default class PromptManager extends View {
     this.edNotes.set_value("");
     this.edPrompt.set_value("");
     this.edEnVariant.set_value("");
+    this.editing.opened = this.editorText();
     this.edTitle.focus();
     this.detailScroll?.scroll_to_item?.(0);
     cx.notify();
@@ -712,6 +770,7 @@ export default class PromptManager extends View {
 
   openEditEditor(p, cx) {
     if (!p) return;
+    if (this.editing) { this.leaveEditor(cx, (cx) => this.openEditEditor(this.byId.get(p.id), cx)); return; }
     const enVar = (p.variants || []).find((v) => v.lang === "en" && /english|pro|英文/i.test(v.label))
       || (p.variants || []).find((v) => v.lang === "en");
     const otherVars = (p.variants || []).filter((v) => v !== enVar);
@@ -733,6 +792,7 @@ export default class PromptManager extends View {
     this.edNotes.set_value(p.notes || "");
     this.edPrompt.set_value(p.prompt || "");
     this.edEnVariant.set_value(enVar?.text || "");
+    this.editing.opened = this.editorText();
     this.edTitle.focus();
     this.detailScroll?.scroll_to_item?.(0);
     cx.notify();
@@ -838,7 +898,8 @@ export default class PromptManager extends View {
     };
     this.persistStoreSilent(cx, () => { this.store = prevStore; }, { conflictDraft });
     notify({ title: ed.isNew ? "已新增 Prompt" : "已保存修改", body: title, level: "success", timeout: 2000 });
-    this.flushDeferredConflictDrafts({ notifyUser: true, cx });
+    if (this.leaving) formSaved(this, cx);
+    else this.flushDeferredConflictDrafts({ notifyUser: true, cx });
   }
 
   togglePin(p, cx) {
@@ -904,8 +965,10 @@ export default class PromptManager extends View {
     this.armedDelete = null;
     for (const id of ids) this.selectedIds.delete(id);
     // Clear detail pane to empty state if active item was deleted (NEVER jump into another prompt!)
-    if (this.detailId && ids.has(this.detailId)) {
-      this.detailId = null;
+    if (this.detailId && ids.has(this.detailId)) this.detailId = null;
+    if (this.editing && ids.has(this.editing.id)) {
+      // Asked for by name, so not asked again; undo brings the unsaved text back too.
+      if (this.unsaved()) this.deletedDraft = this.editorDraft();
       this.editing = null;
     }
     this.rebuildPrepared({ broadcast: true });
@@ -941,6 +1004,10 @@ export default class PromptManager extends View {
       const toAdd = u.items.filter((x) => !existing.has(x.id));
       this.store.prompts = [...toAdd, ...this.store.prompts];
       this.store.trash = (this.store.trash || []).filter((x) => !ids.has(x.id));
+      if (ids.has(this.deletedDraft?.ed.id)) {
+        this.reopenDraft(this.deletedDraft, cx);
+        this.deletedDraft = null;
+      }
     } else {
       for (const raw of this.store.prompts) {
         if (ids.has(raw.id)) raw.archived = false;
@@ -964,10 +1031,15 @@ export default class PromptManager extends View {
     });
   }
 
+  catText() {
+    return JSON.stringify([this.catNameInput.value(), this.catDescInput.value()]);
+  }
+
   openCreateCatModal(cx) {
     this.catModal = { mode: "create" };
     this.catNameInput.set_value("");
     this.catDescInput.set_value("");
+    this.catModal.opened = this.catText();
     this.catNameInput.focus();
     cx.notify();
   }
@@ -977,6 +1049,7 @@ export default class PromptManager extends View {
     this.catModal = { mode: "rename", catId: cat.id };
     this.catNameInput.set_value(cat.label || "");
     this.catDescInput.set_value(cat.description || "");
+    this.catModal.opened = this.catText();
     this.catNameInput.focus();
     cx.notify();
   }
@@ -1004,6 +1077,7 @@ export default class PromptManager extends View {
       if (cat) { cat.label = label; cat.description = description; }
     }
     this.catModal = null;
+    formSaved(this, cx);
     this.rebuildPrepared({ broadcast: true });
     cx.notify();
     this.persistStoreSilent(cx, () => { this.store = prevStore; });
@@ -1139,7 +1213,7 @@ export default class PromptManager extends View {
         .children(nav.wideScopes.map((sc) => h_flex().id(sc.domId).h(26).px(8).gap(6).items_center().rounded(6).cursor_pointer().text_size(11.5)
           .when(sc.active, (e) => e.bg(t.selected).text_color(t.foreground).font_medium())
           .when(!sc.active, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-          .on_click((_e, cx) => { this.switchScope(sc.id, { isThreePane: lay.isThreePane }); cx.notify(); })
+          .on_click((_e, cx) => this.changeList(lay.isThreePane, cx, () => this.switchScope(sc.id, { isThreePane: lay.isThreePane })))
           .child(div().flex_1().min_w(0).truncate().child(sc.label))
           .child(div().flex_none().text_size(10).text_color(t.dim).child(String(sc.count))))))
       .child(h_flex().flex_none().h(28).px(10).gap(4).items_center()
@@ -1157,12 +1231,13 @@ export default class PromptManager extends View {
             return out;
           }).track_scroll(this.catScroll).size_full()
             .on_item_click((catId, cx) => {
-              this.exitStackedSubView(lay.isThreePane);
-              if (this.scope !== "archived") this.scope = "all";
-              this.categoryId = this.categoryId === catId ? "__ALL__" : catId;
-              this.planCache = null;
-              this.scroll.scroll_to_item(0);
-              cx.notify();
+              this.changeList(lay.isThreePane, cx, () => {
+                this.exitStackedSubView(lay.isThreePane);
+                if (this.scope !== "archived") this.scope = "all";
+                this.categoryId = this.categoryId === catId ? "__ALL__" : catId;
+                this.planCache = null;
+                this.scroll.scroll_to_item(0);
+              });
             })
             .on_item_secondary_click((catId, _e, cx) => {
               const cat = this.store.categories.find((c) => c.id === catId);
@@ -1177,7 +1252,7 @@ export default class PromptManager extends View {
             return h_flex().id(`pm-tg-${tf.tag}`).h(19).px(6).items_center().rounded(5).cursor_pointer().text_size(10)
               .when(on, (x) => x.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
               .when(!on, (x) => x.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover)))
-              .on_click((_e, cx) => { this.exitStackedSubView(lay.isThreePane); this.tagFilter = on ? null : tf.tag; this.planCache = null; this.scroll.scroll_to_item(0); cx.notify(); })
+              .on_click((_e, cx) => this.changeList(lay.isThreePane, cx, () => { this.exitStackedSubView(lay.isThreePane); this.tagFilter = on ? null : tf.tag; this.planCache = null; this.scroll.scroll_to_item(0); }))
               .child(`#${tf.tag}`);
           })))))
       .child(h_flex().flex_none().h(32).px(8).gap(4).items_center().border_t(1).border_color(t.border)
@@ -1212,7 +1287,7 @@ export default class PromptManager extends View {
         .child(h_flex().flex_none().h(34).px(10).gap(6).items_center().border_b(1).border_color(t.border)
           .child(div().flex_1().text_size(12).font_semibold().child(ed.isNew ? "新建 Prompt" : `编辑 ${ed.id}`))
           .child(h_flex().id("pm-ed-cancel").h(22).px(8).items_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => { this.editing = null; this.flushDeferredConflictDrafts({ notifyUser: true, cx }); cx.notify(); }).child("取消"))
+            .on_click((_e, cx) => this.leaveEditor(cx)).child("取消"))
           .child(h_flex().id("pm-ed-save").h(22).px(10).items_center().rounded(5).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
             .on_click((_e, cx) => this.saveEditor(cx)).child("保存")))
         .child(v_flex().relative().flex_1().w_full().min_w(0).min_h(0).child(v_flex().id("pm-d-scroll").flex_1().w_full().min_w(0).min_h(0).p(12).gap(10).overflow_y_scroll().track_scroll(this.detailScroll)
@@ -1360,6 +1435,7 @@ export default class PromptManager extends View {
     if (sharedRev?.rev && sharedRev.rev > this.rev) {
       this.syncFromSharedRev(sharedRev, cx, { fromRender: true });
     }
+    if (!this.editing && !this.batchMode) openKept(this, DRAFTS_KEY, cx, (draft, cx) => this.reopenDraft(draft, cx));
     const t = theme();
     const zoom = Number(settings()?.zoom) || 1;
     const activeSpNow = (spaces() ?? []).find((s) => s.active) || null;
@@ -1400,18 +1476,13 @@ export default class PromptManager extends View {
         .when(this.batchMode, (e) => e.bg(tint(t.accent, "22")).text_color(t.accent).font_medium())
         .when(!this.batchMode, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
         .tooltip("批量归类 / 归档 / 删除")
-        .on_click((_e, cx) => {
+        .on_click((_e, cx) => this.leaveEditor(cx, () => {
           this.batchMode = !this.batchMode;
           this.activeMenuId = null;
           this.armedDelete = null;
-          if (this.batchMode) {
-            this.detailId = null;
-            this.editing = null;
-          } else {
-            this.selectedIds.clear();
-          }
-          cx.notify();
-        }).child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量")))
+          if (this.batchMode) this.detailId = null;
+          else this.selectedIds.clear();
+        })).child(this.batchMode ? `☑ (${selectedCount})` : (compactHeader ? "☐" : "☐ 批量")))
       .child(h_flex().id("pm-sync").h(23).px(6).flex_none().items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip("刷新本地 Prompt 列表")
         .on_click((_e, cx) => this.loadStore(cx))
@@ -1434,14 +1505,14 @@ export default class PromptManager extends View {
           item.domId,
           item.label,
           item.active,
-          () => {
-            if (item.kind === "scope") return this.switchScope(item.id, { isThreePane });
+          (cx) => this.changeList(isThreePane, cx, () => {
+            if (item.kind === "scope") { this.switchScope(item.id, { isThreePane }); return; }
             this.exitStackedSubView(isThreePane);
             if (this.scope !== "archived") this.scope = "all";
             this.categoryId = this.categoryId === item.id ? "__ALL__" : item.id;
             this.planCache = null;
             this.scroll.scroll_to_item(0);
-          },
+          }),
           item.count,
         )))))
       // Search & Lang/Sort bar
@@ -1588,10 +1659,11 @@ export default class PromptManager extends View {
         cx.notify();
       })
       .on_key_down((e, cx) => {
+        if (leaveKey(this, e, cx)) return;
         if (e.key === "escape") {
-          if (this.catModal) { this.catModal = null; cx.stop_propagation(); cx.notify(); }
+          if (this.catModal) { this.leaveEditor(cx); cx.stop_propagation(); }
           else if (this.delCatModal) { this.delCatModal = null; cx.stop_propagation(); cx.notify(); }
-          else if (this.editing) { this.editing = null; this.flushDeferredConflictDrafts({ notifyUser: true, cx }); cx.stop_propagation(); cx.notify(); }
+          else if (this.editing) { this.leaveEditor(cx); cx.stop_propagation(); }
           else if (this.armedDelete) { this.armedDelete = null; cx.stop_propagation(); cx.notify(); }
           else if (this.activeMenuId) { this.activeMenuId = null; cx.stop_propagation(); cx.notify(); }
           else if (this.batchMode) { this.batchMode = false; this.selectedIds.clear(); cx.stop_propagation(); cx.notify(); }
@@ -1656,7 +1728,7 @@ export default class PromptManager extends View {
         const isBatch = m.mode === "batch-move";
         const renCat = m.mode === "rename" ? this.store.categories.find((c) => c.id === m.catId) : null;
         return e.child(div().id("pm-cat-modal").absolute().inset_0().flex().items_center().justify_center().bg("#00000038")
-          .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.catModal = null; cx.notify(); })
+          .on_mouse_down("left", (_e, cx) => { guardOverlay(cx); this.leaveEditor(cx); })
           .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
           .child(v_flex().id("pm-cat-card").w(340).p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_md()
             .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
@@ -1684,7 +1756,7 @@ export default class PromptManager extends View {
                 .child(div().flex_1())
                 .child(h_flex().id("pm-cat-no").h(25).px(10).items_center().rounded(6).cursor_pointer().bg(t.raised).text_size(11).text_color(t.muted)
                   .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
-                  .on_click((_e, cx) => { guardOverlay(cx); this.catModal = null; cx.notify(); }).child("取消"))
+                  .on_click((_e, cx) => { guardOverlay(cx); this.leaveEditor(cx); }).child("取消"))
                 .child(h_flex().id("pm-cat-ok").h(25).px(12).items_center().rounded(6).cursor_pointer().bg(t.accent).text_size(11).font_semibold().text_color(t.background)
                   .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                   .on_click((_e, cx) => { guardOverlay(cx); this.commitCatModal(cx); }).child("保存"))))));
@@ -1707,6 +1779,7 @@ export default class PromptManager extends View {
               .child(h_flex().id("pm-dc-ok").h(25).px(12).items_center().rounded(6).cursor_pointer().bg(t.ansi1).text_size(11).font_semibold().text_color(t.background)
                 .on_mouse_down("left", (_e, cx) => guardOverlay(cx))
                 .on_click((_e, cx) => { guardOverlay(cx); this.confirmDeleteCategory(d.cat, cx); }).child("确认删除")))));
-      });
+      })
+      .when(Boolean(this.leaving), (e) => e.child(leaveQuestion(this, t)));
   }
 }

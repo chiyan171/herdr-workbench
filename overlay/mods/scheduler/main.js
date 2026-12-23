@@ -23,11 +23,13 @@ import {
   probeLocalModelEnv, schedulerAgentToTool, toolToSchedulerAgent,
 } from "./models.js";
 import ModelMenu, { MODEL_PICK_KEY, modelMenuHeight } from "./model-menu.js";
+import { formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform, normSlash, pathBase } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const SCHED_AI_TOOLS = new Set(["claude", "codex", "agy", "pi", "opencode"]);
+const DRAFTS_KEY = "scheduler.drafts"; // texts of editors that were closed unsaved (leave-guard.js)
 const WIDE_MIN = 760;
 const LEFT_W = 376;
 const CARD_H = 88;
@@ -276,6 +278,8 @@ export default class SchedulerView extends View {
       cx.notify();
     });
 
+    for (const f of this.formFields()) f.on("focus", () => { this.field = f; });
+
     if (checking()) return;
 
     this.refresh(cx);
@@ -295,6 +299,7 @@ export default class SchedulerView extends View {
   }
 
   close() {
+    if (this.unsaved()) keepDraft(DRAFTS_KEY, { draft: this.draft, values: this.formFields().map((f) => f.value()) });
     this._pollTimer?.cancel?.();
     for (const h of [
       this.listScroll, this.runsScroll, this.edJobSearch, this.edName, this.edPrompt,
@@ -366,7 +371,31 @@ export default class SchedulerView extends View {
     });
   }
 
+  formFields() {
+    return [this.edName, this.edCwd, this.edModelCustom, this.edWindows, this.edStep, this.edExtra, this.edTimes,
+      this.edDom, this.edOnce, this.edCron, this.edPrompt, this.edPrecheck, this.edMaxTurns];
+  }
+
+  formText() {
+    return JSON.stringify([{ ...this.draft, opened: null }, this.formFields().map((f) => f.value())]);
+  }
+
+  // leave-guard.js asks these before the editor goes.
+  unsaved() { return this.view === "edit" && this.formText() !== this.draft.opened; }
+  saveForm(cx) { this.saveDraft(cx); }
+  endForm() { this.draft = null; this.view = "list"; }
+
+  openKeptDraft({ draft, values }, cx) {
+    this.draft = draft;
+    this.suppressModelInput = true;
+    this.formFields().forEach((f, i) => f.set_value(values[i]));
+    this.suppressModelInput = false;
+    this.view = "edit";
+    this.loadEditorLookups(cx);
+  }
+
   loadRuns(jobId, cx, { switchView = true } = {}) {
+    if (switchView && this.view === "edit") { leaveForm(this, cx, (cx) => this.loadRuns(jobId, cx)); return; }
     const changed = this.selectedId !== jobId;
     this.selectedId = jobId;
     if (switchView) this.view = "runs";
@@ -527,6 +556,7 @@ export default class SchedulerView extends View {
   }
 
   openNewEditor(cx) {
+    if (this.view === "edit") { leaveForm(this, cx, (cx) => this.openNewEditor(cx)); return; }
     const sp = (spaces() ?? []).find((s) => s.active);
     this.sessionAgent = detectSessionAgent(sp, panes(), focused());
     const detectedAgent = this.sessionAgent ? toolToSchedulerAgent(this.sessionAgent) : "";
@@ -554,6 +584,7 @@ export default class SchedulerView extends View {
     this.edPrecheck.set_value("");
     this.edMaxTurns.set_value("0");
     this.applyScheduleToInputs(SCHEDULE_PRESETS[0].schedule);
+    this.draft.opened = this.formText();
     this.view = "edit";
     this.loadEditorLookups(cx);
     this.edName.focus();
@@ -584,6 +615,7 @@ export default class SchedulerView extends View {
     this.edPrecheck.set_value(job.precheck || "");
     this.edMaxTurns.set_value(String(job.maxTurnsPerSession || 0));
     this.applyScheduleToInputs(job.schedule);
+    this.draft.opened = this.formText();
     this.view = "edit";
     this.loadEditorLookups(cx);
     cx.notify();
@@ -650,6 +682,7 @@ export default class SchedulerView extends View {
     }
     this.saving = true;
     cx.notify();
+    const draft = this.draft, sent = this.formText();
     const payload = {
       id: this.draft.id || undefined,
       name: this.edName.value().trim() || "未命名定时任务",
@@ -671,11 +704,15 @@ export default class SchedulerView extends View {
     cx.spawn(async (cx) => {
       try {
         const res = await daemonReq("POST", "/jobs/save", payload, true, (ms) => cx.sleep(ms));
-        this.selectedId = res?.job?.id ?? this.selectedId;
-        this.view = "list";
+        if (this.draft === draft) {
+          this.selectedId = res?.job?.id ?? this.selectedId;
+          if (this.formText() === sent) { this.endForm(); formSaved(this, cx); }
+          else { draft.id = res?.job?.id ?? draft.id; draft.opened = sent; } // typed on while it was being saved
+        }
         notify({ title: "已保存定时任务", body: payload.name, level: "info", timeout: 2200 });
         this.refresh(cx);
       } catch (e) {
+        this.leaving = null;
         notify({ title: "保存失败", body: String(e?.message ?? e), level: "error" });
       } finally {
         this.saving = false;
@@ -949,7 +986,7 @@ export default class SchedulerView extends View {
     const pill = (id, label, on, fn) => h_flex().id(id).h(22).px(8).flex_none().items_center().rounded(6).cursor_pointer().text_size(11)
       .when(on, (e) => e.bg(tint(t.accent, "26")).text_color(t.accent).font_medium().border_1().border_color(tint(t.accent, "66")))
       .when(!on, (e) => e.bg(t.raised).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
-      .on_click((_e, cx) => { fn(); cx.notify(); })
+      .on_click((_e, cx) => { fn(cx); cx.notify(); })
       .child(label);
 
     const label = (txt) => div().text_size(11).font_medium().text_color(t.muted).child(txt);
@@ -967,10 +1004,10 @@ export default class SchedulerView extends View {
       .child(v_flex().id("sc-editor-scroll").absolute().inset_0().overflow_y_scroll().p(12).gap(10)
       // Top bar
       .child(h_flex().flex_none().gap(8).items_center()
-        .when(!isWide, (e) => e.child(pill("sc-ed-back", "← 返回", false, () => { this.view = "list"; })))
+        .when(!isWide, (e) => e.child(pill("sc-ed-back", "← 返回", false, (cx) => leaveForm(this, cx, () => {}))))
         .child(div().font_semibold().text_size(13).child(this.draft.id ? "编辑定时任务" : "新建定时任务"))
         .child(div().flex_1())
-        .child(pill("sc-ed-cancel", "取消", false, () => { this.view = "list"; }))
+        .child(pill("sc-ed-cancel", "取消", false, (cx) => leaveForm(this, cx, () => {})))
         .child(h_flex().id("sc-ed-save").h(24).px(12).flex_none().items_center().rounded(6).cursor_pointer()
           .bg(t.accent).text_size(11.5).font_semibold().text_color(t.background)
           .on_click((_e, cx) => this.saveDraft(cx))
@@ -1203,6 +1240,7 @@ export default class SchedulerView extends View {
         }
       });
     }
+    if (this.view !== "edit") openKept(this, DRAFTS_KEY, cx, (kept, cx) => this.openKeptDraft(kept, cx));
     const t = theme();
     const zoom = Number(settings()?.zoom) || 1;
     const activeSp = (spaces() ?? []).find((s) => s.active) || null;
@@ -1304,8 +1342,10 @@ export default class SchedulerView extends View {
         cx.notify();
       })
       .on_key_down((e, cx) => {
+        if (leaveKey(this, e, cx)) return;
         if (e.key === "escape") {
           if (this.confirmAction) { this.confirmAction = null; cx.stop_propagation(); cx.notify(); }
+          else if (this.view === "edit") { leaveForm(this, cx, () => {}); cx.stop_propagation(); }
           else if (this.view !== "list") { this.view = "list"; cx.stop_propagation(); cx.notify(); }
         }
       })
@@ -1358,6 +1398,7 @@ export default class SchedulerView extends View {
             .on_click((_e, cx) => { cx.stop_propagation(); this.executeUndoDelete(cx); }).child("↩ 撤销"))
           .child(div().id("sc-undo-x").px(4).flex_none().cursor_pointer().text_size(11).text_color(t.dim).hover((h) => h.text_color(t.foreground))
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-            .on_click((_e, cx) => { cx.stop_propagation(); this.undoSeq = (this.undoSeq || 0) + 1; this.undoJob = null; cx.notify(); }).child("✕")))));
+            .on_click((_e, cx) => { cx.stop_propagation(); this.undoSeq = (this.undoSeq || 0) + 1; this.undoJob = null; cx.notify(); }).child("✕")))))
+      .when(Boolean(this.leaving), (e) => e.child(leaveQuestion(this, t)));
   }
 }

@@ -21,6 +21,7 @@ import { editView, confirmView, errors } from "./form.js";
 import { DEMO, DEMO_CTX } from "./demo.js";
 import { jobs as allJobs, jobKey, isRunning, anyRunning, holdLease, checkJobs, stopJob, jobOutput, pruneJobs } from "./jobs.js";
 import { outputView } from "./output.js";
+import { EN, bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import * as U from "./ui.js";
 
 const { KEY, MOD } = S;
@@ -195,6 +196,7 @@ export default class QuickActions extends View {
     // Background work: not in a check, which would leave the host calls, timers and loop stranded.
     if (checking()) return;
     bindSearchKeys(cx);
+    bindEscape(MOD, keys(), cx);
     // The cx of a callback (init, a click, a key, a timer) is not valid after an await: async work goes
     // through cx.spawn, whose cx stays valid.
     cx.spawn(async (cx) => { try { this.agentList = (await knownAgents()) ?? []; cx.notify(); } catch { /* no agents */ } });
@@ -245,6 +247,7 @@ export default class QuickActions extends View {
       }
     });
     cx.timer.after(40, () => (this.view === "confirm" ? this.handle.focus() : this.search.focus()));
+    if (!this.props.confirm) openKept(this, KEY.drafts, cx, (kept, cx) => this.openKeptForm(cx, kept), EN);
   }
 
   shownList() { return this.demo ? DEMO : this.list; }
@@ -263,7 +266,7 @@ export default class QuickActions extends View {
     });
   }
 
-  /** Saves a change of the list optimistically in 1 frame with rollback on error. */
+  /** Saves a change of the list optimistically in 1 frame with rollback on error. True when it is saved. */
   async change(cx, fn) {
     if (this.demo) return;
     const prev = this.list;
@@ -278,8 +281,9 @@ export default class QuickActions extends View {
       this.list = prev;
       notify({ title: "Quick Actions", body: `Cannot save: ${e?.message ?? e}`, level: "error", timeout: 8000 });
       cx.notify();
-      return;
+      return false;
     }
+    return true;
   }
 
   /** Keeps a favorite at the top of the action list. */
@@ -467,6 +471,7 @@ export default class QuickActions extends View {
   keepKeys() { this.search.focus(); }
 
   key(e, cx) {
+    if (leaveKey(this, e, cx)) return;
     if (this.view === "confirm" && !this.askFields?.length && e.key === "enter") { this.confirmRun(cx); cx.stop_propagation(); return; }
     if (e.key === "escape") {
       if (this.confirmDelete) { this.confirmDelete = null; cx.notify(); }
@@ -487,6 +492,7 @@ export default class QuickActions extends View {
   // ---- the dialog: editing ----------------------------------------------------------------
 
   edit(cx, a) {
+    if (this.draft) { leaveForm(this, cx, (cx) => this.edit(cx, a)); return; }
     const d = S.normalize(a ? JSON.parse(JSON.stringify(a)) : S.blank());
     this.draft = d;
     this.isNew = !a;
@@ -494,6 +500,7 @@ export default class QuickActions extends View {
     const inp = (value, placeholder) => {
       const s = InputState.new({ value: String(value ?? ""), placeholder });
       s.on("change", (_e, cx) => cx.notify());
+      s.on("focus", () => { this.field = s; });
       return s;
     };
     this.f = {
@@ -507,11 +514,14 @@ export default class QuickActions extends View {
       rows: 7,
     });
     this.script.on("change", (_e, cx) => cx.notify());
+    this.script.on("focus", () => { this.field = this.script; });
     this.preview = null;
     this.previewKey = null;
     this.fileText = undefined;
     this.fileReadAt = 0;
     this.writer = null; // the "with an agent" panel of the form
+    this.wanted = ""; // what was typed in that panel, for when it opens again
+    this.opened = JSON.stringify(this.collect());
     this.view = "edit";
     cx.timer.after(40, () => this.f.name.focus());
     cx.notify();
@@ -537,24 +547,53 @@ export default class QuickActions extends View {
 
 
   save(cx) {
-    if (this.demo) { this.back(cx); return; }
+    if (this.demo) { this.draft = null; this.back(cx); formSaved(this, cx); return; }
     const d = this.collect();
     if (Object.keys(errors(d)).length) { this.showErrors = true; cx.notify(); return; }
     d.updatedAt = Date.now();
+    const typed = this.formDraft();
+    this.draft = null;
     this.back(cx);
+    this.saving = true;
     spawn(cx, async (cx) => {
-      await this.change(cx, (list) => (list.some((x) => x.id === d.id) ? list.map((x) => (x.id === d.id ? d : x)) : [...list, d]));
+      const ok = await this.change(cx, (list) => (list.some((x) => x.id === d.id) ? list.map((x) => (x.id === d.id ? d : x)) : [...list, d]));
+      this.saving = false;
+      // What was clicked can close the dialog, so it waits for the file.
+      if (ok) formSaved(this, cx);
+      else { this.leaving = null; if (this.draft) keepDraft(KEY.drafts, typed, EN); else this.openKeptForm(cx, typed); }
+      cx.notify();
     });
+  }
+
+  // leave-guard.js asks these before the form goes.
+  unsaved() { return Boolean(this.draft) && (JSON.stringify(this.collect()) !== this.opened || Boolean(this.writer?.desc.value().trim())); }
+  saveForm(cx) { this.view = "edit"; this.save(cx); }
+
+  formDraft() {
+    return { draft: this.collect(), isNew: this.isNew, wanted: this.writer?.desc.value() ?? this.wanted, writer: this.writer?.mode ?? null };
+  }
+
+  openKeptForm(cx, kept) {
+    this.edit(cx, kept.draft);
+    this.isNew = kept.isNew;
+    this.opened = null;
+    this.wanted = kept.wanted;
+    if (kept.writer) this.openWriter(cx, kept.writer);
+  }
+
+  close() {
+    if (this.unsaved()) keepDraft(KEY.drafts, this.formDraft(), EN);
   }
 
   /** Opens the "with an agent" panel of the form. mode: "new" | "edit". */
   openWriter(cx, mode) {
     const desc = TextareaState.new({
-      value: "",
+      value: this.wanted,
       placeholder: mode === "edit" ? "Example: also run the tests after the install" : "Example: pull the branch, then install the npm packages and the plugins of the repository",
       rows: 4,
     });
     desc.on("change", (_e, cx) => cx.notify());
+    desc.on("focus", () => { this.field = desc; });
     const installed = this.agentList.filter((x) => x.installed);
     const last = shared(KEY.agent);
     const where = shared(KEY.writerWhere) === "background" ? "background" : "tab";
@@ -585,11 +624,12 @@ export default class QuickActions extends View {
   /** The work of Start (runWriter), with the cx of cx.spawn. */
   async writeWithAgent(cx, w, d, path, what, agent) {
     try {
-      await this.change(cx, (list) => (list.some((x) => x.id === d.id) ? list.map((x) => (x.id === d.id ? d : x)) : [...list, d]));
+      if (!await this.change(cx, (list) => (list.some((x) => x.id === d.id) ? list.map((x) => (x.id === d.id ? d : x)) : [...list, d]))) throw new Error("the action was not saved");
       // The form shows the saved file from now on (Save after a fault keeps it).
       this.draft = { ...this.draft, source: "file", file: d.file };
       this.f.file.set_value(d.file);
       this.isNew = false; // the action is saved: the form shows Save, not Create
+      this.opened = JSON.stringify(this.collect());
       setShared(KEY.writerWhere, w.where);
       if (w.where === "background") {
         await startWriterBackground({ mode: w.mode, path, what, agent, name: d.name, actionId: d.id });
@@ -606,11 +646,16 @@ export default class QuickActions extends View {
       cx.notify();
       return;
     }
+    this.endForm();
     this.close_();
   }
 
-  /** Back to the list, without saving. */
+  /** Back to the list. A form with something unsaved asks first. */
   back(cx) {
+    leaveForm(this, cx, (cx) => cx.timer.after(40, () => this.search.focus()));
+  }
+
+  endForm() {
     this.view = "list";
     this.outputKey = null;
     this.outputText = null;
@@ -620,8 +665,6 @@ export default class QuickActions extends View {
     this.fileText = undefined;
     this.preview = null;
     this.previewKey = null;
-    cx.timer.after(40, () => this.search.focus());
-    cx.notify();
   }
 
   pickFile(cx) {
@@ -665,12 +708,14 @@ export default class QuickActions extends View {
     return v_flex().id("quick-actions").min_h(0).bg(t.popover).text_color(t.foreground)
       .when(!fitted, (el) => el.size_full())
       .when(fitted, (el) => el.w_full().max_h(DIALOG_H).when(Boolean(tall), (el) => el.h(DIALOG_H)))
-      .track_focus(this.handle)
+      .track_focus(this.handle).relative()
       .on_mouse_down("back", (_e, cx) => {
         if (this.view === "output") { this.closeOutput(cx); cx.stop_propagation(); return; }
         if (this.view === "edit" || (this.view === "confirm" && !this.props.confirm)) { this.back(cx); cx.stop_propagation(); }
       })
+      .key_context("LeaveForm").on_action(`${MOD}.leave-form`, (_e, cx) => this.key({ key: "escape" }, cx))
       .on_key_down((e, cx) => this.key(e, cx))
-      .child(body);
+      .child(body)
+      .when(Boolean(this.leaving), (el) => el.child(leaveQuestion(this, t, EN)));
   }
 }

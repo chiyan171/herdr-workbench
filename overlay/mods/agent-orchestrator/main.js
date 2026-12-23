@@ -8,7 +8,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import {
-  appHome, checking, closeOverlay, exec, focused, hc, home, nextCommand, notify,
+  appHome, checking, closeOverlay, exec, focused, hc, home, keys, nextCommand, notify,
   openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
 import { mkdir, readFile, writeFile } from "fs/promises";
@@ -28,6 +28,7 @@ import {
   SH_COMPACT_STATE, decideCompactAction, detectTerminalAgent, findCompactPreset,
   isAgentTerminal, isCompactCommandText, planCompactTransport,
 } from "./compact-core.js";
+import { bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
 import {
   buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
@@ -44,6 +45,8 @@ const SH_QOP = `${MOD}.queue-op`;
 const SH_RESTART_ACK = `${MOD}.restart-ack`;
 const SH_RESTARTING = "session-manager.restarting";
 const SH_DGEN = `${MOD}.dialog-gen`;
+const SH_DRAFTS = `${MOD}.drafts`; // Launch Profile forms that were closed unsaved (leave-guard.js)
+const SH_TYPED = `${MOD}.typed`; // the queue text and the handoff note of the last dialog, not sent yet
 
 const dataDir = () => `${appHome()}/data/${MOD}`;
 const profilesFile = () => `${dataDir()}/profiles.json`;
@@ -183,6 +186,7 @@ export default class AgentOrchestrator extends View {
     });
     for (const inp of [this.inName, this.inCmd, this.inArgs, this.inEnv, this.inQueueText, this.inHandoffNote, this.inWtBranch, this.inWtBase]) {
       inp.on("change", (_e, cx) => cx.notify());
+      inp.on("focus", () => { this.field = inp; });
     }
 
     if (!this.mode) {
@@ -221,12 +225,24 @@ export default class AgentOrchestrator extends View {
     else if (p.prNumber) this.inWtBranch.set_value?.(String(p.prNumber));
 
     if (checking()) return;
+    bindEscape(MOD, keys(), cx);
+    const typed = shared(SH_TYPED);
+    if (typed) {
+      setShared(SH_TYPED, null);
+      this.inQueueText.set_value(typed.queue);
+      this.inHandoffNote.set_value(typed.note);
+    }
     this.handle.focus();
     if (this.mode === "handoff") this.loadHandoffContext(cx);
     else if (this.mode === "worktree-close") this.loadWorktreeInspect(cx);
   }
 
   close() {
+    if (this.mode) {
+      if (this.unsaved()) keepDraft(SH_DRAFTS, { id: this.editingProfileId, values: this.profileFields().map((f) => f.value()) });
+      const queue = this.inQueueText.value(), note = this.inHandoffNote.value();
+      if (queue || (note && note !== this.handedNote)) setShared(SH_TYPED, { queue, note });
+    }
     this.inName?.release?.();
     this.inCmd?.release?.();
     this.inArgs?.release?.();
@@ -780,12 +796,36 @@ export default class AgentOrchestrator extends View {
 
   // ---- Dialog Actions: Profiles
 
+  profileFields() { return [this.inName, this.inCmd, this.inArgs, this.inEnv]; }
+  profileText() { return JSON.stringify(this.profileFields().map((f) => f.value())); }
+
+  // leave-guard.js asks these before the form goes.
+  unsaved() { return this.editingProfileId !== null && this.profileText() !== this.profileOpened; }
+  saveForm(cx) { this.saveProfileEdit(cx); }
+  endForm() { this.editingProfileId = null; this.error = null; }
+
+  leaveProfile(cx, go = () => {}) {
+    if (this.unsaved()) this.mode = "profiles"; // the form may be behind another tab of the dialog
+    leaveForm(this, cx, go);
+  }
+
+  closeDialog(cx) {
+    if (this.overlayId) this.leaveProfile(cx, () => closeOverlay(this.overlayId));
+  }
+
+  openKeptProfile({ id, values }) {
+    this.editingProfileId = id;
+    this.profileFields().forEach((f, i) => f.set_value(values[i]));
+    this.profileOpened = null;
+  }
+
   startEditProfile(prof) {
     this.editingProfileId = prof?.id ?? "__NEW__";
     this.inName.set_value?.(prof?.name ?? "");
     this.inCmd.set_value?.(prof?.command ?? "");
     this.inArgs.set_value?.((prof?.args ?? []).join(" "));
     this.inEnv.set_value?.(formatEnvText(prof?.env));
+    this.profileOpened = this.profileText();
     this.error = null;
   }
 
@@ -808,6 +848,7 @@ export default class AgentOrchestrator extends View {
     this.error = null;
     this.sendOp({ kind: "profiles-save", store: this.profilesStore });
     notify({ title: "已保存 Launch Profile", body: res.profile.name, level: "success", timeout: 2000 });
+    formSaved(this, cx);
     cx.notify();
   }
 
@@ -927,12 +968,14 @@ export default class AgentOrchestrator extends View {
     if (!prompt || this.busy) return;
     if (mode === "copy") {
       cx.write_to_clipboard(prompt);
+      this.handedNote = this.inHandoffNote.value();
       this.statusMsg = "已复制 Handoff 上下文到剪贴板";
       notify({ title: "已复制 Handoff 上下文", level: "success", timeout: 2000 });
       cx.notify();
       return;
     }
 
+    const note = this.inHandoffNote.value();
     if (this.handoffDestKind === "new-tab") {
       const prof = resolvePickerProfiles(this.profilesStore, this.handoffProfileId).activeProfile;
       const spId = this.p.space ?? activeContext().space?.id;
@@ -967,6 +1010,7 @@ export default class AgentOrchestrator extends View {
           } else {
             notify({ title: "已启动新 Agent", body: "上下文已复制到剪贴板，可直接粘贴", level: "info", timeout: 2600 });
           }
+          this.handedNote = note;
           if (this.overlayId) closeOverlay(this.overlayId);
         } finally {
           this.busy = false;
@@ -996,6 +1040,7 @@ export default class AgentOrchestrator extends View {
     if (mode === "enqueue" || String(dest.status || "").toLowerCase() === "working") {
       this.sendOp({ kind: "enqueue", terminal: destAddr, text: prompt });
       notify({ title: "已加入目标 Agent 队列", body: `${dest.title || destAddr} 空闲后自动投递`, level: "success", timeout: 2600 });
+      this.handedNote = note;
       if (this.overlayId) closeOverlay(this.overlayId);
       return;
     }
@@ -1011,6 +1056,7 @@ export default class AgentOrchestrator extends View {
         const res = await hcSendClean(destAddr, prompt);
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || `hc send exit ${res.code}`).trim());
         notify({ title: "Handoff 已直发", body: dest.title || destAddr, level: "success", timeout: 2400 });
+        this.handedNote = note;
         if (this.overlayId) closeOverlay(this.overlayId);
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -1206,7 +1252,7 @@ export default class AgentOrchestrator extends View {
     return v_flex().flex_1().min_h(0).gap(10)
       .child(h_flex().items_center().justify_between()
         .child(div().font_semibold().text_size(14.5).child("Agent Launch Profiles"))
-        .child(btn("ao-prof-new", "+ 新建 Profile", t, (_e, cx) => { this.startEditProfile(null); cx.notify(); }, { accent: !editing })))
+        .child(btn("ao-prof-new", "+ 新建 Profile", t, (_e, cx) => this.leaveProfile(cx, () => this.startEditProfile(null)), { accent: !editing })))
       .when(editing, (e) => e.child(v_flex().p(10).gap(7).rounded(7).bg(t.surface).border_1().border_color(t.border)
         .child(h_flex().gap(8)
           .child(v_flex().flex_1().gap(3).child(div().text_size(11).text_color(t.dim).child("名称"))
@@ -1218,12 +1264,13 @@ export default class AgentOrchestrator extends View {
         .child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child("环境变量 (可选，每行 KEY=VALUE)"))
           .child(Textarea.new(this.inEnv).h(44).px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.input)))
         .child(h_flex().justify_end().gap(6)
-          .child(btn("ao-prof-cancel", "取消", t, (_e, cx) => { this.editingProfileId = null; cx.notify(); }))
+          .child(btn("ao-prof-cancel", "取消", t, (_e, cx) => this.leaveProfile(cx)))
           .child(btn("ao-prof-save", "保存 Profile", t, (_e, cx) => this.saveProfileEdit(cx), { accent: true })))))
       .child(div().flex_1().min_h(0).relative()
         .child(v_flex().id("ao-profiles-scroll").absolute().inset_0().overflow_y_scroll().gap(6)
           .children(profs.map((pf) => {
             const isDef = pf.id === this.profilesStore.defaultId;
+            const saved = () => this.profilesStore.profiles.find((x) => x.id === pf.id) ?? pf; // the form may just have saved it
             return h_flex().flex_none().p(8).gap(8).items_center().rounded(6).bg(t.surface)
               .child(v_flex().flex_1().min_w(0).gap(2)
                 .child(h_flex().gap(6).items_center()
@@ -1231,9 +1278,9 @@ export default class AgentOrchestrator extends View {
                   .child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(pf.badge))
                   .when(isDef, (x) => x.child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.ansi2).child("默认"))))
                 .child(div().text_size(11).text_color(t.dim).truncate().child([pf.command, ...(pf.args ?? [])].join(" "))))
-              .child(btn(`ao-pf-run-${pf.id}`, "▶ 启动", t, () => this.launchProfileNow(pf), { accent: true }))
+              .child(btn(`ao-pf-run-${pf.id}`, "▶ 启动", t, (_e, cx) => this.leaveProfile(cx, () => this.launchProfileNow(saved())), { accent: true }))
               .when(!isDef, (x) => x.child(btn(`ao-pf-def-${pf.id}`, "设默认", t, (_e, cx) => this.setDefaultProfile(pf.id, cx))))
-              .child(btn(`ao-pf-ed-${pf.id}`, "编辑", t, (_e, cx) => { this.startEditProfile(pf); cx.notify(); }))
+              .child(btn(`ao-pf-ed-${pf.id}`, "编辑", t, (_e, cx) => this.leaveProfile(cx, () => this.startEditProfile(saved()))))
               .child(btn(`ao-pf-del-${pf.id}`, "删", t, (_e, cx) => this.removeProfile(pf.id, cx), { danger: true }));
           })))
         .child(scrollLane("ao-profiles-scroll")));
@@ -1454,6 +1501,7 @@ export default class AgentOrchestrator extends View {
       }
       return div();
     }
+    if (this.mode === "profiles" && this.editingProfileId === null) openKept(this, SH_DRAFTS, cx, (kept) => this.openKeptProfile(kept));
     const t = theme();
     const switchMode = (nextMode, cx) => {
       if (this.mode === nextMode) return;
@@ -1464,10 +1512,12 @@ export default class AgentOrchestrator extends View {
       else if (nextMode === "worktree-close") this.loadWorktreeInspect(cx);
       cx.notify();
     };
-    return v_flex().id("agent-orchestrator-dialog").track_focus(this.handle).size_full().min_w(0).min_h(0).p(14).gap(8)
+    return v_flex().id("agent-orchestrator-dialog").track_focus(this.handle).relative().size_full().min_w(0).min_h(0).p(14).gap(8)
       .rounded(10).bg(t.popover).text_color(t.foreground).text_size(12.5)
+      .key_context("LeaveForm").on_action(`${MOD}.leave-form`, (_e, cx) => this.closeDialog(cx))
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.overlayId) { closeOverlay(this.overlayId); cx.stop_propagation(); }
+        if (leaveKey(this, e, cx)) return;
+        if (e.key === "escape" && this.overlayId) { this.closeDialog(cx); cx.stop_propagation(); }
       })
       .when(this.genericOverlay, (el) => el.child(h_flex().flex_none().gap(6).flex_wrap().pb(4).border_b(1).border_color(t.border)
         .child(pill("ao-tab-profiles", "Profiles", t, this.mode === "profiles", (_e, cx) => switchMode("profiles", cx)))
@@ -1485,6 +1535,7 @@ export default class AgentOrchestrator extends View {
       .when(Boolean(this.error), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi1).child(this.error)))
       .when(Boolean(this.statusMsg && !this.error), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).child(this.statusMsg)))
       .child(h_flex().flex_none().justify_end()
-        .child(btn("ao-close", "关闭 (Esc)", t, () => { if (this.overlayId) closeOverlay(this.overlayId); })));
+        .child(btn("ao-close", "关闭 (Esc)", t, (_e, cx) => this.closeDialog(cx))))
+      .when(Boolean(this.leaving), (e) => e.child(leaveQuestion(this, t)));
   }
 }

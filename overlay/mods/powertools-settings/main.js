@@ -1,12 +1,15 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, TextareaState, ScrollHandle } from "gpui-base";
-import { appHome, checking, closeOverlay, exec, pickFolder, props, readTextFile, settings, shared, setShared, theme, window, writeTextFile } from "herdr";
+import { appHome, checking, closeOverlay, exec, keys, pickFolder, props, readTextFile, settings, shared, setShared, theme, window, writeTextFile } from "herdr";
 import * as fs from "fs/promises";
 import * as apps from "./apps.js";
+import { EN, bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { button, caption, card, heading, icon, input, row, toggle } from "./ui.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const FILE = "external-apps.json";
+const DRAFTS = "powertools-settings.drafts"; // launcher forms that were closed unsaved (leave-guard.js)
+const FIELDS = ["label", "id", "program", "args", "at", "extensions"];
 const DIR = "quick-actions.scriptDir", TIMEOUT = "quick-actions.timeoutMin";
 const COLLECT_DEVCONTAINERS = "agent-usage.collectDevcontainers";
 const WEB_OPEN_POLICY = "web.openPolicy";
@@ -41,11 +44,13 @@ export default class PowerToolsSettings extends View {
     this.installedCache = null;
     if (!checking()) {
       setShared("herdr.modalOpen", true);
+      bindEscape("powertools-settings", keys(), cx);
       this.load(cx);
     }
   }
 
   close() {
+    if (this.unsaved()) keepDraft(DRAFTS, this.formDraft(), EN);
     if (!checking()) setShared("herdr.modalOpen", false);
     this.bodyScroll?.release?.();
     this.timeout?.release?.();
@@ -59,9 +64,9 @@ export default class PowerToolsSettings extends View {
         const text = await readTextFile(`${appHome()}/${FILE}`);
         this.doc = apps.readApps(text);
         this.expected = text;
-        this.form = null;
         this.error = "";
         this.reset = false;
+        if (!this.form) openKept(this, DRAFTS, cx, (kept, cx) => this.openKeptForm(kept, cx), EN);
       } catch (e) { this.doc = null; this.error = message(e); }
       if (!WEB_POLICIES.has(shared(WEB_OPEN_POLICY)) || !WEB_ENGINES.has(shared(WEB_ENGINE))) {
         try {
@@ -102,9 +107,11 @@ export default class PowerToolsSettings extends View {
         await writeTextFile(`${appHome()}/${FILE}`, text, prevExpected);
         this.expected = text;
         this.busy = false;
+        formSaved(this, cx);
       } catch (e) {
         this.doc = prevDoc;
         this.form = prevForm;
+        this.leaving = null;
         this.error = `Could not save ${FILE}. ${message(e)}. Reload to read the current file.`;
         this.busy = false;
         cx.notify();
@@ -124,16 +131,36 @@ export default class PowerToolsSettings extends View {
       args: TextareaState.new({ value: (spec?.args ?? ["{path}"]).join("\n") }),
       at: TextareaState.new({ value: (spec?.at ?? []).join("\n") }),
     };
+    for (const k of FIELDS) this.form[k].on("focus", () => { this.field = this.form?.[k]; });
+    this.opened = JSON.stringify(this.formDraft());
     this.reset = false;
     this.error = "";
     this.form.label.focus();
     cx.notify();
   }
 
+  formDraft() {
+    const { original, file, folder, bundle, ...fields } = this.form;
+    return { original, file, folder, bundle, values: FIELDS.map((k) => fields[k].value()) };
+  }
+
+  openKeptForm({ original, file, folder, bundle, values }, cx) {
+    this.edit(original, cx);
+    Object.assign(this.form, { file, folder, bundle });
+    FIELDS.forEach((k, i) => this.form[k].set_value(values[i]));
+  }
+
+  // leave-guard.js asks these before the form goes.
+  get saving() { return this.busy; }
+  unsaved() { return Boolean(this.form) && JSON.stringify(this.formDraft()) !== this.opened; }
+  saveForm(cx) { this.section = "apps"; this.finish(cx); }
+  endForm() { this.form = null; this.error = ""; }
+  leave(cx) { leaveForm(this, cx, () => closeOverlay(this.overlay)); }
+
   finish(cx) {
     const f = this.form;
     const values = {};
-    for (const k of ["label", "id", "program", "args", "at", "extensions"]) values[k] = f[k].value();
+    for (const k of FIELDS) values[k] = f[k].value();
     const entry = apps.launcher(f.original, this.platform, { ...values, bundle: f.bundle, file: f.file, folder: f.folder });
     this.save(cx, apps.saveLauncher(this.doc, f.original, entry));
   }
@@ -156,7 +183,7 @@ export default class PowerToolsSettings extends View {
         .child(div().text_size(12).text_color(t.dim).child("Use {path} and {repo} for paths, and {line} and {column} for search matches.")))
       .child(h_flex().gap(8)
         .child(button(t, "save-launcher", "Save launcher", this.busy ? null : cx => this.finish(cx), null, true))
-        .child(button(t, "cancel-launcher", "Cancel", this.busy ? null : cx => { this.form = null; this.error = ""; cx.notify(); })));
+        .child(button(t, "cancel-launcher", "Cancel", this.busy ? null : cx => leaveForm(this, cx, () => {}))));
   }
 
   appRow(t, entry, i, on) {
@@ -480,7 +507,7 @@ done`;
     }
     const body = v_flex().px(compact ? 14 : 28).py(compact ? 16 : 22).gap(18)
       .child(h_flex().items_center().child(div().flex_1().text_size(21).font_semibold().child(sections[this.section][0]))
-        .child(button(t, "close-settings", "Close settings", () => closeOverlay(this.overlay), "x")));
+        .child(button(t, "close-settings", "Close settings", cx => this.leave(cx), "x")));
     if (this.section === "web") body.child(this.webSettings(t));
     else if (this.section === "quick") body.child(this.quick(t));
     else if (this.section === "usage") body.child(this.usage(t));
@@ -489,11 +516,13 @@ done`;
     }
     return h_flex().id("powertools-settings").relative().w_full().h(Math.max(1, Math.min(620, viewport.height * 0.85 / zoom - 2))).min_h(0)
       .bg(t.popover).text_color(t.foreground).track_focus(this.handle)
+      .key_context("LeaveForm").on_action("powertools-settings.leave-form", (_e, cx) => this.leave(cx))
       .on_key_down((e, cx) => {
+        if (leaveKey(this, e, cx)) return;
         if (e.key === "escape") {
           cx.stop_propagation();
           if (this.reset) { this.reset = false; cx.notify(); }
-          else closeOverlay(this.overlay);
+          else this.leave(cx);
         }
       })
       .child(v_flex().relative().flex_none().w(compact ? 148 : 190).h_full().min_h(0).child(v_flex().id("nav").h_full().min_h(0)
@@ -517,6 +546,7 @@ done`;
           .child(div().text_size(12).text_color(t.muted).child("将恢复默认外部应用配置（默认启用 VS Code，关闭其他内置预设并移除自定义启动器）。"))
           .child(h_flex().pt(4).gap(8).justify_end()
             .child(button(t, "reset-cancel", "Cancel", cx => { this.reset = false; cx.notify(); }))
-            .child(button(t, "reset-confirm", "Restore", cx => this.save(cx, { ...this.doc, apps: [...apps.defaultEnabledIds], disabledApps: [...apps.defaultDisabledIds] }), null, true))))));
+            .child(button(t, "reset-confirm", "Restore", cx => this.save(cx, { ...this.doc, apps: [...apps.defaultEnabledIds], disabledApps: [...apps.defaultDisabledIds] }), null, true))))))
+      .when(Boolean(this.leaving), el => el.child(leaveQuestion(this, t, EN)));
   }
 }

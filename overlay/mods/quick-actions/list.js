@@ -139,7 +139,7 @@ export function listView(v, t, notice) {
     .when(v.hasSettings, el => el.child(U.iconButton(t, "qa-settings", "gear", "Quick Actions settings", () =>
       openOverlay({ mod: "powertools-settings", kind: "dialog", width: 880, props: { section: "quick" } }))))
     .child(U.button(t, "qa-new", "New", (cx) => v.edit(cx, null), { kind: "primary", iconName: "plus" }))
-    .when(Boolean(U.closeX(t)), (e) => e.child(U.closeX(t)));
+    .when(Boolean(U.closeX(t, v)), (e) => e.child(U.closeX(t, v)));
 
   const search = h_flex().w_full().px(16).pt(12).flex_none()
     .child(div().w_full().key_context("QuickActionsSearch").child(U.field(t, v.search)));

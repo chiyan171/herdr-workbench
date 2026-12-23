@@ -3,6 +3,7 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { settings, props, shared, closeOverlay } from "herdr";
+import { leaveForm } from "./leave-guard.js";
 
 export const icon = (name) => `mods/quick-actions/${name}.svg`;
 export const mono = () => settings()?.font_family ?? "JetBrains Mono";
@@ -30,13 +31,13 @@ export function button(t, id, text, action, { kind = "plain", iconName = null, t
  * The × at the right end of a header: it closes the dialog of this mod. Only in a dialog of the mod's own,
  * not in a panel dialog of the dock (its title row has its own ×).
  */
-export function closeX(t) {
+export function closeX(t, v) {
   const o = props()?.overlay;
   if (!o || shared("kanban.panelDialog")?.id === o) return null;
   return div().id("qa-close").size(26).flex_none().flex().items_center().justify_center().rounded(8).cursor_pointer()
     .hover((s) => s.bg(t.hover)).tooltip("Close")
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .on_click((_e, cx) => { cx.stop_propagation(); closeOverlay(o); })
+    .on_click((_e, cx) => { cx.stop_propagation(); leaveForm(v, cx, () => closeOverlay(o)); })
     .child(svg(icon("close")).size(13).text_color(t.muted));
 }
 

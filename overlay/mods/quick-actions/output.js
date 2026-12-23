@@ -56,7 +56,7 @@ export function outputView(v, t) {
     .child(v_flex().flex_1().min_w(0).gap(1)
       .child(div().text_size(15).font_semibold().truncate().child(title))
       .child(div().text_size(11.5).text_color(t.dim).truncate().child([where, st.text].filter(Boolean).join(" · "))))
-    .when(Boolean(U.closeX(t)), (e) => e.child(U.closeX(t)));
+    .when(Boolean(U.closeX(t, v)), (e) => e.child(U.closeX(t, v)));
 
   const body = v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("qa-output").flex_1().min_h(0).overflow_y_scroll().p(16).gap(10)
     .when(Boolean(j?.reason) && !isRunning(j) && j.status !== "stopped", (e) => e.child(U.errorLine(t, j.reason)))

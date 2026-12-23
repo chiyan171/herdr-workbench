@@ -70,7 +70,7 @@ function writerPanel(v, t) {
     .when(Boolean(w.error), (e) => e.child(U.errorLine(t, w.error)))
     .child(h_flex().gap(8)
       .child(U.button(t, "qa-agent-go", w.busy ? "Starting…" : "Start", (cx) => v.runWriter(cx), { kind: "primary", iconName: "sparkles", disabled: !installed.length || Boolean(w.busy) }))
-      .child(U.button(t, "qa-agent-cancel", "Cancel", (cx) => { v.writer = null; cx.notify(); })));
+      .child(U.button(t, "qa-agent-cancel", "Cancel", (cx) => { v.wanted = v.writer.desc.value(); v.writer = null; cx.notify(); })));
 }
 
 export function editView(v, t) {
@@ -144,7 +144,7 @@ export function editView(v, t) {
       .child(div().size(32).flex_none().rounded(9).flex().items_center().justify_center().bg(U.tint(t.accent, "1f"))
         .child(svg(U.icon(d.icon)).size(16).text_color(t.accent)))
       .child(div().flex_1().min_w(0).text_size(15).font_semibold().truncate().child(live.name || (v.isNew ? "New action" : "(no name)")))
-      .when(Boolean(U.closeX(t)), (e) => e.child(U.closeX(t))))
+      .when(Boolean(U.closeX(t, v)), (e) => e.child(U.closeX(t, v))))
     .child(v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("qa-form").flex_1().min_h(0).overflow_y_scroll().px(24).py(4).child(body)).child(scrollLane("qa-form")))
     .child(h_flex().w_full().px(16).py(12).gap(8).items_center().flex_none().border_t(1).border_color(t.border).bg(t.surface)
       .child(h_flex().flex_1().min_w(0).gap(6).items_center()
@@ -186,7 +186,7 @@ export function confirmView(v, t) {
       .child(v_flex().flex_1().min_w(0).gap(1)
         .child(div().text_size(15).font_semibold().truncate().child(a ? `Run ${a.name}?` : v.loaded ? "The action is gone." : "Reading…"))
         .child(div().text_size(11.5).text_color(t.dim).truncate().child(p && !p.error ? howText(p) : "")))
-      .when(Boolean(U.closeX(t)), (e) => e.child(U.closeX(t))))
+      .when(Boolean(U.closeX(t, v)), (e) => e.child(U.closeX(t, v))))
     .child(v_flex().relative().w_full().flex_1().min_h(0).child(v_flex().id("qa-confirm-body").flex_1().min_h(0).overflow_y_scroll().p(16).gap(8)
       .when(Boolean(v.askFields?.length), (el) => el.child(v_flex().w_full().gap(10).pb(6)
         .children(v.askFields.map((f) => v_flex().w_full().gap(4)

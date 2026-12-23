@@ -5,11 +5,14 @@
 //   or zero-Enter paste into the Agent input (`terminal.paste`) or copy to clipboard.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Textarea, TextareaState } from "gpui-base";
-import { appHome, closeOverlay, exec, home, notify, panes, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
+import { appHome, closeOverlay, exec, home, keys, notify, panes, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
 import { findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+import { bindEscape, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { scrollLane } from "./scroll-lane.js";
+
+const DRAFTS = "git-diff.note-drafts"; // notes that were being written when their dialog closed (leave-guard.js)
 
 const read = (key) => shared(key) ?? {};
 const notesOf = (key) => read(key).notes ?? [];
@@ -39,6 +42,9 @@ export default class ReviewNotes {
       this.input.on("change", (_e, cx) => cx.notify());
       this.input.on("submit", (e, cx) => { if (e.secondary) this.save(cx, false); });
       this.input.focus();
+      this.field = this.input;
+      bindEscape("git-diff", keys(), cx);
+      openKept(this, DRAFTS, cx, (text) => this.input.set_value(text));
     } else {
       this.handle.focus();
       this.checkNew(notesOf(this.info.key), cx);
@@ -46,8 +52,15 @@ export default class ReviewNotes {
   }
 
   close() {
+    if (this.unsaved()) keepDraft(DRAFTS, this.input.value());
     this.input?.release?.();
   }
+
+  // leave-guard.js asks these before the note goes.
+  unsaved() { const text = this.input?.value().trim(); return Boolean(text) && text !== this.saved; }
+  saveForm(cx) { this.save(cx, false); }
+  endForm() { this.input?.set_value(""); }
+  leave(cx) { leaveForm(this, cx, () => closeOverlay(this.id)); }
 
   rankedTargets() {
     const activeSpace = (spaces() ?? []).find((s) => s.active);
@@ -100,6 +113,7 @@ export default class ReviewNotes {
       from: i.from ?? null,
     };
     setShared(i.key, { ...state, notes: [...(state.notes ?? []), note] });
+    this.saved = body;
     if (!sendNow) {
       closeOverlay(this.id);
       return;
@@ -260,9 +274,10 @@ export default class ReviewNotes {
     const t = theme(), i = this.info;
     const targets = this.rankedTargets();
     const activeTarget = this.resolveTarget(targets);
-    const panel = v_flex().id("review-notes").track_focus(this.handle).w_full().h_full().min_h(0).p(14).gap(9)
+    const panel = v_flex().id("review-notes").track_focus(this.handle).relative().w_full().h_full().min_h(0).p(14).gap(9)
       .bg(t.popover).text_color(t.foreground).text_size(12.5)
-      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(this.id); cx.stop_propagation(); } });
+      .key_context("LeaveForm").on_action("git-diff.leave-form", (_e, cx) => this.leave(cx))
+      .on_key_down((e, cx) => { if (!leaveKey(this, e, cx) && e.key === "escape") { this.leave(cx); cx.stop_propagation(); } });
     const title = (s) => div().font_semibold().text_size(15).truncate().child(s);
 
     if (this.input) {
@@ -277,9 +292,10 @@ export default class ReviewNotes {
         .child(this.targetBar(t, targets, activeTarget))
         .when(Boolean(this.feedback), (e) => e.child(div().text_size(11).text_color(this.feedback.ok ? t.ansi2 : t.ansi1).child(this.feedback.text)))
         .child(h_flex().gap(6).justify_end()
-          .child(button("cancel", "取消", t, () => closeOverlay(this.id)))
+          .child(button("cancel", "取消", t, (_e, cx) => this.leave(cx)))
           .child(button("save", "保存批注", t, (_e, cx) => this.save(cx, false), hasBody && !this.sending))
-          .child(button("save-send", this.sending ? "发送中…" : "⚡ 保存并直发 Agent", t, (_e, cx) => this.save(cx, true), hasBody && Boolean(activeTarget) && !this.sending, true)));
+          .child(button("save-send", this.sending ? "发送中…" : "⚡ 保存并直发 Agent", t, (_e, cx) => this.save(cx, true), hasBody && Boolean(activeTarget) && !this.sending, true)))
+        .when(Boolean(this.leaving), (e) => e.child(leaveQuestion(this, t)));
     }
 
     const notes = notesOf(i.key), chosen = notes.filter((n) => this.checked.get(n.id)?.line && !this.excluded.has(n.id));
