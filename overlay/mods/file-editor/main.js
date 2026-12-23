@@ -8,6 +8,9 @@
 //   file-editor.open   { tab, path, on, at, select?, temporary?, aside? }   path is absolute; on: the
 //                      machine, null for here; select: { line (from 1), start, end (in that line) },
 //                      what a search found there, to show selected; aside: on the other side
+// The Files tab of a space has props { workspace }, the space's id. A file asked for while that
+// tab is being made waits in a list, which the space's editor takes:
+//   herdr.fileOpenQueue   [{ space, path, on, at, select?, forceEditor? }]
 //
 // The pane has one side or two, left and right or one above the other (`sides`, `split`): each
 // has its own strip of tabs, file shown and find bar, and a file is on one side at a time. The
@@ -22,7 +25,9 @@
 // machine is saved through a shell script there (remote.js). Nothing is saved until asked
 // (`save`), and a save is refused when the file changed since it was read: the editor then asks.
 // What is open, and every unsaved text, is kept in this copy's localStorage as it is typed, so
-// closing the pane, a reload of the mod or a restart loses nothing.
+// closing the pane, a reload of the mod or a restart loses nothing. Herdr finds that localStorage
+// by the props as written, and gives a saved tab its props back with the keys sorted: so they say
+// only which tab it is, with their keys in alphabetical order.
 //
 // A file git has is held against the last commit: a strip beside the text marks where its
 // lines were added, changed or deleted (diff.js), and next-change and prev-change go there.
@@ -205,8 +210,7 @@ export default class FileEditor extends View {
     const activeSp = spaces().find(s => s.active) || null;
     this.spaceId = this.initWorkspace ?? (focused()?.space ?? activeSp?.id ?? null);
     this.workspaceMode = true;
-    this.root = initProps.root || activeSp?.folder || null;
-    this.on = initProps.on !== undefined ? initProps.on : (activeSp?.machine ?? null);
+    this.root = initProps.root || (spaces().find(s => s.id === this.initWorkspace) ?? activeSp)?.folder || null;
     this.initOpen = initProps.open && typeof initProps.open.path === "string"
       ? initProps.open
       : (typeof initProps.file === "string" && initProps.file
@@ -538,6 +542,7 @@ export default class FileEditor extends View {
       if (show) {
         if (this.doc(d.side) !== d || o.select) this.finishCsv(this.doc(d.side), cx);
         if (!o.temporary) d.temporary = false;
+        if (o.select && !d.state) d._pendingReveal = o.select;
         this.show(d, cx);
         reveal(d);
       }
@@ -588,7 +593,7 @@ export default class FileEditor extends View {
     if (show || !side.active) { side.active = id; this.found(side); }
     if (show) { this.enter(side); this.scrollActiveTabIntoView(side); this.store(); }
     if (d.hibernated && !show) return;
-    this.hydrateDoc(d, cx, { show, draft, origBase: o.base ?? null, select: o.select ?? null });
+    this.hydrateDoc(d, cx, { show, draft, origBase: o.base ?? null });
     this.enforceLruBudget(cx);
   }
 
@@ -629,9 +634,12 @@ export default class FileEditor extends View {
     if (d.state) return;
     const draft = opts.draft !== undefined ? opts.draft : (d.dirty ? d.text : null);
     const origBase = opts.origBase !== undefined ? opts.origBase : d.base;
-    const revealSel = opts.select ?? d._pendingReveal ?? null;
-    d._pendingReveal = null;
-    const reveal = doc => { if (show && revealSel) cx.timer.after(REFOCUS_SOON, cx => { if (this.docs.includes(doc) && this.shown(doc)) this.reveal(doc, revealSel, cx); }); };
+    // Looked up once the text is there: load() may ask for a place while it is still being read.
+    const reveal = doc => {
+      const select = doc._pendingReveal;
+      doc._pendingReveal = null;
+      if (select) cx.timer.after(REFOCUS_SOON, cx => { if (this.docs.includes(doc) && this.shown(doc)) this.reveal(doc, select, cx); });
+    };
     if (d.kind === "html" && d.preview && !d.wvSourceMode && (show || this.shown(d))) this.refreshPreview(d, cx);
     if (d.kind === "html") this.measure(d, cx);
     const mountEditorText = (text, cx) => {

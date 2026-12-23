@@ -821,24 +821,12 @@ export class ForgeController {
       run("tab.select", { id: existing });
       return;
     }
+    const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
+    setShared("herdr.fileOpenQueue", [...curQ, { space: space?.id ?? null, path, on, select: null, forceEditor: false, at: now }]);
     const pend = shared("herdr.pendingFilesWorkspace");
-    if (space?.id && pend && pend.space === space.id && now - (pend.at || 0) < 1500) {
-      const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
-      setShared("herdr.fileOpenQueue", [...curQ, { space: space.id, path, on, select: null, forceEditor: false, at: now }]);
-      return;
-    }
+    if (space?.id && pend && pend.space === space.id && now - (pend.at || 0) < 1500) return;
     if (space?.id) setShared("herdr.pendingFilesWorkspace", { space: space.id, at: now });
-    run("tab.new", {
-      name: "Files",
-      space: space?.id,
-      mod: "file-editor",
-      props: {
-        workspace: space?.id ?? null,
-        open: { path, on, select: null, forceEditor: false },
-        ...(on ? { on } : {}),
-        ...(space?.folder ? { root: space.folder } : {}),
-      },
-    });
+    run("tab.new", { name: "Files", space: space?.id, mod: "file-editor", props: { workspace: space?.id ?? null } });
   }
 
   openLocalAttachment(att, localPath, cx) {

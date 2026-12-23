@@ -147,26 +147,14 @@ export function openWorkspaceFile({ path, on = null, select = null, forceEditor 
     run("tab.select", { id: existing });
     return;
   }
+  const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
+  setShared("herdr.fileOpenQueue", [...curQ, {
+    space: sp?.id ?? null, path, on: on ?? null, select: select ?? null, forceEditor: Boolean(forceEditor), at: now,
+  }]);
   const pend = shared("herdr.pendingFilesWorkspace");
-  if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < PENDING_WORKSPACE_MS) {
-    const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
-    setShared("herdr.fileOpenQueue", [...curQ, {
-      space: sp.id, path, on: on ?? null, select: select ?? null, forceEditor: Boolean(forceEditor), at: now,
-    }]);
-    return;
-  }
+  if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < PENDING_WORKSPACE_MS) return;
   if (sp?.id) setShared("herdr.pendingFilesWorkspace", { space: sp.id, at: now });
-  run("tab.new", {
-    name: "Files",
-    space: sp?.id,
-    mod: "file-editor",
-    props: {
-      workspace: sp?.id ?? null,
-      open: { path, on: on ?? null, select: select ?? null, forceEditor: Boolean(forceEditor) },
-      ...(on ? { on } : {}),
-      ...(sp?.folder ? { root: sp.folder } : {}),
-    },
-  });
+  run("tab.new", { name: "Files", space: sp?.id, mod: "file-editor", props: { workspace: sp?.id ?? null } });
 }
 
 // The editor and diff viewer each keep one pane per tab and read a request from shared state.

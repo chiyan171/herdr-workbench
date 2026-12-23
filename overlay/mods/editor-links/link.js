@@ -87,24 +87,12 @@ async function openFileTarget(target, on, sp) {
     run("tab.select", { id: existing });
     return "handled";
   }
+  const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
+  setShared("herdr.fileOpenQueue", [...curQ, { space: sp?.id ?? null, path, on, select, forceEditor, at: now }]);
   const pend = shared("herdr.pendingFilesWorkspace");
-  if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < 1500) {
-    const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
-    setShared("herdr.fileOpenQueue", [...curQ, { space: sp.id, path, on, select, forceEditor, at: now }]);
-    return "handled";
-  }
+  if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < 1500) return "handled";
   if (sp?.id) setShared("herdr.pendingFilesWorkspace", { space: sp.id, at: now });
-  run("tab.new", {
-    name: "Files",
-    space: sp?.id,
-    mod: EDITOR,
-    props: {
-      workspace: sp?.id ?? null,
-      open: { path, on, select, forceEditor },
-      ...(on ? { on } : {}),
-      ...(sp?.folder ? { root: sp.folder } : {}),
-    },
-  });
+  run("tab.new", { name: "Files", space: sp?.id, mod: EDITOR, props: { workspace: sp?.id ?? null } });
   return "handled";
 }
 

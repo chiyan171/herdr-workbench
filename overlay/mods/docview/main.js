@@ -412,7 +412,8 @@ export default class DocView extends View {
       }
       const targetMod = target.kind === "docview" ? "docview" : "file-editor";
       const at = target.col ? target.col - 1 : 0;
-      const select = targetMod === "file-editor" && target.line ? { line: target.line, start: at, end: at } : null;
+      // Keys in alphabetical order: Herdr saves props so, and the tab's localStorage goes by them as written.
+      const select = targetMod === "file-editor" && target.line ? { end: at, line: target.line, start: at } : null;
       const key = `${sp?.id ?? ""}\n${targetMod}\n${on ?? ""}\n${target.path}`;
       const existing = shared("herdr.fileTabs")?.[key];
       if (existing && sp?.tabs?.some((t) => t.id === existing)) {

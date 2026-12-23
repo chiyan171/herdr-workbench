@@ -1709,24 +1709,12 @@ export default class GitPanel extends View {
       run("tab.select", { id: existing });
       return;
     }
+    const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
+    setShared("herdr.fileOpenQueue", [...curQ, { space: sp?.id ?? null, path: full, on, select: null, forceEditor: false, at: now }]);
     const pend = shared("herdr.pendingFilesWorkspace");
-    if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < 1500) {
-      const curQ = Array.isArray(shared("herdr.fileOpenQueue")) ? shared("herdr.fileOpenQueue") : [];
-      setShared("herdr.fileOpenQueue", [...curQ, { space: sp.id, path: full, on, select: null, forceEditor: false, at: now }]);
-      return;
-    }
+    if (sp?.id && pend && pend.space === sp.id && now - (pend.at || 0) < 1500) return;
     if (sp?.id) setShared("herdr.pendingFilesWorkspace", { space: sp.id, at: now });
-    run("tab.new", {
-      name: "Files",
-      space: sp?.id,
-      mod: EDITOR,
-      props: {
-        workspace: sp?.id ?? null,
-        open: { path: full, on, select: null, forceEditor: false },
-        ...(on ? { on } : {}),
-        ...(sp?.folder ? { root: sp.folder } : {}),
-      },
-    });
+    run("tab.new", { name: "Files", space: sp?.id, mod: EDITOR, props: { workspace: sp?.id ?? null } });
   }
 
   // ---- drawing

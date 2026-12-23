@@ -223,8 +223,7 @@ export function decideToolAction({
   }
   let props;
   if (kind === "editor") {
-    const { cwd, on } = resolveSpaceFolder(space, allPanes, focus);
-    props = { workspace: space.id, ...(on ? { on, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) } : {}) };
+    props = { workspace: space.id };
   } else if (kind === "sessions" || kind === "prompts" || kind === "scheduler" || kind === "browser") {
     const { cwd, on } = resolveSpaceFolder(space, allPanes, focus);
     props = { standalone: true, bare: true, space: space.id, ...(on ? { on } : {}), ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };
