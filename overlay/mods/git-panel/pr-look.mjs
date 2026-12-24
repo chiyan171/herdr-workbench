@@ -57,6 +57,10 @@ async function who() {
   return { logins: [...new Set([...all.filter(Boolean).map(login), ...config[provider].profiles.map((p) => p.username)].filter(Boolean).map((l) => l.toLowerCase()))] };
 }
 
+const CHECKS = `pageInfo { hasNextPage endCursor } nodes {
+      ... on CheckRun { databaseId name status conclusion detailsUrl isRequired(pullRequestNumber: $number) checkSuite { workflowRun { workflow { name } } } }
+      ... on StatusContext { context state targetUrl createdAt isRequired(pullRequestNumber: $number) }
+    }`;
 const QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   rateLimit { remaining resetAt }
@@ -64,22 +68,28 @@ const QUERY = `query($owner: String!, $name: String!, $number: Int!) {
     number title url state isDraft mergeable headRefName baseRefName headRefOid updatedAt author { login }
     comments(last: 50) { nodes { id body createdAt authorAssociation author { login } } }
     reviews(last: 20) { nodes { id body state submittedAt authorAssociation author { login } comments(first: 20) { nodes { path line body } } } }
-    commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
-      ... on CheckRun { databaseId name status conclusion detailsUrl isRequired(pullRequestNumber: $number) checkSuite { workflowRun { workflow { name } } } }
-      ... on StatusContext { context state targetUrl createdAt isRequired(pullRequestNumber: $number) }
-    } } } } } }
+    commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { ${CHECKS} } } } } }
   } }
+}`;
+const MORE = `query($owner: String!, $name: String!, $number: Int!, $sha: GitObjectID!, $after: String!) {
+  repository(owner: $owner, name: $name) { object(oid: $sha) { ... on Commit { statusCheckRollup { contexts(first: 100, after: $after) { ${CHECKS} } } } } }
 }`;
 const FAILED = /^(FAILURE|ERROR|TIMED_OUT|STARTUP_FAILURE)$/; // not one that was cancelled, or waits for a person's approval
 const MAY_WRITE = ["OWNER", "MEMBER", "COLLABORATOR"];
 
 async function lookGithub() {
   const [owner, name] = parts;
-  const { data } = await api("graphql", "-f", `query=${QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${job.number}`);
+  const ask = (query, ...more) => api("graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${job.number}`, ...more);
+  const { data } = await ask(QUERY);
   const pr = data?.repository?.pullRequest;
   if (!pr) throw Object.assign(new Error("GitHub 上没有找到这个 PR"), { kind: "error" });
-  // shortcut: only the first 100 checks are seen; read the rest of the pages when a repository has more.
-  const contexts = pr.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? [];
+  let page = pr.commits.nodes[0]?.commit.statusCheckRollup?.contexts;
+  const contexts = [...page?.nodes ?? []];
+  while (page?.pageInfo.hasNextPage) {
+    page = (await ask(MORE, "-f", `sha=${pr.headRefOid}`, "-f", `after=${page.pageInfo.endCursor}`)).data?.repository?.object?.statusCheckRollup?.contexts;
+    if (!page) throw Object.assign(new Error("GitHub 没有给出全部检查"), { kind: "error" });
+    contexts.push(...page.nodes);
+  }
   const item = normalizeGithubPr({ ...pr, comments: null, reviews: null, statusCheckRollup: contexts.map((c) => ({ ...c, workflowName: c.checkSuite?.workflowRun?.workflow?.name })) });
   const needed = item.checks.filter((_c, i) => contexts[i].isRequired), count = needed.length ? needed : item.checks;
   const own = new Set([...job.own, data.viewer.login.toLowerCase()]), trusts = (c) => data.repository.isPrivate || MAY_WRITE.includes(c.authorAssociation);
@@ -102,6 +112,8 @@ async function lookGithub() {
 }
 
 const WRITES = 30; // GitLab's number for a developer
+// GitLab has no reviews to list: it writes a note of its own for each verdict, always in English.
+const verdict = (n) => n.system && { "approved this merge request": "评审：批准", "requested changes": "评审：要求修改" }[n.body];
 
 async function lookGitlab() {
   const project = `projects/${encodeURIComponent(repoPath)}`, at = `${project}/merge_requests/${job.number}`;
@@ -109,7 +121,7 @@ async function lookGitlab() {
   const mark = `${mr.updated_at} ${mr.user_notes_count}`;
   let talk = null, newest = 0;
   if (mark !== job.mark) {
-    const notes = (await api(`${at}/notes?sort=desc&order_by=created_at&per_page=50`)).filter((n) => !n.system);
+    const notes = (await api(`${at}/notes?sort=desc&order_by=created_at&per_page=50`)).filter((n) => !n.system || verdict(n));
     const others = notes.filter((n) => !job.own.includes(String(n.author?.username).toLowerCase()));
     const fresh = job.seen ? others.filter((n) => !job.seen.includes(String(n.id))) : [];
     let members = null;
@@ -119,8 +131,8 @@ async function lookGitlab() {
     }
     newest = Math.max(0, ...notes.map((n) => Date.parse(n.created_at)));
     talk = others.reverse().map((n) => ({
-      id: String(n.id), author: n.author?.username ?? "ghost", kind: n.type === "DiffNote" ? "评审" : "评论", at: Date.parse(n.created_at),
-      text: `${n.position?.new_path ? `${n.position.new_path}${n.position.new_line ? `:${n.position.new_line}` : ""}: ` : ""}${n.body}`.slice(0, MOST_TEXT),
+      id: String(n.id), author: n.author?.username ?? "ghost", kind: verdict(n) || (n.type === "DiffNote" ? "评审" : "评论"), at: Date.parse(n.created_at),
+      text: n.system ? "" : `${n.position?.new_path ? `${n.position.new_path}${n.position.new_line ? `:${n.position.new_line}` : ""}: ` : ""}${n.body}`.slice(0, MOST_TEXT),
       trusted: !members || members.includes(n.author?.id),
     }));
   }

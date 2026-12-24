@@ -397,3 +397,32 @@ test("PW16: a review is one thing with its lines, also when it was begun before 
   await b.later();
   assert.match(b.typed()[0], /新的评论和评审 \(1\)[^]*@bob（评审：要求修改）: two things\na\.js:3: off by one\nb\.js: why\?/);
 });
+
+test("PW17: a check that fails is told of wherever it is in the list, and none has passed before all have", { skip: NO_SH }, async (t) => {
+  const b = await box(t), checks = (last) => b.set({ checks: Array.from({ length: 230 }, (_, i) => ({ name: `job${i}`, id: i, state: i === 229 ? last : "pass" })) });
+  checks("running");
+  await b.watch({ onPass: true });
+  await b.later();
+  assert.deepEqual(b.typed(), []);
+  checks("fail");
+  await b.later();
+  assert.match(b.typed()[0], /job229/);
+  checks("pass");
+  await b.later();
+  assert.match(b.typed()[1], /检查都通过了/);
+});
+
+test("PW18: a verdict on a GitLab merge request is a review, and what else GitLab notes by itself is none", { skip: NO_SH }, async (t) => {
+  const b = await box(t);
+  await b.watch({ provider: "gitlab", repo: "gitlab.com/g/p" });
+  b.comment(1, { system: true, body: "added 2 commits" });
+  await b.later();
+  assert.deepEqual(b.typed(), []);
+  b.comment(2, { system: true, body: "approved this merge request" });
+  await b.later();
+  assert.match(b.typed()[0], /@bob（评审：批准）/);
+  b.comment(3, { body: "approved this merge request" });
+  b.comment(4, { system: true, body: "requested changes", by: "eve" });
+  await b.later();
+  assert.match(b.typed()[1], /@bob（评论）[^]*@eve（评审：要求修改）/);
+});

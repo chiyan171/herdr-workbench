@@ -7,7 +7,7 @@
 //     "prs": { "7": { "state": "open" | "merged" | "closed", "conflict": false, "sha": "a1",
 //       "checks": [{ "name": "test", "id": 1, "state": "running" | "pass" | "fail", "required": false }],
 //       "comments": [{ "id": 1, "by": "bob", "as": "NONE", "at": "2026-01-01T00:00:00Z", "body": "text",
-//                      "review": "APPROVED", "lines": [{ "path": "a.js", "line": 3, "body": "text" }] }] } } }  a review, when it has these
+//                      "system": false (GitLab's own, as for an approval), "review": "APPROVED", "lines": [{ "path": "a.js", "line": 3, "body": "text" }] }] } } }  a review, when it has these
 // The sidebar asks for many branches at once, in many repositories: a pull request has "head": "f7" (its branch), "from": "o/r",
 // "draft": false, "shas": [its older commits], and "repos": { "acme/app": { "7": { … } } } gives a repository its own ones.
 import fs from "node:fs";
@@ -83,11 +83,13 @@ function api() {
     return { data };
   }
   if (args.includes("graphql")) {
-    const pr = github(field("number")), nodes = (list) => ({ nodes: list });
+    const pr = github(field("number")), nodes = (list) => ({ nodes: list }), from = Number(field("after") ?? 0), to = from + 100;
+    const contexts = { pageInfo: { hasNextPage: pr.statusCheckRollup.length > to, endCursor: String(to) }, ...nodes(pr.statusCheckRollup.slice(from, to)) };
+    if (field("sha")) return { data: { repository: { object: field("sha") === pr.headRefOid ? { statusCheckRollup: { contexts } } : null } } };
     return { data: { viewer: { login: world.me }, rateLimit: { remaining: world.remaining ?? 4990, resetAt: world.resetAt ?? DAY }, repository: { isPrivate: !world.public, pullRequest: {
-      ...pr, comments: nodes(pr.comments), reviews: nodes(pr.reviews), commits: nodes([{ commit: { statusCheckRollup: { contexts: nodes(pr.statusCheckRollup) } } }]) } } } };
+      ...pr, comments: nodes(pr.comments), reviews: nodes(pr.reviews), commits: nodes([{ commit: { statusCheckRollup: { contexts } } }]) } } } };
   }
-  if (mr && at.includes("/notes")) return of(mr).comments.map((c) => ({ id: c.id, body: c.body, created_at: c.at, system: false, author: { id: ID(c.by), username: c.by } })).reverse();
+  if (mr && at.includes("/notes")) return of(mr).comments.map((c) => ({ id: c.id, body: c.body, created_at: c.at, system: Boolean(c.system), author: { id: ID(c.by), username: c.by } })).reverse();
   if (mr) return gitlab(mr);
   if (at.includes("/members/all")) return world.members.map((login) => ({ id: ID(login), username: login, access_level: 30 })).filter((m) => at.includes(`=${m.id}`));
   if (at.includes("/pipelines/")) return Object.values(world.prs).flatMap((p) => p.checks ?? []).filter((c) => c.state === "fail").map((c) => ({ id: c.id, stage: "test", name: c.name, web_url: `https://gitlab.com/g/p/-/jobs/${c.id}` }));
