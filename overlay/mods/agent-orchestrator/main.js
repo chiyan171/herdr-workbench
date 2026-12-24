@@ -12,8 +12,8 @@ import {
   openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
 import { mkdir, readFile, writeFile } from "fs/promises";
-import { draftState } from "./agent-draft.js";
-import { fileExists, findToolBin, isWinPlatform, normSlash, psQuote } from "./platform-runtime.js";
+import { detectUnsentDraftHeuristic, draftState } from "./agent-draft.js";
+import { fileExists, findNodeBin, findToolBin, isWinPlatform, normSlash, psQuote } from "./platform-runtime.js";
 import {
   buildLaunchArgv, deleteProfile, formatEnvText, loadProfilesStore,
   parseEnvText, putBackProfile, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
@@ -22,7 +22,7 @@ import {
   canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem, enqueueItemFront,
   extractTerminalStatus, finishInFlight, hasActiveRestartLock, hasQueuedCompact, holdQueueForRestart,
   isLockActive, moveItem, normalizeQueueStore, observeTerminalStatus, pruneClosedTerminals,
-  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, resolveHandoffDestination, setPaused,
+  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, setPaused,
 } from "./queue-core.js";
 import {
   SH_COMPACT_STATE, decideCompactAction, detectTerminalAgent, findCompactPreset,
@@ -108,12 +108,26 @@ function dialogSize(mode) {
   return { width: 560, height: 440 };
 }
 
-// herdr-core `terminal.send` can legitimately wait up to `draft_wait` (default 60s)
-// plus ~3s quiet pause, ~6.5s post-Enter status confirmation, and remote SSH RTT.
-const HC_SEND_TIMEOUT_MS = 75000;
+// herdr-core `terminal.send` takes a ~3s quiet pause and ~6.5s post-Enter status confirmation, plus remote SSH RTT, and
+// waits for text the person starts meanwhile. 60s after their last key it types behind that text and sends both
+// (`draft_wait`). A send that is cut off before then is dropped by the core.
+const HC_SEND_TIMEOUT_MS = 55000;
 const HC_KEYS_TIMEOUT_MS = 15000;
+const UNSENT = { draft: "输入框里还有没发送的内容", unread: "没能读到它的屏幕" };
 
-function hcSendClean(addr, text) {
+/** draftState(), but the grey text an agent puts into an empty box itself is no draft. */
+async function unsentText(addr, cx) {
+  const why = await draftState(hc, addr, (ms) => cx.sleep(ms));
+  if (why !== "draft") return why;
+  const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
+  const r = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/${MOD}/typed-screen.mjs`, (await findToolBin("hc", at)) || "hc", addr], { timeout: 12000 }).catch(() => null);
+  const sawBox = r?.code === 0 && /^\s*[›❯>]/m.test(r.stdout);
+  return sawBox && !detectUnsentDraftHeuristic("", r.stdout).hasDraft ? "" : why;
+}
+
+async function hcSendClean(addr, text, cx) {
+  const why = await unsentText(addr, cx);
+  if (why) return { code: 1, stdout: "", stderr: `${UNSENT[why]}，没有发出`, held: true };
   const plat = app()?.platform;
   if (isWinPlatform(plat)) {
     return (async () => {
@@ -195,6 +209,7 @@ export default class AgentOrchestrator extends View {
       this.profilesStore = loadProfilesStore(null);
       this.queueStore = createQueueStore();
       this.compactSending = new Map();
+      this.looking = new Set(); // terminals whose input box is being read for the queue
       this.lastOpenSeq = 0;
       this._busScheduled = false;
       this.publishProfiles();
@@ -431,14 +446,37 @@ export default class AgentOrchestrator extends View {
     for (const addr of Object.keys(this.queueStore.byTerminal)) {
       const liveTerm = byAddr.get(addr) ?? null;
       observeTerminalStatus(this.queueStore, addr, liveTerm, now, restartLocks);
-      if (canDrainTerminal(this.queueStore, addr, liveTerm, now, undefined, restartLocks)) {
-        const item = claimNextItem(this.queueStore, addr, now);
-        if (item) {
-          this.publishQueues();
-          this.deliverQueuedItem(addr, item, cx);
-        }
-      }
+      if (canDrainTerminal(this.queueStore, addr, liveTerm, now, undefined, restartLocks) && !this.looking.has(addr)) this.sendNextItem(addr, cx);
     }
+  }
+
+  /** Sends the first item, or leaves it in the queue and says why while the person has unsent text in the agent's box. */
+  sendNextItem(addr, cx) {
+    this.looking.add(addr);
+    cx.spawn(async (cx) => {
+      try {
+        const why = await unsentText(addr, cx);
+        const entry = this.queueStore.byTerminal[addr];
+        if (!entry) return;
+        const waiting = why ? `${UNSENT[why]}，${why === "draft" ? "发出或清空" : "读到"}后会自动投递` : "";
+        if (waiting && waiting !== entry.waiting) notify({ title: `Prompt Queue 等待中 · ${addr}`, body: waiting, level: "info", timeout: 4000 });
+        entry.waiting = waiting;
+        this.publishQueues();
+        cx.notify();
+        if (why) {
+          await cx.sleep(4000);
+          return;
+        }
+        // The queue and the agent went on while the screen was read.
+        const live = (terminals() ?? []).find((t) => String(t?.address ?? t?.id ?? "") === addr && t.state !== "exited");
+        if (!canDrainTerminal(this.queueStore, addr, live, Date.now(), undefined, shared(SH_RESTARTING))) return;
+        const item = claimNextItem(this.queueStore, addr, Date.now());
+        this.publishQueues();
+        this.deliverQueuedItem(addr, item, cx);
+      } finally {
+        this.looking.delete(addr);
+      }
+    });
   }
 
   applyControllerOp(op, cx) {
@@ -521,13 +559,10 @@ export default class AgentOrchestrator extends View {
 
   async deliverCompactCommand(addr, text, { pane = null, isRemote = false, interactive = true } = {}, cx) {
     const plan = planCompactTransport({ text, hasPane: Boolean(pane), isRemote, interactive });
-    // `hc send` waits for a person's draft by itself. Keys and paste would land after it and send both.
+    // hcSendClean() looks for a person's draft by itself. Keys and paste would land after it and send both.
     if (plan.transport !== "hc-send") {
-      const why = await draftState(hc, addr, (ms) => cx.sleep(ms));
-      if (why) {
-        const stderr = why === "draft" ? "输入框里还有没发送的内容，压缩指令没有发出" : "没能读到它的屏幕，压缩指令没有发出";
-        return { code: 1, stdout: "", stderr, transport: plan.transport };
-      }
+      const why = await unsentText(addr, cx);
+      if (why) return { code: 1, stdout: "", stderr: `${UNSENT[why]}，压缩指令没有发出`, transport: plan.transport, held: true };
     }
     if (plan.transport === "send-key") {
       try {
@@ -577,7 +612,7 @@ export default class AgentOrchestrator extends View {
         await cx.sleep(plan.restoreDelayMs);
         return { code: 0, stdout: "", stderr: "", transport: "paste-enter" };
       } catch {
-        const res = await hcSendClean(addr, plan.text);
+        const res = await hcSendClean(addr, plan.text, cx);
         return { ...res, transport: "hc-send" };
       } finally {
         if (typeof prevClip === "string" && typeof cx?.write_to_clipboard === "function") {
@@ -585,7 +620,7 @@ export default class AgentOrchestrator extends View {
         }
       }
     }
-    const res = await hcSendClean(addr, plan.text);
+    const res = await hcSendClean(addr, plan.text, cx);
     return { ...res, transport: "hc-send" };
   }
 
@@ -729,15 +764,7 @@ export default class AgentOrchestrator extends View {
 
         // Re-check restart lock right before dispatch.
         if (hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) {
-          const entry = this.queueStore.byTerminal[addr];
-          if (entry) {
-            entry.items.unshift(item);
-            entry.inFlight = false;
-            entry.inFlightItem = null;
-            entry.idleSince = null;
-          }
-          this.publishQueues();
-          cx.notify();
+          requeueInFlight(this.queueStore, addr);
           return;
         }
 
@@ -753,15 +780,7 @@ export default class AgentOrchestrator extends View {
         const isLive = info?.state === "live" || info?.state == null;
         if (!isLive || (st !== "idle" && st !== "done") || hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) {
           // Status transitioned right before send (e.g. working/blocked/restarting): requeue WITHOUT pausing.
-          const entry = this.queueStore.byTerminal[addr];
-          if (entry) {
-            entry.items.unshift(item);
-            entry.inFlight = false;
-            entry.inFlightItem = null;
-            entry.idleSince = null;
-          }
-          this.publishQueues();
-          cx.notify();
+          requeueInFlight(this.queueStore, addr);
           return;
         }
         // Queued bare compact commands use fast zero-focus-steal delivery (interactive: false);
@@ -777,7 +796,12 @@ export default class AgentOrchestrator extends View {
             cx,
           );
         } else {
-          sendRes = await hcSendClean(addr, item.text);
+          sendRes = await hcSendClean(addr, item.text, cx).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e), held: true }));
+        }
+        // The person typed while it was on its way, so it was held up and then cut off. No new turn: it was not sent and can wait.
+        if (sendRes.held && await hcGetJson(addr).then((r) => JSON.parse(r.stdout).turn === info?.turn).catch(() => false)) {
+          requeueInFlight(this.queueStore, addr);
+          return;
         }
         if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `${sendRes.transport || "hc send"} exit ${sendRes.code}`).trim());
         finishInFlight(this.queueStore, addr, true);
@@ -1091,7 +1115,7 @@ export default class AgentOrchestrator extends View {
         if (hasActiveRestartLock(shared(SH_RESTARTING), destAddr, Date.now())) {
           throw new Error(`目标 ${dest.title || destAddr} 正在重启会话，已阻止直发。`);
         }
-        const res = await hcSendClean(destAddr, prompt);
+        const res = await hcSendClean(destAddr, prompt, cx);
         if (res.code !== 0) throw new Error((res.stderr || res.stdout || `hc send exit ${res.code}`).trim());
         notify({ title: "Handoff 已直发", body: dest.title || destAddr, level: "success", timeout: 2400 });
         this.handedNote = note;
@@ -1335,7 +1359,8 @@ export default class AgentOrchestrator extends View {
     const qState = shared(SH_QSTATE)?.byTerminal?.[this.selectedTerminal] ?? { items: [], paused: false, inFlight: false, lastStatus: "", lastError: null };
     const curTerm = liveTerms.find((x) => String(x.address ?? x.id) === this.selectedTerminal);
     const st = String(curTerm?.status || qState.lastStatus || "idle").toLowerCase();
-    const statusLabel = st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : "idle / done（就绪）";
+    const waiting = qState.items.length > 0 && !qState.paused && qState.waiting;
+    const statusLabel = st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : waiting || "idle / done（就绪）";
 
     return v_flex().flex_1().min_h(0).gap(9)
       .child(h_flex().items_center().justify_between()

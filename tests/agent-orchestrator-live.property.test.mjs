@@ -1,0 +1,211 @@
+// The controller and the dialogs of agent-orchestrator as they run in the app: real files, real git, and a
+// stand-in for `hc` that treats a person's unsent text the way Herdr's core does.
+import test, { after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { registerHooks } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const W = globalThis.__aoLive = {};
+const POSIX = { skip: process.platform === "win32" && "a stand-in hc in sh" };
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-ao-")));
+const homeDir = path.join(root, "home"), hcBin = path.join(homeDir, ".local/bin/hc"), core = path.join(root, "core.json");
+const SCALE = 20; // the core's minute is three seconds here
+
+const kit = `
+  const el = (tag) => new Proxy({ tag, kids: [], handlers: {}, props: {} }, { get(o, k, me) {
+    if (k in o) return o[k];
+    if (typeof k === "symbol" || k === "then") return undefined;
+    return (...a) => {
+      if (k === "when") return a[0] ? a[1](me) : me;
+      if (k === "child") o.kids.push(a[0]); else if (k === "children") o.kids.push(...a[0]);
+      else if (k === "hover") a[0](el("style"));
+      else if (k.startsWith("on_")) o.handlers[k] = a.at(-1);
+      else o.props[k] = a[0];
+      return me;
+    };
+  } });
+  class Field {
+    constructor() { this.text = ""; }
+    value() { return this.text; }
+    set_value(v) { this.text = String(v); }
+    on() {} focus() {} release() {}
+  }
+  const field = { new: () => new Field() };
+  export class View {}
+  export const div = () => el("div"), v_flex = div, h_flex = div, Scrollbar = { vertical: div, horizontal: div }, ScrollHandle = { new: div };
+  export const InputState = field, TextareaState = field;
+  export const Input = { new: (state) => { const e = el("input"); e.props.state = state; return e; } }, Textarea = Input;
+  export const v_virtual_list = (id, n, _h, _key, rows) => { const e = el("list"); e.kids.push(...rows({ start: 0, end: n })); return e; };`;
+const herdr = `
+  import fs from "node:fs";
+  const W = globalThis.__aoLive;
+  export const appHome = () => W.appHome, home = () => ${JSON.stringify(homeDir)}, checking = () => false, keys = () => [], theme = () => new Proxy({}, { get: () => "#112233" });
+  export const window = () => ({ platform: "macos", visible: true }), terminals = () => W.terminals(), panes = () => [], spaces = () => W.spaces, focused = () => null, props = () => W.props;
+  export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
+  export const notify = (n) => { W.notes.push(n); }, run = (...a) => { W.runs.push(a); }, openOverlay = () => {}, closeOverlay = (id) => { W.closed.push(id); };
+  export const nextCommand = () => new Promise(() => {});
+  export const exec = (...a) => W.exec(...a), hc = (args) => W.exec("hc", args);
+  export const readTextFile = async (p) => fs.readFileSync(p, "utf8");
+  export const writeTextFile = async (p, text) => { fs.writeFileSync(p + ".part", text); fs.renameSync(p + ".part", p); };`;
+const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
+const hooks = registerHooks({ resolve: (spec, ctx, next) =>
+  spec === "gpui-kit" || spec === "gpui-base" ? { url: url(kit), shortCircuit: true } : spec === "herdr" ? { url: url(herdr), shortCircuit: true } : next(spec, ctx) });
+after(() => { hooks.deregister(); fs.rmSync(root, { recursive: true, force: true }); });
+
+// `hc send` waits for text someone typed, until 60 s after their last key, and does not see that they deleted it.
+// Then it types behind what is there and sends both.
+fs.mkdirSync(path.dirname(hcBin), { recursive: true });
+fs.writeFileSync(hcBin, `#!${process.execPath}
+const fs = require("node:fs"), [verb, ...args] = process.argv.slice(2), at = args.filter((a) => !a.startsWith("--"))[0];
+const read = () => JSON.parse(fs.readFileSync(${JSON.stringify(core)}, "utf8"));
+const write = (now) => { fs.writeFileSync(${JSON.stringify(core)} + ".part", JSON.stringify(now)); fs.renameSync(${JSON.stringify(core)} + ".part", ${JSON.stringify(core)}); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  const c = read();
+  if (verb === "get") return console.log(JSON.stringify({ address: at, state: "live", status: { app: "claude-code", state: c.status }, turn: c.turn }));
+  if (verb === "read") return console.log("done\\n────\\n❯ " + (c.draft || c.hint) + "\\n────\\n  ? for shortcuts");
+  if (verb === "attach") {
+    const hint = c.hint && "\\x1b[0m\\x1b[7m" + c.hint[0] + "\\x1b[0m\\x1b[" + c.grey + "m" + c.hint.slice(1) + "\\x1b[0m";
+    process.stdout.write("\\x1b[?2026l\\x1b[H\\x1b[2Jdone\\r\\n────\\r\\n❯ " + (c.draft || hint) + "\\r\\n────\\r\\n\\x1b[0m\\x1b[2m  ? for shortcuts\\x1b[0m\\x1b[3;3H\\x1b[0m");
+    return setInterval(() => {}, 1000);
+  }
+  if (verb === "send") {
+    const text = args.at(-1);
+    await sleep(3000 / ${SCALE});
+    for (;;) {
+      const now = read();
+      if (now.typed && Date.now() - now.key < 60000 / ${SCALE}) { await sleep(20); continue; }
+      write({ ...now, got: [...now.got, now.draft + text], draft: "", typed: false, hint: "", turn: now.turn + 1 });
+      return console.log('{"started":true}');
+    }
+  }
+})();
+`, { mode: 0o755 });
+
+const cx = {
+  notify() {}, stop_propagation() {}, bind_keys() {}, write_to_clipboard() {}, focus_handle: () => ({ focus() {} }),
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms / 4)),
+  spawn: (fn) => { W.jobs.push(fn(cx)); },
+  timer: { after() {}, every: (_ms, fn) => { W.timers.push(setInterval(() => fn(cx), 60)); } },
+};
+const { default: Orchestrator } = await import("../overlay/mods/agent-orchestrator/main.js");
+
+let runs = 0;
+beforeEach((t) => {
+  const appHome = path.join(root, `app${++runs}`);
+  fs.mkdirSync(path.join(appHome, "data/agent-orchestrator"), { recursive: true });
+  fs.mkdirSync(path.join(appHome, "mods"));
+  fs.symlinkSync(fileURLToPath(new URL("../overlay/mods/agent-orchestrator", import.meta.url)), path.join(appHome, "mods/agent-orchestrator"));
+  Object.assign(W, {
+    appHome, props: {}, shared: {}, notes: [], runs: [], closed: [], jobs: [], timers: [], spaces: [],
+    terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true } }],
+    exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => new Promise((resolve, reject) => {
+      const send = args.includes("send");
+      execFile(cmd === "hc" ? hcBin : cmd, args, { cwd, timeout: send ? timeout / SCALE : timeout, env: { ...process.env, HOME: homeDir, PATH: `${path.dirname(hcBin)}:${process.env.PATH}` } }, (e, stdout, stderr) => {
+        if (e && typeof e.code !== "number") reject(new Error(e.killed ? `${cmd} took longer than ${timeout / 1000} s and was killed` : e.message));
+        else resolve({ code: e?.code ?? 0, stdout, stderr });
+      });
+    }),
+  });
+  person({ status: "idle", turn: 1, draft: "", hint: "", grey: "2", key: 0, got: [] });
+  t.after(() => { for (const timer of W.timers) clearInterval(timer); });
+});
+
+/** What the agent's terminal holds; `change` is what the person or the agent does there. */
+function person(change) {
+  if (change) fs.writeFileSync(core, JSON.stringify({ ...(fs.existsSync(core) ? JSON.parse(fs.readFileSync(core, "utf8")) : {}), ...change }));
+  return JSON.parse(fs.readFileSync(core, "utf8"));
+}
+
+function open(props = {}) {
+  W.props = props;
+  const view = new Orchestrator();
+  view.init(props, cx);
+  return view;
+}
+
+/** What a dialog draws: its words, and its buttons by id. */
+function drawn(view) {
+  const texts = [], byId = new Map();
+  (function walk(n) {
+    if (typeof n === "string") texts.push(n);
+    if (n?.tag === "input") texts.push(n.props.state.value());
+    if (!n?.kids) return;
+    if (n.props.id) byId.set(n.props.id, n);
+    n.kids.forEach(walk);
+  })(view.render(cx));
+  return { text: texts.join("\n"), click: (id) => { assert.ok(byId.get(id)?.handlers.on_click, `${id} can be clicked`); byId.get(id).handlers.on_click({}, cx); } };
+}
+
+async function until(ok, what, ms = 12000) {
+  for (const end = Date.now() + ms; !ok();) {
+    if (Date.now() > end) assert.fail(`${what}; terminal ${JSON.stringify(person())}, notes ${JSON.stringify(W.notes)}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+const queued = () => JSON.parse(JSON.stringify(W.shared["agent-orchestrator.queues-state"]?.byTerminal.t1 ?? null));
+
+test("Prompt Queue: an item waits for text the person has not sent, says so, and goes out alone when the box is empty", POSIX, async () => {
+  person({ draft: "please do NOT send this ", key: Date.now() - 3600_000 });
+  const daemon = open(), dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+  dialog.inQueueText.set_value("queued prompt X");
+  drawn(dialog).click("ao-q-enq");
+  await until(() => person().got.length || drawn(dialog).text.includes("没发送的内容"), "the dialog says why it waits");
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.deepEqual([person().got, person().draft], [[], "please do NOT send this "], "nothing was sent, the text is untouched");
+  assert.ok(drawn(dialog).text.includes("queued prompt X") && !queued().paused, "the item is still there and the queue runs");
+  assert.equal(W.notes.filter((n) => n.body.includes("没发送的内容")).length, 1, "one message, not one for every look");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(W.appHome, "data/agent-orchestrator/queues.json"))).byTerminal.t1.inFlightItem, null, "closing the app now leaves an item that goes out by itself");
+
+  person({ draft: "" });
+  await until(() => person().got.length, "it goes out by itself");
+  assert.deepEqual(person().got, ["queued prompt X"]);
+  await until(() => !queued().items.length && !queued().inFlight, "the queue is empty");
+  assert.ok(!drawn(dialog).text.includes("没发送的内容"));
+  daemon.close();
+});
+
+test("Prompt Queue: the agent's own grey suggestion in an empty box does not hold an item back", POSIX, async () => {
+  open();
+  for (const [i, grey] of ["2", "38;2;175;175;175", "38;5;244"].entries()) {
+    person({ hint: "run the tests again", grey });
+    W.shared["agent-orchestrator.queue-op"] = [{ kind: "enqueue", terminal: "t1", text: `step ${i}` }];
+    await until(() => person().got.length === i + 1, `sent over a suggestion in ${grey}`);
+  }
+  assert.deepEqual(person().got, ["step 0", "step 1", "step 2"]);
+});
+
+test("Prompt Queue: text the person starts while an item is on its way is not sent with it", POSIX, async () => {
+  open();
+  W.shared["agent-orchestrator.queue-op"] = [{ kind: "enqueue", terminal: "t1", text: "queued prompt X" }];
+  const { exec } = W;
+  const whileSending = async (typed) => {
+    W.exec = (cmd, args, opts) => { if (args.includes("send")) person({ ...typed, typed: true, key: Date.now() }); return exec(cmd, args, opts); };
+    await until(() => person().typed, "the item is on its way");
+    W.exec = exec;
+  };
+  await whileSending({ draft: "my own words" });
+  await new Promise((r) => setTimeout(r, 60000 / SCALE + 1000));
+  assert.deepEqual([person().got, person().draft, queued().items.length, queued().paused], [[], "my own words", 1, false]);
+  person({ draft: "" });
+  await until(() => person().got.length, "it goes out by itself");
+
+  W.shared["agent-orchestrator.queue-op"] = [{ kind: "enqueue", terminal: "t1", text: "queued prompt Y" }];
+  await whileSending({ draft: "" }); // typed and deleted again
+  await until(() => person().got.length === 2, "it goes out by itself");
+  assert.deepEqual(person().got, ["queued prompt X", "queued prompt Y"]);
+});
+
+test("Handoff: sending at once leaves text the person has not sent alone", POSIX, async () => {
+  person({ draft: "half a thought", key: Date.now() - 3600_000 });
+  const dialog = open({ mode: "handoff", overlay: "o1", terminal: "t9", folder: root });
+  await Promise.all(W.jobs);
+  drawn(dialog).click("ao-ho-send");
+  await Promise.all(W.jobs);
+  assert.deepEqual([person().got, person().draft, W.closed], [[], "half a thought", []]);
+  assert.match(drawn(dialog).text, /没发送的内容/);
+});

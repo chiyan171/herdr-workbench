@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **排队的指令不会和没发送的草稿连在一起**: A queued prompt waits while the agent's input box holds text you have not sent, and says why. Handoff and compact no longer send that text either.
 - **「新建 Worktree Space (+ Agent)…」能打开了**: The item in a worktree menu opens its dialog again.
 - **改动文件很多时 Git 面板也能用**: The Git panel lists up to 30000 changed files. Above that it says so, and filtering, staging everything and committing still work.
 - **提交信息重启后还在**: A commit message belongs to its repository: the dock and every Git tab show the same one, also after a restart. Messages from the last version are kept.

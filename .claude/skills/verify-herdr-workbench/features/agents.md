@@ -25,6 +25,7 @@ Preconditions:
 
 - **Open the queue.** `node $V do agent-orchestrator.queue`, `node $V key tab`, `node $V type "next task"`, `node $V shot queue`. The text is in the box. Without the Tab the box has no focus.
 - **Add to the queue.** `node $V agent`, wait 3 s, open the queue and type as above, then `node $V key cmd-enter`. Within 5 s `$L` shows `got next task`.
+- **Queue behind a draft.** `node $V agent`, `node $V type "half draft"`, add to the queue as above, `node $V see "没发送的内容"`. `$L` shows no new `got`, also after 65 s. Close the dialog, `node $V key enter`: `$L` shows `got half draft`, and `got next task` when that turn is over.
 - **Compact.** `node $V agent`, `node $V key cmd-alt-k`. `$L` shows `got /compact`.
 - **Compact with a draft.** `node $V agent`, `node $V type "half draft"`, `node $V key cmd-alt-k`. `$L` shows no new `got`, and the draft is still there.
 - **Handoff preview.** `node $V do agent-orchestrator.handoff`, `node $V shot handoff`. The preview holds the folder, the branch and the terminal's last lines.
@@ -38,7 +39,8 @@ Preconditions:
 ## Gotchas
 
 - A queue sends only to an agent. In a plain shell the dialog says ready, but the prompt stays in the queue.
-- Herdr holds a send for 60 s when the terminal has unsent text, then sends anyway. Clear the draft before a queue step.
+- Herdr's own `hc send` holds text for 60 s behind unsent text, then sends both. Clear the draft before you use it to set something up. The queue, compact and handoff look first and leave the draft alone.
+- Agents draw suggestions in an empty box in grey. `hc read` shows them like typed text; `typed-screen.mjs` leaves them out.
 - The stub never asks for permission, so a queue behind a permission question is not covered.
 - Hidden names are shown again after `restart`. This is on purpose.
 - Terminal text is never hidden.

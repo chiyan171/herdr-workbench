@@ -338,6 +338,17 @@ export function claimNextItem(store, addr, now = Date.now()) {
   return item;
 }
 
+/** Takes a claimed item that was not sent back to the head, to go out later by itself. */
+export function requeueInFlight(store, addr) {
+  const entry = store?.byTerminal?.[addr];
+  if (!entry?.inFlightItem) return;
+  const { dispatchedAt: _at, ...item } = entry.inFlightItem;
+  entry.items.unshift(item);
+  entry.inFlight = false;
+  entry.inFlightItem = null;
+  entry.idleSince = null;
+}
+
 export function finishInFlight(store, addr, ok, err = null, itemToRequeue = null) {
   const entry = store?.byTerminal?.[addr];
   if (!entry) return;

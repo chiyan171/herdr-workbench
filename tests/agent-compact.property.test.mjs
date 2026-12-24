@@ -307,7 +307,7 @@ test("AC5: Hotkeys, palette entry, SVG icon, and cross-mod integration contracts
   assert.ok(pnSrc.includes("SH_COMPACT_STATE"));
 });
 
-test("AC6: executeCompactOp survives herdr-core draft_wait + post-Enter confirmation window on macOS & Windows and cleans up on genuine timeout", async () => {
+test("AC6: executeCompactOp survives a send the person holds up by typing on macOS & Windows, and cuts it off before herdr-core types behind their text", async () => {
   const aoMainHref = new URL("../overlay/mods/agent-orchestrator/main.js", import.meta.url).href;
   const driver = `
     import assert from "node:assert/strict";
@@ -315,7 +315,7 @@ test("AC6: executeCompactOp survives herdr-core draft_wait + post-Enter confirma
 
     const state = {
       platform: "macos",
-      simulatedSendMs: 66500,
+      simulatedSendMs: 45000,
       notifications: [],
       sharedMap: new Map(),
       execCalls: [],
@@ -432,9 +432,9 @@ test("AC6: executeCompactOp survives herdr-core draft_wait + post-Enter confirma
     mod.init({}, cx);
     captureSpawns = true;
 
-    // 1. macOS/Unix: headless focus compact falls back to hc send (66.5s draft_wait + post-Enter) -> must succeed without timeout.
+    // 1. macOS/Unix: headless focus compact falls back to hc send (their own text sent after 35s + post-Enter) -> must succeed without timeout.
     state.platform = "macos";
-    state.simulatedSendMs = 66500;
+    state.simulatedSendMs = 45000;
     state.notifications.length = 0;
     state.execCalls.length = 0;
     mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "code" }, cx);
@@ -446,9 +446,9 @@ test("AC6: executeCompactOp survives herdr-core draft_wait + post-Enter confirma
     assert.equal([macSendCall.cmd, ...macSendCall.args].join(" ").includes("--force"), false, "macOS compact must never pass --force");
     assert.equal(state.sharedMap.get("agent-orchestrator.compact-state")?.t158, undefined, "sending state must clear after macOS completion");
 
-    // 2. Windows: same 66.5s draft_wait + post-Enter window -> must succeed without timeout.
+    // 2. Windows: same send -> must succeed without timeout.
     state.platform = "windows";
-    state.simulatedSendMs = 66500;
+    state.simulatedSendMs = 45000;
     state.notifications.length = 0;
     state.execCalls.length = 0;
     mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "code" }, cx);
@@ -460,9 +460,9 @@ test("AC6: executeCompactOp survives herdr-core draft_wait + post-Enter confirma
     assert.equal([winSendCall.cmd, ...winSendCall.args].join(" ").includes("--force"), false, "Windows compact must never pass --force");
     assert.equal(state.sharedMap.get("agent-orchestrator.compact-state")?.t158, undefined, "sending state must clear after Windows completion");
 
-    // 3. Paired failure case: genuine hang beyond timeout budget warns user and releases sending lock so retry works.
+    // 3. Paired failure case: at 60s (draft_wait) the core would send their text too. The cut warns and releases the sending lock so retry works.
     state.platform = "macos";
-    state.simulatedSendMs = 120000;
+    state.simulatedSendMs = 60000;
     state.notifications.length = 0;
     mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "code" }, cx);
     await Promise.all(pending.splice(0));
