@@ -836,6 +836,10 @@ for (const [how, skip, loginItem, comesBack, program] of [
 [ "$*" = "kickstart -k ${label}" ] && ${loginItem} || { echo "Could not find service" >&2; exit 113; }
 "${process.execPath}" "${script}" "${state}" "${data}" --detach
 `, { mode: 0o755 });
+  const plist = path.join(HOME, "Library/LaunchAgents/dev.herdr.workbench.scheduler.plist");
+  fs.mkdirSync(path.dirname(plist), { recursive: true });
+  if (loginItem) fs.writeFileSync(plist, `<string>${script}</string>`);
+  t.after(() => fs.rmSync(plist, { force: true }));
   fs.writeFileSync(path.join(bin, "herdr-app"), "#!/bin/sh\n", { mode: 0o755 });
   for (const compiler of ["swiftc", "clang"]) fs.writeFileSync(path.join(bin, compiler), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
 
@@ -849,6 +853,56 @@ for (const [how, skip, loginItem, comesBack, program] of [
   await until("the old daemon is gone", () => !alive(old));
   if (comesBack) await until("the new one is up", () => pid() && pid() !== old && alive(pid()));
   else assert.equal(pid(), 0);
+});
+
+// The program that is left when the product goes, or goes back: the old one never, and its login item only with its program.
+const sh = (app, ...how) => ["bash", ["install.sh", "--target", app, ...how]], overlay = (app, how) => [process.execPath, ["scripts/install-overlay.mjs", how, app]];
+for (const [how, skip, installs, stays, install, back] of [
+  ["install.sh --uninstall", MAC, 1, false, (app) => sh(app, "--skip-tests"), (app) => sh(app, "--uninstall")],
+  ["install.sh --rollback", MAC, 1, false, (app) => sh(app, "--skip-tests"), (app) => sh(app, "--rollback")],
+  ["install.sh --rollback to an older one", MAC, 2, true, (app) => sh(app, "--skip-tests"), (app) => sh(app, "--rollback")],
+  ["install-overlay.mjs, as install.ps1 -Uninstall runs it", false, 1, false, (app) => overlay(app, "install"), (app) => overlay(app, "uninstall")],
+  ["install-overlay.mjs, as install.ps1 -Rollback runs it", false, 1, false, (app) => overlay(app, "install"), (app) => overlay(app, "rollback")],
+]) test(`SR25: no task runs any more, and none is lost: ${how}`, { skip }, async (t) => {
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), "sched-gone-")), data = path.join(app, "data/scheduler"), bin = path.join(app, "bin");
+  const script = path.join(app, "mods/scheduler/scheduler-daemon.mjs"), state = path.join(data, "daemon.json"), asked = path.join(app, "launchctl.log");
+  const pid = () => { try { return JSON.parse(fs.readFileSync(state, "utf8")).pid; } catch { return 0; } };
+  const plist = path.join(HOME, "Library/LaunchAgents/dev.herdr.workbench.scheduler.plist");
+  t.after(() => { if (pid()) process.kill(pid()); fs.rmSync(app, { recursive: true, force: true }); fs.rmSync(plist, { force: true }); });
+  fs.mkdirSync(bin);
+  // Never the real launchd: the label is the one of the person's own login item.
+  fs.writeFileSync(path.join(bin, "launchctl"), `#!/bin/sh\necho "$*" >> "${asked}"\n`, { mode: 0o755 });
+  for (const compiler of ["swiftc", "clang"]) fs.writeFileSync(path.join(bin, compiler), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const run = ([cmd, args]) => {
+    const r = spawnSync(cmd, args, { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8", env: { ...process.env, HERDR_SKIP_CHECK: "1", HERDR_APP_HOME: app, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+  };
+  const boot = async () => { spawn(process.execPath, [script, state, data], { stdio: "ignore" }); return until("it is up", pid); };
+  const login = (program) => { fs.mkdirSync(path.dirname(plist), { recursive: true }); fs.writeFileSync(plist, `<string>${program}</string>`); };
+
+  for (let i = 0; i < installs; i++) run(install(app));
+  const jobs = path.join(data, "jobs.json"), past = path.join(data, "runs/a.jsonl");
+  fs.mkdirSync(path.dirname(past), { recursive: true });
+  fs.writeFileSync(jobs, JSON.stringify({ jobs: [{ id: "a", name: "mine", prompt: "true", agent: "shell", schedule: never, enabled: true }] }));
+  fs.writeFileSync(past, "{}\n");
+  login(script);
+  const old = await boot();
+  run(back(app));
+  await until("the program is gone", () => !alive(old));
+  assert.equal(fs.existsSync(script), stays);
+  assert.equal(JSON.parse(fs.readFileSync(jobs, "utf8")).jobs[0].name, "mine");
+  assert.equal(fs.readFileSync(past, "utf8"), "{}\n");
+  if (install(app)[0] !== "bash") return; // Windows has no login item
+  const label = `gui/${process.getuid()}/dev.herdr.workbench.scheduler`;
+  assert.deepEqual([fs.existsSync(plist), fs.readFileSync(asked, "utf8")], stays ? [true, `kickstart -k ${label}\n`] : [false, `bootout ${label}\n`]);
+
+  // Another Herdr's login item is not ours to end.
+  if (!how.endsWith("--uninstall")) return;
+  fs.rmSync(asked);
+  run(install(app));
+  login("/elsewhere/mods/scheduler/scheduler-daemon.mjs");
+  run(back(app));
+  assert.deepEqual([fs.existsSync(plist), fs.existsSync(asked)], [true, false]);
 });
 
 test("PW20: the panel lists the watched pull requests with their agent and what is wrong, also without a task", { skip: NO_SH }, async (t) => {
