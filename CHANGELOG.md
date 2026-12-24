@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **导入不再覆盖自己的 Prompt**: Importing prompts keeps your own text. A prompt that an import replaces goes to `回收站`, and the message says how many.
 - **Diff 批注只直发给 Agent**: `保存并直发 Agent` never sends a note into a plain shell; when no agent is running, the dialog says so and the note can be copied.
 - **游离 HEAD 的提交不再悄悄丢失**: Removing, cleaning up or pruning a worktree names the commits that no branch, tag or remote has, and asks first.
 - **移除 Worktree 前列出会丢的文件**: Cleaning up or removing a worktree lists uncommitted and git-ignored files (`.env`, local databases) before deleting them, on this machine and over SSH.

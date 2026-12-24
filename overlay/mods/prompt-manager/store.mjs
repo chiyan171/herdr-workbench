@@ -360,6 +360,7 @@ function runImportTx({ storePath, rawStore, format, mode }) {
           mode,
           added: merged.added,
           updated: merged.updated,
+          replaced: merged.replaced,
           skipped: merged.skipped,
           trashSynced: merged.trashSynced,
           categoriesUpdated: merged.categoriesUpdated,

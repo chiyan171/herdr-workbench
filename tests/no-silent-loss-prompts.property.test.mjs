@@ -6,7 +6,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { registerHooks } from "node:module";
+import { fileURLToPath } from "node:url";
+import { formatExportMarkdown } from "../overlay/mods/prompt-manager/core.js";
 
 const S = globalThis.__loss = {};
 const appHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-loss-"));
@@ -530,6 +533,61 @@ test("Prompts: what was deleted is in 回收站 after the undo bar is gone, and 
   await ui.rowEnd("pm-vlist", "P-02");
   assert.deepEqual(S.store.prompts.map((p) => [p.id, p.title, p.category]), [["P-03", "Third", "general"], ["P-02", "Second", "work"]]);
   assert.ok(!ui.has("pm-n-trash") && ui.shows("Second"), "the empty trash gives way to the whole list");
+});
+
+/** The panel on a real file, through the store's own script. `S.pick` is the file chosen for an import. */
+function realStore(data) {
+  const file = path.join(appHome, "data/prompt-manager/prompts.json");
+  fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(data));
+  const script = fileURLToPath(new URL("../overlay/mods/prompt-manager/store.mjs", import.meta.url));
+  S.exec = async (cmd, args) => {
+    if (cmd === "osascript") return { code: 0, stdout: S.pick, stderr: "" };
+    if (!args[1]?.endsWith("store.mjs")) return { code: 0, stdout: "/usr/local/bin/node", stderr: "" };
+    const sent = args[args.indexOf("--in") + 1];
+    if (S.files[sent] != null) fs.writeFileSync(sent, S.files[sent]);
+    return { code: 0, stdout: execFileSync(process.execPath, ["--no-warnings", script, ...args.slice(2)], { encoding: "utf8", maxBuffer: 1 << 28 }), stderr: "" };
+  };
+  return () => JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+for (const type of ["json", "md"]) test(`Prompts: importing someone's ${type} file never loses your own text`, async () => {
+  const saved = realStore({
+    categories: [{ id: "general", label: "Mine", description: "my note" }, { id: "work", label: "work" }],
+    prompts: [prompt("P-84", "My checklist", { prompt: "MY LIST TEXT", tags: ["mine"] }), prompt("P-85", "Same", { use_count: 3 })],
+    trash: [prompt("P-86", "My deleted one", { prompt: "MY DELETED TEXT" }), prompt("P-87", "My old draft", { prompt: "MY BINNED TEXT" })],
+  });
+  const theirs = {
+    categories: [{ id: "general", label: "Theirs", description: "their note" }, { id: "work", label: "Work", description: "their work" }],
+    prompts: [prompt("P-84", "Their helper"), prompt("P-85", "Same", { use_count: 9 }), prompt("P-86", "Their other one")],
+    trash: [prompt("P-87", "Their deleted one")],
+  };
+  S.pick = path.join(appHome, `friend.${type}`);
+  fs.writeFileSync(S.pick, type === "json" ? JSON.stringify(theirs) : formatExportMarkdown(theirs));
+
+  const ui = await open("prompt-manager", { props: { standalone: true } });
+  await ui.choose("↑ 导入");
+  assert.ok(ui.shows("Their helper") && ui.shows("Their other one"));
+  await ui.click("pm-sc-trash");
+  for (const title of ["My checklist", "My deleted one", "My old draft"]) assert.ok(ui.shows(title), `${title} is in 回收站`);
+  assert.match(S.notes.at(-1).body, /更新 2 条（1 条旧内容在回收站）/);
+  assert.ok(!ui.shows("Same"), "a prompt that only has another count is not an old text");
+  assert.deepEqual(saved().categories, [{ id: "general", label: "Mine", description: "my note" }, { id: "work", label: "Work", description: "their work" }], "a category keeps the name and note you wrote");
+
+  // The same file again changes nothing, and so does deleting theirs and taking that back.
+  const once = saved();
+  await ui.choose("↑ 导入");
+  assert.deepEqual(saved(), once);
+  await ui.click("pm-sc-all");
+  await ui.row("pm-vlist", "P-84");
+  await ui.click("pm-d-del");
+  await ui.click("pm-undo-run");
+  ui.view.overlayClickGuardUntil = 0; // a click right after the undo bar's is ignored
+  await ui.click("pm-sc-trash");
+  const old = saved().trash.find((p) => p.title === "My checklist");
+  await ui.rowEnd("pm-vlist", old.id);
+  assert.deepEqual(["My checklist", "Their helper"].map((t) => saved().prompts.find((p) => p.title === t)?.prompt), ["MY LIST TEXT", "body of P-84"], "restored, it is beside theirs");
 });
 
 test("Enter cancels in a dialog for what can't be undone, and goes on in the others", async () => {

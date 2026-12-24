@@ -559,7 +559,7 @@ export default class PromptManager extends View {
           const extra = data.trashSynced > 0 ? ` · 回收站 ${data.trashSynced} 条` : "";
           notify({
             title: data.format === "json" ? "已导入并对齐 JSON" : "已导入并对齐 Markdown",
-            body: `新增 ${data.added || 0} 条 · 对齐更新 ${data.updated || 0} 条${extra} · 无变更 ${data.skipped || 0} 条`,
+            body: `新增 ${data.added || 0} 条 · 对齐更新 ${data.updated || 0} 条${data.replaced ? `（${data.replaced} 条旧内容在回收站）` : ""}${extra} · 无变更 ${data.skipped || 0} 条`,
             level: "success",
             timeout: 3800,
           });

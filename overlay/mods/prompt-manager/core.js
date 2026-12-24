@@ -1106,6 +1106,11 @@ function promptEqual(a, b) {
   return true;
 }
 
+/** What a person wrote in a prompt. A count, a pin or a date is not part of it. */
+function writtenText(p) {
+  return JSON.stringify([p.title, p.prompt, p.variants, p.when_to_use, p.dont_use_when, p.anti_pattern, p.notes, p.source, p.tags]);
+}
+
 function alignSparsePrompt(orig, normalizedIncoming, rawIncoming) {
   if (!rawIncoming || typeof rawIncoming !== "object") return clonePrompt(normalizedIncoming);
   const merged = clonePrompt(orig);
@@ -1166,8 +1171,11 @@ export function mergeImportedStore(currentStore, incomingStore, { mode = "merge"
         for (let i = 0; i < inc.categories.length; i++) {
           const c = inc.categories[i];
           const prev = catMap.get(c.id);
-          if (!prev || prev.label !== c.label || prev.description !== c.description) {
-            catMap.set(c.id, { ...c });
+          // A category has no 回收站, so a name or note that was given to it here stays.
+          const label = prev && prev.label !== prev.id ? prev.label : c.label;
+          const description = prev?.description || c.description;
+          if (!prev || prev.label !== label || prev.description !== description) {
+            catMap.set(c.id, { id: c.id, label, description });
             categoriesUpdated++;
           }
         }
@@ -1178,13 +1186,23 @@ export function mergeImportedStore(currentStore, incomingStore, { mode = "merge"
     for (let i = 0; i < cur.prompts.length; i++) byId.set(cur.prompts[i].id, clonePrompt(cur.prompts[i]));
     let trashList = cur.trash.map(clonePrompt);
 
-    let added = 0, updated = 0, skipped = 0, trashSynced = 0;
+    let nextPromptNum = Math.max(cur.nextPromptNum, inc.nextPromptNum);
+    let nextPrincipleNum = Math.max(cur.nextPrincipleNum, inc.nextPrincipleNum);
+    // Two libraries give out the same numbers, so the prompt that came in may be another one altogether.
+    // It gets the number; the text that was here goes to 回收站 under a free one, where it can be seen and restored.
+    const keepOld = (old) => {
+      const { id, nextNum } = nextPromptId({ nextPromptNum, nextPrincipleNum }, old.kind);
+      if (old.kind === "principle") nextPrincipleNum = nextNum;
+      else nextPromptNum = nextNum;
+      return { ...old, id };
+    };
+
+    let added = 0, updated = 0, skipped = 0, replaced = 0;
     for (let i = 0; i < inc.prompts.length; i++) {
       const p = inc.prompts[i];
       const origActive = byId.get(p.id);
       const origTrash = !origActive && trashList.length > 0 ? trashList.find((t) => t.id === p.id) : null;
       const mergeBase = origActive ?? origTrash ?? null;
-      if (trashList.length > 0) trashList = trashList.filter((t) => t.id !== p.id);
       const aligned = mergeBase ? alignSparsePrompt(mergeBase, p, rawById.get(p.id)) : clonePrompt(p);
       if (!catMap.has(aligned.category)) {
         const incCat = inc.categories.find((c) => c.id === aligned.category);
@@ -1194,24 +1212,27 @@ export function mergeImportedStore(currentStore, incomingStore, { mode = "merge"
       if (!origActive) {
         byId.set(p.id, aligned);
         added++;
+        if (origTrash) {
+          trashList = trashList
+            .filter((t) => t.id !== p.id || writtenText(t) !== writtenText(aligned))
+            .map((t) => (t.id === p.id ? keepOld(t) : t));
+        }
       } else if (promptEqual(origActive, aligned)) {
         skipped++;
       } else {
         byId.set(p.id, aligned);
         updated++;
+        if (writtenText(origActive) !== writtenText(aligned)) {
+          trashList.push(keepOld(origActive));
+          replaced++;
+        }
       }
     }
 
-    for (let i = 0; i < inc.trash.length; i++) {
-      const t = inc.trash[i];
-      if (!trashList.some((existing) => promptEqual(existing, t))) {
-        trashList.push(clonePrompt(t));
-        trashSynced++;
-      }
-    }
+    // Under what was deleted here: of two with one number the list shows the last.
+    const incTrash = inc.trash.filter((t) => !trashList.some((existing) => promptEqual(existing, t)));
+    trashList = [...incTrash.map(clonePrompt), ...trashList];
 
-    const nextPromptNum = Math.max(cur.nextPromptNum, inc.nextPromptNum);
-    const nextPrincipleNum = Math.max(cur.nextPrincipleNum, inc.nextPrincipleNum);
     const metaUpdated = nextPromptNum !== cur.nextPromptNum || nextPrincipleNum !== cur.nextPrincipleNum;
 
     const nextStore = {
@@ -1224,7 +1245,7 @@ export function mergeImportedStore(currentStore, incomingStore, { mode = "merge"
       nextPrincipleNum,
       updatedAt: new Date().toISOString(),
     };
-    return { store: nextStore, added, updated, skipped, trashSynced, categoriesUpdated, metaUpdated };
+    return { store: nextStore, added, updated, replaced, skipped, trashSynced: incTrash.length, categoriesUpdated, metaUpdated };
   }
 
   const catMap = new Map();
@@ -1354,7 +1375,7 @@ export function mergeImportedStore(currentStore, incomingStore, { mode = "merge"
     nextPrincipleNum,
     updatedAt: new Date().toISOString(),
   };
-  return { store: nextStore, added, updated, skipped, trashSynced: 0, categoriesUpdated, metaUpdated };
+  return { store: nextStore, added, updated, replaced: 0, skipped, trashSynced: 0, categoriesUpdated, metaUpdated };
 }
 
 export function mergeUndoState(prevUndo, nextUndo) {
