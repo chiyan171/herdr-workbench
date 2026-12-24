@@ -1497,7 +1497,7 @@ export default class AgentOrchestrator extends View {
       .when(Boolean(info), (e) => e.child(v_flex().p(10).gap(5).rounded(6).bg(t.surface).border_1().border_color(t.border)
         .child(div().text_size(12).child(`分支: ${info.branch || "(detached)"} · ${info.isLinked ? "Linked Worktree" : "主仓库（禁止移除）"}`))
         .when(info.isLinked, (x) => x.child(div().text_size(11.5).text_color(lost ? t.ansi1 : t.ansi2)
-          .child(lost ? `⚠ 清理会永久删除下面 ${lost} 项，不进废纸篓` : "✓ 工作区干净，也没有被忽略的文件")))
+          .child(lost ? `⚠ 清理会永久删除下面 ${lost} 项，不进废纸篓` : "✓ 工作区干净，没有会丢失的文件或提交")))
         .when(info.locked, (x) => x.child(div().text_size(11.5).text_color(t.ansi1).child("⚠ Worktree 处于 locked 状态")))
         .when(Boolean(info.branch), (x) => x.child(div().text_size(11.5).text_color(info.merged ? t.ansi2 : t.blocked)
           .child(info.merged ? "✓ 分支已合并至默认分支" : "⚠ 分支尚未合并至默认分支")))))

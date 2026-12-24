@@ -24,6 +24,7 @@
 //   { op: "commit", message, all }               all: stage everything first
 //   { op: "worktree-remove", path, force, seen? }   asks first, with what is lost for good; its yes has
 //                                                that list as `seen`, and more than that asks again
+//   { op: "worktree-prune", seen? }              the same, when commits go with it that no branch has
 //   { op: "copy", text }   { op: "url", url }   { op: "edit", path }   { op: "show", sha }
 //   { op: "failure", run }                        opens the failed run's read-only inspector
 //   { op: "repo", to }   { op: "writer", id }    the panel's own (main.js): no program is run,
@@ -40,7 +41,7 @@ import { readdir } from "fs/promises";
 import { READ, parseStatus, parseWorktrees } from "./git.js";
 import { guard, probe } from "./git-guard.js";
 import { fileExists, isWinPlatform, normSlash, pathParent } from "./platform-runtime.js";
-import { losesMore, lossCount, worktreeLoss } from "./worktree-loss.js";
+import { goneLoss, losesMore, lossCount, worktreeLoss } from "./worktree-loss.js";
 export { probe };
 
 const KEY = "git-panel.request";
@@ -397,9 +398,8 @@ export async function perform(r) {
       case "worktree-remove": {
         const target = String(r.path ?? "").trim();
         if (!target) return { error: "Worktree 路径不能为空" };
-        // Of a folder that is gone already, git only forgets the entry.
         const known = parseWorktrees((await git(["worktree", "list", "--porcelain"])).stdout).find((w) => w.path === target);
-        const loss = known?.prunable ? { changes: [], ignored: [] } : await worktreeLoss(target, r.on);
+        const loss = known?.prunable ? await goneLoss([known], r.root, r.on) : await worktreeLoss(target, r.on);
         if (loss.changes.length && !r.force) return { error: `没有移除：有 ${loss.changes.length} 项改动未提交。先提交，或用「强制移除」` };
         if (!r.seen || losesMore(loss, r.seen)) {
           const n = lossCount(loss), what = r.force ? "强制移除" : "移除";
@@ -428,8 +428,19 @@ export async function perform(r) {
         if (!from || !to) return { error: "源路径与目标路径不能为空" };
         return done(await exec("git", ["worktree", "move", from, to], { ...at, timeout: LONG }), "移动 Worktree 失败", `已移动到 ${to}`);
       }
-      case "worktree-prune":
+      case "worktree-prune": {
+        const list = await git(["worktree", "list", "--porcelain"]), plan = await git(["worktree", "prune", "--dry-run", "--verbose"]);
+        for (const x of [list, plan]) if (x.code !== 0) return done(x, "清理失效 Worktree 失败");
+        const all = parseWorktrees(list.stdout), gone = all.filter((w) => w.prunable);
+        // git before 2.31 doesn't mark them.
+        if (!gone.length && `${plan.stdout}${plan.stderr}`.trim() && all.some((w) => w.detached)) return { error: "没有清理：这个 git 说不清哪些 Worktree 已失效，请升级 git（2.31 起）" };
+        const loss = await goneLoss(gone, r.root, r.on), n = lossCount(loss);
+        if (n && (!r.seen || losesMore(loss, r.seen))) return { error: "Pruning needs a yes", confirm: {
+          title: "清理失效 Worktree?", detail: `这些 Worktree 的目录已经不在，但 git 还留着它们的提交。清理后下面 ${n} 个提交会丢失：`,
+          loss, button: `丢弃 ${n} 个提交并清理`, danger: true, request: { ...r, seen: loss },
+        } };
         return done(await exec("git", ["worktree", "prune"], { ...at, timeout: LONG }), "清理失效 Worktree 失败", "已清理失效 Worktree");
+      }
       case "worktree-repair":
         return done(await exec("git", ["worktree", "repair"], { ...at, timeout: LONG }), "修复 Worktree 引用失败", "已修复 Worktree 引用");
       default: return { error: `Unknown request “${r.op}”` };

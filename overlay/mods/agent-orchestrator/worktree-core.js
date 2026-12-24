@@ -121,6 +121,7 @@ export function evaluateWorktreeCleanup(info, { force = false, deleteBranch = fa
     return { allowed: false, needsForce: false, reasons: ["main-worktree"], gitWorktreeArgs: null, gitBranchArgs: null };
   }
   const reasons = [];
+  if (info.commits.length) reasons.push(`commits:${info.commits.length}`);
   if (info.changes.length) reasons.push(`dirty:${info.changes.length}`);
   if (info.ignored.length && !ignoredSeen) reasons.push(`ignored:${info.ignored.length}`);
   if (info.locked) reasons.push("locked");

@@ -566,7 +566,7 @@ test("NLG11: a worktree with files git ignores is not called clean, and the dial
   }
 
   // Nobody who can't show the list may take such a worktree for one that can go.
-  const info = { exists: true, isWorktree: true, isLinked: true, top: "/w", branch: "", changes: [], ignored: [] };
+  const info = { exists: true, isWorktree: true, isLinked: true, top: "/w", branch: "", commits: [], changes: [], ignored: [] };
   assert.equal(evaluateWorktreeCleanup(info).allowed, true);
   assert.equal(evaluateWorktreeCleanup({ ...info, ignored: [".env"] }).allowed, false);
 });
@@ -623,4 +623,78 @@ test("NLG12: a worktree with nothing to lose goes at one yes, one with uncommitt
   d = await panelMenu(r, w);
   await d.go();
   assert.doesNotMatch(r.git("worktree", "list").out, /-wt/, d.error());
+});
+
+test("NLG13: commits that only a worktree without a branch has are named before it goes, also in the bulk cleanup", async () => {
+  const r = repo();
+  const subjects = ["feat: a/b only here", "修复 half of it"];
+  const commit = (w, m) => assert.equal(w.git("commit", "-q", "--allow-empty", "-m", m).status, 0);
+  const detached = () => { const w = worktree(r, "--detach"); for (const m of subjects) commit(w, m); return w; };
+  const named = (d, w, what) => {
+    const lines = d.says().split("\n"), short = w.git("log", "--format=%h", "-2").out.trim().split("\n");
+    for (const x of [...subjects, ...short]) assert.ok(lines.includes(x), `${what} names ${x}: ${d.says()}`);
+    assert.match(d.says(), /先建分支/, "and how to keep them");
+    assert.doesNotMatch(d.says(), /✓ 工作区干净|没有会丢失的内容/);
+  };
+  const listed = () => r.git("worktree", "list").out.includes("-wt");
+
+  let w = detached(), d = await cleanupDialog(r, w);
+  named(d, w, "the cleanup dialog");
+  assert.equal(d.can(), false, "like uncommitted work: not before the tick for it");
+  await d.tick();
+  commit(w, "after the dialog opened");
+  await d.go();
+  assert.ok(w.there(), "what was not shown is not dropped");
+  assert.match(d.says(), /after the dialog opened/);
+  await d.go();
+  assert.equal(w.there(), false, d.error());
+
+  w = detached(); d = await panelMenu(r, w);
+  named(d, w, "the panel");
+  await d.enter(); assert.ok(w.there(), "Enter is no");
+  d = await panelMenu(r, w); await d.go();
+  assert.equal(w.there(), false, d.error());
+
+  // The folder is gone and git still knows the commits: this is the last moment to keep them.
+  for (const label of ["移除 Worktree…", "清理失效 Worktree (prune)"]) {
+    w = detached();
+    const short = w.git("log", "--format=%h", "-2");
+    fs.rmSync(w.at, { recursive: true });
+    d = await panelMenu(r, w, label);
+    assert.ok(d.asks(), `${label} asks`);
+    named(d, { git: () => short }, label);
+    await d.enter(); assert.ok(listed(), "Enter is no");
+    d = await panelMenu(r, w, label); await d.go();
+    assert.equal(listed(), false, d.error());
+  }
+
+  // Git before 2.31 doesn't mark the ones whose folder is gone. What it can't say is not dropped.
+  w = detached(); fs.rmSync(w.at, { recursive: true });
+  W.exec = async (...a) => { const x = await W.run(...a); return { ...x, stdout: x.stdout.replace(/^prunable.*\n/gm, "") }; };
+  try {
+    d = await panelMenu(r, w, "清理失效 Worktree (prune)");
+    assert.match(d.error(), /没有清理/);
+    assert.ok(listed());
+  } finally { W.exec = null; }
+  r.git("worktree", "prune");
+
+  // Kept by a branch, a tag or a remote: nothing is lost and nothing is asked twice.
+  for (const keep of [["branch", "keep"], ["tag", "v1"], ["update-ref", "refs/remotes/origin/pr"]]) {
+    w = detached();
+    r.git(...keep, w.git("rev-parse", "HEAD").out.trim());
+    d = await cleanupDialog(r, w);
+    assert.match(d.says(), /✓ 工作区干净/, keep[0]);
+    fs.rmSync(w.at, { recursive: true });
+    d = await panelMenu(r, w, "清理失效 Worktree (prune)");
+    assert.equal(d.asks(), false, keep[0]);
+    assert.equal(listed(), false, d.error());
+    r.git(...(keep[0] === "update-ref" ? ["update-ref", "-d", keep[1]] : [keep[0], "-D", keep[1]]));
+  }
+  w = worktree(r, "-b", "topic"); commit(w, "on a branch");
+  d = await cleanupDialog(r, w);
+  assert.match(d.says(), /✓ 工作区干净/);
+  await d.go(); assert.equal(w.there(), false, d.error());
+
+  const info = { exists: true, isWorktree: true, isLinked: true, top: "/w", branch: "", commits: ["abc1234 x"], changes: [], ignored: [] };
+  assert.equal(evaluateWorktreeCleanup(info, { ignoredSeen: true }).allowed, false, "no automatic cleanup either");
 });
