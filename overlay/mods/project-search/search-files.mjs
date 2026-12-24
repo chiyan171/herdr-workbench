@@ -115,7 +115,7 @@ function filterRgNdjson(stdout, maxMatches, maxBytes) {
     let line = rawLine;
     if (line.startsWith('{"type":"match"')) {
       if (++count > maxMatches) break;
-      if (line.includes("\\\\")) {
+      if (process.platform === "win32" && line.includes("\\\\")) {
         try {
           const obj = JSON.parse(line);
           if (typeof obj?.data?.path?.text === "string") {
