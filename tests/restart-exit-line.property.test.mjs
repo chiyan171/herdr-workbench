@@ -5,9 +5,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { runEndDirectAction, runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
 import { parseResumeFromArgv } from "../overlay/mods/session-manager/core.js";
-import { runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
+import { runSendBatchAction, runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
 import { runBatchDelete, runDelete } from "../overlay/mods/session-manager/space-sessions.mjs";
 
 const OLD = "11111111-1111-4111-8111-111111111111";
@@ -275,6 +277,65 @@ test("EL12: a suspended agent waits in the queue with the conversation it names 
         assert.deepEqual([res.suspendedCount, res.emptyToClose.map((e) => e.address)], [0, [address]], `${agent} on ${address}, new`);
       }
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("EL13: a resume is over once the agent reports that it is up, not when the slow send comes back, and one that quits again is no success", async () => {
+  const shell = { pid: 100, name: "zsh", argv: ["/bin/zsh", "-il"], cwd: "/srv/app" };
+  for (const [agent, a] of Object.entries(AGENTS)) {
+    for (const address of ["t1", "box/t1"]) {
+      const command = [a.argv[0], ...a.resume, NOW].join(" ");
+      /** `states`: what the agent reports, look by look after the command was typed; "gone" is back at the shell. */
+      const resume = async (states, sendCode = 0) => {
+        let typed = false, answer = null;
+        // Pi blanks its own arguments, and names its tab after the folder.
+        const fg = { pid: 300, name: a.argv[0], argv: agent === "pi" ? ["pi", "", ""] : command.split(" "), cwd: "/srv/app" };
+        const runner = {
+          hcGet: async () => {
+            const state = typed ? (states.length > 1 ? states.shift() : states[0]) : "gone";
+            if (typed && state === states[0] && states.length === 1) answer?.();
+            return { address, state: "live", pid: 100, argv: shell.argv, title: "app", foreground: state === "gone" ? shell : fg, status: state === "gone" || !state ? null : { app: a.app, state } };
+          },
+          hcExec: async (args) => {
+            if (args[0] !== "send") return { code: 0, stdout: "", stderr: "" };
+            typed = true;
+            if (sendCode) return { code: sendCode, stdout: "", stderr: "no such terminal" };
+            // It answers once the states have run out, and never for an agent that is up and stays up.
+            await new Promise((r) => { answer = states.at(-1) === "idle" ? () => {} : r; });
+            return { code: 0, stdout: "", stderr: "" };
+          },
+        };
+        const { results } = await runSendBatchAction({ runner, payload: { timings: { shellPollWait: 1, shellMaxPolls: 3 }, items: [{ address, command, sessionId: NOW, agent, title: "Fix the login" }] } });
+        return [results[0].ok, results[0].reason];
+      };
+      const told = `${agent} on ${address}`;
+      const slow = await Promise.race([resume(["gone", "", "idle"]), new Promise((r) => { setTimeout(r, 1500, "still waiting for the send"); })]);
+      assert.deepEqual(slow, [true, "started"], told);
+      // An id that is gone: the program is there for a second and says nothing.
+      assert.deepEqual(await resume(["", "", "gone"]), [false, "start-unconfirmed"], told);
+      assert.deepEqual(await resume(["gone"], 1), [false, "no such terminal"], told);
+    }
+  }
+});
+
+test("EL14: the resume worker ends with its answer and does not stay for the slow send", { skip: process.platform === "win32" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-resume-worker-"));
+  try {
+    const state = path.join(dir, "state.json"), up = path.join(dir, "up.json"), hc = path.join(dir, "hc");
+    const term = { address: "t1", state: "live", pid: 100, argv: ["/bin/zsh", "-il"], status: null, foreground: { pid: 100, name: "zsh", argv: ["-zsh"] } };
+    fs.writeFileSync(state, JSON.stringify(term));
+    fs.writeFileSync(up, JSON.stringify({ ...term, status: { app: "claude-code", state: "idle" }, foreground: { pid: 300, name: "claude", argv: ["claude", "--resume", NOW] } }));
+    fs.writeFileSync(hc, `#!/bin/sh\ncase "$1" in get) cat '${state}';; send) cp '${up}' '${state}'; sleep 5;; esac\n`, { mode: 0o755 });
+    const worker = fileURLToPath(new URL("../overlay/mods/session-manager/session-suspend.mjs", import.meta.url));
+    const payload = { items: [{ address: "t1", command: `claude --resume ${NOW}`, sessionId: NOW, agent: "claude", title: "chat" }] };
+    const t0 = performance.now();
+    const out = await new Promise((resolve, reject) => {
+      execFile(process.execPath, [worker, path.join(dir, "suspended.json"), "send-batch", JSON.stringify(payload)], { env: { PATH: process.env.PATH, HOME: dir, HERDR_SUSPEND_MOCK_BIN_DIR: dir } }, (e, stdout) => (e ? reject(e) : resolve(stdout)));
+    });
+    assert.equal(JSON.parse(out).results[0].reason, "started");
+    assert.ok(performance.now() - t0 < 4000, "it stayed for the send");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

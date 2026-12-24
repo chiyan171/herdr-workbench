@@ -1028,7 +1028,8 @@ async function main() {
     process.exit(2);
   }
   const res = await actions[action]({ dataDir, payload: payloadFile ? readJsonSafe(payloadFile, {}) : {} });
-  process.stdout.write(JSON.stringify(res) + "\n");
+  // A resume is known before its send comes back. Nobody waits for that one.
+  process.stdout.write(JSON.stringify(res) + "\n", () => process.exit(0));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
