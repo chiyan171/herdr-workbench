@@ -43,4 +43,4 @@ Preconditions:
 - `cmd-b` hides the sidebar when the editor does not have the focus.
 - In a window that is not in front (a locked screen), the editor does not look at the disk by itself. Only a save finds the change.
 - Closing the `Files` tab with unsaved text asks nothing. The text comes back when any file of that space is opened again.
-- `cmd-o` keeps its list for 15 seconds, so a file made just now may be missing. Without `rg` it does not find Chinese names.
+- `cmd-o` keeps its list for 15 seconds, so a file made just now may be missing.

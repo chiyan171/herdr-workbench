@@ -257,7 +257,7 @@ test("RF6: go-to-file works 100% without rg (both git repo and plain folder)", {
     assert.ok(m, "LIST script must exist in go-to-file/ops.js");
     const scriptNoRg = m[1].replace(/\\\\/g, "\\").replace('PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"', 'export PATH');
 
-    for (const bin of ["git", "sed", "find", "head", "sort", "cat"]) {
+    for (const bin of ["git", "sed", "find", "head", "sort", "cat", "tr"]) {
       const source = execFileSync("sh", ["-c", 'command -v "$1"', "sh", bin], { encoding: "utf8" }).trim();
       fs.symlinkSync(source, path.join(tmpBin, bin));
     }

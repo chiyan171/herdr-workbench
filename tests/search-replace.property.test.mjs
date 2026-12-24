@@ -1,4 +1,4 @@
-// Search, replace and undo in the project, on real files with the real programs: ripgrep where
+// Search, replace, undo and Go to File in the project, on real files with the real programs: ripgrep where
 // this machine has it, the Python search used without ripgrep, and the Node one used on Windows.
 // Each has to find the same, so a machine without ripgrep never changes other files than one with it.
 import assert from "node:assert/strict";
@@ -39,6 +39,9 @@ const ops = await import(`${mods}/project-search/ops.js`);
 const search = await import(`${mods}/project-search/search.js`);
 const { default: ProjectSearch } = await import(`${mods}/project-search/main.js`);
 const { runSearch } = await import(`${mods}/project-search/search-files.mjs`);
+const goTo = await import(`${mods}/go-to-file/ops.js`);
+const match = await import(`${mods}/go-to-file/match.js`);
+const { listProjectFiles } = await import(`${mods}/go-to-file/list-files.mjs`);
 
 const posix = { skip: process.platform === "win32" && "POSIX sh scripts" };
 W.tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-search-")));
@@ -78,6 +81,7 @@ W.read = async (file, { on } = {}) => {
   return fs.readFileSync(file, "utf8");
 };
 W.write = async (file, text, expected) => {
+  assert.ok(file.startsWith(W.tmp + path.sep), `${file} is not in the test's own folder`);
   if (await W.read(file) !== expected) throw new Error("stale snapshot");
   fs.writeFileSync(file, text);
 };
@@ -255,3 +259,38 @@ test("SR7: Chinese names and text are found on a machine that is not set to UTF-
     finally { W.lang = null; }
   }
 });
+
+const listers = { "no ripgrep": PATHS.python, ...(PATHS.ripgrep && { ripgrep: PATHS.ripgrep }) };
+const same = (list) => list.map((p) => p.normalize("NFD")).sort();
+for (const [lister, PATH] of Object.entries(listers)) for (const git of [true, false]) {
+  test(`GF1: Go to File lists a file by its name, whatever that is, ${git ? "a repository" : "a plain folder"} (${lister})`, posix, async () => {
+    const root = project({ ...Object.fromEntries(NAMES.map((n) => [n, "x"])), "sub/a.txt": "x", "z.txt": "x" }, { git });
+    if (git) execFileSync("git", ["add", "--", ...NAMES.filter((_n, i) => i % 2)], { cwd: root });
+    W.path = PATH;
+    for (const cwd of git ? [root, path.join(root, "sub"), path.join(root, "深/文件夹")] : [root]) {
+      const got = await goTo.list(cwd, null);
+      assert.equal(got.root, root);
+      assert.deepEqual(same(got.paths), same([...NAMES, "sub/a.txt", "z.txt"]));
+      for (const p of got.paths) assert.ok(fs.existsSync(path.join(got.root, p)), JSON.stringify(p));
+    }
+    const got = await goTo.list(root, null), top = (typed) => got.paths[match.rank(match.index(got.paths), match.parse(typed).terms).rows[0]];
+    assert.equal(top("中文"), "中文 说明.txt");
+    assert.equal(top("笔记"), "深/文件夹/笔记.md");
+    assert.equal(top('"hi"'), 'say "hi".txt');
+  });
+}
+// In a project with more files than are listed, its machine looks for what is typed.
+const TYPED = { "中文": ["中文 说明.txt"], "深/笔": ["深/文件夹/笔记.md"], 'y "h': ['say "hi".txt'], "k\\s": ["back\\slash.txt"], "[id]/*.t": ["[id]/*.txt"], "$home `x`": ["$HOME `x`.txt"], "a(b)|c+d?{2}^.txt": ["a(b)|c+d?{2}^.txt"], "a_b-c~d#e@f!g&h=i;j,k%l<m>n'o": ["a_b-c~d#e@f!g&h=i;j,k%l<m>n'o"], "z.t": ["z.txt"] };
+for (const lister of [...Object.keys(listers), "node"]) {
+  test(`GF2: Go to File finds what is typed in a project too big to list (${lister})`, posix, async () => {
+    const root = project(Object.fromEntries([...NAMES, ...Object.values(TYPED).flat()].map((n) => [n, "x"])));
+    W.path = listers[lister];
+    for (const [typed, want] of Object.entries(TYPED)) {
+      // ripgrep's answer has its backslashes turned there, as on Windows.
+      if (lister === "node" && typed.includes("\\")) continue;
+      const terms = match.parse(typed).terms, patterns = terms.map(match.pattern);
+      const got = lister === "node" ? match.read(listProjectFiles(root, 100, 1e6, patterns), root) : await goTo.list(root, null, patterns);
+      assert.deepEqual(got.paths, want, typed);
+    }
+  });
+}

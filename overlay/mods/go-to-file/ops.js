@@ -24,15 +24,17 @@ const PER = 12, PROJECTS = 40;
 const LIST = `PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 n=$1; c=$2; shift 2
 if top=$(git rev-parse --show-toplevel 2>/dev/null); then pre=$(git rev-parse --show-prefix 2>/dev/null); cd "$top" || exit 1; else top=; pre=; fi
+# Every name ends in a NUL, as git escapes some names otherwise. A line feed inside one becomes \\001 (match.read()).
+lines() { LC_ALL=C tr '\\n\\0' '\\001\\n'; }
 if command -v rg >/dev/null 2>&1; then
   narrow() { if [ $# -eq 0 ]; then cat; else p=$1; shift; rg --ignore-case --no-line-number --no-filename --color never --regexp "$p" - | narrow "$@"; fi; }
-  list_all() { rg --files --hidden --glob '!.git' ./ 2>/dev/null; }
+  list_all() { rg --files --null --hidden --glob '!.git' ./ 2>/dev/null | lines; }
 else
   narrow() { if [ $# -eq 0 ]; then cat; else p=$1; shift; grep -iE -- "$p" | narrow "$@"; fi; }
   if [ -n "$top" ]; then
-    list_all() { git ls-files -co --exclude-standard 2>/dev/null | sed 's|^|./|'; }
+    list_all() { git ls-files -z -co --exclude-standard 2>/dev/null | lines | LC_ALL=C sed 's|^|./|'; }
   else
-    list_all() { find . \\( -name .git -o -name node_modules -o -name .venv -o -name venv -o -name target -o -name dist -o -name build -o -name .cache \\) -prune -o -type f -print 2>/dev/null; }
+    list_all() { find . \\( -name .git -o -name node_modules -o -name .venv -o -name venv -o -name target -o -name dist -o -name build -o -name .cache \\) -prune -o -type f -print0 2>/dev/null | lines; }
   fi
 fi
 { printf '%s\\n%s\\n' "$top" "$pre"; list_all | narrow "$@" | head -n "$n" | LC_ALL=C sort; echo; } | head -c "$c"`;

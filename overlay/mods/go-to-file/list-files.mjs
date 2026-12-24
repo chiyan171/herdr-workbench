@@ -73,11 +73,11 @@ export function listProjectFiles(cwd, maxLines = 25001, maxBytes = 4000000, patt
     });
   }
   if (!rawLines && top) {
-    const gl = spawnSync("git", ["-c", "core.quotepath=false", "ls-files", "-co", "--exclude-standard"], {
+    const gl = spawnSync("git", ["ls-files", "-z", "-co", "--exclude-standard"], {
       cwd: searchDir, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 9000, windowsHide: true,
     });
     if (!gl.error && gl.status === 0) {
-      rawLines = gl.stdout.split(/\r?\n/).filter(Boolean).map((l) => `./${normSlash(l)}`);
+      rawLines = gl.stdout.split("\0").filter(Boolean).map((l) => `./${l}`);
     }
   }
   if (!rawLines) {

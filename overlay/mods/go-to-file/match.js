@@ -43,6 +43,8 @@ export function read(out, cwd, most = MOST) {
   while (body.endsWith("\n")) body = body.slice(0, -1);
   const paths = body ? (body.startsWith("./") ? body.slice(2) : body).split("\n./") : [];
   if (paths.length > most) { paths.length = most; cut = true; }
+  // A name with a line feed in it.
+  if (body.includes("\x01")) for (let i = 0; i < paths.length; i++) paths[i] = paths[i].replaceAll("\x01", "\n");
   return { root, repo: Boolean(top), paths, cut };
 }
 
@@ -199,11 +201,7 @@ export function pieces(ix, i, terms) {
   return out;
 }
 
-// A word as a pattern for ripgrep, which is asked without regard to case: its letters in
-// order, anything between them. Every character but a plain letter or digit is named by its
-// number, so none of them means anything to the pattern.
-export function pattern(term) {
-  const out = [];
-  for (const ch of term) out.push(/^[a-z0-9]$/i.test(ch) ? ch : `\\x{${ch.codePointAt(0).toString(16)}}`);
-  return out.join(".*");
-}
+// A word as a pattern for ripgrep, `grep -E` or Node, asked without regard to case: its letters
+// in order, anything between them. A character that means something to one of them is escaped;
+// any other stands for itself, as `\x{…}` is not known to all three.
+export const pattern = (term) => [...term].map((ch) => ch.replace(/[\\^$.*+?()[{|]/, "\\$&")).join(".*");
