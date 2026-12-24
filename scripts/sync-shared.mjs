@@ -94,6 +94,11 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "turn-ask.js",
+    source: "overlay/mods/git-diff/turn-ask.js",
+    mirrors: ["overlay/mods/agent-orchestrator/turn-ask.js"],
+  },
+  {
     name: "app-config.js",
     source: "overlay/mods/powertools-settings/app-config.js",
     mirrors: [

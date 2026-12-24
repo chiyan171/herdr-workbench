@@ -122,7 +122,7 @@ beforeEach((t) => {
   fs.symlinkSync(fileURLToPath(new URL("../overlay/mods/agent-orchestrator", import.meta.url)), path.join(appHome, "mods/agent-orchestrator"));
   Object.assign(W, {
     appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], opened: [], closed: [], jobs: [], timers: [], spaces: [], panes: [], at: null, machines: [{ name: null, layout: "ready" }],
-    terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true } }, ...W.herdr],
+    terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true }, cwd: root }, ...W.herdr],
     herdr: [], // the terminals it made
     exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => cmd === "herdr-app" ? herdrDo(args[1], JSON.parse(args[2])) : new Promise((resolve, reject) => {
       // Reads the one command line the mod gives PowerShell as PowerShell does: words, and '...' with '' for a quote.
@@ -217,6 +217,25 @@ test("Prompt Queue: the agent's own grey suggestion in an empty box does not hol
     await until(() => person().got.length === i + 1, `sent over a suggestion in ${grey}`);
   }
   assert.deepEqual(person().got, ["step 0", "step 1", "step 2"]);
+});
+
+test("Prompt Queue: a snapshot of a turn that never answers, or fails, holds no item back", POSIX, async () => {
+  const { exec } = W, asked = [];
+  let answer = () => new Promise(() => {});
+  W.exec = (cmd, args, opts) => (args[0]?.endsWith("turns.mjs") ? (asked.push(args[1]), answer()) : exec(cmd, args, opts));
+  open();
+  await new Promise((r) => setTimeout(r, 200)); // it has seen the agent idle: a turn is recorded only from its beginning
+  for (const [i, next] of [answer, () => Promise.reject(new Error("no such program")), () => Promise.resolve({ code: 0, stdout: "not JSON", stderr: "" })].entries()) {
+    answer = next;
+    const before = asked.length;
+    person({ status: "working" });
+    await until(() => i || asked.length > before, "the turn is seen");
+    await new Promise((r) => setTimeout(r, 200));
+    person({ status: "idle" });
+    W.shared["agent-orchestrator.queue-op"] = [{ kind: "enqueue", terminal: "t1", text: `step ${i}` }];
+    await until(() => person().got.length === i + 1, `item ${i} is sent`);
+  }
+  assert.deepEqual([person().got, queued().paused, W.notes.filter((n) => n.level !== "info")], [["step 0", "step 1", "step 2"], false, []]);
 });
 
 test("Prompt Queue: text the person starts while an item is on its way is not sent with it", POSIX, async () => {

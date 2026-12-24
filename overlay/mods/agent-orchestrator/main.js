@@ -39,6 +39,7 @@ import {
 import { snapshot } from "./snapshot.js";
 import { limitKind, readLimits } from "./usage-limit.js";
 import { SH_WORKTREES, STEPS, WorktreeRuns, isWholeWorktreeStore, parseWorktrees, setupKey } from "./worktree-runs.js";
+import { openTurns, TurnWatch } from "./turn-watch.js";
 import { losesMore, lossCount, lossList, worktreeLoss } from "./worktree-loss.js";
 import { scrollLane } from "./scroll-lane.js";
 
@@ -353,6 +354,7 @@ export default class AgentOrchestrator extends View {
       cx.notify();
     });
 
+    this.turnWatch = new TurnWatch();
     cx.timer.every(900, (cx) => this.controllerTick(cx));
 
     cx.spawn(async (cx) => {
@@ -363,6 +365,10 @@ export default class AgentOrchestrator extends View {
             this.executeCompactOp({ kind: "compact", preset: "default" }, cx);
           } else if (["profiles", "queue", "handoff", "worktree-create", "worktree-runs", "worktree-close"].includes(cmd)) {
             this.openDialog({ mode: cmd });
+          } else if (cmd === "turns") {
+            const here = activeContext(), there = terminalPlace(String(here.terminal?.address ?? here.terminal?.id ?? ""));
+            const { folder, on } = there.folder ? there : here;
+            openTurns({ root: folder, on, tab: here.tab?.id ?? null });
           }
         } catch {}
       }
@@ -554,6 +560,7 @@ export default class AgentOrchestrator extends View {
       this.watchLimit(addr, liveTerm, now, cx);
       if (canDrainTerminal(this.queueStore, addr, liveTerm, now, undefined, restartLocks) && !this.looking.has(addr)) this.sendNextItem(addr, cx);
     }
+    try { this.turnWatch.tick(byAddr, cx, now); } catch (e) { console.log(`turns: ${e?.message ?? e}`); }
   }
 
   /** Reads when the limit resets that prompts wait for: every five minutes, and once more when the time has come. */

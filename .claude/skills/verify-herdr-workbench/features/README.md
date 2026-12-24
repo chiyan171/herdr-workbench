@@ -42,6 +42,7 @@ One H1 and a paragraph, then `Sub-features`, `How to get to it (user POV)`, `Dri
 - [Power Tools Settings](settings.md)
 - [Commit from the Git panel](git-commit.md)
 - [Git Diff Viewer: find, ignore whitespace](git-diff.md)
+- [Turns of an agent: list, diff, take back](turns.md)
 - [Pull requests](pull-requests.md)
 - [Sidebar, tabs and panes](sidebar.md)
 - [SSH machines](ssh.md)
