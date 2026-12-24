@@ -647,9 +647,9 @@ export default class ProjectSearch extends View {
     cx.spawn(async (cx) => {
       const done = await ops.replace(r.root, r.on, plan, (n) => { if (plan.length > 1) { this.busy = `Replacing… ${num(n)} of ${num(plan.length)}`; cx.notify(); } });
       this.busy = null;
-      const n = done.changed.reduce((sum, f) => sum + f.count, 0);
-      if (n) {
-        const size = done.changed.reduce((sum, f) => sum + f.before.length + f.after.length, 0);
+      const n = done.changed.reduce((sum, f) => sum + f.count, 0), files = [...done.changed, ...done.unsure];
+      if (files.length) {
+        const size = files.reduce((sum, f) => sum + f.before.length + f.after.length, 0);
         if (size <= UNDO_MOST) {
           let total = size;
           for (const entry of this.undos.values()) total += entry.size;
@@ -658,23 +658,25 @@ export default class ProjectSearch extends View {
             this.undos.delete(key);
             total -= entry.size;
           }
-          this.undos.set(project, { on: r.on, files: done.changed, count: n, size });
+          this.undos.set(project, { on: r.on, files, count: files.reduce((sum, f) => sum + f.count, 0), size });
         }
-        notify({ title: `Replaced ${count(n, "match", "matches")}`, body: `in ${done.changed.length === 1 ? `“${ops.base(done.changed[0].path)}”` : count(done.changed.length, "file", "files")}${this.undos.has(project) ? "" : " · too much text to undo from here"}` });
       }
-      this.report(done.missed, "left as it was", "left as they were");
-      if (!n && !done.missed.length) notify({ title: "Nothing was replaced", body: "The replacement is the same text" });
+      const lost = this.undos.has(project) ? "" : " · too much text to undo from here";
+      if (n) notify({ title: `Replaced ${count(n, "match", "matches")}`, body: `in ${done.changed.length === 1 ? `“${ops.base(done.changed[0].path)}”` : count(done.changed.length, "file", "files")}${lost}` });
+      this.report(done.unsure, "may have been changed", "may have been changed", lost ? "Too much text to undo from here · " : "Undo replace puts back what was written · ");
+      this.report(done.missed, "was left as it was", "were left as they were");
+      if (!files.length && !done.missed.length) notify({ title: "Nothing was replaced", body: "The replacement is the same text" });
       this.go(cx);
       cx.notify();
     });
   }
 
-  // The files a replace or its undo could not write, in one toast.
-  report(missed, one, many) {
+  // The files a replace or its undo could not write, or not for sure, in one toast.
+  report(missed, one, many, hint = "") {
     if (!missed.length) return;
     notify({
-      title: missed.length === 1 ? `“${ops.base(missed[0].path)}” was ${one}` : `${count(missed.length, "file", "files")} were ${many}`,
-      body: missed.length === 1 ? `It ${missed[0].why}` : `“${ops.base(missed[0].path)}” ${missed[0].why}, and ${count(missed.length - 1, "other", "others")}`,
+      title: missed.length === 1 ? `“${ops.base(missed[0].path)}” ${one}` : `${count(missed.length, "file", "files")} ${many}`,
+      body: `${hint}${missed.length === 1 ? `It ${missed[0].why}` : `“${ops.base(missed[0].path)}” ${missed[0].why}, and ${count(missed.length - 1, "other", "others")}`}`,
       level: "warning",
     });
   }
@@ -704,8 +706,10 @@ export default class ProjectSearch extends View {
     cx.spawn(async (cx) => {
       const done = await ops.restore(u.on, u.files);
       this.busy = null;
+      if (done.left.length) this.undos.set(project, { ...u, files: done.left, count: done.left.reduce((sum, f) => sum + f.count, 0) });
       if (done.restored) notify({ title: `Put ${count(done.restored, "file", "files")} back`, body: "as before the replace" });
-      this.report(done.missed, "not put back", "not put back");
+      this.report(done.unsure, "may not be back", "may not be back", "Undo replace tries again · ");
+      this.report(done.missed, "was not put back", "were not put back");
       this.go(cx);
       cx.notify();
     });

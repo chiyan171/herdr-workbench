@@ -10,14 +10,34 @@ import path from "node:path";
 import { after, test } from "node:test";
 
 const W = globalThis.__searchReplace = {};
-const herdr = `const W = globalThis.__searchReplace, no = () => null;
-  export const exec = (...a) => W.exec(...a), readTextFile = (...a) => W.read(...a), writeTextFile = (...a) => W.write(...a);
-  export const home = () => W.tmp, appHome = () => W.tmp + "/app", window = () => ({ platform: "macos" }), shared = no, setShared = no;`;
-registerHooks({ resolve: (spec, ctx, next) => (spec === "herdr" ? { url: `data:text/javascript,${encodeURIComponent(herdr)}`, shortCircuit: true } : next(spec, ctx)) });
+// Every element and handle: any call on it gives itself back.
+W.el = new Proxy(() => W.el, {
+  get: (_t, k) => (k === "then" || typeof k === "symbol" ? undefined : k === "when" ? (yes, then) => (yes ? then(W.el) : W.el) : W.el),
+  apply: () => W.el,
+});
+W.Text = class {
+  static new(o) { return Object.assign(new W.Text(), { text: o.value ?? "" }); }
+  value() { return this.text; } set_value(text) { this.text = text; }
+  on() {} focus() {} release() {} set_selected_range() {}
+};
+const head = "const W = globalThis.__searchReplace, no = () => null, el = W.el;";
+const herdr = `${head}
+  export const exec = (...a) => W.exec(...a), readTextFile = (...a) => W.read(...a), writeTextFile = (...a) => W.write(...a), notify = (n) => { W.said.push(n); };
+  export const home = () => W.tmp, appHome = () => W.tmp + "/app", window = () => ({ platform: "macos" }), shared = no, setShared = no, props = () => W.props;
+  export const spaces = () => [], panes = spaces, terminals = spaces, keys = spaces, focused = no, checking = () => false, layout = () => ({}), settings = layout;
+  export const theme = () => new Proxy({}, { get: () => "#808080" }), run = no, openOverlay = no, closeOverlay = no, nextCommand = () => new Promise(() => {});`;
+const kit = `${head}
+  export class View {}
+  export { el as div, el as svg, el as image, el as v_flex, el as h_flex, el as v_virtual_list, el as Input, el as Scrollbar, el as VirtualListScrollHandle, el as ScrollHandle };
+  export const InputState = W.Text;`;
+const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
+registerHooks({ resolve: (spec, ctx, next) => (spec === "herdr" ? url(herdr) : spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : next(spec, ctx)) });
+Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null, setItem() {} } });
 
 const mods = "../overlay/mods";
 const ops = await import(`${mods}/project-search/ops.js`);
 const search = await import(`${mods}/project-search/search.js`);
+const { default: ProjectSearch } = await import(`${mods}/project-search/main.js`);
 const { runSearch } = await import(`${mods}/project-search/search-files.mjs`);
 
 const posix = { skip: process.platform === "win32" && "POSIX sh scripts" };
@@ -31,15 +51,32 @@ const which = (name) => spawnSync("sh", ["-c", 'command -v "$1"', "sh", name], {
 if (!posix.skip) for (const name of ["sh", "git", "python3", "awk", "cat", "head", "rm", "sed", "grep", "sort", "find", "mkdir", "shasum", "sha256sum", "cksum", "stat", "uname", "tr"]) {
   if (which(name)) fs.symlinkSync(which(name), path.join(bin, name));
 }
+// Herdr's own `hc exec` to the machine "box", which is this one. While W.line is "bad", what happens
+// goes by the file's name: "lost" ones are written but the answer never comes, "never" ones are not
+// written, and of "half" ones only the start is.
+fs.writeFileSync(path.join(bin, "hc"), `#!/bin/sh
+while [ "$1" != -- ]; do shift; done; shift
+gone() { echo '{"error":{"hint":"it may have happened there; check, then retry","kind":"unavailable","message":"lost the line to box during the call"}}' >&2; exit 5; }
+[ "$LINE" = away ] && { echo 'box is unreachable' >&2; exit 5; }
+case $LINE$5 in bad*never*) gone;; bad*half*) head -c 4 > "$5"; gone;; esac
+"$@"; code=$?
+case $LINE$5 in bad*lost*) gone;; esac
+exit $code
+`, { mode: 0o755 });
 const rg = which("rg");
 const PATHS = { python: bin, ripgrep: rg.startsWith("/") ? `${bin}:${path.dirname(rg)}` : null };
 W.exec = async (cmd, args = [], { cwd } = {}) => {
   const own = args.map((a) => a.replace('PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"', ""));
-  const r = spawnSync(cmd, own, { cwd, encoding: "utf8", env: { PATH: W.path, HOME: W.tmp, TMPDIR: W.tmp, LANG: "en_US.UTF-8" }, maxBuffer: 64 << 20 });
+  const r = spawnSync(cmd, own, { cwd, encoding: "utf8", env: { PATH: W.path, HOME: W.tmp, TMPDIR: W.tmp, LANG: "en_US.UTF-8", LINE: W.line ?? "" }, maxBuffer: 64 << 20 });
   if (r.error) throw r.error;
   return { code: r.status, stdout: r.stdout, stderr: r.stderr };
 };
-W.read = async (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null);
+W.read = async (file, { on } = {}) => {
+  if (on && (W.line === "away" || W.down?.(path.basename(file)))) throw new Error("`herdr.readTextFile`: box is unreachable: cannot reach box");
+  if (!fs.existsSync(file)) return null;
+  if (fs.statSync(file).size > 1 << 20) throw new Error("`herdr.readTextFile`: Text file exceeds 1 MiB");
+  return fs.readFileSync(file, "utf8");
+};
 W.write = async (file, text, expected) => {
   if (await W.read(file) !== expected) throw new Error("stale snapshot");
   fs.writeFileSync(file, text);
@@ -98,3 +135,72 @@ for (const git of [true, false]) {
     assert.equal(fs.readlinkSync(path.join(root, "in.txt")), "a.txt");
   });
 }
+
+const cx = {
+  notify() {}, focus_handle: () => W.el, sleep: (ms) => new Promise((done) => { setTimeout(done, ms); }),
+  timer: { after: (_ms, fn) => { setTimeout(() => fn(cx), 0); } }, spawn: (fn) => { Promise.resolve().then(() => fn(cx)); },
+};
+const until = async (done) => { for (let i = 0; i < 2000 && !done(); i++) await cx.sleep(5); assert.ok(done(), "in time"); };
+// The panel over `root`, with `query` searched and `to` in the replace field.
+async function panel(root, on, query, to) {
+  W.path = PATHS.python; W.props = { root, on }; W.line = W.down = null;
+  const p = new ProjectSearch();
+  p.init({}, cx);
+  p.opt.replacing = true; p.query.set_value(query); p.to.set_value(to);
+  p.go(cx);
+  await until(() => p.fresh());
+  return p;
+}
+const act = async (p, what) => { W.said = []; what(); await until(() => !p.busy && p.fresh()); return W.said.map((n) => `${n.title} | ${n.body}`); };
+
+test("SR2: over SSH, a file whose answer was lost is never called untouched, and Undo puts back all that was written", posix, async () => {
+  const names = ["a.txt", "half.txt", "lost-1.txt", "lost-2.txt", "never-1.txt", "never-2.txt", "z.txt"];
+  const root = project({ ...Object.fromEntries(names.map((n) => [n, `needle ${n}\r\nend`])), "other.txt": "nothing\r\n\0" });
+  const all = () => Object.fromEntries([...names, "other.txt"].map((n) => [n, bytes(path.join(root, n))]));
+  const before = all(), reads = {};
+  const p = await panel(root, "box", "needle", "PIN");
+  // The line is back in time to look at "-1" files after the write, and not for the others.
+  W.line = "bad";
+  W.down = (name) => { reads[name] = (reads[name] ?? 0) + 1; return reads[name] > 1 && /half|-2/.test(name); };
+  const said = await act(p, () => p.replace(null, null, cx));
+
+  assert.deepEqual(all(), { ...before, "a.txt": "PIN a.txt\r\nend", "half.txt": "PIN ", "lost-1.txt": "PIN lost-1.txt\r\nend", "lost-2.txt": "PIN lost-2.txt\r\nend", "z.txt": "PIN z.txt\r\nend" });
+  assert.equal(said.length, 3, said.join("\n"));
+  assert.match(said[0], /^Replaced 3 matches \| in 3 files$/, "read back, the first lost one is known to be written");
+  assert.match(said[1], /^3 files may have been changed \| Undo replace puts back what was written · .*lost the line to box during the call/);
+  assert.match(said[2], /^“never-1.txt” was left as it was \| It can't be written: lost the line to box during the call$/);
+
+  // Undone while the machine is away: nothing is lost, it can be undone again.
+  W.line = "away";
+  const away = await act(p, () => p.command("undo", cx));
+  assert.match(away.join("\n"), /^6 files may not be back \| Undo replace tries again · .*box is unreachable/);
+  W.line = W.down = null;
+  assert.deepEqual(await act(p, () => p.command("undo", cx)), ["Put 6 files back | as before the replace"]);
+  assert.deepEqual(all(), before);
+});
+
+for (const on of [null, "box"]) {
+  test(`SR3: one file that can't be written stops neither the others nor their undo, ${on ? "SSH" : "here"}`, { skip: posix.skip || process.getuid?.() === 0 && "root writes everywhere" }, async () => {
+    const root = project({ "a.txt": "needle\n", "b.txt": "needle\n", "c.txt": "needle\n", "same.txt": "nothing\r\n" });
+    const p = await panel(root, on, "needle", "PIN");
+    fs.chmodSync(path.join(root, "b.txt"), 0o444);
+    const said = await act(p, () => p.replace(null, null, cx));
+    assert.equal(said.length, 2);
+    assert.match(said[0], /^Replaced 2 matches \| in 2 files$/);
+    assert.match(said[1], /^“b.txt” was left as it was \| It can't be written: .*denied/i);
+    assert.deepEqual(["a.txt", "b.txt", "c.txt", "same.txt"].map((f) => bytes(path.join(root, f))), ["PIN\n", "needle\n", "PIN\n", "nothing\r\n"]);
+    // Someone changed one of them since: it is theirs.
+    fs.writeFileSync(path.join(root, "c.txt"), "PIN\nmore\n");
+    assert.deepEqual(await act(p, () => p.command("undo", cx)), ["Put 1 file back | as before the replace", "“c.txt” was not put back | It changed since the replace"]);
+    assert.deepEqual(["a.txt", "b.txt", "c.txt", "same.txt"].map((f) => bytes(path.join(root, f))), ["needle\n", "needle\n", "PIN\nmore\n", "nothing\r\n"]);
+  });
+}
+
+test("SR4: over SSH, a file the replace made longer than Herdr reads is put back too", posix, async () => {
+  const text = "needle\n".repeat(100) + "x".repeat((1 << 20) - 750) + "\n", root = project({ "big.txt": text });
+  const p = await panel(root, "box", "needle", "PIN".repeat(20));
+  await act(p, () => p.replace(null, null, cx));
+  assert.ok(fs.statSync(path.join(root, "big.txt")).size > 1 << 20);
+  assert.deepEqual(await act(p, () => p.command("undo", cx)), ["Put 1 file back | as before the replace"]);
+  assert.equal(fs.readFileSync(path.join(root, "big.txt"), "utf8"), text);
+});

@@ -204,15 +204,35 @@ function unfit(text) {
 // The root keeps the terminal's spelling; only the one slash between is added.
 export const under = (root, path) => pathUnder(root, path);
 
-const write = (path, on, text, expected) => (on ? remote.write(path, on, text, expected) : writeTextFile(path, text, expected));
+// What went wrong, in words: Herdr puts the name of its function before them, and `hc` answers in JSON.
+const said = (e) => {
+  const text = String(e?.message ?? e).replace(/^`[^`]*`: /, "");
+  try { return JSON.parse(text).error.message; } catch { return text; }
+};
+
+// Writes `to` over a file that still holds `from`. Resolves with null once it holds `to`, else with
+// { why, now, unsure }. A line lost after a write loses only its answer, so after an error the file
+// itself is read: `now`, undefined when it can't be. `unsure`: it may hold `to`, or the start of it.
+async function put(path, on, from, to, changed) {
+  try { await (on ? remote.write(path, on, to, from) : writeTextFile(path, to, from)); return null; }
+  catch (e) {
+    const stale = e instanceof remote.Stale;
+    const now = await readTextFile(path, { on }).catch(() => undefined);
+    if (now === to) return null;
+    const unsure = Boolean(on) && !stale && now !== from && now !== null;
+    const why = now === null ? "is no longer there" : unsure ? `gave no clear answer: ${said(e)}`
+      : stale || (now !== undefined && now !== from) ? changed : `can't be written: ${said(e)}`;
+    return { why, now, unsure };
+  }
+}
 
 // Replaces matches in files of the folder `root`. `plan`: [{ path, edits }], the matches as
 // search.parse() gave them. A file is read, changed here and written back only if it is still
 // the text that was read; one that is no longer what was searched is left alone. `tick(n)` is
 // called before the nth file. Resolves with { changed: [{ path, abs, before, after, count }],
-// missed: [{ path, why }] }.
+// unsure: the same with `why`, for files that may have been changed, missed: [{ path, why }] }.
 export async function replace(root, on, plan, tick) {
-  const changed = [], missed = [];
+  const changed = [], unsure = [], missed = [];
   const CONC = on ? 4 : 1;
   let nextIdx = 0, doneCount = 0;
   const worker = async () => {
@@ -222,35 +242,40 @@ export async function replace(root, on, plan, tick) {
       tick?.(++doneCount);
       let text;
       try { text = await readTextFile(abs, { on }); }
-      catch { missed.push({ path, why: "can't be read here (too large, or not text)" }); continue; }
+      catch (e) { missed.push({ path, why: `can't be read: ${said(e)}` }); continue; }
       const why = unfit(text);
       if (why) { missed.push({ path, why }); continue; }
       const out = search.apply(text, edits);
       if (out.stale) { missed.push({ path, why: "changed since the search" }); continue; }
       if (out.text === text) continue;
-      try { await write(abs, on, out.text, text); }
-      catch (e) { missed.push({ path, why: e instanceof remote.Stale ? "changed while it was replaced" : String(e?.message ?? e) }); continue; }
-      changed.push({ path, abs, before: text, after: out.text, count: out.count });
+      const failed = await put(abs, on, text, out.text, "changed while it was replaced");
+      const file = { path, abs, before: text, after: out.text, count: out.count };
+      if (!failed) changed.push(file);
+      else if (failed.unsure) unsure.push({ ...file, unsure: true, why: failed.why });
+      else missed.push({ path, why: failed.why });
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONC, Math.max(1, plan.length)) }, () => worker()));
-  return { changed, missed };
+  return { changed, unsure, missed };
 }
 
 // Takes a replace back: each file gets the text it had, if it is still the text the replace
-// left. Resolves with { restored, missed: [{ path, why }] }.
+// left. Resolves with { restored, missed: [{ path, why }], unsure: the same, for files that may be
+// back, left }: `left`, the files that can still be put back later.
 export async function restore(on, files, tick) {
   let restored = 0;
-  const missed = [];
+  const missed = [], unsure = [], left = [];
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     tick?.(i + 1);
-    try {
-      const text = await readTextFile(f.abs, { on });
-      if (text !== f.after) { missed.push({ path: f.path, why: text === null ? "is no longer there" : "changed since the replace" }); continue; }
-      await write(f.abs, on, f.before, f.after);
-      restored++;
-    } catch (e) { missed.push({ path: f.path, why: String(e?.message ?? e) }); }
+    let failed = await put(f.abs, on, f.after, f.before, "changed since the replace");
+    // A write cut off halfway left only the start of a text.
+    if (failed && f.unsure && typeof failed.now === "string" && [f.after, f.before].some((text) => text.startsWith(failed.now))) {
+      failed = await put(f.abs, on, failed.now, f.before, "changed since the replace");
+    }
+    if (!failed) { restored++; continue; }
+    (failed.unsure ? unsure : missed).push({ path: f.path, why: failed.why });
+    if (failed.unsure || failed.now === undefined || failed.now === f.after) left.push({ ...f, unsure: f.unsure || failed.unsure });
   }
-  return { restored, missed };
+  return { restored, missed, unsure, left };
 }
