@@ -254,7 +254,7 @@ export default class QuickActions extends View {
 
   refresh(cx) {
     const rev = shared(KEY.rev) ?? null;
-    if (rev === this.loadedRev) return;
+    if (rev === this.loadedRev && !this.listError) return; // a file that can't be used is read again until it is repaired
     this.loadedRev = rev;
     cx.spawn(async (cx) => {
       const d = await S.loadList();
@@ -276,6 +276,7 @@ export default class QuickActions extends View {
     } catch {}
     try {
       this.list = await S.updateList(fn);
+      this.listError = null;
       this.loadedRev = shared(KEY.rev);
     } catch (e) {
       this.list = prev;
@@ -696,7 +697,7 @@ export default class QuickActions extends View {
     else if (this.view === "output") body = outputView(this, t);
     else if (this.view === "confirm") body = confirmView(this, t);
     else {
-      const notice = this.listError ?? (!this.demo && !runnerAlive()
+      const notice = (this.list.length ? this.listError : null) ?? (!this.demo && !runnerAlive()
         ? "The Quick Actions item is not in the status bar of this layout. Keys and bar buttons run actions only with it." : null);
       body = listView(this, t, notice);
     }

@@ -64,6 +64,7 @@ export function blank() {
 
 const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
 const str = (v) => (typeof v === "string" ? v : "");
+const okId = (id) => typeof id === "string" && /^[\w-]{1,64}$/.test(id);
 
 /** Fills the missing fields of an action from blank(). */
 export function normalize(a) {
@@ -72,7 +73,7 @@ export function normalize(a) {
   return {
     ...b,
     ...a,
-    id: typeof a.id === "string" && /^[a-z0-9-]{1,24}$/.test(a.id) ? a.id : b.id,
+    id: okId(a.id) ? a.id : b.id,
     name: str(a.name),
     icon: ICONS.includes(a.icon) ? a.icon : "zap",
     source: a.source === "file" ? "file" : "inline",
@@ -90,14 +91,26 @@ export async function ensureDir(dir) {
   try { await fs.mkdir(dir, { recursive: true }); } catch { /* it exists */ }
 }
 
-/** Reads the list: { list, text }. A broken file gives { list: null, error }. */
+/** Reads the list: { list, text, json }. A file that can't be used gives { list: null, error }: it is not an empty list. */
 export async function loadList() {
-  const text = await readTextFile(listPath());
-  if (text == null) return { list: [], text: null };
-  let json;
-  try { json = JSON.parse(text); } catch (e) { return { list: null, text, error: `quick-actions.json: ${e?.message ?? e}` }; }
-  const raw = Array.isArray(json?.actions) ? json.actions : [];
-  return { list: raw.map(normalize), text };
+  try {
+    const text = await readTextFile(listPath());
+    if (text == null) return { list: [], text, json: null };
+    const json = JSON.parse(text);
+    if (!Array.isArray(json?.actions)) throw new Error('it must be { "actions": [ … ] }');
+    const ids = new Set();
+    json.actions.forEach((a, i) => {
+      if (!isObj(a)) throw new Error(`action ${i + 1} must be { "name": …, "script": … }`);
+      const odd = ["name", "script", "file", "filter"].find((k) => a[k] != null && typeof a[k] !== "string");
+      if (odd) throw new Error(`"${odd}" of action ${i + 1} must be one text in quotes`);
+      if (a.id != null && !okId(a.id)) throw new Error(`the id "${a.id}" of action ${i + 1} may have only letters, digits, - and _`);
+      if (a.id != null && ids.has(a.id)) throw new Error(`two actions have the id "${a.id}"`);
+      ids.add(a.id);
+    });
+    return { list: json.actions.map(normalize), text, json };
+  } catch (e) {
+    return { list: null, error: `quick-actions.json can't be used: ${e?.message ?? e}. It is as you left it, in ${dataDir()}. Repair it, or move it away to start a new list.` };
+  }
 }
 
 /** Changes the list with `change(list) => list`, on the newest file. Returns the new list. */
@@ -107,7 +120,12 @@ export async function updateList(change) {
     const cur = await loadList();
     if (cur.list == null) throw new Error(cur.error);
     const list = change(cur.list.map((a) => ({ ...a })));
-    const text = `${JSON.stringify({ actions: list }, null, 2)}\n`;
+    // Only what changed is written: a value that a person wrote and this mod does not know stays in the file.
+    const actions = list.map((a) => {
+      const at = cur.list.findIndex((b) => b.id === a.id);
+      return at < 0 ? a : { ...cur.json.actions[at], ...Object.fromEntries(Object.entries(a).filter(([k, v]) => k === "id" || v !== cur.list[at][k])) };
+    });
+    const text = `${JSON.stringify({ ...cur.json, actions }, null, 2)}\n`;
     try {
       await writeTextFile(listPath(), text, cur.text);
       setShared(KEY.rev, Date.now());

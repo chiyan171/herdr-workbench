@@ -24,7 +24,7 @@ Preconditions:
 - **Create.** `node $V do quick-actions.new`, `node $V type "hello"`, `node $V key tab`, `node $V type 'echo HELLO {branch} >> ~/qa.txt'`, `node $V do quick-actions.save`, `node $V see "hello"`. `$Q` holds the action.
 - **Run.** `node $V key enter`, wait 2 s, `cat $WBV_DIR/home/qa.txt` says `HELLO main`. A tab named `hello` opened.
 - **After a restart.** `node $V restart`, `node $V do quick-actions.run-<id>` with the id from `$Q`. `qa.txt` has a second line.
-- **Damaged list.** Cut `$Q` in half, `node $V key alt-q`, `node $V see "quick-actions.json"`. The error is on screen and a save is refused, so the file stays as it was. Put the good file back afterwards.
+- **Damaged list.** Cut `$Q` in half, or write the actions as a bare `[…]`. `node $V key alt-q`, `node $V see "can't be read"`. The file, the reason and the way on are on screen, and a save is refused, so the file stays as it was. Put the good file back afterwards.
 - **Background.** Set `"where": "background"` on an action in `$Q` and run it by id. A second run while it works says `This action is already running.` The output is in `data/quick-actions/output/run-<id>.txt`. It goes on through `node $V restart`.
 - **Confirm and ask.** **Not driven yet** in an unchanged window: it needs an unlocked screen. Set `"confirm": true`, `node $V do quick-actions.run-<id>`, `node $V see "Run hello"`, `node $V key escape` (nothing ran), then again with `node $V key enter` (it ran).
 - **Stop a background action.** **Not driven yet**: the stop button needs a click.

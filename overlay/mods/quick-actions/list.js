@@ -103,17 +103,18 @@ function row(v, t, a, i, selected) {
 }
 
 function empty(v, t) {
+  const bad = v.listError;
   return v_flex().flex_1().items_center().justify_center().gap(14).p(30)
     .child(div().size(56).rounded(16).flex().items_center().justify_center().bg(U.tint(t.accent, "1f"))
       .child(svg(U.icon("actions")).size(26).text_color(t.accent)))
-    .child(v_flex().items_center().gap(4)
-      .child(div().text_size(15).font_semibold().child("No actions yet"))
-      .child(div().text_size(12).text_color(t.dim).child("Save a project command and run it in its own tab.")))
-    .child(h_flex().gap(8)
+    .child(v_flex().w_full().items_center().gap(4)
+      .child(div().text_size(15).font_semibold().child(bad ? "Your actions can't be read" : "No actions yet"))
+      .child(div().max_w_full().text_center().text_size(12).text_color(t.dim).child(bad ?? "Save a project command and run it in its own tab.")))
+    .when(!bad, (e) => e.child(h_flex().gap(8)
       .child(U.button(t, "qa-examples", "Add 2 examples", (cx) => v.addExamples(cx), {
         iconName: "file", tip: "Save the built-in Git status and DDEV project details commands",
       }))
-      .child(U.button(t, "qa-new-empty", "New action", (cx) => v.edit(cx, null), { kind: "primary", iconName: "plus" })));
+      .child(U.button(t, "qa-new-empty", "New action", (cx) => v.edit(cx, null), { kind: "primary", iconName: "plus" }))));
 }
 
 /** The line under the title: the target terminal. */
