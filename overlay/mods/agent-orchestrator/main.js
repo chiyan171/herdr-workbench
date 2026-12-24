@@ -13,7 +13,7 @@ import {
 } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { detectUnsentDraftHeuristic, draftState } from "./agent-draft.js";
-import { fileExists, findNodeBin, findToolBin, isWinPlatform, normSlash, pathBase, psQuote } from "./platform-runtime.js";
+import { fileExists, findNodeBin, findToolBin, isWinPlatform, normSlash, pathBase } from "./platform-runtime.js";
 import {
   buildLaunchArgv, deleteProfile, formatEnvText, isWholeProfilesStore, joinArgs, loadProfilesStore,
   parseEnvText, putBackProfile, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
@@ -26,7 +26,7 @@ import {
 } from "./queue-core.js";
 import {
   SH_COMPACT_STATE, decideCompactAction, detectTerminalAgent, findCompactPreset,
-  isAgentTerminal, isCompactCommandText, planCompactTransport,
+  isAgentTerminal, isCompactCommandText,
 } from "./compact-core.js";
 import { bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
@@ -137,7 +137,6 @@ function dialogSize(mode) {
 // waits for text the person starts meanwhile. 60s after their last key it types behind that text and sends both
 // (`draft_wait`). A send that is cut off before then is dropped by the core.
 const HC_SEND_TIMEOUT_MS = 55000;
-const HC_KEYS_TIMEOUT_MS = 15000;
 const UNSENT = { draft: "输入框里还有没发送的内容", unread: "没能读到它的屏幕", away: "终端里没有空闲的 Agent（已退出、正忙或在等确认）" };
 const unsent = (why) => ({ code: 1, stdout: "", stderr: `${UNSENT[why]}，没有发出`, held: true, away: why === "away" });
 
@@ -151,33 +150,15 @@ async function unsentText(addr, cx) {
   return sawBox && !detectUnsentDraftHeuristic("", r.stdout).hasDraft ? "" : why;
 }
 
-async function hcSendClean(addr, text, cx) {
+async function hcSendClean(addr, text, cx, states = "idle,done,none") {
   const why = await unsentText(addr, cx);
   if (why) return unsent(why);
   const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
-  const res = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/${MOD}/agent-send.mjs`, (await findToolBin("hc", at)) || "hc", String(HC_SEND_TIMEOUT_MS), "idle,done,none", addr, text], { timeout: HC_SEND_TIMEOUT_MS + 10000 });
+  const res = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/${MOD}/agent-send.mjs`, (await findToolBin("hc", at)) || "hc", String(HC_SEND_TIMEOUT_MS), states, addr, text], { timeout: HC_SEND_TIMEOUT_MS + 10000 });
   if (res.code === 0) return res;
   if (res.stderr.includes("status_mismatch")) return unsent("away");
   if (res.stderr.includes("agent_left")) return { ...res, stderr: "Agent 在发送时退出了，不确定它有没有收到，请先看它" };
   return res.stderr.includes('"timeout"') ? { ...res, stderr: `${HC_SEND_TIMEOUT_MS / 1000} 秒内没有发完，已停下，请先看它`, cut: true } : res;
-}
-
-function hcKeysClean(addr, keys) {
-  const keyList = Array.isArray(keys) ? keys.map(String) : [];
-  const plat = app()?.platform;
-  if (isWinPlatform(plat)) {
-    return (async () => {
-      const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: plat })) || "hc";
-      const quotedKeys = keyList.map((k) => psQuote(k)).join(" ");
-      const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} keys --json ${psQuote(addr)} ${quotedKeys}`;
-      return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: HC_KEYS_TIMEOUT_MS });
-    })();
-  }
-  return exec("env", [
-    "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
-    "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
-    "hc-keys", "keys", "--json", addr, ...keyList,
-  ], { timeout: HC_KEYS_TIMEOUT_MS });
 }
 
 async function hcGetJson(addr) {
@@ -596,71 +577,12 @@ export default class AgentOrchestrator extends View {
     }
   }
 
-  async deliverCompactCommand(addr, text, { pane = null, isRemote = false, interactive = true } = {}, cx) {
-    const plan = planCompactTransport({ text, hasPane: Boolean(pane), isRemote, interactive });
-    // hcSendClean() looks for a person's draft by itself. Keys and paste would land after it and send both.
-    if (plan.transport !== "hc-send") {
-      const why = await unsentText(addr, cx);
-      if (why) return { code: 1, stdout: "", stderr: `${UNSENT[why]}，压缩指令没有发出`, transport: plan.transport, held: true };
-    }
-    if (plan.transport === "send-key") {
-      try {
-        for (let i = 0; i < plan.keys.length; i++) {
-          const key = plan.keys[i];
-          if (i === plan.keys.length - 1 && key === "enter") {
-            await cx.sleep(plan.enterDelayMs);
-          }
-          run("terminal.send_key", { keys: key, terminal: addr });
-        }
-        return { code: 0, stdout: "", stderr: "", transport: "send-key" };
-      } catch {
-        const res = await hcKeysClean(addr, plan.keys);
-        return { ...res, transport: "hc-keys" };
-      }
-    }
-    if (plan.transport === "hc-keys") {
-      const res = await hcKeysClean(addr, plan.keys);
-      return { ...res, transport: "hc-keys" };
-    }
-    if (plan.transport === "paste-enter") {
-      let prevClip;
-      try {
-        prevClip = typeof cx?.read_from_clipboard === "function" ? cx.read_from_clipboard() : undefined;
-      } catch {
-        prevClip = undefined;
-      }
-      try {
-        cx.write_to_clipboard(plan.text);
-        const sp = (spaces() ?? []).find((s) => (s.tabs ?? []).some((tb) => tb.id === pane.tab));
-        if (sp && !sp.active && sp.id) {
-          run("space.select", { id: sp.id });
-          await cx.sleep(60);
-        }
-        const activeTabId = (sp?.tabs ?? []).find((tb) => tb.active)?.id;
-        if (pane.tab && pane.tab !== activeTabId) {
-          run("tab.select", { id: pane.tab });
-          await cx.sleep(60);
-        }
-        if (pane.pane) {
-          run("pane.focus", { pane: pane.pane });
-          await cx.sleep(40);
-        }
-        run("terminal.paste");
-        await cx.sleep(plan.gapMs);
-        run("terminal.send_key", { keys: "enter", terminal: addr });
-        await cx.sleep(plan.restoreDelayMs);
-        return { code: 0, stdout: "", stderr: "", transport: "paste-enter" };
-      } catch {
-        const res = await hcSendClean(addr, plan.text, cx);
-        return { ...res, transport: "hc-send" };
-      } finally {
-        if (typeof prevClip === "string" && typeof cx?.write_to_clipboard === "function") {
-          try { cx.write_to_clipboard(prevClip); } catch {}
-        }
-      }
-    }
-    const res = await hcSendClean(addr, plan.text, cx);
-    return { ...res, transport: "hc-send" };
+  /**
+   * Sends the command to the agent in one piece. Typed key by key it opens the agent's command menu, and Enter takes what is
+   * highlighted at that moment: OpenCode ran /copy instead. An agent whose last turn failed can be asked again.
+   */
+  sendCompact(addr, text, cx) {
+    return hcSendClean(addr, text, cx, "idle,done,error,none");
   }
 
   executeCompactOp(op, cx) {
@@ -759,16 +681,11 @@ export default class AgentOrchestrator extends View {
         this.publishCompactState();
         cx.notify();
         try {
-          const sendRes = await this.deliverCompactCommand(
-            addr,
-            decision.text,
-            { pane, isRemote: addr.includes("/"), interactive: true },
-            cx,
-          );
+          const sendRes = await this.sendCompact(addr, decision.text, cx);
           if (sendRes.code === 0) {
             notify({ title: "已发送压缩指令", body: `${addr}: ${decision.text}`, level: "info", timeout: 2200 });
           } else {
-            const rawErr = (sendRes.stderr || sendRes.stdout || `${sendRes.transport || "hc send"} exit ${sendRes.code}`).trim();
+            const rawErr = (sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim();
             const isDraft = /draft|unsent|input|typing|not empty|没发送的内容/i.test(rawErr);
             const isBusy = /busy|working|blocked|approval|waiting/i.test(rawErr);
             const body = isDraft
@@ -822,21 +739,10 @@ export default class AgentOrchestrator extends View {
           requeueInFlight(this.queueStore, addr);
           return;
         }
-        // Queued bare compact commands use fast zero-focus-steal delivery (interactive: false);
-        // queued CJK focus compacts & normal prompts stay on hcSendClean (WITHOUT --force so hc rejects blocked & respects draft_wait).
-        // Strip HC_TERMINAL_ID/HC_SCOPE/HC_TERMINAL_SOCKET so herdr-core never tags user-initiated UI sends as <hc from="...">.
-        let sendRes;
-        if (isCompactCommandText(item.text)) {
-          const pane = (panes() ?? []).find((p) => String(p?.terminal ?? "") === addr) ?? null;
-          sendRes = await this.deliverCompactCommand(
-            addr,
-            item.text,
-            { pane, isRemote: addr.includes("/"), interactive: false },
-            cx,
-          );
-        } else {
-          sendRes = await hcSendClean(addr, item.text, cx).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e), cut: true }));
-        }
+        // WITHOUT --force, so hc rejects a blocked agent and respects draft_wait.
+        const isCompact = isCompactCommandText(item.text);
+        const sendRes = await (isCompact ? this.sendCompact(addr, item.text, cx) : hcSendClean(addr, item.text, cx))
+          .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e), cut: true }));
         // It was not sent and can wait. That also goes for one that was held up, because the person typed, and then cut off, if there is no new turn.
         if (sendRes.held || sendRes.cut && await hcGetJson(addr).then((r) => JSON.parse(r.stdout).turn === info?.turn).catch(() => false)) {
           requeueInFlight(this.queueStore, addr);
@@ -845,7 +751,7 @@ export default class AgentOrchestrator extends View {
           if (sendRes.away && entry) Object.assign(entry, { idleSince: Date.now() + 10000, waiting: `${UNSENT.away}，它回来后会自动投递` });
           return;
         }
-        if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `${sendRes.transport || "hc send"} exit ${sendRes.code}`).trim());
+        if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim());
         finishInFlight(this.queueStore, addr, true);
         notify({ title: "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
       } catch (e) {

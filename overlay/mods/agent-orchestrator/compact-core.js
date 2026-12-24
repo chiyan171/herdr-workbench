@@ -78,7 +78,6 @@ const AGENT_ALIASES = {
 };
 
 const COMPACT_CMD_RE = /^\/(?:compact|compress)(?:\s+[\s\S]*)?$/i;
-const BARE_SLASH_CMD_RE = /^\/[a-z]+$/i;
 
 export function normalizeAgentKey(raw) {
   if (typeof raw !== "string") return "";
@@ -140,42 +139,6 @@ export function resolveCompactCommand(agentKey, focusNote = "") {
 export function isCompactCommandText(text) {
   if (typeof text !== "string") return false;
   return COMPACT_CMD_RE.test(text.trim());
-}
-
-/**
- * Pure transport planner for Agent Compact delivery.
- * - Bare slash commands (`/compact`, `/compress`) avoid clipboard & focus stealing:
- *   attached pane -> native `terminal.send_key`; headless -> `hc keys`.
- * - Commands with focus arguments use native `terminal.paste` + Enter when interactive
- *   on an attached pane (with clipboard save/restore), or fall back to `hc send` when
- *   headless or background-queued so background drains never steal focus or clipboard.
- */
-export function planCompactTransport({
-  text = "",
-  hasPane = false,
-  isRemote = false,
-  interactive = true,
-} = {}) {
-  const trimmed = String(text ?? "").trim();
-  if (!trimmed) {
-    return { transport: "hc-send", text: "" };
-  }
-  if (BARE_SLASH_CMD_RE.test(trimmed)) {
-    const keys = [...trimmed.toLowerCase(), "enter"];
-    if (hasPane) {
-      return { transport: "send-key", keys, enterDelayMs: isRemote ? 50 : 20 };
-    }
-    return { transport: "hc-keys", keys };
-  }
-  if (interactive && hasPane) {
-    return {
-      transport: "paste-enter",
-      text: trimmed,
-      gapMs: isRemote ? 120 : 60,
-      restoreDelayMs: 60,
-    };
-  }
-  return { transport: "hc-send", text: trimmed };
 }
 
 /**

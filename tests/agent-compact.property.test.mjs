@@ -17,7 +17,6 @@ import {
   isCompactCommandText,
   isShellKey,
   normalizeAgentKey,
-  planCompactTransport,
   resolveCompactCommand,
 } from "../overlay/mods/agent-orchestrator/compact-core.js";
 import {
@@ -394,6 +393,7 @@ test("AC6: executeCompactOp survives a send the person holds up by typing on mac
                       state: "live",
                       status: { app: "antigravity", state: "idle" },
                       foreground: { name: "agy" },
+                      turn: s.execCalls.some((c) => c.args.includes("t158") && c.args.some((a) => /agent-send/.test(a))) ? 10 : 9,
                     }),
                     stderr: "",
                   };
@@ -404,7 +404,7 @@ test("AC6: executeCompactOp survives a send the person holds up by typing on mac
                   if (timeoutMs < s.simulatedSendMs) {
                     return { code: 1, stdout: "", stderr: '{"error":{"kind":"timeout"}}' };
                   }
-                  return { code: 0, stdout: '{"started":false,"status":"idle","turn":9}', stderr: "" };
+                  return { code: 0, stdout: '{"started":true,"status":"idle","turn":9}', stderr: "" };
                 }
                 return { code: 0, stdout: "", stderr: "" };
               };
@@ -478,42 +478,7 @@ test("AC6: executeCompactOp survives a send the person holds up by typing on mac
   assert.ok(stdout.includes("AC6_OK"));
 });
 
-test("AC7: planCompactTransport branches, native compact transports (send-key / hc-keys / paste-enter / background), and pane-names Codex supportsFocus", async () => {
-  // 1. Pure planner coverage: all 4 transports, local vs remote, interactive vs background, empty text.
-  assert.deepEqual(
-    planCompactTransport({ text: "/compact", hasPane: true, isRemote: false, interactive: true }),
-    { transport: "send-key", keys: ["/", "c", "o", "m", "p", "a", "c", "t", "enter"], enterDelayMs: 20 },
-  );
-  assert.deepEqual(
-    planCompactTransport({ text: "  /COMPRESS  ", hasPane: true, isRemote: true, interactive: false }),
-    { transport: "send-key", keys: ["/", "c", "o", "m", "p", "r", "e", "s", "s", "enter"], enterDelayMs: 50 },
-  );
-  assert.deepEqual(
-    planCompactTransport({ text: "/compact", hasPane: false, isRemote: false, interactive: true }),
-    { transport: "hc-keys", keys: ["/", "c", "o", "m", "p", "a", "c", "t", "enter"] },
-  );
-  assert.deepEqual(
-    planCompactTransport({ text: "/compact 保留代码改动", hasPane: true, isRemote: false, interactive: true }),
-    { transport: "paste-enter", text: "/compact 保留代码改动", gapMs: 60, restoreDelayMs: 60 },
-  );
-  assert.deepEqual(
-    planCompactTransport({ text: "/compact keep tests", hasPane: true, isRemote: true, interactive: true }),
-    { transport: "paste-enter", text: "/compact keep tests", gapMs: 120, restoreDelayMs: 60 },
-  );
-  assert.deepEqual(
-    planCompactTransport({ text: "/compact 保留代码改动", hasPane: true, isRemote: false, interactive: false }),
-    { transport: "hc-send", text: "/compact 保留代码改动" },
-  );
-  assert.deepEqual(
-    planCompactTransport({ text: "/compact 保留代码改动", hasPane: false, isRemote: false, interactive: true }),
-    { transport: "hc-send", text: "/compact 保留代码改动" },
-  );
-  assert.deepEqual(
-    planCompactTransport({ text: "   ", hasPane: true, isRemote: false, interactive: true }),
-    { transport: "hc-send", text: "" },
-  );
-
-  // 2. Runtime behavior of executeCompactOp & deliverQueuedItem across transports + fallbacks.
+test("AC7: a compact goes to the agent in one piece, whatever is on show", async () => {
   const aoMainHref = new URL("../overlay/mods/agent-orchestrator/main.js", import.meta.url).href;
   const pnMainHref = new URL("../overlay/mods/pane-names/main.js", import.meta.url).href;
   const driver = `
@@ -531,8 +496,7 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
       notifications: [],
       overlays: [],
       sharedMap: new Map(),
-      failSendKey: false,
-      failPaste: false,
+      agent: null,
       spaces: [{ id: "sp1", active: true, folder: "/tmp", tabs: [{ id: "tb1", active: true }, { id: "tb2", active: false }] }],
       terminals: [{ address: "t158", state: "live", status: { app: "antigravity", state: "idle" }, program: { key: "antigravity", agent: true, shell: false } }],
       panes: [{ pane: "p1", tab: "tb1", focused: true, terminal: "t158", status: "idle", program: { key: "antigravity", agent: true, shell: false } }],
@@ -581,8 +545,6 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
               export const run = (cmd, args) => {
                 const s = S();
                 s.runCalls.push({ cmd, args });
-                if (cmd === "terminal.send_key" && s.failSendKey) throw new Error("send_key unavailable");
-                if (cmd === "terminal.paste" && s.failPaste) throw new Error("paste unavailable");
               };
               export const nextCommand = () => new Promise(() => {});
               export const keys = () => [];
@@ -600,7 +562,7 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
               export const notify = (n) => S().notifications.push(n);
               export const readTextFile = async () => null;
               export const writeTextFile = async () => null;
-              export const hc = async () => ({ code: 0, stdout: "> ", stderr: "" });
+              export const hc = async () => ({ code: 0, stdout: S().agent.sent ? S().agent.after : "> ", stderr: "" });
               export const exec = async (cmd, args = [], opts = {}) => {
                 const s = S();
                 s.execCalls.push({ cmd, args, opts });
@@ -614,11 +576,15 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
                     stdout: JSON.stringify({
                       address: "t158",
                       state: "live",
-                      status: { app: "antigravity", state: "idle" },
                       foreground: { name: "agy" },
+                      ...s.agent.look(),
                     }),
                     stderr: "",
                   };
+                }
+                if (joined.includes("agent-send.mjs")) {
+                  s.agent.sent = true;
+                  return { code: 0, stdout: JSON.stringify({ started: s.agent.runs, status: "idle", turn: 3 }), stderr: "" };
                 }
                 return { code: 0, stdout: "{}", stderr: "" };
               };
@@ -651,156 +617,64 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
     mod.init({}, cx);
     captureSpawns = true;
 
-    const resetTrace = () => {
-      state.runCalls.length = 0;
-      state.sleepCalls.length = 0;
-      state.execCalls.length = 0;
-      state.notifications.length = 0;
+    // An agent that works on the command for three looks, then has one more turn; one that does not run it stays as it was.
+    const agent = (after, { runs = true, status = { app: "antigravity", state: "idle" }, was = "idle" } = {}) => {
+      let looks = 0;
+      state.agent = {
+        after, runs, sent: false,
+        look() {
+          if (!this.sent) return { status: was && { app: "antigravity", state: was }, turn: 3 };
+          if (runs && ++looks <= 3) return { status: { app: "antigravity", state: "working" }, turn: 3 };
+          return { status, turn: runs ? 4 : 3 };
+        },
+      };
+      for (const list of [state.runCalls, state.sleepCalls, state.execCalls, state.notifications, state.clipboardWrites]) list.length = 0;
       state.clipboardReads = 0;
-      state.clipboardWrites.length = 0;
-      state.failSendKey = false;
-      state.failPaste = false;
     };
+    const sends = () => state.execCalls.filter((c) => c.args.some((x) => /agent-send\.mjs/.test(x))).map((c) => c.args.slice(-2));
+    const inOnePiece = (text) => {
+      assert.deepEqual(sends(), [["t158", text]]);
+      assert.deepEqual(state.runCalls, [], "no key, paste, tab or focus change");
+      assert.equal(state.clipboardReads + state.clipboardWrites.length, 0, "the clipboard is the person's");
+    };
+    const compact = async (op = {}) => { mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "default", ...op }, cx); await Promise.all(pending.splice(0)); return state.notifications.map((n) => n.title); };
+    const attached = state.panes, focus = "/compact 保留当前代码改动、关键决策、未完成事项与验证结论";
 
-    // Case 1: Default /compact with attached pane -> terminal.send_key, zero clipboard, zero focus, zero hc send/keys.
-    resetTrace();
-    state.clipboard = "keep-my-clipboard";
-    state.panes = [{ pane: "p1", tab: "tb2", focused: false, terminal: "t158", status: "idle", program: { key: "antigravity", agent: true, shell: false } }];
-    mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "default" }, cx);
-    await Promise.all(pending.splice(0));
-    assert.deepEqual(
-      state.runCalls,
-      ["/", "c", "o", "m", "p", "a", "c", "t", "enter"].map((keys) => ({ cmd: "terminal.send_key", args: { keys, terminal: "t158" } })),
-    );
-    assert.deepEqual(state.sleepCalls, [4000, 20], "4000 is the limit on reading the input box");
-    assert.equal(state.clipboardReads, 0, "default /compact must not read clipboard");
-    assert.deepEqual(state.clipboardWrites, [], "default /compact must not write clipboard");
-    assert.equal(state.clipboard, "keep-my-clipboard");
-    assert.equal(
-      state.execCalls.some((c) => {
-        const j = [c.cmd, ...c.args].join(" ");
-        return j.includes(" send ") || j.includes(" keys ");
-      }),
-      false,
-      "default /compact with pane must not spawn hc send or hc keys",
-    );
-    assert.equal(state.notifications.at(-1)?.title, "已发送压缩指令");
+    for (const platform of ["macos", "windows"]) {
+      for (const panes of [attached, []]) {
+        Object.assign(state, { platform, panes });
+        agent("Conversation compacted");
+        assert.deepEqual(await compact(), ["已发送压缩指令"]);
+        inOnePiece("/compact");
+        agent("Conversation compacted");
+        await compact({ preset: "code" });
+        inOnePiece(focus);
+      }
+    }
+    Object.assign(state, { platform: "macos", panes: attached });
 
-    // Case 2a: Default /compact headless (macOS) -> hc keys --json, zero clipboard, zero send_key.
-    resetTrace();
-    state.platform = "macos";
-    state.panes = [];
-    mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "default" }, cx);
-    await Promise.all(pending.splice(0));
-    assert.deepEqual(state.runCalls, []);
-    assert.equal(state.clipboardReads, 0);
-    assert.deepEqual(state.clipboardWrites, []);
-    const macKeysCall = state.execCalls.find((c) => [c.cmd, ...c.args].join(" ").includes("keys --json"));
-    assert.ok(macKeysCall, "headless macOS /compact must invoke hc keys --json");
-    assert.equal(macKeysCall.cmd, "env");
-    assert.equal(macKeysCall.opts?.timeout, 15000);
-    assert.deepEqual(macKeysCall.args.slice(-12), ["keys", "--json", "t158", "/", "c", "o", "m", "p", "a", "c", "t", "enter"]);
-    assert.equal(state.notifications.at(-1)?.title, "已发送压缩指令");
+    // An agent whose last turn failed waits for input like any other.
+    agent("Conversation compacted", { was: "error" });
+    assert.deepEqual(await compact(), ["已发送压缩指令"]);
+    assert.ok(state.execCalls.some((c) => c.args.some((x) => /(^|,)error(,|$)/.test(x))));
 
-    // Case 2b: Default /compact headless (Windows) -> powershell hc keys --json, zero clipboard.
-    resetTrace();
-    state.platform = "windows";
-    state.panes = [];
-    mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "default" }, cx);
-    await Promise.all(pending.splice(0));
-    assert.deepEqual(state.runCalls, []);
-    assert.equal(state.clipboardReads, 0);
-    assert.deepEqual(state.clipboardWrites, []);
-    const winKeysCall = state.execCalls.find((c) => c.cmd === "powershell.exe" && c.args.join(" ").includes("keys --json"));
-    assert.ok(winKeysCall, "headless Windows /compact must invoke powershell hc keys --json");
-    assert.equal(winKeysCall.opts?.timeout, 15000);
-    assert.ok(winKeysCall.args.join(" ").includes("Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET"));
-    assert.ok(winKeysCall.args.join(" ").includes("'enter'"));
-    assert.equal(state.notifications.at(-1)?.title, "已发送压缩指令");
+    // From the queue it goes the same way.
+    for (const text of ["/compact", focus]) {
+      agent("Conversation compacted");
+      const item = { id: "q1", text };
+      mod.queueStore.byTerminal.t158 = { items: [], inFlight: true, inFlightItem: item, paused: false };
+      mod.deliverQueuedItem("t158", item, cx);
+      while (pending.length) await Promise.all(pending.splice(0));
+      inOnePiece(text);
+      assert.deepEqual(state.notifications.map((n) => n.title), ["Prompt Queue 已自动投递"]);
+    }
 
-    // Case 3: Interactive focus preset with attached unfocused pane on inactive tab -> paste-enter + clipboard restore.
-    resetTrace();
-    state.platform = "macos";
-    state.clipboard = "original-clip-text";
-    state.panes = [{ pane: "p1", tab: "tb2", focused: false, terminal: "t158", status: "idle", program: { key: "antigravity", agent: true, shell: false } }];
-    mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "code" }, cx);
-    await Promise.all(pending.splice(0));
-    assert.equal(state.clipboardReads, 1);
-    assert.deepEqual(state.clipboardWrites, [
-      "/compact 保留当前代码改动、关键决策、未完成事项与验证结论",
-      "original-clip-text",
-    ]);
-    assert.equal(state.clipboard, "original-clip-text", "clipboard must be restored after paste-enter");
-    assert.deepEqual(state.runCalls, [
-      { cmd: "tab.select", args: { id: "tb2" } },
-      { cmd: "pane.focus", args: { pane: "p1" } },
-      { cmd: "terminal.paste", args: undefined },
-      { cmd: "terminal.send_key", args: { keys: "enter", terminal: "t158" } },
-    ]);
-    assert.deepEqual(state.sleepCalls, [4000, 60, 40, 60, 60]);
-    assert.equal(
-      state.execCalls.some((c) => [c.cmd, ...c.args].join(" ").includes("agent-send.mjs")),
-      false,
-      "interactive focus preset with pane should not spawn hc send on success",
-    );
-    assert.equal(state.notifications.at(-1)?.title, "已发送压缩指令");
-
-    // Case 4: Graceful fallbacks (send-key error -> hc-keys; paste-enter error -> hc-send + clipboard still restored).
-    resetTrace();
-    state.failSendKey = true;
-    mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "default" }, cx);
-    await Promise.all(pending.splice(0));
-    assert.ok(state.execCalls.some((c) => [c.cmd, ...c.args].join(" ").includes("keys --json")), "send-key failure must fall back to hc keys");
-
-    resetTrace();
-    state.clipboard = "preserve-on-error";
-    state.failPaste = true;
-    mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "code" }, cx);
-    await Promise.all(pending.splice(0));
-    assert.ok(state.execCalls.some((c) => [c.cmd, ...c.args].join(" ").includes("agent-send.mjs")), "paste-enter failure must fall back to hc send");
-    assert.equal(state.clipboard, "preserve-on-error", "clipboard must still restore when paste-enter falls back");
-
-    // Case 5: Background queue delivery uses send-key for bare /compact (zero focus steal) and hc-send for CJK focus.
-    resetTrace();
-    state.clipboard = "bg-clip";
-    mod.queueStore.byTerminal.t158 = { items: [], inFlight: true, inFlightItem: { id: "q1", text: "/compact" }, paused: false };
-    mod.deliverQueuedItem("t158", { id: "q1", text: "/compact" }, cx);
-    await Promise.all(pending.splice(0));
-    assert.deepEqual(
-      state.runCalls,
-      ["/", "c", "o", "m", "p", "a", "c", "t", "enter"].map((keys) => ({ cmd: "terminal.send_key", args: { keys, terminal: "t158" } })),
-    );
-    assert.equal(state.clipboardReads, 0);
-    assert.deepEqual(state.clipboardWrites, []);
-
-    resetTrace();
-    state.clipboard = "bg-clip";
-    mod.queueStore.byTerminal.t158 = { items: [], inFlight: true, inFlightItem: { id: "q2", text: "/compact 保留要点" }, paused: false };
-    mod.deliverQueuedItem("t158", { id: "q2", text: "/compact 保留要点" }, cx);
-    await Promise.all(pending.splice(0));
-    assert.deepEqual(state.runCalls, [], "background queued focus compact must not steal focus or paste");
-    assert.equal(state.clipboardReads, 0);
-    assert.deepEqual(state.clipboardWrites, []);
-    assert.ok(state.execCalls.some((c) => [c.cmd, ...c.args].join(" ").includes("agent-send.mjs")));
-
-    // Case 6: compact-active (omitted op.terminal) must resolve focused().terminal, NOT stale terminals()[0].
-    resetTrace();
-    state.terminals = [
-      { address: "t001", state: "live", status: "idle", program: { key: "claude", agent: true, shell: false } },
-      { address: "t158", state: "live", status: "idle", program: { key: "antigravity", agent: true, shell: false } },
-    ];
-    state.panes = [
-      { pane: "p0", tab: "tb1", focused: false, terminal: "t001", status: "idle", program: { key: "claude", agent: true, shell: false } },
-      { pane: "p2", tab: "tb2", focused: true, terminal: "t158", status: "idle", program: { key: "antigravity", agent: true, shell: false } },
-    ];
+    // The shortcut names no terminal: it is the focused one, not the first.
+    agent("Conversation compacted");
+    state.terminals = ["t001", "t158"].map((address) => ({ address, state: "live", status: "idle", program: { key: "antigravity", agent: true, shell: false } }));
     state.focused = { space: "sp1", tab: "tb2", pane: "p2", terminal: "t158", cwd: "/tmp" };
-    mod.executeCompactOp({ kind: "compact", preset: "default" }, cx);
-    await Promise.all(pending.splice(0));
-    assert.deepEqual(
-      state.runCalls,
-      ["/", "c", "o", "m", "p", "a", "c", "t", "enter"].map((keys) => ({ cmd: "terminal.send_key", args: { keys, terminal: "t158" } })),
-      "compact-active must target focused().terminal (t158), not terminals()[0] (t001)",
-    );
+    await compact({ terminal: undefined });
+    inOnePiece("/compact");
 
     // Case 7: pane-names openCompactMenu marks Codex variants as supportsFocus: false (matching compact-core).
     const paneView = new Pane();
