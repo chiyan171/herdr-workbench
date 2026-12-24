@@ -28,6 +28,12 @@
       "words": "url browser website"
     },
     {
+      "title": "Editor: Ask Agent",
+      "command": "file-editor.ask-agent",
+      "group": "Editor",
+      "words": "send page document selection claude codex"
+    },
+    {
       "title": "Editor: Toggle Line Wrap",
       "command": "file-editor.wrap",
       "group": "Editor",

@@ -65,7 +65,16 @@ export const SHARED_MIRRORS = [
       "overlay/mods/docview/link-router.js",
       "overlay/mods/editor-links/link-router.js",
       "overlay/mods/git-panel/link-router.js",
+      "overlay/mods/spaces-sidebar/link-router.js",
       "overlay/mods/web-viewer/link-router.js",
+    ],
+  },
+  {
+    name: "port-tunnel.js",
+    source: "overlay/mods/web-viewer/port-tunnel.js",
+    mirrors: [
+      "overlay/mods/editor-links/port-tunnel.js",
+      "overlay/mods/spaces-sidebar/port-tunnel.js",
     ],
   },
   {
@@ -162,11 +171,13 @@ export const SHARED_MIRRORS = [
       "overlay/mods/git-panel/platform-runtime.js",
       "overlay/mods/go-to-file/platform-runtime.js",
       "overlay/mods/pane-names/platform-runtime.js",
+      "overlay/mods/powertools-settings/platform-runtime.js",
       "overlay/mods/project-search/platform-runtime.js",
       "overlay/mods/prompt-manager/platform-runtime.js",
       "overlay/mods/scheduler/platform-runtime.js",
       "overlay/mods/session-manager/platform-runtime.js",
       "overlay/mods/spaces-sidebar/platform-runtime.js",
+      "overlay/mods/web-viewer/platform-runtime.js",
     ],
   },
   {

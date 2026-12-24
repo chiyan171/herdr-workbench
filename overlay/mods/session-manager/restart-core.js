@@ -387,6 +387,11 @@ function exitText(screen, fgArgv) {
   return lines.join("\n");
 }
 
+/** The resume command the agent printed as it ended, or null. After /clear or /new it names another session than the launch did. */
+export function printedResume({ agent = "", fgArgv = [], screen = "" } = {}) {
+  return parseResumeFromScreen(exitText(screen, fgArgv), agent);
+}
+
 /**
  * What to start once the agent has ended: { mode: "resume", sessionId }, { mode: "fresh" }, or null when that is not known.
  * Claude, Codex, OpenCode, agy and Pi print a resume command exactly when there is a conversation to resume. `asked`: it
@@ -394,7 +399,7 @@ function exitText(screen, fgArgv) {
  */
 export function sessionAfterExit({ agent = "", fgArgv = [], screen = "", asked = false, recorded = "" } = {}) {
   const said = exitText(screen, fgArgv);
-  const sessionId = parseResumeFromScreen(said, agent)?.sessionId || (asked ? "" : recorded);
+  const sessionId = printedResume({ agent, fgArgv, screen })?.sessionId || (asked ? "" : recorded);
   if (sessionId) return { mode: "resume", sessionId };
   if (!asked || parseSessionFromArgv(fgArgv)?.sessionId) return null;
   const last = said.split("\n").filter((l) => l.trim()).slice(-8).join("\n");

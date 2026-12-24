@@ -6,6 +6,8 @@ import { isAgentTerminal } from "./compact-core.js";
 
 export const DEFAULT_SETTLE_MS = 800;
 export const DEFAULT_RESTART_HOLD_TTL_MS = 120000;
+export const GONE_SETTLE_MS = 5000;
+export const GONE_KEEP_DAYS = 30;
 
 export function createQueueStore() {
   return { v: 1, byTerminal: {} };
@@ -84,6 +86,9 @@ export function normalizeQueueStore(raw, now = Date.now()) {
         lastStatus: "",
         idleSince: null,
         lastError,
+        title: typeof entry.title === "string" ? entry.title : "",
+        created: Number(entry.created) || null,
+        goneAt: Number(entry.goneAt) || null,
       };
     }
   }
@@ -170,6 +175,14 @@ export function removeItem(store, addr, itemId) {
   return entry.items.length !== before;
 }
 
+/** False when the item is not in the queue any more: it is on its way, sent or deleted. */
+export function editItem(store, addr, itemId, text) {
+  const item = store.byTerminal[addr]?.items.find((x) => x.id === itemId), clean = String(text ?? "").trim();
+  if (!item || !clean) return false;
+  item.text = clean;
+  return true;
+}
+
 export function moveItem(store, addr, itemId, delta) {
   const entry = store.byTerminal[addr];
   if (!entry) return false;
@@ -194,6 +207,15 @@ export function putBackItems(store, addr, items, at) {
   ensureEntry(store, addr).items.splice(at, 0, ...items);
 }
 
+/** Gives everything a terminal's queue holds to another terminal, behind what is there. */
+export function moveQueue(store, from, to) {
+  const items = store.byTerminal[from]?.items;
+  if (!items?.length || !to || from === to || store.byTerminal[from].inFlight) return false;
+  ensureEntry(store, to).items.push(...items);
+  delete store.byTerminal[from];
+  return true;
+}
+
 export function setPaused(store, addr, paused, now = Date.now()) {
   const entry = ensureEntry(store, addr);
   if (!paused && isLockActive(entry.restartHold, now)) {
@@ -214,7 +236,7 @@ export function setPaused(store, addr, paused, now = Date.now()) {
  * Freeze a terminal's Prompt Queue before starting an in-place session restart.
  * - Rejects if an item is currently `inFlight` (caller must wait/abort to avoid split-brain delivery).
  * - Rejects if already held by a different active token.
- * - Shields the queue from `pruneClosedTerminals()` while held.
+ * - Shields the queue from `trackGoneTerminals()` while held.
  */
 export function holdQueueForRestart(store, addr, token, now = Date.now(), ttlMs = DEFAULT_RESTART_HOLD_TTL_MS) {
   if (!addr || !token) return { ok: false, code: "invalid-args" };
@@ -276,7 +298,7 @@ export function releaseQueueRestartHold(store, addr, token, { sameSession = fals
       dest.lastError = entry.lastError || dest.lastError;
       dest.idleSince = null;
     } else {
-      store.byTerminal[newAddr] = { ...entry };
+      store.byTerminal[newAddr] = { ...entry, created: null, editing: null };
     }
     delete store.byTerminal[addr];
     targetAddr = newAddr;
@@ -331,30 +353,37 @@ export function canDrainTerminal(store, addr, liveTerminal, now = Date.now(), se
   const entry = store?.byTerminal?.[addr];
   if (!entry) return false;
   if (entry.paused || entry.inFlight || entry.items.length === 0) return false;
+  if (entry.editing === entry.items[0].id) return false; // the person is changing it
   if (isLockActive(entry.restartHold, now) || hasActiveRestartLock(restartLocks, addr, now)) return false;
   if (!isTerminalReady(liveTerminal)) return false;
   if (entry.idleSince == null) return false;
   return (now - entry.idleSince) >= settleMs;
 }
 
-// Atomically pops the head item, persists `inFlightItem` for crash recovery, and resets idleSince.
 export function claimNextItem(store, addr, now = Date.now()) {
   const entry = store?.byTerminal?.[addr];
-  if (!entry || entry.inFlight || entry.paused || isLockActive(entry.restartHold, now) || !entry.items.length) return null;
-  const item = entry.items.shift();
+  return entry && !entry.paused ? claimItem(store, addr, entry.items[0]?.id, now) : null;
+}
+
+// Atomically takes an item, also out of a paused queue, persists `inFlightItem` for crash recovery, and resets idleSince.
+export function claimItem(store, addr, itemId, now = Date.now()) {
+  const entry = store?.byTerminal?.[addr];
+  const at = entry?.items.findIndex((x) => x.id === itemId) ?? -1;
+  if (at < 0 || entry.inFlight || isLockActive(entry.restartHold, now)) return null;
+  const [item] = entry.items.splice(at, 1);
   entry.inFlight = true;
-  entry.inFlightItem = { ...item, dispatchedAt: now };
+  entry.inFlightItem = { ...item, dispatchedAt: now, at };
   entry.idleSince = null;
   entry.lastError = null;
   return item;
 }
 
-/** Takes a claimed item that was not sent back to the head, to go out later by itself. */
+/** Takes a claimed item that was not sent back to its place, to go out later by itself. */
 export function requeueInFlight(store, addr) {
   const entry = store?.byTerminal?.[addr];
   if (!entry?.inFlightItem) return;
-  const { dispatchedAt: _at, ...item } = entry.inFlightItem;
-  entry.items.unshift(item);
+  const { dispatchedAt: _when, at, ...item } = entry.inFlightItem;
+  entry.items.splice(at ?? 0, 0, item);
   entry.inFlight = false;
   entry.inFlightItem = null;
   entry.idleSince = null;
@@ -370,7 +399,7 @@ export function finishInFlight(store, addr, ok, err = null, itemToRequeue = null
   if (!ok) {
     const restore = itemToRequeue || prevItem;
     if (restore && !entry.items.some((x) => x.id === restore.id)) {
-      entry.items.unshift(restore);
+      entry.items.splice(prevItem?.at ?? 0, 0, restore);
     }
     entry.paused = true;
     entry.lastError = String(err || "Delivery failed");
@@ -379,17 +408,59 @@ export function finishInFlight(store, addr, ok, err = null, itemToRequeue = null
   }
 }
 
-export function pruneClosedTerminals(store, liveAddresses, now = Date.now()) {
-  const liveSet = liveAddresses instanceof Set ? liveAddresses : new Set(liveAddresses ?? []);
-  let pruned = 0;
-  for (const addr of Object.keys(store.byTerminal)) {
-    const entry = store.byTerminal[addr];
-    if (!liveSet.has(addr) && !entry.inFlight && !isLockActive(entry.restartHold, now)) {
-      delete store.byTerminal[addr];
-      pruned++;
+/**
+ * Keeps the queue of a terminal that is not in the list any more, paused: nothing goes out by itself when it comes back.
+ * `live` is a Map of address to terminal. `layouts` is machines(), which tells a machine that is away from a closed terminal.
+ * A closed terminal's queue goes GONE_KEEP_DAYS later. Returns whether anything changed, and the queues whose terminal was closed just now.
+ */
+export function trackGoneTerminals(store, live, layouts, now = Date.now()) {
+  let changed = false;
+  const closed = [];
+  for (const addr in store.byTerminal) {
+    const entry = store.byTerminal[addr], term = live.get(addr);
+    if (term) {
+      entry.title = term.title || "";
+      // A restarted core gives a terminal back under its old address and time. Another time is another terminal.
+      const created = term.created_ms || entry.created;
+      if (created === entry.created && !entry.missingSince && !entry.goneAt) continue;
+      if (entry.created && created !== entry.created && entry.items.length) {
+        entry.paused = true;
+        entry.lastError = "这个终端已经不是排队时的那个，队列已暂停，确认后点「恢复队列」";
+      }
+      Object.assign(entry, { created, missingSince: null, gone: "", goneAt: null });
+      changed = true;
+      continue;
     }
+    const slash = addr.lastIndexOf("/"), machine = slash < 0 ? null : addr.slice(0, slash);
+    const layout = layouts.find((m) => m.name === machine)?.layout;
+    if (entry.inFlight || isLockActive(entry.restartHold, now) || layout === "loading") {
+      entry.missingSince = null;
+      continue;
+    }
+    if (!entry.items.length) {
+      delete store.byTerminal[addr];
+      changed = true;
+      continue;
+    }
+    entry.missingSince ??= now; // a machine may be ready a moment before its terminals are in the list
+    if (now - entry.missingSince < GONE_SETTLE_MS) continue;
+    const gone = layout === "unavailable" ? "away" : "closed";
+    if (gone === "closed" && entry.goneAt && now - entry.goneAt > GONE_KEEP_DAYS * 86400000) {
+      delete store.byTerminal[addr];
+      changed = true;
+      continue;
+    }
+    if (entry.gone === gone) continue;
+    if (gone === "closed" && !entry.goneAt) {
+      entry.goneAt = now;
+      closed.push({ addr, title: entry.title, count: entry.items.length });
+    }
+    entry.gone = gone;
+    entry.paused = true;
+    entry.lastError ||= "终端离开过，队列已暂停，确认后点「恢复队列」";
+    changed = true;
   }
-  return pruned;
+  return { changed, closed };
 }
 
 export function queueCountsMap(store, now = Date.now()) {

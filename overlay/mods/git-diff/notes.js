@@ -3,8 +3,10 @@
 // - Click any changed line to add a note, save, or save & send directly to an Agent
 // - Batch view/filter notes, select target Agent, and either direct-send (`hc send --json`)
 //   or zero-Enter paste into the Agent input (`terminal.paste`) or copy to clipboard.
+// - Other mods open it with a text of their own for an Agent: { ask: { title, detail, prompt, picture? }, root, on }.
+//   The person adds a line and picks the Agent. `picture` is a file here that `prompt` names.
 import { div } from "gpui-kit";
-import { v_flex, h_flex, Textarea, TextareaState } from "gpui-base";
+import { v_flex, h_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import { appHome, closeOverlay, exec, home, keys, notify, panes, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
@@ -14,6 +16,8 @@ import { bindEscape, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } f
 import { scrollLane } from "./scroll-lane.js";
 
 const DRAFTS = "git-diff.note-drafts"; // notes that were being written when their dialog closed (leave-guard.js)
+const ASK_DRAFTS = "git-diff.ask-drafts";
+const ASK_LEAVE = { title: "还没有发送", detail: "现在离开，刚才输入的内容会丢失。", keys: "Enter / Esc 继续编辑", drop: "放弃", save: "发送", stay: "继续编辑" };
 
 const read = (key) => shared(key) ?? {};
 const notesOf = (key) => read(key).notes ?? [];
@@ -38,7 +42,15 @@ export default class ReviewNotes {
     this.copied = false;
     this.selectedTarget = null;
     this.handle = cx.focus_handle();
-    if (this.info.choices?.length) {
+    if (this.info.ask) {
+      this.input = InputState.new({ placeholder: "想让 Agent 做什么？可以不写（Enter 发送）" });
+      this.input.on("change", (_e, cx) => cx.notify());
+      this.input.on("submit", (_e, cx) => this.saveForm(cx));
+      this.input.focus();
+      this.field = this.input;
+      bindEscape("git-diff", keys(), cx);
+      openKept(this, ASK_DRAFTS, cx, (text) => this.input.set_value(text));
+    } else if (this.info.choices?.length) {
       this.anchor = this.info.choices[this.info.choices.length - 1];
       this.input = TextareaState.new({ placeholder: "输入针对该行的评审批注（Cmd+Enter 保存）…" });
       this.input.on("change", (_e, cx) => cx.notify());
@@ -54,13 +66,18 @@ export default class ReviewNotes {
   }
 
   close() {
-    if (this.unsaved()) keepDraft(DRAFTS, this.input.value());
+    if (this.unsaved()) keepDraft(this.info.ask ? ASK_DRAFTS : DRAFTS, this.input.value());
     this.input?.release?.();
   }
 
   // leave-guard.js asks these before the note goes.
   unsaved() { const text = this.input?.value().trim(); return Boolean(text) && text !== this.saved; }
-  saveForm(cx) { this.save(cx, false); }
+  saveForm(cx) {
+    if (!this.info.ask) { this.save(cx, false); return; }
+    const said = this.input.value().trim();
+    // With no Agent left the row of targets says so, and nothing is copied over the person's clipboard.
+    if (this.rankedTargets().length) this.dispatchPrompt([this.info.ask.prompt, said].filter(Boolean).join("\n\n"), "send", cx, true);
+  }
   endForm() { this.input?.set_value(""); }
   leave(cx) { leaveForm(this, cx, () => closeOverlay(this.id)); }
 
@@ -164,8 +181,9 @@ export default class ReviewNotes {
     }
 
     if (target.blocked) {
-      this.feedback = { ok: false, text: `${target.title} 正等待确认 (blocked)，请改选其他 Agent 或使用「填入输入框」。` };
-      notify({ title: "目标 Agent 处于 blocked 状态", body: "已阻止直发以防误确认，可改用「填入输入框」", level: "warning", timeout: 2800 });
+      const instead = this.input ? "请先处理它，或改选其他 Agent" : "可改选其他 Agent，或用「填入输入框」";
+      this.feedback = { ok: false, text: `没有发送。${target.title} 正在等你确认，${instead}。` };
+      notify({ title: "没有发送，Agent 在等你确认", body: instead, level: "warning", timeout: 2800 });
       cx.notify();
       return;
     }
@@ -177,10 +195,20 @@ export default class ReviewNotes {
       try {
         // The list of terminals can be a second old, and a shell would run the text: agent-send.mjs looks again.
         const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
-        const res = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/git-diff/agent-send.mjs`, (await findToolBin("hc", at)) || "hc", "10000", "idle,done,working", target.address, prompt], { timeout: 20000 });
+        const hc = (await findToolBin("hc", at)) || "hc", picture = this.info.ask?.picture;
+        let text = prompt;
+        if (picture && target.machine) {
+          const put = await exec(hc, ["put", "--json", target.address, picture], { timeout: 60000 });
+          if (put.code !== 0) throw new Error(`没有发送。图片传不到 ${target.machine}：${String(put.stderr || put.stdout).trim()}`);
+          text = text.replace(picture, () => JSON.parse(put.stdout).path);
+        }
+        // An escape sequence in the file or the document would end the paste, and the rest would be keys.
+        text = text.replace(/\r\n?/g, "\n").replace(/[\0-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+        const res = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/git-diff/agent-send.mjs`, hc, "10000", "idle,done,working", target.address, text], { timeout: 20000 });
         const said = String(res.stderr || res.stdout || `hc send exit ${res.code}`).trim();
         if (res.code !== 0) throw new Error(said.includes("status_mismatch") ? "Agent 已退出或在等确认，请先看它" : said.includes("agent_left") ? "Agent 在发送时退出了，请先看它有没有收到" : said);
-        notify({ title: "已直发批注给 Agent", body: target.title, level: "success", timeout: 2400 });
+        notify({ title: this.info.ask ? "已发给 Agent" : "已直发批注给 Agent", body: target.title, level: "success", timeout: 2400 });
+        if (this.info.ask) this.saved = this.input.value().trim();
         if (closeOnOk) closeOverlay(this.id);
         else this.feedback = { ok: true, text: `已直发给 ${target.title}` };
       } catch (e) {
@@ -282,7 +310,7 @@ export default class ReviewNotes {
   targetBar(t, targets, active) {
     return h_flex().flex_none().gap(5).items_center().flex_wrap()
       .child(div().text_size(11).text_color(t.dim).child("目标 Agent:"))
-      .when(!targets.length, (e) => e.child(div().text_size(11).text_color(t.muted).child("无运行中 Agent（仅可复制）")))
+      .when(!targets.length, (e) => e.child(div().text_size(11).text_color(t.muted).child(this.info.ask ? "没有正在运行的 Agent，请先打开一个" : "无运行中 Agent（仅可复制）")))
       .children(targets.slice(0, 5).map((tg) => {
         const on = active?.address === tg.address;
         const dotColor = tg.blocked ? t.ansi1 : tg.ready ? t.ansi2 : t.blocked;
@@ -305,6 +333,19 @@ export default class ReviewNotes {
       .on_key_down((e, cx) => { if (!leaveKey(this, e, cx) && e.key === "escape") { this.leave(cx); cx.stop_propagation(); } });
     const title = (s) => div().font_semibold().text_size(15).truncate().child(s);
 
+    const said = (e) => e.child(div().text_size(11).text_color(this.feedback.ok ? t.ansi2 : t.ansi1).child(this.feedback.text));
+    if (i.ask) {
+      return panel.child(title(i.ask.title))
+        .child(div().flex_1().min_h(0).overflow_hidden().text_size(11.5).text_color(t.dim).child(i.ask.detail))
+        .child(Input.new(this.input).h(32).flex_none().px(8).border_1().border_color(t.input).rounded(6).bg(t.background))
+        .child(this.targetBar(t, targets, activeTarget))
+        .when(Boolean(this.feedback), said)
+        .child(h_flex().gap(6).justify_end()
+          .child(button("cancel", "取消", t, (_e, cx) => this.leave(cx)))
+          .child(button("ask-send", this.sending ? "发送中…" : "发送", t, (_e, cx) => this.saveForm(cx), Boolean(activeTarget) && !this.sending, true)))
+        .when(Boolean(this.leaving), (e) => e.child(leaveQuestion(this, t, ASK_LEAVE)));
+    }
+
     if (this.input) {
       const a = this.anchor;
       const hasBody = Boolean(this.input.value().trim());
@@ -315,7 +356,7 @@ export default class ReviewNotes {
         .child(div().truncate().text_color(t.dim).child(a.text || "(empty line)"))
         .child(Textarea.new(this.input).flex_1().min_h(44).px(8).py(6).border_1().border_color(t.input).rounded(6).bg(t.background))
         .child(this.targetBar(t, targets, activeTarget))
-        .when(Boolean(this.feedback), (e) => e.child(div().text_size(11).text_color(this.feedback.ok ? t.ansi2 : t.ansi1).child(this.feedback.text)))
+        .when(Boolean(this.feedback), said)
         .child(h_flex().gap(6).justify_end()
           .child(button("cancel", "取消", t, (_e, cx) => this.leave(cx)))
           .child(button("save", "保存批注", t, (_e, cx) => this.save(cx, false), hasBody && !this.sending))
@@ -361,7 +402,7 @@ export default class ReviewNotes {
       .when(this.dropped.length > 0, (e) => e.child(h_flex().flex_none().gap(8).items_center().text_size(11.5)
         .child(div().min_w(0).truncate().text_color(t.muted).child(`已删除「${this.dropped.at(-1).note.body}」`))
         .child(button("undo-remove", "↩ 撤销", t, (_e, cx) => this.undrop(cx)))))
-      .when(Boolean(this.feedback), (e) => e.child(div().text_size(11).text_color(this.feedback.ok ? t.ansi2 : t.ansi1).child(this.feedback.text)))
+      .when(Boolean(this.feedback), said)
       .child(h_flex().justify_end().gap(5).flex_wrap()
         .child(button("close", "关闭", t, () => closeOverlay(this.id)))
         .child(button("copy", this.copied ? "已复制" : `复制 (${chosen.length})`, t, (_e, cx) => {

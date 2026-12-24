@@ -149,6 +149,12 @@
   "mod:git-diff": {
     "cmd-f": "git-diff.find"
   },
+  "mod:web-viewer": {
+    "cmd-f": "web-viewer.find"
+  },
+  "mod:web-viewer > Input": {
+    "cmd-f": "web-viewer.find"
+  },
   "mod:project-search": {
     "alt-up": "project-search.older",
     "alt-down": "project-search.newer"

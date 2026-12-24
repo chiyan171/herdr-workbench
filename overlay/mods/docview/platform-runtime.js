@@ -18,16 +18,20 @@ export async function daemonFetch(st, ep, init = {}, { timeoutMs = 5000, sleepFn
   }
   if (init?.body !== undefined) clean.body = typeof init.body === "string" ? init.body : String(init.body);
   const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
-  const runFetch = () => {
-    const req = fetch(`${daemonBaseUrl(st)}${ep}`, clean);
-    if (!sleeper || !(timeoutMs > 0)) return req;
+  const runFetch = (path, opts, ms) => {
+    const req = fetch(`${daemonBaseUrl(st)}${path}`, opts);
+    if (!sleeper || !(ms > 0)) return req;
     req.catch(() => {});
-    return Promise.race([req, sleeper(timeoutMs).then(() => { throw new Error(`fetch timeout (${timeoutMs}ms)`); })]);
+    return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
   };
+  const spare = isWinPlatform(platform) && typeof exec === "function" && Boolean(appHome);
+  // A request that changes something goes out once, as a failed one may have arrived: a harmless one first finds the way that works.
+  const ask = spare && !/^(?:GET|HEAD)$/i.test(clean.method || "GET");
   try {
-    return await runFetch();
+    const answer = await (ask ? runFetch("/health", clean.headers ? { headers: clean.headers } : {}, Math.min(timeoutMs, 1500)) : runFetch(ep, clean, timeoutMs));
+    if (!ask) return answer;
   } catch (fetchErr) {
-    if (!isWinPlatform(platform) || typeof exec !== "function" || !appHome) throw fetchErr;
+    if (!spare) throw fetchErr;
     const node = await findNodeBin({ exec, home, appHome, platform });
     if (!node) throw fetchErr;
     const spec = JSON.stringify({
@@ -59,6 +63,7 @@ export async function daemonFetch(st, ep, init = {}, { timeoutMs = 5000, sleepFn
       json: async () => { try { return JSON.parse(bodyText); } catch (e) { throw e; } },
     };
   }
+  return runFetch(ep, clean, timeoutMs);
 }
 export const psQuote = (s) => `'${String(s ?? "").replace(/['‘’‚‛]/g, "$&$&")}'`;
 export const normSlash = (p) => String(p ?? "").replace(/\\/g, "/");

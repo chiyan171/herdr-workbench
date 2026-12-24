@@ -5,7 +5,7 @@
 // - Zero passive:false wheel/mousemove/click listeners & zero iframe MutationObserver when closed/idle
 // - Strict DOM + listener singleton & anti-downgrade guard
 
-export const OVERLAY_VERSION = 8;
+export const OVERLAY_VERSION = 9;
 
 const SHARED_CSS_SEL = `function cssSelector(el) {
     if (!el || el.nodeType !== 1) return "";
@@ -127,7 +127,7 @@ export const OVERLAY_SCRIPT = `(() => {
     const reqId = "r" + (++reqSeq);
     pending.set(reqId, { res, rej });
     window.__herdrAnnotatorBridge(JSON.stringify({ reqId, action, payload }));
-    setTimeout(() => { if (pending.has(reqId)) { pending.delete(reqId); rej(new Error("Bridge timeout")); } }, 20000);
+    setTimeout(() => { if (pending.has(reqId)) { pending.delete(reqId); rej(new Error("Bridge timeout")); } }, 45000);
   });
 
   ${SHARED_CSS_SEL}
@@ -547,12 +547,11 @@ export const OVERLAY_SCRIPT = `(() => {
         const res = await callHost("capture_viewport", {});
         host.style.display = "";
         if (!res?.dataUrl) return setStatus("截图失败");
-        const img = new Image();
-        img.onload = () => {
-          baseImg = img; canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
-          state.drawings = []; redrawCanvas(); state.canvasOpen = true; closeTextPop(); applyVisibility();
-        };
-        img.src = res.dataUrl;
+        // Not an <img>: a page's CSP blocks data: pictures.
+        const bytes = Uint8Array.from(atob(res.dataUrl.split(",")[1]), (c) => c.charCodeAt(0));
+        baseImg = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+        canvas.width = baseImg.width; canvas.height = baseImg.height;
+        state.drawings = []; redrawCanvas(); state.canvasOpen = true; closeTextPop(); applyVisibility();
       } catch (e) { host.style.display = ""; setStatus("截图失败: " + e.message); }
     }
 

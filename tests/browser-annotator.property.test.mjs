@@ -360,6 +360,7 @@ function makeDomEnv({ isChild = false, selects = [] } = {}) {
   const styleNodes = new Map();
   const doc = {
     ...makeEventTarget("document"),
+    adoptedStyleSheets: [],
     readyState: "complete",
     title: "Test Page",
     head: headEl,
@@ -518,6 +519,7 @@ test("BA10 [INV-4/INV-5]: buildCompatPatchScript does 0 getComputedStyle calls o
   vm.runInNewContext(script, {
     window: env.win,
     document: env.doc,
+    CSSStyleSheet: env.win.CSSStyleSheet,
     MutationObserver: env.win.MutationObserver,
     getComputedStyle: env.win.getComputedStyle,
     setTimeout: (fn) => { scheduled.push(fn); return scheduled.length; },
@@ -550,6 +552,7 @@ test("BA10 [INV-4/INV-5]: buildCompatPatchScript does 0 getComputedStyle calls o
   vm.runInNewContext(script, {
     window: env2.win,
     document: env2.doc,
+    CSSStyleSheet: env2.win.CSSStyleSheet,
     MutationObserver: env2.win.MutationObserver,
     getComputedStyle: env2.win.getComputedStyle,
     setTimeout: (fn) => { fn(); return 1; },

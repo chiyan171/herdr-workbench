@@ -1,0 +1,416 @@
+// What a web page may ask of the person in the built-in browser: a sign-in window, a download, a dialog, a file, a password.
+// Real WKWebView, the real host, a site of our own. webview-probe.swift presses the buttons the person would.
+import test, { after, before } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { registerHooks } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const skip = !(process.platform === "darwin" && fs.existsSync("/usr/bin/swiftc")) && "needs macOS and swiftc";
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "webview-asks-"));
+const saved = path.join(tmp, "Downloads"), root = path.join(tmp, "data/web-viewer");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(what, fn, ms = 10000) {
+  for (const end = Date.now() + ms; ;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > end) assert.fail(`timed out: ${what}`);
+    await sleep(40);
+  }
+}
+
+const PAGES = {
+  "/plain": "<title>plain</title><p>first apple, second apple, third Apfel</p><iframe src=/frame></iframe>",
+  "/frame": "<title>frame</title>",
+  "/shop": "<title>shop</title><script>onmessage = (e) => { document.title = `hello ${e.data}`; }</script>",
+  "/signin": "<title>Sign in</title><script>function done(name) { document.cookie = `who=${name}; path=/`; opener.postMessage(name, '*'); window.close(); }</script>",
+  "/loud": "<title>loud</title><script>alert('before anyone looked')</script>",
+  "/link": "<title>link</title><a id=a target=_blank href=/plain>open</a>",
+  "/upload": "<title>upload</title><input type=file id=one><input type=file id=many multiple><script>for (const i of document.querySelectorAll('input')) i.onchange = () => { document.title = [...i.files].map((f) => f.name).join('+'); }</script>",
+};
+let site, base, other, child, st, port, gone = 0;
+before(async () => {
+  if (skip) return;
+  site = http.createServer((req, res) => {
+    const at = req.url.split("?")[0];
+    if (at.startsWith("/file/")) {
+      res.writeHead(200, { "content-type": "text/plain", "content-disposition": `attachment; filename="${decodeURIComponent(at.slice(6))}"` });
+      return res.end(`body of ${at}`);
+    }
+    if (at === "/zip") return res.writeHead(200, { "content-type": "application/zip" }).end("PK");
+    if (at === "/slow") {
+      res.writeHead(200, { "content-type": "application/zip", "content-length": 1000 });
+      res.write("x".repeat(100));
+      return req.on("close", () => { gone++; });
+    }
+    if (at === "/cut") {
+      res.writeHead(200, { "content-type": "application/zip", "content-length": 1000 });
+      res.write("x".repeat(100));
+      return setTimeout(() => res.destroy(), 100);
+    }
+    if (at === "/locked") {
+      const who = Buffer.from((req.headers.authorization ?? "").replace("Basic ", ""), "base64").toString();
+      if (who !== "ana:secret") return res.writeHead(401, { "www-authenticate": 'Basic realm="r"', "content-type": "text/html" }).end("<title>no entry</title>");
+      return res.end("<title>inside</title>");
+    }
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    res.end(`<!doctype html>${PAGES[at] ?? "<title>404</title>"}`);
+  }).listen(0, "127.0.0.1");
+  await new Promise((r) => site.once("listening", r));
+  base = `http://127.0.0.1:${site.address().port}`;
+  other = `http://localhost:${site.address().port}`;
+
+  // The host under test, with the probe, and never beside the person's own Herdr.
+  const swift = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
+  const built = swift.replace("\napp.run()", "\nstartProbe(dataRootArg)\napp.run()");
+  assert.notEqual(built, swift);
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(tmp, "main.swift"), built);
+  fs.copyFileSync(path.join(REPO_ROOT, "tests/webview-probe.swift"), path.join(tmp, "webview-probe.swift"));
+  execFileSync("/usr/bin/swiftc", ["-Onone", "main.swift", "webview-probe.swift", "-o", "webview-asks", "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { cwd: tmp, timeout: 120000, stdio: "pipe" });
+  // CFFIXED_USER_HOME: its web data stays out of the person's Library.
+  child = spawn(path.join(tmp, "webview-asks"), [path.join(root, "daemon.json"), root], { stdio: "ignore", env: { ...process.env, HOME: tmp, CFFIXED_USER_HOME: tmp } });
+  st = await until("the host", () => { try { return JSON.parse(fs.readFileSync(path.join(root, "daemon.json"), "utf8")); } catch { return null; } });
+  port = await until("the probe", () => { try { return Number(fs.readFileSync(path.join(root, "probe.port"), "utf8")); } catch { return 0; } });
+});
+after(() => { child?.kill("SIGKILL"); site?.close(); site?.closeAllConnections(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }); });
+
+const host = async (ep, body) => (await fetch(`http://127.0.0.1:${st.port}${ep}`, { method: body ? "POST" : "GET", headers: { "x-webview-token": st.token }, body: body && JSON.stringify(body) })).json();
+const probe = async (ask) => (await (await fetch(`http://127.0.0.1:${port}/`, { method: "POST", body: JSON.stringify(ask) })).json()).r;
+const js = (code, window) => probe({ do: "js", code, window });
+const look = () => probe({ do: "look" });
+const docked = async () => (await look()).find((w) => w.docked);
+const popups = async () => (await look()).filter((w) => !w.docked && w.url);
+const cards = async () => (await docked()).cards;
+const card = (words, of = cards) => until(`the card ${words}`, async () => (await of()).find((c) => c.text.includes(words)));
+const press = (title, window) => probe({ do: "press", title, window });
+const clear = async () => { for (const c of await cards()) await press(c.buttons.find((b) => ["关闭", "取消", "拒绝", "确定"].includes(b))); };
+const title = async (id = "a") => (await host(`/state?tabId=${id}`)).title;
+const files = () => (fs.existsSync(saved) ? fs.readdirSync(saved).sort() : []);
+async function open(at, id = "a") {
+  await host("/open", { tabId: id, url: at, visible: true, force: true });
+  await until(`${at} to load`, async () => { const s = await host(`/state?tabId=${id}`); return !s.loading && s.url === at; });
+  await clear();
+}
+const act = (action, more = {}) => host("/action", { tabId: "a", action, ...more });
+
+test("a sign-in window keeps the page it came from, and closes itself", { skip, timeout: 180000 }, async () => {
+  await open(`${base}/shop`);
+  await js(`window.w = window.open("${other}/signin", "signin", "width=500,height=400"); return 1`);
+  const w = await until("the window", async () => (await popups()).find((p) => p.subtitle === "Sign in"));
+  assert.deepEqual([w.title, w.size, w.visible], [`http://localhost`, [500, 400], false], "it says where it is; with the tab off screen it stays off screen");
+  assert.deepEqual(await js("return [typeof window.webkit?.messageHandlers?.herdrAnnotator, opener !== null, name]", "signin"), { value: ["undefined", true, "signin"] });
+  await js("done('ana')", "signin");
+  await until("the answer", async () => (await title()) === "hello ana");
+  await until("the window to go", async () => (await popups()).length === 0);
+  await until("the page to know", async () => (await js("return window.w.closed")).value);
+});
+
+test("a page can't fill the screen with windows, and a closed tab takes its own along", { skip, timeout: 60000 }, async () => {
+  await open(`${base}/shop`);
+  await js("window.all = [1, 2, 3].map((n) => window.open('/plain?' + n, 'w' + n, 'width=400')); return 1");
+  assert.ok((await card("已拦下 127.0.0.1")).lines > 1, "what to do is not cut off");
+  assert.equal((await cards()).length, 1, "said once for all of them");
+  assert.equal((await popups()).length, 1);
+  assert.deepEqual(await js("return all.map((w) => Boolean(w))"), { value: [true, false, false] });
+  await probe({ do: "click" });
+  await js("window.open('/plain?4', 'w4'); return 1");
+  await until("one more after a click", async () => (await popups()).length === 2);
+  await probe({ do: "shut", window: "plain?1" });
+  await until("the person's close", async () => (await popups()).length === 1);
+  assert.equal((await js("return all[0].closed")).value, true);
+  await host("/close", { tabId: "a" });
+  await until("none left", async () => (await popups()).length === 0);
+
+  await open(`${base}/link`);
+  await js("document.getElementById('a').click(); return 1");
+  await until("a link for a new tab to open here", async () => (await title()) === "plain");
+  assert.equal((await popups()).length, 0);
+});
+
+test("alert, confirm and prompt get the person's answer; a page that goes on can be made to stop", { skip, timeout: 60000 }, async () => {
+  await open(`${base}/plain`);
+  const said = js("alert('one'); const yes = confirm('two'); const no = confirm('three'); return [yes, no, prompt('four', 'Ana'), prompt('five')]");
+  assert.deepEqual((await card("one")).buttons, ["确定"]);
+  assert.ok((await card("one")).text.startsWith(new URL(base).host), "it says who asks");
+  await press("确定"); await card("two");
+  assert.deepEqual((await cards())[0].buttons, ["不再弹出", "取消", "确定"]);
+  await press("确定"); await card("three");
+  await press("取消"); await card("four");
+  await probe({ do: "fill", texts: ["Ana B"] });
+  await press("确定"); await card("five");
+  await press("取消");
+  assert.deepEqual(await said, { value: [true, false, "Ana B", null] });
+
+  const long = js("alert('line one\\nline two\\n' + 'word '.repeat(60)); alert('x\\n'.repeat(400)); return 1");
+  assert.ok((await card("line one")).lines >= 5);
+  await press("确定");
+  assert.equal((await card("x\nx")).lines, 12, "the buttons stay in reach");
+  await press("确定"); await long;
+
+  await open(`${base}/plain`);
+  const flood = js("let n = 0; while (n < 500 && !confirm('again ' + n)) n++; return n");
+  await card("again 0"); await press("取消");
+  await card("again 1"); await press("不再弹出");
+  assert.deepEqual(await flood, { value: 500 });
+  assert.deepEqual(await cards(), []);
+  await probe({ do: "click" });
+  const later = js("return confirm('after a click')");
+  await card("after a click"); await press("确定");
+  assert.deepEqual(await later, { value: true }, "it may ask again once the person uses the page");
+});
+
+test("a question never holds up what the person does, nor another tab", { skip, timeout: 60000 }, async () => {
+  await open(`${base}/plain`);
+  const left = js("const a = confirm('stay?'); window.a = a; return a");
+  await card("stay?");
+  await open(`${base}/shop`, "b");
+  assert.deepEqual(await cards(), [], "it shows with its own tab only");
+  await host("/sync", { tabId: "a", activeTabId: "a", visible: true });
+  await card("stay?");
+  await act("reload");
+  assert.deepEqual(await left, { value: false });
+  await until("the reload", async () => !(await host("/state?tabId=a")).loading);
+  js("prompt('and now?')");
+  await card("and now?");
+  await host("/close", { tabId: "a" });
+  await host("/close", { tabId: "b" });
+  assert.equal((await host("/health")).ok, true, "an answer nobody can give any more does not end the host");
+
+  // Loaded ahead of the click, as the mods do it.
+  await host("/preload", { url: `${base}/loud` });
+  await sleep(600);
+  assert.equal((await host("/open", { tabId: "a", url: `${base}/loud`, visible: true })).adoptedPreload, true);
+  await card("before anyone looked");
+  await press("确定");
+});
+
+test("a download lands in Downloads under a free name, marked as from the web", { skip, timeout: 60000 }, async () => {
+  fs.mkdirSync(saved, { recursive: true });
+  fs.writeFileSync(path.join(saved, "report.pdf"), "mine");
+  await open(`${base}/plain`);
+  await js("location.href = '/file/report.pdf'; return 1");
+  const done = await card("已下载到");
+  assert.ok(done.text.includes("report (1).pdf") && done.buttons.includes("在访达中显示"));
+  assert.equal(fs.readFileSync(path.join(saved, "report.pdf"), "utf8"), "mine");
+  assert.equal(fs.readFileSync(path.join(saved, "report (1).pdf"), "utf8"), "body of /file/report.pdf");
+  assert.match(execFileSync("/usr/bin/xattr", ["-p", "com.apple.quarantine", path.join(saved, "report (1).pdf")], { encoding: "utf8" }), /;Herdr;/);
+  const s = await host("/state?tabId=a");
+  assert.deepEqual([s.title, s.error, s.loading], ["plain", "", false], "the page is still there and nothing failed");
+
+  await open(`${base}/plain`);
+  await js("const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['made here'])); a.download = '../.hid\\u202eden.txt'; a.click(); return 1");
+  await card("已下载到");
+  const made = files().find((f) => !f.startsWith("report"));
+  assert.doesNotMatch(made, /^\.|\u202e/);
+  assert.equal(fs.readFileSync(path.join(saved, made), "utf8"), "made here");
+  fs.rmSync(path.join(saved, made));
+
+  await open(`${base}/shop`);
+  await js("window.open('/zip', 'z', 'width=300'); return 1");
+  await card("已下载到");
+  assert.ok(files().includes("zip.zip") || files().includes("zip"), files().join());
+  await until("the empty window to go", async () => (await popups()).length === 0);
+});
+
+test("the second file needs a yes, and a file nobody clicked is not fetched", { skip, timeout: 60000 }, async () => {
+  fs.rmSync(saved, { recursive: true, force: true });
+  await open(`${base}/plain`);
+  const many = (from, to) => js(`for (let n = ${from}; n <= ${to}; n++) { const f = document.createElement('iframe'); f.src = '/file/f' + n + '.txt'; document.body.append(f); } return 1`);
+  await many(1, 4);
+  await card("还想下载更多文件");
+  await card("已下载到");
+  assert.equal(files().length, 1);
+  await press("拒绝");
+  await many(5, 6);
+  await sleep(500);
+  assert.deepEqual([files().length, (await cards()).filter((c) => c.text.includes("更多文件")).length], [1, 0], "no is no");
+  await probe({ do: "click" });
+  await many(7, 9);
+  await card("还想下载更多文件");
+  await press("允许");
+  await until("the rest", () => files().length === 4);
+  assert.ok((await cards()).length <= 4);
+
+  await host("/preload", { url: `${base}/file/ahead.txt` });
+  await sleep(600);
+  assert.equal(files().includes("ahead.txt"), false);
+  await host("/open", { tabId: "c", url: `${base}/file/ahead.txt`, visible: true });
+  await until("the click", () => files().includes("ahead.txt"));
+  await host("/close", { tabId: "c" });
+});
+
+test("a download can be stopped, says when it fails, and leaves no half file", { skip, timeout: 60000 }, async () => {
+  fs.rmSync(saved, { recursive: true, force: true });
+  await open(`${base}/plain`);
+  await js("location.href = '/slow'; return 1");
+  await card("正在下载 slow");
+  await press("取消");
+  await until("the server to see it stop", () => gone === 1);
+  await until("the half file to go", () => files().length === 0);
+  await probe({ do: "click" });
+  await js("location.href = '/cut'; return 1");
+  await card("没有下载成功：cut");
+  assert.deepEqual(files(), []);
+  assert.equal((await host("/state?tabId=a")).error, "");
+});
+
+test("a page gets only the files the person chose", { skip, timeout: 60000 }, async () => {
+  const two = ["a.txt", "b.txt"].map((f) => path.join(tmp, f));
+  for (const f of two) fs.writeFileSync(f, "x");
+  await open(`${base}/upload`);
+  await probe({ do: "choose", files: two });
+  await js("document.getElementById('one').click(); return 1");
+  await until("one file", async () => (await title()) === "a.txt");
+  await js("document.getElementById('many').click(); return 1");
+  await until("two files", async () => (await title()) === "a.txt+b.txt");
+  await probe({ do: "choose", files: [] });
+  await js("document.title = 'none'; document.getElementById('one').click(); return 1");
+  await sleep(400);
+  assert.equal(await title(), "none");
+});
+
+test("a password is asked for, and a wrong one again", { skip, timeout: 60000 }, async () => {
+  await host("/open", { tabId: "a", url: `${base}/locked`, visible: true, force: true });
+  const first = await card("需要登录");
+  assert.ok(first.text.includes("没有加密"));
+  assert.deepEqual(await probe({ do: "fill", texts: ["ana", "wrong"] }), { fields: 2, secure: 1 });
+  await press("登录");
+  await card("用户名或密码不对");
+  await probe({ do: "fill", texts: ["ana", "secret"] });
+  await press("登录");
+  await until("the page", async () => (await title()) === "inside");
+});
+
+test("no camera and no microphone", { skip, timeout: 60000 }, async () => {
+  await open(`${other}/plain`);
+  const got = await js("if (!navigator.mediaDevices) return 'none'; try { await navigator.mediaDevices.getUserMedia({ audio: true, video: true }); return 'yes'; } catch (e) { return e.name; }");
+  assert.ok(["none", "NotAllowedError"].includes(got.value), JSON.stringify(got));
+});
+
+test("find walks through the matches with keys and buttons", { skip, timeout: 60000 }, async () => {
+  await open(`${base}/plain`);
+  const at = async () => (await js("const s = getSelection(); return s.rangeCount ? [String(s), s.getRangeAt(0).startOffset] : null")).value;
+  const CMD = 1 << 20, SHIFT = 1 << 17;
+  await probe({ do: "key", text: "f", flags: CMD });
+  assert.deepEqual((await cards())[0].buttons, ["上一个", "关闭", "下一个"]);
+  for (const typed of ["a", "ap", "app"]) await probe({ do: "fill", texts: [typed] });
+  await until("the first match", async () => String(await at()) === "app,6");
+  await press("下一个");
+  await until("the second", async () => String(await at()) === "app,20");
+  await probe({ do: "key", text: "g", flags: CMD | SHIFT });
+  await until("back", async () => String(await at()) === "app,6");
+  await probe({ do: "fill", texts: ["pear"] });
+  await card("没有找到");
+  await press("关闭");
+  assert.deepEqual(await cards(), []);
+  await act("find", { query: "Apfel" });
+  await until("the word that was asked for", async () => String(await at()) === "Apfel,33");
+});
+
+test("with two Herdr windows a page goes to its own, and to none it can't tell apart", { skip, timeout: 60000 }, async (t) => {
+  // Real programs with the folder each Herdr has, and windows far off the screen.
+  const herdr = async (env) => {
+    const p = spawn(process.execPath, ["-e", "console.log(1); setInterval(() => {}, 1000)"], { env, stdio: ["ignore", "pipe", "ignore"] });
+    t.after(() => p.kill());
+    await new Promise((r) => p.stdout.once("data", r));
+    return p.pid;
+  };
+  const other = await herdr({ HOME: "/opt/ana" }), mine = await herdr({ HOME: "/opt/ana", HERDR_APP_HOME: tmp });
+  const window = (pid, number, x, Width, Height) => ({ pid, number, bounds: { X: x, Y: 0, Width, Height } });
+  const theirs = window(other, 900001, -20000, 1920, 1080), own = window(mine, 900002, -9000, 1280, 820);
+  const screen = (...herdrs) => probe({ herdrs });
+  t.after(() => screen());
+  await open(`${base}/plain`);
+  const show = async () => { await host("/sync", { tabId: "a", activeTabId: "a", visible: true, rect: { x: 300, y: 100, w: 900, h: 600, vpW: 1280, vpH: 820 } }); return host("/health"); };
+
+  await screen(theirs);
+  assert.deepEqual([(await show()).visible, (await host("/state?tabId=a")).error], [false, ""], "not over the other one, though it is the only one");
+  for (const list of [[theirs, own], [own, theirs]]) {
+    await screen(...list);
+    const on = await show();
+    assert.deepEqual([on.visible, on.herdrWinId, on.panelFrame[0], on.panelFrame[2]], [true, 900002, -8700, 900], "its own, though the other one is bigger");
+  }
+  await screen(theirs);
+  await until("it to go with its own window", async () => !(await host("/health")).visible);
+
+  await screen(window(1, 900003, -9000, 1280, 820)); // macOS does not say how this program was started
+  assert.equal((await show()).visible, false);
+  assert.match((await host("/state?tabId=a")).error, /认不出/);
+  assert.equal((await probe({ home: await herdr({ HOME: "/opt/ana" }) })).home, "/opt/ana/.config/herdr-app");
+});
+
+// The mods as they are, on a Herdr that is faked here. Their commands really run.
+const W = globalThis.__webviewAsks = { shared: new Map(), notes: [] };
+W.exec = (cmd, args) => new Promise((r) => { const c = spawn(cmd, args, { env: { ...process.env, HOME: tmp, CFFIXED_USER_HOME: tmp } }); let out = "", err = ""; c.stdout.on("data", (d) => { out += d; }); c.stderr.on("data", (d) => { err += d; }); c.on("close", (code) => r({ code, stdout: out, stderr: err })); });
+const fake = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
+const kit = "export class View {} const el = () => el; export const div = el, h_flex = el, v_flex = el, Input = {}, InputState = {};";
+const FAKES = { "gpui-kit": kit, "gpui-base": kit, herdr: `const W = globalThis.__webviewAsks, no = () => null;
+  export const appHome = () => W.home, home = appHome, exec = (...a) => W.exec(...a), shared = (k) => W.shared.get(k), setShared = (k, v) => { W.shared.set(k, v); }, notify = (n) => { W.notes.push(n); }, window = () => ({ platform: W.platform }), terminals = () => [];
+  export const checking = no, focused = no, hc = no, layout = no, nextCommand = no, panes = no, props = no, run = no, settings = no, spaces = no, theme = no;` };
+registerHooks({ resolve: (spec, ctx, next) => (FAKES[spec] ? fake(FAKES[spec]) : next(spec, ctx)) });
+
+test("a host that still runs from before an update is replaced, whichever mod is first", { skip, timeout: 60000 }, async () => {
+  const { ensureWebViewDaemon } = await import("../overlay/mods/file-editor/webview-bridge.js");
+  const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js");
+  const cx = { sleep, notify() {}, spawn(fn) { cx.job = fn(cx); } };
+  const first = {
+    editor: () => ensureWebViewDaemon(sleep),
+    viewer: async () => { Object.assign(new WebViewer(), { tabId: "x" }).sendAction("find", cx); await cx.job; return W.shared.get("web.daemon"); },
+  };
+  W.platform = "macos";
+  for (const [name, start] of Object.entries(first)) {
+    W.home = path.join(tmp, `app-${name}`);
+    const data = path.join(W.home, "data/web-viewer"), src = path.join(W.home, "mods/web-viewer/native/herdr-webview.swift");
+    fs.mkdirSync(data, { recursive: true });
+    fs.mkdirSync(path.dirname(src), { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), src);
+    fs.copyFileSync(path.join(tmp, "webview-asks"), path.join(data, "herdr-webview")); // as install.sh leaves it: newer than its source
+    const old = spawn(process.execPath, ["-e", `const s = require("http").createServer((q, r) => r.end("{\\"ok\\":true,\\"v\\":1}")).listen(0, "127.0.0.1", () => { const at = { v: 1, pid: process.pid, port: s.address().port, token: "t" }; require("fs").writeFileSync(${JSON.stringify(path.join(data, "daemon.json"))}, JSON.stringify(at)); })`, path.join(data, "daemon.json")], { stdio: "ignore" });
+    const was = await until("the old host", () => { try { return JSON.parse(fs.readFileSync(path.join(data, "daemon.json"), "utf8")); } catch { return null; } });
+    W.shared.set("web.daemon", { port: was.port, token: was.token });
+    const now = await start();
+    try {
+      assert.deepEqual([now.v, now.port === was.port], [3, false], name);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data, "daemon.json"), "utf8")).port, now.port);
+      await until("the old one to end", () => old.exitCode !== null || old.signalCode !== null);
+    } finally {
+      old.kill();
+      process.kill(JSON.parse(fs.readFileSync(path.join(data, "daemon.json"), "utf8")).pid);
+    }
+  }
+});
+
+test("a host that starts leaves alone a program that has the old one's number by now", { skip, timeout: 30000 }, async () => {
+  const data = path.join(tmp, "after-a-crash"), state = path.join(data, "daemon.json");
+  fs.mkdirSync(data);
+  const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  fs.writeFileSync(state, JSON.stringify({ v: 1, pid: other.pid, port: 9, token: "t" }));
+  const host = spawn(path.join(tmp, "webview-asks"), [state, data], { stdio: "ignore", env: { ...process.env, CFFIXED_USER_HOME: tmp } });
+  try {
+    await until("the host", () => JSON.parse(fs.readFileSync(state, "utf8")).pid === host.pid);
+    await sleep(200);
+    assert.deepEqual([other.exitCode, other.signalCode], [null, null]);
+  } finally { other.kill(); host.kill(); }
+});
+
+test("without WebKit the browser tab says so and starts nothing", async () => {
+  const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js");
+  const cx = { sleep, notify() {}, spawn(fn) { cx.job = fn(cx); } };
+  const run = W.exec; let ran = 0;
+  W.exec = () => { ran++; return run("true", []); };
+  try {
+    for (W.platform of ["windows", "linux"]) {
+      W.notes = [];
+      Object.assign(new WebViewer(), { tabId: "x" }).sendAction("find", cx);
+      await cx.job;
+      assert.match(W.notes[0].body, /仅支持 macOS/);
+    }
+    assert.equal(ran, 0);
+  } finally { W.exec = run; }
+});

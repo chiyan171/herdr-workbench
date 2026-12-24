@@ -6,6 +6,11 @@ A person opens a web page or local HTML in a docked native WKWebView pane, and c
 
 - `web-open` opens a URL or a local HTML file in the docked WKWebView (`web-viewer` mod).
 - `web-nav` back/forward/reload/zoom/open-external via the toolbar or commands.
+- `web-popup` a window a page opens (sign-in) is a real one over the tab: it keeps `window.opener`, says which site it is, and closes itself or with the tab. One for each click of the person.
+- `web-download` files go to `~/Downloads` under a free name, with a notice. One for each click, then the page has to ask.
+- `web-dialogs` alert, confirm, prompt, file chooser and password sign-in, on a card over the page. Camera and microphone are refused.
+- `web-find` `cmd-f` opens a find bar over the page, `cmd-g` and `cmd-shift-g` walk through the matches.
+- `web-dev-servers` the end of a Space's right-click menu, or the command `Dev Servers of This Space`, lists the ports its terminals listen on, with the program. A click opens one: here in the built-in browser, on Windows and Linux in the system's. For a Space on an SSH machine see [ssh.md](ssh.md).
 - `web-annotate` toggles the annotator overlay on the page.
 - `annot-submit` sends the annotation (screenshot + notes) to a chosen Agent terminal via the annotator daemon (`hc send`/`hc put`).
 - `annot-history` lists past annotations and resends one.
@@ -21,16 +26,24 @@ A person opens a web page or local HTML in a docked native WKWebView pane, and c
 - **Open a URL.** `node $V do tab.new --name web --space <sp> --mod web-viewer --props '{"url":"http://127.0.0.1:8765/"}'`. Serve local pages with the group's `node $R/site.mjs 8765` (no outside sites). `<sp>` is `status`'s `space`.
 - **Open a local file.** `--props '{"file":"'$D'/docs/page.html"}'`.
 - **Bad host.** `--props '{"url":"http://no.such.host.invalid/"}'`, then `node $V see "加载失败"` — a load error shows in the GPUI chrome.
+- **Dev servers.** Start one in the Space's terminal (`node $V hc send t1 'node -e "require(\"http\").createServer((q,r)=>r.end(\"hi\")).listen(5199)"'`), `node $V do spaces-sidebar.dev-servers`, wait 1 s, `node $V see "localhost:5199"`, `node $V key enter`. With `&` and the shell gone it is still listed. The right-click menu itself is **Not driven yet**: it needs an unlocked screen.
 - **Navigation.** `node $V do web-viewer.back` / `.forward` / `.reload` / `.open-external` drive the command layer (not the toolbar buttons).
-- **Annotator.** `node $V do web-viewer.annotate` opens the panel. It sits in a closed shadow root and a script world of its own, so a test page cannot read it, click in it or reach the bridge. With an unlocked screen, pick and submit with real clicks. The annotator daemon must be live first: open the Browser panel once (`--mod browser-annotator`) so it writes `data/browser-annotator/daemon.json`.
+- **Find.** `node $V do web-viewer.find`; the key `cmd-f` needs the keyboard in the pane (`node $V do web-viewer.focus` first).
+- **Popups, downloads, dialogs.** `node --test tests/webview-asks.property.test.mjs` does all of them in the real host, on a site of its own. `tests/webview-probe.swift` presses the buttons a person would. For the live window, build the host together with the probe, put it in the test home as `data/web-viewer/herdr-webview` (newer than its source), and ask it at the port in `probe.port`. `{"do":"look"}` lists windows and cards; a window's `number` goes to `cua-driver call get_window_state` with `screenshot_out_file` for a picture.
+- **Annotator.** `node $V do web-viewer.annotate` opens the panel. It sits in a closed shadow root and a script world of its own, so a test page cannot read it, click in it or reach the bridge. With an unlocked screen, pick and submit with real clicks. The first look at the Agent list starts the annotator daemon, in a new home too: wait for `data/browser-annotator/daemon.json`.
 - **A page cannot send.** A page that tries `window.webkit.messageHandlers.herdrAnnotator`, `window.__herdrAnnotatorBridge`, a made-up Alt+A or a click it makes itself reaches no terminal. `tests/page-cannot-type.property.test.mjs` does this in WKWebView and in Chrome.
+- **Send and send again without a click.** `POST /submit` with `{terminal, globalNote, annotations}` and `POST /resend` with `{id}` at the port and with the `x-annotator-token` of that `daemon.json` do what 提交 and 重发 do. Both texts must be the same in `node $V hc read <terminal>`. This does not prove the buttons.
+- **The page as the person sees it.** `POST /snapshot` with `{tabId, outPath}` at the web view host (`data/web-viewer/daemon.json`, header `x-webview-token`) writes a PNG of the page with the annotator on it. The `activeTabId` of `GET /health` is the `tabId`.
 - **Agent stub.** `node $V agent` seeds an agent terminal to receive a submit; read a terminal with `node $V hc read <terminal>`.
 
 ## Gotchas
 
 - An annotation goes to a running Agent only. A shell, or a terminal whose Agent has quit, is refused with `没有发送`, so start the stub first.
 - The window screenshot captures only the GPUI frame, **not** the native WKWebView pixels. Verify page content by the page's own callbacks (e.g. a local server's `/report`), not OCR.
-- `file://` navigation triggered from an `http` page is blocked by WKWebView (good). Downloads (`application/octet-stream`) silently do nothing (no download delegate).
-- `annotator-daemon.mjs` runs `pgrep -f .../annotator-daemon.mjs` and SIGTERMs every match owned by the user — it can kill other windows' (and a real user's) daemons. In a test window, put a `pgrep` shim in `$WBV_DIR/bin` that filters to your own dir before opening the Browser panel.
-- The daemon needs both a stateFile and dataRoot; web-viewer boots it with only the dataRoot, so page-triggered auto-start currently fails (`exit 2`) until the Browser panel has started it once.
+- The host docks its pages to the Herdr with the same `HERDR_APP_HOME`, by the environment that Herdr was started with. Before version 3 it took the biggest window named Herdr, which is the person's. With an unlocked screen, look at `herdrWinId` in `GET /health` first.
+- `file://` navigation triggered from an `http` page is blocked by WKWebView (good).
+- WebKit keeps a page's data under the name of the host's program in the real `~/Library`, whatever `HOME` says. The harness and the tests set `CFFIXED_USER_HOME` to a folder of their own, or they would share cookies with the person. A host you start by hand needs it too. It forgets cookies at the end.
+- JavaScript that the host runs counts as a click for WebKit, not for the rules above: use the probe's `{"do":"click"}` before a second window or file.
+- With the screen locked the mod hides the web view, so the probe sees no page until `POST /sync` with `visible: true`; the editor's HTML pane does not open one at all.
+- With the screen locked the web view window is not on screen, so keys do not reach the page either.
 - Notes live only in page memory — reload/navigation loses them (**Not driven yet**).
