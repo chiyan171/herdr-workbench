@@ -584,6 +584,19 @@
           "size": {
             "px": 0
           }
+        },
+        {
+          "id": "scheduler-service",
+          "type": "block",
+          "content": {
+            "mod": "scheduler",
+            "props": {
+              "service": true
+            }
+          },
+          "size": {
+            "px": 0
+          }
         }
       ]
     }

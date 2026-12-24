@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 
 // The daemon looks for its login item in the home folder. It must not find the one of the person who runs the tests.
@@ -406,4 +407,87 @@ test("SR11: a prompt goes to an agent only, never into a shell that has taken it
   // An agent that never says how it is works as before, as long as it is the terminal's own program.
   res = await run("t6", { state: "live", argv: ["opencode"], reported: false, status: null }, { agent: "opencode" });
   assert.deepEqual([typed("t6"), res.status, res.addr], ["for t6\n", "ok", "t6"]);
+});
+
+// The panel's code runs whole, on elements that only keep their texts, with the real shell behind `exec`.
+const ui = globalThis.__sched = { props: {}, exec: (cmd, args) => new Promise((r) => execFile(cmd, args, (e, stdout, stderr) => r({ code: e ? 1 : 0, stdout, stderr }))) };
+const stubs = {
+  kit: `const el = () => new Proxy({ texts: [] }, { get: (o, k, me) => k in o ? o[k] : (...a) => {
+      if (k === "when") return a[0] ? a[1](me) : me;
+      if (k === "child") o.texts.push(...(typeof a[0] === "string" ? [a[0]] : a[0]?.texts ?? []));
+      return me;
+    } });
+    class Field { value() { return ""; } set_value() {} on() {} release() {} }
+    export class View {}
+    export const div = el, svg = el, v_flex = el, h_flex = el, v_virtual_list = el, Input = { new: el }, Textarea = Input, Scrollbar = { vertical: el };
+    export const InputState = { new: () => new Field() }, TextareaState = InputState, VirtualListScrollHandle = InputState, ScrollHandle = InputState;`,
+  herdr: `const ui = globalThis.__sched, none = () => null, list = () => [];
+    export const appHome = () => ui.appHome, home = () => ${JSON.stringify(HOME)}, checking = () => false, settings = () => ({}), props = () => ui.props;
+    export const window = () => ({ platform: "macos", visible: true }), theme = () => new Proxy({}, { get: () => "#112233" });
+    export const focused = none, shared = none, setShared = none, notify = none, openOverlay = none, closeOverlay = none, run = none, panes = list, spaces = list, terminals = list, keys = list;
+    export const nextCommand = () => new Promise(() => {}), exec = (...a) => ui.exec(...a), hc = none, readTextFile = none;`,
+};
+const code = (js) => ({ url: `data:text/javascript,${encodeURIComponent(js)}`, shortCircuit: true });
+const hooks = registerHooks({ resolve: (spec, ctx, next) => spec.startsWith("gpui-") ? code(stubs.kit) : spec === "herdr" ? code(stubs.herdr) : next(spec, ctx) });
+after(() => hooks.deregister());
+globalThis.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
+async function mount(t, props) {
+  const { default: Scheduler } = await import("../overlay/mods/scheduler/main.js");
+  const view = new Scheduler(), timers = [];
+  const cx = { notify() {}, sleep, focus_handle: () => ({}), spawn: (fn) => { fn(cx); }, timer: { after() {}, every: (ms, fn) => { timers.push(() => fn(cx)); return { cancel: () => { timers.length = 0; } }; } } };
+  ui.props = props;
+  view.init(props, cx);
+  t.after(() => view.close());
+  return { view, texts: () => view.render(cx).texts, tick: () => timers.forEach((fn) => fn()) };
+}
+
+test("SR12: saved tasks run although nobody opened the panel, and nothing is started without one", { skip: NO_SH }, async (t) => {
+  const layout = JSON.parse(fs.readFileSync(new URL("../overlay/layouts/herdr-powertools.json", import.meta.url), "utf8"));
+  const block = layout.children.find((c) => c.id === "work").children.find((c) => c.content?.mod === "scheduler");
+  assert.equal(block?.size.px, 0, "a part of the scheduler is always there, without taking room");
+  ui.appHome = fs.mkdtempSync(path.join(os.tmpdir(), "sched-app-"));
+  fs.mkdirSync(path.join(ui.appHome, "mods"));
+  fs.symlinkSync(path.dirname(DAEMON), path.join(ui.appHome, "mods/scheduler"));
+  const dir = path.join(ui.appHome, "data/scheduler"), state = path.join(dir, "daemon.json");
+  const pid = () => { try { return JSON.parse(fs.readFileSync(state, "utf8")).pid; } catch { return 0; } };
+  t.after(async () => {
+    const last = pid();
+    if (last && alive(last)) process.kill(last);
+    await until("the daemon is gone", () => !last || !alive(last));
+    fs.rmSync(ui.appHome, { recursive: true, force: true });
+  });
+  const save = (enabled) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "jobs.json"), JSON.stringify({ v: 1, jobs: [{ id: "a", name: "a", agent: "shell", prompt: "true", enabled, schedule: daily("09:00") }] }));
+  };
+
+  const { tick, texts } = await mount(t, block.content.props);
+  assert.deepEqual(texts(), []);
+  await sleep(500);
+  save(false);
+  tick();
+  await sleep(500);
+  assert.equal(pid(), 0, "no task, or only a paused one");
+  save(true);
+  tick();
+  const first = await until("the daemon is up", pid);
+  await sleep(500); // the panel's code has seen that too: a start it takes for failed holds the next one back for 3 s
+  process.kill(first, "SIGKILL");
+  await until("it is gone", () => !alive(first));
+  await until("it is up again", () => { tick(); return pid() !== first && pid(); }, 30000);
+});
+
+test("SR13: the panel says when saved tasks will not run by themselves", async (t) => {
+  ui.appHome = path.join(HOME, "no-app");
+  const { exec } = ui;
+  ui.exec = async () => ({ code: 1, stdout: "", stderr: "" }); // it starts nothing here
+  t.after(() => { ui.exec = exec; });
+  const { view, texts } = await mount(t, {});
+  const hint = () => texts().includes("电脑重启后，要先打开 Herdr，任务才会执行");
+  view.jobs = [];
+  assert.equal(hint(), false);
+  view.jobs = [{ id: "a", name: "a", agent: "shell", enabled: true, schedule: daily("09:00") }];
+  assert.equal(hint(), true);
+  view.launchAgent = { supported: true, installed: true, loaded: true };
+  assert.equal(hint(), false);
 });

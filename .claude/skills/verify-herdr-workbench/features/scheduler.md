@@ -20,7 +20,7 @@ A person sets up tasks that run a shell command or an agent at set times, and re
 Preconditions:
 
 - Fresh `up`. In the steps, `J=$WBV_DIR/home/.config/herdr-app/data/scheduler`.
-- Write the task file before the panel opens for the first time. The process behind the panel reads it only when it starts.
+- Write the task file before the window opens. The process behind the panel reads it only when it starts.
 
 - **Seed a task.** `mkdir -p $J`, then write `$J/jobs.json`: `{"v":1,"jobs":[{"id":"job_demo","name":"demo task","agent":"shell","prompt":"date >> ~/ran.log","enabled":true,"schedule":{"mode":"interval","everyMinutes":1,"daysOfWeek":[0,1,2,3,4,5,6]}}]}`.
 - **List.** `node $V key ctrl-cmd-t`, `node $V see "demo task"`, `node $V shot sched`.
@@ -34,9 +34,9 @@ Preconditions:
 
 ## Gotchas
 
-- Nothing runs until the panel has been opened once. `ls $J` shows no `daemon.json` before that.
+- The background process starts with the window if a task is switched on, and is looked after each minute, also when the panel was never opened (the 0px block `scheduler-service` of the layout). Without a task there is no `daemon.json` until the panel opens.
 - With the screen locked the window counts as hidden and the panel does not refresh by itself. Use `do scheduler.refresh`. The tasks still run.
-- Commands such as `scheduler.refresh` exist only while the panel is open.
+- Commands such as `scheduler.refresh` do something only while the panel is open. `do` says ok either way.
 - `verify.mjs restart` does not stop the background process: `daemon.json` keeps the same pid. To test a cold start, stop that pid first, and check that its command line holds `$WBV_DIR`.
 - The process adds folders such as `/opt/homebrew/bin` to its PATH, so an agent CLI without a stub could be the real one. Use Shell tasks, or the stub `claude`.
 - A list without tasks but with red text means `jobs.json` can't be read. The text names the file and says how to go on.

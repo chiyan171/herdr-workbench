@@ -210,6 +210,14 @@ export default class SchedulerView extends View {
       this.popup.init(cx);
       return;
     }
+    // The layout has a copy without a face that is always there: saved tasks run although nobody opens the panel.
+    if (p.service) {
+      this.service = true;
+      if (checking()) return;
+      this.startDaemon(cx);
+      this._pollTimer = cx.timer.every(60000, (cx) => this.startDaemon(cx));
+      return;
+    }
     this.standalone = Boolean(p.standalone);
     this.handle = cx.focus_handle();
     this.listScroll = VirtualListScrollHandle.new();
@@ -295,6 +303,15 @@ export default class SchedulerView extends View {
           else if (cmd === "new") this.openNewEditor(cx);
         } catch {}
       }
+    });
+  }
+
+  startDaemon(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const { jobs } = JSON.parse(await readFile(`${dataRoot()}/jobs.json`, "utf8"));
+        if (jobs.some((j) => j.enabled !== false)) await ensureDaemon((ms) => cx.sleep(ms));
+      } catch {} // no task yet, or the panel says what is wrong
     });
   }
 
@@ -869,7 +886,7 @@ export default class SchedulerView extends View {
         this.lastJobsFp = JSON.stringify([this.jobs, this.launchAgent]);
         notify({
           title: next ? "已开启后台常驻自启" : "已关闭后台常驻自启",
-          body: next ? "关闭 Herdr 窗口或重启 Mac 后定时任务仍会照常执行。" : "仅在 Herdr 运行期间执行定时任务。",
+          body: next ? "重启 Mac 后，不打开 Herdr 也会执行定时任务。" : "电脑重启后，要先打开 Herdr，任务才会执行。",
           level: "info",
           timeout: 3000,
         });
@@ -1244,6 +1261,7 @@ export default class SchedulerView extends View {
 
   render(cx) {
     if (this.popup) return this.popup.render(cx);
+    if (this.service) return div();
     const pendingPick = shared(MODEL_PICK_KEY);
     const expectedNonce = `${this.instanceId}:${this.menuNonce}`;
     if (pendingPick && !this.takingPick && pendingPick.nonce === expectedNonce && Date.now() - (pendingPick.at ?? 0) < 10000) {
@@ -1293,7 +1311,7 @@ export default class SchedulerView extends View {
       .child(div().flex_1())
       .when(Boolean(this.launchAgent?.supported), (e) => e.child(h_flex().id("sc-la").h(22).px(6).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
         .bg(laOn ? tint(t.ansi2, "1f") : t.raised).text_size(10.5).text_color(laOn ? t.ansi2 : t.muted)
-        .tooltip("macOS LaunchAgent：开启后关闭 Herdr 窗口或重启电脑仍自动运行定时任务")
+        .tooltip("macOS LaunchAgent：开启后重启电脑，不打开 Herdr 也会执行定时任务")
         .on_click((_e, cx) => this.toggleLaunchAgent(cx))
         .child(div().w(6).h(6).rounded(3).bg(laOn ? t.ansi2 : t.dim))
         .child(compactHeader ? (laOn ? "自启" : "未自启") : (laOn ? "后台自启: 开" : "后台自启: 关"))))
@@ -1336,6 +1354,8 @@ export default class SchedulerView extends View {
                 return out;
               }).track_scroll(this.listScroll).size_full().on_item_click((id, cx) => this.loadRuns(id, cx))))
             .child(scrollLane("sc-jobs-vlist")))
+      .when(activeCount > 0 && !laOn, (e) => e.child(div().flex_none().px(10).py(5).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim)
+        .child("电脑重启后，要先打开 Herdr，任务才会执行")))
       .when(isWide, (e) => e.child(div().id("sc-left-split").absolute().top(0).bottom(0).right(-4).w(7).cursor_col_resize()
         .hover((s) => s.bg(tint(t.accent, "35")))
         .on_mouse_down("left", (ev, cx) => {
