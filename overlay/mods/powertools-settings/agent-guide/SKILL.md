@@ -9,7 +9,7 @@ This works in a terminal of Herdr on the user's own computer. If `$HC_TERMINAL_I
 
 ## Let another agent do a part
 
-Read `hc --skill` first: it is the manual for helpers. The short form:
+This is enough for one or two helpers. For more, `hc --skill` is the manual.
 
 ```sh
 hc templates                       # roles that are ready, such as reviewer and implementer
@@ -17,10 +17,12 @@ hc run --bg --name review --cwd "$PWD" reviewer "Review only src/x.js. Write the
 hc wait --children all             # one wait per tool call
 ```
 
-- Give each helper a name, an exact scope, and a file for a long result. The user sees it in the sidebar.
+- Give each helper a name and an exact scope. The user sees it in the sidebar.
+- For a long result name a file that is not there yet, outside the repository: `mktemp -d` makes a folder for it.
 - The templates start Claude Code. For another agent, name its command instead of the template, such as `codex --no-daemon`.
 - Start a helper with its normal permissions. If it is `blocked`, it waits for the user: say so, do not force it.
-- Read the result yourself before you call it done. Then `hc kill review; hc rm review`.
+- `hc wait` says that the helper stopped, not that it did the work. Read the result yourself before you call it done. Is there none, look with `hc read review` and ask once more with `hc send --wait review "…"`. Still none: tell the user, and do not pass off your own work as the helper's.
+- When you have the result: `hc kill review; hc rm review`.
 
 ## Show the user something
 
@@ -33,12 +35,14 @@ Only when the user wants to see it. Paths are absolute.
 | Image, PDF, Office file | `docview` | `{"file":"/abs/path/shot.png"}` |
 | Text or code, to read or edit | `file-editor` | `{"file":"/abs/path/notes.md"}` |
 
-In a new tab, or beside your own terminal. `herdr-app ls` gives the `pane` of the terminal `$HC_TERMINAL_ID`:
+Beside your own terminal, so that the user can read it next to the chat. Something large goes in a new tab. `herdr-app ls` gives the `pane` of the terminal `$HC_TERMINAL_ID`:
 
 ```sh
-herdr-app do tab.new --name review --mod web-viewer --props '{"file":"/abs/path/review.html"}'
 herdr-app do pane.split --direction right --pane <pane> --mod web-viewer --props '{"file":"/abs/path/review.html"}'
+herdr-app do tab.new --name review --mod web-viewer --props '{"file":"/abs/path/review.html"}'
 ```
+
+The answer has the new `pane`: it is open. You can't see it, and `herdr-app ls` lists terminals only, so do not say how it looks. Both take the keyboard from the user. If the user did not just ask for it, add `--focus false` to `tab.new`.
 
 `web-viewer` works on macOS only. Elsewhere use `file-editor` for an HTML file, and give the user the address of a web page. Windows PowerShell 5.1 drops the inner quotes: write them as `\"`.
 
