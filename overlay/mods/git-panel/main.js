@@ -23,6 +23,7 @@ import Menu, { any, height } from "./menu.js";
 import Naming from "./naming.js";
 import BranchPicker, { missingUpstreamBadge } from "./review-base.js";
 import Confirm from "./confirm.js";
+import PullReview from "./pr-review.js";
 import Failure from "./failure.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import * as ops from "./ops.js";
@@ -217,7 +218,7 @@ export default class GitPanel extends View {
   init(_props, cx) {
     // Opened by itself as a popup or a dialog: the menu, the name prompt, the question.
     const p = (_props && typeof _props === "object" && Object.keys(_props).length) ? _props : (props() ?? {});
-    const Other = p?.reviewBase || p?.branchPicker ? BranchPicker : p?.failure ? Failure : p?.menu ? Menu : p?.naming ? Naming : p?.confirm ? Confirm : null;
+    const Other = p?.reviewBase || p?.branchPicker ? BranchPicker : p?.failure ? Failure : p?.menu ? Menu : p?.naming ? Naming : p?.confirm ? Confirm : p?.prReview ? PullReview : null;
     if (Other) {
       this.overlay = p?.overlay ?? null;
       if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
@@ -231,7 +232,6 @@ export default class GitPanel extends View {
     this.standalone = Boolean(p?.standalone);
     this.pin = (!this.standalone && typeof p?.root === "string") ? { cwd: p.root, on: p.on ?? null } : null;
     this.initialTarget = (typeof p?.root === "string" && p.root) ? { cwd: p.root, on: p.on ?? null } : null;
-    this.remoteVText = "";
     this.ownTab = null;
     this.pending = {};
     this.handle = cx.focus_handle();
@@ -375,6 +375,7 @@ export default class GitPanel extends View {
     }
     this.ghForge?.close?.();
     this.glForge?.close?.();
+    this.other?.close?.();
   }
 
   where() {
@@ -471,7 +472,7 @@ export default class GitPanel extends View {
     for (const fg of [this.ghForge, this.glForge]) {
       if (!fg) continue;
       fg.items = []; fg.selectedKey = null; fg.detail = null; fg.loadedKey = ""; fg.error = null;
-      fg.creating = false; fg.configuring = false; fg.mergeConfirm = false; fg.diffPreview = "";
+      fg.creating = false; fg.configuring = false; fg.landing.close(); fg.agentPick = null; fg.diffPreview = "";
     }
     this.sel = null; this.detailClosed = false; this.details = new Map(); this.empty = null; this.offer = null; this.wanted = null;
     this.treeFolded = new Set(); this.workFolded = new Set();
@@ -642,7 +643,6 @@ export default class GitPanel extends View {
           snapRemoteSig = snap.remoteSig || "";
           snapShallowSig = snap.shallowSig || "";
           snapSampledTips = Array.isArray(snap.sampledTips) ? snap.sampledTips : null;
-          this.remoteVText = snap.remotes.remoteVText || "";
           // Confirm repo identity before reusing (on, root) history window across subdirectories of the same repo!
           if (!this.root && rootHint && snap.at.root === rootHint.root) {
             hydrateRepoSnap(this, rootHint);
@@ -1019,8 +1019,8 @@ export default class GitPanel extends View {
     this.hubBusy = true; this.hubAt = Date.now();
     cx.spawn(async (cx) => {
       try {
-        const repo = this.hubRoot === root && this.hub?.repo ? this.hub.repo : await hub.repo(root, on, this.remoteVText);
-        const data = repo ? await hub.read(root, on, repo.localRepo ?? null) : {};
+        const repo = this.hubRoot === root && this.hub?.repo ? this.hub.repo : await hub.repo(root, on);
+        const data = repo ? await hub.read(root, on, repo.spec) : {};
         if (this.root === root) { this.hub = { repo, ...data }; this.hubRoot = root; cx.notify(); }
       } catch { /* no marks */ }
       this.hubBusy = false;
@@ -1319,6 +1319,19 @@ export default class GitPanel extends View {
   activeWriter() {
     const list = this.modelCatalog?.writers?.length ? this.modelCatalog.writers : write.WRITERS;
     return write.writer(this.writer, list);
+  }
+
+  // What the pull request view knows of the checkout.
+  forgeCtx() {
+    return {
+      root: this.root,
+      on: this.on,
+      branch: this.status?.branch || "",
+      remotes: this.forgeRemotes,
+      writer: () => this.activeWriter(),
+      onGitChanged: (cx) => { this.stale = true; this.refresh(cx); },
+      openDiff: (source) => this.pane(DIFF, { root: this.root, source }),
+    };
   }
 
   syncModels(cx, activeSpace = null, allPanes = null, foc = null) {
@@ -1691,6 +1704,7 @@ export default class GitPanel extends View {
     setShared(`${mod}.open`, { tab, on: this.on ?? null, at: Date.now(), ...ask });
     if (there) run("pane.focus", { pane: there.pane });
     else run("pane.split", { pane: beside.pane, direction: "right", mod, props: { tab } });
+    return true;
   }
 
   // Shows a file's diff: of what is not committed (`group`: "staged" or "unstaged"), of a
@@ -2539,7 +2553,7 @@ export default class GitPanel extends View {
                   const row = rows.find((r) => r.key === key);
                   if (row) this.handleWorkRowClick(row, hit, here, cx);
                 })
-                .on_item_secondary_click((key, cx) => {
+                .on_item_secondary_click((key, _event, cx) => {
                   const row = rows.find((r) => r.key === key);
                   if (!row) return;
                   if (row.type === "file") {
@@ -2625,7 +2639,7 @@ export default class GitPanel extends View {
                   const row = rows.find((r) => r.key === key);
                   if (row) this.handleWorkRowClick(row, hit, here, cx);
                 })
-                .on_item_secondary_click((key, cx) => {
+                .on_item_secondary_click((key, _event, cx) => {
                   const row = rows.find((r) => r.key === key);
                   if (!row) return;
                   if (row.type === "file") {
@@ -2951,13 +2965,7 @@ export default class GitPanel extends View {
     if (!this.root) el.child(div().p(14).text_color(t.dim).child(resolveEmptyRepoLabel({ error: this.error, loading: this.loading, stale: this.stale, contextChanged: this.key() !== this.context })));
     else if (lay.showWorkColumn && (this.mainTab === "github" || this.mainTab === "gitlab")) {
       const ctrl = this.mainTab === "gitlab" ? this.glForge : this.ghForge;
-      el.child(ctrl.render(t, {
-        root: this.root,
-        on: this.on,
-        branch: this.status?.branch || "",
-        remotes: this.forgeRemotes,
-        onGitChanged: (cx2) => { this.stale = true; this.refresh(cx2); },
-      }, isWide, cx));
+      el.child(ctrl.render(t, this.forgeCtx(), isWide, cx));
     } else if (lay.showWorkColumn) {
       const nextSel = resolveWideSelection({
         sel: this.sel,
@@ -3037,13 +3045,7 @@ export default class GitPanel extends View {
             .bg(this.sidebarForgeProvider === "gitlab" ? t.selected : t.raised)
             .text_color(this.sidebarForgeProvider === "gitlab" ? t.foreground : t.muted)
             .on_click((_e, cx) => { if (this.sidebarForgeProvider === "gitlab") return; this.sidebarForgeProvider = "gitlab"; this.remember("sidebarForgeProvider", "gitlab"); cx.notify(); }).child("GitLab MR")))
-          .child(ctrl.render(t, {
-            root: this.root,
-            on: this.on,
-            branch: this.status?.branch || "",
-            remotes: this.forgeRemotes,
-            onGitChanged: (cx2) => { this.stale = true; this.refresh(cx2); },
-          }, false, cx));
+          .child(ctrl.render(t, this.forgeCtx(), false, cx));
       }
     }
     // Floating state & note overlays (Zero-CLS + click-through protected)

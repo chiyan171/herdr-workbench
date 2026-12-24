@@ -13,16 +13,16 @@ import {
   splitArgs, upsertProfile,
 } from "../overlay/mods/agent-orchestrator/profiles-core.js";
 import {
-  canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem,
-  extractTerminalStatus, finishInFlight, isTerminalReady, moveItem, observeTerminalStatus,
-  pruneClosedTerminals, queueCountsMap, removeItem, setPaused,
+  canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem,
+  extractTerminalStatus, finishInFlight, isTerminalReady, moveItem, normalizeQueueStore, observeTerminalStatus,
+  queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, setPaused, trackGoneTerminals,
 } from "../overlay/mods/agent-orchestrator/queue-core.js";
 import {
   buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput, stripAnsi,
 } from "../overlay/mods/agent-orchestrator/handoff-core.js";
 import {
   buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
-  evaluateWorktreeCleanup, parseWorktreeInspectOutput, slugifyBranch,
+  evaluateWorktreeCleanup, parseWorktreeInspectOutput, slugifyBranch, remoteIsRepo,
 } from "../overlay/mods/agent-orchestrator/worktree-core.js";
 
 function mulberry32(seed) {
@@ -146,14 +146,72 @@ test("AO2: 300-step adversarial Prompt Queue safety proof (NEVER drains on block
   assert.equal(isTerminalReady({ state: "live", status: { app: "antigravity", state: "blocked" } }), false);
   assert.equal(isTerminalReady({ state: "exited", status: { app: "antigravity", state: "done" } }), false);
 
-  // Verify pruneClosedTerminals removes exited terminals & queueCountsMap stays consistent.
+  // queueCountsMap stays consistent, and a closed terminal with nothing queued leaves no entry behind.
   clearQueue(store, addr);
   enqueueItem(store, "t99", "hello", now);
   assert.equal(queueCountsMap(store).t99.count, 1);
   assert.equal(removeItem(store, "t99", store.byTerminal.t99.items[0].id), true);
   assert.equal(queueCountsMap(store).t99, undefined);
   enqueueItem(store, "t-dead", "bye", now);
-  assert.equal(pruneClosedTerminals(store, new Set(["t99"])), 2);
+  assert.equal(trackGoneTerminals(store, new Map([["t99", {}]]), [{ name: null, layout: "ready" }], now).changed, true);
+  assert.deepEqual(Object.keys(store.byTerminal), ["t99", "t-dead"]);
+});
+
+test("AO2c: an item on its way can't be changed or taken twice, and one that was not sent goes back to its place", () => {
+  const store = createQueueStore(), [a, b, c] = ["a", "b", "c"].map((text) => enqueueItem(store, "t1", text, 1)), entry = store.byTerminal.t1;
+  const order = () => entry.items.map((x) => x.text).join("");
+  assert.equal(claimItem(store, "t1", b.id, 5).text, "b");
+  assert.deepEqual([editItem(store, "t1", b.id, "B"), claimItem(store, "t1", c.id, 5), claimItem(store, "t1", b.id, 5), order()], [false, null, null, "ac"]);
+  requeueInFlight(store, "t1");
+  assert.deepEqual([order(), Object.keys(entry.items[1]).sort()], ["abc", ["createdAt", "id", "text"]]);
+  claimItem(store, "t1", c.id, 5);
+  finishInFlight(store, "t1", false, "no", c);
+  assert.deepEqual([order(), entry.paused], ["abc", true]);
+  assert.equal(claimNextItem(store, "t1"), null, "a paused queue sends nothing by itself");
+  assert.deepEqual([editItem(store, "t1", b.id, "  "), editItem(store, "t1", b.id, " B2 "), order()], [false, true, "aB2c"]);
+  setPaused(store, "t1", false);
+  observeTerminalStatus(store, "t1", { state: "live", status: "idle" }, 1000);
+  entry.editing = a.id;
+  assert.equal(canDrainTerminal(store, "t1", { state: "live", status: "idle" }, 9000), false);
+  assert.equal(normalizeQueueStore(JSON.stringify(store)).byTerminal.t1.editing, undefined, "a crash does not leave an item locked");
+  entry.editing = null;
+  assert.equal(canDrainTerminal(store, "t1", { state: "live", status: "idle" }, 9000), true);
+  // The session restarts in a new terminal while an item is open: nobody could unlock it there.
+  entry.editing = a.id;
+  releaseQueueRestartHold(store, "t1", null, { sameSession: true, newAddr: "t9" });
+  observeTerminalStatus(store, "t9", { state: "live", status: "idle" }, 10000);
+  assert.equal(canDrainTerminal(store, "t9", { state: "live", status: "idle" }, 19000), true);
+});
+
+test("AO2b: what is queued for a terminal that is gone stays 30 days after it was closed, as long as it takes while its machine is away, and never reaches another terminal", () => {
+  const DAY = 86400000, here = { name: null, layout: "ready" }, box = (layout) => [here, { name: "box", layout }];
+  const make = (addr) => { const s = createQueueStore(); enqueueItem(s, addr, "mine", 0); trackGoneTerminals(s, new Map([[addr, { title: "Claude", created_ms: 5 }]]), box("ready"), 0); return s; };
+  const reload = (s) => normalizeQueueStore(JSON.stringify(s), 0);
+
+  let s = make("box/t1");
+  for (let day = 0; day < 400; day += 10) { trackGoneTerminals(s, new Map(), box("unavailable"), day * DAY); if (day % 50 === 0) s = reload(s); }
+  assert.deepEqual([s.byTerminal["box/t1"].items[0].text, s.byTerminal["box/t1"].goneAt], ["mine", null]);
+  trackGoneTerminals(s, new Map([["box/t1", { title: "Claude", created_ms: 5 }]]), box("ready"), 400 * DAY);
+  assert.deepEqual([s.byTerminal["box/t1"].gone, s.byTerminal["box/t1"].paused], ["", true]);
+
+  s = make("box/t1");
+  assert.deepEqual(trackGoneTerminals(s, new Map(), box("ready"), 1000).closed, [], "a machine may be ready before its terminals are listed");
+  assert.deepEqual(trackGoneTerminals(s, new Map(), box("ready"), 7000).closed, [{ addr: "box/t1", title: "Claude", count: 1 }]);
+  s = reload(s); // a restart of the app neither says it again nor starts the 30 days again
+  for (const at of [7000 + DAY, 7000 + 29 * DAY]) assert.deepEqual(trackGoneTerminals(s, new Map(), box("ready"), at).closed, []);
+  assert.equal(s.byTerminal["box/t1"].title, "Claude");
+  // Back for a while: the next time it is closed, the 30 days begin then.
+  const back = reload(s);
+  trackGoneTerminals(back, new Map([["box/t1", { title: "Claude", created_ms: 5 }]]), box("ready"), 7000 + 30 * DAY);
+  for (const at of [40 * DAY, 40 * DAY + 6000, 41 * DAY]) trackGoneTerminals(back, new Map(), box("ready"), at);
+  assert.equal(back.byTerminal["box/t1"].items.length, 1);
+  trackGoneTerminals(s, new Map(), box("ready"), 7000 + 31 * DAY);
+  assert.deepEqual(s.byTerminal, {});
+
+  // The core that a terminal belonged to was thrown away, and a new one counts from t1 again.
+  s = reload(make("t1"));
+  trackGoneTerminals(s, new Map([["t1", { title: "Codex", created_ms: 9 }]]), [here], 1000);
+  assert.deepEqual([s.byTerminal.t1.paused, s.byTerminal.t1.items.length], [true, 1]);
 });
 
 test("AO3: real-git 1-RTT Handoff script collects branch, status, staged & unstaged diff stat", { skip: process.platform === "win32" && "POSIX sh remote script" }, () => {
@@ -413,4 +471,14 @@ test("AO9: cross-platform SSH resolveTargetPlatform & buildLaunchArgv handle all
   for (const plat of ["macos", "windows", "posix", ""]) {
     assert.deepEqual(buildLaunchArgv(profNoEnv, { platform: plat }), ["codex", "--full-auto"]);
   }
+});
+
+test("AO-REPO: a remote is the PR's repository only when the whole path is the same, nested GitLab groups too", () => {
+  for (const url of ["https://github.com/o/r.git", "git@github.com:O/R.git", "ssh://git@github.com:22/o/r/"]) assert.equal(remoteIsRepo(url, "o/r"), true, url);
+  for (const url of ["https://github.com/fork/r.git", "", undefined]) assert.equal(remoteIsRepo(url, "o/r"), false, String(url));
+  for (const repo of ["a/sub/x", "gitlab.example/a/sub/x", "gitlab.example:8443/a/sub/x"]) {
+    assert.equal(remoteIsRepo("git@gitlab.example:a/sub/x.git", repo), true, repo);
+    assert.equal(remoteIsRepo("git@gitlab.example:b/sub/x.git", repo), false, repo);
+  }
+  assert.equal(remoteIsRepo("https://github.com/o/r", ""), false);
 });

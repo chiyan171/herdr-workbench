@@ -29,6 +29,7 @@ import {
   setAgentFold, setAllAgentFold, sortSpaceAgents, spaceRowsView, helperAddresses, shortAge, unfiledId, CLOSED_PAGE,
 } from "./space-agents.js";
 import { SpaceSessions, CLOSE_KEY, DELETE_KEY, OPEN_KEY } from "./space-sessions.js";
+import { SpacePrs } from "./space-prs.js";
 import {
   BATCH_CLOSE_KEY, BATCH_DELETE_KEY, BATCH_OPEN_KEY,
   closedSelId, groupSelectionState, liveSelId, pruneSelection, selectRange, summarizeSelection,
@@ -39,6 +40,7 @@ import * as model from "./model.js";
 import * as opening from "./open.js";
 import * as external from "./external-apps.js";
 import * as stacks from "./stacks.js";
+import { endOf, openPort, openTunnels } from "./port-tunnel.js";
 import Menu, { naming, openMenu } from "./menu.js";
 import Naming from "./naming.js";
 import Confirm from "./confirm.js";
@@ -275,6 +277,7 @@ export default class Spaces extends View {
       }
     });
     this.sessions = new SpaceSessions();
+    this.prs = new SpacePrs(); // the pull request of each space's branch
     this.batchMode = false;
     this.selected = new Set();
     this.selectionAnchor = null;
@@ -322,8 +325,24 @@ export default class Spaces extends View {
     cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
     this.pollStacks(cx, true);
     cx.timer.every(2000, (cx) => this.pollStacks(cx));
+    cx.timer.every(2000, (cx) => { if (window()?.visible) this.watchTunnels(cx); });
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => { if (window()?.visible) this.checkNew(cx); });
+    cx.timer.every(5000, (cx) => { if (!narrow()) this.prs.look(cx, Object.values(this.git), this.folded); });
+  }
+
+  // Says so when a tunnel to a machine's port drops (a lost connection, a sleep). One the person closed ends without a word.
+  watchTunnels(cx) {
+    const open = openTunnels();
+    for (const t of this.tunnels ?? []) {
+      if (open.some((o) => o.address === t.address)) continue;
+      cx.spawn(async (cx) => {
+        await cx.sleep(1500); // one that never came up is told by who opened it
+        const why = await endOf(t.address);
+        if (why) notify({ title: `到 ${t.on}:${t.port} 的隧道断了`, body: `${why} 再打开一次这个端口就会重连。`, level: "error" });
+      });
+    }
+    this.tunnels = open;
   }
 
   checkNew(cx) {
@@ -987,6 +1006,10 @@ export default class Spaces extends View {
     if (name === "new-folder") openTargetDialog({ kind: "folder", machine: here() });
     else if (name === "new-space") openTargetDialog({ kind: "space", machine: here() });
     else if (name === "layout-locked") notify({ title: "Layout locked", message: "Herdr stays on the Power Tools layout.", level: "info" });
+    else if (name === "dev-servers") {
+      const s = spaces().find((s) => s.active);
+      if (s) this.menu("ports", { id: s.id, on: s.machine ?? null });
+    }
     else if (name === "fold-all" || name === "unfold-all") this.change((m) => model.folders(m).forEach((f) => model.setFolded(m, f.id, name === "fold-all")));
   }
 
@@ -1696,7 +1719,8 @@ export default class Spaces extends View {
   // and master/main go: nearly every space is on one. When the row is full, it
   // and the name both start from their text's width and give way in proportion.
   // Its tooltip (as sheet-side's) says it all: the repo, the branch and how far ahead and behind.
-  gitTail(g, tree, name, t, id) {
+  // `pr`: beside a pull request it has no least width, so that the buttons stay on the row.
+  gitTail(g, tree, name, t, id, pr) {
     const raw = g.branch ?? "detached";
     const fullName = name.toLowerCase();
     const emoji = EMOJI.exec(name)?.[0];
@@ -1713,7 +1737,8 @@ export default class Spaces extends View {
     const full = [`${names.repo(g.name)} \u00b7 ${names.branch(raw)}`, counts].filter(Boolean).join(" ");
     return h_flex()
       .flex_auto()
-      .min_w(where ? SIDE_MIN : 0)
+      .min_w(where && !pr ? SIDE_MIN : 0)
+      .when(pr, (el) => el.flex_shrink(100))
       .justify_end()
       .items_center()
       .text_size(11.5)
@@ -2503,6 +2528,7 @@ export default class Spaces extends View {
     // With dots, a leading emoji is the mark and leaves the name (as sheet-side).
     const emoji = !letters && !tree ? EMOJI.exec(label)?.[0] : null;
     const text = emoji ? label.slice(emoji.length).trimStart() : label;
+    const pr = this.prs.badge(g, t, w.id);
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -2574,8 +2600,9 @@ export default class Spaces extends View {
             .when(sessions > 0, el => el.child(this.sessionBadge(sessions, urgent, on, t)))))
           .when(!tree && !letters, el => el.child(this.dotMark(emoji, fill, sessions > 0 ? this.sessionBadge(sessions, urgent, on, t, "dot") : null)))
           .when(Boolean(tree) && sessions > 0, el => el.child(this.sessionBadge(sessions, urgent, on, t, "inline")))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().when(on || !agentsFolded, (el) => el.font_medium()).text_color(on ? t.foreground : t.muted).child(text))
-          .child(g ? this.gitTail(g, tree, w.name, t, w.id) : div().flex_1())
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().when(pr.length > 0, (el) => el.flex_shrink(100)).when(on || !agentsFolded, (el) => el.font_medium()).text_color(on ? t.foreground : t.muted).child(text))
+          .child(g ? this.gitTail(g, tree, w.name, t, w.id, pr.length > 0) : div().flex_1())
+          .children(pr)
           // A dev container's stacks have a button of their own, after the project's.
           .when(own.some((s) => !s.dev), el => el.child(this.stackButton(w, own.filter((s) => !s.dev), t, "stack")))
           .when(own.some((s) => s.dev), el => el.child(this.stackButton(w, own.filter((s) => s.dev), t, "dev")))
@@ -2905,6 +2932,11 @@ export default class Spaces extends View {
         if (!r) return;
         if (r.op === "site") {
           if (!r.on && stacks.webUrl(r.url)) cx.open_url(r.url);
+          return;
+        }
+        if (r.op === "port") {
+          await openPort({ ...r, space: spaces().find((s) => s.id === r.space) ?? null })
+            .catch((e) => notify({ title: `打不开 ${r.on ?? r.host}:${r.port}`, body: e.message, level: "error" }));
           return;
         }
         this.runStacks(r.op, r.stacks, r.on ?? null, cx);

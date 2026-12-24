@@ -941,7 +941,7 @@ export async function applySessionOp({
   return { ok: true, action, ...done };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [overridesPath, cachePath, action, jsonPayload] = process.argv.slice(2);
   if (!overridesPath || !action) process.exit(2);
   let payload = {};

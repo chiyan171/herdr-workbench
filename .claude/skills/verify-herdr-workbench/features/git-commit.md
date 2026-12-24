@@ -30,7 +30,7 @@ Preconditions:
 - `Reading the repository…` can stay for a second or two after the tab opens.
 - Everything after opening the panel needs clicks, so it needs an unlocked screen.
 - The commit button reads `Commit all (n)` with nothing staged and `Commit n file` once something is.
-- `AI生成提交` would call an agent CLI. Only the stub is on the path, so its result proves nothing about the real one.
+- `AI生成提交` would call an agent CLI. Only the stub is on the path, so its result proves nothing about the real one. On Windows what it is sent is cut to fit a command line: only `tests/pr-create.property.test.mjs` shows that.
 - `gh` and `glab` are not on the path. For the pull request tabs, see [Pull requests](pull-requests.md).
 - The window does not refresh the panel while the screen is locked. Take two shots and read the second, or close the tab and open it again.
 - A message draft belongs to the repository: the dock and every Git tab on it show the same one. It is in `$H/.config/herdr-app/shared.json` under `git-panel.commitDrafts`.

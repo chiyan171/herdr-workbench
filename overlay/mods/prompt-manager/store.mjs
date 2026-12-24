@@ -510,7 +510,7 @@ async function main() {
   process.exitCode = 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((e) => {
     process.stdout.write(JSON.stringify({ ok: false, error: String(e?.message ?? e) }));
     process.exitCode = 1;

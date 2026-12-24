@@ -14,6 +14,7 @@ INSTALL_DEPS=0
 DRY_RUN=0
 SKIP_TESTS=0
 APPLY_UI_PRESET=0
+AGENT_GUIDE="refresh"
 ACTION="install"
 
 while [ $# -gt 0 ]; do
@@ -22,6 +23,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1 ;;
     --skip-tests) SKIP_TESTS=1 ;;
     --apply-ui-preset) APPLY_UI_PRESET=1 ;;
+    --agent-guide) AGENT_GUIDE="on" ;;
     --rollback) ACTION="rollback" ;;
     --uninstall) ACTION="uninstall" ;;
     --doctor) ACTION="doctor" ;;
@@ -40,6 +42,7 @@ Usage:
 Options:
   --install-deps     Install Homebrew runtime dependencies (node, ripgrep, poppler, imagemagick, gh, glab, terminal-browser, libreoffice, hopback, and google-chrome when no Chromium browser is installed)
   --apply-ui-preset  Opt-in to apply the workbench light-theme/zoom UI preset to settings.json (default: preserve user settings)
+  --agent-guide      Opt-in to add a skill for Claude Code, Codex and OpenCode (helpers, showing pages, schedules) and two hc roles to your home; files of yours with the same name stay (default: off; Power Tools Settings turns it on and off)
   --dry-run          Validate source & print planned actions without modifying target
   --skip-tests       Skip running the property & contract test suites after install
   --doctor           Run environment & capability health check (scripts/doctor.mjs)
@@ -145,6 +148,34 @@ canonical_target_path() {
   fi
 }
 
+# Ends the programs of $TARGET that run the code from before. The mod that needs one starts it again.
+stop_programs() {
+  local daemon plist
+  for daemon in \
+    "browser-annotator/annotator-daemon.mjs" \
+    "docview/docview-daemon.mjs" \
+    "file-editor/html-daemon.mjs" \
+    "session-manager/session-daemon.mjs"; do
+    pkill -f "$TARGET/mods/$daemon" 2>/dev/null || true
+  done
+  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
+  pkill -f "$TARGET/data/docview/herdr-docrender" 2>/dev/null || true
+  pkill -f "$TARGET/data/docview/herdr-loconvert" 2>/dev/null || true
+  rm -f "$TARGET/data/docview/daemon.json" "$TARGET/data/web-viewer/daemon.json" "$TARGET/data/session-manager/daemon.json" "$TARGET/data/file-editor-preview/html-daemon.json"
+  # It ends well when told to, so launchd leaves it off. Without the login item Herdr starts it again within a minute.
+  pkill -f "$TARGET/mods/scheduler/scheduler-daemon.mjs" 2>/dev/null || true
+  # One login item per user: leave it alone when it is another Herdr's. It names its program by the real path.
+  plist="$HOME/Library/LaunchAgents/dev.herdr.workbench.scheduler.plist"
+  if grep -qF -e "$TARGET/mods/scheduler/" -e "$(canonical_target_path "$TARGET")/mods/scheduler/" "$plist" 2>/dev/null; then
+    if [ -f "$TARGET/mods/scheduler/scheduler-daemon.mjs" ]; then
+      launchctl kickstart -k "gui/$(id -u)/dev.herdr.workbench.scheduler" >/dev/null 2>&1 || true
+    else
+      rm -f "$plist"
+      launchctl bootout "gui/$(id -u)/dev.herdr.workbench.scheduler" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
 LOCKED_FOR_TARGET=0
 if [ "${HERDR_LOCKED_EXEC:-0}" = "1" ]; then
   CUR_TARGET_CANON="$(canonical_target_path "$TARGET")"
@@ -173,9 +204,8 @@ if [ "$ACTION" = "rollback" ]; then
   fi
   LOCK_OWNER_PID="${HERDR_LOCK_OWNER_PID:-$$}"
   echo "==> Rolling back latest generation in $TARGET ..."
-  pkill -f "$TARGET/mods/docview/docview-daemon.mjs" 2>/dev/null || true
-  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
   "$NODE_BIN" "$INSTALL_LIB" rollback --target "$TARGET" --lock-pid "$LOCK_OWNER_PID"
+  stop_programs
   exit 0
 fi
 
@@ -189,10 +219,10 @@ if [ "$ACTION" = "uninstall" ]; then
     exit $?
   fi
   LOCK_OWNER_PID="${HERDR_LOCK_OWNER_PID:-$$}"
-  echo "==> Uninstalling Herdr Workbench from $TARGET (preserving personal data/) ..."
-  pkill -f "$TARGET/mods/docview/docview-daemon.mjs" 2>/dev/null || true
-  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
+  echo "==> Uninstalling Herdr Workbench from $TARGET (preserving personal data/; scheduled tasks stay there and no longer run) ..."
   "$NODE_BIN" "$INSTALL_LIB" uninstall --target "$TARGET" --overlay "$OVERLAY_DIR" --lock-pid "$LOCK_OWNER_PID"
+  stop_programs
+  "$NODE_BIN" "$OVERLAY_DIR/mods/powertools-settings/agent-guide.mjs" off "$TARGET"
   exit 0
 fi
 
@@ -265,6 +295,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
   FILE_COUNT="$(find "$OVERLAY_DIR" -type f | wc -l | tr -d ' ')"
   echo "[dry-run] Would snapshot existing configs to $TARGET/data/herdr-recovery/generations/<ts>/"
   echo "[dry-run] Would install $MOD_COUNT mods + layout ($FILE_COUNT files) and non-destructively merge settings.json & keys.json into $TARGET"
+  if [ "$AGENT_GUIDE" = "on" ]; then
+    echo "[dry-run] Would add ~/.claude/skills/herdr-workbench, ~/.agents/skills/herdr-workbench and the hc roles reviewer and implementer, unless they exist"
+  fi
   if [ -n "$TB_BIN" ]; then
     echo "[dry-run] terminal-browser detected ($TB_BIN) -> default Web/HTML mode: builtin"
   else
@@ -396,25 +429,15 @@ fi
 
 "$NODE_BIN" "$INSTALL_LIB" commit-install --target "$TARGET" --gen-id "$SNAP_GEN_ID" --lock-pid "$LOCK_OWNER_PID" >/dev/null
 
+if GUIDE_OUT="$("$NODE_BIN" "$TARGET/mods/powertools-settings/agent-guide.mjs" "$AGENT_GUIDE" "$TARGET" 2>&1)"; then
+  [ "$AGENT_GUIDE" = "refresh" ] || echo "==> Guide for agents: $GUIDE_OUT"
+else
+  echo "==> The guide for agents was not updated: $GUIDE_OUT" >&2
+fi
+
 # Reconcile stale background daemons scoped strictly to $TARGET (never affects parallel test daemons)
 if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
-  for daemon in \
-    "browser-annotator/annotator-daemon.mjs" \
-    "docview/docview-daemon.mjs" \
-    "file-editor/html-daemon.mjs" \
-    "session-manager/session-daemon.mjs"; do
-    pkill -f "$TARGET/mods/$daemon" 2>/dev/null || true
-  done
-  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
-  pkill -f "$TARGET/data/docview/herdr-docrender" 2>/dev/null || true
-  pkill -f "$TARGET/data/docview/herdr-loconvert" 2>/dev/null || true
-  rm -f "$TARGET/data/docview/daemon.json" "$TARGET/data/web-viewer/daemon.json" "$TARGET/data/session-manager/daemon.json" "$TARGET/data/file-editor-preview/html-daemon.json"
-  if [ "$(uname -s)" = "Darwin" ] && launchctl list "com.herdr.scheduler" >/dev/null 2>&1; then
-    launchctl kickstart -k "gui/$(id -u)/com.herdr.scheduler" 2>/dev/null || true
-  else
-    # Without the login item Herdr starts it again within a minute, with the new code.
-    pkill -f "$TARGET/mods/scheduler/scheduler-daemon.mjs" 2>/dev/null || true
-  fi
+  stop_programs
 fi
 
 if [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ] && command -v herdr-app >/dev/null 2>&1; then

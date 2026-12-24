@@ -171,9 +171,9 @@ test("OG5: shouldCaptureOverlayBackdrop keeps live webpage visible behind popups
   assert.match(read("overlay/mods/web-viewer/main.js"), /if \(this\.disposed \|\| this\.pendingSync\?\.visible\)/);
   assert.doesNotMatch(read("overlay/mods/file-editor/main.js"), /if \(job\.captureBackdrop\)[\s\S]{0,260}if \(this\.disposed \|\| this\.wvPendingSync\)\s*\{/);
   assert.doesNotMatch(read("overlay/mods/web-viewer/main.js"), /if \(job\.captureBackdrop\)[\s\S]{0,260}if \(this\.disposed \|\| this\.pendingSync\)\s*\{/);
-  assert.match(swift, /private func resolveHostHerdrPid\(\) -> Int32/);
-  assert.match(swift, /herdrPid > 0 \? \(pid == herdrPid\) : \(owner == "Herdr"\)/);
-  assert.match(swift, /if herdrPid > 0 \{ return front\.processIdentifier == herdrPid \}/);
+  assert.match(swift, /private func isOurs\(_ pid: Int32\) -> Bool\?/);
+  assert.match(swift, /guard let mine = isOurs\(pid\) else/);
+  assert.match(swift, /isOurs\(front\.processIdentifier\) == true/);
   // Regression guard: never call cx.notify() synchronously before the first await inside render-triggered sync spawns.
   assert.doesNotMatch(read("overlay/mods/file-editor/main.js"), /else if \(!job\.keepBackdrop\)[\s\S]{0,360}cx\.notify\(\);\s*\n\s*\}/);
   assert.doesNotMatch(read("overlay/mods/web-viewer/main.js"), /else if \(!job\.keepBackdrop && this\.backdropRel\)[\s\S]{0,220}cx\.notify\(\);/);

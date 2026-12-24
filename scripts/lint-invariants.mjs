@@ -901,7 +901,7 @@ for (const [file, groupMods] of [
   ["link-router.js", ["docview", "editor-links", "file-editor", "git-panel", "web-viewer"]],
   ["models.js", ["git-panel", "scheduler"]],
   ["tab-tools.js", ["pane-names", "tabs-names"]],
-  ["session-ref.js", ["session-manager", "mark-agents-unread", "pane-names"]],
+  ["session-ref.js", ["session-manager", "mark-agents-unread", "pane-names", "scheduler"]],
 ]) {
   const base = fs.readFileSync(path.join(MODS_DIR, groupMods[0], file), "utf8");
   for (let i = 1; i < groupMods.length; i++) {
@@ -1040,6 +1040,11 @@ for (const modName of mods) {
     const feMainSrc = fs.existsSync(feMainPath) ? fs.readFileSync(feMainPath, "utf8") : "";
     for (const v of checkOverlayBackdropInvariants(REPO_ROOT, swiftSrc, mainSrc, feMainSrc)) {
       fail(v.file, v.line, v.rule, v.msg);
+    }
+    // A mod that asks for another version than the host has would start a new host every time.
+    const version = swiftSrc.match(/^let DAEMON_VERSION = (\d+)$/m)?.[1];
+    for (const rel of [wvMainRel, "overlay/mods/web-viewer/page-cli.mjs", "overlay/mods/file-editor/webview-bridge.js", "overlay/mods/file-explorer/main.js"]) {
+      if (!fs.readFileSync(path.join(REPO_ROOT, rel), "utf8").includes(`const HOST_VERSION = ${version};`)) fail(rel, 1, "LINT-WV-1", `must ask for version ${version} of the web view host (DAEMON_VERSION in ${wvSwiftRel})`);
     }
   }
 }
@@ -1623,7 +1628,7 @@ export function checkRenderStateCreation(src, rel = "<inline>") {
   return found;
 }
 
-const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isCli = process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isCli) {
   const { violations: found, modCount } = runLint();
   if (found.length > 0) {

@@ -7,14 +7,20 @@ import {
 import { appHome, exec, notify, panes, run, spaces, shared, setShared, window as app } from "herdr";
 import {
   deleteForgeProfile, extractForgeAttachments, filterForgeItems, filterForgeRepos,
-  formatShortAge, maskForgeToken, normalizeForgeMarkdown, resolveForgeRepoTarget,
-  resolveRepoCloneUrl, resolveSelectedItem, resolveVerifiedRemote, shortRepoName,
+  formatShortAge, maskForgeToken, normalizeForgeMarkdown, normalizeGithubPr, normalizeGitlabMr, resolveForgeRepoTarget,
+  resolveRepoCloneUrl, resolveSelectedItem, resolveVerifiedRemote, resolveVerifiedRemoteEntry, shortRepoName,
   upsertForgeProfile,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";
 import { openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
+import { agentsFor, sendItemToAgent } from "./pr-agent.js";
+import { CreateForm } from "./pr-create.js";
+import { Landing } from "./pr-land.js";
+import { prWatch } from "./pr-watch.js";
 import { scrollLane } from "./scroll-lane.js";
+import { bindRows } from "./account-bind.js";
+import { accountOf } from "./forge-account.js";
 
 function webTabName(url) {
   try {
@@ -29,9 +35,10 @@ function webTabName(url) {
 const ROW_H = 68;
 const REPO_ROW_H = 44;
 const LIST_W = 340;
+const DIFF_SHOWN = 16000;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
-// Fields whose text belongs to one thing at a time: a pull request, or the branch of a new one.
+// Fields whose text belongs to one pull request at a time.
 class TextFor {
   constructor(...fields) { this.fields = fields; this.key = ""; this.kept = new Map(); }
   // Shows what was written for `key`, or `start`. The draw calls it: whatever changed what is
@@ -93,9 +100,9 @@ export class ForgeController {
     this.syncInspectGen = 0;
     this.syncRunning = false;
     this.syncResult = null;
-    this.mergeConfirm = false;
+    this.agentPick = null; // the agents to choose from: { item, intent, found }
     this.mergeMethod = "merge";
-    this.mergeDeleteBranch = false;
+    this.landing = new Landing(provider);
     this.busy = null;
     this.diffPreview = "";
     this.loadedKey = "";
@@ -121,12 +128,8 @@ export class ForgeController {
     this.syncFolderInput = InputState.new({ placeholder: "本地文件夹名（默认仓库名）" });
     this.syncBranchInput = InputState.new({ placeholder: "留空自动使用默认分支（如 master / main）" });
     this.commentInput = TextareaState.new({ placeholder: "输入评论或评审意见…", rows: 3 });
-    this.createTitle = InputState.new({ placeholder: provider === "gitlab" ? "MR 标题…" : "PR 标题…" });
-    this.createBase = InputState.new({ placeholder: "目标分支（留空使用默认分支）" });
-    this.createBody = TextareaState.new({ placeholder: "描述本次改动背景、方案与验证结果…", rows: 5 });
-    this.createDraft = false;
     this.comment = new TextFor(this.commentInput);
-    this.form = new TextFor(this.createTitle, this.createBody, this.createBase);
+    this.form = new CreateForm(provider);
 
     this.searchInput.on("change", (_e, cx) => { this.query = this.searchInput.value(); this.scroll.scroll_to_item(0); cx.notify(); });
     this.repoFilterInput.on("change", (_e, cx) => { this.repoQuery = this.repoFilterInput.value(); this.repoScroll.scroll_to_item(0); cx.notify(); });
@@ -140,20 +143,21 @@ export class ForgeController {
     this.syncFolderInput.on("change", (_e, cx) => { this.refreshSyncInspect(cx); });
   }
 
-  // The form's text belongs to a checkout, a repository and a branch.
-  showForm(ctx) {
-    this.form.show([ctx.on ?? "", ctx.root, this.effectiveRepo(ctx), ctx.branch ?? ""].join("\0"), [ctx.branch, "", this.cfg?.defaultBase]);
-  }
-
-  // Opens the form: a click on the list, or its reload, closes it.
   openCreate(ctx) {
     this.creating = true;
     this.configuring = false;
-    this.showForm(ctx);
-    const title = this.createTitle.value();
-    if (this.createBody.value() || (title && title !== ctx.branch)) return;
-    this.createTitle.set_value(ctx.branch || "");
-    this.createBase.set_value(this.cfg?.defaultBase || "");
+    this.form.open(ctx, this.account(ctx)?.defaultBase || "");
+  }
+
+  // A pull request that was just made, or that was there already: the list shows its repository, and it is open.
+  showMade(ctx, { number, url, title, repo }, cx) {
+    const gitlab = this.provider === "gitlab", here = this.effectiveRepo(ctx).toLowerCase() === repo.toLowerCase();
+    this.creating = false;
+    this.state = "open"; this.role = "all"; this.query = ""; this.searchInput.set_value("");
+    if (!here) this.selectRepoScope(ctx, "repo", repo, cx);
+    this.selectedKey = (gitlab ? normalizeGitlabMr({ iid: number, web_url: url, title }) : normalizeGithubPr({ number, url, title })).key;
+    this.detail = null;
+    if (here) this.load(ctx, cx, { force: true });
   }
 
   close() {
@@ -162,10 +166,11 @@ export class ForgeController {
       this.searchInput, this.repoFilterInput, this.repoInput,
       this.cfgName, this.cfgHost, this.cfgRepo, this.cfgToken, this.cfgProxy, this.cfgBase, this.cfgSyncDir,
       this.syncDirInput, this.syncFolderInput, this.syncBranchInput,
-      this.commentInput, this.createTitle, this.createBase, this.createBody,
+      this.commentInput,
     ]) {
       h?.release?.();
     }
+    this.form.release();
   }
 
   repoTarget(ctx) {
@@ -183,6 +188,38 @@ export class ForgeController {
     return this.repoTarget(ctx).repo;
   }
 
+  // The account of the shown repository, once the config is there.
+  account(ctx) {
+    return this.cfg && accountOf(this.cfg, this.provider, this.effectiveRepo(ctx));
+  }
+
+  // What belongs to an account changes with it.
+  useAccount(ctx) {
+    const account = this.account(ctx);
+    if (!account || account.id === this.accountId) return;
+    if (this.accountId) this.me = "";
+    this.mergeMethod = account.defaultMergeMethod;
+    this.accountId = account.id;
+  }
+
+  // After the accounts changed: what the one of this repository sees, from its cache first.
+  showAs(ctx, cx, saved) {
+    this.cfg = saved[this.provider];
+    this.loadedKey = "";
+    this.selectedKey = null;
+    this.detail = null;
+    this.error = null;
+    this.useAccount(ctx);
+    this.me = this.account(ctx).username;
+    const cachedItems = forge.peekCached(forge.listCacheKey(this.provider, { on: ctx?.on, repo: this.effectiveRepo(ctx), state: this.state }));
+    const cachedRepos = forge.peekCached(forge.reposCacheKey(this.provider, { on: ctx?.on }));
+    this.items = Array.isArray(cachedItems) ? cachedItems : [];
+    this.repos = Array.isArray(cachedRepos) ? cachedRepos : [];
+    cx.notify();
+    this.load(ctx, cx, { force: false });
+    if (this.pickingRepo) this.loadRepos(ctx, cx, { force: false });
+  }
+
   selectRepoScope(ctx, mode, repoSpec, cx, { explicit = false } = {}) {
     this.repoMode = mode;
     this.explicitCurrent = mode === "current" && explicit;
@@ -192,7 +229,8 @@ export class ForgeController {
     this.creating = false;
     this.configuring = false;
     this.syncingRepo = null;
-    this.mergeConfirm = false;
+    this.landing.close();
+    this.agentPick = null;
     this.items = [];
     this.error = null;
     this.selectedKey = null;
@@ -335,24 +373,9 @@ export class ForgeController {
     if (this.cfg?.activeProfileId === profileId) { cx.notify(); return; }
     cx.spawn(async (cx) => {
       try {
-        const saved = await forge.switchForgeProfile(this.provider, profileId);
-        this.cfg = saved[this.provider];
-        this.mergeMethod = this.cfg.defaultMergeMethod || "merge";
-        this.loadedKey = "";
-        this.selectedKey = null;
-        this.detail = null;
-        this.error = null;
-        this.me = this.cfg.username || "";
-        // Instant <1ms paint from per-account SWR cache
-        const target = this.repoTarget(ctx);
-        const cachedItems = forge.peekCached(forge.listCacheKey(this.provider, { on: ctx?.on, repo: target.repo, state: this.state }));
-        const cachedRepos = forge.peekCached(forge.reposCacheKey(this.provider, { on: ctx?.on }));
-        this.items = Array.isArray(cachedItems) ? cachedItems : [];
-        this.repos = Array.isArray(cachedRepos) ? cachedRepos : [];
-        notify({ title: `已切换至 ${this.cfg.profiles?.find((p) => p.id === profileId)?.name || this.cfg.host || "账号"}`, level: "info", timeout: 1800 });
-        cx.notify();
-        this.load(ctx, cx, { force: false });
-        if (this.pickingRepo) this.loadRepos(ctx, cx, { force: false });
+        this.showAs(ctx, cx, await forge.switchForgeProfile(this.provider, profileId));
+        const fixed = this.account(ctx);
+        notify({ title: `已切换至 ${this.cfg.profiles?.find((p) => p.id === profileId)?.name || this.cfg.host || "账号"}`, body: fixed.boundBy ? `${fixed.boundBy} 固定用「${fixed.name}」，没有变` : "", level: "info", timeout: fixed.boundBy ? 4000 : 1800 });
       } catch (e) {
         notify({ title: "切换账号失败", body: String(e?.message ?? e), level: "error" });
       }
@@ -397,7 +420,8 @@ export class ForgeController {
         };
         const saved = await forge.saveForgeConfig({ ...full, [this.provider]: nextProv }, { preserveCache: true });
         this.cfg = saved[this.provider];
-        this.mergeMethod = this.cfg.defaultMergeMethod || "merge";
+        this.accountId = "";
+        this.useAccount(ctx);
         this.configuring = false;
         this.loadedKey = "";
         notify({ title: `已保存 ${this.provider === "gitlab" ? "GitLab" : "GitHub"} 配置`, level: "info", timeout: 2200 });
@@ -597,7 +621,8 @@ export class ForgeController {
       this.pickingRepo = false;
       this.creating = false;
       this.configuring = false;
-      this.mergeConfirm = false;
+      this.landing.close();
+      this.agentPick = null;
       this.items = [];
       this.error = null;
       this.selectedKey = null;
@@ -606,13 +631,14 @@ export class ForgeController {
       this.loadedKey = "";
       this.me = "";
     }
-    if (!this.cfgLoaded) {
+    if (!this.cfgLoaded || this.cfgEpoch !== forge.getConfigEpoch()) {
       this.cfgLoaded = true;
+      this.cfgEpoch = forge.getConfigEpoch();
       cx.spawn(async (cx) => {
         await cx.sleep(0);
         const full = await forge.loadForgeConfig(false);
         this.cfg = full[this.provider];
-        this.mergeMethod = this.cfg?.defaultMergeMethod || "merge";
+        this.useAccount(this.lastCtx ?? ctx);
         cx.notify();
       });
     }
@@ -658,6 +684,7 @@ export class ForgeController {
       return;
     }
     const repo = target.repo;
+    this.useAccount(ctx);
     const label = this.provider === "gitlab" ? "GitLab MR" : "GitHub PR";
     const startToken = this.ctxToken(ctx, repo);
     // Instant <1ms SWR paint from RAM/disk cache before network fetch!
@@ -677,7 +704,7 @@ export class ForgeController {
         }
       }
     }
-    const cachedMe = forge.peekCached(forge.meCacheKey(this.provider, { on: ctx.on }));
+    const cachedMe = forge.peekCached(forge.meCacheKey(this.provider, { on: ctx.on, repo }));
     if (cachedMe) this.me = cachedMe;
     const cachedRepos = forge.peekCached(forge.reposCacheKey(this.provider, { on: ctx.on }));
     if (Array.isArray(cachedRepos) && !this.repos.length) this.repos = cachedRepos;
@@ -693,7 +720,7 @@ export class ForgeController {
       const startCfgEp = forge.getConfigEpoch();
       cx.spawn(async (cx) => {
         if (fromRender) await cx.sleep(0);
-        const me = await forge.readMe(this.provider, { cwd: ctx.root, on: ctx.on, force }).catch(() => "");
+        const me = await forge.readMe(this.provider, { cwd: ctx.root, on: ctx.on, repo, force }).catch(() => "");
         if (this.meGen === mGen && forge.getConfigEpoch() === startCfgEp && me && me !== this.me) {
           this.me = me;
           cx.notify();
@@ -723,7 +750,7 @@ export class ForgeController {
           changed = true;
         }
         if (!this.selectedKey && items.length > 0) { this.selectedKey = items[0].key; changed = true; }
-        if (this.selectedKey && (changed || !this.detail)) this.loadDetail(ctx, this.selectedKey, cx, { force });
+        if (this.selectedKey && (changed || !this.detail)) this.loadDetail(ctx, this.selectedKey, cx, { force, keepForm: true });
       } catch (e) {
         if (this.loadGen !== gen || this.ctxToken(this.lastCtx, this.repoTarget(this.lastCtx).repo) !== startToken) return;
         this.error = { kind: e?.kind || "error", message: String(e?.message ?? e) };
@@ -739,14 +766,21 @@ export class ForgeController {
     });
   }
 
-  loadDetail(ctx, itemKey, cx, { force = false, fromRender = false } = {}) {
+  // `keepForm`: the list came in. A form that is open is not left for that.
+  // It was merged just now: shown as such, also when the list has only the open ones.
+  landed(key) {
+    for (const it of [this.detail, ...this.items]) if (it?.key === key) { it.state = "merged"; it.autoMerge = null; }
+  }
+
+  loadDetail(ctx, itemKey, cx, { force = false, fromRender = false, keepForm = false } = {}) {
     if (!ctx?.root || !itemKey) return;
     const item = this.items.find((x) => x.key === itemKey);
     if (!item) return;
     this.selectedKey = item.key;
     this.commentsLimit = 10;
-    this.creating = false;
-    this.mergeConfirm = false;
+    if (!keepForm) this.creating = false;
+    this.landing.close();
+    this.agentPick = null;
     this.diffPreview = "";
     const itemRepo = item.repo || this.effectiveRepo(ctx);
     const cachedDet = !force ? forge.peekCached(forge.viewCacheKey(this.provider, item.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo })) : null;
@@ -773,7 +807,7 @@ export class ForgeController {
   cachedRich(raw, itemCtx) {
     const s = String(raw ?? "");
     const capped = s.length > 32768 ? s.slice(0, 32768) + "\n\n…（内容过长，已截断显示）" : s;
-    const k = `${capped}\0${itemCtx?.repo || ""}\0${itemCtx?.webUrl || ""}`;
+    const k = `${capped}\0${itemCtx?.host || ""}\0${itemCtx?.repo || ""}\0${itemCtx?.webUrl || ""}`;
     const hit = this._richCache.get(k);
     if (hit) return hit;
     const norm = normalizeForgeMarkdown(capped);
@@ -880,7 +914,7 @@ export class ForgeController {
     cx.spawn(async (cx) => {
       if (fromRender) await cx.sleep(0);
       try {
-        const res = await forge.downloadForgeAttachment(this.provider, att, { cwd: ctx?.root, on: ctx?.on });
+        const res = await forge.downloadForgeAttachment(this.provider, att, { repo: this.detail?.repo || this.effectiveRepo(ctx) });
         this.attachState.set(att.url, { status: "ready", ...res });
         if (openAfter) this.openLocalAttachment(att, res.localPath, cx);
       } catch (e) {
@@ -949,6 +983,8 @@ export class ForgeController {
     return block;
   }
 
+  // `fn` gets a cx that lives as long as it runs, and may return { notice, stays }: what is said when it worked, or null to
+  // say nothing, and whether the pull request is still in the list, so that only its own page is read again.
   runAction(ctx, label, fn, cx, { reloadList = false, reloadDetail = false, refreshGit = false } = {}) {
     if (this.busy) return;
     const startToken = this.ctxToken(ctx, this.repoTarget(ctx).repo);
@@ -957,12 +993,12 @@ export class ForgeController {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await fn();
-        notify({ title: `${label} 成功`, level: "info", timeout: 2200 });
+        const { notice = { title: `${label} 成功`, level: "info", timeout: 2200 }, stays = !reloadList } = (await fn(cx)) ?? {};
+        if (notice) notify(notice);
         const sameCtx = this.ctxToken(this.lastCtx, this.repoTarget(this.lastCtx).repo) === startToken;
         if (sameCtx) {
-          if (reloadList) this.load(ctx, cx, { force: true });
-          else if (reloadDetail && this.selectedKey && this.selectedKey === startSel) this.loadDetail(ctx, this.selectedKey, cx, { force: true });
+          if (!stays) this.load(ctx, cx, { force: true });
+          else if ((reloadDetail || reloadList) && this.selectedKey && this.selectedKey === startSel) this.loadDetail(ctx, this.selectedKey, cx, { force: true });
           if (refreshGit) ctx.onGitChanged?.(cx);
         }
       } catch (e) {
@@ -972,6 +1008,28 @@ export class ForgeController {
         cx.notify();
       }
     });
+  }
+
+  // Gives a pull request to an agent in its own repository. With several, the person picks one first (`target`).
+  sendToAgent(ctx, item, repo, intent, cx, target = null) {
+    this.runAction(ctx, intent === "fix-ci" ? "发送 CI 修复给 Agent" : "发送给 Agent", async () => {
+      if (!target) {
+        const found = await agentsFor(this.provider, repo, { cwd: ctx.root, on: ctx.on });
+        // The toast has room for one line of about 20 characters.
+        if (!found.length) throw new Error("没有发送。请先在此仓库里打开一个 Agent");
+        if (found.length > 1) {
+          if (this.selectedKey !== item.key) throw new Error(`没有发送。请回到 ${item.refLabel} 再点一次`);
+          this.agentPick = { item, intent, found };
+          return { notice: null };
+        }
+        target = found[0];
+      }
+      const { hasLog } = await sendItemToAgent(item, target, { intent, repoPath: repo });
+      const place = [target.title, target.place].filter(Boolean).join(" · ");
+      return { notice: intent === "fix-ci" && !hasLog
+        ? { title: "发送成功，但没有读到 CI 日志", body: `只发了检查名和链接 · ${place}`, level: "warning" }
+        : { title: "发送给 Agent 成功", body: place, level: "info", timeout: 3000 } };
+    }, cx);
   }
 
   render(t, ctx, isWide, cx) {
@@ -1019,8 +1077,8 @@ export class ForgeController {
       // Repo scope & picker bar (always visible: default = current repo, 1-click switch to All Repos or pick from my repos)
       .when(isGl || (Array.isArray(this.cfg?.profiles) && this.cfg.profiles.length > 1), (e) => {
         const profiles = Array.isArray(this.cfg?.profiles) ? this.cfg.profiles : [];
-        const activeProf = profiles.find((p) => p.id === this.cfg?.activeProfileId) || profiles[0] || this.cfg || {};
-        const profLabel = activeProf.name || activeProf.host || (isGl ? "未配置 GitLab" : "默认账号");
+        const activeProf = this.account(ctx) ?? {};
+        const profLabel = `${activeProf.name || activeProf.host || (isGl ? "未配置 GitLab" : "默认账号")}${activeProf.boundBy ? "（固定）" : ""}`;
         const profMeta = activeProf.username ? `@${activeProf.username}` : (activeProf.host || "");
         return e.child(h_flex().flex_none().h(26).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(tint(t.raised, "38"))
           .child(h_flex().id(`fg-${this.provider}-prof-pick`).flex_1().min_w(0).h(20).px(6).gap(4).items_center().rounded(5)
@@ -1055,6 +1113,7 @@ export class ForgeController {
                 .child(div().truncate().text_size(11).font_medium().text_color(t.foreground).child(p.name || p.host || "默认账号"))
                 .child(div().truncate().text_size(9.5).text_color(t.dim).child(`${p.host || "(未设域名)"}${p.username ? ` · @${p.username}` : ""}${p.token ? ` · ${maskForgeToken(p.token)}` : " · CLI登录态"}`)));
           }))
+          .children([bindRows(this, ctx, t)].filter(Boolean))
           .child(h_flex().id(`fg-${this.provider}-pf-mgr`).h(24).px(8).mt(2).gap(6).items_center().rounded(5).border_t(1).border_color(t.border).cursor_pointer()
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.openConfig(ctx, cx, { addNew: true }))
@@ -1097,10 +1156,10 @@ export class ForgeController {
       // State filter strip (hidden while repo picker is open)
       .when(!this.pickingRepo, (e) => e
         .child(h_flex().flex_none().px(8).py(4).gap(2).border_b(1).border_color(t.border)
-          .child(pill(`fg-${this.provider}-st-open`, "Open", this.state === "open", (cx) => { this.state = "open"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.mergeConfirm = false; this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
-          .child(pill(`fg-${this.provider}-st-merged`, "Merged", this.state === "merged", (cx) => { this.state = "merged"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.mergeConfirm = false; this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
-          .child(pill(`fg-${this.provider}-st-closed`, "Closed", this.state === "closed", (cx) => { this.state = "closed"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.mergeConfirm = false; this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
-          .child(pill(`fg-${this.provider}-st-all`, "All", this.state === "all", (cx) => { this.state = "all"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.mergeConfirm = false; this.loadedKey = ""; this.load(ctx, cx, { force: false }); })))
+          .child(pill(`fg-${this.provider}-st-open`, "Open", this.state === "open", (cx) => { this.state = "open"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.landing.close(); this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
+          .child(pill(`fg-${this.provider}-st-merged`, "Merged", this.state === "merged", (cx) => { this.state = "merged"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.landing.close(); this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
+          .child(pill(`fg-${this.provider}-st-closed`, "Closed", this.state === "closed", (cx) => { this.state = "closed"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.landing.close(); this.loadedKey = ""; this.load(ctx, cx, { force: false }); }))
+          .child(pill(`fg-${this.provider}-st-all`, "All", this.state === "all", (cx) => { this.state = "all"; this.items = []; this.error = null; this.selectedKey = null; this.detail = null; this.landing.close(); this.loadedKey = ""; this.load(ctx, cx, { force: false }); })))
         // Role filter strip (fixed height so Taffy never starves v_virtual_list below)
         .child(h_flex().flex_none().h(28).px(8).gap(2).items_center().overflow_hidden().border_b(1).border_color(t.border)
           .child(pill(`fg-${this.provider}-rl-all`, "全部", this.role === "all", () => { this.role = "all"; }, this.items.length))
@@ -1440,35 +1499,12 @@ export class ForgeController {
           }))
         .child(scrollLane(`fg-sync-${this.provider}`));
     } else if (this.creating) {
-      this.showForm(ctx);
+      this.form.show(ctx, this.account(ctx)?.defaultBase || "");
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
-        .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(10)
-          .child(h_flex().flex_none().gap(8).items_center()
-            .child(div().font_semibold().text_size(13.5).child(`新建 ${isGl ? "GitLab MR" : "GitHub PR"}`))
-            .child(div().text_size(11).text_color(t.dim).child(ctx.branch ? `源分支: ${ctx.branch}` : ""))
-            .child(div().flex_1())
-            .child(actBtn(`fg-cr-cancel-${this.provider}`, "取消", () => { this.creating = false; }))
-            .child(actBtn(`fg-cr-submit-${this.provider}`, this.busy || `提交 ${kindName}`, (cx) => {
-              const key = this.form.key, title = this.createTitle.value(), body = this.createBody.value(), base = this.createBase.value();
-              this.runAction(ctx, `创建 ${kindName}`, async () => {
-                await forge.createItem(this.provider, { title, body, base, draft: this.createDraft },
-                  { cwd: ctx.root, on: ctx.on, repo });
-                if (this.form.key === key) this.creating = false;
-                this.form.sent(key, [title, body]);
-              }, cx, { reloadList: true });
-            }, { accent: true })))
-          .child(v_flex().flex_none().gap(4)
-            .child(div().text_size(11).text_color(t.muted).child("标题"))
-            .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-              .child(Input.new(this.createTitle).flex_1().min_w(0).text_size(12).text_color(t.foreground))))
-          .child(h_flex().flex_none().gap(8).items_center()
-            .child(h_flex().flex_1().min_w(0).h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-              .child(Input.new(this.createBase).flex_1().min_w(0).text_size(12).text_color(t.foreground)))
-            .child(pill(`fg-cr-draft-${this.provider}`, this.createDraft ? "Draft: 开" : "Draft: 关", this.createDraft, () => { this.createDraft = !this.createDraft; })))
-          .child(v_flex().flex_none().gap(4)
-            .child(div().text_size(11).text_color(t.muted).child("描述 (Markdown)"))
-            .child(Textarea.new(this.createBody).w_full().h(160).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground))))
-        .child(scrollLane(`fg-create-${this.provider}`));
+        .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14)
+          .child(this.form.render(t, this, ctx, cx, { pill, actBtn })))
+        .child(scrollLane(`fg-create-${this.provider}`))
+        .when(Boolean(this.form.step), (e) => e.child(this.form.lastStep(t, this, ctx, { actBtn })));
     } else if (!selItem) {
       rightPane = v_flex().flex_1().h_full().min_w(0).min_h(0).p(16).gap(6)
         .child(div().text_size(13).font_semibold().child(`${isGl ? "GitLab MR" : "GitHub PR"} 工作台`))
@@ -1478,7 +1514,12 @@ export class ForgeController {
       const itemRepo = it.repo || repo;
       const commentKey = `${ctx.on ?? ""}\0${it.key}`;
       this.comment.show(commentKey);
-      const itemCtx = { provider: this.provider, host: this.cfg?.host || (isGl ? "" : "github.com"), repo: itemRepo, webUrl: it.url };
+      // GitHub gives the first 100 files of a pull request.
+      const fileCount = Math.max(it.files?.length ?? 0, it.changedFiles ?? 0);
+      const cutNote = () => div().flex_none().text_size(11).text_color(t.blocked)
+        .child(`Diff 太长，已显示 ${DIFF_SHOWN} / 共 ${this.diffPreview.length} 字符。完整内容请点「浏览器打开」。`);
+      const reviewRemote = itemRepo ? resolveVerifiedRemoteEntry(ctx?.remotes, this.provider, itemRepo, { direction: "fetch" }) : null;
+      const itemCtx = { provider: this.provider, host: (this.cfg && accountOf(this.cfg, this.provider, itemRepo).host) || (isGl ? "" : "github.com"), repo: itemRepo, webUrl: it.url };
       const bodyScroll = div().flex_1().w_full().min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-det-${this.provider}`).absolute().inset_0().overflow_y_scroll().track_scroll(this.detailScroll).p(12).gap(10)
           .when(this.subTab === "overview", (e) => e
@@ -1516,8 +1557,9 @@ export class ForgeController {
                 .child(actBtn(`fg-rev-ap-${it.key}`, "✓ Approve", (cx) => {
                   const text = this.commentInput.value();
                   this.runAction(ctx, "Approve", async () => {
-                    await forge.reviewItem(this.provider, it.number, { action: "approve", body: text }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
-                    if (!isGl) this.comment.sent(commentKey, [text]); // glab approves without a text
+                    const left = await forge.reviewItem(this.provider, it.number, { action: "approve", body: text }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
+                    if (left?.noteError) return { notice: { title: "已批准，但评论没有发出", body: `文字还在，可点「发表评论」重发。${left.noteError}`, level: "warning" } };
+                    this.comment.sent(commentKey, [text]);
                   }, cx, { reloadList: true, reloadDetail: true });
                 }))
                 .when(!isGl, (x) => x.child(actBtn(`fg-rev-rc-${it.key}`, "Request Changes", (cx) => {
@@ -1529,23 +1571,33 @@ export class ForgeController {
                 }, { danger: true }))))))
           .when(this.subTab === "files", (e) => e
             .child(h_flex().flex_none().gap(8).items_center()
-              .child(div().text_size(11.5).text_color(t.muted).child(`变更文件 (${it.files?.length ?? it.changedFiles ?? 0})`))
-              .child(actBtn(`fg-load-diff-${it.key}`, "加载完整 Patch Diff", (cx) => {
+              .child(div().text_size(11.5).text_color(t.muted).child(`变更文件 (${it.files?.length && it.files.length < fileCount ? `已显示 ${it.files.length} / 共 ${fileCount}` : fileCount})`))
+              .child(actBtn(`fg-review-${it.key}`, "逐行评审", () => {
+                const remote = reviewRemote.url, opened = ctx.openDiff?.({ kind: "pr", provider: this.provider, repo: itemRepo, number: it.number, title: it.title, remote });
+                if (!opened) notify({ title: "没有打开", body: "请先点一个终端，差异会开在它旁边", level: "warning" });
+              }, { accent: true, off: !reviewRemote }))
+              .child(actBtn(`fg-load-diff-${it.key}`, "加载 Patch Diff", (cx) => {
                 const curKey = it.key;
                 this.runAction(ctx, "读取 Diff", async () => {
-                  const diff = (await forge.readItemDiff(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo })).slice(0, 16000);
+                  const diff = await forge.readItemDiff(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
                   if (this.selectedKey === curKey) this.diffPreview = diff;
                 }, cx);
               })))
+            .when(!reviewRemote, (x) => x.child(div().flex_none().text_size(11).text_color(t.muted)
+              .child(`当前文件夹不是 ${itemRepo ? shortRepoName(itemRepo) : "这个仓库"} 的克隆，不能逐行评审，只能看 Patch。请打开它的本地仓库，或在列表里同步一份。`)))
             .children((it.files ?? []).map((f, idx) =>
               h_flex().id(`fg-fl-${idx}`).flex_none().h(24).px(8).gap(8).items_center().rounded(5).bg(tint(t.raised, "44"))
                 .child(div().flex_none().w(14).text_size(11).font_semibold().text_color(f.mark === "A" ? t.ansi2 : f.mark === "D" ? t.ansi1 : t.blocked).child(f.mark))
                 .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(f.path))
                 .when(f.add > 0, (x) => x.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
                 .when(f.del > 0, (x) => x.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)))))
-            .when(Boolean(this.diffPreview), (x) => x.child(div().flex_none().p(8).rounded(6).bg(t.raised).text_size(11).text_color(t.foreground).child(this.diffPreview))))
+            .when(Boolean(this.diffPreview), (x) => x
+              .when(this.diffPreview.length > DIFF_SHOWN, (y) => y.child(cutNote()))
+              .child(div().flex_none().p(8).rounded(6).bg(t.raised).text_size(11).text_color(t.foreground).child(this.diffPreview.slice(0, DIFF_SHOWN)))
+              .when(this.diffPreview.length > DIFF_SHOWN, (y) => y.child(cutNote()))))
           .when(this.subTab === "ci", (e) => e
-            .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`CI / Pipeline 检查 (${it.checks?.length ?? 0})`))
+            .child(h_flex().flex_none().gap(8).items_center().child(div().flex_1().text_size(11.5).text_color(t.muted).child(`CI / Pipeline 检查 (${it.checks?.length ?? 0})`))
+              .when(it.ciState === "fail", (x) => x.child(actBtn(`fg-rr-${it.key}`, "重跑失败的检查", (cx) => this.landing.rerun(this, ctx, it, itemRepo, cx)))))
             .children((it.checks ?? []).length === 0
               ? [div().flex_none().text_size(12).text_color(t.dim).child("暂无 CI 检查记录")]
               : (it.checks ?? []).map((c, idx) =>
@@ -1574,6 +1626,7 @@ export class ForgeController {
             .when(Boolean(itemRepo), (e) => e.child(div().flex_none().max_w(180).truncate().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(shortRepoName(itemRepo))))
             .when(this.detailLoading, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child("同步中…"))))
           .child(div().text_size(11).text_color(t.muted).child(`${it.author} · ${it.sourceBranch} → ${it.targetBranch} · 状态: ${it.state}${it.draft ? " (Draft)" : ""}${it.hasConflicts ? " · 存在冲突" : ""}`))
+          .children([this.landing.line(t, this, ctx, it, itemRepo, { actBtn })].filter(Boolean))
           // Action toolbar
           .child(h_flex().gap(4).flex_wrap()
             .child((() => {
@@ -1582,18 +1635,24 @@ export class ForgeController {
               return actBtn(`fg-co-${it.key}`, "Checkout", (cx) => this.runAction(ctx, "Checkout", () => forge.checkoutItem(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo }), cx, { refreshGit: true }), { off: !sameRepo })
                 .tooltip(sameRepo ? `检出 ${kindName} 分支到本地工作区 (${verifiedFetch})` : `此 ${kindName} 属于 ${shortRepoName(itemRepo)}，与当前工作区 fetch 远端不一致`);
             })())
-            .child(actBtn(`fg-wt-${it.key}`, "Worktree 打开", () => {
-              setShared("agent-orchestrator.open", {
-                mode: "worktree-create",
-                folder: ctx.root,
-                on: ctx.on ?? null,
-                prNumber: it.number,
-                forgeKind: this.provider,
-                at: Date.now(),
-              });
-            }).tooltip(`基于此 ${kindName} 新建隔离 Worktree Space 并可选自动启动 Agent`))
+            .child((() => {
+              const remote = resolveVerifiedRemote(ctx?.remotes, this.provider, itemRepo, { direction: "fetch" });
+              return actBtn(`fg-wt-${it.key}`, "Worktree 打开", () => {
+                setShared("agent-orchestrator.open", {
+                  mode: "worktree-create",
+                  folder: ctx.root,
+                  on: ctx.on ?? null,
+                  prNumber: it.number,
+                  prRemote: remote,
+                  prRepo: itemRepo,
+                  forgeKind: this.provider,
+                  at: Date.now(),
+                });
+              }, { off: !remote })
+                .tooltip(remote ? `基于此 ${kindName} (${remote}) 新建隔离 Worktree Space 并可选自动启动 Agent` : `此 ${kindName} 属于 ${shortRepoName(itemRepo)}，与当前工作区 fetch 远端不一致`);
+            })())
             .when(it.state === "open", (e) => e
-              .child(actBtn(`fg-mg-${it.key}`, "Merge…", () => { this.mergeConfirm = !this.mergeConfirm; }, { accent: true }))
+              .child(actBtn(`fg-mg-${it.key}`, "Merge…", (cx) => this.landing.merge(it, itemRepo, this.mergeMethod, cx), { accent: true }))
               .child(actBtn(`fg-rb-${it.key}`, isGl ? "Rebase" : "更新分支", (cx) => this.runAction(ctx, "更新分支", () => forge.updateBranch(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo }), cx, { reloadDetail: true })))
               .child(actBtn(`fg-dr-${it.key}`, it.draft ? "标为 Ready" : "转为 Draft", (cx) => {
                 const prev = it.draft; it.draft = !prev;
@@ -1609,6 +1668,7 @@ export class ForgeController {
                   catch (e) { it.state = prev; throw e; }
                 }, cx, { reloadList: true });
               }, { danger: true, noNotify: true })))
+            .when(it.state === "merged", (e) => e.child(actBtn(`fg-rv-${it.key}`, "撤回…", () => this.landing.revert(it, itemRepo))))
             .when(it.state === "closed", (e) => e
               .child(actBtn(`fg-ro-${it.key}`, "重新打开", (cx) => {
                 const prev = it.state; it.state = "open";
@@ -1618,36 +1678,33 @@ export class ForgeController {
                 }, cx, { reloadList: true });
               }, { noNotify: true })))
             .when(Boolean(it.url), (e) => e.child(actBtn(`fg-web-${it.key}`, "浏览器打开", (cx2) => cx2.open_url(it.url))))
-            .child(actBtn(`fg-ag-rev-${it.key}`, "🤖 交 Agent Review", (cx) => this.runAction(ctx, "发送给 Agent", () => forge.sendItemToActiveAgent(it, { intent: "review", repoPath: itemRepo }), cx), { noNotify: true }))
-            .when(it.ciState === "fail", (e) => e.child(actBtn(`fg-ag-ci-${it.key}`, "🤖 交 Agent 修 CI", (cx) => this.runAction(ctx, "发送 CI 修复给 Agent", () => forge.sendItemToActiveAgent(it, { intent: "fix-ci", repoPath: itemRepo }), cx), { danger: true, noNotify: true })))))
+            .child(actBtn(`fg-ag-rev-${it.key}`, "🤖 交 Agent Review", (cx) => this.sendToAgent(ctx, it, itemRepo, "review", cx), { noNotify: true }))
+            .when(it.ciState === "fail", (e) => e.child(actBtn(`fg-ag-ci-${it.key}`, "🤖 交 Agent 修 CI", (cx) => this.sendToAgent(ctx, it, itemRepo, "fix-ci", cx), { danger: true, noNotify: true }))))
+          .child(prWatch(this, ctx, it, itemRepo, t, cx)))
         // Sub-tabs bar
         .child(h_flex().flex_none().px(10).py(5).gap(4).border_b(1).border_color(t.border)
           .child(pill(`fg-sub-ov`, "概览与讨论", this.subTab === "overview", () => { this.subTab = "overview"; this.detailScroll?.scroll_to_item?.(0); }, it.discussions?.length ?? 0))
-          .child(pill(`fg-sub-fl`, "变更文件", this.subTab === "files", () => { this.subTab = "files"; this.detailScroll?.scroll_to_item?.(0); }, it.files?.length || it.changedFiles || 0))
+          .child(pill(`fg-sub-fl`, "变更文件", this.subTab === "files", () => { this.subTab = "files"; this.detailScroll?.scroll_to_item?.(0); }, fileCount))
           .child(pill(`fg-sub-ci`, "CI / Pipelines", this.subTab === "ci", () => { this.subTab = "ci"; this.detailScroll?.scroll_to_item?.(0); }, it.checks?.length ?? 0))
           .child(pill(`fg-sub-cm`, "Commits", this.subTab === "commits", () => { this.subTab = "commits"; this.detailScroll?.scroll_to_item?.(0); }, it.commits?.length ?? 0)))
         .child(bodyScroll)
-        // Floating merge confirmation card (Zero-CLS + click-through guard)
-        .when(this.mergeConfirm, (e) => e.child(div().id(`fg-mg-overlay-${this.provider}`).absolute().inset_0().flex().items_center().justify_center().bg("#00000030")
-          .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.mergeConfirm = false; cx.notify(); })
+        .when(this.landing.step?.it.key === it.key, (e) => e.child(this.landing.card(t, this, ctx, { pill, actBtn })))
+        // Which agent gets it, when several work in this repository
+        .when(this.agentPick?.item.key === it.key, (e) => e.child(div().id(`fg-ap-overlay-${this.provider}`).absolute().inset_0().flex().items_center().justify_center().bg("#00000030")
+          .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.agentPick = null; cx.notify(); })
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
-          .child(v_flex().id(`fg-mg-card-${this.provider}`).w(380).p(14).gap(10).rounded(10).bg(t.popover).border_1().border_color(tint(t.accent, "66")).shadow_md()
+          .child(v_flex().id(`fg-ap-card-${this.provider}`).w(380).max_w("96%").p(14).gap(6).rounded(10).bg(t.popover).border_1().border_color(tint(t.accent, "66")).shadow_md()
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
-            .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(`确认合并 ${it.refLabel}`))
-            .child(h_flex().gap(6).items_center().flex_wrap()
-              .child(pill(`fg-mm-m`, "Merge", this.mergeMethod === "merge", () => { this.mergeMethod = "merge"; }))
-              .child(pill(`fg-mm-s`, "Squash", this.mergeMethod === "squash", () => { this.mergeMethod = "squash"; }))
-              .child(pill(`fg-mm-r`, "Rebase", this.mergeMethod === "rebase", () => { this.mergeMethod = "rebase"; }))
-              .child(pill(`fg-mm-d`, this.mergeDeleteBranch ? "删源分支: 是" : "删源分支: 否", this.mergeDeleteBranch, () => { this.mergeDeleteBranch = !this.mergeDeleteBranch; })))
-            .child(h_flex().gap(8).justify_end()
-              .child(actBtn(`fg-mm-no`, "取消", () => { this.mergeConfirm = false; }))
-              .child(actBtn(`fg-mm-ok`, "确认合并", (cx) => {
-                this.mergeConfirm = false;
-                this.runAction(ctx, "合并", async () => {
-                  await forge.mergeItem(this.provider, it.number, { method: this.mergeMethod, deleteBranch: this.mergeDeleteBranch }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
-                }, cx, { reloadList: true, refreshGit: true });
-              }, { accent: true, noNotify: true }))))));
+            .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(`把 ${it.refLabel} 发给哪个 Agent？`))
+            .children(this.agentPick.found.slice(0, 8).map((a, idx) =>
+              h_flex().id(`fg-ap-${idx}`).h(28).px(8).gap(7).items_center().rounded(6).bg(t.raised).cursor_pointer().text_size(11.5).hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => { cx.stop_propagation(); const { intent } = this.agentPick; this.agentPick = null; this.sendToAgent(ctx, it, itemRepo, intent, cx, a); })
+                .child(div().flex_none().w(6).h(6).rounded(3).bg(a.blocked ? t.ansi1 : a.ready ? t.ansi2 : t.blocked))
+                .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(a.title))
+                .child(div().flex_none().max_w(190).truncate().text_size(10.5).text_color(t.muted).child([a.place, pathBase(a.cwd)].filter(Boolean).join(" · ")))
+                .child(div().flex_none().text_size(10.5).text_color(a.blocked ? t.ansi1 : t.dim).child(a.blocked ? "等确认" : a.ready ? "空闲" : "工作中"))))
+            .child(h_flex().justify_end().child(actBtn(`fg-ap-no`, "取消", () => { this.agentPick = null; }))))));
     }
 
     return isWide

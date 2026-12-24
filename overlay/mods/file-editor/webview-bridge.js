@@ -1,10 +1,13 @@
 // Self-contained native 120 FPS WKWebView daemon IPC bridge for local HTML tabs inside file-editor.
 // Shares the exact persistent `herdr-webview` Swift daemon with `web-viewer` (zero duplicate native host).
 
-import { mkdir, readFile, unlink } from "fs/promises";
+import { mkdir, readFile } from "fs/promises";
 import { appHome, exec, setShared, shared } from "herdr";
+import { countHostStart } from "./link-router.js";
 import { shouldRetryWebViewDaemonError } from "./workspace-core.js";
 
+// As in web-viewer/main.js.
+const HOST_VERSION = 6;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -38,10 +41,10 @@ function fetchWithTimeout(url, init = {}, ms = 4000, sleepFn = null) {
 async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
-    if (st?.v !== 1 || !st.port || !st.token) return null;
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, {
-      headers: { "x-webview-token": st.token },
-    }, 1500, sleepFn);
+    if (st?.v !== HOST_VERSION || !st.port || !st.token) return null;
+    const ask = (ms) => fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } }, ms, sleepFn);
+    // On a busy Mac the answer comes late. A host taken for dead is replaced, and its pages go, with what was typed in them.
+    const r = await ask(1500).catch((e) => { if (!/timeout/.test(e?.message)) throw e; return ask(8000); });
     if (!r.ok) return null;
     setShared("web.daemon", st);
     return st;
@@ -55,12 +58,14 @@ const shouldRetryDaemon = shouldRetryWebViewDaemonError;
 export async function ensureWebViewDaemon(sleepFn = null, forceRefresh = false) {
   if (!forceRefresh) {
     const sh = shared("web.daemon");
-    if (sh?.port && sh?.token) { cachedDaemon = sh; return sh; }
+    if (sh?.v === HOST_VERSION && sh.port && sh.token) { cachedDaemon = sh; return sh; }
     if (cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
   }
   const live = await readLiveDaemon(sleepFn);
   if (live) { cachedDaemon = live; return live; }
   if (!daemonBoot) {
+    const starts = countHostStart(shared("web.starts"));
+    setShared("web.starts", starts);
     daemonBoot = (async () => {
       const root = dataRoot();
       const bin = binaryPath();
@@ -112,7 +117,7 @@ fi`;
       ], { timeout: 4000 });
       for (let i = 0; i < 80; i++) {
         const ok = await readLiveDaemon(sleepFn);
-        if (ok) { cachedDaemon = ok; return ok; }
+        if (ok) { cachedDaemon = ok; setShared("web.starts", { ...starts, up: true }); return ok; }
         if (sleepFn) await sleepFn(20);
         else await exec("sh", ["-c", "sleep 0.02"], { timeout: 1000 }).catch(() => {});
       }
@@ -143,7 +148,6 @@ export async function wvRequest(method, ep, body = null, { retry = true, sleepFn
     if (retry && shouldRetryDaemon(e)) {
       cachedDaemon = null;
       setShared("web.daemon", null);
-      await unlink(stateFile()).catch(() => {});
       return wvRequest(method, ep, body, { retry: false, sleepFn, timeoutMs });
     }
     throw e;

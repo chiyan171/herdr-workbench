@@ -195,7 +195,10 @@ async function refused(r, git) {
 function complaint(r, fallback) {
   const lines = `${r.stderr}\n${r.stdout}`.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("hint:"));
   if (lines.some((l) => l.includes("would be overwritten"))) return "Uncommitted changes would be overwritten: commit or stash them first";
-  const said = lines.find((l) => /^(fatal|error):/.test(l)) ?? lines.find((l) => l.includes("rejected")) ?? lines[0];
+  // These say only that it failed. What the server or ssh said of it is in the lines before them.
+  const why = lines.filter((l) => !/^(error: failed to push some refs|fatal: Could not read from remote repository|To )/.test(l));
+  const rejected = why.find((l) => l.includes("rejected]")), remote = why.filter((l) => /^remote: *\S/.test(l)).map((l) => l.replace(/^remote: */, ""));
+  const said = why.find((l) => /^(fatal|error):/.test(l)) ?? (rejected ? [rejected.replace(/^! */, ""), ...remote.slice(0, 3)].join(" · ") : why[0] ?? lines[0]);
   return said ? said.replace(/^(fatal|error): /, "") : fallback;
 }
 
@@ -242,6 +245,20 @@ export function chunkPaths(paths, maxBytes = 64000, maxCount = 500) {
   return chunks;
 }
 
+// Git over the network. A prompt for a password would wait for ever: nobody is there to answer it.
+const windowsHere = (on) => !on && isWinPlatform(app()?.platform);
+const network = (args, at, timeout = LONG) => (windowsHere(at.on)
+  ? exec("git", ["-c", "credential.interactive=never", "-c", "core.askPass=", ...args], { ...at, timeout })
+  : exec("env", ["GIT_TERMINAL_PROMPT=0", "git", ...args], { ...at, timeout }));
+
+// What a branch of a remote is now, asked there: { sha } (null: there is none), or { error }.
+export async function remoteTip({ root, on, remote, branch }) {
+  const ref = `refs/heads/${branch}`, r = await network(["ls-remote", "--heads", "--", remote, ref], { cwd: root, on }, 30000);
+  if (r.code !== 0) return { error: complaint(r, "没有回应") };
+  // The pattern also finds "refs/heads/a/refs/heads/b".
+  return { sha: r.stdout.split("\n").map((l) => l.trim().split("\t")).find(([, name]) => name === ref)?.[0] ?? null };
+}
+
 // Runs a request. Resolves with { error }, or with {} or { note } (something to say). An error
 // may have `confirm`: the question to ask (confirm.js) whose yes makes the request run.
 export async function perform(r) {
@@ -253,11 +270,7 @@ export async function perform(r) {
   // Whole-worktree stashes have no path arguments. With --literal-pathspecs, Git can
   // save untracked files but leave them in the worktree when it cleans up.
   const stash = (args) => exec("git", ["stash", "push", ...args], { ...at, timeout: LONG });
-  // A prompt for a password would wait for ever: nobody is there to answer it.
-  const localWin = !r.on && isWinPlatform(app()?.platform);
-  const net = (args) => (localWin
-    ? exec("git", ["-c", "credential.interactive=never", "-c", "core.askPass=", ...args], { ...at, timeout: LONG })
-    : exec("env", ["GIT_TERMINAL_PROMPT=0", "git", ...args], { ...at, timeout: LONG }));
+  const localWin = windowsHere(r.on), net = (args) => network(args, at);
   const done = (result, fallback, note) => (result.code === 0 ? (note ? { note } : {}) : { error: complaint(result, fallback) });
   try {
     const why = await refused(r, git);

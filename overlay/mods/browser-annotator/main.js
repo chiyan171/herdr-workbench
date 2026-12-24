@@ -48,7 +48,7 @@ const annRpcOpts = (sleepFn, timeoutMs) => ({ timeoutMs, sleepFn, exec, home: ho
 async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
-    if (st?.v !== 1 || !st.port || !st.token) return null;
+    if (st?.v !== 2 || !st.port || !st.token) return null;
     const r = await daemonFetch(st, "/health", { headers: { "x-annotator-token": st.token } }, annRpcOpts(sleepFn, 3000));
     return r.ok ? st : null;
   } catch { return null; }
@@ -83,20 +83,22 @@ async function ensureDaemon(sleepFn) {
   return bootPromise;
 }
 
-async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
+// For what must not happen twice when it is only slow: a send to an agent, a screenshot.
+const ONCE = { tries: 1, timeoutMs: 40000 };
+async function daemonReq(method, ep, payload, retry = true, sleepFn = null, { tries = 2, timeoutMs = 5000 } = {}) {
   const st = await ensureDaemon(sleepFn);
   const init = { method, headers: { "x-annotator-token": st.token } };
   if (method === "POST") { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(payload ?? {}); }
   let lastErr = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 1; attempt <= tries; attempt++) {
     try {
-      const r = await daemonFetch(st, ep, init, annRpcOpts(sleepFn, 5000));
+      const r = await daemonFetch(st, ep, init, annRpcOpts(sleepFn, timeoutMs));
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { const err = new Error(d?.error || `HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
       return d;
     } catch (e) {
       lastErr = e;
-      if (e?.httpStatus || attempt > 0) break;
+      if (e?.httpStatus || attempt === tries) break;
       if (sleepFn) await sleepFn(120).catch(() => {});
     }
   }
@@ -121,7 +123,6 @@ export default class BrowserAnnotator extends View {
     this.tabs = [];
     this.agents = [];
     this.history = [];
-    this.selectedAgent = "";
     this.loading = false;
     this.error = null;
     this.urlInput = InputState.new({ placeholder: "输入网址 (http://localhost:3000) 或本地 HTML 路径，回车打开并标注…" });
@@ -186,7 +187,6 @@ export default class BrowserAnnotator extends View {
         this.tabs = Array.isArray(tRes?.tabs) ? tRes.tabs : [];
         this.agents = Array.isArray(aRes?.agents) ? aRes.agents : [];
         this.history = Array.isArray(hRes?.history) ? hRes.history : [];
-        if (!this.selectedAgent && this.agents[0]) this.selectedAgent = this.agents[0].terminal;
         this.error = null;
       } catch (e) {
         if (!silent) this.error = String(e?.message ?? e);
@@ -276,7 +276,7 @@ export default class BrowserAnnotator extends View {
   captureTab(tab, cx) {
     cx.spawn(async (cx) => {
       try {
-        const res = await daemonReq("POST", "/capture", { targetId: tab?.id || "" }, true, (ms) => cx.sleep(ms));
+        const res = await daemonReq("POST", "/capture", { targetId: tab?.id || "" }, false, (ms) => cx.sleep(ms), ONCE);
         notify({ title: "高清截图已保存", body: res.screenshotPath, level: "info", timeout: 3000 });
         cx.write_to_clipboard(res.screenshotPath);
       } catch (e) {
@@ -286,21 +286,14 @@ export default class BrowserAnnotator extends View {
   }
 
   resendHistory(rec, cx) {
-    const term = this.selectedAgent || rec.terminal || this.agents[0]?.terminal;
+    const term = (this.agents.find((a) => a.terminal === rec.terminal) ?? this.agents.find((a) => a.spaceActive))?.terminal;
     if (!term) {
       notify({ title: "未找到可用 Agent 终端", body: "请先在当前工作区打开一个 Agent 标签页", level: "warning" });
       return;
     }
     cx.spawn(async (cx) => {
       try {
-        await daemonReq("POST", "/submit", {
-          terminal: term,
-          url: rec.url,
-          title: rec.title,
-          screenshotPath: rec.screenshotPath,
-          globalNote: rec.globalNote || rec.prompt,
-          annotations: [],
-        }, true, (ms) => cx.sleep(ms));
+        await daemonReq("POST", "/resend", { id: rec.id, terminal: term }, false, (ms) => cx.sleep(ms), ONCE);
         notify({ title: "已重新发送给 Agent", body: `目标终端: ${term}`, level: "info", timeout: 2200 });
       } catch (e) {
         notify({ title: "重发失败", body: String(e?.message ?? e), level: "error" });
@@ -385,7 +378,7 @@ export default class BrowserAnnotator extends View {
                 return out;
               }).track_scroll(this.tabsScroll).size_full()
                 .on_item_click((id, cx) => { const tb = this.tabs.find((x) => x.id === id); if (tb) this.attachTab(tb, cx); })
-                .on_item_secondary_click((id, cx) => { const tb = this.tabs.find((x) => x.id === id); if (tb) this.captureTab(tb, cx); })))
+                .on_item_secondary_click((id, _event, cx) => { const tb = this.tabs.find((x) => x.id === id); if (tb) this.captureTab(tb, cx); })))
             .child(scrollLane("ba-tabs-vlist")));
 
     const histPane = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
@@ -410,7 +403,7 @@ export default class BrowserAnnotator extends View {
               return out;
             }).track_scroll(this.histScroll).size_full()
               .on_item_click((id, cx) => { const h = this.history.find((x) => x.id === id); if (h) this.resendHistory(h, cx); })
-              .on_item_secondary_click((id, cx) => { const h = this.history.find((x) => x.id === id); if (h) { cx.write_to_clipboard(h.prompt || ""); notify({ title: "已复制标注修复 Prompt", level: "info", timeout: 1800 }); } })))
+              .on_item_secondary_click((id, _event, cx) => { const h = this.history.find((x) => x.id === id); if (h) { cx.write_to_clipboard(h.prompt || ""); notify({ title: "已复制标注修复 Prompt", level: "info", timeout: 1800 }); } })))
           .child(scrollLane("ba-hist-vlist")));
 
     return v_flex().id("browser-annotator").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)

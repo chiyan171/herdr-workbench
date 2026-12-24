@@ -295,6 +295,84 @@ test("NLG5: a hunk of a file that is not in conflict can be staged from the diff
   assert.ok(inConflict(r));
 });
 
+// The diff of one uncommitted file, with a scroll position that a test can read.
+async function diffOf(r, path) {
+  const d = new GitDiff();
+  W.props = {};
+  d.init({}, cx);
+  d.top = 0;
+  d.scroll = { offset: () => ({ y: d.top * d.drawn.height }), scroll_to_item: (i) => { d.top = i; } };
+  d.size = { width: 1400, height: 600 };
+  d.wrap = false;
+  d.take({ root: r.root, on: null, source: { kind: "work" }, path, group: "unstaged" }, cx); await settle();
+  return d;
+}
+const cmd = async (d, name) => { d.command(name, cx); await settle(); d.render(cx); };
+
+test("GD7: while whitespace is ignored no hunk can be staged, and a viewed file stays viewed", async () => {
+  const r = repo((who, put) => { if (who === "base") { put("a.js", "if (x) {\n  one();\n  two();\n}\n"); put("b.js", "one\n"); } });
+  r.put("a.js", "if (x) {\n      one();\n  TWO();\n}\n");
+  r.put("b.js", "  one\n");
+  const d = await diffOf(r, "a.js"), changed = () => d.getRows(d.doc, false).filter((x) => x.kind === "+").map((x) => x.text.trim());
+  await cmd(d, "space");
+  assert.deepEqual(changed(), ["TWO();"]);
+  assert.doesNotMatch(words(d.render(cx)), /Stage hunk/);
+  d.stageHunk(d.doc, 0, cx); await settle();
+  assert.equal(r.git("diff", "--cached", "--name-only").out, "");
+  d.toggleViewedFile(d.file(), cx);
+  await cmd(d, "space");
+  assert.deepEqual(changed(), ["one();", "TWO();"]);
+  assert.ok(d.isViewed(d.file()), "the mark is for the whole change, however it is shown");
+  assert.match(words(d.render(cx)), /Stage hunk/);
+  d.stageHunk(d.doc, 0, cx); await settle();
+  assert.equal(r.git("diff", "--cached", "--name-only").out, "a.js", "and with whitespace shown it is staged");
+
+  const only = await diffOf(r, "b.js");
+  await cmd(only, "space");
+  assert.match(words(only.render(cx)), /只改了空白，已忽略/);
+  r.put("b.js", "    one\n"); // more of it, with the diff open
+  await only.open(cx, false);
+  only.toggleViewedFile(only.file(), cx);
+  await only.open(cx, false);
+  assert.ok(only.isViewed(only.file()), "marked as it is now, not as it was read first");
+});
+
+test("GD8: find goes through a diff cut at 6000 lines, in both layouts, and types nothing into the pane's keys", async () => {
+  const r = repo((who, put) => { if (who === "base") put("big.txt", Array.from({ length: 4000 }, (_, i) => `old ${i}`).join("\n") + "\n"); });
+  r.put("big.txt", Array.from({ length: 4000 }, (_, i) => `new ${i}${i % 1000 === 7 ? " needle" : ""}`).join("\n") + "\n");
+  const d = await diffOf(r, "big.txt");
+  assert.ok(d.doc.cut);
+  let keys = "pane"; // what has the keyboard
+  d.handle = { focus() { keys = "pane"; }, is_focused: () => keys === "pane" };
+  d.query.focus = () => { keys = "field"; };
+  const press = (key, shift = false) => { d.render(cx).node.key({ key, modifiers: { shift } }, cx); };
+  const enter = (shift) => { d.query.on_.submit({ shift }, cx); };
+  for (const mode of ["unified", "split"]) {
+    await cmd(d, mode);
+    d.top = 0;
+    await cmd(d, "find");
+    const row = () => { const x = d.drawn.rows[d.top]; return (x.right ?? x).text; };
+    d.query.set_value("NEEDLE"); d.render(cx);
+    assert.equal(row(), "new 7 needle", mode);
+    const bar = () => words({ node: find(d.render(cx), "gd-find") });
+    assert.match(bar(), /1\/2 行[^]*只查了前 6000 行/, "two of the four are in the part that is shown");
+    enter(false); assert.equal(row(), "new 1007 needle");
+    enter(false); assert.equal(row(), "new 7 needle", "round to the first");
+    enter(true); assert.equal(row(), "new 1007 needle", "and back");
+    const at = d.cur.path, hidden = d.noSpace, viewed = JSON.stringify(d.viewed);
+    for (const key of ["i", "v", "n", "s"]) press(key);
+    assert.deepEqual([d.cur.path, d.noSpace, JSON.stringify(d.viewed), row()], [at, hidden, viewed, "new 1007 needle"], "a letter typed in the bar is no command");
+    d.handle.focus();
+    press("n"); assert.equal(row(), "new 7 needle");
+    press("n", true); assert.equal(row(), "new 1007 needle");
+    await click(d.render(cx), "gd-search");
+    assert.equal(keys, "field", "the button leaves the keyboard in the field");
+    d.query.set_value("nowhere"); assert.match(bar(), /没有找到/);
+    press("escape");
+    assert.equal(find(d.render(cx), "gd-find"), null);
+  }
+});
+
 function editor() {
   const e = new FileEditor();
   e.init({}, cx);
@@ -411,7 +489,7 @@ test("NLG8: a generated commit message never replaces what a person wrote, and u
   } finally { W.exec = null; }
 });
 
-test("NLG9: a typed pull request and a comment stay until they are sent", async () => {
+test("NLG9: a typed comment stays until it is sent", async () => {
   const r = repo();
   r.git("remote", "add", "origin", "https://github.com/o/r.git");
   const p = await panel(r.root), f = p.ghForge, sent = [];
@@ -420,32 +498,13 @@ test("NLG9: a typed pull request and a comment stay until they are sent", async 
   W.exec = async (cmd, args, opts) => {
     if (cmd === "git") return W.run(cmd, args, opts);
     const said = args.join(" ");
-    if (/pr (create|comment)/.test(said)) { sent.push(said); meanwhile(); }
+    if (/pr comment/.test(said)) { sent.push(said); meanwhile(); }
     return { code: 0, stdout: /pr list/.test(said) ? "[]" : "https://github.com/o/r/pull/7", stderr: "" };
   };
   const ctx = { root: r.root, on: null, branch: "main", remotes: p.forgeRemotes, onGitChanged() {} };
-  const open = (branch) => click(f.render(W.theme, { ...ctx, branch }, true, cx), "fg-github-new");
   const press = (id) => click(f.render(W.theme, ctx, true, cx), id);
-  const form = () => [f.createTitle.value(), f.createBody.value()];
   try {
-    await press("fg-github-new");
-    assert.deepEqual(form(), ["main", ""]);
-    f.createTitle.set_value("My title"); f.createBody.set_value("What I wrote");
-    await press("fg-github-new");
-    assert.deepEqual(form(), ["My title", "What I wrote"], "pressed again with the form open");
-    await press("fg-cr-cancel-github");
-    await press("fg-github-new");
-    assert.deepEqual(form(), ["My title", "What I wrote"], "closed and opened again");
-    await open("other");
-    assert.deepEqual(form(), ["other", ""], "another branch has a form of its own");
-    await open("main");
-    assert.deepEqual(form(), ["My title", "What I wrote"], "and back");
-    await press("fg-cr-submit-github");
-    assert.match(sent[0] ?? "", /My title.*What I wrote/);
-    await press("fg-github-new");
-    assert.deepEqual(form(), ["main", ""], "sent: the next one starts empty");
-
-    f.creating = false;
+    f.render(W.theme, ctx, true, cx); await settle(); // the list comes in
     f.items = [{ key: "github:7", number: 7, title: "PR", state: "open", author: "a", repo: "o/r", updatedAt: "2026-01-01T00:00:00Z" }];
     f.selectedKey = "github:7"; f.detail = { ...f.items[0], body: "", files: [], discussions: [] };
     f.render(W.theme, ctx, true, cx); // it is on screen before it is typed in
@@ -455,6 +514,27 @@ test("NLG9: a typed pull request and a comment stay until they are sent", async 
     assert.match(sent.at(-1), /first/);
     assert.equal(f.commentInput.value(), "second, typed while the first was sent");
   } finally { W.exec = null; }
+});
+
+test("a pull request opens in a worktree from the remote its own repository is, and not at all when there is none", async () => {
+  const r = repo();
+  r.git("remote", "add", "origin", "https://github.com/me/r.git");
+  r.git("remote", "add", "upstream", "https://github.com/org/r.git");
+  const p = await panel(r.root), f = p.ghForge;
+  W.exec = async (cmd, args, opts) => (cmd === "git" ? W.run(cmd, args, opts) : { code: 0, stdout: "[]", stderr: "" });
+  try {
+    p.render(cx); await settle(); // the first draw reads the remotes
+    const ctx = { root: r.root, on: null, branch: "main", remotes: p.forgeRemotes, onGitChanged() {} };
+    f.render(W.theme, ctx, true, cx); await settle();
+    for (const [of, remote] of [["org/r", "upstream"], ["me/r", "origin"], ["stranger/r", null]]) {
+      f.items = [{ key: "github:7", provider: "github", number: 7, refLabel: "#7", title: "PR", state: "open", author: "a", repo: of, sourceBranch: "x", targetBranch: "main", updatedAt: "2026-01-01T00:00:00Z" }];
+      f.selectedKey = "github:7"; f.detail = { ...f.items[0], body: "", files: [], discussions: [] };
+      W.shared["agent-orchestrator.open"] = null;
+      await click(f.render(W.theme, ctx, true, cx), "fg-wt-github:7");
+      const asked = W.shared["agent-orchestrator.open"];
+      assert.deepEqual(asked && [asked.mode, asked.folder, asked.on, asked.prNumber, asked.prRemote, asked.prRepo], remote && ["worktree-create", r.root, null, 7, remote, of], of);
+    }
+  } finally { W.exec = null; W.shared["agent-orchestrator.open"] = null; }
 });
 
 // `hc` as Herdr has it: with --if it types only while the program reports that status. A shell reports none, but one that
@@ -483,8 +563,8 @@ test("NLG10: a pull request goes to an agent, never into a shell, and the person
   r.git("remote", "add", "origin", "https://github.com/o/r.git");
   const p = await panel(r.root), f = p.ghForge;
   const ctx = { root: r.root, on: null, branch: "main", remotes: p.forgeRemotes, onGitChanged() {} };
-  const shell = (terminal, tab) => ({ terminal, tab, status: null, program: { key: "shell", shell: true, agent: false } });
-  const agent = (terminal, tab, status) => ({ terminal, tab, title: "Claude Code", status, program: { key: "claude", shell: false, agent: true } });
+  const shell = (terminal, tab) => ({ terminal, tab, cwd: r.root, status: null, program: { key: "shell", shell: true, agent: false } });
+  const agent = (terminal, tab, status) => ({ terminal, tab, cwd: r.root, title: "Claude Code", status, program: { key: "claude", shell: false, agent: true } });
   W.exec = async (cmd, args, opts) => (args[0]?.endsWith("agent-send.mjs") ? agentSend(args) : cmd === "git" ? W.run(cmd, args, opts) : { code: 0, stdout: "[]", stderr: "" });
   try {
     f.render(W.theme, ctx, true, cx); await settle(); // the list is read first: it is empty
@@ -541,6 +621,71 @@ test("NLG14: a note on a diff goes to an agent, never into a shell", async () =>
       if (to) assert.match(W.typed[0][1], /touch pwned/);
       else assert.doesNotMatch(d.feedback.text, /[{}]/, `${what}: told in words`);
       assert.equal(d.feedback?.ok ?? true, Boolean(to), what);
+    }
+  } finally { W.exec = null; W.terminals = []; }
+});
+
+test("NLG14b: of two agents of one name a note says which is which, and of others only the name", () => {
+  const agent = (address, title) => ({ address, title, state: "running", cwd: "/w", status: "idle", program: { key: "claude", name: "Claude Code", agent: true } });
+  W.terminals = [agent("a1", "Claude Code"), agent("a2", "Claude Code"), agent("a3", "fix the parser")];
+  W.panes = W.terminals.map(({ address }) => ({ terminal: address, tab: "t1" }));
+  try {
+    const d = new ReviewNotes();
+    d.init({ overlay: "o", reviewNotes: { key: "k", root: "/w", on: null, source: { kind: "work" }, path: "a.js", choices: [{ side: "new", line: 1, text: "x" }] } }, null, cx);
+    const label = (id) => words({ node: find(d.render(cx), `gd-ag-${id}`) }).trim();
+    assert.deepEqual(["a1", "a2", "a3"].map(label), ["Claude Code\n终端 a1", "Claude Code\n终端 a2", "fix the parser"]);
+  } finally { W.terminals = []; W.panes = []; }
+});
+
+test("NLG15: a note on uncommitted changes is sent with the line where its text is now, or not at all", async () => {
+  const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`), text = (list) => list.join("\n") + "\n";
+  const edited = lines.with(9, "TEN");
+  const at = async (r, group = "unstaged") => {
+    const d = new GitDiff();
+    W.props = {};
+    d.init({}, cx);
+    d.take({ root: r.root, on: null, source: { kind: "work" }, path: "a.txt", group }, cx); await settle();
+    return d;
+  };
+  const dialog = () => { W.props = { overlay: "o", ...W.overlays.at(-1).props }; const d = new GitDiff(); d.init({}, cx); return d.notes; };
+  W.exec = async (cmd, args, opts) => (args[0]?.endsWith("agent-send.mjs") ? agentSend(args) : W.run(cmd, args, opts));
+  W.terminals = [{ address: "a1", state: "running", cwd: "/elsewhere", title: "Claude Code", status: "idle", program: { key: "claude", agent: true } }];
+  W.real = { a1: IDLE };
+  try {
+    // `mark`: the line that has the note's mark in the diff, which shows the index for a staged file.
+    for (const [what, group, before, after, line, mark = line] of [
+      ["nothing changed", "unstaged", null, null, 10],
+      ["lines came above it", "unstaged", null, (r) => r.put("a.txt", text(["new", "new", ...edited])), 12],
+      ["the line after it was edited", "unstaged", null, (r) => r.put("a.txt", text(["new", ...edited.with(10, "ELEVEN")])), 11],
+      ["it was staged, and lines came above it", "staged", (r) => r.git("add", "a.txt"), (r) => r.put("a.txt", text(["new", ...edited])), 11, 10],
+      ["it was committed, and lines came above it", "unstaged", null, (r) => { r.git("commit", "-qam", "x"); r.put("a.txt", text(["new", ...edited])); }, 11, null],
+      ["the line itself was edited", "unstaged", null, (r) => r.put("a.txt", text(lines.with(9, "OTHER"))), null],
+      ["the change was taken back", "unstaged", null, (r) => r.put("a.txt", text(lines)), null],
+      ["it is there twice now", "unstaged", null, (r) => r.put("a.txt", text(["new", ...edited, "line 9", "TEN", "line 11"])), null],
+    ]) {
+      const r = repo((who, put) => { if (who === "base") put("a.txt", text(lines)); });
+      W.folder = r.root; W.shared = {}; W.overlays = []; W.typed = [];
+      r.put("a.txt", text(edited));
+      before?.(r);
+      const d = await at(r, group);
+      d.noteLine(d.getRows(d.doc, false).find((row) => row.kind === "+"), false);
+      const note = dialog();
+      note.input.type("why?");
+      note.save(cx, false);
+      after?.(r);
+      const seen = await at(r, group);
+      seen.render(cx);
+      assert.deepEqual([...seen._lineNoteCounts ?? []], mark ? [[`new${mark}`, 1]] : [], `${what}: its mark in the diff`);
+      seen.reviewNotes();
+      const list = dialog();
+      list.render(cx); await settle();
+      if (line) {
+        await click(list.render(cx), "send-agent");
+        assert.match(W.typed[0][1], new RegExp(`\`a\\.txt:${line}\` \\(added/new\\)\\n> TEN\\nwhy\\?`), what);
+      } else {
+        assert.equal(find(list.render(cx), "send-agent").click, null, `${what}: it can't be sent`);
+        assert.match(words(list.render(cx)), /已过期[^]*why\?/, `${what}: said, and the text is still there`);
+      }
     }
   } finally { W.exec = null; W.terminals = []; }
 });

@@ -5,7 +5,7 @@
 // - Zero passive:false wheel/mousemove/click listeners & zero iframe MutationObserver when closed/idle
 // - Strict DOM + listener singleton & anti-downgrade guard
 
-export const OVERLAY_VERSION = 8;
+export const OVERLAY_VERSION = 10;
 
 const SHARED_CSS_SEL = `function cssSelector(el) {
     if (!el || el.nodeType !== 1) return "";
@@ -93,7 +93,7 @@ export const OVERLAY_SCRIPT = `(() => {
     .btn.danger { color: #dc2626; }
     .vtab { border: none; background: transparent; color: #64748b; padding: 3px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; }
     .vtab.on { background: #e2e8f0; color: #0f172a; }
-    .status { font-size: 11px; color: #2563eb; min-height: 14px; }
+    .status { font-size: 11px; color: #2563eb; min-height: 14px; padding: 0 10px 8px; background: #f8fafc; }
     .empty { font-size: 12px; color: #64748b; padding: 10px 4px; text-align: center; }
     .canvas-wrap { position: fixed; inset: 0; pointer-events: auto; background: rgba(15,23,42,0.72); align-items: center; justify-content: center; flex-direction: column; gap: 10px; display: none; }
     .canvas-bar { display: flex; gap: 6px; background: #fff; padding: 6px 10px; border-radius: 10px; align-items: center; box-shadow: 0 6px 20px rgba(0,0,0,0.22); }
@@ -127,7 +127,7 @@ export const OVERLAY_SCRIPT = `(() => {
     const reqId = "r" + (++reqSeq);
     pending.set(reqId, { res, rej });
     window.__herdrAnnotatorBridge(JSON.stringify({ reqId, action, payload }));
-    setTimeout(() => { if (pending.has(reqId)) { pending.delete(reqId); rej(new Error("Bridge timeout")); } }, 20000);
+    setTimeout(() => { if (pending.has(reqId)) { pending.delete(reqId); rej(new Error("Bridge timeout")); } }, 45000);
   });
 
   ${SHARED_CSS_SEL}
@@ -255,8 +255,8 @@ export const OVERLAY_SCRIPT = `(() => {
             <button class="btn flex-none undo-drop" data-act="undo-drop" hidden>↩ 撤销</button>
             <button class="btn primary flex-1" data-act="submit">🤖 提交给 Agent 修复</button>
           </div>
-          <div class="status"></div>
         </div>
+        <div class="status"></div>
       </div>
       <div class="canvas-wrap">
         <div class="canvas-bar">
@@ -289,6 +289,10 @@ export const OVERLAY_SCRIPT = `(() => {
     const canvasWrap = q(".canvas-wrap"), canvas = q(".draw-canvas"), ctx = canvas.getContext?.("2d");
     const textPop = q(".text-pop"), textPopInput = q(".text-pop-input");
     let baseImg = null, hoverState = null;
+    // The host asks before it loads the page again: that would drop what is not sent yet.
+    let sent = "";
+    const work = () => JSON.stringify([state.annotations, globalNote.value, state.canvasOpen]);
+    window.__herdrAnnotatorUnsent = () => Boolean(state.annotations.length || globalNote.value || state.canvasOpen) && work() !== sent;
 
     const setStatus = (msg) => { statusEl.textContent = msg || ""; };
     const escHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -547,12 +551,11 @@ export const OVERLAY_SCRIPT = `(() => {
         const res = await callHost("capture_viewport", {});
         host.style.display = "";
         if (!res?.dataUrl) return setStatus("截图失败");
-        const img = new Image();
-        img.onload = () => {
-          baseImg = img; canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
-          state.drawings = []; redrawCanvas(); state.canvasOpen = true; closeTextPop(); applyVisibility();
-        };
-        img.src = res.dataUrl;
+        // Not an <img>: a page's CSP blocks data: pictures.
+        const bytes = Uint8Array.from(atob(res.dataUrl.split(",")[1]), (c) => c.charCodeAt(0));
+        baseImg = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+        canvas.width = baseImg.width; canvas.height = baseImg.height;
+        state.drawings = []; redrawCanvas(); state.canvasOpen = true; closeTextPop(); applyVisibility();
       } catch (e) { host.style.display = ""; setStatus("截图失败: " + e.message); }
     }
 
@@ -696,11 +699,13 @@ export const OVERLAY_SCRIPT = `(() => {
             host.style.display = "";
             if (cap?.dataUrl) state.screenshotDataUrl = cap.dataUrl;
           }
+          const sending = work();
           const res = await callHost("submit_to_agent", {
             terminal: state.selectedAgent || agentSel.value, url: location.href, title: document.title,
             viewport: { width: window.innerWidth, height: window.innerHeight },
             annotations: state.annotations, globalNote: globalNote.value, screenshotBase64: state.screenshotDataUrl,
           });
+          sent = sending;
           setStatus("✓ 已发送给 Agent (" + (res?.terminal || "ok") + ")");
         } catch (e) { setStatus("发送失败: " + e.message); }
         finally { state.submitting = false; }

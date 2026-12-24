@@ -371,6 +371,7 @@ test("AC6: executeCompactOp survives a send the person holds up by typing on mac
               export const spaces = () => [{ id: "sp1", active: true, folder: "/tmp", tabs: [{ id: "tb1", active: true }] }];
               export const terminals = () => S().terminals;
               export const panes = () => S().panes;
+              export const machines = () => [];
               export const theme = () => ({});
               export const window = () => ({ platform: S().platform });
               export const shared = (k) => S().sharedMap.get(k);

@@ -41,6 +41,7 @@ One H1 and a paragraph, then `Sub-features`, `How to get to it (user POV)`, `Dri
 - [Quick Actions](quick-actions.md)
 - [Power Tools Settings](settings.md)
 - [Commit from the Git panel](git-commit.md)
+- [Git Diff Viewer: find, ignore whitespace](git-diff.md)
 - [Pull requests](pull-requests.md)
 - [Sidebar, tabs and panes](sidebar.md)
 - [SSH machines](ssh.md)

@@ -42,7 +42,7 @@
 // line-up, line-down, duplicate, next-same, next-change, prev-change, search-project.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, TextareaState, Textarea, TextView, v_virtual_list, VirtualListScrollHandle, ScrollHandle } from "gpui-base";
-import { appHome, props, shared, setShared, readTextFile, writeTextFile, exec, theme, settings, nextCommand, notify, keys, checking, panes, focused, layout, run, spaces, openOverlay, closeOverlay, window as app } from "herdr";
+import { appHome, props, shared, setShared, readTextFile, writeTextFile, exec, theme, settings, nextCommand, notify, keys, checking, panes, focused, layout, run, spaces, openOverlay, closeOverlay, terminals, window as app } from "herdr";
 import * as edit from "./edit.js";
 import * as diff from "./diff.js";
 import * as remote from "./remote.js";
@@ -53,7 +53,7 @@ import { scanMarkdownBlocks } from "./markdown-images.mjs";
 import { closeMedia, closeMermaid, mediaFor, mermaidFor, prepareMedia, prepareMermaid, retryMedia, retryMermaid } from "./markdown-media.js";
 import { computeMermaidDisplaySize, hashMermaidDiagram, isDarkThemeColor } from "./mermaid-core.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import { HOST_GAVE_UP, WIDTH_NAMES, classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 import {
   classifyWorkspaceDoc, computeDocInitialScale, computeEmbeddedHtmlRect, computeImageScale,
   computeMarkdownDiagramMaxWidth, computeMarkdownFrameWidth,
@@ -108,6 +108,8 @@ const SEARCH = "project-search", ASK = "project-search.toggle-ask";
 const FRESH = 10000;
 // More text than this is shown cut short, and read-only.
 const MOST = 400000;
+// More of a file's lines than this don't go into one message: a Windows command line ends at 32767 characters.
+const ASK_MOST = 12000;
 // How often the file shown is read again, to notice a change made elsewhere (an agent, git),
 // and how often the timer asks whether that is due: coming back to Herdr reads at the next tick.
 const LOOK_EVERY = 5000, LOOK_TICK = 1000;
@@ -1345,10 +1347,7 @@ export default class FileEditor extends View {
       return;
     }
     if (action === "agent" && !dv.busy) {
-      const sp = spaces().find(s => s.active);
-      const tids = new Set((sp?.tabs ?? []).map(t => t.id));
-      const p0 = panes().find(x => x.terminal && tids.has(x.tab));
-      if (!p0) { notify({ title: "请先在当前 Space 打开一个终端", level: "info" }); return; }
+      if (!this.agentRuns()) return;
       dv.busy = "agent";
       cx.notify();
       cx.spawn(async (cx) => {
@@ -1372,9 +1371,7 @@ export default class FileEditor extends View {
               out[0] = `[docview] ${name} — sheet "${p.sheets?.[p.sheet]?.name ?? ""}"`;
             }
           }
-          cx.write_to_clipboard(out.join("\n") + "\n");
-          run("pane.focus", { pane: p0.pane });
-          run("terminal.paste");
+          this.askAgent(d, { title: `问 Agent · ${name}`, detail: out.slice(0, 2).join("\n"), prompt: out.join("\n"), picture: p.kind === "pages" ? p.path : null });
         } catch (e) {
           notify({ title: "Ask agent 失败", body: String(e?.message ?? e), level: "error" });
         } finally {
@@ -1383,6 +1380,31 @@ export default class FileEditor extends View {
         }
       });
     }
+  }
+
+  // A shell would run the text line by line.
+  agentRuns() {
+    if ((terminals() ?? []).some(x => x.program?.agent && x.state !== "exited")) return true;
+    notify({ title: "没有正在运行的 Agent", body: "请先在终端里打开一个 Agent，再点一次", level: "warning" });
+    return false;
+  }
+
+  // The dialog of git-diff/notes.js: a line of the person's own, which Agent, and the sending.
+  askAgent(d, ask) {
+    openOverlay({ mod: "git-diff", kind: "dialog", width: 480, height: 270, props: { reviewNotes: { root: pathParent(d.path), on: d.on ?? null, ask } } });
+  }
+
+  // The selected lines of a text, and where they are.
+  askLines(d) {
+    if (!this.agentRuns()) return;
+    const { first, last, text } = edit.wholeLines(d.text, this.cursor(d)), most = text.slice(0, ASK_MOST), cut = most.length < text.length;
+    const fence = "`".repeat(Math.max(3, ...(most.match(/`+/g) ?? []).map(run => run.length + 1)));
+    const at = first === last ? `${first}` : `${first}-${last}`;
+    const out = [`[editor] ${d.name} — ${first === last ? "line" : "lines"} ${at}`, `file: ${d.path}:${at} (${d.on ? `on machine "${d.on}"` : "on this computer"})`];
+    const detail = [...out];
+    if (d.dirty) { out.push("unsaved: the file on disk does not have this text yet"); detail.push("有未保存的修改：发送的是编辑器里的内容，磁盘上的文件还不一样"); }
+    if (cut) { out.push(`cut: only the first ${ASK_MOST} characters of these lines are here`); detail.push(`选中的内容太长：只发送前 ${ASK_MOST} 个字符`); }
+    this.askAgent(d, { title: `问 Agent · ${d.name}`, detail: detail.join("\n"), prompt: [...out, "", fence, most, fence].join("\n") });
   }
 
   docViewKey(d, e, cx) {
@@ -1448,6 +1470,7 @@ export default class FileEditor extends View {
     } catch {}
     const { isHostTabActive } = this.resolveOwnTab(Boolean(this._renderedOnce));
     const curDoc = this.doc(this.cur);
+    if (curDoc?.wvError === HOST_GAVE_UP && !forceOpen && !shared("web.daemon")) return;
     const hasActiveHtmlDoc = Boolean(curDoc && !curDoc.of && curDoc.workspaceKind === "native-html" && !curDoc.hibernated);
     const isHtmlSourceMode = Boolean(curDoc?.wvSourceMode);
     const modalOpen = Boolean(shared("herdr.modalOpen") || this.closing || this.mermaidLightbox);
@@ -1514,7 +1537,7 @@ export default class FileEditor extends View {
       keepBackdrop,
       backdropFormat,
       appearance: this.wvLastAppearance,
-      forceOpen,
+      forceOpen: forceOpen || Boolean(this.wvPendingSync?.forceOpen && this.wvPendingSync.tid === tid),
       sig,
     };
     if (this.wvSyncInFlight) return;
@@ -1796,9 +1819,7 @@ export default class FileEditor extends View {
                 }
                 if (job.doc && !reloadApplyFailed) {
                   job.doc.wvError = null;
-                  if (Number.isFinite(Number(res?.zoom)) && Number(res.zoom) > 0) {
-                    job.doc.wvZoom = Number(res.zoom);
-                  }
+                  this.takeWebViewLook(job.doc, res);
                 }
                 if (!(this.wvPendingSync && !this.wvPendingSync.visible)) {
                   this.wvLastTabId = stepOp.tabId;
@@ -1834,13 +1855,27 @@ export default class FileEditor extends View {
               }
             }
           }
-          if (ok) this.wvLastSig = job.sig;
+          if (ok) {
+            this.wvLastSig = job.sig;
+            // Asked for again while this one was under way: sent again each time, a slow answer would never end it.
+            const next = this.wvPendingSync;
+            if (next && !next.forceOpen && next.sig === job.sig && (!next.visible || next.doc?.wvOpened)) this.wvPendingSync = null;
+          }
         }
       } finally {
         this.wvSyncInFlight = false;
         if (this.wvPendingSync && !this.disposed) this.flushEmbeddedWebViewSync(cx);
       }
     });
+  }
+
+  // How the page is shown, as the host says. True when that is news.
+  takeWebViewLook(d, res) {
+    const was = `${d.wvZoom} ${d.wvWidth} ${d.wvDark}`;
+    if (Number(res?.zoom) > 0) d.wvZoom = Number(res.zoom);
+    if (typeof res?.width === "string") d.wvWidth = res.width;
+    if (typeof res?.dark === "boolean") d.wvDark = res.dark;
+    return was !== `${d.wvZoom} ${d.wvWidth} ${d.wvDark}`;
   }
 
   // Periodic 1.2s heartbeat (`GET /state?tabId=...`) keeps `herdr-webview.swift`'s 8.0s failsafe
@@ -1875,12 +1910,8 @@ export default class FileEditor extends View {
         } else if (res && (res.desiredVisible === false || res.panelVisible === false || (typeof res.activeTabId === "string" && res.activeTabId !== tid))) {
           this.wvLastSig = "";
           this.scheduleEmbeddedWebViewSync(cx, false);
-        } else if (curDoc && curDoc.wvTabId === tid && Number.isFinite(Number(res?.zoom)) && Number(res.zoom) > 0) {
-          const z = Number(res.zoom);
-          if (Math.abs((curDoc.wvZoom || 1) - z) > 0.005) {
-            curDoc.wvZoom = z;
-            cx.notify();
-          }
+        } else if (curDoc && curDoc.wvTabId === tid && this.takeWebViewLook(curDoc, res)) {
+          cx.notify();
         }
       } catch {
         // Daemon likely exited/restarted; force re-sync on next tick so it auto-recovers
@@ -2634,6 +2665,7 @@ export default class FileEditor extends View {
     if (action === "select") { this.show(d, cx); return; }
     // What it asks, it asks on the tab's side: the keyboard goes there.
     this.enter(d.side);
+    if (action === "ask-agent") return this.askLines(d);
     if (action === "reveal-in-files") return this.revealInFiles(d);
     if (action === "reveal-in-finder") return this.revealInFinder(d);
     if (action === "copy-path") return this.copyDocPath(d, false, cx);
@@ -2872,6 +2904,10 @@ export default class FileEditor extends View {
     if (name === "copy-rel-path") return this.copyDocPath(d, true, cx);
     if (name === "open-external" && d?.path) return this.openExternalFile(d, cx);
     if (name === "save") return this.save(d, cx);
+    // The page's own find bar, in the web view.
+    if (name === "find" && d?.workspaceKind === "native-html" && !d.wvSourceMode && d.wvTabId) {
+      return cx.spawn(async (cx) => { await wvAction(d.wvTabId, "find", (ms) => cx.sleep(ms)).catch((e) => notify({ title: "查找没有打开", body: String(e?.message ?? e), level: "warning" })); });
+    }
     if ((name === "find" || name === "replace") && d?.state) {
       if (d.preview && !d.markdown) this.unpreview(d, null, cx);
       return this.openFind(name === "replace");
@@ -2907,6 +2943,11 @@ export default class FileEditor extends View {
       return d.workspaceKind === "docview" ? this.checkDocView(d, cx) : this.refreshPreview(d, cx, true);
     }
     if (name === "page-next" || name === "page-prev") return this.previewPage(d, name === "page-next" ? 1 : -1, cx);
+    if (name === "ask-agent" && d?.dv?.preview?.state === "ready") return this.docViewAct(d, "agent", cx);
+    if (name === "ask-agent") {
+      if (d?.state && (!d.preview || d.markdown)) return this.askLines(d);
+      return notify({ title: "没有可以发的内容", body: "先切到文件的文本视图，或等文档预览显示出来", level: "warning" });
+    }
     if (name === "find-next") return this.step(1);
     if (name === "find-prev") return this.step(-1);
     if (name === "escape") {
@@ -3187,6 +3228,11 @@ export default class FileEditor extends View {
     else if (src.markdown && src.state) items.push(["preview-aside", "Preview to the Side", true]);
     openOverlay({ mod: MOD, kind: "popup", width: 208, height: items.length * 28 + 14,
       props: { tabMenu: { editor: this.editor, tab: d.n, items } } });
+  }
+
+  // A right click in the text.
+  openTextMenu(d) {
+    openOverlay({ mod: MOD, kind: "popup", width: 208, height: 42, props: { tabMenu: { editor: this.editor, tab: d.n, items: [["ask-agent", "发给 Agent", true]] } } });
   }
 
   renderTabMenu() {
@@ -4184,7 +4230,7 @@ export default class FileEditor extends View {
       if (!d.wvTabId) return;
       cx.spawn(async (cx) => {
         const res = await wvAction(d.wvTabId, act, (ms) => cx.sleep(ms)).catch(() => null);
-        if (Number.isFinite(Number(res?.zoom)) && Number(res.zoom) > 0) d.wvZoom = Number(res.zoom);
+        this.takeWebViewLook(d, res);
         cx.notify();
       });
     };
@@ -4200,6 +4246,8 @@ export default class FileEditor extends View {
         .child(this.button(t, `fe-wv-zo-${k}`, "−", "缩小网页", (cx) => runWv("zoom-out", cx)))
         .child(this.button(t, `fe-wv-zr-${k}`, `${Math.round((d.wvZoom || 1) * 100)}%`, "重置缩放", (cx) => runWv("zoom-reset", cx)))
         .child(this.button(t, `fe-wv-zi-${k}`, "+", "放大网页", (cx) => runWv("zoom-in", cx)))
+        .child(this.button(t, `fe-wv-w-${k}`, WIDTH_NAMES[d.wvWidth] ?? "全宽", "网页宽度：全宽、手机、平板、桌面", (cx) => runWv("width", cx), { on: Boolean(d.wvWidth) }))
+        .child(this.button(t, `fe-wv-dk-${k}`, (d.wvDark ?? this.wvLastAppearance?.includes("dark")) ? "深色" : "浅色", "切换网页的深色和浅色", (cx) => runWv("scheme", cx)))
         .child(this.button(t, `fe-wv-ann-${k}`, "🎯 标注", "切换网页元素/截图标注工具条", (cx) => {
           if (!d.wvTabId) return;
           cx.spawn(async (cx) => {
@@ -4238,6 +4286,7 @@ export default class FileEditor extends View {
               d.wvError = null;
               d.wvOpened = false;
               this.wvLastSig = "";
+              setShared("web.starts", null);
               this.scheduleEmbeddedWebViewSync(cx, true);
             }))
           : d.wvBackdropRel
@@ -4409,6 +4458,7 @@ export default class FileEditor extends View {
                   this.linkPress = linkModifier(e) && e.click_count === 1 ? { doc: d, x: e.position.x, y: e.position.y } : null;
                 })
                 .on_mouse_up("left", (e, cx) => this.sourceLink(d, e, cx))
+                .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openTextMenu(d); })
                 .child(Editor.new(d.state).font_family(settings().font_family).text_size(textSize()).flex_1().min_h(0)))
               .when(d.head !== null, el => el.child(this.ruler(t, d))))
         // Floating overlays inside content wrapper (Zero-CLS + click-through protected)

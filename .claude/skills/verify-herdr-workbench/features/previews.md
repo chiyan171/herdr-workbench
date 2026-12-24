@@ -9,6 +9,7 @@ A person opens a non-text file in a Files tab and reads it rendered: PDF/Office 
 - `preview-csv` shows CSV/TSV as a paged grid.
 - `preview-image` shows PNG/JPG/GIF/WebP/HEIC/TIFF/ICO/SVG/BMP/AVIF.
 - `preview-html` renders a local `.html` file in the embedded native WKWebView (shared with web-viewer).
+- `preview-ask` sends the page, slide or cell shown, with a line of the person's own, to a running agent (`Ask agent`).
 - `preview-toggle` switches a Markdown/HTML tab between preview and source (`cmd-shift-v`).
 
 ## How to get to it (user POV)
@@ -27,6 +28,9 @@ Build fixtures with the group's helpers (they call no missing binaries): `node $
 - **Markdown.** Open `tbl2000.md` (2000-row table), `node $V see "T2000"` — big tables render (first paint ~2 s on a quiet machine). A standalone-line image `![x](pic.png)` renders.
 - **Local HTML.** Open `page.html`; it renders in the embedded WKWebView. Note the window screenshot captures only the GPUI frame, not the native WKWebView layer, so verify by the page's own effects, not OCR of pixels.
 - **Preview/source toggle.** In a Markdown tab, `node $V do file-editor.refresh-preview` re-renders; `cmd-shift-v` toggles source (drove the command layer, not the button).
+
+- **Ask agent, only a shell.** With a PDF shown and no agent, `node $V do file-editor.ask-agent`. `node $V text` shows the notice `没有正在运行的 Agent`, no window opens, and `node $V hc read t1` is unchanged.
+- **Ask agent.** `node $V agent`, show the PDF again, `node $V do file-editor.ask-agent`, `node $V type "what is this"`, `node $V key enter`. `node $V hc read t2` ends with the file, the page picture and the question. The clipboard is as it was. `escape` with something typed asks first (`还没有发送`).
 
 ## Gotchas
 

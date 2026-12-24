@@ -783,14 +783,15 @@ export default class Files extends View {
     const bin = `${appHome()}/data/web-viewer/herdr-webview`;
     const root = `${appHome()}/data/web-viewer`;
     const sf = `${root}/daemon.json`;
+    const HOST_VERSION = 6; // DAEMON_VERSION in herdr-webview.swift
     cx.spawn(async (cx) => {
       const readWv = async () => {
         try {
           const st = JSON.parse(await readFile(sf, "utf8"));
-          if (st?.v !== 1 || !st.port || !st.token) return null;
+          if (st?.v !== HOST_VERSION || !st.port || !st.token) return null;
           const req = fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } });
           req.catch(() => {});
-          const r = await Promise.race([req, cx.sleep(1500).then(() => { throw new Error("timeout"); })]);
+          const r = await Promise.race([req, cx.sleep(1500).then(() => ({ ok: true }))]); // late, but there: a second host would end it
           return r.ok ? st : null;
         } catch { return null; }
       };
@@ -800,7 +801,7 @@ export default class Files extends View {
         for (let i = 0; i < 30 && !st; i++) { await cx.sleep(30); st = await readWv(); }
       }
       if (st?.port && st?.token) {
-        setShared("web.daemon", { port: st.port, token: st.token });
+        setShared("web.daemon", { v: st.v, port: st.port, token: st.token });
         if (cwd && items?.length) await this.preloadHtmlDocs(cx, cwd, items, on).catch(() => {});
       }
     });

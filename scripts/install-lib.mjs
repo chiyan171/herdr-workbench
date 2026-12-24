@@ -182,6 +182,9 @@ const WINDOWS_OVERLAY_KEYS = {
     "ctrl-\\": "file-editor.split-right",
     "ctrl-alt-\\": "file-editor.other-side",
   },
+  "mod:git-diff": {
+    "ctrl-f": "git-diff.find",
+  },
   "mod:project-search": {
     "alt-up": "project-search.older",
     "alt-down": "project-search.newer",

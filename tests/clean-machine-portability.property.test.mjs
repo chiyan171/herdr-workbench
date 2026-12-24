@@ -408,3 +408,24 @@ test("CM12 [I-FRESH-MAC-PREFLIGHT]: install.sh lists every missing prerequisite 
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("CM13 [I-SYMLINKED-HOME]: a program does the same through a symlinked folder, as ~/.config is in many homes", (t) => {
+  const box = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-linked-"));
+  t.after(() => fs.rmSync(box, { recursive: true, force: true }));
+  const mods = path.join(REPO_ROOT, "overlay", "mods"), linked = path.join(box, "mods");
+  fs.symlinkSync(mods, linked, "junction");
+  const env = { ...process.env, HOME: box, USERPROFILE: box };
+  const run = (root, rel) => {
+    const r = spawnSync(process.execPath, [path.join(root, rel)], { cwd: box, env, input: "", encoding: "utf8", timeout: 30000 });
+    return { status: r.status, said: Boolean(r.stdout || r.stderr) };
+  };
+  // Without arguments each of them refuses or answers, and only one that thinks it was imported stays silent. (The HTML daemon just runs on.)
+  const programs = fs.readdirSync(mods).flatMap((m) => fs.readdirSync(path.join(mods, m)).map((f) => path.join(m, f)))
+    .filter((rel) => rel.endsWith(".mjs") && !rel.endsWith("html-daemon.mjs") && /argv\[1\][^\n]*import\.meta\.url|import\.meta\.url[^\n]*argv\[1\]/.test(fs.readFileSync(path.join(mods, rel), "utf8")));
+  assert.ok(programs.length >= 18, `only ${programs.length} programs found`);
+  for (const rel of programs) {
+    const direct = run(mods, rel);
+    assert.notDeepEqual(direct, { status: 0, said: false }, `${rel} is no program`);
+    assert.deepEqual(run(linked, rel), direct, rel);
+  }
+});

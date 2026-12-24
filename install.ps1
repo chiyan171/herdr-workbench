@@ -5,6 +5,8 @@ param(
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9._-]*$')]
     [string]$Ref = 'main',
     [Parameter(ParameterSetName = 'Install')][switch]$DryRun,
+    # Opt-in: a skill for Claude Code, Codex and OpenCode and two hc roles, in the user's own folders.
+    [Parameter(ParameterSetName = 'Install')][switch]$AgentGuide,
     [Parameter(ParameterSetName = 'Rollback', Mandatory = $true)][switch]$Rollback,
     [Parameter(ParameterSetName = 'Uninstall', Mandatory = $true)][switch]$Uninstall
 )
@@ -25,7 +27,9 @@ try {
         Expand-Archive -LiteralPath $zip -DestinationPath $temp
         $root = (Get-ChildItem -LiteralPath $temp -Directory | Select-Object -First 1).FullName
     }
-    & $node (Join-Path $root 'scripts/install-overlay.mjs') $mode $destination
+    $options = @()
+    if ($AgentGuide) { $options += '--agent-guide' }
+    & $node (Join-Path $root 'scripts/install-overlay.mjs') $mode $destination @options
     if ($LASTEXITCODE -ne 0) { throw "Herdr Workbench maintenance failed (exit $LASTEXITCODE)." }
 } finally {
     if ($temp) { Remove-Item -LiteralPath $temp -Recurse -Force }

@@ -422,7 +422,7 @@ async function runCli() {
   process.on("exit", () => { try { compatSrv?.close(); } catch {} });
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+const isMain = process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   runCli().catch((e) => {
     process.stderr.write(`${e?.stack || e}\n`);

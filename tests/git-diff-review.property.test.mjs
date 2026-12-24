@@ -7,10 +7,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
+import { cx, find, GitDiff, gitEnv, kept, posix, settle, tmp, W } from "./forge-harness.mjs";
 
 import * as diff from "../overlay/mods/git-diff/diff.js";
 import * as review from "../overlay/mods/git-diff/review.js";
+import { rankAgentTargets } from "../overlay/mods/git-diff/agent-targets.js";
 import * as syntax from "../overlay/mods/git-diff/syntax.js";
+import { findRanges, findRows, foundPart, foundPieces } from "../overlay/mods/git-diff/find.js";
+import * as wrap from "../overlay/mods/git-diff/wrap.js";
 import { buildGitDiffWorkScript, parseGitDiffWorkOutput } from "../overlay/mods/git-panel/remote-batch.js";
 
 function mulberry32(seed) {
@@ -56,7 +60,7 @@ test("GD2: 200-round fuzz of rankAgentTargets enforces exited exclusion & determ
         cwd: rng() < 0.5 ? "/tmp/ws/proj" : "/tmp/other",
       });
     }
-    const ranked = review.rankAgentTargets(terms, { spaceId: "sp-active", tabId: "tab-active", cwd: "/tmp/ws/proj", on: null });
+    const ranked = rankAgentTargets(terms, { spaceId: "sp-active", tabId: "tab-active", cwd: "/tmp/ws/proj", on: null });
     assert.deepEqual(ranked.map((x) => x.address).sort(), terms.filter((t) => t.state !== "exited" && t.program.agent).map((t) => t.address).sort());
     for (let i = 1; i < ranked.length; i++) {
       assert.ok(
@@ -67,7 +71,7 @@ test("GD2: 200-round fuzz of rankAgentTargets enforces exited exclusion & determ
   }
 
   // Concrete priority check: same-space idle agent beats remote blocked agent.
-  const ranked = review.rankAgentTargets([
+  const ranked = rankAgentTargets([
     { address: "remote/t1", state: "live", status: "blocked", program: { agent: true }, space: "sp-2", machine: "remote", cwd: "/srv/x" },
     { address: "t2", state: "live", status: "idle", program: { agent: true }, space: "sp-1", tab: "tb-1", machine: null, cwd: "/tmp/proj" },
   ], { spaceId: "sp-1", tabId: "tb-1", cwd: "/tmp/proj", on: null });
@@ -184,4 +188,116 @@ test("GD5: git-diff host & universal review contracts", () => {
   assert.match(notesSrc, /agent-send\.mjs/, "notes.js must dispatch directly via the shared, sanitized hc send");
   assert.match(notesSrc, /run\("terminal\.paste"\)/, "notes.js must support zero-Enter paste via terminal.paste");
   assert.match(notesSrc, /Promise\.all\(/, "notes.js branch verify must be parallelized");
+});
+
+test("GD6: what is found in a diff is in the text that shows, in both layouts, and the marks lose no letter", () => {
+  const parsed = diff.parse("@@ -1,3 +1,3 @@ Needle in a heading\n same Needle\n-old needle NEEDLE\n+new text\n-gone\n+\tif (a.b) { needle }\n");
+  const doc = { hunks: parsed.hunks }, unified = diff.unified(doc), split = diff.split(doc);
+  const text = (row) => row.text ?? [row.left?.text, row.right?.text].join("|");
+  assert.deepEqual(findRows(unified, "nEEdle").map((i) => text(unified[i])), ["same Needle", "old needle NEEDLE", "    if (a.b) { needle }"]);
+  assert.deepEqual(findRows(split, "needle").map((i) => text(split[i])), ["same Needle|same Needle", "old needle NEEDLE|new text", "gone|    if (a.b) { needle }"]);
+  assert.equal(findRows(unified, "a.b").length, 1);
+  assert.equal(findRows(unified, "a+b").length, 0, "plain text, no pattern");
+  assert.deepEqual(findRows(unified, ""), []);
+  assert.deepEqual(findRanges("\u0130 needle", "needle"), [[2, 8]], "a letter that is longer in lower case moves nothing");
+
+  const rand = mulberry32(7), word = (n) => Array.from({ length: n }, () => "abA "[Math.floor(rand() * 4)]).join("");
+  for (let i = 0; i < 500; i++) {
+    const line = word(1 + rand() * 30), query = word(1 + rand() * 3), ranges = findRanges(line, query);
+    const pieces = []; for (let at = 0; at < line.length;) { const n = 1 + Math.floor(rand() * 6); pieces.push({ text: line.slice(at, at + n), tone: at }); at += n; }
+    const out = foundPieces(pieces, ranges);
+    assert.equal(out.map((p) => p.text).join(""), line);
+    let at = 0;
+    for (const p of out) {
+      assert.ok(p.text.length > 0);
+      assert.equal(p.found, ranges.some(([from, to]) => at >= from && at + p.text.length <= to), `${line} / ${query}`);
+      at += p.text.length;
+    }
+    const plan = { starts: [0], ends: [] }, row = { kind: "+", text: line };
+    wrap.appendRow(plan, row, false, 5);
+    if (!ranges.length) continue;
+    const part = foundPart(row, plan.ends[0], query), ends = plan.ends[0]?.[0] ?? [line.length];
+    assert.ok((ends[part - 1] ?? 0) <= ranges[0][0] && ranges[0][0] < ends[part], "the visual line the match begins on");
+  }
+});
+
+test("GD9: a note made while whitespace is ignored finds its line in the diff that has it", () => {
+  const plain = review.anchors(diff.parse("@@ -1,5 +1,5 @@\n top\n-  a\n-X\n-  b\n+a\n+Y\n+b\n end\n", true));
+  const without = review.anchors(diff.parse("@@ -1,5 +1,5 @@\n top\n a\n-X\n+Y\n b\n end\n", true));
+  assert.deepEqual([...without.values()].map((a) => review.relocate(a, plain)?.line), [3, 3]);
+  assert.equal(review.relocate({ ...without.get("old3"), line: 9 }, plain), null);
+});
+
+// The pane on the uncommitted changes of a repository, as the person sees it.
+async function uncommitted(root) {
+  W.reset(); kept.clear(); W.programs = ["sh", "head"];
+  W.props = { tab: "t1" };
+  const d = new GitDiff(), draw = async () => { d.render(cx); await settle(); d.render(cx); await settle(); };
+  d.init({}, cx);
+  d.render(cx);
+  W.shared["git-diff.open"] = { tab: "t1", root, on: null, source: { kind: "work" }, at: Date.now() };
+  await draw();
+  const rightClick = async (path) => { const list = find(d, "gd-files-vlist"); list.pickRight(list.keys.find((k) => d._listRowByKey.get(k)?.file?.path === path)); await draw(); };
+  const again = async () => { d.lists(cx); await draw(); };
+  return { d, draw, rightClick, again, marked: () => d.all().filter((f) => d.isViewed(f)).map((f) => f.path) };
+}
+const repository = (name) => {
+  const root = join(tmp, name), git = (...args) => execFileSync("git", args, { cwd: root, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  execFileSync("git", ["init", "-q", "-b", "main", root], { env: gitEnv });
+  const write = (path, text) => writeFileSync(join(root, path), text), commit = (message) => { git("add", "-A"); git("commit", "-qm", message); };
+  write("a.txt", "one\n"); write("b.txt", "one\n"); commit("base");
+  return { root, git, write, commit };
+};
+
+test("GD10: an uncommitted file that is marked in the list stays marked when it is opened, until its text changes", posix, async () => {
+  const { root, write } = repository("gd10");
+  write("a.txt", "two\n"); write("b.txt", "two\n");
+  const { d, draw, rightClick, again, marked } = await uncommitted(root);
+  assert.equal(d.cur.path, "a.txt");
+  await rightClick("b.txt");
+  assert.deepEqual(marked(), ["b.txt"]);
+  d.select(d.all()[1], cx); await draw();
+  assert.deepEqual([d.cur.path, marked()], ["b.txt", ["b.txt"]]);
+  await again();
+  assert.deepEqual(marked(), ["b.txt"]);
+  write("b.txt", "2\n"); // as many lines as before
+  await again();
+  assert.deepEqual(marked(), []);
+});
+
+test("GD11: a file in conflict is in the list once", posix, async () => {
+  const { root, git, write, commit } = repository("gd11");
+  git("checkout", "-qb", "side"); write("a.txt", "side\n"); commit("side");
+  git("checkout", "-q", "main"); write("a.txt", "main\n"); commit("main");
+  assert.throws(() => git("merge", "side"));
+  write("b.txt", "two\n");
+  const { d } = await uncommitted(root);
+  assert.deepEqual(d.all().map((f) => [f.path, f.mark]), [["a.txt", "!"], ["b.txt", "M"]]);
+});
+
+test("GD12: nothing in the code, a name or a note can steer the terminal that a prompt is typed into", () => {
+  const evil = "x\u001b[201~\r\u0003\u009b31m\u0007", note = { path: `${evil}.js`, body: `line one\nline\ttwo ${evil}`, revision: "a".repeat(40), anchor: { side: "new", line: 3, text: `\tcode ${evil}` } };
+  for (const source of [{ kind: "work" }, { kind: "branch", branch: `refs/heads/${evil}`, base: "refs/heads/main" }, { kind: "pr", provider: "github", repo: evil, number: 7 }]) {
+    for (const structured of [true, false]) {
+      const prompt = review.formatReviewPrompt(source, "b".repeat(40), [{ note, line: 3 }], { root: `/r/${evil}`, structured });
+      assert.doesNotMatch(prompt, /[^\P{Cc}\n\t]/u);
+      assert.match(prompt, /code x\[201~/);
+      assert.match(prompt, /line one\nline\ttwo/);
+    }
+  }
+});
+
+test("GD13: the notes are counted when they change, and not at each draw", posix, async () => {
+  const { root, write } = repository("gd13");
+  write("a.txt", "two\n");
+  const { d } = await uncommitted(root), note = { id: "n1", path: "a.txt", body: "why", anchor: { side: "new", line: 1, text: "two", before: null, after: null } };
+  W.shared[d.notesKey] = { notes: [note] };
+  d.render(cx);
+  const { _fileNoteCounts: files, _lineNoteCounts: lines } = d;
+  assert.deepEqual([files.get("a.txt"), lines.get("new1")], [1, 1]);
+  d.render(cx);
+  assert.equal(d._fileNoteCounts, files); assert.equal(d._lineNoteCounts, lines);
+  W.shared[d.notesKey] = { notes: [note, { ...note, id: "n2" }] };
+  d.render(cx);
+  assert.deepEqual([d._fileNoteCounts.get("a.txt"), d._lineNoteCounts.get("new1")], [2, 2]);
 });

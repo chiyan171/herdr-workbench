@@ -8,7 +8,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import {
-  appHome, checking, closeOverlay, exec, focused, hc, home, keys, nextCommand, notify,
+  appHome, checking, closeOverlay, exec, focused, hc, home, keys, machines, nextCommand, notify,
   openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
@@ -19,10 +19,11 @@ import {
   parseEnvText, putBackProfile, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
 } from "./profiles-core.js";
 import {
-  canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem, enqueueItemFront,
+  GONE_KEEP_DAYS, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem, enqueueItemFront,
   extractTerminalStatus, finishInFlight, hasActiveRestartLock, hasQueuedCompact, holdQueueForRestart,
-  isLockActive, isWholeQueueStore, moveItem, normalizeQueueStore, observeTerminalStatus, pruneClosedTerminals,
+  isLockActive, isWholeQueueStore, moveItem, moveQueue, normalizeQueueStore, observeTerminalStatus,
   putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, setPaused,
+  trackGoneTerminals,
 } from "./queue-core.js";
 import {
   SH_COMPACT_STATE, compactOutcome, decideCompactAction, detectTerminalAgent, findCompactPreset,
@@ -32,7 +33,7 @@ import { bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, o
 import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
 import {
   buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
-  evaluateWorktreeCleanup, parseWorktreeInspectOutput,
+  evaluateWorktreeCleanup, parseWorktreeInspectOutput, remoteIsRepo,
 } from "./worktree-core.js";
 import { losesMore, lossCount, lossList, worktreeLoss } from "./worktree-loss.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -124,6 +125,16 @@ function activeContext() {
   };
 }
 
+/** Where a terminal itself is, whatever space is on the screen. */
+function terminalPlace(addr) {
+  const pane = (panes() ?? []).find((p) => p.terminal === addr);
+  const term = (terminals() ?? []).find((t) => String(t?.address ?? t?.id ?? "") === addr);
+  const slash = addr.lastIndexOf("/"), on = slash < 0 ? null : addr.slice(0, slash);
+  const there = (spaces() ?? []).filter((s) => (s.machine ?? null) === on);
+  const space = there.find((s) => pane && (s.tabs ?? []).some((tb) => tb.id === pane.tab)) ?? there.find((s) => s.active) ?? there[0];
+  return { space: space?.id, folder: term?.foreground?.cwd || pane?.cwd || term?.cwd || "", on };
+}
+
 function dialogSize(mode) {
   if (mode === "profiles") return { width: 640, height: 470 };
   if (mode === "queue") return { width: 580, height: 470 };
@@ -192,6 +203,7 @@ export default class AgentOrchestrator extends View {
     this.inEnv = TextareaState.new({ placeholder: "每行 KEY=VALUE（可选）" });
     const submitHint = isWinPlatform(app()?.platform) ? "Ctrl+Enter" : "Cmd+Enter";
     this.inQueueText = TextareaState.new({ placeholder: `输入待排队的指令（${submitHint} 加入队列）…` });
+    this.inEdit = TextareaState.new({ placeholder: `改好后按 ${submitHint} 保存` });
     this.inHandoffNote = TextareaState.new({ placeholder: "可选：补充交接目标（例如：请用 Codex 交叉 Review 上述改动并指出风险）…" });
     this.inWtBranch = InputState.new({ placeholder: "分支名（如 feat/auth）或 PR/MR 编号（如 123）" });
     this.inWtBase = InputState.new({ placeholder: "留空默认放在主仓库同级目录" });
@@ -199,7 +211,8 @@ export default class AgentOrchestrator extends View {
     this.inQueueText.on("submit", (e, cx) => {
       if (e.secondary && this.mode === "queue") this.enqueueFromInput(cx);
     });
-    for (const inp of [this.inName, this.inCmd, this.inArgs, this.inEnv, this.inQueueText, this.inHandoffNote, this.inWtBranch, this.inWtBase]) {
+    this.inEdit.on("submit", (e, cx) => { if (e.secondary) this.saveEdit(cx); });
+    for (const inp of [this.inName, this.inCmd, this.inArgs, this.inEnv, this.inQueueText, this.inEdit, this.inHandoffNote, this.inWtBranch, this.inWtBase]) {
       inp.on("change", (_e, cx) => cx.notify());
       inp.on("focus", () => { this.field = inp; });
     }
@@ -233,6 +246,7 @@ export default class AgentOrchestrator extends View {
     this.handoffTail = "";
     this.wtSourceKind = p.prNumber ? "pr" : "branch"; // "branch" | "pr"
     this.wtForgeKind = p.forgeKind || "github";
+    this.wtRemote = p.prRemote || "origin";
     this.wtProfileId = p.profileId ?? this.profilesStore.defaultId ?? "";
     this.wtStartAgent = true;
     this.wtInspect = null;
@@ -244,28 +258,41 @@ export default class AgentOrchestrator extends View {
 
     if (checking()) return;
     bindEscape(MOD, keys(), cx);
-    const typed = shared(SH_TYPED);
-    if (typed) {
-      setShared(SH_TYPED, null);
-      this.inQueueText.set_value(typed.queue);
-      this.inHandoffNote.set_value(typed.note);
-    }
+    this.takeTyped();
     this.handle.focus();
     if (this.mode === "handoff") this.loadHandoffContext(cx);
     else if (this.mode === "worktree-close") this.loadWorktreeInspect(cx);
   }
 
-  close() {
-    if (this.mode) {
-      if (this.unsaved()) keepDraft(SH_DRAFTS, { id: this.editingProfileId, values: this.profileFields().map((f) => f.value()) });
-      const queue = this.inQueueText.value(), note = this.inHandoffNote.value();
-      if (queue || (note && note !== this.handedNote)) setShared(SH_TYPED, { queue, note });
+  /** What the last dialog was closed with goes below what is typed here already. */
+  takeTyped() {
+    const typed = shared(SH_TYPED);
+    if (!typed) return;
+    setShared(SH_TYPED, null);
+    for (const [input, text] of [[this.inQueueText, typed.queue], [this.inHandoffNote, typed.note]]) {
+      if (text) input.set_value([input.value(), text].filter(Boolean).join("\n\n"));
     }
+  }
+
+  /** Once, as the dialog closes itself: Herdr calls close() some seconds later, and the next dialog may be open by then. */
+  leaveTyped() {
+    if (!this.mode || this.left) return;
+    this.left = true;
+    this.takeTyped(); // text that nobody has picked up yet leaves with it
+    if (this.editingProfileId !== null && this.unsaved()) keepDraft(SH_DRAFTS, { id: this.editingProfileId, values: this.profileFields().map((f) => f.value()) });
+    if (this.edit) this.dropEdit();
+    const queue = this.inQueueText.value(), note = this.inHandoffNote.value();
+    if (queue || (note && note !== this.handedNote)) setShared(SH_TYPED, { queue, note });
+  }
+
+  close() {
+    this.leaveTyped();
     this.inName?.release?.();
     this.inCmd?.release?.();
     this.inArgs?.release?.();
     this.inEnv?.release?.();
     this.inQueueText?.release?.();
+    this.inEdit?.release?.();
     this.inHandoffNote?.release?.();
     this.inWtBranch?.release?.();
     this.inWtBase?.release?.();
@@ -457,8 +484,9 @@ export default class AgentOrchestrator extends View {
     }
     const now = Date.now();
     const restartLocks = shared(SH_RESTARTING);
-    const pruned = pruneClosedTerminals(this.queueStore, byAddr.keys(), now);
-    if (pruned > 0) {
+    const { changed, closed } = trackGoneTerminals(this.queueStore, byAddr, machines() ?? [], now);
+    for (const q of closed) notify({ title: `终端已关闭，${q.count} 条排队指令还在`, body: `${q.title || q.addr}：打开 Prompt Queue 可以转给别的终端或清空`, level: "warning" });
+    if (changed) {
       this.publishQueues();
       cx.spawn(async () => { await this.saveQueuesDisk(); });
     }
@@ -512,6 +540,18 @@ export default class AgentOrchestrator extends View {
       if (removeItem(this.queueStore, op.terminal, op.itemId)) qDirty = true;
     } else if (op.kind === "move") {
       if (moveItem(this.queueStore, op.terminal, op.itemId, op.delta)) qDirty = true;
+    } else if (op.kind === "editing") {
+      const entry = this.queueStore.byTerminal[op.terminal];
+      if (entry) Object.assign(entry, { editing: op.itemId });
+    } else if (op.kind === "edit") {
+      if (editItem(this.queueStore, op.terminal, op.itemId, op.text)) qDirty = true;
+    } else if (op.kind === "send-now") {
+      const item = claimItem(this.queueStore, op.terminal, op.itemId);
+      if (item) this.deliverQueuedItem(op.terminal, item, cx, true);
+      else if (this.queueStore.byTerminal[op.terminal]?.items.some((x) => x.id === op.itemId)) notify({ title: "没有发出，指令还在队列里", body: "上一条还在发送，或会话正在重启，请稍后再试", level: "warning" });
+      this.publishQueues();
+    } else if (op.kind === "move-queue") {
+      if (moveQueue(this.queueStore, op.terminal, op.to)) qDirty = true;
     } else if (op.kind === "clear") {
       clearQueue(this.queueStore, op.terminal);
       qDirty = true;
@@ -740,7 +780,12 @@ export default class AgentOrchestrator extends View {
     });
   }
 
-  deliverQueuedItem(addr, item, cx) {
+  /** `now`: the person asked for it, also into a turn that is running, so an item that goes back into the queue says why. */
+  deliverQueuedItem(addr, item, cx, now = false) {
+    const putBack = (why) => {
+      requeueInFlight(this.queueStore, addr);
+      if (now) notify({ title: "没有发出，指令还在队列里", body: `${addr}: ${why}`, level: "warning" });
+    };
     cx.spawn(async (cx) => {
       try {
         // Persist inFlightItem atomically BEFORE network/process send so crash mid-dispatch never drops the prompt.
@@ -748,10 +793,7 @@ export default class AgentOrchestrator extends View {
         if (!persisted.ok) throw new Error(`队列状态写入失败: ${persisted.error || "disk error"}`);
 
         // Re-check restart lock right before dispatch.
-        if (hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) {
-          requeueInFlight(this.queueStore, addr);
-          return;
-        }
+        if (hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) return putBack("会话正在重启");
 
         // Independent fresh state verification via hc get --json (never trust stale snapshot).
         const hcBin = isWinPlatform(app()?.platform)
@@ -763,18 +805,16 @@ export default class AgentOrchestrator extends View {
         try { info = JSON.parse(probe.stdout); } catch { info = null; }
         const st = extractTerminalStatus(info);
         const isLive = info?.state === "live" || info?.state == null;
-        if (!isLive || (st !== "idle" && st !== "done") || hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) {
-          // Status transitioned right before send (e.g. working/blocked/restarting): requeue WITHOUT pausing.
-          requeueInFlight(this.queueStore, addr);
-          return;
-        }
+        // Status transitioned right before send (e.g. working/blocked/restarting): requeue WITHOUT pausing.
+        if (!isLive || (!now && st !== "idle" && st !== "done") || hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) return putBack("终端已退出或正在重启");
         // WITHOUT --force, so hc rejects a blocked agent and respects draft_wait.
         const isCompact = isCompactCommandText(item.text);
-        const sendRes = await (isCompact ? this.sendCompact(addr, item.text, cx) : hcSendClean(addr, item.text, cx))
+        const sendRes = await (isCompact ? this.sendCompact(addr, item.text, cx) : hcSendClean(addr, item.text, cx, now ? "working,idle,done,error,none" : undefined))
           .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e), cut: true }));
         // It was not sent and can wait. That also goes for one that was held up, because the person typed, and then cut off, if there is no new turn.
-        if (sendRes.held || sendRes.cut && await hcGetJson(addr).then((r) => JSON.parse(r.stdout).turn === info?.turn).catch(() => false)) {
-          requeueInFlight(this.queueStore, addr);
+        // Sent into a running turn it starts none, so there nobody can tell.
+        if (sendRes.held || st !== "working" && sendRes.cut && await hcGetJson(addr).then((r) => JSON.parse(r.stdout).turn === info?.turn).catch(() => false)) {
+          putBack(!sendRes.away ? sendRes.stderr : isCompact && st === "working" ? "要等这一轮结束才能压缩" : "Agent 已退出，或在等你确认");
           // Herdr may call a terminal idle for good after its agent has quit. Ask again in 10 s, or as soon as the status changes.
           const entry = this.queueStore.byTerminal[addr];
           if (sendRes.away && entry) Object.assign(entry, { idleSince: Date.now() + 10000, waiting: `${UNSENT.away}，它回来后会自动投递` });
@@ -783,7 +823,7 @@ export default class AgentOrchestrator extends View {
         if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim());
         finishInFlight(this.queueStore, addr, true);
         if (isCompact) cx.spawn((cx) => this.reportCompact(addr, item.text, sendRes, cx));
-        notify({ title: "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
+        notify({ title: now ? "已发送" : "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
       } catch (e) {
         finishInFlight(this.queueStore, addr, false, String(e?.message ?? e), item);
         notify({ title: "Prompt Queue 投递失败（已暂停）", body: `${addr}: ${String(e?.message ?? e)}`, level: "warning", timeout: 3000 });
@@ -805,18 +845,22 @@ export default class AgentOrchestrator extends View {
   profileFields() { return [this.inName, this.inCmd, this.inArgs, this.inEnv]; }
   profileText() { return JSON.stringify(this.profileFields().map((f) => f.value())); }
 
-  // leave-guard.js asks these before the form goes.
-  unsaved() { return this.editingProfileId !== null && this.profileText() !== this.profileOpened; }
-  saveForm(cx) { this.saveProfileEdit(cx); }
-  endForm() { this.editingProfileId = null; this.error = null; }
+  // leave-guard.js asks these before the form goes: a queued item that is being changed, or a profile. One is open at a time.
+  unsaved() { return this.edit ? this.inEdit.value() !== this.edit.text : this.editingProfileId !== null && this.profileText() !== this.profileOpened; }
+  saveForm(cx) { if (this.edit) this.saveEdit(cx); else this.saveProfileEdit(cx); }
+  endForm() {
+    if (this.edit) this.endEdit();
+    this.editingProfileId = null;
+    this.error = null;
+  }
 
-  leaveProfile(cx, go = () => {}) {
-    if (this.unsaved()) this.mode = "profiles"; // the form may be behind another tab of the dialog
+  leaveOpenForm(cx, go = () => {}) {
+    if (this.unsaved()) Object.assign(this, this.edit ? { mode: "queue", selectedTerminal: this.edit.terminal } : { mode: "profiles" }); // it may be out of sight
     leaveForm(this, cx, go);
   }
 
   closeDialog(cx) {
-    if (this.overlayId) this.leaveProfile(cx, () => closeOverlay(this.overlayId));
+    if (this.overlayId) this.leaveOpenForm(cx, () => { this.leaveTyped(); closeOverlay(this.overlayId); });
   }
 
   openKeptProfile({ id, values }) {
@@ -926,16 +970,51 @@ export default class AgentOrchestrator extends View {
     if (!text || !this.selectedTerminal) return;
     this.sendOp({ kind: "enqueue", terminal: this.selectedTerminal, text });
     this.inQueueText.set_value?.("");
+    this.error = null;
     this.statusMsg = "已加入队列，将在终端 idle/done 稳定后自动发送";
     cx.notify();
+  }
+
+  /** Opens a queued item for changes. It is not sent meanwhile. */
+  startEdit({ id, text }) {
+    const terminal = this.selectedTerminal;
+    this.edit = { terminal, id, text };
+    this.inEdit.set_value(text);
+    this.inEdit.focus();
+    this.field = this.inEdit; // focus from code, before it is drawn, gives no "focus" event
+    this.sendOp({ kind: "editing", terminal, itemId: id });
+  }
+
+  endEdit() {
+    this.sendOp({ kind: "editing", terminal: this.edit.terminal, itemId: null });
+    this.edit = null;
+  }
+
+  saveEdit(cx) {
+    const text = this.inEdit.value().trim();
+    if (!this.edit || !text || !this.editedItem()) return;
+    this.sendOp({ kind: "edit", terminal: this.edit.terminal, itemId: this.edit.id, text });
+    this.endEdit();
+    formSaved(this, cx);
+    cx.notify();
+  }
+
+  editedItem() { return shared(SH_QSTATE)?.byTerminal?.[this.edit.terminal]?.items.find((x) => x.id === this.edit.id); }
+
+  /** The changes can't be saved any more. What was typed goes to the input below, never away. */
+  dropEdit() {
+    const { text } = this.edit, typed = this.inEdit.value();
+    this.endEdit();
+    if (!typed.trim() || typed === text) return;
+    this.inQueueText.set_value([this.inQueueText.value(), typed].filter(Boolean).join("\n\n"));
+    this.error = "这条指令已经发出或删除，修改没有生效。改好的文字在下面的输入框里";
   }
 
   // ---- Dialog Actions: Handoff
 
   loadHandoffContext(cx) {
     const srcAddr = this.selectedTerminal;
-    const cwd = this.p.folder || activeContext().folder;
-    const on = this.p.on ?? activeContext().on;
+    const { folder: cwd, on } = terminalPlace(srcAddr);
     this.busy = true;
     this.error = null;
     cx.notify();
@@ -994,7 +1073,7 @@ export default class AgentOrchestrator extends View {
     this.handoffPreview = packHandoffPrompt({
       sourceTitle: srcTerm?.title || this.selectedTerminal,
       sourceAgent: srcTerm?.agent || "",
-      cwd: srcTerm?.cwd || this.p.folder || "",
+      cwd: terminalPlace(this.selectedTerminal).folder,
       gitSummary: this.handoffGit,
       transcriptTail: this.handoffTail,
       note: this.inHandoffNote.value(),
@@ -1018,18 +1097,12 @@ export default class AgentOrchestrator extends View {
     const note = this.inHandoffNote.value();
     if (this.handoffDestKind === "new-tab") {
       const prof = resolvePickerProfiles(this.profilesStore, this.handoffProfileId).activeProfile;
-      const spId = this.p.space ?? activeContext().space?.id;
-      const spObj = (spaces() ?? []).find((s) => s.id === spId) ?? activeContext().space;
-      const targetPlat = resolveTargetPlatform({
-        on: this.p.on ?? spObj?.machine ?? null,
-        folder: this.p.folder || spObj?.folder || "",
-        appPlatform: app()?.platform,
-      });
-      const argv = buildLaunchArgv(prof, { platform: targetPlat });
+      const place = terminalPlace(this.selectedTerminal);
+      const argv = buildLaunchArgv(prof, { platform: resolveTargetPlatform({ on: place.on, folder: place.folder, appPlatform: app()?.platform }) });
       if (!argv) return;
       const before = new Set((terminals() ?? []).map((t) => String(t.address ?? t.id ?? "")));
       cx.write_to_clipboard(prompt);
-      run("tab.new", { space: spId, name: `Handoff · ${prof.name}`, argv });
+      run("tab.new", { ...(place.space && { space: place.space }), ...(place.folder && { folder: place.folder }), name: `Handoff · ${prof.name}`, argv });
       this.busy = true;
       this.statusMsg = `正在启动 ${prof.name} 并排队投递上下文…`;
       cx.notify();
@@ -1107,17 +1180,22 @@ export default class AgentOrchestrator extends View {
     });
   }
 
+  /** The folder and the machine a worktree dialog was opened for. null is this computer, also with another machine's space on the screen. */
+  repoPlace() {
+    const ctx = activeContext();
+    return { folder: this.p.folder || ctx.folder, on: this.p.on !== undefined ? this.p.on : ctx.on };
+  }
+
   // ---- Dialog Actions: Worktree Create
 
   createWorktree(cx) {
     const rawInput = this.inWtBranch.value().trim();
-    const repoRoot = this.p.folder || activeContext().folder;
-    const on = this.p.on ?? activeContext().on;
+    const { folder: repoRoot, on } = this.repoPlace();
     if (!rawInput || !repoRoot || this.busy) return;
     let wtPath, branchName, prSpec = null;
     try {
       if (this.wtSourceKind === "pr") {
-        prSpec = buildPrRefspec(rawInput, this.wtForgeKind);
+        prSpec = buildPrRefspec(rawInput, this.wtForgeKind, this.wtRemote);
         branchName = prSpec.localBranch;
         wtPath = computeWorktreePath(repoRoot, branchName, this.inWtBase.value());
       } else {
@@ -1138,7 +1216,11 @@ export default class AgentOrchestrator extends View {
       try {
         const git = (args) => exec("git", ["--no-optional-locks", ...args], { cwd: repoRoot, on, timeout: 30000 });
         if (prSpec) {
-          const ft = await git(["fetch", "origin", prSpec.refspec]);
+          if (this.p.prRepo) {
+            const url = await git(["remote", "get-url", "--", this.wtRemote]);
+            if (!remoteIsRepo(url.stdout, this.p.prRepo)) throw new Error(`远端 ${this.wtRemote} 已经不是 ${this.p.prRepo}，请刷新 Git 面板后再打开`);
+          }
+          const ft = await git(["fetch", "--", this.wtRemote, prSpec.refspec]);
           if (ft.code !== 0) throw new Error((ft.stderr || ft.stdout || "git fetch PR/MR failed").trim());
           const add = await git(["worktree", "add", wtPath, prSpec.localBranch]);
           if (add.code !== 0) throw new Error((add.stderr || add.stdout || "git worktree add failed").trim());
@@ -1151,7 +1233,7 @@ export default class AgentOrchestrator extends View {
           if (add.code !== 0) throw new Error((add.stderr || add.stdout || "git worktree add failed").trim());
         }
         const beforeIds = new Set((spaces() ?? []).map((s) => s.id));
-        run("space.new", { folder: wtPath, on: on ?? undefined, name: branchName });
+        run("space.new", { folder: wtPath, machine: on ?? "", name: branchName });
         if (this.wtStartAgent) {
           const prof = resolvePickerProfiles(this.profilesStore, this.wtProfileId).activeProfile;
           const targetPlat = resolveTargetPlatform({ on, folder: wtPath || repoRoot, appPlatform: app()?.platform });
@@ -1163,7 +1245,8 @@ export default class AgentOrchestrator extends View {
               newSp = (spaces() ?? []).find((s) => !beforeIds.has(s.id) && s.folder === wtPath);
               if (newSp) break;
             }
-            if (newSp) run("tab.new", { space: newSp.id, name: prof.name, argv });
+            if (newSp) run("tab.new", { space: newSp.id, folder: wtPath, name: prof.name, argv });
+            else notify({ title: "Agent 没有启动", body: `没等到新的 Space ${branchName}，请在里面手动启动`, level: "warning" });
           }
         }
         notify({ title: "已创建隔离 Worktree Space", body: `${branchName} · ${wtPath}`, level: "success", timeout: 2800 });
@@ -1180,8 +1263,7 @@ export default class AgentOrchestrator extends View {
   // ---- Dialog Actions: Worktree Close & Cleanup
 
   loadWorktreeInspect(cx) {
-    const wtPath = this.p.folder || activeContext().folder;
-    const on = this.p.on ?? activeContext().on;
+    const { folder: wtPath, on } = this.repoPlace();
     if (!wtPath) return;
     this.busy = true;
     this.error = null;
@@ -1265,7 +1347,7 @@ export default class AgentOrchestrator extends View {
       cx.notify();
       return;
     }
-    const on = this.p.on ?? activeContext().on;
+    const { on } = this.repoPlace();
     this.busy = true;
     this.error = null;
     cx.notify();
@@ -1306,7 +1388,7 @@ export default class AgentOrchestrator extends View {
     return v_flex().flex_1().min_h(0).gap(10)
       .child(h_flex().items_center().justify_between()
         .child(div().font_semibold().text_size(14.5).child("Agent Launch Profiles"))
-        .child(btn("ao-prof-new", "+ 新建 Profile", t, (_e, cx) => this.leaveProfile(cx, () => this.startEditProfile(null)), { accent: !editing })))
+        .child(btn("ao-prof-new", "+ 新建 Profile", t, (_e, cx) => this.leaveOpenForm(cx, () => this.startEditProfile(null)), { accent: !editing })))
       .children(this.fileNote(t, "profiles"))
       .when(editing, (e) => e.child(v_flex().p(10).gap(7).rounded(7).bg(t.surface).border_1().border_color(t.border)
         .child(h_flex().gap(8)
@@ -1319,7 +1401,7 @@ export default class AgentOrchestrator extends View {
         .child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child("环境变量 (可选，每行 KEY=VALUE)"))
           .child(Textarea.new(this.inEnv).h(44).px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.input)))
         .child(h_flex().justify_end().gap(6)
-          .child(btn("ao-prof-cancel", "取消", t, (_e, cx) => this.leaveProfile(cx)))
+          .child(btn("ao-prof-cancel", "取消", t, (_e, cx) => this.leaveOpenForm(cx)))
           .child(btn("ao-prof-save", "保存 Profile", t, (_e, cx) => this.saveProfileEdit(cx), { accent: true })))))
       .child(div().flex_1().min_h(0).relative()
         .child(v_flex().id("ao-profiles-scroll").absolute().inset_0().overflow_y_scroll().gap(6)
@@ -1333,9 +1415,9 @@ export default class AgentOrchestrator extends View {
                   .child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(pf.badge))
                   .when(isDef, (x) => x.child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.ansi2).child("默认"))))
                 .child(div().text_size(11).text_color(t.dim).truncate().child(joinArgs([pf.command, ...(pf.args ?? [])]))))
-              .child(btn(`ao-pf-run-${pf.id}`, "▶ 启动", t, (_e, cx) => this.leaveProfile(cx, () => this.launchProfileNow(saved())), { accent: true }))
+              .child(btn(`ao-pf-run-${pf.id}`, "▶ 启动", t, (_e, cx) => this.leaveOpenForm(cx, () => this.launchProfileNow(saved())), { accent: true }))
               .when(!isDef, (x) => x.child(btn(`ao-pf-def-${pf.id}`, "设默认", t, (_e, cx) => this.setDefaultProfile(pf.id, cx))))
-              .child(btn(`ao-pf-ed-${pf.id}`, "编辑", t, (_e, cx) => this.leaveProfile(cx, () => this.startEditProfile(saved()))))
+              .child(btn(`ao-pf-ed-${pf.id}`, "编辑", t, (_e, cx) => this.leaveOpenForm(cx, () => this.startEditProfile(saved()))))
               .child(btn(`ao-pf-del-${pf.id}`, "删", t, (_e, cx) => this.removeProfile(pf.id, cx), { danger: true }));
           })))
         .child(scrollLane("ao-profiles-scroll")));
@@ -1348,7 +1430,16 @@ export default class AgentOrchestrator extends View {
     const curTerm = liveTerms.find((x) => String(x.address ?? x.id) === this.selectedTerminal);
     const st = String(curTerm?.status || qState.lastStatus || "").toLowerCase();
     const waiting = qState.items.length > 0 && !qState.paused && qState.waiting;
-    const statusLabel = st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : !st ? "未检测到 Agent（检测到空闲的 Agent 后自动投递）" : waiting || "idle / done（就绪）";
+    const heirs = qState.gone ? liveTerms.filter(isAgentTerminal) : [];
+    const goneTerms = Object.entries(shared(SH_QSTATE)?.byTerminal ?? {}).filter(([, q]) => q.gone);
+    const pick = (addr, label, cnt) => pill(`ao-qt-${addr.replace(/[^a-zA-Z0-9_-]/g, "_")}`, `${label}${cnt ? ` (${cnt})` : ""}`, t, addr === this.selectedTerminal,
+      (_e, cx) => { this.selectedTerminal = addr; cx.notify(); });
+    if (this.edit && !this.editedItem() && !this.leavingEdit) {
+      this.leavingEdit = true;
+      cx.spawn(async (cx) => { await cx.sleep(0); this.leavingEdit = false; if (this.edit && !this.editedItem()) this.dropEdit(); cx.notify(); });
+    }
+    const canSend = isAgentTerminal(curTerm) && st !== "blocked" && !qState.inFlight;
+    const statusLabel = qState.gone === "away" ? "终端不在线，机器连不上。指令都留着，回来后由你恢复队列" : qState.gone ? `终端已关闭，指令会保留 ${GONE_KEEP_DAYS} 天` : st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : !st ? "未检测到 Agent（检测到空闲的 Agent 后自动投递）" : waiting || "idle / done（就绪）";
 
     return v_flex().flex_1().min_h(0).gap(9)
       .child(h_flex().items_center().justify_between()
@@ -1364,21 +1455,37 @@ export default class AgentOrchestrator extends View {
         .child(div().text_size(11).text_color(t.dim).child("目标终端:"))
         .children(liveTerms.slice(0, 6).map((tm) => {
           const addr = String(tm.address ?? tm.id);
-          const cnt = shared(SH_QCOUNTS)?.[addr]?.count ?? 0;
-          return pill(`ao-qt-${addr.replace(/[^a-zA-Z0-9_-]/g, "_")}`, `${tm.title || addr}${cnt ? ` (${cnt})` : ""}`, t, addr === this.selectedTerminal,
-            (_e, cx) => { this.selectedTerminal = addr; cx.notify(); });
-        })))
+          return pick(addr, tm.title || addr, shared(SH_QCOUNTS)?.[addr]?.count);
+        }))
+        .children(goneTerms.map(([addr, q]) => pick(addr, `${q.title || addr} · ${q.gone === "away" ? "不在线" : "已关闭"}`, q.items.length))))
       .child(div().text_size(11).text_color(st === "blocked" ? t.ansi1 : t.dim).child(`状态: ${statusLabel}${qState.inFlight ? " · 正在投递…" : ""}`))
-      .when(Boolean(qState.lastError), (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`上次错误: ${qState.lastError}`)))
+      .when(heirs.length > 0, (e) => e.child(h_flex().gap(5).items_center().flex_wrap()
+        .child(div().text_size(11).text_color(t.dim).child("全部转给:"))
+        .children(heirs.map((tm) => {
+          const to = String(tm.address ?? tm.id);
+          return pill(`ao-qm-${to.replace(/[^a-zA-Z0-9_-]/g, "_")}`, tm.title || to, t, false, (_e, cx) => {
+            this.sendOp({ kind: "move-queue", terminal: this.selectedTerminal, to });
+            this.selectedTerminal = to;
+            cx.notify();
+          });
+        }))))
+      .when(Boolean(qState.lastError) && !qState.gone, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`上次错误: ${qState.lastError}`)))
       .child(div().flex_1().min_h(0).relative()
         .child(v_flex().id("ao-queue-scroll").absolute().inset_0().overflow_y_scroll().gap(6)
           .when(!qState.items.length, (e) => e.child(div().text_color(t.dim).text_size(12).child("当前队列为空。在下方输入指令加入队列，Agent 忙完进入 idle/done 后将自动按 FIFO 顺序发送。")))
-          .children(qState.items.map((it, idx) => h_flex().flex_none().p(8).gap(6).items_center().rounded(6).bg(t.surface)
+          .children(qState.items.map((it, idx) => (this.edit?.id === it.id ? v_flex().flex_none().p(8).gap(6).rounded(6).bg(t.surface)
+            .child(Textarea.new(this.inEdit).h(84).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input))
+            .child(h_flex().justify_end().gap(6).items_center()
+              .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child("改完之前不会发出"))
+              .child(btn(`ao-qx-${it.id}`, "取消", t, (_e, cx) => this.leaveOpenForm(cx)))
+              .child(btn(`ao-qs-${it.id}`, "保存", t, (_e, cx) => this.saveEdit(cx), { enabled: Boolean(this.inEdit.value().trim()), accent: true }))) : h_flex().flex_none().p(8).gap(6).items_center().rounded(6).bg(t.surface)
             .child(div().flex_none().w(20).text_size(11).text_color(t.dim).child(`#${idx + 1}`))
             .child(div().flex_1().min_w(0).text_size(12).truncate().child(it.text))
             .child(btn(`ao-qu-${it.id}`, "↑", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: -1 }); cx.notify(); }, { enabled: idx > 0 }))
             .child(btn(`ao-qd-${it.id}`, "↓", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: 1 }); cx.notify(); }, { enabled: idx < qState.items.length - 1 }))
-            .child(btn(`ao-qr-${it.id}`, "删", t, (_e, cx) => this.removeQueued({ kind: "remove", itemId: it.id }, [it], idx, cx), { danger: true })))))
+            .child(btn(`ao-qe-${it.id}`, "编辑", t, (_e, cx) => this.leaveOpenForm(cx, () => this.startEdit(it)), { enabled: !this.edit }))
+            .child(btn(`ao-qn-${it.id}`, "现在发送", t, (_e, cx) => { this.sendOp({ kind: "send-now", terminal: this.selectedTerminal, itemId: it.id }); cx.notify(); }, { enabled: canSend }))
+            .child(btn(`ao-qr-${it.id}`, "删", t, (_e, cx) => this.removeQueued({ kind: "remove", itemId: it.id }, [it], idx, cx), { danger: true }))))))
         .child(scrollLane("ao-queue-scroll")))
       .child(Textarea.new(this.inQueueText).h(64).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input))
       .child(h_flex().justify_end().gap(6)
@@ -1440,12 +1547,12 @@ export default class AgentOrchestrator extends View {
   }
 
   renderWorktreeCreate(t, cx) {
-    const repoRoot = this.p.folder || activeContext().folder;
+    const { folder: repoRoot, on } = this.repoPlace();
     const raw = this.inWtBranch.value().trim();
     let previewPath = "";
     try {
       if (raw) {
-        const slug = this.wtSourceKind === "pr" ? buildPrRefspec(raw, this.wtForgeKind).localBranch : raw;
+        const slug = this.wtSourceKind === "pr" ? buildPrRefspec(raw, this.wtForgeKind, this.wtRemote).localBranch : raw;
         previewPath = computeWorktreePath(repoRoot, slug, this.inWtBase.value());
       }
     } catch {}
@@ -1453,7 +1560,7 @@ export default class AgentOrchestrator extends View {
     return v_flex().flex_1().min_h(0).justify_between().gap(8)
       .child(v_flex().flex_none().gap(8)
         .child(div().flex_none().font_semibold().text_size(14.5).child("新建隔离 Worktree Space"))
-        .child(div().flex_none().text_size(11).text_color(t.dim).truncate().child(`主仓库: ${repoRoot}${this.p.on ? ` (${this.p.on})` : ""}`))
+        .child(div().flex_none().text_size(11).text_color(t.dim).truncate().child(`主仓库: ${repoRoot}${on ? ` (${on})` : ""}`))
         .child(h_flex().flex_none().gap(6).items_center()
           .child(div().text_size(11).text_color(t.dim).child("来源:"))
           .child(pill("ao-wt-branch", "分支 (新建/已有)", t, this.wtSourceKind === "branch", (_e, cx) => { this.wtSourceKind = "branch"; cx.notify(); }))
@@ -1462,7 +1569,7 @@ export default class AgentOrchestrator extends View {
             .child(pill("ao-wt-gh", "GitHub PR", t, this.wtForgeKind === "github", (_e, cx) => { this.wtForgeKind = "github"; cx.notify(); }))
             .child(pill("ao-wt-gl", "GitLab MR", t, this.wtForgeKind === "gitlab", (_e, cx) => { this.wtForgeKind = "gitlab"; cx.notify(); }))))
         .child(v_flex().flex_none().gap(3)
-          .child(div().flex_none().text_size(11).text_color(t.dim).child(this.wtSourceKind === "pr" ? "PR / MR 编号（纯 Git fetch，本机与 SSH 通用）" : "分支名称"))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(this.wtSourceKind === "pr" ? `PR / MR 编号（从远端 ${this.wtRemote}${this.p.prRepo ? ` · ${this.p.prRepo}` : ""} 拉取）` : "分支名称"))
           .child(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input)
             .child(Input.new(this.inWtBranch).flex_1().min_w(0).text_size(12.5))))
         .child(v_flex().flex_none().gap(3)
@@ -1553,11 +1660,13 @@ export default class AgentOrchestrator extends View {
     if (this.p.dialogGen && liveGen && liveGen !== this.p.dialogGen && this.overlayId) {
       if (!this._closing) {
         this._closing = true;
-        cx.spawn(async (cx) => { await cx.sleep(0); closeOverlay(this.overlayId); });
+        cx.spawn(async (cx) => { await cx.sleep(0); this.leaveTyped(); closeOverlay(this.overlayId); });
       }
       return div();
     }
-    if (this.mode === "profiles" && this.editingProfileId === null) openKept(this, SH_DRAFTS, cx, (kept) => this.openKeptProfile(kept));
+    // A dialog opened over another is there before that one closes and leaves its text.
+    if (shared(SH_TYPED) && !this.left) cx.spawn(async (cx) => { await cx.sleep(0); this.takeTyped(); cx.notify(); });
+    if (this.mode === "profiles" && this.editingProfileId === null && !this.edit) openKept(this, SH_DRAFTS, cx, (kept) => this.openKeptProfile(kept));
     const t = theme();
     const switchMode = (nextMode, cx) => {
       if (this.mode === nextMode) return;

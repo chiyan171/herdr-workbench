@@ -5,22 +5,25 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, layout, nextCommand, notify, panes, props,
+  appHome, checking, exec, focused, home, layout, nextCommand, notify, panes, props, run,
   setShared, settings, shared, spaces, theme, window as app,
 } from "herdr";
-import { readFile, unlink } from "fs/promises";
+import { readFile } from "fs/promises";
 import {
   TOOLBAR_HEIGHT, estimateStageRect, normalizeWebInput, rectSignature,
   resolveOwnPane, shouldCaptureOverlayBackdrop, shouldResyncFromDaemonState, shouldRetryWebViewDaemonError,
   shouldShowLiveWebView, shouldSkipWebSync, webTabLabel,
 } from "./core.js";
-import { resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import { openTunnel, tunnelTo } from "./port-tunnel.js";
+import { HOST_GAVE_UP, WIDTH_NAMES, countHostStart, resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 import { OPEN_OVERLAYS_KEY, hasActiveOverlay } from "./overlay-guard.js";
 import {
   BACKDROP_MODES, commitBackdropFrame, computeAlignedBackdropBox,
   resolveBackdropFormat, resolveBackdropMode, snapRectToBackingPixels,
 } from "./backdrop-core.js";
 
+// DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
+const HOST_VERSION = 6;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -51,8 +54,10 @@ function fetchWithTimeout(url, init = {}, ms = 4000, sleepFn = null) {
 async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
-    if (st?.v !== 1 || !st.port || !st.token) return null;
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } }, 600, sleepFn);
+    if (st?.v !== HOST_VERSION || !st.port || !st.token) return null;
+    const ask = (ms) => fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } }, ms, sleepFn);
+    // On a busy Mac the answer comes late. A host taken for dead is replaced, and its pages go, with what was typed in them.
+    const r = await ask(600).catch((e) => { if (!/timeout/.test(e?.message)) throw e; return ask(8000); });
     return r.ok ? st : null;
   } catch { return null; }
 }
@@ -61,6 +66,8 @@ let bootPromise = null;
 let cachedDaemon = null;
 // Module-local pane ownership table (automatically wiped clean on mod hot-reload; never leaves stale dead tabIds!)
 const livePaneOwners = new Map();
+// The tabs that show a page through a tunnel, by their id: the last one to close ends it.
+const tunnelTabs = new Map();
 
 async function ensureDaemon(sleepFn, forceRefresh = false) {
   if ((app()?.platform ?? "macos") !== "macos") {
@@ -69,15 +76,17 @@ async function ensureDaemon(sleepFn, forceRefresh = false) {
   if (!forceRefresh) {
     if (cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
     const sh = shared("web.daemon");
-    if (sh?.port && sh?.token) { cachedDaemon = sh; return sh; }
+    if (sh?.v === HOST_VERSION && sh.port && sh.token) { cachedDaemon = sh; return sh; }
   }
   const live = await readLiveDaemon(sleepFn);
   if (live) {
     cachedDaemon = live;
-    try { setShared("web.daemon", { port: live.port, token: live.token }); } catch {}
+    try { setShared("web.daemon", { v: live.v, port: live.port, token: live.token }); } catch {}
     return live;
   }
   if (!bootPromise) {
+    const starts = countHostStart(shared("web.starts"));
+    setShared("web.starts", starts);
     bootPromise = (async () => {
       const bin = binaryPath();
       const src = swiftSourcePath();
@@ -112,7 +121,7 @@ if [ ! -x "$1" ] || [ "$2" -nt "$1" ]; then
 fi
 [ -x "$1" ] || exit 1
 nohup "$1" "$4" "$3" </dev/null >/dev/null 2>&1 &`;
-      const r = await exec("sh", ["-c", bootSh, "wv-boot", bin, src, root, sf, recRoot], { timeout: 25000 });
+      const r = await exec("sh", ["-c", bootSh, "wv-boot", bin, src, root, sf, recRoot], { timeout: 60000 });
       if (r.code !== 0) {
         throw new Error(r.stderr?.includes("swiftc_missing") ? "未检测到 Xcode Command Line Tools (swiftc)" : (r.stderr || "启动原生 WebView 引擎失败"));
       }
@@ -120,7 +129,8 @@ nohup "$1" "$4" "$3" </dev/null >/dev/null 2>&1 &`;
         const ok = await readLiveDaemon(sleepFn);
         if (ok) {
           cachedDaemon = ok;
-          try { setShared("web.daemon", { port: ok.port, token: ok.token }); } catch {}
+          setShared("web.starts", { ...starts, up: true });
+          try { setShared("web.daemon", { v: ok.v, port: ok.port, token: ok.token }); } catch {}
           return ok;
         }
         if (sleepFn) { try { await sleepFn(20); } catch { break; } }
@@ -147,7 +157,6 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
     if (retry && shouldRetryWebViewDaemonError(e)) {
       cachedDaemon = null;
       try { setShared("web.daemon", null); } catch {}
-      if (e?.httpStatus === 401 || e?.httpStatus === 403 || (e?.httpStatus >= 500)) await unlink(stateFile()).catch(() => {});
       return daemonReq(method, ep, payload, false, sleepFn);
     }
     throw e;
@@ -168,6 +177,8 @@ export default class WebViewer extends View {
     this.canGoForward = false;
     this.loading = true;
     this.zoom = 1.0;
+    this.width = "";
+    this.dark = null;
     this.error = "";
     this.disposed = false;
     this.opened = false;
@@ -181,11 +192,14 @@ export default class WebViewer extends View {
     this.backdropRel = null;
     this.backdropRect = null;
     this.backingScale = 2;
+    this.tunnel = p.tunnel?.on ? p.tunnel : null;
+    this.tunnelOrigin = this.tunnel ? new URL(this.targetUrl).origin : "";
 
     this.urlInput = InputState.new({
       value: this.targetFile || this.targetUrl,
       placeholder: "输入网址或本地 HTML 路径，回车打开…",
     });
+    this.followTunnel();
     this.urlInput.on("submit", (_e, cx) => this.navigateFromInput(cx));
 
     if (checking()) return;
@@ -226,10 +240,12 @@ export default class WebViewer extends View {
           else if (cmd === "forward") this.sendAction("forward", cx);
           else if (cmd === "reload") this.sendAction("reload", cx);
           else if (cmd === "focus") { this.handle.focus(); this.sendAction("focus", cx); }
+          else if (cmd === "find") this.sendAction("find", cx);
           else if (cmd === "annotate") this.toggleAnnotate(cx);
           else if (cmd === "zoom-in") this.sendAction("zoom-in", cx);
           else if (cmd === "zoom-out") this.sendAction("zoom-out", cx);
           else if (cmd === "zoom-reset") this.sendAction("zoom-reset", cx);
+          else if (cmd === "width" || cmd === "scheme") this.sendAction(cmd, cx);
           else if (cmd === "open-external") this.openExternal(cx);
           else if (cmd === "reveal-finder") this.revealInFinder(cx);
         } catch {}
@@ -256,8 +272,41 @@ export default class WebViewer extends View {
     livePaneOwners.set(paneId, this.tabId);
   }
 
+  // A page that came through a tunnel is there only while the tunnel is: without it, another program here may answer at its
+  // address. True when the page has to be loaded from a new port.
+  followTunnel() {
+    if (!this.tunnel) return false;
+    if (!this.disposed) tunnelTabs.set(this.tabId, `${this.tunnel.on} ${this.tunnel.port}`);
+    const t = tunnelTo(this.tunnel), through = this.targetUrl.startsWith(`${this.tunnelOrigin}/`);
+    this.cut = through && !t;
+    const origin = t && this.tunnelOrigin.replace(/\d+$/, String(t.local));
+    if (!origin || origin === this.tunnelOrigin) return false;
+    if (through) {
+      this.targetUrl = origin + this.targetUrl.slice(this.tunnelOrigin.length);
+      this.urlInput.set_value?.(this.targetUrl);
+    }
+    this.tunnelOrigin = origin;
+    return through;
+  }
+
+  reconnect(cx) {
+    this.connecting = true;
+    this.cutWhy = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try { await openTunnel(this.tunnel); } catch (e) { this.cutWhy = e.message; }
+      this.connecting = false;
+      cx.notify();
+    });
+  }
+
   async close(cx) {
     this.disposed = true;
+    if (this.tunnel) {
+      const mine = tunnelTabs.get(this.tabId), t = tunnelTo(this.tunnel);
+      tunnelTabs.delete(this.tabId);
+      if (t && ![...tunnelTabs.values()].includes(mine)) run("terminal.kill", { terminal: t.address });
+    }
     this.pendingSync = null;
     this._pollTimer?.cancel?.();
     this.urlInput?.release?.();
@@ -309,7 +358,8 @@ export default class WebViewer extends View {
   }
 
   scheduleSync(cx, forceOpen = false, { allowBind = true } = {}) {
-    if (this.disposed || checking()) return;
+    if (this.disposed || checking() || (this.cut && !this.opened)) return;
+    if (this.error === HOST_GAVE_UP && !forceOpen && !shared("web.daemon")) return;
     const { inActiveSpace, isActiveTab } = this.findOwnTab(allowBind);
     const rawRect = this.computeCurrentRect();
     const rect = rawRect ? snapRectToBackingPixels(rawRect, this.backingScale || 2) : null;
@@ -322,7 +372,7 @@ export default class WebViewer extends View {
       windowVisible: app()?.visible !== false,
       hasBlockingOverlay: hiddenByOverlay,
       hasValidRect: Boolean(rect),
-      disposed: this.disposed,
+      disposed: this.disposed || this.cut,
     });
     const captureBackdrop = backdropMode !== BACKDROP_MODES.HIDE_ONLY && shouldCaptureOverlayBackdrop({
       isActive: inActiveSpace && isActiveTab,
@@ -343,7 +393,7 @@ export default class WebViewer extends View {
       sig,
       lastSyncSig: this.lastSyncSig,
     })) return;
-    this.pendingSync = { rect, visible, forceOpen, sig, captureBackdrop, keepBackdrop, backdropFormat };
+    this.pendingSync = { rect, visible, forceOpen: forceOpen || Boolean(this.pendingSync?.forceOpen), sig, captureBackdrop, keepBackdrop, backdropFormat };
     if (this.syncInFlight) return;
     this.flushSync(cx);
   }
@@ -426,6 +476,9 @@ export default class WebViewer extends View {
       } finally {
         this.syncInFlight = false;
         cx.notify();
+        // The timer asked again while this one was under way. Sent again each time, a slow answer would never end it.
+        const next = this.pendingSync;
+        if (next && shouldSkipWebSync({ forceOpen: next.forceOpen, opened: this.opened, sig: next.sig, lastSyncSig: this.lastSyncSig })) this.pendingSync = null;
         if (this.pendingSync && !this.disposed) this.flushSync(cx);
       }
     });
@@ -438,6 +491,8 @@ export default class WebViewer extends View {
     if (typeof res.canGoForward === "boolean") this.canGoForward = res.canGoForward;
     if (typeof res.loading === "boolean") this.loading = res.loading;
     if (typeof res.zoom === "number" && res.zoom > 0) this.zoom = res.zoom;
+    if (typeof res.width === "string") this.width = res.width;
+    if (typeof res.dark === "boolean") this.dark = res.dark;
     if (typeof res.title === "string" && res.title) this.title = res.title;
     if (typeof res.error === "string") this.error = res.error;
     if (typeof res.url === "string" && res.url && res.url !== this.targetUrl && !this.targetFile) {
@@ -456,7 +511,7 @@ export default class WebViewer extends View {
       windowVisible: app()?.visible !== false,
       hasBlockingOverlay: hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen")),
       hasValidRect: Boolean(this.computeCurrentRect()),
-      disposed: this.disposed,
+      disposed: this.disposed || this.cut,
     });
     cx.spawn(async (cx) => {
       try {
@@ -513,6 +568,7 @@ export default class WebViewer extends View {
   }
 
   sendAction(action, cx, extra = {}) {
+    if (this.cut) { if (action === "reload" && !this.connecting) this.reconnect(cx); return; }
     cx.spawn(async (cx) => {
       try {
         let res;
@@ -535,6 +591,7 @@ export default class WebViewer extends View {
   }
 
   toggleAnnotate(cx) {
+    if (this.cut) return;
     cx.spawn(async (cx) => {
       try {
         try {
@@ -555,7 +612,7 @@ export default class WebViewer extends View {
 
   openExternal(cx) {
     const target = this.targetFile || this.targetUrl;
-    if (!target) return;
+    if (!target || this.cut) return;
     cx.spawn(async () => {
       const cmd = resolveExternalOpenCommand(target, shared("web.externalBrowser"), app()?.platform ?? "macos");
       await exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => null);
@@ -581,6 +638,7 @@ export default class WebViewer extends View {
     } else {
       this._lastBlockingOverlay = blockingOverlay;
     }
+    if (this.followTunnel()) this.scheduleSync(cx, true);
     try {
       const vp = globalThis.window?.viewport_size?.();
       if (vp && vp.width > 0 && vp.height > 0) this.lastViewport = vp;
@@ -615,6 +673,8 @@ export default class WebViewer extends View {
             .child(btn("wv-zout", "−", (cx) => this.sendAction("zoom-out", cx)))
             .child(btn("wv-zrst", zoomPct, (cx) => this.sendAction("zoom-reset", cx)))
             .child(btn("wv-zin", "+", (cx) => this.sendAction("zoom-in", cx)))
+            .child(btn("wv-width", WIDTH_NAMES[this.width] ?? "全宽", (cx) => this.sendAction("width", cx)))
+            .child(btn("wv-scheme", (this.dark ?? this.lastAppearance.includes("dark")) ? "深色" : "浅色", (cx) => this.sendAction("scheme", cx)))
             .child(btn("wv-annot", "🎯 标注", (cx) => this.toggleAnnotate(cx), { accent: true })))
           .when(Boolean(this.targetFile) && !narrow, (el) => el.child(btn("wv-finder", revealInFinderLabel(app()?.platform ?? "macos"), (cx) => this.revealInFinder(cx))))
           .child(btn("wv-ext", narrow ? "↗" : "↗ 外部", (cx) => this.openExternal(cx)))
@@ -652,19 +712,23 @@ export default class WebViewer extends View {
             this.exactBounds = { x: b.x, y: b.y, width: b.width, height: b.height };
             this.scheduleSync(cx, false);
           })
-          .when(Boolean(this.error), (el) => el
+          .when(Boolean(this.cut), (el) => el
+            .child(div().w_full().max_w(520).px(16).text_center().text_size(12.5).font_medium().text_color(t.foreground).child(this.connecting ? `正在连接 ${this.tunnel.on}:${this.tunnel.port}…` : `到 ${this.tunnel.on}:${this.tunnel.port} 的隧道断开了，网页先隐藏。`))
+            .when(Boolean(this.cutWhy), (el) => el.child(div().w_full().max_w(520).px(16).text_center().text_size(12).text_color(t.blocked).child(this.cutWhy)))
+            .child(btn("wv-reconnect", "重新连接", (cx) => this.reconnect(cx), { accent: true, disabled: this.connecting })))
+          .when(Boolean(this.error) && !this.cut, (el) => el
             .child(div().w_full().max_w(520).px(16).text_center().text_size(12.5).font_medium().text_color(t.blocked).child(`原生 WebView 加载失败：${this.error}`))
             .child(h_flex().gap(8).flex_wrap().justify_center().px(12)
-              .child(btn("wv-err-retry", "重试", (cx) => this.scheduleSync(cx, true)))
+              .child(btn("wv-err-retry", "重试", (cx) => { setShared("web.starts", null); this.scheduleSync(cx, true); }))
               .child(btn("wv-err-ext", "↗ 外部浏览器打开", (cx) => this.openExternal(cx), { accent: true }))))
-          .when(!this.error && Boolean(this.backdropRel), (el) => {
+          .when(!this.error && !this.cut && Boolean(this.backdropRel), (el) => {
             const z = Number(settings()?.zoom) || 1;
             const box = computeAlignedBackdropBox(this.backdropRect, this.exactBounds, z);
             return el.child(box
               ? image(this.backdropRel).absolute().left(box.left).top(box.top).w(box.width).h(box.height)
               : image(this.backdropRel).w(this.backdropRect ? this.backdropRect.w / z : "100%").h(this.backdropRect ? this.backdropRect.h / z : "100%"));
           })
-          .when(!this.error && !this.backdropRel, (el) => el
+          .when(!this.error && !this.cut && !this.backdropRel, (el) => el
             .child(div().text_size(12).text_color(t.dim).child(this.loading ? `正在以原生 120 FPS WebView 加载 ${this.title}…` : this.title)))
       );
   }

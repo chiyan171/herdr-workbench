@@ -1,9 +1,10 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, TextareaState, ScrollHandle } from "gpui-base";
-import { appHome, checking, closeOverlay, exec, keys, pickFolder, props, readTextFile, settings, shared, setShared, theme, window, writeTextFile } from "herdr";
+import { appHome, checking, closeOverlay, exec, home, keys, pickFolder, props, readTextFile, settings, shared, setShared, theme, window, writeTextFile } from "herdr";
 import * as fs from "fs/promises";
 import * as apps from "./apps.js";
 import { EN, bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
+import { findNodeBin } from "./platform-runtime.js";
 import { button, caption, card, heading, icon, input, row, toggle } from "./ui.js";
 import { scrollLane } from "./scroll-lane.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
@@ -23,7 +24,8 @@ const WEB_POLICIES = new Set(["builtin", "split", "external"]);
 const WEB_ENGINES = new Set(["auto", "native", "terminal-browser", "external"]);
 const WEB_PRESETS = new Set(["auto", "zoom-110", "zoom-125"]);
 const DEFAULT_DIR = "~/.config/herdr-app/data/quick-actions/scripts";
-const sections = { apps: ["External Apps", "layers"], web: ["网页与 HTML", "layers"], quick: ["Quick Actions", "terminal"], usage: ["Agent Usage", "usage"] };
+const sections = { apps: ["External Apps", "layers"], web: ["网页与 HTML", "layers"], quick: ["Quick Actions", "terminal"], usage: ["Agent Usage", "usage"], guide: ["Agent 指南", "terminal"] };
+const GUIDE_STATE = { ours: "已放好", theirs: "你自己的文件，没动它", missing: "没有", removed: "已删除" };
 const osNames = { macos: "macOS", linux: "Linux", windows: "Windows" };
 const message = err => String(err?.message ?? err);
 const effectiveTimeout = () => Number(shared(TIMEOUT)) > 0 ? Number(shared(TIMEOUT)) : 30;
@@ -48,6 +50,7 @@ export default class PowerToolsSettings extends View {
       else setShared("herdr.modalOpen", true);
       bindEscape("powertools-settings", keys(), cx);
       this.load(cx);
+      if (this.section === "guide") this.setGuide("status", cx);
     }
   }
 
@@ -351,6 +354,36 @@ done`;
       .when(Boolean(this.quickError), el => el.child(caption(t, this.quickError, t.blocked)));
   }
 
+  /** Asks agent-guide.mjs to put the guide in place, take it away, or say how it is. */
+  setGuide(verb, cx) {
+    if (this.guideBusy) return;
+    this.guideBusy = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const node = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: this.platform });
+        if (!node) throw new Error("没有找到 Node.js，请先安装 22.5 或更新的版本");
+        const res = await exec(node, [`${appHome()}/mods/powertools-settings/agent-guide.mjs`, verb, appHome()], { timeout: 15000 });
+        if (res.code !== 0) throw new Error(res.stderr?.trim() || "没有回应");
+        this.guide = JSON.parse(res.stdout);
+        this.guideError = "";
+      } catch (e) { this.guideError = message(e); }
+      this.guideBusy = false;
+      cx.notify();
+    });
+  }
+
+  guideView(t) {
+    const on = Boolean(this.guide?.on);
+    return v_flex().w_full()
+      .child(card(t, [row(t, "教 Agent 用 Herdr",
+        "给 Claude Code、Codex 和 OpenCode 放一份说明：找别的 Agent 帮忙、把网页和文件打开给你看、建定时任务。另加 reviewer 和 implementer 两个 hc 角色。只新增下面这些文件，你自己的同名文件不会动，关掉就删除。",
+        toggle(t, "agent-guide", on ? "关闭并删除这些文件" : "放好这些文件", on, cx => this.setGuide(on ? "off" : "on", cx)))]))
+      .children((this.guide?.files ?? []).map(f => caption(t, `${GUIDE_STATE[f.state]}　${f.path}`, on && f.state === "ours" ? t.foreground : t.muted)))
+      .child(caption(t, "开着的 Agent 要重新启动才会看到。Agent 建的任务不会跳过权限；直接执行命令的任务要你在「定时任务」里开启。"))
+      .when(Boolean(this.guideError), el => el.child(caption(t, this.guideError, t.blocked)));
+  }
+
   usage(t) {
     const on = shared(COLLECT_DEVCONTAINERS) !== false;
     return card(t, [row(t, "Collect devcontainer usage",
@@ -506,7 +539,7 @@ done`;
       const on = id === this.section;
       nav.child(h_flex().id("section-" + id).gap(10).px(10).py(7).items_center().rounded(7).cursor_pointer()
         .bg(on ? t.raised : "#00000000").hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => { this.section = id; this.bodyScroll?.scroll_to_item?.(0); this.handle.focus(); cx.notify(); })
+        .on_click((_e, cx) => { this.section = id; if (id === "guide") this.setGuide("status", cx); this.bodyScroll?.scroll_to_item?.(0); this.handle.focus(); cx.notify(); })
         .child(icon(glyph, 15).text_color(on ? t.accent : t.dim))
         .child(div().flex_1().min_w(0).text_size(13.5).text_color(on ? t.foreground : t.muted).child(label)));
     }
@@ -516,6 +549,7 @@ done`;
     if (this.section === "web") body.child(this.webSettings(t));
     else if (this.section === "quick") body.child(this.quick(t));
     else if (this.section === "usage") body.child(this.usage(t));
+    else if (this.section === "guide") body.child(this.guideView(t));
     else {
       body.child(this.external(t));
     }

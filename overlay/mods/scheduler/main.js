@@ -9,14 +9,14 @@ import {
   v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, setShared, settings, shared, spaces, terminals, theme, window as app,
+  appHome, checking, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, setShared, settings, shared, spaces, terminals, theme, watchFolder, window as app,
 } from "herdr";
-import { readFile, unlink } from "fs/promises";
+import { readdir, readFile, unlink } from "fs/promises";
 import {
-  AGENT_OPTIONS, REASONING_LEVELS, SCHEDULE_PRESETS, SESSION_MODES, WEEKDAY_LABELS,
+  AGENT_OPTIONS, REASONING_LEVELS, RUN_STATUS, SCHEDULE_PRESETS, SESSION_MODES, WEEKDAY_LABELS,
   agentInfo, buildInteractiveResumeArgv, computeNextRuns, describeSchedule,
   formatCountdown, formatRunTime, parseDaysOfMonthText, parseOnceTimestamp,
-  parseTimesText, parseWindowsText, validateSchedule,
+  parseTimesText, parseWindowsText, permissionNote, validateSchedule,
 } from "./schedule-engine.js";
 import {
   AGENT_LABELS, buildModelCatalog, detectSessionAgent, findMatchingWriter,
@@ -97,10 +97,11 @@ async function ensureDaemon(sleepFn) {
         ["-c", 'mkdir -p "$4"; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "sched-boot", node, daemonScript(), stateFile(), dataRoot()],
         { timeout: 5000 },
       );
-      for (let i = 0; i < 30; i++) {
+      // On a busy or cold computer Node alone takes seconds.
+      for (const end = Date.now() + 20000; Date.now() < end; ) {
         const ok = await readLiveDaemon(sleepFn);
         if (ok) { daemonBootFailAt = 0; return ok; }
-        if (sleepFn) { try { await sleepFn(80); } catch { break; } }
+        try { await sleepFn(80); } catch { break; }
       }
       daemonBootFailAt = Date.now();
       const err = new Error("scheduler-daemon 启动超时");
@@ -131,6 +132,8 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
     }
     return d;
   } catch (e) {
+    // One that changes something may have arrived, although no answer came: it is not sent again.
+    if (method === "POST" && !e?.httpStatus) throw new Error(`没有收到定时后台的回应，可能已经执行。请先看列表里的状态，再决定要不要重试（${e?.message ?? e}）`);
     if (retry && !e?.bootFailed && shouldRetryDaemonError(e)) {
       if (e?.httpStatus === 401) await unlink(stateFile()).catch(() => {});
       return daemonReq(method, ep, payload, false, sleepFn);
@@ -196,6 +199,21 @@ function jumpToTerminal(term) {
   }
 }
 
+/** Shows a file of this computer in the Files tab of the space in front. */
+function openFile(path) {
+  const sp = (spaces() ?? []).find((s) => s.active), now = Date.now(), ids = new Set((sp?.tabs ?? []).map((tb) => tb.id));
+  const tracked = shared("herdr.toolTabs")?.[`${sp?.id}\neditor`];
+  const tab = ids.has(tracked) ? tracked : (panes() ?? []).find((p) => p.mod === "file-editor" && ids.has(p.tab))?.tab;
+  const request = { space: sp?.id ?? null, path, on: null, select: null, forceEditor: true, at: now };
+  if (tab) {
+    setShared("file-editor.open", { ...request, tab });
+    run("tab.select", { id: tab });
+    return;
+  }
+  setShared("herdr.fileOpenQueue", [...(shared("herdr.fileOpenQueue") ?? []), request]);
+  run("tab.new", { name: "Files", space: sp?.id, mod: "file-editor", props: { workspace: sp?.id ?? null } });
+}
+
 function defaultOnceString() {
   const d = new Date(Date.now() + 30 * 60000);
   const pad = (n) => String(n).padStart(2, "0");
@@ -216,6 +234,7 @@ export default class SchedulerView extends View {
       if (checking()) return;
       this.startDaemon(cx);
       this._pollTimer = cx.timer.every(60000, (cx) => this.startDaemon(cx));
+      this.watchNotices(cx);
       return;
     }
     this.standalone = Boolean(p.standalone);
@@ -225,6 +244,7 @@ export default class SchedulerView extends View {
     this.size = null;
 
     this.jobs = Array.isArray(schedCache.jobs) ? schedCache.jobs : [];
+    this.watches = schedCache.watches ?? []; // pull requests that are watched for an agent
     this.launchAgent = schedCache.launchAgent ?? { supported: false, installed: false, loaded: false };
     this.loading = false;
     this.error = null;
@@ -273,6 +293,8 @@ export default class SchedulerView extends View {
     this.edPrompt = TextareaState.new({ placeholder: "定时执行时发送给 Agent 的提示词（同一会话将持续保留上下文）…", rows: 4 });
     this.edPrecheck = InputState.new({ placeholder: "可选前置检查 Shell 命令（退出 0 才运行，非 0 跳过）" });
     this.edMaxTurns = InputState.new({ placeholder: "0（永不轮换）" });
+    this.edTimeout = InputState.new({ placeholder: "10" });
+    this.edGrace = InputState.new({ placeholder: "15" });
 
     for (const st of [this.edWindows, this.edStep, this.edExtra, this.edTimes, this.edDom, this.edOnce, this.edCron, this.edSessSearch]) {
       st.on("change", (_e, cx) => cx.notify());
@@ -309,19 +331,40 @@ export default class SchedulerView extends View {
   startDaemon(cx) {
     cx.spawn(async (cx) => {
       try {
-        const { jobs } = JSON.parse(await readFile(`${dataRoot()}/jobs.json`, "utf8"));
+        const watches = await readdir(`${dataRoot()}/watches`).catch(() => []);
+        const { jobs } = watches.length ? { jobs: [{}] } : JSON.parse(await readFile(`${dataRoot()}/jobs.json`, "utf8"));
         if (jobs.some((j) => j.enabled !== false)) await ensureDaemon((ms) => cx.sleep(ms));
       } catch {} // no task yet, or the panel says what is wrong
     });
   }
 
+  /** Shows what the daemon has to say while the window is there to be seen. What nobody takes, it gives to the system. */
+  watchNotices(cx) {
+    const dir = `${dataRoot()}/notices`;
+    cx.spawn(async (cx) => {
+      while (!this.closed) {
+        try {
+          for (const name of app()?.visible ? await readdir(dir) : []) if (name.endsWith(".json")) try {
+            const text = await readFile(`${dir}/${name}`, "utf8");
+            await unlink(`${dir}/${name}`); // fails when the daemon was first
+            const { title, body } = JSON.parse(text);
+            notify({ title, body, level: "error", timeout: 60000, action: { name: "tabs-names.open-scheduler-tab" } });
+          } catch {}
+          await (this.noticeWatch = watchFolder(dir));
+        } catch { await cx.sleep(60000); } // no folder before the first task
+      }
+    });
+  }
+
   close() {
+    this.closed = true;
+    this.noticeWatch?.cancel?.();
     if (this.unsaved()) keepDraft(DRAFTS_KEY, { draft: this.draft, values: this.formFields().map((f) => f.value()) });
     this._pollTimer?.cancel?.();
     for (const h of [
       this.listScroll, this.runsScroll, this.edJobSearch, this.edName, this.edPrompt,
       this.edCwd, this.edWindows, this.edStep, this.edTimes, this.edDom, this.edOnce,
-      this.edCron, this.edPrecheck, this.edModelCustom, this.edExtra, this.edSessSearch, this.edMaxTurns,
+      this.edCron, this.edPrecheck, this.edModelCustom, this.edExtra, this.edSessSearch, this.edMaxTurns, this.edTimeout, this.edGrace,
     ]) {
       h?.release?.();
     }
@@ -344,6 +387,10 @@ export default class SchedulerView extends View {
       if (!silent) { this.loading = true; this.error = null; cx.notify(); }
       let changed = !silent;
       try {
+        const { watches = [], damaged = [] } = await daemonReq("GET", "/watches", null, true, (ms) => cx.sleep(ms));
+        if (JSON.stringify([watches, damaged]) !== JSON.stringify([this.watches, this.damagedWatches])) changed = true;
+        this.watches = schedCache.watches = watches;
+        this.damagedWatches = damaged;
         const res = await daemonReq("GET", "/jobs", null, true, (ms) => cx.sleep(ms));
         const nextJobs = Array.isArray(res?.jobs) ? res.jobs : [];
         const nextLa = res?.launchAgent ?? this.launchAgent;
@@ -369,10 +416,10 @@ export default class SchedulerView extends View {
           this.runs = [];
           changed = true;
         }
-        const activeJob = this.jobs.find((j) => j.id === this.selectedId) || this.jobs[0] || null;
+        const activeJob = this.jobs.find((j) => j.id === this.selectedId) || this.firstJob();
         if (activeJob) {
           const metaSig = `${activeJob.id}:${activeJob.runCount || 0}:${activeJob.lastRunAt || 0}`;
-          const needInitialWideLoad = !this.selectedId && this.size && (this.size.width / (Number(settings()?.zoom) || 1)) >= WIDE_MIN;
+          const needInitialWideLoad = !this.selectedId && !(this._renderedWide < WIDE_MIN); // it may answer before the first draw
           if (needInitialWideLoad) {
             this.selectedId = activeJob.id;
             this.lastRunMeta = metaSig;
@@ -393,9 +440,52 @@ export default class SchedulerView extends View {
     });
   }
 
+  changeWatch(what, w, cx) {
+    if (this.busyIds.has(w.id)) return;
+    this.busyIds.add(w.id);
+    cx.spawn(async (cx) => {
+      try {
+        await daemonReq("POST", `/watches/${what}`, { id: w.id }, true, (ms) => cx.sleep(ms));
+        if (what === "stop") this.watches = this.watches.filter((x) => x !== w);
+      } catch (e) {
+        notify({ title: what === "stop" ? "没能停止" : "没能继续", body: String(e?.message ?? e), level: "error" });
+      }
+      this.busyIds.delete(w.id);
+      cx.notify();
+      this.refresh(cx, { silent: true });
+    });
+  }
+
+  watchList(t) {
+    const btn = (id, label, fn) => div().id(id).flex_none().px(5).h(17).flex().items_center().rounded(4).cursor_pointer().bg(t.raised).text_size(10).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => fn(cx)).child(label);
+    return v_flex().flex_none().max_h("45%").min_h(0).border_t(1).border_color(t.border)
+      .child(div().flex_none().px(10).pt(6).pb(2).text_size(10.5).font_semibold().text_color(t.muted).child(`盯着的 PR (${this.watches.length})`))
+      .child(v_flex().id("sc-watches").relative().min_h(0).overflow_y_scroll().px(10).pb(6).gap(6).children(this.watches.map((w) => {
+        const over = !w.on && /^已(合并|关闭)$/.test(w.why), wrong = w.on ? w.error || w.warned : !over;
+        const news = (w.on ? w.error : `已停止：${w.why}`) || w.note || (w.woke ? `${formatRunTime(w.woke.at)} 告诉过它：${w.woke.what}` : "还没有新情况");
+        return v_flex().flex_none().gap(2)
+          .child(h_flex().gap(5).items_center()
+            .child(div().flex_none().w(6).h(6).rounded(3).bg(wrong ? t.ansi1 : w.on ? t.ansi2 : t.dim))
+            .child(div().id(`sc-w-open-${w.id}`).flex_1().min_w(0).truncate().text_size(11.5).text_color(w.on ? t.foreground : t.dim).cursor_pointer().tooltip("在浏览器里打开").on_click((_e, cx) => cx.open_url(w.url)).child(`${w.provider === "gitlab" ? "!" : "#"}${w.number} ${w.title}`))
+            .when(!w.on && !over, (e) => e.child(btn(`sc-w-go-${w.id}`, "继续", (cx) => this.changeWatch("resume", w, cx))))
+            .child(btn(`sc-w-stop-${w.id}`, w.on ? "停止" : "移除", (cx) => this.changeWatch("stop", w, cx))))
+          .child(div().pl(11).min_w(0).truncate().text_size(10.5).text_color(t.dim).child(`${w.repo} · ${w.agent.name} · ${formatRunTime(w.lookedAt)} 看过`))
+          .child(div().pl(11).text_size(10.5).text_color(wrong ? t.ansi1 : t.dim).child(news));
+      })))
+        .children((this.damagedWatches ?? []).map((file) => div().flex_none().text_size(10.5).text_color(t.ansi1).child(`有一个 PR 的记录读不了，没有在盯它。到那个 PR 的页面重新打开就好，不要了就删掉这个文件：${file}`)));
+  }
+
+  // Who comes from a notice looks for the task that failed last.
+  firstJob() {
+    const bad = this.jobs.filter((j) => RUN_STATUS[j.lastStatus]?.bad).sort((a, b) => b.lastRunAt - a.lastRunAt);
+    return bad[0] ?? this.jobs[0] ?? null;
+  }
+
   formFields() {
     return [this.edName, this.edCwd, this.edModelCustom, this.edWindows, this.edStep, this.edExtra, this.edTimes,
-      this.edDom, this.edOnce, this.edCron, this.edPrompt, this.edPrecheck, this.edMaxTurns];
+      this.edDom, this.edOnce, this.edCron, this.edPrompt, this.edPrecheck, this.edMaxTurns,
+      this.edTimeout, this.edGrace]; // new ones at the end: a kept draft has the texts in this order
   }
 
   formText() {
@@ -410,7 +500,7 @@ export default class SchedulerView extends View {
   openKeptDraft({ draft, values }, cx) {
     this.draft = draft;
     this.suppressModelInput = true;
-    this.formFields().forEach((f, i) => f.set_value(values[i]));
+    this.formFields().forEach((f, i) => f.set_value(values[i] ?? ""));
     this.suppressModelInput = false;
     this.view = "edit";
     this.loadEditorLookups(cx);
@@ -587,6 +677,7 @@ export default class SchedulerView extends View {
       : "claude";
     this.draft = {
       id: null,
+      newId: `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`, // saved again after a lost answer, it is still one task
       agent: defaultAgent,
       model: "",
       modelId: "",
@@ -594,7 +685,8 @@ export default class SchedulerView extends View {
       sessionMode: "single-session",
       sessionBindMode: "new",
       sessionId: null,
-      yolo: true,
+      yolo: false,
+      overlapPolicy: "skip",
       mode: "windows",
       daysOfWeek: [1, 2, 3, 4, 5],
     };
@@ -605,6 +697,8 @@ export default class SchedulerView extends View {
     this.edPrompt.set_value("");
     this.edPrecheck.set_value("");
     this.edMaxTurns.set_value("0");
+    this.edTimeout.set_value("10");
+    this.edGrace.set_value("15");
     this.applyScheduleToInputs(SCHEDULE_PRESETS[0].schedule);
     this.draft.opened = this.formText();
     this.view = "edit";
@@ -626,6 +720,7 @@ export default class SchedulerView extends View {
       sessionBindMode: job.sessionBindMode === "existing" || (Boolean(job.sessionId) && Boolean(job.sessionInitialized)) ? "existing" : "new",
       sessionId: job.sessionId || null,
       yolo: job.yolo !== false,
+      overlapPolicy: job.overlapPolicy || "skip",
       mode: job.schedule?.mode || "windows",
       daysOfWeek: Array.isArray(job.schedule?.daysOfWeek) ? [...job.schedule.daysOfWeek] : [1, 2, 3, 4, 5],
     };
@@ -636,6 +731,8 @@ export default class SchedulerView extends View {
     this.edPrompt.set_value(job.prompt || "");
     this.edPrecheck.set_value(job.precheck || "");
     this.edMaxTurns.set_value(String(job.maxTurnsPerSession || 0));
+    this.edTimeout.set_value(String((job.timeoutSec || 600) / 60));
+    this.edGrace.set_value(String(job.missedRunGraceMinutes ?? 15));
     this.applyScheduleToInputs(job.schedule);
     this.draft.opened = this.formText();
     this.view = "edit";
@@ -702,11 +799,17 @@ export default class SchedulerView extends View {
       notify({ title: "Prompt 不能为空", body: "请输入定时任务要发送给 Agent 的提示词。", level: "warning" });
       return;
     }
+    const minutes = (field, fallback) => { const v = field.value().trim(); return v ? Number(v) : fallback; };
+    const timeout = minutes(this.edTimeout, 10), grace = minutes(this.edGrace, 15);
+    if (!(timeout >= 0.5 && timeout <= 1440) || !(grace >= 0 && grace <= 1440)) {
+      notify({ title: "时间填得不对", body: "最长运行填 0.5 到 1440 分钟，错过后补跑填 0 到 1440 分钟（0 是不补跑）。", level: "warning" });
+      return;
+    }
     this.saving = true;
     cx.notify();
     const draft = this.draft, sent = this.formText();
     const payload = {
-      id: this.draft.id || undefined,
+      id: this.draft.id || this.draft.newId,
       name: this.edName.value().trim() || "未命名定时任务",
       cwd: this.edCwd.value().trim(),
       agent: this.draft.agent,
@@ -718,6 +821,9 @@ export default class SchedulerView extends View {
         ? (this.draft.sessionBindMode === "existing" ? (this.draft.sessionId || null) : null)
         : null,
       yolo: this.draft.yolo,
+      overlapPolicy: this.draft.overlapPolicy,
+      timeoutSec: Math.round(timeout * 60),
+      missedRunGraceMinutes: Math.round(grace),
       maxTurnsPerSession: Math.max(0, Number(this.edMaxTurns.value().trim()) || 0),
       prompt,
       precheck: this.edPrecheck.value().trim(),
@@ -966,17 +1072,9 @@ export default class SchedulerView extends View {
     const info = agentInfo(job.agent);
     const badgeColor = t[info.colorKey] ?? t.muted;
     const sel = this.selectedId === job.id;
-    const statusMap = {
-      ok: { text: "成功", color: t.ansi2 },
-      error: { text: "失败", color: t.ansi1 },
-      timeout: { text: "超时", color: t.ansi1 },
-      interrupted: { text: "中断", color: t.blocked },
-      skipped_precheck: { text: "预检跳过", color: t.muted },
-      skipped_overlap: { text: "重叠跳过", color: t.blocked },
-    };
     const st = job.running
       ? { text: "运行中", color: t.accent }
-      : (statusMap[job.lastStatus] || { text: "待执行", color: t.dim });
+      : RUN_STATUS[job.lastStatus] ? { text: RUN_STATUS[job.lastStatus].label, color: t[RUN_STATUS[job.lastStatus].color] } : { text: "待执行", color: t.dim };
 
     const sidShort = job.sessionId ? job.sessionId.slice(0, 8) : null;
     const sessLabel = job.sessionMode === "ephemeral"
@@ -1001,7 +1099,7 @@ export default class SchedulerView extends View {
         .when(Boolean(job.reasoningEffort), (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "1a")).text_size(9).text_color(t.accent).child(job.reasoningEffort)))
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(job.enabled ? t.foreground : t.dim).child(job.name))
         .child(div().flex_none().text_size(10).text_color(st.color).child(st.text))
-        .child(div().flex_none().text_size(10).text_color(t.muted).child(job.enabled ? formatCountdown(job.nextRunAt) : "已暂停")))
+        .child(div().flex_none().text_size(10).text_color(t.muted).child(job.enabled ? formatCountdown(job.nextRunAt) : job.needsOk ? "等你开启" : "已暂停")))
       // Row 2: schedule + project + bound session
       .child(h_flex().w_full().min_w(0).gap(6).items_center()
         .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(describeSchedule(job.schedule)))
@@ -1031,6 +1129,7 @@ export default class SchedulerView extends View {
     const inputBox = (st) => h_flex().h(26).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
       .child(Input.new(st).flex_1().min_w(0).text_size(12).text_color(t.foreground));
 
+    const permission = permissionNote(this.draft);
     const mode = this.draft.mode;
     const toggleDay = (d) => {
       const s = new Set(this.draft.daysOfWeek);
@@ -1102,7 +1201,8 @@ export default class SchedulerView extends View {
         .child(label("会话策略（推荐「单一持久会话」，绝不污染会话列表）"))
         .child(h_flex().gap(4).flex_wrap()
           .children(SESSION_MODES.map((m) => pill(`sc-sm-${m.id}`, m.label, this.draft.sessionMode === m.id, () => { this.draft.sessionMode = m.id; })))
-          .child(pill("sc-yolo", this.draft.yolo ? "自动放行权限: 开" : "自动放行权限: 关", this.draft.yolo, () => { this.draft.yolo = !this.draft.yolo; })))
+          .when(permission.on !== null, (e) => e.child(pill("sc-yolo", permission.on ? "自动放行权限: 开" : "自动放行权限: 关", permission.on, () => { this.draft.yolo = !this.draft.yolo; }))))
+        .child(div().w_full().min_w(0).text_size(10.5).text_color(permission.on ? t.blocked : t.dim).child(permission.text))
         .when(this.draft.agent !== "shell" && this.draft.sessionMode === "single-session", (el) => {
           const normAgent = (a) => { const s = String(a || "").toLowerCase(); return s === "agy" ? "antigravity" : s === "claude-code" ? "claude" : s; };
           const wantAgent = normAgent(this.draft.agent);
@@ -1184,6 +1284,14 @@ export default class SchedulerView extends View {
       .child(v_flex().flex_none().gap(4)
         .child(label("任务提示词 (Prompt)"))
         .child(Textarea.new(this.edPrompt).w_full().h(96).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground)))
+      // Limits: time, a run that is still going, a run that was missed
+      .child(h_flex().flex_none().gap(8).flex_wrap()
+        .child(v_flex().w(130).gap(3).child(label("最长运行（分钟）")).child(inputBox(this.edTimeout)))
+        .child(v_flex().w(150).gap(3).child(label("错过后补跑（分钟内）")).child(inputBox(this.edGrace)))
+        .child(v_flex().gap(5).child(label("上一轮还没结束时"))
+          .child(h_flex().gap(4)
+            .child(pill("sc-ov-skip", "跳过这次", this.draft.overlapPolicy !== "queue", () => { this.draft.overlapPolicy = "skip"; }))
+            .child(pill("sc-ov-queue", "等它结束再跑", this.draft.overlapPolicy === "queue", () => { this.draft.overlapPolicy = "queue"; })))))
       // Advanced: precheck + maxTurns
       .child(h_flex().flex_none().gap(8)
         .child(v_flex().flex_1().min_w(0).gap(3).child(label("前置条件 Shell（可选，非0则跳过本次）")).child(inputBox(this.edPrecheck)))
@@ -1192,15 +1300,13 @@ export default class SchedulerView extends View {
   }
 
   runsPane(t, isWide) {
-    const job = this.jobs.find((j) => j.id === this.selectedId) || this.jobs[0];
+    const job = this.jobs.find((j) => j.id === this.selectedId) || this.firstJob();
     if (!job) {
       return v_flex().flex_1().h_full().min_w(0).min_h(0).p(16).gap(8)
         .when(!this.error, (e) => e
           .child(div().text_size(13).font_semibold().child("暂无定时任务"))
           .child(div().text_size(12).text_color(t.muted).child("点击右上角「+ 新建」创建第一个定时任务。所有运行默认复用单一持久会话，不污染会话列表。")));
     }
-    const statusColor = (s) => s === "ok" ? t.ansi2 : (s === "error" || s === "timeout") ? t.ansi1 : t.muted;
-    const statusLabel = (s) => s === "ok" ? "● 成功" : s === "error" ? "● 失败" : s === "timeout" ? "● 超时" : s === "interrupted" ? "○ 中断" : s === "skipped_precheck" ? "○ 预检跳过" : s === "skipped_overlap" ? "○ 重叠跳过" : `○ ${s}`;
     const hasSessionOrTerm = Boolean(job.sessionId || job.liveTerminal);
     const actionBtns = h_flex().gap(5).items_center().flex_wrap()
       .child(h_flex().id("sc-rn-tog").flex_none().h(22).px(7).items_center().rounded(5).cursor_pointer().bg(job.enabled ? tint(t.ansi2, "22") : t.raised).text_size(11).text_color(job.enabled ? t.ansi2 : t.muted).hover((h) => h.bg(t.hover))
@@ -1232,6 +1338,8 @@ export default class SchedulerView extends View {
       .child(v_flex().flex_none().m(8).p(10).gap(4).rounded(8).border_1().border_color(t.border).bg(t.raised).shadow_xs()
         .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.muted).child(`调度: ${describeSchedule(job.schedule)}  ·  目录: ${job.cwd || "~"}${job.model ? `  ·  模型: ${job.model}` : ""}${job.reasoningEffort ? `  ·  推理: ${job.reasoningEffort}` : ""}`))
         .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.dim).child(`绑定会话: ${job.sessionId || job.liveTerminal || "尚未创建"}  ·  轮数: ${job.turnsInSession || 0}  ·  累计: ${job.runCount || 0} 次`))
+        .when(job.needsOk, (e) => e.child(div().w_full().min_w(0).text_size(11).text_color(t.blocked)
+          .child("Agent 建或改的任务，会不经询问直接执行。点「编辑」看过内容，再点「已暂停」开启。")))
         .when((job.nextRuns || []).length > 0, (e) => e.child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.accent)
           .child(`下次触发: ${job.nextRuns.slice(0, 3).map(formatRunTime).join("  ·  ")}`))))
       // Runs list
@@ -1246,16 +1354,20 @@ export default class SchedulerView extends View {
                 for (let i = range.start; i < Math.min(this.runs.length, range.end); i++) {
                   const r = this.runs[i];
                   out.push(v_flex().w_full().min_w(0).h(RUN_ROW_H).flex_none().px(12).py(6).gap(3).border_b(1).border_color(t.border)
+                    .when(Boolean(r.output), (e) => e.cursor_pointer().hover((h) => h.bg(t.hover)))
                     .child(h_flex().gap(8).items_center()
-                      .child(div().flex_none().text_size(11).font_semibold().text_color(statusColor(r.status)).child(statusLabel(r.status)))
+                      .child(div().flex_none().text_size(11).font_semibold().text_color(t[RUN_STATUS[r.status]?.color] ?? t.muted).child(`${r.status === "ok" || RUN_STATUS[r.status]?.bad ? "●" : "○"} ${RUN_STATUS[r.status]?.label ?? r.status}`))
                       .child(div().flex_none().text_size(10.5).text_color(t.muted).child(formatRunTime(r.ts)))
                       .child(div().flex_none().text_size(10).text_color(t.dim).child(`${((r.durationMs || 0) / 1000).toFixed(1)}s`))
                       .when(r.manual, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.dim).child("手动")))
-                      .when(Boolean(r.sessionId), (e) => e.child(div().flex_none().text_size(10).text_color(t.accent).child(`#${r.sessionId.slice(0, 8)}`))))
+                      .when(Boolean(r.sessionId), (e) => e.child(div().flex_none().text_size(10).text_color(t.accent).child(`#${r.sessionId.slice(0, 8)}`)))
+                      .child(div().flex_1())
+                      .when(Boolean(r.output), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child("完整输出 ↗"))))
                     .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.foreground).child(r.summary || "(无输出)")));
                 }
                 return out;
-              }).track_scroll(this.runsScroll).size_full()))
+              }).track_scroll(this.runsScroll).size_full()
+                .on_item_click((id) => { const r = this.runs.find((r, i) => `${r.ts}-${i}` === id); if (r?.output) openFile(r.output); })))
             .child(scrollLane("sc-runs-vlist")));
   }
 
@@ -1354,8 +1466,9 @@ export default class SchedulerView extends View {
                 return out;
               }).track_scroll(this.listScroll).size_full().on_item_click((id, cx) => this.loadRuns(id, cx))))
             .child(scrollLane("sc-jobs-vlist")))
-      .when(activeCount > 0 && !laOn, (e) => e.child(div().flex_none().px(10).py(5).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim)
-        .child("电脑重启后，要先打开 Herdr，任务才会执行")))
+      .when(this.watches.length > 0 || this.damagedWatches?.length > 0, (e) => e.child(this.watchList(t)))
+      .when((activeCount > 0 || this.watches.some((w) => w.on)) && !laOn, (e) => e.child(div().flex_none().px(10).py(5).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim)
+        .child(`电脑重启后，要先打开 Herdr，${activeCount ? "任务才会执行" : "才会接着盯"}`)))
       .when(isWide, (e) => e.child(div().id("sc-left-split").absolute().top(0).bottom(0).right(-4).w(7).cursor_col_resize()
         .hover((s) => s.bg(tint(t.accent, "35")))
         .on_mouse_down("left", (ev, cx) => {

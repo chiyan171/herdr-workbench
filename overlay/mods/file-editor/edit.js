@@ -379,6 +379,14 @@ export function position(text, at) {
 }
 
 
+// The whole lines a selection touches: { first, last, text }. A cursor is its line, and a selection
+// that ends before the first character of a line leaves that line out.
+export function wholeLines(text, { start, end }) {
+  if (end > start && text[end - 1] === "\n") end--;
+  const from = start ? text.lastIndexOf("\n", start - 1) + 1 : 0, to = text.indexOf("\n", end);
+  return { first: position(text, start).line, last: position(text, end).line, text: text.slice(from, to < 0 ? text.length : to) };
+}
+
 // Only colliding basenames need a parent in the strip. Identical paths on two
 // machines get their machine label as well.
 export function tabLabels(docs) {
