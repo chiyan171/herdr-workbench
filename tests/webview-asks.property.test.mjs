@@ -518,7 +518,11 @@ async function onScreen(id = "a") {
   clearInterval(beat);
   beat = setInterval(() => host(`/state?tabId=${id}`).catch(() => {}), 2000); // as the tab does
 }
-async function pressLater(button) { await sleep(800); assert.deepEqual(await press(button), { ok: true }); } // a card takes no click right away
+/** A card takes no click right away, nor after it has moved. */
+async function pressLater(button) {
+  await until(`${button} to take a click`, async () => { const its = (await cards()).filter((c) => c.buttons.includes(button)); return its.length > 0 && its.every((c) => c.ready); });
+  assert.deepEqual(await press(button), { ok: true });
+}
 
 /** Herdr's own command, which makes a tab as the mod would. */
 function fakeHerdr() {
@@ -529,7 +533,7 @@ function fakeHerdr() {
     const st = JSON.parse(fs.readFileSync(state));
     if (fs.existsSync(${JSON.stringify(path.join(tmp, "no-tabs"))})) { console.error("no window"); process.exit(1); }
     fs.writeFileSync(${JSON.stringify(path.join(tmp, "asked"))}, JSON.stringify(args));
-    fetch("http://127.0.0.1:" + st.port + "/open", { method: "POST", headers: { "x-webview-token": st.token }, body: JSON.stringify({ tabId: "new" + Date.now(), visible: true, ...JSON.parse(args.at(-1)) }) }).then(() => {
+    fetch("http://127.0.0.1:" + st.port + "/open", { method: "POST", headers: { "x-webview-token": st.token }, body: JSON.stringify({ tabId: "new" + process.pid, visible: true, ...JSON.parse(args.at(-1)) }) }).then(() => {
       const at = process.env.HERDR_APP_HOME + "/data/web-viewer"; // the tab starts a host where there is none
       if (!fs.existsSync(at)) { fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(at + "/daemon.json", JSON.stringify(st)); }
     });`, { mode: 0o755 });
@@ -789,7 +793,7 @@ test("agent 3: two pages opened at once each wait for the person's word", { skip
   assert.match((await two[2]).out, /address: .*\/plain\?3\n/);
   await sleep(1200);
   assert.deepEqual([...new Set(hits.map((h) => h.split(" ")[1]))], ["127.0.0.1"]);
-  const ids = (await host("/health")).tabs.filter((id) => id.startsWith("new"));
+  const ids = await until("a tab for each", async () => { const all = (await host("/health")).tabs.filter((id) => id.startsWith("new")); return all.length === 3 && all; });
   for (const id of ids) {
     await onScreen(id);
     if (!(await cards()).some((c) => c.text.includes("想看"))) continue;
@@ -1173,7 +1177,9 @@ test("agent 19: only the person opens the file chooser, and 停止 also ends wha
   // A click that waits to see whether what changes beside its button is a clock.
   await show(`<div><span id=n>1</span> <button onclick="document.title = 'pressed'">Pay</button></div><button onclick="setTimeout(() => location.href = '${faraway}/plain?late', 1500)">Later</button><button onclick="setTimeout(() => location.reload(), 1500)">Again</button>`, "z");
   const two = await works("read");
-  await js("setInterval(() => { n.textContent = Number(n.textContent) + 1; }, 100); return 1");
+  // Before its first tick nothing has changed, and the click goes through at once.
+  const clock = async () => { await js("setInterval(() => { n.textContent = Number(n.textContent) + 1; }, 100); return 1"); await until("a tick", async () => Number(await val("n.textContent")) > 1); };
+  await clock();
   const waits = cli("click", refOf(two, "Pay"));
   await sleep(600);
   await press("停止");
@@ -1194,7 +1200,7 @@ test("agent 19: only the person opens the file chooser, and 停止 also ends wha
 
   // The tab goes while a command is under way.
   const three = await works("read");
-  await js("setInterval(() => { n.textContent = Number(n.textContent) + 1; }, 100); return 1");
+  await clock();
   const gone = cli("click", refOf(three, "Pay"));
   await sleep(600);
   await away(["z"]);

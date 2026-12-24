@@ -449,7 +449,7 @@ test("SR15: a run in a live terminal ends when the agent's turn does, and says h
 
   // The time limit holds for the turn, whether the agent still works, never began or can't be reached. It is not cut off.
   clock(t, "2027-03-01T10:00:00");
-  for (const [addr, status, line] of [["slow", "timeout", working], ["lost", "timeout", away], ["deaf", "error", turn("idle", 4)]]) {
+  for (const [addr, status, line, late] of [["slow", "timeout", working], ["lost", "timeout", away], ["deaf", "error", turn("idle", 4)], ["slept", "ok", away, turn("done")]]) {
     terminal(addr, AGENT);
     waits(addr, line);
     const { id } = await live(b, "go", { liveTerminal: addr, timeoutSec: 7200 });
@@ -457,6 +457,8 @@ test("SR15: a run in a live terminal ends when the agent's turn does, and says h
     await until("it waits", () => fs.existsSync(path.join(HC, `${addr}.waited`)));
     await sleep(600);
     assert.equal((await b.job(id)).running, true, addr);
+    // `late`: the turn ended while this computer slept, past the limit.
+    if (late) waits(addr, late);
     t.mock.timers.setTime(Date.now() + 3 * 3600000);
     await b.idle(id);
     assert.equal((await b.job(id)).lastStatus, status, addr);
