@@ -29,6 +29,7 @@ import {
   setAgentFold, setAllAgentFold, sortSpaceAgents, spaceRowsView, helperAddresses, shortAge, unfiledId, CLOSED_PAGE,
 } from "./space-agents.js";
 import { SpaceSessions, CLOSE_KEY, DELETE_KEY, OPEN_KEY } from "./space-sessions.js";
+import { SpacePrs } from "./space-prs.js";
 import {
   BATCH_CLOSE_KEY, BATCH_DELETE_KEY, BATCH_OPEN_KEY,
   closedSelId, groupSelectionState, liveSelId, pruneSelection, selectRange, summarizeSelection,
@@ -276,6 +277,7 @@ export default class Spaces extends View {
       }
     });
     this.sessions = new SpaceSessions();
+    this.prs = new SpacePrs(); // the pull request of each space's branch
     this.batchMode = false;
     this.selected = new Set();
     this.selectionAnchor = null;
@@ -326,6 +328,7 @@ export default class Spaces extends View {
     cx.timer.every(2000, (cx) => { if (window()?.visible) this.watchTunnels(cx); });
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => { if (window()?.visible) this.checkNew(cx); });
+    cx.timer.every(5000, (cx) => { if (!narrow()) this.prs.look(cx, Object.values(this.git), this.folded); });
   }
 
   // Says so when a tunnel to a machine's port drops (a lost connection, a sleep). One the person closed ends without a word.
@@ -1715,7 +1718,8 @@ export default class Spaces extends View {
   // and master/main go: nearly every space is on one. When the row is full, it
   // and the name both start from their text's width and give way in proportion.
   // Its tooltip (as sheet-side's) says it all: the repo, the branch and how far ahead and behind.
-  gitTail(g, tree, name, t, id) {
+  // `pr`: beside a pull request it has no least width, so that the buttons stay on the row.
+  gitTail(g, tree, name, t, id, pr) {
     const raw = g.branch ?? "detached";
     const fullName = name.toLowerCase();
     const emoji = EMOJI.exec(name)?.[0];
@@ -1732,7 +1736,8 @@ export default class Spaces extends View {
     const full = [`${names.repo(g.name)} \u00b7 ${names.branch(raw)}`, counts].filter(Boolean).join(" ");
     return h_flex()
       .flex_auto()
-      .min_w(where ? SIDE_MIN : 0)
+      .min_w(where && !pr ? SIDE_MIN : 0)
+      .when(pr, (el) => el.flex_shrink(100))
       .justify_end()
       .items_center()
       .text_size(11.5)
@@ -2522,6 +2527,7 @@ export default class Spaces extends View {
     // With dots, a leading emoji is the mark and leaves the name (as sheet-side).
     const emoji = !letters && !tree ? EMOJI.exec(label)?.[0] : null;
     const text = emoji ? label.slice(emoji.length).trimStart() : label;
+    const pr = this.prs.badge(g, t, w.id);
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -2593,8 +2599,9 @@ export default class Spaces extends View {
             .when(sessions > 0, el => el.child(this.sessionBadge(sessions, urgent, on, t)))))
           .when(!tree && !letters, el => el.child(this.dotMark(emoji, fill, sessions > 0 ? this.sessionBadge(sessions, urgent, on, t, "dot") : null)))
           .when(Boolean(tree) && sessions > 0, el => el.child(this.sessionBadge(sessions, urgent, on, t, "inline")))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().when(on || !agentsFolded, (el) => el.font_medium()).text_color(on ? t.foreground : t.muted).child(text))
-          .child(g ? this.gitTail(g, tree, w.name, t, w.id) : div().flex_1())
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().when(pr.length > 0, (el) => el.flex_shrink(100)).when(on || !agentsFolded, (el) => el.font_medium()).text_color(on ? t.foreground : t.muted).child(text))
+          .child(g ? this.gitTail(g, tree, w.name, t, w.id, pr.length > 0) : div().flex_1())
+          .children(pr)
           // A dev container's stacks have a button of their own, after the project's.
           .when(own.some((s) => !s.dev), el => el.child(this.stackButton(w, own.filter((s) => !s.dev), t, "stack")))
           .when(own.some((s) => s.dev), el => el.child(this.stackButton(w, own.filter((s) => s.dev), t, "dev")))

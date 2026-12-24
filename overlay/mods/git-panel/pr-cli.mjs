@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Makes a pull request, through gh or glab and the account of the Git panel.
+// Makes a pull request, through gh or glab and the account the Git panel has for the repository.
 // usage: node pr-cli.mjs <job.json>, which it deletes: { op, dir, bin, pr: { provider, repo, number }, … }
 //   look    { head: { branch, upstream }, to, base }   what a pull request from `pr.repo` can be, and the one there already is
 //   create  { head: { repo, branch }, base, title, body, draft, reviewers }   in `pr.repo`
@@ -32,12 +32,13 @@ const REPOSITORY = `query Repository($owner: String!, $name: String!) {
 }`;
 // { path, parent, defaultBranch, id, people }: `people` can be asked for a review. Null: the server did not say who.
 async function repository(path) {
+  const about = spec(path), get = (where) => api("GET", where, null, about);
   if (gitlab) {
-    const [p, me, people] = await Promise.all([api("GET", project(path)), api("GET", "user"),
-      api("GET", `${project(path)}/members/all?per_page=100`).then((all) => all.filter((m) => m.state === "active").map((m) => m.username), () => null)]);
+    const [p, me, people] = await Promise.all([get(project(path)), get("user"),
+      get(`${project(path)}/members/all?per_page=100`).then((all) => all.filter((m) => m.state === "active").map((m) => m.username), () => null)]);
     return { path: p.path_with_namespace, parent: p.forked_from_project?.path_with_namespace ?? null, defaultBranch: p.default_branch, id: p.id, people: people?.filter((name) => name !== me.username) ?? null };
   }
-  const [owner, name] = path.split("/"), { viewer, repository: r } = await graphql(REPOSITORY, { owner, name });
+  const [owner, name] = path.split("/"), { viewer, repository: r } = await graphql(REPOSITORY, { owner, name }, about);
   return { path: r.nameWithOwner, parent: r.parent?.nameWithOwner ?? null, defaultBranch: r.defaultBranchRef?.name ?? "", people: r.assignableUsers.nodes.map((u) => u.login).filter((login) => login !== viewer.login) };
 }
 
@@ -45,14 +46,15 @@ const shown = (p, path) => ({ number: p.iid ?? p.number, url: p.web_url ?? p.htm
 
 // The open one from `branch` of the repository `from` into `base` of `to`, or null.
 async function openOne({ from, branch, to, base }) {
+  const about = spec(to);
   if (gitlab) {
-    const list = await api("GET", `${project(to)}/merge_requests?state=opened&source_branch=${q(branch)}&target_branch=${q(base)}&per_page=100`);
+    const list = await api("GET", `${project(to)}/merge_requests?state=opened&source_branch=${q(branch)}&target_branch=${q(base)}&per_page=100`, null, about);
     if (!list.length) return null;
-    const source = same(from, to) ? null : (await api("GET", project(from))).id;
+    const source = same(from, to) ? null : (await api("GET", project(from), null, spec(from))).id;
     return list.find((m) => m.source_project_id === (source ?? m.target_project_id)) ?? null;
   }
   // The filter knows the owner of the branch, and not which of the owner's repositories it is in.
-  const list = await api("GET", `${project(to)}/pulls?state=open&head=${q(`${from.split("/")[0]}:${branch}`)}&base=${q(base)}&per_page=100`);
+  const list = await api("GET", `${project(to)}/pulls?state=open&head=${q(`${from.split("/")[0]}:${branch}`)}&base=${q(base)}&per_page=100`, null, about);
   return list.find((p) => same(p.head.repo?.full_name ?? "", from)) ?? null;
 }
 
@@ -61,7 +63,7 @@ async function look() {
   const to = same(target, from.path) ? from : await repository(target);
   const base = job.base || to.defaultBranch, { branch, upstream } = job.head;
   if (base !== to.defaultBranch) {
-    await api("GET", `${project(to.path)}/${gitlab ? "repository/" : ""}branches/${q(base)}`).catch((e) => { throw e.status === 404 ? new Trouble("refused", `${spec(to.path)} 没有分支 ${base}，改一下目标分支`) : e; });
+    await api("GET", `${project(to.path)}/${gitlab ? "repository/" : ""}branches/${q(base)}`, null, spec(to.path)).catch((e) => { throw e.status === 404 ? new Trouble("refused", `${spec(to.path)} 没有分支 ${base}，改一下目标分支`) : e; });
   }
   // A branch that was made from origin/main follows it. That is where it began, not where it goes.
   const goes = upstream && upstream !== base && upstream !== from.defaultBranch ? upstream : branch;

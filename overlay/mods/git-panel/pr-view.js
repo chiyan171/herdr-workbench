@@ -18,6 +18,8 @@ import { agentsFor, sendItemToAgent } from "./pr-agent.js";
 import { CreateForm } from "./pr-create.js";
 import { prWatch } from "./pr-watch.js";
 import { scrollLane } from "./scroll-lane.js";
+import { bindRows } from "./account-bind.js";
+import { accountOf } from "./forge-account.js";
 
 function webTabName(url) {
   try {
@@ -144,7 +146,7 @@ export class ForgeController {
   openCreate(ctx) {
     this.creating = true;
     this.configuring = false;
-    this.form.open(ctx, this.cfg?.defaultBase || "");
+    this.form.open(ctx, this.account(ctx)?.defaultBase || "");
   }
 
   // A pull request that was just made, or that was there already: the list shows its repository, and it is open.
@@ -184,6 +186,38 @@ export class ForgeController {
 
   effectiveRepo(ctx) {
     return this.repoTarget(ctx).repo;
+  }
+
+  // The account of the shown repository, once the config is there.
+  account(ctx) {
+    return this.cfg && accountOf(this.cfg, this.provider, this.effectiveRepo(ctx));
+  }
+
+  // What belongs to an account changes with it.
+  useAccount(ctx) {
+    const account = this.account(ctx);
+    if (!account || account.id === this.accountId) return;
+    if (this.accountId) this.me = "";
+    this.mergeMethod = account.defaultMergeMethod;
+    this.accountId = account.id;
+  }
+
+  // After the accounts changed: what the one of this repository sees, from its cache first.
+  showAs(ctx, cx, saved) {
+    this.cfg = saved[this.provider];
+    this.loadedKey = "";
+    this.selectedKey = null;
+    this.detail = null;
+    this.error = null;
+    this.useAccount(ctx);
+    this.me = this.account(ctx).username;
+    const cachedItems = forge.peekCached(forge.listCacheKey(this.provider, { on: ctx?.on, repo: this.effectiveRepo(ctx), state: this.state }));
+    const cachedRepos = forge.peekCached(forge.reposCacheKey(this.provider, { on: ctx?.on }));
+    this.items = Array.isArray(cachedItems) ? cachedItems : [];
+    this.repos = Array.isArray(cachedRepos) ? cachedRepos : [];
+    cx.notify();
+    this.load(ctx, cx, { force: false });
+    if (this.pickingRepo) this.loadRepos(ctx, cx, { force: false });
   }
 
   selectRepoScope(ctx, mode, repoSpec, cx, { explicit = false } = {}) {
@@ -339,24 +373,9 @@ export class ForgeController {
     if (this.cfg?.activeProfileId === profileId) { cx.notify(); return; }
     cx.spawn(async (cx) => {
       try {
-        const saved = await forge.switchForgeProfile(this.provider, profileId);
-        this.cfg = saved[this.provider];
-        this.mergeMethod = this.cfg.defaultMergeMethod || "merge";
-        this.loadedKey = "";
-        this.selectedKey = null;
-        this.detail = null;
-        this.error = null;
-        this.me = this.cfg.username || "";
-        // Instant <1ms paint from per-account SWR cache
-        const target = this.repoTarget(ctx);
-        const cachedItems = forge.peekCached(forge.listCacheKey(this.provider, { on: ctx?.on, repo: target.repo, state: this.state }));
-        const cachedRepos = forge.peekCached(forge.reposCacheKey(this.provider, { on: ctx?.on }));
-        this.items = Array.isArray(cachedItems) ? cachedItems : [];
-        this.repos = Array.isArray(cachedRepos) ? cachedRepos : [];
-        notify({ title: `已切换至 ${this.cfg.profiles?.find((p) => p.id === profileId)?.name || this.cfg.host || "账号"}`, level: "info", timeout: 1800 });
-        cx.notify();
-        this.load(ctx, cx, { force: false });
-        if (this.pickingRepo) this.loadRepos(ctx, cx, { force: false });
+        this.showAs(ctx, cx, await forge.switchForgeProfile(this.provider, profileId));
+        const fixed = this.account(ctx);
+        notify({ title: `已切换至 ${this.cfg.profiles?.find((p) => p.id === profileId)?.name || this.cfg.host || "账号"}`, body: fixed.boundBy ? `${fixed.boundBy} 固定用「${fixed.name}」，没有变` : "", level: "info", timeout: fixed.boundBy ? 4000 : 1800 });
       } catch (e) {
         notify({ title: "切换账号失败", body: String(e?.message ?? e), level: "error" });
       }
@@ -401,7 +420,8 @@ export class ForgeController {
         };
         const saved = await forge.saveForgeConfig({ ...full, [this.provider]: nextProv }, { preserveCache: true });
         this.cfg = saved[this.provider];
-        this.mergeMethod = this.cfg.defaultMergeMethod || "merge";
+        this.accountId = "";
+        this.useAccount(ctx);
         this.configuring = false;
         this.loadedKey = "";
         notify({ title: `已保存 ${this.provider === "gitlab" ? "GitLab" : "GitHub"} 配置`, level: "info", timeout: 2200 });
@@ -611,13 +631,14 @@ export class ForgeController {
       this.loadedKey = "";
       this.me = "";
     }
-    if (!this.cfgLoaded) {
+    if (!this.cfgLoaded || this.cfgEpoch !== forge.getConfigEpoch()) {
       this.cfgLoaded = true;
+      this.cfgEpoch = forge.getConfigEpoch();
       cx.spawn(async (cx) => {
         await cx.sleep(0);
         const full = await forge.loadForgeConfig(false);
         this.cfg = full[this.provider];
-        this.mergeMethod = this.cfg?.defaultMergeMethod || "merge";
+        this.useAccount(this.lastCtx ?? ctx);
         cx.notify();
       });
     }
@@ -663,6 +684,7 @@ export class ForgeController {
       return;
     }
     const repo = target.repo;
+    this.useAccount(ctx);
     const label = this.provider === "gitlab" ? "GitLab MR" : "GitHub PR";
     const startToken = this.ctxToken(ctx, repo);
     // Instant <1ms SWR paint from RAM/disk cache before network fetch!
@@ -682,7 +704,7 @@ export class ForgeController {
         }
       }
     }
-    const cachedMe = forge.peekCached(forge.meCacheKey(this.provider, { on: ctx.on }));
+    const cachedMe = forge.peekCached(forge.meCacheKey(this.provider, { on: ctx.on, repo }));
     if (cachedMe) this.me = cachedMe;
     const cachedRepos = forge.peekCached(forge.reposCacheKey(this.provider, { on: ctx.on }));
     if (Array.isArray(cachedRepos) && !this.repos.length) this.repos = cachedRepos;
@@ -698,7 +720,7 @@ export class ForgeController {
       const startCfgEp = forge.getConfigEpoch();
       cx.spawn(async (cx) => {
         if (fromRender) await cx.sleep(0);
-        const me = await forge.readMe(this.provider, { cwd: ctx.root, on: ctx.on, force }).catch(() => "");
+        const me = await forge.readMe(this.provider, { cwd: ctx.root, on: ctx.on, repo, force }).catch(() => "");
         if (this.meGen === mGen && forge.getConfigEpoch() === startCfgEp && me && me !== this.me) {
           this.me = me;
           cx.notify();
@@ -887,7 +909,7 @@ export class ForgeController {
     cx.spawn(async (cx) => {
       if (fromRender) await cx.sleep(0);
       try {
-        const res = await forge.downloadForgeAttachment(this.provider, att, { cwd: ctx?.root, on: ctx?.on });
+        const res = await forge.downloadForgeAttachment(this.provider, att, { repo: this.detail?.repo || this.effectiveRepo(ctx) });
         this.attachState.set(att.url, { status: "ready", ...res });
         if (openAfter) this.openLocalAttachment(att, res.localPath, cx);
       } catch (e) {
@@ -1050,8 +1072,8 @@ export class ForgeController {
       // Repo scope & picker bar (always visible: default = current repo, 1-click switch to All Repos or pick from my repos)
       .when(isGl || (Array.isArray(this.cfg?.profiles) && this.cfg.profiles.length > 1), (e) => {
         const profiles = Array.isArray(this.cfg?.profiles) ? this.cfg.profiles : [];
-        const activeProf = profiles.find((p) => p.id === this.cfg?.activeProfileId) || profiles[0] || this.cfg || {};
-        const profLabel = activeProf.name || activeProf.host || (isGl ? "未配置 GitLab" : "默认账号");
+        const activeProf = this.account(ctx) ?? {};
+        const profLabel = `${activeProf.name || activeProf.host || (isGl ? "未配置 GitLab" : "默认账号")}${activeProf.boundBy ? "（固定）" : ""}`;
         const profMeta = activeProf.username ? `@${activeProf.username}` : (activeProf.host || "");
         return e.child(h_flex().flex_none().h(26).px(8).gap(4).items_center().border_b(1).border_color(t.border).bg(tint(t.raised, "38"))
           .child(h_flex().id(`fg-${this.provider}-prof-pick`).flex_1().min_w(0).h(20).px(6).gap(4).items_center().rounded(5)
@@ -1086,6 +1108,7 @@ export class ForgeController {
                 .child(div().truncate().text_size(11).font_medium().text_color(t.foreground).child(p.name || p.host || "默认账号"))
                 .child(div().truncate().text_size(9.5).text_color(t.dim).child(`${p.host || "(未设域名)"}${p.username ? ` · @${p.username}` : ""}${p.token ? ` · ${maskForgeToken(p.token)}` : " · CLI登录态"}`)));
           }))
+          .children([bindRows(this, ctx, t)].filter(Boolean))
           .child(h_flex().id(`fg-${this.provider}-pf-mgr`).h(24).px(8).mt(2).gap(6).items_center().rounded(5).border_t(1).border_color(t.border).cursor_pointer()
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.openConfig(ctx, cx, { addNew: true }))
@@ -1471,7 +1494,7 @@ export class ForgeController {
           }))
         .child(scrollLane(`fg-sync-${this.provider}`));
     } else if (this.creating) {
-      this.form.show(ctx, this.cfg?.defaultBase || "");
+      this.form.show(ctx, this.account(ctx)?.defaultBase || "");
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14)
           .child(this.form.render(t, this, ctx, cx, { pill, actBtn })))

@@ -53,7 +53,7 @@ import { scanMarkdownBlocks } from "./markdown-images.mjs";
 import { closeMedia, closeMermaid, mediaFor, mermaidFor, prepareMedia, prepareMermaid, retryMedia, retryMermaid } from "./markdown-media.js";
 import { computeMermaidDisplaySize, hashMermaidDiagram, isDarkThemeColor } from "./mermaid-core.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { HOST_GAVE_UP, classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import { HOST_GAVE_UP, WIDTH_NAMES, classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 import {
   classifyWorkspaceDoc, computeDocInitialScale, computeEmbeddedHtmlRect, computeImageScale,
   computeMarkdownDiagramMaxWidth, computeMarkdownFrameWidth,
@@ -1744,9 +1744,7 @@ export default class FileEditor extends View {
                 }
                 if (job.doc && !reloadApplyFailed) {
                   job.doc.wvError = null;
-                  if (Number.isFinite(Number(res?.zoom)) && Number(res.zoom) > 0) {
-                    job.doc.wvZoom = Number(res.zoom);
-                  }
+                  this.takeWebViewLook(job.doc, res);
                 }
                 if (!(this.wvPendingSync && !this.wvPendingSync.visible)) {
                   this.wvLastTabId = stepOp.tabId;
@@ -1787,6 +1785,15 @@ export default class FileEditor extends View {
     });
   }
 
+  // How the page is shown, as the host says. True when that is news.
+  takeWebViewLook(d, res) {
+    const was = `${d.wvZoom} ${d.wvWidth} ${d.wvDark}`;
+    if (Number(res?.zoom) > 0) d.wvZoom = Number(res.zoom);
+    if (typeof res?.width === "string") d.wvWidth = res.width;
+    if (typeof res?.dark === "boolean") d.wvDark = res.dark;
+    return was !== `${d.wvZoom} ${d.wvWidth} ${d.wvDark}`;
+  }
+
   // Periodic 1.2s heartbeat (`GET /state?tabId=...`) keeps `herdr-webview.swift`'s 8.0s failsafe
   // alive while an embedded HTML tab is open and detects daemon restart/slot loss immediately.
   tickEmbeddedWebViewHeartbeat(cx) {
@@ -1815,12 +1822,8 @@ export default class FileEditor extends View {
         } else if (res && (res.desiredVisible === false || res.panelVisible === false || (typeof res.activeTabId === "string" && res.activeTabId !== tid))) {
           this.wvLastSig = "";
           this.scheduleEmbeddedWebViewSync(cx, false);
-        } else if (curDoc && curDoc.wvTabId === tid && Number.isFinite(Number(res?.zoom)) && Number(res.zoom) > 0) {
-          const z = Number(res.zoom);
-          if (Math.abs((curDoc.wvZoom || 1) - z) > 0.005) {
-            curDoc.wvZoom = z;
-            cx.notify();
-          }
+        } else if (curDoc && curDoc.wvTabId === tid && this.takeWebViewLook(curDoc, res)) {
+          cx.notify();
         }
       } catch {
         // Daemon likely exited/restarted; force re-sync on next tick so it auto-recovers
@@ -4139,7 +4142,7 @@ export default class FileEditor extends View {
       if (!d.wvTabId) return;
       cx.spawn(async (cx) => {
         const res = await wvAction(d.wvTabId, act, (ms) => cx.sleep(ms)).catch(() => null);
-        if (Number.isFinite(Number(res?.zoom)) && Number(res.zoom) > 0) d.wvZoom = Number(res.zoom);
+        this.takeWebViewLook(d, res);
         cx.notify();
       });
     };
@@ -4155,6 +4158,8 @@ export default class FileEditor extends View {
         .child(this.button(t, `fe-wv-zo-${k}`, "−", "缩小网页", (cx) => runWv("zoom-out", cx)))
         .child(this.button(t, `fe-wv-zr-${k}`, `${Math.round((d.wvZoom || 1) * 100)}%`, "重置缩放", (cx) => runWv("zoom-reset", cx)))
         .child(this.button(t, `fe-wv-zi-${k}`, "+", "放大网页", (cx) => runWv("zoom-in", cx)))
+        .child(this.button(t, `fe-wv-w-${k}`, WIDTH_NAMES[d.wvWidth] ?? "全宽", "网页宽度：全宽、手机、平板、桌面", (cx) => runWv("width", cx), { on: Boolean(d.wvWidth) }))
+        .child(this.button(t, `fe-wv-dk-${k}`, (d.wvDark ?? this.wvLastAppearance?.includes("dark")) ? "深色" : "浅色", "切换网页的深色和浅色", (cx) => runWv("scheme", cx)))
         .child(this.button(t, `fe-wv-ann-${k}`, "🎯 标注", "切换网页元素/截图标注工具条", (cx) => {
           if (!d.wvTabId) return;
           cx.spawn(async (cx) => {

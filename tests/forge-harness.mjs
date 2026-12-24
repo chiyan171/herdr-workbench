@@ -18,6 +18,7 @@ export const W = globalThis.__prReview = { shared: {}, props: {}, overlays: [], 
 W.reset = () => Object.assign(W, { shared: {}, props: {}, overlays: [], notes: [], panes: [], terminals: [], spaces: [], sent: [], ran: [], answer: null, loud: false });
 W.reset();
 
+globalThis.fetch = async (url) => { throw new Error(`a test asked the network for ${url}`); };
 export const gitEnv = { ...process.env, LC_ALL: "C", GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" };
 W.exec = (cmd, args, opts = {}) => {
   W.ran.push([cmd, args, opts]);

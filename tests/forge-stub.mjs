@@ -296,7 +296,8 @@ for (let i = 1; i < argv.length; i++) {
 if (host !== (gitlab ? "gitlab.com" : "github.com")) dies(`none of the known hosts: ${host}`);
 if (input !== null && !json) dies("HTTP 415");
 const name = `${method} ${where}`, what = input && JSON.parse(input);
-S.log.push({ name, body: what?.query ? /^\s*\w+ (\w+)/.exec(what.query)[1] : what });
+const token = process.env[gitlab ? "GITLAB_TOKEN" : "GH_TOKEN"];
+S.log.push({ name, body: what?.query ? /^\s*\w+ (\w+)/.exec(what.query)[1] : what, ...(what?.variables?.owner && { of: `${what.variables.owner}/${what.variables.name}` }), ...(token && { token }) });
 const fault = S.faults?.find((f) => f.times > 0 && new RegExp(f.match).test(typeof S.log.at(-1).body === "string" ? `${name} ${S.log.at(-1).body}` : name));
 if (S.blind) { save(); dies(`Post "https://api.${host}/": EOF`); }
 if (fault) { fault.times--; S.blind = Boolean(fault.blind); }

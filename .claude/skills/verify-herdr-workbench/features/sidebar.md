@@ -6,6 +6,7 @@ Spaces and folders are on the left, tabs on top, panes in the middle. Closing th
 
 - `side-spaces` lists spaces by machine.
 - `side-folders` keeps spaces in folders.
+- `side-pr` shows the pull request of a space's branch, its checks and whether it is a draft, merged or closed.
 - `tab-safe-close` asks before a busy or drafting agent is closed, and keeps the space.
 - `tab-new-menu` starts a terminal or an agent.
 - `pane-restart` restarts an agent in its own pane.
@@ -25,6 +26,12 @@ Preconditions:
 - **Busy agent.** `node $V do mod.open '{"name":"workbench-new-menu"}'`, wait 1.5 s, `node $V key 1`, wait 2 s, `node $V type "long task"`, `node $V key enter`, at once `node $V key cmd-w`. `node $V see "关闭标签页"`. `node $V key enter` keeps the agent.
 - **Draft.** Wait 7 s, `node $V type "draft"`, `node $V key cmd-w`. The question says that text was not sent. `node $V key escape`.
 - **New folder.** `node $V do spaces-sidebar.new-folder`, wait 1 s, `node $V type "Folder A"`, `node $V key enter`, `node $V see "Folder A"`. After `node $V restart` it is still there.
+- **Pull requests.** Set up the stubs of [pull-requests.md](pull-requests.md) before the first space, and accounts with a `proxy`. Make a repository `$H/w/api` with `origin` `https://github.com/acme/api.git` and worktrees on the branches `feat`, `pr-7` and `none`, and in `$W/forge.json`
+  `{"repos":{"acme/api":{"7":{"checks":[{"name":"t","id":1,"state":"running"}]},"12":{"head":"feat","draft":true,"checks":[{"name":"t","id":1,"state":"fail"}]}}}}`
+  `space.new` for each folder. Within 15 s the rows say `#12 草稿 ✕` and `#7 ●`; the row of `none` is as without this. `$W/forge.log` has one line for all of them: `query acme/api(feat,none,7)`. `"state":"merged"` or `"closed"` with `"shas":["<tip of the branch>"]` says `已合并` or `已关闭`.
+  - `"mode":"net"` (or `auth`, `limit`): at the next round, at most 4 minutes later while a check runs, the numbers are gone, without a toast. The names have their room again.
+  - A space on the test SSH machine shows its number too. The machine only reads its git; `gh` runs here.
+  - A click opens the page in the person's own browser: `open` is replaced, `cx.open_url` is not. So don't click one with the shipped mod. To drive it, change that one call in `$H/.config/herdr-app/mods/spaces-sidebar/space-prs.js` to write the address to a file. The space that is open stays open.
 - **No space.** Close each space with `node $V do space.close '{"id":"<id>","confirmed":true}'`, `node $V see "No space open"`. `node $V key cmd-t` makes a space.
 - **Names.** `node $V do tab.rename '{"id":"<id>","name":"长名字🎉"}'`, `node $V restart`. The name and the tab order are kept.
 - **Add a machine.** `node $V do mod.open '{"name":"machine-add-isolated"}'`, wait 2 s, `node $V type "nobody@wbv-no-such-host.invalid"`, `node $V key enter`, `node $V see "cannot reach"`. Nothing is added.

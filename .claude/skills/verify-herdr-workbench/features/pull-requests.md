@@ -5,6 +5,7 @@ The Git tab lists the GitHub pull requests and GitLab merge requests of the repo
 ## Sub-features
 
 - `pr-list` lists what is open, with the first one shown beside it.
+- `pr-account` fixes an account to a repository or to its owner, so that nobody switches it by hand.
 - `pr-errors` says what is wrong when the CLI is offline, signed out or answers nonsense.
 - `pr-act` comments, approves, merges and closes.
 - `pr-create` opens a pull request from the current branch.
@@ -28,7 +29,10 @@ echo '{"prs":{"7":{"checks":[{"name":"test","id":22,"state":"running"}]},"8":{}}
 git -C $D remote add origin https://github.com/o/r.git
 ```
 
-- **List.** `node $V key ctrl-cmd-g`, `node $V see "GitHub PR" 15`, `node $V click "GitHub PR"`, `node $V see "Change 7" 15`. `$W/forge.log` has a `gh pr list … --repo o/r` and a `gh pr view 7`. The click is **Not driven yet**. With the screen locked, the dock can be opened on the same list: `mkdir -p $H/.config/herdr-app/data/git-panel`, `echo '{"sidebarTab":"forge"}' > $H/.config/herdr-app/data/git-panel/store.json`, `node $V restart`, `node $V key cmd-shift-g`, wait five seconds, `node $V shot pr-list` twice and read the second one.
+- **List.** `node $V key ctrl-cmd-g`, `node $V see "GitHub PR" 15`, `node $V click "GitHub PR"`, `node $V see "Change 7" 15`. `$W/forge.log` has a `gh pr list … --repo o/r` and a `gh pr view 7`. With the screen locked, the dock can be opened on the same list: `mkdir -p $H/.config/herdr-app/data/git-panel`, `echo '{"sidebarTab":"forge"}' > $H/.config/herdr-app/data/git-panel/store.json`, `node $V restart`, `node $V key cmd-shift-g`, wait five seconds, `node $V shot pr-list` twice and read the second one.
+- **Accounts.** Put two in `$H/.config/herdr-app/data/git-panel/forge-config.json` before the panel opens, each with a `proxy`: without one the panel asks GitHub over https itself, past the stub.
+  `{"github":{"activeProfileId":"me","profiles":[{"id":"me","name":"个人","host":"github.com","token":"tok-me","proxy":"http://127.0.0.1:9"},{"id":"work","name":"公司","host":"github.com","token":"tok-work","proxy":"http://127.0.0.1:9"}]}}`
+  Click the account (`个人`) over the list: under the accounts stand `仓库 <name>` and `所有者 <name>`, each with a button for every account of that server. Click `公司` beside the owner. It says `公司（固定）`, the config has `"bindings":{"github.com/<owner>":"work"}`, and the next lines of `$W/forge.log` begin with `gh tok-work`. A second click takes it back.
 - **Errors.** Put `"mode":"net"` (or `auth`, `limit`) in `$W/forge.json`, delete `$H/.config/herdr-app/data/git-panel/forge-cache.json`, `node $V restart`. Within fifteen seconds the list says `GitHub 连接/读取异常`, the reason, `重试` and `打开配置`.
 - **Comment and review.** On GitHub `✓ Approve` was driven: with text the log has `pr review 7 --approve --body …`. The rest is **Not driven yet.** Select #8, type in `输入评论或评审意见…`, click `发表评论`. The log has `pr comment 8 --body …`. With mode `net` the text stays. On GitLab `✓ Approve` logs `mr approve` and then `mr note` with the text. When only the note fails, the toast says `已批准，但评论没有发出` and the text stays.
 - **To an agent.** Open the stub agent in `$D` and in a second repository with another `origin`, and look at the pull request of `$D` from either. `🤖 交 Agent Review` and `🤖 交 Agent 修 CI` type only into the agent of `$D`: `node $V hc read <terminal>` shows the prompt, the other terminal stays empty. With a second agent in a worktree of `$D` a card asks `发给哪个 Agent？`, and nothing is typed before the choice. With none, the toast says to open one in this repository. An agent in a folder of the same name on an SSH machine gets it only from the panel of that machine. For the CI button a check in `$W/forge.json` needs `"state":"fail"`; `"log"` is what its job printed. All were driven with clicks. The card can take five seconds to open.
@@ -76,6 +80,7 @@ git -C $D remote add origin https://github.com/o/r.git
 ## Gotchas
 
 - The mod looks for `gh` in `/opt/homebrew/bin`, `/usr/local/bin`, `$H/.local/bin` and `$H/.cargo/bin` before the path. A real one in the first two wins over the stub: check `$W/forge.log` before you trust a screen, and never go on without a line in it.
+- A token is never in the arguments of a program: `env-run.mjs` takes it from a file that is gone at once, and an SSH machine gets it over stdin. `account-env.mjs` is the same rule for programs without the panel.
 - The list is cached on disk for a while in `forge-cache.json`. Delete it before you change what the stub answers.
 - The first seconds show `正在加载 PR 列表…`, also when the CLI fails at once.
 - A pull request goes to an agent whose folder has the pull request's repository among its git remotes, on the machine of the panel. The remotes are read at the click, and a shell never counts.

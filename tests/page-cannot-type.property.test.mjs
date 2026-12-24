@@ -329,7 +329,7 @@ test("terminal-browser: a page cannot send, the person's click does", { skip: NO
   forget(); reports = [];
   const chrome = await openChrome("chrome", `${base}/late`);
   try {
-    const { connect, click } = chrome;
+    const { connect, click, boxOf } = chrome;
     // The daemon of an older Workbench put the bridge into the page itself, and it stays there until the page is loaded again.
     const older = await connect();
     await until("the page to load", async () => (await older.cdp("Runtime.evaluate", { expression: "location.href + document.readyState" })).result.value === `${base}/latecomplete`);
@@ -361,6 +361,13 @@ test("terminal-browser: a page cannot send, the person's click does", { skip: NO
     assert.ok(text.includes("- 组件线索: `HeroBanner`"), "the React name is still found");
     assert.ok(!text.includes("FORGED COMMENT"), "a page cannot write the person's comment");
     assert.doesNotMatch(text, /[^\P{Cc}\n\t]/u);
+
+    forget();
+    await click(cdp, (_n, attrs) => attrs.includes("data-view history"));
+    await until("the list", () => boxOf(cdp, (_n, attrs) => attrs === "class btn sm primary"));
+    await click(cdp, (_n, attrs) => attrs === "class btn sm primary");
+    await until("it to be sent again", () => sent().length);
+    assert.ok(await boxOf(cdp, (_n, attrs) => attrs === "class status"), "what became of it is on the screen");
   } finally { await chrome.close(); }
 });
 

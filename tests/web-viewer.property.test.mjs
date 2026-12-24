@@ -334,7 +334,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     "setShared", "settings", "shared", "spaces", "theme", "app", "readFile", "unlink",
     "TOOLBAR_HEIGHT", "estimateStageRect", "normalizeWebInput", "rectSignature", "resolveOwnPane",
     "shouldResyncFromDaemonState", "shouldRetryWebViewDaemonError", "shouldShowLiveWebView", "shouldSkipWebSync", "webTabLabel",
-    "HOST_GAVE_UP", "countHostStart", "resolveExternalOpenCommand", "resolveRevealInFinderCommand", "revealInFinderLabel",
+    "HOST_GAVE_UP", "WIDTH_NAMES", "countHostStart", "resolveExternalOpenCommand", "resolveRevealInFinderCommand", "revealInFinderLabel",
     transformed,
   );
   let inRender = false;
@@ -351,7 +351,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     () => ({ visible: true, platform: "macos" }), async () => { throw new Error("ENOENT"); }, async () => {},
     coreMod.TOOLBAR_HEIGHT, coreMod.estimateStageRect, coreMod.normalizeWebInput, coreMod.rectSignature, coreMod.resolveOwnPane,
     coreMod.shouldResyncFromDaemonState, coreMod.shouldRetryWebViewDaemonError, coreMod.shouldShowLiveWebView, coreMod.shouldSkipWebSync, coreMod.webTabLabel,
-    routerMod.HOST_GAVE_UP, routerMod.countHostStart, routerMod.resolveExternalOpenCommand, routerMod.resolveRevealInFinderCommand, routerMod.revealInFinderLabel,
+    routerMod.HOST_GAVE_UP, routerMod.WIDTH_NAMES, routerMod.countHostStart, routerMod.resolveExternalOpenCommand, routerMod.resolveRevealInFinderCommand, routerMod.revealInFinderLabel,
   );
   const prevWin = globalThis.window;
   globalThis.window = { viewport_size: () => ({ width: 1440, height: 900 }), appearance: () => "light" };

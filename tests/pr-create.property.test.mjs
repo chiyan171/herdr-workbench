@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { cx, find, click, ForgeController, gitEnv, kept, posix, says, settle, tmp, W } from "./forge-harness.mjs";
 
-const { readRemotes } = await import("../overlay/mods/git-panel/forge-cli.js");
+const { readRemotes, saveForgeConfig } = await import("../overlay/mods/git-panel/forge-cli.js");
 const theme = new Proxy({}, { get: () => "#808080" });
 W.programs = ["env", "sh", ...["gh", "glab"].map((n) => path.join(tmp, "bin", n))];
 
@@ -148,6 +148,22 @@ for (const provider of ["github", "gitlab"]) {
     assert.deepEqual(own.read().pulls.map((p) => [p.repo, p.from]), [["me/r", "me/r"]]);
   });
 }
+
+for (const provider of ["github", "gitlab"]) test(`${provider}: each repository is asked as the account fixed to it, and the pull request is made by the one of its repository`, posix, async () => {
+  const host = provider === "gitlab" ? "gitlab.com" : "github.com", proxy = "http://127.0.0.1:9"; // with a proxy the panel goes through gh
+  const w = await world(provider, { repos: ["o/r", "me/r"], remotes: { origin: "me/r" }, more: { "me/r": { parent: "o/r" } } });
+  await saveForgeConfig({ [provider]: { activeProfileId: "me", profiles: [{ id: "me", host, token: "tok-me", proxy }, { id: "work", host, token: "tok-work", proxy, defaultBase: "main" }], bindings: { [`${host}/o`]: "work" } } });
+  try {
+    await w.open(); await w.submit(); await w.yes();
+    assert.deepEqual(w.read().pulls.map((p) => [p.repo, p.from]), [["o/r", "me/r"]]);
+    const calls = w.read().log, wrong = calls.filter(({ name, of = decodeURIComponent(name), token, body }) => {
+      const about = body?.target_project_id ? "o/r" : /\b(o|me)\/r\b/.exec(of)?.[0];
+      return about && token !== (about === "o/r" ? "tok-work" : "tok-me");
+    });
+    assert.deepEqual(wrong, []);
+    assert.deepEqual([...new Set(calls.map((c) => c.token))].sort(), ["tok-me", "tok-work"], "both were asked");
+  } finally { await saveForgeConfig({}); }
+});
 
 test("two repositories of one owner are told apart", posix, async () => {
   const w = await world("github", { repos: ["o/r", "o/copy"], remotes: { origin: "o/copy", upstream: "o/r" }, more: { "o/copy": { parent: "o/r" } } });
