@@ -16,6 +16,8 @@ import {
 } from "./core.js";
 import { resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
+// DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
+const HOST_VERSION = 2;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -46,7 +48,7 @@ function fetchWithTimeout(url, init = {}, ms = 4000, sleepFn = null) {
 async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
-    if (st?.v !== 1 || !st.port || !st.token) return null;
+    if (st?.v !== HOST_VERSION || !st.port || !st.token) return null;
     const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } }, 600, sleepFn);
     return r.ok ? st : null;
   } catch { return null; }
@@ -64,12 +66,12 @@ async function ensureDaemon(sleepFn, forceRefresh = false) {
   if (!forceRefresh) {
     if (cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
     const sh = shared("web.daemon");
-    if (sh?.port && sh?.token) { cachedDaemon = sh; return sh; }
+    if (sh?.v === HOST_VERSION && sh.port && sh.token) { cachedDaemon = sh; return sh; }
   }
   const live = await readLiveDaemon(sleepFn);
   if (live) {
     cachedDaemon = live;
-    try { setShared("web.daemon", { port: live.port, token: live.token }); } catch {}
+    try { setShared("web.daemon", { v: live.v, port: live.port, token: live.token }); } catch {}
     return live;
   }
   if (!bootPromise) {
@@ -107,7 +109,7 @@ if [ ! -x "$1" ] || [ "$2" -nt "$1" ]; then
 fi
 [ -x "$1" ] || exit 1
 nohup "$1" "$4" "$3" </dev/null >/dev/null 2>&1 &`;
-      const r = await exec("sh", ["-c", bootSh, "wv-boot", bin, src, root, sf, recRoot], { timeout: 25000 });
+      const r = await exec("sh", ["-c", bootSh, "wv-boot", bin, src, root, sf, recRoot], { timeout: 60000 });
       if (r.code !== 0) {
         throw new Error(r.stderr?.includes("swiftc_missing") ? "未检测到 Xcode Command Line Tools (swiftc)" : (r.stderr || "启动原生 WebView 引擎失败"));
       }
@@ -115,7 +117,7 @@ nohup "$1" "$4" "$3" </dev/null >/dev/null 2>&1 &`;
         const ok = await readLiveDaemon(sleepFn);
         if (ok) {
           cachedDaemon = ok;
-          try { setShared("web.daemon", { port: ok.port, token: ok.token }); } catch {}
+          try { setShared("web.daemon", { v: ok.v, port: ok.port, token: ok.token }); } catch {}
           return ok;
         }
         if (sleepFn) { try { await sleepFn(20); } catch { break; } }
@@ -218,6 +220,7 @@ export default class WebViewer extends View {
           else if (cmd === "forward") this.sendAction("forward", cx);
           else if (cmd === "reload") this.sendAction("reload", cx);
           else if (cmd === "focus") { this.handle.focus(); this.sendAction("focus", cx); }
+          else if (cmd === "find") this.sendAction("find", cx);
           else if (cmd === "annotate") this.toggleAnnotate(cx);
           else if (cmd === "zoom-in") this.sendAction("zoom-in", cx);
           else if (cmd === "zoom-out") this.sendAction("zoom-out", cx);

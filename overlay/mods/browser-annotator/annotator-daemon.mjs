@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Persistent Herdr Browser Annotator Daemon:
 // - Discovers live terminal-browser CDP tabs via node:sqlite (readOnly)
-// - Injects Shadow-DOM Element Picker + Screenshot Canvas Annotator via CDP Runtime.addBinding (bypasses CSP/CORS)
+// - Injects Shadow-DOM Element Picker + Screenshot Canvas Annotator via CDP Runtime.addBinding (the page keeps its CSP)
 // - Captures HiDPI PNGs, prunes old captures (>100), and dispatches structured fix prompts to Herdr Agents via hc send/put
 
 import http from "node:http";
@@ -9,15 +9,16 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
-  buildFixPrompt, discoverDbRoots, normalizeAnnotation, normalizeWebPrefs, parseAgentTerminals,
+  buildFixPrompt, discoverDbRoots, normalizeAnnotation, normalizeWebPrefs, parseAgentTerminals, pasteSafe, screenshotInPrompt,
 } from "./annotator-core.js";
 import { CHILD_FRAME_PICKER_SCRIPT, COMPONENT_NAME_SCRIPT, OVERLAY_SCRIPT, OVERLAY_VERSION } from "./annotator-overlay.js";
 
 const HOME = os.homedir();
-const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_BODY_BYTES = 64 * 1024 * 1024; // a full-screen Retina picture can pass 16 MB as base64
+const DAEMON_VERSION = 2; // whoever asks this daemon replaces one that says another number; 2 has /resend
 const MAX_CAPTURES = 100;
 const MAX_HISTORY = 100;
 const LAUNCHAGENT_LABEL = "dev.herdr.workbench.annotator";
@@ -31,7 +32,6 @@ export function buildCompatPatchScript(prefs = {}) {
   const clean = normalizeWebPrefs(prefs);
   return `(() => {
     const cfg = ${JSON.stringify(clean)};
-    const STYLE_ID = "__herdr-tb-compat-style";
     const ATTR = "data-herdr-custom-select";
     function markCustomSelects(enabled) {
       const list = document.getElementsByTagName ? document.getElementsByTagName("select") : document.querySelectorAll("select");
@@ -62,17 +62,13 @@ export function buildCompatPatchScript(prefs = {}) {
       if (zoomVal) {
         css += "html { zoom: " + zoomVal + "; }\\n";
       }
-      let st = document.getElementById(STYLE_ID);
-      if (css) {
-        if (!st) {
-          st = document.createElement("style");
-          st.id = STYLE_ID;
-          (document.head || document.documentElement).appendChild(st);
-        }
-        if (st.textContent !== css) st.textContent = css;
-      } else if (st) {
-        st.remove();
+      // Not a <style>: a page's CSP blocks those.
+      let sheet = window.__herdrTbCompatSheet;
+      if (!sheet) {
+        sheet = window.__herdrTbCompatSheet = new CSSStyleSheet();
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
       }
+      sheet.replaceSync(css);
       markCustomSelects(c.layoutFix !== false);
     }
     window.__herdrTbCompatApply = apply;
@@ -251,24 +247,30 @@ function saveBase64Png(capturesDir, base64OrDataUrl) {
   return file;
 }
 
-function dispatchToAgent(terminal, prompt, screenshotPath) {
+// Not spawnSync: a send can take 10 s, and whoever asks after this daemon meanwhile would take it for dead and replace it.
+const runTool = (file, args, timeout) => new Promise((resolve) => {
+  execFile(file, args, { encoding: "utf8", env: CHILD_ENV, timeout, windowsHide: true }, (error, stdout, stderr) => {
+    resolve({ ok: !error, stdout, said: (stderr || stdout).trim() || `${path.basename(file)} ${error?.signal ?? error?.code}` });
+  });
+});
+
+async function dispatchToAgent(terminal, prompt, screenshotPath) {
   const tm = String(terminal ?? "").trim();
   if (!tm) throw new Error("未选择目标 Agent 终端");
   let finalScreenshot = screenshotPath;
   if (tm.includes("/") && screenshotPath && fs.existsSync(screenshotPath)) {
-    const putRes = spawnSync("hc", ["put", tm, screenshotPath], { encoding: "utf8", env: CHILD_ENV, timeout: 15000 });
-    if (putRes.status === 0 && putRes.stdout.trim()) {
-      finalScreenshot = putRes.stdout.trim().split(/\r?\n/).pop().trim();
-    }
+    const put = await runTool("hc", ["put", tm, screenshotPath], 15000);
+    finalScreenshot = put.stdout.trim().split(/\r?\n/).pop().trim();
+    if (!put.ok || !finalScreenshot) throw new Error(`没有发送。截图传不到 ${tm} 所在的机器，请检查连接后重试：${put.said}`);
   }
   const finalPrompt = finalScreenshot && finalScreenshot !== screenshotPath
     ? prompt.replace(screenshotPath, finalScreenshot)
     : prompt;
   // A shell would run the prompt line by line, page text included. agent-send.mjs looks who is there: `herdr-app ls` still
   // calls a terminal by the name of an agent that has quit.
-  const r = spawnSync(process.execPath, [fileURLToPath(new URL("agent-send.mjs", import.meta.url)), "hc", "10000", "idle,done,working", tm, finalPrompt], { encoding: "utf8", env: CHILD_ENV, timeout: 20000, windowsHide: true });
-  if (r.status === 0) return { terminal: tm, screenshotPath: finalScreenshot };
-  const said = (r.stderr || r.stdout || `hc send failed (${r.status})`).trim();
+  const r = await runTool(process.execPath, [fileURLToPath(new URL("agent-send.mjs", import.meta.url)), "hc", "10000", "idle,done,working", tm, finalPrompt], 20000);
+  if (r.ok) return { terminal: tm, screenshotPath: finalScreenshot };
+  const { said } = r;
   if (said.includes("status_mismatch")) throw new Error(`没有发送。终端 ${tm} 里没有正在运行的 Agent，或它在等确认`);
   if (said.includes("agent_left")) throw new Error(`终端 ${tm} 里的 Agent 在发送时退出了，请先看它有没有收到`);
   throw new Error(said);
@@ -381,7 +383,21 @@ export async function createAnnotatorDaemon({
     } catch { return []; }
   }
 
-  function handleSubmit(body, { skipDispatch = false } = {}) {
+  function remember(rec) {
+    const saved = { ...rec, id: `ann_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`, ts: Date.now() };
+    appendHistory(saved);
+    return saved;
+  }
+
+  let sending = Promise.resolve();
+  // One at a time: two texts pasted into one terminal at once would mix.
+  function sendToAgent(terminal, prompt, screenshotPath) {
+    const sent = sending.then(() => dispatchToAgent(terminal, prompt, screenshotPath));
+    sending = sent.catch(() => {});
+    return sent;
+  }
+
+  async function handleSubmit(body, { skipDispatch = false } = {}) {
     const annotations = (Array.isArray(body.annotations) ? body.annotations : []).map((a, i) => normalizeAnnotation(a, i));
     const screenshotPath = body.screenshotBase64 ? saveBase64Png(capturesDir, body.screenshotBase64) : String(body.screenshotPath || "");
     const localPath = String(body.url || "").startsWith("file://")
@@ -396,10 +412,8 @@ export async function createAnnotatorDaemon({
       annotations,
       globalNote: String(body.globalNote || ""),
     });
-    const dispatched = skipDispatch ? null : dispatchToAgent(body.terminal, prompt, screenshotPath);
-    const rec = {
-      id: `ann_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`,
-      ts: Date.now(),
+    const dispatched = skipDispatch ? null : await sendToAgent(body.terminal, prompt, screenshotPath);
+    return remember({
       url: String(body.url || ""),
       title: String(body.title || ""),
       screenshotPath: dispatched?.screenshotPath || screenshotPath,
@@ -407,9 +421,15 @@ export async function createAnnotatorDaemon({
       terminal: dispatched?.terminal || String(body.terminal || ""),
       globalNote: String(body.globalNote || ""),
       prompt,
-    };
-    appendHistory(rec);
-    return rec;
+    });
+  }
+
+  // Every record, however old, holds the whole text as it was sent. Only old ones may still hold control characters.
+  async function resend({ id, terminal }) {
+    const found = readHistory(MAX_HISTORY).find((x) => x.id === id);
+    if (!found) throw Object.assign(new Error("未找到该历史标注记录"), { statusCode: 404 });
+    const prompt = pasteSafe(found.prompt);
+    return remember({ ...found, prompt, ...await sendToAgent(terminal || found.terminal, prompt, screenshotInPrompt(prompt)) });
   }
 
   async function attachTarget(target, { expand = false, mountOverlay = expand } = {}) {
@@ -502,25 +522,11 @@ export async function createAnnotatorDaemon({
             const cap = await send("Page.captureScreenshot", { format: "png" });
             await reply({ dataUrl: `data:image/png;base64,${cap.data}` });
           } else if (req.action === "submit_to_agent") {
-            const rec = handleSubmit(req.payload || {});
-            await reply(rec);
+            await reply(await handleSubmit(req.payload || {}));
           } else if (req.action === "list_history") {
             await reply(readHistory(Number(req.payload?.limit) || 15));
           } else if (req.action === "resend_history") {
-            const items = readHistory(100);
-            const found = items.find((x) => x.id === req.payload?.id);
-            if (!found) await reply(null, "未找到该历史标注记录");
-            else {
-              const rec = handleSubmit({
-                terminal: req.payload?.terminal || found.terminal,
-                url: found.url,
-                title: found.title,
-                screenshotPath: found.screenshotPath,
-                globalNote: found.globalNote || found.prompt,
-                annotations: [],
-              });
-              await reply(rec);
-            }
+            await reply(await resend(req.payload || {}));
           } else {
             await reply(null, `Unknown action: ${req.action}`);
           }
@@ -535,7 +541,6 @@ export async function createAnnotatorDaemon({
     await send("Page.enable");
     const tree = await send("Page.getFrameTree").catch(() => null);
     mainFrameId = tree?.frameTree?.frame?.id || null;
-    await send("Page.setBypassCSP", { enabled: true }).catch(() => {});
     await send("Runtime.addBinding", { name: "__herdrAnnotatorBridge", executionContextName: WORLD });
     await send("Page.addScriptToEvaluateOnNewDocument", { source: COMPONENT_NAME_SCRIPT });
     await send("Runtime.evaluate", { expression: COMPONENT_NAME_SCRIPT });
@@ -601,7 +606,6 @@ export async function createAnnotatorDaemon({
 
     await send("Runtime.enable");
     await send("Page.enable");
-    await send("Page.setBypassCSP", { enabled: true }).catch(() => {});
     const compatScript = buildCompatPatchScript(getWebPrefs());
     await send("Page.addScriptToEvaluateOnNewDocument", { source: compatScript, worldName: WORLD });
     await run(compatScript);
@@ -733,8 +737,11 @@ export async function createAnnotatorDaemon({
         return sendJson(200, { ok: true, screenshotPath, url: target.url, title: target.title });
       }
       if (req.method === "POST" && u.pathname === "/submit") {
-        const rec = handleSubmit(body, { skipDispatch: Boolean(body.dryRun) });
+        const rec = await handleSubmit(body, { skipDispatch: Boolean(body.dryRun) });
         return sendJson(200, { ok: true, record: rec });
+      }
+      if (req.method === "POST" && u.pathname === "/resend") {
+        return sendJson(200, { ok: true, record: await resend(body) });
       }
       if (req.method === "POST" && u.pathname === "/shutdown") {
         sendJson(200, { ok: true });
@@ -781,7 +788,7 @@ export async function createAnnotatorDaemon({
   if (stateFile) {
     fs.mkdirSync(path.dirname(stateFile), { recursive: true });
     const tmp = `${stateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-    fs.writeFileSync(tmp, JSON.stringify({ v: 1, pid: process.pid, port, host: bindHost, token }), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ v: DAEMON_VERSION, pid: process.pid, port, host: bindHost, token }), { mode: 0o600 });
     fs.renameSync(tmp, stateFile);
   }
 
@@ -836,28 +843,16 @@ function installLaunchAgent({ stateFile, dataRoot, daemonScript }) {
   return { supported: true, installed: true, plist: LAUNCHAGENT_PLIST };
 }
 
-function terminatePreviousDaemons(stateFile) {
-  const seen = new Set([process.pid]);
-  try {
-    const prev = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    const oldPid = Number(prev?.pid);
-    if (oldPid && !seen.has(oldPid)) {
-      seen.add(oldPid);
-      try { process.kill(oldPid, "SIGTERM"); } catch {}
-    }
-  } catch {}
-  if (process.platform !== "win32") {
-    try {
-      const r = spawnSync("pgrep", ["-f", "browser-annotator/annotator-daemon.mjs"], { encoding: "utf8", timeout: 2000 });
-      for (const line of String(r.stdout || "").split(/\r?\n/)) {
-        const pid = Number(line.trim());
-        if (pid && !seen.has(pid)) {
-          seen.add(pid);
-          try { process.kill(pid, "SIGTERM"); } catch {}
-        }
-      }
-    } catch {}
+// Only those of this data folder: another Herdr of the same user has a daemon of its own.
+function terminatePreviousDaemons(stateFile, dataRoot) {
+  let pids = [];
+  if (process.platform === "win32") {
+    try { pids = [Number(JSON.parse(fs.readFileSync(stateFile, "utf8")).pid)]; } catch {}
+  } else {
+    const mine = `${stateFile} ${dataRoot}`.replace(/[.[\]{}()*+?^$|\\]/g, "\\$&");
+    pids = spawnSync("pgrep", ["-f", `annotator-daemon\\.mjs ${mine}$`], { encoding: "utf8", timeout: 2000 }).stdout?.split("\n").map(Number) ?? [];
   }
+  for (const pid of pids) if (pid && pid !== process.pid) try { process.kill(pid, "SIGTERM"); } catch {}
 }
 
 function acquireBootLock(stateFile) {
@@ -884,7 +879,7 @@ function acquireBootLock(stateFile) {
 async function hasLiveAnnotatorSibling(stateFile) {
   try {
     const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    if (st?.v !== 1 || !st.pid || !st.port || !st.token || st.pid === process.pid) return false;
+    if (st?.v !== DAEMON_VERSION || !st.pid || !st.port || !st.token || st.pid === process.pid) return false;
     process.kill(st.pid, 0);
     const hostStr = String(st.host || "127.0.0.1").replace(/^\[|\]$/g, "");
     for (let i = 0; i < (process.platform === "win32" ? 4 : 1); i++) {
@@ -905,7 +900,7 @@ async function hasLiveAnnotatorSibling(stateFile) {
   return false;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {
+if (process.argv[1] && fs.realpathSync(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {
   const rawArgs = process.argv.slice(2);
   const wantDetach = rawArgs.includes("--detach");
   const posArgs = rawArgs.filter((a) => a !== "--detach");
@@ -927,7 +922,7 @@ if (process.argv[1] && path.resolve(process.argv[1]).toLowerCase() === fileURLTo
     if (!releaseLock) process.exit(0);
     if (await hasLiveAnnotatorSibling(stateFile)) { releaseLock(); process.exit(0); }
     try {
-      terminatePreviousDaemons(stateFile);
+      terminatePreviousDaemons(stateFile, dataRoot);
       const d = await createAnnotatorDaemon({ stateFile, dataRoot });
       releaseLock();
       process.on("SIGTERM", () => d.close(true));

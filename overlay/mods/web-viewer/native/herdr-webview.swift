@@ -8,7 +8,8 @@ import WebKit
 // Zero external dependencies: AppKit + WebKit + CoreGraphics + POSIX loopback HTTP/1.1.
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
-let DAEMON_VERSION = 1
+// The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
+let DAEMON_VERSION = 2
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -278,7 +279,8 @@ func runTool(_ executable: String, _ args: [String]) -> (code: Int32, stdout: St
 // MARK: - Custom Borderless Key-Capable Panel
 
 final class WebHostPanel: NSPanel {
-  var onShortcut: ((String) -> Void)?
+  weak var page: Page?
+  var onAnnotate: (() -> Void)?
 
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { false }
@@ -288,20 +290,551 @@ final class WebHostPanel: NSPanel {
     let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
     if flags == [.command] {
       switch chars {
-      case "r": onShortcut?("reload"); return true
-      case "[": onShortcut?("back"); return true
-      case "]": onShortcut?("forward"); return true
-      case "=", "+": onShortcut?("zoom-in"); return true
-      case "-": onShortcut?("zoom-out"); return true
-      case "0": onShortcut?("zoom-reset"); return true
+      case "r": page?.act("reload"); return true
+      case "[": page?.act("back"); return true
+      case "]": page?.act("forward"); return true
+      case "=", "+": page?.act("zoom-in"); return true
+      case "-": page?.act("zoom-out"); return true
+      case "0": page?.act("zoom-reset"); return true
+      case "f": page?.act("find"); return true
+      case "g": page?.act("find-next"); return true
+      case "w" where styleMask.contains(.closable): performClose(nil); return true
       default: break
       }
     }
-    if flags == [.option] && event.keyCode == 0 { // Option+A
-      onShortcut?("annotate-toggle")
+    if flags == [.command, .shift] && chars == "g" { page?.act("find-prev"); return true }
+    if flags == [.option] && event.keyCode == 0, let onAnnotate = onAnnotate { // Option+A
+      onAnnotate()
       return true
     }
     return super.performKeyEquivalent(with: event)
+  }
+
+  override func sendEvent(_ event: NSEvent) {
+    // Only what the person does in the page itself, not on a card over it.
+    if event.type == .leftMouseDown || event.type == .keyDown, let page = page,
+       let at = event.type == .keyDown ? firstResponder as? NSView : contentView?.hitTest(event.locationInWindow),
+       at.isDescendant(of: page.webView) { page.personActed() }
+    super.sendEvent(event)
+  }
+}
+
+// MARK: - Cards: what the host shows over a page
+
+final class CardButton: NSButton {
+  var press: () -> Void = {}
+  convenience init(_ title: String, key: String = "", press: @escaping () -> Void) {
+    self.init(frame: .zero)
+    self.title = title
+    self.press = press
+    bezelStyle = .rounded
+    keyEquivalent = key
+    target = self
+    action = #selector(pressed)
+  }
+  @objc private func pressed() { press() }
+}
+
+/// A question, a notice or the find bar. It lies over its own page, so no other tab shows it.
+final class Card: NSView {
+  let label = NSTextField(wrappingLabelWithString: "")
+  private(set) var buttons: [CardButton] = []
+  private var answer: ((String?) -> Void)?
+
+  /// `answer` gets the button that was pressed, or nil when the card goes without one. The last button is for Enter, the one before it for Esc.
+  init(_ title: String, _ text: String, fields: [NSView] = [], buttons: [String], answer: @escaping (String?) -> Void) {
+    self.answer = answer
+    super.init(frame: .zero)
+    wantsLayer = true
+    let head = NSTextField(labelWithString: title)
+    head.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+    head.lineBreakMode = .byTruncatingTail
+    label.stringValue = text
+    label.maximumNumberOfLines = 12
+    label.cell?.truncatesLastVisibleLine = true
+    label.preferredMaxLayoutWidth = 352
+    label.isSelectable = false
+    self.buttons = buttons.enumerated().map { i, title in
+      CardButton(title, key: i == buttons.count - 1 ? "\r" : i == buttons.count - 2 ? "\u{1b}" : "") { [weak self] in self?.end(title) }
+    }
+    let row = NSStackView()
+    row.setViews(self.buttons, in: .trailing)
+    let column = NSStackView(views: [head, label] + fields + [row])
+    head.isHidden = title.isEmpty
+    column.orientation = .vertical
+    column.alignment = .leading
+    column.spacing = 8
+    column.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(column)
+    let width = widthAnchor.constraint(equalToConstant: 380)
+    width.priority = .defaultHigh
+    NSLayoutConstraint.activate([
+      width,
+      column.topAnchor.constraint(equalTo: topAnchor, constant: 12), column.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+      column.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14), column.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+      label.widthAnchor.constraint(equalTo: column.widthAnchor), head.widthAnchor.constraint(lessThanOrEqualTo: column.widthAnchor),
+      row.trailingAnchor.constraint(equalTo: column.trailingAnchor),
+    ] + fields.map { $0.widthAnchor.constraint(equalTo: column.widthAnchor) })
+  }
+  required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+  override var wantsUpdateLayer: Bool { true }
+  override func updateLayer() {
+    layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    layer?.borderColor = NSColor.separatorColor.cgColor
+    layer?.borderWidth = 1
+    layer?.cornerRadius = 10
+  }
+  override var acceptsFirstResponder: Bool { true }
+  override func mouseDown(with event: NSEvent) {} // not to the page below
+  override func keyDown(with event: NSEvent) { if !performKeyEquivalent(with: event) { super.keyDown(with: event) } }
+
+  func end(_ pressed: String?) {
+    guard let said = answer else { return }
+    answer = nil
+    removeFromSuperview()
+    said(pressed)
+  }
+}
+
+// MARK: - A page: its web view, and what it may ask of the person
+
+/// What a tab and a sign-in window have in common. WebKit ends the program when a question of a page never gets its answer: see leave().
+class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate {
+  let webView: WKWebView
+  let view = NSView()
+  weak var owner: WebViewDaemon?
+  /// The tab it belongs to: itself, or for a sign-in window the tab that opened it.
+  var tab: TabSlot? { nil }
+  /// Loaded ahead of a click, so nobody sees it yet.
+  var unseen: Bool { false }
+  var pageZoom: Double = 1.0
+  private let cards = NSStackView()
+  private var notices: [Card] = []
+  private var finder: Card?
+  private let query = NSSearchField()
+  private var chooser: NSOpenPanel?
+  // What the page did since the person last clicked or typed in it, or loaded it.
+  private var asked = 0
+  private var opened = 0
+  private var saved = 0
+  /// The person wants no more of its questions.
+  private(set) var refused = false
+  private var leaving = false
+  private var maySaveMore: Bool?
+  private var waiting: [(Bool) -> Void] = []
+  private var lastHost: String?
+
+  init(webView: WKWebView, owner: WebViewDaemon?) {
+    self.webView = webView
+    self.owner = owner
+    super.init()
+    if #available(macOS 13.3, *) { webView.isInspectable = true }
+    view.frame = webView.frame
+    view.autoresizingMask = [.width, .height]
+    webView.autoresizingMask = [.width, .height]
+    view.addSubview(webView)
+    cards.orientation = .vertical
+    cards.spacing = 6
+    cards.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(cards)
+    NSLayoutConstraint.activate([
+      cards.topAnchor.constraint(equalTo: view.topAnchor, constant: 8), cards.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+      cards.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 8),
+    ])
+    query.placeholderString = "在网页中查找"
+    query.delegate = self
+    webView.navigationDelegate = self
+    webView.uiDelegate = self
+  }
+
+  func personActed() {
+    asked = 0
+    opened = 0
+    saved = 0
+    refused = false
+    if maySaveMore == false { maySaveMore = nil }
+  }
+
+  /// The person goes on: whatever the page still waits for is answered, and it can't ask again before the next page is there.
+  func leave() {
+    leaving = true
+    chooser?.cancel(nil)
+    for case let card as Card in cards.arrangedSubviews where !notices.contains(card) { card.end(nil) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.arrive() }
+  }
+
+  private func arrive() {
+    if leaving { leaving = false; personActed() }
+  }
+
+  func dispose() {
+    leave()
+    clearNotices()
+    webView.stopLoading()
+    webView.navigationDelegate = nil
+    webView.uiDelegate = nil
+    view.removeFromSuperview()
+  }
+
+  @discardableResult
+  func act(_ action: String) -> Bool {
+    switch action {
+    case "back": if webView.canGoBack { leave(); webView.goBack() }
+    case "forward": if webView.canGoForward { leave(); webView.goForward() }
+    case "reload": leave(); webView.reload()
+    case "zoom-in": zoom(min(2.5, (pageZoom * 10 + 1).rounded() / 10))
+    case "zoom-out": zoom(max(0.5, (pageZoom * 10 - 1).rounded() / 10))
+    case "zoom-reset": zoom(1.0)
+    case "find": openFind()
+    case "find-next": search(back: false)
+    case "find-prev": search(back: true)
+    default: return false
+    }
+    return true
+  }
+
+  private func zoom(_ to: Double) {
+    pageZoom = to
+    webView.pageZoom = to
+  }
+
+  func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    arrive()
+    if webView.url?.host != lastHost && maySaveMore == true { maySaveMore = nil }
+    lastHost = webView.url?.host
+  }
+
+  // MARK: Cards
+
+  func show(_ card: Card) {
+    cards.addArrangedSubview(card)
+    // The keyboard goes to it only from this page. It may be in a terminal.
+    if let window = view.window, window.isKeyWindow { window.makeFirstResponder(card) }
+  }
+
+  @discardableResult
+  private func ask(_ title: String, _ text: String, fields: [NSView] = [], buttons: [String], answer: @escaping (String?) -> Void) -> Card {
+    let card = Card(title, String(text.prefix(1000)), fields: fields, buttons: buttons) { [weak self] pressed in
+      answer(pressed)
+      guard let self = self, let window = self.view.window, window.isKeyWindow, !self.leaving else { return }
+      window.makeFirstResponder(self.cards.arrangedSubviews.last ?? self.webView)
+    }
+    show(card)
+    if let field = fields.first, let window = view.window, window.isKeyWindow { window.makeFirstResponder(field) }
+    return card
+  }
+
+  /// Something to know, gone by itself after a while on screen.
+  @discardableResult
+  func say(_ text: String, buttons: [String] = ["关闭"], fades: Bool = true, answer: @escaping (String?) -> Void = { _ in }) -> Card {
+    let card = Card("", text, buttons: buttons, answer: answer)
+    // No keys of its own: Enter and Esc stay the page's.
+    for button in card.buttons { button.keyEquivalent = "" }
+    cards.addArrangedSubview(card)
+    notices = notices.filter { $0.superview != nil } + [card]
+    if notices.count > 4 { notices.removeFirst().end(nil) }
+    if fades { fade(card) }
+    return card
+  }
+
+  func clearNotices() {
+    for card in notices { card.end(nil) }
+  }
+
+  private func fade(_ card: Card) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self, weak card] in
+      guard let self = self, let card = card, card.superview != nil else { return }
+      if self.view.window?.isVisible == true { card.end(nil) } else { self.fade(card) }
+    }
+  }
+
+  private func name(_ frame: WKFrameInfo) -> String {
+    let at = frame.securityOrigin
+    return at.host.isEmpty ? "这个网页" : at.port > 0 ? "\(at.host):\(at.port)" : at.host
+  }
+
+  // MARK: Dialogs
+
+  /// From the second one on, the person can end them.
+  private func dialog(_ title: String, _ text: String, fields: [NSView] = [], buttons: [String], done: @escaping (Bool) -> Void) {
+    if refused || leaving { done(false); return }
+    asked += 1
+    ask(title, text, fields: fields, buttons: (asked > 1 ? ["不再弹出"] : []) + buttons) { [weak self] pressed in
+      if pressed == "不再弹出" { self?.refused = true }
+      done(pressed == buttons.last)
+    }
+  }
+
+  func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+    dialog("\(name(frame)) 说", message, buttons: ["确定"]) { _ in completionHandler() }
+  }
+
+  func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+    dialog("\(name(frame)) 问", message, buttons: ["取消", "确定"], done: completionHandler)
+  }
+
+  func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+    let field = NSTextField(string: defaultText ?? "")
+    dialog("\(name(frame)) 问", prompt, fields: [field], buttons: ["取消", "确定"]) { completionHandler($0 ? field.stringValue : nil) }
+  }
+
+  func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+    let space = challenge.protectionSpace
+    let methods = [NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLAuthenticationMethodNTLM]
+    // A picture from another site must not get to ask for a password under this one's name.
+    guard methods.contains(space.authenticationMethod), space.host == webView.url?.host else { completionHandler(.performDefaultHandling, nil); return }
+    arrive() // the page that asks is the next one
+    let user = NSTextField(), password = NSSecureTextField()
+    user.placeholderString = "用户名"
+    password.placeholderString = "密码"
+    let wrong = challenge.previousFailureCount > 0 ? "用户名或密码不对，请再试一次。" : "请输入这个网站的用户名和密码。"
+    let bare = space.receivesCredentialSecurely ? "" : "连接没有加密，同一网络里的人可能看到密码。"
+    dialog("\(space.host):\(space.port) 需要登录", wrong + bare, fields: [user, password], buttons: ["取消", "登录"]) { yes in
+      if yes { completionHandler(.useCredential, URLCredential(user: user.stringValue, password: password.stringValue, persistence: .forSession)) }
+      else { completionHandler(.performDefaultHandling, nil) }
+    }
+  }
+
+  @available(macOS 12.0, *)
+  func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+    decisionHandler(.deny)
+  }
+
+  func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+    guard chooser == nil, !leaving else { completionHandler(nil); return }
+    let open = NSOpenPanel()
+    open.allowsMultipleSelection = parameters.allowsMultipleSelection
+    open.canChooseDirectories = parameters.allowsDirectories
+    open.message = "选择要交给 \(name(frame)) 的文件"
+    open.level = .modalPanel // over the docked panel, which is over Herdr
+    chooser = open
+    NSApp.activate(ignoringOtherApps: true)
+    open.begin { [weak self] response in
+      completionHandler(response == .OK ? open.urls : nil)
+      self?.chooser = nil
+      self?.owner?.returnToHerdr(self?.view.window)
+    }
+  }
+
+  // MARK: Windows a page opens
+
+  func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+    // A link to a new tab opens here: it does not need the page it came from.
+    if navigationAction.navigationType == .linkActivated {
+      if navigationAction.targetFrame == nil { webView.load(navigationAction.request) }
+      return nil
+    }
+    guard let tab = tab, !unseen else { return nil }
+    opened += 1
+    if opened == 2 { say("已拦下 \(name(navigationAction.sourceFrame)) 弹出的更多窗口。要打开的话，请在网页里再点一次。") }
+    if opened > 1 { return nil }
+    let popup = Popup(tab: tab, configuration: configuration, features: windowFeatures)
+    tab.popups.append(popup)
+    owner?.placePopups()
+    return popup.webView
+  }
+
+  // MARK: Downloads
+
+  func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+    decisionHandler(!navigationAction.shouldPerformDownload ? .allow : unseen ? .cancel : .download)
+  }
+
+  func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+    let kept = (navigationResponse.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased().hasPrefix("attachment") ?? false
+    if navigationResponse.canShowMIMEType && !kept { decisionHandler(.allow); return }
+    if unseen {
+      decisionHandler(.cancel)
+      owner?.forgetPreload(self)
+    } else { decisionHandler(.download) }
+  }
+
+  func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { owner?.downloads.take(download, from: self) }
+  func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { owner?.downloads.take(download, from: self) }
+
+  /// One file for each time the person did something here. After that the page has to ask.
+  func maySave(_ file: String, _ then: @escaping (Bool) -> Void) {
+    if let yes = maySaveMore { then(yes); return }
+    if saved == 0 { saved = 1; then(true); return }
+    waiting.append(then)
+    if waiting.count > 1 { return }
+    ask(webView.url?.host ?? "这个网页", "这个网页还想下载更多文件，下一个是 \(file)。", buttons: ["拒绝", "允许"]) { [weak self] pressed in
+      guard let self = self else { return }
+      self.maySaveMore = pressed == "允许"
+      let all = self.waiting
+      self.waiting = []
+      for one in all { one(pressed == "允许") }
+    }
+  }
+
+  // MARK: Find
+
+  func openFind(_ text: String? = nil) {
+    if finder == nil {
+      let bar = Card("", "", fields: [query], buttons: ["上一个", "关闭", "下一个"]) { [weak self] _ in
+        guard let self = self else { return }
+        self.finder = nil
+        if self.view.window?.isKeyWindow == true { self.view.window?.makeFirstResponder(self.webView) }
+      }
+      bar.label.isHidden = true
+      bar.buttons[0].press = { [weak self] in self?.search(back: true) }
+      bar.buttons[2].press = { [weak self] in self?.search(back: false) }
+      finder = bar
+      cards.insertArrangedSubview(bar, at: 0)
+    }
+    view.window?.makeFirstResponder(query)
+    if let text = text, !text.isEmpty { query.stringValue = text; search(back: false) }
+  }
+
+  private func search(back: Bool) {
+    if finder == nil { openFind() }
+    guard !query.stringValue.isEmpty else { finder?.label.isHidden = true; return }
+    let how = WKFindConfiguration()
+    how.backwards = back
+    webView.find(query.stringValue, configuration: how) { [weak self] result in
+      self?.finder?.label.stringValue = "没有找到"
+      self?.finder?.label.isHidden = result.matchFound
+    }
+  }
+
+  func controlTextDidChange(_ note: Notification) {
+    let typed = query.stringValue
+    // What is typed on is looked for from the match it has, not from the one after it.
+    webView.evaluateJavaScript("getSelection().rangeCount && getSelection().collapseToStart()", in: nil, in: ANNOTATOR_WORLD) { [weak self] _ in
+      if self?.query.stringValue == typed { self?.search(back: false) }
+    }
+  }
+
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+    if selector == #selector(NSResponder.insertNewline(_:)) { search(back: NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false) }
+    else if selector == #selector(NSResponder.cancelOperation(_:)) { finder?.end(nil) }
+    else { return false }
+    return true
+  }
+}
+
+/// A window that a page opened, for a sign-in most of the time. It keeps `window.opener`.
+final class Popup: Page, NSWindowDelegate {
+  let window: WebHostPanel
+  private weak var opener: TabSlot?
+  private var watching: [NSKeyValueObservation] = []
+  override var tab: TabSlot? { opener }
+
+  init(tab: TabSlot, configuration: WKWebViewConfiguration, features: WKWindowFeatures) {
+    opener = tab
+    // Not the scripts of the tab: they can send to an agent.
+    configuration.userContentController = WKUserContentController()
+    let screen = tab.view.window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+    let w = min(max(features.width?.doubleValue ?? 520, 360), screen.width - 40), h = min(max(features.height?.doubleValue ?? 680, 300), screen.height - 60)
+    window = WebHostPanel(contentRect: NSRect(x: 0, y: 0, width: w, height: h), styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
+    super.init(webView: WKWebView(frame: NSRect(x: 0, y: 0, width: w, height: h), configuration: configuration), owner: tab.owner)
+    window.isReleasedWhenClosed = false
+    window.hidesOnDeactivate = false
+    window.delegate = self
+    window.page = self
+    window.contentView = view
+    window.appearance = tab.view.window?.appearance
+    let over = tab.view.window?.frame ?? screen
+    window.setFrameOrigin(NSPoint(x: min(max(over.midX - w / 2, screen.minX), screen.maxX - w), y: min(max(over.midY - h / 2, screen.minY), screen.maxY - window.frame.height)))
+    // Where it is comes first: a password may be asked for here.
+    watching = [
+      webView.observe(\.url, options: [.initial]) { [weak self] web, _ in self?.window.title = web.url.flatMap { $0.host.map { ($0.isEmpty ? "" : "\(web.url?.scheme ?? "")://\($0)") } } ?? "新窗口" },
+      webView.observe(\.title) { [weak self] web, _ in self?.window.subtitle = web.title ?? "" },
+    ]
+  }
+
+  func webViewDidClose(_ webView: WKWebView) { window.close() }
+  func windowWillClose(_ notification: Notification) {
+    let had = window.isKeyWindow
+    dispose()
+    window.parent?.removeChildWindow(window)
+    opener?.popups.removeAll { $0 === self }
+    if had { owner?.returnToHerdr(opener?.view.window) }
+  }
+}
+
+/// The files pages save. They go on when their tab closes.
+final class Downloads: NSObject, WKDownloadDelegate {
+  private struct Item { weak var page: Page?; var file: URL?; var card: Card?; var watch: NSKeyValueObservation? }
+  private var items: [ObjectIdentifier: (download: WKDownload, item: Item)] = [:]
+  weak var owner: WebViewDaemon?
+  var busy: Bool { !items.isEmpty }
+
+  func take(_ download: WKDownload, from page: Page) {
+    var at: Page? = page
+    // A window that was opened only for the file has nothing to show.
+    if let popup = page as? Popup, popup.webView.backForwardList.currentItem == nil {
+      at = popup.tab
+      DispatchQueue.main.async { popup.window.close() }
+    }
+    items[ObjectIdentifier(download)] = (download, Item(page: at))
+    download.delegate = self
+  }
+
+  private func page(_ id: ObjectIdentifier) -> Page? {
+    if let page = items[id]?.item.page, !page.unseen { return page }
+    return owner?.shownPage
+  }
+
+  /// A name that nobody has: a file that is there, or on its way, is never written over.
+  private func free(_ suggested: String) -> URL {
+    let folder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()).appendingPathComponent("Downloads", isDirectory: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    var name = String(String.UnicodeScalarView(suggested.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })).replacingOccurrences(of: "/", with: "_")
+    while name.hasPrefix(".") { name.removeFirst() }
+    let ext = String((name as NSString).pathExtension.prefix(20))
+    var stem = String((name as NSString).deletingPathExtension.prefix(120))
+    while stem.utf8.count > 200 { stem.removeLast() }
+    if stem.isEmpty { stem = "download" }
+    for n in 0... {
+      let url = folder.appendingPathComponent(stem + (n > 0 ? " (\(n))" : "") + (ext.isEmpty ? "" : ".\(ext)"))
+      let there = (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil // a broken link too
+      if !there && !items.values.contains(where: { $0.item.file == url }) { return url }
+    }
+    fatalError("no end")
+  }
+
+  func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+    let id = ObjectIdentifier(download)
+    guard let asking = page(id) else { items[id] = nil; completionHandler(nil); return }
+    asking.maySave(free(suggestedFilename).lastPathComponent) { [weak self] yes in
+      guard let self = self, yes else { self?.items[id] = nil; completionHandler(nil); return }
+      let url = self.free(suggestedFilename), name = url.lastPathComponent
+      let card = self.page(id)?.say("正在下载 \(name)…", buttons: ["取消"], fades: false) { [weak self] pressed in
+        if pressed != nil { self?.items.removeValue(forKey: id)?.download.cancel { _ in try? FileManager.default.removeItem(at: url) } }
+      }
+      self.items[id]?.item.file = url
+      self.items[id]?.item.card = card
+      self.items[id]?.item.watch = download.progress.observe(\.fractionCompleted) { [weak card] progress, _ in
+        let text = progress.isIndeterminate ? "正在下载 \(name)…" : "正在下载 \(name)（\(Int(progress.fractionCompleted * 100))%）"
+        DispatchQueue.main.async { if let card = card, card.label.stringValue != text { card.label.stringValue = text } }
+      }
+      completionHandler(url)
+    }
+  }
+
+  private func end(_ download: WKDownload) -> (URL, Page?)? {
+    let id = ObjectIdentifier(download), at = page(id)
+    guard let item = items.removeValue(forKey: id)?.item, let url = item.file else { return nil }
+    item.card?.end(nil)
+    return (url, at)
+  }
+
+  func downloadDidFinish(_ download: WKDownload) {
+    guard let (url, at) = end(download) else { return }
+    // As a browser does it: macOS then checks the file before it opens for the first time.
+    var mark = URLResourceValues(), file = url
+    mark.quarantineProperties = [kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload as String, kLSQuarantineAgentNameKey as String: "Herdr"]
+    try? file.setResourceValues(mark)
+    at?.say("已下载到“下载”文件夹：\(url.lastPathComponent)", buttons: ["关闭", "在访达中显示"]) { if $0 == "在访达中显示" { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
+  }
+
+  func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+    guard let (url, at) = end(download) else { return }
+    // When it could not be made, what is there now is someone else's.
+    if (error as NSError).code != NSURLErrorCannotCreateFile { try? FileManager.default.removeItem(at: url) }
+    at?.say("没有下载成功：\(url.lastPathComponent)。\(error.localizedDescription)", fades: false)
   }
 }
 
@@ -316,32 +849,27 @@ struct StageRect {
   var vpH: Double
 }
 
-final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class TabSlot: Page, WKScriptMessageHandler {
   var tabId: String
-  let webView: WKWebView
-  weak var owner: WebViewDaemon?
+  var popups: [Popup] = []
   var currentUrl: String = ""
   var currentTitle: String = ""
   var lastError: String = ""
   var isLoading: Bool = false
-  var pageZoom: Double = 1.0
   var overlayMounted: Bool = false
   var pendingOverlayExpand: Bool = false
   var childPickerRegistered: Bool = false
+  override var tab: TabSlot? { self }
+  override var unseen: Bool { tabId.hasPrefix("__") }
 
   init(tabId: String, owner: WebViewDaemon, frame: NSRect, annotatorScripts: AnnotatorScripts?) {
     self.tabId = tabId
-    self.owner = owner
     let cfg = WKWebViewConfiguration()
     cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
     cfg.defaultWebpagePreferences.allowsContentJavaScript = true
     let ucc = WKUserContentController()
     cfg.userContentController = ucc
-    let wv = WKWebView(frame: frame, configuration: cfg)
-    wv.autoresizingMask = [.width, .height]
-    if #available(macOS 13.3, *) { wv.isInspectable = true }
-    self.webView = wv
-    super.init()
+    super.init(webView: WKWebView(frame: frame, configuration: cfg), owner: owner)
     ucc.add(self, contentWorld: ANNOTATOR_WORLD, name: "herdrAnnotator")
     // Tiny lazy-mount bridge + Option+A trigger (0 Shadow DOM, 0 wheel listeners during browse)
     let bootJs = """
@@ -361,8 +889,6 @@ final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     """
     ucc.addUserScript(WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: ANNOTATOR_WORLD))
     registerChildPicker(annotatorScripts)
-    wv.navigationDelegate = self
-    wv.uiDelegate = self
   }
 
   func registerChildPicker(_ scripts: AnnotatorScripts?) {
@@ -373,10 +899,17 @@ final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     childPickerRegistered = true
   }
 
+  override func leave() {
+    super.leave()
+    for popup in popups { popup.window.close() }
+  }
+
   func resetForReuse() {
-    webView.stopLoading()
-    webView.removeFromSuperview()
     tabId = "__spare__"
+    leave()
+    clearNotices()
+    webView.stopLoading()
+    view.removeFromSuperview()
     currentUrl = ""
     currentTitle = ""
     lastError = ""
@@ -388,15 +921,13 @@ final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     webView.loadHTMLString("<!doctype html><html><body></body></html>", baseURL: nil)
   }
 
-  func dispose() {
-    webView.stopLoading()
+  override func dispose() {
+    super.dispose()
     webView.configuration.userContentController.removeScriptMessageHandler(forName: "herdrAnnotator", contentWorld: ANNOTATOR_WORLD)
-    webView.navigationDelegate = nil
-    webView.uiDelegate = nil
-    webView.removeFromSuperview()
   }
 
   func load(urlStr: String?, filePath: String?, readRoot: String?) {
+    leave()
     lastError = ""
     if let f = filePath, !f.isEmpty {
       let fileUrl = URL(fileURLWithPath: f)
@@ -443,15 +974,8 @@ final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
     isLoading = false
     let ns = error as NSError
-    if ns.code != NSURLErrorCancelled { lastError = error.localizedDescription }
-  }
-
-  // Open target=_blank links in the same WKWebView instead of dropping clicks
-  func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-    if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-      webView.load(URLRequest(url: url))
-    }
-    return nil
+    // WebKit's 102: the address was a file to download, so the page stays.
+    if ns.code != NSURLErrorCancelled && !(ns.domain == "WebKitErrorDomain" && ns.code == 102) { lastError = error.localizedDescription }
   }
 
   func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -472,6 +996,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   let overlayScriptPath: String
   let annotatorDaemonScriptPath: String
   let token = randomHexToken(24)
+  let downloads = Downloads()
 
   private var server: LoopbackHttpServer!
   private var panel: WebHostPanel!
@@ -500,6 +1025,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     self.overlayScriptPath = "\(herdrAppHome)/mods/browser-annotator/annotator-overlay.js"
     self.annotatorDaemonScriptPath = "\(herdrAppHome)/mods/browser-annotator/annotator-daemon.mjs"
     super.init()
+    downloads.owner = self
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -558,11 +1084,17 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     }
   }
 
+  /// What was loaded ahead turned out to be a file. A click on it starts anew.
+  func forgetPreload(_ page: Page) {
+    guard let key = preloadedSlots.first(where: { $0.value.slot === page })?.key, let slot = preloadedSlots.removeValue(forKey: key)?.slot else { return }
+    DispatchQueue.main.async { slot.dispose() }
+  }
+
   private func popWarmSlot(tabId: String) -> TabSlot {
     if let s = spareSlot {
       spareSlot = nil
       s.tabId = tabId
-      s.webView.frame = NSRect(origin: .zero, size: panel.frame.size)
+      s.view.frame = NSRect(origin: .zero, size: panel.frame.size)
       s.registerChildPicker(loadAnnotatorScripts())
       scheduleSpareReplenish()
       return s
@@ -604,17 +1136,36 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
     panel.hidesOnDeactivate = false
     panel.acceptsMouseMovedEvents = true
-    panel.onShortcut = { [weak self] cmd in
+    panel.onAnnotate = { [weak self] in
       guard let self = self, let slot = self.slots[self.activeTabId] else { return }
-      switch cmd {
-      case "reload": slot.webView.reload()
-      case "back": if slot.webView.canGoBack { slot.webView.goBack() }
-      case "forward": if slot.webView.canGoForward { slot.webView.goForward() }
-      case "zoom-in": slot.pageZoom = min(2.5, slot.pageZoom + 0.1); slot.webView.pageZoom = slot.pageZoom
-      case "zoom-out": slot.pageZoom = max(0.5, slot.pageZoom - 0.1); slot.webView.pageZoom = slot.pageZoom
-      case "zoom-reset": slot.pageZoom = 1.0; slot.webView.pageZoom = 1.0
-      case "annotate-toggle": self.handleAnnotateCommand(slot: slot, mode: "toggle")
-      default: break
+      self.handleAnnotateCommand(slot: slot, mode: "toggle")
+    }
+  }
+
+  var shownPage: Page? { slots[activeTabId] }
+
+  /// The keyboard goes back to the page, and Herdr to the front of the other apps.
+  func returnToHerdr(_ window: NSWindow?) {
+    if herdrPid > 0 && NSApp.isActive { NSRunningApplication(processIdentifier: herdrPid)?.activate(options: []) }
+    guard let window = window as? WebHostPanel, window.isVisible else { return }
+    window.makeKey()
+    window.makeFirstResponder(window.page?.webView)
+  }
+
+  /// The windows a page opened show only with their tab.
+  func placePopups() {
+    for slot in slots.values {
+      for popup in slot.popups {
+        let shown = panel.isVisible && slot.tabId == activeTabId, window = popup.window
+        if shown && window.parent == nil {
+          panel.addChildWindow(window, ordered: .above)
+          window.makeKeyAndOrderFront(nil)
+          window.makeFirstResponder(popup.webView)
+        } else if !shown && window.parent != nil {
+          panel.removeChildWindow(window)
+          window.orderOut(nil)
+        }
+        if shown && window.level != panel.level { window.level = panel.level }
       }
     }
   }
@@ -660,7 +1211,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     idleTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
       guard let self = self else { return }
       self.reapExpiredPreloads()
-      if self.slots.isEmpty && self.preloadedSlots.isEmpty && Date().timeIntervalSince(self.lastActivity) > IDLE_EXIT_SECONDS {
+      if self.slots.isEmpty && self.preloadedSlots.isEmpty && !self.downloads.busy && Date().timeIntervalSince(self.lastActivity) > IDLE_EXIT_SECONDS {
         self.shutdownClean()
       }
     }
@@ -737,6 +1288,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   }
 
   private func reconcileVisibilityAndFrame(forceOrder: Bool) {
+    defer { placePopups() }
     guard desiredVisible, !activeTabId.isEmpty, slots[activeTabId] != nil else {
       if panel.isVisible { panel.orderOut(nil) }
       stopTrackingTimer()
@@ -795,9 +1347,10 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
   private func mountSlot(_ slot: TabSlot) {
     activeTabId = slot.tabId
-    if panel.contentView !== slot.webView {
-      slot.webView.frame = NSRect(origin: .zero, size: panel.frame.size)
-      panel.contentView = slot.webView
+    if panel.contentView !== slot.view {
+      slot.view.frame = NSRect(origin: .zero, size: panel.frame.size)
+      panel.contentView = slot.view
+      panel.page = slot
     }
   }
 
@@ -921,6 +1474,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     let daemonFile = "\(annotatorDataRoot)/daemon.json"
     guard let raw = try? Data(contentsOf: URL(fileURLWithPath: daemonFile)),
           let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          (st["v"] as? NSNumber)?.intValue == 2,
           let port = (st["port"] as? NSNumber)?.intValue,
           let tok = st["token"] as? String, port > 0 else { return nil }
     if syncLocalHttp(method: "GET", url: "http://127.0.0.1:\(port)/health", token: tok, body: nil) != nil {
@@ -932,7 +1486,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private func ensureAnnotatorDaemon() -> (port: Int, token: String)? {
     if let live = readLiveAnnotatorDaemon() { return live }
     guard FileManager.default.fileExists(atPath: annotatorDaemonScriptPath) else { return nil }
-    let boot = "mkdir -p \"$2\"; nohup node \"$1\" \"$2\" </dev/null >/dev/null 2>&1 &"
+    let boot = "mkdir -p \"$2\"; nohup node \"$1\" \"$2/daemon.json\" \"$2\" </dev/null >/dev/null 2>&1 &"
     _ = runTool("sh", ["-c", boot, "wv-annot-boot", annotatorDaemonScriptPath, annotatorDataRoot])
     for _ in 0..<40 {
       usleep(60_000)
@@ -954,29 +1508,13 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         if let res = syncLocalHttp(method: "GET", url: "http://127.0.0.1:\(port)/history?limit=\(limit)", token: tok, body: nil) {
           return (res["history"] ?? [], nil)
         }
-      } else if action == "submit_to_agent" {
-        if let res = syncLocalHttp(method: "POST", url: "http://127.0.0.1:\(port)/submit", token: tok, body: payload) {
-          if let err = res["error"] as? String { return (nil, err) }
-          return (res["record"] ?? res, nil)
+      } else if action == "submit_to_agent" || action == "resend_history" {
+        let ep = action == "submit_to_agent" ? "submit" : "resend"
+        guard let res = syncLocalHttp(method: "POST", url: "http://127.0.0.1:\(port)/\(ep)", token: tok, body: payload, timeout: 40) else {
+          return (nil, "批注后台没有回应，请先看 Agent 有没有收到")
         }
-      } else if action == "resend_history" {
-        if let res = syncLocalHttp(method: "GET", url: "http://127.0.0.1:\(port)/history?limit=100", token: tok, body: nil),
-           let arr = res["history"] as? [[String: Any]],
-           let id = payload["id"] as? String,
-           let found = arr.first(where: { ($0["id"] as? String) == id }) {
-          let subBody: [String: Any] = [
-            "terminal": (payload["terminal"] as? String) ?? (found["terminal"] as? String) ?? "",
-            "url": found["url"] ?? "",
-            "title": found["title"] ?? "",
-            "screenshotPath": found["screenshotPath"] ?? "",
-            "globalNote": found["globalNote"] ?? found["prompt"] ?? "",
-            "annotations": [],
-          ]
-          if let sub = syncLocalHttp(method: "POST", url: "http://127.0.0.1:\(port)/submit", token: tok, body: subBody) {
-            if let err = sub["error"] as? String { return (nil, err) }
-            return (sub["record"] ?? sub, nil)
-          }
-        }
+        if let err = res["error"] as? String { return (nil, err) }
+        return (res["record"] ?? res, nil)
       }
     }
     // Fallback if annotator-daemon isn't running yet: list_agents via herdr-app ls
@@ -1008,12 +1546,12 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       }
       return ([], nil)
     }
-    return (nil, "Annotator daemon unavailable")
+    return (nil, "批注后台没有启动，请确认已安装 Node.js 22.5 或更新版本")
   }
 
-  private func syncLocalHttp(method: String, url: String, token: String, body: [String: Any]?) -> [String: Any]? {
+  private func syncLocalHttp(method: String, url: String, token: String, body: [String: Any]?, timeout: TimeInterval = 8) -> [String: Any]? {
     guard let u = URL(string: url) else { return nil }
-    var req = URLRequest(url: u, timeoutInterval: 8.0)
+    var req = URLRequest(url: u, timeoutInterval: timeout)
     req.httpMethod = method
     req.setValue(token, forHTTPHeaderField: "x-annotator-token")
     if let b = body {
@@ -1028,7 +1566,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       }
       sem.signal()
     }.resume()
-    _ = sem.wait(timeout: .now() + 9.0)
+    _ = sem.wait(timeout: .now() + timeout + 1)
     return result
   }
 
@@ -1195,7 +1733,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       } else if !tKey.isEmpty, let pre = preloadedSlots.removeValue(forKey: tKey) {
         slot = pre.slot
         slot.tabId = tabId
-        slot.webView.frame = NSRect(origin: .zero, size: panel.frame.size)
+        slot.view.frame = NSRect(origin: .zero, size: panel.frame.size)
         slots[tabId] = slot
         adoptedPreload = true
       } else {
@@ -1267,22 +1805,13 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       }
       let act = (body["action"] as? String) ?? ""
       switch act {
-      case "back": if slot.webView.canGoBack { slot.webView.goBack() }
-      case "forward": if slot.webView.canGoForward { slot.webView.goForward() }
-      case "reload": slot.webView.reload()
-      case "zoom-in": slot.pageZoom = min(2.5, (slot.pageZoom * 10 + 1).rounded() / 10); slot.webView.pageZoom = slot.pageZoom
-      case "zoom-out": slot.pageZoom = max(0.5, (slot.pageZoom * 10 - 1).rounded() / 10); slot.webView.pageZoom = slot.pageZoom
-      case "zoom-reset": slot.pageZoom = 1.0; slot.webView.pageZoom = 1.0
-      case "focus":
+      case "focus", "find":
         desiredVisible = true
         mountSlot(slot)
         reconcileVisibilityAndFrame(forceOrder: true)
         panel.makeKey()
-        panel.makeFirstResponder(slot.webView)
-      case "find":
-        let q = (body["query"] as? String) ?? ""
-        let qJson = String(decoding: jsonData(["q": q]), as: UTF8.self)
-        slot.webView.evaluateJavaScript("window.find((\(qJson)).q, false, false, true)", completionHandler: nil)
+        if act == "find" { slot.openFind(body["query"] as? String) } else { panel.makeFirstResponder(slot.webView) }
+      case let act where slot.act(act): break
       default:
         reply(400, jsonData(["error": "Unknown action: \(act)"]))
         return
@@ -1344,7 +1873,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     case "/close":
       let tid = (body["tabId"] as? String) ?? ""
       if let slot = slots.removeValue(forKey: tid) {
-        if spareSlot == nil {
+        // One that would not stop asking may still be busy: it is not used again.
+        if spareSlot == nil && !slot.refused {
           slot.resetForReuse()
           spareSlot = slot
         } else {

@@ -1,7 +1,7 @@
 // DocView: instant Office/PDF/spreadsheet preview pane for Herdr Desktop.
 import { View, div } from "gpui-kit";
 import { Editor, EditorState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
-import { appHome, checking, exec, focused, hc, layout, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder, window as app } from "herdr";
+import { appHome, checking, exec, focused, layout, nextCommand, notify, openOverlay, panes, props, run as cmd, setShared, settings, shared, spaces, terminals, theme, watchFolder, window as app } from "herdr";
 import { resolveTargetMachine, shouldApplyExactUpgrade, shouldConsumeOpen } from "./core.js";
 import { address, baseName, cachedPageSync, docPreviewEpoch, extension, invalidateStat, isAbsolute, join, loadPreview, loadXlsxSheet, localCopy, openLocal, pageOf, pageText, pagesOf, revalidateRemote, saveToDownloads, statFile, thumbsOf } from "./engine.js";
 import { SheetView } from "./sheetview.js";
@@ -319,7 +319,7 @@ export default class DocView extends View {
     this.busy = action; cx.notify();
     cx.spawn(async (cx) => {
       try {
-        if (action === "agent") await this.askAgent(cx);
+        if (action === "agent") await this.askAgent();
         else if (action === "pages") {
           const sh = this.preview; this.status = "Converting with LibreOffice…"; cx.notify();
           const pages = await pagesOf(sh.local, sh.ext, sh.key, { size: sh.size }, () => this.file === file, (ms) => cx.sleep(ms));
@@ -336,23 +336,24 @@ export default class DocView extends View {
       finally { this.busy = null; this.status = null; cx.notify(); }
     });
   }
-  async askAgent(cx) {
-    let target = this.agent.terminal;
-    if (!target) { const sp = spaces().find((s) => s.active), tids = new Set((sp?.tabs ?? []).map((t) => t.id)), p0 = panes().find((x) => x.terminal && tids.has(x.tab)); if (p0) target = { pane: p0.pane, terminal: p0.terminal, on: sp?.machine ?? null }; }
-    if (!target) throw new Error("Click a terminal first");
+  async askAgent() {
+    // A shell would run the text line by line.
+    if (!(terminals() ?? []).some((x) => x.program?.agent && x.state !== "exited")) throw new Error("没有正在运行的 Agent，请先在终端里打开一个");
     const p = this.preview, f = this.file, name = baseName(f.path), loc = f.on ? `on machine "${f.on}"` : "on this computer";
     const out = [`[docview] ${name}`, `file: ${f.path} (${loc})`];
     if (p.kind === "pages") {
       const what = SLIDES.has(extension(f.path)) ? "slide" : "page";
       out[0] = `[docview] ${name} — ${what} ${p.page} of ${p.pages}`;
-      let pic = p.path; if (target.on) { const r = await hc(["put", "--json", target.terminal, pic]); if (r.code === 0) { try { pic = JSON.parse(r.stdout).path || pic; } catch {} } }
-      out.push(`picture: ${pic}`); const txt = (await pageText(p.pdf, p.page)).slice(0, 3000); if (txt) out.push(`text:\n${txt}`);
+      out.push(`picture: ${p.path}`); const txt = (await pageText(p.pdf, p.page)).slice(0, 3000); if (txt) out.push(`text:\n${txt}`);
     } else if (p.kind === "sheet") {
       const sh = p.loaded[p.sheet], at = this.sheet.sel;
       if (at && sh) { const c = sh.rows[at.row]?.[at.col]; out[0] = `[docview] ${name} — sheet "${sh.name}", cell ${address(at.row, at.col)}`; out.push(`value: ${c?.text ?? "(empty)"}`); if (c?.formula) out.push(`formula: ${c.formula}`); }
       else out[0] = `[docview] ${name} — sheet "${p.sheets[p.sheet]?.name}"`;
     }
-    cx.write_to_clipboard(out.join("\n") + "\n"); cmd("pane.focus", { pane: target.pane }); cmd("terminal.paste");
+    openOverlay({ mod: "git-diff", kind: "dialog", width: 480, height: 270, props: { reviewNotes: {
+      root: pathParent(f.path), on: f.on ?? null,
+      ask: { title: `问 Agent · ${name}`, detail: out.slice(0, 2).join("\n"), prompt: out.join("\n"), picture: p.kind === "pages" ? p.path : null },
+    } } });
   }
   openMarkdownLink(rawUrl, cx) {
     const sp = spaces().find((s) => s.active);
