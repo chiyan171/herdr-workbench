@@ -5090,6 +5090,25 @@ test("CA31 [R6-T112-COMMIT-PENDING-EIO-REACTIVATE-HIDE-DEDUPE-AND-GHES-TOKEN]: c
       releaseReactivateSync();
       await Promise.all(tasks.splice(0));
       assert.equal(nativeVisible, false, "WebView MUST end hidden once in-flight reactivation finishes");
+      // 4) The same is asked again and again while a slow sync is under way: it is not sent again
+      hostActive = true; holdReactivateSync = true; releaseReactivateSync = null;
+      fe.scheduleEmbeddedWebViewSync(cx);
+      while (!releaseReactivateSync) await new Promise((r) => setTimeout(r, 5));
+      fe.scheduleEmbeddedWebViewSync(cx); fe.scheduleEmbeddedWebViewSync(cx);
+      const once = globalThis.__FE31__.wvSync; let more = 0;
+      globalThis.__FE31__.wvSync = (...a) => { more += 1; return once(...a); };
+      releaseReactivateSync();
+      await Promise.all(tasks.splice(0));
+      assert.deepEqual([more, nativeVisible], [0, true]);
+      // 5) A host that is not started any more is not asked for again, until the person does
+      const { HOST_GAVE_UP } = await import(${JSON.stringify(new URL("../overlay/mods/file-editor/link-router.js", import.meta.url).href)});
+      let asked = 0;
+      globalThis.__FE31__.wvSync = globalThis.__FE31__.wvOpen = async () => { asked += 1; throw new Error(HOST_GAVE_UP); };
+      docA.on = null; docA.wvOpened = false; fe.wvLastSig = "";
+      for (let i = 0; i < 4; i++) { fe.scheduleEmbeddedWebViewSync(cx); await Promise.all(tasks.splice(0)); }
+      assert.deepEqual([asked, docA.wvError], [1, HOST_GAVE_UP]);
+      fe.scheduleEmbeddedWebViewSync(cx, true); await Promise.all(tasks.splice(0));
+      assert.equal(asked, 2);
       console.log("CA31_FE_OK");
     `;
     const { stdout: feOut } = await execFileAsync(process.execPath, ["--input-type=module", "-e", feDriver], { timeout: 15000 });

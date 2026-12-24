@@ -3,10 +3,11 @@
 
 import { mkdir, readFile } from "fs/promises";
 import { appHome, exec, setShared, shared } from "herdr";
+import { countHostStart } from "./link-router.js";
 import { shouldRetryWebViewDaemonError } from "./workspace-core.js";
 
 // As in web-viewer/main.js.
-const HOST_VERSION = 3;
+const HOST_VERSION = 4;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -63,6 +64,8 @@ export async function ensureWebViewDaemon(sleepFn = null, forceRefresh = false) 
   const live = await readLiveDaemon(sleepFn);
   if (live) { cachedDaemon = live; return live; }
   if (!daemonBoot) {
+    const starts = countHostStart(shared("web.starts"));
+    setShared("web.starts", starts);
     daemonBoot = (async () => {
       const root = dataRoot();
       const bin = binaryPath();
@@ -114,7 +117,7 @@ fi`;
       ], { timeout: 4000 });
       for (let i = 0; i < 80; i++) {
         const ok = await readLiveDaemon(sleepFn);
-        if (ok) { cachedDaemon = ok; return ok; }
+        if (ok) { cachedDaemon = ok; setShared("web.starts", { ...starts, up: true }); return ok; }
         if (sleepFn) await sleepFn(20);
         else await exec("sh", ["-c", "sleep 0.02"], { timeout: 1000 }).catch(() => {});
       }

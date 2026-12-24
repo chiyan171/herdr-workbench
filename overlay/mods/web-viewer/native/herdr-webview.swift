@@ -9,7 +9,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 3
+let DAEMON_VERSION = 4
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -1214,6 +1214,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     idleTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
       guard let self = self else { return }
       self.reapExpiredPreloads()
+      // Two parts of the app can each start a host at the same moment. The one the file names stays.
+      if otherHost(self.stateFile) != nil { self.shutdownClean(); return }
       if self.slots.isEmpty && self.preloadedSlots.isEmpty && !self.downloads.busy && Date().timeIntervalSince(self.lastActivity) > IDLE_EXIT_SECONDS {
         self.shutdownClean()
       }
@@ -1936,12 +1938,16 @@ private extension Array where Element == String {
 }
 
 func terminatePreviousDaemon(stateFile: String) {
-  let myPid = ProcessInfo.processInfo.processIdentifier
+  if let old = otherHost(stateFile) { _ = Darwin.kill(old, SIGTERM) }
+}
+
+/// The host named in the state file, when that is another one and it runs.
+func otherHost(_ stateFile: String) -> Int32? {
   guard let raw = try? Data(contentsOf: URL(fileURLWithPath: stateFile)),
         let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
-        let oldPid = (st["pid"] as? NSNumber)?.int32Value,
-        oldPid > 1, oldPid != myPid, isHost(oldPid, of: stateFile) else { return }
-  _ = Darwin.kill(oldPid, SIGTERM)
+        let pid = (st["pid"] as? NSNumber)?.int32Value,
+        pid > 1, pid != ProcessInfo.processInfo.processIdentifier, isHost(pid, of: stateFile) else { return nil }
+  return pid
 }
 
 /// Was this process started with that state file? After a crash the number in the file may be any program's.

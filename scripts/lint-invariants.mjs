@@ -1037,8 +1037,8 @@ for (const modName of mods) {
     }
     // A mod that asks for another version than the host has would start a new host every time.
     const version = swiftSrc.match(/^let DAEMON_VERSION = (\d+)$/m)?.[1];
-    for (const [rel, asks] of [[wvMainRel, "const HOST_VERSION = "], ["overlay/mods/file-editor/webview-bridge.js", "const HOST_VERSION = "], ["overlay/mods/file-explorer/main.js", "st?.v !== "]]) {
-      if (!fs.readFileSync(path.join(REPO_ROOT, rel), "utf8").includes(`${asks}${version}`)) fail(rel, 1, "LINT-WV-1", `must ask for version ${version} of the web view host (DAEMON_VERSION in ${wvSwiftRel})`);
+    for (const rel of [wvMainRel, "overlay/mods/file-editor/webview-bridge.js", "overlay/mods/file-explorer/main.js"]) {
+      if (!fs.readFileSync(path.join(REPO_ROOT, rel), "utf8").includes(`const HOST_VERSION = ${version};`)) fail(rel, 1, "LINT-WV-1", `must ask for version ${version} of the web view host (DAEMON_VERSION in ${wvSwiftRel})`);
     }
   }
 }

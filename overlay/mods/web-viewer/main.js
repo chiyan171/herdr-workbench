@@ -15,10 +15,10 @@ import {
   shouldShowLiveWebView, shouldSkipWebSync, webTabLabel,
 } from "./core.js";
 import { openTunnel, tunnelTo } from "./port-tunnel.js";
-import { resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import { HOST_GAVE_UP, countHostStart, resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
 // DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
-const HOST_VERSION = 3;
+const HOST_VERSION = 4;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -80,6 +80,8 @@ async function ensureDaemon(sleepFn, forceRefresh = false) {
     return live;
   }
   if (!bootPromise) {
+    const starts = countHostStart(shared("web.starts"));
+    setShared("web.starts", starts);
     bootPromise = (async () => {
       const bin = binaryPath();
       const src = swiftSourcePath();
@@ -122,6 +124,7 @@ nohup "$1" "$4" "$3" </dev/null >/dev/null 2>&1 &`;
         const ok = await readLiveDaemon(sleepFn);
         if (ok) {
           cachedDaemon = ok;
+          setShared("web.starts", { ...starts, up: true });
           try { setShared("web.daemon", { v: ok.v, port: ok.port, token: ok.token }); } catch {}
           return ok;
         }
@@ -345,6 +348,7 @@ export default class WebViewer extends View {
 
   scheduleSync(cx, forceOpen = false, { allowBind = true } = {}) {
     if (this.disposed || checking() || (this.cut && !this.opened)) return;
+    if (this.error === HOST_GAVE_UP && !forceOpen && !shared("web.daemon")) return;
     const { inActiveSpace, isActiveTab } = this.findOwnTab(allowBind);
     const rect = this.computeCurrentRect();
     const visible = shouldShowLiveWebView({
@@ -364,7 +368,7 @@ export default class WebViewer extends View {
       sig,
       lastSyncSig: this.lastSyncSig,
     })) return;
-    this.pendingSync = { rect, visible, forceOpen, sig };
+    this.pendingSync = { rect, visible, forceOpen: forceOpen || Boolean(this.pendingSync?.forceOpen), sig };
     if (this.syncInFlight) return;
     this.flushSync(cx);
   }
@@ -413,6 +417,9 @@ export default class WebViewer extends View {
       } finally {
         this.syncInFlight = false;
         cx.notify();
+        // The timer asked again while this one was under way. Sent again each time, a slow answer would never end it.
+        const next = this.pendingSync;
+        if (next && shouldSkipWebSync({ forceOpen: next.forceOpen, opened: this.opened, sig: next.sig, lastSyncSig: this.lastSyncSig })) this.pendingSync = null;
         if (this.pendingSync && !this.disposed) this.flushSync(cx);
       }
     });
@@ -641,7 +648,7 @@ export default class WebViewer extends View {
           .when(Boolean(this.error) && !this.cut, (el) => el
             .child(div().w_full().max_w(520).px(16).text_center().text_size(12.5).font_medium().text_color(t.blocked).child(`原生 WebView 加载失败：${this.error}`))
             .child(h_flex().gap(8).flex_wrap().justify_center().px(12)
-              .child(btn("wv-err-retry", "重试", (cx) => this.scheduleSync(cx, true)))
+              .child(btn("wv-err-retry", "重试", (cx) => { setShared("web.starts", null); this.scheduleSync(cx, true); }))
               .child(btn("wv-err-ext", "↗ 外部浏览器打开", (cx) => this.openExternal(cx), { accent: true }))))
           .when(!this.error && !this.cut, (el) => el
             .child(div().text_size(12).text_color(t.dim).child(this.loading ? `正在以原生 120 FPS WebView 加载 ${this.title}…` : this.title)))

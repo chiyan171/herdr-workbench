@@ -85,6 +85,8 @@ beforeEach(() => { W.ran = []; W.notes = []; W.shared.clear(); W.run1 = null; W.
 const LISTEN = (host, port = 0) => `const s = require("http").createServer((q, r) => r.end("hello")).listen(${port}, ${JSON.stringify(host)}, () => require("fs").writeFileSync(process.argv[1], process.pid + " " + s.address().port))`;
 const said = (file) => until(file, () => { try { return fs.readFileSync(file, "utf8").split(" ").map(Number); } catch { return null; } });
 
+const VERSION = Number(/DAEMON_VERSION = (\d+)/.exec(fs.readFileSync(new URL("../overlay/mods/web-viewer/native/herdr-webview.swift", import.meta.url), "utf8"))[1]);
+
 test("the ports of a space are those of its terminals, a server an agent left behind among them", { skip: unix, timeout: 60000 }, async () => {
   const at = (n) => path.join(tmp, n), sockets = at("core"), marks = (dir) => ({ ...process.env, HC_TERMINAL_ID: "t7", HC_TERMINAL_SOCKET: `${dir}/v.sock` });
   // The core, a terminal in it, and a server in a program of that terminal.
@@ -313,10 +315,30 @@ test("a localhost link in a machine's terminal opens through a tunnel, any other
   assert.match(W.notes.at(-1).body, /Connection refused/);
 });
 
+test("a web tab asks a slow host once, and an address given meanwhile is opened", { timeout: 60000 }, async () => {
+  const asked = [], host = http.createServer((q, r) => { let b = ""; q.on("data", (d) => { b += d; }).on("end", () => setTimeout(() => { asked.push([q.url, JSON.parse(b).url]); r.end('{"ok":true}'); }, 150)); }).listen(0, "127.0.0.1");
+  await new Promise((r) => host.once("listening", r));
+  W.shared.set("web.daemon", { v: VERSION, port: host.address().port, token: "t" });
+  W.props = { url: "http://127.0.0.1:4100/one" };
+  const { default: Tab } = await import("../overlay/mods/web-viewer/main.js?slow"); // one that has not found another host yet
+  const v = new Tab(), cx = { notify() {}, sleep, focus_handle: () => el, timer: { every: () => ({ cancel() {} }) }, spawn(fn) { if (!String(fn).includes("nextCommand")) fn(cx).catch(() => {}); } };
+  v.init(null, cx);
+  const timer = setInterval(() => v.scheduleSync(cx), 20); // as the tab's own timer does
+  try {
+    await sleep(1200);
+    assert.ok(asked.length <= 2, asked.join());
+    v.lastAppearance = "dark"; v.scheduleSync(cx);
+    v.targetUrl = "http://127.0.0.1:4100/two"; v.scheduleSync(cx, true);
+    await sleep(800);
+    assert.deepEqual(asked.at(-1), ["/open", "http://127.0.0.1:4100/two"]);
+    assert.ok(asked.length <= 4, asked.join());
+  } finally { clearInterval(timer); host.close(); host.closeAllConnections(); }
+});
+
 test("the browser tab shows a machine's page only while its tunnel is up, and the last tab to close ends it", { timeout: 60000 }, async () => {
   const asked = [], host = http.createServer((q, r) => { let b = ""; q.on("data", (d) => { b += d; }).on("end", () => { asked.push([q.url, b && JSON.parse(b)]); r.end('{"ok":true}'); }); }).listen(0, "127.0.0.1");
   await new Promise((r) => host.once("listening", r));
-  const daemon = { v: 3, port: host.address().port, token: "t" };
+  const daemon = { v: VERSION, port: host.address().port, token: "t" };
   W.shared.set("web.daemon", daemon);
   let work = Promise.resolve();
   const cx = { notify() {}, sleep: (ms) => sleep(ms), focus_handle: () => el, timer: { every: () => ({ cancel() {} }) }, spawn(fn) { const p = fn(cx); work = Promise.all([work, p]).catch(() => {}); } };

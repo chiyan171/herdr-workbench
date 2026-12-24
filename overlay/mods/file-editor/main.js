@@ -53,7 +53,7 @@ import { scanMarkdownBlocks } from "./markdown-images.mjs";
 import { closeMedia, closeMermaid, mediaFor, mermaidFor, prepareMedia, prepareMermaid, retryMedia, retryMermaid } from "./markdown-media.js";
 import { computeMermaidDisplaySize, hashMermaidDiagram, isDarkThemeColor } from "./mermaid-core.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import { HOST_GAVE_UP, classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 import {
   classifyWorkspaceDoc, computeDocInitialScale, computeEmbeddedHtmlRect, computeImageScale,
   computeMarkdownDiagramMaxWidth, computeMarkdownFrameWidth,
@@ -1457,6 +1457,7 @@ export default class FileEditor extends View {
     } catch {}
     const { isHostTabActive } = this.resolveOwnTab(Boolean(this._renderedOnce));
     const curDoc = this.doc(this.cur);
+    if (curDoc?.wvError === HOST_GAVE_UP && !forceOpen && !shared("web.daemon")) return;
     const hasActiveHtmlDoc = Boolean(curDoc && !curDoc.of && curDoc.workspaceKind === "native-html" && !curDoc.hibernated);
     const isHtmlSourceMode = Boolean(curDoc?.wvSourceMode);
     const modalOpen = Boolean(shared("herdr.modalOpen") || this.closing || this.mermaidLightbox);
@@ -1505,7 +1506,7 @@ export default class FileEditor extends View {
       rect,
       visible,
       appearance: this.wvLastAppearance,
-      forceOpen,
+      forceOpen: forceOpen || Boolean(this.wvPendingSync?.forceOpen && this.wvPendingSync.tid === tid),
       sig,
     };
     if (this.wvSyncInFlight) return;
@@ -1772,7 +1773,12 @@ export default class FileEditor extends View {
               }
             }
           }
-          if (ok) this.wvLastSig = job.sig;
+          if (ok) {
+            this.wvLastSig = job.sig;
+            // Asked for again while this one was under way: sent again each time, a slow answer would never end it.
+            const next = this.wvPendingSync;
+            if (next && !next.forceOpen && next.sig === job.sig && (!next.visible || next.doc?.wvOpened)) this.wvPendingSync = null;
+          }
         }
       } finally {
         this.wvSyncInFlight = false;
@@ -4187,6 +4193,7 @@ export default class FileEditor extends View {
               d.wvError = null;
               d.wvOpened = false;
               this.wvLastSig = "";
+              setShared("web.starts", null);
               this.scheduleEmbeddedWebViewSync(cx, true);
             }))
           : div().text_size(12).text_color(t.dim).child(`正在以原生 120 FPS WebView 渲染 ${d.name}…`)));
