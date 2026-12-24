@@ -921,6 +921,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     let daemonFile = "\(annotatorDataRoot)/daemon.json"
     guard let raw = try? Data(contentsOf: URL(fileURLWithPath: daemonFile)),
           let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          (st["v"] as? NSNumber)?.intValue == 2,
           let port = (st["port"] as? NSNumber)?.intValue,
           let tok = st["token"] as? String, port > 0 else { return nil }
     if syncLocalHttp(method: "GET", url: "http://127.0.0.1:\(port)/health", token: tok, body: nil) != nil {
@@ -932,7 +933,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private func ensureAnnotatorDaemon() -> (port: Int, token: String)? {
     if let live = readLiveAnnotatorDaemon() { return live }
     guard FileManager.default.fileExists(atPath: annotatorDaemonScriptPath) else { return nil }
-    let boot = "mkdir -p \"$2\"; nohup node \"$1\" \"$2\" </dev/null >/dev/null 2>&1 &"
+    let boot = "mkdir -p \"$2\"; nohup node \"$1\" \"$2/daemon.json\" \"$2\" </dev/null >/dev/null 2>&1 &"
     _ = runTool("sh", ["-c", boot, "wv-annot-boot", annotatorDaemonScriptPath, annotatorDataRoot])
     for _ in 0..<40 {
       usleep(60_000)
@@ -954,29 +955,13 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         if let res = syncLocalHttp(method: "GET", url: "http://127.0.0.1:\(port)/history?limit=\(limit)", token: tok, body: nil) {
           return (res["history"] ?? [], nil)
         }
-      } else if action == "submit_to_agent" {
-        if let res = syncLocalHttp(method: "POST", url: "http://127.0.0.1:\(port)/submit", token: tok, body: payload) {
-          if let err = res["error"] as? String { return (nil, err) }
-          return (res["record"] ?? res, nil)
+      } else if action == "submit_to_agent" || action == "resend_history" {
+        let ep = action == "submit_to_agent" ? "submit" : "resend"
+        guard let res = syncLocalHttp(method: "POST", url: "http://127.0.0.1:\(port)/\(ep)", token: tok, body: payload, timeout: 40) else {
+          return (nil, "批注后台没有回应，请先看 Agent 有没有收到")
         }
-      } else if action == "resend_history" {
-        if let res = syncLocalHttp(method: "GET", url: "http://127.0.0.1:\(port)/history?limit=100", token: tok, body: nil),
-           let arr = res["history"] as? [[String: Any]],
-           let id = payload["id"] as? String,
-           let found = arr.first(where: { ($0["id"] as? String) == id }) {
-          let subBody: [String: Any] = [
-            "terminal": (payload["terminal"] as? String) ?? (found["terminal"] as? String) ?? "",
-            "url": found["url"] ?? "",
-            "title": found["title"] ?? "",
-            "screenshotPath": found["screenshotPath"] ?? "",
-            "globalNote": found["globalNote"] ?? found["prompt"] ?? "",
-            "annotations": [],
-          ]
-          if let sub = syncLocalHttp(method: "POST", url: "http://127.0.0.1:\(port)/submit", token: tok, body: subBody) {
-            if let err = sub["error"] as? String { return (nil, err) }
-            return (sub["record"] ?? sub, nil)
-          }
-        }
+        if let err = res["error"] as? String { return (nil, err) }
+        return (res["record"] ?? res, nil)
       }
     }
     // Fallback if annotator-daemon isn't running yet: list_agents via herdr-app ls
@@ -1008,12 +993,12 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       }
       return ([], nil)
     }
-    return (nil, "Annotator daemon unavailable")
+    return (nil, "批注后台没有启动，请确认已安装 Node.js 22.5 或更新版本")
   }
 
-  private func syncLocalHttp(method: String, url: String, token: String, body: [String: Any]?) -> [String: Any]? {
+  private func syncLocalHttp(method: String, url: String, token: String, body: [String: Any]?, timeout: TimeInterval = 8) -> [String: Any]? {
     guard let u = URL(string: url) else { return nil }
-    var req = URLRequest(url: u, timeoutInterval: 8.0)
+    var req = URLRequest(url: u, timeoutInterval: timeout)
     req.httpMethod = method
     req.setValue(token, forHTTPHeaderField: "x-annotator-token")
     if let b = body {
@@ -1028,7 +1013,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       }
       sem.signal()
     }.resume()
-    _ = sem.wait(timeout: .now() + 9.0)
+    _ = sem.wait(timeout: .now() + timeout + 1)
     return result
   }
 

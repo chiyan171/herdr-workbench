@@ -194,7 +194,7 @@ test("BH1: all QuickJS fetchWithTimeout helpers enforce strict ShellFetchOptions
   assert.match(readMod("overlay/mods/scheduler/main.js"), /(?:fetchWithTimeout\([^)]*3000,\s*sleepFn\)|schedRpcOpts\(sleepFn,\s*3000\))/);
   assert.match(readMod("overlay/mods/scheduler/main.js"), /(?:fetchWithTimeout\([^)]*5000,\s*sleepFn\)|schedRpcOpts\(sleepFn,\s*5000\))/);
   assert.match(readMod("overlay/mods/browser-annotator/main.js"), /(?:fetchWithTimeout\([^)]*3000,\s*sleepFn\)|annRpcOpts\(sleepFn,\s*3000\))/);
-  assert.match(readMod("overlay/mods/browser-annotator/main.js"), /(?:fetchWithTimeout\([^)]*5000,\s*sleepFn\)|annRpcOpts\(sleepFn,\s*5000\))/);
+  assert.match(readMod("overlay/mods/browser-annotator/main.js"), /(?:fetchWithTimeout\([^)]*5000,\s*sleepFn\)|annRpcOpts\(sleepFn,\s*(?:5000|timeoutMs)\))/);
   assert.match(readMod("overlay/mods/docview/engine.js"), /(?:fetchWithTimeout\([\s\S]{0,260}?(?:15000|timeoutMs),\s*sleepFn\)|dvRpcOpts\(sleepFn,\s*timeoutMs\))/);
   assert.match(readMod("overlay/mods/pane-names/main.js"), /(?:fetchWithTimeout\([\s\S]{0,260}?5000,\s*cx\)|_rpcOpts\(cx,\s*5000\))/);
 });
