@@ -221,15 +221,16 @@ export function decideToolAction({
   if (pendingCreate && pendingCreate.space === space.id && pendingCreate.kind === kind && now - (pendingCreate.at ?? 0) < PENDING_CREATE_MS) {
     return { action: "noop" };
   }
+  // Keys in alphabetical order: Herdr saves props so, and the tab's localStorage goes by them as written.
   let props;
   if (kind === "editor") {
     props = { workspace: space.id };
   } else if (kind === "sessions" || kind === "prompts" || kind === "scheduler" || kind === "browser") {
     const { cwd, on } = resolveSpaceFolder(space, allPanes, focus);
-    props = { standalone: true, bare: true, space: space.id, ...(on ? { on } : {}), ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };
+    props = { bare: true, ...(on ? { on } : {}), ...(typeof cwd === "string" && cwd ? { root: cwd } : {}), space: space.id, standalone: true };
   } else {
     const { cwd, on } = resolveSpaceFolder(space, allPanes, focus);
-    props = { standalone: true, bare: true, space: space.id, on, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}) };
+    props = { bare: true, on, ...(typeof cwd === "string" && cwd ? { root: cwd } : {}), space: space.id, standalone: true };
   }
   return {
     action: "create",

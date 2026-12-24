@@ -2,6 +2,7 @@
 //
 // The real mod runs on real git repositories. What would reach GitHub is kept and answered here.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
@@ -76,7 +77,7 @@ const kit = `${head}
   export class View { spawn(fn) { W.cx.spawn(fn); } }
   export const div = W.el, svg = W.el, image = W.el, v_flex = W.el, h_flex = W.el, v_virtual_list = (_id, n, _h, _key, rows) => W.el().children(rows({ start: 0, end: Math.min(n, 40) }));
   const wrap = { new: W.el, markdown: W.el }, handle = { new: () => ({ scroll_to_item() {}, release() {} }) };
-  export const PathBuilder = wrap, Input = wrap, Textarea = wrap, Editor = wrap, TextView = wrap, Checkbox = wrap, Scrollbar = { vertical: W.el, horizontal: W.el };
+  export const PathBuilder = { stroke: W.el, fill: W.el }, Input = wrap, Textarea = wrap, Editor = wrap, TextView = wrap, Checkbox = wrap, Scrollbar = { vertical: W.el, horizontal: W.el };
   export const VirtualListScrollHandle = handle, ScrollHandle = handle, InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
 const herdr = `${head}
   export const exec = (...a) => W.exec(...a), hc = async () => ({ code: 1, stdout: "", stderr: "" }), run = (...a) => { W.runs.push(a); }, notify = (n) => { W.notes.push(n); };
@@ -88,12 +89,23 @@ const herdr = `${head}
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 registerHooks({ resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : spec === "herdr" ? url(herdr) : next(spec, ctx)) });
 
-const kept = new Map();
-Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => { kept.set(k, String(v)); } } });
+// As Herdr keeps them: a file for a mod's copies with the same props, as they are written, key order
+// included. None for a mod without props has another name.
+const stores = path.join(tmp, "data/git-panel");
+const storeFile = (props) => path.join(stores, Object.keys(props ?? {}).length ? `store-${createHash("sha256").update(JSON.stringify(props)).digest("hex").slice(0, 16)}.json` : "store.json");
+const readStore = (props) => { try { return JSON.parse(fs.readFileSync(storeFile(props), "utf8")); } catch { return {}; } };
+const writeStore = (props, all) => { fs.mkdirSync(stores, { recursive: true }); fs.writeFileSync(storeFile(props), JSON.stringify(all)); };
+Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+  getItem: (k) => readStore(W.props)[k] ?? null, setItem: (k, v) => { writeStore(W.props, { ...readStore(W.props), [k]: String(v) }); },
+} });
+// Herdr gives a saved tab its props back with the keys sorted.
+const sorted = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
 
 const { default: GitPanel } = await import("../overlay/mods/git-panel/main.js");
 const forgeCli = await import("../overlay/mods/git-panel/forge-cli.js");
+const tabTools = await Promise.all(["tabs-names", "pane-names"].map((mod) => import(`../overlay/mods/${mod}/tab-tools.js`)));
 const theme = new Proxy({}, { get: () => "#808080" });
+globalThis.window = { paint_path: W.el };
 
 const find = (el, id) => {
   const n = el?.node;
@@ -247,4 +259,149 @@ test("GIT-6: Approve on GitLab sends no text, so it keeps what was written", asy
   await settle();
   assert.ok(said.some((s) => /^mr approve 5/.test(s)), said.join("\n"));
   assert.equal(f.commentInput.value(), "Not sent");
+});
+
+// Herdr with some spaces, each on a folder with one shell in it. A Git view is drawn in the space that
+// is shown: the dock, or the space's Git tab.
+function app(...folders) {
+  fs.rmSync(stores, { recursive: true, force: true });
+  W.shared = {}; W.layout = { content: { mod: "git-panel" } };
+  W.spaces = folders.map(({ root, on = null }, i) => ({ id: `s${i}`, folder: root, machine: on, active: i === 0, tabs: [{ id: `t${i}`, active: true }] }));
+  W.panes = W.spaces.map((s) => ({ pane: `p-${s.id}`, tab: s.tabs[0].id, terminal: `x-${s.id}`, cwd: s.folder, program: { shell: true } }));
+}
+const show = (tab) => { for (const s of W.spaces) { const here = s.tabs.some((t) => t.id === tab); s.active = here; if (here) for (const t of s.tabs) t.active = t.id === tab; } };
+const go = (i) => show(`t${i}`);
+const drawn = async (view) => {
+  if (view.tab) show(view.tab); else go(W.spaces.findIndex((s) => s.active));
+  for (let i = 0; i < 2; i++) { W.props = view.props; view.p.render(cx); await settle(); }
+  return view;
+};
+async function open(props) {
+  const p = new GitPanel(), tab = props && `g${W.panes.length}`;
+  if (tab) {
+    W.spaces.find((s) => s.id === props.space).tabs.push({ id: tab });
+    W.panes.push({ pane: `p-${tab}`, tab, mod: "git-panel" });
+    show(tab);
+  }
+  W.props = props;
+  p.init({}, cx);
+  return drawn({ p, props, tab });
+}
+const dock = () => open(undefined);
+// What the title bar asks for, with the shell in `cwd`.
+function tabProps(i = 0, cwd = W.spaces[i].folder, tools = tabTools[0]) {
+  const space = W.spaces[i], focus = { pane: `p-${space.id}`, tab: space.tabs[0].id, cwd };
+  return tools.decideToolAction({ kind: "git", space, selectedTabId: focus.tab, panesByTab: new Map(), allPanes: W.panes, focus, fileTabs: {}, toolTabs: {} }).props;
+}
+// The app quits and starts: shared state and the stores are on disk, and a tab has its props back.
+async function restart(...views) {
+  for (const v of views) { W.props = v.props; await v.p.close(); }
+  await settle();
+  W.shared = JSON.parse(JSON.stringify(W.shared));
+  return (props) => open(sorted(props));
+}
+const write = async (view, text) => { W.props = view.props; view.p.input.type(text); await drawn(view); };
+const says = (view) => [view.p.input.value(), view.p.message];
+const both = (text) => [text, text];
+
+test("GIT-4: a commit message is still there after a restart, wherever the Git tab came from", async () => {
+  const r = repo();
+  r.put("src/b.txt", "new\n");
+  for (const [what, on, make] of [
+    ["the dock", null, () => undefined],
+    ["the title bar", null, () => tabProps()],
+    ["a pane's header", null, () => tabProps(0, r.root, tabTools[1])],
+    ["a shell in a subfolder", null, () => { W.panes[0].cwd = path.join(r.root, "src"); return tabProps(0, W.panes[0].cwd); }],
+    ["another machine", "box", () => tabProps()],
+  ]) {
+    app({ root: r.root, on });
+    const view = await open(make());
+    assert.equal(view.p.root, r.root, what);
+    await write(view, `from ${what}`);
+    view.p.remember("mainTab", "github"); await drawn(view);
+    const again = await (await restart(view))(view.props);
+    assert.deepEqual(says(again), both(`from ${what}`), what);
+    assert.equal(again.p.mainTab, "github", `${what}: the view's own settings`);
+    await write(again, "changed after it");
+    assert.deepEqual(says(await (await restart(again))(again.props)), both("changed after it"), `${what}, twice`);
+  }
+});
+
+test("GIT-17: every Git view of a repository has the same message", async () => {
+  const r = repo();
+  r.put("src/b.txt", "new\n");
+  app(r, r);
+  const side = await dock(), tab = await open(tabProps());
+  await write(tab, "from the tab");
+  assert.deepEqual(says(await drawn(side)), both("from the tab"));
+  await write(side, "from the dock");
+  assert.deepEqual(says(await drawn(tab)), both("from the dock"));
+  assert.deepEqual(says(await open(tabProps(0, path.join(r.root, "src")))), both("from the dock"), "a tab opened from a subfolder");
+  go(1);
+  assert.deepEqual(says(await open(tabProps(1))), both("from the dock"), "a tab of another space on the same repository");
+  go(0);
+
+  W.props = side.props; side.p.commit(cx); await settle();
+  assert.equal(r.git("log", "-1", "--format=%s"), "from the dock");
+  for (const v of [side, tab]) assert.deepEqual(says(await drawn(v)), both(""), "committed: gone in both");
+
+  // Written in one view while another one commits: the new words stay.
+  r.put("c.txt", "x\n");
+  side.p.refresh(cx); await settle();
+  await write(side, "second"); await drawn(tab);
+  W.props = side.props; side.p.commit(cx);
+  await write(tab, "third, typed during the commit");
+  await settle();
+  assert.equal(r.git("log", "-1", "--format=%s"), "second");
+  for (const v of [side, tab]) assert.deepEqual(says(await drawn(v)), both("third, typed during the commit"));
+});
+
+test("GIT-4: messages of two repositories never mix, and writing one does not drop the other", async () => {
+  const [a, b] = [repo(), repo()];
+  app(a, b);
+  const one = await open(tabProps(0));
+  go(1);
+  const two = await open(tabProps(1));
+  await write(two, "for b");
+  go(0);
+  await write(one, "for a");
+  go(1);
+  assert.deepEqual(says(await drawn(two)), both("for b"));
+  const side = await dock();
+  assert.deepEqual(says(side), both("for b"));
+  go(0);
+  await drawn(side);
+  assert.deepEqual(says(await drawn(side)), both("for a"), "the dock follows the space");
+  const start = await restart(one, two, side);
+  assert.deepEqual(says(await start(one.props)), both("for a"));
+  go(1);
+  assert.deepEqual(says(await start(two.props)), both("for b"));
+});
+
+test("GIT-4: messages that the last version kept in each view are still there", async () => {
+  const [a, b] = [repo(), repo()], key = (r) => JSON.stringify([null, r.root]);
+  const old = (props, drafts) => writeStore(props, { mainTab: "git", commitDrafts: JSON.stringify(drafts) });
+  // As that version made a tab, and what became of it over a restart.
+  const asMade = (r, i) => ({ standalone: true, bare: true, space: `s${i}`, on: null, root: r.root });
+  app(a, b);
+  old(asMade(a, 0), { [key(a)]: "for a, before the first restart" });
+  old(sorted(asMade(b, 1)), { [key(b)]: "for b, in a tab" });
+  old(undefined, { [key(b)]: "for b, in the dock" });
+  fs.writeFileSync(path.join(stores, "store-0000000000000000.json"), "{ damaged");
+
+  let tab = await open(sorted(asMade(a, 0)));
+  assert.deepEqual(says(tab), both("for a, before the first restart"));
+  go(1);
+  const [, text] = says(await dock());
+  for (const one of ["for b, in a tab", "for b, in the dock"]) assert.ok(text.includes(one), text);
+
+  // Taken over once: a message that was sent does not come back out of an old file.
+  go(0);
+  a.put("n.txt", "x\n");
+  tab.p.refresh(cx); await settle();
+  W.props = tab.props; tab.p.commit(cx); await settle();
+  assert.equal(a.git("log", "-1", "--format=%s"), "for a, before the first restart");
+  tab = await (await restart(tab))(tab.props);
+  assert.deepEqual(says(tab), both(""));
+  assert.equal(fs.readFileSync(path.join(stores, "store-0000000000000000.json"), "utf8"), "{ damaged");
 });

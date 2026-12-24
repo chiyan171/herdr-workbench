@@ -22,7 +22,7 @@ Preconditions:
 - **See the change.** `node $V key ctrl-cmd-g`, `node $V see "全暂存" 15`, `node $V shot git-changes`. The right column is titled `工作区更改 & 提交 (1)` and lists `app.js`.
 - **Stage.** `node $V click "全暂存"`. `git -C $D diff --cached --name-only` prints `src/app.js`.
 - **Commit.** `node $V type "verify commit 中文" --at "Commit message"`, `node $V see "verify commit"`, `node $V click "Commit 1 file"`, `node $V shot git-committed`. `git -C $D log --oneline` has the new commit and `git -C $D status --short` prints nothing.
-- **Without clicks.** `node $V do tabs-names.tell-git-write` fills the message from the agent CLI: put a shell stub for `claude` that prints one line for `-p` in `$WBV_DIR/bin` first. `node $V do tabs-names.tell-git-push`, `tell-git-pull`, `tell-git-fetch`, `tell-git-refresh` and `tell-git-branches` press the panel's other buttons. In the dock, a draft is still there after `node $V restart` and after a look at another Space.
+- **Without clicks.** `node $V do tabs-names.tell-git-write` fills the message from the agent CLI: put a shell stub for `claude` that prints one line for `-p` in `$WBV_DIR/bin` first. `node $V do tabs-names.tell-git-push`, `tell-git-pull`, `tell-git-fetch`, `tell-git-refresh` and `tell-git-branches` press the panel's other buttons. In the dock and in a Git tab, a draft is still there after `node $V restart` and after a look at another Space.
 - **Finish a merge.** Make a conflict: on a clean `$D`, commit a different `src/app.js` on a branch `other` and on `main`, then `git -C $D merge other`. The panel shows `Merge in progress` with `Continue` and `Abort`. Write the resolved file, then `node $V click "全暂存"` and `node $V click "Continue"`. Before the file is resolved, `全暂存` says `Resolve first` and stages nothing. After it, the file is staged and `Continue` makes the merge commit. `git -C $D status --short` is empty and `git -C $D log --merges --oneline` lists it.
 
 ## Gotchas
@@ -33,5 +33,5 @@ Preconditions:
 - `AI生成提交` would call an agent CLI. Only the stub is on the path, so its result proves nothing about the real one.
 - `gh` and `glab` are not on the path. For the pull request tabs, see [Pull requests](pull-requests.md).
 - The window does not refresh the panel while the screen is locked. Take two shots and read the second, or close the tab and open it again.
-- The dock and the Git tab keep separate message drafts, and so does a tab opened from another folder of the repository. The first restart after a Git tab was opened gives it a new, empty store, so its draft is gone.
+- A message draft belongs to the repository: the dock and every Git tab on it show the same one. It is in `$H/.config/herdr-app/shared.json` under `git-panel.commitDrafts`.
 - A tab with about 6000 changed files or more can say `This view could not be rendered`. Keep fixtures below that.

@@ -40,11 +40,7 @@ chmod +x $W/bin/gh; cp $W/bin/gh $W/bin/glab
 git -C $D remote add origin https://github.com/o/r.git
 ```
 
-- **List.** `node $V key ctrl-cmd-g`, `node $V see "GitHub PR" 15`, `node $V click "GitHub PR"`, `node $V see "Change 7" 15`. `$W/forge.log` has a `gh pr list … --repo o/r` and a `gh pr view 7`. The click is **Not driven yet**. With the screen locked, this opens the same tab:
-  1. `node $V key ctrl-cmd-g`, then `node $V restart`. The first restart gives the tab a new settings file, so it comes first.
-  2. `echo x >> $D/README.md`, `node $V do tabs-names.tell-git-write` with a shell stub for `claude` (see [Commit](git-commit.md)), wait five seconds, `node $V shot draft` twice. The tab now has `$H/.config/herdr-app/data/git-panel/store-*.json`.
-  3. Add `"mainTab": "github"` to that JSON.
-  4. `node $V restart`, wait ten seconds, `node $V shot pr-list` twice and read the second one.
+- **List.** `node $V key ctrl-cmd-g`, `node $V see "GitHub PR" 15`, `node $V click "GitHub PR"`, `node $V see "Change 7" 15`. `$W/forge.log` has a `gh pr list … --repo o/r` and a `gh pr view 7`. The click is **Not driven yet**. With the screen locked, the dock can be opened on the same list: `mkdir -p $H/.config/herdr-app/data/git-panel`, `echo '{"sidebarTab":"forge"}' > $H/.config/herdr-app/data/git-panel/store.json`, `node $V restart`, `node $V key cmd-shift-g`, wait five seconds, `node $V shot pr-list` twice and read the second one.
 - **Errors.** `echo net > $W/forge-mode` (or `auth`, `bad`), delete `$H/.config/herdr-app/data/git-panel/forge-cache.json`, `node $V restart`. Within fifteen seconds the list says `GitHub 连接/读取异常`, the reason, `重试` and `打开配置`.
 - **Comment and review.** **Not driven yet.** Select #8, type in `输入评论或评审意见…`, click `发表评论`. The log has `pr comment 8 --body …`. With mode `net` the text stays.
 - **Merge and close.** **Not driven yet.** `Merge…` asks first and names the number; `确认合并` logs `pr merge 8 --merge`. `关闭` does not ask.

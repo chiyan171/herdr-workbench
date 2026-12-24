@@ -15,7 +15,7 @@
 // The panel reads only while it is on screen (shows()), and writes only what ops.js lists.
 
 import { createHash } from "crypto";
-import { mkdir, readFile, writeFile } from "fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "fs/promises";
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, TextareaState, Textarea, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { appHome, spaces, panes, focused, exec, home, machines, readTextFile, watchFolder, theme, settings, props, openOverlay, nextCommand, run, shared, setShared, layout, checking, window as app } from "herdr";
@@ -74,6 +74,10 @@ const snapDiskPath = (k) => `${appHome()}/data/git-panel/snap-cache/${createHash
 const MOD = "git-panel";
 // The diff pane and the editor: what they read in shared state.
 const DIFF = "git-diff", EDITOR = "file-editor";
+// The commit messages not used yet, { [JSON of a repository's machine and folder]: text }. In shared
+// state, not localStorage: that one goes by a view's props, and the dock, the Git tab of each space
+// and a tab after a restart show the same repository with other props.
+const DRAFTS = "git-panel.commitDrafts";
 const ICON = (name) => `mods/${MOD}/${name}.svg`;
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const CLAUDE = "#d97757";
@@ -174,9 +178,25 @@ function visible() {
   return walk(layout(), true) !== false;
 }
 
+// Once, the messages of the version that kept them in localStorage: Herdr writes that to a file for
+// each set of props. When two views had written different ones for a repository, both stay.
+async function takeOldDrafts() {
+  const dir = `${appHome()}/data/${MOD}`, found = {};
+  for (const name of await readdir(dir).catch(() => [])) {
+    if (!/^store.*\.json$/.test(name)) continue;
+    try {
+      const kept = JSON.parse(JSON.parse(await readFile(`${dir}/${name}`, "utf8")).commitDrafts ?? "{}");
+      for (const [key, text] of Object.entries(kept)) {
+        if (typeof text === "string" && !found[key]?.includes(text)) found[key] = found[key] ? `${found[key]}\n\n${text}` : text;
+      }
+    } catch (e) { console.log(`git-panel ${name}: ${e?.message ?? e}`); }
+  }
+  setShared(DRAFTS, { ...found, ...shared(DRAFTS) });
+}
+
 // Whether this mod's block in the layout is inside the `sheet`, where Herdr 0.1.19 draws its own
 // Changes bare (`props: { bare: true }`). This one takes no new props: views with the same props
-// share `localStorage`, and the commit drafts are kept there. One walk a draw, from `render()`.
+// share `localStorage`, and what the dock was set to is kept there. One walk a draw, from `render()`.
 function inSheet() {
   const walk = (node, inside) => {
     if (!node || typeof node !== "object") return null;
@@ -293,13 +313,8 @@ export default class GitPanel extends View {
     this.prewarmedKey = "";
     this.surveys = new Map();
     this.bad = new Set();
-    this.drafts = new Map();
+    this.drafts = new Map(); // what this view did to a message: { revision, generated?, suggestion? }
     this.writers = new Map();
-    try {
-      for (const [key, text] of Object.entries(JSON.parse(localStorage.getItem("commitDrafts") ?? "{}"))) {
-        if (typeof text === "string" && text) this.drafts.set(key, { text, revision: 0 });
-      }
-    } catch {}
     this.message = "";
     this.input = TextareaState.new({ placeholder: "Commit message" });
     this.input.set_auto_grow(1, 9);
@@ -314,6 +329,7 @@ export default class GitPanel extends View {
     this.input.on("blur", (_e, cx) => { this.typing = false; this.commitTyping = false; cx.notify(); });
     this.reset();
     if (checking()) return;
+    if (!shared(DRAFTS)) cx.spawn(takeOldDrafts);
     const initCtx = this.key();
     if (this.hydrateSnap(initCtx)) this.context = initCtx;
     if (this.shows()) {
@@ -344,7 +360,6 @@ export default class GitPanel extends View {
   }
 
   close() {
-    if (this.pending?.commitDrafts !== undefined) localStorage.setItem("commitDrafts", this.pending.commitDrafts);
     this.turn = (this.turn ?? 0) + 1;
     for (const w of this.watches ?? []) w?.cancel?.();
     this.watches = [];
@@ -391,22 +406,22 @@ export default class GitPanel extends View {
 
   get writing() { return this.writers.get(this.draftKey); }
 
+  draftText(key) { return shared(DRAFTS)?.[key] ?? ""; }
+
   showDraft(key) {
     this.draftKey = key;
-    const text = this.drafts.get(key)?.text ?? "";
+    const text = this.draftText(key);
     if (text !== this.input.value()) this.input.set_value(text);
     this.message = text;
   }
 
   setDraft(key, text) {
-    const draft = this.drafts.get(key) ?? { text: "", revision: 0 };
-    if (text !== draft.text) {
-      draft.text = text;
+    const { [key]: was = "", ...others } = shared(DRAFTS) ?? {};
+    if (text !== was) {
+      const draft = this.drafts.get(key) ?? { revision: 0 };
       draft.revision++;
       this.drafts.set(key, draft);
-      const saved = {};
-      for (const [id, entry] of this.drafts) if (entry.text) saved[id] = entry.text;
-      this.remember("commitDrafts", JSON.stringify(saved));
+      setShared(DRAFTS, text ? { ...others, [key]: text } : others);
     }
     if (key === this.draftKey) this.showDraft(key);
   }
@@ -1132,15 +1147,13 @@ export default class GitPanel extends View {
     }
     cx.notify();
     const key = JSON.stringify([r.on ?? null, r.root]);
-    const draft = this.drafts.get(key);
-    const revision = draft?.revision;
+    const revision = this.drafts.get(key)?.revision;
     const done = await ops.perform(r);
     if (!done.error && r.op === "commit") {
       this.writers.delete(key);
-      if (draft) {
-        delete draft.suggestion;
-        if (draft.revision === revision && draft.text.trim() === r.message) this.setDraft(key, "");
-      }
+      const draft = this.drafts.get(key);
+      if (draft) delete draft.suggestion;
+      if (draft?.revision === revision && this.draftText(key).trim() === r.message) this.setDraft(key, "");
     }
     if (this.job !== r || key !== this.draftKey) return;
     this.job = null; this.busy = null;
@@ -1332,7 +1345,7 @@ export default class GitPanel extends View {
     const st = this.status, root = this.root, on = this.on;
     if (this.writing || !root || !(st.staged.length + st.unstaged.length)) return;
     const who = this.activeWriter(), key = this.draftKey;
-    const draft = this.drafts.get(key) ?? { text: "", revision: 0 };
+    const draft = this.drafts.get(key) ?? { revision: 0 };
     this.drafts.set(key, draft);
     const job = { at: Date.now(), who };
     this.writers.set(key, job); this.note = null;
@@ -1350,7 +1363,7 @@ export default class GitPanel extends View {
       this.writers.delete(key);
       if (done.error) {
         if (key === this.draftKey) this.note = { error: done.error, at: Date.now() };
-      } else if (!draft.text.trim() || draft.text === draft.generated) {
+      } else if (!this.draftText(key).trim() || this.draftText(key) === draft.generated) {
         this.fill(key, done.message);
       } else {
         draft.suggestion = done.message;
@@ -2806,6 +2819,8 @@ export default class GitPanel extends View {
     this._inTabPane = Boolean(activeTabId && allPanes.some((x) => x.tab === activeTabId && x.mod === MOD));
     for (const [name, value] of Object.entries(this.pending)) localStorage.setItem(name, value);
     this.pending = {};
+    // Written, or committed, in another view of the repository.
+    if (this.draftKey && this.draftText(this.draftKey) !== this.message) this.showDraft(this.draftKey);
     const shown = isGitPanelVisible({
       pin: this.pin,
       standalone: this.standalone,
