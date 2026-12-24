@@ -346,6 +346,131 @@ test("with two Herdr windows a page goes to its own, and to none it can't tell a
   assert.equal((await probe({ home: await herdr({ HOME: "/opt/ana" }) })).home, "/opt/ana/.config/herdr-app");
 });
 
+const LONG = "<p style='height:3000px'>tall</p>";
+const local = (name, html) => { const at = path.join(tmp, name); fs.writeFileSync(at, `<!doctype html>${html}`); return at; };
+const openFile = async (file) => {
+  await host("/open", { tabId: "a", file, visible: true, force: true });
+  await until("the file", async () => { const s = await host("/state?tabId=a"); return !s.loading && s.title; });
+  await js("window.first = true; return 1");
+  await clear();
+};
+const first = async () => (await js("return Boolean(window.first)")).value;
+
+test("a page can be a phone, a tablet or a desktop wide, and light or dark, by itself", { skip, timeout: 60000 }, async () => {
+  await host("/close", { tabId: "a" });
+  await host("/open", { tabId: "a", url: `${base}/plain`, visible: true, appearance: "light" });
+  await until("the page", async () => (await title()) === "plain");
+  const wide = async () => (await js("return innerWidth")).value;
+  const [tab] = (await docked()).size;
+  assert.equal(tab, 900);
+  const seen = [];
+  for (let i = 0; i < 4; i++) { const s = await act("width"); await sleep(150); seen.push([s.width, await wide()]); }
+  assert.deepEqual(seen, [["phone", 390], ["tablet", 820], ["desktop", 1280], ["", tab]], "wider than the tab is made smaller, not cut off");
+  await act("width"); await act("zoom-in"); await sleep(150);
+  assert.ok(Math.abs(await wide() - 390) <= 1, "zoom makes the phone bigger, not its page narrower");
+
+  const dark = async () => (await js("return matchMedia('(prefers-color-scheme: dark)').matches")).value;
+  assert.equal(await dark(), false);
+  assert.equal((await act("scheme")).dark, true);
+  await until("dark", dark);
+  await open(`${base}/shop`, "b");
+  assert.equal(await dark(), false, "another tab stays as it was");
+  await host("/sync", { tabId: "a", activeTabId: "a", visible: true, appearance: "dark" });
+  assert.equal((await act("scheme")).dark, false, "a click always changes what is shown");
+  await until("light", async () => !(await dark()));
+
+  await host("/close", { tabId: "b" });
+  await host("/close", { tabId: "a" });
+  await host("/open", { tabId: "a", url: `${base}/plain`, visible: true, appearance: "light" });
+  const again = await host("/state?tabId=a");
+  assert.deepEqual([again.width, again.dark, again.zoom], ["", false, 1], "a new tab starts as usual");
+});
+
+test("a local page loads again after a save, once, where the person was", { skip, timeout: 60000 }, async () => {
+  const css = path.join(tmp, "site.css"), page = local("live.html", `<title>one</title><link rel=stylesheet href=site.css>${LONG}`);
+  fs.writeFileSync(css, "p { color: rgb(1, 0, 0) }");
+  await openFile(page);
+  await js("scrollTo(0, 700); return 1");
+  await sleep(1200);
+  assert.equal(await first(), true, "nothing changed, nothing loads");
+
+  await js("sessionStorage.n = 0; addEventListener('pagehide', () => { sessionStorage.n++; }); return 1");
+  for (let i = 0; i < 8; i++) { local("live.html", `<title>save ${i}</title><link rel=stylesheet href=site.css><script>addEventListener('pagehide', () => { sessionStorage.n++; })</script>${LONG}`); await sleep(150); }
+  await until("the last save", async () => (await title()) === "save 7");
+  await sleep(1300);
+  assert.deepEqual((await js("return [sessionStorage.n, scrollY]")).value, ["1", 700], "once for all the saves, at the same place");
+
+  // As an editor saves: a new file takes the old one's place.
+  fs.writeFileSync(`${css}.new`, "p { color: rgb(2, 0, 0) }");
+  fs.renameSync(`${css}.new`, css);
+  await until("its style sheet", async () => (await js("return getComputedStyle(document.querySelector('p')).color")).value === "rgb(2, 0, 0)");
+});
+
+test("a local page nobody sees waits, and loads again once it is shown", { skip, timeout: 60000 }, async () => {
+  await openFile(local("back.html", "<title>one</title>"));
+  await host("/sync", { tabId: "a", visible: false });
+  local("back.html", "<title>two</title>");
+  await sleep(1600);
+  assert.equal(await first(), true, "hidden");
+  await host("/sync", { tabId: "a", activeTabId: "a", visible: true });
+  await until("the change", async () => (await title()) === "two");
+
+  await open(`${base}/plain`, "b");
+  local("back.html", "<title>three</title>");
+  await sleep(1600);
+  assert.equal(await title(), "two", "another tab is in front");
+  await host("/close", { tabId: "b" });
+});
+
+test("a local page does not load again over what the person typed", { skip, timeout: 60000 }, async () => {
+  const form = "<input id=i><textarea id=t></textarea>";
+  const type = (id, text) => js(`${id}.focus(); return document.execCommand("insertText", false, ${JSON.stringify(text)})`);
+  await openFile(local("form.html", `<title>one</title>${form}<script>i.value = "set by the page"</script>`));
+  local("form.html", `<title>two</title>${form}`);
+  await until("what the page set itself does not count", async () => (await title()) === "two");
+
+  assert.equal((await type("t", "a long answer")).value, true);
+  local("form.html", `<title>three</title>${form}`);
+  await card("没有自动刷新");
+  assert.equal((await js("return t.value")).value, "a long answer");
+  local("form.html", `<title>four</title>${form}`);
+  await sleep(1600);
+  assert.equal((await cards()).length, 1, "said once");
+  await press("刷新");
+  await until("the person's yes", async () => (await title()) === "four");
+  assert.deepEqual(await cards(), []);
+
+  await type("i", "sent already");
+  await js("i.value = ''; return 1");
+  local("form.html", `<title>five</title><iframe srcdoc="<textarea id=t></textarea>"></iframe>`);
+  await until("a field that is empty again does not count", async () => (await title()) === "five");
+  await js("const d = document.querySelector('iframe').contentDocument; d.getElementById('t').focus(); return d.execCommand('insertText', false, 'inside')");
+  local("form.html", "<title>six</title>");
+  await card("没有自动刷新");
+  await press("关闭");
+  assert.equal(await title(), "five");
+});
+
+test("a local page does not load again over a note that is not sent yet", { skip, timeout: 60000 }, async () => {
+  fs.mkdirSync(path.join(tmp, "mods/browser-annotator"), { recursive: true });
+  fs.copyFileSync(path.join(REPO_ROOT, "overlay/mods/browser-annotator/annotator-overlay.js"), path.join(tmp, "mods/browser-annotator/annotator-overlay.js"));
+  await openFile(local("note.html", "<title>one</title><button style='position:fixed;left:0;bottom:0;width:300px;height:200px'>pick me</button>"));
+  await host("/annotate", { tabId: "a", mode: "expand" });
+  const mounted = () => js("return Boolean(document.querySelector('#__herdr_annotator_host'))");
+  await until("the annotator", async () => (await mounted()).value);
+  local("note.html", "<title>two</title><button style='position:fixed;left:0;bottom:0;width:300px;height:200px'>pick me</button>");
+  await until("no note yet", async () => (await title()) === "two");
+  await until("the annotator again", async () => (await mounted()).value);
+  await sleep(300);
+  await host("/annotate", { tabId: "a", mode: "expand" });
+  await sleep(300);
+  await js("document.querySelector('button').dispatchEvent(new MouseEvent('click', { clientX: 100, clientY: innerHeight - 100, bubbles: true })); return 1");
+  local("note.html", "<title>three</title>");
+  await card("没有自动刷新");
+  assert.equal(await title(), "two");
+  await host("/annotate", { tabId: "a", mode: "hide" });
+});
+
 // The mods as they are, on a Herdr that is faked here. Their commands really run.
 const W = globalThis.__webviewAsks = { shared: new Map(), notes: [] };
 W.exec = (cmd, args) => new Promise((r) => { const c = spawn(cmd, args, { env: { ...process.env, HOME: tmp, CFFIXED_USER_HOME: tmp } }); let out = "", err = ""; c.stdout.on("data", (d) => { out += d; }); c.stderr.on("data", (d) => { err += d; }); c.on("close", (code) => r({ code, stdout: out, stderr: err })); });

@@ -289,6 +289,10 @@ export const OVERLAY_SCRIPT = `(() => {
     const canvasWrap = q(".canvas-wrap"), canvas = q(".draw-canvas"), ctx = canvas.getContext?.("2d");
     const textPop = q(".text-pop"), textPopInput = q(".text-pop-input");
     let baseImg = null, hoverState = null;
+    // The host asks before it loads the page again: that would drop what is not sent yet.
+    let sent = "";
+    const work = () => JSON.stringify([state.annotations, globalNote.value, state.canvasOpen]);
+    window.__herdrAnnotatorUnsent = () => Boolean(state.annotations.length || globalNote.value || state.canvasOpen) && work() !== sent;
 
     const setStatus = (msg) => { statusEl.textContent = msg || ""; };
     const escHtml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -695,11 +699,13 @@ export const OVERLAY_SCRIPT = `(() => {
             host.style.display = "";
             if (cap?.dataUrl) state.screenshotDataUrl = cap.dataUrl;
           }
+          const sending = work();
           const res = await callHost("submit_to_agent", {
             terminal: state.selectedAgent || agentSel.value, url: location.href, title: document.title,
             viewport: { width: window.innerWidth, height: window.innerHeight },
             annotations: state.annotations, globalNote: globalNote.value, screenshotBase64: state.screenshotDataUrl,
           });
+          sent = sending;
           setStatus("✓ 已发送给 Agent (" + (res?.terminal || "ok") + ")");
         } catch (e) { setStatus("发送失败: " + e.message); }
         finally { state.submitting = false; }

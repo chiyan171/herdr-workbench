@@ -9,7 +9,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 4
+let DAEMON_VERSION = 5
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -276,6 +276,14 @@ func runTool(_ executable: String, _ args: [String]) -> (code: Int32, stdout: St
   }
 }
 
+/// Another one after every save, which may replace the file or rewrite it in place. Empty when it is not there.
+func fileStamp(_ path: String) -> String {
+  var info = stat()
+  guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return "" }
+  let m = info.st_mtimespec, c = info.st_ctimespec
+  return "\(info.st_dev):\(info.st_ino):\(info.st_size):\(m.tv_sec):\(m.tv_nsec):\(c.tv_sec):\(c.tv_nsec)"
+}
+
 // MARK: - Custom Borderless Key-Capable Panel
 
 final class WebHostPanel: NSPanel {
@@ -399,16 +407,30 @@ final class Card: NSView {
 
 // MARK: - A page: its web view, and what it may ask of the person
 
+/// How wide a page can be made, in its own pixels.
+let WIDTHS: [(name: String, px: Double)] = [("phone", 390), ("tablet", 820), ("desktop", 1280)]
+func isDark(_ appearance: NSAppearance) -> Bool { appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
+
+/// What lies around a page that is narrower than its tab.
+final class Stage: NSView {
+  var place: () -> Void = {}
+  override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); place() }
+  override var wantsUpdateLayer: Bool { true }
+  override func updateLayer() { layer?.backgroundColor = NSColor.underPageBackgroundColor.cgColor }
+}
+
 /// What a tab and a sign-in window have in common. WebKit ends the program when a question of a page never gets its answer: see leave().
 class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate {
   let webView: WKWebView
-  let view = NSView()
+  let view = Stage()
   weak var owner: WebViewDaemon?
   /// The tab it belongs to: itself, or for a sign-in window the tab that opened it.
   var tab: TabSlot? { nil }
   /// Loaded ahead of a click, so nobody sees it yet.
   var unseen: Bool { false }
-  var pageZoom: Double = 1.0
+  private(set) var pageZoom: Double = 1.0
+  /// One of WIDTHS, or empty: as wide as the tab.
+  private(set) var width = ""
   private let cards = NSStackView()
   private var notices: [Card] = []
   private var finder: Card?
@@ -431,9 +453,11 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
     super.init()
     if #available(macOS 13.3, *) { webView.isInspectable = true }
     view.frame = webView.frame
+    view.wantsLayer = true
     view.autoresizingMask = [.width, .height]
-    webView.autoresizingMask = [.width, .height]
+    webView.autoresizingMask = []
     view.addSubview(webView)
+    view.place = { [weak self] in self?.place() }
     cards.orientation = .vertical
     cards.spacing = 6
     cards.translatesAutoresizingMaskIntoConstraints = false
@@ -486,6 +510,13 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
     case "zoom-in": zoom(min(2.5, (pageZoom * 10 + 1).rounded() / 10))
     case "zoom-out": zoom(max(0.5, (pageZoom * 10 - 1).rounded() / 10))
     case "zoom-reset": zoom(1.0)
+    case "width":
+      let names = [""] + WIDTHS.map(\.name), next = names[(names.firstIndex(of: width)! + 1) % names.count]
+      width = next == "desktop" && view.bounds.width / pageZoom >= WIDTHS.last!.px ? "" : next
+      place()
+    case "scheme":
+      let dark = !isDark(webView.effectiveAppearance)
+      webView.appearance = dark == isDark(view.effectiveAppearance) ? nil : NSAppearance(named: dark ? .darkAqua : .aqua)
     case "find": openFind()
     case "find-next": search(back: false)
     case "find-prev": search(back: true)
@@ -496,7 +527,22 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
 
   private func zoom(_ to: Double) {
     pageZoom = to
-    webView.pageZoom = to
+    place()
+  }
+
+  /// A page wider than its tab is made smaller, so it still lays itself out for its width.
+  private func place() {
+    let all = view.bounds.size, full = all.width / pageZoom, px = WIDTHS.first { $0.name == width }?.px ?? full
+    let wide = width == "desktop" ? max(px, full) : px, scale = min(pageZoom, all.width / wide)
+    guard scale > 0 else { return }
+    webView.frame = NSRect(x: ((all.width - wide * scale) / 2).rounded(), y: 0, width: (wide * scale).rounded(), height: all.height)
+    webView.pageZoom = scale
+  }
+
+  func resetLook() {
+    width = ""
+    webView.appearance = nil
+    zoom(1.0)
   }
 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -859,6 +905,11 @@ final class TabSlot: Page, WKScriptMessageHandler {
   var overlayMounted: Bool = false
   var pendingOverlayExpand: Bool = false
   var childPickerRegistered: Bool = false
+  // The local files of the page as they were when it was loaded, and as the last look found them.
+  private var files: [String: String] = [:]
+  private var seen: [String: String] = [:]
+  private var typedIn: [WKFrameInfo] = []
+  private var held: Card?
   override var tab: TabSlot? { self }
   override var unseen: Bool { tabId.hasPrefix("__") }
 
@@ -885,6 +936,13 @@ final class TabSlot: Page, WKScriptMessageHandler {
           window.__herdrAnnotatorBridge(JSON.stringify({ reqId: "lazy", action: "lazy_expand", payload: {} }));
         }
       }, true);
+      const typed = new Set();
+      document.addEventListener("input", (ev) => {
+        if (!ev.isTrusted) return;
+        if (!typed.size) window.__herdrAnnotatorBridge(JSON.stringify({ action: "typed" }));
+        typed.add(ev.composedPath()[0]);
+      }, true);
+      window.__herdrHoldsWork = () => Boolean(window.__herdrAnnotatorUnsent?.()) || [...typed].some((el) => el.isConnected && el.value !== "" && el.id !== "__herdr_annotator_host");
     })();
     """
     ucc.addUserScript(WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: ANNOTATOR_WORLD))
@@ -914,8 +972,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
     currentTitle = ""
     lastError = ""
     isLoading = false
-    pageZoom = 1.0
-    webView.pageZoom = 1.0
+    resetLook()
     overlayMounted = false
     pendingOverlayExpand = false
     webView.loadHTMLString("<!doctype html><html><body></body></html>", baseURL: nil)
@@ -953,12 +1010,50 @@ final class TabSlot: Page, WKScriptMessageHandler {
     isLoading = true
     lastError = ""
     if let u = webView.url?.absoluteString { currentUrl = u }
+    files = [:]
+    if let url = webView.url, url.isFileURL { files[url.path] = fileStamp(url.path) }
+  }
+
+  override func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    super.webView(webView, didCommit: navigation)
+    typedIn = []
+    held?.end(nil)
+  }
+
+  /// Loads the page again once its files have been saved, and the saving is over.
+  func followFiles() {
+    guard let path = webView.url?.path, webView.url?.isFileURL == true, files[path] != nil, !webView.isLoading else { return }
+    let now = Dictionary(uniqueKeysWithValues: files.keys.map { ($0, fileStamp($0)) })
+    defer { seen = now }
+    guard now != files, now == seen, now[path] != "" else { return }
+    files = now
+    holdsWork([nil] + typedIn) { [weak self] holds in
+      guard let self = self else { return }
+      if !holds && self.popups.isEmpty { self.act("reload"); return }
+      self.held?.end(nil)
+      self.held = self.say("文件改了。页面里有你填的内容，所以没有自动刷新。", buttons: ["关闭", "刷新"], fades: false) { [weak self] in if $0 == "刷新" { self?.act("reload") } }
+    }
+  }
+
+  /// Is there something in one of these frames that the person typed, or a note not sent yet?
+  private func holdsWork(_ frames: [WKFrameInfo?], _ then: @escaping (Bool) -> Void) {
+    guard let frame = frames.first else { then(false); return }
+    webView.evaluateJavaScript("window.__herdrHoldsWork()", in: frame, in: ANNOTATOR_WORLD) { [weak self] answer in
+      if (try? answer.get()) as? Bool == true { then(true) } else { self?.holdsWork(Array(frames.dropFirst()), then) }
+    }
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     isLoading = false
     if let u = webView.url?.absoluteString { currentUrl = u }
     if let t = webView.title, !t.isEmpty { currentTitle = t }
+    if webView.url?.isFileURL == true {
+      webView.evaluateJavaScript("[...document.querySelectorAll('link[href], script[src], img[src], iframe[src]')].map((el) => el.href || el.src)", in: nil, in: ANNOTATOR_WORLD) { [weak self] found in
+        for case let at as String in (try? found.get()) as? [Any] ?? [] {
+          if let url = URL(string: at), url.isFileURL { self?.files[url.path] = fileStamp(url.path) }
+        }
+      }
+    }
     if overlayMounted {
       owner?.injectOverlay(into: self, expand: pendingOverlayExpand)
       pendingOverlayExpand = false
@@ -983,6 +1078,10 @@ final class TabSlot: Page, WKScriptMessageHandler {
           let data = raw.data(using: .utf8),
           let req = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
           let action = req["action"] as? String else { return }
+    if action == "typed" {
+      if !message.frameInfo.isMainFrame { typedIn.append(message.frameInfo) }
+      return
+    }
     let reqId = (req["reqId"] as? String) ?? ""
     let payload = (req["payload"] as? [String: Any]) ?? [:]
     owner?.handleAnnotatorBridge(slot: self, reqId: reqId, action: action, payload: payload)
@@ -1014,6 +1113,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var unsure = false
   private var trackTimer: Timer?
   private var idleTimer: Timer?
+  private var fileTimer: Timer?
   private var lastActivity = Date()
   private var lastActiveHeartbeat = Date()
   private var cachedAnnotatorScripts: (mtime: Date, scripts: AnnotatorScripts)? = nil
@@ -1061,12 +1161,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
   private func targetKey(urlStr: String?, filePath: String?) -> String {
     if let f = filePath, !f.isEmpty {
-      let path = URL(fileURLWithPath: f).path
-      var info = stat()
-      guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return "" }
-      // A save may replace the file or rewrite it in place while its preview is loading.
-      let m = info.st_mtimespec, c = info.st_ctimespec
-      return "file:\(path):\(info.st_dev):\(info.st_ino):\(info.st_size):\(m.tv_sec):\(m.tv_nsec):\(c.tv_sec):\(c.tv_nsec)"
+      let path = URL(fileURLWithPath: f).path, stamp = fileStamp(path)
+      return stamp.isEmpty ? "" : "file:\(path):\(stamp)"
     }
     if let u = urlStr, !u.isEmpty { return "url:\(u)" }
     return ""
@@ -1301,8 +1397,19 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     return NSRect(x: cgX.rounded(), y: akY.rounded(), width: w.rounded(), height: h.rounded())
   }
 
+  /// Looks at the files of the page shown. Of no other, and not while the tab is hidden.
+  private func watchFiles() {
+    let on = desiredVisible && slots[activeTabId]?.webView.url?.isFileURL == true
+    if on == (fileTimer != nil) { return }
+    fileTimer?.invalidate()
+    fileTimer = on ? Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+      guard let self = self, Date().timeIntervalSince(self.lastActiveHeartbeat) <= 8.0 else { return }
+      self.slots[self.activeTabId]?.followFiles()
+    } : nil
+  }
+
   private func reconcileVisibilityAndFrame(forceOrder: Bool) {
-    defer { placePopups() }
+    defer { placePopups(); watchFiles() }
     guard desiredVisible, !activeTabId.isEmpty, slots[activeTabId] != nil else {
       if panel.isVisible { panel.orderOut(nil) }
       stopTrackingTimer()
@@ -1637,6 +1744,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       "canGoForward": slot.webView.canGoForward,
       "loading": slot.isLoading || slot.webView.isLoading,
       "zoom": slot.pageZoom,
+      "width": slot.width,
+      "dark": isDark(slot.webView.effectiveAppearance),
       "error": slot.lastError.isEmpty && unsure ? "认不出哪个窗口是这个 Herdr，所以没有显示网页。可以用外部浏览器打开。" : slot.lastError,
       "overlayMounted": slot.overlayMounted,
       "childPickerRegistered": slot.childPickerRegistered,
@@ -1899,6 +2008,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         desiredVisible = false
         panel.orderOut(nil)
         stopTrackingTimer()
+        watchFiles()
       }
       reply(200, jsonData(["ok": true, "remaining": slots.count, "spareReady": spareSlot != nil]))
 

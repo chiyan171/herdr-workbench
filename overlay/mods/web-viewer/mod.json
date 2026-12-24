@@ -14,6 +14,8 @@
     "zoom-in",
     "zoom-out",
     "zoom-reset",
+    "width",
+    "scheme",
     "open-external",
     "reveal-finder"
   ]

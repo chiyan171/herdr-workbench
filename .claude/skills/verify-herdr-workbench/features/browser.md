@@ -10,6 +10,8 @@ A person opens a web page or local HTML in a docked native WKWebView pane, and c
 - `web-download` files go to `~/Downloads` under a free name, with a notice. One for each click, then the page has to ask.
 - `web-dialogs` alert, confirm, prompt, file chooser and password sign-in, on a card over the page. Camera and microphone are refused.
 - `web-find` `cmd-f` opens a find bar over the page, `cmd-g` and `cmd-shift-g` walk through the matches.
+- `web-size` the toolbar button 全宽 / 手机 / 平板 / 桌面 shows the page 390, 820 or 1280 wide, 浅色 / 深色 flips its colours. Both are for one page and in the editor's HTML preview too.
+- `web-live` a local page loads again when it or a file it links is saved (macOS), at the same scroll place. Not over a form the person typed in, nor over a note not sent yet: then a card offers 刷新. A hidden page waits until it is shown.
 - `web-dev-servers` the end of a Space's right-click menu, or the command `Dev Servers of This Space`, lists the ports its terminals listen on, with the program. A click opens one: here in the built-in browser, on Windows and Linux in the system's. For a Space on an SSH machine see [ssh.md](ssh.md).
 - `web-annotate` toggles the annotator overlay on the page.
 - `annot-submit` sends the annotation (screenshot + notes) to a chosen Agent terminal via the annotator daemon (`hc send`/`hc put`).
@@ -26,8 +28,11 @@ A person opens a web page or local HTML in a docked native WKWebView pane, and c
 - **Open a URL.** `node $V do tab.new --name web --space <sp> --mod web-viewer --props '{"url":"http://127.0.0.1:8765/"}'`. Serve local pages with the group's `node $R/site.mjs 8765` (no outside sites). `<sp>` is `status`'s `space`.
 - **Open a local file.** `--props '{"file":"'$D'/docs/page.html"}'`.
 - **Bad host.** `--props '{"url":"http://no.such.host.invalid/"}'`, then `node $V see "加载失败"` — a load error shows in the GPUI chrome.
-- **Dev servers.** Start one in the Space's terminal (`node $V hc send t1 'node -e "require(\"http\").createServer((q,r)=>r.end(\"hi\")).listen(5199)"'`), `node $V do spaces-sidebar.dev-servers`, wait 1 s, `node $V see "localhost:5199"`, `node $V key enter`. With `&` and the shell gone it is still listed. The right-click menu itself is **Not driven yet**: it needs an unlocked screen.
+- **Dev servers.** Start one in the Space's terminal (`node $V hc send t1 'node -e "require(\"http\").createServer((q,r)=>r.end(\"hi\")).listen(5199)"'`), `node $V do spaces-sidebar.dev-servers`, wait 1 s, `node $V see "localhost:5199"`, `node $V key enter`. With `&` and the shell gone it is still listed. Or `node $V click <the Space's x,y> --right`, then `node $V click "Open localhost:5199"`.
 - **Navigation.** `node $V do web-viewer.back` / `.forward` / `.reload` / `.open-external` drive the command layer (not the toolbar buttons).
+- **Size and colours.** `node $V click "全宽"`, `node $V click "浅色"`, or `node $V do web-viewer.width` / `.scheme`. `GET /state` of the host says `width` and `dark`.
+- **Load again.** Change the file with `sed -i ''`, wait 2 s, look at `title` in `GET /state?tabId=…`. For the card, type in a field of the page first.
+- **Clicks in the page.** The page is a window of the host, not of Herdr: `cua-driver call click '{"session":"…","pid":<pid>,"window_id":<panelWinId>,"x":…,"y":…}'` with both numbers from `GET /health`. The same with `type_text`, `scroll` and `get_window_state` (a picture with the page in it). It works in the background; a click with cmd does not.
 - **Find.** `node $V do web-viewer.find`; the key `cmd-f` needs the keyboard in the pane (`node $V do web-viewer.focus` first).
 - **Popups, downloads, dialogs.** `node --test tests/webview-asks.property.test.mjs` does all of them in the real host, on a site of its own. `tests/webview-probe.swift` presses the buttons a person would. For the live window, build the host together with the probe, put it in the test home as `data/web-viewer/herdr-webview` (newer than its source), and ask it at the port in `probe.port`. `{"do":"look"}` lists windows and cards; a window's `number` goes to `cua-driver call get_window_state` with `screenshot_out_file` for a picture.
 - **Annotator.** `node $V do web-viewer.annotate` opens the panel. It sits in a closed shadow root and a script world of its own, so a test page cannot read it, click in it or reach the bridge. With an unlocked screen, pick and submit with real clicks. The first look at the Agent list starts the annotator daemon, in a new home too: wait for `data/browser-annotator/daemon.json`.
@@ -48,4 +53,4 @@ A person opens a web page or local HTML in a docked native WKWebView pane, and c
 - JavaScript that the host runs counts as a click for WebKit, not for the rules above: use the probe's `{"do":"click"}` before a second window or file.
 - With the screen locked the mod hides the web view, so the probe sees no page until `POST /sync` with `visible: true`; the editor's HTML pane does not open one at all.
 - With the screen locked the web view window is not on screen, so keys do not reach the page either.
-- Notes live only in page memory — reload/navigation loses them (**Not driven yet**).
+- Notes live only in page memory, so going to another page loses them. A save on disk does not: the page is not loaded again while there is a note that is not sent.
