@@ -31,6 +31,7 @@ Preconditions:
 - **Handoff preview.** `node $V do agent-orchestrator.handoff`, `node $V shot handoff`. The preview holds the folder, the branch and the terminal's last lines.
 - **Send a handoff.** **Not driven yet.** Click `立即交接`.
 - **Profiles.** `node $V do agent-orchestrator.profiles`, `node $V shot profiles`. Making and editing one: **Not driven yet.**
+- **Damaged files.** Cut the last 20 characters off `$Q` or `profiles.json` beside it, `node $V restart`, open the queue or the profiles. Red text names `<file>.damaged-<time>`, which holds the damaged text. Put a good file back under the old name and restart: everything is there again.
 - **Unread.** `node $V agent`, wait 3 s, `node $V do mark-agents-unread.toggle`, `node $V restart`, `node $V shot unread`. The agent is still under `Done`.
 - **Usage with no data.** `node $V key cmd-shift-u`, wait 6 s, `node $V see "No weekly limit reading yet"`.
 - **Usage from files.** `node overlay/mods/agent-usage/collect.mjs --home <dir> --state <dir>/state --no-devcontainers --now <ms>` prints the figures as JSON. Set `TZ` to try day boundaries.

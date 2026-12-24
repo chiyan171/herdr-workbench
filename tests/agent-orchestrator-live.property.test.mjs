@@ -49,8 +49,11 @@ const herdr = `
   export const notify = (n) => { W.notes.push(n); }, run = (...a) => { W.runs.push(a); }, openOverlay = () => {}, closeOverlay = (id) => { W.closed.push(id); };
   export const nextCommand = () => new Promise(() => {});
   export const exec = (...a) => W.exec(...a), hc = (args) => W.exec("hc", args);
-  export const readTextFile = async (p) => fs.readFileSync(p, "utf8");
-  export const writeTextFile = async (p, text) => { fs.writeFileSync(p + ".part", text); fs.renameSync(p + ".part", p); };`;
+  export const readTextFile = async (p) => fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
+  export const writeTextFile = async (p, text, expected) => {
+    if (await readTextFile(p) !== expected) throw new Error("the file changed");
+    fs.writeFileSync(p + ".part", text); fs.renameSync(p + ".part", p);
+  };`;
 const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
 const hooks = registerHooks({ resolve: (spec, ctx, next) =>
   spec === "gpui-kit" || spec === "gpui-base" ? { url: url(kit), shortCircuit: true } : spec === "herdr" ? { url: url(herdr), shortCircuit: true } : next(spec, ctx) });
@@ -209,3 +212,81 @@ test("Handoff: sending at once leaves text the person has not sent alone", POSIX
   assert.deepEqual([person().got, person().draft, W.closed], [[], "half a thought", []]);
   assert.match(drawn(dialog).text, /没发送的内容/);
 });
+
+const item = (id, text) => ({ id, text, createdAt: 1 });
+const QUEUES = { v: 1, byTerminal: { t1: { items: [item("q-1", "old one"), item("q-2", "old two")], paused: true } } };
+const PROFILES = { v: 1, defaultId: "mine", profiles: [{ id: "mine", name: "My profile", command: "claude", args: ["--model", "opus"], env: { A: "1" }, badge: "Claude" }] };
+const cut = (data) => JSON.stringify(data, null, 2).slice(0, -20);
+
+for (const [kind, good, dialog, own, damaged] of [
+  ["queues", QUEUES, { mode: "queue", overlay: "o1", terminal: "t1" }, ["old one", "old two"], {
+    "a hole in the list": JSON.stringify({ v: 1, byTerminal: { t1: { ...QUEUES.byTerminal.t1, items: [QUEUES.byTerminal.t1.items[0], null] } } }),
+    "another key": JSON.stringify(QUEUES).replace("byTerminal", "byterminal"),
+  }],
+  ["profiles", PROFILES, { mode: "profiles", overlay: "o1" }, ["My profile"], {
+    "a profile without a command": JSON.stringify({ ...PROFILES, profiles: [...PROFILES.profiles, { id: "x", name: "No command" }] }),
+    "two with one id": JSON.stringify({ ...PROFILES, profiles: [...PROFILES.profiles, { ...PROFILES.profiles[0], name: "Twin" }] }),
+  }],
+]) {
+  const op = { queues: { kind: "enqueue", terminal: "t1", text: "a new one" }, profiles: { kind: "profiles-save", store: { v: 1, defaultId: "n", profiles: [{ id: "n", name: "a new one", command: "codex" }] } } }[kind];
+  const save = async () => { W.shared["agent-orchestrator.queue-op"] = [op]; await until(() => fs.existsSync(file()) && fs.readFileSync(file(), "utf8").includes("a new one"), "saved"); };
+  const file = () => path.join(W.appHome, `data/agent-orchestrator/${kind}.json`);
+  const aside = () => fs.readdirSync(path.dirname(file())).filter((n) => n.startsWith(`${kind}.json.damaged-`)).map((n) => path.join(path.dirname(file()), n));
+  const start = async () => {
+    for (const timer of W.timers.splice(0)) clearInterval(timer); // what is shared in the app outlives a restart
+    open();
+    await W.jobs.at(-2); // the load; the last job waits for commands
+    const view = open(dialog);
+    return () => drawn(view).text;
+  };
+
+  test(`${kind}.json: a damaged file is kept, named on the screen and never saved over`, async () => {
+    let screen = await start();
+    assert.deepEqual([aside(), W.notes], [[], []], "no file yet is a first run");
+    for (const [what, text] of Object.entries({ "cut short": cut(good), "empty": "", "no json": `<<<<<<< HEAD\n${JSON.stringify(good)}`, "null": "null", "bytes": Buffer.from([0x7b, 0xff, 0xfe, 0x00]), ...damaged })) {
+      fs.writeFileSync(file(), text);
+      W.notes = [];
+      screen = await start();
+      assert.equal(aside().length, 1, `${what}: moved aside`);
+      assert.ok(screen().includes(aside()[0]), `${what}: the dialog says where it is`);
+      assert.ok(W.notes.some((n) => n.level === "warning" && n.body.includes(path.basename(aside()[0]))), `${what}: and so does a message`);
+      await save();
+      assert.deepEqual(fs.readFileSync(aside()[0]), Buffer.from(text), `${what}: it is as it was`);
+      if (what === "a hole in the list") assert.ok(fs.readFileSync(file(), "utf8").includes("old one"), "what can be read stays in use");
+
+      // Repaired and put back, everything is there again and nobody is told anything.
+      fs.unlinkSync(aside()[0]);
+      fs.writeFileSync(file(), JSON.stringify(good));
+      W.notes = [];
+      screen = await start();
+      assert.ok(own.every((x) => screen().includes(x)) && !screen().includes("损坏") && !W.notes.length && !aside().length, `${what}: repaired`);
+      fs.unlinkSync(file());
+    }
+  });
+
+  test(`${kind}.json: damaged while the app runs, nothing of it is lost`, async () => {
+    fs.writeFileSync(file(), JSON.stringify(good));
+    const screen = await start();
+    fs.writeFileSync(file(), cut(good));
+    await save();
+    assert.equal(fs.readFileSync(aside()[0], "utf8"), cut(good));
+    assert.ok(screen().includes(aside()[0]));
+    if (kind === "queues") assert.ok(own.every((x) => fs.readFileSync(file(), "utf8").includes(x)));
+  });
+
+  test(`${kind}.json: a file that can't be read at all is left alone, and the dialog says that nothing is saved`, { skip: (process.platform === "win32" || process.getuid() === 0) && "needs a file without read permission" }, async () => {
+    fs.writeFileSync(file(), JSON.stringify(good));
+    fs.chmodSync(file(), 0);
+    const screen = await start();
+    W.shared["agent-orchestrator.queue-op"] = [op];
+    await until(() => !W.shared["agent-orchestrator.queue-op"].length, "taken");
+    await Promise.all(W.jobs.filter((_, i) => i !== 1));
+    assert.ok(screen().includes(file()) && screen().includes("不会保存"));
+    fs.chmodSync(file(), 0o600);
+    // Readable again: still not saved over with what was made up without it.
+    W.shared["agent-orchestrator.queue-op"] = [op];
+    await until(() => !W.shared["agent-orchestrator.queue-op"].length, "taken");
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(JSON.parse(fs.readFileSync(file(), "utf8")), good);
+  });
+}

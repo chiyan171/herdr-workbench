@@ -9,19 +9,19 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import {
   appHome, checking, closeOverlay, exec, focused, hc, home, keys, nextCommand, notify,
-  openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as app, writeTextFile,
+  openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
-import { mkdir, readFile, writeFile } from "fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { detectUnsentDraftHeuristic, draftState } from "./agent-draft.js";
-import { fileExists, findNodeBin, findToolBin, isWinPlatform, normSlash, psQuote } from "./platform-runtime.js";
+import { fileExists, findNodeBin, findToolBin, isWinPlatform, normSlash, pathBase, psQuote } from "./platform-runtime.js";
 import {
-  buildLaunchArgv, deleteProfile, formatEnvText, loadProfilesStore,
+  buildLaunchArgv, deleteProfile, formatEnvText, isWholeProfilesStore, loadProfilesStore,
   parseEnvText, putBackProfile, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
 } from "./profiles-core.js";
 import {
   canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem, enqueueItemFront,
   extractTerminalStatus, finishInFlight, hasActiveRestartLock, hasQueuedCompact, holdQueueForRestart,
-  isLockActive, moveItem, normalizeQueueStore, observeTerminalStatus, pruneClosedTerminals,
+  isLockActive, isWholeQueueStore, moveItem, normalizeQueueStore, observeTerminalStatus, pruneClosedTerminals,
   putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, setPaused,
 } from "./queue-core.js";
 import {
@@ -45,6 +45,7 @@ const SH_QSTATE = `${MOD}.queues-state`;
 const SH_QOP = `${MOD}.queue-op`;
 const SH_RESTART_ACK = `${MOD}.restart-ack`;
 const SH_RESTARTING = "session-manager.restarting";
+const SH_FILES = `${MOD}.files`; // what is wrong with profiles.json and queues.json, for the dialogs
 const SH_DGEN = `${MOD}.dialog-gen`;
 const SH_DRAFTS = `${MOD}.drafts`; // Launch Profile forms that were closed unsaved (leave-guard.js)
 const SH_TYPED = `${MOD}.typed`; // the queue text and the handoff note of the last dialog, not sent yet
@@ -52,6 +53,20 @@ const SH_TYPED = `${MOD}.typed`; // the queue text and the handoff note of the l
 const dataDir = () => `${appHome()}/data/${MOD}`;
 const profilesFile = () => `${dataDir()}/profiles.json`;
 const queuesFile = () => `${dataDir()}/queues.json`;
+
+/** A saved file's text, null when there is none yet. One that can't be used is no empty one: it is moved to `aside`, so that no save replaces it. */
+async function readStore(file, isWhole) {
+  if (!await fileExists(file)) return { text: null };
+  let text = null;
+  try {
+    text = await readFile(file, "utf8");
+    if (isWhole(JSON.parse(text))) return { text };
+  } catch {}
+  const aside = `${file}.damaged-${Date.now()}`;
+  await writeFile(aside, await readFile(file));
+  await unlink(file);
+  return { text, aside };
+}
 
 const btn = (id, label, t, action, { enabled = true, accent = false, danger = false } = {}) =>
   h_flex().id(id).flex_none().h(26).px(10).items_center().rounded(6).text_size(11.5)
@@ -210,6 +225,8 @@ export default class AgentOrchestrator extends View {
       this.queueStore = createQueueStore();
       this.compactSending = new Map();
       this.looking = new Set(); // terminals whose input box is being read for the queue
+      this.saving = {}; // the last write of each file
+      this.unread = new Set(); // files that are there and could not be read
       this.lastOpenSeq = 0;
       this._busScheduled = false;
       this.publishProfiles();
@@ -296,49 +313,67 @@ export default class AgentOrchestrator extends View {
   }
 
   async loadFromDisk() {
+    setShared(SH_FILES, null); // shared state outlives a restart of the window
+    this.profilesStore = await this.loadStore("profiles", loadProfilesStore);
+    this.queueStore = await this.loadStore("queues", normalizeQueueStore);
+  }
+
+  storeFile(kind) {
+    return kind === "queues" ? { file: queuesFile(), isWhole: isWholeQueueStore, name: "队列" } : { file: profilesFile(), isWhole: isWholeProfilesStore, name: "启动配置" };
+  }
+
+  async loadStore(kind, parse) {
+    const { file, isWhole, name } = this.storeFile(kind);
     try {
-      const raw = await readFile(profilesFile(), "utf8");
-      this.profilesStore = loadProfilesStore(raw);
-    } catch {
-      this.profilesStore = loadProfilesStore(null);
-    }
-    try {
-      const rawQ = await readFile(queuesFile(), "utf8");
-      this.queueStore = normalizeQueueStore(rawQ);
-    } catch {
-      this.queueStore = createQueueStore();
+      const { text, aside } = await readStore(file, isWhole);
+      const store = parse(text);
+      if (aside) {
+        this.fileTrouble(kind, `${name}文件损坏，已保留`, aside, `${name}文件损坏，读不出来的内容不在这里。坏文件原样留在 ${aside}，修好后改回原名并重启 Herdr 就能找回。`);
+        await this.saveStore(kind, store);
+      }
+      return store;
+    } catch (e) {
+      this.unread.add(kind);
+      this.fileTrouble(kind, `${name}文件读不了，改动不会保存`, file, `${name}文件读不了，现在的改动不会保存。文件原样留在 ${file}（${e?.message ?? e}）。请修好它或把它移走，然后重启 Herdr。`);
+      return parse(null);
     }
   }
 
-  async saveProfilesDisk() {
-    try {
-      await mkdir(dataDir(), { recursive: true });
-      await writeFile(profilesFile(), JSON.stringify(this.profilesStore, null, 2), "utf8");
-    } catch {}
+  /** Says in a message and in the dialog of `kind` what is wrong with its file, which is at `at` now. */
+  fileTrouble(kind, title, at, text) {
+    setShared(SH_FILES, { ...shared(SH_FILES), [kind]: text });
+    notify({ title, body: `data/${MOD}/${pathBase(at)}`, level: "warning" });
   }
 
-  async saveQueuesDisk() {
-    const file = queuesFile();
-    const payload = JSON.stringify(this.queueStore, null, 2) + "\n";
+  saveProfilesDisk() { return this.saveStore("profiles", this.profilesStore); }
+
+  saveQueuesDisk() { return this.saveStore("queues", this.queueStore); }
+
+  async saveStore(kind, store) {
+    const { file, isWhole, name } = this.storeFile(kind);
+    const payload = JSON.stringify(store, null, 2) + "\n";
     const runSave = async () => {
+      // What it holds was never seen, so this store must not take its place.
+      if (this.unread.has(kind)) return { ok: false, error: `${name}文件读不了` };
       try {
         await mkdir(dataDir(), { recursive: true });
         for (let attempt = 0; attempt < 2; attempt++) {
-          const current = await readTextFile(file).catch(() => null);
+          const { text, aside } = await readStore(file, isWhole);
+          if (aside) this.fileTrouble(kind, `${name}文件曾被改坏，内容都还在`, aside, `${name}文件曾被改坏，内容都还在。坏文件原样留在 ${aside}`);
           try {
-            await writeTextFile(file, payload, current);
+            await writeTextFile(file, payload, aside ? null : text);
             return { ok: true, error: null };
           } catch (e) {
             if (attempt === 1) return { ok: false, error: String(e?.message ?? e) };
           }
         }
-        return { ok: false, error: "atomic queue write failed" };
+        return { ok: false, error: "atomic write failed" };
       } catch (e) {
         return { ok: false, error: String(e?.message ?? e) };
       }
     };
-    const chained = (this._queueSaveChain || Promise.resolve()).then(runSave, runSave);
-    this._queueSaveChain = chained.then(() => {}, () => {});
+    const chained = (this.saving[kind] || Promise.resolve()).then(runSave, runSave);
+    this.saving[kind] = chained.then(() => {}, () => {});
     return chained;
   }
 
@@ -1313,6 +1348,11 @@ export default class AgentOrchestrator extends View {
 
   // ---- Rendering
 
+  fileNote(t, kind) {
+    const text = shared(SH_FILES)?.[kind];
+    return text ? [div().flex_none().text_size(11).text_color(t.ansi1).child(text)] : [];
+  }
+
   renderProfiles(t, cx) {
     const profs = this.profilesStore.profiles;
     const editing = this.editingProfileId !== null;
@@ -1320,6 +1360,7 @@ export default class AgentOrchestrator extends View {
       .child(h_flex().items_center().justify_between()
         .child(div().font_semibold().text_size(14.5).child("Agent Launch Profiles"))
         .child(btn("ao-prof-new", "+ 新建 Profile", t, (_e, cx) => this.leaveProfile(cx, () => this.startEditProfile(null)), { accent: !editing })))
+      .children(this.fileNote(t, "profiles"))
       .when(editing, (e) => e.child(v_flex().p(10).gap(7).rounded(7).bg(t.surface).border_1().border_color(t.border)
         .child(h_flex().gap(8)
           .child(v_flex().flex_1().gap(3).child(div().text_size(11).text_color(t.dim).child("名称"))
@@ -1371,6 +1412,7 @@ export default class AgentOrchestrator extends View {
             cx.notify();
           }, { enabled: Boolean(this.selectedTerminal) }))
           .child(btn("ao-q-clear", "清空", t, (_e, cx) => this.removeQueued({ kind: "clear" }, qState.items, 0, cx), { enabled: qState.items.length > 0, danger: true }))))
+      .children(this.fileNote(t, "queues"))
       .child(h_flex().gap(5).items_center().flex_wrap()
         .child(div().text_size(11).text_color(t.dim).child("目标终端:"))
         .children(liveTerms.slice(0, 6).map((tm) => {

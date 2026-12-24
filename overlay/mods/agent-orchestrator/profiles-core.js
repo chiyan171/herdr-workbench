@@ -78,6 +78,11 @@ export function normalizeProfile(raw) {
   return { id, name, command, args, env, badge, builtin: Boolean(raw.builtin) };
 }
 
+/** False for a file that loadProfilesStore() would load only a part of, or nothing. */
+export function isWholeProfilesStore(data) {
+  return Array.isArray(data?.profiles) && data.profiles.every(normalizeProfile) && new Set(data.profiles.map((p) => p.id || p)).size === data.profiles.length;
+}
+
 export function loadProfilesStore(rawText) {
   let parsed = null;
   if (typeof rawText === "string" && rawText.trim()) {

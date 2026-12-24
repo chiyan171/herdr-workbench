@@ -22,6 +22,17 @@ function normalizeQueueItem(it) {
   return out;
 }
 
+/** False for a file that normalizeQueueStore() would load only a part of, or nothing. */
+export function isWholeQueueStore(data) {
+  const byTerminal = data?.byTerminal;
+  if (!byTerminal || typeof byTerminal !== "object" || Array.isArray(byTerminal)) return false;
+  return Object.values(byTerminal).every((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const { items = [], inFlightItem } = entry;
+    return Array.isArray(items) && items.every(normalizeQueueItem) && (!inFlightItem || normalizeQueueItem(inFlightItem));
+  });
+}
+
 export function normalizeQueueStore(raw, now = Date.now()) {
   let parsed = raw;
   if (typeof raw === "string") {
