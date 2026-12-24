@@ -134,7 +134,6 @@ export async function terminateAgentTerminal(
     initialInfo = null,
     initialInfoFreshMs = 0,
     fastClose = false,
-    preferSignalExit = false,
   } = {},
 ) {
   const addr = String(candidate?.address || "").trim();
@@ -161,8 +160,6 @@ export async function terminateAgentTerminal(
     sigIntWait: timings.sigIntWait ?? (isRemote ? 800 : 450),
     sigTermWait: timings.sigTermWait ?? (isRemote ? 950 : 650),
     sigKillWait: timings.sigKillWait ?? (isRemote ? 600 : 300),
-    fastSigIntWait: timings.fastSigIntWait ?? 80,
-    fastSigTermWait: timings.fastSigTermWait ?? 450,
     fastTermWait: timings.fastTermWait ?? 600,
     fastKillWait: timings.fastKillWait ?? (isRemote ? 800 : 300),
     settleWait: timings.settleWait ?? (isRemote ? 100 : 30),
@@ -368,53 +365,6 @@ export async function terminateAgentTerminal(
     }
   }
 
-  // Fast Restart Exit path: on local shell-wrapped terminals where sessionId is ALREADY known (Tier A),
-  // directly signal ONLY the foreground agent PID (NEVER parent shell info.pid!) for ~40-150ms exit to live shell.
-  const isWinShell = ["powershell", "pwsh", "cmd"].includes(normProc((info.argv ?? [])[0] || ""));
-  if (
-    !exited
-    && preferSignalExit
-    && canSignal
-    && shellWrapped
-    && !isRemote
-    && !isWinShell
-    && candidate.preResume?.sessionId
-    && info.foreground?.pid
-    && info.pid
-    && info.foreground.pid !== info.pid
-  ) {
-    if (abortIfEscalatedFromIdle) {
-      info = await hcGetRetry(addr);
-      if (isDone(info)) { exited = true; method = "settled"; }
-      else {
-        const guard = checkToctou(info);
-        if (guard) return guard;
-      }
-    }
-    if (!exited && canSendKey(info) && info.foreground?.pid && info.foreground.pid !== info.pid) {
-      const targetPid = info.foreground.pid;
-      const fgIsWrapperShell = SHELL_NAMES.has(normProc(info.foreground?.name || ""));
-      const sendSig = (sig) => {
-        if (fgIsWrapperShell) {
-          try { killFn(-targetPid, sig); } catch { try { killFn(targetPid, sig); } catch {} }
-        } else {
-          try { killFn(targetPid, sig); } catch {}
-        }
-      };
-      sendSig("SIGINT");
-      if (await pollUntilDone(t.fastSigIntWait)) {
-        exited = true;
-        method = "fast-SIGINT";
-      } else if (canSendKey(info) && info.foreground?.pid === targetPid) {
-        sendSig("SIGTERM");
-        if (await pollUntilDone(t.fastSigTermWait)) {
-          exited = true;
-          method = "fast-SIGTERM";
-        }
-      }
-    }
-  }
-
   // Phase 1: Force-interrupt busy/working agent cleanly
   if (!exited && isTerminalBusy(info)) {
     if (await sendKeyAndCheck("esc", t.escWait)) { exited = true; method = "esc"; }
@@ -425,6 +375,7 @@ export async function terminateAgentTerminal(
     if (abortedResult) return abortedResult;
   }
 
+  const isWinShell = ["powershell", "pwsh", "cmd"].includes(normProc((info.argv ?? [])[0] || ""));
   // Phase 2: Graceful CLI exit keys (allows CLIs to flush state & print resume ID)
   // Foreground metadata can lag exit. A second EOF would close the parent shell.
   // On Windows shells (PowerShell/PSReadLine/CMD), skip ctrl+d so PSReadLine never closes the parent shell.

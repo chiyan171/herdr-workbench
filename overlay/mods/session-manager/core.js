@@ -2250,17 +2250,23 @@ function wrappedId(text, from, joined = false) {
   return plain ? { id: plain[1], end: from + plain[0].length } : null;
 }
 
-export function parseResumeFromScreen(screen) {
+// What stands before a resume command on a line an agent printed. A command somebody typed has a shell prompt there.
+const PRINTED_LEAD_RE = /^\s*$|\b(?:run|continue|session:)\s+$/i;
+
+/** The last resume command in `screen`. With `printedBy`, only one that this agent (canonical name) printed itself. */
+export function parseResumeFromScreen(screen, printedBy = "") {
   if (!screen) return null;
   const clean = stripAnsiCodes(screen);
   let joinedPass = false;
   const rules = [
     {
+      agent: "antigravity",
       re: /\bagy\s+(?:--conversation(?:=|\s+)|--resume(?:=|\s+)|-r\s+)([A-Za-z0-9_-]{8,})\b/g,
       build: (m) => ({ argv: ["agy", "--conversation", m[1]], sessionId: m[1] }),
     },
     {
       // Any flags before `--resume`; a UUID the pane wrapped onto the next line is read whole (wrappedId).
+      agent: "claude",
       re: /\bclaude\b([^\n]{0,200}?)\s--resume(?:=|[ \t]+)/g,
       build: (m, text) => {
         const id = wrappedId(text, m.index + m[0].length, joinedPass);
@@ -2273,6 +2279,7 @@ export function parseResumeFromScreen(screen) {
       },
     },
     {
+      agent: "codex",
       re: /\bcodex\s+(?:--no-daemon\s+)?resume[ \t]+/g,
       build: (m, text) => {
         const id = wrappedId(text, m.index + m[0].length, joinedPass);
@@ -2280,10 +2287,12 @@ export function parseResumeFromScreen(screen) {
       },
     },
     {
+      agent: "opencode",
       re: /\bopencode\s+(?:[^\n]*\s+)?--session\s+([A-Za-z0-9_-]{6,})\b/g,
       build: (m) => ({ argv: ["opencode", "--session", m[1]], sessionId: m[1] }),
     },
     {
+      agent: "pi",
       re: /\bpi\s+--session\s+(?:'([^']+)'|"([^"]+)"|([^\s"'`<>|;]+))/g,
       build: (m) => {
         const s = (m[1] || m[2] || m[3] || "").replace(/[.,;:!?)\]]+$/, "");
@@ -2291,6 +2300,7 @@ export function parseResumeFromScreen(screen) {
       },
     },
     {
+      agent: "gemini",
       re: /\bgemini\s+--resume\s+([A-Za-z0-9_-]{6,})\b/g,
       build: (m) => ({ argv: ["gemini", "--resume", m[1]], sessionId: m[1] }),
     },
@@ -2299,9 +2309,11 @@ export function parseResumeFromScreen(screen) {
   let bestEnd = -1;
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
+    if (printedBy && rule.agent !== printedBy) continue;
     rule.re.lastIndex = 0;
     let m;
     while ((m = rule.re.exec(clean)) !== null) {
+      if (printedBy && !PRINTED_LEAD_RE.test(clean.slice(clean.lastIndexOf("\n", m.index) + 1, m.index))) continue;
       const built = rule.build(m, clean);
       const end = built?.end ?? m.index + m[0].length;
       if (built && end >= bestEnd) {
@@ -2311,7 +2323,7 @@ export function parseResumeFromScreen(screen) {
     }
   }
   // A pane narrow enough to wrap inside `claude`/`--resume` itself: read the lines joined, a UUID only.
-  if (!best) {
+  if (!best && !printedBy) {
     joinedPass = true;
     const joined = clean.replace(/\r?\n/g, "");
     for (const rule of rules.slice(1, 3)) {

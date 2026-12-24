@@ -3,6 +3,11 @@
 All notable changes to **Herdr Workbench** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **重启会话接回的是当前对话**: Restarting an agent takes the conversation from the resume command the agent prints as it ends. After `/clear` or `/new` it no longer goes back to the conversation from before, and Pi no longer picks up another terminal's.
+
 ## [1.2.0] - 2026-12-24
 
 ### Added

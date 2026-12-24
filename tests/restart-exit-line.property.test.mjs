@@ -1,0 +1,99 @@
+// Restart takes the session from the resume line the agent prints when it exits. The exit texts below were read from
+// the real programs: claude 2.1.358, codex 0.174.0, opencode 2.4.5, agy 1.6.1, pi 1.11.0.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
+
+const OLD = "11111111-1111-4111-8111-111111111111";
+const NOW = "22222222-2222-4222-8222-222222222222";
+const TIMINGS = { ctrlD1: 5, ctrlC1: 5, ctrlC2: 5, escWait: 5, busyCtrlC1: 5, busyCtrlC2: 5, settleWait: 2, preSendClearMs: 1, verifyPollMs: 2, verifyAttempts: 20, settleVerifyMs: 2, codexLockCheckMs: 2 };
+
+const AGENTS = {
+  claude: { app: "claude-code", argv: ["claude", "--model", "opus"], resume: ["--resume"], exit: (id) => ["Resume this session with:", `claude --resume ${id}`] },
+  codex: { app: "codex", argv: ["codex", "--no-daemon"], resume: ["resume"], exit: (id) => ["Token usage: total=8 input=5 output=3", "To continue this session, run:", `  codex resume ${id}`, "Or run codex resume and select cx second."] },
+  antigravity: { app: "antigravity", argv: ["agy", "--no-server"], resume: ["--conversation"], exit: (id) => ["Resume with -c (or command below):", `agy --conversation=${id}`] },
+  pi: { app: "pi", argv: ["pi"], resume: ["--session"], exit: (id) => ["To resume this session:", `pi --session ${id}`] },
+};
+
+/** A shell tab with an agent in it: the second ctrl+c (or a signal) ends the agent, which prints `prints`. */
+function tab({ agent, argv, prints = [], above = [], address = "t1", record = null }) {
+  const shell = { pid: 100, name: "zsh", argv: ["/bin/zsh", "-il"], cwd: "/srv/app" };
+  const state = { fg: { pid: 200, name: argv[0], argv, cwd: "/srv/app" }, screen: ["> chat"], presses: 0, sent: [], keys: [] };
+  const quit = () => { state.fg = shell; state.screen = [...above, ...prints, "% "]; };
+  const runner = {
+    hcGet: async () => ({ address, state: "live", pid: 100, argv: shell.argv, cwd: "/srv/app", status: state.fg === shell ? null : { app: AGENTS[agent].app, state: "idle" }, foreground: state.fg }),
+    hcRead: async () => state.screen.join("\n"),
+    hcExec: async (args) => {
+      if (args[0] === "keys") {
+        state.keys.push(args.slice(2));
+        state.presses += args.slice(2).filter((k) => k === "ctrl+c").length;
+        if (state.fg !== shell && state.presses >= 2) quit();
+      }
+      if (args[0] === "exec") return record ? { code: 0, stdout: JSON.stringify(record), stderr: "" } : { code: 1, stdout: "", stderr: "" };
+      if (args[0] === "send") {
+        const line = args.at(-1);
+        state.sent.push(line);
+        const words = line.replace(/^clear; /, "").split(" ");
+        state.fg = { pid: 300, name: words[0], argv: words, cwd: "/srv/app" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    hcKill: async () => ({ code: 0 }),
+  };
+  return { state, runner, killFn: quit };
+}
+
+async function restart(t, agent, payload = {}, address = "t1") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-exit-line-"));
+  try {
+    return await runShellWrappedRestart({
+      lockPath: path.join(dir, "lock.json"), homeDir: dir, runner: t.runner, killFn: t.killFn,
+      payload: { address, agent, mode: "resume", machine: address.includes("/") ? address.split("/")[0] : "", expectedFgPid: 200, timings: TIMINGS, ...payload },
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("EL1: after /clear or /new the restart goes to the conversation on screen, not to the one the agent was started with", async () => {
+  for (const [agent, a] of Object.entries(AGENTS)) {
+    for (const address of ["t1", "box/t1"]) {
+      const argv = [...a.argv, ...a.resume, OLD];
+      const t = tab({ agent, argv, address, above: [`% clear; ${argv.join(" ")}`], prints: a.exit(NOW) });
+      const res = await restart(t, agent, { sessionId: OLD }, address);
+      assert.equal(res.ok, true, `${agent} on ${address}: ${res.reason}`);
+      assert.deepEqual(t.state.sent, [`clear; ${[...a.argv, ...a.resume, NOW].join(" ")}`], `${agent} on ${address}`);
+      assert.equal(res.sessionId, NOW);
+    }
+  }
+});
+
+test("EL2: an exit that prints nothing never takes the typed launch command for the answer", async () => {
+  for (const [agent, a] of Object.entries(AGENTS)) {
+    for (const prompt of ["% ", "me@host ~ $ ", "➜  app ", "% clear; "]) {
+      const argv = [...a.argv, ...a.resume, OLD];
+      const t = tab({ agent, argv, above: [`${prompt}${argv.join(" ")}`] });
+      const res = await restart(t, agent, { sessionId: OLD });
+      assert.equal(res.ok, false, `${agent} behind "${prompt}"`);
+      assert.equal(res.code, "exit-id-missing");
+      assert.deepEqual(t.state.sent, [], "nothing is started on a guess");
+    }
+  }
+});
+
+test("EL3: another agent's resume command left on the screen is not this agent's", async () => {
+  const t = tab({ agent: "codex", argv: ["codex"], above: [`claude --resume ${OLD}`] });
+  const res = await restart(t, "codex");
+  assert.equal(res.code, "exit-id-missing");
+  assert.deepEqual(t.state.sent, []);
+});
+
+test("EL4: a Claude that prints nothing is found by its own per-process record", async () => {
+  const t = tab({ agent: "claude", argv: ["claude", "--resume", OLD], address: "box/t1", record: { pid: 200, sessionId: NOW } });
+  const res = await restart(t, "claude", { sessionId: OLD }, "box/t1");
+  assert.equal(res.ok, true, res.reason);
+  assert.deepEqual(t.state.sent, [`clear; claude --resume ${NOW}`]);
+});

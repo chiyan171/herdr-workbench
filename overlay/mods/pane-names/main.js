@@ -788,7 +788,6 @@ export default class Pane extends View {
             fastPath: true,
             earlyReturn: true,
             reuseInitialInfo: true,
-            preferSignalExit: !isRemote && Boolean(pre.sessionId),
           }, isRemote ? 90000 : 45000, cx);
 
           // Safety net: if worker timed out / crashed before its finally block ran, release disk lock so user isn't stuck 120s!

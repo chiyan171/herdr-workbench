@@ -414,8 +414,14 @@ export async function runShellWrappedRestart({
   }
 
   try {
-    // Stage 2: Fresh `hc get` pre-exit verification
-    const info = await hcGet(addr);
+    // Stage 2: Fresh `hc get` pre-exit verification. Claude's own record of this process goes with the process, so it is
+    // read now, for an exit that prints nothing.
+    const [info, recordedSessionId] = await Promise.all([
+      hcGet(addr),
+      requestedMode === "resume" && payload.agent === "claude"
+        ? resolveClaudeSessionIdByPid({ pid: payload.expectedFgPid, machine: addr.includes("/") ? addr.slice(0, addr.lastIndexOf("/")) : "", homeDir, env: runEnv, hcExec })
+        : "",
+    ]);
     if (!info || info.state !== "live") {
       return { ok: false, verified: false, code: "not-live", reason: "目标终端未运行或已关闭", shellAlive: false };
     }
@@ -442,7 +448,6 @@ export async function runShellWrappedRestart({
 
     const expectedFgPid = payload.expectedFgPid || info.foreground?.pid || info.pid || null;
     const expectedFgName = normalizeBinName(payload.expectedFgName || info.foreground?.name || "");
-    const expectedSessionId = String(payload.sessionId || "").trim();
     const fgArgv = Array.isArray(info.foreground?.argv) && info.foreground.argv.length
       ? info.foreground.argv
       : (Array.isArray(payload.fgArgv) ? payload.fgArgv : []);
@@ -469,7 +474,6 @@ export async function runShellWrappedRestart({
         address: addr,
         fgPid: expectedFgPid,
         fgName: expectedFgName,
-        preResume: expectedSessionId ? { sessionId: expectedSessionId } : null,
       },
       {
         hcExec,
@@ -481,11 +485,9 @@ export async function runShellWrappedRestart({
         killFn,
         ensureKeep: false, // NEVER mutate user's original `keep` flag!
         abortIfEscalatedFromIdle: Boolean(payload.abortIfEscalatedFromIdle),
-        expectedSessionId,
         allowExplicitProcess: true, // Preflight + inferCanonicalAgent already verified exact Node/npm/native Agent process!
         initialInfo: reuseInitial ? info : null,
         initialInfoFreshMs: reuseInitial ? 10 : 0,
-        preferSignalExit: Boolean(payload.preferSignalExit && expectedSessionId),
       },
     );
 
@@ -505,13 +507,12 @@ export async function runShellWrappedRestart({
       };
     }
 
-    // Stage 5: Finalize exact Session ID & preserved launch argv (NEVER silently fall back to Fresh!)
-    let finalSessionId = expectedSessionId;
-    if (requestedMode === "resume" && !finalSessionId) {
-      const fromScreen = parseResumeFromScreen(termRes.screen || "");
-      if (fromScreen?.sessionId) {
-        finalSessionId = fromScreen.sessionId;
-      } else {
+    // Stage 5: The session is the one the agent named as it ended. The one it was started with (`--resume <id>`) is the
+    // wrong one after /clear or /new.
+    let finalSessionId = "";
+    if (requestedMode === "resume") {
+      finalSessionId = parseResumeFromScreen(termRes.screen, payload.agent)?.sessionId || recordedSessionId;
+      if (!finalSessionId) {
         return {
           ok: false,
           verified: false,

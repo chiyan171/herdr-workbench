@@ -251,7 +251,7 @@ test("SF2: session-daemon.mjs enforces loopback + token auth, serves warm /resta
   }
 });
 
-test("SF3: terminateAgentTerminal fastClose (local SIGTERM & single-RPC remote hcKill), TOCTOU guard, and preferSignalExit never target parent shell", async () => {
+test("SF3: terminateAgentTerminal fastClose (local SIGTERM & single-RPC remote hcKill), and the TOCTOU guard", async () => {
   // 1) Local fastClose via killFn SIGTERM exits on first adaptive 15ms poll
   const signals = [];
   let alive = true;
@@ -326,33 +326,6 @@ test("SF3: terminateAgentTerminal fastClose (local SIGTERM & single-RPC remote h
   );
   assert.equal(toctouRes.status, "aborted-became-busy");
   assert.equal(killCalled, false, "fastClose MUST NOT kill when terminal escalated to working!");
-
-  // 4) preferSignalExit on local shell-wrapped restart signals ONLY foreground pid (never parent shell pid 100)
-  const rstSigs = [];
-  let rstAlive = true;
-  const rstRes = await terminateAgentTerminal(
-    { address: "t11", fgPid: 333, fgName: "codex", preResume: { sessionId: "cx-1" } },
-    {
-      hcExec: async () => ({ code: 0, stdout: "", stderr: "" }),
-      hcGet: async () => (rstAlive
-        ? { ...term, address: "t11", foreground: { pid: 333, name: "codex", argv: ["codex", "resume", "cx-1"] } }
-        : { ...term, address: "t11", status: null, foreground: { pid: 100, name: "zsh", argv: ["/bin/zsh", "-il"] } }),
-      hcRead: async () => "",
-      killFn: (pid, sig) => {
-        assert.notEqual(pid, 100, "MUST NEVER signal parent shell PID!");
-        rstSigs.push([pid, sig]);
-        rstAlive = false;
-      },
-      initialInfo: { ...term, address: "t11", foreground: { pid: 333, name: "codex", argv: ["codex", "resume", "cx-1"] } },
-      preferSignalExit: true,
-      allowExplicitProcess: true,
-      timings: { settleWait: 5 },
-    },
-  );
-  assert.equal(rstRes.exited, true);
-  assert.equal(rstRes.shellAlive, true);
-  assert.equal(rstRes.method, "fast-SIGINT");
-  assert.deepEqual(rstSigs, [[333, "SIGINT"]]);
 });
 
 test("SF4: session-restart.mjs earlyReturn skips blocking 450ms settle + 600ms Codex lock wait while still auto-recovering Codex lock in background", async () => {
@@ -393,10 +366,11 @@ test("SF4: session-restart.mjs earlyReturn skips blocking 450ms settle + 600ms C
     },
     hcRead: async () => {
       if (phase === "relaunched1") return "This conversation is open in another app.\nPress q to exit.";
+      if (phase === "shell") return "To continue this session, run:\n  codex resume 019d0000-0000-7000-8000-000000000001\n% ";
       return "Codex ready";
     },
     hcExec: async (args) => {
-      if (args[0] === "keys" && args[2] === "q") phase = "shell";
+      if (args[0] === "keys" && (args[2] === "q" || phase === "old")) phase = "shell";
       if (args[0] === "send") {
         const cmd = args[args.length - 1];
         sentCmds.push(cmd);
@@ -423,7 +397,6 @@ test("SF4: session-restart.mjs earlyReturn skips blocking 450ms settle + 600ms C
         expectedFgName: "codex",
         fastPath: true,
         earlyReturn: true,
-        preferSignalExit: true,
         reuseInitialInfo: true,
         timings: { preSendClearMs: 5, settleWait: 5, settleVerifyMs: 180, codexLockCheckMs: 180 },
       },

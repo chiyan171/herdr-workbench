@@ -286,7 +286,7 @@ if (args[0] === "send") {
   fs.writeFileSync(statePath, JSON.stringify(st));
   process.exit(0);
 }
-if (args[0] === "read") { process.stdout.write(""); process.exit(0); }
+if (args[0] === "read") { process.stdout.write("Resume with -c (or command below):\\nagy --conversation=conv-8888\\n% "); process.exit(0); }
 if (args[0] === "keep") { st.keepCalled = true; fs.writeFileSync(statePath, JSON.stringify(st)); process.exit(0); }
 process.exit(0);
 `, { mode: 0o755 });
@@ -626,6 +626,8 @@ if (args[0] === "get") {
     st.term.status = { app: "antigravity", state: "idle" };
   }
   fs.writeFileSync(sf, JSON.stringify(st));
+} else if (args[0] === "read") {
+  process.stdout.write("Resume with -c (or command below):\\nagy --conversation=${convId}\\n% ");
 }
 `, { mode: 0o755 });
 
@@ -959,7 +961,7 @@ if (args[0] === "send") {
   fs.writeFileSync(statePath, JSON.stringify(st));
   process.exit(0);
 }
-if (args[0] === "read") { process.stdout.write("claude ready\\n❯ "); process.exit(0); }
+if (args[0] === "read") { process.stdout.write("Resume this session with:\\nclaude --resume 1708d870-88a2-4de5-b1ca-2a625d9c240e\\n% "); process.exit(0); }
 process.exit(0);
 `, { mode: 0o755 });
 
