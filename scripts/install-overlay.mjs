@@ -79,6 +79,14 @@ function install(target) {
   }
 }
 
+/** Ends the scheduler that runs the old code. Herdr starts it again within a minute, with the new. */
+async function stopScheduler(target) {
+  try {
+    const { host, port, token } = JSON.parse(fs.readFileSync(path.join(target, "data/scheduler/daemon.json"), "utf8"));
+    await fetch(`http://${host}:${port}/shutdown`, { method: "POST", headers: { "x-sched-token": token }, signal: AbortSignal.timeout(5000) });
+  } catch {} // there is none
+}
+
 const [mode, target, option] = process.argv.slice(2);
 try {
   const [major, minor] = process.versions.node.split(".").map(Number);
@@ -113,6 +121,7 @@ try {
       throw new Error(`Unknown mode: ${mode}`);
   }
   if (!result.ok) throw new Error(result.error);
+  if (mode !== "dry-run") await stopScheduler(target);
   console.log(JSON.stringify(result));
   if (mode !== "dry-run") await stopDaemons(target);
 } catch (error) {

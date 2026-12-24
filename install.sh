@@ -422,11 +422,10 @@ if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
   pkill -f "$TARGET/data/docview/herdr-docrender" 2>/dev/null || true
   pkill -f "$TARGET/data/docview/herdr-loconvert" 2>/dev/null || true
   rm -f "$TARGET/data/docview/daemon.json" "$TARGET/data/web-viewer/daemon.json" "$TARGET/data/session-manager/daemon.json" "$TARGET/data/file-editor-preview/html-daemon.json"
-  if [ "$(uname -s)" = "Darwin" ] && launchctl list "com.herdr.scheduler" >/dev/null 2>&1; then
-    launchctl kickstart -k "gui/$(id -u)/com.herdr.scheduler" 2>/dev/null || true
-  else
-    # Without the login item Herdr starts it again within a minute, with the new code.
-    pkill -f "$TARGET/mods/scheduler/scheduler-daemon.mjs" 2>/dev/null || true
+  # It ends well when told to, so launchd leaves it off. Without the login item Herdr starts it again within a minute.
+  pkill -f "$TARGET/mods/scheduler/scheduler-daemon.mjs" 2>/dev/null || true
+  if [ "$(uname -s)" = "Darwin" ]; then
+    launchctl kickstart -k "gui/$(id -u)/dev.herdr.workbench.scheduler" >/dev/null 2>&1 || true
   fi
 fi
 

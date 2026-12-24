@@ -310,7 +310,7 @@ async function withAgents(r, item, at, answers = []) {
     if (stub(cmd) === cli) return real("env", [cli, ...args], opts);
     return real(cmd, args.map(stub), opts);
   };
-  W.spaces = at.map(({ root, on = null }, i) => ({ id: `s${i}`, name: `Space ${i}`, folder: root, machine: on, active: i === 0, tabs: [{ id: `t${i}`, active: true }] }));
+  W.spaces = at.map(({ root, on = null }, i) => ({ id: `s${i}`, name: `Space ${i}`, folder: root, machine: on, active: i === 0, tabs: [{ id: `t${i}`, name: `Tab ${i}`, active: true }] }));
   W.panes = at.map(({ root, shell }, i) => ({ pane: `p${i}`, tab: `t${i}`, terminal: `x${i}`, cwd: root, title: `Agent ${i}`, status: shell ? null : "idle", program: { agent: !shell, shell: Boolean(shell), name: "Claude" } }));
   W.notes = [];
   f.items = [{ refLabel: `#${item.number}`, title: "T", state: "open", ciState: "fail", author: "a", sourceBranch: "x", targetBranch: "main", updatedAt: "2026-01-01T00:00:00Z", files: [], discussions: [], ...item }];
@@ -437,6 +437,65 @@ test("PRA4: a long diff and a long list of files say how much of them is shown",
       else assert.doesNotMatch(shown, /字符/);
       assert.equal(shown.match(/x{100,}/)[0].length, 16000);
     }
+  } finally { w.done(); }
+});
+
+test("PRW1: the switch has the scheduler watch the pull request for the agent the person picks, and shows how that goes", async (t) => {
+  const { createPrWatch } = await import("../overlay/mods/scheduler/pr-watch.mjs");
+  const dataRoot = path.join(tmp, "data/scheduler"), id = "github%3Ao%2Fapp%3A7";
+  t.after(() => fs.rmSync(dataRoot, { recursive: true, force: true }));
+  let trouble = "";
+  const scheduler = createPrWatch({
+    dataRoot, notice() {}, restarting: () => false, write: (file, value) => fs.writeFileSync(file, JSON.stringify(value)),
+    run: async (_bin, args) => ({ code: 0, stderr: "", stdout: JSON.stringify(args[0] === "get" ? { address: args[2], state: "live", status: { app: "claude-code", state: "idle" }, foreground: { name: "claude" } }
+      : trouble ? { ok: false, message: trouble } : { ok: true, logins: ["me"], item: { state: "open", title: "T" }, failing: [], talk: [], newest: 0 }) }),
+  });
+  const app = repo("https://github.com/o/app.git"), tree = { root: `${app.root}-tree` };
+  app.git("worktree", "add", "-q", "--detach", tree.root);
+  const w = await withAgents(app, { ...pull, repo: "O/App", key: "k" }, [app, tree]), real = W.exec, asked = [];
+  W.exec = async (cmd, args, opts) => {
+    if (!args[0]?.endsWith("sched-cli.mjs")) return real(cmd, args, opts);
+    asked.push(args.slice(1));
+    try {
+      if (args[1] === "watch") await scheduler.save(JSON.parse(args[2])); else scheduler.stop(args[2]);
+      return { code: 0, stdout: "{}", stderr: "" };
+    } catch (e) { return { code: 1, stdout: "", stderr: `throw e\n\nError: ${e.message}\n    at x (y.mjs:1:1)\n` }; }
+  };
+  const shown = () => text(w.draw());
+  try {
+    assert.match(shown(), /盯着这个 PR: 关/);
+    await w.press("fg-w-switch");
+    assert.deepEqual([asked, w.sent], [[], []], "nothing begins before one is picked");
+    trouble = "GitHub 登录已过期";
+    await w.press("fg-w-a-1");
+    assert.match(W.notes.at(-1).body, /^没有开始盯：GitHub 登录已过期$/);
+    assert.match(shown(), /盯着这个 PR: 关/);
+
+    trouble = "";
+    await w.press("fg-w-switch");
+    assert.match(shown(), /Agent 0\nSpace 0 · Tab 0\n+Agent 1\nSpace 1 · Tab 1/, "two of the same name can be told apart");
+    await w.press("fg-w-a-1");
+    assert.match(shown(), /盯着这个 PR: 开[^]*有事告诉 Agent 1 · Space 1 · Tab 1[^]*检查通过也说: 否[^]*看过/);
+    const file = path.join(dataRoot, "watches", `${id}.json`), watch = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(watch.agent.terminal, "x1");
+    await w.press("fg-w-pass");
+    assert.match(shown(), /检查通过也说: 是/);
+
+    // What the scheduler finds out later is read from its file when the pull request is shown again.
+    fs.writeFileSync(file, JSON.stringify({ ...watch, note: "Agent 已退出，新情况还没告诉它" }));
+    w.f.items.push({ ...w.f.items[0], key: "k8", number: 8 });
+    w.f.selectedKey = "k8";
+    assert.match(shown(), /盯着这个 PR: 关/, "another one has its own");
+    w.f.selectedKey = "k";
+    shown(); await settle();
+    assert.match(shown(), /Agent 已退出，新情况还没告诉它/);
+
+    W.platform = "windows";
+    await w.press("fg-w-switch");
+    assert.match(shown(), /盯着这个 PR: 关/);
+    assert.equal(fs.existsSync(file), false);
+    w.f.items[0].state = "merged";
+    assert.doesNotMatch(shown(), /盯着这个 PR/);
   } finally { w.done(); }
 });
 

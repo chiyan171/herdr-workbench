@@ -331,6 +331,15 @@ export function matchesSchedule(schedule, date, preParsedCron = null) {
   return false;
 }
 
+/** The hours of a day in which a schedule without cron can run. */
+function hoursOf({ mode, times, extraTimes, windows, everyMinutes }) {
+  const step = Math.max(1, Number(everyMinutes) || 30), at = ((mode === "times" ? times : mode === "windows" && extraTimes) || []).map(parseTimeHM);
+  for (const { start, end } of mode === "windows" ? windows ?? [] : mode === "interval" ? [{ start: "00:00", end: "23:59" }] : []) {
+    for (let m = parseTimeHM(start); m !== null && m <= parseTimeHM(end); m += step) at.push(m);
+  }
+  return new Set(at.filter((m) => m !== null).map((m) => Math.floor(m / 60)));
+}
+
 // Compute the next `count` trigger timestamps strictly after `fromMs` (bounded to 366 days).
 // Pre-parses Cron ONCE and fast-skips unmatched months/days/hours so even impossible crons finish in <0.5ms!
 export function computeNextRuns(schedule, fromMs = Date.now(), count = 5) {
@@ -400,12 +409,18 @@ export function computeNextRuns(schedule, fromMs = Date.now(), count = 5) {
   const dows = (!doms && (schedule.mode === "windows" || schedule.mode === "interval" || schedule.mode === "times") && Array.isArray(schedule.daysOfWeek) && schedule.daysOfWeek.length)
     ? new Set(schedule.daysOfWeek) : null;
 
+  const hours = hoursOf(schedule);
+
   let curMin = startMin;
   while (curMin < endMin && out.length < lim) {
     const d = new Date(curMin * 60000);
     if ((dows && !dows.has(d.getDay())) || (doms && !doms.has(d.getDate()))) {
       const nextDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0);
       curMin = Math.max(curMin + 1, Math.floor(nextDay.getTime() / 60000));
+      continue;
+    }
+    if (!hours.has(d.getHours())) {
+      curMin += 60 - d.getMinutes();
       continue;
     }
     if (matchesSchedule(schedule, d)) {
