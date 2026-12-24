@@ -58,9 +58,12 @@ function diffOf(name) {
 
 const T = {
   Query: { viewer: "User", repository: "Repository", node: "Node" },
-  Mutation: { resolveReviewThread: "ThreadPayload", unresolveReviewThread: "ThreadPayload", markFileAsViewed: "FilePayload", unmarkFileAsViewed: "FilePayload" },
-  User: { login: 1 }, Users: { nodes: "User", totalCount: 1 }, Ref: { name: 1 }, Repository: { nameWithOwner: 1, parent: "Repository", defaultBranchRef: "Ref", assignableUsers: "Users", pullRequest: "PullRequest" }, PageInfo: { hasNextPage: 1, endCursor: 1 },
-  PullRequest: { id: 1, title: 1, url: 1, state: 1, isDraft: 1, headRefOid: 1, baseRefOid: 1, headRefName: 1, baseRefName: 1, author: "User", reviews: "Reviews", reviewThreads: "Threads", files: "Files" },
+  Mutation: { enablePullRequestAutoMerge: "PullPayload", disablePullRequestAutoMerge: "PullPayload", revertPullRequest: "RevertPayload", resolveReviewThread: "ThreadPayload", unresolveReviewThread: "ThreadPayload", markFileAsViewed: "FilePayload", unmarkFileAsViewed: "FilePayload" },
+  User: { login: 1 }, Users: { nodes: "User", totalCount: 1 }, Ref: { name: 1 }, Repository: { nameWithOwner: 1, parent: "Repository", defaultBranchRef: "Ref", assignableUsers: "Users", pullRequest: "PullRequest",
+    mergeCommitAllowed: 1, squashMergeAllowed: 1, rebaseMergeAllowed: 1, autoMergeAllowed: 1, viewerPermission: 1, viewerDefaultMergeMethod: 1 }, PageInfo: { hasNextPage: 1, endCursor: 1 },
+  PullRequest: { id: 1, title: 1, url: 1, state: 1, isDraft: 1, headRefOid: 1, baseRefOid: 1, headRefName: 1, baseRefName: 1, author: "User", reviews: "Reviews", reviewThreads: "Threads", files: "Files",
+    number: 1, isCrossRepository: 1, mergeable: 1, mergeStateStatus: 1, viewerCanEnableAutoMerge: 1, autoMergeRequest: "AutoMerge", isInMergeQueue: 1, isMergeQueueEnabled: 1 },
+  AutoMerge: { mergeMethod: 1, enabledBy: "User" }, PullPayload: { clientMutationId: 1, pullRequest: "PullRequest" }, RevertPayload: { clientMutationId: 1, pullRequest: "PullRequest", revertPullRequest: "PullRequest" },
   Reviews: { totalCount: 1, nodes: "Review" }, Review: { databaseId: 1, state: 1, body: 1, url: 1, comments: "Comments" },
   Threads: { pageInfo: "PageInfo", totalCount: 1, nodes: "Thread" },
   Thread: { id: 1, path: 1, line: 1, startLine: 1, originalLine: 1, originalStartLine: 1, diffSide: 1, subjectType: 1, isResolved: 1, isOutdated: 1, viewerCanReply: 1, viewerCanResolve: 1, viewerCanUnresolve: 1, comments: "Comments" },
@@ -111,7 +114,7 @@ function graphql({ query, variables, ...rest }) {
   const q = parse(query);
   for (const [k, type] of Object.entries(q.vars)) {
     const v = variables[k];
-    if (v == null ? type.endsWith("!") : typeof v !== { String: "string", ID: "string", Int: "number", Boolean: "boolean" }[type.replace("!", "")]) fail(`Variable $${k} of type ${type} was provided invalid value`);
+    if (v == null ? type.endsWith("!") : typeof v !== { String: "string", ID: "string", GitObjectID: "string", PullRequestMergeMethod: "string", Int: "number", Boolean: "boolean" }[type.replace("!", "")]) fail(`Variable $${k} of type ${type} was provided invalid value`);
   }
   for (const k of Object.keys(variables)) if (!q.vars[k]) fail(`Variable $${k} is not defined`);
   const fill = (v) => (v?.$ ? (v.$ in q.vars ? variables[v.$] : fail(`Variable $${v.$} is not declared`)) : Array.isArray(v) ? v.map(fill) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fill(x)])) : v);
@@ -119,10 +122,11 @@ function graphql({ query, variables, ...rest }) {
   const thread = (x) => ({ originalLine: x.line, originalStartLine: null, startLine: null, diffSide: "RIGHT", subjectType: "LINE", viewerCanReply: true, ...x, line: x.isOutdated ? null : x.line,
     viewerCanResolve: !x.isResolved, viewerCanUnresolve: x.isResolved, comments: (a) => page(x.comments.map(comment), a) });
   const data = {
+    ...L?.mutations(fail),
     viewer: () => ({ login: S.me }),
     node: ({ id }) => thread(S.threads.find((x) => x.id === id) ?? fail("Could not resolve to a node", "NOT_FOUND")),
     repository: ({ owner, name }) => {
-      if (L?.repository(`${owner}/${name}`)) return L.repository(`${owner}/${name}`);
+      if (L?.repository(`${owner}/${name}`)) return L.repository(`${owner}/${name}`, fail);
       if (`${owner}/${name}` !== S.repo) fail(`Could not resolve to a Repository with the name '${owner}/${name}'.`, "NOT_FOUND");
       return { pullRequest: ({ number }) => (number !== S.number ? fail("Could not resolve to a PullRequest", "NOT_FOUND") : {
         id: "PR_1", title: S.title, url: `https://github.com/${S.repo}/pull/${number}`, state: S.state ?? "OPEN", isDraft: false, headRefOid: S.head, baseRefOid: S.base, headRefName: "feat", baseRefName: "main", author: { login: S.author },
@@ -281,7 +285,7 @@ function gitlabApi(method, where, body) {
 // ---- the command line
 
 const dies = (text, code = 1) => { process.stderr.write(`${text}\n`); process.exit(code); };
-if (L && /^[pm]r$/.test(argv[0]) && ["list", "view"].includes(argv[1])) { process.stdout.write(JSON.stringify(L.listed(argv))); process.exit(0); }
+if (L && /^[pm]r$/.test(argv[0]) && ["list", "view"].includes(argv[1])) { save(); process.stdout.write(JSON.stringify(L.listed(argv))); process.exit(0); }
 if (argv[0] !== "api") dies(`unknown command ${argv[0]}`);
 if (argv.slice(1).join(" ") === "user --jq .login") { process.stdout.write(`${S.me}\n`); process.exit(0); } // the list of pull requests asks this
 let method = "GET", input = null, where = null, host = null, json = false;
@@ -308,6 +312,8 @@ try {
   save();
   if (fault?.how === "lost") dies(`Post "https://api.${host}/": EOF`);
   if (said !== null) process.stdout.write(JSON.stringify(said));
+  // Somebody pushes right after this call: { match, bare, branch, sha }.
+  if (S.then && new RegExp(S.then.match).test(typeof S.log.at(-1).body === "string" ? `${name} ${S.log.at(-1).body}` : name)) { execFileSync("git", ["--git-dir", S.then.bare, "update-ref", `refs/heads/${S.then.branch}`, S.then.sha]); S.then = null; save(); }
 } catch (e) {
   if (!(e instanceof Refused)) throw e;
   save();

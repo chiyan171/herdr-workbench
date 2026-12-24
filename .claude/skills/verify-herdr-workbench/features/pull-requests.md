@@ -7,8 +7,9 @@ The Git tab lists the GitHub pull requests and GitLab merge requests of the repo
 - `pr-list` lists what is open, with the first one shown beside it.
 - `pr-account` fixes an account to a repository or to its owner, so that nobody switches it by hand.
 - `pr-errors` says what is wrong when the CLI is offline, signed out or answers nonsense.
-- `pr-act` comments, approves, merges and closes.
-- `pr-create` opens a pull request from the current branch.
+- `pr-act` comments, approves and closes.
+- `pr-create` pushes the current branch when it has to, and opens a pull request from it.
+- `pr-land` merges it now or lets the server do it when its checks pass, takes a merged one back, and runs failed checks again.
 - `pr-review` reads a pull request line by line: its real diff, the threads under their lines, comments kept as drafts and sent as one review.
 - `pr-new` marks files as viewed (on GitHub itself, for GitLab here) and shows only what is new since the version marked as read.
 - `pr-agent` hands a pull request, or its failed checks with their logs, to an agent in the same repository.
@@ -67,7 +68,7 @@ git -C $D remote add origin https://github.com/o/r.git
   - `v` or `Viewed` marks the file; so does a right-click in the list of files. `viewed` in `$W/review.json` gets the path within seconds. With `"faults":[{"match":"graphql Viewed$","times":1,"how":403}]` the mark goes back and a red line says why. For GitLab nothing is sent: the marks are in `shared.json`, under `viewed`.
   - `标记看到这里`. Commit on the branch, push it to the same ref, put the new `head` in `$W/review.json`, `刷新`: only the new commit shows, the bar says `只看新提交`, and `看全部` and `只看新提交` go back and forth. A click on a removed line offers only the note for an agent.
   - Rewrite the commit and push it with `-f`, `刷新`: `分支强制推送过…下面是全部改动`. After a rebase: `分支变基过，或合并了目标分支…`. Only files whose content changed lose their mark.
-- **Merge and close.** **Not driven yet.** `Merge…` asks first and names the number; `确认合并` logs `pr merge 8 --merge`. `关闭` does not ask.
+- **Close.** **Not driven yet.** `关闭` does not ask.
 - **Create.** Before anything else in a fresh window: `sh $S/land.sh` (it replaces the two stubs, and makes the branch `feat/answer`, which was never pushed). Servers are bare repositories in `$W/srv`; `pulls` and `log` in `$W/review.json` say what arrived.
 
   - `+ PR`: `feat/answer 还没有推送。创建时会先推送到 origin（o/r）的 feat/answer`. A title, a description, `@bob`, `提交 PR…`. A card lists the push, the pull request and the reviewer; until `推送并创建 PR` nothing is in `$W/srv/o/r.git` or in `pulls`. After it `git -C $W/srv/o/r.git for-each-ref` has the branch, `pulls` has one entry, and the panel shows it.
@@ -76,6 +77,15 @@ git -C $D remote add origin https://github.com/o/r.git
   - A push the server refuses: an executable `$W/srv/o/r.git/hooks/update` that prints a reason and exits 1. The form says `没有推送成功，所以没有建 PR` with that reason, and `pulls` stays as it was. The hook's `remote:` lines are part of it.
   - A lost answer: `"faults":[{"match":"^POST repos/o/r/pulls$","times":1,"how":"lost","blind":true}]`. **Not driven yet**; `tests/pr-create.property.test.mjs` covers it, forks, a branch that is behind, and an SSH machine.
   - `取消`, then `+ PR` again: the text is still there. It is in `shared.json` under `git-panel.prForms`, by machine, folder, provider and branch.
+- **Merge, automatic merge, take back.** Goes on from the pull request that Create made. Give it checks in `$W/review.json`: `"checks":[{"name":"CI","id":5001,"state":"running"}]` in its entry of `pulls`, then the `↻` of the list. Text recognition misses `通过后自动合并` and finds `取消` beside it. `click "Merge" --nth 2` is the button, the first is the `Merged` filter.
+
+  - `Merge…`: the card names the repository, both branches and the commit, says `main 要求的检查或评审还没有完成`, and has only `通过后自动合并`. After it the toast and a line under the title say that it is not merged yet, `pulls` has `auto`, and `main` in `$W/srv/o/r.git` is as before. Set the check to `pass`, `↻`: `main` has the merge commit.
+  - `取消自动合并` in that line: `auto` is null and the line is gone.
+  - With every check passed the card has `立即合并`, the ways the repository allows, and `合并后删掉 …`.
+  - `"queue":true`, `"auto":false`, `"may":"READ"` or `"methods":["squash"]` in the repository's entry of `repos`, `"draft":true` in the pull request: the card says what is not possible, and why. **Not driven yet**; `tests/pr-land.property.test.mjs` covers them, a push between the card and the merge, and lost answers.
+  - A check with `"state":"fail"`, the tab `CI / Pipelines`, `重跑失败的检查`: its state is `running`. With one failed, the row of buttons is longer and the tabs are 27 points lower.
+  - Under the filter `Merged`, `撤回…`: a card, then a new pull request from `revert-…`, which is shown. `main` stays as it is.
+- **Create and merge on the SSH machine.** After `land.sh` replace the box's repository by a clone: `git clone -q $W/srv/o/r.git $Q`, the same `core.sshCommand` and `ssh.variant` as in `$D`, `git -C $Q remote set-url origin git@github.com:o/r.git`, a branch with a commit. The push runs there (`git -C $Q rev-parse --abbrev-ref @{u}`), `gh` runs here.
 
 ## Gotchas
 

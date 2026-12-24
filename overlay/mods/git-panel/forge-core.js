@@ -332,6 +332,8 @@ export function normalizeGithubPr(raw) {
     deletions: Number(p.deletions) || 0,
     changedFiles: Number(p.changedFiles) || files.length,
     hasConflicts: String(p.mergeable ?? "").toUpperCase() === "CONFLICTING",
+    headSha: String(p.headRefOid ?? ""), // what is shown, and so the only commit that may be merged
+    autoMerge: p.autoMergeRequest ? { by: p.autoMergeRequest.enabledBy?.login ?? "" } : null,
     labels,
     reviewers,
     assignees,
@@ -421,6 +423,8 @@ export function normalizeGitlabMr(raw) {
     deletions: 0,
     changedFiles: Number(m.changes_count) || files.length,
     hasConflicts: Boolean(m.has_conflicts),
+    headSha: String(m.sha ?? ""),
+    autoMerge: m.merge_when_pipeline_succeeds && state === "open" ? { by: m.merge_user?.username ?? "" } : null,
     labels,
     reviewers,
     assignees,

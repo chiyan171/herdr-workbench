@@ -350,7 +350,6 @@ test("GF9: cross-repo PR/MR selection is strictly 1-to-1 by composite key and al
     "forge.reviewItem(",
     "forge.readItemDiff(",
     "forge.checkoutItem(",
-    "forge.mergeItem(",
     "forge.updateBranch(",
     "forge.setDraftState(",
     "forge.setCloseState(",

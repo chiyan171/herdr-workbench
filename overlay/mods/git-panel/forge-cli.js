@@ -769,6 +769,8 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
             isDraft: Boolean(pr.draft),
             headRefName: pr.head?.ref || "",
             baseRefName: pr.base?.ref || "",
+            headRefOid: pr.head?.sha,
+            autoMergeRequest: pr.auto_merge && { enabledBy: pr.auto_merge.enabled_by },
             author: { login: pr.user?.login || "unknown" },
             updatedAt: pr.updated_at || pr.created_at || "",
             url: pr.html_url || "",
@@ -837,7 +839,7 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
       } catch {}
     }
     if (provider === "github") {
-      const fields = "number,title,body,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,reviews,files,commits,additions,deletions,changedFiles,mergeable,statusCheckRollup";
+      const fields = "number,title,body,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,reviews,files,commits,additions,deletions,changedFiles,mergeable,statusCheckRollup,headRefOid,autoMergeRequest";
       const args = ["pr", "view", String(number), "--json", fields];
       if (repo) args.push("--repo", repo);
       const raw = parseCliJson(await runCli("github", args, { cwd, on, repo }), "object");
@@ -1008,25 +1010,6 @@ export async function reviewItem(provider, number, { action = "approve", body = 
   return commentItem("gitlab", number, body, { cwd, on, repo }).then(() => null, (e) => ({ noteError: String(e?.message ?? e) }));
 }
 
-export async function mergeItem(provider, number, { method = "merge", deleteBranch = false } = {}, { cwd, on, repo = "" } = {}) {
-  if (provider === "github") {
-    const args = ["pr", "merge", String(number), method === "squash" ? "--squash" : method === "rebase" ? "--rebase" : "--merge"];
-    if (deleteBranch) args.push("--delete-branch");
-    if (repo) args.push("--repo", repo);
-    const out = await runCli("github", args, { cwd, on, timeout: 45000, repo });
-    clearForgeCache("list:github:"); clearForgeCache("view:github:");
-    return out;
-  }
-  const args = ["mr", "merge", String(number), "--yes"];
-  if (method === "squash") args.push("--squash");
-  else if (method === "rebase") args.push("--rebase");
-  if (deleteBranch) args.push("--remove-source-branch");
-  if (repo) args.push("-R", repo);
-  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000, repo });
-  clearForgeCache("list:gitlab:"); clearForgeCache("view:gitlab:");
-  return out;
-}
-
 export async function updateBranch(provider, number, { cwd, on, repo = "" } = {}) {
   if (provider === "github") {
     const args = ["pr", "update-branch", String(number)];
@@ -1075,6 +1058,17 @@ export async function createItem(provider, { title, body = "", base = "", draft 
   try { return await askForge("create", provider, to || from, { head: { repo: from, branch }, base, title: title.trim(), body: body.trim(), draft, reviewers }); }
   finally { clearForgeCache(`list:${provider}:`); }
 }
+
+// Each is about one pull request, and answers what the server says became of it: see pr-cli.mjs.
+export const landing = (provider, number, { repo }) => askForge("state", provider, repo, {}, number);
+const act = (op) => async (provider, number, { repo, ...more }) => {
+  try { return await askForge(op, provider, repo, more, number); } finally { clearForgeCache(`list:${provider}:`); clearForgeCache(`view:${provider}:`); }
+};
+/** `sha`: the commit the person saw. `later`: the server merges it when it may. */
+export const mergeItem = act("merge");
+export const stopAutoMerge = act("stop");
+export const revertItem = act("revert");
+export const rerunChecks = act("rerun");
 
 function hashShort(str) {
   let h = 2166136261;

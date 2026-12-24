@@ -468,7 +468,7 @@ export default class GitPanel extends View {
     for (const fg of [this.ghForge, this.glForge]) {
       if (!fg) continue;
       fg.items = []; fg.selectedKey = null; fg.detail = null; fg.loadedKey = ""; fg.error = null;
-      fg.creating = false; fg.configuring = false; fg.mergeConfirm = false; fg.agentPick = null; fg.diffPreview = "";
+      fg.creating = false; fg.configuring = false; fg.landing.close(); fg.agentPick = null; fg.diffPreview = "";
     }
     this.sel = null; this.detailClosed = false; this.details = new Map(); this.empty = null; this.offer = null; this.wanted = null;
     this.treeFolded = new Set(); this.workFolded = new Set();

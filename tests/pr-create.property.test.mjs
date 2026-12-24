@@ -4,61 +4,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { cx, find, click, ForgeController, gitEnv, kept, posix, says, settle, tmp, W } from "./forge-harness.mjs";
+import { cx, find, ForgeController, posix, settle, tmp, W, world } from "./forge-harness.mjs";
 
-const { readRemotes, saveForgeConfig } = await import("../overlay/mods/git-panel/forge-cli.js");
-const theme = new Proxy({}, { get: () => "#808080" });
-W.programs = ["env", "sh", ...["gh", "glab"].map((n) => path.join(tmp, "bin", n))];
-
-// A checkout on the branch `feat`, two commits ahead of main, and bare repositories behind a stand-in for ssh.
-let count = 0;
-async function world(provider = "github", { repos = ["o/r"], remotes = { origin: "o/r" }, more = {} } = {}) {
-  W.reset(); kept.clear(); W.shared = {}; W.platform = "macos";
-  const dir = path.join(tmp, `c${++count}`), root = path.join(dir, "clone"), host = provider === "gitlab" ? "gitlab.com" : "github.com";
-  fs.mkdirSync(root, { recursive: true });
-  const git = (cwd, ...args) => execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  const write = (name, text) => { fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true }); fs.writeFileSync(path.join(root, name), text); };
-  const commit = (message, files) => { for (const [name, text] of Object.entries(files)) write(name, text); git(root, "add", "-A"); git(root, "commit", "-qm", message); };
-  const ssh = path.join(dir, "ssh.sh");
-  fs.writeFileSync(ssh, `#!/bin/sh\nfor last; do :; done\n[ -e '${dir}/down' ] && { echo 'ssh: connect to host: Operation timed out' >&2; exit 255; }\ncmd=\${last%% *}; at=\${last#*\\'}\nexec "$cmd" "${dir}/\${at%\\'}"\n`, { mode: 0o755 });
-  git(root, "init", "-q", "-b", "main"); git(root, "config", "core.sshCommand", ssh); git(root, "config", "ssh.variant", "ssh");
-  commit("chore: base", { "a.txt": "one\n" });
-  const state = { me: "me", repo: "-", number: 0, log: [], faults: [], next: 12, pulls: [], repos: {} };
-  repos.forEach((name, i) => {
-    const bare = path.join(dir, `${name}.git`);
-    fs.mkdirSync(path.dirname(bare), { recursive: true });
-    git(dir, "clone", "-q", "--bare", root, bare);
-    state.repos[name] = { id: 70 + i, bare, parent: null, default: "main", people: ["me", "bob", "eve"], ...more[name] };
-  });
-  for (const [name, repo] of Object.entries(remotes)) git(root, "remote", "add", name, `git@${host}:${repo}.git`);
-  git(root, "fetch", "-q", "--all");
-  git(root, "checkout", "-qb", "feat", "--no-track", `${Object.keys(remotes)[0]}/main`);
-  commit("feat: two", { "a.txt": "one\ntwo\n" }); commit("feat: three\n\nBecause of three.", { "b.txt": "three\n" });
-  W.stateFile = path.join(dir, "state.json");
-  const save = () => fs.writeFileSync(W.stateFile, JSON.stringify(state));
-  save();
-  const ctx = { root, on: null, branch: "feat", remotes: await readRemotes(root, null, { force: true }), writer: () => ({ tool: "claude", model: "haiku", label: "Claude · Haiku" }), onGitChanged() {}, openDiff() {} };
-  W.ran = [];
-  const w = {
-    provider, dir, root, git: (...a) => git(root, ...a), at: git, commit, write, ctx, state,
-    view: new ForgeController(provider),
-    read: () => Object.assign(state, JSON.parse(fs.readFileSync(W.stateFile, "utf8"))),
-    change: (more) => { w.read(); Object.assign(state, more, { blind: false }); save(); },
-    draw: () => ({ render: (c = cx) => w.view.render(theme, w.ctx, true, c) }),
-    press: (id) => click(w.draw(), id),
-    says: () => says(w.draw()),
-    has: (id) => Boolean(find(w.draw(), id)),
-    // The form, once it knows about the branch.
-    open: async () => { w.draw().render(); await settle(); await w.press(`fg-${provider}-new`); w.draw().render(); await settle(); },
-    submit: () => w.press(`fg-cr-submit-${provider}`),
-    yes: () => w.press(`fg-cr-yes-${provider}`),
-    sent: () => w.read().log.filter((l) => /^(POST|PUT|DELETE) (?!graphql)/.test(l.name)),
-    pushes: () => W.ran.filter(([, args]) => args.includes("push")).map(([, args]) => args.slice(args.indexOf("push")).join(" ")),
-    server: (repo, branch) => { try { return git(state.repos[repo].bare, "rev-parse", "-q", "--verify", `refs/heads/${branch}`); } catch { return null; } },
-    form: () => [w.view.form.title.value(), w.view.form.body.value()],
-  };
-  return w;
-}
+const { saveForgeConfig } = await import("../overlay/mods/git-panel/forge-cli.js");
 
 for (const provider of ["github", "gitlab"]) {
   test(`${provider}: a branch that was never pushed becomes a pull request, after one last step that says what goes where`, posix, async () => {
