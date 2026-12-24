@@ -1,6 +1,8 @@
 // Pure Worktree path sanitizer, PR/MR refspec builder, 1-RTT inspector & safety-checked cleanup planner.
 // Zero Herdr/GPUI dependencies — 100% testable under Node.
 
+import { isWinPlatform, psQuote } from "./platform-runtime.js";
+
 export function slugifyBranch(raw) {
   const s = String(raw ?? "").trim()
     .replace(/^refs\/(heads|remotes)\//, "")
@@ -49,6 +51,35 @@ export function buildPrRefspec(prNumber, forgeKind = "github", remote = "origin"
     ? `refs/merge-requests/${num}/head:refs/heads/${localBranch}`
     : `refs/pull/${num}/head:refs/heads/${localBranch}`;
   return { num, localBranch, refspec, forgeKind: isGitLab ? "gitlab" : "github" };
+}
+
+/** The main checkout, from `git worktree list --porcelain` in any of its worktrees. "" for a bare repository, which has none. */
+export function mainCheckout(porcelain) {
+  const [first, second] = String(porcelain ?? "").split(/\r?\n/);
+  return first.startsWith("worktree ") && second !== "bare" ? first.slice(9) : "";
+}
+
+// Ctrl+C stops the command and not the script, which then says how it ended. -e: a line that fails is not lost behind the next.
+const SETUP_SH = `git config --file "$1" "$2" running
+MAIN_REPO=$3; export MAIN_REPO
+trap : INT
+sh -ec "$4"
+code=$?
+git config --file "$1" "$2" "$code"
+[ "$code" = 0 ] || printf '\\n\\033[31m%s\\033[0m\\n' "初始化命令失败，退出码 \${code}。Agent 没有启动，worktree 还在。"`;
+
+// PowerShell has no -e for programs: each statement runs by itself, and the first that fails ends it. In a PowerShell of its own, for `exit`.
+const SETUP_PS = "$ErrorActionPreference='Stop'; foreach ($s in [scriptblock]::Create($env:HERDR_SETUP).Ast.EndBlock.Statements) { $global:LASTEXITCODE=0; . ([scriptblock]::Create($s.Extent.Text)); if ($LASTEXITCODE) { exit $LASTEXITCODE } }";
+
+/** The program that runs a setup command in a terminal and writes how it ended to `result`, [file, key] for git config: "running", then the exit code. */
+export function buildSetupArgv({ platform = "", result: [file, key], main, command }) {
+  if (!isWinPlatform(platform)) return ["sh", "-c", SETUP_SH, "setup", file, key, main, command];
+  const say = `git config --file ${psQuote(file)} ${psQuote(key)}`;
+  return ["powershell.exe", "-NoLogo", "-NoProfile", "-NoExit", "-Command", [
+    `${say} running`, `$env:MAIN_REPO=${psQuote(main)}`, `$env:HERDR_SETUP=${psQuote(command)}`,
+    `powershell.exe -NoLogo -NoProfile -Command ${psQuote(SETUP_PS)}`, "$code=$LASTEXITCODE", `${say} "$code"`,
+    "if ($code) { Write-Host \"`n初始化命令失败，退出码 ${code}。Agent 没有启动，worktree 还在。\" -ForegroundColor Red }",
+  ].join("; ")];
 }
 
 /** Whether a remote's address still leads to `repo` (owner/name, or host/group/name). */

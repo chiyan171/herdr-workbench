@@ -1,8 +1,9 @@
-// Agent Orchestrator: single-controller headless daemon (size: 0px) + 5 Zero-CLS dialogs:
+// Agent Orchestrator: single-controller headless daemon (size: 0px) + 6 Zero-CLS dialogs:
 //   - profiles:        Agent Launch Profiles (CRUD + 1-click launch)
 //   - queue:           Per-terminal safe FIFO Prompt Queue (drains ONLY on settled idle/done)
 //   - handoff:         1-RTT context packer & cross-Agent Handoff
-//   - worktree-create: One-click isolated Worktree Space (+ PR/MR + Agent Launch Profile)
+//   - worktree-create: One-click isolated Worktree Space (+ PR/MR + setup command + Agent Launch Profile)
+//   - worktree-runs:   How far the new Worktrees are, and what to do about one that is stuck (worktree-runs.js)
 //   - worktree-close:  Safe Worktree cleanup dialog (lists what is lost; dirty/locked/unmerged protection)
 
 import { View, div } from "gpui-kit";
@@ -33,8 +34,9 @@ import { bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, o
 import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
 import {
   buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
-  evaluateWorktreeCleanup, parseWorktreeInspectOutput, remoteIsRepo,
+  evaluateWorktreeCleanup, mainCheckout, parseWorktreeInspectOutput,
 } from "./worktree-core.js";
+import { SH_WORKTREES, STEPS, WorktreeRuns, isWholeWorktreeStore, parseWorktrees, setupKey } from "./worktree-runs.js";
 import { losesMore, lossCount, lossList, worktreeLoss } from "./worktree-loss.js";
 import { scrollLane } from "./scroll-lane.js";
 
@@ -54,6 +56,7 @@ const SH_TYPED = `${MOD}.typed`; // the queue text and the handoff note of the l
 const dataDir = () => `${appHome()}/data/${MOD}`;
 const profilesFile = () => `${dataDir()}/profiles.json`;
 const queuesFile = () => `${dataDir()}/queues.json`;
+const worktreesFile = () => `${dataDir()}/worktrees.json`;
 
 /** A saved file's text, null when there is none yet. One that can't be used is no empty one: it is moved to `aside`, so that no save replaces it. */
 async function readStore(file, isWhole) {
@@ -139,7 +142,8 @@ function dialogSize(mode) {
   if (mode === "profiles") return { width: 640, height: 470 };
   if (mode === "queue") return { width: 580, height: 470 };
   if (mode === "handoff") return { width: 620, height: 510 };
-  if (mode === "worktree-create") return { width: 560, height: 420 };
+  if (mode === "worktree-create") return { width: 560, height: 500 };
+  if (mode === "worktree-runs") return { width: 640, height: 440 };
   if (mode === "worktree-close") return { width: 520, height: 420 };
   return { width: 560, height: 440 };
 }
@@ -207,12 +211,15 @@ export default class AgentOrchestrator extends View {
     this.inHandoffNote = TextareaState.new({ placeholder: "可选：补充交接目标（例如：请用 Codex 交叉 Review 上述改动并指出风险）…" });
     this.inWtBranch = InputState.new({ placeholder: "分支名（如 feat/auth）或 PR/MR 编号（如 123）" });
     this.inWtBase = InputState.new({ placeholder: "留空默认放在主仓库同级目录" });
+    const winHere = isWinPlatform(app()?.platform) && !(this.mode && this.repoPlace().on);
+    this.inSetup = TextareaState.new({ placeholder: winHere ? '例如 Copy-Item "$env:MAIN_REPO\\.env" .; npm ci' : '例如 cp "$MAIN_REPO/.env" . && git submodule update --init && npm ci' });
 
     this.inQueueText.on("submit", (e, cx) => {
       if (e.secondary && this.mode === "queue") this.enqueueFromInput(cx);
     });
     this.inEdit.on("submit", (e, cx) => { if (e.secondary) this.saveEdit(cx); });
-    for (const inp of [this.inName, this.inCmd, this.inArgs, this.inEnv, this.inQueueText, this.inEdit, this.inHandoffNote, this.inWtBranch, this.inWtBase]) {
+    this.inWtBranch.on("submit", (_e, cx) => this.createWorktree(cx));
+    for (const inp of [this.inName, this.inCmd, this.inArgs, this.inEnv, this.inQueueText, this.inEdit, this.inHandoffNote, this.inWtBranch, this.inWtBase, this.inSetup]) {
       inp.on("change", (_e, cx) => cx.notify());
       inp.on("focus", () => { this.field = inp; });
     }
@@ -221,6 +228,7 @@ export default class AgentOrchestrator extends View {
       // Headless single-controller daemon (size: 0px in layout).
       this.profilesStore = loadProfilesStore(null);
       this.queueStore = createQueueStore();
+      this.worktrees = new WorktreeRuns(this);
       this.compactSending = new Map();
       this.looking = new Set(); // terminals whose input box is being read for the queue
       this.saving = {}; // the last write of each file
@@ -262,6 +270,7 @@ export default class AgentOrchestrator extends View {
     this.handle.focus();
     if (this.mode === "handoff") this.loadHandoffContext(cx);
     else if (this.mode === "worktree-close") this.loadWorktreeInspect(cx);
+    else if (this.mode === "worktree-create") this.loadRepo(cx);
   }
 
   /** What the last dialog was closed with goes below what is typed here already. */
@@ -281,6 +290,7 @@ export default class AgentOrchestrator extends View {
     this.takeTyped(); // text that nobody has picked up yet leaves with it
     if (this.editingProfileId !== null && this.unsaved()) keepDraft(SH_DRAFTS, { id: this.editingProfileId, values: this.profileFields().map((f) => f.value()) });
     if (this.edit) this.dropEdit();
+    this.keepSetup();
     const queue = this.inQueueText.value(), note = this.inHandoffNote.value();
     if (queue || (note && note !== this.handedNote)) setShared(SH_TYPED, { queue, note });
   }
@@ -296,6 +306,7 @@ export default class AgentOrchestrator extends View {
     this.inHandoffNote?.release?.();
     this.inWtBranch?.release?.();
     this.inWtBase?.release?.();
+    this.inSetup?.release?.();
   }
 
   // ---- Headless Controller (single writer for profiles + FIFO queue drainer)
@@ -305,6 +316,7 @@ export default class AgentOrchestrator extends View {
       await this.loadFromDisk();
       this.publishProfiles();
       this.publishQueues();
+      this.worktrees.resume(cx);
       cx.notify();
     });
 
@@ -316,7 +328,7 @@ export default class AgentOrchestrator extends View {
         try {
           if (cmd === "compact-active") {
             this.executeCompactOp({ kind: "compact", preset: "default" }, cx);
-          } else if (["profiles", "queue", "handoff", "worktree-create", "worktree-close"].includes(cmd)) {
+          } else if (["profiles", "queue", "handoff", "worktree-create", "worktree-runs", "worktree-close"].includes(cmd)) {
             this.openDialog({ mode: cmd });
           }
         } catch {}
@@ -328,9 +340,11 @@ export default class AgentOrchestrator extends View {
     setShared(SH_FILES, null); // shared state outlives a restart of the window
     this.profilesStore = await this.loadStore("profiles", loadProfilesStore);
     this.queueStore = await this.loadStore("queues", normalizeQueueStore);
+    this.worktrees.store = await this.loadStore("worktrees", parseWorktrees);
   }
 
   storeFile(kind) {
+    if (kind === "worktrees") return { file: worktreesFile(), isWhole: isWholeWorktreeStore, name: "Worktree 记录" };
     return kind === "queues" ? { file: queuesFile(), isWhole: isWholeQueueStore, name: "队列" } : { file: profilesFile(), isWhole: isWholeProfilesStore, name: "启动配置" };
   }
 
@@ -532,6 +546,10 @@ export default class AgentOrchestrator extends View {
     let pDirty = false;
     if (op.kind === "compact") {
       this.executeCompactOp(op, cx);
+      return;
+    }
+    if (op.kind === "worktree") {
+      this.worktrees.op(op, cx);
       return;
     }
     if (op.kind === "enqueue") {
@@ -1188,76 +1206,81 @@ export default class AgentOrchestrator extends View {
 
   // ---- Dialog Actions: Worktree Create
 
+  /** The repository the dialog is about, and the setup command kept for it. */
+  loadRepo(cx) {
+    const { folder, on } = this.repoPlace();
+    if (!folder || this.wtMain) return;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("git", ["--no-optional-locks", "worktree", "list", "--porcelain"], { cwd: folder, on, timeout: 30000 });
+        if (r.code !== 0) throw new Error((r.stderr || r.stdout || "git worktree list failed").trim());
+        const main = mainCheckout(r.stdout) || folder;
+        this.wtSetup = { key: setupKey(main, on), saved: shared(SH_WORKTREES)?.setups?.[setupKey(main, on)] ?? "" };
+        this.inSetup.set_value([this.wtSetup.saved, this.inSetup.value()].filter(Boolean).join("\n")); // someone may be typing already
+        this.wtMain = main;
+      } catch (e) {
+        this.error = `${folder} 里读不到 Git 仓库：${e?.message ?? e}`;
+      }
+      cx.notify();
+    });
+  }
+
+  /** The setup command is a setting: what is typed counts from the next worktree on, also when none is made now. */
+  keepSetup() {
+    const text = this.inSetup.value().trim();
+    if (!this.wtSetup || text === this.wtSetup.saved) return;
+    this.wtSetup.saved = text;
+    this.sendOp({ kind: "worktree", act: "command", key: this.wtSetup.key, text });
+  }
+
   createWorktree(cx) {
     const rawInput = this.inWtBranch.value().trim();
-    const { folder: repoRoot, on } = this.repoPlace();
-    if (!rawInput || !repoRoot || this.busy) return;
-    let wtPath, branchName, prSpec = null;
+    const { folder, on } = this.repoPlace();
+    if (!rawInput || !this.wtMain || this.busy) return;
+    const wt = { id: `wt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: Date.now(), step: "new", main: this.wtMain, cwd: folder, on: on ?? null, pr: null };
     try {
       if (this.wtSourceKind === "pr") {
-        prSpec = buildPrRefspec(rawInput, this.wtForgeKind, this.wtRemote);
-        branchName = prSpec.localBranch;
-        wtPath = computeWorktreePath(repoRoot, branchName, this.inWtBase.value());
-      } else {
-        branchName = rawInput;
-        wtPath = computeWorktreePath(repoRoot, branchName, this.inWtBase.value());
-      }
+        const { localBranch, refspec } = buildPrRefspec(rawInput, this.wtForgeKind, this.wtRemote);
+        wt.branch = localBranch;
+        wt.pr = { remote: this.wtRemote, repo: this.p.prRepo ?? "", refspec };
+      } else wt.branch = rawInput;
+      wt.path = computeWorktreePath(this.wtMain, wt.branch, this.inWtBase.value());
     } catch (e) {
       this.error = String(e?.message ?? e);
       cx.notify();
       return;
     }
+    const profile = this.wtStartAgent ? resolvePickerProfiles(this.profilesStore, this.wtProfileId).activeProfile : null;
+    Object.assign(wt, { profile: profile?.id ?? "", name: profile?.name ?? "" });
 
     this.busy = true;
     this.error = null;
-    this.statusMsg = `正在创建 Worktree: ${wtPath}…`;
+    this.statusMsg = `正在创建 Worktree: ${wt.path}…`;
+    this.keepSetup();
+    this.sendOp({ kind: "worktree", act: "new", runs: [wt] });
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const git = (args) => exec("git", ["--no-optional-locks", ...args], { cwd: repoRoot, on, timeout: 30000 });
-        if (prSpec) {
-          if (this.p.prRepo) {
-            const url = await git(["remote", "get-url", "--", this.wtRemote]);
-            if (!remoteIsRepo(url.stdout, this.p.prRepo)) throw new Error(`远端 ${this.wtRemote} 已经不是 ${this.p.prRepo}，请刷新 Git 面板后再打开`);
-          }
-          const ft = await git(["fetch", "--", this.wtRemote, prSpec.refspec]);
-          if (ft.code !== 0) throw new Error((ft.stderr || ft.stdout || "git fetch PR/MR failed").trim());
-          const add = await git(["worktree", "add", wtPath, prSpec.localBranch]);
-          if (add.code !== 0) throw new Error((add.stderr || add.stdout || "git worktree add failed").trim());
-        } else {
-          const exists = await git(["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`]);
-          const args = exists.code === 0
-            ? ["worktree", "add", wtPath, branchName]
-            : ["worktree", "add", "-b", branchName, wtPath];
-          const add = await git(args);
-          if (add.code !== 0) throw new Error((add.stderr || add.stdout || "git worktree add failed").trim());
+        let now = null;
+        while (!now || (!now.error && (now.step === "new" || now.step === "make"))) {
+          await cx.sleep(60);
+          now = shared(SH_WORKTREES)?.runs.find((r) => r.id === wt.id) ?? null;
         }
-        const beforeIds = new Set((spaces() ?? []).map((s) => s.id));
-        run("space.new", { folder: wtPath, machine: on ?? "", name: branchName });
-        if (this.wtStartAgent) {
-          const prof = resolvePickerProfiles(this.profilesStore, this.wtProfileId).activeProfile;
-          const targetPlat = resolveTargetPlatform({ on, folder: wtPath || repoRoot, appPlatform: app()?.platform });
-          const argv = buildLaunchArgv(prof, { platform: targetPlat });
-          if (argv) {
-            let newSp = null;
-            for (let i = 0; i < 16; i++) {
-              await cx.sleep(120);
-              newSp = (spaces() ?? []).find((s) => !beforeIds.has(s.id) && s.folder === wtPath);
-              if (newSp) break;
-            }
-            if (newSp) run("tab.new", { space: newSp.id, folder: wtPath, name: prof.name, argv });
-            else notify({ title: "Agent 没有启动", body: `没等到新的 Space ${branchName}，请在里面手动启动`, level: "warning" });
-          }
-        }
-        notify({ title: "已创建隔离 Worktree Space", body: `${branchName} · ${wtPath}`, level: "success", timeout: 2800 });
-        if (this.overlayId) closeOverlay(this.overlayId);
-      } catch (e) {
-        this.error = String(e?.message ?? e);
+        if (!now.error) return this.overlayId && closeOverlay(this.overlayId);
+        this.error = now.error; // and what was typed is still here, so the list needs no record of it
+        this.sendOp({ kind: "worktree", act: "forget", id: wt.id });
       } finally {
         this.busy = false;
         cx.notify();
       }
     });
+  }
+
+  openRun({ space, terminal: setup, agent, error }) {
+    const terminal = error && setup ? setup : agent || setup;
+    if (this.overlayId) closeOverlay(this.overlayId);
+    run("space.select", { id: space });
+    if (terminal && (panes() ?? []).some((p) => p.terminal === terminal)) run("pane.focus", { terminal });
   }
 
   // ---- Dialog Actions: Worktree Close & Cleanup
@@ -1362,6 +1385,7 @@ export default class AgentOrchestrator extends View {
         const git = (args, timeout) => exec("git", ["--no-optional-locks", `--git-dir=${commonDir}`, ...args], { cwd: commonDir, on, timeout });
         const rm = await git(plan.gitWorktreeArgs, 20000);
         if (rm.code !== 0) throw new Error((rm.stderr || rm.stdout || "git worktree remove failed").trim());
+        this.sendOp({ kind: "worktree", act: "forget", path: this.wtInspect.top, on: on ?? null });
         const br = plan.gitBranchArgs && await git(plan.gitBranchArgs, 10000).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
         if (br && br.code !== 0) notify({ title: "Worktree 已删除，但分支删除失败", body: (br.stderr || br.stdout || "").trim(), level: "warning" });
         else notify({ title: "Worktree 已安全清理", body: this.wtInspect.branch || this.wtInspect.top, level: "success", timeout: 2400 });
@@ -1547,8 +1571,8 @@ export default class AgentOrchestrator extends View {
   }
 
   renderWorktreeCreate(t, cx) {
-    const { folder: repoRoot, on } = this.repoPlace();
-    const raw = this.inWtBranch.value().trim();
+    const { folder, on } = this.repoPlace(), repoRoot = this.wtMain || folder;
+    const raw = this.inWtBranch.value().trim(), runs = shared(SH_WORKTREES)?.runs ?? [];
     let previewPath = "";
     try {
       if (raw) {
@@ -1559,7 +1583,10 @@ export default class AgentOrchestrator extends View {
 
     return v_flex().flex_1().min_h(0).justify_between().gap(8)
       .child(v_flex().flex_none().gap(8)
-        .child(div().flex_none().font_semibold().text_size(14.5).child("新建隔离 Worktree Space"))
+        .child(h_flex().flex_none().items_center().justify_between()
+          .child(div().font_semibold().text_size(14.5).child("新建隔离 Worktree Space"))
+          .when(runs.length > 0, (e) => e.child(pill("ao-wt-runs", `列表 (${runs.length})`, t, false, (_e, cx) => { this.mode = "worktree-runs"; this.error = null; cx.notify(); }))))
+        .children(this.fileNote(t, "worktrees"))
         .child(div().flex_none().text_size(11).text_color(t.dim).truncate().child(`主仓库: ${repoRoot}${on ? ` (${on})` : ""}`))
         .child(h_flex().flex_none().gap(6).items_center()
           .child(div().text_size(11).text_color(t.dim).child("来源:"))
@@ -1577,6 +1604,9 @@ export default class AgentOrchestrator extends View {
           .child(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input)
             .child(Input.new(this.inWtBase).flex_1().min_w(0).text_size(12))))
         .when(Boolean(previewPath), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).truncate().child(`目标路径: ${previewPath}`)))
+        .child(v_flex().flex_none().gap(3)
+          .child(div().flex_none().text_size(11).text_color(t.dim).child("初始化命令（可选，存在这台电脑，这个仓库以后都用它；成功后才启动 Agent）"))
+          .child(Textarea.new(this.inSetup).h(48).px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.input)))
         .child(v_flex().flex_none().gap(5)
           .child(h_flex().flex_none().gap(6).items_center().justify_between()
             .child(pill("ao-wt-auto", this.wtStartAgent ? "✓ 创建后自动拉起 Agent" : "□ 仅创建 Space", t, this.wtStartAgent,
@@ -1604,7 +1634,35 @@ export default class AgentOrchestrator extends View {
           })))
       .child(h_flex().flex_none().justify_end().gap(6)
         .child(btn("ao-wt-create-go", this.busy ? "创建中…" : "⚡ 创建 Worktree Space", t, (_e, cx) => this.createWorktree(cx),
-          { enabled: !this.busy && Boolean(raw), accent: true })));
+          { enabled: !this.busy && Boolean(raw && this.wtMain), accent: true })));
+  }
+
+  renderWorktreeRuns(t) {
+    const runs = [...shared(SH_WORKTREES)?.runs ?? []].reverse(), live = terminals() ?? [], open = new Set((spaces() ?? []).map((s) => s.id));
+    const act = (id, label, wt, op, opts) => btn(`${id}-${wt.id}`, label, t, (_e, cx) => { this.sendOp({ kind: "worktree", act: op, id: wt.id }); cx.notify(); }, opts);
+    const says = (wt) => {
+      if (wt.error) return `${wt.error}${wt.step === "setup" ? "。要改命令，在「新建 Worktree」里改好，再点重新运行" : ""}`;
+      if (wt.step !== "done") return `${STEPS[wt.step]}…`;
+      if (!wt.agent) return "已建好";
+      return { working: "Agent 正在工作", blocked: "Agent 在等你确认", idle: "Agent 空闲", done: "Agent 做完了" }[extractTerminalStatus(live.find((x) => x.address === wt.agent))] ?? "Agent 已启动";
+    };
+    return v_flex().flex_1().min_h(0).gap(9)
+      .child(div().flex_none().font_semibold().text_size(14.5).child("Worktree 列表"))
+      .children(this.fileNote(t, "worktrees"))
+      .child(div().flex_1().min_h(0).relative()
+        .child(v_flex().id("ao-runs-scroll").absolute().inset_0().overflow_y_scroll().gap(6)
+          .when(!runs.length, (e) => e.child(div().text_color(t.dim).text_size(12).child("还没有。从「新建 Worktree」建的会列在这里。")))
+          .children(runs.map((wt) => v_flex().flex_none().p(8).gap(6).rounded(6).bg(t.surface)
+            .child(h_flex().gap(6).items_center()
+              .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().child(`${wt.branch}${wt.name ? ` · ${wt.name}` : ""}${wt.on ? ` · ${wt.on}` : ""}`))
+              .when(wt.step === "setup", (e) => e
+                .when(Boolean(wt.error), (x) => x.child(act("ao-wr-again", "重新运行", wt, "again")))
+                .child(act("ao-wr-skip", wt.error ? "直接启动 Agent" : "不等了，启动 Agent", wt, "skip")))
+              .when(Boolean(wt.error) && wt.step !== "setup", (e) => e.child(act("ao-wr-again", "重试", wt, "again")))
+              .child(btn(`ao-wr-open-${wt.id}`, wt.error && wt.terminal ? "打开输出" : "打开", t, () => this.openRun(wt), { enabled: open.has(wt.space), accent: true }))
+              .when(Boolean(wt.error) || wt.step === "done", (e) => e.child(act("ao-wr-gone", "移出列表", wt, "forget"))))
+            .child(div().text_size(11).text_color(wt.error ? t.ansi1 : t.dim).child(says(wt))))))
+        .child(scrollLane("ao-runs-scroll")));
   }
 
   renderWorktreeClose(t, cx) {
@@ -1675,6 +1733,7 @@ export default class AgentOrchestrator extends View {
       this.statusMsg = null;
       if (nextMode === "handoff") this.loadHandoffContext(cx);
       else if (nextMode === "worktree-close") this.loadWorktreeInspect(cx);
+      else if (nextMode === "worktree-create") this.loadRepo(cx);
       cx.notify();
     };
     return v_flex().id("agent-orchestrator-dialog").track_focus(this.handle).relative().size_full().min_w(0).min_h(0).p(14).gap(8)
@@ -1689,13 +1748,15 @@ export default class AgentOrchestrator extends View {
         .child(pill("ao-tab-queue", "Prompt Queue", t, this.mode === "queue", (_e, cx) => switchMode("queue", cx)))
         .child(pill("ao-tab-handoff", "Handoff", t, this.mode === "handoff", (_e, cx) => switchMode("handoff", cx)))
         .child(pill("ao-tab-wt-new", "新建 Worktree", t, this.mode === "worktree-create", (_e, cx) => switchMode("worktree-create", cx)))
+        .child(pill("ao-tab-wt-runs", "Worktree 列表", t, this.mode === "worktree-runs", (_e, cx) => switchMode("worktree-runs", cx)))
         .child(pill("ao-tab-wt-rm", "清理 Worktree", t, this.mode === "worktree-close", (_e, cx) => switchMode("worktree-close", cx)))))
       .child(
         this.mode === "profiles" ? this.renderProfiles(t, cx)
           : this.mode === "queue" ? this.renderQueue(t, cx)
             : this.mode === "handoff" ? this.renderHandoff(t, cx)
               : this.mode === "worktree-create" ? this.renderWorktreeCreate(t, cx)
-                : this.renderWorktreeClose(t, cx),
+                : this.mode === "worktree-runs" ? this.renderWorktreeRuns(t)
+                  : this.renderWorktreeClose(t, cx),
       )
       .when(Boolean(this.error), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi1).child(this.error)))
       .when(Boolean(this.statusMsg && !this.error), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).child(this.statusMsg)))

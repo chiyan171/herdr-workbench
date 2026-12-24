@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -121,8 +121,9 @@ beforeEach((t) => {
   fs.symlinkSync(fileURLToPath(new URL("../overlay/mods/agent-orchestrator", import.meta.url)), path.join(appHome, "mods/agent-orchestrator"));
   Object.assign(W, {
     appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], opened: [], closed: [], jobs: [], timers: [], spaces: [], panes: [], machines: [{ name: null, layout: "ready" }],
-    terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true } }],
-    exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => new Promise((resolve, reject) => {
+    terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true } }, ...W.herdr],
+    herdr: [], // the terminals it made
+    exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => cmd === "herdr-app" ? herdrDo(args[1], JSON.parse(args[2])) : new Promise((resolve, reject) => {
       // Reads the one command line the mod gives PowerShell as PowerShell does: words, and '...' with '' for a quote.
       if (cmd === "powershell.exe") [cmd, ...args] = [...args.at(-1).split("; & ")[1].matchAll(/'((?:[^']|'')*)'|(\S+)/g)].map((m) => m[2] ?? m[1].replaceAll("''", "'"));
       const send = args[0]?.endsWith("agent-send.mjs");
@@ -136,6 +137,22 @@ beforeEach((t) => {
   person({ status: "idle", runs: "claude", turn: 1, draft: "", hint: "", grey: "2", key: 0, got: [] });
   t.after(() => { for (const timer of W.timers) clearInterval(timer); });
 });
+
+/** `herdr-app do`: makes the space or the tab, answers with what it made, and really runs a command that is no agent. */
+async function herdrDo(command, args) {
+  const n = W.herdr.length + W.spaces.length + 1, space = args.space ?? `sp-${n}`;
+  if (args.space && !W.spaces.some((s) => s.id === space)) return { code: 1, stdout: `{"error":"no space \\"${space}\\""}`, stderr: "" };
+  W.runs.push([command, { ...args, there: fs.existsSync(args.folder) && fs.readdirSync(args.folder) }, W.closed.length]);
+  if (!args.space) W.spaces.push({ id: space, name: args.name, folder: args.folder, machine: args.machine || null, active: false, tabs: [] });
+  const term = { address: `${args.machine ? `${args.machine}/` : ""}n${n}`, state: "live", pid: 1, foreground: { pid: 1 } };
+  W.herdr.push(term);
+  if (["sh", "powershell.exe"].includes(args.argv?.[0])) {
+    term.foreground = { pid: 2 };
+    const argv = args.argv.filter((a) => a !== "-NoExit");
+    term.child = execFile(argv[0], argv.slice(1), { cwd: args.folder, env: { ...process.env, HOME: homeDir, PATH: `${root}/ps:${process.env.PATH}` } }, () => { term.foreground = { pid: 1 }; });
+  }
+  return { code: 0, stdout: JSON.stringify({ space, tab: `tab-${n}`, terminal: term.address }), stderr: "" };
+}
 
 /** What the agent's terminal holds; `change` is what the person or the agent does there. */
 function person(change) {
@@ -586,19 +603,20 @@ test("Worktree of a pull request: the commit is the one of its own repository, a
     git(base, "init", "-q", "--bare", bare); git(main, "remote", "add", remote, bare);
     git(main, "commit", "-q", "--allow-empty", "-m", `42 of ${owner}`); git(main, "push", "-q", remote, "HEAD:refs/pull/42/head"); git(main, "reset", "-q", "--hard", "HEAD~1");
   }
-  // Another machine's space is on the screen, and a new space shows up as Herdr makes it.
+  // Another machine's space is on the screen.
   W.spaces = [{ id: "far", active: true, folder: "/srv/far", machine: "box", tabs: [] }];
+  const daemon = open();
   const at = async (props) => {
     W.runs = []; W.notes = [];
     const seen = [], { exec } = W;
-    W.exec = (cmd, args, opts) => { seen.push(opts.on ?? null); return exec(cmd, args, opts); };
+    W.exec = (cmd, args, opts) => { if (cmd === "git") seen.push(opts.on ?? null); return exec(cmd, args, opts); };
     const view = open({ mode: "worktree-create", overlay: "o1", folder: main, on: null, prNumber: 42, forgeKind: "github", ...props });
+    await until(() => view.wtMain, "the repository is read");
     const says = drawn(view).text;
-    drawn(view).click("ao-wt-create-go");
-    await until(() => W.runs.length || view.error, "made");
+    drawn(view).click("ao-wt-create-go"); view.createWorktree(cx); // twice, as a double click does
+    await until(() => !view.busy, "made");
+    if (!view.error) await until(() => W.runs.length > 1, "the agent starts");
     const made = W.runs[0]?.[1];
-    if (made) W.spaces = [...W.spaces, { id: `new-${made.name}`, folder: made.folder, machine: made.machine || null, tabs: [] }];
-    await until(() => !view.busy, "done");
     W.exec = exec;
     return { says, made, tab: W.runs[1]?.[1], error: view.error, on: [...new Set(seen)], head: made && git(made.folder, "log", "-1", "--format=%s"), branch: made && git(made.folder, "branch", "--show-current") };
   };
@@ -609,7 +627,8 @@ test("Worktree of a pull request: the commit is the one of its own repository, a
   assert.deepEqual([mine.error, mine.head, mine.branch], [null, "42 of me", "pr-42"], "the same number in another repository is another branch and folder");
   assert.notEqual(mine.made.folder, theirs.made.folder);
   assert.deepEqual([mine.on, mine.made.machine], [[null], ""], "this computer, whatever machine is on the screen");
-  assert.deepEqual([mine.tab.space, mine.tab.folder], ["new-pr-42", mine.made.folder], "the agent starts in the worktree");
+  assert.deepEqual([W.runs.length, mine.tab.folder, mine.tab.argv], [2, mine.made.folder, ["claude"]], "one space, and one agent that starts in the worktree");
+  assert.equal(W.spaces.find((s) => s.id === mine.tab.space)?.folder, mine.made.folder);
 
   const box = await at({ on: "box", prNumber: undefined, branch: "feat/far" });
   assert.deepEqual([box.error, box.on, box.made.machine], [null, ["box"], "box"]);
@@ -617,8 +636,132 @@ test("Worktree of a pull request: the commit is the one of its own repository, a
   // The remote leads somewhere else since the pull request was listed.
   git(main, "remote", "set-url", "upstream", path.join(base, "me", "app.git"));
   const moved = await at({ prRemote: "upstream", prRepo: "org/app" });
-  assert.deepEqual([moved.made, W.runs, W.notes], [undefined, [], []]);
+  assert.deepEqual([moved.made, W.runs], [undefined, []]);
   assert.match(moved.error, /upstream 已经不是 org\/app/);
+  await until(() => !W.shared["agent-orchestrator.worktrees"].runs.some((r) => r.error), "it is not in the list: the dialog still has what was typed");
+  daemon.close();
+});
+
+/** A repository with an untracked .env, a controller, and a way to make a worktree in the dialog. */
+async function repo() {
+  const main = path.join(fs.mkdtempSync(path.join(fs.realpathSync(root), "it's ")), "app");
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  git(root, "init", "-q", "-b", "main", main); fs.mkdirSync(path.join(main, "src")); fs.writeFileSync(path.join(main, "src/a.js"), "1\n");
+  git(main, "add", "."); git(main, "commit", "-q", "-m", "base"); fs.writeFileSync(path.join(main, ".env"), "KEY=1\n");
+  const dialog = async (props) => {
+    const view = open({ mode: "worktree-create", overlay: "o1", folder: main, on: null, ...props });
+    await until(() => view.wtMain, "the repository is read");
+    return view;
+  };
+  return {
+    main, git, dialog,
+    make: async (branch, setup, props) => {
+      const view = await dialog(props);
+      view.inWtBranch.set_value(branch);
+      if (setup !== undefined) view.inSetup.set_value(setup);
+      drawn(view).click("ao-wt-create-go");
+      await until(() => !view.busy, "made");
+      return `${main}-wt-${branch}`;
+    },
+  };
+}
+const worktrees = () => W.shared["agent-orchestrator.worktrees"].runs;
+const agents = () => W.runs.filter(([, a]) => a.argv?.[0] === "claude").map(([, a]) => a);
+
+test("Setup command: it runs in the new worktree's own terminal, knows the main checkout, and the agent starts when it is through", POSIX, async () => {
+  open();
+  const r = await repo();
+  const at = await r.make("feat-a", 'sleep 0.6; cp "$MAIN_REPO/.env" .');
+  assert.deepEqual(agents(), [], "not before");
+  await until(() => agents().length, "the agent starts");
+  assert.ok(agents()[0].there.includes(".env"), "and finds the file");
+  assert.deepEqual(W.runs.map(([name, a]) => [name, a.folder]), [["space.new", at], ["tab.new", at]], "the space has one terminal for it and one for the agent");
+  assert.equal(agents()[0].focus, false, "the person is somewhere else by now");
+  await until(() => worktrees()[0].step === "done", "done");
+
+  // It is kept for this repository on this machine, from any of its folders, and nobody else gets it.
+  const kept = async (props) => (await r.dialog(props)).inSetup.value();
+  assert.deepEqual([await kept({ folder: path.join(r.main, "src") }), await kept({ folder: at }), await kept({ on: "box" })], ['sleep 0.6; cp "$MAIN_REPO/.env" .', 'sleep 0.6; cp "$MAIN_REPO/.env" .', ""]);
+  // What is typed is kept when nothing is made.
+  const view = await r.dialog({ on: "box" });
+  view.inSetup.set_value("make deps"); view.leaveTyped();
+  await until(() => W.shared["agent-orchestrator.worktrees"].setups[JSON.stringify(["box", r.main])] === "make deps", "kept");
+  assert.ok(fs.readFileSync(path.join(W.appHome, "data/agent-orchestrator/worktrees.json"), "utf8").includes("make deps"));
+});
+
+test("Setup command: when it fails no agent starts, the worktree stays, and it can run again or be passed over", POSIX, async () => {
+  open();
+  const r = await repo();
+  const at = await r.make("feat-b", "echo no such thing\nfalse\ntouch behind");
+  await until(() => worktrees()[0].error, "it says so");
+  assert.deepEqual([agents(), fs.existsSync(path.join(at, "src/a.js")), fs.existsSync(path.join(at, "behind"))], [[], true, false], "nothing ran behind the line that failed");
+  const note = W.notes.at(-1);
+  assert.match(`${note.title} ${note.body}`, /Agent 没有启动.*feat-b.*退出码 1/s);
+  assert.deepEqual(note.action, { name: "agent-orchestrator.worktree-runs" });
+
+  const list = open({ mode: "worktree-runs", overlay: "o2" }), id = worktrees()[0].id;
+  assert.match(drawn(list).text, /feat-b · Claude Code[\s\S]*重新运行[\s\S]*直接启动 Agent[\s\S]*打开输出[\s\S]*退出码 1/);
+  // Corrected and run again, with a double click: once more, and one agent.
+  const fix = await r.dialog(); fix.inSetup.set_value("touch behind"); fix.leaveTyped();
+  const again = drawn(list); again.click(`ao-wr-again-${id}`); again.click(`ao-wr-again-${id}`);
+  await until(() => worktrees()[0].step === "done", "done");
+  assert.deepEqual([agents().length, W.runs.length, agents()[0].there.includes("behind")], [1, 3, true]);
+
+  // Passed over.
+  await r.make("feat-c", "exit 9");
+  await until(() => worktrees()[1].error, "it says so");
+  drawn(list).click(`ao-wr-skip-${worktrees()[1].id}`);
+  await until(() => worktrees()[1].step === "done", "done");
+  assert.deepEqual([agents().length, agents()[1].folder], [2, `${r.main}-wt-feat-c`]);
+
+  // Closed while it runs.
+  await r.make("feat-d", "sleep 30");
+  await until(() => worktrees()[2].terminal, "it runs");
+  W.herdr.at(-1).child.kill(); W.herdr.pop();
+  await until(() => worktrees()[2].error, "it says so");
+  assert.match(worktrees()[2].error, /终端被关闭/);
+  assert.equal(agents().length, 2);
+});
+
+test("Setup command: a restart of the app goes on waiting, and starts nothing twice", POSIX, async () => {
+  const first = open(), r = await repo();
+  await r.make("feat-e", "sleep 1.5; touch ready");
+  await until(() => worktrees()[0].terminal, "it runs");
+  const file = path.join(W.appHome, "data/agent-orchestrator/worktrees.json"), saved = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  await until(() => saved().runs[0].terminal && !saved().runs[0].doing, "written down");
+  first.worktrees.store.runs = []; // as if the app had gone
+  const text = fs.readFileSync(file, "utf8"), before = W.runs.length;
+  await new Promise((done) => setTimeout(done, 500)); fs.writeFileSync(file, text);
+  const second = open();
+  await until(() => W.notes.some((n) => n.level === "success"), "done");
+  await new Promise((done) => setTimeout(done, 100)); await second.saving.worktrees;
+  assert.deepEqual([W.runs.length - before, agents().length, agents()[0].there.includes("ready")], [1, 1, true]);
+
+  // It closed as the agent was on its way: nobody knows, so the person is asked.
+  const lost = saved(); Object.assign(lost.runs[0], { step: "agent", doing: true }); fs.writeFileSync(file, JSON.stringify(lost));
+  const now = W.runs.length; open();
+  await until(() => worktrees()[0].error, "it says so");
+  assert.match(worktrees()[0].error, /不知道做完没有/);
+  assert.equal(W.runs.length, now);
+});
+
+const PWSH = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"]).status === 0;
+test("Setup command on Windows: PowerShell runs it, and stops at the first statement that fails", { skip: !PWSH && "no pwsh here" }, async () => {
+  fs.mkdirSync(path.join(root, "ps"), { recursive: true });
+  if (process.platform !== "win32") fs.writeFileSync(path.join(root, "ps/powershell.exe"), '#!/bin/sh\nexec pwsh "$@"\n', { mode: 0o755 });
+  W.platform = "windows";
+  open();
+  const r = await repo();
+  await r.make("feat-w", 'Copy-Item "$env:MAIN_REPO/.env" .\ngit --version');
+  await until(() => worktrees()[0].step === "done" || worktrees()[0].error, "over", 30000);
+  assert.deepEqual([worktrees()[0].error, agents()[0]?.there.includes(".env")], [undefined, true]);
+  assert.deepEqual(W.runs[0][1].argv.slice(0, 5), ["powershell.exe", "-NoLogo", "-NoProfile", "-NoExit", "-Command"], "the terminal stays with its output");
+  for (const [i, bad] of ["git no-such-command\ngit --version", "Copy-Item nowhere x\ngit --version", "exit 4", "echo 'open"].entries()) {
+    await r.make(`feat-x${i}`, bad);
+    await until(() => worktrees()[i + 1].error, bad, 30000);
+    assert.match(worktrees()[i + 1].error, /退出码 [1-9]/);
+  }
+  assert.equal(agents().length, 1);
 });
 
 test("Worktree: a clean-up asked for on this computer never runs on the machine whose space is on the screen", async () => {

@@ -7,7 +7,7 @@ Small tools around running agents: prompts that wait until an agent is free, sav
 - `agent-queue` holds prompts per terminal and sends them in order when the agent is idle. One can be changed in its place, or sent into the turn that is running.
 - `agent-profiles` starts an agent with saved arguments and environment.
 - `agent-handoff` packs the terminal's text and the Git state for another agent.
-- `agent-worktree` makes a worktree of a branch or a pull request, its space, and starts an agent there.
+- `agent-worktree` makes a worktree of a branch or a pull request, its space, runs the repository's setup command there, and starts an agent when it has succeeded.
 - `agent-compact` sends the agent its compact command.
 - `agent-unread` marks an idle agent as not read yet.
 - `agent-usage` shows tokens and limits by project and model.
@@ -33,8 +33,9 @@ Preconditions:
 - **Queue of a closed terminal.** Queue behind a draft as above, then `node $V do terminal.kill '{"terminal":"t2"}'`. After 6 s `$Q` still has the prompts, `paused`, with a `goneAt`; a message says so, and the queue dialog of any terminal shows `… · 已关闭 (n)` and gives them to another agent. The buttons there are **Not driven yet**.
 - **Compact with a draft.** `node $V agent`, `node $V type "half draft"`, `node $V key cmd-alt-k`. `$L` shows no new `got`, and the draft is still there.
 - **Handoff preview.** `node $V do agent-orchestrator.handoff`, `node $V shot handoff`. The preview holds the folder, the branch and the terminal's last lines, those of the terminal and not of the space on the screen: with an agent `box/t1` in the remote repo and `demo` on the screen, `node $V do tab.new '{"mod":"agent-orchestrator","props":{"mode":"handoff","terminal":"box/t1"}}'` shows the remote branch.
-- **Send a handoff.** **Not driven yet.** Click `立即交接`.
-- **New worktree.** `node $V do agent-orchestrator.worktree-create`, `node $V shot wt`. The button needs a click: **Not driven yet.** Its function was driven from a patched test home, here and for `box` with `demo` on the screen: `node $V ls` shows the space under that machine and `node $V hc ls` the agent in the worktree's folder. From a pull request the dialog names the remote and the repository; one that is not origin's gets the branch `pr-<n>-<remote>`.
+- **Send a handoff.** With a second agent open, click `立即交接`: its `got` line is `[Agent Handoff (…)]`. `按 Profile 新开 Agent` and then `⚡ 新开 Agent 并交接` starts one and sends it there, and overwrites the person's clipboard. Look at a screenshot first: the text typed first into a dialog can miss its field.
+- **New worktree.** `node $V do agent-orchestrator.worktree-create`, `node $V shot wt`, `node $V key tab`, `node $V type feat-a`, `node $V key enter`, which does what the button does. `node $V ls` shows the space under the machine of the space that was on the screen, and `node $V hc ls` the agent in the worktree's folder. From a pull request the dialog names the remote and the repository; one that is not origin's gets the branch `pr-<n>-<remote>`.
+- **Setup command.** `printf 'KEY=1\n' > $D/home/demo/.env`, open the dialog, `node $V key tab` three times, `node $V type 'cp "$MAIN_REPO/.env" . && sleep 6'`, `node $V key escape`: closing keeps it in `worktrees.json` beside `$Q`. Make a worktree as above: the space opens with the command in its first terminal, and 6 s later the agent starts and `.env` is there. The same over SSH from a space on `box`. With `false` as the command no agent starts, the terminal and a message say so, and `node $V do agent-orchestrator.worktree-runs` lists it with `重新运行`, `直接启动 Agent` and `打开输出`. `node $V restart` while the command runs: it goes on, and the agent starts once.
 - **Profiles.** `node $V do agent-orchestrator.profiles`, `node $V shot profiles`. Making and editing one: **Not driven yet.**
 - **Damaged files.** Cut the last 20 characters off `$Q` or `profiles.json` beside it, `node $V restart`, open the queue or the profiles. Red text names `<file>.damaged-<time>`, which holds the damaged text. Put a good file back under the old name and restart: everything is there again.
 - **Unread.** `node $V agent`, wait 3 s, `node $V do mark-agents-unread.toggle`, `node $V restart`, `node $V shot unread`. The agent is still under `Done`.
@@ -44,6 +45,7 @@ Preconditions:
 
 ## Gotchas
 
+- Tab stays inside a field of several lines (the setup command). Close the dialog and open it again to get back to the branch.
 - A queue sends only to an agent. In a plain shell the dialog says ready, but the prompt stays in the queue.
 - Herdr's own `hc send` holds text for 60 s behind unsent text, then sends both. Clear the draft before you use it to set something up. The queue, compact and handoff look first and leave the draft alone.
 - Agents draw suggestions in an empty box in grey. `hc read` shows them like typed text; `typed-screen.mjs` leaves them out.
