@@ -33,6 +33,6 @@ Preconditions:
 
 ## Gotchas
 
-- Wait for the list before Enter or `ctrl-r`. Until the search answers, the keys act on the old list.
+- Until the search answers, the old rows stay. Enter then waits and opens the first row of the answer; any other key drops that Enter. `ctrl-r`, `ctrl-o` and the other row keys act on the row that is shown, and the list does not change under an open menu or rename.
 - The mod remembers where it found `hb`. `restart` after adding or removing the stub.
 - `hb` runs with the test home, but the mod also looks in `/opt/homebrew/bin` and `/usr/local/bin`. Keep the stub in place on a Mac that has the real one.

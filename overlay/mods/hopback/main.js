@@ -50,6 +50,8 @@ export default class Hopback extends View {
     this.wheel = 0;
     this.seq = 0;
     this.loading = true;
+    this.stale = true; // the rows are from before the last change of the search, or none came yet
+    this.entered = false; // Enter came while they were: it means the first row of the answer
     this.error = null;
     this.refreshed = false;
     this.busy = false;
@@ -67,7 +69,7 @@ export default class Hopback extends View {
       const q = this.input.value();
       if (q === this.query) return;
       this.query = q;
-      if (this.mode === "menu" || this.mode === "fork" || this.mode === "perm") this.mode = "list";
+      this.mode = "list";
       this.schedule(cx);
     });
     this.input.on("submit", (_e, cx) => this.enter(cx));
@@ -118,15 +120,21 @@ export default class Hopback extends View {
 
   // ---- searching ----------------------------------------------------------------------
 
+  outdate() {
+    this.stale = true;
+    this.entered = false;
+  }
+
   schedule(cx) {
+    this.outdate();
+    this.loading = true;
     const mine = ++this.seq;
     cx.timer.after(DEBOUNCE, (cx) => {
       if (mine === this.seq) this.search(cx);
     });
   }
 
-  // keep: a session to stay on after the list reloads (after pin, rename, hide).
-  search(cx, keep = null) {
+  search(cx) {
     const mine = ++this.seq;
     // The first search refreshes hb's index; the ones while typing read it as it is.
     const args = ["--json", "--limit", LIMIT];
@@ -141,10 +149,14 @@ export default class Hopback extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       const r = await hb(args);
+      // The rows stay as they are while the menu, a fork or a rename is about one of them.
+      while (this.mode !== "list" && mine === this.seq) await cx.sleep(50);
       if (mine !== this.seq) return; // a newer search started meanwhile
       const first = !this.refreshed;
       this.refreshed = true;
       this.loading = false;
+      const on = this.stale ? null : this.current(); // stay on it when the same search ran again
+      this.stale = false;
       if (!r.ok) {
         this.sessions = [];
         this.error = r.error;
@@ -153,12 +165,13 @@ export default class Hopback extends View {
         this.total = r.data.meta?.total ?? this.sessions.length;
         this.error = null;
       }
-      const k = keep ? this.sessions.findIndex((s) => s.agent === keep.agent && s.id === keep.id) : -1;
-      this.at = k >= 0 ? k : keep ? Math.min(this.at, Math.max(0, this.sessions.length - 1)) : 0;
-      if (!keep) {
+      const k = on ? this.sessions.findIndex((s) => s.agent === on.agent && s.id === on.id) : -1;
+      this.at = k >= 0 ? k : on ? Math.min(this.at, Math.max(0, this.sessions.length - 1)) : 0;
+      if (!on) {
         this.top = 0;
         this.wheel = 0;
       }
+      if (this.entered) this.resume(this.current(), cx);
       if (first && r.ok) this.countAgents(cx);
       cx.notify();
     });
@@ -182,6 +195,7 @@ export default class Hopback extends View {
     if (id === this.agent) return;
     this.agent = id;
     this.mode = "list";
+    this.outdate();
     this.search(cx);
   }
 
@@ -195,6 +209,7 @@ export default class Hopback extends View {
     if (here === this.here) return;
     this.here = here;
     this.mode = "list";
+    this.outdate();
     this.search(cx);
   }
 
@@ -204,10 +219,13 @@ export default class Hopback extends View {
     if (this.mode === "menu") return this.runMenu(this.menuItems()[this.menuAt]?.id, cx);
     if (this.mode === "fork") return this.doFork(cx);
     if (this.mode === "perm") return this.setPolicy(this.permAt, cx);
-    if (this.mode === "list") this.resume(this.current(), cx);
+    if (this.mode !== "list") return;
+    if (this.stale) this.entered = true;
+    else this.resume(this.current(), cx);
   }
 
   openPerm(cx) {
+    this.entered = false;
     this.mode = "perm";
     this.permAt = Math.max(0, POLICIES.findIndex((p) => p.id === this.policy));
     this.input.focus(); // a click on the footer note takes the keyboard from the search box
@@ -229,7 +247,7 @@ export default class Hopback extends View {
       this.busy = false;
       if (r.ok) {
         this.say(`Set to “${p.label}”`, cx);
-        this.search(cx, this.current());
+        this.search(cx);
       } else {
         this.policy = prev;
         this.say(r.error, cx, true);
@@ -238,6 +256,7 @@ export default class Hopback extends View {
   }
 
   resume(s, cx) {
+    this.entered = false;
     if (!s || this.busy) return;
     this.busy = true;
     cx.spawn(async (cx) => {
@@ -254,6 +273,7 @@ export default class Hopback extends View {
     if (!s || this.busy) return;
     this.mode = "list";
     this.busy = true;
+    const late = this.loading; // an answer on its way does not know of this change
     const rollback = optimistic ? optimistic(s) : null;
     if (optimistic) cx.notify();
     cx.spawn(async (cx) => {
@@ -264,7 +284,7 @@ export default class Hopback extends View {
         rollback?.();
         this.say(r.error, cx, true);
       }
-      if (!optimistic || !r.ok) this.search(cx, s);
+      if (!optimistic || !r.ok || late) this.search(cx);
     });
   }
 
@@ -389,6 +409,7 @@ export default class Hopback extends View {
   }
 
   openMenu(cx) {
+    this.entered = false;
     this.mode = "menu";
     this.menuAt = 0;
     this.input.focus(); // the ⋯ button takes the keyboard from the search box
@@ -408,7 +429,7 @@ export default class Hopback extends View {
       case "agent": return this.cycleAgent(1, cx);
       case "hidden":
         this.showHidden = !this.showHidden;
-        return this.search(cx, this.current());
+        return this.search(cx);
       case "perm": return this.openPerm(cx);
     }
     cx.notify();
@@ -432,13 +453,16 @@ export default class Hopback extends View {
       this.permAt = Math.max(0, Math.min(POLICIES.length - 1, this.permAt + by));
     } else {
       const n = this.sessions.length;
-      if (n) this.at = Math.max(0, Math.min(n - 1, this.at + by));
+      if (!n) return;
+      this.at = Math.max(0, Math.min(n - 1, this.at + by));
+      this.stale = false; // picked from the rows that are there
     }
   }
 
   onKey(e, cx) {
     const k = e.key;
     const m = e.modifiers ?? {};
+    if (k !== "enter") this.entered = false;
     if (k === "escape") return this.close();
     const ctrl = m.control && !m.platform && !m.alt;
     if (this.mode === "rename") {
