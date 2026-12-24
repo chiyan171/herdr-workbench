@@ -13,7 +13,7 @@ import {
   buildInPlaceReconnectCommand, canReconnectLiveTerminal, cleanSessionTitle,
   isLiveBackAtShell, isTerminalBusy, sessionItemKey,
 } from "./core.js";
-import { withFileLock } from "./state-file.mjs";
+import { readRecords, withFileLock, writeJsonAtomic } from "./state-file.mjs";
 
 const execFileAsync = promisify(execFile);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -203,13 +203,6 @@ async function getSqlite() {
 
 function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
-}
-
-function writeJsonAtomic(file, obj) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf8");
-  fs.renameSync(tmp, file);
 }
 
 export function isSafeSessionId(id) {
@@ -924,7 +917,7 @@ export async function applySessionOp({
   }
 
   const { native, done } = withFileLock(overridesPath, () => (
-    changeRecords(readJson(overridesPath, {}), { overridesPath, action, payload, items, homeDir, running, now, trashBase })
+    changeRecords(readRecords(overridesPath), { overridesPath, action, payload, items, homeDir, running, now, trashBase })
   ));
   for (const write of native) await write();
   if (action === "delete") {

@@ -146,12 +146,35 @@ def read_json(path_str, fallback):
         return fallback
 
 
+RECORD_LISTS = ("titles", "archived", "deleted", "pinned", "deletedMeta")
+
+
+def read_records(path_str):
+    """The names, pins, archive and trash, none when there is no file yet. Raises ValueError for a file that can't be used, with
+    what to tell the person. See parseRecords in core.js."""
+    try:
+        with open(path_str, "r", encoding="utf-8") as f:
+            text = f.read()
+        if not text.strip():
+            raise ValueError("文件是空的")
+        ov = json.loads(text)
+        if not isinstance(ov, dict) or not all(ov.get(k) is None or isinstance(ov[k], dict) for k in RECORD_LISTS):
+            raise ValueError("内容的格式不对")
+        return ov
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise ValueError("会话的置顶、改名、归档和回收站记录读不了，所以暂时看不到，也改不了。文件原样留在 %s（%s）。请修好它，或把它移到别处从头开始，然后刷新。" % (path_str, e))
+
+
 def write_json_atomic(path_str, obj):
     os.makedirs(os.path.dirname(path_str), exist_ok=True)
     tmp = "%s.tmp.%d.%d" % (path_str, os.getpid(), int(time.time() * 1000) % 100000)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, indent=2)
         f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path_str)
 
 
@@ -797,7 +820,11 @@ def cmd_index(machine, limit):
     ):
         for s in arr:
             by_key["%s:%s" % (s["agent"], s["id"])] = s
-    ov = read_json(get_overrides_path(home_dir), {})
+    damaged = ""
+    try:
+        ov = read_records(get_overrides_path(home_dir))
+    except ValueError as e:
+        ov, damaged = {}, str(e)
     trash_base = os.path.join(get_data_dir(home_dir), "trash")
     trashed = list_trashed(list(by_key.values()) + scan_claude(home_dir, machine, trash_base), ov, trash_base, home_dir)
     sessions = apply_overrides(list(by_key.values()), ov)
@@ -815,6 +842,7 @@ def cmd_index(machine, limit):
         "homeDir": home_dir,
         "sessions": sessions,
         "trashed": trashed,
+        "damaged": damaged,
     }, ensure_ascii=False))
 
 
@@ -1248,7 +1276,7 @@ def purge_session_on_host(home_dir, ag, sid, source_path=""):
 
 def change_records(ov, ov_path, home_dir, action, payload, running):
     """What the action changes in the records and in the trash, under the lock. See changeRecords in session-ops.mjs."""
-    for field in ("titles", "archived", "deleted", "pinned", "deletedMeta"):
+    for field in RECORD_LISTS:
         if not isinstance(ov.get(field), dict):
             ov[field] = {}
     items = payload.get("items") or []
@@ -1319,9 +1347,6 @@ def change_records(ov, ov_path, home_dir, action, payload, running):
             ov["pinned"][key] = True
         elif action == "unpin":
             ov["pinned"][key] = False
-        elif action == "purge":
-            for field in ("titles", "archived", "deleted", "pinned", "deletedMeta"):
-                ov[field].pop(key, None)
         elif action == "delete":
             # Deleted twice, for example from two windows: the first one noted what restore needs.
             if ov["deleted"].get(key):
@@ -1392,19 +1417,37 @@ def cmd_op(action, json_str):
         return
     payload = json.loads(json_str or "{}")
     ov_path = get_overrides_path(home_dir)
-    removed_files = []
-    removed_db_rows = 0
     if action == "purge":
+        removed_files = []
+        removed_db_rows = 0
+        keys = []
         for it in payload.get("items") or []:
             if isinstance(it, dict) and it.get("id") and it.get("agent"):
-                rf, rd = purge_session_on_host(home_dir, str(it["agent"]).lower(), str(it["id"]), str(it.get("source_path") or ""))
+                ag, sid = str(it["agent"]).lower(), str(it["id"])
+                rf, rd = purge_session_on_host(home_dir, ag, sid, str(it.get("source_path") or ""))
                 removed_files.extend(rf)
                 removed_db_rows += rd
-    with file_lock(ov_path):
-        native, done = change_records(read_json(ov_path, {}), ov_path, home_dir, action, payload, running)
+                keys.append("%s:%s" % (ag, sid))
+        with file_lock(ov_path):
+            try:
+                ov = read_records(ov_path)
+            except ValueError:
+                ov = {}  # Left as it is: what it says about an erased session shows nowhere.
+            for field in RECORD_LISTS:
+                for key in keys:
+                    (ov.get(field) or {}).pop(key, None)
+            if ov:
+                write_json_atomic(ov_path, ov)
+        print(json.dumps({"ok": True, "action": action, "affected": len(keys), "removedFiles": removed_files, "removedDbRows": removed_db_rows}, ensure_ascii=False))
+        return
+    try:
+        with file_lock(ov_path):
+            native, done = change_records(read_records(ov_path), ov_path, home_dir, action, payload, running)
+    except ValueError as e:
+        sys.exit(str(e))
     for write in native:
         write()
-    print(json.dumps(dict(done, ok=True, action=action, removedFiles=removed_files, removedDbRows=removed_db_rows), ensure_ascii=False))
+    print(json.dumps(dict(done, ok=True, action=action), ensure_ascii=False))
 
 
 def main():

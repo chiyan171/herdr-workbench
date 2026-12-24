@@ -19,10 +19,10 @@ import {
   canReconnectLiveTerminal, captureLiveSessionOrigins, cleanSessionTitle, collectSessionsForProjects, collectSuspendCandidates, collectVisibleSessionKeys,
   computeSessionLayout, detectLiveSessionIds, extractTerminalMachine, formatRelativeTime,
   isConfirmedShell, isStaleInFlight, pendingSuspendSnapshot, getMachineSuspendSnapshot, getSuspendButtonState, groupSpacePickerItems, isRowMenuBadgeHit, isTerminalBusy, liveSessionKey, machinesFingerprint,
-  mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine, normalizeSuspendStore,
+  mergeUndoState, nextDetailKeyAfterDelete, nextRemoteBackoffMs, normalizeDir, normalizeMachine, normalizeSuspendStore, parseRecords,
   partitionBatchDelete, pickDefaultTargetSpaceId, planRemoteMachineSync, planSuspendRestoreBatches, prepareSessions, pruneStaleRemoteInFlight,
   parseResumeFromArgv, projectLabel, reconcileLiveTerminals, recordSessionOrigin, resolveActiveProjectDir, resolveHeaderSyncState, resolveRestoreTarget,
-  resolveSessionOriginView, resolveSessionTitle, resolveSuspendedEntryAction, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey, withoutSkipPermissions,
+  resolveSessionOriginView, resolveSessionTitle, resolveSuspendedEntryAction, sessionItemKey, shellJoin, shouldAutoRefreshSessions, terminalStatusState, toggleBatchKey, unreadableRecords, withoutSkipPermissions,
 } from "./core.js";
 import { scrollLane } from "./scroll-lane.js";
 
@@ -60,6 +60,9 @@ if (typeof cacheState.spaceOriginsLoaded !== "boolean") cacheState.spaceOriginsL
 if (!cacheState.suspendStore || typeof cacheState.suspendStore !== "object") cacheState.suspendStore = normalizeSuspendStore(null);
 if (typeof cacheState.suspendLoaded !== "boolean") cacheState.suspendLoaded = false;
 if (!(cacheState.suspendBusy instanceof Map)) cacheState.suspendBusy = new Map();
+// What to tell the person while a record file can't be used: by machine for the list's own, and for the resume queue.
+if (!(cacheState.damaged instanceof Map)) cacheState.damaged = new Map();
+cacheState.damagedQueue ??= "";
 if (typeof cacheState.suspendRev !== "number") cacheState.suspendRev = 0;
 if (typeof cacheState.ts !== "number") cacheState.ts = 0;
 if (typeof cacheState.source !== "string") cacheState.source = "";
@@ -516,6 +519,7 @@ export default class SessionManager extends View {
         if (Array.isArray(rawR?.sessions)) {
           cacheState.byMachine.set(name, rawR.sessions.map((s) => ({ ...s, machine: name, resume_command: withoutSkipPermissions(s.resume_command) })));
           setTrashed(name, rawR.trashed);
+          cacheState.damaged.set(name, rawR.damaged || "");
           if (rawR.homeDir) cacheState.remoteHomes.set(name, rawR.homeDir);
           hydrated = true;
         }
@@ -567,6 +571,7 @@ export default class SessionManager extends View {
         const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: mName }));
         cacheState.byMachine.set(mName, list);
         setTrashed(mName, data?.trashed);
+        cacheState.damaged.set(mName, data?.damaged || "");
         if (data?.homeDir) cacheState.remoteHomes.set(mName, data.homeDir);
         cacheState.remoteStatus.set(mName, {
           ok: true,
@@ -751,13 +756,7 @@ export default class SessionManager extends View {
       await cx.sleep(0);
       // Load suspended.json immediately so after a force-quit / cold restart `▶ 恢复 (N)` renders on Frame 1
       if (!cacheState.suspendLoaded) {
-        try {
-          const rawSusp = JSON.parse(await readFile(suspendedPath(), "utf8"));
-          cacheState.suspendStore = normalizeSuspendStore(rawSusp);
-        } catch {
-          cacheState.suspendStore = normalizeSuspendStore(null);
-        }
-        cacheState.suspendLoaded = true;
+        try { await this.ensureSuspendStoreLoaded(); } catch {}
         if (Object.keys(cacheState.suspendStore.byMachine || {}).length > 0) {
           this.bumpSuspendRev();
           cx.notify();
@@ -786,6 +785,7 @@ export default class SessionManager extends View {
           if (Array.isArray(raw?.sessions) && raw.sessions.length) {
             cacheState.byMachine.set("", raw.sessions.map((s) => ({ ...s, machine: normalizeMachine(s.machine), resume_command: withoutSkipPermissions(s.resume_command) })));
             setTrashed("", raw.trashed);
+            cacheState.damaged.set("", raw.damaged || "");
             cacheState.ts = Number(raw.ts) || 0;
             cacheState.source = raw.source || "cache";
             hydrated = true;
@@ -837,6 +837,7 @@ export default class SessionManager extends View {
           const list = (Array.isArray(data?.sessions) ? data.sessions : []).map((s) => ({ ...s, machine: "" }));
           cacheState.byMachine.set("", list);
           setTrashed("", data?.trashed);
+          cacheState.damaged.set("", data?.damaged || "");
           cacheState.ts = Number(data?.ts) || Date.now();
           cacheState.source = data?.source || "sqlite-direct";
           return mergeMachineCaches();
@@ -1183,6 +1184,8 @@ export default class SessionManager extends View {
         }
         if (r.code !== 0) {
           notify({ title: "操作失败", body: (r.stderr || "").trim().split("\n").pop() || `session-ops exit ${r.code}`, level: "error" });
+          // A long reason is cut off there. The refreshed list has it in full when the records are damaged.
+          this.recheckRunning(m, cx);
           return { ok: false, res: null };
         }
         let parsed = null;
@@ -1640,15 +1643,17 @@ export default class SessionManager extends View {
   }
 
   async ensureSuspendStoreLoaded() {
-    if (cacheState.suspendLoaded) return cacheState.suspendStore;
+    if (cacheState.suspendLoaded) return;
+    const file = suspendedPath();
     try {
-      const raw = JSON.parse(await readFile(suspendedPath(), "utf8"));
-      cacheState.suspendStore = normalizeSuspendStore(raw);
-    } catch {
-      cacheState.suspendStore = normalizeSuspendStore(null);
+      const text = await readFile(file, "utf8").catch(async (e) => { if (await fileExists(file)) throw unreadableRecords(file, e); return "{}"; });
+      cacheState.suspendStore = normalizeSuspendStore(parseRecords(text, file));
+      cacheState.suspendLoaded = true;
+      cacheState.damagedQueue = "";
+    } catch (e) {
+      cacheState.damagedQueue = String(e?.message ?? e);
+      throw e;
     }
-    cacheState.suspendLoaded = true;
-    return cacheState.suspendStore;
   }
 
   async runSuspendWorker(action, payload, timeoutMs = 90000) {
@@ -2870,6 +2875,7 @@ export default class SessionManager extends View {
     const activeMenuSession = this.activeMenuKey ? (this.sessionsByKey.get(this.activeMenuKey) ?? null) : null;
     const showStackedDetail = !isThreePane && !this.batchMode && Boolean(detailSession);
     const compactHeader = wide > 0 && wide < 460;
+    const damaged = [cacheState.damaged.get(curHostMachine), cacheState.damagedQueue].filter(Boolean);
     const machineSuspendSnap = pendingSuspendSnapshot(getMachineSuspendSnapshot(cacheState.suspendStore, curHostMachine), terminals() ?? []);
     const machineSuspendBusy = cacheState.suspendBusy.get(curHostMachine) || null;
     this._suspendedIdSet = buildSuspendedIdSet({ byMachine: { [curHostMachine]: machineSuspendSnap } }, curHostMachine);
@@ -3160,6 +3166,7 @@ export default class SessionManager extends View {
         .on_window_mouse_move((m, cx) => this.dragCol(m, zoom, wide, cx))
         .on_window_mouse_up("left", (_m, cx) => this.dropCol(cx)))
       .child(header)
+      .children(damaged.map((text, i) => div().id(`sm-damaged-${i}`).flex_none().px(10).py(6).border_b(1).border_color(t.border).text_size(11).text_color(t.ansi1).child(text)))
       .child(isThreePane
         ? h_flex().flex_1().w_full().min_w(0).min_h(0).items_stretch()
           .child(this.projectSidebar(t, plan, projectDir, liveMap, lay))

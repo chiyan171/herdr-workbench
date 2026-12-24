@@ -33,7 +33,8 @@ import {
   shellJoin,
   SKIP_PERMISSIONS,
 } from "./core.js";
-import { withFileLock } from "./state-file.mjs";
+import { readRecords, withFileLock, writeJsonAtomic } from "./state-file.mjs";
+export { writeJsonAtomic };
 
 const execFileAsync = promisify(execFile);
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
@@ -82,13 +83,6 @@ export function readJsonSafe(file, fallback) {
   } catch {
     return fallback;
   }
-}
-
-export function writeJsonAtomic(file, obj) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf8");
-  fs.renameSync(tmp, file);
 }
 
 async function runPool(items, concurrency, worker) {
@@ -642,6 +636,8 @@ export async function runSuspendAction({
   const runEnv = sanitizeHcEnv(env || buildSafeEnv(homeDir));
   const { hcExec, hcGet, hcRead, hcKill } = runner || makeHcRunner({ hcBin, env: runEnv, mockBinDir, homeDir });
 
+  readRecords(suspendedPath); // Agents that can't be put in the queue are not stopped.
+
   // Reserve all pre-captured session IDs first so strict fallback never double-claims them
   const usedSessionIds = new Set();
   for (let i = 0; i < candidates.length; i++) {
@@ -728,7 +724,7 @@ export async function runSuspendAction({
 
   let store = null, snapshot = null;
   withFileLock(suspendedPath, () => {
-    store = normalizeSuspendStore(readJsonSafe(suspendedPath, null));
+    store = normalizeSuspendStore(readRecords(suspendedPath));
     if (!suspendedEntries.length) return;
     snapshot = {
       machine,
@@ -821,7 +817,7 @@ export async function runSendBatchAction({
 export function runSaveStateAction({ suspendedPath, payload = {} } = {}) {
   const machine = normalizeMachine(payload.machine);
   return withFileLock(suspendedPath, () => {
-    const store = normalizeSuspendStore(readJsonSafe(suspendedPath, null));
+    const store = normalizeSuspendStore(readRecords(suspendedPath));
     if (payload.snapshot && Array.isArray(payload.snapshot.entries) && payload.snapshot.entries.length > 0) {
       store.byMachine[machine] = { ...payload.snapshot, machine };
     } else {

@@ -15,6 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { pruneTrashDir, runningClaude, trashedClaudeOrigin } from "./session-ops.mjs";
+import { readRecords } from "./state-file.mjs";
 import {
   applySessionOverrides,
   cleanSessionTitle,
@@ -927,9 +928,9 @@ export async function collectSessions({
   mergeList(claude.sessions);
   mergeList(pi.sessions);
 
-  let overrides = null;
+  let overrides = null, damaged = "";
   if (appHomeDir) {
-    try { overrides = JSON.parse(fs.readFileSync(path.join(appHomeDir, "data/session-manager/overrides.json"), "utf8")); } catch {}
+    try { overrides = readRecords(path.join(appHomeDir, "data/session-manager/overrides.json")); } catch (e) { damaged = String(e?.message ?? e); }
   }
   const trashBase = path.join(appHomeDir, "data/session-manager/trash");
   const trash = appHomeDir ? readClaudeIncremental(homeDir, prevMeta?.claudeFiles || {}, scheduledIds, trashBase, claude.histMap) : { sessions: [], nextCache: {} };
@@ -948,7 +949,7 @@ export async function collectSessions({
     } catch {}
   }
 
-  return { v: 2, ts: Date.now(), source: "sqlite-direct", archivedCount, sessions, trashed };
+  return { v: 2, ts: Date.now(), source: "sqlite-direct", archivedCount, sessions, trashed, damaged };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -26,6 +26,30 @@ export function agentMeta(agentId) {
   return AGENT_META[key] ?? { label: agentId || "Agent", badge: (agentId || "CLI").slice(0, 6), colorKey: "muted" };
 }
 
+const RECORD_FILES = {
+  "overrides.json": { what: "会话的置顶、改名、归档和回收站记录", lists: ["titles", "archived", "deleted", "pinned", "deletedMeta"] },
+  "suspended.json": { what: "挂起的 Agent 的恢复队列", lists: ["byMachine"] },
+};
+const isRecord = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+const recordFile = (file) => RECORD_FILES[String(file).split(/[\\/]/).pop()];
+
+export function unreadableRecords(file, e) {
+  return new Error(`${recordFile(file).what}读不了，所以暂时看不到，也改不了。文件原样留在 ${file}（${e?.message ?? e}）。请修好它，或把它移到别处从头开始，然后刷新。`);
+}
+
+// What a record file holds, from its text. Throws for one that can't be used, with what to tell the person: it is not an empty one.
+export function parseRecords(text, file) {
+  try {
+    if (!String(text).trim()) throw new Error("文件是空的");
+    const records = JSON.parse(text);
+    if (!isRecord(records) || !recordFile(file).lists.every((k) => records[k] == null || isRecord(records[k]))) throw new Error("内容的格式不对");
+    return records;
+  } catch (e) {
+    throw unreadableRecords(file, e);
+  }
+}
+
 export function normalizeMachine(m) {
   const s = String(m ?? "").trim();
   return s;

@@ -2,6 +2,22 @@
 // own program on them, so a change has to read, edit and write back while no other one does.
 import fs from "node:fs";
 import path from "node:path";
+import { parseRecords, unreadableRecords } from "./core.js";
+
+/** What the record file `file` holds, nothing when there is none yet. Throws for one that can't be used, with what to tell the person. */
+export function readRecords(file) {
+  let text = "{}";
+  try { text = fs.readFileSync(file, "utf8"); } catch (e) { if (e?.code !== "ENOENT") throw unreadableRecords(file, e); }
+  return parseRecords(text, file);
+}
+
+export function writeJsonAtomic(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
+  // Without the flush a power cut can leave the new name on an empty file. Node skips it for a string.
+  fs.writeFileSync(tmp, Buffer.from(JSON.stringify(obj, null, 2) + "\n"), { flush: true });
+  fs.renameSync(tmp, file);
+}
 
 /**
  * Runs `change` while no other program changes `file`. The lock is SQLite's, on an empty file beside it: the system takes
