@@ -178,6 +178,8 @@ function github(method, where, body) {
     if (body.commit_id !== S.head && !git("rev-list", `${S.base}..${S.head}`).includes(body.commit_id)) refuse(422, "Validation Failed", ["commit_id is not part of the pull request"]);
     if (S.reviews.some((r) => r.author === S.me && r.state === "PENDING")) refuse(422, "Unprocessable Entity", ["User can only have one pending review per pull request"]);
     if (S.author === S.me && body.event !== "COMMENT") refuse(422, "Unprocessable Entity", [`Can not ${body.event === "APPROVE" ? "approve" : "request changes on"} your own pull request`]);
+    // As documented: "Required when using REQUEST_CHANGES or COMMENT". Tools send "" when there are only comments on lines.
+    if (body.event !== "APPROVE" && typeof body.body !== "string") refuse(422, "Validation Failed", ["body is required"]);
     if (body.event === "REQUEST_CHANGES" && !body.body?.trim()) refuse(422, "Validation Failed", ["body can't be blank"]);
     if (body.event === "COMMENT" && !body.body?.trim() && !body.comments?.length) refuse(422, "Validation Failed", ["body can't be blank"]);
     for (const c of body.comments ?? []) {

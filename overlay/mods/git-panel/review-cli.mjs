@@ -239,7 +239,7 @@ async function submitGithub() {
   await write(files.sent, j);
   try {
     const event = { comment: "COMMENT", approve: "APPROVE", request_changes: "REQUEST_CHANGES" }[job.event];
-    const review = await api("POST", `${base}/reviews`, { commit_id: job.head, event, ...(job.body && { body: job.body }), comments });
+    const review = await api("POST", `${base}/reviews`, { commit_id: job.head, event, body: job.body ?? "", comments });
     return await done(j.pending.ids, review?.html_url);
   } catch (e) {
     if (e.kind === "unknown") {
