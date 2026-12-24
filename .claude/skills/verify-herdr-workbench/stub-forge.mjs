@@ -8,15 +8,25 @@
 //       "checks": [{ "name": "test", "id": 1, "state": "running" | "pass" | "fail", "required": false }],
 //       "comments": [{ "id": 1, "by": "bob", "as": "NONE", "at": "2026-01-01T00:00:00Z", "body": "text",
 //                      "review": "APPROVED", "lines": [{ "path": "a.js", "line": 3, "body": "text" }] }] } } }  a review, when it has these
+// The sidebar asks for many branches at once, in many repositories: a pull request has "head": "f7" (its branch), "from": "o/r",
+// "draft": false, "shas": [its older commits], and "repos": { "acme/app": { "7": { … } } } gives a repository its own ones.
 import fs from "node:fs";
 import path from "node:path";
 
 const [base, name, ...args] = process.argv.slice(2);
 const world = { me: "me", public: false, members: [], mode: "", log: "it broke", prs: {}, ...JSON.parse(fs.readFileSync(path.join(base, "forge.json"), "utf8")) };
-const said = args.map((a) => (a.startsWith("query=") ? "query" : a)).join(" ");
+const query = args.find((a) => a.startsWith("query=")) ?? "";
+const batch = [...query.matchAll(/(r\d+): (?:repository\(owner: "(.*?)", name: "(.*?)"\)|project\(fullPath: "(.*?)"\))|(h\d*): \w+\((?:headRefName|sourceBranches): (\[.*?\]|".*?")|(n\d*): \w+\((?:number|iids): (\[.*?\]|\d+)/g)]
+  .reduce((repos, [, r, owner, name, full, h, heads, n, numbers]) => {
+    if (r) repos.push({ r, at: full ?? `${owner}/${name}`, asks: [] });
+    else repos.at(-1).asks.push(h ? { as: h, heads: [JSON.parse(heads)].flat() } : { as: n, numbers: [JSON.parse(numbers)].flat().map(String) });
+    return repos;
+  }, []);
+const said = args.map((a) => (a.startsWith("query=") ? ["query", ...batch.map((b) => `${b.at}(${b.asks.flatMap((x) => x.heads ?? x.numbers)})`)].join(" ") : a)).join(" ");
 fs.appendFileSync(path.join(base, "forge.log"), `${name} ${process.env.GH_TOKEN || process.env.GITLAB_TOKEN || "-"} ${said}\n`);
 
-const quit = (text, code = 0) => { (code ? process.stderr : process.stdout).write(`${typeof text === "string" ? text : JSON.stringify(text)}\n`); process.exitCode = code; };
+const line = (text) => `${typeof text === "string" ? text : JSON.stringify(text)}\n`;
+const quit = (text, code = 0) => { (code ? process.stderr : process.stdout).write(line(text)); process.exitCode = code; };
 const of = (n) => ({ state: "open", conflict: false, sha: "a1", checks: [], comments: [], ...world.prs[n] });
 const field = (key) => args.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
 const repo = args.includes("--repo") ? args[args.indexOf("--repo") + 1] : "o/r";
@@ -43,11 +53,35 @@ const gitlab = (n) => {
     user_notes_count: p.comments.length, head_pipeline: all.length ? { id: 11, status, web_url: "https://gitlab.com/g/p/-/pipelines/11" } : null,
   };
 };
+// What the sidebar's request gets: every repository under its own name in the request, null for one nobody told us of.
+function many() {
+  const known = (at) => (world.repos ? world.repos[at] : world.prs);
+  const pull = (at, n, p) => {
+    const its = { state: "open", sha: "a1", checks: [], head: `f${n}`, from: at, draft: false, at: DAY, ...p }, all = its.checks.map((c) => c.state);
+    return name === "glab"
+      ? { iid: n, webUrl: `https://gitlab.com/${at}/-/merge_requests/${n}`, state: its.state === "open" ? "opened" : its.state, draft: its.draft, updatedAt: its.at, sourceBranch: its.head, diffHeadSha: its.sha, sourceProject: { fullPath: its.from },
+        headPipeline: all.length ? { status: all.includes("running") ? "RUNNING" : all.includes("fail") ? "FAILED" : "SUCCESS" } : null }
+      : { number: Number(n), url: `https://github.com/${at}/pull/${n}`, state: its.state.toUpperCase(), isDraft: its.draft, updatedAt: its.at, headRefName: its.head, headRefOid: its.sha, headRepository: { nameWithOwner: its.from },
+        last: { nodes: [{ commit: { statusCheckRollup: all.length ? { state: all.includes("fail") ? "FAILURE" : all.includes("running") ? "PENDING" : "SUCCESS" } : null } }] }, commits: { nodes: [...its.shas ?? [], its.sha].map((oid) => ({ commit: { oid } })) } };
+  };
+  return { ...name === "gh" && { rateLimit: { remaining: world.remaining ?? 4990, resetAt: world.resetAt ?? DAY } }, ...Object.fromEntries(batch.map(({ r, at, asks }) => {
+    const prs = known(at) && Object.entries(known(at)).map(([n, p]) => [n, pull(at, n, p)]);
+    return [r, prs ? Object.fromEntries(asks.map(({ as, heads, numbers }) => {
+      const hits = prs.filter(([n, p]) => (heads ? heads.includes(p.headRefName ?? p.sourceBranch) : numbers.includes(n))).map(([, p]) => p);
+      return [as, numbers && name === "gh" ? hits[0] ?? null : { nodes: hits }];
+    })) : null];
+  })) };
+}
 const ID = (login) => [...login].reduce((sum, c) => sum * 31 + c.charCodeAt(0), 7) % 100000;
 
 function api() {
   const at = args.at(-1), mr = /merge_requests\/(\d+)/.exec(at)?.[1];
   if (at === "user") return { login: world.me, username: world.me };
+  if (batch.length) {
+    const data = many();
+    if (Object.values(data).includes(null)) quit("gh: Could not resolve to a Repository", 1); // and the rest is answered
+    return { data };
+  }
   if (args.includes("graphql")) {
     const pr = github(field("number")), nodes = (list) => ({ nodes: list });
     return { data: { viewer: { login: world.me }, rateLimit: { remaining: world.remaining ?? 4990, resetAt: world.resetAt ?? DAY }, repository: { isPrivate: !world.public, pullRequest: {
@@ -65,7 +99,7 @@ const open = Object.keys(world.prs).filter((n) => of(n).state === "open"), one =
 if (world.mode === "net") quit("dial tcp: lookup api.github.com: no such host", 1);
 else if (world.mode === "auth") quit("To get started with GitHub CLI, please run: gh auth login", 4);
 else if (world.mode === "limit") quit("gh: API rate limit exceeded for user ID 1. (HTTP 403)", 1);
-else if (args[0] === "api") quit(api());
+else if (args[0] === "api") process.stdout.write(line(api()));
 else if (args[0] === "run" && args[1] === "view") quit(world.log);
 else if (/^[pm]r$/.test(args[0]) && args[1] === "list") quit(open.map(one));
 else if (/^[pm]r$/.test(args[0]) && args[1] === "view") quit(one(args[2]));

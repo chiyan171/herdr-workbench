@@ -231,6 +231,7 @@ export async function saveForgeConfig(next, { preserveCache = false } = {}) {
   importSourcesCache.clear();
   await writePrivate(cfgPath(), JSON.stringify(norm, null, 2) + "\n");
   forgeCfgCache = norm;
+  herdr.setShared?.("git-panel.accounts", Date.now()); // the sidebar asks again (space-prs.js)
   configEpoch++;
   verifiedCliLogins.clear();
   if (!preserveCache) {
