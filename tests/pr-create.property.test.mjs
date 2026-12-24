@@ -296,6 +296,35 @@ test("AI writes the text from the commits, never over what was typed, and sees n
   assert.equal(w.form()[0], "typed meanwhile");
 });
 
+test("on Windows the AI gets a big change in as many characters as a command line has", async () => {
+  const write = await import("../overlay/mods/git-panel/write.js"), who = write.WRITERS[0];
+  // How Windows programs are given their arguments (CommandLineToArgvW reads it back).
+  const line = ([bin, args]) => [bin, ...args].map((a) => `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`).join(" ").length;
+  const read = async () => `{"a":"b\\\\"}`.repeat(400), fresh = Array.from({ length: 60 }, (_, i) => `src/${"deep/".repeat(20)}new ${i}.json`);
+  for (const [text, most] of [[`+  "key": "C:\\\\dir",\n`, 32767], ['+"""""""""\\"\n', 32767], ["+x\n", 32767]]) {
+    for (const on of [null, "box"]) {
+      W.reset(); W.platform = "windows";
+      const big = text.repeat(20000);
+      W.answer = (cmd, args) => {
+        if (cmd === "claude") return { code: 0, stdout: "feat: it", stderr: "" };
+        if (cmd === "sh") { const B = args[3], part = (tag, s) => `\n${B}:${tag}\n${s}`; return { code: 0, stdout: part("STAT", big) + part("DIFF", big) + part("LOG", `${big}\x1e`) + part("FRESH", "") + part("END", ""), stderr: "" }; }
+        return { code: 0, stdout: args.includes("log") ? `${big.replaceAll("\n", " ")}\n\x1e`.repeat(12) : big, stderr: "" };
+      };
+      const facts = await write.gather({ root: "C:\\r", on, staged: false, head: true, fresh, read });
+      assert.equal(facts.error, undefined);
+      assert.deepEqual(await write.write(who, write.prompt({ ...facts, branch: "b".repeat(200) })), { message: "feat: it" });
+      const pull = await write.gatherPr({ root: "C:\\r", on, base: "a", head: "b" });
+      await write.write(who, write.promptPr({ ...pull, branch: "b".repeat(200), base: "main" }), write.cleanPr);
+      const sizes = W.ran.filter(([cmd]) => cmd === "claude").map(line);
+      assert.equal(sizes.length, 2);
+      for (const n of sizes) assert.ok(n < most && n > 12000, `${n} characters`);
+    }
+  }
+  W.platform = "macos";
+  const all = write.prompt({ stat: "s".repeat(5000), diff: "d".repeat(50000), added: "a".repeat(5000), earlier: ["e".repeat(5000)], branch: "main" });
+  assert.ok(all.length > 65000 && !all.includes("[… cut"), "elsewhere there is room");
+});
+
 test("on an SSH machine Git runs there and the account stays here; on Windows no shell runs", posix, async () => {
   const w = await world();
   w.ctx.on = "box";
