@@ -15,35 +15,18 @@ const RE_CJK = /[\u4e00-\u9fa5]/;
 const RE_WS = /\s+/g;
 const HAS_OWN = Object.prototype.hasOwnProperty;
 
-// Fast O(N) 1:1 code-unit-preserving search normalizer (lowercase ASCII, full-width -> half-width, smart quotes -> straight).
+// What a search folds, one code unit for one: capitals, full-width forms and curly quotes.
+const RE_FOLD = /[A-Z\uFF01-\uFF5E\u3000\u201C\u201D\u2018\u2019]/g;
+const FOLD = { "\u3000": " ", "\u201C": '"', "\u201D": '"', "\u2018": "'", "\u2019": "'" };
+for (let c = 0x21; c <= 0x7E; c++) {
+  const low = String.fromCharCode(c).toLowerCase();
+  FOLD[String.fromCharCode(c)] = FOLD[String.fromCharCode(c + 0xFEE0)] = low;
+}
+
+// Herdr stops a draw after 50 ms and other work after about 500 ms. In its engine a loop over the characters
+// takes five times as long as this replace.
 export function normalizeSearchText(str) {
-  const s = String(str ?? "");
-  const n = s.length;
-  if (n === 0) return "";
-  let out = "";
-  let last = 0;
-  for (let i = 0; i < n; i++) {
-    let c = s.charCodeAt(i);
-    let rep = 0;
-    if (c >= 65 && c <= 90) {
-      rep = c + 32;
-    } else if (c >= 0xFF01 && c <= 0xFF5E) {
-      c -= 0xFEE0;
-      rep = (c >= 65 && c <= 90) ? (c + 32) : c;
-    } else if (c === 0x3000) {
-      rep = 32;
-    } else if (c === 0x201C || c === 0x201D) {
-      rep = 34;
-    } else if (c === 0x2018 || c === 0x2019) {
-      rep = 39;
-    }
-    if (rep !== 0) {
-      if (i > last) out += s.slice(last, i);
-      out += String.fromCharCode(rep);
-      last = i + 1;
-    }
-  }
-  return last === 0 ? s : (last < n ? out + s.slice(last) : out);
+  return String(str ?? "").replace(RE_FOLD, (c) => FOLD[c]);
 }
 
 export function tokenizeSearchQuery(query) {

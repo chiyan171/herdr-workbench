@@ -31,6 +31,13 @@ const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.te
 const cacheState = (globalThis[CACHE_KEY] ??= { store: null, loaded: false, rev: 0, sizeByMode: { wide: 0, narrow: 0 } });
 if (!cacheState.sizeByMode) cacheState.sizeByMode = { wide: 0, narrow: 0 };
 
+// One prepared list for all views: a view that catches up in a draw has no time to make its own.
+const preparedLists = new WeakMap();
+function preparedOf(store) {
+  if (!preparedLists.has(store)) preparedLists.set(store, preparePrompts(store));
+  return preparedLists.get(store);
+}
+
 const findNode = () => findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
 
 const storeScriptPath = () => `${appHome()}/mods/prompt-manager/store.mjs`;
@@ -52,8 +59,8 @@ export default class PromptManager extends View {
     this.detailScroll = ScrollHandle.new();
     this.size = null;
 
-    this.store = cacheState.store ? normalizeStore(cacheState.store) : normalizeStore({});
-    this.prepared = preparePrompts(this.store);
+    this.store = normalizeStore(cacheState.store ?? {});
+    this.prepared = preparedOf(cacheState.store ?? this.store);
     this.byId = new Map(this.prepared.items.map((x) => [x.id, x]));
     this.syncing = false;
     this.error = null;
@@ -274,7 +281,7 @@ export default class PromptManager extends View {
       }
       this.store = nextStore;
       this.diskRevision = nextDiskRev;
-      this.prepared = preparePrompts(this.store);
+      this.prepared = preparedOf(cacheState.store);
       this.byId = new Map(this.prepared.items.map((x) => [x.id, x]));
       this.rev = cacheState.rev;
       this.planCache = null;
@@ -294,7 +301,7 @@ export default class PromptManager extends View {
 
   rebuildPrepared({ broadcast = false } = {}) {
     this.store = normalizeStore(this.store);
-    this.prepared = preparePrompts(this.store);
+    this.prepared = preparedOf(this.store);
     this.byId = new Map(this.prepared.items.map((x) => [x.id, x]));
     this.rev = Math.max(this.rev, cacheState.rev || 0) + 1;
     this.planCache = null;

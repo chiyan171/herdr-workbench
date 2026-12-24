@@ -41,7 +41,7 @@ const kit = `
   export const TextView = { markdown: (_id, text) => { const e = el("text"); e.kids.push(String(text)); return e; } };
   export const Input = { new: (state) => { const e = el("input"); e.props.state = state; return e; } }, Textarea = Input;
   export const ScrollHandle = made, VirtualListScrollHandle = made, Scrollbar = { vertical: div, horizontal: div };
-  export const v_virtual_list = (id, n, _h, _key, rows) => { const e = el("list"); e.props.id = id; e.kids.push(...rows({ start: 0, end: n })); return e; };`;
+  export const v_virtual_list = (id, n, _h, _key, rows) => { const e = el("list"); e.props.id = id; e.kids.push(...rows({ start: 0, end: Math.min(n, 30) })); return e; };`;
 const herdr = `
   const S = globalThis.__fill, none = () => null, list = () => [];
   export const appHome = () => ${JSON.stringify(appHome)}, home = () => ${JSON.stringify(os.homedir())}, checking = () => false, settings = () => ({}), keys = list;
@@ -82,7 +82,7 @@ beforeEach(() => {
       fs.writeFileSync(p, text);
       return null;
     },
-    exec: (cmd, args) => new Promise((done) => execFile(cmd, args, (e, stdout, stderr) => done({ code: e ? 1 : 0, stdout, stderr }))),
+    exec: (cmd, args) => new Promise((done) => execFile(cmd, args, { maxBuffer: 64e6 }, (e, stdout, stderr) => done({ code: e ? 1 : 0, stdout, stderr }))),
     cx: {
       notify() {}, stop_propagation() {}, bind_keys() {}, write_to_clipboard(text) { S.clipboard = text; }, sleep: async () => {},
       focus_handle: () => ({ focus() {} }), spawn(fn) { fn(S.cx); },
@@ -320,4 +320,34 @@ test("Prompts: several lines are put in only where they can't run, else they wai
     assert.deepEqual(S.pasted.at(-1), ["t1", "echo one"], `${program}: one line runs nowhere`);
     fs.rmSync(`${appHome}/drawn-t1`, { force: true });
   }
+});
+
+// ---- Prompts: a large library -----------------------------------------------------------------
+
+/**
+ * How long `work` keeps Herdr's engine busy with text. V8 is too fast to show it, so this counts the characters
+ * at the speed measured there: 0.2 µs for each one a loop reads, 0.035 µs for each one a replace goes over.
+ * Herdr stops a draw after 50 ms and other work after about 500 ms, without an error a mod could catch.
+ */
+function engineMs(work) {
+  const { charCodeAt, replace } = String.prototype;
+  let us = 0;
+  String.prototype.charCodeAt = function (...a) { us += 0.2; return charCodeAt.apply(this, a); };
+  String.prototype.replace = function (...a) { us += this.length * 0.035; return replace.apply(this, a); };
+  try { work(); } finally { Object.assign(String.prototype, { charCodeAt, replace }); }
+  return us / 1000;
+}
+const DRAW = 50, WORK = 500;
+
+const long = (n) => `Check 「number ${n}」 of the plan. `.padEnd(2500, "Say what you Changed，and why. ");
+const many = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`P-${i + 1}`, long(i + 1)]));
+
+test("Prompts: 1500 long prompts load, and a second view keeps up with an edit", async () => {
+  const ui = await promptPanel({ one: [terminal("t1", "one")] }, { last: "t1", prompts: many(1500) });
+  assert.ok(engineMs(() => ui.view.rebuildPrepared()) < WORK, "Herdr lets the load finish");
+  const dock = await open("prompt-manager");
+  ui.view.togglePin(ui.view.byId.get("P-7"), S.cx);
+  assert.ok(engineMs(() => dock.view.render(S.cx)) < DRAW, "Herdr lets the other view draw");
+  assert.equal(dock.view.byId.get("P-7").pinned, true);
+  await ui.view.saveQueue;
 });
