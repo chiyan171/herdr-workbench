@@ -173,19 +173,22 @@ export default class ReviewNotes {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
+        // The list of terminals can be a second old: hc types only while the program still reports this status, and a shell reports none.
+        const status = target.status === "working" ? "working" : "idle";
         let res;
         if (isWinPlatform(app()?.platform)) {
           const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "hc";
-          const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} send --json ${psQuote(target.address)} ${psQuote(prompt)}`;
+          const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} send --json --if ${status} ${psQuote(target.address)} ${psQuote(prompt)}`;
           res = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 10000 });
         } else {
           res = await exec("env", [
             "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
             "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
-            "hc-send", "send", "--json", target.address, prompt,
+            "hc-send", "send", "--json", "--if", status, target.address, prompt,
           ], { timeout: 10000 });
         }
-        if (res.code !== 0) throw new Error((res.stderr || res.stdout || `hc send exit ${res.code}`).trim());
+        const said = String(res.stderr || res.stdout || `hc send exit ${res.code}`).trim();
+        if (res.code !== 0) throw new Error(said.includes("status_mismatch") ? "Agent 已退出或在等确认，请先看它" : said);
         notify({ title: "已直发批注给 Agent", body: target.title, level: "success", timeout: 2400 });
         if (closeOnOk) closeOverlay(this.id);
         else this.feedback = { ok: true, text: `已直发给 ${target.title}` };
@@ -266,7 +269,7 @@ export default class ReviewNotes {
   targetBar(t, targets, active) {
     return h_flex().flex_none().gap(5).items_center().flex_wrap()
       .child(div().text_size(11).text_color(t.dim).child("目标 Agent:"))
-      .when(!targets.length, (e) => e.child(div().text_size(11).text_color(t.muted).child("无运行中终端（仅可复制）")))
+      .when(!targets.length, (e) => e.child(div().text_size(11).text_color(t.muted).child("无运行中 Agent（仅可复制）")))
       .children(targets.slice(0, 5).map((tg) => {
         const on = active?.address === tg.address;
         const dotColor = tg.blocked ? t.ansi1 : tg.ready ? t.ansi2 : t.blocked;

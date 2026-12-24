@@ -115,26 +115,24 @@ export function viewedKey(req, file, headOid = "") {
   return `${on}|${root}|${scope}|${file?.group ?? ""}|${file?.path ?? ""}`;
 }
 
-// Rank live Agent terminals for direct review dispatch:
+// Rank live Agent terminals for direct review dispatch. Never a shell: it would run the text.
 // active space/tab > same machine > cwd prefix match > idle/done > working > blocked.
 export function rankAgentTargets(terminalsList = [], ctx = {}) {
   const { spaceId = null, tabId = null, cwd = "", on = null } = ctx;
   const normCwd = String(cwd || "").replace(/\/+$/, "");
   const out = [];
   for (const t of terminalsList ?? []) {
-    if (!t || t.state === "exited") continue;
+    if (!t?.program?.agent || t.state === "exited") continue;
     const addr = String(t.address ?? t.id ?? "").trim();
     if (!addr) continue;
     const mach = t.machine ?? (addr.includes("/") ? addr.split("/")[0] : null);
     const sameMachine = (mach ?? null) === (on ?? null);
     const tCwd = String(t.cwd || "").replace(/\/+$/, "");
     const cwdMatch = Boolean(normCwd && tCwd && (tCwd === normCwd || tCwd.startsWith(normCwd + "/") || normCwd.startsWith(tCwd + "/")));
-    const isAgent = Boolean(t.agent);
     const status = String(t.status || "").toLowerCase();
     const ready = status === "idle" || status === "done" || status === "";
     const blocked = status === "blocked";
     let score = 0;
-    if (isAgent) score += 100;
     if (sameMachine) score += 60;
     if (tabId && t.tab === tabId) score += 45;
     if (spaceId && t.space === spaceId) score += 35;
@@ -148,11 +146,9 @@ export function rankAgentTargets(terminalsList = [], ctx = {}) {
       tab: t.tab ?? null,
       space: t.space ?? null,
       machine: mach ?? null,
-      agent: t.agent || "",
       status: status || "idle",
-      title: t.title || t.agent || addr,
+      title: t.title || t.program.name || addr,
       cwd: tCwd,
-      isAgent,
       ready,
       blocked,
       score,

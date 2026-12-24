@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 
-const W = globalThis.__noLossGit = { folder: null, overlays: [], shared: {}, exec: null, panes: [], notes: [], props: {}, ran: [] };
+const W = globalThis.__noLossGit = { folder: null, overlays: [], shared: {}, exec: null, panes: [], terminals: [], notes: [], props: {}, ran: [] };
 
 // Runs the git a mod asks for, for real, in the folder it names. Nothing else is found: not an
 // agent's or a forge's program of whoever runs the tests.
@@ -60,7 +60,7 @@ const herdr = `
   const W = globalThis.__noLossGit, no = () => null;
   export const exec = (...a) => (W.exec ?? W.run)(...a), hc = async () => ({ code: 1, stdout: "", stderr: "" });
   export const spaces = () => (W.folder ? [{ id: "s1", active: true, folder: W.folder, machine: null, tabs: [{ id: "t1", active: true }] }] : []);
-  export const panes = () => W.panes, terminals = () => [], agents = terminals, terminalRows = no, layoutOptions = no, setAgentOrder = no, updates = no, machines = () => [], focused = () => ({ tab: "t1" }), layout = () => ({}), keys = () => [];
+  export const panes = () => W.panes, terminals = () => W.terminals, agents = () => [], terminalRows = no, layoutOptions = no, setAgentOrder = no, updates = no, machines = () => [], focused = () => ({ tab: "t1" }), layout = () => ({}), keys = () => [];
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
   export const openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = no, run = (...a) => { W.ran.push(a); }, notify = (n) => { W.notes.push(n); }, nextCommand = () => new Promise(() => {}), watchFolder = nextCommand;
   export const props = () => W.props, settings = () => ({}), checking = () => false;
@@ -129,6 +129,7 @@ const { default: Menu } = await import("../overlay/mods/git-panel/menu.js");
 const { default: Orchestrator } = await import("../overlay/mods/agent-orchestrator/main.js");
 const { evaluateWorktreeCleanup } = await import("../overlay/mods/agent-orchestrator/worktree-core.js");
 const { default: GitDiff } = await import("../overlay/mods/git-diff/main.js");
+const { default: ReviewNotes } = await import("../overlay/mods/git-diff/notes.js");
 const { default: FileEditor } = await import("../overlay/mods/file-editor/main.js");
 
 const find = (el, id) => {
@@ -500,6 +501,43 @@ test("NLG10: a pull request goes to an agent, never into a shell, and the person
       }
     }
   } finally { W.exec = null; W.panes = []; }
+});
+
+test("NLG14: a note on a diff goes to an agent, never into a shell", async () => {
+  const r = repo();
+  // As Herdr lists them: `program` says what runs there, and a shell has no status.
+  const shell = (address) => ({ address, state: "running", cwd: r.root, status: null, program: { key: "shell", name: "zsh", shell: true, agent: false } });
+  const agent = (address, status) => ({ address, state: "running", cwd: "/elsewhere", title: "Claude Code", status, program: { key: "claude", name: "Claude Code", shell: false, agent: true } });
+  let real, typed;
+  W.exec = async (_cmd, args) => {
+    const rest = args.slice(args.indexOf("send") + 1), flag = rest.indexOf("--if");
+    const only = flag < 0 ? null : rest.splice(flag, 2)[1];
+    const [to, text] = rest.filter((x) => x !== "--json");
+    if (only && real[to] !== only) return { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "status_mismatch", message: "x" } }) };
+    typed.push([to, text]);
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  try {
+    for (const [what, terminals, now, to] of [
+      ["only shells", [shell("s1"), shell("s2")], {}, null],
+      ["an agent that has just quit, still listed", [agent("a1", "idle")], { a1: null }, null],
+      ["the same, listed as working", [agent("a1", "working")], { a1: null }, null],
+      ["an agent beside a shell in the folder of the diff", [shell("s1"), agent("a1", "idle")], { a1: "idle" }, "a1"],
+      ["an agent whose answer was not read yet", [agent("a1", "done")], { a1: "idle" }, "a1"],
+      ["an agent at work", [agent("a1", "working")], { a1: "working" }, "a1"],
+    ]) {
+      W.terminals = terminals; real = now; typed = []; W.notes = [];
+      const d = new ReviewNotes();
+      d.init({ overlay: "o", reviewNotes: { key: "k", root: r.root, on: null, source: { kind: "work" }, path: "a.js", choices: [{ side: "new", line: 1, text: "x" }] } }, null, cx);
+      d.input.type("run $(touch pwned)");
+      d.save(cx, true); await settle(); // what the button "保存并直发 Agent" does
+      assert.deepEqual(typed.map(([terminal]) => terminal), to ? [to] : [], what);
+      assert.equal(W.notes.length, 1, what);
+      if (to) assert.match(typed[0][1], /touch pwned/);
+      else assert.doesNotMatch(d.feedback.text, /[{}]/, `${what}: told in words`);
+      assert.equal(d.feedback?.ok ?? true, Boolean(to), what);
+    }
+  } finally { W.exec = null; W.terminals = []; }
 });
 
 // A linked worktree of a repository, and the two places a person removes one from. Each has what it

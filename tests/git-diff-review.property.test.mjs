@@ -42,7 +42,6 @@ test("GD1: HEAD-aware viewedKey prevents stale work-mode matches across branch/c
 test("GD2: 200-round fuzz of rankAgentTargets enforces exited exclusion & deterministic priority", () => {
   const rng = mulberry32(20261210);
   const statuses = ["idle", "done", "working", "blocked", ""];
-  const agents = ["claude", "codex", "agy", ""];
   for (let round = 0; round < 200; round++) {
     const terms = [];
     for (let i = 0; i < 10; i++) {
@@ -50,7 +49,7 @@ test("GD2: 200-round fuzz of rankAgentTargets enforces exited exclusion & determ
         address: `t${i}`,
         state: rng() < 0.2 ? "exited" : "live",
         status: statuses[Math.floor(rng() * statuses.length)],
-        agent: agents[Math.floor(rng() * agents.length)],
+        program: { agent: rng() < 0.75 },
         space: rng() < 0.35 ? "sp-active" : "sp-other",
         tab: rng() < 0.25 ? "tab-active" : "tab-other",
         machine: rng() < 0.6 ? null : "remote-a",
@@ -58,7 +57,7 @@ test("GD2: 200-round fuzz of rankAgentTargets enforces exited exclusion & determ
       });
     }
     const ranked = review.rankAgentTargets(terms, { spaceId: "sp-active", tabId: "tab-active", cwd: "/tmp/ws/proj", on: null });
-    assert.ok(ranked.every((x) => terms.find((t) => t.address === x.address).state !== "exited"));
+    assert.deepEqual(ranked.map((x) => x.address).sort(), terms.filter((t) => t.state !== "exited" && t.program.agent).map((t) => t.address).sort());
     for (let i = 1; i < ranked.length; i++) {
       assert.ok(
         ranked[i - 1].score > ranked[i].score ||
@@ -69,8 +68,8 @@ test("GD2: 200-round fuzz of rankAgentTargets enforces exited exclusion & determ
 
   // Concrete priority check: same-space idle agent beats remote blocked agent.
   const ranked = review.rankAgentTargets([
-    { address: "remote/t1", state: "live", status: "blocked", agent: "claude", space: "sp-2", machine: "remote", cwd: "/srv/x" },
-    { address: "t2", state: "live", status: "idle", agent: "codex", space: "sp-1", tab: "tb-1", machine: null, cwd: "/tmp/proj" },
+    { address: "remote/t1", state: "live", status: "blocked", program: { agent: true }, space: "sp-2", machine: "remote", cwd: "/srv/x" },
+    { address: "t2", state: "live", status: "idle", program: { agent: true }, space: "sp-1", tab: "tb-1", machine: null, cwd: "/tmp/proj" },
   ], { spaceId: "sp-1", tabId: "tb-1", cwd: "/tmp/proj", on: null });
   assert.equal(ranked[0].address, "t2");
   assert.equal(ranked[0].ready, true);
