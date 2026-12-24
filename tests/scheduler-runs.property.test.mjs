@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -15,7 +15,8 @@ process.env.HOME = process.env.USERPROFILE = HOME;
 after(() => fs.rmSync(HOME, { recursive: true, force: true }));
 // Stands in for `hc`, with a file per terminal that says what `hc get` says. Like the real one it takes a text that begins
 // with "-" for an option unless "--" comes first, types with --if only at that status, and gives no name twice.
-// What is typed goes into <terminal>.typed. <terminal>.now is what the terminal turns into right after a look at it.
+// What is typed goes into <terminal>.typed. <terminal>.now is what the terminal turns into right after a look at it, and
+// <terminal>.waits has a line for each `hc wait`: what it says, or after "!" how it fails. Without one, a turn has ended well.
 const HC = path.join(HOME, "hc");
 fs.mkdirSync(path.join(HOME, "bin"));
 fs.mkdirSync(HC);
@@ -37,12 +38,25 @@ send)
     shift 2
   fi
   [ "$1" = -- ] && shift || case "$2" in -*) echo "unexpected argument '$2' found" >&2; exit 2 ;; esac
-  printf '%s\\n' "$2" >> "$1.typed" ;;
+  printf '%s\\n' "$2" >> "$1.typed"
+  grep -q '"reported":true' "$1" && echo '{"started":true,"status":"idle","turn":4}' || echo '{"started":null,"status":null,"turn":0}' ;;
+wait)
+  sleep 0.1; echo "$2" >> "$3.waited"; line=$(head -1 "$3.waits" 2>/dev/null)
+  [ "$(wc -l < "$3.waits" 2>/dev/null || echo 0)" -lt 2 ] || { tail -n +2 "$3.waits" > "$3.rest"; mv "$3.rest" "$3.waits"; }
+  case $line in "") echo '{"ended":true,"reason":"status","status":"done","turn":5}' ;; !*) echo "\${line#!}" >&2; exit 5 ;; *) echo "$line" ;; esac ;;
+read) shift 2; echo "the screen of $1" ;;
+interrupt) shift 2; echo x >> "$1.interrupted"; echo '{"outcome":"stopped"}' ;;
 esac
 `, { mode: 0o755 });
+// Stands in for what shows a notice of the system's own: its title and its text, a line each time.
+const NOTICES = path.join(HOME, "notices");
+for (const bin of ["osascript", "notify-send"]) fs.writeFileSync(path.join(HOME, "bin", bin), `#!/bin/sh
+for a; do title=$body; body=$a; done; echo "$title | $body" >> '${NOTICES}'
+`, { mode: 0o755 });
+const notices = () => { try { return fs.readFileSync(NOTICES, "utf8").split("\n").filter(Boolean); } catch { return []; } };
 process.env.PATH = `${path.join(HOME, "bin")}${path.delimiter}${process.env.PATH}`;
 const DAEMON = fileURLToPath(new URL("../overlay/mods/scheduler/scheduler-daemon.mjs", import.meta.url));
-const { createSchedulerDaemon } = await import("../overlay/mods/scheduler/scheduler-daemon.mjs");
+const { createSchedulerDaemon, systemNotice } = await import("../overlay/mods/scheduler/scheduler-daemon.mjs");
 
 const NO_SH = process.platform === "win32" && "the commands are for sh";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -69,7 +83,7 @@ function box(t) {
     dir, stateFile, daemon: null,
     file: (name) => path.join(dir, name),
     text: (name) => { try { return fs.readFileSync(path.join(dir, name), "utf8"); } catch { return ""; } },
-    async open() { b.daemon = await createSchedulerDaemon({ stateFile, dataRoot: dir, disableTick: true }); },
+    async open() { b.daemon = await createSchedulerDaemon({ stateFile, dataRoot: dir, disableTick: true, noticeMs: 300 }); },
     async boot() {
       const child = spawn(process.execPath, [DAEMON, stateFile, dir], { stdio: "ignore" });
       t.after(() => { child.kill("SIGKILL"); });
@@ -404,30 +418,239 @@ test("SR11: a prompt goes to an agent only, never into a shell that has taken it
   }
 
   res = await run("t4", at("blocked"));
-  assert.deepEqual([typed("t4"), res.status, res.addr], ["", "error", "t4"], "one that waits for an answer keeps its question");
-  assert.equal((await run("t5", at("working"))).status, "ok");
-  assert.equal(typed("t5"), "for t5\n");
+  assert.deepEqual([typed("t4"), res.status, res.addr], ["", "blocked", "t4"], "one that waits for an answer keeps its question");
   // An agent that never says how it is works as before, as long as it is the terminal's own program.
   res = await run("t6", { state: "live", argv: ["opencode"], reported: false, status: null }, { agent: "opencode" });
-  assert.deepEqual([typed("t6"), res.status, res.addr], ["for t6\n", "ok", "t6"]);
+  assert.deepEqual([typed("t6"), res.status, res.addr], ["for t6\n", "sent", "t6"], "and nobody can say how it went");
+});
+
+const waits = (addr, ...lines) => fs.writeFileSync(path.join(HC, `${addr}.waits`), lines.map((l) => `${typeof l === "string" ? l : JSON.stringify(l)}\n`).join(""));
+const turn = (status, n = 5) => ({ ended: status !== "working", reason: status === "working" ? "timeout" : "status", status, turn: n });
+const working = turn("working", 4);
+
+test("SR15: a run in a live terminal ends when the agent's turn does, and says how the turn went", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  const gone = '!{"error":{"kind":"not_found","message":"no such terminal"}}', away = '!{"error":{"kind":"unavailable","message":"the core is restarting"}}';
+  const cases = {
+    done: ["ok", working, turn("done")], idle: ["ok", turn("idle", 4), working, turn("idle")], failed: ["error", working, turn("error")],
+    asks: ["blocked", working, turn("blocked")], quits: ["error", working, { ended: true, reason: "exit", status: null, exit_code: 1, turn: 4 }],
+    closed: ["error", working, gone], core: ["ok", away, away, turn("done")],
+  };
+  for (const [addr, [status, ...lines]] of Object.entries(cases)) {
+    terminal(addr, AGENT);
+    waits(addr, ...lines);
+    const { id } = await live(b, "go", { liveTerminal: addr });
+    const res = await b.req("/jobs/run", { id, wait: true });
+    assert.deepEqual([res.status, res.job.lastStatus], [status, status], `${addr}: ${res.record.summary}`);
+    assert.ok(res.record.summary.includes(addr), "it says where to look");
+    assert.match(fs.readFileSync((await b.runs(id))[0].output, "utf8"), new RegExp(`the screen of ${addr}`));
+  }
+
+  // The time limit holds for the turn, whether the agent still works, never began or can't be reached. It is not cut off.
+  clock(t, "2027-03-01T10:00:00");
+  for (const [addr, status, line] of [["slow", "timeout", working], ["lost", "timeout", away], ["deaf", "error", turn("idle", 4)]]) {
+    terminal(addr, AGENT);
+    waits(addr, line);
+    const { id } = await live(b, "go", { liveTerminal: addr, timeoutSec: 7200 });
+    await b.req("/jobs/run", { id });
+    await until("it waits", () => fs.existsSync(path.join(HC, `${addr}.waited`)));
+    await sleep(600);
+    assert.equal((await b.job(id)).running, true, addr);
+    t.mock.timers.setTime(Date.now() + 3 * 3600000);
+    await b.idle(id);
+    assert.equal((await b.job(id)).lastStatus, status, addr);
+    assert.ok(!fs.existsSync(path.join(HC, `${addr}.interrupted`)));
+  }
+});
+
+test("SR16: a busy agent gets nothing typed: the run is skipped, or waits its turn, as the task says", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  const busy = { ...AGENT, status: { app: "claude-code", state: "working" } };
+  terminal("busy", busy);
+  const { id } = await live(b, "go", { liveTerminal: "busy", schedule: daily("09:00") });
+  assert.equal((await b.req("/jobs/run", { id, wait: true })).status, "skipped_overlap");
+  assert.equal(typed("busy"), "");
+  assert.deepEqual((await b.runs(id)).map((r) => r.status), ["skipped_overlap"], "and the history says so");
+
+  // It begins a turn between the look and the typing.
+  terminal("begins", AGENT);
+  fs.writeFileSync(path.join(HC, "begins.now"), JSON.stringify(busy));
+  const { id: begins } = await live(b, "go", { liveTerminal: "begins", schedule: daily("09:00") });
+  assert.equal((await b.req("/jobs/run", { id: begins, wait: true })).status, "skipped_overlap");
+  assert.equal(typed("begins"), "");
+
+  for (const [addr, more] of [["later", { overlapPolicy: "queue" }], ["only", { schedule: once("2099-01-01 09:00") }]]) {
+    terminal(addr, busy);
+    const { id: queued } = await live(b, "go", { liveTerminal: addr, schedule: daily("09:00"), ...more });
+    const run = b.req("/jobs/run", { id: queued, wait: true });
+    await until("it waits", () => fs.existsSync(path.join(HC, `${addr}.waited`)));
+    assert.equal(typed(addr), "");
+    terminal(addr, AGENT);
+    assert.equal((await run).status, "ok");
+    assert.equal(typed(addr), "go\n");
+  }
+});
+
+test("SR17: stopping a run in a live terminal stops the turn it started, and no other", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  const busy = { ...AGENT, status: { app: "claude-code", state: "working" } };
+  const interrupted = (addr) => fs.existsSync(path.join(HC, `${addr}.interrupted`));
+  for (const [addr, term, ours] of [["ours", AGENT, true], ["theirs", busy, false]]) {
+    terminal(addr, term);
+    waits(addr, working);
+    const { id } = await live(b, "go", { liveTerminal: addr, overlapPolicy: "queue" });
+    await b.req("/jobs/run", { id });
+    await until("it waits", () => fs.existsSync(path.join(HC, `${addr}.waited`)));
+    terminal(addr, busy);
+    await b.req("/jobs/stop", { id });
+    await b.idle(id);
+    assert.equal(interrupted(addr), ours, addr);
+    assert.deepEqual([(await b.job(id)).lastStatus, typed(addr)], ["interrupted", ours ? "go\n" : ""]);
+  }
+});
+
+// Stands in for the CLIs: it prints what the prompt says.
+const cli = (name) => fs.writeFileSync(path.join(HOME, "bin", name), `#!/bin/sh
+for a; do last=$a; done; printf '%s\\n' "$last"
+`, { mode: 0o755 });
+
+test("SR18: a new task does not skip permissions, a stored one keeps what it had, and a refused permission is no success", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  fs.writeFileSync(b.file("jobs.json"), JSON.stringify({ v: 1, jobs: [
+    { id: "old", name: "old", agent: "claude", prompt: "x", schedule: never }, { id: "off", name: "off", agent: "claude", prompt: "x", schedule: never, yolo: false },
+  ] }));
+  await b.open();
+  assert.deepEqual([(await b.job("old")).yolo, (await b.job("off")).yolo], [true, false]);
+  await b.req("/jobs/save", { id: "old", name: "renamed", prompt: "x", schedule: never });
+  assert.equal((await b.job("old")).yolo, true, "also when it is changed by someone who does not know the setting");
+  assert.equal((await b.save("x")).yolo, false);
+
+  for (const bin of ["claude", "opencode"]) cli(bin);
+  const result = (more) => JSON.stringify({ type: "result", result: "I could not write it", is_error: false, permission_denials: [], ...more });
+  const denials = { permission_denials: [{ tool_name: "Write" }, { tool_name: "Write" }, { tool_name: "Bash" }] };
+  for (const [agent, prompt, yolo, status, says] of [
+    ["claude", result({}), false, "ok", /^I could not write it$/],
+    ["claude", result(denials), false, "denied", /Write、Bash.*I could not write it/],
+    ["claude", result(denials), true, "ok", /^I could not/],
+    ["claude", result({ is_error: true, result: "API Error" }), true, "error", /^API Error$/],
+    ["opencode", "! permission requested: edit (a.txt); auto-rejecting", false, "denied", /edit \(a\.txt\)/],
+  ]) {
+    const { id } = await b.save(prompt, { agent, yolo, sessionMode: "ephemeral" });
+    const res = await b.req("/jobs/run", { id, wait: true });
+    assert.equal(res.status, status, `${agent} ${prompt}`);
+    assert.match(res.record.summary, says);
+  }
+});
+
+test("SR19: a failed run gives one notice, a task that goes on failing does not flood, and one that was stopped is silent", { skip: NO_SH }, async (t) => {
+  clock(t, "2027-03-01T08:59:00");
+  const b = box(t);
+  await b.open();
+  fs.rmSync(NOTICES, { force: true });
+  const waiting = () => fs.readdirSync(b.file("notices"));
+  const { id } = await b.save("echo secret; exit 3", { name: "Nightly", schedule: { mode: "interval", everyMinutes: 1, daysOfWeek: [0, 1, 2, 3, 4, 5, 6] } });
+  for (let m = 0; m < 20; m++) await b.tickAt(`2027-03-01T09:${String(m).padStart(2, "0")}:05`);
+  assert.ok((await b.runs(id)).length > 3, "it ran and failed again and again");
+  await until("the system shows it", () => notices().length);
+  await sleep(600);
+  assert.equal(notices().length, 1, notices().join("\n"));
+  assert.match(notices()[0], /失败：Nightly/);
+  assert.ok(!notices()[0].includes("secret"), "what the task wrote is not for a lock screen");
+  assert.deepEqual(waiting(), []);
+  await b.tickAt("2027-03-01T16:00:05");
+  await until("still failing hours later, it says so again", () => notices().length === 2);
+  await b.req("/jobs/run", { id, wait: true });
+  await until("a run started by hand always answers", () => notices().length === 3);
+
+  // The open window has taken it.
+  await b.req("/jobs/run", { id, wait: true });
+  const [name] = waiting();
+  const notice = JSON.parse(b.text(`notices/${name}`));
+  assert.deepEqual([notice.title, notice.body], ["定时任务失败：Nightly", "secret"]);
+  assert.match(fs.readFileSync(notice.output, "utf8"), /secret/);
+  fs.unlinkSync(b.file(`notices/${name}`));
+  await b.req("/jobs/run", { id: (await b.save("true")).id, wait: true });
+  const { id: long } = await b.save("touch began; sleep 30");
+  await b.req("/jobs/run", { id: long });
+  await until("it runs", () => fs.existsSync(b.file("began")));
+  await b.req("/jobs/stop", { id: long });
+  await b.idle(long);
+  await sleep(600);
+  assert.equal(notices().length, 3, "taken by the window, a success, stopped by hand: nothing to say");
+
+  // The daemon went away before anyone saw it: the next one passes it on.
+  await b.req("/jobs/run", { id, wait: true });
+  fs.renameSync(b.file(`notices/${waiting()[0]}`), b.file("kept"));
+  await b.daemon.close();
+  await sleep(400);
+  fs.renameSync(b.file("kept"), b.file("notices/1.json"));
+  await b.open();
+  await until("it is not lost", () => notices().length === 4);
+});
+
+test("SR20: all a run wrote is in a file for this user only, within limits, and goes and comes back with its task", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  const { id } = await b.save("i=0; while [ $i -lt 60 ]; do echo \"line $i\"; i=$((i+1)); done; echo 警告 >&2; exit 2");
+  await b.req("/jobs/run", { id, wait: true });
+  const [{ output }] = await b.runs(id);
+  const text = fs.readFileSync(output, "utf8");
+  for (let i = 0; i < 60; i++) assert.ok(text.includes(`line ${i}\n`));
+  assert.ok(text.includes("警告"));
+  assert.equal(fs.statSync(output).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(path.dirname(output)).mode & 0o777, 0o700);
+
+  const files = () => { try { return fs.readdirSync(path.dirname(output)); } catch { return []; } };
+  const { id: loud } = await b.save("echo first; yes 汉字汉字汉字汉字汉字 | head -c 6000000; echo; echo last");
+  await b.req("/jobs/run", { id: loud, wait: true });
+  const big = fs.readFileSync((await b.runs(loud))[0].output);
+  assert.ok(big.length <= 1024 * 1024 && big.length > 900000, String(big.length));
+  assert.ok(big.includes("first") && big.includes("last") && big.includes("中间省略"));
+
+  for (let i = 0; i < 33; i++) fs.writeFileSync(path.join(path.dirname(output), `2020-01-01 00.00.${String(i).padStart(2, "0")}-aa.txt`), "old");
+  await b.save("echo again", { id });
+  await b.req("/jobs/run", { id, wait: true });
+  assert.equal(files().length, 30);
+  assert.ok(files().includes(path.basename(output)), "the oldest went first");
+
+  const { deletedJob, trashedLog } = await b.req("/jobs/delete", { id });
+  assert.deepEqual(files(), []);
+  await b.req("/jobs/restore", { job: deletedJob, trashedLog });
+  assert.equal(files().length, 30);
+  assert.equal((await b.runs(id))[1].output, output);
+  await b.req("/jobs/delete", { id });
+  await b.daemon.close();
+  await b.open();
+  await until("nothing of a deleted task stays", () => !fs.readdirSync(b.file("trash")).some((n) => n.endsWith(".outputs")));
 });
 
 // The panel's code runs whole, on elements that only keep their texts, with the real shell behind `exec`.
 const ui = globalThis.__sched = { props: {}, exec: (cmd, args) => new Promise((r) => execFile(cmd, args, (e, stdout, stderr) => r({ code: e ? 1 : 0, stdout, stderr }))) };
 const stubs = {
-  kit: `const el = () => new Proxy({ texts: [] }, { get: (o, k, me) => k in o ? o[k] : (...a) => {
+  kit: `const el = () => new Proxy({ texts: [], clicks: {} }, { get: (o, k, me) => k in o ? o[k] : (...a) => {
       if (k === "when") return a[0] ? a[1](me) : me;
-      if (k === "child") o.texts.push(...(typeof a[0] === "string" ? [a[0]] : a[0]?.texts ?? []));
+      if (k === "id") o.name = a[0];
+      if (k === "on_click" || k === "on_item_click") o.clicks[o.name] = a[0];
+      for (const c of k === "child" ? [a[0]] : k === "children" ? a[0] : []) {
+        o.texts.push(...(typeof c === "string" ? [c] : c?.texts ?? []));
+        Object.assign(o.clicks, c?.clicks);
+      }
       return me;
     } });
-    class Field { value() { return ""; } set_value() {} on() {} release() {} }
+    class Field { v = ""; value() { return this.v; } set_value(v) { this.v = String(v); } on() {} focus() {} release() {} }
     export class View {}
-    export const div = el, svg = el, v_flex = el, h_flex = el, v_virtual_list = el, Input = { new: el }, Textarea = Input, Scrollbar = { vertical: el };
+    export const v_virtual_list = (name, n, _h, _key, rows) => { const e = el(); e.name = name; rows({ start: 0, end: n }).forEach((r) => e.child(r)); return e; };
+    export const div = el, svg = el, v_flex = el, h_flex = el, Input = { new: el }, Textarea = Input, Scrollbar = { vertical: el };
     export const InputState = { new: () => new Field() }, TextareaState = InputState, VirtualListScrollHandle = InputState, ScrollHandle = InputState;`,
   herdr: `const ui = globalThis.__sched, none = () => null, list = () => [];
     export const appHome = () => ui.appHome, home = () => ${JSON.stringify(HOME)}, checking = () => false, settings = () => ({}), props = () => ui.props;
-    export const window = () => ({ platform: "macos", visible: true }), theme = () => new Proxy({}, { get: () => "#112233" });
-    export const focused = none, shared = none, setShared = none, notify = none, openOverlay = none, closeOverlay = none, run = none, panes = list, spaces = list, terminals = list, keys = list;
+    export const window = () => ({ platform: "macos", visible: ui.visible ?? true }), theme = () => new Proxy({}, { get: () => "#112233" });
+    export const notify = (n) => { ui.notes?.push(n); }, run = (...a) => { ui.ran?.push(a); }, setShared = (k, v) => { (ui.shared ??= {})[k] = v; }, shared = (k) => ui.shared?.[k] ?? null;
+    export const watchFolder = () => { let end; const p = new Promise((r) => { end = r; }); ui.folderChanged = end; p.cancel = () => end([]); return p; };
+    export const focused = none, openOverlay = none, closeOverlay = none, panes = list, spaces = list, terminals = list, keys = list;
     export const nextCommand = () => new Promise(() => {}), exec = (...a) => ui.exec(...a), hc = none, readTextFile = none;`,
 };
 const code = (js) => ({ url: `data:text/javascript,${encodeURIComponent(js)}`, shortCircuit: true });
@@ -441,7 +664,7 @@ async function mount(t, props) {
   ui.props = props;
   view.init(props, cx);
   t.after(() => view.close());
-  return { view, texts: () => view.render(cx).texts, tick: () => timers.forEach((fn) => fn()) };
+  return { view, cx, click: (id, ...a) => view.render(cx).clicks[id](...a, cx), texts: () => view.render(cx).texts, tick: () => timers.forEach((fn) => fn()) };
 }
 
 test("SR12: saved tasks run although nobody opened the panel, and nothing is started without one", { skip: NO_SH }, async (t) => {
@@ -493,6 +716,103 @@ test("SR13: the panel says when saved tasks will not run by themselves", async (
   assert.equal(hint(), true);
   view.launchAgent = { supported: true, installed: true, loaded: true };
   assert.equal(hint(), false);
+});
+
+// The panel against a daemon in this process.
+async function panel(t, b) {
+  ui.appHome = fs.mkdtempSync(path.join(os.tmpdir(), "sched-panel-"));
+  fs.mkdirSync(path.join(ui.appHome, "data"));
+  fs.symlinkSync(b.dir, path.join(ui.appHome, "data/scheduler"));
+  t.after(() => fs.rmSync(ui.appHome, { recursive: true, force: true }));
+  Object.assign(ui, { notes: [], ran: [], shared: {}, visible: true });
+  const p = await mount(t, { standalone: true });
+  const saved = async () => { const n = ui.notes.length; p.view.saveDraft(p.cx); await until("the save answers", () => ui.notes.length > n && !p.view.saving); return ui.notes.at(-1); };
+  return { ...p, saved, list: async () => (await b.req("/jobs")).jobs };
+}
+
+test("SR21: the form starts without skipped permissions, says what that means, and keeps what a stored task has", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  fs.writeFileSync(b.file("jobs.json"), JSON.stringify({ v: 1, jobs: [{ id: "old", name: "old", agent: "claude", prompt: "x", schedule: never, timeoutSec: 45 }] }));
+  await b.open();
+  const { view, cx, texts, click, saved, list } = await panel(t, b);
+  const field = (f, v) => view[f].set_value(v);
+  const byName = async (name) => (await list()).find((j) => j.name === name);
+
+  view.openNewEditor(cx);
+  assert.ok(texts().includes("自动放行权限: 关") && texts().some((x) => x.includes("权限不足")));
+  field("edName", "new"); field("edPrompt", "do it"); field("edTimeout", "90"); field("edGrace", "0");
+  click("sc-ov-queue", {});
+  assert.equal((await saved()).title, "已保存定时任务");
+  const { yolo, timeoutSec, overlapPolicy, missedRunGraceMinutes } = await byName("new");
+  assert.deepEqual([yolo, timeoutSec, overlapPolicy, missedRunGraceMinutes], [false, 5400, "queue", 0]);
+
+  view.openEditJob(await byName("old"), cx);
+  assert.ok(texts().includes("自动放行权限: 开"));
+  field("edTimeout", "ten");
+  assert.equal((await saved()).title, "时间填得不对");
+  assert.equal(view.edTimeout.value(), "ten", "nothing typed is lost");
+  field("edTimeout", "");
+  assert.equal((await saved()).title, "已保存定时任务");
+  assert.deepEqual([(await byName("old")).yolo, (await byName("old")).timeoutSec], [true, 600]);
+
+  // Where the setting does nothing it is not offered.
+  view.openNewEditor(cx);
+  click("sc-ag-shell", {});
+  assert.ok(!texts().some((x) => x.startsWith("自动放行权限")) && texts().some((x) => x.includes("没有权限开关")));
+  // A text kept by a version with fewer fields.
+  view.openKeptDraft({ draft: { ...view.draft }, values: view.formFields().slice(0, -2).map(() => "kept") }, cx);
+  assert.deepEqual([view.edPrompt.value(), view.edTimeout.value()], ["kept", ""]);
+  view.endForm();
+});
+
+test("SR22: a click on a run opens all it wrote, and the panel opens on the task that failed", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  const { id } = await b.save("echo why; exit 1", { name: "broken" });
+  await b.req("/jobs/run", { id, wait: true });
+  await b.save("true", { name: "newer" });
+  const { view, cx, click, texts } = await panel(t, b);
+  await until("the runs are there", () => { texts(); view.refresh(cx, { silent: true }); return view.runs.length; });
+  assert.equal(view.selectedId, id);
+  assert.ok(texts().includes("● 失败"));
+  click("sc-runs-vlist", `${view.runs[0].ts}-0`);
+  assert.equal(ui.ran.at(-1)[1].mod, "file-editor");
+  assert.match(fs.readFileSync(ui.shared["herdr.fileOpenQueue"][0].path, "utf8"), /why/);
+});
+
+test("SR23: the open window shows a notice and takes it from the daemon; a hidden one leaves it", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  await panel(t, b);
+  const service = await mount(t, { service: true });
+  await until("it watches", () => ui.folderChanged);
+  const left = () => fs.readdirSync(b.file("notices")).length;
+  const post = (name) => { fs.writeFileSync(b.file(`notices/${name}.json`), JSON.stringify({ title: name, body: "why" })); ui.folderChanged([]); };
+  post("seen");
+  await until("it is taken", () => !left());
+  assert.deepEqual(ui.notes.map((n) => [n.title, n.level, n.action.name]), [["seen", "error", "tabs-names.open-scheduler-tab"]]);
+  ui.visible = false;
+  post("away");
+  await sleep(300);
+  assert.deepEqual([left(), ui.notes.length], [1, 1]);
+  service.view.close();
+});
+
+const PWSH = process.platform !== "win32" && spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"]).status === 0;
+test("SR24: Windows shows a notice through PowerShell, whatever is in its title", { skip: !PWSH && "needs a PowerShell without Windows' own classes" }, () => {
+  // Classes with the names of Windows' own, which only Windows has, keep what they are given.
+  const fake = `Add-Type 'namespace Windows.UI.Notifications { using System; using System.Xml;
+    public enum ToastTemplateType { ToastText02 }
+    public class ToastNotification { public XmlDocument X; public ToastNotification(XmlDocument x) { X = x; } }
+    public class Notifier { public void Show(ToastNotification n) { foreach (XmlNode t in n.X.GetElementsByTagName("text")) Console.WriteLine(t.InnerText); } }
+    public class ToastNotificationManager {
+      public static XmlDocument GetTemplateContent(ToastTemplateType t) { var x = new XmlDocument(); x.LoadXml("<t><text/><text/></t>"); return x; }
+      public static Notifier CreateToastNotifier(string id) { Console.WriteLine(id); return new Notifier(); } } }' -ReferencedAssemblies System.Xml.ReaderWriter,System.Console; `;
+  const title = "失败：it's ’quoted’ \"$(whoami)\" `x` <b>&; exit", [bin, args] = systemNotice(title, "看一看", "win32");
+  assert.equal(bin, "powershell.exe");
+  const script = args.at(-1).replace("ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]", "ToastNotificationManager]");
+  const r = spawnSync("pwsh", [...args.slice(0, -1), `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${fake}${script}`], { encoding: "utf8" });
+  assert.deepEqual(r.stdout.trim().split(/\r?\n/), ["{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe", title, "看一看"], r.stderr);
 });
 
 test("SR14: an update replaces the running daemon, or it would keep the old code until the next reboot", () => {

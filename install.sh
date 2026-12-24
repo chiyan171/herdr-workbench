@@ -14,6 +14,7 @@ INSTALL_DEPS=0
 DRY_RUN=0
 SKIP_TESTS=0
 APPLY_UI_PRESET=0
+AGENT_GUIDE="refresh"
 ACTION="install"
 
 while [ $# -gt 0 ]; do
@@ -22,6 +23,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1 ;;
     --skip-tests) SKIP_TESTS=1 ;;
     --apply-ui-preset) APPLY_UI_PRESET=1 ;;
+    --agent-guide) AGENT_GUIDE="on" ;;
     --rollback) ACTION="rollback" ;;
     --uninstall) ACTION="uninstall" ;;
     --doctor) ACTION="doctor" ;;
@@ -40,6 +42,7 @@ Usage:
 Options:
   --install-deps     Install Homebrew runtime dependencies (node, ripgrep, poppler, imagemagick, gh, glab, terminal-browser, libreoffice, hopback, and google-chrome when no Chromium browser is installed)
   --apply-ui-preset  Opt-in to apply the workbench light-theme/zoom UI preset to settings.json (default: preserve user settings)
+  --agent-guide      Opt-in to add a skill for Claude Code, Codex and OpenCode (helpers, showing pages, schedules) and two hc roles to your home; files of yours with the same name stay (default: off; Power Tools Settings turns it on and off)
   --dry-run          Validate source & print planned actions without modifying target
   --skip-tests       Skip running the property & contract test suites after install
   --doctor           Run environment & capability health check (scripts/doctor.mjs)
@@ -193,6 +196,7 @@ if [ "$ACTION" = "uninstall" ]; then
   pkill -f "$TARGET/mods/docview/docview-daemon.mjs" 2>/dev/null || true
   pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
   "$NODE_BIN" "$INSTALL_LIB" uninstall --target "$TARGET" --overlay "$OVERLAY_DIR" --lock-pid "$LOCK_OWNER_PID"
+  "$NODE_BIN" "$OVERLAY_DIR/mods/powertools-settings/agent-guide.mjs" off "$TARGET"
   exit 0
 fi
 
@@ -265,6 +269,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
   FILE_COUNT="$(find "$OVERLAY_DIR" -type f | wc -l | tr -d ' ')"
   echo "[dry-run] Would snapshot existing configs to $TARGET/data/herdr-recovery/generations/<ts>/"
   echo "[dry-run] Would install $MOD_COUNT mods + layout ($FILE_COUNT files) and non-destructively merge settings.json & keys.json into $TARGET"
+  if [ "$AGENT_GUIDE" = "on" ]; then
+    echo "[dry-run] Would add ~/.claude/skills/herdr-workbench, ~/.agents/skills/herdr-workbench and the hc roles reviewer and implementer, unless they exist"
+  fi
   if [ -n "$TB_BIN" ]; then
     echo "[dry-run] terminal-browser detected ($TB_BIN) -> default Web/HTML mode: builtin"
   else
@@ -395,6 +402,12 @@ if [ -f "$TARGET/mods/docview/native/herdr-loconvert.c" ]; then
 fi
 
 "$NODE_BIN" "$INSTALL_LIB" commit-install --target "$TARGET" --gen-id "$SNAP_GEN_ID" --lock-pid "$LOCK_OWNER_PID" >/dev/null
+
+if GUIDE_OUT="$("$NODE_BIN" "$TARGET/mods/powertools-settings/agent-guide.mjs" "$AGENT_GUIDE" "$TARGET" 2>&1)"; then
+  [ "$AGENT_GUIDE" = "refresh" ] || echo "==> Guide for agents: $GUIDE_OUT"
+else
+  echo "==> The guide for agents was not updated: $GUIDE_OUT" >&2
+fi
 
 # Reconcile stale background daemons scoped strictly to $TARGET (never affects parallel test daemons)
 if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
