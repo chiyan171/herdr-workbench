@@ -7,6 +7,7 @@ Small tools around running agents: prompts that wait until an agent is free, sav
 - `agent-queue` holds prompts per terminal and sends them in order when the agent is idle.
 - `agent-profiles` starts an agent with saved arguments and environment.
 - `agent-handoff` packs the terminal's text and the Git state for another agent.
+- `agent-worktree` makes a worktree of a branch or a pull request, its space, and starts an agent there.
 - `agent-compact` sends the agent its compact command.
 - `agent-unread` marks an idle agent as not read yet.
 - `agent-usage` shows tokens and limits by project and model.
@@ -32,6 +33,7 @@ Preconditions:
 - **Compact with a draft.** `node $V agent`, `node $V type "half draft"`, `node $V key cmd-alt-k`. `$L` shows no new `got`, and the draft is still there.
 - **Handoff preview.** `node $V do agent-orchestrator.handoff`, `node $V shot handoff`. The preview holds the folder, the branch and the terminal's last lines, those of the terminal and not of the space on the screen: with an agent `box/t1` in the remote repo and `demo` on the screen, `node $V do tab.new '{"mod":"agent-orchestrator","props":{"mode":"handoff","terminal":"box/t1"}}'` shows the remote branch.
 - **Send a handoff.** **Not driven yet.** Click `立即交接`.
+- **New worktree.** `node $V do agent-orchestrator.worktree-create`, `node $V shot wt`. The button needs a click: **Not driven yet.** Its function was driven from a patched test home, here and for `box` with `demo` on the screen: `node $V ls` shows the space under that machine and `node $V hc ls` the agent in the worktree's folder. From a pull request the dialog names the remote and the repository; one that is not origin's gets the branch `pr-<n>-<remote>`.
 - **Profiles.** `node $V do agent-orchestrator.profiles`, `node $V shot profiles`. Making and editing one: **Not driven yet.**
 - **Damaged files.** Cut the last 20 characters off `$Q` or `profiles.json` beside it, `node $V restart`, open the queue or the profiles. Red text names `<file>.damaged-<time>`, which holds the damaged text. Put a good file back under the old name and restart: everything is there again.
 - **Unread.** `node $V agent`, wait 3 s, `node $V do mark-agents-unread.toggle`, `node $V restart`, `node $V shot unread`. The agent is still under `Done`.

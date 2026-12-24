@@ -33,7 +33,7 @@ import { bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, o
 import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
 import {
   buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
-  evaluateWorktreeCleanup, parseWorktreeInspectOutput,
+  evaluateWorktreeCleanup, parseWorktreeInspectOutput, remoteIsRepo,
 } from "./worktree-core.js";
 import { losesMore, lossCount, lossList, worktreeLoss } from "./worktree-loss.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -244,6 +244,7 @@ export default class AgentOrchestrator extends View {
     this.handoffTail = "";
     this.wtSourceKind = p.prNumber ? "pr" : "branch"; // "branch" | "pr"
     this.wtForgeKind = p.forgeKind || "github";
+    this.wtRemote = p.prRemote || "origin";
     this.wtProfileId = p.profileId ?? this.profilesStore.defaultId ?? "";
     this.wtStartAgent = true;
     this.wtInspect = null;
@@ -1036,7 +1037,7 @@ export default class AgentOrchestrator extends View {
       if (!argv) return;
       const before = new Set((terminals() ?? []).map((t) => String(t.address ?? t.id ?? "")));
       cx.write_to_clipboard(prompt);
-      run("tab.new", { space: place.space, folder: place.folder || undefined, name: `Handoff · ${prof.name}`, argv });
+      run("tab.new", { ...(place.space && { space: place.space }), ...(place.folder && { folder: place.folder }), name: `Handoff · ${prof.name}`, argv });
       this.busy = true;
       this.statusMsg = `正在启动 ${prof.name} 并排队投递上下文…`;
       cx.notify();
@@ -1114,17 +1115,22 @@ export default class AgentOrchestrator extends View {
     });
   }
 
+  /** The folder and the machine a worktree dialog was opened for. null is this computer, also with another machine's space on the screen. */
+  repoPlace() {
+    const ctx = activeContext();
+    return { folder: this.p.folder || ctx.folder, on: this.p.on !== undefined ? this.p.on : ctx.on };
+  }
+
   // ---- Dialog Actions: Worktree Create
 
   createWorktree(cx) {
     const rawInput = this.inWtBranch.value().trim();
-    const repoRoot = this.p.folder || activeContext().folder;
-    const on = this.p.on ?? activeContext().on;
+    const { folder: repoRoot, on } = this.repoPlace();
     if (!rawInput || !repoRoot || this.busy) return;
     let wtPath, branchName, prSpec = null;
     try {
       if (this.wtSourceKind === "pr") {
-        prSpec = buildPrRefspec(rawInput, this.wtForgeKind);
+        prSpec = buildPrRefspec(rawInput, this.wtForgeKind, this.wtRemote);
         branchName = prSpec.localBranch;
         wtPath = computeWorktreePath(repoRoot, branchName, this.inWtBase.value());
       } else {
@@ -1145,7 +1151,11 @@ export default class AgentOrchestrator extends View {
       try {
         const git = (args) => exec("git", ["--no-optional-locks", ...args], { cwd: repoRoot, on, timeout: 30000 });
         if (prSpec) {
-          const ft = await git(["fetch", "origin", prSpec.refspec]);
+          if (this.p.prRepo) {
+            const url = await git(["remote", "get-url", "--", this.wtRemote]);
+            if (!remoteIsRepo(url.stdout, this.p.prRepo)) throw new Error(`远端 ${this.wtRemote} 已经不是 ${this.p.prRepo}，请刷新 Git 面板后再打开`);
+          }
+          const ft = await git(["fetch", "--", this.wtRemote, prSpec.refspec]);
           if (ft.code !== 0) throw new Error((ft.stderr || ft.stdout || "git fetch PR/MR failed").trim());
           const add = await git(["worktree", "add", wtPath, prSpec.localBranch]);
           if (add.code !== 0) throw new Error((add.stderr || add.stdout || "git worktree add failed").trim());
@@ -1158,7 +1168,7 @@ export default class AgentOrchestrator extends View {
           if (add.code !== 0) throw new Error((add.stderr || add.stdout || "git worktree add failed").trim());
         }
         const beforeIds = new Set((spaces() ?? []).map((s) => s.id));
-        run("space.new", { folder: wtPath, on: on ?? undefined, name: branchName });
+        run("space.new", { folder: wtPath, machine: on ?? "", name: branchName });
         if (this.wtStartAgent) {
           const prof = resolvePickerProfiles(this.profilesStore, this.wtProfileId).activeProfile;
           const targetPlat = resolveTargetPlatform({ on, folder: wtPath || repoRoot, appPlatform: app()?.platform });
@@ -1170,7 +1180,8 @@ export default class AgentOrchestrator extends View {
               newSp = (spaces() ?? []).find((s) => !beforeIds.has(s.id) && s.folder === wtPath);
               if (newSp) break;
             }
-            if (newSp) run("tab.new", { space: newSp.id, name: prof.name, argv });
+            if (newSp) run("tab.new", { space: newSp.id, folder: wtPath, name: prof.name, argv });
+            else notify({ title: "Agent 没有启动", body: `没等到新的 Space ${branchName}，请在里面手动启动`, level: "warning" });
           }
         }
         notify({ title: "已创建隔离 Worktree Space", body: `${branchName} · ${wtPath}`, level: "success", timeout: 2800 });
@@ -1187,8 +1198,7 @@ export default class AgentOrchestrator extends View {
   // ---- Dialog Actions: Worktree Close & Cleanup
 
   loadWorktreeInspect(cx) {
-    const wtPath = this.p.folder || activeContext().folder;
-    const on = this.p.on ?? activeContext().on;
+    const { folder: wtPath, on } = this.repoPlace();
     if (!wtPath) return;
     this.busy = true;
     this.error = null;
@@ -1272,7 +1282,7 @@ export default class AgentOrchestrator extends View {
       cx.notify();
       return;
     }
-    const on = this.p.on ?? activeContext().on;
+    const { on } = this.repoPlace();
     this.busy = true;
     this.error = null;
     cx.notify();
@@ -1460,12 +1470,12 @@ export default class AgentOrchestrator extends View {
   }
 
   renderWorktreeCreate(t, cx) {
-    const repoRoot = this.p.folder || activeContext().folder;
+    const { folder: repoRoot, on } = this.repoPlace();
     const raw = this.inWtBranch.value().trim();
     let previewPath = "";
     try {
       if (raw) {
-        const slug = this.wtSourceKind === "pr" ? buildPrRefspec(raw, this.wtForgeKind).localBranch : raw;
+        const slug = this.wtSourceKind === "pr" ? buildPrRefspec(raw, this.wtForgeKind, this.wtRemote).localBranch : raw;
         previewPath = computeWorktreePath(repoRoot, slug, this.inWtBase.value());
       }
     } catch {}
@@ -1473,7 +1483,7 @@ export default class AgentOrchestrator extends View {
     return v_flex().flex_1().min_h(0).justify_between().gap(8)
       .child(v_flex().flex_none().gap(8)
         .child(div().flex_none().font_semibold().text_size(14.5).child("新建隔离 Worktree Space"))
-        .child(div().flex_none().text_size(11).text_color(t.dim).truncate().child(`主仓库: ${repoRoot}${this.p.on ? ` (${this.p.on})` : ""}`))
+        .child(div().flex_none().text_size(11).text_color(t.dim).truncate().child(`主仓库: ${repoRoot}${on ? ` (${on})` : ""}`))
         .child(h_flex().flex_none().gap(6).items_center()
           .child(div().text_size(11).text_color(t.dim).child("来源:"))
           .child(pill("ao-wt-branch", "分支 (新建/已有)", t, this.wtSourceKind === "branch", (_e, cx) => { this.wtSourceKind = "branch"; cx.notify(); }))
@@ -1482,7 +1492,7 @@ export default class AgentOrchestrator extends View {
             .child(pill("ao-wt-gh", "GitHub PR", t, this.wtForgeKind === "github", (_e, cx) => { this.wtForgeKind = "github"; cx.notify(); }))
             .child(pill("ao-wt-gl", "GitLab MR", t, this.wtForgeKind === "gitlab", (_e, cx) => { this.wtForgeKind = "gitlab"; cx.notify(); }))))
         .child(v_flex().flex_none().gap(3)
-          .child(div().flex_none().text_size(11).text_color(t.dim).child(this.wtSourceKind === "pr" ? "PR / MR 编号（纯 Git fetch，本机与 SSH 通用）" : "分支名称"))
+          .child(div().flex_none().text_size(11).text_color(t.dim).child(this.wtSourceKind === "pr" ? `PR / MR 编号（从远端 ${this.wtRemote}${this.p.prRepo ? ` · ${this.p.prRepo}` : ""} 拉取）` : "分支名称"))
           .child(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input)
             .child(Input.new(this.inWtBranch).flex_1().min_w(0).text_size(12.5))))
         .child(v_flex().flex_none().gap(3)

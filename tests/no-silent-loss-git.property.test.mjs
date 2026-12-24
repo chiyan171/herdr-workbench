@@ -457,6 +457,27 @@ test("NLG9: a typed pull request and a comment stay until they are sent", async 
   } finally { W.exec = null; }
 });
 
+test("a pull request opens in a worktree from the remote its own repository is, and not at all when there is none", async () => {
+  const r = repo();
+  r.git("remote", "add", "origin", "https://github.com/me/r.git");
+  r.git("remote", "add", "upstream", "https://github.com/org/r.git");
+  const p = await panel(r.root), f = p.ghForge;
+  W.exec = async (cmd, args, opts) => (cmd === "git" ? W.run(cmd, args, opts) : { code: 0, stdout: "[]", stderr: "" });
+  try {
+    p.render(cx); await settle(); // the first draw reads the remotes
+    const ctx = { root: r.root, on: null, branch: "main", remotes: p.forgeRemotes, onGitChanged() {} };
+    f.render(W.theme, ctx, true, cx); await settle();
+    for (const [of, remote] of [["org/r", "upstream"], ["me/r", "origin"], ["stranger/r", null]]) {
+      f.items = [{ key: "github:7", provider: "github", number: 7, refLabel: "#7", title: "PR", state: "open", author: "a", repo: of, sourceBranch: "x", targetBranch: "main", updatedAt: "2026-01-01T00:00:00Z" }];
+      f.selectedKey = "github:7"; f.detail = { ...f.items[0], body: "", files: [], discussions: [] };
+      W.shared["agent-orchestrator.open"] = null;
+      await click(f.render(W.theme, ctx, true, cx), "fg-wt-github:7");
+      const asked = W.shared["agent-orchestrator.open"];
+      assert.deepEqual(asked && [asked.mode, asked.folder, asked.on, asked.prNumber, asked.prRemote, asked.prRepo], remote && ["worktree-create", r.root, null, 7, remote, of], of);
+    }
+  } finally { W.exec = null; W.shared["agent-orchestrator.open"] = null; }
+});
+
 // `hc` as Herdr has it: with --if it types only while the program reports that status. A shell reports none, but one that
 // an agent was started from inside another shell keeps the agent's. W.real says what runs in each terminal.
 const hcFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "no-loss-hc-")), "hc");

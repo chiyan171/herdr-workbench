@@ -42,11 +42,16 @@ const kit = `
   export const v_virtual_list = (id, n, _h, _key, rows) => { const e = el("list"); e.kids.push(...rows({ start: 0, end: n })); return e; };`;
 const herdr = `
   import fs from "node:fs";
-  const W = globalThis.__aoLive;
+  const W = globalThis.__aoLive, ARGS = { "space.new": ["name", "folder", "tab", "argv", "task", "machine", "focus"], "tab.new": ["name", "space", "folder", "argv", "task", "mod", "props", "focus"] };
   export const appHome = () => W.appHome, home = () => ${JSON.stringify(homeDir)}, checking = () => false, keys = () => [], theme = () => new Proxy({}, { get: () => "#112233" });
   export const window = () => ({ platform: W.platform, visible: true }), terminals = () => W.terminals(), machines = () => W.machines, panes = () => W.panes, spaces = () => W.spaces, focused = () => null, props = () => W.props;
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
-  export const notify = (n) => { W.notes.push(n); }, run = (...a) => { W.runs.push([...a, W.closed.length]); }, openOverlay = (o) => { W.opened.push(o); }, closeOverlay = (id) => { W.closed.push(id); };
+  export const notify = (n) => { W.notes.push(n); }, run = (name, args) => {
+    // Herdr refuses a name it does not know, also one without a value.
+    const extra = Object.keys(args ?? {}).filter((k) => ARGS[name] && !ARGS[name].includes(k));
+    if (extra.length) throw new Error(name + ": unknown argument(s): " + extra);
+    W.runs.push([name, args, W.closed.length]);
+  }, openOverlay = (o) => { W.opened.push(o); }, closeOverlay = (id) => { W.closed.push(id); };
   export const nextCommand = () => new Promise(() => {});
   export const exec = (...a) => W.exec(...a), hc = (args) => W.exec("hc", args);
   export const readTextFile = async (p) => fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
@@ -421,6 +426,61 @@ test("Launch Profiles: arguments are the same after any number of edits and save
   drawn(dialog).click("ao-pf-run-p");
   assert.deepEqual(W.runs.at(-1)[1].argv, ["claude", ...args, "--note", "two words", ""]);
   assert.ok(drawn(dialog).text.includes("claude --append-system-prompt 'answer in Chinese, be brief' ''"), "the list shows where an argument ends");
+});
+
+test("Worktree of a pull request: the commit is the one of its own repository, and the space is on the machine the dialog was opened for", async () => {
+  const base = fs.mkdtempSync(path.join(fs.realpathSync(root), "pr ")), main = path.join(base, "app");
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  git(base, "init", "-q", "-b", "main", main); git(main, "commit", "-q", "--allow-empty", "-m", "base");
+  // My fork is origin and the project is upstream. Both have a #42.
+  for (const [remote, owner] of [["origin", "me"], ["upstream", "org"]]) {
+    const bare = path.join(base, owner, "app.git");
+    git(base, "init", "-q", "--bare", bare); git(main, "remote", "add", remote, bare);
+    git(main, "commit", "-q", "--allow-empty", "-m", `42 of ${owner}`); git(main, "push", "-q", remote, "HEAD:refs/pull/42/head"); git(main, "reset", "-q", "--hard", "HEAD~1");
+  }
+  // Another machine's space is on the screen, and a new space shows up as Herdr makes it.
+  W.spaces = [{ id: "far", active: true, folder: "/srv/far", machine: "box", tabs: [] }];
+  const at = async (props) => {
+    W.runs = []; W.notes = [];
+    const seen = [], { exec } = W;
+    W.exec = (cmd, args, opts) => { seen.push(opts.on ?? null); return exec(cmd, args, opts); };
+    const view = open({ mode: "worktree-create", overlay: "o1", folder: main, on: null, prNumber: 42, forgeKind: "github", ...props });
+    const says = drawn(view).text;
+    drawn(view).click("ao-wt-create-go");
+    await until(() => W.runs.length || view.error, "made");
+    const made = W.runs[0]?.[1];
+    if (made) W.spaces = [...W.spaces, { id: `new-${made.name}`, folder: made.folder, machine: made.machine || null, tabs: [] }];
+    await until(() => !view.busy, "done");
+    W.exec = exec;
+    return { says, made, tab: W.runs[1]?.[1], error: view.error, on: [...new Set(seen)], head: made && git(made.folder, "log", "-1", "--format=%s"), branch: made && git(made.folder, "branch", "--show-current") };
+  };
+  const theirs = await at({ prRemote: "upstream", prRepo: "org/app" });
+  assert.deepEqual([theirs.error, theirs.head, theirs.branch], [null, "42 of org", "pr-42-upstream"]);
+  assert.ok(theirs.says.includes("upstream · org/app"), "the dialog says where it comes from");
+  const mine = await at({ prRemote: "origin", prRepo: "ME/App" });
+  assert.deepEqual([mine.error, mine.head, mine.branch], [null, "42 of me", "pr-42"], "the same number in another repository is another branch and folder");
+  assert.notEqual(mine.made.folder, theirs.made.folder);
+  assert.deepEqual([mine.on, mine.made.machine], [[null], ""], "this computer, whatever machine is on the screen");
+  assert.deepEqual([mine.tab.space, mine.tab.folder], ["new-pr-42", mine.made.folder], "the agent starts in the worktree");
+
+  const box = await at({ on: "box", prNumber: undefined, branch: "feat/far" });
+  assert.deepEqual([box.error, box.on, box.made.machine], [null, ["box"], "box"]);
+
+  // The remote leads somewhere else since the pull request was listed.
+  git(main, "remote", "set-url", "upstream", path.join(base, "me", "app.git"));
+  const moved = await at({ prRemote: "upstream", prRepo: "org/app" });
+  assert.deepEqual([moved.made, W.runs, W.notes], [undefined, [], []]);
+  assert.match(moved.error, /upstream 已经不是 org\/app/);
+});
+
+test("Worktree: a clean-up asked for on this computer never runs on the machine whose space is on the screen", async () => {
+  W.spaces = [{ id: "far", active: true, folder: "/srv/far", machine: "box", tabs: [] }];
+  const real = W.exec, away = [];
+  W.exec = (cmd, args, opts) => { away.push(opts.on ?? null); return real(cmd, args, opts); };
+  const w = await worktree({ on: null });
+  await w.press("ao-wt-rm");
+  assert.equal(w.left().folder, false);
+  assert.deepEqual([...new Set(away)], [null]);
 });
 
 /** A repository with a worktree on the branch feat/x that has `own` commits only it has, and the dialog that cleans it up. */
