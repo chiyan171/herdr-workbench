@@ -82,6 +82,8 @@ async function ensureDaemon(sleepFn) {
   return bootPromise;
 }
 
+// For what must not happen twice when it is only slow: a send to an agent, a screenshot.
+const ONCE = { tries: 1, timeoutMs: 40000 };
 async function daemonReq(method, ep, payload, retry = true, sleepFn = null, { tries = 2, timeoutMs = 5000 } = {}) {
   const st = await ensureDaemon(sleepFn);
   const init = { method, headers: { "x-annotator-token": st.token } };
@@ -270,7 +272,7 @@ export default class BrowserAnnotator extends View {
   captureTab(tab, cx) {
     cx.spawn(async (cx) => {
       try {
-        const res = await daemonReq("POST", "/capture", { targetId: tab?.id || "" }, true, (ms) => cx.sleep(ms));
+        const res = await daemonReq("POST", "/capture", { targetId: tab?.id || "" }, false, (ms) => cx.sleep(ms), ONCE);
         notify({ title: "高清截图已保存", body: res.screenshotPath, level: "info", timeout: 3000 });
         cx.write_to_clipboard(res.screenshotPath);
       } catch (e) {
@@ -287,8 +289,7 @@ export default class BrowserAnnotator extends View {
     }
     cx.spawn(async (cx) => {
       try {
-        // Asked once: a send that is only slow would arrive twice.
-        await daemonReq("POST", "/resend", { id: rec.id, terminal: term }, false, (ms) => cx.sleep(ms), { tries: 1, timeoutMs: 40000 });
+        await daemonReq("POST", "/resend", { id: rec.id, terminal: term }, false, (ms) => cx.sleep(ms), ONCE);
         notify({ title: "已重新发送给 Agent", body: `目标终端: ${term}`, level: "info", timeout: 2200 });
       } catch (e) {
         notify({ title: "重发失败", body: String(e?.message ?? e), level: "error" });

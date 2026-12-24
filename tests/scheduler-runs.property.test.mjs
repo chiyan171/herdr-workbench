@@ -688,6 +688,42 @@ test("SR26: a program that takes its time to start is waited for, by the panel a
   assert.equal(JSON.parse(r.stdout || "{}").jobs?.[0].name, "nightly", r.stderr);
 });
 
+test("SR27: a request whose answer got lost is not sent again: one run, one task, one deletion", { skip: NO_SH }, async (t) => {
+  const b = box(t), app = path.join(b.dir, "app"), real = globalThis.fetch;
+  ui.appHome = app;
+  fs.mkdirSync(path.join(app, "data"), { recursive: true });
+  fs.symlinkSync(b.dir, path.join(app, "data/scheduler"));
+  await b.open();
+  const { id } = await b.save("sleep 1", { overlapPolicy: "queue" });
+  let lose = "", asked = 0;
+  globalThis.fetch = async (at, init) => {
+    const answer = await real(at, init);
+    if (new URL(at).pathname !== lose) return answer;
+    asked++; throw new TypeError("fetch failed");
+  };
+  t.after(() => { globalThis.fetch = real; delete ui.notes; });
+  const notes = ui.notes = [], { view, cx } = await mount(t, {});
+  const press = async (ep, act) => { lose = ep; asked = 0; notes.length = 0; act(); await until("the panel says it", () => notes.length); lose = ""; assert.equal(asked, 1, ep); assert.match(notes[0].body, /没有收到.*可能已经/); };
+  const job = (id) => view.jobs.find((j) => j.id === id);
+  await until("the task shows", () => job(id));
+
+  await press("/jobs/run", () => view.runOrStopJob(job(id), cx));
+  await b.idle(id); await sleep(300); await b.idle(id);
+  assert.equal((await b.runs(id)).length, 1);
+
+  view.openNewEditor(cx);
+  view.edName.set_value("only one"); view.edPrompt.set_value("true"); view.edCwd.set_value(b.dir);
+  await press("/jobs/save", () => view.saveDraft(cx));
+  assert.equal(view.draft?.id, null, "what was typed is still there");
+  view.saveDraft(cx);
+  await until("it is saved", () => !view.draft);
+  assert.equal((await b.req("/jobs")).jobs.filter((j) => j.name === "only one").length, 1);
+
+  view.confirmAction = { kind: "delete", job: job(id) };
+  await press("/jobs/delete", () => view.executeConfirmedAction(cx));
+  assert.equal(await b.job(id), undefined);
+});
+
 test("SR12: saved tasks run although nobody opened the panel, and nothing is started without one", { skip: NO_SH }, async (t) => {
   const layout = JSON.parse(fs.readFileSync(new URL("../overlay/layouts/herdr-powertools.json", import.meta.url), "utf8"));
   const block = layout.children.find((c) => c.id === "work").children.find((c) => c.content?.mod === "scheduler");

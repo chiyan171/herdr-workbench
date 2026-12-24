@@ -80,6 +80,21 @@ test("an old annotation goes back to the agent it went to, else to one in this s
   } finally { globalThis.fetch = real; }
 });
 
+test("a screenshot that takes long is taken once", async () => {
+  let asked = 0;
+  W.files.set("/app/data/browser-annotator/daemon.json", JSON.stringify({ v: 2, port: 1, token: "t" }));
+  const real = globalThis.fetch;
+  globalThis.fetch = async (at) => {
+    if (new URL(at).pathname === "/capture") { asked++; throw new Error("fetch timeout (5000ms)"); }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  try {
+    new BrowserAnnotator().captureTab({ id: "p1" }, cx);
+    await settled();
+    assert.deepEqual([asked, W.notes.at(-1).title], [1, "截图失败"]);
+  } finally { globalThis.fetch = real; }
+});
+
 globalThis[Symbol.for("herdr.toolBins.v1")] = new Map([["pdftotext", "pdftotext"], ["hc", "hc"]]);
 const terminal = (id, agent, more = {}) => ({ address: id, terminal: id, program: agent ? { name: "claude", agent: "claude" } : { name: "zsh" }, state: "live", status: "idle", title: id, ...more });
 const { default: FileEditor } = await import("../overlay/mods/file-editor/main.js");
