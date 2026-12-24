@@ -12,6 +12,21 @@ import { fileURLToPath } from "node:url";
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "sched-home-"));
 process.env.HOME = process.env.USERPROFILE = HOME;
 after(() => fs.rmSync(HOME, { recursive: true, force: true }));
+// Stands in for `hc`, with a file per terminal that says what `hc get` says. Like the real one it takes a text that begins
+// with "-" for an option unless "--" comes first. What is typed goes into <terminal>.typed.
+const HC = path.join(HOME, "hc");
+fs.mkdirSync(path.join(HOME, "bin"));
+fs.mkdirSync(HC);
+fs.writeFileSync(path.join(HOME, "bin/hc"), `#!/bin/sh
+cd '${HC}'; cmd=$1; shift
+case $cmd in
+get) cat "$1" ;;
+send)
+  [ "$1" = -- ] && shift || case "$2" in -*) echo "unexpected argument '$2' found" >&2; exit 2 ;; esac
+  printf '%s\\n' "$2" >> "$1.typed" ;;
+esac
+`, { mode: 0o755 });
+process.env.PATH = `${path.join(HOME, "bin")}${path.delimiter}${process.env.PATH}`;
 const DAEMON = fileURLToPath(new URL("../overlay/mods/scheduler/scheduler-daemon.mjs", import.meta.url));
 const { createSchedulerDaemon } = await import("../overlay/mods/scheduler/scheduler-daemon.mjs");
 
@@ -329,4 +344,19 @@ test("SR9: a list of running tasks that can't be read does not keep the daemon f
     const { id } = await b.save("true");
     assert.equal((await b.req("/jobs/run", { id, wait: true })).status, "ok", text);
   }
+});
+
+const AGENT = { state: "live", argv: ["claude"], pid: 7, foreground: { name: "claude", argv: ["claude"], pid: 7 }, reported: true, status: { app: "claude-code", state: "idle" } };
+const terminal = (addr, term) => fs.writeFileSync(path.join(HC, addr), JSON.stringify({ address: addr, ...term }));
+const typed = (addr) => { try { return fs.readFileSync(path.join(HC, `${addr}.typed`), "utf8"); } catch { return ""; } };
+const live = (b, prompt, more = {}) => b.save(prompt, { agent: "claude", sessionMode: "live-terminal", ...more });
+
+test("SR10: a prompt for a live terminal may begin with a dash", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  terminal("t1", AGENT);
+  const { id } = await live(b, "- check the PR\n--force it", { liveTerminal: "t1" });
+  const res = await b.req("/jobs/run", { id, wait: true });
+  assert.equal(res.status, "ok", res.record.summary);
+  assert.equal(typed("t1"), "- check the PR\n--force it\n");
 });

@@ -513,7 +513,7 @@ export async function createSchedulerDaemon({
           } else if (readActiveRestartLock(dataRoot, addr, Date.now())) {
             res = { code: 1, stdout: "", stderr: `Skipped live-terminal send: ${addr} entered restart`, timedOut: false, durationMs: 0 };
           } else {
-            res = await runCommand("hc", ["send", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 15000 });
+            res = await runCommand("hc", ["send", "--", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 15000 });
           }
         }
       } else {
