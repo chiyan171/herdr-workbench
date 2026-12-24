@@ -8,6 +8,7 @@ import { v_flex, h_flex, Textarea, TextareaState } from "gpui-base";
 import { appHome, closeOverlay, exec, home, keys, notify, panes, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
+import { rankAgentTargets } from "./agent-targets.js";
 import { findNodeBin, findToolBin } from "./platform-runtime.js";
 import { bindEscape, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -66,7 +67,7 @@ export default class ReviewNotes {
   rankedTargets() {
     const activeSpace = (spaces() ?? []).find((s) => s.active);
     const activeTab = activeSpace?.tabs?.find((tb) => tb.active);
-    return review.rankAgentTargets(terminals() ?? [], {
+    return rankAgentTargets(terminals() ?? [], {
       spaceId: activeSpace?.id ?? null,
       tabId: this.info.tab ?? activeTab?.id ?? null,
       cwd: this.info.root ?? "",
@@ -85,15 +86,16 @@ export default class ReviewNotes {
   checkNew(notes, cx) {
     const pending = notes.filter((n) => !this.checked.has(n.id) && !this.inflight.has(n.id));
     if (!pending.length) return;
-    // Non-branch modes (work/commit/compare/stash) do not need merge-base relocation.
-    if (this.info.source?.kind !== "branch") {
+    const kind = this.info.source?.kind;
+    // A commit, a comparison and a stash never change.
+    if (kind !== "branch" && kind !== "work") {
       for (const n of pending) this.checked.set(n.id, { line: n.anchor?.line ?? 1 });
       return;
     }
     for (const n of pending) this.inflight.add(n.id);
     cx.spawn(async (cx) => {
       await cx.sleep(0);
-      await this.verify(pending);
+      await (kind === "work" ? this.locate(pending) : this.verify(pending));
       for (const n of pending) this.inflight.delete(n.id);
       cx.notify();
     });
@@ -192,6 +194,28 @@ export default class ReviewNotes {
     });
   }
 
+  // Where the lines of notes on uncommitted changes are now: the files go on changing. Each is looked for in what
+  // changed since the commit it was written on, so it is found too when its change was staged or committed.
+  async locate(notes) {
+    const reads = new Map();
+    const linesOf = async (from, path) => {
+      const patch = await this.git(review.patchArgs(path, from));
+      if (patch.code) throw new Error(patch.stderr.trim() || "The diff could not be read.");
+      return review.anchors(diff.parse(patch.stdout, true));
+    };
+    await Promise.all(notes.map(async (n) => {
+      // A repository without a commit has only the index to compare.
+      const from = review.oid(n.revision) ? n.revision : "--cached", key = JSON.stringify([from, n.path]);
+      if (!reads.has(key)) reads.set(key, linesOf(from, n.path));
+      try {
+        const at = review.relocate(n.anchor, await reads.get(key));
+        this.checked.set(n.id, at ? { line: at.line } : { stale: true });
+      } catch (e) {
+        this.checked.set(n.id, { error: String(e?.message ?? e) });
+      }
+    }));
+  }
+
   // Parallelized branch-mode verification with deduplicated ancestor/file promises.
   async verify(notes) {
     const i = this.info, filePromises = new Map(), ancestorPromises = new Map();
@@ -225,7 +249,7 @@ export default class ReviewNotes {
         if (file.signature === n.signature) { this.checked.set(n.id, { line: n.anchor.line }); return; }
         if (!file.signature) { this.checked.set(n.id, { stale: true }); return; }
         if (!file.anchorsPromise) {
-          file.anchorsPromise = this.git(review.patchArgs(n.from, i.tip, n.path)).then((patch) => {
+          file.anchorsPromise = this.git(review.patchArgs(n.path, n.from, i.tip)).then((patch) => {
             if (patch.code) throw new Error(patch.stderr.trim() || "The diff could not be read.");
             const parsed = diff.parse(patch.stdout, true);
             return parsed.cut ? new Map() : review.anchors(parsed);

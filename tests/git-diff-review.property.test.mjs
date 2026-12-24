@@ -10,6 +10,7 @@ import { performance } from "node:perf_hooks";
 
 import * as diff from "../overlay/mods/git-diff/diff.js";
 import * as review from "../overlay/mods/git-diff/review.js";
+import { rankAgentTargets } from "../overlay/mods/git-diff/agent-targets.js";
 import * as syntax from "../overlay/mods/git-diff/syntax.js";
 import { buildGitDiffWorkScript, parseGitDiffWorkOutput } from "../overlay/mods/git-panel/remote-batch.js";
 
@@ -56,7 +57,7 @@ test("GD2: 200-round fuzz of rankAgentTargets enforces exited exclusion & determ
         cwd: rng() < 0.5 ? "/tmp/ws/proj" : "/tmp/other",
       });
     }
-    const ranked = review.rankAgentTargets(terms, { spaceId: "sp-active", tabId: "tab-active", cwd: "/tmp/ws/proj", on: null });
+    const ranked = rankAgentTargets(terms, { spaceId: "sp-active", tabId: "tab-active", cwd: "/tmp/ws/proj", on: null });
     assert.deepEqual(ranked.map((x) => x.address).sort(), terms.filter((t) => t.state !== "exited" && t.program.agent).map((t) => t.address).sort());
     for (let i = 1; i < ranked.length; i++) {
       assert.ok(
@@ -67,7 +68,7 @@ test("GD2: 200-round fuzz of rankAgentTargets enforces exited exclusion & determ
   }
 
   // Concrete priority check: same-space idle agent beats remote blocked agent.
-  const ranked = review.rankAgentTargets([
+  const ranked = rankAgentTargets([
     { address: "remote/t1", state: "live", status: "blocked", program: { agent: true }, space: "sp-2", machine: "remote", cwd: "/srv/x" },
     { address: "t2", state: "live", status: "idle", program: { agent: true }, space: "sp-1", tab: "tb-1", machine: null, cwd: "/tmp/proj" },
   ], { spaceId: "sp-1", tabId: "tb-1", cwd: "/tmp/proj", on: null });

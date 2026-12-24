@@ -483,8 +483,8 @@ test("NLG10: a pull request goes to an agent, never into a shell, and the person
   r.git("remote", "add", "origin", "https://github.com/o/r.git");
   const p = await panel(r.root), f = p.ghForge;
   const ctx = { root: r.root, on: null, branch: "main", remotes: p.forgeRemotes, onGitChanged() {} };
-  const shell = (terminal, tab) => ({ terminal, tab, status: null, program: { key: "shell", shell: true, agent: false } });
-  const agent = (terminal, tab, status) => ({ terminal, tab, title: "Claude Code", status, program: { key: "claude", shell: false, agent: true } });
+  const shell = (terminal, tab) => ({ terminal, tab, cwd: r.root, status: null, program: { key: "shell", shell: true, agent: false } });
+  const agent = (terminal, tab, status) => ({ terminal, tab, cwd: r.root, title: "Claude Code", status, program: { key: "claude", shell: false, agent: true } });
   W.exec = async (cmd, args, opts) => (args[0]?.endsWith("agent-send.mjs") ? agentSend(args) : cmd === "git" ? W.run(cmd, args, opts) : { code: 0, stdout: "[]", stderr: "" });
   try {
     f.render(W.theme, ctx, true, cx); await settle(); // the list is read first: it is empty
@@ -541,6 +541,59 @@ test("NLG14: a note on a diff goes to an agent, never into a shell", async () =>
       if (to) assert.match(W.typed[0][1], /touch pwned/);
       else assert.doesNotMatch(d.feedback.text, /[{}]/, `${what}: told in words`);
       assert.equal(d.feedback?.ok ?? true, Boolean(to), what);
+    }
+  } finally { W.exec = null; W.terminals = []; }
+});
+
+test("NLG15: a note on uncommitted changes is sent with the line where its text is now, or not at all", async () => {
+  const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`), text = (list) => list.join("\n") + "\n";
+  const edited = lines.with(9, "TEN");
+  const at = async (r, group = "unstaged") => {
+    const d = new GitDiff();
+    W.props = {};
+    d.init({}, cx);
+    d.take({ root: r.root, on: null, source: { kind: "work" }, path: "a.txt", group }, cx); await settle();
+    return d;
+  };
+  const dialog = () => { W.props = { overlay: "o", ...W.overlays.at(-1).props }; const d = new GitDiff(); d.init({}, cx); return d.notes; };
+  W.exec = async (cmd, args, opts) => (args[0]?.endsWith("agent-send.mjs") ? agentSend(args) : W.run(cmd, args, opts));
+  W.terminals = [{ address: "a1", state: "running", cwd: "/elsewhere", title: "Claude Code", status: "idle", program: { key: "claude", agent: true } }];
+  W.real = { a1: IDLE };
+  try {
+    // `mark`: the line that has the note's mark in the diff, which shows the index for a staged file.
+    for (const [what, group, before, after, line, mark = line] of [
+      ["nothing changed", "unstaged", null, null, 10],
+      ["lines came above it", "unstaged", null, (r) => r.put("a.txt", text(["new", "new", ...edited])), 12],
+      ["the line after it was edited", "unstaged", null, (r) => r.put("a.txt", text(["new", ...edited.with(10, "ELEVEN")])), 11],
+      ["it was staged, and lines came above it", "staged", (r) => r.git("add", "a.txt"), (r) => r.put("a.txt", text(["new", ...edited])), 11, 10],
+      ["it was committed, and lines came above it", "unstaged", null, (r) => { r.git("commit", "-qam", "x"); r.put("a.txt", text(["new", ...edited])); }, 11, null],
+      ["the line itself was edited", "unstaged", null, (r) => r.put("a.txt", text(lines.with(9, "OTHER"))), null],
+      ["the change was taken back", "unstaged", null, (r) => r.put("a.txt", text(lines)), null],
+      ["it is there twice now", "unstaged", null, (r) => r.put("a.txt", text(["new", ...edited, "line 9", "TEN", "line 11"])), null],
+    ]) {
+      const r = repo((who, put) => { if (who === "base") put("a.txt", text(lines)); });
+      W.folder = r.root; W.shared = {}; W.overlays = []; W.typed = [];
+      r.put("a.txt", text(edited));
+      before?.(r);
+      const d = await at(r, group);
+      d.noteLine(d.getRows(d.doc, false).find((row) => row.kind === "+"), false);
+      const note = dialog();
+      note.input.type("why?");
+      note.save(cx, false);
+      after?.(r);
+      const seen = await at(r, group);
+      seen.render(cx);
+      assert.deepEqual([...seen._lineNoteCounts ?? []], mark ? [[`new${mark}`, 1]] : [], `${what}: its mark in the diff`);
+      seen.reviewNotes();
+      const list = dialog();
+      list.render(cx); await settle();
+      if (line) {
+        await click(list.render(cx), "send-agent");
+        assert.match(W.typed[0][1], new RegExp(`\`a\\.txt:${line}\` \\(added/new\\)\\n> TEN\\nwhy\\?`), what);
+      } else {
+        assert.equal(find(list.render(cx), "send-agent").click, null, `${what}: it can't be sent`);
+        assert.match(words(list.render(cx)), /已过期[^]*why\?/, `${what}: said, and the text is still there`);
+      }
     }
   } finally { W.exec = null; W.terminals = []; }
 });

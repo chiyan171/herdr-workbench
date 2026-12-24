@@ -47,6 +47,7 @@ test("RC1: every mod has valid mod.json, valid JS/MJS syntax, and zero cross-mod
 // RC2: Byte-identical parity across all shared helper copies duplicated due to Herdr per-mod isolation
 test("RC2: duplicated helper files across mods remain byte-identical (zero silent drift)", () => {
   const sharedGroups = {
+    "agent-targets.js": ["git-diff", "git-panel"],
     "alias.js": ["agent-usage", "back-and-forward", "hide-names", "mark-agents-unread", "pane-names", "side-names", "spaces-sidebar", "tabs-names", "toast-names"],
     "shortcut.js": ["file-editor", "file-explorer", "mark-agents-unread", "spaces-sidebar"],
     "app-config.js": ["file-explorer", "powertools-settings", "project-search", "spaces-sidebar"],

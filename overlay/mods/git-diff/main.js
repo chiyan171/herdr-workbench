@@ -698,10 +698,12 @@ printf '\\n%s:END\\n' "$B"`;
     } });
   }
 
+  // The changed lines of the file shown, which can have notes.
+  anchors() { return this.doc.anchors ??= review.anchors({ hunks: this.doc.hunks }); }
+
   noteLine(row, split) {
     if (!this.notesKey || !row || !this.doc) return;
-    if (!this.doc.anchors) this.doc.anchors = review.anchors({ hunks: this.doc.hunks });
-    const { anchors } = this.doc, choices = [];
+    const anchors = this.anchors(), choices = [];
     if (split) {
       if (row.left?.kind === "-") choices.push(anchors.get("old" + row.left.n));
       if (row.right?.kind === "+") choices.push(anchors.get("new" + row.right.n));
@@ -1193,9 +1195,10 @@ printf '\\n%s:END\\n' "$B"`;
       this._lineNotePath = null;
     }
     const curPath = this.cur?.path ?? null;
-    if (this._lineNotePath !== curPath) {
+    if (this._lineNotePath !== curPath || this._lineNoteDoc !== this.doc) {
       this._lineNotePath = curPath;
-      this._lineNoteCounts = review.countNotesByLine(rawNotes, curPath);
+      this._lineNoteDoc = this.doc;
+      this._lineNoteCounts = this.doc && this._fileNoteCounts?.has(curPath) ? review.countNotesByLine(rawNotes, curPath, this.anchors()) : null;
     }
     fit();
     this.title(cx);

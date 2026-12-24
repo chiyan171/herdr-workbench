@@ -1,11 +1,11 @@
-// Unified GitHub (gh) & GitLab (glab) CLI bridge with 30s SWR cache, dedupe, and hc agent dispatch.
+// Unified GitHub (gh) & GitLab (glab) CLI bridge with 30s SWR cache and dedupe.
 import * as herdr from "herdr";
-import { appHome, exec, hc, home, spaces, panes } from "herdr";
+import { appHome, exec, home } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
 const app = () => herdr.window?.();
 import {
-  buildForgeAgentPrompt, buildForgeEnvPairs, classifyForgeError, detectRemotes,
+  buildForgeEnvPairs, classifyForgeError, detectRemotes,
   extractForgeImportSources, isCliMissingError,
   normalizeForgeConfig, normalizeGithubPr, normalizeGithubRepo,
   normalizeGitlabMr, normalizeGitlabRepo, recordSyncDirectory,
@@ -250,7 +250,7 @@ export async function switchForgeProfile(provider, profileId) {
   return saveForgeConfig({ ...full, [provider]: updatedProvider }, { preserveCache: true });
 }
 
-async function findBin(name, on) {
+export async function findBin(name, on) {
   if (!on && binCache[name]) return binCache[name];
   if (on) return name;
   const hit = await findToolBin(name, { exec, home: home(), appHome: appHome(), platform: app()?.platform, noSubprocess: true });
@@ -268,10 +268,8 @@ function runWinEnvExec(envPairs, bin, args, { cwd, timeout }) {
   return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { cwd, timeout });
 }
 
-async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, localOnly = true, repo = "" } = {}) {
-  const runOn = localOnly ? null : on;
-  const runCwd = localOnly && on ? home() : cwd;
-  const bin = await findBin(provider === "gitlab" ? "glab" : "gh", runOn);
+// exec, with the account of `provider` in the environment.
+export async function accountExec(provider, { on = null, cfg = null, repo = "" } = {}) {
   const rawCfg = cfg ?? (await loadForgeConfig())[provider];
   const targetRepo = String(repo ?? "").trim();
   // Never leak configured instance A's host/token into CLI calls targeting a different instance B!
@@ -279,16 +277,21 @@ async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, 
   const fullCfg = (targetRepo && !repoMatchesConfiguredHost(targetRepo, rawCfg?.host, provider))
     ? { ...rawCfg, host: "", token: "" }
     : rawCfg;
-  const envPairs = stripLocalProxyEnv(buildForgeEnvPairs(provider, fullCfg), Boolean(runOn));
+  const envPairs = stripLocalProxyEnv(buildForgeEnvPairs(provider, fullCfg), Boolean(on));
+  if (!envPairs.length) return exec;
+  return !on && isWinPlatform(app()?.platform)
+    ? (bin, args, opts) => runWinEnvExec(envPairs, bin, args, opts)
+    : (bin, args, opts) => exec("env", [...envPairs, bin, ...args], opts);
+}
+
+export async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, localOnly = true, repo = "" } = {}) {
+  const runOn = localOnly ? null : on;
+  const runCwd = localOnly && on ? home() : cwd;
+  const bin = await findBin(provider === "gitlab" ? "glab" : "gh", runOn);
+  const run = await accountExec(provider, { on: runOn, cfg, repo });
   let r;
   try {
-    if (envPairs.length) {
-      r = (!runOn && isWinPlatform(app()?.platform))
-        ? await runWinEnvExec(envPairs, bin, args, { cwd: runCwd, timeout })
-        : await exec("env", [...envPairs, bin, ...args], { cwd: runCwd, on: runOn, timeout });
-    } else {
-      r = await exec(bin, args, { cwd: runCwd, on: runOn, timeout });
-    }
+    r = await run(bin, args, { cwd: runCwd, on: runOn, timeout });
   } catch (e) {
     throw Object.assign(new Error(String(e?.message ?? e)), { kind: "transport-error", code: -1, cliMissing: false });
   }
@@ -969,6 +972,7 @@ export async function commentItem(provider, number, body, { cwd, on, repo = "" }
   return out;
 }
 
+// { noteError } when the review is in and its text is not.
 export async function reviewItem(provider, number, { action = "approve", body = "" } = {}, { cwd, on, repo = "" } = {}) {
   if (provider === "github") {
     const args = ["pr", "review", String(number)];
@@ -977,17 +981,18 @@ export async function reviewItem(provider, number, { action = "approve", body = 
     else args.push("--comment");
     if (body.trim()) args.push("--body", body.trim());
     if (repo) args.push("--repo", repo);
-    const out = await runCli("github", args, { cwd, on, repo });
+    await runCli("github", args, { cwd, on, repo });
     clearForgeCache("list:github:"); clearForgeCache("view:github:");
-    return out;
+    return null;
   }
   const sub = action === "revoke" ? "revoke" : "approve";
   const args = ["mr", sub, String(number)];
   if (repo) args.push("-R", repo);
-  const out = await runCli("gitlab", args, { cwd, on, repo });
-  if (body.trim()) await commentItem("gitlab", number, body.trim(), { cwd, on, repo });
+  await runCli("gitlab", args, { cwd, on, repo });
   clearForgeCache("list:gitlab:"); clearForgeCache("view:gitlab:");
-  return out;
+  if (!body.trim()) return null;
+  // glab approves without a text, so the text goes as a comment. By now the approval is through, whatever happens to it.
+  return commentItem("gitlab", number, body, { cwd, on, repo }).then(() => null, (e) => ({ noteError: String(e?.message ?? e) }));
 }
 
 export async function mergeItem(provider, number, { method = "merge", deleteBranch = false } = {}, { cwd, on, repo = "" } = {}) {
@@ -1063,25 +1068,6 @@ export async function createItem(provider, { title, body = "", base = "", draft 
   const out = await runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false, repo: targetRepo });
   clearForgeCache("list:gitlab:");
   return out.trim();
-}
-
-export async function sendItemToActiveAgent(item, { intent = "review", failedLog = "", repoPath = "" } = {}) {
-  const sp = (spaces() ?? []).find((s) => s.active);
-  const tabIds = new Set((sp?.tabs ?? []).map((t) => t.id));
-  const allPanes = panes() ?? [];
-  const agents = allPanes.filter((p) => p.terminal && p.program?.agent);
-  const target = agents.find((p) => tabIds.has(p.tab)) ?? agents[0];
-  // The toast has room for one line of about 20 characters.
-  if (!target) throw new Error("没有发送。请先打开一个 Agent 标签页，再点");
-  // A shell would run the text, which others wrote. The list of panes can be a second old, so agent-send.mjs looks again.
-  const prompt = buildForgeAgentPrompt(item, { intent, failedLog, repoPath });
-  const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
-  const r = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/git-panel/agent-send.mjs`, (await findToolBin("hc", at)) || "hc", "10000", "idle,done,working", String(target.terminal), prompt], { timeout: 20000 });
-  const said = String(r.stderr || r.stdout || "hc send 失败").trim();
-  if (r.code !== 0 && said.includes("status_mismatch")) throw new Error("没有发送。Agent 已退出或在等确认，请先看它");
-  if (r.code !== 0 && said.includes("agent_left")) throw new Error("Agent 在发送时退出了，请先看它有没有收到");
-  if (r.code !== 0) throw new Error(said);
-  return target;
 }
 
 function hashShort(str) {

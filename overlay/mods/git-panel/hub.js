@@ -93,40 +93,46 @@ export async function failedJobs(run, cwd, on, repo) {
 }
 
 // Bound the stream BEFORE it goes over a remote connection or enters the JS engine.
-// The last line carries gh's exit status: tail's alone would report success even for
+// The last line carries the command's exit status: tail's alone would report success even for
 // an expired log. Losing the leading marker means the byte limit was reached.
 const LOG = `{
   printf 'BEGIN_LOG\\n'
-  gh run view --job "$1" --repo "$2" --log-failed 2>&1
+  "$@" 2>&1
   printf '\\n%s\\n' "$?"
 } | tail -c 32768`;
 
-export async function failedLog(id, cwd, on, repo) {
-  const useLocal = Boolean(on && remoteGhAvail.get(on) === false);
-  if ((!on || useLocal) && isWinPlatform(app()?.platform)) {
-    const gh = await findLocalGh();
-    const r = await exec(gh, ["run", "view", "--job", String(id), "--repo", repo, "--log-failed"], { cwd: useLocal ? home() : cwd, timeout: 60000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
-    const raw = `${r.stdout || ""}${r.stderr || ""}`.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trimEnd();
-    if (r.code !== 0) throw new Error(raw.slice(-700).trim() || "GitHub could not provide the job log.");
-    const lines = raw.split(/\r?\n/);
-    return (lines.length > 160 ? "… earlier output omitted …\n" : "") + lines.slice(-160).join("\n");
+// The end of the log that `command` prints. `run` is exec, or what adds an account to it.
+export async function readLog(command, opts, run = exec) {
+  let raw, code, whole = true;
+  if (!opts.on && isWinPlatform(app()?.platform)) {
+    const r = await run(command[0], command.slice(1), opts).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+    raw = `${r.stdout || ""}${r.stderr || ""}`;
+    code = r.code;
+  } else {
+    const r = await run("sh", ["-c", LOG, "job-log", ...command], opts).catch(() => ({ code: 127, stdout: "", stderr: "" }));
+    const body = r.stdout || "", end = /\n(\d+)\n?$/.exec(body);
+    if (r.code !== 0 || !end) throw new Error(r.stderr?.trim() || "Could not read the job log.");
+    whole = body.startsWith("BEGIN_LOG\n");
+    raw = body.slice(whole ? 10 : 0, end.index);
+    code = Number(end[1]);
   }
-  const runOpts = useLocal ? { cwd: home(), on: null, timeout: 60000 } : { cwd, on, timeout: 60000 };
-  let result = await exec("sh", ["-c", LOG, "gh-log", String(id), repo], runOpts).catch(() => ({ code: 127, stdout: "", stderr: "" }));
-  if (on && !useLocal && (result.code !== 0 || !/\n0\n?$/.test(result.stdout || ""))) {
-    result = await exec("sh", ["-c", LOG, "gh-log", String(id), repo], { cwd: home(), on: null, timeout: 60000 });
-  }
-  const body = result.stdout || "", end = /\n(\d+)\n?$/.exec(body);
-  if (result.code !== 0 || !end) throw new Error(result.stderr?.trim() || "Could not read the job log.");
-  const whole = body.startsWith("BEGIN_LOG\n");
-  const raw = body.slice(whole ? 10 : 0, end.index).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trimEnd();
-  if (end[1] !== "0") throw new Error(raw.slice(-700).trim() || "GitHub could not provide the job log.");
+  raw = raw.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trimEnd();
+  if (code !== 0) throw new Error(raw.slice(-700).trim() || "The job log could not be read.");
   const lines = raw.split(/\r?\n/);
   return (!whole || lines.length > 160 ? "… earlier output omitted …\n" : "") + lines.slice(-160).join("\n");
 }
 
+export const failedLogArgs = (id, repo) => ["run", "view", "--job", String(id), "--repo", repo, "--log-failed"];
+
+export async function failedLog(id, cwd, on, repo) {
+  const here = async (cwd) => readLog([isWinPlatform(app()?.platform) ? await findLocalGh() : "gh", ...failedLogArgs(id, repo)], { cwd, on: null, timeout: 60000 });
+  if (!on) return here(cwd);
+  if (remoteGhAvail.get(on) === false) return here(home());
+  return readLog(["gh", ...failedLogArgs(id, repo)], { cwd, on, timeout: 60000 }).catch(() => here(home()));
+}
+
 // A failing PR check can belong to an external provider. Keep its link in that case.
-function failedCheck(check) {
+export function failedCheck(check) {
   const url = check.detailsUrl || check.targetUrl || "";
   const run = /^https:\/\/[^/]+\/[^/]+\/[^/]+\/actions\/runs\/(\d+)(?:\/job\/(\d+))?(?:[/?#]|$)/.exec(url);
   return { state: "fail", url, name: check.workflowName || check.name || check.context || "Check",
