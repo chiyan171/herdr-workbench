@@ -9,11 +9,11 @@ import { askTurns, TURNS, TURNS_OFF } from "./turn-ask.js";
 import { findToolBin } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
 
-const LEFT = { repo: "是另一个仓库", special: "不是普通文件", big: "超过 10 MB", closed: "没有读取权限", ignored: "中途开始被忽略", before: "开始时没有记录到它" };
+const LEFT = { repo: "是另一个仓库", special: "不是普通文件", big: "超过 10 MB", closed: "没有读取权限", ignored: "中途开始被忽略", before: "开始时没有记录到它", flag: "Git 被设成不看它的改动", hidden: "被忽略，这一轮里改过或删掉了" };
 const two = (n) => String(n).padStart(2, "0");
 const clock = (at) => { const d = new Date(at); return `${two(d.getHours())}:${two(d.getMinutes())}`; };
 const when = (at) => { const d = new Date(at); return d.toDateString() === new Date().toDateString() ? clock(at) : `${d.getMonth() + 1}月${d.getDate()}日 ${clock(at)}`; };
-const some = (list, n = 3) => list.slice(0, n).join("、") + (list.length > n ? ` 等 ${list.length} 个` : "");
+const some = (list, n = 3, all = list.length) => list.slice(0, n).join("、") + (all > n ? ` 等 ${all} 个` : "");
 const about = (turn) => [`${turn.agent}（${turn.terminal}）`, turn.title !== turn.agent && turn.title].filter(Boolean).join(" · ");
 const titleOf = (turn) => (turn.kind === "back" ? `${turn.undo ? "恢复了" : "撤回了"} ${when(turn.about)} 的改动` : when(turn.at));
 
@@ -26,11 +26,20 @@ export function turnSaid(turn) {
     warn: [
       turn.beside?.length && `同一时间 ${turn.beside.join("、")} 也在这个文件夹里工作，它的改动也算在内`,
       turn.took && `开始时的记录用了 ${Math.round(turn.took / 1000)} 秒，这几秒里的改动可能没有算在内，也不会被撤回`,
-      turn.late && "这一轮结束时没能马上记录，之后的改动可能也算在内",
-      left.length && `没有记录：${some(left.map((l) => `${l.path}（${LEFT[l.why]}）`))}`,
+      turn.late && (turn.kind === "back" ? "有文件就在那时又被保存过，那一份也在这里" : "这一轮结束时没能马上记录，之后的改动可能也算在内"),
+      left.length && `没有记录：${some(left.map((l) => `${l.path}（${LEFT[l.why]}）`), 3, turn.leftAll)}`,
       turn.left.some((l) => l.why === "sub") && "子模块里面的改动没有记录",
     ].filter(Boolean),
   };
+}
+
+// What a taking back did, file by file where it matters.
+export function backSaid(undo, { files, left, late = [], empty = [] }) {
+  const verb = undo ? "恢复" : "撤回", why = some(left.map((l) => `${l.path}（${l.why}）`));
+  if (!files) return { text: left.length ? `一个文件都没有${verb}：${why}。处理好后再试` : "文件已经是那时的样子，没有要改的" };
+  const more = [late.length && `${some(late)} 在这时候又被保存过，那一份在最上面那条的“恢复…”里。`, empty.length && `空文件夹 ${some(empty)} 留着，它可能本来就在。`].filter(Boolean).join("");
+  const next = undo ? "想再撤回，点那一轮的“撤回…”" : "想反悔，点最上面那条的“恢复…”";
+  return left.length ? { text: `${verb}了 ${files} 个文件，${left.length} 个没有动：${why}。${more}处理好后再点一次“${verb}…”会接着做；${next}` } : { ok: true, text: `已${verb} ${files} 个文件。${more}${next}` };
 }
 
 export default class Turns {
@@ -65,7 +74,7 @@ export default class Turns {
     const on = this.target.on ?? null;
     return terminals().filter((t) => t.program?.agent && t.state !== "exited").flatMap((t) => {
       const address = String(t.address ?? t.id), cut = address.lastIndexOf("/");
-      return (cut < 0 ? null : address.slice(0, cut)) !== on ? [] : [{ address: address.slice(cut + 1), name: t.program.name ?? t.program.agent, cwd: t.foreground?.cwd ?? t.cwd ?? "", busy: ["working", "blocked"].includes(String(t.status?.state ?? t.status ?? "").toLowerCase()) }];
+      return (cut < 0 ? null : address.slice(0, cut)) !== on ? [] : [{ address: address.slice(cut + 1), born: t.created_ms, name: t.program.name ?? t.program.agent, cwd: t.foreground?.cwd ?? t.cwd ?? "", busy: ["working", "blocked"].includes(String(t.status?.state ?? t.status ?? "").toLowerCase()) }];
     });
   }
 
@@ -85,7 +94,7 @@ export default class Turns {
     this.said = null;
     cx.notify();
     try {
-      const { on } = this.target, hc = on ? null : await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform });
+      const { on } = this.target, hc = on ? "hc" : await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform });
       const done = await this.ask("back", { root: this.list.root, id, agents: this.agents(), sure: plan.sure, hc });
       if (done.again) {
         this.page.plan = done.again;
@@ -93,12 +102,14 @@ export default class Turns {
       } else {
         setShared("git-panel.index-changed", { root: this.list.root, on: on ?? null, at: Date.now() });
         this.page = null;
-        const undo = plan.turn.kind === "back";
-        const again = undo ? "想再撤回，点那一轮的“撤回…”" : "想反悔，点最上面那条的“恢复…”";
-        this.said = done.partly ? { text: `只改了一部分文件：${done.partly}。${again}` } : { ok: true, text: `${undo ? "已恢复" : "已撤回"} ${done.files} 个文件。${again}` };
+        this.said = backSaid(plan.turn.kind === "back", done);
         await this.load(cx);
       }
-    } catch (e) { this.said = { text: `${plan.turn.kind === "back" ? "没有恢复" : "没有撤回"}：${e.message}` }; }
+    } catch (e) {
+      const verb = plan.turn.kind === "back" ? "恢复" : "撤回";
+      if (e.lost) { this.page = null; await this.load(cx); } // it can have stopped in the middle: the list knows, and puts a file back that hung between
+      this.said = { text: e.lost ? `${verb}中途断了（${e.message}）。做到哪里，看下面的列表` : `没有${verb}：${e.message}` };
+    }
     this.busy = false;
     cx.notify();
   }
@@ -129,7 +140,8 @@ export default class Turns {
   }
 
   row(t, turn) {
-    const back = turn.kind === "back";
+    const back = turn.kind === "back", state = turn.begun ? "正在进行" : turn.undone ? (back ? "已恢复" : "已撤回") : turn.part ? (back ? "恢复了一部分" : "撤回了一部分") : null;
+    const left = turn.partly ? `${turn.partlyAll ?? turn.partly.length} 个没有动：${some(turn.partly.map((l) => `${l.path}（${l.why}）`), 2, turn.partlyAll)} · ` : "";
     return h_flex().id(`turn-${turn.id}`).flex_none().px(10).py(7).gap(10).items_center().rounded(7).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("在差异面板里查看")
       .on_click((_e, cx) => { this.show(turn); cx.notify(); })
       .child(v_flex().flex_1().min_w(0).gap(2)
@@ -137,9 +149,9 @@ export default class Turns {
           .child(div().flex_none().font_medium().child(titleOf(turn)))
           .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`${turn.files} 个文件`))
           .child(this.counts(t, turn))
-          .when(turn.undone, (e) => e.child(div().flex_none().px(5).rounded(4).bg(t.raised).text_size(11).text_color(t.muted).child(back ? "已恢复" : "已撤回"))))
-        .child(div().truncate().text_size(11.5).text_color(t.dim).child((back ? `${when(turn.at)} · ` : "") + about(turn))))
-      .when(!turn.undone && !turn.undo, (e) => e.child(this.button(t, `back-${turn.id}`, back ? "恢复…" : "撤回…", (cx) => cx.spawn(async (cx) => { await cx.sleep(0); await this.look(turn.id, cx); }))));
+          .when(Boolean(state), (e) => e.child(div().flex_none().px(5).rounded(4).bg(t.raised).text_size(11).text_color(t.muted).child(state))))
+        .child(div().truncate().text_size(11.5).text_color(t.dim).child((back ? `${when(turn.at)} · ` : "") + left + about(turn))))
+      .when(!turn.undone && !turn.begun && (!turn.undo || Boolean(turn.late)), (e) => e.child(this.button(t, `back-${turn.id}`, back ? "恢复…" : "撤回…", (cx) => cx.spawn(async (cx) => { await cx.sleep(0); await this.look(turn.id, cx); }))));
   }
 
   turns(t) {
@@ -154,7 +166,7 @@ export default class Turns {
         .child(scrollLane("turn-list"))
         : div().flex_1().text_color(t.dim).child(empty),
       h_flex().flex_none().gap(10).items_center()
-        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child((off && all.length ? "已停止记录，新的轮次不会出现。" : "") + "只列出改了文件的轮次，保留 7 天、最近 50 轮。没有提交、也没有被忽略的文件（例如 .env）也会存一份，放在这个仓库的 .git 里，不会被推送。"))
+        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child((off && all.length ? "已停止记录，新的轮次不会出现。" : "") + "只列出改了文件的轮次，保留 7 天、最近 50 轮。没有提交、也没有被忽略的文件（例如 .env）也会存一份，放在这个仓库的 .git 里，不会被推送。仓库搬到别处后，要等 agent 在那里再工作才会清理。"))
         .child(this.button(t, "turns-switch", off ? "开始记录" : "停止记录", () => setShared(TURNS_OFF, !off))),
     ];
   }
@@ -162,14 +174,18 @@ export default class Turns {
   plan(t) {
     const { plan } = this.page;
     if (!plan) return [div().flex_1().text_color(t.dim).child("正在核对现在的文件…")];
-    const { turn, refused, blocked, files } = plan, back = turn.kind === "back", verb = back ? "恢复" : "撤回";
-    const no = refused ?? (blocked.length ? `有 ${blocked.length} 个文件不能${verb}，所以一个文件都不会动。可以在差异面板里对照着手动改` : files.length ? null : "文件已经是那时的样子，没有要改的");
-    const lost = files.filter((f) => f.mark === "D").length;
+    const { turn, refused, blocked, stop, files, unsure = [], linked = [] } = plan, back = turn.kind === "back", verb = back ? "恢复" : "撤回";
+    const no = refused ?? (stop ? `有 ${blocked.length} 个文件不能${verb}，所以一个文件都不会动。可以在差异面板里对照着手动改` : files.length ? null : "文件已经是那时的样子，没有要改的");
+    const lost = files.filter((f) => f.mark === "D").length, found = files.filter((f) => f.mark === "A").length;
     const says = no ? [] : [
       !back && "这段时间里你自己改的内容分不出来，会一起撤回。之后改的内容会保留。",
       turn.moved && !back && "这一轮里的提交不会动，撤回的内容会变成没有提交的改动。",
       lost && `有 ${lost} 个文件会删除。`,
-      `现在的样子会先存一份，${verb}后还能在列表里恢复。`,
+      found && !back && `找回的 ${found} 个文件是新做的，原来的特殊权限和标签不会回来。`,
+      blocked.length && `${blocked.length} 个文件不动：${some(blocked.map((b) => `${b.path}（${b.why}）`))}。`,
+      unsure.length && `${some(unsure)} 的换行符按 Git 的设置写，可能和原来不同。`,
+      linked.length && `${some(linked)} 有硬链接，换成新文件后和另外那些不再是同一个文件。`,
+      `现在的文件会原样收起来，${verb}后还能在列表里恢复。`,
       ...turnSaid(turn).warn.map((text) => `${text}${/^(没有记录|子模块)/.test(text) ? "，也不会动" : ""}。`),
     ].filter(Boolean);
     const line = (id, mark, color, path, more) => h_flex().id(id).flex_none().gap(8).py(2).items_center().child(div().flex_none().w(30).text_size(11).text_color(color).child(mark)).child(div().flex_1().min_w(0).truncate().child(path)).child(more);

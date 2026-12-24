@@ -12,7 +12,8 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-turns-view-")));
 const posix = { skip: process.platform === "win32" && "a stand-in hc in sh", timeout: 120000 };
-const env = { ...process.env, LC_ALL: "C", GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" };
+// Another machine finds its `hc` in PATH: the stand-in, not the one of the person.
+const env = { ...process.env, PATH: `${tmp}${path.delimiter}${process.env.PATH}`, LC_ALL: "C", GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" };
 
 const W = globalThis.__turns = { jobs: 0, loops: 0 };
 const real = (cmd, args, opts = {}) => {
@@ -203,7 +204,7 @@ test("TV4: a folder no agent used for a week loses its old turns, also while the
   assert.deepEqual(Object.keys(W.shared["git-diff.turns"].roots), ["b"]);
 });
 
-for (const [where, on, platform] of [["here", null, "macos"], ["on an SSH machine", "box", "macos"], ["on Windows", null, "windows"]]) test(`TV5: the turns ${where}: listed, shown in the diff pane, taken back and put back`, posix, async () => {
+for (const [where, on, platform] of [["here", null, "macos"], ["on an SSH machine", "box", "macos"], ["on Windows", null, "windows"], ["on an SSH machine, from Windows", "box", "windows"]]) test(`TV5: the turns ${where}: listed, shown in the diff pane, taken back and put back`, posix, async () => {
   reset({ platform, machines: [{ name: null, layout: "ready" }, { name: "box", layout: "ready" }], shared: {} });
   const many = (edit = {}) => Array.from({ length: 60 }, (_, i) => edit[i] ?? `line ${i}`).join("\n") + "\n";
   const r = repo({ "a.txt": many(), "gone.txt": "g\n" }), watch = new TurnWatch(), address = on ? `${on}/t1` : "t1";
@@ -242,12 +243,11 @@ for (const [where, on, platform] of [["here", null, "macos"], ["on an SSH machin
   assert.equal(r.git("status", "--porcelain"), before);
   assert.deepEqual([r.text("a.txt"), r.text("gone.txt")], [many({ 3: "first", 50: "second" }), null]);
 
-  if (platform === "windows") assert.deepEqual([...new Set(W.ran.map(([cmd]) => cmd))].sort(), ["git", process.execPath].sort(), "no shell and no other program");
-  for (const [cmd, args, opts] of on ? W.ran : []) {
-    assert.equal(opts.on, "box");
-    // Windows has room for 32,000 characters, and a quote takes two.
-    if (cmd === "sh") assert.ok(args.join(" ").replaceAll('"', '\\"').length < 30000, "a command line on Windows holds it");
-  }
+  const here = [...new Set(W.ran.filter(([, , opts]) => !opts.on).map(([cmd]) => cmd))].sort();
+  if (platform === "windows") assert.deepEqual(here, (on ? [process.execPath] : ["git", process.execPath]).sort(), "no shell and no other program");
+  else if (on) assert.deepEqual(here, [], "nothing is needed on this computer");
+  // Windows has room for 32,000 characters, and a quote takes two.
+  if (platform === "windows") for (const [cmd, args] of W.ran) assert.ok([cmd, ...args].join(" ").replaceAll('"', '\\"').length < 28000, "a command line on Windows holds it");
 });
 
 test("TV6: what cannot be taken back has no button, and says why", posix, async () => {
@@ -305,6 +305,81 @@ test("TV7: the list says what is missing: no repository, no turn yet, switched o
   fs.rmSync(path.join(r.root, ".git/herdr-turns/objects"), { recursive: true });
   fs.mkdirSync(path.join(r.root, ".git/herdr-turns/objects"));
   assert.match(says(await show()), /这一轮的记录已经不在了/);
+});
+
+test("TV4b: a folder is asked again when its oldest turn is a week old, until nothing is left, and a turn whose end was not told is told later", async () => {
+  const now = Date.now(), day = 86400000, where = { store: "/w/.git/herdr-turns", base: "/w", node: "1:2" };
+  reset({ machines: [{ name: null, layout: "ready" }, { name: "box", layout: "ready" }] });
+  const kept = () => W.shared["git-diff.turns"], root = (on = null) => Object.values(kept().roots).find((r) => r.on === on);
+  let asked = stub({ start: { root: "/w", id: "id1", where }, end: { files: 1, next: now + 2 * day } }), watch = new TurnWatch();
+  await see(watch, [agent("t1", "/w", "idle", { created_ms: 77 })], now); await see(watch, [agent("t1", "/w", "working", { created_ms: 77 })], now); await see(watch, [agent("t1", "/w", "idle", { created_ms: 77 })], now);
+  assert.equal(asked[0][1].born, 77, "two cores can both have a t1");
+  assert.equal(root().due, now + 2 * day, "the oldest turn there is from five days ago");
+  // Taken back in the meantime or not: what counts is what is left.
+  asked = stub({ trim: { left: 2, next: now + 6 * day } });
+  await see(watch, [], now + 2 * day - 1000);
+  assert.deepEqual(asked, []);
+  await see(watch, [], now + 2 * day + 3700000);
+  assert.deepEqual(asked, [["trim", { root: "/w", ...where }, null]]);
+  assert.equal(root().due, now + 6 * day);
+  // The folder is gone: it may have been moved, or be on a disk that is away. For a month it is asked each day.
+  asked = stub({ trim: { left: 0, gone: true } });
+  await see(watch, [], now + 7 * day); await see(watch, [], now + 7 * day + 3700000);
+  assert.equal(asked.length, 1);
+  await see(watch, [], now + 31 * day);
+  assert.equal(root(), undefined);
+
+  // Its machine does not answer as the turn ends. While it counts as under way nothing can be taken back there.
+  asked = stub({ start: { root: "/w", id: "id2", where }, end: { error: "box is away" } }); watch = new TurnWatch();
+  await see(watch, [agent("box/t1", "/w", "idle")]); await see(watch, [agent("box/t1", "/w", "working")]); await see(watch, [agent("box/t1", "/w", "idle")]);
+  assert.deepEqual(kept().lost.map((t) => [t.id, t.on]), [["id2", "box"]]);
+  watch = new TurnWatch();
+  W.machines[1].layout = "unavailable"; asked = stub(); await see(watch, []);
+  assert.deepEqual([asked, kept().lost.length], [[], 1]);
+  W.machines[1].layout = "ready"; await see(watch, [], Date.now() + 3700000);
+  assert.deepEqual(asked.map(([c, d, on]) => [c, d.id, typeof d.gone, on]), [["end", "id2", "number", "box"]]);
+  assert.deepEqual(kept().lost, []);
+});
+
+test("TV9: what was not taken back is told file by file, after it, in the list, and on the page that goes on with it", posix, async () => {
+  const { backSaid } = await import("../overlay/mods/git-diff/turns.js");
+  assert.match(backSaid(false, { files: 0, left: [{ path: "a", why: "被别的程序打开着" }] }).text, /一个文件都没有撤回：a（被别的程序打开着）/);
+  assert.equal(backSaid(false, { files: 0, left: [] }).ok, undefined);
+  const much = backSaid(true, { files: 2, left: [], late: ["b"], empty: ["dir"] });
+  assert.ok(much.ok);
+  assert.match(much.text, /已恢复 2 个文件。b 在这时候又被保存过.*空文件夹 dir 留着/);
+
+  reset();
+  // Of many files a record names only a hundred. How many there were is said all the same.
+  const m = repo({ "a.txt": "a\n", ...Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`dir/${i}`, "x\n"])) }), many = new TurnWatch();
+  await turn(many, m, () => { m.put("a.txt", "b\n"); for (let i = 0; i < 101; i++) m.put(`dir/${i}`, "y\n"); });
+  const long = await mount({ overlay: "o", turns: { root: m.root, on: null, tab: "tab" } });
+  await click(long, /^back-/);
+  fs.chmodSync(path.join(m.root, "dir"), 0o500);
+  await click(long, "turn-yes");
+  fs.chmodSync(path.join(m.root, "dir"), 0o700);
+  assert.match(says(long), /撤回了 1 个文件，101 个没有动.*等 101 个.*101 个没有动：.*等 101 个/);
+
+  const r = repo({ "a.txt": "a\n", "dir/x.txt": "x\n" }), watch = new TurnWatch(), dir = path.join(r.root, "dir");
+  await turn(watch, r, () => { r.put("a.txt", "b\n"); r.put("dir/x.txt", "turn\n"); });
+  const list = await mount({ overlay: "o", turns: { root: r.root, on: null, tab: "tab" } });
+  await click(list, /^back-/);
+  fs.chmodSync(dir, 0o500);
+  await click(list, "turn-yes");
+  assert.match(says(list), /撤回了 1 个文件，1 个没有动：dir\/x\.txt（没有权限）.*会接着做/);
+  assert.match(says(list), /撤回了一部分/);
+  assert.match(says(list), /1 个没有动：dir\/x\.txt/);
+  fs.chmodSync(dir, 0o700);
+  await click(list, /^back-\d+-t1$/); // the newest: putting back what was taken back
+  assert.match(says(list), /恢复 1 个文件/);
+  await click(list, "turn-no");
+  const ids = every(list.render(cx)).map((n) => n.id).filter((id) => /^back-/.test(id ?? ""));
+  assert.equal(ids.length, 2, "the taking back can be undone, and the turn can be gone on with");
+  await click(list, ids[1]);
+  assert.match(says(list), /撤回 1 个文件/);
+  await click(list, "turn-yes");
+  assert.deepEqual([r.text("a.txt"), r.text("dir/x.txt")], ["a\n", "x\n"]);
+  assert.match(says(list), /已撤回 1 个文件/);
 });
 
 test("TV8: a turn says what may be missing in it, and what is not the agent's", async () => {
