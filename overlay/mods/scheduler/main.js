@@ -97,10 +97,11 @@ async function ensureDaemon(sleepFn) {
         ["-c", 'mkdir -p "$4"; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "sched-boot", node, daemonScript(), stateFile(), dataRoot()],
         { timeout: 5000 },
       );
-      for (let i = 0; i < 30; i++) {
+      // On a busy or cold computer Node alone takes seconds.
+      for (const end = Date.now() + 20000; Date.now() < end; ) {
         const ok = await readLiveDaemon(sleepFn);
         if (ok) { daemonBootFailAt = 0; return ok; }
-        if (sleepFn) { try { await sleepFn(80); } catch { break; } }
+        try { await sleepFn(80); } catch { break; }
       }
       daemonBootFailAt = Date.now();
       const err = new Error("scheduler-daemon 启动超时");
@@ -131,6 +132,8 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
     }
     return d;
   } catch (e) {
+    // One that changes something may have arrived, although no answer came: it is not sent again.
+    if (method === "POST" && !e?.httpStatus) throw new Error(`没有收到定时后台的回应，可能已经执行。请先看列表里的状态，再决定要不要重试（${e?.message ?? e}）`);
     if (retry && !e?.bootFailed && shouldRetryDaemonError(e)) {
       if (e?.httpStatus === 401) await unlink(stateFile()).catch(() => {});
       return daemonReq(method, ep, payload, false, sleepFn);
@@ -674,6 +677,7 @@ export default class SchedulerView extends View {
       : "claude";
     this.draft = {
       id: null,
+      newId: `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`, // saved again after a lost answer, it is still one task
       agent: defaultAgent,
       model: "",
       modelId: "",
@@ -805,7 +809,7 @@ export default class SchedulerView extends View {
     cx.notify();
     const draft = this.draft, sent = this.formText();
     const payload = {
-      id: this.draft.id || undefined,
+      id: this.draft.id || this.draft.newId,
       name: this.edName.value().trim() || "未命名定时任务",
       cwd: this.edCwd.value().trim(),
       agent: this.draft.agent,

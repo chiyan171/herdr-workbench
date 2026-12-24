@@ -775,7 +775,7 @@ async function main() {
   process.stdout.write(JSON.stringify(res));
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+const isMain = process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   main().catch((e) => {
     process.stdout.write(JSON.stringify({ ok: false, code: "worker-crash", reason: String(e?.message ?? e) }));

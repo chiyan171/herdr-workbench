@@ -13,22 +13,6 @@ export function makeBoundary() {
   return `HERDR_GIT_${randomBytes(16).toString("hex")}`;
 }
 
-export function parseGitHubRepoFromRemotes(remoteVText) {
-  const lines = String(remoteVText ?? "").split(/\r?\n/);
-  const candidates = [];
-  for (const line of lines) {
-    const m = /^(\S+)\s+(\S+)\s+\(fetch\)/.exec(line.trim());
-    if (!m) continue;
-    const [, remoteName, url] = m;
-    const gh = /^(?:https?:\/\/|ssh:\/\/(?:[^@]+@)?|git@)([^/:]+)[:/]([^/]+\/[^/\s]+?)(?:\.git)?$/i.exec(url);
-    if (!gh) continue;
-    const host = gh[1].toLowerCase();
-    if (!host.includes("github")) continue;
-    candidates.push({ remoteName, host, ownerRepo: gh[2], full: host === "github.com" ? gh[2] : `${host}/${gh[2]}`, url: `https://${host}/${gh[2]}` });
-  }
-  return candidates.find((c) => c.remoteName === "origin") ?? candidates[0] ?? null;
-}
-
 export function buildPureGitCheckoutSpec(provider, number, remoteName = "origin") {
   const num = String(number ?? "").replace(/[^\d]/g, "");
   if (!num) return null;

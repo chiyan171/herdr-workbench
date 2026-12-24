@@ -7,8 +7,9 @@ The Git tab lists the GitHub pull requests and GitLab merge requests of the repo
 - `pr-list` lists what is open, with the first one shown beside it.
 - `pr-account` fixes an account to a repository or to its owner, so that nobody switches it by hand.
 - `pr-errors` says what is wrong when the CLI is offline, signed out or answers nonsense.
-- `pr-act` comments, approves, merges and closes.
-- `pr-create` opens a pull request from the current branch.
+- `pr-act` comments, approves and closes.
+- `pr-create` pushes the current branch when it has to, and opens a pull request from it.
+- `pr-land` merges it now or lets the server do it when its checks pass, takes a merged one back, and runs failed checks again.
 - `pr-review` reads a pull request line by line: its real diff, the threads under their lines, comments kept as drafts and sent as one review.
 - `pr-new` marks files as viewed (on GitHub itself, for GitLab here) and shows only what is new since the version marked as read.
 - `pr-agent` hands a pull request, or its failed checks with their logs, to an agent in the same repository.
@@ -27,15 +28,20 @@ Preconditions: `$W` is the window's folder (`$WBV_DIR`), `$H` its home, `$D` the
 for p in gh glab; do printf '#!/bin/sh\nexec "%s" "%s" "%s" %s "$@"\n' "$(which node)" "$PWD/$S/stub-forge.mjs" "$W" $p > $W/bin/$p; chmod +x $W/bin/$p; done
 echo '{"prs":{"7":{"checks":[{"name":"test","id":22,"state":"running"}]},"8":{}}}' > $W/forge.json
 git -C $D remote add origin https://github.com/o/r.git
+# The review and the checkout fetch for real. The panel keeps an address for three minutes, so a later `remote set-url` is too late: without
+# this line it asks github.com itself.
+git -C $D config url."git@github.com:".insteadOf https://github.com/; git -C $D config core.sshCommand false
 ```
 
 - **List.** `node $V key ctrl-cmd-g`, `node $V see "GitHub PR" 15`, `node $V click "GitHub PR"`, `node $V see "Change 7" 15`. `$W/forge.log` has a `gh pr list … --repo o/r` and a `gh pr view 7`. With the screen locked, the dock can be opened on the same list: `mkdir -p $H/.config/herdr-app/data/git-panel`, `echo '{"sidebarTab":"forge"}' > $H/.config/herdr-app/data/git-panel/store.json`, `node $V restart`, `node $V key cmd-shift-g`, wait five seconds, `node $V shot pr-list` twice and read the second one.
 - **Accounts.** Put two in `$H/.config/herdr-app/data/git-panel/forge-config.json` before the panel opens, each with a `proxy`: without one the panel asks GitHub over https itself, past the stub.
   `{"github":{"activeProfileId":"me","profiles":[{"id":"me","name":"个人","host":"github.com","token":"tok-me","proxy":"http://127.0.0.1:9"},{"id":"work","name":"公司","host":"github.com","token":"tok-work","proxy":"http://127.0.0.1:9"}]}}`
+  The marks of the `Git` tab use the same account: after `"runs"` in `$W/forge.json` for the commit of `main`, a red dot stands beside it, and the lines `repo view`, `run list`, `release list` and the `pr list` with `headRefOid` in `$W/forge.log` begin with that account's token.
   Click the account (`个人`) over the list: under the accounts stand `仓库 <name>` and `所有者 <name>`, each with a button for every account of that server. Click `公司` beside the owner. It says `公司（固定）`, the config has `"bindings":{"github.com/<owner>":"work"}`, and the next lines of `$W/forge.log` begin with `gh tok-work`. A second click takes it back.
 - **Errors.** Put `"mode":"net"` (or `auth`, `limit`) in `$W/forge.json`, delete `$H/.config/herdr-app/data/git-panel/forge-cache.json`, `node $V restart`. Within fifteen seconds the list says `GitHub 连接/读取异常`, the reason, `重试` and `打开配置`.
+- **An old gh.** With `"old":true` in `$W/forge.json` the page of a pull request shows all the same: `$W/forge.log` has its `pr view` twice, the second one without `autoMergeRequest`.
 - **Comment and review.** On GitHub `✓ Approve` was driven: with text the log has `pr review 7 --approve --body …`. The rest is **Not driven yet.** Select #8, type in `输入评论或评审意见…`, click `发表评论`. The log has `pr comment 8 --body …`. With mode `net` the text stays. On GitLab `✓ Approve` logs `mr approve` and then `mr note` with the text. When only the note fails, the toast says `已批准，但评论没有发出` and the text stays.
-- **To an agent.** Open the stub agent in `$D` and in a second repository with another `origin`, and look at the pull request of `$D` from either. `🤖 交 Agent Review` and `🤖 交 Agent 修 CI` type only into the agent of `$D`: `node $V hc read <terminal>` shows the prompt, the other terminal stays empty. With a second agent in a worktree of `$D` a card asks `发给哪个 Agent？`, and nothing is typed before the choice. With none, the toast says to open one in this repository. An agent in a folder of the same name on an SSH machine gets it only from the panel of that machine. For the CI button a check in `$W/forge.json` needs `"state":"fail"`; `"log"` is what its job printed. All were driven with clicks. The card can take five seconds to open.
+- **To an agent.** Open the stub agent in `$D` and in a second repository with another `origin`, and look at the pull request of `$D` from either. `🤖 交 Agent Review` and `🤖 交 Agent 修 CI` type only into the agent of `$D`: `node $V hc read <terminal>` shows the prompt, the other terminal stays empty. With a second agent in `$D` or a worktree of it a card asks `发给哪个 Agent？`, and nothing is typed before the choice. Two of one name have their tab beside them (`demo · 标签 2`), and in one tab their terminal. With none, the toast says to open one in this repository. An agent in a folder of the same name on an SSH machine gets it only from the panel of that machine. For the CI button a check in `$W/forge.json` needs `"state":"fail"`; `"log"` is what its job printed. All were driven with clicks. The card can take five seconds to open.
 - **Watch.** `盯着这个 PR: 关` under the buttons of an open pull request. A click turns it on for the only agent of the repository; with two, `换 Agent` or the switch shows a list that names their tabs. With the screen locked the same can be done from a terminal of the window: `node ~/.config/herdr-app/mods/scheduler/sched-cli.mjs watch '{"provider":"github","repo":"o/r","number":7,"terminal":"t2","name":"Claude"}'` (put it in the file `$H/w.sh`, and have `node $V hc send t1 "sh ~/w.sh"` run it). It answers after the first look, which wakes nobody. Then:
   - Kill the window's process (`pid` in `$W/run.json`), set the check to `fail`, and wait up to 2.5 minutes: `node $V hc read t2` ends with the name of the check and its log. A comment by someone else comes the same way, one by `me` does not. `"state":"merged"` is told once, and the watch stops.
   - `node $V hc kill t2`, then make a check fail: `$W/notices.log` gets one line. Open the conversation again in the same space (`tab.new` with `--resume` and the same id): the new terminal gets the news within about 2 minutes.
@@ -65,10 +71,26 @@ git -C $D remote add origin https://github.com/o/r.git
 - **Viewed, and only what is new.** With the review open:
 
   - `v` or `Viewed` marks the file; so does a right-click in the list of files. `viewed` in `$W/review.json` gets the path within seconds. With `"faults":[{"match":"graphql Viewed$","times":1,"how":403}]` the mark goes back and a red line says why. For GitLab nothing is sent: the marks are in `shared.json`, under `viewed`.
-  - `标记看到这里`. Commit on the branch, push it to the same ref, put the new `head` in `$W/review.json`, `刷新`: only the new commit shows, the bar says `只看新提交`, and `看全部` and `只看新提交` go back and forth. A click on a removed line offers only the note for an agent.
+  - `标记看到这里`, or a review that was sent: the button goes and the bar says `这一版已标记看过`. Commit on the branch, push it to the same ref, put the new `head` in `$W/review.json`, `刷新`: only the new commit shows, the bar says `只看新提交`, and `看全部` and `只看新提交` go back and forth. A click on a removed line offers only the note for an agent.
   - Rewrite the commit and push it with `-f`, `刷新`: `分支强制推送过…下面是全部改动`. After a rebase: `分支变基过，或合并了目标分支…`. Only files whose content changed lose their mark.
-- **Merge and close.** **Not driven yet.** `Merge…` asks first and names the number; `确认合并` logs `pr merge 8 --merge`. `关闭` does not ask.
-- **Create.** **Not driven yet.** `+ PR`, a title, `提交 PR`. The repository needs a push remote on the same host.
+- **Close.** **Not driven yet.** `关闭` does not ask.
+- **Create.** Before anything else in a fresh window: `sh $S/land.sh` (it replaces the two stubs, and makes the branch `feat/answer`, which was never pushed). Servers are bare repositories in `$W/srv`; `pulls` and `log` in `$W/review.json` say what arrived.
+
+  - `+ PR`: `feat/answer 还没有推送。创建时会先推送到 origin（o/r）的 feat/answer`. A title, a description, `@bob`, `提交 PR…`. A card lists the push, the pull request and the reviewer; until `推送并创建 PR` nothing is in `$W/srv/o/r.git` or in `pulls`. After it `git -C $W/srv/o/r.git for-each-ref` has the branch, `pulls` has one entry, and the panel shows it.
+  - The same under `GitLab MR` goes to the remote `lab`.
+  - `✨ AI 写` runs `$W/bin/claude -p <prompt>`. The stub agent does not answer that: put a script in front of it. The prompt holds the commits and the diff to the target branch, never a file that is not committed, nor the content of a committed `.env`.
+  - A push the server refuses: an executable `$W/srv/o/r.git/hooks/update` that prints a reason and exits 1. The form says `没有推送成功，所以没有建 PR` with that reason, and `pulls` stays as it was. The hook's `remote:` lines are part of it.
+  - A lost answer: `"faults":[{"match":"^POST repos/o/r/pulls$","times":1,"how":"lost","blind":true}]`. **Not driven yet**; `tests/pr-create.property.test.mjs` covers it, forks, a branch that is behind, and an SSH machine.
+  - `取消`, then `+ PR` again: the text is still there. It is in `shared.json` under `git-panel.prForms`, by machine, folder, provider and branch.
+- **Merge, automatic merge, take back.** Goes on from the pull request that Create made. Give it checks in `$W/review.json`: `"checks":[{"name":"CI","id":5001,"state":"running"}]` in its entry of `pulls`, then the `↻` of the list. Text recognition misses `通过后自动合并` and finds `取消` beside it. `click "Merge" --nth 2` is the button, the first is the `Merged` filter.
+
+  - `Merge…`: the card names the repository, both branches and the commit, says `main 要求的检查或评审还没有完成`, and has only `通过后自动合并`. After it the toast and a line under the title say that it is not merged yet, `pulls` has `auto`, and `main` in `$W/srv/o/r.git` is as before. Set the check to `pass`, `↻`: `main` has the merge commit.
+  - `取消自动合并` in that line: `auto` is null and the line is gone.
+  - With every check passed the card has `立即合并`, the ways the repository allows, and `合并后删掉 …`.
+  - `"queue":true`, `"auto":false`, `"may":"READ"` or `"methods":["squash"]` in the repository's entry of `repos`, `"draft":true` in the pull request: the card says what is not possible, and why. **Not driven yet**; `tests/pr-land.property.test.mjs` covers them, a push between the card and the merge, and lost answers.
+  - A check with `"state":"fail"`, the tab `CI / Pipelines`, `重跑失败的检查`: its state is `running`. With one failed, the row of buttons is longer and the tabs are 27 points lower.
+  - Under the filter `Merged`, `撤回…`: a card, then a new pull request from `revert-…`, which is shown. `main` stays as it is.
+- **Create and merge on the SSH machine.** After `land.sh` replace the box's repository by a clone: `git clone -q $W/srv/o/r.git $Q`, the same `core.sshCommand` and `ssh.variant` as in `$D`, `git -C $Q remote set-url origin git@github.com:o/r.git`, a branch with a commit. The push runs there (`git -C $Q rev-parse --abbrev-ref @{u}`), `gh` runs here.
 
 ## Gotchas
 

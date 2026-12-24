@@ -152,6 +152,18 @@ test("RS2: buildGitAuthEnv injects ephemeral GIT_CONFIG_COUNT only for HTTPS and
   }, "gitlab.example.com");
   assert.equal(resolveRepoCloneUrl(repo, {}, "https"), "https://gitlab.example.com/group/sub/app.git");
   assert.equal(resolveRepoCloneUrl(repo, {}, "ssh"), "git@gitlab.example.com:group/sub/app.git");
+
+  // Of the repository in front only its name is known. It says the server, whatever server the active account is for.
+  for (const [provider, spec, host, https, ssh] of [
+    ["github", "o/r", "ghe.example.com", "https://github.com/o/r.git", "git@github.com:o/r.git"],
+    ["github", "ghe.example.com/o/r", "github.com", "https://ghe.example.com/o/r.git", "git@ghe.example.com:o/r.git"],
+    ["gitlab", "gitlab.com/a/b/c", "gitlab.example.com", "https://gitlab.com/a/b/c.git", "git@gitlab.com:a/b/c.git"],
+    ["gitlab", "gitlab.example.com:8443/a/b", "", "https://gitlab.example.com:8443/a/b.git", "git@gitlab.example.com:a/b.git"],
+    ["gitlab", "a/b", "", "https://gitlab.com/a/b.git", "git@gitlab.com:a/b.git"],
+  ]) {
+    assert.deepEqual(["https", "ssh"].map((p) => resolveRepoCloneUrl({ provider, spec, name: "x" }, { host }, p)), [https, ssh], spec);
+  }
+  assert.equal(resolveRepoCloneUrl({ provider: "github", spec: "" }, {}), "");
 });
 
 test("RS3: real Git E2E — default sync (--single-branch) then upgrade same folder to full sync (all local branches)", async () => {

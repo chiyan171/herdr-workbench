@@ -15,10 +15,10 @@ import {
   shouldShowLiveWebView, shouldSkipWebSync, webTabLabel,
 } from "./core.js";
 import { openTunnel, tunnelTo } from "./port-tunnel.js";
-import { HOST_GAVE_UP, countHostStart, resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import { HOST_GAVE_UP, WIDTH_NAMES, countHostStart, resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
 // DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
-const HOST_VERSION = 4;
+const HOST_VERSION = 6;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -172,6 +172,8 @@ export default class WebViewer extends View {
     this.canGoForward = false;
     this.loading = true;
     this.zoom = 1.0;
+    this.width = "";
+    this.dark = null;
     this.error = "";
     this.disposed = false;
     this.opened = false;
@@ -235,6 +237,7 @@ export default class WebViewer extends View {
           else if (cmd === "zoom-in") this.sendAction("zoom-in", cx);
           else if (cmd === "zoom-out") this.sendAction("zoom-out", cx);
           else if (cmd === "zoom-reset") this.sendAction("zoom-reset", cx);
+          else if (cmd === "width" || cmd === "scheme") this.sendAction(cmd, cx);
           else if (cmd === "open-external") this.openExternal(cx);
           else if (cmd === "reveal-finder") this.revealInFinder(cx);
         } catch {}
@@ -432,6 +435,8 @@ export default class WebViewer extends View {
     if (typeof res.canGoForward === "boolean") this.canGoForward = res.canGoForward;
     if (typeof res.loading === "boolean") this.loading = res.loading;
     if (typeof res.zoom === "number" && res.zoom > 0) this.zoom = res.zoom;
+    if (typeof res.width === "string") this.width = res.width;
+    if (typeof res.dark === "boolean") this.dark = res.dark;
     if (typeof res.title === "string" && res.title) this.title = res.title;
     if (typeof res.error === "string") this.error = res.error;
     if (typeof res.url === "string" && res.url && res.url !== this.targetUrl && !this.targetFile) {
@@ -604,6 +609,8 @@ export default class WebViewer extends View {
             .child(btn("wv-zout", "−", (cx) => this.sendAction("zoom-out", cx)))
             .child(btn("wv-zrst", zoomPct, (cx) => this.sendAction("zoom-reset", cx)))
             .child(btn("wv-zin", "+", (cx) => this.sendAction("zoom-in", cx)))
+            .child(btn("wv-width", WIDTH_NAMES[this.width] ?? "全宽", (cx) => this.sendAction("width", cx)))
+            .child(btn("wv-scheme", (this.dark ?? this.lastAppearance.includes("dark")) ? "深色" : "浅色", (cx) => this.sendAction("scheme", cx)))
             .child(btn("wv-annot", "🎯 标注", (cx) => this.toggleAnnotate(cx), { accent: true })))
           .when(Boolean(this.targetFile) && !narrow, (el) => el.child(btn("wv-finder", revealInFinderLabel(app()?.platform ?? "macos"), (cx) => this.revealInFinder(cx))))
           .child(btn("wv-ext", narrow ? "↗" : "↗ 外部", (cx) => this.openExternal(cx)))

@@ -961,7 +961,7 @@ export default class ProjectSearch extends View {
             else this.open(row.f, row.m);
             cx.notify();
           })
-          .on_item_secondary_click((key, cx) => {
+          .on_item_secondary_click((key, _event, cx) => {
             const row = rows.find((x) => x.key === key);
             if (row) { this.menu(row.f, row.m); cx.notify(); }
           })))

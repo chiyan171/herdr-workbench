@@ -148,6 +148,34 @@ canonical_target_path() {
   fi
 }
 
+# Ends the programs of $TARGET that run the code from before. The mod that needs one starts it again.
+stop_programs() {
+  local daemon plist
+  for daemon in \
+    "browser-annotator/annotator-daemon.mjs" \
+    "docview/docview-daemon.mjs" \
+    "file-editor/html-daemon.mjs" \
+    "session-manager/session-daemon.mjs"; do
+    pkill -f "$TARGET/mods/$daemon" 2>/dev/null || true
+  done
+  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
+  pkill -f "$TARGET/data/docview/herdr-docrender" 2>/dev/null || true
+  pkill -f "$TARGET/data/docview/herdr-loconvert" 2>/dev/null || true
+  rm -f "$TARGET/data/docview/daemon.json" "$TARGET/data/web-viewer/daemon.json" "$TARGET/data/session-manager/daemon.json" "$TARGET/data/file-editor-preview/html-daemon.json"
+  # It ends well when told to, so launchd leaves it off. Without the login item Herdr starts it again within a minute.
+  pkill -f "$TARGET/mods/scheduler/scheduler-daemon.mjs" 2>/dev/null || true
+  # One login item per user: leave it alone when it is another Herdr's. It names its program by the real path.
+  plist="$HOME/Library/LaunchAgents/dev.herdr.workbench.scheduler.plist"
+  if grep -qF -e "$TARGET/mods/scheduler/" -e "$(canonical_target_path "$TARGET")/mods/scheduler/" "$plist" 2>/dev/null; then
+    if [ -f "$TARGET/mods/scheduler/scheduler-daemon.mjs" ]; then
+      launchctl kickstart -k "gui/$(id -u)/dev.herdr.workbench.scheduler" >/dev/null 2>&1 || true
+    else
+      rm -f "$plist"
+      launchctl bootout "gui/$(id -u)/dev.herdr.workbench.scheduler" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
 LOCKED_FOR_TARGET=0
 if [ "${HERDR_LOCKED_EXEC:-0}" = "1" ]; then
   CUR_TARGET_CANON="$(canonical_target_path "$TARGET")"
@@ -176,9 +204,8 @@ if [ "$ACTION" = "rollback" ]; then
   fi
   LOCK_OWNER_PID="${HERDR_LOCK_OWNER_PID:-$$}"
   echo "==> Rolling back latest generation in $TARGET ..."
-  pkill -f "$TARGET/mods/docview/docview-daemon.mjs" 2>/dev/null || true
-  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
   "$NODE_BIN" "$INSTALL_LIB" rollback --target "$TARGET" --lock-pid "$LOCK_OWNER_PID"
+  stop_programs
   exit 0
 fi
 
@@ -192,10 +219,9 @@ if [ "$ACTION" = "uninstall" ]; then
     exit $?
   fi
   LOCK_OWNER_PID="${HERDR_LOCK_OWNER_PID:-$$}"
-  echo "==> Uninstalling Herdr Workbench from $TARGET (preserving personal data/) ..."
-  pkill -f "$TARGET/mods/docview/docview-daemon.mjs" 2>/dev/null || true
-  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
+  echo "==> Uninstalling Herdr Workbench from $TARGET (preserving personal data/; scheduled tasks stay there and no longer run) ..."
   "$NODE_BIN" "$INSTALL_LIB" uninstall --target "$TARGET" --overlay "$OVERLAY_DIR" --lock-pid "$LOCK_OWNER_PID"
+  stop_programs
   "$NODE_BIN" "$OVERLAY_DIR/mods/powertools-settings/agent-guide.mjs" off "$TARGET"
   exit 0
 fi
@@ -411,22 +437,7 @@ fi
 
 # Reconcile stale background daemons scoped strictly to $TARGET (never affects parallel test daemons)
 if [ "$TARGET" = "$DEFAULT_TARGET" ] && [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ]; then
-  for daemon in \
-    "browser-annotator/annotator-daemon.mjs" \
-    "docview/docview-daemon.mjs" \
-    "file-editor/html-daemon.mjs" \
-    "session-manager/session-daemon.mjs"; do
-    pkill -f "$TARGET/mods/$daemon" 2>/dev/null || true
-  done
-  pkill -f "$TARGET/data/web-viewer/herdr-webview" 2>/dev/null || true
-  pkill -f "$TARGET/data/docview/herdr-docrender" 2>/dev/null || true
-  pkill -f "$TARGET/data/docview/herdr-loconvert" 2>/dev/null || true
-  rm -f "$TARGET/data/docview/daemon.json" "$TARGET/data/web-viewer/daemon.json" "$TARGET/data/session-manager/daemon.json" "$TARGET/data/file-editor-preview/html-daemon.json"
-  # It ends well when told to, so launchd leaves it off. Without the login item Herdr starts it again within a minute.
-  pkill -f "$TARGET/mods/scheduler/scheduler-daemon.mjs" 2>/dev/null || true
-  if [ "$(uname -s)" = "Darwin" ]; then
-    launchctl kickstart -k "gui/$(id -u)/dev.herdr.workbench.scheduler" >/dev/null 2>&1 || true
-  fi
+  stop_programs
 fi
 
 if [ "${HERDR_SKIP_CHECK:-0}" -ne 1 ] && command -v herdr-app >/dev/null 2>&1; then

@@ -1032,7 +1032,7 @@ async function main() {
   process.stdout.write(JSON.stringify(res) + "\n", () => process.exit(0));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((e) => {
     // The sidebar shows the last line.
     process.stderr.write(`${e?.message ?? e}\n`);

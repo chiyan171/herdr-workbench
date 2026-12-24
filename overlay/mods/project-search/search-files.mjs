@@ -236,7 +236,7 @@ export function runSearch(cwd, maxMatches = 2000, maxBytes = 3000000, rgArgs = [
   return { code: 0, stdout: chunks.join(""), stderr: "" };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , cwd, maxMatchesArg, maxBytesArg, ...rgArgs] = process.argv;
   if (!cwd) process.exit(2);
   const res = runSearch(cwd, Math.max(1, Number(maxMatchesArg) || 2000), Math.max(1024, Number(maxBytesArg) || 3000000), rgArgs);

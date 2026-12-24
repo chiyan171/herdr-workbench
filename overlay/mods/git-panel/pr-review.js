@@ -1,6 +1,6 @@
 // The review of a pull request, beside its diff: its threads (reply, resolve, give to an agent), and the drafts with the
-// last step before they go out. Opened by the diff pane with props { prReview: { pr, tip, root, on, tab, shown, … } }: `tip` is
-// the commit that shows there, `shown` the file. `thread`, `draft`, `path` or `page` say what to show first.
+// last step before they go out. Opened by the diff pane with props { prReview: { pr, tip, fork, root, on, tab, shown, … } }: `tip`
+// is the commit that shows there, `fork` where its branch began, `shown` the file. `thread`, `draft`, `path` or `page` say what to show first.
 // What is typed is kept in the shared state of the pull request at each key (pr-store.js), so closing loses nothing.
 
 import { div } from "gpui-kit";
@@ -29,7 +29,7 @@ export default class PullReview {
     this.id = p.overlay;
     this.info = p.prReview;
     this.pr = this.info.pr;
-    this.tip = this.info.tip;
+    this.tip = this.info.tip; this.fork = this.info.fork;
     this.key = reviewKey(this.pr);
     this.gitlab = this.pr.provider === "gitlab";
     this.name = `${this.gitlab ? "MR !" : "PR #"}${this.pr.number}`;
@@ -78,7 +78,7 @@ export default class PullReview {
     this.readAt = o.at;
     cx.spawn(async (cx) => {
       await cx.sleep(0);
-      if (o.tip) this.tip = o.tip;
+      if (o.tip) { this.tip = o.tip; this.fork = o.fork; }
       await this.read();
       if (this.refreshing) { this.refreshing = false; this.said = o.error ? { text: `没有读到：${o.error}` } : null; }
       cx.notify();
@@ -141,7 +141,7 @@ export default class PullReview {
       await sendItemToAgent({ provider: this.pr.provider, refLabel: `${this.gitlab ? "!" : "#"}${this.pr.number}`, title: p.title, url: p.url, sourceBranch: p.headRef, targetBranch: p.baseRef,
         author: p.author, state: p.state, draft: p.draft, threads }, agents[0], { intent: "address-comments", repoPath: this.pr.repo });
       this.chosen.clear();
-      return { ok: true, text: `已把 ${threads.length} 条讨论交给 ${agents[0].title}` };
+      return { ok: true, text: `已把 ${threads.length} 条讨论交给 ${[agents[0].title, agents[0].place].filter(Boolean).join(" · ")}` };
     }, cx);
   }
 
@@ -204,7 +204,7 @@ export default class PullReview {
     const plan = this.plan();
     this.asking = false;
     if (plan.why) { this.said = { text: plan.why }; return; }
-    const sendId = this.state().sendId ?? newId();
+    const sendId = this.state().sendId ?? newId(), { tip, fork } = this;
     this.change(() => ({ sendId })); // the same one when it is sent again
     this.run("正在提交…", async () => {
       const over = (sent, refused = {}) => {
@@ -214,13 +214,14 @@ export default class PullReview {
       };
       let r;
       try {
-        r = await askReview("submit", this.pr, { me: this.pull.me, event: plan.verdict, head: this.tip, sendId, body: plan.text, comments: plan.ready.map(({ id, body, at }) => ({ id, body, at })) }, this.runtime());
+        r = await askReview("submit", this.pr, { me: this.pull.me, event: plan.verdict, head: tip, sendId, body: plan.text, comments: plan.ready.map(({ id, body, at }) => ({ id, body, at })) }, this.runtime());
       } catch (e) {
         over(e.sent, e.refused);
         throw e;
       }
       over(r.sent, r.refused);
-      if (!r.verdict) this.change(() => ({ event: null, sendId: null }));
+      // An earlier send that arrived can have been of an older version.
+      if (!r.verdict) this.change(() => ({ event: null, sendId: null, ...(!r.before && fork && { checkpoint: { tip, fork } }) }));
       await this.read();
       setShared(READ_AGAIN, { id: prId(this.pr), at: this.readAt = Date.now() });
       this.sentUrl = r.url;
@@ -278,7 +279,7 @@ export default class PullReview {
         .child(scrollLane("pr-threads")),
       h_flex().flex_none().gap(6).items_center().flex_wrap()
         .when(Boolean(this.agents), (e) => e.child(div().text_color(t.muted).child("交给哪个 Agent？")).children(this.agents.slice(0, 8).map((a, i) =>
-          button(`agent-${i}`, [a.title, a.spaceName, pathBase(a.cwd), a.blocked ? "等确认" : a.ready ? "空闲" : "工作中"].filter(Boolean).join(" · "), t, (cx) => this.giveToAgent(cx, a), { can: !this.busy })))
+          button(`agent-${i}`, [a.title, a.place, pathBase(a.cwd), a.blocked ? "等确认" : a.ready ? "空闲" : "工作中"].filter(Boolean).join(" · "), t, (cx) => this.giveToAgent(cx, a), { can: !this.busy })))
           .child(button("agent-no", "取消", t, () => { this.agents = null; })))
         .child(div().flex_1())
         .when(!this.agents, (e) => e.child(button("give", n ? `交给 Agent 处理 (${n})` : "选中讨论后可交给 Agent", t, (cx) => this.giveToAgent(cx), { can: n > 0 && !this.busy }))),

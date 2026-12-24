@@ -1,5 +1,5 @@
 // Zero-dep pure-Node OOXML + streaming CSV/TSV engine: namespace-agnostic XLSX/DOCX/PPTX, ZIP64, UTF-8/GB18030 CSV.
-import { readFileSync, writeFileSync } from "fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { inflateRawSync } from "zlib";
 import { pathToFileURL } from "url";
 import { formatCell, isDateFormat } from "./numfmt.mjs";
@@ -354,7 +354,7 @@ export function parsePptxBuffer(buf) {
   }).join("\n\n---\n\n") || "(Empty presentation)";
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const [, , cmd, file, arg3, arg4, arg5] = process.argv, buf = readFileSync(file);
   const res = cmd === "xlsx" ? parseXlsxBuffer(buf, Number(arg3) || 0)
     : cmd === "delimited" ? parseDelimitedBuffer(buf, arg3 || "Sheet1", arg4 === "tsv" ? "\t" : arg4 === "csv" ? null : arg4 || null)

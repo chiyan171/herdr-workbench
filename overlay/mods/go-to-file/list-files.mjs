@@ -109,7 +109,7 @@ export function listProjectFiles(cwd, maxLines = 25001, maxBytes = 4000000, patt
   return buf.length > maxBytes ? buf.subarray(0, maxBytes).toString("utf8") : out;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , cwd, maxLinesArg, maxBytesArg, ...patterns] = process.argv;
   if (!cwd) process.exit(2);
   const maxLines = Math.max(1, Number(maxLinesArg) || 25001);

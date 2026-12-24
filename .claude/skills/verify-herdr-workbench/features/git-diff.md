@@ -26,6 +26,8 @@ Preconditions:
 - **Find from the pane.** `node $V do git-diff.focus`, then `n` and `shift-n`. `s` changes the layout; the matches are counted again, a pair of lines as one.
 - **Letters are text in the field.** `cmd-f`, `node $V type sovijwk`: `没有找到`, and the file and the layout stay. `escape` closes the bar and `j` goes to the next file.
 - **Ignore whitespace.** `node $V key i` on a file with a changed line and lines that only moved right: only the changed line is marked, and `Stage hunk` is gone. A file with nothing else says `只改了空白，已忽略`.
+- **Viewed from the list.** A right-click on a file that is not open marks it (`1/3 Viewed`). Open it: the mark stays. Change its text to as many lines: the mark goes.
+- **A conflict.** Make one as in [git-commit.md](git-commit.md): the file is in the list once, with `!`, and not under `STAGED`. The list needs a pane 700 wide.
 - **The buttons** `查找`, `忽略空白`, `‹`, `›` and `×` do the same. Take the points of the last three from a screenshot.
 
 ## Gotchas

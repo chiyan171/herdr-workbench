@@ -775,3 +775,6 @@ export function countHostStart(starts, now = Date.now()) {
   if (at.length >= 5) throw new Error(HOST_GAVE_UP);
   return { at: [...at, now] };
 }
+
+// The widths of a page, as the host names them.
+export const WIDTH_NAMES = { "": "全宽", phone: "手机", tablet: "平板", desktop: "桌面" };

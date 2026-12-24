@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
+import { cx, find, GitDiff, gitEnv, kept, posix, settle, tmp, W } from "./forge-harness.mjs";
 
 import * as diff from "../overlay/mods/git-diff/diff.js";
 import * as review from "../overlay/mods/git-diff/review.js";
@@ -225,4 +226,78 @@ test("GD9: a note made while whitespace is ignored finds its line in the diff th
   const without = review.anchors(diff.parse("@@ -1,5 +1,5 @@\n top\n a\n-X\n+Y\n b\n end\n", true));
   assert.deepEqual([...without.values()].map((a) => review.relocate(a, plain)?.line), [3, 3]);
   assert.equal(review.relocate({ ...without.get("old3"), line: 9 }, plain), null);
+});
+
+// The pane on the uncommitted changes of a repository, as the person sees it.
+async function uncommitted(root) {
+  W.reset(); kept.clear(); W.programs = ["sh", "head"];
+  W.props = { tab: "t1" };
+  const d = new GitDiff(), draw = async () => { d.render(cx); await settle(); d.render(cx); await settle(); };
+  d.init({}, cx);
+  d.render(cx);
+  W.shared["git-diff.open"] = { tab: "t1", root, on: null, source: { kind: "work" }, at: Date.now() };
+  await draw();
+  const rightClick = async (path) => { const list = find(d, "gd-files-vlist"); list.pickRight(list.keys.find((k) => d._listRowByKey.get(k)?.file?.path === path)); await draw(); };
+  const again = async () => { d.lists(cx); await draw(); };
+  return { d, draw, rightClick, again, marked: () => d.all().filter((f) => d.isViewed(f)).map((f) => f.path) };
+}
+const repository = (name) => {
+  const root = join(tmp, name), git = (...args) => execFileSync("git", args, { cwd: root, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  execFileSync("git", ["init", "-q", "-b", "main", root], { env: gitEnv });
+  const write = (path, text) => writeFileSync(join(root, path), text), commit = (message) => { git("add", "-A"); git("commit", "-qm", message); };
+  write("a.txt", "one\n"); write("b.txt", "one\n"); commit("base");
+  return { root, git, write, commit };
+};
+
+test("GD10: an uncommitted file that is marked in the list stays marked when it is opened, until its text changes", posix, async () => {
+  const { root, write } = repository("gd10");
+  write("a.txt", "two\n"); write("b.txt", "two\n");
+  const { d, draw, rightClick, again, marked } = await uncommitted(root);
+  assert.equal(d.cur.path, "a.txt");
+  await rightClick("b.txt");
+  assert.deepEqual(marked(), ["b.txt"]);
+  d.select(d.all()[1], cx); await draw();
+  assert.deepEqual([d.cur.path, marked()], ["b.txt", ["b.txt"]]);
+  await again();
+  assert.deepEqual(marked(), ["b.txt"]);
+  write("b.txt", "2\n"); // as many lines as before
+  await again();
+  assert.deepEqual(marked(), []);
+});
+
+test("GD11: a file in conflict is in the list once", posix, async () => {
+  const { root, git, write, commit } = repository("gd11");
+  git("checkout", "-qb", "side"); write("a.txt", "side\n"); commit("side");
+  git("checkout", "-q", "main"); write("a.txt", "main\n"); commit("main");
+  assert.throws(() => git("merge", "side"));
+  write("b.txt", "two\n");
+  const { d } = await uncommitted(root);
+  assert.deepEqual(d.all().map((f) => [f.path, f.mark]), [["a.txt", "!"], ["b.txt", "M"]]);
+});
+
+test("GD12: nothing in the code, a name or a note can steer the terminal that a prompt is typed into", () => {
+  const evil = "x\u001b[201~\r\u0003\u009b31m\u0007", note = { path: `${evil}.js`, body: `line one\nline\ttwo ${evil}`, revision: "a".repeat(40), anchor: { side: "new", line: 3, text: `\tcode ${evil}` } };
+  for (const source of [{ kind: "work" }, { kind: "branch", branch: `refs/heads/${evil}`, base: "refs/heads/main" }, { kind: "pr", provider: "github", repo: evil, number: 7 }]) {
+    for (const structured of [true, false]) {
+      const prompt = review.formatReviewPrompt(source, "b".repeat(40), [{ note, line: 3 }], { root: `/r/${evil}`, structured });
+      assert.doesNotMatch(prompt, /[^\P{Cc}\n\t]/u);
+      assert.match(prompt, /code x\[201~/);
+      assert.match(prompt, /line one\nline\ttwo/);
+    }
+  }
+});
+
+test("GD13: the notes are counted when they change, and not at each draw", posix, async () => {
+  const { root, write } = repository("gd13");
+  write("a.txt", "two\n");
+  const { d } = await uncommitted(root), note = { id: "n1", path: "a.txt", body: "why", anchor: { side: "new", line: 1, text: "two", before: null, after: null } };
+  W.shared[d.notesKey] = { notes: [note] };
+  d.render(cx);
+  const { _fileNoteCounts: files, _lineNoteCounts: lines } = d;
+  assert.deepEqual([files.get("a.txt"), lines.get("new1")], [1, 1]);
+  d.render(cx);
+  assert.equal(d._fileNoteCounts, files); assert.equal(d._lineNoteCounts, lines);
+  W.shared[d.notesKey] = { notes: [note, { ...note, id: "n2" }] };
+  d.render(cx);
+  assert.deepEqual([d._fileNoteCounts.get("a.txt"), d._lineNoteCounts.get("new1")], [2, 2]);
 });

@@ -3,6 +3,7 @@ import * as herdr from "herdr";
 import { appHome, exec, home } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+import { askHelper } from "./pr-store.js";
 const app = () => herdr.window?.();
 import { accountFor, accountHosts, accountOf, bindAccount, withFound } from "./forge-account.js";
 import {
@@ -768,6 +769,8 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
             isDraft: Boolean(pr.draft),
             headRefName: pr.head?.ref || "",
             baseRefName: pr.base?.ref || "",
+            headRefOid: pr.head?.sha,
+            autoMergeRequest: pr.auto_merge && { enabledBy: pr.auto_merge.enabled_by },
             author: { login: pr.user?.login || "unknown" },
             updatedAt: pr.updated_at || pr.created_at || "",
             url: pr.html_url || "",
@@ -836,10 +839,10 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
       } catch {}
     }
     if (provider === "github") {
-      const fields = "number,title,body,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,reviews,files,commits,additions,deletions,changedFiles,mergeable,statusCheckRollup";
-      const args = ["pr", "view", String(number), "--json", fields];
-      if (repo) args.push("--repo", repo);
-      const raw = parseCliJson(await runCli("github", args, { cwd, on, repo }), "object");
+      const fields = "number,title,body,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,reviews,files,commits,additions,deletions,changedFiles,mergeable,statusCheckRollup,headRefOid";
+      const view = (more) => runCli("github", ["pr", "view", String(number), "--json", fields + more, ...(repo ? ["--repo", repo] : [])], { cwd, on, repo });
+      // An old gh does not know autoMergeRequest, and then says nothing of the rest either.
+      const raw = parseCliJson(await view(",autoMergeRequest").catch((e) => { if (e.kind !== "old-cli") throw e; return view(""); }), "object");
       if (!Number.isFinite(Number(raw.number)) || Number(raw.number) <= 0) throw new Error("GitHub CLI 返回无效 PR 详情");
       return normalizeGithubPr(raw);
     }
@@ -1007,25 +1010,6 @@ export async function reviewItem(provider, number, { action = "approve", body = 
   return commentItem("gitlab", number, body, { cwd, on, repo }).then(() => null, (e) => ({ noteError: String(e?.message ?? e) }));
 }
 
-export async function mergeItem(provider, number, { method = "merge", deleteBranch = false } = {}, { cwd, on, repo = "" } = {}) {
-  if (provider === "github") {
-    const args = ["pr", "merge", String(number), method === "squash" ? "--squash" : method === "rebase" ? "--rebase" : "--merge"];
-    if (deleteBranch) args.push("--delete-branch");
-    if (repo) args.push("--repo", repo);
-    const out = await runCli("github", args, { cwd, on, timeout: 45000, repo });
-    clearForgeCache("list:github:"); clearForgeCache("view:github:");
-    return out;
-  }
-  const args = ["mr", "merge", String(number), "--yes"];
-  if (method === "squash") args.push("--squash");
-  else if (method === "rebase") args.push("--rebase");
-  if (deleteBranch) args.push("--remove-source-branch");
-  if (repo) args.push("-R", repo);
-  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000, repo });
-  clearForgeCache("list:gitlab:"); clearForgeCache("view:gitlab:");
-  return out;
-}
-
 export async function updateBranch(provider, number, { cwd, on, repo = "" } = {}) {
   if (provider === "github") {
     const args = ["pr", "update-branch", String(number)];
@@ -1061,26 +1045,30 @@ export async function setCloseState(provider, number, close, { cwd, on, repo = "
   return out;
 }
 
-export async function createItem(provider, { title, body = "", base = "", draft = false } = {}, { cwd, on, repo = "", remotes = null } = {}) {
+// What pr-cli.mjs does: with the account here, wherever the repository is.
+const askForge = (op, provider, repo, more, number = 0) => askHelper("pr-cli.mjs", op, { provider, repo, number }, more, { exec, home: home(), appHome: appHome(), platform: app()?.platform });
+
+export const lookForCreate = (provider, repo, more) => askForge("look", provider, repo, more);
+
+// `repo`: where `branch` is. This checkout must push there, and to nothing else. `to`: where the pull request goes.
+export async function createItem(provider, { title, body = "", base = "", draft = false, reviewers = [], branch = "", to = "" } = {}, { cwd, on, repo = "", remotes = null } = {}) {
   if (!String(title ?? "").trim()) throw new Error("标题不能为空");
   const verified = await verifyLocalRemoteForAction(provider, repo, { cwd, on, direction: "push", remotes, requireTarget: true });
-  const targetRepo = String(repo || verified?.entry?.spec || "").trim();
-  if (!targetRepo) throw new Error("请先选择或配置唯一已验证的目标仓库，再执行创建操作");
-  if (provider === "github") {
-    const args = ["pr", "create", "--title", title.trim(), "--body", body.trim(), "--repo", targetRepo];
-    if (base.trim()) args.push("--base", base.trim());
-    if (draft) args.push("--draft");
-    const out = await runCli("github", args, { cwd, on, timeout: 45000, localOnly: false, repo: targetRepo });
-    clearForgeCache("list:github:");
-    return out.trim();
-  }
-  const args = ["mr", "create", "--title", title.trim(), "--description", body.trim(), "--yes", "-R", targetRepo];
-  if (base.trim()) args.push("--target-branch", base.trim());
-  if (draft) args.push("--draft");
-  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false, repo: targetRepo });
-  clearForgeCache("list:gitlab:");
-  return out.trim();
+  const from = repo || verified.entry.spec;
+  try { return await askForge("create", provider, to || from, { head: { repo: from, branch }, base, title: title.trim(), body: body.trim(), draft, reviewers }); }
+  finally { clearForgeCache(`list:${provider}:`); }
 }
+
+// Each is about one pull request, and answers what the server says became of it: see pr-cli.mjs.
+export const landing = (provider, number, { repo }) => askForge("state", provider, repo, {}, number);
+const act = (op) => async (provider, number, { repo, ...more }) => {
+  try { return await askForge(op, provider, repo, more, number); } finally { clearForgeCache(`list:${provider}:`); clearForgeCache(`view:${provider}:`); }
+};
+/** `sha`: the commit the person saw. `later`: the server merges it when it may. */
+export const mergeItem = act("merge");
+export const stopAutoMerge = act("stop");
+export const revertItem = act("revert");
+export const rerunChecks = act("rerun");
 
 function hashShort(str) {
   let h = 2166136261;
@@ -1192,8 +1180,9 @@ export async function inspectSyncTarget(parentDir, folderName) {
 
 export async function syncRepoToLocal({ provider = "gitlab", repo, parentDir, folderName, mode = "default", branch = "", protocol = "", profile = null } = {}) {
   const full = await loadForgeConfig(false);
-  const own = accountOf(full[provider], provider, repo?.spec);
-  const prof = own.boundBy ? own : profile || full[provider];
+  const own = accountOf(full[provider], provider, repo?.spec), chosen = own.boundBy ? own : profile || full[provider];
+  // The clone goes to the server of the repository, so the token of another one stays here.
+  const prof = repoMatchesConfiguredHost(repo?.spec, chosen.host, provider) ? chosen : { ...chosen, host: "", token: "" };
   const cloneUrl = resolveRepoCloneUrl(repo, prof, protocol);
   if (!cloneUrl) return { ok: false, error: "无法解析该仓库的克隆地址" };
   const nodeBin = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });

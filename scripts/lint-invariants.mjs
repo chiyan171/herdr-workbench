@@ -1037,7 +1037,7 @@ for (const modName of mods) {
     }
     // A mod that asks for another version than the host has would start a new host every time.
     const version = swiftSrc.match(/^let DAEMON_VERSION = (\d+)$/m)?.[1];
-    for (const rel of [wvMainRel, "overlay/mods/file-editor/webview-bridge.js", "overlay/mods/file-explorer/main.js"]) {
+    for (const rel of [wvMainRel, "overlay/mods/web-viewer/page-cli.mjs", "overlay/mods/file-editor/webview-bridge.js", "overlay/mods/file-explorer/main.js"]) {
       if (!fs.readFileSync(path.join(REPO_ROOT, rel), "utf8").includes(`const HOST_VERSION = ${version};`)) fail(rel, 1, "LINT-WV-1", `must ask for version ${version} of the web view host (DAEMON_VERSION in ${wvSwiftRel})`);
     }
   }
@@ -1559,7 +1559,7 @@ export function checkRenderStateCreation(src, rel = "<inline>") {
   return found;
 }
 
-const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isCli = process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isCli) {
   const { violations: found, modCount } = runLint();
   if (found.length > 0) {

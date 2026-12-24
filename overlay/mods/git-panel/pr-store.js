@@ -18,17 +18,20 @@ export async function savedReview(appHome, pr) {
 }
 
 /** Runs an `op` of review-cli.mjs. `at`: { exec, home, appHome, platform }. Rejects with { kind, refused, sent }. */
-export async function askReview(op, pr, more, at) {
+export const askReview = (op, pr, more, at) => askHelper("review-cli.mjs", op, pr, more, at);
+
+/** The same for any helper of the Git panel that takes a job file and prints { ok, … }. */
+export async function askHelper(helper, op, pr, more, at) {
   const node = await findNodeBin(at);
-  if (!node) throw new Error("没有找到 Node.js，不能读取评审");
+  if (!node) throw new Error("没有找到 Node.js，不能连接 GitHub 或 GitLab");
   const bin = pr.provider === "gitlab" ? "glab" : "gh", dir = folder(at.appHome);
   const job = { ...more, op, dir, id: prId(pr), pr: { provider: pr.provider, repo: pr.repo, number: pr.number }, bin: (await findToolBin(bin, { ...at, noSubprocess: true })) || bin };
   await mkdir(dir, { recursive: true }).catch(() => {});
   const file = `${dir}/job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.json`;
   await writeFile(file, JSON.stringify(job), "utf8");
-  const r = await at.exec(node, [`${at.appHome}/mods/git-panel/review-cli.mjs`, file], { cwd: at.home, timeout: 300000 });
+  const r = await at.exec(node, [`${at.appHome}/mods/git-panel/${helper}`, file], { cwd: at.home, timeout: 300000 });
   let said;
-  try { said = JSON.parse(r.stdout); } catch { throw new Error((r.stderr || r.stdout || "读取评审的程序没有回应").trim().split("\n").at(-1)); }
+  try { said = JSON.parse(r.stdout); } catch { throw new Error((r.stderr || r.stdout || "连接 GitHub 或 GitLab 的程序没有回应").trim().split("\n").at(-1)); }
   if (!said.ok) throw Object.assign(new Error(said.error.message), said.error);
   return said;
 }

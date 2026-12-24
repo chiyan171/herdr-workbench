@@ -9,7 +9,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 4
+let DAEMON_VERSION = 6
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -276,6 +276,14 @@ func runTool(_ executable: String, _ args: [String]) -> (code: Int32, stdout: St
   }
 }
 
+/// Another one after every save, which may replace the file or rewrite it in place. Empty when it is not there.
+func fileStamp(_ path: String) -> String {
+  var info = stat()
+  guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return "" }
+  let m = info.st_mtimespec, c = info.st_ctimespec
+  return "\(info.st_dev):\(info.st_ino):\(info.st_size):\(m.tv_sec):\(m.tv_nsec):\(c.tv_sec):\(c.tv_nsec)"
+}
+
 // MARK: - Custom Borderless Key-Capable Panel
 
 final class WebHostPanel: NSPanel {
@@ -314,7 +322,7 @@ final class WebHostPanel: NSPanel {
     // Only what the person does in the page itself, not on a card over it.
     if event.type == .leftMouseDown || event.type == .keyDown, let page = page,
        let at = event.type == .keyDown ? firstResponder as? NSView : contentView?.hitTest(event.locationInWindow),
-       at.isDescendant(of: page.webView) { page.personActed() }
+       at.isDescendant(of: page.webView) { page.personActed(); page.tab?.agentLeads = false }
     super.sendEvent(event)
   }
 }
@@ -399,18 +407,34 @@ final class Card: NSView {
 
 // MARK: - A page: its web view, and what it may ask of the person
 
+/// How wide a page can be made, in its own pixels.
+let WIDTHS: [(name: String, px: Double)] = [("phone", 390), ("tablet", 820), ("desktop", 1280)]
+func isDark(_ appearance: NSAppearance) -> Bool { appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
+
+/// What lies around a page that is narrower than its tab.
+final class Stage: NSView {
+  var place: () -> Void = {}
+  override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); place() }
+  override var wantsUpdateLayer: Bool { true }
+  override func updateLayer() { layer?.backgroundColor = NSColor.underPageBackgroundColor.cgColor }
+}
+
 /// What a tab and a sign-in window have in common. WebKit ends the program when a question of a page never gets its answer: see leave().
 class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate {
   let webView: WKWebView
-  let view = NSView()
+  let view = Stage()
   weak var owner: WebViewDaemon?
   /// The tab it belongs to: itself, or for a sign-in window the tab that opened it.
   var tab: TabSlot? { nil }
   /// Loaded ahead of a click, so nobody sees it yet.
   var unseen: Bool { false }
-  var pageZoom: Double = 1.0
+  private(set) var pageZoom: Double = 1.0
+  /// One of WIDTHS, or empty: as wide as the tab.
+  private(set) var width = ""
   private let cards = NSStackView()
   private var notices: [Card] = []
+  /// Stays on top of the others, whatever the page does.
+  private(set) var standing: Card?
   private var finder: Card?
   private let query = NSSearchField()
   private var chooser: NSOpenPanel?
@@ -431,9 +455,11 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
     super.init()
     if #available(macOS 13.3, *) { webView.isInspectable = true }
     view.frame = webView.frame
+    view.wantsLayer = true
     view.autoresizingMask = [.width, .height]
-    webView.autoresizingMask = [.width, .height]
+    webView.autoresizingMask = []
     view.addSubview(webView)
+    view.place = { [weak self] in self?.place() }
     cards.orientation = .vertical
     cards.spacing = 6
     cards.translatesAutoresizingMaskIntoConstraints = false
@@ -460,7 +486,7 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
   func leave() {
     leaving = true
     chooser?.cancel(nil)
-    for case let card as Card in cards.arrangedSubviews where !notices.contains(card) { card.end(nil) }
+    for case let card as Card in cards.arrangedSubviews where !notices.contains(card) && card !== standing { card.end(nil) }
     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.arrive() }
   }
 
@@ -486,6 +512,13 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
     case "zoom-in": zoom(min(2.5, (pageZoom * 10 + 1).rounded() / 10))
     case "zoom-out": zoom(max(0.5, (pageZoom * 10 - 1).rounded() / 10))
     case "zoom-reset": zoom(1.0)
+    case "width":
+      let names = [""] + WIDTHS.map(\.name), next = names[(names.firstIndex(of: width)! + 1) % names.count]
+      width = next == "desktop" && view.bounds.width / pageZoom >= WIDTHS.last!.px ? "" : next
+      place()
+    case "scheme":
+      let dark = !isDark(webView.effectiveAppearance)
+      webView.appearance = dark == isDark(view.effectiveAppearance) ? nil : NSAppearance(named: dark ? .darkAqua : .aqua)
     case "find": openFind()
     case "find-next": search(back: false)
     case "find-prev": search(back: true)
@@ -496,7 +529,22 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
 
   private func zoom(_ to: Double) {
     pageZoom = to
-    webView.pageZoom = to
+    place()
+  }
+
+  /// A page wider than its tab is made smaller, so it still lays itself out for its width.
+  private func place() {
+    let all = view.bounds.size, full = all.width / pageZoom, px = WIDTHS.first { $0.name == width }?.px ?? full
+    let wide = width == "desktop" ? max(px, full) : px, scale = min(pageZoom, all.width / wide)
+    guard scale > 0 else { return }
+    webView.frame = NSRect(x: ((all.width - wide * scale) / 2).rounded(), y: 0, width: (wide * scale).rounded(), height: all.height)
+    webView.pageZoom = scale
+  }
+
+  func resetLook() {
+    width = ""
+    webView.appearance = nil
+    zoom(1.0)
   }
 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -540,6 +588,23 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
 
   func clearNotices() {
     for card in notices { card.end(nil) }
+    standing?.end(nil)
+  }
+
+  func stand(_ text: String, button: String, pressed: @escaping () -> Void) {
+    let card = Card("", text, buttons: [button]) { if $0 != nil { pressed() } }
+    card.buttons[0].keyEquivalent = ""
+    cards.insertArrangedSubview(card, at: 0)
+    standing = card
+  }
+
+  /// A question the person does not expect: no key answers it, nor a click that was on its way when it came.
+  func askAside(_ title: String, _ text: String, buttons: [String], answer: @escaping (String?) -> Void) -> Card {
+    let card = Card(title, text, buttons: buttons, answer: answer)
+    for button in card.buttons { button.keyEquivalent = ""; button.isEnabled = false }
+    cards.addArrangedSubview(card)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { for button in card.buttons { button.isEnabled = true } }
+    return card
   }
 
   private func fade(_ card: Card) {
@@ -635,13 +700,27 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
     return popup.webView
   }
 
-  // MARK: Downloads
+  // MARK: Where a page goes, and downloads
+
+  /// Asked before the page itself, not a frame in it, goes to another address.
+  func mayGo(_ url: URL?, _ then: @escaping (Bool) -> Void) { then(true) }
+  func frameCame(from url: URL?) {}
 
   func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-    decisionHandler(!navigationAction.shouldPerformDownload ? .allow : unseen ? .cancel : .download)
+    let policy: WKNavigationActionPolicy = !navigationAction.shouldPerformDownload ? .allow : unseen ? .cancel : .download
+    guard navigationAction.targetFrame?.isMainFrame == true else { decisionHandler(policy); return }
+    if navigationAction.navigationType == .backForward { frameCame(from: nil) }
+    mayGo(navigationAction.request.url) { decisionHandler($0 ? policy : .cancel) }
   }
 
   func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+    guard navigationResponse.isForMainFrame else { frameCame(from: navigationResponse.response.url); decide(navigationResponse, decisionHandler); return }
+    mayGo(navigationResponse.response.url) { [weak self] in
+      if $0, let self = self { self.decide(navigationResponse, decisionHandler) } else { decisionHandler(.cancel) }
+    }
+  }
+
+  private func decide(_ navigationResponse: WKNavigationResponse, _ decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
     let kept = (navigationResponse.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased().hasPrefix("attachment") ?? false
     if navigationResponse.canShowMIMEType && !kept { decisionHandler(.allow); return }
     if unseen {
@@ -859,6 +938,22 @@ final class TabSlot: Page, WKScriptMessageHandler {
   var overlayMounted: Bool = false
   var pendingOverlayExpand: Bool = false
   var childPickerRegistered: Bool = false
+  // The local files of the page as they were when it was loaded, and as the last look found them.
+  private var files: [String: String] = [:]
+  private var seen: [String: String] = [:]
+  private var typedIn: [WKFrameInfo] = []
+  private var held: Card?
+  /// The agent did the last thing here, not the person: where the page goes next is the agent's doing.
+  var agentLeads = false
+  /// What the person said about each site, for as long as this tab is open.
+  private var agentSites: [String: Bool] = [:]
+  private var agentWaits: [String: (card: Card, then: [(Bool) -> Void])] = [:]
+  private var agentBarred: String?
+  private var agentSeen = Date.distantPast
+  /// The sites of the frames in the page, or nil when it came back from the history and nobody saw them load.
+  private var frameSites: Set<String>? = []
+  private var cameBack = false
+  private var pages = 0
   override var tab: TabSlot? { self }
   override var unseen: Bool { tabId.hasPrefix("__") }
 
@@ -885,6 +980,18 @@ final class TabSlot: Page, WKScriptMessageHandler {
           window.__herdrAnnotatorBridge(JSON.stringify({ reqId: "lazy", action: "lazy_expand", payload: {} }));
         }
       }, true);
+      const typed = new Set();
+      document.addEventListener("input", (ev) => {
+        if (!ev.isTrusted || window.__herdrAgentTypes) return;
+        if (!typed.size) window.__herdrAnnotatorBridge(JSON.stringify({ action: "typed" }));
+        typed.add(ev.composedPath()[0]);
+      }, true);
+      window.__herdrTyped = typed;
+      // A page can show a password as plain text. It stays one.
+      const secrets = window.__herdrSecrets = new WeakSet();
+      new MutationObserver((all) => { for (const m of all) if (/^password$/i.test(m.oldValue ?? "")) secrets.add(m.target); })
+        .observe(document, { subtree: true, attributes: true, attributeFilter: ["type"], attributeOldValue: true });
+      window.__herdrHoldsWork = () => Boolean(window.__herdrAnnotatorUnsent?.()) || [...typed].some((el) => el.isConnected && el.value !== "" && el.id !== "__herdr_annotator_host");
     })();
     """
     ucc.addUserScript(WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: ANNOTATOR_WORLD))
@@ -914,8 +1021,9 @@ final class TabSlot: Page, WKScriptMessageHandler {
     currentTitle = ""
     lastError = ""
     isLoading = false
-    pageZoom = 1.0
-    webView.pageZoom = 1.0
+    agentLeads = false
+    agentSites = [:]
+    resetLook()
     overlayMounted = false
     pendingOverlayExpand = false
     webView.loadHTMLString("<!doctype html><html><body></body></html>", baseURL: nil)
@@ -927,6 +1035,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
   }
 
   func load(urlStr: String?, filePath: String?, readRoot: String?) {
+    agentLeads = false
     leave()
     lastError = ""
     if let f = filePath, !f.isEmpty {
@@ -953,12 +1062,200 @@ final class TabSlot: Page, WKScriptMessageHandler {
     isLoading = true
     lastError = ""
     if let u = webView.url?.absoluteString { currentUrl = u }
+    files = [:]
+    if let url = webView.url, url.isFileURL { files[url.path] = fileStamp(url.path) }
+  }
+
+  override func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    super.webView(webView, didCommit: navigation)
+    typedIn = []
+    held?.end(nil)
+    pages += 1
+    frameSites = cameBack ? nil : []
+    cameBack = false
+  }
+
+  @discardableResult
+  override func act(_ action: String) -> Bool {
+    if ["back", "forward", "reload"].contains(action) { agentLeads = false }
+    return super.act(action)
+  }
+
+  // MARK: An agent at work in this page
+
+  override func mayGo(_ url: URL?, _ then: @escaping (Bool) -> Void) {
+    guard agentLeads, let url = url, let site = agentSite(url.scheme, url.host) else { then(true); return }
+    agentMay(site) { [weak self] yes in
+      if !yes { self?.isLoading = false; self?.agentBarred = site }
+      then(yes)
+    }
+  }
+
+  override func frameCame(from url: URL?) {
+    guard let url = url else { cameBack = true; return }
+    if let site = agentSite(url.scheme, url.host) { frameSites?.insert(site) }
+  }
+
+  /// May the agent see this site and act there? Pages of this computer yes, any other as the person says.
+  func agentMay(_ site: String, _ then: @escaping (Bool) -> Void) {
+    if site.isEmpty || ["localhost", "127.0.0.1", "::1"].contains(site) || site.hasSuffix(".localhost") { then(true); return }
+    if let said = agentSites[site] { then(said); return }
+    if agentWaits[site] != nil { agentWaits[site]!.then.append(then); return }
+    let card = askAside("Agent 想看和操作 \(site)", "你可能登录了这个网站。允许后，Agent 能看到页面上的内容，也能替你点击和填写。只对这个标签页有效。", buttons: ["不允许", "允许"]) { [weak self] pressed in
+      guard let self = self, let all = self.agentWaits.removeValue(forKey: site)?.then else { return }
+      if let pressed = pressed { self.agentSites[site] = pressed == "允许" }
+      for one in all { one(pressed == "允许") }
+    }
+    agentWaits[site] = (card, [then])
+  }
+
+  func endAgent() {
+    agentLeads = false
+    standing?.end(nil)
+    for (_, wait) in agentWaits { wait.card.end(nil) }
+  }
+
+  private func agentIsHere() {
+    agentSeen = Date()
+    if standing?.superview != nil { return }
+    stand("Agent 正在操作这个网页。", button: "停止") { [weak self] in
+      guard let self = self else { return }
+      self.owner?.stopAgents(in: self)
+    }
+    agentGoes()
+  }
+
+  private func agentGoes() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+      guard let self = self, self.standing?.superview != nil else { return }
+      if Date().timeIntervalSince(self.agentSeen) > 60 { self.standing?.end(nil) } else { self.agentGoes() }
+    }
+  }
+
+  /// Runs in the world of the host's own scripts, where the page sees and changes nothing. It checks the site itself:
+  /// the address the web view gives can be that of the next page already.
+  private func inPage(_ what: String, _ more: [String: Any] = [:], _ then: @escaping ([String: Any]) -> Void) {
+    let given: [String: Any] = ["what": what, "site": more["site"] ?? "", "ref": more["ref"] ?? "", "text": more["text"] ?? ""]
+    webView.callAsyncJavaScript(AGENT_JS, arguments: given, in: nil, in: ANNOTATOR_WORLD) { answer in
+      switch answer {
+      case .success(let value): then(value as? [String: Any] ?? ["error": "The page gave no answer."])
+      case .failure(let error): then(["error": "The page gave no answer: \(error.localizedDescription)"])
+      }
+    }
+  }
+
+  /// Which page is here, if the agent may know. It waits for the person's answer.
+  private func agentPage(_ then: @escaping ([String: Any]) -> Void) {
+    inPage("where") { [weak self] at in
+      guard let self = self else { return }
+      guard let site = agentSite(at["scheme"] as? String, at["site"] as? String) else { then(["error": at["error"] ?? "There is no web page here."]); return }
+      self.agentMay(site) { yes in
+        if self.owner?.agentsStopped == true { then(["error": AGENT_STOPPED]) } else if yes { then(at.merging(["site": site]) { $1 }) } else { then(["error": agentRefused(site)]) }
+      }
+    }
+  }
+
+  func agentActs(_ what: String, _ body: [String: Any], _ done: @escaping ([String: Any]) -> Void) {
+    agentPage { [weak self] at in
+      guard let self = self else { return }
+      if at["error"] != nil { done(at); return }
+      self.agentIsHere()
+      if what == "screenshot" { self.agentShot(at["site"] as! String, body, done); return }
+      if what != "read" { self.agentLeads = true }
+      self.inPage(what, body.merging(["site": at["site"]!]) { $1 }) { answer in
+        if what == "read" || answer["error"] != nil { done(answer) } else { self.agentRests(done) }
+      }
+    }
+  }
+
+  /// A picture shows the frames too, so it needs the person's word for their sites as well.
+  private func agentShot(_ site: String, _ body: [String: Any], _ done: @escaping ([String: Any]) -> Void) {
+    guard let sites = frameSites else { done(["error": "This page came back from the history, so it is not known what the frames in it show. Open its address again, then take the picture."]); return }
+    let page = pages
+    func next(_ left: [String]) {
+      if let one = left.first {
+        agentMay(one) { [weak self] yes in
+          if yes { next(Array(left.dropFirst())) } else { done(["error": self?.owner?.agentsStopped == true ? AGENT_STOPPED : agentRefused(one)]) }
+        }
+        return
+      }
+      inPage("hidden", ["site": site]) { [weak self] answer in
+        guard let self = self else { return }
+        if answer["error"] != nil { done(answer); return }
+        self.webView.takeSnapshot(with: nil) { image, error in
+          // Another page or frame may have come while the picture was taken.
+          guard self.pages == page, self.frameSites == sites else { done(["error": AGENT_MOVED]); return }
+          done(savePicture(image, to: body["path"] as? String ?? "") ?? ["error": error?.localizedDescription ?? "The picture could not be saved."])
+        }
+      }
+    }
+    next(sites.sorted())
+  }
+
+  /// Says where the page is once it has come to rest, or that the person has a question to answer.
+  func agentRests(_ done: @escaping ([String: Any]) -> Void) {
+    agentIsHere()
+    agentBarred = nil
+    let began = Date()
+    var quiet = false // seen once already: a page that may go on does not load at once
+    func look() {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        guard let self = self else { return }
+        let waited = Date().timeIntervalSince(began), loads = self.isLoading || self.webView.isLoading
+        if !self.agentWaits.isEmpty {
+          quiet = false
+          if waited > 90 { done(["error": AGENT_WAITS]) } else { look() }
+        } else if self.owner?.agentsStopped == true { done(["error": AGENT_STOPPED]) } else if let site = self.agentBarred {
+          done(["error": "The page was to go on to \(site). \(agentRefused(site))"])
+        } else if loads ? waited < 15 : !quiet { quiet = !loads; look() } else {
+          self.agentPage { at in
+            var at = at
+            if !self.popups.isEmpty { at["note"] = "A window of the page is open over it. Only the user can use that one." }
+            done(at.merging(["tab": self.tabId, "loading": self.isLoading]) { $1 })
+          }
+        }
+      }
+    }
+    look()
+  }
+
+  /// Is there text of the person that another page would wipe out?
+  func hasWork(_ then: @escaping (Bool) -> Void) { holdsWork([nil] + typedIn, then) }
+
+  /// Loads the page again once its files have been saved, and the saving is over.
+  func followFiles() {
+    guard let path = webView.url?.path, webView.url?.isFileURL == true, files[path] != nil, !webView.isLoading else { return }
+    let now = Dictionary(uniqueKeysWithValues: files.keys.map { ($0, fileStamp($0)) })
+    defer { seen = now }
+    guard now != files, now == seen, now[path] != "" else { return }
+    files = now
+    holdsWork([nil] + typedIn) { [weak self] holds in
+      guard let self = self else { return }
+      if !holds && self.popups.isEmpty { self.act("reload"); return }
+      self.held?.end(nil)
+      self.held = self.say("文件改了。页面里有你填的内容，所以没有自动刷新。", buttons: ["关闭", "刷新"], fades: false) { [weak self] in if $0 == "刷新" { self?.act("reload") } }
+    }
+  }
+
+  /// Is there something in one of these frames that the person typed, or a note not sent yet?
+  private func holdsWork(_ frames: [WKFrameInfo?], _ then: @escaping (Bool) -> Void) {
+    guard let frame = frames.first else { then(false); return }
+    webView.evaluateJavaScript("window.__herdrHoldsWork()", in: frame, in: ANNOTATOR_WORLD) { [weak self] answer in
+      if (try? answer.get()) as? Bool == true { then(true) } else { self?.holdsWork(Array(frames.dropFirst()), then) }
+    }
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     isLoading = false
     if let u = webView.url?.absoluteString { currentUrl = u }
     if let t = webView.title, !t.isEmpty { currentTitle = t }
+    if webView.url?.isFileURL == true {
+      webView.evaluateJavaScript("[...document.querySelectorAll('link[href], script[src], img[src], iframe[src]')].map((el) => el.href || el.src)", in: nil, in: ANNOTATOR_WORLD) { [weak self] found in
+        for case let at as String in (try? found.get()) as? [Any] ?? [] {
+          if let url = URL(string: at), url.isFileURL { self?.files[url.path] = fileStamp(url.path) }
+        }
+      }
+    }
     if overlayMounted {
       owner?.injectOverlay(into: self, expand: pendingOverlayExpand)
       pendingOverlayExpand = false
@@ -983,6 +1280,10 @@ final class TabSlot: Page, WKScriptMessageHandler {
           let data = raw.data(using: .utf8),
           let req = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
           let action = req["action"] as? String else { return }
+    if action == "typed" {
+      if !message.frameInfo.isMainFrame { typedIn.append(message.frameInfo) }
+      return
+    }
     let reqId = (req["reqId"] as? String) ?? ""
     let payload = (req["payload"] as? [String: Any]) ?? [:]
     owner?.handleAnnotatorBridge(slot: self, reqId: reqId, action: action, payload: payload)
@@ -998,6 +1299,11 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   let annotatorDaemonScriptPath: String
   let token = randomHexToken(24)
   let downloads = Downloads()
+  /// The person pressed 停止. Only the person takes it back.
+  private(set) var agentsStopped = false
+  private var stoppedCard: Card?
+  private var stoppedSaid = Date.distantPast
+  private var agentOpens: (key: String, done: ([String: Any]) -> Void)?
 
   private var server: LoopbackHttpServer!
   private var panel: WebHostPanel!
@@ -1014,6 +1320,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var unsure = false
   private var trackTimer: Timer?
   private var idleTimer: Timer?
+  private var fileTimer: Timer?
   private var lastActivity = Date()
   private var lastActiveHeartbeat = Date()
   private var cachedAnnotatorScripts: (mtime: Date, scripts: AnnotatorScripts)? = nil
@@ -1061,12 +1368,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
   private func targetKey(urlStr: String?, filePath: String?) -> String {
     if let f = filePath, !f.isEmpty {
-      let path = URL(fileURLWithPath: f).path
-      var info = stat()
-      guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return "" }
-      // A save may replace the file or rewrite it in place while its preview is loading.
-      let m = info.st_mtimespec, c = info.st_ctimespec
-      return "file:\(path):\(info.st_dev):\(info.st_ino):\(info.st_size):\(m.tv_sec):\(m.tv_nsec):\(c.tv_sec):\(c.tv_nsec)"
+      let path = URL(fileURLWithPath: f).path, stamp = fileStamp(path)
+      return stamp.isEmpty ? "" : "file:\(path):\(stamp)"
     }
     if let u = urlStr, !u.isEmpty { return "url:\(u)" }
     return ""
@@ -1301,8 +1604,19 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     return NSRect(x: cgX.rounded(), y: akY.rounded(), width: w.rounded(), height: h.rounded())
   }
 
+  /// Looks at the files of the page shown. Of no other, and not while the tab is hidden.
+  private func watchFiles() {
+    let on = desiredVisible && slots[activeTabId]?.webView.url?.isFileURL == true
+    if on == (fileTimer != nil) { return }
+    fileTimer?.invalidate()
+    fileTimer = on ? Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+      guard let self = self, Date().timeIntervalSince(self.lastActiveHeartbeat) <= 8.0 else { return }
+      self.slots[self.activeTabId]?.followFiles()
+    } : nil
+  }
+
   private func reconcileVisibilityAndFrame(forceOrder: Bool) {
-    defer { placePopups() }
+    defer { placePopups(); watchFiles() }
     guard desiredVisible, !activeTabId.isEmpty, slots[activeTabId] != nil else {
       if panel.isVisible { panel.orderOut(nil) }
       stopTrackingTimer()
@@ -1637,6 +1951,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       "canGoForward": slot.webView.canGoForward,
       "loading": slot.isLoading || slot.webView.isLoading,
       "zoom": slot.pageZoom,
+      "width": slot.width,
+      "dark": isDark(slot.webView.effectiveAppearance),
       "error": slot.lastError.isEmpty && unsure ? "认不出哪个窗口是这个 Herdr，所以没有显示网页。可以用外部浏览器打开。" : slot.lastError,
       "overlayMounted": slot.overlayMounted,
       "childPickerRegistered": slot.childPickerRegistered,
@@ -1762,6 +2078,11 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
           slot.load(urlStr: urlStr, filePath: filePath, readRoot: readRoot)
         }
       }
+      if let opens = agentOpens, opens.key == tKey {
+        agentOpens = nil
+        slot.agentLeads = true
+        slot.agentRests(opens.done)
+      }
       let wantVis = (body["visible"] as? Bool) ?? true
       if wantVis {
         mountSlot(slot)
@@ -1863,25 +2184,12 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         reply(400, jsonData(["error": "Missing tabId or outPath"]))
         return
       }
-      let cfg = WKSnapshotConfiguration()
-      slot.webView.takeSnapshot(with: cfg) { img, err in
-        guard let img = img,
-              let tiff = img.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]) else {
-          reply(500, jsonData(["error": err?.localizedDescription ?? "Snapshot failed"]))
-          return
-        }
-        let tmp = "\(outPath).tmp.\(ProcessInfo.processInfo.processIdentifier)"
-        try? FileManager.default.createDirectory(at: URL(fileURLWithPath: outPath).deletingLastPathComponent(), withIntermediateDirectories: true)
-        do {
-          try png.write(to: URL(fileURLWithPath: tmp))
-          _ = Darwin.rename(tmp, outPath)
-          reply(200, jsonData(["ok": true, "path": outPath, "bytes": png.count]))
-        } catch {
-          reply(500, jsonData(["error": error.localizedDescription]))
-        }
+      slot.webView.takeSnapshot(with: nil) { img, err in
+        if let saved = savePicture(img, to: outPath) { reply(200, jsonData(saved)) } else { reply(500, jsonData(["error": err?.localizedDescription ?? "Snapshot failed"])) }
       }
+
+    case "/agent":
+      agent(body) { reply(200, jsonData($0)) }
 
     case "/close":
       let tid = (body["tabId"] as? String) ?? ""
@@ -1899,6 +2207,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         desiredVisible = false
         panel.orderOut(nil)
         stopTrackingTimer()
+        watchFiles()
       }
       reply(200, jsonData(["ok": true, "remaining": slots.count, "spareReady": spareSlot != nil]))
 
@@ -1910,6 +2219,60 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
     default:
       reply(404, jsonData(["error": "Not found"]))
+    }
+  }
+
+  // MARK: Agents
+
+  /// What an agent asks through page-cli.mjs. Every answer is one object, with "error" when it did not work.
+  private func agent(_ body: [String: Any], _ done: @escaping ([String: Any]) -> Void) {
+    lastActivity = Date()
+    let what = body["do"] as? String ?? ""
+    if agentsStopped { sayStopped(in: slots[activeTabId]); done(["error": AGENT_STOPPED]); return }
+    let tid = body["tab"] as? String ?? (what == "open" ? "" : activeTabId)
+    guard what != "open" || !tid.isEmpty else {
+      // Made before this host ran, for want of one.
+      if body["made"] as? Bool == true, let slot = slots[activeTabId] { slot.agentLeads = true; slot.agentRests(done); return }
+      let key = targetKey(urlStr: body["url"] as? String, filePath: body["file"] as? String)
+      agentOpens?.done(["error": "Another page is being opened."])
+      agentOpens = (key, done)
+      // The tab itself comes from Herdr, as for the person.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+        guard let self = self, let late = self.agentOpens, late.key == key else { return }
+        self.agentOpens = nil
+        late.done(["error": "Herdr did not open the tab."])
+      }
+      return
+    }
+    guard let slot = slots[tid] else { done(["error": "There is no such web tab in Herdr."]); return }
+    guard tid == activeTabId, desiredVisible, panel.isVisible else {
+      done(["error": "This page is not on the screen, and an agent works only where the user can see it. Ask the user to show the tab."])
+      return
+    }
+    guard what == "open" else { slot.agentActs(what, body, done); return }
+    slot.hasWork { holds in
+      if holds { done(["error": "The user typed something on this page that is not sent yet. Open the address in a new tab, without --tab."]); return }
+      slot.load(urlStr: body["url"] as? String, filePath: body["file"] as? String, readRoot: nil)
+      slot.agentLeads = true
+      slot.agentRests(done)
+    }
+  }
+
+  func stopAgents(in slot: TabSlot) {
+    agentsStopped = true
+    for one in slots.values { one.endAgent() }
+    agentOpens?.done(["error": AGENT_STOPPED])
+    agentOpens = nil
+    stoppedSaid = .distantPast
+    sayStopped(in: slot)
+  }
+
+  /// An agent that tries on and on does not get to fill the page with this.
+  private func sayStopped(in slot: TabSlot?) {
+    guard let slot = slot, stoppedCard?.superview == nil, Date().timeIntervalSince(stoppedSaid) > 60 else { return }
+    stoppedSaid = Date()
+    stoppedCard = slot.say("已停止。Agent 不能再看或操作网页。", buttons: ["关闭", "重新允许"], fades: false) { [weak self] in
+      if $0 == "重新允许" { self?.agentsStopped = false }
     }
   }
 
@@ -1937,8 +2300,30 @@ private extension Array where Element == String {
   func includes(_ s: String) -> Bool { contains(s) }
 }
 
+/// Ends the host from before an update, or one that hangs. One like this that answers stays, with its pages and what was typed
+/// in them: on a busy Mac the part of the app that asked for a host had only not heard from it in time.
 func terminatePreviousDaemon(stateFile: String) {
-  if let old = otherHost(stateFile) { _ = Darwin.kill(old, SIGTERM) }
+  guard let old = otherHost(stateFile) else { return }
+  if answers(stateFile) { exit(0) }
+  _ = Darwin.kill(old, SIGTERM)
+}
+
+func answers(_ stateFile: String) -> Bool {
+  guard let raw = try? Data(contentsOf: URL(fileURLWithPath: stateFile)),
+        let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+        st["v"] as? Int == DAEMON_VERSION, let port = st["port"] as? Int, let token = st["token"] as? String,
+        let url = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
+  var req = URLRequest(url: url, timeoutInterval: 10)
+  req.setValue(token, forHTTPHeaderField: "x-webview-token")
+  let plain = URLSessionConfiguration.ephemeral, done = DispatchSemaphore(value: 0)
+  plain.connectionProxyDictionary = [:]
+  var ok = false
+  URLSession(configuration: plain).dataTask(with: req) { _, reply, _ in
+    ok = (reply as? HTTPURLResponse)?.statusCode == 200
+    done.signal()
+  }.resume()
+  _ = done.wait(timeout: .now() + 11)
+  return ok
 }
 
 /// The host named in the state file, when that is another one and it runs.
@@ -1972,6 +2357,116 @@ func appHome(of pid: Int32) -> String? {
 
 /// Every window on the screen. A test puts its own here.
 var windowList: () -> [[String: Any]]? = { CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] }
+
+// MARK: - What an agent does in a page
+
+let AGENT_STOPPED = "The user stopped agents in the built-in browser. Do not try again. Only the user can allow it, with 重新允许 on a web page in Herdr."
+let AGENT_MOVED = "The page changed just now. Read it again."
+let AGENT_WAITS = "The user has not answered the question on the page yet. Tell the user, and try again after that."
+func agentRefused(_ site: String) -> String { "The user did not allow agents on \(site). Do not ask for it again." }
+
+/// The host's name, empty for a local file, nil for what is no page of its own.
+func agentSite(_ scheme: String?, _ host: String?) -> String? {
+  switch scheme?.lowercased().replacingOccurrences(of: ":", with: "") {
+  case "file": return ""
+  case "http", "https": return host.flatMap { $0.isEmpty ? nil : $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[].")) }
+  default: return nil
+  }
+}
+
+func savePicture(_ image: NSImage?, to path: String) -> [String: Any]? {
+  guard !path.isEmpty, let tiff = image?.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return nil }
+  let tmp = "\(path).tmp.\(ProcessInfo.processInfo.processIdentifier)"
+  try? FileManager.default.createDirectory(at: URL(fileURLWithPath: path).deletingLastPathComponent(), withIntermediateDirectories: true)
+  guard (try? png.write(to: URL(fileURLWithPath: tmp))) != nil, Darwin.rename(tmp, path) == 0 else { return nil }
+  return ["ok": true, "path": path, "bytes": png.count]
+}
+
+/// The body of a function of (what, site, ref, text). With an error, "page" is what the page says itself. Nothing it finds or does is written into the page's own code or marks.
+let AGENT_JS = #"""
+// The page may put an element in the place of document.title.
+const here = () => ({ url: location.href.slice(0, 2000), title: String(document.title).slice(0, 300) });
+if (what === "where") return { scheme: location.protocol, site: location.hostname, ...here() };
+if (location.hostname.toLowerCase().replace(/^\[|[\].]$/g, "") !== site) return { error: "The page changed just now. Read it again." };
+
+const mine = window.__herdrAgent ??= { byRef: new Map(), refs: new WeakMap() };
+const one = (s, n) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
+const all = (root) => [...root.querySelectorAll("*")].flatMap((el) => (el.shadowRoot ? [el, ...all(el.shadowRoot)] : [el]));
+const input = (el) => el instanceof HTMLInputElement;
+const secret = (el) => {
+  if (input(el) && (el.type === "password" || /password/i.test(el.autocomplete))) window.__herdrSecrets.add(el);
+  return window.__herdrSecrets.has(el);
+};
+const seen = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === "visible"; };
+// A box to tick is often hidden behind its label.
+const spot = (el) => (seen(el) ? el : [...(el.labels ?? [])].find(seen));
+const named = (el) => one([el.getAttribute("aria-label"), ...(el.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => id && el.getRootNode().getElementById?.(id)?.innerText),
+  el.labels?.[0]?.innerText, input(el) || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement ? "" : el.innerText, el.placeholder,
+  ["submit", "button", "reset"].includes(el.type) && input(el) ? el.value : "", el.title, el.alt, el.querySelector("img[alt]")?.alt, el.getAttribute("name")].find((s) => one(s, 1)), 120);
+const kind = (el) => el.getAttribute("role") || (input(el) ? (el.type === "text" ? "textbox" : el.type) : { A: "link", BUTTON: "button", SUMMARY: "button", SELECT: "select", TEXTAREA: "textbox" }[el.tagName]) || (el.isContentEditable ? "textbox" : "element");
+const holds = (el) => (input(el) && ["checkbox", "radio"].includes(el.type) ? (el.checked ? "checked" : "not checked") : el instanceof HTMLSelectElement ? el.selectedOptions[0]?.text : el.value) ?? "";
+
+if (what === "hidden") return all(document).some((el) => secret(el) && el.type !== "password" && el.value && seen(el)) ? { error: "The page shows a password as plain text. Take the picture when it is hidden again." } : {};
+
+if (what === "read") {
+  const every = all(document);
+  const parts = [document.body?.innerText ?? "", ...every.filter((el) => el.shadowRoot).flatMap((el) => [...el.shadowRoot.children].map((c) => c.innerText ?? ""))];
+  const text = parts.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  const controls = every.filter((el) => el.matches("a[href], button, input:not([type=hidden]), select, textarea, summary, [contenteditable]:not([contenteditable=false]), [onclick], [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option], [role=combobox], [role=textbox]") && spot(el));
+  const elements = controls.slice(0, 300).map((el) => {
+    let at = mine.refs.get(el);
+    if (!at) { at = `e${mine.byRef.size + 1}`; mine.refs.set(el, at); mine.byRef.set(at, new WeakRef(el)); }
+    return { ref: at, kind: kind(el), name: named(el), disabled: Boolean(el.disabled), ...(secret(el) ? { secret: true } : { holds: one(holds(el), 200) }),
+      ...(el instanceof HTMLSelectElement ? { options: [...el.options].slice(0, 30).map((o) => one(o.text, 60)) } : {}) };
+  });
+  return { ...here(), text: text.slice(0, 20000), length: text.length, elements, controls: controls.length, frames: every.filter((el) => /^I?FRAME$/.test(el.tagName) && seen(el)).length };
+}
+
+const el = mine.byRef.get(ref)?.deref();
+if (!el?.isConnected || !spot(el)) return { error: `There is no ${ref} on this page now. Read it again.` };
+if (el.disabled) return { error: `${ref} is disabled.` };
+if (input(el) && el.type === "file") return { error: "Only the user can choose a file. Ask the user to click it." };
+
+if (what === "click") {
+  if (el.closest('a[href]:not([href^="#"])') && window.__herdrHoldsWork()) return { error: "The user typed something on this page that is not sent yet, and a link would wipe it out. Ask the user first." };
+  const at = spot(el);
+  at.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  const r = at.getClientRects()[0], x = r.x + r.width / 2, y = r.y + r.height / 2;
+  const top = at.getRootNode().elementFromPoint(x, y);
+  if (top && !at.contains(top) && !top.contains(at)) return { error: `Something lies over ${ref}, so the user could not click it either.`, page: one(top.innerText || top.tagName, 80) };
+  const how = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y };
+  for (const [name, Kind] of [["pointerdown", PointerEvent], ["mousedown", MouseEvent], ["pointerup", PointerEvent], ["mouseup", MouseEvent]]) el.dispatchEvent(new Kind(name, how));
+  el.focus?.();
+  if (el.click) el.click(); else el.dispatchEvent(new MouseEvent("click", how));
+  return {};
+}
+
+if (what === "type") {
+  if (secret(el)) return { error: "This is a password. Agents never fill one in: ask the user to." };
+  if (el.readOnly) return { error: `${ref} can only be read.` };
+  if (window.__herdrTyped.has(el) && el.value) return { error: `The user typed in ${ref}. Leave it as it is, or ask the user.` };
+  const tell = (...names) => { for (const name of names) el.dispatchEvent(new Event(name, { bubbles: true, composed: true })); };
+  if (el instanceof HTMLSelectElement) {
+    const option = [...el.options].find((o) => o.text.trim() === text || o.value === text);
+    if (!option) return { error: `${ref} has no option "${one(text, 60)}".` };
+    el.value = option.value;
+    tell("input", "change");
+    return {};
+  }
+  if (!el.isContentEditable && !("value" in el && (input(el) || el instanceof HTMLTextAreaElement)) || ["checkbox", "radio", "button", "submit", "reset", "image"].includes(el.type)) return { error: `${ref} takes no text. Click it.` };
+  el.focus();
+  if (el.isContentEditable) getSelection().selectAllChildren(el); else el.select();
+  window.__herdrAgentTypes = true;
+  try {
+    // For a date, a colour or a slider there is no text to type.
+    if (input(el) && /^(date|time|month|week|datetime-local|color|range)$/.test(el.type)) { el.value = text; tell("input", "change"); }
+    else document.execCommand(text ? "insertText" : "delete", false, text);
+  } finally { window.__herdrAgentTypes = false; }
+  const now = el.isContentEditable ? el.innerText : el.value;
+  return now.replace(/\s+/g, " ").trim() === text.replace(/\s+/g, " ").trim() ? {} : { error: `${ref} did not take the text as it is. What it holds now follows.`, page: one(now, 200) };
+}
+return { error: "Unknown command." };
+"""#
 
 // MARK: - Entry Point
 

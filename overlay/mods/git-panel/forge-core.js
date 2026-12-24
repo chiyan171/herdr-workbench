@@ -3,6 +3,8 @@
 // - Normalizes gh & glab JSON payloads into a single unified model
 // - O(N) role/state/search filtering & structured Agent prompt builder
 
+import { splitRepo } from "./review-core.js";
+
 const normHostPort = (h) => String(h ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase();
 const normHost = (h) => normHostPort(h).replace(/:\d+$/, "");
 
@@ -332,6 +334,8 @@ export function normalizeGithubPr(raw) {
     deletions: Number(p.deletions) || 0,
     changedFiles: Number(p.changedFiles) || files.length,
     hasConflicts: String(p.mergeable ?? "").toUpperCase() === "CONFLICTING",
+    headSha: String(p.headRefOid ?? ""), // what is shown, and so the only commit that may be merged
+    autoMerge: p.autoMergeRequest ? { by: p.autoMergeRequest.enabledBy?.login ?? "" } : null,
     labels,
     reviewers,
     assignees,
@@ -421,6 +425,8 @@ export function normalizeGitlabMr(raw) {
     deletions: 0,
     changedFiles: Number(m.changes_count) || files.length,
     hasConflicts: Boolean(m.has_conflicts),
+    headSha: String(m.sha ?? ""),
+    autoMerge: m.merge_when_pipeline_succeeds && state === "open" ? { by: m.merge_user?.username ?? "" } : null,
     labels,
     reviewers,
     assignees,
@@ -460,6 +466,8 @@ export function classifyForgeError(stderr, code, provider) {
   if ((code === 127 && (missingBinRe.test(s) || low.includes("enoent") || low.includes(`${bin}: not found`))) || missingBinRe.test(s)) {
     return { kind: "not-installed", cliMissing: true, message: `未安装 ${bin} CLI，请先安装：brew install ${bin}` };
   }
+  const unknown = /^unknown json field: "(\w+)"/im.exec(s)?.[1];
+  if (unknown) return { kind: "old-cli", message: `${bin} 版本太旧（不认识 ${unknown}），请更新 ${bin}` };
   if (low.includes("rate limit") || low.includes("http 429") || low.includes("too many requests")) {
     return { kind: "rate-limited", message: `请求太多，被 ${provider === "gitlab" ? "GitLab" : "GitHub"} 暂时限流，请过一会儿再试` };
   }
@@ -724,24 +732,18 @@ export function recordSyncDirectory(providerCfg, dirPath, { defHost = "" } = {})
 
 export function resolveRepoCloneUrl(repo, profile = {}, protocol = "") {
   const r = repo && typeof repo === "object" ? repo : {};
-  const proto = protocol === "ssh" || (!protocol && profile?.preferredProtocol === "ssh") ? "ssh" : "https";
-  if (proto === "ssh") {
-    if (r.sshUrl) return String(r.sshUrl).trim();
-    const spec = String(r.spec || r.fullName || "").trim();
-    const host = String(profile?.host || (r.provider === "github" ? "github.com" : "gitlab.com")).trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
-    const pathPart = spec.startsWith(`${host}/`) ? spec.slice(host.length + 1) : spec;
-    if (host && pathPart) return `git@${host}:${pathPart.replace(/\.git$/i, "")}.git`;
-  }
-  if (r.httpUrl) return String(r.httpUrl).trim();
-  if (r.url && /^https?:\/\//i.test(r.url)) {
+  const ssh = protocol === "ssh" || (!protocol && profile?.preferredProtocol === "ssh");
+  if (ssh && r.sshUrl) return String(r.sshUrl).trim();
+  if (!ssh && r.httpUrl) return String(r.httpUrl).trim();
+  if (!ssh && /^https?:\/\//i.test(r.url ?? "")) {
     const clean = String(r.url).trim().replace(/\/+$/, "");
     return clean.endsWith(".git") ? clean : `${clean}.git`;
   }
-  const spec = String(r.spec || r.fullName || "").trim();
-  const host = String(profile?.host || (r.provider === "github" ? "github.com" : "gitlab.com")).trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
-  const pathPart = spec.startsWith(`${host}/`) ? spec.slice(host.length + 1) : spec;
-  if (host && pathPart) return `https://${host}/${pathPart.replace(/\.git$/i, "")}.git`;
-  return "";
+  // Only its name is known. The name says the server; the account may be one of another.
+  const spec = String(r.spec || r.fullName || "").trim().replace(/\.git$/i, "");
+  if (!spec.includes("/")) return "";
+  const { host, path } = splitRepo(r.provider, spec);
+  return ssh ? `git@${host.replace(/:\d+$/, "")}:${path}.git` : `https://${host}/${path}.git`;
 }
 
 export function buildForgeEnvPairs(provider, cfg) {

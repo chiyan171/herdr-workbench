@@ -52,6 +52,7 @@ async function sinceReview(git, { tip, fork }, checkpoint, scope, say) {
   return { tip, fork, checkpoint, since, incremental, from: incremental ? checkpoint.tip : fork, notice };
 }
 
+export const SEEN = "这一版已标记看过，没有新的提交";
 // The range of a pull request, as range() gives it. The commits that are not here yet come from `source.remote`
 // (checked by the Git panel). Of the refs only a private one is made, and it goes again. `pull`: see savedReview.
 export async function pullRange(git, source, pull, checkpoint = null, scope = "auto") {
@@ -69,7 +70,7 @@ export async function pullRange(git, source, pull, checkpoint = null, scope = "a
   const fork = source.provider === "gitlab" ? base : (await git(["merge-base", base, tip])).stdout.trim();
   if (!oid(fork)) throw new Error("本地的历史不完整，找不到两个分支的共同起点。请运行 git fetch --unshallow，再点“刷新”");
   return sinceReview(git, { tip, fork }, checkpoint, scope, {
-    fork: "分支变基过，或合并了目标分支，不能只看新提交。下面是全部改动", same: "这一版已标记看过，没有新的提交",
+    fork: "分支变基过，或合并了目标分支，不能只看新提交。下面是全部改动", same: SEEN,
     gone: "分支强制推送过，你看过的提交已不在里面，不能只看新提交。下面是全部改动",
   });
 }
@@ -169,8 +170,10 @@ export function viewedKey(req, file, headOid = "") {
   return `${on}|${root}|${scope}|${file?.group ?? ""}|${file?.path ?? ""}`;
 }
 
-// Mode-agnostic review prompt formatter for direct Agent dispatch / clipboard.
-export function formatReviewPrompt(source, tip, notes, opts = {}) {
+// Mode-agnostic review prompt formatter for direct Agent dispatch / clipboard. It is typed into a terminal: nothing in the
+// code, a name or a note can steer that.
+export const formatReviewPrompt = (...args) => reviewPrompt(...args).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+function reviewPrompt(source, tip, notes, opts = {}) {
   if (source?.kind === "branch" && !opts.structured) {
     return feedback(source, tip || "HEAD", notes);
   }
