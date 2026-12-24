@@ -169,6 +169,12 @@ export function runSearch(cwd, maxMatches = 2000, maxBytes = 3000000, rgArgs = [
   };
 
   const files = walkFiles(rootDir, opts);
+  // As ripgrep: never through a link, nor through a folder that is one, though git may still list its files.
+  const links = new Map([["", false]]);
+  const linked = (rel) => {
+    if (!links.has(rel)) links.set(rel, linked(rel.slice(0, Math.max(0, rel.lastIndexOf("/")))) || fs.lstatSync(path.join(rootDir, rel)).isSymbolicLink());
+    return links.get(rel);
+  };
   const chunks = [];
   let bytes = 0;
   let totalMatches = 0;
@@ -180,6 +186,7 @@ export function runSearch(cwd, maxMatches = 2000, maxBytes = 3000000, rgArgs = [
     const abs = path.join(rootDir, rel);
     let buf;
     try {
+      if (linked(rel)) continue;
       const st = fs.statSync(abs);
       if (!st.isFile() || st.size === 0 || st.size > 4 * 1024 * 1024) continue;
       buf = fs.readFileSync(abs);

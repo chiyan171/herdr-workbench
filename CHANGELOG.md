@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **没有 rg 时替换不再改到项目外**: Without ripgrep, search and replace no longer follow links out of the project.
 - **搜索回收站和大型 Prompt 库不再卡住**: Searching works with many or long prompts, also in `回收站`.
 - **很大的 Prompt 库也能打开**: A library of several hundred long prompts loads instead of spinning for ever.
 - **多行 Prompt 不会自己执行**: A prompt of several lines goes only into a terminal that won't run it line by line. Elsewhere it is copied, and the panel says so.

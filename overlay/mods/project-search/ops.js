@@ -109,9 +109,14 @@ except Exception:
             p = os.path.join(r, fn)[2:]
             files.append(p)
 files.sort()
+# As ripgrep: never through a link, nor through a folder that is one, though git may still list its files.
+links = {"": False}
+def linked(p):
+    if p not in links: links[p] = linked(os.path.dirname(p)) or os.path.islink(p)
+    return links[p]
 count = 0
 for rel in files:
-    if not allow(rel): continue
+    if not allow(rel) or linked(rel): continue
     try:
         st = os.stat(rel)
         if st.st_size == 0 or st.st_size > 4 * 1024 * 1024: continue
