@@ -8,7 +8,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import {
-  appHome, checking, closeOverlay, exec, focused, hc, home, keys, nextCommand, notify,
+  appHome, checking, closeOverlay, exec, focused, hc, home, keys, machines, nextCommand, notify,
   openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window as app, writeTextFile,
 } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
@@ -19,10 +19,11 @@ import {
   parseEnvText, putBackProfile, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
 } from "./profiles-core.js";
 import {
-  canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem, enqueueItemFront,
+  GONE_KEEP_DAYS, canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem, enqueueItemFront,
   extractTerminalStatus, finishInFlight, hasActiveRestartLock, hasQueuedCompact, holdQueueForRestart,
-  isLockActive, isWholeQueueStore, moveItem, normalizeQueueStore, observeTerminalStatus, pruneClosedTerminals,
+  isLockActive, isWholeQueueStore, moveItem, moveQueue, normalizeQueueStore, observeTerminalStatus,
   putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, setPaused,
+  trackGoneTerminals,
 } from "./queue-core.js";
 import {
   SH_COMPACT_STATE, compactOutcome, decideCompactAction, detectTerminalAgent, findCompactPreset,
@@ -122,6 +123,16 @@ function activeContext() {
     terminal: curTerm,
     liveTerms,
   };
+}
+
+/** Where a terminal itself is, whatever space is on the screen. */
+function terminalPlace(addr) {
+  const pane = (panes() ?? []).find((p) => p.terminal === addr);
+  const term = (terminals() ?? []).find((t) => String(t?.address ?? t?.id ?? "") === addr);
+  const slash = addr.lastIndexOf("/"), on = slash < 0 ? null : addr.slice(0, slash);
+  const there = (spaces() ?? []).filter((s) => (s.machine ?? null) === on);
+  const space = there.find((s) => pane && (s.tabs ?? []).some((tb) => tb.id === pane.tab)) ?? there.find((s) => s.active) ?? there[0];
+  return { space: space?.id, folder: term?.foreground?.cwd || pane?.cwd || term?.cwd || "", on };
 }
 
 function dialogSize(mode) {
@@ -457,8 +468,9 @@ export default class AgentOrchestrator extends View {
     }
     const now = Date.now();
     const restartLocks = shared(SH_RESTARTING);
-    const pruned = pruneClosedTerminals(this.queueStore, byAddr.keys(), now);
-    if (pruned > 0) {
+    const { changed, closed } = trackGoneTerminals(this.queueStore, byAddr, machines() ?? [], now);
+    for (const q of closed) notify({ title: `终端已关闭，${q.count} 条排队指令还在`, body: `${q.title || q.addr}：打开 Prompt Queue 可以转给别的终端或清空`, level: "warning" });
+    if (changed) {
       this.publishQueues();
       cx.spawn(async () => { await this.saveQueuesDisk(); });
     }
@@ -512,6 +524,8 @@ export default class AgentOrchestrator extends View {
       if (removeItem(this.queueStore, op.terminal, op.itemId)) qDirty = true;
     } else if (op.kind === "move") {
       if (moveItem(this.queueStore, op.terminal, op.itemId, op.delta)) qDirty = true;
+    } else if (op.kind === "move-queue") {
+      if (moveQueue(this.queueStore, op.terminal, op.to)) qDirty = true;
     } else if (op.kind === "clear") {
       clearQueue(this.queueStore, op.terminal);
       qDirty = true;
@@ -934,8 +948,7 @@ export default class AgentOrchestrator extends View {
 
   loadHandoffContext(cx) {
     const srcAddr = this.selectedTerminal;
-    const cwd = this.p.folder || activeContext().folder;
-    const on = this.p.on ?? activeContext().on;
+    const { folder: cwd, on } = terminalPlace(srcAddr);
     this.busy = true;
     this.error = null;
     cx.notify();
@@ -994,7 +1007,7 @@ export default class AgentOrchestrator extends View {
     this.handoffPreview = packHandoffPrompt({
       sourceTitle: srcTerm?.title || this.selectedTerminal,
       sourceAgent: srcTerm?.agent || "",
-      cwd: srcTerm?.cwd || this.p.folder || "",
+      cwd: terminalPlace(this.selectedTerminal).folder,
       gitSummary: this.handoffGit,
       transcriptTail: this.handoffTail,
       note: this.inHandoffNote.value(),
@@ -1018,18 +1031,12 @@ export default class AgentOrchestrator extends View {
     const note = this.inHandoffNote.value();
     if (this.handoffDestKind === "new-tab") {
       const prof = resolvePickerProfiles(this.profilesStore, this.handoffProfileId).activeProfile;
-      const spId = this.p.space ?? activeContext().space?.id;
-      const spObj = (spaces() ?? []).find((s) => s.id === spId) ?? activeContext().space;
-      const targetPlat = resolveTargetPlatform({
-        on: this.p.on ?? spObj?.machine ?? null,
-        folder: this.p.folder || spObj?.folder || "",
-        appPlatform: app()?.platform,
-      });
-      const argv = buildLaunchArgv(prof, { platform: targetPlat });
+      const place = terminalPlace(this.selectedTerminal);
+      const argv = buildLaunchArgv(prof, { platform: resolveTargetPlatform({ on: place.on, folder: place.folder, appPlatform: app()?.platform }) });
       if (!argv) return;
       const before = new Set((terminals() ?? []).map((t) => String(t.address ?? t.id ?? "")));
       cx.write_to_clipboard(prompt);
-      run("tab.new", { space: spId, name: `Handoff · ${prof.name}`, argv });
+      run("tab.new", { space: place.space, folder: place.folder || undefined, name: `Handoff · ${prof.name}`, argv });
       this.busy = true;
       this.statusMsg = `正在启动 ${prof.name} 并排队投递上下文…`;
       cx.notify();
@@ -1348,7 +1355,11 @@ export default class AgentOrchestrator extends View {
     const curTerm = liveTerms.find((x) => String(x.address ?? x.id) === this.selectedTerminal);
     const st = String(curTerm?.status || qState.lastStatus || "").toLowerCase();
     const waiting = qState.items.length > 0 && !qState.paused && qState.waiting;
-    const statusLabel = st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : !st ? "未检测到 Agent（检测到空闲的 Agent 后自动投递）" : waiting || "idle / done（就绪）";
+    const heirs = qState.gone ? liveTerms.filter(isAgentTerminal) : [];
+    const goneTerms = Object.entries(shared(SH_QSTATE)?.byTerminal ?? {}).filter(([, q]) => q.gone);
+    const pick = (addr, label, cnt) => pill(`ao-qt-${addr.replace(/[^a-zA-Z0-9_-]/g, "_")}`, `${label}${cnt ? ` (${cnt})` : ""}`, t, addr === this.selectedTerminal,
+      (_e, cx) => { this.selectedTerminal = addr; cx.notify(); });
+    const statusLabel = qState.gone === "away" ? "终端不在线，机器连不上。指令都留着，回来后由你恢复队列" : qState.gone ? `终端已关闭，指令会保留 ${GONE_KEEP_DAYS} 天` : st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : !st ? "未检测到 Agent（检测到空闲的 Agent 后自动投递）" : waiting || "idle / done（就绪）";
 
     return v_flex().flex_1().min_h(0).gap(9)
       .child(h_flex().items_center().justify_between()
@@ -1364,12 +1375,21 @@ export default class AgentOrchestrator extends View {
         .child(div().text_size(11).text_color(t.dim).child("目标终端:"))
         .children(liveTerms.slice(0, 6).map((tm) => {
           const addr = String(tm.address ?? tm.id);
-          const cnt = shared(SH_QCOUNTS)?.[addr]?.count ?? 0;
-          return pill(`ao-qt-${addr.replace(/[^a-zA-Z0-9_-]/g, "_")}`, `${tm.title || addr}${cnt ? ` (${cnt})` : ""}`, t, addr === this.selectedTerminal,
-            (_e, cx) => { this.selectedTerminal = addr; cx.notify(); });
-        })))
+          return pick(addr, tm.title || addr, shared(SH_QCOUNTS)?.[addr]?.count);
+        }))
+        .children(goneTerms.map(([addr, q]) => pick(addr, `${q.title || addr} · ${q.gone === "away" ? "不在线" : "已关闭"}`, q.items.length))))
       .child(div().text_size(11).text_color(st === "blocked" ? t.ansi1 : t.dim).child(`状态: ${statusLabel}${qState.inFlight ? " · 正在投递…" : ""}`))
-      .when(Boolean(qState.lastError), (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`上次错误: ${qState.lastError}`)))
+      .when(heirs.length > 0, (e) => e.child(h_flex().gap(5).items_center().flex_wrap()
+        .child(div().text_size(11).text_color(t.dim).child("全部转给:"))
+        .children(heirs.map((tm) => {
+          const to = String(tm.address ?? tm.id);
+          return pill(`ao-qm-${to.replace(/[^a-zA-Z0-9_-]/g, "_")}`, tm.title || to, t, false, (_e, cx) => {
+            this.sendOp({ kind: "move-queue", terminal: this.selectedTerminal, to });
+            this.selectedTerminal = to;
+            cx.notify();
+          });
+        }))))
+      .when(Boolean(qState.lastError) && !qState.gone, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`上次错误: ${qState.lastError}`)))
       .child(div().flex_1().min_h(0).relative()
         .child(v_flex().id("ao-queue-scroll").absolute().inset_0().overflow_y_scroll().gap(6)
           .when(!qState.items.length, (e) => e.child(div().text_color(t.dim).text_size(12).child("当前队列为空。在下方输入指令加入队列，Agent 忙完进入 idle/done 后将自动按 FIFO 顺序发送。")))

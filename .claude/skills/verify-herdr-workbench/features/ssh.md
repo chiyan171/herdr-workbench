@@ -9,6 +9,7 @@ Files, Editor, Git, Search, Documents and Sessions work on another computer over
 - `ssh-files` renames, deletes and copies remote files.
 - `ssh-git` shows and commits a remote repo.
 - `ssh-offline` says so when the link is down, and changes nothing.
+- `ssh-queue` keeps what is queued for an agent on a machine that is away.
 - `ssh-session` gives this person a separate session on a shared machine.
 
 ## How to get to it (user POV)
@@ -27,6 +28,7 @@ Preconditions:
 - **Edit and save.** `node $V key cmd-o`, wait 1.5 s, `node $V type a.txt`, wait 1.5 s, `node $V key enter`, `node $V key cmd-down`, `node $V type "MINE"`, `node $V key cmd-s`. `cat $Q/a.txt` has `MINE` and the status bar says `SSH`.
 - **Changed by someone else.** Type more, write other text to the file from a shell, `node $V key cmd-s`. The bar `This file changed on disk` shows and the other text is still on disk.
 - **Cut and restore.** `bash $X cut`, type, `node $V key cmd-s`: `Couldn't save`, the disk is unchanged, the text stays `Unsaved`. `bash $X restore`, wait 12 s, save again: it is written.
+- **Queue while away.** Queue three prompts for an agent on the box behind a draft (see [agents.md](agents.md)). `bash $X cut`, `node $V hc server stop`, wait 12 s: the queue file still has all three, `paused`, and the dialog says `不在线`. `bash $X restore`, wait 20 s: still three, still paused, nothing in the box's `stub-agent.log`. A cut alone changes nothing: Herdr goes on listing the terminals of a machine that is away until this computer's core restarts.
 - **Git.** `node $V do tabs-names.toggle-git`, `node $V see "remote-demo"`. The changes of the remote repo show.
 - **Close tabs.** Press `cmd-w` several times fast. Only tabs close; the space keeps one.
 - **Sessions.** `node $V do tab.new '{"name":"Sessions","mod":"session-manager"}'`. The list is headed `box` and shows the sessions in the remote home.

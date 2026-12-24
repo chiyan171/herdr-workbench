@@ -44,9 +44,9 @@ const herdr = `
   import fs from "node:fs";
   const W = globalThis.__aoLive;
   export const appHome = () => W.appHome, home = () => ${JSON.stringify(homeDir)}, checking = () => false, keys = () => [], theme = () => new Proxy({}, { get: () => "#112233" });
-  export const window = () => ({ platform: W.platform, visible: true }), terminals = () => W.terminals(), panes = () => [], spaces = () => W.spaces, focused = () => null, props = () => W.props;
+  export const window = () => ({ platform: W.platform, visible: true }), terminals = () => W.terminals(), machines = () => W.machines, panes = () => W.panes, spaces = () => W.spaces, focused = () => null, props = () => W.props;
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
-  export const notify = (n) => { W.notes.push(n); }, run = (...a) => { W.runs.push([...a, W.closed.length]); }, openOverlay = () => {}, closeOverlay = (id) => { W.closed.push(id); };
+  export const notify = (n) => { W.notes.push(n); }, run = (...a) => { W.runs.push([...a, W.closed.length]); }, openOverlay = (o) => { W.opened.push(o); }, closeOverlay = (id) => { W.closed.push(id); };
   export const nextCommand = () => new Promise(() => {});
   export const exec = (...a) => W.exec(...a), hc = (args) => W.exec("hc", args);
   export const readTextFile = async (p) => fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
@@ -115,7 +115,7 @@ beforeEach((t) => {
   fs.mkdirSync(path.join(appHome, "mods"));
   fs.symlinkSync(fileURLToPath(new URL("../overlay/mods/agent-orchestrator", import.meta.url)), path.join(appHome, "mods/agent-orchestrator"));
   Object.assign(W, {
-    appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], closed: [], jobs: [], timers: [], spaces: [],
+    appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], opened: [], closed: [], jobs: [], timers: [], spaces: [], panes: [], machines: [{ name: null, layout: "ready" }],
     terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true } }],
     exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => new Promise((resolve, reject) => {
       // Reads the one command line the mod gives PowerShell as PowerShell does: words, and '...' with '' for a quote.
@@ -225,6 +225,95 @@ test("Handoff: sending at once leaves text the person has not sent alone", POSIX
   await Promise.all(W.jobs);
   assert.deepEqual([person().got, person().draft, W.closed], [[], "half a thought", []]);
   assert.match(drawn(dialog).text, /没发送的内容/);
+});
+
+test("Handoff: the folder, the branch, the machine and the new tab are those of the source terminal, not of the space on the screen", POSIX, async () => {
+  const repo = (name, branch) => {
+    const dir = path.join(root, `${name}${runs}`);
+    execFileSync("git", ["init", "-q", "-b", branch, dir]);
+    fs.writeFileSync(path.join(dir, `${name}.txt`), "x");
+    return dir;
+  };
+  const a = repo("alpha", "branch-of-a"), b = repo("beta", "branch-of-b");
+  const agent = (address, cwd) => ({ address, title: address, state: "live", status: "idle", program: { agent: true }, cwd: root, foreground: { cwd } });
+  W.terminals = () => [agent("tb", b), agent("ta", a)];
+  W.panes = [{ pane: "pb", tab: "tab-b", terminal: "tb", cwd: b }, { pane: "pa", tab: "tab-a", terminal: "ta", cwd: a }];
+  W.spaces = [{ id: "sp-b", active: true, folder: b, machine: null, tabs: [{ id: "tab-b", active: true }] }, { id: "sp-a", active: false, folder: a, machine: null, tabs: [{ id: "tab-a" }] }];
+  // What the Agents menu asks for: a terminal and nothing else. The controller opens the dialog with the rest.
+  const daemon = open();
+  daemon.openDialog({ mode: "handoff", terminal: "ta" });
+  const dialog = open({ ...W.opened.at(-1).props, overlay: "o1" });
+  await until(() => !dialog.busy, "the preview is there");
+  const { text } = drawn(dialog);
+  assert.ok(text.includes(`Workspace: ${a}`) && text.includes("Branch: branch-of-a") && text.includes("alpha.txt"), text);
+  assert.ok(!text.includes("branch-of-b") && !text.includes("beta.txt"));
+  drawn(dialog).click("ao-ho-newtab");
+  drawn(dialog).click("ao-ho-send");
+  const [cmd, tab] = W.runs.find(([name]) => name === "tab.new");
+  assert.deepEqual([cmd, tab.space, tab.folder], ["tab.new", "sp-a", a]);
+  W.terminals = () => [agent("tb", b), agent("ta", a), agent("new", a)];
+  await until(() => W.closed.includes("o1"), "the new agent is there");
+  assert.equal(W.shared["agent-orchestrator.queue-op"].at(-1).terminal, "new");
+
+  // A terminal on another machine: git runs there.
+  W.terminals = () => [agent("tb", b), agent("box/t1", "/srv/remote")];
+  const ran = [], { exec } = W;
+  W.exec = (cmd, args, opts) => { ran.push([cmd, args?.at(-1), opts?.on]); return opts?.on ? Promise.resolve({ code: 0, stdout: "", stderr: "" }) : exec(cmd, args, opts); };
+  daemon.openDialog({ mode: "handoff", terminal: "box/t1" });
+  const far = open({ ...W.opened.at(-1).props, overlay: "o2" });
+  await until(() => !far.busy, "the preview is there");
+  assert.deepEqual(ran.filter(([cmd]) => cmd === "sh"), [["sh", "/srv/remote", "box"]]);
+});
+
+test("Prompt Queue: when a terminal leaves the list its prompts stay, paused, and nothing is sent when it comes back", POSIX, async () => {
+  const saved = () => JSON.parse(fs.readFileSync(path.join(W.appHome, "data/agent-orchestrator/queues.json"), "utf8")).byTerminal;
+  const list = (...addresses) => addresses.map((address) => ({ address, title: `Claude ${address}`, created_ms: 1000, state: "live", status: person().status, program: { agent: true } }));
+  const texts = (q) => q?.items.map((x) => x.text), state = (addr) => W.shared["agent-orchestrator.queues-state"].byTerminal[addr];
+  person({ status: "working" });
+  W.machines = [{ name: null, layout: "ready" }, { name: "box", layout: "ready" }];
+  W.terminals = () => list("t1", "t2", "box/t1");
+  open();
+  const { now } = Date;
+  let ahead = 0;
+  // Several looks of the controller, and time enough between them to believe what they saw.
+  const later = async () => { for (let i = 0; i < 2; i++) { ahead += 10_000; await new Promise((r) => setTimeout(r, 300)); } };
+  try {
+    W.shared["agent-orchestrator.queue-op"] = ["t1", "box/t1"].flatMap((terminal) => ["one", "two", "three"].map((text) => ({ kind: "enqueue", terminal, text })));
+    await until(() => texts(state("box/t1"))?.length === 3, "queued");
+    Date.now = () => now() + ahead;
+    await later();
+    // This computer's core restarts and the machine can't be reached: its terminals are not in the list. The other one was closed.
+    W.machines[1].layout = "loading";
+    W.terminals = () => list("t2");
+    await later();
+    assert.deepEqual([texts(state("t1")), texts(state("box/t1"))], [["one", "two", "three"], ["one", "two", "three"]]);
+    assert.deepEqual([state("t1").gone, state("t1").paused], ["closed", true]);
+    assert.deepEqual([state("box/t1").gone, state("box/t1").paused], ["", false], "nobody knows yet");
+    W.machines[1].layout = "unavailable";
+    await later();
+    assert.deepEqual([texts(state("box/t1")), state("box/t1").gone, state("box/t1").paused], [["one", "two", "three"], "away", true]);
+    await until(() => saved()["box/t1"].paused && saved().t1.goneAt, "it is in the file");
+    assert.deepEqual([texts(saved().t1), texts(saved()["box/t1"])], [["one", "two", "three"], ["one", "two", "three"]]);
+    assert.deepEqual(W.notes.map((n) => [n.title, n.body.split("：")[0]]), [["终端已关闭，3 条排队指令还在", "Claude t1"]], "one message, about the closed one");
+
+    // It comes back idle: the prompts wait for the person.
+    person({ status: "idle" });
+    W.machines[1].layout = "ready";
+    W.terminals = () => list("t2", "box/t1");
+    await later();
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.deepEqual([person().got, texts(state("box/t1")), state("box/t1").paused], [[], ["one", "two", "three"], true]);
+
+    // The closed one's prompts can be given to another agent, which gets them.
+    const dialog = open({ mode: "queue", overlay: "o1", terminal: "t2" });
+    assert.ok(drawn(dialog).text.includes("Claude t1 · 已关闭 (3)"));
+    drawn(dialog).click("ao-qt-t1");
+    assert.ok(["one", "two", "three", "终端已关闭"].every((x) => drawn(dialog).text.includes(x)));
+    drawn(dialog).click("ao-qm-t2");
+    await until(() => person().got.length === 3, "t2 got them", 30000);
+    assert.deepEqual(person().got, ["one", "two", "three"]);
+    assert.equal(state("t1"), undefined);
+  } finally { Date.now = now; }
 });
 
 const item = (id, text) => ({ id, text, createdAt: 1 });
