@@ -34,4 +34,4 @@ Preconditions:
 - `gh` and `glab` are not on the path. For the pull request tabs, see [Pull requests](pull-requests.md).
 - The window does not refresh the panel while the screen is locked. Take two shots and read the second, or close the tab and open it again.
 - A message draft belongs to the repository: the dock and every Git tab on it show the same one. It is in `$H/.config/herdr-app/shared.json` under `git-panel.commitDrafts`.
-- A tab with about 6000 changed files or more can say `This view could not be rendered`. Keep fixtures below that.
+- The panel lists up to 30000 changed files. Above that it says `超过 30000 个文件`; the filter, `全暂存` and the commit still work.

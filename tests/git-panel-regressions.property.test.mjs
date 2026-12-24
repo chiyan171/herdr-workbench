@@ -1,4 +1,5 @@
-// What a person types in the Git panel stays with the thing it was written for.
+// What a person types in the Git panel stays with the thing it was written for, and the panel works in a
+// repository with many changes.
 //
 // The real mod runs on real git repositories. What would reach GitHub is kept and answered here.
 import assert from "node:assert/strict";
@@ -47,6 +48,7 @@ W.el = () => {
         else if (k === "children") t.kids.push(...a[0]);
         else if (k === "when") { if (a[0]) a[1](self); }
         else if (k === "on_click") t.click = a[0];
+        else if (k === "on_item_click") t.pick = a[0];
         return self;
       };
     },
@@ -75,7 +77,7 @@ const settle = async () => { for (let calm = 0; calm < 10; calm = busy ? 0 : cal
 const head = "const W = globalThis.__gitPanel, no = () => null;";
 const kit = `${head}
   export class View { spawn(fn) { W.cx.spawn(fn); } }
-  export const div = W.el, svg = W.el, image = W.el, v_flex = W.el, h_flex = W.el, v_virtual_list = (_id, n, _h, _key, rows) => W.el().children(rows({ start: 0, end: Math.min(n, 40) }));
+  export const div = W.el, svg = W.el, image = W.el, v_flex = W.el, h_flex = W.el, v_virtual_list = (id, n, _h, key, rows) => { const el = W.el().id(id).children(rows({ start: 0, end: Math.min(n, 40) })); el.node.keys = () => Array.from({ length: n }, (_, i) => key(i)); return el; };
   const wrap = { new: W.el, markdown: W.el }, handle = { new: () => ({ scroll_to_item() {}, release() {} }) };
   export const PathBuilder = { stroke: W.el, fill: W.el }, Input = wrap, Textarea = wrap, Editor = wrap, TextView = wrap, Checkbox = wrap, Scrollbar = { vertical: W.el, horizontal: W.el };
   export const VirtualListScrollHandle = handle, ScrollHandle = handle, InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
@@ -102,6 +104,7 @@ Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
 const sorted = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
 
 const { default: GitPanel } = await import("../overlay/mods/git-panel/main.js");
+const { buildChangeTree, flattenChangeTree } = await import("../overlay/mods/git-panel/tree.js");
 const forgeCli = await import("../overlay/mods/git-panel/forge-cli.js");
 const tabTools = await Promise.all(["tabs-names", "pane-names"].map((mod) => import(`../overlay/mods/${mod}/tab-tools.js`)));
 const theme = new Proxy({}, { get: () => "#808080" });
@@ -114,6 +117,7 @@ const find = (el, id) => {
   for (const kid of n.kids) { const hit = find(kid, id); if (hit) return hit; }
   return null;
 };
+const text = (el) => (el?.node ? el.node.kids.map(text).join("\n") : typeof el === "string" ? el : "");
 let made = 0;
 function repo(origin) {
   const root = path.join(tmp, `r${++made}`);
@@ -404,4 +408,93 @@ test("GIT-4: messages that the last version kept in each view are still there", 
   tab = await (await restart(tab))(tab.props);
   assert.deepEqual(says(tab), both(""));
   assert.equal(fs.readFileSync(path.join(stores, "store-0000000000000000.json"), "utf8"), "{ damaged");
+});
+
+// What a draw adds to lists. Herdr stops a draw after 50 ms ("This view could not be rendered"), which
+// is some 20000 rows there. Counted, not timed: this engine is faster, and a busy machine slower.
+function work(draw) {
+  const { push } = Array.prototype;
+  let n = 0;
+  Array.prototype.push = function (...items) { n += items.length; return push.apply(this, items); };
+  try { draw(); } finally { Array.prototype.push = push; }
+  return n;
+}
+test("GIT-5: no draw builds the list of 30000 changed files, whatever changed it", async () => {
+  const COUNT = 30000, r = repo(), blob = r.git("hash-object", "-w", "a.txt");
+  const names = Array.from({ length: COUNT }, (_, i) => `many/d${i % 100}/File ${i}.txt`);
+  spawnSync("git", ["update-index", "--index-info"], { cwd: r.root, env, input: names.map((n) => `100644 ${blob}\t${n}\n`).join("") });
+  r.git("commit", "-q", "-m", "many files"); // none of them is in the folder: all are deleted
+  r.git("repack", "-adq"); // else git opens a file for each of them, many times over
+  app(r);
+  const v = await open(tabProps()), slow = [];
+  let list = "git-work-vlist", tree;
+  const draw = async (after) => {
+    await settle();
+    const n = work(() => { tree = v.p.render(cx); });
+    if (n > 5000) slow.push(`${after}: ${n}`);
+  };
+  const keys = () => find(tree, list)?.keys() ?? [];
+  const press = async (id) => { find(tree, id).click({}, cx); await draw(id); };
+  const pick = async (key) => { find(tree, list).pick(key, cx); await draw(key); };
+  const reread = async () => { v.p.stale = true; v.p.refresh(cx); await draw("a read"); };
+
+  await reread();
+  assert.equal(keys().length, 1 + 1 + 100 + COUNT); // a heading, the folders, the files
+  await pick("d:w-unstaged:many/d7");
+  assert.equal(keys().length, 1 + 1 + 100 + COUNT - COUNT / 100);
+  await press("git-w-view-collapse");
+  assert.deepEqual(keys(), ["sec:unstaged", "d:w-unstaged:many"]);
+  await press("git-w-view-expand");
+  await press("git-w-view-flat");
+  assert.equal(keys().length, 1 + COUNT);
+  await press("git-w-view-tree");
+  v.p.workFilterInput.type("file 2999"); await draw("a filter");
+  assert.equal(keys().filter((k) => k.startsWith("f:")).length, 11);
+  await press("git-wf-clear");
+  assert.equal(keys().length, 1 + 1 + 100 + COUNT);
+
+  assert.deepEqual(slow, []);
+  // More than can be listed: it says so, a filter still finds them, and the buttons are there.
+  r.put("one more.txt", "x\n"); await reread();
+  assert.deepEqual(keys(), []);
+  assert.match(text(tree), /超过 30000 个文件/);
+  assert.ok(find(tree, "git-stage-all"));
+  v.p.workFilterInput.type("one more"); await draw("a filter over the maximum");
+  assert.deepEqual(keys(), ["sec:unstaged", "f:w-unstaged:one more.txt"]);
+  fs.rmSync(path.join(r.root, "one more.txt")); await reread();
+  await press("git-wf-clear");
+
+  await press("git-stage-all"); await draw("staged");
+  assert.ok(keys().includes("sec:staged") && !keys().includes("sec:unstaged"));
+  await press("git-unstage-all"); await draw("unstaged");
+  assert.ok(keys().includes("sec:unstaged") && !keys().includes("sec:staged"));
+  v.p.input.type("all gone"); await draw("a message");
+  await press("git-commit"); await draw("committed");
+  assert.equal(r.git("log", "-1", "--format=%s"), "all gone");
+  assert.equal(r.git("status", "--porcelain"), "");
+
+  // A commit's own files, and what two commits differ by.
+  await reread();
+  list = "git-changed-vlist";
+  v.p.pick({ kind: "commit", sha: r.git("rev-parse", "HEAD") }); await draw("a commit");
+  await draw("a commit's files");
+  assert.equal(keys().length, 1 + 100 + COUNT);
+  v.p.compare(r.git("rev-parse", "HEAD~2")); await draw("two commits");
+  v.p.pick({ kind: "commit", sha: r.git("rev-parse", "HEAD") }); await draw("a commit seen before");
+  assert.equal(keys().length, 1 + 100 + COUNT);
+  await press("git-c-view-collapse");
+  assert.equal(keys().length, 1);
+  assert.deepEqual(slow, []);
+});
+
+test("GIT-5: files are listed by name whatever their case, folders first", () => {
+  const names = ["b", "B", "a", "A", "aa", "a-b", "a b", "Zz", "zZ", "10", "9", "文件", "é", "É", "_", "İ", "ß"];
+  const by = (a, b) => { const x = a.toLowerCase(), y = b.toLowerCase(); return x < y ? -1 : x > y ? 1 : a < b ? -1 : a > b ? 1 : 0; };
+  const paths = names.flatMap((n) => [`${n}.txt`, `${n}/${n}`, `${n}/x`]);
+  const rows = flattenChangeTree(buildChangeTree([...paths, ...paths].map((p) => ({ path: p, mark: "U" }))));
+  const top = rows.filter((x) => x.depth === 0);
+  assert.deepEqual(top.map((x) => x.name), [...names.slice().sort(by), ...names.map((n) => `${n}.txt`).sort(by)]);
+  assert.deepEqual(top.slice(0, names.length).map((x) => x.paths), names.slice().sort(by).map((n) => [n, "x"].sort(by).map((f) => `${n}/${f}`)));
+  // Git writes a repository inside this one with a slash at the end.
+  assert.deepEqual(flattenChangeTree(buildChangeTree([{ path: "in/sub/", mark: "U" }])).map((x) => [x.type, x.name, x.depth]), [["dir", "in", 0], ["file", "sub", 1]]);
 });

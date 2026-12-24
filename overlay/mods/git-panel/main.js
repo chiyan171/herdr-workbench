@@ -91,8 +91,9 @@ const AVATAR = 16, AGO = 28;
 const WORK = "WORK";
 // Commits read at first (fast initial render), and more with each "Load more" (supports 100k+ commits).
 const PAGE = 200, MOST = 100000;
-// Fixed row height for virtualized Changes & Commit file lists (supports 50,000+ files at 60fps).
 const FILE_ROW = 25;
+// The most files listed: their rows take relist() 100 to 200 ms of the 500 it has.
+const LIST_MAX = 30000;
 // Skip automatic blocking `git diff --numstat` when working tree exceeds this many dirty files.
 const NUMSTAT_AUTO_MAX = 5000;
 // The lower half's height, as a share of the panel's (`split`, dragged on the line above it,
@@ -276,7 +277,7 @@ export default class GitPanel extends View {
     this.graphInput.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.workFileQuery = "";
     this.workFilterInput = InputState.new({ placeholder: "过滤变更文件…" });
-    this.workFilterInput.on("change", (_e, cx) => { this.workFileQuery = this.workFilterInput.value(); this.workScroll.scroll_to_item(0); cx.notify(); });
+    this.workFilterInput.on("change", (_e, cx) => { this.workFileQuery = this.workFilterInput.value(); this.relist(); this.workScroll.scroll_to_item(0); cx.notify(); });
     this.workFilterInput.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.workFilterInput.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.statusRev = 0;
@@ -541,6 +542,7 @@ export default class GitPanel extends View {
     const snap = repoSnapCache.get(context);
     if (!hydrateRepoSnap(this, snap)) return false;
     this.showDraft(JSON.stringify([snap.on ?? null, snap.root]));
+    this.relist();
     return true;
   }
 
@@ -581,6 +583,7 @@ export default class GitPanel extends View {
           const snap = deserializeRepoSnapFromDisk(parsed);
           if (snap && this.key() === context && this.reqSeq === reqId && !this.root && hydrateRepoSnap(this, snap)) {
             this.showDraft(JSON.stringify([snap.on ?? null, snap.root]));
+            this.relist();
             lruSnapSet(context, snap);
             cx.notify();
           }
@@ -753,7 +756,6 @@ export default class GitPanel extends View {
     this.statusRev++;
     this.stagedSet = new Set(st.staged.map((f) => f.path));
     this.unstagedSet = new Set(st.unstaged.map((f) => f.path));
-    this.workPlanCache = null;
     if (!dirty) { this.stats = { unstaged: {}, staged: {} }; this.statsRev++; }
     this.remoteNames = remotes.stdout.split("\n").filter(Boolean);
     if (stashStamp !== this.stashStamp || rootChanged) {
@@ -814,7 +816,7 @@ export default class GitPanel extends View {
         if (stale() || this.root !== rRoot) return;
         this.stats = { unstaged: git.parseNumstat(u.stdout), staged: git.parseNumstat(s.stdout) };
         this.statsRev++;
-        this.workPlanCache = null;
+        this.relist();
         this.saveSnap(context);
         cx.notify();
       });
@@ -828,6 +830,7 @@ export default class GitPanel extends View {
     if (this.sel?.kind === "stash" && !this.stashes.some((s) => s.sha === this.sel.sha)) this.sel = null;
     if (!this.sel) this.sel = dirty ? { kind: "work" } : st.oid && this.index.has(st.oid) ? { kind: "commit", sha: st.oid } : null;
     if (this.sel?.kind === "commit") this.load(this.sel.sha);
+    this.relist();
     this.between();
   }
 
@@ -995,6 +998,7 @@ export default class GitPanel extends View {
         }
       } catch (e) { entry.error = String(e?.message ?? e); }
       entry.loading = false;
+      this.relist();
       if (this.wanted?.key === key) this.first();
       cx.notify();
     });
@@ -1143,7 +1147,7 @@ export default class GitPanel extends View {
       this.stagedSet = new Set(this.status.staged.map((f) => f.path));
       this.unstagedSet = new Set(this.status.unstaged.map((f) => f.path));
       this.statusRev++;
-      this.workPlanCache = null;
+      this.relist();
     }
     cx.notify();
     const key = JSON.stringify([r.on ?? null, r.root]);
@@ -1163,7 +1167,7 @@ export default class GitPanel extends View {
         this.stagedSet = new Set(this.status.staged.map((f) => f.path));
         this.unstagedSet = new Set(this.status.unstaged.map((f) => f.path));
         this.statusRev++;
-        this.workPlanCache = null;
+        this.relist();
       }
       if (done.confirm) this.openConfirm(done.confirm);
       else this.note = { error: done.error, at: Date.now() };
@@ -1399,6 +1403,7 @@ export default class GitPanel extends View {
         if (at >= 0) this.scroll.scroll_to_item(at, "center");
       }
     } else if (sel.kind === "stash") { this.changedScroll?.scroll_to_item?.(0); this.load(sel.sha, true); }
+    this.relist();
   }
 
   // A second commit, to compare with the one selected (a Shift-click on its row, or the
@@ -2286,8 +2291,7 @@ export default class GitPanel extends View {
   setFileView(next) {
     if (next !== "tree" && next !== "flat") return;
     this.fileView = next;
-    this.workPlanCache = null;
-    this.changedPlanCache = null;
+    this.relist();
     this.remember("fileView", next);
   }
 
@@ -2302,7 +2306,7 @@ export default class GitPanel extends View {
     };
     const treeBtn = (id, label, tip, fn) => h_flex().id(id).h(18).px(5).items_center().rounded(4).cursor_pointer().text_size(10.5)
       .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
-      .on_click((_e, cx) => { fn(); this.treeFoldRev++; this.workPlanCache = null; this.changedPlanCache = null; cx.notify(); }).child(label);
+      .on_click((_e, cx) => { fn(); this.treeFoldRev++; this.relist(); cx.notify(); }).child(label);
     return h_flex().gap(4).items_center().flex_none()
       .when(this.fileView === "tree" && dirKeys.length > 0, (e) => e
         .child(treeBtn(`${idPrefix}-expand`, "展开", "一键展开全部文件夹", () => { for (const k of dirKeys) this.treeFolded.delete(k); }))
@@ -2312,7 +2316,16 @@ export default class GitPanel extends View {
         .child(pill("flat", "平铺")));
   }
 
-  // Build memoized flat virtual rows for Staged + Unstaged Changes (supports 50,000+ files at 60fps).
+  // Whoever changes what a list of files shows calls this. Herdr stops a draw after 50 ms, which the
+  // rows of 6000 files once took; an event or a task has 500 ms.
+  relist() {
+    this.getWorkFilePlan();
+    const pair = this.pair(), key = pair ? `${pair.from.sha}..${pair.to.sha}` : this.sel?.sha;
+    const files = this.details.get(key)?.files;
+    if (files) this.getChangedFilePlan(key, files);
+  }
+
+  // The rows of Staged and Changes, kept until something in them changes.
   getWorkFilePlan() {
     const q = this.workFileQuery.trim().toLowerCase();
     const key = `${this.statusRev}\0${this.statsRev}\0${this.treeFoldRev}\0${this.fileView}\0${q}\0${this.workFolded.has("staged") ? 1 : 0}\0${this.workFolded.has("unstaged") ? 1 : 0}`;
@@ -2330,6 +2343,7 @@ export default class GitPanel extends View {
     const unstaged = filterList(st.unstaged);
     const rows = [];
     const dirKeys = [];
+    const over = staged.length + unstaged.length > LIST_MAX;
     const pushGroup = (group, label, list) => {
       if (!list.length) return;
       const secKey = `sec:${group}`;
@@ -2358,21 +2372,26 @@ export default class GitPanel extends View {
         }
       }
     };
-    pushGroup("staged", "Staged", staged);
-    pushGroup("unstaged", st.staged.length ? "Not staged" : "Changes", unstaged);
-    const plan = { rows, dirKeys };
+    if (!over) {
+      pushGroup("staged", "Staged", staged);
+      pushGroup("unstaged", st.staged.length ? "Not staged" : "Changes", unstaged);
+    }
+    const plan = { rows, dirKeys, over };
     this.workPlanCache = { key, plan };
     return plan;
   }
 
-  // Build memoized flat virtual rows for Commit / Stash / Compare files (supports 50,000+ files at 60fps).
+  // The rows of a commit's, a stash's or a comparison's files, kept in the same way.
   getChangedFilePlan(sha, files) {
     const scope = `c-${String(sha).slice(0, 12)}`;
     const key = `${sha}\0${files.length}\0${this.treeFoldRev}\0${this.fileView}`;
     if (this.changedPlanCache?.key === key) return this.changedPlanCache.plan;
     const rows = [];
     const dirKeys = [];
-    if (this.fileView !== "tree") {
+    const over = files.length > LIST_MAX;
+    if (over) {
+      // Said instead.
+    } else if (this.fileView !== "tree") {
       for (let i = 0; i < files.length; i++) {
         const f = files[i];
         rows.push({ type: "file", key: `f:${scope}:${f.path}`, file: f, depth: 0, tree: false });
@@ -2387,7 +2406,7 @@ export default class GitPanel extends View {
         rows.push(r.type === "dir" ? r : { ...r, tree: true });
       }
     }
-    const plan = { rows, dirKeys };
+    const plan = { rows, dirKeys, over };
     this.changedPlanCache = { key, plan };
     return plan;
   }
@@ -2433,7 +2452,7 @@ export default class GitPanel extends View {
     if (row.type === "section") {
       if (this.workFolded.has(row.group)) this.workFolded.delete(row.group);
       else this.workFolded.add(row.group);
-      this.workPlanCache = null;
+      this.relist();
       cx.notify();
     } else if (row.type === "dir") {
       if (hitStage && (row.stageableCount ?? row.fileCount) > 0) {
@@ -2444,7 +2463,7 @@ export default class GitPanel extends View {
       if (this.treeFolded.has(row.key)) this.treeFolded.delete(row.key);
       else this.treeFolded.add(row.key);
       this.treeFoldRev++;
-      this.workPlanCache = null;
+      this.relist();
       cx.notify();
     } else if (row.type === "file") {
       if (hitStage) {
@@ -2489,7 +2508,7 @@ export default class GitPanel extends View {
         .child(h_flex().flex_1().min_w(0).h(20).pl(6).pr(2).gap(2).items_center().rounded(5).bg(t.raised).border_1().border_color(t.border)
           .child(Input.new(this.workFilterInput).flex_1().min_w(0).text_size(11).text_color(t.foreground))
           .when(Boolean(this.workFileQuery || this.workFilterInput.value()), (x) => x.child(div().id("git-wf-clear").flex_none().px(3).rounded(4).text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("清空变更文件过滤")
-            .on_click((_e, cx) => { cx.stop_propagation(); this.workFilterInput.set_value(""); this.workFileQuery = ""; this.workPlanCache = null; this.workFilterInput.focus(); cx.notify(); }).child("✕"))))
+            .on_click((_e, cx) => { cx.stop_propagation(); this.workFilterInput.set_value(""); this.workFileQuery = ""; this.relist(); this.workFilterInput.focus(); cx.notify(); }).child("✕"))))
         .child(this.fileViewToggle(t, "git-w-view", plan.dirKeys))
         .when(st.staged.length > 0, (x) => x.child(this.button(t, "git-unstage-all", CHROME("minus"), "Unstage all", (cx) => this.ask({ op: "unstage", expect: here }, cx))))
         .when(st.unstaged.length > 0, (x) => x
@@ -2498,7 +2517,7 @@ export default class GitPanel extends View {
       .child(total === 0
         ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child("Committed. Nothing else to commit.")
         : rows.length === 0
-          ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child("没有匹配的变更文件")
+          ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child(plan.over ? `超过 ${LIST_MAX} 个文件，无法逐个列出。请用上方的过滤框缩小范围，或直接全部暂存、提交。` : "没有匹配的变更文件")
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
             .on_mouse_down("left", (e) => { this.workHitStage = isStageBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom); })
             .child(div().absolute().inset_0()
@@ -2584,7 +2603,7 @@ export default class GitPanel extends View {
       .child(total === 0
         ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child("工作区干净，没有未提交更改。")
         : rows.length === 0
-          ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child("没有匹配的变更文件")
+          ? div().flex_1().px(10).py(12).text_size(12).text_color(t.dim).child(plan.over ? `超过 ${LIST_MAX} 个文件，无法逐个列出。请用上方的过滤框缩小范围，或直接全部暂存、提交。` : "没有匹配的变更文件")
           : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
             .on_mouse_down("left", (e) => { this.workDetailHitStage = isStageBadgeHit(e?.bounds?.width, e?.local_position?.x, settings()?.zoom); })
             .child(div().absolute().inset_0()
@@ -2615,7 +2634,7 @@ export default class GitPanel extends View {
             .child(scrollLane("git-changed-vlist")));
   }
 
-  // The files of a commit or a stash, virtualized (supports 50,000+ files per commit).
+  // The files of a commit or a stash.
   changed(t, sha, top) {
     const d = this.details.get(sha);
     const files = d?.files ?? [];
@@ -2632,7 +2651,7 @@ export default class GitPanel extends View {
           div().text_color(t.ansi1).child(del ? `−${del}` : ""),
         ])))
       .child(rows.length === 0
-        ? div().flex_1().px(10).py(8).text_size(12).text_color(t.dim).child(d?.loading || !d ? "" : "No files changed")
+        ? div().flex_1().px(10).py(8).text_size(12).text_color(t.dim).child(d?.loading || !d ? "" : plan.over ? `超过 ${LIST_MAX} 个文件，无法逐个列出。` : "No files changed")
         : div().flex_1().w_full().min_h(0).relative().overflow_hidden()
           .child(div().absolute().inset_0()
             .child(v_virtual_list("git-changed-vlist", rows.length, FILE_ROW, (i) => rows[i].key, (range) => {
@@ -2649,7 +2668,7 @@ export default class GitPanel extends View {
                   if (this.treeFolded.has(row.key)) this.treeFolded.delete(row.key);
                   else this.treeFolded.add(row.key);
                   this.treeFoldRev++;
-                  this.changedPlanCache = null;
+                  this.relist();
                   cx.notify();
                 } else if (row.type === "file") {
                   this.show(row.file.path, row.file.untracked ? "untracked" : null);

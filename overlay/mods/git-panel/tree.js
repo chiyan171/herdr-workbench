@@ -1,9 +1,12 @@
 // Pure, zero-dependency project folder tree builder & flattener for git-panel Changes.
 
-const cmpName = (a, b) => {
-  const al = a.toLowerCase(), bl = b.toLowerCase();
-  return al < bl ? -1 : al > bl ? 1 : a < b ? -1 : a > b ? 1 : 0;
-};
+// By name, whatever its case. Herdr's engine sorts plain strings some ten times faster than with a
+// comparator, and this one runs over every changed file.
+function byName(nodes) {
+  const at = new Map();
+  for (const n of nodes) at.set(`${n.name.toLowerCase()}\0${n.name}`, n);
+  return [...at.keys()].sort().map((key) => at.get(key));
+}
 
 export function collectNodePaths(node, stageableOnly = false) {
   if (!node) return [];
@@ -27,26 +30,23 @@ export function collectNodePaths(node, stageableOnly = false) {
   return out;
 }
 
-function attachLazyPaths(obj, node) {
-  Object.defineProperties(obj, {
-    paths: { enumerable: false, get() { return collectNodePaths(node, false); } },
-    stagePaths: { enumerable: false, get() { return collectNodePaths(node, true); } },
-  });
-  return obj;
-}
+// For a folder and for its row. They may not hold what holds them, as a getter made for each would:
+// Herdr's engine frees at once what nothing refers to, but what is in a circle stays, and seven lists
+// of 50000 files fill its memory.
+const LAZY_PATHS = {
+  paths: { enumerable: false, get() { return collectNodePaths(this, false); } },
+  stagePaths: { enumerable: false, get() { return collectNodePaths(this, true); } },
+};
+const attachLazyPaths = (obj) => Object.defineProperties(obj, LAZY_PATHS);
 
 function sortAndCompact(node) {
-  const dirs = [];
-  for (const child of node.dirs.values()) {
-    dirs.push(sortAndCompact(child));
-  }
-  dirs.sort((a, b) => cmpName(a.name, b.name));
-  const files = node.files.slice().sort((a, b) => cmpName(a.name, b.name));
+  const dirs = byName([...node.dirs.values()].map(sortAndCompact));
+  const files = byName(node.files);
 
   // Compact single-child empty directory chains (e.g. src/components/ui)
   if (node.path && files.length === 0 && dirs.length === 1) {
     const only = dirs[0];
-    const compacted = {
+    return attachLazyPaths({
       type: "dir",
       name: `${node.name}/${only.name}`,
       path: only.path,
@@ -56,8 +56,7 @@ function sortAndCompact(node) {
       stageableCount: only.stageableCount,
       add: only.add,
       del: only.del,
-    };
-    return attachLazyPaths(compacted, compacted);
+    });
   }
 
   let fileCount = files.length, stageableCount = 0, add = 0, del = 0;
@@ -74,24 +73,17 @@ function sortAndCompact(node) {
     if (ff.del > 0) del += ff.del;
     if (ff.mark !== "!") stageableCount++;
   }
-  const built = { type: "dir", name: node.name, path: node.path, dirs, files, fileCount, stageableCount, add, del };
-  return attachLazyPaths(built, built);
+  return attachLazyPaths({ type: "dir", name: node.name, path: node.path, dirs, files, fileCount, stageableCount, add, del });
 }
 
 export function buildChangeTree(files) {
   if (!Array.isArray(files) || files.length === 0) return [];
   const root = { type: "dir", name: "", path: "", dirs: new Map(), files: [] };
-  const seen = new Set();
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i];
-    if (!f?.path || seen.has(f.path)) continue;
-    seen.add(f.path);
-    const parts = f.path.split("/").filter(Boolean);
-    if (parts.length === 0) continue;
+  const folder = (path) => {
     let cur = root;
     let acc = "";
-    for (let j = 0; j < parts.length - 1; j++) {
-      const seg = parts[j];
+    for (const seg of path.split("/")) {
+      if (!seg) continue;
       acc = acc ? `${acc}/${seg}` : seg;
       let next = cur.dirs.get(seg);
       if (!next) {
@@ -100,63 +92,66 @@ export function buildChangeTree(files) {
       }
       cur = next;
     }
-    cur.files.push({ type: "file", name: parts[parts.length - 1], file: f });
+    return cur;
+  };
+  const seen = new Set(), folders = new Map();
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    if (!f?.path || seen.has(f.path)) continue;
+    seen.add(f.path);
+    const end = f.path.endsWith("/") ? f.path.length - 1 : f.path.length; // a repository in this one
+    const cut = f.path.lastIndexOf("/", end - 1) + 1;
+    if (cut >= end) continue;
+    const dir = f.path.slice(0, cut);
+    if (!folders.has(dir)) folders.set(dir, folder(dir));
+    folders.get(dir).files.push({ type: "file", name: f.path.slice(cut, end), file: f });
   }
   const built = sortAndCompact(root);
   return [...built.dirs, ...built.files];
 }
 
-export function flattenChangeTree(nodes, collapsedSet = null, scopePrefix = "") {
-  const out = [];
-  if (!Array.isArray(nodes) || nodes.length === 0) return out;
-  const walk = (list, depth) => {
-    for (let i = 0; i < list.length; i++) {
-      const n = list[i];
-      if (n.type === "dir") {
-        const key = `d:${scopePrefix}${n.path}`;
-        const collapsed = Boolean(collapsedSet?.has(key));
-        out.push(attachLazyPaths({
-          type: "dir",
-          key,
-          path: n.path,
-          name: n.name,
-          depth,
-          collapsed,
-          fileCount: n.fileCount,
-          stageableCount: n.stageableCount ?? n.fileCount,
-          add: n.add,
-          del: n.del,
-        }, n));
-        if (!collapsed) {
-          if (n.dirs.length) walk(n.dirs, depth + 1);
-          if (n.files.length) walk(n.files, depth + 1);
-        }
-      } else {
-        out.push({
-          type: "file",
-          key: `f:${scopePrefix}${n.file.path}`,
-          file: n.file,
-          name: n.name,
-          depth,
-        });
-      }
+// This and the next call themselves, not a function inside them: that one would hold itself, and so
+// the rows (see LAZY_PATHS).
+export function flattenChangeTree(nodes, collapsedSet = null, scopePrefix = "", depth = 0, out = []) {
+  for (const n of Array.isArray(nodes) ? nodes : []) {
+    if (n.type !== "dir") {
+      out.push({
+        type: "file",
+        key: `f:${scopePrefix}${n.file.path}`,
+        file: n.file,
+        name: n.name,
+        depth,
+      });
+      continue;
     }
-  };
-  walk(nodes, 0);
+    const key = `d:${scopePrefix}${n.path}`;
+    const collapsed = Boolean(collapsedSet?.has(key));
+    out.push(attachLazyPaths({
+      type: "dir",
+      key,
+      path: n.path,
+      name: n.name,
+      depth,
+      collapsed,
+      fileCount: n.fileCount,
+      stageableCount: n.stageableCount ?? n.fileCount,
+      add: n.add,
+      del: n.del,
+      dirs: n.dirs,
+      files: n.files,
+    }));
+    if (collapsed) continue;
+    flattenChangeTree(n.dirs, collapsedSet, scopePrefix, depth + 1, out);
+    flattenChangeTree(n.files, collapsedSet, scopePrefix, depth + 1, out);
+  }
   return out;
 }
 
-export function collectDirKeys(nodes, scopePrefix = "") {
-  const keys = [];
-  if (!Array.isArray(nodes) || nodes.length === 0) return keys;
-  const walk = (list) => {
-    for (let i = 0; i < list.length; i++) {
-      const n = list[i];
-      if (n.type !== "dir") continue;
-      keys.push(`d:${scopePrefix}${n.path}`);
-      if (n.dirs.length) walk(n.dirs);
-    }
-  };
-  walk(nodes);
+export function collectDirKeys(nodes, scopePrefix = "", keys = []) {
+  for (const n of Array.isArray(nodes) ? nodes : []) {
+    if (n.type !== "dir") continue;
+    keys.push(`d:${scopePrefix}${n.path}`);
+    collectDirKeys(n.dirs, scopePrefix, keys);
+  }
   return keys;
 }
