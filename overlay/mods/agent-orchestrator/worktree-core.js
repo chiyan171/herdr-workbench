@@ -14,6 +14,18 @@ export function slugifyBranch(raw) {
 
 const isWinDrivePath = (p) => /^[a-zA-Z]:[\\/]/.test(String(p ?? ""));
 
+/** What tells apart the branches of several agents with the same task: "-claude-opus", "-codex", "-codex-2". */
+export function branchEnds(names) {
+  const ends = [];
+  for (const name of names) {
+    const end = `-${slugifyBranch(name).slice(0, 20).replace(/[-.]+$/, "").toLowerCase()}`;
+    let free = end;
+    for (let n = 2; ends.includes(free); n++) free = `${end}-${n}`;
+    ends.push(free);
+  }
+  return ends;
+}
+
 export function computeWorktreePath(repoRoot, branchOrPr, baseDir = "") {
   const rawRoot = String(repoRoot ?? "");
   const winStyle = isWinDrivePath(rawRoot);

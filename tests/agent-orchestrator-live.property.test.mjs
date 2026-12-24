@@ -45,7 +45,7 @@ const herdr = `
   import fs from "node:fs";
   const W = globalThis.__aoLive, ARGS = { "space.new": ["name", "folder", "tab", "argv", "task", "machine", "focus"], "tab.new": ["name", "space", "folder", "argv", "task", "mod", "props", "focus"] };
   export const appHome = () => W.appHome, home = () => ${JSON.stringify(homeDir)}, checking = () => false, keys = () => [], theme = () => new Proxy({}, { get: () => "#112233" });
-  export const window = () => ({ platform: W.platform, visible: true }), terminals = () => W.terminals(), machines = () => W.machines, panes = () => W.panes, spaces = () => W.spaces, focused = () => null, props = () => W.props;
+  export const window = () => ({ platform: W.platform, visible: true }), terminals = () => W.terminals(), machines = () => W.machines, panes = () => W.panes, spaces = () => W.spaces, focused = () => W.at ?? null, props = () => W.props;
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
   export const notify = (n) => { W.notes.push(n); }, run = (name, args) => {
     // Herdr refuses a name it does not know, also one without a value.
@@ -121,7 +121,7 @@ beforeEach((t) => {
   fs.mkdirSync(path.join(appHome, "mods"));
   fs.symlinkSync(fileURLToPath(new URL("../overlay/mods/agent-orchestrator", import.meta.url)), path.join(appHome, "mods/agent-orchestrator"));
   Object.assign(W, {
-    appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], opened: [], closed: [], jobs: [], timers: [], spaces: [], panes: [], machines: [{ name: null, layout: "ready" }],
+    appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], opened: [], closed: [], jobs: [], timers: [], spaces: [], panes: [], at: null, machines: [{ name: null, layout: "ready" }],
     terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true } }, ...W.herdr],
     herdr: [], // the terminals it made
     exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => cmd === "herdr-app" ? herdrDo(args[1], JSON.parse(args[2])) : new Promise((resolve, reject) => {
@@ -502,7 +502,7 @@ test("Prompt Queue: an item is changed in its place, waits while it is being cha
   // Text that nobody has picked up yet is not replaced by the text of the next dialog that closes.
   W.shared["agent-orchestrator.typed"] = { queue: "zero", note: "a note" };
   last.leaveTyped();
-  assert.deepEqual(W.shared["agent-orchestrator.typed"], { queue: "five\n\nfour and more\n\nzero", note: "a note" });
+  assert.deepEqual(W.shared["agent-orchestrator.typed"], { queue: "five\n\nfour and more\n\nzero", note: "a note", task: "" });
   last.left = false;
   last.takeTyped();
   last.inQueueText.set_value("five\n\nfour and more");
@@ -718,7 +718,7 @@ test("Setup command: it runs in the new worktree's own terminal, knows the main 
   const view = await r.dialog({ on: "box" });
   view.inSetup.set_value("make deps"); view.leaveTyped();
   await until(() => W.shared["agent-orchestrator.worktrees"].setups[JSON.stringify(["box", r.main])] === "make deps", "kept");
-  assert.ok(fs.readFileSync(path.join(W.appHome, "data/agent-orchestrator/worktrees.json"), "utf8").includes("make deps"));
+  await until(() => fs.readFileSync(path.join(W.appHome, "data/agent-orchestrator/worktrees.json"), "utf8").includes("make deps"), "also on the disk");
 });
 
 test("Setup command: when it fails no agent starts, the worktree stays, and it can run again or be passed over", POSIX, async () => {
@@ -794,6 +794,149 @@ test("Setup command on Windows: PowerShell runs it, and stops at the first state
     assert.match(worktrees()[i + 1].error, /退出码 [1-9]/);
   }
   assert.equal(agents().length, 1);
+});
+
+/** Picks these profiles for the same task, as a person does, and creates. */
+async function together(view, branch, task, commands = ["claude", "codex", "gemini"]) {
+  view.inWtBranch.set_value(branch);
+  drawn(view).click("ao-wt-many");
+  const ids = commands.map((c) => view.profilesStore.profiles.find((p) => p.command === c)?.id);
+  for (const id of ids) if (!view.wtMany.includes(id)) drawn(view).click(`ao-wp-${id}`);
+  view.inTask.set_value(task);
+  drawn(view).click("ao-wt-create-go"); view.createWorktree(cx); // twice, as a double click does
+}
+const taskOf = (run) => W.shared["agent-orchestrator.queues-state"].byTerminal[run.agent]?.items.map((x) => x.text);
+
+test("One task for several agents: each has a branch, a worktree and a space from the same commit, and gets the task once", POSIX, async () => {
+  open();
+  const r = await repo(), names = () => open({ mode: "worktree-create", overlay: "o1" }).profilesStore.profiles.map((p) => p.command);
+  const three = names().filter((c, i, all) => all.indexOf(c) === i).slice(0, 3);
+  assert.equal(three.length, 3);
+  r.git(r.main, "branch", "feat/base"); r.git(r.main, "commit", "-q", "--allow-empty", "-m", "later on main");
+  const view = await r.dialog();
+  await together(view, "feat/base", "Do it.\nIn two lines.", three);
+  assert.match(drawn(view).text, /正在创建 Worktree，还剩|正在创建 Worktree:/);
+  await until(() => worktrees().length && worktrees().every((x) => x.step === "done"), "all are through");
+  const runs = worktrees(), base = r.git(r.main, "rev-parse", "feat/base");
+  assert.equal(runs.length, 3);
+  for (const run of runs) assert.deepEqual([r.git(run.path, "rev-parse", "HEAD"), r.git(run.path, "branch", "--show-current"), taskOf(run)], [base, run.branch, ["Do it.\nIn two lines."]]);
+  assert.equal(new Set(runs.flatMap((x) => [x.branch, x.path, x.space, x.agent])).size, 12, "nothing is shared");
+  assert.ok(runs.every((x) => x.branch.startsWith("feat/base-")));
+  assert.deepEqual(W.runs.filter(([n]) => n === "space.new").map(([, a]) => a.focus), [undefined, false, false], "one space comes to the front");
+  await until(() => !view.busy && W.notes.length, "the dialog knows, and the person is told");
+  assert.equal(W.notes.filter((n) => /都拿到了任务/.test(n.title)).length, 1, JSON.stringify(W.notes));
+  assert.deepEqual([W.closed, view.inTask.value()], [["o1"], ""], "the dialog is closed, and has nothing to leave");
+  assert.match(drawn(open({ mode: "worktree-runs", overlay: "o2" })).text, /任务在排队/);
+});
+
+test("One task for several agents: when one fails the others go on, the message names it, and it can go on from the list", POSIX, async () => {
+  open();
+  const r = await repo(), commands = open({ mode: "worktree-create", overlay: "o1" }).profilesStore.profiles.map((p) => p.command).filter((c, i, all) => all.indexOf(c) === i).slice(0, 3);
+  const first = await r.dialog();
+  // Its folder is taken by something else.
+  const { profilesStore: { profiles } } = first, second = profiles.find((p) => p.command === commands[1]);
+  const { branchEnds } = await import("../overlay/mods/agent-orchestrator/worktree-core.js");
+  const picked = commands.map((c) => profiles.find((p) => p.command === c)), ends = branchEnds(resolveOrder(first).filter((p) => picked.includes(p)).map((p) => p.name));
+  const blocked = `${r.main}-wt-x${ends[resolveOrder(first).filter((p) => picked.includes(p)).indexOf(second)]}`;
+  fs.mkdirSync(blocked); fs.writeFileSync(path.join(blocked, "mine"), "keep");
+  first.inSetup.set_value("sleep 0.6");
+  await together(first, "x", "the task", commands);
+  await until(() => worktrees().filter((x) => x.step === "done").length === 2 && worktrees().some((x) => x.error), "two are through, one has failed");
+  const lost = worktrees().find((x) => x.error);
+  assert.deepEqual([lost.name, lost.task, fs.readFileSync(path.join(blocked, "mine"), "utf8")], [second.name, "the task", "keep"]);
+  await until(() => W.notes.some((n) => n.title === "3 个 Agent 里有 1 个没拿到任务" && n.body.includes(`没成：${second.name}`)), "the message names it");
+  assert.match(lost.error, /^fatal: /, "the reason comes first");
+  assert.deepEqual(W.notes.filter((n) => n.level === "warning").map((n) => n.title), ["1 个 Worktree 没有建好，其他的继续", "3 个 Agent 里有 1 个没拿到任务"], "said at once, and when all are through");
+  fs.rmSync(blocked, { recursive: true });
+  drawn(open({ mode: "worktree-runs", overlay: "o2" })).click(`ao-wr-again-${lost.id}`);
+  await until(() => worktrees().every((x) => x.step === "done"), "it goes on");
+  assert.deepEqual([taskOf(worktrees().find((x) => x.id === lost.id)), new Set(worktrees().map((x) => r.git(x.path, "rev-parse", "HEAD"))).size], [["the task"], 1]);
+
+  // An older branch with that name is not taken for this task. Nothing was made, so the dialog keeps the text.
+  const again = await r.dialog();
+  r.git(worktrees()[0].path, "commit", "-q", "--allow-empty", "-m", "work"); r.git(worktrees()[1].path, "commit", "-q", "--allow-empty", "-m", "work"); r.git(worktrees()[2].path, "commit", "-q", "--allow-empty", "-m", "work");
+  await together(again, "x", "another task", commands);
+  await until(() => !again.busy, "refused");
+  assert.match(again.error, /已经有别的提交/);
+  await until(() => worktrees().length === 3, "no records of what was not made");
+  assert.deepEqual(W.notes.filter((n) => n.level === "warning").slice(2).map((n) => n.title), ["没有一个 Agent 拿到任务"], "one message for all of them");
+  assert.equal(again.inTask.value(), "another task");
+  again.leaveTyped();
+  const next = await r.dialog();
+  drawn(next); await until(() => next.inTask.value() === "another task", "the text is there in the next dialog");
+  assert.match(drawn(next).text, /✓ 同一任务给多个 Agent/, "and can be seen");
+});
+const resolveOrder = (view) => { const all = view.profilesStore.profiles, d = all.find((p) => p.id === view.profilesStore.defaultId) ?? all[0]; return [d, ...all.filter((p) => p !== d && !p.builtin), ...all.filter((p) => p !== d && p.builtin)]; };
+
+test("One task for several agents: one that failed can go off the list while the next is made, and the dialog still ends", POSIX, async () => {
+  open();
+  const r = await repo(), { exec } = W;
+  let go, adds = 0; const held = new Promise((done) => { go = done; });
+  W.exec = async (cmd, args, opts) => {
+    if (cmd !== "git" || !args.includes("add")) return exec(cmd, args, opts);
+    if (++adds === 1) return { code: 128, stdout: "", stderr: "fatal: no room" };
+    await held;
+    return exec(cmd, args, opts);
+  };
+  const view = await r.dialog(), commands = view.profilesStore.profiles.map((p) => p.command).filter((c, i, all) => all.indexOf(c) === i).slice(0, 2);
+  await together(view, "z", "the task", commands);
+  await until(() => adds === 2, "the second is under way");
+  view.mode = "worktree-runs"; // the pill in the same dialog
+  drawn(view).click(`ao-wr-gone-${worktrees().find((x) => x.error).id}`);
+  await until(() => worktrees().length === 1, "it is off the list");
+  go();
+  await until(() => !view.busy, "the dialog ends");
+  assert.deepEqual(W.closed, ["o1"]);
+  await until(() => worktrees()[0].step === "done", "the other one is through");
+});
+
+test("One task for several agents: the comparison has what nobody has committed, and leaves the worktrees as they are", POSIX, async () => {
+  open();
+  const r = await repo(), commands = open({ mode: "worktree-create", overlay: "o1" }).profilesStore.profiles.map((p) => p.command).filter((c, i, all) => all.indexOf(c) === i).slice(0, 2);
+  await together(await r.dialog(), "y", "the task", commands);
+  await until(() => worktrees().length === 2 && worktrees().every((x) => x.step === "done"), "both are through");
+  const [one, two] = worktrees();
+  W.at = { tab: "tab-9", pane: "p9" }; W.panes = [{ tab: "tab-9", pane: "p9", terminal: "t1" }];
+  const compare = async (wt, other) => {
+    const list = open({ mode: "worktree-runs", overlay: "o3" });
+    W.shared["git-diff.open"] = null; W.runs = [];
+    drawn(list).click(`ao-wr-cmp-${wt.id}-${other?.id ?? "from"}`);
+    await until(() => !list.busy, "compared");
+    assert.equal(list.error, null);
+    return { said: list.statusMsg, ask: W.shared["git-diff.open"], ran: W.runs.map(([n, a]) => [n, a.mod, a.props]) };
+  };
+  assert.match((await compare(one, null)).said, /还没有改动/);
+  assert.match((await compare(one, two)).said, /完全一样/);
+  // One has committed, added and left things; the other has only begun.
+  fs.writeFileSync(path.join(one.path, "src/a.js"), "2\n"); r.git(one.path, "commit", "-qam", "work");
+  fs.writeFileSync(path.join(one.path, "added.js"), "a\n"); r.git(one.path, "add", "added.js"); fs.writeFileSync(path.join(one.path, "new 文件.js"), "n\n");
+  fs.writeFileSync(path.join(two.path, "src/a.js"), "3\n");
+  const state = () => [one, two].map((x) => r.git(x.path, "status", "--porcelain=v2", "--branch"));
+  const before = state(), got = await compare(one, two), { from, to, title } = got.ask.source;
+  assert.deepEqual([got.ran, got.ask.tab, got.ask.root, title], [[["pane.split", "git-diff", { tab: "tab-9" }]], "tab-9", one.path, `${two.name} → ${one.name}`]);
+  assert.deepEqual(r.git(got.ask.root, "-c", "core.quotepath=false", "diff", "--name-status", from, to).split("\n"), ["A\tadded.js", "A\tnew 文件.js", "M\tsrc/a.js"]);
+  assert.deepEqual([r.git(one.path, "show", `${from}:src/a.js`), r.git(one.path, "show", `${to}:src/a.js`)], ["3", "2"]);
+  assert.deepEqual(state(), before);
+  // One that is gone is said, and nothing opens.
+  fs.rmSync(two.path, { recursive: true });
+  const list = open({ mode: "worktree-runs", overlay: "o3" });
+  W.runs = []; drawn(list).click(`ao-wr-cmp-${one.id}-${two.id}`);
+  await until(() => list.error, "said");
+  assert.deepEqual(W.runs, []);
+});
+
+test("Snapshot on Windows: PowerShell reads the same, and leaves the index alone", { skip: !PWSH && "no pwsh here" }, async () => {
+  const { snapshot } = await import("../overlay/mods/agent-orchestrator/snapshot.js");
+  const r = await repo(), { exec } = W;
+  fs.writeFileSync(path.join(r.main, "new 文件.js"), "n\n"); fs.writeFileSync(path.join(r.main, "src/a.js"), "2\n");
+  const posix = await snapshot(r.main, null), before = r.git(r.main, "status", "--porcelain=v2");
+  W.platform = "windows";
+  W.exec = (cmd, args, opts) => { assert.equal(cmd, "powershell.exe"); return exec("pwsh", args, opts); };
+  const win = await snapshot(r.main, null);
+  assert.equal(r.git(r.main, "rev-parse", `${win}^{tree}`), r.git(r.main, "rev-parse", `${posix}^{tree}`));
+  assert.equal(r.git(r.main, "status", "--porcelain=v2"), before);
+  r.git(r.main, "add", "-A"); r.git(r.main, "commit", "-qm", "all");
+  assert.equal(await snapshot(r.main, null), r.git(r.main, "rev-parse", "HEAD"), "nothing else to keep");
 });
 
 test("Worktree: a clean-up asked for on this computer never runs on the machine whose space is on the screen", async () => {

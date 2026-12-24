@@ -10,7 +10,7 @@ import { buildSetupArgv, remoteIsRepo } from "./worktree-core.js";
 
 const MOD = "agent-orchestrator";
 export const SH_WORKTREES = `${MOD}.worktrees`; // what worktrees.json holds, for the dialogs
-export const STEPS = { new: "等待创建", make: "正在创建 Worktree", setup: "正在运行初始化命令", agent: "正在启动 Agent", done: "" };
+export const STEPS = { new: "等待创建", make: "正在创建 Worktree", setup: "正在运行初始化命令", agent: "正在启动 Agent", task: "正在把任务交给 Agent", done: "" };
 const KEEP = 40;
 const LONG = 600000;
 
@@ -91,8 +91,8 @@ export class WorktreeRuns {
 
   failed(run, e) {
     run.error = String(e?.message ?? e);
-    const what = { setup: "初始化没有完成，Agent 没有启动", agent: "Agent 没有启动" }[run.step];
-    // One that was not made has nothing to go on with. The dialog it came from says why, and still has what was typed.
+    const what = { setup: "初始化没有完成，Agent 没有启动", agent: "Agent 没有启动", task: "任务没有交给 Agent" }[run.step] ?? (run.group && "Worktree 没有建好");
+    // A single one that was not made has nothing to go on with. The dialog it came from says why, and still has what was typed.
     notify({ title: `${what ?? "Worktree 没有建好"} · ${run.name || run.branch}`, body: `${run.branch}：${run.error}${what ? "。点这里处理" : ""}`, level: "warning", timeout: what ? 60000 : 8000, ...(what && { action: { name: `${MOD}.worktree-runs` } }) });
   }
 
@@ -106,24 +106,42 @@ export class WorktreeRuns {
           await mine;
         }
         if (run.step === "setup") await this.setup(run, cx);
-        await this.once(run, "agent", "done", () => this.agent(run));
-        notify({ title: "已创建隔离 Worktree Space", body: `${run.branch} · ${run.path}`, level: "success", timeout: 2800 });
+        if (run.step !== "task") await this.once(run, "agent", run.task ? "task" : "done", () => this.agent(run));
+        if (run.step === "task") await this.once(run, "task", "done", () => this.host.queueTask(run));
+        if (!run.group) notify({ title: "已创建隔离 Worktree Space", body: `${run.branch} · ${run.path}`, level: "success", timeout: 2800 });
       } catch (e) {
         run.doing = false;
-        if (this.store.runs.includes(run)) this.failed(run, e);
+        if (run.group && run.step === "make") run.error = String(e?.message ?? e); // the dialog and groupThrough say it once for all of them
+        else if (this.store.runs.includes(run)) this.failed(run, e);
       } finally {
+        this.groupThrough(run);
         await this.save();
         cx.notify();
       }
     });
   }
 
+  group(run) { return run.group ? this.store.runs.filter((r) => r.group === run.group) : [run]; }
+
+  /** One message when the last of the agents that got the same task is under way, or has failed. */
+  groupThrough(run) {
+    const all = this.group(run), ok = all.filter((r) => !r.error), names = (runs) => runs.map((r) => r.name).join("、");
+    if (!run.group || !all.length || ok.some((r) => r.step !== "done")) return;
+    const lost = all.filter((r) => r.error);
+    if (!ok.length) return notify({ title: "没有一个 Agent 拿到任务", body: [...new Set(lost.map((r) => r.error))].join("；"), level: "warning", timeout: 8000 });
+    notify({ title: lost.length ? `${all.length} 个 Agent 里有 ${lost.length} 个没拿到任务` : `${all.length} 个 Agent 都拿到了任务`, body: lost.length ? `没成：${names(lost)}。在 Worktree 列表里重试` : "在 Worktree 列表里对比结果", level: lost.length ? "warning" : "success", timeout: 8000, action: { name: `${MOD}.worktree-runs` } });
+  }
+
+  /** Saves, or ends the step: after a restart it would begin a second time. A file that can't be read is left alone, so nothing goes on from it. */
+  async keep() {
+    const saved = await this.save();
+    if (!saved.ok && !this.host.unread.has("worktrees")) throw new Error(`进度存不下来，这一步没有开始：${saved.error}`);
+  }
+
   /** The file knows before it begins, and when it is through and `next` is to come. */
   async once(run, step, next, work) {
     Object.assign(run, { step, doing: true });
-    const saved = await this.save();
-    // After a restart it would begin a second time. A file that can't be read is left alone, so nothing goes on from it.
-    if (!saved.ok && !this.host.unread.has("worktrees")) throw new Error(`进度存不下来，这一步没有开始：${saved.error}`);
+    await this.keep();
     await work();
     Object.assign(run, { step: next, doing: false });
     await this.save();
@@ -133,21 +151,29 @@ export class WorktreeRuns {
     const git = (args) => exec("git", ["--no-optional-locks", ...args], { cwd: run.cwd, on: run.on, timeout: LONG });
     // A second try finds what the first one made.
     if (run.retry && (await git(["-C", run.path, "symbolic-ref", "--short", "HEAD"])).stdout.trim() === run.branch) return;
-    if (run.pr) {
+    if (run.pr && !run.from) {
       const { remote, repo, refspec } = run.pr;
       if (repo && !remoteIsRepo((await git(["remote", "get-url", "--", remote])).stdout, repo)) throw new Error(`远端 ${remote} 已经不是 ${repo}，请刷新 Git 面板后再打开`);
       const got = await git(["fetch", "--", remote, refspec]);
       if (got.code !== 0) throw new Error(said(got, "git fetch PR/MR failed"));
     }
-    const exists = (await git(["rev-parse", "--verify", "--quiet", `refs/heads/${run.branch}`])).code === 0;
-    const add = await git(["worktree", "add", ...(exists ? [run.path, run.branch] : ["-b", run.branch, run.path])]);
-    if (add.code !== 0) throw new Error(said(add, "git worktree add failed"));
+    const commit = async (ref) => { const r = await git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]); return r.code === 0 ? r.stdout.trim() : ""; };
+    if (run.group && !run.from) {
+      const from = await commit(`refs/heads/${run.base}`) || await commit("HEAD");
+      if (!from) throw new Error("这个仓库还没有提交");
+      for (const r of this.group(run)) r.from = from; // also when somebody commits, or Herdr restarts, before the next one is made
+      await this.keep();
+    }
+    const there = await commit(`refs/heads/${run.branch}`);
+    if (run.group && there && there !== run.from) throw new Error(`分支 ${run.branch} 已经有别的提交，请换一个分支名`);
+    const add = await git(["-c", "checkout.workers=0", "worktree", "add", ...(there ? [run.path, run.branch] : ["-b", run.branch, run.path, ...(run.from ? [run.from] : [])])]);
+    if (add.code !== 0) throw new Error(said(add, "git worktree add failed").replace(/^[^]*?(?=^fatal: )/m, "")); // git says first what it was about to do, and a toast shows one line
   }
 
   /** The space of a run, made when it is not there. `argv` is for its first terminal, whose address comes back when it is new. */
   async space(run, argv) {
     if ((spaces() ?? []).some((s) => s.id === run.space)) return "";
-    const made = await herdr("space.new", { folder: run.path, machine: run.on ?? "", name: run.branch, ...(argv && { argv }) });
+    const made = await herdr("space.new", { folder: run.path, machine: run.on ?? "", name: run.branch, ...(argv && { argv }), ...(run.quiet && { focus: false }) });
     run.space = made.space;
     return made.terminal;
   }
@@ -192,7 +218,7 @@ export class WorktreeRuns {
     const profile = this.host.profilesStore.profiles.find((p) => p.id === run.profile);
     if (!profile) throw new Error(`启动配置「${run.name}」已经删除`);
     // After a long setup the person may be at work somewhere else.
-    run.agent = (await herdr("tab.new", { space: run.space, folder: run.path, name: profile.name, argv: buildLaunchArgv(profile, { platform: this.platform(run) }), focus: inSight })).terminal;
+    run.agent = (await herdr("tab.new", { space: run.space, folder: run.path, name: profile.name, argv: buildLaunchArgv(profile, { platform: this.platform(run) }), focus: inSight && !run.quiet })).terminal;
   }
 
   platform(run) { return resolveTargetPlatform({ on: run.on, folder: run.path, appPlatform: app()?.platform }); }

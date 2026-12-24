@@ -58,7 +58,7 @@ class World {
     this.terms = new Map(ADDRS.map((a) => [a, this.agent()]));
     this.texts = 0; this.items = new Map(); // what became of each prompt, by the #n# in its text
     this.paused = new Map(); this.pausedAt = new Map(); this.wasPaused = new Set(); this.holds = []; this.undo = null;
-    this.spaces = []; this.trees = new Map(); this.runs = new Map(); this.config = new Map(); this.made = 0;
+    this.spaces = []; this.trees = new Map(); this.runs = new Map(); this.config = new Map(); this.made = 0; this.starts = {};
   }
   agent() { return { created: this.now, state: "live", status: "idle", draft: "", shell: false, turn: 1, got: [] }; }
   terminals() { return [...this.terms].filter(([a]) => this.layout(a) === "ready").map(([address, t]) => ({ address, title: address, created_ms: t.created, state: t.state, status: t.shell ? "" : t.status, pid: 1, foreground: { pid: t.busy ? 2 : 1 }, program: { agent: !t.shell, shell: t.shell } })); }
@@ -154,12 +154,14 @@ class World {
     const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" }), no = (stderr = "fatal") => ({ code: 1, stdout: "", stderr }), after_ = (x) => args[args.indexOf(x) + 1];
     if (this.faults && this.rng() < 0.03) return no("fatal: the disk is busy");
     if (args.includes("symbolic-ref")) return this.trees.has(after_("-C")) ? ok(`${this.trees.get(after_("-C"))}\n`) : no();
+    if (args.at(-1) === "HEAD^{commit}") return ok(`c${this.trees.size}\n`); // somebody commits all the time
     if (args.includes("--verify")) return no();
     if (args.includes("worktree")) {
-      const path = args.at(-1);
+      const at = args.indexOf(args.includes("-b") ? "-b" : "add") + 1, path = args.includes("-b") ? args[at + 1] : args[at], from = args[at + 2], r = this.runs.get(path);
+      if (r?.group) must((this.starts[r.group] ??= from) === from && from, `the agents of ${r.group} begin at ${this.starts[r.group]} and ${from}`);
       must(!this.trees.has(path) || this.runs.get(path)?.again, `git worktree add runs twice for ${path}`);
       if (this.trees.has(path)) return no("fatal: already exists");
-      this.trees.set(path, args.includes("-b") ? after_("-b") : args.at(-1));
+      this.trees.set(path, args.includes("-b") ? args[at] : args[at + 1]);
       return ok();
     }
     if (args.includes("--git-path")) return ok("/r/demo/.git/worktrees/x/herdr-setup\n");
@@ -190,8 +192,8 @@ class World {
   }
 
   // ---- the person, the agents, the other mods. `a`, `b`, `c`: numbers of the action itself, so that leaving out another one changes nothing here.
-  act({ kind, a, b, c }) {
-    const addr = ADDRS[Math.floor(a * ADDRS.length)], t = this.terms.get(addr), q = this.store()[addr], shown = q?.items ?? [], item = shown[Math.floor(b * shown.length)];
+  act({ kind, a, b, c, at }) {
+    const addr = at ?? ADDRS[Math.floor(a * ADDRS.length)], t = this.terms.get(addr), q = this.store()[addr], shown = q?.items ?? [], item = shown[Math.floor(b * shown.length)];
     const known = (x) => this.items.get(token(x?.text ?? "")), fresh = this.fresh(addr);
     const asked = (xs, now = false) => [...xs.map(known), ...(now ? [] : fresh)].filter(Boolean).forEach((x) => Object.assign(x, { asked: this.now, now, moved: Math.min(x.moved, this.now - 1) }));
     const send = (op) => { this.op(op); if (c < 0.15) this.op({ ...op }); }; // a double click, or the same request a second time
@@ -270,8 +272,18 @@ class World {
         // The command is one setting for the repository. It goes along each time: a crash may have taken the first one.
         if (n === 1) this.command = command;
         if (this.command) { this.op({ kind: "worktree", act: "command", key: setupKey(MAIN, null), text: this.command }); }
-        this.runs.set(path, { id, state: "new", command: this.command });
-        return send({ kind: "worktree", act: "new", runs: [{ id, at: this.now, step: "new", main: MAIN, cwd: MAIN, on: null, pr: null, branch: `b${n}`, path, profile, name: "Claude" }] });
+        const run = (id, path) => ({ id, at: this.now, step: "new", main: MAIN, cwd: MAIN, on: null, pr: null, branch: path.slice(6), path, profile, name: "Claude" });
+        if (c < 0.6) {
+          this.runs.set(path, { id, state: "new", command: this.command });
+          return send({ kind: "worktree", act: "new", runs: [run(id, path)] });
+        }
+        const runs = Array.from({ length: c < 0.8 ? 2 : 3 }, (_, i) => { // one task for several agents, each with a number of its own here
+          const task = `#${++this.texts}#`, at = `${path}-${i}`;
+          this.items.set(task, { id: task, state: "new", asked: 0, moved: 0 });
+          this.runs.set(at, { id: `${id}-${i}`, state: "new", command: this.command, group: id, task });
+          return { ...run(`${id}-${i}`, at), group: id, base: "none", task: `do ${task}`, quiet: i > 0 };
+        });
+        return send({ kind: "worktree", act: "new", runs });
       }
       case "again": case "skip": case "forget": {
         const list = this.app.worktrees.store.runs, wt = list[Math.floor(b * list.length)], r = wt && this.runs.get(wt.path);
@@ -303,7 +315,7 @@ class World {
         must(!seen.has(x.id), `the item ${x.text} is there twice`);
         seen.add(x.id);
         const k = this.items.get(token(x.text));
-        if (k?.state === "new") Object.assign(k, { state: "queued", since: this.now });
+        if (k?.state === "new" || k?.state === "never") Object.assign(k, { state: "queued", since: this.now });
       }
     }
     // The pause of an empty queue goes with a terminal that was closed.
@@ -328,7 +340,7 @@ class World {
     this.shared[LOCKS] = {};
     for (const [addr, e] of Object.entries(this.store())) must(!e.items.length || !e.paused || e.lastError || this.wasPaused.has(addr), `the queue of ${addr} has stopped and does not say why`);
     this.paused.clear();
-    for (const a of ADDRS) this.act({ kind: "resume", a: ADDRS.indexOf(a) / ADDRS.length + 0.01, b: 0, c: 1 });
+    for (const at in this.store()) this.act({ kind: "resume", at, c: 1 });
     await this.to(this.now + 20000 + this.items.size * 14000);
     for (const [addr, e] of Object.entries(this.store())) must(!e.inFlight && !e.items.length, `the queue of ${addr} never empties: ${JSON.stringify({ inFlight: e.inFlight, items: e.items.length, paused: e.paused, why: e.lastError ?? e.waiting, status: e.lastStatus })}`);
     for (const x of this.items.values()) if (["queued", "back"].includes(x.state)) must(x.got, `the prompt ${x.id} (${x.state}) never went out`);
@@ -340,6 +352,7 @@ class World {
       const wt = this.app.worktrees.store.runs.find((x) => x.id === r.id);
       if (!wt && r.done) continue; // the list keeps the last ones only
       must(wt, `the worktree ${r.id} is not in the list any more, and nobody was told`);
+      if (r.task && !wt.error) must(this.items.get(r.task).got, `the agent of ${r.id} never got its task, and the list says that it has`);
       must(wt.error || (wt.step === "done" && r.agents), `the worktree ${r.id} stands still at ${wt.step}, agents ${r.agents ?? 0}, and says nothing`);
     }
   }

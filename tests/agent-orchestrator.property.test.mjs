@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 import {
   DEFAULT_PROFILES, buildLaunchArgv, deleteProfile, formatEnvText,
@@ -21,7 +21,7 @@ import {
   buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput, stripAnsi,
 } from "../overlay/mods/agent-orchestrator/handoff-core.js";
 import {
-  buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
+  branchEnds, buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
   evaluateWorktreeCleanup, parseWorktreeInspectOutput, slugifyBranch, remoteIsRepo,
 } from "../overlay/mods/agent-orchestrator/worktree-core.js";
 
@@ -411,6 +411,15 @@ test("AO5: real-git Worktree inspect + safety proof (main NEVER removable; dirty
     assert.deepEqual(forcePlan.gitBranchArgs, ["branch", "-D", "feat/demo"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Worktrees for one task: the branches of agents with the same, long or odd names never meet", () => {
+  assert.deepEqual(branchEnds(["Claude · Opus", "Codex CLI", "Codex CLI"]), ["-claude-opus", "-codex-cli", "-codex-cli-2"]);
+  for (const names of [["a", "a", "a", "a"], ["Codex 2", "Codex", "Codex"], ["A very long profile name, one", "A very long profile name, two"], ["克劳德", "克劳德"], ["x..", "x/"], ["CON", "con"], ["-", "-"]]) {
+    const ends = branchEnds(names), paths = ends.map((e) => computeWorktreePath("/tmp/repo", `feat${e}`).toLowerCase());
+    assert.equal(new Set(paths).size, names.length, `${names}: ${ends}`);
+    for (const e of ends) assert.equal(spawnSync("git", ["check-ref-format", "--branch", `feat${e}`]).status, 0, `feat${e}`);
   }
 });
 

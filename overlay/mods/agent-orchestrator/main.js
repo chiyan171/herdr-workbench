@@ -33,9 +33,10 @@ import {
 import { bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
 import {
-  buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
-  evaluateWorktreeCleanup, mainCheckout, parseWorktreeInspectOutput,
+  branchEnds, buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
+  evaluateWorktreeCleanup, mainCheckout, parseWorktreeInspectOutput, slugifyBranch,
 } from "./worktree-core.js";
+import { snapshot } from "./snapshot.js";
 import { SH_WORKTREES, STEPS, WorktreeRuns, isWholeWorktreeStore, parseWorktrees, setupKey } from "./worktree-runs.js";
 import { losesMore, lossCount, lossList, worktreeLoss } from "./worktree-loss.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -81,6 +82,8 @@ async function cleanupLoss({ top, branch, headOid }, on) {
   loss.branchCommits = r.stdout.split("\n").filter(Boolean);
   return loss;
 }
+
+const MANY = 4; // agents that get the same task at once
 
 const btn = (id, label, t, action, { enabled = true, accent = false, danger = false } = {}) =>
   h_flex().id(id).flex_none().h(26).px(10).items_center().rounded(6).text_size(11.5)
@@ -145,7 +148,7 @@ function dialogSize(mode) {
   if (mode === "profiles") return { width: 640, height: 470 };
   if (mode === "queue") return { width: 580, height: 470 };
   if (mode === "handoff") return { width: 620, height: 510 };
-  if (mode === "worktree-create") return { width: 560, height: 500 };
+  if (mode === "worktree-create") return { width: 560, height: 580 };
   if (mode === "worktree-runs") return { width: 640, height: 440 };
   if (mode === "worktree-close") return { width: 520, height: 420 };
   return { width: 560, height: 440 };
@@ -221,12 +224,14 @@ export default class AgentOrchestrator extends View {
     const winHere = isWinPlatform(app()?.platform) && !(this.mode && this.repoPlace().on);
     this.inSetup = TextareaState.new({ placeholder: winHere ? '例如 Copy-Item "$env:MAIN_REPO\\.env" .; npm ci' : '例如 cp "$MAIN_REPO/.env" . && git submodule update --init && npm ci' });
 
+    this.inTask = TextareaState.new({ placeholder: "每个 Agent 都会收到这一条" });
+
     this.inQueueText.on("submit", (e, cx) => {
       if (e.secondary && this.mode === "queue") this.enqueueFromInput(cx);
     });
     this.inEdit.on("submit", (e, cx) => { if (e.secondary) this.saveEdit(cx); });
     this.inWtBranch.on("submit", (_e, cx) => this.createWorktree(cx));
-    for (const inp of [this.inName, this.inCmd, this.inArgs, this.inEnv, this.inQueueText, this.inEdit, this.inHandoffNote, this.inWtBranch, this.inWtBase, this.inSetup]) {
+    for (const inp of [this.inName, this.inCmd, this.inArgs, this.inEnv, this.inQueueText, this.inEdit, this.inHandoffNote, this.inWtBranch, this.inWtBase, this.inSetup, this.inTask]) {
       inp.on("change", (_e, cx) => cx.notify());
       inp.on("focus", () => { this.field = inp; });
     }
@@ -266,6 +271,7 @@ export default class AgentOrchestrator extends View {
     this.wtRemote = p.prRemote || "origin";
     this.wtProfileId = p.profileId ?? this.profilesStore.defaultId ?? "";
     this.wtStartAgent = true;
+    this.wtMany = null; // the profiles that get the same task, or null for a single agent
     this.wtInspect = null;
     this.wtForce = false;
     this.wtDeleteBranch = false;
@@ -287,9 +293,10 @@ export default class AgentOrchestrator extends View {
     const typed = shared(SH_TYPED);
     if (!typed) return;
     setShared(SH_TYPED, null);
-    for (const [input, text] of [[this.inQueueText, typed.queue], [this.inHandoffNote, typed.note]]) {
+    for (const [input, text] of [[this.inQueueText, typed.queue], [this.inHandoffNote, typed.note], [this.inTask, typed.task]]) {
       if (text) input.set_value([input.value(), text].filter(Boolean).join("\n\n"));
     }
+    if (typed.task) this.wtMany ??= [resolvePickerProfiles(this.profilesStore, this.wtProfileId).activeId]; // else nobody sees it
   }
 
   /** Once, as the dialog closes itself: Herdr calls close() some seconds later, and the next dialog may be open by then. */
@@ -300,8 +307,8 @@ export default class AgentOrchestrator extends View {
     if (this.editingProfileId !== null && this.unsaved()) keepDraft(SH_DRAFTS, { id: this.editingProfileId, values: this.profileFields().map((f) => f.value()) });
     if (this.edit) this.dropEdit();
     this.keepSetup();
-    const queue = this.inQueueText.value(), note = this.inHandoffNote.value();
-    if (queue || (note && note !== this.handedNote)) setShared(SH_TYPED, { queue, note });
+    const queue = this.inQueueText.value(), note = this.inHandoffNote.value(), task = this.inTask.value();
+    if (queue || task || (note && note !== this.handedNote)) setShared(SH_TYPED, { queue, note, task });
   }
 
   close() {
@@ -316,6 +323,7 @@ export default class AgentOrchestrator extends View {
     this.inWtBranch?.release?.();
     this.inWtBase?.release?.();
     this.inSetup?.release?.();
+    this.inTask?.release?.();
   }
 
   // ---- Headless Controller (single writer for profiles + FIFO queue drainer)
@@ -532,6 +540,13 @@ export default class AgentOrchestrator extends View {
       observeTerminalStatus(this.queueStore, addr, liveTerm, now, restartLocks);
       if (canDrainTerminal(this.queueStore, addr, liveTerm, now, undefined, restartLocks) && !this.looking.has(addr)) this.sendNextItem(addr, cx);
     }
+  }
+
+  /** The first prompt of a new agent waits in its queue until the agent is ready for it. */
+  async queueTask({ id, agent, task }) {
+    putBackItems(this.queueStore, agent, [{ id, text: task, createdAt: Date.now() }], 0, { created: madeAt(agent) });
+    this.publishQueues();
+    await this.saveQueuesDisk();
   }
 
   /** Sends the first item, or leaves it in the queue and says why while the person has unsent text in the agent's box. */
@@ -1273,38 +1288,81 @@ export default class AgentOrchestrator extends View {
     const rawInput = this.inWtBranch.value().trim();
     const { folder, on } = this.repoPlace();
     if (!rawInput || !this.wtMain || this.busy) return;
-    const wt = { id: `wt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: Date.now(), step: "new", main: this.wtMain, cwd: folder, on: on ?? null, pr: null };
+    const picker = resolvePickerProfiles(this.profilesStore, this.wtProfileId);
+    const many = this.wtStartAgent && this.wtMany, picked = many ? picker.items.filter((pf) => many.includes(pf.id)) : [this.wtStartAgent ? picker.activeProfile : null];
+    const task = many ? this.inTask.value().trim() : "", batch = `wt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    if (many && (picked.length < 2 || !task)) return;
+    let runs = [];
     try {
-      if (this.wtSourceKind === "pr") {
-        const { localBranch, refspec } = buildPrRefspec(rawInput, this.wtForgeKind, this.wtRemote);
-        wt.branch = localBranch;
-        wt.pr = { remote: this.wtRemote, repo: this.p.prRepo ?? "", refspec };
-      } else wt.branch = rawInput;
-      wt.path = computeWorktreePath(this.wtMain, wt.branch, this.inWtBase.value());
+      const pull = this.wtSourceKind === "pr" ? buildPrRefspec(rawInput, this.wtForgeKind, this.wtRemote) : null;
+      const base = pull?.localBranch ?? rawInput, dir = this.inWtBase.value(), ends = many ? branchEnds(picked.map((pf) => pf.name)) : [""];
+      runs = picked.map((profile, i) => ({
+        id: many ? `${batch}-${i}` : batch, at: Date.now(), step: "new", main: this.wtMain, cwd: folder, on: on ?? null,
+        pr: pull && { remote: this.wtRemote, repo: this.p.prRepo ?? "", refspec: pull.refspec },
+        branch: base + ends[i], path: computeWorktreePath(this.wtMain, many ? slugifyBranch(base).slice(0, 40) + ends[i] : base, dir),
+        profile: profile?.id ?? "", name: profile?.name ?? "",
+        ...(many && { group: batch, base, task, quiet: i > 0 }),
+      }));
     } catch (e) {
       this.error = String(e?.message ?? e);
       cx.notify();
       return;
     }
-    const profile = this.wtStartAgent ? resolvePickerProfiles(this.profilesStore, this.wtProfileId).activeProfile : null;
-    Object.assign(wt, { profile: profile?.id ?? "", name: profile?.name ?? "" });
 
     this.busy = true;
     this.error = null;
-    this.statusMsg = `正在创建 Worktree: ${wt.path}…`;
+    this.statusMsg = `正在创建 Worktree: ${runs[0].path}…`;
     this.keepSetup();
-    this.sendOp({ kind: "worktree", act: "new", runs: [wt] });
+    this.sendOp({ kind: "worktree", act: "new", runs });
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        let now = null;
-        while (!now || (!now.error && (now.step === "new" || now.step === "make"))) {
+        let now = [], waits = 1, seen = false;
+        while (waits) {
           await cx.sleep(60);
-          now = shared(SH_WORKTREES)?.runs.find((r) => r.id === wt.id) ?? null;
+          now = (shared(SH_WORKTREES)?.runs ?? []).filter((r) => runs.some((x) => x.id === r.id));
+          seen ||= now.length > 0;
+          waits = seen ? now.filter((r) => !r.error && (r.step === "new" || r.step === "make")).length : runs.length; // one taken off the list is not waited for
+          if (many) this.statusMsg = `正在创建 Worktree，还剩 ${waits} 个…`;
+          cx.notify();
         }
-        if (!now.error) return this.overlayId && closeOverlay(this.overlayId);
-        this.error = now.error; // and what was typed is still here, so the list needs no record of it
-        this.sendOp({ kind: "worktree", act: "forget", id: wt.id });
+        const lost = now.filter((r) => r.error);
+        if (lost.length < now.length) { // one that failed is in the list, with its task
+          if (lost.length && now.some((r) => !r.error && r.step !== "done")) notify({ title: `${lost.length} 个 Worktree 没有建好，其他的继续`, body: `${lost.map((r) => r.name).join("、")}。点这里处理`, level: "warning", timeout: 60000, action: { name: `${MOD}.worktree-runs` } });
+          this.inTask.set_value("");
+          return this.overlayId && closeOverlay(this.overlayId);
+        }
+        this.error = [...new Set(now.map((r) => r.error))].join("；"); // and what was typed is still here, so the list needs no record of it
+        for (const { id } of runs) this.sendOp({ kind: "worktree", act: "forget", id });
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  /** Opens the diff between what two agents made of the same task, or of one and where it began: both as they are on the disk now. */
+  compareRuns(wt, other, cx) {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = null;
+    this.statusMsg = "正在读取两边的改动…";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const [from, to] = await Promise.all([other ? snapshot(other.path, other.on) : wt.from, snapshot(wt.path, wt.on)]);
+        this.statusMsg = null;
+        if (from === to) { this.statusMsg = other ? `${other.name} 和 ${wt.name} 的文件完全一样` : `${wt.name} 还没有改动`; return; }
+        const f = focused(), here = (panes() ?? []).filter((p) => p.tab === f?.tab), there = here.find((p) => p.mod === "git-diff"), beside = here.find((p) => p.pane === f.pane) ?? here[0];
+        if (!beside) throw new Error("请先打开一个终端，对比会显示在它旁边");
+        const source = { kind: "compare", from, to, title: `${other?.name ?? "起点"} → ${wt.name}`, sub: `${wt.base} · 含还没提交的改动` };
+        setShared("git-diff.open", { tab: f.tab, root: wt.path, on: wt.on, source, at: Date.now() });
+        if (there) run("pane.focus", { pane: there.pane });
+        else run("pane.split", { pane: beside.pane, direction: "right", mod: "git-diff", props: { tab: f.tab } });
+        if (this.overlayId) closeOverlay(this.overlayId);
+      } catch (e) {
+        this.statusMsg = null;
+        this.error = String(e?.message ?? e);
       } finally {
         this.busy = false;
         cx.notify();
@@ -1607,6 +1665,7 @@ export default class AgentOrchestrator extends View {
   renderWorktreeCreate(t, cx) {
     const { folder, on } = this.repoPlace(), repoRoot = this.wtMain || folder;
     const raw = this.inWtBranch.value().trim(), runs = shared(SH_WORKTREES)?.runs ?? [];
+    const many = this.wtStartAgent && this.wtMany, picker = resolvePickerProfiles(this.profilesStore, this.wtProfileId);
     let previewPath = "";
     try {
       if (raw) {
@@ -1635,7 +1694,7 @@ export default class AgentOrchestrator extends View {
         .child(v_flex().flex_none().gap(3)
           .child(div().flex_none().text_size(11).text_color(t.dim).child("Worktree 存放父目录（可选，留空放主仓库同级）"))
           .child(frame(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input), "ao-f-inWtBase", this.inWtBase).child(Input.new(this.inWtBase).flex_1().min_w(0).text_size(12))))
-        .when(Boolean(previewPath), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).truncate().child(`目标路径: ${previewPath}`)))
+        .child(div().flex_none().text_size(11).text_color(previewPath ? t.ansi2 : t.dim).truncate().child(`目标路径: ${previewPath || "填好分支后显示"}${previewPath && many ? "-<Agent 名>" : ""}`))
         .child(v_flex().flex_none().gap(3)
           .child(div().flex_none().text_size(11).text_color(t.dim).child("初始化命令（可选，存在这台电脑，这个仓库以后都用它；成功后才启动 Agent）"))
           .child(frame(v_flex().flex_none(), "ao-f-inSetup", this.inSetup).child(Textarea.new(this.inSetup).h(48).px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.input))))
@@ -1643,14 +1702,13 @@ export default class AgentOrchestrator extends View {
           .child(h_flex().flex_none().gap(6).items_center().justify_between()
             .child(pill("ao-wt-auto", this.wtStartAgent ? "✓ 创建后自动拉起 Agent" : "□ 仅创建 Space", t, this.wtStartAgent,
               (_e, cx) => { this.wtStartAgent = !this.wtStartAgent; cx.notify(); }))
-            .when(this.wtStartAgent, (x) => {
-              const picker = resolvePickerProfiles(this.profilesStore, this.wtProfileId);
-              return x.child(div().flex_1().min_w(0).text_size(10.5).text_color(t.dim).truncate().child(
-                `${picker.activeProfile ? `已选: ${picker.activeProfile.name}` : ""}${picker.items.length > 6 ? ` · 共 ${picker.items.length} 项可滚动` : ""}`,
-              ));
-            }))
+            .when(this.wtStartAgent, (x) => x
+              .child(pill("ao-wt-many", many ? "✓ 同一任务给多个 Agent" : "□ 同一任务给多个 Agent", t, Boolean(many),
+                (_e, cx) => { this.wtMany = many ? null : [picker.activeId]; cx.notify(); }))
+              .child(div().flex_1().min_w(0).text_size(10.5).text_color(t.dim).truncate().child(
+                `${many ? `已选 ${many.length} 个（2 到 ${MANY} 个），各有自己的分支和 Space` : picker.activeProfile ? `已选: ${picker.activeProfile.name}` : ""}${picker.items.length > 6 ? ` · 共 ${picker.items.length} 项可滚动` : ""}`,
+              ))))
           .when(this.wtStartAgent, (e) => {
-            const picker = resolvePickerProfiles(this.profilesStore, this.wtProfileId);
             const listH = Math.min(84, Math.max(28, Math.ceil(picker.items.length / 3) * 28));
             return e.child(div().flex_none().h(listH).relative()
               .child(v_flex().id("ao-wt-profiles-scroll").absolute().inset_0().overflow_y_scroll().pr(8)
@@ -1659,14 +1717,22 @@ export default class AgentOrchestrator extends View {
                     `ao-wp-${pf.id}`,
                     pf.id === picker.defaultId ? `★ ${pf.name}` : pf.name,
                     t,
-                    pf.id === picker.activeId,
-                    (_e, cx) => { this.wtProfileId = pf.id; cx.notify(); },
+                    many ? many.includes(pf.id) : pf.id === picker.activeId,
+                    (_e, cx) => {
+                      if (!many) this.wtProfileId = pf.id;
+                      else if (many.includes(pf.id)) this.wtMany = many.filter((id) => id !== pf.id);
+                      else if (many.length < MANY) this.wtMany = [...many, pf.id];
+                      cx.notify();
+                    },
                   )))))
               .child(scrollLane("ao-wt-profiles-scroll")));
-          })))
+          }))
+        .when(Boolean(many), (e) => e.child(v_flex().flex_none().gap(3)
+          .child(div().flex_none().text_size(11).text_color(t.dim).child("任务（Agent 准备好以后自动发给它）"))
+          .child(frame(v_flex().flex_none(), "ao-f-inTask", this.inTask).child(Textarea.new(this.inTask).h(64).px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.input))))))
       .child(h_flex().flex_none().justify_end().gap(6)
-        .child(btn("ao-wt-create-go", this.busy ? "创建中…" : "⚡ 创建 Worktree Space", t, (_e, cx) => this.createWorktree(cx),
-          { enabled: !this.busy && Boolean(raw && this.wtMain), accent: true })));
+        .child(btn("ao-wt-create-go", this.busy ? "创建中…" : many ? `⚡ 创建 ${many.length} 个 Worktree Space` : "⚡ 创建 Worktree Space", t, (_e, cx) => this.createWorktree(cx),
+          { enabled: !this.busy && Boolean(raw && this.wtMain) && (!many || (many.length > 1 && Boolean(this.inTask.value().trim()))), accent: true })));
   }
 
   renderWorktreeRuns(t) {
@@ -1676,6 +1742,7 @@ export default class AgentOrchestrator extends View {
       if (wt.error) return `${wt.error}${wt.step === "setup" ? "。要改命令，在「新建 Worktree」里改好，再点重新运行" : ""}`;
       if (wt.step !== "done") return `${STEPS[wt.step]}…`;
       if (!wt.agent) return "已建好";
+      if (wt.task && shared(SH_QSTATE)?.byTerminal?.[wt.agent]?.items.some((x) => x.id === wt.id)) return "任务在排队，Agent 空闲后自动发出";
       return { working: "Agent 正在工作", blocked: "Agent 在等你确认", idle: "Agent 空闲", done: "Agent 做完了" }[extractTerminalStatus(live.find((x) => x.address === wt.agent))] ?? "Agent 已启动";
     };
     return v_flex().flex_1().min_h(0).gap(9)
@@ -1693,7 +1760,10 @@ export default class AgentOrchestrator extends View {
               .when(Boolean(wt.error) && wt.step !== "setup", (e) => e.child(act("ao-wr-again", "重试", wt, "again")))
               .child(btn(`ao-wr-open-${wt.id}`, wt.error && wt.terminal ? "打开输出" : "打开", t, () => this.openRun(wt), { enabled: open.has(wt.space), accent: true }))
               .when(Boolean(wt.error) || wt.step === "done", (e) => e.child(act("ao-wr-gone", "移出列表", wt, "forget"))))
-            .child(div().text_size(11).text_color(wt.error ? t.ansi1 : t.dim).child(says(wt))))))
+            .child(div().text_size(11).text_color(wt.error ? t.ansi1 : t.dim).child(says(wt)))
+            .when(Boolean(wt.group) && Boolean(wt.space), (e) => e.child(h_flex().gap(5).items_center().flex_wrap()
+              .child(div().text_size(11).text_color(t.dim).child("对比:"))
+              .children([null, ...runs.filter((r) => r.group === wt.group && r !== wt && r.space).reverse()].map((other) => pill(`ao-wr-cmp-${wt.id}-${other?.id ?? "from"}`, other?.name ?? "任务开始时", t, false, (_e, cx) => this.compareRuns(wt, other, cx)))))))))
         .child(scrollLane("ao-runs-scroll")));
   }
 
