@@ -67,9 +67,11 @@ flowchart LR
 ### 1. 全局工作台与 Codex 风格侧栏导航（Sidebar & Titlebar）
 
 - **全局入口常驻左侧栏**：`会话 | Prompt | 定时` 固定在 `Spaces` 上方，随侧栏宽度无缝切换 **展开三等分胶囊 / 紧凑纯图标 / 44px 极窄轨条** 三态；隐藏侧栏时自动回退到右上角，永不丢失入口。
-- **Space 就是会话目录**：每个 Space 下列出它的全部会话，已打开的在前，未打开的变灰。点 Space 名字切换过去，点行尾箭头展开或收起；点已打开的会话跳到标签页，点未打开的在原标签页恢复，右键可选择到哪个 Space 继续；鼠标移上去出现的 `×` 只结束会话，记录和标签页都保留。子代理和定时任务不显示；同一文件夹里分不清归属的旧会话收在 `未归类会话`，恢复时选一个 Space 即可归位。
-- **右上角极简双图标**：仅保留当前工作区高频检查器（`Files | Git`），释放大面积标题栏拖拽区；Windows 11 配原生 1px 竖分隔线与 Fluent 最小化/最大化/红悬停关闭按钮。
-- **左键宽屏、右键侧栏**：左键直达宽屏工作台标签，右键随时开关右侧抽屉面板，单帧响应不闪烁。
+- **Space 就是会话目录（三级树形层级与批量管理）**：每个 Space 下列出它的全部会话，已打开的在前，未打开的变灰；多机器场景按「设备/分组 → Space → 会话」呈现三级树形层级。点 Space 行折叠或展开会话列表（0 会话空 Space 直接切换），点行尾跳转图标切换 Space 且不改变折叠态。点已打开的会话跳到标签页，点未打开的恢复或新开标签页；点 `×` 或右键 `关闭会话` 会优雅退出 Agent 并经 Space-Guard 安全关闭窗格/标签（关闭 Space 最后一个标签时自动补位 shell，永不误删 Space）；右键可 `彻底删除会话…`（二次确认后永久清除本机/SSH 记录）。`Spaces` 顶部支持批量多选模式（含 `⌘/Ctrl+Click`、`Shift+Click` 区间与展开组全选），一键批量启动、关闭或永久删除。子代理和定时任务不显示；同一文件夹里分不清归属的旧会话收在 `未归类会话`，恢复时选一个 Space 即可归位。
+- **远端共享主机专属 Session 隔离与 Agents 静音屏蔽**：远端主机右键提供 `专属 Session 隔离…`，可切换独立 `herdr-core --session <name>` 守护进程（或切回共享 `default`）并随迁置顶/分组/焦点；支持按主机或远端会话静音屏蔽，屏蔽项不触发未读/Done 提醒，仅在有屏蔽项时于 `Agents` 标题显示 `已屏蔽 N` 恢复入口。
+- **Agents 分组保位与 SSH Host 芯片**：`Grouped by space` 与 `Grouped by space · Priority` 按 Agent 最近启动时间排序并持久化，完成或已读后不再立刻掉队。Agents、Files、Git 统一使用按主机确定性着色的 SSH Host 芯片，离线自动降暗。
+- **右上角极简双图标**：仅保留当前工作区高频检查器（`Files | Git`），右侧栏宽度与展开状态跨 Space/标签切换持久化，释放大面积标题栏拖拽区；Windows 11 配原生 1px 竖分隔线与 Fluent 最小化/最大化/红悬停关闭按钮。
+- **左键右侧栏、右键宽屏**：侧栏全局导航左键开关右侧抽屉面板，右键直达宽屏工作台标签，单帧响应不闪烁。
 
 ![全局工作台：左侧全局导航与 Spaces 树、中间终端、右侧 Files 抽屉与 Windows Fluent 标题栏](docs/images/01-workbench-overview.png)
 
@@ -78,6 +80,7 @@ flowchart LR
 ### 2. Files 统一文件树与 DocView 多格式预览（`file-explorer` / `file-editor` / `docview`）
 
 - **44 种格式即点即看**：覆盖 PDF、Word/PPT、Excel/CSV、Markdown、HTML 与多格式图片，Docs 标签页自动按类型聚合项目文档。
+- **进入此目录与手动刷新**：本地与 SSH 任意子目录均可通过行尾 `进入 ›`、双击、右键 `进入此目录` 或 `⌘↓`（Windows/Linux `Ctrl+↓`）临时置顶为目录树根；`⌘↑` / `↑` 返回上级，`重置` 回到 Space 根目录。工具栏提供手动 `↻` 刷新，远端文件读取启用 SWR 缓存与条件树同步，SSH 大文件（>8 MB）完整流式传输。
 - **零 `sh` 原生加速**：Windows 11 下文件浏览、中文路径检索、大小写重命名与回收站恢复全程原生 Node 执行；PDF 与 Office 由 Poppler + LibreOffice 后台高 DPI 渲染并缓存复开，底部一键 **`Ask agent`** 直接让当前 Agent 解读文档。
 
 ![Files 与 DocView：高 DPI PDF 页面渲染、顶部快捷定位/外部打开工具栏与底部 Ask agent 按钮](docs/images/02-files-docview.png)
@@ -86,8 +89,8 @@ flowchart LR
 
 ### 3. HTML 实时渲染预览与网页标注（`file-editor` / `web-viewer` / `browser-annotator`）
 
-- **所见即所得网页预览**：macOS 走原生 `WKWebView`，Windows 11 走 Chrome/Edge Headless CDP 双栈守护进程（兼容高权限终端），打开本地 HTML 报告、原型页或文档即刻实时渲染。
-- **可视化标注闭环**：配合 Browser Annotator 直接在页面框选问题区域、批注说明并生成结构化修复 Prompt 发给对应 Agent 终端。
+- **所见即所得网页预览与离线 Mermaid**：macOS 走原生 `WKWebView`，Windows 11 走 Chrome/Edge Headless CDP 双栈守护进程（兼容高权限终端），打开本地 HTML 报告、原型页或文档即刻实时渲染。Markdown 内置离线 Mermaid 打包引擎，自动渲染明暗主题 2x 缓存图，支持源码切换与放大灯箱预览。
+- **可视化标注闭环**：配合 Browser Annotator 直接在页面框选问题区域、批注说明并生成结构化修复 Prompt 发给对应 Agent 终端；标注仅投递至运行中的 Agent，网页无法直接向普通 shell 注入命令。
 
 ![HTML 实时渲染预览：Windows 11 Chrome/Edge CDP 在 Herdr 内实时渲染交互式 HTML 架构概览页](docs/images/03-html-preview.png)
 
@@ -95,8 +98,8 @@ flowchart LR
 
 ### 4. 跨 Agent 会话管理（`session-manager` / `hopback`）
 
-- **统一索引全部 Agent 历史**：自动聚合 Claude Code、Codex、OpenCode、Antigravity、Pi 的本机与 SSH 会话，支持按当前项目或全部会话筛选、全文关键词检索、置顶与重命名。
-- **一键恢复与挂起释放**：右侧即时预览对话内容与元数据，支持将任意历史会话恢复到现有 Space 或新建独立 Space；长时空闲会话可按需挂起释放资源并跨重启原样恢复。
+- **统一索引全部 Agent 历史**：自动聚合 Claude Code、Codex、OpenCode、Antigravity、Pi 的本机与 SSH 会话，支持按当前项目或全部会话筛选、全文关键词检索、置顶与重命名，并支持复制会话引用、定位与 Session ID。
+- **一键恢复、原地重启与热常驻守护**：右侧即时预览对话内容与元数据，支持将任意历史会话恢复到现有 Space 或新建独立 Space；热常驻 Session 守护进程加速重启与关闭，实时检测他处已运行的 Claude 会话防止双开，挂起释放资源前列出影响并二次确认。
 
 ![会话管理：左侧按 CLI 与项目筛选、中间置顶与时间线列表、右侧对话内容预览与指定 Space 一键恢复](docs/images/04-sessions.png)
 
@@ -122,8 +125,8 @@ flowchart LR
 
 ### 7. Git 变更审查与语法高亮 Diff（`git-panel` / `git-diff`）
 
-- **零 `sh` 本地工作区审查**：左侧展示提交图谱与分支，右侧展示已暂存 / 未暂存变更与 AI 提交说明生成，支持逐文件与逐代码块（Hunk）暂存或撤销。
-- **语法高亮差异对比**：内置 Unified 与 Side-by-Side 两种视图，支持行内词级高亮、自动换行、快捷键 `J/K` 切文件与审阅标记，并集成 GitHub PR（`gh`）与 GitLab MR（`glab`）工作台。
+- **零 `sh` 本地工作区审查**：左侧展示提交图谱与分支，右侧展示已暂存 / 未暂存变更与 AI 提交说明生成，支持逐文件与逐代码块（Hunk）暂存或撤销；支持仓库级提交信息持久化、手动 `↻` 刷新，以及 merge / rebase / cherry-pick 冲突在面板内收尾。
+- **语法高亮差异对比与 Forge 账号预设**：内置 Unified 与 Side-by-Side 两种视图，支持行内词级高亮、自动换行、快捷键 `J/K` 切文件与审阅标记，集成 GitHub PR（`gh`）与 GitLab MR（`glab`）命名账号预设、缓存复用及 HTTPS/SSH 本地仓库同步。
 
 ![Git 面板与 Diff 对比：左侧提交历史图谱与分支、中间变更文件列表、右侧语法高亮红绿行级差异视图](docs/images/07-git-diff.png)
 
@@ -134,7 +137,7 @@ flowchart LR
 - **去重且防覆写的 `+` 菜单**：`workbench-new-menu` 不与 Herdr 内置 `new-menu` 冲突（冷重启/升级永不丢失），完整复用 Herdr 原生 `Start an agent`（按本机/SSH 自动探测与 `1–9` 快捷键），补充 `打开网页 / URL…` 与 `New worktree (+ Agent)…`，弹窗高度精确贴合内容零留白。
 - **多 Agent 编排三件套**：
   - **隔离 Worktree Space**：输入分支名或 PR/MR 编号一键创建独立 Worktree 并自动拉起指定 Agent，关闭或移除前列出会永久丢失的内容（未提交改动、`.env` 等被 Git 忽略的文件、不在任何分支上的提交），并检查锁与未合并分支。
-  - **1-RTT Handoff & Prompt Queue**：一键采集终端上下文与 Git 摘要交接给已有或新开 Agent；终端忙碌/阻塞时指令自动 FIFO 安全排队。
+  - **1-RTT Handoff、Prompt Queue 与一键 Compact**：一键采集终端上下文与 Git 摘要交接给已有或新开 Agent；终端忙碌或含未发送草稿时指令自动安全排队且不拼入草稿。窗格标题栏提供 Agent 专属 `Compact` 图标与右键预设菜单（macOS `⌘⌥K` / Windows `Alt+Shift+C`），按 Agent CLI 解析 `/compact` 或 `/compress`，忙碌自动插队至队首，严禁向普通 shell 发送。
   - **Agent Launch Profiles**：通过命令面板（`Ctrl+Shift+P` / `Cmd+Shift+P` → `Agent Launch Profiles`）管理自定义模型、CLI 参数与环境变量预设，自动按本机与远端 SSH 平台切换 PowerShell / POSIX 环境变量注入。
 
 ![+ 新建菜单：无重复 Agent 入口、包含打开网页与 New worktree (+ Agent) 入口，弹窗紧贴内容](docs/images/08-new-menu.png)
@@ -156,6 +159,7 @@ flowchart LR
 | **会话极速检索** | `Cmd+Shift+R` / `Cmd+Shift+.` | `Ctrl+Shift+R` / `Ctrl+Shift+.` | Hopback 全文搜索 / 秒续当前目录最新会话 |
 | **文件与全局搜索** | `Cmd+O` / `Cmd+Shift+F` | `Ctrl+O` / `Ctrl+Shift+F` | Go to File / 全项目搜索替换（`F4` / `Shift+F4`） |
 | **编辑器操作** | `Cmd+S` / `Cmd+Shift+V` / `Cmd+\` | `Ctrl+S` / `Ctrl+Shift+V` / `Ctrl+\` | 保存 / 预览切换 / 左右分栏 |
+| **Agent 一键压缩** | `Cmd+Alt+K` | `Alt+Shift+C` | 一键压缩当前 Agent 上下文（忙碌自动队首排队） |
 | **导航与实用工具** | `Cmd+Shift+←/→` · `Cmd+Shift+H/U` · `Alt+Q` | `Ctrl+Alt+←/→` · `Ctrl+Shift+H/U` · `Alt+Q` | 历史前后退 / 隐私脱敏 / Agent 用量 / Quick Actions |
 
 ---
