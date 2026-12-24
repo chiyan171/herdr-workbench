@@ -32,6 +32,6 @@ Build fixtures with the group's helpers (they call no missing binaries): `node $
 
 - When LibreOffice/poppler/ImageMagick are absent, only the fallback paths run; several formats then surface misleading "… not installed" errors for files that are actually corrupt or unsupported (see audit PREVIEW-6).
 - A document in front is looked at every second (over SSH five times as long as one look takes, at most 5 s) and shows its change in place, but only while the window is `visible`: with the screen locked it is not, so nothing changes until the tab is opened again.
-- XLSX display values and >50000-row/>200-col truncation are unreliable without LibreOffice (PREVIEW-1/2/3).
+- XLSX >50000-row/>200-col truncation is not said (PREVIEW-3), and an empty shared string shifts the ones after it (PREVIEW-2). Cells follow their Excel number format (`docview/numfmt.mjs`), except fractions, `[DBNum]` and eras, which show the plain value; dates in the computer's own style (formats 14 and 22) are always year first.
 - Give `see` a short slice of a line; the OCR reads `;`/`()` as full-width and mangles accented letters.
 - The screen may be locked; preview opening works by `cmd-o`, but any button needs an unlocked screen.

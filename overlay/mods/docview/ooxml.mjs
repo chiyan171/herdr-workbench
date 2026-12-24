@@ -2,11 +2,11 @@
 import { readFileSync, writeFileSync } from "fs";
 import { inflateRawSync } from "zlib";
 import { pathToFileURL } from "url";
+import { formatCell, isDateFormat } from "./numfmt.mjs";
 
 export const MAX_ROWS = 50000, MAX_COLS = 200, MAX_ENTRY_BYTES = 64 * 1024 * 1024;
 const CJK = /[\u2e80-\u9fff\uf900-\ufaff\ufe30-\ufe6f\uff00-\uffef\uac00-\ud7af]/;
 const ENT = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
-const DATE_FMTS = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47]);
 const NS = "(?:[A-Za-z_][\\w.-]*:)?";
 
 export const decodeXml = (s) => String(s ?? "").replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
@@ -118,7 +118,7 @@ const relIdAttr = (tag) => attrExact(tag, "r:id") ?? attr(tag, "id");
 const RE_REL = new RegExp(`<${NS}Relationship\\b[^>]*>`, "gi");
 const RE_SHEET = new RegExp(`<${NS}sheet\\b[^>]*>`, "gi");
 const RE_WBPR = new RegExp(`<${NS}workbookPr\\b[^>]*>`, "i");
-const RE_NUMFMT = new RegExp(`<${NS}numFmt\\b[^>]*>`, "gi");
+const RE_NUMFMT = new RegExp(`<${NS}numFmt\\b(?:"[^"]*"|'[^']*'|[^>"'])*>`, "gi");
 const RE_CELLXFS = new RegExp(`<${NS}cellXfs\\b[\\s\\S]*?<\\/${NS}cellXfs>`, "i");
 const RE_XF = new RegExp(`<${NS}xf\\b[^>]*>`, "gi");
 const RE_SI = new RegExp(`<${NS}si\\b[^>]*>([\\s\\S]*?)<\\/${NS}si>`, "gi");
@@ -135,24 +135,11 @@ const parseRels = (xml) => {
   for (const r of (xml ?? "").matchAll(RE_REL)) { const id = attrExact(r[0], "Id") ?? attr(r[0], "Id"), t = attrExact(r[0], "Target") ?? attr(r[0], "Target"); if (id && t) m.set(id, t); }
   return m;
 };
-function formatExcelDate(serial, is1904 = false) {
-  const n = Number(serial);
-  if (!Number.isFinite(n) || n < 0 || n > 2958465) return String(serial);
-  const base = is1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30);
-  const days = Math.floor(n), frac = n - days, iso = new Date(base + days * 86400000 + Math.round(frac * 86400000)).toISOString();
-  return frac > 1e-5 ? `${iso.slice(0, 10)} ${iso.slice(11, 16)}` : iso.slice(0, 10);
-}
-function parseDateStyles(xml) {
-  const out = new Set(), custom = new Set();
-  for (const m of (xml ?? "").matchAll(RE_NUMFMT)) {
-    const id = Number(attr(m[0], "numFmtId")), code = (attr(m[0], "formatCode") ?? "").replace(/"[^"]*"|\[[^\]]*\]/g, "");
-    if (Number.isFinite(id) && /[ymdhs]/i.test(code) && !/[#0]/.test(code)) custom.add(id);
-  }
-  let idx = 0;
-  for (const m of ((xml ?? "").match(RE_CELLXFS)?.[0] ?? "").matchAll(RE_XF)) {
-    const id = Number(attr(m[0], "numFmtId")); if (DATE_FMTS.has(id) || custom.has(id)) out.add(idx); idx++;
-  }
-  return out;
+// The number format of each cell style: its code, or its number when it is a built-in one.
+function parseFormats(xml) {
+  const own = new Map();
+  for (const m of (xml ?? "").matchAll(RE_NUMFMT)) own.set(Number(attr(m[0], "numFmtId")), attr(m[0], "formatCode") ?? "General");
+  return Array.from(((xml ?? "").match(RE_CELLXFS)?.[0] ?? "").matchAll(RE_XF), (m) => { const id = Number(attr(m[0], "numFmtId")); return own.get(id) ?? id; });
 }
 function parseSharedStrings(xml) {
   if (!xml) return [];
@@ -178,7 +165,7 @@ export function openXlsxWorkbook(buf) {
   }
   if (!meta.length) throw new Error("No sheets in workbook");
   const shared = parseSharedStrings(extractEntry(buf, map, "xl/sharedStrings.xml"));
-  const dateStyles = parseDateStyles(extractEntry(buf, map, "xl/styles.xml"));
+  const formats = parseFormats(extractEntry(buf, map, "xl/styles.xml"));
   const sheets = meta.map(({ name, index }) => ({ name, index }));
 
   function parseSheet(sheetIdx = 0) {
@@ -198,19 +185,22 @@ export function openXlsxWorkbook(buf) {
         const t = attrExact(cm[1], "t") ?? "", s = Number(attrExact(cm[1], "s")), body = cm[2] ?? "";
         const fM = body ? body.match(RE_F) : null, vM = body ? body.match(RE_V) : null;
         const formula = fM && fM[1].trim() ? `=${decodeXml(fM[1].trim())}` : undefined;
-        let text = "";
+        const format = formats[s] ?? 0;
+        let text = "", num = false;
         if (t === "inlineStr") {
           const clean = body.includes("rPh") ? body.replace(RE_RPH, "") : body;
           for (const tm of clean.matchAll(RE_T)) text += decodeXml(tm[1]);
+          text = formatCell(text, format);
         } else if (vM) {
           const raw = decodeXml(vM[1]);
-          text = t === "s" ? (shared[Number(raw)] ?? "")
+          const isNumber = (!t || t === "n") && raw.trim() !== "" && Number.isFinite(Number(raw));
+          text = t === "s" ? formatCell(shared[Number(raw)] ?? "", format)
             : t === "b" ? (raw === "1" ? "TRUE" : "FALSE")
-            : (t === "str" || t === "e") ? raw
-            : ((!t || t === "n") && dateStyles.has(s) ? formatExcelDate(raw, is1904) : raw);
+            : t === "str" ? formatCell(raw, format)
+            : isNumber ? formatCell(Number(raw), format, is1904) : raw;
+          num = isNumber && !isDateFormat(format);
         }
-        const num = (!t || t === "n") && !dateStyles.has(s) && text !== "" && /^-?[\d,.]+%?$/.test(text.trim());
-        if (text || formula) row[cIdx] = { text, ...(num ? { align: "right" } : {}), ...(formula ? { formula } : {}) };
+        if (text || formula) row[cIdx] = { text, ...(num && text ? { align: "right" } : {}), ...(formula ? { formula } : {}) };
         maxCols = Math.max(maxCols, cIdx + 1);
       }
     }

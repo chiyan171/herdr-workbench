@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **Excel 单元格显示和 Excel 一致**: Previews show percent, currency, time, elapsed time and rounded numbers as Excel does.
 - **长 CSV 不再一直转圈**: Long CSV files show their rows instead of "Loading" for ever.
 - **SSH 上的大图片能预览**: Pictures and text over 8 MB on an SSH machine arrive whole.
 - **SSH 上的大文档能打开**: Documents over 8 MB on an SSH machine open.
