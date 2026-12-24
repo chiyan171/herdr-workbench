@@ -498,3 +498,42 @@ test("GIT-5: files are listed by name whatever their case, folders first", () =>
   // Git writes a repository inside this one with a slash at the end.
   assert.deepEqual(flattenChangeTree(buildChangeTree([{ path: "in/sub/", mark: "U" }])).map((x) => [x.type, x.name, x.depth]), [["dir", "in", 0], ["file", "sub", 1]]);
 });
+
+test("GIT-8: every item of the Git menus does something, and a new worktree space opens its dialog", async () => {
+  const { default: Menu } = await import("../overlay/mods/git-panel/menu.js");
+  const sha = "a".repeat(40), at = { root: "/r", on: "box", branch: "main", head: sha, remotes: ["origin", "up"], hub: "https://github.com/o/r" };
+  const run = { url: "https://github.com/o/r/actions/runs/1", state: "fail", name: "ci", id: 1 };
+  const kinds = {
+    commit: { sha, subject: "s", branches: ["main", "side"], run, selected: "b".repeat(40), head: "b".repeat(40) },
+    branch: { name: "side", sha, checkedOut: true, upstream: "origin/side", remote: "origin", remoteBranch: "side", ahead: 0, behind: 1, pr: { number: 1, url: "https://github.com/o/r/pull/1", failure: run } },
+    remote: { name: "origin/side", short: "side", remote: "origin", sha },
+    tag: { name: "v1", sha, release: { url: "https://github.com/o/r/releases/v1" } },
+    stash: { ref: "stash@{0}", sha, subject: "s" },
+    file: { path: "a.txt", mark: "M", staged: false, work: true, both: true },
+    work: { staged: 1, unstaged: 1 },
+    checkouts: { name: "side", places: [{ index: 2, name: "r2", space: "s2" }] },
+    repos: { repos: [{ root: "/r", kind: "here" }, { root: "/r/in", kind: "inside" }, { root: "/", kind: "around" }], base: "/r" },
+    writer: { currentWriters: [{ id: "a", label: "A" }], otherWriters: [{ id: "b", label: "B" }], writer: "a" },
+    worktree: { path: "/wt", name: "wt" },
+    repo: { name: "r" },
+  };
+  const idle = [], seen = {};
+  for (const [kind, m] of Object.entries(kinds)) {
+    W.props = { menu: { ...at, ...m, kind }, overlay: "o" };
+    const menu = new Menu();
+    menu.init(cx);
+    const items = menu.render().node.kids.map((k) => k.node.kids.at(-1).node).filter((n) => n?.click);
+    assert.ok(items.length, `${kind} has items`);
+    for (const item of items) {
+      const label = item.kids.map(text).join("").trim();
+      W.shared = {}; W.overlays = [];
+      try { item.click({}, cx); } catch (e) { idle.push(`${kind}: ${label}: ${e.message}`); continue; }
+      if (!Object.keys(W.shared).length && !W.overlays.length) idle.push(`${kind}: ${label}`);
+      seen[label] = W.shared;
+    }
+  }
+  assert.deepEqual(idle, []);
+  const { at: when, ...asked } = seen["新建 Worktree Space (+ Agent)…"]["agent-orchestrator.open"];
+  assert.deepEqual(asked, { mode: "worktree-create", folder: "/r", on: "box" });
+  assert.ok(Date.now() - when < 5000);
+});
