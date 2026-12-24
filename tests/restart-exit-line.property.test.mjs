@@ -15,6 +15,7 @@ const AGENTS = {
   claude: { app: "claude-code", argv: ["claude", "--model", "opus"], resume: ["--resume"], exit: (id) => ["Resume this session with:", `claude --resume ${id}`] },
   codex: { app: "codex", argv: ["codex", "--no-daemon"], resume: ["resume"], exit: (id) => ["Token usage: total=8 input=5 output=3", "To continue this session, run:", `  codex resume ${id}`, "Or run codex resume and select cx second."] },
   antigravity: { app: "antigravity", argv: ["agy", "--no-server"], resume: ["--conversation"], exit: (id) => ["Resume with -c (or command below):", `agy --conversation=${id}`] },
+  opencode: { app: "opencode", argv: ["opencode", "--auto"], resume: ["-s"], exit: (id) => ["  Session   mock reply", `  Continue  opencode -s ${id}`] },
   pi: { app: "pi", argv: ["pi"], resume: ["--session"], exit: (id) => ["To resume this session:", `pi --session ${id}`] },
 };
 
@@ -65,7 +66,7 @@ test("EL1: after /clear or /new the restart goes to the conversation on screen, 
       const t = tab({ agent, argv, address, above: [`% clear; ${argv.join(" ")}`], prints: a.exit(NOW) });
       const res = await restart(t, agent, { sessionId: OLD }, address);
       assert.equal(res.ok, true, `${agent} on ${address}: ${res.reason}`);
-      assert.deepEqual(t.state.sent, [`clear; ${[...a.argv, ...a.resume, NOW].join(" ")}`], `${agent} on ${address}`);
+      assert.deepEqual(t.state.sent, [`clear; ${[...a.argv, a.resume[0].replace(/^-s$/, "--session"), NOW].join(" ")}`], `${agent} on ${address}`);
       assert.equal(res.sessionId, NOW);
     }
   }
@@ -96,4 +97,14 @@ test("EL4: a Claude that prints nothing is found by its own per-process record",
   const res = await restart(t, "claude", { sessionId: OLD }, "box/t1");
   assert.equal(res.ok, true, res.reason);
   assert.deepEqual(t.state.sent, [`clear; claude --resume ${NOW}`]);
+});
+
+test("EL5: OpenCode's exit line, which uses -s, brings its conversation back", async () => {
+  const id = "ses_d592a021affeD0wS1JZolQyPbF";
+  for (const address of ["t1", "box/t1"]) {
+    const t = tab({ agent: "opencode", argv: ["opencode", "--auto"], address, above: ["% opencode --auto"], prints: ["  Session   mock reply", `  Continue  opencode -s ${id}`] });
+    const res = await restart(t, "opencode", {}, address);
+    assert.equal(res.ok, true, res.reason);
+    assert.deepEqual(t.state.sent, [`clear; opencode --auto --session ${id}`]);
+  }
 });

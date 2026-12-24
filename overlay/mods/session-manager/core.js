@@ -2288,7 +2288,7 @@ export function parseResumeFromScreen(screen, printedBy = "") {
     },
     {
       agent: "opencode",
-      re: /\bopencode\s+(?:[^\n]*\s+)?--session\s+([A-Za-z0-9_-]{6,})\b/g,
+      re: /\bopencode\s+(?:[^\n]*\s+)?(?:--session|-s)[ \t=]+([A-Za-z0-9_-]{6,})\b/g,
       build: (m) => ({ argv: ["opencode", "--session", m[1]], sessionId: m[1] }),
     },
     {
