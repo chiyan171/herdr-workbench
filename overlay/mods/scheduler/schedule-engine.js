@@ -637,6 +637,7 @@ export function normalizeJob(raw) {
     lastDurationMs: Number(r.lastDurationMs) || 0,
     runCount: Number(r.runCount) || 0,
     createdAt: Number(r.createdAt) || Date.now(),
-    updatedAt: Date.now(),
+    // Since when the task counts: a time before it is not caught up. One in the future is left from a clock that was wrong.
+    updatedAt: Math.min(Number(r.updatedAt) || Infinity, Date.now()),
   };
 }

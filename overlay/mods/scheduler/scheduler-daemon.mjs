@@ -465,13 +465,13 @@ export async function createSchedulerDaemon({
     if (damaged) loadJobs();
     const now = Date.now();
     const curSlot = Math.floor(now / 60000);
-    let dirty = false;
+    const start = [];
     for (const job of jobs) {
       if (!job.enabled) continue;
       if (job.lastTriggeredSlot >= curSlot) continue;
       const curDate = new Date(curSlot * 60000);
       let due = matchesSchedule(job.schedule, curDate);
-      // Missed-run grace window after Mac sleep/wake (armed floor prevents misfire after pause/edit while supporting first/once runs)
+      // Missed-run grace window after Mac sleep/wake or a daemon restart (armed floor prevents misfire after pause/edit while supporting first/once runs)
       if (!due && job.missedRunGraceMinutes > 0) {
         const armedSlot = Math.floor((job.updatedAt || job.createdAt || now) / 60000);
         const floorSlot = Math.max((job.lastTriggeredSlot || 0) + 1, armedSlot, curSlot - job.missedRunGraceMinutes);
@@ -481,11 +481,12 @@ export async function createSchedulerDaemon({
       }
       if (due) {
         job.lastTriggeredSlot = curSlot;
-        dirty = true;
-        executeJob(job.id, { manual: false }).catch(() => {});
+        start.push(job.id);
       }
     }
-    if (dirty) saveJobs();
+    if (!start.length) return;
+    saveJobs(); // before they start: a crash in between must not run them again
+    for (const id of start) executeJob(id, { manual: false }).catch(() => {});
   }
 
   const readJsonBody = (req) => new Promise((resolve, reject) => {
@@ -565,7 +566,7 @@ export async function createSchedulerDaemon({
           patch.sessionInitialized = false;
           patch.turnsInSession = 0;
         }
-        const merged = normalizeJob({ ...(existing || {}), ...patch, id: existing?.id || body.id });
+        const merged = normalizeJob({ ...(existing || {}), ...patch, id: existing?.id || body.id, updatedAt: Date.now() });
         if (idx >= 0) jobs[idx] = merged;
         else jobs.unshift(merged);
         saveJobs();
@@ -605,7 +606,7 @@ export async function createSchedulerDaemon({
         return send(200, { ok: true, deletedJob: removed, trashedLog });
       }
       if (req.method === "POST" && u.pathname === "/jobs/restore") {
-        const job = body?.job ? normalizeJob(body.job) : null;
+        const job = body?.job ? normalizeJob({ ...body.job, updatedAt: Date.now() }) : null;
         if (!job) return send(400, { error: "Missing job payload" });
         if (!jobs.some((j) => j.id === job.id)) {
           jobs.unshift(job);
