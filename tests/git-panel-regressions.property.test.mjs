@@ -86,7 +86,7 @@ const herdr = `${head}
   export const spaces = () => W.spaces, panes = () => W.panes, terminals = () => [], machines = terminals, keys = terminals, agents = terminals, focused = () => ({ space: W.spaces.find((s) => s.active)?.id, tab: W.spaces.find((s) => s.active)?.tabs.find((t) => t.active)?.id });
   export const layout = () => W.layout, settings = () => ({}), props = () => W.props, checking = () => false, theme = () => new Proxy({}, { get: () => "#808080" });
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; }, openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = no;
-  export const nextCommand = () => new Promise(() => {}), watchFolder = nextCommand, home = () => W.home, appHome = home, window = () => ({ active: true, visible: true, platform: process.platform === "win32" ? "windows" : "macos" });
+  export const nextCommand = () => new Promise(() => {}), watchFolder = nextCommand, home = () => W.home, appHome = home, window = () => ({ active: true, visible: true, platform: W.platform ?? (process.platform === "win32" ? "windows" : "macos") });
   export const readTextFile = async () => null, writeTextFile = async () => {};`;
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 registerHooks({ resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : spec === "herdr" ? url(herdr) : next(spec, ctx)) });
@@ -106,6 +106,7 @@ const sorted = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.
 const { default: GitPanel } = await import("../overlay/mods/git-panel/main.js");
 const { buildChangeTree, flattenChangeTree } = await import("../overlay/mods/git-panel/tree.js");
 const forgeCli = await import("../overlay/mods/git-panel/forge-cli.js");
+const { sendItemToAgent } = await import("../overlay/mods/git-panel/pr-agent.js");
 const tabTools = await Promise.all(["tabs-names", "pane-names"].map((mod) => import(`../overlay/mods/${mod}/tab-tools.js`)));
 const theme = new Proxy({}, { get: () => "#808080" });
 globalThis.window = { paint_path: W.el };
@@ -250,19 +251,193 @@ test("GIT-6: a new pull request's text stays with its branch when that changes u
   assert.deepEqual(form(), ["main", ""], "sent: the next one starts empty");
 });
 
-test("GIT-6: Approve on GitLab sends no text, so it keeps what was written", async () => {
+test("GIT-6: Approve on GitLab sends the text as a comment, and keeps it when only the approval went through", async () => {
   const w = await forge(repo("https://gitlab.com/o/r.git")), [here] = w.places, f = w.p.glForge, said = [];
-  W.forge = async (args) => { said.push(args.join(" ")); return "[]"; };
+  let refuse = "";
+  W.forge = async (args) => {
+    const line = args.join(" ");
+    said.push(line);
+    if (refuse && line.startsWith(refuse)) throw new Error("503 from GitLab");
+    return "[]";
+  };
   const draw = () => f.render(theme, here, true, cx);
   draw(); await settle(); // the list is read first: it is empty
-  f.items = [{ key: "gl-5", number: 5, title: "MR", state: "open", repo: "gitlab.com/o/r" }];
-  f.selectedKey = "gl-5";
-  draw();
-  f.commentInput.type("Not sent");
-  find(draw(), "fg-rev-ap-gl-5").click({}, cx);
-  await settle();
-  assert.ok(said.some((s) => /^mr approve 5/.test(s)), said.join("\n"));
-  assert.equal(f.commentInput.value(), "Not sent");
+  const approve = async (text) => {
+    f.items = [{ key: "gl-5", number: 5, title: "MR", state: "open", repo: "gitlab.com/o/r" }];
+    f.selectedKey = "gl-5";
+    draw();
+    f.commentInput.type(text);
+    said.length = 0; W.notes = [];
+    find(draw(), "fg-rev-ap-gl-5").click({}, cx);
+    await settle();
+    return said.filter((s) => /^mr (approve|note) 5/.test(s)).map((s) => s.split(" -R ")[0]);
+  };
+  assert.deepEqual(await approve("Looks good"), ["mr approve 5", "mr note 5 -m Looks good"]);
+  assert.equal(f.commentInput.value(), "", "sent, so it is not offered again");
+  assert.match(W.notes[0].title, /成功/);
+
+  refuse = "mr note";
+  await approve("Not lost");
+  assert.equal(f.commentInput.value(), "Not lost");
+  assert.equal(W.notes.length, 1);
+  assert.match(W.notes[0].title, /已批准.*评论没有发出/);
+  assert.match(W.notes[0].body, /503 from GitLab/);
+
+  refuse = "mr approve";
+  assert.deepEqual(await approve("Kept too"), ["mr approve 5"]);
+  assert.equal(f.commentInput.value(), "Kept too");
+  assert.equal(W.notes[0].level, "error");
+});
+
+// gh and glab as one program: it answers with the first of `answers` whose pattern its arguments match.
+const cli = path.join(tmp, "forge-stub");
+fs.writeFileSync(cli, `#!${process.execPath}
+const said = process.argv.slice(2).join(" "), hit = JSON.parse(require("node:fs").readFileSync(__filename + ".json", "utf8")).find(([re]) => new RegExp(re).test(said));
+process.stdout.write(hit?.[1] ?? "[]"); process.exitCode = hit ? hit[2] ?? 0 : 1;
+`, { mode: 0o755 });
+
+// A pull request on screen, agents in some folders (`at`: { root, on }), and what each agent was sent.
+async function withAgents(r, item, at, answers = []) {
+  const w = await forge(r), [here] = w.places, f = item.provider === "gitlab" ? w.p.glForge : w.f, real = w.exec ?? W.exec, sent = [], ran = [];
+  fs.writeFileSync(`${cli}.json`, JSON.stringify(answers));
+  const draw = () => f.render(theme, here, true, cx);
+  W.forge = async () => "[]";
+  draw(); await settle(); // the list is read first: it is empty
+  W.exec = async (cmd, args, opts) => {
+    if (args[0]?.endsWith("agent-send.mjs")) { sent.push({ to: args[4], text: args[5] }); return { code: 0, stdout: "", stderr: "" }; }
+    ran.push([cmd, ...args].join(" "));
+    const stub = (a) => (/(^|\/)(gh|glab)$/.test(a) ? cli : a);
+    if (stub(cmd) === cli) return real("env", [cli, ...args], opts);
+    return real(cmd, args.map(stub), opts);
+  };
+  W.spaces = at.map(({ root, on = null }, i) => ({ id: `s${i}`, name: `Space ${i}`, folder: root, machine: on, active: i === 0, tabs: [{ id: `t${i}`, active: true }] }));
+  W.panes = at.map(({ root, shell }, i) => ({ pane: `p${i}`, tab: `t${i}`, terminal: `x${i}`, cwd: root, title: `Agent ${i}`, status: shell ? null : "idle", program: { agent: !shell, shell: Boolean(shell), name: "Claude" } }));
+  W.notes = [];
+  f.items = [{ refLabel: `#${item.number}`, title: "T", state: "open", ciState: "fail", author: "a", sourceBranch: "x", targetBranch: "main", updatedAt: "2026-01-01T00:00:00Z", files: [], discussions: [], ...item }];
+  f.selectedKey = item.key;
+  const press = async (id) => { const n = find(draw(), id); assert.ok(n?.click, `no button ${id}`); n.click({}, cx); await settle(); };
+  return { f, draw, press, sent, ran, done: () => { W.exec = real; W.spaces = []; W.panes = []; W.platform = null; } };
+}
+const pull = { provider: "github", key: "gh-o/app-7", number: 7, repo: "o/app", url: "https://github.com/o/app/pull/7" };
+
+test("PRA1: a pull request goes only to an agent in its own repository, on its own machine", async () => {
+  const app = repo("https://github.com/o/app.git"), other = repo("https://github.com/o/other.git"), clone = repo("git@github.com:O/App.git"), fork = repo("https://github.com/me/app.git");
+  fork.git("remote", "add", "upstream", "https://github.com/o/app.git");
+  const tree = { root: `${app.root}-tree` };
+  app.git("worktree", "add", "-q", "--detach", tree.root);
+  fs.mkdirSync(path.join(app.root, "src"));
+  for (const [what, at, to] of [
+    ["the other project's agent is the one in front", [other, app], "x1"],
+    ["a subfolder", [other, { root: path.join(app.root, "src") }], "x1"],
+    ["a worktree", [other, tree], "x1"],
+    ["another clone", [other, clone], "x1"],
+    ["a fork that knows it", [other, fork], "x1"],
+    ["a shell in it, an agent elsewhere", [{ root: app.root, shell: true }, other], null],
+    ["the same folder on another machine", [{ root: app.root, on: "box" }], null],
+    ["no agent at all", [], null],
+  ]) {
+    for (const button of ["fg-ag-rev-gh-o/app-7", "fg-ag-ci-gh-o/app-7"]) {
+      const w = await withAgents(app, pull, at);
+      try {
+        await w.press(button);
+        assert.deepEqual(w.sent.map((s) => s.to), to ? [to] : [], what);
+        assert.equal(W.notes.length, 1, what);
+        if (to) assert.match(W.notes[0].body, /Agent 1 · Space 1/, `${what}: says who has it`);
+        else assert.match(W.notes[0].body, /没有发送.*请先/, `${what}: says what to do`);
+      } finally { w.done(); }
+    }
+  }
+});
+
+test("PRA2: with several agents in the repository the person picks one, and nothing is sent before", async () => {
+  const app = repo("https://github.com/o/app.git"), other = repo("https://github.com/o/other.git"), tree = { root: `${app.root}-tree` };
+  app.git("worktree", "add", "-q", "--detach", tree.root);
+  const w = await withAgents(app, pull, [app, other, tree]);
+  try {
+    await w.press("fg-ag-rev-gh-o/app-7");
+    assert.deepEqual([w.sent, W.notes], [[], []]);
+    const card = find(w.draw(), "fg-ap-card-github");
+    assert.deepEqual(text({ node: card }).match(/Agent \d/g), ["Agent 0", "Agent 2"]);
+    await w.press("fg-ap-1");
+    assert.deepEqual(w.sent.map((s) => s.to), ["x2"]);
+    assert.equal(find(w.draw(), "fg-ap-card-github"), null);
+    assert.match(W.notes[0].body, /Agent 2/);
+  } finally { w.done(); }
+});
+
+test("PRA3: the agent that fixes CI gets the names, the links and the end of the logs", async () => {
+  const log = `\u001b[31mfirst line\u001b[0m\n${"noise\n".repeat(9000)}AssertionError: boom\n`;
+  const gh = await withAgents(repo("https://github.com/o/app.git"), { ...pull, checks: [
+    { name: "ci / test", state: "fail", url: "https://github.com/o/app/actions/runs/11/job/22" },
+    { name: "ci / lint", state: "pass", url: "https://github.com/o/app/actions/runs/11/job/23" },
+    { name: "Vercel", state: "fail", url: "https://vercel.example/x" },
+  ] }, [], [["^run view --job 22 --repo github.com/o/app --log-failed$", log]]);
+  try {
+    W.spaces = [{ id: "s", name: "S", active: true, machine: null, tabs: [{ id: "t" }] }];
+    W.panes = [{ pane: "p", tab: "t", terminal: "x", cwd: tmp, title: "A", status: "idle", program: { agent: true } }];
+    W.panes[0].cwd = gh.f.lastCtx.root;
+    await gh.press("fg-ag-ci-gh-o/app-7");
+    const said = gh.sent[0].text;
+    assert.match(said, /1\. ci \/ test https:\/\/github\.com\/o\/app\/actions\/runs\/11\/job\/22\n[^]*AssertionError: boom\n/);
+    assert.match(said, /2\. Vercel https:\/\/vercel\.example\/x/);
+    assert.doesNotMatch(said, /ci \/ lint|first line|\u001b/);
+    assert.ok(said.length < 11000, `${said.length} characters`);
+    assert.match(W.notes[0].title, /成功$/);
+
+    fs.writeFileSync(`${cli}.json`, "[]"); W.notes = []; // gh can't read it any more
+    await gh.press("fg-ag-ci-gh-o/app-7");
+    assert.match(gh.sent[1].text, /ci \/ test https:[^]*没有读到失败日志/);
+    assert.match(W.notes[0].title, /没有读到 CI 日志/);
+  } finally { gh.done(); }
+
+  const at = "https://gitlab.example.com/team/sub/app", job = (id, name, more) => ({ id, name, stage: "test", web_url: `${at}/-/jobs/${id}`, ...more });
+  const r = repo(`${at}.git`), gl = await withAgents(r, { provider: "gitlab", key: "gl-5", number: 5, repo: "gitlab.example.com/team/sub/app", url: `${at}/-/merge_requests/5`,
+    checks: [{ name: "Pipeline #9", state: "fail", url: `${at}/-/pipelines/9` }] }, [r], [
+    ["^api --hostname gitlab.example.com projects/team%2Fsub%2Fapp/pipelines/9/jobs\\?", JSON.stringify([job(1, "unit"), job(2, "flaky", { allow_failure: true })])],
+    ["^api --hostname gitlab.example.com projects/team%2Fsub%2Fapp/jobs/1/trace$", "exit status 3\n"],
+  ]);
+  try {
+    await gl.press("fg-ag-ci-gl-5");
+    assert.match(gl.sent[0].text, /1\. test \/ unit https:\/\/gitlab\.example\.com\/team\/sub\/app\/-\/jobs\/1\nexit status 3/);
+    assert.doesNotMatch(gl.sent[0].text, /flaky/);
+    fs.writeFileSync(`${cli}.json`, "[]");
+    await gl.press("fg-ag-ci-gl-5");
+    assert.match(gl.sent[1].text, /1\. Pipeline #9 https:[^]*没有读到失败日志/, "the pipeline itself when its jobs can't be read");
+  } finally { gl.done(); }
+});
+
+test("PRA3: on Windows the log is read without sh, with the account", async () => {
+  const w = await withAgents(repo("https://github.com/o/app.git"), { ...pull, checks: [{ name: "ci", state: "fail", url: "https://github.com/o/app/actions/runs/11/job/22" }] }, []);
+  const real = W.exec, asked = [];
+  try {
+    W.platform = "windows";
+    W.exec = async (cmd, args, opts) => {
+      if (/gh$|powershell/.test(cmd)) { asked.push([cmd, ...args].join(" ")); return { code: 0, stdout: "one\r\nAssertionError: boom\r\n", stderr: "" }; }
+      assert.notEqual(cmd, "sh");
+      return real(cmd, args, opts);
+    };
+    await forgeCli.saveForgeConfig({ github: { host: "github.com", token: "tok'en" } });
+    await sendItemToAgent(w.f.items[0], { address: "x" }, { intent: "fix-ci", repoPath: "o/app" });
+    assert.match(asked[0], /^powershell\.exe .*\$env:GH_TOKEN='tok''en'.*'run' 'view' '--job' '22' '--repo' 'github.com\/o\/app' '--log-failed'$/);
+    assert.match(w.sent[0].text, /\nAssertionError: boom\n/);
+  } finally { await forgeCli.saveForgeConfig({}); w.done(); }
+});
+
+test("PRA4: a long diff and a long list of files say how much of them is shown", async () => {
+  const files = Array.from({ length: 100 }, (_, i) => ({ path: `f${i}`, add: 1, del: 0, mark: "M" }));
+  const w = await withAgents(repo("https://github.com/o/app.git"), { ...pull, files, changedFiles: 230 }, [], []);
+  try {
+    w.f.subTab = "files";
+    for (const [length, said] of [[16000, null], [16001, /已显示 16000 \/ 共 16001 字符/]]) {
+      fs.writeFileSync(`${cli}.json`, JSON.stringify([["^pr diff 7", "x".repeat(length)]]));
+      await w.press("fg-load-diff-gh-o/app-7");
+      const shown = text(w.draw());
+      assert.match(shown, /已显示 100 \/ 共 230/);
+      if (said) assert.equal(shown.match(new RegExp(said, "g")).length, 2, "above and below it");
+      else assert.doesNotMatch(shown, /字符/);
+      assert.equal(shown.match(/x{100,}/)[0].length, 16000);
+    }
+  } finally { w.done(); }
 });
 
 // Herdr with some spaces, each on a folder with one shell in it. A Git view is drawn in the space that

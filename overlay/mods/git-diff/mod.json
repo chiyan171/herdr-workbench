@@ -3,6 +3,8 @@
   "title": "Diff",
   "focusable": true,
   "palette": [
-    { "title": "Git Diff: Toggle Line Wrap", "command": "git-diff.wrap", "words": "wrap long lines diff" }
+    { "title": "Git Diff: Toggle Line Wrap", "command": "git-diff.wrap", "words": "wrap long lines diff" },
+    { "title": "Git Diff: Find in File", "command": "git-diff.find", "words": "search text diff 查找" },
+    { "title": "Git Diff: Ignore Whitespace", "command": "git-diff.space", "words": "spaces indentation diff 忽略空白" }
   ]
 }

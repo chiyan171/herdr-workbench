@@ -14,7 +14,9 @@
 // Only the explicit hunk actions in a working-tree diff change the Git index.
 //
 // Keys, while the pane has the keyboard: J/K or ↓/↑ the next and the previous file, V viewed
-// (and on to the next one not viewed), S side by side or not, W the whole file, O the editor.
+// (and on to the next one not viewed), S side by side or not, W the whole file, I without the
+// changes in whitespace, O the editor. `find` (keys.json) opens the find bar: Enter and
+// Shift+Enter in it, N and Shift+N out of it, are the next and the previous match, Esc closes it.
 // The mouse's back and forward buttons, over the pane: the previous and the next file.
 //
 // A task begun in render() (title(), requests(), filePicked(), wrapPlan(), and the pickers' and
@@ -24,12 +26,13 @@
 // what it makes (key bindings, a localStorage write) and release it when it reloads.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, v_virtual_list, Input, InputState, VirtualListScrollHandle } from "gpui-base";
 import { appHome, spaces, panes, focused, exec, home, readTextFile, watchFolder, theme, settings, props, openOverlay, run, shared, setShared, nextCommand, checking, window as app } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
 import * as syntax from "./syntax.js";
 import * as wrap from "./wrap.js";
+import { findRanges, findRows, foundPart, foundPieces } from "./find.js";
 import { guard } from "./git-guard.js";
 import FilePicker, { FILE_PICK } from "./file-picker.js";
 import ReviewNotes from "./notes.js";
@@ -118,6 +121,11 @@ export default class GitDiff extends View {
     this.scroll = VirtualListScrollHandle.new();
     this.fileScroll = VirtualListScrollHandle.new();
     this.seen = 0; this.req = null; this.groups = []; this.cur = null; this.doc = null; this.whole = false;
+    this.noSpace = false; // without the changes in whitespace
+    this.finding = null; // while the find bar shows: { rows, query, hits (row indexes), at (in hits, or -1) }
+    this.query = InputState.new({ placeholder: "查找" });
+    this.query.on("change", (_e, cx) => { this.found(); cx.notify(); });
+    this.query.on("submit", (e, cx) => { this.findNext(e.shift ? -1 : 1); cx.notify(); });
     this.notesKey = null; this.reviewKey = null; this.workHeadOid = "";
     this.viewedVer = 0;
     this.mode = ["split", "unified"].includes(localStorage.getItem("mode")) ? localStorage.getItem("mode") : "auto";
@@ -151,6 +159,7 @@ export default class GitDiff extends View {
     this.watched?.cancel?.();
     this.scroll?.release?.();
     this.fileScroll?.release?.();
+    this.query?.release?.();
     this.notes?.close?.();
     this.picker?.close?.();
   }
@@ -388,9 +397,10 @@ printf '\\n%s:END\\n' "$B"`;
     const req = this.req, s = req.source, cur = this.cur, f = this.file(), from = this.from;
     if (!f) return;
     const turn = this.opening = (this.opening ?? 0) + 1;
-    const whole = this.whole, expect = this.workHead;
-    const editable = s.kind === "work" && !whole && f.mark !== "U" && f.mark !== "!";
-    let parsed, raw;
+    const whole = this.whole, noSpace = this.noSpace, expect = this.workHead;
+    // Without whitespace a hunk is no patch that fits the file, so none can be staged.
+    const editable = s.kind === "work" && !whole && !noSpace && f.mark !== "U" && f.mark !== "!";
+    let parsed, raw, all = null; // `all`: the diff with the changes in whitespace, when `parsed` has none
     try {
       if (s.kind === "work" && f.mark === "U") {
         const fullPath = pathUnder(req.root, f.path);
@@ -433,26 +443,31 @@ printf '\\n%s:END\\n' "$B"`;
         parsed = r.code !== 0 ? { note: "This file can't be read" } : raw.includes("\0") ? { binary: true, hunks: [] } : diff.added(raw);
       } else {
         const range = s.kind === "work" ? (cur.group === "staged" ? ["--cached"] : []) : [from, this.range?.tip ?? review.sourceEnds(s)[1]];
-        const r = await this.gitOf(req, patchArgs(range, whole ? WHOLE : CONTEXT, f.path));
-        if (r.code !== 0) throw new Error(r.stderr.trim() || "git diff failed");
-        raw = r.stdout;
-        parsed = diff.parse(raw, true, editable);
+        const read = async (flags) => {
+          const r = await this.gitOf(req, patchArgs([...flags, ...range], whole ? WHOLE : CONTEXT, f.path));
+          if (r.code !== 0) throw new Error(r.stderr.trim() || "git diff failed");
+          return r.stdout;
+        };
+        const [shown, plain] = await Promise.all([read(noSpace ? ["-w"] : []), noSpace ? read([]) : null]);
+        raw = shown + (plain ?? "");
+        parsed = diff.parse(shown, true, editable);
+        if (noSpace) all = diff.parse(plain);
         if (parsed.conflict) parsed = { note: "This file is in conflict: open it in the editor to resolve it" };
       }
     } catch (e) {
       parsed = { note: `This diff can't be shown: ${String(e?.message ?? e)}` };
     }
-    if (this.req !== req || this.cur !== cur || this.opening !== turn || this.whole !== whole) return;
+    if (this.req !== req || this.cur !== cur || this.opening !== turn || this.whole !== whole || this.noSpace !== noSpace) return;
     // `sum` is of what changed, the same with three lines around it or the whole file: a
     // tick is kept with it. `raw` is of everything read: the rows are made again when it moves.
-    const sum = diff.changes(parsed), text = diff.hash(raw ?? "");
+    const sum = diff.changes(all ?? parsed), text = diff.hash(raw ?? "");
     // A file marked as viewed that changed since is to be looked at again.
     const key = this.key(f), seen = this.viewed[key];
     if (seen && s.kind === "work" && seen.h !== sum) { delete this.viewed[key]; this.keep(); }
     const state = JSON.stringify(expect);
-    if (this.doc && !fresh && this.doc.text === text && this.doc.whole === whole && this.doc.state === state) return;
+    if (this.doc && !fresh && this.doc.text === text && this.doc.whole === whole && this.doc.noSpace === noSpace && this.doc.state === state) return;
     const hunks = parsed.hunks ?? [];
-    const doc = { sum, text, whole, state, binary: Boolean(parsed.binary), cut: Boolean(parsed.cut), note: parsed.note ?? null,
+    const doc = { sum, text, whole, noSpace, state, onlySpace: Boolean(all?.hunks.length), binary: Boolean(parsed.binary), cut: Boolean(parsed.cut), note: parsed.note ?? null,
       hunks, oldBlob: parsed.oldBlob, expanded: new Map(), baseWidth: diff.widest({ hunks }), styles: new Map(),
       wordsSpent: 0, unified: null, split: null, anchors: null,
       oneSided: f.mark === "A" || f.mark === "D" || f.mark === "U",
@@ -698,10 +713,12 @@ printf '\\n%s:END\\n' "$B"`;
     } });
   }
 
+  // The changed lines of the file shown, which can have notes.
+  anchors() { return this.doc.anchors ??= review.anchors({ hunks: this.doc.hunks }); }
+
   noteLine(row, split) {
     if (!this.notesKey || !row || !this.doc) return;
-    if (!this.doc.anchors) this.doc.anchors = review.anchors({ hunks: this.doc.hunks });
-    const { anchors } = this.doc, choices = [];
+    const anchors = this.anchors(), choices = [];
     if (split) {
       if (row.left?.kind === "-") choices.push(anchors.get("old" + row.left.n));
       if (row.right?.kind === "+") choices.push(anchors.get("new" + row.right.n));
@@ -752,12 +769,76 @@ printf '\\n%s:END\\n' "$B"`;
     } else if (["mode", "unified", "split", "auto"].includes(name)) {
       this.mode = name === "mode" ? (this.layout() === "split" ? "unified" : "split") : name;
       this.remember("mode", this.mode);
-    } else if (name === "whole") {
+    } else if (name === "find") this.openFind();
+    else if (name === "whole" || name === "space") {
       if (!this.cur) return;
-      this.whole = !this.whole;
+      if (name === "whole") this.whole = !this.whole; else this.noSpace = !this.noSpace;
       cx.spawn(async (cx) => { await this.open(cx, false); cx.notify(); });
     } else if (name === "edit") this.edit();
     else if (name === "reveal-finder") this.revealInFinder();
+  }
+
+  // ---- finding
+
+  openFind() {
+    this.finding ??= { rows: null, query: "", hits: [], at: -1 };
+    this.query.set_selected_range({ start: 0, end: this.query.value().length });
+    this.query.focus();
+  }
+
+  closeFind() {
+    this.finding = null;
+    this.handle.focus();
+  }
+
+  // The rows shown with the text looked for in them. Other rows than before have no current match.
+  hits(rows) {
+    const f = this.finding, query = this.query.value();
+    if (f.rows !== rows || f.query !== query) Object.assign(f, { rows, query, hits: findRows(rows, query), at: -1 });
+    return f.hits;
+  }
+
+  // The text looked for changed: to its first match from where the reader is.
+  found() {
+    const f = this.finding, rows = this.drawn?.rows;
+    if (!f || !rows) return;
+    const from = f.rows === rows && f.at >= 0 ? f.hits[f.at] : this.topRow();
+    if (this.hits(rows).length) this.goToHit(Math.max(0, f.hits.findIndex((i) => i >= from)));
+  }
+
+  // To the next match (`by` 1) or the one before (-1), going round.
+  findNext(by) {
+    const f = this.finding, rows = this.drawn?.rows;
+    const n = f && rows ? this.hits(rows).length : 0;
+    if (!n) return;
+    let next = f.at + 1; // the first match after the current one, else after the top of what shows
+    if (f.at < 0) for (const top = this.topRow(); next < n && f.hits[next] < top;) next++;
+    this.goToHit(by > 0 ? next % n : (next - (f.at < 0 ? 1 : 2) + n) % n);
+  }
+
+  goToHit(at) {
+    const f = this.finding, { rows, plan } = this.drawn, index = f.hits[at];
+    f.at = at;
+    // The rows are drawn unwrapped until their plan is made: reflow() goes there again then.
+    if (this.wrap && !plan) this.scrollGoal = { doc: this.doc, rows, index };
+    this.scroll.scroll_to_item(plan ? plan.starts[index] + foundPart(rows[index], plan.ends[index], f.query) : index, "center");
+  }
+
+  findBar(t) {
+    const f = this.finding, n = this.drawn ? f.hits.length : 0;
+    const go = (id, icon, tip, by) => h_flex().id(id).flex_none().h(24).px(5).items_center().rounded(6).tooltip(tip).text_color(n ? t.muted : t.dim)
+      .when(n > 0, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { this.findNext(by); cx.notify(); }))
+      .child(svg(CHROME(icon)).size(13).flex_none());
+    return h_flex().id("gd-find").flex_none().h(36).px(10).gap(6).items_center().border_b(1).border_color(t.border).bg(t.surface)
+      .child(Input.new(this.query).flex_1().min_w(60).h(24).px(8).rounded(6).border_1().border_color(f.query && !n ? t.blocked : t.input).bg(t.background).text_size(12))
+      .child(div().flex_none().text_size(11).text_color(f.query && !n ? t.blocked : t.dim)
+        .child(!f.query || !this.doc ? "" : !n ? "没有找到" : f.at >= 0 ? `${f.at + 1}/${n} 行` : `${n} 行`))
+      .when(Boolean(this.doc?.cut), (e) => e.child(div().flex_none().text_size(11).text_color(t.blocked)
+        .child(this.doc.cutBytes ? "只查了前 256 KB" : `只查了前 ${diff.MOST} 行`)))
+      .child(go("gd-find-prev", "chevron-left", "上一处（Shift+Enter，或在差异里按 Shift+N）", -1))
+      .child(go("gd-find-next", "chevron-right", "下一处（Enter，或在差异里按 N）", 1))
+      .child(h_flex().id("gd-find-close").flex_none().h(24).px(7).items_center().rounded(6).tooltip("关闭（Esc）").text_color(t.muted).cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { this.closeFind(); cx.notify(); }).child("×"));
   }
 
   revealInFinder() {
@@ -850,7 +931,7 @@ printf '\\n%s:END\\n' "$B"`;
     return h_flex().id(id).flex_none().h(24).px(o.label ? 7 : 5).gap(4).items_center().rounded(6).text_size(11).tooltip(tip).cursor_pointer()
       .text_color(o.on ? t.foreground : t.muted).when(Boolean(o.on), (e) => e.bg(t.selected))
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .on_click((_e, cx) => { cx.stop_propagation(); this.command(name, cx); if (name !== "review-notes") this.handle.focus(); cx.notify(); })
+      .on_click((_e, cx) => { cx.stop_propagation(); this.command(name, cx); if (name !== "review-notes" && name !== "find") this.handle.focus(); cx.notify(); })
       .when(Boolean(icon), (e) => e.child(svg(icon).size(13).flex_none()))
       .when(Boolean(o.label), (e) => e.child(div().child(o.label)));
   }
@@ -971,6 +1052,7 @@ printf '\\n%s:END\\n' "$B"`;
     if (!f) return div();
     const at = this.filePos(f), viewed = this.isViewed(f), dir = parent(f.path);
     const narrow = this.narrow(), compact = this.width() < 490;
+    const roomy = this.width() - (narrow ? 0 : LIST) >= 640; // else the file's name has no place left
     return h_flex().flex_none().h(34).px(10).gap(7).items_center().border_b(1).border_color(t.border).bg(t.surface)
       .child(div().flex_none().text_size(11).text_color(markColor(t, f.mark)).child(f.mark))
       .child(h_flex().id("gd-current-file").flex_1().min_w(0).h(25).gap(5).items_center()
@@ -988,6 +1070,9 @@ printf '\\n%s:END\\n' "$B"`;
       .when(f.mark !== "D" && !this.req?.on, (e) => e.child(this.button(t, "gd-finder", null, isWinPlatform(app()?.platform) ? "在文件资源管理器中显示" : "Reveal in Finder", "reveal-finder", { label: isWinPlatform(app()?.platform) ? "资源管理器" : "Finder" })))
       .when(Boolean(this.doc?.hunks.length), (e) => e.child(this.button(t, "gd-wrap", null,
         this.wrap ? "Turn off line wrapping" : "Wrap long lines to fit the pane", "wrap", { label: "Wrap", on: this.wrap })))
+      .when(roomy, (e) => e.child(this.button(t, "gd-search", null, "在这个文件的差异里查找", "find", { label: "查找", on: Boolean(this.finding) })))
+      .when(roomy || this.noSpace, (e) => e.child(this.button(t, "gd-space", null,
+        this.noSpace ? "显示空白改动（I）。忽略空白时不能按块暂存" : "忽略只改了空白的行（I）", "space", { label: "忽略空白", on: this.noSpace })))
       .child(this.button(t, "gd-viewed", CHROME("check"), viewed ? "Viewed: click to take the mark back (V)" : "Mark as viewed, and go to the next file (V)", "viewed", { label: "Viewed", on: viewed }));
   }
 
@@ -1000,6 +1085,7 @@ printf '\\n%s:END\\n' "$B"`;
       addStrong: alphaTint(t.ansi2, "50"),
       delStrong: alphaTint(t.ansi1, "50"),
       emptySplit: alphaTint(t.raised, "70"),
+      found: alphaTint(t.ansi3, "55"),
     };
     return this._tints;
   }
@@ -1010,21 +1096,26 @@ printf '\\n%s:END\\n' "$B"`;
     const tints = this.themeTints(t);
     const strong = line.kind === "+" ? tints.addStrong : tints.delStrong;
     const styled = review.ensureLineStyle(doc, line, diff, syntax, WORDS);
-    if (!styled?.pieces) {
+    const found = this.finding ? findRanges(line.text, this.finding.query) : [];
+    const all = found.length ? foundPieces(styled?.pieces ?? [{ text: line.text }], found) : styled?.pieces;
+    if (!all) {
       if (!ends && styled?.hardText) return div().flex_none().whitespace_nowrap().child(styled.hardText);
       const start = ends?.[part - 1] ?? 0, end = ends?.[part] ?? line.text.length;
       return div().flex_none().whitespace_nowrap().child(hard(line.text.slice(start, end)) || "\u00a0");
     }
-    if (!ends) {
+    if (!ends && !found.length) {
       return h_flex().flex_none().children(styled.hardPieces.map((p) => div().flex_none().whitespace_nowrap()
         .when(Boolean(p.tone), (e) => e.text_color(t[toneColor[p.tone]]))
         .when(p.marked, (e) => e.bg(strong).rounded(2)).child(p.hardText)));
     }
-    const start = ends[part - 1] ?? 0, end = ends[part] ?? line.text.length;
-    const pieces = wrap.clipPieces(styled.pieces, start, end);
+    const hit = found.length && this.finding.rows?.[this.finding.hits[this.finding.at]];
+    const here = hit && (hit === line || hit.left === line || hit.right === line);
+    const start = ends?.[part - 1] ?? 0, end = ends?.[part] ?? line.text.length;
+    const pieces = wrap.clipPieces(all, start, end);
     return h_flex().flex_none().children(pieces.map((p) => div().flex_none().whitespace_nowrap()
       .when(Boolean(p.tone), (e) => e.text_color(t[toneColor[p.tone]]))
-      .when(p.marked, (e) => e.bg(strong).rounded(2)).child(hard(p.text))));
+      .when(p.marked, (e) => e.bg(strong).rounded(2))
+      .when(Boolean(p.found), (e) => (here ? e.bg(t.ansi3).text_color(t.background) : e.bg(tints.found)).rounded(2)).child(hard(p.text))));
   }
 
   gap(doc, row, t) {
@@ -1092,6 +1183,12 @@ printf '\\n%s:END\\n' "$B"`;
     return h_flex().w_full().h(ROW).flex_none().child(half(row.left, ends?.[0], "old")).child(div().w(1).h_full().flex_none().bg(t.border)).child(half(row.right, ends?.[1], "new"));
   }
 
+  // The row at the top of what was drawn last.
+  topRow() {
+    const { plan, height } = this.drawn, top = Math.floor(this.scroll.offset().y / height);
+    return plan ? wrap.logicalRow(plan.starts, top) : top;
+  }
+
   // Keep the logical row at the top when reflow changes its visual index.
   reflow(rows, plan) {
     const drawn = this.drawn;
@@ -1102,8 +1199,7 @@ printf '\\n%s:END\\n' "$B"`;
       return;
     }
     if (drawn?.rows !== rows || drawn.plan === plan) return;
-    const top = Math.floor(this.scroll.offset().y / drawn.height);
-    const index = drawn.plan ? wrap.logicalRow(drawn.plan.starts, top) : top;
+    const index = this.topRow();
     this.scroll.scroll_to_item(plan?.starts[index] ?? index, "top");
   }
 
@@ -1143,14 +1239,17 @@ printf '\\n%s:END\\n' "$B"`;
 
   table(t, cx) {
     const doc = this.doc, f = this.file();
+    this.drawn = null;
     const say = (text) => div().p(16).text_color(t.dim).child(text);
     if (!doc) return say(this.error ?? (!this.req ? "Click a file in the Git panel to see its diff here" : this.cur || !this.loaded ? "Reading…" : "Nothing changed here"));
     if (doc.note) return say(doc.note);
     if (doc.binary) return say("A binary file: there are no lines to compare");
     const side = this.layout() === "split", rows = this.getRows(doc, side);
+    if (!rows.length && doc.onlySpace) return say("只改了空白，已忽略");
     if (!rows.length) return say(f?.mark === "D" ? "The file was deleted, and it was empty" : "No lines changed (only the file's mode, or it is empty)");
     const plan = this.wrapPlan(rows, side, cx);
     this.drawn = { rows, plan, height: ROW };
+    if (this.finding) this.hits(rows);
     const width = side || this.wrap ? 0 : NUMBER * 2 + SIGN + (doc.widest + 2) * CHAR;
     const index = (i) => plan ? wrap.logicalRow(plan.starts, i) : i;
     const count = plan?.starts[rows.length] ?? rows.length;
@@ -1193,9 +1292,10 @@ printf '\\n%s:END\\n' "$B"`;
       this._lineNotePath = null;
     }
     const curPath = this.cur?.path ?? null;
-    if (this._lineNotePath !== curPath) {
+    if (this._lineNotePath !== curPath || this._lineNoteDoc !== this.doc) {
       this._lineNotePath = curPath;
-      this._lineNoteCounts = review.countNotesByLine(rawNotes, curPath);
+      this._lineNoteDoc = this.doc;
+      this._lineNoteCounts = this.doc && this._fileNoteCounts?.has(curPath) ? review.countNotesByLine(rawNotes, curPath, this.anchors()) : null;
     }
     fit();
     this.title(cx);
@@ -1204,7 +1304,7 @@ printf '\\n%s:END\\n' "$B"`;
     this.requests(cx);
     this.filePicked(cx);
     this.arrived(cx);
-    const t = theme();
+    const t = theme(), table = this.table(t, cx);
     return v_flex().id("git-diff").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
@@ -1218,7 +1318,15 @@ printf '\\n%s:END\\n' "$B"`;
       .on_key_down((e, cx) => {
         const m = e.modifiers ?? {};
         if (m.control || m.alt || m.platform) return;
-        const name = { j: "next", down: "next", k: "prev", up: "prev", v: "viewed", s: "mode", w: "whole", o: "edit", f: "files" }[e.key];
+        const typing = this.finding && !this.handle.is_focused(); // into the find bar
+        if (this.finding && (e.key === "escape" || (e.key === "n" && !typing))) {
+          if (e.key === "escape") this.closeFind(); else this.findNext(m.shift ? -1 : 1);
+          cx.stop_propagation();
+          cx.notify();
+          return;
+        }
+        if (typing) return;
+        const name = { j: "next", down: "next", k: "prev", up: "prev", v: "viewed", s: "mode", w: "whole", i: "space", o: "edit", f: "files" }[e.key];
         if (!name) return;
         this.command(name, cx);
         cx.stop_propagation();
@@ -1230,8 +1338,9 @@ printf '\\n%s:END\\n' "$B"`;
         .when(!this.narrow() && this.groups.length > 0, (e) => e.child(this.list(t)))
         .child(v_flex().flex_1().min_w(0).min_h(0)
           .child(this.bar(t))
+          .when(Boolean(this.finding), (e) => e.child(this.findBar(t)))
           .child(div().flex_1().min_h(0).relative()
-            .child(this.table(t, cx))
+            .child(table)
             .when(Boolean(this.actionError), (e) => e.child(h_flex().id("gd-error-toast").absolute().bottom(12).left(12).right(12).px(10).py(6).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(t.ansi1).shadow_md()
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_mouse_up("left", (_e, cx) => cx.stop_propagation())

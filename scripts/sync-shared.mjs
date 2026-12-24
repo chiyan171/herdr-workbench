@@ -132,6 +132,13 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "agent-targets.js",
+    source: "overlay/mods/git-diff/agent-targets.js",
+    mirrors: [
+      "overlay/mods/git-panel/agent-targets.js",
+    ],
+  },
+  {
     name: "agent-send.mjs",
     source: "overlay/mods/agent-orchestrator/agent-send.mjs",
     mirrors: [

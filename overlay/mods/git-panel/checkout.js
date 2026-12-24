@@ -19,7 +19,8 @@ for dir do
 done
 exit 0`;
 
-function candidates(on, spaceId) {
+// The panes with a terminal on machine `on`: { space, tab, p }.
+export function candidates(on, spaceId) {
   const tabs = new Map();
   for (const space of spaces()) {
     if ((space.machine ?? null) !== (on ?? null) || (spaceId && space.id !== spaceId)) continue;

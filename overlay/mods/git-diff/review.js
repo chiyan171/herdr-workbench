@@ -15,7 +15,7 @@ export function sourceEnds(s) {
   if (!oid(s.from) || !oid(s.to) || s.from === s.to) throw new Error("Choose two commits to compare.");
   return [s.from, s.to];
 }
-export const patchArgs = (from, tip, path) => ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "-U3", from, tip, "--", path];
+export const patchArgs = (path, ...range) => ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "-U3", ...range, "--", path];
 
 export async function range(git, source, checkpoint, scope = "auto") {
   const resolve = async (ref) => {
@@ -81,16 +81,14 @@ export function anchors(patch) {
   return lines;
 }
 
-export function relocate(anchor, candidates) {
-  let match = null;
-  for (const line of candidates.values()) {
-    if (line.side !== anchor.side || line.text !== anchor.text) continue;
-    if (anchor.before !== null && anchor.before !== line.before) continue;
-    if (anchor.after !== null && anchor.after !== line.after) continue;
-    if (match) return null;
-    match = line;
-  }
-  return match;
+// Where the line of a note is among `lines` now (from anchors), or null when that can't be told.
+export function relocate(anchor, lines) {
+  const same = [...lines.values()].filter((l) => l.side === anchor.side && l.text === anchor.text);
+  const both = same.filter((l) => ["before", "after"].every((k) => anchor[k] === null || anchor[k] === l[k]));
+  // An edit beside the line leaves it one of its neighbours.
+  const found = both.length ? both : same.filter((l) => ["before", "after"].some((k) => anchor[k] !== null && anchor[k] === l[k]));
+  // A removed line keeps its number, whatever a diff without whitespace said is beside it.
+  return found.length === 1 ? found[0] : (anchor.side === "old" ? same : found).find((l) => l.line === anchor.line) ?? null;
 }
 
 export function feedback(source, tip, notes) {
@@ -113,49 +111,6 @@ export function viewedKey(req, file, headOid = "") {
   const src = req?.source;
   const scope = src?.kind === "work" ? `work:${headOid || "no-head"}` : sourceKey(src ?? { kind: "work" });
   return `${on}|${root}|${scope}|${file?.group ?? ""}|${file?.path ?? ""}`;
-}
-
-// Rank live Agent terminals for direct review dispatch. Never a shell: it would run the text.
-// active space/tab > same machine > cwd prefix match > idle/done > working > blocked.
-export function rankAgentTargets(terminalsList = [], ctx = {}) {
-  const { spaceId = null, tabId = null, cwd = "", on = null } = ctx;
-  const normCwd = String(cwd || "").replace(/\/+$/, "");
-  const out = [];
-  for (const t of terminalsList ?? []) {
-    if (!t?.program?.agent || t.state === "exited") continue;
-    const addr = String(t.address ?? t.id ?? "").trim();
-    if (!addr) continue;
-    const mach = t.machine ?? (addr.includes("/") ? addr.split("/")[0] : null);
-    const sameMachine = (mach ?? null) === (on ?? null);
-    const tCwd = String(t.cwd || "").replace(/\/+$/, "");
-    const cwdMatch = Boolean(normCwd && tCwd && (tCwd === normCwd || tCwd.startsWith(normCwd + "/") || normCwd.startsWith(tCwd + "/")));
-    const status = String(t.status || "").toLowerCase();
-    const ready = status === "idle" || status === "done" || status === "";
-    const blocked = status === "blocked";
-    let score = 0;
-    if (sameMachine) score += 60;
-    if (tabId && t.tab === tabId) score += 45;
-    if (spaceId && t.space === spaceId) score += 35;
-    if (cwdMatch) score += 25;
-    if (ready) score += 20;
-    else if (blocked) score -= 30;
-    else score += 5;
-    out.push({
-      address: addr,
-      pane: t.pane ?? null,
-      tab: t.tab ?? null,
-      space: t.space ?? null,
-      machine: mach ?? null,
-      status: status || "idle",
-      title: t.title || t.program.name || addr,
-      cwd: tCwd,
-      ready,
-      blocked,
-      score,
-    });
-  }
-  out.sort((a, b) => b.score - a.score || a.address.localeCompare(b.address));
-  return out;
 }
 
 // Mode-agnostic review prompt formatter for direct Agent dispatch / clipboard.
@@ -202,12 +157,13 @@ export function countNotesByFile(notes) {
   return map;
 }
 
-export function countNotesByLine(notes, path) {
+// `lines`: the changed lines that are shown (from anchors).
+export function countNotesByLine(notes, path, lines) {
   const map = new Map();
-  if (!path) return map;
   for (const n of notes ?? []) {
-    if (n?.path !== path || !n.anchor) continue;
-    const k = `${n.anchor.side}${n.anchor.line}`;
+    const at = n?.path === path && n.anchor && relocate(n.anchor, lines);
+    if (!at) continue;
+    const k = `${at.side}${at.line}`;
     map.set(k, (map.get(k) ?? 0) + 1);
   }
   return map;

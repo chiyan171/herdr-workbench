@@ -14,6 +14,7 @@ import {
 import * as forge from "./forge-cli.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";
 import { openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
+import { agentsFor, sendItemToAgent } from "./pr-agent.js";
 import { scrollLane } from "./scroll-lane.js";
 
 function webTabName(url) {
@@ -29,6 +30,7 @@ function webTabName(url) {
 const ROW_H = 68;
 const REPO_ROW_H = 44;
 const LIST_W = 340;
+const DIFF_SHOWN = 16000;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
 // Fields whose text belongs to one thing at a time: a pull request, or the branch of a new one.
@@ -94,6 +96,7 @@ export class ForgeController {
     this.syncRunning = false;
     this.syncResult = null;
     this.mergeConfirm = false;
+    this.agentPick = null; // the agents to choose from: { item, intent, found }
     this.mergeMethod = "merge";
     this.mergeDeleteBranch = false;
     this.busy = null;
@@ -193,6 +196,7 @@ export class ForgeController {
     this.configuring = false;
     this.syncingRepo = null;
     this.mergeConfirm = false;
+    this.agentPick = null;
     this.items = [];
     this.error = null;
     this.selectedKey = null;
@@ -598,6 +602,7 @@ export class ForgeController {
       this.creating = false;
       this.configuring = false;
       this.mergeConfirm = false;
+      this.agentPick = null;
       this.items = [];
       this.error = null;
       this.selectedKey = null;
@@ -747,6 +752,7 @@ export class ForgeController {
     this.commentsLimit = 10;
     this.creating = false;
     this.mergeConfirm = false;
+    this.agentPick = null;
     this.diffPreview = "";
     const itemRepo = item.repo || this.effectiveRepo(ctx);
     const cachedDet = !force ? forge.peekCached(forge.viewCacheKey(this.provider, item.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo })) : null;
@@ -949,6 +955,7 @@ export class ForgeController {
     return block;
   }
 
+  // `fn` may return { notice }: what is said when it worked, or null to say nothing.
   runAction(ctx, label, fn, cx, { reloadList = false, reloadDetail = false, refreshGit = false } = {}) {
     if (this.busy) return;
     const startToken = this.ctxToken(ctx, this.repoTarget(ctx).repo);
@@ -957,8 +964,8 @@ export class ForgeController {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await fn();
-        notify({ title: `${label} 成功`, level: "info", timeout: 2200 });
+        const { notice = { title: `${label} 成功`, level: "info", timeout: 2200 } } = (await fn()) ?? {};
+        if (notice) notify(notice);
         const sameCtx = this.ctxToken(this.lastCtx, this.repoTarget(this.lastCtx).repo) === startToken;
         if (sameCtx) {
           if (reloadList) this.load(ctx, cx, { force: true });
@@ -972,6 +979,28 @@ export class ForgeController {
         cx.notify();
       }
     });
+  }
+
+  // Gives a pull request to an agent in its own repository. With several, the person picks one first (`target`).
+  sendToAgent(ctx, item, repo, intent, cx, target = null) {
+    this.runAction(ctx, intent === "fix-ci" ? "发送 CI 修复给 Agent" : "发送给 Agent", async () => {
+      if (!target) {
+        const found = await agentsFor(this.provider, repo, { cwd: ctx.root, on: ctx.on });
+        // The toast has room for one line of about 20 characters.
+        if (!found.length) throw new Error("没有发送。请先在此仓库里打开一个 Agent");
+        if (found.length > 1) {
+          if (this.selectedKey !== item.key) throw new Error(`没有发送。请回到 ${item.refLabel} 再点一次`);
+          this.agentPick = { item, intent, found };
+          return { notice: null };
+        }
+        target = found[0];
+      }
+      const { hasLog } = await sendItemToAgent(item, target, { intent, repoPath: repo });
+      const place = [target.title, target.spaceName].filter(Boolean).join(" · ");
+      return { notice: intent === "fix-ci" && !hasLog
+        ? { title: "发送成功，但没有读到 CI 日志", body: `只发了检查名和链接 · ${place}`, level: "warning" }
+        : { title: "发送给 Agent 成功", body: place, level: "info", timeout: 3000 } };
+    }, cx);
   }
 
   render(t, ctx, isWide, cx) {
@@ -1478,6 +1507,10 @@ export class ForgeController {
       const itemRepo = it.repo || repo;
       const commentKey = `${ctx.on ?? ""}\0${it.key}`;
       this.comment.show(commentKey);
+      // GitHub gives the first 100 files of a pull request.
+      const fileCount = Math.max(it.files?.length ?? 0, it.changedFiles ?? 0);
+      const cutNote = () => div().flex_none().text_size(11).text_color(t.blocked)
+        .child(`Diff 太长，已显示 ${DIFF_SHOWN} / 共 ${this.diffPreview.length} 字符。完整内容请点「浏览器打开」。`);
       const itemCtx = { provider: this.provider, host: this.cfg?.host || (isGl ? "" : "github.com"), repo: itemRepo, webUrl: it.url };
       const bodyScroll = div().flex_1().w_full().min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-det-${this.provider}`).absolute().inset_0().overflow_y_scroll().track_scroll(this.detailScroll).p(12).gap(10)
@@ -1516,8 +1549,9 @@ export class ForgeController {
                 .child(actBtn(`fg-rev-ap-${it.key}`, "✓ Approve", (cx) => {
                   const text = this.commentInput.value();
                   this.runAction(ctx, "Approve", async () => {
-                    await forge.reviewItem(this.provider, it.number, { action: "approve", body: text }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
-                    if (!isGl) this.comment.sent(commentKey, [text]); // glab approves without a text
+                    const left = await forge.reviewItem(this.provider, it.number, { action: "approve", body: text }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
+                    if (left?.noteError) return { notice: { title: "已批准，但评论没有发出", body: `文字还在，可点「发表评论」重发。${left.noteError}`, level: "warning" } };
+                    this.comment.sent(commentKey, [text]);
                   }, cx, { reloadList: true, reloadDetail: true });
                 }))
                 .when(!isGl, (x) => x.child(actBtn(`fg-rev-rc-${it.key}`, "Request Changes", (cx) => {
@@ -1529,11 +1563,11 @@ export class ForgeController {
                 }, { danger: true }))))))
           .when(this.subTab === "files", (e) => e
             .child(h_flex().flex_none().gap(8).items_center()
-              .child(div().text_size(11.5).text_color(t.muted).child(`变更文件 (${it.files?.length ?? it.changedFiles ?? 0})`))
-              .child(actBtn(`fg-load-diff-${it.key}`, "加载完整 Patch Diff", (cx) => {
+              .child(div().text_size(11.5).text_color(t.muted).child(`变更文件 (${it.files?.length && it.files.length < fileCount ? `已显示 ${it.files.length} / 共 ${fileCount}` : fileCount})`))
+              .child(actBtn(`fg-load-diff-${it.key}`, "加载 Patch Diff", (cx) => {
                 const curKey = it.key;
                 this.runAction(ctx, "读取 Diff", async () => {
-                  const diff = (await forge.readItemDiff(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo })).slice(0, 16000);
+                  const diff = await forge.readItemDiff(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
                   if (this.selectedKey === curKey) this.diffPreview = diff;
                 }, cx);
               })))
@@ -1543,7 +1577,10 @@ export class ForgeController {
                 .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(f.path))
                 .when(f.add > 0, (x) => x.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
                 .when(f.del > 0, (x) => x.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`-${f.del}`)))))
-            .when(Boolean(this.diffPreview), (x) => x.child(div().flex_none().p(8).rounded(6).bg(t.raised).text_size(11).text_color(t.foreground).child(this.diffPreview))))
+            .when(Boolean(this.diffPreview), (x) => x
+              .when(this.diffPreview.length > DIFF_SHOWN, (y) => y.child(cutNote()))
+              .child(div().flex_none().p(8).rounded(6).bg(t.raised).text_size(11).text_color(t.foreground).child(this.diffPreview.slice(0, DIFF_SHOWN)))
+              .when(this.diffPreview.length > DIFF_SHOWN, (y) => y.child(cutNote()))))
           .when(this.subTab === "ci", (e) => e
             .child(div().flex_none().text_size(11.5).text_color(t.muted).child(`CI / Pipeline 检查 (${it.checks?.length ?? 0})`))
             .children((it.checks ?? []).length === 0
@@ -1618,12 +1655,12 @@ export class ForgeController {
                 }, cx, { reloadList: true });
               }, { noNotify: true })))
             .when(Boolean(it.url), (e) => e.child(actBtn(`fg-web-${it.key}`, "浏览器打开", (cx2) => cx2.open_url(it.url))))
-            .child(actBtn(`fg-ag-rev-${it.key}`, "🤖 交 Agent Review", (cx) => this.runAction(ctx, "发送给 Agent", () => forge.sendItemToActiveAgent(it, { intent: "review", repoPath: itemRepo }), cx), { noNotify: true }))
-            .when(it.ciState === "fail", (e) => e.child(actBtn(`fg-ag-ci-${it.key}`, "🤖 交 Agent 修 CI", (cx) => this.runAction(ctx, "发送 CI 修复给 Agent", () => forge.sendItemToActiveAgent(it, { intent: "fix-ci", repoPath: itemRepo }), cx), { danger: true, noNotify: true })))))
+            .child(actBtn(`fg-ag-rev-${it.key}`, "🤖 交 Agent Review", (cx) => this.sendToAgent(ctx, it, itemRepo, "review", cx), { noNotify: true }))
+            .when(it.ciState === "fail", (e) => e.child(actBtn(`fg-ag-ci-${it.key}`, "🤖 交 Agent 修 CI", (cx) => this.sendToAgent(ctx, it, itemRepo, "fix-ci", cx), { danger: true, noNotify: true })))))
         // Sub-tabs bar
         .child(h_flex().flex_none().px(10).py(5).gap(4).border_b(1).border_color(t.border)
           .child(pill(`fg-sub-ov`, "概览与讨论", this.subTab === "overview", () => { this.subTab = "overview"; this.detailScroll?.scroll_to_item?.(0); }, it.discussions?.length ?? 0))
-          .child(pill(`fg-sub-fl`, "变更文件", this.subTab === "files", () => { this.subTab = "files"; this.detailScroll?.scroll_to_item?.(0); }, it.files?.length || it.changedFiles || 0))
+          .child(pill(`fg-sub-fl`, "变更文件", this.subTab === "files", () => { this.subTab = "files"; this.detailScroll?.scroll_to_item?.(0); }, fileCount))
           .child(pill(`fg-sub-ci`, "CI / Pipelines", this.subTab === "ci", () => { this.subTab = "ci"; this.detailScroll?.scroll_to_item?.(0); }, it.checks?.length ?? 0))
           .child(pill(`fg-sub-cm`, "Commits", this.subTab === "commits", () => { this.subTab = "commits"; this.detailScroll?.scroll_to_item?.(0); }, it.commits?.length ?? 0)))
         .child(bodyScroll)
@@ -1647,7 +1684,23 @@ export class ForgeController {
                 this.runAction(ctx, "合并", async () => {
                   await forge.mergeItem(this.provider, it.number, { method: this.mergeMethod, deleteBranch: this.mergeDeleteBranch }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
                 }, cx, { reloadList: true, refreshGit: true });
-              }, { accent: true, noNotify: true }))))));
+              }, { accent: true, noNotify: true }))))))
+        // Which agent gets it, when several work in this repository
+        .when(this.agentPick?.item.key === it.key, (e) => e.child(div().id(`fg-ap-overlay-${this.provider}`).absolute().inset_0().flex().items_center().justify_center().bg("#00000030")
+          .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.agentPick = null; cx.notify(); })
+          .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+          .child(v_flex().id(`fg-ap-card-${this.provider}`).w(380).max_w("96%").p(14).gap(6).rounded(10).bg(t.popover).border_1().border_color(tint(t.accent, "66")).shadow_md()
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+            .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(`把 ${it.refLabel} 发给哪个 Agent？`))
+            .children(this.agentPick.found.slice(0, 8).map((a, idx) =>
+              h_flex().id(`fg-ap-${idx}`).h(28).px(8).gap(7).items_center().rounded(6).bg(t.raised).cursor_pointer().text_size(11.5).hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => { cx.stop_propagation(); const { intent } = this.agentPick; this.agentPick = null; this.sendToAgent(ctx, it, itemRepo, intent, cx, a); })
+                .child(div().flex_none().w(6).h(6).rounded(3).bg(a.blocked ? t.ansi1 : a.ready ? t.ansi2 : t.blocked))
+                .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(a.title))
+                .child(div().flex_none().max_w(170).truncate().text_size(10.5).text_color(t.muted).child([a.spaceName, pathBase(a.cwd)].filter(Boolean).join(" · ")))
+                .child(div().flex_none().text_size(10.5).text_color(a.blocked ? t.ansi1 : t.dim).child(a.blocked ? "等确认" : a.ready ? "空闲" : "工作中"))))
+            .child(h_flex().justify_end().child(actBtn(`fg-ap-no`, "取消", () => { this.agentPick = null; }))))));
     }
 
     return isWide
