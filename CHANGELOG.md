@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **不会误杀别的程序**: After a crash, the scheduler no longer ends an unrelated program that got its old process number.
 - **定时任务能正常结束和停止**: A task ends when its command does, even if it leaves a helper running, and `停止` ends everything it started.
 - **试跑一次性任务不再取消它**: Running a one-time task early no longer cancels its real run, and a finished one runs again when you give it a new time.
 - **错过的定时任务会补跑**: A task missed while the scheduler was off now runs once when it is back, within its grace time.

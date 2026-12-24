@@ -764,21 +764,35 @@ async function probeSchedHealth(st) {
   return false;
 }
 
-async function hasLiveSibling(stateFile) {
-  let stalePid = 0;
+/** Is this the pid of a daemon on these files? After a crash the number in the state file may be any program's. */
+function isDaemon(pid, stateFile, dataRoot) {
+  const r = process.platform === "win32"
+    ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`], { encoding: "utf8", windowsHide: true, timeout: 4000 })
+    : spawnSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 4000, env: { ...process.env, LC_ALL: "en_US.UTF-8" } }); // in the C locale it garbles a path in Chinese
+  return String(r.stdout || "").replaceAll('"', "").includes(`scheduler-daemon.mjs ${stateFile} ${dataRoot}`);
+}
+
+async function hasLiveSibling(stateFile, dataRoot) {
+  let pid = 0;
   try {
     const st = JSON.parse(await fsp.readFile(stateFile, "utf8"));
     if (st?.v !== 1 || !st.pid || !st.port || !st.token || st.pid === process.pid) return false;
     process.kill(st.pid, 0);
-    stalePid = Number(st.pid) || 0;
+    pid = Number(st.pid) || 0;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (await probeSchedHealth(st).catch(() => false)) return true;
       if (attempt === 0) await new Promise((r) => setTimeout(r, 150));
     }
   } catch { return false; }
-  // Stale hung sibling holds live PID but fails health: terminate it cleanly so we never leak zombie daemons
-  if (stalePid && stalePid !== process.pid) {
-    try { process.kill(stalePid, "SIGTERM"); } catch {}
+  // It hangs, or is ending its tasks on its way out. Two at work would run each task twice, so wait until it is gone.
+  for (const sig of ["SIGTERM", "SIGKILL"]) {
+    if (!pid || !isDaemon(pid, stateFile, dataRoot)) return false;
+    try { process.kill(pid, sig); } catch { return false; }
+    try { fs.utimesSync(`${stateFile}.boot.lock`, new Date(), new Date()); } catch {} // after 8 s another daemon would take the lock
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      try { process.kill(pid, 0); } catch { return false; }
+    }
   }
   return false;
 }
@@ -831,7 +845,7 @@ async function boot(stateFile, dataRoot) {
   const releaseLock = acquireBootLock(stateFile);
   if (!releaseLock) process.exit(0);
   try {
-    if (await hasLiveSibling(stateFile)) { releaseLock(); process.exit(0); }
+    if (await hasLiveSibling(stateFile, dataRoot)) { releaseLock(); process.exit(0); }
     const d = await createSchedulerDaemon({ stateFile, dataRoot });
     releaseLock();
     process.on("SIGTERM", () => d.close(true));

@@ -1,11 +1,19 @@
 // Scheduled tasks run when they should, once, can be stopped, and touch no program that is not theirs.
 // The real daemon with real shell commands; only the clock is set where a test needs another time.
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createSchedulerDaemon } from "../overlay/mods/scheduler/scheduler-daemon.mjs";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+// The daemon looks for its login item in the home folder. It must not find the one of the person who runs the tests.
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "sched-home-"));
+process.env.HOME = process.env.USERPROFILE = HOME;
+after(() => fs.rmSync(HOME, { recursive: true, force: true }));
+const DAEMON = fileURLToPath(new URL("../overlay/mods/scheduler/scheduler-daemon.mjs", import.meta.url));
+const { createSchedulerDaemon } = await import("../overlay/mods/scheduler/scheduler-daemon.mjs");
 
 const NO_SH = process.platform === "win32" && "the commands are for sh";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -24,7 +32,7 @@ const daily = (...times) => ({ mode: "times", daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
 const once = (at) => ({ mode: "once", at });
 const never = once("2099-01-01 09:00");
 
-// One data folder. `open` starts a daemon in this process on it, as often as a test needs.
+// One data folder. `open` starts a daemon in this process on it, `boot` one as a program of its own, each as often as a test needs.
 function box(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-runs-"));
   const stateFile = path.join(dir, "daemon.json");
@@ -33,6 +41,12 @@ function box(t) {
     file: (name) => path.join(dir, name),
     text: (name) => { try { return fs.readFileSync(path.join(dir, name), "utf8"); } catch { return ""; } },
     async open() { b.daemon = await createSchedulerDaemon({ stateFile, dataRoot: dir, disableTick: true }); },
+    async boot() {
+      const child = spawn(process.execPath, [DAEMON, stateFile, dir], { stdio: "ignore" });
+      t.after(() => { child.kill("SIGKILL"); });
+      await until("the daemon answers or ends", async () => child.exitCode !== null || (JSON.parse(b.text("daemon.json") || "{}").pid === child.pid && b.req("/health").catch(() => null)));
+      return child;
+    },
     async req(ep, body) {
       const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
       const r = await fetch(`http://127.0.0.1:${st.port}${ep}`, { method: body ? "POST" : "GET", headers: { "x-sched-token": st.token }, body: body && JSON.stringify(body) });
@@ -193,4 +207,30 @@ test("SR4: a run is over when its command is, whatever it leaves running, and st
   await b.req("/jobs/stop", { id: checked });
   assert.equal((await run).status, "interrupted");
   assert.equal(b.text("after"), "");
+});
+
+test("SR5: a new daemon ends a hung one, and no other program that has its old pid", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  // The last daemon was cut off, and its pid now belongs to: any program, one that reads the same file, a daemon on other data.
+  const other = box(t);
+  const strangers = [spawn("sleep", ["60"]), spawn("tail", ["-F", b.file("daemon.json")]), await other.boot()];
+  t.after(() => { for (const p of strangers) p.kill("SIGKILL"); });
+  for (const p of strangers) {
+    fs.writeFileSync(b.stateFile, JSON.stringify({ v: 1, pid: p.pid, port: 1, host: "127.0.0.1", token: "old" }));
+    const daemon = await b.boot();
+    assert.equal(daemon.exitCode, null, "it starts");
+    await sleep(200);
+    assert.deepEqual([p.exitCode, p.signalCode], [null, null], `${p.spawnargs.join(" ")} is left alone`);
+    daemon.kill("SIGKILL");
+    await until("it is gone", () => daemon.signalCode);
+  }
+
+  const hung = await b.boot();
+  hung.kill("SIGSTOP");
+  const next = await b.boot();
+  assert.equal(next.exitCode, null);
+  assert.ok(hung.signalCode, "the hung one is gone before the new one works");
+  const second = await b.boot();
+  assert.equal(second.exitCode, 0, "one that answers is left to work");
+  assert.equal(next.exitCode, null);
 });
