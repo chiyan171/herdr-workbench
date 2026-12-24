@@ -1,5 +1,6 @@
 // A person's work is never lost without a question: finishing a merge from the Git panel,
-// loading a file that changed on disk, and the AI commit message.
+// loading a file that changed on disk, and the AI commit message. And what others wrote in a pull
+// request never runs in a person's shell.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -8,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 
-const W = globalThis.__noLossGit = { folder: null, overlays: [], shared: {}, exec: null };
+const W = globalThis.__noLossGit = { folder: null, overlays: [], shared: {}, exec: null, panes: [], notes: [] };
 
 // Runs the git a mod asks for, for real, in the folder it names. Nothing else is found: not an
 // agent's or a forge's program of whoever runs the tests.
@@ -58,9 +59,9 @@ const herdr = `
   const W = globalThis.__noLossGit, no = () => null;
   export const exec = (...a) => (W.exec ?? W.run)(...a), hc = async () => ({ code: 1, stdout: "", stderr: "" });
   export const spaces = () => (W.folder ? [{ id: "s1", active: true, folder: W.folder, machine: null, tabs: [{ id: "t1", active: true }] }] : []);
-  export const panes = () => [], terminals = panes, machines = () => [], focused = () => ({ tab: "t1" }), layout = () => ({}), keys = () => [];
+  export const panes = () => W.panes, terminals = () => [], machines = () => [], focused = () => ({ tab: "t1" }), layout = () => ({}), keys = () => [];
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
-  export const openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = no, run = no, notify = no, nextCommand = () => new Promise(() => {}), watchFolder = nextCommand;
+  export const openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = no, run = no, notify = (n) => { W.notes.push(n); }, nextCommand = () => new Promise(() => {}), watchFolder = nextCommand;
   export const props = () => ({}), settings = () => ({}), checking = () => false;
   export const theme = () => W.theme;
   export const home = () => W.home, appHome = () => W.home, window = () => ({ active: true, visible: true, platform: process.platform === "win32" ? "windows" : "macos" });
@@ -445,4 +446,51 @@ test("NLG9: a typed pull request and a comment stay until they are sent", async 
     assert.match(sent.at(-1), /first/);
     assert.equal(f.commentInput.value(), "second, typed while the first was sent");
   } finally { W.exec = null; }
+});
+
+test("NLG10: a pull request goes to an agent, never into a shell, and the person is told when nothing was sent", async () => {
+  const r = repo();
+  r.git("remote", "add", "origin", "https://github.com/o/r.git");
+  const p = await panel(r.root), f = p.ghForge;
+  const ctx = { root: r.root, on: null, branch: "main", remotes: p.forgeRemotes, onGitChanged() {} };
+  const shell = (terminal, tab) => ({ terminal, tab, status: null, program: { key: "shell", shell: true, agent: false } });
+  const agent = (terminal, tab, status) => ({ terminal, tab, title: "Claude Code", status, program: { key: "claude", shell: false, agent: true } });
+  // `hc send` as Herdr has it: with --if it types only while the program reports that status. A shell reports none.
+  let real, typed;
+  W.exec = async (cmd, args, opts) => {
+    const at = args.indexOf("send");
+    if (at < 0 || !args.includes("hc-send")) return cmd === "git" ? W.run(cmd, args, opts) : { code: 0, stdout: "[]", stderr: "" };
+    const rest = args.slice(at + 1), flag = rest.indexOf("--if");
+    const only = flag < 0 ? null : rest.splice(flag, 2)[1];
+    const status = real[rest[0]];
+    if (only && status !== only) return { code: 1, stdout: "", stderr: JSON.stringify({ error: { hint: "nothing was typed", kind: "status_mismatch", message: `${rest[0]} is ${status ?? "silent"}, not ${only}` } }) };
+    typed.push(rest);
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  try {
+    f.render(W.theme, ctx, true, cx); await settle(); // the list is read first: it is empty
+    f.items = [{ key: "github:7", provider: "github", number: 7, refLabel: "#7", title: "Fix $(touch pwned)", state: "open", ciState: "fail", author: "a", repo: "o/r", sourceBranch: "x", targetBranch: "main", updatedAt: "2026-01-01T00:00:00Z" }];
+    f.selectedKey = "github:7"; f.detail = { ...f.items[0], body: "", files: [], discussions: [] };
+    for (const button of ["fg-ag-rev-github:7", "fg-ag-ci-github:7"]) {
+      for (const [what, panes, now, to] of [
+        ["only a shell in this space", [shell("s1", "t1")], {}, null],
+        ["only a shell in another space", [shell("s2", "t9")], {}, null],
+        ["an agent that has just quit, still listed as one", [agent("a1", "t1", "done")], { a1: null }, null],
+        ["the same, listed as working", [agent("a1", "t1", "working")], { a1: null }, null],
+        ["an agent beside the shell", [shell("s1", "t1"), agent("a1", "t1", "idle")], { a1: "idle" }, "a1"],
+        ["an agent whose answer was not read yet", [agent("a1", "t1", "done")], { a1: "idle" }, "a1"],
+        ["an agent at work", [agent("a1", "t1", "working")], { a1: "working" }, "a1"],
+      ]) {
+        W.panes = panes; real = now; typed = []; W.notes = [];
+        await click(f.render(W.theme, ctx, true, cx), button);
+        assert.deepEqual(typed.map(([terminal]) => terminal), to ? [to] : [], `${button}, ${what}`);
+        assert.equal(W.notes.length, 1, what);
+        if (to) { assert.match(typed[0][1], /#7 \(Fix \$\(touch pwned\)\)/); assert.match(W.notes[0].title, /成功/); continue; }
+        assert.equal(W.notes[0].level, "error", what);
+        assert.match(W.notes[0].body, /没有发送.*请先.*(Agent|它)/, `${what}: says what to do`);
+        assert.ok(W.notes[0].body.length <= 30, "the toast cuts it off after one line");
+        assert.doesNotMatch(W.notes[0].body, /[{}]/, "in words");
+      }
+    }
+  } finally { W.exec = null; W.panes = []; }
 });

@@ -55,4 +55,4 @@ git -C $D remote add origin https://github.com/o/r.git
 - The mod looks for `gh` in `/opt/homebrew/bin`, `/usr/local/bin`, `$H/.local/bin` and `$H/.cargo/bin` before the path. A real one in the first two wins over the stub: check `$W/forge.log` before you trust a screen, and never go on without a line in it.
 - The list is cached on disk for a while in `forge-cache.json`. Delete it before you change what the stub answers.
 - The first seconds show `正在加载 PR 列表…`, also when the CLI fails at once.
-- `🤖 交 Agent Review` types into a terminal of the test window. With no agent open it uses a plain shell, which runs what it is given.
+- `🤖 交 Agent Review` types into the first agent of the space, or else of another space. With only shells open it types nothing, and the toast says to open an agent first.
