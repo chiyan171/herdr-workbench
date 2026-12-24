@@ -37,7 +37,7 @@ Preconditions:
 - **A port of the machine.** `node $V hc send box/t1 'node dev.mjs'` with a server on 5173, `node $V do spaces-sidebar.dev-servers`, `node $V key enter`, `node $V shot x` (the screen draws only when asked). A tab `box:5173` opens and the server logs `GET /`. `node $V hc ls` shows the terminal `tunnel-5173-…`; `ps -axo command= | grep 'ssh -N -T -L'` shows the ssh. The box is this Mac, so the port here gets another number.
   - Opening it again adds no second tunnel. `tab.close` ends it, `node $V restart` too: the tab is still there and says the tunnel is closed, and `node $V do web-viewer.reload` connects again.
   - `bash $X cut`: the tab hides the page and says so. `kill -STOP` the `tunnel.mjs` for 23 s, then `-CONT`: it takes this for a sleep and ends.
-  - A click on `http://localhost:5173` in the machine's terminal is **Not driven yet**: it needs an unlocked screen. `tests/dev-servers.property.test.mjs` calls its handler.
+  - A click on `http://localhost:5173` in the machine's terminal is **Not driven yet**: a click with cmd needs the test window in front of the person's. The Space's right-click menu, the drop (`sshbox.sh cut`) and 重新连接 (after `restore`) are driven. `tests/dev-servers.property.test.mjs` calls its handler.
 - **Right-click rename, delete, download.** **Not driven yet**: they need an unlocked screen.
 - **Finish.** `node $V down`, then `bash $X down`.
 
