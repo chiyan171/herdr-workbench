@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **多行 Prompt 不会自己执行**: A prompt of several lines goes only into a terminal that won't run it line by line. Elsewhere it is copied, and the panel says so.
 - **Prompt 填入你刚用的终端**: `填入终端` goes to the terminal you last used, also in a split, and the panel names it first.
 - **手写的快捷操作不再被清空**: A quick-actions.json that can't be read is kept, and the panel says why, where it is and how to go on.
 - **RTF 预览不再丢字**: RTF previews keep accents, Chinese and other scripts, and paragraphs.

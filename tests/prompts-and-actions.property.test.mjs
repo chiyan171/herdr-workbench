@@ -59,6 +59,12 @@ fs.cpSync(fileURLToPath(new URL("../overlay/mods/prompt-manager", import.meta.ur
 after(() => { hooks.deregister(); fs.rmSync(appHome, { recursive: true, force: true }); });
 
 globalThis[Symbol.for("herdr.nodeBin.v1")] = process.execPath;
+// A stand-in for hc: draws a terminal as `hc attach --observe` does (recorded from zsh and bash 3.2), then waits like it.
+globalThis[Symbol.for("herdr.toolBins.v1")] = new Map([["hc", `${appHome}/hc`]]);
+const NO_SH = process.platform === "win32" && "the stand-in for hc is a shell script";
+const MODES = "\x18\x1b[!p\x1b[?2026l\x1b[?1004h\x1b[?2004l\x1b[?1l\x1b[?1049l\x1b[H\x1b[2J";
+const DRAWN = { zsh: `${MODES}\x1b[?2004h\x1b[3g\x1b[H% `, bash: `${MODES}\x1b[3g\x1b[Hbash-3.2$ `, "Claude Code": `${MODES}\x1b[?1004h\x1b[?2004h\x1b[H> `, sleep: `${MODES}\x1b[H% sleep 60` };
+fs.writeFileSync(`${appHome}/hc`, `#!/bin/sh\n[ "$1 $2" = "attach --observe" ] && cat "${appHome}/drawn-$3" || exit 3\nexec sleep 30\n`, { mode: 0o755 });
 
 const localStore = {};
 globalThis.localStorage = { getItem: (k) => localStore[k] ?? null, setItem: (k, v) => { localStore[k] = String(v); }, removeItem: (k) => { delete localStore[k]; } };
@@ -233,6 +239,7 @@ async function promptPanel(tabs, { last = null, prompts = { "P-01": "echo one" }
     if (name === "pane.focus") { const p = S.panes.find((x) => x.pane === args.pane); if (p) focus(p); }
     if (name === "terminal.paste") S.pasted.push([S.focused.terminal, S.clipboard]);
   };
+  for (const p of S.panes) if (DRAWN[p.program?.name]) fs.writeFileSync(`${appHome}/drawn-${p.terminal}`, DRAWN[p.program.name]);
   S.close = (id) => { S.panes = S.panes.filter((x) => x.terminal !== id); };
   if (last) S.shared["quick-actions.target"] = { terminal: last, space: "sp", tab: S.panes.find((x) => x.terminal === last)?.tab };
   focus(dock ? S.panes.find((x) => x.terminal === last) : S.panes.at(-1));
@@ -293,4 +300,24 @@ test("Prompts: a closed terminal gets nothing, and the panel says so or names th
   assert.match(ui.target(), /只复制到剪贴板/);
   await ui.fill();
   assert.deepEqual(S.pasted, []);
+});
+
+const LINES = "echo one\necho two\necho three";
+
+test("Prompts: several lines are put in only where they can't run, else they wait on the clipboard", { skip: NO_SH }, async () => {
+  for (const [program, takes] of [["zsh", true], ["Claude Code", true], ["bash", false], ["sleep", false], ["unknown to hc", false]]) {
+    const ui = await promptPanel({ one: [terminal("t1", "one", program)] }, { last: "t1", prompts: { "P-01": "echo one", "P-02": LINES, "P-03": "echo one\recho two" } });
+    for (const [id, text] of [["P-02", LINES], ["P-03", "echo one\recho two"]]) {
+      S.pasted = [];
+      S.clipboard = null;
+      const note = await ui.fill(id);
+      assert.deepEqual(S.pasted, takes ? [["t1", text]] : [], `${program}: ${JSON.stringify(text)}`);
+      assert.equal(S.clipboard, text, `${program}: the text is as it was written`);
+      assert.match(note.title, takes ? /^已填入/ : /没有填入，已复制到剪贴板/);
+      if (!takes) assert.equal(S.focused.tab, "prompts", "the person stays where they were");
+    }
+    await ui.fill("P-01");
+    assert.deepEqual(S.pasted.at(-1), ["t1", "echo one"], `${program}: one line runs nowhere`);
+    fs.rmSync(`${appHome}/drawn-t1`, { force: true });
+  }
 });

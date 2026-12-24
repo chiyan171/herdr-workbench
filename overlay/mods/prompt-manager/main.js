@@ -17,7 +17,7 @@ import {
   renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
 } from "./core.js";
 import { formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
-import { findNodeBin } from "./platform-runtime.js";
+import { findNodeBin, findToolBin } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
@@ -711,6 +711,10 @@ export default class PromptManager extends View {
     }
 
     cx.spawn(async (cx) => {
+      if (/\p{Cc}/u.test(text) && !(await this.takesLines(target.terminal))) {
+        notify({ title: "没有填入，已复制到剪贴板", body: "这个终端会直接执行多行内容，请换到 Agent", level: "warning", timeout: 6000 });
+        return;
+      }
       if (target.tab !== focused()?.tab) {
         run("tab.select", { id: target.tab });
         await cx.sleep(80);
@@ -720,12 +724,22 @@ export default class PromptManager extends View {
       // terminal.paste goes to whatever has the focus, and the chosen terminal may be gone by now.
       const at = focused();
       if (at?.pane !== target.pane || (at.shown || at.terminal) !== target.terminal) {
-        notify({ title: "没有填入，已复制到剪贴板", body: `${target.where} 已经关闭或被换掉，请选好终端再填入。`, level: "warning", timeout: 4000 });
+        notify({ title: "没有填入，已复制到剪贴板", body: "原来的终端已经关闭，请选好终端再填入", level: "warning", timeout: 4000 });
         return;
       }
       run("terminal.paste");
       notify({ title: `已填入 ${target.where}`, body: `${p.title}（未自动回车，可继续补充后发送）`, level: "success", timeout: 2400 });
     });
+  }
+
+  /** False when a newline in a paste would be Enter in this terminal, or when that can't be told. */
+  async takesLines(terminal) {
+    try {
+      const node = await findNode();
+      const hc = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "hc";
+      const r = await exec(node, ["--no-warnings", `${appHome()}/mods/prompt-manager/paste-mode.mjs`, hc, terminal], { timeout: 8000 });
+      return r.stdout === "1";
+    } catch { return false; }
   }
 
   /** Where a prompt goes, with `where` for the person: the terminal in use, else the last used one of the shown tab, else of the space. */
