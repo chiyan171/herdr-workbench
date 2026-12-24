@@ -420,11 +420,11 @@ export function exportMarkdownFile(store, outPath = null) {
 }
 
 function parseCliArgs(argv) {
-  const args = { cmd: argv[0] || "load", store: DEFAULT_STORE_PATH, out: null, inFile: null, mode: null, expectedRev: null };
+  const args = { cmd: argv[0] || "load", store: DEFAULT_STORE_PATH, out: null, inFile: null, inFiles: [], mode: null, expectedRev: null };
   for (let i = 1; i < argv.length; i++) {
     if (argv[i] === "--store" && argv[i + 1]) args.store = argv[++i];
     else if (argv[i] === "--out" && argv[i + 1]) args.out = argv[++i];
-    else if (argv[i] === "--in" && argv[i + 1]) args.inFile = argv[++i];
+    else if (argv[i] === "--in" && argv[i + 1]) args.inFiles.push(args.inFile = argv[++i]);
     else if (argv[i] === "--mode" && argv[i + 1]) args.mode = argv[++i];
     else if (argv[i] === "--expected-rev" && argv[i + 1] != null) {
       const n = Number(argv[++i]);
@@ -444,10 +444,11 @@ async function main() {
   if (args.cmd === "save") {
     let raw = "";
     try {
-      raw = args.inFile ? fs.readFileSync(args.inFile, "utf8") : fs.readFileSync(0, "utf8");
+      // The panel sends a large library in parts.
+      raw = args.inFile ? args.inFiles.map((f) => fs.readFileSync(f, "utf8")).join("") : fs.readFileSync(0, "utf8");
     } finally {
-      if (args.inFile) {
-        try { fs.unlinkSync(args.inFile); } catch {}
+      for (const f of args.inFiles) {
+        try { fs.unlinkSync(f); } catch {}
       }
     }
     let parsed;

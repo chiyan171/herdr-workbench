@@ -55,7 +55,7 @@ const herdr = `
   export const notify = (n) => { S.notes.push(n); }, run = (...a) => { S.runs.push(a); };
   export const openOverlay = (o) => { S.opened.push(o); }, closeOverlay = (id) => { S.closed.push(id); };
   export const nextCommand = () => new Promise(() => {}), knownAgents = async () => [], pickFiles = async () => [], pickFolder = async () => null, watchFolder = none;
-  export const readTextFile = async (p) => S.files[p] ?? null, writeTextFile = async (p, t) => { if (S.diskFull) throw new Error("disk full"); S.files[p] = t; };
+  export const readTextFile = async (p) => S.files[p] ?? null, writeTextFile = async (p, t) => { if (S.diskFull) throw new Error("disk full"); if (new TextEncoder().encode(t).length > 1 << 20) throw new Error("Text file exceeds 1 MiB"); S.files[p] = t; };
   export const exec = (cmd, args) => S.exec(cmd, args ?? []), hc = async () => ({ code: 1, stdout: "", stderr: "" });`;
 const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
 const hooks = registerHooks({ resolve: (spec, ctx, next) =>
@@ -545,8 +545,7 @@ function realStore(data) {
   S.exec = async (cmd, args) => {
     if (cmd === "osascript") return { code: 0, stdout: S.pick, stderr: "" };
     if (!args[1]?.endsWith("store.mjs")) return { code: 0, stdout: "/usr/local/bin/node", stderr: "" };
-    const sent = args[args.indexOf("--in") + 1];
-    if (S.files[sent] != null) fs.writeFileSync(sent, S.files[sent]);
+    for (const sent of args.filter((_, i) => args[i - 1] === "--in")) if (S.files[sent] != null) fs.writeFileSync(sent, S.files[sent]);
     return { code: 0, stdout: execFileSync(process.execPath, ["--no-warnings", script, ...args.slice(2)], { encoding: "utf8", maxBuffer: 1 << 28 }), stderr: "" };
   };
   return () => JSON.parse(fs.readFileSync(file, "utf8"));
@@ -588,6 +587,51 @@ for (const type of ["json", "md"]) test(`Prompts: importing someone's ${type} fi
   const old = saved().trash.find((p) => p.title === "My checklist");
   await ui.rowEnd("pm-vlist", old.id);
   assert.deepEqual(["My checklist", "Their helper"].map((t) => saved().prompts.find((p) => p.title === t)?.prompt), ["MY LIST TEXT", "body of P-84"], "restored, it is beside theirs");
+});
+
+test("Prompts: a delete of any size fits in 回收站, pushes nothing out of it, and undo takes back only that delete", async () => {
+  // More than writeTextFile takes at once, in characters that must not be cut in half.
+  const many = Array.from({ length: 260 }, (_, i) => prompt(`P-${100 + i}`, `Mine ${i}`, { prompt: `${i} ${"👍中".repeat(800)}` }));
+  const older = [prompt("P-01", "Deleted last month"), prompt("P-100", "An older text of Mine 0")];
+  const saved = realStore({ prompts: many, trash: older });
+  const texts = (list) => list.map((p) => `${p.id} ${p.title} ${p.prompt}`).sort();
+  let ui = await open("prompt-manager", { props: { standalone: true } });
+  const deleteAll = async () => {
+    await ui.click("pm-batch");
+    await ui.choose("全选");
+    await ui.choose("删除 (260)");
+    assert.ok(ui.shows("移入回收站（可撤销）"));
+    await ui.choose("确认删除 260 条？");
+    await ui.choose("完成");
+  };
+  await deleteAll();
+  assert.equal(saved().prompts.length, 0);
+  assert.equal(saved().trash.length, 262);
+  assert.deepEqual(texts(saved().trash), texts([...older, ...many]));
+  await ui.click("pm-undo-run");
+  assert.deepEqual([texts(saved().prompts), texts(saved().trash)], [texts(many), texts(older)]);
+
+  // Long after the undo bar: the list shows them all, also the ones that the old limit dropped first.
+  await deleteAll();
+  await ui.close();
+  Object.assign(globalThis.__herdrPromptManagerCache, { store: null, loaded: false });
+  ui = await open("prompt-manager", { props: { standalone: true } });
+  await ui.click("pm-sc-trash");
+  assert.ok(["回收站 261/261", "Deleted last month", "Mine 0", "Mine 259"].every(ui.shows));
+  await ui.rowEnd("pm-vlist", "P-100");
+  await ui.rowEnd("pm-vlist", "P-01");
+  assert.deepEqual(saved().prompts.map((p) => p.title), ["Deleted last month", "Mine 0"]);
+  assert.ok(ui.shows("An older text of Mine 0"));
+
+  // An import that replaces more than that keeps every old text too.
+  realStore({ prompts: many });
+  S.pick = path.join(appHome, "friend.json");
+  fs.writeFileSync(S.pick, JSON.stringify({ prompts: many.map((p) => ({ ...p, prompt: "theirs" })) }));
+  Object.assign(globalThis.__herdrPromptManagerCache, { store: null, loaded: false });
+  ui = await open("prompt-manager", { props: { standalone: true } });
+  await ui.choose("↑ 导入");
+  assert.deepEqual(saved().trash.map((p) => p.prompt).sort(), many.map((p) => p.prompt).sort());
+  assert.deepEqual(fs.readdirSync(path.join(appHome, "data/prompt-manager")).filter((f) => f.startsWith(".save")), [], "the parts of a save are cleaned up");
 });
 
 test("Enter cancels in a dialog for what can't be undone, and goes on in the others", async () => {

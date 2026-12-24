@@ -545,7 +545,7 @@ export function normalizeStore(raw) {
     revision,
     categories: [...catMap.values()],
     prompts,
-    trash: trash.length > 200 ? trash.slice(-200) : trash,
+    trash,
     nextPromptNum,
     nextPrincipleNum,
     updatedAt: String(src.updatedAt ?? new Date().toISOString()),
@@ -1240,7 +1240,7 @@ export function mergeImportedStore(currentStore, incomingStore, { mode = "merge"
       revision: cur.revision,
       categories: [...catMap.values()],
       prompts: [...byId.values()],
-      trash: trashList.length > 200 ? trashList.slice(-200) : trashList,
+      trash: trashList,
       nextPromptNum,
       nextPrincipleNum,
       updatedAt: new Date().toISOString(),
@@ -1870,11 +1870,20 @@ export function toggleBatchKey(set, id) {
 // and wide 3-pane sidebar (concise top scopes + scenario categories).
 // Eliminates redundant `全部` vs `全部分类`, drops `已置顶`/`思维心法` tabs, and progressively
 // reveals `已归档` only when archived items exist (or archived view is active).
-/** The deleted prompts that match, the last one deleted first. Of two with one number, the newer. */
+/**
+ * The deleted prompts that match, the last one deleted first. Of two with one number, the newer.
+ * They are not prepared: this runs in a draw, and the engine stops a draw that prepares a few hundred.
+ */
 export function listTrash(store, query = "") {
-  const prepared = preparePrompts({ ...store, prompts: [...store.trash].reverse().map((p) => ({ ...p, archived: false })) });
-  const hits = new Set(buildPromptPlan(prepared, { scope: "all", categoryId: "__ALL__", query }).items.map((p) => p.id));
-  return prepared.items.filter((p) => hits.has(p.id));
+  const seen = new Set();
+  const list = [...store.trash].reverse().filter((p) => !seen.has(p.id) && seen.add(p.id));
+  if (!query.trim()) return list;
+  const hits = new Set(buildPromptPlan(prepareTrash(store, list), { scope: "all", categoryId: "__ALL__", query }).items.map((p) => p.id));
+  return list.filter((p) => hits.has(p.id));
+}
+
+export function prepareTrash(store, list) {
+  return preparePrompts({ categories: store.categories, prompts: list.map((p) => ({ ...p, archived: false })) });
 }
 
 export function buildPromptNavModel({

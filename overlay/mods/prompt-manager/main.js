@@ -12,7 +12,7 @@ import {
   appHome, checking, exec, focused, home, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, window as app, writeTextFile,
 } from "herdr";
 import {
-  applyPromptUsageBump, buildPromptNavModel, buildPromptPlan, computePromptLayout, extractVariables, findPromptMatchSnippet, inferLang, isRowMenuBadgeHit, listTrash,
+  applyPromptUsageBump, buildPromptNavModel, buildPromptPlan, computePromptLayout, extractVariables, findPromptMatchSnippet, inferLang, isRowMenuBadgeHit, listTrash, prepareTrash,
   mergeUndoState, nextPromptId, normalizePrompt, normalizeStore, preparePrompts, promptBodyMarkdown,
   renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
 } from "./core.js";
@@ -395,16 +395,16 @@ export default class PromptManager extends View {
       if (this.saveEpoch !== epoch) return { ok: false, superseded: true };
       const node = await findNode();
       if (!node) return { ok: false, error: "未找到 Node.js 运行时" };
-      let tmpPath = `${appHome()}/data/prompt-manager/.save-${Date.now()}-${seq}.tmp`;
-      try {
-        await writeTextFile(tmpPath, payload, null);
-      } catch {
-        tmpPath = `/tmp/herdr-pm-save-${Date.now()}-${seq}.tmp`;
-        await writeTextFile(tmpPath, payload, null);
-      }
+      const parts = payload.match(/[^]{1,250000}/gu); // writeTextFile takes 1 MiB at most, a character has up to 4 bytes
+      const writeParts = async (base) => {
+        const files = parts.map((_, i) => `${base}-${Date.now()}-${seq}-${i}.tmp`);
+        for (let i = 0; i < files.length; i++) await writeTextFile(files[i], parts[i], null);
+        return files;
+      };
+      const files = await writeParts(`${appHome()}/data/prompt-manager/.save`).catch(() => writeParts("/tmp/herdr-pm-save"));
       // Bind expectedRev strictly to this payload's baseRev or the previous successful receipt in the SAME saveEpoch chain!
       const expectedRev = (this.queueChainEpoch === epoch && this.queueChainRev !== null) ? this.queueChainRev : baseRev;
-      const r = await exec(node, ["--no-warnings", storeScriptPath(), "save", "--store", storeJsonPath(), "--in", tmpPath, "--expected-rev", String(expectedRev)], {
+      const r = await exec(node, ["--no-warnings", storeScriptPath(), "save", "--store", storeJsonPath(), ...files.flatMap((f) => ["--in", f]), "--expected-rev", String(expectedRev)], {
         timeout: 8000,
       }).catch((e) => ({ code: 1, stderr: String(e) }));
       if (r.code !== 0) return { ok: false, error: r.stderr || `exit ${r.code}` };
@@ -963,7 +963,7 @@ export default class PromptManager extends View {
     if (!snapshots.length) return;
 
     this.store.prompts = this.store.prompts.filter((x) => !ids.has(x.id));
-    this.store.trash = [...(this.store.trash || []), ...snapshots].slice(-200);
+    this.store.trash = [...(this.store.trash || []), ...snapshots];
     this.activeMenuId = null;
     this.armedDelete = null;
     for (const id of ids) this.selectedIds.delete(id);
@@ -1006,7 +1006,9 @@ export default class PromptManager extends View {
       const existing = new Set(this.store.prompts.map((x) => x.id));
       const toAdd = u.items.filter((x) => !existing.has(x.id));
       this.store.prompts = [...toAdd, ...this.store.prompts];
-      this.store.trash = (this.store.trash || []).filter((x) => !ids.has(x.id));
+      // Of two with one number the last one is what this delete put there. The older one stays.
+      const back = new Set(toAdd.map((x) => x.id));
+      this.store.trash = [...(this.store.trash || [])].reverse().filter((x) => !back.delete(x.id)).reverse();
       if (ids.has(this.deletedDraft?.ed.id)) {
         this.reopenDraft(this.deletedDraft, cx);
         this.deletedDraft = null;
@@ -1641,11 +1643,8 @@ export default class PromptManager extends View {
             })
             .child(div().absolute().inset_0()
               .child(v_virtual_list("pm-vlist", items.length, ROW_H, (i) => items[i].id, (range) => {
-                const out = [];
-                for (let i = range.start; i < Math.min(items.length, range.end); i++) {
-                  out.push(this.promptRow(t, items[i]));
-                }
-                return out;
+                const rows = items.slice(range.start, range.end);
+                return (this.scope === "trash" ? prepareTrash(this.store, rows).items : rows).map((p) => this.promptRow(t, p));
               }).track_scroll(this.scroll).size_full()
                 .on_item_click((id, cx) => {
                   if (Date.now() < (this.overlayClickGuardUntil || 0)) return;
