@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -214,6 +215,11 @@ test("SC5: real scheduler-daemon e2e auth, 400 validation, shell run, precheck s
   try {
     // 1. Auth enforcement
     assert.equal((await req("GET", "/health", null, "wrong")).status, 401);
+    // A web page that made its own name point here has the token of nobody, and would not get in with one either.
+    const rebound = await new Promise((resolve, reject) => {
+      http.get(`http://${daemon.host}/health`, { headers: { Host: "evil.example", "x-sched-token": daemon.token } }, resolve).on("error", reject);
+    });
+    assert.equal(rebound.resume().statusCode, 403);
     const health = await req("GET", "/health");
     assert.equal(health.status, 200);
     assert.equal(health.data.ok, true);
@@ -516,5 +522,30 @@ test("SC8: a task file that can't be used is kept and named by the daemon and sc
   } finally {
     daemon.close();
     fs.rmSync(app, { recursive: true, force: true });
+  }
+});
+
+// The form works the next runs out as it draws. Herdr ends a drawing that takes too long, and the form then no longer changes.
+test("SC20: the next runs are those of each minute looked at, found with few looks, also when the clock changes", (t) => {
+  const zone = process.env.TZ;
+  t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone; });
+  const week = [1, 2, 3, 4, 5], all = [0, ...week, 6];
+  const schedules = [
+    { mode: "times", times: ["09:00"], daysOfWeek: week }, { mode: "times", times: ["02:30", "23:59"], daysOfWeek: all }, { mode: "times", times: ["00:05"], daysOfWeek: all, daysOfMonth: [1, 29] },
+    { mode: "windows", windows: [{ start: "09:00", end: "11:30" }, { start: "13:30", end: "18:00" }], everyMinutes: 45, daysOfWeek: week }, { mode: "windows", windows: [{ start: "01:10", end: "03:40" }], everyMinutes: 200, extraTimes: ["20:30"], daysOfWeek: [0] },
+    { mode: "interval", everyMinutes: 7, daysOfWeek: all }, { mode: "interval", everyMinutes: 600, daysOfWeek: week },
+  ];
+  const Real = Date;
+  let looks = 0;
+  class Counted extends Real { constructor(...a) { super(...a); looks++; } }
+  for (process.env.TZ of ["Asia/Shanghai", "America/New_York", "Australia/Lord_Howe"]) for (const from of [new Date(2026, 2, 7, 22, 26), new Date(2026, 9, 31, 22, 26), new Date(2026, 3, 4, 22, 26)]) for (const schedule of schedules) {
+    const want = [];
+    for (let m = Math.floor(from / 60000) + 1; want.length < 5; m++) if (matchesSchedule(schedule, new Date(m * 60000))) want.push(m * 60000);
+    looks = 0;
+    globalThis.Date = Counted;
+    let runs;
+    try { runs = computeNextRuns(schedule, from.getTime(), 5); } finally { globalThis.Date = Real; }
+    assert.deepEqual(runs, want, JSON.stringify([process.env.TZ, from, schedule]));
+    assert.ok(looks < 1200, `${looks} looks for ${JSON.stringify(schedule)}`);
   }
 });

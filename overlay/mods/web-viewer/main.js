@@ -5,7 +5,7 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState } from "gpui-base";
 import {
-  appHome, checking, exec, focused, home, layout, nextCommand, notify, panes, props,
+  appHome, checking, exec, focused, home, layout, nextCommand, notify, panes, props, run,
   setShared, settings, shared, spaces, theme, window as app,
 } from "herdr";
 import { readFile, unlink } from "fs/promises";
@@ -14,10 +14,11 @@ import {
   resolveOwnPane, shouldResyncFromDaemonState, shouldRetryWebViewDaemonError,
   shouldShowLiveWebView, shouldSkipWebSync, webTabLabel,
 } from "./core.js";
+import { openTunnel, tunnelTo } from "./port-tunnel.js";
 import { resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
 // DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
-const HOST_VERSION = 2;
+const HOST_VERSION = 3;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -58,6 +59,8 @@ let bootPromise = null;
 let cachedDaemon = null;
 // Module-local pane ownership table (automatically wiped clean on mod hot-reload; never leaves stale dead tabIds!)
 const livePaneOwners = new Map();
+// The tabs that show a page through a tunnel, by their id: the last one to close ends it.
+const tunnelTabs = new Map();
 
 async function ensureDaemon(sleepFn, forceRefresh = false) {
   if ((app()?.platform ?? "macos") !== "macos") {
@@ -175,11 +178,14 @@ export default class WebViewer extends View {
     this.lastViewport = null;
     this.lastAppearance = "light";
     this.pendingSync = null;
+    this.tunnel = p.tunnel?.on ? p.tunnel : null;
+    this.tunnelOrigin = this.tunnel ? new URL(this.targetUrl).origin : "";
 
     this.urlInput = InputState.new({
       value: this.targetFile || this.targetUrl,
       placeholder: "输入网址或本地 HTML 路径，回车打开…",
     });
+    this.followTunnel();
     this.urlInput.on("submit", (_e, cx) => this.navigateFromInput(cx));
 
     if (checking()) return;
@@ -251,8 +257,41 @@ export default class WebViewer extends View {
     livePaneOwners.set(paneId, this.tabId);
   }
 
+  // A page that came through a tunnel is there only while the tunnel is: without it, another program here may answer at its
+  // address. True when the page has to be loaded from a new port.
+  followTunnel() {
+    if (!this.tunnel) return false;
+    if (!this.disposed) tunnelTabs.set(this.tabId, `${this.tunnel.on} ${this.tunnel.port}`);
+    const t = tunnelTo(this.tunnel), through = this.targetUrl.startsWith(`${this.tunnelOrigin}/`);
+    this.cut = through && !t;
+    const origin = t && this.tunnelOrigin.replace(/\d+$/, String(t.local));
+    if (!origin || origin === this.tunnelOrigin) return false;
+    if (through) {
+      this.targetUrl = origin + this.targetUrl.slice(this.tunnelOrigin.length);
+      this.urlInput.set_value?.(this.targetUrl);
+    }
+    this.tunnelOrigin = origin;
+    return through;
+  }
+
+  reconnect(cx) {
+    this.connecting = true;
+    this.cutWhy = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try { await openTunnel(this.tunnel); } catch (e) { this.cutWhy = e.message; }
+      this.connecting = false;
+      cx.notify();
+    });
+  }
+
   async close(cx) {
     this.disposed = true;
+    if (this.tunnel) {
+      const mine = tunnelTabs.get(this.tabId), t = tunnelTo(this.tunnel);
+      tunnelTabs.delete(this.tabId);
+      if (t && ![...tunnelTabs.values()].includes(mine)) run("terminal.kill", { terminal: t.address });
+    }
     this.pendingSync = null;
     this._pollTimer?.cancel?.();
     this.urlInput?.release?.();
@@ -304,7 +343,7 @@ export default class WebViewer extends View {
   }
 
   scheduleSync(cx, forceOpen = false, { allowBind = true } = {}) {
-    if (this.disposed || checking()) return;
+    if (this.disposed || checking() || (this.cut && !this.opened)) return;
     const { inActiveSpace, isActiveTab } = this.findOwnTab(allowBind);
     const rect = this.computeCurrentRect();
     const visible = shouldShowLiveWebView({
@@ -313,7 +352,7 @@ export default class WebViewer extends View {
       windowVisible: app()?.visible !== false,
       hasBlockingOverlay: Boolean(shared("herdr.modalOpen")),
       hasValidRect: Boolean(rect),
-      disposed: this.disposed,
+      disposed: this.disposed || this.cut,
     });
     const sig = rectSignature(rect, visible, this.tabId, this.lastAppearance);
     if (shouldSkipWebSync({
@@ -403,7 +442,7 @@ export default class WebViewer extends View {
       windowVisible: app()?.visible !== false,
       hasBlockingOverlay: Boolean(shared("herdr.modalOpen")),
       hasValidRect: Boolean(this.computeCurrentRect()),
-      disposed: this.disposed,
+      disposed: this.disposed || this.cut,
     });
     cx.spawn(async (cx) => {
       try {
@@ -460,6 +499,7 @@ export default class WebViewer extends View {
   }
 
   sendAction(action, cx, extra = {}) {
+    if (this.cut) { if (action === "reload" && !this.connecting) this.reconnect(cx); return; }
     cx.spawn(async (cx) => {
       try {
         let res;
@@ -482,6 +522,7 @@ export default class WebViewer extends View {
   }
 
   toggleAnnotate(cx) {
+    if (this.cut) return;
     cx.spawn(async (cx) => {
       try {
         try {
@@ -502,7 +543,7 @@ export default class WebViewer extends View {
 
   openExternal(cx) {
     const target = this.targetFile || this.targetUrl;
-    if (!target) return;
+    if (!target || this.cut) return;
     cx.spawn(async () => {
       const cmd = resolveExternalOpenCommand(target, shared("web.externalBrowser"), app()?.platform ?? "macos");
       await exec(cmd.command, cmd.args, { timeout: 5000 }).catch(() => null);
@@ -517,9 +558,10 @@ export default class WebViewer extends View {
     });
   }
 
-  render(_cx) {
+  render(cx) {
     const t = theme();
     this._renderedOnce = true;
+    if (this.followTunnel()) this.scheduleSync(cx, true);
     try {
       const vp = globalThis.window?.viewport_size?.();
       if (vp && vp.width > 0 && vp.height > 0) this.lastViewport = vp;
@@ -591,12 +633,16 @@ export default class WebViewer extends View {
             this.exactBounds = { x: b.x, y: b.y, width: b.width, height: b.height };
             this.scheduleSync(cx, false);
           })
-          .when(Boolean(this.error), (el) => el
+          .when(Boolean(this.cut), (el) => el
+            .child(div().w_full().max_w(520).px(16).text_center().text_size(12.5).font_medium().text_color(t.foreground).child(this.connecting ? `正在连接 ${this.tunnel.on}:${this.tunnel.port}…` : `到 ${this.tunnel.on}:${this.tunnel.port} 的隧道断开了，网页先隐藏。`))
+            .when(Boolean(this.cutWhy), (el) => el.child(div().w_full().max_w(520).px(16).text_center().text_size(12).text_color(t.blocked).child(this.cutWhy)))
+            .child(btn("wv-reconnect", "重新连接", (cx) => this.reconnect(cx), { accent: true, disabled: this.connecting })))
+          .when(Boolean(this.error) && !this.cut, (el) => el
             .child(div().w_full().max_w(520).px(16).text_center().text_size(12.5).font_medium().text_color(t.blocked).child(`原生 WebView 加载失败：${this.error}`))
             .child(h_flex().gap(8).flex_wrap().justify_center().px(12)
               .child(btn("wv-err-retry", "重试", (cx) => this.scheduleSync(cx, true)))
               .child(btn("wv-err-ext", "↗ 外部浏览器打开", (cx) => this.openExternal(cx), { accent: true }))))
-          .when(!this.error, (el) => el
+          .when(!this.error && !this.cut, (el) => el
             .child(div().text_size(12).text_color(t.dim).child(this.loading ? `正在以原生 120 FPS WebView 加载 ${this.title}…` : this.title)))
       );
   }

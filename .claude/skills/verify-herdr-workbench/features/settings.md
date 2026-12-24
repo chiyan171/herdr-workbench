@@ -25,7 +25,7 @@ Preconditions:
 - **Damaged app list.** `printf '{"apps":["vscode",' > $H/external-apps.json`, open it again, `node $V see "Invalid JSON"`. The file stays as it was. Remove it afterwards.
 - **Other sections.** **Not driven yet** (clicks): `node $V click "网页与 HTML"`, `node $V click "Quick Actions" --nth 1`, `node $V click "Agent Usage"`, with a `shot` after each.
 - **Guide for agents.** `HOME=$WBV_DIR/home node $H/mods/powertools-settings/agent-guide.mjs on $H` does what the switch does. Then in a terminal of the window, `hc templates` lists `reviewer` and `implementer`. `off` deletes the files, except those with changes of the person. The HOME matters: without it the files land in your own folders.
-- **Guide in the dialog.** **Not driven yet** (clicks): `node $V click "Agent 指南"`, then the switch. To see it without a click, change the default section `"apps"` to `"guide"` in the window's copy `$H/mods/powertools-settings/main.js`.
+- **Guide in the dialog.** Click `Agent 指南` in the left column (`click 279,352` when the text is not found), then the switch: four lines change from `没有` to `已放好`, and the files are under `$WBV_DIR/home`. A second click takes them away. To see it without a click, change the default section `"apps"` to `"guide"` in the window's copy `$H/mods/powertools-settings/main.js`.
 - **Helper in the sidebar.** `node $V agent`, send its terminal a prompt, then with `HC_TERMINAL_ID` of that terminal: `hc run --bg --name review --cwd $WBV_DIR/home/demo reviewer "x"`. The helper is under its agent in the sidebar. One started from a plain shell is not listed.
 - **Turn an app on.** **Not driven yet** (clicks): use the switch in the `Obsidian` row, then read `$H/external-apps.json`.
 

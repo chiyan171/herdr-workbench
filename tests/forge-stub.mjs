@@ -273,6 +273,7 @@ function gitlabApi(method, where, body) {
 
 const dies = (text, code = 1) => { process.stderr.write(`${text}\n`); process.exit(code); };
 if (argv[0] !== "api") dies(`unknown command ${argv[0]}`);
+if (argv.slice(1).join(" ") === "user --jq .login") { process.stdout.write(`${S.me}\n`); process.exit(0); } // the list of pull requests asks this
 let method = "GET", input = null, where = null, host = null, json = false;
 for (let i = 1; i < argv.length; i++) {
   if (argv[i] === "--hostname") host = argv[++i];

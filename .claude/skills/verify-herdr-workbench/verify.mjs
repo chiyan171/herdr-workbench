@@ -34,6 +34,7 @@ const ENV = {
   USER: os.userInfo().username, LOGNAME: os.userInfo().username, TMPDIR: os.tmpdir(),
   HERDR_APP_HOME: APP, HC_SESSION: SESSION, XDG_STATE_HOME: STATE,
   XDG_CONFIG_HOME: path.join(HOME, ".config"), XDG_DATA_HOME: path.join(HOME, ".local/share"), XDG_CACHE_HOME: path.join(HOME, ".cache"),
+  CFFIXED_USER_HOME: HOME, // WebKit files a page's data under the program's name, so the built-in browser would share the person's
   HERDR_APP_NO_UPDATE: "1", HERDR_TELEMETRY: "0", DO_NOT_TRACK: "1",
 };
 const inside = (cmd, args, opts = {}) => spawnSync(cmd, args, { env: ENV, cwd: DIR, encoding: "utf8", timeout: 60_000, ...opts });

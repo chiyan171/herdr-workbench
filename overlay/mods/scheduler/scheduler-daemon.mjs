@@ -3,6 +3,7 @@
 // - Single-session execution across Claude, Antigravity (agy), Codex, OpenCode, Pi, and Shell
 // - Supports non-contiguous time windows, multi-times, weekdays/monthdays, intervals, one-shot, cron
 // - Precheck gate, overlap protection, missed-run grace window, atomic jobs.json & JSONL run history
+// - Pull requests that are watched for an agent (pr-watch.mjs)
 // - Optional macOS LaunchAgent (~/Library/LaunchAgents/dev.herdr.workbench.scheduler.plist)
 
 import http from "node:http";
@@ -18,6 +19,7 @@ import {
   normalizeJob, parseOnceTimestamp, readVerdict, validateSchedule,
 } from "./schedule-engine.js";
 import { psQuote } from "./platform-runtime.js";
+import { createPrWatch } from "./pr-watch.mjs";
 
 const HOME = os.homedir();
 const LOCAL_APP = process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local");
@@ -46,6 +48,7 @@ delete CHILD_ENV.HC_TERMINAL_SOCKET;
 const LAUNCHAGENT_LABEL = "dev.herdr.workbench.scheduler";
 const LAUNCHAGENT_PLIST = path.join(HOME, "Library/LaunchAgents", `${LAUNCHAGENT_LABEL}.plist`);
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\]|::1)(?::\d+)?$/i;
 const MAX_RUNS_PER_JOB = 100;
 const MAX_OUTPUTS_PER_JOB = 30;
 const MAX_OUTPUT_BYTES = 1024 * 1024; // what the editor still opens whole
@@ -295,7 +298,7 @@ function keepEnds(head, tail) {
   };
 }
 
-function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
+function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc, input }) {
   return new Promise((resolve) => {
     const started = Date.now();
     const out = keepEnds(64 * 1024, 448 * 1024), err = keepEnds(0, 192 * 1024);
@@ -307,8 +310,9 @@ function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
         env: CHILD_ENV,
         detached: process.platform !== "win32",
         windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [input == null ? "ignore" : "pipe", "pipe", "pipe"],
       });
+      proc.stdin?.on("error", () => {}).end(input); // it may end without reading
     } catch (e) {
       return resolve({ code: 127, stdout: "", stderr: String(e?.message ?? e), timedOut: false, durationMs: 0 });
     }
@@ -464,17 +468,21 @@ export async function createSchedulerDaemon({
     let notice;
     try { notice = JSON.parse(fs.readFileSync(file, "utf8")); fs.unlinkSync(file); } catch { return; }
     // Its reason may quote the output, which is nothing for a lock screen.
-    const [bin, args] = systemNotice(notice.title, "打开 Herdr 的「定时任务」，查看原因和完整输出。");
+    const [bin, args] = systemNotice(notice.title, `打开 Herdr 的「定时任务」，查看原因${notice.output ? "和完整输出" : ""}。`);
     spawn(bin, args, { env: CHILD_ENV, windowsHide: true, stdio: "ignore" }).on("error", () => {});
   }
-  function tell(job, rec) {
-    const name = `${rec.ts}-${crypto.randomBytes(4).toString("hex")}.json`;
-    atomicWriteJson(path.join(noticeDir, name), {
-      title: `定时任务${RUN_STATUS[rec.status].label}：${job.name.replace(/[\x00-\x1f]/g, " ")}`, body: rec.summary,
-      output: rec.output ? path.join(outputDir(job.id), rec.output) : null,
-    });
+  function notify(title, body, output = null) {
+    const name = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}.json`;
+    atomicWriteJson(path.join(noticeDir, name), { title: title.replace(/[\x00-\x1f]/g, " "), body, output });
     setTimeout(passOn, noticeMs, name).unref();
   }
+  const tell = (job, rec) => notify(`定时任务${RUN_STATUS[rec.status].label}：${job.name}`, rec.summary, rec.output ? path.join(outputDir(job.id), rec.output) : null);
+
+  const prWatch = createPrWatch({
+    dataRoot, run: runSpawnCapture, write: atomicWriteJson,
+    notice: (title, body) => { try { notify(title, body); } catch {} },
+    restarting: (address) => Boolean(readActiveRestartLock(dataRoot, address)),
+  });
 
   /** Notes how a run ended, at its task and in the history, and tells the person of a bad end. `quiet`: they ended it. */
   function recordRun(jobId, rec, { quiet = false } = {}) {
@@ -733,6 +741,7 @@ export async function createSchedulerDaemon({
   }
 
   function tick() {
+    prWatch.tick();
     if (damaged) loadJobs();
     const now = Date.now();
     const curSlot = Math.floor(now / 60000);
@@ -794,6 +803,8 @@ export async function createSchedulerDaemon({
       res.writeHead(code, { "Content-Type": "application/json" });
       res.end(JSON.stringify(obj));
     };
+    // A web page whose own name was made to point here.
+    if (!LOOPBACK_HOST_RE.test(req.headers.host || "127.0.0.1")) return send(403, { error: "forbidden host" });
     if (req.headers["x-sched-token"] !== token) return send(401, { error: "Unauthorized" });
     try {
       const u = new URL(req.url, "http://127.0.0.1");
@@ -801,6 +812,7 @@ export async function createSchedulerDaemon({
       if (req.method === "GET" && u.pathname === "/health") {
         return send(200, { ok: true, pid: process.pid, jobs: jobs.length, running: running.size, launchAgent: getLaunchAgentStatus(), ...(damaged && { error: damaged }) });
       }
+      if (req.method === "GET" && u.pathname === "/watches") return send(200, { ok: true, watches: prWatch.list(), damaged: prWatch.damaged() });
       if (damaged && /^\/jobs(\/|$)/.test(u.pathname)) return send(409, { error: damaged });
       if (req.method === "GET" && u.pathname === "/jobs") {
         return send(200, { ok: true, jobs: jobs.map(enrichJob), launchAgent: getLaunchAgentStatus(), ...(setAside && { setAside }) });
@@ -817,6 +829,12 @@ export async function createSchedulerDaemon({
       if (req.method === "POST" && u.pathname === "/launchagent") {
         const status = setLaunchAgentEnabled(Boolean(body.enabled), { stateFile, dataRoot, daemonScript, deferBootout: !body.enabled });
         return send(200, { ok: true, launchAgent: status });
+      }
+      if (req.method === "POST" && u.pathname === "/watches/save") return send(200, { ok: true, watch: await prWatch.save(body) });
+      if (req.method === "POST" && u.pathname === "/watches/resume") return send(200, { ok: true, watch: prWatch.resume(body.id) });
+      if (req.method === "POST" && u.pathname === "/watches/stop") {
+        prWatch.stop(body.id);
+        return send(200, { ok: true });
       }
       if (req.method === "POST" && u.pathname === "/jobs/save") {
         const err = validateSchedule(body.schedule);
@@ -1008,6 +1026,7 @@ export async function createSchedulerDaemon({
     try { server.close(); } catch {}
     try { compatSrv?.close(); } catch {}
     for (const jobId of running.keys()) stopRun(jobId, "定时后台退出，任务被中断");
+    await prWatch.close();
     // The state file still names this daemon meanwhile, so the next one waits for it.
     for (let i = 0; running.size && i < 70; i++) await new Promise((r) => setTimeout(r, 50));
     if (stateFile) try {
@@ -1017,7 +1036,7 @@ export async function createSchedulerDaemon({
     if (exitProc) process.exit(0);
   };
 
-  return { port, token, host: `${bindHost}:${port}`, executeJob, tick, close };
+  return { port, token, host: `${bindHost}:${port}`, executeJob, tick, watchesIdle: prWatch.idle, close };
 }
 
 async function probeSchedHealth(st) {

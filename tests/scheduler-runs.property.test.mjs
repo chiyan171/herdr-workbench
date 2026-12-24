@@ -815,7 +815,67 @@ test("SR24: Windows shows a notice through PowerShell, whatever is in its title"
   assert.deepEqual(r.stdout.trim().split(/\r?\n/), ["{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe", title, "看一看"], r.stderr);
 });
 
-test("SR14: an update replaces the running daemon, or it would keep the old code until the next reboot", () => {
-  const install = fs.readFileSync(new URL("../install.sh", import.meta.url), "utf8");
-  assert.match(install, /kickstart -k "gui\/\$\(id -u\)\/com\.herdr\.scheduler"[^\n]*\n\s*else\n[^\n]*\n\s*pkill -f "\$TARGET\/mods\/scheduler\/scheduler-daemon\.mjs"/);
+const MAC = process.platform !== "darwin" && "launchd is on macOS";
+for (const [how, skip, loginItem, comesBack, program] of [
+  ["install.sh, with the login item", MAC, true, true, (app) => ["bash", ["install.sh", "--skip-tests", "--target", app]]],
+  ["install.sh, without it", MAC, false, false, (app) => ["bash", ["install.sh", "--skip-tests", "--target", app]]],
+  ["install-overlay.mjs, as install.ps1 runs it", false, false, false, (app) => [process.execPath, ["scripts/install-overlay.mjs", "install", app]]],
+]) test(`SR14: an update replaces the running daemon, or it would keep the old code until the next reboot: ${how}`, { skip }, async (t) => {
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), "sched-update-")), data = path.join(app, "data/scheduler"), bin = path.join(app, "bin");
+  const script = path.join(app, "mods/scheduler/scheduler-daemon.mjs"), state = path.join(data, "daemon.json");
+  const pid = () => { try { return JSON.parse(fs.readFileSync(state, "utf8")).pid; } catch { return 0; } };
+  t.after(async () => {
+    const last = pid();
+    if (last) { process.kill(last); await until("it ends", () => !alive(last)); }
+    fs.rmSync(app, { recursive: true, force: true });
+  });
+  fs.mkdirSync(bin);
+  // The login item of this test and no other: the label of the real one, but nothing here asks the real launchd.
+  const label = `gui/${process.getuid?.()}/dev.herdr.workbench.scheduler`;
+  fs.writeFileSync(path.join(bin, "launchctl"), `#!/bin/sh
+[ "$*" = "kickstart -k ${label}" ] && ${loginItem} || { echo "Could not find service" >&2; exit 113; }
+"${process.execPath}" "${script}" "${state}" "${data}" --detach
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "herdr-app"), "#!/bin/sh\n", { mode: 0o755 });
+  for (const compiler of ["swiftc", "clang"]) fs.writeFileSync(path.join(bin, compiler), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.cpSync(path.dirname(DAEMON), path.dirname(script), { recursive: true });
+  spawn(process.execPath, [script, state, data], { stdio: "ignore" });
+  const old = await until("the old daemon is up", pid);
+  const [cmd, args] = program(app);
+  const r = spawnSync(cmd, args, { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8", env: { ...process.env, HERDR_APP_HOME: app, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  await until("the old daemon is gone", () => !alive(old));
+  if (comesBack) await until("the new one is up", () => pid() && pid() !== old && alive(pid()));
+  else assert.equal(pid(), 0);
+});
+
+test("PW20: the panel lists the watched pull requests with their agent and what is wrong, also without a task", { skip: NO_SH }, async (t) => {
+  const b = box(t), dir = b.file("watches"), id = (n) => `github%3Ao%2Fr%3A${n}`;
+  const watch = (n, more) => fs.writeFileSync(path.join(dir, `${id(n)}.json`), JSON.stringify({ id: id(n), provider: "github", repo: "o/r", number: n, title: `Change ${n}`, url: "", agent: { terminal: "t1", name: "Claude · app" }, told: {}, on: true,
+    lookedAt: Date.now(), changedAt: 0, failures: 0, byTalk: 0, endedAt: Date.now(), error: "", note: "", woke: null, sending: null, ...more }));
+  fs.mkdirSync(dir, { recursive: true });
+  watch(1, { woke: { at: Date.now(), what: "1 个检查失败" } });
+  watch(2, { error: "GitHub 登录已过期", failures: 2 });
+  watch(3, { on: false, why: "已合并" });
+  watch(4, { on: false, why: "连续 8 次读不到它" });
+  fs.writeFileSync(path.join(dir, "broken.json"), "{");
+  await b.open();
+  const { view, cx, click, texts } = await panel(t, b);
+  view.refresh(cx);
+  await until("the list is there", () => texts().includes("盯着的 PR (4)"));
+  const all = texts().join("\n");
+  assert.match(all, /#1 Change 1\n停止\no\/r · Claude · app · .* 看过\n.* 告诉过它：1 个检查失败/);
+  assert.match(all, /#2 Change 2\n停止\n.*\nGitHub 登录已过期/);
+  assert.match(all, /#3 Change 3\n移除\n.*\n已停止：已合并/);
+  assert.match(all, /#4 Change 4\n继续\n移除\n.*\n已停止：连续 8 次读不到它/);
+  assert.match(all, /记录读不了.*broken\.json/);
+  assert.ok(texts().includes("电脑重启后，要先打开 Herdr，才会接着盯"));
+
+  click(`sc-w-stop-${id(1)}`, {});
+  await until("it is gone", () => texts().includes("盯着的 PR (3)"));
+  assert.equal(fs.existsSync(path.join(dir, `${id(1)}.json`)), false);
+  click(`sc-w-go-${id(4)}`, {});
+  await until("it goes on", async () => (await b.req("/watches")).watches.find((w) => w.number === 4).on);
 });

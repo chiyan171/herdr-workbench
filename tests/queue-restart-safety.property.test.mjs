@@ -12,7 +12,7 @@ import {
   holdQueueForRestart,
   normalizeQueueStore,
   observeTerminalStatus,
-  pruneClosedTerminals,
+  trackGoneTerminals,
   queueCountsMap,
   releaseQueueRestartHold,
   resolveHandoffDestination,
@@ -77,8 +77,8 @@ test("QRS2: restart-hold freezes drain, rejects concurrent in-flight, shields fr
   // Different token cannot hijack hold!
   assert.equal(holdQueueForRestart(store, "t20", "tok-2", 3100).code, "already-held");
 
-  // Terminal temporarily vanishes during Direct-Exec replacement -> pruneClosedTerminals MUST NOT delete it!
-  assert.equal(pruneClosedTerminals(store, new Set(["t99"]), 4000), 0);
+  // Terminal temporarily vanishes during Direct-Exec replacement: that is no closed terminal.
+  for (const now of [4000, 60000]) assert.deepEqual(trackGoneTerminals(store, new Map(), [{ name: null, layout: "ready" }], now), { changed: false, closed: [] });
   assert.equal(store.byTerminal.t20.items.length, 1);
 
   // Case A: Fresh restart (`sameSession: false`) -> MUST remain paused & keep items untouched!

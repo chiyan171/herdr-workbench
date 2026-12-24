@@ -34,6 +34,7 @@ import {
   shellJoin,
   SKIP_PERMISSIONS,
 } from "./core.js";
+import { printedResume, sessionAfterExit, verifyRestartedSession } from "./restart-core.js";
 import { readRecords, withFileLock, writeJsonAtomic } from "./state-file.mjs";
 export { writeJsonAtomic };
 
@@ -491,7 +492,7 @@ export async function terminateAgentTerminal(
   }
   const shellAlive = Boolean(info && info.state === "live");
   // A terminal without a shell has ended with its agent; what it printed can still be read.
-  if (exited && !candidate.preResume && !fastClose) {
+  if (exited && !fastClose) {
     screen = (await hcRead(addr, 45)) || screen;
   }
   // Restart-safety: ensure surviving local shell-wrapped terminals are marked `keep=true` ONLY when requested
@@ -562,16 +563,19 @@ export async function runSuspendAction({
     if (pre?.sessionId) usedSessionIds.add(liveSessionKey(machine, pre.sessionId));
   }
 
-  // Strict 3-tier resume command resolution (never steals an unrelated session!)
+  // Strict 3-tier resume command resolution (never steals an unrelated session!). Once it has ended (`screen`), what the agent
+  // printed comes first: after /clear or /new its launch names the conversation before that.
   const resumeOf = (cand, screen) => {
-    let resolved = cand.preResume && cand.preResume.sessionId
+    const printed = screen ? printedResume({ agent: cand.agent, fgArgv: cand.fgArgv, screen }) : null;
+    let resolved = printed || (cand.preResume && cand.preResume.sessionId
       ? {
           argv: normalizeResumeArgv(cand.preResume.argv),
           command: String(cand.preResume.command || "").trim() || shellJoin(normalizeResumeArgv(cand.preResume.argv)),
           sessionId: String(cand.preResume.sessionId),
         }
-      : parseResumeFromArgv(cand.fgArgv) || (!cand.shellWrapped ? parseResumeFromArgv(cand.termArgv) : null);
-    if (!resolved && screen) resolved = parseResumeFromScreen(screen);
+      : parseResumeFromArgv(cand.fgArgv) || (!cand.shellWrapped ? parseResumeFromArgv(cand.termArgv) : null));
+    // Words about resuming in a form not known here still count. The line of an earlier chat in that tab does not.
+    if (!resolved && screen && sessionAfterExit({ agent: cand.agent, fgArgv: cand.fgArgv, screen, asked: true })?.mode !== "fresh") resolved = parseResumeFromScreen(screen);
     if (!resolved && screen != null) resolved = matchStrictSessionFallback(sessionsHint, cand, usedSessionIds);
     // Only the live process knows the person started it with this flag: the catalog and the exit screen do not carry it.
     if (resolved?.argv?.[0] === "claude" && !resolved.argv.includes(SKIP_PERMISSIONS) && cand.fgArgv?.includes(SKIP_PERMISSIONS)) {
@@ -661,7 +665,7 @@ export async function runSuspendAction({
     usedSessionIds.add(liveSessionKey(machine, resolved.sessionId));
     suspended.add(cand.address);
     const more = { shellWrapped: Boolean(res.shellWrapped && res.shellAlive), prompt: "" };
-    if (!mark) changeQueue((entries) => [...others(entries), entryOf(cand, resolved, more)]);
+    if (mark?.sessionId !== resolved.sessionId) changeQueue((entries) => [...others(entries), entryOf(cand, resolved, more)]);
     if (res.shellAlive) more.prompt = await readPrompt(hcRead, cand.address, timings.settleWait ?? 200);
     // Gone from the queue by now: the person has it open again.
     changeQueue((entries) => (others(entries).length < entries.length ? [...others(entries), entryOf(cand, resolved, more)] : null));
@@ -721,20 +725,22 @@ export async function runSendBatchAction({
     const untouched = [item.prompt, item.prompt?.replace(/^.*? {20,}/, ""), ""];
     if (screen.code !== 0 || !untouched.includes(bottomOf(screen.stdout))) return { address: addr, ok: false, reason: "terminal-occupied" };
 
-    // Where an agent has run before, the core waits about 5.2 s for a turn to start before it answers.
-    const r = await hcExec(["send", "--force", addr, cmd], addr.includes("/") ? 12000 : 8000);
-    if (r.code !== 0) {
-      return { address: addr, ok: false, alreadyLive: false, reason: r.stderr.trim() || `hc send exit ${r.code}` };
+    // Typed and watched at the same time: where an agent has run before, the core waits about 5.2 s for a turn to start before
+    // it answers. Until then only an agent that reports a state counts: one given an id that is gone runs for a second too.
+    const remote = addr.includes("/");
+    let sent = null;
+    const typing = hcExec(["send", "--force", addr, cmd], remote ? 12000 : 8000).then((r) => { sent = r; });
+    if (!item.sessionId) await typing;
+    // The terminal was at its shell, so a Pi in it now is this one: it blanks its arguments, and its title may differ.
+    const expected = { address: addr, machine: remote ? addr.slice(0, addr.lastIndexOf("/")) : "", agent: item.agent, mode: "resume", sessionId: item.sessionId };
+    for (let w = 0; item.sessionId && w <= maxPolls && !sent?.code; w += sent ? 1 : 0) {
+      await sleep(sent ? pollWait : Math.min(pollWait, 80));
+      info = await hcGet(addr);
+      const up = info?.state === "live" && (matchesSuspendedSession(info, item) || verifyRestartedSession(info, expected).ok);
+      if (up && (sent || info.status?.state)) return { address: addr, ok: true, reason: "started" };
     }
-    if (item.sessionId) {
-      for (let w = 0; w <= maxPolls; w++) {
-        await sleep(pollWait);
-        info = await hcGet(addr);
-        if (info?.state === "live" && matchesSuspendedSession(info, item)) return { address: addr, ok: true, reason: "started" };
-      }
-      return { address: addr, ok: false, reason: "start-unconfirmed" };
-    }
-    return { address: addr, ok: true, alreadyLive: false, reason: "sent" };
+    if (sent.code !== 0) return { address: addr, ok: false, alreadyLive: false, reason: sent.stderr.trim() || `hc send exit ${sent.code}` };
+    return item.sessionId ? { address: addr, ok: false, reason: "start-unconfirmed" } : { address: addr, ok: true, alreadyLive: false, reason: "sent" };
   }));
 
   return { ok: true, results };
@@ -794,7 +800,8 @@ async function main() {
   } else {
     res = { ok: false, reason: `unknown action: ${action}` };
   }
-  process.stdout.write(JSON.stringify(res) + "\n");
+  // A resume is known before its send comes back. Nobody waits for that one.
+  process.stdout.write(JSON.stringify(res) + "\n", () => process.exit(0));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

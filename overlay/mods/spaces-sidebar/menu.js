@@ -3,6 +3,8 @@
 //             Right and Enter as well), opening its project in an editor, starting and stopping its
 //             containers, and moving it between folders. target { id, git, nested, kids,
 //             open: { path, dir, on } | null, stacks: [stack + { acting }], on, local }
+//             Its last part is the ports its programs listen on, which open in the browser.
+//   "ports":  that part alone, for the key command. target { id, on }
 //   "folder": new space here, rename, remove. target { id }
 //   "session": resuming a session that isn't open, here or in another space. target { item, home: its space | null, spaces: [id] }
 //   "root":   new folder, new space, on target { machine? } (else the shown space's machine).
@@ -18,6 +20,8 @@ import * as model from "./model.js";
 import * as opening from "./open.js";
 import * as external from "./external-apps.js";
 import * as stacks from "./stacks.js";
+import { listPorts } from "./ports.js";
+import { openTunnels } from "./port-tunnel.js";
 import * as names from "./names.js";
 import { openTargetDialog } from "./target.js";
 import { DELETE_KEY, OPEN_KEY } from "./space-sessions.js";
@@ -48,11 +52,12 @@ const MANY = 7;
 // Module memory is shared by the sidebar and its popups. The sidebar starts the lookup, and
 // the popup captures that promise in init. A later right-click gets its own lookup.
 let lastMenu = 0;
-let adminerLookup;
+let adminerLookup, portLookup;
 export function openMenu(kind, target, keys) {
   const menuId = ++lastMenu;
   const projects = target.local ? (target.stacks ?? []).filter(s => s.kind === "ddev" && s.state === "running") : [];
   adminerLookup = projects.length ? Promise.all(projects.map(async s => [s.id, await stacks.adminerUrl(s)])) : null;
+  portLookup = kind === "space" || kind === "ports" ? listPorts(target.id, target.on ?? null) : null;
   openOverlay({ mod: MOD, kind: "popup", width: 236, height: MAX_HEIGHT, props: { menu: kind, menuId, target, keys } });
 }
 
@@ -86,10 +91,26 @@ function sendFoldCmd(op, extra = {}) {
   setShared(FOLD_CMD_KEY, { op, ...extra, at: Date.now() });
 }
 
+// The servers in the space's terminals, and the tunnels to its machine. Last in the menu, as they come a moment after the rest.
+function portRows(tg, ports) {
+  const on = tg.on ?? null;
+  const none = !ports ? "…" : ports.error ? `: ${ports.error}` : ports.length ? "" : ": none listening";
+  return [
+    { section: `Dev servers${none}`, rule: true },
+    ...(ports?.length ? ports : []).map(({ port, host, program }) => ({
+      key: `port-${port}`, label: `Open ${host}:${port}`, icon: "globe", hint: program, act: () => stacks.request({ op: "port", space: tg.id, on, host, port }),
+    })),
+    ...openTunnels().filter((t) => t.on === on).flatMap((t) => [
+      { key: `show-${t.address}`, label: `Show tunnel :${t.port}`, icon: "open", act: () => run("terminal.peek", { terminal: t.address }) },
+      { key: `end-${t.address}`, label: `Close tunnel :${t.port}`, icon: "stop", act: () => run("terminal.kill", { terminal: t.address }) },
+    ]),
+  ];
+}
+
 // Rows: { label, icon, act, hint?, rule? (a line above), many? (one of a list that may be long),
 // colors? (the Color row: it opens its swatches, and the menu stays) }
 // and { section } (a heading, not a choice).
-function rows(p, apps, adminer) {
+function rows(p, apps, adminer, ports) {
   const tg = p.target ?? {};
   const m = model.load();
   const worktree = (action, size) => () => openOverlay({ mod: "worktree", kind: "dialog", ...size, props: { space: tg.id, action } });
@@ -144,8 +165,10 @@ function rows(p, apps, adminer) {
       { label: tg.git === "linked" ? "Close / Cleanup worktree…" : "Close", icon: "x", rule: true, hint: shortcut("space.close", tg.id), act: tg.git === "linked" ? openOrchestrator("worktree-close") : () => run("space.close", { id: tg.id }) },
       ...(apps?.settingsInstalled ? [{ label: "Configure external apps…", icon: "settings", rule: true,
         act: () => run("mod.open", { name: "powertools-settings" }) }] : []),
+      ...portRows(tg, ports),
     ];
   }
+  if (p.menu === "ports") return portRows(tg, ports).map((r) => ({ ...r, rule: false }));
   if (p.menu === "folder") {
     const f = model.folder(m, tg.id);
     if (!f) return [];
@@ -384,6 +407,11 @@ export default class Menu {
       this.adminer = new Map(await lookup);
       cx.notify();
     });
+    const asked = p?.menuId === lastMenu && portLookup;
+    if (asked) cx.spawn(async (cx) => {
+      this.ports = await asked;
+      cx.notify();
+    });
     if (p?.menu === "space" && p.target?.open && !p.target.on) cx.spawn(async (cx) => {
       this.apps = await external.load(p.target.on);
       cx.notify();
@@ -401,7 +429,7 @@ export default class Menu {
   render() {
     const t = theme();
     const p = props() ?? {};
-    const list = rows(p, this.apps, this.adminer);
+    const list = rows(p, this.apps, this.adminer, this.ports);
     const choices = list.filter((r) => r.act);
     const at = Math.max(0, choices.findIndex(r => (r.key ?? r.label) === this.selected));
     const open = this.colors === true && list.some((r) => r.colors);

@@ -296,15 +296,16 @@ test("DN9: an RTF shows its accents, its Chinese and its paragraphs", async () =
 
 test("find in a web page the editor shows opens the page's own find bar", posix, async () => {
   const asked = [], file = `${tmp}/page.html`, dir = `${tmp}/app/data/web-viewer`;
+  const v = Number(/DAEMON_VERSION = (\d+)/.exec(fs.readFileSync(new URL("../overlay/mods/web-viewer/native/herdr-webview.swift", import.meta.url), "utf8"))[1]);
   const host = http.createServer(async (req, res) => {
     let body = ""; for await (const part of req) body += part;
     if (req.url === "/action") asked.push(JSON.parse(body));
-    res.end(JSON.stringify({ ok: true, exists: true, v: 2 }));
+    res.end(JSON.stringify({ ok: true, exists: true, v }));
   }).listen(0, "127.0.0.1");
   await new Promise((r) => host.once("listening", r));
   try {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(`${dir}/daemon.json`, JSON.stringify({ v: 2, port: host.address().port, token: "t" }));
+    fs.writeFileSync(`${dir}/daemon.json`, JSON.stringify({ v, port: host.address().port, token: "t" }));
     fs.writeFileSync(file, "<h1>Pear</h1>");
     const { e, d } = await open(file);
     for (let i = 0; i < 80 && !(d.workspaceKind === "native-html"); i++) await sleep(25);
