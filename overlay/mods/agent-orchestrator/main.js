@@ -595,10 +595,12 @@ export default class AgentOrchestrator extends View {
   }
 
   /** The first prompt of a new agent waits in its queue until the agent is ready for it. */
-  async queueTask({ id, agent, task }) {
+  async queueTask({ id, agent, task }, cx) {
     putBackItems(this.queueStore, agent, [{ id, text: task, createdAt: Date.now() }], 0, { created: madeAt(agent) });
     this.publishQueues();
     await this.saveQueuesDisk();
+    // The tick saves again. Until then the list of worktrees keeps the task, or it is gone when Herdr closes.
+    while (this.unsaved.has("queues")) await cx.sleep(1000);
   }
 
   /** Sends the first item, or leaves it in the queue and says why while the person has unsent text in the agent's box. */

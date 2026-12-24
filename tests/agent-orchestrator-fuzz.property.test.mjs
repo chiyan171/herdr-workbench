@@ -11,7 +11,7 @@ import { mulberry32 } from "./fuzz-rng.mjs";
 
 // Seeds that once failed. They give the same run as long as script() and World take their random numbers in the same order.
 const REPLAY = [8, 18, 20, 41, 53, 63, 75, 99, 109, 132, 141, 179, 181, 244, 389, 391, 418, 440, 482, 696, 1047, 1056, 1258, 1446, 1478, 1684, 1747, 2073, 2548, 3819, 4619, 4983, 5369, 7549, 7775, 9858,
-  15173, 17907, 18921, 19833, 25428, 32758, 37474, 40105, 42032, 53940, 54542, 55874, 62901, 63225, 76389, 89853, 97446, 126141, 136283, 165641, 190120, 242665, 441312, 1000027, 1000104, 1000172, 1000290, 1000590, 1001188, 1001484, 1001844, 1002030, 1005408, 1007554, 1028437, 1065227, 1085395];
+  15173, 17907, 18921, 19833, 25428, 32758, 37474, 40105, 42032, 53940, 54542, 55874, 62901, 63225, 76389, 89853, 97446, 126141, 136283, 165641, 190120, 242665, 441312, 1000027, 1000104, 1000172, 1000290, 1000590, 1001188, 1001484, 1001844, 1002030, 1005408, 1007554, 1028437, 1065227, 1085395, 1087146, 1123061, 1151646, 1174928, 1233480];
 const CASES = Number(process.env.FUZZ_CASES || 300), FROM = Number(process.env.FUZZ_FROM || 1_000_001);
 const LIMITS = 1_000_000; // runs with a seed above it have usage limits too; those below stay as they were
 
@@ -60,7 +60,7 @@ class World {
     this.terms = new Map(ADDRS.map((a) => [a, this.agent()]));
     this.texts = 0; this.items = new Map(); // what became of each prompt, by the #n# in its text
     this.paused = new Map(); this.pausedAt = new Map(); this.wasPaused = new Set(); this.holds = []; this.undo = null;
-    this.spaces = []; this.trees = new Map(); this.runs = new Map(); this.config = new Map(); this.made = 0; this.starts = {};
+    this.clicked = {}; this.spaces = []; this.trees = new Map(); this.runs = new Map(); this.config = new Map(); this.made = 0; this.starts = {};
   }
   // `stop`: until when a limit cuts its turns off. `says`: until when its session file says so, since `saidAt`. `mute`: until when nothing can be read.
   agent() { return { created: this.now, state: "live", status: "idle", draft: "", shell: false, turn: 1, got: [], pid: 10 * ++this.pids, stop: 0, says: 0, saidAt: 0, mute: 0 }; }
@@ -201,12 +201,13 @@ class World {
         r.agents = (r.agents ?? 0) + 1;
         must(r.agents <= 1 + (r.again ?? 0), `${args.folder} has ${r.agents} agents after ${r.again ?? 0} retries`);
       } else if (args.argv) {
-        r.setups = (r.setups ?? 0) + 1; r.setup = "running"; t.busy = true;
+        const n = r.setups = (r.setups ?? 0) + 1; r.setup = "running"; t.busy = true;
         must(r.setups <= 1 + (r.again ?? 0), `the setup of ${args.folder} runs ${r.setups} times after ${r.again ?? 0} retries`);
         const key = args.argv.find((a) => /^setup\.r/.test(a));
         this.config.set(key, "running");
         const code = this.faults && this.rng() < 0.3 ? 3 : 0;
-        this.at(200 + this.rng() * 20000, () => { t.busy = false; if (this.faults && this.rng() < 0.1) return; r.setup = code; this.config.set(key, String(code)); });
+        this.say("setup of", args.folder, key, "starts, and will end with", code);
+        this.at(200 + this.rng() * 20000, () => { t.busy = false; if (this.faults && this.rng() < 0.1) return; this.say("setup of", args.folder, key, "ends"); if (r.setups === n) r.setup = code; this.config.set(key, String(code)); });
       }
       return { code: 0, stdout: JSON.stringify({ space, tab: `tab${this.made}`, terminal: address }), stderr: "" };
     });
@@ -216,7 +217,7 @@ class World {
   act({ kind, a, b, c, at }) {
     const addr = at ?? ADDRS[Math.floor(a * ADDRS.length)], t = this.terms.get(addr), q = this.store()[addr], shown = q?.items ?? [], item = shown[Math.floor(b * shown.length)];
     const known = (x) => this.items.get(token(x?.text ?? "")), fresh = this.fresh(addr);
-    const asked = (xs, now = false) => [...xs.map(known), ...(now ? [] : fresh)].filter(Boolean).forEach((x) => Object.assign(x, { now: now || Boolean(x.now) && this.now - x.asked < 1000, asked: this.now, moved: Math.min(x.moved, this.now - 1) }));
+    const asked = (xs, now = false) => [...xs.map(known), ...(now ? [] : fresh)].filter(Boolean).forEach((x) => Object.assign(x, { now: now || Boolean(x.now) && (this.now - x.asked < 1000 || Object.values(this.store()).some((e) => known(e.inFlightItem) === x)), asked: this.now, moved: Math.min(x.moved, this.now - 1) }));
     const send = (op) => { this.op(op); if (c < 0.15) this.op({ ...op }); }; // a double click, or the same request a second time
     switch (kind) {
       case "add": {
@@ -237,7 +238,7 @@ class World {
       case "editing": if (item) { this.op({ kind: "editing", terminal: addr, itemId: item.id }); this.at(b * 9000, () => this.op({ kind: "editing", terminal: addr, itemId: null })); } return;
       case "move": if (item) send({ kind: "move", terminal: addr, itemId: item.id, delta: b < 0.5 ? -1 : 1 }); return;
       case "pause": this.pause(addr); return send({ kind: "pause", terminal: addr, paused: true });
-      case "resume": if (!q?.paused) return; this.paused.delete(addr); asked(shown); asked([q.inFlightItem], known(q.inFlightItem ?? {})?.now); return send({ kind: "pause", terminal: addr, paused: false, seen: q.lastError });
+      case "resume": if (!q?.paused) return; this.paused.delete(addr); asked([...shown, q.inFlightItem]); return send({ kind: "pause", terminal: addr, paused: false, seen: q.lastError });
       case "sendNow": if (item) { asked([item], true); send({ kind: "send-now", terminal: addr, itemId: item.id, seen: q.lastError }); } return;
       case "give": { const to = ADDRS[Math.floor(b * ADDRS.length)]; if (shown.length && to !== addr) { asked([...shown, q.inFlightItem]); this.paused.delete(addr); send({ kind: "move-queue", terminal: addr, to, seen: q.lastError }); } return; }
       case "compact": return send({ kind: "compact", terminal: addr, preset: "default" });
@@ -264,7 +265,7 @@ class World {
         return this.at(b < 0.8 ? b * 20000 : 100000 + b * 60000, release);
       }
       case "replay": { const h = this.holds.findLast((x) => x.over); if (h) this.op({ kind: "restart-release", terminal: h.addr, token: h.tok, sameSession: b < 0.7, newTerminal: null }); return; }
-      case "wait": if (item) { const k = known(item), on = !item.wait; if (k) { Object.assign(k, { wait: on, waitAt: this.now }); this.clicked = { ...this.clicked, [addr]: k }; } send({ kind: "wait", terminal: addr, itemId: item.id, on }); } return;
+      case "wait": if (item) { const k = known(item), on = !item.wait; if (k) { Object.assign(k, { wait: on, waitAt: this.now }); (this.clicked[addr] ??= []).push(k); } send({ kind: "wait", terminal: addr, itemId: item.id, on }); } return;
       case "limit": if (t && !t.shell) { // the agent is cut off, for longer than its file says when the week is used up too
         const ms = 20000 + b * 240000;
         Object.assign(t, { stop: this.now + ms, cutAt: this.now, quiet: c < 0.4, known: c < 0.7, mute: c > 0.85 ? this.now + b * 400000 : Math.min(t.mute, this.now) });
@@ -342,8 +343,8 @@ class World {
     if (this.log) { const now = JSON.stringify(this.store()); if (now !== this.logged) this.say("queues", this.logged = now); }
     if (this.crashes.length) throw new Broken(`an error nobody catches: ${this.crashes[0].stack?.split("\n").slice(0, 3).join(" | ")}`);
     for (this.heard = Math.min(this.heard ?? 0, this.notes.length); this.heard < this.notes.length; this.heard++) {
-      const { title, body } = this.notes[this.heard], late = title.startsWith("来不及等了") && this.clicked?.[body];
-      if (late) late.wait = false;
+      const { title, body } = this.notes[this.heard], late = title.startsWith("来不及等了") ? this.clicked[body] ?? [] : [], there = this.store()[body]?.items.map((x) => this.items.get(token(x.text)));
+      for (const x of late) if (!there?.includes(x)) x.wait = false;
     }
     const seen = new Set(), store = this.store();
     for (const [addr, e] of Object.entries(store)) {
@@ -489,6 +490,21 @@ test("Controller: a save that fails is said once, stays in the dialog, and is ma
   await pass(7000);
   assert.equal(note(), null);
   assert.equal(w.onDisk().t1.items[0].text, "kept in memory only");
+}));
+
+test("Controller: the list of worktrees keeps the task of a new agent until its queue is on the disk", () => calmWorld(async (w, pass) => {
+  await pass(1000);
+  const write = w.write.bind(w), run = { id: "wt-1", at: w.now, step: "new", main: "/r/demo", cwd: "/r/demo", on: null, pr: null, branch: "b", path: "/r/b", profile: "claude-default", name: "Claude", task: "typed by hand" };
+  let full = true;
+  w.write = (p, text) => { if (full && p === QUEUES) throw new Error("ENOSPC"); write(p, text); };
+  w.runs.set(run.path, { id: run.id, state: "new" });
+  w.op({ kind: "worktree", act: "new", runs: [run] });
+  await pass(12000);
+  const there = () => JSON.parse([...w.disk].find(([p]) => p.endsWith("worktrees.json"))[1]).runs[0];
+  assert.deepEqual([there().step, there().task], ["task", "typed by hand"]);
+  full = false;
+  await pass(8000);
+  assert.equal(there().step, "done");
 }));
 
 test("Controller: what is asked for before the files are read waits, and a hundred changes on a slow disk are few writes", () => calmWorld(async (w, pass) => {

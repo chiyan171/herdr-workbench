@@ -107,7 +107,7 @@ export class WorktreeRuns {
         }
         if (run.step === "setup") await this.setup(run, cx);
         if (run.step !== "task") await this.once(run, "agent", run.task ? "task" : "done", () => this.agent(run));
-        if (run.step === "task") await this.once(run, "task", "done", () => this.host.queueTask(run));
+        if (run.step === "task") await this.once(run, "task", "done", () => this.host.queueTask(run, cx));
         if (!run.group) notify({ title: "已创建隔离 Worktree Space", body: `${run.branch} · ${run.path}`, level: "success", timeout: 2800 });
       } catch (e) {
         run.doing = false;

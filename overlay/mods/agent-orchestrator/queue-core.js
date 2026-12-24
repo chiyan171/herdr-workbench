@@ -148,7 +148,7 @@ export function enqueueItem(store, addr, text, now = Date.now(), created = null)
   if (!addr || !clean) return null;
   const entry = ensureEntry(store, addr);
   const item = {
-    id: `q-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    id: `q-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
     text: clean,
     createdAt: now,
   };
@@ -167,7 +167,7 @@ export function enqueueItemFront(store, addr, text, now = Date.now()) {
     return { item: existing, duplicate: true };
   }
   const item = {
-    id: `q-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    id: `q-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
     text: clean,
     createdAt: now,
   };

@@ -1239,6 +1239,20 @@ test("Usage limit: a prompt that waits goes out once, after the reset, also to a
   view.close();
 });
 
+test("Usage limit: two prompts that wait for one reset both go after it, although the next window has begun by then", POSIX, async (t) => {
+  const l = await limits(t), view = open(), dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+  const window = (pct, resets) => l.put(l.cache, JSON.stringify({ fiveHour: pct, fiveHourResets: resets, sevenDay: 1, sevenDayResets: Date.now() + 90 * HOUR }));
+  window(60, Date.now() + HOUR); // no limit has cut it off: the person would rather wait
+  dialog.waitNew = true;
+  for (const text of ["one", "two"]) { dialog.inQueueText.set_value(text); dialog.enqueueFromInput(cx); }
+  await until(() => queued()?.items.length === 2 && queued().items.every((x) => x.wait.at), "both have the time");
+  l.clock.skew = HOUR + 62000; window(2, Date.now() + 5 * HOUR);
+  await until(() => person().got.length === 1, "the first one goes");
+  person({ status: "idle" });
+  await until(() => person().got.length === 2, "and the second");
+  view.close();
+});
+
 test("Usage limit: the reset can move, be unknown, or pass while the app is closed", POSIX, async (t) => {
   const l = await limits(t);
   let view = open();
