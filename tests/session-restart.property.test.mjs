@@ -12,8 +12,6 @@ import {
   detectCodexSessionLockedScreen,
   detectTargetShell,
   detectUnsentDraftHeuristic,
-  encodePiSessionDirName,
-  extractLiveSessionIdFromScreen,
   normalizeBinName,
   parseSessionFromArgv,
   redactCommandForLog,
@@ -23,8 +21,6 @@ import {
   acquireRestartLock,
   readLockFile,
   releaseRestartLock,
-  resolveClaudeSessionIdFromDisk,
-  resolvePiSessionIdFromDisk,
   runPreflightAction,
   runRetryLaunchAction,
   runShellWrappedRestart,
@@ -706,68 +702,28 @@ test("SR8: detectUnsentDraftHeuristic stops at empty active input prompt and ign
   assert.equal(detectUnsentDraftHeuristic("antigravity", agyScreenWithRealDraft).hasDraft, true);
 });
 
-test("SR9: Pi disk session resolver matches created_ms accurately, avoids multi-file guesswork, and pane-names shows visible armed pill", () => {
-  assert.equal(encodePiSessionDirName("/tmp/demo_project/repo"), "--tmp-demo_project-repo--");
-  assert.equal(encodePiSessionDirName("C:\\Work\\demo_repo"), "--C--Work-demo_repo--");
+test("SR9: a restarted Pi, which blanks its arguments, passes the readback, and pane-names shows visible armed pill", () => {
+  // Verify pane-names visibly expands armed & retry states into pill labels
+  const paneMain = fs.readFileSync(path.resolve("overlay/mods/pane-names/main.js"), "utf8");
+  assert.match(paneMain, /再点确认/);
+  assert.match(paneMain, /重试恢复/);
 
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sr9-"));
-  try {
-    const cwd = "/tmp/demo_pi_repo";
-    const sdir = path.join(tmpHome, ".pi", "agent", "sessions", encodePiSessionDirName(cwd));
-    fs.mkdirSync(sdir, { recursive: true });
-    const tOld = Date.parse("2026-10-01T08:00:00.000Z");
-    const tLaunch = Date.parse("2026-12-16T08:16:18.960Z");
-    const tPiFile = Date.parse("2026-12-16T08:16:19.359Z");
-    fs.writeFileSync(
-      path.join(sdir, "2026-10-01T08-00-00-000Z_old-uuid-1111.jsonl"),
-      JSON.stringify({ type: "session", version: 3, id: "old-uuid-1111", timestamp: new Date(tOld).toISOString(), cwd }) + "\n",
-    );
-    fs.writeFileSync(
-      path.join(sdir, "2026-12-16T08-16-19-359Z_live-uuid-2222.jsonl"),
-      JSON.stringify({ type: "session", version: 3, id: "live-uuid-2222", timestamp: new Date(tPiFile).toISOString(), cwd }) + "\n",
-    );
-
-    // Exact +-120s created_ms match picks live-uuid-2222
-    assert.equal(
-      resolvePiSessionIdFromDisk({ cwd, createdMs: tLaunch, homeDir: tmpHome }),
-      "live-uuid-2222",
-    );
-    // Without createdMs and with multiple files, refuses to guess ambiguously
-    assert.equal(
-      resolvePiSessionIdFromDisk({ cwd, createdMs: 0, homeDir: tmpHome }),
-      "",
-    );
-    // Unambiguous single file works even without createdMs
-    fs.unlinkSync(path.join(sdir, "2026-10-01T08-00-00-000Z_old-uuid-1111.jsonl"));
-    assert.equal(
-      resolvePiSessionIdFromDisk({ cwd, createdMs: 0, homeDir: tmpHome }),
-      "live-uuid-2222",
-    );
-
-    // Verify pane-names visibly expands armed & retry states into pill labels
-    const paneMain = fs.readFileSync(path.resolve("overlay/mods/pane-names/main.js"), "utf8");
-    assert.match(paneMain, /再点确认/);
-    assert.match(paneMain, /重试恢复/);
-
-    // Verify `pi` process.title-wiped argv (`["pi","","",""]`) passes readback when new PID & agent match,
-    // while an explicit mismatched `--session` flag is still strictly rejected!
-    assert.equal(verifyRestartedSession({
-      address: "t126",
-      state: "live",
-      argv: ["/bin/zsh", "-lic", "\"$@\"; exec \"$0\" -li", "/bin/zsh", "pi"],
-      foreground: { pid: 76086, name: "node", argv: ["pi", "", "", ""] },
-      status: { app: "pi", state: "idle" },
-    }, { address: "t126", machine: "", agent: "pi", mode: "resume", sessionId: "live-uuid-2222", oldFgPid: 75813 }).ok, true);
-    assert.equal(verifyRestartedSession({
-      address: "t126",
-      state: "live",
-      argv: ["/bin/zsh", "-lic", "\"$@\"; exec \"$0\" -li", "/bin/zsh", "pi"],
-      foreground: { pid: 76086, name: "node", argv: ["pi", "--session", "wrong-id"] },
-      status: { app: "pi", state: "idle" },
-    }, { address: "t126", machine: "", agent: "pi", mode: "resume", sessionId: "live-uuid-2222", oldFgPid: 75813 }).code, "session-id-mismatch");
-  } finally {
-    fs.rmSync(tmpHome, { recursive: true, force: true });
-  }
+  // Verify `pi` process.title-wiped argv (`["pi","","",""]`) passes readback when new PID & agent match,
+  // while an explicit mismatched `--session` flag is still strictly rejected!
+  assert.equal(verifyRestartedSession({
+    address: "t126",
+    state: "live",
+    argv: ["/bin/zsh", "-lic", "\"$@\"; exec \"$0\" -li", "/bin/zsh", "pi"],
+    foreground: { pid: 76086, name: "node", argv: ["pi", "", "", ""] },
+    status: { app: "pi", state: "idle" },
+  }, { address: "t126", machine: "", agent: "pi", mode: "resume", sessionId: "live-uuid-2222", oldFgPid: 75813 }).ok, true);
+  assert.equal(verifyRestartedSession({
+    address: "t126",
+    state: "live",
+    argv: ["/bin/zsh", "-lic", "\"$@\"; exec \"$0\" -li", "/bin/zsh", "pi"],
+    foreground: { pid: 76086, name: "node", argv: ["pi", "--session", "wrong-id"] },
+    status: { app: "pi", state: "idle" },
+  }, { address: "t126", machine: "", agent: "pi", mode: "resume", sessionId: "live-uuid-2222", oldFgPid: 75813 }).code, "session-id-mismatch");
 });
 
 test("SR10: a brand-new empty agent (even with shell turn > 0) restarts in one click & sidebar suppresses jump during restart", () => {
@@ -820,7 +776,7 @@ test("SR10: a brand-new empty agent (even with shell turn > 0) restarts in one c
   assert.match(agentsMain, /_suppressScrollUntil/);
 });
 
-test("SR11: Codex never force-injects --no-daemon, normalizes vendor path, extracts wrapped status-bar UUID for 1-click Tier A, detects lock screen, and resolves Claude disk sessions", () => {
+test("SR11: Codex never force-injects --no-daemon, normalizes vendor path, restarts in one click, and detects the lock screen", () => {
   // 1. Internal npm vendor binary path normalizes back to canonical `codex`, preserving user flags without forcing `--no-daemon`
   const vendorCodex = [
     "/opt/nvm/versions/node/v24.13.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
@@ -840,7 +796,7 @@ test("SR11: Codex never force-injects --no-daemon, normalizes vendor path, extra
     ["codex", "resume", "01a2814a-14ec-7292-b977-62f5673a0c45"],
   );
 
-  // 2. Soft-wrapped Codex status-bar UUID extraction upgrades fresh Codex (1+ turns) to Tier A 1-click resume!
+  // 2. A Codex started without a session restarts in one click
   const wrappedCodexScreen = [
     "› reply with ok",
     "• ok",
@@ -851,8 +807,6 @@ test("SR11: Codex never force-injects --no-daemon, normalizes vendor path, extra
     "  b977-62f5673a0c45 · Reply with ok",
     "  ← for agents · ? for shortcuts",
   ].join("\n");
-  assert.equal(extractLiveSessionIdFromScreen("codex", wrappedCodexScreen), "01a2814a-14ec-7292-b977-62f5673a0c45");
-
   const preCodex = classifyRestartPreflight({
     termInfo: {
       address: "t12b",
@@ -866,30 +820,12 @@ test("SR11: Codex never force-injects --no-daemon, normalizes vendor path, extra
     screenText: wrappedCodexScreen,
   });
   assert.equal(preCodex.allowed, true);
-  assert.equal(preCodex.tier, "A");
   assert.equal(preCodex.needsConfirm, false);
-  assert.equal(preCodex.sessionId, "01a2814a-14ec-7292-b977-62f5673a0c45");
-  assert.deepEqual(preCodex.targetArgv, ["codex", "resume", "01a2814a-14ec-7292-b977-62f5673a0c45"]);
 
   // 3. Codex exclusive-lock screen detection
   const lockedScreen = "  🔒  This conversation is open in another app   r to retry\n      Close it there and press R to continue here.";
   assert.equal(detectCodexSessionLockedScreen(lockedScreen), true);
   assert.equal(detectCodexSessionLockedScreen(wrappedCodexScreen), false);
-
-  // 4. Claude disk session ID resolution
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-claude-sess-"));
-  try {
-    const cwd = "/tmp/demo_proj";
-    const enc = cwd.replace(/[^a-zA-Z0-9-]/g, "-");
-    const dir = path.join(tmp, enc);
-    fs.mkdirSync(dir, { recursive: true });
-    const sid = "11111111-2222-3333-4444-555555555555";
-    fs.writeFileSync(path.join(dir, `${sid}.jsonl`), '{"type":"user"}\n', "utf8");
-    const found = resolveClaudeSessionIdFromDisk({ cwd, createdMs: Date.now(), projectsDir: tmp });
-    assert.equal(found, sid);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
 });
 
 test("SR12: SSH remote restart uses single-RPC double-ctrl+c, remote POSIX signal escalation, pre-send line flush, delayed zsh-init settle, and skips redundant preflight PID exec", { skip: process.platform === "win32" && "POSIX #!/bin/sh mock hc test" }, async () => {

@@ -37,7 +37,6 @@ import {
   classifyRestartPreflight,
   detectCodexSessionLockedScreen,
   detectTargetShell,
-  encodePiSessionDirName,
   inferCanonicalAgent,
   normalizeBinName,
   parseSessionFromArgv,
@@ -188,112 +187,6 @@ async function sendAndVerify({ hcExec, hcGet }, command, expected, opts, sendTim
   return readback ? { readback } : { sent };
 }
 
-/**
- * Resolve an exact local Pi session ID from `~/.pi/agent/sessions/--<encoded-cwd>--/*.jsonl`
- * before exiting, so fresh-launched Pi terminals upgrade to Tier A 1-click resume (`pi --session <id>`).
- * Conservative matching: prefers a session whose header timestamp is within +-120s of terminal `created_ms`,
- * or (if the user created a newer session via `/new` after terminal launch) the newest session created after
- * `created_ms - 5000`; falls back to the sole file only if there is exactly 1 session file in that directory.
- */
-export function resolvePiSessionIdFromDisk({ cwd = "", createdMs = 0, homeDir = os.homedir(), sessionDir = "" } = {}) {
-  const encoded = encodePiSessionDirName(cwd);
-  if (!encoded) return "";
-  const baseDir = sessionDir || process.env.PI_CODING_AGENT_SESSION_DIR || path.join(homeDir, ".pi", "agent", "sessions");
-  const dirPath = path.join(baseDir, encoded);
-  let entries;
-  try {
-    entries = fs.readdirSync(dirPath).filter((f) => f.endsWith(".jsonl"));
-  } catch {
-    return "";
-  }
-  if (!entries.length) return "";
-  const candidates = [];
-  for (const name of entries) {
-    const full = path.join(dirPath, name);
-    try {
-      const fd = fs.openSync(full, "r");
-      const buf = Buffer.alloc(1024);
-      const n = fs.readSync(fd, buf, 0, 1024, 0);
-      fs.closeSync(fd);
-      const firstLine = buf.subarray(0, n).toString("utf8").split("\n")[0]?.trim();
-      if (!firstLine) continue;
-      const meta = JSON.parse(firstLine);
-      if (meta?.type !== "session" || typeof meta.id !== "string" || !meta.id.trim()) continue;
-      const st = fs.statSync(full);
-      const parsedTs = meta.timestamp ? Date.parse(meta.timestamp) : NaN;
-      const ts = Number.isFinite(parsedTs) ? parsedTs : (st.birthtimeMs || st.mtimeMs || 0);
-      candidates.push({ id: meta.id.trim(), ts, mtimeMs: st.mtimeMs || ts });
-    } catch {}
-  }
-  if (!candidates.length) return "";
-  const created = Number(createdMs) || 0;
-  if (created > 0) {
-    // 1) Exact launch-time match (+-120s of terminal creation)
-    const near = candidates
-      .map((c) => ({ ...c, delta: Math.abs(c.ts - created) }))
-      .filter((c) => c.delta <= 120_000)
-      .sort((a, b) => a.delta - b.delta);
-    if (near.length) return near[0].id;
-    // 2) Session created inside this live terminal after launch (e.g. `/new`)
-    const after = candidates
-      .filter((c) => c.ts >= created - 5000)
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    if (after.length) return after[0].id;
-  }
-  // 3) Unambiguous sole session in this workspace
-  if (candidates.length === 1) return candidates[0].id;
-  return "";
-}
-
-/**
- * Resolve an exact local Claude Code session ID from `~/.claude/projects/<encoded-cwd>/<uuid>.jsonl`
- * before exiting, so fresh-launched Claude terminals upgrade to Tier A 1-click resume (`claude --resume <id>`).
- */
-export function resolveClaudeSessionIdFromDisk({ cwd = "", createdMs = 0, homeDir = os.homedir(), projectsDir = "" } = {}) {
-  const clean = String(cwd ?? "").trim().replace(/[\\/]+$/, "");
-  if (!clean || clean === "(Unknown)") return "";
-  const baseDir = projectsDir || path.join(homeDir, ".claude", "projects");
-  // Claude Code encodes project dirs by replacing path separators, colons, spaces, underscores, and non-ASCII with `-`.
-  const candidatesDirNames = new Set([
-    clean.replace(/[^a-zA-Z0-9-]/g, "-"),
-    clean.replace(/[\\/:_\s]/g, "-"),
-  ]);
-  const uuidRe = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
-  const candidates = [];
-  for (const dirName of candidatesDirNames) {
-    const dirPath = path.join(baseDir, dirName);
-    let entries;
-    try { entries = fs.readdirSync(dirPath); } catch { continue; }
-    for (const name of entries) {
-      const m = uuidRe.exec(name);
-      if (!m) continue;
-      const full = path.join(dirPath, name);
-      try {
-        const st = fs.statSync(full);
-        if (st.size <= 0) continue;
-        const ts = st.birthtimeMs || st.mtimeMs || 0;
-        candidates.push({ id: m[1], ts, mtimeMs: st.mtimeMs || ts });
-      } catch {}
-    }
-    if (candidates.length) break;
-  }
-  if (!candidates.length) return "";
-  const created = Number(createdMs) || 0;
-  if (created > 0) {
-    const near = candidates
-      .map((c) => ({ ...c, delta: Math.abs(c.ts - created) }))
-      .filter((c) => c.delta <= 120_000)
-      .sort((a, b) => a.delta - b.delta);
-    if (near.length) return near[0].id;
-    const after = candidates
-      .filter((c) => c.ts >= created - 5000)
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    if (after.length) return after[0].id;
-  }
-  if (candidates.length === 1) return candidates[0].id;
-  return "";
-}
-
 // Claude Code keeps `<config dir>/sessions/<pid>.json` ({ pid, sessionId, ... }) for every running CLI:
 // the exact session of that very process, updated by Claude itself. Read by the foreground PID, on this
 // computer or (through `hc exec --on`) on the terminal's machine, it needs no guessing from file times.
@@ -354,7 +247,6 @@ export async function runPreflightAction({
     : (Array.isArray(info?.argv) ? info.argv : []);
   const argvSessionId = parseSessionFromArgv(liveArgv)?.sessionId || "";
   const machine = addr.includes("/") ? addr.slice(0, addr.lastIndexOf("/")) : "";
-  const termCwd = info?.foreground?.cwd || info?.cwd || payload.cwd || "";
 
   // Run `hc read` and remote Claude PID lookup in parallel (skip remote PID exec completely when argv already carries `--resume <id>`!)
   const needScreenRead = !inlineScreen && info?.state === "live";
@@ -366,17 +258,7 @@ export async function runPreflightAction({
       : Promise.resolve(""),
   ]);
   const screenText = inlineScreen || readScreen;
-  if (!exactSessionId && info?.state === "live") {
-    if (canonicalAgent === "claude") {
-      exactSessionId = claudePidSid;
-      // Claude Code from before those records, this computer only: the project's session files by time.
-      if (!exactSessionId && !argvSessionId && !machine && !fs.existsSync(claudeSessionsDir({ homeDir, env: runEnv }))) {
-        exactSessionId = resolveClaudeSessionIdFromDisk({ cwd: termCwd, createdMs: info?.created_ms || 0, homeDir });
-      }
-    } else if (canonicalAgent === "pi" && !argvSessionId && !machine) {
-      exactSessionId = resolvePiSessionIdFromDisk({ cwd: termCwd, createdMs: info?.created_ms || 0, homeDir });
-    }
-  }
+  exactSessionId ||= claudePidSid;
   const verdict = classifyRestartPreflight({
     termInfo: info,
     machineConnected: payload.machineConnected !== false,

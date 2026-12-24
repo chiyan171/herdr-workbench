@@ -468,36 +468,6 @@ export function buildShellResetCommand(shellKind = "posix") {
 }
 
 /**
- * Encode a working directory into Pi's `~/.pi/agent/sessions/--<encoded>--/` directory name.
- * Matches Pi's real on-disk encoding: strip leading slash, replace `/`, `\`, and `:` with `-`.
- */
-export function encodePiSessionDirName(cwd) {
-  const clean = normalizeDir(cwd);
-  if (!clean || clean === "(Unknown)") return "";
-  const body = clean.replace(/^[/\\]+/, "").replace(/[/\\]+$/, "").replace(/[/\\:]/g, "-");
-  return body ? `--${body}--` : "";
-}
-
-/**
- * Extract an exact live session ID already displayed on screen BEFORE exiting.
- * - Codex CLI (0.177+) prints its exact UUIDv7 in the bottom status bar (`· 0.178.0 · 01a2814a-...`),
- *   even when launched fresh as `codex` without `resume <id>`, and handles soft-wrapped UUID lines.
- */
-export function extractLiveSessionIdFromScreen(agent, screenText = "") {
-  const clean = stripAnsiCodes(screenText || "");
-  if (!clean) return "";
-  if (agent === "codex") {
-    // Inspect bottom 14 lines (status bar area) and rejoin soft-wrapped UUID fragments (`01a2814a-14ec-\n  7292-...`).
-    const tail = clean.split("\n").slice(-14).join("\n");
-    const unwrapped = tail.replace(/([0-9a-f]{4,}-)\s*\n\s*([0-9a-f]{4,})/gi, "$1$2");
-    // Match UUID following Codex's status-bar bullet separator `· <uuid>` (preferring last occurrence on screen)
-    const matches = [...unwrapped.matchAll(/·\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi)];
-    if (matches.length) return matches[matches.length - 1][1];
-  }
-  return "";
-}
-
-/**
  * Detect Codex CLI's "This conversation is open in another app" exclusive-lock screen.
  */
 export function detectCodexSessionLockedScreen(screenText = "") {
@@ -673,10 +643,7 @@ export function classifyRestartPreflight({
   }
 
   const parsedArgv = parseSessionFromArgv(fgArgv);
-  const liveScreenSessionId = (!parsedArgv?.sessionId && !exactSessionId)
-    ? extractLiveSessionIdFromScreen(agent, screenText)
-    : "";
-  const trustedSessionId = parsedArgv?.sessionId || String(exactSessionId || "").trim() || liveScreenSessionId;
+  const trustedSessionId = parsedArgv?.sessionId || String(exactSessionId || "").trim();
   const draft = detectUnsentDraftHeuristic(agent, screenText);
   const codexLocked = agent === "codex" && detectCodexSessionLockedScreen(screenText);
 
