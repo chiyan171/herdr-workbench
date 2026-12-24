@@ -6,6 +6,7 @@
 // - "restart-shell-wrapped": 8-stage verified in-place restart on a shell-wrapped PTY (never closes tab/pane,
 //                            preserves original `keep` flag via ensureKeep=false, aborts on TOCTOU state change,
 //                            verifies old process exit + new process/agent/sessionId readback + settle check)
+// - "end-direct":            ends the agent of a terminal that has no shell and says what to start in another one
 // - "retry-launch":          safe 1-shot retry when terminal is already sitting at shell after a failed launch
 // - "lock-acquire" / "lock-release": atomic cross-process restart lock management for Direct-Exec fallback
 //
@@ -752,6 +753,42 @@ export async function runShellWrappedRestart({
   }
 }
 
+/**
+ * A terminal without a shell ends with its agent, so the agent can't come back in it. Ends the agent and returns what to
+ * start in another terminal: { ok, mode, sessionId, launchArgv }.
+ */
+export async function runEndDirectAction({
+  payload = {},
+  hcBin = "hc",
+  homeDir = os.homedir(),
+  env = null,
+  mockBinDir = process.env.HERDR_RESTART_MOCK_BIN_DIR || "",
+  allowSignals = true,
+  killFn = process.kill,
+  runner = null,
+} = {}) {
+  const addr = String(payload.address ?? "").trim();
+  const agent = payload.agent || "";
+  const runEnv = sanitizeHcEnv(env || buildSafeEnv(homeDir));
+  const { hcExec, hcGet, hcRead, hcKill } = runner || makeHcRunner({ hcBin, env: runEnv, mockBinDir, homeDir });
+  const machine = addr.includes("/") ? addr.slice(0, addr.lastIndexOf("/")) : "";
+  const [info, recorded] = await Promise.all([
+    hcGet(addr),
+    agent === "claude" ? resolveClaudeSessionIdByPid({ pid: payload.expectedFgPid, machine, homeDir, env: runEnv, hcExec }) : "",
+  ]);
+  if (info?.state !== "live") return { ok: false, code: "not-live", reason: "目标终端未运行或已关闭", ended: true };
+  const ended = await terminateAgentTerminal(
+    { address: addr, fgPid: payload.expectedFgPid },
+    { hcExec, hcGet, hcRead, hcKill, timings: payload.timings || {}, allowSignals, killFn, ensureKeep: false, abortIfEscalatedFromIdle: Boolean(payload.abortIfEscalatedFromIdle), allowExplicitProcess: true, initialInfo: info },
+  );
+  if (!ended.exited) return { ok: false, code: ended.status, reason: "Agent 没有退出或刚开始忙碌，已保持原样", ended: false };
+  const fgArgv = Array.isArray(payload.fgArgv) ? payload.fgArgv : [];
+  const next = payload.mode === "fresh" ? { mode: "fresh", sessionId: "" }
+    : sessionAfterExit({ agent, fgArgv, screen: ended.screen, asked: ended.method.startsWith("ctrl+c"), recorded });
+  if (!next) return { ok: false, code: "exit-id-missing", reason: "Agent 已退出，但没有给出恢复命令，所以没有新开会话。原来的对话还在「会话」列表里", ended: true };
+  return { ok: true, ...next, launchArgv: buildPreservedRestartArgv({ fgArgv, agent, ...next }) };
+}
+
 export async function runRetryLaunchAction({
   lockPath,
   payload = {},
@@ -842,6 +879,8 @@ async function main() {
     res = await runPreflightAction({ lockPath, payload });
   } else if (action === "restart-shell-wrapped") {
     res = await runShellWrappedRestart({ lockPath, payload });
+  } else if (action === "end-direct") {
+    res = await runEndDirectAction({ payload });
   } else if (action === "retry-launch") {
     res = await runRetryLaunchAction({ lockPath, payload });
   } else if (action === "lock-acquire") {

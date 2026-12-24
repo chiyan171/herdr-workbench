@@ -586,7 +586,7 @@ export function redactCommandForLog(cmd) {
  * Evaluate pre-restart recoverability tier & confirmation policy BEFORE touching the terminal.
  *
  * What happens to the conversation is settled after the exit (sessionAfterExit), not here. Asked first: a busy or blocked
- * agent, and unsent text. A direct-exec terminal ends with its agent, so there the session has to be known before.
+ * agent, and unsent text.
  */
 export function classifyRestartPreflight({
   termInfo = null,
@@ -716,7 +716,7 @@ export function classifyRestartPreflight({
   }
 
   // Resume: the agent names its session when it ends, so only what would be lost or cut short is asked about.
-  if ((shellWrapped || trustedSessionId) && EXIT_SCREEN_PRINTING_AGENTS.has(agent)) {
+  if (EXIT_SCREEN_PRINTING_AGENTS.has(agent)) {
     const reasons = [];
     if (blocked) reasons.push("正等待你确认/输入 (Needs you)");
     else if (busy) reasons.push("正在执行任务");
@@ -746,7 +746,7 @@ export function classifyRestartPreflight({
     };
   }
 
-  // Tier C: Cannot determine recoverability safely -> preserve live process!
+  // An agent that is not known to print a resume command.
   return {
     allowed: false,
     code: "unrecoverable-tier-c",

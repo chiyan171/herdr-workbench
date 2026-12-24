@@ -490,8 +490,9 @@ export async function terminateAgentTerminal(
     if (!isDone(info) || (info.state === "live" && !isConfirmedShell(info))) return failed;
   }
   const shellAlive = Boolean(info && info.state === "live");
-  if (exited && shellAlive && !candidate.preResume && !fastClose) {
-    screen = await hcRead(addr, 45);
+  // A terminal without a shell has ended with its agent; what it printed can still be read.
+  if (exited && !candidate.preResume && !fastClose) {
+    screen = (await hcRead(addr, 45)) || screen;
   }
   // Restart-safety: ensure surviving local shell-wrapped terminals are marked `keep=true` ONLY when requested
   // (Suspend sets ensureKeep=true; single-session Restart sets ensureKeep=false to preserve original keep lifecycle).

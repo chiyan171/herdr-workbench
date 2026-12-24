@@ -823,12 +823,7 @@ export default class Pane extends View {
             });
           }
         } else {
-          // Direct-Exec compatibility path (non-atomic split + close, ONLY for Tier A exact ID or explicit Fresh)
-          if (pre.mode === "resume" && !pre.sessionId) {
-            finalSameSession = true;
-            notify({ title: "已保留原会话", body: "Direct-Exec 终端缺少退出前 Session ID，已阻止关闭窗格", level: "warning", timeout: 4200 });
-            return;
-          }
+          // The terminal is the agent itself, without a shell: it ends with the agent, which comes back in a pane beside it.
           const lockAcq = await this._runRestartWorker("lock-acquire", {
             address: addr, token, mode: pre.mode, machine: pre.machine || "", agent: pre.agent || "",
           }, 8000, cx);
@@ -861,7 +856,19 @@ export default class Pane extends View {
             const newAddr = newPane.terminal;
             this._setRestartLockMirror(newAddr, { token, mode: pre.mode, startedAt: Date.now(), expiresAt: Date.now() + 120000 });
 
-            // Close old direct-exec pane cleanly so old process terminates & releases session lock
+            const ended = await this._runRestartWorker("end-direct", {
+              address: addr, agent: pre.agent || "", mode: pre.mode, fgArgv: pre.fgArgv || [], expectedFgPid: pre.fgPid || null,
+              abortIfEscalatedFromIdle: Boolean(pre.abortIfEscalatedFromIdle),
+            }, isRemote ? 60000 : 30000, cx);
+            if (!ended.ok) {
+              finalSameSession = !ended.ended;
+              releaseReason = ended.reason || "重启未完成";
+              this._setRestartLockMirror(newAddr, null);
+              if (!ended.ended) run("pane.close", { pane: newPane.pane });
+              notify({ title: "会话重启未完成", body: releaseReason, level: "warning", timeout: 4800 });
+              return;
+            }
+
             run("pane.close", { pane: paneObj.pane });
             for (let i = 0; i < 30; i++) {
               await cx.sleep(100);
@@ -875,9 +882,9 @@ export default class Pane extends View {
               token: `${token}-compat`,
               machine: pre.machine || "",
               agent: pre.agent || "",
-              mode: pre.mode,
-              sessionId: pre.sessionId || "",
-              launchArgv: pre.targetArgv || [],
+              mode: ended.mode,
+              sessionId: ended.sessionId,
+              launchArgv: ended.launchArgv,
               cwd: pre.cwd || paneObj.cwd || "",
               oldFgPid: pre.fgPid || null,
             }, isRemote ? 65000 : 40000, cx);
@@ -895,9 +902,9 @@ export default class Pane extends View {
             run("pane.focus", { pane: newPane.pane });
 
             migratedTerminal = newAddr;
-            finalSameSession = Boolean(res.ok && res.verified && pre.mode === "resume");
+            finalSameSession = Boolean(res.ok && res.verified && ended.mode === "resume");
             if (res.ok && res.verified) {
-              notify({ title: "已通过兼容路径重启会话", body: `${pre.agent || "Agent"} 已在原标签页恢复`, level: "success", timeout: 2800 });
+              notify({ title: ended.mode === "fresh" ? "已全新重启会话" : "会话已重启", body: `${pre.agent || "Agent"} 已在原标签页${ended.mode === "fresh" ? "启动新会话" : "恢复原会话"}`, level: "success", timeout: 2800 });
             } else {
               releaseReason = res.reason || "兼容路径恢复未确认";
               notify({ title: "兼容重启未完成", body: releaseReason, level: "warning", timeout: 4500 });

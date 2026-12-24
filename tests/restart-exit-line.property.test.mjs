@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
+import { runEndDirectAction, runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
 
 const OLD = "11111111-1111-4111-8111-111111111111";
 const NOW = "22222222-2222-4222-8222-222222222222";
@@ -187,4 +187,21 @@ test("EL9: the restart is over once the agent is up, not when the slow send come
   f.runner.hcExec = async (args) => (args[0] === "send" ? { code: 1, stdout: "", stderr: "no route" } : plain(args));
   const bad = await restart(f, "claude");
   assert.deepEqual([bad.code, bad.reason, bad.retrySpec.sessionId], ["send-failed", "no route", NOW]);
+});
+
+test("EL10: an agent without a shell under it is ended, and its conversation is named for the pane beside it", async () => {
+  for (const [agent, a] of Object.entries(AGENTS)) {
+    for (const [prints, mode] of [[a.exit(NOW), "resume"], [a.empty ?? [], "fresh"]]) {
+      let live = true;
+      const runner = {
+        hcGet: async () => ({ address: "t1", state: live ? "live" : "finished", pid: 200, argv: a.argv, status: { app: a.app, state: "idle" }, foreground: { pid: 200, name: a.argv[0], argv: a.argv } }),
+        hcRead: async () => (live ? "> chat" : ["> chat", ...prints].join("\n")),
+        hcExec: async (args) => { if (args[0] === "keys" && args.length === 4) live = false; return { code: 0, stdout: "", stderr: "" }; },
+      };
+      const res = await runEndDirectAction({ runner, homeDir: os.tmpdir(), allowSignals: false, payload: { address: "t1", agent, mode: "resume", fgArgv: a.argv, expectedFgPid: 200, timings: TIMINGS } });
+      assert.equal(res.ok, true, `${agent}: ${res.reason}`);
+      assert.equal(res.mode, mode);
+      assert.deepEqual(res.launchArgv, mode === "fresh" ? a.argv : [...a.argv, a.resume[0].replace(/^-s$/, "--session"), NOW]);
+    }
+  }
 });

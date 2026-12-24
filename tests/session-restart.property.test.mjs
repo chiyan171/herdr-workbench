@@ -164,7 +164,7 @@ test("SR2: 3-tier preflight & full safety matrix (Tier A/B/C, Working/Blocked/Ru
   assert.equal(tB.sessionId, "");
   assert.equal(tB.needsConfirm, false);
 
-  // Tier C (Direct-Exec with NO pre-exit ID) -> REFUSES Resume, keeps original session intact!
+  // No shell under it: also allowed, the session is named at the exit. An agent that names none is left alone.
   const directNoId = {
     address: "t9",
     state: "live",
@@ -176,8 +176,9 @@ test("SR2: 3-tier preflight & full safety matrix (Tier A/B/C, Working/Blocked/Ru
     foreground: { pid: 300, name: "codex", argv: ["codex", "--no-daemon"] },
   };
   const tC = classifyRestartPreflight({ termInfo: directNoId });
-  assert.equal(tC.allowed, false);
-  assert.equal(tC.tier, "C");
+  assert.equal(tC.allowed, true);
+  assert.equal(tC.shellWrapped, false);
+  assert.equal(classifyRestartPreflight({ termInfo: { ...directNoId, argv: ["goose"], status: { app: "goose", state: "idle" }, foreground: { pid: 300, name: "goose", argv: ["goose"] } } }).allowed, false);
 
   // Non-agent foreground program (`vim`) -> BLOCKED!
   const vimTerm = {

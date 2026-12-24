@@ -19,6 +19,7 @@ import {
   releaseRestartLock,
   runPreflightAction,
   runRetryLaunchAction,
+  runEndDirectAction,
   runShellWrappedRestart,
 } from "./session-restart.mjs";
 import {
@@ -148,6 +149,9 @@ export function createSessionDaemonServer({
         runner: sharedRunner,
         onBackgroundTask: trackBackgroundTask,
       });
+    }
+    if (action === "end-direct") {
+      return runEndDirectAction({ payload, hcBin, homeDir, env: runEnv, mockBinDir, killFn, runner: sharedRunner });
     }
     if (action === "retry-launch") {
       return runRetryLaunchAction({ lockPath, payload, hcBin, homeDir, env: runEnv, mockBinDir, runner: sharedRunner });
