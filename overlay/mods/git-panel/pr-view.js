@@ -1619,16 +1619,22 @@ export class ForgeController {
               return actBtn(`fg-co-${it.key}`, "Checkout", (cx) => this.runAction(ctx, "Checkout", () => forge.checkoutItem(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo }), cx, { refreshGit: true }), { off: !sameRepo })
                 .tooltip(sameRepo ? `检出 ${kindName} 分支到本地工作区 (${verifiedFetch})` : `此 ${kindName} 属于 ${shortRepoName(itemRepo)}，与当前工作区 fetch 远端不一致`);
             })())
-            .child(actBtn(`fg-wt-${it.key}`, "Worktree 打开", () => {
-              setShared("agent-orchestrator.open", {
-                mode: "worktree-create",
-                folder: ctx.root,
-                on: ctx.on ?? null,
-                prNumber: it.number,
-                forgeKind: this.provider,
-                at: Date.now(),
-              });
-            }).tooltip(`基于此 ${kindName} 新建隔离 Worktree Space 并可选自动启动 Agent`))
+            .child((() => {
+              const remote = resolveVerifiedRemote(ctx?.remotes, this.provider, itemRepo, { direction: "fetch" });
+              return actBtn(`fg-wt-${it.key}`, "Worktree 打开", () => {
+                setShared("agent-orchestrator.open", {
+                  mode: "worktree-create",
+                  folder: ctx.root,
+                  on: ctx.on ?? null,
+                  prNumber: it.number,
+                  prRemote: remote,
+                  prRepo: itemRepo,
+                  forgeKind: this.provider,
+                  at: Date.now(),
+                });
+              }, { off: !remote })
+                .tooltip(remote ? `基于此 ${kindName} (${remote}) 新建隔离 Worktree Space 并可选自动启动 Agent` : `此 ${kindName} 属于 ${shortRepoName(itemRepo)}，与当前工作区 fetch 远端不一致`);
+            })())
             .when(it.state === "open", (e) => e
               .child(actBtn(`fg-mg-${it.key}`, "Merge…", () => { this.mergeConfirm = !this.mergeConfirm; }, { accent: true }))
               .child(actBtn(`fg-rb-${it.key}`, isGl ? "Rebase" : "更新分支", (cx) => this.runAction(ctx, "更新分支", () => forge.updateBranch(this.provider, it.number, { cwd: ctx.root, on: ctx.on, repo: itemRepo }), cx, { reloadDetail: true })))

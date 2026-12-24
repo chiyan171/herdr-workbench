@@ -37,17 +37,25 @@ export function computeWorktreePath(repoRoot, branchOrPr, baseDir = "") {
   return winStyle && !rawBase ? candidate.replace(/\//g, "\\") : candidate;
 }
 
-export function buildPrRefspec(prNumber, forgeKind = "github") {
+/** `remote`: where the PR's repository is. Two repositories can both have a #42, so only origin's gets the short branch name. */
+export function buildPrRefspec(prNumber, forgeKind = "github", remote = "origin") {
   const num = Number(String(prNumber ?? "").replace(/^#/, "").trim());
   if (!Number.isInteger(num) || num <= 0) {
     throw new Error("PR/MR number must be a positive integer.");
   }
   const isGitLab = String(forgeKind ?? "").toLowerCase().includes("gitlab");
-  const localBranch = isGitLab ? `mr-${num}` : `pr-${num}`;
+  const localBranch = `${isGitLab ? "mr" : "pr"}-${num}${remote === "origin" ? "" : `-${remote}`}`;
   const refspec = isGitLab
     ? `refs/merge-requests/${num}/head:refs/heads/${localBranch}`
     : `refs/pull/${num}/head:refs/heads/${localBranch}`;
   return { num, localBranch, refspec, forgeKind: isGitLab ? "gitlab" : "github" };
+}
+
+/** Whether a remote's address still leads to `repo` (owner/name, or host/group/name). */
+export function remoteIsRepo(url, repo) {
+  const parts = (x) => String(x ?? "").trim().toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).filter(Boolean);
+  const want = parts(repo), path = want.length > 2 && want[0].includes(".") ? want.slice(/^\d+$/.test(want[1]) ? 2 : 1) : want;
+  return path.length > 1 && parts(url).slice(-path.length).join("/") === path.join("/");
 }
 
 export function buildWorktreeInspectScript() {

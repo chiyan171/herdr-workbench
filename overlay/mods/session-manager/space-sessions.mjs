@@ -26,7 +26,7 @@ import {
   isAutomatedHelperPrompt, isConfirmedShell, isScheduledSession, reconcileLiveTerminals, sessionItemKey, SUSPEND_STORE_VERSION, withoutSkipPermissions,
 } from "./core.js";
 import {
-  buildShellRestartCommand, detectBrandNewEmptyAgent, detectTargetShell, detectUnsentDraftHeuristic,
+  buildShellRestartCommand, detectBrandNewEmptyAgent, detectTargetShell, detectUnsentDraftHeuristic, printedResume,
 } from "./restart-core.js";
 import { runRemotePython } from "./remote-exec.js";
 import { collectSessions } from "./session-index.mjs";
@@ -711,6 +711,43 @@ async function purgeRemote(hcExec, machine, items, timeoutMs) {
   return { ...answer, whyNot: (p) => none || (answer.failed ?? []).find((f) => f.agent === p.agent && f.id === p.id)?.reason || "" };
 }
 
+/**
+ * Ends the agent open in `item.address`, so that it writes nothing back, and lets it say which session was open: `id` comes from
+ * how it was started, and /clear or /new leaves that one behind. Gives { agent, id } to erase, or why nothing may be erased,
+ * with the session that was open (`now`) when it is another one.
+ */
+async function endForDelete({ item, machine, agent, id, runner, timings, killFn, sessionsOf }) {
+  const address = String(item.address || "").trim();
+  const info = address ? await runner.hcGet(address) : { state: "missing" };
+  if (!info) return { reason: "没能确认终端里的 Agent 是否还在运行，所以没有删除，请稍后重试" };
+  if (info.state !== "live" || isConfirmedShell(info)) return { agent, id };
+  const wrapped = isShellWrappedTerminal(info);
+  if (!wrapped && item.isOnlyTabInSpace && !item.hasSpaceGuard) return { needsSpaceGuard: true };
+  const program = inferAgentFromTerminal(info, { allowRemote: true }) || agent;
+  const fgArgv = info.foreground?.argv ?? info.argv;
+  const res = await terminateAgentTerminal(
+    { address, fgPid: info.foreground?.pid || info.pid, fgName: info.foreground?.name || "" },
+    {
+      ...runner, killFn, timings, ensureKeep: false,
+      abortIfEscalatedFromIdle: false, expectedSessionId: (parseResumeFromArgv(fgArgv) || (!wrapped && parseResumeFromArgv(info.argv)))?.sessionId ?? "",
+      allowExplicitProcess: Boolean(program),
+      initialInfo: info,
+      initialInfoFreshMs: 10,
+    },
+  );
+  if (!res.exited) return { reason: "无法终止运行中的会话进程，为防数据损坏已取消删除" };
+  const open = printedResume({ agent: program, fgArgv, screen: res.screen })?.sessionId;
+  if (!open) return { reason: "Agent 已退出，但没有给出会话号，不能确定要删哪一条，所以没有删除。它若有记录，可在已关闭的会话里删除" };
+  if (id && open !== id) {
+    const key = sessionItemKey({ machine, agent: program, id: open });
+    return {
+      reason: "终端里的对话已经换过，不是选中的那一条，所以没有删除",
+      now: { id: open, key, agent: program, title: findSession(sessionsOf(machine), key)?.title || "" },
+    };
+  }
+  return { agent: program, id: open, stopped: true, shellAlive: Boolean(res.shellAlive) };
+}
+
 export async function runDelete({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, killFn = process.kill, runner = null }) {
   const machine = normalizeMachine(payload.machine);
   const env = buildSafeEnv(homeDir);
@@ -731,52 +768,13 @@ export async function runDelete({ dataDir, payload = {}, homeDir = os.homedir(),
     }
   }
 
-  // If this session is currently open in a live terminal, terminate the agent process FIRST
-  // so it never writes back to SQLite/files after deletion.
-  let shellAlive = false, stopped = false;
-  if (address) {
-    const info = await hcGet(address);
-    if (info?.state === "live" && !isConfirmedShell(info)) {
-      const wrapped = isShellWrappedTerminal(info);
-      const running = parseResumeFromArgv(info.foreground?.argv) || (!wrapped ? parseResumeFromArgv(info.argv) : null);
-      if (!agent) agent = inferAgentFromTerminal(info, { allowRemote: true }) || "";
-      if (!id && running?.sessionId) id = running.sessionId;
-      if (!wrapped && payload.isOnlyTabInSpace && !payload.hasSpaceGuard) return { ok: false, needsSpaceGuard: true };
-      const res = await terminateAgentTerminal(
-        { address, fgPid: info.foreground?.pid || info.pid, fgName: info.foreground?.name || "" },
-        {
-          hcExec, hcGet, hcRead, hcKill, killFn, timings: payload.timings ?? {}, ensureKeep: false,
-          abortIfEscalatedFromIdle: false, expectedSessionId: running?.sessionId ?? "",
-          allowExplicitProcess: Boolean(agent),
-          initialInfo: info,
-          initialInfoFreshMs: 10,
-          fastClose: Boolean(id),
-        },
-      );
-      if (!res.exited) {
-        return { ok: false, reason: "无法终止运行中的会话进程，为防数据损坏已取消删除" };
-      }
-      shellAlive = Boolean(res.shellAlive);
-      stopped = true;
-      if (!id) {
-        const fromScreen = parseResumeFromScreen(res.screen);
-        if (fromScreen?.sessionId) id = fromScreen.sessionId;
-      }
-      if ((!id || !sourcePath) && agent) {
-        const { sessions } = loadSessions(dataDir, machine ? [machine] : []);
-        if (!id) {
-          const matched = matchStrictSessionFallback(sessions, {
-            agent, machine, cwd: info.foreground?.cwd || info.cwd || "", title: payload.title || info.title || "", tabName: payload.title || "",
-          }, new Set());
-          if (matched?.sessionId) id = matched.sessionId;
-        }
-        if (id && !sourcePath) {
-          const rec = findSession(sessions, sessionItemKey({ machine, agent, id }));
-          if (rec?.source_path) sourcePath = String(rec.source_path);
-        }
-      }
-    }
-  }
+  const ended = await endForDelete({
+    item: payload, machine, agent, id, runner: { hcExec, hcGet, hcRead, hcKill }, timings: payload.timings ?? {}, killFn,
+    sessionsOf: (m) => loadSessions(dataDir, m ? [m] : []).sessions,
+  });
+  if (ended.needsSpaceGuard || ended.reason) return { ok: false, ...ended };
+  ({ agent, id } = ended);
+  const { stopped = false, shellAlive = false } = ended;
 
   if (!agent || !isSafeSessionId(id)) {
     return { ok: false, reason: "找不到可删除的会话 ID 或类型（可能是尚未落盘的新建空会话）" };
@@ -910,7 +908,6 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
     let key = String(item.key || "").trim();
     let sourcePath = String(item.sourcePath || "").trim();
     const address = String(item.address || "").trim();
-    let stopped = false;
     if (key && (!agent || !id)) {
       const body = machine && key.startsWith(`${machine}:`) ? key.slice(machine.length + 1) : key;
       const sep = body.indexOf(":");
@@ -919,47 +916,13 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
         if (!id) id = body.slice(sep + 1);
       }
     }
-    if (address) {
-      const info = await hcGet(address);
-      if (info?.state === "live" && !isConfirmedShell(info)) {
-        const wrapped = isShellWrappedTerminal(info);
-        const running = parseResumeFromArgv(info.foreground?.argv) || (!wrapped ? parseResumeFromArgv(info.argv) : null);
-        if (!agent) agent = inferAgentFromTerminal(info, { allowRemote: true }) || "";
-        if (!id && running?.sessionId) id = running.sessionId;
-        const res = await terminateAgentTerminal(
-          { address, fgPid: info.foreground?.pid || info.pid, fgName: info.foreground?.name || "" },
-          {
-            hcExec, hcGet, hcRead, hcKill, killFn, timings: payload.timings ?? {}, ensureKeep: false,
-            abortIfEscalatedFromIdle: false, expectedSessionId: running?.sessionId ?? "",
-            allowExplicitProcess: Boolean(agent),
-            initialInfo: info,
-            initialInfoFreshMs: 10,
-            fastClose: Boolean(id),
-          },
-        );
-        if (!res.exited) {
-          return { ok: false, item, reason: "无法终止运行中的会话进程，为防数据损坏已取消删除" };
-        }
-        stopped = true;
-        if (!id) {
-          const fromScreen = parseResumeFromScreen(res.screen);
-          if (fromScreen?.sessionId) id = fromScreen.sessionId;
-        }
-        if ((!id || !sourcePath) && agent) {
-          const sessions = sessionsOf(machine);
-          if (!id) {
-            const matched = matchStrictSessionFallback(sessions, {
-              agent, machine, cwd: info.foreground?.cwd || info.cwd || "", title: item.title || info.title || "", tabName: item.title || "",
-            }, new Set());
-            if (matched?.sessionId) id = matched.sessionId;
-          }
-        }
-      }
-    }
+    const ended = await endForDelete({ item, machine, agent, id, runner: { hcExec, hcGet, hcRead, hcKill }, timings: payload.timings ?? {}, killFn, sessionsOf });
+    if (ended.reason) return { ok: false, item, reason: ended.reason, now: ended.now };
+    ({ agent, id } = ended);
     if (!agent || !isSafeSessionId(id)) {
       return { ok: false, item, reason: "找不到可删除的会话 ID 或类型（可能是尚未落盘的新建空会话）" };
     }
-    const busy = stopped ? "" : await whyBusy({ machine, agent, id });
+    const busy = ended.stopped ? "" : await whyBusy({ machine, agent, id });
     if (busy) return { ok: false, item, reason: busy };
     if (!key) key = sessionItemKey({ machine, agent, id });
     if (!sourcePath) {
@@ -975,7 +938,7 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
   const remoteByMachine = new Map();
   for (const p of prepared) {
     if (!p.ok) {
-      failed.push({ key: p.item.key || "", address: p.item.address || "", title: p.item.title || p.item.id || p.item.address || "", reason: p.reason });
+      failed.push({ key: p.item.key || "", address: p.item.address || "", title: p.item.title || p.item.id || p.item.address || "", reason: p.reason, now: p.now });
       continue;
     }
     if (p.machine) {
@@ -1065,7 +1028,8 @@ async function main() {
     process.exit(2);
   }
   const res = await actions[action]({ dataDir, payload: payloadFile ? readJsonSafe(payloadFile, {}) : {} });
-  process.stdout.write(JSON.stringify(res) + "\n");
+  // A resume is known before its send comes back. Nobody waits for that one.
+  process.stdout.write(JSON.stringify(res) + "\n", () => process.exit(0));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
