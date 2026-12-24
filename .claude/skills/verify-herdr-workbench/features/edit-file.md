@@ -9,6 +9,7 @@ A person finds a file by name, edits it in a tab and saves it to disk.
 - `edit-format` applies Markdown shortcuts.
 - `edit-draft` keeps unsaved text over a restart.
 - `edit-split` shows two files side by side.
+- `edit-ask` sends the selected lines to an Agent, with path, line numbers, machine and a line of the person's own.
 - `edit-conflict` offers a choice when the file changes on disk during an edit.
 
 ## How to get to it (user POV)
@@ -32,6 +33,7 @@ Preconditions:
 - **Too much unsaved text.** Herdr keeps 8 MiB of it for a `Files` tab. Make nine files of 340,000 Chinese characters and type a line in each: at the eighth or ninth the bar `Too much unsaved text to keep` shows and the status bar says `Unsaved, not kept`. Save any of them and the bar goes.
 - **Split.** `node $V key 'cmd-\'`, `node $V shot edit-split`. `cmd-w` closes a side.
 - **Format shortcut.** `node $V key cmd-b` in `app.js`, then `node $V text`. Today `**` lands in the JavaScript file. That is a known defect of all the format keys, in every file type; `node $V key cmd-z` takes it back.
+- **Selected lines to an Agent.** `node $V agent` first, then go back to the file's tab. Select with `node $V key shift-down`, `node $V do file-editor.ask-agent`, `node $V see "问 Agent"`, `node $V type "why?"`, `node $V key enter`. `node $V hc read <terminal>` shows `[editor] <name> — lines a-b`, `file: <path>:a-b`, the lines and the question; with unsaved text also `unsaved:`. A right click in the text shows `发给 Agent`, which needs an unlocked screen.
 - **Open from the dock.** `node $V key cmd-alt-b`, `node $V click "README.md"`, `node $V see "Seed text"`.
 - **Changed on disk.** On a fresh `up`, open `app.js`, `node $V key cmd-down`, `node $V type "// my edit"`, then `echo "export const answer = 42;" > $D/src/app.js`. `node $V see "changed on disk" 15` shows a bar with two buttons. `node $V click "Load the file"`. The file's text shows, and `node $V key cmd-z` brings `// my edit` back.
 - **Changed on disk, found by a save.** Edit `app.js` without saving, change the file on disk with `echo`, then `node $V key cmd-s`. `node $V see "changed on disk" 8` shows the same bar, and `cat $D/src/app.js` still has the text from disk.

@@ -159,6 +159,65 @@ for (const [from, ask] of Object.entries(ASK)) {
   });
 }
 
+test("the selected lines go to the agent with their place, and say when they are not saved", async () => {
+  W.spaces = [{ id: "s1", active: true, machine: null, tabs: [] }];
+  W.terminals = [terminal("t1", false, { space: "s1" }), terminal("t2", true, { space: "s1" })];
+  W.exec = answers();
+  const text = "one\ntwo\n  three\nfour ``` four\nfive\n", at = (words) => text.indexOf(words);
+  /** What the agent gets for this selection, and what the person reads before it is sent. */
+  async function sent(start, end, more = {}, note = "") {
+    W.did = [];
+    const d = { name: "a.js", path: "/w/src/a.js", on: null, text, state: { selected_range: () => ({ start, end }) }, ...more };
+    Object.assign(new FileEditor(), { cur: {}, doc: () => d }).command("ask-agent", cx);
+    const box = dialog();
+    box.input.set_value(note);
+    box.input.heard.submit({}, cx);
+    await settled();
+    assert.deepEqual(sends().map((s) => s.to), ["t2"]);
+    return { text: sends()[0].text, detail: box.info.ask.detail };
+  }
+  assert.equal((await sent(at("wo"), at("three") + 2, {}, "Why three?")).text, '[editor] a.js — lines 2-3\nfile: /w/src/a.js:2-3 (on this computer)\n\n```\ntwo\n  three\n```\n\nWhy three?');
+  assert.match((await sent(at("two"), at("  three"))).text, /line 2\nfile: \/w\/src\/a\.js:2 [^]*```\ntwo\n```$/, "the line after the last line break is not selected");
+  assert.match((await sent(at("four") + 2, at("four") + 2)).text, /a\.js:4 [^]*\n````\nfour ``` four\n````$/, "a cursor is its line, and the text can't end its own block");
+  assert.match((await sent(0, 0)).text, /a\.js:1 [^]*```\none\n```$/);
+
+  const box = await sent(0, text.length, { on: "box", dirty: true });
+  assert.match(box.text, /lines 1-5\nfile: \/w\/src\/a\.js:1-5 \(on machine "box"\)\nunsaved: /);
+  assert.match(box.detail, /未保存/);
+  assert.doesNotMatch((await sent(0, 0)).text, /unsaved|cut/);
+
+  const long = await sent(0, 40000, { text: "x".repeat(40000) });
+  assert.ok(long.text.length < 12400 && /\ncut: /.test(long.text) && /太长/.test(long.detail));
+});
+
+test("without an agent or a text, the editor says so and opens nothing", () => {
+  const d = { name: "a.js", path: "/w/a.js", text: "one", state: { selected_range: () => ({ start: 0, end: 0 }) } };
+  W.terminals = [terminal("t1", false)];
+  Object.assign(new FileEditor(), { cur: {}, doc: () => d }).command("ask-agent", cx);
+  assert.match(W.notes.at(-1).title, /没有正在运行的 Agent/);
+  W.terminals = [terminal("t2", true)];
+  for (const none of [null, { ...d, state: null }, { ...d, preview: true }]) {
+    W.notes = [];
+    Object.assign(new FileEditor(), { cur: {}, doc: () => none }).command("ask-agent", cx);
+    assert.match(W.notes[0].title, /没有可以发的内容/);
+  }
+  assert.equal(dialog(), null);
+});
+
+test("a right click in the text offers the lines to an agent", async () => {
+  W.terminals = [terminal("t2", true)];
+  const d = { n: 7, name: "a.js", path: "/w/a.js", text: "one\ntwo", state: { selected_range: () => ({ start: 4, end: 7 }) } };
+  const e = Object.assign(new FileEditor(), { editor: "e1", sides: [], docs: [d] });
+  e.openTextMenu(d);
+  const { tabMenu } = W.did.at(-1)[1].props;
+  W.shared.set("file-editor.tab-action", { editor: tabMenu.editor, tab: tabMenu.tab, name: tabMenu.items[0][0] }); // as a press in the menu does
+  W.did = [];
+  e.seen = {};
+  e.requests(cx);
+  await settled();
+  assert.match(dialog().info.ask.prompt, /a\.js:2 [^]*\ntwo\n/);
+});
+
 test("the dialog sends nothing to an agent that waits for a yes, nor when the last agent has gone", async () => {
   W.terminals = [terminal("t2", true, { status: "blocked" })];
   W.exec = answers();

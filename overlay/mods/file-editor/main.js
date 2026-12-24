@@ -103,6 +103,8 @@ const SEARCH = "project-search", ASK = "project-search.toggle-ask";
 const FRESH = 10000;
 // More text than this is shown cut short, and read-only.
 const MOST = 400000;
+// More of a file's lines than this don't go into one message: a Windows command line ends at 32767 characters.
+const ASK_MOST = 12000;
 // How often the file shown is read again, to notice a change made elsewhere (an agent, git),
 // and how often the timer asks whether that is due: coming back to Herdr reads at the next tick.
 const LOOK_EVERY = 5000, LOOK_TICK = 1000;
@@ -1379,6 +1381,19 @@ export default class FileEditor extends View {
     openOverlay({ mod: "git-diff", kind: "dialog", width: 480, height: 270, props: { reviewNotes: { root: pathParent(d.path), on: d.on ?? null, ask } } });
   }
 
+  // The selected lines of a text, and where they are.
+  askLines(d) {
+    if (!this.agentRuns()) return;
+    const { first, last, text } = edit.wholeLines(d.text, this.cursor(d)), most = text.slice(0, ASK_MOST), cut = most.length < text.length;
+    const fence = "`".repeat(Math.max(3, ...(most.match(/`+/g) ?? []).map(run => run.length + 1)));
+    const at = first === last ? `${first}` : `${first}-${last}`;
+    const out = [`[editor] ${d.name} — ${first === last ? "line" : "lines"} ${at}`, `file: ${d.path}:${at} (${d.on ? `on machine "${d.on}"` : "on this computer"})`];
+    const detail = [...out];
+    if (d.dirty) { out.push("unsaved: the file on disk does not have this text yet"); detail.push("有未保存的修改：发送的是编辑器里的内容，磁盘上的文件还不一样"); }
+    if (cut) { out.push(`cut: only the first ${ASK_MOST} characters of these lines are here`); detail.push(`选中的内容太长：只发送前 ${ASK_MOST} 个字符`); }
+    this.askAgent(d, { title: `问 Agent · ${d.name}`, detail: detail.join("\n"), prompt: [...out, "", fence, most, fence].join("\n") });
+  }
+
   docViewKey(d, e, cx) {
     const dv = d?.dv, p = dv?.preview;
     if (!dv || !p || p.state !== "ready") return false;
@@ -2553,6 +2568,7 @@ export default class FileEditor extends View {
     if (action === "select") { this.show(d, cx); return; }
     // What it asks, it asks on the tab's side: the keyboard goes there.
     this.enter(d.side);
+    if (action === "ask-agent") return this.askLines(d);
     if (action === "reveal-in-files") return this.revealInFiles(d);
     if (action === "reveal-in-finder") return this.revealInFinder(d);
     if (action === "copy-path") return this.copyDocPath(d, false, cx);
@@ -2831,6 +2847,10 @@ export default class FileEditor extends View {
     }
     if (name === "page-next" || name === "page-prev") return this.previewPage(d, name === "page-next" ? 1 : -1, cx);
     if (name === "ask-agent" && d?.dv?.preview?.state === "ready") return this.docViewAct(d, "agent", cx);
+    if (name === "ask-agent") {
+      if (d?.state && (!d.preview || d.markdown)) return this.askLines(d);
+      return notify({ title: "没有可以发的内容", body: "先切到文件的文本视图，或等文档预览显示出来", level: "warning" });
+    }
     if (name === "find-next") return this.step(1);
     if (name === "find-prev") return this.step(-1);
     if (name === "escape") {
@@ -3111,6 +3131,11 @@ export default class FileEditor extends View {
     else if (src.markdown && src.state) items.push(["preview-aside", "Preview to the Side", true]);
     openOverlay({ mod: MOD, kind: "popup", width: 208, height: items.length * 28 + 14,
       props: { tabMenu: { editor: this.editor, tab: d.n, items } } });
+  }
+
+  // A right click in the text.
+  openTextMenu(d) {
+    openOverlay({ mod: MOD, kind: "popup", width: 208, height: 42, props: { tabMenu: { editor: this.editor, tab: d.n, items: [["ask-agent", "发给 Agent", true]] } } });
   }
 
   renderTabMenu() {
@@ -4325,6 +4350,7 @@ export default class FileEditor extends View {
                   this.linkPress = linkModifier(e) && e.click_count === 1 ? { doc: d, x: e.position.x, y: e.position.y } : null;
                 })
                 .on_mouse_up("left", (e, cx) => this.sourceLink(d, e, cx))
+                .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openTextMenu(d); })
                 .child(Editor.new(d.state).font_family(settings().font_family).text_size(textSize()).flex_1().min_h(0)))
               .when(d.head !== null, el => el.child(this.ruler(t, d))))
         // Floating overlays inside content wrapper (Zero-CLS + click-through protected)
