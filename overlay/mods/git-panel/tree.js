@@ -30,9 +30,8 @@ export function collectNodePaths(node, stageableOnly = false) {
   return out;
 }
 
-// For a folder and for its row. They may not hold what holds them, as a getter made for each would:
-// Herdr's engine frees at once what nothing refers to, but what is in a circle stays, and seven lists
-// of 50000 files fill its memory.
+// For a folder and for its row. They may not hold what holds them, as a getter made for each would: Herdr's engine
+// frees at once what nothing refers to, but a circle only now and then, and a list of 50000 files is big.
 const LAZY_PATHS = {
   paths: { enumerable: false, get() { return collectNodePaths(this, false); } },
   stagePaths: { enumerable: false, get() { return collectNodePaths(this, true); } },
