@@ -4,6 +4,8 @@
 // <folder>/forge.json is what they know, <folder>/forge.log gets a line for each call: the program, the token it was given,
 // what was asked.
 //   { "me": "me", "public": false, "members": ["bob"], "mode": "" | "net" | "auth" | "limit", "log": "what a failed job printed",
+//     "old": false (a gh that does not know the field autoMergeRequest),
+//     "runs": [{ "databaseId": 11, "headSha": "<sha>", "status": "completed", "conclusion": "failure", "workflowName": "CI", "url": "https://github.com/o/r/actions/runs/11" }],
 //     "prs": { "7": { "state": "open" | "merged" | "closed", "conflict": false, "sha": "a1",
 //       "checks": [{ "name": "test", "id": 1, "state": "running" | "pass" | "fail", "required": false }],
 //       "comments": [{ "id": 1, "by": "bob", "as": "NONE", "at": "2026-01-01T00:00:00Z", "body": "text",
@@ -103,6 +105,8 @@ else if (world.mode === "auth") quit("To get started with GitHub CLI, please run
 else if (world.mode === "limit") quit("gh: API rate limit exceeded for user ID 1. (HTTP 403)", 1);
 else if (args[0] === "api") process.stdout.write(line(api()));
 else if (args[0] === "run" && args[1] === "view") quit(world.log);
+else if (args[0] === "repo" && args[1] === "view") quit({ nameWithOwner: repo, url: `https://github.com/${repo}` });
+else if (world.old && args.join(" ").includes("autoMergeRequest")) quit('Unknown JSON field: "autoMergeRequest"\nAvailable fields:\n  author\n  url', 1);
 else if (/^[pm]r$/.test(args[0]) && args[1] === "list") quit(open.map(one));
 else if (/^[pm]r$/.test(args[0]) && args[1] === "view") quit(one(args[2]));
-else quit([]);
+else quit(args[0] === "run" ? world.runs ?? [] : []);

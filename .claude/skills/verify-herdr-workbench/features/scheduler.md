@@ -46,6 +46,7 @@ Preconditions:
 
 - `type --at` can reach the field that had the focus before. Click the field, wait a second, then `type` without `--at`. When other windows cover the test window it counts as hidden, and the panel does not refresh by itself.
 - The harness has its own `osascript`: a system notice goes to `$WBV_DIR/notices.log`, not to the person's Notification Center. With the screen locked the window counts as hidden, so every notice goes there and the one in the window does not show.
+- The panel waits up to 20 s for the process. Only what reads is asked again after a lost answer: a run, a save or a deletion says `没有收到定时后台的回应` instead.
 - The background process starts with the window if a task is switched on or a pull request is watched, and is looked after each minute, also when the panel was never opened (the 0px block `scheduler-service` of the layout). Without a task there is no `daemon.json` until the panel opens.
 - With the screen locked the window counts as hidden and the panel does not refresh by itself. Use `do scheduler.refresh`. The tasks still run.
 - Commands such as `scheduler.refresh` do something only while the panel is open. `do` says ok either way.
