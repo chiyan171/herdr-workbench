@@ -31,5 +31,5 @@ Preconditions: a fresh `up`, then `mkdir -p $D/lib && printf 'answer a\nanswer b
 ## Gotchas
 
 - The test window has no `rg` on its PATH, so a Python fallback runs. Results with a real `rg` can differ.
-- Known defects of the fallback: it leaves out files with a Chinese name, and refuses files with a BOM.
+- Known defect of the fallback: it refuses files with a BOM.
 - `cmd-shift-f` is a toggle. Pressed in the editor while the panel shows, it closes the panel, and what you type next goes into the file.

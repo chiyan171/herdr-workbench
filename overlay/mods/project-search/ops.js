@@ -99,8 +99,9 @@ def allow(p):
     return True
 files = []
 try:
-    out = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard"], stderr=subprocess.DEVNULL)
-    files = [x.decode("utf-8", "replace") for x in out.splitlines() if x]
+    # Without -z git puts a name with other than plain letters in quotes, escaped.
+    out = subprocess.check_output(["git", "ls-files", "-z", "-co", "--exclude-standard"], stderr=subprocess.DEVNULL)
+    files = [x.decode("utf-8", "replace") for x in out.split(b"\\0") if x]
 except Exception:
     skip = {".git", "node_modules", ".venv", "venv", "target", "dist", "build", ".cache"}
     for r, ds, fs in os.walk("."):
@@ -143,7 +144,7 @@ n=$1; c=$2; t=$3; p=$4; py=$5; shift 5; ${PID_FILE}; echo $$ > "$f"
 if command -v rg >/dev/null 2>&1; then
   rg "$@" | LC_ALL=C awk -v n="$n" "$p" | head -c "$c"
 elif command -v python3 >/dev/null 2>&1; then
-  python3 -c "$py" "$n" "$@" | head -c "$c"
+  PYTHONUTF8=1 python3 -c "$py" "$n" "$@" | head -c "$c"
 else
   rm -f "$f"; exit 127
 fi

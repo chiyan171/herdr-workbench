@@ -67,7 +67,7 @@ const rg = which("rg");
 const PATHS = { python: bin, ripgrep: rg.startsWith("/") ? `${bin}:${path.dirname(rg)}` : null };
 W.exec = async (cmd, args = [], { cwd } = {}) => {
   const own = args.map((a) => a.replace('PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"', ""));
-  const r = spawnSync(cmd, own, { cwd, encoding: "utf8", env: { PATH: W.path, HOME: W.tmp, TMPDIR: W.tmp, LANG: "en_US.UTF-8", LINE: W.line ?? "" }, maxBuffer: 64 << 20 });
+  const r = spawnSync(cmd, own, { cwd, encoding: "utf8", env: { PATH: W.path, HOME: W.tmp, TMPDIR: W.tmp, LANG: W.lang ?? "en_US.UTF-8", LINE: W.line ?? "" }, maxBuffer: 64 << 20 });
   if (r.error) throw r.error;
   return { code: r.status, stdout: r.stdout, stderr: r.stderr };
 };
@@ -223,3 +223,35 @@ for (const [query, to, want] of [
     assert.deepEqual(Object.fromEntries(Object.keys(LINES).map((f) => [f, fs.readFileSync(path.join(root, f), "utf8")])), { ...LINES, ...want });
   });
 }
+
+// Decomposed letters, as Finder writes them, too.
+const NAMES = ["中文 说明.txt", "深/文件夹/笔记.md", 'say "hi".txt', "it's.txt", "tab\there.txt", "new\nline.txt", "back\\slash.txt", "-dash.txt", "--help", " lead.txt", "cafe\u0301.txt", "😀.txt", "$HOME `x`.txt", "[id]/*.txt"];
+for (const git of [true, false]) {
+  each(`SR6: a file is found, replaced in and put back whatever its name is, ${git ? "a repository" : "a plain folder"}`, async (find) => {
+    const root = project(Object.fromEntries(NAMES.map((n) => [n, "needle 针\n"])), { git });
+    // Half of them in git, half new.
+    if (git) execFileSync("git", ["add", "--", ...NAMES.filter((_n, i) => i % 2)], { cwd: root });
+    put(root, { "其他.txt": "nothing\n" });
+    const now = () => Object.fromEntries([...NAMES, "其他.txt"].map((n) => [n, fs.readFileSync(path.join(root, n), "utf8")]));
+    const before = now();
+
+    const found = await find(root, { query: "needle", replacing: true, to: "PIN" });
+    assert.deepEqual(paths(found).map((p) => p.normalize("NFD")).sort(), NAMES.map((n) => n.normalize("NFD")).sort());
+    assert.equal(found.capped, false);
+    for (const on of [null, "box"]) {
+      const done = await ops.replace(root, on, plan(found));
+      assert.deepEqual([done.missed, done.unsure], [[], []]);
+      assert.deepEqual(now(), { ...Object.fromEntries(NAMES.map((n) => [n, "PIN 针\n"])), "其他.txt": "nothing\n" });
+      assert.equal((await ops.restore(on, done.changed)).restored, NAMES.length);
+      assert.deepEqual(now(), before);
+    }
+  });
+}
+test("SR7: Chinese names and text are found on a machine that is not set to UTF-8", posix, async () => {
+  const root = project({ "中文.txt": "针 needle\n" });
+  for (const LANG of ["C", "en_US.ISO8859-1", "zh_CN.GB2312"]) {
+    W.lang = LANG;
+    try { for (const query of ["needle", "针"]) assert.deepEqual(paths(await engines.python(root, { ...O, query })), ["中文.txt"], `${query}, ${LANG}`); }
+    finally { W.lang = null; }
+  }
+});

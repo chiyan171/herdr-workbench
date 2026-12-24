@@ -75,11 +75,12 @@ function parseRgArgs(args) {
 
 function walkFiles(rootDir, { hidden = false, noIgnore = false } = {}) {
   if (!noIgnore) {
-    const gl = spawnSync("git", ["-c", "core.quotepath=false", "ls-files", "-co", "--exclude-standard"], {
+    // Without -z git puts a name with other than plain letters in quotes, escaped.
+    const gl = spawnSync("git", ["ls-files", "-z", "-co", "--exclude-standard"], {
       cwd: rootDir, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 8000, windowsHide: true,
     });
     if (!gl.error && gl.status === 0) {
-      return gl.stdout.split(/\r?\n/).filter(Boolean).map(normSlash).sort();
+      return gl.stdout.split("\0").filter(Boolean).sort();
     }
   }
   const out = [];
