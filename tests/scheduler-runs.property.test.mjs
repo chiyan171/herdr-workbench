@@ -18,6 +18,8 @@ async function until(what, fn, ms = 10000) {
   }
 }
 
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
 const daily = (...times) => ({ mode: "times", daysOfWeek: [0, 1, 2, 3, 4, 5, 6], daysOfMonth: [], times });
 const once = (at) => ({ mode: "once", at });
 const never = once("2099-01-01 09:00");
@@ -146,4 +148,49 @@ test("SR3: trying a one-time task out leaves its real run in place, and a finish
   const { id: missed } = await b.save("echo x >> missed", { schedule: once("2027-03-03 08:00") });
   await b.req("/jobs/run", { id: missed, wait: true });
   assert.equal((await b.job(missed)).enabled, false);
+});
+
+test("SR4: a run is over when its command is, whatever it leaves running, and stopping ends all of it", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  const pid = (name) => until(`${name} is written`, () => Number(b.text(name)));
+  const left = [];
+  t.after(() => { for (const p of left) try { process.kill(p, "SIGKILL"); } catch {} });
+
+  // It leaves a program behind that holds the output open.
+  const { id: leaves } = await b.save(`sh -c 'trap "" TERM; echo $$ > left; sleep 1; while :; do echo noise; sleep 0.1; done' & echo finished`);
+  for (const n of [1, 2]) {
+    await b.req("/jobs/run", { id: leaves });
+    left.push(await pid("left"));
+    await until(`run ${n} is over`, async () => !(await b.job(leaves)).running, 3000);
+    fs.rmSync(b.file("left"));
+  }
+  assert.deepEqual((await b.runs(leaves)).map((r) => [r.status, r.summary.includes("finished")]), [["ok", true], ["ok", true]]);
+  await sleep(1500);
+  assert.ok(left.every(alive), "a program that was started to stay is left alone, also when it writes something");
+
+  // Neither the command nor its child cares about a polite request.
+  for (const [what, ep] of [["child", "/jobs/stop"], ["both", "/jobs/stop"], ["both", "/jobs/delete"]]) {
+    const { id } = await b.save(`${what === "both" ? 'trap "" TERM; ' : ""}sh -c 'trap "" TERM; echo $$ > stubborn; while :; do sleep 0.1; done'; echo on >> after`);
+    fs.rmSync(b.file("stubborn"), { force: true });
+    await b.req("/jobs/run", { id });
+    const child = await pid("stubborn");
+    left.push(child);
+    await b.req(ep, { id });
+    if (ep === "/jobs/stop") {
+      await b.idle(id);
+      assert.ok(!alive(child), `${what}: over means nothing of it is left`);
+      const [run] = await b.runs(id);
+      assert.deepEqual([run.status, run.summary], ["interrupted", "已手动停止"]);
+    } else await until("a deleted task ends", () => !alive(child), 5000);
+  }
+  assert.equal(b.text("after"), "", "the rest of a stopped command does not run");
+
+  // Stopped during the check before it: the task itself does not start either.
+  const { id: checked } = await b.save("echo on >> after", { precheck: 'trap "exit 0" TERM; echo $$ > checking; while :; do sleep 0.1; done' });
+  const run = b.req("/jobs/run", { id: checked, wait: true, respectPrecheck: true });
+  await pid("checking");
+  await b.req("/jobs/stop", { id: checked });
+  assert.equal((await run).status, "interrupted");
+  assert.equal(b.text("after"), "");
 });

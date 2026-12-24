@@ -953,6 +953,7 @@ export default class SchedulerView extends View {
       ok: { text: "成功", color: t.ansi2 },
       error: { text: "失败", color: t.ansi1 },
       timeout: { text: "超时", color: t.ansi1 },
+      interrupted: { text: "中断", color: t.blocked },
       skipped_precheck: { text: "预检跳过", color: t.muted },
       skipped_overlap: { text: "重叠跳过", color: t.blocked },
     };
@@ -1182,7 +1183,7 @@ export default class SchedulerView extends View {
           .child(div().text_size(12).text_color(t.muted).child("点击右上角「+ 新建」创建第一个定时任务。所有运行默认复用单一持久会话，不污染会话列表。")));
     }
     const statusColor = (s) => s === "ok" ? t.ansi2 : (s === "error" || s === "timeout") ? t.ansi1 : t.muted;
-    const statusLabel = (s) => s === "ok" ? "● 成功" : s === "error" ? "● 失败" : s === "timeout" ? "● 超时" : s === "skipped_precheck" ? "○ 预检跳过" : s === "skipped_overlap" ? "○ 重叠跳过" : `○ ${s}`;
+    const statusLabel = (s) => s === "ok" ? "● 成功" : s === "error" ? "● 失败" : s === "timeout" ? "● 超时" : s === "interrupted" ? "○ 中断" : s === "skipped_precheck" ? "○ 预检跳过" : s === "skipped_overlap" ? "○ 重叠跳过" : `○ ${s}`;
     const hasSessionOrTerm = Boolean(job.sessionId || job.liveTerminal);
     const actionBtns = h_flex().gap(5).items_center().flex_wrap()
       .child(h_flex().id("sc-rn-tog").flex_none().h(22).px(7).items_center().rounded(5).cursor_pointer().bg(job.enabled ? tint(t.ansi2, "22") : t.raised).text_size(11).text_color(job.enabled ? t.ansi2 : t.muted).hover((h) => h.bg(t.hover))

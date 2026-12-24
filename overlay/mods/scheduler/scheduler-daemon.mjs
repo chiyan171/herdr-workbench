@@ -213,16 +213,26 @@ function summarizeOutput(stdout, stderr) {
   return (lines.slice(-3).join(" | ") || "").slice(0, 320);
 }
 
-function killProcTree(proc, sig = "SIGTERM") {
-  if (!proc?.pid) return;
+/** Signals the process group a command leads. False when nothing of it is left. */
+function signalGroup(proc, sig) {
+  const exited = proc.exitCode !== null || proc.signalCode !== null;
   if (process.platform === "win32") {
+    if (exited) return false;
     try { spawnSync("taskkill", ["/F", "/T", "/PID", String(proc.pid)], { windowsHide: true, timeout: 4000, stdio: "ignore" }); } catch {}
     try { proc.kill(); } catch {}
-    return;
+    return true;
   }
-  try { process.kill(-proc.pid, sig); } catch {
-    try { proc.kill(sig); } catch {}
-  }
+  // The pid of a command that is gone stays taken while its group has members. Someone who has it now is not ours.
+  if (exited) try { process.kill(proc.pid, 0); return false; } catch (e) { if (e.code === "EPERM") return false; }
+  try { process.kill(-proc.pid, sig); return true; } catch { return false; }
+}
+
+/** Ends a command and what it started: asked first, made to after 2 s. */
+function endGroup(proc) {
+  if (!proc?.pid || proc.ending) return;
+  proc.ending = true;
+  signalGroup(proc, "SIGTERM");
+  setTimeout(() => signalGroup(proc, "SIGKILL"), 2000);
 }
 
 function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
@@ -245,19 +255,20 @@ function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
     }
     onProc?.(proc);
     proc.stdout.on("data", (d) => {
+      if (done) return;
       const chunk = d.toString("utf8");
       if (headOut.length < HEAD_CAP) headOut += chunk.slice(0, HEAD_CAP - headOut.length);
       tailOut += chunk;
       if (tailOut.length > TAIL_CAP) tailOut = tailOut.slice(-TAIL_CAP);
     });
     proc.stderr.on("data", (d) => {
+      if (done) return;
       stderr += d.toString("utf8");
       if (stderr.length > TAIL_CAP) stderr = stderr.slice(-TAIL_CAP);
     });
     const tm = setTimeout(() => {
       killed = true;
-      killProcTree(proc, "SIGTERM");
-      setTimeout(() => killProcTree(proc, "SIGKILL"), 3000);
+      endGroup(proc);
     }, timeoutMs);
     const finish = (code, errMsg = "") => {
       if (done) return;
@@ -268,7 +279,13 @@ function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
       resolve({ code: code ?? 1, stdout, stderr: errMsg ? `${stderr}\n${errMsg}`.trim() : stderr, timedOut: killed, durationMs: Date.now() - started });
     };
     proc.on("error", (e) => finish(127, String(e?.message ?? e)));
-    proc.on("close", (code) => finish(code));
+    // Not "close": what the command leaves running may hold its output open for days. The last output gets half a second.
+    proc.on("exit", async (code) => {
+      await Promise.race([new Promise((r) => proc.once("close", r)), new Promise((r) => setTimeout(r, 500))]);
+      // Told to end, it is over when all of it is gone, also a child that ignored the first signal.
+      for (let i = 0; proc.ending && i < 60 && signalGroup(proc, 0); i++) await new Promise((r) => setTimeout(r, 50));
+      finish(code);
+    });
   });
 }
 
@@ -291,7 +308,7 @@ export async function createSchedulerDaemon({
     catch (e) { damaged = `定时任务文件读不了，任务都已停下，也不能保存。文件原样留在 ${jobsFile}（${e?.message ?? e}）。请修好它，或把它移到别处从头开始，然后刷新。`; }
   };
   loadJobs();
-  const running = new Map(); // jobId -> { proc, startedAt, queued }
+  const running = new Map(); // jobId -> { proc, startedAt, queued, cut: why it was ended early }
 
   let setAside = null;
   const saveJobs = () => {
@@ -324,6 +341,15 @@ export async function createSchedulerDaemon({
     } catch { return []; }
   }
 
+  /** Ends the run of a task: nothing more of it starts. */
+  function stopRun(jobId, why) {
+    const rs = running.get(jobId);
+    if (!rs) return;
+    rs.queued = false;
+    rs.cut = why;
+    endGroup(rs.proc);
+  }
+
   async function executeJob(jobId, { manual = false } = {}) {
     const job = jobs.find((j) => j.id === jobId);
     if (!job) return { ok: false, error: "Job not found" };
@@ -338,8 +364,11 @@ export async function createSchedulerDaemon({
       return { ok: true, status: "skipped_overlap" };
     }
 
-    const runState = { proc: null, startedAt: Date.now(), queued: false };
+    const runState = { proc: null, startedAt: Date.now(), queued: false, cut: "" };
     running.set(jobId, runState);
+    const runCommand = async (bin, args, opts) => runState.cut
+      ? { code: 1, stdout: "", stderr: "", timedOut: false, durationMs: 0 }
+      : runSpawnCapture(bin, args, { ...opts, onProc: (p) => { runState.proc = p; } });
 
     try {
       // Optional precheck (skipped on manual run for easy testing)
@@ -347,12 +376,8 @@ export async function createSchedulerDaemon({
         const pcCmd = process.platform === "win32"
           ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${job.precheck}`]]
           : ["sh", ["-c", job.precheck]];
-        const pc = await runSpawnCapture(pcCmd[0], pcCmd[1], {
-          cwd: job.cwd || HOME,
-          timeoutMs: 60000,
-          onProc: (p) => { runState.proc = p; },
-        });
-        if (pc.code !== 0) {
+        const pc = await runCommand(pcCmd[0], pcCmd[1], { cwd: job.cwd || HOME, timeoutMs: 60000 });
+        if (pc.code !== 0 && !runState.cut) {
           const rec = { ts: Date.now(), status: "skipped_precheck", durationMs: pc.durationMs, manual, sessionId: job.sessionId, summary: summarizeOutput(pc.stdout, pc.stderr) || `precheck exit ${pc.code}` };
           job.lastRunAt = rec.ts; job.lastStatus = rec.status; job.lastSummary = rec.summary; job.lastDurationMs = rec.durationMs;
           saveJobs();
@@ -412,16 +437,12 @@ export async function createSchedulerDaemon({
           } else if (readActiveRestartLock(dataRoot, addr, Date.now())) {
             res = { code: 1, stdout: "", stderr: `Skipped live-terminal send: ${addr} entered restart`, timedOut: false, durationMs: 0 };
           } else {
-            res = await runSpawnCapture("hc", ["send", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 15000, onProc: (p) => { runState.proc = p; } });
+            res = await runCommand("hc", ["send", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 15000 });
           }
         }
       } else {
         const spec = buildRunSpec(job);
-        res = await runSpawnCapture(spec.bin, spec.args, {
-          cwd: job.cwd || HOME,
-          timeoutMs: (job.timeoutSec || 600) * 1000,
-          onProc: (p) => { runState.proc = p; },
-        });
+        res = await runCommand(spec.bin, spec.args, { cwd: job.cwd || HOME, timeoutMs: (job.timeoutSec || 600) * 1000 });
         // Re-fetch current job from jobs array so concurrent edits are never lost and deleted jobs are skipped!
         const curJob = jobs.find((j) => j.id === jobId);
         if (curJob && spec.captureSession && res.code === 0) {
@@ -436,8 +457,8 @@ export async function createSchedulerDaemon({
 
       // Re-fetch after async execution (job may have been edited or deleted while running)
       const latestJob = jobs.find((j) => j.id === jobId);
-      const status = res.timedOut ? "timeout" : res.code === 0 ? "ok" : "error";
-      const summary = summarizeOutput(res.stdout, res.stderr) || (status === "ok" ? "执行完成" : `exit ${res.code}`);
+      const status = runState.cut ? "interrupted" : res.timedOut ? "timeout" : res.code === 0 ? "ok" : "error";
+      const summary = runState.cut || summarizeOutput(res.stdout, res.stderr) || (status === "ok" ? "执行完成" : `exit ${res.code}`);
       if (!latestJob) {
         return { ok: false, status: "deleted" };
       }
@@ -592,11 +613,7 @@ export async function createSchedulerDaemon({
         const idx = jobs.findIndex((j) => j.id === body.id);
         if (idx < 0) return send(404, { error: "Job not found" });
         const removed = jobs[idx];
-        const rs = running.get(body.id);
-        if (rs) {
-          rs.queued = false;
-          if (rs.proc) killProcTree(rs.proc, "SIGTERM");
-        }
+        stopRun(body.id, "已手动停止");
         jobs.splice(idx, 1);
         saveJobs();
         // Clean run log (move to trash for undo restore)
@@ -653,14 +670,7 @@ export async function createSchedulerDaemon({
         return send(200, { ok: true, status: "started", job: enrichJob(job) });
       }
       if (req.method === "POST" && u.pathname === "/jobs/stop") {
-        const rs = running.get(body.id);
-        if (rs) {
-          rs.queued = false;
-          if (rs.proc) {
-            killProcTree(rs.proc, "SIGTERM");
-            setTimeout(() => killProcTree(rs.proc, "SIGKILL"), 2000);
-          }
-        }
+        stopRun(body.id, "已手动停止");
         return send(200, { ok: true });
       }
       if (req.method === "POST" && u.pathname === "/jobs/runs") {
