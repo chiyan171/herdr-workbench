@@ -4,6 +4,8 @@ import WebKit
 
 private var server: LoopbackHttpServer?
 private var chosen: [URL] = []
+/// The windows the host finds on the screen. None of the person's: the host would put its pages over a Herdr there.
+private var herdrs: [[String: Any]] = []
 
 private func all(_ view: NSView?) -> [NSView] { view.map { [$0] + $0.subviews.flatMap(all) } ?? [] }
 private func web(_ window: NSWindow) -> WKWebView? { all(window.contentView).compactMap { $0 as? WKWebView }.first }
@@ -24,6 +26,12 @@ private func shown(_ window: NSWindow) -> [String: Any] {
 }
 
 private func run(_ ask: [String: Any], _ reply: @escaping (Any) -> Void) {
+  if let list = ask["herdrs"] as? [[String: Any]] {
+    herdrs = list.map { [kCGWindowNumber as String: $0["number"]!, kCGWindowLayer as String: 0, kCGWindowOwnerName as String: "Herdr", kCGWindowOwnerPID as String: Int32(truncating: $0["pid"] as! NSNumber), kCGWindowBounds as String: $0["bounds"]!] }
+    reply(["ok": true])
+    return
+  }
+  if let pid = ask["home"] as? NSNumber { reply(["home": appHome(of: pid.int32Value) ?? ""]); return }
   let windows = NSApp.windows.filter { $0 is WebHostPanel }
   // "window" is part of the address of a page a site opened, none is the docked panel.
   guard let window = windows.first(where: { w in (ask["window"] as? String).map { (web(w)?.url?.absoluteString ?? "").contains($0) } ?? !w.styleMask.contains(.titled) }) else { reply(["error": "no window"]); return }
@@ -83,6 +91,7 @@ private func answerChooser() {
 }
 
 func startProbe(_ folder: String) {
+  windowList = { herdrs }
   answerChooser()
   server = LoopbackHttpServer { req, reply in
     DispatchQueue.main.async {

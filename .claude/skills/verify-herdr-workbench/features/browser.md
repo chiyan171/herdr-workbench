@@ -40,6 +40,7 @@ A person opens a web page or local HTML in a docked native WKWebView pane, and c
 
 - An annotation goes to a running Agent only. A shell, or a terminal whose Agent has quit, is refused with `没有发送`, so start the stub first.
 - The window screenshot captures only the GPUI frame, **not** the native WKWebView pixels. Verify page content by the page's own callbacks (e.g. a local server's `/report`), not OCR.
+- The host docks its pages to the Herdr with the same `HERDR_APP_HOME`, by the environment that Herdr was started with. Before version 3 it took the biggest window named Herdr, which is the person's. With an unlocked screen, look at `herdrWinId` in `GET /health` first.
 - `file://` navigation triggered from an `http` page is blocked by WKWebView (good).
 - WebKit keeps a page's data under the name of the host's program in the real `~/Library`, whatever `HOME` says. The harness and the tests set `CFFIXED_USER_HOME` to a folder of their own, or they would share cookies with the person. A host you start by hand needs it too. It forgets cookies at the end.
 - JavaScript that the host runs counts as a click for WebKit, not for the rules above: use the probe's `{"do":"click"}` before a second window or file.

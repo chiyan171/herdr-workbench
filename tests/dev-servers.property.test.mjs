@@ -316,7 +316,7 @@ test("a localhost link in a machine's terminal opens through a tunnel, any other
 test("the browser tab shows a machine's page only while its tunnel is up, and the last tab to close ends it", { timeout: 60000 }, async () => {
   const asked = [], host = http.createServer((q, r) => { let b = ""; q.on("data", (d) => { b += d; }).on("end", () => { asked.push([q.url, b && JSON.parse(b)]); r.end('{"ok":true}'); }); }).listen(0, "127.0.0.1");
   await new Promise((r) => host.once("listening", r));
-  const daemon = { v: 2, port: host.address().port, token: "t" };
+  const daemon = { v: 3, port: host.address().port, token: "t" };
   W.shared.set("web.daemon", daemon);
   let work = Promise.resolve();
   const cx = { notify() {}, sleep: (ms) => sleep(ms), focus_handle: () => el, timer: { every: () => ({ cancel() {} }) }, spawn(fn) { const p = fn(cx); work = Promise.all([work, p]).catch(() => {}); } };
