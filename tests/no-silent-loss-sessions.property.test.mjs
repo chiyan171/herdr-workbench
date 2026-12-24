@@ -1,4 +1,4 @@
-// NL1-NL14: closing, suspending or resuming an agent never silently loses a draft, interrupts work, starts a second
+// NL1-NL15: closing, suspending or resuming an agent never silently loses a draft, interrupts work, starts a second
 // copy, or drops permission checks, and a deleted session can be restored later. The mods run for real against a stubbed `herdr`; the assertions are what Herdr
 // is asked to do and what the person is shown.
 import test, { after } from "node:test";
@@ -627,6 +627,19 @@ test("NL10: the resume command is typed once, even when the core is slow to answ
 });
 
 // ---- Resuming never runs what the person had half typed ----
+
+test("NL15: resetting a shell clears the half-typed command, and never runs it", posix, async () => {
+  const home = tmpHome(), ran = [];
+  let line = "rm -rf notes ";
+  const runner = { hcGet: async () => shellTerm("t1"), hcExec: async (args) => {
+    if (args[0] === "keys" && args[2] === "ctrl+c") line = "";
+    if (args[0] === "send") { ran.push(line + args.at(-1)); line = ""; }
+    return { code: 0, stdout: "", stderr: "" };
+  } };
+  const r = await runShellWrappedRestart({ runner, homeDir: home, lockPath: path.join(home, "lock.json"), payload: { address: "t1", mode: "shell-reset" } });
+  assert.deepEqual([r.ok, ran], [true, ["clear"]]);
+  fs.rmSync(home, { recursive: true, force: true });
+});
 
 test("NL14: text waiting at a shell prompt is never run by a resume: it stays there, and the session opens in a new tab", posix, async () => {
   const home = tmpHome(), file = path.join(home, "app/data/session-manager/suspended.json"), ids = ["1", "2", "3", "4", "5", "6"];
