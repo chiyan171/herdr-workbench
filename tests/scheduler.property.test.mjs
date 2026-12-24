@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import {
   buildInteractiveResumeArgv,
@@ -442,4 +444,77 @@ test("SC7: fast-skip impossible cron, daysOfMonth without weekday intersection, 
   const loadRunsIdx = schedSrc.indexOf("loadRuns(");
   const loadRunsBody = schedSrc.slice(loadRunsIdx, schedSrc.indexOf("applyScheduleToInputs(", loadRunsIdx));
   assert.ok(loadRunsBody.includes("this.confirmAction = null"), "switching jobs in loadRuns must clear stale confirmAction");
+});
+
+test("SC8: a task file that can't be used is kept and named by the daemon and sched-cli until it is repaired or moved", async () => {
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-sched-damaged-"));
+  const dataRoot = path.join(app, "data/scheduler"), jobsFile = path.join(dataRoot, "jobs.json");
+  const cliFile = fileURLToPath(new URL("../overlay/mods/scheduler/sched-cli.mjs", import.meta.url));
+  let daemon = null;
+  const start = async () => { daemon = await createSchedulerDaemon({ stateFile: path.join(dataRoot, "daemon.json"), dataRoot, disableTick: true }); };
+  const req = async (ep, body) => {
+    const r = await fetch(`http://${daemon.host}${ep}`, { method: body ? "POST" : "GET", headers: { "x-sched-token": daemon.token }, body: body && JSON.stringify(body) });
+    return { status: r.status, ...(await r.json()) };
+  };
+  const cli = (...args) => new Promise((done) => execFile(process.execPath, [cliFile, ...args], { env: { ...process.env, HOME: app, USERPROFILE: app, HERDR_APP_HOME: app } }, (e, out, err) => done({ ok: !e, text: out + err })));
+  const task = (name) => ({ name, agent: "shell", prompt: `echo ${name}`, schedule: { mode: "interval", everyMinutes: 30, daysOfWeek: [1] } });
+  const names = async () => (await req("/jobs")).jobs?.map((j) => j.name);
+  try {
+    await start();
+    assert.deepEqual(await names(), [], "no file yet is a first run");
+    for (const name of ["A", "B"]) assert.equal((await req("/jobs/save", task(name))).status, 200);
+    const [{ id }] = (await req("/jobs")).jobs;
+    daemon.close();
+    const good = fs.readFileSync(jobsFile, "utf8");
+
+    const damaged = {
+      "cut in half": good.slice(0, good.length / 2),
+      "empty after a cut write": "",
+      "git conflict": `<<<<<<< HEAD\n${good}`,
+      "null": "null",
+      "a bare list": JSON.stringify(JSON.parse(good).jobs),
+      "another key": good.replace('"jobs"', '"Jobs"'),
+      "jobs is no list": '{"jobs":{}}',
+      "a hole in the list": '{"v":1,"jobs":[null]}',
+    };
+    if (process.platform !== "win32" && process.getuid() !== 0) damaged["no permission"] = good;
+    for (const [what, text] of Object.entries(damaged)) {
+      fs.writeFileSync(jobsFile, text);
+      if (what === "no permission") fs.chmodSync(jobsFile, 0);
+      await start();
+      for (const [ep, body] of [["/jobs"], ["/jobs/save", task("new")], ["/jobs/toggle", { id }], ["/jobs/delete", { id }], ["/jobs/restore", { job: { id: "x", ...task("undone") } }], ["/jobs/reset-session", { id }], ["/jobs/run", { id }]]) {
+        const res = await req(ep, body);
+        assert.equal(res.status, 409, `${what}: ${ep} is refused`);
+        assert.ok(res.error.includes(jobsFile), `${what}: ${ep} says which file`);
+      }
+      assert.ok((await req("/health")).error.includes(jobsFile), `${what}: health says it`);
+      const list = await cli("list");
+      assert.ok(!list.ok && list.text.includes(jobsFile), `${what}: sched-cli list fails and says it`);
+      if (what === "no permission") fs.chmodSync(jobsFile, 0o644);
+      assert.equal(fs.readFileSync(jobsFile, "utf8"), text, `${what}: the file is as it was`);
+
+      // Going on needs no restart: repaired, the tasks are back; moved away, it starts anew.
+      fs.writeFileSync(jobsFile, good);
+      assert.deepEqual(await names(), ["B", "A"], `${what}: repaired`);
+      assert.equal((await req("/health")).error, undefined);
+      daemon.close();
+      fs.writeFileSync(jobsFile, "{");
+      await start();
+      fs.renameSync(jobsFile, path.join(app, "moved.json"));
+      assert.equal((await req("/jobs/save", task("new"))).status, 200);
+      assert.deepEqual(await names(), ["new"], `${what}: moved away`);
+      daemon.close();
+    }
+
+    // Damaged while the daemon has the tasks in memory: they are saved, and the damaged file stays beside them.
+    fs.writeFileSync(jobsFile, good);
+    await start();
+    fs.writeFileSync(jobsFile, damaged["git conflict"]);
+    assert.equal((await req("/jobs/save", task("C"))).status, 200);
+    assert.deepEqual(JSON.parse(fs.readFileSync(jobsFile, "utf8")).jobs.map((j) => j.name), ["C", "B", "A"]);
+    assert.equal(fs.readFileSync((await req("/jobs")).setAside, "utf8"), damaged["git conflict"]);
+  } finally {
+    daemon.close();
+    fs.rmSync(app, { recursive: true, force: true });
+  }
 });

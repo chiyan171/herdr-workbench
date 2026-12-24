@@ -26,6 +26,7 @@ Preconditions:
 - **List.** `node $V key ctrl-cmd-t`, `node $V see "demo task"`, `node $V shot sched`.
 - **Fire.** Wait 62 s. `cat $WBV_DIR/home/ran.log` has a line for each minute, and `$J/runs/job_demo.jsonl` has a record for each run.
 - **Refresh.** `node $V do scheduler.refresh` reads the state again.
+- **Damaged file.** Stop the process (see Gotchas), cut `$J/jobs.json` in half, `node $V do scheduler.refresh`, `node $V see "定时任务文件读不了"`. The file stays as it was. Put the good file back and refresh: the tasks return without a restart.
 - **Leave the form.** `node $V do scheduler.new`, `node $V type "x"`, `node $V key escape`, `node $V shot sched-leave`. A dialog says `有未保存的修改`. Enter keeps editing.
 - **Make a Shell task in the form.** **Not driven yet**: the agent and the kind of schedule are chosen with clicks. `node $V do scheduler.new`, `node $V click "Shell"`, `node $V click "多时刻"`, `node $V type "09:00, 18:00" --at "09:00"`, `node $V click "保存"`.
 - **Run now.** **Not driven yet** in the window: `node $V click "demo task"`, `node $V click "立即运行"`, then read `ran.log`.
@@ -38,4 +39,4 @@ Preconditions:
 - Commands such as `scheduler.refresh` exist only while the panel is open.
 - `verify.mjs restart` does not stop the background process: `daemon.json` keeps the same pid. To test a cold start, stop that pid first, and check that its command line holds `$WBV_DIR`.
 - The process adds folders such as `/opt/homebrew/bin` to its PATH, so an agent CLI without a stub could be the real one. Use Shell tasks, or the stub `claude`.
-- An empty list can mean a damaged `jobs.json`. The panel shows no error for that.
+- A list without tasks but with red text means `jobs.json` can't be read. The text names the file and says how to go on.

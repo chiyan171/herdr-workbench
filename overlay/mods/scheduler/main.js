@@ -342,6 +342,10 @@ export default class SchedulerView extends View {
           this.launchAgent = res.launchAgent;
           schedCache.launchAgent = res.launchAgent;
         }
+        if (res?.setAside && schedCache.setAside !== res.setAside) {
+          schedCache.setAside = res.setAside;
+          notify({ title: "定时任务文件曾被改坏，任务都还在", body: `坏文件：data/scheduler/${pathBase(res.setAside)}`, level: "warning" });
+        }
         if (this.error) { this.error = null; changed = true; }
         if (this.selectedId && !this.jobs.some((j) => j.id === this.selectedId)) {
           this.selectedId = this.jobs[0]?.id ?? null;
@@ -362,6 +366,7 @@ export default class SchedulerView extends View {
           }
         }
       } catch (e) {
+        if (e?.httpStatus === 409) this.jobs = schedCache.jobs = []; // the task file can't be read: none of these is running
         if (!silent || !this.jobs.length) { this.error = String(e?.message ?? e); changed = true; }
       } finally {
         this._refreshing = false;
@@ -1172,8 +1177,9 @@ export default class SchedulerView extends View {
     const job = this.jobs.find((j) => j.id === this.selectedId) || this.jobs[0];
     if (!job) {
       return v_flex().flex_1().h_full().min_w(0).min_h(0).p(16).gap(8)
-        .child(div().text_size(13).font_semibold().child("暂无定时任务"))
-        .child(div().text_size(12).text_color(t.muted).child("点击右上角「+ 新建」创建第一个定时任务。所有运行默认复用单一持久会话，不污染会话列表。"));
+        .when(!this.error, (e) => e
+          .child(div().text_size(13).font_semibold().child("暂无定时任务"))
+          .child(div().text_size(12).text_color(t.muted).child("点击右上角「+ 新建」创建第一个定时任务。所有运行默认复用单一持久会话，不污染会话列表。")));
     }
     const statusColor = (s) => s === "ok" ? t.ansi2 : (s === "error" || s === "timeout") ? t.ansi1 : t.muted;
     const statusLabel = (s) => s === "ok" ? "● 成功" : s === "error" ? "● 失败" : s === "timeout" ? "● 超时" : s === "skipped_precheck" ? "○ 预检跳过" : s === "skipped_overlap" ? "○ 重叠跳过" : `○ ${s}`;

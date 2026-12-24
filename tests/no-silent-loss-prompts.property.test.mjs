@@ -11,7 +11,7 @@ import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 import { formatExportMarkdown } from "../overlay/mods/prompt-manager/core.js";
 
-const S = globalThis.__loss = {};
+const S = globalThis.__loss = {}, realFetch = globalThis.fetch;
 const appHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-loss-"));
 fs.mkdirSync(path.join(appHome, "data/scheduler"), { recursive: true });
 fs.writeFileSync(path.join(appHome, "data/scheduler/daemon.json"), JSON.stringify({ v: 1, port: 1, token: "t" }));
@@ -330,6 +330,46 @@ test("Scheduler: Cancel, Esc, another task and a new one ask; saving carries on;
   await ui.close();
   ui = await open("scheduler", { width: 380 });
   assert.ok(ui.has("sc-ed-save") && ui.shows("typed, then the tab was closed"));
+});
+
+test("Scheduler: a damaged task file is named on the screen, not shown as no tasks, and a save leaves it alone", async () => {
+  const dir = path.join(appHome, "data/scheduler"), jobsFile = path.join(dir, "jobs.json"), state = fs.readFileSync(path.join(dir, "daemon.json"));
+  const until = async (ok, what) => { for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 10)); assert.ok(ok(), what); };
+  const good = JSON.stringify({ v: 1, jobs: [{ id: "job1", name: "Morning", agent: "shell", prompt: "say hi", schedule: { mode: "times", times: ["09:00"], daysOfWeek: [1] } }] });
+  fs.writeFileSync(jobsFile, good.slice(0, 60));
+  globalThis.fetch = realFetch;
+  S.cx.sleep = (ms) => new Promise((r) => setTimeout(r, ms).unref());
+  const { createSchedulerDaemon } = await import("../overlay/mods/scheduler/scheduler-daemon.mjs");
+  const daemon = await createSchedulerDaemon({ stateFile: path.join(dir, "daemon.json"), dataRoot: dir, disableTick: true });
+  try {
+    // The list from before the daemon was started again is not what runs now.
+    await import("../overlay/mods/scheduler/main.js");
+    globalThis[Symbol.for("scheduler.cache.v1")].jobs = JSON.parse(good).jobs;
+    const ui = await open("scheduler");
+    await until(() => ui.shows(jobsFile), "the panel names the file");
+    assert.ok(!ui.shows("暂无定时任务") && !ui.shows("Morning"));
+    await ui.click("sc-new");
+    ui.view.edPrompt.set_value("typed for a new task");
+    await ui.click("sc-ed-save");
+    await until(() => S.notes.length > 0, "the save answers");
+    assert.ok(S.notes.at(-1).title === "保存失败" && S.notes.at(-1).body.includes(jobsFile));
+    assert.ok(ui.has("sc-ed-save") && ui.shows("typed for a new task"), "the form stays with its text");
+    assert.equal(fs.readFileSync(jobsFile, "utf8"), good.slice(0, 60));
+
+    fs.writeFileSync(jobsFile, good);
+    await ui.click("sc-ref");
+    await until(() => ui.shows("Morning") && !ui.shows(jobsFile), "repaired, the tasks are back");
+    // Damaged while they are loaded: the save works, and the panel says where the damaged file is.
+    fs.writeFileSync(jobsFile, "{");
+    await until(() => !ui.view.saving);
+    await ui.click("sc-ed-save");
+    await until(() => S.notes.some((n) => /data\/scheduler\/jobs\.json\.damaged-\d+$/.test(n.body)), "the panel says where the damaged file is");
+    assert.equal(JSON.parse(fs.readFileSync(jobsFile, "utf8")).jobs.length, 2);
+  } finally {
+    daemon.close();
+    fs.rmSync(jobsFile, { force: true });
+    fs.writeFileSync(path.join(dir, "daemon.json"), state);
+  }
 });
 
 test("Launch Profiles: Cancel, another profile, launch, close and Esc ask; a click beside the dialog keeps the text", async () => {

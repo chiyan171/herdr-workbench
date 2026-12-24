@@ -50,13 +50,28 @@ const MAX_RUNS_PER_JOB = 100;
 function atomicWriteJson(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf8");
+  // Without the flush a power cut can leave the new name on an empty file. Node skips it for a string.
+  fs.writeFileSync(tmp, Buffer.from(JSON.stringify(obj, null, 2) + "\n"), { flush: true });
   fs.renameSync(tmp, file);
 }
 
 function readJsonSafe(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); }
   catch { return fallback; }
+}
+
+/** The saved tasks, none when there is no file yet. Throws for a file that can't be used: that is not an empty list. */
+function readJobsFile(file) {
+  try {
+    const text = fs.readFileSync(file, "utf8");
+    if (!text.trim()) throw new Error("文件是空的");
+    const list = JSON.parse(text)?.jobs;
+    if (!Array.isArray(list) || !list.every((j) => j && typeof j === "object")) throw new Error('内容不是 {"jobs": [任务, …]}');
+    return list.map(normalizeJob);
+  } catch (e) {
+    if (e?.code === "ENOENT") return [];
+    throw e;
+  }
 }
 
 /**
@@ -264,10 +279,22 @@ export async function createSchedulerDaemon({
   fs.mkdirSync(runsDir, { recursive: true });
 
   const token = crypto.randomBytes(24).toString("hex");
-  let jobs = (readJsonSafe(jobsFile, { jobs: [] }).jobs || []).map(normalizeJob);
+  let jobs = [];
+  let damaged = ""; // what to tell the person while the task file can't be used; nothing runs or is saved until then
+  const loadJobs = () => {
+    try { jobs = readJobsFile(jobsFile); damaged = ""; }
+    catch (e) { damaged = `定时任务文件读不了，任务都已停下，也不能保存。文件原样留在 ${jobsFile}（${e?.message ?? e}）。请修好它，或把它移到别处从头开始，然后刷新。`; }
+  };
+  loadJobs();
   const running = new Map(); // jobId -> { proc, startedAt, queued }
 
-  const saveJobs = () => atomicWriteJson(jobsFile, { v: 1, updatedAt: Date.now(), jobs });
+  let setAside = null;
+  const saveJobs = () => {
+    // Something else damaged the file after it was read. The tasks are all here, so its text is kept beside them.
+    try { readJobsFile(jobsFile); }
+    catch { setAside = `${jobsFile}.damaged-${Date.now()}`; fs.renameSync(jobsFile, setAside); }
+    atomicWriteJson(jobsFile, { v: 1, updatedAt: Date.now(), jobs });
+  };
 
   function runLogFile(jobId) {
     return path.join(runsDir, `${jobId.replace(/[^A-Za-z0-9_-]/g, "_")}.jsonl`);
@@ -435,6 +462,7 @@ export async function createSchedulerDaemon({
   }
 
   function tick() {
+    if (damaged) loadJobs();
     const now = Date.now();
     const curSlot = Math.floor(now / 60000);
     let dirty = false;
@@ -497,11 +525,13 @@ export async function createSchedulerDaemon({
     if (req.headers["x-sched-token"] !== token) return send(401, { error: "Unauthorized" });
     try {
       const u = new URL(req.url, "http://127.0.0.1");
+      if (damaged) loadJobs();
       if (req.method === "GET" && u.pathname === "/health") {
-        return send(200, { ok: true, pid: process.pid, jobs: jobs.length, running: running.size, launchAgent: getLaunchAgentStatus() });
+        return send(200, { ok: true, pid: process.pid, jobs: jobs.length, running: running.size, launchAgent: getLaunchAgentStatus(), ...(damaged && { error: damaged }) });
       }
+      if (damaged && /^\/jobs(\/|$)/.test(u.pathname)) return send(409, { error: damaged });
       if (req.method === "GET" && u.pathname === "/jobs") {
-        return send(200, { ok: true, jobs: jobs.map(enrichJob), launchAgent: getLaunchAgentStatus() });
+        return send(200, { ok: true, jobs: jobs.map(enrichJob), launchAgent: getLaunchAgentStatus(), ...(setAside && { setAside }) });
       }
       if (req.method === "GET" && u.pathname === "/launchagent") {
         return send(200, { ok: true, launchAgent: getLaunchAgentStatus() });
