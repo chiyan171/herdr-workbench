@@ -1330,6 +1330,92 @@ test("of two hosts started at the same moment one stays, the one that the file n
   } finally { for (const h of hosts) h.kill(); }
 });
 
+test("files 1: what a tab says over a file does the same as over HTTP, the frame and the colours too", { skip, timeout: 60000 }, async () => {
+  const { askHost } = await import("../overlay/mods/web-viewer/host-files.js");
+  await open(`${base}/plain`);
+  const ask = (ep, body, sleepFn = sleep) => askHost(root, st.port, ep, body, sleepFn);
+  const rect = { x: 11, y: 22, w: 333, h: 444, vpW: 1280, vpH: 820 };
+  const said = await ask("/sync", { tabId: "a", activeTabId: "a", rect, visible: true, appearance: "dark" });
+  assert.equal(said.exists, true);
+  assert.deepEqual((await host("/health")).stageRect, [11, 22, 333, 444, 1280, 820], "the page goes where the tab is");
+  assert.equal((await js("return matchMedia('(prefers-color-scheme: dark)').matches")).value, true);
+  await ask("/sync", { tabId: "a", activeTabId: "a", rect, visible: true, appearance: "light" });
+  assert.equal((await js("return matchMedia('(prefers-color-scheme: dark)').matches")).value, false);
+  assert.deepEqual(await ask("/state", { tabId: "a" }), await host("/state?tabId=a"));
+  assert.equal((await ask("/state", { tabId: "never-opened" })).exists, false);
+  await ask("/sync", { tabId: "a", visible: false });
+  assert.equal((await host("/state?tabId=a")).desiredVisible, false);
+  await ask("/sync", { tabId: "a", activeTabId: "a", rect: { ...rect, x: 12 }, visible: true });
+  assert.equal((await host("/health")).stageRect[0], 12);
+  const dir = path.join(root, `files-${st.port}`);
+  assert.deepEqual(fs.readdirSync(path.join(dir, "ask")), []);
+  for (const part of ["", "ask", "answer"]) assert.equal(fs.statSync(path.join(dir, part)).mode & 0o777, 0o700, `only the person's own programs reach ${part || "it"}`);
+  await host("/open", { tabId: "gone", url: `${base}/plain`, visible: false });
+  await ask("/state", { tabId: "gone" });
+  assert.ok(fs.existsSync(path.join(dir, "answer/gone")));
+  await host("/close", { tabId: "gone" });
+  assert.ok(!fs.existsSync(path.join(dir, "answer/gone")), "the address of a closed page does not stay on the disk");
+});
+
+test("files 2: half a file is waited for, and a name that is not a tab's reaches no other folder", { skip, timeout: 60000 }, async () => {
+  const { askHost } = await import("../overlay/mods/web-viewer/host-files.js");
+  await open(`${base}/plain`);
+  const dir = path.join(root, `files-${st.port}`), answer = (tab) => { try { return JSON.parse(fs.readFileSync(path.join(dir, "answer", tab), "utf8")); } catch { return null; } };
+  const whole = JSON.stringify({ ep: "/state", body: { tabId: "a" } });
+  fs.writeFileSync(path.join(dir, "ask/a.half"), whole.slice(0, 20));
+  await sleep(15);
+  fs.appendFileSync(path.join(dir, "ask/a.half"), whole.slice(20));
+  await until("the answer to it", () => answer("a")?.n === "half");
+  for (const tab of ["../../daemon.json", "a/b", "", "x".repeat(121), "a.b"]) assert.equal(await askHost(root, st.port, "/state", { tabId: tab }, sleep), null, tab.slice(0, 20));
+  const was = fs.readFileSync(path.join(root, "daemon.json"), "utf8");
+  for (const [name, tabId] of [["b.1", "../../daemon.json"], ["..2", "."], ["b.3", "a"]]) fs.writeFileSync(path.join(dir, "ask", name), JSON.stringify({ ep: "/state", body: { tabId } }));
+  fs.writeFileSync(path.join(dir, "ask/a.4"), JSON.stringify({ ep: "/action", body: { tabId: "a", action: "reload" } }));
+  fs.writeFileSync(path.join(dir, "ask/a.5"), "never JSON");
+  await until("them to be cleared away", () => fs.readdirSync(path.join(dir, "ask")).length === 0);
+  assert.equal(fs.readFileSync(path.join(root, "daemon.json"), "utf8"), was);
+  assert.equal(answer("a").n, "half", "only /state and /sync go this way");
+});
+
+test("files 3: a tab asks over HTTP when nobody answers, and leaves nothing behind; the next host starts with an empty folder", { skip, timeout: 60000 }, async () => {
+  const { askHost } = await import("../overlay/mods/web-viewer/host-files.js");
+  const dead = path.join(root, "files-1");
+  for (const part of ["ask", "answer"]) fs.mkdirSync(path.join(dead, part), { recursive: true });
+  const from = Date.now();
+  assert.equal(await askHost(root, 1, "/state", { tabId: "a" }, sleep), null);
+  assert.ok(Date.now() - from < 2000);
+  assert.deepEqual(fs.readdirSync(path.join(dead, "ask")), [], "read late, it would undo what came after it");
+  assert.equal(await askHost(root, 2, "/state", { tabId: "a" }, sleep), null, "a host without the folder");
+  await restart();
+  assert.deepEqual(fs.readdirSync(root).filter((f) => f.startsWith("files-")), [`files-${st.port}`]);
+  await open(`${base}/plain`);
+  assert.equal((await askHost(root, st.port, "/state", { tabId: "a" }, sleep)).exists, true);
+});
+
+test("files 4: a page that just stands there costs its tab no fetch, in the browser and in the preview", { skip, timeout: 60000 }, async (t) => {
+  const { wvState, wvSync } = await import("../overlay/mods/file-editor/webview-bridge.js?files");
+  const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js?files");
+  const was = { home: W.home, platform: W.platform }, real = globalThis.fetch, asked = [];
+  W.home = tmp; W.platform = "macos";
+  for (const key of ["web.daemon", "web.starts"]) W.shared.delete(key);
+  await open(`${base}/plain`);
+  globalThis.fetch = (url, how) => { if (String(url).includes(`:${st.port}/`)) asked.push(new URL(url).pathname); return real(url, how); };
+  const rect = { x: 5, y: 6, w: 700, h: 500, vpW: 1280, vpH: 820 };
+  const v = Object.assign(new WebViewer(), { tabId: "a", targetUrl: `${base}/plain`, lastSyncSig: "", urlInput: {}, opened: true, findOwnTab: () => ({ inActiveSpace: true, isActiveTab: true }), computeCurrentRect: () => rect });
+  t.after(() => { v.disposed = true; globalThis.fetch = real; Object.assign(W, was); for (const key of ["web.daemon", "herdr.modalOpen"]) W.shared.delete(key); });
+  await wvState("a", sleep); // finds the host
+  asked.length = 0;
+  assert.equal((await wvState("a", sleep)).exists, true);
+  assert.equal((await wvSync("a", rect, true, "light", sleep)).exists, true);
+  assert.deepEqual((await host("/health")).stageRect.slice(0, 4), [5, 6, 700, 500]);
+  assert.deepEqual(asked, ["/health"], "only what this test asked itself");
+  asked.length = 0;
+  let job; const cx = { sleep, notify() {}, spawn(fn) { job = fn(cx); } };
+  W.shared.set("herdr.modalOpen", true); // no Herdr window here: a tab that expects its page on screen would sync again
+  v.syncStateTick(cx); await job;
+  assert.equal(v.title, "plain");
+  assert.deepEqual(asked, []);
+});
+
 test("a host that never comes up is started a few times, and again only when the person asks", { skip: process.platform === "win32", timeout: 60000 }, async (t) => {
   const { wvState } = await import("../overlay/mods/file-editor/webview-bridge.js?refused");
   const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js?refused");

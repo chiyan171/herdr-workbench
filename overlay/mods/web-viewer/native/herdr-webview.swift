@@ -9,7 +9,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 7
+let DAEMON_VERSION = 8
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -1450,6 +1450,12 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var ours: [Int32: Bool] = [:]
   private var unsure = false
   private var trackTimer: Timer?
+  private var ticks = 0
+  private var movedAt = Date.distantPast
+  /// Is Herdr the app in front, or hidden? AppKit takes longer to say so than all the rest of a look at the windows.
+  private var herdrApp: (at: Date, active: Bool, hidden: Bool)?
+  private var fileAsks: DispatchSourceFileSystemObject?
+  private var filesRoot = ""
   private var idleTimer: Timer?
   private var fileTimer: Timer?
   private var lastActivity = Date()
@@ -1611,6 +1617,9 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
   private func observeWorkspace() {
     let nc = NSWorkspace.shared.notificationCenter
+    for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+      nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.herdrApp = nil }
+    }
     nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
       guard let self = self else { return }
       // Only re-assert relative Z-order when Herdr or this panel activates; never disturb other frontmost apps
@@ -1661,8 +1670,22 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private func startTrackingTimer() {
     if trackTimer != nil { return }
     trackTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-      self?.reconcileVisibilityAndFrame(forceOrder: false)
+      self?.track()
     }
+  }
+
+  /// A window moves while the mouse is held down, or just after that. Otherwise ten looks a second are enough.
+  private func track() {
+    ticks += 1
+    if ticks % 6 != 0, NSEvent.pressedMouseButtons == 0, Date().timeIntervalSince(movedAt) > 0.5 { return }
+    reconcileVisibilityAndFrame(forceOrder: false)
+  }
+
+  private func lookAtHerdr() -> (at: Date, active: Bool, hidden: Bool) {
+    if let last = herdrApp, Date().timeIntervalSince(last.at) < 2 { return last }
+    let now = (at: Date(), active: isHostAppActive(), hidden: NSRunningApplication(processIdentifier: herdrPid)?.isHidden == true)
+    herdrApp = now
+    return now
   }
 
   private func stopTrackingTimer() {
@@ -1762,13 +1785,13 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       stopTrackingTimer()
       return
     }
-    guard let hw = findHerdrWindow(),
-          NSRunningApplication(processIdentifier: hw.pid)?.isHidden != true else {
+    let window = findHerdrWindow()
+    if let pid = window?.pid, pid != herdrPid { herdrPid = pid; herdrApp = nil }
+    guard let hw = window, !lookAtHerdr().hidden else {
       if panel.isVisible { panel.orderOut(nil) }
       stopTrackingTimer()
       return
     }
-    herdrPid = hw.pid
     herdrWinId = hw.num
     guard let nextFrame = computePanelFrame(herdrBounds: hw.bounds) else {
       if panel.isVisible { panel.orderOut(nil) }
@@ -1777,10 +1800,11 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     let boundsChanged = !panel.frame.equalTo(nextFrame) || !lastHerdrBounds.equalTo(hw.bounds)
     lastHerdrBounds = hw.bounds
     if boundsChanged {
+      movedAt = Date()
       panel.setFrame(nextFrame, display: true, animate: false)
     }
     applyDockedWindowPolicy(
-      hostActive: isHostAppActive(),
+      hostActive: lookAtHerdr().active,
       herdrWinId: herdrWinId,
       buriedBehindHerdr: hw.buriedBehindHerdr,
       forceOrder: forceOrder
@@ -2047,6 +2071,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     }
     do {
       let port = try server.start()
+      watchFileAsks(port: Int(port))
       writeStateFile(port: port)
     } catch {
       fputs("herdr-webview listen failed: \(error)\n", stderr)
@@ -2073,6 +2098,45 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     return (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any]
   }
 
+  /// What a tab says and asks all the time comes as a file, and so does the answer: see host-files.js. The folder has the
+  /// port in its name, so that no host takes what is meant for another.
+  private func watchFileAsks(port: Int) {
+    let fm = FileManager.default
+    for old in (try? fm.contentsOfDirectory(atPath: dataRoot)) ?? [] where old.hasPrefix("files-") { try? fm.removeItem(atPath: "\(dataRoot)/\(old)") }
+    filesRoot = "\(dataRoot)/files-\(port)"
+    for part in ["", "/ask", "/answer"] { try? fm.createDirectory(atPath: filesRoot + part, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+    let folder = Darwin.open("\(filesRoot)/ask", O_EVTONLY)
+    guard folder >= 0 else { return }
+    let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: folder, eventMask: .write, queue: .main)
+    source.setEventHandler { [weak self] in self?.takeFileAsks() }
+    source.setCancelHandler { Darwin.close(folder) }
+    source.resume()
+    fileAsks = source
+  }
+
+  private func takeFileAsks(again: Int = 0) {
+    let fm = FileManager.default
+    let when = { (name: String) in name.drop { $0 != "." } }
+    var unread = false
+    for name in ((try? fm.contentsOfDirectory(atPath: "\(filesRoot)/ask")) ?? []).sorted(by: { when($0) < when($1) }) {
+      let path = "\(filesRoot)/ask/\(name)"
+      guard let ask = fm.contents(atPath: path).flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] else {
+        // The word of it comes before its content.
+        if again < 20 { unread = true } else { try? fm.removeItem(atPath: path) }
+        continue
+      }
+      try? fm.removeItem(atPath: path)
+      guard let ep = ask["ep"] as? String, let body = ask["body"] as? [String: Any], let tab = body["tabId"] as? String, name.hasPrefix("\(tab)."), !tab.contains("/") else { continue }
+      let answer = { [filesRoot] (_: Int, data: Data) in
+        let whole = Data("{\"n\":\"\(when(name).dropFirst())\",\"a\":".utf8) + data + Data("}".utf8)
+        try? whole.write(to: URL(fileURLWithPath: "\(filesRoot)/answer/\(tab)"), options: .atomic)
+      }
+      lastActivity = Date()
+      if ep == "/state" { state(of: tab, reply: answer) } else if ep == "/sync" { act(ep, body, reply: answer) }
+    }
+    if unread { DispatchQueue.main.asyncAfter(deadline: .now() + 0.003) { [weak self] in self?.takeFileAsks(again: again + 1) } }
+  }
+
   private func slotStateDict(_ slot: TabSlot) -> [String: Any] {
     [
       "ok": true,
@@ -2097,6 +2161,27 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     ]
   }
 
+  private func state(of tid: String, reply: (Int, Data) -> Void) {
+    if !tid.isEmpty && tid == activeTabId {
+      lastActiveHeartbeat = Date()
+      if desiredVisible && (!panel.isVisible || !panel.isOnActiveSpace || trackTimer == nil) {
+        reconcileVisibilityAndFrame(forceOrder: true)
+      }
+    }
+    if let slot = slots[tid] {
+      reply(200, jsonData(slotStateDict(slot)))
+    } else {
+      reply(200, jsonData([
+        "ok": true,
+        "exists": false,
+        "tabId": tid,
+        "activeTabId": activeTabId,
+        "desiredVisible": desiredVisible,
+        "panelVisible": panel.isVisible,
+      ]))
+    }
+  }
+
   private func route(_ req: HttpRequest, reply: @escaping (Int, Data) -> Void) {
     if req.method == "GET" && req.path == "/health" {
       reapExpiredPreloads()
@@ -2119,25 +2204,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       return
     }
     if req.method == "GET" && req.path == "/state" {
-      let tid = req.query["tabId"] ?? activeTabId
-      if !tid.isEmpty && tid == activeTabId {
-        lastActiveHeartbeat = Date()
-        if desiredVisible && (!panel.isVisible || !panel.isOnActiveSpace || trackTimer == nil) {
-          reconcileVisibilityAndFrame(forceOrder: true)
-        }
-      }
-      if let slot = slots[tid] {
-        reply(200, jsonData(slotStateDict(slot)))
-      } else {
-        reply(200, jsonData([
-          "ok": true,
-          "exists": false,
-          "tabId": tid,
-          "activeTabId": activeTabId,
-          "desiredVisible": desiredVisible,
-          "panelVisible": panel.isVisible,
-        ]))
-      }
+      state(of: req.query["tabId"] ?? activeTabId, reply: reply)
       return
     }
     guard req.method == "POST" else {
@@ -2149,12 +2216,16 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       return
     }
 
+    act(req.path, body, reply: reply)
+  }
+
+  private func act(_ path: String, _ body: [String: Any], reply: @escaping (Int, Data) -> Void) {
     applyAppearance(body["appearance"] as? String)
     if (body["visible"] as? Bool) != false {
       parseRect(body["rect"] as? [String: Any])
     }
 
-    switch req.path {
+    switch path {
     case "/preload":
       let urlStr = body["url"] as? String
       let filePath = body["file"] as? String
@@ -2333,6 +2404,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     case "/close":
       let tid = (body["tabId"] as? String) ?? ""
       if let slot = slots.removeValue(forKey: tid) {
+        try? FileManager.default.removeItem(atPath: "\(filesRoot)/answer/\((tid as NSString).lastPathComponent)") // it has the page's address
         for (tab, done) in agentAsks.values where tab == tid { done(["error": AGENT_CLOSED]) }
         // One that would not stop asking may still be busy: it is not used again.
         if spareSlot == nil && !slot.refused {
@@ -2432,6 +2504,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     spareSlot?.dispose()
     spareSlot = nil
     server?.stop()
+    try? FileManager.default.removeItem(atPath: filesRoot)
     if let raw = try? Data(contentsOf: URL(fileURLWithPath: stateFile)),
        let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
        let pid = (st["pid"] as? NSNumber)?.int32Value,

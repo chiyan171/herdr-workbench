@@ -14,11 +14,12 @@ import {
   resolveOwnPane, shouldResyncFromDaemonState, shouldRetryWebViewDaemonError,
   shouldShowLiveWebView, shouldSkipWebSync, webTabLabel,
 } from "./core.js";
+import { askHost } from "./host-files.js";
 import { openTunnel, tunnelTo } from "./port-tunnel.js";
 import { HOST_GAVE_UP, WIDTH_NAMES, countHostStart, resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
 // DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
-const HOST_VERSION = 7;
+const HOST_VERSION = 8;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -157,6 +158,8 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
     throw e;
   }
 }
+
+const askByFile = (ep, body, cx) => askHost(dataRoot(), (cachedDaemon ?? shared("web.daemon"))?.port, ep, body, (ms) => cx.sleep(ms));
 
 export default class WebViewer extends View {
   init(_p, cx) {
@@ -405,7 +408,7 @@ export default class WebViewer extends View {
             visible: job.visible,
             appearance: this.lastAppearance,
           };
-        const res = await daemonReq("POST", ep, body, true, (ms) => cx.sleep(ms));
+        const res = (ep === "/sync" && await askByFile(ep, body, cx)) || await daemonReq("POST", ep, body, true, (ms) => cx.sleep(ms));
         const slotMismatch = job.visible && typeof res?.tabId === "string" && res.tabId && res.tabId !== this.tabId;
         if (((ep === "/sync" && res?.exists === false) || (ep === "/sync" && slotMismatch)) && (this.targetUrl || this.targetFile)) {
           // Daemon restarted or evicted slot: transparently re-open on next flush
@@ -463,7 +466,7 @@ export default class WebViewer extends View {
     });
     cx.spawn(async (cx) => {
       try {
-        const res = await daemonReq("GET", `/state?tabId=${encodeURIComponent(this.tabId)}`, null, false, (ms) => cx.sleep(ms));
+        const res = await askByFile("/state", { tabId: this.tabId }, cx) ?? await daemonReq("GET", `/state?tabId=${encodeURIComponent(this.tabId)}`, null, false, (ms) => cx.sleep(ms));
         if (shouldResyncFromDaemonState({ expectVisible, ownTabId: this.tabId, daemonState: res })) {
           if (res?.exists === false && (this.targetUrl || this.targetFile)) {
             this.opened = false;

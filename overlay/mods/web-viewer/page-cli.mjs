@@ -16,7 +16,7 @@ const USAGE = `usage: node page-cli.mjs <command> [--tab <id>]
   type <ref> <text>          instead of what the field holds; for a select one of its options
 Without --tab it is the page on the screen.`;
 const NO_PAGE = "No web page is open in Herdr. Open one: node page-cli.mjs open <address or file>";
-const HOST_VERSION = 7; // DAEMON_VERSION in native/herdr-webview.swift
+const HOST_VERSION = 8; // DAEMON_VERSION in native/herdr-webview.swift
 const APP_HOME = process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config/herdr-app");
 const STATE = path.join(APP_HOME, "data/web-viewer/daemon.json");
 const STOPPED = path.join(APP_HOME, "data/web-viewer/agents-stopped"); // the host's, there while the user has agents stopped
