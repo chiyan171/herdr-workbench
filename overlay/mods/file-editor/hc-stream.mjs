@@ -120,36 +120,81 @@ export function pickDownloadDest(homeDir, fileName) {
   return cand;
 }
 
+// `hc exec` carries 8 MB per call: more output is cut, with exit code 0, and more input is refused. So a file crosses
+// in pieces, under a temporary name, and gets its own name only when both ends have the same `cksum`.
+// file-explorer/remote-batch.js does the same with sh on a Mac and Linux.
+// A piece is smaller than it could be: a terminal on that machine answers only once the piece under way is over.
+const PIECE = 2 * 1024 * 1024;
+const NOT_WHOLE = "It changed while it was being copied, or did not arrive whole. Try again.";
+// Herdr kills an `exec` after 10 minutes. No piece starts after 450 s, so with the 125 s it may take there is time left to clean up.
+const TOO_SLOW = "This line is too slow for a file this big: a transfer can take 10 minutes at most.";
+const LAST_START = Date.now() + 450000;
+const GIVE_PIECE = 'exec < "$1" || exit 1; tail -c "+$2" | head -c "$3"';
+// Runs there, once per piece: $1 the file, $2 its temporary name, $3 where the piece starts, $4 "more" or the file's cksum.
+const TAKE_PIECE = `[ -e "$1" ] && exit 17
+[ "$3" = 0 ] && : > "$2"
+cat >> "$2" || exit 1
+[ "$4" = more ] && exit 0
+[ "$(cksum < "$2")" = "$4" ] || { echo "${NOT_WHOLE}" >&2; exit 1; }
+mv -f "$2" "$1"`;
+
+const CRC = Int32Array.from({ length: 256 }, (_, i) => {
+  let c = i << 24;
+  for (let bit = 0; bit < 8; bit++) c = (c << 1) ^ (c < 0 ? 0x04c11db7 : 0);
+  return c;
+});
+// What `cksum < file` prints, "<crc> <size>": Windows has no such program.
+function cksum(file) {
+  const fd = fs.openSync(file, "r"), buf = Buffer.allocUnsafe(1 << 20);
+  let crc = 0, size = 0;
+  const eat = (byte) => { crc = (crc << 8) ^ CRC[(crc >>> 24) ^ byte]; };
+  try {
+    for (let n; (n = fs.readSync(fd, buf)) > 0; size += n) for (let i = 0; i < n; i++) eat(buf[i]);
+  } finally {
+    fs.closeSync(fd);
+  }
+  for (let n = size; n > 0; n = Math.floor(n / 256)) eat(n % 256);
+  return `${~crc >>> 0} ${size}`;
+}
+
 function runGet(on, remotePath, localDest, limitStr) {
   const hc = resolveHcBin();
-  const dir = path.dirname(localDest);
-  if (dir) fs.mkdirSync(dir, { recursive: true });
   const tmp = `${localDest}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
-  const limit = Number(limitStr);
-  const remoteCmd = Number.isFinite(limit) && limit > 0
-    ? ["head", "-c", String(Math.floor(limit)), "--", remotePath]
-    : ["cat", "--", remotePath];
-  const outFd = fs.openSync(tmp, "w", 0o600);
-  try {
-    const r = spawnSync(hc, ["exec", "--on", on, "--timeout", "120", "--", ...remoteCmd], {
-      stdio: ["ignore", outFd, "pipe"],
+  const there = (stdout, script, ...args) => {
+    const r = spawnSync(hc, ["exec", "--on", on, "--timeout", "120", "--", "sh", "-c", script, "hc-stream", remotePath, ...args.map(String)], {
+      stdio: ["ignore", stdout, "pipe"],
       timeout: 125000,
       windowsHide: true,
     });
-    fs.closeSync(outFd);
-    if (r.error || r.status !== 0) {
-      try { fs.unlinkSync(tmp); } catch {}
-      const errMsg = r.error ? String(r.error.message || r.error) : (r.stderr?.toString("utf8") || "");
-      if (errMsg) process.stderr.write(errMsg);
-      return r.error?.code === "ENOENT" ? 127 : (r.status ?? 1);
+    if (!r.error && r.status === 0) return String(r.stdout ?? "").trim();
+    throw Object.assign(new Error(r.error?.message || r.stderr.toString("utf8")), { exit: r.error?.code === "ENOENT" ? 127 : r.status });
+  };
+  // A preview gives a limit: it takes what there is up to that, over an older copy, and checks the size itself.
+  const limit = Number(limitStr) > 0 ? Math.floor(Number(limitStr)) : 0;
+  try {
+    fs.mkdirSync(path.dirname(localDest), { recursive: true });
+    // The size is the one at the start, so a log that is being written to arrives as it was then.
+    const sum = limit ? "" : there("pipe", 'cksum < "$1"');
+    const size = limit || Number(sum.split(" ")[1]);
+    const outFd = fs.openSync(tmp, "a", 0o600);
+    try {
+      for (let have = 0; have < size && fs.fstatSync(outFd).size === have;) {
+        if (Date.now() >= LAST_START) throw new Error(TOO_SLOW);
+        const want = Math.min(PIECE, size - have);
+        there(outFd, GIVE_PIECE, have + 1, want);
+        have += want;
+      }
+    } finally {
+      fs.closeSync(outFd);
     }
+    if (sum && cksum(tmp) !== sum) throw new Error(NOT_WHOLE);
+    if (sum && fs.existsSync(localDest)) throw new Error(`${localDest} already exists`);
     fs.renameSync(tmp, localDest);
     return 0;
   } catch (e) {
-    try { fs.closeSync(outFd); } catch {}
     try { fs.unlinkSync(tmp); } catch {}
     process.stderr.write(String(e?.message || e));
-    return 1;
+    return e?.exit || 1;
   }
 }
 
@@ -180,29 +225,36 @@ function runPut(on, remotePath, besidePath, expHash, localSrc) {
 
 function runUpload(on, remoteDest, localSrc) {
   const hc = resolveHcBin();
+  const tmp = `${remoteDest}.herdr-up.${process.pid}`;
   let inFd;
-  try { inFd = fs.openSync(localSrc, "r"); } catch (e) {
+  try {
+    const sum = cksum(localSrc), size = Number(sum.split(" ")[1]);
+    inFd = fs.openSync(localSrc, "r");
+    const buf = Buffer.allocUnsafe(PIECE);
+    for (let at = 0, last = false; !last;) {
+      const n = fs.readSync(inFd, buf, 0, PIECE, at);
+      last = n === 0 || at + n >= size;
+      const r = Date.now() >= LAST_START ? { error: new Error(TOO_SLOW) } : spawnSync(hc, [
+        "exec", "--stdin", "--on", on, "--timeout", "120", "--",
+        "sh", "-c", TAKE_PIECE, "hc-stream", remoteDest, tmp, String(at), last ? sum : "more",
+      ], {
+        input: buf.subarray(0, n),
+        timeout: 125000,
+        windowsHide: true,
+      });
+      if (r.error || r.status !== 0) {
+        spawnSync(hc, ["exec", "--on", on, "--timeout", "10", "--", "rm", "-f", tmp], { stdio: "ignore", timeout: 15000, windowsHide: true });
+        process.stderr.write(r.error?.message || r.stderr);
+        return r.error?.code === "ENOENT" ? 127 : (r.status || 1);
+      }
+      at += n;
+    }
+    return 0;
+  } catch (e) {
     process.stderr.write(String(e?.message || e));
     return 1;
-  }
-  try {
-    const r = spawnSync(hc, [
-      "exec", "--stdin", "--on", on, "--timeout", "120", "--",
-      "sh", "-c", '[ -e "$1" ] && exit 17; tmp="$1.herdr-up.$$"; cat > "$tmp" && mv -f "$tmp" "$1" || { rm -f "$tmp"; exit 1; }', "up", remoteDest,
-    ], {
-      stdio: [inFd, "pipe", "pipe"],
-      timeout: 125000,
-      windowsHide: true,
-    });
-    if (r.stdout?.length) process.stdout.write(r.stdout);
-    if (r.stderr?.length) process.stderr.write(r.stderr);
-    if (r.error) {
-      process.stderr.write(String(r.error.message || r.error));
-      return r.error.code === "ENOENT" ? 127 : 1;
-    }
-    return r.status ?? 1;
   } finally {
-    try { fs.closeSync(inFd); } catch {}
+    if (inFd !== undefined) fs.closeSync(inFd);
   }
 }
 

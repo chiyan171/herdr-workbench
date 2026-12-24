@@ -37,7 +37,7 @@ Preconditions:
 ## Gotchas
 
 - A Markdown file opens as a preview, so typing does nothing. Use a text file.
-- `hc exec` keeps only the first 8 MB of output and still exits 0. Compare sizes after a download.
+- `hc exec` keeps only the first 8 MB of output and still exits 0, and refuses more than 8 MB of input. Downloads and uploads in Files go in pieces and compare `cksum`. Documents and the editor's previews do not yet: a file over 8 MB fails to open there.
 - With the screen locked the machine list is not refreshed, so a machine that is back can still say `asleep`, `connecting` or `unreachable`. Ask `node $V hc machine ls`.
 - The box shares this disk. To prove a change was made there and not here, cut the link first: nothing under `$Q` may change.
 - Each `up` is a new computer to the box, so its spaces stay and the sidebar may say that several people share it.

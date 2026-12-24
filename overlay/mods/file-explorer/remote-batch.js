@@ -737,27 +737,64 @@ export function parseRemoteTrashOutput(stdout) {
 
 const isWinOpt = (opts) => opts?.platform === "windows" || opts?.platform === "win32" || (!opts?.platform && typeof process !== "undefined" && process.platform === "win32");
 
-// 1-RTT streaming binary download from remote machine to local file (zero Base64).
+// `hc exec` carries 8 MB per call: more output is cut, with exit code 0, and more input is refused. So a file crosses
+// in pieces, under a temporary name, and gets its own name only when both ends have the same `cksum`.
+// file-editor/hc-stream.mjs does the same on Windows.
+// A piece is smaller than it could be: a terminal on that machine answers only once the piece under way is over.
+const PIECE = 2 * 1024 * 1024;
+const FIND_HC = 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 127';
+const NOT_WHOLE = "It changed while it was being copied, or did not arrive whole. Try again.";
+const TOO_SLOW = "This line is too slow for a file this big: a transfer can take 10 minutes at most.";
+// shortcut: one `exec` runs the whole transfer and Herdr kills it after 10 minutes; give each piece its own `exec` when people hit that.
+const TRANSFER_TIMEOUT = 600000;
+// So no piece starts after 450 s: with the 120 s it may take, there is time left to clean up.
+const CLOCK = `end=$(($(date +%s) + 450)); late() { [ "$(date +%s)" -ge "$end" ] && echo "${TOO_SLOW}" >&2; }`;
+
+// The size is the one at the start, so a log that is being written to arrives as it was then.
+const DOWNLOAD = `${FIND_HC}
+${CLOCK}
+on=$1; src=$2; dst=$3
+there() { cmd=$1; shift; "$HC" exec --on "$on" --timeout 120 -- sh -c "$cmd" files-download "$src" "$@"; }
+d=\${dst%/*}; [ "$d" = "$dst" ] && d=.; [ -z "$d" ] && d=/; mkdir -p "$d" || exit 1
+tmp="$dst.herdr-dl.$$"; trap 'rm -f "$tmp"' EXIT
+sum=$(there 'cksum < "$1"') || exit 1
+size=\${sum#* }; have=0; : > "$tmp" || exit 1
+while [ "$have" -lt "$size" ]; do
+  late && exit 1
+  want=$((size - have)); [ "$want" -gt ${PIECE} ] && want=${PIECE}
+  there 'exec < "$1" || exit 1; tail -c "+$2" | head -c "$3"' "$((have + 1))" "$want" >> "$tmp" || exit 1
+  have=$((have + want)); [ "$(($(wc -c < "$tmp")))" = "$have" ] || break
+done
+[ "$(cksum < "$tmp")" = "$sum" ] || { echo "${NOT_WHOLE}" >&2; exit 1; }
+[ ! -e "$dst" ] || { echo "$dst already exists" >&2; exit 1; }
+mv -f "$tmp" "$dst"`;
+
+// Runs there, once per piece: $1 the file, $2 its temporary name, $3 where the piece starts, $4 "more" or the file's cksum.
+const TAKE_PIECE = `[ -e "$1" ] && exit 17
+[ "$3" = 0 ] && : > "$2"
+cat >> "$2" || exit 1
+[ "$4" = more ] && exit 0
+[ "$(cksum < "$2")" = "$4" ] || { echo "${NOT_WHOLE}" >&2; exit 1; }
+mv -f "$2" "$1"`;
+
+const UPLOAD = `${FIND_HC}
+${CLOCK}
+sum=$(cksum < "$2") || exit 1
+size=\${sum#* }; at=0; tmp="$3.herdr-up.$$"; last=more
+while [ "$last" = more ]; do
+  [ "$((at + ${PIECE}))" -ge "$size" ] && last=$sum
+  if late; then false; else tail -c "+$((at + 1))" < "$2" | head -c ${PIECE} | "$HC" exec --stdin --on "$1" --timeout 120 -- sh -c "$4" files-upload "$3" "$tmp" "$at" "$last"; fi
+  code=$?; [ "$code" = 0 ] || { "$HC" exec --on "$1" --timeout 10 -- rm -f "$tmp" >/dev/null 2>&1; exit "$code"; }
+  at=$((at + ${PIECE}))
+done`;
+
 export async function downloadRemoteFile(on, remotePath, localDest, execFn, opts = {}) {
-  let r;
-  if (isWinOpt(opts) && opts.node && opts.appHome) {
-    r = await execFn(opts.node, [`${opts.appHome}/mods/file-editor/hc-stream.mjs`, "get", on, remotePath, localDest], { timeout: 130000 });
-  } else {
-    // Do not mkdir localDest via the mod's fs/promises: Herdr grants fs writes only to the
-    // mod data root, so Downloads is rejected with "outside every granted write root".
-    // The local shell runs as the user (same path as move/copy) and creates the destination.
-    r = await execFn("sh", [
-      "-c",
-      'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 127; '
-      + 'dst=$3; d=${dst%/*}; [ "$d" = "$dst" ] && d=.; [ -z "$d" ] && d=/; mkdir -p "$d" || exit 1; '
-      + 'tmp="$dst.herdr-dl.$$"; "$HC" exec --on "$1" --timeout 120 -- cat -- "$2" > "$tmp" '
-      + '&& mv -f "$tmp" "$dst" || { rm -f "$tmp"; exit 1; }',
-      "files-download",
-      on,
-      remotePath,
-      localDest,
-    ], { timeout: 130000 });
-  }
+  // Do not mkdir localDest via the mod's fs/promises: Herdr grants fs writes only to the
+  // mod data root, so Downloads is rejected with "outside every granted write root".
+  // The local shell runs as the user (same path as move/copy) and creates the destination.
+  const r = isWinOpt(opts) && opts.node && opts.appHome
+    ? await execFn(opts.node, [`${opts.appHome}/mods/file-editor/hc-stream.mjs`, "get", on, remotePath, localDest], { timeout: TRANSFER_TIMEOUT })
+    : await execFn("sh", ["-c", DOWNLOAD, "files-download", on, remotePath, localDest], { timeout: TRANSFER_TIMEOUT });
   if (r.code !== 0) throw new Error(r.stderr?.trim() || "Remote download failed");
   return localDest;
 }
@@ -800,23 +837,13 @@ export async function downloadRemoteAndOpenLocal(on, remotePath, execFn, appHome
   return dst;
 }
 
-// 1-RTT streaming binary upload from local file to remote destination (no-clobber).
+// Never onto a file that is there.
 export async function uploadLocalFile(localPath, on, remoteDir, execFn, opts = {}) {
   const name = String(localPath || "").replace(/\\/g, "/").split("/").filter(Boolean).pop() || "file";
   const remoteDest = `${remoteDir.endsWith("/") ? remoteDir : remoteDir + "/"}${name}`;
-  let r;
-  if (isWinOpt(opts) && opts.node && opts.appHome) {
-    r = await execFn(opts.node, [`${opts.appHome}/mods/file-editor/hc-stream.mjs`, "upload", on, remoteDest, localPath], { timeout: 130000 });
-  } else {
-    r = await execFn("sh", [
-      "-c",
-      'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); [ -x "$HC" ] || exit 127; "$HC" exec --stdin --on "$1" --timeout 120 -- sh -c \'[ -e "$1" ] && exit 17; tmp="$1.herdr-up.$$"; cat > "$tmp" && mv -f "$tmp" "$1" || { rm -f "$tmp"; exit 1; }\' up "$2" < "$3"',
-      "files-upload",
-      on,
-      remoteDest,
-      localPath,
-    ], { timeout: 130000 });
-  }
+  const r = isWinOpt(opts) && opts.node && opts.appHome
+    ? await execFn(opts.node, [`${opts.appHome}/mods/file-editor/hc-stream.mjs`, "upload", on, remoteDest, localPath], { timeout: TRANSFER_TIMEOUT })
+    : await execFn("sh", ["-c", UPLOAD, "files-upload", on, localPath, remoteDest, TAKE_PIECE], { timeout: TRANSFER_TIMEOUT });
   if (r.code === 17) throw new Error(`“${name}” already exists on ${on}`);
   if (r.code !== 0) throw new Error(r.stderr?.trim() || "Remote upload failed");
   return { name, path: remoteDest };

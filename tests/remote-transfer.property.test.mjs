@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -22,31 +23,41 @@ function makeFakeHc(tmp, extraEnv = {}) {
   const bin = path.join(tmp, "bin");
   fs.mkdirSync(bin, { recursive: true });
   const hc = path.join(bin, "hc");
-  // Minimal fake hc: maps absolute remote paths under /remote to a local mirror directory.
-  // Handles `cat -- PATH` (download) and `sh -c SCRIPT ARG0 DEST` (upload) with stdin preserved.
+  // Fake `hc exec`: runs the command here, with paths under /remote moved to a mirror folder, and has the real one's
+  // limits (measured on hc 0.1.23): output over 8 MB is cut and exits 0, input over 8 MB is refused.
+  // FAKE_HC_CUT=N: the line is lost on call N and stays lost. FAKE_HC_STEP=N + FAKE_HC_DO: runs DO before call N.
   fs.writeFileSync(hc, `#!/bin/sh
 [ -n "$FAKE_HC_FAIL" ] && { echo "fake hc failed" >&2; exit "$FAKE_HC_FAIL"; }
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
-[ "$1" = "--" ] && shift
-if [ "$1" = "cat" ] && [ "$2" = "--" ]; then
-  cat -- "$FAKE_REMOTE_ROOT$3"
-  exit $?
-fi
-if [ "$1" = "sh" ] && [ "$2" = "-c" ]; then
-  script=$3; arg0=$4; dest=$5
-  exec sh -c "$script" "$arg0" "$FAKE_REMOTE_ROOT$dest"
-fi
-echo "unsupported fake hc args: $*" >&2
-exit 64
+io=$FAKE_HC_DIR; echo x >> "$io/calls"; call=$(($(wc -l < "$io/calls")))
+[ "$FAKE_HC_STEP" = "$call" ] && eval "$FAKE_HC_DO"
+in=/dev/null
+while [ "$1" != "--" ]; do
+  [ "$1" = "--stdin" ] && { in=$io/in; cat > "$in"; }
+  shift
+done
+shift
+[ "$(($(wc -c < "$in")))" -gt 8388608 ] && { echo '{"error":{"kind":"invalid_params","message":"at most 8 MB piped in"}}' >&2; exit 6; }
+[ "$call" -ge "\${FAKE_HC_CUT:-999}" ] && { echo '{"error":{"kind":"unavailable","message":"lost the line to box during the call"}}' >&2; exit 5; }
+for a do
+  shift
+  case $a in /remote/*) a=$FAKE_REMOTE_ROOT$a;; esac
+  set -- "$@" "$a"
+done
+"$@" < "$in" > "$io/out"; code=$?
+head -c 8388608 "$io/out"
+exit $code
 `, { mode: 0o755 });
   const remoteRoot = path.join(tmp, "remote-mirror");
   const localExec = async (cmd, args, opts = {}) => {
+    fs.rmSync(path.join(tmp, "calls"), { force: true });
     const r = spawnSync(cmd, args, {
       encoding: "utf8",
       timeout: opts.timeout || 30000,
       env: {
         ...process.env,
         PATH: `${bin}${path.delimiter}${process.env.PATH || ""}`,
+        HERDR_HC_BIN: hc,
+        FAKE_HC_DIR: tmp,
         FAKE_REMOTE_ROOT: remoteRoot,
         ...extraEnv,
       },
@@ -57,6 +68,12 @@ exit 64
   return { remoteRoot, localExec, bin };
 }
 
+// A Mac or Linux moves the bytes with sh, Windows with hc-stream.mjs; the test runs both programs here.
+const platforms = (tmp) => [
+  { platform: "macos", home: path.join(tmp, "home"), appHome: path.join(tmp, "app") },
+  { platform: "windows", home: path.join(tmp, "home"), appHome: path.join(REPO, "overlay"), node: process.execPath },
+];
+
 // RT1: root-cause invariant — no QuickJS fs/promises path checks for local downloads; explicit error titles.
 test("RT1: remote-batch uses local-shell file ops (never fs/promises mkdir) and maps transfer error titles", () => {
   const batch = fs.readFileSync(path.join(REPO, "overlay/mods/file-explorer/remote-batch.js"), "utf8");
@@ -65,11 +82,6 @@ test("RT1: remote-batch uses local-shell file ops (never fs/promises mkdir) and 
   assert.ok(batch.includes('mkdir -p "$d" || exit 1'), "download shell must create destination parent");
   assert.ok(batch.includes('.herdr-dl.$$'), "download temp path must be unique per process and cleaned on failure");
   assert.ok(batch.includes('.herdr-up.$$'), "upload remote temp path must be unique per process and cleaned on failure");
-  assert.ok(batch.includes('rm -f "$tmp"; exit 1'), "failed download/upload must remove temporary files");
-
-  const hcStream = fs.readFileSync(path.join(REPO, "overlay/mods/file-editor/hc-stream.mjs"), "utf8");
-  assert.ok(hcStream.includes('.herdr-up.$$'), "Windows hc-stream upload temp must also be unique and cleanup on failure");
-  assert.ok(hcStream.includes('rm -f "$tmp"; exit 1'), "Windows hc-stream upload must remove failed temp file");
 
   const main = fs.readFileSync(path.join(REPO, "overlay/mods/file-explorer/main.js"), "utf8");
   assert.ok(main.includes('if (r.op === "download") return "Couldn\'t download it"'));
@@ -172,6 +184,123 @@ test("RT5: failed download cleans temp/partial files and reports remote error", 
     assert.equal(fs.existsSync(localDest), false, "failed download must not create destination");
     const leftovers = fs.existsSync(path.dirname(localDest)) ? fs.readdirSync(path.dirname(localDest)).filter((n) => n.includes(".herdr-dl")) : [];
     assert.deepEqual(leftovers, [], "failed download must remove temporary file");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// RT6: hc carries 8 MB per call, so a bigger file goes in pieces and must arrive whole, under any name.
+test("RT6: files over hc's 8 MB limit arrive whole in both directions", { skip: process.platform === "win32" && "POSIX fake hc", timeout: 120000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rt6-"));
+  try {
+    const { remoteRoot, localExec } = makeFakeHc(tmp);
+    const remoteDir = path.join(remoteRoot, "remote", "big"), here = path.join(tmp, "here");
+    fs.mkdirSync(remoteDir, { recursive: true });
+    fs.mkdirSync(here);
+    const limit = 8 * 1024 * 1024, bytes = randomBytes(limit + 4321);
+    const sizes = { "-rf $(x) 'a' \"b\" 报告 🙂.bin": bytes.length, "at the limit": limit, "empty": 0 };
+    for (const opts of platforms(tmp)) {
+      for (const [name, size] of Object.entries(sizes)) {
+        const want = bytes.subarray(0, size);
+        fs.writeFileSync(path.join(remoteDir, name), want);
+        const dst = path.join(here, name);
+        await downloadRemoteFile("box", `/remote/big/${name}`, dst, localExec, opts);
+        assert.ok(want.equals(fs.readFileSync(dst)), `${opts.platform}: ${name} arrives whole here`);
+
+        fs.rmSync(path.join(remoteDir, name));
+        await uploadLocalFile(dst, "box", "/remote/big", localExec, opts);
+        assert.ok(want.equals(fs.readFileSync(path.join(remoteDir, name))), `${opts.platform}: ${name} arrives whole there`);
+        fs.rmSync(dst);
+        fs.rmSync(path.join(remoteDir, name));
+        assert.deepEqual([...fs.readdirSync(here), ...fs.readdirSync(remoteDir)], [], "no temp files stay");
+      }
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// RT7: a line lost between two pieces is an error, and nothing under the file's own name.
+test("RT7: a line lost in the middle fails and leaves no cut file", { skip: process.platform === "win32" && "POSIX fake hc", timeout: 120000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rt7-"));
+  try {
+    const remoteDir = path.join(tmp, "remote-mirror", "remote"), here = path.join(tmp, "here");
+    fs.mkdirSync(remoteDir, { recursive: true });
+    fs.mkdirSync(here);
+    const big = randomBytes(9 * 1024 * 1024);
+    fs.writeFileSync(path.join(remoteDir, "down.bin"), big);
+    fs.writeFileSync(path.join(tmp, "up.bin"), big);
+    for (const opts of platforms(tmp)) {
+      const down = makeFakeHc(tmp, { FAKE_HC_CUT: "3" }).localExec;
+      await assert.rejects(() => downloadRemoteFile("box", "/remote/down.bin", path.join(here, "down.bin"), down, opts), /lost the line/, opts.platform);
+      assert.deepEqual(fs.readdirSync(here), [], `${opts.platform}: nothing of it stays here`);
+
+      const up = makeFakeHc(tmp, { FAKE_HC_CUT: "2" }).localExec;
+      await assert.rejects(() => uploadLocalFile(path.join(tmp, "up.bin"), "box", "/remote", up, opts), /lost the line/, opts.platform);
+      assert.equal(fs.existsSync(path.join(remoteDir, "up.bin")), false, `${opts.platform}: no cut file has the name there`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// RT8: the file is read in pieces, so it can change on the way: never a mix of two versions, never over another file.
+test("RT8: a file that changes on the way fails, a growing log arrives as it was, a name taken meanwhile is kept", { skip: process.platform === "win32" && "POSIX fake hc", timeout: 120000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rt8-"));
+  try {
+    const remoteDir = path.join(tmp, "remote-mirror", "remote"), here = path.join(tmp, "here");
+    fs.mkdirSync(remoteDir, { recursive: true });
+    fs.mkdirSync(here);
+    const v1 = randomBytes(5 * 1024 * 1024), src = path.join(remoteDir, "a.log"), dst = path.join(here, "a.log");
+    for (const opts of platforms(tmp)) {
+      const get = (step, run) => downloadRemoteFile("box", "/remote/a.log", dst, makeFakeHc(tmp, { FAKE_HC_STEP: step, FAKE_HC_DO: run }).localExec, opts);
+
+      fs.writeFileSync(src, v1);
+      await assert.rejects(() => get("3", 'head -c 5242880 /dev/zero > "$FAKE_REMOTE_ROOT/remote/a.log"'), /changed/, opts.platform);
+      assert.deepEqual(fs.readdirSync(here), [], `${opts.platform}: a mix of two versions is not kept`);
+
+      fs.writeFileSync(src, v1);
+      await get("3", 'echo "one more line" >> "$FAKE_REMOTE_ROOT/remote/a.log"');
+      assert.ok(v1.equals(fs.readFileSync(dst)), `${opts.platform}: a log that grew arrives as it was at the start`);
+      fs.rmSync(dst);
+
+      fs.writeFileSync(src, v1);
+      await assert.rejects(() => get("2", 'echo mine > "$FAKE_HC_DIR/here/a.log"'), /already exists/, opts.platform);
+      assert.equal(fs.readFileSync(dst, "utf8"), "mine\n", `${opts.platform}: the file that took the name is kept`);
+      fs.rmSync(dst);
+
+      fs.writeFileSync(path.join(tmp, "up.bin"), v1);
+      const up = makeFakeHc(tmp, { FAKE_HC_STEP: "1", FAKE_HC_DO: 'head -c 5242880 /dev/zero > "$FAKE_HC_DIR/up.bin"' }).localExec;
+      await assert.rejects(() => uploadLocalFile(path.join(tmp, "up.bin"), "box", "/remote", up, opts), /changed/, opts.platform);
+      assert.deepEqual(fs.readdirSync(remoteDir), ["a.log"], `${opts.platform}: a mix of two versions is not kept there`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// RT9: Herdr kills an `exec` after 10 minutes, without a chance to clean up, so a slow transfer ends itself before that.
+test("RT9: a transfer too slow for one exec says so and removes its temp file", { skip: process.platform === "win32" && "POSIX fake hc", timeout: 120000 }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rt9-"));
+  try {
+    const remoteDir = path.join(tmp, "remote-mirror", "remote"), here = path.join(tmp, "here");
+    fs.mkdirSync(remoteDir, { recursive: true });
+    fs.mkdirSync(here);
+    fs.writeFileSync(path.join(remoteDir, "down.bin"), randomBytes(5 * 1024 * 1024));
+    fs.copyFileSync(path.join(remoteDir, "down.bin"), path.join(tmp, "up.bin"));
+    // Both clocks move 400 s each time they are read.
+    const { localExec, bin } = makeFakeHc(tmp, { NODE_OPTIONS: "--import=data:text/javascript,let%20t=0;Date.now=()=>(t+=400000)" });
+    fs.writeFileSync(path.join(bin, "date"), '#!/bin/sh\necho x >> "$FAKE_HC_DIR/ticks"; echo $(($(wc -l < "$FAKE_HC_DIR/ticks") * 400))\n', { mode: 0o755 });
+    for (const opts of platforms(tmp)) {
+      for (const run of [
+        () => downloadRemoteFile("box", "/remote/down.bin", path.join(here, "down.bin"), localExec, opts),
+        () => uploadLocalFile(path.join(tmp, "up.bin"), "box", "/remote", localExec, opts),
+      ]) {
+        fs.rmSync(path.join(tmp, "ticks"), { force: true });
+        await assert.rejects(run, /10 minutes/, opts.platform);
+        assert.deepEqual([...fs.readdirSync(here), ...fs.readdirSync(remoteDir)], ["down.bin"], `${opts.platform}: no temp files stay`);
+      }
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

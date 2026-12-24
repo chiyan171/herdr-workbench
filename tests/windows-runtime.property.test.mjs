@@ -489,11 +489,8 @@ if (args.includes("--stdin")) {
   if (args.includes("FORCE_STALE")) process.exit(17);
   process.exit(0);
 }
-if (args.includes("cat") || args.includes("head")) {
-  process.stdout.write(Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x42]));
-  process.exit(0);
-}
-process.exit(2);
+const [cmd, ...rest] = args.slice(args.indexOf("--") + 1);
+process.exit(require("child_process").spawnSync(cmd, rest, { stdio: "inherit" }).status);
 `, { mode: 0o755 });
       const hcStream = path.join(REPO_ROOT, "overlay/mods/file-editor/hc-stream.mjs");
       const srcPayload = path.join(tmp, "payload.txt");
@@ -511,12 +508,23 @@ process.exit(2);
       });
       assert.equal(rStale.status, 17, "hc-stream put must propagate exit code 17 (Stale)");
 
-      const dlOut = path.join(tmp, "got.bin");
-      const rGet = spawnSync(process.execPath, [hcStream, "get", "box", "/r/bin", dlOut], {
+      const dlOut = path.join(tmp, "got.bin"), there = path.join(tmp, "there.bin"), bytes = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x42]);
+      fs.writeFileSync(there, bytes);
+      const get = (...args) => spawnSync(process.execPath, [hcStream, "get", "box", ...args], {
         env: { ...process.env, HERDR_HC_BIN: mockHc }, encoding: "utf8",
       });
+      const rGet = get(there, dlOut);
       assert.equal(rGet.status, 0, rGet.stderr);
-      assert.deepEqual(fs.readFileSync(dlOut), Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x00, 0x42]));
+      assert.deepEqual(fs.readFileSync(dlOut), bytes);
+
+      // A preview passes a limit, and fetches again over its older copy; a file that is gone is an error, not an empty one.
+      for (const [limit, want] of [["4", bytes.subarray(0, 4)], ["7", bytes]]) {
+        const rLim = get(there, dlOut, limit);
+        assert.equal(rLim.status, 0, rLim.stderr);
+        assert.deepEqual(fs.readFileSync(dlOut), want);
+      }
+      assert.notEqual(get(path.join(tmp, "gone.bin"), dlOut, "7").status, 0);
+      assert.deepEqual(fs.readFileSync(dlOut), bytes);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
