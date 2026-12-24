@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -21,6 +21,16 @@ import {
 } from "../overlay/mods/editor-links/link-router.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), "wv-host-"));
+after(() => fs.rmSync(hostDir, { recursive: true, force: true, maxRetries: 5 }));
+/** The host of this source. WebKit files a page's data under the program's name, so without a home of its own it would share the person's. */
+function startHost(args, options = { stdio: "ignore" }) {
+  if (!fs.existsSync(path.join(hostDir, "herdr-webview"))) {
+    execFileSync("/usr/bin/swiftc", ["-O", path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "-o", path.join(hostDir, "herdr-webview"), "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { timeout: 120000 });
+  }
+  return spawn(path.join(hostDir, "herdr-webview"), args, { ...options, env: { ...process.env, CFFIXED_USER_HOME: hostDir } });
+}
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -160,23 +170,12 @@ test("WV4 [E2E]: real compiled Swift herdr-webview daemon enforces 0600 state, 4
   if (!swiftc) return;
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-wv-e2e-"));
-  const bin = path.join(tmp, "herdr-webview");
-  const src = path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift");
   const sf = path.join(tmp, "daemon.json");
   const htmlFile = path.join(tmp, "test.html");
   const snapFile = path.join(tmp, "snap.png");
   fs.writeFileSync(htmlFile, "<!doctype html><html><head><title>WV E2E OK</title></head><body style='margin:0;background:#f8fafc'><h1>Hello Native WebView</h1></body></html>");
 
-  // Reuse already-compiled binary if newer than source to keep test runs fast (<1s), else compile fresh
-  const installedBin = path.join(os.homedir(), ".config/herdr-app/data/web-viewer/herdr-webview");
-  let runBin = bin;
-  if (fs.existsSync(installedBin) && fs.statSync(installedBin).mtimeMs >= fs.statSync(src).mtimeMs) {
-    runBin = installedBin;
-  } else {
-    execFileSync(swiftc, ["-O", src, "-o", bin, "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { timeout: 30000 });
-  }
-
-  const child = spawn(runBin, [sf, tmp], { stdio: ["ignore", "pipe", "pipe"] });
+  const child = startHost([sf, tmp], { stdio: ["ignore", "pipe", "pipe"] });
   try {
     let st = null;
     for (let i = 0; i < 40; i++) {
@@ -629,15 +628,7 @@ test("WV11 [ANNOTATOR-CHILD-IFRAME-PICKING]: WKWebView registers CHILD_FRAME_PIC
     fs.mkdirSync(modDir, { recursive: true });
     fs.copyFileSync(path.join(REPO_ROOT, "overlay/mods/browser-annotator/annotator-overlay.js"), path.join(modDir, "annotator-overlay.js"));
     const sf = path.join(dataRoot, "daemon.json");
-    const src = path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift");
-    const installedBin = path.join(os.homedir(), ".config/herdr-app/data/web-viewer/herdr-webview");
-    let runBin = path.join(tmp, "herdr-webview");
-    if (fs.existsSync(installedBin) && fs.statSync(installedBin).mtimeMs >= fs.statSync(src).mtimeMs) {
-      runBin = installedBin;
-    } else {
-      execFileSync("/usr/bin/swiftc", ["-O", src, "-o", runBin, "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { timeout: 30000 });
-    }
-    const child = spawn(runBin, [sf, dataRoot], { stdio: "ignore" });
+    const child = startHost([sf, dataRoot]);
     try {
       let d = null;
       for (let i = 0; i < 60; i++) {
@@ -770,10 +761,7 @@ test("WV13 [VISIBILITY-SELF-HEAL-AND-WAKE-RECOVERY]: 300-round fuzz + real Swift
   if (process.platform === "darwin") {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wv13-"));
     const sf = path.join(tmp, "daemon.json");
-    const src = path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift");
-    const bin = path.join(tmp, "herdr-webview");
-    execFileSync("/usr/bin/swiftc", ["-O", src, "-o", bin, "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { timeout: 30000 });
-    const child = spawn(bin, [sf, tmp], { stdio: "ignore" });
+    const child = startHost([sf, tmp]);
     try {
       let d = null;
       for (let i = 0; i < 60; i++) {

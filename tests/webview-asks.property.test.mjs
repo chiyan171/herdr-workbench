@@ -339,7 +339,7 @@ test("a host that still runs from before an update is replaced, whichever mod is
     fs.mkdirSync(path.dirname(src), { recursive: true });
     fs.copyFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), src);
     fs.copyFileSync(path.join(tmp, "webview-asks"), path.join(data, "herdr-webview")); // as install.sh leaves it: newer than its source
-    const old = spawn(process.execPath, ["-e", `const s = require("http").createServer((q, r) => r.end("{\\"ok\\":true,\\"v\\":1}")).listen(0, "127.0.0.1", () => { const at = { v: 1, pid: process.pid, port: s.address().port, token: "t" }; require("fs").writeFileSync(${JSON.stringify(path.join(data, "daemon.json"))}, JSON.stringify(at)); })`], { stdio: "ignore" });
+    const old = spawn(process.execPath, ["-e", `const s = require("http").createServer((q, r) => r.end("{\\"ok\\":true,\\"v\\":1}")).listen(0, "127.0.0.1", () => { const at = { v: 1, pid: process.pid, port: s.address().port, token: "t" }; require("fs").writeFileSync(${JSON.stringify(path.join(data, "daemon.json"))}, JSON.stringify(at)); })`, path.join(data, "daemon.json")], { stdio: "ignore" });
     const was = await until("the old host", () => { try { return JSON.parse(fs.readFileSync(path.join(data, "daemon.json"), "utf8")); } catch { return null; } });
     W.shared.set("web.daemon", { port: was.port, token: was.token });
     const now = await start();
@@ -352,6 +352,19 @@ test("a host that still runs from before an update is replaced, whichever mod is
       process.kill(JSON.parse(fs.readFileSync(path.join(data, "daemon.json"), "utf8")).pid);
     }
   }
+});
+
+test("a host that starts leaves alone a program that has the old one's number by now", { skip, timeout: 30000 }, async () => {
+  const data = path.join(tmp, "after-a-crash"), state = path.join(data, "daemon.json");
+  fs.mkdirSync(data);
+  const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  fs.writeFileSync(state, JSON.stringify({ v: 1, pid: other.pid, port: 9, token: "t" }));
+  const host = spawn(path.join(tmp, "webview-asks"), [state, data], { stdio: "ignore", env: { ...process.env, CFFIXED_USER_HOME: tmp } });
+  try {
+    await until("the host", () => JSON.parse(fs.readFileSync(state, "utf8")).pid === host.pid);
+    await sleep(200);
+    assert.deepEqual([other.exitCode, other.signalCode], [null, null]);
+  } finally { other.kill(); host.kill(); }
 });
 
 test("without WebKit the browser tab says so and starts nothing", async () => {

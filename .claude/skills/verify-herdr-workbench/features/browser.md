@@ -39,7 +39,7 @@ A person opens a web page or local HTML in a docked native WKWebView pane, and c
 - An annotation goes to a running Agent only. A shell, or a terminal whose Agent has quit, is refused with `没有发送`, so start the stub first.
 - The window screenshot captures only the GPUI frame, **not** the native WKWebView pixels. Verify page content by the page's own callbacks (e.g. a local server's `/report`), not OCR.
 - `file://` navigation triggered from an `http` page is blocked by WKWebView (good).
-- The web data is kept under the name of the host's program in the real `~/Library`, whatever `HOME` says. The harness's `herdr-webview` therefore shares cookies with the person's own; give a build of yours another name, or set `CFFIXED_USER_HOME`, which keeps them apart but forgets cookies at the end.
+- WebKit keeps a page's data under the name of the host's program in the real `~/Library`, whatever `HOME` says. The harness and the tests set `CFFIXED_USER_HOME` to a folder of their own, or they would share cookies with the person. A host you start by hand needs it too. It forgets cookies at the end.
 - JavaScript that the host runs counts as a click for WebKit, not for the rules above: use the probe's `{"do":"click"}` before a second window or file.
 - With the screen locked the mod hides the web view, so the probe sees no page until `POST /sync` with `visible: true`; the editor's HTML pane does not open one at all.
 - With the screen locked the web view window is not on screen, so keys do not reach the page either.

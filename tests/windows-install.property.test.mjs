@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
 
 const repo = path.resolve(import.meta.dirname, "..");
 const modes = { "dry-run": "-DryRun", install: "", rollback: "-Rollback", uninstall: "-Uninstall" };
@@ -75,5 +76,39 @@ test("Windows installer plans without writes, installs, upgrades, rolls back, an
     assert.equal(fs.existsSync(layout), false);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test("An update ends the daemons that run the old code, and no other program that has their number by now", async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-install-")), target = path.join(temp, "app");
+  const mods = path.join(repo, "overlay/mods"), data = (name) => path.join(target, "data", name);
+  const env = { ...process.env, HOME: temp, USERPROFILE: temp };
+  const daemons = [
+    ["session-manager/session-daemon.mjs", data("session-manager/daemon.json"), (f) => [f, path.dirname(f)]],
+    ["file-editor/html-daemon.mjs", data("file-editor-preview/html-daemon.json"), (f) => [f, temp, path.dirname(f)]],
+    ["docview/docview-daemon.mjs", data("docview/daemon.json"), (f) => [f, path.dirname(f)]],
+  ];
+  const kids = [], gone = (kid) => kid.exitCode !== null || kid.signalCode !== null;
+  const until = async (ok, what) => { for (let i = 0; !ok(); i++) { if (i > 150) assert.fail(what); await wait(100); } };
+  try {
+    for (const [script, state, args] of daemons) {
+      fs.mkdirSync(path.dirname(state), { recursive: true });
+      kids.push(spawn(process.execPath, [path.join(mods, script), ...args(state)], { env, stdio: "ignore" }));
+      await until(() => fs.existsSync(state), `${script} did not start`);
+    }
+    const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    kids.push(other);
+    fs.mkdirSync(data("browser-annotator"));
+    fs.writeFileSync(data("browser-annotator/daemon.json"), JSON.stringify({ v: 1, pid: other.pid, host: "127.0.0.1", port: 9, token: "x" }));
+    run("dry-run", target);
+    await wait(300);
+    assert.deepEqual(kids.map(gone), [false, false, false, false]);
+    run("install", target);
+    await until(() => kids.slice(0, 3).every(gone), `still there: ${kids.slice(0, 3).map(gone)}`);
+    assert.equal(gone(other), false);
+    for (const [, state] of daemons) assert.equal(fs.existsSync(state), false);
+  } finally {
+    for (const kid of kids) kid.kill("SIGKILL");
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
   }
 });

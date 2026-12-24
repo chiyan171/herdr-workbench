@@ -1929,8 +1929,17 @@ func terminatePreviousDaemon(stateFile: String) {
   guard let raw = try? Data(contentsOf: URL(fileURLWithPath: stateFile)),
         let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
         let oldPid = (st["pid"] as? NSNumber)?.int32Value,
-        oldPid > 1, oldPid != myPid else { return }
+        oldPid > 1, oldPid != myPid, isHost(oldPid, of: stateFile) else { return }
   _ = Darwin.kill(oldPid, SIGTERM)
+}
+
+/// Was this process started with that state file? After a crash the number in the file may be any program's.
+func isHost(_ pid: Int32, of stateFile: String) -> Bool {
+  var mib = [CTL_KERN, KERN_PROCARGS2, pid], size = 0
+  guard sysctl(&mib, 3, nil, &size, nil, 0) == 0 else { return false }
+  var raw = [UInt8](repeating: 0, count: size)
+  guard sysctl(&mib, 3, &raw, &size, nil, 0) == 0 else { return false }
+  return raw[..<size].split(separator: 0).contains { $0.elementsEqual(stateFile.utf8) }
 }
 
 // MARK: - Entry Point

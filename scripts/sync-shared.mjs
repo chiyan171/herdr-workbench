@@ -162,6 +162,7 @@ export const SHARED_MIRRORS = [
       "overlay/mods/git-panel/platform-runtime.js",
       "overlay/mods/go-to-file/platform-runtime.js",
       "overlay/mods/pane-names/platform-runtime.js",
+      "overlay/mods/powertools-settings/platform-runtime.js",
       "overlay/mods/project-search/platform-runtime.js",
       "overlay/mods/prompt-manager/platform-runtime.js",
       "overlay/mods/scheduler/platform-runtime.js",
