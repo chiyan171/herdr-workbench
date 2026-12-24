@@ -1975,7 +1975,7 @@ export default class FileEditor extends View {
     const current = () => d.previewJob === job && this.docs.includes(d) && d.path === path && d.kind === kind
       && (binary || (isHtml ? (mode === "disk" ? !d.dirty : d.text === text) : d.text === text));
     if (force) d.mediaError = null;
-    if (kind === "image") cx.timer.after(on ? 45000 : 20000, cx => {
+    if (kind === "image") cx.timer.after(on ? 600000 : 20000, cx => {
       if (d.previewJob !== job) return;
       const wasCurrent = current();
       d.previewJob = null;

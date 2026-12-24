@@ -22,7 +22,9 @@ W.el = new Proxy(() => W.el, {
   apply: () => W.el,
 });
 W.Text = class { static new() { return new W.Text(); } on() { return this; } value() { return ""; } selected_range() { return { start: 0, end: 0 }; } set_selected_range() {} focus() {} release() {} set_tab_size() {} set_soft_wrap() {} };
-W.exec = (cmd, args, { on } = {}) => new Promise((done) => execFile(on ? hc : cmd, on ? ["exec", "--on", on, "--", cmd, ...args] : args, (e, stdout, stderr) => done({ code: e ? 1 : 0, stdout, stderr })));
+// No real `hc` can be reached from here: the fake one is first everywhere the mods look.
+const env = { ...process.env, HOME: W.home, USERPROFILE: W.home, HERDR_HC_BIN: hc, PATH: `${path.dirname(hc)}${path.delimiter}${process.env.PATH}` };
+W.exec = (cmd, args, { on } = {}) => new Promise((done) => execFile(on ? hc : cmd, on ? ["exec", "--on", on, "--", cmd, ...args] : args, { env }, (e, stdout, stderr) => done({ code: e ? (typeof e.code === "number" ? e.code : 127) : 0, stdout, stderr })));
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const cx = {
   notify() {}, focus_handle: () => W.el, sleep: (ms) => new Promise((done) => { setTimeout(done, ms).unref(); }),
@@ -42,10 +44,14 @@ const herdr = `${head}
   export const layout = () => ({}), settings = layout, keys = none, terminals = none, machines = none, theme = () => new Proxy({}, { get: () => "#808080" });
   export const checking = () => false, home = () => W.home, appHome = () => W.app, window = () => W.window;
   export const readTextFile = no, writeTextFile = no, nextCommand = () => new Promise(() => {}), watchFolder = nextCommand, openOverlay = no, closeOverlay = no, notify = no, hc = no;`;
+// Herdr's writeFile takes 8 MiB at most.
+const files = `export * from "node:fs/promises"; import * as fsp from "node:fs/promises";
+  export const writeFile = async (path, data, how) => { if (Buffer.byteLength(data) > 8388608) throw new Error("over the 8388608-byte fs.writeFile limit"); return fsp.writeFile(path, data, how); };`;
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
-registerHooks({ resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : spec === "herdr" ? url(herdr) : next(spec, ctx)) });
+registerHooks({ resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : spec === "herdr" ? url(herdr) : spec === "fs/promises" ? url(files) : next(spec, ctx)) });
 globalThis.localStorage = { length: 0, key: () => null, getItem: () => null, setItem() {}, removeItem() {} };
 const { default: FileEditor } = await import(new URL("file-editor/main.js", mods).href);
+const previews = await import(new URL("file-editor/preview.js", mods).href);
 
 let daemon;
 before(async () => {
@@ -59,7 +65,7 @@ echo x >> "${tmp}/calls"
 while [ "$1" != "--" ]; do shift; done; shift
 "$@" | head -c 8388608
 `, { mode: 0o755 });
-  daemon = spawn(process.execPath, [fileURLToPath(new URL("docview/docview-daemon.mjs", mods)), `${root}/daemon.json`, root], { stdio: "ignore", env: { ...process.env, HOME: W.home, USERPROFILE: W.home, HERDR_HC_BIN: hc, DOCVIEW_NO_NATIVE: "1" } });
+  daemon = spawn(process.execPath, [fileURLToPath(new URL("docview/docview-daemon.mjs", mods)), `${root}/daemon.json`, root], { stdio: "ignore", env: { ...env, DOCVIEW_NO_NATIVE: "1" } });
   for (let i = 0; i < 200 && !fs.existsSync(`${root}/daemon.json`); i++) await sleep(50);
 });
 after(() => { daemon.kill("SIGTERM"); fs.rmSync(tmp, { recursive: true, force: true }); });
@@ -221,4 +227,32 @@ test("DN6: a big document whose line is lost says so and leaves nothing half", p
   const big = `${tmp}/over.pdf`;
   fs.closeSync(fs.openSync(big, "w")); fs.truncateSync(big, 300e6 + 1);
   assert.match((await ask("/fetch", { path: big, on: "box" })).error, /300 MB/);
+});
+
+// A PNG of `side` x `side` with its pixels as they are, so it is about 3 * side * side bytes.
+function png(side) {
+  const chunk = (type, data) => { const body = Buffer.concat([Buffer.from(type), data]), size = Buffer.alloc(4), sum = Buffer.alloc(4); size.writeUInt32BE(data.length); sum.writeUInt32BE(zlib.crc32(body)); return Buffer.concat([size, body, sum]); };
+  const head = Buffer.alloc(13); head.writeUInt32BE(side, 0); head.writeUInt32BE(side, 4); head[8] = 8; head[9] = 2;
+  const rows = Buffer.concat(Array.from({ length: side }, () => Buffer.concat([Buffer.of(0), randomBytes(side * 3)])));
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", head), chunk("IDAT", zlib.deflateSync(rows, { level: 0 })), chunk("IEND", Buffer.alloc(0))]);
+}
+
+test("DN7: a picture and a text over 8 MB on the box come whole into the editor's own previews", posix, async () => {
+  const pic = `${tmp}/big.png`, text = `${tmp}/big.csv`, over = `${tmp}/over.png`, words = "一行,1234567890\n".repeat(6e5);
+  fs.writeFileSync(pic, png(1800));
+  fs.writeFileSync(text, words);
+  assert.ok(fs.statSync(pic).size > 9e6 && fs.statSync(text).size > 9e6);
+  const shown = await previews.readMedia(pic, "box", "image", await previews.stamp(pic, "box"), null, 1);
+  assert.deepEqual([shown.width, shown.height], [1800, 1800]);
+  assert.ok(fs.readFileSync(`${W.app}/${shown.asset}`).equals(fs.readFileSync(pic)));
+  const from = calls();
+  assert.equal((await previews.readMedia(pic, "box", "image", await previews.stamp(pic, "box"), null, 1)).asset, shown.asset);
+  assert.ok(calls() - from <= 1, "it is not sent again");
+  assert.ok(await previews.readLargeText(text, "box") === words, "the text is whole");
+  assert.equal((await previews.readLargeText(text, "box", 9e6)).length, Buffer.from(words).subarray(0, 9e6).toString().length, "and stops at its limit");
+
+  fs.closeSync(fs.openSync(over, "w")); fs.truncateSync(over, 50 * 1024 * 1024 + 1);
+  await assert.rejects(async () => previews.readMedia(over, "box", "image", await previews.stamp(over, "box"), null, 1), /50 MiB preview limit/);
+  fs.writeFileSync(down, "");
+  try { await assert.rejects(previews.readLargeText(text, "box"), /lost the line/); } finally { fs.rmSync(down); }
 });

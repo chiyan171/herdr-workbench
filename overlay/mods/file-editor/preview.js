@@ -106,38 +106,29 @@ export const removePage = async (file) => {
   await exec("rm", ["-f", "--", file], { timeout: 3000 }).catch(() => {});
 };
 let pruned = false, nodePath = null, daemonBoot = null, cachedDaemon = null;
-export const prune = () => { if (pruned) return; pruned = true; if (isWinPlatform(app()?.platform)) return; exec("find", [cacheRoot(), "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-name", "preview.*", "-mtime", "+1", "-exec", "rm", "-rf", "--", "{}", "+"], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +241 | xargs rm -f -- 2>/dev/null || true', "prune-html", htmlCacheDir()], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +301 | xargs rm -f -- 2>/dev/null || true', "prune-img", imgCacheDir()], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +401 | xargs rm -f -- 2>/dev/null || true', "prune-mermaid", mermaidCacheDir()], { timeout: 3000 }).catch(() => {}); };
+export const prune = () => { if (pruned) return; pruned = true; if (isWinPlatform(app()?.platform)) return; exec("find", [cacheRoot(), "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-name", "preview.*", "-mtime", "+1", "-exec", "rm", "-rf", "--", "{}", "+"], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +241 | xargs rm -f -- 2>/dev/null || true', "prune-html", htmlCacheDir()], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +301 | xargs rm -f -- 2>/dev/null || true', "prune-img", imgCacheDir()], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +41 | xargs rm -f -- 2>/dev/null || true', "prune-remote", remoteMediaDir()], { timeout: 3000 }).catch(() => {}); exec("sh", ["-c", 'cd "$1" 2>/dev/null || exit 0; ls -t | tail -n +401 | xargs rm -f -- 2>/dev/null || true', "prune-mermaid", mermaidCacheDir()], { timeout: 3000 }).catch(() => {}); };
 const pngSize = async (file) => { const sz = pngSizeFromBytes(await readFile(file)); if (!sz) throw new Error("Invalid PNG output"); return sz; };
-const stage = async (p, on, info, dst) => {
-  if (info.size > MAX_BYTES) throw new Error("This file exceeds the 50 MiB preview limit");
-  if (!on) {
-    if (isWinPlatform(app()?.platform)) {
-      const buf = await readFile(p);
-      if (buf.length > MAX_BYTES) throw new Error("This file exceeds the 50 MiB preview limit");
-      await writeFile(dst, buf);
-    } else {
-      await checked("sh", ["-c", 'head -c "$3" "$1" > "$2"', "preview-copy", p, dst, String(info.size + 1)], { timeout: 10000 });
-    }
+// Up to `limit` bytes. `hc exec` cuts at 8 MB a call and says nothing, so hc-stream.mjs brings a file in pieces, for up to 10 minutes.
+const fetchRemote = async (on, p, dst, limit) => checked(await findNode(), [`${appHome()}/mods/file-editor/hc-stream.mjs`, "get", on, p, dst, String(limit)], { timeout: 600000 });
+const CHANGED = "The file changed while copying. Try again.", mediaKey = (p, on, info) => sha256(`${on ?? ""}\0${p}\0${info.key}`).slice(0, 32), remoteMediaDir = () => `${cacheRoot()}/remote-media`;
+// The copy here of a remote file, whole. It is used where it is: Herdr's writeFile takes 8 MiB at most, so it could not be copied on.
+const remoteCopy = async (p, on, info, ext) => {
+  const file = `${remoteMediaDir()}/${mediaKey(p, on, info)}.${ext}`, whole = async () => (await stamp(file, null, exec, { fresh: true }))?.size === info.size;
+  if (await whole()) return file;
+  await mkdir(remoteMediaDir(), { recursive: true });
+  await fetchRemote(on, p, file, info.size + 1);
+  if (!(await whole())) throw new Error(CHANGED);
+  return file;
+};
+const stage = async (p, info, dst) => {
+  if (isWinPlatform(app()?.platform)) {
+    const buf = await readFile(p);
+    if (buf.length > MAX_BYTES) throw new Error("This file exceeds the 50 MiB preview limit");
+    await writeFile(dst, buf);
   } else {
-    const cacheDir = `${cacheRoot()}/remote-media`;
-    const cKey = sha256(`${on}\0${p}\0${info.key}`).slice(0, 32);
-    const cached = `${cacheDir}/${cKey}`;
-    if ((await exists(cached)) && (await stamp(cached, null))?.size === info.size) {
-      await writeFile(dst, await readFile(cached));
-      return;
-    }
-    await mkdir(cacheDir, { recursive: true });
-    if (isWinPlatform(app()?.platform)) {
-      const node = await findNode();
-      await checked(node, [`${appHome()}/mods/file-editor/hc-stream.mjs`, "get", on, p, cached, String(info.size + 1)], { timeout: 60000 });
-    } else {
-      await checked("sh", ["-c", 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); "$HC" exec --on "$1" --timeout 55 -- head -c "$4" -- "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"', "preview-copy", on, p, cached, String(info.size + 1)], { timeout: 60000 });
-    }
-    if ((await stamp(cached, null, exec, { fresh: true }))?.size !== info.size) throw new Error("The file changed while copying. Try again.");
-    await writeFile(dst, await readFile(cached));
-    return;
+    await checked("sh", ["-c", 'head -c "$3" "$1" > "$2"', "preview-copy", p, dst, String(info.size + 1)], { timeout: 10000 });
   }
-  if ((await stamp(dst, null, exec, { fresh: true }))?.size !== info.size || (await stamp(p, on, exec, { fresh: true }))?.key !== info.key) throw new Error("The file changed while copying. Try again.");
+  if ((await stamp(dst, null, exec, { fresh: true }))?.size !== info.size || (await stamp(p, null, exec, { fresh: true }))?.key !== info.key) throw new Error(CHANGED);
 };
 const pdfPage = async (media, req) => { const page = Math.max(1, Math.min(media.pages, req)); if (media.page === page) return media; const prefix = `${media.dir}/page-${page}-${Date.now()}`; await checked("pdftoppm", ["-f", String(page), "-l", String(page), "-scale-to", "1800", "-singlefile", "-png", media.source, prefix]); const file = `${prefix}.png`; return { ...media, page, file, asset: asset(file), ...(await pngSize(file)) }; };
 async function raster(src, dir, inlineFmt = null, run = exec) {
@@ -164,9 +155,9 @@ export async function readMedia(p, on, kind, info, prev, page) {
   // Zero-subprocess fast path for GPUI-native raster images (PNG/JPG/WebP/GIF <= 2400px):
   // skips mktemp + head + stat x2 + sips x2 (7 spawns -> ~1-3ms local, 1 RTT remote!).
   if (kind === "image" && NATIVE_FAST_IMAGES.has(ext) && info.size > 0 && info.size <= MAX_BYTES) {
-    const cKey = sha256(`${on ?? ""}\0${p}\0${info.key}`).slice(0, 32);
+    const cKey = mediaKey(p, on, info);
     const cacheDir = imgCacheDir();
-    const cachedFile = `${cacheDir}/${cKey}.${ext}`;
+    const cachedFile = `${on ? remoteMediaDir() : cacheDir}/${cKey}.${ext}`;
     const cachedMeta = `${cacheDir}/${cKey}.json`;
     if ((await exists(cachedFile)) && (await exists(cachedMeta))) {
       try {
@@ -177,28 +168,12 @@ export async function readMedia(p, on, kind, info, prev, page) {
       } catch {}
     }
     try {
-      let buf = null;
-      if (!on) {
-        buf = await readFile(p);
-      } else {
-        const rmDir = `${cacheRoot()}/remote-media`;
-        const rmFile = `${rmDir}/${cKey}`;
-        if (!(await exists(rmFile)) || (await stamp(rmFile, null, exec, { fresh: true }))?.size !== info.size) {
-          await mkdir(rmDir, { recursive: true });
-          if (isWinPlatform(app()?.platform)) {
-            const node = await findNode();
-            await checked(node, [`${appHome()}/mods/file-editor/hc-stream.mjs`, "get", on, p, rmFile, String(info.size + 1)], { timeout: 60000 });
-          } else {
-            await checked("sh", ["-c", 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); "$HC" exec --on "$1" --timeout 55 -- head -c "$4" -- "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"', "preview-copy", on, p, rmFile, String(info.size + 1)], { timeout: 60000 });
-          }
-        }
-        buf = await readFile(rmFile);
-      }
-      if (buf && buf.length === info.size) {
+      const buf = await readFile(on ? await remoteCopy(p, on, info, ext) : p);
+      if (buf.length === info.size) {
         const sz = imageSizeFromBytes(buf, ext);
         if (sz && sz.width > 0 && sz.height > 0 && Math.max(sz.width, sz.height) <= 2400) {
           await mkdir(cacheDir, { recursive: true });
-          await writeFile(cachedFile, buf);
+          if (!on) await writeFile(cachedFile, buf);
           await writeFile(cachedMeta, JSON.stringify(sz)).catch(() => {});
           return { dir: null, asset: asset(cachedFile), width: sz.width, height: sz.height, displayWidth: sz.width, displayHeight: sz.height, key: info.key, kind };
         }
@@ -207,7 +182,9 @@ export async function readMedia(p, on, kind, info, prev, page) {
   }
   const dir = await directory();
   try {
-    const src = `${dir}/file.${ext}`; await stage(p, on, info, src);
+    if (info.size > MAX_BYTES) throw new Error("This file exceeds the 50 MiB preview limit");
+    const src = on ? await remoteCopy(p, on, info, ext) : `${dir}/file.${ext}`;
+    if (!on) await stage(p, info, src);
     if (kind === "pdf") { const pages = Number(/^Pages:\s+(\d+)/m.exec(await checked("pdfinfo", [src]).catch(() => { throw new Error("Could not read PDF (needs Poppler)"); }))?.[1]); if (!pages) throw new Error("This PDF has no pages"); return await pdfPage({ dir, source: src, key: info.key, pages, kind }, page); }
     return { ...(await raster(src, dir)), dir, key: info.key, kind };
   } catch (e) { await discard(dir); throw e; }
@@ -409,15 +386,11 @@ export async function readLargeText(p, on, limit = 16 * 1024 * 1024) {
     const s = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
     return s.length > limit ? s.slice(0, limit) : s;
   }
-  // Stream through local temp file so remote files > 8 MiB never hit Herdr exec() stdout cap
   const tmpDir = `${cacheRoot()}/large-text`;
   const tmp = `${tmpDir}/lt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}.tmp`;
   await mkdir(tmpDir, { recursive: true });
   try {
-    const r = isWinPlatform(app()?.platform)
-      ? await exec(await findNode(), [`${appHome()}/mods/file-editor/hc-stream.mjs`, "get", on, p, tmp, String(limit)], { timeout: 25000 })
-      : await exec("sh", ["-c", 'HC=$(command -v hc 2>/dev/null || echo "$HOME/.local/bin/hc"); "$HC" exec --on "$1" --timeout 20 -- head -c "$3" -- "$2" > "$4"', "remote-large-text", on, p, String(limit), tmp], { timeout: 25000 });
-    if (r.code !== 0) throw new Error(r.stderr.trim() || "Could not read remote file");
+    await fetchRemote(on, p, tmp, limit);
     const raw = await readFile(tmp, "utf8");
     return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
   } finally {
