@@ -319,8 +319,8 @@ W.exec = (cmd, args) => new Promise((r) => { const c = spawn(cmd, args, { env: {
 const fake = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 const kit = "export class View {} const el = () => el; export const div = el, h_flex = el, v_flex = el, Input = {}, InputState = {};";
 const FAKES = { "gpui-kit": kit, "gpui-base": kit, herdr: `const W = globalThis.__webviewAsks, no = () => null;
-  export const appHome = () => W.home, home = appHome, exec = (...a) => W.exec(...a), shared = (k) => W.shared.get(k), setShared = (k, v) => { W.shared.set(k, v); }, notify = (n) => { W.notes.push(n); }, window = () => ({ platform: W.platform });
-  export const checking = no, focused = no, layout = no, nextCommand = no, panes = no, props = no, settings = no, spaces = no, theme = no;` };
+  export const appHome = () => W.home, home = appHome, exec = (...a) => W.exec(...a), shared = (k) => W.shared.get(k), setShared = (k, v) => { W.shared.set(k, v); }, notify = (n) => { W.notes.push(n); }, window = () => ({ platform: W.platform }), terminals = () => [];
+  export const checking = no, focused = no, hc = no, layout = no, nextCommand = no, panes = no, props = no, run = no, settings = no, spaces = no, theme = no;` };
 registerHooks({ resolve: (spec, ctx, next) => (FAKES[spec] ? fake(FAKES[spec]) : next(spec, ctx)) });
 
 test("a host that still runs from before an update is replaced, whichever mod is first", { skip, timeout: 60000 }, async () => {

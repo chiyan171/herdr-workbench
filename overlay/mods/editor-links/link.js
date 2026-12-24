@@ -1,9 +1,11 @@
 // Unified terminal link handler: Cmd-click (Ctrl-click) on URLs or file paths in any terminal.
 // - Supported Files documents -> docview (Office/PDF/CSV/image), terminal-browser (local HTML), or file-editor (Markdown/code/text with :line:col / #L jump).
 // - Web URLs (http/https) -> deduplicated Herdr terminal-browser live tab (fallback "pass" if remote or unavailable).
+//   localhost in a terminal of an SSH machine is that machine's -> through a tunnel.
 // - Unsupported document/binary formats & non-http(s) URI schemes -> external OS default app.
-import { appHome, panes, setShared, shared, spaces, run, exec, home, window as app } from "herdr";
+import { appHome, notify, panes, setShared, shared, spaces, run, exec, home, window as app } from "herdr";
 import { classifyTarget, openBuiltinWebOrHtml, parseLinkPlace } from "./link-router.js";
+import { openPort } from "./port-tunnel.js";
 import { fileExists, isWinPlatform, openExternalTarget } from "./platform-runtime.js";
 
 const pendingOpens = new Map();
@@ -44,6 +46,14 @@ async function openWebInHerdr(url, sp) {
     platform: app()?.platform ?? "macos",
   });
   return res === "failed" ? "pass" : "handled";
+}
+
+/** The port and the rest of a page that says it is on the machine itself, else null. */
+export function loopbackPort(url) {
+  const m = /^(https?):\/\/(?:localhost|127(?:\.\d+){3}|0\.0\.0\.0|\[::1?\])(?::(\d+))?(?:([/?#].*))?$/i.exec(url);
+  if (!m) return null;
+  const scheme = m[1].toLowerCase(), rest = m[3] ?? "";
+  return { scheme, port: Number(m[2] ?? (scheme === "https" ? 443 : 80)), path: rest.startsWith("/") ? rest : `/${rest}` };
 }
 
 async function openFileTarget(target, on, sp) {
@@ -126,7 +136,10 @@ export async function handleLink({ link, source }) {
     const target = classifyTarget(rawUrl, { cwd: source.cwd ?? "", home: h, machine: on });
     if (target.kind === "web") {
       if (!on && !sp?.machine) return openWebInHerdr(target.url, sp);
-      return "pass";
+      const port = on && loopbackPort(target.url);
+      if (!port) return "pass";
+      await openPort({ ...port, on, space: sp }).catch((e) => notify({ title: `打不开 ${on}:${port.port}`, body: e.message, level: "error" }));
+      return "handled";
     }
     if (target.kind === "docview" || target.kind === "html" || target.kind === "editor" || target.kind === "external-file") {
       return openFileTarget(target, on, sp);

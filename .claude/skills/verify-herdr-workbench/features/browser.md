@@ -10,6 +10,7 @@ A person opens a web page or local HTML in a docked native WKWebView pane, and c
 - `web-download` files go to `~/Downloads` under a free name, with a notice. One for each click, then the page has to ask.
 - `web-dialogs` alert, confirm, prompt, file chooser and password sign-in, on a card over the page. Camera and microphone are refused.
 - `web-find` `cmd-f` opens a find bar over the page, `cmd-g` and `cmd-shift-g` walk through the matches.
+- `web-dev-servers` the end of a Space's right-click menu, or the command `Dev Servers of This Space`, lists the ports its terminals listen on, with the program. A click opens one: here in the built-in browser, on Windows and Linux in the system's. For a Space on an SSH machine see [ssh.md](ssh.md).
 - `web-annotate` toggles the annotator overlay on the page.
 - `annot-submit` sends the annotation (screenshot + notes) to a chosen Agent terminal via the annotator daemon (`hc send`/`hc put`).
 - `annot-history` lists past annotations and resends one.
@@ -25,6 +26,7 @@ A person opens a web page or local HTML in a docked native WKWebView pane, and c
 - **Open a URL.** `node $V do tab.new --name web --space <sp> --mod web-viewer --props '{"url":"http://127.0.0.1:8765/"}'`. Serve local pages with the group's `node $R/site.mjs 8765` (no outside sites). `<sp>` is `status`'s `space`.
 - **Open a local file.** `--props '{"file":"'$D'/docs/page.html"}'`.
 - **Bad host.** `--props '{"url":"http://no.such.host.invalid/"}'`, then `node $V see "加载失败"` — a load error shows in the GPUI chrome.
+- **Dev servers.** Start one in the Space's terminal (`node $V hc send t1 'node -e "require(\"http\").createServer((q,r)=>r.end(\"hi\")).listen(5199)"'`), `node $V do spaces-sidebar.dev-servers`, wait 1 s, `node $V see "localhost:5199"`, `node $V key enter`. With `&` and the shell gone it is still listed. The right-click menu itself is **Not driven yet**: it needs an unlocked screen.
 - **Navigation.** `node $V do web-viewer.back` / `.forward` / `.reload` / `.open-external` drive the command layer (not the toolbar buttons).
 - **Find.** `node $V do web-viewer.find`; the key `cmd-f` needs the keyboard in the pane (`node $V do web-viewer.focus` first).
 - **Popups, downloads, dialogs.** `node --test tests/webview-asks.property.test.mjs` does all of them in the real host, on a site of its own. `tests/webview-probe.swift` presses the buttons a person would. For the live window, build the host together with the probe, put it in the test home as `data/web-viewer/herdr-webview` (newer than its source), and ask it at the port in `probe.port`. `{"do":"look"}` lists windows and cards; a window's `number` goes to `cua-driver call get_window_state` with `screenshot_out_file` for a picture.

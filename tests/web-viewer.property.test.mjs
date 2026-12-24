@@ -309,6 +309,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']fs\/promises["'];\s*$/m, "")
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']\.\/core\.js["'];\s*$/m, "")
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/link-router\.js["'];\s*$/m, "")
+    .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/port-tunnel\.js["'];\s*$/m, "") // tests/dev-servers has the tunnel
     .replace(/export\s+default\s+class\s+WebViewer/, "class WebViewer")
     + "\nreturn WebViewer;";
 

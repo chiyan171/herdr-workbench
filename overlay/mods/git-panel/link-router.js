@@ -673,6 +673,7 @@ export async function openBuiltinWebOrHtml({
   shared,
   appHome = "",
   platform = "macos",
+  props: more = {},
 } = {}) {
   const openExt = async () => {
     const cmd = resolveExternalOpenCommand(target, shared("web.externalBrowser"), platform);
@@ -711,7 +712,7 @@ export async function openBuiltinWebOrHtml({
     : { space: space?.id, key, name, path: target, before, at: Date.now() };
   if (key) setShared(pendingKey, pendingPayload);
   if (chosen === "web-viewer") {
-    const props = kind === "web" ? { url: target } : { file: target };
+    const props = { ...more, ...(kind === "web" ? { url: target } : { file: target }) };
     // Speculative 0ms preload before tab.new spawns the new QuickJS VM (uses warm shared daemon if available)
     const wd = shared("web.daemon");
     if (wd?.port && wd?.token && typeof fetch === "function") {

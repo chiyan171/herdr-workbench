@@ -39,6 +39,7 @@ import * as model from "./model.js";
 import * as opening from "./open.js";
 import * as external from "./external-apps.js";
 import * as stacks from "./stacks.js";
+import { endOf, openPort, openTunnels } from "./port-tunnel.js";
 import Menu, { naming, openMenu } from "./menu.js";
 import Naming from "./naming.js";
 import Confirm from "./confirm.js";
@@ -322,8 +323,23 @@ export default class Spaces extends View {
     cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
     this.pollStacks(cx, true);
     cx.timer.every(2000, (cx) => this.pollStacks(cx));
+    cx.timer.every(2000, (cx) => { if (window()?.visible) this.watchTunnels(cx); });
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => { if (window()?.visible) this.checkNew(cx); });
+  }
+
+  // Says so when a tunnel to a machine's port drops (a lost connection, a sleep). One the person closed ends without a word.
+  watchTunnels(cx) {
+    const open = openTunnels();
+    for (const t of this.tunnels ?? []) {
+      if (open.some((o) => o.address === t.address)) continue;
+      cx.spawn(async (cx) => {
+        await cx.sleep(1500); // one that never came up is told by who opened it
+        const why = await endOf(t.address);
+        if (why) notify({ title: `到 ${t.on}:${t.port} 的隧道断了`, body: `${why} 再打开一次这个端口就会重连。`, level: "error" });
+      });
+    }
+    this.tunnels = open;
   }
 
   checkNew(cx) {
@@ -986,6 +1002,10 @@ export default class Spaces extends View {
     if (name === "new-folder") openTargetDialog({ kind: "folder", machine: here() });
     else if (name === "new-space") openTargetDialog({ kind: "space", machine: here() });
     else if (name === "layout-locked") notify({ title: "Layout locked", message: "Herdr stays on the Power Tools layout.", level: "info" });
+    else if (name === "dev-servers") {
+      const s = spaces().find((s) => s.active);
+      if (s) this.menu("ports", { id: s.id, on: s.machine ?? null });
+    }
     else if (name === "fold-all" || name === "unfold-all") this.change((m) => model.folders(m).forEach((f) => model.setFolded(m, f.id, name === "fold-all")));
   }
 
@@ -2904,6 +2924,11 @@ export default class Spaces extends View {
         if (!r) return;
         if (r.op === "site") {
           if (!r.on && stacks.webUrl(r.url)) cx.open_url(r.url);
+          return;
+        }
+        if (r.op === "port") {
+          await openPort({ ...r, space: spaces().find((s) => s.id === r.space) ?? null })
+            .catch((e) => notify({ title: `打不开 ${r.on ?? r.host}:${r.port}`, body: e.message, level: "error" }));
           return;
         }
         this.runStacks(r.op, r.stacks, r.on ?? null, cx);
