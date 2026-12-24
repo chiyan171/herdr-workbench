@@ -86,10 +86,8 @@ test("PM2: O(N) preparePrompts & buildPromptPlan filter, sort, facet, and meet <
   assert.equal(plan.stats.archivedTotal, 50);
   assert.ok(plan.items.length > 0 && plan.items.every((p) => p.title.includes("性能重写") && !p.archived));
 
-  assert.equal(prepared._index.bigrams.size, 0);
   const multi = buildPromptPlan(prepared, { query: "性能重写 Title", sortBy: "smart" });
   assert.deepEqual(multi.items, plan.items);
-  assert.ok(prepared._index.bigrams.has("all"));
   assert.deepEqual(buildPromptPlan(prepared, { query: "性能重写", sortBy: "smart" }).items, plan.items);
   const archPlan = buildPromptPlan(prepared, { scope: "archived" });
   assert.equal(archPlan.items.length, 50);
@@ -1001,7 +999,7 @@ test("PM23: mergeImportedStore respects trash tombstones, never resurrects delet
   assert.ok(syncBtnSlice.includes("this.loadStore(cx)"), "top-right refresh icon must call loadStore(cx), not syncMagpie(cx)");
 });
 
-test("PM24 [I-PM-FULLTEXT-SEARCH]: LIKE search covers 100% of prompt fields (body/English/when/dont_use/anti_pattern/notes/source/tags/cat/date/aliases) with 300-round bigram fuzz", () => {
+test("PM24 [I-PM-FULLTEXT-SEARCH]: LIKE search covers 100% of prompt fields (body/English/when/dont_use/anti_pattern/notes/source/tags/cat/date/aliases) with 300-round fuzz", () => {
   // 1. Normalization 1:1 length invariant + full-width/smart-quote parity
   const sampleRaw = "让提示词“稍微妄想” ２００X ‘Pro’　：Test";
   const sampleNorm = normalizeSearchText(sampleRaw);
@@ -1080,7 +1078,7 @@ test("PM24 [I-PM-FULLTEXT-SEARCH]: LIKE search covers 100% of prompt fields (bod
   const srcHit = findPromptMatchSnippet(itemM01, "lauren-essay");
   assert.equal(srcHit?.field, "来源");
 
-  // 3. 300-round randomized fuzz with 80 prompts (>64 bigram threshold) across active & archived scopes
+  // 3. 300-round randomized fuzz with 80 prompts across active & archived scopes
   const rng = mulberry32(0x24f00d);
   const fields = [
     { key: "prompt", label: "正文" },
@@ -1139,11 +1137,11 @@ test("PM24 [I-PM-FULLTEXT-SEARCH]: LIKE search covers 100% of prompt fields (bod
     assert.ok(normalizeSearchText(snip?.text || "").includes(c.token), `round ${r}: snippet must contain ${c.token}`);
   }
 
-  // Archived 0-hit bigram short-circuit must preserve archivedCategoryFacets (regression fix for core.js L796)
-  const archZeroFast = buildPromptPlan(prepFuzz, { scope: "archived", query: "definitely_missing_bigram_token_999" });
-  const archZeroNaive = buildPromptPlan(naiveFuzz, { scope: "archived", query: "definitely_missing_bigram_token_999" });
+  // A search without a hit in the archive keeps archivedCategoryFacets
+  const archZeroFast = buildPromptPlan(prepFuzz, { scope: "archived", query: "definitely_missing_token_999" });
+  const archZeroNaive = buildPromptPlan(naiveFuzz, { scope: "archived", query: "definitely_missing_token_999" });
   assert.equal(archZeroFast.items.length, 0);
-  assert.deepEqual(archZeroFast.categoryFacets, archZeroNaive.categoryFacets, "archived bigram 0-hit early return must preserve archivedCategoryFacets");
+  assert.deepEqual(archZeroFast.categoryFacets, archZeroNaive.categoryFacets, "a search without a hit must keep archivedCategoryFacets");
 
   // Host-contract checks on main.js
   const pmSrc = fs.readFileSync(new URL("../overlay/mods/prompt-manager/main.js", import.meta.url), "utf8");

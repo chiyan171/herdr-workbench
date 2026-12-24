@@ -691,7 +691,6 @@ export function preparePrompts(store) {
     scopes: { all: active, recent, archived },
     sorted: new Map(),
     facets: new Map(),
-    bigrams: new Map(),
   };
 
   return { categories: s.categories, items, catLabelById, _index };
@@ -733,46 +732,6 @@ function getFacetMaps(index, scopeKey, sortKey, base) {
   maps = { byCat, byTag, byLang };
   index.facets.set(sk, maps);
   return maps;
-}
-
-function getBigramIndex(index, poolKey) {
-  let bi = index.bigrams.get(poolKey);
-  if (bi) return bi;
-  const items = getSortedScope(index, poolKey, "smart");
-  const ascii = new Array(16384);
-  const nonAscii = new Map();
-  for (let idx = 0; idx < items.length; idx++) {
-    const hay = items[idx]._hay;
-    const hLen = hay.length;
-    if (hLen < 2) continue;
-    let prev = hay.charCodeAt(0);
-    for (let j = 1; j < hLen; j++) {
-      const cur = hay.charCodeAt(j);
-      if (prev > 32 && cur > 32) {
-        if (prev < 128 && cur < 128) {
-          const ak = (prev << 7) | cur;
-          const list = ascii[ak];
-          if (!list) {
-            ascii[ak] = [idx];
-          } else if (list[list.length - 1] !== idx) {
-            list.push(idx);
-          }
-        } else {
-          const nk = prev * 65536 + cur;
-          const list = nonAscii.get(nk);
-          if (!list) {
-            nonAscii.set(nk, [idx]);
-          } else if (list[list.length - 1] !== idx) {
-            list.push(idx);
-          }
-        }
-      }
-      prev = cur;
-    }
-  }
-  bi = { items, ascii, nonAscii };
-  index.bigrams.set(poolKey, bi);
-  return bi;
 }
 
 function matchesAllTokens(hay, tokens) {
@@ -881,79 +840,17 @@ export function buildPromptPlan(prepared, {
       if (!tokens && (!hasCat || checkedCat) && (!hasTagF || checkedTag) && (!hasLang || checkedLang)) {
         filtered = source.slice();
       } else {
-        // Use bigram inverted index when query has >=2-char tokens and source is non-trivial.
-        let usedPostings = false;
-        // A single indexOf per item costs less than building all postings on first search.
-        if (tokens && source.length >= 64 && (tokens.length > 1 || index.bigrams.has(scopeKey))) {
-          let hasBigramToken = false;
-          for (let t = 0; t < tokens.length; t++) {
-            if (tokens[t].length >= 2) { hasBigramToken = true; break; }
-          }
-          if (hasBigramToken) {
-            const poolKey = scopeKey === "archived" ? "archived" : (scopeKey === "recent" ? "recent" : "all");
-            const bi = getBigramIndex(index, poolKey);
-            let smallest = null;
-            for (let t = 0; t < tokens.length; t++) {
-              const tok = tokens[t];
-              const tLen = tok.length;
-              if (tLen < 2) continue;
-              let prev = tok.charCodeAt(0);
-              for (let j = 1; j < tLen; j++) {
-                const cur = tok.charCodeAt(j);
-                if (prev > 32 && cur > 32) {
-                  const list = (prev < 128 && cur < 128)
-                    ? bi.ascii[(prev << 7) | cur]
-                    : bi.nonAscii.get(prev * 65536 + cur);
-                  if (!list) {
-                    return {
-                      items: [],
-                      stats: { ...index.statsBase, filteredTotal: 0 },
-                      categoryFacets: scopeCategoryFacets,
-                      tagFacets: index.tagFacets,
-                    };
-                  }
-                  if (!smallest || list.length < smallest.length) {
-                    smallest = list;
-                    if (smallest.length === 1) break;
-                  }
-                }
-                prev = cur;
-              }
-              if (smallest && smallest.length === 1) break;
-            }
-            if (smallest && smallest.length < source.length) {
-              usedPostings = true;
-              filtered = [];
-              const poolItems = bi.items;
-              for (let i = 0; i < smallest.length; i++) {
-                const p = poolItems[smallest[i]];
-                if (scopeKey === "recent" && !(p.use_count > 0 || p.last_used_at > 0)) continue;
-                if (hasCat && p.category !== categoryId) continue;
-                if (hasTagF && !hasTag(p.tags, tagFilter)) continue;
-                if (hasLang && p.lang !== langFilter) continue;
-                if (!matchesAllTokens(p._hay, tokens)) continue;
-                filtered.push(p);
-              }
-              if (sortKey !== "smart" && filtered.length > 1) {
-                filtered.sort(sortComparator(sortKey));
-              }
-            }
-          }
-        }
-
-        if (!usedPostings) {
-          filtered = [];
-          const needCat = hasCat && !checkedCat;
-          const needTag = hasTagF && !checkedTag;
-          const needLang = hasLang && !checkedLang;
-          for (let i = 0; i < source.length; i++) {
-            const p = source[i];
-            if (needCat && p.category !== categoryId) continue;
-            if (needTag && !hasTag(p.tags, tagFilter)) continue;
-            if (needLang && p.lang !== langFilter) continue;
-            if (tokens && !matchesAllTokens(p._hay, tokens)) continue;
-            filtered.push(p);
-          }
+        filtered = [];
+        const needCat = hasCat && !checkedCat;
+        const needTag = hasTagF && !checkedTag;
+        const needLang = hasLang && !checkedLang;
+        for (let i = 0; i < source.length; i++) {
+          const p = source[i];
+          if (needCat && p.category !== categoryId) continue;
+          if (needTag && !hasTag(p.tags, tagFilter)) continue;
+          if (needLang && p.lang !== langFilter) continue;
+          if (tokens && !matchesAllTokens(p._hay, tokens)) continue;
+          filtered.push(p);
         }
       }
     }
@@ -1855,17 +1752,18 @@ export function toggleBatchKey(set, id) {
 // reveals `已归档` only when archived items exist (or archived view is active).
 /**
  * The deleted prompts that match, the last one deleted first. Of two with one number, the newer.
- * They are not prepared: this runs in a draw, and the engine stops a draw that prepares a few hundred.
+ * This runs in a draw, and preparing a full bin takes longer than Herdr gives one. So a search needs
+ * the list from prepareTrash, made before, and finds nothing without it.
  */
-export function listTrash(store, query = "") {
+export function listTrash(store, query = "", prepared = null) {
   const seen = new Set();
   const list = [...store.trash].reverse().filter((p) => !seen.has(p.id) && seen.add(p.id));
   if (!query.trim()) return list;
-  const hits = new Set(buildPromptPlan(prepareTrash(store, list), { scope: "all", categoryId: "__ALL__", query }).items.map((p) => p.id));
+  const hits = new Set(buildPromptPlan(prepared, { scope: "all", categoryId: "__ALL__", query }).items.map((p) => p.id));
   return list.filter((p) => hits.has(p.id));
 }
 
-export function prepareTrash(store, list) {
+export function prepareTrash(store, list = listTrash(store)) {
   return preparePrompts({ categories: store.categories, prompts: list.map((p) => ({ ...p, archived: false })) });
 }
 

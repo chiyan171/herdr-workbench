@@ -622,6 +622,17 @@ export default class PromptManager extends View {
     });
   }
 
+  /** Makes 回收站 ready for a search, beside the draw that asks for it. */
+  prepareBin(cx) {
+    const bin = this.bin = { store: this.store, prepared: null };
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      bin.prepared = prepareTrash(bin.store);
+      this.planLru.clear();
+      cx.notify();
+    });
+  }
+
   getPlan() {
     const key = `${this.rev}\0${this.scope}\0${this.categoryId}\0${this.tagFilter ?? ""}\0${this.langFilter ?? ""}\0${this.query}\0${this.sortBy}`;
     this.planLru ??= new Map();
@@ -637,7 +648,7 @@ export default class PromptManager extends View {
       sortBy: this.sortBy,
     });
     plan = { ...plan, stats: { ...plan.stats, trashTotal: new Set(this.store.trash.map((p) => p.id)).size } };
-    if (this.scope === "trash") plan.items = listTrash(this.store, this.query);
+    if (this.scope === "trash") plan.items = listTrash(this.store, this.query, this.bin?.prepared);
     this.planLru.set(key, plan);
     if (this.planLru.size > 12) this.planLru.delete(this.planLru.keys().next().value);
     this.planCache = { key, plan };
@@ -1511,6 +1522,8 @@ export default class PromptManager extends View {
     this._renderedStandalone = isStandaloneNow;
     const lay = computePromptLayout(wide, this.leftWidth, this.detailWidth);
     const { isWide, isThreePane } = lay;
+    const binSearch = this.scope === "trash" && Boolean(this.query.trim());
+    if (binSearch && this.bin?.store !== this.store) this.prepareBin(cx);
     const plan = this.getPlan();
     const { items, stats, categoryFacets } = plan;
     const detailItem = this.detailId ? (this.byId.get(this.detailId) ?? null) : null;
@@ -1623,6 +1636,8 @@ export default class PromptManager extends View {
       // Virtualized Prompt List
       .child(this.error && !this.store.prompts.length
         ? div().flex_1().p(14).text_size(12).text_color(t.ansi1).child(this.error)
+        : binSearch && !this.bin.prepared
+        ? div().flex_1().p(16).text_size(12.5).text_color(t.muted).child("正在搜索…")
         : items.length === 0
           ? (() => {
             const canExpandAll = Boolean(this.query) && (this.scope !== "all" || this.categoryId !== "__ALL__" || Boolean(this.tagFilter) || Boolean(this.langFilter));

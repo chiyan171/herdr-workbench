@@ -557,6 +557,8 @@ test("Prompts: what was deleted is in 回收站 after the undo bar is gone, and 
   await ui.click("pm-sc-trash");
   assert.ok(["回收站 2/2", "First", "Second", "Work", "恢复"].every(ui.shows) && !ui.has("pm-batch"));
   ui.view.searchInput.set_value("second");
+  ui.shows("正在搜索…"); // this draw asks for the search, the next one has it
+  await new Promise(setImmediate);
   assert.ok(ui.shows("回收站 1/2") && !ui.shows("First"), "it can be searched");
   ui.view.searchInput.set_value("");
   await ui.row("pm-vlist", "P-02");

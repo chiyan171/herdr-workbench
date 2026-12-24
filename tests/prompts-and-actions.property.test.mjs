@@ -351,3 +351,25 @@ test("Prompts: 1500 long prompts load, and a second view keeps up with an edit",
   assert.equal(dock.view.byId.get("P-7").pinned, true);
   await ui.view.saveQueue;
 });
+
+test("Prompts: a search of two words fits in a draw, in 1500 long prompts and in a bin of 1500", async () => {
+  const ui = await promptPanel({ one: [terminal("t1", "one")] }, { last: "t1", prompts: many(1500) });
+  const search = (query) => { ui.view.searchInput.set_value(query); return engineMs(() => ui.view.render(S.cx)); };
+  assert.ok(search("NUMBER 1234") < DRAW, "Herdr lets the list draw");
+  assert.deepEqual(ui.view.getPlan().items.map((p) => p.id), ["P-1234"]);
+
+  search("");
+  ui.view.deleteImmediate([...ui.view.byId.values()], S.cx);
+  ui.view.switchScope("trash", { isThreePane: true });
+  let beside = null; // work that a draw leaves for after it
+  S.cx.spawn = (fn) => { beside = fn; };
+  assert.ok(search("NUMBER 1234") < DRAW, "Herdr lets the bin draw");
+  assert.ok(ui.shows("正在搜索…"));
+  assert.equal(ui.shows("未找到匹配"), false, "nobody has looked yet");
+  await beside(S.cx);
+  assert.ok(search("NUMBER 1234") < DRAW, "Herdr lets the hits draw");
+  assert.deepEqual(ui.view.getPlan().items.map((p) => p.id), ["P-1234"]);
+  search("number absent");
+  assert.ok(ui.shows("未找到匹配"));
+  await ui.view.saveQueue;
+});
