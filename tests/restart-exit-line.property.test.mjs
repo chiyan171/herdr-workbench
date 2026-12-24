@@ -172,3 +172,19 @@ test("EL8: without a resume line it stops and says so when there was, or may hav
     if (c.argv[2]) assert.match(res.retrySpec.launchCmd, new RegExp(`codex resume ${OLD}$`));
   }
 });
+
+test("EL9: the restart is over once the agent is up, not when the slow send comes back; a send that fails is reported", async () => {
+  const t = tab({ agent: "claude", argv: ["claude"], prints: AGENTS.claude.exit(NOW) });
+  const { hcExec } = t.runner;
+  t.runner.hcExec = async (args) => { const r = await hcExec(args); if (args[0] === "send") await new Promise((r) => setTimeout(r, 1500).unref()); return r; };
+  const t0 = performance.now();
+  const res = await restart(t, "claude");
+  assert.equal(res.ok, true, res.reason);
+  assert.ok(performance.now() - t0 < 1200, "it waited for the send");
+
+  const f = tab({ agent: "claude", argv: ["claude"], prints: AGENTS.claude.exit(NOW) });
+  const plain = f.runner.hcExec;
+  f.runner.hcExec = async (args) => (args[0] === "send" ? { code: 1, stdout: "", stderr: "no route" } : plain(args));
+  const bad = await restart(f, "claude");
+  assert.deepEqual([bad.code, bad.reason, bad.retrySpec.sessionId], ["send-failed", "no route", NOW]);
+});

@@ -138,14 +138,14 @@ export function releaseRestartLock(lockPath, { address, token, now = Date.now() 
   }
 }
 
-async function waitForRestartReadback(hcGet, expected, { maxAttempts = 30, pollMs = null, settleVerifyMs = 450, maxWaitMs = 0 } = {}) {
+async function waitForRestartReadback(hcGet, expected, { maxAttempts = 30, pollMs = null, settleVerifyMs = 450, maxWaitMs = 0, giveUp = () => false } = {}) {
   const isRem = String(expected?.address ?? "").includes("/");
   const budgetMs = Number(maxWaitMs) > 0 ? Number(maxWaitMs) : (isRem ? 24000 : 15000);
   const deadline = Date.now() + budgetMs;
   const adaptiveSchedule = isRem ? [80, 120, 180, 250] : [25, 40, 60, 80, 120, 180];
   let lastCheck = { ok: false, code: "timeout", reason: "等待新进程启动超时" };
   for (let i = 0; i < maxAttempts; i++) {
-    if (i > 0 && Date.now() >= deadline) break;
+    if (giveUp() || (i > 0 && Date.now() >= deadline)) break;
     const stepMs = pollMs != null ? pollMs : adaptiveSchedule[Math.min(i, adaptiveSchedule.length - 1)];
     await sleep(stepMs);
     const cur = await hcGet(expected.address);
@@ -170,6 +170,21 @@ async function waitForRestartReadback(hcGet, expected, { maxAttempts = 30, pollM
     if (cur) lastCheck = chk;
   }
   return { ok: false, verified: false, code: lastCheck.code || "verify-timeout", reason: lastCheck.reason || "重启后未能确认目标会话恢复" };
+}
+
+/**
+ * Types `command` and watches for the agent it starts. Not one after the other: `hc send` comes back about 5 s after the
+ * agent is up. Returns `sent` only when typing failed.
+ */
+async function sendAndVerify({ hcExec, hcGet }, command, expected, opts, sendTimeoutMs) {
+  let sent = null;
+  const typed = hcExec(["send", "--force", expected.address, command], sendTimeoutMs).then((r) => { sent = r; });
+  const failed = () => Boolean(sent && sent.code !== 0);
+  const readback = await Promise.race([
+    waitForRestartReadback(hcGet, expected, { ...opts, giveUp: failed }),
+    typed.then(() => (failed() ? null : new Promise(() => {}))),
+  ]);
+  return readback ? { readback } : { sent };
 }
 
 /**
@@ -570,20 +585,6 @@ export async function runShellWrappedRestart({
       if (clearDelay > 0) await sleep(clearDelay);
     }
 
-    const sendRes = await hcExec(["send", "--force", addr, launchCmd], sendTimeoutMs);
-    if (sendRes.code !== 0) {
-      return {
-        ok: false,
-        verified: false,
-        code: "send-failed",
-        reason: sendRes.stderr.trim() || "发送恢复命令失败",
-        shellAlive: true,
-        retryAvailable: true,
-        retrySpec: { address: addr, machine: payload.machine || "", agent: payload.agent || "", mode, sessionId: finalSessionId, launchCmd, oldFgPid: expectedFgPid },
-        safeCommandPreview: redactCommandForLog(launchCmd),
-      };
-    }
-
     const expectedReadback = {
       address: addr,
       machine: payload.machine || "",
@@ -592,19 +593,28 @@ export async function runShellWrappedRestart({
       sessionId: finalSessionId,
       oldFgPid: expectedFgPid,
     };
+    const retrySpec = { ...expectedReadback, launchCmd };
     const settleVerifyMs = timings.settleVerifyMs ?? 450;
 
     // Stage 7: Multi-dimensional readback verification + stability settle check
-    const readback = await waitForRestartReadback(
-      hcGet,
-      expectedReadback,
-      {
-        maxAttempts: timings.verifyAttempts ?? 35,
-        pollMs: timings.verifyPollMs ?? null,
-        settleVerifyMs: earlyReturn ? 0 : settleVerifyMs,
-        maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
-      },
-    );
+    const { sent, readback } = await sendAndVerify({ hcExec, hcGet }, launchCmd, expectedReadback, {
+      maxAttempts: timings.verifyAttempts ?? Infinity,
+      pollMs: timings.verifyPollMs ?? null,
+      settleVerifyMs: earlyReturn ? 0 : settleVerifyMs,
+      maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
+    }, sendTimeoutMs);
+    if (sent) {
+      return {
+        ok: false,
+        verified: false,
+        code: "send-failed",
+        reason: sent.stderr.trim() || "发送恢复命令失败",
+        shellAlive: true,
+        retryAvailable: true,
+        retrySpec,
+        safeCommandPreview: redactCommandForLog(launchCmd),
+      };
+    }
 
     if (!readback.ok) {
       const afterFail = await hcGet(addr);
@@ -616,7 +626,7 @@ export async function runShellWrappedRestart({
         reason: readback.reason,
         shellAlive: stillAtShell,
         retryAvailable: stillAtShell,
-        retrySpec: stillAtShell ? { address: addr, machine: payload.machine || "", agent: payload.agent || "", mode, sessionId: finalSessionId, launchCmd, oldFgPid: expectedFgPid } : null,
+        retrySpec: stillAtShell ? retrySpec : null,
         safeCommandPreview: redactCommandForLog(launchCmd),
       };
     }
@@ -650,9 +660,7 @@ export async function runShellWrappedRestart({
         });
         const daemonCmd = commandFor(daemonArgv, postExitInfo?.cwd || shellCwd);
         if (daemonCmd) {
-          await hcExec(["send", "--force", addr, daemonCmd], sendTimeoutMs);
-          const retryRb = await waitForRestartReadback(
-            hcGet,
+          const { readback: retryRb } = await sendAndVerify({ hcExec, hcGet }, daemonCmd,
             {
               address: addr,
               machine: payload.machine || "",
@@ -662,13 +670,14 @@ export async function runShellWrappedRestart({
               oldFgPid: rb.newFgPid || expectedFgPid,
             },
             {
-              maxAttempts: timings.verifyAttempts ?? 35,
+              maxAttempts: timings.verifyAttempts ?? Infinity,
               pollMs: timings.verifyPollMs ?? null,
               settleVerifyMs,
               maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
             },
+            sendTimeoutMs,
           );
-          if (retryRb.ok) {
+          if (retryRb?.ok) {
             await sleep(timings.codexLockCheckMs ?? 600);
             const postScreen2 = await hcRead(addr, 18);
             if (!detectCodexSessionLockedScreen(postScreen2)) {
@@ -792,27 +801,20 @@ export async function runRetryLaunchAction({
     await hcExec(["keys", addr, shellKind === "cmd" ? "esc" : "ctrl+c"], isRemote ? 8000 : 3000);
     const clearDelay = timings.preSendClearMs ?? (isRemote ? 150 : 60);
     if (clearDelay > 0) await sleep(clearDelay);
-    const sendRes = await hcExec(["send", "--force", addr, launchCmd], isRemote ? 12000 : 6000);
-    if (sendRes.code !== 0) {
-      return { ok: false, verified: false, code: "send-failed", reason: sendRes.stderr.trim() || "重试发送命令失败" };
-    }
-    const readback = await waitForRestartReadback(
-      hcGet,
-      {
-        address: addr,
-        machine: payload.machine || "",
-        agent: payload.agent || "",
-        mode: payload.mode || "resume",
-        sessionId: payload.sessionId || "",
-        oldFgPid: payload.oldFgPid || null,
-      },
-      {
-        maxAttempts: timings.verifyAttempts ?? 35,
-        pollMs: timings.verifyPollMs ?? null,
-        settleVerifyMs: timings.settleVerifyMs ?? 450,
-        maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
-      },
-    );
+    const { sent, readback } = await sendAndVerify({ hcExec, hcGet }, launchCmd, {
+      address: addr,
+      machine: payload.machine || "",
+      agent: payload.agent || "",
+      mode: payload.mode || "resume",
+      sessionId: payload.sessionId || "",
+      oldFgPid: payload.oldFgPid || null,
+    }, {
+      maxAttempts: timings.verifyAttempts ?? Infinity,
+      pollMs: timings.verifyPollMs ?? null,
+      settleVerifyMs: timings.settleVerifyMs ?? 450,
+      maxWaitMs: timings.verifyMaxWaitMs ?? (isRemote ? 24000 : 15000),
+    }, isRemote ? 12000 : 6000);
+    if (sent) return { ok: false, verified: false, code: "send-failed", reason: sent.stderr.trim() || "重试发送命令失败" };
     return {
       ok: Boolean(readback.ok),
       verified: Boolean(readback.verified),
