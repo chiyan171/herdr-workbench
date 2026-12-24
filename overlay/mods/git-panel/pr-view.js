@@ -7,7 +7,7 @@ import {
 import { appHome, exec, notify, panes, run, spaces, shared, setShared, window as app } from "herdr";
 import {
   deleteForgeProfile, extractForgeAttachments, filterForgeItems, filterForgeRepos,
-  formatShortAge, maskForgeToken, normalizeForgeMarkdown, resolveForgeRepoTarget,
+  formatShortAge, maskForgeToken, normalizeForgeMarkdown, normalizeGithubPr, normalizeGitlabMr, resolveForgeRepoTarget,
   resolveRepoCloneUrl, resolveSelectedItem, resolveVerifiedRemote, resolveVerifiedRemoteEntry, shortRepoName,
   upsertForgeProfile,
 } from "./forge-core.js";
@@ -15,6 +15,7 @@ import * as forge from "./forge-cli.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";
 import { openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
 import { agentsFor, sendItemToAgent } from "./pr-agent.js";
+import { CreateForm } from "./pr-create.js";
 import { prWatch } from "./pr-watch.js";
 import { scrollLane } from "./scroll-lane.js";
 
@@ -34,7 +35,7 @@ const LIST_W = 340;
 const DIFF_SHOWN = 16000;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
-// Fields whose text belongs to one thing at a time: a pull request, or the branch of a new one.
+// Fields whose text belongs to one pull request at a time.
 class TextFor {
   constructor(...fields) { this.fields = fields; this.key = ""; this.kept = new Map(); }
   // Shows what was written for `key`, or `start`. The draw calls it: whatever changed what is
@@ -125,12 +126,8 @@ export class ForgeController {
     this.syncFolderInput = InputState.new({ placeholder: "本地文件夹名（默认仓库名）" });
     this.syncBranchInput = InputState.new({ placeholder: "留空自动使用默认分支（如 master / main）" });
     this.commentInput = TextareaState.new({ placeholder: "输入评论或评审意见…", rows: 3 });
-    this.createTitle = InputState.new({ placeholder: provider === "gitlab" ? "MR 标题…" : "PR 标题…" });
-    this.createBase = InputState.new({ placeholder: "目标分支（留空使用默认分支）" });
-    this.createBody = TextareaState.new({ placeholder: "描述本次改动背景、方案与验证结果…", rows: 5 });
-    this.createDraft = false;
     this.comment = new TextFor(this.commentInput);
-    this.form = new TextFor(this.createTitle, this.createBody, this.createBase);
+    this.form = new CreateForm(provider);
 
     this.searchInput.on("change", (_e, cx) => { this.query = this.searchInput.value(); this.scroll.scroll_to_item(0); cx.notify(); });
     this.repoFilterInput.on("change", (_e, cx) => { this.repoQuery = this.repoFilterInput.value(); this.repoScroll.scroll_to_item(0); cx.notify(); });
@@ -144,20 +141,21 @@ export class ForgeController {
     this.syncFolderInput.on("change", (_e, cx) => { this.refreshSyncInspect(cx); });
   }
 
-  // The form's text belongs to a checkout, a repository and a branch.
-  showForm(ctx) {
-    this.form.show([ctx.on ?? "", ctx.root, this.effectiveRepo(ctx), ctx.branch ?? ""].join("\0"), [ctx.branch, "", this.cfg?.defaultBase]);
-  }
-
-  // Opens the form: a click on the list, or its reload, closes it.
   openCreate(ctx) {
     this.creating = true;
     this.configuring = false;
-    this.showForm(ctx);
-    const title = this.createTitle.value();
-    if (this.createBody.value() || (title && title !== ctx.branch)) return;
-    this.createTitle.set_value(ctx.branch || "");
-    this.createBase.set_value(this.cfg?.defaultBase || "");
+    this.form.open(ctx, this.cfg?.defaultBase || "");
+  }
+
+  // A pull request that was just made, or that was there already: the list shows its repository, and it is open.
+  showMade(ctx, { number, url, title, repo }, cx) {
+    const gitlab = this.provider === "gitlab", here = this.effectiveRepo(ctx).toLowerCase() === repo.toLowerCase();
+    this.creating = false;
+    this.state = "open"; this.role = "all"; this.query = ""; this.searchInput.set_value("");
+    if (!here) this.selectRepoScope(ctx, "repo", repo, cx);
+    this.selectedKey = (gitlab ? normalizeGitlabMr({ iid: number, web_url: url, title }) : normalizeGithubPr({ number, url, title })).key;
+    this.detail = null;
+    if (here) this.load(ctx, cx, { force: true });
   }
 
   close() {
@@ -166,10 +164,11 @@ export class ForgeController {
       this.searchInput, this.repoFilterInput, this.repoInput,
       this.cfgName, this.cfgHost, this.cfgRepo, this.cfgToken, this.cfgProxy, this.cfgBase, this.cfgSyncDir,
       this.syncDirInput, this.syncFolderInput, this.syncBranchInput,
-      this.commentInput, this.createTitle, this.createBase, this.createBody,
+      this.commentInput,
     ]) {
       h?.release?.();
     }
+    this.form.release();
   }
 
   repoTarget(ctx) {
@@ -729,7 +728,7 @@ export class ForgeController {
           changed = true;
         }
         if (!this.selectedKey && items.length > 0) { this.selectedKey = items[0].key; changed = true; }
-        if (this.selectedKey && (changed || !this.detail)) this.loadDetail(ctx, this.selectedKey, cx, { force });
+        if (this.selectedKey && (changed || !this.detail)) this.loadDetail(ctx, this.selectedKey, cx, { force, keepForm: true });
       } catch (e) {
         if (this.loadGen !== gen || this.ctxToken(this.lastCtx, this.repoTarget(this.lastCtx).repo) !== startToken) return;
         this.error = { kind: e?.kind || "error", message: String(e?.message ?? e) };
@@ -745,13 +744,14 @@ export class ForgeController {
     });
   }
 
-  loadDetail(ctx, itemKey, cx, { force = false, fromRender = false } = {}) {
+  // `keepForm`: the list came in. A form that is open is not left for that.
+  loadDetail(ctx, itemKey, cx, { force = false, fromRender = false, keepForm = false } = {}) {
     if (!ctx?.root || !itemKey) return;
     const item = this.items.find((x) => x.key === itemKey);
     if (!item) return;
     this.selectedKey = item.key;
     this.commentsLimit = 10;
-    this.creating = false;
+    if (!keepForm) this.creating = false;
     this.mergeConfirm = false;
     this.agentPick = null;
     this.diffPreview = "";
@@ -956,7 +956,8 @@ export class ForgeController {
     return block;
   }
 
-  // `fn` may return { notice }: what is said when it worked, or null to say nothing.
+  // `fn` gets a cx that lives as long as it runs, and may return { notice }: what is said when it worked, or null to
+  // say nothing.
   runAction(ctx, label, fn, cx, { reloadList = false, reloadDetail = false, refreshGit = false } = {}) {
     if (this.busy) return;
     const startToken = this.ctxToken(ctx, this.repoTarget(ctx).repo);
@@ -965,7 +966,7 @@ export class ForgeController {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const { notice = { title: `${label} 成功`, level: "info", timeout: 2200 } } = (await fn()) ?? {};
+        const { notice = { title: `${label} 成功`, level: "info", timeout: 2200 } } = (await fn(cx)) ?? {};
         if (notice) notify(notice);
         const sameCtx = this.ctxToken(this.lastCtx, this.repoTarget(this.lastCtx).repo) === startToken;
         if (sameCtx) {
@@ -1470,35 +1471,12 @@ export class ForgeController {
           }))
         .child(scrollLane(`fg-sync-${this.provider}`));
     } else if (this.creating) {
-      this.showForm(ctx);
+      this.form.show(ctx, this.cfg?.defaultBase || "");
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
-        .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(10)
-          .child(h_flex().flex_none().gap(8).items_center()
-            .child(div().font_semibold().text_size(13.5).child(`新建 ${isGl ? "GitLab MR" : "GitHub PR"}`))
-            .child(div().text_size(11).text_color(t.dim).child(ctx.branch ? `源分支: ${ctx.branch}` : ""))
-            .child(div().flex_1())
-            .child(actBtn(`fg-cr-cancel-${this.provider}`, "取消", () => { this.creating = false; }))
-            .child(actBtn(`fg-cr-submit-${this.provider}`, this.busy || `提交 ${kindName}`, (cx) => {
-              const key = this.form.key, title = this.createTitle.value(), body = this.createBody.value(), base = this.createBase.value();
-              this.runAction(ctx, `创建 ${kindName}`, async () => {
-                await forge.createItem(this.provider, { title, body, base, draft: this.createDraft },
-                  { cwd: ctx.root, on: ctx.on, repo });
-                if (this.form.key === key) this.creating = false;
-                this.form.sent(key, [title, body]);
-              }, cx, { reloadList: true });
-            }, { accent: true })))
-          .child(v_flex().flex_none().gap(4)
-            .child(div().text_size(11).text_color(t.muted).child("标题"))
-            .child(h_flex().h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-              .child(Input.new(this.createTitle).flex_1().min_w(0).text_size(12).text_color(t.foreground))))
-          .child(h_flex().flex_none().gap(8).items_center()
-            .child(h_flex().flex_1().min_w(0).h(28).px(8).items_center().rounded(6).bg(t.raised).border_1().border_color(t.border)
-              .child(Input.new(this.createBase).flex_1().min_w(0).text_size(12).text_color(t.foreground)))
-            .child(pill(`fg-cr-draft-${this.provider}`, this.createDraft ? "Draft: 开" : "Draft: 关", this.createDraft, () => { this.createDraft = !this.createDraft; })))
-          .child(v_flex().flex_none().gap(4)
-            .child(div().text_size(11).text_color(t.muted).child("描述 (Markdown)"))
-            .child(Textarea.new(this.createBody).w_full().h(160).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground))))
-        .child(scrollLane(`fg-create-${this.provider}`));
+        .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14)
+          .child(this.form.render(t, this, ctx, cx, { pill, actBtn })))
+        .child(scrollLane(`fg-create-${this.provider}`))
+        .when(Boolean(this.form.step), (e) => e.child(this.form.lastStep(t, this, ctx, { actBtn })));
     } else if (!selItem) {
       rightPane = v_flex().flex_1().h_full().min_w(0).min_h(0).p(16).gap(6)
         .child(div().text_size(13).font_semibold().child(`${isGl ? "GitLab MR" : "GitHub PR"} 工作台`))

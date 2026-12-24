@@ -141,7 +141,7 @@ async function forge(...repos) {
     const said = args.join(" "), at = args[args.indexOf("--repo") + 1];
     if (/^pr list/.test(said)) return JSON.stringify(open.map((n) => pr(at, n)));
     if (/^pr view/.test(said)) return JSON.stringify(pr(at, Number(args[2])));
-    if (/^pr (comment|review|create)/.test(said)) { sent.push(said); await during(); }
+    if (/^pr (comment|review)/.test(said)) { sent.push(said); await during(); }
     return "[]";
   };
   W.spaces = [];
@@ -225,30 +225,6 @@ test("GIT-6: a comment sent while another pull request is shown is not offered a
     await w.show(here, 50);
     assert.equal(w.text(), "", button);
   }
-});
-
-test("GIT-6: a new pull request's text stays with its branch when that changes under the open form", async () => {
-  const w = await forge(repo("https://github.com/o/form.git")), [main] = w.places, next = { ...main, branch: "next" };
-  const form = () => [w.f.createTitle.value(), w.f.createBody.value()];
-  await w.show(main);
-  await w.press(main, "fg-github-new");
-  w.f.createTitle.type("Title of main"); w.f.createBody.type("Body of main");
-  w.draw(next);
-  assert.deepEqual(form(), ["next", ""]);
-  await w.press(next, "fg-cr-submit-github");
-  assert.match(w.sent.at(-1), /^pr create --title next /);
-  assert.doesNotMatch(w.sent.at(-1), /of main/);
-  await w.press(main, "fg-github-new");
-  assert.deepEqual(form(), ["Title of main", "Body of main"]);
-  w.f.createTitle.type("");
-  w.draw(main);
-  assert.equal(w.f.createTitle.value(), "", "an emptied title is not filled in again while the form is open");
-  w.f.createTitle.type("Title of main");
-  w.during(async () => { w.during(async () => {}); w.draw(next); });
-  await w.press(main, "fg-cr-submit-github");
-  assert.match(w.sent.at(-1), /^pr create --title Title of main --body Body of main/);
-  await w.press(main, "fg-github-new");
-  assert.deepEqual(form(), ["main", ""], "sent: the next one starts empty");
 });
 
 test("GIT-6: Approve on GitLab sends the text as a comment, and keeps it when only the approval went through", async () => {

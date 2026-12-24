@@ -1318,6 +1318,19 @@ export default class GitPanel extends View {
     return write.writer(this.writer, list);
   }
 
+  // What the pull request view knows of the checkout.
+  forgeCtx() {
+    return {
+      root: this.root,
+      on: this.on,
+      branch: this.status?.branch || "",
+      remotes: this.forgeRemotes,
+      writer: () => this.activeWriter(),
+      onGitChanged: (cx) => { this.stale = true; this.refresh(cx); },
+      openDiff: (source) => this.pane(DIFF, { root: this.root, source }),
+    };
+  }
+
   syncModels(cx, activeSpace = null, allPanes = null, foc = null) {
     if (checking() || this._modelsLoading) return;
     if (this._modelsFailedAt && Date.now() - this._modelsFailedAt < 30000) return;
@@ -2949,14 +2962,7 @@ export default class GitPanel extends View {
     if (!this.root) el.child(div().p(14).text_color(t.dim).child(resolveEmptyRepoLabel({ error: this.error, loading: this.loading, stale: this.stale, contextChanged: this.key() !== this.context })));
     else if (lay.showWorkColumn && (this.mainTab === "github" || this.mainTab === "gitlab")) {
       const ctrl = this.mainTab === "gitlab" ? this.glForge : this.ghForge;
-      el.child(ctrl.render(t, {
-        root: this.root,
-        on: this.on,
-        branch: this.status?.branch || "",
-        remotes: this.forgeRemotes,
-        onGitChanged: (cx2) => { this.stale = true; this.refresh(cx2); },
-        openDiff: (source) => this.pane(DIFF, { root: this.root, source }),
-      }, isWide, cx));
+      el.child(ctrl.render(t, this.forgeCtx(), isWide, cx));
     } else if (lay.showWorkColumn) {
       const nextSel = resolveWideSelection({
         sel: this.sel,
@@ -3036,14 +3042,7 @@ export default class GitPanel extends View {
             .bg(this.sidebarForgeProvider === "gitlab" ? t.selected : t.raised)
             .text_color(this.sidebarForgeProvider === "gitlab" ? t.foreground : t.muted)
             .on_click((_e, cx) => { if (this.sidebarForgeProvider === "gitlab") return; this.sidebarForgeProvider = "gitlab"; this.remember("sidebarForgeProvider", "gitlab"); cx.notify(); }).child("GitLab MR")))
-          .child(ctrl.render(t, {
-            root: this.root,
-            on: this.on,
-            branch: this.status?.branch || "",
-            remotes: this.forgeRemotes,
-            onGitChanged: (cx2) => { this.stale = true; this.refresh(cx2); },
-            openDiff: (source) => this.pane(DIFF, { root: this.root, source }),
-          }, false, cx));
+          .child(ctrl.render(t, this.forgeCtx(), false, cx));
       }
     }
     // Floating state & note overlays (Zero-CLS + click-through protected)

@@ -3,6 +3,7 @@ import * as herdr from "herdr";
 import { appHome, exec, home } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+import { askHelper } from "./pr-store.js";
 const app = () => herdr.window?.();
 import {
   buildForgeEnvPairs, classifyForgeError, detectRemotes,
@@ -1049,25 +1050,18 @@ export async function setCloseState(provider, number, close, { cwd, on, repo = "
   return out;
 }
 
-export async function createItem(provider, { title, body = "", base = "", draft = false } = {}, { cwd, on, repo = "", remotes = null } = {}) {
+// What pr-cli.mjs does: with the account here, wherever the repository is.
+const askForge = (op, provider, repo, more, number = 0) => askHelper("pr-cli.mjs", op, { provider, repo, number }, more, { exec, home: home(), appHome: appHome(), platform: app()?.platform });
+
+export const lookForCreate = (provider, repo, more) => askForge("look", provider, repo, more);
+
+// `repo`: where `branch` is. This checkout must push there, and to nothing else. `to`: where the pull request goes.
+export async function createItem(provider, { title, body = "", base = "", draft = false, reviewers = [], branch = "", to = "" } = {}, { cwd, on, repo = "", remotes = null } = {}) {
   if (!String(title ?? "").trim()) throw new Error("标题不能为空");
   const verified = await verifyLocalRemoteForAction(provider, repo, { cwd, on, direction: "push", remotes, requireTarget: true });
-  const targetRepo = String(repo || verified?.entry?.spec || "").trim();
-  if (!targetRepo) throw new Error("请先选择或配置唯一已验证的目标仓库，再执行创建操作");
-  if (provider === "github") {
-    const args = ["pr", "create", "--title", title.trim(), "--body", body.trim(), "--repo", targetRepo];
-    if (base.trim()) args.push("--base", base.trim());
-    if (draft) args.push("--draft");
-    const out = await runCli("github", args, { cwd, on, timeout: 45000, localOnly: false, repo: targetRepo });
-    clearForgeCache("list:github:");
-    return out.trim();
-  }
-  const args = ["mr", "create", "--title", title.trim(), "--description", body.trim(), "--yes", "-R", targetRepo];
-  if (base.trim()) args.push("--target-branch", base.trim());
-  if (draft) args.push("--draft");
-  const out = await runCli("gitlab", args, { cwd, on, timeout: 45000, localOnly: false, repo: targetRepo });
-  clearForgeCache("list:gitlab:");
-  return out.trim();
+  const from = repo || verified.entry.spec;
+  try { return await askForge("create", provider, to || from, { head: { repo: from, branch }, base, title: title.trim(), body: body.trim(), draft, reviewers }); }
+  finally { clearForgeCache(`list:${provider}:`); }
 }
 
 function hashShort(str) {

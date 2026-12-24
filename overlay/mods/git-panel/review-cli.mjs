@@ -7,29 +7,18 @@
 //   submit   { sendId, event, head, body, comments: [{ id, body, at }] }: all of it, or nothing
 // Prints { ok: true, … } or { ok: false, error: { kind, message, refused } }. What it read is left in <dir>/<id>.json for the
 // panes. <dir>/<id>.sent.json is written before anything is sent: it outlives a reply that got lost, and this program.
-import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { buildForgeEnvPairs, normalizeForgeConfig, repoMatchesConfiguredHost } from "./forge-core.js";
-import { githubComment, githubThread, gitlabPosition, gitlabThread, isSameReview, patchLines, sameText, splitRepo } from "./review-core.js";
+import { connect, readJson, sleep, Trouble } from "./forge-api.mjs";
+import { githubComment, githubThread, gitlabPosition, gitlabThread, isSameReview, patchLines, sameText } from "./review-core.js";
 
-const read = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
-const job = read(process.argv[2]);
+const job = readJson(process.argv[2]);
 fs.rmSync(process.argv[2], { force: true });
-const { provider, repo } = job.pr, number = Number(job.pr.number), gitlab = provider === "gitlab";
-const NAME = gitlab ? "GitLab" : "GitHub";
-const at = splitRepo(provider, repo);
-const project = gitlab ? `projects/${encodeURIComponent(at.path)}` : `repos/${at.path.split("/").map(encodeURIComponent).join("/")}`;
-const base = `${project}/${gitlab ? "merge_requests" : "pulls"}/${number}`;
+const { provider, repo } = job.pr, number = Number(job.pr.number);
+const { gitlab, NAME, at, project, api, graphql, pages } = connect({ dir: job.dir, bin: job.bin, provider, repo });
+const base = `${project(at.path)}/${gitlab ? "merge_requests" : "pulls"}/${number}`;
 const files = { state: path.join(job.dir, `${job.id}.json`), sent: path.join(job.dir, `${job.id}.sent.json`), lock: path.join(job.dir, `${job.id}.lock`) };
-const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
-
-// kind: "refused" and "offline" were certainly not done. "unknown": nobody can tell.
-class Trouble extends Error {
-  constructor(kind, message, more) { super(message); this.kind = kind; Object.assign(this, more); }
-}
 
 async function write(file, value) {
   const temp = `${file}.${process.pid}`, fd = fs.openSync(temp, "w", 0o600);
@@ -40,49 +29,6 @@ async function write(file, value) {
     try { return fs.renameSync(temp, file); }
     // Windows refuses while a pane reads the file.
     catch (e) { if (i > 20 || !["EPERM", "EACCES", "EBUSY"].includes(e.code)) throw e; await sleep(50); }
-  }
-}
-
-function account() {
-  const config = normalizeForgeConfig(read(path.join(job.dir, "..", "forge-config.json")) ?? {})[provider];
-  // The token of one server never goes to another.
-  const pairs = buildForgeEnvPairs(provider, repoMatchesConfiguredHost(repo, config.host, provider) ? config : { ...config, host: "", token: "" });
-  return { ...process.env, ...Object.fromEntries(pairs.map((p) => [p.slice(0, p.indexOf("=")), p.slice(p.indexOf("=") + 1)])) };
-}
-const env = account();
-
-const words = (v) => (v == null ? "" : typeof v === "string" ? v : Array.isArray(v) ? v.map(words).join("; ") : typeof v === "object" ? (v.message ? words(v.message) : Object.entries(v).map(([k, x]) => `${k} ${words(x)}`).join("; ")) : String(v));
-
-function api(method, where, body) {
-  const args = ["api", "--hostname", at.host, "--method", method, ...(body ? ["--header", "Content-Type: application/json", "--input", "-"] : []), where];
-  return new Promise((done, fail) => {
-    const child = execFile(job.bin, args, { env, cwd: os.homedir(), timeout: 45000, maxBuffer: 1 << 27, windowsHide: true, encoding: "utf8" }, (error, stdout, stderr) => {
-      let said = null;
-      try { said = JSON.parse(stdout); } catch { /* an empty answer, or none */ }
-      if (!error && (said || !stdout.trim())) return done(said);
-      if (error?.code === "ENOENT") return fail(new Trouble("offline", `没有安装 ${gitlab ? "glab" : "gh"}`));
-      const status = Number(/HTTP (\d{3})/.exec(stderr)?.[1]) || 0;
-      const reason = [words(said?.message ?? said?.error), words(said?.errors)].filter(Boolean).join("：") || stderr.trim().split("\n").at(-1) || `没有回应${error?.killed ? "（超时）" : ""}`;
-      if (status === 401 || /auth login|not logged in/i.test(stderr)) return fail(new Trouble("refused", `${gitlab ? "glab" : "gh"} 没有登录，或登录已失效：在终端运行 ${gitlab ? "glab" : "gh"} auth login`, { status }));
-      if (status >= 400 && status < 500 || (!status && said?.errors)) return fail(new Trouble("refused", `${NAME} 拒绝了：${reason}`, { status: status || 200 }));
-      if (/dial tcp|no such host|connection refused|network is unreachable/i.test(stderr)) return fail(new Trouble("offline", `连不上 ${at.host}：${reason}`));
-      fail(new Trouble("unknown", `${NAME} 没有正常回应：${reason}`, { status }));
-    });
-    child.stdin.on("error", () => { /* it ended without reading: its exit says why */ });
-    child.stdin.end(body ? JSON.stringify(body) : "");
-  });
-}
-async function graphql(query, variables) {
-  const said = await api("POST", "graphql", { query, variables });
-  if (!said?.data) throw new Trouble("unknown", `${NAME} 没有正常回应`);
-  return said.data;
-}
-async function pages(where) {
-  const all = [];
-  for (let page = 1; ; page++) {
-    const list = await api("GET", `${where}${where.includes("?") ? "&" : "?"}per_page=100&page=${page}`);
-    all.push(...list);
-    if (list.length < 100) return all;
   }
 }
 
@@ -179,14 +125,14 @@ const resolve = () => (gitlab
 
 async function viewed() {
   await graphql(`mutation Viewed($id: ID!, $path: String!) { ${job.on ? "markFileAsViewed" : "unmarkFileAsViewed"}(input: { pullRequestId: $id, path: $path }) { clientMutationId } }`, { id: job.nodeId, path: job.path });
-  const state = read(files.state);
+  const state = readJson(files.state);
   if (state) await write(files.state, { ...state, viewed: { ...state.viewed, [job.path]: job.on ? "VIEWED" : "UNVIEWED" } });
 }
 
 // ---- a review
 
 // { sent: { <comment id>: time }, pending } with `pending` what was begun and has no end yet.
-const journal = () => { const j = read(files.sent); return { ...j, sent: j?.sent ?? {} }; };
+const journal = () => { const j = readJson(files.sent); return { ...j, sent: j?.sent ?? {} }; };
 
 // One review of a pull request at a time, whatever window it is sent from.
 async function locked(run) {
@@ -195,7 +141,7 @@ async function locked(run) {
     try { fs.writeFileSync(files.lock, mine, { flag: "wx" }); break; }
     catch (e) {
       if (e.code !== "EEXIST") throw e;
-      const other = Number(read(files.lock));
+      const other = Number(readJson(files.lock));
       let alive = false;
       try { process.kill(other, 0); alive = other > 0; } catch (gone) { alive = gone.code === "EPERM"; }
       // No send takes ten minutes: by then the number is another program's.

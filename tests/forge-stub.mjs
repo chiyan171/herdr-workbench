@@ -4,10 +4,12 @@
 //   FORGE_STATE=<state.json> node forge-stub.mjs gh|glab api …
 // State: { me, repo, number, bare, base, head, title, author, threads, reviews, drafts, viewed, log, faults }. A fault is
 // { match, times, how }: `how` "lost" does what was asked and gives no answer, "down" does nothing and gives none, a number
-// is that HTTP status. With `blind` no call is answered after it, until a test clears it.
+// is that HTTP status. With `blind` no call is answered after it, until a test clears it. With `repos` and `pulls` it also
+// knows other pull requests than that one, takes new ones, and answers `pr list` and `pr view`: see forge-land.mjs.
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { land } from "./forge-land.mjs";
 
 const [, , program, ...argv] = process.argv, FILE = process.env.FORGE_STATE;
 // One call at a time: they share the file.
@@ -21,6 +23,7 @@ const gitlab = program === "glab";
 class Refused extends Error { constructor(status, body) { super(String(status)); this.status = status; this.body = body; } }
 const refuse = (status, message, errors) => { throw new Refused(status, { message, ...(errors && { errors }) }); };
 const only = (o, keys, status = 422) => { for (const k of Object.keys(o)) if (!keys.includes(k)) refuse(status, `unknown field ${k}`); };
+const L = S.repos ? land({ S, refuse, only }) : null;
 
 // ---- the diff, as the server makes it
 
@@ -56,7 +59,7 @@ function diffOf(name) {
 const T = {
   Query: { viewer: "User", repository: "Repository", node: "Node" },
   Mutation: { resolveReviewThread: "ThreadPayload", unresolveReviewThread: "ThreadPayload", markFileAsViewed: "FilePayload", unmarkFileAsViewed: "FilePayload" },
-  User: { login: 1 }, Repository: { pullRequest: "PullRequest" }, PageInfo: { hasNextPage: 1, endCursor: 1 },
+  User: { login: 1 }, Users: { nodes: "User", totalCount: 1 }, Ref: { name: 1 }, Repository: { nameWithOwner: 1, parent: "Repository", defaultBranchRef: "Ref", assignableUsers: "Users", pullRequest: "PullRequest" }, PageInfo: { hasNextPage: 1, endCursor: 1 },
   PullRequest: { id: 1, title: 1, url: 1, state: 1, isDraft: 1, headRefOid: 1, baseRefOid: 1, headRefName: 1, baseRefName: 1, author: "User", reviews: "Reviews", reviewThreads: "Threads", files: "Files" },
   Reviews: { totalCount: 1, nodes: "Review" }, Review: { databaseId: 1, state: 1, body: 1, url: 1, comments: "Comments" },
   Threads: { pageInfo: "PageInfo", totalCount: 1, nodes: "Thread" },
@@ -119,6 +122,7 @@ function graphql({ query, variables, ...rest }) {
     viewer: () => ({ login: S.me }),
     node: ({ id }) => thread(S.threads.find((x) => x.id === id) ?? fail("Could not resolve to a node", "NOT_FOUND")),
     repository: ({ owner, name }) => {
+      if (L?.repository(`${owner}/${name}`)) return L.repository(`${owner}/${name}`);
       if (`${owner}/${name}` !== S.repo) fail(`Could not resolve to a Repository with the name '${owner}/${name}'.`, "NOT_FOUND");
       return { pullRequest: ({ number }) => (number !== S.number ? fail("Could not resolve to a PullRequest", "NOT_FOUND") : {
         id: "PR_1", title: S.title, url: `https://github.com/${S.repo}/pull/${number}`, state: S.state ?? "OPEN", isDraft: false, headRefOid: S.head, baseRefOid: S.base, headRefName: "feat", baseRefName: "main", author: { login: S.author },
@@ -157,7 +161,8 @@ function graphql({ query, variables, ...rest }) {
 
 function github(method, where, body) {
   if (where === "graphql" && method === "POST") return graphql(body);
-  const [path, query] = where.split("?"), base = `repos/${S.repo}/pulls/${S.number}`;
+  const [path, query] = where.split("?"), base = `repos/${S.repo}/pulls/${S.number}`, made = L?.github(method, path, new URLSearchParams(query), body);
+  if (made !== undefined) return made;
   if (method === "GET" && path === `${base}/files`) {
     const q = new URLSearchParams(query), per = Number(q.get("per_page") ?? 30), n = Number(q.get("page") ?? 1);
     fork(); diffOf("");
@@ -226,6 +231,8 @@ function gitlabApi(method, where, body) {
   const note = (d) => ({ id: S.next++, type: d.position ? "DiffNote" : null, body: d.note, author: { username: S.me }, system: false, resolvable: true, resolved: false, created_at: "2026-01-02T00:00:00Z", position: d.position ?? null });
   const publish = (d) => { S.drafts = S.drafts.filter((x) => x !== d); S.threads.push({ id: `d${S.next}`, individual_note: !d.position, notes: [note(d)] }); };
   if (method === "GET" && path === "user") return { username: S.me };
+  const made = L?.gitlab(method, path, q, body);
+  if (made !== undefined) return made;
   if (!path.startsWith(base)) refuse(404, "404 Project Not Found");
   const rest = path.slice(base.length);
   if (rest === "" && method === "GET") return { iid: S.number, title: S.title, web_url: `https://gitlab.com/${S.repo}/-/merge_requests/${S.number}`, state: "opened", draft: false, author: { username: S.author }, source_branch: "feat", target_branch: "main", sha: S.head, diff_refs: { base_sha: fork(), start_sha: S.base, head_sha: S.head } };
@@ -274,6 +281,7 @@ function gitlabApi(method, where, body) {
 // ---- the command line
 
 const dies = (text, code = 1) => { process.stderr.write(`${text}\n`); process.exit(code); };
+if (L && /^[pm]r$/.test(argv[0]) && ["list", "view"].includes(argv[1])) { process.stdout.write(JSON.stringify(L.listed(argv))); process.exit(0); }
 if (argv[0] !== "api") dies(`unknown command ${argv[0]}`);
 if (argv.slice(1).join(" ") === "user --jq .login") { process.stdout.write(`${S.me}\n`); process.exit(0); } // the list of pull requests asks this
 let method = "GET", input = null, where = null, host = null, json = false;

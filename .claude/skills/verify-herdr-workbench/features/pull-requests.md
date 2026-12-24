@@ -64,7 +64,14 @@ git -C $D remote add origin https://github.com/o/r.git
   - `标记看到这里`. Commit on the branch, push it to the same ref, put the new `head` in `$W/review.json`, `刷新`: only the new commit shows, the bar says `只看新提交`, and `看全部` and `只看新提交` go back and forth. A click on a removed line offers only the note for an agent.
   - Rewrite the commit and push it with `-f`, `刷新`: `分支强制推送过…下面是全部改动`. After a rebase: `分支变基过，或合并了目标分支…`. Only files whose content changed lose their mark.
 - **Merge and close.** **Not driven yet.** `Merge…` asks first and names the number; `确认合并` logs `pr merge 8 --merge`. `关闭` does not ask.
-- **Create.** **Not driven yet.** `+ PR`, a title, `提交 PR`. The repository needs a push remote on the same host.
+- **Create.** Before anything else in a fresh window: `sh $S/land.sh` (it replaces the two stubs, and makes the branch `feat/answer`, which was never pushed). Servers are bare repositories in `$W/srv`; `pulls` and `log` in `$W/review.json` say what arrived.
+
+  - `+ PR`: `feat/answer 还没有推送。创建时会先推送到 origin（o/r）的 feat/answer`. A title, a description, `@bob`, `提交 PR…`. A card lists the push, the pull request and the reviewer; until `推送并创建 PR` nothing is in `$W/srv/o/r.git` or in `pulls`. After it `git -C $W/srv/o/r.git for-each-ref` has the branch, `pulls` has one entry, and the panel shows it.
+  - The same under `GitLab MR` goes to the remote `lab`.
+  - `✨ AI 写` runs `$W/bin/claude -p <prompt>`. The stub agent does not answer that: put a script in front of it. The prompt holds the commits and the diff to the target branch, never a file that is not committed, nor the content of a committed `.env`.
+  - A push the server refuses: an executable `$W/srv/o/r.git/hooks/update` that prints a reason and exits 1. The form says `没有推送成功，所以没有建 PR` with that reason, and `pulls` stays as it was. The hook's `remote:` lines are part of it.
+  - A lost answer: `"faults":[{"match":"^POST repos/o/r/pulls$","times":1,"how":"lost","blind":true}]`. **Not driven yet**; `tests/pr-create.property.test.mjs` covers it, forks, a branch that is behind, and an SSH machine.
+  - `取消`, then `+ PR` again: the text is still there. It is in `shared.json` under `git-panel.prForms`, by machine, folder, provider and branch.
 
 ## Gotchas
 

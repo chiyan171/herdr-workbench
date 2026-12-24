@@ -489,7 +489,7 @@ test("NLG8: a generated commit message never replaces what a person wrote, and u
   } finally { W.exec = null; }
 });
 
-test("NLG9: a typed pull request and a comment stay until they are sent", async () => {
+test("NLG9: a typed comment stays until it is sent", async () => {
   const r = repo();
   r.git("remote", "add", "origin", "https://github.com/o/r.git");
   const p = await panel(r.root), f = p.ghForge, sent = [];
@@ -498,32 +498,13 @@ test("NLG9: a typed pull request and a comment stay until they are sent", async 
   W.exec = async (cmd, args, opts) => {
     if (cmd === "git") return W.run(cmd, args, opts);
     const said = args.join(" ");
-    if (/pr (create|comment)/.test(said)) { sent.push(said); meanwhile(); }
+    if (/pr comment/.test(said)) { sent.push(said); meanwhile(); }
     return { code: 0, stdout: /pr list/.test(said) ? "[]" : "https://github.com/o/r/pull/7", stderr: "" };
   };
   const ctx = { root: r.root, on: null, branch: "main", remotes: p.forgeRemotes, onGitChanged() {} };
-  const open = (branch) => click(f.render(W.theme, { ...ctx, branch }, true, cx), "fg-github-new");
   const press = (id) => click(f.render(W.theme, ctx, true, cx), id);
-  const form = () => [f.createTitle.value(), f.createBody.value()];
   try {
-    await press("fg-github-new");
-    assert.deepEqual(form(), ["main", ""]);
-    f.createTitle.set_value("My title"); f.createBody.set_value("What I wrote");
-    await press("fg-github-new");
-    assert.deepEqual(form(), ["My title", "What I wrote"], "pressed again with the form open");
-    await press("fg-cr-cancel-github");
-    await press("fg-github-new");
-    assert.deepEqual(form(), ["My title", "What I wrote"], "closed and opened again");
-    await open("other");
-    assert.deepEqual(form(), ["other", ""], "another branch has a form of its own");
-    await open("main");
-    assert.deepEqual(form(), ["My title", "What I wrote"], "and back");
-    await press("fg-cr-submit-github");
-    assert.match(sent[0] ?? "", /My title.*What I wrote/);
-    await press("fg-github-new");
-    assert.deepEqual(form(), ["main", ""], "sent: the next one starts empty");
-
-    f.creating = false;
+    f.render(W.theme, ctx, true, cx); await settle(); // the list comes in
     f.items = [{ key: "github:7", number: 7, title: "PR", state: "open", author: "a", repo: "o/r", updatedAt: "2026-01-01T00:00:00Z" }];
     f.selectedKey = "github:7"; f.detail = { ...f.items[0], body: "", files: [], discussions: [] };
     f.render(W.theme, ctx, true, cx); // it is on screen before it is typed in
