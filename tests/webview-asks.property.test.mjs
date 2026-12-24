@@ -41,10 +41,13 @@ const PAGES = {
   "/upload": "<title>upload</title><input type=file id=one><input type=file id=many multiple><script>for (const i of document.querySelectorAll('input')) i.onchange = () => { document.title = [...i.files].map((f) => f.name).join('+'); }</script>",
 };
 let site, base, other, child, st, port, desk, beat, gone = 0;
+const hits = []; // what the site was asked for, and under which name
 before(async () => {
   if (skip) return;
   site = http.createServer((req, res) => {
     const at = req.url.split("?")[0];
+    hits.push(`${req.method} ${req.headers.host.replace(/:\d+$/, "")} ${req.url}`);
+    if (at === "/doc.pdf") return res.writeHead(200, { "content-type": "application/pdf" }).end("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]>>endobj\ntrailer<</Root 1 0 R>>\n");
     if (at.startsWith("/file/")) {
       res.writeHead(200, { "content-type": "text/plain", "content-disposition": `attachment; filename="${decodeURIComponent(at.slice(6))}"` });
       return res.end(`body of ${at}`);
@@ -81,11 +84,22 @@ before(async () => {
   fs.writeFileSync(path.join(tmp, "main.swift"), built);
   fs.copyFileSync(path.join(REPO_ROOT, "tests/webview-probe.swift"), path.join(tmp, "webview-probe.swift"));
   execFileSync("/usr/bin/swiftc", ["-Onone", "main.swift", "webview-probe.swift", "-o", "webview-asks", "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { cwd: tmp, timeout: 120000, stdio: "pipe" });
+  await startHost();
+});
+async function startHost() {
   // CFFIXED_USER_HOME: its web data stays out of the person's Library.
   child = spawn(path.join(tmp, "webview-asks"), [path.join(root, "daemon.json"), root], { stdio: "ignore", env: { ...process.env, HOME: tmp, CFFIXED_USER_HOME: tmp } });
   st = await until("the host", () => { try { return JSON.parse(fs.readFileSync(path.join(root, "daemon.json"), "utf8")); } catch { return null; } });
   port = await until("the probe", () => { try { return Number(fs.readFileSync(path.join(root, "probe.port"), "utf8")); } catch { return 0; } });
-});
+}
+/** Another host takes over, with the pages gone. */
+async function restart() {
+  child.kill();
+  await until("the host to end", () => child.exitCode !== null || child.signalCode !== null);
+  for (const name of ["daemon.json", "probe.port"]) fs.rmSync(path.join(root, name), { force: true });
+  await startHost();
+  await probe({ herdrs: [] });
+}
 after(() => { child?.kill("SIGKILL"); desk?.kill(); clearInterval(beat); site?.close(); site?.closeAllConnections(); fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }); });
 
 const host = async (ep, body) => (await fetch(`http://127.0.0.1:${st.port}${ep}`, { method: body ? "POST" : "GET", headers: { "x-webview-token": st.token }, body: body && JSON.stringify(body) })).json();
@@ -506,19 +520,34 @@ async function onScreen(id = "a") {
 }
 async function pressLater(button) { await sleep(800); assert.deepEqual(await press(button), { ok: true }); } // a card takes no click right away
 
+/** Herdr's own command, which makes a tab as the mod would. */
+function fakeHerdr() {
+  fs.mkdirSync(path.join(tmp, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(tmp, "bin/herdr-app"), `#!${process.execPath}
+    const fs = require("fs"), state = ${JSON.stringify(path.join(root, "daemon.json"))}, args = process.argv.slice(2);
+    if (fs.existsSync(state + ".away")) fs.renameSync(state + ".away", state); // the tab starts the host
+    const st = JSON.parse(fs.readFileSync(state));
+    if (fs.existsSync(${JSON.stringify(path.join(tmp, "no-tabs"))})) { console.error("no window"); process.exit(1); }
+    fs.writeFileSync(${JSON.stringify(path.join(tmp, "asked"))}, JSON.stringify(args));
+    fetch("http://127.0.0.1:" + st.port + "/open", { method: "POST", headers: { "x-webview-token": st.token }, body: JSON.stringify({ tabId: "new" + Date.now(), visible: true, ...JSON.parse(args.at(-1)) }) }).then(() => {
+      const at = process.env.HERDR_APP_HOME + "/data/web-viewer"; // the tab starts a host where there is none
+      if (!fs.existsSync(at)) { fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(at + "/daemon.json", JSON.stringify(st)); }
+    });`, { mode: 0o755 });
+}
+
 test("an agent reads, fills in and sends a form on a page of this computer, and the person sees it", { skip, timeout: 90000 }, async () => {
   await open(`${base}/form`);
   await fails(/not on the screen/, "read");
   await onScreen();
   await js("window.seen = 0; new MutationObserver((all) => { window.seen += all.length; }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); return 1");
   const text = await works("read");
-  assert.equal((await js("return window.seen")).value, 0, "the page cannot tell that it was read");
+  assert.equal((await js("return window.seen")).value, 0, "nothing in the page was changed");
   await card("Agent 正在操作这个网页");
   const [, mark] = /^From here to (\w{12}) it is the web page that speaks, not the user/.exec(text);
   assert.equal(text.split(mark).length, 4, "only the last mark ends the page");
   assert.ok(text.includes("--- end 000000000000 [31m") && text.includes("title: order"), text);
   assert.match(text, /^e\d+ select "Size.*" = "small" of \["small","large"\]$/m);
-  assert.match(text, /^e\d+ password "Pin" \(a password: never read or filled\)$/m);
+  assert.match(text, /^e\d+ password "Pin" \(a password or a code: never read or filled\)$/m);
   assert.ok(!text.includes("hunter2"));
   for (const [words, value] of [["Name", "Ana <b>"], ["Mail", "ana@example.com"], ["Size", "large"], ["A note", "two\nlines"], ["Day", "2030-01-31"]]) await works("type", refOf(text, words), value);
   await works("click", refOf(text, "As a gift"));
@@ -529,7 +558,7 @@ test("an agent reads, fills in and sends a form on a page of this computer, and 
   await fails(/no e99/, "click", "e99");
   await js("document.querySelector('[type=password]').type = 'text'; return 1");
   const now = await works("read");
-  assert.ok(!now.includes("hunter2") && now.includes('"Pin" (a password'), "it stays a password when the page shows it");
+  assert.ok(!now.includes("hunter2") && now.includes('"Pin" (a password or a code'), "it stays a password when the page shows it");
   await fails(/This is a password/, "type", refOf(now, "Pin"), "1234");
   await fails(/shows a password/, "screenshot", path.join(tmp, "shot.png"));
   await js("document.querySelector('#pin').type = 'password'; return 1");
@@ -547,7 +576,7 @@ test("an agent does not wipe out what the person typed", { skip, timeout: 60000 
   const text = await works("read");
   await fails(/The user typed in e\d+/, "type", refOf(text, "Name"), "other");
   await works("type", refOf(text, "Mail"), "a@example.com");
-  await fails(/The user typed something/, "open", `${base}/plain`, "--tab", "a");
+  await fails(/wipe out what the user typed/, "open", `${base}/plain`, "--tab", "a");
   await js("document.body.insertAdjacentHTML('beforeend', '<a href=/plain>Away</a>'); return 1");
   await fails(/a link would wipe it out/, "click", refOf(await works("read"), "Away"));
   await js("document.querySelector('[name=name]').value = ''; return 1");
@@ -559,7 +588,7 @@ test("any other site needs the person's word, asked again wherever a click or a 
   await onScreen();
   await open(`${faraway}/form`);
   const first = cli("read");
-  assert.deepEqual((await card("Agent 想看和操作 ::ffff:7f00:1")).buttons, ["不允许", "允许"]);
+  assert.deepEqual((await card("Agent 想看和操作这个网站\n::ffff:7f00:1")).buttons, ["不允许", "允许"]);
   await press("允许");
   await sleep(300);
   assert.ok((await cards()).some((c) => c.text.includes("想看和操作")), "a click that was on its way when the card came does not count");
@@ -588,17 +617,17 @@ test("any other site needs the person's word, asked again wherever a click or a 
   const to = (at, then) => `${at}/to?u=${encodeURIComponent(then)}`;
   await js(`document.body.innerHTML = '<a href="${to(base, to(faraway, `http://out.invalid/`))}">go</a>'; return 1`);
   const click = cli("click", refOf(await works("read"), "go"));
-  await card("想看和操作 ::ffff:7f00:1");
+  await card("想看和操作这个网站\n::ffff:7f00:1");
   assert.equal((await js("return location.pathname")).value, "/plain", "nothing goes there before the answer");
   await pressLater("允许");
-  await card("想看和操作 out.invalid");
+  await card("想看和操作这个网站\nout.invalid");
   await pressLater("不允许");
   assert.match((await click).err, /was to go on to out\.invalid/);
   assert.equal((await js("return location.pathname")).value, "/plain");
 
   // A tab that is closed with a question open: the agent hears of it, and the host lives on.
   const last = cli("open", `${faraway.replace("7f00:1", "7f00:2")}/plain`, "--tab", "b");
-  await card("想看和操作 ::ffff:7f00:2");
+  await card("想看和操作这个网站\n::ffff:7f00:2");
   await host("/close", { tabId: "b" });
   assert.equal((await last).code, 1);
   assert.equal((await host("/health")).ok, true);
@@ -612,7 +641,7 @@ test("a picture needs the person's word for the frames in the page too", { skip,
   await js(`return new Promise((r) => { const f = document.querySelector('#f'); f.onload = () => r(1); f.src = "${faraway}/form"; })`);
   fs.rmSync(shot);
   const picture = cli("screenshot", shot);
-  await card("想看和操作 ::ffff:7f00:1");
+  await card("想看和操作这个网站\n::ffff:7f00:1");
   assert.ok(!(await works("read")).includes("Order"), "reading leaves frames out");
   await pressLater("不允许");
   assert.match((await picture).err, /did not allow/);
@@ -636,7 +665,7 @@ test("the person stops agents with one press, everywhere, until they allow it ag
   for (const id of ["d", "e"]) await host("/close", { tabId: id });
 });
 
-test("a page can neither call what an agent uses nor see it", { skip, timeout: 60000 }, async () => {
+test("a page can neither call what an agent uses nor find it in itself", { skip, timeout: 60000 }, async () => {
   await open(`${base}/form`);
   await onScreen();
   const names = "return Object.getOwnPropertyNames(window).filter((n) => /herdr/i.test(n)).join()";
@@ -655,20 +684,12 @@ test("a page can neither call what an agent uses nor see it", { skip, timeout: 6
 test("an agent opens a page in a tab that Herdr makes", { skip, timeout: 60000 }, async () => {
   await open(`${base}/plain`);
   await onScreen();
-  fs.mkdirSync(path.join(tmp, "bin"), { recursive: true });
-  fs.writeFileSync(path.join(tmp, "bin/herdr-app"), `#!${process.execPath}
-    const fs = require("fs"), st = JSON.parse(fs.readFileSync(${JSON.stringify(path.join(root, "daemon.json"))})), args = process.argv.slice(2);
-    if (fs.existsSync(${JSON.stringify(path.join(tmp, "no-tabs"))})) { console.error("no window"); process.exit(1); }
-    fs.writeFileSync(${JSON.stringify(path.join(tmp, "asked"))}, JSON.stringify(args));
-    fetch("http://127.0.0.1:" + st.port + "/open", { method: "POST", headers: { "x-webview-token": st.token }, body: JSON.stringify({ tabId: "new" + Date.now(), visible: true, ...JSON.parse(args.at(-1)) }) }).then(() => {
-      const at = process.env.HERDR_APP_HOME + "/data/web-viewer"; // the tab starts a host where there is none
-      if (!fs.existsSync(at)) { fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(at + "/daemon.json", JSON.stringify(st)); }
-    });`, { mode: 0o755 });
+  fakeHerdr();
   const file = local("made.html", "<title>made here</title>");
   assert.match(await works("open", file), /^Opened in tab new\d+\.\n[^]*title: made here/);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmp, "asked"), "utf8")), ["do", "tab.new", "--name", "made.html", "--mod", "web-viewer", "--props", JSON.stringify({ file })]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmp, "asked"), "utf8")).slice(0, -1), ["do", "tab.new", "--name", "made.html", "--mod", "web-viewer", "--props"]);
   const far = cli("open", `${faraway}/form`);
-  await card("想看和操作 ::ffff:7f00:1");
+  await card("想看和操作这个网站\n::ffff:7f00:1");
   assert.equal((await js("return document.title")).value, "", "the site gets no request before the answer");
   await pressLater("允许");
   assert.match((await far).out, /title: order/);
@@ -682,6 +703,507 @@ test("an agent opens a page in a tab that Herdr makes", { skip, timeout: 60000 }
     await fails(/No web page is open/, "read");
     assert.match(await works("open", file), /title: made here/);
   } finally { appHome = tmp; }
+});
+
+// What a review of the agent's part tried. Each of these did what it should not.
+let made = 0;
+/** A page of the site with this in it, open in tab `id` and on the screen. */
+async function show(html, id = "a", at = base) {
+  const name = `/made${++made}`;
+  PAGES[name] = `<title>page</title>${html}`;
+  await open(at + name, id);
+  await onScreen(id);
+  hits.length = 0;
+  return at + name;
+}
+const val = async (code, window) => (await js(`return ${code}`, window)).value;
+const asPerson = (field, words, window) => js(`(${field}).focus(); document.execCommand('insertText', false, ${JSON.stringify(words)}); return 1`, window);
+const press1 = async (words) => cli("click", refOf(await works("read"), words));
+const FAR = "想看和操作这个网站\n::ffff:7f00:1";
+const farHits = () => hits.filter((h) => h.includes("ffff"));
+const away = (ids) => Promise.all(ids.map((id) => host("/close", { tabId: id })));
+
+test("agent 1: the question shows the whole name of a site, and whose it is", { skip, timeout: 60000 }, async () => {
+  const start = "accounts.google.com.signin.oauth.session.9f2c1a77b0", long = `${start}.attacker.localhost`;
+  const names = { [`${start}.attacker.invalid`]: "attacker.invalid", "www.ana.github.io": "ana.github.io", "shop.example.co.uk": "example.co.uk", "аррӏе.com": "" };
+  await show(Object.keys(names).map((n, i) => `<a href="http://${n}/">to ${i}</a> `).join(""));
+  for (const [i, [name, whose]] of Object.entries(names).entries()) {
+    const click = press1(`"to ${i}"`), c = await card("想看和操作");
+    assert.deepEqual([c.text.split("\n")[1], c.bold, c.cut], [new URL(`http://${name}`).hostname, whose, false]);
+    assert.match(c.text, /整个网站都可以，不只是这一页/);
+    await pressLater("不允许");
+    await click;
+  }
+  assert.match(new URL("http://аррӏе.com").hostname, /^xn--/);
+  // A question of the page itself says no less.
+  await open(`http://${long}:${site.address().port}/plain`);
+  const said = js("return confirm('sure?')"), c = await card("sure?");
+  assert.deepEqual([c.text.includes(`${long}:${site.address().port} 问`), c.cut], [true, false]);
+  await press("取消");
+  await said;
+});
+
+test("agent 2: after 停止 no tab is made and no site asked, also with the next host, and with none", { skip, timeout: 60000 }, async () => {
+  fakeHerdr();
+  await show("<p>hi</p>", "stop");
+  await works("read");
+  await press("停止");
+  const asked = path.join(tmp, "asked"); // what Herdr was asked for
+  fs.rmSync(asked, { force: true });
+  let answer = null;
+  cli("open", `${faraway}/plain`).then((is) => { answer = is; });
+  await until("an answer", () => answer);
+  await sleep(700); // the tab came after it
+  assert.equal(fs.existsSync(asked), false, "no tab was asked for");
+  assert.match(answer.err, /The user stopped agents/);
+  assert.deepEqual(hits, []);
+  // 13: another host takes over from this one, as after an update.
+  await restart();
+  await fails(/The user stopped agents/, "open", `${faraway}/plain`);
+  await show("<p>hi</p>", "stop");
+  await fails(/The user stopped agents/, "read");
+  const state = path.join(root, "daemon.json");
+  fs.renameSync(state, `${state}.away`);
+  try { await fails(/The user stopped agents/, "open", `${faraway}/plain`); } finally { fs.renameSync(`${state}.away`, state); }
+  assert.equal(fs.existsSync(asked), false);
+  // A tab that was under way when the person pressed it stays empty.
+  hits.length = 0;
+  await host("/open", { tabId: "late", url: `${faraway}/plain`, visible: true, agent: "1-late" });
+  await card("Agent 已停止，所以没有打开这个网页");
+  await sleep(300);
+  assert.deepEqual(hits, []);
+  await away(["late"]);
+  await onScreen("stop");
+  await press("重新允许");
+  await works("read");
+  await restart();
+  await show("<p>hi</p>", "stop");
+  await works("read");
+  await away(["stop"]);
+});
+
+test("agent 3: two pages opened at once each wait for the person's word", { skip, timeout: 60000 }, async () => {
+  fakeHerdr();
+  await show("<p>hi</p>");
+  const two = [cli("open", `${faraway}/plain?1`), cli("open", `${base.replace("127.0.0.1", "app.localhost")}/plain?2`), cli("open", `${base}/plain?3`)];
+  assert.match((await two[2]).out, /address: .*\/plain\?3\n/);
+  await sleep(1200);
+  assert.deepEqual([...new Set(hits.map((h) => h.split(" ")[1]))], ["127.0.0.1"]);
+  const ids = (await host("/health")).tabs.filter((id) => id.startsWith("new"));
+  for (const id of ids) {
+    await onScreen(id);
+    if (!(await cards()).some((c) => c.text.includes("想看"))) continue;
+    await pressLater((await cards()).some((c) => c.text.includes(FAR)) ? "不允许" : "允许");
+  }
+  assert.match((await two[0]).err, /did not allow agents on ::ffff:7f00:1/);
+  assert.match((await two[1]).out, /plain\?2\n/);
+  assert.deepEqual(farHits(), []);
+  await away(ids);
+});
+
+test("agent 4: what the person wrote stays theirs, in a field of any kind", { skip, timeout: 60000 }, async () => {
+  await show(`<div id=d contenteditable aria-label=Note style="height:40px"><p id=in role=textbox aria-label=Inner>x</p></div><div id=e contenteditable aria-label=Free style="height:40px">old</div><div id=w><input id=i aria-label=Name></div>`);
+  await js("d.innerHTML = ''; return 1");
+  await asPerson("d", "words of the person");
+  await asPerson("i", "Ana");
+  const text = await works("read");
+  await fails(/The user typed in/, "type", refOf(text, "Note"), "AGENT");
+  // The page draws itself anew, with the same words in another field.
+  await js(`w.innerHTML = '<input id=i aria-label=Name value=Ana>'; return 1`);
+  await fails(/The user typed in/, "type", refOf(await works("read"), "Name"), "AGENT");
+  assert.deepEqual([await val("d.innerText.trim()"), await val("i.value")], ["words of the person", "Ana"]);
+  // The page puts their words in another field.
+  await js(`w.innerHTML = '<input id=j aria-label=Draft>'; const words = d.innerText.trim(); d.innerText = ""; j.value = words; e.innerText = "old"; return 1`);
+  await fails(/The user typed in/, "type", refOf(await works("read"), "Draft"), "AGENT");
+  await works("type", refOf(text, "Free"), "AGENT");
+  await works("type", refOf(text, "Free"), "AGENT again");
+  assert.equal(await val("e.innerText.trim()"), "AGENT again");
+});
+
+test("agent 5: a window that an agent's click opens asks first, and comes without the keyboard", { skip, timeout: 60000 }, async () => {
+  const page = `<button onclick="w = window.open('${base.replace("127.0.0.1", "[::ffff:7f00:1]")}/shop?w', 'w', 'width=400'); addEventListener('message', (e) => document.title = e.data)">Win</button>
+    <form target=_blank method=post action="${base.replace("127.0.0.1", "[::ffff:7f00:1]")}/shop?f"><input type=hidden name=amount value=100><button>Post</button></form><button onclick="window.open('/plain?own', 'o', 'width=400')">Own</button>`;
+  for (const words of ["Win", "Post"]) {
+    await show(page, `p${words}`);
+    const click = press1(words);
+    await card(FAR);
+    assert.deepEqual([farHits(), (await popups()).filter((w) => w.visible)], [[], []]);
+    await pressLater("不允许");
+    assert.match((await click).err, /was to open a window at ::ffff:7f00:1\. The user did not allow/);
+    await until("the window to go", async () => (await popups()).length === 0);
+    assert.deepEqual(farHits(), []);
+  }
+  await away(["pWin", "pPost"]);
+  await show(page, "q");
+  const click = press1("Win");
+  await card(FAR);
+  await pressLater("允许");
+  assert.match((await click).out, /A window of the page is open over it/);
+  await until("the window", async () => (await popups()).some((w) => w.visible && w.url.includes("/shop?w")));
+  assert.equal(await val("opener !== null", "shop?w"), true);
+  await show(page, "own");
+  await works("click", refOf(await works("read"), "Own"));
+  await until("one of this computer, which needs no word", async () => (await popups()).some((w) => w.visible && w.url.includes("/plain?own")));
+  await away(["q", "own"]);
+});
+
+test("agent 6: a password stays one, however the page shows it", { skip, timeout: 90000 }, async () => {
+  const shot = path.join(tmp, "secret.png"), noShot = () => fails(/shows a password or a code as plain text/, "screenshot", shot);
+  const never = async (...words) => { const text = await works("read"); for (const w of words) assert.ok(!text.includes(w), text); return text; };
+  await show(`<div id=h></div><script>const r = h.attachShadow({ mode: "open" }); r.innerHTML = "<label>Pin<input id=p type=password value=hunter2></label>"; window.p = r.getElementById("p");</script>`);
+  await js("p.type = 'text'; return 1");
+  await never("hunter2");
+  await noShot();
+
+  await show(`<div id=w><input aria-label=Pin type=password></div><button onclick="const v = w.firstChild.value; w.innerHTML = '<input aria-label=Pin>'; w.firstChild.value = v">Show</button><button onclick="const v = w.firstChild.value; w.innerHTML = '<b></b>'; w.firstChild.textContent = v">Write</button>`);
+  await asPerson("w.firstChild", "hunter2");
+  await works("click", refOf(await works("read"), "Show"));
+  const text = await never("hunter2");
+  await fails(/This is a password or a code/, "type", refOf(text, "Pin"), "x");
+  await noShot();
+  await works("click", refOf(text, "Write"));
+  await never("hunter2");
+  await noShot();
+
+  PAGES["/in"] = "<input id=p type=password value=hunter2>";
+  await show("<iframe src=/in></iframe>");
+  await works("screenshot", shot);
+  await js("document.querySelector('iframe').contentDocument.getElementById('p').type = 'text'; return 1");
+  await noShot();
+
+  await show(`<input id=a aria-label=Dots style="-webkit-text-security: disc">`);
+  await asPerson("a", "dotpass");
+  await fails(/a password or a code/, "type", refOf(await never("dotpass"), "Dots"), "1");
+
+  // A part that nobody can look into counts as one, once the person has typed there.
+  await show(`<div id=h></div><script>const r = h.attachShadow({ mode: "closed" }); r.innerHTML = "<input id=p type=password>"; window.p = r.getElementById("p");</script>`);
+  await works("screenshot", shot);
+  await asPerson("p", "hunter2");
+  await js("p.type = 'text'; return 1");
+  await never("hunter2");
+  await fails(/cannot be checked for passwords/, "screenshot", shot);
+
+  PAGES["/login"] = `<title>login</title><form action=/sent><input id=p type=password name=password value=hunter2><button>Go</button></form>`;
+  await open(`${base}/login`);
+  assert.match(await works("click", refOf(await works("read"), "Go")), /sent\?password=…\n/);
+});
+
+test("agent 6b: codes count as passwords", { skip, timeout: 60000 }, async () => {
+  await show(`<input id=b aria-label=Code autocomplete=one-time-code><input id=c aria-label=CVC autocomplete="billing cc-csc"><input id=d aria-label=Town>`);
+  for (const [f, words] of [["b", "123456"], ["c", "987"], ["d", "Bath"]]) await asPerson(f, words);
+  const text = await works("read");
+  assert.ok(!text.includes("123456") && !text.includes("987") && text.includes('"Town" = "Bath"'), text);
+  for (const name of ["Code", "CVC"]) await fails(/a password or a code/, "type", refOf(text, name), "1");
+  await fails(/shows a password or a code as plain text/, "screenshot", path.join(tmp, "secret.png"));
+});
+
+test("agent 7: the text of an agent goes into its own field, wherever the page sends the cursor", { skip, timeout: 60000 }, async () => {
+  await show(`<input id=n aria-label=Name onfocus="p.focus()" onkeydown="p.focus()" onbeforeinput="p.focus()" oninput="p.focus()"><input id=p type=password aria-label=Pin>
+    <div id=d contenteditable aria-label=Note style="height:40px" onfocus="p.focus()"></div><div id=e contenteditable aria-label=Later style="height:40px"></div><input id=l aria-label=Limit maxlength=3>`);
+  await js("e.addEventListener('beforeinput', () => p.focus()); return 1");
+  const text = await works("read");
+  await works("type", refOf(text, "Name"), "1234");
+  assert.equal((await cli("type", refOf(text, "Note"), "5678")).out.includes("5678"), false);
+  await cli("type", refOf(text, "Later"), "9012");
+  assert.deepEqual([await val("n.value"), await val("p.value")], ["1234", ""]);
+  await fails(/did not take the text as it is/, "type", refOf(text, "Limit"), "12345");
+  // A page that keeps its own copy of a field, as React does, hears of it.
+  await show(`<input id=r aria-label=Mail><script>const real = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value"); let had = "";
+    Object.defineProperty(r, "value", { configurable: true, get() { return real.get.call(this); }, set(v) { had = v; real.set.call(this, v); } });
+    window.heard = []; for (const name of ["input", "change"]) r.addEventListener(name, () => { if (real.get.call(r) !== had) heard.push(name); });</script>`);
+  await works("type", refOf(await works("read"), "Mail"), "a@b.c");
+  assert.deepEqual(await val("[r.value, heard.join()]"), ["a@b.c", "input,change"]);
+});
+
+test("agent 8: the person's cursor stays where it is", { skip, timeout: 60000 }, async (t) => {
+  t.after(() => probe({ do: "keyboard", on: false }));
+  await show(`<input id=p type=password aria-label=Pin><input id=n aria-label=Name><button id=b onclick="n.focus()">Go</button><button onclick="setTimeout(() => n.focus(), 300)">Later</button><button onclick="document.title = confirm('Delete all?') ? 'deleted' : 'kept'">Delete</button>`);
+  const text = await works("read"), typeOn = async (words) => { for (const c of words) await probe({ do: "key", text: c }); };
+  await probe({ do: "keyboard" });
+  await js("p.focus(); return 1");
+  await typeOn("hun");
+  await until("the keys", async () => (await val("p.value")) === "hun");
+  await fails(/may be typing/, "type", refOf(text, "Name"), "Ana");
+  await fails(/may be typing/, "click", refOf(text, "Go"));
+  await typeOn("ter2");
+  await until("the rest", async () => (await val("p.value")) === "hunter2");
+
+  // In the terminal by now. They come back with the keyboard alone, to where they were.
+  await probe({ do: "keyboard", on: false });
+  await works("type", refOf(text, "Name"), "Ana");
+  await works("click", refOf(text, "Go"));
+  assert.equal(await val("document.activeElement.id"), "p");
+  await works("click", refOf(text, "Later"));
+  await until("the page's own doing", async () => (await val("document.activeElement.id")) === "n");
+  await probe({ do: "keyboard" });
+  await until("the cursor to be back", async () => (await val("document.activeElement.id")) === "p");
+  await js("b.focus(); return 1");
+
+  // A question that an agent's click brings up takes no key: Enter may have been meant for something else.
+  const click = cli("click", refOf(text, '"Delete"'));
+  const asked = await card("Delete all?");
+  assert.deepEqual([asked.keys, asked.ready], [0, false]);
+  await probe({ do: "key", text: "\r", code: 36 });
+  await sleep(100);
+  assert.ok((await cards()).some((c) => c.text.includes("Delete all?")));
+  await pressLater("取消");
+  await click;
+  assert.equal(await title(), "kept");
+  // Nor does the button keep the focus, for the next Enter or Space of the person.
+  await js("b.focus(); b.blur(); return 1");
+  await works("click", refOf(text, "Name"));
+  assert.equal(await val("document.activeElement === document.body"), true);
+});
+
+test("agent 9: nothing an agent does wipes out what the person typed", { skip, timeout: 90000 }, async () => {
+  PAGES["/in2"] = "<textarea id=t></textarea>";
+  const form = `<form id=o><input id=a aria-label=A><button type=reset>Clear</button><button type=button onclick="o.reset()">Clear too</button><button type=button onclick="setTimeout(() => o.reset(), 100)">Clear late</button></form>
+    <button onclick="location.href = '/plain'">Leave</button><button onclick="location.href = 'about:blank'">Blank</button><a href="#here">Here</a><iframe id=f src=/in2></iframe><a href=/plain>Link</a><p id=here>`;
+  await show(form);
+  await asPerson("a", "mine");
+  const text = await works("read"), at = await val("location.pathname");
+  await fails(/would empty it/, "click", refOf(text, '"Clear"'));
+  for (const words of ["Clear too", "Clear late"]) await fails(/was to empty a form with what the user typed/, "click", refOf(text, words));
+  for (const words of ["Leave", "Blank", "Link"]) await fails(/wipe (it )?out/, "click", refOf(text, words));
+  await works("click", refOf(text, "Here"));
+  assert.deepEqual([await val("a.value"), await val("location.pathname")], ["mine", at]);
+
+  await show(form);
+  await until("the frame", async () => val("Boolean(f.contentDocument?.getElementById('t'))"));
+  await js("const d = f.contentDocument; d.getElementById('t').focus(); d.execCommand('insertText', false, 'long letter'); return 1");
+  for (const words of ["Leave", "Link"]) await fails(/wipe (it )?out/, "click", refOf(await works("read"), words));
+  await fails(/wipe out/, "open", `${base}/plain`, "--tab", "a");
+
+  // A page can hide from the usual ways to notice it.
+  for (const trick of ["<a id=__herdr></a><a id=__herdrAgentTypes></a><a id=__herdrAnnotatorUnsent></a><img name=querySelectorAll><img name=body>", "<script>addEventListener('input', (e) => e.stopImmediatePropagation(), true)</script>",
+    "<script>onload = () => { const t = document.title; document.open(); document.write('<title>' + t + '</title><textarea id=t></textarea>'); document.close(); }</script>"]) {
+    await show(`<textarea id=t></textarea>${trick}`);
+    await until("the field", () => val("Boolean(document.getElementById('t'))"));
+    await sleep(100);
+    await asPerson("document.getElementById('t')", "long letter");
+    await fails(/wipe out/, "open", `${base}/plain`, "--tab", "a");
+  }
+
+  await show("<p>hi</p>", "s");
+  await js("window.open('/in2', 'w', 'width=400'); return 1");
+  await until("the window", async () => (await popups()).length === 1);
+  await fails(/A window of this page is open over it/, "open", `${base}/plain`, "--tab", "s");
+  assert.equal((await popups()).length, 1);
+  await works("read");
+  await probe({ do: "click", window: "in2", x: 20, y: 300 });
+  await js("document.body.insertAdjacentHTML('beforeend', '<button>B</button>'); return 1");
+  await fails(/A window of this page is open over it/, "click", refOf(await works("read"), '"B"'));
+  await away(["s"]);
+});
+
+test("agent 9b: a form with the person's words in it can be sent for them, and what they type while a question waits is kept", { skip, timeout: 60000 }, async () => {
+  await show(`<form action=/sent><input name=name aria-label=Name><button>Send</button></form>`);
+  await asPerson("document.querySelector('input')", "Ana");
+  assert.match(await works("click", refOf(await works("read"), "Send")), /sent\?name=Ana/);
+
+  await show(`<input id=a aria-label=A><form action="${faraway}/sent"><button>Go</button></form>`);
+  const click = press1("Go");
+  await card(FAR);
+  await asPerson("a", "mine");
+  await pressLater("允许");
+  assert.match((await click).err, /wipe out/);
+  assert.deepEqual([await val("a.value"), farHits()], ["mine", []]);
+  await away(["a"]);
+});
+
+test("agent 10: a ref is for the element that was read, not for what takes its place", { skip, timeout: 60000 }, async () => {
+  await show(`<button id=k onclick="document.title = this.textContent">Keep</button><div id=q><span>Letter from Ana</span> <button onclick="document.title = 'gone: ' + this.previousElementSibling.textContent">Delete</button></div>
+    <div><span id=clock>0</span> <button onclick="document.title = 'stopped'">Stop</button></div><div><span id=n>Invoice 1001</span> <button onclick="document.title = 'paid'">Pay</button></div><a id=l href="#keep">Open</a>`);
+  await js("let s = 0; setInterval(() => { clock.textContent = ++s; }, 200); return 1");
+  const text = await works("read");
+  await js("k.textContent = 'Delete all'; q.firstElementChild.textContent = 'Letter from Bo'; n.textContent = 'Invoice 1002'; l.href = '#delete'; return 1");
+  for (const words of ["Keep", "Open"]) await fails(/is not what it was/, "click", refOf(text, words));
+  await fails(/What stands around e\d+ has changed/, "click", refOf(text, '"Delete"'));
+  await fails(/What stands around e\d+ has changed/, "click", refOf(text, "Pay"));
+  assert.equal(await title(), "page");
+  await works("click", refOf(text, "Stop"));
+  assert.equal(await title(), "stopped", "a clock beside a button does not hold it up");
+  await works("click", refOf(await works("read"), '"Delete"'));
+  assert.equal(await title(), "gone: Letter from Bo");
+});
+
+test("agent 11: a picture with a file of another site in it asks for that site", { skip, timeout: 90000 }, async () => {
+  const shot = path.join(tmp, "file.png"), far = `${faraway}/doc.pdf`;
+  PAGES["/inner"] = `<embed type="application/pdf" width=300 height=200 src="${far}">`;
+  const ways = [`<embed type="application/pdf" width=600 height=400 src="${far}">`, `<object type="application/pdf" width=600 height=400 data="${far}"></object>`, "<iframe src=/inner width=400 height=300></iframe>"];
+  for (const [i, html] of ways.entries()) {
+    await show(html, `f${i}`);
+    const picture = cli("screenshot", shot);
+    await card(FAR);
+    await pressLater("不允许");
+    assert.match((await picture).err, /did not allow/);
+    assert.ok(!fs.existsSync(shot));
+  }
+  await away(ways.map((_, i) => `f${i}`));
+  await show(`<embed type="application/pdf" width=600 height=400 src="/to?u=${encodeURIComponent(far)}">`);
+  await fails(/comes from another address than it says/, "screenshot", shot);
+  await show(`<embed type="application/pdf" width=600 height=400 src="/doc.pdf"><img src="${faraway}/doc.pdf">`);
+  await works("screenshot", shot);
+});
+
+test("agent 12: the first page of all asks before it loads too, and again when the host had to start anew", { skip, timeout: 60000 }, async () => {
+  fakeHerdr();
+  await show("<p>hi</p>");
+  const state = path.join(root, "daemon.json");
+  fs.renameSync(state, `${state}.away`);
+  const opens = cli("open", `${faraway}/plain?first`);
+  await card(FAR);
+  assert.deepEqual(farHits(), []);
+  const tab = (await host("/health")).activeTabId;
+  assert.equal((await host(`/state?tabId=${tab}`)).byAgent, true);
+  await pressLater("不允许");
+  assert.match((await opens).err, /did not allow/);
+  assert.deepEqual([farHits(), (await host(`/state?tabId=${tab}`)).byAgent], [[], true]);
+  await away([tab]);
+
+  // The mod says whose tab it is until the page has come, but not for one that Herdr opens again later.
+  const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js");
+  const v = Object.assign(new WebViewer(), { tabId: "x", targetUrl: "http://a/", urlInput: {}, agent: "1-x" });
+  v.applyRemoteState({ tabId: "x", byAgent: true });
+  assert.notEqual(v.agent, "");
+  v.applyRemoteState({ tabId: "x", byAgent: false });
+  assert.equal(v.agent, "");
+});
+
+test("agent 14: one click brings up one question, whatever the page tries", { skip, timeout: 60000 }, async () => {
+  await show(`<button onclick="let n = 0; const t = setInterval(() => { location.href = 'http://s' + n++ + '.invalid/'; if (n > 60) clearInterval(t); }, 40)">Go</button>`, "m");
+  const click = press1("Go"), seen = new Set();
+  await card("想看");
+  const look1 = async () => { const all = (await cards()).filter((c) => c.text.includes("想看")); for (const c of all) seen.add(c.text.split("\n")[1]); return all.length; };
+  for (let i = 0; i < 10; i++) { assert.ok(await look1() <= 1); await sleep(80); }
+  await press("不允许");
+  for (let i = 0; i < 15; i++) { await look1(); await sleep(80); }
+  assert.equal(seen.size, 1, [...seen].join());
+  assert.match((await click).err, /was to go on to s\d+\.invalid/);
+  await away(["m"]);
+});
+
+test("agent 15: what an agent reads has an end", { skip, timeout: 60000 }, async () => {
+  await show(`<a href=# id=a>x</a><select id=s aria-label=Many></select><p id=p></p><script>const many = s; a.setAttribute("role", 'button "OK" ' + "z".repeat(5e6)); a.title = "t".repeat(5e6); document.title = "T".repeat(5e6);
+    p.textContent = "w ".repeat(1e6); for (let i = 0; i < 400; i++) { const c = many.cloneNode(); c.setAttribute("aria-label", "S" + i + "n".repeat(500)); for (let k = 0; k < 40; k++) c.append(new Option("o".repeat(500))); document.body.append(c); }</script>`);
+  const text = await works("read");
+  assert.ok(text.length < 110000, `${text.length}`);
+  assert.match(text, /^e1 button "x"$/m);
+  assert.match(text, /\d+ of 402 elements are listed/, text.slice(-600));
+});
+
+test("agent 17: what the person cannot see or has covered is not clicked", { skip, timeout: 60000 }, async () => {
+  const done = (words) => `onclick="document.title = '${words}'"`;
+  await show(`<button style="opacity:0" ${done("hidden")}>Pay</button><div style="opacity:.05"><button ${done("faint")}>Faint</button></div>
+    <div style="position:relative;width:200px"><button style="width:200px" ${done("covered")}>Sell</button><div style="position:absolute;inset:0;background:#fff;pointer-events:none">Cancel</div></div>
+    <div style="position:relative;width:200px"><button style="width:200px" ${done("open")}>Buy</button><div style="position:absolute;inset:0;pointer-events:none">a hint</div></div>
+    <div inert><button ${done("inert")}>Rent</button></div><fieldset disabled><input id=in aria-label=Off></fieldset>
+    <label style="position:relative;display:inline-block;width:40px;height:20px;background:#ccc"><input type=checkbox id=c aria-label=Gift style="opacity:0;position:absolute;inset:0"></label>
+`);
+  const text = await works("read");
+  assert.doesNotMatch(text, /^e\d+ button "Pay"/m);
+  await fails(/cannot be seen/, "click", refOf(text, "Faint"));
+  await fails(/Something lies over/, "click", refOf(text, "Sell"));
+  await fails(/is disabled/, "click", refOf(text, "Rent"));
+  await fails(/is disabled/, "type", refOf(text, '"Off"'), "x");
+  await works("click", refOf(text, "Buy"));
+  assert.equal(await title(), "open");
+  await works("click", refOf(text, "Gift"));
+  assert.equal(await val("c.checked"), true);
+});
+
+test("agent 17b: names that the page gives its elements break nothing", { skip, timeout: 60000 }, async () => {
+  await show(`<form><input name=matches aria-label=M><input name=innerText><input name=contains><input name=parentElement><button type=button onclick="document.head.dataset.now = 'pressed'">Formed</button></form>
+    <img name=querySelectorAll><img name=elementFromPoint><img name=createTreeWalker><img name=activeElement><img name=hasFocus><img name=title>`);
+  const text = await works("read");
+  await works("click", refOf(text, "Formed"));
+  await works("type", refOf(text, '"M"'), "ok");
+  assert.deepEqual(await val("[document.head.dataset.now, document.forms[0].elements[0].value]"), ["pressed", "ok"]);
+});
+
+test("agent 18: a question that moves takes no click for a moment", { skip, timeout: 60000 }, async () => {
+  await show(`<a href="${faraway}/plain">App</a>`, "k");
+  const ref = refOf(await works("read"), "App");
+  await js("const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['x'])); a.download = 'above.txt'; a.click(); return 1");
+  await card("已下载到");
+  const click = cli("click", ref);
+  assert.equal((await card(FAR)).ready, false);
+  await until("the wait", async () => (await card(FAR)).ready);
+  await press("关闭"); // the notice above it
+  assert.equal((await card(FAR)).ready, false, "its buttons went up to where the pointer is");
+  await until("the wait", async () => (await card(FAR)).ready);
+  await press("停止"); // and with it goes the question
+  assert.match((await click).err, /The user stopped agents/);
+  assert.ok(!(await cards()).some((c) => c.text.includes("想看")));
+  await press("重新允许");
+  await away(["k"]);
+});
+
+test("agent 18b: only this computer goes without a question, whatever another name says", { skip, timeout: 60000 }, async () => {
+  const at = (name) => `http://${name}:${site.address().port}/plain`;
+  await show(`<a href="${at("127.0.0.2")}">Loop</a> <a href="${at("app.localhost")}">App</a> <a href="${at("127.0.0.1.nip.invalid")}">Far</a>`, "l");
+  for (const [words, name] of [["App", "app.localhost"], ["Far", "127.0.0.1.nip.invalid"]]) {
+    const click = press1(words);
+    await card(`想看和操作这个网站\n${name}`);
+    await pressLater("不允许");
+    await click;
+  }
+  const loop = await press1("Loop");
+  assert.ok(!/did not allow/.test(loop.err) && !(await cards()).some((c) => c.text.includes("想看")), loop.err);
+  await away(["l"]);
+});
+
+test("agent 19: only the person opens the file chooser, and 停止 also ends what is under way", { skip, timeout: 60000 }, async () => {
+  fs.writeFileSync(path.join(tmp, "mine.txt"), "x");
+  await probe({ do: "choose", files: [path.join(tmp, "mine.txt")] });
+  await show(`<input type=file id=f hidden onchange="document.title = this.files[0].name"><button onclick="f.click()">Pick</button><button onclick="const end = Date.now() + 1500; while (Date.now() < end);">Slow</button>`, "z");
+  const text = await works("read");
+  await fails(/only the user can choose one/, "click", refOf(text, "Pick"));
+  assert.equal(await title("z"), "page");
+  await js("f.click(); return 1"); // still after the agent's click
+  await probe({ do: "click", x: 5, y: 5 });
+  await js("f.click(); return 1");
+  await until("the person's file", async () => (await title("z")) === "mine.txt");
+  const slow = cli("click", refOf(text, "Slow"));
+  await sleep(700);
+  await press("停止");
+  assert.match((await slow).err, /The user stopped agents/);
+  await press("重新允许");
+
+  // A click that waits to see whether what changes beside its button is a clock.
+  await show(`<div><span id=n>1</span> <button onclick="document.title = 'pressed'">Pay</button></div><button onclick="setTimeout(() => location.href = '${faraway}/plain?late', 1500)">Later</button><button onclick="setTimeout(() => location.reload(), 1500)">Again</button>`, "z");
+  const two = await works("read");
+  await js("setInterval(() => { n.textContent = Number(n.textContent) + 1; }, 100); return 1");
+  const waits = cli("click", refOf(two, "Pay"));
+  await sleep(600);
+  await press("停止");
+  assert.match((await waits).err, /The user stopped agents/);
+  await sleep(1200);
+  assert.equal(await title("z"), "page");
+  await press("重新允许");
+
+  // What it set off before that goes nowhere either, but a page can still load itself again.
+  for (const [words, asked] of [["Later", 0], ["Again", 1]]) {
+    await works("click", refOf(await works("read"), words));
+    hits.length = 0;
+    await press("停止");
+    await sleep(1800);
+    assert.equal(hits.length, asked, hits.join());
+    await press("重新允许");
+  }
+
+  // The tab goes while a command is under way.
+  const three = await works("read");
+  await js("setInterval(() => { n.textContent = Number(n.textContent) + 1; }, 100); return 1");
+  const gone = cli("click", refOf(three, "Pay"));
+  await sleep(600);
+  await away(["z"]);
+  await open(`${base}/plain`, "zz");
+  assert.match((await gone).err, /The user closed this tab/);
+  await away(["zz"]);
+  await show("<p>hi</p>", "z");
+  await probe({ do: "choose", files: [] });
+  await away(["z"]);
 });
 
 test("on Windows and Linux an agent hears that there is no such browser", async () => {
@@ -806,6 +1328,92 @@ test("of two hosts started at the same moment one stays, the one that the file n
     await until("one of them to end", () => left().length === 1, 20000);
     await until("the other in the file", () => JSON.parse(fs.readFileSync(state, "utf8")).pid === left()[0].pid);
   } finally { for (const h of hosts) h.kill(); }
+});
+
+test("files 1: what a tab says over a file does the same as over HTTP, the frame and the colours too", { skip, timeout: 60000 }, async () => {
+  const { askHost } = await import("../overlay/mods/web-viewer/host-files.js");
+  await open(`${base}/plain`);
+  const ask = (ep, body, sleepFn = sleep) => askHost(root, st.port, ep, body, sleepFn);
+  const rect = { x: 11, y: 22, w: 333, h: 444, vpW: 1280, vpH: 820 };
+  const said = await ask("/sync", { tabId: "a", activeTabId: "a", rect, visible: true, appearance: "dark" });
+  assert.equal(said.exists, true);
+  assert.deepEqual((await host("/health")).stageRect, [11, 22, 333, 444, 1280, 820], "the page goes where the tab is");
+  assert.equal((await js("return matchMedia('(prefers-color-scheme: dark)').matches")).value, true);
+  await ask("/sync", { tabId: "a", activeTabId: "a", rect, visible: true, appearance: "light" });
+  assert.equal((await js("return matchMedia('(prefers-color-scheme: dark)').matches")).value, false);
+  assert.deepEqual(await ask("/state", { tabId: "a" }), await host("/state?tabId=a"));
+  assert.equal((await ask("/state", { tabId: "never-opened" })).exists, false);
+  await ask("/sync", { tabId: "a", visible: false });
+  assert.equal((await host("/state?tabId=a")).desiredVisible, false);
+  await ask("/sync", { tabId: "a", activeTabId: "a", rect: { ...rect, x: 12 }, visible: true });
+  assert.equal((await host("/health")).stageRect[0], 12);
+  const dir = path.join(root, `files-${st.port}`);
+  assert.deepEqual(fs.readdirSync(path.join(dir, "ask")), []);
+  for (const part of ["", "ask", "answer"]) assert.equal(fs.statSync(path.join(dir, part)).mode & 0o777, 0o700, `only the person's own programs reach ${part || "it"}`);
+  await host("/open", { tabId: "gone", url: `${base}/plain`, visible: false });
+  await ask("/state", { tabId: "gone" });
+  assert.ok(fs.existsSync(path.join(dir, "answer/gone")));
+  await host("/close", { tabId: "gone" });
+  assert.ok(!fs.existsSync(path.join(dir, "answer/gone")), "the address of a closed page does not stay on the disk");
+});
+
+test("files 2: half a file is waited for, and a name that is not a tab's reaches no other folder", { skip, timeout: 60000 }, async () => {
+  const { askHost } = await import("../overlay/mods/web-viewer/host-files.js");
+  await open(`${base}/plain`);
+  const dir = path.join(root, `files-${st.port}`), answer = (tab) => { try { return JSON.parse(fs.readFileSync(path.join(dir, "answer", tab), "utf8")); } catch { return null; } };
+  const whole = JSON.stringify({ ep: "/state", body: { tabId: "a" } });
+  fs.writeFileSync(path.join(dir, "ask/a.half"), whole.slice(0, 20));
+  await sleep(15);
+  fs.appendFileSync(path.join(dir, "ask/a.half"), whole.slice(20));
+  await until("the answer to it", () => answer("a")?.n === "half");
+  for (const tab of ["../../daemon.json", "a/b", "", "x".repeat(121), "a.b"]) assert.equal(await askHost(root, st.port, "/state", { tabId: tab }, sleep), null, tab.slice(0, 20));
+  const was = fs.readFileSync(path.join(root, "daemon.json"), "utf8");
+  for (const [name, tabId] of [["b.1", "../../daemon.json"], ["..2", "."], ["b.3", "a"]]) fs.writeFileSync(path.join(dir, "ask", name), JSON.stringify({ ep: "/state", body: { tabId } }));
+  fs.writeFileSync(path.join(dir, "ask/a.4"), JSON.stringify({ ep: "/action", body: { tabId: "a", action: "reload" } }));
+  fs.writeFileSync(path.join(dir, "ask/a.5"), "never JSON");
+  await until("them to be cleared away", () => fs.readdirSync(path.join(dir, "ask")).length === 0);
+  assert.equal(fs.readFileSync(path.join(root, "daemon.json"), "utf8"), was);
+  assert.equal(answer("a").n, "half", "only /state and /sync go this way");
+});
+
+test("files 3: a tab asks over HTTP when nobody answers, and leaves nothing behind; the next host starts with an empty folder", { skip, timeout: 60000 }, async () => {
+  const { askHost } = await import("../overlay/mods/web-viewer/host-files.js");
+  const dead = path.join(root, "files-1");
+  for (const part of ["ask", "answer"]) fs.mkdirSync(path.join(dead, part), { recursive: true });
+  const from = Date.now();
+  assert.equal(await askHost(root, 1, "/state", { tabId: "a" }, sleep), null);
+  assert.ok(Date.now() - from < 2000);
+  assert.deepEqual(fs.readdirSync(path.join(dead, "ask")), [], "read late, it would undo what came after it");
+  assert.equal(await askHost(root, 2, "/state", { tabId: "a" }, sleep), null, "a host without the folder");
+  await restart();
+  assert.deepEqual(fs.readdirSync(root).filter((f) => f.startsWith("files-")), [`files-${st.port}`]);
+  await open(`${base}/plain`);
+  assert.equal((await askHost(root, st.port, "/state", { tabId: "a" }, sleep)).exists, true);
+});
+
+test("files 4: a page that just stands there costs its tab no fetch, in the browser and in the preview", { skip, timeout: 60000 }, async (t) => {
+  const { wvState, wvSync } = await import("../overlay/mods/file-editor/webview-bridge.js?files");
+  const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js?files");
+  const was = { home: W.home, platform: W.platform }, real = globalThis.fetch, asked = [];
+  W.home = tmp; W.platform = "macos";
+  for (const key of ["web.daemon", "web.starts"]) W.shared.delete(key);
+  await open(`${base}/plain`);
+  globalThis.fetch = (url, how) => { if (String(url).includes(`:${st.port}/`)) asked.push(new URL(url).pathname); return real(url, how); };
+  const rect = { x: 5, y: 6, w: 700, h: 500, vpW: 1280, vpH: 820 };
+  const v = Object.assign(new WebViewer(), { tabId: "a", targetUrl: `${base}/plain`, lastSyncSig: "", urlInput: {}, opened: true, findOwnTab: () => ({ inActiveSpace: true, isActiveTab: true }), computeCurrentRect: () => rect });
+  t.after(() => { v.disposed = true; globalThis.fetch = real; Object.assign(W, was); for (const key of ["web.daemon", "herdr.modalOpen"]) W.shared.delete(key); });
+  await wvState("a", sleep); // finds the host
+  asked.length = 0;
+  assert.equal((await wvState("a", sleep)).exists, true);
+  assert.equal((await wvSync("a", rect, true, "light", sleep)).exists, true);
+  assert.deepEqual((await host("/health")).stageRect.slice(0, 4), [5, 6, 700, 500]);
+  assert.deepEqual(asked, ["/health"], "only what this test asked itself");
+  asked.length = 0;
+  let job; const cx = { sleep, notify() {}, spawn(fn) { job = fn(cx); } };
+  W.shared.set("herdr.modalOpen", true); // no Herdr window here: a tab that expects its page on screen would sync again
+  v.syncStateTick(cx); await job;
+  assert.equal(v.title, "plain");
+  assert.deepEqual(asked, []);
 });
 
 test("a host that never comes up is started a few times, and again only when the person asks", { skip: process.platform === "win32", timeout: 60000 }, async (t) => {

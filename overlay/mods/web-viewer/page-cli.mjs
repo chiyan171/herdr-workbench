@@ -16,9 +16,10 @@ const USAGE = `usage: node page-cli.mjs <command> [--tab <id>]
   type <ref> <text>          instead of what the field holds; for a select one of its options
 Without --tab it is the page on the screen.`;
 const NO_PAGE = "No web page is open in Herdr. Open one: node page-cli.mjs open <address or file>";
-const HOST_VERSION = 6; // DAEMON_VERSION in native/herdr-webview.swift
+const HOST_VERSION = 8; // DAEMON_VERSION in native/herdr-webview.swift
 const APP_HOME = process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config/herdr-app");
 const STATE = path.join(APP_HOME, "data/web-viewer/daemon.json");
+const STOPPED = path.join(APP_HOME, "data/web-viewer/agents-stopped"); // the host's, there while the user has agents stopped
 
 async function readHost() {
   try {
@@ -58,7 +59,7 @@ export function framed(words, mark = crypto.randomBytes(6).toString("hex")) {
 
 const where = (a) => [`address: ${a.url}`, `title: ${a.title}`];
 export function pageText(a) {
-  const controls = a.elements.map((e) => `${e.ref} ${e.kind} ${JSON.stringify(e.name)}${e.secret ? " (a password: never read or filled)" : e.holds ? ` = ${JSON.stringify(e.holds)}` : ""}${e.options ? ` of ${JSON.stringify(e.options)}` : ""}${e.disabled ? " (disabled)" : ""}`);
+  const controls = a.elements.map((e) => `${e.ref} ${e.kind} ${JSON.stringify(e.name)}${e.secret ? " (a password or a code: never read or filled)" : e.holds ? ` = ${JSON.stringify(e.holds)}` : ""}${e.options ? ` of ${JSON.stringify(e.options)}` : ""}${e.disabled ? " (disabled)" : ""}`);
   return [...where(a), "", a.text, "", "elements:", ...controls];
 }
 
@@ -79,21 +80,21 @@ export async function run(args, { platform = process.platform, tool = promisify(
 
   if (what === "open") {
     const to = target(first);
-    let st = await readHost();
+    let st = await readHost(), a;
     if (!st && tab) throw new Error(NO_PAGE);
-    // The host waits for the tab, so that it asks the user before the page loads.
-    let opened = st && ask(st, { ...body, ...to });
-    opened?.catch(() => {}); // the tab may fail first
+    // Asked first: while the user has agents stopped, no tab is made.
+    if (st) a = await ask(st, { ...body, ...to });
+    else if (fs.existsSync(STOPPED)) throw new Error(fs.readFileSync(STOPPED, "utf8"));
     if (!tab) {
-      const props = JSON.stringify(to), name = to.file ? path.basename(to.file) : new URL(to.url).host;
-      const made = tool("herdr-app", ["do", "tab.new", "--name", name, "--mod", "web-viewer", "--props", props], { timeout: 20000 })
+      // By its ticket the host knows the tab as an agent's, and asks the user before the page loads.
+      const ticket = `${Date.now()}-${crypto.randomUUID()}`, name = to.file ? path.basename(to.file) : new URL(to.url).host;
+      await tool("herdr-app", ["do", "tab.new", "--name", name, "--mod", "web-viewer", "--props", JSON.stringify({ ...to, agent: ticket })], { timeout: 20000 })
         .catch((e) => { throw new Error(`Herdr did not open the tab: ${String(e.stderr || e.message).trim()}`); });
-      await (opened ? Promise.race([opened, made]) : made);
+      // The first page since the computer started: the tab starts the host, and after an update builds it.
+      for (const end = Date.now() + 100000; !(st = await readHost()) && Date.now() < end;) await new Promise((r) => setTimeout(r, 300));
+      if (!st) throw new Error("The built-in browser did not start. Ask the user to look at the new tab.");
+      a = await ask(st, { do: "opened", ticket });
     }
-    // The first page since the computer started: the tab starts the host, and after an update builds it.
-    for (const end = Date.now() + 100000; !st && Date.now() < end; await new Promise((r) => setTimeout(r, 300))) st = await readHost();
-    if (!st) throw new Error("The built-in browser did not start. Ask the user to look at the new tab.");
-    const a = await (opened ?? ask(st, { ...body, ...to, made: true }));
     return `${say.open(a)}\n${a.note ? `${a.note}\n` : ""}${framed(where(a))}`;
   }
 

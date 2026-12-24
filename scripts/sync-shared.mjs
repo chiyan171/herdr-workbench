@@ -70,6 +70,11 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "host-files.js",
+    source: "overlay/mods/web-viewer/host-files.js",
+    mirrors: ["overlay/mods/file-editor/host-files.js"],
+  },
+  {
     name: "port-tunnel.js",
     source: "overlay/mods/web-viewer/port-tunnel.js",
     mirrors: [

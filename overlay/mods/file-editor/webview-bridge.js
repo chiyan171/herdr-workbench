@@ -3,11 +3,12 @@
 
 import { mkdir, readFile } from "fs/promises";
 import { appHome, exec, setShared, shared } from "herdr";
+import { askHost } from "./host-files.js";
 import { countHostStart } from "./link-router.js";
 import { shouldRetryWebViewDaemonError } from "./workspace-core.js";
 
 // As in web-viewer/main.js.
-const HOST_VERSION = 6;
+const HOST_VERSION = 8;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -171,19 +172,22 @@ export async function wvOpen(tabId, target, rect, visible, appearance = "light",
   }, { sleepFn });
 }
 
+const askByFile = (ep, body, sleepFn) => askHost(dataRoot(), (shared("web.daemon") ?? cachedDaemon)?.port, ep, body, sleepFn);
+
 export async function wvSync(tabId, rect, visible, appearance = "light", sleepFn = null) {
-  return wvRequest("POST", "/sync", {
+  const body = {
     tabId,
     ...(visible ? { activeTabId: tabId } : {}),
     rect: rect || undefined,
     visible: Boolean(visible),
     appearance,
-  }, { sleepFn, timeoutMs: 2500 });
+  };
+  return await askByFile("/sync", body, sleepFn) ?? wvRequest("POST", "/sync", body, { sleepFn, timeoutMs: 2500 });
 }
 
 export async function wvState(tabId, sleepFn = null) {
   if (!tabId) return null;
-  return wvRequest("GET", `/state?tabId=${encodeURIComponent(tabId)}`, null, { retry: false, sleepFn, timeoutMs: 2000 });
+  return await askByFile("/state", { tabId }, sleepFn) ?? wvRequest("GET", `/state?tabId=${encodeURIComponent(tabId)}`, null, { retry: false, sleepFn, timeoutMs: 2000 });
 }
 
 export async function wvAction(tabId, action, sleepFn = null) {
