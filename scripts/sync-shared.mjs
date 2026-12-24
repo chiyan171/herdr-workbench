@@ -249,7 +249,7 @@ export function syncSharedMirrors(root = REPO_ROOT) {
   return updated;
 }
 
-const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isCli = process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isCli) {
   const doSync = process.argv.includes("--sync");
   if (doSync) {

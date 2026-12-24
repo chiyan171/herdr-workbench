@@ -182,7 +182,7 @@ export async function readSessionDetail(req, homeDir = HOME) {
   return results[sessionItemKey(req)] ?? { firstPrompt: "", recentTurns: [], model: "", fileSize: 0, elapsedMs: 0 };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const raw = process.argv[2] || "[]";
   let reqs = [];
   try { reqs = JSON.parse(raw); } catch { process.exit(2); }

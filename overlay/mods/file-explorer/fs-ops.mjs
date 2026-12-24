@@ -96,7 +96,7 @@ function trashSafe(src, homeDir) {
   process.stdout.write(dst);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , op, ...args] = process.argv;
   try {
     if (op === "move") moveSafe(args[0], args[1], args[2] || "move");
