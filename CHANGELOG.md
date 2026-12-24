@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **PR 评论只跟着它写给的那个 PR**: A comment typed for one pull request or merge request stays with it, and Approve on another one never sends it. The text of a new PR stays with its branch.
 - **搜索面板在右侧栏正常打开**: Cmd+Shift+F opens Search in the right dock and it stays open.
 - **没有 rg 时 Go to File 能找到中文名文件**: Go to File lists and opens files by any name, also in very large projects.
 - **没有 rg 也能搜到中文名文件**: Search and replace find files with Chinese letters, quotes or tabs in their name.

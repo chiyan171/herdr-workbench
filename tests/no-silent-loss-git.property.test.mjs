@@ -448,6 +448,7 @@ test("NLG9: a typed pull request and a comment stay until they are sent", async 
     f.creating = false;
     f.items = [{ key: "github:7", number: 7, title: "PR", state: "open", author: "a", repo: "o/r", updatedAt: "2026-01-01T00:00:00Z" }];
     f.selectedKey = "github:7"; f.detail = { ...f.items[0], body: "", files: [], discussions: [] };
+    f.render(W.theme, ctx, true, cx); // it is on screen before it is typed in
     f.commentInput.set_value("first");
     meanwhile = () => f.commentInput.set_value("second, typed while the first was sent");
     await press("fg-send-cm-github:7");

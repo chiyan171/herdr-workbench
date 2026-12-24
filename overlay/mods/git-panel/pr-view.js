@@ -31,6 +31,25 @@ const REPO_ROW_H = 44;
 const LIST_W = 340;
 const tint = (c, aa) => { const s = String(c ?? ""); return /^#[0-9a-f]{6}$/i.test(s) ? s + aa : /^#[0-9a-f]{8}$/i.test(s) ? s.slice(0, 7) + aa : s; };
 
+// Fields whose text belongs to one thing at a time: a pull request, or the branch of a new one.
+class TextFor {
+  constructor(...fields) { this.fields = fields; this.key = ""; this.kept = new Map(); }
+  // Shows what was written for `key`, or `start`. The draw calls it: whatever changed what is
+  // shown, a button never finds the text of something else.
+  show(key, start = []) {
+    if (key === this.key) return;
+    this.kept.set(this.key, this.fields.map((f) => f.value()));
+    const text = this.kept.get(key) ?? start;
+    this.fields.forEach((f, i) => f.set_value(text[i] ?? ""));
+    this.key = key;
+  }
+  // Empties what was sent for `key`, unless something else was written there meanwhile.
+  sent(key, text) {
+    if (key === this.key) this.fields.forEach((f, i) => { if (f.value() === text[i]) f.set_value(""); });
+    else this.kept.set(key, this.kept.get(key).map((was, i) => (was === text[i] ? "" : was)));
+  }
+}
+
 export class ForgeController {
   constructor(provider) {
     this.provider = provider; // "github" | "gitlab"
@@ -106,8 +125,8 @@ export class ForgeController {
     this.createBase = InputState.new({ placeholder: "目标分支（留空使用默认分支）" });
     this.createBody = TextareaState.new({ placeholder: "描述本次改动背景、方案与验证结果…", rows: 5 });
     this.createDraft = false;
-    this.createKey = ""; // the checkout, repository and branch the form's text belongs to
-    this.createKept = new Map(); // createKey -> the text of the forms left for another one
+    this.comment = new TextFor(this.commentInput);
+    this.form = new TextFor(this.createTitle, this.createBody, this.createBase);
 
     this.searchInput.on("change", (_e, cx) => { this.query = this.searchInput.value(); this.scroll.scroll_to_item(0); cx.notify(); });
     this.repoFilterInput.on("change", (_e, cx) => { this.repoQuery = this.repoFilterInput.value(); this.repoScroll.scroll_to_item(0); cx.notify(); });
@@ -121,22 +140,20 @@ export class ForgeController {
     this.syncFolderInput.on("change", (_e, cx) => { this.refreshSyncInspect(cx); });
   }
 
-  // Empties a field whose text was sent, unless something else was written in it meanwhile.
-  sent(input, text) { if (input.value() === text) input.set_value(""); }
+  // The form's text belongs to a checkout, a repository and a branch.
+  showForm(ctx) {
+    this.form.show([ctx.on ?? "", ctx.root, this.effectiveRepo(ctx), ctx.branch ?? ""].join("\0"), [ctx.branch, "", this.cfg?.defaultBase]);
+  }
 
-  // Opens the form with the text written for this branch: a click on the list, or its reload, closes it.
+  // Opens the form: a click on the list, or its reload, closes it.
   openCreate(ctx) {
     this.creating = true;
     this.configuring = false;
-    const key = [ctx.on ?? "", ctx.root, this.effectiveRepo(ctx), ctx.branch ?? ""].join("\0");
-    const fields = [this.createTitle, this.createBody, this.createBase], now = fields.map((f) => f.value());
-    const same = key === this.createKey;
-    if (same && (now[1] || (now[0] && now[0] !== ctx.branch))) return;
-    if (!same && this.createKey) this.createKept.set(this.createKey, now);
-    const kept = same ? null : this.createKept.get(key);
-    const text = kept?.[0] || kept?.[1] ? kept : [ctx.branch || "", "", this.cfg?.defaultBase || ""];
-    fields.forEach((f, i) => f.set_value(text[i]));
-    this.createKey = key;
+    this.showForm(ctx);
+    const title = this.createTitle.value();
+    if (this.createBody.value() || (title && title !== ctx.branch)) return;
+    this.createTitle.set_value(ctx.branch || "");
+    this.createBase.set_value(this.cfg?.defaultBase || "");
   }
 
   close() {
@@ -1423,6 +1440,7 @@ export class ForgeController {
           }))
         .child(scrollLane(`fg-sync-${this.provider}`));
     } else if (this.creating) {
+      this.showForm(ctx);
       rightPane = div().flex_1().h_full().min_w(0).min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-create-${this.provider}`).absolute().inset_0().overflow_y_scroll().p(14).gap(10)
           .child(h_flex().flex_none().gap(8).items_center()
@@ -1431,13 +1449,12 @@ export class ForgeController {
             .child(div().flex_1())
             .child(actBtn(`fg-cr-cancel-${this.provider}`, "取消", () => { this.creating = false; }))
             .child(actBtn(`fg-cr-submit-${this.provider}`, this.busy || `提交 ${kindName}`, (cx) => {
+              const key = this.form.key, title = this.createTitle.value(), body = this.createBody.value(), base = this.createBase.value();
               this.runAction(ctx, `创建 ${kindName}`, async () => {
-                const title = this.createTitle.value(), body = this.createBody.value();
-                await forge.createItem(this.provider, { title, body, base: this.createBase.value(), draft: this.createDraft },
+                await forge.createItem(this.provider, { title, body, base, draft: this.createDraft },
                   { cwd: ctx.root, on: ctx.on, repo });
-                this.creating = false;
-                this.sent(this.createTitle, title);
-                this.sent(this.createBody, body);
+                if (this.form.key === key) this.creating = false;
+                this.form.sent(key, [title, body]);
               }, cx, { reloadList: true });
             }, { accent: true })))
           .child(v_flex().flex_none().gap(4)
@@ -1459,6 +1476,8 @@ export class ForgeController {
     } else {
       const it = selItem;
       const itemRepo = it.repo || repo;
+      const commentKey = `${ctx.on ?? ""}\0${it.key}`;
+      this.comment.show(commentKey);
       const itemCtx = { provider: this.provider, host: this.cfg?.host || (isGl ? "" : "github.com"), repo: itemRepo, webUrl: it.url };
       const bodyScroll = div().flex_1().w_full().min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-det-${this.provider}`).absolute().inset_0().overflow_y_scroll().track_scroll(this.detailScroll).p(12).gap(10)
@@ -1487,25 +1506,25 @@ export class ForgeController {
               .child(Textarea.new(this.commentInput).w_full().h(64).p(8).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(t.foreground))
               .child(h_flex().gap(6)
                 .child(actBtn(`fg-send-cm-${it.key}`, "发表评论", (cx) => {
-                  const text = this.commentInput.value(), curKey = it.key;
+                  const text = this.commentInput.value();
                   if (!text.trim()) return;
                   this.runAction(ctx, "发表评论", async () => {
                     await forge.commentItem(this.provider, it.number, text, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
-                    if (this.selectedKey === curKey) this.sent(this.commentInput, text);
+                    this.comment.sent(commentKey, [text]);
                   }, cx, { reloadDetail: true });
                 }, { accent: true, noNotify: true }))
                 .child(actBtn(`fg-rev-ap-${it.key}`, "✓ Approve", (cx) => {
-                  const text = this.commentInput.value(), curKey = it.key;
+                  const text = this.commentInput.value();
                   this.runAction(ctx, "Approve", async () => {
                     await forge.reviewItem(this.provider, it.number, { action: "approve", body: text }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
-                    if (this.selectedKey === curKey) this.sent(this.commentInput, text);
+                    if (!isGl) this.comment.sent(commentKey, [text]); // glab approves without a text
                   }, cx, { reloadList: true, reloadDetail: true });
                 }))
                 .when(!isGl, (x) => x.child(actBtn(`fg-rev-rc-${it.key}`, "Request Changes", (cx) => {
-                  const text = this.commentInput.value() || "Please address the feedback.", curKey = it.key;
+                  const text = this.commentInput.value() || "Please address the feedback.";
                   this.runAction(ctx, "Request Changes", async () => {
                     await forge.reviewItem(this.provider, it.number, { action: "request-changes", body: text }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
-                    if (this.selectedKey === curKey) this.sent(this.commentInput, text);
+                    this.comment.sent(commentKey, [text]);
                   }, cx, { reloadList: true, reloadDetail: true });
                 }, { danger: true }))))))
           .when(this.subTab === "files", (e) => e
