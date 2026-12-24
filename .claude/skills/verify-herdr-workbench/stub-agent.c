@@ -1,7 +1,9 @@
 // Stands in for Claude Code in the test window. Compiled, not a script, because the mods identify an agent by its
-// process name. It reports status the way agents do (OSC 7501), echoes what it is sent and works 6 s per message.
+// process name. It reports status the way agents do (OSC 7501), echoes what it is sent and works 6 s per message, or as long
+// as `work 40` says. Its input box stays while it works, and what is sent then joins the turn, as in Claude Code.
 // ctrl+c stops the work, and quits when idle. It leaves the note Claude leaves about each running process,
 // and names its session as it quits. Every event goes to $HOME/stub-agent.log.
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,7 +39,7 @@ static void state(const char *s) { printf("\033]7501;state=%s:app=claude-code\03
 static void box(void) { printf("\n────────────────────────────\n❯ "); fflush(stdout); }
 
 int main(int argc, char **argv) {
-  char line[4096], args[1024] = "";
+  char line[4096], more[4096], args[1024] = "";
   for (int i = 1; i < argc; i++) { strlcat(args, argv[i], sizeof args); strlcat(args, " ", sizeof args); }
   struct sigaction sa = { .sa_handler = on_int }; // no SA_RESTART: ctrl+c must end the read
   sigaction(SIGINT, &sa, NULL);
@@ -57,9 +59,15 @@ int main(int argc, char **argv) {
     line[strcspn(line, "\n")] = 0;
     if (!*line) { box(); continue; }
     note("got", line);
-    state("working"); printf("⏺ working on: %s\n", line); fflush(stdout);
-    for (int i = 0; i < 60 && !stop; i++) usleep(100000);
+    state("working"); printf("⏺ working on: %s\n", line); box();
+    struct pollfd in = { .fd = 0, .events = POLLIN };
+    int seconds = 6;
+    sscanf(line, "work %d", &seconds);
+    for (int i = 0; i < seconds * 10 && !stop; i++) if (poll(&in, 1, 100) == 1 && fgets(more, sizeof more, stdin)) {
+      more[strcspn(more, "\n")] = 0;
+      note("joined", more); box();
+    }
     if (stop) note("interrupted", line);
-    printf(stop ? "⏺ interrupted\n" : "⏺ done\n"); state("idle"); box();
+    printf(stop ? "\n⏺ interrupted\n" : "\n⏺ done\n"); state("idle"); box();
   }
 }

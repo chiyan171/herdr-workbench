@@ -222,6 +222,19 @@ test("Prompt Queue: text the person starts while an item is on its way is not se
   assert.deepEqual(person().got, ["queued prompt X", "queued prompt Y"]);
 });
 
+test('Prompt Queue: "send now" to an idle agent, held up because the person types, leaves the item to go out later', POSIX, async () => {
+  open();
+  W.shared["agent-orchestrator.queue-op"] = [{ kind: "pause", terminal: "t1", paused: true }, { kind: "enqueue", terminal: "t1", text: "queued prompt X" }];
+  await until(() => queued()?.items.length === 1 && queued().paused, "queued");
+  W.shared["agent-orchestrator.queue-op"] = [{ kind: "pause", terminal: "t1", paused: false }, { kind: "send-now", terminal: "t1", itemId: queued().items[0].id }];
+  const { exec } = W;
+  W.exec = (cmd, args, opts) => { if (args[0]?.endsWith("agent-send.mjs")) person({ draft: "my own words", typed: true, key: Date.now() }); return exec(cmd, args, opts); };
+  await until(() => person().typed, "it is on its way");
+  W.exec = exec;
+  await until(() => !queued().inFlight, "over", 60000 / SCALE + 12000);
+  assert.deepEqual([person().got, person().draft, queued().items.length, queued().paused], [[], "my own words", 1, false]);
+});
+
 test("Handoff: sending at once leaves text the person has not sent alone", POSIX, async () => {
   person({ draft: "half a thought", key: Date.now() - 3600_000 });
   const dialog = open({ mode: "handoff", overlay: "o1", terminal: "t9", folder: root });
@@ -258,7 +271,7 @@ test("Handoff: the folder, the branch, the machine and the new tab are those of 
   assert.deepEqual([cmd, tab.space, tab.folder], ["tab.new", "sp-a", a]);
   W.terminals = () => [agent("tb", b), agent("ta", a), agent("new", a)];
   await until(() => W.closed.includes("o1"), "the new agent is there");
-  assert.equal(W.shared["agent-orchestrator.queue-op"].at(-1).terminal, "new");
+  await until(() => W.shared["agent-orchestrator.queues-state"].byTerminal.new, "the note goes to the new agent");
 
   // A terminal on another machine: git runs there.
   W.terminals = () => [agent("tb", b), agent("box/t1", "/srv/remote")];
@@ -318,7 +331,142 @@ test("Prompt Queue: when a terminal leaves the list its prompts stay, paused, an
     await until(() => person().got.length === 3, "t2 got them", 30000);
     assert.deepEqual(person().got, ["one", "two", "three"]);
     assert.equal(state("t1"), undefined);
+    await until(() => !state("t2").inFlight, "the last one is over"); // its message would land in the next test
   } finally { Date.now = now; }
+});
+
+for (const platform of ["macos", "windows"]) {
+  test(`Prompt Queue on ${platform}: "send now" puts one item into the running turn, and never behind text the person has not sent`, POSIX, async () => {
+    W.platform = platform;
+    person({ status: "working", draft: "half a thought", key: Date.now() - 3600_000 });
+    open();
+    const dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+    W.shared["agent-orchestrator.queue-op"] = ["one", "two", "three"].map((text) => ({ kind: "enqueue", terminal: "t1", text }));
+    await until(() => queued()?.items.length === 3, "queued");
+    const texts = () => queued().items.map((x) => x.text), sendNow = (text) => drawn(dialog).click(`ao-qn-${queued().items.find((x) => x.text === text).id}`);
+    const idle = () => until(() => !queued().inFlight && W.notes.length, "over");
+
+    sendNow("two");
+    await idle();
+    assert.deepEqual([person().got, person().draft, texts(), queued().paused], [[], "half a thought", ["one", "two", "three"], false]);
+    assert.match(W.notes.at(-1).body, /没发送的内容/);
+
+    person({ draft: "" });
+    W.shared["agent-orchestrator.queue-op"] = [{ kind: "pause", terminal: "t1", paused: true }];
+    await until(() => queued().paused, "paused");
+    W.notes = [];
+    sendNow("two");
+    await idle();
+    assert.deepEqual([person().got, texts(), queued().paused], [["two"], ["one", "three"], true], "only that one, while the turn runs, and the queue is as it was");
+
+    // A second click while it is on its way says nothing: it is not in the queue any more.
+    W.notes = [];
+    const [first] = queued().items;
+    W.shared["agent-orchestrator.queue-op"] = [1, 2].map(() => ({ kind: "send-now", terminal: "t1", itemId: first.id }));
+    await until(() => person().got.length === 2 && !queued().inFlight, "sent once");
+    assert.deepEqual([person().got, W.notes.map((n) => n.title)], [["two", "one"], ["已发送"]]);
+
+    // Its last turn failed: the person may ask it again.
+    W.notes = [];
+    person({ status: "error" });
+    W.shared["agent-orchestrator.queue-op"] = [{ kind: "enqueue", terminal: "t1", text: "again" }];
+    await until(() => queued().items.length === 2, "queued");
+    sendNow("again");
+    await idle();
+    assert.deepEqual([person().got, texts()], [["two", "one", "again"], ["three"]]);
+
+    // It asks something, or it has quit: the text would answer the question or run in the shell.
+    for (const now of [{ status: "blocked" }, { status: "", runs: "zsh" }, { status: "idle", runs: "zsh" }]) {
+      W.notes = [];
+      person(now);
+      W.shared["agent-orchestrator.queue-op"] = [{ kind: "send-now", terminal: "t1", itemId: queued().items[0].id }];
+      await idle();
+      assert.deepEqual([person().got.length, texts()], [3, ["three"]], JSON.stringify(now));
+      assert.match(W.notes.at(-1).body, /已退出，或在等你确认/);
+    }
+  });
+}
+
+test("Prompt Queue: an item is changed in its place, waits while it is being changed, and the changed text is what goes out", POSIX, async () => {
+  open();
+  person({ status: "working" });
+  const dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+  W.shared["agent-orchestrator.queue-op"] = ["one", "two"].map((text) => ({ kind: "enqueue", terminal: "t1", text }));
+  await until(() => queued()?.items.length === 2, "queued");
+  const [one, two] = queued().items;
+  drawn(dialog).click(`ao-qe-${one.id}`);
+  assert.equal(dialog.inEdit.value(), "one");
+  dialog.inEdit.set_value("one, but better");
+  person({ status: "idle" }); // the turn ends in the middle of the sentence
+  await new Promise((r) => setTimeout(r, 2500));
+  assert.deepEqual([person().got, queued().items.length], [[], 2]);
+
+  // Leaving asks first, and staying keeps the text and shows it, also after a look at another terminal.
+  dialog.selectedTerminal = "t2";
+  dialog.closeDialog(cx);
+  assert.deepEqual([W.closed, dialog.inEdit.value()], [[], "one, but better"]);
+  assert.ok(drawn(dialog).text.includes("有未保存的修改"));
+  drawn(dialog).click("leave-stay");
+  assert.ok(drawn(dialog).text.includes("one, but better"));
+  drawn(dialog).click(`ao-qx-${one.id}`);
+  assert.ok(drawn(dialog).text.includes("有未保存的修改"), "so does 取消");
+  drawn(dialog).click("leave-stay");
+  // Only one form is open at a time, so the question is about the text it would drop.
+  dialog.mode = "profiles";
+  drawn(dialog).click("ao-prof-new");
+  assert.deepEqual([dialog.mode, dialog.editingProfileId, dialog.inEdit.value()], ["queue", null, "one, but better"]);
+  assert.ok(drawn(dialog).text.includes("有未保存的修改"));
+  drawn(dialog).click("leave-stay");
+  drawn(dialog).click(`ao-qs-${one.id}`);
+  await until(() => person().got.length === 2, "both go out", 30000);
+  assert.deepEqual(person().got, ["one, but better", "two"]);
+
+  // Deleted elsewhere while it was being changed: what was typed is not lost with it.
+  person({ status: "working" });
+  W.shared["agent-orchestrator.queue-op"] = [{ kind: "enqueue", terminal: "t1", text: "three" }];
+  await until(() => queued()?.items.length === 1, "queued");
+  const [three] = queued().items;
+  drawn(dialog).click(`ao-qe-${three.id}`);
+  dialog.inEdit.set_value("three and more");
+  W.shared["agent-orchestrator.queue-op"] = [...W.shared["agent-orchestrator.queue-op"], { kind: "remove", terminal: "t1", itemId: three.id }];
+  await until(() => !queued().items.length, "deleted");
+  drawn(dialog);
+  await until(() => !dialog.edit, "noticed");
+  assert.equal(dialog.inQueueText.value(), "three and more");
+  assert.match(drawn(dialog).text, /已经发出或删除/);
+  // A dialog that goes without a question hands an open change to the next one.
+  dialog.inQueueText.set_value("");
+  W.shared["agent-orchestrator.queue-op"] = [{ kind: "enqueue", terminal: "t1", text: "four" }];
+  await until(() => queued()?.items.length === 1, "queued");
+  drawn(dialog).click(`ao-qe-${queued().items[0].id}`);
+  dialog.inEdit.set_value("four and more");
+  dialog.close();
+  const next = open({ mode: "queue", overlay: "o2", terminal: "t1" });
+  assert.equal(next.inQueueText.value(), "four and more");
+  // Opened over an open dialog, the new one is there before the old one closes.
+  const last = open({ mode: "queue", overlay: "o3", terminal: "t1" });
+  drawn(last);
+  last.inQueueText.set_value("five");
+  next.close();
+  drawn(last);
+  await until(() => last.inQueueText.value() === "five\n\nfour and more", "both texts are in the dialog on the screen");
+  // Text that nobody has picked up yet is not replaced by the text of the next dialog that closes.
+  W.shared["agent-orchestrator.typed"] = { queue: "zero", note: "a note" };
+  last.leaveTyped();
+  assert.deepEqual(W.shared["agent-orchestrator.typed"], { queue: "five\n\nfour and more\n\nzero", note: "a note" });
+  last.left = false;
+  last.takeTyped();
+  last.inQueueText.set_value("five\n\nfour and more");
+  // Herdr calls close() seconds after a dialog has closed itself. The next one has the text by then, once.
+  last.closeDialog(cx);
+  assert.deepEqual(W.closed.slice(-1), ["o3"]);
+  const quick = open({ mode: "queue", overlay: "o4", terminal: "t1" });
+  assert.equal(quick.inQueueText.value(), "five\n\nfour and more");
+  drawn(last);
+  last.close();
+  drawn(quick);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(quick.inQueueText.value(), "five\n\nfour and more");
 });
 
 const item = (id, text) => ({ id, text, createdAt: 1 });

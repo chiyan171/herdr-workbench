@@ -13,9 +13,9 @@ import {
   splitArgs, upsertProfile,
 } from "../overlay/mods/agent-orchestrator/profiles-core.js";
 import {
-  canDrainTerminal, claimNextItem, clearQueue, createQueueStore, enqueueItem,
+  canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem,
   extractTerminalStatus, finishInFlight, isTerminalReady, moveItem, normalizeQueueStore, observeTerminalStatus,
-  queueCountsMap, removeItem, setPaused, trackGoneTerminals,
+  queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, setPaused, trackGoneTerminals,
 } from "../overlay/mods/agent-orchestrator/queue-core.js";
 import {
   buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput, stripAnsi,
@@ -155,6 +155,32 @@ test("AO2: 300-step adversarial Prompt Queue safety proof (NEVER drains on block
   enqueueItem(store, "t-dead", "bye", now);
   assert.equal(trackGoneTerminals(store, new Map([["t99", {}]]), [{ name: null, layout: "ready" }], now).changed, true);
   assert.deepEqual(Object.keys(store.byTerminal), ["t99", "t-dead"]);
+});
+
+test("AO2c: an item on its way can't be changed or taken twice, and one that was not sent goes back to its place", () => {
+  const store = createQueueStore(), [a, b, c] = ["a", "b", "c"].map((text) => enqueueItem(store, "t1", text, 1)), entry = store.byTerminal.t1;
+  const order = () => entry.items.map((x) => x.text).join("");
+  assert.equal(claimItem(store, "t1", b.id, 5).text, "b");
+  assert.deepEqual([editItem(store, "t1", b.id, "B"), claimItem(store, "t1", c.id, 5), claimItem(store, "t1", b.id, 5), order()], [false, null, null, "ac"]);
+  requeueInFlight(store, "t1");
+  assert.deepEqual([order(), Object.keys(entry.items[1]).sort()], ["abc", ["createdAt", "id", "text"]]);
+  claimItem(store, "t1", c.id, 5);
+  finishInFlight(store, "t1", false, "no", c);
+  assert.deepEqual([order(), entry.paused], ["abc", true]);
+  assert.equal(claimNextItem(store, "t1"), null, "a paused queue sends nothing by itself");
+  assert.deepEqual([editItem(store, "t1", b.id, "  "), editItem(store, "t1", b.id, " B2 "), order()], [false, true, "aB2c"]);
+  setPaused(store, "t1", false);
+  observeTerminalStatus(store, "t1", { state: "live", status: "idle" }, 1000);
+  entry.editing = a.id;
+  assert.equal(canDrainTerminal(store, "t1", { state: "live", status: "idle" }, 9000), false);
+  assert.equal(normalizeQueueStore(JSON.stringify(store)).byTerminal.t1.editing, undefined, "a crash does not leave an item locked");
+  entry.editing = null;
+  assert.equal(canDrainTerminal(store, "t1", { state: "live", status: "idle" }, 9000), true);
+  // The session restarts in a new terminal while an item is open: nobody could unlock it there.
+  entry.editing = a.id;
+  releaseQueueRestartHold(store, "t1", null, { sameSession: true, newAddr: "t9" });
+  observeTerminalStatus(store, "t9", { state: "live", status: "idle" }, 10000);
+  assert.equal(canDrainTerminal(store, "t9", { state: "live", status: "idle" }, 19000), true);
 });
 
 test("AO2b: what is queued for a terminal that is gone stays 30 days after it was closed, as long as it takes while its machine is away, and never reaches another terminal", () => {

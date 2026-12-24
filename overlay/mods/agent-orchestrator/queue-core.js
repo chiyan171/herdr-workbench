@@ -175,6 +175,14 @@ export function removeItem(store, addr, itemId) {
   return entry.items.length !== before;
 }
 
+/** False when the item is not in the queue any more: it is on its way, sent or deleted. */
+export function editItem(store, addr, itemId, text) {
+  const item = store.byTerminal[addr]?.items.find((x) => x.id === itemId), clean = String(text ?? "").trim();
+  if (!item || !clean) return false;
+  item.text = clean;
+  return true;
+}
+
 export function moveItem(store, addr, itemId, delta) {
   const entry = store.byTerminal[addr];
   if (!entry) return false;
@@ -290,7 +298,7 @@ export function releaseQueueRestartHold(store, addr, token, { sameSession = fals
       dest.lastError = entry.lastError || dest.lastError;
       dest.idleSince = null;
     } else {
-      store.byTerminal[newAddr] = { ...entry, created: null };
+      store.byTerminal[newAddr] = { ...entry, created: null, editing: null };
     }
     delete store.byTerminal[addr];
     targetAddr = newAddr;
@@ -345,30 +353,37 @@ export function canDrainTerminal(store, addr, liveTerminal, now = Date.now(), se
   const entry = store?.byTerminal?.[addr];
   if (!entry) return false;
   if (entry.paused || entry.inFlight || entry.items.length === 0) return false;
+  if (entry.editing === entry.items[0].id) return false; // the person is changing it
   if (isLockActive(entry.restartHold, now) || hasActiveRestartLock(restartLocks, addr, now)) return false;
   if (!isTerminalReady(liveTerminal)) return false;
   if (entry.idleSince == null) return false;
   return (now - entry.idleSince) >= settleMs;
 }
 
-// Atomically pops the head item, persists `inFlightItem` for crash recovery, and resets idleSince.
 export function claimNextItem(store, addr, now = Date.now()) {
   const entry = store?.byTerminal?.[addr];
-  if (!entry || entry.inFlight || entry.paused || isLockActive(entry.restartHold, now) || !entry.items.length) return null;
-  const item = entry.items.shift();
+  return entry && !entry.paused ? claimItem(store, addr, entry.items[0]?.id, now) : null;
+}
+
+// Atomically takes an item, also out of a paused queue, persists `inFlightItem` for crash recovery, and resets idleSince.
+export function claimItem(store, addr, itemId, now = Date.now()) {
+  const entry = store?.byTerminal?.[addr];
+  const at = entry?.items.findIndex((x) => x.id === itemId) ?? -1;
+  if (at < 0 || entry.inFlight || isLockActive(entry.restartHold, now)) return null;
+  const [item] = entry.items.splice(at, 1);
   entry.inFlight = true;
-  entry.inFlightItem = { ...item, dispatchedAt: now };
+  entry.inFlightItem = { ...item, dispatchedAt: now, at };
   entry.idleSince = null;
   entry.lastError = null;
   return item;
 }
 
-/** Takes a claimed item that was not sent back to the head, to go out later by itself. */
+/** Takes a claimed item that was not sent back to its place, to go out later by itself. */
 export function requeueInFlight(store, addr) {
   const entry = store?.byTerminal?.[addr];
   if (!entry?.inFlightItem) return;
-  const { dispatchedAt: _at, ...item } = entry.inFlightItem;
-  entry.items.unshift(item);
+  const { dispatchedAt: _when, at, ...item } = entry.inFlightItem;
+  entry.items.splice(at ?? 0, 0, item);
   entry.inFlight = false;
   entry.inFlightItem = null;
   entry.idleSince = null;
@@ -384,7 +399,7 @@ export function finishInFlight(store, addr, ok, err = null, itemToRequeue = null
   if (!ok) {
     const restore = itemToRequeue || prevItem;
     if (restore && !entry.items.some((x) => x.id === restore.id)) {
-      entry.items.unshift(restore);
+      entry.items.splice(prevItem?.at ?? 0, 0, restore);
     }
     entry.paused = true;
     entry.lastError = String(err || "Delivery failed");

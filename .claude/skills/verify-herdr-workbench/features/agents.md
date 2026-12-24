@@ -4,7 +4,7 @@ Small tools around running agents: prompts that wait until an agent is free, sav
 
 ## Sub-features
 
-- `agent-queue` holds prompts per terminal and sends them in order when the agent is idle.
+- `agent-queue` holds prompts per terminal and sends them in order when the agent is idle. One can be changed in its place, or sent into the turn that is running.
 - `agent-profiles` starts an agent with saved arguments and environment.
 - `agent-handoff` packs the terminal's text and the Git state for another agent.
 - `agent-worktree` makes a worktree of a branch or a pull request, its space, and starts an agent there.
@@ -29,6 +29,7 @@ Preconditions:
 - **Queue behind a draft.** `node $V agent`, `node $V type "half draft"`, add to the queue as above, `node $V see "没发送的内容"`. `$L` shows no new `got`, also after 65 s. Close the dialog, `node $V key enter`: `$L` shows `got half draft`, and `got next task` when that turn is over.
 - **Compact.** `node $V agent`, `node $V key cmd-alt-k`. `$L` shows `got /compact`.
 - **Queue for an agent that quit.** Queue a task for a working agent and end the agent. The item stays, the dialog says `未检测到 Agent`, and nothing is typed into the shell. Start the agent again: `$L` shows `got`. herdr-core still reports `idle` for up to 0.25 s after an agent has died, and for good when it was started from a shell inside the shell (`/bin/bash --norc`, then `claude`). There too nothing is typed, and the dialog says `回来后会自动投递`. Run `clear` in the shell first: the stub's `❯` left on the screen looks like a draft.
+- **Change a queued prompt, or send it now.** `node $V agent`, `node $V type "work 60"`, `node $V key enter`: the stub works for 60 s. Queue two prompts. `编辑` opens one in the row; `cmd-enter` saves it, and until then it is not sent. `现在发送` sends that one alone: `$L` shows `joined <text>` before the turn is over, and the other one stays. With unsent text in the agent's box nothing is sent and a message says so. `escape` during a change asks first, and `escape` again goes back into the text. The queue text, the handoff note and an open change are in the next dialog, also when the command opens it over the open one (there about 2 s later; once 7 s, with an SSH space on the screen). The clicks on `编辑` and `现在发送` are **Not driven yet**: what they do was driven from a patched test home, here and on `box`, the typing and saving with real keys.
 - **Queue of a closed terminal.** Queue behind a draft as above, then `node $V do terminal.kill '{"terminal":"t2"}'`. After 6 s `$Q` still has the prompts, `paused`, with a `goneAt`; a message says so, and the queue dialog of any terminal shows `… · 已关闭 (n)` and gives them to another agent. The buttons there are **Not driven yet**.
 - **Compact with a draft.** `node $V agent`, `node $V type "half draft"`, `node $V key cmd-alt-k`. `$L` shows no new `got`, and the draft is still there.
 - **Handoff preview.** `node $V do agent-orchestrator.handoff`, `node $V shot handoff`. The preview holds the folder, the branch and the terminal's last lines, those of the terminal and not of the space on the screen: with an agent `box/t1` in the remote repo and `demo` on the screen, `node $V do tab.new '{"mod":"agent-orchestrator","props":{"mode":"handoff","terminal":"box/t1"}}'` shows the remote branch.
@@ -46,6 +47,7 @@ Preconditions:
 - A queue sends only to an agent. In a plain shell the dialog says ready, but the prompt stays in the queue.
 - Herdr's own `hc send` holds text for 60 s behind unsent text, then sends both. Clear the draft before you use it to set something up. The queue, compact and handoff look first and leave the draft alone.
 - Agents draw suggestions in an empty box in grey. `hc read` shows them like typed text; `typed-screen.mjs` leaves them out.
+- The stub draws an empty box when a turn ends, also over text that was typed during it and that its terminal still holds. The queue then sees no draft and sends behind that text. A real agent should draw the text again; nobody has checked.
 - The stub never asks for permission, so a queue behind a permission question is not covered.
 - Hidden names are shown again after `restart`. This is on purpose.
 - Terminal text is never hidden.
