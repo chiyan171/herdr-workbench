@@ -15,7 +15,7 @@ import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { detectUnsentDraftHeuristic, draftState } from "./agent-draft.js";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform, normSlash, pathBase, psQuote } from "./platform-runtime.js";
 import {
-  buildLaunchArgv, deleteProfile, formatEnvText, isWholeProfilesStore, loadProfilesStore,
+  buildLaunchArgv, deleteProfile, formatEnvText, isWholeProfilesStore, joinArgs, loadProfilesStore,
   parseEnvText, putBackProfile, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
 } from "./profiles-core.js";
 import {
@@ -203,7 +203,7 @@ export default class AgentOrchestrator extends View {
     // Pre-allocate ALL InputState / TextareaState in init() (LINT-GPUI-6 compliant).
     this.inName = InputState.new({ placeholder: "显示名称，如 Claude · Opus 深度审查" });
     this.inCmd = InputState.new({ placeholder: "可执行命令，如 claude / codex / agy / opencode" });
-    this.inArgs = InputState.new({ placeholder: "启动参数，如 --model opus --dangerously-skip-permissions" });
+    this.inArgs = TextareaState.new({ placeholder: "启动参数，如 --model opus --dangerously-skip-permissions" });
     this.inEnv = TextareaState.new({ placeholder: "每行 KEY=VALUE（可选）" });
     const submitHint = isWinPlatform(app()?.platform) ? "Ctrl+Enter" : "Cmd+Enter";
     this.inQueueText = TextareaState.new({ placeholder: `输入待排队的指令（${submitHint} 加入队列）…` });
@@ -886,7 +886,7 @@ export default class AgentOrchestrator extends View {
     this.editingProfileId = prof?.id ?? "__NEW__";
     this.inName.set_value?.(prof?.name ?? "");
     this.inCmd.set_value?.(prof?.command ?? "");
-    this.inArgs.set_value?.((prof?.args ?? []).join(" "));
+    this.inArgs.set_value?.(joinArgs(prof?.args));
     this.inEnv.set_value?.(formatEnvText(prof?.env));
     this.profileOpened = this.profileText();
     this.error = null;
@@ -1368,7 +1368,7 @@ export default class AgentOrchestrator extends View {
           .child(v_flex().flex_1().gap(3).child(div().text_size(11).text_color(t.dim).child("命令 (CLI)"))
             .child(h_flex().h(26).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.input).child(Input.new(this.inCmd).flex_1().min_w(0).text_size(12)))))
         .child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child("参数 (Args)"))
-          .child(h_flex().h(26).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.input).child(Input.new(this.inArgs).flex_1().min_w(0).text_size(12))))
+          .child(Textarea.new(this.inArgs).h(44).px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.input)))
         .child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child("环境变量 (可选，每行 KEY=VALUE)"))
           .child(Textarea.new(this.inEnv).h(44).px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.input)))
         .child(h_flex().justify_end().gap(6)
@@ -1385,7 +1385,7 @@ export default class AgentOrchestrator extends View {
                   .child(div().font_medium().truncate().child(pf.name))
                   .child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(pf.badge))
                   .when(isDef, (x) => x.child(div().px(5).rounded(4).bg(t.raised).text_size(10).text_color(t.ansi2).child("默认"))))
-                .child(div().text_size(11).text_color(t.dim).truncate().child([pf.command, ...(pf.args ?? [])].join(" "))))
+                .child(div().text_size(11).text_color(t.dim).truncate().child(joinArgs([pf.command, ...(pf.args ?? [])]))))
               .child(btn(`ao-pf-run-${pf.id}`, "▶ 启动", t, (_e, cx) => this.leaveProfile(cx, () => this.launchProfileNow(saved())), { accent: true }))
               .when(!isDef, (x) => x.child(btn(`ao-pf-def-${pf.id}`, "设默认", t, (_e, cx) => this.setDefaultProfile(pf.id, cx))))
               .child(btn(`ao-pf-ed-${pf.id}`, "编辑", t, (_e, cx) => this.leaveProfile(cx, () => this.startEditProfile(saved()))))

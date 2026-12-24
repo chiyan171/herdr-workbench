@@ -34,10 +34,10 @@ const kit = `
     set_value(v) { this.text = String(v); }
     on() {} focus() {} release() {}
   }
-  const field = { new: () => new Field() };
+  class Line extends Field { set_value(v) { super.set_value(String(v).replace(/[\\r\\n]/g, "")); } } // as in Herdr: one line only
   export class View {}
   export const div = () => el("div"), v_flex = div, h_flex = div, Scrollbar = { vertical: div, horizontal: div }, ScrollHandle = { new: div };
-  export const InputState = field, TextareaState = field;
+  export const InputState = { new: () => new Line() }, TextareaState = { new: () => new Field() };
   export const Input = { new: (state) => { const e = el("input"); e.props.state = state; return e; } }, Textarea = Input;
   export const v_virtual_list = (id, n, _h, _key, rows) => { const e = el("list"); e.kids.push(...rows({ start: 0, end: n })); return e; };`;
 const herdr = `
@@ -290,3 +290,32 @@ for (const [kind, good, dialog, own, damaged] of [
     assert.deepEqual(JSON.parse(fs.readFileSync(file(), "utf8")), good);
   });
 }
+
+test("Launch Profiles: arguments are the same after any number of edits and saves, and reach the agent as they are", async () => {
+  const args = [
+    "--append-system-prompt", "answer in Chinese, be brief", "", "it's", 'say "hi"', "C:\\Program Files\\x\\", "a\\ b", "\\", "'", '"', " edge ", "$(id) `id` $HOME", "*", "--x=", "中文 参数", "\u3000", "", "#1", "two\nlines\n",
+    ...Array.from({ length: 60 }, (_, i) => Array.from({ length: i % 7 }, (_, k) => ` '"\\a$\`-\u00a0中`[(i * 7 + k * k * 3) % 10]).join("")),
+  ];
+  // As an earlier version saved it: the list is loaded as it is, never split again.
+  fs.writeFileSync(path.join(W.appHome, "data/agent-orchestrator/profiles.json"), JSON.stringify({ v: 1, defaultId: "p", profiles: [{ id: "p", name: "Odd", command: "claude", args, env: {}, badge: "Claude" }] }, null, 2));
+  open();
+  await W.jobs[0];
+  const saved = () => W.shared["agent-orchestrator.profiles"].profiles[0];
+  assert.deepEqual(saved().args, args);
+  for (let round = 1; round <= 5; round++) {
+    const dialog = open({ mode: "profiles", overlay: "o1" });
+    drawn(dialog).click("ao-pf-ed-p");
+    dialog.inName.set_value(`Odd ${round}`);
+    drawn(dialog).click("ao-prof-save");
+    await until(() => saved().name === `Odd ${round}`, "saved");
+    assert.deepEqual(saved().args, args, `round ${round}`);
+  }
+  // One more argument, typed the way a shell takes it.
+  const dialog = open({ mode: "profiles", overlay: "o1" });
+  drawn(dialog).click("ao-pf-ed-p");
+  dialog.inArgs.set_value(`${dialog.inArgs.value()} --note "two words" ''`);
+  drawn(dialog).click("ao-prof-save");
+  drawn(dialog).click("ao-pf-run-p");
+  assert.deepEqual(W.runs.at(-1)[1].argv, ["claude", ...args, "--note", "two words", ""]);
+  assert.ok(drawn(dialog).text.includes("claude --append-system-prompt 'answer in Chinese, be brief' ''"), "the list shows where an argument ends");
+});

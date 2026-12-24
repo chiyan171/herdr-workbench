@@ -14,7 +14,7 @@ export function splitArgs(raw) {
   const s = String(raw ?? "").trim();
   if (!s) return [];
   const out = [];
-  let cur = "", quote = null, esc = false;
+  let cur = "", quote = null, esc = false, quoted = false; // '' is an argument too
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (esc) { cur += ch; esc = false; continue; }
@@ -24,16 +24,25 @@ export function splitArgs(raw) {
       else cur += ch;
       continue;
     }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; quoted = true; continue; }
     if (/\s/.test(ch)) {
-      if (cur) { out.push(cur); cur = ""; }
+      if (cur || quoted) { out.push(cur); cur = ""; quoted = false; }
       continue;
     }
     cur += ch;
   }
-  if (cur) out.push(cur);
+  if (cur || quoted) out.push(cur);
   return out;
 }
+
+export function shellQuote(arg) {
+  const s = String(arg ?? "");
+  if (!s) return "''";
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** The text that splitArgs() turns back into the same arguments. */
+export const joinArgs = (args) => (args ?? []).map(shellQuote).join(" ");
 
 export function parseEnvText(raw) {
   const out = {};
