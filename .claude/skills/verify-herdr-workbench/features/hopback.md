@@ -1,0 +1,38 @@
+# Hopback: find and reopen a past session
+
+A pop-up that searches past agent sessions through the `hb` command and reopens one. A second mod, hopback-continue, reopens the newest session of the folder you are in without the pop-up.
+
+## Sub-features
+
+- `hopback-search` lists sessions and filters them while you type.
+- `hopback-resume` opens the chosen session, or goes to its tab when it is open already.
+- `hopback-edit` pins, renames and hides a session.
+- `hopback-continue` reopens the newest session of the focused terminal's folder, or of a folder above it.
+
+## How to get to it (user POV)
+
+- `cmd-shift-r` opens the pop-up. `cmd-shift-.` continues in the current folder.
+- In the pop-up: arrows pick, Enter resumes, `ctrl-o` opens the menu that lists the other keys, Esc closes.
+
+## Driving it with verify.mjs
+
+Preconditions:
+
+- Fresh `up`. `D=~/.cache/wb-verify/run`.
+- `hb` is not installed by `up`. Put a stub at `$D/bin/hb`, which comes first on the window's `PATH`. It must answer `--version` with 0.2.0 or later, `--json` with `{"sessions": [...], "meta": {"total": n}}`, `config permission get`, `pin`, `hide`, `rename`, and `. --print` with a folder and a command on two lines. Have it log its arguments.
+
+- **Not installed.** Without the stub: `node $V key cmd-shift-r`, `node $V see "hopback isn't installed"`.
+- **Search and resume.** `node $V key cmd-shift-r`, `node $V type "weird"`, wait 1 s, `node $V key enter`. `$D/home/stub-agent.log` shows `start --resume` with that session's id.
+- **Open already.** Do the same again. The log gains no new `start`, and the tab of the running session comes to the front.
+- **Pin and hide.** `node $V key down`, `node $V key ctrl-t`, `node $V key ctrl-x`. The stub's log shows `pin` and `hide` with the id of the second row.
+- **Rename.** `node $V key ctrl-r`, `node $V key cmd-a`, `node $V type "New name"`, `node $V key enter`. The stub's log shows `rename` with the id and the name.
+- **Folder gone.** Resume a session whose folder does not exist. No agent starts.
+- **Continue.** In a terminal in a subfolder of the project: `node $V key cmd-shift-.`. The newest session of the folder above starts.
+- **Fork.** **Not driven yet.** `ctrl-f` lists the forks the session allows; Enter makes one.
+- **Permission prompts.** **Not driven yet.** `ctrl-o`, then the last line of the menu.
+
+## Gotchas
+
+- Wait for the list before Enter or `ctrl-r`. Until the search answers, the keys act on the old list.
+- The mod remembers where it found `hb`. `restart` after adding or removing the stub.
+- `hb` runs with the test home, but the mod also looks in `/opt/homebrew/bin` and `/usr/local/bin`. Keep the stub in place on a Mac that has the real one.

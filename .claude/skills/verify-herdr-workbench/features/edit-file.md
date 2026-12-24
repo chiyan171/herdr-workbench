@@ -7,6 +7,8 @@ A person finds a file by name, edits it in a tab and saves it to disk.
 - `edit-open` opens a file from Go to File.
 - `edit-save` writes the change to disk and clears `Unsaved`.
 - `edit-format` applies Markdown shortcuts.
+- `edit-draft` keeps unsaved text over a restart.
+- `edit-split` shows two files side by side.
 - `edit-conflict` offers a choice when the file changes on disk during an edit.
 
 ## How to get to it (user POV)
@@ -24,13 +26,20 @@ Preconditions:
 - **Open.** `node $V type app.js`, `node $V key enter`, `node $V see "answer = 41"`. A `Files` tab shows the file.
 - **Edit.** `node $V key cmd-down`, `node $V type "// typed by verify"`, `node $V see Unsaved`, `node $V shot edit-before-save`. `cat $D/src/app.js` still has one line.
 - **Save.** `node $V key cmd-s`, `node $V gone Unsaved`, `node $V shot edit-after-save`. `cat $D/src/app.js` now has both lines.
-- **Survives a restart.** `node $V restart`, then `node $V see "typed by verify"`.
-- **Format shortcut.** `node $V key cmd-b` in `app.js`, then `node $V text`. Today `**` lands in the JavaScript file. That is a known defect; `node $V key cmd-z` takes it back.
+- **Saved text survives a restart.** `node $V restart`, then `node $V see "typed by verify"`.
+- **Unsaved text over the first restart.** On a fresh `up`, open `app.js`, `node $V key cmd-down`, `node $V type KEPT`, `node $V see Unsaved`, `node $V restart`, `node $V see KEPT`. Without commit `fix(file-editor): keep unsaved text over the first restart` the text is gone, and so are the other open files.
+- **Unsaved text over a later restart.** Go on from there: open `app.js` again, `node $V key cmd-down`, `node $V type SECOND`, `node $V see Unsaved`, `node $V restart`, `node $V see SECOND`. This one is kept.
+- **Split.** `node $V key 'cmd-\'`, `node $V shot edit-split`. `cmd-w` closes a side.
+- **Format shortcut.** `node $V key cmd-b` in `app.js`, then `node $V text`. Today `**` lands in the JavaScript file. That is a known defect of all the format keys, in every file type; `node $V key cmd-z` takes it back.
 - **Open from the dock.** `node $V key cmd-alt-b`, `node $V click "README.md"`, `node $V see "Seed text"`.
 - **Changed on disk.** On a fresh `up`, open `app.js`, `node $V key cmd-down`, `node $V type "// my edit"`, then `echo "export const answer = 42;" > $D/src/app.js`. `node $V see "changed on disk" 15` shows a bar with two buttons. `node $V click "Load the file"`. The file's text shows, and `node $V key cmd-z` brings `// my edit` back.
+- **Changed on disk, found by a save.** Edit `app.js` without saving, change the file on disk with `echo`, then `node $V key cmd-s`. `node $V see "changed on disk" 8` shows the same bar, and `cat $D/src/app.js` still has the text from disk.
 
 ## Gotchas
 
 - A Markdown file opens as a preview, and typing does nothing there. `cmd-shift-v` switches to the source.
 - Give `see` a short piece of the line. The recognizer reads `;` as a full-width semicolon.
 - `cmd-b` hides the sidebar when the editor does not have the focus.
+- In a window that is not in front (a locked screen), the editor does not look at the disk by itself. Only a save finds the change.
+- Closing the `Files` tab with unsaved text asks nothing. The text comes back when any file of that space is opened again.
+- `cmd-o` keeps its list for 15 seconds, so a file made just now may be missing. Without `rg` it does not find Chinese names.

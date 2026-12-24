@@ -29,8 +29,18 @@ One H1 and a paragraph, then `Sub-features`, `How to get to it (user POV)`, `Dri
 ## Features
 
 - [Open, edit and save a file](edit-file.md)
+- [Files dock: tree, undo, enter folder](files-dock.md)
+- [Search and replace in the project](project-search.md)
+- [Document, Markdown, CSV, image and HTML previews](previews.md)
+- [Web viewer and annotator](browser.md)
 - [Sessions: running, suspend, close](sessions.md)
+- [Agents: queue, profiles, handoff, compact, usage](agents.md)
+- [Hopback](hopback.md)
 - [Prompt library](prompts.md)
+- [Scheduler](scheduler.md)
+- [Quick Actions](quick-actions.md)
+- [Power Tools Settings](settings.md)
 - [Commit from the Git panel](git-commit.md)
-
-Not mapped: Scheduler, Browser annotator, document previews, project search, pull requests, Quick Actions, Hopback, SSH machines.
+- [Pull requests](pull-requests.md)
+- [Sidebar, tabs and panes](sidebar.md)
+- [SSH machines](ssh.md)

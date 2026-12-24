@@ -15,7 +15,7 @@ node $V see "answer = 41" && node $V shot opened
 node $V down
 ```
 
-Needs: macOS, Herdr Desktop opened once, Node 22.5+, Xcode command line tools, `cua-driver` with Accessibility and Screen Recording on (`cua-driver permissions status`). Windows and SSH machines are not covered.
+Needs: macOS, Herdr Desktop opened once, Node 22.5+, Xcode command line tools, `cua-driver` with Accessibility and Screen Recording on (`cua-driver permissions status`). Windows is not covered. For an SSH machine, `sshbox.sh up` starts a loopback one with its own home; see [features/ssh.md](features/ssh.md).
 
 ## Launch
 
