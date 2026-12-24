@@ -38,6 +38,8 @@ export function args(o) {
   const a = ["--json", "--no-messages", "--hidden", "--max-count", String(PER_FILE), o.cs ? "--case-sensitive" : "--ignore-case"];
   if (o.word) a.push("--word-regexp");
   if (!o.regex) a.push("--fixed-strings");
+  // A line may end in CRLF: `$` and `\s` stop before all of it, except for a pattern that names `\r`.
+  else if (!o.query.includes("\\r")) a.push("--crlf");
   if (o.ignored) a.push("--no-ignore");
   // Git's own folder is never searched, at any depth (a submodule, a worktree).
   for (const g of ["!.git/", ...globs(o.include, false), ...globs(o.exclude, true)]) a.push("--glob", g);

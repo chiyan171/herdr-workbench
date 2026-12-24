@@ -46,6 +46,7 @@ function parseRgArgs(args) {
   let fixed = false;
   let word = false;
   let hidden = false;
+  let crlf = false;
   let noIgnore = false;
   let maxCount = 0;
   let pattern = null;
@@ -55,6 +56,7 @@ function parseRgArgs(args) {
     if (a === "--json" || a === "--no-config" || a === "--color=never" || a === "--no-messages") continue;
     if (a === "--no-ignore") { noIgnore = true; continue; }
     if (a === "--hidden") { hidden = true; continue; }
+    if (a === "--crlf") { crlf = true; continue; }
     if (a === "-i" || a === "--ignore-case") { ignoreCase = true; continue; }
     if (a === "-s" || a === "--case-sensitive") { ignoreCase = false; continue; }
     if (a === "-F" || a === "--fixed-strings") { fixed = true; continue; }
@@ -68,7 +70,7 @@ function parseRgArgs(args) {
       break;
     }
   }
-  return { ignoreCase, fixed, word, hidden, noIgnore, maxCount, pattern, globs };
+  return { ignoreCase, fixed, word, hidden, crlf, noIgnore, maxCount, pattern, globs };
 }
 
 function walkFiles(rootDir, { hidden = false, noIgnore = false } = {}) {
@@ -155,7 +157,7 @@ export function runSearch(cwd, maxMatches = 2000, maxBytes = 3000000, rgArgs = [
   if (opts.word) expr = `\\b(?:${expr})\\b`;
   let rx;
   try {
-    rx = new RegExp(expr, opts.ignoreCase ? "gi" : "g");
+    rx = new RegExp(expr, opts.ignoreCase ? "gis" : "gs");
   } catch (e) {
     return { code: 2, stdout: "", stderr: `regex parse error: ${e.message}\n` };
   }
@@ -197,14 +199,16 @@ export function runSearch(cwd, maxMatches = 2000, maxBytes = 3000000, rgArgs = [
     if (isBin) continue;
 
     const text = buf.toString("utf8");
-    const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+    const lines = text.split("\n");
     let perFile = 0;
     for (let li = 0; li < lines.length; li++) {
       const line = lines[li];
+      // As ripgrep: what ends a line is never matched.
+      const seen = opts.crlf && line.endsWith("\r") ? line.slice(0, -1) : line;
       rx.lastIndex = 0;
       const subs = [];
       let m;
-      while ((m = rx.exec(line)) !== null) {
+      while ((m = rx.exec(seen)) !== null) {
         if (m[0].length === 0) { rx.lastIndex++; continue; }
         const start = Buffer.byteLength(line.slice(0, m.index), "utf8");
         const end = start + Buffer.byteLength(m[0], "utf8");

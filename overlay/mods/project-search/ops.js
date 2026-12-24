@@ -60,7 +60,7 @@ const PID_FILE = 'f="${TMPDIR:-/tmp}/herdr-project-search.$t"';
 const PY_FALLBACK = `import fnmatch, json, os, re, subprocess, sys
 limit = int(sys.argv[1])
 args = sys.argv[2:]
-ignore_case = False; fixed = False; word = False; hidden = False; globs = []; pat = None
+ignore_case = False; fixed = False; word = False; hidden = False; crlf = False; globs = []; pat = None
 i = 0
 while i < len(args):
     a = args[i]
@@ -71,6 +71,7 @@ while i < len(args):
     elif a in ("-F", "--fixed-strings"): fixed = True
     elif a in ("-w", "--word-regexp"): word = True
     elif a == "--hidden": hidden = True
+    elif a == "--crlf": crlf = True
     elif a in ("-g", "--glob") and i + 1 < len(args): i += 1; globs.append(args[i])
     elif a in ("-e", "--regexp") and i + 1 < len(args): i += 1; pat = args[i]
     elif a == "--":
@@ -124,9 +125,10 @@ for rel in files:
         if b"\\x00" in raw[:8192]: continue
         txt = raw.decode("utf-8", "replace")
     except OSError: continue
-    for lno, line in enumerate(txt.splitlines(True), 1):
+    # As ripgrep: a line ends at a line feed only, and what ends it is never matched.
+    for lno, line in enumerate(txt.split("\\n"), 1):
         subs = []
-        for m in rx.finditer(line):
+        for m in rx.finditer(line[:-1] if crlf and line.endswith("\\r") else line):
             sb = len(line[:m.start()].encode("utf-8"))
             eb = len(line[:m.end()].encode("utf-8"))
             subs.append({"match": {"text": m.group(0)}, "start": sb, "end": eb})

@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **正则替换保留换行**: Replacing `\s+$` no longer joins lines without ripgrep, and keeps CRLF line ends with it.
 - **SSH 断线时替换如实报告**: If the SSH line drops during a replace, every file that was or may have been changed is named and can be undone.
 - **没有 rg 时替换不再改到项目外**: Without ripgrep, search and replace no longer follow links out of the project.
 - **搜索回收站和大型 Prompt 库不再卡住**: Searching works with many or long prompts, also in `回收站`.

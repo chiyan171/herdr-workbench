@@ -204,3 +204,22 @@ test("SR4: over SSH, a file the replace made longer than Herdr reads is put back
   assert.deepEqual(await act(p, () => p.command("undo", cx)), ["Put 1 file back | as before the replace"]);
   assert.equal(fs.readFileSync(path.join(root, "big.txt"), "utf8"), text);
 });
+
+const LINES = { "lf.txt": "one  \ntwo\t\n\nend ", "crlf.txt": "one  \r\ntwo\r\n\r\nend ", "other.txt": "a\fb  \nc\u2028d\n", "clean.txt": "x\r\ny\n\0" };
+for (const [query, to, want] of [
+  ["\\s+$", "", { "lf.txt": "one\ntwo\n\nend", "crlf.txt": "one\r\ntwo\r\n\r\nend", "other.txt": "a\fb\nc\u2028d\n" }],
+  ["\\s", "_", { "lf.txt": "one__\ntwo_\n\nend_", "crlf.txt": "one__\r\ntwo\r\n\r\nend_", "other.txt": "a_b__\nc_d\n" }],
+  ["^[oc]", "<", { "lf.txt": "<ne  \ntwo\t\n\nend ", "crlf.txt": "<ne  \r\ntwo\r\n\r\nend ", "other.txt": "a\fb  \n<\u2028d\n" }],
+  ["[od]$", ">", { "crlf.txt": "one  \r\ntw>\r\n\r\nend ", "other.txt": "a\fb  \nc\u2028>\n" }],
+  ["^two\\s*$", "2", { "lf.txt": "one  \n2\n\nend ", "crlf.txt": "one  \r\n2\r\n\r\nend " }],
+  ["^.+$", "L", { "lf.txt": "L\nL\n\nL", "crlf.txt": "L\r\nL\r\n\r\nL", "other.txt": "L\nL\n" }],
+  // Whoever names \r means it.
+  ["\\r$", "", { "crlf.txt": "one  \ntwo\n\nend " }],
+  ["^", "> ", {}], ["$", ";", {}], ["^\\s*$", "", {}],
+]) {
+  each(`SR5: a replace of ${query} works line by line and keeps every line end`, async (find) => {
+    const root = project(LINES);
+    await ops.replace(root, null, plan(await find(root, { query, regex: true, replacing: true, to })));
+    assert.deepEqual(Object.fromEntries(Object.keys(LINES).map((f) => [f, fs.readFileSync(path.join(root, f), "utf8")])), { ...LINES, ...want });
+  });
+}
