@@ -42,7 +42,7 @@
 // line-up, line-down, duplicate, next-same, next-change, prev-change, search-project.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, TextareaState, Textarea, TextView, v_virtual_list, VirtualListScrollHandle, ScrollHandle } from "gpui-base";
-import { appHome, props, shared, setShared, readTextFile, writeTextFile, exec, theme, settings, nextCommand, notify, keys, checking, panes, focused, layout, run, spaces, openOverlay, closeOverlay, window as app } from "herdr";
+import { appHome, props, shared, setShared, readTextFile, writeTextFile, exec, theme, settings, nextCommand, notify, keys, checking, panes, focused, layout, run, spaces, openOverlay, closeOverlay, terminals, window as app } from "herdr";
 import * as edit from "./edit.js";
 import * as diff from "./diff.js";
 import * as remote from "./remote.js";
@@ -1332,10 +1332,7 @@ export default class FileEditor extends View {
       return;
     }
     if (action === "agent" && !dv.busy) {
-      const sp = spaces().find(s => s.active);
-      const tids = new Set((sp?.tabs ?? []).map(t => t.id));
-      const p0 = panes().find(x => x.terminal && tids.has(x.tab));
-      if (!p0) { notify({ title: "请先在当前 Space 打开一个终端", level: "info" }); return; }
+      if (!this.agentRuns()) return;
       dv.busy = "agent";
       cx.notify();
       cx.spawn(async (cx) => {
@@ -1359,9 +1356,7 @@ export default class FileEditor extends View {
               out[0] = `[docview] ${name} — sheet "${p.sheets?.[p.sheet]?.name ?? ""}"`;
             }
           }
-          cx.write_to_clipboard(out.join("\n") + "\n");
-          run("pane.focus", { pane: p0.pane });
-          run("terminal.paste");
+          this.askAgent(d, { title: `问 Agent · ${name}`, detail: out.slice(0, 2).join("\n"), prompt: out.join("\n"), picture: p.kind === "pages" ? p.path : null });
         } catch (e) {
           notify({ title: "Ask agent 失败", body: String(e?.message ?? e), level: "error" });
         } finally {
@@ -1370,6 +1365,18 @@ export default class FileEditor extends View {
         }
       });
     }
+  }
+
+  // A shell would run the text line by line.
+  agentRuns() {
+    if ((terminals() ?? []).some(x => x.program?.agent && x.state !== "exited")) return true;
+    notify({ title: "没有正在运行的 Agent", body: "请先在终端里打开一个 Agent，再点一次", level: "warning" });
+    return false;
+  }
+
+  // The dialog of git-diff/notes.js: a line of the person's own, which Agent, and the sending.
+  askAgent(d, ask) {
+    openOverlay({ mod: "git-diff", kind: "dialog", width: 480, height: 270, props: { reviewNotes: { root: pathParent(d.path), on: d.on ?? null, ask } } });
   }
 
   docViewKey(d, e, cx) {
@@ -2819,6 +2826,7 @@ export default class FileEditor extends View {
       return d.workspaceKind === "docview" ? this.checkDocView(d, cx) : this.refreshPreview(d, cx, true);
     }
     if (name === "page-next" || name === "page-prev") return this.previewPage(d, name === "page-next" ? 1 : -1, cx);
+    if (name === "ask-agent" && d?.dv?.preview?.state === "ready") return this.docViewAct(d, "agent", cx);
     if (name === "find-next") return this.step(1);
     if (name === "find-prev") return this.step(-1);
     if (name === "escape") {
