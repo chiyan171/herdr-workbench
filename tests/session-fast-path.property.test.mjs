@@ -50,6 +50,7 @@ function httpJson(port, { method = "GET", path: reqPath = "/health", headers = {
     req.end();
   });
 }
+import { classifyRestartPreflight } from "../overlay/mods/session-manager/restart-core.js";
 
 test("SF1: hc-rpc.mjs Unix socket JSON-RPC 2.0 roundtrip, not_found mapping, fallback on disconnect, and mockBinDir isolation", posix, async () => {
   const dir = tmp("herdr-sf1-");
@@ -593,6 +594,59 @@ test("SF6: spaces-sidebar optimistic close reads the input box, then updates cat
     assert.equal(hold.ok, true);
     assert.equal(hold.code, "no-queue");
     assert.equal(slept, false, "empty queue must NOT sleep 350ms!");
+
+    // An agent without a shell: Herdr closes its pane as the agent ends, and that pane's copy of the mod with it.
+    const sid = "11111111-1111-4111-8111-111111111111", argv = ["claude", "--resume", sid];
+    for (const busy of [false, true]) {
+      S.runs = [];
+      S.shared = {};
+      S.data.spaces = [{ id: "sp1", folder: "/w", tabs: [{ id: "tb1" }] }];
+      const old = { pane: "p1", tab: "tb1", terminal: "t7", cwd: "/w", name: "Fix login", program: { key: "claude" } };
+      S.data.panes = [old];
+      S.data.terminals = [{ address: "t7", state: "live", pid: 21, argv, status: { app: "claude-code", state: "idle" }, foreground: { pid: 21, name: "claude", argv, cwd: "/w" } }];
+      const asked = [];
+      const copy = (pane) => {
+        const view = new Pane();
+        view.init({}, { focus_handle: () => ({ focus() {} }) });
+        view._runRestartWorker = async (action, payload) => {
+          asked.push([action, payload]);
+          if (action === "preflight") return { ok: true, ...classifyRestartPreflight({ termInfo: S.data.terminals[0], screenText: "❯ " }) };
+          if (action === "end-direct") {
+            if (busy) return { ok: false, ended: false, reason: "busy" };
+            S.data.panes = S.data.panes.filter((p) => p !== old);
+            if (pane === "p1") await new Promise(() => {});
+            return { ok: true, mode: "resume", sessionId: sid, launchArgv: argv };
+          }
+          return { ok: true, verified: true, mode: "resume" };
+        };
+        return view;
+      };
+      let first;
+      const cx = {
+        notify: () => {}, timer: { after: () => {} }, spawn: (body) => { first = body(cx); },
+        sleep: async () => { if (S.runs.some(([c]) => c === "pane.split") && S.data.panes.length < 2) S.data.panes.push({ pane: "p8", tab: "tb1", terminal: "t8", cwd: "/w" }); },
+      };
+      copy("p1").triggerSessionRestart(old, S.data.spaces[0], "resume", cx);
+      for (let i = 0; i < 50; i++) await new Promise((r) => setImmediate(r));
+      const job = S.shared["pane-names.restart-takeover"];
+      assert.equal(job?.pane, "p8", "the new pane's copy is asked to go on");
+      await copy("p8")._takeOverRestart(JSON.parse(JSON.stringify(job)), cx);
+      await first;
+      const launched = asked.find(([action]) => action === "retry-launch")?.[1];
+      const closed = S.runs.filter(([c]) => c === "pane.close").map(([, a]) => a.pane);
+      if (busy) {
+        assert.equal(launched, undefined);
+        assert.deepEqual(closed, ["p8"], "the agent stays where it is");
+      } else {
+        assert.deepEqual([launched?.address, launched?.launchArgv], ["t8", argv], "it comes back in the pane beside it");
+        assert.deepEqual(closed, []);
+        assert.ok(S.runs.some(([c, a]) => c === "pane.rename" && a.pane === "p8" && a.name === "Fix login"));
+      }
+      assert.deepEqual(S.shared["session-manager.restarting"] ?? S.shared["pane-names.restarting"] ?? {}, {}, "nothing is left marked as restarting");
+      const release = Object.values(S.shared).flat().find((o) => o?.kind === "restart-release");
+      assert.deepEqual([release.sameSession, release.newTerminal], [true, busy ? null : "t8"], "its queue goes with it");
+      assert.equal(asked.filter(([a]) => a === "lock-release").length, 1);
+    }
   } finally {
     hooks.deregister();
     delete globalThis.__sf6;

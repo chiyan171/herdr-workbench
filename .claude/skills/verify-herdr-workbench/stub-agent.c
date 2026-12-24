@@ -1,6 +1,7 @@
 // Stands in for Claude Code in the test window. Compiled, not a script, because the mods identify an agent by its
 // process name. It reports status the way agents do (OSC 7501), echoes what it is sent and works 6 s per message.
-// ctrl+c stops the work, and quits when idle. It leaves the note Claude leaves about each running process. Every event goes to $HOME/stub-agent.log.
+// ctrl+c stops the work, and quits when idle. It leaves the note Claude leaves about each running process,
+// and names its session as it quits. Every event goes to $HOME/stub-agent.log.
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,10 +22,11 @@ static void note(const char *what, const char *text) {
   if (f) { fprintf(f, "%s pid=%d %s %s\n", at, getpid(), what, text); fclose(f); }
 }
 // Claude keeps ~/.claude/sessions/<pid>.json while it runs, whichever window or terminal it is in.
-static char record[1024];
+static char record[1024], session[64];
 static void forget(void) { unlink(record); }
 static void remember(const char *id) {
   char dir[1000];
+  strlcpy(session, id, sizeof session);
   snprintf(dir, sizeof dir, "%s/.claude", getenv("HOME")); mkdir(dir, 0700);
   strlcat(dir, "/sessions", sizeof dir); mkdir(dir, 0700);
   snprintf(record, sizeof record, "%s/%d.json", dir, getpid());
@@ -47,7 +49,11 @@ int main(int argc, char **argv) {
   state("idle"); box();
   for (;;) {
     stop = 0;
-    if (!fgets(line, sizeof line, stdin)) { note("exit", stop ? "ctrl+c" : "eof"); return 0; }
+    if (!fgets(line, sizeof line, stdin)) {
+      note("exit", stop ? "ctrl+c" : "eof");
+      if (*session) printf("\nResume this session with:\nclaude --resume %s\n", session);
+      return 0;
+    }
     line[strcspn(line, "\n")] = 0;
     if (!*line) { box(); continue; }
     note("got", line);

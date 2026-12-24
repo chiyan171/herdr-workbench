@@ -42,6 +42,7 @@ function normProcBin(raw) {
   return (s.split(/[\\/]/).pop() || "").replace(/^-/, "").replace(/\.(exe|cmd|bat|ps1|com)$/i, "").toLowerCase();
 }
 const SH_RESTART_REQ = "pane-names.restart-req";
+const SH_RESTART_TAKEOVER = "pane-names.restart-takeover";
 const SH_COPY_REQ = "pane-names.copy-req";
 const SH_QOP = "agent-orchestrator.queue-op";
 const SH_QCOUNTS = "agent-orchestrator.queue-counts";
@@ -692,6 +693,57 @@ export default class Pane extends View {
           .when(Boolean(item.hint), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(item.hint))))));
   }
 
+  /** The second half of a restart without a shell, run by the new pane's copy: ends the agent and starts it again here. */
+  async _takeOverRestart(job, cx) {
+    const { addr, token, terminal, pane } = job;
+    const agent = job.agent || "Agent";
+    let ended = { ok: false, ended: false, reason: "重启未完成" };
+    let res = null;
+    try {
+      ended = await this._runRestartWorker("end-direct", {
+        address: addr, agent: job.agent, mode: job.mode, fgArgv: job.fgArgv, expectedFgPid: job.fgPid,
+        abortIfEscalatedFromIdle: job.abortIfEscalatedFromIdle,
+      }, job.isRemote ? 60000 : 30000, cx);
+      if (ended.ok) {
+        res = await this._runRestartWorker("retry-launch", {
+          address: terminal,
+          token: `${token}-compat`,
+          machine: job.machine,
+          agent: job.agent,
+          mode: ended.mode,
+          sessionId: ended.sessionId,
+          launchArgv: ended.launchArgv,
+          cwd: job.cwd,
+          oldFgPid: job.fgPid,
+        }, job.isRemote ? 65000 : 40000, cx);
+      }
+      if (ended.ok || ended.ended) {
+        if ((panes() ?? []).some((x) => x.pane === job.oldPane)) run("pane.close", { pane: job.oldPane });
+        if (job.name) run("pane.rename", { pane, name: job.name });
+        if (job.pinned) run("terminal.pin", { terminal, pinned: true });
+        const unread = shared("agents.unread") ?? {};
+        if (unread[addr]) {
+          const { [addr]: _gone, ...rest } = unread;
+          setShared("agents.unread", { ...rest, [terminal]: { left: true } });
+        }
+        if (job.zoomed) run("pane.zoom", { pane });
+        run("pane.focus", { pane });
+      }
+    } finally {
+      const up = Boolean(res?.ok && res.verified), fresh = ended.mode === "fresh";
+      const reason = up ? "" : (res ?? ended).reason || "重启未完成";
+      notify(up
+        ? { title: fresh ? "已全新重启会话" : "会话已重启", body: `${agent} 已在原标签页${fresh ? "启动新会话" : "恢复原会话"}`, level: "success", timeout: 2800 }
+        : { title: "会话重启未完成", body: reason, level: "warning", timeout: 4800 });
+      const untouched = !ended.ok && !ended.ended;
+      this._setRestartLockMirror(terminal, null);
+      this._releaseQueueHold(addr, token, { sameSession: untouched || (up && !fresh), newTerminal: untouched ? null : terminal, reason });
+      await this._runRestartWorker("lock-release", { address: addr, token }, 5000, cx);
+      // Last: this copy ends with its pane. Never the only pane left.
+      if (untouched && (panes() ?? []).some((x) => x.pane === job.oldPane)) run("pane.close", { pane: job.pane });
+    }
+  }
+
   triggerSessionRestart(paneObj, spaceObj, requestedMode, cx) {
     const addr = paneObj?.terminal;
     if (!addr || checking()) return;
@@ -723,6 +775,7 @@ export default class Pane extends View {
       let finalSameSession = false;
       let migratedTerminal = null;
       let releaseReason = "";
+      let handedOver = false;
       try {
         // Stage 1: in-memory QuickJS preflight plus one screen read when exactSessionId/fresh/shell-reset is confirmed,
         // otherwise warm session-daemon `preflight` (what it would cut short or lose).
@@ -823,7 +876,8 @@ export default class Pane extends View {
             });
           }
         } else {
-          // The terminal is the agent itself, without a shell: it ends with the agent, which comes back in a pane beside it.
+          // The terminal is the agent itself, without a shell. Herdr closes its pane as the agent ends, and this copy of the
+          // mod with it, so the copy in a new pane beside it does the rest (_takeOverRestart).
           const lockAcq = await this._runRestartWorker("lock-acquire", {
             address: addr, token, mode: pre.mode, machine: pre.machine || "", agent: pre.agent || "",
           }, 8000, cx);
@@ -832,89 +886,37 @@ export default class Pane extends View {
             notify({ title: "已中止重启", body: lockAcq.reason || "无法获取重启锁", level: "warning", timeout: 3600 });
             return;
           }
-          try {
-            const oldTerm = (terminals() ?? []).find((t) => String(t.address ?? t.id) === addr);
-            const oldPaneName = paneObj.name;
-            const wasZoomed = Boolean(paneObj.zoomed);
-            const wasPinned = Boolean(oldTerm?.labels?.["herdr.pinned"]);
-            const wasUnread = Boolean(shared("agents.unread")?.[addr]);
-            const beforePanes = new Set((panes() ?? []).map((x) => x.pane));
-
-            // Create clean shell-wrapped sibling pane in the SAME tab FIRST (tab never closes!)
-            run("pane.split", { direction: "right", pane: paneObj.pane });
-            let newPane = null;
-            for (let i = 0; i < 25; i++) {
-              await cx.sleep(80);
-              newPane = (panes() ?? []).find((x) => x.tab === paneObj.tab && !beforePanes.has(x.pane) && x.terminal);
-              if (newPane) break;
-            }
-            if (!newPane?.terminal) {
-              finalSameSession = true;
-              notify({ title: "兼容重启失败", body: "未能创建替代窗格，已保留原会话", level: "error", timeout: 4000 });
-              return;
-            }
-            const newAddr = newPane.terminal;
-            this._setRestartLockMirror(newAddr, { token, mode: pre.mode, startedAt: Date.now(), expiresAt: Date.now() + 120000 });
-
-            const ended = await this._runRestartWorker("end-direct", {
-              address: addr, agent: pre.agent || "", mode: pre.mode, fgArgv: pre.fgArgv || [], expectedFgPid: pre.fgPid || null,
-              abortIfEscalatedFromIdle: Boolean(pre.abortIfEscalatedFromIdle),
-            }, isRemote ? 60000 : 30000, cx);
-            if (!ended.ok) {
-              finalSameSession = !ended.ended;
-              releaseReason = ended.reason || "重启未完成";
-              this._setRestartLockMirror(newAddr, null);
-              if (!ended.ended) run("pane.close", { pane: newPane.pane });
-              notify({ title: "会话重启未完成", body: releaseReason, level: "warning", timeout: 4800 });
-              return;
-            }
-
-            run("pane.close", { pane: paneObj.pane });
-            for (let i = 0; i < 30; i++) {
-              await cx.sleep(100);
-              const stillAlive = (terminals() ?? []).some((t) => String(t.address ?? t.id) === addr && t.state === "live");
-              if (!stillAlive) break;
-            }
-
-            // Launch preserved command into the new shell-wrapped pane using its ACTUAL detected target shell
-            const res = await this._runRestartWorker("retry-launch", {
-              address: newAddr,
-              token: `${token}-compat`,
-              machine: pre.machine || "",
-              agent: pre.agent || "",
-              mode: ended.mode,
-              sessionId: ended.sessionId,
-              launchArgv: ended.launchArgv,
-              cwd: pre.cwd || paneObj.cwd || "",
-              oldFgPid: pre.fgPid || null,
-            }, isRemote ? 65000 : 40000, cx);
-
-            // Migrate pane metadata cleanly
-            if (oldPaneName) run("pane.rename", { pane: newPane.pane, name: oldPaneName });
-            if (wasPinned) run("terminal.pin", { terminal: newAddr, pinned: true });
-            if (wasUnread) {
-              const curU = { ...(shared("agents.unread") ?? {}) };
-              delete curU[addr];
-              curU[newAddr] = { left: true };
-              setShared("agents.unread", curU);
-            }
-            if (wasZoomed) run("pane.zoom", { pane: newPane.pane });
-            run("pane.focus", { pane: newPane.pane });
-
-            migratedTerminal = newAddr;
-            finalSameSession = Boolean(res.ok && res.verified && ended.mode === "resume");
-            if (res.ok && res.verified) {
-              notify({ title: ended.mode === "fresh" ? "已全新重启会话" : "会话已重启", body: `${pre.agent || "Agent"} 已在原标签页${ended.mode === "fresh" ? "启动新会话" : "恢复原会话"}`, level: "success", timeout: 2800 });
-            } else {
-              releaseReason = res.reason || "兼容路径恢复未确认";
-              notify({ title: "兼容重启未完成", body: releaseReason, level: "warning", timeout: 4500 });
-            }
-          } finally {
-            await this._runRestartWorker("lock-release", { address: addr, token }, 5000, cx);
+          const beforePanes = new Set((panes() ?? []).map((x) => x.pane));
+          run("pane.split", { direction: "right", pane: paneObj.pane });
+          let newPane = null;
+          for (let i = 0; i < 25; i++) {
+            await cx.sleep(80);
+            newPane = (panes() ?? []).find((x) => x.tab === paneObj.tab && !beforePanes.has(x.pane) && x.terminal);
+            if (newPane) break;
           }
+          if (!newPane?.terminal) {
+            finalSameSession = true;
+            notify({ title: "兼容重启失败", body: "未能创建替代窗格，已保留原会话", level: "error", timeout: 4000 });
+            await this._runRestartWorker("lock-release", { address: addr, token }, 5000, cx);
+            return;
+          }
+          this._setRestartLockMirror(newPane.terminal, { token, mode: pre.mode, startedAt: Date.now(), expiresAt: Date.now() + 120000 });
+          handedOver = true;
+          setShared(SH_RESTART_TAKEOVER, {
+            pane: newPane.pane, terminal: newPane.terminal, oldPane: paneObj.pane, addr, token, isRemote,
+            agent: pre.agent || "", machine: pre.machine || "", mode: pre.mode, fgArgv: pre.fgArgv || [], fgPid: pre.fgPid || null,
+            abortIfEscalatedFromIdle: Boolean(pre.abortIfEscalatedFromIdle),
+            cwd: pre.cwd || paneObj.cwd || "",
+            name: paneObj.name || "",
+            zoomed: Boolean(paneObj.zoomed),
+            pinned: Boolean((terminals() ?? []).find((t) => String(t.address ?? t.id) === addr)?.labels?.["herdr.pinned"]),
+            at: Date.now(),
+          });
         }
       } finally {
-        if (heldQueue) {
+        if (handedOver) {
+          // The new pane's copy releases the queue and the locks.
+        } else if (heldQueue) {
           this._releaseQueueHold(addr, token, {
             sameSession: finalSameSession,
             newTerminal: migratedTerminal,
@@ -1168,6 +1170,15 @@ export default class Pane extends View {
     const p = all.find(p => p.pane === pane);
     if (!p) return div();
     const space = spaces().find((s) => s.tabs?.some((c) => c.id === p.tab)) ?? null;
+    const takeover = shared(SH_RESTART_TAKEOVER);
+    if (takeover?.pane === pane && this._tookOver !== takeover.token && !checking()) {
+      this._tookOver = takeover.token;
+      cx.spawn(async (cx) => {
+        await cx.sleep(0);
+        setShared(SH_RESTART_TAKEOVER, null);
+        if (Date.now() - takeover.at < 10000) await this._takeOverRestart(takeover, cx);
+      });
+    }
     // Consume deferred right-click restart menu command targeted at THIS pane.
     const req = shared(SH_RESTART_REQ);
     if (req && req.pane === pane && !this._restartReqScheduled && !checking()) {
