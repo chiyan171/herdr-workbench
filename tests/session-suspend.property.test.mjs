@@ -776,7 +776,7 @@ test("Nested interactive zsh with stale AGY idle status releases the terminal an
   const agent = { ...shell, foreground: { pid: 102, name: "agy", argv: ["agy", "--conversation", "one"] } };
   let current = agent;
   const result = await terminateAgentTerminal({ address: "t1", preResume: { sessionId: "one" } }, {
-    hcGet: async () => current, hcExec: async () => { current = shell; },
+    hcGet: async () => current, hcExec: async () => { current = shell; }, hcRead: async () => "% ",
     timings: { ctrlD1: 1, settleWait: 1 }, allowSignals: false,
   });
   assert.equal(result.exited, true);

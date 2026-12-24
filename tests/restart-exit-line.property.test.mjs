@@ -6,6 +6,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runEndDirectAction, runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
+import { parseResumeFromArgv } from "../overlay/mods/session-manager/core.js";
+import { runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
 import { runBatchDelete, runDelete } from "../overlay/mods/session-manager/space-sessions.mjs";
 
 const OLD = "11111111-1111-4111-8111-111111111111";
@@ -246,6 +248,31 @@ test("EL11: a delete erases the conversation the agent names as it ends, and not
           const silent = await ask([], id);
           assert.deepEqual([silent.r.ok, silent.erased], [false, []], `${told}: nothing is said, nothing is erased`);
         }
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("EL12: a suspended agent waits in the queue with the conversation it names as it ends, and with the one it was started with when it names none", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-exit-suspend-"));
+  try {
+    for (const [agent, a] of Object.entries(AGENTS)) {
+      for (const address of ["t1", "box/t1"]) {
+        for (const [prints, want] of [[a.exit(NOW), NOW], [a.exit(OLD), OLD], [[], OLD]]) {
+          const argv = [...a.argv, ...a.resume, OLD], suspendedPath = path.join(dir, "suspended.json");
+          const t = tab({ agent, argv, address, above: [`% ${argv.join(" ")}`], prints });
+          const cand = { address, agent, shellWrapped: true, fgPid: 200, fgName: argv[0], fgArgv: argv, title: "chat", preResume: parseResumeFromArgv(argv) };
+          const res = await runSuspendAction({ suspendedPath, homeDir: dir, runner: t.runner, killFn: t.killFn, payload: { machine: address === "t1" ? "" : "box", candidates: [cand], timings: TIMINGS } });
+          const [entry] = res.snapshot.entries;
+          assert.deepEqual([entry.sessionId, parseResumeFromArgv(entry.resumeArgv)?.sessionId, entry.resumeCommand.includes(want)], [want, want, true], `${agent} on ${address}`);
+        }
+        // Nobody has talked to this one. The line above it is from an earlier chat in the same tab.
+        const t = tab({ agent, argv: a.argv, address, above: [...a.exit(OLD), `% ${a.argv.join(" ")}`] });
+        const cand = { address, agent, shellWrapped: true, fgPid: 200, fgName: a.argv[0], fgArgv: a.argv, title: "chat", preResume: null };
+        const res = await runSuspendAction({ suspendedPath: path.join(dir, "suspended.json"), homeDir: dir, runner: t.runner, killFn: t.killFn, payload: { machine: address === "t1" ? "" : "box", candidates: [cand], timings: TIMINGS } });
+        assert.deepEqual([res.suspendedCount, res.emptyToClose.map((e) => e.address)], [0, [address]], `${agent} on ${address}, new`);
       }
     }
   } finally {

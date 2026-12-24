@@ -34,6 +34,7 @@ import {
   shellJoin,
   SKIP_PERMISSIONS,
 } from "./core.js";
+import { printedResume, sessionAfterExit } from "./restart-core.js";
 import { readRecords, withFileLock, writeJsonAtomic } from "./state-file.mjs";
 export { writeJsonAtomic };
 
@@ -491,7 +492,7 @@ export async function terminateAgentTerminal(
   }
   const shellAlive = Boolean(info && info.state === "live");
   // A terminal without a shell has ended with its agent; what it printed can still be read.
-  if (exited && !candidate.preResume && !fastClose) {
+  if (exited && !fastClose) {
     screen = (await hcRead(addr, 45)) || screen;
   }
   // Restart-safety: ensure surviving local shell-wrapped terminals are marked `keep=true` ONLY when requested
@@ -562,16 +563,19 @@ export async function runSuspendAction({
     if (pre?.sessionId) usedSessionIds.add(liveSessionKey(machine, pre.sessionId));
   }
 
-  // Strict 3-tier resume command resolution (never steals an unrelated session!)
+  // Strict 3-tier resume command resolution (never steals an unrelated session!). Once it has ended (`screen`), what the agent
+  // printed comes first: after /clear or /new its launch names the conversation before that.
   const resumeOf = (cand, screen) => {
-    let resolved = cand.preResume && cand.preResume.sessionId
+    const printed = screen ? printedResume({ agent: cand.agent, fgArgv: cand.fgArgv, screen }) : null;
+    let resolved = printed || (cand.preResume && cand.preResume.sessionId
       ? {
           argv: normalizeResumeArgv(cand.preResume.argv),
           command: String(cand.preResume.command || "").trim() || shellJoin(normalizeResumeArgv(cand.preResume.argv)),
           sessionId: String(cand.preResume.sessionId),
         }
-      : parseResumeFromArgv(cand.fgArgv) || (!cand.shellWrapped ? parseResumeFromArgv(cand.termArgv) : null);
-    if (!resolved && screen) resolved = parseResumeFromScreen(screen);
+      : parseResumeFromArgv(cand.fgArgv) || (!cand.shellWrapped ? parseResumeFromArgv(cand.termArgv) : null));
+    // Words about resuming in a form not known here still count. The line of an earlier chat in that tab does not.
+    if (!resolved && screen && sessionAfterExit({ agent: cand.agent, fgArgv: cand.fgArgv, screen, asked: true })?.mode !== "fresh") resolved = parseResumeFromScreen(screen);
     if (!resolved && screen != null) resolved = matchStrictSessionFallback(sessionsHint, cand, usedSessionIds);
     // Only the live process knows the person started it with this flag: the catalog and the exit screen do not carry it.
     if (resolved?.argv?.[0] === "claude" && !resolved.argv.includes(SKIP_PERMISSIONS) && cand.fgArgv?.includes(SKIP_PERMISSIONS)) {
@@ -661,7 +665,7 @@ export async function runSuspendAction({
     usedSessionIds.add(liveSessionKey(machine, resolved.sessionId));
     suspended.add(cand.address);
     const more = { shellWrapped: Boolean(res.shellWrapped && res.shellAlive), prompt: "" };
-    if (!mark) changeQueue((entries) => [...others(entries), entryOf(cand, resolved, more)]);
+    if (mark?.sessionId !== resolved.sessionId) changeQueue((entries) => [...others(entries), entryOf(cand, resolved, more)]);
     if (res.shellAlive) more.prompt = await readPrompt(hcRead, cand.address, timings.settleWait ?? 200);
     // Gone from the queue by now: the person has it open again.
     changeQueue((entries) => (others(entries).length < entries.length ? [...others(entries), entryOf(cand, resolved, more)] : null));
