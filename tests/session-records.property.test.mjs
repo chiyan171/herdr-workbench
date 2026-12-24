@@ -1,8 +1,9 @@
-// SR1-SR6: the session list, the trash and the resume queue stay true when two actions run at once, when a program dies
-// half way, and when a record file is damaged. Real worker processes on real files; the assertions are what is listed next.
+// SR1-SR7: the session list, the trash and the resume queue stay true when two actions run at once, when a program dies
+// half way, when a record file is damaged and when a file can't be erased. Real worker processes on real files; the
+// assertions are what is listed next.
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
 import os from "node:os";
@@ -18,7 +19,7 @@ function box() {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-records-"))), app = path.join(home, ".config/herdr-app"), data = path.join(app, "data/session-manager");
   fs.mkdirSync(data, { recursive: true });
   const run = (cmd, args) => new Promise((resolve) => {
-    execFile(cmd, args, { env: { PATH: process.env.PATH, HOME: home, HERDR_APP_HOME: app }, timeout: 60000 }, (e, stdout, stderr) => {
+    execFile(cmd, args, { cwd: home, env: { PATH: process.env.PATH, HOME: home, HERDR_APP_HOME: app }, timeout: 60000 }, (e, stdout, stderr) => {
       let json = null;
       try { json = JSON.parse(stdout); } catch {}
       resolve({ code: e ? (Number(e.code) || 1) : 0, stdout, stderr, json });
@@ -40,7 +41,7 @@ function box() {
       fs.writeFileSync(req, JSON.stringify(payload));
       return node("space-sessions.mjs", data, action, req);
     },
-    done: () => { try { fs.chmodSync(path.join(home, ".claude/projects/-demo"), 0o755); } catch {} fs.rmSync(home, { recursive: true, force: true }); },
+    done: () => { if (posix.skip === false) execFileSync("chmod", ["-R", "u+rwX", home]); fs.rmSync(home, { recursive: true, force: true }); },
   };
   // How the list on this computer and the one on an SSH machine are changed and read.
   b.here = {
@@ -257,3 +258,50 @@ test("SR6: the panel says which record file is damaged, stops no agent it can't 
     assert.deepEqual([panel.view.sessions.length, fs.readFileSync(b.here.records, "utf8")], [1, again.cut]);
   } finally { b.done(); }
 });
+
+for (const [name, side] of SIDES) {
+  test(`SR7: on ${name}, a session that can't be erased is reported, stays listed or in the trash, and can be erased later`, { skip: posix.skip || process.getuid?.() === 0 }, async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const { runDelete, runBatchDelete } = await import(pathToFileURL(path.join(SM, "space-sessions.mjs")).href);
+    const b = box(), m = b[side], machine = side === "ssh" ? "devbox" : "";
+    // `hc exec --on devbox --timeout 20 <command>` runs the command there.
+    const runner = { hcExec: (args) => b.run(args[5], args.slice(6)), hcGet: async () => null };
+    const ask = (agent, n) => ({ machine, agent, id: uuid(n), title: `s${n}` });
+    const erase = (payload) => runDelete({ dataDir: b.data, homeDir: b.home, runner, payload });
+    const listed = async () => { const l = await m.list(); return { sessions: l.sessions.map((s) => [s.title, Boolean(s.pinned)]).sort(), trash: l.trashed.map((s) => s.id) }; };
+    fs.mkdirSync(path.join(b.home, ".codex/sessions"), { recursive: true });
+    const db = new DatabaseSync(path.join(b.home, ".codex/state_5.sqlite")), rollout = path.join(b.home, ".codex/sessions/rollout.jsonl");
+    try {
+      const file = b.claude(uuid(1));
+      b.claude(uuid(3));
+      const free = path.join(b.home, ".claude/projects/-free", `${uuid(4)}.jsonl`);
+      fs.mkdirSync(path.dirname(free));
+      fs.renameSync(b.claude(uuid(4)), free);
+      fs.writeFileSync(rollout, "{}\n");
+      db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, name TEXT, preview TEXT, first_user_message TEXT, rollout_path TEXT, has_user_event INTEGER, tokens_used INTEGER, updated_at INTEGER, updated_at_ms INTEGER, source TEXT, is_pinned INTEGER, archived INTEGER, archived_at INTEGER, attached_thread_parent_id TEXT)");
+      db.prepare("INSERT INTO threads VALUES (?, ?, 'Busy one', '', 'hi', 'hi', ?, 1, 10, ?, ?, 'cli', 0, 0, NULL, NULL)").run(uuid(2), b.home, rollout, Math.floor(Date.now() / 1000), Date.now());
+      await m.op("rename", one(1), { title: "My name" });
+      await m.op("pin", one(1));
+      await m.op("delete", one(3));
+      const kept = { sessions: [["Busy one", false], ["My name", true]], trash: [uuid(3)] };
+      const trashed = path.join(path.dirname(m.records), "trash", String(JSON.parse(fs.readFileSync(m.records, "utf8")).deleted[`claude:${uuid(3)}`]), `${uuid(3)}.jsonl`);
+
+      for (const dir of [path.dirname(file), path.dirname(trashed)]) fs.chmodSync(dir, 0o555);
+      db.exec("BEGIN IMMEDIATE");
+      for (const [payload, why] of [[ask("claude", 1), file], [ask("claude", 3), trashed], [ask("codex", 2), "正忙"]]) {
+        const r = await erase(payload);
+        assert.ok(r.ok === false && r.reason.includes(why), JSON.stringify(r));
+      }
+      const batch = await runBatchDelete({ dataDir: b.data, homeDir: b.home, runner, payload: { items: [ask("claude", 1), ask("codex", 2), ask("claude", 4)] } });
+      assert.deepEqual([batch.deleted.map((d) => d.title), batch.failed.map((f) => f.title).sort()], [["s4"], ["s1", "s2"]]);
+      assert.deepEqual(await listed(), kept);
+      assert.deepEqual([file, trashed, rollout, free].map((f) => fs.existsSync(f)), [true, true, true, false]);
+
+      for (const dir of [path.dirname(file), path.dirname(trashed)]) fs.chmodSync(dir, 0o755);
+      db.exec("ROLLBACK");
+      for (const payload of [ask("claude", 1), ask("claude", 3), ask("codex", 2)]) assert.equal((await erase(payload)).ok, true);
+      assert.deepEqual(await listed(), { sessions: [], trash: [] });
+      assert.deepEqual([file, trashed, rollout].map((f) => fs.existsSync(f)), [false, false, false]);
+    } finally { db.close(); b.done(); }
+  });
+}

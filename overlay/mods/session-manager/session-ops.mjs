@@ -217,18 +217,15 @@ function isPathInside(targetPath, rootDir) {
   return resolvedTarget.startsWith(resolvedRoot + path.sep);
 }
 
-function removePathSafe(targetPath, rootDir, removedFiles) {
-  if (!targetPath || !isPathInside(targetPath, rootDir) || !fs.existsSync(targetPath)) return false;
-  try {
-    fs.rmSync(targetPath, { recursive: true, force: true });
-    removedFiles.push(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
+// Every path ends up in `removed` or, when it could not be removed, in `left`.
+function removePathSafe(targetPath, rootDir, { removed, left }) {
+  if (!targetPath || !isPathInside(targetPath, rootDir)) return;
+  const there = fs.existsSync(targetPath);
+  try { fs.rmSync(targetPath, { recursive: true, force: true }); } catch { left.push(targetPath); return; }
+  if (there) removed.push(targetPath);
 }
 
-function pruneJsonlLines(filePath, shouldDrop) {
+function pruneJsonlLines(filePath, shouldDrop, { left }) {
   if (!filePath || !fs.existsSync(filePath)) return false;
   try {
     const raw = fs.readFileSync(filePath, "utf8");
@@ -251,6 +248,7 @@ function pruneJsonlLines(filePath, shouldDrop) {
     fs.renameSync(tmp, filePath);
     return true;
   } catch {
+    left.push(filePath);
     return false;
   }
 }
@@ -308,29 +306,33 @@ function findPiJsonls(homeDir, id, sourcePath = "") {
   return [...found];
 }
 
-async function runSqliteTx(dbPath, fn) {
-  if (!fs.existsSync(dbPath)) return 0;
+// Runs `erase` in one transaction of the CLI's database, with null when it has none. When it throws, the rows are back.
+async function runSqliteTx(dbPath, erase) {
+  if (!fs.existsSync(dbPath)) return erase(null);
   const sqlite = await getSqlite();
-  if (!sqlite) return 0;
-  let db = null;
+  if (!sqlite) throw new Error("当前的 Node.js 打不开会话数据库");
+  const db = new sqlite.DatabaseSync(dbPath);
   try {
-    db = new sqlite.DatabaseSync(dbPath);
     db.exec("PRAGMA busy_timeout = 3000;");
     db.exec("PRAGMA foreign_keys = ON;");
-    db.exec("BEGIN;");
-    try {
-      const count = fn(db);
-      db.exec("COMMIT;");
-      return count;
-    } catch (e) {
-      try { db.exec("ROLLBACK;"); } catch {}
-      throw e;
-    }
-  } catch {
-    return 0;
+    db.exec("BEGIN IMMEDIATE;");
+    const count = erase(db);
+    db.exec("COMMIT;");
+    return count;
+  } catch (e) {
+    throw /locked|busy/i.test(e?.message) ? new Error("会话数据库正忙") : e;
   } finally {
-    try { db?.close(); } catch {}
+    db.close();
   }
+}
+
+// How many rows went. A table or column that this version of the CLI does not have holds none.
+function eraseRows(db, statements) {
+  let count = 0;
+  for (const [sql, params] of db ? statements : []) {
+    try { count += Number(db.prepare(sql).run(...params)?.changes) || 0; } catch (e) { if (!/no such /.test(e?.message)) throw e; }
+  }
+  return count;
 }
 
 export function cleanWorkbenchMetadataForSession(dataDir, { machine = "", agent, id }) {
@@ -435,6 +437,7 @@ export function cleanWorkbenchMetadataForSession(dataDir, { machine = "", agent,
 /**
  * Permanently delete a session from local disk & CLI SQLite stores (irreversible).
  * Strictly validates `id` and confines every filesystem removal to its CLI root directory.
+ * Answers ok only when nothing of it is left. What it is listed by goes last, so after a failure it can be deleted again.
  */
 export async function purgeLocalSession({ homeDir = os.homedir(), dataDir = "", agent, id, sourcePath = "" } = {}) {
   const normAgent = String(agent ?? "").trim().toLowerCase();
@@ -442,77 +445,67 @@ export async function purgeLocalSession({ homeDir = os.homedir(), dataDir = "", 
   if (!normAgent || !isSafeSessionId(sid)) {
     return { ok: false, reason: "无效的会话类型或 ID，已拒绝删除" };
   }
-  const removedFiles = [];
+  const files = { removed: [], left: [] };
+  const checkFiles = () => { if (files.left.length) throw new Error(`删不掉 ${files.left.join("、")}`); };
   let removedDbRows = 0;
 
-  if (normAgent === "antigravity") {
-    const agyRoot = path.join(homeDir, ".gemini/antigravity-cli");
-    removedDbRows += await runSqliteTx(path.join(agyRoot, "conversation_summaries.db"), (db) => {
-      let n = 0;
-      for (const [sql, params] of [
-        ["DELETE FROM conversation_summaries WHERE conversation_id = ?", [sid]],
-        ["DELETE FROM conversation_parents WHERE conversation_id = ? OR parent_id = ?", [sid, sid]],
-        ["DELETE FROM conversations_fts WHERE conversation_id = ?", [sid]],
-      ]) {
-        try { n += Number(db.prepare(sql).run(...params)?.changes) || 0; } catch {}
-      }
-      return n;
-    });
-    for (const rel of [
-      `conversations/${sid}.db`,
-      `conversations/${sid}.db-wal`,
-      `conversations/${sid}.db-shm`,
-      `conversations/${sid}.pb`,
-      `brain/${sid}`,
-      `annotations/${sid}.pbtxt`,
-      `presence/${sid}.lock`,
-      `implicit/${sid}.pb`,
-    ]) {
-      removePathSafe(path.join(agyRoot, rel), agyRoot, removedFiles);
-    }
-  } else if (normAgent === "claude") {
-    const claudeRoot = path.join(homeDir, ".claude");
-    for (const fp of findAllClaudeJsonls(homeDir, sid)) {
-      removePathSafe(fp, claudeRoot, removedFiles);
-      removePathSafe(fp.slice(0, -6), claudeRoot, removedFiles);
-    }
-    if (sourcePath && isPathInside(sourcePath, claudeRoot)) {
-      removePathSafe(sourcePath, claudeRoot, removedFiles);
-    }
-    pruneJsonlLines(path.join(claudeRoot, "history.jsonl"), (o) => String(o?.sessionId || "").trim() === sid);
-  } else if (normAgent === "codex") {
-    const codexRoot = path.join(homeDir, ".codex");
-    const dbPath = path.join(codexRoot, "state_5.sqlite");
-    let rolloutPath = "";
-    removedDbRows += await runSqliteTx(dbPath, (db) => {
-      try {
-        const row = db.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(sid);
-        if (row?.rollout_path) rolloutPath = String(row.rollout_path);
-      } catch {}
-      let n = 0;
-      for (const [sql, params] of [
-        ["DELETE FROM thread_dynamic_tools WHERE thread_id = ?", [sid]],
-        ["DELETE FROM thread_spawn_edges WHERE parent_thread_id = ? OR child_thread_id = ?", [sid, sid]],
-        ["DELETE FROM thread_attachments WHERE thread_id = ?", [sid]],
-        ["DELETE FROM guardian_review_feedback WHERE thread_id = ?", [sid]],
-        ["DELETE FROM thread_read_receipts WHERE thread_id = ?", [sid]],
-        ["DELETE FROM session_model_ids WHERE session_id = ?", [sid]],
-        ["DELETE FROM threads WHERE id = ?", [sid]],
-      ]) {
-        try { n += Number(db.prepare(sql).run(...params)?.changes) || 0; } catch {}
-      }
-      return n;
-    });
-    for (const cand of [rolloutPath, sourcePath]) {
-      if (cand && isPathInside(cand, codexRoot)) removePathSafe(cand, codexRoot, removedFiles);
-    }
-    pruneJsonlLines(path.join(codexRoot, "session_index.jsonl"), (o) => String(o?.id || "").trim() === sid);
-    pruneJsonlLines(path.join(codexRoot, "history.jsonl"), (o) => String(o?.session_id || "").trim() === sid);
-  } else if (normAgent === "opencode") {
-    const ocDb = path.join(homeDir, ".local/share/opencode/opencode.db");
-    removedDbRows += await runSqliteTx(ocDb, (db) => {
-      let n = 0;
-      for (const [sql, params] of [
+  try {
+    if (normAgent === "antigravity") {
+      const agyRoot = path.join(homeDir, ".gemini/antigravity-cli");
+      removedDbRows = await runSqliteTx(path.join(agyRoot, "conversation_summaries.db"), (db) => {
+        const n = eraseRows(db, [
+          ["DELETE FROM conversation_summaries WHERE conversation_id = ?", [sid]],
+          ["DELETE FROM conversation_parents WHERE conversation_id = ? OR parent_id = ?", [sid, sid]],
+          ["DELETE FROM conversations_fts WHERE conversation_id = ?", [sid]],
+        ]);
+        for (const rel of [
+          `conversations/${sid}.db`,
+          `conversations/${sid}.db-wal`,
+          `conversations/${sid}.db-shm`,
+          `conversations/${sid}.pb`,
+          `brain/${sid}`,
+          `annotations/${sid}.pbtxt`,
+          `presence/${sid}.lock`,
+          `implicit/${sid}.pb`,
+        ]) {
+          removePathSafe(path.join(agyRoot, rel), agyRoot, files);
+        }
+        checkFiles();
+        return n;
+      });
+    } else if (normAgent === "claude") {
+      const claudeRoot = path.join(homeDir, ".claude");
+      const trashRoot = path.join(dataDir, "trash");
+      const trashed = dataDir && fs.existsSync(trashRoot) ? fs.readdirSync(trashRoot).map((at) => path.join(trashRoot, at, `${sid}.jsonl`)) : [];
+      const found = findAllClaudeJsonls(homeDir, sid);
+      pruneJsonlLines(path.join(claudeRoot, "history.jsonl"), (o) => String(o?.sessionId || "").trim() === sid, files);
+      for (const fp of found) removePathSafe(fp.slice(0, -6), claudeRoot, files);
+      checkFiles();
+      for (const fp of [...found, sourcePath]) removePathSafe(fp, claudeRoot, files);
+      for (const fp of trashed) removePathSafe(fp, trashRoot, files);
+    } else if (normAgent === "codex") {
+      const codexRoot = path.join(homeDir, ".codex");
+      removedDbRows = await runSqliteTx(path.join(codexRoot, "state_5.sqlite"), (db) => {
+        let rolloutPath = "";
+        try { rolloutPath = String(db?.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(sid)?.rollout_path ?? ""); } catch {}
+        const n = eraseRows(db, [
+          ["DELETE FROM thread_dynamic_tools WHERE thread_id = ?", [sid]],
+          ["DELETE FROM thread_spawn_edges WHERE parent_thread_id = ? OR child_thread_id = ?", [sid, sid]],
+          ["DELETE FROM thread_attachments WHERE thread_id = ?", [sid]],
+          ["DELETE FROM guardian_review_feedback WHERE thread_id = ?", [sid]],
+          ["DELETE FROM thread_read_receipts WHERE thread_id = ?", [sid]],
+          ["DELETE FROM session_model_ids WHERE session_id = ?", [sid]],
+          ["DELETE FROM threads WHERE id = ?", [sid]],
+        ]);
+        pruneJsonlLines(path.join(codexRoot, "session_index.jsonl"), (o) => String(o?.id || "").trim() === sid, files);
+        pruneJsonlLines(path.join(codexRoot, "history.jsonl"), (o) => String(o?.session_id || "").trim() === sid, files);
+        checkFiles();
+        for (const cand of [rolloutPath, sourcePath]) removePathSafe(cand, codexRoot, files);
+        checkFiles();
+        return n;
+      });
+    } else if (normAgent === "opencode") {
+      removedDbRows = await runSqliteTx(path.join(homeDir, ".local/share/opencode/opencode.db"), (db) => eraseRows(db, [
         ["UPDATE automation SET session_id = NULL WHERE session_id = ?", [sid]],
         ["DELETE FROM instruction_entry WHERE session_id = ?", [sid]],
         ["DELETE FROM instruction_state WHERE session_id = ?", [sid]],
@@ -525,22 +518,22 @@ export async function purgeLocalSession({ homeDir = os.homedir(), dataDir = "", 
         ["DELETE FROM event WHERE aggregate_id = ?", [sid]],
         ["DELETE FROM event_sequence WHERE aggregate_id = ?", [sid]],
         ["DELETE FROM session_v2 WHERE id = ?", [sid]],
-      ]) {
-        try { n += Number(db.prepare(sql).run(...params)?.changes) || 0; } catch {}
+      ]));
+    } else if (normAgent === "pi") {
+      const piRoot = path.join(homeDir, ".pi/agent/sessions");
+      for (const fp of findPiJsonls(homeDir, sid, sourcePath)) {
+        removePathSafe(fp, piRoot, files);
       }
-      return n;
-    });
-  } else if (normAgent === "pi") {
-    const piRoot = path.join(homeDir, ".pi/agent/sessions");
-    for (const fp of findPiJsonls(homeDir, sid, sourcePath)) {
-      removePathSafe(fp, piRoot, removedFiles);
     }
+    checkFiles();
+  } catch (e) {
+    return { ok: false, agent: normAgent, id: sid, reason: `没删掉，会话还在：${e?.message ?? e}。处理后请再删一次` };
   }
 
   if (dataDir) {
     cleanWorkbenchMetadataForSession(dataDir, { machine: "", agent: normAgent, id: sid });
   }
-  return { ok: true, agent: normAgent, id: sid, removedFiles, removedDbRows };
+  return { ok: true, agent: normAgent, id: sid, removedFiles: files.removed, removedDbRows };
 }
 
 function findClaudeJsonl(homeDir, id) {

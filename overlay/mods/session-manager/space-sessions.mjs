@@ -702,6 +702,15 @@ export async function runClose({ dataDir, payload = {}, homeDir = os.homedir(), 
   return { ok: true, key, id, agent, shellAlive: Boolean(res.shellAlive), closePane: !keepShell, keepShell };
 }
 
+// The machine's answer, and `whyNot` for an item it did not erase.
+async function purgeRemote(hcExec, machine, items, timeoutMs) {
+  const r = await remotePython(hcExec, machine, ["op", "purge", JSON.stringify({ items: items.map((p) => ({ agent: p.agent, id: p.id, source_path: p.sourcePath })) })], timeoutMs);
+  let answer = null;
+  if (r.code === 0) try { answer = JSON.parse(r.stdout.trim()); } catch {}
+  const none = answer ? "" : r.stderr.trim().split("\n")[0] || `远端删除失败 (exit ${r.code})`;
+  return { ...answer, whyNot: (p) => none || (answer.failed ?? []).find((f) => f.agent === p.agent && f.id === p.id)?.reason || "" };
+}
+
 export async function runDelete({ dataDir, payload = {}, homeDir = os.homedir(), hcBin = "hc", mockBinDir, killFn = process.kill, runner = null }) {
   const machine = normalizeMachine(payload.machine);
   const env = buildSafeEnv(homeDir);
@@ -783,17 +792,14 @@ export async function runDelete({ dataDir, payload = {}, homeDir = os.homedir(),
   }
 
   if (machine) {
-    const r = await remotePython(hcExec, machine, ["op", "purge", JSON.stringify({ items: [{ agent, id, source_path: sourcePath }] })], 20000);
-    if (r.code !== 0) {
-      return { ok: false, reason: r.stderr.trim().split("\n")[0] || `远端删除失败 (exit ${r.code})` };
-    }
-    let parsed = {};
-    try { parsed = JSON.parse(r.stdout.trim()); } catch {}
+    const erased = await purgeRemote(hcExec, machine, [{ agent, id, sourcePath }], 20000);
+    const reason = erased.whyNot({ agent, id });
+    if (reason) return { ok: false, reason };
     cleanWorkbenchMetadataForSession(dataDir, { machine, agent, id });
     return {
       ok: true, key, id, agent, machine, shellAlive, closePane: Boolean(address),
-      removedFiles: parsed.removedFiles || [],
-      removedDbRows: Number(parsed.removedDbRows) || 0,
+      removedFiles: erased.removedFiles || [],
+      removedDbRows: Number(erased.removedDbRows) || 0,
     };
   }
 
@@ -999,13 +1005,13 @@ export async function runBatchDelete({ dataDir, payload = {}, homeDir = os.homed
   // Phase 2b: Purge remote SSH items in ONE batched remote-agent.py call per machine.
   if (remoteByMachine.size > 0) {
     await Promise.all([...remoteByMachine.entries()].map(async ([machine, batch]) => {
-      const r = await remotePython(hcExec, machine, ["op", "purge", JSON.stringify({ items: batch.map((p) => ({ agent: p.agent, id: p.id, source_path: p.sourcePath })) })], 30000);
-      if (r.code !== 0) {
-        const reason = r.stderr.trim().split("\n")[0] || `远端删除失败 (exit ${r.code})`;
-        for (const p of batch) failed.push({ key: p.key, address: p.address, title: p.item.title || p.id, reason });
-        return;
-      }
+      const { whyNot } = await purgeRemote(hcExec, machine, batch, 30000);
       for (const p of batch) {
+        const reason = whyNot(p);
+        if (reason) {
+          failed.push({ key: p.key, address: p.address, title: p.item.title || p.id, reason });
+          continue;
+        }
         cleanWorkbenchMetadataForSession(dataDir, { machine, agent: p.agent, id: p.id });
         deleted.push({
           key: p.key, id: p.id, agent: p.agent, machine,

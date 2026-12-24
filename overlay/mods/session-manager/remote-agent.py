@@ -1088,22 +1088,22 @@ def is_inside(target, root):
     return rt.startswith(rr + os.sep)
 
 
-def rm_safe(target, root, removed):
-    if not is_inside(target, root) or not os.path.exists(target):
-        return False
+def rm_safe(target, root, removed, left):
+    """The path ends up in `removed` or, when it could not be removed, in `left`."""
+    if not is_inside(target, root) or not os.path.lexists(target):
+        return
     try:
         if os.path.isdir(target) and not os.path.islink(target):
             import shutil
-            shutil.rmtree(target, ignore_errors=True)
+            shutil.rmtree(target)
         else:
             os.remove(target)
         removed.append(target)
-        return True
-    except Exception:
-        return False
+    except OSError:
+        left.append(target)
 
 
-def prune_jsonl(fp, drop_fn):
+def prune_jsonl(fp, drop_fn, left):
     if not fp or not os.path.isfile(fp):
         return False
     try:
@@ -1129,137 +1129,128 @@ def prune_jsonl(fp, drop_fn):
         os.replace(tmp, fp)
         return True
     except Exception:
+        left.append(fp)
         return False
 
 
+def run_sqlite_tx(db_path, erase):
+    """Runs `erase` in one transaction of the CLI's database, with None when it has none. When it raises, the rows are back."""
+    if not os.path.isfile(db_path):
+        return erase(None)
+    conn = sqlite3.connect(db_path, timeout=3.0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("BEGIN IMMEDIATE;")
+        count = erase(conn)
+        conn.execute("COMMIT;")
+        return count
+    except sqlite3.OperationalError as e:
+        raise ValueError("会话数据库正忙" if "locked" in str(e) or "busy" in str(e) else str(e))
+    finally:
+        conn.close()
+
+
+def erase_rows(conn, statements):
+    """How many rows went. A table or column that this version of the CLI does not have holds none."""
+    count = 0
+    for sql, params in statements if conn else ():
+        try:
+            count += max(conn.execute(sql, params).rowcount, 0)
+        except sqlite3.OperationalError as e:
+            if "no such " not in str(e):
+                raise
+    return count
+
+
 def purge_session_on_host(home_dir, ag, sid, source_path=""):
-    removed = []
-    db_rows = 0
+    """See purgeLocalSession in session-ops.mjs. Raises ValueError when something is left."""
     if not is_safe_sid(sid):
-        return removed, db_rows
+        raise ValueError("无效的会话类型或 ID，已拒绝删除")
+    removed = []
+    left = []
+    db_rows = 0
+
+    def check_files():
+        if left:
+            raise ValueError("删不掉 " + "、".join(left))
+
     if ag == "antigravity":
         root = os.path.join(home_dir, ".gemini", "antigravity-cli")
-        db_p = os.path.join(root, "conversation_summaries.db")
-        if os.path.isfile(db_p):
-            conn = None
-            try:
-                conn = sqlite3.connect(db_p, timeout=3.0)
-                conn.execute("PRAGMA busy_timeout = 3000;")
-                for sql, params in (
-                    ("DELETE FROM conversation_summaries WHERE conversation_id = ?", (sid,)),
-                    ("DELETE FROM conversation_parents WHERE conversation_id = ? OR parent_id = ?", (sid, sid)),
-                    ("DELETE FROM conversations_fts WHERE conversation_id = ?", (sid,)),
-                ):
-                    try:
-                        db_rows += conn.execute(sql, params).rowcount or 0
-                    except Exception:
-                        pass
-                conn.commit()
-            except Exception:
-                pass
-            finally:
-                if conn:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-        for rel in (
-            os.path.join("conversations", sid + ".db"),
-            os.path.join("conversations", sid + ".db-wal"),
-            os.path.join("conversations", sid + ".db-shm"),
-            os.path.join("conversations", sid + ".pb"),
-            os.path.join("brain", sid),
-            os.path.join("annotations", sid + ".pbtxt"),
-            os.path.join("presence", sid + ".lock"),
-            os.path.join("implicit", sid + ".pb"),
-        ):
-            rm_safe(os.path.join(root, rel), root, removed)
+
+        def erase(conn):
+            n = erase_rows(conn, (
+                ("DELETE FROM conversation_summaries WHERE conversation_id = ?", (sid,)),
+                ("DELETE FROM conversation_parents WHERE conversation_id = ? OR parent_id = ?", (sid, sid)),
+                ("DELETE FROM conversations_fts WHERE conversation_id = ?", (sid,)),
+            ))
+            for rel in (
+                os.path.join("conversations", sid + ".db"),
+                os.path.join("conversations", sid + ".db-wal"),
+                os.path.join("conversations", sid + ".db-shm"),
+                os.path.join("conversations", sid + ".pb"),
+                os.path.join("brain", sid),
+                os.path.join("annotations", sid + ".pbtxt"),
+                os.path.join("presence", sid + ".lock"),
+                os.path.join("implicit", sid + ".pb"),
+            ):
+                rm_safe(os.path.join(root, rel), root, removed, left)
+            check_files()
+            return n
+        db_rows = run_sqlite_tx(os.path.join(root, "conversation_summaries.db"), erase)
     elif ag == "claude":
         root = os.path.join(home_dir, ".claude")
-        for fp in glob.glob(os.path.join(root, "projects", "*", sid + ".jsonl")):
-            rm_safe(fp, root, removed)
-            rm_safe(fp[:-6], root, removed)
-        if source_path:
-            rm_safe(source_path, root, removed)
-        prune_jsonl(os.path.join(root, "history.jsonl"), lambda o: str(o.get("sessionId") or "").strip() == sid)
+        trash = os.path.join(get_data_dir(home_dir), "trash")
+        found = glob.glob(os.path.join(root, "projects", "*", sid + ".jsonl"))
+        prune_jsonl(os.path.join(root, "history.jsonl"), lambda o: str(o.get("sessionId") or "").strip() == sid, left)
+        for fp in found:
+            rm_safe(fp[:-6], root, removed, left)
+        check_files()
+        for fp in found + [source_path]:
+            rm_safe(fp, root, removed, left)
+        for fp in glob.glob(os.path.join(trash, "*", sid + ".jsonl")):
+            rm_safe(fp, trash, removed, left)
     elif ag == "codex":
         root = os.path.join(home_dir, ".codex")
-        db_p = os.path.join(root, "state_5.sqlite")
-        rollout = ""
-        if os.path.isfile(db_p):
-            conn = None
+
+        def erase(conn):
+            rollout = ""
             try:
-                conn = sqlite3.connect(db_p, timeout=3.0)
-                conn.execute("PRAGMA busy_timeout = 3000;")
-                conn.execute("PRAGMA foreign_keys = ON;")
-                try:
-                    row = conn.execute("SELECT rollout_path FROM threads WHERE id = ?", (sid,)).fetchone()
-                    if row and row[0]:
-                        rollout = str(row[0])
-                except Exception:
-                    pass
-                for sql, params in (
-                    ("DELETE FROM thread_dynamic_tools WHERE thread_id = ?", (sid,)),
-                    ("DELETE FROM thread_spawn_edges WHERE parent_thread_id = ? OR child_thread_id = ?", (sid, sid)),
-                    ("DELETE FROM thread_attachments WHERE thread_id = ?", (sid,)),
-                    ("DELETE FROM guardian_review_feedback WHERE thread_id = ?", (sid,)),
-                    ("DELETE FROM thread_read_receipts WHERE thread_id = ?", (sid,)),
-                    ("DELETE FROM session_model_ids WHERE session_id = ?", (sid,)),
-                    ("DELETE FROM threads WHERE id = ?", (sid,)),
-                ):
-                    try:
-                        db_rows += conn.execute(sql, params).rowcount or 0
-                    except Exception:
-                        pass
-                conn.commit()
-            except Exception:
+                row = conn.execute("SELECT rollout_path FROM threads WHERE id = ?", (sid,)).fetchone() if conn else None
+                rollout = str(row[0] or "") if row else ""
+            except sqlite3.Error:
                 pass
-            finally:
-                if conn:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-        for cand in (rollout, source_path):
-            if cand:
-                rm_safe(cand, root, removed)
-        prune_jsonl(os.path.join(root, "session_index.jsonl"), lambda o: str(o.get("id") or "").strip() == sid)
-        prune_jsonl(os.path.join(root, "history.jsonl"), lambda o: str(o.get("session_id") or "").strip() == sid)
+            n = erase_rows(conn, (
+                ("DELETE FROM thread_dynamic_tools WHERE thread_id = ?", (sid,)),
+                ("DELETE FROM thread_spawn_edges WHERE parent_thread_id = ? OR child_thread_id = ?", (sid, sid)),
+                ("DELETE FROM thread_attachments WHERE thread_id = ?", (sid,)),
+                ("DELETE FROM guardian_review_feedback WHERE thread_id = ?", (sid,)),
+                ("DELETE FROM thread_read_receipts WHERE thread_id = ?", (sid,)),
+                ("DELETE FROM session_model_ids WHERE session_id = ?", (sid,)),
+                ("DELETE FROM threads WHERE id = ?", (sid,)),
+            ))
+            prune_jsonl(os.path.join(root, "session_index.jsonl"), lambda o: str(o.get("id") or "").strip() == sid, left)
+            prune_jsonl(os.path.join(root, "history.jsonl"), lambda o: str(o.get("session_id") or "").strip() == sid, left)
+            check_files()
+            for cand in (rollout, source_path):
+                rm_safe(cand, root, removed, left)
+            check_files()
+            return n
+        db_rows = run_sqlite_tx(os.path.join(root, "state_5.sqlite"), erase)
     elif ag == "opencode":
-        db_p = os.path.join(home_dir, ".local", "share", "opencode", "opencode.db")
-        if os.path.isfile(db_p):
-            conn = None
-            try:
-                conn = sqlite3.connect(db_p, timeout=3.0)
-                conn.execute("PRAGMA busy_timeout = 3000;")
-                conn.execute("PRAGMA foreign_keys = ON;")
-                for sql, params in (
-                    ("UPDATE automation SET session_id = NULL WHERE session_id = ?", (sid,)),
-                    ("DELETE FROM instruction_entry WHERE session_id = ?", (sid,)),
-                    ("DELETE FROM instruction_state WHERE session_id = ?", (sid,)),
-                    ("DELETE FROM session_inbox WHERE session_id = ?", (sid,)),
-                    ("DELETE FROM blob_ref WHERE session_id = ?", (sid,)),
-                    ("DELETE FROM session_part WHERE session_id = ?", (sid,)),
-                    ("DELETE FROM session_message WHERE session_id = ?", (sid,)),
-                    ("DELETE FROM job WHERE session_id = ? OR child_session_id = ?", (sid, sid)),
-                    ("DELETE FROM blob_v2 WHERE session_id = ?", (sid,)),
-                    ("DELETE FROM event WHERE aggregate_id = ?", (sid,)),
-                    ("DELETE FROM event_sequence WHERE aggregate_id = ?", (sid,)),
-                    ("DELETE FROM session_v2 WHERE id = ?", (sid,)),
-                ):
-                    try:
-                        db_rows += conn.execute(sql, params).rowcount or 0
-                    except Exception:
-                        pass
-                conn.commit()
-            except Exception:
-                pass
-            finally:
-                if conn:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+        db_rows = run_sqlite_tx(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), lambda conn: erase_rows(conn, (
+            ("UPDATE automation SET session_id = NULL WHERE session_id = ?", (sid,)),
+            ("DELETE FROM instruction_entry WHERE session_id = ?", (sid,)),
+            ("DELETE FROM instruction_state WHERE session_id = ?", (sid,)),
+            ("DELETE FROM session_inbox WHERE session_id = ?", (sid,)),
+            ("DELETE FROM blob_ref WHERE session_id = ?", (sid,)),
+            ("DELETE FROM session_part WHERE session_id = ?", (sid,)),
+            ("DELETE FROM session_message WHERE session_id = ?", (sid,)),
+            ("DELETE FROM job WHERE session_id = ? OR child_session_id = ?", (sid, sid)),
+            ("DELETE FROM blob_v2 WHERE session_id = ?", (sid,)),
+            ("DELETE FROM event WHERE aggregate_id = ?", (sid,)),
+            ("DELETE FROM event_sequence WHERE aggregate_id = ?", (sid,)),
+            ("DELETE FROM session_v2 WHERE id = ?", (sid,)),
+        )))
     elif ag == "pi":
         root = os.path.join(home_dir, ".pi", "agent", "sessions")
         targets = set()
@@ -1270,7 +1261,8 @@ def purge_session_on_host(home_dir, ag, sid, source_path=""):
             if base == sid + ".jsonl" or base.endswith("_" + sid + ".jsonl"):
                 targets.add(fp)
         for fp in targets:
-            rm_safe(fp, root, removed)
+            rm_safe(fp, root, removed, left)
+    check_files()
     return removed, db_rows
 
 
@@ -1421,10 +1413,15 @@ def cmd_op(action, json_str):
         removed_files = []
         removed_db_rows = 0
         keys = []
+        failed = []
         for it in payload.get("items") or []:
             if isinstance(it, dict) and it.get("id") and it.get("agent"):
                 ag, sid = str(it["agent"]).lower(), str(it["id"])
-                rf, rd = purge_session_on_host(home_dir, ag, sid, str(it.get("source_path") or ""))
+                try:
+                    rf, rd = purge_session_on_host(home_dir, ag, sid, str(it.get("source_path") or ""))
+                except (OSError, ValueError, sqlite3.Error) as e:
+                    failed.append({"agent": ag, "id": sid, "reason": "没删掉，会话还在：%s。处理后请再删一次" % e})
+                    continue
                 removed_files.extend(rf)
                 removed_db_rows += rd
                 keys.append("%s:%s" % (ag, sid))
@@ -1438,7 +1435,7 @@ def cmd_op(action, json_str):
                     (ov.get(field) or {}).pop(key, None)
             if ov:
                 write_json_atomic(ov_path, ov)
-        print(json.dumps({"ok": True, "action": action, "affected": len(keys), "removedFiles": removed_files, "removedDbRows": removed_db_rows}, ensure_ascii=False))
+        print(json.dumps({"ok": not failed, "action": action, "affected": len(keys), "failed": failed, "removedFiles": removed_files, "removedDbRows": removed_db_rows}, ensure_ascii=False))
         return
     try:
         with file_lock(ov_path):
