@@ -1073,24 +1073,13 @@ export async function sendItemToActiveAgent(item, { intent = "review", failedLog
   const target = agents.find((p) => tabIds.has(p.tab)) ?? agents[0];
   // The toast has room for one line of about 20 characters.
   if (!target) throw new Error("没有发送。请先打开一个 Agent 标签页，再点");
-  // A shell would run the text, which others wrote. The list of panes can be a second old, so hc
-  // looks again as it types: only a program that still reports this status gets it, and a shell reports none.
-  const status = target.status === "working" ? "working" : "idle";
+  // A shell would run the text, which others wrote. The list of panes can be a second old, so agent-send.mjs looks again.
   const prompt = buildForgeAgentPrompt(item, { intent, failedLog, repoPath });
-  let r;
-  if (isWinPlatform(app()?.platform)) {
-    const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "hc";
-    const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} send --if ${status} ${psQuote(String(target.terminal))} ${psQuote(prompt)}`;
-    r = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 10000 });
-  } else {
-    r = await exec("env", [
-      "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
-      "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
-      "hc-send", "send", "--if", status, String(target.terminal), prompt,
-    ], { timeout: 10000 });
-  }
+  const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
+  const r = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/git-panel/agent-send.mjs`, (await findToolBin("hc", at)) || "hc", "10000", "idle,done,working", String(target.terminal), prompt], { timeout: 20000 });
   const said = String(r.stderr || r.stdout || "hc send 失败").trim();
   if (r.code !== 0 && said.includes("status_mismatch")) throw new Error("没有发送。Agent 已退出或在等确认，请先看它");
+  if (r.code !== 0 && said.includes("agent_left")) throw new Error("Agent 在发送时退出了，请先看它有没有收到");
   if (r.code !== 0) throw new Error(said);
   return target;
 }

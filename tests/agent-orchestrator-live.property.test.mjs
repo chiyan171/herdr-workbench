@@ -120,7 +120,8 @@ beforeEach((t) => {
     exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => new Promise((resolve, reject) => {
       // Reads the one command line the mod gives PowerShell as PowerShell does: words, and '...' with '' for a quote.
       if (cmd === "powershell.exe") [cmd, ...args] = [...args.at(-1).split("; & ")[1].matchAll(/'((?:[^']|'')*)'|(\S+)/g)].map((m) => m[2] ?? m[1].replaceAll("''", "'"));
-      const send = args.includes("send");
+      const send = args[0]?.endsWith("agent-send.mjs");
+      if (send) args = args.with(2, String(args[2] / SCALE));
       execFile(cmd === "hc" ? hcBin : cmd, args, { cwd, timeout: send ? timeout / SCALE : timeout, env: { ...process.env, HOME: homeDir, PATH: `${path.dirname(hcBin)}:${process.env.PATH}` } }, (e, stdout, stderr) => {
         if (e && typeof e.code !== "number") reject(new Error(e.killed ? `${cmd} took longer than ${timeout / 1000} s and was killed` : e.message));
         else resolve({ code: e?.code ?? 0, stdout, stderr });
@@ -200,7 +201,7 @@ test("Prompt Queue: text the person starts while an item is on its way is not se
   W.shared["agent-orchestrator.queue-op"] = [{ kind: "enqueue", terminal: "t1", text: "queued prompt X" }];
   const { exec } = W;
   const whileSending = async (typed) => {
-    W.exec = (cmd, args, opts) => { if (args.includes("send")) person({ ...typed, typed: true, key: Date.now() }); return exec(cmd, args, opts); };
+    W.exec = (cmd, args, opts) => { if (args[0]?.endsWith("agent-send.mjs")) person({ ...typed, typed: true, key: Date.now() }); return exec(cmd, args, opts); };
     await until(() => person().typed, "the item is on its way");
     W.exec = exec;
   };
@@ -486,6 +487,24 @@ for (const platform of ["macos", "windows"]) {
     }
   });
 }
+
+test("Prompt Queue: a prompt waits for the agent where Herdr goes on calling the shell it left idle", POSIX, async () => {
+  open();
+  let tries = 0;
+  const real = W.exec;
+  W.exec = (cmd, args, opts) => { if (args[0]?.endsWith("agent-send.mjs")) tries++; return real(cmd, args, opts); };
+  person({ runs: "zsh" }); // it was started from a shell inside the shell
+  enqueue("rm -rf build");
+  await until(() => tries, "it tries");
+  await new Promise((r) => setTimeout(r, 3000));
+  assert.deepEqual([person().got, queued().items.map((x) => x.text), queued().paused, queued().lastError, tries], [[], ["rm -rf build"], false, null, 1]);
+  assert.match(drawn(open({ mode: "queue", overlay: "o1", terminal: "t1" })).text, /没有空闲的 Agent.*回来后会自动投递/);
+  person({ status: "working", runs: "claude" });
+  await new Promise((r) => setTimeout(r, 300));
+  person({ status: "idle" });
+  await until(() => person().got.length, "it goes out when the agent is there again");
+  assert.deepEqual(person().got, ["rm -rf build"]);
+});
 
 test("Handoff and compact: only an agent gets the text, also one that reports no status", POSIX, async () => {
   const listed = (more) => () => [{ address: "t0", title: "From", state: "live", status: "idle", program: { agent: true, key: "claude" } }, { address: "t1", title: "To", state: "live", ...more }];

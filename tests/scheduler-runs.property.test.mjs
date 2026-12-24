@@ -20,7 +20,7 @@ const HC = path.join(HOME, "hc");
 fs.mkdirSync(path.join(HOME, "bin"));
 fs.mkdirSync(HC);
 fs.writeFileSync(path.join(HOME, "bin/hc"), `#!/bin/sh
-cd '${HC}'; cmd=$1; shift
+cd '${HC}'; cmd=$1; shift; [ "$1" != --json ] || shift
 case $cmd in
 get) cat "$1" || exit 1; [ ! -e "$1.now" ] || mv "$1.now" "$1" ;;
 run)
@@ -395,10 +395,13 @@ test("SR11: a prompt goes to an agent only, never into a shell that has taken it
   assert.equal(typed("n1"), "for t2\n", "a new agent gets it, once it is ready");
 
   // The agent quits between the look and the typing.
-  fs.writeFileSync(path.join(HC, "t3.now"), JSON.stringify(SHELL));
-  res = await run("t3", at("idle"));
-  assert.equal(typed("t3"), "");
-  assert.deepEqual([res.status, res.summary], ["error", "没有发送。终端 t3 里的 Agent 已退出或在等确认，请先看它"]);
+  // Where it was started from a shell in the shell, the core still calls the terminal idle.
+  for (const [addr, left] of [["t3", SHELL], ["t7", { ...SHELL, status: at("idle").status }]]) {
+    fs.writeFileSync(path.join(HC, `${addr}.now`), JSON.stringify(left));
+    res = await run(addr, at("idle"));
+    assert.equal(typed(addr), "");
+    assert.deepEqual([res.status, res.summary], ["error", `没有发送。终端 ${addr} 里的 Agent 已退出或在等确认，请先看它`]);
+  }
 
   res = await run("t4", at("blocked"));
   assert.deepEqual([typed("t4"), res.status, res.addr], ["", "error", "t4"], "one that waits for an answer keeps its question");

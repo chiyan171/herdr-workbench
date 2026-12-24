@@ -132,6 +132,16 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "agent-send.mjs",
+    source: "overlay/mods/agent-orchestrator/agent-send.mjs",
+    mirrors: [
+      "overlay/mods/browser-annotator/agent-send.mjs",
+      "overlay/mods/git-diff/agent-send.mjs",
+      "overlay/mods/git-panel/agent-send.mjs",
+      "overlay/mods/scheduler/agent-send.mjs",
+    ],
+  },
+  {
     name: "platform-runtime.js",
     source: "overlay/mods/file-editor/platform-runtime.js",
     mirrors: [

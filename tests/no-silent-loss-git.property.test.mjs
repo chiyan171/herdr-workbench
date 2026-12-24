@@ -457,6 +457,27 @@ test("NLG9: a typed pull request and a comment stay until they are sent", async 
   } finally { W.exec = null; }
 });
 
+// `hc` as Herdr has it: with --if it types only while the program reports that status. A shell reports none, but one that
+// an agent was started from inside another shell keeps the agent's. W.real says what runs in each terminal.
+const hcFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "no-loss-hc-")), "hc");
+after(() => fs.rmSync(path.dirname(hcFile), { recursive: true, force: true }));
+fs.writeFileSync(hcFile, `#!${process.execPath}
+const fs = require("node:fs"), [verb, , ...args] = process.argv.slice(2), only = args[0] === "--if" ? args.splice(0, 2)[1] : null, [to, text] = args.filter((x) => x !== "--");
+const [status, runs] = JSON.parse(fs.readFileSync(__filename + ".real", "utf8"))[to];
+if (verb === "get") return console.log(JSON.stringify({ state: "live", status: status && { state: status }, foreground: { name: runs } }));
+if (only && status !== only) { console.error(JSON.stringify({ error: { kind: "status_mismatch", message: "x" } })); process.exit(10); }
+fs.appendFileSync(__filename + ".typed", JSON.stringify([to, text]) + "\\n");
+`, { mode: 0o755 });
+const agentSend = (args) => new Promise((resolve) => {
+  fs.writeFileSync(`${hcFile}.real`, JSON.stringify(W.real)); fs.writeFileSync(`${hcFile}.typed`, "");
+  const child = spawn(process.execPath, [path.resolve("overlay/mods", args[0].split("/mods/")[1]), hcFile, ...args.slice(2)]);
+  busy++;
+  let stderr = "";
+  child.stderr.on("data", (d) => { stderr += d; });
+  child.on("close", (code) => { W.typed = fs.readFileSync(`${hcFile}.typed`, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); resolve({ code, stdout: "", stderr }); busy--; });
+});
+const QUIT = [null, "zsh"], NESTED = ["idle", "zsh"], IDLE = ["idle", "claude"], WORKING = ["working", "claude"];
+
 test("NLG10: a pull request goes to an agent, never into a shell, and the person is told when nothing was sent", async () => {
   const r = repo();
   r.git("remote", "add", "origin", "https://github.com/o/r.git");
@@ -464,18 +485,7 @@ test("NLG10: a pull request goes to an agent, never into a shell, and the person
   const ctx = { root: r.root, on: null, branch: "main", remotes: p.forgeRemotes, onGitChanged() {} };
   const shell = (terminal, tab) => ({ terminal, tab, status: null, program: { key: "shell", shell: true, agent: false } });
   const agent = (terminal, tab, status) => ({ terminal, tab, title: "Claude Code", status, program: { key: "claude", shell: false, agent: true } });
-  // `hc send` as Herdr has it: with --if it types only while the program reports that status. A shell reports none.
-  let real, typed;
-  W.exec = async (cmd, args, opts) => {
-    const at = args.indexOf("send");
-    if (at < 0 || !args.includes("hc-send")) return cmd === "git" ? W.run(cmd, args, opts) : { code: 0, stdout: "[]", stderr: "" };
-    const rest = args.slice(at + 1), flag = rest.indexOf("--if");
-    const only = flag < 0 ? null : rest.splice(flag, 2)[1];
-    const status = real[rest[0]];
-    if (only && status !== only) return { code: 1, stdout: "", stderr: JSON.stringify({ error: { hint: "nothing was typed", kind: "status_mismatch", message: `${rest[0]} is ${status ?? "silent"}, not ${only}` } }) };
-    typed.push(rest);
-    return { code: 0, stdout: "{}", stderr: "" };
-  };
+  W.exec = async (cmd, args, opts) => (args[0]?.endsWith("agent-send.mjs") ? agentSend(args) : cmd === "git" ? W.run(cmd, args, opts) : { code: 0, stdout: "[]", stderr: "" });
   try {
     f.render(W.theme, ctx, true, cx); await settle(); // the list is read first: it is empty
     f.items = [{ key: "github:7", provider: "github", number: 7, refLabel: "#7", title: "Fix $(touch pwned)", state: "open", ciState: "fail", author: "a", repo: "o/r", sourceBranch: "x", targetBranch: "main", updatedAt: "2026-01-01T00:00:00Z" }];
@@ -484,17 +494,18 @@ test("NLG10: a pull request goes to an agent, never into a shell, and the person
       for (const [what, panes, now, to] of [
         ["only a shell in this space", [shell("s1", "t1")], {}, null],
         ["only a shell in another space", [shell("s2", "t9")], {}, null],
-        ["an agent that has just quit, still listed as one", [agent("a1", "t1", "done")], { a1: null }, null],
-        ["the same, listed as working", [agent("a1", "t1", "working")], { a1: null }, null],
-        ["an agent beside the shell", [shell("s1", "t1"), agent("a1", "t1", "idle")], { a1: "idle" }, "a1"],
-        ["an agent whose answer was not read yet", [agent("a1", "t1", "done")], { a1: "idle" }, "a1"],
-        ["an agent at work", [agent("a1", "t1", "working")], { a1: "working" }, "a1"],
+        ["an agent that has just quit, still listed as one", [agent("a1", "t1", "done")], { a1: QUIT }, null],
+        ["the same, and Herdr still calls the terminal idle", [agent("a1", "t1", "idle")], { a1: NESTED }, null],
+        ["the same, listed as working", [agent("a1", "t1", "working")], { a1: QUIT }, null],
+        ["an agent beside the shell", [shell("s1", "t1"), agent("a1", "t1", "idle")], { a1: IDLE }, "a1"],
+        ["an agent whose answer was not read yet", [agent("a1", "t1", "done")], { a1: IDLE }, "a1"],
+        ["an agent at work", [agent("a1", "t1", "working")], { a1: WORKING }, "a1"],
       ]) {
-        W.panes = panes; real = now; typed = []; W.notes = [];
+        W.panes = panes; W.real = now; W.typed = []; W.notes = [];
         await click(f.render(W.theme, ctx, true, cx), button);
-        assert.deepEqual(typed.map(([terminal]) => terminal), to ? [to] : [], `${button}, ${what}`);
+        assert.deepEqual(W.typed.map(([terminal]) => terminal), to ? [to] : [], `${button}, ${what}`);
         assert.equal(W.notes.length, 1, what);
-        if (to) { assert.match(typed[0][1], /#7 \(Fix \$\(touch pwned\)\)/); assert.match(W.notes[0].title, /成功/); continue; }
+        if (to) { assert.match(W.typed[0][1], /#7 \(Fix \$\(touch pwned\)\)/); assert.match(W.notes[0].title, /成功/); continue; }
         assert.equal(W.notes[0].level, "error", what);
         assert.match(W.notes[0].body, /没有发送.*请先.*(Agent|它)/, `${what}: says what to do`);
         assert.ok(W.notes[0].body.length <= 30, "the toast cuts it off after one line");
@@ -509,32 +520,25 @@ test("NLG14: a note on a diff goes to an agent, never into a shell", async () =>
   // As Herdr lists them: `program` says what runs there, and a shell has no status.
   const shell = (address) => ({ address, state: "running", cwd: r.root, status: null, program: { key: "shell", name: "zsh", shell: true, agent: false } });
   const agent = (address, status) => ({ address, state: "running", cwd: "/elsewhere", title: "Claude Code", status, program: { key: "claude", name: "Claude Code", shell: false, agent: true } });
-  let real, typed;
-  W.exec = async (_cmd, args) => {
-    const rest = args.slice(args.indexOf("send") + 1), flag = rest.indexOf("--if");
-    const only = flag < 0 ? null : rest.splice(flag, 2)[1];
-    const [to, text] = rest.filter((x) => x !== "--json");
-    if (only && real[to] !== only) return { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "status_mismatch", message: "x" } }) };
-    typed.push([to, text]);
-    return { code: 0, stdout: "{}", stderr: "" };
-  };
+  W.exec = async (_cmd, args) => agentSend(args);
   try {
     for (const [what, terminals, now, to] of [
       ["only shells", [shell("s1"), shell("s2")], {}, null],
-      ["an agent that has just quit, still listed", [agent("a1", "idle")], { a1: null }, null],
-      ["the same, listed as working", [agent("a1", "working")], { a1: null }, null],
-      ["an agent beside a shell in the folder of the diff", [shell("s1"), agent("a1", "idle")], { a1: "idle" }, "a1"],
-      ["an agent whose answer was not read yet", [agent("a1", "done")], { a1: "idle" }, "a1"],
-      ["an agent at work", [agent("a1", "working")], { a1: "working" }, "a1"],
+      ["an agent that has just quit, still listed", [agent("a1", "idle")], { a1: QUIT }, null],
+      ["the same, and Herdr still calls the terminal idle", [agent("a1", "idle")], { a1: NESTED }, null],
+      ["the same, listed as working", [agent("a1", "working")], { a1: QUIT }, null],
+      ["an agent beside a shell in the folder of the diff", [shell("s1"), agent("a1", "idle")], { a1: IDLE }, "a1"],
+      ["an agent whose answer was not read yet", [agent("a1", "done")], { a1: IDLE }, "a1"],
+      ["an agent at work", [agent("a1", "working")], { a1: WORKING }, "a1"],
     ]) {
-      W.terminals = terminals; real = now; typed = []; W.notes = [];
+      W.terminals = terminals; W.real = now; W.typed = []; W.notes = [];
       const d = new ReviewNotes();
       d.init({ overlay: "o", reviewNotes: { key: "k", root: r.root, on: null, source: { kind: "work" }, path: "a.js", choices: [{ side: "new", line: 1, text: "x" }] } }, null, cx);
       d.input.type("run $(touch pwned)");
       d.save(cx, true); await settle(); // what the button "保存并直发 Agent" does
-      assert.deepEqual(typed.map(([terminal]) => terminal), to ? [to] : [], what);
+      assert.deepEqual(W.typed.map(([terminal]) => terminal), to ? [to] : [], what);
       assert.equal(W.notes.length, 1, what);
-      if (to) assert.match(typed[0][1], /touch pwned/);
+      if (to) assert.match(W.typed[0][1], /touch pwned/);
       else assert.doesNotMatch(d.feedback.text, /[{}]/, `${what}: told in words`);
       assert.equal(d.feedback?.ok ?? true, Boolean(to), what);
     }

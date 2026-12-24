@@ -27,7 +27,7 @@ Preconditions:
 - **Add to the queue.** `node $V agent`, wait 3 s, open the queue and type as above, then `node $V key cmd-enter`. Within 5 s `$L` shows `got next task`.
 - **Queue behind a draft.** `node $V agent`, `node $V type "half draft"`, add to the queue as above, `node $V see "没发送的内容"`. `$L` shows no new `got`, also after 65 s. Close the dialog, `node $V key enter`: `$L` shows `got half draft`, and `got next task` when that turn is over.
 - **Compact.** `node $V agent`, `node $V key cmd-alt-k`. `$L` shows `got /compact`.
-- **Queue for an agent that quit.** Queue a task for a working agent and end the agent. The item stays, the dialog says `未检测到 Agent`, and nothing is typed into the shell. Start the agent again: `$L` shows `got`. herdr-core still reports `idle` for up to 0.5 s after an agent has died.
+- **Queue for an agent that quit.** Queue a task for a working agent and end the agent. The item stays, the dialog says `未检测到 Agent`, and nothing is typed into the shell. Start the agent again: `$L` shows `got`. herdr-core still reports `idle` for up to 0.25 s after an agent has died, and for good when it was started from a shell inside the shell (`/bin/bash --norc`, then `claude`). There too nothing is typed, and the dialog says `回来后会自动投递`. Run `clear` in the shell first: the stub's `❯` left on the screen looks like a draft.
 - **Compact with a draft.** `node $V agent`, `node $V type "half draft"`, `node $V key cmd-alt-k`. `$L` shows no new `got`, and the draft is still there.
 - **Handoff preview.** `node $V do agent-orchestrator.handoff`, `node $V shot handoff`. The preview holds the folder, the branch and the terminal's last lines.
 - **Send a handoff.** **Not driven yet.** Click `立即交接`.

@@ -526,12 +526,10 @@ export async function createSchedulerDaemon({
           } else if (readActiveRestartLock(dataRoot, addr, Date.now())) {
             res = { code: 1, stdout: "", stderr: `Skipped live-terminal send: ${addr} entered restart`, timedOut: false, durationMs: 0 };
           } else {
-            // The agent may have quit since that look. With --if, hc looks again as it types.
-            for (const guard of term?.status ? [["--if", "idle"], ["--if", "working"]] : term ? [[]] : []) {
-              res = await runCommand("hc", ["send", ...guard, "--", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 15000 });
-              if (!`${res.stdout}${res.stderr}`.includes("status_mismatch")) break;
-              res = null;
-            }
+            // The agent may have quit since that look, so agent-send.mjs looks again. One that never says a status is known by its program.
+            if (term) res = await runCommand(process.execPath, [fileURLToPath(new URL("agent-send.mjs", import.meta.url)), "hc", "15000", "idle,done,working,none", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 25000 });
+            if (res?.stderr.includes("status_mismatch")) res = null;
+            if (res?.stderr.includes("agent_left")) res.stderr = `终端 ${addr} 里的 Agent 在发送时退出了，请先看它有没有收到`;
             res ??= { code: 1, stdout: "", stderr: `没有发送。终端 ${addr} 里的 Agent 已退出或在等确认，请先看它`, timedOut: false, durationMs: 0 };
           }
         }

@@ -264,15 +264,14 @@ function dispatchToAgent(terminal, prompt, screenshotPath) {
   const finalPrompt = finalScreenshot && finalScreenshot !== screenshotPath
     ? prompt.replace(screenshotPath, finalScreenshot)
     : prompt;
-  // A shell would run the prompt line by line, page text included. With --if, hc looks as it types: a shell reports
-  // no status, nor does an agent that has quit, though `herdr-app ls` still calls the terminal by its name.
-  for (const status of ["idle", "working"]) {
-    const r = spawnSync("hc", ["send", "--if", status, tm, finalPrompt], { encoding: "utf8", env: CHILD_ENV, timeout: 10000 });
-    if (r.status === 0) return { terminal: tm, screenshotPath: finalScreenshot };
-    const said = (r.stderr || r.stdout || `hc send failed (${r.status})`).trim();
-    if (!said.includes("status_mismatch")) throw new Error(said);
-  }
-  throw new Error(`没有发送。终端 ${tm} 里没有正在运行的 Agent，或它在等确认`);
+  // A shell would run the prompt line by line, page text included. agent-send.mjs looks who is there: `herdr-app ls` still
+  // calls a terminal by the name of an agent that has quit.
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL("agent-send.mjs", import.meta.url)), "hc", "10000", "idle,done,working", tm, finalPrompt], { encoding: "utf8", env: CHILD_ENV, timeout: 20000, windowsHide: true });
+  if (r.status === 0) return { terminal: tm, screenshotPath: finalScreenshot };
+  const said = (r.stderr || r.stdout || `hc send failed (${r.status})`).trim();
+  if (said.includes("status_mismatch")) throw new Error(`没有发送。终端 ${tm} 里没有正在运行的 Agent，或它在等确认`);
+  if (said.includes("agent_left")) throw new Error(`终端 ${tm} 里的 Agent 在发送时退出了，请先看它有没有收到`);
+  throw new Error(said);
 }
 
 function readJsonBody(req) {

@@ -32,15 +32,21 @@ const notes = () => sent().map((s) => s.text.match(/## 总体修改说明\n(.*)/
 const forget = () => { for (const f of fs.readdirSync(tmp)) if (/^(sent-|asked)/.test(f)) fs.rmSync(path.join(tmp, f)); };
 
 // t1 a shell, t2 an idle agent, t3 a shell whose agent has quit, t4 an agent at work. `herdr-app ls` still calls t3 by the agent's name.
+// t5 a shell too, but Herdr's core still calls it idle, as it does where the agent was started from a shell in the shell.
 // Like the real one, the stand-in for `hc` types with --if only while the terminal reports that status.
-const STATUS = { t2: "idle", t4: "working" };
+const STATUS = { t2: "idle", t4: "working", t5: "idle" };
 const HC = `#!/bin/sh
+if [ "$1" = get ]; then
+  runs=claude; case $3 in t1|t3|t5) runs=zsh ;; esac
+  printf '{"state":"live","status":{"state":"%s"},"foreground":{"name":"%s"}}' "$(cat "$HOME/$3.status" 2>/dev/null)" $runs; exit
+fi
 [ "$1" = send ] || exit 0
-shift
+shift; [ "$1" != --json ] || shift
 if [ "$1" = --if ]; then
-  [ "$(cat "$HOME/$3.status" 2>/dev/null)" = "$2" ] || { echo '{"error":{"kind":"status_mismatch"}}' >&2; exit 1; }
+  [ "$(cat "$HOME/$4.status" 2>/dev/null)" = "$2" ] || { echo '{"error":{"kind":"status_mismatch"}}' >&2; exit 1; }
   shift 2
 fi
+[ "$1" != -- ] || shift
 printf %s "$2" > "$HOME/sent-$1-$$"
 `;
 const row = (terminal, app, status) => ({ id: `tb-${terminal}`, name: terminal, terminals: [{ terminal, app, status }] });
@@ -125,7 +131,7 @@ const annotator = (ep, body) => ask(daemon, "x-annotator-token", ep, body);
 test("an annotation goes to a running agent only, and nothing in it can end the paste", { skip: NO_SH }, async () => {
   forget();
   assert.deepEqual((await annotator("/agents")).agents.map((a) => a.terminal), ["t2", "t3", "t4"], "a plain shell is not offered");
-  for (const terminal of ["t1", "t3", ""]) {
+  for (const terminal of ["t1", "t3", "t5", ""]) {
     assert.ok((await annotator("/submit", { terminal, globalNote: "touch pwned" })).error, `${terminal || "no terminal"}: says it did not send`);
   }
   assert.deepEqual(sent(), []);

@@ -8,7 +8,7 @@ import { v_flex, h_flex, Textarea, TextareaState } from "gpui-base";
 import { appHome, closeOverlay, exec, home, keys, notify, panes, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
-import { findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
+import { findNodeBin, findToolBin } from "./platform-runtime.js";
 import { bindEscape, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { scrollLane } from "./scroll-lane.js";
 
@@ -173,22 +173,11 @@ export default class ReviewNotes {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        // The list of terminals can be a second old: hc types only while the program still reports this status, and a shell reports none.
-        const status = target.status === "working" ? "working" : "idle";
-        let res;
-        if (isWinPlatform(app()?.platform)) {
-          const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: app()?.platform })) || "hc";
-          const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} send --json --if ${status} ${psQuote(target.address)} ${psQuote(prompt)}`;
-          res = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 10000 });
-        } else {
-          res = await exec("env", [
-            "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
-            "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
-            "hc-send", "send", "--json", "--if", status, target.address, prompt,
-          ], { timeout: 10000 });
-        }
+        // The list of terminals can be a second old, and a shell would run the text: agent-send.mjs looks again.
+        const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
+        const res = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/git-diff/agent-send.mjs`, (await findToolBin("hc", at)) || "hc", "10000", "idle,done,working", target.address, prompt], { timeout: 20000 });
         const said = String(res.stderr || res.stdout || `hc send exit ${res.code}`).trim();
-        if (res.code !== 0) throw new Error(said.includes("status_mismatch") ? "Agent 已退出或在等确认，请先看它" : said);
+        if (res.code !== 0) throw new Error(said.includes("status_mismatch") ? "Agent 已退出或在等确认，请先看它" : said.includes("agent_left") ? "Agent 在发送时退出了，请先看它有没有收到" : said);
         notify({ title: "已直发批注给 Agent", body: target.title, level: "success", timeout: 2400 });
         if (closeOnOk) closeOverlay(this.id);
         else this.feedback = { ok: true, text: `已直发给 ${target.title}` };

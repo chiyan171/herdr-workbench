@@ -399,9 +399,10 @@ test("AC6: executeCompactOp survives a send the person holds up by typing on mac
                   };
                 }
                 if (joined.includes("send")) {
-                  const timeoutMs = opts?.timeout ?? 30000;
+                  const timeoutMs = Number(args[2]);
+                  if (timeoutMs >= opts.timeout) throw new Error("the exec ends before the send does");
                   if (timeoutMs < s.simulatedSendMs) {
-                    throw new Error("'herdr.exec': " + cmd + " took longer than " + Math.round(timeoutMs / 1000) + " s and was killed");
+                    return { code: 1, stdout: "", stderr: '{"error":{"kind":"timeout"}}' };
                   }
                   return { code: 0, stdout: '{"started":false,"status":"idle","turn":9}', stderr: "" };
                 }
@@ -467,7 +468,8 @@ test("AC6: executeCompactOp survives a send the person holds up by typing on mac
     mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "code" }, cx);
     await Promise.all(pending.splice(0));
     const failToast = state.notifications.at(-1);
-    assert.equal(failToast?.title, "压缩上下文失败");
+    assert.equal(failToast?.title, "发送压缩指令未完成");
+    assert.match(failToast?.body, /55 秒内没有发完/);
     assert.equal(failToast?.level, "warning");
     assert.equal(state.sharedMap.get("agent-orchestrator.compact-state")?.t158, undefined, "sending lock must clear after genuine timeout");
     console.log("AC6_OK");
@@ -737,7 +739,7 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
     ]);
     assert.deepEqual(state.sleepCalls, [4000, 60, 40, 60, 60]);
     assert.equal(
-      state.execCalls.some((c) => [c.cmd, ...c.args].join(" ").includes("send --json")),
+      state.execCalls.some((c) => [c.cmd, ...c.args].join(" ").includes("agent-send.mjs")),
       false,
       "interactive focus preset with pane should not spawn hc send on success",
     );
@@ -755,7 +757,7 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
     state.failPaste = true;
     mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "code" }, cx);
     await Promise.all(pending.splice(0));
-    assert.ok(state.execCalls.some((c) => [c.cmd, ...c.args].join(" ").includes("send --json")), "paste-enter failure must fall back to hc send");
+    assert.ok(state.execCalls.some((c) => [c.cmd, ...c.args].join(" ").includes("agent-send.mjs")), "paste-enter failure must fall back to hc send");
     assert.equal(state.clipboard, "preserve-on-error", "clipboard must still restore when paste-enter falls back");
 
     // Case 5: Background queue delivery uses send-key for bare /compact (zero focus steal) and hc-send for CJK focus.
@@ -779,7 +781,7 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
     assert.deepEqual(state.runCalls, [], "background queued focus compact must not steal focus or paste");
     assert.equal(state.clipboardReads, 0);
     assert.deepEqual(state.clipboardWrites, []);
-    assert.ok(state.execCalls.some((c) => [c.cmd, ...c.args].join(" ").includes("send --json")));
+    assert.ok(state.execCalls.some((c) => [c.cmd, ...c.args].join(" ").includes("agent-send.mjs")));
 
     // Case 6: compact-active (omitted op.terminal) must resolve focused().terminal, NOT stale terminals()[0].
     resetTrace();

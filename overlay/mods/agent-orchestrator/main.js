@@ -26,7 +26,7 @@ import {
 } from "./queue-core.js";
 import {
   SH_COMPACT_STATE, decideCompactAction, detectTerminalAgent, findCompactPreset,
-  isAgentTerminal, isCompactCommandText, isShellKey, planCompactTransport,
+  isAgentTerminal, isCompactCommandText, planCompactTransport,
 } from "./compact-core.js";
 import { bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
@@ -139,7 +139,7 @@ function dialogSize(mode) {
 const HC_SEND_TIMEOUT_MS = 55000;
 const HC_KEYS_TIMEOUT_MS = 15000;
 const UNSENT = { draft: "输入框里还有没发送的内容", unread: "没能读到它的屏幕", away: "终端里没有空闲的 Agent（已退出、正忙或在等确认）" };
-const unsent = (why) => ({ code: 1, stdout: "", stderr: `${UNSENT[why]}，没有发出`, held: true });
+const unsent = (why) => ({ code: 1, stdout: "", stderr: `${UNSENT[why]}，没有发出`, held: true, away: why === "away" });
 
 /** draftState(), but the grey text an agent puts into an empty box itself is no draft. */
 async function unsentText(addr, cx) {
@@ -154,27 +154,12 @@ async function unsentText(addr, cx) {
 async function hcSendClean(addr, text, cx) {
   const why = await unsentText(addr, cx);
   if (why) return unsent(why);
-  // The agent may have quit: the shell it leaves would run the text. With --if, hc looks again as it types. Not every agent
-  // reports a status, but a shell never does.
-  let info = null;
-  try { info = JSON.parse((await hcGetJson(addr)).stdout); } catch {}
-  const status = extractTerminalStatus(info);
-  if (!info || (!status && isShellKey(info.foreground?.name))) return unsent("away");
-  const args = ["send", "--json", ...(status ? ["--if", "idle"] : []), "--", addr, text];
-  const plat = app()?.platform;
-  let res;
-  if (isWinPlatform(plat)) {
-    const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: plat })) || "hc";
-    const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} ${args.map(psQuote).join(" ")}`;
-    res = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: HC_SEND_TIMEOUT_MS });
-  } else {
-    res = await exec("env", [
-      "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
-      "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
-      "hc-send", ...args,
-    ], { timeout: HC_SEND_TIMEOUT_MS });
-  }
-  return `${res.stdout}${res.stderr}`.includes("status_mismatch") ? unsent("away") : res;
+  const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
+  const res = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/${MOD}/agent-send.mjs`, (await findToolBin("hc", at)) || "hc", String(HC_SEND_TIMEOUT_MS), "idle,done,none", addr, text], { timeout: HC_SEND_TIMEOUT_MS + 10000 });
+  if (res.code === 0) return res;
+  if (res.stderr.includes("status_mismatch")) return unsent("away");
+  if (res.stderr.includes("agent_left")) return { ...res, stderr: "Agent 在发送时退出了，不确定它有没有收到，请先看它" };
+  return res.stderr.includes('"timeout"') ? { ...res, stderr: `${HC_SEND_TIMEOUT_MS / 1000} 秒内没有发完，已停下，请先看它`, cut: true } : res;
 }
 
 function hcKeysClean(addr, keys) {
@@ -855,6 +840,9 @@ export default class AgentOrchestrator extends View {
         // It was not sent and can wait. That also goes for one that was held up, because the person typed, and then cut off, if there is no new turn.
         if (sendRes.held || sendRes.cut && await hcGetJson(addr).then((r) => JSON.parse(r.stdout).turn === info?.turn).catch(() => false)) {
           requeueInFlight(this.queueStore, addr);
+          // Herdr may call a terminal idle for good after its agent has quit. Ask again in 10 s, or as soon as the status changes.
+          const entry = this.queueStore.byTerminal[addr];
+          if (sendRes.away && entry) Object.assign(entry, { idleSince: Date.now() + 10000, waiting: `${UNSENT.away}，它回来后会自动投递` });
           return;
         }
         if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `${sendRes.transport || "hc send"} exit ${sendRes.code}`).trim());
