@@ -12,6 +12,8 @@ import * as diff from "../overlay/mods/git-diff/diff.js";
 import * as review from "../overlay/mods/git-diff/review.js";
 import { rankAgentTargets } from "../overlay/mods/git-diff/agent-targets.js";
 import * as syntax from "../overlay/mods/git-diff/syntax.js";
+import { findRanges, findRows, foundPart, foundPieces } from "../overlay/mods/git-diff/find.js";
+import * as wrap from "../overlay/mods/git-diff/wrap.js";
 import { buildGitDiffWorkScript, parseGitDiffWorkOutput } from "../overlay/mods/git-panel/remote-batch.js";
 
 function mulberry32(seed) {
@@ -185,4 +187,42 @@ test("GD5: git-diff host & universal review contracts", () => {
   assert.match(notesSrc, /agent-send\.mjs/, "notes.js must dispatch directly via the shared, sanitized hc send");
   assert.match(notesSrc, /run\("terminal\.paste"\)/, "notes.js must support zero-Enter paste via terminal.paste");
   assert.match(notesSrc, /Promise\.all\(/, "notes.js branch verify must be parallelized");
+});
+
+test("GD6: what is found in a diff is in the text that shows, in both layouts, and the marks lose no letter", () => {
+  const parsed = diff.parse("@@ -1,3 +1,3 @@ Needle in a heading\n same Needle\n-old needle NEEDLE\n+new text\n-gone\n+\tif (a.b) { needle }\n");
+  const doc = { hunks: parsed.hunks }, unified = diff.unified(doc), split = diff.split(doc);
+  const text = (row) => row.text ?? [row.left?.text, row.right?.text].join("|");
+  assert.deepEqual(findRows(unified, "nEEdle").map((i) => text(unified[i])), ["same Needle", "old needle NEEDLE", "    if (a.b) { needle }"]);
+  assert.deepEqual(findRows(split, "needle").map((i) => text(split[i])), ["same Needle|same Needle", "old needle NEEDLE|new text", "gone|    if (a.b) { needle }"]);
+  assert.equal(findRows(unified, "a.b").length, 1);
+  assert.equal(findRows(unified, "a+b").length, 0, "plain text, no pattern");
+  assert.deepEqual(findRows(unified, ""), []);
+  assert.deepEqual(findRanges("\u0130 needle", "needle"), [[2, 8]], "a letter that is longer in lower case moves nothing");
+
+  const rand = mulberry32(7), word = (n) => Array.from({ length: n }, () => "abA "[Math.floor(rand() * 4)]).join("");
+  for (let i = 0; i < 500; i++) {
+    const line = word(1 + rand() * 30), query = word(1 + rand() * 3), ranges = findRanges(line, query);
+    const pieces = []; for (let at = 0; at < line.length;) { const n = 1 + Math.floor(rand() * 6); pieces.push({ text: line.slice(at, at + n), tone: at }); at += n; }
+    const out = foundPieces(pieces, ranges);
+    assert.equal(out.map((p) => p.text).join(""), line);
+    let at = 0;
+    for (const p of out) {
+      assert.ok(p.text.length > 0);
+      assert.equal(p.found, ranges.some(([from, to]) => at >= from && at + p.text.length <= to), `${line} / ${query}`);
+      at += p.text.length;
+    }
+    const plan = { starts: [0], ends: [] }, row = { kind: "+", text: line };
+    wrap.appendRow(plan, row, false, 5);
+    if (!ranges.length) continue;
+    const part = foundPart(row, plan.ends[0], query), ends = plan.ends[0]?.[0] ?? [line.length];
+    assert.ok((ends[part - 1] ?? 0) <= ranges[0][0] && ranges[0][0] < ends[part], "the visual line the match begins on");
+  }
+});
+
+test("GD9: a note made while whitespace is ignored finds its line in the diff that has it", () => {
+  const plain = review.anchors(diff.parse("@@ -1,5 +1,5 @@\n top\n-  a\n-X\n-  b\n+a\n+Y\n+b\n end\n", true));
+  const without = review.anchors(diff.parse("@@ -1,5 +1,5 @@\n top\n a\n-X\n+Y\n b\n end\n", true));
+  assert.deepEqual([...without.values()].map((a) => review.relocate(a, plain)?.line), [3, 3]);
+  assert.equal(review.relocate({ ...without.get("old3"), line: 9 }, plain), null);
 });

@@ -295,6 +295,84 @@ test("NLG5: a hunk of a file that is not in conflict can be staged from the diff
   assert.ok(inConflict(r));
 });
 
+// The diff of one uncommitted file, with a scroll position that a test can read.
+async function diffOf(r, path) {
+  const d = new GitDiff();
+  W.props = {};
+  d.init({}, cx);
+  d.top = 0;
+  d.scroll = { offset: () => ({ y: d.top * d.drawn.height }), scroll_to_item: (i) => { d.top = i; } };
+  d.size = { width: 1400, height: 600 };
+  d.wrap = false;
+  d.take({ root: r.root, on: null, source: { kind: "work" }, path, group: "unstaged" }, cx); await settle();
+  return d;
+}
+const cmd = async (d, name) => { d.command(name, cx); await settle(); d.render(cx); };
+
+test("GD7: while whitespace is ignored no hunk can be staged, and a viewed file stays viewed", async () => {
+  const r = repo((who, put) => { if (who === "base") { put("a.js", "if (x) {\n  one();\n  two();\n}\n"); put("b.js", "one\n"); } });
+  r.put("a.js", "if (x) {\n      one();\n  TWO();\n}\n");
+  r.put("b.js", "  one\n");
+  const d = await diffOf(r, "a.js"), changed = () => d.getRows(d.doc, false).filter((x) => x.kind === "+").map((x) => x.text.trim());
+  await cmd(d, "space");
+  assert.deepEqual(changed(), ["TWO();"]);
+  assert.doesNotMatch(words(d.render(cx)), /Stage hunk/);
+  d.stageHunk(d.doc, 0, cx); await settle();
+  assert.equal(r.git("diff", "--cached", "--name-only").out, "");
+  d.toggleViewedFile(d.file(), cx);
+  await cmd(d, "space");
+  assert.deepEqual(changed(), ["one();", "TWO();"]);
+  assert.ok(d.isViewed(d.file()), "the mark is for the whole change, however it is shown");
+  assert.match(words(d.render(cx)), /Stage hunk/);
+  d.stageHunk(d.doc, 0, cx); await settle();
+  assert.equal(r.git("diff", "--cached", "--name-only").out, "a.js", "and with whitespace shown it is staged");
+
+  const only = await diffOf(r, "b.js");
+  await cmd(only, "space");
+  assert.match(words(only.render(cx)), /只改了空白，已忽略/);
+  r.put("b.js", "    one\n"); // more of it, with the diff open
+  await only.open(cx, false);
+  only.toggleViewedFile(only.file(), cx);
+  await only.open(cx, false);
+  assert.ok(only.isViewed(only.file()), "marked as it is now, not as it was read first");
+});
+
+test("GD8: find goes through a diff cut at 6000 lines, in both layouts, and types nothing into the pane's keys", async () => {
+  const r = repo((who, put) => { if (who === "base") put("big.txt", Array.from({ length: 4000 }, (_, i) => `old ${i}`).join("\n") + "\n"); });
+  r.put("big.txt", Array.from({ length: 4000 }, (_, i) => `new ${i}${i % 1000 === 7 ? " needle" : ""}`).join("\n") + "\n");
+  const d = await diffOf(r, "big.txt");
+  assert.ok(d.doc.cut);
+  let keys = "pane"; // what has the keyboard
+  d.handle = { focus() { keys = "pane"; }, is_focused: () => keys === "pane" };
+  d.query.focus = () => { keys = "field"; };
+  const press = (key, shift = false) => { d.render(cx).node.key({ key, modifiers: { shift } }, cx); };
+  const enter = (shift) => { d.query.on_.submit({ shift }, cx); };
+  for (const mode of ["unified", "split"]) {
+    await cmd(d, mode);
+    d.top = 0;
+    await cmd(d, "find");
+    const row = () => { const x = d.drawn.rows[d.top]; return (x.right ?? x).text; };
+    d.query.set_value("NEEDLE"); d.render(cx);
+    assert.equal(row(), "new 7 needle", mode);
+    const bar = () => words({ node: find(d.render(cx), "gd-find") });
+    assert.match(bar(), /1\/2 行[^]*只查了前 6000 行/, "two of the four are in the part that is shown");
+    enter(false); assert.equal(row(), "new 1007 needle");
+    enter(false); assert.equal(row(), "new 7 needle", "round to the first");
+    enter(true); assert.equal(row(), "new 1007 needle", "and back");
+    const at = d.cur.path, hidden = d.noSpace, viewed = JSON.stringify(d.viewed);
+    for (const key of ["i", "v", "n", "s"]) press(key);
+    assert.deepEqual([d.cur.path, d.noSpace, JSON.stringify(d.viewed), row()], [at, hidden, viewed, "new 1007 needle"], "a letter typed in the bar is no command");
+    d.handle.focus();
+    press("n"); assert.equal(row(), "new 7 needle");
+    press("n", true); assert.equal(row(), "new 1007 needle");
+    await click(d.render(cx), "gd-search");
+    assert.equal(keys, "field", "the button leaves the keyboard in the field");
+    d.query.set_value("nowhere"); assert.match(bar(), /没有找到/);
+    press("escape");
+    assert.equal(find(d.render(cx), "gd-find"), null);
+  }
+});
+
 function editor() {
   const e = new FileEditor();
   e.init({}, cx);

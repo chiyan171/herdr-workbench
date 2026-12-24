@@ -87,7 +87,8 @@ export function relocate(anchor, lines) {
   const both = same.filter((l) => ["before", "after"].every((k) => anchor[k] === null || anchor[k] === l[k]));
   // An edit beside the line leaves it one of its neighbours.
   const found = both.length ? both : same.filter((l) => ["before", "after"].some((k) => anchor[k] !== null && anchor[k] === l[k]));
-  return found.length === 1 ? found[0] : found.find((l) => l.line === anchor.line) ?? null;
+  // A removed line keeps its number, whatever a diff without whitespace said is beside it.
+  return found.length === 1 ? found[0] : (anchor.side === "old" ? same : found).find((l) => l.line === anchor.line) ?? null;
 }
 
 export function feedback(source, tip, notes) {

@@ -146,6 +146,9 @@
     "cmd-alt-\\": "file-editor.other-side",
     "ctrl-shift-v": "file-editor.preview"
   },
+  "mod:git-diff": {
+    "cmd-f": "git-diff.find"
+  },
   "mod:project-search": {
     "alt-up": "project-search.older",
     "alt-down": "project-search.newer"
