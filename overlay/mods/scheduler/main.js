@@ -384,7 +384,7 @@ export default class SchedulerView extends View {
       if (!silent) { this.loading = true; this.error = null; cx.notify(); }
       let changed = !silent;
       try {
-        const { watches, damaged } = await daemonReq("GET", "/watches", null, true, (ms) => cx.sleep(ms));
+        const { watches = [], damaged = [] } = await daemonReq("GET", "/watches", null, true, (ms) => cx.sleep(ms));
         if (JSON.stringify([watches, damaged]) !== JSON.stringify([this.watches, this.damagedWatches])) changed = true;
         this.watches = schedCache.watches = watches;
         this.damagedWatches = damaged;
