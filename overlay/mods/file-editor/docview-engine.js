@@ -11,7 +11,7 @@ import {
 import { daemonBaseUrl, daemonFetch, findNodeBin, findToolBin, isAbsPath, isWinPlatform, normSlash, openExternalTarget, pathBase, pathUnder, saveFileToDownloadsWin } from "./platform-runtime.js";
 export { address, columnName, CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MARKDOWN, NATIVE_IMAGES, sizeFromBytes };
 
-const TEXT_LIMIT = 1024 * 1024, PREVIEW_LIMIT = 300 * 1000 * 1000, STAT_TTL = 4000;
+const TEXT_LIMIT = 1024 * 1024, PREVIEW_LIMIT = 300 * 1000 * 1000, STAT_TTL = 4000, waitFor = (on) => (on ? 600000 : 120000); // hc-stream.mjs may take 10 minutes
 const plat = () => herdr.window?.()?.platform ?? "", isWin = () => isWinPlatform(plat());
 const runSh = (s, args = [], opts = {}) => exec("sh", ["-c", s, "docview", ...args.map(String)], opts);
 const why = (r, fb) => extractErrorLine(r?.stderr, r?.stdout, fb);
@@ -146,8 +146,8 @@ async function daemonPost(ep, payload, { retry = true, sleepFn = null, timeoutMs
 
 export async function localCopy(src, st, _onProg, limit = PREVIEW_LIMIT) {
   if (!src.on) return src.path;
-  if (st && limit && st.size > limit) throw new Error("Too large to preview");
-  const res = await daemonPost("/fetch", { path: src.path, on: src.on, limit }, { timeoutMs: 120000 });
+  if (st && limit && st.size > limit) throw new Error(`This file exceeds the ${Math.round(limit / 1e6)} MB preview limit over SSH`);
+  const res = await daemonPost("/fetch", { path: src.path, on: src.on, limit }, { timeoutMs: waitFor(src.on) });
   if (!res?.local) throw new Error("Remote fetch failed");
   pruneCache();
   return res.local;
@@ -229,7 +229,7 @@ export const revalidateRemote = (on, path, prevKey, page = 1, sheetIdx = 0, slee
   if (!path) return Promise.resolve(null);
   const k = pKey(on, path), ep = docPreviewEpoch(on, path), seq = (revalSeq.get(k) || 0) + 1;
   revalSeq.set(k, seq);
-  return daemonPost("/revalidate", { on: on ?? "", path, prevKey: prevKey || "", page, sheetIdx }, { sleepFn, timeoutMs: 120000 }).then((rv) => {
+  return daemonPost("/revalidate", { on: on ?? "", path, prevKey: prevKey || "", page, sheetIdx }, { sleepFn, timeoutMs: waitFor(on) }).then((rv) => {
     if (docPreviewEpoch(on, path) !== ep || revalSeq.get(k) !== seq) return null;
     if (rv?.result?.state === "error") previewCache.delete(k);
     const r = rv?.changed && rv.result?.state === "ready" ? { ...rv.result, _epoch: ep } : null;
@@ -259,7 +259,7 @@ export async function loadPreview(source, { alive, update, sleep = null, fresh =
         }
       }
       const openBody = { ...reqBase, sheetIdx: 0, page: Math.max(1, Number(page) || 1), ...(keyOverride ? { keyOverride } : {}), ...(fresh ? { fresh: true } : {}) };
-      const res = await daemonPost("/open", openBody, { sleepFn: sleep, timeoutMs: 120000 });
+      const res = await daemonPost("/open", openBody, { sleepFn: sleep, timeoutMs: waitFor(source.on) });
       if (!alive() || docPreviewEpoch(source.on, source.path) !== ep) return;
       if (res?.state === "ready") {
         if (res.kind === "pages" && res.pages > 0) rememberPage(res.key, res.page, res.pages, res.path, res.ext || "png", res.width, res.height);

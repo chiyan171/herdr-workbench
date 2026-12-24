@@ -117,6 +117,7 @@ const LO_FRAMEWORKS = (() => {
 })();
 const WARM_FODP = `<?xml version="1.0" encoding="UTF-8"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" office:version="1.2" office:mimetype="application/vnd.oasis.opendocument.presentation"><office:body><office:presentation><draw:page draw:name="s1"/></office:presentation></office:body></office:document>`;
 const HC = resolveTool("hc", [path.join(os.homedir(), ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc"]) || (process.platform === "win32" ? "hc.exe" : "hc");
+const HC_STREAM = fileURLToPath(new URL("../file-editor/hc-stream.mjs", import.meta.url));
 const REMOTE_LIMIT = 300 * 1000 * 1000;
 const COMPRESSIBLE_REMOTE_EXTS = new Set(["pdf", "csv", "tsv", "md", "markdown", "txt", "rtf", "svg", "html", "htm", "xml", "json", "bmp", "tiff", "tif", "log", "yaml", "yml", "doc", "xls", "ppt", "hml"]);
 
@@ -129,6 +130,7 @@ const COMPRESSIBLE_REMOTE_EXTS = new Set(["pdf", "csv", "tsv", "md", "markdown",
 //   "L <size>\n"               -> exceeds limit
 //   "G <size> <mtime> <ino>\n" -> followed immediately by gzip -1 stream
 //   "R <size> <mtime> <ino>\n" -> followed immediately by raw file stream
+//   "B <size> <mtime> <ino>\n" -> too big for one call even with gzip: `hc exec` cuts output at 8 MB and exits 0
 const REMOTE_STAT_AND_STREAM_SH = `
 [ -e "$1" ] || { printf "M\\n"; exit 0; }
 [ -d "$1" ] && { printf "D\\n"; exit 0; }
@@ -145,13 +147,17 @@ fi
 if [ -n "$3" ] && [ "$3" = "$sz:$mt:$ino" ]; then
   printf "U\\n"; exit 0
 fi
+how=R sent="$sz"
 if [ "$2" = "1" ] && [ "$sz" -gt 1024 ] 2>/dev/null && command -v gzip >/dev/null 2>&1; then
-  printf "G %s %s %s\\n" "$sz" "$mt" "$ino"
-  exec gzip -1 -c -- "$1"
-else
-  printf "R %s %s %s\\n" "$sz" "$mt" "$ino"
-  exec cat -- "$1"
-fi`;
+  how=G
+  [ "$sz" -gt 8000000 ] && sent=$(($(gzip -1 -c -- "$1" 2>/dev/null | head -c 8000001 | wc -c)))
+fi
+[ "$sent" -gt 8000000 ] && how=B
+printf "%s %s %s %s\\n" "$how" "$sz" "$mt" "$ino"
+case $how in
+  G) exec gzip -1 -c -- "$1" ;;
+  R) exec cat -- "$1" ;;
+esac`;
 
 const extOf = (p) => { const b = path.basename(p), i = b.lastIndexOf("."); return i > 0 ? b.slice(i + 1).toLowerCase() : ""; };
 const keyOf = (p, st, on = "") => crypto.createHash("sha256").update(`${on || ""}\0${p}\0${st.size}\0${st.mtimeKey ?? Math.round(st.mtimeMs ?? 0)}\0${st.ino ?? 0}`).digest("hex").slice(0, 32);
@@ -729,6 +735,11 @@ const bumpRemoteEpoch = (idxKey) => {
   return next;
 };
 
+const fetchInPieces = (machine, remotePath, dest) => new Promise((done, fail) => {
+  execFile(process.execPath, [HC_STREAM, "get", machine, remotePath, dest], { windowsHide: true, timeout: 600000, env: { ...process.env, HERDR_HC_BIN: HC } },
+    (e, _out, stderr) => (e ? fail(new Error(stderr.trim().split("\n")[0] || e.message)) : done()));
+});
+
 async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { fresh = false } = {}) {
   const idxKey = `${machine}\0${remotePath}`;
   if (fresh) bumpRemoteEpoch(idxKey);
@@ -809,14 +820,14 @@ async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { f
       }
       if (tag === "L") {
         await exitPromise.catch(() => {});
-        throw new Error("Too large to preview");
+        throw new Error(`This file exceeds the ${Math.round((limit || REMOTE_LIMIT) / 1e6)} MB preview limit over SSH`);
       }
       if (tag === "U" && prevNow && exists(prevNow.local)) {
         await exitPromise.catch(() => {});
         if (getRemoteEpoch(idxKey) === fetchEp) prevNow.checkedAt = Date.now();
         return { local: prevNow.local, key: prevNow.key, st: prevNow.st, cached: true, rtts: 1 };
       }
-      if (tag !== "G" && tag !== "R") {
+      if (tag !== "G" && tag !== "R" && tag !== "B") {
         throw new Error(`Invalid remote stream header (${header.line.slice(0, 32)})`);
       }
       const size = Number(parts[1]), mtimeKey = parts[2] || "0", ino = parts[3] || "0";
@@ -843,11 +854,11 @@ async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { f
       if (header.rest.length > 0) passthrough.write(header.rest);
       proc.stdout.pipe(passthrough);
       proc.stdout.resume();
-      const ws = fs.createWriteStream(tmp);
-      if (tag === "G") await pipeline(passthrough, zlib.createGunzip(), ws);
-      else await pipeline(passthrough, ws);
+      if (tag === "G") await pipeline(passthrough, zlib.createGunzip(), fs.createWriteStream(tmp));
+      else if (tag === "R") await pipeline(passthrough, fs.createWriteStream(tmp));
       const code = await exitPromise;
       if (code !== 0) throw new Error(stderr.trim().split("\n")[0] || `Remote fetch failed (${code})`);
+      if (tag === "B") await fetchInPieces(machine, remotePath, tmp);
       const gotSize = fs.statSync(tmp).size;
       if (gotSize !== size) throw new Error(`Remote file changed while fetching (${gotSize} != ${size})`);
       await fsp.rename(tmp, out);

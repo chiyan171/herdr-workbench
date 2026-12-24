@@ -2,6 +2,7 @@
 // The box is this machine through a fake `hc` that cuts output at 8 MB and still exits 0, as the real one does.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
 import os from "node:os";
@@ -50,6 +51,7 @@ let daemon;
 before(async () => {
   fs.mkdirSync(root, { recursive: true });
   fs.mkdirSync(path.dirname(hc), { recursive: true });
+  fs.writeFileSync(`${tmp}/calls`, "");
   fs.symlinkSync(fileURLToPath(mods), `${tmp}/app/mods`, "junction");
   fs.writeFileSync(hc, `#!/bin/sh
 echo x >> "${tmp}/calls"
@@ -97,6 +99,13 @@ async function until(e, want, ms = 8000) {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) { e.poll(cx); if (want instanceof RegExp ? want.test(shown(e.doc()) ?? "") : shown(e.doc()) === want) return; }
   assert.fail(`the preview shows ${JSON.stringify(shown(e.doc()))}, not ${want}`);
 }
+
+const ask = async (ep, body) => {
+  const { port, token } = JSON.parse(fs.readFileSync(`${root}/daemon.json`, "utf8"));
+  const r = await fetch(`http://127.0.0.1:${port}${ep}`, { method: "POST", headers: { "Content-Type": "application/json", "x-docview-token": token }, body: JSON.stringify(body) });
+  return { ok: r.ok, ...(await r.json()) };
+};
+const calls = () => fs.readFileSync(`${tmp}/calls`, "utf8").split("\n").length - 1;
 
 for (const on of [null, "box"]) {
   const where = on ? "over SSH" : "here";
@@ -174,4 +183,42 @@ test("DN4: a file away for the moment of a save does not flash an error, and one
   e.load({ path: broken, on: null }, cx);
   await until(e, /./);
   assert.equal(e.doc().dv.preview.state, "error");
+});
+
+// `hc exec` cuts at 8 MB and says nothing, so what does not fit in one call comes in checked pieces.
+test("DN5: a document over 8 MB on the box opens whole, and one that fits a call still costs one call", posix, async () => {
+  const noise = randomBytes(9e6), line = "一行,1234567890,some text\n", limit = 8 * 1024 * 1024;
+  const files = {
+    "noise.docx": [noise, false], "noise -rf $(x) 'a'.pdf": [noise, false], "text.csv": [Buffer.from(line.repeat(4e5)), true],
+    "small.csv": [Buffer.from(line), true], "at the limit.docx": [Buffer.concat([noise], limit), false], "just under.pdf": [noise.subarray(0, 8e6), true],
+  };
+  for (const [name, [bytes, one]] of Object.entries(files)) {
+    const file = `${tmp}/${name}`;
+    fs.writeFileSync(file, bytes);
+    const from = calls(), got = await ask("/fetch", { path: file, on: "box", fresh: true });
+    assert.ok(got.ok, `${name}: ${got.error}`);
+    assert.ok(fs.readFileSync(got.local).equals(bytes), `${name} arrives whole`);
+    assert.equal(calls() - from === 1, one, `${name}: ${calls() - from} calls`);
+    const again = calls();
+    assert.equal((await ask("/fetch", { path: file, on: "box", fresh: true })).local, got.local);
+    assert.equal(calls() - again, 1, `${name}: not sent again when it did not change`);
+  }
+  assert.deepEqual(fs.readdirSync(`${root}/cache`).filter((f) => f.includes(".tmp.")), [], "no temp files stay");
+});
+
+test("DN6: a big document whose line is lost says so and leaves nothing half", posix, async () => {
+  const file = `${tmp}/lost.docx`, have = fs.readdirSync(`${root}/cache`).length;
+  fs.writeFileSync(file, randomBytes(9e6));
+  let over = false;
+  const from = calls(), got = ask("/fetch", { path: file, on: "box", fresh: true }).finally(() => { over = true; });
+  while (calls() < from + 3 && !over) await sleep(5);
+  fs.writeFileSync(down, "");
+  const { ok, error } = await got;
+  fs.rmSync(down);
+  assert.equal(ok, false);
+  assert.match(error, /lost the line/);
+  assert.equal(fs.readdirSync(`${root}/cache`).length, have);
+  const big = `${tmp}/over.pdf`;
+  fs.closeSync(fs.openSync(big, "w")); fs.truncateSync(big, 300e6 + 1);
+  assert.match((await ask("/fetch", { path: big, on: "box" })).error, /300 MB/);
 });
