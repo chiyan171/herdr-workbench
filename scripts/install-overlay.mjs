@@ -6,6 +6,7 @@ import {
   recoverInterruptedTx, releaseTargetLock, rollbackLatestGeneration, uninstallWorkbench,
   writeRuntimeEnvironment,
 } from "./install-lib.mjs";
+import { agentGuide } from "../overlay/mods/powertools-settings/agent-guide.mjs";
 
 const overlay = path.resolve(import.meta.dirname, "../overlay");
 
@@ -55,7 +56,7 @@ function install(target) {
   }
 }
 
-const [mode, target] = process.argv.slice(2);
+const [mode, target, option] = process.argv.slice(2);
 try {
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || (major === 22 && minor < 5)) throw new Error("Node.js 22.5 or later is required.");
@@ -74,12 +75,16 @@ try {
       break;
     case "install":
       result = { ...install(target), target, layout };
+      // The workbench is in place by now, whatever comes of this.
+      try { result.agentGuide = agentGuide(option === "--agent-guide" ? "on" : "refresh", target); }
+      catch (error) { result.agentGuide = { ok: false, error: error.message }; }
       break;
     case "rollback":
       result = rollbackLatestGeneration(target);
       break;
     case "uninstall":
       result = uninstallWorkbench(target, overlay);
+      if (result.ok) result.agentGuide = agentGuide("off", target).files;
       break;
     default:
       throw new Error(`Unknown mode: ${mode}`);

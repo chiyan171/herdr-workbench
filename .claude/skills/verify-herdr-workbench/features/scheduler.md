@@ -10,6 +10,7 @@ A person sets up tasks that run a shell command or an agent at set times, and re
 - `sched-history` shows the runs of a task. A click on a run opens all it wrote in the Files tab.
 - `sched-live` sends the prompt to an agent in a terminal and follows its turn to the end: done, failed, waits for you, quit, or out of time.
 - `sched-notice` tells the person of a run that went badly, in the window or, when nobody can see that, through the system.
+- `sched-cli` lets an agent make and run tasks: `node $H/mods/scheduler/sched-cli.mjs save`. A task that runs things without asking waits until the person switches it on.
 - `sched-agent-item` keeps the background process after a reboot (macOS login item).
 
 ## How to get to it (user POV)
@@ -29,6 +30,7 @@ Preconditions:
 - **Fire.** Wait 62 s. `cat $WBV_DIR/home/ran.log` has a line for each minute, and `$J/runs/job_demo.jsonl` has a record for each run.
 - **Failed run, panel closed.** Seed a task with `"prompt":"echo why >&2; exit 2"` and never open the panel. After the first failure plus 10 s, `$WBV_DIR/notices.log` has one line for it, and still one after the next failures. `$J/outputs/<id>/` has a file of mode 600 for each run (30 at most, 1 MB each). Then `node $V do tabs-names.open-scheduler-tab`, `node $V see "完整输出"`: the panel opens on that task.
 - **Live terminal.** Save a task with `"agent":"claude","sessionMode":"live-terminal"` through the panel's process (`POST /jobs/save`, port and token in `$J/daemon.json`), then `POST /jobs/run` with `"wait":true`. It answers after the stub's 6 s, not at once, and `$J/outputs/<id>/` holds the terminal's text.
+- **Task from an agent.** In a terminal of the window: `echo '{"name":"Nightly build","prompt":"make","agent":"shell","schedule":{"mode":"times","times":["23:00"],"daysOfWeek":[1]}}' | node ~/.config/herdr-app/mods/scheduler/sched-cli.mjs save`. The answer has `waitsForUser`, and the panel shows `等你开启` in the row and why in the details. `toggle <id>` and `run <id>` are refused. With `"agent":"claude"` the task is on at once and `yolo` is false.
 - **Open a run's output.** **Not driven yet** in the window: `node $V click "完整输出"`.
 - **Refresh.** `node $V do scheduler.refresh` reads the state again.
 - **Damaged file.** Stop the process (see Gotchas), cut `$J/jobs.json` in half, `node $V do scheduler.refresh`, `node $V see "定时任务文件读不了"`. The file stays as it was. Put the good file back and refresh: the tasks return without a restart.

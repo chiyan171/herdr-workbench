@@ -671,6 +671,7 @@ export function normalizeJob(raw) {
     maxTurnsPerSession: Math.max(0, Number(r.maxTurnsPerSession) || 0),
     yolo: r.yolo !== false,
     precheck: String(r.precheck || "").trim(),
+    needsOk: Boolean(r.needsOk), // an agent made it, and it runs things without asking: the person switches it on
     timeoutSec: Math.max(30, Math.min(86400, Number(r.timeoutSec) || 600)),
     missedRunGraceMinutes: Math.max(0, Math.min(1440, Number(r.missedRunGraceMinutes ?? 15))),
     overlapPolicy: r.overlapPolicy === "queue" ? "queue" : "skip",

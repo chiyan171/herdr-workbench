@@ -1053,7 +1053,7 @@ export default class SchedulerView extends View {
         .when(Boolean(job.reasoningEffort), (e) => e.child(div().flex_none().px(4).h(15).flex().items_center().rounded(4).bg(tint(t.accent, "1a")).text_size(9).text_color(t.accent).child(job.reasoningEffort)))
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(job.enabled ? t.foreground : t.dim).child(job.name))
         .child(div().flex_none().text_size(10).text_color(st.color).child(st.text))
-        .child(div().flex_none().text_size(10).text_color(t.muted).child(job.enabled ? formatCountdown(job.nextRunAt) : "已暂停")))
+        .child(div().flex_none().text_size(10).text_color(t.muted).child(job.enabled ? formatCountdown(job.nextRunAt) : job.needsOk ? "等你开启" : "已暂停")))
       // Row 2: schedule + project + bound session
       .child(h_flex().w_full().min_w(0).gap(6).items_center()
         .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).child(describeSchedule(job.schedule)))
@@ -1292,6 +1292,8 @@ export default class SchedulerView extends View {
       .child(v_flex().flex_none().m(8).p(10).gap(4).rounded(8).border_1().border_color(t.border).bg(t.raised).shadow_xs()
         .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.muted).child(`调度: ${describeSchedule(job.schedule)}  ·  目录: ${job.cwd || "~"}${job.model ? `  ·  模型: ${job.model}` : ""}${job.reasoningEffort ? `  ·  推理: ${job.reasoningEffort}` : ""}`))
         .child(div().w_full().min_w(0).truncate().text_size(11).text_color(t.dim).child(`绑定会话: ${job.sessionId || job.liveTerminal || "尚未创建"}  ·  轮数: ${job.turnsInSession || 0}  ·  累计: ${job.runCount || 0} 次`))
+        .when(job.needsOk, (e) => e.child(div().w_full().min_w(0).text_size(11).text_color(t.blocked)
+          .child("Agent 建或改的任务，会不经询问直接执行。点「编辑」看过内容，再点「已暂停」开启。")))
         .when((job.nextRuns || []).length > 0, (e) => e.child(div().w_full().min_w(0).truncate().text_size(10.5).text_color(t.accent)
           .child(`下次触发: ${job.nextRuns.slice(0, 3).map(formatRunTime).join("  ·  ")}`))))
       // Runs list

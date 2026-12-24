@@ -339,6 +339,10 @@ function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
   });
 }
 
+const runsUnasked = (job) => job.yolo || job.agent === "shell" || job.agent === "pi" || Boolean(job.precheck);
+const whatRuns = (job) => JSON.stringify([job.agent, job.cwd, job.prompt, job.precheck, job.sessionMode]);
+const NEEDS_OK = "这个任务会不经询问直接执行，要用户在「定时任务」面板里看过后开启";
+
 /** A notice of the system's own: it is still in its list when the person comes back. */
 export function systemNotice(title, body, platform = process.platform) {
   if (platform === "darwin") {
@@ -820,7 +824,8 @@ export async function createSchedulerDaemon({
         if (!String(body.prompt ?? "").trim()) return send(400, { error: "Prompt 不能为空" });
         const idx = jobs.findIndex((j) => j.id === body.id);
         const existing = idx >= 0 ? jobs[idx] : null;
-        const patch = { ...body };
+        const { by, ...patch } = body;
+        if (by === "cli" && patch.yolo) return send(400, { error: "自动放行权限只能由用户在「定时任务」面板里打开，请去掉 yolo" });
         if (!existing) patch.yolo ??= false; // a stored task without the field is from when it was always on
         if (patch.sessionBindMode === "existing" && typeof patch.sessionId === "string" && patch.sessionId.trim()) {
           const trimmedSid = patch.sessionId.trim();
@@ -838,6 +843,11 @@ export async function createSchedulerDaemon({
         if (existing && !existing.enabled && ["ok", "sent"].includes(existing.lastStatus) && onceDue(existing, existing.lastRunAt)
           && JSON.stringify(patch.schedule) !== JSON.stringify(existing.schedule)) patch.enabled ??= true;
         const merged = normalizeJob({ ...(existing || {}), ...patch, id: existing?.id || body.id, updatedAt: Date.now() });
+        // What an agent writes never runs without the person: it asks for permission as it runs, or waits to be switched on.
+        if (by === "cli") {
+          merged.needsOk = runsUnasked(merged) && (!existing || existing.needsOk || whatRuns(existing) !== whatRuns(merged));
+          if (merged.needsOk) merged.enabled = false;
+        } else if (merged.enabled) merged.needsOk = false;
         if (idx >= 0) jobs[idx] = merged;
         else jobs.unshift(merged);
         saveJobs();
@@ -846,7 +856,10 @@ export async function createSchedulerDaemon({
       if (req.method === "POST" && u.pathname === "/jobs/toggle") {
         const job = jobs.find((j) => j.id === body.id);
         if (!job) return send(404, { error: "Job not found" });
-        job.enabled = typeof body.enabled === "boolean" ? body.enabled : !job.enabled;
+        const enabled = typeof body.enabled === "boolean" ? body.enabled : !job.enabled;
+        if (enabled && job.needsOk && body.by === "cli") return send(409, { error: NEEDS_OK });
+        job.enabled = enabled;
+        if (enabled) job.needsOk = false;
         job.updatedAt = Date.now();
         saveJobs();
         return send(200, { ok: true, job: enrichJob(job) });
@@ -917,6 +930,7 @@ export async function createSchedulerDaemon({
       if (req.method === "POST" && u.pathname === "/jobs/run") {
         const job = jobs.find((j) => j.id === body.id);
         if (!job) return send(404, { error: "Job not found" });
+        if (job.needsOk && body.by === "cli") return send(409, { error: NEEDS_OK });
         if (body.wait) {
           const out = await executeJob(job.id, { manual: body.respectPrecheck ? false : true });
           return send(200, { ...out, job: enrichJob(job) });

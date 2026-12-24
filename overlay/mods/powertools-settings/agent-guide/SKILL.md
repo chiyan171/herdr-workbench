@@ -1,0 +1,72 @@
+---
+name: herdr-workbench
+description: Work with the user's Herdr window. Use when $HC_TERMINAL_ID is set and the user wants another agent to help (a reviewer, an implementer), wants to see a web page, an image or a file beside the chat, or wants something done on a schedule. 用户要找别的 Agent 帮忙（评审、实现）、要看网页/图片/文件、要建或查定时任务时用。
+---
+
+# Herdr Workbench
+
+This works in a terminal of Herdr on the user's own computer. If `$HC_TERMINAL_ID` is empty, or `herdr-app status` fails, tell the user instead of guessing.
+
+## Let another agent do a part
+
+Read `hc --skill` first: it is the manual for helpers. The short form:
+
+```sh
+hc templates                       # roles that are ready, such as reviewer and implementer
+hc run --bg --name review --cwd "$PWD" reviewer "Review only src/x.js. Write the result to /abs/path/review.html. Report with hc send $HC_TERMINAL_ID when done or stuck."
+hc wait --children all             # one wait per tool call
+```
+
+- Give each helper a name, an exact scope, and a file for a long result. The user sees it in the sidebar.
+- The templates start Claude Code. For another agent, name its command instead of the template, such as `codex --no-daemon`.
+- Start a helper with its normal permissions. If it is `blocked`, it waits for the user: say so, do not force it.
+- Read the result yourself before you call it done. Then `hc kill review; hc rm review`.
+
+## Show the user something
+
+Only when the user wants to see it. Paths are absolute.
+
+| What | `--mod` | `--props` |
+|---|---|---|
+| Web page | `web-viewer` | `{"url":"http://127.0.0.1:5173/"}` |
+| Local HTML | `web-viewer` | `{"file":"/abs/path/review.html"}` |
+| Image, PDF, Office file | `docview` | `{"file":"/abs/path/shot.png"}` |
+| Text or code, to read or edit | `file-editor` | `{"file":"/abs/path/notes.md"}` |
+
+In a new tab, or beside your own terminal. `herdr-app ls` gives the `pane` of the terminal `$HC_TERMINAL_ID`:
+
+```sh
+herdr-app do tab.new --name review --mod web-viewer --props '{"file":"/abs/path/review.html"}'
+herdr-app do pane.split --direction right --pane <pane> --mod web-viewer --props '{"file":"/abs/path/review.html"}'
+```
+
+`web-viewer` works on macOS only. Elsewhere use `file-editor` for an HTML file, and give the user the address of a web page. Windows PowerShell 5.1 drops the inner quotes: write them as `\"`.
+
+## Do something on a schedule
+
+```sh
+node "{{SCHED_CLI}}" list
+node "{{SCHED_CLI}}" save job.json      # or the JSON on standard input
+node "{{SCHED_CLI}}" run <id> --wait    # try it once; its answer says how it went
+node "{{SCHED_CLI}}" runs <id>          # the last runs, each with the file that holds its whole output
+node "{{SCHED_CLI}}" toggle <id>        # pause it, or switch it on again
+node "{{SCHED_CLI}}" remove <id>
+```
+
+```json
+{
+  "name": "Morning PR check",
+  "prompt": "List the open PRs of this repo that wait for me, most urgent first.",
+  "agent": "claude",
+  "cwd": "/abs/path/repo",
+  "schedule": { "mode": "times", "times": ["09:00"], "daysOfWeek": [1, 2, 3, 4, 5] }
+}
+```
+
+- `schedule` is one of: `{"mode":"times","times":["09:00"],"daysOfWeek":[1]}` (0 is Sunday), `{"mode":"interval","everyMinutes":30,"daysOfWeek":[1,2,3,4,5]}`, `{"mode":"once","at":"2030-01-31 09:00"}`, `{"mode":"cron","expr":"0 9 * * 1-5"}`. Times are the computer's own.
+- `agent`: `claude`, `antigravity`, `codex`, `opencode`, `pi`, or `shell` (then `prompt` is a command).
+- Optional: `sessionMode` (`single-session` keeps one conversation, `ephemeral` starts fresh each time), `timeoutSec` (600), `overlapPolicy` (`skip` or `queue`), `missedRunGraceMinutes` (15), `model`.
+- To change a task, save it again with its `id`, `prompt` and `schedule`. What you leave out stays as it is.
+- Nobody is there to approve anything while it runs. What needs a permission is refused, and the run counts as `denied`. Only the user can switch that off, in the panel (`定时` in the sidebar). Do not ask for it unless the task cannot work without it.
+- A task that runs commands without asking (`shell`, `pi`, `precheck`) is saved switched off. The answer says so: tell the user to look at it in the panel and switch it on.
+- Tell the user what you saved, when it runs next, and how to stop it.

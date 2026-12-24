@@ -61,7 +61,7 @@ test("RC2: duplicated helper files across mods remain byte-identical (zero silen
     "platform-runtime.js": [
       "agent-orchestrator", "agent-usage", "browser-annotator", "docview", "editor-links",
       "file-editor", "file-explorer", "git-diff", "git-panel", "go-to-file",
-      "pane-names", "project-search", "prompt-manager", "scheduler", "session-manager",
+      "pane-names", "powertools-settings", "project-search", "prompt-manager", "scheduler", "session-manager",
     ],
     "sidebar.js": ["side-names", "tabs-names"],
     "tab-tools.js": ["pane-names", "tabs-names"],
