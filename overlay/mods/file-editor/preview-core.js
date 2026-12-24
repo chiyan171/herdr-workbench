@@ -89,16 +89,24 @@ export function csvEdit(text, row, cell, column, separator, value) {
   const q = !value || raw.startsWith('"') || /[,;\t"\r\n]/.test(value);
   return { range: { start: cell?.start ?? row.end, end: cell?.end ?? row.end }, insert: (cell ? "" : separator.repeat(column + 1 - row.columns)) + (q ? `"${value.replace(/"/g, '""')}"` : value) };
 }
-export function csv(text, page, columnPage = 0) {
+export function csv(...args) { const run = csvSteps(...args); for (;;) { const { done, value } = run.next(); if (done) return value; } }
+// Herdr stops a script that runs for about half a second. Between two of these steps a long text can let go.
+const STEP = 200000;
+export function* csvSteps(text, page, columnPage = 0) {
   const bom = text.charCodeAt(0) === 0xfeff ? 1 : 0, rows = [], start = page * CSV_ROWS, fc = columnPage * CSV_COLS;
   let q = false; const cnt = new Map([[",", 0], [";", 0], ["\t", 0]]);
-  for (let i = bom; i < text.length; i++) { const ch = text[i]; if (ch === '"') q = !q; if (q) continue; if (ch === "\n" || ch === "\r") break; if (cnt.has(ch)) cnt.set(ch, cnt.get(ch) + 1); }
+  for (let i = bom; i < text.length; i++) { if (i % STEP === STEP - 1) yield; const ch = text[i]; if (ch === '"') q = !q; if (q) continue; if (ch === "\n" || ch === "\r") break; if (cnt.has(ch)) cnt.set(ch, cnt.get(ch) + 1); }
   const sep = [...cnt].sort((a, b) => b[1] - a[1])[0][0];
   let cells = [], rc = 0, cols = 0, col = 0, from = bom, clipped = false, open = false; q = false;
   const vis = () => rc >= start && rc < start + CSV_ROWS;
   const endCell = (end) => { if (vis() && col >= fc && col < fc + CSV_COLS) { const s = csvValue(text.slice(from, Math.min(end, from + 1004))); if (s.length > 500) clipped = true; cells.push({ start: from, end, display: s.slice(0, 500).replace(/[\uD800-\uDBFF]$/, "") }); } col++; };
   const endRow = (end) => { endCell(end); if (vis()) rows.push({ cells, end, columns: col }); cols = Math.max(cols, col); rc++; col = 0; cells = []; open = false; };
-  for (let i = bom; i < text.length; i++) {
+  const special = new RegExp(`["\\r\\n${sep}]`, "g");
+  for (let i = bom, rest = STEP; i < text.length; i++) {
+    if (i >= rest) { rest = i + STEP; yield; }
+    special.lastIndex = i;
+    const at = special.exec(text)?.index ?? text.length;
+    if (at > i) { if (!q) open = true; i = at; if (at === text.length) break; }
     const ch = text[i];
     if (q) { if (ch === '"') { if (text[i + 1] === '"') i++; else q = false; } }
     else if (ch === '"' && i === from) { q = true; open = true; }

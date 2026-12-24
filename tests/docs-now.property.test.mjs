@@ -256,3 +256,21 @@ test("DN7: a picture and a text over 8 MB on the box come whole into the editor'
   fs.writeFileSync(down, "");
   try { await assert.rejects(previews.readLargeText(text, "box"), /lost the line/); } finally { fs.rmSync(down); }
 });
+
+// Herdr stops a script that runs for about half a second, and a long CSV takes longer than that to read.
+test("DN8: a CSV of 11 MB on the box shows its rows, read in slices, and turns its pages", posix, async () => {
+  const file = `${tmp}/long.csv`, rows = 4e5;
+  fs.writeFileSync(file, `Name,Number\n${Array.from({ length: rows }, (_, i) => `"row, ${i + 1}",${i * 7919}`).join("\n")}\n`);
+  const { e } = await open(file, "box"), d = e.doc(), slept = cx.sleep;
+  let pauses = 0;
+  cx.sleep = (ms) => { if (ms === 0) pauses++; return slept(ms); };
+  try {
+    const ready = async (page) => { for (const end = Date.now() + 30000; d.csv?.page !== page && Date.now() < end;) await sleep(20); assert.equal(d.csv?.page, page, d.error ?? "still loading"); };
+    await ready(0);
+    assert.deepEqual([d.csv.rowCount, d.csv.columns, d.csv.rows[1].cells[0].display], [rows + 1, 2, "row, 1"]);
+    assert.ok(pauses >= d.csv.text.length / 250000, `${pauses} pauses`);
+    e.previewPage(d, 1, cx);
+    await ready(1);
+    assert.equal(d.csv.rows[0].cells[0].display, "row, 50");
+  } finally { cx.sleep = slept; }
+});

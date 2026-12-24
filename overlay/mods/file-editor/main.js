@@ -185,6 +185,22 @@ function hint(text, command) {
   return bound ? `${text} (${keyLabel(bound.keys)})` : text;
 }
 
+function* readCsv(d, src) {
+  let result = yield* previews.csvSteps(src, d.csvPage, d.csvColumnPage);
+  const lastRowPage = Math.max(0, Math.ceil(result.rowCount / previews.CSV_ROWS) - 1);
+  const lastColumnPage = Math.max(0, Math.ceil(result.columns / previews.CSV_COLS) - 1);
+  if (d.csvPage > lastRowPage || d.csvColumnPage > lastColumnPage) {
+    d.csvPage = Math.min(d.csvPage, lastRowPage);
+    d.csvColumnPage = Math.min(d.csvColumnPage, lastColumnPage);
+    result = yield* previews.csvSteps(src, d.csvPage, d.csvColumnPage);
+  }
+  for (const row of result.rows) for (const cell of row.cells) {
+    cell.link = Boolean(edit.firstUrl(cell.display));
+    cell.label = cell.display.replace(/\r\n|\r|\n/g, " ↵ ");
+  }
+  d.csv = { ...result, text: src, page: d.csvPage, columnPage: d.csvColumnPage };
+}
+
 // Module-local tab ownership table (auto-cleared on mod hot-reload, prevents cross-Space tab hijack).
 const liveFileEditorTabs = new Map();
 
@@ -1960,7 +1976,7 @@ export default class FileEditor extends View {
     }
     const { kind, path, on, text } = d, binary = previews.binary(kind), isHtml = kind === "html";
     const plan = previews.htmlPreviewPlan({ kind, dirty: d.dirty, readonly: d.readonly, hasState: Boolean(d.state), largeHtml: d.largeHtml });
-    if (kind === "csv" && d.preview && (d.state || d.fullText)) { this.loadCsv(d); return; }
+    if (kind === "csv" && d.preview && (d.state || d.fullText)) { this.loadCsv(d, cx); return; }
     if (!binary && !isHtml && (!d.preview || !d.state)) return;
     if (isHtml && !d.preview) return;
     if (!binary && kind !== "svg" && !isHtml) return;
@@ -2039,22 +2055,18 @@ export default class FileEditor extends View {
     if (d.kind === "html" || d.kind === "svg") d.sourceLinks = edit.sourceUrls(text);
   }
 
-  loadCsv(d) {
+  loadCsv(d, cx) {
     const src = d.fullText ?? (d.readonly && !d.dirty && d.base ? d.base : d.text) ?? "";
     if (!src || (d.csv?.text === src && d.csv.page === d.csvPage && d.csv.columnPage === d.csvColumnPage)) return;
-    let result = previews.csv(src, d.csvPage, d.csvColumnPage);
-    const lastRowPage = Math.max(0, Math.ceil(result.rowCount / previews.CSV_ROWS) - 1);
-    const lastColumnPage = Math.max(0, Math.ceil(result.columns / previews.CSV_COLS) - 1);
-    if (d.csvPage > lastRowPage || d.csvColumnPage > lastColumnPage) {
-      d.csvPage = Math.min(d.csvPage, lastRowPage);
-      d.csvColumnPage = Math.min(d.csvColumnPage, lastColumnPage);
-      result = previews.csv(src, d.csvPage, d.csvColumnPage);
-    }
-    for (const row of result.rows) for (const cell of row.cells) {
-      cell.link = Boolean(edit.firstUrl(cell.display));
-      cell.label = cell.display.replace(/\r\n|\r|\n/g, " ↵ ");
-    }
-    d.csv = { ...result, text: src, page: d.csvPage, columnPage: d.csvColumnPage };
+    const reading = readCsv(d, src);
+    if (!d.fullText) { while (!reading.next().done); return; }
+    const job = d.csvJob;
+    if (job?.src === src && job.page === d.csvPage && job.columnPage === d.csvColumnPage) return;
+    const own = d.csvJob = { src, page: d.csvPage, columnPage: d.csvColumnPage };
+    cx.spawn(async cx => {
+      while (d.csvJob === own && this.docs.includes(d) && !reading.next().done) await cx.sleep(0);
+      if (d.csvJob === own) { d.csvJob = null; cx.notify(); }
+    });
   }
 
   startCsv(d, rowIndex, column, cx) {
@@ -2092,7 +2104,7 @@ export default class FileEditor extends View {
     state.release();
     if (this.apply(d, replacement)) {
       this.changed(d, cx);
-      if (d.kind === "csv") this.loadCsv(d);
+      if (d.kind === "csv") this.loadCsv(d, cx);
     }
     this.store();
     if (cancel) this.look(d, cx);
@@ -2107,7 +2119,7 @@ export default class FileEditor extends View {
     if (d.kind === "csv" && d.preview && d.csv) {
       this.finishCsv(d, cx);
       d.csvPage = Math.max(0, Math.min(Math.ceil(d.csv.rowCount / previews.CSV_ROWS) - 1, d.csvPage + step));
-      this.loadCsv(d);
+      this.loadCsv(d, cx);
     }
   }
 
@@ -2115,7 +2127,7 @@ export default class FileEditor extends View {
     this.finishCsv(d, cx);
     const last = Math.max(0, Math.ceil(d.csv.columns / previews.CSV_COLS) - 1);
     d.csvColumnPage = Math.max(0, Math.min(last, d.csvColumnPage + step));
-    this.loadCsv(d);
+    this.loadCsv(d, cx);
   }
 
   // The file's text, as it is on disk, becomes the editor's. It is one step for undo, so the text
