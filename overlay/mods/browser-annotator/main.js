@@ -373,7 +373,7 @@ export default class BrowserAnnotator extends View {
                 return out;
               }).track_scroll(this.tabsScroll).size_full()
                 .on_item_click((id, cx) => { const tb = this.tabs.find((x) => x.id === id); if (tb) this.attachTab(tb, cx); })
-                .on_item_secondary_click((id, cx) => { const tb = this.tabs.find((x) => x.id === id); if (tb) this.captureTab(tb, cx); })))
+                .on_item_secondary_click((id, _event, cx) => { const tb = this.tabs.find((x) => x.id === id); if (tb) this.captureTab(tb, cx); })))
             .child(scrollLane("ba-tabs-vlist")));
 
     const histPane = v_flex().flex_1().h_full().min_w(0).min_h(0).overflow_hidden()
@@ -398,7 +398,7 @@ export default class BrowserAnnotator extends View {
               return out;
             }).track_scroll(this.histScroll).size_full()
               .on_item_click((id, cx) => { const h = this.history.find((x) => x.id === id); if (h) this.resendHistory(h, cx); })
-              .on_item_secondary_click((id, cx) => { const h = this.history.find((x) => x.id === id); if (h) { cx.write_to_clipboard(h.prompt || ""); notify({ title: "已复制标注修复 Prompt", level: "info", timeout: 1800 }); } })))
+              .on_item_secondary_click((id, _event, cx) => { const h = this.history.find((x) => x.id === id); if (h) { cx.write_to_clipboard(h.prompt || ""); notify({ title: "已复制标注修复 Prompt", level: "info", timeout: 1800 }); } })))
           .child(scrollLane("ba-hist-vlist")));
 
     return v_flex().id("browser-annotator").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(12.5)

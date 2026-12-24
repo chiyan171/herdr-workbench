@@ -2537,7 +2537,7 @@ export default class GitPanel extends View {
                   const row = rows.find((r) => r.key === key);
                   if (row) this.handleWorkRowClick(row, hit, here, cx);
                 })
-                .on_item_secondary_click((key, cx) => {
+                .on_item_secondary_click((key, _event, cx) => {
                   const row = rows.find((r) => r.key === key);
                   if (!row) return;
                   if (row.type === "file") {
@@ -2623,7 +2623,7 @@ export default class GitPanel extends View {
                   const row = rows.find((r) => r.key === key);
                   if (row) this.handleWorkRowClick(row, hit, here, cx);
                 })
-                .on_item_secondary_click((key, cx) => {
+                .on_item_secondary_click((key, _event, cx) => {
                   const row = rows.find((r) => r.key === key);
                   if (!row) return;
                   if (row.type === "file") {
