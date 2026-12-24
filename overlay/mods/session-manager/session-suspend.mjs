@@ -116,7 +116,7 @@ function isShellAgentSafeToKey(info) {
 }
 
 // Force-interrupt and gracefully return a live agent terminal to its shell (or exit direct-exec terminal).
-// Re-verifies `hc get` before EVERY keystroke so `ctrl+d` is NEVER sent to bare zsh!
+// Re-verifies `hc get` before EVERY keystroke so no key is sent once the shell is back.
 export async function terminateAgentTerminal(
   candidate,
   {
@@ -149,13 +149,6 @@ export async function terminateAgentTerminal(
   const pollSchedule = isRemote ? [60, 100, 150, 200] : [15, 25, 40, 60, 80];
 
   const t = {
-    escWait: timings.escWait ?? 120,
-    busyCtrlC1: timings.busyCtrlC1 ?? 250,
-    busyCtrlC2: timings.busyCtrlC2 ?? 450,
-    // Remote SSH agents (e.g. Claude Code over tailcat) often take 0.5-1.2s to flush JSONL on EOF;
-    // waiting slightly longer before sending Ctrl+C prevents late Kitty Ctrl+C (`9;5u`) leaking into zsh.
-    ctrlD1: timings.ctrlD1 ?? (isRemote ? 1200 : 450),
-    ctrlC1: timings.ctrlC1 ?? 220,
     ctrlC2: timings.ctrlC2 ?? (isRemote ? 1500 : 1200),
     sigIntWait: timings.sigIntWait ?? (isRemote ? 800 : 450),
     sigTermWait: timings.sigTermWait ?? (isRemote ? 950 : 650),
@@ -271,8 +264,7 @@ export async function terminateAgentTerminal(
     return isDone(info);
   };
 
-  const sendKeyAndCheck = async (keysArg, waitMs) => {
-    const keyList = Array.isArray(keysArg) ? keysArg : [keysArg];
+  const sendKeyAndCheck = async (keyList, waitMs) => {
     const skipFirstRefresh = !sentFirstKey && !usedInitialFreshSkip && !abortIfEscalatedFromIdle
       && initialInfo && (Date.now() - initialVerifiedAt) < 150;
     if (skipFirstRefresh) {
@@ -365,47 +357,13 @@ export async function terminateAgentTerminal(
     }
   }
 
-  // Phase 1: Force-interrupt busy/working agent cleanly
-  if (!exited && isTerminalBusy(info)) {
-    if (await sendKeyAndCheck("esc", t.escWait)) { exited = true; method = "esc"; }
-    if (abortedResult) return abortedResult;
-    if (!exited && await sendKeyAndCheck("ctrl+c", t.busyCtrlC1)) { exited = true; method = "busy-ctrl+c#1"; }
-    if (abortedResult) return abortedResult;
-    if (!exited && await sendKeyAndCheck("ctrl+c", t.busyCtrlC2)) { exited = true; method = "busy-ctrl+c#2"; }
-    if (abortedResult) return abortedResult;
-  }
-
-  const isWinShell = ["powershell", "pwsh", "cmd"].includes(normProc((info.argv ?? [])[0] || ""));
-  // Phase 2: Graceful CLI exit keys (allows CLIs to flush state & print resume ID)
-  // Foreground metadata can lag exit. A second EOF would close the parent shell.
-  // On Windows shells (PowerShell/PSReadLine/CMD), skip ctrl+d so PSReadLine never closes the parent shell.
-  // On remote SSH machines, send double `ctrl+c` in ONE RPC (`hc keys <addr> ctrl+c ctrl+c`) so SSH RTT never
-  // expires Claude/Codex/AGY's ~1s "Press Ctrl-C again to exit" confirmation window!
-  const keySteps = isWinShell
-    ? (isRemote
-      ? [
-        [["ctrl+c", "ctrl+c"], t.ctrlC2, "ctrl+c*2#1"],
-        [["ctrl+c", "ctrl+c"], t.ctrlC2, "ctrl+c*2#2"],
-      ]
-      : [
-        ["ctrl+c", t.ctrlC1, "ctrl+c#1"],
-        ["ctrl+c", t.ctrlC2, "ctrl+c#2"],
-      ])
-    : (isRemote
-      ? [
-        ["ctrl+d", t.ctrlD1, "ctrl+d#1"],
-        [["ctrl+c", "ctrl+c"], t.ctrlC2, "ctrl+c*2#1"],
-      ]
-      : [
-        ["ctrl+d", t.ctrlD1, "ctrl+d#1"],
-        ["ctrl+c", t.ctrlC1, "ctrl+c#1"],
-        ["ctrl+c", t.ctrlC2, "ctrl+c#2"],
-      ]);
-  for (let i = 0; i < keySteps.length && !exited; i++) {
-    const [key, waitMs, label] = keySteps[i];
-    if (await sendKeyAndCheck(key, waitMs)) {
+  // Phase 2: Ask the agent to quit, so it saves its state and prints its resume command. Both ctrl+c go in one call: apart,
+  // a slow link outlasts the ~1 s in which the agent waits for the second. A busy agent takes the first two as "stop
+  // working" and quits on the next two. Never ctrl+d: it can arrive after the agent has left, and closes the shell.
+  for (let i = 1; i <= 2 && !exited; i++) {
+    if (await sendKeyAndCheck(["ctrl+c", "ctrl+c"], t.ctrlC2)) {
       exited = true;
-      method = label;
+      method = `ctrl+c*2#${i}`;
     }
     if (abortedResult) return abortedResult;
   }
@@ -457,6 +415,7 @@ export async function terminateAgentTerminal(
   }
 
   // Phase 3b: Remote POSIX signal escalation for stubborn shell-wrapped SSH agents (targets ONLY verified foreground PID, NEVER parent shell!)
+  const isWinShell = ["powershell", "pwsh", "cmd"].includes(normProc((info.argv ?? [])[0] || ""));
   if (!exited && allowSignals && isRemote && machine && shellWrapped && !isWinShell) {
     info = await hcGetRetry(addr);
     if (isDone(info)) {

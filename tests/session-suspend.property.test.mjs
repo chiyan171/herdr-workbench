@@ -341,7 +341,7 @@ test("SS6: real session-suspend.mjs subprocess with mock hc handles idle, busy f
       address: "t_idle", state: "live", pid: 100, argv: ["/bin/zsh", "-l"], cwd: "/work/a",
       foreground: { pid: 101, name: "agy", argv: ["agy", "--conversation=11111111-1111-1111-1111-111111111111"], cwd: "/work/a" },
       status: { state: "idle", app: "antigravity" },
-      exitAfterKey: "ctrl+d",
+      exitAfterKey: "ctrl+c",
       screenAfterExit: "bye\nuser % ",
     },
     t_busy: {
@@ -349,21 +349,21 @@ test("SS6: real session-suspend.mjs subprocess with mock hc handles idle, busy f
       foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/work/b" },
       status: { state: "working", app: "claude" },
       requiresInterrupt: true,
-      exitAfterKey: "ctrl+d",
+      exitAfterKey: "ctrl+c",
       screenAfterExit: "\x1b[32mResume:\x1b[0m claude --resume 22222222-2222-2222-2222-222222222222\nuser % ",
     },
     t_empty: {
       address: "t_empty", state: "live", pid: 300, argv: ["/bin/zsh", "-l"], cwd: "/work/a",
       foreground: { pid: 301, name: "agy", argv: ["agy"], cwd: "/work/a" },
       status: { state: "idle", app: "antigravity" },
-      exitAfterKey: "ctrl+d",
+      exitAfterKey: "ctrl+c",
       screenAfterExit: "Antigravity CLI exited.\nuser % ",
     },
     "remote-a/t_rem": {
       address: "remote-a/t_rem", state: "live", pid: 400, argv: ["/bin/zsh", "-l"], cwd: "/srv/app",
       foreground: { pid: 401, name: "codex", argv: ["codex", "resume", "33333333-3333-3333-3333-333333333333"], cwd: "/srv/app" },
       status: { state: "idle", app: "codex" },
-      exitAfterKey: "ctrl+d",
+      exitAfterKey: "ctrl+c",
       screenAfterExit: "user % ",
     },
   };
@@ -533,11 +533,11 @@ process.exit(0);
     assert.equal(sendOut.results.find((r) => r.address === "t_vim")?.reason, "terminal-busy");
     assert.equal(sendOut.results.find((r) => r.address === "t_gone")?.reason, "terminal-closed");
 
-    // 4. Verify mock hc logs: ZERO dirty HC_* env vars, ZERO ctrl+d sent to zsh, and esc/ctrl+c sent to busy terminal!
+    // 4. Verify mock hc logs: ZERO dirty HC_* env vars, no ctrl+d at all, and the busy agent interrupted, then ended
     const logs = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(logs.some((l) => l.FATAL === "CTRL_D_TO_ZSH"), false, "NEVER send ctrl+d to zsh!");
     assert.equal(logs.some((l) => Array.isArray(l.envDirty) && l.envDirty.length > 0), false, "HC_TERMINAL_ID/HC_SCOPE/HC_TERMINAL_SOCKET MUST be stripped!");
-    assert.equal(logs.some((l) => l.args?.[0] === "keys" && l.args?.[1] === "t_busy" && l.args?.[2] === "esc"), true, "busy agent must be force-interrupted with esc first");
+    assert.equal(logs.filter((l) => l.args?.[0] === "keys" && l.args?.[1] === "t_busy").length, 2, "one pair of ctrl+c stops its work, the next ends it");
 
     // 5. Verify save-state clears local without touching remote
     const clearOut = runSaveStateAction({ suspendedPath, payload: { machine: "", snapshot: null } });
@@ -653,7 +653,7 @@ test("SS8: force-quit / cold-restart survival (disk reload, regenerated hc addre
         hcRead: async () => "",
         hcExec: async (args) => {
           hcCalls.push(args);
-          if (args[0] === "keys" && args[2] === "ctrl+d") {
+          if (args[0] === "keys" && args[2] === "ctrl+c") {
             termLive = { ...termLive, foreground: { pid: 500, name: "zsh", argv: ["-zsh"] }, status: null };
           }
           return { code: 0, stdout: "", stderr: "" };
@@ -759,14 +759,14 @@ test("Only exact live sessions leave the pending set", () => {
   assert.equal(entries.length, 2);
 });
 
-test("Lagging foreground metadata never triggers a second EOF", async () => {
+test("Lagging foreground metadata never gets an EOF, which would close the shell", async () => {
   const keys = [];
   const term = { state: "live", pid: 3, argv: ["zsh"], foreground: { name: "agy", pid: 4, argv: ["agy"] } };
   await terminateAgentTerminal({ address: "t1" }, {
-    hcGet: async () => term, hcExec: async args => keys.push(args[2]), allowSignals: false,
+    hcGet: async () => term, hcExec: async args => keys.push(args.slice(2)), allowSignals: false,
     timings: { ctrlD1: 1, ctrlC1: 1, ctrlC2: 1 },
   });
-  assert.equal(keys.filter(k => k === "ctrl+d").length, 1);
+  assert.deepEqual(keys, [["ctrl+c", "ctrl+c"], ["ctrl+c", "ctrl+c"]]);
 });
 
 test("Nested interactive zsh with stale AGY idle status releases the terminal and preserves resume", async () => {

@@ -9,7 +9,7 @@ import { runShellWrappedRestart } from "../overlay/mods/session-manager/session-
 
 const OLD = "11111111-1111-4111-8111-111111111111";
 const NOW = "22222222-2222-4222-8222-222222222222";
-const TIMINGS = { ctrlD1: 5, ctrlC1: 5, ctrlC2: 5, escWait: 5, busyCtrlC1: 5, busyCtrlC2: 5, settleWait: 2, preSendClearMs: 1, verifyPollMs: 2, verifyAttempts: 20, settleVerifyMs: 2, codexLockCheckMs: 2 };
+const TIMINGS = { ctrlC2: 160, sigIntWait: 5, settleWait: 2, preSendClearMs: 1, verifyPollMs: 2, verifyAttempts: 20, settleVerifyMs: 2, codexLockCheckMs: 2 };
 
 const AGENTS = {
   claude: { app: "claude-code", argv: ["claude", "--model", "opus"], resume: ["--resume"], exit: (id) => ["Resume this session with:", `claude --resume ${id}`] },
@@ -19,19 +19,28 @@ const AGENTS = {
   pi: { app: "pi", argv: ["pi"], resume: ["--session"], exit: (id) => ["To resume this session:", `pi --session ${id}`] },
 };
 
-/** A shell tab with an agent in it: the second ctrl+c (or a signal) ends the agent, which prints `prints`. */
-function tab({ agent, argv, prints = [], above = [], address = "t1", record = null }) {
+/**
+ * A shell tab with an agent in it. Two ctrl+c in one call (or a signal) end the agent, which prints `prints`; a busy one
+ * takes the first two as "stop working". `lag`: for so many looks the agent is still reported after it has ended.
+ */
+function tab({ agent, argv, prints = [], above = [], address = "t1", record = null, busy = false, lag = 0 }) {
   const shell = { pid: 100, name: "zsh", argv: ["/bin/zsh", "-il"], cwd: "/srv/app" };
-  const state = { fg: { pid: 200, name: argv[0], argv, cwd: "/srv/app" }, screen: ["> chat"], presses: 0, sent: [], keys: [] };
+  const state = { fg: { pid: 200, name: argv[0], argv, cwd: "/srv/app" }, screen: ["> chat"], sent: [], busy, closed: false };
+  const old = state.fg;
   const quit = () => { state.fg = shell; state.screen = [...above, ...prints, "% "]; };
   const runner = {
-    hcGet: async () => ({ address, state: "live", pid: 100, argv: shell.argv, cwd: "/srv/app", status: state.fg === shell ? null : { app: AGENTS[agent].app, state: "idle" }, foreground: state.fg }),
+    hcGet: async () => {
+      const fg = state.fg === shell && lag-- > 0 ? old : state.fg;
+      return { address, state: state.closed ? "finished" : "live", pid: 100, argv: shell.argv, cwd: "/srv/app", status: fg === shell ? null : { app: AGENTS[agent].app, state: state.busy ? "working" : "idle" }, foreground: fg };
+    },
     hcRead: async () => state.screen.join("\n"),
     hcExec: async (args) => {
       if (args[0] === "keys") {
-        state.keys.push(args.slice(2));
-        state.presses += args.slice(2).filter((k) => k === "ctrl+c").length;
-        if (state.fg !== shell && state.presses >= 2) quit();
+        const keys = args.slice(2);
+        if (state.fg === shell) state.closed ||= keys.includes("ctrl+d");
+        else if (keys.filter((k) => k === "ctrl+c").length < 2) {}
+        else if (state.busy) state.busy = false;
+        else quit();
       }
       if (args[0] === "exec") return record ? { code: 0, stdout: JSON.stringify(record), stderr: "" } : { code: 1, stdout: "", stderr: "" };
       if (args[0] === "send") {
@@ -47,11 +56,11 @@ function tab({ agent, argv, prints = [], above = [], address = "t1", record = nu
   return { state, runner, killFn: quit };
 }
 
-async function restart(t, agent, payload = {}, address = "t1") {
+async function restart(t, agent, payload = {}, address = "t1", allowSignals = true) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-exit-line-"));
   try {
     return await runShellWrappedRestart({
-      lockPath: path.join(dir, "lock.json"), homeDir: dir, runner: t.runner, killFn: t.killFn,
+      lockPath: path.join(dir, "lock.json"), homeDir: dir, runner: t.runner, killFn: t.killFn, allowSignals,
       payload: { address, agent, mode: "resume", machine: address.includes("/") ? address.split("/")[0] : "", expectedFgPid: 200, timings: TIMINGS, ...payload },
     });
   } finally {
@@ -106,5 +115,19 @@ test("EL5: OpenCode's exit line, which uses -s, brings its conversation back", a
     const res = await restart(t, "opencode", {}, address);
     assert.equal(res.ok, true, res.reason);
     assert.deepEqual(t.state.sent, [`clear; opencode --auto --session ${id}`]);
+  }
+});
+
+test("EL6: both ctrl+c go in one call, a busy agent gets them again, and no key can close the shell under the agent", async () => {
+  for (const [agent, a] of Object.entries(AGENTS)) {
+    for (const address of ["t1", "box/t1"]) {
+      for (const busy of [false, true]) {
+        const t = tab({ agent, argv: a.argv, address, busy, lag: 1, prints: a.exit(NOW) });
+        const res = await restart(t, agent, {}, address, false);
+        assert.equal(t.state.closed, false, `${agent} on ${address}, busy ${busy}: the shell was closed`);
+        assert.equal(res.ok, true, `${agent} on ${address}, busy ${busy}: ${res.reason}`);
+        assert.equal(res.sessionId, NOW);
+      }
+    }
   }
 });

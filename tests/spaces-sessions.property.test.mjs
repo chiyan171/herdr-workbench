@@ -132,7 +132,7 @@ test("SL7: resuming uses the old tab only at its shell; helpers and just-resumed
   assert.deepEqual([shortAge(NOW - 5000, NOW), shortAge(NOW - 7200_000, NOW), shortAge(NOW - 3 * 86400_000, NOW), shortAge(0, NOW)], ["<1m", "2h", "3d", ""]);
 });
 
-// A pretend `hc` over one terminal: its agent leaves on ctrl+d, and `send` starts it again.
+// A pretend `hc` over one terminal: its agent leaves on ctrl+c twice, and `send` starts it again.
 function fakeHc(dir, info, screen = "") {
   const state = path.join(dir, "term.json");
   fs.writeFileSync(state, JSON.stringify(info));
@@ -143,7 +143,7 @@ const t = JSON.parse(fs.readFileSync(f, "utf8")), save = () => fs.writeFileSync(
 fs.appendFileSync(${JSON.stringify(path.join(dir, "log"))}, a.join(" ") + "\\n");
 if (a[0] === "get") console.log(JSON.stringify(t));
 else if (a[0] === "read") console.log(fs.readFileSync(${JSON.stringify(path.join(dir, "screen.txt"))}, "utf8"));
-else if (a[0] === "keys" && a.includes("ctrl+d")) { t.foreground = { name: "zsh", pid: t.pid, argv: ["/bin/zsh", "-l"] }; t.status = null; save(); }
+else if (a[0] === "keys" && a[3] === "ctrl+c") { t.foreground = { name: "zsh", pid: t.pid, argv: ["/bin/zsh", "-l"] }; t.status = null; save(); }
 else if (a[0] === "send") { t.foreground = { name: "claude", pid: 9, argv: ["claude", "--resume", "sess-0001"] }; save(); }
 `, { mode: 0o755 });
   return { mockBinDir: dir, term: () => JSON.parse(fs.readFileSync(state, "utf8")), log: () => fs.existsSync(path.join(dir, "log")) ? fs.readFileSync(path.join(dir, "log"), "utf8") : "" };
@@ -975,7 +975,7 @@ test("SL21: /bin/sh -c resumed agents use exec directly and legacy sh-wrapped ag
   assert.equal(inferAgentFromTerminal(plainScript, { allowRemote: true }), null);
   assert.equal(isSuspendableAgentTerminal(plainScript), false);
 
-  // 5. End-to-end runClose on the legacy sh-wrapped AGY terminal MUST send ctrl+d and close cleanly
+  // 5. End-to-end runClose on the legacy sh-wrapped AGY terminal closes cleanly
   const dir = tmp();
   try {
     const hc = fakeHc(dir, legacyWrappedTerm, "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n");
@@ -991,7 +991,7 @@ test("SL21: /bin/sh -c resumed agents use exec directly and legacy sh-wrapped ag
     assert.equal(res.agent, "antigravity");
     assert.equal(res.id, "9538c90e-0483-480a-a430-cf4816b0cea8");
     assert.equal(res.closePane, true);
-    assert.match(hc.log(), /^keys t156 ctrl\+d$/m);
+    assert.match(hc.log(), /^keys t156 ctrl\+c ctrl\+c$/m);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1098,7 +1098,7 @@ test("SL23: runBatchClose skips busy/draft safely, runBatchDelete purges mixed l
       ],
     }));
 
-    // Multi-terminal mock hc: t-idle exits on ctrl+d; t-busy is working; t-draft has unsent prompt
+    // Multi-terminal mock hc: t-idle exits on ctrl+c twice; t-busy is working; t-draft has unsent prompt
     const stateFile = path.join(dir, "terms.json");
     fs.writeFileSync(stateFile, JSON.stringify({
       "t-idle": agentTerm("t-idle", id1, { status: { state: "idle" } }),
@@ -1110,7 +1110,7 @@ const fs = require("fs"), a = process.argv.slice(2), f = ${JSON.stringify(stateF
 const db = JSON.parse(fs.readFileSync(f, "utf8"));
 if (a[0] === "get") console.log(JSON.stringify(db[a[1]] || { state: "missing" }));
 else if (a[0] === "read") console.log(a[1] === "t-draft" ? "❯ unsent draft text" : "❯ ");
-else if (a[0] === "keys" && a.includes("ctrl+d")) {
+else if (a[0] === "keys" && a[3] === "ctrl+c") {
   const t = db[a[1]];
   if (t) { t.foreground = { name: "zsh", pid: t.pid, argv: ["/bin/zsh", "-l"] }; t.status = null; fs.writeFileSync(f, JSON.stringify(db)); }
 }

@@ -8,6 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ### Fixed
 - **重启会话接回的是当前对话**: Restarting an agent takes the conversation from the resume command the agent prints as it ends. After `/clear` or `/new` it no longer goes back to the conversation from before, and Pi no longer picks up another terminal's.
 - **OpenCode 重启后能接回对话**: OpenCode names its session with `-s` when it ends. A restart no longer stops at the shell.
+- **重启、挂起和关闭 Agent 不再误关终端**: An agent is ended with ctrl+c twice in one go, which also works over a slow SSH link and while it is busy. ctrl+d is no longer sent: it could reach the shell just after the agent had left and close the tab.
 
 ## [1.2.0] - 2026-12-24
 

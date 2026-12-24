@@ -269,7 +269,7 @@ if (args[0] === "get") {
   process.exit(0);
 }
 if (args[0] === "keys") {
-  if (args[2] === "ctrl+d") {
+  if (args[2] === "ctrl+c" && args[3] === "ctrl+c") {
     st.term.status = null;
     st.term.foreground = { pid: 100, name: "zsh", argv: ["/bin/zsh", "-il"], cwd: "/srv/app" };
     fs.writeFileSync(statePath, JSON.stringify(st));
@@ -337,7 +337,7 @@ process.exit(0);
     const logs = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     assert.ok(logs.every((l) => l.envHasCaller === false));
 
-    // Subcase B: TOCTOU race (Idle -> Working with SAME PID 200) -> MUST abort BEFORE sending ctrl+d!
+    // Subcase B: TOCTOU race (Idle -> Working with SAME PID 200) -> MUST abort BEFORE sending any key!
     fs.writeFileSync(logPath, "");
     fs.writeFileSync(statePath, JSON.stringify({
       scenario: "toctou-busy",
@@ -1021,7 +1021,7 @@ process.exit(0);
     assert.equal(res1.newFgPid, 66001);
     const logs1 = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l).args);
     assert.ok(logs1.some((a) => a[0] === "keys" && a[1] === "ssh-box/t9" && a[2] === "ctrl+c" && a[3] === "ctrl+c"), "Remote exit MUST send double ctrl+c in ONE RPC!");
-    assert.equal(logs1.filter((a) => a[0] === "keys" && a[2] === "ctrl+d").length, 1, "MUST send ctrl+d at most once!");
+    assert.equal(logs1.some((a) => a[0] === "keys" && a.includes("ctrl+d")), false, "ctrl+d can close the shell");
     // Pre-send line flush (`keys ssh-box/t9 ctrl+c`) MUST appear immediately before `send`!
     const sendIdx1 = logs1.findIndex((a) => a[0] === "send");
     assert.ok(sendIdx1 > 0 && logs1[sendIdx1 - 1][0] === "keys" && logs1[sendIdx1 - 1][2] === "ctrl+c", "MUST flush residual shell garbage with ctrl+c before hc send!");
