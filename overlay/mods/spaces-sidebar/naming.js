@@ -8,10 +8,14 @@ import { props, closeOverlay, theme, shared, setShared } from "herdr";
 import * as model from "./model.js";
 import { PREFS_KEY, normalizePrefs, renameMachineGroup, setMachineCustomGroup } from "./machine-view-core.js";
 import { SWITCH_SESSION_KEY, validateSessionName } from "./machine-isolation-core.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 export default class Naming {
   init(cx) {
-    const n = props()?.naming ?? {};
+    const p = props();
+    this.overlay = p?.overlay ?? null;
+    if (this.overlay) enterOverlay(this.overlay, shared, setShared);
+    const n = p?.naming ?? {};
     this.text = n.value ?? "";
     this.error = null;
     const candidates = Array.isArray(n.candidates) ? n.candidates : [];
@@ -26,6 +30,10 @@ export default class Naming {
     this.input.focus();
     cx.timer.after(600, () => this.input.focus());
     this.handle = cx.focus_handle();
+  }
+
+  close() {
+    if (this.overlay) leaveOverlay(this.overlay, shared, setShared);
   }
 
   submit(resetToDefault = false) {

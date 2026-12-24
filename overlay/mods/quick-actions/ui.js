@@ -2,7 +2,7 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
-import { settings, props, shared, closeOverlay } from "herdr";
+import { settings, shared, closeOverlay } from "herdr";
 import { leaveForm } from "./leave-guard.js";
 
 export const icon = (name) => `mods/quick-actions/${name}.svg`;
@@ -32,7 +32,7 @@ export function button(t, id, text, action, { kind = "plain", iconName = null, t
  * not in a panel dialog of the dock (its title row has its own ×).
  */
 export function closeX(t, v) {
-  const o = props()?.overlay;
+  const o = v?.overlay ?? null;
   if (!o || shared("kanban.panelDialog")?.id === o) return null;
   return div().id("qa-close").size(26).flex_none().flex().items_center().justify_center().rounded(8).cursor_pointer()
     .hover((s) => s.bg(t.hover)).tooltip("Close")

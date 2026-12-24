@@ -366,6 +366,26 @@ export function shouldShowEmbeddedWebView({
   );
 }
 
+export function shouldCaptureOverlayBackdrop({
+  isActive = false,
+  windowVisible = true,
+  hiddenByOverlay = false,
+  hasValidRect = false,
+  panelOpened = false,
+  alreadyHasBackdrop = false,
+  disposed = false,
+} = {}) {
+  return Boolean(
+    !disposed
+    && isActive
+    && windowVisible
+    && hiddenByOverlay
+    && hasValidRect
+    && panelOpened
+    && !alreadyHasBackdrop
+  );
+}
+
 // Compute exact stage rectangle (window-relative logical points) for an embedded HTML tab
 // inside the unified `Files` workspace pane (accounting for left sidebar, wide file tree,
 // split-pane side offset, outer tab strip A, inner tab strip B, and HTML mini-toolbar).

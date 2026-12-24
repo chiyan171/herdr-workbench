@@ -204,6 +204,29 @@ export function shouldShowLiveWebView({
   );
 }
 
+// Capture a live 2x Retina backdrop JPEG only when an active, visible native WebView is being
+// temporarily suppressed by an overlay (popup/dialog). Never captures on tab switches, window hides,
+// or stacked overlays (reuses existing backdrop instead).
+export function shouldCaptureOverlayBackdrop({
+  isActive = false,
+  windowVisible = true,
+  hiddenByOverlay = false,
+  hasValidRect = false,
+  panelOpened = false,
+  alreadyHasBackdrop = false,
+  disposed = false,
+} = {}) {
+  return Boolean(
+    !disposed
+    && isActive
+    && windowVisible
+    && hiddenByOverlay
+    && hasValidRect
+    && panelOpened
+    && !alreadyHasBackdrop
+  );
+}
+
 export function rectSignature(rect, visible, tabId, appearance = "") {
   if (!rect) return `none|${visible ? 1 : 0}|${tabId}|${appearance}`;
   return `${rect.x},${rect.y},${rect.w},${rect.h},${rect.vpW},${rect.vpH}|${visible ? 1 : 0}|${tabId}|${appearance}`;

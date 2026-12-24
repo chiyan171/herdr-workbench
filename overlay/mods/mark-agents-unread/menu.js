@@ -8,6 +8,7 @@ import { marked, mark, unmark } from "./unread.js";
 import { formatShortcut } from "./shortcut.js";
 import * as pins from "./pins.js";
 import { buildSessionReference, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import {
   MACHINE_META_KEY, MUTED_AGENTS_KEY, OPEN_ISOLATION_KEY, classifySharedDefaultRisk, isMachineMuted,
   isSharedDefaultSession, normalizeMachineMetaMap, normalizeMutedStore, toggleMutedAgent, toggleMutedMachine,
@@ -189,8 +190,13 @@ export default class Menu {
   init(cx) {
     this.at = 0;
     this.overlay = props()?.overlay;
+    if (this.overlay) enterOverlay(this.overlay, shared, setShared);
     this.handle = cx.focus_handle();
     this.handle.focus();
+  }
+
+  close() {
+    if (this.overlay) leaveOverlay(this.overlay, shared, setShared);
   }
 
   render() {

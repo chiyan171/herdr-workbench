@@ -20,6 +20,7 @@ import { appHome, spaces, panes, focused, exec, home, machines, watchFolder, pic
 import Menu, { any } from "./menu.js";
 import Naming from "./naming.js";
 import Confirm from "./confirm.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import { fileIcon, folderIcon } from "./icons.js";
 import * as ops from "./ops.js";
 import * as docs from "./docs.js";
@@ -360,6 +361,8 @@ export default class Files extends View {
     const p = props();
     const Other = p?.menu ? Menu : p?.naming ? Naming : p?.confirm ? Confirm : null;
     if (Other) {
+      this.overlay = p?.overlay ?? null;
+      if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
       this.other = new Other();
       this.other.init(cx);
       return;
@@ -492,6 +495,7 @@ export default class Files extends View {
 
   close() {
     this._pollTimer?.cancel?.();
+    if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
     if (this.other) { this.other.close?.(); return; }
     this.context?.watch?.pending?.cancel?.();
     this.doc.input?.release?.();

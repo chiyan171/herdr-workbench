@@ -5,8 +5,9 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { appHome, checking, run, props, closeOverlay, openOverlay, setShared, theme, keys, window, terminals, terminalRows, spaces, panes, focused, exec } from "herdr";
+import { appHome, checking, run, props, closeOverlay, openOverlay, shared, setShared, theme, keys, window, terminals, terminalRows, spaces, panes, focused, exec } from "herdr";
 import { extractTuiSelectionFromAnsi } from "./tui-selection.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 function readSelectedText(terminalAddr, sel) {
   if (!terminalAddr || !sel?.start || !sel?.end) return "";
@@ -194,6 +195,8 @@ export default class Menu extends View {
     this.handle = cx.focus_handle();
     this.handle.focus();
     const p = props();
+    this.overlay = p?.overlay ?? null;
+    if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
     if (p?.tab === "pane" && p.target?.terminal) {
       const addr = p.target.terminal;
       const term = terminals().find((t) => t.address === addr);
@@ -222,6 +225,10 @@ export default class Menu extends View {
         this.git = await checkout(folder, space.machine).catch(() => null);
         cx.notify();
       });
+  }
+
+  close() {
+    if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
   }
 
   choose(i, cx) {

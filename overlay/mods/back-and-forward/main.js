@@ -5,10 +5,11 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { checking, closeOverlay, focused, layout, nextCommand, openOverlay, panes, props, run, shared, spaces, theme } from "herdr";
+import { checking, closeOverlay, focused, layout, nextCommand, openOverlay, panes, props, run, shared, setShared, spaces, theme } from "herdr";
 import * as alias from "./alias.js";
 import * as H from "./history.js";
 import { scrollLane } from "./scroll-lane.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const ROW_HEIGHT = 28;
 const STORE = "history";
@@ -37,6 +38,8 @@ export default class BackForward extends View {
     const p = props();
     if (p?.overlay && Array.isArray(p.recent)) {
       this.menu = p;
+      this.overlay = p.overlay;
+      if (!checking()) enterOverlay(this.overlay, shared, setShared);
       this.handle = cx.focus_handle();
       this.handle.focus();
       return;
@@ -51,6 +54,10 @@ export default class BackForward extends View {
         cx.notify();
       }
     });
+  }
+
+  close() {
+    if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
   }
 
   keep() {

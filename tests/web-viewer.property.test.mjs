@@ -233,6 +233,27 @@ test("WV4 [E2E]: real compiled Swift herdr-webview daemon enforces 0600 state, 4
     const hdr = fs.readFileSync(snapFile).subarray(0, 4);
     assert.deepEqual([...hdr], [0x89, 0x50, 0x4E, 0x47], "snapshot must be valid PNG");
 
+    // Backdrop endpoint validation & capture/clear lifecycle (sanitized path, 0600 lossless PNG magic bytes when visible)
+    const bdBad = await req("POST", "/backdrop", { tabId: "e2e_1", action: "bogus" });
+    assert.equal(bdBad.status, 400);
+    const bdCap = await req("POST", "/backdrop", { tabId: "e2e_1", action: "capture" });
+    assert.equal(bdCap.status, 200);
+    if (bdCap.data.ok) {
+      assert.ok(fs.existsSync(bdCap.data.backdropPath), "backdrop PNG must exist");
+      assert.equal(bdCap.data.format, "png");
+      assert.equal(fs.statSync(bdCap.data.backdropPath).mode & 0o777, 0o600, "backdrop PNG must be 0600");
+      const phdr = fs.readFileSync(bdCap.data.backdropPath).subarray(0, 4);
+      assert.deepEqual([...phdr], [0x89, 0x50, 0x4E, 0x47], "backdrop must be valid PNG");
+      const bdClr = await req("POST", "/backdrop", { tabId: "e2e_1", action: "clear" });
+      assert.equal(bdClr.status, 200);
+      assert.equal(fs.existsSync(bdCap.data.backdropPath), false, "clear must delete backdrop PNG");
+    } else {
+      assert.equal(bdCap.data.reason, "not-visible");
+      const bdClr = await req("POST", "/backdrop", { tabId: "e2e_1", action: "clear" });
+      assert.equal(bdClr.status, 200);
+      assert.equal(bdClr.data.cleared, true);
+    }
+
     // Multi-tab isolation: background /open(visible:false) and /sync(visible:false) must NEVER steal activeTabId or hide foreground tab
     const syncFg = await req("POST", "/sync", { tabId: "e2e_1", activeTabId: "e2e_1", visible: true });
     assert.equal(syncFg.status, 200);
@@ -303,6 +324,8 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
   assert.equal(/\bisActiveSpace\s*,/.test(mainSrc), false, "shorthand isActiveSpace must not appear when destructured as inActiveSpace");
   const coreMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/core.js")}`);
   const routerMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/link-router.js")}`);
+  const overlayMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/overlay-guard.js")}`);
+  const backdropMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/backdrop-core.js")}`);
   const transformed = mainSrc
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']gpui-kit["'];\s*$/m, "")
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']gpui-base["'];\s*$/m, "")
@@ -310,6 +333,8 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']fs\/promises["'];\s*$/m, "")
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']\.\/core\.js["'];\s*$/m, "")
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/link-router\.js["'];\s*$/m, "")
+    .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/overlay-guard\.js["'];\s*$/m, "")
+    .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']\.\/backdrop-core\.js["'];\s*$/m, "")
     .replace(/export\s+default\s+class\s+WebViewer/, "class WebViewer")
     + "\nreturn WebViewer;";
 
@@ -329,17 +354,19 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
   };
   const spawned = [];
   const fn = new Function(
-    "View", "div", "h_flex", "v_flex", "Input", "InputState",
+    "View", "div", "image", "h_flex", "v_flex", "Input", "InputState",
     "appHome", "checking", "exec", "focused", "home", "layout", "nextCommand", "notify", "panes", "props",
     "setShared", "settings", "shared", "spaces", "theme", "app", "readFile", "unlink",
     "TOOLBAR_HEIGHT", "estimateStageRect", "normalizeWebInput", "rectSignature", "resolveOwnPane",
-    "shouldResyncFromDaemonState", "shouldRetryWebViewDaemonError", "shouldShowLiveWebView", "shouldSkipWebSync", "webTabLabel",
+    "shouldCaptureOverlayBackdrop", "shouldResyncFromDaemonState", "shouldRetryWebViewDaemonError", "shouldShowLiveWebView", "shouldSkipWebSync", "webTabLabel",
     "resolveExternalOpenCommand", "resolveRevealInFinderCommand", "revealInFinderLabel",
+    "OPEN_OVERLAYS_KEY", "hasActiveOverlay",
+    "BACKDROP_MODES", "commitBackdropFrame", "computeAlignedBackdropBox", "resolveBackdropFormat", "resolveBackdropMode", "snapRectToBackingPixels",
     transformed,
   );
   let inRender = false;
   const WebViewer = fn(
-    class View {}, makeEl, makeEl, makeEl, { new: makeEl }, { new: () => ({ on: () => {}, value: () => "", set_value: () => {}, release: () => {} }) },
+    class View {}, makeEl, makeEl, makeEl, makeEl, { new: makeEl }, { new: () => ({ on: () => {}, value: () => "", set_value: () => {}, release: () => {} }) },
     () => "/tmp/wv-smoke", () => false, async () => ({ code: 0, stdout: "", stderr: "" }),
     () => ({ tab: "t1", pane: "p1", cwd: "/tmp" }), () => "/tmp", () => ({ left: 220, right: 0 }),
     () => new Promise(() => {}), () => {}, () => [{ pane: "p1", tab: "t1", mod: "web-viewer", focused: true }],
@@ -350,8 +377,10 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     () => ({ background: "#fff", surface: "#f8f8f8", foreground: "#000", border: "#ddd", raised: "#f5f5f5", hover: "#eaeaea", muted: "#666", dim: "#999", solid: "#111", solid_foreground: "#fff", blocked: "#c00" }),
     () => ({ visible: true, platform: "macos" }), async () => { throw new Error("ENOENT"); }, async () => {},
     coreMod.TOOLBAR_HEIGHT, coreMod.estimateStageRect, coreMod.normalizeWebInput, coreMod.rectSignature, coreMod.resolveOwnPane,
-    coreMod.shouldResyncFromDaemonState, coreMod.shouldRetryWebViewDaemonError, coreMod.shouldShowLiveWebView, coreMod.shouldSkipWebSync, coreMod.webTabLabel,
+    coreMod.shouldCaptureOverlayBackdrop, coreMod.shouldResyncFromDaemonState, coreMod.shouldRetryWebViewDaemonError, coreMod.shouldShowLiveWebView, coreMod.shouldSkipWebSync, coreMod.webTabLabel,
     routerMod.resolveExternalOpenCommand, routerMod.resolveRevealInFinderCommand, routerMod.revealInFinderLabel,
+    overlayMod.OPEN_OVERLAYS_KEY, overlayMod.hasActiveOverlay,
+    backdropMod.BACKDROP_MODES, backdropMod.commitBackdropFrame, backdropMod.computeAlignedBackdropBox, backdropMod.resolveBackdropFormat, backdropMod.resolveBackdropMode, backdropMod.snapRectToBackingPixels,
   );
   const prevWin = globalThis.window;
   globalThis.window = { viewport_size: () => ({ width: 1440, height: 900 }), appearance: () => "light" };

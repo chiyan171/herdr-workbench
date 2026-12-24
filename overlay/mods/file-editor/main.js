@@ -60,7 +60,7 @@ import {
   computeTabStripScrollTarget, DEFAULT_LRU_LIMITS, embeddedWebViewSignature, IMAGE_ZOOM_STEPS,
   MARKDOWN_WIDTH_PRESETS, needsHtmlReopenFromSync, normalizeViewPrefs, planHtmlSwitchSync,
   planLruEvictions, planTabManagerAction, resolveFileEditorTab, resolveMarkdownLayout,
-  shouldSendWebViewHeartbeat, shouldShowEmbeddedWebView, stepZoomPreset, summarizeWorkspaceMemory,
+  shouldCaptureOverlayBackdrop, shouldSendWebViewHeartbeat, shouldShowEmbeddedWebView, stepZoomPreset, summarizeWorkspaceMemory,
   tabChipMaxWidth, VIEW_PREFS_KEY, WV_HEARTBEAT_INTERVAL_MS,
 } from "./workspace-core.js";
 import {
@@ -76,10 +76,15 @@ import {
 import { shouldApplyExactUpgrade as dvShouldApplyExactUpgrade } from "./docview-core.js";
 import { Viewer as DvViewer, markDecodedPath as dvMarkDecodedPath, renderStrip as dvRenderStrip, stripPlacement as dvStripPlacement } from "./docview-viewer.js";
 import { SheetView as DvSheetView } from "./docview-sheet.js";
-import { wvAction, wvAnnotate, wvClose, wvOpen, wvState, wvSync } from "./webview-bridge.js";
+import { wvAction, wvAnnotate, wvBackdrop, wvClose, wvOpen, wvState, wvSync } from "./webview-bridge.js";
 import { autolinkMarkdown } from "./link-router.js";
 import { fileExists, isWinPlatform, openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
+import { OPEN_OVERLAYS_KEY, enterOverlay, hasActiveOverlay, leaveOverlay } from "./overlay-guard.js";
+import {
+  BACKDROP_MODES, commitBackdropFrame, computeAlignedBackdropBox,
+  resolveBackdropFormat, resolveBackdropMode, snapRectToBackingPixels,
+} from "./backdrop-core.js";
 
 const DV_SLIDES = new Set(["ppt", "pptx", "pptm", "pps", "ppsx", "odp"]);
 const dvBytes = (n) => (n == null ? "" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
@@ -208,17 +213,21 @@ export default class FileEditor extends View {
   init(_props, cx) {
     const menu = props()?.tabMenu;
     if (menu) {
+      this.overlay = props()?.overlay ?? null;
       this.menu = menu;
       this.menuAt = 0;
+      if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
       this.handle = cx.focus_handle();
       this.handle.focus();
       return;
     }
     const tabList = props()?.tabList;
     if (tabList) {
+      this.overlay = props()?.overlay ?? null;
       this.tabList = tabList;
       this.tabListAt = Math.max(0, (tabList.items ?? []).findIndex(item => item.active));
       this.tabListScroll = ScrollHandle.new();
+      if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
       this.handle = cx.focus_handle();
       this.handle.focus();
       if (this.tabListAt > 0) cx.timer.after(0, () => { this.tabListScroll?.scroll_to_item?.(this.tabListAt); });
@@ -306,8 +315,12 @@ export default class FileEditor extends View {
 
   // The pane is going (or the app): what was typed is kept for the next time.
   async close() {
-    if (this.menu) return;
+    if (this.menu) {
+      if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
+      return;
+    }
     if (this.tabList) {
+      if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
       this.tabListScroll?.release?.();
       this.tabListScroll = null;
       return;
@@ -1444,7 +1457,7 @@ export default class FileEditor extends View {
     const sideIdx = this.sides.indexOf(this.cur);
     const sideOffsetX = (two && !down && sideIdx === 1) ? (this.size?.width ?? 0) * ratio : 0;
 
-    const rect = hasActiveHtmlDoc
+    const rawRect = hasActiveHtmlDoc
       ? computeEmbeddedHtmlRect({
           exactBounds: this.wvExactBounds,
           stageSize: this.wvStageSize,
@@ -1455,20 +1468,35 @@ export default class FileEditor extends View {
           bottomStatusPx: 24,
         })
       : null;
+    const rect = rawRect ? snapRectToBackingPixels(rawRect, this.wvBackingScale || 2) : null;
 
+    const hasOverlay = hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), false);
+    const hiddenByOverlay = Boolean(modalOpen || hasOverlay);
+    const backdropMode = resolveBackdropMode(shared("web.overlayBackdropMode"));
+    const backdropFormat = resolveBackdropFormat(shared("web.overlayBackdropFormat"));
     const visible = shouldShowEmbeddedWebView({
       isHostTabActive,
       hasActiveHtmlDoc,
       isHtmlSourceMode,
       appVisible: app()?.visible !== false,
       modalOpen,
-      hasOverlay: false,
+      hasOverlay,
       hasValidRect: Boolean(rect),
     });
 
     if (hasActiveHtmlDoc && !curDoc.wvTabId) {
       curDoc.wvTabId = `fe-wv-${this.spaceId || "local"}-${curDoc.n}`;
     }
+    const captureBackdrop = backdropMode !== BACKDROP_MODES.HIDE_ONLY && shouldCaptureOverlayBackdrop({
+      isActive: isHostTabActive && hasActiveHtmlDoc && !isHtmlSourceMode,
+      windowVisible: app()?.visible !== false,
+      hiddenByOverlay,
+      hasValidRect: Boolean(rect),
+      panelOpened: Boolean(curDoc?.wvOpened && this.wvLastTabId === curDoc?.wvTabId),
+      alreadyHasBackdrop: Boolean(curDoc?.wvBackdropRel),
+      disposed: this.disposed,
+    });
+    const keepBackdrop = Boolean(backdropMode !== BACKDROP_MODES.HIDE_ONLY && hiddenByOverlay && isHostTabActive && hasActiveHtmlDoc && !isHtmlSourceMode && curDoc?.wvBackdropRel);
     const tid = visible ? curDoc.wvTabId : (this.wvLastTabId || curDoc?.wvTabId || null);
     const sig = embeddedWebViewSignature(rect, visible, tid, this.wvLastAppearance);
     // Never dedupe against wvLastSig while a sync IPC is in flight or another sync is pending:
@@ -1482,6 +1510,9 @@ export default class FileEditor extends View {
       on: curDoc?.on || null,
       rect,
       visible,
+      captureBackdrop,
+      keepBackdrop,
+      backdropFormat,
       appearance: this.wvLastAppearance,
       forceOpen,
       sig,
@@ -1511,8 +1542,52 @@ export default class FileEditor extends View {
             if (this.disposed) break;
             if (stepOp.op === "hide") {
               if (this.wvVisibleTabId === stepOp.tabId) this.wvVisibleTabId = null;
+              if (job.captureBackdrop) {
+                const bd = await wvBackdrop(stepOp.tabId, "capture", sleepFn, job.backdropFormat || "png").catch(() => null);
+                if (this.disposed || this.wvPendingSync?.visible) {
+                  if (bd?.backdropRel) await wvBackdrop(stepOp.tabId, "clear", sleepFn).catch(() => {});
+                  ok = false;
+                  break;
+                }
+                if (bd?.ok && bd.backdropRel && job.doc) {
+                  job.doc.wvBackdropRel = bd.backdropRel;
+                  job.doc.wvBackdropRect = job.rect;
+                  this.wvBackdropDoc = job.doc;
+                  this.wvBackdropTabId = stepOp.tabId;
+                  cx.notify();
+                  await commitBackdropFrame(cx, sleepFn);
+                  if (this.disposed || this.wvPendingSync?.visible) {
+                    job.doc.wvBackdropRel = null;
+                    job.doc.wvBackdropRect = null;
+                    this.wvBackdropDoc = null;
+                    this.wvBackdropTabId = null;
+                    await wvBackdrop(stepOp.tabId, "clear", sleepFn).catch(() => {});
+                    cx.notify();
+                    ok = false;
+                    break;
+                  }
+                }
+              } else if (!job.keepBackdrop) {
+                const oldTid = this.wvBackdropTabId;
+                const hadBackdrop = Boolean(oldTid || this.wvBackdropDoc?.wvBackdropRel || job.doc?.wvBackdropRel);
+                if (this.wvBackdropDoc) { this.wvBackdropDoc.wvBackdropRel = null; this.wvBackdropDoc.wvBackdropRect = null; }
+                if (job.doc?.wvBackdropRel) { job.doc.wvBackdropRel = null; job.doc.wvBackdropRect = null; }
+                this.wvBackdropDoc = null;
+                this.wvBackdropTabId = null;
+                if (oldTid) wvBackdrop(oldTid, "clear", sleepFn).catch(() => {});
+                await wvSync(stepOp.tabId, safeRect, false, job.appearance, sleepFn).catch(() => {});
+                if (hadBackdrop) cx.notify();
+                if (this.wvLastTabId === stepOp.tabId) this.wvLastTabId = null;
+                if (this.wvPendingSync && !this.wvPendingSync.visible && this.wvPendingSync.sig === job.sig) {
+                  this.wvPendingSync = null;
+                }
+                continue;
+              }
               await wvSync(stepOp.tabId, safeRect, false, job.appearance, sleepFn).catch(() => {});
               if (this.wvLastTabId === stepOp.tabId) this.wvLastTabId = null;
+              if (this.wvPendingSync && !this.wvPendingSync.visible && this.wvPendingSync.sig === job.sig) {
+                this.wvPendingSync = null;
+              }
             } else if (stepOp.op === "show") {
               // Drop stale activation if user already switched to another tab while previous IPC ran
               if (this.wvPendingSync) { ok = false; break; }
@@ -1729,6 +1804,15 @@ export default class FileEditor extends View {
                   this.wvLastTabId = stepOp.tabId;
                   this.wvVisibleTabId = stepOp.tabId;
                   this.wvLastHeartbeatAt = Date.now();
+                  if (this.wvBackdropTabId || this.wvBackdropDoc?.wvBackdropRel || job.doc?.wvBackdropRel) {
+                    const oldTid = this.wvBackdropTabId || stepOp.tabId;
+                    if (this.wvBackdropDoc) this.wvBackdropDoc.wvBackdropRel = null;
+                    if (job.doc?.wvBackdropRel) job.doc.wvBackdropRel = null;
+                    this.wvBackdropDoc = null;
+                    this.wvBackdropTabId = null;
+                    wvBackdrop(oldTid, "clear", sleepFn).catch(() => {});
+                    cx.notify();
+                  }
                 } else {
                   // The native view was just shown while a hide arrived concurrently: record wvLastTabId so the
                   // queued hide job emits `{ op: "hide", tabId }` and immediately hides it on the next loop tick!
@@ -1765,7 +1849,11 @@ export default class FileEditor extends View {
     if (this.disposed || this.wvSyncInFlight || this.wvHeartbeatInFlight) return;
     const tid = this.wvLastTabId;
     const curDoc = this.doc(this.cur);
-    const active = Boolean(tid && curDoc && curDoc.wvTabId === tid && !curDoc.hibernated && !curDoc.wvSourceMode);
+    const active = Boolean(
+      tid && curDoc && curDoc.wvTabId === tid && !curDoc.hibernated && !curDoc.wvSourceMode
+      && !this.closing && !this.mermaidLightbox
+      && !hasActiveOverlay(shared(OPEN_OVERLAYS_KEY), shared("herdr.modalOpen")),
+    );
     const now = Date.now();
     if (!shouldSendWebViewHeartbeat({
       visible: active,
@@ -4120,7 +4208,7 @@ export default class FileEditor extends View {
             cx.notify();
           });
         }, { on: d.wvAnnotating })))
-      .child(v_flex().id(`fe-wv-stage-${k}`).flex_1().min_w(0).min_h(0).w_full().items_center().justify_center().overflow_hidden().bg(t.background)
+      .child(v_flex().id(`fe-wv-stage-${k}`).relative().flex_1().min_w(0).min_h(0).w_full().items_center().justify_center().overflow_hidden().bg(t.background)
         .on_size_change((size, cx) => {
           if (!size || size.width <= 0 || size.height <= 0) return;
           try {
@@ -4152,7 +4240,15 @@ export default class FileEditor extends View {
               this.wvLastSig = "";
               this.scheduleEmbeddedWebViewSync(cx, true);
             }))
-          : div().text_size(12).text_color(t.dim).child(`正在以原生 120 FPS WebView 渲染 ${d.name}…`)));
+          : d.wvBackdropRel
+            ? (() => {
+                const z = Number(settings()?.zoom) || 1;
+                const box = computeAlignedBackdropBox(d.wvBackdropRect, this.wvExactBounds, z);
+                return box
+                  ? image(d.wvBackdropRel).absolute().left(box.left).top(box.top).w(box.width).h(box.height)
+                  : image(d.wvBackdropRel).w(d.wvBackdropRect ? d.wvBackdropRect.w / z : "100%").h(d.wvBackdropRect ? d.wvBackdropRect.h / z : "100%");
+              })()
+            : div().text_size(12).text_color(t.dim).child(`正在以原生 120 FPS WebView 渲染 ${d.name}…`)));
   }
 
   // Herdr does the native hit test and places the caret, including on wrapped

@@ -11,6 +11,7 @@ import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, machines, run, hc, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, layoutOptions, nextCommand, checking } from "herdr";
 import { visibleAgents } from "./agent-state.js";
 import Menu from "./menu.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import { KEY as UNREAD, marks, toggle } from "./unread.js";
 import * as pins from "./pins.js";
 import * as alias from "./alias.js";
@@ -135,9 +136,11 @@ function icon(p, size, color) {
 
 export default class Agents extends View {
   init(_props, cx) {
-    if (props()?.sortMenu) return;
-    if (props()?.mutedMenu) {
-      this.mutedScroll = ScrollHandle.new();
+    const p = props();
+    if (p?.sortMenu || p?.mutedMenu) {
+      this.overlay = p.overlay ?? null;
+      if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
+      if (p.mutedMenu) this.mutedScroll = ScrollHandle.new();
       return;
     }
     // Opened by itself as a popup: a row's menu.
@@ -203,6 +206,8 @@ export default class Agents extends View {
   }
 
   close() {
+    this.other?.close?.();
+    if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
     this.scroll?.release?.();
     this.mutedScroll?.release?.();
   }

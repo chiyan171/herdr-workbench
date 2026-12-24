@@ -6,16 +6,22 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, setShared, theme, window } from "herdr";
+import { props, closeOverlay, shared, setShared, theme, window } from "herdr";
 import { formatShortcut } from "./shortcut.js";
 import { CLOSE_KEY } from "./space-sessions.js";
 import * as model from "./model.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 export default class Confirm {
   init(cx) {
     this.overlay = props()?.overlay;
+    if (this.overlay) enterOverlay(this.overlay, shared, setShared);
     this.handle = cx.focus_handle();
     this.handle.focus();
+  }
+
+  close() {
+    if (this.overlay) leaveOverlay(this.overlay, shared, setShared);
   }
 
   yes(reqOverride = null) {

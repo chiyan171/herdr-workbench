@@ -17,7 +17,8 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, knownAgents, theme, props, closeOverlay, notify } from "herdr";
+import { spaces, knownAgents, theme, props, closeOverlay, notify, shared, setShared, checking } from "herdr";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import { agentName, RISKY, ago, tidy, shellJoin, hb, selector, argvOf, openIn, openTerminal, resumeSession } from "./lib.js";
 
 const ROW = 46; // px per result row
@@ -38,6 +39,8 @@ const policyLabel = (id) => POLICIES.find((p) => p.id === id)?.label ?? (id === 
 
 export default class Hopback extends View {
   init(_props, cx) {
+    this.overlay = props()?.overlay ?? null;
+    if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
     this.query = "";
     this.here = false; // Ctrl+S: only sessions under the shown space's folder
     this.agent = null; // Tab: one agent's sessions, null for all
@@ -95,7 +98,9 @@ export default class Hopback extends View {
   }
 
   close() {
-    closeOverlay(props().overlay);
+    const ov = this.overlay ?? props()?.overlay;
+    if (!checking() && ov) leaveOverlay(ov, shared, setShared);
+    closeOverlay(ov);
   }
 
   current() {

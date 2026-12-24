@@ -5,12 +5,17 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { focused, spaces, home, theme, props, closeOverlay, notify } from "herdr";
+import { focused, spaces, home, theme, props, closeOverlay, notify, shared, setShared, checking } from "herdr";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import { hb, tidy, resumeSession, NOT_INSTALLED } from "./lib.js";
 
 export default class Continue extends View {
+  close() {
+    if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
+  }
   init(_props, cx) {
     this.overlay = props()?.overlay;
+    if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
     cx.spawn(async () => {
       let msg = null;
       try {

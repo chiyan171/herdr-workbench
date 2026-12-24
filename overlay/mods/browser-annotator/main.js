@@ -8,12 +8,13 @@ import {
   v_flex, h_flex, Input, InputState, v_virtual_list, VirtualListScrollHandle,
 } from "gpui-base";
 import {
-  appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, settings, shared, spaces, theme, window as app,
+  appHome, checking, closeOverlay, exec, focused, home, nextCommand, notify, openOverlay, panes, props, run, settings, shared, setShared, spaces, theme, window as app,
 } from "herdr";
 import { readFile, unlink } from "fs/promises";
 import { normalizeTargetUrl } from "./annotator-core.js";
 import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const WIDE_MIN = 760;
 const LEFT_W = 380;
@@ -131,6 +132,8 @@ export default class BrowserAnnotator extends View {
 
     if (checking()) return;
     if (this.dialogMode) {
+      this.overlay = p.overlay;
+      if (this.overlay) enterOverlay(this.overlay, shared, setShared);
       this.urlInput.focus?.();
       return;
     }
@@ -155,6 +158,7 @@ export default class BrowserAnnotator extends View {
   }
 
   close() {
+    if (this.dialogMode && !checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
     this._pollTimer?.cancel?.();
     this.tabsScroll?.release?.();
     this.histScroll?.release?.();

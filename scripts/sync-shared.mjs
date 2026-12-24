@@ -171,6 +171,37 @@ export const SHARED_MIRRORS = [
       "overlay/mods/machine-add-isolated/machine-isolation-core.js",
     ],
   },
+  {
+    name: "overlay-guard.js",
+    source: "overlay/mods/web-viewer/overlay-guard.js",
+    mirrors: [
+      "overlay/mods/agent-usage/overlay-guard.js",
+      "overlay/mods/back-and-forward/overlay-guard.js",
+      "overlay/mods/browser-annotator/overlay-guard.js",
+      "overlay/mods/file-editor/overlay-guard.js",
+      "overlay/mods/file-explorer/overlay-guard.js",
+      "overlay/mods/git-panel/overlay-guard.js",
+      "overlay/mods/hopback/overlay-guard.js",
+      "overlay/mods/hopback-continue/overlay-guard.js",
+      "overlay/mods/machine-add-isolated/overlay-guard.js",
+      "overlay/mods/mark-agents-unread/overlay-guard.js",
+      "overlay/mods/menu-names/overlay-guard.js",
+      "overlay/mods/pane-names/overlay-guard.js",
+      "overlay/mods/powertools-settings/overlay-guard.js",
+      "overlay/mods/project-search/overlay-guard.js",
+      "overlay/mods/quick-actions/overlay-guard.js",
+      "overlay/mods/side-names/overlay-guard.js",
+      "overlay/mods/spaces-sidebar/overlay-guard.js",
+      "overlay/mods/workbench-new-menu/overlay-guard.js",
+    ],
+  },
+  {
+    name: "backdrop-core.js",
+    source: "overlay/mods/web-viewer/backdrop-core.js",
+    mirrors: [
+      "overlay/mods/file-editor/backdrop-core.js",
+    ],
+  },
 ];
 
 const sha = (buf) => crypto.createHash("sha256").update(buf).digest("hex").slice(0, 12);

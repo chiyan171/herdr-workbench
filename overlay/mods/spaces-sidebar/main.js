@@ -478,6 +478,7 @@ export default class Spaces extends View {
   }
 
   close() {
+    this.other?.close?.();
     for (const pending of this.watching?.values?.() ?? []) pending?.cancel?.();
     this.watching?.clear?.();
     this.scroll?.release?.();

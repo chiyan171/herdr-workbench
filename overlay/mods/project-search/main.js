@@ -29,6 +29,7 @@ import Confirm from "./confirm.js";
 import * as search from "./search.js";
 import * as ops from "./ops.js";
 import { openExternalTarget } from "./platform-runtime.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const PENDING_WORKSPACE_MS = 1500;
 function openInFilesWorkspace({ path, on = null, select = null, forceEditor = false }) {
@@ -131,6 +132,8 @@ export default class ProjectSearch extends View {
     // Opened by itself as a popup or a dialog: a result's menu, the Replace All question.
     const Other = p?.menu ? Menu : p?.confirm ? Confirm : null;
     if (Other) {
+      this.overlay = p?.overlay ?? null;
+      if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
       this.other = new Other();
       this.other.init(cx);
       return;
@@ -213,6 +216,8 @@ export default class ProjectSearch extends View {
 
   // The panel is going (or the app): the fields are kept for the next time.
   async close() {
+    if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
+    this.other?.close?.();
     if (!this.other && !this.keysOnly) this.keep();
     if (this.search && !this.search.stopped) await ops.stop(this.search.id, this.search.on);
     this.query?.release?.();

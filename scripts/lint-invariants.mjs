@@ -1035,6 +1035,12 @@ for (const modName of mods) {
     for (const v of checkWebViewerHostInvariants(swiftSrc, mainSrc, wvSwiftRel, wvMainRel)) {
       fail(v.file, v.line, v.rule, v.msg);
     }
+    const feMainRel = "overlay/mods/file-editor/main.js";
+    const feMainPath = path.join(REPO_ROOT, feMainRel);
+    const feMainSrc = fs.existsSync(feMainPath) ? fs.readFileSync(feMainPath, "utf8") : "";
+    for (const v of checkOverlayBackdropInvariants(REPO_ROOT, swiftSrc, mainSrc, feMainSrc)) {
+      fail(v.file, v.line, v.rule, v.msg);
+    }
   }
 }
 
@@ -1268,6 +1274,69 @@ export function checkWebViewerHostInvariants(swiftSrc, mainSrc, relSwift = "herd
   }
   if (!mainSrc.includes('id("wv-root").size_full().min_w(0).min_h(0).overflow_hidden()') || !mainSrc.includes('id("wv-bar").h(TOOLBAR_HEIGHT).min_w(0)')) {
     found.push({ file: relMain, line: 1, rule: "LINT-WV-1", msg: "wv-root and wv-bar must clamp min_w(0) and overflow_hidden() so right-side toolbar controls never clip" });
+  }
+  return found;
+}
+
+// LINT-OV-1: Overlay guard coverage, exact backing-pixel backdrop geometry, PNG/0600 hygiene, and animationBehavior=.none
+export function checkOverlayBackdropInvariants(repoRoot, swiftSrc = "", wvMainSrc = "", feMainSrc = "") {
+  const found = [];
+  const relSwift = "overlay/mods/web-viewer/native/herdr-webview.swift";
+  if (swiftSrc) {
+    if (!swiftSrc.includes("panel.animationBehavior = .none")) {
+      found.push({ file: relSwift, line: 1, rule: "LINT-OV-1", msg: "Set panel.animationBehavior = .none in setupPanel() to eliminate cross-space translucent ghost frames on orderOut" });
+    }
+    if (!swiftSrc.includes("backingScaleFactor")) {
+      found.push({ file: relSwift, line: 1, rule: "LINT-OV-1", msg: "Snap computePanelFrame() to panel.backingScaleFactor instead of integer .rounded() to eliminate 1-2px jump at non-1.0 zoom" });
+    }
+    const bdStart = swiftSrc.indexOf('case "/backdrop":');
+    const bdEnd = bdStart >= 0 ? swiftSrc.indexOf('case "/close":', bdStart) : -1;
+    const bdBlock = bdStart >= 0 && bdEnd > bdStart ? swiftSrc.slice(bdStart, bdEnd) : "";
+    if (!bdBlock.includes("0o600") && !bdBlock.includes("posixPermissions")) {
+      found.push({ file: relSwift, line: 1, rule: "LINT-OV-1", msg: "Write sensitive backdrop snapshots with 0600 permissions (and dataRoot 0700) before atomic rename inside /backdrop" });
+    }
+    if (!bdBlock.includes(".png") || !swiftSrc.includes('hasSuffix(".png")')) {
+      found.push({ file: relSwift, line: 1, rule: "LINT-OV-1", msg: "Default /backdrop to lossless PNG (0.000 RMSE, smaller than JPEG 0.82) and purge both .png and .jpg orphans" });
+    }
+    if (!swiftSrc.includes('"transitionSeq"') || !swiftSrc.includes('"panelFrameBackingPx"') || !swiftSrc.includes('"backingScale"')) {
+      found.push({ file: relSwift, line: 1, rule: "LINT-OV-1", msg: "Expose transitionSeq, backingScale, and panelFrameBackingPx in /health for live observability" });
+    }
+  }
+  for (const [rel, src] of [
+    ["overlay/mods/web-viewer/main.js", wvMainSrc],
+    ["overlay/mods/file-editor/main.js", feMainSrc],
+  ]) {
+    if (!src) continue;
+    if (/image\([^)]*[Bb]ackdropRel[^)]*\)\.size_full\(\)/.test(src)) {
+      found.push({ file: rel, line: 1, rule: "LINT-OV-1", msg: "Replace unaligned image(backdropRel).size_full() with computeAlignedBackdropBox() absolute box so backdrop matches NSPanel pixel-for-pixel" });
+    }
+    if (/(?:cx\.)?sleep\(\s*28\s*\)|sleepFn\(\s*28\s*\)/.test(src)) {
+      found.push({ file: rel, line: 1, rule: "LINT-OV-1", msg: "Remove hardcoded sleep(28); use shared commitBackdropFrame() from backdrop-core.js" });
+    }
+  }
+  const modsDir = path.join(repoRoot, "overlay/mods");
+  if (fs.existsSync(modsDir)) {
+    for (const mod of fs.readdirSync(modsDir).sort()) {
+      const dir = path.join(modsDir, mod);
+      if (!fs.statSync(dir).isDirectory()) continue;
+      for (const name of fs.readdirSync(dir).sort()) {
+        if (!name.endsWith(".js") || name === "overlay-guard.js" || name === "backdrop-core.js") continue;
+        const abs = path.join(dir, name);
+        const rel = `overlay/mods/${mod}/${name}`;
+        const txt = fs.readFileSync(abs, "utf8");
+        if (!/(?:props\(\)\??\.overlay|\bp\?\.overlay\b)/.test(txt)) continue;
+        const hasEnter = /\benterOverlay\s*\(/.test(txt);
+        const hasLeave = /\bleaveOverlay\s*\(/.test(txt);
+        if (!hasEnter || !hasLeave) {
+          found.push({
+            file: rel,
+            line: 1,
+            rule: "LINT-OV-1",
+            msg: `Mod reads props()?.overlay without calling enterOverlay() and leaveOverlay(); mirror overlay-guard.js via scripts/sync-shared.mjs and register on init/close`,
+          });
+        }
+      }
+    }
   }
   return found;
 }

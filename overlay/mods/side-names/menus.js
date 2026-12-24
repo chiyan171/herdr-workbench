@@ -5,6 +5,7 @@ import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.
 // names: a made-up machine name while shared `names.hidden` is on.
 import * as alias from "./alias.js";
 import { scrollLane } from "./scroll-lane.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 export function formatShortcut(keys, mac) {
   const labels = mac
@@ -60,6 +61,8 @@ export function icon(name, size) {
 export class SidebarMenu {
   constructor(options, cx) {
     this.options = options;
+    this.overlay = props()?.overlay ?? null;
+    if (this.overlay) enterOverlay(this.overlay, shared, setShared);
     this.at = 0;
     this.colors = false;
     this.focus = cx.focus_handle();
@@ -100,6 +103,7 @@ export class SidebarMenu {
   }
 
   close() {
+    if (this.overlay) leaveOverlay(this.overlay, shared, setShared);
     this.scroll?.release?.();
     this.searchInput?.release?.();
   }

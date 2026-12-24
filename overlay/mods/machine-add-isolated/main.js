@@ -4,7 +4,8 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
-import { hc, exec, home, readTextFile, theme, props, closeOverlay } from "herdr";
+import { hc, exec, home, readTextFile, theme, props, closeOverlay, shared, setShared, checking } from "herdr";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import {
   buildAddMachineArgs,
   defaultIsolatedSessionName,
@@ -59,6 +60,8 @@ async function parseConfig(text, hosts = [], depth = 0) {
 
 export default class MachineAddIsolated extends View {
   init(_props, cx) {
+    this.overlay = props()?.overlay ?? null;
+    if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
     this.hosts = null;
     this.added = [];
     this.state = {}; // target -> "adding" | error text
@@ -253,7 +256,9 @@ export default class MachineAddIsolated extends View {
   }
 
   close() {
-    closeOverlay(props().overlay);
+    const ov = this.overlay ?? props()?.overlay;
+    if (!checking() && ov) leaveOverlay(ov, shared, setShared);
+    closeOverlay(ov);
   }
 
   key(e, cx) {

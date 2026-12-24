@@ -25,6 +25,7 @@ import {
   buildRestartMenuItems, createArmedConfirm, matchesArmedConfirm, resolveRestartButtonPresentation,
 } from "./restart-ui.js";
 import { buildSessionReference, extractSessionIdFromArgv, formatHerdrLocation, resolveLiveSessionId } from "./session-ref.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const SH_RESTARTING = "session-manager.restarting";
 const SH_SESSION_DAEMON = "session-manager.daemon";
@@ -148,6 +149,9 @@ function terminalHistoryTarget(bottom) {
 }
 
 export default class Pane extends View {
+  close() {
+    if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
+  }
   init(_props, cx) {
     this.annotatorOpenTabs = new Set();
     this._annBooting = null;
@@ -160,6 +164,8 @@ export default class Pane extends View {
     this._restartReqScheduled = false;
     this._copyReqScheduled = false;
     if (props()?.restartMenu || props()?.copyMenu || props()?.compactMenu) {
+      this.overlay = props()?.overlay ?? null;
+      if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
       this.menuFocus = cx.focus_handle();
       this.menuFocus.focus();
     }

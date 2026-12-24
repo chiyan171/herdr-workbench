@@ -18,6 +18,7 @@ const HERDR = url(`
   const W = globalThis.__hopback;
   export const spaces = () => [{ id: "s1", name: "work", folder: "/w", active: true, tabs: [] }], panes = () => [], terminals = () => [], knownAgents = async () => [];
   export const theme = () => new Proxy({}, { get: () => "#112233" }), props = () => ({}), closeOverlay = () => {}, notify = () => {}, home = () => "/home", window = () => ({ platform: "macos" });
+  export const checking = () => false, shared = () => null, setShared = () => {};
   export const run = (what, a) => { if (what === "tab.new") W.opened.push(a.argv.at(-1)); };
   export const exec = (cmd, args) => (cmd === "test" ? Promise.resolve({ code: 0, stdout: "", stderr: "" }) : W.hb(args));`);
 const hooks = registerHooks({ resolve: (spec, ctx, next) => (/^gpui/.test(spec) ? { url: KIT, shortCircuit: true } : spec === "herdr" ? { url: HERDR, shortCircuit: true } : next(spec, ctx)) });

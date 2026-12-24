@@ -42,6 +42,7 @@ import Glance, { agentIcon, publishLimits } from "./glance.js";
 import * as alias from "./alias.js";
 import { runRemote } from "./remote-run.js";
 import { findNodeBin } from "./platform-runtime.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const HERE = () => `${appHome()}/mods/agent-usage`;
 const SNAPSHOT = () => `${home()}/.local/state/herdr-usage/view.json`;
@@ -203,6 +204,9 @@ const STEPS = [0.22, 0.4, 0.58, 0.78, 1];
 // ---------------------------------------------------------------- the view
 
 export default class Usage extends View {
+  close() {
+    if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
+  }
   init(_props, cx) {
     // The sidebar widget is this mod too.
     const role = props()?.role;
@@ -213,6 +217,7 @@ export default class Usage extends View {
     }
     // Kept: after an `await`, props() may answer for another copy.
     this.overlay = props()?.overlay ?? null;
+    if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
     this.handle = cx.focus_handle();
     this.handle.focus();
     // The lists that scroll inside the body: contain() reads them.

@@ -190,6 +190,11 @@ export async function wvAnnotate(tabId, mode = "toggle", sleepFn = null) {
   return wvRequest("POST", "/annotate", { tabId, mode }, { sleepFn, timeoutMs: 6000 });
 }
 
+export async function wvBackdrop(tabId, action = "capture", sleepFn = null, format = "png") {
+  if (!tabId) return null;
+  return wvRequest("POST", "/backdrop", { tabId, action, ...(action === "capture" ? { format } : {}) }, { retry: false, sleepFn, timeoutMs: 1200 });
+}
+
 export async function wvClose(tabId, sleepFn = null) {
   if (!tabId) return null;
   return wvRequest("POST", "/close", { tabId }, { retry: false, sleepFn, timeoutMs: 2000 }).catch(() => null);

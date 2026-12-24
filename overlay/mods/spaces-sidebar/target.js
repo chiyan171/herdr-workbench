@@ -11,6 +11,7 @@ import {
   creationDevices, foldersForDevice, liveFolderSpaceCount, normalizeTargetSelection, targetListHeight,
 } from "./create-target-core.js";
 import { scrollLane } from "./scroll-lane.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const MOD = "spaces-sidebar";
 const FOLD_CMD_KEY = "spaces-sidebar.foldCmd";
@@ -28,6 +29,8 @@ export function openTargetDialog({ kind = "space", machine = undefined, folderId
 
 export default class TargetPicker {
   init(cx) {
+    this.overlay = props()?.overlay ?? null;
+    if (this.overlay) enterOverlay(this.overlay, shared, setShared);
     const cfg = props()?.createTarget ?? {};
     this.kind = cfg.kind === "space" ? "space" : "folder";
     const prefs = normalizePrefs(shared(PREFS_KEY));
@@ -63,7 +66,8 @@ export default class TargetPicker {
   }
 
   close() {
-    closeOverlay(props()?.overlay);
+    if (this.overlay) leaveOverlay(this.overlay, shared, setShared);
+    closeOverlay(this.overlay ?? props()?.overlay);
   }
 
   chooseMachine(machine, cx) {

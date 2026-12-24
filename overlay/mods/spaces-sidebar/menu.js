@@ -16,6 +16,7 @@ import { formatShortcut } from "./shortcut.js";
 import { PALETTE, DEFAULT_COLOR, lettersOn, markFill } from "./colors.js";
 import * as model from "./model.js";
 import * as opening from "./open.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import * as external from "./external-apps.js";
 import * as stacks from "./stacks.js";
 import * as names from "./names.js";
@@ -379,6 +380,7 @@ export default class Menu {
     // Kept from here: a later props() may answer for another copy.
     this.space = p?.target?.id;
     this.overlay = p?.overlay;
+    if (this.overlay) enterOverlay(this.overlay, shared, setShared);
     const lookup = p?.menuId === lastMenu && adminerLookup;
     if (lookup) cx.spawn(async cx => {
       this.adminer = new Map(await lookup);
@@ -388,6 +390,10 @@ export default class Menu {
       this.apps = await external.load(p.target.on);
       cx.notify();
     });
+  }
+
+  close() {
+    if (this.overlay) leaveOverlay(this.overlay, shared, setShared);
   }
 
   // The space's new color, in shared `space.colors` (the key sheet-side reads too); the sidebar

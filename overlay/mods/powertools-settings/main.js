@@ -6,6 +6,7 @@ import * as apps from "./apps.js";
 import { EN, bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { button, caption, card, heading, icon, input, row, toggle } from "./ui.js";
 import { scrollLane } from "./scroll-lane.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const FILE = "external-apps.json";
 const DRAFTS = "powertools-settings.drafts"; // launcher forms that were closed unsaved (leave-guard.js)
@@ -43,7 +44,8 @@ export default class PowerToolsSettings extends View {
     this.picker = null;
     this.installedCache = null;
     if (!checking()) {
-      setShared("herdr.modalOpen", true);
+      if (this.overlay) enterOverlay(this.overlay, shared, setShared);
+      else setShared("herdr.modalOpen", true);
       bindEscape("powertools-settings", keys(), cx);
       this.load(cx);
     }
@@ -51,7 +53,10 @@ export default class PowerToolsSettings extends View {
 
   close() {
     if (this.unsaved()) keepDraft(DRAFTS, this.formDraft(), EN);
-    if (!checking()) setShared("herdr.modalOpen", false);
+    if (!checking()) {
+      if (this.overlay) leaveOverlay(this.overlay, shared, setShared);
+      else setShared("herdr.modalOpen", false);
+    }
     this.bodyScroll?.release?.();
     this.timeout?.release?.();
   }

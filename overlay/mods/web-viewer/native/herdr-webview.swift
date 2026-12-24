@@ -469,6 +469,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   let stateFile: String
   let dataRoot: String
   let annotatorDataRoot: String
+  let herdrAppHome: String
   let overlayScriptPath: String
   let annotatorDaemonScriptPath: String
   let token = randomHexToken(24)
@@ -490,19 +491,66 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var lastActiveHeartbeat = Date()
   private var cachedAnnotatorScripts: (mtime: Date, scripts: AnnotatorScripts)? = nil
   private let annotatorLock = NSLock()
+  private var backdropFiles: [String: String] = [:]
+  private var backdropSeq: Int = 0
+  private var transitionSeq: Int = 0
+  private var lastTransitionReason: String = "boot"
+  private var lastBackdropMs: Double = 0
+  private var lastBackdropBytes: Int = 0
+  private var lastBackdropFormat: String = "png"
+  private var lastErrorText: String = ""
+
+  private func recordTransition(_ reason: String) {
+    transitionSeq += 1
+    lastTransitionReason = reason
+  }
 
   init(stateFile: String, dataRoot: String) {
     self.stateFile = stateFile
     self.dataRoot = dataRoot
     let herdrDataDir = URL(fileURLWithPath: dataRoot).deletingLastPathComponent().path
     self.annotatorDataRoot = "\(herdrDataDir)/browser-annotator"
-    let herdrAppHome = URL(fileURLWithPath: herdrDataDir).deletingLastPathComponent().path
-    self.overlayScriptPath = "\(herdrAppHome)/mods/browser-annotator/annotator-overlay.js"
-    self.annotatorDaemonScriptPath = "\(herdrAppHome)/mods/browser-annotator/annotator-daemon.mjs"
+    let appHomeDir = URL(fileURLWithPath: herdrDataDir).deletingLastPathComponent().path
+    self.herdrAppHome = appHomeDir
+    self.overlayScriptPath = "\(appHomeDir)/mods/browser-annotator/annotator-overlay.js"
+    self.annotatorDaemonScriptPath = "\(appHomeDir)/mods/browser-annotator/annotator-daemon.mjs"
     super.init()
   }
 
+  private func sanitizeBackdropId(_ tabId: String) -> String {
+    let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+    let out = tabId.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+    let s = String(out)
+    return s.isEmpty ? "tab" : String(s.prefix(80))
+  }
+
+  private func backdropRelPath(for absPath: String) -> String {
+    let prefix = herdrAppHome.hasSuffix("/") ? herdrAppHome : "\(herdrAppHome)/"
+    return absPath.hasPrefix(prefix) ? String(absPath.dropFirst(prefix.count)) : ""
+  }
+
+  private func clearBackdropFile(for tabId: String) {
+    if let old = backdropFiles.removeValue(forKey: tabId) {
+      try? FileManager.default.removeItem(atPath: old)
+    }
+  }
+
+  private func ensureSecureDataRoot() {
+    try? FileManager.default.createDirectory(at: URL(fileURLWithPath: dataRoot), withIntermediateDirectories: true)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dataRoot)
+  }
+
+  private func purgeOrphanedBackdrops() {
+    ensureSecureDataRoot()
+    guard let items = try? FileManager.default.contentsOfDirectory(atPath: dataRoot) else { return }
+    for name in items where name.hasPrefix("backdrop-") && (name.hasSuffix(".jpg") || name.hasSuffix(".png") || name.contains(".tmp.")) {
+      try? FileManager.default.removeItem(atPath: "\(dataRoot)/\(name)")
+    }
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
+    purgeOrphanedBackdrops()
+    herdrPid = resolveHostHerdrPid()
     installEditMenu()
     setupPanel()
     observeWorkspace()
@@ -603,6 +651,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     panel.backgroundColor = .windowBackgroundColor
     panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
     panel.hidesOnDeactivate = false
+    panel.animationBehavior = .none
     panel.acceptsMouseMovedEvents = true
     panel.onShortcut = { [weak self] cmd in
       guard let self = self, let slot = self.slots[self.activeTabId] else { return }
@@ -678,6 +727,41 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     trackTimer = nil
   }
 
+  private func resolveHostHerdrPid() -> Int32 {
+    let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: "dev.herdr.app")
+    let apps = candidates.isEmpty
+      ? NSWorkspace.shared.runningApplications.filter { $0.localizedName == "Herdr" }
+      : candidates
+    let pids = Array(Set(apps.map { $0.processIdentifier })).filter { $0 > 1 }
+    if pids.count == 1 { return pids[0] }
+    let normTarget = URL(fileURLWithPath: herdrAppHome).standardizedFileURL.path
+    func envMatches(_ out: String, _ key: String, _ check: (String) -> Bool) -> Bool {
+      for tok in out.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }) {
+        if tok.hasPrefix("\(key)=") {
+          let val = String(tok.dropFirst(key.count + 1))
+          if check(val) { return true }
+        }
+      }
+      return false
+    }
+    var homeFallback: Int32 = 0
+    for pid in pids {
+      let r = runTool("/bin/ps", ["eww", "-o", "command=", "-p", String(pid)])
+      guard r.code == 0 else { continue }
+      if envMatches(r.stdout, "HERDR_APP_HOME", { raw in
+        raw.hasPrefix("/") && URL(fileURLWithPath: raw).standardizedFileURL.path == normTarget
+      }) {
+        return pid
+      }
+      if homeFallback == 0 && envMatches(r.stdout, "HOME", { pHome in
+        pHome.hasPrefix("/") && URL(fileURLWithPath: "\(pHome)/.config/herdr-app").standardizedFileURL.path == normTarget
+      }) {
+        homeFallback = pid
+      }
+    }
+    return homeFallback
+  }
+
   private func findHerdrWindow() -> (pid: Int32, num: Int, bounds: CGRect, buriedBehindHerdr: Bool)? {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
       return nil
@@ -698,7 +782,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
             let pid = w[kCGWindowOwnerPID as String] as? Int32,
             let bd = w[kCGWindowBounds as String] as? [String: Any],
             let r = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
-      let matches = (herdrPid > 0 && pid == herdrPid) || owner == "Herdr"
+      let matches = herdrPid > 0 ? (pid == herdrPid) : (owner == "Herdr")
       if !matches { continue }
       let area = r.width * r.height
       if area > bestArea {
@@ -715,9 +799,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     guard let front = NSWorkspace.shared.frontmostApplication else { return false }
     let selfPid = ProcessInfo.processInfo.processIdentifier
     if front.processIdentifier == selfPid { return true }
-    if herdrPid > 0 && front.processIdentifier == herdrPid { return true }
-    if front.localizedName == "Herdr" { return true }
-    return false
+    if herdrPid > 0 { return front.processIdentifier == herdrPid }
+    return front.localizedName == "Herdr"
   }
 
   private func computePanelFrame(herdrBounds: CGRect) -> NSRect? {
@@ -725,6 +808,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
           stageRect.vpW > 40, stageRect.vpH > 40,
           stageRect.w > 20, stageRect.h > 20 else { return nil }
     let primaryH = NSScreen.screens.first?.frame.height ?? 1440.0
+    let scale = max(1.0, panel?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+    func snapPx(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale }
     let sx = herdrBounds.width / CGFloat(stageRect.vpW)
     let sy = herdrBounds.height / CGFloat(stageRect.vpH)
     let cgX = herdrBounds.origin.x + CGFloat(stageRect.x) * sx
@@ -733,7 +818,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     let h = max(40.0, min(herdrBounds.height, CGFloat(stageRect.h) * sy))
     let akY = primaryH - (cgY + h)
     guard cgX.isFinite, akY.isFinite, w.isFinite, h.isFinite else { return nil }
-    return NSRect(x: cgX.rounded(), y: akY.rounded(), width: w.rounded(), height: h.rounded())
+    return NSRect(x: snapPx(cgX), y: snapPx(akY), width: snapPx(w), height: snapPx(h))
   }
 
   private func reconcileVisibilityAndFrame(forceOrder: Bool) {
@@ -1097,6 +1182,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private func route(_ req: HttpRequest, reply: @escaping (Int, Data) -> Void) {
     if req.method == "GET" && req.path == "/health" {
       reapExpiredPreloads()
+      let bScale = Double(max(1.0, panel?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0))
+      let pf = panel.frame
       let health: [String: Any] = [
         "ok": true,
         "v": DAEMON_VERSION,
@@ -1106,11 +1193,21 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         "visible": panel.isVisible,
         "panelWinId": panel?.windowNumber ?? 0,
         "panelLevel": panel?.level.rawValue ?? 0,
+        "animationBehavior": "none",
         "herdrWinId": herdrWinId,
         "spareReady": spareSlot != nil,
         "preloaded": preloadedSlots.count,
-        "panelFrame": [Int(panel.frame.minX), Int(panel.frame.minY), Int(panel.frame.width), Int(panel.frame.height)],
-        "stageRect": [Int(stageRect.x), Int(stageRect.y), Int(stageRect.w), Int(stageRect.h), Int(stageRect.vpW), Int(stageRect.vpH)],
+        "backingScale": bScale,
+        "panelFrame": [pf.minX, pf.minY, pf.width, pf.height],
+        "panelFrameBackingPx": [Int((pf.minX * bScale).rounded()), Int((pf.minY * bScale).rounded()), Int((pf.width * bScale).rounded()), Int((pf.height * bScale).rounded())],
+        "stageRect": [stageRect.x, stageRect.y, stageRect.w, stageRect.h, stageRect.vpW, stageRect.vpH],
+        "transitionSeq": transitionSeq,
+        "lastTransitionReason": lastTransitionReason,
+        "backdropCaptureMs": (lastBackdropMs * 100.0).rounded() / 100.0,
+        "backdropBytes": lastBackdropBytes,
+        "backdropFormat": lastBackdropFormat,
+        "overlayBackdropCount": backdropFiles.count,
+        "lastError": lastErrorText,
       ]
       reply(200, jsonData(health))
       return
@@ -1246,6 +1343,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         let senderId = (body["tabId"] as? String) ?? ""
         if vis || senderId.isEmpty || senderId == activeTabId {
           desiredVisible = vis
+          recordTransition(vis ? "sync-show" : "sync-hide")
           if vis { lastActiveHeartbeat = Date() }
         }
       }
@@ -1341,8 +1439,106 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         }
       }
 
+    case "/backdrop":
+      let tid = (body["tabId"] as? String) ?? activeTabId
+      let action = (body["action"] as? String) ?? "capture"
+      if action == "clear" {
+        clearBackdropFile(for: tid)
+        recordTransition("backdrop-clear")
+        reply(200, jsonData(["ok": true, "tabId": tid, "cleared": true]))
+        return
+      }
+      guard action == "capture" else {
+        reply(400, jsonData(["error": "Invalid backdrop action: \(action)"]))
+        return
+      }
+      guard let slot = slots[tid], !tid.isEmpty, activeTabId == tid, panel.isVisible else {
+        reply(200, jsonData(["ok": false, "tabId": tid, "reason": "not-visible"]))
+        return
+      }
+      let reqFmt = ((body["format"] as? String) ?? "png").lowercased()
+      let useJpg = reqFmt == "jpg" || reqFmt == "jpeg"
+      let ext = useJpg ? "jpg" : "png"
+      let tStart = CFAbsoluteTimeGetCurrent()
+      backdropSeq += 1
+      let seq = backdropSeq
+      let safeId = sanitizeBackdropId(tid)
+      let outPath = "\(dataRoot)/backdrop-\(safeId)-\(seq).\(ext)"
+      let cfg = WKSnapshotConfiguration()
+      slot.webView.takeSnapshot(with: cfg) { [weak self] img, err in
+        guard let self = self else {
+          reply(500, jsonData(["error": "Daemon stopped"]))
+          return
+        }
+        guard let img = img else {
+          let msg = err?.localizedDescription ?? "Backdrop snapshot failed"
+          self.lastErrorText = msg
+          reply(500, jsonData(["error": msg]))
+          return
+        }
+        var proposed = NSRect(origin: .zero, size: img.size)
+        guard let cg = img.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else {
+          self.lastErrorText = "Backdrop cgImage unavailable"
+          reply(500, jsonData(["error": "Backdrop cgImage unavailable"]))
+          return
+        }
+        let targetDir = self.dataRoot
+        let pid = ProcessInfo.processInfo.processIdentifier
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+          let rep = NSBitmapImageRep(cgImage: cg)
+          let encoded: Data? = useJpg
+            ? rep.representation(using: .jpeg, properties: [.compressionFactor: 0.82])
+            : rep.representation(using: .png, properties: [:])
+          guard let payload = encoded else {
+            DispatchQueue.main.async {
+              self?.lastErrorText = "Backdrop encode failed"
+              reply(500, jsonData(["error": "Backdrop encode failed"]))
+            }
+            return
+          }
+          try? FileManager.default.createDirectory(at: URL(fileURLWithPath: targetDir), withIntermediateDirectories: true)
+          try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: targetDir)
+          let tmp = "\(outPath).tmp.\(pid)"
+          do {
+            try payload.write(to: URL(fileURLWithPath: tmp))
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp)
+            _ = Darwin.rename(tmp, outPath)
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0
+            DispatchQueue.main.async {
+              guard let self = self else { return }
+              if let prev = self.backdropFiles[tid], prev != outPath {
+                try? FileManager.default.removeItem(atPath: prev)
+              }
+              self.backdropFiles[tid] = outPath
+              self.lastBackdropMs = elapsedMs
+              self.lastBackdropBytes = payload.count
+              self.lastBackdropFormat = ext
+              self.lastErrorText = ""
+              self.recordTransition("backdrop-capture")
+              reply(200, jsonData([
+                "ok": true,
+                "tabId": tid,
+                "seq": seq,
+                "format": ext,
+                "captureMs": (elapsedMs * 100.0).rounded() / 100.0,
+                "backdropPath": outPath,
+                "backdropRel": self.backdropRelPath(for: outPath),
+                "bytes": payload.count,
+              ]))
+            }
+          } catch {
+            try? FileManager.default.removeItem(atPath: tmp)
+            DispatchQueue.main.async {
+              self?.lastErrorText = error.localizedDescription
+              reply(500, jsonData(["error": error.localizedDescription]))
+            }
+          }
+        }
+      }
+
     case "/close":
       let tid = (body["tabId"] as? String) ?? ""
+      clearBackdropFile(for: tid)
       if let slot = slots.removeValue(forKey: tid) {
         if spareSlot == nil {
           slot.resetForReuse()
@@ -1377,6 +1573,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     slots.removeAll()
     for (_, p) in preloadedSlots { p.slot.dispose() }
     preloadedSlots.removeAll()
+    for (_, path) in backdropFiles { try? FileManager.default.removeItem(atPath: path) }
+    backdropFiles.removeAll()
     spareSlot?.dispose()
     spareSlot = nil
     server?.stop()

@@ -1,12 +1,13 @@
 // Modified from Herdr's `new-menu` mod (Apache-2.0): adds "打开网页 / URL…" and routes New worktree to agent-orchestrator.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared } from "herdr";
+import { theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared, checking } from "herdr";
 import {
   ROW_HEIGHT, computeNewMenuHeight, readCachedAgents, resolveShortcutAgent,
   selectAgentChoices, writeCachedAgents,
 } from "./menu-core.js";
 import { scrollLane } from "./scroll-lane.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 // The last agents each machine reported, shown at once while knownAgents() checks again.
 const KNOWN = "new-menu.agents";
@@ -66,6 +67,7 @@ function shortcut(name) {
 export default class NewMenu extends View {
   init(_props, cx) {
     this.overlay = props()?.overlay;
+    if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
     const target = spaces().find(s => s.id === props()?.space);
     const machine = (target ?? spaces().find(s => s.active))?.machine;
     this.agents = readCachedAgents(shared(KNOWN), machine);
@@ -81,6 +83,9 @@ export default class NewMenu extends View {
       catch { this.failed = true; }
       cx.notify();
     });
+  }
+  close() {
+    if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
   }
   row(id, icon, name, action, hint = "", enabled = true) {
     const t = theme();

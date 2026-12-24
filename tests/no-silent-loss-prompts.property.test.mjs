@@ -695,11 +695,18 @@ test("Enter cancels in a dialog for what can't be undone, and goes on in the oth
     assert.equal(ui.shows("Enter / Esc cancels"), forever, label);
     await ui.key("enter");
     assert.deepEqual(S.closed, ["c"]);
-    assert.equal(Object.keys(S.shared).length, forever ? 0 : 1, `${label}: ${forever ? "nothing was asked for" : "it is carried out"}`);
+    const actionKeys = () => Object.keys(S.shared).filter((k) => k !== "herdr.openOverlays");
+    assert.equal(actionKeys().length, forever ? 0 : 1, `${label}: ${forever ? "nothing was asked for" : "it is carried out"}`);
+    assert.ok(S.shared["herdr.openOverlays"]?.c, `${label}: open confirm dialog registers overlay id`);
+    ui.view?.close?.();
+    assert.equal(S.shared["herdr.openOverlays"] ?? null, null, `${label}: closing confirm dialog clears overlay id`);
     if (!forever) continue;
+    S.shared = {};
     ui = await open("git-panel", { props });
     await ui.click("yes");
-    assert.equal(Object.keys(S.shared).length, 1);
+    assert.equal(actionKeys().length, 1);
+    ui.view?.close?.();
+    assert.equal(S.shared["herdr.openOverlays"] ?? null, null, `${label}: closing confirm dialog clears overlay id`);
   }
 
   const { SpaceSessions } = await import("../overlay/mods/spaces-sidebar/space-sessions.js");
@@ -713,7 +720,14 @@ test("Enter cancels in a dialog for what can't be undone, and goes on in the oth
     const ui = await open("spaces-sidebar", { props: { overlay: "c", ...S.opened.at(-1).props } });
     assert.ok(ui.shows(title) && ui.shows("Enter / Esc 取消"));
     await ui.key("enter");
-    assert.deepEqual(S.shared, {}, "the session stays");
+    assert.deepEqual(
+      Object.fromEntries(Object.entries(S.shared).filter(([k]) => k !== "herdr.openOverlays")),
+      {},
+      "the session stays",
+    );
+    assert.ok(S.shared["herdr.openOverlays"]?.c, "open confirm dialog registers overlay id");
+    ui.view?.close?.();
+    assert.equal(S.shared["herdr.openOverlays"] ?? null, null, "closing confirm dialog clears overlay id");
   }
 });
 

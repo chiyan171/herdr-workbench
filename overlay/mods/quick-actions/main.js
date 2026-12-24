@@ -23,6 +23,7 @@ import { jobs as allJobs, jobKey, isRunning, anyRunning, holdLease, checkJobs, s
 import { outputView } from "./output.js";
 import { EN, bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import * as U from "./ui.js";
+import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
 const { KEY, MOD } = S;
 
@@ -166,6 +167,8 @@ export default class QuickActions extends View {
   // ---- the dialog: data -------------------------------------------------------------------
 
   initDialog(cx) {
+    this.overlay = this.props?.overlay ?? props()?.overlay ?? null;
+    if (!checking() && this.overlay) enterOverlay(this.overlay, shared, setShared);
     this.list = [];
     this.listError = null;
     this.loadedRev = undefined;
@@ -583,6 +586,7 @@ export default class QuickActions extends View {
   }
 
   close() {
+    if (!checking() && this.overlay) leaveOverlay(this.overlay, shared, setShared);
     if (this.unsaved()) keepDraft(KEY.drafts, this.formDraft(), EN);
   }
 
