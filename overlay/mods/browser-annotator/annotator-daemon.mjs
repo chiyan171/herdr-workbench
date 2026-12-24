@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildFixPrompt, discoverDbRoots, normalizeAnnotation, normalizeWebPrefs, parseAgentTerminals,
 } from "./annotator-core.js";
-import { CHILD_FRAME_PICKER_SCRIPT, OVERLAY_SCRIPT, OVERLAY_VERSION } from "./annotator-overlay.js";
+import { CHILD_FRAME_PICKER_SCRIPT, COMPONENT_NAME_SCRIPT, OVERLAY_SCRIPT, OVERLAY_VERSION } from "./annotator-overlay.js";
 
 const HOME = os.homedir();
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
@@ -79,14 +79,10 @@ export function buildCompatPatchScript(prefs = {}) {
     if (!window.__herdrLazyKeyBound) {
       window.__herdrLazyKeyBound = true;
       document.addEventListener("keydown", (ev) => {
-        if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.code !== "KeyA") return;
+        if (!ev.isTrusted || !ev.altKey || ev.ctrlKey || ev.metaKey || ev.code !== "KeyA") return;
         if (window.__herdrAnnotatorSetVisibility) return;
         ev.preventDefault();
-        if (window === window.top && typeof window.__herdrAnnotatorBridge === "function") {
-          try { window.__herdrAnnotatorBridge(JSON.stringify({ reqId: "lazy", action: "lazy_expand", payload: {} })); } catch {}
-        } else if (window !== window.top) {
-          try { window.top.postMessage({ __herdrChildPick: "shortcut", key: "AltA" }, "*"); } catch {}
-        }
+        try { window.__herdrAnnotatorBridge?.(JSON.stringify({ reqId: "lazy", action: "lazy_expand", payload: {} })); } catch {}
       }, true);
     }
     if (!window.__herdrTbCompatObserver && typeof MutationObserver === "function") {
@@ -119,6 +115,13 @@ export function buildCompatPatchScript(prefs = {}) {
     }
     apply(cfg);
   })();`;
+}
+
+// Whatever sits in the page's own world, the page can call. The bridge and our scripts get a world of their own.
+const WORLD = "herdr-annotator";
+async function evaluateInWorld(send, frameId, expression, opts = {}) {
+  const { executionContextId } = await send("Page.createIsolatedWorld", { frameId, worldName: WORLD });
+  return send("Runtime.evaluate", { contextId: executionContextId, expression, ...opts });
 }
 
 const LOCAL_APP = process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local");
@@ -222,7 +225,7 @@ async function listCdpTargets(homeDir = HOME, { fresh = false } = {}) {
 function listLiveAgents() {
   const r = spawnSync("herdr-app", ["ls"], { encoding: "utf8", env: CHILD_ENV, timeout: 4000 });
   if (r.status === 0 && r.stdout) {
-    try { return parseAgentTerminals(JSON.parse(r.stdout)); } catch {}
+    try { return parseAgentTerminals(JSON.parse(r.stdout)).filter((a) => a.isAgent); } catch {}
   }
   return [];
 }
@@ -261,9 +264,15 @@ function dispatchToAgent(terminal, prompt, screenshotPath) {
   const finalPrompt = finalScreenshot && finalScreenshot !== screenshotPath
     ? prompt.replace(screenshotPath, finalScreenshot)
     : prompt;
-  const r = spawnSync("hc", ["send", tm, finalPrompt], { encoding: "utf8", env: CHILD_ENV, timeout: 10000 });
-  if (r.status !== 0) throw new Error((r.stderr || r.stdout || `hc send failed (${r.status})`).trim());
-  return { terminal: tm, screenshotPath: finalScreenshot };
+  // A shell would run the prompt line by line, page text included. With --if, hc looks as it types: a shell reports
+  // no status, nor does an agent that has quit, though `herdr-app ls` still calls the terminal by its name.
+  for (const status of ["idle", "working"]) {
+    const r = spawnSync("hc", ["send", "--if", status, tm, finalPrompt], { encoding: "utf8", env: CHILD_ENV, timeout: 10000 });
+    if (r.status === 0) return { terminal: tm, screenshotPath: finalScreenshot };
+    const said = (r.stderr || r.stdout || `hc send failed (${r.status})`).trim();
+    if (!said.includes("status_mismatch")) throw new Error(said);
+  }
+  throw new Error(`没有发送。终端 ${tm} 里没有正在运行的 Agent，或它在等确认`);
 }
 
 function readJsonBody(req) {
@@ -345,7 +354,7 @@ export async function createAnnotatorDaemon({
     const all = [...attached.values(), ...attachedFrames.values()];
     await Promise.all(all.map(async (sess) => {
       if (sess?.ws?.readyState !== 1) return;
-      await sess.send("Runtime.evaluate", { expression: script }).catch(() => {});
+      await sess.run(script).catch(() => {});
       applied++;
     }));
     return applied;
@@ -388,10 +397,7 @@ export async function createAnnotatorDaemon({
       annotations,
       globalNote: String(body.globalNote || ""),
     });
-    let dispatched = null;
-    if (!skipDispatch && body.terminal) {
-      dispatched = dispatchToAgent(body.terminal, prompt, screenshotPath);
-    }
+    const dispatched = skipDispatch ? null : dispatchToAgent(body.terminal, prompt, screenshotPath);
     const rec = {
       id: `ann_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`,
       ts: Date.now(),
@@ -412,12 +418,12 @@ export async function createAnnotatorDaemon({
     if (prev && prev.ws.readyState === 1) {
       if (mountOverlay) {
         prev.overlayMounted = true;
-        const check = await prev.send("Runtime.evaluate", { expression: `(window.__herdrAnnotatorMountedVersion || 0) >= ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
+        const check = await prev.run(`(window.__herdrAnnotatorMountedVersion || 0) >= ${OVERLAY_VERSION}`, { returnByValue: true }).catch(() => null);
         if (!check?.result?.value) {
-          await prev.send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
+          await prev.run(OVERLAY_SCRIPT).catch(() => {});
         }
       }
-      if (expand) await prev.send("Runtime.evaluate", { expression: "window.__herdrAnnotatorSetVisibility?.('expand')" }).catch(() => {});
+      if (expand) await prev.run("window.__herdrAnnotatorSetVisibility?.('expand')").catch(() => {});
       return { attached: true, targetId: target.id, overlayMounted: Boolean(prev.overlayMounted) };
     }
     const ws = new WebSocket(target.wsUrl);
@@ -434,7 +440,9 @@ export async function createAnnotatorDaemon({
       ws.send(JSON.stringify({ id, method, params }));
     });
     let mainFrameId = null;
-    const sessRecord = { ws, send, overlayMounted: Boolean(mountOverlay), close: () => { try { ws.close(); } catch {} } };
+    const ownContexts = new Set();
+    const run = (expression, opts) => evaluateInWorld(send, mainFrameId, expression, opts);
+    const sessRecord = { ws, send, run, overlayMounted: Boolean(mountOverlay), close: () => { try { ws.close(); } catch {} } };
     ws.addEventListener("message", async (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
@@ -446,10 +454,11 @@ export async function createAnnotatorDaemon({
       if (msg.method === "Runtime.executionContextCreated") {
         const ctx = msg.params?.context;
         const fid = ctx?.auxData?.frameId;
+        if (ctx?.name === WORLD) ownContexts.add(ctx.id);
         if (fid && ctx?.auxData?.isDefault && mainFrameId && fid !== mainFrameId) {
-          send("Runtime.evaluate", { contextId: ctx.id, expression: buildCompatPatchScript(getWebPrefs()) }).catch(() => {});
+          evaluateInWorld(send, fid, buildCompatPatchScript(getWebPrefs())).catch(() => {});
           if (sessRecord.overlayMounted) {
-            send("Runtime.evaluate", { contextId: ctx.id, expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+            evaluateInWorld(send, fid, CHILD_FRAME_PICKER_SCRIPT).catch(() => {});
           }
         }
         return;
@@ -459,33 +468,34 @@ export async function createAnnotatorDaemon({
           mainFrameId = msg.params?.frame?.id || mainFrameId;
           setTimeout(() => {
             if (ws.readyState === 1) {
-              send("Runtime.evaluate", { expression: buildCompatPatchScript(getWebPrefs()) }).catch(() => {});
+              run(buildCompatPatchScript(getWebPrefs())).catch(() => {});
               if (sessRecord.overlayMounted && !hiddenTargets.has(target.id)) {
-                send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
+                run(OVERLAY_SCRIPT).catch(() => {});
               }
             }
           }, 120);
         } else if (sessRecord.overlayMounted) {
           setTimeout(() => {
-            if (ws.readyState === 1) send("Runtime.evaluate", { expression: "window.__herdrAnnotatorScanIframes?.()" }).catch(() => {});
+            if (ws.readyState === 1) run("window.__herdrAnnotatorScanIframes?.()").catch(() => {});
           }, 120);
         }
         return;
       }
       if (msg.method === "Runtime.bindingCalled" && msg.params?.name === "__herdrAnnotatorBridge") {
+        // Chrome also reports calls to a bridge that an earlier version left in the page's own world.
+        if (!ownContexts.has(msg.params.executionContextId)) return;
         let req;
         try { req = JSON.parse(msg.params.payload); } catch { return; }
-        const reply = (data, error = null) => send("Runtime.evaluate", {
-          expression: `window.__herdrAnnotatorReply?.(${JSON.stringify(JSON.stringify({ reqId: req.reqId, data, error }))})`,
-        }).catch(() => {});
+        const reply = (data, error = null) =>
+          run(`window.__herdrAnnotatorReply?.(${JSON.stringify(JSON.stringify({ reqId: req.reqId, data, error }))})`).catch(() => {});
         try {
           if (req.action === "lazy_expand") {
             hiddenTargets.delete(target.id);
             sessRecord.overlayMounted = true;
             const frames = (await listCdpTargets(homeDir, { fresh: true })).filter((t) => t.type === "iframe");
             for (const f of frames) await attachChildFrameTarget(f, { mountOverlay: true }).catch(() => {});
-            await send("Runtime.evaluate", { expression: OVERLAY_SCRIPT }).catch(() => {});
-            await send("Runtime.evaluate", { expression: "window.__herdrAnnotatorSetVisibility?.('expand')" }).catch(() => {});
+            await run(OVERLAY_SCRIPT).catch(() => {});
+            await run("window.__herdrAnnotatorSetVisibility?.('expand')").catch(() => {});
             await reply({ ok: true });
           } else if (req.action === "list_agents") {
             await reply(listLiveAgents());
@@ -527,13 +537,15 @@ export async function createAnnotatorDaemon({
     const tree = await send("Page.getFrameTree").catch(() => null);
     mainFrameId = tree?.frameTree?.frame?.id || null;
     await send("Page.setBypassCSP", { enabled: true }).catch(() => {});
-    await send("Runtime.addBinding", { name: "__herdrAnnotatorBridge" });
+    await send("Runtime.addBinding", { name: "__herdrAnnotatorBridge", executionContextName: WORLD });
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: COMPONENT_NAME_SCRIPT });
+    await send("Runtime.evaluate", { expression: COMPONENT_NAME_SCRIPT });
     const compatScript = buildCompatPatchScript(getWebPrefs());
-    await send("Page.addScriptToEvaluateOnNewDocument", { source: compatScript });
-    await send("Runtime.evaluate", { expression: compatScript });
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: compatScript, worldName: WORLD });
+    await run(compatScript);
     if (mountOverlay) {
-      await send("Runtime.evaluate", { expression: OVERLAY_SCRIPT });
-      if (expand) await send("Runtime.evaluate", { expression: "window.__herdrAnnotatorSetVisibility?.('expand')" }).catch(() => {});
+      await run(OVERLAY_SCRIPT);
+      if (expand) await run("window.__herdrAnnotatorSetVisibility?.('expand')").catch(() => {});
     }
 
     attached.set(target.id, sessRecord);
@@ -545,9 +557,9 @@ export async function createAnnotatorDaemon({
     if (prev && prev.ws.readyState === 1) {
       if (mountOverlay) {
         prev.overlayMounted = true;
-        const check = await prev.send("Runtime.evaluate", { expression: `(window.__herdrChildPickerVersion || 0) >= ${OVERLAY_VERSION}`, returnByValue: true }).catch(() => null);
+        const check = await prev.run(`(window.__herdrChildPickerVersion || 0) >= ${OVERLAY_VERSION}`, { returnByValue: true }).catch(() => null);
         if (!check?.result?.value) {
-          await prev.send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+          await prev.run(CHILD_FRAME_PICKER_SCRIPT).catch(() => {});
         }
       }
       return { attached: true, targetId: target.id, type: "iframe", overlayMounted: Boolean(prev.overlayMounted) };
@@ -565,7 +577,8 @@ export async function createAnnotatorDaemon({
       pend.set(id, { res, rej });
       ws.send(JSON.stringify({ id, method, params }));
     });
-    const frameRecord = { ws, send, overlayMounted: Boolean(mountOverlay), close: () => { try { ws.close(); } catch {} } };
+    const run = (expression, opts) => evaluateInWorld(send, target.id, expression, opts);
+    const frameRecord = { ws, send, run, overlayMounted: Boolean(mountOverlay), close: () => { try { ws.close(); } catch {} } };
     ws.addEventListener("message", (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
@@ -577,9 +590,9 @@ export async function createAnnotatorDaemon({
       if (msg.method === "Page.frameNavigated") {
         setTimeout(() => {
           if (ws.readyState === 1) {
-            send("Runtime.evaluate", { expression: buildCompatPatchScript(getWebPrefs()) }).catch(() => {});
+            run(buildCompatPatchScript(getWebPrefs())).catch(() => {});
             if (frameRecord.overlayMounted) {
-              send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT }).catch(() => {});
+              run(CHILD_FRAME_PICKER_SCRIPT).catch(() => {});
             }
           }
         }, 120);
@@ -591,10 +604,10 @@ export async function createAnnotatorDaemon({
     await send("Page.enable");
     await send("Page.setBypassCSP", { enabled: true }).catch(() => {});
     const compatScript = buildCompatPatchScript(getWebPrefs());
-    await send("Page.addScriptToEvaluateOnNewDocument", { source: compatScript });
-    await send("Runtime.evaluate", { expression: compatScript });
+    await send("Page.addScriptToEvaluateOnNewDocument", { source: compatScript, worldName: WORLD });
+    await run(compatScript);
     if (mountOverlay) {
-      await send("Runtime.evaluate", { expression: CHILD_FRAME_PICKER_SCRIPT });
+      await run(CHILD_FRAME_PICKER_SCRIPT);
     }
 
     attachedFrames.set(target.id, frameRecord);
@@ -697,7 +710,7 @@ export async function createAnnotatorDaemon({
           hiddenTargets.add(target.id);
           const sess = attached.get(target.id);
           if (sess && sess.ws.readyState === 1) {
-            await sess.send("Runtime.evaluate", { expression: 'window.__herdrAnnotatorSetVisibility?.("hide")' }).catch(() => {});
+            await sess.run('window.__herdrAnnotatorSetVisibility?.("hide")').catch(() => {});
           }
           return sendJson(200, { ok: true, mode, targetId: target.id, hidden: true, url: target.url, title: target.title });
         }
@@ -706,7 +719,7 @@ export async function createAnnotatorDaemon({
         await attachTarget(target, { expand: mode === "expand", mountOverlay: true });
         const sess = attached.get(target.id);
         if (sess && sess.ws.readyState === 1) {
-          await sess.send("Runtime.evaluate", { expression: `window.__herdrAnnotatorSetVisibility?.(${JSON.stringify(mode)})` }).catch(() => {});
+          await sess.run(`window.__herdrAnnotatorSetVisibility?.(${JSON.stringify(mode)})`).catch(() => {});
         }
         return sendJson(200, { ok: true, mode, targetId: target.id, hidden: false, url: target.url, title: target.title });
       }

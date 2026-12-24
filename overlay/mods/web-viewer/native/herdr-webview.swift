@@ -17,6 +17,9 @@ let MAX_PRELOAD_SLOTS = 2
 // Herdr's L=0 window on toolbar mouseDown/mouseUp (0ms flicker), while staying below .floating (3) & menus (101).
 // Drops immediately back to .normal (0) whenever another app activates so it NEVER floats over other apps.
 let DOCKED_ACTIVE_LEVEL = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)
+// The annotator and its bridge can send text to a terminal. In a script world of their own, no page or iframe can call them.
+let ANNOTATOR_WORLD = WKContentWorld.world(name: "herdr-annotator")
+typealias AnnotatorScripts = (overlay: String, child: String, component: String)
 
 // MARK: - Minimal POSIX Loopback HTTP Server (127.0.0.1:0)
 
@@ -326,7 +329,7 @@ final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
   var pendingOverlayExpand: Bool = false
   var childPickerRegistered: Bool = false
 
-  init(tabId: String, owner: WebViewDaemon, frame: NSRect, childPickerScript: String? = nil) {
+  init(tabId: String, owner: WebViewDaemon, frame: NSRect, annotatorScripts: AnnotatorScripts?) {
     self.tabId = tabId
     self.owner = owner
     let cfg = WKWebViewConfiguration()
@@ -339,7 +342,7 @@ final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     if #available(macOS 13.3, *) { wv.isInspectable = true }
     self.webView = wv
     super.init()
-    ucc.add(self, name: "herdrAnnotator")
+    ucc.add(self, contentWorld: ANNOTATOR_WORLD, name: "herdrAnnotator")
     // Tiny lazy-mount bridge + Option+A trigger (0 Shadow DOM, 0 wheel listeners during browse)
     let bootJs = """
     (() => {
@@ -349,20 +352,25 @@ final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
         try { window.webkit.messageHandlers.herdrAnnotator.postMessage(String(payload)); } catch {}
       };
       document.addEventListener("keydown", (ev) => {
-        if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.code === "KeyA" && !window.__herdrAnnotatorSetVisibility) {
+        if (ev.isTrusted && ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.code === "KeyA" && !window.__herdrAnnotatorSetVisibility) {
           ev.preventDefault();
           window.__herdrAnnotatorBridge(JSON.stringify({ reqId: "lazy", action: "lazy_expand", payload: {} }));
         }
       }, true);
     })();
     """
-    ucc.addUserScript(WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-    if let childJs = childPickerScript, !childJs.isEmpty {
-      ucc.addUserScript(WKUserScript(source: childJs, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
-      self.childPickerRegistered = true
-    }
+    ucc.addUserScript(WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: ANNOTATOR_WORLD))
+    registerChildPicker(annotatorScripts)
     wv.navigationDelegate = self
     wv.uiDelegate = self
+  }
+
+  func registerChildPicker(_ scripts: AnnotatorScripts?) {
+    guard !childPickerRegistered, let s = scripts, !s.child.isEmpty else { return }
+    let ucc = webView.configuration.userContentController
+    ucc.addUserScript(WKUserScript(source: s.child, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: ANNOTATOR_WORLD))
+    ucc.addUserScript(WKUserScript(source: s.component, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: .page))
+    childPickerRegistered = true
   }
 
   func resetForReuse() {
@@ -382,7 +390,7 @@ final class TabSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
 
   func dispose() {
     webView.stopLoading()
-    webView.configuration.userContentController.removeScriptMessageHandler(forName: "herdrAnnotator")
+    webView.configuration.userContentController.removeScriptMessageHandler(forName: "herdrAnnotator", contentWorld: ANNOTATOR_WORLD)
     webView.navigationDelegate = nil
     webView.uiDelegate = nil
     webView.removeFromSuperview()
@@ -480,7 +488,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var idleTimer: Timer?
   private var lastActivity = Date()
   private var lastActiveHeartbeat = Date()
-  private var cachedAnnotatorScripts: (mtime: Date, overlay: String, child: String)? = nil
+  private var cachedAnnotatorScripts: (mtime: Date, scripts: AnnotatorScripts)? = nil
   private let annotatorLock = NSLock()
 
   init(stateFile: String, dataRoot: String) {
@@ -511,8 +519,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
   private func ensureSpareSlot() {
     if spareSlot != nil { return }
-    let childJs = loadAnnotatorScripts()?.child
-    let s = TabSlot(tabId: "__spare__", owner: self, frame: NSRect(origin: .zero, size: panel.frame.size), childPickerScript: childJs)
+    let s = TabSlot(tabId: "__spare__", owner: self, frame: NSRect(origin: .zero, size: panel.frame.size), annotatorScripts: loadAnnotatorScripts())
     s.webView.loadHTMLString("<!doctype html><html><body></body></html>", baseURL: nil)
     spareSlot = s
   }
@@ -556,15 +563,11 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       spareSlot = nil
       s.tabId = tabId
       s.webView.frame = NSRect(origin: .zero, size: panel.frame.size)
-      if !s.childPickerRegistered, let childJs = loadAnnotatorScripts()?.child, !childJs.isEmpty {
-        s.webView.configuration.userContentController.addUserScript(WKUserScript(source: childJs, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
-        s.childPickerRegistered = true
-      }
+      s.registerChildPicker(loadAnnotatorScripts())
       scheduleSpareReplenish()
       return s
     }
-    let childJs = loadAnnotatorScripts()?.child
-    let s = TabSlot(tabId: tabId, owner: self, frame: NSRect(origin: .zero, size: panel.frame.size), childPickerScript: childJs)
+    let s = TabSlot(tabId: tabId, owner: self, frame: NSRect(origin: .zero, size: panel.frame.size), annotatorScripts: loadAnnotatorScripts())
     scheduleSpareReplenish()
     return s
   }
@@ -824,44 +827,45 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
   // MARK: - Native Annotator v7 Integration
 
-  private func loadAnnotatorScripts() -> (overlay: String, child: String)? {
+  private func loadAnnotatorScripts() -> AnnotatorScripts? {
     let mtime = (try? FileManager.default.attributesOfItem(atPath: overlayScriptPath)[.modificationDate] as? Date) ?? Date.distantPast
     annotatorLock.lock()
     if let c = cachedAnnotatorScripts, c.mtime == mtime {
       annotatorLock.unlock()
-      return (c.overlay, c.child)
+      return c.scripts
     }
     annotatorLock.unlock()
     // Use node to cleanly evaluate the ES module exports from annotator-overlay.js (exact single source of truth)
     let res = runTool("node", [
       "-e",
-      "import(process.argv[1]).then(m => process.stdout.write(JSON.stringify({ overlay: m.OVERLAY_SCRIPT, child: m.CHILD_FRAME_PICKER_SCRIPT })))",
+      "import(process.argv[1]).then(m => process.stdout.write(JSON.stringify({ overlay: m.OVERLAY_SCRIPT, child: m.CHILD_FRAME_PICKER_SCRIPT, component: m.COMPONENT_NAME_SCRIPT })))",
       "file://\(overlayScriptPath)",
     ])
     guard res.code == 0,
           let data = res.stdout.data(using: .utf8),
           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
           let ov = obj["overlay"] as? String,
-          let ch = obj["child"] as? String else { return nil }
+          let ch = obj["child"] as? String,
+          let co = obj["component"] as? String else { return nil }
     annotatorLock.lock()
-    cachedAnnotatorScripts = (mtime: mtime, overlay: ov, child: ch)
+    cachedAnnotatorScripts = (mtime: mtime, scripts: (ov, ch, co))
     annotatorLock.unlock()
-    return (ov, ch)
+    return (ov, ch, co)
   }
 
   func injectOverlay(into slot: TabSlot, expand: Bool) {
     guard let scripts = loadAnnotatorScripts() else { return }
     slot.overlayMounted = true
-    slot.webView.evaluateJavaScript(scripts.overlay) { _, _ in
+    slot.webView.evaluateJavaScript(scripts.overlay, in: nil, in: ANNOTATOR_WORLD) { _ in
       if expand {
-        slot.webView.evaluateJavaScript("window.__herdrAnnotatorSetVisibility?.('expand')", completionHandler: nil)
+        slot.webView.evaluateJavaScript("window.__herdrAnnotatorSetVisibility?.('expand')", in: nil, in: ANNOTATOR_WORLD)
       }
     }
   }
 
   private func handleAnnotateCommand(slot: TabSlot, mode: String) {
     if mode == "hide" {
-      slot.webView.evaluateJavaScript("window.__herdrAnnotatorSetVisibility?.('hide')", completionHandler: nil)
+      slot.webView.evaluateJavaScript("window.__herdrAnnotatorSetVisibility?.('hide')", in: nil, in: ANNOTATOR_WORLD)
       return
     }
     if !slot.overlayMounted {
@@ -869,7 +873,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       return
     }
     let mJson = String(decoding: jsonData(["m": mode]), as: UTF8.self)
-    slot.webView.evaluateJavaScript("window.__herdrAnnotatorSetVisibility?.((\(mJson)).m)", completionHandler: nil)
+    slot.webView.evaluateJavaScript("window.__herdrAnnotatorSetVisibility?.((\(mJson)).m)", in: nil, in: ANNOTATOR_WORLD)
   }
 
   private func replyBridge(slot: TabSlot, reqId: String, data: Any?, error: String? = nil) {
@@ -879,7 +883,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     let payloadStr = String(decoding: jsonData(obj), as: UTF8.self)
     let quoted = String(decoding: jsonData(["s": payloadStr]), as: UTF8.self)
     DispatchQueue.main.async {
-      slot.webView.evaluateJavaScript("window.__herdrAnnotatorReply?.((\(quoted)).s)", completionHandler: nil)
+      slot.webView.evaluateJavaScript("window.__herdrAnnotatorReply?.((\(quoted)).s)", in: nil, in: ANNOTATOR_WORLD)
     }
   }
 
@@ -991,10 +995,11 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
             for tm in (tb["terminals"] as? [[String: Any]]) ?? [] {
               guard let tid = tm["terminal"] as? String, !tid.isEmpty else { continue }
               let appName = (tm["app"] as? String) ?? "shell"
+              guard !shells.contains(appName.lowercased()) else { continue }
               out.append([
                 "terminal": tid,
                 "label": "[\(spName)] \(tbName) (\(appName))",
-                "isAgent": !shells.contains(appName.lowercased()),
+                "isAgent": true,
               ])
             }
           }

@@ -533,7 +533,7 @@ test("BA10 [INV-4/INV-5]: buildCompatPatchScript does 0 getComputedStyle calls o
   assert.equal(env.getComputedStyleCalls(), 0, "500 non-select mutations must cause 0 getComputedStyle calls");
 
   // 2. Alt+A when overlay is not yet mounted triggers lazy_expand via bridge
-  env.doc.dispatch("keydown", { altKey: true, ctrlKey: false, metaKey: false, code: "KeyA", preventDefault() {} });
+  env.doc.dispatch("keydown", { isTrusted: true, altKey: true, ctrlKey: false, metaKey: false, code: "KeyA", preventDefault() {} });
   assert.ok(env.bridgeCalls.some((c) => c.action === "lazy_expand"), "Alt+A before overlay mount must request lazy_expand");
 
   // 3. Page WITH a custom-styled <select> -> marks data-herdr-custom-select="1"

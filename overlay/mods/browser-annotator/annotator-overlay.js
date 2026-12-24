@@ -1,4 +1,5 @@
 // Self-contained Shadow-DOM Annotator Overlay v7 injected on-demand via CDP Runtime.addBinding.
+// It runs in a script world of its own (WKContentWorld, CDP isolated world): it can send text to a terminal, a page must not.
 // Invariants:
 // - Zero inline style="..." HTML attrs (100% adoptedStyleSheets classes -> zero nonce-CSP violations)
 // - Zero passive:false wheel/mousemove/click listeners & zero iframe MutationObserver when closed/idle
@@ -25,6 +26,28 @@ const SHARED_CSS_SEL = `function cssSelector(el) {
     }
     return parts.join(" > ");
   }`;
+
+// The one script that runs in the page's own world: React and Vue names hang on objects that only that world can see.
+export const COMPONENT_NAME_SCRIPT = `(() => {
+  if (window.__herdrComponentName) return;
+  window.__herdrComponentName = true;
+  function componentName(el) {
+    for (const k of Object.keys(el)) {
+      if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
+        for (let f = el[k], i = 0; i < 8 && f; i++, f = f.return) {
+          const n = f.type?.displayName || f.type?.name;
+          if (n && /^[A-Z]/.test(n)) return n;
+        }
+      }
+      if (k === "__vueParentComponent") return el[k]?.type?.name || el[k]?.type?.__name || "";
+    }
+    return "";
+  }
+  window.addEventListener("__herdrComponentName", (ev) => {
+    const el = ev.composedPath()[0], name = componentName(el);
+    if (name) el.setAttribute("data-herdr-component", name);
+  }, true);
+})();`;
 
 export const OVERLAY_SCRIPT = `(() => {
   const VERSION = ${OVERLAY_VERSION};
@@ -111,16 +134,10 @@ export const OVERLAY_SCRIPT = `(() => {
 
   function detectComponent(el) {
     if (!el) return "";
-    for (const k of Object.keys(el)) {
-      if (k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")) {
-        for (let f = el[k], i = 0; i < 8 && f; i++, f = f.return) {
-          const n = f.type?.displayName || f.type?.name;
-          if (n && /^[A-Z]/.test(n)) return n;
-        }
-      }
-      if (k === "__vueParentComponent") return el[k]?.type?.name || el[k]?.type?.__name || "";
-    }
-    return el.getAttribute?.("data-component") || el.getAttribute?.("data-testid") || "";
+    el.dispatchEvent(new Event("__herdrComponentName", { composed: true }));
+    const name = el.getAttribute("data-herdr-component");
+    el.removeAttribute("data-herdr-component");
+    return name || el.getAttribute("data-component") || el.getAttribute("data-testid") || "";
   }
 
   function deepElementFromPoint(rootDoc, x, y, ignoreEl) {
@@ -193,7 +210,8 @@ export const OVERLAY_SCRIPT = `(() => {
 
     const host = document.createElement("div");
     host.id = HOST_ID;
-    const root = host.attachShadow({ mode: "open" });
+    // Closed: the page shares this DOM, and could fill in the note and click 提交 by itself.
+    const root = host.attachShadow({ mode: "closed" });
 
     let styled = false;
     try {
@@ -597,7 +615,8 @@ export const OVERLAY_SCRIPT = `(() => {
       const frameEl = [...document.querySelectorAll("iframe")].find((f) => f.contentWindow === ev.source);
       if (d.__herdrChildPick === "hello") { syncChildFrames(); return; }
       if (d.__herdrChildPick === "shortcut") {
-        if (d.key === "AltA") window.__herdrAnnotatorSetVisibility(state.hidden || !state.open ? "expand" : "collapse");
+        // The page can post this too, so it only ever closes the panel.
+        if (d.key === "AltA") { if (state.open) window.__herdrAnnotatorSetVisibility("collapse"); }
         else if (d.key === "Escape") {
           if (state.pendingTextPt) closeTextPop();
           else if (state.canvasOpen) { state.canvasOpen = false; applyVisibility(); }
@@ -616,7 +635,7 @@ export const OVERLAY_SCRIPT = `(() => {
       if (d.__herdrChildPick === "pick" && d.item) {
         const prefix = frameEl ? cssSelector(frameEl) : "iframe";
         pushElementAnnotation({
-          ...d.item,
+          ...d.item, comment: "",
           selector: prefix + " >> " + (d.item.selector || d.item.tag || "div"),
           rect: d.item.rect ? { x: Math.round(fRect.left + d.item.rect.x), y: Math.round(fRect.top + d.item.rect.y), w: Math.round(d.item.rect.w), h: Math.round(d.item.rect.h) } : null,
         });
@@ -690,6 +709,7 @@ export const OVERLAY_SCRIPT = `(() => {
     q(".color-pick")?.addEventListener("input", (ev) => { state.color = ev.target.value; });
 
     document.addEventListener("keydown", (ev) => {
+      if (!ev.isTrusted) return;
       if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.code === "KeyA") {
         ev.preventDefault();
         window.__herdrAnnotatorSetVisibility(state.hidden || !state.open ? "expand" : "collapse");

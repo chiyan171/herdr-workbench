@@ -1234,8 +1234,8 @@ export function checkWebViewerHostInvariants(swiftSrc, mainSrc, relSwift = "herd
     }
   }
   // 3. Child/sandboxed iframe element picking + mouse hover + annotator-daemon auto-boot
-  if (!swiftSrc.includes("WKUserScript(source: childJs, injectionTime: .atDocumentEnd, forMainFrameOnly: false)")) {
-    found.push({ file: relSwift, line: 1, rule: "LINT-WV-1", msg: "TabSlot must register CHILD_FRAME_PICKER_SCRIPT with forMainFrameOnly: false so sandboxed/cross-origin iframes (e.g., Magpie Artifacts) support element picking" });
+  if (!swiftSrc.includes("WKUserScript(source: s.child, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: ANNOTATOR_WORLD)")) {
+    found.push({ file: relSwift, line: 1, rule: "LINT-WV-1", msg: "TabSlot must register CHILD_FRAME_PICKER_SCRIPT in ANNOTATOR_WORLD with forMainFrameOnly: false so sandboxed/cross-origin iframes (e.g., Magpie Artifacts) support element picking" });
   }
   if (!swiftSrc.includes("panel.acceptsMouseMovedEvents = true")) {
     found.push({ file: relSwift, line: 1, rule: "LINT-WV-1", msg: "Non-activating WebHostPanel must enable acceptsMouseMovedEvents = true for live hover highlight" });

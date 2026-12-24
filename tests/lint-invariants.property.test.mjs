@@ -342,7 +342,7 @@ test("LINT-DAEMON-RETRY & LINT-WV-1: counterfactual fail-before / pass-after pro
   const swiftMutations = [
     ["L0-only flicker (no DOCKED_ACTIVE_LEVEL)", realSwift.replace("let DOCKED_ACTIVE_LEVEL = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue + 1)", "let DOCKED_ACTIVE_LEVEL = NSWindow.Level.normal")],
     ["cross-level order(.above) on L1 (no orderFrontRegardless)", realSwift.replace("panel.orderFrontRegardless()", "panel.order(.above, relativeTo: herdrWinId)")],
-    ["missing CHILD_FRAME_PICKER_SCRIPT WKUserScript", realSwift.replaceAll("WKUserScript(source: childJs, injectionTime: .atDocumentEnd, forMainFrameOnly: false)", "// omitted")],
+    ["missing CHILD_FRAME_PICKER_SCRIPT WKUserScript", realSwift.replaceAll("WKUserScript(source: s.child, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: ANNOTATOR_WORLD)", "// omitted")],
     ["missing acceptsMouseMovedEvents", realSwift.replace("panel.acceptsMouseMovedEvents = true", "")],
     ["missing ensureAnnotatorDaemon auto-boot", realSwift.replaceAll("ensureAnnotatorDaemon()", "readLiveAnnotatorDaemon()")],
     ["background /open(visible:false) hijacking activeTabId", realSwift.replace("if wantVis {", "if true {")],

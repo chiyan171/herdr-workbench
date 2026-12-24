@@ -105,7 +105,8 @@ export function buildFixPrompt({
   }
 
   lines.push("", "## 交付要求", "1. 先定位对应组件/HTML/CSS 源码再精准修改。", "2. 修改后说明改动文件与验证结果。");
-  return lines.join("\n");
+  // Page text goes in as a paste. An ESC [201~ hidden in it would end the paste, and the rest would count as typed.
+  return lines.join("\n").replace(/[^\P{Cc}\n\t]/gu, "");
 }
 
 const SHELL_APPS = new Set(["shell", "zsh", "bash", "sh", "fish", "nu", "pwsh", "powershell", "cmd"]);

@@ -611,7 +611,7 @@ test("WV10 [ZORDER-NEVER-BURIED-ON-CLICK]: 300-round WindowServer Z-order fuzz +
 
 test("WV11 [ANNOTATOR-CHILD-IFRAME-PICKING]: WKWebView registers CHILD_FRAME_PICKER_SCRIPT for all frames, accepts mouse-moved hover, and auto-boots annotator-daemon", async () => {
   const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
-  assert.ok(swiftSrc.includes("WKUserScript(source: childJs, injectionTime: .atDocumentEnd, forMainFrameOnly: false)"), "TabSlot MUST register CHILD_FRAME_PICKER_SCRIPT across all child/sandboxed iframes");
+  assert.ok(swiftSrc.includes("WKUserScript(source: s.child, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: ANNOTATOR_WORLD)"), "TabSlot MUST register CHILD_FRAME_PICKER_SCRIPT across all child/sandboxed iframes");
   assert.ok(swiftSrc.includes("panel.acceptsMouseMovedEvents = true"), "nonactivating WebHostPanel MUST enable acceptsMouseMovedEvents for element hover boxes");
   assert.ok(swiftSrc.includes("ensureAnnotatorDaemon()"), "forwardToAnnotatorDaemon MUST auto-boot annotator-daemon.mjs for submit/history");
   assert.ok(/if mode != "hide"[\s\S]{0,120}desiredVisible = true/.test(swiftSrc), "/annotate hide must NOT force desiredVisible=true");

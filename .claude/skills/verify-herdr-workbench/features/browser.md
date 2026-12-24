@@ -22,12 +22,13 @@ A person opens a web page or local HTML in a docked native WKWebView pane, and c
 - **Open a local file.** `--props '{"file":"'$D'/docs/page.html"}'`.
 - **Bad host.** `--props '{"url":"http://no.such.host.invalid/"}'`, then `node $V see "加载失败"` — a load error shows in the GPUI chrome.
 - **Navigation.** `node $V do web-viewer.back` / `.forward` / `.reload` / `.open-external` drive the command layer (not the toolbar buttons).
-- **Annotator from the page.** The overlay mounts an OPEN shadow root (`#__herdr_annotator_host`), and a bridge is exposed to the page's own JS world (`window.__herdrAnnotatorBridge`, `window.webkit.messageHandlers.herdrAnnotator`). A test page can call `list_agents` / `list_history` / `submit_to_agent` itself and read the reply via `window.__herdrAnnotatorReply`. The annotator daemon must be live first — open the Browser panel once (`--mod browser-annotator`) so it writes `data/browser-annotator/daemon.json`.
+- **Annotator.** `node $V do web-viewer.annotate` opens the panel. It sits in a closed shadow root and a script world of its own, so a test page cannot read it, click in it or reach the bridge. With an unlocked screen, pick and submit with real clicks. The annotator daemon must be live first: open the Browser panel once (`--mod browser-annotator`) so it writes `data/browser-annotator/daemon.json`.
+- **A page cannot send.** A page that tries `window.webkit.messageHandlers.herdrAnnotator`, `window.__herdrAnnotatorBridge`, a made-up Alt+A or a click it makes itself reaches no terminal. `tests/page-cannot-type.property.test.mjs` does this in WKWebView and in Chrome.
 - **Agent stub.** `node $V agent` seeds an agent terminal to receive a submit; read a terminal with `node $V hc read <terminal>`.
 
 ## Gotchas
 
-- **Security (audit PREVIEW-9, S1):** the `herdrAnnotator` bridge is reachable from any page's own JS (and from iframes — injected with `forMainFrameOnly: false`). Once the annotator daemon is live, a page can `submit_to_agent` into any listed terminal, including plain shells, and the text is typed in and executed. Treat any page opened here as able to reach terminals.
+- An annotation goes to a running Agent only. A shell, or a terminal whose Agent has quit, is refused with `没有发送`, so start the stub first.
 - The window screenshot captures only the GPUI frame, **not** the native WKWebView pixels. Verify page content by the page's own callbacks (e.g. a local server's `/report`), not OCR.
 - `file://` navigation triggered from an `http` page is blocked by WKWebView (good). Downloads (`application/octet-stream`) silently do nothing (no download delegate).
 - `annotator-daemon.mjs` runs `pgrep -f .../annotator-daemon.mjs` and SIGTERMs every match owned by the user — it can kill other windows' (and a real user's) daemons. In a test window, put a `pgrep` shim in `$WBV_DIR/bin` that filters to your own dir before opening the Browser panel.
