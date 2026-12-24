@@ -625,6 +625,18 @@ test("NLG14: a note on a diff goes to an agent, never into a shell", async () =>
   } finally { W.exec = null; W.terminals = []; }
 });
 
+test("NLG14b: of two agents of one name a note says which is which, and of others only the name", () => {
+  const agent = (address, title) => ({ address, title, state: "running", cwd: "/w", status: "idle", program: { key: "claude", name: "Claude Code", agent: true } });
+  W.terminals = [agent("a1", "Claude Code"), agent("a2", "Claude Code"), agent("a3", "fix the parser")];
+  W.panes = W.terminals.map(({ address }) => ({ terminal: address, tab: "t1" }));
+  try {
+    const d = new ReviewNotes();
+    d.init({ overlay: "o", reviewNotes: { key: "k", root: "/w", on: null, source: { kind: "work" }, path: "a.js", choices: [{ side: "new", line: 1, text: "x" }] } }, null, cx);
+    const label = (id) => words({ node: find(d.render(cx), `gd-ag-${id}`) }).trim();
+    assert.deepEqual(["a1", "a2", "a3"].map(label), ["Claude Code\n终端 a1", "Claude Code\n终端 a2", "fix the parser"]);
+  } finally { W.terminals = []; W.panes = []; }
+});
+
 test("NLG15: a note on uncommitted changes is sent with the line where its text is now, or not at all", async () => {
   const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`), text = (list) => list.join("\n") + "\n";
   const edited = lines.with(9, "TEN");

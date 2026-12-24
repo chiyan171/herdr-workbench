@@ -2,7 +2,7 @@
 // with the window closed, so what is shown here is read from the file the scheduler keeps of each watch.
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { appHome, exec, home, notify, spaces, window as app } from "herdr";
+import { appHome, exec, home, notify, window as app } from "herdr";
 import { readFile } from "fs/promises";
 import { findNodeBin } from "./platform-runtime.js";
 import { agentsFor } from "./pr-agent.js";
@@ -11,9 +11,6 @@ const WHAT = "检查失败、有新评论、出现冲突、合并或关闭时，
 const dir = () => `${appHome()}/data/scheduler/watches`;
 const idOf = (provider, repo, number) => encodeURIComponent(`${provider}:${repo.toLowerCase()}:${number}`); // as the scheduler names it
 const clock = (ms) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
-
-// Two agents often have one title, so the tab says which.
-const place = (agent) => [agent.spaceName, (spaces() ?? []).flatMap((s) => s.tabs).find((t) => t.id === agent.tab)?.name].filter(Boolean).join(" · ");
 
 // By panel: { id, watch, busy, found: the agents to choose from, timer, still: its rounds since the last drawing }
 const states = new WeakMap();
@@ -68,7 +65,7 @@ export function prWatch(panel, ctx, it, repo, t, cx) {
   };
   const give = (agent) => async () => {
     me.found = null;
-    await scheduler("watch", JSON.stringify({ provider: it.provider, repo, number: it.number, terminal: agent.address, name: `${agent.title} · ${place(agent)}` }));
+    await scheduler("watch", JSON.stringify({ provider: it.provider, repo, number: it.number, terminal: agent.address, name: `${agent.title} · ${agent.place}` }));
   };
   const choose = async () => {
     const found = await agentsFor(it.provider, repo, { cwd: ctx.root, on: ctx.on });
@@ -97,6 +94,6 @@ export function prWatch(panel, ctx, it, repo, t, cx) {
       .children((me.found ?? []).slice(0, 8).map((a, i) => h_flex().id(`fg-w-a-${i}`).h(26).px(8).gap(7).items_center().rounded(5).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(act(give(a)))
         .child(div().flex_none().w(6).h(6).rounded(3).bg(a.blocked ? t.ansi1 : a.ready ? t.ansi2 : t.blocked))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(a.title))
-        .child(div().flex_none().max_w(170).truncate().text_color(t.muted).child(place(a) + (a.address === watch?.agent.terminal ? "（现在是它）" : "")))))
+        .child(div().flex_none().max_w(170).truncate().text_color(t.muted).child(a.place + (a.address === watch?.agent.terminal ? "（现在是它）" : "")))))
       .child(link("no", "取消", async () => { me.found = null; }))));
 }

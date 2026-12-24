@@ -1025,7 +1025,7 @@ export class ForgeController {
         target = found[0];
       }
       const { hasLog } = await sendItemToAgent(item, target, { intent, repoPath: repo });
-      const place = [target.title, target.spaceName].filter(Boolean).join(" · ");
+      const place = [target.title, target.place].filter(Boolean).join(" · ");
       return { notice: intent === "fix-ci" && !hasLog
         ? { title: "发送成功，但没有读到 CI 日志", body: `只发了检查名和链接 · ${place}`, level: "warning" }
         : { title: "发送给 Agent 成功", body: place, level: "info", timeout: 3000 } };
@@ -1702,7 +1702,7 @@ export class ForgeController {
                 .on_click((_e, cx) => { cx.stop_propagation(); const { intent } = this.agentPick; this.agentPick = null; this.sendToAgent(ctx, it, itemRepo, intent, cx, a); })
                 .child(div().flex_none().w(6).h(6).rounded(3).bg(a.blocked ? t.ansi1 : a.ready ? t.ansi2 : t.blocked))
                 .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(a.title))
-                .child(div().flex_none().max_w(170).truncate().text_size(10.5).text_color(t.muted).child([a.spaceName, pathBase(a.cwd)].filter(Boolean).join(" · ")))
+                .child(div().flex_none().max_w(190).truncate().text_size(10.5).text_color(t.muted).child([a.place, pathBase(a.cwd)].filter(Boolean).join(" · ")))
                 .child(div().flex_none().text_size(10.5).text_color(a.blocked ? t.ansi1 : t.dim).child(a.blocked ? "等确认" : a.ready ? "空闲" : "工作中"))))
             .child(h_flex().justify_end().child(actBtn(`fg-ap-no`, "取消", () => { this.agentPick = null; }))))));
     }

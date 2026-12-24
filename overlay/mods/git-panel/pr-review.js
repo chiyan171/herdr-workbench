@@ -141,7 +141,7 @@ export default class PullReview {
       await sendItemToAgent({ provider: this.pr.provider, refLabel: `${this.gitlab ? "!" : "#"}${this.pr.number}`, title: p.title, url: p.url, sourceBranch: p.headRef, targetBranch: p.baseRef,
         author: p.author, state: p.state, draft: p.draft, threads }, agents[0], { intent: "address-comments", repoPath: this.pr.repo });
       this.chosen.clear();
-      return { ok: true, text: `已把 ${threads.length} 条讨论交给 ${agents[0].title}` };
+      return { ok: true, text: `已把 ${threads.length} 条讨论交给 ${[agents[0].title, agents[0].place].filter(Boolean).join(" · ")}` };
     }, cx);
   }
 
@@ -278,7 +278,7 @@ export default class PullReview {
         .child(scrollLane("pr-threads")),
       h_flex().flex_none().gap(6).items_center().flex_wrap()
         .when(Boolean(this.agents), (e) => e.child(div().text_color(t.muted).child("交给哪个 Agent？")).children(this.agents.slice(0, 8).map((a, i) =>
-          button(`agent-${i}`, [a.title, a.spaceName, pathBase(a.cwd), a.blocked ? "等确认" : a.ready ? "空闲" : "工作中"].filter(Boolean).join(" · "), t, (cx) => this.giveToAgent(cx, a), { can: !this.busy })))
+          button(`agent-${i}`, [a.title, a.place, pathBase(a.cwd), a.blocked ? "等确认" : a.ready ? "空闲" : "工作中"].filter(Boolean).join(" · "), t, (cx) => this.giveToAgent(cx, a), { can: !this.busy })))
           .child(button("agent-no", "取消", t, () => { this.agents = null; })))
         .child(div().flex_1())
         .when(!this.agents, (e) => e.child(button("give", n ? `交给 Agent 处理 (${n})` : "选中讨论后可交给 Agent", t, (cx) => this.giveToAgent(cx), { can: n > 0 && !this.busy }))),

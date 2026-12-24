@@ -12,7 +12,7 @@ import { v_flex, h_flex, Input, InputState, Textarea, TextareaState } from "gpui
 import { appHome, closeOverlay, exec, home, keys, notify, panes, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
-import { rankAgentTargets } from "./agent-targets.js";
+import { rankAgentTargets, withPlaces } from "./agent-targets.js";
 import { findNodeBin, findToolBin } from "./platform-runtime.js";
 import { bindEscape, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -101,12 +101,12 @@ export default class ReviewNotes {
   rankedTargets() {
     const activeSpace = (spaces() ?? []).find((s) => s.active);
     const activeTab = activeSpace?.tabs?.find((tb) => tb.active);
-    return rankAgentTargets(terminals() ?? [], {
+    return withPlaces(rankAgentTargets(terminals() ?? [], {
       spaceId: activeSpace?.id ?? null,
       tabId: this.info.tab ?? activeTab?.id ?? null,
       cwd: this.info.root ?? "",
       on: this.info.on ?? null,
-    });
+    }), spaces(), panes());
   }
 
   resolveTarget(targets) {
@@ -337,7 +337,8 @@ export default class ReviewNotes {
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { this.selectedTarget = tg.address; this.feedback = null; cx.notify(); })
           .child(div().w(6).h(6).rounded(3).flex_none().bg(dotColor))
-          .child(div().max_w(130).truncate().child(tg.title));
+          .child(div().max_w(130).truncate().child(tg.title))
+          .when(targets.some((x) => x !== tg && x.title === tg.title), (e) => e.child(div().max_w(170).truncate().text_color(t.dim).child(tg.place)));
       }));
   }
 

@@ -341,6 +341,27 @@ test("PRA2: with several agents in the repository the person picks one, and noth
   } finally { w.done(); }
 });
 
+test("PRA2b: two agents of one name are told apart by their tab, and in one tab by their terminal", async () => {
+  const app = repo("https://github.com/o/app.git");
+  const w = await withAgents(app, pull, [app, app, app]);
+  W.panes = W.panes.map((p, i) => ({ ...p, title: "Claude", tab: `t${Math.min(i, 1)}` }));
+  try {
+    await w.press("fg-ag-rev-gh-o/app-7");
+    const names = text({ node: find(w.draw(), "fg-ap-card-github") }).split("\n").filter((s) => s.includes(" · "));
+    assert.deepEqual(names.map((s) => s.slice(0, s.lastIndexOf(" · "))), ["Space 0 · Tab 0", "终端 x1 · Space 1 · Tab 1", "终端 x2 · Space 1 · Tab 1"]);
+    await w.press("fg-ap-2");
+    assert.deepEqual(w.sent.map((s) => s.to), ["x2"]);
+    assert.match(W.notes[0].body, /Claude · 终端 x2 · Space 1 · Tab 1/);
+  } finally { w.done(); }
+});
+
+test("PRA2c: a tab without a name of its own is called by its place in the row", async () => {
+  const { withPlaces } = await import("../overlay/mods/git-panel/agent-targets.js");
+  const tabs = [{ id: "a", name: "2", named: false, index: 2 }, { id: "b", name: "review", named: true, index: 3 }];
+  const placed = withPlaces([{ address: "x1", title: "Claude" }, { address: "x2", title: "Claude" }], [{ name: "demo", tabs }], [{ terminal: "x1", tab: "a" }, { terminal: "x2", tab: "b" }]);
+  assert.deepEqual(placed.map((a) => a.place), ["demo · 标签 2", "demo · review"]);
+});
+
 test("PRA3: the agent that fixes CI gets the names, the links and the end of the logs", async () => {
   const log = `\u001b[31mfirst line\u001b[0m\n${"noise\n".repeat(9000)}AssertionError: boom\n`;
   const gh = await withAgents(repo("https://github.com/o/app.git"), { ...pull, checks: [

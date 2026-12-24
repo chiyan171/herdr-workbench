@@ -1,6 +1,6 @@
 // Gives a pull request to an agent that works in its repository.
-import { appHome, exec, home, spaces, window as app } from "herdr";
-import { rankAgentTargets } from "./agent-targets.js";
+import { appHome, exec, home, panes, spaces, window as app } from "herdr";
+import { rankAgentTargets, withPlaces } from "./agent-targets.js";
 import { candidates } from "./checkout.js";
 import { failedChecks } from "./ci-logs.js";
 import { accountExec, findBin, readRemotes, runCli } from "./forge-cli.js";
@@ -16,11 +16,10 @@ export async function agentsFor(provider, repo, { cwd = "", on = null } = {}) {
     if (repo && resolveVerifiedRemote(await readRemotes(dir, on, { force: true }), provider, repo)) here.add(dir);
   }));
   const active = (spaces() ?? []).find((s) => s.active);
-  const names = new Map(agents.map(({ space, p }) => [p.terminal, space.name]));
-  return rankAgentTargets(
+  return withPlaces(rankAgentTargets(
     agents.filter(({ p }) => here.has(p.cwd)).map(({ space, p }) => ({ ...p, address: p.terminal, space: space.id, machine: space.machine ?? null })),
     { spaceId: active?.id, tabId: active?.tabs?.find((t) => t.active)?.id, cwd, on },
-  ).map((a) => ({ ...a, spaceName: names.get(a.address) ?? "" }));
+  ), spaces(), panes());
 }
 
 async function failedOn(item, repo) {

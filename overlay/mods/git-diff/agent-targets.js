@@ -42,3 +42,12 @@ export function rankAgentTargets(terminalsList = [], ctx = {}) {
   out.sort((a, b) => b.score - a.score || a.address.localeCompare(b.address));
   return out;
 }
+
+/** The targets with where each is, for people: its space and tab, and its terminal when another of the same name is there too. */
+export function withPlaces(targets, spaces, panes) {
+  const tabOf = new Map((panes ?? []).map((p) => [p.terminal, p.tab]));
+  const names = new Map((spaces ?? []).flatMap((s) => (s.tabs ?? []).map((t) => [t.id, [s.name, !t.named && /^\d+$/.test(t.name) ? `标签 ${t.index ?? t.name}` : t.name].filter(Boolean).join(" · ")])));
+  const out = targets.map((a) => ({ ...a, place: names.get(tabOf.get(a.address)) ?? "" }));
+  const twin = (a) => out.some((b) => b !== a && b.title === a.title && b.place === a.place);
+  return out.map((a) => (twin(a) ? { ...a, place: [`终端 ${a.address}`, a.place].filter(Boolean).join(" · ") } : a));
+}
