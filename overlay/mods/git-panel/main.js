@@ -23,6 +23,7 @@ import Menu, { any, height } from "./menu.js";
 import Naming from "./naming.js";
 import BranchPicker, { missingUpstreamBadge } from "./review-base.js";
 import Confirm from "./confirm.js";
+import PullReview from "./pr-review.js";
 import Failure from "./failure.js";
 import * as ops from "./ops.js";
 import * as hub from "./hub.js";
@@ -216,7 +217,7 @@ export default class GitPanel extends View {
   init(_props, cx) {
     // Opened by itself as a popup or a dialog: the menu, the name prompt, the question.
     const p = (_props && typeof _props === "object" && Object.keys(_props).length) ? _props : (props() ?? {});
-    const Other = p?.reviewBase || p?.branchPicker ? BranchPicker : p?.failure ? Failure : p?.menu ? Menu : p?.naming ? Naming : p?.confirm ? Confirm : null;
+    const Other = p?.reviewBase || p?.branchPicker ? BranchPicker : p?.failure ? Failure : p?.menu ? Menu : p?.naming ? Naming : p?.confirm ? Confirm : p?.prReview ? PullReview : null;
     if (Other) {
       this.other = new Other();
       this.other.init(cx);
@@ -370,6 +371,7 @@ export default class GitPanel extends View {
     }
     this.ghForge?.close?.();
     this.glForge?.close?.();
+    this.other?.close?.();
   }
 
   where() {
@@ -1686,6 +1688,7 @@ export default class GitPanel extends View {
     setShared(`${mod}.open`, { tab, on: this.on ?? null, at: Date.now(), ...ask });
     if (there) run("pane.focus", { pane: there.pane });
     else run("pane.split", { pane: beside.pane, direction: "right", mod, props: { tab } });
+    return true;
   }
 
   // Shows a file's diff: of what is not committed (`group`: "staged" or "unstaged"), of a
@@ -2952,6 +2955,7 @@ export default class GitPanel extends View {
         branch: this.status?.branch || "",
         remotes: this.forgeRemotes,
         onGitChanged: (cx2) => { this.stale = true; this.refresh(cx2); },
+        openDiff: (source) => this.pane(DIFF, { root: this.root, source }),
       }, isWide, cx));
     } else if (lay.showWorkColumn) {
       const nextSel = resolveWideSelection({
@@ -3038,6 +3042,7 @@ export default class GitPanel extends View {
             branch: this.status?.branch || "",
             remotes: this.forgeRemotes,
             onGitChanged: (cx2) => { this.stale = true; this.refresh(cx2); },
+            openDiff: (source) => this.pane(DIFF, { root: this.root, source }),
           }, false, cx));
       }
     }

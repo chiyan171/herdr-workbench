@@ -3,8 +3,9 @@
 //   { tab, root, on, source, path, group, at }
 // `source` is { kind: "work" } (what is not committed), { kind: "commit", sha, parent, title,
 // sub }, { kind: "compare", from, to, title, sub } (two commit IDs, the older one first),
-// { kind: "branch", branch, base } (two full refs) or { kind: "stash", sha, title, sub }. `path` is the file to show first, and `group`
-// which list it is in when there are two: "staged" or "unstaged", "untracked" in a stash.
+// { kind: "branch", branch, base } (two full refs), { kind: "stash", sha, title, sub } or a pull request, { kind: "pr", provider,
+// repo, number, title, remote } (`remote`: where Git reads it from). `path` is the file to show first, and `group`
+// which list it is in when there are two: "staged" or "unstaged", "untracked" in a stash. `line` ({ side, line }) is one in it.
 //
 //   take()      a request: reads the lists of files (lists(), read()) and shows one (open())
 //   open()      reads one file's diff and makes its rows (diff.js)
@@ -15,7 +16,7 @@
 //
 // Keys, while the pane has the keyboard: J/K or ↓/↑ the next and the previous file, V viewed
 // (and on to the next one not viewed), S side by side or not, W the whole file, I without the
-// changes in whitespace, O the editor. `find` (keys.json) opens the find bar: Enter and
+// changes in whitespace, O the editor, C the review of a pull request. `find` (keys.json) opens the find bar: Enter and
 // Shift+Enter in it, N and Shift+N out of it, are the next and the previous match, Esc closes it.
 // The mouse's back and forward buttons, over the pane: the previous and the next file.
 //
@@ -32,6 +33,8 @@ import * as diff from "./diff.js";
 import * as review from "./review.js";
 import * as syntax from "./syntax.js";
 import * as wrap from "./wrap.js";
+import * as talk from "./talk.js";
+import { askReview, prId, READ_AGAIN, savedReview, withoutSent } from "./pr-store.js";
 import { findRanges, findRows, foundPart, foundPieces } from "./find.js";
 import { guard } from "./git-guard.js";
 import FilePicker, { FILE_PICK } from "./file-picker.js";
@@ -51,7 +54,7 @@ const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const READ = ["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 const DIFF = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
 const PATCH = [...DIFF, "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--line-prefix=", "--submodule=short"];
-const patchArgs = (range, context, path) => [...PATCH, `-U${context}`, ...range, "--", path];
+const patchArgs = (range, context, ...paths) => [...PATCH, `-U${context}`, ...range, "--", ...paths];
 // These scripts take data as arguments on the checkout's machine.
 const APPLY = 'patch=$1; shift; printf "%s" "$patch" | git -c apply.ignoreWhitespace=no apply --cached --whitespace=nowarn "$@" -';
 const READ_CONTEXT = `git cat-file blob "$1" | LC_ALL=C awk -v first="$2" -v last="$3" 'NR >= first {print substr($0, 1, 8004)} NR == last {exit}'`;
@@ -126,7 +129,10 @@ export default class GitDiff extends View {
     this.query = InputState.new({ placeholder: "查找" });
     this.query.on("change", (_e, cx) => { this.found(); cx.notify(); });
     this.query.on("submit", (e, cx) => { this.findNext(e.shift ? -1 : 1); cx.notify(); });
-    this.notesKey = null; this.reviewKey = null; this.workHeadOid = "";
+    this.notesKey = null; this.reviewKey = null; this.reviewText = null; this.workHeadOid = "";
+    this.pull = null; // what the server says of the pull request shown (pr-store.js)
+    this.marks = new Map(); // viewed marks on their way to GitHub
+    this.folds = new Map(); // threads the person opened or closed: { <id>: open }
     this.viewedVer = 0;
     this.mode = ["split", "unified"].includes(localStorage.getItem("mode")) ? localStorage.getItem("mode") : "auto";
     this.wrap = localStorage.getItem("wrap") !== "false";
@@ -174,19 +180,21 @@ export default class GitDiff extends View {
   }
 
   // The same for the request `req`, which may no longer be the one shown when it answers.
-  gitOf(req, args) {
-    return exec("git", [...READ, ...args], { cwd: req.root, on: req.on });
+  gitOf(req, args, options) {
+    return exec("git", [...READ, ...args], { cwd: req.root, on: req.on, ...options });
   }
 
   // A request from the Git panel, or the one kept from last time.
   take(o, cx) {
-    const same = o.source.kind !== "branch" && this.req && this.req.root === o.root && (this.req.on ?? null) === (o.on ?? null) && sourceKey(this.req.source) === sourceKey(o.source);
+    if (o.line && !o.scope && this.pull && this.req.root === o.root && (this.req.on ?? null) === (o.on ?? null) && sourceKey(this.req.source) === sourceKey(o.source)) { this.goTo(o, cx); return; }
+    const same = o.source.kind !== "branch" && o.source.kind !== "pr" && this.req && this.req.root === o.root && (this.req.on ?? null) === (o.on ?? null) && sourceKey(this.req.source) === sourceKey(o.source);
     this.req = { root: o.root, on: o.on ?? null, source: o.source };
-    this.scope = o.scope ?? "auto"; this.range = null; this.error = null;
+    this.scope = o.scope ?? "auto"; this.range = null; this.pull = null; this.error = null;
+    this.given = o.pull ?? null; // what was read of the pull request, when only the range changes
     this.actionError = null;
-    this.reviewKey = o.source.kind === "branch" ? review.storeKey(this.req) : null;
+    this.reviewKey = o.source.kind === "branch" || o.source.kind === "pr" ? review.storeKey(this.req) : null;
     this.notesKey = review.notesStoreKey(this.req);
-    this.want = { path: o.path ?? null, group: o.group ?? null };
+    this.want = { path: o.path ?? null, group: o.group ?? null, line: o.line ?? null };
     this.remember("last", JSON.stringify({ ...this.req, path: o.path ?? null, group: o.group ?? null }));
     if (!same) { this.groups = []; this.cur = null; this.doc = null; this.whole = false; this.loaded = false; }
     this.lists(cx);
@@ -230,7 +238,10 @@ export default class GitDiff extends View {
     this.listing = true; this.listedAt = Date.now();
     cx.spawn(async (cx) => {
       try { await this.read(cx, req, s); }
-      catch (e) { if (this.req === req) this.error = String(e?.message ?? e); }
+      catch (e) {
+        if (this.req === req) this.error = String(e?.message ?? e);
+        if (s.kind === "pr") setShared(READ_AGAIN, { id: prId(s), at: Date.now(), error: String(e?.message ?? e) });
+      }
       this.cost = Date.now() - this.listedAt;
       // Whatever happened above, the next one can start: a request for another commit ends
       // this one early, and must not leave the pane waiting for ever.
@@ -249,7 +260,7 @@ export default class GitDiff extends View {
       // do), `--name-status` also names files that were only touched.
       return { id, label, files: mapDiffFiles(names.stdout, stats.stdout) };
     };
-    let groups, from = null, range = null, head = null;
+    let groups, from = null, range = null, head = null, pull = null, fullFiles = null;
     if (s.kind === "work") {
       let staged, unstaged, fresh, branch, tip;
       let batchedOk = false;
@@ -314,17 +325,22 @@ printf '\\n%s:END\\n' "$B"`;
       for (const path of fresh.stdout.split("\0").filter(Boolean)) unstaged.files.push({ path, mark: "U" });
       if (!staged.files.length) unstaged.label = "Changes";
       groups = [staged, unstaged];
-    } else if (s.kind === "branch") {
-      const git = (args) => this.gitOf(req, args);
-      range = await review.range(git, s, shared(review.storeKey(req))?.checkpoint ?? null, this.scope);
+    } else if (s.kind === "branch" || s.kind === "pr") {
+      const git = (args, options) => this.gitOf(req, args, options);
+      if (s.kind === "pr") {
+        pull = this.given ?? await this.readPull(s);
+        this.given = null;
+      }
+      const checkpoint = shared(review.storeKey(req))?.checkpoint ?? null;
+      range = await (pull ? review.pullRange(git, s, pull, checkpoint, this.scope) : review.range(git, s, checkpoint, this.scope));
       from = range.from;
-      const args = [from, range.tip, "--"];
+      const renames = pull ? ["--find-renames"] : [], args = [...renames, from, range.tip, "--"];
       const [raw, stats, full] = await Promise.all([
         git([...DIFF, "--raw", "--no-abbrev", "-z", ...args]), git([...DIFF, "--numstat", "-z", ...args]),
-        range.incremental ? git([...DIFF, "--raw", "--no-abbrev", "-z", range.fork, range.tip, "--"]) : null,
+        range.incremental ? git([...DIFF, "--raw", "--no-abbrev", "-z", ...renames, range.fork, range.tip, "--"]) : null,
       ]);
       if (raw.code || stats.code || full?.code) throw new Error(raw.stderr.trim() || stats.stderr.trim() || full?.stderr.trim() || "Could not compare the branch.");
-      const fullFiles = full ? review.rawFiles(full.stdout) : null;
+      fullFiles = full ? review.rawFiles(full.stdout) : null;
       const counts = diff.parseNumstat(stats.stdout);
       groups = [{ id: "files", label: "Files", files: [...review.rawFiles(raw.stdout)].map(([path, info]) => ({ path, ...info, full: fullFiles?.get(path), ...counts[path] })) }];
     } else {
@@ -343,7 +359,9 @@ printf '\\n%s:END\\n' "$B"`;
       }
     }
     if (this.req !== req) return;
-    this.from = from; this.range = range; this.workHead = head;
+    if (pull) await this.moveDrafts(req, range, fullFiles ? [...fullFiles].map(([path, info]) => ({ path, ...info })) : groups[0].files, pull);
+    if (this.req !== req) return;
+    this.from = from; this.range = range; this.workHead = head; this.pull = pull && this.withMarks(pull);
     this.workHeadOid = head?.refs?.[0]?.[1] ?? "";
     groups = groups.filter((g) => g.files.length);
     this.groups = groups; this.error = null; this.loaded = true;
@@ -360,6 +378,7 @@ printf '\\n%s:END\\n' "$B"`;
     // A commit's file never changes; an uncommitted one is read again every time, since the
     // same line can be edited twice and the list would look the same.
     if (other || !this.doc || s.kind === "work") await this.open(cx, other);
+    if (want?.line) this.goTo(want, cx);
   }
 
   // Every file, in the order drawn, each with its group + O(1) lookup index.
@@ -444,7 +463,7 @@ printf '\\n%s:END\\n' "$B"`;
       } else {
         const range = s.kind === "work" ? (cur.group === "staged" ? ["--cached"] : []) : [from, this.range?.tip ?? review.sourceEnds(s)[1]];
         const read = async (flags) => {
-          const r = await this.gitOf(req, patchArgs([...flags, ...range], whole ? WHOLE : CONTEXT, f.path));
+          const r = await this.gitOf(req, patchArgs([...flags, ...(this.pull ? ["--find-renames"] : []), ...range], whole ? WHOLE : CONTEXT, ...(f.from ? [f.from] : []), f.path));
           if (r.code !== 0) throw new Error(r.stderr.trim() || "git diff failed");
           return r.stdout;
         };
@@ -493,12 +512,161 @@ printf '\\n%s:END\\n' "$B"`;
 
   getRows(doc, side) {
     if (side) {
-      if (!doc.split) doc.split = diff.split(doc, doc.expanded);
+      if (!doc.split) doc.split = this.withTalk(doc, diff.split(doc, doc.expanded));
       return doc.split;
     }
-    if (!doc.unified) doc.unified = diff.unified(doc, doc.expanded);
+    if (!doc.unified) doc.unified = this.withTalk(doc, diff.unified(doc, doc.expanded));
     return doc.unified;
   }
+
+  // ---- a pull request
+
+  runtime() { return { exec, home: home(), appHome: appHome(), platform: app()?.platform }; }
+
+  // What its server says of it, or what it said last time (`late`: why).
+  async readPull(source) {
+    let late = null;
+    try { await askReview("load", source, {}, this.runtime()); } catch (e) { late = e.message; }
+    const pull = await savedReview(appHome(), source);
+    if (!pull) throw new Error(late ?? "没有读到这个 PR");
+    return { ...pull, late };
+  }
+
+  // The lines of a file that can have a comment on the pull request.
+  async pullLines(req, range, f) {
+    const patch = await this.gitOf(req, review.pullPatchArgs(f, range.fork, range.tip));
+    if (patch.code) throw new Error(patch.stderr.trim() || "git diff failed");
+    return review.anchors(diff.parse(patch.stdout, true), true);
+  }
+
+  // The drafts that went out go, whoever sent them. The others are put on the same lines of this version.
+  async moveDrafts(req, range, files, pull) {
+    const key = review.storeKey(req), reads = new Map(), moved = new Map();
+    for (const d of withoutSent(shared(key), pull.sent)?.drafts ?? []) {
+      if (d.at?.tip === range.tip && d.at.fork === range.fork) continue;
+      const f = files.find((x) => x.path === d.path || x.from === d.path);
+      if (f && !reads.has(f)) reads.set(f, await this.pullLines(req, range, f));
+      moved.set(d.id, review.moveDraft(d, range, f, reads.get(f)));
+    }
+    const state = shared(key), now = withoutSent(state, pull.sent);
+    if (moved.size) setShared(key, { ...now, drafts: now.drafts.map((d) => moved.get(d.id) ?? d) });
+    else if (now !== state) setShared(key, now);
+    // The review dialog shows what was read, too.
+    this.readAt = Date.now();
+    setShared(READ_AGAIN, { id: prId(req.source), at: this.readAt, tip: range.tip });
+  }
+
+  // The dialog changed something on the server and read the pull request again.
+  readAgain(cx) {
+    const o = shared(READ_AGAIN), req = this.req;
+    if (!this.pull || !o || o.at === this.readAt || o.id !== prId(req.source)) return;
+    this.readAt = o.at;
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      const pull = await savedReview(appHome(), req.source);
+      if (pull && this.pull && this.req === req) { this.pull = this.withMarks(pull); cx.notify(); }
+    });
+  }
+
+  // `f` as the whole pull request changes it, also while only the new commits show. Undefined: it does not.
+  inPull(f) { return this.range.incremental ? f.full && { ...f.full, path: f.path } : f; }
+
+  talkOf(f) {
+    const drafts = (this.reviewState?.drafts ?? []).filter((d) => d.path === f.path), from = this.inPull(f)?.from;
+    return { threads: this.pull.threads.filter((t) => t.path === f.path || (from && t.path === from)), drafts };
+  }
+
+  withTalk(doc, rows) {
+    const f = this.pull && this.file();
+    if (!f) return rows;
+    const columns = this.talkColumns(), talked = this.talkOf(f);
+    doc.talk = { pull: this.pull, drafts: this.reviewState?.drafts, columns: talked.threads.length || talked.drafts.length ? columns : 0 };
+    return talk.withTalk(rows, { ...talked, folds: this.folds, columns, old: !this.range.incremental });
+  }
+
+  talkColumns() { return Math.max(24, Math.floor((this.width() - (this.narrow() ? 0 : LIST) - 60) / CHAR)); }
+
+  // The rows are made again when the talk in them changed, a step after the draw that saw it.
+  talkMoved(cx) {
+    const doc = this.doc, was = doc?.talk;
+    if (!this.pull || !was || (was.pull === this.pull && was.drafts === this.reviewState?.drafts && (!was.columns || was.columns === this.talkColumns()))) return;
+    cx.spawn(async (cx) => { await cx.sleep(0); if (this.doc === doc) { this.retalk(doc); cx.notify(); } });
+  }
+
+  // The line at the top stays there.
+  retalk(doc) {
+    const drawn = this.drawn, code = drawn ? drawn.rows.filter((row) => row.kind !== "talk") : [];
+    let at = drawn ? this.topRow() : 0;
+    while (at > 0 && drawn.rows[at]?.kind === "talk") at--;
+    const nth = code.indexOf(drawn?.rows[at]);
+    this.buildRows(doc);
+    if (nth <= 0) return;
+    const rows = this.getRows(doc, this.layout() === "split");
+    let left = nth;
+    const index = rows.findIndex((row) => row.kind !== "talk" && left-- === 0);
+    this.scrollGoal = this.wrap ? { doc, rows, index } : null;
+    this.scroll.scroll_to_item(index, "top");
+  }
+
+  pressTalk(row, cx) {
+    if (row.part === "head") {
+      const doc = this.doc, open = this.getRows(doc, this.layout() === "split").some((r) => r.id === row.id && r.part === "foot");
+      this.folds.set(row.id, !open);
+      this.retalk(doc);
+      cx.notify();
+    } else this.openReview(row.part === "draft" ? { draft: row.id } : row.part === "apart" ? { path: this.cur.path } : { thread: row.id });
+  }
+
+  // The threads, the drafts and the sending of them: a dialog of the Git panel (git-panel/pr-review.js).
+  openReview(at = {}) {
+    if (!this.pull) return;
+    const { root, on, source } = this.req;
+    openOverlay({ mod: "git-panel", kind: "dialog", width: 780, height: 640, props: { prReview: { pr: source, tip: this.range.tip, root, on, tab: this.tab, shown: this.cur?.path ?? null, ...at } } });
+  }
+
+  // To a line of a file, when the review asks for it.
+  goTo({ path, line }, cx) {
+    const f = this.all().find((x) => x.path === path || x.from === path);
+    // The new commits alone do not have every line.
+    const whole = () => { if (this.range?.incremental) this.take({ ...this.req, path, line, scope: "full", pull: this.pull }, cx); };
+    if (!f || (line.side === "old" && this.range?.incremental)) { whole(); return; }
+    cx.spawn(async (cx) => {
+      if (this.cur?.path !== f.path) {
+        this.cur = { group: f.group, path: f.path }; this.whole = false;
+        await this.open(cx, true);
+      }
+      const rows = this.doc ? this.getRows(this.doc, this.layout() === "split") : [], index = talk.rowOf(rows, line);
+      if (index >= 0) {
+        const plan = this.drawn?.rows === rows ? this.drawn.plan : null;
+        if (this.wrap && !plan) this.scrollGoal = { doc: this.doc, rows, index };
+        this.scroll.scroll_to_item(plan?.starts[index] ?? index, plan || !this.wrap ? "center" : "top");
+      } else whole();
+      cx.notify();
+    });
+  }
+
+  // Asks for a comment on the line of `row`. `choices`: where a note for an agent can be.
+  commentLine(row, split, choices, cx) {
+    const doc = this.doc, req = this.req, range = this.range, f = this.inPull(this.file());
+    // The old lines are the pull request's only while all of it shows.
+    const at = (split ? [row.left?.kind === "-" && `old${row.left.n}`, row.right && `new${row.right.n}`] : [row.kind === "-" ? `old${row.old}` : `new${row.next}`]).filter((key) => key && !(range.incremental && key.startsWith("old")));
+    this.actionError = null;
+    cx.spawn(async (cx) => {
+      try {
+        const lines = f ? await (doc.pullLines ??= this.pullLines(req, range, f)) : new Map();
+        if (this.doc !== doc || this.req !== req) return;
+        const places = at.map((key) => lines.get(key)).filter(Boolean).map((line) => ({ ...line, over: review.linesOver(line, lines) }));
+        if (places.length || choices.length) this.reviewNotes(choices, { places, range: { tip: range.tip, fork: range.fork }, file: { path: this.file().path, from: f?.from ?? null } });
+        else this.actionError = `${this.kindName()} 的差异里没有这一行，不能评论它`;
+      } catch (e) {
+        doc.pullLines = null;
+        this.actionError = `没有读到这个文件的差异：${e.message}`;
+      }
+      cx.notify();
+    });
+  }
+
+  kindName() { return this.req.source.provider === "gitlab" ? "MR" : "PR"; }
 
   expand(doc, row, cx) {
     if (this.doc !== doc || !doc.oldBlob || this.gapBusy) return;
@@ -606,14 +774,18 @@ printf '\\n%s:END\\n' "$B"`;
   // A commit never changes; an uncommitted file is still as it was viewed while it adds and
   // removes as many lines (open() looks closer, at the text, when the file is shown).
   isViewed(f) {
+    if (this.pull?.viewed) return this.pull.viewed[f.path] === "VIEWED";
     if (this.range) return this.reviewState?.viewed?.[this.reviewFileKey(f)] === f.signature;
     const v = this.viewed[this.key(f)];
     if (!v) return false;
     return this.req.source.kind !== "work" || (v.a === (f.add ?? 0) && v.d === (f.del ?? 0));
   }
 
+  // The marks of a review: GitHub has its own, which go when the file changes. Else they are here, each for one content.
+  reviewMarks() { return this.pull?.viewed ?? (this.range ? this.reviewState?.viewed : null); }
+
   viewedCount() {
-    const revRef = this.range ? this.reviewState?.viewed : null;
+    const revRef = this.reviewMarks();
     if (this._vcVer === this.viewedVer && this._vcGroups === this.groups && this._vcRev === revRef) return this._vcVal;
     let n = 0;
     for (const f of this.all()) if (this.isViewed(f)) n++;
@@ -634,6 +806,12 @@ printf '\\n%s:END\\n' "$B"`;
   // Toggle viewed mark on any sidebar file (including right-click without opening it).
   toggleViewedFile(f, cx, advance = false) {
     if (!f) return;
+    if (this.pull?.viewed) {
+      const on = !this.isViewed(f);
+      this.markOnServer(f.path, on, cx);
+      if (on && advance) this.nextUnread(f, cx);
+      return;
+    }
     if (this.range) {
       const state = shared(this.reviewKey) ?? {}, viewed = { ...state.viewed }, key = this.reviewFileKey(f);
       const had = viewed[key] === f.signature;
@@ -653,6 +831,37 @@ printf '\\n%s:END\\n' "$B"`;
     this.viewed[k] = this.req.source.kind === "work" ? { a: f.add ?? 0, d: f.del ?? 0, h: sum } : 1;
     this.keep();
     if (advance) this.nextUnread(f, cx);
+  }
+
+  // The mark shows at once and goes to GitHub after it, one at a time. A refused one is taken back.
+  markOnServer(path, on, cx) {
+    const { source } = this.req, id = prId(source), key = `${id} ${path}`, was = this.marks.get(key)?.was ?? this.pull.viewed[path];
+    this.marks.set(key, { id, source, nodeId: this.pull.nodeId, path, now: on ? "VIEWED" : "UNVIEWED", was });
+    this.pull = this.withMarks(this.pull);
+    if (this.marking) return;
+    this.marking = true;
+    cx.spawn(async (cx) => {
+      while (this.marks.size) {
+        const [key, m] = this.marks.entries().next().value;
+        let error = null;
+        try { await askReview("viewed", m.source, { nodeId: m.nodeId, path: m.path, on: m.now === "VIEWED" }, this.runtime()); } catch (e) { error = e.message; }
+        const newer = this.marks.get(key);
+        if (newer !== m) { if (!error) newer.was = m.now; continue; }
+        this.marks.delete(key);
+        if (error && this.pull && prId(this.req.source) === m.id) {
+          this.pull = { ...this.pull, viewed: { ...this.pull.viewed, [m.path]: m.was } };
+          this.actionError = `“${base(m.path)}”的已看标记没有同步到 GitHub，已恢复原样：${error}`;
+        }
+        cx.notify();
+      }
+      this.marking = false;
+    });
+  }
+
+  // `pull` with the marks that GitHub does not have yet.
+  withMarks(pull) {
+    const mine = [...this.marks.values()].filter((m) => m.id === prId(pull));
+    return mine.length ? { ...pull, viewed: { ...pull.viewed, ...Object.fromEntries(mine.map((m) => [m.path, m.now])) } } : pull;
   }
 
   // Marks of uncommitted files that changed since go, so the list says so at once.
@@ -692,31 +901,31 @@ printf '\\n%s:END\\n' "$B"`;
     const range = this.range, state = shared(this.reviewKey) ?? {};
     if (!range || state.checkpoint?.tip === range.tip && state.checkpoint.fork === range.fork) return;
     if (JSON.stringify(state.checkpoint ?? null) !== JSON.stringify(range.checkpoint ?? null)) {
-      this.take({ ...this.req, path: this.cur?.path }, cx);
+      this.take({ ...this.req, path: this.cur?.path, pull: this.pull }, cx);
       return;
     }
     const checkpoint = { tip: range.tip, fork: range.fork };
     this.updateReview({ ...state, checkpoint });
-    this.take({ ...this.req, path: this.cur?.path, scope: "full" }, cx);
+    this.take({ ...this.req, path: this.cur?.path, scope: "full", pull: this.pull }, cx);
   }
 
-  reviewNotes(choices) {
+  reviewNotes(choices, pull) {
     if (!this.notesKey || !this.req) return;
     const { root, on, source } = this.req;
     const tip = this.range?.tip ?? (source.kind === "work" ? (this.workHeadOid || "HEAD") : (source.sha ?? source.to ?? "HEAD"));
     const fork = this.range?.fork ?? null;
     const from = this.range?.from ?? this.from ?? null;
     const file = this.file();
-    openOverlay({ mod: MOD, kind: "dialog", width: 580, height: choices ? 275 : 440, props: {
+    openOverlay({ mod: MOD, kind: "dialog", width: 580, height: pull ? 320 : choices ? 275 : 440, props: {
       reviewNotes: { key: this.notesKey, tab: this.tab, root, on, source, tip, fork, from,
-        ...(choices ? { choices, path: file?.path ?? "", signature: file?.signature ?? null } : {}) },
+        ...(choices ? { choices, path: file?.path ?? "", signature: file?.signature ?? null } : {}), ...(pull && { pull }) },
     } });
   }
 
   // The changed lines of the file shown, which can have notes.
   anchors() { return this.doc.anchors ??= review.anchors({ hunks: this.doc.hunks }); }
 
-  noteLine(row, split) {
+  noteLine(row, split, cx) {
     if (!this.notesKey || !row || !this.doc) return;
     const anchors = this.anchors(), choices = [];
     if (split) {
@@ -725,7 +934,8 @@ printf '\\n%s:END\\n' "$B"`;
     } else if (row.kind === "-") choices.push(anchors.get("old" + row.old));
     else if (row.kind === "+") choices.push(anchors.get("new" + row.next));
     const usable = choices.filter(Boolean);
-    if (usable.length) this.reviewNotes(usable);
+    if (this.pull) this.commentLine(row, split, usable, cx);
+    else if (usable.length) this.reviewNotes(usable);
   }
 
   // ---- commands
@@ -746,10 +956,12 @@ printf '\\n%s:END\\n' "$B"`;
   command(name, cx) {
     if (name === "review-refresh" || name === "review-scope") {
       if (!this.reviewKey) return;
-      const scope = name === "review-refresh" ? "auto" : this.range?.incremental ? "full" : "since";
-      this.take({ ...this.req, path: this.cur?.path, scope }, cx);
+      const again = name === "review-refresh";
+      this.take({ ...this.req, path: this.cur?.path, scope: again ? "auto" : this.range?.incremental ? "full" : "since", pull: again ? null : this.pull }, cx);
     } else if (name === "checkpoint" && this.range) this.checkpoint(cx);
     else if (name === "review-notes") this.reviewNotes();
+    else if (name === "review") this.openReview();
+    else if (name === "review-send") this.openReview({ page: "send" });
     else if (name === "hide-viewed") {
       this.hideViewed = !this.hideViewed;
       this.remember("hideViewed", String(this.hideViewed));
@@ -939,8 +1151,8 @@ printf '\\n%s:END\\n' "$B"`;
   head(t) {
     const s = this.req?.source, all = this.all(), seen = this.viewedCount();
     const noteTotal = (this.notesState?.notes ?? []).length;
-    const title = !s ? "Diff" : s.kind === "work" ? "Uncommitted changes" : s.kind === "branch" ? review.branchName(s.branch) : s.title || (s.kind === "compare" ? `${String(s.from).slice(0, 7)} → ${String(s.to).slice(0, 7)}` : s.sha.slice(0, 7));
-    const sub = !s ? "" : s.kind === "work" ? base(this.req.root) : s.kind === "branch" ? "against " + review.branchName(s.base) : s.sub ?? "";
+    const title = !s ? "Diff" : s.kind === "work" ? "Uncommitted changes" : s.kind === "branch" ? review.branchName(s.branch) : s.kind === "pr" ? `${s.provider === "gitlab" ? "!" : "#"}${s.number} ${this.pull?.title ?? s.title}` : s.title || (s.kind === "compare" ? `${String(s.from).slice(0, 7)} → ${String(s.to).slice(0, 7)}` : s.sha.slice(0, 7));
+    const sub = !s ? "" : s.kind === "work" ? base(this.req.root) : s.kind === "branch" ? "against " + review.branchName(s.base) : s.kind === "pr" ? s.repo : s.sub ?? "";
     const side = this.layout() === "split", compact = this.width() < 490;
     return h_flex().flex_none().h(40).px(12).gap(8).items_center().border_b(1).border_color(t.border)
       .child(div().flex_none().max_w("45%").truncate().font_semibold().child(title))
@@ -951,7 +1163,7 @@ printf '\\n%s:END\\n' "$B"`;
         .when(seen > 0 || this.hideViewed, (x) => x.child(this.button(t, "gd-hide-viewed", null,
           this.hideViewed ? "显示全部文件（含已阅）" : "隐藏已标记 Viewed 的文件", "hide-viewed", { label: "隐藏已阅", on: this.hideViewed })))
         .when(Boolean(this.notesKey), (x) => x.child(this.button(t, "gd-head-notes", null,
-          "查看批注并直发 Agent（点击任意变更行可新增批注）", "review-notes", { label: noteTotal ? `批注 (${noteTotal})` : "批注", on: noteTotal > 0 })))
+          "查看批注并直发 Agent（点击任意变更行可新增批注）", "review-notes", { label: (s.kind === "pr" ? "给 Agent 的批注" : "批注") + (noteTotal ? ` (${noteTotal})` : ""), on: noteTotal > 0 })))
         .child(compact
           ? this.button(t, "gd-mode", ICON(side ? "split" : "unified"), "Switch diff layout (S)", "mode", { label: side ? "Split" : "Unified", on: true })
           : h_flex().flex_none().rounded(7).gap(1).p(2).bg(t.raised)
@@ -959,6 +1171,23 @@ printf '\\n%s:END\\n' "$B"`;
             .child(this.button(t, "gd-split", ICON("split"), "Show side by side (S)", "split", { label: "Split", on: side }))
             .when(this.mode !== "auto", (x) => x.child(this.button(t, "gd-auto", null, "Choose the layout to fit the pane", "auto", { label: "Auto" }))))
         .child(this.button(t, "gd-whole", compact ? null : ICON("whole"), this.whole ? "Show changes only (W)" : "Show the whole file (W)", "whole", { label: "Whole file", on: this.whole })));
+  }
+
+  pullBar(t) {
+    const p = this.pull, r = this.range, drafts = (this.reviewState?.drafts ?? []).length, open = p?.threads.filter((x) => !x.resolved).length;
+    const warn = !p ? null : p.late ? `没有读到最新的评审，下面是上次读到的。${p.late}` : p.head !== r.tip ? "有新的提交，请点“刷新”" : p.unsure ? "上次提交没有收到回应。再点一次“提交评审”会先核对，不会重复发送" : null;
+    const read = r?.checkpoint?.tip === r?.tip && r?.checkpoint?.fork === r?.fork;
+    return v_flex().flex_none().px(8).py(4).gap(3).border_b(1).border_color(t.border)
+      .child(h_flex().flex_wrap().items_center().gap(4)
+        .child(this.button(t, "gd-refresh-review", null, "重新读取提交和讨论", "review-refresh", { label: "刷新" }))
+        .when(Boolean(p), (e) => e
+          .child(this.button(t, "gd-threads", null, "看全部讨论，回复、解决，或交给 Agent（C）", "review", { label: open ? `讨论 (${open} 未解决)` : "讨论" }))
+          .child(this.button(t, "gd-submit", null, `把草稿作为一次评审发到 ${this.kindName()}`, "review-send", { label: drafts ? `提交评审 (${drafts} 条草稿)` : "提交评审", on: drafts > 0 }))
+          .when(r.since, (x) => x.child(this.button(t, "gd-scope", null, "换看全部改动，或只看上次标记以后的提交", "review-scope", { label: r.incremental ? "看全部" : "只看新提交", on: r.incremental })))
+          .when(!read, (x) => x.child(this.button(t, "gd-checkpoint", null, "记住这一版。下次有新提交时，只看新的部分", "checkpoint", { label: "标记看到这里" })))))
+      .when(Boolean(p), (e) => e.child(div().text_size(11).text_color(t.dim)
+        .child(`${p.headRef} → ${p.baseRef} · ${r.incremental ? "只看新提交 " : ""}${r.from.slice(0, 7)} → ${r.tip.slice(0, 7)}${p.state === "open" ? "" : p.state === "merged" ? " · 已合并" : " · 已关闭"} · ${this.marks.size ? `正在同步 ${this.marks.size} 个已看标记…` : read ? r.notice : "点一行就能评论"}`)))
+      .children([warn, !read && r?.notice].filter(Boolean).map((text) => div().text_size(11).text_color(t.blocked).child(text)));
   }
 
   reviewBar(t) {
@@ -978,7 +1207,7 @@ printf '\\n%s:END\\n' "$B"`;
   }
 
   list(t) {
-    const revRef = this.range ? this.reviewState?.viewed : null;
+    const revRef = this.reviewMarks();
     let rows = this._listRowsCache;
     if (this._listRowsGroups !== this.groups || this._listRowsHide !== this.hideViewed || this._listRowsVer !== this.viewedVer || this._listRowsRev !== revRef || !rows) {
       const visibleGroups = review.filterFilesForSidebar(this.groups, (f) => this.isViewed(f), this.hideViewed);
@@ -1004,7 +1233,7 @@ printf '\\n%s:END\\n' "$B"`;
       this._listRowsCache = rows;
       this._listRowByKey = byKey;
     }
-    const noteMap = this._fileNoteCounts;
+    const noteMap = this._fileNoteCounts, talked = this.pull && this.talkCounts();
     return div().w(LIST).flex_none().h_full().min_h(0).relative().overflow_hidden().border_r(1).border_color(t.border)
       .child(div().absolute().inset_0()
         .child(v_virtual_list("gd-files-vlist", rows.length, FILE_ROW, (i) => rows[i].key, (range) => {
@@ -1024,7 +1253,8 @@ printf '\\n%s:END\\n' "$B"`;
                 .child(div().w(10).flex_none().text_size(11).text_color(markColor(t, file.mark)).child(file.mark))
                 .child(div().flex_none().max_w(122).truncate().text_color(viewed ? t.muted : t.foreground).child(base(file.path)))
                 .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(parent(file.path)))
-                .when(nCount > 0, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.accent).child(`💬${nCount}`)))
+                .when(Boolean(talked?.get(file.path)), (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.accent).child(`💬${talked.get(file.path)}`)))
+                .when(nCount > 0, (e) => e.child(div().flex_none().px(4).rounded(3).bg(t.raised).text_size(9.5).text_color(t.accent).child(`${this.pull ? "⚡" : "💬"}${nCount}`)))
                 .child(this.counts(t, file)));
             }
           }
@@ -1032,11 +1262,25 @@ printf '\\n%s:END\\n' "$B"`;
         }).track_scroll(this.fileScroll).size_full().on_item_click((key, cx) => {
           const r = this._listRowByKey?.get(key);
           if (r?.kind === "file") { this.select(r.file, cx); this.handle.focus(); cx.notify(); }
-        }).on_item_secondary_click((key, cx) => {
+        }).on_item_secondary_click((key, _event, cx) => {
           const r = this._listRowByKey?.get(key);
           if (r?.kind === "file") { this.toggleViewedFile(r.file, cx, false); cx.notify(); }
         })))
       .child(scrollLane("gd-files-vlist"));
+  }
+
+  // How many threads that are not resolved, and drafts, each file has.
+  talkCounts() {
+    const pull = this.pull, drafts = this.reviewState?.drafts;
+    if (this._talkCounts?.pull !== pull || this._talkCounts.drafts !== drafts) {
+      const map = review.countNotesByFile([...pull.threads.filter((x) => !x.resolved), ...(drafts ?? [])]);
+      for (const f of this.all()) {
+        const from = this.inPull(f)?.from;
+        if (from && map.has(from)) map.set(f.path, (map.get(f.path) ?? 0) + map.get(from));
+      }
+      this._talkCounts = { pull, drafts, map };
+    }
+    return this._talkCounts.map;
   }
 
   counts(t, file) {
@@ -1050,7 +1294,7 @@ printf '\\n%s:END\\n' "$B"`;
   bar(t) {
     const f = this.file(), all = this.all();
     if (!f) return div();
-    const at = this.filePos(f), viewed = this.isViewed(f), dir = parent(f.path);
+    const at = this.filePos(f), viewed = this.isViewed(f), dir = f.from ? `原名 ${f.from}` : parent(f.path);
     const narrow = this.narrow(), compact = this.width() < 490;
     const roomy = this.width() - (narrow ? 0 : LIST) >= 640; // else the file's name has no place left
     return h_flex().flex_none().h(34).px(10).gap(7).items_center().border_b(1).border_color(t.border).bg(t.surface)
@@ -1141,6 +1385,15 @@ printf '\\n%s:END\\n' "$B"`;
       .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(hard(row.note || "")));
   }
 
+  talk(row, t) {
+    const press = ["head", "foot", "apart", "draft"].includes(row.part);
+    return h_flex().w_full().h(ROW).flex_none().pl(14).pr(12).gap(8).items_center().overflow_hidden().bg(t.surface).border_l(3)
+      .border_color(row.part === "draft" ? t.blocked : row.resolved ? t.border : t.accent).cursor_pointer()
+      .child(div().flex_none().max_w("96%").truncate().whitespace_nowrap().when(press || row.part === "who", (e) => e.text_size(Math.max(11, SIZE - 1)))
+        .text_color(row.part === "foot" || row.part === "apart" ? t.accent : row.part === "body" ? t.foreground : t.muted).child(hard(row.say) || "\u00a0"))
+      .when(Boolean(row.note), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(row.part === "draft" ? t.blocked : t.dim).child(row.note)));
+  }
+
   tint(kind, t) {
     const tints = this.themeTints(t);
     return kind === "+" ? tints.addBg : kind === "-" ? tints.delBg : null;
@@ -1157,6 +1410,7 @@ printf '\\n%s:END\\n' "$B"`;
   unifiedRow(doc, row, t, part, ends) {
     if (row.kind === "gap") return this.gap(doc, row, t);
     if (row.kind === "hunk") return this.hunk(doc, row, t);
+    if (row.kind === "talk") return this.talk(row, t);
     const bg = this.tint(row.kind, t);
     const noted = !part && ((row.kind === "-" && this.hasLineNote("old", row.old)) || (row.kind === "+" && this.hasLineNote("new", row.next)));
     return h_flex().w_full().h(ROW).flex_none().items_center().when(Boolean(bg), (e) => e.bg(bg))
@@ -1169,6 +1423,7 @@ printf '\\n%s:END\\n' "$B"`;
   splitRow(doc, row, t, part, ends) {
     if (row.kind === "gap") return this.gap(doc, row, t);
     if (row.kind === "hunk") return this.hunk(doc, row, t);
+    if (row.kind === "talk") return this.talk(row, t);
     const tints = this.themeTints(t);
     const half = (side, cuts, sideName) => {
       const el = h_flex().flex_1().flex_basis(0).min_w(0).h_full().overflow_hidden().items_center();
@@ -1246,7 +1501,7 @@ printf '\\n%s:END\\n' "$B"`;
     if (doc.binary) return say("A binary file: there are no lines to compare");
     const side = this.layout() === "split", rows = this.getRows(doc, side);
     if (!rows.length && doc.onlySpace) return say("只改了空白，已忽略");
-    if (!rows.length) return say(f?.mark === "D" ? "The file was deleted, and it was empty" : "No lines changed (only the file's mode, or it is empty)");
+    if (!rows.length) return say(f?.mark === "R" ? "只改了文件名，内容没有变" : f?.mark === "D" ? "The file was deleted, and it was empty" : "No lines changed (only the file's mode, or it is empty)");
     const plan = this.wrapPlan(rows, side, cx);
     this.drawn = { rows, plan, height: ROW };
     if (this.finding) this.hits(rows);
@@ -1272,7 +1527,8 @@ printf '\\n%s:END\\n' "$B"`;
         const row = rows[parseInt(key, 10)];
         if (row?.kind === "gap") this.expand(doc, row, cx);
         else if (row?.kind === "hunk") this.stageHunk(doc, row.hunk, cx);
-        else this.noteLine(row, side);
+        else if (row?.kind === "talk") this.pressTalk(row, cx);
+        else this.noteLine(row, side, cx);
       });
     return div().size_full().relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(SIZE)
       .child(side || this.wrap ? lines : v_flex().relative().size_full().child(v_flex().id("gd-x").size_full().overflow_x_scroll().child(div().w_full().min_w(width).h_full().child(lines))).child(scrollLane("gd-x", "horizontal")))
@@ -1283,7 +1539,9 @@ printf '\\n%s:END\\n' "$B"`;
   render(cx) {
     if (this.picker) return this.picker.render(cx);
     if (this.notes) return this.notes.render(cx);
-    this.reviewState = this.reviewKey ? shared(this.reviewKey) : null;
+    // shared() gives another copy each time: the same one stays until something in it changed.
+    const state = this.reviewKey ? shared(this.reviewKey) : null, text = JSON.stringify(state);
+    if (text !== this.reviewText) { this.reviewText = text; this.reviewState = state; }
     this.notesState = this.notesKey ? shared(this.notesKey) : null;
     const rawNotes = this.notesState?.notes ?? null;
     if (this._notesRef !== rawNotes) {
@@ -1304,6 +1562,8 @@ printf '\\n%s:END\\n' "$B"`;
     this.requests(cx);
     this.filePicked(cx);
     this.arrived(cx);
+    this.readAgain(cx);
+    this.talkMoved(cx);
     const t = theme(), table = this.table(t, cx);
     return v_flex().id("git-diff").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(12.5)
       .track_focus(this.handle)
@@ -1326,14 +1586,14 @@ printf '\\n%s:END\\n' "$B"`;
           return;
         }
         if (typing) return;
-        const name = { j: "next", down: "next", k: "prev", up: "prev", v: "viewed", s: "mode", w: "whole", i: "space", o: "edit", f: "files" }[e.key];
+        const name = { j: "next", down: "next", k: "prev", up: "prev", v: "viewed", s: "mode", w: "whole", i: "space", o: "edit", f: "files", ...(this.pull && { c: "review" }) }[e.key];
         if (!name) return;
         this.command(name, cx);
         cx.stop_propagation();
         cx.notify();
       })
       .child(this.head(t))
-      .when(Boolean(this.reviewKey), (e) => e.child(this.reviewBar(t)))
+      .when(Boolean(this.reviewKey), (e) => e.child(this.req.source.kind === "pr" ? this.pullBar(t) : this.reviewBar(t)))
       .child(h_flex().flex_1().min_h(0).items_stretch()
         .when(!this.narrow() && this.groups.length > 0, (e) => e.child(this.list(t)))
         .child(v_flex().flex_1().min_w(0).min_h(0)

@@ -8,7 +8,7 @@ import { appHome, exec, notify, panes, run, spaces, shared, setShared, window as
 import {
   deleteForgeProfile, extractForgeAttachments, filterForgeItems, filterForgeRepos,
   formatShortAge, maskForgeToken, normalizeForgeMarkdown, resolveForgeRepoTarget,
-  resolveRepoCloneUrl, resolveSelectedItem, resolveVerifiedRemote, shortRepoName,
+  resolveRepoCloneUrl, resolveSelectedItem, resolveVerifiedRemote, resolveVerifiedRemoteEntry, shortRepoName,
   upsertForgeProfile,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
@@ -1512,6 +1512,7 @@ export class ForgeController {
       const fileCount = Math.max(it.files?.length ?? 0, it.changedFiles ?? 0);
       const cutNote = () => div().flex_none().text_size(11).text_color(t.blocked)
         .child(`Diff 太长，已显示 ${DIFF_SHOWN} / 共 ${this.diffPreview.length} 字符。完整内容请点「浏览器打开」。`);
+      const reviewRemote = itemRepo ? resolveVerifiedRemoteEntry(ctx?.remotes, this.provider, itemRepo, { direction: "fetch" }) : null;
       const itemCtx = { provider: this.provider, host: this.cfg?.host || (isGl ? "" : "github.com"), repo: itemRepo, webUrl: it.url };
       const bodyScroll = div().flex_1().w_full().min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-det-${this.provider}`).absolute().inset_0().overflow_y_scroll().track_scroll(this.detailScroll).p(12).gap(10)
@@ -1565,6 +1566,10 @@ export class ForgeController {
           .when(this.subTab === "files", (e) => e
             .child(h_flex().flex_none().gap(8).items_center()
               .child(div().text_size(11.5).text_color(t.muted).child(`变更文件 (${it.files?.length && it.files.length < fileCount ? `已显示 ${it.files.length} / 共 ${fileCount}` : fileCount})`))
+              .child(actBtn(`fg-review-${it.key}`, "逐行评审", () => {
+                const remote = reviewRemote.url, opened = ctx.openDiff?.({ kind: "pr", provider: this.provider, repo: itemRepo, number: it.number, title: it.title, remote });
+                if (!opened) notify({ title: "没有打开", body: "请先点一个终端，差异会开在它旁边", level: "warning" });
+              }, { accent: true, off: !reviewRemote }))
               .child(actBtn(`fg-load-diff-${it.key}`, "加载 Patch Diff", (cx) => {
                 const curKey = it.key;
                 this.runAction(ctx, "读取 Diff", async () => {
@@ -1572,6 +1577,8 @@ export class ForgeController {
                   if (this.selectedKey === curKey) this.diffPreview = diff;
                 }, cx);
               })))
+            .when(!reviewRemote, (x) => x.child(div().flex_none().text_size(11).text_color(t.muted)
+              .child(`当前文件夹不是 ${itemRepo ? shortRepoName(itemRepo) : "这个仓库"} 的克隆，不能逐行评审，只能看 Patch。请打开它的本地仓库，或在列表里同步一份。`)))
             .children((it.files ?? []).map((f, idx) =>
               h_flex().id(`fg-fl-${idx}`).flex_none().h(24).px(8).gap(8).items_center().rounded(5).bg(tint(t.raised, "44"))
                 .child(div().flex_none().w(14).text_size(11).font_semibold().text_color(f.mark === "A" ? t.ansi2 : f.mark === "D" ? t.ansi1 : t.blocked).child(f.mark))

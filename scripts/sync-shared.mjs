@@ -141,6 +141,13 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "pr-store.js",
+    source: "overlay/mods/git-panel/pr-store.js",
+    mirrors: [
+      "overlay/mods/git-diff/pr-store.js",
+    ],
+  },
+  {
     name: "agent-targets.js",
     source: "overlay/mods/git-diff/agent-targets.js",
     mirrors: [

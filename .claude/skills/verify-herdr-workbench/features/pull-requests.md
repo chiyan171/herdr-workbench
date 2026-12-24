@@ -8,12 +8,15 @@ The Git tab lists the GitHub pull requests and GitLab merge requests of the repo
 - `pr-errors` says what is wrong when the CLI is offline, signed out or answers nonsense.
 - `pr-act` comments, approves, merges and closes.
 - `pr-create` opens a pull request from the current branch.
+- `pr-review` reads a pull request line by line: its real diff, the threads under their lines, comments kept as drafts and sent as one review.
+- `pr-new` marks files as viewed (on GitHub itself, for GitLab here) and shows only what is new since the version marked as read.
 - `pr-agent` hands a pull request, or its failed checks with their logs, to an agent in the same repository.
 - `pr-watch` has the scheduler wake an agent when a check fails, somebody writes, a conflict appears, or it is merged or closed.
 
 ## How to get to it (user POV)
 
 - Press `ctrl-cmd-g`, then click `GitHub PR` or `GitLab MR` beside `Git`. In the dock (`cmd-shift-g`) it is the `PR/MR` tab.
+- For the review: `变更文件`, then `逐行评审`. The diff opens beside the terminal. Click a line to comment on it, `C` or `讨论` for the threads, `提交评审` to send.
 
 ## Driving it with verify.mjs
 
@@ -27,14 +30,39 @@ git -C $D remote add origin https://github.com/o/r.git
 
 - **List.** `node $V key ctrl-cmd-g`, `node $V see "GitHub PR" 15`, `node $V click "GitHub PR"`, `node $V see "Change 7" 15`. `$W/forge.log` has a `gh pr list … --repo o/r` and a `gh pr view 7`. The click is **Not driven yet**. With the screen locked, the dock can be opened on the same list: `mkdir -p $H/.config/herdr-app/data/git-panel`, `echo '{"sidebarTab":"forge"}' > $H/.config/herdr-app/data/git-panel/store.json`, `node $V restart`, `node $V key cmd-shift-g`, wait five seconds, `node $V shot pr-list` twice and read the second one.
 - **Errors.** Put `"mode":"net"` (or `auth`, `limit`) in `$W/forge.json`, delete `$H/.config/herdr-app/data/git-panel/forge-cache.json`, `node $V restart`. Within fifteen seconds the list says `GitHub 连接/读取异常`, the reason, `重试` and `打开配置`.
-- **Comment and review.** **Not driven yet.** Select #8, type in `输入评论或评审意见…`, click `发表评论`. The log has `pr comment 8 --body …`. With mode `net` the text stays. On GitLab `✓ Approve` logs `mr approve` and then `mr note` with the text. When only the note fails, the toast says `已批准，但评论没有发出` and the text stays.
-- **To an agent.** Open the stub agent in `$D` and in a second repository with another `origin`, and look at the pull request of `$D` from either. `🤖 交 Agent Review` and `🤖 交 Agent 修 CI` type only into the agent of `$D`: `node $V hc read <terminal>` shows the prompt, the other terminal stays empty. With a second agent in a worktree of `$D` a card asks `发给哪个 Agent？`, and nothing is typed before the choice. With none, the toast says to open one in this repository. An agent in a folder of the same name on an SSH machine gets it only from the panel of that machine. For the CI button a check in `$W/forge.json` needs `"state":"fail"`; `"log"` is what its job printed. The buttons and the rows of the card need clicks, so they are **Not driven yet**; the sending behind them was.
+- **Comment and review.** On GitHub `✓ Approve` was driven: with text the log has `pr review 7 --approve --body …`. The rest is **Not driven yet.** Select #8, type in `输入评论或评审意见…`, click `发表评论`. The log has `pr comment 8 --body …`. With mode `net` the text stays. On GitLab `✓ Approve` logs `mr approve` and then `mr note` with the text. When only the note fails, the toast says `已批准，但评论没有发出` and the text stays.
+- **To an agent.** Open the stub agent in `$D` and in a second repository with another `origin`, and look at the pull request of `$D` from either. `🤖 交 Agent Review` and `🤖 交 Agent 修 CI` type only into the agent of `$D`: `node $V hc read <terminal>` shows the prompt, the other terminal stays empty. With a second agent in a worktree of `$D` a card asks `发给哪个 Agent？`, and nothing is typed before the choice. With none, the toast says to open one in this repository. An agent in a folder of the same name on an SSH machine gets it only from the panel of that machine. For the CI button a check in `$W/forge.json` needs `"state":"fail"`; `"log"` is what its job printed. All were driven with clicks. The card can take five seconds to open.
 - **Watch.** `盯着这个 PR: 关` under the buttons of an open pull request. A click turns it on for the only agent of the repository; with two, `换 Agent` or the switch shows a list that names their tabs. With the screen locked the same can be done from a terminal of the window: `node ~/.config/herdr-app/mods/scheduler/sched-cli.mjs watch '{"provider":"github","repo":"o/r","number":7,"terminal":"t2","name":"Claude"}'` (put it in the file `$H/w.sh`, and have `node $V hc send t1 "sh ~/w.sh"` run it). It answers after the first look, which wakes nobody. Then:
   - Kill the window's process (`pid` in `$W/run.json`), set the check to `fail`, and wait up to 2.5 minutes: `node $V hc read t2` ends with the name of the check and its log. A comment by someone else comes the same way, one by `me` does not. `"state":"merged"` is told once, and the watch stops.
   - `node $V hc kill t2`, then make a check fail: `$W/notices.log` gets one line. Open the conversation again in the same space (`tab.new` with `--resume` and the same id): the new terminal gets the news within about 2 minutes.
   - With an agent on the test SSH machine (`"terminal":"box/t2"`), `sshbox.sh cut`, a comment, `sshbox.sh restore`: it is told after the link is back, and nobody is bothered meanwhile.
   - `node $V restart` and the dock on the pull request show the switch on, its agent, the last look and what is wrong.
 - **Files.** `变更文件` says `已显示 100 / 共 230` when `changedFiles` is more than the list. `加载 Patch Diff` shows the first 16000 characters, and says so above and below them when there are more.
+- **Review line by line.** `tests/forge-stub.mjs` answers `gh api` and `glab api` from `$W/review.json` and refuses what the real ones refuse; the list stays with `stub-forge.mjs`. The commits come from a bare repository through `core.sshCommand`. For GitLab: `refs/merge-requests/7/head`, `git@gitlab.com:o/r.git`, `"provider":"gitlab"`, and threads as GitLab's discussions with a `position`.
+
+  ```sh
+  git init -q --bare -b main $W/origin.git; git clone -q $D $W/fork; cd $W/fork      # commit a base, then a branch
+  git push -q $W/origin.git main; git push -q $W/origin.git feat:refs/pull/7/head
+  printf '#!/bin/sh\nexec git-upload-pack %s\n' $W/origin.git > $W/ssh.sh; chmod +x $W/ssh.sh
+  git -C $D remote add origin git@github.com:o/r.git; git -C $D config core.sshCommand $W/ssh.sh
+  for p in gh glab; do mv $W/bin/$p $W/bin/$p-list; printf '#!/bin/sh\n[ "$1" = api ] || exec "%s" "$@"\nFORGE_STATE="%s" exec "%s" "%s" %s "$@"\n' $W/bin/$p-list $W/review.json "$(which node)" "$PWD/tests/forge-stub.mjs" $p > $W/bin/$p; chmod +x $W/bin/$p; done   # from this checkout
+  # $W/review.json: {"me":"me","author":"alice","repo":"o/r","number":7,"title":"T","bare":"$W/origin.git","base":"<sha of main>","head":"<sha of feat>",
+  #   "threads":[{"id":"T1","path":"a.js","line":21,"isResolved":false,"isOutdated":false,"comments":[{"databaseId":1,"author":"bob","body":"Why?","createdAt":"2026-01-01T00:00:00Z","url":"https://github.com/o/r/pull/7#d1"}]}],
+  #   "reviews":[],"drafts":[],"viewed":{},"log":[],"faults":[],"next":100}
+  ```
+
+  - Without a click: before the pane is first opened write `$H/.config/herdr-app/data/git-diff/store.json`: `{"last":"<JSON of {root, on: null, source: {kind: \"pr\", provider: \"github\", repo: \"o/r\", number: 7, title: \"T\", remote: \"git@github.com:o/r.git\"}, path, group: null}>"}`. The running app writes this file again: later changes to it are lost.
+  - The pane shows `讨论 (n 未解决)` and each thread under its line. `git -C $D for-each-ref` is as before. `c` opens the threads. `node $V do git-diff.review-send` opens the drafts, `cmd-enter` the last step with the count and the pull request, `enter` sends. `reviews` in `$W/review.json` has one review with every comment.
+  - A lost answer: `"faults":[{"match":"/reviews$","times":1,"how":"lost","blind":true}]` (GitLab: `bulk_publish`). It says that nobody knows, and the drafts stay. Take the fault away and send again: `上次其实已经发出，没有重复发送`, and still one review.
+  - After `node $V restart` the drafts are there. They are in `shared.json` under `git-diff.review.github%2Fo%2Fr%2F7`.
+  - On the SSH machine the commits land in the repository there, and `gh` runs here. Check with `git -C <remote repo> cat-file -t <head>`: the pane can show the clone of this computer and look the same.
+  - With clicks: `逐行评审`, a line, `＋` and `−` for more lines, `存为 PR #7 的草稿`, `回复、解决，或交给 Agent…` under a thread, `提交评审`, `确认提交`. All were driven, except `复制` (the person's clipboard), `网页` and `在网页查看` (they open a browser).
+  - `type "…" --at` does not reach a field in the dock while a terminal beside it prints. Click the field, then `type` plain ASCII.
+- **Viewed, and only what is new.** With the review open:
+
+  - `v` or `Viewed` marks the file; so does a right-click in the list of files. `viewed` in `$W/review.json` gets the path within seconds. With `"faults":[{"match":"graphql Viewed$","times":1,"how":403}]` the mark goes back and a red line says why. For GitLab nothing is sent: the marks are in `shared.json`, under `viewed`.
+  - `标记看到这里`. Commit on the branch, push it to the same ref, put the new `head` in `$W/review.json`, `刷新`: only the new commit shows, the bar says `只看新提交`, and `看全部` and `只看新提交` go back and forth. A click on a removed line offers only the note for an agent.
+  - Rewrite the commit and push it with `-f`, `刷新`: `分支强制推送过…下面是全部改动`. After a rebase: `分支变基过，或合并了目标分支…`. Only files whose content changed lose their mark.
 - **Merge and close.** **Not driven yet.** `Merge…` asks first and names the number; `确认合并` logs `pr merge 8 --merge`. `关闭` does not ask.
 - **Create.** **Not driven yet.** `+ PR`, a title, `提交 PR`. The repository needs a push remote on the same host.
 
