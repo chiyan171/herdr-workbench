@@ -125,15 +125,18 @@ function graphql({ query, variables, ...rest }) {
         reviews: ({ states, author, ...a }) => page(S.reviews.filter((r) => (!author || r.author === author) && (!states || states.includes(r.state)))
           .map((r) => ({ ...r, url: `https://github.com/${S.repo}/pull/${number}#pullrequestreview-${r.databaseId}`, comments: (b) => page(r.comments, b) })), a),
         reviewThreads: (a) => page(S.threads.map(thread), a),
-        files: (a) => page(paths().map((path) => ({ path, viewerViewedState: S.viewed[path] ?? "UNVIEWED" })), a),
+        files: (a) => page(paths().map((path) => ({ path, viewerViewedState: !S.viewed[path] ? "UNVIEWED" : S.viewed[path] === content(path) ? "VIEWED" : "DISMISSED" })), a),
       }) };
     },
     resolveReviewThread: ({ input }) => { const x = S.threads.find((y) => y.id === input.threadId) ?? fail("Could not resolve to a node"); x.isResolved = true; return { thread: thread(x) }; },
     unresolveReviewThread: ({ input }) => { const x = S.threads.find((y) => y.id === input.threadId) ?? fail("Could not resolve to a node"); x.isResolved = false; return { thread: thread(x) }; },
-    markFileAsViewed: ({ input }) => view(input, "VIEWED"), unmarkFileAsViewed: ({ input }) => view(input, undefined),
+    markFileAsViewed: ({ input }) => view(input, true), unmarkFileAsViewed: ({ input }) => view(input, false),
   };
-  const view = ({ pullRequestId, path }, state) => { if (pullRequestId !== "PR_1" || !paths().includes(path)) fail("Could not resolve to a file"); S.viewed[path] = state; return { clientMutationId: null }; };
-  const paths = () => [...new Set(git("diff", "--find-renames", "--name-only", "-z", fork(), S.head).split("\0").filter(Boolean))];
+  // A mark is for one content of the file: another one dismisses it.
+  const content = (path) => git("diff", "--find-renames", "--raw", "--no-abbrev", fork(), S.head, "--", path);
+  const view = ({ pullRequestId, path }, on) => { if (pullRequestId !== "PR_1" || !paths().includes(path)) fail("Could not resolve to a file"); if (on) S.viewed[path] = content(path); else delete S.viewed[path]; return { clientMutationId: null }; };
+  const known = () => { try { git("cat-file", "-e", S.head); return true; } catch { return false; } };
+  const paths = () => (!known() ? [] : [...new Set(git("diff", "--find-renames", "--name-only", "-z", fork(), S.head).split("\0").filter(Boolean))]);
   const read = (object, type, set) => {
     const out = {};
     for (const f of set) {

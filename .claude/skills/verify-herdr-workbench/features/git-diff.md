@@ -25,7 +25,7 @@ Preconditions:
 - **Find from the pane.** `node $V do git-diff.focus`, then `n` and `shift-n`. `s` changes the layout; the matches are counted again, a pair of lines as one.
 - **Letters are text in the field.** `cmd-f`, `node $V type sovijwk`: `没有找到`, and the file and the layout stay. `escape` closes the bar and `j` goes to the next file.
 - **Ignore whitespace.** `node $V key i` on a file with a changed line and lines that only moved right: only the changed line is marked, and `Stage hunk` is gone. A file with nothing else says `只改了空白，已忽略`.
-- **The buttons** `查找`, `忽略空白`, `‹`, `›` and `×`. **Not driven yet**: they need an unlocked screen.
+- **The buttons** `查找`, `忽略空白`, `‹`, `›` and `×` do the same. Take the points of the last three from a screenshot.
 
 ## Gotchas
 

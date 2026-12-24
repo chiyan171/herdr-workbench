@@ -44,6 +44,7 @@ W.el = () => {
       else if (k === "when") { if (a[0]) a[1](self); }
       else if (k === "on_click") t.click = a[0];
       else if (k === "on_item_click") t.pick = a[0];
+      else if (k === "on_item_secondary_click") t.pickRight = (key) => a[0](key, {}, cx);
       else if (k === "on_key_down") t.key = a[0];
       else if (k === "on_size_change") t.size = a[0];
       return self;
@@ -352,12 +353,12 @@ test("drafts, the text of the review and of a reply outlive the window, and go w
   assert.equal(w.read().reviews.length, 1);
 });
 
-test("all of 230 threads are read, with every comment, and each is where it belongs", posix, async () => {
+test("all of 230 threads and 134 files are read, with every comment and viewed mark, and each is where it belongs", posix, async () => {
   const say = (i, body = `say ${i}`) => ({ databaseId: 1000 + i, author: "bob", body, createdAt: "", url: `u${i}` });
   const threads = Array.from({ length: 230 }, (_, i) => ({ id: `T${i}`, path: i % 2 ? "a.txt" : "new name.txt", line: 30, isResolved: false, isOutdated: i > 2, comments: [say(i)] }));
   threads[1].comments = Array.from({ length: 130 }, (_, i) => say(i, `long ${i}`));
   threads[3] = { ...threads[3], isOutdated: false, isResolved: true };
-  const w = world("github", { threads }), d = await pane(w);
+  const w = world("github", { threads, edit: ({ write }) => { for (let i = 0; i < 130; i++) write(`z/${i}.txt`, [`${i}`]); } }), d = await pane(w);
   assert.equal(d.pull.threads.length, 230);
   assert.equal(d.pull.threads[1].comments.length, 130);
   const rows = rowsOf(d).filter((r) => r.kind === "talk");
@@ -370,6 +371,96 @@ test("all of 230 threads are read, with every comment, and each is where it belo
   const view = await reviewDialog(d, "review");
   assert.match(says(view), /未解决 \(229\).*已解决 \(1\)/s);
   assert.match(says(view), /已显示 30 \/ 共 229 条/);
+  await rightClick(d, "z/99.txt");
+  assert.deepEqual([d.all().length, marks(await pane(w))], [134, ["z/99.txt"]]);
+});
+
+const marks = (d) => d.all().filter((f) => d.isViewed(f)).map((f) => f.path);
+const rightClick = async (d, path) => { find(d, "gd-files-vlist").pickRight(`f:files:${path}`); d.render(cx); await settle(); d.render(cx); };
+
+test("GitHub keeps the viewed marks: one goes there at once, a refused one comes back, and a file that changed loses its own", posix, async () => {
+  const w = world("github"), d = await pane(w), graph = "graphql Viewed$";
+  await rightClick(d, "a.txt"); await rightClick(d, "sub/fresh.txt");
+  assert.deepEqual([marks(d), Object.keys(w.read().viewed)], [["a.txt", "sub/fresh.txt"], ["a.txt", "sub/fresh.txt"]]);
+  // V marks the file shown and goes on to the next one that is not viewed.
+  d.select(d.all().find((f) => f.path === "gone.txt"), cx); await settle();
+  d.command("viewed", cx); d.render(cx); await settle();
+  assert.deepEqual([marks(d).length, d.cur.path], [3, "new name.txt"]);
+
+  w.fault({ match: graph, times: 1, how: 403 });
+  await rightClick(d, "new name.txt");
+  assert.match(says(d), /“new name\.txt”的已看标记没有同步到 GitHub，已恢复原样/);
+  assert.deepEqual(marks(d), ["a.txt", "gone.txt", "sub/fresh.txt"]);
+
+  // Pressed again before the first one went out, and while one is on its way: the last one counts.
+  const press = () => find(d, "gd-files-vlist").pickRight("f:files:new name.txt");
+  press(); press(); press(); await settle();
+  assert.ok(w.read().viewed["new name.txt"]);
+  assert.equal(w.calls(/graphql Viewed$/).length, 5);
+  press(); await new Promise((r) => setTimeout(r, 40)); press(); await settle();
+  assert.ok(w.read().viewed["new name.txt"]);
+
+  // What the dialog reads again, and another pane, show the same.
+  assert.deepEqual(marks(await pane(w)), ["a.txt", "gone.txt", "new name.txt", "sub/fresh.txt"]);
+  w.write("sub/fresh.txt", ["first", "changed"]); w.commit("rewritten", ["--amend"]);
+  await show(d, w);
+  assert.deepEqual(marks(d), ["a.txt", "gone.txt", "new name.txt"], "only the file that the force push changed");
+  assert.equal(w.calls(/graphql Viewed$/).length, 7);
+});
+
+test("GitLab has no viewed marks: they stay here, each for one content of the file", posix, async () => {
+  const w = world("gitlab"), d = await pane(w);
+  for (const f of ["a.txt", "gone.txt", "sub/fresh.txt"]) await rightClick(d, f);
+  assert.equal(w.calls(/^(POST|PUT|DELETE) /).length, 0);
+  w.write("sub/fresh.txt", ["first", "changed"]); w.commit("rewritten", ["--amend"]);
+  await show(d, w);
+  assert.deepEqual(marks(d), ["a.txt", "gone.txt"]);
+  assert.deepEqual(marks(await pane(w)), ["a.txt", "gone.txt"]);
+});
+
+test("after a mark at a revision only the new commits show, and a rebase or a force push says that it cannot", posix, async () => {
+  for (const provider of ["github", "gitlab"]) {
+    const w = world(provider), d = await pane(w), files = () => d.all().map((f) => f.path);
+    await comment(d, line("thirty one"), "on the first commit");
+    await click(d, "gd-checkpoint"); d.render(cx); await settle();
+    assert.match(says(d), /这一版已标记看过，没有新的提交/);
+    assert.equal(find(d, "gd-checkpoint"), undefined);
+
+    w.write("a.txt", w.many(60).toSpliced(29, 2, "thirty", "more", "thirty two").toSpliced(50, 1, "far down")); w.commit("more");
+    if (provider === "gitlab") { w.state.base = w.git(w.work, "merge-base", "main", "feat"); w.save(); }
+    await show(d, w);
+    assert.deepEqual(files(), ["a.txt"]);
+    assert.match(says(d), /只看新提交/);
+    assert.deepEqual(rowsOf(d).filter((r) => r.kind === "+" || r.kind === "-").map((r) => r.kind + r.text), ["-extra", "-thirty one", "+more", "+thirty two", "-line 50", "+far down"]);
+    // The draft was on a line that is gone now, and it says so although the file's other lines do not show.
+    assert.match(w.mine().drafts[0].why, /这一行在新的提交里变了/);
+
+    // A new line gets its place in the whole pull request. An old one of this view has none there: its number 31 is
+    // another line, which the pull request removes as well.
+    await comment(d, line("far down"), "about the new part");
+    assert.deepEqual(w.mine().drafts[1].at.line, { kind: "+", old: 51, new: 51 });
+    await press(d, (r) => r.kind === "-" && r.old === 31 && r.text === "extra");
+    assert.deepEqual(W.overlays.at(-1).props.reviewNotes.pull.places, []);
+
+    // The dialog can ask for a line that is not among the new ones.
+    W.shared["git-diff.open"] = { tab: "t1", root: w.root, on: null, source: w.pr, path: "new name.txt", line: { side: "new", line: 109 }, at: Date.now() + Math.random() };
+    d.render(cx); await settle(); d.render(cx); await settle();
+    assert.deepEqual([d.cur.path, files().length], ["new name.txt", 4]);
+    const reads = w.read().log.length;
+    await click(d, "gd-scope"); d.render(cx); await settle();
+    assert.deepEqual([files(), w.read().log.length], [["a.txt"], reads], "the server is not asked for another range");
+
+    w.git(w.work, "reset", "-q", "--soft", "HEAD~1"); w.commit("squashed", ["--amend"]);
+    await show(d, w);
+    assert.match(says(d), /分支强制推送过，你看过的提交已不在里面/);
+    assert.equal(files().length, 4);
+
+    w.git(w.work, "rebase", "-q", "main"); w.commit("rebased", ["--amend"]);
+    if (provider === "gitlab") { w.state.base = w.git(w.work, "merge-base", "main", "feat"); w.save(); }
+    await show(d, w);
+    assert.match(says(d), /分支变基过，或合并了目标分支/);
+    assert.deepEqual(files(), ["a.txt", "gone.txt", "new name.txt", "sub/fresh.txt"], "and nothing of the target branch");
+  }
 });
 
 test("a thread is answered and resolved once, also when the answer of the server got lost", posix, async () => {

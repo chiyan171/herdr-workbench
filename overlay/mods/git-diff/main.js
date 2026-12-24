@@ -131,6 +131,7 @@ export default class GitDiff extends View {
     this.query.on("submit", (e, cx) => { this.findNext(e.shift ? -1 : 1); cx.notify(); });
     this.notesKey = null; this.reviewKey = null; this.reviewText = null; this.workHeadOid = "";
     this.pull = null; // what the server says of the pull request shown (pr-store.js)
+    this.marks = new Map(); // viewed marks on their way to GitHub
     this.folds = new Map(); // threads the person opened or closed: { <id>: open }
     this.viewedVer = 0;
     this.mode = ["split", "unified"].includes(localStorage.getItem("mode")) ? localStorage.getItem("mode") : "auto";
@@ -185,14 +186,15 @@ export default class GitDiff extends View {
 
   // A request from the Git panel, or the one kept from last time.
   take(o, cx) {
-    if (o.line && this.pull && this.req.root === o.root && (this.req.on ?? null) === (o.on ?? null) && sourceKey(this.req.source) === sourceKey(o.source)) { this.goTo(o, cx); return; }
+    if (o.line && !o.scope && this.pull && this.req.root === o.root && (this.req.on ?? null) === (o.on ?? null) && sourceKey(this.req.source) === sourceKey(o.source)) { this.goTo(o, cx); return; }
     const same = o.source.kind !== "branch" && o.source.kind !== "pr" && this.req && this.req.root === o.root && (this.req.on ?? null) === (o.on ?? null) && sourceKey(this.req.source) === sourceKey(o.source);
     this.req = { root: o.root, on: o.on ?? null, source: o.source };
     this.scope = o.scope ?? "auto"; this.range = null; this.pull = null; this.error = null;
+    this.given = o.pull ?? null; // what was read of the pull request, when only the range changes
     this.actionError = null;
     this.reviewKey = o.source.kind === "branch" || o.source.kind === "pr" ? review.storeKey(this.req) : null;
     this.notesKey = review.notesStoreKey(this.req);
-    this.want = { path: o.path ?? null, group: o.group ?? null };
+    this.want = { path: o.path ?? null, group: o.group ?? null, line: o.line ?? null };
     this.remember("last", JSON.stringify({ ...this.req, path: o.path ?? null, group: o.group ?? null }));
     if (!same) { this.groups = []; this.cur = null; this.doc = null; this.whole = false; this.loaded = false; }
     this.lists(cx);
@@ -258,7 +260,7 @@ export default class GitDiff extends View {
       // do), `--name-status` also names files that were only touched.
       return { id, label, files: mapDiffFiles(names.stdout, stats.stdout) };
     };
-    let groups, from = null, range = null, head = null, pull = null;
+    let groups, from = null, range = null, head = null, pull = null, fullFiles = null;
     if (s.kind === "work") {
       let staged, unstaged, fresh, branch, tip;
       let batchedOk = false;
@@ -326,18 +328,19 @@ printf '\\n%s:END\\n' "$B"`;
     } else if (s.kind === "branch" || s.kind === "pr") {
       const git = (args, options) => this.gitOf(req, args, options);
       if (s.kind === "pr") {
-        pull = await this.readPull(s);
-        const { tip, fork } = await review.pullRange(git, s, pull);
-        range = { tip, fork, from: fork, checkpoint: null, since: false, incremental: false, notice: "" };
-      } else range = await review.range(git, s, shared(review.storeKey(req))?.checkpoint ?? null, this.scope);
+        pull = this.given ?? await this.readPull(s);
+        this.given = null;
+      }
+      const checkpoint = shared(review.storeKey(req))?.checkpoint ?? null;
+      range = await (pull ? review.pullRange(git, s, pull, checkpoint, this.scope) : review.range(git, s, checkpoint, this.scope));
       from = range.from;
-      const args = [...(pull ? ["--find-renames"] : []), from, range.tip, "--"];
+      const renames = pull ? ["--find-renames"] : [], args = [...renames, from, range.tip, "--"];
       const [raw, stats, full] = await Promise.all([
         git([...DIFF, "--raw", "--no-abbrev", "-z", ...args]), git([...DIFF, "--numstat", "-z", ...args]),
-        range.incremental ? git([...DIFF, "--raw", "--no-abbrev", "-z", range.fork, range.tip, "--"]) : null,
+        range.incremental ? git([...DIFF, "--raw", "--no-abbrev", "-z", ...renames, range.fork, range.tip, "--"]) : null,
       ]);
       if (raw.code || stats.code || full?.code) throw new Error(raw.stderr.trim() || stats.stderr.trim() || full?.stderr.trim() || "Could not compare the branch.");
-      const fullFiles = full ? review.rawFiles(full.stdout) : null;
+      fullFiles = full ? review.rawFiles(full.stdout) : null;
       const counts = diff.parseNumstat(stats.stdout);
       groups = [{ id: "files", label: "Files", files: [...review.rawFiles(raw.stdout)].map(([path, info]) => ({ path, ...info, full: fullFiles?.get(path), ...counts[path] })) }];
     } else {
@@ -356,9 +359,9 @@ printf '\\n%s:END\\n' "$B"`;
       }
     }
     if (this.req !== req) return;
-    if (pull) await this.moveDrafts(req, range, groups[0].files, pull);
+    if (pull) await this.moveDrafts(req, range, fullFiles ? [...fullFiles].map(([path, info]) => ({ path, ...info })) : groups[0].files, pull);
     if (this.req !== req) return;
-    this.from = from; this.range = range; this.workHead = head; this.pull = pull;
+    this.from = from; this.range = range; this.workHead = head; this.pull = pull && this.withMarks(pull);
     this.workHeadOid = head?.refs?.[0]?.[1] ?? "";
     groups = groups.filter((g) => g.files.length);
     this.groups = groups; this.error = null; this.loaded = true;
@@ -375,6 +378,7 @@ printf '\\n%s:END\\n' "$B"`;
     // A commit's file never changes; an uncommitted one is read again every time, since the
     // same line can be edited twice and the list would look the same.
     if (other || !this.doc || s.kind === "work") await this.open(cx, other);
+    if (want?.line) this.goTo(want, cx);
   }
 
   // Every file, in the order drawn, each with its group + O(1) lookup index.
@@ -560,13 +564,16 @@ printf '\\n%s:END\\n' "$B"`;
     cx.spawn(async (cx) => {
       await cx.sleep(0);
       const pull = await savedReview(appHome(), req.source);
-      if (pull && this.pull && this.req === req) { this.pull = pull; cx.notify(); }
+      if (pull && this.pull && this.req === req) { this.pull = this.withMarks(pull); cx.notify(); }
     });
   }
 
+  // `f` as the whole pull request changes it, also while only the new commits show. Undefined: it does not.
+  inPull(f) { return this.range.incremental ? f.full && { ...f.full, path: f.path } : f; }
+
   talkOf(f) {
-    const drafts = (this.reviewState?.drafts ?? []).filter((d) => d.path === f.path);
-    return { threads: this.pull.threads.filter((t) => t.path === f.path || (f.from && t.path === f.from)), drafts };
+    const drafts = (this.reviewState?.drafts ?? []).filter((d) => d.path === f.path), from = this.inPull(f)?.from;
+    return { threads: this.pull.threads.filter((t) => t.path === f.path || (from && t.path === from)), drafts };
   }
 
   withTalk(doc, rows) {
@@ -574,7 +581,7 @@ printf '\\n%s:END\\n' "$B"`;
     if (!f) return rows;
     const columns = this.talkColumns(), talked = this.talkOf(f);
     doc.talk = { pull: this.pull, drafts: this.reviewState?.drafts, columns: talked.threads.length || talked.drafts.length ? columns : 0 };
-    return talk.withTalk(rows, { ...talked, folds: this.folds, columns });
+    return talk.withTalk(rows, { ...talked, folds: this.folds, columns, old: !this.range.incremental });
   }
 
   talkColumns() { return Math.max(24, Math.floor((this.width() - (this.narrow() ? 0 : LIST) - 60) / CHAR)); }
@@ -620,7 +627,9 @@ printf '\\n%s:END\\n' "$B"`;
   // To a line of a file, when the review asks for it.
   goTo({ path, line }, cx) {
     const f = this.all().find((x) => x.path === path || x.from === path);
-    if (!f) return;
+    // The new commits alone do not have every line.
+    const whole = () => { if (this.range?.incremental) this.take({ ...this.req, path, line, scope: "full", pull: this.pull }, cx); };
+    if (!f || (line.side === "old" && this.range?.incremental)) { whole(); return; }
     cx.spawn(async (cx) => {
       if (this.cur?.path !== f.path) {
         this.cur = { group: f.group, path: f.path }; this.whole = false;
@@ -631,22 +640,23 @@ printf '\\n%s:END\\n' "$B"`;
         const plan = this.drawn?.rows === rows ? this.drawn.plan : null;
         if (this.wrap && !plan) this.scrollGoal = { doc: this.doc, rows, index };
         this.scroll.scroll_to_item(plan?.starts[index] ?? index, plan || !this.wrap ? "center" : "top");
-      }
+      } else whole();
       cx.notify();
     });
   }
 
   // Asks for a comment on the line of `row`. `choices`: where a note for an agent can be.
   commentLine(row, split, choices, cx) {
-    const doc = this.doc, req = this.req, range = this.range, f = this.file();
-    const at = split ? [row.left?.kind === "-" && `old${row.left.n}`, row.right && `new${row.right.n}`] : [row.kind === "-" ? `old${row.old}` : `new${row.next}`];
+    const doc = this.doc, req = this.req, range = this.range, f = this.inPull(this.file());
+    // The old lines are the pull request's only while all of it shows.
+    const at = (split ? [row.left?.kind === "-" && `old${row.left.n}`, row.right && `new${row.right.n}`] : [row.kind === "-" ? `old${row.old}` : `new${row.next}`]).filter((key) => key && !(range.incremental && key.startsWith("old")));
     this.actionError = null;
     cx.spawn(async (cx) => {
       try {
-        const lines = await (doc.pullLines ??= this.pullLines(req, range, f));
+        const lines = f ? await (doc.pullLines ??= this.pullLines(req, range, f)) : new Map();
         if (this.doc !== doc || this.req !== req) return;
         const places = at.map((key) => lines.get(key)).filter(Boolean).map((line) => ({ ...line, over: review.linesOver(line, lines) }));
-        if (places.length || choices.length) this.reviewNotes(choices, { places, range: { tip: range.tip, fork: range.fork }, file: { path: f.path, from: f.from ?? null } });
+        if (places.length || choices.length) this.reviewNotes(choices, { places, range: { tip: range.tip, fork: range.fork }, file: { path: this.file().path, from: f?.from ?? null } });
         else this.actionError = `${this.kindName()} 的差异里没有这一行，不能评论它`;
       } catch (e) {
         doc.pullLines = null;
@@ -764,14 +774,18 @@ printf '\\n%s:END\\n' "$B"`;
   // A commit never changes; an uncommitted file is still as it was viewed while it adds and
   // removes as many lines (open() looks closer, at the text, when the file is shown).
   isViewed(f) {
+    if (this.pull?.viewed) return this.pull.viewed[f.path] === "VIEWED";
     if (this.range) return this.reviewState?.viewed?.[this.reviewFileKey(f)] === f.signature;
     const v = this.viewed[this.key(f)];
     if (!v) return false;
     return this.req.source.kind !== "work" || (v.a === (f.add ?? 0) && v.d === (f.del ?? 0));
   }
 
+  // The marks of a review: GitHub has its own, which go when the file changes. Else they are here, each for one content.
+  reviewMarks() { return this.pull?.viewed ?? (this.range ? this.reviewState?.viewed : null); }
+
   viewedCount() {
-    const revRef = this.range ? this.reviewState?.viewed : null;
+    const revRef = this.reviewMarks();
     if (this._vcVer === this.viewedVer && this._vcGroups === this.groups && this._vcRev === revRef) return this._vcVal;
     let n = 0;
     for (const f of this.all()) if (this.isViewed(f)) n++;
@@ -792,6 +806,12 @@ printf '\\n%s:END\\n' "$B"`;
   // Toggle viewed mark on any sidebar file (including right-click without opening it).
   toggleViewedFile(f, cx, advance = false) {
     if (!f) return;
+    if (this.pull?.viewed) {
+      const on = !this.isViewed(f);
+      this.markOnServer(f.path, on, cx);
+      if (on && advance) this.nextUnread(f, cx);
+      return;
+    }
     if (this.range) {
       const state = shared(this.reviewKey) ?? {}, viewed = { ...state.viewed }, key = this.reviewFileKey(f);
       const had = viewed[key] === f.signature;
@@ -811,6 +831,37 @@ printf '\\n%s:END\\n' "$B"`;
     this.viewed[k] = this.req.source.kind === "work" ? { a: f.add ?? 0, d: f.del ?? 0, h: sum } : 1;
     this.keep();
     if (advance) this.nextUnread(f, cx);
+  }
+
+  // The mark shows at once and goes to GitHub after it, one at a time. A refused one is taken back.
+  markOnServer(path, on, cx) {
+    const { source } = this.req, id = prId(source), key = `${id} ${path}`, was = this.marks.get(key)?.was ?? this.pull.viewed[path];
+    this.marks.set(key, { id, source, nodeId: this.pull.nodeId, path, now: on ? "VIEWED" : "UNVIEWED", was });
+    this.pull = this.withMarks(this.pull);
+    if (this.marking) return;
+    this.marking = true;
+    cx.spawn(async (cx) => {
+      while (this.marks.size) {
+        const [key, m] = this.marks.entries().next().value;
+        let error = null;
+        try { await askReview("viewed", m.source, { nodeId: m.nodeId, path: m.path, on: m.now === "VIEWED" }, this.runtime()); } catch (e) { error = e.message; }
+        const newer = this.marks.get(key);
+        if (newer !== m) { if (!error) newer.was = m.now; continue; }
+        this.marks.delete(key);
+        if (error && this.pull && prId(this.req.source) === m.id) {
+          this.pull = { ...this.pull, viewed: { ...this.pull.viewed, [m.path]: m.was } };
+          this.actionError = `“${base(m.path)}”的已看标记没有同步到 GitHub，已恢复原样：${error}`;
+        }
+        cx.notify();
+      }
+      this.marking = false;
+    });
+  }
+
+  // `pull` with the marks that GitHub does not have yet.
+  withMarks(pull) {
+    const mine = [...this.marks.values()].filter((m) => m.id === prId(pull));
+    return mine.length ? { ...pull, viewed: { ...pull.viewed, ...Object.fromEntries(mine.map((m) => [m.path, m.now])) } } : pull;
   }
 
   // Marks of uncommitted files that changed since go, so the list says so at once.
@@ -850,12 +901,12 @@ printf '\\n%s:END\\n' "$B"`;
     const range = this.range, state = shared(this.reviewKey) ?? {};
     if (!range || state.checkpoint?.tip === range.tip && state.checkpoint.fork === range.fork) return;
     if (JSON.stringify(state.checkpoint ?? null) !== JSON.stringify(range.checkpoint ?? null)) {
-      this.take({ ...this.req, path: this.cur?.path }, cx);
+      this.take({ ...this.req, path: this.cur?.path, pull: this.pull }, cx);
       return;
     }
     const checkpoint = { tip: range.tip, fork: range.fork };
     this.updateReview({ ...state, checkpoint });
-    this.take({ ...this.req, path: this.cur?.path, scope: "full" }, cx);
+    this.take({ ...this.req, path: this.cur?.path, scope: "full", pull: this.pull }, cx);
   }
 
   reviewNotes(choices, pull) {
@@ -905,8 +956,8 @@ printf '\\n%s:END\\n' "$B"`;
   command(name, cx) {
     if (name === "review-refresh" || name === "review-scope") {
       if (!this.reviewKey) return;
-      const scope = name === "review-refresh" ? "auto" : this.range?.incremental ? "full" : "since";
-      this.take({ ...this.req, path: this.cur?.path, scope }, cx);
+      const again = name === "review-refresh";
+      this.take({ ...this.req, path: this.cur?.path, scope: again ? "auto" : this.range?.incremental ? "full" : "since", pull: again ? null : this.pull }, cx);
     } else if (name === "checkpoint" && this.range) this.checkpoint(cx);
     else if (name === "review-notes") this.reviewNotes();
     else if (name === "review") this.openReview();
@@ -1125,15 +1176,18 @@ printf '\\n%s:END\\n' "$B"`;
   pullBar(t) {
     const p = this.pull, r = this.range, drafts = (this.reviewState?.drafts ?? []).length, open = p?.threads.filter((x) => !x.resolved).length;
     const warn = !p ? null : p.late ? `没有读到最新的评审，下面是上次读到的。${p.late}` : p.head !== r.tip ? "有新的提交，请点“刷新”" : p.unsure ? "上次提交没有收到回应。再点一次“提交评审”会先核对，不会重复发送" : null;
+    const read = r?.checkpoint?.tip === r?.tip && r?.checkpoint?.fork === r?.fork;
     return v_flex().flex_none().px(8).py(4).gap(3).border_b(1).border_color(t.border)
       .child(h_flex().flex_wrap().items_center().gap(4)
         .child(this.button(t, "gd-refresh-review", null, "重新读取提交和讨论", "review-refresh", { label: "刷新" }))
         .when(Boolean(p), (e) => e
           .child(this.button(t, "gd-threads", null, "看全部讨论，回复、解决，或交给 Agent（C）", "review", { label: open ? `讨论 (${open} 未解决)` : "讨论" }))
-          .child(this.button(t, "gd-submit", null, `把草稿作为一次评审发到 ${this.kindName()}`, "review-send", { label: drafts ? `提交评审 (${drafts} 条草稿)` : "提交评审", on: drafts > 0 }))))
+          .child(this.button(t, "gd-submit", null, `把草稿作为一次评审发到 ${this.kindName()}`, "review-send", { label: drafts ? `提交评审 (${drafts} 条草稿)` : "提交评审", on: drafts > 0 }))
+          .when(r.since, (x) => x.child(this.button(t, "gd-scope", null, "换看全部改动，或只看上次标记以后的提交", "review-scope", { label: r.incremental ? "看全部" : "只看新提交", on: r.incremental })))
+          .when(!read, (x) => x.child(this.button(t, "gd-checkpoint", null, "记住这一版。下次有新提交时，只看新的部分", "checkpoint", { label: "标记看到这里" })))))
       .when(Boolean(p), (e) => e.child(div().text_size(11).text_color(t.dim)
-        .child(`${p.headRef} → ${p.baseRef} · ${r.from.slice(0, 7)} → ${r.tip.slice(0, 7)}${p.state === "open" ? "" : p.state === "merged" ? " · 已合并" : " · 已关闭"} · 点一行就能评论`)))
-      .when(Boolean(warn), (e) => e.child(div().text_size(11).text_color(t.blocked).child(warn)));
+        .child(`${p.headRef} → ${p.baseRef} · ${r.incremental ? "只看新提交 " : ""}${r.from.slice(0, 7)} → ${r.tip.slice(0, 7)}${p.state === "open" ? "" : p.state === "merged" ? " · 已合并" : " · 已关闭"} · ${this.marks.size ? `正在同步 ${this.marks.size} 个已看标记…` : read ? r.notice : "点一行就能评论"}`)))
+      .children([warn, !read && r?.notice].filter(Boolean).map((text) => div().text_size(11).text_color(t.blocked).child(text)));
   }
 
   reviewBar(t) {
@@ -1153,7 +1207,7 @@ printf '\\n%s:END\\n' "$B"`;
   }
 
   list(t) {
-    const revRef = this.range ? this.reviewState?.viewed : null;
+    const revRef = this.reviewMarks();
     let rows = this._listRowsCache;
     if (this._listRowsGroups !== this.groups || this._listRowsHide !== this.hideViewed || this._listRowsVer !== this.viewedVer || this._listRowsRev !== revRef || !rows) {
       const visibleGroups = review.filterFilesForSidebar(this.groups, (f) => this.isViewed(f), this.hideViewed);
@@ -1208,7 +1262,7 @@ printf '\\n%s:END\\n' "$B"`;
         }).track_scroll(this.fileScroll).size_full().on_item_click((key, cx) => {
           const r = this._listRowByKey?.get(key);
           if (r?.kind === "file") { this.select(r.file, cx); this.handle.focus(); cx.notify(); }
-        }).on_item_secondary_click((key, cx) => {
+        }).on_item_secondary_click((key, _event, cx) => {
           const r = this._listRowByKey?.get(key);
           if (r?.kind === "file") { this.toggleViewedFile(r.file, cx, false); cx.notify(); }
         })))
@@ -1220,7 +1274,10 @@ printf '\\n%s:END\\n' "$B"`;
     const pull = this.pull, drafts = this.reviewState?.drafts;
     if (this._talkCounts?.pull !== pull || this._talkCounts.drafts !== drafts) {
       const map = review.countNotesByFile([...pull.threads.filter((x) => !x.resolved), ...(drafts ?? [])]);
-      for (const f of this.all()) if (f.from && map.has(f.from)) map.set(f.path, (map.get(f.path) ?? 0) + map.get(f.from));
+      for (const f of this.all()) {
+        const from = this.inPull(f)?.from;
+        if (from && map.has(from)) map.set(f.path, (map.get(f.path) ?? 0) + map.get(from));
+      }
       this._talkCounts = { pull, drafts, map };
     }
     return this._talkCounts.map;

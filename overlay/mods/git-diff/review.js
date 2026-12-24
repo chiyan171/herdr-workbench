@@ -33,21 +33,28 @@ export async function range(git, source, checkpoint, scope = "auto") {
   const [tip, base] = await Promise.all([resolve(source.branch), resolve(source.base)]);
   const forkResult = await git(["merge-base", base, tip]);
   if (forkResult.code || !oid(forkResult.stdout.trim())) throw new Error("These branches have no readable common ancestor.");
-  const fork = forkResult.stdout.trim();
+  return sinceReview(git, { tip, fork: forkResult.stdout.trim() }, checkpoint, scope, {
+    fork: "The common ancestor changed. Showing the whole branch.", same: "This revision was marked reviewed.",
+    gone: "The reviewed commit is outside this history. Showing the whole branch.",
+  });
+}
+
+// The range from the revision that was marked reviewed (`checkpoint`), or the whole one, and why (`say`).
+async function sinceReview(git, { tip, fork }, checkpoint, scope, say) {
   let notice = "", since = false;
   if (checkpoint) {
-    if (checkpoint.fork !== fork) notice = "The common ancestor changed. Showing the whole branch.";
-    else if (checkpoint.tip === tip) notice = "This revision was marked reviewed.";
+    if (checkpoint.fork !== fork) notice = say.fork;
+    else if (checkpoint.tip === tip) notice = say.same;
     else if (oid(checkpoint.tip) && (await git(["merge-base", "--is-ancestor", checkpoint.tip, tip])).code === 0) since = true;
-    else notice = "The reviewed commit is outside this history. Showing the whole branch.";
+    else notice = say.gone;
   }
   const incremental = since && scope !== "full";
   return { tip, fork, checkpoint, since, incremental, from: incremental ? checkpoint.tip : fork, notice };
 }
 
-// The two commits a pull request is compared between, { tip, fork }. Those that are not here yet come from `source.remote`
+// The range of a pull request, as range() gives it. The commits that are not here yet come from `source.remote`
 // (checked by the Git panel). Of the refs only a private one is made, and it goes again. `pull`: see savedReview.
-export async function pullRange(git, source, pull) {
+export async function pullRange(git, source, pull, checkpoint = null, scope = "auto") {
   const { head: tip, base } = pull, name = source.provider === "gitlab" ? "MR" : "PR";
   if (!oid(tip) || !oid(base)) throw new Error(`没有读到这个 ${name} 的提交`);
   const here = async () => (await Promise.all([tip, base].map((id) => git(["cat-file", "-e", id + "^{commit}"])))).every((r) => r.code === 0);
@@ -59,10 +66,12 @@ export async function pullRange(git, source, pull) {
     if (got.code) throw new Error(`没有取到这个 ${name} 的提交：${got.stderr.trim().split("\n").at(-1)}`);
     if (!await here()) throw new Error(`这个 ${name} 刚有了新的提交，请点“刷新”`);
   }
-  if (source.provider === "gitlab") return { tip, fork: base };
-  const fork = (await git(["merge-base", base, tip])).stdout.trim();
+  const fork = source.provider === "gitlab" ? base : (await git(["merge-base", base, tip])).stdout.trim();
   if (!oid(fork)) throw new Error("本地的历史不完整，找不到两个分支的共同起点。请运行 git fetch --unshallow，再点“刷新”");
-  return { tip, fork };
+  return sinceReview(git, { tip, fork }, checkpoint, scope, {
+    fork: "分支变基过，或合并了目标分支，不能只看新提交。下面是全部改动", same: "这一版已标记看过，没有新的提交",
+    gone: "分支强制推送过，你看过的提交已不在里面，不能只看新提交。下面是全部改动",
+  });
 }
 
 // --raw --no-abbrev -z: modes and both blob IDs change whenever that

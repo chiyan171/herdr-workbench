@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Reads and writes the review of one pull request, through gh or glab and the account of the Git panel.
 // usage: node review-cli.mjs <job.json>, which it deletes: { op, dir, id, pr: { provider, repo, number }, bin, … }
-//   load     reads the pull request and all of its threads
+//   load     reads the pull request, all of its threads, and on GitHub which files the person has viewed
+//   viewed   { nodeId, path, on } marks a file on GitHub
 //   reply    { thread, body } and resolve { thread, on }: at once
 //   submit   { sendId, event, head, body, comments: [{ id, body, at }] }: all of it, or nothing
 // Prints { ok: true, … } or { ok: false, error: { kind, message, refused } }. What it read is left in <dir>/<id>.json for the
@@ -91,7 +92,7 @@ const COMMENTS = "pageInfo { hasNextPage endCursor } nodes { databaseId body cre
 const LOAD = `query Load($owner: String!, $name: String!, $number: Int!, $after: String) {
   viewer { login }
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    title url state isDraft headRefOid baseRefOid headRefName baseRefName author { login }
+    id title url state isDraft headRefOid baseRefOid headRefName baseRefName author { login }
     pending: reviews(first: 1, states: [PENDING]) { totalCount }
     reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes {
       id path line startLine originalLine originalStartLine diffSide subjectType isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve
@@ -99,11 +100,25 @@ const LOAD = `query Load($owner: String!, $name: String!, $number: Int!, $after:
     } }
   } }
 }`;
+const FILES = `query Files($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { files(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { path viewerViewedState } } } }
+}`;
 const MORE = `query More($id: ID!, $after: String) { node(id: $id) { ... on PullRequestReviewThread { comments(first: 100, after: $after) { ${COMMENTS} } } } }`;
 const [owner, name] = at.path.split("/");
 
+async function viewedFiles() {
+  const out = {};
+  for (let after = null; ;) {
+    const { pageInfo, nodes } = (await graphql(FILES, { owner, name, number, after })).repository.pullRequest.files;
+    for (const f of nodes) if (f.viewerViewedState !== "UNVIEWED") out[f.path] = f.viewerViewedState;
+    if (!pageInfo.hasNextPage) return out;
+    after = pageInfo.endCursor;
+  }
+}
+
 async function loadGithub() {
-  const threads = [];
+  const threads = [], viewed = viewedFiles();
+  viewed.catch(() => { /* said below, unless the threads fail first */ });
   let pr, me, after = null;
   do {
     const got = await graphql(LOAD, { owner, name, number, after });
@@ -119,7 +134,7 @@ async function loadGithub() {
     after = pr.reviewThreads.pageInfo.hasNextPage ? pr.reviewThreads.pageInfo.endCursor : null;
   } while (after);
   return {
-    title: pr.title, url: pr.url, state: pr.state.toLowerCase(), draft: pr.isDraft, author: pr.author?.login ?? "ghost", me,
+    nodeId: pr.id, viewed: await viewed, title: pr.title, url: pr.url, state: pr.state.toLowerCase(), draft: pr.isDraft, author: pr.author?.login ?? "ghost", me,
     head: pr.headRefOid, base: pr.baseRefOid, headRef: pr.headRefName, baseRef: pr.baseRefName, threads, draftsOnWeb: pr.pending.totalCount,
   };
 }
@@ -161,6 +176,12 @@ async function reply() {
 const resolve = () => (gitlab
   ? api("PUT", `${base}/discussions/${encodeURIComponent(job.thread.id)}?resolved=${Boolean(job.on)}`)
   : graphql(`mutation Resolve($id: ID!) { ${job.on ? "resolveReviewThread" : "unresolveReviewThread"}(input: { threadId: $id }) { thread { isResolved } } }`, { id: job.thread.id }));
+
+async function viewed() {
+  await graphql(`mutation Viewed($id: ID!, $path: String!) { ${job.on ? "markFileAsViewed" : "unmarkFileAsViewed"}(input: { pullRequestId: $id, path: $path }) { clientMutationId } }`, { id: job.nodeId, path: job.path });
+  const state = read(files.state);
+  if (state) await write(files.state, { ...state, viewed: { ...state.viewed, [job.path]: job.on ? "VIEWED" : "UNVIEWED" } });
+}
 
 // ---- a review
 
@@ -365,7 +386,7 @@ async function verdict() {
 }
 
 const ops = {
-  load,
+  load, viewed,
   reply: async () => { await reply(); return { state: Boolean(await load().catch(() => null)) }; },
   resolve: async () => { await resolve(); return { state: Boolean(await load().catch(() => null)) }; },
   submit: () => locked(async () => {
