@@ -31,6 +31,7 @@ const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 const CACHE_KEY = "__herdrSessionManagerCache2";
 const DETAIL_CACHE_KEY = "__herdrSessionDetailCache";
 const DETAIL_CACHE_MAX = 256;
+const SUSPEND_DEADLINE_MS = 90000;
 const SWR_COOLDOWN_MS = 15000;
 const ROW_H = 52;
 const PROJ_ROW_H = 30;
@@ -309,6 +310,7 @@ export default class SessionManager extends View {
 
     this.ensureLoaded(cx, { force: false });
     this._pollTimer = cx.timer.every(5000, (cx) => {
+      this.settleSuspended(cx);
       if (app()?.visible === false) return;
       const nowMs = Date.now();
       let healed = false;
@@ -1704,6 +1706,26 @@ export default class SessionManager extends View {
     });
   }
 
+  // An entry with a pid after the longest a suspend may take: that suspend was cut short.
+  settleSuspended(cx) {
+    if (checking() || cacheState.suspendBusy.size) return;
+    const [m, snap] = Object.entries(cacheState.suspendStore.byMachine).find(([, s]) => s.entries.some((e) => e.pid) && Date.now() - s.suspendedAt > SUSPEND_DEADLINE_MS) ?? [];
+    const terms = terminals() ?? [];
+    if (!snap || !(machines() ?? []).some((x) => normalizeMachine(x.name) === m && x.layout === "ready") || !terms.some((t) => extractTerminalMachine(t) === m)) return;
+    const stopped = pendingSuspendSnapshot(snap, terms)?.entries ?? [];
+    cacheState.suspendBusy.set(m, { phase: "loading", done: 0, total: 0 });
+    cx.spawn(async (cx) => {
+      try {
+        const saved = await this.runSuspendWorker("settle", { machine: m, running: snap.entries.filter((e) => !stopped.includes(e)).map((e) => e.address) }, 10000);
+        cacheState.suspendStore = normalizeSuspendStore(saved.store);
+      } catch {} finally {
+        cacheState.suspendBusy.delete(m);
+        this.bumpSuspendRev();
+        cx.notify();
+      }
+    });
+  }
+
   // `agreed`: the agents the person said yes to in the dialog. Without it, suspending only asks.
   toggleSuspendForMachine(machine, cx, requested = "toggle", agreed = null) {
     const m = normalizeMachine(machine);
@@ -1718,6 +1740,9 @@ export default class SessionManager extends View {
         else if (!snap && requested !== "resume") await this.captureSnapshot(m, cx, agreed);
       } catch (e) {
         notify({ title: "会话操作失败", body: String(e?.message || e), level: "error", timeout: 4500 });
+        // The worker may have stopped some of them.
+        cacheState.suspendLoaded = false;
+        await this.ensureSuspendStoreLoaded().catch(() => {});
       } finally {
         cacheState.suspendBusy.delete(m);
         this.rebuildPrepared({ broadcast: true });
@@ -1795,7 +1820,7 @@ export default class SessionManager extends View {
       candidates: captured.candidates,
       sessionsHint,
       concurrency: 8,
-    }, 90000);
+    }, SUSPEND_DEADLINE_MS);
 
     if (res.store) {
       cacheState.suspendStore = normalizeSuspendStore(res.store);
@@ -1949,6 +1974,7 @@ export default class SessionManager extends View {
             agent: it.entry.agent,
             title: it.entry.title,
             prompt: it.entry.prompt,
+            pid: it.entry.pid,
           })),
         }, 30000).catch(() => ({ ok: false, results: [] }));
         const byAddr = new Map((sendRes.results ?? []).map((r) => [r.address, r]));

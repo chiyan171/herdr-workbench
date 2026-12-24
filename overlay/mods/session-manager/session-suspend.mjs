@@ -5,6 +5,7 @@
 //   flags genuine empty agents (no session ID) for tab/pane closure, and atomically persists suspended.json per machine.
 // - action "send-batch": verifies live shell state and sends resume commands in parallel with clean HC env.
 // - action "save-state" / "clear-state": atomic per-machine updates to suspended.json.
+// - action "settle": what a suspend that was cut short left in it.
 //
 // Usage: node session-suspend.mjs <suspendedPath> <action> <payloadFile>
 
@@ -645,71 +646,91 @@ export async function runSuspendAction({
     if (pre?.sessionId) usedSessionIds.add(liveSessionKey(machine, pre.sessionId));
   }
 
-  const termResults = await runPool(candidates, concurrency, async (cand) => {
-    const res = await terminateAgentTerminal(cand, { hcExec, hcGet, hcRead, hcKill, timings, allowSignals, killFn });
-    return { cand, res, prompt: res.exited && res.shellAlive ? await readPrompt(hcRead, cand.address, timings.settleWait ?? 200) : "" };
-  });
-
-  const suspendedEntries = [];
-  const emptyToClose = [];
-  const failedExit = [];
-
-  for (let i = 0; i < termResults.length; i++) {
-    const { cand, res, prompt } = termResults[i];
-    if (!res.exited) {
-      failedExit.push({ address: cand.address, tab: cand.tab, title: cand.title, reason: res.method || "timeout" });
-      continue;
-    }
-
-    // Strict 3-tier resume command resolution (never steals an unrelated session!)
+  // Strict 3-tier resume command resolution (never steals an unrelated session!)
+  const resumeOf = (cand, screen) => {
     let resolved = cand.preResume && cand.preResume.sessionId
       ? {
           argv: normalizeResumeArgv(cand.preResume.argv),
           command: String(cand.preResume.command || "").trim() || shellJoin(normalizeResumeArgv(cand.preResume.argv)),
           sessionId: String(cand.preResume.sessionId),
         }
-      : null;
-    if (!resolved) {
-      resolved = parseResumeFromArgv(cand.fgArgv) || (!cand.shellWrapped ? parseResumeFromArgv(cand.termArgv) : null);
-    }
-    if (!resolved && res.screen) {
-      resolved = parseResumeFromScreen(res.screen);
-    }
-    if (!resolved) {
-      resolved = matchStrictSessionFallback(sessionsHint, cand, usedSessionIds);
-    }
+      : parseResumeFromArgv(cand.fgArgv) || (!cand.shellWrapped ? parseResumeFromArgv(cand.termArgv) : null);
+    if (!resolved && screen) resolved = parseResumeFromScreen(screen);
+    if (!resolved && screen != null) resolved = matchStrictSessionFallback(sessionsHint, cand, usedSessionIds);
     // Only the live process knows the person started it with this flag: the catalog and the exit screen do not carry it.
     if (resolved?.argv?.[0] === "claude" && !resolved.argv.includes(SKIP_PERMISSIONS) && cand.fgArgv?.includes(SKIP_PERMISSIONS)) {
       const argv = ["claude", SKIP_PERMISSIONS, ...resolved.argv.slice(1)];
       resolved = { ...resolved, argv, command: shellJoin(argv) };
     }
+    return resolved?.command && resolved.sessionId ? resolved : null;
+  };
+  const entryOf = (cand, resolved, more) => ({
+    address: cand.address,
+    pane: cand.pane || null,
+    paneName: cand.paneName || null,
+    tab: cand.tab || null,
+    tabIndex: Number(cand.tabIndex) || 0,
+    tabName: String(cand.tabName || ""),
+    tabNamed: Boolean(cand.tabNamed),
+    tabActive: Boolean(cand.tabActive),
+    panesInTab: Math.max(1, Number(cand.panesInTab) || 1),
+    space: cand.space || null,
+    spaceName: String(cand.spaceName || ""),
+    spaceFolder: String(cand.spaceFolder || ""),
+    machine,
+    cwd: String(cand.cwd || ""),
+    agent: String(cand.agent || "agent"),
+    sessionId: resolved.sessionId,
+    title: String(cand.title || cand.tabName || ""),
+    resumeCommand: resolved.command,
+    resumeArgv: resolved.argv || [],
+    ...more,
+  });
 
-    if (resolved && resolved.command && resolved.sessionId) {
-      usedSessionIds.add(liveSessionKey(machine, resolved.sessionId));
-      suspendedEntries.push({
-        address: cand.address,
-        pane: cand.pane || null,
-        paneName: cand.paneName || null,
-        tab: cand.tab || null,
-        tabIndex: Number(cand.tabIndex) || 0,
-        tabName: String(cand.tabName || ""),
-        tabNamed: Boolean(cand.tabNamed),
-        tabActive: Boolean(cand.tabActive),
-        panesInTab: Math.max(1, Number(cand.panesInTab) || 1),
-        space: cand.space || null,
-        spaceName: String(cand.spaceName || ""),
-        spaceFolder: String(cand.spaceFolder || ""),
-        machine,
-        cwd: String(cand.cwd || ""),
-        agent: String(cand.agent || "agent"),
-        sessionId: resolved.sessionId,
-        title: String(cand.title || cand.tabName || ""),
-        resumeCommand: resolved.command,
-        resumeArgv: resolved.argv || [],
-        shellWrapped: Boolean(res.shellWrapped && res.shellAlive),
-        prompt,
-      });
-    } else {
+  // The queue follows each agent, so that it is right wherever this program or the computer stops. An agent goes in with
+  // its pid before it is stopped: while that one runs, matchesSuspendedSession says that it is not suspended.
+  const order = new Map(candidates.map((c, i) => [c.address, i]));
+  const changeQueue = (change) => withFileLock(suspendedPath, () => {
+    const store = normalizeSuspendStore(readRecords(suspendedPath));
+    const entries = change((store.byMachine[machine]?.entries ?? []).filter((e) => order.has(e.address)));
+    if (!entries) return;
+    store.byMachine[machine] = {
+      machine,
+      suspendedAt: startedAt,
+      activeSpace: payload.activeSpace || null,
+      activeTab: payload.activeTab || null,
+      focusedPane: payload.focusedPane || null,
+      closedEmptyCount: emptyToClose.length,
+      entries: entries.sort((a, b) => order.get(a.address) - order.get(b.address)),
+    };
+    if (!entries.length) delete store.byMachine[machine];
+    writeJsonAtomic(suspendedPath, store);
+  });
+  const startedAt = Date.now();
+  const suspended = new Set();
+  const emptyToClose = [];
+  const failedExit = [];
+
+  const marks = new Map();
+  for (const cand of candidates) {
+    const resolved = cand.fgPid ? resumeOf(cand) : null;
+    if (resolved) marks.set(cand.address, entryOf(cand, resolved, { shellWrapped: Boolean(cand.shellWrapped), prompt: "", pid: cand.fgPid }));
+  }
+  if (marks.size) changeQueue(() => [...marks.values()]);
+
+  await runPool(candidates, concurrency, async (cand) => {
+    const res = await terminateAgentTerminal(cand, { hcExec, hcGet, hcRead, hcKill, timings, allowSignals, killFn });
+    const mark = marks.get(cand.address);
+    const others = (entries) => entries.filter((e) => e.address !== cand.address);
+    if (!res.exited) {
+      failedExit.push({ address: cand.address, tab: cand.tab, title: cand.title, reason: res.method || "timeout" });
+      // One that can't be asked may be gone. Its entry stays, and shows when it is.
+      const now = mark ? await hcGet(cand.address) : null;
+      if (now && matchesSuspendedSession(now, mark)) changeQueue(others);
+      return;
+    }
+    const resolved = resumeOf(cand, res.screen || "");
+    if (!resolved) {
       // Genuine brand-new empty agent (no message sent, no session ID) -> close cleanly, do not restore!
       emptyToClose.push({
         address: cand.address,
@@ -719,39 +740,28 @@ export async function runSuspendAction({
         tabName: String(cand.tabName || ""),
         shellAlive: Boolean(res.shellAlive),
       });
+      return;
     }
-  }
-
-  let store = null, snapshot = null;
-  withFileLock(suspendedPath, () => {
-    store = normalizeSuspendStore(readRecords(suspendedPath));
-    if (!suspendedEntries.length) return;
-    snapshot = {
-      machine,
-      suspendedAt: Date.now(),
-      activeSpace: payload.activeSpace || null,
-      activeTab: payload.activeTab || null,
-      focusedPane: payload.focusedPane || null,
-      closedEmptyCount: emptyToClose.length,
-      entries: suspendedEntries,
-    };
-    store.byMachine[machine] = snapshot;
-    writeJsonAtomic(suspendedPath, store);
+    usedSessionIds.add(liveSessionKey(machine, resolved.sessionId));
+    suspended.add(cand.address);
+    const more = { shellWrapped: Boolean(res.shellWrapped && res.shellAlive), prompt: "" };
+    if (!mark) changeQueue((entries) => [...others(entries), entryOf(cand, resolved, more)]);
+    if (res.shellAlive) more.prompt = await readPrompt(hcRead, cand.address, timings.settleWait ?? 200);
+    // Gone from the queue by now: the person has it open again.
+    changeQueue((entries) => (others(entries).length < entries.length ? [...others(entries), entryOf(cand, resolved, more)] : null));
   });
-  if (!snapshot && store.byMachine[machine] && candidates.length > 0 && failedExit.length === 0) {
-    // Only clear if there wasn't already a saved snapshot or preserve existing? Never overwrite existing snapshot with empty!
-    snapshot = store.byMachine[machine] || null;
-  }
+
+  const store = normalizeSuspendStore(readRecords(suspendedPath));
 
   return {
     ok: true,
     machine,
-    suspendedCount: suspendedEntries.length,
+    suspendedCount: suspended.size,
     closedEmptyCount: emptyToClose.length,
     failedCount: failedExit.length,
     emptyToClose,
     failedExit,
-    snapshot,
+    snapshot: store.byMachine[machine] ?? null,
     store,
   };
 }
@@ -814,6 +824,18 @@ export async function runSendBatchAction({
   return { ok: true, results };
 }
 
+// After a suspend that was cut short: the agents it did not stop leave the queue, the others stay in it for good.
+export function runSettleAction({ suspendedPath, payload = {} } = {}) {
+  return withFileLock(suspendedPath, () => {
+    const store = normalizeSuspendStore(readRecords(suspendedPath));
+    const snap = store.byMachine[normalizeMachine(payload.machine)];
+    if (snap) snap.entries = snap.entries.filter((e) => !(e.pid && payload.running.includes(e.address))).map(({ pid, ...e }) => e);
+    const clean = normalizeSuspendStore(store);
+    writeJsonAtomic(suspendedPath, clean);
+    return { ok: true, store: clean };
+  });
+}
+
 export function runSaveStateAction({ suspendedPath, payload = {} } = {}) {
   const machine = normalizeMachine(payload.machine);
   return withFileLock(suspendedPath, () => {
@@ -851,6 +873,8 @@ async function main() {
     res = await runSendBatchAction({ payload });
   } else if (action === "save-state") {
     res = runSaveStateAction({ suspendedPath, payload });
+  } else if (action === "settle") {
+    res = runSettleAction({ suspendedPath, payload });
   } else {
     res = { ok: false, reason: `unknown action: ${action}` };
   }

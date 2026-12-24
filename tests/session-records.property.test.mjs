@@ -1,4 +1,4 @@
-// SR1-SR7: the session list, the trash and the resume queue stay true when two actions run at once, when a program dies
+// SR1-SR9: the session list, the trash and the resume queue stay true when two actions run at once, when a program dies
 // half way, when a record file is damaged and when a file can't be erased. Real worker processes on real files; the
 // assertions are what is listed next.
 import test, { after } from "node:test";
@@ -305,3 +305,84 @@ for (const [name, side] of SIDES) {
     } finally { db.close(); b.done(); }
   });
 }
+
+test("SR8: a suspend that dies half way leaves every agent it stopped in the resume queue, and none that still runs", posix, async () => {
+  const { pendingSuspendSnapshot } = await import(pathToFileURL(path.join(SM, "core.js")).href);
+  const { runSendBatchAction } = await import(pathToFileURL(path.join(SM, "session-suspend.mjs")).href);
+  // Four agents: two whose session is known, one that says it only when it leaves, and one that does not leave.
+  const names = ["t1", "t2", "t3", "t4"], id = (n) => `sess-000${n}`;
+  for (const stopped of [1, 3]) {
+    const b = box(), queue = b.file("suspended.json"), bin = path.join(b.home, "bin"), file = (a) => path.join(b.home, `${a}.json`);
+    const terms = () => names.map((a) => JSON.parse(fs.readFileSync(file(a), "utf8")));
+    const running = () => terms().filter((t) => t.foreground.name === "claude").map((t) => t.address);
+    let worker = null;
+    try {
+      fs.mkdirSync(bin);
+      // The worker sends real signals: no process can have these pids.
+      for (const [i, a] of names.entries()) {
+        fs.writeFileSync(file(a), JSON.stringify({ address: a, id: a, state: "live", keep: true, pid: 1e9 + i, argv: ["/bin/zsh", "-il"], cwd: "/w", status: { app: "claude-code", state: "idle" }, program: { key: "claude", agent: true, shell: false },
+          foreground: { pid: 2e9 + i, name: "claude", argv: a === "t2" ? ["claude", "--resume", id(2)] : ["claude"], cwd: "/w" } }));
+      }
+      fs.writeFileSync(path.join(bin, "hc"), `#!${process.execPath}
+const fs = require("fs"), [cmd, a] = process.argv.slice(2), file = ${JSON.stringify(b.home)} + "/" + a + ".json", t = JSON.parse(fs.readFileSync(file, "utf8"));
+if (cmd === "get") console.log(JSON.stringify(t));
+if (cmd === "read") console.log(a === "t3" ? "claude --resume ${id(3)}\\n~ %" : "~ %");
+if (cmd === "keys" && a !== "t4") { fs.writeFileSync(file + "~", JSON.stringify({ ...t, status: null, program: null, foreground: { pid: t.pid, name: "zsh", argv: ["-zsh"], cwd: "/w" } })); fs.renameSync(file + "~", file); }
+`, { mode: 0o755 });
+      const known = (n) => ({ argv: ["claude", "--resume", id(n)], command: `claude --resume ${id(n)}`, sessionId: id(n) });
+      const candidates = terms().map((t, i) => ({ address: t.address, pane: `p${i}`, tab: `tb${i}`, space: "s1", agent: "claude", cwd: "/w", title: `Agent ${i + 1}`, shellWrapped: true, fgPid: t.foreground.pid, fgName: "claude", fgArgv: t.foreground.argv, termArgv: t.argv, preResume: i === 2 ? null : known(i + 1) }));
+      worker = spawn(process.execPath, [path.join(SM, "session-suspend.mjs"), queue, "suspend", JSON.stringify({ candidates, concurrency: stopped === 1 ? 1 : 8, timings: { sigIntWait: 20000 } })], { env: { PATH: process.env.PATH, HOME: b.home, HERDR_APP_HOME: b.app, HERDR_SUSPEND_MOCK_BIN_DIR: bin }, stdio: "ignore" });
+      const gone = new Promise((r) => worker.once("exit", r));
+      for (const end = Date.now() + 20000; running().length > 4 - stopped;) { assert.ok(Date.now() < end, "the agents never stopped"); await new Promise((r) => setTimeout(r, 5)); }
+      // Its session is known a moment after it has left.
+      if (stopped === 3) await new Promise((r) => setTimeout(r, 1500));
+      worker.kill("SIGKILL");
+      await gone;
+
+      const left = running(), want = names.filter((a) => !left.includes(a));
+      assert.ok(left.includes("t4") && want.length >= stopped, `running: ${left}`);
+      const panel = await openPanel(b);
+      W.terminals = terms();
+      const waiting = () => pendingSuspendSnapshot(JSON.parse(fs.readFileSync(queue, "utf8")).byMachine[""], terms()).entries.map((e) => [e.address, e.sessionId]);
+      const all = want.map((a) => [a, id(names.indexOf(a) + 1)]);
+      assert.deepEqual(waiting(), all);
+      assert.match(panel.shows(), new RegExp(`恢复 \\(${want.length}\\)`));
+
+      // A resume that meets the one still running starts no second copy.
+      const entry = JSON.parse(fs.readFileSync(queue, "utf8")).byMachine[""].entries.find((e) => e.address === "t4");
+      const sent = [], runner = { hcGet: async () => terms()[3], hcExec: async (a) => { sent.push(a); return { code: 0, stdout: "", stderr: "" }; } };
+      const { results } = await runSendBatchAction({ runner, payload: { items: [{ ...entry, command: entry.resumeCommand }] } });
+      assert.deepEqual([results[0].alreadyLive, sent], [true, []]);
+
+      // Later the person closes that one: it was never suspended.
+      const raw = JSON.parse(fs.readFileSync(queue, "utf8"));
+      raw.byMachine[""].suspendedAt -= 100000;
+      fs.writeFileSync(queue, JSON.stringify(raw));
+      const later = await openPanel(b);
+      W.terminals = terms();
+      later.view.settleSuspended(later.cx);
+      await later.settled();
+      fs.writeFileSync(file("t4"), JSON.stringify({ ...terms()[3], status: null, program: null, foreground: { pid: 1e9 + 3, name: "zsh", argv: ["-zsh"], cwd: "/w" } }));
+      assert.deepEqual(waiting(), all);
+    } finally { worker?.kill("SIGKILL"); b.done(); }
+  }
+});
+
+test("SR9: an agent opened again while the others are still being suspended does not come back into the resume queue", posix, async () => {
+  const { runSuspendAction } = await import(pathToFileURL(path.join(SM, "session-suspend.mjs")).href);
+  const b = box(), queue = b.file("suspended.json");
+  try {
+    const term = (a, name) => ({ address: a, id: a, state: "live", keep: true, pid: 1e9, argv: ["/bin/zsh", "-il"], foreground: { pid: name === "zsh" ? 1e9 : 2e9, name, argv: [name] }, ...(name === "zsh" ? {} : { status: { app: "claude-code", state: "idle" } }) });
+    const live = { t1: term("t1", "claude"), t2: term("t2", "claude") };
+    const runner = {
+      hcGet: async (a) => live[a], hcKill: async () => null,
+      hcExec: async ([cmd, a]) => { if (cmd === "keys") live[a] = term(a, "zsh"); return { code: 0, stdout: "", stderr: "" }; },
+      // It has left, and the sidebar opens it before its prompt is read.
+      hcRead: async (a) => { if (a === "t1") { const q = JSON.parse(fs.readFileSync(queue, "utf8")); q.byMachine[""].entries = q.byMachine[""].entries.filter((e) => e.address !== a); fs.writeFileSync(queue, JSON.stringify(q)); } return "~ %"; },
+    };
+    const candidates = ["t1", "t2"].map((a) => ({ address: a, agent: "claude", shellWrapped: true, fgPid: 2e9, fgName: "claude", fgArgv: ["claude", "--resume", `sess-${a}`] }));
+    const res = await runSuspendAction({ suspendedPath: queue, payload: { candidates, timings: { settleWait: 1 } }, runner, allowSignals: false });
+    assert.equal(res.suspendedCount, 2);
+    assert.deepEqual(JSON.parse(fs.readFileSync(queue, "utf8")).byMachine[""].entries.map((e) => [e.address, e.prompt, e.pid]), [["t2", "~ %", undefined]]);
+  } finally { b.done(); }
+});

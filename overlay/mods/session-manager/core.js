@@ -2570,6 +2570,7 @@ export function normalizeSuspendStore(raw) {
           resumeArgv,
           shellWrapped: e.shellWrapped !== false,
           prompt: String(e.prompt || ""),
+          ...(Number(e.pid) > 0 ? { pid: Number(e.pid) } : {}),
         };
       });
     if (entries.length > 0) {
@@ -2678,6 +2679,8 @@ function titleMatchesEntry(term, entry) {
 }
 
 export function matchesSuspendedSession(term, entry) {
+  // An entry has the agent's pid while a suspend is stopping it, and after one that was cut short.
+  if (entry.pid && String(term.address ?? term.id ?? "") === entry.address && term.foreground?.pid === entry.pid && !isLiveBackAtShell(term)) return true;
   const live = parseResumeFromArgv(term.foreground?.argv) || (!isShellWrappedTerminal(term) && parseResumeFromArgv(term.argv));
   if (live) return live.sessionId === entry.sessionId;
   // pi-style scrubbed argv: require the exact recorded terminal, same agent kind, and its screen title.
