@@ -20,11 +20,11 @@ import {
   parseEnvText, putBackProfile, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
 } from "./profiles-core.js";
 import {
-  GONE_KEEP_DAYS, beforeRemoval, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem, enqueueItemFront,
+  GONE_KEEP_DAYS, LIMIT_GRACE_MS, beforeRemoval, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem, enqueueItemFront,
   extractTerminalStatus, finishInFlight, hasActiveRestartLock, hasQueuedCompact, holdQueueForRestart,
-  isLockActive, isWholeQueueStore, moveItem, moveQueue, normalizeQueueStore, observeTerminalStatus,
-  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, setPaused,
-  trackGoneTerminals,
+  isLockActive, isWholeQueueStore, isReadyFor, limitReset, moveItem, moveQueue, normalizeQueueStore, observeTerminalStatus,
+  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, setPaused, setWait,
+  stopAtLimit, trackGoneTerminals,
 } from "./queue-core.js";
 import {
   SH_COMPACT_STATE, compactOutcome, decideCompactAction, detectTerminalAgent, findCompactPreset,
@@ -37,6 +37,7 @@ import {
   evaluateWorktreeCleanup, mainCheckout, parseWorktreeInspectOutput, slugifyBranch,
 } from "./worktree-core.js";
 import { snapshot } from "./snapshot.js";
+import { limitKind, readLimits } from "./usage-limit.js";
 import { SH_WORKTREES, STEPS, WorktreeRuns, isWholeWorktreeStore, parseWorktrees, setupKey } from "./worktree-runs.js";
 import { losesMore, lossCount, lossList, worktreeLoss } from "./worktree-loss.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -82,6 +83,17 @@ async function cleanupLoss({ top, branch, headOid }, on) {
   loss.branchCommits = r.stdout.split("\n").filter(Boolean);
   return loss;
 }
+
+const LIMIT_EVERY_MS = 300000; // the reset can move
+const AGENT = { claude: "Claude", codex: "Codex" };
+
+/** "15:00", or "12月27日 11:00" on another day. */
+function clock(ms) {
+  const d = new Date(ms), hm = [d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, "0")).join(":");
+  return d.toDateString() === new Date().toDateString() ? hm : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+}
+
+const waitsIn = (entry) => entry.items.filter((x) => x.wait).map((x) => x.wait);
 
 const MANY = 4; // agents that get the same task at once
 
@@ -243,6 +255,7 @@ export default class AgentOrchestrator extends View {
       this.worktrees = new WorktreeRuns(this);
       this.compactSending = new Map();
       this.looking = new Set(); // terminals whose input box is being read for the queue
+      this.reading = new Set(); // terminals whose usage limit is being read
       this.saving = {}; // the last write of each file
       this.unread = new Set(); // files that are there and could not be read
       this.nextSave = {}; // the write of each file that has not begun
@@ -538,8 +551,47 @@ export default class AgentOrchestrator extends View {
     for (const addr of Object.keys(this.queueStore.byTerminal)) {
       const liveTerm = byAddr.get(addr) ?? null;
       observeTerminalStatus(this.queueStore, addr, liveTerm, now, restartLocks);
+      this.watchLimit(addr, liveTerm, now, cx);
       if (canDrainTerminal(this.queueStore, addr, liveTerm, now, undefined, restartLocks) && !this.looking.has(addr)) this.sendNextItem(addr, cx);
     }
+  }
+
+  /** Reads when the limit resets that prompts wait for: every five minutes, and once more when the time has come. */
+  watchLimit(addr, term, now, cx) {
+    const entry = this.queueStore.byTerminal[addr], waits = waitsIn(entry);
+    const due = ({ at, seen = 0 }) => now - seen >= LIMIT_EVERY_MS || at && seen < at + LIMIT_GRACE_MS && now >= at + LIMIT_GRACE_MS;
+    // A failed turn is no longer looked at by sendNextItem(), and is looked at here once.
+    if (waits.length ? !waits.some(due) : !entry.items.length || entry.paused || term?.status !== "error" || entry.askedTurn === term.turn) return;
+    if (this.reading.has(addr) || !limitKind(term)) return;
+    if (!waits.length) entry.askedTurn = term.turn;
+    this.reading.add(addr);
+    cx.spawn(async (cx) => {
+      let got = { windows: [] };
+      try { got = await readLimits(term); } catch {} // what was known so far counts
+      this.reading.delete(addr);
+      if (!waits.length) return this.offerWait(addr, term, got.stopped, cx);
+      await this.noteReset(waits, got.windows, now, cx);
+    });
+  }
+
+  /** All that wait get the same reset, also those further behind: by the time they are the next one, there is only the reset after that to read. */
+  async noteReset(waits, windows, now, cx) {
+    const before = JSON.stringify(waits.map((x) => x.at));
+    for (const wait of waits) Object.assign(wait, { at: limitReset(wait.at, windows, now), seen: now });
+    this.publishQueues();
+    cx.notify();
+    if (JSON.stringify(waits.map((x) => x.at)) !== before) await this.saveQueuesDisk();
+  }
+
+  /** Stops the queue when the session says that a limit cut it off, before the next prompt is lost too. Waiting is the person's choice. */
+  offerWait(addr, term, stopped, cx) {
+    const until = stopped && clock(stopped), agent = AGENT[limitKind(term)];
+    if (!stopAtLimit(this.queueStore, addr, stopped, `${agent} 额度已用完，${until} 恢复。点第一条的「等额度」，恢复后自动继续`)) return false;
+    notify({ title: `${agent} 额度已用完，${until} 恢复`, body: `${this.queueStore.byTerminal[addr].items.length} 条留着。在 Queue 点「等额度」，恢复后自动发`, level: "warning", timeout: 60000, action: { name: "pane.focus", args: { terminal: addr } } });
+    this.publishQueues();
+    cx.notify();
+    cx.spawn(async () => { await this.saveQueuesDisk(); });
+    return true;
   }
 
   /** The first prompt of a new agent waits in its queue until the agent is ready for it. */
@@ -554,9 +606,12 @@ export default class AgentOrchestrator extends View {
     this.looking.add(addr);
     cx.spawn(async (cx) => {
       try {
-        const why = await unsentText(addr, cx);
+        const term = (terminals() ?? []).find((t) => t.address === addr);
+        const kind = limitKind(term), waits = waitsIn(this.queueStore.byTerminal[addr]), now = Date.now();
+        const [why, { stopped, windows }] = await Promise.all([unsentText(addr, cx), kind === "claude" || kind && waits.length ? readLimits(term).catch(() => ({})) : {}]);
+        if (windows && waits.length) await this.noteReset(waits, windows, now, cx); // the one before it may have run into the next limit
         const entry = this.queueStore.byTerminal[addr];
-        if (!entry) return;
+        if (!entry || this.offerWait(addr, term, stopped, cx)) return;
         const waiting = why ? `${UNSENT[why]}，${why === "draft" ? "发出或清空" : "读到"}后会自动投递` : "";
         if (waiting && waiting !== entry.waiting) notify({ title: `Prompt Queue 等待中 · ${addr}`, body: waiting, level: "info", timeout: 4000 });
         entry.waiting = waiting;
@@ -596,7 +651,12 @@ export default class AgentOrchestrator extends View {
       return;
     }
     if (op.kind === "enqueue") {
-      if (enqueueItem(this.queueStore, op.terminal, op.text, Date.now(), op.created)) qDirty = true;
+      const item = enqueueItem(this.queueStore, op.terminal, op.text, Date.now(), op.created);
+      if (item) qDirty = true;
+      if (item && op.wait) item.wait = { at: null };
+    } else if (op.kind === "wait") {
+      if (setWait(this.queueStore, op.terminal, op.itemId, op.on)) qDirty = true;
+      else if (op.on && !this.queueStore.byTerminal[op.terminal]?.items.some((x) => x.id === op.itemId)) notify({ title: "来不及等了，这一条已经发出或移走", body: op.terminal, level: "warning" });
     } else if (op.kind === "remove") {
       if (removeItem(this.queueStore, op.terminal, op.itemId)) qDirty = true;
     } else if (op.kind === "move") {
@@ -869,13 +929,13 @@ export default class AgentOrchestrator extends View {
         const st = extractTerminalStatus(info);
         const isLive = info?.state === "live" || info?.state == null;
         // Status transitioned right before send (e.g. working/blocked/restarting): requeue WITHOUT pausing.
-        if (!isLive || (!now && st !== "idle" && st !== "done") || hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) return putBack("终端已退出或正在重启");
+        if (!isLive || (!now && !isReadyFor(item, info)) || hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) return putBack("终端已退出或正在重启");
         const there = (terminals() ?? []).find((t) => t.address === addr);
         if (!there) return putBack("终端已退出或正在重启");
         if (meant && there.created_ms && there.created_ms !== meant) throw new Error("这个终端已经不是排队时的那个");
         // WITHOUT --force, so hc rejects a blocked agent and respects draft_wait.
         const isCompact = isCompactCommandText(item.text);
-        const sendRes = await (isCompact ? this.sendCompact(addr, item.text, cx) : hcSendClean(addr, item.text, cx, now ? "working,idle,done,error,none" : undefined))
+        const sendRes = await (isCompact ? this.sendCompact(addr, item.text, cx) : hcSendClean(addr, item.text, cx, now ? "working,idle,done,error,none" : item.wait ? "idle,done,error,none" : undefined))
           .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e), cut: true }));
         // It was not sent and can wait. That also goes for one that was held up, because the person typed, and then cut off, if there is no new turn.
         // Sent into a running turn it starts none, so there nobody can tell.
@@ -1036,10 +1096,11 @@ export default class AgentOrchestrator extends View {
   enqueueFromInput(cx) {
     const text = this.inQueueText.value().trim();
     if (!text || !this.selectedTerminal) return;
-    this.sendOp({ kind: "enqueue", terminal: this.selectedTerminal, text });
+    const wait = this.waitNew && Boolean(limitKind((terminals() ?? []).find((t) => t.address === this.selectedTerminal)));
+    this.sendOp({ kind: "enqueue", terminal: this.selectedTerminal, text, wait });
     this.inQueueText.set_value?.("");
     this.error = null;
-    this.statusMsg = shared(SH_QSTATE)?.byTerminal?.[this.selectedTerminal]?.paused ? "已加入队列。队列暂停中，恢复后才会发送" : "已加入队列，将在终端 idle/done 稳定后自动发送";
+    this.statusMsg = shared(SH_QSTATE)?.byTerminal?.[this.selectedTerminal]?.paused ? "已加入队列。队列暂停中，恢复后才会发送" : wait ? "已加入队列，额度恢复后自动发送" : "已加入队列，将在终端 idle/done 稳定后自动发送";
     cx.notify();
   }
 
@@ -1556,8 +1617,10 @@ export default class AgentOrchestrator extends View {
       this.leavingEdit = true;
       cx.spawn(async (cx) => { await cx.sleep(0); this.leavingEdit = false; if (this.edit && !this.editedItem()) this.dropEdit(); cx.notify(); });
     }
+    const kind = limitKind(curTerm), held = qState.items[0]?.wait;
+    const until = ({ at, seen }) => at ? `等额度恢复：${clock(at)} 后自动发` : !kind ? "等额度恢复：Claude 或 Codex 回到这个终端后再读时间" : !seen ? "等额度恢复：正在读取时间…" : `等额度恢复：还不知道 ${AGENT[kind]} 什么时候恢复，读到后自动发`;
     const canSend = isAgentTerminal(curTerm) && st !== "blocked" && !qState.inFlight;
-    const statusLabel = qState.gone === "away" ? "终端不在线，机器连不上。指令都留着，回来后由你恢复队列" : qState.gone ? `终端已关闭，指令会保留 ${GONE_KEEP_DAYS} 天` : st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : !st ? "未检测到 Agent（检测到空闲的 Agent 后自动投递）" : waiting || "idle / done（就绪）";
+    const statusLabel = qState.gone === "away" ? "终端不在线，机器连不上。指令都留着，回来后由你恢复队列" : qState.gone ? `终端已关闭，指令会保留 ${GONE_KEEP_DAYS} 天` : st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : !st ? "未检测到 Agent（检测到空闲的 Agent 后自动投递）" : held && !qState.paused ? "第一条在等额度恢复" : st === "error" ? "error（上一轮出错，队列先不发。看一眼终端，再点「现在发送」）" : waiting || "idle / done（就绪）";
 
     return v_flex().flex_1().min_h(0).gap(9)
       .child(h_flex().items_center().justify_between()
@@ -1596,15 +1659,18 @@ export default class AgentOrchestrator extends View {
               .child(btn(`ao-qx-${it.id}`, "取消", t, (_e, cx) => this.leaveOpenForm(cx)))
               .child(btn(`ao-qs-${it.id}`, "保存", t, (_e, cx) => this.saveEdit(cx), { enabled: Boolean(this.inEdit.value().trim()), accent: true }))) : h_flex().flex_none().p(8).gap(6).items_center().rounded(6).bg(t.surface)
             .child(div().flex_none().w(20).text_size(11).text_color(t.dim).child(`#${idx + 1}`))
-            .child(div().flex_1().min_w(0).text_size(12).truncate().child(it.text))
+            .child(v_flex().flex_1().min_w(0).child(div().text_size(12).truncate().child(it.text))
+              .when(Boolean(it.wait), (e) => e.child(div().text_size(10.5).text_color(t.dim).truncate().child(until(it.wait)))))
             .child(btn(`ao-qu-${it.id}`, "↑", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: -1 }); cx.notify(); }, { enabled: idx > 0 }))
             .child(btn(`ao-qd-${it.id}`, "↓", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: 1 }); cx.notify(); }, { enabled: idx < qState.items.length - 1 }))
+            .when(Boolean(kind || it.wait), (e) => e.child(btn(`ao-qw-${it.id}`, it.wait ? "不等了" : "等额度", t, (_e, cx) => { this.sendOp({ kind: "wait", terminal: this.selectedTerminal, itemId: it.id, on: !it.wait }); cx.notify(); })))
             .child(btn(`ao-qe-${it.id}`, "编辑", t, (_e, cx) => this.leaveOpenForm(cx, () => this.startEdit(it)), { enabled: !this.edit }))
             .child(btn(`ao-qn-${it.id}`, "现在发送", t, (_e, cx) => { this.sendOp({ kind: "send-now", terminal: this.selectedTerminal, itemId: it.id, seen: qState.lastError }); cx.notify(); }, { enabled: canSend }))
             .child(btn(`ao-qr-${it.id}`, "删", t, (_e, cx) => this.removeQueued({ kind: "remove", itemId: it.id }, [it], idx, cx), { danger: true }))))))
         .child(scrollLane("ao-queue-scroll")))
       .child(frame(v_flex().flex_none(), "ao-f-inQueueText", this.inQueueText).child(Textarea.new(this.inQueueText).h(64).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input)))
-      .child(h_flex().justify_end().gap(6)
+      .child(h_flex().justify_end().items_center().gap(6)
+        .when(Boolean(kind), (e) => e.child(pill("ao-q-wait", this.waitNew ? "✓ 额度恢复后再发" : "□ 额度恢复后再发", t, Boolean(this.waitNew), (_e, cx) => { this.waitNew = !this.waitNew; cx.notify(); })))
         .child(btn("ao-q-enq", `＋ 加入排队 (${isWinPlatform(app()?.platform) ? "Ctrl+Enter" : "Cmd+Enter"})`, t, (_e, cx) => this.enqueueFromInput(cx), { enabled: Boolean(this.selectedTerminal && this.inQueueText.value().trim()), accent: true })));
   }
 

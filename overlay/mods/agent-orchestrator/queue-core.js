@@ -8,6 +8,7 @@ export const DEFAULT_SETTLE_MS = 800;
 export const DEFAULT_RESTART_HOLD_TTL_MS = 120000;
 export const GONE_SETTLE_MS = 5000;
 export const GONE_KEEP_DAYS = 30;
+export const LIMIT_GRACE_MS = 60000; // the clock here and the one that resets the limit are not the same
 
 export function createQueueStore() {
   return { v: 1, byTerminal: {} };
@@ -21,6 +22,7 @@ function normalizeQueueItem(it) {
     createdAt: Number(it.createdAt) || 0,
   };
   if (it.uncertainDispatch) out.uncertainDispatch = true;
+  if (it.wait) out.wait = { at: Number(it.wait.at) || null };
   return out;
 }
 
@@ -87,6 +89,7 @@ export function normalizeQueueStore(raw, now = Date.now()) {
         idleSince: null,
         lastError,
         title: typeof entry.title === "string" ? entry.title : "",
+        limited: typeof entry.limited === "string" ? entry.limited : "",
         created: Number(entry.created) || null,
         goneAt: Number(entry.goneAt) || null,
       };
@@ -135,6 +138,7 @@ const REPLACED = "这个终端已经不是排队时的那个，队列已暂停�
 function halt(entry, why) {
   entry.paused = true;
   entry.lastError = why;
+  entry.limited = "";
   if (entry.restartHold) entry.restartHold.prevPaused = true;
 }
 
@@ -201,6 +205,38 @@ export function editItem(store, addr, itemId, text) {
   return true;
 }
 
+/** Has an item, and with it all behind it, wait for the usage limit to reset, or not any longer. A queue that stopped because of the limit goes on. */
+export function setWait(store, addr, itemId, on) {
+  const entry = store.byTerminal[addr], item = entry?.items.find((x) => x.id === itemId);
+  if (!item || Boolean(item.wait) === on) return false;
+  if (on) item.wait = { at: null };
+  else delete item.wait;
+  if (on && entry.lastError && entry.limited === entry.lastError) setPaused(store, addr, false); // not when it stopped again for something else
+  return true;
+}
+
+/** Stops a queue whose agent said that a limit cut it off until `resets`: whatever is sent now is lost. Once for each reset. */
+export function stopAtLimit(store, addr, resets, why, now = Date.now()) {
+  const entry = store.byTerminal[addr];
+  if (!entry?.items.length || entry.paused || entry.inFlight || entry.items[0].wait || !(resets > now) || entry.toldLimit === resets) return false;
+  halt(entry, why);
+  Object.assign(entry, { limited: why, toldLimit: resets });
+  return true;
+}
+
+/**
+ * When the limit resets that an item waits for, null while nobody knows. `at`: what was known so far. `windows`: a new reading.
+ * A window that is used up counts, and of several the last. Else it stays: the next window begins at once, and would put it off for ever.
+ * When the last that is known is a limit that has reset meanwhile, that is the one, and the wait is over.
+ */
+export function limitReset(at, windows, now) {
+  const full = windows.filter((w) => w.pct >= 100).map((w) => w.resets), last = Math.max(...full);
+  return last > now ? last : at ?? (full.length ? last : windows.find((w) => w.resets > now)?.resets ?? null);
+}
+
+/** An item goes when its reset has come and a later look (`seen`) found no other limit in the way. */
+const waitsForLimit = ({ wait }) => Boolean(wait) && !(wait.at && wait.seen >= wait.at + LIMIT_GRACE_MS);
+
 export function moveItem(store, addr, itemId, delta) {
   const entry = store.byTerminal[addr];
   if (!entry) return false;
@@ -240,6 +276,7 @@ export function putBackItems(store, addr, items, at, was) {
 export function moveQueue(store, from, to) {
   const items = store.byTerminal[from]?.items;
   if (!items?.length || !to || from === to || store.byTerminal[from].inFlight) return false;
+  for (const x of items) if (x.wait) x.wait = { at: null }; // it may be another account
   ensureEntry(store, to).items.push(...items);
   delete store.byTerminal[from];
   return true;
@@ -254,6 +291,7 @@ export function setPaused(store, addr, paused, now = Date.now()) {
     return false;
   }
   entry.paused = Boolean(paused);
+  if (paused) entry.limited = ""; // now it is the person who stopped it
   if (!entry.paused) {
     // Clearing uncertain flag only once user explicitly chooses to resume.
     for (const it of entry.items) delete it.uncertainDispatch;
@@ -359,6 +397,11 @@ export function isTerminalReady(liveTerminal) {
   return st === "idle" || st === "done";
 }
 
+/** What waited for a limit also goes to an agent whose last turn failed: the limit is what it failed at. */
+export function isReadyFor(item, liveTerminal) {
+  return isTerminalReady(liveTerminal) || Boolean(item?.wait) && liveTerminal?.state === "live" && extractTerminalStatus(liveTerminal) === "error";
+}
+
 // Observe current live terminal status; resets idleSince on any non-ready state (working/blocked/exited/held).
 export function observeTerminalStatus(store, addr, liveTerminal, now = Date.now(), restartLocks = null) {
   const entry = store.byTerminal[addr];
@@ -370,7 +413,7 @@ export function observeTerminalStatus(store, addr, liveTerminal, now = Date.now(
   }
   const st = liveTerminal ? extractTerminalStatus(liveTerminal) : "missing";
   entry.lastStatus = st;
-  if (isTerminalReady(liveTerminal)) {
+  if (isReadyFor(entry.items[0], liveTerminal)) {
     if (entry.idleSince == null) entry.idleSince = now;
   } else {
     entry.idleSince = null;
@@ -384,7 +427,8 @@ export function canDrainTerminal(store, addr, liveTerminal, now = Date.now(), se
   if (entry.paused || entry.inFlight || entry.items.length === 0) return false;
   if (entry.editing === entry.items[0].id) return false; // the person is changing it
   if (isLockActive(entry.restartHold, now) || hasActiveRestartLock(restartLocks, addr, now)) return false;
-  if (!isTerminalReady(liveTerminal)) return false;
+  if (waitsForLimit(entry.items[0])) return false;
+  if (!isReadyFor(entry.items[0], liveTerminal)) return false;
   if (entry.idleSince == null) return false;
   return (now - entry.idleSince) >= settleMs;
 }

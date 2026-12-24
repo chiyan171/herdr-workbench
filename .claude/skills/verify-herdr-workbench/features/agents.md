@@ -5,6 +5,7 @@ Small tools around running agents: prompts that wait until an agent is free, sav
 ## Sub-features
 
 - `agent-queue` holds prompts per terminal and sends them in order when the agent is idle. One can be changed in its place, or sent into the turn that is running.
+- `agent-queue-limit` holds a prompt of Claude or Codex, and all behind it, until the usage limit resets.
 - `agent-profiles` starts an agent with saved arguments and environment.
 - `agent-handoff` packs the terminal's text and the Git state for another agent.
 - `agent-worktree` makes a worktree of a branch or a pull request, its space, runs the repository's setup command there, and starts an agent when it has succeeded.
@@ -48,6 +49,8 @@ Preconditions:
 - **Hide names.** `node $V do hide-names.toggle`, `node $V see "puffin"`. The space `demo` reads `puffin` in the sidebar. The same command shows the names again.
 
 - **A disk that takes nothing.** `chmod 500` the folder of `$Q`, add to the queue with the stub at `work 60`. A message says that the queue was not saved, and the dialog keeps the line in red. `chmod 700`: within 7 s the line is gone and `$Q` has the item.
+- **Wait for the usage limit.** `node $V agent`, `node $V type "limit 100"`, `node $V key enter`: the stub ends the turn as Claude Code does at a limit, and writes the reset into its session file. In the queue dialog click `额度恢复后再发` and add a prompt, click it again and add another. The first row says `等额度恢复：HH:MM 后自动发`. `node $V restart` in between changes nothing. `$L` shows the first about 60 s after the reset, once, and then the other.
+- **Stopped at the limit.** Queue `work 6`, `limit 60` and two more. After `limit 60` nothing more goes out; the queue is paused in red with the time, and a message says it. `等额度` on the first row lifts that, and both go out after the reset. The same with an agent on `box`: its own files are read there.
 - **Races and restarts, without a window.** `FUZZ_CASES=20000 node --test tests/agent-orchestrator-fuzz.property.test.mjs` runs the real controller against a clock, a disk, agents, git and Herdr that are slow, fail and close. A failure prints its seed and the shortest list of actions. `FUZZ_SEED=<seed>` runs that one again and prints every request, send and queue.
 
 ## Gotchas

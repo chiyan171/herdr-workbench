@@ -15,7 +15,8 @@
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { readTextFile, exec, home, appHome, theme, settings, layout, run, checking, agents, shared, setShared, window as app } from "herdr";
-import { fromCache, codexLast, codexPick, sampledCodexWeek, widgetRows, widgetForecast, levelColor } from "./limits.js";
+import { codexPick, sampledCodexWeek, widgetRows, widgetForecast, levelColor } from "./limits.js";
+import { CODEX_READ, codexLast, fromCache } from "./limit-read.js";
 import { WEEK_MS } from "./pace.js";
 import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
 
@@ -28,17 +29,6 @@ const CODEX_SESSIONS = () => `${home()}/.codex/sessions`;
 const DASHBOARD_LIMITS = "agent-usage.limits";
 const TICK = 60_000;
 const CODEX_EVERY = 5 * 60_000;
-// The newest Codex session file of the last two day folders (<year>/<month>/<day>), and the last
-// lines of its tail with a reading (codexLast picks the newest that is no copy). The folder is the
-// script's argument, never part of its text.
-const CODEX_READ = `cd "$1" 2>/dev/null || exit 0
-set --
-for d in $(ls -d [0-9]*/[0-9]*/[0-9]* 2>/dev/null | sort | tail -n 2); do
-  for f in "$d"/*.jsonl; do [ -f "$f" ] && set -- "$@" "$f"; done
-done
-[ $# -gt 0 ] || exit 0
-f=$(ls -1t "$@" | head -n 1)
-tail -c 524288 "$f" | grep '"rate_limits":{' | tail -n 8`;
 const MONO = () => settings()?.font_family ?? "JetBrains Mono";
 // The agents' own icons, in full color, from the app's home.
 export const ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg" };

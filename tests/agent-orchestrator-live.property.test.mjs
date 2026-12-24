@@ -1163,3 +1163,156 @@ test("Handoff and compact: only an agent gets the text, also one that reports no
   await until(() => W.notes.length, "compact refused");
   assert.deepEqual([person().got, W.notes[0].level], [[], "warning"], JSON.stringify(W.notes));
 });
+
+/** Claude in t1 with a session file, and Codex's files, in a home of their own. `skew` moves the clock of the mod. */
+async function limits(t) {
+  const { readLimits } = await import("../overlay/mods/agent-orchestrator/usage-limit.js");
+  const claude = path.join(homeDir, ".claude"), id = "0f8fad5b-d9cb-469f-a165-70867728950e", session = path.join(claude, "projects/-it-s here", `${id}.jsonl`);
+  const cache = path.join(claude, "statusline/.usage-cache.json"), codex = path.join(homeDir, ".codex/sessions/2026/12/24/a.jsonl");
+  const put = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+  put(path.join(claude, "sessions/4242.json"), JSON.stringify({ pid: 4242, sessionId: id, cwd: "/x" }));
+  const now = Date.now, clock = { skew: 0 };
+  Date.now = () => now() + clock.skew;
+  t.after(() => { Date.now = now; for (const d of [claude, path.join(homeDir, ".codex")]) fs.rmSync(d, { recursive: true, force: true }); });
+  const term = (key = "claude") => ({ address: "t1", title: "Claude", state: "live", status: person().status, turn: person().turn, program: { agent: true, key }, foreground: { pid: 4242 } });
+  W.terminals = () => [term()];
+  const line = (o) => `${JSON.stringify(o)}\n`, sec = (ms) => Math.round((now() + ms) / 1000);
+  return {
+    clock, put, cache, codex, term, sec, line,
+    read: (key) => readLimits(term(key)),
+    // As Claude Code 2.1 writes it.
+    stop: (ms) => put(session, line({ type: "assistant", message: { content: [{ type: "text", text: "work" }] } }) + line({ parentUuid: null, type: "assistant", error: "rate_limit", isApiErrorMessage: true, quotaLimits: { status: "rejected", rateLimitType: "five_hour", resetsAt: sec(ms) }, message: { content: [{ type: "text", text: "You've hit your 5-hour limit · resets 7:40pm" }] } }) + line({ type: "system", subtype: "x" })),
+    goOn: () => fs.appendFileSync(session, line({ type: "assistant", message: { content: [{ type: "text", text: 'about "quotaLimits"' }] } })),
+  };
+}
+const HOUR = 3600000;
+
+for (const shell of ["sh", "PowerShell"]) test(`Usage limit: what ${shell} reads of Claude's and Codex's files`, { skip: shell === "sh" ? POSIX.skip : !PWSH && "no pwsh here" }, async (t) => {
+  const l = await limits(t), { exec } = W;
+  if (shell !== "sh") {
+    W.platform = "windows";
+    W.exec = (cmd, args, opts) => { assert.equal(cmd, "powershell.exe"); return new Promise((done) => execFile("pwsh", args, { env: { ...process.env, HOME: homeDir } }, (e, stdout) => done({ code: e?.code ?? 0, stdout, stderr: "" }))); };
+  }
+  assert.deepEqual(await l.read(), { stopped: null, windows: [] }, "no session file yet");
+  l.stop(2 * HOUR);
+  const until = l.sec(2 * HOUR) * 1000, got = await l.read();
+  assert.ok(Math.abs(got.stopped - until) <= 1000);
+  assert.deepEqual(got.windows, [{ pct: 100, resets: got.stopped }]);
+  l.goOn();
+  assert.deepEqual(await l.read(), { stopped: null, windows: [] }, "it went on since");
+  l.put(l.cache, JSON.stringify({ fiveHour: 100, fiveHourResets: until, sevenDay: 41, sevenDayResets: new Date(until + 48 * HOUR).toISOString() }));
+  assert.deepEqual((await l.read()).windows.map((w) => [w.pct, w.resets]), [[100, until], [41, until + 48 * HOUR]]);
+  l.put(l.cache, "{ half");
+  assert.deepEqual((await l.read()).windows, []);
+  // Another account's folder: Claude has left no note about this process here.
+  l.stop(HOUR); l.put(l.cache, JSON.stringify({ fiveHour: 100, fiveHourResets: until, sevenDay: 1, sevenDayResets: until }));
+  fs.rmSync(path.join(homeDir, ".claude/sessions/4242.json"));
+  assert.deepEqual(await l.read(), { stopped: null, windows: [] });
+  // Codex: the newest file, and not a model's own limit.
+  const codex = (pct, extra) => l.line({ timestamp: new Date(Date.now() - 1000).toISOString(), type: "event_msg", payload: { type: "token_count", rate_limits: { primary: { used_percent: pct, window_minutes: 300, resets_at: until / 1000 }, secondary: { used_percent: 12, window_minutes: 10080, resets_at: until / 1000 + 9000 }, ...extra } } });
+  assert.deepEqual((await l.read("codex")).windows, []);
+  l.put(l.codex, codex(100) + l.line({ type: "x" }));
+  assert.deepEqual((await l.read("codex")).windows.map((w) => [w.pct, w.resets]), [[100, until], [12, until + 9000000]]);
+  assert.deepEqual((await l.read("gemini")).windows, []);
+  W.exec = exec;
+});
+
+test("Usage limit: a prompt that waits goes out once, after the reset, also to an agent whose last turn failed at the limit", POSIX, async (t) => {
+  const l = await limits(t), view = open(), dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+  l.stop(HOUR); person({ status: "error" });
+  drawn(dialog).click("ao-q-wait");
+  dialog.inQueueText.set_value("go on"); dialog.enqueueFromInput(cx);
+  dialog.inQueueText.set_value("and then"); drawn(dialog).click("ao-q-wait"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.items[0]?.wait?.at, "the time is read");
+  assert.match(drawn(dialog).text, /等额度恢复：.*\d\d:\d\d 后自动发/);
+  l.clock.skew = HOUR + 30000;
+  await new Promise((r) => setTimeout(r, 600));
+  assert.deepEqual(person().got, [], "not in the minute after it: clocks differ");
+  l.clock.skew = HOUR + 62000;
+  await until(() => person().got.length, "it goes");
+  assert.deepEqual(person().got, ["go on"]);
+  assert.deepEqual(queued().items.map((x) => x.text), ["and then"]);
+  await new Promise((r) => setTimeout(r, 600));
+  assert.deepEqual(person().got, ["go on"], "once, and the one behind it waits for the agent");
+  person({ status: "idle" });
+  await until(() => person().got.length === 2, "the next one follows");
+  view.close();
+});
+
+test("Usage limit: the reset can move, be unknown, or pass while the app is closed", POSIX, async (t) => {
+  const l = await limits(t);
+  let view = open();
+  const dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+  // Unknown: it stays, says so, and goes on when there is a time.
+  dialog.waitNew = true; dialog.inQueueText.set_value("later"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.items[0]?.wait?.seen, "looked");
+  assert.match(drawn(dialog).text, /还不知道 Claude 什么时候恢复/);
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.deepEqual(person().got, []);
+  l.put(l.cache, JSON.stringify({ fiveHour: 100, fiveHourResets: Date.now() + HOUR, sevenDay: 50, sevenDayResets: Date.now() + 90 * HOUR }));
+  l.clock.skew = 301000;
+  await until(() => queued().items[0].wait.at, "found at the next look");
+  // By then the week is used up too.
+  l.put(l.cache, JSON.stringify({ fiveHour: 3, fiveHourResets: Date.now() + 6 * HOUR, sevenDay: 100, sevenDayResets: Date.now() + 90 * HOUR }));
+  const first = queued().items[0].wait.at;
+  l.clock.skew = HOUR + 90000;
+  await until(() => queued().items[0].wait.at > first + 80 * HOUR, "it has moved");
+  assert.deepEqual(person().got, []);
+  await until(() => JSON.parse(fs.readFileSync(path.join(W.appHome, "data/agent-orchestrator/queues.json"), "utf8")).byTerminal.t1.items[0].wait.at > first, "on the disk");
+  // Closed, and started again long after.
+  for (const timer of W.timers.splice(0)) clearInterval(timer);
+  view.close();
+  W.shared = {}; l.clock.skew = 100 * HOUR;
+  view = open();
+  await until(() => person().got.length, "it goes at the next start");
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.deepEqual(person().got, ["later"]);
+});
+
+test("Usage limit: a queue stops before it loses the next prompt to the limit, and one click has it go on after the reset", POSIX, async (t) => {
+  const l = await limits(t);
+  open();
+  const dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+  l.stop(HOUR);
+  for (const text of ["one", "two"]) { dialog.inQueueText.set_value(text); dialog.enqueueFromInput(cx); }
+  await until(() => queued()?.paused, "it stops");
+  assert.deepEqual([person().got, queued().items.length, W.notes.filter((n) => /额度已用完/.test(n.title)).length], [[], 2, 1]);
+  assert.match(queued().lastError, /Claude 额度已用完，.*恢复/);
+  const [one] = queued().items;
+  drawn(dialog).click(`ao-qw-${one.id}`);
+  await until(() => !queued().paused && queued().items[0].wait?.at, "it waits");
+  l.clock.skew = HOUR + 62000;
+  await until(() => person().got.length === 2, "both go");
+  assert.deepEqual(person().got, ["one", "two"]);
+
+  // The person knows better: resumed, it is not stopped again for the same reset. In `error` it is asked once, and nothing is sent.
+  l.stop(3 * HOUR);
+  dialog.inQueueText.set_value("three"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.paused, "it stops again");
+  drawn(dialog).click("ao-q-pause");
+  await until(() => person().got.length === 3, "sent all the same");
+  l.stop(4 * HOUR); person({ status: "error", turn: 9 });
+  dialog.inQueueText.set_value("four"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.paused, "also when the turn failed");
+  // Back at the queue only after the reset: that limit is over, and nothing waits for the next one.
+  drawn(dialog).click("ao-q-clear"); await until(() => !queued()?.items.length, "cleared");
+  drawn(dialog).click("ao-q-pause"); await until(() => !queued()?.paused, "resumed");
+  person({ status: "idle" }); l.stop(5 * HOUR);
+  l.put(l.cache, JSON.stringify({ fiveHour: 100, fiveHourResets: l.sec(5 * HOUR) * 1000, sevenDay: 1, sevenDayResets: Date.now() + 90 * HOUR }));
+  dialog.inQueueText.set_value("five"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.paused, "it stops at the next limit");
+  l.clock.skew = 6 * HOUR;
+  l.put(l.cache, JSON.stringify({ fiveHour: 2, fiveHourResets: Date.now() + 4 * HOUR, sevenDay: 1, sevenDayResets: Date.now() + 90 * HOUR }));
+  drawn(dialog).click(`ao-qw-${queued().items[0].id}`);
+  await until(() => person().got.at(-1) === "five", "it goes at once");
+  l.stop(9 * HOUR); person({ status: "error", turn: 30 });
+  dialog.inQueueText.set_value("six"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.paused, "and stops at the one after");
+  // Stopped for something else since: the click does not lift that.
+  const at = W.shared["agent-orchestrator.queues-state"].byTerminal.t1;
+  assert.equal(at.limited, at.lastError);
+  at.lastError = "something else";
+  drawn(dialog).click(`ao-qw-${at.items[0].id}`);
+  await until(() => queued().items[0].wait, "marked");
+  assert.equal(queued().paused, true);
+});

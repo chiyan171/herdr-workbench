@@ -11,8 +11,9 @@ import { mulberry32 } from "./fuzz-rng.mjs";
 
 // Seeds that once failed. They give the same run as long as script() and World take their random numbers in the same order.
 const REPLAY = [8, 18, 20, 41, 53, 63, 75, 99, 109, 132, 141, 179, 181, 244, 389, 391, 418, 440, 482, 696, 1047, 1056, 1258, 1446, 1478, 1684, 1747, 2073, 2548, 3819, 4619, 4983, 5369, 7549, 7775, 9858,
-  15173, 17907, 18921, 19833, 25428, 32758, 37474, 40105, 42032, 53940, 54542, 55874, 62901, 63225, 76389, 89853, 97446, 126141, 136283, 165641, 190120, 242665, 441312];
-const CASES = Number(process.env.FUZZ_CASES || 300), FROM = Number(process.env.FUZZ_FROM || 1);
+  15173, 17907, 18921, 19833, 25428, 32758, 37474, 40105, 42032, 53940, 54542, 55874, 62901, 63225, 76389, 89853, 97446, 126141, 136283, 165641, 190120, 242665, 441312, 1000027, 1000104, 1000172, 1000290, 1000590, 1001188, 1001484, 1001844, 1002030, 1005408, 1007554, 1028437, 1065227, 1085395];
+const CASES = Number(process.env.FUZZ_CASES || 300), FROM = Number(process.env.FUZZ_FROM || 1_000_001);
+const LIMITS = 1_000_000; // runs with a seed above it have usage limits too; those below stay as they were
 
 const G = globalThis.__aoFuzz = { w: null };
 globalThis[Symbol.for("herdr.nodeBin.v1")] = "node";
@@ -55,13 +56,15 @@ class World {
     this.disk = new Map(); this.shared = {}; this.notes = []; this.crashes = [];
     this.slow = this.rng() < 0.3; this.full = false; this.faults = true;
     this.machines = [{ name: null, layout: "ready" }, { name: "box", layout: "ready" }];
+    this.limits = seed > LIMITS; this.pids = 0;
     this.terms = new Map(ADDRS.map((a) => [a, this.agent()]));
     this.texts = 0; this.items = new Map(); // what became of each prompt, by the #n# in its text
     this.paused = new Map(); this.pausedAt = new Map(); this.wasPaused = new Set(); this.holds = []; this.undo = null;
     this.spaces = []; this.trees = new Map(); this.runs = new Map(); this.config = new Map(); this.made = 0; this.starts = {};
   }
-  agent() { return { created: this.now, state: "live", status: "idle", draft: "", shell: false, turn: 1, got: [] }; }
-  terminals() { return [...this.terms].filter(([a]) => this.layout(a) === "ready").map(([address, t]) => ({ address, title: address, created_ms: t.created, state: t.state, status: t.shell ? "" : t.status, pid: 1, foreground: { pid: t.busy ? 2 : 1 }, program: { agent: !t.shell, shell: t.shell } })); }
+  // `stop`: until when a limit cuts its turns off. `says`: until when its session file says so, since `saidAt`. `mute`: until when nothing can be read.
+  agent() { return { created: this.now, state: "live", status: "idle", draft: "", shell: false, turn: 1, got: [], pid: 10 * ++this.pids, stop: 0, says: 0, saidAt: 0, mute: 0 }; }
+  terminals() { return [...this.terms].filter(([a]) => this.layout(a) === "ready").map(([address, t]) => ({ address, title: address, created_ms: t.created, state: t.state, status: t.shell ? "" : t.status, turn: t.turn, pid: t.pid, foreground: { pid: t.busy ? t.pid + 1 : t.pid }, program: { agent: !t.shell, shell: t.shell, ...(this.limits && !t.shell && { key: "claude" }) } })); }
   layout(a) { return this.machines.find((m) => m.name === (a.includes("/") ? a.slice(0, a.lastIndexOf("/")) : null))?.layout; }
 
   // ---- time
@@ -117,6 +120,12 @@ class World {
     const quick = 5 + this.rng() * 40, slow = this.faults && this.rng() < 0.05 ? 3000 * this.rng() : 0;
     if (args.some((a) => String(a).endsWith("agent-send.mjs"))) return this.send(args.slice(3), quick + slow);
     if (cmd === "git") return this.later(quick + slow, () => this.git(args));
+    if (args[2] === "limits") return this.later(quick + slow, () => {
+      const t = [...this.terms.values()].find((x) => x.pid === Number(args[3]));
+      if (!t || t.mute > this.now) { if (t && this.rng() < 0.5) throw new Error("took longer than 15 s"); return { code: 0, stdout: "", stderr: "" }; }
+      const quota = t.says ? JSON.stringify({ type: "assistant", quotaLimits: { status: "rejected", resetsAt: Math.ceil(t.says / 1000) } }) : "", cut = t.stop > this.now;
+      return { code: 0, stdout: `${quota}\n${t.known ? JSON.stringify({ fiveHour: cut ? 100 : 20, fiveHourResets: cut ? t.stop : this.now + 90000, sevenDay: 30, sevenDayResets: this.now + 9e8 }) : ""}`, stderr: "" };
+    });
     if (cmd === "herdr-app") return this.herdr(args[1], JSON.parse(args[2]), quick + slow);
     return this.later(quick + slow, () => {
       const read = args.includes("read") || args.some((a) => String(a).endsWith("typed-screen.mjs")), addr = args.find((a) => this.terms.has(a)), t = this.terms.get(addr);
@@ -136,6 +145,13 @@ class World {
       must(byHand || !(this.paused.get(addr) < claimed), `${item.id} is sent by itself from a queue the person has paused`);
       must(byHand || !item.created || item.asked > item.moved || this.terms.get(addr)?.created === item.created, `${item.id} is sent to another terminal than it was queued for`);
     }
+    const to = this.terms.get(addr), flight = held?.inFlightItem;
+    if (item && this.limits && !item.now) {
+      const waits = item.wait && item.waitAt < claimed - 1000; // a click that comes too late is said, see main.js
+      must(!waits || flight?.wait?.at + 60000 <= this.now, `${item.id} waits for the limit, and is sent although it has not reset (${JSON.stringify(flight?.wait)})`);
+      must(!waits || !(to?.stop > this.now) || !(to.known || to.says === to.stop) || to.cutAt > flight.wait.seen || to.mute > flight.wait.seen, `${item.id} waits for the limit, and is sent although a look would have shown another one`);
+      must(item.wait || !(to?.says > this.now) || to.saidAt > claimed - 20000 || to.mute > claimed - 20000 || held.toldLimit === Math.ceil(to.says / 1000) * 1000, `${item.id} is sent into a limit that the session's file names`);
+    }
     const roll = this.faults ? this.rng() : 1;
     if (item) item.out = true;
     return this.later(ms + (roll < 0.1 ? 50000 : 300), () => {
@@ -149,7 +165,12 @@ class World {
       return { code: 0, stdout: '{"started":true}', stderr: "" };
     });
   }
-  turn(t) { t.status = "working"; t.turn++; const n = t.turn; this.at(500 + this.rng() * 8000, () => { if (t.turn === n && t.status === "working") t.status = "idle"; }); }
+  turn(t) {
+    t.status = "working"; t.turn++; const n = t.turn;
+    if (t.stop > this.now) return this.at(300, () => { if (t.turn === n) Object.assign(t, { status: t.quiet ? "idle" : "error", says: t.stop, saidAt: this.now }); });
+    if (this.limits) this.at(200, () => { if (t.turn === n) t.says = 0; });
+    this.at(500 + this.rng() * 8000, () => { if (t.turn === n && t.status === "working") t.status = "idle"; });
+  }
   git(args) {
     const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" }), no = (stderr = "fatal") => ({ code: 1, stdout: "", stderr }), after_ = (x) => args[args.indexOf(x) + 1];
     if (this.faults && this.rng() < 0.03) return no("fatal: the disk is busy");
@@ -195,13 +216,15 @@ class World {
   act({ kind, a, b, c, at }) {
     const addr = at ?? ADDRS[Math.floor(a * ADDRS.length)], t = this.terms.get(addr), q = this.store()[addr], shown = q?.items ?? [], item = shown[Math.floor(b * shown.length)];
     const known = (x) => this.items.get(token(x?.text ?? "")), fresh = this.fresh(addr);
-    const asked = (xs, now = false) => [...xs.map(known), ...(now ? [] : fresh)].filter(Boolean).forEach((x) => Object.assign(x, { asked: this.now, now, moved: Math.min(x.moved, this.now - 1) }));
+    const asked = (xs, now = false) => [...xs.map(known), ...(now ? [] : fresh)].filter(Boolean).forEach((x) => Object.assign(x, { now: now || Boolean(x.now) && this.now - x.asked < 1000, asked: this.now, moved: Math.min(x.moved, this.now - 1) }));
     const send = (op) => { this.op(op); if (c < 0.15) this.op({ ...op }); }; // a double click, or the same request a second time
     switch (kind) {
       case "add": {
         const id = `#${++this.texts}#`;
         this.items.set(id, { id, state: "new", created: t?.created, asked: 0, moved: 0 });
-        return this.op({ kind: "enqueue", terminal: addr, text: `${c < 0.2 ? "- " : ""}do ${id}`, created: t?.created });
+        const wait = this.limits && b < 0.2;
+        if (wait) Object.assign(this.items.get(id), { wait: true, waitAt: 0 });
+        return this.op({ kind: "enqueue", terminal: addr, text: `${c < 0.2 ? "- " : ""}do ${id}`, created: t?.created, wait });
       }
       case "remove": if (item) { this.undo = { terminal: addr, items: [item], at: shown.indexOf(item), was: beforeRemoval(q) }; const k = known(item); if (k) k.state = "removed"; send({ kind: "remove", terminal: addr, itemId: item.id }); } return;
       case "clear": if (shown.length) {
@@ -209,12 +232,12 @@ class World {
         for (const x of shown.map(known)) if (x) x.state = "removed";
         send({ kind: "clear", terminal: addr, ids: shown.map((x) => x.id) });
       } return;
-      case "undo": if (this.undo) { const u = this.undo; this.undo = null; for (const x of u.items.map(known)) if (x) x.state = "back"; if (u.was.paused && !u.was.lastError && !this.store()[u.terminal] && !this.fresh(u.terminal).length) this.pause(u.terminal); send({ kind: "put-back", ...u }); } return;
+      case "undo": if (this.undo) { const u = this.undo; this.undo = null; for (const x of u.items.map(known)) if (x) x.state = "back"; for (const x of u.items) if (known(x)) known(x).wait &&= Boolean(x.wait); if (u.was.paused && !u.was.lastError && !this.store()[u.terminal] && !this.fresh(u.terminal).length) this.pause(u.terminal); send({ kind: "put-back", ...u }); } return;
       case "edit": if (item) send({ kind: "edit", terminal: addr, itemId: item.id, text: `${item.text} v${Math.floor(c * 9)}` }); return;
       case "editing": if (item) { this.op({ kind: "editing", terminal: addr, itemId: item.id }); this.at(b * 9000, () => this.op({ kind: "editing", terminal: addr, itemId: null })); } return;
       case "move": if (item) send({ kind: "move", terminal: addr, itemId: item.id, delta: b < 0.5 ? -1 : 1 }); return;
       case "pause": this.pause(addr); return send({ kind: "pause", terminal: addr, paused: true });
-      case "resume": if (!q?.paused) return; this.paused.delete(addr); asked([...shown, q?.inFlightItem]); return send({ kind: "pause", terminal: addr, paused: false, seen: q.lastError });
+      case "resume": if (!q?.paused) return; this.paused.delete(addr); asked(shown); asked([q.inFlightItem], known(q.inFlightItem ?? {})?.now); return send({ kind: "pause", terminal: addr, paused: false, seen: q.lastError });
       case "sendNow": if (item) { asked([item], true); send({ kind: "send-now", terminal: addr, itemId: item.id, seen: q.lastError }); } return;
       case "give": { const to = ADDRS[Math.floor(b * ADDRS.length)]; if (shown.length && to !== addr) { asked([...shown, q.inFlightItem]); this.paused.delete(addr); send({ kind: "move-queue", terminal: addr, to, seen: q.lastError }); } return; }
       case "compact": return send({ kind: "compact", terminal: addr, preset: "default" });
@@ -241,6 +264,13 @@ class World {
         return this.at(b < 0.8 ? b * 20000 : 100000 + b * 60000, release);
       }
       case "replay": { const h = this.holds.findLast((x) => x.over); if (h) this.op({ kind: "restart-release", terminal: h.addr, token: h.tok, sameSession: b < 0.7, newTerminal: null }); return; }
+      case "wait": if (item) { const k = known(item), on = !item.wait; if (k) { Object.assign(k, { wait: on, waitAt: this.now }); this.clicked = { ...this.clicked, [addr]: k }; } send({ kind: "wait", terminal: addr, itemId: item.id, on }); } return;
+      case "limit": if (t && !t.shell) { // the agent is cut off, for longer than its file says when the week is used up too
+        const ms = 20000 + b * 240000;
+        Object.assign(t, { stop: this.now + ms, cutAt: this.now, quiet: c < 0.4, known: c < 0.7, mute: c > 0.85 ? this.now + b * 400000 : Math.min(t.mute, this.now) });
+        if (c > 0.3 && c < 0.5) this.at(ms, () => { if (this.faults && t.stop <= this.now) Object.assign(t, { stop: this.now + ms, cutAt: this.now }); });
+        if (a < 0.7) this.turn(t);
+      } return;
       case "work": if (t && !t.shell && t.status !== "working") this.turn(t); return;
       case "ask": if (t && !t.shell) { t.status = "blocked"; t.turn++; this.at(2000 + b * 9000, () => { if (t.status === "blocked") t.status = "idle"; }); } return;
       case "type": if (t) { t.draft = "half a thought"; this.at(b * 20000, () => { t.draft = ""; }); } return;
@@ -253,10 +283,13 @@ class World {
         this.gen++;
         for (const x of this.items.values()) if (x.state !== "removed" && !x.got && !this.holdsText(this.onDisk(), x.id) && !(kind === "reload" && this.shared[QOP]?.some((o) => o.kind === "enqueue" && o.text.includes(x.id)))) x.state = "never";
         for (const x of this.items.values()) if (x.out) Object.assign(x, { out: false, uncertain: this.now });
+        const kept = Object.values(this.onDisk()).flatMap((e) => [...e.items, e.inFlightItem].filter(Boolean));
+        for (const x of kept) if (known(x)) known(x).wait = Boolean(x.wait);
+        if (kind === "reload") for (const o of this.shared[QOP] ?? []) if (o.kind === "wait") { const x = kept.find((y) => y.id === o.itemId); if (x && known(x)) known(x).wait = o.on; }
         if (kind === "crash") this.shared = {};
         // The last clicks go with the app. A disk that takes nothing is a different matter, see check().
         this.paused.clear();
-        for (const a of this.wasPaused) if (this.onDisk()[a]?.restartHold?.prevPaused ?? this.onDisk()[a]?.paused) this.pause(a);
+        for (const a of this.wasPaused) if (this.onDisk()[a]?.restartHold?.prevPaused ?? this.onDisk()[a]?.paused) if (!this.onDisk()[a].limited) this.pause(a);
         if (kind === "reload") for (const o of this.shared[QOP] ?? []) {
           if (o.kind === "pause" && o.paused) this.pause(o.terminal);
           else if (o.kind === "pause" || o.kind === "move-queue") this.paused.delete(o.terminal);
@@ -308,6 +341,10 @@ class World {
     if (this.broken) throw this.broken;
     if (this.log) { const now = JSON.stringify(this.store()); if (now !== this.logged) this.say("queues", this.logged = now); }
     if (this.crashes.length) throw new Broken(`an error nobody catches: ${this.crashes[0].stack?.split("\n").slice(0, 3).join(" | ")}`);
+    for (this.heard = Math.min(this.heard ?? 0, this.notes.length); this.heard < this.notes.length; this.heard++) {
+      const { title, body } = this.notes[this.heard], late = title.startsWith("来不及等了") && this.clicked?.[body];
+      if (late) late.wait = false;
+    }
     const seen = new Set(), store = this.store();
     for (const [addr, e] of Object.entries(store)) {
       must(Boolean(e.inFlight) === Boolean(e.inFlightItem), `${addr}: in flight without an item, or an item without a flight`);
@@ -334,13 +371,15 @@ class World {
     this.faults = false; this.slow = false; this.full = false;
     this.machines[1].layout = "ready";
     await this.to(this.now + 60000);
-    for (const [addr, t] of this.terms) if (!t.shell || ADDRS.includes(addr)) Object.assign(t, { shell: false, status: "idle", draft: "" });
-    for (const a of ADDRS) if (!this.terms.has(a)) this.terms.set(a, this.agent());
+    for (const [addr, t] of this.terms) if (!t.shell || ADDRS.includes(addr)) Object.assign(t, { shell: false, status: t.status === "error" && this.store()[addr]?.items[0]?.wait ? "error" : "idle", draft: "", stop: 0, says: 0, mute: 0, known: true });
+    for (const a of ADDRS) if (!this.terms.has(a)) this.terms.set(a, { ...this.agent(), known: true });
     await this.to(this.now + 140000); // every lock has run out
     this.shared[LOCKS] = {};
     for (const [addr, e] of Object.entries(this.store())) must(!e.items.length || !e.paused || e.lastError || this.wasPaused.has(addr), `the queue of ${addr} has stopped and does not say why`);
     this.paused.clear();
     for (const at in this.store()) this.act({ kind: "resume", at, c: 1 });
+    for (const [addr, t] of this.terms) if (t.status === "error" && !this.store()[addr]?.items[0]?.wait) t.status = "idle"; // the person had a look
+    if (this.limits) await this.to(this.now + 500000); // the next look, the reset, and the look after it
     await this.to(this.now + 20000 + this.items.size * 14000);
     for (const [addr, e] of Object.entries(this.store())) must(!e.inFlight && !e.items.length, `the queue of ${addr} never empties: ${JSON.stringify({ inFlight: e.inFlight, items: e.items.length, paused: e.paused, why: e.lastError ?? e.waiting, status: e.lastStatus })}`);
     for (const x of this.items.values()) if (["queued", "back"].includes(x.state)) must(x.got, `the prompt ${x.id} (${x.state}) never went out`);
@@ -360,10 +399,11 @@ class World {
 
 const KINDS = Object.entries({ add: 24, remove: 4, clear: 3, undo: 4, edit: 3, editing: 3, move: 3, pause: 4, resume: 6, sendNow: 5, give: 3, compact: 3, restart: 6, replay: 3, work: 6, ask: 3, type: 4, quit: 5, close: 4, away: 3, full: 2, crash: 3, reload: 3, tree: 5, again: 4, skip: 3, forget: 2 })
   .flatMap(([kind, n]) => Array(n).fill(kind));
+const WITH_LIMITS = [...KINDS, ...Array(8).fill("limit"), ...Array(10).fill("wait")];
 function script(seed) {
   const rng = mulberry32(seed);
   let t = rng() < 0.5 ? 0 : 1500; // also before the app has read its files
-  const kinds = rng() < 0.04 ? ["tree", "tree", "tree", "again", "skip"] : KINDS, most = kinds === KINDS ? 60 : 120; // more worktrees at once than the list keeps
+  const kinds = rng() < 0.04 ? ["tree", "tree", "tree", "again", "skip"] : seed > LIMITS ? WITH_LIMITS : KINDS, most = kinds.length > 9 ? 60 : 120; // more worktrees at once than the list keeps
   return Array.from({ length: 5 + Math.floor(rng() * most) }, () => ({ t: t += rng() < 0.4 ? rng() * 120 : rng() * 9000, kind: kinds[Math.floor(rng() * kinds.length)], a: rng(), b: rng(), c: rng() }));
 }
 
