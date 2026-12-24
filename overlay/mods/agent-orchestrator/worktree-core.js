@@ -53,8 +53,9 @@ export function buildPrRefspec(prNumber, forgeKind = "github", remote = "origin"
 
 /** Whether a remote's address still leads to `repo` (owner/name, or host/group/name). */
 export function remoteIsRepo(url, repo) {
-  const parts = (x) => String(x ?? "").trim().toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).slice(-2).join("/");
-  return parts(url) === parts(repo);
+  const parts = (x) => String(x ?? "").trim().toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).filter(Boolean);
+  const want = parts(repo), path = want.length > 2 && want[0].includes(".") ? want.slice(/^\d+$/.test(want[1]) ? 2 : 1) : want;
+  return path.length > 1 && parts(url).slice(-path.length).join("/") === path.join("/");
 }
 
 export function buildWorktreeInspectScript() {

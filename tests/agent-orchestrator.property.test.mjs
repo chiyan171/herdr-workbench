@@ -22,7 +22,7 @@ import {
 } from "../overlay/mods/agent-orchestrator/handoff-core.js";
 import {
   buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
-  evaluateWorktreeCleanup, parseWorktreeInspectOutput, slugifyBranch,
+  evaluateWorktreeCleanup, parseWorktreeInspectOutput, slugifyBranch, remoteIsRepo,
 } from "../overlay/mods/agent-orchestrator/worktree-core.js";
 
 function mulberry32(seed) {
@@ -471,4 +471,14 @@ test("AO9: cross-platform SSH resolveTargetPlatform & buildLaunchArgv handle all
   for (const plat of ["macos", "windows", "posix", ""]) {
     assert.deepEqual(buildLaunchArgv(profNoEnv, { platform: plat }), ["codex", "--full-auto"]);
   }
+});
+
+test("AO-REPO: a remote is the PR's repository only when the whole path is the same, nested GitLab groups too", () => {
+  for (const url of ["https://github.com/o/r.git", "git@github.com:O/R.git", "ssh://git@github.com:22/o/r/"]) assert.equal(remoteIsRepo(url, "o/r"), true, url);
+  for (const url of ["https://github.com/fork/r.git", "", undefined]) assert.equal(remoteIsRepo(url, "o/r"), false, String(url));
+  for (const repo of ["a/sub/x", "gitlab.example/a/sub/x", "gitlab.example:8443/a/sub/x"]) {
+    assert.equal(remoteIsRepo("git@gitlab.example:a/sub/x.git", repo), true, repo);
+    assert.equal(remoteIsRepo("git@gitlab.example:b/sub/x.git", repo), false, repo);
+  }
+  assert.equal(remoteIsRepo("https://github.com/o/r", ""), false);
 });
