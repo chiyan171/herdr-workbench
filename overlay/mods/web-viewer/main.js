@@ -18,7 +18,7 @@ import { openTunnel, tunnelTo } from "./port-tunnel.js";
 import { HOST_GAVE_UP, WIDTH_NAMES, countHostStart, resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
 // DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
-const HOST_VERSION = 5;
+const HOST_VERSION = 6;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;

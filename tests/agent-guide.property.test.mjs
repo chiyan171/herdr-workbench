@@ -44,6 +44,7 @@ test("AG1: it comes only when asked, never over a file of the person's, and goes
   assert.equal(fs.readFileSync(reviewer, "utf8"), "my own reviewer");
   assert.match(fs.readFileSync(claude, "utf8"), /^---\nname: herdr-workbench\ndescription: .+\n---\n/);
   assert.ok(fs.readFileSync(agents, "utf8").includes(path.join(p.app, "mods/scheduler/sched-cli.mjs")), "it names the tool where it is");
+  for (const [, cli] of fs.readFileSync(agents, "utf8").matchAll(/^node "(.*?)"/gm)) assert.ok(fs.existsSync(path.join(repo, "overlay", path.relative(p.app, cli))), cli);
   assert.deepEqual(states(p.guide("on")), ["ours", "ours", "theirs", "ours"], "twice is as once");
 
   fs.appendFileSync(agents, "my own note");

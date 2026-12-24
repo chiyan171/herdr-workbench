@@ -42,7 +42,8 @@ export function agentGuide(verb, appHome) {
     const first = !record, todo = [];
     record ??= { files: {} };
     for (const [file, name] of Object.entries(guideFiles())) {
-      const text = fs.readFileSync(path.join(SOURCE, name), "utf8").replaceAll("{{SCHED_CLI}}", path.join(appHome, "mods/scheduler/sched-cli.mjs"));
+      const text = fs.readFileSync(path.join(SOURCE, name), "utf8").replaceAll("{{SCHED_CLI}}", path.join(appHome, "mods/scheduler/sched-cli.mjs"))
+        .replaceAll("{{PAGE_CLI}}", path.join(appHome, "mods/web-viewer/page-cli.mjs"));
       const now = read(file);
       if (now === null ? verb === "refresh" && record.files[file] : !ours(file, now)) continue; // deleted by the person, or theirs
       if (now === text) continue;
