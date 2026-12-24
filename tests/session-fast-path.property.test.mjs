@@ -595,6 +595,15 @@ test("SF6: spaces-sidebar optimistic close reads the input box, then updates cat
     assert.equal(hold.code, "no-queue");
     assert.equal(slept, false, "empty queue must NOT sleep 350ms!");
 
+    // The queue answers too late: the restart does not begin, and the hold that may still come has to go again.
+    S.shared = { "agent-orchestrator.queue-counts": { t1: { count: 2 } } };
+    const now = Date.now;
+    let at = 0;
+    Date.now = () => (at += 200);
+    const late = await paneView._acquireQueueHold("t1", "tok-late", { sleep: async () => {} }).finally(() => { Date.now = now; });
+    assert.equal(late.code, "hold-timeout");
+    assert.deepEqual(S.shared["agent-orchestrator.queue-op"].map((o) => [o.kind, o.token, o.sameSession]), [["restart-hold", "tok-late", undefined], ["restart-release", "tok-late", true]]);
+
     // An agent without a shell: Herdr closes its pane as the agent ends, and that pane's copy of the mod with it.
     const sid = "11111111-1111-4111-8111-111111111111", argv = ["claude", "--resume", sid];
     for (const busy of [false, true]) {

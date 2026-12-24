@@ -44,6 +44,9 @@ Preconditions:
 - **Usage from files.** `node overlay/mods/agent-usage/collect.mjs --home <dir> --state <dir>/state --no-devcontainers --now <ms>` prints the figures as JSON. Set `TZ` to try day boundaries.
 - **Hide names.** `node $V do hide-names.toggle`, `node $V see "puffin"`. The space `demo` reads `puffin` in the sidebar. The same command shows the names again.
 
+- **A disk that takes nothing.** `chmod 500` the folder of `$Q`, add to the queue with the stub at `work 60`. A message says that the queue was not saved, and the dialog keeps the line in red. `chmod 700`: within 7 s the line is gone and `$Q` has the item.
+- **Races and restarts, without a window.** `FUZZ_CASES=20000 node --test tests/agent-orchestrator-fuzz.property.test.mjs` runs the real controller against a clock, a disk, agents, git and Herdr that are slow, fail and close. A failure prints its seed and the shortest list of actions. `FUZZ_SEED=<seed>` runs that one again and prints every request, send and queue.
+
 ## Gotchas
 
 - Tab stays inside a field of several lines (the setup command). Close the dialog and open it again to get back to the branch.

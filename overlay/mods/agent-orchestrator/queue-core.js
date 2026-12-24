@@ -122,7 +122,24 @@ export function hasActiveRestartLock(locksMap, addr, now = Date.now()) {
   return isLockActive(locksMap[addr], now);
 }
 
-export function enqueueItem(store, addr, text, now = Date.now()) {
+/** Says why the queue stands still, when a restart began and never said how it ended. True when that is new. */
+function holdRanOut(entry, now) {
+  if (!entry.restartHold || isLockActive(entry.restartHold, now) || entry.restartHold.prevPaused || entry.lastError) return false;
+  entry.lastError = "会话重启后没有回音，队列已暂停，确认后点「恢复队列」";
+  return true;
+}
+
+const REPLACED = "这个终端已经不是排队时的那个，队列已暂停，确认后点「恢复队列」";
+
+/** Stops a queue for a reason. The end of a restart that is under way does not set it going again. */
+function halt(entry, why) {
+  entry.paused = true;
+  entry.lastError = why;
+  if (entry.restartHold) entry.restartHold.prevPaused = true;
+}
+
+/** `created`: when the terminal was made that the person meant. Another one may have its address by now. */
+export function enqueueItem(store, addr, text, now = Date.now(), created = null) {
   const clean = String(text ?? "").trim();
   if (!addr || !clean) return null;
   const entry = ensureEntry(store, addr);
@@ -132,7 +149,8 @@ export function enqueueItem(store, addr, text, now = Date.now()) {
     createdAt: now,
   };
   entry.items.push(item);
-  entry.lastError = null;
+  entry.created ??= created;
+  if (!entry.paused) entry.lastError = null; // else it says why the queue stands still
   return item;
 }
 
@@ -150,7 +168,7 @@ export function enqueueItemFront(store, addr, text, now = Date.now()) {
     createdAt: now,
   };
   entry.items.unshift(item);
-  entry.lastError = null;
+  if (!entry.paused) entry.lastError = null;
   return { item, duplicate: false };
 }
 
@@ -195,18 +213,27 @@ export function moveItem(store, addr, itemId, delta) {
   return true;
 }
 
-export function clearQueue(store, addr) {
+/** Takes the items the person saw off the queue. One that was added meanwhile stays. */
+export function clearQueue(store, addr, ids) {
   const entry = store.byTerminal[addr];
   if (!entry) return;
-  entry.items = [];
-  entry.lastError = null;
+  entry.items = ids ? entry.items.filter((x) => !ids.includes(x.id)) : [];
+  if (!entry.items.length && !entry.paused) entry.lastError = null;
 }
 
-/** Puts items that were taken off the queue back at `at`. `was`: what the entry said of its terminal, for one that has gone with its last item. */
+/** What an undo needs of the entry, which may go with its last item: whose it was, and that it stood still, and why. */
+export function beforeRemoval({ title, created, gone, goneAt, paused, lastError, restartHold } = {}) {
+  return { title, created, gone, goneAt, paused, lastError: lastError || (restartHold && !restartHold.prevPaused ? "会话重启过，队列已暂停，确认后点「恢复队列」" : null) };
+}
+
+/** Puts items that were taken off the queue back at `at`. `was`: beforeRemoval(). */
 export function putBackItems(store, addr, items, at, was) {
   const known = store.byTerminal[addr], entry = ensureEntry(store, addr);
-  if (!known && was?.gone) Object.assign(entry, was, { paused: true });
-  entry.items.splice(at, 0, ...items);
+  if (!known) Object.assign(entry, was);
+  else if (was?.lastError) halt(entry, was.lastError); // it may have been sent already
+  else if (was?.created && was.created !== (entry.created ??= was.created)) halt(entry, REPLACED);
+  const there = Object.values(store.byTerminal).flatMap((e) => [...e.items, e.inFlightItem]).map((x) => x?.id); // it may have gone to another terminal
+  entry.items.splice(at, 0, ...items.filter((x) => !there.includes(x.id)));
 }
 
 /** Gives everything a terminal's queue holds to another terminal, behind what is there. */
@@ -220,6 +247,7 @@ export function moveQueue(store, from, to) {
 
 export function setPaused(store, addr, paused, now = Date.now()) {
   const entry = ensureEntry(store, addr);
+  if (entry.restartHold) entry.restartHold.prevPaused = Boolean(paused); // what the person wants once the restart is over
   if (!paused && isLockActive(entry.restartHold, now)) {
     // Never unpause while an active restart hold is protecting the terminal.
     entry.paused = true;
@@ -229,6 +257,7 @@ export function setPaused(store, addr, paused, now = Date.now()) {
   if (!entry.paused) {
     // Clearing uncertain flag only once user explicitly chooses to resume.
     for (const it of entry.items) delete it.uncertainDispatch;
+    entry.restartHold = null; // it has run out, and a release that still comes is not for this queue any more
     entry.lastError = null;
   }
   return true;
@@ -250,9 +279,7 @@ export function holdQueueForRestart(store, addr, token, now = Date.now(), ttlMs 
     return { ok: false, code: "already-held", reason: "该终端已在重启流程中" };
   }
   const entry = ensureEntry(store, addr);
-  const prevPaused = isLockActive(entry.restartHold, now)
-    ? Boolean(entry.restartHold.prevPaused)
-    : Boolean(entry.paused);
+  const prevPaused = Boolean(entry.restartHold ? entry.restartHold.prevPaused : entry.paused); // also of one that has run out: that pause is its own
   entry.paused = true;
   entry.idleSince = null;
   entry.restartHold = {
@@ -273,7 +300,8 @@ export function holdQueueForRestart(store, addr, token, now = Date.now(), ttlMs 
 export function releaseQueueRestartHold(store, addr, token, { sameSession = false, newAddr = null, reason = "" } = {}) {
   const entry = store?.byTerminal?.[addr];
   if (!entry) return { ok: true, migrated: false, paused: false };
-  if (token && entry.restartHold?.token && entry.restartHold.token !== token) {
+  // Late, or a second time: the person may have paused the queue since, or something is on its way.
+  if (token && entry.restartHold?.token !== token) {
     return { ok: false, code: "token-mismatch" };
   }
   const prevPaused = Boolean(entry.restartHold?.prevPaused);
@@ -284,7 +312,7 @@ export function releaseQueueRestartHold(store, addr, token, { sameSession = fals
     entry.paused = prevPaused;
     if (!entry.paused) entry.lastError = null;
   } else {
-    entry.paused = true;
+    entry.paused = prevPaused || entry.items.length > 0;
     if (entry.items.length > 0) {
       entry.lastError = reason || "会话已变更或未恢复原对话，队列已保持暂停等待确认";
     }
@@ -296,8 +324,7 @@ export function releaseQueueRestartHold(store, addr, token, { sameSession = fals
     const dest = store.byTerminal[newAddr];
     if (dest) {
       dest.items = [...entry.items, ...dest.items];
-      dest.paused = dest.paused || entry.paused;
-      dest.lastError = entry.lastError || dest.lastError;
+      if (entry.paused) halt(dest, entry.lastError || dest.lastError);
       dest.idleSince = null;
     } else {
       store.byTerminal[newAddr] = { ...entry, created: null, editing: null };
@@ -309,7 +336,7 @@ export function releaseQueueRestartHold(store, addr, token, { sameSession = fals
 
   // Clean up empty ephemeral hold shell so it doesn't clutter queues.json.
   const finalEntry = store.byTerminal[targetAddr];
-  if (finalEntry && finalEntry.items.length === 0 && !finalEntry.inFlight && !finalEntry.restartHold && !finalEntry.lastError) {
+  if (finalEntry && finalEntry.items.length === 0 && !finalEntry.paused && !finalEntry.inFlight && !finalEntry.restartHold && !finalEntry.lastError) {
     delete store.byTerminal[targetAddr];
   }
   return { ok: true, migrated, targetAddr, paused: Boolean(store.byTerminal[targetAddr]?.paused) };
@@ -374,9 +401,11 @@ export function claimItem(store, addr, itemId, now = Date.now()) {
   if (at < 0 || entry.inFlight || isLockActive(entry.restartHold, now)) return null;
   const [item] = entry.items.splice(at, 1);
   entry.inFlight = true;
+  holdRanOut(entry, now);
+  entry.restartHold = null;
   entry.inFlightItem = { ...item, dispatchedAt: now, at };
   entry.idleSince = null;
-  entry.lastError = null;
+  if (!entry.paused) entry.lastError = null;
   return item;
 }
 
@@ -404,9 +433,10 @@ export function finishInFlight(store, addr, ok, err = null, itemToRequeue = null
       entry.items.splice(prevItem?.at ?? 0, 0, restore);
     }
     entry.paused = true;
+    entry.failedAt = Date.now(); // the same words can come twice, so a click says when it was made
     entry.lastError = String(err || "Delivery failed");
-  } else {
-    entry.lastError = null;
+  } else if (!entry.paused) {
+    entry.lastError = null; // sent out of a paused queue, the rest still stands there for the same reason
   }
 }
 
@@ -420,14 +450,14 @@ export function trackGoneTerminals(store, live, layouts, now = Date.now()) {
   const closed = [];
   for (const addr in store.byTerminal) {
     const entry = store.byTerminal[addr], term = live.get(addr);
+    if (holdRanOut(entry, now)) changed = true;
     if (term) {
       entry.title = term.title || "";
       // A restarted core gives a terminal back under its old address and time. Another time is another terminal.
       const created = term.created_ms || entry.created;
       if (created === entry.created && !entry.missingSince && !entry.goneAt) continue;
-      if (entry.created && created !== entry.created && entry.items.length) {
-        entry.paused = true;
-        entry.lastError = "这个终端已经不是排队时的那个，队列已暂停，确认后点「恢复队列」";
+      if ((entry.created || entry.goneAt) && created !== entry.created && (entry.items.length || entry.inFlight)) {
+        halt(entry, REPLACED);
       }
       Object.assign(entry, { created, missingSince: null, gone: "", goneAt: null });
       changed = true;
@@ -439,7 +469,9 @@ export function trackGoneTerminals(store, live, layouts, now = Date.now()) {
       entry.missingSince = null;
       continue;
     }
-    if (!entry.items.length) {
+    // The pause of an empty queue stays as long as its terminal may come back.
+    const back = entry.paused && (layout === "unavailable" || now - (entry.missingSince ?? now) < GONE_SETTLE_MS);
+    if (!entry.items.length && !back) {
       delete store.byTerminal[addr];
       changed = true;
       continue;

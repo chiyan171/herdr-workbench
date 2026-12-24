@@ -50,7 +50,7 @@ export class WorktreeRuns {
 
   save() {
     this.publish();
-    return this.host.saveStore("worktrees", this.store);
+    return this.host.saveStore("worktrees", () => this.store);
   }
 
   /** After a start of the app: what was only waiting goes on. */
@@ -67,7 +67,7 @@ export class WorktreeRuns {
     const run = this.store.runs.find((r) => r.id === op.id);
     if (act === "new" && !this.store.runs.some((r) => op.runs.some((x) => x.id === r.id))) {
       this.store.runs.push(...op.runs);
-      while (this.store.runs.length > KEEP) this.store.runs.shift();
+      for (const old of this.store.runs.filter((r) => r.step === "done").slice(0, Math.max(0, this.store.runs.length - KEEP))) this.store.runs.splice(this.store.runs.indexOf(old), 1);
       for (const r of op.runs) this.go(r, cx);
     } else if (act === "command") {
       if (op.text) this.store.setups[op.key] = op.text;
@@ -121,7 +121,9 @@ export class WorktreeRuns {
   /** The file knows before it begins, and when it is through and `next` is to come. */
   async once(run, step, next, work) {
     Object.assign(run, { step, doing: true });
-    await this.save();
+    const saved = await this.save();
+    // After a restart it would begin a second time. A file that can't be read is left alone, so nothing goes on from it.
+    if (!saved.ok && !this.host.unread.has("worktrees")) throw new Error(`进度存不下来，这一步没有开始：${saved.error}`);
     await work();
     Object.assign(run, { step: next, doing: false });
     await this.save();

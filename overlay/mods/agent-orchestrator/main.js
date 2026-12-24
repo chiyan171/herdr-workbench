@@ -20,7 +20,7 @@ import {
   parseEnvText, putBackProfile, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
 } from "./profiles-core.js";
 import {
-  GONE_KEEP_DAYS, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem, enqueueItemFront,
+  GONE_KEEP_DAYS, beforeRemoval, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem, enqueueItemFront,
   extractTerminalStatus, finishInFlight, hasActiveRestartLock, hasQueuedCompact, holdQueueForRestart,
   isLockActive, isWholeQueueStore, moveItem, moveQueue, normalizeQueueStore, observeTerminalStatus,
   putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, setPaused,
@@ -168,9 +168,13 @@ async function unsentText(addr, cx) {
   return sawBox && !detectUnsentDraftHeuristic("", r.stdout).hasDraft ? "" : why;
 }
 
+/** Tells apart two terminals that had the same address one after the other. */
+const madeAt = (addr) => (terminals() ?? []).find((t) => t.address === addr)?.created_ms;
+
 async function hcSendClean(addr, text, cx, states = "idle,done,none") {
-  const why = await unsentText(addr, cx);
+  const made = madeAt(addr), why = await unsentText(addr, cx);
   if (why) return unsent(why);
+  if (madeAt(addr) !== made) return unsent("away");
   const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
   const res = await exec((await findNodeBin(at)) || "node", [`${appHome()}/mods/${MOD}/agent-send.mjs`, (await findToolBin("hc", at)) || "hc", String(HC_SEND_TIMEOUT_MS), states, addr, text], { timeout: HC_SEND_TIMEOUT_MS + 10000 });
   if (res.code === 0) return res;
@@ -236,6 +240,8 @@ export default class AgentOrchestrator extends View {
       this.looking = new Set(); // terminals whose input box is being read for the queue
       this.saving = {}; // the last write of each file
       this.unread = new Set(); // files that are there and could not be read
+      this.nextSave = {}; // the write of each file that has not begun
+      this.unsaved = new Map(); // files whose last write failed, and when
       this.lastOpenSeq = 0;
       this._busScheduled = false;
       this.publishProfiles();
@@ -315,8 +321,11 @@ export default class AgentOrchestrator extends View {
   // ---- Headless Controller (single writer for profiles + FIFO queue drainer)
 
   bootController(cx) {
+    // What is asked for before the files are read waits: a save now would put an empty store in their place.
+    this.startedAt = Date.now();
+    this.loaded = this.loadFromDisk().then(() => { this.ready = true; });
     cx.spawn(async (cx) => {
-      await this.loadFromDisk();
+      await this.loaded;
       this.publishProfiles();
       this.publishQueues();
       this.worktrees.resume(cx);
@@ -358,7 +367,7 @@ export default class AgentOrchestrator extends View {
       const store = parse(text);
       if (aside) {
         this.fileTrouble(kind, `${name}文件损坏，已保留`, aside, `${name}文件损坏，读不出来的内容不在这里。坏文件原样留在 ${aside}，修好后改回原名并重启 Herdr 就能找回。`);
-        await this.saveStore(kind, store);
+        await this.saveStore(kind, () => store);
       }
       return store;
     } catch (e) {
@@ -374,14 +383,16 @@ export default class AgentOrchestrator extends View {
     notify({ title, body: `data/${MOD}/${pathBase(at)}`, level: "warning" });
   }
 
-  saveProfilesDisk() { return this.saveStore("profiles", this.profilesStore); }
+  saveProfilesDisk() { return this.saveStore("profiles", () => this.profilesStore); }
 
-  saveQueuesDisk() { return this.saveStore("queues", this.queueStore); }
+  saveQueuesDisk() { return this.saveStore("queues", () => this.queueStore); }
 
-  async saveStore(kind, store) {
+  /** Resolves when all that is in store() now is on the disk. One write at a time, and one that waits: it takes what has changed by then. */
+  saveStore(kind, store) {
     const { file, isWhole, name } = this.storeFile(kind);
-    const payload = JSON.stringify(store, null, 2) + "\n";
     const runSave = async () => {
+      this.nextSave[kind] = null;
+      const payload = JSON.stringify(store(), null, 2) + "\n";
       // What it holds was never seen, so this store must not take its place.
       if (this.unread.has(kind)) return { ok: false, error: `${name}文件读不了` };
       try {
@@ -401,9 +412,14 @@ export default class AgentOrchestrator extends View {
         return { ok: false, error: String(e?.message ?? e) };
       }
     };
-    const chained = (this.saving[kind] || Promise.resolve()).then(runSave, runSave);
-    this.saving[kind] = chained.then(() => {}, () => {});
-    return chained;
+    return this.nextSave[kind] ??= this.saving[kind] = (this.saving[kind] || Promise.resolve()).then(runSave).then((r) => {
+      const note = `${kind}-unsaved`;
+      if (r.ok && this.unsaved.delete(kind)) setShared(SH_FILES, { ...shared(SH_FILES), [note]: null });
+      if (r.ok || this.unread.has(kind)) return r;
+      if (!this.unsaved.has(kind)) this.fileTrouble(note, `${name}没有存下来`, file, `${name}没有存下来（${r.error}）。请先别关 Herdr，磁盘恢复后会自动补存。`);
+      this.unsaved.set(kind, { at: Date.now(), store });
+      return r;
+    });
   }
 
   publishProfiles() {
@@ -479,6 +495,7 @@ export default class AgentOrchestrator extends View {
     }
 
     // 2. Drain ordered append-only op queue so rapid clicks never overwrite each other.
+    if (!this.ready) return;
     const ops = shared(SH_QOP);
     if (Array.isArray(ops) && ops.length > 0) {
       setShared(SH_QOP, []);
@@ -491,6 +508,8 @@ export default class AgentOrchestrator extends View {
 
   controllerTick(cx) {
     this.drainSharedBus(cx);
+    if (!this.ready) return;
+    for (const [kind, { at, store }] of this.unsaved) if (Date.now() - at > 5000 && !this.nextSave[kind]) this.saveStore(kind, store);
 
     // 3. Observe live terminals & safely drain settled idle/done queues.
     const live = (terminals() ?? []).filter((t) => t && t.state !== "exited");
@@ -555,8 +574,14 @@ export default class AgentOrchestrator extends View {
       this.worktrees.op(op, cx);
       return;
     }
+    // The click came first, then the queue stopped: its prompt may have arrived, and the person has not read that.
+    const { lastError: why, failedAt = this.startedAt } = this.queueStore.byTerminal[op.terminal] ?? {};
+    if (why && (op.seen !== why || op.seq < failedAt) && (op.kind === "send-now" || op.kind === "move-queue" || op.kind === "pause" && !op.paused)) {
+      notify({ title: "没有执行，队列刚刚停了", body: `${why}。请看一眼再点`, level: "warning" });
+      return;
+    }
     if (op.kind === "enqueue") {
-      if (enqueueItem(this.queueStore, op.terminal, op.text, Date.now())) qDirty = true;
+      if (enqueueItem(this.queueStore, op.terminal, op.text, Date.now(), op.created)) qDirty = true;
     } else if (op.kind === "remove") {
       if (removeItem(this.queueStore, op.terminal, op.itemId)) qDirty = true;
     } else if (op.kind === "move") {
@@ -574,7 +599,7 @@ export default class AgentOrchestrator extends View {
     } else if (op.kind === "move-queue") {
       if (moveQueue(this.queueStore, op.terminal, op.to)) qDirty = true;
     } else if (op.kind === "clear") {
-      clearQueue(this.queueStore, op.terminal);
+      clearQueue(this.queueStore, op.terminal, op.ids);
       qDirty = true;
     } else if (op.kind === "put-back") {
       putBackItems(this.queueStore, op.terminal, op.items, op.at, op.was);
@@ -694,6 +719,7 @@ export default class AgentOrchestrator extends View {
 
     cx.spawn(async (cx) => {
       try {
+        await this.loaded;
         const liveTerms = terminals() ?? [];
         const allPanes = panes() ?? [];
         const term = liveTerms.find((t) => String(t?.address ?? t?.id ?? "") === addr) ?? null;
@@ -803,6 +829,7 @@ export default class AgentOrchestrator extends View {
 
   /** `now`: the person asked for it, also into a turn that is running, so an item that goes back into the queue says why. */
   deliverQueuedItem(addr, item, cx, now = false) {
+    const meant = this.queueStore.byTerminal[addr].created;
     const putBack = (why) => {
       requeueInFlight(this.queueStore, addr);
       if (now) notify({ title: "没有发出，指令还在队列里", body: `${addr}: ${why}`, level: "warning" });
@@ -828,6 +855,9 @@ export default class AgentOrchestrator extends View {
         const isLive = info?.state === "live" || info?.state == null;
         // Status transitioned right before send (e.g. working/blocked/restarting): requeue WITHOUT pausing.
         if (!isLive || (!now && st !== "idle" && st !== "done") || hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) return putBack("终端已退出或正在重启");
+        const there = (terminals() ?? []).find((t) => t.address === addr);
+        if (!there) return putBack("终端已退出或正在重启");
+        if (meant && there.created_ms && there.created_ms !== meant) throw new Error("这个终端已经不是排队时的那个");
         // WITHOUT --force, so hc rejects a blocked agent and respects draft_wait.
         const isCompact = isCompactCommandText(item.text);
         const sendRes = await (isCompact ? this.sendCompact(addr, item.text, cx) : hcSendClean(addr, item.text, cx, now ? "working,idle,done,error,none" : undefined))
@@ -858,7 +888,8 @@ export default class AgentOrchestrator extends View {
 
   sendOp(op) {
     const cur = Array.isArray(shared(SH_QOP)) ? shared(SH_QOP) : [];
-    setShared(SH_QOP, [...cur, { ...op, seq: Date.now() + Math.random() }]);
+    const created = (terminals() ?? []).find((t) => t.address === op.terminal)?.created_ms;
+    setShared(SH_QOP, [...cur, { ...op, created, seq: Date.now() + Math.random() }]);
   }
 
   // ---- Dialog Actions: Profiles
@@ -982,9 +1013,9 @@ export default class AgentOrchestrator extends View {
 
   removeQueued(op, items, at, cx) {
     const terminal = this.selectedTerminal;
-    const { title, gone, goneAt } = shared(SH_QSTATE)?.byTerminal?.[terminal] ?? {};
+    const was = beforeRemoval(shared(SH_QSTATE)?.byTerminal?.[terminal]);
     this.sendOp({ ...op, terminal });
-    this.offerUndo("条指令", items[0].text, items.length, () => this.sendOp({ kind: "put-back", terminal, items, at, was: { title, gone, goneAt } }), cx);
+    this.offerUndo("条指令", items[0].text, items.length, () => this.sendOp({ kind: "put-back", terminal, items, at, was }), cx);
   }
 
   enqueueFromInput(cx) {
@@ -1407,8 +1438,8 @@ export default class AgentOrchestrator extends View {
   // ---- Rendering
 
   fileNote(t, kind) {
-    const text = shared(SH_FILES)?.[kind];
-    return text ? [div().flex_none().text_size(11).text_color(t.ansi1).child(text)] : [];
+    const files = shared(SH_FILES) ?? {};
+    return [files[kind], files[`${kind}-unsaved`]].filter(Boolean).map((text) => div().flex_none().text_size(11).text_color(t.ansi1).child(text));
   }
 
   renderProfiles(t, cx) {
@@ -1475,10 +1506,10 @@ export default class AgentOrchestrator extends View {
         .child(div().font_semibold().text_size(14.5).child("Prompt Queue · 终端指令排队"))
         .child(h_flex().gap(6)
           .child(btn("ao-q-pause", qState.paused ? "▶ 恢复队列" : "⏸ 暂停队列", t, (_e, cx) => {
-            this.sendOp({ kind: "pause", terminal: this.selectedTerminal, paused: !qState.paused });
+            this.sendOp({ kind: "pause", terminal: this.selectedTerminal, paused: !qState.paused, seen: qState.lastError });
             cx.notify();
           }, { enabled: Boolean(this.selectedTerminal) }))
-          .child(btn("ao-q-clear", "清空", t, (_e, cx) => this.removeQueued({ kind: "clear" }, qState.items, 0, cx), { enabled: qState.items.length > 0, danger: true }))))
+          .child(btn("ao-q-clear", "清空", t, (_e, cx) => this.removeQueued({ kind: "clear", ids: qState.items.map((x) => x.id) }, qState.items, 0, cx), { enabled: qState.items.length > 0, danger: true }))))
       .children(this.fileNote(t, "queues"))
       .child(h_flex().id("ao-queue-targets").flex_none().max_h(80).overflow_y_scroll().gap(5).items_center().flex_wrap()
         .child(div().text_size(11).text_color(t.dim).child("目标终端:"))
@@ -1491,7 +1522,7 @@ export default class AgentOrchestrator extends View {
         .children(heirs.map((tm) => {
           const to = String(tm.address ?? tm.id);
           return pill(`ao-qm-${to.replace(/[^a-zA-Z0-9_-]/g, "_")}`, tm.title || to, t, false, (_e, cx) => {
-            this.sendOp({ kind: "move-queue", terminal: this.selectedTerminal, to });
+            this.sendOp({ kind: "move-queue", terminal: this.selectedTerminal, to, seen: qState.lastError });
             this.selectedTerminal = to;
             cx.notify();
           });
@@ -1511,7 +1542,7 @@ export default class AgentOrchestrator extends View {
             .child(btn(`ao-qu-${it.id}`, "↑", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: -1 }); cx.notify(); }, { enabled: idx > 0 }))
             .child(btn(`ao-qd-${it.id}`, "↓", t, (_e, cx) => { this.sendOp({ kind: "move", terminal: this.selectedTerminal, itemId: it.id, delta: 1 }); cx.notify(); }, { enabled: idx < qState.items.length - 1 }))
             .child(btn(`ao-qe-${it.id}`, "编辑", t, (_e, cx) => this.leaveOpenForm(cx, () => this.startEdit(it)), { enabled: !this.edit }))
-            .child(btn(`ao-qn-${it.id}`, "现在发送", t, (_e, cx) => { this.sendOp({ kind: "send-now", terminal: this.selectedTerminal, itemId: it.id }); cx.notify(); }, { enabled: canSend }))
+            .child(btn(`ao-qn-${it.id}`, "现在发送", t, (_e, cx) => { this.sendOp({ kind: "send-now", terminal: this.selectedTerminal, itemId: it.id, seen: qState.lastError }); cx.notify(); }, { enabled: canSend }))
             .child(btn(`ao-qr-${it.id}`, "删", t, (_e, cx) => this.removeQueued({ kind: "remove", itemId: it.id }, [it], idx, cx), { danger: true }))))))
         .child(scrollLane("ao-queue-scroll")))
       .child(frame(v_flex().flex_none(), "ao-f-inQueueText", this.inQueueText).child(Textarea.new(this.inQueueText).h(64).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input)))
@@ -1701,8 +1732,8 @@ export default class AgentOrchestrator extends View {
       const ops = shared(SH_QOP);
       const hasWork = Boolean(
         (openReq && openReq.at && openReq.at !== this.lastOpenSeq)
-        || (Array.isArray(ops) && ops.length > 0)
-        || (ops && !Array.isArray(ops) && ops.kind),
+        || (this.ready && Array.isArray(ops) && ops.length > 0) // else it would draw again and again until the files are read
+        || (this.ready && ops && !Array.isArray(ops) && ops.kind),
       );
       if (hasWork && !this._busScheduled && !checking()) {
         this._busScheduled = true;
