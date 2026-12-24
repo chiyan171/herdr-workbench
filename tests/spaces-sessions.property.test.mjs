@@ -740,7 +740,7 @@ test("SL18: runDelete terminates a live agent first before purging disk files, a
   fs.writeFileSync(targetFile, "{}\n");
   try {
     // 1. Live agent exits cleanly -> file is permanently erased
-    const hc = fakeHc(dir, agentTerm("t1", "sess-live-1", { status: { state: "idle" } }), "");
+    const hc = fakeHc(dir, agentTerm("t1", "sess-live-1", { status: { state: "idle" } }), "Resume this session with:\nclaude --resume sess-live-1\n% ");
     const okRes = await runDelete({
       dataDir, homeDir: dir, mockBinDir: dir, killFn: () => {},
       payload: { address: "t1", key: "claude:sess-live-1", agent: "claude", id: "sess-live-1", timings: FAST },
@@ -1109,7 +1109,7 @@ test("SL23: runBatchClose skips busy/draft safely, runBatchDelete purges mixed l
 const fs = require("fs"), a = process.argv.slice(2), f = ${JSON.stringify(stateFile)};
 const db = JSON.parse(fs.readFileSync(f, "utf8"));
 if (a[0] === "get") console.log(JSON.stringify(db[a[1]] || { state: "missing" }));
-else if (a[0] === "read") console.log(a[1] === "t-draft" ? "❯ unsent draft text" : "❯ ");
+else if (a[0] === "read") console.log(a[1] !== "t-draft" ? "❯ " : db[a[1]].status ? "❯ unsent draft text" : "claude --resume ${id2}\\n% ");
 else if (a[0] === "keys" && a[3] === "ctrl+c") {
   const t = db[a[1]];
   if (t) { t.foreground = { name: "zsh", pid: t.pid, argv: ["/bin/zsh", "-l"] }; t.status = null; fs.writeFileSync(f, JSON.stringify(db)); }

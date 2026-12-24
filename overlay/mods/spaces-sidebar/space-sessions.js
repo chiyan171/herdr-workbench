@@ -645,18 +645,19 @@ export class SpaceSessions {
     const shown = names.hidden() ? alias.label(rawTitle, progName) : rawTitle;
     const machine = item?.machine ?? req.machine ?? (address ? machineOfAddress(address) : "");
     const where = machine ? `远端设备「${machine}」上` : "本机";
-    const liveNote = address ? "当前运行中的进程会先终止，并自动关闭对应标签页（分屏仅关当前窗格）。" : "";
+    const liveNote = req.switched ? "对应标签页会一起关闭（分屏仅关当前窗格）。" : address ? "当前运行中的进程会先终止，并自动关闭对应标签页（分屏仅关当前窗格）。" : "";
+    const switched = req.switched ? "这个终端里的对话在 /clear 或新建后换过，换之前的那条没有删。现在要删的是换之后的这一条。" : "";
     openOverlay({
       mod: "spaces-sidebar",
       kind: "dialog",
       width: 460,
-      height: 204,
+      height: switched ? 240 : 204,
       props: {
         confirm: {
           key: DELETE_KEY,
           danger: true,
           title: `彻底删除会话「${shown}」？`,
-          detail: `将永久删除该会话在${where}的全部历史记录文件与数据库条目，删除后不可恢复。${liveNote}`,
+          detail: `${switched}将永久删除该会话在${where}的全部历史记录文件与数据库条目，删除后不可恢复。${liveNote}`,
           button: "彻底删除",
           request: { ...req, address, title: rawTitle, machine, confirmed: true },
         },
@@ -701,6 +702,10 @@ export class SpaceSessions {
           r = guarded
             ? await this.worker("delete", { ...ask, hasSpaceGuard: true }, 60000, cx)
             : { ok: false, reason: "没能在当前 Space 准备好备用终端，已取消删除" };
+        }
+        if (r.now) {
+          this.confirmDelete({ address, machine, ...r.now, title: r.now.title || "终端里最后打开的对话", switched: true });
+          return;
         }
         if (!r.ok) {
           notify({ title: "彻底删除失败", body: r.reason || "未知错误", level: "warning", timeout: 4500 });
@@ -1105,9 +1110,10 @@ export class SpaceSessions {
         }
         const delN = (r.deleted ?? []).length;
         const failN = (r.failed ?? []).length;
+        const switchedN = (r.failed ?? []).filter((f) => f.now).length;
         notify({
           title: failN && !delN ? "批量删除失败" : "批量删除完成",
-          body: [delN ? `已彻底删除 ${delN} 个会话` : "", failN ? `${failN} 个失败` : ""].filter(Boolean).join("，") || "未删除任何会话",
+          body: [delN ? `已彻底删除 ${delN} 个会话` : "", failN ? `${failN} 个失败` : "", switchedN ? `其中 ${switchedN} 个终端里的对话已经换过，没有删除，请重新选择` : ""].filter(Boolean).join("，") || "未删除任何会话",
           level: failN ? "warning" : "info",
           timeout: 4000,
         });

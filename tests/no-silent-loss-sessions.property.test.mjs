@@ -274,6 +274,30 @@ test("NL3: the sidebar's x asks before unsent text is lost, and closes nothing i
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+test("NL28: when the terminal turns out to hold another conversation than the one chosen, the sidebar asks about that one before anything is erased", async () => {
+  const home = tmpHome();
+  try {
+    const { SpaceSessions, DELETE_KEY } = await import("../overlay/mods/spaces-sidebar/space-sessions.js");
+    reset(home); twoAgents();
+    const cx = makeCx(), ss = new SpaceSessions(), sent = [];
+    ss.refresh = () => {};
+    ss.catalog = { bySpace: {}, byFolder: {}, links: { t1: "claude:sess-0001" } };
+    ss.worker = async (action, ask) => {
+      sent.push([action, ask.key, ask.id]);
+      return ask.id === "sess-0009" ? { ok: true, key: ask.key } : { ok: false, reason: "x", now: { id: "sess-0009", key: "claude:sess-0009", agent: "claude", title: "After clear" } };
+    };
+    const yes = async () => { S.shared[DELETE_KEY] = { ...asked().request, at: Date.now() }; ss.takeRequest(cx); await cx.idle(); };
+    ss.remove({ address: "t1", id: "sess-0001", agent: "claude", title: "Work 1" }, cx);
+    await yes();
+    assert.match(asked().title, /After clear/);
+    assert.match(asked().detail, /没有删/);
+    assert.deepEqual(ends(), [], "the tab stays until the person has answered");
+    await yes();
+    assert.deepEqual(sent, [["delete", "claude:sess-0001", "sess-0001"], ["delete", "claude:sess-0009", "sess-0009"]]);
+    assert.deepEqual(ends(), [["pane.close", { pane: "p1" }]]);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test("NL4: closing many at once leaves the ones with unsent text or an unreadable screen open, and says how many", posix, async () => {
   const home = tmpHome();
   try {
