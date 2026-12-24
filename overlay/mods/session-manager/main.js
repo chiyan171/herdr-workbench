@@ -1943,6 +1943,7 @@ export default class SessionManager extends View {
             sessionId: it.entry.sessionId,
             agent: it.entry.agent,
             title: it.entry.title,
+            prompt: it.entry.prompt,
           })),
         }, 30000).catch(() => ({ ok: false, results: [] }));
         const byAddr = new Map((sendRes.results ?? []).map((r) => [r.address, r]));

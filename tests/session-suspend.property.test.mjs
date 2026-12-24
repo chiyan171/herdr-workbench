@@ -515,12 +515,13 @@ process.exit(0);
     assert.equal(buildSuspendedIdSet(diskStore, "").has("11111111-1111-1111-1111-111111111111"), true);
     assert.equal(buildSuspendedIdSet(diskStore, "").has("33333333-3333-3333-3333-333333333333"), false);
 
-    // 3. Resume local via send-batch (with dirty HC env vars -> MUST be stripped!)
+    // 3. Resume local via send-batch, each at the prompt its suspend recorded (with dirty HC env vars -> MUST be stripped!)
+    const prompt = (address) => getMachineSuspendSnapshot(diskStore, "").entries.find((e) => e.address === address).prompt;
     fs.writeFileSync(reqFile, JSON.stringify({
       timings: { shellPollWait: 5, shellMaxPolls: 2 },
       items: [
-        { address: "t_idle", command: "agy --conversation 11111111-1111-1111-1111-111111111111" },
-        { address: "t_busy", command: "claude --resume 22222222-2222-2222-2222-222222222222" },
+        { address: "t_idle", command: "agy --conversation 11111111-1111-1111-1111-111111111111", prompt: prompt("t_idle") },
+        { address: "t_busy", command: "claude --resume 22222222-2222-2222-2222-222222222222", prompt: prompt("t_busy") },
         { address: "t_vim", command: "agy --conversation dead" },
         { address: "t_gone", command: "agy --conversation dead" },
       ],

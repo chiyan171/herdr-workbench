@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **恢复会话不会执行没打完的命令**: Resuming a suspended session leaves text waiting at the old terminal's prompt alone and opens the session in a new tab. Resuming several sessions at once starts all of them.
 - **网页不能再自己向终端发送内容**: A page or iframe in the Web tab or terminal-browser could type into a terminal, and a plain shell ran it. The annotator now runs out of the page's reach, and an annotation goes only to a running agent.
 - **大文件没保存的内容重启后也还在**: Unsaved text in the Files editor is kept over a restart when the files are large, on this machine or over SSH. Past 8 MiB in one tab, the file that no longer fits says so and offers to save.
 - **SSH 大文件完整传输**: Files over 8 MB downloaded from, opened from or uploaded to an SSH machine arrive whole. A lost line, or a file that changes on the way, is reported as a failure and never leaves a cut file under its name.

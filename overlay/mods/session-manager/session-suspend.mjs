@@ -599,6 +599,29 @@ export async function terminateAgentTerminal(
   };
 }
 
+// The bottom of a screen, from the last line with a word in it: a prompt can end in a line that is only a sign, and
+// the second line of an unfinished command can show that same sign.
+function bottomOf(screen) {
+  const lines = String(screen ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
+  let from = lines.length - 1;
+  while (from > 0 && !/[\p{L}\p{N}]/u.test(lines[from])) from--;
+  return lines.slice(Math.max(from, 0)).join("\n");
+}
+
+// What the terminal shows while nobody has typed. A resume types only where it still looks like this: nothing else
+// tells a prompt from half a command, and Enter would run that. Most prompts end in a sign and what an agent prints
+// when it leaves does not, so a shell that starts slowly is given time.
+async function readPrompt(hcRead, addr, pollWait) {
+  let prompt = "";
+  for (let i = 0; i < 12; i++) {
+    await sleep(pollWait);
+    const next = bottomOf(await hcRead(addr, 1));
+    if (next && next === prompt && /[^\p{L}\p{N}]$/u.test(next)) break;
+    prompt = next;
+  }
+  return prompt;
+}
+
 export async function runSuspendAction({
   suspendedPath,
   payload = {},
@@ -627,7 +650,7 @@ export async function runSuspendAction({
 
   const termResults = await runPool(candidates, concurrency, async (cand) => {
     const res = await terminateAgentTerminal(cand, { hcExec, hcGet, hcRead, hcKill, timings, allowSignals, killFn });
-    return { cand, res };
+    return { cand, res, prompt: res.exited && res.shellAlive ? await readPrompt(hcRead, cand.address, timings.settleWait ?? 200) : "" };
   });
 
   const suspendedEntries = [];
@@ -635,7 +658,7 @@ export async function runSuspendAction({
   const failedExit = [];
 
   for (let i = 0; i < termResults.length; i++) {
-    const { cand, res } = termResults[i];
+    const { cand, res, prompt } = termResults[i];
     if (!res.exited) {
       failedExit.push({ address: cand.address, tab: cand.tab, title: cand.title, reason: res.method || "timeout" });
       continue;
@@ -687,6 +710,7 @@ export async function runSuspendAction({
         resumeCommand: resolved.command,
         resumeArgv: resolved.argv || [],
         shellWrapped: Boolean(res.shellWrapped && res.shellAlive),
+        prompt,
       });
     } else {
       // Genuine brand-new empty agent (no message sent, no session ID) -> close cleanly, do not restore!
@@ -765,6 +789,12 @@ export async function runSendBatchAction({
       await sleep(pollWait);
       info = await hcGet(addr);
     }
+
+    // Anything but the recorded prompt belongs to the person or to a program. A screen that is still blank is a shell on
+    // its way up. A reopened window draws the prompt without the blanks zsh put before it after output that ends mid-line.
+    const screen = await hcExec(["read", addr, "--lines", "1"], addr.includes("/") ? 10000 : 4000);
+    const untouched = [item.prompt, item.prompt?.replace(/^.*? {20,}/, ""), ""];
+    if (screen.code !== 0 || !untouched.includes(bottomOf(screen.stdout))) return { address: addr, ok: false, reason: "terminal-occupied" };
 
     // Where an agent has run before, the core waits about 5.2 s for a turn to start before it answers.
     const r = await hcExec(["send", "--force", addr, cmd], addr.includes("/") ? 12000 : 8000);

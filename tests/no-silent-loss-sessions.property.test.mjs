@@ -1,4 +1,4 @@
-// NL1-NL13: closing, suspending or resuming an agent never silently loses a draft, interrupts work, starts a second
+// NL1-NL14: closing, suspending or resuming an agent never silently loses a draft, interrupts work, starts a second
 // copy, or drops permission checks, and a deleted session can be restored later. The mods run for real against a stubbed `herdr`; the assertions are what Herdr
 // is asked to do and what the person is shown.
 import test, { after } from "node:test";
@@ -14,7 +14,8 @@ import { computeSourceFingerprint } from "../overlay/mods/session-manager/sessio
 import { runBatchClose, runBatchDelete, runCatalog, runDelete, runOpen, runSyncRemote } from "../overlay/mods/session-manager/space-sessions.mjs";
 import { createFastHcRunner } from "../overlay/mods/session-manager/hc-rpc.mjs";
 import { runPreflightAction, runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
-import { runSendBatchAction, runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
+import { runSaveStateAction, runSendBatchAction, runSuspendAction } from "../overlay/mods/session-manager/session-suspend.mjs";
+import { collectSuspendCandidates } from "../overlay/mods/session-manager/core.js";
 
 const MODS = path.join(path.dirname(fileURLToPath(import.meta.url)), "../overlay/mods");
 const FLAG = "--dangerously-skip-permissions";
@@ -616,12 +617,90 @@ test("NL10: the resume command is typed once, even when the core is slow to answ
 
     // The core's own wait, measured at 5.2 s, fits in what a resume allows it.
     let live = shellTerm("t1");
-    const slow = { hcGet: async () => live, hcExec: async (args, ms) => { live = agentTerm("t1", ["claude", "--resume", "sess-0001"]); return ms > 5200 ? { code: 0, stdout: "", stderr: "" } : { code: 1, stdout: "", stderr: "timeout" }; } };
+    const slow = { hcGet: async () => live, hcExec: async (args, ms) => { if (args[0] === "read") return { code: 0, stdout: "", stderr: "" }; live = agentTerm("t1", ["claude", "--resume", "sess-0001"]); return ms > 5200 ? { code: 0, stdout: "", stderr: "" } : { code: 1, stdout: "", stderr: "timeout" }; } };
     const r = await runSendBatchAction({ runner: slow, homeDir: home, payload: { items: [{ address: "t1", command: "claude --resume sess-0001", sessionId: "sess-0001", agent: "claude" }], timings: { shellPollWait: 1 } } });
     assert.deepEqual(r.results, [{ address: "t1", ok: true, reason: "started" }]);
     live = shellTerm("t1");
     const reset = await runShellWrappedRestart({ runner: slow, homeDir: home, lockPath: path.join(home, "lock.json"), payload: { address: "t1", mode: "shell-reset" } });
     assert.deepEqual([reset.ok, reset.reason], [true, ""]);
+  } finally { runner?.close(); server.close(); fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+// ---- Resuming never runs what the person had half typed ----
+
+test("NL14: text waiting at a shell prompt is never run by a resume: it stays there, and the session opens in a new tab", posix, async () => {
+  const home = tmpHome(), file = path.join(home, "app/data/session-manager/suspended.json"), ids = ["1", "2", "3", "4", "5", "6"];
+  const ran = [], terms = {}, wait = (ms) => new Promise((r) => setTimeout(r, ms).unref());
+  let runner, answerAfter = 0;
+  // The core as measured: it answers one connection's requests in turn, holds a send while unsent text is fresh (60 s,
+  // here 400 ms), then types it behind that text, and drops it when the connection closes first.
+  const server = net.createServer((sock) => {
+    let open = true, turn = Promise.resolve();
+    sock.unref();
+    sock.on("error", () => {});
+    sock.on("close", () => { open = false; });
+    const answer = async ({ id, method, params: p }) => {
+      const t = terms[p.terminal];
+      let result = {};
+      if (method === "terminal.get") result = t.info;
+      if (method === "terminal.read") result = { text: t.screen + t.line };
+      if (method === "terminal.keys") Object.assign(t, { info: shellTerm(p.terminal), screen: `Bye%${" ".repeat(80)}~/w\n> ` });
+      if (method === "terminal.send") {
+        if (t.fresh) await wait(400);
+        if (!open) return;
+        ran.push(t.line + p.text);
+        Object.assign(t, { line: "", fresh: false, info: agentTerm(p.terminal, p.text.split(" ")) });
+        await wait(answerAfter);
+      }
+      if (open) sock.write(`${JSON.stringify({ id, result })}\n`);
+    };
+    sock.on("data", (d) => { for (const line of String(d).split("\n").filter(Boolean)) turn = turn.then(() => answer(JSON.parse(line))); });
+  });
+  try {
+    await new Promise((r) => server.listen(path.join(home, "s"), r));
+    runner = createFastHcRunner({ socketPath: path.join(home, "s"), resolveBinFn: () => "/usr/bin/false", homeDir: home });
+    reset(home);
+    S.D.spaces = [{ id: "s1", name: "work", folder: "/w", machine: null, active: true, tabs: ids.map((n) => ({ id: `tb${n}`, name: `Tab ${n}` })) }];
+    S.D.panes = ids.map((n) => ({ pane: `p${n}`, tab: `tb${n}`, terminal: `t${n}`, cwd: "/w", program: { key: "claude", agent: true, shell: false } }));
+    for (const n of ids) terms[`t${n}`] = { line: "", screen: "❯ ", info: agentTerm(`t${n}`, ["claude", "--resume", `sess-000${n}`]) };
+    S.D.terminals = Object.values(terms).map((t) => t.info);
+    const cap = collectSuspendCandidates({ machine: "", spacesList: S.D.spaces, panesList: S.D.panes, terminalsList: S.D.terminals, sessions: [], homeDir: home });
+    assert.equal((await runSuspendAction({ suspendedPath: file, payload: { machine: "", ...cap, timings: { settleWait: 5 } }, runner, homeDir: home })).suspendedCount, 6);
+
+    // The first is left alone; a reopened window draws its prompt without the blanks zsh put before it. The others: text
+    // from a while ago, text from just now, a program's question, a command that goes on in a second line and looks like
+    // the prompt there, and one whose last line is the end of the prompt.
+    terms.t1.screen = "~/w\n> ";
+    terms.t2.line = "rm -rf notes ";
+    Object.assign(terms.t3, { line: "git push -f ", fresh: true });
+    terms.t4.screen += "./clean.sh\nDelete all? [y/N] ";
+    terms.t5.screen += "rm -rf notes \\\n> ";
+    terms.t6.screen += "rm -rf \\\nw\n> ";
+    S.D.terminals = Object.values(terms).map((t) => t.info);
+    S.exec = async () => ({ code: 0, stdout: '{"running":[]}', stderr: "" });
+    const { default: SessionManager } = await import("../overlay/mods/session-manager/main.js?half-typed");
+    const cx = makeCx(), view = new SessionManager();
+    view.init({}, cx);
+    view.runSuspendWorker = async (action, payload) => (action === "send-batch" ? runSendBatchAction({ payload, runner, homeDir: home }) : runSaveStateAction({ suspendedPath: file, payload }));
+    await cx.idle();
+    view.toggleSuspendForMachine("", cx, "resume");
+    await cx.idle();
+    await wait(500);
+    assert.deepEqual(ran, ["claude --resume sess-0001"]);
+    assert.deepEqual([terms.t2.line, terms.t3.line], ["rm -rf notes ", "git push -f "]);
+    assert.deepEqual(S.runs.filter((r) => r[0] === "tab.new").map((r) => [r[1].space, /sess-\d+/.exec(r[1].argv.join(" "))[0]]), [["s1", "sess-0002"], ["s1", "sess-0003"], ["s1", "sess-0004"], ["s1", "sess-0005"], ["s1", "sess-0006"]]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).byMachine, {});
+
+    // Text begun after that look: the resume gives up first, and must not go in later either.
+    ran.length = 0;
+    assert.equal((await runner.hcExec(["send", "--force", "t3", "claude --resume x"], 200)).code, 1);
+    await wait(500);
+    assert.deepEqual([ran, terms.t3.line], [[], "git push -f "]);
+
+    // Several at once do not wait for each other's answers until the last ones run out of time.
+    Object.assign(terms.t3, { line: "", fresh: false });
+    answerAfter = 300;
+    assert.deepEqual((await Promise.all(["t1", "t2", "t3"].map((t) => runner.hcExec(["send", "--force", t, "x"], 800)))).map((r) => r.code), [0, 0, 0]);
   } finally { runner?.close(); server.close(); fs.rmSync(home, { recursive: true, force: true }); }
 });
 

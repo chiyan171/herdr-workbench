@@ -511,7 +511,7 @@ export async function runOpen({ dataDir, payload = {}, homeDir = os.homedir(), h
       });
       const sent = await runSendBatchAction({
         payload: {
-          items: [{ address: inPlaceAddr, command, sessionId: String(s.id), agent: s.agent, title: s.title }],
+          items: [{ address: inPlaceAddr, command, sessionId: String(s.id), agent: s.agent, title: s.title, prompt: suspEntry?.prompt }],
           timings: payload.timings ?? { shellPollWait: 250, shellMaxPolls: machine ? 40 : 24 },
         },
         homeDir, hcBin, env, ...(mockBinDir ? { mockBinDir } : {}), runner: activeRunner,

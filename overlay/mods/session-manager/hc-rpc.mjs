@@ -304,8 +304,11 @@ export function createFastHcRunner({
     if (client) {
       const spec = parseRpcCommand(args);
       if (spec) {
+        // The core answers one connection's requests in turn, and a send can take seconds. One it still holds because
+        // the person has unsent text there is typed behind that text later, unless its connection is closed.
+        const conn = spec.method === "terminal.send" ? new PersistentJsonRpcSocket(resolvedSock) : client;
         try {
-          const result = await client.call(spec.method, spec.params, timeoutMs);
+          const result = await conn.call(spec.method, spec.params, timeoutMs);
           if (spec.mode === "read") {
             const text = typeof result === "string" ? result : (typeof result?.text === "string" ? result.text : "");
             return { code: 0, stdout: text, stderr: "" };
@@ -318,6 +321,8 @@ export function createFastHcRunner({
           // Typed already, only the answer is late: typing it again would go to whatever runs there by now.
           if (err.timedOut && (spec.method === "terminal.send" || spec.method === "terminal.keys")) return { code: 1, stdout: "", stderr: err.message };
           // Transport/socket failure: transparently fall back to CLI.
+        } finally {
+          if (conn !== client) conn.close();
         }
       }
     }

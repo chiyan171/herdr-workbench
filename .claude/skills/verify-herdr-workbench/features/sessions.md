@@ -29,6 +29,7 @@ Preconditions:
 - **Resume the queue.** The button at the top right now reads `▶ 恢复 (n)`. Take its point from `node $V text`, then `click` it. `$L` shows a new `start --resume`.
 - **Resume from the keyboard.** With a queue and the panel showing: `node $V do session-manager.resume`. It asks nothing. Run three times in a row, it starts each agent once.
 - **Resume after the core stopped.** Suspend, quit the window, `node $V hc server stop`, `node $V restart`, then resume. The agent comes back and the queue is empty.
+- **Resume over half-typed text.** Suspend, type `touch wbv-typed ` in the agent's old terminal without Enter, then resume. The text is still at the prompt, the agent runs in a new tab, and the folder has no `wbv-typed`. Look again after 60 s: the core holds a send behind fresh text for that long.
 - **Resume in a folder that moved.** Suspend an agent, move its folder, resume. Its shell prints `no such file or directory` and the entry stays in the queue.
 - **Close with a draft.** Fresh `up`, `node $V agent`, `node $V type "half draft"`. Open the space with `node $V click 22,130`, then `node $V click 243,157`, the `×` on the row of the session in front. A dialog says the agent holds unsent text. Enter and Esc keep it: `node $V ls` still lists the terminal. With an empty input box the tab closes at once.
 - **Resume one that is running.** Fresh `up`, `node $V agent`, `node $V key ctrl-cmd-s`, `node $V click "Explain the seed answer"`. The detail offers only `运行中 · 跳转标签页`; `node $V gone "恢复对话到"` passes.
@@ -40,8 +41,8 @@ Preconditions:
 
 - `session-manager.*` commands fail with `unknown command` unless the Sessions panel is showing.
 - `ctrl-cmd-s` closes the Sessions tab when it is already in front. If a `session-manager.*` command is unknown right after it, press it again.
-- Resuming several agents takes about 5 s for each one. Wait before counting `start` lines.
-- Text waiting at the shell prompt of a suspended terminal is not safe: resume types behind it. Leave the prompt empty.
+- Resuming several agents starts four at a time, about 6 s for each group. Wait before counting `start` lines.
+- Resume types into the old terminal only while that still ends in the bare prompt recorded at the suspend. If it ends in anything else, such as waiting text, a program's question or another folder after `cd`, the terminal is left alone and the agent starts in a new tab.
 - The stub reads whole lines, so ctrl+d hands it an unfinished draft as if it had been sent. A `got` line at the moment of a suspend comes from the stub, not from the mod.
 - The stub leaves `~/.claude/sessions/<pid>.json` while it runs, as Claude does. Killed instead of quit, it leaves the file behind, like a crash.
 - Every `agent` tab resumes the same seeded session. The first one takes its title; the others are listed as `新建 Claude 会话`.

@@ -2545,6 +2545,7 @@ export function normalizeSuspendStore(raw) {
           resumeCommand,
           resumeArgv,
           shellWrapped: e.shellWrapped !== false,
+          prompt: String(e.prompt || ""),
         };
       });
     if (entries.length > 0) {
