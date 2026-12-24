@@ -802,7 +802,7 @@ export class ForgeController {
   cachedRich(raw, itemCtx) {
     const s = String(raw ?? "");
     const capped = s.length > 32768 ? s.slice(0, 32768) + "\n\n…（内容过长，已截断显示）" : s;
-    const k = `${capped}\0${itemCtx?.repo || ""}\0${itemCtx?.webUrl || ""}`;
+    const k = `${capped}\0${itemCtx?.host || ""}\0${itemCtx?.repo || ""}\0${itemCtx?.webUrl || ""}`;
     const hit = this._richCache.get(k);
     if (hit) return hit;
     const norm = normalizeForgeMarkdown(capped);
@@ -1514,7 +1514,7 @@ export class ForgeController {
       const cutNote = () => div().flex_none().text_size(11).text_color(t.blocked)
         .child(`Diff 太长，已显示 ${DIFF_SHOWN} / 共 ${this.diffPreview.length} 字符。完整内容请点「浏览器打开」。`);
       const reviewRemote = itemRepo ? resolveVerifiedRemoteEntry(ctx?.remotes, this.provider, itemRepo, { direction: "fetch" }) : null;
-      const itemCtx = { provider: this.provider, host: this.cfg?.host || (isGl ? "" : "github.com"), repo: itemRepo, webUrl: it.url };
+      const itemCtx = { provider: this.provider, host: (this.cfg && accountOf(this.cfg, this.provider, itemRepo).host) || (isGl ? "" : "github.com"), repo: itemRepo, webUrl: it.url };
       const bodyScroll = div().flex_1().w_full().min_h(0).relative().overflow_hidden()
         .child(v_flex().id(`fg-det-${this.provider}`).absolute().inset_0().overflow_y_scroll().track_scroll(this.detailScroll).p(12).gap(10)
           .when(this.subTab === "overview", (e) => e

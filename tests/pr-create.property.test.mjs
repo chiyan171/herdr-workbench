@@ -162,6 +162,13 @@ for (const provider of ["github", "gitlab"]) test(`${provider}: each repository 
     });
     assert.deepEqual(wrong, []);
     assert.deepEqual([...new Set(calls.map((c) => c.token))].sort(), ["tok-me", "tok-work"], "both were asked");
+    // A picture in the text of a pull request is on the server of its repository's account.
+    w.view.cfg = { ...w.view.cfg, host: "other.test", profiles: w.view.cfg.profiles.map((p) => (p.id === "me" ? { ...p, host: "other.test" } : p)) };
+    w.draw().render(); await settle();
+    const shown = { url: "", body: "![shot](/uploads/1/shot.png)" };
+    w.view.detail = { ...w.view.detail, ...shown }; w.view.items = w.view.items.map((i) => ({ ...i, ...shown }));
+    w.draw().render(); await settle();
+    assert.deepEqual([...w.view.attachState.keys()], [`https://${host}/o/r/uploads/1/shot.png`]);
   } finally { await saveForgeConfig({}); }
 });
 
