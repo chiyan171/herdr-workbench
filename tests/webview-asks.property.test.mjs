@@ -67,8 +67,8 @@ before(async () => {
 
   // The host under test, with the probe, and never beside the person's own Herdr.
   const swift = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
-  const built = swift.replace("\napp.run()", "\nstartProbe(dataRootArg)\napp.run()").replaceAll('== "Herdr"', '== "no such app"');
-  assert.equal(built.split('"Herdr"').length, swift.split('"Herdr"').length - 2);
+  const built = swift.replace("\napp.run()", "\nstartProbe(dataRootArg)\napp.run()");
+  assert.notEqual(built, swift);
   fs.mkdirSync(root, { recursive: true });
   fs.writeFileSync(path.join(tmp, "main.swift"), built);
   fs.copyFileSync(path.join(REPO_ROOT, "tests/webview-probe.swift"), path.join(tmp, "webview-probe.swift"));
@@ -313,14 +313,46 @@ test("find walks through the matches with keys and buttons", { skip, timeout: 60
   await until("the word that was asked for", async () => String(await at()) === "Apfel,33");
 });
 
+test("with two Herdr windows a page goes to its own, and to none it can't tell apart", { skip, timeout: 60000 }, async (t) => {
+  // Real programs with the folder each Herdr has, and windows far off the screen.
+  const herdr = async (env) => {
+    const p = spawn(process.execPath, ["-e", "console.log(1); setInterval(() => {}, 1000)"], { env, stdio: ["ignore", "pipe", "ignore"] });
+    t.after(() => p.kill());
+    await new Promise((r) => p.stdout.once("data", r));
+    return p.pid;
+  };
+  const other = await herdr({ HOME: "/opt/ana" }), mine = await herdr({ HOME: "/opt/ana", HERDR_APP_HOME: tmp });
+  const window = (pid, number, x, Width, Height) => ({ pid, number, bounds: { X: x, Y: 0, Width, Height } });
+  const theirs = window(other, 900001, -20000, 1920, 1080), own = window(mine, 900002, -9000, 1280, 820);
+  const screen = (...herdrs) => probe({ herdrs });
+  t.after(() => screen());
+  await open(`${base}/plain`);
+  const show = async () => { await host("/sync", { tabId: "a", activeTabId: "a", visible: true, rect: { x: 300, y: 100, w: 900, h: 600, vpW: 1280, vpH: 820 } }); return host("/health"); };
+
+  await screen(theirs);
+  assert.deepEqual([(await show()).visible, (await host("/state?tabId=a")).error], [false, ""], "not over the other one, though it is the only one");
+  for (const list of [[theirs, own], [own, theirs]]) {
+    await screen(...list);
+    const on = await show();
+    assert.deepEqual([on.visible, on.herdrWinId, on.panelFrame[0], on.panelFrame[2]], [true, 900002, -8700, 900], "its own, though the other one is bigger");
+  }
+  await screen(theirs);
+  await until("it to go with its own window", async () => !(await host("/health")).visible);
+
+  await screen(window(1, 900003, -9000, 1280, 820)); // macOS does not say how this program was started
+  assert.equal((await show()).visible, false);
+  assert.match((await host("/state?tabId=a")).error, /认不出/);
+  assert.equal((await probe({ home: await herdr({ HOME: "/opt/ana" }) })).home, "/opt/ana/.config/herdr-app");
+});
+
 // The mods as they are, on a Herdr that is faked here. Their commands really run.
 const W = globalThis.__webviewAsks = { shared: new Map(), notes: [] };
 W.exec = (cmd, args) => new Promise((r) => { const c = spawn(cmd, args, { env: { ...process.env, HOME: tmp, CFFIXED_USER_HOME: tmp } }); let out = "", err = ""; c.stdout.on("data", (d) => { out += d; }); c.stderr.on("data", (d) => { err += d; }); c.on("close", (code) => r({ code, stdout: out, stderr: err })); });
 const fake = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 const kit = "export class View {} const el = () => el; export const div = el, h_flex = el, v_flex = el, Input = {}, InputState = {};";
 const FAKES = { "gpui-kit": kit, "gpui-base": kit, herdr: `const W = globalThis.__webviewAsks, no = () => null;
-  export const appHome = () => W.home, home = appHome, exec = (...a) => W.exec(...a), shared = (k) => W.shared.get(k), setShared = (k, v) => { W.shared.set(k, v); }, notify = (n) => { W.notes.push(n); }, window = () => ({ platform: W.platform });
-  export const checking = no, focused = no, layout = no, nextCommand = no, panes = no, props = no, settings = no, spaces = no, theme = no;` };
+  export const appHome = () => W.home, home = appHome, exec = (...a) => W.exec(...a), shared = (k) => W.shared.get(k), setShared = (k, v) => { W.shared.set(k, v); }, notify = (n) => { W.notes.push(n); }, window = () => ({ platform: W.platform }), terminals = () => [];
+  export const checking = no, focused = no, hc = no, layout = no, nextCommand = no, panes = no, props = no, run = no, settings = no, spaces = no, theme = no;` };
 registerHooks({ resolve: (spec, ctx, next) => (FAKES[spec] ? fake(FAKES[spec]) : next(spec, ctx)) });
 
 test("a host that still runs from before an update is replaced, whichever mod is first", { skip, timeout: 60000 }, async () => {
@@ -339,12 +371,12 @@ test("a host that still runs from before an update is replaced, whichever mod is
     fs.mkdirSync(path.dirname(src), { recursive: true });
     fs.copyFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), src);
     fs.copyFileSync(path.join(tmp, "webview-asks"), path.join(data, "herdr-webview")); // as install.sh leaves it: newer than its source
-    const old = spawn(process.execPath, ["-e", `const s = require("http").createServer((q, r) => r.end("{\\"ok\\":true,\\"v\\":1}")).listen(0, "127.0.0.1", () => { const at = { v: 1, pid: process.pid, port: s.address().port, token: "t" }; require("fs").writeFileSync(${JSON.stringify(path.join(data, "daemon.json"))}, JSON.stringify(at)); })`], { stdio: "ignore" });
+    const old = spawn(process.execPath, ["-e", `const s = require("http").createServer((q, r) => r.end("{\\"ok\\":true,\\"v\\":1}")).listen(0, "127.0.0.1", () => { const at = { v: 1, pid: process.pid, port: s.address().port, token: "t" }; require("fs").writeFileSync(${JSON.stringify(path.join(data, "daemon.json"))}, JSON.stringify(at)); })`, path.join(data, "daemon.json")], { stdio: "ignore" });
     const was = await until("the old host", () => { try { return JSON.parse(fs.readFileSync(path.join(data, "daemon.json"), "utf8")); } catch { return null; } });
     W.shared.set("web.daemon", { port: was.port, token: was.token });
     const now = await start();
     try {
-      assert.deepEqual([now.v, now.port === was.port], [2, false], name);
+      assert.deepEqual([now.v, now.port === was.port], [3, false], name);
       assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data, "daemon.json"), "utf8")).port, now.port);
       await until("the old one to end", () => old.exitCode !== null || old.signalCode !== null);
     } finally {
@@ -352,6 +384,19 @@ test("a host that still runs from before an update is replaced, whichever mod is
       process.kill(JSON.parse(fs.readFileSync(path.join(data, "daemon.json"), "utf8")).pid);
     }
   }
+});
+
+test("a host that starts leaves alone a program that has the old one's number by now", { skip, timeout: 30000 }, async () => {
+  const data = path.join(tmp, "after-a-crash"), state = path.join(data, "daemon.json");
+  fs.mkdirSync(data);
+  const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  fs.writeFileSync(state, JSON.stringify({ v: 1, pid: other.pid, port: 9, token: "t" }));
+  const host = spawn(path.join(tmp, "webview-asks"), [state, data], { stdio: "ignore", env: { ...process.env, CFFIXED_USER_HOME: tmp } });
+  try {
+    await until("the host", () => JSON.parse(fs.readFileSync(state, "utf8")).pid === host.pid);
+    await sleep(200);
+    assert.deepEqual([other.exitCode, other.signalCode], [null, null]);
+  } finally { other.kill(); host.kill(); }
 });
 
 test("without WebKit the browser tab says so and starts nothing", async () => {

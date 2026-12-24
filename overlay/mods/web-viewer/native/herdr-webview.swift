@@ -9,7 +9,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 2
+let DAEMON_VERSION = 3
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -992,6 +992,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
 final class WebViewDaemon: NSObject, NSApplicationDelegate {
   let stateFile: String
   let dataRoot: String
+  let herdrAppHome: String
   let annotatorDataRoot: String
   let overlayScriptPath: String
   let annotatorDaemonScriptPath: String
@@ -1009,6 +1010,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var herdrPid: Int32 = 0
   private var herdrWinId: Int = 0
   private var lastHerdrBounds = CGRect.zero
+  private var ours: [Int32: Bool] = [:]
+  private var unsure = false
   private var trackTimer: Timer?
   private var idleTimer: Timer?
   private var lastActivity = Date()
@@ -1021,7 +1024,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     self.dataRoot = dataRoot
     let herdrDataDir = URL(fileURLWithPath: dataRoot).deletingLastPathComponent().path
     self.annotatorDataRoot = "\(herdrDataDir)/browser-annotator"
-    let herdrAppHome = URL(fileURLWithPath: herdrDataDir).deletingLastPathComponent().path
+    self.herdrAppHome = URL(fileURLWithPath: herdrDataDir).deletingLastPathComponent().path
     self.overlayScriptPath = "\(herdrAppHome)/mods/browser-annotator/annotator-overlay.js"
     self.annotatorDaemonScriptPath = "\(herdrAppHome)/mods/browser-annotator/annotator-daemon.mjs"
     super.init()
@@ -1229,10 +1232,19 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     trackTimer = nil
   }
 
+  /// Is it the Herdr this host works for? Another one, as for a test, has a folder and pages of its own. Nil when it can't be told.
+  private func isOurs(_ pid: Int32) -> Bool? {
+    if let known = ours[pid] { return known }
+    guard let home = appHome(of: pid) else { return nil }
+    ours[pid] = home == URL(fileURLWithPath: herdrAppHome).resolvingSymlinksInPath().path
+    return ours[pid]
+  }
+
   private func findHerdrWindow() -> (pid: Int32, num: Int, bounds: CGRect, buriedBehindHerdr: Bool)? {
-    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-      return nil
-    }
+    guard let list = windowList() else { return nil }
+    unsure = false
+    var running: Set<Int32> = []
+    defer { ours = ours.filter { running.contains($0.key) } }
     let selfNum = panel?.windowNumber ?? 0
     var panelZ: Int = -1
     var best: (Int32, Int, CGRect, Int)? = nil
@@ -1249,8 +1261,10 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
             let pid = w[kCGWindowOwnerPID as String] as? Int32,
             let bd = w[kCGWindowBounds as String] as? [String: Any],
             let r = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
-      let matches = (herdrPid > 0 && pid == herdrPid) || owner == "Herdr"
-      if !matches { continue }
+      if owner != "Herdr" { continue }
+      running.insert(pid)
+      guard let mine = isOurs(pid) else { unsure = true; continue }
+      if !mine { continue }
       let area = r.width * r.height
       if area > bestArea {
         bestArea = area
@@ -1266,9 +1280,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     guard let front = NSWorkspace.shared.frontmostApplication else { return false }
     let selfPid = ProcessInfo.processInfo.processIdentifier
     if front.processIdentifier == selfPid { return true }
-    if herdrPid > 0 && front.processIdentifier == herdrPid { return true }
-    if front.localizedName == "Herdr" { return true }
-    return false
+    return front.localizedName == "Herdr" && isOurs(front.processIdentifier) == true
   }
 
   private func computePanelFrame(herdrBounds: CGRect) -> NSRect? {
@@ -1623,7 +1635,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       "canGoForward": slot.webView.canGoForward,
       "loading": slot.isLoading || slot.webView.isLoading,
       "zoom": slot.pageZoom,
-      "error": slot.lastError,
+      "error": slot.lastError.isEmpty && unsure ? "认不出哪个窗口是这个 Herdr，所以没有显示网页。可以用外部浏览器打开。" : slot.lastError,
       "overlayMounted": slot.overlayMounted,
       "childPickerRegistered": slot.childPickerRegistered,
       "activeTabId": activeTabId,
@@ -1684,7 +1696,6 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       return
     }
 
-    if let pid = (body["herdrPid"] as? NSNumber)?.int32Value, pid > 0 { herdrPid = pid }
     applyAppearance(body["appearance"] as? String)
     if (body["visible"] as? Bool) != false {
       parseRect(body["rect"] as? [String: Any])
@@ -1929,9 +1940,32 @@ func terminatePreviousDaemon(stateFile: String) {
   guard let raw = try? Data(contentsOf: URL(fileURLWithPath: stateFile)),
         let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
         let oldPid = (st["pid"] as? NSNumber)?.int32Value,
-        oldPid > 1, oldPid != myPid else { return }
+        oldPid > 1, oldPid != myPid, isHost(oldPid, of: stateFile) else { return }
   _ = Darwin.kill(oldPid, SIGTERM)
 }
+
+/// Was this process started with that state file? After a crash the number in the file may be any program's.
+func isHost(_ pid: Int32, of stateFile: String) -> Bool { startedWith(pid).contains(stateFile) }
+
+/// The path, the arguments and the environment a program was started with. Empty when macOS does not tell.
+func startedWith(_ pid: Int32) -> [String] {
+  var mib = [CTL_KERN, KERN_PROCARGS2, pid], size = 0
+  guard sysctl(&mib, 3, nil, &size, nil, 0) == 0 else { return [] }
+  var raw = [UInt8](repeating: 0, count: size)
+  guard sysctl(&mib, 3, &raw, &size, nil, 0) == 0 else { return [] }
+  return raw[..<size].split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+}
+
+/// The folder a running Herdr uses, or nil when it can't be told.
+func appHome(of pid: Int32) -> String? {
+  let started = startedWith(pid)
+  func variable(_ name: String) -> String? { started.last { $0.hasPrefix("\(name)=") }.map { String($0.dropFirst(name.count + 1)) } }
+  guard let home = variable("HERDR_APP_HOME") ?? variable("HOME").map({ "\($0)/.config/herdr-app" }) else { return nil }
+  return URL(fileURLWithPath: home).resolvingSymlinksInPath().path
+}
+
+/// Every window on the screen. A test puts its own here.
+var windowList: () -> [[String: Any]]? = { CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] }
 
 // MARK: - Entry Point
 

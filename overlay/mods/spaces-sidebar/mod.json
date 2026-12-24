@@ -19,6 +19,12 @@
       "words": "space new"
     },
     {
+      "title": "Dev Servers of This Space",
+      "command": "spaces-sidebar.dev-servers",
+      "group": "Spaces",
+      "words": "port localhost listen browser tunnel 端口"
+    },
+    {
       "title": "Fold All Folders",
       "command": "spaces-sidebar.fold-all",
       "group": "Spaces",

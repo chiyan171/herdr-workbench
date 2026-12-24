@@ -145,7 +145,7 @@ try {
       else recordSkip("wkwebview-preload-adopt", `binary not built at ${wvBin}`);
     } else {
     const sf = path.join(tmp, "wv.json");
-    const child = spawn(wvBin, [sf, tmp], { stdio: "ignore" });
+    const child = spawn(wvBin, [sf, tmp], { stdio: "ignore", env: { ...process.env, CFFIXED_USER_HOME: tmp } });
     try {
       let st = null;
       for (let i = 0; i < 60 && !st; i++) { try { st = JSON.parse(fs.readFileSync(sf, "utf8")); } catch {} await sleep(40); }
