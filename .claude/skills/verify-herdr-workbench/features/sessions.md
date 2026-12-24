@@ -41,7 +41,7 @@ Preconditions:
 
 - `session-manager.*` commands fail with `unknown command` unless the Sessions panel is showing.
 - `ctrl-cmd-s` closes the Sessions tab when it is already in front. If a `session-manager.*` command is unknown right after it, press it again.
-- Resuming several agents starts four at a time, about 6 s for each group. Wait before counting `start` lines.
+- Resuming several agents starts four at a time, about 1.5 s for each group. Wait before counting `start` lines.
 - Resume types into the old terminal only while that still ends in the bare prompt recorded at the suspend. If it ends in anything else, such as waiting text, a program's question or another folder after `cd`, the terminal is left alone and the agent starts in a new tab.
 - The stub reads whole lines, so ctrl+d hands it an unfinished draft as if it had been sent. A `got` line at the moment of a suspend comes from the stub, not from the mod.
 - The stub leaves `~/.claude/sessions/<pid>.json` while it runs, as Claude does. Killed instead of quit, it leaves the file behind, like a crash.
