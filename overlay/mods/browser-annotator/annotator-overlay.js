@@ -5,7 +5,7 @@
 // - Zero passive:false wheel/mousemove/click listeners & zero iframe MutationObserver when closed/idle
 // - Strict DOM + listener singleton & anti-downgrade guard
 
-export const OVERLAY_VERSION = 9;
+export const OVERLAY_VERSION = 10;
 
 const SHARED_CSS_SEL = `function cssSelector(el) {
     if (!el || el.nodeType !== 1) return "";
@@ -93,7 +93,7 @@ export const OVERLAY_SCRIPT = `(() => {
     .btn.danger { color: #dc2626; }
     .vtab { border: none; background: transparent; color: #64748b; padding: 3px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; }
     .vtab.on { background: #e2e8f0; color: #0f172a; }
-    .status { font-size: 11px; color: #2563eb; min-height: 14px; }
+    .status { font-size: 11px; color: #2563eb; min-height: 14px; padding: 0 10px 8px; background: #f8fafc; }
     .empty { font-size: 12px; color: #64748b; padding: 10px 4px; text-align: center; }
     .canvas-wrap { position: fixed; inset: 0; pointer-events: auto; background: rgba(15,23,42,0.72); align-items: center; justify-content: center; flex-direction: column; gap: 10px; display: none; }
     .canvas-bar { display: flex; gap: 6px; background: #fff; padding: 6px 10px; border-radius: 10px; align-items: center; box-shadow: 0 6px 20px rgba(0,0,0,0.22); }
@@ -255,8 +255,8 @@ export const OVERLAY_SCRIPT = `(() => {
             <button class="btn flex-none undo-drop" data-act="undo-drop" hidden>↩ 撤销</button>
             <button class="btn primary flex-1" data-act="submit">🤖 提交给 Agent 修复</button>
           </div>
-          <div class="status"></div>
         </div>
+        <div class="status"></div>
       </div>
       <div class="canvas-wrap">
         <div class="canvas-bar">
