@@ -18,7 +18,7 @@ import { openTunnel, tunnelTo } from "./port-tunnel.js";
 import { HOST_GAVE_UP, WIDTH_NAMES, countHostStart, resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
 
 // DAEMON_VERSION in herdr-webview.swift: one that still runs from before an update is not used.
-const HOST_VERSION = 6;
+const HOST_VERSION = 7;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -167,6 +167,8 @@ export default class WebViewer extends View {
     this.targetUrl = String(p.url || "");
     this.targetFile = String(p.file || "");
     this.readRoot = String(p.readRoot || "");
+    // The ticket of the agent that had this tab made: the host asks before the page loads. An old one is that of a tab Herdr opens again for the person.
+    this.agent = Date.now() - parseInt(p.agent, 10) < 180000 ? String(p.agent) : "";
     this.title = webTabLabel(this.targetFile || this.targetUrl);
     this.canGoBack = false;
     this.canGoForward = false;
@@ -394,6 +396,7 @@ export default class WebViewer extends View {
             visible: job.visible,
             appearance: this.lastAppearance,
             force: Boolean(job.forceOpen),
+            agent: this.agent || undefined,
           }
           : {
             tabId: this.tabId,
@@ -439,6 +442,7 @@ export default class WebViewer extends View {
     if (typeof res.dark === "boolean") this.dark = res.dark;
     if (typeof res.title === "string" && res.title) this.title = res.title;
     if (typeof res.error === "string") this.error = res.error;
+    if (res.byAgent === false) this.agent = "";
     if (typeof res.url === "string" && res.url && res.url !== this.targetUrl && !this.targetFile) {
       this.targetUrl = res.url;
       this.urlInput.set_value?.(res.url);
@@ -487,6 +491,7 @@ export default class WebViewer extends View {
     if (!norm) return;
     this.targetUrl = norm.url;
     this.targetFile = norm.file;
+    this.agent = "";
     this.title = webTabLabel(norm.file || norm.url);
     this.loading = true;
     this.error = "";

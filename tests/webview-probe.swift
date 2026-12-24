@@ -6,9 +6,25 @@ private var server: LoopbackHttpServer?
 private var chosen: [URL] = []
 /// The windows the host finds on the screen. None of the person's: the host would put its pages over a Herdr there.
 private var herdrs: [[String: Any]] = []
+/// As if the docked window had the keyboard. In a test it never takes it: a person may be at this Mac.
+private var hasKeys = false
 
 private func all(_ view: NSView?) -> [NSView] { view.map { [$0] + $0.subviews.flatMap(all) } ?? [] }
 private func web(_ window: NSWindow) -> WKWebView? { all(window.contentView).compactMap { $0 as? WKWebView }.first }
+
+private func told(_ card: Card) -> [String: Any] {
+  let texts = all(card).compactMap { $0 as? NSTextField }.filter { !$0.isEditable && !$0.isHidden }, buttons = all(card).compactMap { $0 as? CardButton }
+  let cut = texts.filter { field in
+    let whole = field.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: field.frame.width, height: 9999)).height
+    return field.maximumNumberOfLines == 0 && whole > field.frame.height + 1
+  }
+  var told: [String: Any] = ["text": texts.map(\.stringValue).joined(separator: "\n"), "buttons": buttons.map(\.title), "lines": Int((card.label.frame.height / 16).rounded())]
+  told["cut"] = !cut.isEmpty
+  told["bold"] = texts.compactMap(boldIn).first ?? ""
+  told["ready"] = buttons.allSatisfy(\.isEnabled)
+  told["keys"] = buttons.filter { !$0.keyEquivalent.isEmpty }.count
+  return told
+}
 
 private func shown(_ window: NSWindow) -> [String: Any] {
   window.contentView?.layoutSubtreeIfNeeded()
@@ -17,12 +33,16 @@ private func shown(_ window: NSWindow) -> [String: Any] {
     "title": window.title, "subtitle": window.subtitle, "visible": window.isVisible, "level": window.level.rawValue, "child": window.parent != nil,
     "size": [Int(window.frame.width), Int(window.contentLayoutRect.height)], "url": web(window)?.url?.absoluteString ?? "", "docked": !window.styleMask.contains(.titled),
     "number": window.windowNumber, "focus": window.firstResponder.map { "\(type(of: $0))" } ?? "",
-    "cards": cards.map { card in [
-      "text": all(card).compactMap { $0 as? NSTextField }.filter { !$0.isEditable && !$0.isHidden }.map(\.stringValue).joined(separator: "\n"),
-      "buttons": all(card).compactMap { ($0 as? CardButton)?.title },
-      "lines": Int((card.label.frame.height / 16).rounded()),
-    ] },
+    "cards": cards.map(told),
   ]
+}
+
+private func boldIn(_ field: NSTextField) -> String? {
+  var found: String?
+  field.attributedStringValue.enumerateAttribute(.font, in: NSRange(location: 0, length: field.attributedStringValue.length)) { font, range, _ in
+    if range.length < field.attributedStringValue.length, let font = font as? NSFont, font.fontDescriptor.symbolicTraits.contains(.bold) { found = (field.stringValue as NSString).substring(with: range) }
+  }
+  return found
 }
 
 private func run(_ ask: [String: Any], _ reply: @escaping (Any) -> Void) {
@@ -62,6 +82,11 @@ private func run(_ ask: [String: Any], _ reply: @escaping (Any) -> Void) {
       window.sendEvent(NSEvent.mouseEvent(with: kind, location: at, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
     }
     reply(["ok": true])
+  case "keyboard":
+    hasKeys = ask["on"] as? Bool ?? true
+    window.makeFirstResponder(web(window))
+    NotificationCenter.default.post(name: hasKeys ? NSWindow.didBecomeKeyNotification : NSWindow.didResignKeyNotification, object: window)
+    reply(["ok": true])
   case "choose": chosen = (ask["files"] as? [String] ?? []).map { URL(fileURLWithPath: $0) }; reply(["ok": true])
   case "shut": window.performClose(nil); reply(["ok": true])
   case "js":
@@ -87,6 +112,8 @@ private func answerChooser() {
   }
   put(NSOpenPanel.self, "beginWithCompletionHandler:", begin)
   put(NSOpenPanel.self, "URLs", urls)
+  let key: @convention(block) (NSWindow) -> Bool = { $0 is WebHostPanel && hasKeys && !$0.styleMask.contains(.titled) }
+  put(NSWindow.self, "isKeyWindow", key)
   put(NSApplication.self, "activateIgnoringOtherApps:", still)
 }
 
