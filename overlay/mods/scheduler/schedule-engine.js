@@ -25,6 +25,19 @@ export const REASONING_LEVELS = [
   { id: "max", label: "Max" },
 ];
 
+// How a run can end. The person is told about the bad ones.
+export const RUN_STATUS = {
+  ok: { label: "成功", color: "ansi2" },
+  sent: { label: "已送达", color: "muted" },
+  error: { label: "失败", color: "ansi1", bad: true },
+  timeout: { label: "超时", color: "ansi1", bad: true },
+  blocked: { label: "等你确认", color: "blocked", bad: true },
+  denied: { label: "权限不足", color: "ansi1", bad: true },
+  interrupted: { label: "中断", color: "blocked", bad: true },
+  skipped_precheck: { label: "预检跳过", color: "muted" },
+  skipped_overlap: { label: "重叠跳过", color: "blocked" },
+};
+
 export const WEEKDAY_LABELS = ["日", "一", "二", "三", "四", "五", "六"];
 
 export const SCHEDULE_PRESETS = [
@@ -490,13 +503,10 @@ export function buildRunSpec(job) {
     const args = ["-p"];
     if (model) args.push("--model", model);
     if (effort) args.push("--effort", effort);
-    if (mode === "ephemeral") {
-      args.push("--no-session-persistence");
-    } else {
-      args.push("--output-format", "json");
-      if (reuse && job.sessionInitialized) args.push("--resume", sid);
-      else if (sid) args.push("--session-id", sid);
-    }
+    args.push("--output-format", "json"); // only there it says what it was not allowed to do
+    if (mode === "ephemeral") args.push("--no-session-persistence");
+    else if (reuse && job.sessionInitialized) args.push("--resume", sid);
+    else if (sid) args.push("--session-id", sid);
     if (yolo) args.push("--dangerously-skip-permissions");
     args.push(prompt);
     return { bin: "claude", args, captureSession: mode === "single-session" };
@@ -548,6 +558,40 @@ export function buildRunSpec(job) {
     return { bin: "pi", args, captureSession: mode === "single-session" };
   }
   return { bin: agent, args: ["-p", prompt], captureSession: false };
+}
+
+/** What the permission setting means for a run nobody watches. `on` is null where there is nothing to set. */
+export function permissionNote({ agent, sessionMode, yolo }) {
+  if (agent === "shell") return { on: null, text: "命令直接执行，没有权限开关。" };
+  if (sessionMode === "live-terminal") return { on: null, text: "按终端里 Agent 自己的权限设置。它停下来问你时，这次记为「等你确认」并通知你。" };
+  if (agent === "pi") return { on: null, text: "Pi 没有权限开关，改文件、跑命令都不会先问你。" };
+  if (yolo) return { on: true, text: "Agent 不会先问你，可以改任何文件、跑任何命令。" };
+  if (agent === "codex") return { on: false, text: "没人在场时，Codex 默认只能读，不能改文件。要改文件，请在 Codex 的设置里放行，或打开自动放行。" };
+  return { on: false, text: "没人在场时，要你确认的操作会被直接拒绝，这次记为「权限不足」并通知你。常用的操作可以在 Agent 自己的设置里放行。" };
+}
+
+/**
+ * What an agent CLI says of its run besides the exit code. With nobody there to ask, Claude, Antigravity and OpenCode
+ * refuse what needs a permission, go on without it and exit with 0.
+ */
+export function readVerdict(agent, stdout, stderr = "") {
+  const denied = new Set();
+  let failed = false;
+  for (const line of `${stdout ?? ""}\n${stderr ?? ""}`.replace(/\x1b\[[0-9;]*m/g, "").split(/\r?\n/)) {
+    if (agent === "claude" && line.startsWith("{")) {
+      try {
+        const res = JSON.parse(line);
+        if (res.type !== "result") continue;
+        failed = res.is_error === true;
+        for (const d of res.permission_denials ?? []) denied.add(String(d.tool_name));
+      } catch {}
+    } else if (!line.startsWith("{")) { // in the JSON lines are the agent's own words
+      const m = agent === "opencode" ? /permission requested: (.+?); auto-rejecting/.exec(line)
+        : agent === "antigravity" ? /(?:\bthe )?([\w, -]{1,200}?)(?: tool\(s\))? required .*headless mode cannot prompt for/.exec(line) : null;
+      if (m) denied.add(m[1].trim());
+    }
+  }
+  return { failed, denied: [...denied] };
 }
 
 export function extractSessionIdFromOutput(agent, stdout, stderr = "") {
@@ -627,7 +671,7 @@ export function normalizeJob(raw) {
     maxTurnsPerSession: Math.max(0, Number(r.maxTurnsPerSession) || 0),
     yolo: r.yolo !== false,
     precheck: String(r.precheck || "").trim(),
-    timeoutSec: Math.max(30, Math.min(3600, Number(r.timeoutSec) || 600)),
+    timeoutSec: Math.max(30, Math.min(86400, Number(r.timeoutSec) || 600)),
     missedRunGraceMinutes: Math.max(0, Math.min(1440, Number(r.missedRunGraceMinutes ?? 15))),
     overlapPolicy: r.overlapPolicy === "queue" ? "queue" : "skip",
     lastTriggeredSlot: Number(r.lastTriggeredSlot) || 0,
@@ -635,6 +679,7 @@ export function normalizeJob(raw) {
     lastStatus: r.lastStatus || null,
     lastSummary: String(r.lastSummary || ""),
     lastDurationMs: Number(r.lastDurationMs) || 0,
+    noticedAt: Number(r.noticedAt) || 0,
     runCount: Number(r.runCount) || 0,
     createdAt: Number(r.createdAt) || Date.now(),
     // Since when the task counts: a time before it is not caught up. One in the future is left from a clock that was wrong.

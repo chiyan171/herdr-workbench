@@ -14,9 +14,10 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
-  buildRunSpec, computeNextRuns, extractSessionIdFromOutput, matchesSchedule,
-  normalizeJob, parseOnceTimestamp, validateSchedule,
+  RUN_STATUS, buildRunSpec, computeNextRuns, extractSessionIdFromOutput, matchesSchedule,
+  normalizeJob, parseOnceTimestamp, readVerdict, validateSchedule,
 } from "./schedule-engine.js";
+import { psQuote } from "./platform-runtime.js";
 
 const HOME = os.homedir();
 const LOCAL_APP = process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local");
@@ -46,6 +47,9 @@ const LAUNCHAGENT_LABEL = "dev.herdr.workbench.scheduler";
 const LAUNCHAGENT_PLIST = path.join(HOME, "Library/LaunchAgents", `${LAUNCHAGENT_LABEL}.plist`);
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_RUNS_PER_JOB = 100;
+const MAX_OUTPUTS_PER_JOB = 30;
+const MAX_OUTPUT_BYTES = 1024 * 1024; // what the editor still opens whole
+const UNDO_MS = 60000; // how long the outputs of a deleted task can come back; the panel offers it for 8 s
 
 function atomicWriteJson(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -182,33 +186,38 @@ function onceDue(job, ms) {
   return job.schedule?.mode === "once" && Math.floor(ms / 60000) >= Math.floor(parseOnceTimestamp(job.schedule.at) / 60000);
 }
 
-function summarizeOutput(stdout, stderr) {
+/** What the agent answered, out of the JSON its CLI writes. "" when there is none. */
+function agentAnswer(stdout) {
   const txt = String(stdout || "").trim();
   // Try single JSON first (Claude / AGY)
   if (txt.startsWith("{") && !txt.includes("\n")) {
     try {
       const obj = JSON.parse(txt);
       const res = obj.result || obj.response || obj.text || obj.message;
-      if (typeof res === "string" && res.trim()) return res.trim().slice(0, 320);
+      if (typeof res === "string" && res.trim()) return res.trim();
     } catch {}
   }
   // NDJSON parsing for Codex / OpenCode / streamed JSON lines (pick last human assistant text)
   const rawLines = txt.split(/\r?\n/);
-  let lastNdjsonText = "";
   for (let i = rawLines.length - 1; i >= 0; i--) {
     const l = rawLines[i].trim();
     if (!l || l.charCodeAt(0) !== 123) continue;
     try {
       const obj = JSON.parse(l);
       const cand = obj.result || obj.response || obj.part?.text || obj.item?.text || obj.message?.content || obj.text;
-      if (typeof cand === "string" && cand.trim()) { lastNdjsonText = cand.trim(); break; }
+      if (typeof cand === "string" && cand.trim()) return cand.trim();
       if (Array.isArray(obj.item?.content)) {
         const t = obj.item.content.map((b) => b?.text || "").filter(Boolean).join(" ").trim();
-        if (t) { lastNdjsonText = t; break; }
+        if (t) return t;
       }
     } catch {}
   }
-  if (lastNdjsonText) return lastNdjsonText.replace(/\s+/g, " ").slice(0, 320);
+  return "";
+}
+
+function summarizeOutput(stdout, stderr) {
+  const answer = agentAnswer(stdout);
+  if (answer) return answer.replace(/\s+/g, " ").slice(0, 320);
   const lines = `${stdout || ""}\n${stderr || ""}`.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   return (lines.slice(-3).join(" | ") || "").slice(0, 320);
 }
@@ -229,6 +238,11 @@ function agentTerminal(addr, bin) {
     // A shell says no status. Not every agent does, but one the terminal was started with can't have become a shell.
     return term.state === "live" && (term.status || path.basename(term.argv?.[0] ?? "").replace(/\.exe$/i, "") === bin) ? term : null;
   } catch { return null; }
+}
+
+/** What hc or agent-send.mjs says went wrong. */
+function parseError(stderr) {
+  try { return JSON.parse(stderr).error ?? {}; } catch { return { message: String(stderr ?? "").trim().slice(0, 200) }; }
 }
 
 /** Signals the process group a command leads. False when nothing of it is left. */
@@ -266,12 +280,26 @@ async function groupGone(proc) {
   for (let i = 0; proc.ending && i < 60 && signalGroup(proc, 0); i++) await new Promise((r) => setTimeout(r, 50));
 }
 
+/** Holds on to the beginning and the end of a text that may never stop. */
+function keepEnds(head, tail) {
+  let text = "", left = 0;
+  return {
+    add(more) {
+      text += more;
+      if (text.length <= 2 * (head + tail)) return;
+      const cut = text.length - head - tail;
+      text = text.slice(0, head) + text.slice(head + cut);
+      left += cut;
+    },
+    text: () => left ? `${text.slice(0, head)}\n…（中间省略 ${left} 个字符）…\n${text.slice(head)}` : text,
+  };
+}
+
 function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
   return new Promise((resolve) => {
     const started = Date.now();
-    let headOut = "", tailOut = "", stderr = "", killed = false, done = false;
-    const HEAD_CAP = 64 * 1024;
-    const TAIL_CAP = 192 * 1024;
+    const out = keepEnds(64 * 1024, 448 * 1024), err = keepEnds(0, 192 * 1024);
+    let killed = false, done = false;
     let proc;
     try {
       proc = spawn(bin, args, {
@@ -285,18 +313,10 @@ function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
       return resolve({ code: 127, stdout: "", stderr: String(e?.message ?? e), timedOut: false, durationMs: 0 });
     }
     onProc?.(proc);
-    proc.stdout.on("data", (d) => {
-      if (done) return;
-      const chunk = d.toString("utf8");
-      if (headOut.length < HEAD_CAP) headOut += chunk.slice(0, HEAD_CAP - headOut.length);
-      tailOut += chunk;
-      if (tailOut.length > TAIL_CAP) tailOut = tailOut.slice(-TAIL_CAP);
-    });
-    proc.stderr.on("data", (d) => {
-      if (done) return;
-      stderr += d.toString("utf8");
-      if (stderr.length > TAIL_CAP) stderr = stderr.slice(-TAIL_CAP);
-    });
+    for (const [stream, into] of [[proc.stdout, out], [proc.stderr, err]]) {
+      stream.setEncoding("utf8"); // a Chinese character may come in two chunks
+      stream.on("data", (d) => { if (!done) into.add(d); });
+    }
     const tm = setTimeout(() => {
       killed = true;
       endGroup(proc);
@@ -306,8 +326,8 @@ function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
       done = true;
       clearTimeout(tm);
       onProc?.(null);
-      const stdout = tailOut.length >= headOut.length ? (headOut === tailOut ? tailOut : `${headOut}\n${tailOut}`) : headOut;
-      resolve({ code: code ?? 1, stdout, stderr: errMsg ? `${stderr}\n${errMsg}`.trim() : stderr, timedOut: killed, durationMs: Date.now() - started });
+      if (errMsg) err.add(`\n${errMsg}`);
+      resolve({ code: code ?? 1, stdout: out.text(), stderr: err.text().trim(), timedOut: killed, durationMs: Date.now() - started });
     };
     proc.on("error", (e) => finish(127, String(e?.message ?? e)));
     // Not "close": what the command leaves running may hold its output open for days. The last output gets half a second.
@@ -319,10 +339,32 @@ function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
   });
 }
 
+/** A notice of the system's own: it is still in its list when the person comes back. */
+export function systemNotice(title, body, platform = process.platform) {
+  if (platform === "darwin") {
+    return ["osascript", ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body]];
+  }
+  if (platform !== "win32") return ["notify-send", [title, body]];
+  const wn = "Windows.UI.Notifications";
+  return ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", [
+    `$m = [${wn}.ToastNotificationManager, ${wn}, ContentType = WindowsRuntime]`,
+    `$x = $m::GetTemplateContent([${wn}.ToastTemplateType]::ToastText02)`,
+    "$t = $x.GetElementsByTagName('text')",
+    `[void]$t.Item(0).AppendChild($x.CreateTextNode(${psQuote(title)}))`,
+    `[void]$t.Item(1).AppendChild($x.CreateTextNode(${psQuote(body)}))`,
+    // Windows shows it only for a program it knows. PowerShell is one everywhere.
+    "$m::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe')"
+      + `.Show([${wn}.ToastNotification]::new($x))`,
+  ].join("; ")]];
+}
+
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
 export async function createSchedulerDaemon({
   stateFile,
   dataRoot,
   tickMs = 10000,
+  noticeMs = 10000,
   daemonScript = fileURLToPath(import.meta.url),
   disableTick = false,
 } = {}) {
@@ -375,14 +417,71 @@ export async function createSchedulerDaemon({
   function readRuns(jobId, limit = 30) {
     try {
       const lines = fs.readFileSync(runLogFile(jobId), "utf8").split("\n").filter(Boolean);
-      return lines.slice(-limit).reverse().map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+      const kept = new Set(fs.existsSync(outputDir(jobId)) ? fs.readdirSync(outputDir(jobId)) : []);
+      return lines.slice(-limit).reverse().map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)
+        .map((r) => ({ ...r, output: kept.has(r.output) ? path.join(outputDir(jobId), r.output) : null }));
     } catch { return []; }
   }
 
-  /** Notes how a run ended, at its task and in the history. */
-  function recordRun(jobId, rec) {
+  const outputDir = (jobId) => path.join(dataRoot, "outputs", path.basename(runLogFile(jobId), ".jsonl"));
+  const purges = new Map();
+  const outputTrash = (jobId) => path.join(dataRoot, "trash", `${path.basename(runLogFile(jobId), ".jsonl")}.outputs`);
+
+  /** Keeps all a run wrote in a file of its own that only this user can read, and names it in the record. */
+  function saveOutput(job, rec, res) {
+    const answer = agentAnswer(res.stdout);
+    const text = [
+      `任务：${job.name}`,
+      `结束：${new Date(rec.ts).toLocaleString()}，用时 ${(rec.durationMs / 1000).toFixed(1)} 秒`,
+      `结果：${RUN_STATUS[rec.status].label}（${rec.summary}）`,
+      ...[["Agent 的回答", answer], [res.screen ? "终端内容" : "标准输出", res.stdout], ["错误输出", res.stderr]]
+        .filter(([, body]) => body?.trim()).map(([head, body]) => `\n──── ${head} ────\n${body.trimEnd()}`),
+    ].join("\n");
+    const whole = Buffer.from(text), over = whole.length - MAX_OUTPUT_BYTES + 200;
+    const cutAt = MAX_OUTPUT_BYTES / 4;
+    const data = whole.length <= MAX_OUTPUT_BYTES ? whole
+      : Buffer.concat([whole.subarray(0, cutAt), Buffer.from(`\n…（中间省略 ${over} 字节）…\n`), whole.subarray(cutAt + over)]);
+    const d = new Date(rec.ts), two = (n) => String(n).padStart(2, "0");
+    const name = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}.${two(d.getMinutes())}.${two(d.getSeconds())}-${crypto.randomBytes(2).toString("hex")}.txt`;
+    try {
+      const dir = outputDir(job.id);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(dir, name), data, { mode: 0o600 });
+      rec.output = name;
+      const others = fs.readdirSync(dir).filter((n) => n !== name).sort();
+      for (const old of others.slice(0, Math.max(0, others.length + 1 - MAX_OUTPUTS_PER_JOB))) fs.rmSync(path.join(dir, old), { force: true });
+    } catch (e) { rec.summary += `（完整输出没能保存：${e?.code ?? e}）`; }
+  }
+
+  // One file a notice. The open window takes it (main.js), or after a while the system shows it: whoever deletes the file.
+  const noticeDir = path.join(dataRoot, "notices");
+  function passOn(name) {
+    const file = path.join(noticeDir, name);
+    let notice;
+    try { notice = JSON.parse(fs.readFileSync(file, "utf8")); fs.unlinkSync(file); } catch { return; }
+    // Its reason may quote the output, which is nothing for a lock screen.
+    const [bin, args] = systemNotice(notice.title, "打开 Herdr 的「定时任务」，查看原因和完整输出。");
+    spawn(bin, args, { env: CHILD_ENV, windowsHide: true, stdio: "ignore" }).on("error", () => {});
+  }
+  function tell(job, rec) {
+    const name = `${rec.ts}-${crypto.randomBytes(4).toString("hex")}.json`;
+    atomicWriteJson(path.join(noticeDir, name), {
+      title: `定时任务${RUN_STATUS[rec.status].label}：${job.name.replace(/[\x00-\x1f]/g, " ")}`, body: rec.summary,
+      output: rec.output ? path.join(outputDir(job.id), rec.output) : null,
+    });
+    setTimeout(passOn, noticeMs, name).unref();
+  }
+
+  /** Notes how a run ended, at its task and in the history, and tells the person of a bad end. `quiet`: they ended it. */
+  function recordRun(jobId, rec, { quiet = false } = {}) {
     const job = jobs.find((j) => j.id === jobId);
     if (job) {
+      // One that goes on failing says so again after 6 h, one that fails now and then after 30 min.
+      const wait = RUN_STATUS[job.lastStatus]?.bad ? 6 * 3600000 : 1800000;
+      if (!quiet && RUN_STATUS[rec.status].bad && (rec.manual || !(Math.abs(rec.ts - job.noticedAt) < wait))) {
+        if (!rec.manual) job.noticedAt = rec.ts;
+        try { tell(job, rec); } catch {}
+      }
       job.lastRunAt = rec.ts; job.lastStatus = rec.status; job.lastSummary = rec.summary; job.lastDurationMs = rec.durationMs;
       saveJobs();
     }
@@ -416,7 +515,7 @@ export async function createSchedulerDaemon({
     recordRun(jobId, {
       ts: watched ? Date.now() : startedAt, status, durationMs: watched ? Date.now() - startedAt : 0, manual, sessionId: job?.sessionId,
       summary: rs.cut || (status === "timeout" ? "超过时限，已停止" : "执行途中定时后台意外退出，没收到结果"),
-    });
+    }, { quiet: Boolean(rs.cut) && !closing });
     if (watched) endRun(jobId);
   }
 
@@ -427,6 +526,99 @@ export async function createSchedulerDaemon({
     rs.queued = false;
     rs.cut = why;
     endGroup(rs.proc);
+  }
+
+  /** One turn of the agent in a live terminal, from the look before the prompt to the end of its work. */
+  async function runLive(job, runState, runCommand) {
+    const started = Date.now(), limit = job.timeoutSec * 1000, inTime = `${+(job.timeoutSec / 60).toFixed(1)} 分钟`;
+    const queue = job.overlapPolicy === "queue" || job.schedule.mode === "once"; // a one-time task has no next time
+    const bin = job.agent === "antigravity" ? "agy" : job.agent, cwd = job.cwd || HOME;
+    const hc = (...args) => runCommand("hc", args, { cwd, timeoutMs: 90000 });
+    const ended = (status, summary, screen = "") => ({ status, summary, code: status === "ok" || status === "sent" ? 0 : 1, screen: Boolean(screen), stdout: screen, stderr: "", timedOut: false, durationMs: Date.now() - started });
+    let addr = job.liveTerminal, sent = null;
+
+    while (!sent) {
+      if (runState.cut) return ended("interrupted", "");
+      const lock = addr ? readActiveRestartLock(dataRoot, addr) : null;
+      let term = addr && !lock ? agentTerminal(addr, bin) : null;
+      if (term?.status?.state === "blocked") return ended("blocked", `没有发送。终端 ${addr} 里的 Agent 在等你确认，请先去处理`);
+      let busy = lock ? "正在重启" : term?.status?.state === "working" ? "还在忙" : "";
+      if (!busy) {
+        if (!term) {
+          ({ addr, term } = await startAgent(job, bin, runState));
+          if (!addr) return ended("error", `没能打开终端运行 ${bin}。请确认 hc 和 ${bin} 能用`);
+        }
+        if (runState.cut) return ended("interrupted", "");
+        // The agent may have quit since that look, so agent-send.mjs looks again. One that never says a status is known by its program.
+        const res = term && await runCommand(process.execPath, [fileURLToPath(new URL("agent-send.mjs", import.meta.url)), "hc", "15000", "idle,done,error,none", addr, job.prompt], { cwd, timeoutMs: 25000 });
+        if (res?.code === 0) { try { sent = JSON.parse(res.stdout); } catch { sent = {}; } break; }
+        if (runState.cut) return ended("interrupted", "");
+        const { kind, message } = parseError(res?.stderr);
+        if (kind === "status_mismatch" && / is working$/.test(message)) busy = "还在忙";
+        else {
+          return ended("error", kind === "agent_left" ? `终端 ${addr} 里的 Agent 在发送时退出了，请先看它有没有收到`
+            : !term || kind === "status_mismatch" ? `没有发送。终端 ${addr} 里的 Agent 已退出或在等确认，请先看它`
+              : `没能发到终端 ${addr}，请先看它有没有收到：${message}`);
+        }
+      }
+      if (!queue) return ended("skipped_overlap", `终端 ${addr} 里的 Agent ${busy}，这次没有发送`);
+      if (Date.now() - started > limit) return ended("timeout", `没有发送。等了 ${inTime}，终端 ${addr} 里的 Agent ${busy}`);
+      await hc("wait", "--json", "--timeout", "30", addr);
+      await pause(500);
+    }
+
+    const sentAt = Date.now();
+    let end = sent.started == null ? ["sent", `已送到终端 ${addr}。这个 Agent 不报告进度，结果请到终端里看`] : null, reached = true;
+    while (!end && !runState.cut) {
+      const left = sentAt + limit - Date.now();
+      if (left <= 0) {
+        end = ["timeout", reached ? `${inTime}内没做完，终端 ${addr} 里的 Agent 还在继续` : `连不上终端 ${addr}，不知道有没有做完`];
+        break;
+      }
+      const res = await hc("wait", "--json", "--timeout", String(Math.ceil(Math.min(left, 60000) / 1000)), addr);
+      let now = null;
+      try { now = JSON.parse(res.stdout); } catch {}
+      reached = Boolean(now);
+      // Without an answer the core restarts, or the machine is away. The terminal may well be there afterwards.
+      if (!now && parseError(res.stderr).kind === "not_found") end = ["error", `终端 ${addr} 已经关掉，没等到结果`];
+      else if (now?.reason === "exit") end = ["error", `终端 ${addr} 里的 Agent 退出了${now.exit_code == null ? "" : `（exit ${now.exit_code}）`}，没等到结果`];
+      else if (now && now.status !== "working" && now.turn > sent.turn) {
+        end = now.status === "blocked" ? ["blocked", `终端 ${addr} 里的 Agent 在等你确认，请去处理`]
+          : now.status === "error" ? ["error", `终端 ${addr} 里的 Agent 报告出错`] : ["ok", `终端 ${addr} 里的 Agent 已做完`];
+      } else if (now && now.status !== "working" && Date.now() - sentAt > 30000) end = ["error", `已送到终端 ${addr}，但 Agent 没有开始，请去看看`];
+      else if (now?.status !== "working") await pause(500);
+    }
+    // From here on nothing may be stopped any more, so not with runCommand.
+    const after = (...args) => runSpawnCapture("hc", args, { cwd, timeoutMs: 15000 });
+    if (!end) {
+      if (closing) runState.cut = `定时后台退出，没等到结果。终端 ${addr} 里的 Agent 可能还在继续`;
+      else if (agentTerminal(addr, bin)?.status?.state === "working" && !(await after("interrupt", "--json", "--timeout", "5", addr)).stdout.includes('"stopped"')) {
+        runState.cut = `不再等待。终端 ${addr} 里的 Agent 没停下来，请到那里停止`;
+      }
+    }
+    const screen = closing ? "" : (await after("read", "--lines", "500", addr)).stdout.trimEnd();
+    return ended(...(end ?? ["interrupted", ""]), screen);
+  }
+
+  /** The agent of a task in a new terminal, once it is ready. */
+  async function startAgent(job, bin, runState) {
+    const safeName = `sched-${job.id.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "task"}`;
+    let st, addr = null, term = null;
+    for (const name of [["--name", safeName], []]) { // a shell left in the old terminal still has the name
+      st = spawnSync("hc", ["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", job.cwd || HOME, ...name, "--", bin], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
+      if (!`${st.stdout}${st.stderr}`.includes("name_taken")) break;
+    }
+    if (st.status === 0) {
+      try { const o = JSON.parse(st.stdout); addr = o?.address || o?.id || st.stdout.trim(); } catch { addr = st.stdout.trim(); }
+      const liveJob = jobs.find((j) => j.id === job.id);
+      if (liveJob) liveJob.liveTerminal = addr || null;
+      // Up to 10 s for it to be ready. One that never says so gets the prompt then.
+      for (let i = 0; addr && !runState.cut && (i < 3 || (term && !term.status && i < 20)); i++) {
+        await pause(500);
+        term = agentTerminal(addr, bin);
+      }
+    }
+    return { addr, term };
   }
 
   async function executeJob(jobId, { manual = false } = {}) {
@@ -488,50 +680,10 @@ export async function createSchedulerDaemon({
 
       let res;
       if (job.sessionMode === "live-terminal" && job.agent !== "shell") {
-        // Reuse live Herdr terminal via `hc send`, guarded by cross-process session restart lock!
-        let addr = job.liveTerminal;
-        const activeLock = addr ? readActiveRestartLock(dataRoot, addr, Date.now()) : null;
-        if (activeLock) {
-          res = {
-            code: 1,
-            stdout: "",
-            stderr: `Skipped live-terminal send: ${addr} is currently restarting (token=${activeLock.token})`,
-            timedOut: false,
-            durationMs: 0,
-          };
-        } else {
-          const bin = job.agent === "antigravity" ? "agy" : job.agent;
-          let term = addr ? agentTerminal(addr, bin) : null;
-          if (!term) {
-            const safeName = `sched-${job.id.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "task"}`;
-            let st;
-            for (const name of [["--name", safeName], []]) { // a shell left in the old terminal still has the name
-              st = spawnSync("hc", ["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", job.cwd || HOME, ...name, "--", bin], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
-              if (!`${st.stdout}${st.stderr}`.includes("name_taken")) break;
-            }
-            addr = null;
-            if (st.status === 0) {
-              try { const o = JSON.parse(st.stdout); addr = o?.address || o?.id || st.stdout.trim(); } catch { addr = st.stdout.trim(); }
-              const liveJob = jobs.find((j) => j.id === jobId);
-              if (liveJob) liveJob.liveTerminal = addr || null;
-              // Up to 10 s for it to be ready. One that never says so gets the prompt then.
-              for (let i = 0; addr && !runState.cut && (i < 3 || (term && !term.status && i < 20)); i++) {
-                await new Promise((r) => setTimeout(r, 500));
-                term = agentTerminal(addr, bin);
-              }
-            }
-          }
-          if (!addr) {
-            res = { code: 1, stdout: "", stderr: "Failed to acquire live hc terminal", timedOut: false, durationMs: 0 };
-          } else if (readActiveRestartLock(dataRoot, addr, Date.now())) {
-            res = { code: 1, stdout: "", stderr: `Skipped live-terminal send: ${addr} entered restart`, timedOut: false, durationMs: 0 };
-          } else {
-            // The agent may have quit since that look, so agent-send.mjs looks again. One that never says a status is known by its program.
-            if (term) res = await runCommand(process.execPath, [fileURLToPath(new URL("agent-send.mjs", import.meta.url)), "hc", "15000", "idle,done,working,none", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 25000 });
-            if (res?.stderr.includes("status_mismatch")) res = null;
-            if (res?.stderr.includes("agent_left")) res.stderr = `终端 ${addr} 里的 Agent 在发送时退出了，请先看它有没有收到`;
-            res ??= { code: 1, stdout: "", stderr: `没有发送。终端 ${addr} 里的 Agent 已退出或在等确认，请先看它`, timedOut: false, durationMs: 0 };
-          }
+        res = await runLive(job, runState, runCommand);
+        if (res.status === "skipped_overlap") {
+          appendRun(jobId, { ts: Date.now(), status: res.status, durationMs: 0, manual, sessionId: job.sessionId, summary: res.summary });
+          return { ok: true, status: res.status };
         }
       } else {
         const spec = buildRunSpec(job);
@@ -550,8 +702,10 @@ export async function createSchedulerDaemon({
 
       // Re-fetch after async execution (job may have been edited or deleted while running)
       const latestJob = jobs.find((j) => j.id === jobId);
-      const status = runState.cut ? "interrupted" : res.timedOut ? "timeout" : res.code === 0 ? "ok" : "error";
-      const summary = runState.cut || summarizeOutput(res.stdout, res.stderr) || (status === "ok" ? "执行完成" : `exit ${res.code}`);
+      const said = readVerdict(job.agent, res.stdout, res.stderr), denied = job.yolo ? [] : said.denied;
+      const status = runState.cut ? "interrupted" : res.status ?? (res.timedOut ? "timeout" : res.code !== 0 || said.failed ? "error" : denied.length ? "denied" : "ok");
+      const summary = runState.cut || res.summary
+        || (denied.length ? `没有权限，被拒绝：${denied.join("、")}。` : "") + (summarizeOutput(res.stdout, res.stderr) || (status === "ok" ? "执行完成" : `exit ${res.code}`));
       if (!latestJob) {
         return { ok: false, status: "deleted" };
       }
@@ -565,8 +719,9 @@ export async function createSchedulerDaemon({
         summary,
       };
       latestJob.runCount = (latestJob.runCount || 0) + 1;
-      if (onceDue(latestJob, runState.startedAt) && status === "ok") latestJob.enabled = false;
-      recordRun(jobId, rec);
+      if (onceDue(latestJob, runState.startedAt) && (status === "ok" || status === "sent")) latestJob.enabled = false;
+      if (res.stdout || res.stderr) saveOutput(latestJob, rec, res);
+      recordRun(jobId, rec, { quiet: Boolean(runState.cut) && !closing });
       return { ok: status === "ok", status, record: rec };
     } finally {
       endRun(jobId);
@@ -666,6 +821,7 @@ export async function createSchedulerDaemon({
         const idx = jobs.findIndex((j) => j.id === body.id);
         const existing = idx >= 0 ? jobs[idx] : null;
         const patch = { ...body };
+        if (!existing) patch.yolo ??= false; // a stored task without the field is from when it was always on
         if (patch.sessionBindMode === "existing" && typeof patch.sessionId === "string" && patch.sessionId.trim()) {
           const trimmedSid = patch.sessionId.trim();
           patch.sessionId = trimmedSid;
@@ -679,7 +835,7 @@ export async function createSchedulerDaemon({
           patch.turnsInSession = 0;
         }
         // Its run switched it off, not the person, so a new time switches it on again.
-        if (existing && !existing.enabled && existing.lastStatus === "ok" && onceDue(existing, existing.lastRunAt)
+        if (existing && !existing.enabled && ["ok", "sent"].includes(existing.lastStatus) && onceDue(existing, existing.lastRunAt)
           && JSON.stringify(patch.schedule) !== JSON.stringify(existing.schedule)) patch.enabled ??= true;
         const merged = normalizeJob({ ...(existing || {}), ...patch, id: existing?.id || body.id, updatedAt: Date.now() });
         if (idx >= 0) jobs[idx] = merged;
@@ -702,6 +858,16 @@ export async function createSchedulerDaemon({
         stopRun(body.id, "已手动停止");
         jobs.splice(idx, 1);
         saveJobs();
+        try {
+          const gone = outputTrash(body.id);
+          fs.rmSync(gone, { recursive: true, force: true });
+          if (fs.existsSync(outputDir(body.id))) {
+            fs.mkdirSync(path.dirname(gone), { recursive: true });
+            fs.renameSync(outputDir(body.id), gone);
+            clearTimeout(purges.get(body.id)); // deleted, undone and deleted again
+            purges.set(body.id, setTimeout(() => fs.rm(gone, { recursive: true, force: true }, () => {}), UNDO_MS).unref());
+          }
+        } catch {}
         // Clean run log (move to trash for undo restore)
         let trashedLog = null;
         const logF = runLogFile(body.id);
@@ -723,6 +889,9 @@ export async function createSchedulerDaemon({
           jobs.unshift(job);
           saveJobs();
         }
+        try {
+          if (!fs.existsSync(outputDir(job.id))) fs.renameSync(outputTrash(job.id), outputDir(job.id));
+        } catch {}
         if (body.trashedLog?.from && body.trashedLog?.to && fs.existsSync(body.trashedLog.to)) {
           try {
             fs.mkdirSync(path.dirname(body.trashedLog.from), { recursive: true });
@@ -804,6 +973,13 @@ export async function createSchedulerDaemon({
     const tmp = `${stateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
     fs.writeFileSync(tmp, JSON.stringify({ v: 1, pid: process.pid, port, host: bindHost, token }), { mode: 0o600 });
     fs.renameSync(tmp, stateFile);
+  }
+
+  // Left by an earlier daemon: notices nobody has seen, and outputs of tasks that were deleted.
+  fs.mkdirSync(noticeDir, { recursive: true, mode: 0o700 });
+  for (const name of fs.readdirSync(noticeDir)) if (name.endsWith(".json")) setTimeout(passOn, noticeMs, name).unref();
+  for (const name of fs.existsSync(path.join(dataRoot, "trash")) ? fs.readdirSync(path.join(dataRoot, "trash")) : []) {
+    if (name.endsWith(".outputs")) fs.rm(path.join(dataRoot, "trash", name), { recursive: true, force: true }, () => {});
   }
 
   for (const [jobId, was] of Object.entries(readJsonSafe(runningFile, null) ?? {})) if (was?.startedAt) takeOver(jobId, was).catch(() => {});

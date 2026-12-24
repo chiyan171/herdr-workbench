@@ -116,6 +116,8 @@ function shims() {
   }
   // launchd labels are per user, not per home, so the scheduler toggle would unload the person's own agent.
   fs.writeFileSync(path.join(BIN, "launchctl"), `#!/bin/sh\necho "launchctl $*" >> '${DIR}/blocked.log'\necho "blocked by verify" >&2\nexit 1\n`, { mode: 0o755 });
+  // Notification Center is the person's own, too.
+  fs.writeFileSync(path.join(BIN, "osascript"), `#!/bin/sh\ncase "$*" in *"display notification"*) echo "$*" >> '${DIR}/notices.log' ;; *) exec /usr/bin/osascript "$@" ;; esac\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(BIN, "open"), `#!/bin/sh\necho "open $*" >> '${DIR}/blocked.log'\n`, { mode: 0o755 });
 }
 
