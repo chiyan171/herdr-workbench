@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **排队的指令只发给 Agent**: A queued prompt may begin with a dash, and never runs in the shell an agent leaves behind. It waits until the agent is back.
 - **清理 Worktree 时真的删除勾选的分支**: The ticked local branch is deleted and the Space closes. Commits that only this branch has are listed first.
 - **编辑启动配置不再拆开参数**: Arguments with spaces, quotes, backslashes, line breaks or nothing in them stay as they are when a launch profile is edited.
 - **损坏的队列和启动配置文件会保留**: A damaged queues.json or profiles.json is kept beside the new one, and the dialog says where.

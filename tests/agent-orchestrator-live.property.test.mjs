@@ -60,16 +60,26 @@ const hooks = registerHooks({ resolve: (spec, ctx, next) =>
 after(() => { hooks.deregister(); fs.rmSync(root, { recursive: true, force: true }); });
 
 // `hc send` waits for text someone typed, until 60 s after their last key, and does not see that they deleted it.
-// Then it types behind what is there and sends both.
+// Then it types behind what is there and sends both. It takes a text that begins with "-" for an option unless "--" comes first,
+// and types with --if only at that status, which it looks at when it types. A terminal without a status is a shell, or an agent that reports none.
 fs.mkdirSync(path.dirname(hcBin), { recursive: true });
 fs.writeFileSync(hcBin, `#!${process.execPath}
-const fs = require("node:fs"), [verb, ...args] = process.argv.slice(2), at = args.filter((a) => !a.startsWith("--"))[0];
+const fs = require("node:fs"), [verb, ...args] = process.argv.slice(2), words = [];
+const fail = (code, kind, message) => { console.error(JSON.stringify({ error: { kind, message } })); process.exit(code); };
+let only = null, at;
+for (let i = 0, plain = false; i < args.length; i++) {
+  if (plain || !args[i].startsWith("-")) words.push(args[i]);
+  else if (args[i] === "--") plain = true;
+  else if (args[i] === "--if") only = args[++i];
+  else if (verb === "send" && args[i] !== "--json") fail(2, "usage", "unexpected argument '" + args[i] + "' found");
+}
+at = words[0];
 const read = () => JSON.parse(fs.readFileSync(${JSON.stringify(core)}, "utf8"));
 const write = (now) => { fs.writeFileSync(${JSON.stringify(core)} + ".part", JSON.stringify(now)); fs.renameSync(${JSON.stringify(core)} + ".part", ${JSON.stringify(core)}); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 (async () => {
   const c = read();
-  if (verb === "get") return console.log(JSON.stringify({ address: at, state: "live", status: { app: "claude-code", state: c.status }, turn: c.turn }));
+  if (verb === "get") return console.log(JSON.stringify({ address: at, state: "live", status: c.status && { app: "claude-code", state: c.status }, foreground: { name: c.runs }, turn: c.turn }));
   if (verb === "read") return console.log("done\\n────\\n❯ " + (c.draft || c.hint) + "\\n────\\n  ? for shortcuts");
   if (verb === "attach") {
     const hint = c.hint && "\\x1b[0m\\x1b[7m" + c.hint[0] + "\\x1b[0m\\x1b[" + c.grey + "m" + c.hint.slice(1) + "\\x1b[0m";
@@ -77,11 +87,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     return setInterval(() => {}, 1000);
   }
   if (verb === "send") {
-    const text = args.at(-1);
+    const text = words[1];
     await sleep(3000 / ${SCALE});
     for (;;) {
       const now = read();
       if (now.typed && Date.now() - now.key < 60000 / ${SCALE}) { await sleep(20); continue; }
+      if (only && now.status !== only) fail(10, "status_mismatch", at + " is " + (now.status || "silent") + ", not " + only);
       write({ ...now, got: [...now.got, now.draft + text], draft: "", typed: false, hint: "", turn: now.turn + 1 });
       return console.log('{"started":true}');
     }
@@ -107,6 +118,8 @@ beforeEach((t) => {
     appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], closed: [], jobs: [], timers: [], spaces: [],
     terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true } }],
     exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => new Promise((resolve, reject) => {
+      // Reads the one command line the mod gives PowerShell as PowerShell does: words, and '...' with '' for a quote.
+      if (cmd === "powershell.exe") [cmd, ...args] = [...args.at(-1).split("; & ")[1].matchAll(/'((?:[^']|'')*)'|(\S+)/g)].map((m) => m[2] ?? m[1].replaceAll("''", "'"));
       const send = args.includes("send");
       execFile(cmd === "hc" ? hcBin : cmd, args, { cwd, timeout: send ? timeout / SCALE : timeout, env: { ...process.env, HOME: homeDir, PATH: `${path.dirname(hcBin)}:${process.env.PATH}` } }, (e, stdout, stderr) => {
         if (e && typeof e.code !== "number") reject(new Error(e.killed ? `${cmd} took longer than ${timeout / 1000} s and was killed` : e.message));
@@ -114,7 +127,7 @@ beforeEach((t) => {
       });
     }),
   });
-  person({ status: "idle", turn: 1, draft: "", hint: "", grey: "2", key: 0, got: [] });
+  person({ status: "idle", runs: "claude", turn: 1, draft: "", hint: "", grey: "2", key: 0, got: [] });
   t.after(() => { for (const timer of W.timers) clearInterval(timer); });
 });
 
@@ -422,4 +435,97 @@ test("Worktree: when git keeps the branch, the space still closes and the messag
   await c.press("ao-wt-delbr", "ao-wt-rm");
   assert.deepEqual(c.left(), { ...GONE, branch: true });
   assert.ok(W.notes.length === 1 && W.notes[0].body.includes("connection lost"));
+});
+
+const GONE_SHELL = { status: null, runs: "zsh" };
+/** Runs `change` on the terminal at the last moment, just before hc is asked to send. */
+function atSend(change) {
+  const real = W.exec;
+  let done = false;
+  W.exec = (cmd, args, opts) => { if (!done && args.join(" ").includes("send")) { done = true; person(change); } return real(cmd, args, opts); };
+}
+const enqueue = (text) => { W.shared["agent-orchestrator.queue-op"] = [{ kind: "enqueue", terminal: "t1", text }]; };
+
+for (const platform of ["macos", "windows"]) {
+  test(`Prompt Queue on ${platform}: a prompt may begin with a dash`, POSIX, async () => {
+    W.platform = platform;
+    open();
+    const texts = ["- check the PR\n--force it", "--force", "-", "--", "it's 'fine'"];
+    for (const [i, text] of texts.entries()) {
+      enqueue(text);
+      await until(() => person().got.length > i || queued()?.paused, `sent: ${text}`);
+      assert.deepEqual([person().got.at(-1), queued().lastError], [text, null]);
+      await until(() => !queued().inFlight, "done");
+    }
+  });
+
+  test(`Prompt Queue on ${platform}: a prompt never goes into the shell that is left when the agent quits, and waits for the agent`, POSIX, async () => {
+    W.platform = platform;
+    open();
+    const dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+    for (const [what, change] of Object.entries({
+      "it quits as the prompt goes out": GONE_SHELL,
+      "the person quits it while hc holds the prompt back for their typing": { typed: true, key: Date.now(), ...GONE_SHELL },
+      "it waits for an answer": { status: "blocked" },
+      "the person sent something first": { status: "working", turn: person().turn + 7 },
+    })) {
+      person({ got: [] });
+      const real = W.exec;
+      atSend(change);
+      enqueue("rm -rf build");
+      await until(() => W.exec !== real && person().status !== "idle", what);
+      await until(() => person().got.length || (!queued().inFlight && queued().items.length), what);
+      await new Promise((r) => setTimeout(r, 600));
+      assert.deepEqual([person().got, queued().items.map((x) => x.text), queued().paused, queued().lastError], [[], ["rm -rf build"], false, null], what);
+      if (change.runs) assert.ok(/未检测到 Agent/.test(drawn(dialog).text) && !drawn(dialog).text.includes("就绪"), drawn(dialog).text);
+      W.exec = real;
+      person({ status: "idle", runs: "claude", typed: false });
+      await until(() => person().got.length, `${what}: it goes out when the agent is there again`);
+      assert.deepEqual(person().got, ["rm -rf build"], what);
+      await until(() => !queued().inFlight && !queued().items.length, "done");
+    }
+  });
+}
+
+test("Handoff and compact: only an agent gets the text, also one that reports no status", POSIX, async () => {
+  const listed = (more) => () => [{ address: "t0", title: "From", state: "live", status: "idle", program: { agent: true, key: "claude" } }, { address: "t1", title: "To", state: "live", ...more }];
+  const handoff = async () => {
+    const dialog = open({ mode: "handoff", overlay: "o1", terminal: "t0" });
+    dialog.handoffPreview = "handoff text";
+    await until(() => !dialog.busy, "loaded");
+    dialog.handoffPreview = "handoff text"; dialog.handoffTarget = "t1";
+    dialog.executeHandoff("send", cx);
+    await until(() => !dialog.busy, "handed over", 20000);
+    return dialog.error;
+  };
+  W.terminals = listed({ status: "idle", program: { agent: true, key: "claude" } });
+  for (const change of [GONE_SHELL, { status: "blocked" }]) {
+    person({ status: "idle", runs: "claude" });
+    atSend(change);
+    assert.match(await handoff(), /没有空闲的 Agent.*没有发出/);
+    assert.deepEqual(person().got, []);
+  }
+  // Listed as an agent still, and a shell already when it is looked at.
+  person(GONE_SHELL);
+  assert.match(await handoff(), /没有空闲的 Agent.*没有发出/);
+  assert.deepEqual(person().got, []);
+
+  W.terminals = listed({ status: null, program: { key: "gemini" } });
+  person({ status: null, runs: "node" });
+  assert.equal(await handoff(), null);
+  assert.equal(person().got.length, 1, "an agent that never reports a status gets it as before");
+
+  // A compact with a focus goes the same way.
+  W.terminals = listed({ status: "idle", program: { agent: true, key: "claude" } });
+  person({ status: "idle", runs: "claude", got: [] });
+  open();
+  W.notes = [];
+  W.shared["agent-orchestrator.queue-op"] = [{ kind: "compact", terminal: "t1", preset: "code" }];
+  await until(() => W.notes.length, "compact sent");
+  assert.ok(person().got.length === 1 && person().got[0].startsWith("/compact "), JSON.stringify([person().got, W.notes]));
+  atSend(GONE_SHELL);
+  person({ got: [] }); W.notes = [];
+  W.shared["agent-orchestrator.queue-op"] = [{ kind: "compact", terminal: "t1", preset: "code" }];
+  await until(() => W.notes.length, "compact refused");
+  assert.deepEqual([person().got, W.notes[0].level], [[], "warning"], JSON.stringify(W.notes));
 });

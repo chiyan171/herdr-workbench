@@ -26,7 +26,7 @@ import {
 } from "./queue-core.js";
 import {
   SH_COMPACT_STATE, decideCompactAction, detectTerminalAgent, findCompactPreset,
-  isAgentTerminal, isCompactCommandText, planCompactTransport,
+  isAgentTerminal, isCompactCommandText, isShellKey, planCompactTransport,
 } from "./compact-core.js";
 import { bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
 import { buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput } from "./handoff-core.js";
@@ -138,7 +138,8 @@ function dialogSize(mode) {
 // (`draft_wait`). A send that is cut off before then is dropped by the core.
 const HC_SEND_TIMEOUT_MS = 55000;
 const HC_KEYS_TIMEOUT_MS = 15000;
-const UNSENT = { draft: "输入框里还有没发送的内容", unread: "没能读到它的屏幕" };
+const UNSENT = { draft: "输入框里还有没发送的内容", unread: "没能读到它的屏幕", away: "终端里没有空闲的 Agent（已退出、正忙或在等确认）" };
+const unsent = (why) => ({ code: 1, stdout: "", stderr: `${UNSENT[why]}，没有发出`, held: true });
 
 /** draftState(), but the grey text an agent puts into an empty box itself is no draft. */
 async function unsentText(addr, cx) {
@@ -152,20 +153,28 @@ async function unsentText(addr, cx) {
 
 async function hcSendClean(addr, text, cx) {
   const why = await unsentText(addr, cx);
-  if (why) return { code: 1, stdout: "", stderr: `${UNSENT[why]}，没有发出`, held: true };
+  if (why) return unsent(why);
+  // The agent may have quit: the shell it leaves would run the text. With --if, hc looks again as it types. Not every agent
+  // reports a status, but a shell never does.
+  let info = null;
+  try { info = JSON.parse((await hcGetJson(addr)).stdout); } catch {}
+  const status = extractTerminalStatus(info);
+  if (!info || (!status && isShellKey(info.foreground?.name))) return unsent("away");
+  const args = ["send", "--json", ...(status ? ["--if", "idle"] : []), "--", addr, text];
   const plat = app()?.platform;
+  let res;
   if (isWinPlatform(plat)) {
-    return (async () => {
-      const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: plat })) || "hc";
-      const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} send --json ${psQuote(addr)} ${psQuote(text)}`;
-      return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: HC_SEND_TIMEOUT_MS });
-    })();
+    const hcBin = (await findToolBin("hc", { exec, home: home(), appHome: appHome(), platform: plat })) || "hc";
+    const ps = `Remove-Item Env:HC_TERMINAL_ID,Env:HC_SCOPE,Env:HC_TERMINAL_SOCKET -ErrorAction SilentlyContinue; & ${psQuote(hcBin)} ${args.map(psQuote).join(" ")}`;
+    res = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: HC_SEND_TIMEOUT_MS });
+  } else {
+    res = await exec("env", [
+      "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
+      "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
+      "hc-send", ...args,
+    ], { timeout: HC_SEND_TIMEOUT_MS });
   }
-  return exec("env", [
-    "-u", "HC_TERMINAL_ID", "-u", "HC_SCOPE", "-u", "HC_TERMINAL_SOCKET",
-    "sh", "-c", 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" exec hc "$@"',
-    "hc-send", "send", "--json", addr, text,
-  ], { timeout: HC_SEND_TIMEOUT_MS });
+  return `${res.stdout}${res.stderr}`.includes("status_mismatch") ? unsent("away") : res;
 }
 
 function hcKeysClean(addr, keys) {
@@ -841,10 +850,10 @@ export default class AgentOrchestrator extends View {
             cx,
           );
         } else {
-          sendRes = await hcSendClean(addr, item.text, cx).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e), held: true }));
+          sendRes = await hcSendClean(addr, item.text, cx).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e), cut: true }));
         }
-        // The person typed while it was on its way, so it was held up and then cut off. No new turn: it was not sent and can wait.
-        if (sendRes.held && await hcGetJson(addr).then((r) => JSON.parse(r.stdout).turn === info?.turn).catch(() => false)) {
+        // It was not sent and can wait. That also goes for one that was held up, because the person typed, and then cut off, if there is no new turn.
+        if (sendRes.held || sendRes.cut && await hcGetJson(addr).then((r) => JSON.parse(r.stdout).turn === info?.turn).catch(() => false)) {
           requeueInFlight(this.queueStore, addr);
           return;
         }
@@ -1413,9 +1422,9 @@ export default class AgentOrchestrator extends View {
     if (!this.selectedTerminal && liveTerms[0]) this.selectedTerminal = String(liveTerms[0].address ?? liveTerms[0].id);
     const qState = shared(SH_QSTATE)?.byTerminal?.[this.selectedTerminal] ?? { items: [], paused: false, inFlight: false, lastStatus: "", lastError: null };
     const curTerm = liveTerms.find((x) => String(x.address ?? x.id) === this.selectedTerminal);
-    const st = String(curTerm?.status || qState.lastStatus || "idle").toLowerCase();
+    const st = String(curTerm?.status || qState.lastStatus || "").toLowerCase();
     const waiting = qState.items.length > 0 && !qState.paused && qState.waiting;
-    const statusLabel = st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : waiting || "idle / done（就绪）";
+    const statusLabel = st === "blocked" ? "blocked（等待确认，队列自动暂停等待）" : st === "working" ? "working（忙碌中，空闲后自动投递）" : !st ? "未检测到 Agent（检测到空闲的 Agent 后自动投递）" : waiting || "idle / done（就绪）";
 
     return v_flex().flex_1().min_h(0).gap(9)
       .child(h_flex().items_center().justify_between()
