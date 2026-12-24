@@ -104,6 +104,7 @@ export function parseWorktreeInspectOutput(stdout, boundary) {
     isMain: isWorktree && !isLinked,
     isLinked,
     top,
+    commonDir: cdir,
     branch: sec.get("BRANCH") ?? "",
     headOid: sec.get("HEAD") ?? "",
     locked: sec.get("LOCKED") === "1",
@@ -132,8 +133,7 @@ export function evaluateWorktreeCleanup(info, { force = false, deleteBranch = fa
   }
 
   const gitWorktreeArgs = ["worktree", "remove", ...(force ? ["--force"] : []), info.top];
-  const gitBranchArgs = deleteBranch && info.branch
-    ? ["branch", force ? "-D" : "-d", info.branch]
-    : null;
+  // Not -d: git would compare with the branch the main folder happens to be on. The reasons above have settled it.
+  const gitBranchArgs = deleteBranch && info.branch ? ["branch", "-D", info.branch] : null;
   return { allowed: true, needsForce: false, reasons, gitWorktreeArgs, gitBranchArgs };
 }

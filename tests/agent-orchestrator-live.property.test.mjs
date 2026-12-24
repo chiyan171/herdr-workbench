@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -44,9 +44,9 @@ const herdr = `
   import fs from "node:fs";
   const W = globalThis.__aoLive;
   export const appHome = () => W.appHome, home = () => ${JSON.stringify(homeDir)}, checking = () => false, keys = () => [], theme = () => new Proxy({}, { get: () => "#112233" });
-  export const window = () => ({ platform: "macos", visible: true }), terminals = () => W.terminals(), panes = () => [], spaces = () => W.spaces, focused = () => null, props = () => W.props;
+  export const window = () => ({ platform: W.platform, visible: true }), terminals = () => W.terminals(), panes = () => [], spaces = () => W.spaces, focused = () => null, props = () => W.props;
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
-  export const notify = (n) => { W.notes.push(n); }, run = (...a) => { W.runs.push(a); }, openOverlay = () => {}, closeOverlay = (id) => { W.closed.push(id); };
+  export const notify = (n) => { W.notes.push(n); }, run = (...a) => { W.runs.push([...a, W.closed.length]); }, openOverlay = () => {}, closeOverlay = (id) => { W.closed.push(id); };
   export const nextCommand = () => new Promise(() => {});
   export const exec = (...a) => W.exec(...a), hc = (args) => W.exec("hc", args);
   export const readTextFile = async (p) => fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
@@ -104,7 +104,7 @@ beforeEach((t) => {
   fs.mkdirSync(path.join(appHome, "mods"));
   fs.symlinkSync(fileURLToPath(new URL("../overlay/mods/agent-orchestrator", import.meta.url)), path.join(appHome, "mods/agent-orchestrator"));
   Object.assign(W, {
-    appHome, props: {}, shared: {}, notes: [], runs: [], closed: [], jobs: [], timers: [], spaces: [],
+    appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], closed: [], jobs: [], timers: [], spaces: [],
     terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true } }],
     exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => new Promise((resolve, reject) => {
       const send = args.includes("send");
@@ -318,4 +318,108 @@ test("Launch Profiles: arguments are the same after any number of edits and save
   drawn(dialog).click("ao-pf-run-p");
   assert.deepEqual(W.runs.at(-1)[1].argv, ["claude", ...args, "--note", "two words", ""]);
   assert.ok(drawn(dialog).text.includes("claude --append-system-prompt 'answer in Chinese, be brief' ''"), "the list shows where an argument ends");
+});
+
+/** A repository with a worktree on the branch feat/x that has `own` commits only it has, and the dialog that cleans it up. */
+async function worktree({ own = [], bare = false, prepare = () => {}, folder = "", ...props } = {}) {
+  const base = fs.mkdtempSync(path.join(fs.realpathSync(root), "wt ")), main = path.join(base, "main"), at = path.join(base, "main-wt-x");
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, HOME: homeDir, GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+  const commit = (cwd, text) => git(cwd, "commit", "-q", "--allow-empty", "-m", text);
+  git(base, "init", "-q", "-b", "main", main); commit(main, "base"); git(main, "branch", "dev");
+  let repo = main;
+  if (bare) { repo = path.join(base, "bare.git"); git(base, "clone", "-q", "--bare", main, repo); }
+  git(repo, "worktree", "add", "-q", "-b", "feat/x", at);
+  for (const text of own) commit(at, text);
+  prepare({ git, commit, main, repo, at, base });
+  fs.mkdirSync(path.join(at, folder), { recursive: true });
+  const view = open({ mode: "worktree-close", overlay: "o1", space: "sp-1", folder: path.join(at, folder), ...props });
+  await until(() => view.wtInspect && !view.busy, "looked at");
+  return {
+    view, git, commit, at, repo,
+    says: () => drawn(view).text,
+    press: async (...ids) => { for (const id of ids) drawn(view).click(id); await until(() => !view.busy, "done"); },
+    left: () => ({ folder: fs.existsSync(at), branch: git(repo, "branch", "--list", "feat/x") !== "", space: !W.runs.some(([name, args]) => name === "space.close" && args.id === "sp-1") }),
+  };
+}
+const GONE = { folder: false, branch: false, space: false };
+
+test("Worktree: the ticked branch is deleted with the folder and the space closes, wherever the main folder is", async () => {
+  for (const [what, how] of Object.entries({
+    "main folder on main": {},
+    "main folder on a branch without the work": { prepare: ({ git, commit, main, at }) => { commit(at, "merged"); git(main, "merge", "-q", "feat/x"); git(main, "checkout", "-q", "dev"); } },
+    "a bare repository": { bare: true, prepare: () => fs.writeFileSync(path.join(homeDir, ".gitconfig"), "[safe]\n\tbareRepository = explicit\n") },
+    "opened from a folder inside": { folder: "deep/er" },
+    "on Windows": { platform: "windows" },
+    "on another machine": { on: "box" },
+  })) {
+    W.platform = how.platform ?? "macos"; W.runs = []; W.notes = [];
+    const real = W.exec, away = [];
+    W.exec = (cmd, args, opts) => { away.push(opts.on ?? null); return real(cmd, args, opts); };
+    const w = await worktree(how);
+    assert.ok(w.says().includes("分支已合并"), what);
+    await w.press("ao-wt-delbr", "ao-wt-rm");
+    W.exec = real; fs.rmSync(path.join(homeDir, ".gitconfig"), { force: true });
+    assert.deepEqual([w.left(), w.view.error, W.closed.at(-1)], [GONE, null, "o1"], what);
+    assert.equal(W.runs.at(-1)[2], W.closed.length, "the dialog is closed first, so that Herdr's own question has the keyboard");
+    assert.deepEqual(W.notes.map((n) => n.level), ["success"], what);
+    assert.ok(away.every((on) => on === (how.on ?? null)), what);
+  }
+  // Not ticked, the branch stays, and nobody is asked for its commits.
+  W.runs = [];
+  const w = await worktree({ own: ["mine"] });
+  assert.ok(w.says().includes("✓ 工作区干净"));
+  await w.press("ao-wt-rm");
+  assert.deepEqual(w.left(), { ...GONE, branch: true });
+});
+
+test("Worktree: deleting a branch that has commits of its own names them, asks for the force tick, and asks again for new ones", async () => {
+  const w = await worktree({ own: ["first of mine", "second of mine"] });
+  assert.ok(!w.says().includes("first of mine"));
+  await w.press("ao-wt-delbr");
+  for (const text of ["first of mine", "second of mine", "永久删除 2 项"]) assert.ok(w.says().includes(text), `${text}: ${w.says()}`);
+  assert.ok(!w.says().includes("✓ 工作区干净"));
+  assert.throws(() => drawn(w.view).click("ao-wt-rm"), /can be clicked/);
+  await w.press("ao-wt-force");
+  w.commit(w.at, "third, made meanwhile");
+  await w.press("ao-wt-rm");
+  assert.deepEqual(w.left(), { folder: true, branch: true, space: true }, "what was not shown is not deleted");
+  assert.ok(w.says().includes("third, made meanwhile"));
+  await w.press("ao-wt-rm");
+  assert.deepEqual([w.left(), w.view.error], [GONE, null]);
+
+  // Merged when the dialog opened, and one commit more now: that one is not lost without the force tick.
+  W.runs = [];
+  const m = await worktree();
+  await m.press("ao-wt-delbr");
+  m.commit(m.at, "made meanwhile");
+  await m.press("ao-wt-rm");
+  assert.ok(m.says().includes("made meanwhile") && !m.says().includes("分支已合并"));
+  assert.throws(() => drawn(m.view).click("ao-wt-rm"), /can be clicked/);
+  assert.deepEqual(m.left(), { folder: true, branch: true, space: true });
+
+  // Not merged, but another branch, a tag or a remote has the commits: nothing is lost, the force tick is still needed.
+  for (const keep of [["branch", "copy", "feat/x"], ["tag", "copy", "feat/x"], ["update-ref", "refs/remotes/origin/feat/x", "feat/x"]]) {
+    W.runs = [];
+    const k = await worktree({ own: ["kept elsewhere"], prepare: ({ git, main }) => git(main, ...keep) });
+    await k.press("ao-wt-delbr");
+    assert.ok(!k.says().includes("kept elsewhere") && k.says().includes("分支尚未合并"), keep[0]);
+    assert.throws(() => drawn(k.view).click("ao-wt-rm"), /can be clicked/);
+    await k.press("ao-wt-force", "ao-wt-rm");
+    assert.deepEqual([k.left(), k.view.error], [GONE, null], keep[0]);
+  }
+});
+
+test("Worktree: when git keeps the branch, the space still closes and the message says that the branch is there", async () => {
+  const w = await worktree({ prepare: ({ git, main, base }) => git(main, "worktree", "add", "-q", "--force", path.join(base, "second"), "feat/x") });
+  await w.press("ao-wt-delbr", "ao-wt-rm");
+  assert.deepEqual(w.left(), { ...GONE, branch: true });
+  assert.deepEqual(W.notes.map((n) => [n.level, n.title]), [["warning", "Worktree 已删除，但分支删除失败"]]);
+
+  // The connection drops between the two.
+  W.runs = []; W.notes = [];
+  const c = await worktree(), real = W.exec;
+  W.exec = (cmd, args, opts) => args.includes("-D") || args.includes("-d") ? Promise.reject(new Error("ssh: connection lost")) : real(cmd, args, opts);
+  await c.press("ao-wt-delbr", "ao-wt-rm");
+  assert.deepEqual(c.left(), { ...GONE, branch: true });
+  assert.ok(W.notes.length === 1 && W.notes[0].body.includes("connection lost"));
 });

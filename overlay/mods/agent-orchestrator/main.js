@@ -68,6 +68,16 @@ async function readStore(file, isWhole) {
   return { text, aside };
 }
 
+/** What goes for good with a worktree, and with its branch: `branchCommits` are those that no other branch, tag or remote has. */
+async function cleanupLoss({ top, branch, headOid }, on) {
+  const loss = { ...await worktreeLoss(top, on), branchCommits: [] };
+  if (!branch || !headOid) return loss;
+  const r = await exec("git", ["log", "--no-show-signature", "--format=%h %s", `refs/heads/${branch}`, "--not", `--exclude=${branch}`, "--branches", "--tags", "--remotes", "--"], { cwd: top, on, timeout: 30000 });
+  if (r.code !== 0) throw new Error(`无法检查分支 ${branch} 的提交：${(r.stderr || r.stdout || "git log failed").trim()}`);
+  loss.branchCommits = r.stdout.split("\n").filter(Boolean);
+  return loss;
+}
+
 const btn = (id, label, t, action, { enabled = true, accent = false, danger = false } = {}) =>
   h_flex().id(id).flex_none().h(26).px(10).items_center().rounded(6).text_size(11.5)
     .text_color(!enabled ? t.dim : accent ? t.solid_foreground : danger ? t.ansi1 : t.foreground)
@@ -1249,7 +1259,7 @@ export default class AgentOrchestrator extends View {
         if (!on && isWinPlatform(app()?.platform)) {
           const exists = await fileExists(wtPath);
           if (!exists) {
-            info = { exists: false, isWorktree: false, isMain: false, isLinked: false, top: "", branch: "", headOid: "", locked: false, merged: false };
+            info = { exists: false, isWorktree: false, isMain: false, isLinked: false, top: "", commonDir: "", branch: "", headOid: "", locked: false, merged: false };
           } else {
             const git = (args) => exec("git", ["--no-optional-locks", ...args], { cwd: wtPath, timeout: 6000 }).catch(() => ({ code: 1, stdout: "" }));
             const [rev, br, head, baseRef] = await Promise.all([
@@ -1278,6 +1288,7 @@ export default class AgentOrchestrator extends View {
               isMain: isWorktree && !isLinked,
               isLinked,
               top,
+              commonDir: cdir,
               branch,
               headOid: head.code === 0 ? head.stdout.trim() : "",
               locked,
@@ -1290,7 +1301,7 @@ export default class AgentOrchestrator extends View {
           if (res.code !== 0) throw new Error((res.stderr || "inspect failed").trim());
           info = parseWorktreeInspectOutput(res.stdout, boundary);
         }
-        if (info.isLinked) Object.assign(info, await worktreeLoss(info.top, on));
+        if (info.isLinked) Object.assign(info, await cleanupLoss(info, on));
         this.wtInspect = info;
       } catch (e) {
         this.error = String(e?.message ?? e);
@@ -1302,12 +1313,18 @@ export default class AgentOrchestrator extends View {
   }
 
   closeSpaceOnly() {
+    if (this.overlayId) closeOverlay(this.overlayId); // first: closing it later takes the keyboard from Herdr's "Close space?"
     if (this.p.space) run("space.close", { id: this.p.space });
-    if (this.overlayId) closeOverlay(this.overlayId);
+  }
+
+  /** `info` with the branch's own commits among the lost ones when the branch is to go too. */
+  withBranchLoss(info) {
+    return this.wtDeleteBranch && info?.branchCommits ? { ...info, commits: [...info.commits, ...info.branchCommits] } : info;
   }
 
   cleanupAndCloseWorktree(cx) {
-    const plan = evaluateWorktreeCleanup(this.wtInspect, { force: this.wtForce, deleteBranch: this.wtDeleteBranch, ignoredSeen: true });
+    const shown = this.withBranchLoss(this.wtInspect);
+    const plan = evaluateWorktreeCleanup(shown, { force: this.wtForce, deleteBranch: this.wtDeleteBranch, ignoredSeen: true });
     if (!plan.allowed) {
       this.error = plan.needsForce
         ? `检测到安全风险 (${plan.reasons.join(", ")})，请先勾选「强制清理」再确认。`
@@ -1321,22 +1338,19 @@ export default class AgentOrchestrator extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const mainCwd = this.p.mainFolder || this.wtInspect.top;
-        const loss = await worktreeLoss(this.wtInspect.top, on);
-        const more = losesMore(loss, this.wtInspect);
+        const loss = await cleanupLoss(this.wtInspect, on);
+        const more = losesMore(this.withBranchLoss(loss), shown);
         Object.assign(this.wtInspect, loss);
         if (more) throw new Error("还没有清理：打开后又多了会丢失的内容，请看过列表再点一次。");
-        const rm = await exec("git", ["--no-optional-locks", ...plan.gitWorktreeArgs], { cwd: mainCwd, on, timeout: 20000 });
+        // Not from the worktree: its folder is gone when the branch's turn comes. --git-dir also suits a bare repository.
+        const { commonDir } = this.wtInspect;
+        const git = (args, timeout) => exec("git", ["--no-optional-locks", `--git-dir=${commonDir}`, ...args], { cwd: commonDir, on, timeout });
+        const rm = await git(plan.gitWorktreeArgs, 20000);
         if (rm.code !== 0) throw new Error((rm.stderr || rm.stdout || "git worktree remove failed").trim());
-        if (plan.gitBranchArgs) {
-          const br = await exec("git", ["--no-optional-locks", ...plan.gitBranchArgs], { cwd: mainCwd, on, timeout: 10000 });
-          if (br.code !== 0) {
-            notify({ title: "Worktree 已删除，但分支删除失败", body: (br.stderr || br.stdout || "").trim(), level: "warning", timeout: 3200 });
-          }
-        }
-        if (this.p.space) run("space.close", { id: this.p.space });
-        notify({ title: "Worktree 已安全清理", body: this.wtInspect.branch || this.wtInspect.top, level: "success", timeout: 2400 });
-        if (this.overlayId) closeOverlay(this.overlayId);
+        const br = plan.gitBranchArgs && await git(plan.gitBranchArgs, 10000).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+        if (br && br.code !== 0) notify({ title: "Worktree 已删除，但分支删除失败", body: (br.stderr || br.stdout || "").trim(), level: "warning" });
+        else notify({ title: "Worktree 已安全清理", body: this.wtInspect.branch || this.wtInspect.top, level: "success", timeout: 2400 });
+        this.closeSpaceOnly();
       } catch (e) {
         this.error = String(e?.message ?? e);
       } finally {
@@ -1554,7 +1568,8 @@ export default class AgentOrchestrator extends View {
   }
 
   renderWorktreeClose(t, cx) {
-    const info = this.wtInspect;
+    const info = this.withBranchLoss(this.wtInspect);
+    const own = info?.branchCommits?.length ?? 0;
     const plan = info ? evaluateWorktreeCleanup(info, { force: this.wtForce, deleteBranch: this.wtDeleteBranch, ignoredSeen: true }) : null;
     const lost = info?.isLinked ? lossCount(info) : 0;
     return v_flex().flex_1().min_h(0).gap(10)
@@ -1566,8 +1581,8 @@ export default class AgentOrchestrator extends View {
         .when(info.isLinked, (x) => x.child(div().text_size(11.5).text_color(lost ? t.ansi1 : t.ansi2)
           .child(lost ? `⚠ 清理会永久删除下面 ${lost} 项，不进废纸篓` : "✓ 工作区干净，没有会丢失的文件或提交")))
         .when(info.locked, (x) => x.child(div().text_size(11.5).text_color(t.ansi1).child("⚠ Worktree 处于 locked 状态")))
-        .when(Boolean(info.branch), (x) => x.child(div().text_size(11.5).text_color(info.merged ? t.ansi2 : t.blocked)
-          .child(info.merged ? "✓ 分支已合并至默认分支" : "⚠ 分支尚未合并至默认分支")))))
+        .when(Boolean(info.branch), (x) => x.child(div().text_size(11.5).text_color(info.merged && !own ? t.ansi2 : t.blocked)
+          .child(own ? `⚠ 有 ${own} 个提交只在这个分支上，删除分支就会丢失` : info.merged ? "✓ 分支已合并至默认分支" : "⚠ 分支尚未合并至默认分支")))))
       .when(Boolean(info?.isLinked), (e) => e.child(h_flex().gap(8).flex_wrap()
         .when(Boolean(info.branch), (x) => x.child(pill("ao-wt-delbr", this.wtDeleteBranch ? "✓ 同时删除本地分支" : "□ 同时删除本地分支", t, this.wtDeleteBranch,
           (_e, cx) => { this.wtDeleteBranch = !this.wtDeleteBranch; cx.notify(); })))
