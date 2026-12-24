@@ -15,6 +15,7 @@ import * as forge from "./forge-cli.js";
 import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";
 import { openExternalTarget, pathBase, pathParent } from "./platform-runtime.js";
 import { agentsFor, sendItemToAgent } from "./pr-agent.js";
+import { prWatch } from "./pr-watch.js";
 import { scrollLane } from "./scroll-lane.js";
 
 function webTabName(url) {
@@ -1656,7 +1657,8 @@ export class ForgeController {
               }, { noNotify: true })))
             .when(Boolean(it.url), (e) => e.child(actBtn(`fg-web-${it.key}`, "浏览器打开", (cx2) => cx2.open_url(it.url))))
             .child(actBtn(`fg-ag-rev-${it.key}`, "🤖 交 Agent Review", (cx) => this.sendToAgent(ctx, it, itemRepo, "review", cx), { noNotify: true }))
-            .when(it.ciState === "fail", (e) => e.child(actBtn(`fg-ag-ci-${it.key}`, "🤖 交 Agent 修 CI", (cx) => this.sendToAgent(ctx, it, itemRepo, "fix-ci", cx), { danger: true, noNotify: true })))))
+            .when(it.ciState === "fail", (e) => e.child(actBtn(`fg-ag-ci-${it.key}`, "🤖 交 Agent 修 CI", (cx) => this.sendToAgent(ctx, it, itemRepo, "fix-ci", cx), { danger: true, noNotify: true }))))
+          .child(prWatch(this, ctx, it, itemRepo, t, cx)))
         // Sub-tabs bar
         .child(h_flex().flex_none().px(10).py(5).gap(4).border_b(1).border_color(t.border)
           .child(pill(`fg-sub-ov`, "概览与讨论", this.subTab === "overview", () => { this.subTab = "overview"; this.detailScroll?.scroll_to_item?.(0); }, it.discussions?.length ?? 0))

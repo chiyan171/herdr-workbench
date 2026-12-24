@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // CLI for Herdr Scheduler (usable by humans and AI agents).
-// Usage: node sched-cli.mjs <list|health|launchagent on|off|status|save [file]|run <id>|runs <id>|reset-session <id>|toggle <id>|remove <id>>
+// Usage: node sched-cli.mjs <list|health|launchagent on|off|status|save [file]|run <id>|runs <id>|reset-session <id>|toggle <id>|remove <id>|watches|watch <json>|unwatch <id>>
 
 import fs from "node:fs";
 import http from "node:http";
@@ -99,9 +99,17 @@ if (cmd === "launchagent") {
   console.log(JSON.stringify(await api("POST", "/jobs/toggle", { id: arg1 }), null, 2));
 } else if (cmd === "reset-session" && arg1) {
   console.log(JSON.stringify(await api("POST", "/jobs/reset-session", { id: arg1 }), null, 2));
+} else if (cmd === "watches") {
+  console.log(JSON.stringify(await api("GET", "/watches"), null, 2));
+} else if (cmd === "watch" && arg1) {
+  let watch;
+  try { watch = JSON.parse(arg1); } catch (e) { throw new Error(`不是有效的 JSON：${e.message}`); }
+  console.log(JSON.stringify(await api("POST", "/watches/save", watch), null, 2));
+} else if (cmd === "unwatch" && arg1) {
+  console.log(JSON.stringify(await api("POST", "/watches/stop", { id: arg1 }), null, 2));
 } else if (cmd === "remove" && arg1) {
   console.log(JSON.stringify(await api("POST", "/jobs/delete", { id: arg1 }), null, 2));
 } else {
-  console.error("Usage: sched-cli.mjs <health|list|launchagent [on|off|status]|save [file]|run <id> [--wait]|runs <id>|toggle <id>|reset-session <id>|remove <id>>");
+  console.error("Usage: sched-cli.mjs <health|list|launchagent [on|off|status]|save [file]|run <id> [--wait]|runs <id>|toggle <id>|reset-session <id>|remove <id>|watches|watch <json>|unwatch <id>>");
   process.exit(1);
 }

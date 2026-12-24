@@ -241,6 +241,7 @@ export default class SchedulerView extends View {
     this.size = null;
 
     this.jobs = Array.isArray(schedCache.jobs) ? schedCache.jobs : [];
+    this.watches = schedCache.watches ?? []; // pull requests that are watched for an agent
     this.launchAgent = schedCache.launchAgent ?? { supported: false, installed: false, loaded: false };
     this.loading = false;
     this.error = null;
@@ -327,7 +328,8 @@ export default class SchedulerView extends View {
   startDaemon(cx) {
     cx.spawn(async (cx) => {
       try {
-        const { jobs } = JSON.parse(await readFile(`${dataRoot()}/jobs.json`, "utf8"));
+        const watches = await readdir(`${dataRoot()}/watches`).catch(() => []);
+        const { jobs } = watches.length ? { jobs: [{}] } : JSON.parse(await readFile(`${dataRoot()}/jobs.json`, "utf8"));
         if (jobs.some((j) => j.enabled !== false)) await ensureDaemon((ms) => cx.sleep(ms));
       } catch {} // no task yet, or the panel says what is wrong
     });
@@ -382,6 +384,10 @@ export default class SchedulerView extends View {
       if (!silent) { this.loading = true; this.error = null; cx.notify(); }
       let changed = !silent;
       try {
+        const { watches, damaged } = await daemonReq("GET", "/watches", null, true, (ms) => cx.sleep(ms));
+        if (JSON.stringify([watches, damaged]) !== JSON.stringify([this.watches, this.damagedWatches])) changed = true;
+        this.watches = schedCache.watches = watches;
+        this.damagedWatches = damaged;
         const res = await daemonReq("GET", "/jobs", null, true, (ms) => cx.sleep(ms));
         const nextJobs = Array.isArray(res?.jobs) ? res.jobs : [];
         const nextLa = res?.launchAgent ?? this.launchAgent;
@@ -429,6 +435,42 @@ export default class SchedulerView extends View {
         if (changed) cx.notify();
       }
     });
+  }
+
+  changeWatch(what, w, cx) {
+    if (this.busyIds.has(w.id)) return;
+    this.busyIds.add(w.id);
+    cx.spawn(async (cx) => {
+      try {
+        await daemonReq("POST", `/watches/${what}`, { id: w.id }, true, (ms) => cx.sleep(ms));
+        if (what === "stop") this.watches = this.watches.filter((x) => x !== w);
+      } catch (e) {
+        notify({ title: what === "stop" ? "没能停止" : "没能继续", body: String(e?.message ?? e), level: "error" });
+      }
+      this.busyIds.delete(w.id);
+      cx.notify();
+      this.refresh(cx, { silent: true });
+    });
+  }
+
+  watchList(t) {
+    const btn = (id, label, fn) => div().id(id).flex_none().px(5).h(17).flex().items_center().rounded(4).cursor_pointer().bg(t.raised).text_size(10).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => fn(cx)).child(label);
+    return v_flex().flex_none().max_h("45%").min_h(0).border_t(1).border_color(t.border)
+      .child(div().flex_none().px(10).pt(6).pb(2).text_size(10.5).font_semibold().text_color(t.muted).child(`盯着的 PR (${this.watches.length})`))
+      .child(v_flex().id("sc-watches").relative().min_h(0).overflow_y_scroll().px(10).pb(6).gap(6).children(this.watches.map((w) => {
+        const over = !w.on && /^已(合并|关闭)$/.test(w.why), wrong = w.on ? w.error || w.warned : !over;
+        const news = (w.on ? w.error : `已停止：${w.why}`) || w.note || (w.woke ? `${formatRunTime(w.woke.at)} 告诉过它：${w.woke.what}` : "还没有新情况");
+        return v_flex().flex_none().gap(2)
+          .child(h_flex().gap(5).items_center()
+            .child(div().flex_none().w(6).h(6).rounded(3).bg(wrong ? t.ansi1 : w.on ? t.ansi2 : t.dim))
+            .child(div().id(`sc-w-open-${w.id}`).flex_1().min_w(0).truncate().text_size(11.5).text_color(w.on ? t.foreground : t.dim).cursor_pointer().tooltip("在浏览器里打开").on_click((_e, cx) => cx.open_url(w.url)).child(`${w.provider === "gitlab" ? "!" : "#"}${w.number} ${w.title}`))
+            .when(!w.on && !over, (e) => e.child(btn(`sc-w-go-${w.id}`, "继续", (cx) => this.changeWatch("resume", w, cx))))
+            .child(btn(`sc-w-stop-${w.id}`, w.on ? "停止" : "移除", (cx) => this.changeWatch("stop", w, cx))))
+          .child(div().pl(11).min_w(0).truncate().text_size(10.5).text_color(t.dim).child(`${w.repo} · ${w.agent.name} · ${formatRunTime(w.lookedAt)} 看过`))
+          .child(div().pl(11).text_size(10.5).text_color(wrong ? t.ansi1 : t.dim).child(news));
+      })))
+        .children((this.damagedWatches ?? []).map((file) => div().flex_none().text_size(10.5).text_color(t.ansi1).child(`有一个 PR 的记录读不了，没有在盯它。到那个 PR 的页面重新打开就好，不要了就删掉这个文件：${file}`)));
   }
 
   // Who comes from a notice looks for the task that failed last.
@@ -1420,8 +1462,9 @@ export default class SchedulerView extends View {
                 return out;
               }).track_scroll(this.listScroll).size_full().on_item_click((id, cx) => this.loadRuns(id, cx))))
             .child(scrollLane("sc-jobs-vlist")))
-      .when(activeCount > 0 && !laOn, (e) => e.child(div().flex_none().px(10).py(5).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim)
-        .child("电脑重启后，要先打开 Herdr，任务才会执行")))
+      .when(this.watches.length > 0 || this.damagedWatches?.length > 0, (e) => e.child(this.watchList(t)))
+      .when((activeCount > 0 || this.watches.some((w) => w.on)) && !laOn, (e) => e.child(div().flex_none().px(10).py(5).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim)
+        .child(`电脑重启后，要先打开 Herdr，${activeCount ? "任务才会执行" : "才会接着盯"}`)))
       .when(isWide, (e) => e.child(div().id("sc-left-split").absolute().top(0).bottom(0).right(-4).w(7).cursor_col_resize()
         .hover((s) => s.bg(tint(t.accent, "35")))
         .on_mouse_down("left", (ev, cx) => {

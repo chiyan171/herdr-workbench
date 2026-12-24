@@ -6,8 +6,10 @@
 // no marks, and nothing says so: the panel is about git first.
 
 import { appHome, exec, home, window as app } from "herdr";
+import { failedCheck, failedLogArgs, logEnd, plainLog } from "./ci-logs.js";
 import { parseGitHubRepoFromRemotes } from "./remote-batch.js";
 import { findToolBin, isWinPlatform } from "./platform-runtime.js";
+export { runRepo } from "./ci-logs.js";
 
 const TIMEOUT = 20000;
 const MOST = 60;
@@ -76,15 +78,6 @@ export async function repo(cwd, on, remoteVText = "") {
   }
 }
 
-// gh accepts HOST/OWNER/REPO, also on Enterprise. Pin it to the selected run's
-// address: a remote or the focused folder can change while the window stays open.
-export function runRepo(run, repoUrl) {
-  const parts = /^https:\/\/([\w.:-]+)\/([\w.-]+)\/([\w.-]+)\/actions\/runs\/(\d+)(?:[/?#]|$)/.exec(run?.url || "");
-  const host = /^https:\/\/([^/]+)/.exec(repoUrl || "")?.[1];
-  if (!parts || host?.toLowerCase() !== parts[1].toLowerCase() || parts[4] !== String(run.id)) return null;
-  return parts.slice(1, 4).join("/");
-}
-
 export async function failedJobs(run, cwd, on, repo) {
   const data = await json(["run", "view", String(run.id), "--repo", repo, "--json", "jobs"], cwd, on, repo);
   return (data?.jobs ?? []).filter((job) => job.databaseId && state(job.status, job.conclusion) === "fail")
@@ -116,27 +109,15 @@ export async function readLog(command, opts, run = exec) {
     raw = body.slice(whole ? 10 : 0, end.index);
     code = Number(end[1]);
   }
-  raw = raw.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trimEnd();
-  if (code !== 0) throw new Error(raw.slice(-700).trim() || "The job log could not be read.");
-  const lines = raw.split(/\r?\n/);
-  return (!whole || lines.length > 160 ? "… earlier output omitted …\n" : "") + lines.slice(-160).join("\n");
+  if (code !== 0) throw new Error(plainLog(raw).slice(-700).trim() || "The job log could not be read.");
+  return logEnd(raw, whole);
 }
-
-export const failedLogArgs = (id, repo) => ["run", "view", "--job", String(id), "--repo", repo, "--log-failed"];
 
 export async function failedLog(id, cwd, on, repo) {
   const here = async (cwd) => readLog([isWinPlatform(app()?.platform) ? await findLocalGh() : "gh", ...failedLogArgs(id, repo)], { cwd, on: null, timeout: 60000 });
   if (!on) return here(cwd);
   if (remoteGhAvail.get(on) === false) return here(home());
   return readLog(["gh", ...failedLogArgs(id, repo)], { cwd, on, timeout: 60000 }).catch(() => here(home()));
-}
-
-// A failing PR check can belong to an external provider. Keep its link in that case.
-export function failedCheck(check) {
-  const url = check.detailsUrl || check.targetUrl || "";
-  const run = /^https:\/\/[^/]+\/[^/]+\/[^/]+\/actions\/runs\/(\d+)(?:\/job\/(\d+))?(?:[/?#]|$)/.exec(url);
-  return { state: "fail", url, name: check.workflowName || check.name || check.context || "Check",
-    id: run?.[1] ?? null, job: run?.[2] ?? null };
 }
 
 // { prs: [{ branch, oid, cross, number, title, url, draft, checks, failure }], runs: { sha: { state, url, name, id } },

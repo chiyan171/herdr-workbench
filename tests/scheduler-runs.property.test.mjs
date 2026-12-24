@@ -850,3 +850,32 @@ for (const [how, skip, loginItem, comesBack, program] of [
   if (comesBack) await until("the new one is up", () => pid() && pid() !== old && alive(pid()));
   else assert.equal(pid(), 0);
 });
+
+test("PW20: the panel lists the watched pull requests with their agent and what is wrong, also without a task", { skip: NO_SH }, async (t) => {
+  const b = box(t), dir = b.file("watches"), id = (n) => `github%3Ao%2Fr%3A${n}`;
+  const watch = (n, more) => fs.writeFileSync(path.join(dir, `${id(n)}.json`), JSON.stringify({ id: id(n), provider: "github", repo: "o/r", number: n, title: `Change ${n}`, url: "", agent: { terminal: "t1", name: "Claude · app" }, told: {}, on: true,
+    lookedAt: Date.now(), changedAt: 0, failures: 0, byTalk: 0, endedAt: Date.now(), error: "", note: "", woke: null, sending: null, ...more }));
+  fs.mkdirSync(dir, { recursive: true });
+  watch(1, { woke: { at: Date.now(), what: "1 个检查失败" } });
+  watch(2, { error: "GitHub 登录已过期", failures: 2 });
+  watch(3, { on: false, why: "已合并" });
+  watch(4, { on: false, why: "连续 8 次读不到它" });
+  fs.writeFileSync(path.join(dir, "broken.json"), "{");
+  await b.open();
+  const { view, cx, click, texts } = await panel(t, b);
+  view.refresh(cx);
+  await until("the list is there", () => texts().includes("盯着的 PR (4)"));
+  const all = texts().join("\n");
+  assert.match(all, /#1 Change 1\n停止\no\/r · Claude · app · .* 看过\n.* 告诉过它：1 个检查失败/);
+  assert.match(all, /#2 Change 2\n停止\n.*\nGitHub 登录已过期/);
+  assert.match(all, /#3 Change 3\n移除\n.*\n已停止：已合并/);
+  assert.match(all, /#4 Change 4\n继续\n移除\n.*\n已停止：连续 8 次读不到它/);
+  assert.match(all, /记录读不了.*broken\.json/);
+  assert.ok(texts().includes("电脑重启后，要先打开 Herdr，才会接着盯"));
+
+  click(`sc-w-stop-${id(1)}`, {});
+  await until("it is gone", () => texts().includes("盯着的 PR (3)"));
+  assert.equal(fs.existsSync(path.join(dir, `${id(1)}.json`)), false);
+  click(`sc-w-go-${id(4)}`, {});
+  await until("it goes on", async () => (await b.req("/watches")).watches.find((w) => w.number === 4).on);
+});
