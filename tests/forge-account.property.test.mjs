@@ -8,6 +8,7 @@ import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { accountEnv, readForgeConfig } from "../overlay/mods/git-panel/account-env.mjs";
 import { accountFor, accountHosts, accountOf, bindAccount, bindPlaces } from "../overlay/mods/git-panel/forge-account.js";
@@ -22,7 +23,7 @@ const APP = at("app"), CONFIG = path.join(APP, "data/git-panel/forge-config.json
 fs.mkdirSync(path.join(APP, "data/git-panel"), { recursive: true });
 fs.mkdirSync(path.join(APP, "data/herdr-workbench"), { recursive: true });
 fs.mkdirSync(at("bin"));
-if (!NO_SH) fs.symlinkSync(new URL(".", MODS).pathname, path.join(APP, "mods"));
+if (!NO_SH) fs.symlinkSync(fileURLToPath(new URL(".", MODS)), path.join(APP, "mods"));
 
 // gh and glab write down the account they were given, what they were asked, and whether anybody could read a token meanwhile.
 fs.writeFileSync(at("cli.mjs"), `
@@ -140,7 +141,7 @@ test("FA4: a remote on the server of any account is known, not only of the activ
   assert.equal(byName.x.fetch[0].unparsed, true);
 });
 
-const LOOK = new URL("git-panel/pr-look.mjs", MODS).pathname;
+const LOOK = fileURLToPath(new URL("git-panel/pr-look.mjs", MODS));
 const look = (job) => new Promise((resolve, reject) => {
   const child = spawn(process.execPath, [LOOK, APP], { env, stdio: ["pipe", "pipe", "inherit"] });
   let out = "";
@@ -169,7 +170,7 @@ test("FA5b: a review is sent as the account of its repository, and not at all wh
   const dir = path.join(APP, "data/git-panel/reviews"), viewed = (repo) => new Promise((resolve) => {
     const job = at(`job-${repo.replace("/", "-")}`);
     fs.writeFileSync(job, JSON.stringify({ op: "viewed", dir, id: repo.replace("/", "-"), pr: { provider: "github", repo, number: 7 }, bin: at("bin/gh"), nodeId: `${repo}#7`, path: "a.txt", on: true }));
-    execFile(process.execPath, [new URL("git-panel/review-cli.mjs", MODS).pathname, job], { env }, (_e, stdout) => resolve(JSON.parse(stdout)));
+    execFile(process.execPath, [fileURLToPath(new URL("git-panel/review-cli.mjs", MODS)), job], { env }, (_e, stdout) => resolve(JSON.parse(stdout)));
   });
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(CONFIG, JSON.stringify(two({ "github.com/acme": "work" })));

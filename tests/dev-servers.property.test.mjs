@@ -63,7 +63,7 @@ const seen = () => W.ran.map(([name]) => name);
 const el = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => "" : (...a) => { if (k === "when" && a[0]) a[1](el); if (k === "child" && typeof a[0] === "string") W.words.push(a[0]); if (k === "on_key_down") W.key = a[0]; return el; }), apply: () => el });
 W.el = el;
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(`const W = globalThis.__devServers, el = W.el, no = () => null; ${code}`)}`, shortCircuit: true });
-const kit = `export class View {} export { el as div, el as svg, el as v_flex, el as h_flex, el as Input, el as ScrollHandle, el as Scrollbar };
+const kit = `export class View {} export { el as div, el as svg, el as image, el as v_flex, el as h_flex, el as Input, el as ScrollHandle, el as Scrollbar };
   export const InputState = { new: () => ({ on() {}, value: () => "", set_value(v) { W.address = v; }, release() {} }) };`;
 const herdr = `export const appHome = () => W.app, home = () => W.app, exec = (...a) => W.exec(...a), hc = (a) => W.hc(a), run = (...a) => W.runCommand(...a), terminals = () => W.terminals(), spaces = () => W.spaces, panes = () => W.panes;
   export const shared = (k) => W.shared.get(k), setShared = (k, v) => { W.shared.set(k, v); }, notify = (n) => { W.notes.push(n); }, window = () => ({ platform: W.platform, visible: true }), props = () => W.props;

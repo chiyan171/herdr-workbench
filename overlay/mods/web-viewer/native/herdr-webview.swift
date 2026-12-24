@@ -1417,7 +1417,6 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   let dataRoot: String
   let herdrAppHome: String
   let annotatorDataRoot: String
-  let herdrAppHome: String
   let overlayScriptPath: String
   let annotatorDaemonScriptPath: String
   let token = randomHexToken(24)

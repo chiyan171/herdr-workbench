@@ -1601,14 +1601,14 @@ export default class FileEditor extends View {
                 await wvSync(stepOp.tabId, safeRect, false, job.appearance, sleepFn).catch(() => {});
                 if (hadBackdrop) cx.notify();
                 if (this.wvLastTabId === stepOp.tabId) this.wvLastTabId = null;
-                if (this.wvPendingSync && !this.wvPendingSync.visible && this.wvPendingSync.sig === job.sig) {
+                if (this.wvPendingSync && !this.wvPendingSync.visible && !this.wvPendingSync.forceOpen && this.wvPendingSync.sig === job.sig) {
                   this.wvPendingSync = null;
                 }
                 continue;
               }
               await wvSync(stepOp.tabId, safeRect, false, job.appearance, sleepFn).catch(() => {});
               if (this.wvLastTabId === stepOp.tabId) this.wvLastTabId = null;
-              if (this.wvPendingSync && !this.wvPendingSync.visible && this.wvPendingSync.sig === job.sig) {
+              if (this.wvPendingSync && !this.wvPendingSync.visible && !this.wvPendingSync.forceOpen && this.wvPendingSync.sig === job.sig) {
                 this.wvPendingSync = null;
               }
             } else if (stepOp.op === "show") {

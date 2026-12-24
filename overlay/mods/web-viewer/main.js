@@ -467,7 +467,7 @@ export default class WebViewer extends View {
         }
         this.opened = true;
         this.lastSyncSig = job.sig;
-        if (!job.visible && this.pendingSync && !this.pendingSync.visible && this.pendingSync.sig === job.sig) {
+        if (!job.visible && this.pendingSync && !this.pendingSync.visible && !this.pendingSync.forceOpen && this.pendingSync.sig === job.sig) {
           this.pendingSync = null;
         }
         this.applyRemoteState(res);

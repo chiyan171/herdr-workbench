@@ -260,6 +260,16 @@ export async function findToolBin(name, { exec, home = "", appHome = "", platfor
     return null;
   }
 
+  if (noSubprocess && globalThis.process?.env?.PATH) {
+    const sep = process.platform === "win32" ? ";" : ":";
+    for (const dir of String(globalThis.process.env.PATH).split(sep).filter(Boolean)) {
+      const p = `${dir.replace(/\/+$/, "")}/${name}`;
+      if (await fileExists(p)) {
+        cacheMap.set(name, p);
+        return p;
+      }
+    }
+  }
   for (const p of [`/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`, `${home}/.local/bin/${name}`, `${home}/.cargo/bin/${name}`]) {
     if (await fileExists(p)) {
       cacheMap.set(name, p);
