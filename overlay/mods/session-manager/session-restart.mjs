@@ -20,7 +20,6 @@ import { promisify } from "node:util";
 import {
   isConfirmedShell,
   isLiveBackAtShell,
-  parseResumeFromScreen,
 } from "./core.js";
 import { createFastHcRunner } from "./hc-rpc.mjs";
 import {
@@ -42,6 +41,7 @@ import {
   normalizeBinName,
   parseSessionFromArgv,
   redactCommandForLog,
+  sessionAfterExit,
   verifyRestartedSession,
 } from "./restart-core.js";
 
@@ -507,31 +507,38 @@ export async function runShellWrappedRestart({
       };
     }
 
-    // Stage 5: The session is the one the agent named as it ended. The one it was started with (`--resume <id>`) is the
-    // wrong one after /clear or /new.
-    let finalSessionId = "";
-    if (requestedMode === "resume") {
-      finalSessionId = parseResumeFromScreen(termRes.screen, payload.agent)?.sessionId || recordedSessionId;
-      if (!finalSessionId) {
-        return {
-          ok: false,
-          verified: false,
-          code: "exit-id-missing",
-          reason: "已安全退出旧进程，但退出输出未捕获到精确 Session ID；已停留在当前 Shell，禁止静默覆盖为新会话",
-          shellAlive: true,
-          retryAvailable: false,
-        };
-      }
-    }
-
-    const launchArgv = buildPreservedRestartArgv({
+    // Stage 5: Go by what the agent said as it ended. The session it was started with (`--resume <id>`) is the wrong one
+    // after /clear or /new, so that one is only offered.
+    const argvFor = (mode, sessionId) => buildPreservedRestartArgv({
       fgArgv,
       agent: payload.agent || "",
-      sessionId: finalSessionId,
-      mode: requestedMode,
+      sessionId,
+      mode,
       fallbackResumeArgv: Array.isArray(payload.targetArgv) ? payload.targetArgv : [],
       stripNoDaemon: codexWasLocked,
     });
+    const commandFor = (argv, currentCwd) => buildShellRestartCommand(argv, { shellKind, targetDir, currentCwd, clearScreen: true });
+    const next = requestedMode !== "resume" ? { mode: requestedMode, sessionId: "" } : sessionAfterExit({
+      agent: payload.agent, fgArgv, screen: termRes.screen, asked: termRes.method.startsWith("ctrl+c"), recorded: recordedSessionId,
+    });
+    if (!next) {
+      const startedWith = parseSessionFromArgv(fgArgv)?.sessionId || "";
+      const launchCmd = startedWith ? commandFor(argvFor("resume", startedWith), termRes.lastInfo?.cwd || shellCwd) : "";
+      return {
+        ok: false,
+        verified: false,
+        code: "exit-id-missing",
+        reason: startedWith
+          ? `Agent 已退出，但没有给出恢复命令，所以没有新开会话。它启动时的会话是 ${startedWith}`
+          : "Agent 已退出，但没有给出恢复命令，所以没有新开会话。原来的对话还在「会话」列表里",
+        shellAlive: true,
+        retryAvailable: Boolean(launchCmd),
+        retrySpec: launchCmd ? { address: addr, machine: payload.machine || "", agent: payload.agent || "", mode: "resume", sessionId: startedWith, launchCmd, oldFgPid: expectedFgPid } : null,
+      };
+    }
+    const { mode, sessionId: finalSessionId } = next;
+
+    const launchArgv = argvFor(mode, finalSessionId);
     if (!launchArgv.length) {
       return {
         ok: false,
@@ -552,12 +559,7 @@ export async function runShellWrappedRestart({
     const postExitInfo = (termRes.lastInfo && termRes.lastInfo.state === "live" && isConfirmedShell(termRes.lastInfo))
       ? termRes.lastInfo
       : await hcGet(addr);
-    const launchCmd = buildShellRestartCommand(launchArgv, {
-      shellKind,
-      targetDir,
-      currentCwd: postExitInfo?.cwd || shellCwd,
-      clearScreen: true,
-    });
+    const launchCmd = commandFor(launchArgv, postExitInfo?.cwd || shellCwd);
     if (!launchCmd) {
       return { ok: false, verified: false, code: "empty-command", reason: "恢复命令为空", shellAlive: true };
     }
@@ -577,7 +579,7 @@ export async function runShellWrappedRestart({
         reason: sendRes.stderr.trim() || "发送恢复命令失败",
         shellAlive: true,
         retryAvailable: true,
-        retrySpec: { address: addr, machine: payload.machine || "", agent: payload.agent || "", mode: requestedMode, sessionId: finalSessionId, launchCmd, oldFgPid: expectedFgPid },
+        retrySpec: { address: addr, machine: payload.machine || "", agent: payload.agent || "", mode, sessionId: finalSessionId, launchCmd, oldFgPid: expectedFgPid },
         safeCommandPreview: redactCommandForLog(launchCmd),
       };
     }
@@ -586,7 +588,7 @@ export async function runShellWrappedRestart({
       address: addr,
       machine: payload.machine || "",
       agent: payload.agent || "",
-      mode: requestedMode,
+      mode,
       sessionId: finalSessionId,
       oldFgPid: expectedFgPid,
     };
@@ -614,13 +616,13 @@ export async function runShellWrappedRestart({
         reason: readback.reason,
         shellAlive: stillAtShell,
         retryAvailable: stillAtShell,
-        retrySpec: stillAtShell ? { address: addr, machine: payload.machine || "", agent: payload.agent || "", mode: requestedMode, sessionId: finalSessionId, launchCmd, oldFgPid: expectedFgPid } : null,
+        retrySpec: stillAtShell ? { address: addr, machine: payload.machine || "", agent: payload.agent || "", mode, sessionId: finalSessionId, launchCmd, oldFgPid: expectedFgPid } : null,
         safeCommandPreview: redactCommandForLog(launchCmd),
       };
     }
 
     const runCodexLockCheck = async (rb) => {
-      if (rb.agent !== "codex" || requestedMode !== "resume" || !finalSessionId) {
+      if (rb.agent !== "codex" || mode !== "resume" || !finalSessionId) {
         return { ok: true, readback: rb };
       }
       await sleep(timings.codexLockCheckMs ?? 600);
@@ -646,12 +648,7 @@ export async function runShellWrappedRestart({
           fallbackResumeArgv: Array.isArray(payload.targetArgv) ? payload.targetArgv : [],
           stripNoDaemon: true,
         });
-        const daemonCmd = buildShellRestartCommand(daemonArgv, {
-          shellKind,
-          targetDir,
-          currentCwd: postExitInfo?.cwd || shellCwd,
-          clearScreen: true,
-        });
+        const daemonCmd = commandFor(daemonArgv, postExitInfo?.cwd || shellCwd);
         if (daemonCmd) {
           await hcExec(["send", "--force", addr, daemonCmd], sendTimeoutMs);
           const retryRb = await waitForRestartReadback(
@@ -713,7 +710,7 @@ export async function runShellWrappedRestart({
         ok: true,
         verified: true,
         earlyReturned: true,
-        mode: requestedMode,
+        mode,
         sessionId: finalSessionId,
         agent: readback.agent,
         newFgPid: readback.newFgPid,
@@ -732,7 +729,7 @@ export async function runShellWrappedRestart({
     return {
       ok: true,
       verified: true,
-      mode: requestedMode,
+      mode,
       sessionId: finalSessionId,
       agent: finalReadback.agent,
       newFgPid: finalReadback.newFgPid,

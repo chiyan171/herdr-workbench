@@ -1601,7 +1601,7 @@ export default class SessionManager extends View {
         let res = await this.runRestartWorker("restart-shell-wrapped", payload, 30000);
         // Verification failed while the terminal is safely back at its shell: retry once automatically
         // instead of leaving the user stuck at a bare prompt (the exact symptom this path must prevent).
-        if (!res?.ok && res?.retryAvailable && res?.retrySpec) {
+        if (!res?.ok && res?.code !== "exit-id-missing" && res?.retryAvailable && res?.retrySpec) {
           const retry = await this.runRestartWorker("retry-launch", {
             ...res.retrySpec,
             token: `${token}-retry`,

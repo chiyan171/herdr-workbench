@@ -154,15 +154,15 @@ test("SR2: 3-tier preflight & full safety matrix (Tier A/B/C, Working/Blocked/Ru
   assert.equal(withDraft.needsConfirm, true);
   assert.match(withDraft.confirmReason, /草稿/);
 
-  // Tier B (bare started agent, turn > 0, no pre-exit ID) -> MUST confirm risk BEFORE exiting!
+  // Started without a session: the agent names it when it ends, so one click is enough.
   const bareActive = {
     ...baseShellAgy,
     foreground: { pid: 200, name: "agy", argv: ["agy"], cwd: "/srv/app" },
   };
   const tB = classifyRestartPreflight({ termInfo: bareActive });
   assert.equal(tB.allowed, true);
-  assert.equal(tB.tier, "B");
-  assert.equal(tB.needsConfirm, true);
+  assert.equal(tB.sessionId, "");
+  assert.equal(tB.needsConfirm, false);
 
   // Tier C (Direct-Exec with NO pre-exit ID) -> REFUSES Resume, keeps original session intact!
   const directNoId = {
@@ -769,7 +769,7 @@ test("SR9: Pi disk session resolver matches created_ms accurately, avoids multi-
   }
 });
 
-test("SR10: brand-new empty Agent TUI (even with shell turn > 0) 1-click fresh restarts & sidebar suppresses jump during restart", () => {
+test("SR10: a brand-new empty agent (even with shell turn > 0) restarts in one click & sidebar suppresses jump during restart", () => {
   const brandNewClaudeScreen = [
     "Claude Code v2.1.348",
     "● full  $0.00  0s",
@@ -795,10 +795,7 @@ test("SR10: brand-new empty Agent TUI (even with shell turn > 0) 1-click fresh r
     screenText: brandNewClaudeScreen,
   });
   assert.equal(pre.allowed, true);
-  assert.equal(pre.tier, "B-empty");
-  assert.equal(pre.mode, "fresh");
   assert.equal(pre.needsConfirm, false);
-  assert.deepEqual(pre.targetArgv, ["claude"]);
 
   // Negative invariant: real conversation with a prior sent prompt MUST NOT be classified as empty!
   const activeClaudeScreen = [

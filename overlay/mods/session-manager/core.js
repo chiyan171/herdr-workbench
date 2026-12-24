@@ -2251,7 +2251,7 @@ function wrappedId(text, from, joined = false) {
 }
 
 // What stands before a resume command on a line an agent printed. A command somebody typed has a shell prompt there.
-const PRINTED_LEAD_RE = /^\s*$|\b(?:run|continue|session:)\s+$/i;
+export const PRINTED_LEAD_RE = /^\s*$|\b(?:run|continue|session:)\s+$/i;
 
 /** The last resume command in `screen`. With `printedBy`, only one that this agent (canonical name) printed itself. */
 export function parseResumeFromScreen(screen, printedBy = "") {

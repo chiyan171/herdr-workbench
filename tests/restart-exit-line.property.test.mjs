@@ -22,8 +22,9 @@ const AGENTS = {
 /**
  * A shell tab with an agent in it. Two ctrl+c in one call (or a signal) end the agent, which prints `prints`; a busy one
  * takes the first two as "stop working". `lag`: for so many looks the agent is still reported after it has ended.
+ * `stubborn`: only a signal ends it.
  */
-function tab({ agent, argv, prints = [], above = [], address = "t1", record = null, busy = false, lag = 0 }) {
+function tab({ agent, argv, prints = [], above = [], address = "t1", record = null, busy = false, lag = 0, stubborn = false }) {
   const shell = { pid: 100, name: "zsh", argv: ["/bin/zsh", "-il"], cwd: "/srv/app" };
   const state = { fg: { pid: 200, name: argv[0], argv, cwd: "/srv/app" }, screen: ["> chat"], sent: [], busy, closed: false };
   const old = state.fg;
@@ -38,6 +39,7 @@ function tab({ agent, argv, prints = [], above = [], address = "t1", record = nu
       if (args[0] === "keys") {
         const keys = args.slice(2);
         if (state.fg === shell) state.closed ||= keys.includes("ctrl+d");
+        else if (stubborn) {}
         else if (keys.filter((k) => k === "ctrl+c").length < 2) {}
         else if (state.busy) state.busy = false;
         else quit();
@@ -101,11 +103,21 @@ test("EL3: another agent's resume command left on the screen is not this agent's
   assert.deepEqual(t.state.sent, []);
 });
 
-test("EL4: a Claude that prints nothing is found by its own per-process record", async () => {
-  const t = tab({ agent: "claude", argv: ["claude", "--resume", OLD], address: "box/t1", record: { pid: 200, sessionId: NOW } });
-  const res = await restart(t, "claude", { sessionId: OLD }, "box/t1");
-  assert.equal(res.ok, true, res.reason);
-  assert.deepEqual(t.state.sent, [`clear; claude --resume ${NOW}`]);
+test("EL4: a Claude that had to be killed prints nothing and is found by its own per-process record", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-exit-record-"));
+  try {
+    fs.mkdirSync(path.join(dir, ".claude/sessions"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".claude/sessions/200.json"), JSON.stringify({ pid: 200, sessionId: NOW }));
+    const t = tab({ agent: "claude", argv: ["claude", "--resume", OLD], stubborn: true });
+    const res = await runShellWrappedRestart({
+      lockPath: path.join(dir, "lock.json"), homeDir: dir, runner: t.runner, killFn: t.killFn,
+      payload: { address: "t1", agent: "claude", mode: "resume", sessionId: OLD, expectedFgPid: 200, timings: TIMINGS },
+    });
+    assert.equal(res.ok, true, res.reason);
+    assert.deepEqual(t.state.sent, [`clear; claude --resume ${NOW}`]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("EL5: OpenCode's exit line, which uses -s, brings its conversation back", async () => {
@@ -129,5 +141,34 @@ test("EL6: both ctrl+c go in one call, a busy agent gets them again, and no key 
         assert.equal(res.sessionId, NOW);
       }
     }
+  }
+});
+
+test("EL7: an agent nobody has talked to yet starts again as a new one, with its flags, also after an earlier chat in that tab", async () => {
+  for (const [agent, a] of Object.entries(AGENTS)) {
+    for (const above of [[], a.exit(OLD).concat("% " + a.argv.join(" "))]) {
+      const t = tab({ agent, argv: a.argv, above, prints: a.empty ?? [], record: { pid: 200, sessionId: NOW } });
+      const res = await restart(t, agent);
+      assert.equal(res.ok, true, `${agent}: ${res.reason}`);
+      assert.equal(res.mode, "fresh");
+      assert.deepEqual(t.state.sent, [`clear; ${a.argv.join(" ")}`]);
+    }
+  }
+});
+
+test("EL8: without a resume line it stops and says so when there was, or may have been, a conversation", async () => {
+  const cases = {
+    "started with a session": { argv: ["codex", "resume", OLD] },
+    "speaks of resuming in words we do not know": { argv: ["codex"], prints: ["Resume with: codex-next open 42"] },
+    "had to be killed": { argv: ["codex"], stubborn: true },
+  };
+  for (const [name, c] of Object.entries(cases)) {
+    const t = tab({ agent: "codex", ...c });
+    const res = await restart(t, "codex", { sessionId: c.argv[2] ?? "" });
+    assert.equal(res.code, "exit-id-missing", name);
+    assert.deepEqual(t.state.sent, [], name);
+    // The session it was started with is offered, never taken.
+    assert.equal(res.retryAvailable, Boolean(c.argv[2]), name);
+    if (c.argv[2]) assert.match(res.retrySpec.launchCmd, new RegExp(`codex resume ${OLD}$`));
   }
 });

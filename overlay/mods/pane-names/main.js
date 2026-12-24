@@ -725,7 +725,7 @@ export default class Pane extends View {
       let releaseReason = "";
       try {
         // Stage 1: in-memory QuickJS preflight plus one screen read when exactSessionId/fresh/shell-reset is confirmed,
-        // otherwise warm session-daemon `preflight` (Tier A / B / B-empty / C / Shell / Busy / Blocked / Draft).
+        // otherwise warm session-daemon `preflight` (what it would cut short or lose).
         const pre = await this._askAboutDraft(this._inMemoryRestartPreflight(paneObj, spaceObj, requestedMode, machineConnected), cx)
           ?? await this._runRestartWorker("preflight", {
             address: addr,
@@ -797,11 +797,11 @@ export default class Pane extends View {
 
           if (res.ok && res.verified) {
             this.retrySpecByTerm.delete(addr);
-            finalSameSession = pre.mode === "resume" || pre.mode === "shell-reset";
+            finalSameSession = res.mode === "resume" || res.mode === "shell-reset";
             run("pane.focus", { pane: paneObj.pane });
-            if (pre.mode === "fresh") {
+            if (res.mode === "fresh") {
               notify({ title: "已全新重启会话", body: `${pre.agent || "Agent"} 已在原标签页启动新会话（原队列已暂停）`, level: "success", timeout: 3000 });
-            } else if (pre.mode === "shell-reset") {
+            } else if (res.mode === "shell-reset") {
               notify({ title: "已重置终端屏幕", body: addr, level: "info", timeout: 1800 });
             } else {
               notify({ title: "会话已原位重启", body: `${pre.agent || "Agent"} 已恢复原会话`, level: "success", timeout: 2400 });

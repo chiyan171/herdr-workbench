@@ -71,7 +71,7 @@ test("RC2: the PID lookup reads this computer's file, or the machine's through h
   }
 });
 
-test("RC3: a bare `claude` on an SSH machine restarts in one click with its exact ID; without a record it asks first", async () => {
+test("RC3: a bare `claude` on an SSH machine restarts in one click, with or without a record of its session", async () => {
   if (process.platform === "win32") return;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-rc3-"));
   const binDir = path.join(tmp, "bin"), stateFile = path.join(tmp, "state.json");
@@ -109,9 +109,8 @@ else if (a[0] === "exec") {
 
     write(null);
     const b = await runPreflightAction({ lockPath: path.join(tmp, "lock.json"), mockBinDir: binDir, homeDir: tmp, payload: { address: "devbox/t9" } });
-    assert.equal(b.tier, "B");
-    assert.equal(b.needsConfirm, true);
-    assert.match(b.confirmReason, /^3 秒内再点一次确认：/, "the ask comes first in a toast that cuts text");
+    assert.equal(b.allowed, true);
+    assert.equal(b.needsConfirm, false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

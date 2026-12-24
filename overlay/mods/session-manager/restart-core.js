@@ -14,6 +14,8 @@ import {
   isTerminalBusy,
   normalizeDir,
   normalizeMachine,
+  parseResumeFromScreen,
+  PRINTED_LEAD_RE,
   shellQuote,
   terminalStatusState,
 } from "./core.js";
@@ -368,6 +370,37 @@ export function buildPreservedRestartArgv({
   return Array.isArray(fallbackResumeArgv) && fallbackResumeArgv.length ? fallbackResumeArgv.map(String) : [];
 }
 
+/** What the agent printed as it ended: the text under the line that started it, where an earlier agent's goodbye may stand. */
+function exitText(screen, fgArgv) {
+  const lines = stripAnsiCodes(screen || "").split("\n").map((l) => l.trimEnd());
+  const run = unwrapAgentArgv(fgArgv);
+  if (!run) return lines.join("\n");
+  const bare = (s) => s.replace(/['"\\]/g, "");
+  const command = bare([run.bin, ...run.rest].join(" "));
+  // Pi blanks its own arguments, so any that were typed count.
+  const wiped = fgArgv.some((a) => a === "") ? new RegExp(`(^|[\\s/])${run.bin}(\\s.*)?$`) : null;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = bare(lines[i]);
+    const at = wiped ? line.search(wiped) : line.endsWith(command) ? line.length - command.length : -1;
+    if (at >= 0 && !PRINTED_LEAD_RE.test(line.slice(0, at).trimEnd() + " ")) return lines.slice(i + 1).join("\n");
+  }
+  return lines.join("\n");
+}
+
+/**
+ * What to start once the agent has ended: { mode: "resume", sessionId }, { mode: "fresh" }, or null when that is not known.
+ * Claude, Codex, OpenCode, agy and Pi print a resume command exactly when there is a conversation to resume. `asked`: it
+ * quit on its keys; one that had to be killed prints nothing. `recorded`: the session Claude itself had on file.
+ */
+export function sessionAfterExit({ agent = "", fgArgv = [], screen = "", asked = false, recorded = "" } = {}) {
+  const said = exitText(screen, fgArgv);
+  const sessionId = parseResumeFromScreen(said, agent)?.sessionId || (asked ? "" : recorded);
+  if (sessionId) return { mode: "resume", sessionId };
+  if (!asked || parseSessionFromArgv(fgArgv)?.sessionId) return null;
+  const last = said.split("\n").filter((l) => l.trim()).slice(-8).join("\n");
+  return /\b(?:resum|continu)/i.test(last) ? null : { mode: "fresh", sessionId: "" };
+}
+
 /**
  * Quote one argument for PowerShell single-quoted literals (escapes ASCII ' and Unicode smart apostrophes).
  */
@@ -552,11 +585,8 @@ export function redactCommandForLog(cmd) {
 /**
  * Evaluate pre-restart recoverability tier & confirmation policy BEFORE touching the terminal.
  *
- * Tiers for `mode === "resume"`:
- * - Tier A: Exact trusted Session ID already known before exit -> 1-click when Idle/Done & no draft; 3s confirm when Busy/Blocked/Draft.
- * - Tier B: Shell-wrapped agent with no pre-exit Session ID; relies on exit-screen ID capture -> ALWAYS requires pre-exit confirmation!
- * - Tier B-empty: Confirmed brand-new empty agent (`turn === 0`, no session ID) -> restarts same CLI cleanly.
- * - Tier C: Direct-exec with no pre-exit ID or unsupported CLI -> REFUSES Resume (preserves live process, offers explicit Fresh).
+ * What happens to the conversation is settled after the exit (sessionAfterExit), not here. Asked first: a busy or blocked
+ * agent, and unsent text. A direct-exec terminal ends with its agent, so there the session has to be known before.
  */
 export function classifyRestartPreflight({
   termInfo = null,
@@ -685,43 +715,8 @@ export function classifyRestartPreflight({
     };
   }
 
-  // Default Resume mode: strict 3-tier classification!
-  // Note: If the terminal is brand-new & empty (0 turns / 0% context, no user prompt), prefer 1-click fresh restart
-  // even if Codex already printed a brand-new empty session UUID on its status bar, so config/MCP edits reload cleanly.
-  if (!parsedArgv?.sessionId && !busy && !blocked && !draft.hasDraft && detectBrandNewEmptyAgent(agent, screenText, termInfo)) {
-    const freshArgv = buildPreservedRestartArgv({ fgArgv, agent, mode: "fresh", stripNoDaemon: codexLocked });
-    if (freshArgv.length) {
-      return {
-        allowed: true,
-        code: "ok",
-        tier: "B-empty",
-        mode: "fresh",
-        shellKind,
-        shellWrapped,
-        address,
-        machine,
-        agent,
-        fgPid,
-        fgName,
-        fgArgv,
-        status,
-        sessionId: "",
-        targetArgv: freshArgv,
-        busy: false,
-        blocked: false,
-        hasDraft: false,
-        needsConfirm: false,
-        confirmReason: "",
-        abortIfEscalatedFromIdle: true,
-      };
-    }
-  }
-
-  if (trustedSessionId) {
-    const targetArgv = buildPreservedRestartArgv({ fgArgv, agent, sessionId: trustedSessionId, mode: "resume", stripNoDaemon: codexLocked });
-    if (!targetArgv.length) {
-      return { allowed: false, code: "unsupported-resume", tier: "C", reason: `暂不支持为 ${agent} 构造原位恢复命令` };
-    }
+  // Resume: the agent names its session when it ends, so only what would be lost or cut short is asked about.
+  if ((shellWrapped || trustedSessionId) && EXIT_SCREEN_PRINTING_AGENTS.has(agent)) {
     const reasons = [];
     if (blocked) reasons.push("正等待你确认/输入 (Needs you)");
     else if (busy) reasons.push("正在执行任务");
@@ -729,7 +724,7 @@ export function classifyRestartPreflight({
     return {
       allowed: true,
       code: "ok",
-      tier: "A",
+      tier: trustedSessionId ? "A" : "B",
       mode: "resume",
       shellKind,
       shellWrapped,
@@ -741,74 +736,12 @@ export function classifyRestartPreflight({
       fgArgv,
       status,
       sessionId: trustedSessionId,
-      targetArgv,
+      targetArgv: buildPreservedRestartArgv({ fgArgv, agent, sessionId: trustedSessionId, mode: "resume", stripNoDaemon: codexLocked }),
       busy,
       blocked,
       hasDraft: draft.hasDraft,
-      needsConfirm: Boolean(busy || blocked || draft.hasDraft),
+      needsConfirm: reasons.length > 0,
       confirmReason: reasons.length ? `${reasons.join("、")}，3 秒内再点确认重启` : "",
-      abortIfEscalatedFromIdle: !(busy || blocked),
-    };
-  }
-
-  // Brand-new empty agent (0 turns OR confirmed 0-message empty TUI -> safe 1-click clean relaunch for config reload!)
-  if (!busy && !blocked && !draft.hasDraft && detectBrandNewEmptyAgent(agent, screenText, termInfo)) {
-    const freshArgv = buildPreservedRestartArgv({ fgArgv, agent, mode: "fresh" });
-    if (freshArgv.length) {
-      return {
-        allowed: true,
-        code: "ok",
-        tier: "B-empty",
-        mode: "fresh",
-        shellKind,
-        shellWrapped,
-        address,
-        machine,
-        agent,
-        fgPid,
-        fgName,
-        fgArgv,
-        status,
-        sessionId: "",
-        targetArgv: freshArgv,
-        busy: false,
-        blocked: false,
-        hasDraft: false,
-        needsConfirm: false,
-        confirmReason: "",
-        abortIfEscalatedFromIdle: true,
-      };
-    }
-  }
-
-  // Tier B: Shell-wrapped agent without pre-exit ID whose CLI prints resume ID on exit -> MUST confirm risk BEFORE exiting!
-  if (shellWrapped && EXIT_SCREEN_PRINTING_AGENTS.has(agent)) {
-    // Shown in a toast that cuts long text: the ask first, the why after.
-    const reasons = ["会话 ID 要等退出后才能取回，取不到会停在 Shell、不覆盖原会话"];
-    if (blocked) reasons.unshift("正等待你确认/输入");
-    else if (busy) reasons.unshift("正在执行任务");
-    if (draft.hasDraft) reasons.push("检测到未发送草稿");
-    return {
-      allowed: true,
-      code: "ok",
-      tier: "B",
-      mode: "resume",
-      shellKind,
-      shellWrapped: true,
-      address,
-      machine,
-      agent,
-      fgPid,
-      fgName,
-      fgArgv,
-      status,
-      sessionId: "",
-      targetArgv: [],
-      busy,
-      blocked,
-      hasDraft: draft.hasDraft,
-      needsConfirm: true,
-      confirmReason: `3 秒内再点一次确认：${reasons.join("；")}`,
       abortIfEscalatedFromIdle: !(busy || blocked),
     };
   }
