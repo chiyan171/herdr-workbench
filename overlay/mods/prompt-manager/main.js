@@ -699,26 +699,7 @@ export default class PromptManager extends View {
     this.activeMenuId = null;
     cx.notify();
 
-    // Find target live terminal pane (focused terminal -> active tab terminal -> last terminal tab in active space)
-    const allPanes = panes() ?? [];
-    const f = focused();
-    let target = f?.pane ? allPanes.find((x) => x.pane === f.pane && x.terminal && !x.mod) : null;
-    const sp = (spaces() ?? []).find((s) => s.active);
-    if (!target && sp) {
-      const activeTabId = (sp.tabs ?? []).find((tb) => tb.active)?.id;
-      target = allPanes.find((x) => x.tab === activeTabId && x.terminal && !x.mod) || null;
-      if (!target) {
-        const lastInfo = shared("tabs-names.lastTerminalTab");
-        if (lastInfo?.space === sp.id && lastInfo.tab) {
-          target = allPanes.find((x) => x.tab === lastInfo.tab && x.terminal && !x.mod) || null;
-        }
-      }
-      if (!target) {
-        const tabIds = new Set((sp.tabs ?? []).map((tb) => tb.id));
-        target = allPanes.find((x) => tabIds.has(x.tab) && x.terminal && !x.mod) || null;
-      }
-    }
-
+    const target = this.pasteTarget();
     if (!target) {
       notify({ title: "已复制到剪贴板", body: "当前 Space 未找到活跃终端，已复制到剪贴板。", level: "info", timeout: 2400 });
       return;
@@ -729,18 +710,51 @@ export default class PromptManager extends View {
       return;
     }
 
-    const activeTabId = (sp?.tabs ?? []).find((tb) => tb.active)?.id;
-    const needSwitchTab = target.tab && target.tab !== activeTabId;
     cx.spawn(async (cx) => {
-      if (needSwitchTab) {
+      if (target.tab !== focused()?.tab) {
         run("tab.select", { id: target.tab });
         await cx.sleep(80);
       }
       run("pane.focus", { pane: target.pane });
       await cx.sleep(50);
+      // terminal.paste goes to whatever has the focus, and the chosen terminal may be gone by now.
+      const at = focused();
+      if (at?.pane !== target.pane || (at.shown || at.terminal) !== target.terminal) {
+        notify({ title: "没有填入，已复制到剪贴板", body: `${target.where} 已经关闭或被换掉，请选好终端再填入。`, level: "warning", timeout: 4000 });
+        return;
+      }
       run("terminal.paste");
-      notify({ title: "已填入终端输入框", body: `${p.title}（未自动回车，可继续补充后发送）`, level: "success", timeout: 2400 });
+      notify({ title: `已填入 ${target.where}`, body: `${p.title}（未自动回车，可继续补充后发送）`, level: "success", timeout: 2400 });
     });
+  }
+
+  /** Where a prompt goes, with `where` for the person: the terminal in use, else the last used one of the shown tab, else of the space. */
+  pasteTarget() {
+    const terms = (panes() ?? []).filter((x) => x.terminal && !x.mod);
+    const sp = (spaces() ?? []).find((s) => s.active), tabs = sp?.tabs ?? [];
+    const f = focused(), shownTab = tabs.find((tb) => tb.active)?.id;
+    const last = shared("quick-actions.target")?.terminal, lastTab = shared("tabs-names.lastTerminalTab"); // the bars of those mods keep them
+    const here = terms.filter((x) => tabs.some((tb) => tb.id === x.tab));
+    const used = here.find((x) => x.terminal === last);
+    const x = terms.find((x) => x.pane === f?.pane)
+      ?? (used?.tab === shownTab ? used : null)
+      ?? here.find((x) => x.tab === shownTab)
+      ?? used
+      ?? here.find((x) => lastTab?.space === sp.id && x.tab === lastTab.tab)
+      ?? here[0];
+    if (!x) return null;
+    const tab = tabs.find((tb) => tb.id === x.tab), split = terms.filter((y) => y.tab === x.tab);
+    const nth = split.length > 1 ? `（第 ${split.indexOf(x) + 1} 个终端，共 ${split.length} 个）` : "";
+    return {
+      ...x,
+      terminal: (x.pane === f?.pane && f.shown) || x.terminal,
+      where: `${tab?.named ? `标签「${tab.name}」` : `标签 ${tab?.index}`} · ${x.name || x.program?.name || x.title}${nth}`,
+    };
+  }
+
+  pasteTargetText() {
+    const target = this.pasteTarget();
+    return target ? `填入到 ${target.where}` : "当前 Space 没有终端，填入时只复制到剪贴板";
   }
 
   openNewEditor(cx) {
@@ -1398,12 +1412,13 @@ export default class PromptManager extends View {
         .child(v_flex().w_full().min_w(0).gap(6)
           .child(div().w_full().min_w(0).text_size(14).font_semibold().text_color(t.foreground).child(p.title))
           .child(h_flex().w_full().min_w(0).gap(5).flex_wrap()
-            .child(btn("pm-d-paste", "⚡ 填入终端", (cx) => this.pasteToTerminal(p, cx), { accent: true, tip: "粘贴到当前终端/Agent 输入框（不自动回车）" }))
+            .child(btn("pm-d-paste", "⚡ 填入终端", (cx) => this.pasteToTerminal(p, cx), { accent: true, tip: "粘贴到下面写明的终端/Agent 输入框（不自动回车）" }))
             .child(btn("pm-d-copy", "📋 复制", (cx) => this.copyPrompt(p, cx), { tip: "复制当前渲染后的 Prompt 正文" }))
             .child(btn("pm-d-edit", "✎ 编辑", (cx) => this.openEditEditor(p, cx)))
             .child(btn("pm-d-pin", p.pinned ? "取消置顶" : "置顶", (cx) => this.togglePin(p, cx), { on: p.pinned }))
             .child(btn("pm-d-arch", p.archived ? "取消归档" : "归档", (cx) => this.toggleArchive([p], !p.archived, cx), { on: p.archived }))
-            .child(btn("pm-d-del", "删除", (cx) => this.deleteImmediate([p], cx), { danger: true, tip: "移入回收站，之后仍可从「回收站」恢复" }))))
+            .child(btn("pm-d-del", "删除", (cx) => this.deleteImmediate([p], cx), { danger: true, tip: "移入回收站，之后仍可从「回收站」恢复" })))
+          .child(div().id("pm-d-target").w_full().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(this.pasteTargetText())))
         // Variant switcher
         .when((p.variants || []).length > 0, (e) => e.child(h_flex().w_full().gap(4).flex_wrap().items_center()
           .child(btn("pm-var-main", "主正文", (cx) => { this.activeVariantIdx = -1; this.syncVarSlots(p); cx.notify(); }, { on: this.activeVariantIdx === -1 }))
@@ -1723,7 +1738,7 @@ export default class PromptManager extends View {
             .on_mouse_up("left", (_e, cx) => guardOverlay(cx))
             .child(div().max_w(130).min_w(0).truncate().text_size(11).font_medium().text_color(t.foreground).child(p.title))
             .child(div().w(1).h(14).bg(t.border))
-            .child(pill("pm-act-paste", "⚡ 填入", true, (cx) => { guardOverlay(cx); this.pasteToTerminal(p, cx, { useActiveVariant: false }); }, null, false))
+            .child(pill("pm-act-paste", "⚡ 填入", true, (cx) => { guardOverlay(cx); this.pasteToTerminal(p, cx, { useActiveVariant: false }); }, null, false).tooltip(this.pasteTargetText()))
             .child(pill("pm-act-copy", "复制", false, (cx) => { guardOverlay(cx); this.copyPrompt(p, cx, { useActiveVariant: false }); }, null, false))
             .child(pill("pm-act-edit", "编辑", false, (cx) => { guardOverlay(cx); this.openEditEditor(p, cx); }, null, false))
             .child(pill("pm-act-pin", p.pinned ? "取消置顶" : "置顶", p.pinned, (cx) => { guardOverlay(cx); this.togglePin(p, cx); }, null, false))

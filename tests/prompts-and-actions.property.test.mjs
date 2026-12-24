@@ -7,9 +7,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { registerHooks } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const S = globalThis.__fill = {};
-const appHome = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-fill-")).replace(/\\/g, "/");
+const appHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "herdr-fill-"))).replace(/\\/g, "/");
 const DATA = `${appHome}/data`, ACTIONS = `${DATA}/quick-actions.json`;
 
 const kit = `
@@ -54,7 +55,10 @@ const herdr = `
 const url = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
 const hooks = registerHooks({ resolve: (spec, ctx, next) =>
   spec === "gpui-kit" || spec === "gpui-base" ? { url: url(kit), shortCircuit: true } : spec === "herdr" ? { url: url(herdr), shortCircuit: true } : next(spec, ctx) });
+fs.cpSync(fileURLToPath(new URL("../overlay/mods/prompt-manager", import.meta.url)), `${appHome}/mods/prompt-manager`, { recursive: true });
 after(() => { hooks.deregister(); fs.rmSync(appHome, { recursive: true, force: true }); });
+
+globalThis[Symbol.for("herdr.nodeBin.v1")] = process.execPath;
 
 const localStore = {};
 globalThis.localStorage = { getItem: (k) => localStore[k] ?? null, setItem: (k, v) => { localStore[k] = String(v); }, removeItem: (k) => { delete localStore[k]; } };
@@ -110,7 +114,7 @@ async function open(mod, props = {}) {
   return {
     view,
     shows: (text) => draw().texts.some((x) => x.includes(text)),
-    has: (id) => draw().byId.has(id),
+    text: (re) => draw().texts.find((x) => re.test(x)),
     click(id) { const el = draw().byId.get(id); assert.ok(el, `${id} is on the screen`); el.handlers.on_click({}, S.cx); },
     tick() { for (const fn of S.ticks) fn(S.cx); },
   };
@@ -203,4 +207,90 @@ test("Quick Actions: a save changes one action and leaves everything else a pers
   await until("the edit", () => readActions().includes("ENV=prod"));
   const { updatedAt: _, ...edited } = JSON.parse(readActions()).actions[0];
   assert.deepEqual(edited, { ...mine.actions[0], script: "make deploy ENV=prod" });
+});
+
+// ---- Prompts: where a prompt goes -------------------------------------------------------------
+
+const LIBRARY = `${DATA}/prompt-manager/prompts.json`;
+const terminal = (id, tab, name = "zsh") => ({ pane: `pane-${id}`, terminal: id, tab, name: null, title: id, program: { name } });
+
+/**
+ * A window with these tabs, the prompt panel in one of its own, and Herdr's rules: a paste goes to
+ * whatever has the focus. `S.pasted` holds [terminal, text] of each.
+ */
+async function promptPanel(tabs, { last = null, prompts = { "P-01": "echo one" }, dock = false } = {}) {
+  fs.mkdirSync(path.dirname(LIBRARY), { recursive: true });
+  fs.writeFileSync(LIBRARY, JSON.stringify({ revision: 1, categories: [{ id: "general", label: "General" }], prompts: Object.entries(prompts).map(([id, prompt]) => ({ id, title: `title of ${id}`, prompt, category: "general" })) }));
+  const list = Object.keys(tabs).map((id, i) => ({ id, index: i + 1, name: String(i + 1), named: false, active: false }));
+  if (!dock) list.push({ id: "prompts", index: list.length + 1, name: "Prompts", named: true, active: false });
+  S.spaces = [{ id: "sp", active: true, tabs: list }, { id: "other", active: false, tabs: [{ id: "far", index: 1, name: "1", named: false, active: true }] }];
+  S.panes = [...Object.values(tabs).flat(), terminal("t9", "far"), ...(dock ? [] : [{ pane: "pane-prompts", terminal: null, mod: "prompt-manager", tab: "prompts" }])];
+  S.pasted = [];
+  const show = (tab) => { for (const t of list) t.active = t.id === tab; };
+  const focus = (p) => { show(p.tab); S.focused = { space: "sp", tab: p.tab, pane: p.pane, terminal: p.terminal, shown: null }; };
+  S.run = (name, args) => {
+    if (name === "tab.select") { const p = S.panes.find((x) => x.tab === args.id); if (p) focus(p); }
+    if (name === "pane.focus") { const p = S.panes.find((x) => x.pane === args.pane); if (p) focus(p); }
+    if (name === "terminal.paste") S.pasted.push([S.focused.terminal, S.clipboard]);
+  };
+  S.close = (id) => { S.panes = S.panes.filter((x) => x.terminal !== id); };
+  if (last) S.shared["quick-actions.target"] = { terminal: last, space: "sp", tab: S.panes.find((x) => x.terminal === last)?.tab };
+  focus(dock ? S.panes.find((x) => x.terminal === last) : S.panes.at(-1));
+  const ui = await open("prompt-manager", dock ? {} : { standalone: true });
+  await until("the library shows", () => ui.view.byId.has(Object.keys(prompts)[0]));
+  ui.fill = async (id = "P-01") => {
+    ui.view.selectDetail(id, S.cx);
+    const seen = S.notes.length;
+    ui.click("pm-d-paste");
+    await until("the fill ends", () => S.notes.length > seen);
+    await ui.view.saveQueue; // the count of uses: it must not end in the next test
+    return S.notes[seen];
+  };
+  ui.target = () => { ui.view.selectDetail("P-01", S.cx); return ui.text(/^填入到|^当前 Space/); };
+  return ui;
+}
+
+test("Prompts: the text goes to the terminal last used in a split, and the panel names it first", async () => {
+  const tabs = () => ({ one: [terminal("t1", "one"), terminal("t2", "one", "Claude Code")], two: [terminal("t3", "two")] });
+  for (const [last, says] of [["t2", "标签 1 · Claude Code（第 2 个终端，共 2 个）"], ["t1", "标签 1 · zsh（第 1 个终端，共 2 个）"], ["t3", "标签 2 · zsh"]]) {
+    const ui = await promptPanel(tabs(), { last });
+    ui.view.selectDetail("P-01", S.cx);
+    const named = ui.shows(`填入到 ${says}`);
+    const note = await ui.fill();
+    assert.deepEqual(S.pasted, [[last, "echo one"]]);
+    assert.ok(named, `${last} is named before the click`);
+    assert.ok(note.title.includes(says), "and after it");
+  }
+});
+
+test("Prompts: beside a terminal in the dock, the text goes to the one with the focus", async () => {
+  const ui = await promptPanel({ one: [terminal("t1", "one"), terminal("t2", "one")] }, { last: "t2", dock: true });
+  S.shared["quick-actions.target"] = { terminal: "t1", space: "sp", tab: "one" }; // half a second old
+  await ui.fill();
+  assert.deepEqual(S.pasted, [["t2", "echo one"]]);
+});
+
+test("Prompts: a closed terminal gets nothing, and the panel says so or names the next one", async () => {
+  let ui = await promptPanel({ one: [terminal("t1", "one"), terminal("t2", "one")] }, { last: "t2" });
+  assert.match(ui.target(), /第 2 个终端/);
+  S.close("t2");
+  assert.equal(ui.target(), "填入到 标签 1 · zsh");
+  await ui.fill();
+  assert.deepEqual(S.pasted, [["t1", "echo one"]]);
+
+  // It closes after the click, before the text is there: no other terminal may get it.
+  ui = await promptPanel({ one: [terminal("t1", "one"), terminal("t2", "one")] }, { last: "t2" });
+  const { run } = S;
+  S.run = (...a) => { if (a[0] === "tab.select") S.close("t2"); return run(...a); };
+  S.clipboard = null;
+  const note = await ui.fill();
+  assert.deepEqual(S.pasted, []);
+  assert.equal(S.clipboard, "echo one");
+  assert.match(note.title, /没有填入，已复制到剪贴板/);
+
+  // The last used one is in another space, and this one has none.
+  ui = await promptPanel({}, { last: "t9" });
+  assert.match(ui.target(), /只复制到剪贴板/);
+  await ui.fill();
+  assert.deepEqual(S.pasted, []);
 });
