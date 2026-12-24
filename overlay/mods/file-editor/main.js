@@ -2791,6 +2791,10 @@ export default class FileEditor extends View {
     if (name === "copy-rel-path") return this.copyDocPath(d, true, cx);
     if (name === "open-external" && d?.path) return this.openExternalFile(d, cx);
     if (name === "save") return this.save(d, cx);
+    // The page's own find bar, in the web view.
+    if (name === "find" && d?.workspaceKind === "native-html" && !d.wvSourceMode && d.wvTabId) {
+      return cx.spawn(async (cx) => { await wvAction(d.wvTabId, "find", (ms) => cx.sleep(ms)).catch((e) => notify({ title: "查找没有打开", body: String(e?.message ?? e), level: "warning" })); });
+    }
     if ((name === "find" || name === "replace") && d?.state) {
       if (d.preview && !d.markdown) this.unpreview(d, null, cx);
       return this.openFind(name === "replace");

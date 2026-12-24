@@ -5,6 +5,8 @@ import { mkdir, readFile, unlink } from "fs/promises";
 import { appHome, exec, setShared, shared } from "herdr";
 import { shouldRetryWebViewDaemonError } from "./workspace-core.js";
 
+// As in web-viewer/main.js.
+const HOST_VERSION = 2;
 const dataRoot = () => `${appHome()}/data/web-viewer`;
 const stateFile = () => `${dataRoot()}/daemon.json`;
 const binaryPath = () => `${dataRoot()}/herdr-webview`;
@@ -38,7 +40,7 @@ function fetchWithTimeout(url, init = {}, ms = 4000, sleepFn = null) {
 async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
-    if (st?.v !== 1 || !st.port || !st.token) return null;
+    if (st?.v !== HOST_VERSION || !st.port || !st.token) return null;
     const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, {
       headers: { "x-webview-token": st.token },
     }, 1500, sleepFn);
@@ -55,7 +57,7 @@ const shouldRetryDaemon = shouldRetryWebViewDaemonError;
 export async function ensureWebViewDaemon(sleepFn = null, forceRefresh = false) {
   if (!forceRefresh) {
     const sh = shared("web.daemon");
-    if (sh?.port && sh?.token) { cachedDaemon = sh; return sh; }
+    if (sh?.v === HOST_VERSION && sh.port && sh.token) { cachedDaemon = sh; return sh; }
     if (cachedDaemon?.port && cachedDaemon?.token) return cachedDaemon;
   }
   const live = await readLiveDaemon(sleepFn);
