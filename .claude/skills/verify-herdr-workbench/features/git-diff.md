@@ -6,6 +6,7 @@ A person reads the changes of one file at a time, looks for text in them, and hi
 
 - `diff-find` finds text in the diff of the file shown, and goes from match to match.
 - `diff-space` hides changes in whitespace. No hunk can be staged meanwhile.
+- The same pane shows one turn of an agent: see [turns.md](turns.md).
 - The same pane shows a pull request with its threads and drafts: see `pr-review` in [pull-requests.md](pull-requests.md).
 
 ## How to get to it (user POV)

@@ -183,6 +183,8 @@ export function formatReviewPrompt(source, tip, notes, opts = {}) {
         ? `[Code Review · Uncommitted changes${rootName ? ` (${rootName})` : ""}${tip ? ` @ ${String(tip).slice(0, 12)}` : ""}]`
         : source.kind === "pr"
           ? `[Code Review · ${source.provider === "gitlab" ? "GitLab MR !" : "GitHub PR #"}${Number(source.number)} (${source.repo}) @ ${String(tip || "").slice(0, 12)}]`
+        : source.turn
+          ? `[Code Review · 一轮改动：${source.title}，${source.turn.agent}（${source.turn.terminal}）。改动在工作区里，没有对应的提交]`
         : source.kind === "compare"
           ? `[Code Review · Compare ${String(source.from || "").slice(0, 7)}..${String(source.to || "").slice(0, 7)}]`
           : `[Code Review · ${source.kind === "stash" ? "Stash" : "Commit"} ${String(source.sha || tip || "").slice(0, 12)}]`;

@@ -35,6 +35,7 @@ import {
   buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
   evaluateWorktreeCleanup, parseWorktreeInspectOutput, remoteIsRepo,
 } from "./worktree-core.js";
+import { openTurns, TurnWatch } from "./turn-watch.js";
 import { losesMore, lossCount, lossList, worktreeLoss } from "./worktree-loss.js";
 import { scrollLane } from "./scroll-lane.js";
 
@@ -308,6 +309,7 @@ export default class AgentOrchestrator extends View {
       cx.notify();
     });
 
+    this.turnWatch = new TurnWatch();
     cx.timer.every(900, (cx) => this.controllerTick(cx));
 
     cx.spawn(async (cx) => {
@@ -318,6 +320,10 @@ export default class AgentOrchestrator extends View {
             this.executeCompactOp({ kind: "compact", preset: "default" }, cx);
           } else if (["profiles", "queue", "handoff", "worktree-create", "worktree-close"].includes(cmd)) {
             this.openDialog({ mode: cmd });
+          } else if (cmd === "turns") {
+            const here = activeContext(), there = terminalPlace(String(here.terminal?.address ?? here.terminal?.id ?? ""));
+            const { folder, on } = there.folder ? there : here;
+            openTurns({ root: folder, on, tab: here.tab?.id ?? null });
           }
         } catch {}
       }
@@ -496,6 +502,7 @@ export default class AgentOrchestrator extends View {
       observeTerminalStatus(this.queueStore, addr, liveTerm, now, restartLocks);
       if (canDrainTerminal(this.queueStore, addr, liveTerm, now, undefined, restartLocks) && !this.looking.has(addr)) this.sendNextItem(addr, cx);
     }
+    try { this.turnWatch.tick(byAddr, cx, now); } catch (e) { console.log(`turns: ${e?.message ?? e}`); }
   }
 
   /** Sends the first item, or leaves it in the queue and says why while the person has unsent text in the agent's box. */

@@ -4,7 +4,8 @@
 // `source` is { kind: "work" } (what is not committed), { kind: "commit", sha, parent, title,
 // sub }, { kind: "compare", from, to, title, sub } (two commit IDs, the older one first),
 // { kind: "branch", branch, base } (two full refs), { kind: "stash", sha, title, sub } or a pull request, { kind: "pr", provider,
-// repo, number, title, remote } (`remote`: where Git reads it from). `path` is the file to show first, and `group`
+// repo, number, title, remote } (`remote`: where Git reads it from). A comparison with `turn` is of one turn of an agent
+// (turns.js), whose two commits are in a repository of their own, `turn.store`. `path` is the file to show first, and `group`
 // which list it is in when there are two: "staged" or "unstaged", "untracked" in a stash. `line` ({ side, line }) is one in it.
 //
 //   take()      a request: reads the lists of files (lists(), read()) and shows one (open())
@@ -39,6 +40,7 @@ import { findRanges, findRows, foundPart, foundPieces } from "./find.js";
 import { guard } from "./git-guard.js";
 import FilePicker, { FILE_PICK } from "./file-picker.js";
 import ReviewNotes from "./notes.js";
+import Turns, { turnSaid } from "./turns.js";
 import { findNodeBin, isWinPlatform, pathUnder } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
 
@@ -57,7 +59,8 @@ const PATCH = [...DIFF, "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "-
 const patchArgs = (range, context, ...paths) => [...PATCH, `-U${context}`, ...range, "--", ...paths];
 // These scripts take data as arguments on the checkout's machine.
 const APPLY = 'patch=$1; shift; printf "%s" "$patch" | git -c apply.ignoreWhitespace=no apply --cached --whitespace=nowarn "$@" -';
-const READ_CONTEXT = `git cat-file blob "$1" | LC_ALL=C awk -v first="$2" -v last="$3" 'NR >= first {print substr($0, 1, 8004)} NR == last {exit}'`;
+const READ_CONTEXT = `[ -z "$4" ] || export GIT_DIR="$4"; git cat-file blob "$1" | LC_ALL=C awk -v first="$2" -v last="$3" 'NR >= first {print substr($0, 1, 8004)} NR == last {exit}'`;
+const storeArgs = (req) => (req.source?.turn ? [`--git-dir=${req.source.turn.store}`] : []);
 const INDEX_CHANGED = "git-panel.index-changed";
 const staging = new Set();
 // A request older than this was left by a window that closed before taking it.
@@ -111,6 +114,11 @@ export default class GitDiff extends View {
     if (p.reviewNotes) {
       this.notes = new ReviewNotes();
       this.notes.init(p, (args) => this.gitOf(p.reviewNotes, args), cx);
+      return;
+    }
+    if (p.turns) {
+      this.turns = new Turns();
+      this.turns.init(p, cx);
       return;
     }
     if (p.filePicker) {
@@ -176,12 +184,12 @@ export default class GitDiff extends View {
   }
 
   git(args) {
-    return exec("git", [...READ, ...args], { cwd: this.req.root, on: this.req.on });
+    return this.gitOf(this.req, args);
   }
 
   // The same for the request `req`, which may no longer be the one shown when it answers.
   gitOf(req, args, options) {
-    return exec("git", [...READ, ...args], { cwd: req.root, on: req.on, ...options });
+    return exec("git", [...storeArgs(req), ...READ, ...args], { cwd: req.root, on: req.on, ...options });
   }
 
   // A request from the Git panel, or the one kept from last time.
@@ -254,6 +262,7 @@ export default class GitDiff extends View {
   async read(cx, req, s) {
     const files = async (label, id, args) => {
       const [names, stats] = await Promise.all([this.gitOf(req, [...DIFF, "--name-status", "-z", ...args]), this.gitOf(req, [...DIFF, "--numstat", "-z", ...args])]);
+      if (s.turn && (names.code || stats.code)) throw new Error("这一轮的记录已经不在了。记录只保留 7 天、最近 50 轮，worktree 删掉时也会一起删掉");
       if (names.code !== 0) throw new Error(names.stderr.trim() || "git diff failed");
       const counts = diff.parseNumstat(stats.stdout);
       // Only what `--numstat` lists too: without refreshing the index (which a read must not
@@ -696,7 +705,7 @@ printf '\\n%s:END\\n' "$B"`;
           if (blob.code !== 0) throw new Error("Could not read the unchanged lines from Git.");
           lines = blob.stdout.split("\n").slice(first - 1, last).map((l) => l.slice(0, 8004));
         } else {
-          const result = await exec("sh", ["-c", READ_CONTEXT, "git-diff-context", doc.oldBlob, String(first), String(last)], { cwd: req.root, on: req.on });
+          const result = await exec("sh", ["-c", READ_CONTEXT, "git-diff-context", doc.oldBlob, String(first), String(last), req.source.turn?.store ?? ""], { cwd: req.root, on: req.on });
           lines = result.stdout.replace(/\n$/, "").split("\n");
           if (result.code !== 0) throw new Error("Could not read the unchanged lines from Git.");
         }
@@ -970,6 +979,7 @@ printf '\\n%s:END\\n' "$B"`;
     else if (name === "prev") this.step(-1, cx);
     else if (name === "viewed") this.mark(cx);
     else if (name === "files") this.pickFile();
+    else if (name === "turns" || name === "turn-back") this.openTurns(name === "turn-back" ? this.req.source.turn.id : null);
     else if (name === "wrap") {
       this.wrap = !this.wrap;
       this.remember("wrap", String(this.wrap));
@@ -1076,6 +1086,10 @@ printf '\\n%s:END\\n' "$B"`;
     } });
   }
 
+  openTurns(id) {
+    if (this.req) openOverlay({ mod: MOD, kind: "dialog", width: 640, height: 480, props: { turns: { root: this.req.root, on: this.req.on, tab: this.tab, id } } });
+  }
+
   filePicked(cx) {
     const choice = this.fileChoice, result = choice && shared(FILE_PICK);
     if (!result || result.target !== choice.id) return;
@@ -1155,8 +1169,9 @@ printf '\\n%s:END\\n' "$B"`;
     const sub = !s ? "" : s.kind === "work" ? base(this.req.root) : s.kind === "branch" ? "against " + review.branchName(s.base) : s.kind === "pr" ? s.repo : s.sub ?? "";
     const side = this.layout() === "split", compact = this.width() < 490;
     return h_flex().flex_none().h(40).px(12).gap(8).items_center().border_b(1).border_color(t.border)
-      .child(div().flex_none().max_w("45%").truncate().font_semibold().child(title))
+      .child(div().flex_none().max_w(compact ? "32%" : "45%").truncate().font_semibold().child(title))
       .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(sub))
+      .when(Boolean(s), (e) => e.child(this.button(t, "gd-turns", CHROME("clock"), "看 Agent 每一轮改了什么，或撤回一轮", "turns", { label: compact ? "" : "每轮改动", on: Boolean(s.turn) })))
       .when(all.length > 0, (e) => e
         .child(div().flex_none().px(6).h(20).flex().items_center().rounded(5).bg(t.raised).text_size(11)
           .text_color(seen === all.length ? t.ansi2 : t.dim).child(compact ? `${seen}/${all.length}` : `${seen}/${all.length} Viewed`))
@@ -1171,6 +1186,15 @@ printf '\\n%s:END\\n' "$B"`;
             .child(this.button(t, "gd-split", ICON("split"), "Show side by side (S)", "split", { label: "Split", on: side }))
             .when(this.mode !== "auto", (x) => x.child(this.button(t, "gd-auto", null, "Choose the layout to fit the pane", "auto", { label: "Auto" }))))
         .child(this.button(t, "gd-whole", compact ? null : ICON("whole"), this.whole ? "Show changes only (W)" : "Show the whole file (W)", "whole", { label: "Whole file", on: this.whole })));
+  }
+
+  turnBar(t) {
+    const { note, warn } = turnSaid(this.req.source.turn);
+    return v_flex().flex_none().px(8).py(4).gap(3).border_b(1).border_color(t.border)
+      .child(h_flex().items_center().gap(8)
+        .child(this.button(t, "gd-turn-back", null, "先列出会改动哪些文件，再决定", "turn-back", { label: this.req.source.turn.kind === "back" ? "恢复…" : "撤回这一轮…" }))
+        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(note)))
+      .children(warn.map((text) => div().text_size(11).text_color(t.blocked).child(text)));
   }
 
   pullBar(t) {
@@ -1539,6 +1563,7 @@ printf '\\n%s:END\\n' "$B"`;
   render(cx) {
     if (this.picker) return this.picker.render(cx);
     if (this.notes) return this.notes.render(cx);
+    if (this.turns) return this.turns.render(cx);
     // shared() gives another copy each time: the same one stays until something in it changed.
     const state = this.reviewKey ? shared(this.reviewKey) : null, text = JSON.stringify(state);
     if (text !== this.reviewText) { this.reviewText = text; this.reviewState = state; }
@@ -1593,6 +1618,7 @@ printf '\\n%s:END\\n' "$B"`;
         cx.notify();
       })
       .child(this.head(t))
+      .when(Boolean(this.req?.source.turn), (e) => e.child(this.turnBar(t)))
       .when(Boolean(this.reviewKey), (e) => e.child(this.req.source.kind === "pr" ? this.pullBar(t) : this.reviewBar(t)))
       .child(h_flex().flex_1().min_h(0).items_stretch()
         .when(!this.narrow() && this.groups.length > 0, (e) => e.child(this.list(t)))

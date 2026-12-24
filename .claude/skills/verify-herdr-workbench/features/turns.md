@@ -1,0 +1,44 @@
+# Turns of an agent
+
+A person sees what an agent changed in one turn, and takes one turn back without losing their own work.
+
+## Sub-features
+
+- `turn-record` takes a snapshot when an agent starts to work and when it stops, on this computer and on SSH machines.
+- `turn-list` lists the turns that changed files: when, which agent, how much.
+- `turn-diff` shows the files of one turn in the Git Diff Viewer.
+- `turn-back` takes one turn back after a page that lists what changes, and puts it back again.
+- `turn-refuse` says why a turn cannot be taken back, and then changes nothing.
+
+## How to get to it (user POV)
+
+- `每轮改动` in the head of the Git Diff Viewer, or the palette's `Turns: 查看并撤回 Agent 每一轮的改动` from a terminal.
+- A click on a turn opens its files. `撤回…` in the list and `撤回这一轮…` over the files open the page that lists what changes.
+- `停止记录` in the list turns the recording off, for every folder.
+
+## Driving it with verify.mjs
+
+Preconditions:
+
+- Fresh `up`, `D=~/.cache/wb-verify/run/home/demo`, `node $V agent`. Its terminal is `t2`.
+- `T() { git --git-dir=$1/.git/herdr-turns for-each-ref --format='%(refname:short) %(contents:subject)'; }` prints what is recorded. In a linked worktree the folder is `$(git rev-parse --absolute-git-dir)/herdr-turns`.
+- The stand-in agent changes no files. Do it for it: `node $V hc send t2 'work 7'`, wait 2.5 s, edit in `$D`, wait 8 s. An edit in the first 1.5 s can count as made before the turn.
+
+- **Record.** Two turns, each with an edit. `T $D` has two lines with `"kind":"turn"`. `git -C $D log --all`, `status` and `stash list` show nothing of them.
+- **List.** `node $V do agent-orchestrator.turns`, wait 2 s, `node $V shot list`.
+- **Show one.** `node $V click 600,250` takes the first row. The pane opens beside the terminal with the files of that turn.
+- **Take back.** Write a file of your own and `shasum` every file. Click `撤回这一轮…`, `node $V shot plan`, click `撤回 2 个文件`. The files of that turn are as before it; the first turn and your file stay.
+- **Put back.** Click `恢复…` in the first row, then `恢复 2 个文件`. Every checksum is the first one again. Read `.git/index` before you run `git status`: that command writes it.
+- **Two agents in one folder.** `node $V agent` again, then `撤回…`: the page names the other agent and has no button to go on.
+- **Off.** Click `停止记录`, run a turn: `T $D` has no new line. Click `开始记录`.
+- **Herdr restarts in a turn.** `work 14`, edit, `node $V restart`, edit again, wait 14 s: one turn with both edits and `"late":true`.
+- **SSH.** With the box of [ssh.md](ssh.md): `node $V hc send box/t1 claude`, then the same steps with `~/.cache/wb-verify/box/home/remote-demo`. `sshbox.sh cut` in a turn and `restore` after its end: the turn ends about 4 s later with `"late":true`.
+- **Real Claude Code.** Two short turns in a linked worktree of a repository that it already trusts. In a new folder it asks whether to trust it, and the answer stays in the person's `~/.claude.json`.
+
+## Gotchas
+
+- Herdr's `terminals()` gives the time of a status from when the list was read, not from the last change.
+- The box shares this disk, so `t2` here and `box/t2` in one folder are one terminal to the record.
+- A snapshot that takes more than 15 s is given up, and its folder is left alone for ten minutes. The list says so. A new worktree on a busy Mac can get there: Git reads most of its files the first time.
+- `Esc` closes the whole dialog, also from the page of one turn.
+- Codex, and a Windows computer, are **Not driven yet**. `tests/turns.property.test.mjs` and `tests/turns-view.property.test.mjs` run the Windows branches with a faked platform.
