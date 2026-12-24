@@ -27,7 +27,8 @@
 // What is open, and every unsaved text, is kept in this copy's localStorage as it is typed, so
 // closing the pane, a reload of the mod or a restart loses nothing. Herdr finds that localStorage
 // by the props as written, and gives a saved tab its props back with the keys sorted: so they say
-// only which tab it is, with their keys in alphabetical order.
+// only which tab it is, with their keys in alphabetical order. It takes 8 MiB: a file whose
+// unsaved text no longer fits says so (`unkept`).
 //
 // A file git has is held against the last commit: a strip beside the text marks where its
 // lines were added, changed or deleted (diff.js), and next-change and prev-change go there.
@@ -125,6 +126,9 @@ const AROUND = 3, MOVE_AFTER = 40;
 // How long a place asked for is gone to again, when the file turns out to have changed on disk.
 const GOAL_FOR = 3000;
 const STORE = "state";
+// The most characters of a text in one value of localStorage. Herdr takes 1 MiB, counted as JSON,
+// where a character can be 6 bytes.
+const PART = 170000;
 const REFOCUS = 300, REFOCUS_SOON = 60;
 const CSV_WIDTH = 150, CSV_MIN_WIDTH = 64, CSV_MAX_WIDTH = 800, CSV_GUTTER = 52;
 const CSV_ROW = 27, CSV_EDIT_ROW = 76;
@@ -403,10 +407,36 @@ export default class FileEditor extends View {
     return this.spaceId ? `${STORE}:${this.spaceId}` : STORE;
   }
 
-  // What is open and what is unsaved, in localStorage (scoped per Space).
+  // What is open and what is unsaved, in localStorage (scoped per Space). An unsaved text is kept
+  // as the text it began from (`base`) and what differs from it (`draft`), both in values of their
+  // own that the state names. New ones are written before the state, and the ones it no longer
+  // names are removed after it, so a crash in between leaves the old text or the new one, whole.
   store() {
+    const key = this.storeKey(), kept = new Map();
+    const names = () => Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
+    const there = new Set(names());
+    const put = (text, had) => {
+      if (had?.text === text && had.parts.every(name => there.has(name))) return had;
+      const parts = [];
+      for (let from = 0, to; from < text.length; from = to) {
+        to = from + PART;
+        if (/[\udc00-\udfff]/.test(text[to])) to--; // the two halves of a character stay together
+        const name = `${key}/${this.editor}/${this.parts = (this.parts ?? 0) + 1}`;
+        localStorage.setItem(name, text.slice(from, to));
+        parts.push(name);
+      }
+      return { text, parts };
+    };
+    const keep = (d, text) => {
+      const { range, insert } = edit.become(d.base ?? "", text);
+      let now = d.kept, unkept = false;
+      try { now = { ...range, base: d.base === null ? null : put(d.base, d.kept?.base), insert: put(insert, d.kept?.insert) }; }
+      catch (e) { unkept = true; console.log(`${MOD}: could not keep the unsaved text of ${d.path}: ${e}`); }
+      kept.set(d, { now, unkept });
+      return now ? { draft: { start: now.start, end: now.end, parts: now.insert.parts }, base: now.base?.parts ?? null } : {};
+    };
     try {
-      localStorage.setItem(this.storeKey(), JSON.stringify({
+      localStorage.setItem(key, JSON.stringify({
         active: this.sides[0].active,
         ...(this.split ? { split: this.split, shown: this.sides.map(s => s.active), at: this.sides.indexOf(this.cur) } : {}),
         open: this.docs.map(d => {
@@ -421,17 +451,33 @@ export default class FileEditor extends View {
             ...(d.docSheet > 0 ? { docSheet: d.docSheet } : {}),
             ...(d.wvSourceMode ? { wvSourceMode: true } : {}),
             ...(d.csvWidths ? { csvWidths: d.csvWidths } : {}),
-            ...(d.dirty || Boolean(cell) ? { draft, base: d.base } : {}),
+            ...(d.dirty || Boolean(cell) ? keep(d, draft) : {}),
           };
         }),
       }));
-    } catch (e) { console.log(`${MOD}: could not keep the open files: ${e}`); }
+      for (const d of this.docs) { d.kept = kept.get(d)?.now ?? null; d.unkept = kept.get(d)?.unkept ?? false; }
+    } catch (e) {
+      for (const d of kept.keys()) d.unkept = true;
+      console.log(`${MOD}: could not keep the open files: ${e}`);
+    }
+    const state = localStorage.getItem(key) ?? "";
+    for (const name of names()) if (name.startsWith(`${key}/`) && !state.includes(JSON.stringify(name))) localStorage.removeItem(name);
+  }
+
+  // The unsaved text of a file of the state store() left. An older version has it in the state itself.
+  unsaved({ draft, base }) {
+    if (!draft?.parts) return {};
+    const whole = parts => { const texts = parts.map(name => localStorage.getItem(name)); return texts.includes(null) ? null : { text: texts.join(""), parts }; };
+    const from = base && whole(base), insert = whole(draft.parts);
+    if (!insert || (base && !from)) return { draft: null, base: null };
+    const text = from?.text ?? "";
+    return { draft: text.slice(0, draft.start) + insert.text + text.slice(draft.end), base: from?.text ?? null, kept: { start: draft.start, end: draft.end, base: from, insert } };
   }
 
   stash(cx) {
     if (this.stashing) return;
     this.stashing = true;
-    cx.timer.after(STASH_AFTER, () => { this.stashing = false; this.store(); });
+    cx.timer.after(STASH_AFTER, cx => { this.stashing = false; this.store(); cx.notify(); });
   }
 
   restore(cx) {
@@ -449,7 +495,7 @@ export default class FileEditor extends View {
       if (typeof o?.path !== "string") continue;
       const side = this.sides[two && o.side === 1 ? 1 : 0];
       if (o.page) pages.push({ id: idOf(o.path, o.on), side });
-      else this.load({ ...o, side, lazyRestore: true }, cx, false);
+      else this.load({ ...o, ...this.unsaved(o), side, lazyRestore: true }, cx, false);
     }
     for (const p of pages) {
       const d = this.docs.find(d => d.id === p.id && d.markdown);
@@ -513,7 +559,7 @@ export default class FileEditor extends View {
 
   // Opens `path` on the side the keyboard is on: on the other one for `aside` (made for it when
   // there is none), on `side` when it is given (restore()). One open already is shown where it is.
-  // `kept`: what was unsaved the last time ({ draft, base: the file's text the draft began from }).
+  // `draft`, `base`, `kept`: what was unsaved the last time (unsaved()).
   load(o, cx, show = true) {
     const wKind = classifyWorkspaceDoc(o.path, {
       on: o.on ?? null,
@@ -564,6 +610,7 @@ export default class FileEditor extends View {
       base: o.base ?? null,
       text: draft ?? "", prev: draft ?? "",
       dirty: draft !== null, readonly: null,
+      kept: o.kept ?? null, unkept: false, // what localStorage has of the unsaved text, and whether the last changes are missing there (store())
       preview: autoPreview, error: null,
       info: null, stats: null, media: null, mediaError: null, page: 1, csvPage: 0, csvColumnPage: 0,
       csvWidths: o.csvWidths && typeof o.csvWidths === "object" ? o.csvWidths : null,
@@ -3737,7 +3784,7 @@ export default class FileEditor extends View {
       items.push([`${dimensions.width} × ${dimensions.height}${dimensions.viewBox ? " viewBox" : " px"}`]);
     }
     if (d.kind === "csv" && d.csv) items.push([`${d.csv.rowCount.toLocaleString()} rows × ${d.csv.columns.toLocaleString()} cols`]);
-    if (d.dirty || d.csvEdit?.changed) items.push(["Unsaved"]);
+    if (d.dirty || d.csvEdit?.changed) items.push([d.unkept ? "Unsaved, not kept" : "Unsaved"]);
     else if (d.readonly) items.push(["Read-only"]);
     if (d.on) items.push(["SSH", "Remote file"]);
     const mem = summarizeWorkspaceMemory(this.docs);
@@ -3781,6 +3828,8 @@ export default class FileEditor extends View {
       act(`fe-n-mine-${d.n}`, "Keep my text", () => { d.base = d.disk; d.disk = null; d.notice = null; d.taken = null; d.dirty = d.text !== d.base; this.store(); this.focus(); }, true));
     if (d.notice === "gone") return row("This file is no longer on disk: it was moved or deleted. Saving writes it again.",
       act(`fe-n-ok-${d.n}`, "OK", () => { d.notice = null; this.focus(); }));
+    if (d.unkept) return row("Too much unsaved text to keep. Save this file, or its last changes are lost when this tab or Herdr closes.",
+      act(`fe-n-keep-${d.n}`, "Save", cx => this.save(d, cx), true));
     return null;
   }
 
@@ -4244,7 +4293,7 @@ export default class FileEditor extends View {
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
           .child(this.finder(t, side, d))))
-        .when(Boolean(d?.state && d.notice), el => el.child(div().absolute().bottom(10).right(12).left(12).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md().overflow_hidden()
+        .when(Boolean(d?.state && (d.notice || d.unkept)), el => el.child(div().absolute().bottom(10).right(12).left(12).rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md().overflow_hidden()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
           .child(this.notice(t, d))))

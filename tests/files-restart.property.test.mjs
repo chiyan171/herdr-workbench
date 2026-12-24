@@ -2,7 +2,8 @@
 // part of the app made the tab.
 //
 // Herdr picks a mod's localStorage by its props as they are written, key order included, and
-// gives a saved tab its props back with the keys sorted. Both are faked here.
+// gives a saved tab its props back with the keys sorted. It refuses a value over 1 MiB, more than
+// 8 MiB in one localStorage, and more than 4096 keys. All are faked here.
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
@@ -11,8 +12,12 @@ const W = globalThis.__filesRestart = {};
 const at = W.at = (path, on) => `${on ?? ""}\n${path}`;
 const TEXT = "one\ntwo\nthree\n";
 
-// Every element and handle: any call on it gives itself back.
-W.el = new Proxy(() => W.el, { get: (_t, k) => (k === "then" || typeof k === "symbol" ? undefined : W.el) });
+// Every element and handle: any call on it gives itself back. The words it was given are in `said`.
+W.said = new Set();
+W.el = new Proxy(() => W.el, {
+  get: (_t, k) => (k === "then" || typeof k === "symbol" ? undefined : k === "when" ? (yes, then) => (yes ? then(W.el) : W.el) : W.el),
+  apply: (_t, _self, args) => { for (const word of args) if (typeof word === "string") W.said.add(word); return W.el; },
+});
 W.theme = new Proxy({}, { get: () => "#808080" });
 W.Text = class {
   static new(o) { return Object.assign(new W.Text(), { text: o.value ?? "", sel: { start: 0, end: 0 }, heard: {} }); }
@@ -49,14 +54,31 @@ const herdr = `${head}
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
   export const focused = () => ({ space: "s1", tab: "t1" }), layout = () => ({}), settings = layout, keys = () => [], terminals = keys, machines = keys;
   export const theme = () => W.theme, checking = () => false, home = () => "/home/me", appHome = () => "/no/such/folder", window = () => ({ active: true, visible: true, platform: "macos" });
-  export const readTextFile = async (path, o) => { await W.disk; return W.files.get(W.at(path, o?.on)) ?? null; }, writeTextFile = no;
+  export const readTextFile = async (path, o) => { await W.disk; return W.files.get(W.at(path, o?.on)) ?? null; }, writeTextFile = async (path, text) => { W.files.set(W.at(path), text); };
   export const nextCommand = () => new Promise(() => {}), watchFolder = nextCommand, openOverlay = no, closeOverlay = no, notify = no, hc = no;`;
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 registerHooks({ resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : spec === "herdr" ? url(herdr) : next(spec, ctx)) });
 
 const stores = new Map();
 const store = () => stores.get(JSON.stringify(W.props)) ?? stores.set(JSON.stringify(W.props), new Map()).get(JSON.stringify(W.props));
-Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k) => store().get(k) ?? null, setItem: (k, v) => { store().set(k, v); } } });
+const bytes = (v) => Buffer.byteLength(JSON.stringify(v));
+// What is on disk after each write: where a crash can leave it.
+let writes = [];
+const wrote = (map) => { stores.set(JSON.stringify(W.props), map); writes.push(map); };
+Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+  get length() { return store().size; },
+  key: (i) => [...store().keys()][i] ?? null,
+  getItem: (k) => store().get(k) ?? null,
+  setItem: (k, v) => {
+    if (!v.isWellFormed()) throw new TypeError("invalid utf-8 sequence");
+    if (bytes(v) > 1048576) throw new Error(`store value ${k} is over the 1048576-byte per-value limit`);
+    const next = new Map(store()).set(k, v);
+    if (next.size > 4096) throw new Error("store exceeded the 4096-key limit");
+    if ([...next].reduce((n, [name, value]) => n + bytes(name) + bytes(value) + 2, 2) > 8388608) throw new Error("store is over the 8388608-byte limit");
+    wrote(next);
+  },
+  removeItem: (k) => { const next = new Map(store()); if (next.delete(k)) wrote(next); },
+} });
 const sorted = (v) => (v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
 
 const mods = "../overlay/mods";
@@ -197,4 +219,121 @@ for (const on of [null, "box"]) {
       await e.close();
     }
   });
+
+  // The largest a file can be here (400,000 characters), in three bytes a character; and one of
+  // characters that are two units each, which must not be cut in half.
+  for (const [what, text] of [["Chinese", "这是一行中文\n".repeat(57142)], ["emoji", `a${"😀".repeat(199999)}`]]) {
+    test(`FR6: ${on ? "remote" : "local"}: unsaved text in a large file (${what}) survives a restart`, async () => {
+      space(on);
+      W.files.set(at("/w/a.js", on), text);
+      openWorkspaceFile({ path: "/w/a.js", on });
+      let e = await start(made().props);
+      shows(e, "/w/a.js", on).type("mine "); await settle();
+      e = await restart(e);
+      const d = shows(e, "/w/a.js", on);
+      assert.ok(d.value() === `mine ${text}`, "after a line was typed");
+      d.set_selected_range({ start: 0, end: d.value().length });
+      d.type(`${text}${text}`); await settle();
+      e = await restart(e);
+      assert.ok(shows(e, "/w/a.js", on).value() === `${text}${text}`, "after all of it was replaced");
+      assert.equal(e.doc().notice, null);
+      await e.close();
+    });
+  }
+
+  test(`FR7: ${on ? "remote" : "local"}: unsaved text in several large files survives a restart`, async () => {
+    space(on);
+    const names = ["1", "2", "3", "4", "5"], text = "这是一行中文\n".repeat(57142);
+    for (const name of names) W.files.set(at(`/w/${name}`, on), text);
+    openWorkspaceFile({ path: "/w/1", on });
+    let e = await start(made().props);
+    for (const name of names) {
+      openWorkspaceFile({ path: `/w/${name}`, on });
+      e.render(cx); await settle();
+      shows(e, `/w/${name}`, on).type(`mine ${name}`); await settle();
+    }
+    e = await restart(e);
+    assert.deepEqual(e.docs.map((d) => [d.path, d.on, d.state?.value() === `mine ${d.name}${text}`]), names.map((name) => [`/w/${name}`, on, true]));
+    await e.close();
+  });
+
+  test(`FR8: ${on ? "remote" : "local"}: unsaved text an older version left is read, and nothing of it stays once there is none`, async () => {
+    space(on);
+    const id = `${on ?? ""}\n/w/a.js`, old = { path: "/w/a.js", on, preview: false, wrap: true, pinned: false, temporary: false, draft: `mine ${TEXT}`, base: TEXT };
+    W.props = { workspace: "s1" };
+    localStorage.setItem("state:s1", JSON.stringify({ active: id, open: [old, { ...old, path: "/w/b.js" }] }));
+    let e = await start(W.props);
+    for (let i = 0; i < 9; i++) { shows(e, "/w/a.js", on).type("x"); await settle(); }
+    e = await restart(e);
+    assert.deepEqual(e.docs.map((d) => [d.state.value(), d.notice]), [[`xxxxxxxxxmine ${TEXT}`, null], [`mine ${TEXT}`, null]]);
+    assert.ok(localStorage.length < 9, `${localStorage.length} keys`);
+    for (const d of e.docs) { d.state.set_selected_range({ start: 0, end: d.state.value().length }); d.state.type(TEXT); }
+    await settle();
+    assert.deepEqual([...store().keys()], ["state:s1"]);
+    await e.close();
+  });
 }
+
+test("FR9: a crash between any two writes leaves the unsaved text as it was before or after, whole", async () => {
+  space(null);
+  const line = "这是一行中文\n", texts = [`${line.repeat(57142)}`, "mine\n".repeat(80000), `${"其他内容\n".repeat(80000)}`, "short"];
+  W.files.set(at("/w/a.js"), texts[0]);
+  openWorkspaceFile({ path: "/w/a.js" });
+  const e = await start(made().props), text = shows(e, "/w/a.js", null);
+  for (const [i, next] of texts.entries()) {
+    if (!i) continue;
+    writes = [];
+    text.set_selected_range({ start: 0, end: text.value().length });
+    text.type(next); await settle();
+    assert.ok(writes.length > 0);
+    const now = store(), seen = new Set();
+    for (const disk of writes) {
+      stores.set(JSON.stringify(W.props), disk);
+      const again = await start(W.props);
+      seen.add(texts.indexOf(shows(again, "/w/a.js", null).value()));
+    }
+    stores.set(JSON.stringify(W.props), now);
+    assert.deepEqual([...seen].filter((n) => n !== i - 1), [i], `texts seen after a crash in change ${i}`);
+  }
+  await e.close();
+});
+
+test("FR10: unsaved text that cannot be kept is said to be, until there is room; the rest is kept", async () => {
+  space(null);
+  const names = ["1", "2", "3", "4", "5", "6", "7", "8"], text = "这是一行中文\n".repeat(57142);
+  for (const name of names) W.files.set(at(`/w/${name}`), text);
+  openWorkspaceFile({ path: "/w/1" });
+  let e = await start(made().props);
+  const open = async (name) => { openWorkspaceFile({ path: `/w/${name}` }); e.render(cx); await settle(); return shows(e, `/w/${name}`, null); };
+  const warned = () => { W.said.clear(); e.render(cx); return [...W.said].some((word) => word.startsWith("Too much unsaved text to keep.")); };
+  let fit = 0;
+  for (const name of names) {
+    (await open(name)).type(`mine ${name}`); await settle();
+    if (warned()) break;
+    fit++;
+  }
+  assert.ok(fit >= 5 && fit < names.length, `${fit} fit`);
+  const last = names[fit];
+  await open("1");
+  assert.equal(warned(), false, "a file whose text is kept");
+  await open(last);
+  assert.equal(warned(), true, "still not kept");
+  e = await restart(e);
+  assert.deepEqual(e.docs.map((d) => d.state?.value() === `mine ${d.name}${text}`), [...names.slice(0, fit).map(() => true), false]);
+
+  (await open(last)).type(`mine ${last}`); await settle();
+  assert.equal(warned(), true);
+  await open("1"); e.save(e.doc(), cx); await settle();
+  await open(last);
+  assert.equal(warned(), false, "another file was saved");
+  e = await restart(e);
+  assert.ok(shows(e, `/w/${last}`, null).value() === `mine ${last}${text}`);
+
+  const second = await open("2");
+  second.set_selected_range({ start: 0, end: second.value().length });
+  second.type("其他内容\n".repeat(80000)); await settle();
+  assert.equal(warned(), true, "a kept file whose new text does not fit");
+  e = await restart(e);
+  assert.ok((await open("2")).value() === `mine 2${text}`, "what was kept of it before is still there");
+  await e.close();
+});

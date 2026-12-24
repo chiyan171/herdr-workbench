@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **大文件没保存的内容重启后也还在**: Unsaved text in the Files editor is kept over a restart when the files are large, on this machine or over SSH. Past 8 MiB in one tab, the file that no longer fits says so and offers to save.
 - **SSH 大文件完整传输**: Files over 8 MB downloaded from, opened from or uploaded to an SSH machine arrive whole. A lost line, or a file that changes on the way, is reported as a failure and never leaves a cut file under its name.
 - **定时任务文件损坏时不再清空**: A damaged task file is kept, and the panel says where it is and how to go on. It used to show no tasks, and the next save wiped the old ones.
 - **一次删除再多也能撤销**: `回收站` keeps every deleted prompt. It used to keep the last 200, so a big delete lost the rest and pushed older ones out.
