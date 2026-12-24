@@ -274,3 +274,21 @@ test("DN8: a CSV of 11 MB on the box shows its rows, read in slices, and turns i
     assert.equal(d.csv.rows[0].cells[0].display, "row, 50");
   } finally { cx.sleep = slept; }
 });
+
+test("DN9: an RTF shows its accents, its Chinese and its paragraphs", async () => {
+  const rtf = async (code) => { const file = `${tmp}/${randomBytes(4).toString("hex")}.rtf`; fs.writeFileSync(file, code, "latin1"); return (await ask("/fast", { path: file })).text.split("\n\n"); };
+  const fonts = String.raw`{\fonttbl{\f0\fnil\fcharset0 Arial;}{\f1\fnil\fcharset134 \'cb\'ce\'cc\'e5;}{\f2\fcharset204 Arial;}{\f3\fcharset128 MS Mincho;}}`;
+  // Bytes in the code page of their font, or of the file when the font names none.
+  assert.deepEqual(await rtf(String.raw`{\rtf1\ansi\ansicpg936\deff0${fonts}\uc1\pard\f1 \'d6\'d0\'ce\'c4\'b1\'ea\'cc\'e2\f0  caf\'e9 na\'efve \'80\par\f2\'cf\'f0\'e8\'e2\'e5\'f2\par\f3\'93\'fa\'96\'7b \'83\\\par{\f0 x}\plain\'e9\par}`), ["中文标题 café naïve €", "Привет", "日本 ソ", "xé"]);
+  assert.deepEqual(await rtf(String.raw`{\rtf1\ansi\ansicpg936{\fonttbl{\f0 SimSun;}}\f0\'d6\'d0}`), ["中"]);
+  // \u, with as many stand-ins after it as \uc says, in this group only.
+  assert.deepEqual(await rtf(String.raw`{\rtf1\ansi${fonts}\f0 {\uc2 \u20013\'d6\'d0\u25991\'ce\'c4}\u-10179?\u-8704?{\uc0\u233}t\'e9 \u20013{x}\par}`), ["中文😀été 中x"]);
+  // macOS ends a line with \ and a new line, and keeps the fonts in one group.
+  assert.deepEqual(await rtf("{\\rtf1\\ansi\\ansicpg1252{\\fonttbl\\f0\\fcharset0 Helvetica;\\f1\\fcharset134 PingFang;}\n\\f0 First\\\nsecond \\f1\\'b6\\'fe\\\r\n\\\r\nthird, in\n one line\\line fourth}"), ["First", "second 二", "third, in one line", "fourth"]);
+  assert.deepEqual(await rtf(String.raw`{\rtf1\trowd a\cell b\cell\row It\rquote s \ldblquote so\rdblquote  \endash  C:\\x \{y\}\par}`), ["a\tb", "It’s “so” – C:\\\\x {y}"]);
+  // Nothing in the text is a Markdown mark, and links stay whole.
+  assert.deepEqual(await rtf(String.raw`{\rtf1 a*b*c <tag> _x_ 5~10\par\tab # 1\par http://h.test/a_b/~me?a=1&b=2}`), ["a\\*b\\*c \\<tag\\> \\_x\\_ 5\\~10", "\\# 1", "http://h.test/a_b/~me?a=1&b=2"]);
+  // Headers and pictures are not text, whatever their bytes are.
+  assert.deepEqual(await rtf(String.raw`{\rtf1 Top\par{\pict\bin5 }{}\\}{\headerr Right}{\footer\par Foot}{\field{\*\fldinst HYPERLINK "x"}{\fldrslt link}} end}`), ["Top", "link end"]);
+  for (const odd of [String.raw`{\rtf1 a\u-70000 b}`, String.raw`{\rtf1 a\bin-5 b}`, String.raw`{\rtf1\uc-1 a\u20013 b}`, "}}{\\rtf1 a", "{\\rtf1 a\\", "{\\rtf1 a\\'z"]) assert.match((await rtf(odd))[0], /^a/, odd);
+});

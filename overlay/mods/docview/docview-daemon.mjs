@@ -1443,59 +1443,76 @@ const FAST_INSTANT_EXTS = new Set(["docx", "docm", "pptx", "pptm", "ppsx", "rtf"
 const SLIDE_VISUAL_EXTS = new Set(["pptx", "pptm", "ppsx"]);
 const QL_INSTANT_EXTS = new Set(["doc", "dot", "dotx", "odt", "ppt", "odp", "hwp", "hwpx", "hml"]);
 
+// The code page of the bytes in a font with this \fcharset, and the name of each code page.
+const RTF_CHARSETS = { 0: 1252, 77: 10000, 128: 932, 129: 949, 134: 936, 136: 950, 161: 1253, 162: 1254, 163: 1258, 177: 1255, 178: 1256, 186: 1257, 204: 1251, 222: 874, 238: 1250 };
+const CODE_PAGES = { 866: "ibm866", 874: "windows-874", 932: "shift_jis", 936: "gbk", 949: "euc-kr", 950: "big5", 10000: "macintosh", 54936: "gb18030", 65001: "utf-8" };
+const RTF_TEXT = {
+  par: "\n\n", line: "\n\n", sect: "\n\n", page: "\n\n", row: "\n\n", nestrow: "\n\n", tab: "\t", cell: "\t", nestcell: "\t",
+  lquote: "\u2018", rquote: "\u2019", ldblquote: "\u201c", rdblquote: "\u201d", bullet: "\u2022", endash: "\u2013", emdash: "\u2014", enspace: " ", emspace: " ", qmspace: " ",
+};
+// Groups that are not text of the document.
+const RTF_HIDDEN = /^(?:fonttbl|colortbl|stylesheet|info|pict|object|fldinst|(?:header|footer)[lrf]?|listtable|listoverridetable)$/;
+
+// The text of an RTF file, as Markdown: a paragraph for each line.
 function parseRtfBuffer(buf) {
-  const raw = buf.toString("latin1");
-  const ctrlRe = /\\([a-zA-Z]+)(-?\d+)?[ ]?/y;
-  let out = "", depth = 0, skipDepth = -1;
+  const raw = buf.toString("latin1"), ctrlRe = /\\([a-zA-Z]+)(-?\d+)? ?/y, fonts = new Map(), groups = [];
+  let out = "", ansi = 1252, home = null, skip = 0, bytes = [], page = 0;
+  let g = { font: null, uc: 1, hidden: false };
+  // A character can be two bytes, so bytes are read together, up to other text or another code page.
+  const flush = () => {
+    if (!bytes.length) return;
+    out += new TextDecoder(CODE_PAGES[page] ?? (page >= 1250 && page <= 1258 ? `windows-${page}` : "windows-1252")).decode(Uint8Array.from(bytes));
+    bytes = [];
+  };
+  const text = (s) => { if (!g.hidden) { flush(); out += s; } };
+  // `skip` counts the characters after \u that stand in for it in programs without Unicode.
+  const byte = (b) => {
+    if (skip > 0) { skip--; return; }
+    if (g.hidden) return;
+    const now = fonts.get(g.font) ?? ansi;
+    if (now !== page) flush();
+    page = now;
+    bytes.push(b);
+  };
   for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (ch === "{") {
-      depth++;
-      const ahead = raw.slice(i + 1, i + 24);
-      if (skipDepth < 0 && /^\\(?:\*|(?:fonttbl|colortbl|stylesheet|info|pict|object|header|footer|listtable|listoverridetable)\b)/.test(ahead)) {
-        skipDepth = depth;
-      }
-      continue;
-    }
-    if (ch === "}") {
-      if (depth === skipDepth) skipDepth = -1;
-      depth = Math.max(0, depth - 1);
-      continue;
-    }
-    if (skipDepth >= 0) continue;
-    if (ch === "\\") {
-      const next = raw[i + 1];
-      if (!next) break;
-      if (next === "\\" || next === "{" || next === "}") { out += next; i++; continue; }
-      if (next === "~") { out += " "; i++; continue; }
-      if (next === "'" && /^[0-9a-fA-F]{2}$/.test(raw.slice(i + 2, i + 4))) {
-        const b = parseInt(raw.slice(i + 2, i + 4), 16);
-        out += b >= 32 && b < 127 ? String.fromCharCode(b) : "";
-        i += 3;
-        continue;
-      }
+    const ch = raw[i], next = raw[i + 1];
+    if (ch === "{") { groups.push(g); g = { ...g }; skip = 0; }
+    else if (ch === "}") { g = groups.pop() ?? g; skip = 0; }
+    else if (ch === "\r" || ch === "\n") continue;
+    else if (ch !== "\\") byte(raw.charCodeAt(i));
+    else if (next === "'" && /^[0-9a-fA-F]{2}$/.test(raw.slice(i + 2, i + 4))) { byte(parseInt(raw.slice(i + 2, i + 4), 16)); i += 3; }
+    else {
       ctrlRe.lastIndex = i;
       const m = ctrlRe.exec(raw);
-      if (m) {
-        const word = m[1], param = m[2] != null ? Number(m[2]) : null;
-        if (word === "par" || word === "line") out += "\n\n";
-        else if (word === "tab") out += "\t";
-        else if (word === "u" && param != null) {
-          const cp = param < 0 ? param + 65536 : param;
-          if (cp > 0 && cp <= 0x10ffff) out += String.fromCodePoint(cp);
-          i += m[0].length - 1;
-          if (raw[i + 1] === "?") i++;
-          continue;
-        }
-        i += m[0].length - 1;
+      if (!m) {
+        i++;
+        if (next === "\\" || next === "{" || next === "}") byte(next.charCodeAt(0));
+        else if (next === "~") text(" ");
+        else if (next === "_") text("-");
+        else if (next === "\r" || next === "\n") text("\n\n");
+        else if (next === "*") g.hidden = true;
         continue;
       }
-      i++;
-      continue;
+      i += m[0].length - 1;
+      skip = 0;
+      const word = m[1], n = Number(m[2] ?? 0);
+      if (word === "u") { text(String.fromCodePoint(n < 0 ? n & 0xffff : Math.min(n, 0x10ffff))); skip = g.uc; }
+      else if (word === "uc") g.uc = n;
+      else if (word === "f") g.font = n;
+      else if (word === "plain") g.font = home;
+      else if (word === "deff") g.font = home = n;
+      else if (word === "ansicpg") ansi = n;
+      else if (word === "mac") ansi = 10000;
+      else if (word === "fcharset") { if (RTF_CHARSETS[n]) fonts.set(g.font, RTF_CHARSETS[n]); }
+      else if (word === "bin") i += Math.max(0, n);
+      else if (RTF_HIDDEN.test(word)) g.hidden = true;
+      else if (Object.hasOwn(RTF_TEXT, word)) text(RTF_TEXT[word]);
     }
-    if (ch !== "\r" && ch !== "\n") out += ch;
   }
-  return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim() || "(Empty RTF document)";
+  flush();
+  // It is shown as Markdown, where these would be marks (not the _ ~ and & of a link), and a line that begins with a tab would be code.
+  return out.replace(/[\0-\x08\x0b-\x1f]/g, "").replace(/[ \t]*\n[ \t]*/g, "\n").replace(/\n{3,}/g, "\n\n").trim()
+    .replace(/[\\`*<>[\]]|^#|(?<!\w)_|_(?!\w)|(?<!\/)~|&(?=#?\w+;)/gm, "\\$&") || "(Empty RTF document)";
 }
 
 async function fastPreviewDocument(filePath, { keyOverride = null } = {}) {
