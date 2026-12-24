@@ -59,6 +59,14 @@ both("the automatic merge can be taken back", async (provider) => {
   assert.equal(w.has(`fg-am-off-${w.key}`), false);
 });
 
+test("a gh that does not know automatic merging shows the page all the same, and can still turn it on", posix, async () => {
+  const w = await landing("github", { checks: RUNNING, rules: { oldGh: true } });
+  assert.match(w.says(), /Two and three/);
+  await w.open(); await w.press("fg-mm-auto");
+  assert.match(w.note(), /已打开自动合并/);
+  assert.equal(w.pull().auto.by, "me");
+});
+
 test("an older GitLab has another call for it, and one that does nothing is not believed", posix, async () => {
   const pull = { auto: { how: "merge", by: "me" } };
   const old = await landing("gitlab", { checks: RUNNING, pull, rules: { off: ["cancel_auto_merge"] } });

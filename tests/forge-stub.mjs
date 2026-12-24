@@ -285,7 +285,7 @@ function gitlabApi(method, where, body) {
 // ---- the command line
 
 const dies = (text, code = 1) => { process.stderr.write(`${text}\n`); process.exit(code); };
-if (L && /^[pm]r$/.test(argv[0]) && ["list", "view"].includes(argv[1])) { save(); process.stdout.write(JSON.stringify(L.listed(argv))); process.exit(0); }
+if (L && /^[pm]r$/.test(argv[0]) && ["list", "view"].includes(argv[1])) { save(); let said; try { said = L.listed(argv); } catch (e) { dies(e.message); } process.stdout.write(JSON.stringify(said)); process.exit(0); }
 if (argv[0] !== "api") dies(`unknown command ${argv[0]}`);
 if (argv.slice(1).join(" ") === "user --jq .login") { process.stdout.write(`${S.me}\n`); process.exit(0); } // the list of pull requests asks this
 let method = "GET", input = null, where = null, host = null, json = false;

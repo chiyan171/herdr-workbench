@@ -839,10 +839,10 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
       } catch {}
     }
     if (provider === "github") {
-      const fields = "number,title,body,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,reviews,files,commits,additions,deletions,changedFiles,mergeable,statusCheckRollup,headRefOid,autoMergeRequest";
-      const args = ["pr", "view", String(number), "--json", fields];
-      if (repo) args.push("--repo", repo);
-      const raw = parseCliJson(await runCli("github", args, { cwd, on, repo }), "object");
+      const fields = "number,title,body,state,isDraft,headRefName,baseRefName,author,updatedAt,url,reviewDecision,reviewRequests,assignees,labels,comments,reviews,files,commits,additions,deletions,changedFiles,mergeable,statusCheckRollup,headRefOid";
+      const view = (more) => runCli("github", ["pr", "view", String(number), "--json", fields + more, ...(repo ? ["--repo", repo] : [])], { cwd, on, repo });
+      // An old gh does not know autoMergeRequest, and then says nothing of the rest either.
+      const raw = parseCliJson(await view(",autoMergeRequest").catch((e) => { if (e.kind !== "old-cli") throw e; return view(""); }), "object");
       if (!Number.isFinite(Number(raw.number)) || Number(raw.number) <= 0) throw new Error("GitHub CLI 返回无效 PR 详情");
       return normalizeGithubPr(raw);
     }

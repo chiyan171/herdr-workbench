@@ -466,6 +466,8 @@ export function classifyForgeError(stderr, code, provider) {
   if ((code === 127 && (missingBinRe.test(s) || low.includes("enoent") || low.includes(`${bin}: not found`))) || missingBinRe.test(s)) {
     return { kind: "not-installed", cliMissing: true, message: `未安装 ${bin} CLI，请先安装：brew install ${bin}` };
   }
+  const unknown = /^unknown json field: "(\w+)"/im.exec(s)?.[1];
+  if (unknown) return { kind: "old-cli", message: `${bin} 版本太旧（不认识 ${unknown}），请更新 ${bin}` };
   if (low.includes("rate limit") || low.includes("http 429") || low.includes("too many requests")) {
     return { kind: "rate-limited", message: `请求太多，被 ${provider === "gitlab" ? "GitLab" : "GitHub"} 暂时限流，请过一会儿再试` };
   }

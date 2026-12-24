@@ -224,7 +224,7 @@ export function land({ S, refuse, only }) {
   function listed(argv) {
     const after = (...names) => argv[argv.findIndex((a) => names.includes(a)) + 1], repo = after("--repo", "-R")?.replace(/^gitlab\.com\//, ""), hub = argv[0] === "pr";
     const state = hub ? after("--state") : argv.includes("--merged") ? "merged" : argv.includes("--closed") ? "closed" : argv.includes("--all") ? "all" : "open";
-    const pick = (p) => { if (!hub) return mr(p); const c = card(p); return Object.fromEntries(after("--json").split(",").map((k) => { if (!(k in c)) throw new Error(`Unknown JSON field: "${k}"`); return [k, c[k]]; })); };
+    const pick = (p) => { if (!hub) return mr(p); const c = card(p); if (S.repos[repo].oldGh) delete c.autoMergeRequest; return Object.fromEntries(after("--json").split(",").map((k) => { if (!(k in c)) throw new Error(`Unknown JSON field: "${k}"\nAvailable fields:\n  ${Object.keys(c).sort().join("\n  ")}`); return [k, c[k]]; })); };
     const mine = S.pulls.filter((p) => p.repo === repo).toReversed();
     return argv[1] === "list" ? mine.filter((p) => state === "all" || p.state === state).map(pick) : pick(mine.find((p) => p.number === Number(argv[2])));
   }

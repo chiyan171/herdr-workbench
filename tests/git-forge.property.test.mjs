@@ -119,6 +119,8 @@ test("GF2: normalizeGithubPr & normalizeGitlabMr unify PR/MR models and filterFo
 test("GF3: classifyForgeError & buildForgeAgentPrompt produce actionable diagnostics and prompts", () => {
   assert.equal(classifyForgeError("glab: command not found", 127, "gitlab").kind, "not-installed");
   assert.equal(classifyForgeError("HTTP 401 authentication required", 1, "github").kind, "not-authenticated");
+  const old = classifyForgeError('Unknown JSON field: "autoMergeRequest"\nAvailable fields:\n  author\n  updatedAt\n  url', 1, "github");
+  assert.deepEqual([old.kind, old.message], ["old-cli", "gh 版本太旧（不认识 autoMergeRequest），请更新 gh"]);
   assert.equal(classifyForgeError('Get "https://gitlab.example.com/api/v4/user": EOF', 1, "gitlab").kind, "network-unreachable");
 
   const item = normalizeGithubPr({ number: 7, title: "fix ci", headRefName: "fix/ci", baseRefName: "main", author: { login: "dev" }, url: "https://github.com/a/b/pull/7" });
