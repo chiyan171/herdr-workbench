@@ -25,7 +25,7 @@ import {
   putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, setPaused,
 } from "./queue-core.js";
 import {
-  SH_COMPACT_STATE, decideCompactAction, detectTerminalAgent, findCompactPreset,
+  SH_COMPACT_STATE, compactOutcome, decideCompactAction, detectTerminalAgent, findCompactPreset,
   isAgentTerminal, isCompactCommandText,
 } from "./compact-core.js";
 import { bindEscape, formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
@@ -585,6 +585,35 @@ export default class AgentOrchestrator extends View {
     return hcSendClean(addr, text, cx, "idle,done,error,none");
   }
 
+  /** Waits until the agent is through with the compaction, and says how it went. `sent` is what `hc send` printed. */
+  async reportCompact(addr, text, sent, cx) {
+    let before = {};
+    try { before = JSON.parse(sent.stdout); } catch {}
+    let info = null, lost = 0, quiet = 0, ran = false;
+    for (let i = 0; i < 1200; i++) { // about 15 minutes
+      try { info = JSON.parse((await hcGetJson(addr)).stdout); } catch { info = null; }
+      if (info ? info.state && info.state !== "live" : ++lost > 10) return;
+      if (info) {
+        lost = 0;
+        ran = Number(info.turn) > Number(before.turn);
+        if (extractTerminalStatus(info) !== "working" && (ran || before.started === false || ++quiet > 6)) break;
+      }
+      await cx.sleep(700);
+    }
+    const state = extractTerminalStatus(info);
+    if (state === "working") return;
+    if (!state && !ran) return notify({ title: "已发送压缩指令", body: `${addr}: 这个 Agent 不报告状态，结果请看它的屏幕`, level: "info", timeout: 2600 });
+    const screen = await hc(["read", addr]).then((r) => (r.code === 0 ? r.stdout : ""), () => "");
+    const { kind, reason } = compactOutcome({ ran, status: info?.status, screen });
+    const [title, body, level] = {
+      done: ["上下文已压缩", addr, "success"],
+      empty: ["没有可压缩的内容", `${addr}: 对话还太短`, "info"],
+      failed: ["压缩没有成功", `${addr}: ${reason.slice(0, 160) || "Agent 报错，请看它的屏幕"}`, "warning"],
+      "not-run": ["压缩没有执行", `${addr}: Agent 没有执行 ${text.split(" ")[0]}，可能还没有对话。输入框里可能留着指令，请看一眼`, "warning"],
+    }[kind];
+    notify({ title, body, level, timeout: level === "warning" ? 4800 : 2600 });
+  }
+
   executeCompactOp(op, cx) {
     if (checking()) return;
     const ctx = activeContext();
@@ -595,7 +624,7 @@ export default class AgentOrchestrator extends View {
       return;
     }
     if (this.compactSending?.has(addr)) {
-      notify({ title: "正在发送压缩指令", body: `${addr} 正在执行压缩，请稍候`, level: "info", timeout: 2000 });
+      notify({ title: "正在压缩", body: `${addr} 正在压缩上下文，请稍候`, level: "info", timeout: 2000 });
       return;
     }
     const preset = op?.preset ? findCompactPreset(op.preset) : null;
@@ -683,7 +712,7 @@ export default class AgentOrchestrator extends View {
         try {
           const sendRes = await this.sendCompact(addr, decision.text, cx);
           if (sendRes.code === 0) {
-            notify({ title: "已发送压缩指令", body: `${addr}: ${decision.text}`, level: "info", timeout: 2200 });
+            await this.reportCompact(addr, decision.text, sendRes, cx);
           } else {
             const rawErr = (sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim();
             const isDraft = /draft|unsent|input|typing|not empty|没发送的内容/i.test(rawErr);
@@ -753,6 +782,7 @@ export default class AgentOrchestrator extends View {
         }
         if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim());
         finishInFlight(this.queueStore, addr, true);
+        if (isCompact) cx.spawn((cx) => this.reportCompact(addr, item.text, sendRes, cx));
         notify({ title: "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
       } catch (e) {
         finishInFlight(this.queueStore, addr, false, String(e?.message ?? e), item);

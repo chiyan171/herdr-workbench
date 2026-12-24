@@ -11,6 +11,7 @@ import {
   COMPACT_AGENT_REGISTRY,
   COMPACT_PRESETS,
   SH_COMPACT_STATE,
+  compactOutcome,
   decideCompactAction,
   detectTerminalAgent,
   findCompactPreset,
@@ -441,7 +442,7 @@ test("AC6: executeCompactOp survives a send the person holds up by typing on mac
     mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "code" }, cx);
     await Promise.all(pending.splice(0));
     const macToast = state.notifications.at(-1);
-    assert.equal(macToast?.title, "已发送压缩指令", "macOS compact should succeed, got: " + JSON.stringify(macToast));
+    assert.equal(macToast?.title, "上下文已压缩", "macOS compact should succeed, got: " + JSON.stringify(macToast));
     const macSendCall = state.execCalls.find((c) => [c.cmd, ...c.args].join(" ").includes("send"));
     assert.ok(macSendCall, "macOS headless focus compact must invoke hc send");
     assert.equal([macSendCall.cmd, ...macSendCall.args].join(" ").includes("--force"), false, "macOS compact must never pass --force");
@@ -455,7 +456,7 @@ test("AC6: executeCompactOp survives a send the person holds up by typing on mac
     mod.executeCompactOp({ kind: "compact", terminal: "t158", preset: "code" }, cx);
     await Promise.all(pending.splice(0));
     const winToast = state.notifications.at(-1);
-    assert.equal(winToast?.title, "已发送压缩指令", "Windows compact should succeed, got: " + JSON.stringify(winToast));
+    assert.equal(winToast?.title, "上下文已压缩", "Windows compact should succeed, got: " + JSON.stringify(winToast));
     const winSendCall = state.execCalls.find((c) => [c.cmd, ...c.args].join(" ").includes("send"));
     assert.ok(winSendCall, "Windows headless focus compact must invoke hc send");
     assert.equal([winSendCall.cmd, ...winSendCall.args].join(" ").includes("--force"), false, "Windows compact must never pass --force");
@@ -478,7 +479,7 @@ test("AC6: executeCompactOp survives a send the person holds up by typing on mac
   assert.ok(stdout.includes("AC6_OK"));
 });
 
-test("AC7: a compact goes to the agent in one piece, whatever is on show", async () => {
+test("AC7: a compact goes to the agent in one piece, whatever is on show, and the toast says what the agent made of it", async () => {
   const aoMainHref = new URL("../overlay/mods/agent-orchestrator/main.js", import.meta.url).href;
   const pnMainHref = new URL("../overlay/mods/pane-names/main.js", import.meta.url).href;
   const driver = `
@@ -644,7 +645,7 @@ test("AC7: a compact goes to the agent in one piece, whatever is on show", async
       for (const panes of [attached, []]) {
         Object.assign(state, { platform, panes });
         agent("Conversation compacted");
-        assert.deepEqual(await compact(), ["已发送压缩指令"]);
+        assert.deepEqual(await compact(), ["上下文已压缩"]);
         inOnePiece("/compact");
         agent("Conversation compacted");
         await compact({ preset: "code" });
@@ -653,10 +654,30 @@ test("AC7: a compact goes to the agent in one piece, whatever is on show", async
     }
     Object.assign(state, { platform: "macos", panes: attached });
 
-    // An agent whose last turn failed waits for input like any other.
+    // The button stays lit, and a second click sends nothing, until the agent is through.
+    agent("Conversation compacted");
+    const slow = cx.sleep; let during;
+    cx.sleep = async (ms) => { if (state.agent.sent) { during ??= state.sharedMap.get("agent-orchestrator.compact-state")?.t158?.status; mod.executeCompactOp({ kind: "compact", terminal: "t158" }, cx); } return slow(ms); };
+    await compact();
+    cx.sleep = slow;
+    assert.equal(during, "sending");
+    assert.equal(sends().length, 1);
+    assert.equal(state.sharedMap.get("agent-orchestrator.compact-state")?.t158, undefined);
+
+    agent("> /automation", { runs: false });
+    assert.deepEqual(await compact(), ["压缩没有执行"]);
+    agent("Error", { status: { app: "pi", state: "error", msg: "Compaction failed: 400 mock refused" } });
+    assert.deepEqual(await compact(), ["压缩没有成功"]);
+    assert.match(state.notifications[0].body, /400 mock refused/);
+
+    // It may be asked again after that: an agent whose last turn failed waits for input like any other.
     agent("Conversation compacted", { was: "error" });
-    assert.deepEqual(await compact(), ["已发送压缩指令"]);
+    assert.deepEqual(await compact(), ["上下文已压缩"]);
     assert.ok(state.execCalls.some((c) => c.args.some((x) => /(^|,)error(,|$)/.test(x))));
+
+    // An agent that reports no status can't be followed.
+    agent("", { runs: false, status: null, was: "" });
+    assert.deepEqual(await compact(), ["已发送压缩指令"]);
 
     // From the queue it goes the same way.
     for (const text of ["/compact", focus]) {
@@ -666,7 +687,7 @@ test("AC7: a compact goes to the agent in one piece, whatever is on show", async
       mod.deliverQueuedItem("t158", item, cx);
       while (pending.length) await Promise.all(pending.splice(0));
       inOnePiece(text);
-      assert.deepEqual(state.notifications.map((n) => n.title), ["Prompt Queue 已自动投递"]);
+      assert.deepEqual(state.notifications.map((n) => n.title), ["Prompt Queue 已自动投递", "上下文已压缩"]);
     }
 
     // The shortcut names no terminal: it is the focused one, not the first.
@@ -699,4 +720,37 @@ test("AC7: a compact goes to the agent in one piece, whatever is on show", async
   const openMenuBlock = pnSrc.slice(pnSrc.indexOf("openCompactMenu("), pnSrc.indexOf("renderCompactMenu("));
   assert.ok(openMenuBlock.includes("isCodex"), "openCompactMenu must detect Codex");
   assert.ok(openMenuBlock.includes("!isGemini && !isOpencode && !isCodex"), "openCompactMenu must exclude Codex from supportsFocus");
+});
+
+test("AC8: compactOutcome reads what the real agents print", () => {
+  const box = ["────────", "❯", "────────", "  ⏵⏵ auto mode on (shift+tab to cycle)"];
+  const said = (...lines) => ({ ran: true, status: { state: "done" }, screen: [...lines, ...box].join("\n") });
+  // Claude Code 2.1.358, Codex 0.174.0, OpenCode 2.4.5, agy 1.6.4 and Pi 1.11.0
+  for (const ok of [
+    ["❯ /compact", "  ⎿  Compacted (ctrl+o to see full summary)"],
+    ["• Context compacted · 0s", "  Worked for <1s • 4:13 PM"],
+    ["  ──────── Compaction ────────", "     Objective", "     - fix the login bug"],
+    ["──── Conversation compacted ────", "5 steps summarized · context 5 → ~16.2k (3 summary) · took 0s"],
+    [" [compaction]", " Compacted from 1,811 tokens (ctrl+o to expand)"],
+    ["     a summary so long that its heading is off the screen"],
+    // An older attempt further up.
+    ["  ──────── ✗ Compaction ────────", "     mock refused", "  more", "  ──────── Compaction ────────", "     Objective"],
+    ["  ⎿  Error during compaction: API Error: 400", "❯ /compact", "  ⎿  Compacted (ctrl+o to see full summary)"],
+  ]) assert.equal(compactOutcome(said(...ok)).kind, "done", ok.join(" / "));
+
+  assert.deepEqual(compactOutcome(said("❯ /compact", "  ⎿  Error during compaction: API Error: 400 mock refused")), { kind: "failed", reason: "Error during compaction: API Error: 400 mock refused" });
+  assert.deepEqual(compactOutcome(said("  ──────── ✗ Compaction ────────", "     mock refused")), { kind: "failed", reason: "mock refused" });
+  assert.equal(compactOutcome(said("❯ /compact", "  ⎿  Error: No messages to compact")).kind, "empty");
+  assert.equal(compactOutcome({ ran: true, status: { state: "error", msg: "Compaction failed: Nothing to compact (session too small)" }, screen: "" }).kind, "empty");
+  assert.deepEqual(compactOutcome({ ran: true, status: { state: "error" }, screen: "■ mock refused\n› Ask Codex to do anything" }), { kind: "failed", reason: "mock refused" });
+
+  // Claude keeps the error of the turn before, also when the compaction after it went well.
+  assert.equal(compactOutcome({ ran: true, status: { state: "error", msg: "API Error: 400 mock refused" }, screen: "∷ API Error: 400 mock refused\n❯ /compact\n  ⎿  Compacted (ctrl+o to see full summary)" }).kind, "done");
+  const agy = "agent executor error: pre-invocation hook: context summarization: Error 400";
+  assert.deepEqual(compactOutcome({ ran: true, status: { state: "error", msg: agy }, screen: `── Conversation compacted ──\n> /compact\n⚠ ${agy}\n>` }), { kind: "failed", reason: agy });
+  assert.equal(compactOutcome(said("• Context compacted · 0s", "⚠ Heads up: Long threads and multiple compactions can cause the model to be less accurate.")).kind, "done", "a warning is no failure");
+  assert.deepEqual(compactOutcome({ ran: true, status: { state: "error", msg: "no such model" }, screen: "" }), { kind: "failed", reason: "no such model" });
+
+  assert.equal(compactOutcome({ ran: false, status: { state: "idle" }, screen: "> Nothing to compact yet.\n? for shortcuts" }).kind, "empty");
+  assert.equal(compactOutcome({ ran: false, status: { state: "idle" }, screen: "Conversation compacted\n┃  /automation" }).kind, "not-run", "an older success is no proof");
 });

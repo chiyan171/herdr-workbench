@@ -1300,7 +1300,7 @@ export default class Pane extends View {
         const compactState = shared(SH_COMPACT_STATE)?.[p.terminal]?.status || "";
         const shortcutHint = isWinPlatform(app()?.platform) ? "Alt+Shift+C" : "⌘⌥K";
         const compactTip = compactState === "sending"
-          ? "正在发送压缩指令…"
+          ? "正在压缩上下文…"
           : compactState === "queued"
             ? "已排入队首，本轮结束后自动压缩 · 右键更多选项"
             : st === "blocked"

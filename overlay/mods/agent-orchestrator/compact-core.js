@@ -1,5 +1,6 @@
-// Pure zero-dependency Agent Compact state & command resolver.
+// Pure Agent Compact state & command resolver.
 // QuickJS (Herdr mod runtime) + Node.js testable.
+import { stripAnsiCodes } from "./agent-draft.js";
 
 export const SH_COMPACT_STATE = "agent-orchestrator.compact-state";
 
@@ -139,6 +140,30 @@ export function resolveCompactCommand(agentKey, focusNote = "") {
 export function isCompactCommandText(text) {
   if (typeof text !== "string") return false;
   return COMPACT_CMD_RE.test(text.trim());
+}
+
+const NOTHING_RE = /^(?:[⎿>]\s*)?(?:Error: )?(?:Compaction failed: )?(?:nothing|no messages|not enough messages) to compact/i;
+const FAILED_RE = /^(?:[⎿>]\s*)?(?:Error: )?(?:Error (?:during compaction|compacting)|Compaction (?:failed|cancell?ed)|■|⚠ agent executor error)/i;
+const OPENCODE_FAILED_RE = /^─*\s*✗ Compaction/;
+const COMPACTED_RE = /\bcompacted\b|─ Compaction ─/i;
+
+/**
+ * What became of a compact command, by the agent's own words: "done", "empty" (nothing to compact), "failed" or "not-run".
+ * Claude, Codex, OpenCode, agy and Pi all count a compaction as a turn, so `ran` is whether the turn number went up.
+ */
+export function compactOutcome({ ran = false, status = null, screen = "" } = {}) {
+  const lines = stripAnsiCodes(screen).split("\n").map((l) => l.trim()).filter(Boolean).slice(-40);
+  const msg = String(status?.msg ?? "").trim();
+  if (!ran) return { kind: lines.slice(-8).some((l) => NOTHING_RE.test(l)) ? "empty" : "not-run", reason: "" };
+  // The last word on the screen counts: an older attempt may still be above it, and Claude's status keeps the error of the turn before.
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (NOTHING_RE.test(lines[i])) return { kind: "empty", reason: "" };
+    if (FAILED_RE.test(lines[i])) return { kind: "failed", reason: lines[i].replace(/^[⎿>■⚠]\s*/, "") };
+    if (OPENCODE_FAILED_RE.test(lines[i])) return { kind: "failed", reason: lines[i + 1] ?? "" };
+    if (COMPACTED_RE.test(lines[i])) return { kind: "done", reason: "" };
+  }
+  if (status?.state === "error") return NOTHING_RE.test(msg) ? { kind: "empty", reason: "" } : { kind: "failed", reason: msg };
+  return { kind: "done", reason: "" };
 }
 
 /**
