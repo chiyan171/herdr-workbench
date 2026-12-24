@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Stands in for gh and glab: a GitHub (o/r) and a GitLab (g/p) of one repository, without a network.
+// Stands in for gh and glab: a GitHub (o/r, and any other that --repo names) and a GitLab (g/p) of one repository, without a network.
 // usage: node stub-forge.mjs <folder> <gh | glab> <arguments of gh or glab>
 // <folder>/forge.json is what they know, <folder>/forge.log gets a line for each call: the program, the token it was given,
 // what was asked.
@@ -19,16 +19,17 @@ fs.appendFileSync(path.join(base, "forge.log"), `${name} ${process.env.GH_TOKEN 
 const quit = (text, code = 0) => { (code ? process.stderr : process.stdout).write(`${typeof text === "string" ? text : JSON.stringify(text)}\n`); process.exitCode = code; };
 const of = (n) => ({ state: "open", conflict: false, sha: "a1", checks: [], comments: [], ...world.prs[n] });
 const field = (key) => args.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
+const repo = args.includes("--repo") ? args[args.indexOf("--repo") + 1] : "o/r";
 const DAY = "2026-01-01T00:00:00Z";
 const updated = (p) => p.comments.map((c) => c.at).sort().at(-1) ?? DAY;
 
 const run = (c) => ({ name: c.name, status: c.state === "running" ? "IN_PROGRESS" : "COMPLETED", conclusion: { pass: "SUCCESS", fail: "FAILURE" }[c.state] ?? null,
-  databaseId: c.id, detailsUrl: `https://github.com/o/r/actions/runs/11/job/${c.id}`, isRequired: Boolean(c.required), checkSuite: { workflowRun: { workflow: { name: "CI" } } } });
+  databaseId: c.id, detailsUrl: `https://github.com/${repo}/actions/runs/11/job/${c.id}`, isRequired: Boolean(c.required), checkSuite: { workflowRun: { workflow: { name: "CI" } } } });
 const github = (n) => {
   const p = of(n);
   return {
     number: Number(n), title: `Change ${n}`, body: "Body", state: p.state.toUpperCase(), isDraft: false, mergeable: p.conflict ? "CONFLICTING" : "MERGEABLE", updatedAt: updated(p),
-    headRefName: `f${n}`, baseRefName: "main", headRefOid: p.sha, author: { login: "alice" }, url: `https://github.com/o/r/pull/${n}`,
+    headRefName: `f${n}`, baseRefName: "main", headRefOid: p.sha, author: { login: "alice" }, url: `https://github.com/${repo}/pull/${n}`,
     comments: p.comments.filter((c) => !c.review).map((c) => ({ id: `C${c.id}`, body: c.body, createdAt: c.at, authorAssociation: c.as ?? "NONE", author: { login: c.by } })),
     reviews: p.comments.filter((c) => c.review).map((c) => ({ id: `R${c.id}`, body: c.body, submittedAt: c.at, state: c.review, authorAssociation: c.as ?? "NONE", author: { login: c.by }, comments: { nodes: c.lines ?? [] } })),
     files: [], commits: [], statusCheckRollup: p.checks.map(run),
