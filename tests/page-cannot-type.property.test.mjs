@@ -233,7 +233,7 @@ async function openHost(home) {
     execFileSync("/usr/bin/swiftc", ["-Onone", SWIFT, "-o", path.join(tmp, "herdr-webview"), "-framework", "AppKit", "-framework", "WebKit", "-framework", "CoreGraphics", "-framework", "Security"], { timeout: 60000 });
     hostBin = path.join(tmp, "herdr-webview");
   }
-  const child = spawn(hostBin, [state, root], { stdio: "ignore" });
+  const child = spawn(hostBin, [state, root], { stdio: "ignore", env: { ...process.env, CFFIXED_USER_HOME: home } }); // its web data stays out of the person's Library
   const close = async () => { child.kill(); await new Promise((r) => (child.exitCode === null && child.signalCode === null ? child.once("exit", r) : r())); };
   try {
     const st = await until("the web view host", () => { try { return JSON.parse(fs.readFileSync(state, "utf8")); } catch { return null; } });

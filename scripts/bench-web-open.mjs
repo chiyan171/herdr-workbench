@@ -48,7 +48,7 @@ try {
   await once(server, "listening");
   await Promise.all([writeFile(path.join(dir, "style.css"), css), writeFile(path.join(dir, "app.js"), js)]);
   const start = performance.now();
-  child = spawn(bin, [stateFile, dir], { stdio: "ignore" });
+  child = spawn(bin, [stateFile, dir], { stdio: "ignore", env: { ...process.env, CFFIXED_USER_HOME: dir } });
   await once(child, "spawn");
   const st = await until(async () => {
     const raw = await readFile(stateFile, "utf8").catch((err) => {

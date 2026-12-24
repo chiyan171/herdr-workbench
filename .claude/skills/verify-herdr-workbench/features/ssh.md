@@ -10,6 +10,7 @@ Files, Editor, Git, Search, Documents and Sessions work on another computer over
 - `ssh-git` shows and commits a remote repo.
 - `ssh-offline` says so when the link is down, and changes nothing.
 - `ssh-queue` keeps what is queued for an agent on a machine that is away.
+- `ssh-port` opens a port of the machine in the browser here, through an SSH tunnel in an hc terminal of its own.
 - `ssh-session` gives this person a separate session on a shared machine.
 
 ## How to get to it (user POV)
@@ -33,6 +34,10 @@ Preconditions:
 - **Close tabs.** Press `cmd-w` several times fast. Only tabs close; the space keeps one.
 - **Sessions.** `node $V do tab.new '{"name":"Sessions","mod":"session-manager"}'`. The list is headed `box` and shows the sessions in the remote home.
 - **Separate session.** `node $V restart` with the box attached. Open the machine's menu, `专属 Session 隔离…`, type a name, Enter. `node $V hc machine ls` shows it under `session`, and the machine keeps its pin and group. The dialog and Enter were driven; the menu row is **Not driven yet**.
+- **A port of the machine.** `node $V hc send box/t1 'node dev.mjs'` with a server on 5173, `node $V do spaces-sidebar.dev-servers`, `node $V key enter`, `node $V shot x` (the screen draws only when asked). A tab `box:5173` opens and the server logs `GET /`. `node $V hc ls` shows the terminal `tunnel-5173-…`; `ps -axo command= | grep 'ssh -N -T -L'` shows the ssh. The box is this Mac, so the port here gets another number.
+  - Opening it again adds no second tunnel. `tab.close` ends it, `node $V restart` too: the tab is still there and says the tunnel is closed, and `node $V do web-viewer.reload` connects again.
+  - `bash $X cut`: the tab hides the page and says so. `kill -STOP` the `tunnel.mjs` for 23 s, then `-CONT`: it takes this for a sleep and ends.
+  - A click on `http://localhost:5173` in the machine's terminal is **Not driven yet**: it needs an unlocked screen. `tests/dev-servers.property.test.mjs` calls its handler.
 - **Right-click rename, delete, download.** **Not driven yet**: they need an unlocked screen.
 - **Finish.** `node $V down`, then `bash $X down`.
 
@@ -42,5 +47,7 @@ Preconditions:
 - `hc exec` keeps only the first 8 MB of output and still exits 0, and refuses more than 8 MB of input. Downloads and uploads in Files, documents (PDF, Office) and the editor's previews (pictures, big CSV and text) go in pieces: the first two compare `cksum`, previews the size.
 - With the screen locked the machine list is not refreshed, so a machine that is back can still say `asleep`, `connecting` or `unreachable`. Ask `node $V hc machine ls`.
 - The box shares this disk. To prove a change was made there and not here, cut the link first: nothing under `$Q` may change.
+- A machine added with `--via` gets a tunnel only when that command is `ssh`. `ssh` here would ask for a password in the tunnel's terminal: after 4 s the window shows it.
+- The notice that a tunnel dropped waits until the window can be seen, so it does not come while the screen is locked.
 - Each `up` is a new computer to the box, so its spaces stay and the sidebar may say that several people share it.
 - The box still has `/usr/bin/python3`, but no `rg`.

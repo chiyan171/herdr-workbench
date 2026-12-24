@@ -15,7 +15,7 @@ import { windowsDocumentPath } from "../overlay/mods/file-explorer/docs.js";
 import { adaptKeysForPlatform, mergeKeys } from "../scripts/install-lib.mjs";
 import { runDoctor } from "../scripts/doctor.mjs";
 import {
-  daemonBaseUrl, findNodeBin, isAbsPath, isWinPlatform, normSlash,
+  daemonBaseUrl, daemonFetch, findNodeBin, isAbsPath, isWinPlatform, normSlash,
   pathBase, pathParent, pathUnder, psQuote, readRuntimeEnv,
 } from "../overlay/mods/file-editor/platform-runtime.js";
 import * as search from "../overlay/mods/project-search/search.js";
@@ -215,6 +215,48 @@ test("WR5: win-loopback-rpc.mjs delivers inline and >20KB @file JSON requests cl
   } finally {
     srv.close();
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("WR5b: on Windows a request that changes something is sent once, also when its answer never comes", async () => {
+  const sent = [];
+  let native = true, slow = false;
+  const srv = http.createServer((req, res) => {
+    // The mods' own fetch is the one that fails there when the system has no free port; the node helper has its way around it.
+    if (!native && !req.headers["x-by-node"]) return req.socket.destroy();
+    sent.push(`${req.method} ${req.url}`);
+    req.resume();
+    if (!slow || req.url === "/health") res.end("{}");
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const st = { host: "127.0.0.1", port: srv.address().port };
+  const nodeBin = Symbol.for("herdr.nodeBin.v1"), was = globalThis[nodeBin];
+  globalThis[nodeBin] = process.execPath;
+  const exec = async (bin, args) => {
+    const spec = JSON.parse(args[1]);
+    spec.headers["x-by-node"] = "1";
+    const { stdout } = await execFileAsync(bin, [path.join(REPO_ROOT, "overlay/mods/file-editor/win-loopback-rpc.mjs"), JSON.stringify(spec)]).catch(() => ({ stdout: "" }));
+    return { code: stdout ? 0 : 1, stdout };
+  };
+  const ask = async (method, ep, timeoutMs = 5000) => {
+    sent.length = 0;
+    const r = await daemonFetch(st, ep, { method, headers: { "x-t": "1" }, ...(method === "POST" ? { body: "{}" } : {}) }, {
+      timeoutMs, sleepFn: (ms) => wait(ms), exec, appHome: "C:/app", platform: "windows",
+    }).catch(() => null);
+    await wait(100);
+    return [r?.status ?? "failed", ...sent.filter((s) => !s.endsWith("/health"))];
+  };
+  try {
+    assert.deepEqual(await ask("POST", "/run"), [200, "POST /run"]);
+    slow = true;
+    assert.deepEqual(await ask("POST", "/run", 300), ["failed", "POST /run"], "an answer that is late is no reason to send it again");
+    slow = false; native = false;
+    assert.deepEqual(await ask("POST", "/run"), [200, "POST /run"], "the node helper takes it when the mod cannot connect");
+    assert.deepEqual(await ask("GET", "/state"), [200, "GET /state"]);
+  } finally {
+    globalThis[nodeBin] = was;
+    srv.closeAllConnections();
+    srv.close();
   }
 });
 
