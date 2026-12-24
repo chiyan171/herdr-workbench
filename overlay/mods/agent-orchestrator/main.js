@@ -3,7 +3,7 @@
 //   - queue:           Per-terminal safe FIFO Prompt Queue (drains ONLY on settled idle/done)
 //   - handoff:         1-RTT context packer & cross-Agent Handoff
 //   - worktree-create: One-click isolated Worktree Space (+ PR/MR + Agent Launch Profile)
-//   - worktree-close:  Safe Worktree cleanup dialog (dirty/locked/unmerged protection)
+//   - worktree-close:  Safe Worktree cleanup dialog (lists what is lost; dirty/locked/unmerged protection)
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
@@ -34,6 +34,7 @@ import {
   buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
   evaluateWorktreeCleanup, parseWorktreeInspectOutput,
 } from "./worktree-core.js";
+import { losesMore, lossCount, lossList, worktreeLoss } from "./worktree-loss.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "agent-orchestrator";
@@ -103,7 +104,7 @@ function dialogSize(mode) {
   if (mode === "queue") return { width: 580, height: 470 };
   if (mode === "handoff") return { width: 620, height: 510 };
   if (mode === "worktree-create") return { width: 560, height: 420 };
-  if (mode === "worktree-close") return { width: 520, height: 340 };
+  if (mode === "worktree-close") return { width: 520, height: 420 };
   return { width: 560, height: 440 };
 }
 
@@ -1185,17 +1186,17 @@ export default class AgentOrchestrator extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
+        let info;
         if (!on && isWinPlatform(app()?.platform)) {
           const exists = await fileExists(wtPath);
           if (!exists) {
-            this.wtInspect = { exists: false, isWorktree: false, isMain: false, isLinked: false, top: "", branch: "", headOid: "", dirtyCount: 0, locked: false, merged: false };
+            info = { exists: false, isWorktree: false, isMain: false, isLinked: false, top: "", branch: "", headOid: "", locked: false, merged: false };
           } else {
             const git = (args) => exec("git", ["--no-optional-locks", ...args], { cwd: wtPath, timeout: 6000 }).catch(() => ({ code: 1, stdout: "" }));
-            const [rev, br, head, st, baseRef] = await Promise.all([
+            const [rev, br, head, baseRef] = await Promise.all([
               git(["rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"]),
               git(["symbolic-ref", "--short", "-q", "HEAD"]),
               git(["rev-parse", "-q", "--verify", "HEAD"]),
-              git(["status", "--porcelain"]),
               git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]),
             ]);
             const lines = rev.code === 0 ? rev.stdout.trim().split(/\r?\n/) : [];
@@ -1212,7 +1213,7 @@ export default class AgentOrchestrator extends View {
               const anc = await git(["merge-base", "--is-ancestor", "HEAD", base]);
               merged = anc.code === 0;
             }
-            this.wtInspect = {
+            info = {
               exists: true,
               isWorktree,
               isMain: isWorktree && !isLinked,
@@ -1220,7 +1221,6 @@ export default class AgentOrchestrator extends View {
               top,
               branch,
               headOid: head.code === 0 ? head.stdout.trim() : "",
-              dirtyCount: st.code === 0 ? st.stdout.split(/\r?\n/).filter(Boolean).length : 0,
               locked,
               merged,
             };
@@ -1229,8 +1229,10 @@ export default class AgentOrchestrator extends View {
           const boundary = `HERDR_WT_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
           const res = await exec("sh", ["-c", buildWorktreeInspectScript(), "wt-inspect", boundary, wtPath], { on, timeout: 10000 });
           if (res.code !== 0) throw new Error((res.stderr || "inspect failed").trim());
-          this.wtInspect = parseWorktreeInspectOutput(res.stdout, boundary);
+          info = parseWorktreeInspectOutput(res.stdout, boundary);
         }
+        if (info.isLinked) Object.assign(info, await worktreeLoss(info.top, on));
+        this.wtInspect = info;
       } catch (e) {
         this.error = String(e?.message ?? e);
       } finally {
@@ -1246,7 +1248,7 @@ export default class AgentOrchestrator extends View {
   }
 
   cleanupAndCloseWorktree(cx) {
-    const plan = evaluateWorktreeCleanup(this.wtInspect, { force: this.wtForce, deleteBranch: this.wtDeleteBranch });
+    const plan = evaluateWorktreeCleanup(this.wtInspect, { force: this.wtForce, deleteBranch: this.wtDeleteBranch, ignoredSeen: true });
     if (!plan.allowed) {
       this.error = plan.needsForce
         ? `检测到安全风险 (${plan.reasons.join(", ")})，请先勾选「强制清理」再确认。`
@@ -1261,6 +1263,10 @@ export default class AgentOrchestrator extends View {
     cx.spawn(async (cx) => {
       try {
         const mainCwd = this.p.mainFolder || this.wtInspect.top;
+        const loss = await worktreeLoss(this.wtInspect.top, on);
+        const more = losesMore(loss, this.wtInspect);
+        Object.assign(this.wtInspect, loss);
+        if (more) throw new Error("还没有清理：打开后又多了会丢失的内容，请看过列表再点一次。");
         const rm = await exec("git", ["--no-optional-locks", ...plan.gitWorktreeArgs], { cwd: mainCwd, on, timeout: 20000 });
         if (rm.code !== 0) throw new Error((rm.stderr || rm.stdout || "git worktree remove failed").trim());
         if (plan.gitBranchArgs) {
@@ -1482,15 +1488,16 @@ export default class AgentOrchestrator extends View {
 
   renderWorktreeClose(t, cx) {
     const info = this.wtInspect;
-    const plan = info ? evaluateWorktreeCleanup(info, { force: this.wtForce, deleteBranch: this.wtDeleteBranch }) : null;
+    const plan = info ? evaluateWorktreeCleanup(info, { force: this.wtForce, deleteBranch: this.wtDeleteBranch, ignoredSeen: true }) : null;
+    const lost = info?.isLinked ? lossCount(info) : 0;
     return v_flex().flex_1().min_h(0).gap(10)
       .child(div().flex_none().font_semibold().text_size(14.5).child("关闭并清理 Worktree Space"))
       .child(div().flex_none().text_size(11.5).text_color(t.dim).truncate().child(`路径: ${this.p.folder || ""}`))
       .when(this.busy && !info, (e) => e.child(div().text_size(12).text_color(t.muted).child("正在检测 Worktree 脏状态、锁与分支合并情况…")))
       .when(Boolean(info), (e) => e.child(v_flex().p(10).gap(5).rounded(6).bg(t.surface).border_1().border_color(t.border)
         .child(div().text_size(12).child(`分支: ${info.branch || "(detached)"} · ${info.isLinked ? "Linked Worktree" : "主仓库（禁止移除）"}`))
-        .child(div().text_size(11.5).text_color(info.dirtyCount > 0 ? t.ansi1 : t.ansi2)
-          .child(info.dirtyCount > 0 ? `⚠ 存在 ${info.dirtyCount} 项未提交改动` : "✓ 工作区干净"))
+        .when(info.isLinked, (x) => x.child(div().text_size(11.5).text_color(lost ? t.ansi1 : t.ansi2)
+          .child(lost ? `⚠ 清理会永久删除下面 ${lost} 项，不进废纸篓` : "✓ 工作区干净，也没有被忽略的文件")))
         .when(info.locked, (x) => x.child(div().text_size(11.5).text_color(t.ansi1).child("⚠ Worktree 处于 locked 状态")))
         .when(Boolean(info.branch), (x) => x.child(div().text_size(11.5).text_color(info.merged ? t.ansi2 : t.blocked)
           .child(info.merged ? "✓ 分支已合并至默认分支" : "⚠ 分支尚未合并至默认分支")))))
@@ -1499,10 +1506,10 @@ export default class AgentOrchestrator extends View {
           (_e, cx) => { this.wtDeleteBranch = !this.wtDeleteBranch; cx.notify(); })))
         .when(Boolean(plan?.needsForce || this.wtForce), (x) => x.child(pill("ao-wt-force", this.wtForce ? "✓ 强制清理 (--force)" : "□ 强制清理 (--force)", t, this.wtForce,
           (_e, cx) => { this.wtForce = !this.wtForce; cx.notify(); })))))
-      .child(div().flex_1())
-      .child(h_flex().justify_end().gap(6)
+      .child(lost ? lossList(t, info) : div().flex_1())
+      .child(h_flex().flex_none().justify_end().gap(6)
         .child(btn("ao-wt-space-only", "仅关闭 Space", t, () => this.closeSpaceOnly()))
-        .child(btn("ao-wt-rm", this.busy ? "清理中…" : "关闭并清理 Worktree", t, (_e, cx) => this.cleanupAndCloseWorktree(cx),
+        .child(btn("ao-wt-rm", this.busy ? "清理中…" : lost ? `永久删除 ${lost} 项并清理` : "关闭并清理 Worktree", t, (_e, cx) => this.cleanupAndCloseWorktree(cx),
           { enabled: !this.busy && Boolean(plan?.allowed), danger: true })));
   }
 

@@ -286,21 +286,11 @@ function rows(m) {
       if (!m.isCurrent) {
         out.push({
           label: "移除 Worktree…", icon: "trash", rule: true,
-          act: confirm({
-            title: `移除 Worktree “${m.name}”?`,
-            detail: `将删除目录 ${m.path} 及其 worktree 注册信息（若有未提交更改会被 Git 拒绝，保障安全）。`,
-            button: "移除 Worktree", danger: true,
-            request: { ...at, op: "worktree-remove", path: m.path, force: false },
-          }),
+          act: ask({ op: "worktree-remove", path: m.path, force: false }),
         });
         out.push({
           label: "强制移除 Worktree (-f)…", icon: "trash",
-          act: confirm({
-            title: `强制移除 Worktree “${m.name}”?`,
-            detail: `即使 ${m.path} 中存在未提交更改也将被彻底移除，不可撤销。`,
-            button: "强制移除", danger: true,
-            request: { ...at, op: "worktree-remove", path: m.path, force: true },
-          }),
+          act: ask({ op: "worktree-remove", path: m.path, force: true }),
         });
       }
     }

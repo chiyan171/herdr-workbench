@@ -133,7 +133,7 @@ flowchart LR
 
 - **去重且防覆写的 `+` 菜单**：`workbench-new-menu` 不与 Herdr 内置 `new-menu` 冲突（冷重启/升级永不丢失），完整复用 Herdr 原生 `Start an agent`（按本机/SSH 自动探测与 `1–9` 快捷键），补充 `打开网页 / URL…` 与 `New worktree (+ Agent)…`，弹窗高度精确贴合内容零留白。
 - **多 Agent 编排三件套**：
-  - **隔离 Worktree Space**：输入分支名或 PR/MR 编号一键创建独立 Worktree 并自动拉起指定 Agent，关闭时自动检测未提交改动、锁与未合并分支防误删。
+  - **隔离 Worktree Space**：输入分支名或 PR/MR 编号一键创建独立 Worktree 并自动拉起指定 Agent，关闭或移除前列出会永久丢失的内容（未提交改动、`.env` 等被 Git 忽略的文件），并检查锁与未合并分支。
   - **1-RTT Handoff & Prompt Queue**：一键采集终端上下文与 Git 摘要交接给已有或新开 Agent；终端忙碌/阻塞时指令自动 FIFO 安全排队。
   - **Agent Launch Profiles**：通过命令面板（`Ctrl+Shift+P` / `Cmd+Shift+P` → `Agent Launch Profiles`）管理自定义模型、CLI 参数与环境变量预设，自动按本机与远端 SSH 平台切换 PowerShell / POSIX 环境变量注入。
 

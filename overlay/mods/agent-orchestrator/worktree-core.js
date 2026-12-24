@@ -64,8 +64,6 @@ printf '\\n%s:BRANCH\\n' "$B"
 git --no-optional-locks symbolic-ref --short -q HEAD 2>/dev/null || true
 printf '\\n%s:HEAD\\n' "$B"
 git --no-optional-locks rev-parse -q --verify HEAD 2>/dev/null || true
-printf '\\n%s:DIRTY\\n' "$B"
-git --no-optional-locks status --porcelain 2>/dev/null | wc -l | tr -d ' '
 LOCKED=0
 if [ -n "$GDIR" ] && [ -f "$GDIR/locked" ]; then LOCKED=1; fi
 printf '\\n%s:LOCKED\\n%s' "$B" "$LOCKED"
@@ -108,14 +106,14 @@ export function parseWorktreeInspectOutput(stdout, boundary) {
     top,
     branch: sec.get("BRANCH") ?? "",
     headOid: sec.get("HEAD") ?? "",
-    dirtyCount: Math.max(0, Number(sec.get("DIRTY")) || 0),
     locked: sec.get("LOCKED") === "1",
     merged: sec.get("MERGED") === "1",
   };
 }
 
-// Formal safety planner for Worktree removal & optional branch deletion.
-export function evaluateWorktreeCleanup(info, { force = false, deleteBranch = false } = {}) {
+// Formal safety planner for Worktree removal & optional branch deletion. `info` also has what
+// worktreeLoss() found. `ignoredSeen`: the person has the list of ignored files on the screen.
+export function evaluateWorktreeCleanup(info, { force = false, deleteBranch = false, ignoredSeen = false } = {}) {
   if (!info || !info.exists || !info.isWorktree) {
     return { allowed: false, needsForce: false, reasons: ["not-a-worktree"], gitWorktreeArgs: null, gitBranchArgs: null };
   }
@@ -123,7 +121,8 @@ export function evaluateWorktreeCleanup(info, { force = false, deleteBranch = fa
     return { allowed: false, needsForce: false, reasons: ["main-worktree"], gitWorktreeArgs: null, gitBranchArgs: null };
   }
   const reasons = [];
-  if (info.dirtyCount > 0) reasons.push(`dirty:${info.dirtyCount}`);
+  if (info.changes.length) reasons.push(`dirty:${info.changes.length}`);
+  if (info.ignored.length && !ignoredSeen) reasons.push(`ignored:${info.ignored.length}`);
   if (info.locked) reasons.push("locked");
   if (deleteBranch && info.branch && !info.merged) reasons.push("unmerged-branch");
 

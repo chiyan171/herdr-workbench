@@ -2109,7 +2109,7 @@ export default class GitPanel extends View {
 
   openConfirm(c) {
     if (!this.root) return;
-    openOverlay({ mod: MOD, kind: "dialog", width: 440, height: 188, props: { confirm: { ...c, request: { root: this.root, on: this.on, ...c.request } } } });
+    openOverlay({ mod: MOD, kind: "dialog", width: 440, height: c.loss ? 360 : 188, props: { confirm: { ...c, request: { root: this.root, on: this.on, ...c.request } } } });
   }
 
   // Virtualized JetBrains-style Refs tree row renderer (fixed REF_ROW = 28px, .flex_none(), zero squishing!).

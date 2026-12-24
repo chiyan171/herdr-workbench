@@ -238,10 +238,16 @@ export class SidebarMenu {
         ...(action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }),
         props: { space: id, action } });
     } });
+    // Not Herdr's own dialog: that one doesn't say which ignored files go with it.
+    const remove = () => {
+      closeOverlay(props().overlay);
+      const s = spaces().find((s) => s.id === id);
+      if (s) setShared("agent-orchestrator.open", { mode: "worktree-close", space: id, folder: place(s, panes()), on: s.machine ?? null, at: Date.now() });
+    };
     return [
       command("Rename", "square-pen", "space.rename"),
       ...(this.git ? [worktree("New worktree", "new"), worktree("Open worktree", "open")] : []),
-      ...(this.git === "linked" ? [worktree("Remove worktree", "remove")] : []),
+      ...(this.git === "linked" ? [{ label: "Remove worktree", icon: "git-branch", action: remove }] : []),
       { label: "Color", icon: "circle-check", action: () => { this.colors = !this.colors; this.colorAt = -1; } },
       { ...command("Close", "x", "space.close"), separated: true },
     ];

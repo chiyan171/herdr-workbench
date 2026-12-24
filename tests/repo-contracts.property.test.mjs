@@ -65,6 +65,7 @@ test("RC2: duplicated helper files across mods remain byte-identical (zero silen
     ],
     "sidebar.js": ["side-names", "tabs-names"],
     "tab-tools.js": ["pane-names", "tabs-names"],
+    "worktree-loss.js": ["agent-orchestrator", "git-panel"],
   };
   for (const [file, mods] of Object.entries(sharedGroups)) {
     const hashes = new Map();

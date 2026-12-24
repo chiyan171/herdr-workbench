@@ -534,14 +534,12 @@ test("Prompts: what was deleted is in 回收站 after the undo bar is gone, and 
 
 test("Enter cancels in a dialog for what can't be undone, and goes on in the others", async () => {
   const branch = { kind: "branch", name: "old", branch: "main", sha: "a1", remotes: ["origin"] };
-  const tree = { kind: "worktree", name: "w", path: "/w2", branch: "w" };
   const file = { kind: "file", path: "a.txt", work: true, mark: "M" };
   for (const [menu, label, forever] of [
     [branch, "Force Delete Branch (-D)…", true], [branch, "Delete Branch…", false],
     [{ kind: "remote", name: "origin/old", short: "old", remote: "origin" }, "Delete Remote Branch…", true],
     [{ kind: "tag", name: "v1", sha: "a1" }, "Delete Tag…", true],
     [{ kind: "stash", ref: "stash@{0}", sha: "a1" }, "Drop Stash…", true],
-    [tree, "移除 Worktree…", true], [tree, "强制移除 Worktree (-f)…", true],
     [file, "Discard Changes…", false], [file, "Discard All…", false],
     [{ kind: "commit", sha: "b2", head: "a1", branches: [] }, "Reset Current Branch Here (Mixed)…", false],
   ]) {

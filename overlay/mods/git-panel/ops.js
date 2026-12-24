@@ -22,6 +22,8 @@
 //   { op: "discard", path }                      the file's changes, staged ones too, kept as a stash
 //   { op: "discard-all", includeUntracked }      both tracked groups, optionally untracked, kept as one stash
 //   { op: "commit", message, all }               all: stage everything first
+//   { op: "worktree-remove", path, force, seen? }   asks first, with what is lost for good; its yes has
+//                                                that list as `seen`, and more than that asks again
 //   { op: "copy", text }   { op: "url", url }   { op: "edit", path }   { op: "show", sha }
 //   { op: "failure", run }                        opens the failed run's read-only inspector
 //   { op: "repo", to }   { op: "writer", id }    the panel's own (main.js): no program is run,
@@ -35,9 +37,10 @@
 
 import { exec, shared, setShared, home, window as app } from "herdr";
 import { readdir } from "fs/promises";
-import { READ, parseStatus } from "./git.js";
+import { READ, parseStatus, parseWorktrees } from "./git.js";
 import { guard, probe } from "./git-guard.js";
 import { fileExists, isWinPlatform, normSlash, pathParent } from "./platform-runtime.js";
+import { losesMore, lossCount, worktreeLoss } from "./worktree-loss.js";
 export { probe };
 
 const KEY = "git-panel.request";
@@ -394,6 +397,18 @@ export async function perform(r) {
       case "worktree-remove": {
         const target = String(r.path ?? "").trim();
         if (!target) return { error: "Worktree 路径不能为空" };
+        // Of a folder that is gone already, git only forgets the entry.
+        const known = parseWorktrees((await git(["worktree", "list", "--porcelain"])).stdout).find((w) => w.path === target);
+        const loss = known?.prunable ? { changes: [], ignored: [] } : await worktreeLoss(target, r.on);
+        if (loss.changes.length && !r.force) return { error: `没有移除：有 ${loss.changes.length} 项改动未提交。先提交，或用「强制移除」` };
+        if (!r.seen || losesMore(loss, r.seen)) {
+          const n = lossCount(loss), what = r.force ? "强制移除" : "移除";
+          return { error: "Removing it needs a yes", confirm: {
+            title: `${what} Worktree “${target.slice(target.lastIndexOf("/") + 1)}”?`,
+            detail: `将删除目录 ${target} 及其 worktree 注册信息。${n ? `${r.seen ? "列表有变化，请再看一遍：" : ""}下面 ${n} 项会永久删除，不进废纸篓：` : "里面没有会丢失的内容。"}`,
+            loss: n ? loss : null, button: n ? `永久删除 ${n} 项并移除` : `${what} Worktree`, danger: true, request: { ...r, seen: loss },
+          } };
+        }
         const args = ["worktree", "remove", ...(r.force ? ["--force"] : []), target];
         return done(await exec("git", args, { ...at, timeout: LONG }), "移除 Worktree 失败", "已移除 Worktree");
       }

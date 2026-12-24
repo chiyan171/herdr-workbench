@@ -243,9 +243,10 @@ test("AO5: real-git Worktree inspect + safety proof (main NEVER removable; dirty
     assert.equal(wtInfo.isLinked, true);
     assert.equal(wtInfo.isMain, false);
     assert.equal(wtInfo.branch, "feat/demo");
-    assert.ok(wtInfo.dirtyCount >= 1);
     assert.equal(wtInfo.locked, true);
     assert.equal(wtInfo.merged, false);
+
+    Object.assign(wtInfo, { changes: ["dirty.tmp"], ignored: [] }); // as worktreeLoss() reads them (NLG11, NLG12)
 
     // Without force -> MUST be blocked with needsForce=true and all 3 reasons
     const safePlan = evaluateWorktreeCleanup(wtInfo, { force: false, deleteBranch: true });

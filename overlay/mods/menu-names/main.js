@@ -1,7 +1,7 @@
 // Context menus (Herdr's items). Opened as a popup with
 // props { tab: "pane" | "tab" | "space" | "global", target }.
 // ↑/↓ move, Enter runs, Esc closes. An item is [label, command, args];
-// a command "worktree" opens the worktree dialog instead.
+// a command "worktree" opens the worktree dialog instead, and for "remove" the one of agent-orchestrator.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -252,6 +252,10 @@ export default class Menu extends View {
       setShared("tabs-names.safeClose", { kind: "tab", tabId: it[2]?.id, at: Date.now() });
     } else if (it[1] === "tabs-names.close-pane") {
       setShared("tabs-names.safeClose", { kind: "pane", paneId: it[2]?.pane, at: Date.now() });
+    } else if (it[1] === "worktree" && it[2].action === "remove") {
+      // Not Herdr's own dialog: that one doesn't say which ignored files go with it.
+      const s = spaces().find((s) => s.id === it[2].space);
+      if (s) setShared("agent-orchestrator.open", { mode: "worktree-close", space: s.id, folder: place(s), on: s.machine ?? null, at: Date.now() });
     } else if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
     else run(it[1], it[2]);
   }

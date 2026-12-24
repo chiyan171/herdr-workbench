@@ -346,6 +346,7 @@ test("AC6: executeCompactOp survives herdr-core draft_wait + post-Enter confirma
               export const Input = () => ({});
               export const Textarea = () => ({});
               export const Scrollbar = () => ({});
+              export const v_virtual_list = () => ({});
               export const InputState = { new: mk };
               export const TextareaState = { new: mk };
             \\\`,
@@ -558,6 +559,7 @@ test("AC7: planCompactTransport branches, native compact transports (send-key / 
               export const Input = () => ({});
               export const Textarea = () => ({});
               export const Scrollbar = () => ({});
+              export const v_virtual_list = () => ({});
               export const InputState = { new: mk };
               export const TextareaState = { new: mk };
             \\\`,

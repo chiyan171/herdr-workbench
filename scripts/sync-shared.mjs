@@ -125,6 +125,13 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "worktree-loss.js",
+    source: "overlay/mods/agent-orchestrator/worktree-loss.js",
+    mirrors: [
+      "overlay/mods/git-panel/worktree-loss.js",
+    ],
+  },
+  {
     name: "platform-runtime.js",
     source: "overlay/mods/file-editor/platform-runtime.js",
     mirrors: [

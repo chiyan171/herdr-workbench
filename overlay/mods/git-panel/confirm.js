@@ -1,12 +1,13 @@
 // Asks before something is deleted or discarded. Opened as a dialog with props { confirm: { title, detail,
 // button, request, danger } }: Enter confirms (leaves `request` for the panel, see ops.js), Esc cancels.
-// `danger` is for what can't be undone: there Enter cancels too.
+// `danger` is for what can't be undone: there Enter cancels too. `loss`: what a worktree takes with it (worktree-loss.js).
 // Drawn like Herdr's own confirm, which can only run an app command.
 
 import { div, svg } from "gpui-kit";
 import { Checkbox, v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, theme } from "herdr";
 import * as ops from "./ops.js";
+import { lossList } from "./worktree-loss.js";
 
 export default class Confirm {
   init(cx) {
@@ -50,7 +51,8 @@ export default class Confirm {
       .bg(t.popover)
       .text_size(13)
       .child(h_flex().items_center().gap(8).child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().text_color(t.foreground).child(c.title ?? "Are you sure?")).child(div().flex_none().text_size(11).text_color(t.dim).child(c.danger ? "Enter / Esc cancels" : "Esc")))
-      .child(div().flex_1().min_h(0).text_color(t.muted).child(c.detail ?? ""))
+      .child((c.loss ? div().flex_none() : div().flex_1().min_h(0)).text_color(t.muted).child(c.detail ?? ""))
+      .when(Boolean(c.loss), (el) => el.child(lossList(t, c.loss)))
       .when(discardAll, (el) => el.child(
         Checkbox.new("include-untracked").checked(this.includeUntracked).flex_none()
           .h(26).px(4).justify_center().rounded(5).text_color(t.foreground)

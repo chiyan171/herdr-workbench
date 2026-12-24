@@ -1,6 +1,6 @@
 // A person's work is never lost without a question: finishing a merge from the Git panel,
-// loading a file that changed on disk, and the AI commit message. And what others wrote in a pull
-// request never runs in a person's shell.
+// loading a file that changed on disk, the AI commit message, and removing a worktree. And what
+// others wrote in a pull request never runs in a person's shell.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 
-const W = globalThis.__noLossGit = { folder: null, overlays: [], shared: {}, exec: null, panes: [], notes: [] };
+const W = globalThis.__noLossGit = { folder: null, overlays: [], shared: {}, exec: null, panes: [], notes: [], props: {}, ran: [] };
 
 // Runs the git a mod asks for, for real, in the folder it names. Nothing else is found: not an
 // agent's or a forge's program of whoever runs the tests.
@@ -40,6 +40,7 @@ W.el = () => {
         else if (k === "children") t.kids.push(...a[0]);
         else if (k === "when") { if (a[0]) a[1](self); }
         else if (k === "on_click") t.click = a[0];
+        else if (k === "on_key_down") t.key = a[0];
         return self;
       };
     },
@@ -50,7 +51,7 @@ W.el = () => {
 const kit = `
   const W = globalThis.__noLossGit;
   export class View { spawn(fn) { W.cx.spawn(fn); } }
-  export const div = W.el, svg = W.el, image = W.el, v_flex = W.el, h_flex = W.el, v_virtual_list = W.el;
+  export const div = W.el, svg = W.el, image = W.el, v_flex = W.el, h_flex = W.el, v_virtual_list = (_id, n, _h, _key, rows) => W.el().children(rows({ start: 0, end: n }));
   const wrap = { new: W.el }, handle = { new: () => ({ scroll_to_item() {}, release() {} }) };
   export const PathBuilder = wrap, Input = wrap, Textarea = wrap, Editor = wrap, TextView = wrap, Checkbox = wrap, Scrollbar = { vertical: W.el, horizontal: W.el };
   export const VirtualListScrollHandle = handle, ScrollHandle = handle;
@@ -59,10 +60,10 @@ const herdr = `
   const W = globalThis.__noLossGit, no = () => null;
   export const exec = (...a) => (W.exec ?? W.run)(...a), hc = async () => ({ code: 1, stdout: "", stderr: "" });
   export const spaces = () => (W.folder ? [{ id: "s1", active: true, folder: W.folder, machine: null, tabs: [{ id: "t1", active: true }] }] : []);
-  export const panes = () => W.panes, terminals = () => [], machines = () => [], focused = () => ({ tab: "t1" }), layout = () => ({}), keys = () => [];
+  export const panes = () => W.panes, terminals = () => [], agents = terminals, terminalRows = no, layoutOptions = no, setAgentOrder = no, updates = no, machines = () => [], focused = () => ({ tab: "t1" }), layout = () => ({}), keys = () => [];
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
-  export const openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = no, run = no, notify = (n) => { W.notes.push(n); }, nextCommand = () => new Promise(() => {}), watchFolder = nextCommand;
-  export const props = () => ({}), settings = () => ({}), checking = () => false;
+  export const openOverlay = (o) => { W.overlays.push(o); }, closeOverlay = no, run = (...a) => { W.ran.push(a); }, notify = (n) => { W.notes.push(n); }, nextCommand = () => new Promise(() => {}), watchFolder = nextCommand;
+  export const props = () => W.props, settings = () => ({}), checking = () => false;
   export const theme = () => W.theme;
   export const home = () => W.home, appHome = () => W.home, window = () => ({ active: true, visible: true, platform: process.platform === "win32" ? "windows" : "macos" });
   export const readTextFile = async (p) => W.read(p), writeTextFile = async (p, text, base) => W.write(p, text, base);`;
@@ -89,7 +90,7 @@ W.Text = class Text {
 };
 
 const cx = W.cx = {
-  notify() {}, stop_propagation() {}, open_url() {}, write_to_clipboard() {},
+  bind_keys() {}, notify() {}, stop_propagation() {}, open_url() {}, write_to_clipboard() {},
   focus_handle: () => ({ focus() {} }),
   sleep: () => new Promise((r) => setTimeout(r, 0)),
   timer: { every: () => ({ cancel() {} }), after: (_ms, fn) => { const t = setTimeout(() => fn(cx), 0); t.unref(); return { cancel: () => clearTimeout(t) }; } },
@@ -123,6 +124,10 @@ after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 W.theme = new Proxy({}, { get: () => "#808080" });
 const { default: GitPanel } = await import("../overlay/mods/git-panel/main.js");
 const { perform } = await import("../overlay/mods/git-panel/ops.js");
+const { default: Confirm } = await import("../overlay/mods/git-panel/confirm.js");
+const { default: Menu } = await import("../overlay/mods/git-panel/menu.js");
+const { default: Orchestrator } = await import("../overlay/mods/agent-orchestrator/main.js");
+const { evaluateWorktreeCleanup } = await import("../overlay/mods/agent-orchestrator/worktree-core.js");
 const { default: GitDiff } = await import("../overlay/mods/git-diff/main.js");
 const { default: FileEditor } = await import("../overlay/mods/file-editor/main.js");
 
@@ -139,6 +144,8 @@ const click = async (el, id) => {
   n.click({}, cx);
   await settle();
 };
+
+const words = (el) => typeof el === "string" ? el : (el?.node?.kids ?? []).map(words).join("\n");
 
 let made = 0;
 // A repository where `main` and `side` both changed the same line of src/app.js, and `side`
@@ -252,7 +259,7 @@ test("NLG3: a conflict from a stash can be committed once it is resolved, and no
 
 // The panel on a real repository, read as it reads it.
 async function panel(root) {
-  W.folder = root; W.overlays = [];
+  W.folder = root; W.overlays = []; W.props = {};
   const p = new GitPanel();
   p.init({}, cx);
   await settle();
@@ -493,4 +500,127 @@ test("NLG10: a pull request goes to an agent, never into a shell, and the person
       }
     }
   } finally { W.exec = null; W.panes = []; }
+});
+
+// A linked worktree of a repository, and the two places a person removes one from. Each has what it
+// says (`says`), its red button (`go`), and what it told afterwards (`error`).
+function worktree(r, ...how) {
+  const at = `${r.root}-wt`;
+  assert.equal(r.git("worktree", "add", "-q", ...how, at).status, 0);
+  const put = (file, text = "x\n") => { fs.mkdirSync(path.dirname(path.join(at, file)), { recursive: true }); fs.writeFileSync(path.join(at, file), text); };
+  return { at, put, git: (...args) => r.git("-C", at, ...args), there: () => fs.existsSync(at) };
+}
+const choose = (menu, label) => {
+  const rows = (function deep(k) { return k?.node?.click ? [k.node] : (k?.node?.kids ?? []).flatMap(deep); })(menu);
+  rows.find((n) => n.kids.some((k) => words(k) === label)).click({}, cx);
+};
+async function cleanupDialog(r, w) {
+  W.props = { mode: "worktree-close", folder: w.at, space: "sp-wt", overlay: "o" };
+  const d = new Orchestrator();
+  d.init({}, cx); await settle();
+  const view = () => d.renderWorktreeClose(W.theme, cx);
+  return { says: () => words(view()), error: () => d.error ?? "", go: () => click(view(), "ao-wt-rm"), can: () => Boolean(find(view(), "ao-wt-rm").click), tick: () => click(view(), "ao-wt-force") };
+}
+async function panelMenu(r, w, label = "移除 Worktree…") {
+  const p = await panel(r.root);
+  const item = p.worktrees.find((x) => x.path === w.at);
+  W.shared = {}; W.overlays = [];
+  W.props = { overlay: "m", menu: { ...p.about(), remotes: [], kind: "worktree", ...item } };
+  const menu = new Menu(); menu.init(cx);
+  choose(menu.render(), label);
+  let dialog = W.overlays.at(-1)?.props ?? null;
+  const carryOut = async () => {
+    const asked = W.shared["git-panel.request"]; W.shared = {}; W.overlays = []; p.note = null;
+    if (asked) { p.ask(asked, cx); await settle(); }
+    dialog = W.overlays.at(-1)?.props ?? null;
+  };
+  if (!dialog) await carryOut();
+  const view = () => { W.props = { overlay: "c", ...dialog }; const c = new Confirm(); c.init(cx); return c.render(); };
+  return {
+    says: () => dialog ? words(view()) : "", error: () => p.note?.error ?? "", asks: () => Boolean(dialog),
+    go: async () => { await click(view(), "yes"); await carryOut(); },
+    enter: async () => { view().node.key({ key: "enter" }, cx); await carryOut(); },
+  };
+}
+
+test("NLG11: a worktree with files git ignores is not called clean, and the dialog lists each before it deletes them", async () => {
+  const r = repo((who, put) => { if (who === "base") put(".gitignore", ".env*\n*.db\nnode_modules/\ndist/\n"); });
+  const real = [".env", "本地 1.db", "node_modules/", "dist/"];
+  for (const open of [cleanupDialog, panelMenu]) {
+    const w = worktree(r, "--detach");
+    w.put(".env"); w.put("数据/本地 1.db"); w.put("node_modules/a/index.js"); w.put("dist/app.js");
+    let d = await open(r, w);
+    for (const name of real) assert.ok(d.says().split("\n").includes(name), `${open.name} lists ${name}: ${d.says()}`);
+    assert.doesNotMatch(d.says(), /✓ 工作区干净|保障安全/);
+    assert.match(d.says(), /永久删除/);
+    assert.ok(w.there());
+    if (d.enter) { await d.enter(); assert.ok(w.there(), "Enter is no"); d = await open(r, w); }
+
+    // Something more to lose since the dialog opened: it asks again and shows it.
+    w.put(".env.local");
+    await d.go();
+    assert.ok(w.there(), `${open.name}: what was not shown is not deleted`);
+    assert.match(d.says(), /\.env\.local/);
+    await d.go();
+    assert.equal(w.there(), false, d.error());
+  }
+
+  // Nobody who can't show the list may take such a worktree for one that can go.
+  const info = { exists: true, isWorktree: true, isLinked: true, top: "/w", branch: "", changes: [], ignored: [] };
+  assert.equal(evaluateWorktreeCleanup(info).allowed, true);
+  assert.equal(evaluateWorktreeCleanup({ ...info, ignored: [".env"] }).allowed, false);
+});
+
+test("NLG11: Remove worktree in the menu of a space opens the dialog that lists what is lost", async () => {
+  const r = repo(), w = worktree(r, "--detach");
+  for (const [mod, props] of [["menu-names", { tab: "space", target: { id: "s1" } }], ["side-names", { menu: "space", space: "s1" }]]) {
+    const { default: Mod } = await import(`../overlay/mods/${mod}/main.js`);
+    W.folder = w.at; W.props = { overlay: "m", ...props }; W.shared = {}; W.overlays = [];
+    const menu = new Mod(); menu.init({}, cx); await settle();
+    choose(menu.render(cx), "Remove worktree");
+    const { mode, space, folder } = W.shared["agent-orchestrator.open"] ?? {};
+    assert.deepEqual([mode, space, folder, W.overlays], ["worktree-close", "s1", w.at, []], mod);
+  }
+});
+
+test("NLG12: a worktree with nothing to lose goes at one yes, one with uncommitted work only when forced, and one whose folder is gone still goes", async () => {
+  const r = repo();
+  r.git("config", "status.showUntrackedFiles", "no"); // git itself then deletes a new file without a word
+  let w = worktree(r, "--detach");
+  let d = await cleanupDialog(r, w);
+  assert.match(d.says(), /✓ 工作区干净/);
+  await d.go();
+  assert.equal(w.there(), false, d.error());
+
+  w = worktree(r, "--detach");
+  d = await panelMenu(r, w);
+  assert.match(d.says(), /没有会丢失的内容/);
+  await d.go();
+  assert.equal(w.there(), false, d.error());
+
+  w = worktree(r, "--detach");
+  w.put("new file.txt");
+  d = await cleanupDialog(r, w);
+  assert.match(d.says(), /new file\.txt/);
+  assert.equal(d.can(), false, "not before the tick for it");
+  d = await panelMenu(r, w);
+  assert.equal(d.asks(), false);
+  assert.match(d.error(), /1 项改动未提交/);
+  d = await panelMenu(r, w, "强制移除 Worktree (-f)…");
+  assert.match(d.says(), /new file\.txt/);
+  assert.ok(w.there());
+  await d.go();
+  assert.equal(w.there(), false, d.error());
+
+  w = worktree(r, "--detach");
+  w.put("new file.txt");
+  d = await cleanupDialog(r, w);
+  await d.tick(); await d.go();
+  assert.equal(w.there(), false, d.error());
+
+  w = worktree(r, "--detach");
+  fs.rmSync(w.at, { recursive: true });
+  d = await panelMenu(r, w);
+  await d.go();
+  assert.doesNotMatch(r.git("worktree", "list").out, /-wt/, d.error());
 });
