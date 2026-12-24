@@ -14,6 +14,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **没有 Shell 的终端里的 Agent 也能重启**: An agent started as the terminal's own program comes back in a pane in the same tab, with the conversation it had. Before, this was refused unless the session had been in its launch command.
 - **压缩指令不再变成别的指令**: `/compact` goes to the agent in one piece, on this computer and over SSH, from the button, the shortcut and the queue. Typed key by key it opened OpenCode's command menu, which about every second time ran `/copy` and replaced the clipboard. Presets with a focus no longer borrow the clipboard or switch tabs.
 - **压缩结果如实提示**: The compact button stays busy until the agent is through, and then says whether the context was compacted, there was nothing to compact, it failed (with the agent's reason) or the command did not run. Before, it always said the command was sent.
+- **彻底删除不会删错对话**: Deleting an open conversation goes by the session the agent names as it ends. After `/clear` or `/new` that is another one than the list says: nothing is deleted then, and a second question names the one that was open.
 
 ## [1.2.0] - 2026-12-24
 

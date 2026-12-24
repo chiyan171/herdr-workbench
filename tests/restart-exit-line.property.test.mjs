@@ -1,11 +1,12 @@
-// Restart takes the session from the resume line the agent prints when it exits. The exit texts below were read from
-// the real programs: claude 2.1.358, codex 0.174.0, opencode 2.4.5, agy 1.6.1, pi 1.11.0.
+// Restart, delete and suspend take the session from the resume line the agent prints when it exits. The exit texts below
+// were read from the real programs: claude 2.1.358, codex 0.174.0, opencode 2.4.5, agy 1.6.1, pi 1.11.0.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runEndDirectAction, runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
+import { runBatchDelete, runDelete } from "../overlay/mods/session-manager/space-sessions.mjs";
 
 const OLD = "11111111-1111-4111-8111-111111111111";
 const NOW = "22222222-2222-4222-8222-222222222222";
@@ -203,5 +204,51 @@ test("EL10: an agent without a shell under it is ended, and its conversation is 
       assert.equal(res.mode, mode);
       assert.deepEqual(res.launchArgv, mode === "fresh" ? a.argv : [...a.argv, a.resume[0].replace(/^-s$/, "--session"), NOW]);
     }
+  }
+});
+
+test("EL11: a delete erases the conversation the agent names as it ends, and nothing when another one was asked for", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-exit-delete-"));
+  const one = (args) => runDelete(args);
+  const batch = async ({ payload: { timings, ...item }, ...args }) => {
+    const r = await runBatchDelete({ ...args, payload: { timings, items: [item] } });
+    return { ok: r.deleted.length === 1, ...(r.deleted[0] ?? r.failed[0]) };
+  };
+  try {
+    for (const [agent, a] of Object.entries(AGENTS)) {
+      for (const [how, erase] of [["one", one], ["batch", batch]]) {
+        const ask = async (prints, id, launched = OLD, more = {}) => {
+          const argv = [...a.argv, ...(launched ? [...a.resume, launched] : [])], erased = [];
+          const t = tab({ agent, argv, address: "box/t1", above: [`% ${argv.join(" ")}`], prints });
+          const runner = { ...t.runner, ...more, hcExec: async (args) => {
+            if (args[0] !== "exec") return t.runner.hcExec(args);
+            if (args.includes("purge")) erased.push(...JSON.parse(args.at(-1)).items.map((x) => x.id));
+            return { code: 0, stdout: JSON.stringify({ running: [], failed: [] }), stderr: "" };
+          } };
+          const go = (named) => erase({ dataDir: dir, homeDir: dir, runner, killFn: t.killFn, payload: { address: "box/t1", machine: "box", agent, id: named, timings: TIMINGS } });
+          return { r: await go(id), erased, go };
+        };
+        const told = `${agent}, ${how}`;
+        const same = await ask(a.exit(OLD), OLD);
+        assert.deepEqual([same.r.ok, same.erased], [true, [OLD]], told);
+
+        // After /clear the lists still name the conversation the agent was started with.
+        const other = await ask(a.exit(NOW), OLD);
+        assert.deepEqual([other.r.ok, other.erased, other.r.now?.id], [false, [], NOW], told);
+        assert.equal((await other.go(NOW)).ok, true, "asked for by its own name, it is erased");
+        assert.deepEqual(other.erased, [NOW], told);
+
+        const unasked = await ask(a.exit(OLD), OLD, OLD, { hcGet: async () => null });
+        assert.deepEqual([unasked.r.ok, unasked.erased], [false, []], `${told}: it may still be running`);
+        const unnamed = await ask(a.exit(NOW), "");
+        assert.deepEqual([unnamed.r.ok, unnamed.erased], [true, [NOW]], told);
+        for (const id of [OLD, ""]) {
+          const silent = await ask([], id);
+          assert.deepEqual([silent.r.ok, silent.erased], [false, []], `${told}: nothing is said, nothing is erased`);
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
