@@ -34,6 +34,7 @@ import { cleanWorkbenchMetadataForSession, isSafeSessionId, purgeLocalSession, r
 import {
   buildSafeEnv, makeHcRunner, readJsonSafe, runSendBatchAction, terminateAgentTerminal, writeJsonAtomic,
 } from "./session-suspend.mjs";
+import { withFileLock } from "./state-file.mjs";
 
 const STATE_VERSION = 1;
 const KEEP_HOME_MS = 90 * 24 * 3600 * 1000;
@@ -65,15 +66,17 @@ function removeSuspendedEntry(dataDir, { machine = "", agent = "", id = "" }) {
   if (!normAgent || !sid) return false;
   const file = suspendedPath(dataDir);
   if (!fs.existsSync(file)) return false;
-  const raw = readJsonSafe(file, null);
-  const snap = raw?.byMachine?.[m];
-  if (!snap || !Array.isArray(snap.entries)) return false;
-  const nextEntries = snap.entries.filter((e) => !(String(e?.sessionId || "") === sid && String(e?.agent || "").toLowerCase() === normAgent));
-  if (nextEntries.length === snap.entries.length) return false;
-  if (nextEntries.length) snap.entries = nextEntries;
-  else delete raw.byMachine[m];
-  writeJsonAtomic(file, raw);
-  return true;
+  return withFileLock(file, () => {
+    const raw = readJsonSafe(file, null);
+    const snap = raw?.byMachine?.[m];
+    if (!snap || !Array.isArray(snap.entries)) return false;
+    const nextEntries = snap.entries.filter((e) => !(String(e?.sessionId || "") === sid && String(e?.agent || "").toLowerCase() === normAgent));
+    if (nextEntries.length === snap.entries.length) return false;
+    if (nextEntries.length) snap.entries = nextEntries;
+    else delete raw.byMachine[m];
+    writeJsonAtomic(file, raw);
+    return true;
+  });
 }
 
 export function cleanState(raw) {
@@ -88,11 +91,13 @@ export function cleanState(raw) {
 // Read again right before writing: another run may have saved while this one waited on a terminal.
 function updateState(dataDir, change) {
   const file = statePath(dataDir);
-  const state = cleanState(readJsonSafe(file, null));
-  const before = JSON.stringify(state);
-  change(state);
-  if (JSON.stringify(state) !== before) writeJsonAtomic(file, state);
-  return state;
+  return withFileLock(file, () => {
+    const state = cleanState(readJsonSafe(file, null));
+    const before = JSON.stringify(state);
+    change(state);
+    if (JSON.stringify(state) !== before) writeJsonAtomic(file, state);
+    return state;
+  });
 }
 
 // A session the person started: not a subagent's, a scheduled run's, a helper prompt's, an empty or archived one.
@@ -1059,7 +1064,8 @@ async function main() {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((e) => {
-    process.stderr.write(`${e?.stack || e}\n`);
+    // The sidebar shows the last line.
+    process.stderr.write(`${e?.message ?? e}\n`);
     process.exit(1);
   });
 }

@@ -13,6 +13,7 @@ import {
   buildInPlaceReconnectCommand, canReconnectLiveTerminal, cleanSessionTitle,
   isLiveBackAtShell, isTerminalBusy, sessionItemKey,
 } from "./core.js";
+import { withFileLock } from "./state-file.mjs";
 
 const execFileAsync = promisify(execFile);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -347,7 +348,7 @@ export function cleanWorkbenchMetadataForSession(dataDir, { machine = "", agent,
 
   // 1. space-homes.json
   const homesPath = path.join(dataDir, "space-homes.json");
-  if (fs.existsSync(homesPath)) {
+  if (fs.existsSync(homesPath)) withFileLock(homesPath, () => {
     const sh = readJson(homesPath, null);
     if (sh && typeof sh === "object") {
       let changed = false;
@@ -359,7 +360,7 @@ export function cleanWorkbenchMetadataForSession(dataDir, { machine = "", agent,
       }
       if (changed) writeJsonAtomic(homesPath, sh);
     }
-  }
+  });
 
   // 2. space-origins.json
   const originsPath = path.join(dataDir, "space-origins.json");
@@ -374,7 +375,7 @@ export function cleanWorkbenchMetadataForSession(dataDir, { machine = "", agent,
   // 3. overrides.json (local only — remote overrides live on remote host)
   if (!machine) {
     const ovPath = path.join(dataDir, "overrides.json");
-    if (fs.existsSync(ovPath)) {
+    if (fs.existsSync(ovPath)) withFileLock(ovPath, () => {
       const ov = readJson(ovPath, null);
       if (ov && typeof ov === "object") {
         let changed = false;
@@ -386,12 +387,12 @@ export function cleanWorkbenchMetadataForSession(dataDir, { machine = "", agent,
         }
         if (changed) writeJsonAtomic(ovPath, ov);
       }
-    }
+    });
   }
 
   // 4. suspended.json
   const suspPath = path.join(dataDir, "suspended.json");
-  if (fs.existsSync(suspPath)) {
+  if (fs.existsSync(suspPath)) withFileLock(suspPath, () => {
     const ss = readJson(suspPath, null);
     const snap = ss?.byMachine?.[machine || ""];
     if (snap && Array.isArray(snap.entries)) {
@@ -402,7 +403,7 @@ export function cleanWorkbenchMetadataForSession(dataDir, { machine = "", agent,
         writeJsonAtomic(suspPath, ss);
       }
     }
-  }
+  });
 
   // 5. cache.json or cache-remote-<machine>.json + index-meta.json
   if (machine) {
@@ -766,41 +767,26 @@ export function trashedClaudeOrigin({ homeDir, id, directory, meta }) {
   return directory && fs.existsSync(projectDir) ? path.join(projectDir, `${id}.jsonl`) : "";
 }
 
-export async function applySessionOp({
-  overridesPath,
-  cachePath = "",
-  action,
-  payload = {},
-  homeDir = os.homedir(),
-} = {}) {
-  if (action === "reconnect") {
-    return reconnectLiveTerminal({ ...payload, homeDir });
-  }
-  const running = action === "running" || action === "delete" ? runningClaude(homeDir) : null;
-  if (action === "running") return { ok: true, action, running: [...running].map(([id, pid]) => ({ agent: "claude", id, pid })) };
-  const ov = readJson(overridesPath, { titles: {}, archived: {}, deleted: {}, pinned: {}, deletedMeta: {} });
+// What `action` changes in the records, and which files it moves to or from the trash. The CLIs' own stores are not
+// touched here but listed in `native`: a busy one can keep its caller waiting for seconds.
+function changeRecords(ov, { overridesPath, action, payload, items, homeDir, running, now, trashBase }) {
   ov.titles ??= {};
   ov.archived ??= {};
   ov.deleted ??= {};
   ov.pinned ??= {};
   ov.deletedMeta ??= {};
 
-  const items = Array.isArray(payload.items) ? payload.items : [];
-  const now = Date.now();
-  const trashBase = payload.trashDir || path.join(path.dirname(overridesPath), "trash");
   const trashBatchDir = path.join(trashBase, String(now));
-  const movedTrashFiles = [];
-  const failed = [];
-  let affected = 0;
-  let nativeSynced = false;
-  let nativeLiveApi = false;
+  const native = [];
+  const done = { affected: 0, movedTrashFiles: [], failed: [], nativeSynced: false, nativeLiveApi: false };
+  const sync = (...args) => native.push(async () => { if (await runSqliteWrite(...args) && action === "rename") done.nativeSynced = true; });
 
   for (const item of items) {
     if (!item?.id || !item?.agent) continue;
     const agent = String(item.agent).toLowerCase();
     const id = String(item.id);
     const key = sessionItemKey({ agent, id });
-    affected++;
+    done.affected++;
 
     if (action === "rename") {
       const nextTitle = cleanSessionTitle(payload.title || "", String(payload.title || "").trim());
@@ -812,36 +798,32 @@ export async function applySessionOp({
         if (fp) {
           try {
             fs.appendFileSync(fp, JSON.stringify({ type: "custom-title", customTitle: nextTitle, sessionId: id }) + "\n", "utf8");
-            nativeSynced = true;
+            done.nativeSynced = true;
           } catch {}
         }
       } else if (agent === "codex") {
-        const dbOk = await runSqliteWrite(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET name = ? WHERE id = ?", [nextTitle, id]);
-        const idxOk = appendCodexSessionIndex(homeDir, id, nextTitle);
-        if (dbOk || idxOk) nativeSynced = true;
+        sync(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET name = ? WHERE id = ?", [nextTitle, id]);
+        if (appendCodexSessionIndex(homeDir, id, nextTitle)) done.nativeSynced = true;
       } else if (agent === "antigravity") {
-        const pbOk = updateAgyAnnotationTitle(homeDir, id, nextTitle);
-        const dbOk = await runSqliteWrite(path.join(homeDir, ".gemini/antigravity-cli/conversation_summaries.db"), "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?", [nextTitle, id]);
-        const apiOk = await updateAgyLiveApi(id, nextTitle);
-        if (pbOk || dbOk || apiOk) nativeSynced = true;
-        if (apiOk) nativeLiveApi = true;
+        if (updateAgyAnnotationTitle(homeDir, id, nextTitle)) done.nativeSynced = true;
+        sync(path.join(homeDir, ".gemini/antigravity-cli/conversation_summaries.db"), "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?", [nextTitle, id]);
+        native.push(async () => { if (await updateAgyLiveApi(id, nextTitle)) done.nativeSynced = done.nativeLiveApi = true; });
       } else if (agent === "opencode") {
-        const dbOk = await runSqliteWrite(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET title = ? WHERE id = ?", [nextTitle, id]);
-        if (dbOk) nativeSynced = true;
+        sync(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET title = ? WHERE id = ?", [nextTitle, id]);
       }
     } else if (action === "archive") {
       ov.archived[key] = now;
       if (agent === "codex") {
-        await runSqliteWrite(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", [Math.floor(now / 1000), id]);
+        sync(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", [Math.floor(now / 1000), id]);
       } else if (agent === "opencode") {
-        await runSqliteWrite(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET time_archived = ? WHERE id = ?", [now, id]);
+        sync(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET time_archived = ? WHERE id = ?", [now, id]);
       }
     } else if (action === "unarchive") {
       delete ov.archived[key];
       if (agent === "codex") {
-        await runSqliteWrite(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET archived = 0, archived_at = NULL WHERE id = ?", [id]);
+        sync(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET archived = 0, archived_at = NULL WHERE id = ?", [id]);
       } else if (agent === "opencode") {
-        await runSqliteWrite(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", [id]);
+        sync(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", [id]);
       }
     } else if (action === "pin") {
       ov.pinned[key] = true;
@@ -850,7 +832,7 @@ export async function applySessionOp({
     } else if (action === "delete") {
       // Deleted twice, for example from two windows: the first one noted what restore needs.
       if (ov.deleted[key]) continue;
-      if (agent === "claude" && running.has(id)) { failed.push({ agent, id }); continue; }
+      if (agent === "claude" && running.has(id)) { done.failed.push({ agent, id }); continue; }
       const file = agent === "claude" ? findClaudeJsonl(homeDir, id) : null;
       ov.deletedMeta[key] = {
         archived: ov.archived[key] ?? (item.archived ? now : null),
@@ -868,12 +850,12 @@ export async function applySessionOp({
         writeJsonAtomic(overridesPath, ov);
         for (const from of [file, file.slice(0, -6)]) {
           const to = path.join(trashBatchDir, path.basename(from));
-          if (moveFile(from, to)) movedTrashFiles.push({ from, to });
+          if (moveFile(from, to)) done.movedTrashFiles.push({ from, to });
         }
       } else if (agent === "codex") {
-        await runSqliteWrite(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", [Math.floor(now / 1000), id]);
+        sync(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", [Math.floor(now / 1000), id]);
       } else if (agent === "opencode") {
-        await runSqliteWrite(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET time_archived = ? WHERE id = ?", [now, id]);
+        sync(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET time_archived = ? WHERE id = ?", [now, id]);
       }
       // Antigravity: soft-delete via ov.deleted[key] only (never hard-DELETE SQLite row so Undo restore is 100% lossless!)
     } else if (action === "restore") {
@@ -887,7 +869,7 @@ export async function applySessionOp({
           moveFile(to, from);
         }
         if (fs.existsSync(to) || !findClaudeJsonl(homeDir, id)) {
-          failed.push({ agent, id });
+          done.failed.push({ agent, id });
           continue;
         }
       }
@@ -900,12 +882,32 @@ export async function applySessionOp({
       }
       const wasArchived = Boolean(prevMeta?.archived);
       if (agent === "codex" && !wasArchived) {
-        await runSqliteWrite(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET archived = 0, archived_at = NULL WHERE id = ?", [id]);
+        sync(path.join(homeDir, ".codex/state_5.sqlite"), "UPDATE threads SET archived = 0, archived_at = NULL WHERE id = ?", [id]);
       } else if (agent === "opencode" && !wasArchived) {
-        await runSqliteWrite(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", [id]);
+        sync(path.join(homeDir, ".local/share/opencode/opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", [id]);
       }
     }
   }
+  writeJsonAtomic(overridesPath, ov);
+  return { native, done };
+}
+
+export async function applySessionOp({
+  overridesPath,
+  cachePath = "",
+  action,
+  payload = {},
+  homeDir = os.homedir(),
+} = {}) {
+  if (action === "reconnect") {
+    return reconnectLiveTerminal({ ...payload, homeDir });
+  }
+  const running = action === "running" || action === "delete" ? runningClaude(homeDir) : null;
+  if (action === "running") return { ok: true, action, running: [...running].map(([id, pid]) => ({ agent: "claude", id, pid })) };
+
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const now = Date.now();
+  const trashBase = payload.trashDir || path.join(path.dirname(overridesPath), "trash");
 
   if (action === "prune") {
     const pruned = pruneTrashDir(trashBase, { now });
@@ -921,7 +923,10 @@ export async function applySessionOp({
     return { ok: purged.every((r) => r.ok), action: "purge", affected: purged.length, results: purged };
   }
 
-  writeJsonAtomic(overridesPath, ov);
+  const { native, done } = withFileLock(overridesPath, () => (
+    changeRecords(readJson(overridesPath, {}), { overridesPath, action, payload, items, homeDir, running, now, trashBase })
+  ));
+  for (const write of native) await write();
   if (action === "delete") {
     try { pruneTrashDir(trashBase, { now }); } catch {}
   }
@@ -947,7 +952,7 @@ export async function applySessionOp({
     }
   }
 
-  return { ok: true, action, affected, movedTrashFiles, failed, nativeSynced, nativeLiveApi };
+  return { ok: true, action, ...done };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -955,6 +960,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (!overridesPath || !action) process.exit(2);
   let payload = {};
   try { payload = jsonPayload ? JSON.parse(jsonPayload) : {}; } catch {}
-  const res = await applySessionOp({ overridesPath, cachePath, action, payload });
-  console.log(JSON.stringify(res));
+  try {
+    console.log(JSON.stringify(await applySessionOp({ overridesPath, cachePath, action, payload })));
+  } catch (e) {
+    // The panel shows the last line.
+    console.error(String(e?.message ?? e));
+    process.exitCode = 1;
+  }
 }

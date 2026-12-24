@@ -33,6 +33,7 @@ import {
   shellJoin,
   SKIP_PERMISSIONS,
 } from "./core.js";
+import { withFileLock } from "./state-file.mjs";
 
 const execFileAsync = promisify(execFile);
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
@@ -725,9 +726,10 @@ export async function runSuspendAction({
     }
   }
 
-  const store = normalizeSuspendStore(readJsonSafe(suspendedPath, null));
-  let snapshot = null;
-  if (suspendedEntries.length > 0) {
+  let store = null, snapshot = null;
+  withFileLock(suspendedPath, () => {
+    store = normalizeSuspendStore(readJsonSafe(suspendedPath, null));
+    if (!suspendedEntries.length) return;
     snapshot = {
       machine,
       suspendedAt: Date.now(),
@@ -739,7 +741,8 @@ export async function runSuspendAction({
     };
     store.byMachine[machine] = snapshot;
     writeJsonAtomic(suspendedPath, store);
-  } else if (store.byMachine[machine] && candidates.length > 0 && failedExit.length === 0) {
+  });
+  if (!snapshot && store.byMachine[machine] && candidates.length > 0 && failedExit.length === 0) {
     // Only clear if there wasn't already a saved snapshot or preserve existing? Never overwrite existing snapshot with empty!
     snapshot = store.byMachine[machine] || null;
   }
@@ -817,15 +820,17 @@ export async function runSendBatchAction({
 
 export function runSaveStateAction({ suspendedPath, payload = {} } = {}) {
   const machine = normalizeMachine(payload.machine);
-  const store = normalizeSuspendStore(readJsonSafe(suspendedPath, null));
-  if (payload.snapshot && Array.isArray(payload.snapshot.entries) && payload.snapshot.entries.length > 0) {
-    store.byMachine[machine] = { ...payload.snapshot, machine };
-  } else {
-    delete store.byMachine[machine];
-  }
-  const clean = normalizeSuspendStore(store);
-  writeJsonAtomic(suspendedPath, clean);
-  return { ok: true, machine, store: clean };
+  return withFileLock(suspendedPath, () => {
+    const store = normalizeSuspendStore(readJsonSafe(suspendedPath, null));
+    if (payload.snapshot && Array.isArray(payload.snapshot.entries) && payload.snapshot.entries.length > 0) {
+      store.byMachine[machine] = { ...payload.snapshot, machine };
+    } else {
+      delete store.byMachine[machine];
+    }
+    const clean = normalizeSuspendStore(store);
+    writeJsonAtomic(suspendedPath, clean);
+    return { ok: true, machine, store: clean };
+  });
 }
 
 async function main() {
@@ -858,7 +863,8 @@ async function main() {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((e) => {
-    process.stderr.write(String(e?.stack || e) + "\n");
+    // The panel shows the last line.
+    process.stderr.write(String(e?.message ?? e) + "\n");
     process.exit(1);
   });
 }

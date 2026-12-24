@@ -6,6 +6,7 @@ Supports:
   python3 remote-agent.py op <action> <jsonPayload>
 """
 import calendar
+import contextlib
 import datetime
 import glob
 import json
@@ -152,6 +153,21 @@ def write_json_atomic(path_str, obj):
         json.dump(obj, f, ensure_ascii=False, indent=2)
         f.write("\n")
     os.replace(tmp, path_str)
+
+
+@contextlib.contextmanager
+def file_lock(path_str):
+    """Nobody else changes the file meanwhile. See withFileLock in state-file.mjs."""
+    os.makedirs(os.path.dirname(path_str), exist_ok=True)
+    conn = sqlite3.connect(path_str + ".lock", timeout=5, isolation_level=None)
+    try:
+        try:
+            conn.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as e:
+            sys.exit("另一个会话操作还没结束，请稍后再试（%s）" % e)
+        yield
+    finally:
+        conn.close()
 
 
 def read_bounded_text(fp):
@@ -1230,15 +1246,8 @@ def purge_session_on_host(home_dir, ag, sid, source_path=""):
     return removed, db_rows
 
 
-def cmd_op(action, json_str):
-    home_dir = get_home()
-    running = running_claude(home_dir) if action in ("running", "delete") else {}
-    if action == "running":
-        print(json.dumps({"ok": True, "action": action, "running": [{"agent": "claude", "id": k, "pid": v} for k, v in running.items()]}))
-        return
-    payload = json.loads(json_str or "{}")
-    ov_path = get_overrides_path(home_dir)
-    ov = read_json(ov_path, {"titles": {}, "archived": {}, "deleted": {}, "pinned": {}, "deletedMeta": {}})
+def change_records(ov, ov_path, home_dir, action, payload, running):
+    """What the action changes in the records and in the trash, under the lock. See changeRecords in session-ops.mjs."""
     for field in ("titles", "archived", "deleted", "pinned", "deletedMeta"):
         if not isinstance(ov.get(field), dict):
             ov[field] = {}
@@ -1247,17 +1256,22 @@ def cmd_op(action, json_str):
     trash_base = os.path.join(get_data_dir(home_dir), "trash")
     moved = []
     failed = []
-    removed_files = []
-    removed_db_rows = 0
-    affected = 0
-    native_synced = False
+    native = []
+    done = {"affected": 0, "movedTrashFiles": moved, "failed": failed, "nativeSynced": False, "nativeLiveApi": False}
+
+    def sync(*args):
+        def write():
+            if run_sqlite_write(*args) and action == "rename":
+                done["nativeSynced"] = True
+        native.append(write)
+
     for it in items:
         if not isinstance(it, dict) or not it.get("id") or not it.get("agent"):
             continue
         ag = str(it["agent"]).lower()
         sid = str(it["id"])
         key = "%s:%s" % (ag, sid)
-        affected += 1
+        done["affected"] += 1
         if action == "rename":
             nt = clean_title(payload.get("title") or "", str(payload.get("title") or "").strip())
             if nt:
@@ -1265,47 +1279,42 @@ def cmd_op(action, json_str):
             else:
                 ov["titles"].pop(key, None)
             if ag == "opencode":
-                if run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET title = ? WHERE id = ?", (nt, sid)):
-                    native_synced = True
+                sync(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET title = ? WHERE id = ?", (nt, sid))
             elif ag == "codex":
-                ok1 = run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET name = ? WHERE id = ?", (nt, sid))
-                ok2 = False
+                sync(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET name = ? WHERE id = ?", (nt, sid))
                 try:
                     idx_p = os.path.join(home_dir, ".codex", "session_index.jsonl")
                     os.makedirs(os.path.dirname(idx_p), exist_ok=True)
                     with open(idx_p, "a", encoding="utf-8") as f:
                         f.write(json.dumps({"id": sid, "thread_name": nt, "updated_at": to_iso(now)}, ensure_ascii=False) + "\n")
-                    ok2 = True
+                    done["nativeSynced"] = True
                 except Exception:
                     pass
-                if ok1 or ok2:
-                    native_synced = True
             elif ag == "claude":
                 matches = glob.glob(os.path.join(home_dir, ".claude", "projects", "*", sid + ".jsonl"))
                 if matches:
                     try:
                         with open(matches[0], "a", encoding="utf-8") as f:
                             f.write(json.dumps({"type": "custom-title", "customTitle": nt, "sessionId": sid}, ensure_ascii=False) + "\n")
-                        native_synced = True
+                        done["nativeSynced"] = True
                     except Exception:
                         pass
             elif ag == "antigravity":
-                ok1 = update_agy_pbtxt(home_dir, sid, nt)
-                ok2 = run_sqlite_write(os.path.join(home_dir, ".gemini", "antigravity-cli", "conversation_summaries.db"), "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?", (nt, sid))
-                if ok1 or ok2:
-                    native_synced = True
+                if update_agy_pbtxt(home_dir, sid, nt):
+                    done["nativeSynced"] = True
+                sync(os.path.join(home_dir, ".gemini", "antigravity-cli", "conversation_summaries.db"), "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?", (nt, sid))
         elif action == "archive":
             ov["archived"][key] = now
             if ag == "codex":
-                run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", (now // 1000, sid))
+                sync(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", (now // 1000, sid))
             elif ag == "opencode":
-                run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = ? WHERE id = ?", (now, sid))
+                sync(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = ? WHERE id = ?", (now, sid))
         elif action == "unarchive":
             ov["archived"].pop(key, None)
             if ag == "codex":
-                run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 0, archived_at = NULL WHERE id = ?", (sid,))
+                sync(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 0, archived_at = NULL WHERE id = ?", (sid,))
             elif ag == "opencode":
-                run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", (sid,))
+                sync(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", (sid,))
         elif action == "pin":
             ov["pinned"][key] = True
         elif action == "unpin":
@@ -1313,10 +1322,6 @@ def cmd_op(action, json_str):
         elif action == "purge":
             for field in ("titles", "archived", "deleted", "pinned", "deletedMeta"):
                 ov[field].pop(key, None)
-            rf, rd = purge_session_on_host(home_dir, ag, sid, str(it.get("source_path") or ""))
-            removed_files.extend(rf)
-            removed_db_rows += rd
-            native_synced = True
         elif action == "delete":
             # Deleted twice, for example from two windows: the first one noted what restore needs.
             if ov["deleted"].get(key):
@@ -1346,9 +1351,9 @@ def cmd_op(action, json_str):
                 except Exception:
                     pass
             elif ag == "codex":
-                run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", (now // 1000, sid))
+                sync(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 1, archived_at = ? WHERE id = ?", (now // 1000, sid))
             elif ag == "opencode":
-                run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = ? WHERE id = ?", (now, sid))
+                sync(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = ? WHERE id = ?", (now, sid))
         elif action == "restore":
             if ag == "claude":
                 dst = trashed_claude_origin(home_dir, sid, it.get("directory"), ov["deletedMeta"].get(key) or {})
@@ -1372,21 +1377,34 @@ def cmd_op(action, json_str):
                 ov["pinned"][key] = prev["pinned"]
             if not prev.get("archived"):
                 if ag == "codex":
-                    run_sqlite_write(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 0, archived_at = NULL WHERE id = ?", (sid,))
+                    sync(os.path.join(home_dir, ".codex", "state_5.sqlite"), "UPDATE threads SET archived = 0, archived_at = NULL WHERE id = ?", (sid,))
                 elif ag == "opencode":
-                    run_sqlite_write(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", (sid,))
+                    sync(os.path.join(home_dir, ".local", "share", "opencode", "opencode.db"), "UPDATE session_v2 SET time_archived = NULL WHERE id = ?", (sid,))
     write_json_atomic(ov_path, ov)
-    print(json.dumps({
-        "ok": True,
-        "action": action,
-        "affected": affected,
-        "movedTrashFiles": moved,
-        "failed": failed,
-        "removedFiles": removed_files,
-        "removedDbRows": removed_db_rows,
-        "nativeSynced": native_synced,
-        "nativeLiveApi": False,
-    }, ensure_ascii=False))
+    return native, done
+
+
+def cmd_op(action, json_str):
+    home_dir = get_home()
+    running = running_claude(home_dir) if action in ("running", "delete") else {}
+    if action == "running":
+        print(json.dumps({"ok": True, "action": action, "running": [{"agent": "claude", "id": k, "pid": v} for k, v in running.items()]}))
+        return
+    payload = json.loads(json_str or "{}")
+    ov_path = get_overrides_path(home_dir)
+    removed_files = []
+    removed_db_rows = 0
+    if action == "purge":
+        for it in payload.get("items") or []:
+            if isinstance(it, dict) and it.get("id") and it.get("agent"):
+                rf, rd = purge_session_on_host(home_dir, str(it["agent"]).lower(), str(it["id"]), str(it.get("source_path") or ""))
+                removed_files.extend(rf)
+                removed_db_rows += rd
+    with file_lock(ov_path):
+        native, done = change_records(read_json(ov_path, {}), ov_path, home_dir, action, payload, running)
+    for write in native:
+        write()
+    print(json.dumps(dict(done, ok=True, action=action, removedFiles=removed_files, removedDbRows=removed_db_rows), ensure_ascii=False))
 
 
 def main():
