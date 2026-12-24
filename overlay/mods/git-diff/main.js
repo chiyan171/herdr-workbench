@@ -100,8 +100,10 @@ const sourceKey = review.sourceKey;
 // Shared file-row mapper (eliminates 3x duplication across local & remote 1-RTT paths).
 function mapDiffFiles(namesText, statsText) {
   const counts = diff.parseNumstat(statsText ?? "");
-  return diff.parseNameStatus(namesText ?? "")
-    .filter((f) => counts[f.path] || f.mark === "U")
+  const files = diff.parseNameStatus(namesText ?? "");
+  // Git names a file in conflict twice: as that, and as changed.
+  const conflicts = new Set(files.filter((f) => f.mark === "U").map((f) => f.path));
+  return files.filter((f) => f.mark === "U" || (counts[f.path] && !conflicts.has(f.path)))
     .map((f) => ({ ...f, mark: f.mark === "U" ? "!" : f.mark, ...(counts[f.path] ?? {}) }));
 }
 
@@ -323,6 +325,7 @@ printf '\\n%s:END\\n' "$B"`;
       head = { branch: branch.code === 0 ? branch.stdout.trim().replace(/^refs\/heads\//, "") : null,
         refs: [["HEAD", tip.code === 0 ? tip.stdout.trim() : null]] };
       for (const path of fresh.stdout.split("\0").filter(Boolean)) unstaged.files.push({ path, mark: "U" });
+      staged.files = staged.files.filter((f) => f.mark !== "!"); // in conflict: it is not staged, and stands below
       if (!staged.files.length) unstaged.label = "Changes";
       groups = [staged, unstaged];
     } else if (s.kind === "branch" || s.kind === "pr") {
@@ -482,7 +485,11 @@ printf '\\n%s:END\\n' "$B"`;
     const sum = diff.changes(all ?? parsed), text = diff.hash(raw ?? "");
     // A file marked as viewed that changed since is to be looked at again.
     const key = this.key(f), seen = this.viewed[key];
-    if (seen && s.kind === "work" && seen.h !== sum) { delete this.viewed[key]; this.keep(); }
+    if (seen && s.kind === "work" && seen.h !== sum) {
+      // One marked in the list, before its text was read, is kept with the text it has now.
+      if (seen.h) delete this.viewed[key]; else seen.h = sum;
+      this.keep();
+    }
     const state = JSON.stringify(expect);
     if (this.doc && !fresh && this.doc.text === text && this.doc.whole === whole && this.doc.noSpace === noSpace && this.doc.state === state) return;
     const hunks = parsed.hunks ?? [];
@@ -553,7 +560,7 @@ printf '\\n%s:END\\n' "$B"`;
     else if (now !== state) setShared(key, now);
     // The review dialog shows what was read, too.
     this.readAt = Date.now();
-    setShared(READ_AGAIN, { id: prId(req.source), at: this.readAt, tip: range.tip });
+    setShared(READ_AGAIN, { id: prId(req.source), at: this.readAt, tip: range.tip, fork: range.fork });
   }
 
   // The dialog changed something on the server and read the pull request again.
@@ -564,7 +571,12 @@ printf '\\n%s:END\\n' "$B"`;
     cx.spawn(async (cx) => {
       await cx.sleep(0);
       const pull = await savedReview(appHome(), req.source);
-      if (pull && this.pull && this.req === req) { this.pull = this.withMarks(pull); cx.notify(); }
+      if (!pull || !this.pull || this.req !== req) return;
+      this.pull = this.withMarks(pull);
+      // A review of this version was sent: it is marked as seen. What shows stays.
+      const { tip, fork } = this.range, seen = shared(this.reviewKey)?.checkpoint;
+      if (seen?.tip === tip && seen.fork === fork) this.range = { ...this.range, checkpoint: seen, notice: review.SEEN };
+      cx.notify();
     });
   }
 
@@ -621,7 +633,7 @@ printf '\\n%s:END\\n' "$B"`;
   openReview(at = {}) {
     if (!this.pull) return;
     const { root, on, source } = this.req;
-    openOverlay({ mod: "git-panel", kind: "dialog", width: 780, height: 640, props: { prReview: { pr: source, tip: this.range.tip, root, on, tab: this.tab, shown: this.cur?.path ?? null, ...at } } });
+    openOverlay({ mod: "git-panel", kind: "dialog", width: 780, height: 640, props: { prReview: { pr: source, tip: this.range.tip, fork: this.range.fork, root, on, tab: this.tab, shown: this.cur?.path ?? null, ...at } } });
   }
 
   // To a line of a file, when the review asks for it.
@@ -1540,9 +1552,8 @@ printf '\\n%s:END\\n' "$B"`;
     if (this.picker) return this.picker.render(cx);
     if (this.notes) return this.notes.render(cx);
     // shared() gives another copy each time: the same one stays until something in it changed.
-    const state = this.reviewKey ? shared(this.reviewKey) : null, text = JSON.stringify(state);
-    if (text !== this.reviewText) { this.reviewText = text; this.reviewState = state; }
-    this.notesState = this.notesKey ? shared(this.notesKey) : null;
+    const state = this.notesKey ? shared(this.notesKey) : null, text = this.notesKey + JSON.stringify(state);
+    if (text !== this.reviewText) { this.reviewText = text; this.notesState = state; this.reviewState = this.reviewKey && state; }
     const rawNotes = this.notesState?.notes ?? null;
     if (this._notesRef !== rawNotes) {
       this._notesRef = rawNotes;

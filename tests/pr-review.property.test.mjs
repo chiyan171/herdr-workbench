@@ -144,6 +144,14 @@ for (const provider of ["github", "gitlab"]) {
     d.render(cx); await settle();
     assert.match(says(d), /讨论 \(3 未解决\)/);
     assert.ok(rowsOf(d).some((r) => r.part === "body" && r.say === "an added line"));
+    // What was reviewed is seen: the next time only what came after it shows.
+    assert.equal(find(d, "gd-checkpoint"), undefined);
+    assert.match(says(d), /这一版已标记看过/);
+    w.write("a.txt", w.many(60).toSpliced(29, 2, "thirty", "extra", "thirty one", "after the review")); w.commit("more");
+    if (provider === "gitlab") { w.state.base = w.git(w.work, "merge-base", "main", "feat"); w.save(); }
+    await show(d, w);
+    assert.match(says(d), /只看新提交/);
+    assert.deepEqual(rowsOf(d).filter((r) => r.kind === "+").map((r) => r.text), ["after the review"]);
   });
 
   test(`${provider}: a reply that got lost does not send a review twice`, posix, async () => {
