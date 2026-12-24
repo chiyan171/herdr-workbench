@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **Shell 启动慢时挂起不再误报失败**: Suspend no longer reports agents as failed when the shell starts slowly.
 - **挂起中断后仍能恢复**: Agents stopped by a suspend that was cut short can be resumed.
 - **彻底删除不再假装成功**: `彻底删除` says so when something could not be deleted, and the session stays listed.
 - **会话记录损坏时会提示**: A damaged session record file is kept and reported instead of being replaced by an empty one.

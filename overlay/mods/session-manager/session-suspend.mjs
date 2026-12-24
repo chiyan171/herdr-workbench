@@ -167,8 +167,8 @@ export async function terminateAgentTerminal(
     fastKillWait: timings.fastKillWait ?? (isRemote ? 800 : 300),
     settleWait: timings.settleWait ?? (isRemote ? 100 : 30),
     // Both local and remote shells may source `.zshrc`/`.bashrc` after `exec $SHELL -li` (often 1-2.5s);
-    // adaptive settle waits cover ~3s total while confirming already-settled shells in 30ms local / 100ms remote.
-    settleMaxAttempts: timings.settleMaxAttempts ?? 14,
+    // adaptive settle waits cover ~10s total while confirming already-settled shells in 30ms local / 100ms remote.
+    settleMaxAttempts: timings.settleMaxAttempts ?? 40,
   };
 
   // Tolerate a single transient SSH jitter (`hcGet === null`) on remote machines.
@@ -561,10 +561,15 @@ export async function terminateAgentTerminal(
   // Final settle & screen capture for Tier 3 resume ID extraction.
   // Remote Herdr SSH tabs wrap agents with `sh -c '... "$@"; exec "$0" -li'`, so after the agent exits,
   // `exec /bin/zsh -li` needs time to run `.zprofile`/`.zshrc` before `isConfirmedShell(info)` stabilizes.
+  // Until then the programs that a start-up file runs are in the foreground: neither the agent nor a shell.
+  if (!exited && shellWrapped && info?.state === "live" && !sameProcess(info)) {
+    exited = true;
+    method = "left-foreground";
+  }
   let screen = preExitScreen;
   if (exited && info?.state === "live") {
     const settleSteps = isRemote ? [100, 150, 220, 250] : [30, 60, 100, 180, 250];
-    const maxSettle = Math.max(4, Number(t.settleMaxAttempts) || 14);
+    const maxSettle = Math.max(4, Number(t.settleMaxAttempts) || 40);
     for (let i = 0; i < maxSettle; i++) {
       const waitMs = explicitSettleWait ? t.settleWait : settleSteps[Math.min(i, settleSteps.length - 1)];
       await sleep(waitMs);

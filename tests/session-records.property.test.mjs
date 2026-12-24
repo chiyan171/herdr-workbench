@@ -1,4 +1,4 @@
-// SR1-SR9: the session list, the trash and the resume queue stay true when two actions run at once, when a program dies
+// SR1-SR10: the session list, the trash and the resume queue stay true when two actions run at once, when a program dies
 // half way, when a record file is damaged and when a file can't be erased. Real worker processes on real files; the
 // assertions are what is listed next.
 import test, { after } from "node:test";
@@ -384,5 +384,25 @@ test("SR9: an agent opened again while the others are still being suspended does
     const res = await runSuspendAction({ suspendedPath: queue, payload: { candidates, timings: { settleWait: 1 } }, runner, allowSignals: false });
     assert.equal(res.suspendedCount, 2);
     assert.deepEqual(JSON.parse(fs.readFileSync(queue, "utf8")).byMachine[""].entries.map((e) => [e.address, e.prompt, e.pid]), [["t2", "~ %", undefined]]);
+  } finally { b.done(); }
+});
+
+test("SR10: a suspend waits for a shell whose start-up file runs programs, and touches none of those", posix, async () => {
+  const { runSuspendAction } = await import(pathToFileURL(path.join(SM, "session-suspend.mjs")).href);
+  const b = box(), queue = b.file("suspended.json");
+  try {
+    const term = (a, name, pid) => ({ address: a, id: a, state: "live", keep: true, pid: 1e9, argv: ["/bin/zsh", "-lic", "\"$@\"; exec \"$0\" -li"], status: name === "zsh" ? null : { app: "claude-code", state: "idle" }, foreground: { pid, name, argv: name === "zsh" ? ["/bin/zsh", "-li"] : [name] } });
+    // t1 is back at its shell after 25 looks. What t2 runs there never ends.
+    const live = { t1: term("t1", "claude", 2e9), t2: term("t2", "claude", 2e9) }, looks = {}, late = [];
+    const runner = {
+      hcGet: async (a) => { if (live[a].foreground.name === "sleep" && (looks[a] = (looks[a] ?? 0) + 1) === 25 && a === "t1") live[a] = term(a, "zsh", 1e9); return live[a]; },
+      hcExec: async ([cmd, a]) => { if (live[a]?.foreground.name === "sleep") late.push([cmd, a]); if (cmd === "keys") live[a] = term(a, "sleep", 2e9 + 1); return { code: 0, stdout: "", stderr: "" }; },
+      hcRead: async () => "~ %", hcKill: async (a) => { late.push(["kill", a]); return null; },
+    };
+    const candidates = ["t1", "t2"].map((a) => ({ address: a, agent: "claude", shellWrapped: true, fgPid: 2e9, fgName: "claude", fgArgv: ["claude", "--resume", `sess-${a}`] }));
+    const res = await runSuspendAction({ suspendedPath: queue, payload: { candidates, timings: { settleWait: 1, ctrlD1: 5, ctrlC1: 5, ctrlC2: 5 } }, runner, killFn: (pid) => late.push(["signal", pid]) });
+    assert.deepEqual([res.suspendedCount, res.failedExit.map((f) => f.address), late], [1, ["t2"], []]);
+    const [ready, unsure] = JSON.parse(fs.readFileSync(queue, "utf8")).byMachine[""].entries;
+    assert.deepEqual([ready.prompt, ready.pid, unsure.pid], ["~ %", undefined, 2e9]);
   } finally { b.done(); }
 });
