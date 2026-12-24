@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **文档预览跟着文件走**: A document preview shows changes, deletion and return within seconds, on the same page, zoom and sheet.
 - **hopback 打开的就是你选的会话**: In hopback, Enter and rename act on the session you meant while a search is still running.
 - **Shell 启动慢时挂起不再误报失败**: Suspend no longer reports agents as failed when the shell starts slowly.
 - **挂起中断后仍能恢复**: Agents stopped by a suspend that was cut short can be resumed.

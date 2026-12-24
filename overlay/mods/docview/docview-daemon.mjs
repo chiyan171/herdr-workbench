@@ -156,6 +156,8 @@ fi`;
 const extOf = (p) => { const b = path.basename(p), i = b.lastIndexOf("."); return i > 0 ? b.slice(i + 1).toLowerCase() : ""; };
 const keyOf = (p, st, on = "") => crypto.createHash("sha256").update(`${on || ""}\0${p}\0${st.size}\0${st.mtimeKey ?? Math.round(st.mtimeMs ?? 0)}\0${st.ino ?? 0}`).digest("hex").slice(0, 32);
 const exists = (p) => fs.existsSync(p);
+const notFound = () => Object.assign(new Error("File not found"), { code: "ENOENT" });
+const fileStat = async (p) => { const st = await fsp.stat(p); if (!st.isFile()) throw notFound(); return st; };
 
 const atomicWrite = async (dst, data) => {
   await fsp.mkdir(path.dirname(dst), { recursive: true });
@@ -803,7 +805,7 @@ async function fetchRemoteToCache(machine, remotePath, limit = REMOTE_LIMIT, { f
       const tag = parts[0];
       if (tag === "M" || tag === "D") {
         await exitPromise.catch(() => {});
-        throw new Error("File not found");
+        throw notFound();
       }
       if (tag === "L") {
         await exitPromise.catch(() => {});
@@ -1770,23 +1772,27 @@ const server = http.createServer(async (req, res) => {
         activeInteractive--;
       }
     }
+    // Is the file still the one `prevKey` names? If not: what to show now, an error too, under the key of what is there.
     if (req.method === "POST" && req.url === "/revalidate") {
       const body = await readJson(req);
-      if (typeof body.path !== "string" || !body.path || typeof body.on !== "string" || !body.on) {
-        return send(400, { error: "Missing path or on" });
+      if (typeof body.path !== "string" || !body.path) return send(400, { error: "Missing path" });
+      let local = body.path, key;
+      try {
+        if (typeof body.on === "string" && body.on) ({ local, key } = await fetchRemoteToCache(body.on, body.path, REMOTE_LIMIT, { fresh: true }));
+        else key = keyOf(body.path, await fileStat(body.path));
+      } catch (e) {
+        if (e?.code !== "ENOENT") throw e;
+        key = "gone";
       }
-      const prevKey = typeof body.prevKey === "string" ? body.prevKey : "";
-      const fetched = await fetchRemoteToCache(body.on, body.path, REMOTE_LIMIT, { fresh: true });
-      if (prevKey && fetched.key === prevKey) {
-        return send(200, { changed: false, key: fetched.key });
-      }
-      const result = await openDocument(fetched.local, {
-        sheetIdx: Number(body.sheetIdx) || 0,
-        page: Number(body.page) || 1,
-        keyOverride: fetched.key,
-        forcePages: Boolean(body.forcePages),
-      });
-      return send(200, { changed: true, key: fetched.key, result });
+      if (body.prevKey === key) return send(200, { changed: false, key });
+      const result = key === "gone" ? { state: "error", message: "文件已被删除或移走，放回原处后会自动显示" }
+        : await openDocument(local, {
+          sheetIdx: Number(body.sheetIdx) || 0,
+          page: Number(body.page) || 1,
+          keyOverride: key,
+          forcePages: Boolean(body.forcePages),
+        }).catch((e) => ({ state: "error", message: String(e?.message ?? e) }));
+      return send(200, { changed: true, key, result: { ...result, key } });
     }
     if (req.method === "POST" && req.url === "/page") {
       const body = await readJson(req);

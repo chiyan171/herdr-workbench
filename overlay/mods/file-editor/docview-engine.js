@@ -224,12 +224,14 @@ const isDaemonHandled = (ext) =>
   FAST_SHEETS.has(ext) || DELIMITED.has(ext) || LEGACY_SHEETS.has(ext) || IMAGES.has(ext) || ext === "pdf" || FAST_DOCS.has(ext) || LEGACY_OFFICE.has(ext);
 const FAST_TRY = new Set(["docx", "docm", "pptx", "pptm", "ppsx", "rtf", "doc", "dot", "dotx", "odt", "ppt", "odp", "hwp", "hwpx", "hml"]);
 
+// What to show when the file is not the one `prevKey` names any more, on this machine too (`on` null). Null: could not tell.
 export const revalidateRemote = (on, path, prevKey, page = 1, sheetIdx = 0, sleepFn = null) => {
-  if (!on || !path) return Promise.resolve(null);
+  if (!path) return Promise.resolve(null);
   const k = pKey(on, path), ep = docPreviewEpoch(on, path), seq = (revalSeq.get(k) || 0) + 1;
   revalSeq.set(k, seq);
-  return daemonPost("/revalidate", { on, path, prevKey: prevKey || "", page, sheetIdx }, { retry: false, sleepFn, timeoutMs: 25000 }).then((rv) => {
+  return daemonPost("/revalidate", { on: on ?? "", path, prevKey: prevKey || "", page, sheetIdx }, { sleepFn, timeoutMs: 120000 }).then((rv) => {
     if (docPreviewEpoch(on, path) !== ep || revalSeq.get(k) !== seq) return null;
+    if (rv?.result?.state === "error") previewCache.delete(k);
     const r = rv?.changed && rv.result?.state === "ready" ? { ...rv.result, _epoch: ep } : null;
     if (r) { if (r.kind === "pages" && r.pages > 0) rememberPage(r.key, r.page, r.pages, r.path, r.ext || "png", r.width, r.height); rememberPreview(on, path, r, ep); return { ...rv, result: r }; }
     return rv;

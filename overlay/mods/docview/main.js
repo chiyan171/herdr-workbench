@@ -3,7 +3,7 @@ import { View, div } from "gpui-kit";
 import { Editor, EditorState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import { appHome, checking, exec, focused, hc, layout, nextCommand, notify, panes, props, run as cmd, setShared, settings, shared, spaces, theme, watchFolder, window as app } from "herdr";
 import { resolveTargetMachine, shouldApplyExactUpgrade, shouldConsumeOpen } from "./core.js";
-import { address, baseName, cachedPageSync, docPreviewEpoch, extension, invalidateStat, isAbsolute, join, loadPreview, loadXlsxSheet, localCopy, openLocal, pageOf, pageText, pagesOf, saveToDownloads, statFile, thumbsOf } from "./engine.js";
+import { address, baseName, cachedPageSync, docPreviewEpoch, extension, invalidateStat, isAbsolute, join, loadPreview, loadXlsxSheet, localCopy, openLocal, pageOf, pageText, pagesOf, revalidateRemote, saveToDownloads, statFile, thumbsOf } from "./engine.js";
 import { SheetView } from "./sheetview.js";
 import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
@@ -78,6 +78,9 @@ export default class DocView extends View {
       await cx.sleep(350);
       if (seq !== this.reloadSeq || this.file !== file) return;
       invalidateStat(null, file.path);
+      const rv = await revalidateRemote(null, file.path, this.preview.key, this.targetPage(), this.preview.sheet, (ms) => cx.sleep(ms));
+      if (seq !== this.reloadSeq || this.file !== file || !rv?.changed) return;
+      if (rv.key === "gone") { this.preview = rv.result; this.fileStamp = null; cx.notify(); return; }
       const st = await statFile(null, file.path, { fresh: true }).catch(() => null);
       if (seq !== this.reloadSeq || this.file !== file || !st || st.dir) return;
       if (this.fileStamp?.size === st.size && this.fileStamp?.mtime === st.mtime) return;

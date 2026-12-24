@@ -31,7 +31,7 @@ Build fixtures with the group's helpers (they call no missing binaries): `node $
 ## Gotchas
 
 - When LibreOffice/poppler/ImageMagick are absent, only the fallback paths run; several formats then surface misleading "… not installed" errors for files that are actually corrupt or unsupported (see audit PREVIEW-6).
-- A local document changed on disk can stay stale for up to 5 minutes — the docview preview cache is keyed by path with a 300 s TTL and the editor does not re-read docview docs (PREVIEW-1/8). Use a fresh `up` per preview check.
+- A document in front is looked at every second (over SSH five times as long as one look takes, at most 5 s) and shows its change in place, but only while the window is `visible`: with the screen locked it is not, so nothing changes until the tab is opened again.
 - XLSX display values and >50000-row/>200-col truncation are unreliable without LibreOffice (PREVIEW-1/2/3).
 - Give `see` a short slice of a line; the OCR reads `;`/`()` as full-width and mangles accented letters.
 - The screen may be locked; preview opening works by `cmd-o`, but any button needs an unlocked screen.

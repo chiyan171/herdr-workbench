@@ -277,6 +277,7 @@ export default class FileEditor extends View {
   // app. Only the timer waits: a save, a request and a tab shown look by themselves.
   // `app` is Herdr's `window()`, null in a check.
   poll(cx) {
+    if (app()?.visible !== false) for (const side of this.sides) this.checkDocView(this.doc(side), cx);
     if (app()?.active === false) { this.away = true; return; }
     const now = Date.now();
     if (!this.away && now - (this.lookedAt ?? 0) < LOOK_EVERY) return;
@@ -1012,7 +1013,9 @@ export default class FileEditor extends View {
         cx.notify();
         return;
       }
+      const view = dv.preview?.kind === shown.kind ? dv.viewer.view : null;
       const ok = await dv.viewer.show({ path: shown.path, ext: shown.ext || "png", width: shown.width, height: shown.height }, cx, alive);
+      if (ok) dv.viewer.view = view;
       if (!ok || !alive() || (next._epoch != null && dvDocPreviewEpoch(d.on, d.path) !== next._epoch)) return;
       const handoffPage = shown.kind === "pages"
         ? Math.max(1, Math.min(shown.pages || 1, Number(this.docViewTargetPage(d) || wantPage || shown.page) || 1))
@@ -1034,13 +1037,13 @@ export default class FileEditor extends View {
       return;
     }
     if (next.state === "ready" && next.kind === "sheet") {
-      const liveSheet = Math.max(0, Math.min((next.sheets?.length ?? 1) - 1, Number(d.docSheet ?? wantSheet) || 0));
-      dv.preview = next;
-      d.docview = next;
-      dv.sheet.top();
-      if (liveSheet > 0 && liveSheet < (next.sheets?.length ?? 0)) {
-        this.selectDocViewSheet(d, liveSheet, cx);
-      }
+      const old = dv.preview?.kind === "sheet" ? dv.preview : null;
+      const same = next.sheets.findIndex((s) => s.name === old?.sheets[old.sheet]?.name);
+      const liveSheet = same >= 0 ? same : Math.max(0, Math.min(next.sheets.length - 1, Number(d.docSheet ?? wantSheet) || 0));
+      dv.preview = { ...next, sheet: liveSheet };
+      d.docview = dv.preview;
+      if (!old) dv.sheet.top();
+      if (liveSheet !== d.docSheet || !next.loaded?.[liveSheet]) this.selectDocViewSheet(d, liveSheet, cx);
       this.enforceLruBudget(cx);
       cx.notify();
       return;
@@ -1059,6 +1062,7 @@ export default class FileEditor extends View {
     dv.table = null;
     dv.preferFast = false;
     dv.status = null;
+    dv.checkAt = 0;
     d.error = null;
     if (fresh) {
       dvInvalidateStat(d.on, d.path);
@@ -1074,21 +1078,9 @@ export default class FileEditor extends View {
         dv.preview = hot;
         d.docview = hot;
         dv.sheet.top();
-        if (wantSheet > 0 && wantSheet < (hot.sheets?.length ?? 0) && hot.loaded?.[wantSheet]) {
-          dv.preview = { ...hot, sheet: wantSheet };
-          d.docview = dv.preview;
-        }
+        if (wantSheet !== hot.sheet) this.selectDocViewSheet(d, wantSheet, cx);
         cx.notify();
-        if (d.on && hot.key) {
-          cx.spawn(async (cx2) => {
-            const rv = await dvRevalidateRemote(d.on, d.path, hot.key, 1, Number(d.docSheet ?? wantSheet) || 0, (ms) => cx2.sleep(ms));
-            if (!rv?.changed || !alive()) return;
-            // Preserve hot preview if background revalidation did not produce a ready payload.
-            if (rv.result?.state === "ready") {
-              await this.applyEmbeddedDocViewUpdate(d, dv, rv.result, tok, 1, Number(d.docSheet ?? wantSheet) || 0, cx2, alive);
-            }
-          });
-        }
+        this.checkDocView(d, cx);
         return;
       }
       if (hot?.state === "ready" && (hot.kind === "pages" || hot.kind === "image")) {
@@ -1105,15 +1097,7 @@ export default class FileEditor extends View {
             this.prefetchDocViewNext(d, shown, tok, cx);
           }
           cx.notify();
-          if (d.on && shown.key) {
-            cx.spawn(async (cx2) => {
-              const rv = await dvRevalidateRemote(d.on, d.path, shown.key, this.docViewTargetPage(d) || wantPage, 0, (ms) => cx2.sleep(ms));
-              if (!rv?.changed || !alive()) return;
-              if (rv.result?.state === "ready") {
-                await this.applyEmbeddedDocViewUpdate(d, dv, rv.result, tok, this.docViewTargetPage(d) || wantPage, 0, cx2, alive);
-              }
-            });
-          }
+          this.checkDocView(d, cx);
           return;
         }
       }
@@ -1141,6 +1125,34 @@ export default class FileEditor extends View {
           }
           cx.notify();
         }
+      }
+    });
+  }
+
+  // Asks whether the file of a document is still the one shown, and puts what is there now in its place:
+  // the same page, sheet and scroll.
+  checkDocView(d, cx) {
+    const dv = d?.dv, from = Date.now();
+    if (!dv || dv.checking || dv.upgradingInFlight || dv.busy || from < (dv.checkAt ?? 0)) return;
+    if (!this.resolveOwnTab(Boolean(this._renderedOnce)).isHostTabActive) return;
+    const tok = dv.token, alive = () => !this.disposed && this.docs.includes(d) && !d.hibernated && d.dv === dv && dv.token === tok;
+    dv.checking = true;
+    cx.spawn(async (cx) => {
+      let rv;
+      try {
+        rv = await dvRevalidateRemote(d.on, d.path, dv.preview?.key, this.docViewTargetPage(d), d.docSheet, (ms) => cx.sleep(ms));
+        const before = dv.bad;
+        if (rv) dv.bad = rv.result?.state === "error" ? rv.key : null;
+        if (!rv?.changed || !alive()) return;
+        // Half written, or away for the moment of a save: it is said when the next look finds the same.
+        if (dv.bad && dv.bad !== before) return;
+        dv.preferFast = false; dv.fastBackup = dv.exactBackup = dv.table = null;
+        await this.applyEmbeddedDocViewUpdate(d, dv, rv.result, tok, d.docPage, d.docSheet, cx, alive);
+      } finally {
+        dv.checking = false;
+        // Here a look is one stat. Over a line, and on Windows, it can start a process: the slower that is, the less often.
+        const now = Date.now(), took = now - from;
+        dv.checkAt = now + Math.min(LOOK_EVERY, !rv ? LOOK_EVERY : rv.changed ? took : d.on || app()?.platform === "windows" ? 5 * took : 0);
       }
     });
   }
@@ -2790,7 +2802,10 @@ export default class FileEditor extends View {
       else notify({ title: "No link at the cursor", level: "info" });
       return;
     }
-    if (name === "refresh-preview" && d) return this.refreshPreview(d, cx, true);
+    if (name === "refresh-preview" && d) {
+      if (d.dv) d.dv.checkAt = 0;
+      return d.workspaceKind === "docview" ? this.checkDocView(d, cx) : this.refreshPreview(d, cx, true);
+    }
     if (name === "page-next" || name === "page-prev") return this.previewPage(d, name === "page-next" ? 1 : -1, cx);
     if (name === "find-next") return this.step(1);
     if (name === "find-prev") return this.step(-1);

@@ -1,0 +1,177 @@
+// A document preview shows what is in the file now: the real editor pane and the real docview daemon on real files.
+// The box is this machine through a fake `hc` that cuts output at 8 MB and still exits 0, as the real one does.
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
+import { registerHooks } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { after, afterEach, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
+
+const posix = { skip: process.platform === "win32" && "POSIX fake hc" };
+const mods = new URL("../overlay/mods/", import.meta.url);
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "docs-now-")));
+const root = `${tmp}/app/data/docview`, hc = `${tmp}/home/.local/bin/hc`, down = `${tmp}/line-is-down`;
+const W = globalThis.__docsNow = { app: `${tmp}/app`, home: `${tmp}/home`, window: { active: false, visible: true, platform: "macos" }, front: "t2", shared: {} };
+
+W.el = new Proxy(() => W.el, {
+  get: (_t, k) => (k === "then" || typeof k === "symbol" ? undefined : k === "when" ? (yes, then) => (yes ? then(W.el) : W.el) : W.el),
+  apply: () => W.el,
+});
+W.Text = class { static new() { return new W.Text(); } on() { return this; } value() { return ""; } selected_range() { return { start: 0, end: 0 }; } set_selected_range() {} focus() {} release() {} set_tab_size() {} set_soft_wrap() {} };
+W.exec = (cmd, args, { on } = {}) => new Promise((done) => execFile(on ? hc : cmd, on ? ["exec", "--on", on, "--", cmd, ...args] : args, (e, stdout, stderr) => done({ code: e ? 1 : 0, stdout, stderr })));
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const cx = {
+  notify() {}, focus_handle: () => W.el, sleep: (ms) => new Promise((done) => { setTimeout(done, ms).unref(); }),
+  timer: { every: () => W.el, after: (_ms, fn) => { setTimeout(() => fn(cx), 0); return W.el; } },
+  spawn: (fn) => { Promise.resolve().then(() => fn(cx)); },
+};
+const head = "const W = globalThis.__docsNow, no = () => null, none = () => [], el = W.el;";
+const kit = `${head}
+  export class View {}
+  export { el as div, el as svg, el as image, el as v_flex, el as h_flex, el as v_virtual_list, el as PathBuilder, el as Input, el as Textarea, el as Editor,
+    el as TextView, el as Checkbox, el as Scrollbar, el as VirtualListScrollHandle, el as ScrollHandle };
+  export const InputState = W.Text, TextareaState = W.Text, EditorState = W.Text;`;
+const herdr = `${head}
+  export const props = () => ({ workspace: "s1" }), exec = (...a) => W.exec(...a), run = no, shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
+  export const spaces = () => [{ id: "s1", active: true, folder: "/w", tabs: ["t1", "t2"].map((id) => ({ id, name: id === "t2" ? "Files" : "zsh", active: id === W.front })) }];
+  export const panes = () => [{ pane: "p1", tab: "t1", terminal: "x1", cwd: "/w" }, { pane: "p2", tab: "t2", mod: "file-editor" }], focused = () => ({ space: "s1", tab: W.front });
+  export const layout = () => ({}), settings = layout, keys = none, terminals = none, machines = none, theme = () => new Proxy({}, { get: () => "#808080" });
+  export const checking = () => false, home = () => W.home, appHome = () => W.app, window = () => W.window;
+  export const readTextFile = no, writeTextFile = no, nextCommand = () => new Promise(() => {}), watchFolder = nextCommand, openOverlay = no, closeOverlay = no, notify = no, hc = no;`;
+const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
+registerHooks({ resolve: (spec, ctx, next) => (spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : spec === "herdr" ? url(herdr) : next(spec, ctx)) });
+globalThis.localStorage = { length: 0, key: () => null, getItem: () => null, setItem() {}, removeItem() {} };
+const { default: FileEditor } = await import(new URL("file-editor/main.js", mods).href);
+
+let daemon;
+before(async () => {
+  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(path.dirname(hc), { recursive: true });
+  fs.symlinkSync(fileURLToPath(mods), `${tmp}/app/mods`, "junction");
+  fs.writeFileSync(hc, `#!/bin/sh
+echo x >> "${tmp}/calls"
+[ -e "${down}" ] && { echo "lost the line" >&2; exit 5; }
+while [ "$1" != "--" ]; do shift; done; shift
+"$@" | head -c 8388608
+`, { mode: 0o755 });
+  daemon = spawn(process.execPath, [fileURLToPath(new URL("docview/docview-daemon.mjs", mods)), `${root}/daemon.json`, root], { stdio: "ignore", env: { ...process.env, HOME: W.home, USERPROFILE: W.home, HERDR_HC_BIN: hc, DOCVIEW_NO_NATIVE: "1" } });
+  for (let i = 0; i < 200 && !fs.existsSync(`${root}/daemon.json`); i++) await sleep(50);
+});
+after(() => { daemon.kill("SIGTERM"); fs.rmSync(tmp, { recursive: true, force: true }); });
+
+function zip(files) {
+  const parts = [], list = []; let at = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const n = Buffer.from(name), raw = Buffer.from(text), h = Buffer.alloc(30), c = Buffer.alloc(46);
+    h.writeUInt32LE(0x04034b50, 0); h.writeUInt32LE(zlib.crc32(raw), 14); h.writeUInt32LE(raw.length, 18); h.writeUInt32LE(raw.length, 22); h.writeUInt16LE(n.length, 26);
+    c.writeUInt32LE(0x02014b50, 0); h.copy(c, 16, 14, 28); c.writeUInt32LE(at, 42);
+    parts.push(h, n, raw); list.push(c, n); at += 30 + n.length + raw.length;
+  }
+  const dir = Buffer.concat(list), end = Buffer.alloc(22), count = Object.keys(files).length;
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(count, 8); end.writeUInt16LE(count, 10); end.writeUInt32LE(dir.length, 12); end.writeUInt32LE(at, 16);
+  return Buffer.concat([...parts, dir, end]);
+}
+// A workbook: { sheet name: text of its cell A1 }.
+const book = (sheets) => zip({
+  "xl/workbook.xml": `<workbook xmlns:r="r"><sheets>${Object.keys(sheets).map((name, i) => `<sheet name="${name}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>`,
+  "xl/_rels/workbook.xml.rels": `<Relationships>${Object.keys(sheets).map((_, i) => `<Relationship Id="rId${i + 1}" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}</Relationships>`,
+  ...Object.fromEntries(Object.values(sheets).map((text, i) => [`xl/worksheets/sheet${i + 1}.xml`, `<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>${text}</t></is></c></row></sheetData></worksheet>`])),
+});
+
+const panes = [];
+afterEach(() => { for (const e of panes.splice(0)) e.close(); });
+async function open(file, on = null) {
+  W.front = "t2"; W.window.visible = true;
+  const e = new FileEditor();
+  panes.push(e);
+  e.init({}, cx); e.render(cx);
+  e.load({ path: file, on }, cx);
+  return { e, d: e.doc() };
+}
+const shown = (d) => { const p = d.dv?.preview; return p?.state === "error" ? p.message : p?.loaded?.[p.sheet]?.rows[0][0].text; };
+// Ticks as Herdr does, four times as fast, until the pane shows `want`.
+async function until(e, want, ms = 8000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) { e.poll(cx); if (want instanceof RegExp ? want.test(shown(e.doc()) ?? "") : shown(e.doc()) === want) return; }
+  assert.fail(`the preview shows ${JSON.stringify(shown(e.doc()))}, not ${want}`);
+}
+
+for (const on of [null, "box"]) {
+  const where = on ? "over SSH" : "here";
+  test(`DN1: a document changed, deleted and put back ${where} shows as it is now, on the same sheet and scroll`, on ? posix : {}, async () => {
+    const file = `${tmp}/${on ?? "here"}.xlsx`;
+    fs.writeFileSync(file, book({ One: "one", Two: "two" }));
+    const { e, d } = await open(file, on);
+    await until(e, "one");
+    e.selectDocViewSheet(d, 1, cx);
+    await until(e, "two");
+    let tops = 0;
+    d.dv.sheet.top = () => { tops++; };
+
+    fs.writeFileSync(file, book({ One: "one", Two: "two, new" }));
+    await until(e, "two, new");
+    fs.writeFileSync(`${file}.tmp`, book({ Zero: "zero", One: "one", Two: "two, saved by a rename" }));
+    fs.renameSync(`${file}.tmp`, file);
+    await until(e, "two, saved by a rename");
+    assert.equal(d.docSheet, 2, "the sheet is found by its name");
+    fs.writeFileSync(file, book({ Zero: "zero", One: "one", Two: "two, again" }));
+    tops = 0;
+    await until(e, "two, again");
+    assert.equal(tops, 0, "the place in the sheet stays");
+
+    fs.rmSync(file);
+    await until(e, /已被删除/);
+    fs.writeFileSync(file, book({ Zero: "zero", One: "one", Two: "back" }));
+    await until(e, "back");
+  });
+}
+
+test("DN2: a preview nobody can see does not look at its file, and one that is seen again does", async () => {
+  const file = `${tmp}/hidden.xlsx`;
+  fs.writeFileSync(file, book({ One: "old" }));
+  const { e } = await open(file);
+  await until(e, "old");
+  for (const hide of [() => { W.window.visible = false; }, () => { W.front = "t1"; }]) {
+    const was = shown(e.doc());
+    while (e.doc().dv.checking) await sleep(20);
+    hide();
+    fs.writeFileSync(file, book({ One: `${was}, more` }));
+    await assert.rejects(until(e, `${was}, more`, 1500), /the preview shows/);
+    W.window.visible = true; W.front = "t2";
+    await until(e, `${was}, more`);
+  }
+});
+
+test("DN3: a lost line keeps what is shown, and the change shows when it is back", posix, async () => {
+  const file = `${tmp}/line.xlsx`;
+  fs.writeFileSync(file, book({ One: "old" }));
+  const { e, d } = await open(file, "box");
+  await until(e, "old");
+  while (d.dv.checking) await sleep(20);
+  fs.writeFileSync(down, "");
+  fs.writeFileSync(file, book({ One: "new" }));
+  await assert.rejects(until(e, "new", 2000), /the preview shows "old"/);
+  fs.rmSync(down);
+  await until(e, "new", 12000);
+});
+
+test("DN4: a file away for the moment of a save does not flash an error, and one that is really broken says so", async () => {
+  const file = `${tmp}/away.xlsx`, broken = `${tmp}/broken.pdf`;
+  fs.writeFileSync(file, book({ One: "whole" }));
+  const { e, d } = await open(file);
+  await until(e, "whole");
+  while (d.dv.checking) await sleep(20);
+  fs.rmSync(file);
+  for (let i = 0; i < 100 && !d.dv.bad; i++) { e.poll(cx); await sleep(20); }
+  assert.ok(d.dv.bad, "the pane looked at the file");
+  assert.equal(shown(d), "whole");
+  fs.writeFileSync(file, book({ One: "next" }));
+  await until(e, "next");
+
+  fs.writeFileSync(broken, "not a PDF");
+  e.load({ path: broken, on: null }, cx);
+  await until(e, /./);
+  assert.equal(e.doc().dv.preview.state, "error");
+});
