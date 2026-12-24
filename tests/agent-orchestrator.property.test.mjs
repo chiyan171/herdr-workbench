@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 import {
   DEFAULT_PROFILES, buildLaunchArgv, deleteProfile, formatEnvText,
@@ -13,15 +13,15 @@ import {
   splitArgs, upsertProfile,
 } from "../overlay/mods/agent-orchestrator/profiles-core.js";
 import {
-  canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem,
-  extractTerminalStatus, finishInFlight, isTerminalReady, moveItem, normalizeQueueStore, observeTerminalStatus,
-  queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, setPaused, trackGoneTerminals,
+  beforeRemoval, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem,
+  extractTerminalStatus, finishInFlight, holdQueueForRestart, isTerminalReady, moveItem, normalizeQueueStore, observeTerminalStatus,
+  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, setPaused, trackGoneTerminals,
 } from "../overlay/mods/agent-orchestrator/queue-core.js";
 import {
   buildHandoffGitScript, packHandoffPrompt, parseHandoffGitOutput, stripAnsi,
 } from "../overlay/mods/agent-orchestrator/handoff-core.js";
 import {
-  buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
+  branchEnds, buildPrRefspec, buildWorktreeInspectScript, computeWorktreePath,
   evaluateWorktreeCleanup, parseWorktreeInspectOutput, slugifyBranch, remoteIsRepo,
 } from "../overlay/mods/agent-orchestrator/worktree-core.js";
 
@@ -183,6 +183,96 @@ test("AO2c: an item on its way can't be changed or taken twice, and one that was
   assert.equal(canDrainTerminal(store, "t9", { state: "live", status: "idle" }, 19000), true);
 });
 
+test("AO2d: a queue that was stopped stays stopped, and says why, whatever comes late, twice or at the same time", () => {
+  const here = [{ name: null, layout: "ready" }], live = (created_ms) => new Map([["t1", { title: "one", created_ms }]]);
+  const queue = (addr = "t1", store = createQueueStore()) => { const item = enqueueItem(store, addr, `for ${addr}`, 1000, 7); return { store, entry: store.byTerminal[addr], item }; };
+  const same = { sameSession: true };
+
+  // A release that comes a second time, after the person has paused the queue.
+  let { store, entry, item } = queue();
+  holdQueueForRestart(store, "t1", "r1", 1000);
+  assert.equal(releaseQueueRestartHold(store, "t1", "r1", same).paused, false);
+  setPaused(store, "t1", true);
+  assert.equal(releaseQueueRestartHold(store, "t1", "r1", same).code, "token-mismatch");
+  assert.equal(entry.paused, true);
+
+  // A restart that never reported back says so. The next one that does lets the queue go on.
+  ({ store, entry } = queue());
+  holdQueueForRestart(store, "t1", "r1", 1000, 5000);
+  trackGoneTerminals(store, live(7), here, 7000);
+  assert.match(entry.lastError, /重启/);
+  holdQueueForRestart(store, "t1", "r2", 8000);
+  releaseQueueRestartHold(store, "t1", "r2", same);
+  assert.deepEqual([entry.paused, entry.lastError], [false, null]);
+
+  ({ store, entry, item } = queue());
+  enqueueItem(store, "t1", "second", 1000);
+  holdQueueForRestart(store, "t1", "r1", 1000, 5000);
+  claimItem(store, "t1", item.id, 7000);
+  assert.match(entry.lastError, /重启/, "sending one by hand hides why the others wait");
+
+  // Another terminal under the address, during a restart, and while the only prompt is on its way.
+  ({ store, entry } = queue());
+  holdQueueForRestart(store, "t1", "r1", 1000);
+  trackGoneTerminals(store, live(8), here, 2000);
+  releaseQueueRestartHold(store, "t1", "r1", same);
+  assert.equal(entry.paused, true, "the end of the restart sets it going for another terminal");
+  assert.match(entry.lastError, /不是排队时的那个/);
+  ({ store, entry } = queue());
+  claimNextItem(store, "t1", 1000);
+  trackGoneTerminals(store, live(8), here, 2000);
+  requeueInFlight(store, "t1");
+  assert.deepEqual([entry.paused, entry.items.length], [true, 1]);
+
+  // Queued for a closed terminal and resumed: whose it was is not known, so the next terminal there does not get it.
+  store = createQueueStore();
+  enqueueItem(store, "t1", "for a closed one", 1000);
+  for (const at of [1000, 60000]) trackGoneTerminals(store, new Map(), here, at);
+  setPaused(store, "t1", false);
+  trackGoneTerminals(store, live(8), here, 61000);
+  assert.equal(store.byTerminal.t1.paused, true);
+
+  // A stopped queue moves with its session into one that waits for a restart of its own.
+  ({ store } = queue());
+  enqueueItem(store, "t2", "second", 1000);
+  finishInFlight(store, "t1", false, "nobody knows", claimNextItem(store, "t1", 1000));
+  holdQueueForRestart(store, "t1", "r1", 1000);
+  holdQueueForRestart(store, "t2", "r2", 1000);
+  releaseQueueRestartHold(store, "t1", "r1", { ...same, newAddr: "t2" });
+  releaseQueueRestartHold(store, "t2", "r2", same);
+  assert.deepEqual([store.byTerminal.t2.paused, store.byTerminal.t2.items.length], [true, 2]);
+
+  // Undo: once, although it comes twice, with the reason, and not for another terminal. "Clear" takes what the person saw.
+  ({ store, entry, item } = queue());
+  finishInFlight(store, "t1", false, "nobody knows", claimNextItem(store, "t1", 1000));
+  const was = beforeRemoval(entry), later = enqueueItem(store, "t1", "typed after the click", 2000);
+  assert.equal(entry.lastError, "nobody knows", "a new prompt takes the reason away");
+  clearQueue(store, "t1", [item.id]);
+  assert.deepEqual(entry.items, [later]);
+  setPaused(store, "t1", false);
+  putBackItems(store, "t1", [item], 0, was);
+  putBackItems(store, "t1", [item], 0, was);
+  assert.deepEqual([entry.items.map((x) => x.id), entry.paused, entry.lastError], [[item.id, later.id], true, "nobody knows"]);
+  ({ store, entry, item } = queue());
+  const old = beforeRemoval(entry);
+  clearQueue(store, "t1");
+  trackGoneTerminals(store, live(8), here, 2000);
+  putBackItems(store, "t1", [item], 0, old);
+  assert.equal(entry.paused, true, "a prompt that was taken back goes to another terminal");
+
+  // The pause of an empty queue: a machine that is away for a while, a terminal that is out of the list for a moment.
+  for (const [addr, layout, kept] of [["box/t1", "unavailable", true], ["t1", "ready", false]]) {
+    store = createQueueStore();
+    setPaused(store, addr, true);
+    const at = [{ name: addr === "t1" ? null : "box", layout }];
+    trackGoneTerminals(store, new Map(), at, 1000);
+    assert.equal(store.byTerminal[addr]?.paused, true);
+    trackGoneTerminals(store, new Map(), at, 60000);
+    trackGoneTerminals(store, new Map(), at, 120000);
+    assert.equal(store.byTerminal[addr]?.paused ?? false, kept, addr);
+  }
+});
+
 test("AO2b: what is queued for a terminal that is gone stays 30 days after it was closed, as long as it takes while its machine is away, and never reaches another terminal", () => {
   const DAY = 86400000, here = { name: null, layout: "ready" }, box = (layout) => [here, { name: "box", layout }];
   const make = (addr) => { const s = createQueueStore(); enqueueItem(s, addr, "mine", 0); trackGoneTerminals(s, new Map([[addr, { title: "Claude", created_ms: 5 }]]), box("ready"), 0); return s; };
@@ -321,6 +411,15 @@ test("AO5: real-git Worktree inspect + safety proof (main NEVER removable; dirty
     assert.deepEqual(forcePlan.gitBranchArgs, ["branch", "-D", "feat/demo"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Worktrees for one task: the branches of agents with the same, long or odd names never meet", () => {
+  assert.deepEqual(branchEnds(["Claude · Opus", "Codex CLI", "Codex CLI"]), ["-claude-opus", "-codex-cli", "-codex-cli-2"]);
+  for (const names of [["a", "a", "a", "a"], ["Codex 2", "Codex", "Codex"], ["A very long profile name, one", "A very long profile name, two"], ["克劳德", "克劳德"], ["x..", "x/"], ["CON", "con"], ["-", "-"]]) {
+    const ends = branchEnds(names), paths = ends.map((e) => computeWorktreePath("/tmp/repo", `feat${e}`).toLowerCase());
+    assert.equal(new Set(paths).size, names.length, `${names}: ${ends}`);
+    for (const e of ends) assert.equal(spawnSync("git", ["check-ref-format", "--branch", `feat${e}`]).status, 0, `feat${e}`);
   }
 });
 

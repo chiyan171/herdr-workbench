@@ -165,6 +165,11 @@ export const SHARED_MIRRORS = [
     ],
   },
   {
+    name: "limit-read.js",
+    source: "overlay/mods/agent-usage/limit-read.js",
+    mirrors: ["overlay/mods/agent-orchestrator/limit-read.js"],
+  },
+  {
     name: "platform-runtime.js",
     source: "overlay/mods/file-editor/platform-runtime.js",
     mirrors: [

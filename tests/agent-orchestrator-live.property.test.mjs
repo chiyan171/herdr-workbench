@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -32,7 +32,8 @@ const kit = `
     constructor() { this.text = ""; }
     value() { return this.text; }
     set_value(v) { this.text = String(v); }
-    on() {} focus() {} release() {}
+    set_selected_range(r) { this.range = r; }
+    on() {} focus() { globalThis.__aoLive.focused = this; } release() {}
   }
   class Line extends Field { set_value(v) { super.set_value(String(v).replace(/[\\r\\n]/g, "")); } } // as in Herdr: one line only
   export class View {}
@@ -44,7 +45,7 @@ const herdr = `
   import fs from "node:fs";
   const W = globalThis.__aoLive, ARGS = { "space.new": ["name", "folder", "tab", "argv", "task", "machine", "focus"], "tab.new": ["name", "space", "folder", "argv", "task", "mod", "props", "focus"] };
   export const appHome = () => W.appHome, home = () => ${JSON.stringify(homeDir)}, checking = () => false, keys = () => [], theme = () => new Proxy({}, { get: () => "#112233" });
-  export const window = () => ({ platform: W.platform, visible: true }), terminals = () => W.terminals(), machines = () => W.machines, panes = () => W.panes, spaces = () => W.spaces, focused = () => null, props = () => W.props;
+  export const window = () => ({ platform: W.platform, visible: true }), terminals = () => W.terminals(), machines = () => W.machines, panes = () => W.panes, spaces = () => W.spaces, focused = () => W.at ?? null, props = () => W.props;
   export const shared = (k) => W.shared[k] ?? null, setShared = (k, v) => { W.shared[k] = v; };
   export const notify = (n) => { W.notes.push(n); }, run = (name, args) => {
     // Herdr refuses a name it does not know, also one without a value.
@@ -120,9 +121,10 @@ beforeEach((t) => {
   fs.mkdirSync(path.join(appHome, "mods"));
   fs.symlinkSync(fileURLToPath(new URL("../overlay/mods/agent-orchestrator", import.meta.url)), path.join(appHome, "mods/agent-orchestrator"));
   Object.assign(W, {
-    appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], opened: [], closed: [], jobs: [], timers: [], spaces: [], panes: [], machines: [{ name: null, layout: "ready" }],
-    terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true } }],
-    exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => new Promise((resolve, reject) => {
+    appHome, platform: "macos", props: {}, shared: {}, notes: [], runs: [], opened: [], closed: [], jobs: [], timers: [], spaces: [], panes: [], at: null, machines: [{ name: null, layout: "ready" }],
+    terminals: () => [{ address: "t1", title: "Claude", state: "live", status: person().status, program: { agent: true } }, ...W.herdr],
+    herdr: [], // the terminals it made
+    exec: (cmd, args = [], { cwd, timeout = 30000 } = {}) => cmd === "herdr-app" ? herdrDo(args[1], JSON.parse(args[2])) : new Promise((resolve, reject) => {
       // Reads the one command line the mod gives PowerShell as PowerShell does: words, and '...' with '' for a quote.
       if (cmd === "powershell.exe") [cmd, ...args] = [...args.at(-1).split("; & ")[1].matchAll(/'((?:[^']|'')*)'|(\S+)/g)].map((m) => m[2] ?? m[1].replaceAll("''", "'"));
       const send = args[0]?.endsWith("agent-send.mjs");
@@ -136,6 +138,22 @@ beforeEach((t) => {
   person({ status: "idle", runs: "claude", turn: 1, draft: "", hint: "", grey: "2", key: 0, got: [] });
   t.after(() => { for (const timer of W.timers) clearInterval(timer); });
 });
+
+/** `herdr-app do`: makes the space or the tab, answers with what it made, and really runs a command that is no agent. */
+async function herdrDo(command, args) {
+  const n = W.herdr.length + W.spaces.length + 1, space = args.space ?? `sp-${n}`;
+  if (args.space && !W.spaces.some((s) => s.id === space)) return { code: 1, stdout: `{"error":"no space \\"${space}\\""}`, stderr: "" };
+  W.runs.push([command, { ...args, there: fs.existsSync(args.folder) && fs.readdirSync(args.folder) }, W.closed.length]);
+  if (!args.space) W.spaces.push({ id: space, name: args.name, folder: args.folder, machine: args.machine || null, active: false, tabs: [] });
+  const term = { address: `${args.machine ? `${args.machine}/` : ""}n${n}`, state: "live", pid: 1, foreground: { pid: 1 } };
+  W.herdr.push(term);
+  if (["sh", "powershell.exe"].includes(args.argv?.[0])) {
+    term.foreground = { pid: 2 };
+    const argv = args.argv.filter((a) => a !== "-NoExit");
+    term.child = execFile(argv[0], argv.slice(1), { cwd: args.folder, env: { ...process.env, HOME: homeDir, PATH: `${root}/ps:${process.env.PATH}` } }, () => { term.foreground = { pid: 1 }; });
+  }
+  return { code: 0, stdout: JSON.stringify({ space, tab: `tab-${n}`, terminal: term.address }), stderr: "" };
+}
 
 /** What the agent's terminal holds; `change` is what the person or the agent does there. */
 function person(change) {
@@ -326,6 +344,14 @@ test("Prompt Queue: when a terminal leaves the list its prompts stay, paused, an
     const dialog = open({ mode: "queue", overlay: "o1", terminal: "t2" });
     assert.ok(drawn(dialog).text.includes("Claude t1 · 已关闭 (3)"));
     drawn(dialog).click("ao-qt-t1");
+    // Cleared by mistake: they come back as they were, and nobody is told a second time that it was closed.
+    drawn(dialog).click("ao-q-clear");
+    await later();
+    assert.equal(state("t1"), undefined);
+    drawn(dialog).click("ao-undo-ok");
+    await later();
+    assert.deepEqual([texts(state("t1")), state("t1").paused, W.notes.length], [["one", "two", "three"], true, 1]);
+    assert.ok(drawn(dialog).text.includes("Claude t1 · 已关闭 (3)"));
     assert.ok(["one", "two", "three", "终端已关闭"].every((x) => drawn(dialog).text.includes(x)));
     drawn(dialog).click("ao-qm-t2");
     await until(() => person().got.length === 3, "t2 got them", 30000);
@@ -333,6 +359,28 @@ test("Prompt Queue: when a terminal leaves the list its prompts stay, paused, an
     assert.equal(state("t1"), undefined);
     await until(() => !state("t2").inFlight, "the last one is over"); // its message would land in the next test
   } finally { Date.now = now; }
+});
+
+test("Prompt Queue: every agent can be picked, and adding an item says what happens to it without moving the button", POSIX, async () => {
+  open();
+  person({ status: "working" });
+  const list = (n, agent) => Array.from({ length: n }, (_, i) => ({ address: `${agent ? "a" : "s"}${i}`, title: `${agent ? "Agent" : "Shell"} ${i}`, state: "live", status: agent ? "working" : "", program: { agent, shell: !agent } }));
+  W.terminals = () => [...list(9, false), ...list(9, true)];
+  const dialog = open({ mode: "queue", overlay: "o1", terminal: "s3" }), rows = () => dialog.render(cx).kids.length;
+  assert.deepEqual(drawn(dialog).text.match(/(Agent|Shell) \d/g), ["Shell 3", ...Array.from({ length: 9 }, (_, i) => `Agent ${i}`)]);
+  drawn(dialog).click("ao-qt-a8");
+  drawn(dialog).click("ao-f-inQueueText"); // the padding inside its border is no part of the field
+  assert.equal(W.focused, dialog.inQueueText);
+  const before = rows(), add = (text) => { dialog.inQueueText.set_value(text); drawn(dialog).click("ao-q-enq"); };
+  add("one");
+  assert.match(drawn(dialog).text, /自动发送/);
+  assert.equal(rows(), before);
+  drawn(dialog).click("ao-q-pause");
+  await until(() => W.shared["agent-orchestrator.queues-state"].byTerminal.a8?.paused, "paused");
+  add("two");
+  assert.match(drawn(dialog).text, /队列暂停中，恢复后才会发送/);
+  assert.doesNotMatch(drawn(dialog).text, /自动发送/);
+  await until(() => W.shared["agent-orchestrator.queues-state"].byTerminal.a8.items.length === 2, "both are there");
 });
 
 for (const platform of ["macos", "windows"]) {
@@ -396,6 +444,7 @@ test("Prompt Queue: an item is changed in its place, waits while it is being cha
   const [one, two] = queued().items;
   drawn(dialog).click(`ao-qe-${one.id}`);
   assert.equal(dialog.inEdit.value(), "one");
+  assert.deepEqual(dialog.inEdit.range, { start: 3, end: 3 }, "typing goes on behind the text");
   dialog.inEdit.set_value("one, but better");
   person({ status: "idle" }); // the turn ends in the middle of the sentence
   await new Promise((r) => setTimeout(r, 2500));
@@ -453,7 +502,7 @@ test("Prompt Queue: an item is changed in its place, waits while it is being cha
   // Text that nobody has picked up yet is not replaced by the text of the next dialog that closes.
   W.shared["agent-orchestrator.typed"] = { queue: "zero", note: "a note" };
   last.leaveTyped();
-  assert.deepEqual(W.shared["agent-orchestrator.typed"], { queue: "five\n\nfour and more\n\nzero", note: "a note" });
+  assert.deepEqual(W.shared["agent-orchestrator.typed"], { queue: "five\n\nfour and more\n\nzero", note: "a note", task: "" });
   last.left = false;
   last.takeTyped();
   last.inQueueText.set_value("five\n\nfour and more");
@@ -586,19 +635,20 @@ test("Worktree of a pull request: the commit is the one of its own repository, a
     git(base, "init", "-q", "--bare", bare); git(main, "remote", "add", remote, bare);
     git(main, "commit", "-q", "--allow-empty", "-m", `42 of ${owner}`); git(main, "push", "-q", remote, "HEAD:refs/pull/42/head"); git(main, "reset", "-q", "--hard", "HEAD~1");
   }
-  // Another machine's space is on the screen, and a new space shows up as Herdr makes it.
+  // Another machine's space is on the screen.
   W.spaces = [{ id: "far", active: true, folder: "/srv/far", machine: "box", tabs: [] }];
+  const daemon = open();
   const at = async (props) => {
     W.runs = []; W.notes = [];
     const seen = [], { exec } = W;
-    W.exec = (cmd, args, opts) => { seen.push(opts.on ?? null); return exec(cmd, args, opts); };
+    W.exec = (cmd, args, opts) => { if (cmd === "git") seen.push(opts.on ?? null); return exec(cmd, args, opts); };
     const view = open({ mode: "worktree-create", overlay: "o1", folder: main, on: null, prNumber: 42, forgeKind: "github", ...props });
+    await until(() => view.wtMain, "the repository is read");
     const says = drawn(view).text;
-    drawn(view).click("ao-wt-create-go");
-    await until(() => W.runs.length || view.error, "made");
+    drawn(view).click("ao-wt-create-go"); view.createWorktree(cx); // twice, as a double click does
+    await until(() => !view.busy, "made");
+    if (!view.error) await until(() => W.runs.length > 1, "the agent starts");
     const made = W.runs[0]?.[1];
-    if (made) W.spaces = [...W.spaces, { id: `new-${made.name}`, folder: made.folder, machine: made.machine || null, tabs: [] }];
-    await until(() => !view.busy, "done");
     W.exec = exec;
     return { says, made, tab: W.runs[1]?.[1], error: view.error, on: [...new Set(seen)], head: made && git(made.folder, "log", "-1", "--format=%s"), branch: made && git(made.folder, "branch", "--show-current") };
   };
@@ -609,7 +659,8 @@ test("Worktree of a pull request: the commit is the one of its own repository, a
   assert.deepEqual([mine.error, mine.head, mine.branch], [null, "42 of me", "pr-42"], "the same number in another repository is another branch and folder");
   assert.notEqual(mine.made.folder, theirs.made.folder);
   assert.deepEqual([mine.on, mine.made.machine], [[null], ""], "this computer, whatever machine is on the screen");
-  assert.deepEqual([mine.tab.space, mine.tab.folder], ["new-pr-42", mine.made.folder], "the agent starts in the worktree");
+  assert.deepEqual([W.runs.length, mine.tab.folder, mine.tab.argv], [2, mine.made.folder, ["claude"]], "one space, and one agent that starts in the worktree");
+  assert.equal(W.spaces.find((s) => s.id === mine.tab.space)?.folder, mine.made.folder);
 
   const box = await at({ on: "box", prNumber: undefined, branch: "feat/far" });
   assert.deepEqual([box.error, box.on, box.made.machine], [null, ["box"], "box"]);
@@ -617,8 +668,275 @@ test("Worktree of a pull request: the commit is the one of its own repository, a
   // The remote leads somewhere else since the pull request was listed.
   git(main, "remote", "set-url", "upstream", path.join(base, "me", "app.git"));
   const moved = await at({ prRemote: "upstream", prRepo: "org/app" });
-  assert.deepEqual([moved.made, W.runs, W.notes], [undefined, [], []]);
+  assert.deepEqual([moved.made, W.runs], [undefined, []]);
   assert.match(moved.error, /upstream 已经不是 org\/app/);
+  await until(() => !W.shared["agent-orchestrator.worktrees"].runs.some((r) => r.error), "it is not in the list: the dialog still has what was typed");
+  daemon.close();
+});
+
+/** A repository with an untracked .env, a controller, and a way to make a worktree in the dialog. */
+async function repo() {
+  const main = path.join(fs.mkdtempSync(path.join(fs.realpathSync(root), "it's ")), "app");
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  git(root, "init", "-q", "-b", "main", main); fs.mkdirSync(path.join(main, "src")); fs.writeFileSync(path.join(main, "src/a.js"), "1\n");
+  git(main, "add", "."); git(main, "commit", "-q", "-m", "base"); fs.writeFileSync(path.join(main, ".env"), "KEY=1\n");
+  const dialog = async (props) => {
+    const view = open({ mode: "worktree-create", overlay: "o1", folder: main, on: null, ...props });
+    await until(() => view.wtMain, "the repository is read");
+    return view;
+  };
+  return {
+    main, git, dialog,
+    make: async (branch, setup, props) => {
+      const view = await dialog(props);
+      view.inWtBranch.set_value(branch);
+      if (setup !== undefined) view.inSetup.set_value(setup);
+      drawn(view).click("ao-wt-create-go");
+      await until(() => !view.busy, "made");
+      return `${main}-wt-${branch}`;
+    },
+  };
+}
+const worktrees = () => W.shared["agent-orchestrator.worktrees"].runs;
+const agents = () => W.runs.filter(([, a]) => a.argv?.[0] === "claude").map(([, a]) => a);
+
+test("Setup command: it runs in the new worktree's own terminal, knows the main checkout, and the agent starts when it is through", POSIX, async () => {
+  open();
+  const r = await repo();
+  const at = await r.make("feat-a", 'sleep 0.6; cp "$MAIN_REPO/.env" .');
+  assert.deepEqual(agents(), [], "not before");
+  await until(() => agents().length, "the agent starts");
+  assert.ok(agents()[0].there.includes(".env"), "and finds the file");
+  assert.deepEqual(W.runs.map(([name, a]) => [name, a.folder]), [["space.new", at], ["tab.new", at]], "the space has one terminal for it and one for the agent");
+  assert.equal(agents()[0].focus, false, "the person is somewhere else by now");
+  await until(() => worktrees()[0].step === "done", "done");
+
+  // It is kept for this repository on this machine, from any of its folders, and nobody else gets it.
+  const kept = async (props) => (await r.dialog(props)).inSetup.value();
+  assert.deepEqual([await kept({ folder: path.join(r.main, "src") }), await kept({ folder: at }), await kept({ on: "box" })], ['sleep 0.6; cp "$MAIN_REPO/.env" .', 'sleep 0.6; cp "$MAIN_REPO/.env" .', ""]);
+  // What is typed is kept when nothing is made.
+  const view = await r.dialog({ on: "box" });
+  view.inSetup.set_value("make deps"); view.leaveTyped();
+  await until(() => W.shared["agent-orchestrator.worktrees"].setups[JSON.stringify(["box", r.main])] === "make deps", "kept");
+  await until(() => fs.readFileSync(path.join(W.appHome, "data/agent-orchestrator/worktrees.json"), "utf8").includes("make deps"), "also on the disk");
+});
+
+test("Setup command: when it fails no agent starts, the worktree stays, and it can run again or be passed over", POSIX, async () => {
+  open();
+  const r = await repo();
+  const at = await r.make("feat-b", "echo no such thing\nfalse\ntouch behind");
+  await until(() => worktrees()[0].error, "it says so");
+  assert.deepEqual([agents(), fs.existsSync(path.join(at, "src/a.js")), fs.existsSync(path.join(at, "behind"))], [[], true, false], "nothing ran behind the line that failed");
+  const note = W.notes.at(-1);
+  assert.match(`${note.title} ${note.body}`, /Agent 没有启动.*feat-b.*退出码 1/s);
+  assert.deepEqual(note.action, { name: "agent-orchestrator.worktree-runs" });
+
+  const list = open({ mode: "worktree-runs", overlay: "o2" }), id = worktrees()[0].id;
+  assert.match(drawn(list).text, /feat-b · Claude Code[\s\S]*重新运行[\s\S]*直接启动 Agent[\s\S]*打开输出[\s\S]*退出码 1/);
+  // Corrected and run again, with a double click: once more, and one agent.
+  const fix = await r.dialog(); fix.inSetup.set_value("touch behind"); fix.leaveTyped();
+  const again = drawn(list); again.click(`ao-wr-again-${id}`); again.click(`ao-wr-again-${id}`);
+  await until(() => worktrees()[0].step === "done", "done");
+  assert.deepEqual([agents().length, W.runs.length, agents()[0].there.includes("behind")], [1, 3, true]);
+
+  // Passed over.
+  await r.make("feat-c", "exit 9");
+  await until(() => worktrees()[1].error, "it says so");
+  drawn(list).click(`ao-wr-skip-${worktrees()[1].id}`);
+  await until(() => worktrees()[1].step === "done", "done");
+  assert.deepEqual([agents().length, agents()[1].folder], [2, `${r.main}-wt-feat-c`]);
+
+  // Closed while it runs.
+  await r.make("feat-d", "sleep 30");
+  await until(() => worktrees()[2].terminal, "it runs");
+  W.herdr.at(-1).child.kill(); W.herdr.pop();
+  await until(() => worktrees()[2].error, "it says so");
+  assert.match(worktrees()[2].error, /终端被关闭/);
+  assert.equal(agents().length, 2);
+});
+
+test("Setup command: a restart of the app goes on waiting, and starts nothing twice", POSIX, async () => {
+  const first = open(), r = await repo();
+  await r.make("feat-e", "sleep 1.5; touch ready");
+  await until(() => worktrees()[0].terminal, "it runs");
+  const file = path.join(W.appHome, "data/agent-orchestrator/worktrees.json"), saved = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  await until(() => saved().runs[0].terminal && !saved().runs[0].doing, "written down");
+  first.worktrees.store.runs = []; // as if the app had gone
+  const text = fs.readFileSync(file, "utf8"), before = W.runs.length;
+  await new Promise((done) => setTimeout(done, 500)); fs.writeFileSync(file, text);
+  const second = open();
+  await until(() => W.notes.some((n) => n.level === "success"), "done");
+  await new Promise((done) => setTimeout(done, 100)); await second.saving.worktrees;
+  assert.deepEqual([W.runs.length - before, agents().length, agents()[0].there.includes("ready")], [1, 1, true]);
+
+  // It closed as the agent was on its way: nobody knows, so the person is asked.
+  const lost = saved(); Object.assign(lost.runs[0], { step: "agent", doing: true }); fs.writeFileSync(file, JSON.stringify(lost));
+  const now = W.runs.length; open();
+  await until(() => worktrees()[0].error, "it says so");
+  assert.match(worktrees()[0].error, /不知道做完没有/);
+  assert.equal(W.runs.length, now);
+});
+
+const PWSH = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"]).status === 0;
+test("Setup command on Windows: PowerShell runs it, and stops at the first statement that fails", { skip: !PWSH && "no pwsh here" }, async () => {
+  fs.mkdirSync(path.join(root, "ps"), { recursive: true });
+  if (process.platform !== "win32") fs.writeFileSync(path.join(root, "ps/powershell.exe"), '#!/bin/sh\nexec pwsh "$@"\n', { mode: 0o755 });
+  W.platform = "windows";
+  open();
+  const r = await repo();
+  await r.make("feat-w", 'Copy-Item "$env:MAIN_REPO/.env" .\ngit --version');
+  await until(() => worktrees()[0].step === "done" || worktrees()[0].error, "over", 30000);
+  assert.deepEqual([worktrees()[0].error, agents()[0]?.there.includes(".env")], [undefined, true]);
+  assert.deepEqual(W.runs[0][1].argv.slice(0, 5), ["powershell.exe", "-NoLogo", "-NoProfile", "-NoExit", "-Command"], "the terminal stays with its output");
+  for (const [i, bad] of ["git no-such-command\ngit --version", "Copy-Item nowhere x\ngit --version", "exit 4", "echo 'open"].entries()) {
+    await r.make(`feat-x${i}`, bad);
+    await until(() => worktrees()[i + 1].error, bad, 30000);
+    assert.match(worktrees()[i + 1].error, /退出码 [1-9]/);
+  }
+  assert.equal(agents().length, 1);
+});
+
+/** Picks these profiles for the same task, as a person does, and creates. */
+async function together(view, branch, task, commands = ["claude", "codex", "gemini"]) {
+  view.inWtBranch.set_value(branch);
+  drawn(view).click("ao-wt-many");
+  const ids = commands.map((c) => view.profilesStore.profiles.find((p) => p.command === c)?.id);
+  for (const id of ids) if (!view.wtMany.includes(id)) drawn(view).click(`ao-wp-${id}`);
+  view.inTask.set_value(task);
+  drawn(view).click("ao-wt-create-go"); view.createWorktree(cx); // twice, as a double click does
+}
+const taskOf = (run) => W.shared["agent-orchestrator.queues-state"].byTerminal[run.agent]?.items.map((x) => x.text);
+
+test("One task for several agents: each has a branch, a worktree and a space from the same commit, and gets the task once", POSIX, async () => {
+  open();
+  const r = await repo(), names = () => open({ mode: "worktree-create", overlay: "o1" }).profilesStore.profiles.map((p) => p.command);
+  const three = names().filter((c, i, all) => all.indexOf(c) === i).slice(0, 3);
+  assert.equal(three.length, 3);
+  r.git(r.main, "branch", "feat/base"); r.git(r.main, "commit", "-q", "--allow-empty", "-m", "later on main");
+  const view = await r.dialog();
+  await together(view, "feat/base", "Do it.\nIn two lines.", three);
+  assert.match(drawn(view).text, /正在创建 Worktree，还剩|正在创建 Worktree:/);
+  await until(() => worktrees().length && worktrees().every((x) => x.step === "done"), "all are through");
+  const runs = worktrees(), base = r.git(r.main, "rev-parse", "feat/base");
+  assert.equal(runs.length, 3);
+  for (const run of runs) assert.deepEqual([r.git(run.path, "rev-parse", "HEAD"), r.git(run.path, "branch", "--show-current"), taskOf(run)], [base, run.branch, ["Do it.\nIn two lines."]]);
+  assert.equal(new Set(runs.flatMap((x) => [x.branch, x.path, x.space, x.agent])).size, 12, "nothing is shared");
+  assert.ok(runs.every((x) => x.branch.startsWith("feat/base-")));
+  assert.deepEqual(W.runs.filter(([n]) => n === "space.new").map(([, a]) => a.focus), [undefined, false, false], "one space comes to the front");
+  await until(() => !view.busy && W.notes.length, "the dialog knows, and the person is told");
+  assert.equal(W.notes.filter((n) => /都拿到了任务/.test(n.title)).length, 1, JSON.stringify(W.notes));
+  assert.deepEqual([W.closed, view.inTask.value()], [["o1"], ""], "the dialog is closed, and has nothing to leave");
+  assert.match(drawn(open({ mode: "worktree-runs", overlay: "o2" })).text, /任务在排队/);
+});
+
+test("One task for several agents: when one fails the others go on, the message names it, and it can go on from the list", POSIX, async () => {
+  open();
+  const r = await repo(), commands = open({ mode: "worktree-create", overlay: "o1" }).profilesStore.profiles.map((p) => p.command).filter((c, i, all) => all.indexOf(c) === i).slice(0, 3);
+  const first = await r.dialog();
+  // Its folder is taken by something else.
+  const { profilesStore: { profiles } } = first, second = profiles.find((p) => p.command === commands[1]);
+  const { branchEnds } = await import("../overlay/mods/agent-orchestrator/worktree-core.js");
+  const picked = commands.map((c) => profiles.find((p) => p.command === c)), ends = branchEnds(resolveOrder(first).filter((p) => picked.includes(p)).map((p) => p.name));
+  const blocked = `${r.main}-wt-x${ends[resolveOrder(first).filter((p) => picked.includes(p)).indexOf(second)]}`;
+  fs.mkdirSync(blocked); fs.writeFileSync(path.join(blocked, "mine"), "keep");
+  first.inSetup.set_value("sleep 0.6");
+  await together(first, "x", "the task", commands);
+  await until(() => worktrees().filter((x) => x.step === "done").length === 2 && worktrees().some((x) => x.error), "two are through, one has failed");
+  const lost = worktrees().find((x) => x.error);
+  assert.deepEqual([lost.name, lost.task, fs.readFileSync(path.join(blocked, "mine"), "utf8")], [second.name, "the task", "keep"]);
+  await until(() => W.notes.some((n) => n.title === "3 个 Agent 里有 1 个没拿到任务" && n.body.includes(`没成：${second.name}`)), "the message names it");
+  assert.match(lost.error, /^fatal: /, "the reason comes first");
+  assert.deepEqual(W.notes.filter((n) => n.level === "warning").map((n) => n.title), ["1 个 Worktree 没有建好，其他的继续", "3 个 Agent 里有 1 个没拿到任务"], "said at once, and when all are through");
+  fs.rmSync(blocked, { recursive: true });
+  drawn(open({ mode: "worktree-runs", overlay: "o2" })).click(`ao-wr-again-${lost.id}`);
+  await until(() => worktrees().every((x) => x.step === "done"), "it goes on");
+  assert.deepEqual([taskOf(worktrees().find((x) => x.id === lost.id)), new Set(worktrees().map((x) => r.git(x.path, "rev-parse", "HEAD"))).size], [["the task"], 1]);
+
+  // An older branch with that name is not taken for this task. Nothing was made, so the dialog keeps the text.
+  const again = await r.dialog();
+  r.git(worktrees()[0].path, "commit", "-q", "--allow-empty", "-m", "work"); r.git(worktrees()[1].path, "commit", "-q", "--allow-empty", "-m", "work"); r.git(worktrees()[2].path, "commit", "-q", "--allow-empty", "-m", "work");
+  await together(again, "x", "another task", commands);
+  await until(() => !again.busy, "refused");
+  assert.match(again.error, /已经有别的提交/);
+  await until(() => worktrees().length === 3, "no records of what was not made");
+  assert.deepEqual(W.notes.filter((n) => n.level === "warning").slice(2).map((n) => n.title), ["没有一个 Agent 拿到任务"], "one message for all of them");
+  assert.equal(again.inTask.value(), "another task");
+  again.leaveTyped();
+  const next = await r.dialog();
+  drawn(next); await until(() => next.inTask.value() === "another task", "the text is there in the next dialog");
+  assert.match(drawn(next).text, /✓ 同一任务给多个 Agent/, "and can be seen");
+});
+const resolveOrder = (view) => { const all = view.profilesStore.profiles, d = all.find((p) => p.id === view.profilesStore.defaultId) ?? all[0]; return [d, ...all.filter((p) => p !== d && !p.builtin), ...all.filter((p) => p !== d && p.builtin)]; };
+
+test("One task for several agents: one that failed can go off the list while the next is made, and the dialog still ends", POSIX, async () => {
+  open();
+  const r = await repo(), { exec } = W;
+  let go, adds = 0; const held = new Promise((done) => { go = done; });
+  W.exec = async (cmd, args, opts) => {
+    if (cmd !== "git" || !args.includes("add")) return exec(cmd, args, opts);
+    if (++adds === 1) return { code: 128, stdout: "", stderr: "fatal: no room" };
+    await held;
+    return exec(cmd, args, opts);
+  };
+  const view = await r.dialog(), commands = view.profilesStore.profiles.map((p) => p.command).filter((c, i, all) => all.indexOf(c) === i).slice(0, 2);
+  await together(view, "z", "the task", commands);
+  await until(() => adds === 2, "the second is under way");
+  view.mode = "worktree-runs"; // the pill in the same dialog
+  drawn(view).click(`ao-wr-gone-${worktrees().find((x) => x.error).id}`);
+  await until(() => worktrees().length === 1, "it is off the list");
+  go();
+  await until(() => !view.busy, "the dialog ends");
+  assert.deepEqual(W.closed, ["o1"]);
+  await until(() => worktrees()[0].step === "done", "the other one is through");
+});
+
+test("One task for several agents: the comparison has what nobody has committed, and leaves the worktrees as they are", POSIX, async () => {
+  open();
+  const r = await repo(), commands = open({ mode: "worktree-create", overlay: "o1" }).profilesStore.profiles.map((p) => p.command).filter((c, i, all) => all.indexOf(c) === i).slice(0, 2);
+  await together(await r.dialog(), "y", "the task", commands);
+  await until(() => worktrees().length === 2 && worktrees().every((x) => x.step === "done"), "both are through");
+  const [one, two] = worktrees();
+  W.at = { tab: "tab-9", pane: "p9" }; W.panes = [{ tab: "tab-9", pane: "p9", terminal: "t1" }];
+  const compare = async (wt, other) => {
+    const list = open({ mode: "worktree-runs", overlay: "o3" });
+    W.shared["git-diff.open"] = null; W.runs = [];
+    drawn(list).click(`ao-wr-cmp-${wt.id}-${other?.id ?? "from"}`);
+    await until(() => !list.busy, "compared");
+    assert.equal(list.error, null);
+    return { said: list.statusMsg, ask: W.shared["git-diff.open"], ran: W.runs.map(([n, a]) => [n, a.mod, a.props]) };
+  };
+  assert.match((await compare(one, null)).said, /还没有改动/);
+  assert.match((await compare(one, two)).said, /完全一样/);
+  // One has committed, added and left things; the other has only begun.
+  fs.writeFileSync(path.join(one.path, "src/a.js"), "2\n"); r.git(one.path, "commit", "-qam", "work");
+  fs.writeFileSync(path.join(one.path, "added.js"), "a\n"); r.git(one.path, "add", "added.js"); fs.writeFileSync(path.join(one.path, "new 文件.js"), "n\n");
+  fs.writeFileSync(path.join(two.path, "src/a.js"), "3\n");
+  const state = () => [one, two].map((x) => r.git(x.path, "status", "--porcelain=v2", "--branch"));
+  const before = state(), got = await compare(one, two), { from, to, title } = got.ask.source;
+  assert.deepEqual([got.ran, got.ask.tab, got.ask.root, title], [[["pane.split", "git-diff", { tab: "tab-9" }]], "tab-9", one.path, `${two.name} → ${one.name}`]);
+  assert.deepEqual(r.git(got.ask.root, "-c", "core.quotepath=false", "diff", "--name-status", from, to).split("\n"), ["A\tadded.js", "A\tnew 文件.js", "M\tsrc/a.js"]);
+  assert.deepEqual([r.git(one.path, "show", `${from}:src/a.js`), r.git(one.path, "show", `${to}:src/a.js`)], ["3", "2"]);
+  assert.deepEqual(state(), before);
+  // One that is gone is said, and nothing opens.
+  fs.rmSync(two.path, { recursive: true });
+  const list = open({ mode: "worktree-runs", overlay: "o3" });
+  W.runs = []; drawn(list).click(`ao-wr-cmp-${one.id}-${two.id}`);
+  await until(() => list.error, "said");
+  assert.deepEqual(W.runs, []);
+});
+
+test("Snapshot on Windows: PowerShell reads the same, and leaves the index alone", { skip: !PWSH && "no pwsh here" }, async () => {
+  const { snapshot } = await import("../overlay/mods/agent-orchestrator/snapshot.js");
+  const r = await repo(), { exec } = W;
+  fs.writeFileSync(path.join(r.main, "new 文件.js"), "n\n"); fs.writeFileSync(path.join(r.main, "src/a.js"), "2\n");
+  const posix = await snapshot(r.main, null), before = r.git(r.main, "status", "--porcelain=v2");
+  W.platform = "windows";
+  W.exec = (cmd, args, opts) => { assert.equal(cmd, "powershell.exe"); return exec("pwsh", args, opts); };
+  const win = await snapshot(r.main, null);
+  assert.equal(r.git(r.main, "rev-parse", `${win}^{tree}`), r.git(r.main, "rev-parse", `${posix}^{tree}`));
+  assert.equal(r.git(r.main, "status", "--porcelain=v2"), before);
+  r.git(r.main, "add", "-A"); r.git(r.main, "commit", "-qm", "all");
+  assert.equal(await snapshot(r.main, null), r.git(r.main, "rev-parse", "HEAD"), "nothing else to keep");
 });
 
 test("Worktree: a clean-up asked for on this computer never runs on the machine whose space is on the screen", async () => {
@@ -844,4 +1162,171 @@ test("Handoff and compact: only an agent gets the text, also one that reports no
   W.shared["agent-orchestrator.queue-op"] = [{ kind: "compact", terminal: "t1", preset: "code" }];
   await until(() => W.notes.length, "compact refused");
   assert.deepEqual([person().got, W.notes[0].level], [[], "warning"], JSON.stringify(W.notes));
+});
+
+/** Claude in t1 with a session file, and Codex's files, in a home of their own. `skew` moves the clock of the mod. */
+async function limits(t) {
+  const { readLimits } = await import("../overlay/mods/agent-orchestrator/usage-limit.js");
+  const claude = path.join(homeDir, ".claude"), id = "0f8fad5b-d9cb-469f-a165-70867728950e", session = path.join(claude, "projects/-it-s here", `${id}.jsonl`);
+  const cache = path.join(claude, "statusline/.usage-cache.json"), codex = path.join(homeDir, ".codex/sessions/2026/12/24/a.jsonl");
+  const put = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+  put(path.join(claude, "sessions/4242.json"), JSON.stringify({ pid: 4242, sessionId: id, cwd: "/x" }));
+  const now = Date.now, clock = { skew: 0 };
+  Date.now = () => now() + clock.skew;
+  t.after(() => { Date.now = now; for (const d of [claude, path.join(homeDir, ".codex")]) fs.rmSync(d, { recursive: true, force: true }); });
+  const term = (key = "claude") => ({ address: "t1", title: "Claude", state: "live", status: person().status, turn: person().turn, program: { agent: true, key }, foreground: { pid: 4242 } });
+  W.terminals = () => [term()];
+  const line = (o) => `${JSON.stringify(o)}\n`, sec = (ms) => Math.round((now() + ms) / 1000);
+  return {
+    clock, put, cache, codex, term, sec, line,
+    read: (key) => readLimits(term(key)),
+    // As Claude Code 2.1 writes it.
+    stop: (ms) => put(session, line({ type: "assistant", message: { content: [{ type: "text", text: "work" }] } }) + line({ parentUuid: null, type: "assistant", error: "rate_limit", isApiErrorMessage: true, quotaLimits: { status: "rejected", rateLimitType: "five_hour", resetsAt: sec(ms) }, message: { content: [{ type: "text", text: "You've hit your 5-hour limit · resets 7:40pm" }] } }) + line({ type: "system", subtype: "x" })),
+    goOn: () => fs.appendFileSync(session, line({ type: "assistant", message: { content: [{ type: "text", text: 'about "quotaLimits"' }] } })),
+  };
+}
+const HOUR = 3600000;
+
+for (const shell of ["sh", "PowerShell"]) test(`Usage limit: what ${shell} reads of Claude's and Codex's files`, { skip: shell === "sh" ? POSIX.skip : !PWSH && "no pwsh here" }, async (t) => {
+  const l = await limits(t), { exec } = W;
+  if (shell !== "sh") {
+    W.platform = "windows";
+    W.exec = (cmd, args, opts) => { assert.equal(cmd, "powershell.exe"); return new Promise((done) => execFile("pwsh", args, { env: { ...process.env, HOME: homeDir } }, (e, stdout) => done({ code: e?.code ?? 0, stdout, stderr: "" }))); };
+  }
+  assert.deepEqual(await l.read(), { stopped: null, windows: [] }, "no session file yet");
+  l.stop(2 * HOUR);
+  const until = l.sec(2 * HOUR) * 1000, got = await l.read();
+  assert.ok(Math.abs(got.stopped - until) <= 1000);
+  assert.deepEqual(got.windows, [{ pct: 100, resets: got.stopped }]);
+  l.goOn();
+  assert.deepEqual(await l.read(), { stopped: null, windows: [] }, "it went on since");
+  l.put(l.cache, JSON.stringify({ fiveHour: 100, fiveHourResets: until, sevenDay: 41, sevenDayResets: new Date(until + 48 * HOUR).toISOString() }));
+  assert.deepEqual((await l.read()).windows.map((w) => [w.pct, w.resets]), [[100, until], [41, until + 48 * HOUR]]);
+  l.put(l.cache, "{ half");
+  assert.deepEqual((await l.read()).windows, []);
+  // Another account's folder: Claude has left no note about this process here.
+  l.stop(HOUR); l.put(l.cache, JSON.stringify({ fiveHour: 100, fiveHourResets: until, sevenDay: 1, sevenDayResets: until }));
+  fs.rmSync(path.join(homeDir, ".claude/sessions/4242.json"));
+  assert.deepEqual(await l.read(), { stopped: null, windows: [] });
+  // Codex: the newest file, and not a model's own limit.
+  const codex = (pct, extra) => l.line({ timestamp: new Date(Date.now() - 1000).toISOString(), type: "event_msg", payload: { type: "token_count", rate_limits: { primary: { used_percent: pct, window_minutes: 300, resets_at: until / 1000 }, secondary: { used_percent: 12, window_minutes: 10080, resets_at: until / 1000 + 9000 }, ...extra } } });
+  assert.deepEqual((await l.read("codex")).windows, []);
+  l.put(l.codex, codex(100) + l.line({ type: "x" }));
+  assert.deepEqual((await l.read("codex")).windows.map((w) => [w.pct, w.resets]), [[100, until], [12, until + 9000000]]);
+  assert.deepEqual((await l.read("gemini")).windows, []);
+  W.exec = exec;
+});
+
+test("Usage limit: a prompt that waits goes out once, after the reset, also to an agent whose last turn failed at the limit", POSIX, async (t) => {
+  const l = await limits(t), view = open(), dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+  l.stop(HOUR); person({ status: "error" });
+  drawn(dialog).click("ao-q-wait");
+  dialog.inQueueText.set_value("go on"); dialog.enqueueFromInput(cx);
+  dialog.inQueueText.set_value("and then"); drawn(dialog).click("ao-q-wait"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.items[0]?.wait?.at, "the time is read");
+  assert.match(drawn(dialog).text, /等额度恢复：.*\d\d:\d\d 后自动发/);
+  l.clock.skew = HOUR + 30000;
+  await new Promise((r) => setTimeout(r, 600));
+  assert.deepEqual(person().got, [], "not in the minute after it: clocks differ");
+  l.clock.skew = HOUR + 62000;
+  await until(() => person().got.length, "it goes");
+  assert.deepEqual(person().got, ["go on"]);
+  assert.deepEqual(queued().items.map((x) => x.text), ["and then"]);
+  await new Promise((r) => setTimeout(r, 600));
+  assert.deepEqual(person().got, ["go on"], "once, and the one behind it waits for the agent");
+  person({ status: "idle" });
+  await until(() => person().got.length === 2, "the next one follows");
+  view.close();
+});
+
+test("Usage limit: two prompts that wait for one reset both go after it, although the next window has begun by then", POSIX, async (t) => {
+  const l = await limits(t), view = open(), dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+  const window = (pct, resets) => l.put(l.cache, JSON.stringify({ fiveHour: pct, fiveHourResets: resets, sevenDay: 1, sevenDayResets: Date.now() + 90 * HOUR }));
+  window(60, Date.now() + HOUR); // no limit has cut it off: the person would rather wait
+  dialog.waitNew = true;
+  for (const text of ["one", "two"]) { dialog.inQueueText.set_value(text); dialog.enqueueFromInput(cx); }
+  await until(() => queued()?.items.length === 2 && queued().items.every((x) => x.wait.at), "both have the time");
+  l.clock.skew = HOUR + 62000; window(2, Date.now() + 5 * HOUR);
+  await until(() => person().got.length === 1, "the first one goes");
+  person({ status: "idle" });
+  await until(() => person().got.length === 2, "and the second");
+  view.close();
+});
+
+test("Usage limit: the reset can move, be unknown, or pass while the app is closed", POSIX, async (t) => {
+  const l = await limits(t);
+  let view = open();
+  const dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+  // Unknown: it stays, says so, and goes on when there is a time.
+  dialog.waitNew = true; dialog.inQueueText.set_value("later"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.items[0]?.wait?.seen, "looked");
+  assert.match(drawn(dialog).text, /还不知道 Claude 什么时候恢复/);
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.deepEqual(person().got, []);
+  l.put(l.cache, JSON.stringify({ fiveHour: 100, fiveHourResets: Date.now() + HOUR, sevenDay: 50, sevenDayResets: Date.now() + 90 * HOUR }));
+  l.clock.skew = 301000;
+  await until(() => queued().items[0].wait.at, "found at the next look");
+  // By then the week is used up too.
+  l.put(l.cache, JSON.stringify({ fiveHour: 3, fiveHourResets: Date.now() + 6 * HOUR, sevenDay: 100, sevenDayResets: Date.now() + 90 * HOUR }));
+  const first = queued().items[0].wait.at;
+  l.clock.skew = HOUR + 90000;
+  await until(() => queued().items[0].wait.at > first + 80 * HOUR, "it has moved");
+  assert.deepEqual(person().got, []);
+  await until(() => JSON.parse(fs.readFileSync(path.join(W.appHome, "data/agent-orchestrator/queues.json"), "utf8")).byTerminal.t1.items[0].wait.at > first, "on the disk");
+  // Closed, and started again long after.
+  for (const timer of W.timers.splice(0)) clearInterval(timer);
+  view.close();
+  W.shared = {}; l.clock.skew = 100 * HOUR;
+  view = open();
+  await until(() => person().got.length, "it goes at the next start");
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.deepEqual(person().got, ["later"]);
+});
+
+test("Usage limit: a queue stops before it loses the next prompt to the limit, and one click has it go on after the reset", POSIX, async (t) => {
+  const l = await limits(t);
+  open();
+  const dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+  l.stop(HOUR);
+  for (const text of ["one", "two"]) { dialog.inQueueText.set_value(text); dialog.enqueueFromInput(cx); }
+  await until(() => queued()?.paused, "it stops");
+  assert.deepEqual([person().got, queued().items.length, W.notes.filter((n) => /额度已用完/.test(n.title)).length], [[], 2, 1]);
+  assert.match(queued().lastError, /Claude 额度已用完，.*恢复/);
+  const [one] = queued().items;
+  drawn(dialog).click(`ao-qw-${one.id}`);
+  await until(() => !queued().paused && queued().items[0].wait?.at, "it waits");
+  l.clock.skew = HOUR + 62000;
+  await until(() => person().got.length === 2, "both go");
+  assert.deepEqual(person().got, ["one", "two"]);
+
+  // The person knows better: resumed, it is not stopped again for the same reset. In `error` it is asked once, and nothing is sent.
+  l.stop(3 * HOUR);
+  dialog.inQueueText.set_value("three"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.paused, "it stops again");
+  drawn(dialog).click("ao-q-pause");
+  await until(() => person().got.length === 3, "sent all the same");
+  l.stop(4 * HOUR); person({ status: "error", turn: 9 });
+  dialog.inQueueText.set_value("four"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.paused, "also when the turn failed");
+  // Back at the queue only after the reset: that limit is over, and nothing waits for the next one.
+  drawn(dialog).click("ao-q-clear"); await until(() => !queued()?.items.length, "cleared");
+  drawn(dialog).click("ao-q-pause"); await until(() => !queued()?.paused, "resumed");
+  person({ status: "idle" }); l.stop(5 * HOUR);
+  l.put(l.cache, JSON.stringify({ fiveHour: 100, fiveHourResets: l.sec(5 * HOUR) * 1000, sevenDay: 1, sevenDayResets: Date.now() + 90 * HOUR }));
+  dialog.inQueueText.set_value("five"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.paused, "it stops at the next limit");
+  l.clock.skew = 6 * HOUR;
+  l.put(l.cache, JSON.stringify({ fiveHour: 2, fiveHourResets: Date.now() + 4 * HOUR, sevenDay: 1, sevenDayResets: Date.now() + 90 * HOUR }));
+  drawn(dialog).click(`ao-qw-${queued().items[0].id}`);
+  await until(() => person().got.at(-1) === "five", "it goes at once");
+  l.stop(9 * HOUR); person({ status: "error", turn: 30 });
+  dialog.inQueueText.set_value("six"); dialog.enqueueFromInput(cx);
+  await until(() => queued()?.paused, "and stops at the one after");
+  // Stopped for something else since: the click does not lift that.
+  const at = W.shared["agent-orchestrator.queues-state"].byTerminal.t1;
+  assert.equal(at.limited, at.lastError);
+  at.lastError = "something else";
+  drawn(dialog).click(`ao-qw-${at.items[0].id}`);
+  await until(() => queued().items[0].wait, "marked");
+  assert.equal(queued().paused, true);
 });

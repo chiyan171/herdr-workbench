@@ -2,8 +2,7 @@
 // widget say it this way. Nothing in it touches the app, so it runs under
 // node (limits.test.mjs).
 //
-//   fromCache()  the statusline's cache file as a weekly reading (the collector's rule, stateless)
-//   codexLast()  the widget's Codex reading of a session file; codexPick() it or the dialog's
+//   codexPick()  the widget's Codex reading (limit-read.js's codexLast) or the dialog's
 //   limitBlock() one limit: its percentage, the even-pace point, the verdict, the reset
 //   danger()     how bad a block is; byDanger() sorts blocks, the most in danger first
 //   verdict()    the dialog's two lines for one agent's weekly limit
@@ -48,61 +47,12 @@ export function dur(ms) {
 export const HALF_HOUR = 30 * 60_000;
 export function dryAt(ms) { return Math.round(ms / HALF_HOUR) * HALF_HOUR; }
 
-// The statusline's cache: the highest of its 7-day reading, the week's peak and its samples, when
-// they are of the same window; the peak alone when the statusline keeps each session's last
-// reading (`week.seen`): then the peak is what it believes, and the 7-day reading may be an idle
-// session's. collect.mjs's rule without a state folder (claudeStep(null)): the widget's fallback
-// when node can't run the collector's limits step.
-export function fromCache(text) {
-  let c;
-  try { c = JSON.parse(text); } catch { return null; }
-  if (!c || typeof c !== "object" || typeof c.sevenDay !== "number") return null;
-  const ms = (x) => { if (x === null || x === undefined) return null; const t = typeof x === "number" ? x : Date.parse(x); return Number.isFinite(t) ? t : null; };
-  const resets = ms(c.sevenDayResets);
-  let pct = c.sevenDay;
-  const w = c.week && typeof c.week === "object" ? c.week : null;
-  const samples = w && Array.isArray(w.samples) && ms(w.resets) === resets ? w.samples.filter((s) => Array.isArray(s) && Number.isFinite(s[1])) : [];
-  const judged = w && ms(w.resets) === resets && typeof w.peak === "number" && w.seen && typeof w.seen === "object";
-  if (judged) pct = w.peak;
-  else {
-    if (w && ms(w.resets) === resets && typeof w.peak === "number") pct = Math.max(pct, w.peak);
-    for (const s of samples) pct = Math.max(pct, s[1]);
-  }
-  const fiveHour = typeof c.fiveHour === "number" ? { pct: c.fiveHour, resets: ms(c.fiveHourResets) } : null;
-  return { pct, resets, samples, fiveHour };
-}
-
 // The widget's Codex, by collect.mjs's rules: readings of a window whose resets are this close
 // are of the same window (CODEX_JITTER_MS); a reading this many points under the believed one is
-// held (CHECK_POINTS), and believed as a reset once one at least CONFIRM_MS later is as low; lines
-// of a session file this close in time are a copy of another thread's history (CODEX_BURST_MS).
+// held (CHECK_POINTS), and believed as a reset once one at least CONFIRM_MS later is as low.
 const JITTER = 3 * HOUR_MS;
 const RESET_POINTS = 3;
 const CONFIRM_MS = 10 * 60_000;
-const BURST_MS = 50;
-
-// A rate_limits line of a Codex session file: { at, week, short } (each { pct, resets, windowMs }),
-// with `own` when it is a model's own limit (Spark's), not the account's.
-export function codexLine(line) {
-  let o;
-  try { o = JSON.parse(line); } catch { return null; }
-  const rl = o?.payload?.rate_limits;
-  if (!rl || typeof rl !== "object") return null;
-  const at = Date.parse(o.timestamp);
-  const ws = [rl.primary, rl.secondary].filter((x) => x && typeof x.used_percent === "number" && typeof x.resets_at === "number" && x.window_minutes > 0)
-    .map((x) => ({ pct: x.used_percent, resets: x.resets_at * 1000, windowMs: x.window_minutes * 60_000 }));
-  const own = (typeof rl.limit_name === "string" && rl.limit_name !== "") || (typeof rl.limit_id === "string" && rl.limit_id !== "codex");
-  return { at: Number.isFinite(at) ? at : null, week: ws.find((x) => x.windowMs === WEEK_MS) ?? null, short: ws.find((x) => x.windowMs < DAY_MS) ?? null, own };
-}
-
-// The newest reading of a session file's last rate_limits lines, copies of another thread's
-// history and a model's own limits left out, as the collector leaves them out. → codexLine's, or null
-export function codexLast(text) {
-  const xs = String(text ?? "").split("\n").map((x) => (x.trim() ? codexLine(x) : null)).filter(Boolean);
-  const near = (i, j) => j >= 0 && j < xs.length && xs[i].at !== null && xs[j].at !== null && Math.abs(xs[i].at - xs[j].at) <= BURST_MS;
-  for (let i = xs.length - 1; i >= 0; i--) if (!xs[i].own && !near(i, i - 1) && !near(i, i + 1)) return xs[i];
-  return null;
-}
 
 // The widget's Codex reading of one window kind (the week, the short one), from the newest session
 // file's and the dialog's ({ at, r: { pct, resets } }), with what it keeps between polls (`keep`:

@@ -1,6 +1,7 @@
 // Stands in for Claude Code in the test window. Compiled, not a script, because the mods identify an agent by its
 // process name. It reports status the way agents do (OSC 7501), echoes what it is sent and works 6 s per message, or as long
 // as `work 40` says. Its input box stays while it works, and what is sent then joins the turn, as in Claude Code.
+// `limit 90` ends the turn as a usage limit does that resets in 90 s: it reports `error`, and writes that into its session file.
 // ctrl+c stops the work, and quits when idle. It leaves the note Claude leaves about each running process,
 // and names its session as it quits. Every event goes to $HOME/stub-agent.log.
 #include <poll.h>
@@ -35,6 +36,15 @@ static void remember(const char *id) {
   FILE *f = fopen(record, "w");
   if (f) { fprintf(f, "{\"pid\":%d,\"sessionId\":\"%s\",\"kind\":\"interactive\"}", getpid(), id); fclose(f); atexit(forget); }
 }
+static void hit(int seconds) {
+  char path[1024], id[64];
+  if (!*session) { snprintf(id, sizeof id, "00000000-0000-4000-8000-%012d", getpid()); remember(id); }
+  snprintf(path, sizeof path, "%s/.claude/projects", getenv("HOME")); mkdir(path, 0700);
+  strlcat(path, "/-stub", sizeof path); mkdir(path, 0700);
+  strlcat(path, "/", sizeof path); strlcat(path, session, sizeof path); strlcat(path, ".jsonl", sizeof path);
+  FILE *f = fopen(path, "a");
+  if (f) { fprintf(f, seconds ? "{\"type\":\"assistant\",\"error\":\"rate_limit\",\"quotaLimits\":{\"status\":\"rejected\",\"rateLimitType\":\"five_hour\",\"resetsAt\":%ld}}\n" : "{\"type\":\"assistant\"}\n", (long)time(NULL) + seconds); fclose(f); }
+}
 static void state(const char *s) { printf("\033]7501;state=%s:app=claude-code\033\\", s); fflush(stdout); }
 static void box(void) { printf("\n────────────────────────────\n❯ "); fflush(stdout); }
 
@@ -61,7 +71,9 @@ int main(int argc, char **argv) {
     note("got", line);
     state("working"); printf("⏺ working on: %s\n", line); box();
     struct pollfd in = { .fd = 0, .events = POLLIN };
-    int seconds = 6;
+    int seconds = 6, limit = 0;
+    if (sscanf(line, "limit %d", &limit) == 1) { hit(limit); printf("\n⏺ You've hit your limit\n"); state("error"); box(); continue; }
+    if (*session) hit(0);
     sscanf(line, "work %d", &seconds);
     for (int i = 0; i < seconds * 10 && !stop; i++) if (poll(&in, 1, 100) == 1 && fgets(more, sizeof more, stdin)) {
       more[strcspn(more, "\n")] = 0;

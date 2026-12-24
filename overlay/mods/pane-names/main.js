@@ -397,6 +397,7 @@ export default class Pane extends View {
       }
       await cx.sleep(10);
     }
+    this._sendQueueOp({ kind: "restart-release", terminal: addr, token, sameSession: true }); // the hold may still come
     return { ok: false, code: "hold-timeout", reason: "等待 Prompt Queue 暂停落盘确认超时，已中止重启" };
   }
 
