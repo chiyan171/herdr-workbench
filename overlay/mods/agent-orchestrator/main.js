@@ -98,6 +98,9 @@ const pill = (id, label, t, active, action) =>
     .on_click(action)
     .child(label);
 
+/** The frame around a field takes the click its padding would swallow. `e`: the element that has the padding, or is around it. */
+const frame = (e, id, state) => e.id(id).on_click(() => state.focus());
+
 function activeContext() {
   const sp = (spaces() ?? []).find((s) => s.active) ?? null;
   const tab = sp?.tabs?.find((tb) => tb.active) ?? null;
@@ -574,7 +577,7 @@ export default class AgentOrchestrator extends View {
       clearQueue(this.queueStore, op.terminal);
       qDirty = true;
     } else if (op.kind === "put-back") {
-      putBackItems(this.queueStore, op.terminal, op.items, op.at);
+      putBackItems(this.queueStore, op.terminal, op.items, op.at, op.was);
       qDirty = true;
     } else if (op.kind === "pause") {
       setPaused(this.queueStore, op.terminal, op.paused);
@@ -979,8 +982,9 @@ export default class AgentOrchestrator extends View {
 
   removeQueued(op, items, at, cx) {
     const terminal = this.selectedTerminal;
+    const { title, gone, goneAt } = shared(SH_QSTATE)?.byTerminal?.[terminal] ?? {};
     this.sendOp({ ...op, terminal });
-    this.offerUndo("条指令", items[0].text, items.length, () => this.sendOp({ kind: "put-back", terminal, items, at }), cx);
+    this.offerUndo("条指令", items[0].text, items.length, () => this.sendOp({ kind: "put-back", terminal, items, at, was: { title, gone, goneAt } }), cx);
   }
 
   enqueueFromInput(cx) {
@@ -989,7 +993,7 @@ export default class AgentOrchestrator extends View {
     this.sendOp({ kind: "enqueue", terminal: this.selectedTerminal, text });
     this.inQueueText.set_value?.("");
     this.error = null;
-    this.statusMsg = "已加入队列，将在终端 idle/done 稳定后自动发送";
+    this.statusMsg = shared(SH_QSTATE)?.byTerminal?.[this.selectedTerminal]?.paused ? "已加入队列。队列暂停中，恢复后才会发送" : "已加入队列，将在终端 idle/done 稳定后自动发送";
     cx.notify();
   }
 
@@ -998,6 +1002,7 @@ export default class AgentOrchestrator extends View {
     const terminal = this.selectedTerminal;
     this.edit = { terminal, id, text };
     this.inEdit.set_value(text);
+    this.inEdit.set_selected_range({ start: text.length, end: text.length });
     this.inEdit.focus();
     this.field = this.inEdit; // focus from code, before it is drawn, gives no "focus" event
     this.sendOp({ kind: "editing", terminal, itemId: id });
@@ -1417,13 +1422,13 @@ export default class AgentOrchestrator extends View {
       .when(editing, (e) => e.child(v_flex().p(10).gap(7).rounded(7).bg(t.surface).border_1().border_color(t.border)
         .child(h_flex().gap(8)
           .child(v_flex().flex_1().gap(3).child(div().text_size(11).text_color(t.dim).child("名称"))
-            .child(h_flex().h(26).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.input).child(Input.new(this.inName).flex_1().min_w(0).text_size(12))))
+            .child(frame(h_flex().h(26).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.input), "ao-f-inName", this.inName).child(Input.new(this.inName).flex_1().min_w(0).text_size(12))))
           .child(v_flex().flex_1().gap(3).child(div().text_size(11).text_color(t.dim).child("命令 (CLI)"))
-            .child(h_flex().h(26).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.input).child(Input.new(this.inCmd).flex_1().min_w(0).text_size(12)))))
+            .child(frame(h_flex().h(26).px(7).items_center().rounded(5).bg(t.background).border_1().border_color(t.input), "ao-f-inCmd", this.inCmd).child(Input.new(this.inCmd).flex_1().min_w(0).text_size(12)))))
         .child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child("参数 (Args)"))
-          .child(Textarea.new(this.inArgs).h(44).px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.input)))
+          .child(frame(v_flex().flex_none(), "ao-f-inArgs", this.inArgs).child(Textarea.new(this.inArgs).h(44).px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.input))))
         .child(v_flex().gap(3).child(div().text_size(11).text_color(t.dim).child("环境变量 (可选，每行 KEY=VALUE)"))
-          .child(Textarea.new(this.inEnv).h(44).px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.input)))
+          .child(frame(v_flex().flex_none(), "ao-f-inEnv", this.inEnv).child(Textarea.new(this.inEnv).h(44).px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.input))))
         .child(h_flex().justify_end().gap(6)
           .child(btn("ao-prof-cancel", "取消", t, (_e, cx) => this.leaveOpenForm(cx)))
           .child(btn("ao-prof-save", "保存 Profile", t, (_e, cx) => this.saveProfileEdit(cx), { accent: true })))))
@@ -1475,12 +1480,10 @@ export default class AgentOrchestrator extends View {
           }, { enabled: Boolean(this.selectedTerminal) }))
           .child(btn("ao-q-clear", "清空", t, (_e, cx) => this.removeQueued({ kind: "clear" }, qState.items, 0, cx), { enabled: qState.items.length > 0, danger: true }))))
       .children(this.fileNote(t, "queues"))
-      .child(h_flex().gap(5).items_center().flex_wrap()
+      .child(h_flex().id("ao-queue-targets").flex_none().max_h(80).overflow_y_scroll().gap(5).items_center().flex_wrap()
         .child(div().text_size(11).text_color(t.dim).child("目标终端:"))
-        .children(liveTerms.slice(0, 6).map((tm) => {
-          const addr = String(tm.address ?? tm.id);
-          return pick(addr, tm.title || addr, shared(SH_QCOUNTS)?.[addr]?.count);
-        }))
+        .children(liveTerms.map((tm) => [tm, String(tm.address ?? tm.id)]).filter(([tm, addr]) => isAgentTerminal(tm) || addr === this.selectedTerminal || shared(SH_QCOUNTS)?.[addr])
+          .map(([tm, addr]) => pick(addr, tm.title || addr, shared(SH_QCOUNTS)?.[addr]?.count)))
         .children(goneTerms.map(([addr, q]) => pick(addr, `${q.title || addr} · ${q.gone === "away" ? "不在线" : "已关闭"}`, q.items.length))))
       .child(div().text_size(11).text_color(st === "blocked" ? t.ansi1 : t.dim).child(`状态: ${statusLabel}${qState.inFlight ? " · 正在投递…" : ""}`))
       .when(heirs.length > 0, (e) => e.child(h_flex().gap(5).items_center().flex_wrap()
@@ -1498,7 +1501,7 @@ export default class AgentOrchestrator extends View {
         .child(v_flex().id("ao-queue-scroll").absolute().inset_0().overflow_y_scroll().gap(6)
           .when(!qState.items.length, (e) => e.child(div().text_color(t.dim).text_size(12).child("当前队列为空。在下方输入指令加入队列，Agent 忙完进入 idle/done 后将自动按 FIFO 顺序发送。")))
           .children(qState.items.map((it, idx) => (this.edit?.id === it.id ? v_flex().flex_none().p(8).gap(6).rounded(6).bg(t.surface)
-            .child(Textarea.new(this.inEdit).h(84).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input))
+            .child(frame(v_flex().flex_none(), "ao-f-inEdit", this.inEdit).child(Textarea.new(this.inEdit).h(84).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input)))
             .child(h_flex().justify_end().gap(6).items_center()
               .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child("改完之前不会发出"))
               .child(btn(`ao-qx-${it.id}`, "取消", t, (_e, cx) => this.leaveOpenForm(cx)))
@@ -1511,7 +1514,7 @@ export default class AgentOrchestrator extends View {
             .child(btn(`ao-qn-${it.id}`, "现在发送", t, (_e, cx) => { this.sendOp({ kind: "send-now", terminal: this.selectedTerminal, itemId: it.id }); cx.notify(); }, { enabled: canSend }))
             .child(btn(`ao-qr-${it.id}`, "删", t, (_e, cx) => this.removeQueued({ kind: "remove", itemId: it.id }, [it], idx, cx), { danger: true }))))))
         .child(scrollLane("ao-queue-scroll")))
-      .child(Textarea.new(this.inQueueText).h(64).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input))
+      .child(frame(v_flex().flex_none(), "ao-f-inQueueText", this.inQueueText).child(Textarea.new(this.inQueueText).h(64).px(8).py(6).rounded(6).bg(t.background).border_1().border_color(t.input)))
       .child(h_flex().justify_end().gap(6)
         .child(btn("ao-q-enq", `＋ 加入排队 (${isWinPlatform(app()?.platform) ? "Ctrl+Enter" : "Cmd+Enter"})`, t, (_e, cx) => this.enqueueFromInput(cx), { enabled: Boolean(this.selectedTerminal && this.inQueueText.value().trim()), accent: true })));
   }
@@ -1557,7 +1560,7 @@ export default class AgentOrchestrator extends View {
                 )))))
             .child(scrollLane("ao-handoff-profiles-scroll"))));
       })
-      .child(Textarea.new(this.inHandoffNote).h(54).px(8).py(5).rounded(6).bg(t.background).border_1().border_color(t.input))
+      .child(frame(v_flex().flex_none(), "ao-f-inHandoffNote", this.inHandoffNote).child(Textarea.new(this.inHandoffNote).h(54).px(8).py(5).rounded(6).bg(t.background).border_1().border_color(t.input)))
       .child(div().flex_1().min_h(0).relative().rounded(6).bg(t.surface).border_1().border_color(t.border)
         .child(v_flex().id("ao-handoff-scroll").absolute().inset_0().overflow_y_scroll().p(8)
           .child(div().text_size(11).text_color(t.muted).child(preview || "正在采集最近终端输出与 Git 摘要…")))
@@ -1597,16 +1600,14 @@ export default class AgentOrchestrator extends View {
             .child(pill("ao-wt-gl", "GitLab MR", t, this.wtForgeKind === "gitlab", (_e, cx) => { this.wtForgeKind = "gitlab"; cx.notify(); }))))
         .child(v_flex().flex_none().gap(3)
           .child(div().flex_none().text_size(11).text_color(t.dim).child(this.wtSourceKind === "pr" ? `PR / MR 编号（从远端 ${this.wtRemote}${this.p.prRepo ? ` · ${this.p.prRepo}` : ""} 拉取）` : "分支名称"))
-          .child(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input)
-            .child(Input.new(this.inWtBranch).flex_1().min_w(0).text_size(12.5))))
+          .child(frame(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input), "ao-f-inWtBranch", this.inWtBranch).child(Input.new(this.inWtBranch).flex_1().min_w(0).text_size(12.5))))
         .child(v_flex().flex_none().gap(3)
           .child(div().flex_none().text_size(11).text_color(t.dim).child("Worktree 存放父目录（可选，留空放主仓库同级）"))
-          .child(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input)
-            .child(Input.new(this.inWtBase).flex_1().min_w(0).text_size(12))))
+          .child(frame(h_flex().flex_none().h(28).px(8).items_center().rounded(6).bg(t.background).border_1().border_color(t.input), "ao-f-inWtBase", this.inWtBase).child(Input.new(this.inWtBase).flex_1().min_w(0).text_size(12))))
         .when(Boolean(previewPath), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).truncate().child(`目标路径: ${previewPath}`)))
         .child(v_flex().flex_none().gap(3)
           .child(div().flex_none().text_size(11).text_color(t.dim).child("初始化命令（可选，存在这台电脑，这个仓库以后都用它；成功后才启动 Agent）"))
-          .child(Textarea.new(this.inSetup).h(48).px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.input)))
+          .child(frame(v_flex().flex_none(), "ao-f-inSetup", this.inSetup).child(Textarea.new(this.inSetup).h(48).px(8).py(4).rounded(6).bg(t.background).border_1().border_color(t.input))))
         .child(v_flex().flex_none().gap(5)
           .child(h_flex().flex_none().gap(6).items_center().justify_between()
             .child(pill("ao-wt-auto", this.wtStartAgent ? "✓ 创建后自动拉起 Agent" : "□ 仅创建 Space", t, this.wtStartAgent,
@@ -1759,8 +1760,8 @@ export default class AgentOrchestrator extends View {
                   : this.renderWorktreeClose(t, cx),
       )
       .when(Boolean(this.error), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi1).child(this.error)))
-      .when(Boolean(this.statusMsg && !this.error), (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).child(this.statusMsg)))
-      .child(h_flex().flex_none().justify_end()
+      .child(h_flex().flex_none().gap(8).items_center().justify_end()
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.ansi2).child((!this.error && this.statusMsg) || "")) // in this row, so that it moves nothing
         .child(btn("ao-close", "关闭 (Esc)", t, (_e, cx) => this.closeDialog(cx))))
       .when(Boolean(this.undo), (e) => e.child(this.undoBar(t)))
       .when(Boolean(this.leaving), (e) => e.child(leaveQuestion(this, t)));

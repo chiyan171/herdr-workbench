@@ -202,9 +202,11 @@ export function clearQueue(store, addr) {
   entry.lastError = null;
 }
 
-/** Puts items that were taken off the queue back at `at`. */
-export function putBackItems(store, addr, items, at) {
-  ensureEntry(store, addr).items.splice(at, 0, ...items);
+/** Puts items that were taken off the queue back at `at`. `was`: what the entry said of its terminal, for one that has gone with its last item. */
+export function putBackItems(store, addr, items, at, was) {
+  const known = store.byTerminal[addr], entry = ensureEntry(store, addr);
+  if (!known && was?.gone) Object.assign(entry, was, { paused: true });
+  entry.items.splice(at, 0, ...items);
 }
 
 /** Gives everything a terminal's queue holds to another terminal, behind what is there. */

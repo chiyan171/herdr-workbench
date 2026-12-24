@@ -32,7 +32,8 @@ const kit = `
     constructor() { this.text = ""; }
     value() { return this.text; }
     set_value(v) { this.text = String(v); }
-    on() {} focus() {} release() {}
+    set_selected_range(r) { this.range = r; }
+    on() {} focus() { globalThis.__aoLive.focused = this; } release() {}
   }
   class Line extends Field { set_value(v) { super.set_value(String(v).replace(/[\\r\\n]/g, "")); } } // as in Herdr: one line only
   export class View {}
@@ -343,6 +344,14 @@ test("Prompt Queue: when a terminal leaves the list its prompts stay, paused, an
     const dialog = open({ mode: "queue", overlay: "o1", terminal: "t2" });
     assert.ok(drawn(dialog).text.includes("Claude t1 · 已关闭 (3)"));
     drawn(dialog).click("ao-qt-t1");
+    // Cleared by mistake: they come back as they were, and nobody is told a second time that it was closed.
+    drawn(dialog).click("ao-q-clear");
+    await later();
+    assert.equal(state("t1"), undefined);
+    drawn(dialog).click("ao-undo-ok");
+    await later();
+    assert.deepEqual([texts(state("t1")), state("t1").paused, W.notes.length], [["one", "two", "three"], true, 1]);
+    assert.ok(drawn(dialog).text.includes("Claude t1 · 已关闭 (3)"));
     assert.ok(["one", "two", "three", "终端已关闭"].every((x) => drawn(dialog).text.includes(x)));
     drawn(dialog).click("ao-qm-t2");
     await until(() => person().got.length === 3, "t2 got them", 30000);
@@ -350,6 +359,28 @@ test("Prompt Queue: when a terminal leaves the list its prompts stay, paused, an
     assert.equal(state("t1"), undefined);
     await until(() => !state("t2").inFlight, "the last one is over"); // its message would land in the next test
   } finally { Date.now = now; }
+});
+
+test("Prompt Queue: every agent can be picked, and adding an item says what happens to it without moving the button", POSIX, async () => {
+  open();
+  person({ status: "working" });
+  const list = (n, agent) => Array.from({ length: n }, (_, i) => ({ address: `${agent ? "a" : "s"}${i}`, title: `${agent ? "Agent" : "Shell"} ${i}`, state: "live", status: agent ? "working" : "", program: { agent, shell: !agent } }));
+  W.terminals = () => [...list(9, false), ...list(9, true)];
+  const dialog = open({ mode: "queue", overlay: "o1", terminal: "s3" }), rows = () => dialog.render(cx).kids.length;
+  assert.deepEqual(drawn(dialog).text.match(/(Agent|Shell) \d/g), ["Shell 3", ...Array.from({ length: 9 }, (_, i) => `Agent ${i}`)]);
+  drawn(dialog).click("ao-qt-a8");
+  drawn(dialog).click("ao-f-inQueueText"); // the padding inside its border is no part of the field
+  assert.equal(W.focused, dialog.inQueueText);
+  const before = rows(), add = (text) => { dialog.inQueueText.set_value(text); drawn(dialog).click("ao-q-enq"); };
+  add("one");
+  assert.match(drawn(dialog).text, /自动发送/);
+  assert.equal(rows(), before);
+  drawn(dialog).click("ao-q-pause");
+  await until(() => W.shared["agent-orchestrator.queues-state"].byTerminal.a8?.paused, "paused");
+  add("two");
+  assert.match(drawn(dialog).text, /队列暂停中，恢复后才会发送/);
+  assert.doesNotMatch(drawn(dialog).text, /自动发送/);
+  await until(() => W.shared["agent-orchestrator.queues-state"].byTerminal.a8.items.length === 2, "both are there");
 });
 
 for (const platform of ["macos", "windows"]) {
@@ -413,6 +444,7 @@ test("Prompt Queue: an item is changed in its place, waits while it is being cha
   const [one, two] = queued().items;
   drawn(dialog).click(`ao-qe-${one.id}`);
   assert.equal(dialog.inEdit.value(), "one");
+  assert.deepEqual(dialog.inEdit.range, { start: 3, end: 3 }, "typing goes on behind the text");
   dialog.inEdit.set_value("one, but better");
   person({ status: "idle" }); // the turn ends in the middle of the sentence
   await new Promise((r) => setTimeout(r, 2500));
