@@ -386,6 +386,35 @@ test("a host that still runs from before an update is replaced, whichever mod is
   }
 });
 
+test("a host that is slow to answer, as on a busy Mac, keeps its pages", { skip, timeout: 60000 }, async () => {
+  const { ensureWebViewDaemon, wvState } = await import("../overlay/mods/file-editor/webview-bridge.js");
+  const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js");
+  const cx = { sleep, notify() {}, spawn(fn) { cx.job = fn(cx); } };
+  W.platform = "macos";
+  W.home = path.join(tmp, "app-slow");
+  const data = path.join(W.home, "data/web-viewer"), state = path.join(data, "daemon.json");
+  fs.mkdirSync(data, { recursive: true });
+  let asked = 0, late = 0;
+  const slow = http.createServer((q, r) => setTimeout(() => r.end(JSON.stringify({ ok: true, exists: true, title: "still here" })), (asked++, late))).listen(0, "127.0.0.1");
+  await new Promise((r) => slow.once("listening", r));
+  fs.writeFileSync(state, JSON.stringify({ v: 3, pid: process.pid, port: slow.address().port, token: "t" }));
+  let ran = 0;
+  const exec = W.exec;
+  W.exec = async () => { ran++; return { code: 1, stdout: "", stderr: "" }; };
+  try {
+    late = 2200; // longer than the first try of either mod
+    W.shared.set("web.daemon", null);
+    assert.equal((await ensureWebViewDaemon(sleep, true)).port, slow.address().port);
+    W.shared.set("web.daemon", null);
+    const view = Object.assign(new WebViewer(), { tabId: "x", urlInput: {}, targetUrl: "" });
+    view.sendAction("reload", cx);
+    await cx.job;
+    assert.deepEqual([view.title, ran, fs.existsSync(state)], ["still here", 0, true], "no second host, and the file by which the next one finds it is there");
+    late = 0;
+    assert.equal((await wvState("x", sleep)).title, "still here");
+  } finally { W.exec = exec; slow.close(); }
+});
+
 test("a host that starts leaves alone a program that has the old one's number by now", { skip, timeout: 30000 }, async () => {
   const data = path.join(tmp, "after-a-crash"), state = path.join(data, "daemon.json");
   fs.mkdirSync(data);

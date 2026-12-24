@@ -8,7 +8,7 @@ import {
   appHome, checking, exec, focused, home, layout, nextCommand, notify, panes, props, run,
   setShared, settings, shared, spaces, theme, window as app,
 } from "herdr";
-import { readFile, unlink } from "fs/promises";
+import { readFile } from "fs/promises";
 import {
   TOOLBAR_HEIGHT, estimateStageRect, normalizeWebInput, rectSignature,
   resolveOwnPane, shouldResyncFromDaemonState, shouldRetryWebViewDaemonError,
@@ -50,7 +50,9 @@ async function readLiveDaemon(sleepFn = null) {
   try {
     const st = JSON.parse(await readFile(stateFile(), "utf8"));
     if (st?.v !== HOST_VERSION || !st.port || !st.token) return null;
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } }, 600, sleepFn);
+    const ask = (ms) => fetchWithTimeout(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } }, ms, sleepFn);
+    // On a busy Mac the answer comes late. A host taken for dead is replaced, and its pages go, with what was typed in them.
+    const r = await ask(600).catch((e) => { if (!/timeout/.test(e?.message)) throw e; return ask(8000); });
     return r.ok ? st : null;
   } catch { return null; }
 }
@@ -147,7 +149,6 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
     if (retry && shouldRetryWebViewDaemonError(e)) {
       cachedDaemon = null;
       try { setShared("web.daemon", null); } catch {}
-      if (e?.httpStatus === 401 || e?.httpStatus === 403 || (e?.httpStatus >= 500)) await unlink(stateFile()).catch(() => {});
       return daemonReq(method, ep, payload, false, sleepFn);
     }
     throw e;

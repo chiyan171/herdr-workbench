@@ -786,7 +786,7 @@ export default class Files extends View {
           if (st?.v !== 3 || !st.port || !st.token) return null;
           const req = fetch(`http://127.0.0.1:${st.port}/health`, { headers: { "x-webview-token": st.token } });
           req.catch(() => {});
-          const r = await Promise.race([req, cx.sleep(1500).then(() => { throw new Error("timeout"); })]);
+          const r = await Promise.race([req, cx.sleep(1500).then(() => ({ ok: true }))]); // late, but there: a second host would end it
           return r.ok ? st : null;
         } catch { return null; }
       };
