@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **更新后定时后台用上新版本**: Installing an update restarts the scheduler also when its login item is off.
 - **不打开定时面板任务也会执行**: Saved tasks run as soon as Herdr is open, and the list says when a reboot would hold them back.
 - **提示词不会再落进 Shell**: If a task's agent terminal has turned into a plain shell, a new agent is started instead of running the prompt as a command.
 - **以短横线开头的提示词能发送**: A live-terminal task whose prompt begins with `- ` is now sent.

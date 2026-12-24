@@ -491,3 +491,8 @@ test("SR13: the panel says when saved tasks will not run by themselves", async (
   view.launchAgent = { supported: true, installed: true, loaded: true };
   assert.equal(hint(), false);
 });
+
+test("SR14: an update replaces the running daemon, or it would keep the old code until the next reboot", () => {
+  const install = fs.readFileSync(new URL("../install.sh", import.meta.url), "utf8");
+  assert.match(install, /kickstart -k "gui\/\$\(id -u\)\/com\.herdr\.scheduler"[^\n]*\n\s*else\n[^\n]*\n\s*pkill -f "\$TARGET\/mods\/scheduler\/scheduler-daemon\.mjs"/);
+});
