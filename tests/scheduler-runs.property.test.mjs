@@ -107,3 +107,43 @@ test("SR2: a task whose start can't be noted does not run, or it would run again
   fs.chmodSync(b.dir, 0o700);
   assert.deepEqual(fs.readdirSync(out), []);
 });
+
+test("SR3: trying a one-time task out leaves its real run in place, and a finished one runs again when given a new time", { skip: NO_SH }, async (t) => {
+  clock(t, "2027-03-01T10:00:00");
+  const b = box(t);
+  await b.open();
+  const lines = (name) => b.text(name).split("\n").filter(Boolean).length;
+  const { id } = await b.save("echo x >> ran", { schedule: once("2027-03-02 09:00") });
+  await b.req("/jobs/run", { id, wait: true });
+  assert.equal((await b.job(id)).enabled, true, "tried out the day before: still on");
+  await b.tickAt("2027-03-02T09:00:05");
+  assert.equal(lines("ran"), 2);
+  assert.equal((await b.job(id)).enabled, false, "done: off");
+
+  // Tried out just before its time and still running then: the real run is not lost.
+  const { id: close } = await b.save("echo x >> close; sleep 0.5", { schedule: once("2027-03-02 10:00") });
+  t.mock.timers.setTime(new Date("2027-03-02T09:59:58").getTime());
+  await b.req("/jobs/run", { id: close });
+  await until("it runs", () => lines("close") === 1);
+  t.mock.timers.setTime(new Date("2027-03-02T10:00:01").getTime());
+  await b.idle(close);
+  await b.tickAt("2027-03-02T10:00:09");
+  assert.equal(lines("close"), 2);
+
+  // A new time switches a finished task on again, whatever else is saved with it. A paused one stays paused.
+  const edit = (id, prompt, schedule) => b.req("/jobs/save", { id, name: "t", agent: "shell", cwd: b.dir, prompt, schedule });
+  assert.equal((await edit(id, "echo x >> ran; true", once("2027-03-02 09:00"))).job.enabled, false, "same time: stays off");
+  assert.equal((await edit(id, "echo x >> ran", once("2027-03-03 09:00"))).job.enabled, true);
+  const { id: paused } = await b.save("echo x >> paused", { schedule: once("2027-03-02 12:00") });
+  await b.req("/jobs/run", { id: paused, wait: true });
+  await b.req("/jobs/toggle", { id: paused, enabled: false });
+  assert.equal((await edit(paused, "echo x >> paused", once("2027-03-03 09:00"))).job.enabled, false);
+  await b.tickAt("2027-03-03T09:00:05");
+  assert.equal(lines("ran"), 3);
+  assert.equal(lines("paused"), 1);
+
+  // Missed for good, then run by hand: that was the run.
+  const { id: missed } = await b.save("echo x >> missed", { schedule: once("2027-03-03 08:00") });
+  await b.req("/jobs/run", { id: missed, wait: true });
+  assert.equal((await b.job(missed)).enabled, false);
+});

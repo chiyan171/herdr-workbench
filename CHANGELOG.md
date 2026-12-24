@@ -17,6 +17,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Agents grouped views keep a finished space in place**: `Grouped by space` and `Grouped by space · Priority` now order spaces by when one of their agents last started (working, or blocked asking), most recent first, as Codex / Claude Code / Paseo float the project last worked in. A space no longer drops back down the moment its agents finish or are read; it moves only when another space starts after it. The record persists across restarts (`scopes.started`); spaces never started keep the former urgency order after them. `Priority` and `Active · Priority` are unchanged. Locked by `AR1–AR5`.
 
 ### Fixed
+- **试跑一次性任务不再取消它**: Running a one-time task early no longer cancels its real run, and a finished one runs again when you give it a new time.
 - **错过的定时任务会补跑**: A task missed while the scheduler was off now runs once when it is back, within its grace time.
 - **重置 Shell 不会执行没打完的命令**: `重置 Shell` clears a command that was left half typed instead of running it.
 - **恢复会话不会执行没打完的命令**: Resuming a suspended session leaves text waiting at the old terminal's prompt alone and opens the session in a new tab. Resuming several sessions at once starts all of them.

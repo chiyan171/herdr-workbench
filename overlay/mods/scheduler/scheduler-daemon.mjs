@@ -15,7 +15,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   buildRunSpec, computeNextRuns, extractSessionIdFromOutput, matchesSchedule,
-  normalizeJob, validateSchedule,
+  normalizeJob, parseOnceTimestamp, validateSchedule,
 } from "./schedule-engine.js";
 
 const HOME = os.homedir();
@@ -175,6 +175,11 @@ export function setLaunchAgentEnabled(enabled, { stateFile, dataRoot, daemonScri
     if (r2.status !== 0) throw new Error((r.stderr || r2.stderr || "launchctl failed").trim());
   }
   return getLaunchAgentStatus({ force: true });
+}
+
+/** Does a run at `ms` count as the run of this one-time task? One before its time only tried it out. */
+function onceDue(job, ms) {
+  return job.schedule?.mode === "once" && Math.floor(ms / 60000) >= Math.floor(parseOnceTimestamp(job.schedule.at) / 60000);
 }
 
 function summarizeOutput(stdout, stderr) {
@@ -450,7 +455,7 @@ export async function createSchedulerDaemon({
       latestJob.lastSummary = summary;
       latestJob.lastDurationMs = res.durationMs;
       latestJob.runCount = (latestJob.runCount || 0) + 1;
-      if (latestJob.schedule?.mode === "once" && status === "ok") latestJob.enabled = false;
+      if (onceDue(latestJob, runState.startedAt) && status === "ok") latestJob.enabled = false;
       saveJobs();
       appendRun(jobId, rec);
       return { ok: status === "ok", status, record: rec };
@@ -566,6 +571,9 @@ export async function createSchedulerDaemon({
           patch.sessionInitialized = false;
           patch.turnsInSession = 0;
         }
+        // Its run switched it off, not the person, so a new time switches it on again.
+        if (existing && !existing.enabled && existing.lastStatus === "ok" && onceDue(existing, existing.lastRunAt)
+          && JSON.stringify(patch.schedule) !== JSON.stringify(existing.schedule)) patch.enabled ??= true;
         const merged = normalizeJob({ ...(existing || {}), ...patch, id: existing?.id || body.id, updatedAt: Date.now() });
         if (idx >= 0) jobs[idx] = merged;
         else jobs.unshift(merged);
