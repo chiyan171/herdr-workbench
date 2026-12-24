@@ -13,7 +13,7 @@ const UNPACK = 'import { inflateRawSync as open } from "node:zlib"; await import
 
 // `on`: the machine, null for this one. Nothing is installed on another machine: it gets the script with the question.
 export async function askTurns(command, data, on, { exec, home, appHome, platform }) {
-  const file = `${appHome}/mods/git-diff/turns.mjs`, given = JSON.stringify(data), timeout = command === "start" || command === "end" ? 20000 : 70000;
+  const file = `${appHome}/mods/git-diff/turns.mjs`, given = JSON.stringify(data), timeout = command === "start" ? 20000 : 190000;
   const node = on && platform !== "windows" ? null : await findNodeBin({ exec, home, appHome, platform });
   if (!node && (!on || platform === "windows")) throw new Error(NO_NODE);
   const lost = (e) => { throw Object.assign(e, { lost: true }); }; // no answer: nobody knows how far it came

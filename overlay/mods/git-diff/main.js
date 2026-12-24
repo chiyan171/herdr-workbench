@@ -40,7 +40,7 @@ import { findRanges, findRows, foundPart, foundPieces } from "./find.js";
 import { guard } from "./git-guard.js";
 import FilePicker, { FILE_PICK } from "./file-picker.js";
 import ReviewNotes from "./notes.js";
-import Turns, { turnSaid } from "./turns.js";
+import Turns, { turnSaid, verbOf } from "./turns.js";
 import { findNodeBin, isWinPlatform, pathUnder } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
 
@@ -1204,7 +1204,7 @@ printf '\\n%s:END\\n' "$B"`;
     const { note, warn } = turnSaid(this.req.source.turn);
     return v_flex().flex_none().px(8).py(4).gap(3).border_b(1).border_color(t.border)
       .child(h_flex().items_center().gap(8)
-        .child(this.button(t, "gd-turn-back", null, "先列出会改动哪些文件，再决定", "turn-back", { label: this.req.source.turn.kind === "back" ? "恢复…" : "撤回这一轮…" }))
+        .child(this.button(t, "gd-turn-back", null, "先列出会改动哪些文件，再决定", "turn-back", { label: this.req.source.turn.kind === "back" ? `${verbOf(this.req.source.turn)}…` : "撤回这一轮…" }))
         .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(note)))
       .children(warn.map((text) => div().text_size(11).text_color(t.blocked).child(text)));
   }

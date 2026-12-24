@@ -37,6 +37,10 @@ export function repo(files = {}, { commit = true, dir } = {}) {
 
 // Windows is played by a node that says it is on Windows.
 const AS_WINDOWS = `data:text/javascript,${encodeURIComponent('Object.defineProperty(process, "platform", { value: "win32" });')}`;
+// One whose clock is `ms` ahead, and one on another computer: the number of its program means nothing here.
+export const ahead = (ms) => `data:text/javascript,${encodeURIComponent(`const now = Date.now; Date.now = () => now() + ${ms};`)}`;
+export const computer = (name) => `data:text/javascript,${encodeURIComponent(`import os from "node:os"; os.hostname = () => ${JSON.stringify(name)}; const pid = process.pid + 5000000; Object.defineProperty(process, "pid", { value: pid });`)}`;
+export const DAY = 86400000;
 export const tell = (command, data, { windows, more, load = [], cwd, child: started } = {}) => new Promise((resolve) => {
   const child = spawn(process.execPath, [...[...(windows ? [AS_WINDOWS] : []), ...load].flatMap((code) => ["--import", code]), ENGINE, command, JSON.stringify(data)], { cwd, env: { ...env, ...more } });
   started?.(child);
@@ -51,6 +55,10 @@ export const begin = async (r, o = {}) => (await ask("start", { cwd: r.root, ter
 export const finish = (r, id, o) => ask("end", { root: r.root, id }, o);
 export const plan = (r, id, agents = [], o) => ask("plan", { root: r.root, id, agents }, o);
 export const kept = async (r, o) => (await ask("list", { cwd: r.root }, o)).turns;
+// The rows of the list that have a button, by the rule of git-diff/turns.js.
+export const offered = async (r) => (await kept(r)).filter((t) => t.kind !== "damaged" && !t.begun && (!t.undone || t.news));
+// Presses it and says yes, also when some files stay as they are.
+export const press = async (r, id, o) => { const p = await plan(r, id, [], o); assert.equal(p.stop, false, JSON.stringify([p.refused, p.blocked])); return ask("back", { root: r.root, id, agents: [], sure: p.sure }, o); };
 export async function takeBack(r, id, o) {
   const p = await plan(r, id, [], o);
   assert.deepEqual([p.refused, p.blocked], [null, []]);

@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { age, ask, env, files, finish, kept, plan, posix, repo, run, takeBack, tell, tmp, turn } from "./turns-repo.mjs";
+import { DAY, ahead, ask, env, files, finish, kept, plan, posix, repo, run, takeBack, tell, tmp, turn } from "./turns-repo.mjs";
 
 const lines = (edit = {}, n = 30) => Array.from({ length: n }, (_, i) => edit[i] ?? `line ${i}`).join("\n") + "\n";
 const mode = (r, name) => (fs.lstatSync(r.at(name)).mode & 0o777).toString(8);
@@ -16,7 +16,13 @@ const mac = { skip: process.platform !== "darwin" && "a disk where upper and low
 // ---- names, modes and settings
 
 test("TS5: a name that only changed its upper and lower case, or how é is written, is one file: it is never deleted", mac, async () => {
-  const back = async (r, id, want) => { const was = files(r), b = await takeBack(r, id); assert.deepEqual(files(r), want); await takeBack(r, b.id); assert.deepEqual(files(r), was); };
+  // The name stays as it is written now, and that is said. What is in the file is taken back.
+  const back = async (r, t, want, cased) => {
+    const was = files(r), b = await takeBack(r, t.id), as = (all) => Object.fromEntries(Object.entries(all).map(([name, text]) => [name.toLowerCase(), text]));
+    assert.deepEqual([as(files(r)), Object.keys(files(r)).sort()], [as(want), Object.keys(was).sort()]);
+    assert.deepEqual(t.left.filter((l) => l.why === "case").map((l) => l.path), cased);
+    await takeBack(r, b.id); assert.deepEqual(files(r), was);
+  };
   for (const how of ["git", "disk"]) for (const more of [false, true]) {
     const r = repo({ "Readme.md": lines(), "Src/a.js": "a\n", "Src/b.js": "b\n", "x": "x\n" }), before = files(r);
     const t = await turn(r, () => {
@@ -25,14 +31,14 @@ test("TS5: a name that only changed its upper and lower case, or how é is writt
     });
     // By hand, Git goes on with the names it has. The turn then has only what else changed.
     if (how === "disk" && !more) { assert.equal(t.empty, true); continue; }
-    if (how === "git") await back(r, t.id, before);
+    if (how === "git") { if (more) await back(r, t, before, ["README.md", "src/a.js", "src/b.js"]); else assert.deepEqual((await plan(r, t.id)).files, []); }
     else { await takeBack(r, t.id); assert.deepEqual([r.text("readme.md"), r.text("src/a.js"), r.text("src/b.js")], [lines(), "a\n", "b\n"]); }
   }
   // A file that was never added.
   const own = repo({ "x": "x\n" });
   own.put("Note.txt", "mine\n");
   const first = files(own), moved = await turn(own, () => { fs.renameSync(own.at("Note.txt"), own.at("note.txt")); own.put("x", "y\n"); });
-  await back(own, moved.id, first);
+  await back(own, moved, first, ["note.txt"]);
   // é as one letter and as two.
   const r = repo({ "x": "x\n" });
   for (const [from, to] of [["caf\u00e9.txt", "cafe\u0301.txt"], ["th\u00e9/a.txt", "the\u0301/a.txt"]]) {
@@ -112,10 +118,9 @@ test("TS7: files with the names of parts of JavaScript, a file in a closed folde
   assert.equal(has(r, "shut/new"), false);
 });
 
-test("TS8: old secrets go: after a taking back, from a worktree that was deleted by hand, and from a repository that was renamed", posix, async () => {
-  const week = 7 * 86400000 + 1000;
-  // Every turn of `r` was a week and a second ago, and what it wrote too.
-  const old = (store, off = week) => { const git = (...a) => run(tmp, [`--git-dir=${store}`, ...a]); for (const line of git("for-each-ref", "--format=%(refname) %(objectname)", "refs/turns").split("\n").filter(Boolean)) { const [ref, id] = line.split(" "), was = ref.slice(11, 24); git("update-ref", ref.replace(was, String(Number(was) - off)), id); git("update-ref", "-d", ref); } age(store, off); };
+test("TS8: old secrets go: after a taking back, and from a worktree that was deleted by hand", posix, async () => {
+  // A week and a day later.
+  const old = async (where) => { await ask("trim", where, { load: [ahead(7 * DAY + 1000)] }); return ask("trim", where, { load: [ahead(8 * DAY + 2000)] }); };
   const holds = (dir, text) => fs.existsSync(dir) && fs.readdirSync(dir, { recursive: true }).some((name) => { const full = path.join(dir, name), st = fs.lstatSync(full); if (!st.isFile()) return false; const raw = fs.readFileSync(full); if (raw.includes(text)) return true; try { return execFileSync(process.execPath, ["-e", "process.stdout.write(require('zlib').inflateSync(require('fs').readFileSync(process.argv[1])))", full], { stdio: ["ignore", "pipe", "ignore"] }).includes(text); } catch { return false; } });
   const made = async (name) => { const dir = path.join(tmp, name); fs.mkdirSync(dir); run(dir, ["init", "-q", "-b", "main"]); const r = repo({ "a.txt": "a\n" }, { dir }); r.git("add", "-A"); r.git("commit", "-qm", "base"); return r; };
   const secret = async (r) => { r.put(".env", "KEY=secret-one\n"); const s = await ask("start", { cwd: r.root, terminal: "t7", agent: "x", title: "" }); r.put(".env", "KEY=secret-two\n"); await finish(r, s.id); return s; };
@@ -125,8 +130,7 @@ test("TS8: old secrets go: after a taking back, from a worktree that was deleted
   assert.ok(holds(r.store(), "secret-two"));
   const left = await ask("trim", { root: r.root, ...s.where });
   assert.ok(left.left === 2 && left.next > Date.now(), "it is asked again when the first is a week old");
-  old(r.store());
-  assert.deepEqual(await ask("trim", { root: r.root, ...s.where }), { left: 0, next: 0 });
+  assert.equal((await old({ root: r.root, ...s.where })).left, 0);
   assert.ok(!fs.existsSync(r.store()));
 
   const main = await made("main"), wt = path.join(tmp, "wt");
@@ -134,17 +138,12 @@ test("TS8: old secrets go: after a taking back, from a worktree that was deleted
   const w = repo({}, { dir: wt }), there = w.store(), t = await secret(w);
   fs.rmSync(wt, { recursive: true });
   assert.equal((await ask("trim", { root: wt, ...t.where })).left, 1, "not before its time");
-  old(there);
-  assert.deepEqual([(await ask("trim", { root: wt, ...t.where })).left, fs.existsSync(there)], [0, false]);
+  assert.deepEqual([(await old({ root: wt, ...t.where })).left, fs.existsSync(there)], [0, false]);
 
-  const m = await made("before"), before = await secret(m), now = path.join(tmp, "after");
-  fs.renameSync(m.root, now);
-  const store = path.join(now, ".git/herdr-turns");
-  assert.equal((await ask("trim", { root: m.root, ...before.where })).left, 1);
-  old(store);
-  assert.deepEqual([(await ask("trim", { root: m.root, ...before.where })).left, fs.existsSync(store)], [0, false]);
-  // Not found: that is said, so that it is asked again.
-  assert.deepEqual(await ask("trim", { root: m.root, ...before.where, node: "1:1" }), { left: 0, gone: true });
+  // A repository that is not there: that is said, so that it is asked again.
+  const m = await made("before"), before = await secret(m);
+  fs.renameSync(m.root, path.join(tmp, "after"));
+  assert.deepEqual(await ask("trim", { root: m.root, ...before.where }), { left: 0, gone: true });
 });
 
 test("TS9: two agents whose terminals have the same number are two, and neither turn is offered as if it were alone", posix, async () => {
@@ -312,14 +311,16 @@ test("TS15: `git gc --prune=now` of the person takes nothing that a turn needs, 
   await takeBack(o, u.id);
   assert.equal(o.text("dir/b.txt"), "b\n");
   // The cleaning of old turns goes on where something is missing.
-  fs.utimesSync(path.join(o.store(), "pruned"), 1, 1);
+  const loose = run(o.root, [`--git-dir=${o.store()}`, "hash-object", "-w", "--stdin"], "of no turn"), at = path.join(o.store(), "objects", loose.slice(0, 2), loose.slice(2));
+  fs.utimesSync(at, 1, 1);
   assert.equal((await turn(o, () => o.put("a.txt", "x\n"))).files, 1);
-  assert.ok(Date.now() - fs.statSync(path.join(o.store(), "pruned")).mtimeMs < 60000);
+  await ask("trim", { root: o.root });
+  assert.ok(!fs.existsSync(at));
   // Lost all the same.
   const [{ id, start }] = await kept(o), blob = run(o.root, [`--git-dir=${o.store()}`, "rev-parse", `${start}:a.txt`]);
   for (const dir of [o.store(), path.dirname(o.store())]) for (const p of [path.join(dir, "objects", blob.slice(0, 2), blob.slice(2))]) fs.rmSync(p, { force: true });
   for (const pack of fs.readdirSync(o.at(".git/objects/pack"))) fs.rmSync(o.at(`.git/objects/pack/${pack}`), { force: true });
-  assert.match((await tell("plan", { root: o.root, id, agents: [] })).error, /已经不在仓库里了（可能运行过 git gc --prune=now）/);
+  assert.match((await tell("plan", { root: o.root, id, agents: [] })).error, /已经不在仓库里了（可能运行过 git gc --prune=now/);
 });
 
 test("TS16: the end of a turn that fails does not stand in the way of the others, and an ignored file that a turn changed is named", posix, async () => {
@@ -374,20 +375,22 @@ test("TS18: git-lfs writes nothing into the repository, and cleaning up takes no
 });
 
 test("TS20: a worktree on another disk than its repository, and a disk that knows no hard links", posix, async () => {
-  // Nothing can be renamed or linked from one to the other: what is in the Git folder is there, all else here.
+  // Nothing can be renamed or linked from one to the other: what is in the Git folder is there, all else here. The Git folder can also be the
+  // same disk, mounted on its own: then only a rename shows it.
   const other = `data:text/javascript,${encodeURIComponent(`
-    import fs from "node:fs"; import path from "node:path"; const { statSync, renameSync, linkSync } = fs, git = (p) => path.resolve(String(p)).includes("/.git/"), no = (code) => { throw Object.assign(new Error(code), { code }); };
-    fs.statSync = (p, o) => { const st = statSync(p, o); if (st && git(p) && !o?.bigint) st.dev += 1; return st; };
+    import fs from "node:fs"; import path from "node:path"; const { lstatSync, renameSync, linkSync } = fs, git = (p) => path.resolve(String(p)).includes("/.git/"), no = (code) => { throw Object.assign(new Error(code), { code }); };
+    fs.lstatSync = (p, o) => { const st = lstatSync(p, o); if (st && git(p) && !process.env.ONE_DISK) st.dev += 1; return st; };
     fs.renameSync = (a, b) => (git(a) !== git(b) ? no("EXDEV") : renameSync(a, b));
     fs.linkSync = (a, b) => (process.env.NO_LINKS ? no("ENOTSUP") : git(a) !== git(b) ? no("EXDEV") : linkSync(a, b));`)}`;
-  for (const more of [{}, { NO_LINKS: "1" }]) {
+  for (const more of [{}, { NO_LINKS: "1" }, { ONE_DISK: "1" }]) {
     const r = repo({ "a.txt": "a\n", "gone/x": "x\n" }), o = { load: [other], more };
     const t = await turn(r, () => { r.put("a.txt", "b\n"); fs.rmSync(r.at("gone"), { recursive: true }); r.put("new/n", "n\n"); }, o), was = files(r);
     const b = await takeBack(r, t.id, o);
     assert.deepEqual([r.text("a.txt"), r.text("gone/x"), r.text("new/n")], ["a\n", "x\n", null]);
     assert.doesNotMatch(r.git("status", "--porcelain", "-uall"), /herdr/, "what was taken away lies in the checkout, and Git does not see it");
-    assert.ok(has(r, `.herdr-turns/${b.id}/old`));
+    const [place, ...others] = fs.readdirSync(r.root).filter((name) => name.startsWith(".herdr-turns"));
+    assert.ok(has(r, `${place}/${b.id}/old`) && !others.length);
     await takeBack(r, b.id, o);
-    assert.deepEqual(Object.fromEntries(Object.entries(files(r)).filter(([name]) => !name.startsWith(".herdr-turns/"))), was);
+    assert.deepEqual(Object.fromEntries(Object.entries(files(r)).filter(([name]) => !name.startsWith(".herdr-turns"))), was);
   }
 });

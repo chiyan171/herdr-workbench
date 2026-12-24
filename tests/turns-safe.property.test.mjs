@@ -5,19 +5,19 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { env, files, kept, plan, posix, repo, run, takeBack, tell, tmp, turn } from "./turns-repo.mjs";
+import { env, files, kept, offered, plan, posix, press, repo, run, takeBack, tell, tmp, turn } from "./turns-repo.mjs";
 
 const lines = (edit = {}, n = 30) => Array.from({ length: n }, (_, i) => edit[i] ?? `line ${i}`).join("\n") + "\n";
 const all = process.env.TURN_STEPS === "all";
 
 // ---- stopped, or disturbed, at any step
 
-// Loaded before turns.mjs: counts each call that changes the disk or starts Git from the moment the record of the taking back is written, and
-// at number STEP does what DO says. `kill`: as `kill -9`. `full`: from there on there is no room. `late`: a long time has gone by. Anything else is code.
+// Loaded before turns.mjs: counts each call that changes the disk or starts Git from the moment the record of the taking back is written, or
+// AT_ONCE, and at number STEP does what DO says. `kill`: as `kill -9`. `full`: from there on there is no room. `late`: a long time has gone by. Anything else is code.
 const AT_STEP = `data:text/javascript,${encodeURIComponent(`
 import fs from "node:fs"; import cp from "node:child_process"; import { syncBuiltinESMExports } from "node:module";
 const real = { ...fs }, now = Date.now, { STEP, DO, STEPS, FOLDER } = process.env;
-let n = 0, on = false, full = false;
+let n = 0, on = Boolean(process.env.AT_ONCE), full = false;
 const step = (name, a) => {
   if (!on) return;
   if (++n === Number(STEP)) {
@@ -98,7 +98,7 @@ test("TS2: with a full disk or no time left from any step on, it says what it di
     assert.ok(!b.error, b.error);
     assert.deepEqual(b.left.map((l) => l.path).sort(), s.names.filter((n) => now[n] === s.after[n]).sort(), "each file it names is as it was, and no other");
     assert.equal(b.files, s.names.length - b.left.length);
-    for (const l of b.left) assert.match(l.why, what === "full" ? /磁盘满了/ : /时间不够/);
+    for (const l of b.left) assert.match(l.why, what === "full" ? /磁盘满了|还没有都找回/ : /时间不够/);
     await consistent(s, c);
     fs.rmSync(c.root, { recursive: true });
   });
@@ -111,17 +111,23 @@ test("TS2: with a full disk or no time left from any step on, it says what it di
   assert.deepEqual([files(small), (await kept(small)).map((t) => t.kind)], [had, ["turn"]]);
 });
 
-// Everything that is in the files of the checkout, and in what the list shows and gives back once the pages of “恢复…” were opened.
-async function everything(c) {
-  for (const t of await kept(c)) if (t.kind === "back") await plan(c, t.id);
-  const found = [], walk = (dir) => { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { if (e.name === ".git") continue; const full = path.join(dir, e.name); if (e.isDirectory()) walk(full); else if (e.isFile()) found.push(fs.readFileSync(full, "utf8")); } };
-  walk(c.root);
-  for (const t of await kept(c)) for (const tree of [t.start, t.end]) {
-    const ids = run(c.root, [`--git-dir=${c.store()}`, "ls-tree", "-r", "--format=%(objectname)", tree]);
-    found.push(run(c.root, [`--git-dir=${c.store()}`, "cat-file", "--batch"], `${ids}\n`));
-  }
-  return found.join("\n");
-}
+test("TS1b: killed, and killed again while the list puts that right: no file is lost, doubled or left under another name", { ...posix, timeout: all ? 7200000 : 900000 }, async () => {
+  const s = await scene();
+  await lanes(steps(s).filter((i) => all || i % 7 === 2), async (step) => {
+    for (let again = all ? 1 : step % 5 + 1, killed = true; killed; again += all ? 1 : 5) {
+      const c = s.copy();
+      await s.back(c, { STEP: String(step), DO: "kill" });
+      killed = !(await tell("list", { cwd: c.root }, { load: [AT_STEP], more: { AT_ONCE: "1", FOLDER: c.root, STEP: String(again), DO: "kill" } })).turns;
+      await consistent(s, c).catch((e) => { throw new Error(`killed again at ${again}: ${e.message}`, { cause: e }); });
+      fs.rmSync(c.root, { recursive: true });
+    }
+  });
+});
+
+// Everything that is in the files of the checkout, and in what a row with a button gives back.
+const here = (c) => { const found = [], walk = (dir) => { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { if (e.name === ".git") continue; const full = path.join(dir, e.name); if (e.isDirectory()) walk(full); else if (e.isFile()) found.push(fs.readFileSync(full, "utf8")); } }; walk(c.root); return found.join("\n"); };
+const gives = (c, t) => run(c.root, [`--git-dir=${c.store()}`, "cat-file", "--batch"], `${run(c.root, [`--git-dir=${c.store()}`, "ls-tree", "-r", "--format=%(objectname)", t.start])}\n`);
+const everything = async (c) => (await offered(c)).filter((t) => t.kind === "back").map((t) => gives(c, t)).join("\n") + here(c);
 
 test("TS3: whatever the person saves while a turn is taken back, at any step and in any way, is in the checkout or in the record", { ...posix, timeout: 900000 }, async () => {
   // As an editor does it: into the file, by a new file that is renamed over it, or deleted and made again. Links are followed.
@@ -139,6 +145,16 @@ test("TS3: whatever the person saves while a turn is taken back, at any step and
     const there = await everything(c);
     assert.deepEqual(s.names.filter((n) => n !== "link").filter((_, i) => !there.includes(`<${step}-${i}>`)), [], `saves that are gone, ${JSON.stringify(b)}`);
     fs.rmSync(c.root, { recursive: true });
+  });
+});
+
+test("TS4b: another copy of the repository that comes into its place while a turn is taken back is not touched", { ...posix, timeout: 900000 }, async () => {
+  const holds = (c) => [files(c), fs.readdirSync(c.root, { recursive: true }).filter((name) => !name.startsWith(".git")).sort()];
+  for (const s of [await scene(), await scene(true)]) await lanes(steps(s).filter((i) => all || i % 4 === 1), async (step) => {
+    const c = s.copy(), other = s.copy(), was = holds(other);
+    await s.back(c, { STEP: String(step), DO: `fs.renameSync(root, root + "-was"); fs.renameSync(${JSON.stringify(other.root)}, root);` });
+    assert.deepEqual(holds(c), was);
+    for (const dir of [c.root, `${c.root}-was`, other.root]) fs.rmSync(dir, { recursive: true, force: true });
   });
 });
 
@@ -185,18 +201,24 @@ await Promise.all([0, 1, 2, 3].map(async () => {
 fs.writeFileSync(log, JSON.stringify(last));
 `;
 
+// So can programs that open a file before a taking back or its undo and write into it at last some of them later.
 test("TS19: a second program at work and `kill -9` at any moment, while turns are taken back and put back: nothing it wrote is lost", { ...posix, timeout: 7200000 }, async () => {
-  const rounds = Number(process.env.TURN_ATTACK) || 8, first = Number(process.env.TURN_SEED ?? 1), who = path.join(tmp, "person.mjs"), sum = { rounds, killed: 0, saves: 0, taken: 0, partly: 0, again: 0 };
+  const rounds = Number(process.env.TURN_ATTACK) || 8, first = Number(process.env.TURN_SEED ?? 1), who = path.join(tmp, "person.mjs"), sum = { rounds, killed: 0, saves: 0, late: 0, taken: 0, undone: 0, partly: 0, beside: 0, again: 0, pressed: 0 };
   fs.writeFileSync(who, PERSON);
   await lanes(Array.from({ length: rounds }, (_, i) => first + i), async (seed) => {
     let a = seed * 7919; const next = () => { a = (a * 1103515245 + 12345) % 2147483648; return a / 2147483648; };
     const names = Array.from({ length: 80 }, (_, i) => `${i % 3 ? `d${i % 5}/` : ""}f${i}`), r = repo({ ".gitattributes": "f* text eol=crlf\n", ...Object.fromEntries(names.filter((_, i) => i % 4).map((n) => [n, `start ${n}\n`])) });
     let { id } = await turn(r, () => names.forEach((n, i) => { if (i % 4 === 0) r.put(n, `made ${n}\n`); else if (i % 4 === 1) fs.unlinkSync(r.at(n)); else r.put(n, `turn ${n}\n`); }));
     if (seed % 2) ({ id } = await takeBack(r, id)); // then it is the putting back that is disturbed
-    for (let step = 0; id && step < 3; step++) {
+    // Of every eighth file nobody deletes or replaces it: some programs have it open for a while.
+    const open = [], lateIn = names.filter((_, i) => i % 8 === 2), wrote = new Map();
+    const late = (some) => { for (const o of open.splice(0).filter((o) => some && next() < 0.4 ? open.push(o) && false : true)) { fs.writeSync(o.fd, o.text); fs.closeSync(o.fd); wrote.set(o.name + o.text, o.text); sum.late++; } };
+    for (let step = 0; id && step < 4; step++) {
       const stop = `${r.root}.stop${step}`, log = `${r.root}.log${step}`, p = await plan(r, id);
       if (p.stop || !p.files.length) break;
-      const person = spawn(process.execPath, [who, JSON.stringify({ root: r.root, store: r.store(), names: names.filter(() => next() < 0.4), seed: seed * 10 + step, early: next() < 0.3, stop, log })], { stdio: ["ignore", "pipe", "inherit"] });
+      for (const name of lateIn) if (next() < 0.3) try { open.push({ name, fd: fs.openSync(r.at(name), fs.constants.O_WRONLY | fs.constants.O_APPEND), text: `<late-${seed}-${step}>` }); } catch { /* not there now */ }
+      const mine = names.filter((name) => next() < 0.4 && !lateIn.includes(name));
+      const person = spawn(process.execPath, [who, JSON.stringify({ root: r.root, store: r.store(), names: mine, seed: seed * 10 + step, early: next() < 0.3, stop, log })], { stdio: ["ignore", "pipe", "inherit"] });
       const gone = new Promise((ok) => person.on("close", ok));
       await new Promise((ok) => person.stdout.once("data", ok));
       const refs = path.join(r.store(), "refs/turns"), was = fs.readdirSync(refs).length, wait = next() < 0.6 ? next() * 120 : null;
@@ -206,10 +228,24 @@ test("TS19: a second program at work and `kill -9` at any moment, while turns ar
         child.on("close", () => clearInterval(look));
       } });
       fs.writeFileSync(stop, ""); await gone;
-      const wrote = Object.entries(JSON.parse(fs.readFileSync(log, "utf8"))), there = await everything(r);
-      sum.saves += wrote.length; if (b.files) sum.taken++; if (b.left?.length) sum.partly++; if (b.again || /刚刚又变了/.test(b.error)) sum.again++;
+      late(true);
+      const saved = Object.entries(JSON.parse(fs.readFileSync(log, "utf8")));
+      for (const name of mine) wrote.delete(name); // written again, or deleted, by themselves
+      for (const [name, text] of saved) wrote.set(name, text);
+      const there = await everything(r);
+      sum.saves += saved.length; if (b.files) sum.taken++; if (b.files && p.turn.undo) sum.undone++; if (b.left?.length) sum.partly++; if (b.beside?.length) sum.beside++; if (b.again || /刚刚又变了/.test(b.error)) sum.again++;
       for (const [name, text] of wrote) assert.ok(there.includes(text), `${text} in ${name} is gone, step ${step}: ${JSON.stringify(b).slice(0, 600)}`);
-      id = (await kept(r))[0].kind === "back" ? (await kept(r))[0].id : null;
+      const rows = (await offered(r)).filter((t) => t.kind === "back");
+      id = rows[next() < 0.7 ? 0 : Math.floor(next() * rows.length)]?.id;
+    }
+    late();
+    // And by the buttons all of it gets into the checkout, one after another.
+    for (const text of wrote.values()) {
+      if (here(r).includes(text)) continue;
+      const row = (await offered(r)).find((t) => t.kind === "back" && gives(r, t).includes(text));
+      assert.ok(row, `${text} is offered nowhere`);
+      await press(r, row.id); sum.pressed++;
+      assert.ok(here(r).includes(text), `${text} was offered and is not back`);
     }
     if (!process.env.TURN_KEEP) fs.rmSync(r.root, { recursive: true });
   });

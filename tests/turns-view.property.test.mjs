@@ -343,11 +343,11 @@ test("TV4b: a folder is asked again when its oldest turn is a week old, until no
 
 test("TV9: what was not taken back is told file by file, after it, in the list, and on the page that goes on with it", posix, async () => {
   const { backSaid } = await import("../overlay/mods/git-diff/turns.js");
-  assert.match(backSaid(false, { files: 0, left: [{ path: "a", why: "被别的程序打开着" }] }).text, /一个文件都没有撤回：a（被别的程序打开着）/);
-  assert.equal(backSaid(false, { files: 0, left: [] }).ok, undefined);
-  const much = backSaid(true, { files: 2, left: [], late: ["b"], empty: ["dir"] });
+  assert.match(backSaid({ kind: "turn" }, { files: 0, left: [{ path: "a", why: "被别的程序打开着" }] }).text, /一个文件都没有撤回：a（被别的程序打开着）/);
+  assert.equal(backSaid({ kind: "turn" }, { files: 0, left: [] }).ok, undefined);
+  const much = backSaid({ kind: "back", undo: false }, { files: 2, left: [], late: ["b"], empty: ["dir"], beside: ["a.herdr-1224-1030"] });
   assert.ok(much.ok);
-  assert.match(much.text, /已恢复 2 个文件。b 在这时候又被保存过.*空文件夹 dir 留着/);
+  assert.match(much.text, /已恢复 2 个文件。那时的内容放在旁边的 a\.herdr-1224-1030。b 在这时候又被保存过.*空文件夹 dir 留着.*最上面那条的“撤回…”/);
 
   reset();
   // Of many files a record names only a hundred. How many there were is said all the same.
@@ -358,7 +358,7 @@ test("TV9: what was not taken back is told file by file, after it, in the list, 
   fs.chmodSync(path.join(m.root, "dir"), 0o500);
   await click(long, "turn-yes");
   fs.chmodSync(path.join(m.root, "dir"), 0o700);
-  assert.match(says(long), /撤回了 1 个文件，101 个没有动.*等 101 个.*101 个没有动：.*等 101 个/);
+  assert.match(says(long), /撤回了 1 个文件，101 个没有做成.*等 101 个.*101 个没有做成：.*等 101 个/);
 
   const r = repo({ "a.txt": "a\n", "dir/x.txt": "x\n" }), watch = new TurnWatch(), dir = path.join(r.root, "dir");
   await turn(watch, r, () => { r.put("a.txt", "b\n"); r.put("dir/x.txt", "turn\n"); });
@@ -366,9 +366,9 @@ test("TV9: what was not taken back is told file by file, after it, in the list, 
   await click(list, /^back-/);
   fs.chmodSync(dir, 0o500);
   await click(list, "turn-yes");
-  assert.match(says(list), /撤回了 1 个文件，1 个没有动：dir\/x\.txt（没有权限）.*会接着做/);
+  assert.match(says(list), /撤回了 1 个文件，1 个没有做成：dir\/x\.txt（没有权限）.*会接着做/);
   assert.match(says(list), /撤回了一部分/);
-  assert.match(says(list), /1 个没有动：dir\/x\.txt/);
+  assert.match(says(list), /1 个没有做成：dir\/x\.txt/);
   fs.chmodSync(dir, 0o700);
   await click(list, /^back-\d+-t1$/); // the newest: putting back what was taken back
   assert.match(says(list), /恢复 1 个文件/);
@@ -392,4 +392,85 @@ test("TV8: a turn says what may be missing in it, and what is not the agent's", 
     assert.equal(warn(o).length, 1);
     assert.match(warn(o)[0], says);
   }
+});
+
+test("TV10: an undo from the page: what was saved since stays, the rest lies beside it, and what a program writes later is offered", posix, async () => {
+  reset();
+  const lines = (edit = {}) => Array.from({ length: 30 }, (_, i) => edit[i] ?? `line ${i}`).join("\n") + "\n";
+  const r = repo({ "a.txt": "a\n", "pic.bin": "v1\0", "doc.txt": lines() }), watch = new TurnWatch(), open = () => mount({ overlay: "o", turns: { root: r.root, on: null, tab: "tab" } });
+  await turn(watch, r, () => { r.put("a.txt", "agent\n"); r.put("pic.bin", "hours of work\0"); r.put("doc.txt", lines({ 3: "turn" })); });
+  const held = fs.openSync(path.join(r.root, "doc.txt"), "a");
+  let list = await open();
+  await click(list, /^back-/); await click(list, "turn-yes");
+  assert.match(says(list), /已撤回 3 个文件。想反悔，点最上面那条的“恢复…”/);
+  r.put("pic.bin", "v1, saved again\0"); r.put("doc.txt", lines({ 25: "mine" }));
+  await click(list, /^back-/);
+  assert.match(says(list), /1 个文件不动：pic\.bin（那之后又改过同样的地方，那时的内容会放在它旁边）.*找回 pic\.bin\.herdr-\d{4}-\d{4}.*恢复 3 个文件/);
+  await click(list, "turn-yes");
+  assert.match(says(list), /已恢复 3 个文件。那时的内容放在旁边的 pic\.bin\.herdr-\d{4}-\d{4}。想反悔，点最上面那条的“撤回…”/);
+  const copy = fs.readdirSync(r.root).find((name) => name.startsWith("pic.bin."));
+  assert.deepEqual([r.text("a.txt"), r.text("pic.bin"), r.text(copy), r.text("doc.txt")], ["agent\n", "v1, saved again\0", "hours of work\0", lines({ 3: "turn", 25: "mine" })]);
+  // Where the page says a button is, there is one. A row that is undone has none.
+  const row = (text) => every(list.render(cx)).find((n) => /^turn-\d/.test(n.id ?? "") && words(n).includes(text)), has = (n) => every(n).some((k) => /^back-/.test(k.id ?? ""));
+  assert.deepEqual([has(row("恢复了")), has(row("撤回了"))], [true, false]);
+  fs.writeSync(held, "written much later\n"); fs.closeSync(held);
+  list = await open();
+  assert.match(words(row("撤回了")).replace(/\u00a0/g, " "), /已恢复，之后又有新内容.*恢复…/);
+  await click(list, every(row("撤回了")).find((n) => /^back-/.test(n.id ?? "")).id); await click(list, "turn-yes");
+  assert.ok(fs.readdirSync(r.root).some((name) => r.text(name)?.includes("written much later")));
+});
+
+test("TV11: a row and a page say what is so: a file too big to be recorded, a damaged record, and one that could not be mended", posix, async () => {
+  reset();
+  const big = repo({ "data.csv": "v0\n" }), watch = new TurnWatch(), open = (r) => mount({ overlay: "o", turns: { root: r.root, on: null, tab: "tab" } });
+  big.put("data.csv", Buffer.alloc(11 * 1048576, 65));
+  await turn(watch, big, () => big.put("data.csv", "short\n"));
+  let list = await open(big);
+  await click(list, /^back-/);
+  assert.match(says(list), /这一轮没有能撤回的内容 没有记录：data\.csv（开始时没有记录到它）/);
+  assert.doesNotMatch(says(list), /已经是那时的样子/);
+
+  const r = repo({ "a.txt": "a\n", "b.txt": "b\n" });
+  await turn(watch, r, () => { r.put("a.txt", "1\n"); r.put("b.txt", "1\n"); });
+  list = await open(r); await click(list, /^back-/); await click(list, "turn-yes");
+  await turn(watch, r, () => r.put("a.txt", "2\n"));
+  const git = (...a) => r.git(`--git-dir=${path.join(r.root, ".git/herdr-turns")}`, ...a), [newest, back] = git("for-each-ref", "--sort=-refname", "--format=%(refname) %(objectname)", "refs/turns").split("\n").map((l) => l.split(" "));
+  const at = path.join(r.root, ".git/herdr-turns/objects", newest[1].slice(0, 2), newest[1].slice(2));
+  fs.chmodSync(at, 0o644); fs.writeFileSync(at, "");
+  // The one before it, as it is when it was killed and cannot be mended.
+  const meta = JSON.parse(git("cat-file", "commit", back[1]).split("\n\n")[1]), tree = git("rev-parse", `${back[1]}^{tree}`), begun = execFileSync("git", [`--git-dir=${path.join(r.root, ".git/herdr-turns")}`, "commit-tree", tree, "-p", `${back[1]}^`], { env, encoding: "utf8", input: JSON.stringify({ ...meta, begun: true }) }).trim();
+  git("update-ref", back[0], begun);
+  const bin = path.join(tmp, "no-tree"), where = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  fs.mkdirSync(bin); fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nfor a; do [ "$a" = write-tree ] && { echo 'fatal: No space left on device' >&2; exit 128; }; done\nexec '${where}' "$@"\n`, { mode: 0o755 });
+  W.env = { PATH: `${bin}:${env.PATH}` };
+  list = await open(r);
+  assert.match(says(list), /的记录坏了，读不出来，可能是断过电。别的记录不受影响.*没有整理好.*中途停下了，不知道做了哪些：磁盘满了/);
+  W.env = {};
+  assert.match(says(await open(r)), /撤回了 .* 2 个文件/);
+});
+
+test("TV12: a clock that was ahead does not keep old turns, and a turn that began before the last one was recorded is told", async () => {
+  const now = Date.now(), day = 86400000, where = { store: "/w/.git/herdr-turns", base: "/w" };
+  reset();
+  let asked = stub({ start: { root: "/w", id: "id1", where }, end: { files: 1, next: now + 30 * day }, trim: { left: 1, next: now + day } }), watch = new TurnWatch();
+  const see1 = (status, at) => see(watch, [agent("t1", "/w", status)], at);
+  await see1("idle", now); await see1("working", now); await see1("idle", now);
+  await see(watch, [], now + 3700000);
+  assert.deepEqual(asked.map(([c]) => c), ["start", "end", "trim"], "no turn is kept for a month: that was another clock");
+  // The clock goes back by weeks: the next look is not that far away.
+  asked = stub({ trim: { left: 1, next: now + day } });
+  await see(watch, [], now - 20 * day);
+  assert.deepEqual(asked.map(([c]) => c), ["trim"]);
+
+  reset();
+  let free; const slow = new Promise((ok) => { free = ok; }), clock = Date.now;
+  asked = stub({ start: { root: "/w", id: "id1", where }, end: async () => { await slow; return { code: 0, stdout: '{"files":1}', stderr: "" }; } }); watch = new TurnWatch();
+  const { exec } = W, limits = {}; W.exec = (cmd, args, opts) => { limits[args.at(-2)] = opts.timeout; return exec(cmd, args, opts); };
+  await see1("idle"); await see1("working");
+  const tick = (status) => watch.tick(new Map([["t1", agent("t1", "/w", status)]]), cx);
+  tick("idle"); tick("working");
+  Date.now = () => clock() + 6000; free(); await settle(); Date.now = clock;
+  assert.deepEqual(asked.map(([c]) => c), ["start", "end"]);
+  assert.match(Object.values(W.shared["git-diff.turns"].trouble)[0].error, /上一轮还没有记录完/);
+  assert.deepEqual(limits, { start: 20000, end: 190000 }, "a little more than turns.mjs gives itself, which then says why");
 });

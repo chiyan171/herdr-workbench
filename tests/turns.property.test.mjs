@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { age, ask, begin, env, files, finish, kept, plan, posix, repo, run, sha, takeBack, tell, theirs, tmp, turn } from "./turns-repo.mjs";
+import { DAY, age, ahead, ask, begin, env, files, finish, kept, plan, posix, repo, run, sha, takeBack, tell, theirs, tmp, turn } from "./turns-repo.mjs";
 
 function random(seed) {
   let a = seed >>> 0;
@@ -197,7 +197,7 @@ test("TU3: what was changed since stays, also in the same file. Where that is no
 
   // The list the person agreed to is no longer what would happen.
   const p = await plan(r, two.id);
-  r.put("b.txt", lines({ 5: "mine", 9: "and more" }));
+  r.put("a.txt", lines({ 9: "mine", 27: "second turn" }));
   const was = all(r);
   assert.ok((await ask("back", { root: r.root, id: two.id, agents: [], sure: p.sure })).again);
   same(r, was);
@@ -427,27 +427,36 @@ test("TU11: old turns go, by number and by age, and what only they had goes with
   for (let i = 0; i < 60; i++) own("update-ref", `refs/turns/${now - 60000 + i}-t1`, tip);
   own("update-ref", `refs/turns/${now - 8 * 86400000}-t1`, tip);
   await turn(r, () => r.put("a.txt", "newest\n"));
+  assert.equal((await kept(r)).length, 50);
+  await ask("trim", { root: r.root });
   const names = () => own("for-each-ref", "--format=%(refname:lstrip=2)", "refs/turns").split("\n").filter(Boolean);
   assert.equal(names().length, 50);
   assert.ok(!names().some((n) => Number(n.slice(0, 13)) < now - 7 * 86400000));
 
-  // A day later the objects that only the dropped ones had are deleted, but nothing of the last hour.
+  // The objects that only the dropped ones had are deleted, but nothing of the last hour. Then it is to be asked again in an hour. A turn that
+  // ends looks once an hour.
   const lost = own("hash-object", "-w", "--stdin"), old = new Date(now - 2 * 3600000), blob = (id) => path.join(r.store(), "objects", id.slice(0, 2), id.slice(2));
   const fresh = run(r.root, [`--git-dir=${r.store()}`, "hash-object", "-w", "--stdin"], "a snapshot under way");
   fs.utimesSync(blob(lost), old, old);
-  fs.utimesSync(path.join(r.store(), "pruned"), new Date(now - 90000000), new Date(now - 90000000));
-  await turn(r, () => r.put("a.txt", "newer\n"));
+  const { next: first } = await turn(r, () => r.put("a.txt", "new\n"));
+  assert.ok(fs.existsSync(blob(lost)) && first > Date.now() && first <= Date.now() + 3600000);
+  fs.utimesSync(path.join(r.store(), "old"), old, old);
+  const { next: soon } = await turn(r, () => r.put("a.txt", "newer\n"));
   assert.deepEqual([fs.existsSync(blob(lost)), fs.existsSync(blob(fresh))], [false, true]);
+  assert.ok(soon > Date.now() && soon <= Date.now() + 3600000);
 
   // Nobody works there any more: the last turns go by age, and the folder with them.
-  for (const n of names()) own("update-ref", "-d", `refs/turns/${n}`);
-  own("update-ref", `refs/turns/${now - 8 * 86400000}-t1`, tip);
-  assert.deepEqual(await kept(r), []);
+  for (const n of names().slice(1)) own("update-ref", "-d", `refs/turns/${n}`);
+  const week = { load: [ahead(7 * DAY + 1000)] };
+  assert.deepEqual(await kept(r, week), []);
+  const { left, next } = await ask("trim", { root: r.root }, week);
+  assert.deepEqual([left, Math.round((next - Date.now()) / DAY)], [1, 8], "a day later it goes from the disk");
   // What was written within the hour can belong to a turn that begins just now. So the folder stays for one hour more.
-  const { left, next } = await ask("trim", { root: r.root });
-  assert.ok(left === 1 && next > Date.now() && next <= Date.now() + 3600000);
+  own("update-ref", "-d", `refs/turns/${names()[0]}`);
+  const rest = await ask("trim", { root: r.root });
+  assert.ok(rest.left > 0 && rest.next > Date.now() && rest.next <= Date.now() + 3600000);
   age(path.join(r.store(), "objects"), 2 * 3600000);
-  assert.deepEqual(await ask("trim", { root: r.root }), { left: 0, next: 0 });
+  assert.equal((await ask("trim", { root: r.root })).left, 0);
   assert.ok(!fs.existsSync(r.store()));
 });
 
@@ -481,16 +490,20 @@ test("TU13: when it fails it says why, and the checkout is as it was", posix, as
   const r = repo({ "a.txt": "a\n", "dir/x": "x\n", "dir/y": "y\n" }), bin = path.join(tmp, "old-git");
   assert.deepEqual(await ask("start", { cwd: tmp, terminal: "t1" }), { none: true });
   assert.deepEqual(await ask("start", { cwd: r.at("no/such"), terminal: "t1" }), { none: true });
-  assert.ok((await tell("start", { cwd: r.root, terminal: "../../x" })).error, "a name that is no name of a ref");
   fs.chmodSync(r.at(".git"), 0o500);
   assert.match((await tell("start", { cwd: r.root, terminal: "t1" })).error, /EACCES/);
   fs.chmodSync(r.at(".git"), 0o755);
+  assert.ok((await tell("start", { cwd: r.root, terminal: "../../x" })).error, "a name that is no name of a ref");
 
   const t = await turn(r, () => { r.put("a.txt", "b\n"); r.put("dir/x", "turn\n"); fs.unlinkSync(r.at("dir/y")); });
-  // A Git that does not know `merge-tree --write-tree`.
+  // A Git that does not know `merge-tree --write-tree` is enough where nothing is to be merged.
   fs.mkdirSync(bin); const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nfor a; do [ "$a" = merge-tree ] && { echo usage >&2; exit 129; }; done\nexec '${real}' "$@"\n`, { mode: 0o755 });
-  assert.match((await tell("plan", { root: r.root, id: t.id, agents: [] }, { more: { PATH: `${bin}:${env.PATH}` } })).error, /Git 2\.40/);
+  const old = { more: { PATH: `${bin}:${env.PATH}` } };
+  assert.equal((await plan(r, t.id, [], old)).files.length, 3);
+  r.put("a.txt", "b\nmine\n");
+  assert.match((await tell("plan", { root: r.root, id: t.id, agents: [] }, old)).error, /Git 2\.40/);
+  r.put("a.txt", "b\n");
 
   // A folder that cannot be written: part of it is done, it says so, and putting it back makes the start again.
   const was = files(r), p = await plan(r, t.id);

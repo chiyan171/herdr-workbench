@@ -38,7 +38,7 @@ export class TurnWatch {
       else if (!busy && was !== false) this.end(address, cx, now, t.status_ms);
     }
     for (const address of new Set([...this.busy.keys(), ...Object.keys(this.state.open)])) if (!live.has(address)) this.missing(address, cx, now);
-    if (now - this.swept > HOUR) { this.swept = now; this.sweep(cx, now); }
+    if (Math.abs(now - this.swept) > HOUR) { this.swept = now; this.sweep(cx, now); }
   }
 
   // A closed terminal ends its turn. One on a machine that is away does not.
@@ -67,10 +67,10 @@ export class TurnWatch {
 
   start(address, t, cx, now) {
     const on = machineOf(address), cwd = t.foreground?.cwd ?? t.cwd, key = JSON.stringify([on, cwd]), trouble = this.state.trouble[key];
-    if (!cwd || shared(TURNS_OFF) || (trouble?.slow && now - trouble.at < PAUSE)) return;
+    if (!cwd || shared(TURNS_OFF) || (trouble?.slow && Math.abs(now - trouble.at) < PAUSE)) return;
     const title = String(t.title ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, 120);
     this.then(address, cx, async () => {
-      if (Date.now() - now > JUST) return;
+      if (Date.now() - now > JUST) { this.failed(on, cwd, new Error("上一轮还没有记录完，这一轮就开始了")); this.save(); return; }
       try {
         const made = await this.ask("start", { cwd, terminal: address.slice(address.lastIndexOf("/") + 1), born: t.created_ms, agent: t.program.name ?? t.program.agent, title }, on);
         const cured = [key, JSON.stringify([on, made.root])].filter((k) => this.state.trouble[k]);
@@ -125,7 +125,8 @@ export class TurnWatch {
       });
     }
     for (const [key, kept] of Object.entries(this.state.roots)) {
-      if (now < (kept.due ?? kept.at + WEEK) || !ready(kept.on)) continue;
+      const due = kept.due ?? kept.at + WEEK;
+      if ((now < due && due - now <= WEEK) || !ready(kept.on)) continue; // later than that, a clock was ahead when it was set
       this.then(key, cx, async () => {
         const { left, next, gone } = await this.ask("trim", { root: kept.root, ...kept.where }, kept.on);
         if (left) kept.due = next;
