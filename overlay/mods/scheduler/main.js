@@ -97,10 +97,11 @@ async function ensureDaemon(sleepFn) {
         ["-c", 'mkdir -p "$4"; nohup "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 &', "sched-boot", node, daemonScript(), stateFile(), dataRoot()],
         { timeout: 5000 },
       );
-      for (let i = 0; i < 30; i++) {
+      // On a busy or cold computer Node alone takes seconds.
+      for (const end = Date.now() + 20000; Date.now() < end; ) {
         const ok = await readLiveDaemon(sleepFn);
         if (ok) { daemonBootFailAt = 0; return ok; }
-        if (sleepFn) { try { await sleepFn(80); } catch { break; } }
+        try { await sleepFn(80); } catch { break; }
       }
       daemonBootFailAt = Date.now();
       const err = new Error("scheduler-daemon 启动超时");

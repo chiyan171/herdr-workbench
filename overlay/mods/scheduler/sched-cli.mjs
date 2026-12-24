@@ -34,7 +34,7 @@ async function ensureDaemon() {
   fs.mkdirSync(DATA_ROOT, { recursive: true });
   const child = spawn(process.execPath, [DAEMON_SCRIPT, STATE_FILE, DATA_ROOT], { detached: true, windowsHide: true, stdio: "ignore" });
   child.unref();
-  for (let i = 0; i < 40; i++) {
+  for (const end = Date.now() + 20000; Date.now() < end; ) {
     await new Promise((r) => setTimeout(r, 80));
     st = await readLive();
     if (st) return st;

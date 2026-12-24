@@ -667,6 +667,27 @@ async function mount(t, props) {
   return { view, cx, click: (id, ...a) => view.render(cx).clicks[id](...a, cx), texts: () => view.render(cx).texts, tick: () => timers.forEach((fn) => fn()) };
 }
 
+test("SR26: a program that takes its time to start is waited for, by the panel and by the command line tool", { skip: NO_SH }, async (t) => {
+  const app = ui.appHome = fs.mkdtempSync(path.join(os.tmpdir(), "sched-slow-")), state = path.join(app, "data/scheduler/daemon.json");
+  fs.mkdirSync(path.join(app, "mods"));
+  fs.mkdirSync(path.dirname(state), { recursive: true });
+  fs.symlinkSync(path.dirname(DAEMON), path.join(app, "mods/scheduler"));
+  fs.writeFileSync(path.join(app, "data/scheduler/jobs.json"), JSON.stringify({ v: 1, jobs: [{ id: "a", name: "nightly", agent: "shell", prompt: "true", enabled: false, schedule: never }] }));
+  const pid = () => { try { return JSON.parse(fs.readFileSync(state, "utf8")).pid; } catch { return 0; } };
+  const end = async () => { const last = pid(); if (last) { process.kill(last); await until("it ends", () => !alive(last)); } };
+  const slow = path.join(app, "slow.mjs");
+  fs.writeFileSync(slow, `if (process.argv[1]?.endsWith("scheduler-daemon.mjs")) await new Promise((r) => setTimeout(r, 4000));`);
+  process.env.NODE_OPTIONS = `--import ${slow}`;
+  t.after(async () => { delete process.env.NODE_OPTIONS; await end(); fs.rmSync(app, { recursive: true, force: true }); });
+  const { view, texts } = await mount(t, {});
+  const seen = new Set();
+  await until("the task is there", () => { const now = texts(); seen.add(view.error); return now.includes("nightly"); }, 20000);
+  assert.deepEqual([...seen], [null]);
+  await end();
+  const r = spawnSync(process.execPath, [path.join(path.dirname(DAEMON), "sched-cli.mjs"), "list"], { encoding: "utf8", env: { ...process.env, HERDR_APP_HOME: app } });
+  assert.equal(JSON.parse(r.stdout || "{}").jobs?.[0].name, "nightly", r.stderr);
+});
+
 test("SR12: saved tasks run although nobody opened the panel, and nothing is started without one", { skip: NO_SH }, async (t) => {
   const layout = JSON.parse(fs.readFileSync(new URL("../overlay/layouts/herdr-powertools.json", import.meta.url), "utf8"));
   const block = layout.children.find((c) => c.id === "work").children.find((c) => c.content?.mod === "scheduler");
