@@ -213,13 +213,30 @@ function summarizeOutput(stdout, stderr) {
   return (lines.slice(-3).join(" | ") || "").slice(0, 320);
 }
 
+/** When the process with this pid started, 0 if there is none, NaN if that can't be told. Only both together name a process: a pid is given out again. */
+function processStart(pid) {
+  const win = process.platform === "win32";
+  const r = win
+    ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${Number(pid)}).StartTime.ToUniversalTime().ToString('o')`], { encoding: "utf8", windowsHide: true, timeout: 4000 })
+    : spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 4000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } });
+  return r.error ? NaN : Date.parse(win ? r.stdout.trim() : `${r.stdout.trim()} UTC`) || 0;
+}
+
 /** Signals the process group a command leads. False when nothing of it is left. */
 function signalGroup(proc, sig) {
+  if (!(proc.pid > 1)) return false; // to kill(), 0 and -1 mean many programs
+  // Nobody tells us when a command ends that an earlier daemon started.
+  if (proc.leftOver && proc.exitCode === null) {
+    const start = processStart(proc.pid);
+    if (Number.isNaN(start)) return sig === 0;
+    if (!(Math.abs(start - proc.start) < 2000)) proc.exitCode = 1; // Linux reckons it anew each time, a second more or less
+  }
   const exited = proc.exitCode !== null || proc.signalCode !== null;
   if (process.platform === "win32") {
     if (exited) return false;
+    if (sig === 0) return true;
     try { spawnSync("taskkill", ["/F", "/T", "/PID", String(proc.pid)], { windowsHide: true, timeout: 4000, stdio: "ignore" }); } catch {}
-    try { proc.kill(); } catch {}
+    try { proc.kill?.(); } catch {}
     return true;
   }
   // The pid of a command that is gone stays taken while its group has members. Someone who has it now is not ours.
@@ -233,6 +250,11 @@ function endGroup(proc) {
   proc.ending = true;
   signalGroup(proc, "SIGTERM");
   setTimeout(() => signalGroup(proc, "SIGKILL"), 2000);
+}
+
+/** Told to end, a command is over when all of it is gone, also a child that ignored the first signal. */
+async function groupGone(proc) {
+  for (let i = 0; proc.ending && i < 60 && signalGroup(proc, 0); i++) await new Promise((r) => setTimeout(r, 50));
 }
 
 function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
@@ -282,8 +304,7 @@ function runSpawnCapture(bin, args, { cwd, timeoutMs, onProc }) {
     // Not "close": what the command leaves running may hold its output open for days. The last output gets half a second.
     proc.on("exit", async (code) => {
       await Promise.race([new Promise((r) => proc.once("close", r)), new Promise((r) => setTimeout(r, 500))]);
-      // Told to end, it is over when all of it is gone, also a child that ignored the first signal.
-      for (let i = 0; proc.ending && i < 60 && signalGroup(proc, 0); i++) await new Promise((r) => setTimeout(r, 50));
+      await groupGone(proc);
       finish(code);
     });
   });
@@ -308,7 +329,15 @@ export async function createSchedulerDaemon({
     catch (e) { damaged = `定时任务文件读不了，任务都已停下，也不能保存。文件原样留在 ${jobsFile}（${e?.message ?? e}）。请修好它，或把它移到别处从头开始，然后刷新。`; }
   };
   loadJobs();
-  const running = new Map(); // jobId -> { proc, startedAt, queued, cut: why it was ended early }
+  const running = new Map(); // jobId -> { proc, startedAt, until, manual, queued, cut: why it was ended early }
+  let closing = false;
+  // For the next daemon, should this one be killed. When it can't be written, the tasks run all the same.
+  const runningFile = path.join(dataRoot, "running.json");
+  const saveRunning = () => {
+    try {
+      atomicWriteJson(runningFile, Object.fromEntries([...running].map(([id, { proc, startedAt, until, manual }]) => [id, { pid: proc?.pid ?? 0, start: proc?.start ?? 0, startedAt, until, manual }])));
+    } catch {}
+  };
 
   let setAside = null;
   const saveJobs = () => {
@@ -341,6 +370,47 @@ export async function createSchedulerDaemon({
     } catch { return []; }
   }
 
+  /** Notes how a run ended, at its task and in the history. */
+  function recordRun(jobId, rec) {
+    const job = jobs.find((j) => j.id === jobId);
+    if (job) {
+      job.lastRunAt = rec.ts; job.lastStatus = rec.status; job.lastSummary = rec.summary; job.lastDurationMs = rec.durationMs;
+      saveJobs();
+    }
+    if (job || damaged) appendRun(jobId, rec);
+  }
+
+  function endRun(jobId) {
+    const { queued } = running.get(jobId);
+    running.delete(jobId);
+    saveRunning();
+    if (queued) setImmediate(() => { executeJob(jobId, { manual: false }).catch(() => {}); });
+  }
+
+  /** A run an earlier daemon started and did not see the end of: it was killed or it crashed. */
+  async function takeOver(jobId, { pid, start, startedAt, until, manual }) {
+    const proc = { pid, start, leftOver: true, exitCode: null, signalCode: null };
+    const rs = { proc, startedAt, until, manual, queued: false, cut: "" };
+    const alive = () => signalGroup(proc, 0) && proc.exitCode === null;
+    const watched = alive();
+    let status = "interrupted";
+    if (watched) {
+      running.set(jobId, rs);
+      while (alive()) {
+        if (Date.now() > until && !proc.ending) { status = "timeout"; endGroup(proc); }
+        await new Promise((r) => setTimeout(r, proc.ending ? 50 : 1000));
+      }
+      await groupGone(proc);
+    }
+    const job = jobs.find((j) => j.id === jobId);
+    if (job) job.runCount += 1;
+    recordRun(jobId, {
+      ts: watched ? Date.now() : startedAt, status, durationMs: watched ? Date.now() - startedAt : 0, manual, sessionId: job?.sessionId,
+      summary: rs.cut || (status === "timeout" ? "超过时限，已停止" : "执行途中定时后台意外退出，没收到结果"),
+    });
+    if (watched) endRun(jobId);
+  }
+
   /** Ends the run of a task: nothing more of it starts. */
   function stopRun(jobId, why) {
     const rs = running.get(jobId);
@@ -353,6 +423,7 @@ export async function createSchedulerDaemon({
   async function executeJob(jobId, { manual = false } = {}) {
     const job = jobs.find((j) => j.id === jobId);
     if (!job) return { ok: false, error: "Job not found" };
+    if (closing) return { ok: false, error: "定时后台正在退出" };
 
     if (running.has(jobId)) {
       if (job.overlapPolicy === "queue" && !running.get(jobId).queued) {
@@ -364,11 +435,18 @@ export async function createSchedulerDaemon({
       return { ok: true, status: "skipped_overlap" };
     }
 
-    const runState = { proc: null, startedAt: Date.now(), queued: false, cut: "" };
+    const runState = { proc: null, startedAt: Date.now(), until: 0, manual, queued: false, cut: "" };
     running.set(jobId, runState);
+    saveRunning();
     const runCommand = async (bin, args, opts) => runState.cut
       ? { code: 1, stdout: "", stderr: "", timedOut: false, durationMs: 0 }
-      : runSpawnCapture(bin, args, { ...opts, onProc: (p) => { runState.proc = p; } });
+      : runSpawnCapture(bin, args, { ...opts, onProc: (p) => {
+        runState.proc = p;
+        if (!p?.pid) return;
+        p.start = processStart(p.pid) || 0;
+        runState.until = Date.now() + opts.timeoutMs;
+        saveRunning();
+      } });
 
     try {
       // Optional precheck (skipped on manual run for easy testing)
@@ -379,9 +457,7 @@ export async function createSchedulerDaemon({
         const pc = await runCommand(pcCmd[0], pcCmd[1], { cwd: job.cwd || HOME, timeoutMs: 60000 });
         if (pc.code !== 0 && !runState.cut) {
           const rec = { ts: Date.now(), status: "skipped_precheck", durationMs: pc.durationMs, manual, sessionId: job.sessionId, summary: summarizeOutput(pc.stdout, pc.stderr) || `precheck exit ${pc.code}` };
-          job.lastRunAt = rec.ts; job.lastStatus = rec.status; job.lastSummary = rec.summary; job.lastDurationMs = rec.durationMs;
-          saveJobs();
-          appendRun(jobId, rec);
+          recordRun(jobId, rec);
           return { ok: true, status: "skipped_precheck" };
         }
       }
@@ -471,19 +547,12 @@ export async function createSchedulerDaemon({
         sessionId: latestJob.sessionId,
         summary,
       };
-      latestJob.lastRunAt = rec.ts;
-      latestJob.lastStatus = status;
-      latestJob.lastSummary = summary;
-      latestJob.lastDurationMs = res.durationMs;
       latestJob.runCount = (latestJob.runCount || 0) + 1;
       if (onceDue(latestJob, runState.startedAt) && status === "ok") latestJob.enabled = false;
-      saveJobs();
-      appendRun(jobId, rec);
+      recordRun(jobId, rec);
       return { ok: status === "ok", status, record: rec };
     } finally {
-      const shouldReRun = runState.queued;
-      running.delete(jobId);
-      if (shouldReRun) setImmediate(() => { executeJob(jobId, { manual: false }).catch(() => {}); });
+      endRun(jobId);
     }
   }
 
@@ -720,14 +789,20 @@ export async function createSchedulerDaemon({
     fs.renameSync(tmp, stateFile);
   }
 
+  for (const [jobId, was] of Object.entries(readJsonSafe(runningFile, null) ?? {})) if (was?.startedAt) takeOver(jobId, was).catch(() => {});
+  saveRunning();
+
   const timer = disableTick ? null : setInterval(tick, tickMs);
   timer?.unref?.();
 
-  const close = (exitProc = false) => {
+  const close = async (exitProc = false) => {
+    closing = true;
     if (timer) clearInterval(timer);
-    for (const rs of running.values()) try { rs.proc?.kill("SIGTERM"); } catch {}
     try { server.close(); } catch {}
     try { compatSrv?.close(); } catch {}
+    for (const jobId of running.keys()) stopRun(jobId, "定时后台退出，任务被中断");
+    // The state file still names this daemon meanwhile, so the next one waits for it.
+    for (let i = 0; running.size && i < 70; i++) await new Promise((r) => setTimeout(r, 50));
     if (stateFile) try {
       const cur = readJsonSafe(stateFile, null);
       if (cur?.pid === process.pid) fs.unlinkSync(stateFile);

@@ -234,3 +234,99 @@ test("SR5: a new daemon ends a hung one, and no other program that has its old p
   assert.equal(second.exitCode, 0, "one that answers is left to work");
   assert.equal(next.exitCode, null);
 });
+
+// Each copy of this task notes its pid and that of a child that ignores the request to end. It ends when there is a file "enough", or no folder any more.
+const LONG = `echo $$ >> pids; sh -c 'trap "" TERM; echo $$ >> pids; while [ -e pids ] && [ ! -e enough ]; do sleep 0.1; done'`;
+const copies = (b) => b.text("pids").split("\n").filter(Boolean).map(Number);
+async function cutOff(b, sig, id) {
+  const daemon = await b.boot();
+  id ??= (await b.save(LONG)).id;
+  await b.req("/jobs/run", { id });
+  await until("the task runs", () => copies(b).length === 2);
+  daemon.kill(sig);
+  await until("the daemon is gone", () => daemon.exitCode !== null || daemon.signalCode !== null);
+  return id;
+}
+
+test("SR6: a daemon that is told to quit ends its tasks first and says so in their history", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  const id = await cutOff(b, "SIGTERM");
+  assert.deepEqual(copies(b).filter(alive), []);
+  await b.boot();
+  const [run, ...rest] = await b.runs(id);
+  assert.deepEqual([run.status, run.summary, rest.length], ["interrupted", "定时后台退出，任务被中断", 0]);
+  assert.equal((await b.job(id)).lastStatus, "interrupted");
+  fs.writeFileSync(b.file("enough"), "");
+  assert.equal((await b.req("/jobs/run", { id, wait: true })).status, "ok");
+});
+
+test("SR7: after a daemon that was killed, the next one knows the task still runs, can stop it, and says what happened", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  const id = await cutOff(b, "SIGKILL");
+  assert.equal(copies(b).filter(alive).length, 2);
+  let daemon = await b.boot();
+  assert.equal((await b.job(id)).running, true);
+  assert.equal((await b.req("/jobs/run", { id, wait: true })).status, "skipped_overlap");
+  await b.req("/jobs/stop", { id });
+  await b.idle(id);
+  assert.deepEqual(copies(b).filter(alive), [], "stopped, with its child");
+  assert.equal(copies(b).length, 2, "there was never a second copy");
+  assert.deepEqual((await b.runs(id)).map((r) => `${r.status} ${r.summary}`), ["interrupted 已手动停止", "skipped_overlap 上一轮仍在运行，已跳过并发重叠"]);
+  assert.equal((await b.job(id)).lastStatus, "interrupted");
+
+  // It ends by itself, first with the new daemon looking on, then while there is none.
+  for (const watched of [true, false]) {
+    daemon.kill("SIGKILL");
+    await until("the daemon is gone", () => daemon.signalCode);
+    fs.rmSync(b.file("pids")); fs.rmSync(b.file("runs"), { recursive: true });
+    await cutOff(b, "SIGKILL", id);
+    if (watched) daemon = await b.boot();
+    fs.writeFileSync(b.file("enough"), "");
+    await until("it ends", () => !copies(b).some(alive));
+    if (!watched) daemon = await b.boot();
+    await b.idle(id);
+    const runs = await b.runs(id);
+    assert.deepEqual(runs.map((r) => r.status), ["interrupted"], `watched: ${watched}`);
+    assert.match(runs[0].summary, /没收到结果/);
+    fs.rmSync(b.file("enough"));
+  }
+
+  // It keeps its time limit.
+  daemon.kill("SIGKILL");
+  await until("the daemon is gone", () => daemon.signalCode);
+  fs.rmSync(b.file("pids"));
+  await cutOff(b, "SIGKILL", id);
+  clock(t, new Date(Date.now() + 3600000).toISOString());
+  await b.open();
+  await b.idle(id);
+  assert.deepEqual(copies(b).filter(alive), []);
+  assert.equal((await b.runs(id))[0].status, "timeout");
+});
+
+test("SR8: a pid noted before a crash that is another program's by now is not taken for the task", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  const stranger = spawn("sleep", ["60"], { detached: true });
+  t.after(() => stranger.kill("SIGKILL"));
+  await sleep(2100); // `ps` tells when a program started to the second
+  const id = await cutOff(b, "SIGKILL");
+  const noted = b.text("running.json");
+  for (const p of copies(b)) process.kill(p, "SIGKILL");
+  assert.ok(noted.includes(String(copies(b)[0])), "the pid of the command is noted");
+  fs.writeFileSync(b.file("running.json"), noted.replace(String(copies(b)[0]), String(stranger.pid)));
+  await b.boot();
+  assert.equal((await b.job(id)).running, false);
+  await b.req("/jobs/stop", { id });
+  await b.req("/jobs/delete", { id });
+  await sleep(300);
+  assert.deepEqual([stranger.exitCode, stranger.signalCode], [null, null]);
+});
+
+test("SR9: a list of running tasks that can't be read does not keep the daemon from starting", { skip: NO_SH }, async (t) => {
+  for (const text of ["", "null", "[]", "[null]", '{"a":null}', '{"a":{"pid":"1"}}', '{"a":{"pid":1,"start":0,"startedAt":1}}', '{"a":{"pid":0,"start":0,"startedAt":1}}', "{"]) {
+    const b = box(t);
+    fs.writeFileSync(b.file("running.json"), text);
+    await b.open();
+    const { id } = await b.save("true");
+    assert.equal((await b.req("/jobs/run", { id, wait: true })).status, "ok", text);
+  }
+});
