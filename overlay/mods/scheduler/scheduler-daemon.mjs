@@ -46,6 +46,7 @@ delete CHILD_ENV.HC_TERMINAL_SOCKET;
 const LAUNCHAGENT_LABEL = "dev.herdr.workbench.scheduler";
 const LAUNCHAGENT_PLIST = path.join(HOME, "Library/LaunchAgents", `${LAUNCHAGENT_LABEL}.plist`);
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\]|::1)(?::\d+)?$/i;
 const MAX_RUNS_PER_JOB = 100;
 const MAX_OUTPUTS_PER_JOB = 30;
 const MAX_OUTPUT_BYTES = 1024 * 1024; // what the editor still opens whole
@@ -794,6 +795,8 @@ export async function createSchedulerDaemon({
       res.writeHead(code, { "Content-Type": "application/json" });
       res.end(JSON.stringify(obj));
     };
+    // A web page whose own name was made to point here.
+    if (!LOOPBACK_HOST_RE.test(req.headers.host || "127.0.0.1")) return send(403, { error: "forbidden host" });
     if (req.headers["x-sched-token"] !== token) return send(401, { error: "Unauthorized" });
     try {
       const u = new URL(req.url, "http://127.0.0.1");

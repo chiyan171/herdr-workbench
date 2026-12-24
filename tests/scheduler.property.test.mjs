@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -214,6 +215,11 @@ test("SC5: real scheduler-daemon e2e auth, 400 validation, shell run, precheck s
   try {
     // 1. Auth enforcement
     assert.equal((await req("GET", "/health", null, "wrong")).status, 401);
+    // A web page that made its own name point here has the token of nobody, and would not get in with one either.
+    const rebound = await new Promise((resolve, reject) => {
+      http.get(`http://${daemon.host}/health`, { headers: { Host: "evil.example", "x-sched-token": daemon.token } }, resolve).on("error", reject);
+    });
+    assert.equal(rebound.resume().statusCode, 403);
     const health = await req("GET", "/health");
     assert.equal(health.status, 200);
     assert.equal(health.data.ok, true);
