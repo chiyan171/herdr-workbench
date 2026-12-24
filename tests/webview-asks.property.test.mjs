@@ -554,6 +554,27 @@ test("a host that starts leaves alone a program that has the old one's number by
   } finally { other.kill(); host.kill(); }
 });
 
+test("a second host leaves the first with its pages, unless that one no longer answers", { skip, timeout: 60000 }, async () => {
+  const data = path.join(tmp, "one-more"), state = path.join(data, "daemon.json"), left = [];
+  fs.mkdirSync(data);
+  const start = () => { const h = spawn(path.join(tmp, "webview-asks"), [state, data], { stdio: "ignore", env: { ...process.env, CFFIXED_USER_HOME: tmp } }); left.push(h); return h; };
+  const named = () => { try { return JSON.parse(fs.readFileSync(state, "utf8")).pid; } catch { return 0; } };
+  try {
+    const first = start();
+    await until("the first host", () => named() === first.pid);
+    const second = start();
+    await until("the second to end", () => second.exitCode === 0);
+    assert.deepEqual([named(), first.exitCode, first.signalCode], [first.pid, null, null]);
+    first.kill();
+
+    const deaf = spawn(process.execPath, ["-e", `const s = require("http").createServer(() => {}).listen(0, "127.0.0.1", () => require("fs").writeFileSync(${JSON.stringify(state)}, JSON.stringify({ v: ${VERSION}, pid: process.pid, port: s.address().port, token: "t" })))`, state], { stdio: "ignore" });
+    left.push(deaf);
+    await until("the deaf host", () => named() === deaf.pid);
+    const third = start();
+    await until("the third in its place", () => named() === third.pid && deaf.signalCode === "SIGTERM", 25000);
+  } finally { for (const h of left) h.kill(); }
+});
+
 test("of two hosts started at the same moment one stays, the one that the file names", { skip, timeout: 60000 }, async () => {
   const data = path.join(tmp, "two-at-once"), state = path.join(data, "daemon.json");
   fs.mkdirSync(data);

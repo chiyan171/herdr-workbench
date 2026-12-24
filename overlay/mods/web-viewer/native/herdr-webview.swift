@@ -2047,8 +2047,30 @@ private extension Array where Element == String {
   func includes(_ s: String) -> Bool { contains(s) }
 }
 
+/// Ends the host from before an update, or one that hangs. One like this that answers stays, with its pages and what was typed
+/// in them: on a busy Mac the part of the app that asked for a host had only not heard from it in time.
 func terminatePreviousDaemon(stateFile: String) {
-  if let old = otherHost(stateFile) { _ = Darwin.kill(old, SIGTERM) }
+  guard let old = otherHost(stateFile) else { return }
+  if answers(stateFile) { exit(0) }
+  _ = Darwin.kill(old, SIGTERM)
+}
+
+func answers(_ stateFile: String) -> Bool {
+  guard let raw = try? Data(contentsOf: URL(fileURLWithPath: stateFile)),
+        let st = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+        st["v"] as? Int == DAEMON_VERSION, let port = st["port"] as? Int, let token = st["token"] as? String,
+        let url = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
+  var req = URLRequest(url: url, timeoutInterval: 10)
+  req.setValue(token, forHTTPHeaderField: "x-webview-token")
+  let plain = URLSessionConfiguration.ephemeral, done = DispatchSemaphore(value: 0)
+  plain.connectionProxyDictionary = [:]
+  var ok = false
+  URLSession(configuration: plain).dataTask(with: req) { _, reply, _ in
+    ok = (reply as? HTTPURLResponse)?.statusCode == 200
+    done.signal()
+  }.resume()
+  _ = done.wait(timeout: .now() + 11)
+  return ok
 }
 
 /// The host named in the state file, when that is another one and it runs.
