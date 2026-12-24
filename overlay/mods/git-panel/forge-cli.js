@@ -4,6 +4,7 @@ import { appHome, exec, home } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
 const app = () => herdr.window?.();
+import { accountFor, accountHosts, accountOf, bindAccount, withFound } from "./forge-account.js";
 import {
   buildForgeEnvPairs, classifyForgeError, detectRemotes,
   extractForgeImportSources, isCliMissingError,
@@ -100,13 +101,12 @@ function scheduleDiskCacheSave() {
   })();
 }
 
-function currentNsSync(provider, on = null) {
-  const cfg = forgeCfgCache?.[provider] ?? null;
-  return accountNamespace(provider, cfg, on);
+function currentNsSync(provider, on = null, repo = "") {
+  return accountNamespace(provider, forgeCfgCache && accountOf(forgeCfgCache[provider], provider, repo), on);
 }
 
 export function listCacheKey(provider, { on, repo = "", state = "open", ns = null } = {}) {
-  const acct = ns ?? currentNsSync(provider, on);
+  const acct = ns ?? currentNsSync(provider, on, repo);
   return `list:${provider}:${acct}:${on ?? ""}:${repo || "__GLOBAL__"}:${state}`;
 }
 
@@ -116,12 +116,12 @@ export function reposCacheKey(provider, { on, ns = null } = {}) {
 }
 
 export function viewCacheKey(provider, number, { cwd, on, repo = "", ns = null } = {}) {
-  const acct = ns ?? currentNsSync(provider, on);
+  const acct = ns ?? currentNsSync(provider, on, repo);
   return `view:${provider}:${acct}:${on ?? ""}:${repo || cwd}:${number}`;
 }
 
-export function meCacheKey(provider, { on, ns = null } = {}) {
-  const acct = ns ?? currentNsSync(provider, on);
+export function meCacheKey(provider, { on, repo = "", ns = null } = {}) {
+  const acct = ns ?? currentNsSync(provider, on, repo);
   return `me:${provider}:${acct}:${on ?? ""}`;
 }
 
@@ -204,18 +204,7 @@ export async function loadForgeConfig(force = false) {
   let norm = normalizeForgeConfig(parsed);
   if (!norm.gitlab.host || !norm.github.host) {
     const detected = await detectLocalForgeDefaults().catch(() => null);
-    if (detected) {
-      let changed = false;
-      if (!norm.gitlab.host && detected.gitlab.host) {
-        norm.gitlab.profiles[0] = { ...norm.gitlab.profiles[0], host: detected.gitlab.host, token: norm.gitlab.profiles[0].token || detected.gitlab.token || "" };
-        changed = true;
-      }
-      if (!norm.github.host && detected.github.host) {
-        norm.github.profiles[0] = { ...norm.github.profiles[0], host: detected.github.host, token: norm.github.profiles[0].token || detected.github.token || "" };
-        changed = true;
-      }
-      if (changed) norm = normalizeForgeConfig(norm);
-    }
+    if (detected) norm = withFound(norm, detected);
   }
   // Never publish or return a stale config snapshot if saveForgeConfig() advanced configEpoch while reading!
   if (configEpoch !== startEpoch) {
@@ -225,14 +214,24 @@ export async function loadForgeConfig(force = false) {
   return forgeCfgCache;
 }
 
+// A file with a token in it: for the person alone before its text is there.
+async function writePrivate(path, text) {
+  await mkdir(`${appHome()}/data/git-panel`, { recursive: true }).catch(() => {});
+  if (!isWinPlatform(app()?.platform)) {
+    if (!await fileExists(path)) await writeFile(path, "", "utf8");
+    await exec("chmod", ["600", path], { timeout: 2000 }).catch(() => {});
+  }
+  await writeFile(path, text, "utf8");
+}
+const privateFile = (name) => `${appHome()}/data/git-panel/${name}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+
 export async function saveForgeConfig(next, { preserveCache = false } = {}) {
   const norm = normalizeForgeConfig(next);
   configEpoch++;
   importSourcesCache.clear();
-  await mkdir(`${appHome()}/data/git-panel`, { recursive: true }).catch(() => {});
-  await writeFile(cfgPath(), JSON.stringify(norm, null, 2) + "\n", "utf8");
-  if (!isWinPlatform(app()?.platform)) await exec("chmod", ["600", cfgPath()], { timeout: 2000 }).catch(() => {});
+  await writePrivate(cfgPath(), JSON.stringify(norm, null, 2) + "\n");
   forgeCfgCache = norm;
+  herdr.setShared?.("git-panel.accounts", Date.now()); // the sidebar asks again (space-prs.js)
   configEpoch++;
   verifiedCliLogins.clear();
   if (!preserveCache) {
@@ -248,6 +247,12 @@ export async function switchForgeProfile(provider, profileId) {
   const defHost = provider === "github" ? "github.com" : "";
   const updatedProvider = selectForgeProfile(full[provider], profileId, { defHost });
   return saveForgeConfig({ ...full, [provider]: updatedProvider }, { preserveCache: true });
+}
+
+/** Binds `place` (one of bindPlaces) to a saved account, or frees it. */
+export async function bindForgeAccount(provider, place, profileId) {
+  const full = await loadForgeConfig(false);
+  return saveForgeConfig({ ...full, [provider]: bindAccount(full[provider], place, profileId) }, { preserveCache: true });
 }
 
 export async function findBin(name, on) {
@@ -268,17 +273,26 @@ function runWinEnvExec(envPairs, bin, args, { cwd, timeout }) {
   return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { cwd, timeout });
 }
 
-// exec, with the account of `provider` in the environment.
+// For variables with a token or a proxy's password in them: see env-run.mjs.
+async function runSecretEnvExec(env, bin, args, { cwd, on, timeout }) {
+  const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
+  const [node, hc] = await Promise.all([findNodeBin(at), on && findToolBin("hc", at)]);
+  const file = privateFile("env");
+  try {
+    await writePrivate(file, JSON.stringify({ env, ms: timeout - 500, on, cwd: cwd ?? "", hc: hc || "hc" }));
+    return await exec(node || "node", [`${appHome()}/mods/git-panel/env-run.mjs`, file, bin, ...args], { cwd: on ? home() : cwd, timeout });
+  } finally {
+    await unlink(file).catch(() => {});
+  }
+}
+
+// exec, with the account of `provider` for `repo` in the environment. `cfg`: an account that is not saved yet.
 export async function accountExec(provider, { on = null, cfg = null, repo = "" } = {}) {
-  const rawCfg = cfg ?? (await loadForgeConfig())[provider];
-  const targetRepo = String(repo ?? "").trim();
   // Never leak configured instance A's host/token into CLI calls targeting a different instance B!
   // Uses explicit structured `repo` parameter (never argv parsing) so `--body "--repo=..."` can never spoof host matching.
-  const fullCfg = (targetRepo && !repoMatchesConfiguredHost(targetRepo, rawCfg?.host, provider))
-    ? { ...rawCfg, host: "", token: "" }
-    : rawCfg;
-  const envPairs = stripLocalProxyEnv(buildForgeEnvPairs(provider, fullCfg), Boolean(on));
-  if (!envPairs.length) return exec;
+  const account = cfg ?? accountFor((await loadForgeConfig())[provider], provider, repo);
+  const envPairs = stripLocalProxyEnv(buildForgeEnvPairs(provider, account), Boolean(on));
+  if (account.token || account.proxy) return (bin, args, opts) => runSecretEnvExec(envPairs, bin, args, { ...opts, on });
   return !on && isWinPlatform(app()?.platform)
     ? (bin, args, opts) => runWinEnvExec(envPairs, bin, args, opts)
     : (bin, args, opts) => exec("env", [...envPairs, bin, ...args], opts);
@@ -409,10 +423,7 @@ export async function readRemotes(cwd, on, { force = false } = {}) {
       });
       cfg = hasCustomHost ? await loadForgeConfig(false).catch(() => saved) : saved;
     }
-    return detectRemotes(rawOut, {
-      github: cfg?.github?.host,
-      gitlab: cfg?.gitlab?.host,
-    });
+    return detectRemotes(rawOut, cfg ? accountHosts(cfg) : {});
   }, force);
 }
 
@@ -485,10 +496,11 @@ function mapGithubRestPr(p) {
 
 const meSeq = new Map();
 
-export async function readMe(provider, { cwd, on, force = false } = {}) {
+// Who the account of `repo` is, or without one the active account.
+export async function readMe(provider, { cwd, on, repo = "", force = false } = {}) {
   await hydrateDiskCache();
   const startCfgEpoch = configEpoch;
-  const fullCfg = (await loadForgeConfig())[provider];
+  const fullCfg = accountOf((await loadForgeConfig())[provider], provider, repo);
   const host = String(fullCfg?.host || (provider === "gitlab" ? "gitlab.com" : "github.com")).trim().toLowerCase();
   const lk = `${provider}\0${on ?? ""}\0${host}`;
   const ns = accountNamespace(provider, fullCfg, on);
@@ -512,9 +524,9 @@ export async function readMe(provider, { cwd, on, force = false } = {}) {
     }
     if (!user) {
       if (provider === "github") {
-        user = (await runCli("github", ["api", "user", "--jq", ".login"], { cwd, on, timeout: 8000 })).trim();
+        user = (await runCli("github", ["api", "user", "--jq", ".login"], { cwd, on, timeout: 8000, repo: fullCfg.boundBy ? repo : "" })).trim();
       } else {
-        const u = parseCliJson(await runCli("gitlab", ["api", "user"], { cwd, on, timeout: 8000 }), "object");
+        const u = parseCliJson(await runCli("gitlab", ["api", "user"], { cwd, on, timeout: 8000, repo: fullCfg.boundBy ? repo : "" }), "object");
         user = String(u.username || u.name || "");
       }
     }
@@ -532,14 +544,14 @@ function restStrictError(msg) {
   return err;
 }
 
-async function resolveBoundNamespace(provider, fullCfg, { cwd, on, force = false } = {}) {
+async function resolveBoundNamespace(provider, fullCfg, { cwd, on, repo = "", force = false } = {}) {
   const host = String(fullCfg?.host || (provider === "gitlab" ? "gitlab.com" : "github.com")).trim().toLowerCase();
   const tok = String(fullCfg?.token || "").trim();
   if (!tok) {
     const lk = `${provider}\0${on ?? ""}\0${host}`;
     if (force || !verifiedCliLogins.has(lk)) {
       if (force) verifiedCliLogins.delete(lk);
-      await readMe(provider, { cwd, on, force }).catch(() => "");
+      await readMe(provider, { cwd, on, repo, force }).catch(() => "");
     }
   }
   return accountNamespace(provider, fullCfg, on);
@@ -547,10 +559,10 @@ async function resolveBoundNamespace(provider, fullCfg, { cwd, on, force = false
 
 export async function listItems(provider, { cwd, on, repo = "", state = "open", force = false } = {}) {
   await hydrateDiskCache();
-  const fullCfg = (await loadForgeConfig())[provider];
+  const fullCfg = accountOf((await loadForgeConfig())[provider], provider, repo);
   const hasBoundToken = Boolean(String(fullCfg?.token || "").trim())
     && (!repo || repoMatchesConfiguredHost(repo, fullCfg?.host, provider));
-  const ns = hasBoundToken ? accountNamespace(provider, fullCfg, on) : await resolveBoundNamespace(provider, fullCfg, { cwd, on, force });
+  const ns = hasBoundToken ? accountNamespace(provider, fullCfg, on) : await resolveBoundNamespace(provider, fullCfg, { cwd, on, repo, force });
   const key = listCacheKey(provider, { on, repo, state, ns });
   const runFetch = async () => {
     const restHostOk = repoMatchesConfiguredHost(repo, fullCfg?.host, provider);
@@ -721,10 +733,10 @@ export function prewarmForge(cwd, on, remotes) {
 }
 
 export async function viewItem(provider, number, { cwd, on, repo = "", force = false } = {}) {
-  const fullCfg = (await loadForgeConfig())[provider];
+  const fullCfg = accountOf((await loadForgeConfig())[provider], provider, repo);
   const hasBoundToken = Boolean(String(fullCfg?.token || "").trim())
     && (!repo || repoMatchesConfiguredHost(repo, fullCfg?.host, provider));
-  const ns = hasBoundToken ? accountNamespace(provider, fullCfg, on) : await resolveBoundNamespace(provider, fullCfg, { cwd, on, force });
+  const ns = hasBoundToken ? accountNamespace(provider, fullCfg, on) : await resolveBoundNamespace(provider, fullCfg, { cwd, on, repo, force });
   const key = viewCacheKey(provider, number, { cwd, on, repo, ns });
   const prevCached = hasBoundToken ? (cache.get(key)?.val ?? null) : null;
   const runFetch = async () => {
@@ -841,7 +853,7 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
 }
 
 export async function readItemDiff(provider, number, { cwd, on, repo = "" } = {}) {
-  const fullCfg = (await loadForgeConfig())[provider];
+  const fullCfg = accountOf((await loadForgeConfig())[provider], provider, repo);
   if (fullCfg?.token && !fullCfg.proxy && repo && repoMatchesConfiguredHost(repo, fullCfg.host, provider)) {
     try {
       if (provider === "github") {
@@ -1083,10 +1095,10 @@ function safeAttachName(name, ext) {
   return base;
 }
 
-export async function downloadForgeAttachment(provider, attachment, { cwd, on } = {}) {
+export async function downloadForgeAttachment(provider, attachment, { repo = "" } = {}) {
   const url = String(attachment?.url ?? "").trim();
   if (!/^https?:\/\//i.test(url)) throw new Error("无效的附件地址");
-  const fullCfg = (await loadForgeConfig())[provider] ?? {};
+  const fullCfg = accountOf((await loadForgeConfig())[provider], provider, repo);
   const dir = `${appHome()}/data/git-panel/attachments`;
   const fileName = `${hashShort(url)}-${safeAttachName(attachment.name, attachment.ext)}`;
   const localPath = `${dir}/${fileName}`;
@@ -1101,14 +1113,17 @@ export async function downloadForgeAttachment(provider, attachment, { cwd, on } 
   const cfgHost = String(fullCfg.host || (provider === "github" ? "github.com" : "")).toLowerCase();
   const sameHost = Boolean(urlHost && cfgHost && (urlHost === cfgHost || (provider === "github" && (urlHost === "github.com" || urlHost === "api.github.com" || urlHost === "raw.githubusercontent.com"))));
   const args = ["-fsSL", "--max-time", "30", "-o", `${localPath}.tmp`];
-  if (sameHost && fullCfg.token) {
-    if (provider === "gitlab") args.push("-H", `PRIVATE-TOKEN: ${fullCfg.token}`);
-    else args.push("-H", `Authorization: Bearer ${fullCfg.token}`);
+  // Both servers take this header, and it is the one that curl drops when it is sent on to another server.
+  const secrets = [sameHost && fullCfg.token && `header = ${JSON.stringify(`Authorization: Bearer ${fullCfg.token}`)}`, fullCfg.proxy && `proxy = ${JSON.stringify(fullCfg.proxy)}`].filter(Boolean);
+  const secretFile = secrets.length ? privateFile("curl") : "";
+  if (secretFile) {
+    await writePrivate(secretFile, secrets.join("\n"));
+    args.push("-K", secretFile);
   }
-  if (fullCfg.proxy) args.push("--proxy", fullCfg.proxy);
   args.push(url);
   const curlBin = isWinPlatform(app()?.platform) ? "curl.exe" : "curl";
   const r = await exec(curlBin, args, { cwd: home(), timeout: 35000 }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+  if (secretFile) await unlink(secretFile).catch(() => {});
   if (r.code !== 0) {
     await unlink(`${localPath}.tmp`).catch(() => {});
     throw new Error((r.stderr || `下载附件失败 (exit ${r.code})`).trim().slice(0, 180));
@@ -1177,15 +1192,14 @@ export async function inspectSyncTarget(parentDir, folderName) {
 
 export async function syncRepoToLocal({ provider = "gitlab", repo, parentDir, folderName, mode = "default", branch = "", protocol = "", profile = null } = {}) {
   const full = await loadForgeConfig(false);
-  const prof = profile || full[provider] || {};
+  const own = accountOf(full[provider], provider, repo?.spec);
+  const prof = own.boundBy ? own : profile || full[provider];
   const cloneUrl = resolveRepoCloneUrl(repo, prof, protocol);
   if (!cloneUrl) return { ok: false, error: "无法解析该仓库的克隆地址" };
   const nodeBin = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
   if (!nodeBin) return { ok: false, error: "未找到 Node.js 运行时，无法执行同步" };
 
-  const tmpDir = `${appHome()}/data/git-panel`;
-  await mkdir(tmpDir, { recursive: true }).catch(() => {});
-  const jobFile = `${tmpDir}/sync-job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}.json`;
+  const jobFile = privateFile("sync-job");
   const payload = {
     provider,
     cloneUrl,
@@ -1197,8 +1211,7 @@ export async function syncRepoToLocal({ provider = "gitlab", repo, parentDir, fo
     mode: mode === "full" ? "full" : "default",
     branch: String(branch || "").trim(),
   };
-  await writeFile(jobFile, JSON.stringify(payload), "utf8");
-  if (!isWinPlatform(app()?.platform)) await exec("chmod", ["600", jobFile], { timeout: 2000 }).catch(() => {});
+  await writePrivate(jobFile, JSON.stringify(payload));
 
   let result = null;
   try {

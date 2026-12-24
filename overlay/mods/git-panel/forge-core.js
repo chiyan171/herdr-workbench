@@ -12,6 +12,7 @@ function splitHostPort(hostPort) {
   return m ? { host: m[1], port: m[2] } : { host: s, port: "" };
 }
 
+// `configuredHosts`: { github, gitlab }, each the server of an account, or a list of them.
 export function parseRemoteUrl(rawUrl, configuredHosts = {}) {
   const raw = String(rawUrl ?? "").trim();
   const s = raw.replace(/\.git\/?$/i, "").replace(/\/+$/, "");
@@ -35,15 +36,12 @@ export function parseRemoteUrl(rawUrl, configuredHosts = {}) {
   }
 
   if (!host || !repoPath || !repoPath.includes("/")) return null;
-  const ghCfg = splitHostPort(configuredHosts?.github);
-  const glCfg = splitHostPort(configuredHosts?.gitlab);
+  const near = (hosts, isIt) => [hosts].flat().map(splitHostPort).find((c) => c.host && isIt(c.host)) ?? { host: "", port: "" };
+  const ghCfg = near(configuredHosts?.github, (h) => host === h);
+  const glCfg = near(configuredHosts?.gitlab, (h) => host === h || host === `gitlab-shell.${h.replace(/^gitlab\./, "")}`);
   let provider = null;
-  if (host === "github.com" || host.includes("github") || (ghCfg.host && host === ghCfg.host)) provider = "github";
-  else if (
-    host === "gitlab.com"
-    || host.includes("gitlab")
-    || (glCfg.host && (host === glCfg.host || host === `gitlab-shell.${glCfg.host.replace(/^gitlab\./, "")}`))
-  ) provider = "gitlab";
+  if (host.includes("github") || ghCfg.host) provider = "github";
+  else if (host.includes("gitlab") || glCfg.host) provider = "gitlab";
   else return null;
 
   // GitLab SSH hosts sometimes use gitlab-shell.<domain> while API/web is gitlab.<domain>
@@ -629,6 +627,8 @@ function normalizeProviderConfig(rawEntry, defHost) {
   }
   const wantId = String(o.activeProfileId ?? "").trim();
   const active = profiles.find((p) => p.id === wantId) || profiles[0];
+  // See forge-account.js. A binding ends with its account.
+  const bindings = Object.fromEntries(Object.entries(o.bindings ?? {}).filter(([, id]) => profiles.some((p) => p.id === id)));
   return {
     host: active.host,
     repo: active.repo,
@@ -642,6 +642,7 @@ function normalizeProviderConfig(rawEntry, defHost) {
     defaultSyncDir: defaultSyncDir || syncHistory[0] || "",
     syncHistory,
     profiles,
+    bindings,
   };
 }
 

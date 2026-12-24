@@ -5140,6 +5140,11 @@ test("CA31 [R6-T112-COMMIT-PENDING-EIO-REACTIVATE-HIDE-DEDUPE-AND-GHES-TOKEN]: c
       globalThis.__FC31__ = {
         appHome,
         exec: async (cmd, args) => {
+          // The account is in a file, not in the arguments.
+          if (String(args?.[0]).endsWith("env-run.mjs")) {
+            assert.ok(!args.some((a) => /tok_|glpat_/.test(a)), "no secret in the arguments");
+            [cmd, args] = ["env", [...JSON.parse(fs.readFileSync(args[1], "utf8")).env, ...args.slice(2)]];
+          }
           if ((args || []).some((a) => String(a).includes("command -v") || String(a).includes("which"))) {
             return { code: 0, stdout: "/opt/homebrew/bin/gh\\n", stderr: "" };
           }
@@ -5204,6 +5209,11 @@ test("CA32 [R7-T112-CROSS-GHES-TOKEN-ISOLATION-AND-CLOCK-ROLLBACK-CHAIN]: cross-
       globalThis.__FC32__ = {
         appHome,
         exec: async (cmd, args) => {
+          // The account is in a file, not in the arguments.
+          if (String(args?.[0]).endsWith("env-run.mjs")) {
+            assert.ok(!args.some((a) => /tok_|glpat_/.test(a)), "no secret in the arguments");
+            [cmd, args] = ["env", [...JSON.parse(fs.readFileSync(args[1], "utf8")).env, ...args.slice(2)]];
+          }
           if ((args || []).some((a) => String(a).includes("command -v") || String(a).includes("which"))) {
             const isGl = (args || []).some((a) => String(a).includes("glab"));
             return { code: 0, stdout: isGl ? "/opt/homebrew/bin/glab\\n" : "/opt/homebrew/bin/gh\\n", stderr: "" };
@@ -5352,6 +5362,11 @@ test("CA33 [R8-T112-BODY-SPOOF-CLOCK-PRUNE-SEQ-AND-MIXEDCASE-GITHUB]: comment bo
       globalThis.__FC33__ = {
         appHome,
         exec: async (cmd, args) => {
+          // The account is in a file, not in the arguments.
+          if (String(args?.[0]).endsWith("env-run.mjs")) {
+            assert.ok(!args.some((a) => /tok_|glpat_/.test(a)), "no secret in the arguments");
+            [cmd, args] = ["env", [...JSON.parse(fs.readFileSync(args[1], "utf8")).env, ...args.slice(2)]];
+          }
           if ((args || []).some((a) => String(a).includes("command -v") || String(a).includes("which"))) {
             return { code: 0, stdout: "/opt/homebrew/bin/gh\\n", stderr: "" };
           }

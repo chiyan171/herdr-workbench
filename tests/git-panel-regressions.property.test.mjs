@@ -412,15 +412,54 @@ test("PRA3: on Windows the log is read without sh, with the account", async () =
   try {
     W.platform = "windows";
     W.exec = async (cmd, args, opts) => {
-      if (/gh$|powershell/.test(cmd)) { asked.push([cmd, ...args].join(" ")); return { code: 0, stdout: "one\r\nAssertionError: boom\r\n", stderr: "" }; }
+      if (/env-run\.mjs$/.test(args[0])) { asked.push(args.slice(2).join(" "), JSON.parse(fs.readFileSync(args[1], "utf8")).env); return { code: 0, stdout: "one\r\nAssertionError: boom\r\n", stderr: "" }; }
       assert.notEqual(cmd, "sh");
       return real(cmd, args, opts);
     };
     await forgeCli.saveForgeConfig({ github: { host: "github.com", token: "tok'en" } });
     await sendItemToAgent(w.f.items[0], { address: "x" }, { intent: "fix-ci", repoPath: "o/app" });
-    assert.match(asked[0], /^powershell\.exe .*\$env:GH_TOKEN='tok''en'.*'run' 'view' '--job' '22' '--repo' 'github.com\/o\/app' '--log-failed'$/);
+    assert.match(asked[0], /gh run view --job 22 --repo github.com\/o\/app --log-failed$/);
+    assert.ok(asked[1].includes("GH_TOKEN=tok'en"));
     assert.match(w.sent[0].text, /\nAssertionError: boom\n/);
   } finally { await forgeCli.saveForgeConfig({}); w.done(); }
+});
+
+test("PRA5: an account fixed to the owner in the picker is the one its repositories use, and a click takes it back", async () => {
+  const w = await forge(repo("https://github.com/acme/app.git"), repo("https://github.com/other/app.git")), [app, other] = w.places, real = W.exec, as = [];
+  const profile = (id, more) => ({ id, name: `Account ${id}`, host: "github.com", token: `tok-${id}`, proxy: "http://127.0.0.1:9", username: id, ...more });
+  const label = (ctx) => text(w.draw(ctx)).match(/Account \w+(?:（固定）)?/)[0];
+  try {
+    W.exec = async (cmd, args, opts) => {
+      if (/env-run\.mjs$/.test(args[0])) as.push([/GH_TOKEN=(.*?)"/.exec(fs.readFileSync(args[1], "utf8"))[1], args[args.indexOf("--repo") + 1]]);
+      return real(cmd, args, opts);
+    };
+    await forgeCli.saveForgeConfig({ github: { activeProfileId: "me", profiles: [profile("me"), profile("work", { defaultMergeMethod: "squash" }), profile("else", { host: "ghes.test" })] } });
+    await w.show(app);
+    assert.deepEqual([label(app), w.f.mergeMethod], ["Account me", "merge"]);
+    await w.press(app, "fg-github-prof-pick");
+    assert.match(text(w.draw(app)), /仓库 app[^]*所有者 acme/);
+    assert.equal(find(w.draw(app), "fg-github-bind-1-else"), null, "an account of another server is not offered");
+    as.length = 0;
+    await w.press(app, "fg-github-bind-1-work");
+    assert.deepEqual((await forgeCli.loadForgeConfig()).github.bindings, { "github.com/acme": "work" });
+    assert.deepEqual([label(app), w.f.mergeMethod, w.f.me], ["Account work（固定）", "squash", "work"]);
+    assert.ok(as.length && as.every(([token]) => token === "tok-work"), JSON.stringify(as));
+
+    as.length = 0;
+    await w.show(other);
+    assert.deepEqual([label(other), w.f.mergeMethod], ["Account me", "merge"]);
+    assert.ok(as.length && as.every(([token]) => token === "tok-me"), JSON.stringify(as));
+
+    await w.show(app);
+    assert.equal(label(app), "Account work（固定）");
+    await w.press(app, "fg-github-pf-work"); W.notes = [];
+    await w.press(app, "fg-github-prof-pick");
+    await w.press(app, "fg-github-pf-me");
+    assert.match(W.notes[0].body, /acme 固定用「Account work」/, "a switch says that it does not change this repository");
+    await w.press(app, "fg-github-prof-pick");
+    await w.press(app, "fg-github-bind-1-work");
+    assert.deepEqual([(await forgeCli.loadForgeConfig()).github.bindings, label(app)], [{}, "Account me"]);
+  } finally { W.exec = real; await forgeCli.saveForgeConfig({}); }
 });
 
 test("PRA4: a long diff and a long list of files say how much of them is shown", async () => {
