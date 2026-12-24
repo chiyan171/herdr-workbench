@@ -164,6 +164,21 @@ test("FA5: two accounts with two repositories do not mix, also in the same momen
   assert.equal(checkCalls({ acme: TOK.work, me: TOK.me }), 8);
 });
 
+test("FA5b: a review is sent as the account of its repository, and not at all when the accounts cannot be read", { skip: NO_SH }, async () => {
+  const dir = path.join(APP, "data/git-panel/reviews"), viewed = (repo) => new Promise((resolve) => {
+    const job = at(`job-${repo.replace("/", "-")}`);
+    fs.writeFileSync(job, JSON.stringify({ op: "viewed", dir, id: repo.replace("/", "-"), pr: { provider: "github", repo, number: 7 }, bin: at("bin/gh"), nodeId: `${repo}#7`, path: "a.txt", on: true }));
+    execFile(process.execPath, [new URL("git-panel/review-cli.mjs", MODS).pathname, job], { env }, (_e, stdout) => resolve(JSON.parse(stdout)));
+  });
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(CONFIG, JSON.stringify(two({ "github.com/acme": "work" })));
+  await viewed("acme/app"); await viewed("me/app");
+  assert.deepEqual(lines("calls").map((c) => c.token), [TOK.work, TOK.me]);
+  fs.writeFileSync(CONFIG, "{ half");
+  assert.equal((await viewed("acme/app")).error.kind, "refused");
+  assert.equal(lines("calls").length, 2);
+});
+
 test("FA6: … and in the panel, over https, over gh, and in what it remembers", { skip: NO_SH }, async () => {
   const asked = [];
   globalThis.fetch = async (url, { headers }) => {

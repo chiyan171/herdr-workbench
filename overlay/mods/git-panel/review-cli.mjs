@@ -12,7 +12,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildForgeEnvPairs, normalizeForgeConfig, repoMatchesConfiguredHost } from "./forge-core.js";
+import { accountEnv, readForgeConfig } from "./account-env.mjs";
 import { githubComment, githubThread, gitlabPosition, gitlabThread, isSameReview, patchLines, sameText, splitRepo } from "./review-core.js";
 
 const read = (file) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; } };
@@ -43,13 +43,7 @@ async function write(file, value) {
   }
 }
 
-function account() {
-  const config = normalizeForgeConfig(read(path.join(job.dir, "..", "forge-config.json")) ?? {})[provider];
-  // The token of one server never goes to another.
-  const pairs = buildForgeEnvPairs(provider, repoMatchesConfiguredHost(repo, config.host, provider) ? config : { ...config, host: "", token: "" });
-  return { ...process.env, ...Object.fromEntries(pairs.map((p) => [p.slice(0, p.indexOf("=")), p.slice(p.indexOf("=") + 1)])) };
-}
-const env = account();
+let env; // with the account of the repository
 
 const words = (v) => (v == null ? "" : typeof v === "string" ? v : Array.isArray(v) ? v.map(words).join("; ") : typeof v === "object" ? (v.message ? words(v.message) : Object.entries(v).map(([k, x]) => `${k} ${words(x)}`).join("; ")) : String(v));
 
@@ -397,6 +391,8 @@ const ops = {
 
 let out;
 try {
+  const accounts = await readForgeConfig(path.join(job.dir, "..", "forge-config.json")).catch(() => { throw new Trouble("refused", "读不到 Git 面板的账号，什么也没有发出"); });
+  env = { ...process.env, ...accountEnv(accounts, provider, repo) };
   const said = await ops[job.op]();
   out = { ok: true, ...(job.op !== "load" && said) };
 } catch (e) { out = { ok: false, error: { kind: e.kind ?? "broken", message: e.message, refused: e.refused, sent: Object.keys(journal().sent) } }; }
