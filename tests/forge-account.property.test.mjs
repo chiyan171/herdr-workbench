@@ -229,6 +229,15 @@ test("FA7: the account of a call that is not saved yet, and one on an SSH machin
   assert.match(r.stderr, /command not found/);
 });
 
+test("FA7b: a clone gets the token of its own server, and none when the account is for another one", { skip: NO_SH }, async () => {
+  const jobs = [];
+  W.answer = (_cmd, args) => { if (args[1] === "--job") jobs.push(JSON.parse(fs.readFileSync(args[2], "utf8"))); return { code: 0, stdout: "{}", stderr: "" }; };
+  await cli.saveForgeConfig({ github: { activeProfileId: "ghes", profiles: [{ ...work, id: "ghes", host: "ghes.test" }, person], bindings: { "github.com/me": "me" } } });
+  const { github } = await cli.loadForgeConfig();
+  for (const spec of ["ghes.test/acme/app", "acme/app", "me/app"]) await cli.syncRepoToLocal({ provider: "github", repo: { provider: "github", spec, name: "app" }, parentDir: "/p", folderName: "app", profile: github });
+  assert.deepEqual(jobs.map((j) => [j.cloneUrl, j.token]), [["https://ghes.test/acme/app.git", TOK.work], ["https://github.com/acme/app.git", ""], ["https://github.com/me/app.git", TOK.me]]);
+});
+
 test("FA8: on Windows no shell sees the account", async () => {
   Object.assign(W, { platform: "windows", home: "C:\\Users\\me" });
   const jobs = [];

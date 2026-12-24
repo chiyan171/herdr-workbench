@@ -3,6 +3,8 @@
 // - Normalizes gh & glab JSON payloads into a single unified model
 // - O(N) role/state/search filtering & structured Agent prompt builder
 
+import { splitRepo } from "./review-core.js";
+
 const normHostPort = (h) => String(h ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase();
 const normHost = (h) => normHostPort(h).replace(/:\d+$/, "");
 
@@ -728,24 +730,18 @@ export function recordSyncDirectory(providerCfg, dirPath, { defHost = "" } = {})
 
 export function resolveRepoCloneUrl(repo, profile = {}, protocol = "") {
   const r = repo && typeof repo === "object" ? repo : {};
-  const proto = protocol === "ssh" || (!protocol && profile?.preferredProtocol === "ssh") ? "ssh" : "https";
-  if (proto === "ssh") {
-    if (r.sshUrl) return String(r.sshUrl).trim();
-    const spec = String(r.spec || r.fullName || "").trim();
-    const host = String(profile?.host || (r.provider === "github" ? "github.com" : "gitlab.com")).trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
-    const pathPart = spec.startsWith(`${host}/`) ? spec.slice(host.length + 1) : spec;
-    if (host && pathPart) return `git@${host}:${pathPart.replace(/\.git$/i, "")}.git`;
-  }
-  if (r.httpUrl) return String(r.httpUrl).trim();
-  if (r.url && /^https?:\/\//i.test(r.url)) {
+  const ssh = protocol === "ssh" || (!protocol && profile?.preferredProtocol === "ssh");
+  if (ssh && r.sshUrl) return String(r.sshUrl).trim();
+  if (!ssh && r.httpUrl) return String(r.httpUrl).trim();
+  if (!ssh && /^https?:\/\//i.test(r.url ?? "")) {
     const clean = String(r.url).trim().replace(/\/+$/, "");
     return clean.endsWith(".git") ? clean : `${clean}.git`;
   }
-  const spec = String(r.spec || r.fullName || "").trim();
-  const host = String(profile?.host || (r.provider === "github" ? "github.com" : "gitlab.com")).trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
-  const pathPart = spec.startsWith(`${host}/`) ? spec.slice(host.length + 1) : spec;
-  if (host && pathPart) return `https://${host}/${pathPart.replace(/\.git$/i, "")}.git`;
-  return "";
+  // Only its name is known. The name says the server; the account may be one of another.
+  const spec = String(r.spec || r.fullName || "").trim().replace(/\.git$/i, "");
+  if (!spec.includes("/")) return "";
+  const { host, path } = splitRepo(r.provider, spec);
+  return ssh ? `git@${host.replace(/:\d+$/, "")}:${path}.git` : `https://${host}/${path}.git`;
 }
 
 export function buildForgeEnvPairs(provider, cfg) {

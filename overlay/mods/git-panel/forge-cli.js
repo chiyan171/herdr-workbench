@@ -1180,8 +1180,9 @@ export async function inspectSyncTarget(parentDir, folderName) {
 
 export async function syncRepoToLocal({ provider = "gitlab", repo, parentDir, folderName, mode = "default", branch = "", protocol = "", profile = null } = {}) {
   const full = await loadForgeConfig(false);
-  const own = accountOf(full[provider], provider, repo?.spec);
-  const prof = own.boundBy ? own : profile || full[provider];
+  const own = accountOf(full[provider], provider, repo?.spec), chosen = own.boundBy ? own : profile || full[provider];
+  // The clone goes to the server of the repository, so the token of another one stays here.
+  const prof = repoMatchesConfiguredHost(repo?.spec, chosen.host, provider) ? chosen : { ...chosen, host: "", token: "" };
   const cloneUrl = resolveRepoCloneUrl(repo, prof, protocol);
   if (!cloneUrl) return { ok: false, error: "无法解析该仓库的克隆地址" };
   const nodeBin = await findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
