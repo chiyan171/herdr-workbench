@@ -11,6 +11,7 @@ import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const VERSION = Number(/DAEMON_VERSION = (\d+)/.exec(fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8"))[1]);
 const skip = !(process.platform === "darwin" && fs.existsSync("/usr/bin/swiftc")) && "needs macOS and swiftc";
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "webview-asks-"));
 const saved = path.join(tmp, "Downloads"), root = path.join(tmp, "data/web-viewer");
@@ -376,7 +377,7 @@ test("a host that still runs from before an update is replaced, whichever mod is
     W.shared.set("web.daemon", { port: was.port, token: was.token });
     const now = await start();
     try {
-      assert.deepEqual([now.v, now.port === was.port], [3, false], name);
+      assert.deepEqual([now.v, now.port === was.port], [VERSION, false], name);
       assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data, "daemon.json"), "utf8")).port, now.port);
       await until("the old one to end", () => old.exitCode !== null || old.signalCode !== null);
     } finally {
@@ -384,6 +385,35 @@ test("a host that still runs from before an update is replaced, whichever mod is
       process.kill(JSON.parse(fs.readFileSync(path.join(data, "daemon.json"), "utf8")).pid);
     }
   }
+});
+
+test("a host that is slow to answer, as on a busy Mac, keeps its pages", { skip, timeout: 60000 }, async () => {
+  const { ensureWebViewDaemon, wvState } = await import("../overlay/mods/file-editor/webview-bridge.js");
+  const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js");
+  const cx = { sleep, notify() {}, spawn(fn) { cx.job = fn(cx); } };
+  W.platform = "macos";
+  W.home = path.join(tmp, "app-slow");
+  const data = path.join(W.home, "data/web-viewer"), state = path.join(data, "daemon.json");
+  fs.mkdirSync(data, { recursive: true });
+  let asked = 0, late = 0;
+  const slow = http.createServer((q, r) => setTimeout(() => r.end(JSON.stringify({ ok: true, exists: true, title: "still here" })), (asked++, late))).listen(0, "127.0.0.1");
+  await new Promise((r) => slow.once("listening", r));
+  fs.writeFileSync(state, JSON.stringify({ v: VERSION, pid: process.pid, port: slow.address().port, token: "t" }));
+  let ran = 0;
+  const exec = W.exec;
+  W.exec = async () => { ran++; return { code: 1, stdout: "", stderr: "" }; };
+  try {
+    late = 2200; // longer than the first try of either mod
+    W.shared.set("web.daemon", null);
+    assert.equal((await ensureWebViewDaemon(sleep, true)).port, slow.address().port);
+    W.shared.set("web.daemon", null);
+    const view = Object.assign(new WebViewer(), { tabId: "x", urlInput: {}, targetUrl: "" });
+    view.sendAction("reload", cx);
+    await cx.job;
+    assert.deepEqual([view.title, ran, fs.existsSync(state)], ["still here", 0, true], "no second host, and the file by which the next one finds it is there");
+    late = 0;
+    assert.equal((await wvState("x", sleep)).title, "still here");
+  } finally { W.exec = exec; slow.close(); }
 });
 
 test("a host that starts leaves alone a program that has the old one's number by now", { skip, timeout: 30000 }, async () => {
@@ -397,6 +427,42 @@ test("a host that starts leaves alone a program that has the old one's number by
     await sleep(200);
     assert.deepEqual([other.exitCode, other.signalCode], [null, null]);
   } finally { other.kill(); host.kill(); }
+});
+
+test("of two hosts started at the same moment one stays, the one that the file names", { skip, timeout: 60000 }, async () => {
+  const data = path.join(tmp, "two-at-once"), state = path.join(data, "daemon.json");
+  fs.mkdirSync(data);
+  const hosts = [1, 2].map(() => spawn(path.join(tmp, "webview-asks"), [state, data], { stdio: "ignore", env: { ...process.env, CFFIXED_USER_HOME: tmp } }));
+  const left = () => hosts.filter((h) => h.exitCode === null && h.signalCode === null);
+  try {
+    await until("one of them to end", () => left().length === 1, 20000);
+    await until("the other in the file", () => JSON.parse(fs.readFileSync(state, "utf8")).pid === left()[0].pid);
+  } finally { for (const h of hosts) h.kill(); }
+});
+
+test("a host that never comes up is started a few times, and again only when the person asks", { skip: process.platform === "win32", timeout: 60000 }, async (t) => {
+  const { wvState } = await import("../overlay/mods/file-editor/webview-bridge.js?refused");
+  const { default: WebViewer } = await import("../overlay/mods/web-viewer/main.js?refused");
+  W.home = path.join(tmp, "refused"); W.platform = "macos";
+  t.after(() => { for (const key of ["web.daemon", "web.starts"]) W.shared.delete(key); });
+  for (const key of ["web.daemon", "web.starts"]) W.shared.delete(key);
+  const data = path.join(W.home, "data/web-viewer"), src = path.join(W.home, "mods/web-viewer/native");
+  for (const dir of [data, src]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(src, "herdr-webview.swift"), "");
+  fs.writeFileSync(path.join(data, "herdr-webview"), `#!/bin/sh\necho x >> '${tmp}/started'\nexit 1\n`, { mode: 0o755 });
+  const started = () => { try { return fs.readFileSync(path.join(tmp, "started"), "utf8").length / 2; } catch { return 0; } };
+  const v = Object.assign(new WebViewer(), { tabId: "x", targetUrl: "http://127.0.0.1:9/", lastSyncSig: "", urlInput: {} });
+  const cx = { sleep: () => sleep(1), notify() {}, spawn(fn) { fn(cx); } };
+  const timer = setInterval(() => v.scheduleSync(cx), 20); // as the tab's own timer does
+  try {
+    await until("it to give up", () => /已停止自动重试/.test(v.error), 30000);
+    assert.equal(started(), 5);
+    await assert.rejects(wvState("x"), /已停止自动重试/, "the editor does not go on either");
+    await sleep(600);
+    assert.equal(started(), 5);
+    W.shared.delete("web.starts"); v.scheduleSync(cx, true); // what the button does
+    await until("another try", () => started() > 5);
+  } finally { clearInterval(timer); v.disposed = true; }
 });
 
 test("without WebKit the browser tab says so and starts nothing", async () => {

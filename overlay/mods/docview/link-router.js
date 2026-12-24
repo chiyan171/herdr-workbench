@@ -766,3 +766,12 @@ export function resolveRevealInFinderCommand(filePath, platform = "macos") {
   }
   return { command: "open", args: ["-R", raw] };
 }
+
+// The starts of the web view host by all mods, kept in shared("web.starts"). One that macOS refuses, or that a page ends
+// at once, is started five times. After that only the person starts another. One that ran for a minute counts no more.
+export const HOST_GAVE_UP = "网页引擎试了几次都没能启动，已停止自动重试。点「重试」再试；还不行就用外部浏览器打开，并重新安装 Workbench。";
+export function countHostStart(starts, now = Date.now()) {
+  const at = starts?.up && now - starts.at.at(-1) > 60000 ? [] : starts?.at ?? [];
+  if (at.length >= 5) throw new Error(HOST_GAVE_UP);
+  return { at: [...at, now] };
+}
