@@ -16,7 +16,7 @@ const USAGE = `usage: node page-cli.mjs <command> [--tab <id>]
   type <ref> <text>          instead of what the field holds; for a select one of its options
 Without --tab it is the page on the screen.`;
 const NO_PAGE = "No web page is open in Herdr. Open one: node page-cli.mjs open <address or file>";
-const HOST_VERSION = 8; // DAEMON_VERSION in native/herdr-webview.swift
+const HOST_VERSION = 9; // DAEMON_VERSION in native/herdr-webview.swift
 const APP_HOME = process.env.HERDR_APP_HOME || path.join(os.homedir(), ".config/herdr-app");
 const STATE = path.join(APP_HOME, "data/web-viewer/daemon.json");
 const STOPPED = path.join(APP_HOME, "data/web-viewer/agents-stopped"); // the host's, there while the user has agents stopped
@@ -58,9 +58,10 @@ export function framed(words, mark = crypto.randomBytes(6).toString("hex")) {
 }
 
 const where = (a) => [`address: ${a.url}`, `title: ${a.title}`];
+/** Each line of the page's own text has a bar before it, so none can pass for one of the elements. */
 export function pageText(a) {
-  const controls = a.elements.map((e) => `${e.ref} ${e.kind} ${JSON.stringify(e.name)}${e.secret ? " (a password or a code: never read or filled)" : e.holds ? ` = ${JSON.stringify(e.holds)}` : ""}${e.options ? ` of ${JSON.stringify(e.options)}` : ""}${e.disabled ? " (disabled)" : ""}`);
-  return [...where(a), "", a.text, "", "elements:", ...controls];
+  const controls = a.elements.map((e) => `${e.ref} ${e.kind} ${JSON.stringify(e.name)}${e.secret ? " (a password or a code: never read or filled)" : e.held ? " (has text, not shown)" : e.holds ? ` = ${JSON.stringify(e.holds)}` : ""}${e.options ? ` of ${JSON.stringify(e.options)}` : ""}${e.disabled ? " (disabled)" : ""}`);
+  return [...where(a), "", ...a.text.split(/[\n\u2028\u2029]/).map((line) => `| ${line}`), "", "elements:", ...controls];
 }
 
 const say = {

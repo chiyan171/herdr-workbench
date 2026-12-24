@@ -9,7 +9,7 @@ import WebKit
 // Delivers 120 FPS ProMotion Metal GPU scrolling, <3% CPU, ~45 MB RAM, and native Annotator bridge.
 
 // The mods look for this number: a host of an earlier version is replaced. Raise it with every change of what the host does.
-let DAEMON_VERSION = 8
+let DAEMON_VERSION = 9
 let MAX_BODY_BYTES = 16 * 1024 * 1024
 let IDLE_EXIT_SECONDS: TimeInterval = 1800.0
 let PRELOAD_TTL_SECONDS: TimeInterval = 90.0
@@ -335,6 +335,8 @@ final class WebHostPanel: NSPanel {
 
 final class CardButton: NSButton {
   var press: () -> Void = {}
+  /// A click while it is off.
+  var early: () -> Void = {}
   convenience init(_ title: String, key: String = "", press: @escaping () -> Void) {
     self.init(frame: .zero)
     self.title = title
@@ -345,6 +347,8 @@ final class CardButton: NSButton {
     action = #selector(pressed)
   }
   @objc private func pressed() { press() }
+  override func mouseDown(with event: NSEvent) { if isEnabled { super.mouseDown(with: event) } else { early() } }
+  override func performClick(_ sender: Any?) { if isEnabled { super.performClick(sender) } else { early() } }
 }
 
 /// A question, a notice or the find bar. It lies over its own page, so no other tab shows it.
@@ -356,6 +360,10 @@ final class Card: NSView {
   private(set) var aside = false
   private var place: NSRect?
   private var armed = 0
+  private var fields: [(field: NSTextField, began: String)] = []
+  private var texts: [NSTextField] = []
+  /// The person has put something into it.
+  var written: Bool { fields.contains { $0.field.stringValue != $0.began } }
 
   /// `answer` gets the button that was pressed, or nil when the card goes without one. The last button is for Enter, the one before it for Esc.
   init(_ title: String, _ text: String, site: String = "", fields: [NSView] = [], buttons: [String], answer: @escaping (String?) -> Void) {
@@ -370,13 +378,17 @@ final class Card: NSView {
     label.stringValue = text
     label.maximumNumberOfLines = 12
     label.cell?.truncatesLastVisibleLine = true
-    for one in [head, at, label] {
+    self.fields = fields.compactMap { $0 as? NSTextField }.map { ($0, $0.stringValue) }
+    texts = [head, at, label]
+    for one in texts {
       one.preferredMaxLayoutWidth = 352
       one.isSelectable = false
+      one.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
     self.buttons = buttons.enumerated().map { i, title in
       CardButton(title, key: i == buttons.count - 1 ? "\r" : i == buttons.count - 2 ? "\u{1b}" : "") { [weak self] in self?.end(title) }
     }
+    for button in self.buttons { button.early = { [weak self] in self?.arm() } }
     let row = NSStackView()
     row.setViews(self.buttons, in: .trailing)
     let column = NSStackView(views: [head, at, label] + fields + [row])
@@ -387,7 +399,7 @@ final class Card: NSView {
     column.translatesAutoresizingMaskIntoConstraints = false
     addSubview(column)
     let width = widthAnchor.constraint(equalToConstant: 380)
-    width.priority = .defaultHigh
+    width.priority = .dragThatCannotResizeWindow // a stronger wish makes a narrow window wider
     NSLayoutConstraint.activate([
       width,
       column.topAnchor.constraint(equalTo: topAnchor, constant: 12), column.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
@@ -407,8 +419,13 @@ final class Card: NSView {
     layer?.cornerRadius = 10
   }
   override var acceptsFirstResponder: Bool { true }
-  override func mouseDown(with event: NSEvent) {} // not to the page below
+  /// Not to the page below. While its buttons are off someone clicks here who has not read it: they wait again.
+  override func mouseDown(with event: NSEvent) { if buttons.contains(where: { !$0.isEnabled }) { arm() } }
   override func keyDown(with event: NSEvent) { if !performKeyEquivalent(with: event) { super.keyDown(with: event) } }
+
+  override func viewDidMoveToSuperview() {
+    if let column = enclosingScrollView?.documentView { widthAnchor.constraint(lessThanOrEqualTo: column.widthAnchor, constant: -16).isActive = true }
+  }
 
   /// For what the person does not expect: no key answers it, nor a click that was on its way when it came, or when it moved.
   func keepAside() {
@@ -417,7 +434,17 @@ final class Card: NSView {
     arm()
   }
 
-  /// The cards were laid out anew.
+  /// In a narrow tab its text takes more lines.
+  override func layout() {
+    super.layout()
+    let wide = min(352, bounds.width - 28)
+    if wide > 0, label.preferredMaxLayoutWidth != wide {
+      for one in texts { one.preferredMaxLayoutWidth = wide }
+      super.layout()
+    }
+  }
+
+  /// The cards were laid out anew, or moved.
   func moved() {
     let now = convert(bounds, to: nil), before = place
     place = now
@@ -442,9 +469,39 @@ final class Card: NSView {
 }
 
 final class CardColumn: NSStackView {
+  override var isFlipped: Bool { true }
   override func layout() {
     super.layout()
     for case let card as Card in arrangedSubviews { card.moved() }
+  }
+}
+
+/// The cards lie over the page in this. They do not make a small tab any bigger: what does not fit is scrolled to.
+final class CardScroll: NSScrollView {
+  init(_ cards: CardColumn, over view: NSView) {
+    super.init(frame: view.bounds)
+    autoresizingMask = [.width, .height]
+    drawsBackground = false
+    scrollerStyle = .legacy
+    hasVerticalScroller = true
+    autohidesScrollers = true
+    contentInsets = NSEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
+    automaticallyAdjustsContentInsets = false
+    documentView = cards
+    view.addSubview(self)
+    NSLayoutConstraint.activate([
+      cards.topAnchor.constraint(equalTo: contentView.topAnchor), cards.leadingAnchor.constraint(equalTo: contentView.leadingAnchor), cards.widthAnchor.constraint(equalTo: contentView.widthAnchor),
+    ])
+  }
+  required init?(coder: NSCoder) { fatalError("not from a nib") }
+  /// Beside the cards it is the page that takes the mouse.
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    let hit = super.hitTest(point)
+    return hit === self || hit === contentView || hit === documentView ? nil : hit
+  }
+  override func reflectScrolledClipView(_ clip: NSClipView) {
+    super.reflectScrolledClipView(clip)
+    for case let card as Card in (documentView as? CardColumn)?.arrangedSubviews ?? [] { card.moved() }
   }
 }
 
@@ -501,6 +558,8 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
   /// Stays on top of the others, whatever the page does.
   private(set) var standing: Card?
   private var finder: Card?
+  /// The person is filling in what a site asked for: a name and a password, or a line of text.
+  var writing: Bool { cards.arrangedSubviews.contains { $0 !== finder && ($0 as? Card)?.written == true } }
   private let query = NSSearchField()
   private var chooser: NSOpenPanel?
   // What the page did since the person last clicked or typed in it, or loaded it.
@@ -528,11 +587,7 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
     cards.orientation = .vertical
     cards.spacing = 6
     cards.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(cards)
-    NSLayoutConstraint.activate([
-      cards.topAnchor.constraint(equalTo: view.topAnchor, constant: 8), cards.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-      cards.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 8),
-    ])
+    _ = CardScroll(cards, over: view)
     query.placeholderString = "在网页中查找"
     query.delegate = self
     webView.navigationDelegate = self
@@ -705,6 +760,8 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
   }
 
   func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+    // Not a page but the script of an agent's command, which waits for this right before it does something. No page can know the word.
+    if let go = (self as? TabSlot)?.mays[prompt] { completionHandler(go() == nil ? "yes" : "no"); return }
     let field = NSTextField(string: defaultText ?? "")
     dialog("\(name(frame)) 问", prompt, fields: [field], buttons: ["取消", "确定"]) { completionHandler($0 ? field.stringValue : nil) }
   }
@@ -757,7 +814,7 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
       if navigationAction.targetFrame == nil { webView.load(navigationAction.request) }
       return nil
     }
-    guard let tab = tab, !unseen else { return nil }
+    guard let tab = tab, !unseen, !tab.halted else { return nil }
     opened += 1
     if opened == 2 { say("已拦下 \(name(navigationAction.sourceFrame)) 弹出的更多窗口。要打开的话，请在网页里再点一次。") }
     if opened > 1 { return nil }
@@ -770,8 +827,8 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
 
   // MARK: Where a page goes, and downloads
 
-  /// How the page goes to another address: with a form it sent, or with a file to save, and then it `stays`.
-  struct Going { var sent = false, stays = false }
+  /// How the page goes to another address: it loads itself `again`, or `stays`, with a place in the same page or a file to save.
+  struct Going { var again = false, stays = false }
   private var going = Going()
   /// Asked before the page itself, not a frame in it, goes to another address.
   func mayGo(_ url: URL?, _ how: Going, _ then: @escaping (Bool) -> Void) { then(true) }
@@ -779,18 +836,19 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
 
   func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
     let policy: WKNavigationActionPolicy = !navigationAction.shouldPerformDownload ? .allow : unseen ? .cancel : .download
-    guard navigationAction.targetFrame?.isMainFrame == true else { decisionHandler(policy); return }
+    let sent = [.formSubmitted, .formResubmitted].contains(navigationAction.navigationType)
+    guard navigationAction.targetFrame?.isMainFrame == true else { decisionHandler(sent && tab?.halted == true ? .cancel : policy); return }
     if navigationAction.navigationType == .backForward { frameCame(from: nil) }
     let to = navigationAction.request.url?.absoluteString.components(separatedBy: "#") ?? []
-    going.sent = [.formSubmitted, .formResubmitted].contains(navigationAction.navigationType)
+    going.again = navigationAction.navigationType == .reload
     // To a place in the same page is no other page.
-    going.stays = navigationAction.shouldPerformDownload || !going.sent && navigationAction.navigationType != .reload && to.count > 1 && to[0] == webView.url?.absoluteString.components(separatedBy: "#")[0]
+    going.stays = navigationAction.shouldPerformDownload || !sent && !going.again && to.count > 1 && to[0] == webView.url?.absoluteString.components(separatedBy: "#")[0]
     mayGo(navigationAction.request.url, going) { decisionHandler($0 ? policy : .cancel) }
   }
 
   func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
     guard navigationResponse.isForMainFrame else { frameCame(from: navigationResponse.response.url); decide(navigationResponse, decisionHandler); return }
-    mayGo(navigationResponse.response.url, Going(sent: going.sent, stays: isFile(navigationResponse))) { [weak self] in
+    mayGo(navigationResponse.response.url, Going(again: going.again, stays: isFile(navigationResponse))) { [weak self] in
       if $0, let self = self { self.decide(navigationResponse, decisionHandler) } else { decisionHandler(.cancel) }
     }
   }
@@ -810,8 +868,9 @@ class Page: NSObject, WKNavigationDelegate, WKUIDelegate, NSSearchFieldDelegate 
   func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { owner?.downloads.take(download, from: self) }
   func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { owner?.downloads.take(download, from: self) }
 
-  /// One file for each time the person did something here. After that the page has to ask.
+  /// One file for each time the person did something here. After that the page has to ask, and each time when it was an agent.
   func maySave(_ file: String, _ then: @escaping (Bool) -> Void) {
+    if let tab = tab, tab.agentLeads { tab.agentSaves(file, then); return }
     if let yes = maySaveMore { then(yes); return }
     if saved == 0 { saved = 1; then(true); return }
     waiting.append(then)
@@ -906,10 +965,12 @@ final class Popup: Page, NSWindowDelegate {
   }
 
   override func mayGo(_ url: URL?, _ how: Going, _ then: @escaping (Bool) -> Void) {
+    if opener?.halted == true { then(false); DispatchQueue.main.async { [weak self] in self?.window.close() }; return }
     guard let tab = opener, tab.agentLeads, let url = url, let site = agentSite(url.scheme, url.host) else { then(true); return }
     waits = true
     owner?.placePopups()
     tab.agentMay(site) { [weak self] why in
+      let why = why ?? (tab.halted ? AGENT_STOPPED : nil)
       self?.waits = false
       then(why == nil)
       guard let why = why else { self?.owner?.placePopups(); return }
@@ -1040,7 +1101,12 @@ final class TabSlot: Page, WKScriptMessageHandler {
   private var frames: [String: WKFrameInfo] = [:]
   private var held: Card?
   /// The agent did the last thing here, not the person: where the page goes next is the agent's doing.
-  var agentLeads = false
+  var agentLeads = false { didSet { if agentLeads { led = owner?.stops ?? 0 } } }
+  private var led = 0
+  /// The person pressed 停止 since then. What the page still wants to do for the agent does not happen, also not after 重新允许.
+  var halted: Bool { agentLeads && owner?.stopped(since: led) != false }
+  /// What the agent's scripts in the page ask before they act, each with its own word.
+  var mays: [String: () -> String?] = [:]
   /// The word that the agent's command and the tab it had Herdr make both have.
   var ticket = "" { didSet { awaited = !ticket.isEmpty } }
   /// Nothing has come to that tab yet.
@@ -1098,6 +1164,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
     isLoading = false
     agentLeads = false
     agentSites = [:]
+    mays = [:]
     ticket = ""
     resetLook()
     overlayMounted = false
@@ -1167,15 +1234,14 @@ final class TabSlot: Page, WKScriptMessageHandler {
       self?.agentBarred = why
       then(false)
     }
-    // Looked at again after the person's answer: they may have typed since.
+    // Looked at again after the person's answer: they may have typed since, or pressed 停止. A page that loads itself again may go on with that.
     let unlessWork = { [weak self] (go: @escaping () -> Void) in
       guard let self = self, !how.stays else { go(); return }
-      self.hasWork(sent: how.sent) { $0 ? stop(AGENT_WORK) : go() }
+      self.hasWork { $0 ? stop(AGENT_WORK) : self.halted && !how.again ? stop(AGENT_STOPPED) : go() }
     }
     unlessWork { [weak self] in
       guard let self = self, let url = url, let site = agentSite(url.scheme, url.host) else { then(true); return }
-      // A page that loads itself again goes on doing so after 停止.
-      if self.owner?.agentsStopped == true, isThisComputer(site) || self.agentSites[site] == true { then(true); return }
+      if self.halted, isThisComputer(site) || self.agentSites[site] == true { then(true); return }
       self.agentMay(site) { why in
         if let why = why { stop("The page was to go on to \(site). \(why)") } else { unlessWork { then(true) } }
       }
@@ -1198,7 +1264,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
       return
     }
     if agentDenied { then(agentRefused(site)); return }
-    let card = askAside("Agent 想看和操作这个网站", "你可能登录了它。允许后，Agent 能看到这个网站上的内容，也能替你点击和填写：整个网站都可以，不只是这一页。只对这个标签页有效。", site: site, buttons: ["不允许", "允许"]) { [weak self] pressed in
+    let card = askAside("Agent 想看和操作这个网站", "你可能登录了它。允许后，Agent 能看到这个网站上的内容，也能替你点击和填写：整个网站都可以，不只是这一页，也包括它的其他端口和没有加密的 http 页面。只对这个标签页有效。", site: site, buttons: ["不允许", "允许"]) { [weak self] pressed in
       guard let self = self, let all = self.agentWaits?.then else { return }
       self.agentWaits = nil
       if let pressed = pressed {
@@ -1209,6 +1275,27 @@ final class TabSlot: Page, WKScriptMessageHandler {
       for one in all { one(why) }
     }
     agentWaits = (site, card, [then])
+  }
+
+  /// Any other question about what an agent does. `no` is what it hears after 不允许.
+  @discardableResult
+  private func agentAsks(_ title: String, _ text: String, no: String, _ then: @escaping (String?) -> Void) -> Card? {
+    if owner?.agentsStopped == true { then(AGENT_STOPPED); return nil }
+    if agentWaits != nil { then(AGENT_WAITS); return nil }
+    let card = askAside(title, text, site: "", buttons: ["不允许", "允许"]) { [weak self] pressed in
+      self?.agentWaits = nil
+      then(self?.owner?.agentsStopped == true || self?.halted == true ? AGENT_STOPPED : pressed == nil ? AGENT_MOVED : pressed == "" ? AGENT_WAITS : pressed == "允许" ? nil : no)
+    }
+    agentWaits = ("", card, [])
+    return card
+  }
+
+  func agentSaves(_ file: String, _ then: @escaping (Bool) -> Void) {
+    if halted { then(false); return }
+    agentAsks("Agent 点的按钮要下载一个文件", "\(asWritten(file))\n允许后会存到“下载”文件夹。", no: "The user did not allow the download of \(file).") { [weak self] why in
+      if let why = why { self?.agentBarred = why }
+      then(why == nil)
+    }
   }
 
   /// Where the page goes next is still the agent's doing, until the person acts.
@@ -1237,7 +1324,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
   /// Runs in the world of the host's own scripts, where the page sees nothing of it and changes nothing. It checks the site itself:
   /// the address the web view gives can be that of the next page already. That something ran the page can tell: for WebKit it is an act of the person.
   private func inPage(_ what: String, _ more: [String: Any] = [:], frame: WKFrameInfo? = nil, _ then: @escaping ([String: Any]) -> Void) {
-    let given: [String: Any] = ["what": what, "site": more["site"] ?? "", "ref": more["ref"] ?? "", "text": more["text"] ?? "", "work": more["work"] ?? false]
+    let given: [String: Any] = ["what": what, "site": more["site"] ?? "", "ref": more["ref"] ?? "", "text": more["text"] ?? "", "work": more["work"] ?? false, "agreed": more["agreed"] ?? false, "may": more["may"] ?? ""]
     webView.callAsyncJavaScript(AGENT_JS, arguments: given, in: frame, in: ANNOTATOR_WORLD) { answer in
       switch answer {
       case .success(let value): then(value as? [String: Any] ?? ["error": "The page gave no answer."])
@@ -1274,30 +1361,44 @@ final class TabSlot: Page, WKScriptMessageHandler {
     agentDenied = false
   }
 
-  func agentActs(_ what: String, _ body: [String: Any], _ done: @escaping ([String: Any]) -> Void) {
+  /// `go` says whether the command may still go on: nil, or why not. What it does in the page asks that once more, right before it does it.
+  func agentActs(_ what: String, _ body: [String: Any], agreed: Bool = false, go: @escaping () -> String?, _ done: @escaping ([String: Any]) -> Void) {
     agentBegins()
-    let tab = tabId
     agentPage { [weak self] at in
       guard let self = self else { return }
       if at["error"] != nil { done(at); return }
-      // The person's answer can have taken a while, and the view may serve another tab by now.
-      guard self.tabId == tab, self.owner?.shows(self) == true else { done(["error": AGENT_UNSEEN]); return }
+      // The person's answer can have taken a while, and so can the page's.
+      if let why = go() { done(["error": why]); return }
       self.agentIsHere()
-      if what == "screenshot" { self.agentShot(body, done); return }
-      if what == "read" { self.inPage(what, ["site": at["site"]!], done); return }
+      if what == "screenshot" { self.agentShot(body, go, done); return }
+      if what == "read" { self.inPage(what, ["site": at["site"]!]) { answer in done(go().map { ["error": $0] } ?? answer) }; return }
       if self.popups.contains(where: \.used) { done(["error": AGENT_WINDOW]); return }
-      self.everywhere("work", main: false) { frames in
-        guard self.owner?.agentsStopped == false, self.tabId == tab else { done(["error": AGENT_UNSEEN]); return }
+      if self.writing { done(["error": AGENT_CARD]); return }
+      // What the person is asked about stays as it is until they have answered.
+      if self.agentWaits != nil { done(["error": AGENT_WAITS]); return }
+      self.everywhere(agreed ? "agree" : "begin", main: false) { frames in
+        if let why = go() { done(["error": why]); return }
+        let word = randomHexToken()
+        self.mays[word] = go
         self.agentLeads = true
-        self.inPage(what, body.merging(["site": at["site"]!, "work": holdsWork(frames)]) { $1 }) { answer in
-          if answer["later"] != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { if self.tabId == tab { self.agentActs(what, body, done) } } } else if answer["error"] != nil { done(answer) } else { self.agentRests(done) }
+        self.inPage(what, body.merging(["site": at["site"]!, "work": holdsWork(frames), "agreed": agreed, "may": word]) { $1 }) { answer in
+          self.mays[word] = nil
+          if let name = answer["asks"] as? String { self.agentPresses(name) { why in if let why = why { done(["error": why]) } else { self.agentActs(what, body, agreed: true, go: go, done) } } } else if answer["error"] != nil { done(answer) } else { self.agentRests(done) }
         }
       }
     }
   }
 
+  private func agentPresses(_ name: String, _ then: @escaping (String?) -> Void) {
+    let plain = asWritten(name).filter { !"「」".contains($0) }, short = plain.count > 40 ? "\(plain.prefix(40))…" : plain
+    let card = agentAsks(short.isEmpty ? "Agent 要按一个没有名字的按钮" : "Agent 要按「\(short)」", "里面有你写的内容，或者网页替你填的内容。按下后可能会发出去，也可能被清掉。",
+              no: "The user did not allow that press. Text that you did not write stands on the page. Do not ask for the same again.", then)
+    // A yes that comes when the agent has given up would do nothing.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak card] in card?.end("") }
+  }
+
   /// A picture shows the frames and the embedded files too, so it needs the person's word for their sites as well.
-  private func agentShot(_ body: [String: Any], _ done: @escaping ([String: Any]) -> Void) {
+  private func agentShot(_ body: [String: Any], _ go: @escaping () -> String?, _ done: @escaping ([String: Any]) -> Void) {
     guard let sites = frameSites else { done(["error": "This page came back from the history, so it is not known what the frames in it show. Open its address again, then take the picture."]); return }
     let page = pages
     everywhere("sights") { [weak self] sights in
@@ -1308,17 +1409,43 @@ final class TabSlot: Page, WKScriptMessageHandler {
           self.agentMay(one) { if let why = $0 { done(["error": why]) } else { next(Array(left.dropFirst())) } }
           return
         }
-        self.webView.takeSnapshot(with: nil) { image, error in
+        self.picture { image, why in
           // What was looked at before the person's answers must still be what the picture shows.
           self.everywhere("sights") { after in
             if let bad = after.first(where: { $0["error"] != nil }) { done(bad); return }
-            guard self.pages == page, self.frameSites == sites, sitesIn(after) == sitesIn(sights), shownIn(after) == shownIn(sights) else { done(["error": AGENT_MOVED]); return }
-            guard self.owner?.agentsStopped == false else { done([:]); return }
-            done(savePicture(image, to: body["path"] as? String ?? "") ?? ["error": error?.localizedDescription ?? "The picture could not be saved."])
+            guard self.pages == page, self.frameSites == sites, sitesIn(after) == sitesIn(sights) else { done(["error": AGENT_MOVED]); return }
+            if let why = go() { done(["error": why]); return }
+            done(savePicture(image.map { NSImage(cgImage: $0, size: .zero) }, to: body["path"] as? String ?? "") ?? ["error": image == nil ? why : "The picture could not be saved."])
           }
         }
       }
       next(sites.union(sitesIn(sights)).sorted())
+    }
+  }
+
+  /// The page as it looks, with grey over what an agent may not see. An agent can also read the file of the picture behind a dialog.
+  func picture(_ done: @escaping (CGImage?, String) -> Void) {
+    let page = pages
+    covers { [weak self] before in
+      guard let self = self else { done(nil, AGENT_CLOSED); return }
+      self.webView.takeSnapshot(with: nil) { image, error in
+        self.covers { after in
+          guard let image = image, let whole = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { done(nil, error?.localizedDescription ?? "The page gave no picture."); return }
+          guard let before = before, let after = after, self.pages == page, before.count == after.count else { done(nil, AGENT_MOVED); return }
+          // Something that moves was anywhere between the two.
+          done(covered(whole, zip(before, after).map { $0.union($1) }, scale: CGFloat(whole.width) / image.size.width * self.webView.pageZoom), AGENT_MOVED)
+        }
+      }
+    }
+  }
+
+  /// Where the page and its frames show what an agent may not see, or nil when one of them does not say.
+  private func covers(_ then: @escaping ([CGRect]?) -> Void) {
+    everywhere("cover") { all in
+      if all.contains(where: { $0["cover"] == nil }) { then(nil); return }
+      let lost = all.contains { $0["lost"] as? Bool == true }
+      let places = all.flatMap { one in (lost ? ["cover", "frames"] : ["cover"]).flatMap { one[$0] as? [[Double]] ?? [] } }
+      then(places.filter { $0.count == 4 }.map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) })
     }
   }
 
@@ -1331,7 +1458,7 @@ final class TabSlot: Page, WKScriptMessageHandler {
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
         guard let self = self, self.tabId == tab else { done(["error": AGENT_CLOSED]); return }
         let waited = Date().timeIntervalSince(began), loads = self.isLoading || self.webView.isLoading
-        if self.agentWaits != nil {
+        if self.agentWaits != nil && self.owner?.agentsStopped != true {
           quiet = false
           if waited > 90 { done(["error": AGENT_WAITS]) } else { look() }
         } else if self.owner?.agentsStopped == true { done(["error": AGENT_STOPPED]) } else if let why = self.agentBarred {
@@ -1349,8 +1476,10 @@ final class TabSlot: Page, WKScriptMessageHandler {
     look()
   }
 
-  /// Is there text of the person that another page would wipe out? What a form that was `sent` holds is not lost.
-  func hasWork(sent: Bool = false, _ then: @escaping (Bool) -> Void) { everywhere("work", ["work": sent]) { then(holdsWork($0)) } }
+  /// Is there text of the person that another page would wipe out? Not what they let an agent send a moment ago, unless this is something `new`.
+  func hasWork(new: Bool = false, _ then: @escaping (Bool) -> Void) {
+    if writing { then(true) } else { everywhere(new ? "begin" : "work") { then(holdsWork($0)) } }
+  }
 
   /// Loads the page again once its files have been saved, and the saving is over.
   func followFiles() {
@@ -1359,8 +1488,9 @@ final class TabSlot: Page, WKScriptMessageHandler {
     defer { seen = now }
     guard now != files, now == seen, now[path] != "" else { return }
     files = now
-    hasWork { [weak self] holds in
+    everywhere("typed") { [weak self] all in
       guard let self = self else { return }
+      let holds = self.writing || holdsWork(all)
       if !holds && self.popups.isEmpty { self.act("reload"); return }
       self.held?.end(nil)
       self.held = self.say("文件改了。页面里有你填的内容，所以没有自动刷新。", buttons: ["关闭", "刷新"], fades: false) { [weak self] in if $0 == "刷新" { self?.act("reload") } }
@@ -1421,13 +1551,13 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   let annotatorDaemonScriptPath: String
   let token = randomHexToken(24)
   let downloads = Downloads()
-  /// The person pressed 停止. Only the person takes it back, so the next host finds it too, and page-cli.mjs when there is none.
-  private(set) var agentsStopped: Bool {
-    didSet {
-      if agentsStopped { FileManager.default.createFile(atPath: "\(dataRoot)/agents-stopped", contents: Data(AGENT_STOPPED.utf8)) }
-      else { try? FileManager.default.removeItem(atPath: "\(dataRoot)/agents-stopped") }
-    }
-  }
+  /// The person pressed 停止. Only the person takes it back. It is a file, so any other host and page-cli.mjs find it too, and it is looked at each time.
+  var agentsStopped: Bool { unwritten.stopped || FileManager.default.fileExists(atPath: "\(dataRoot)/agents-stopped") }
+  /// How often anyone pressed 停止, as the length of a file: it only grows, so what began before a press never goes on, also not after 重新允许.
+  var stops: Int { unwritten.stops + ((try? FileManager.default.attributesOfItem(atPath: "\(dataRoot)/agents-stops")[.size] as? Int) ?? 0) }
+  /// What a full disk did not take.
+  private var unwritten = (stopped: false, stops: 0)
+  func stopped(since: Int) -> Bool { agentsStopped || stops != since }
   private var stoppedCard: Card?
   private var stoppedSaid = Date.distantPast
   /// Agents that wait for a tab they had Herdr make, by its ticket.
@@ -1463,6 +1593,10 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   private var cachedAnnotatorScripts: (mtime: Date, scripts: AnnotatorScripts)? = nil
   private let annotatorLock = NSLock()
   private var backdropFiles: [String: String] = [:]
+  /// The capture whose picture each tab still wants.
+  private var backdropWanted: [String: Int] = [:]
+  private let backdropMine = "backdrop-\(ProcessInfo.processInfo.processIdentifier)-"
+  private var ending: DispatchSourceSignal?
   private var backdropSeq: Int = 0
   private var transitionSeq: Int = 0
   private var lastTransitionReason: String = "boot"
@@ -1484,7 +1618,6 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     self.herdrAppHome = URL(fileURLWithPath: herdrDataDir).deletingLastPathComponent().path
     self.overlayScriptPath = "\(herdrAppHome)/mods/browser-annotator/annotator-overlay.js"
     self.annotatorDaemonScriptPath = "\(herdrAppHome)/mods/browser-annotator/annotator-daemon.mjs"
-    self.agentsStopped = FileManager.default.fileExists(atPath: "\(dataRoot)/agents-stopped")
     super.init()
     downloads.owner = self
   }
@@ -1502,6 +1635,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   }
 
   private func clearBackdropFile(for tabId: String) {
+    backdropWanted[tabId] = nil
     if let old = backdropFiles.removeValue(forKey: tabId) {
       try? FileManager.default.removeItem(atPath: old)
     }
@@ -1512,16 +1646,32 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dataRoot)
   }
 
+  /// The files of hosts that are gone. One that started at the same moment keeps its own.
   private func purgeOrphanedBackdrops() {
     ensureSecureDataRoot()
-    guard let items = try? FileManager.default.contentsOfDirectory(atPath: dataRoot) else { return }
-    for name in items where name.hasPrefix("backdrop-") && (name.hasSuffix(".jpg") || name.hasSuffix(".png") || name.contains(".tmp.")) {
-      try? FileManager.default.removeItem(atPath: "\(dataRoot)/\(name)")
+    for name in (try? FileManager.default.contentsOfDirectory(atPath: dataRoot)) ?? [] where name.hasPrefix("backdrop-") || name.hasPrefix("files-") {
+      let path = "\(dataRoot)/\(name)", owner = name.hasPrefix("files-") ? try? String(contentsOfFile: "\(path)/pid", encoding: .utf8) : name.split(separator: "-").dropFirst().first.map(String.init)
+      if let pid = owner.flatMap({ Int32($0) }), isHost(pid, of: stateFile) { continue }
+      try? FileManager.default.removeItem(atPath: path)
     }
+  }
+
+  /// Asked to end from outside, it leaves no picture of a page behind. Not on the main queue, which may hang: that is why it is asked.
+  private func watchForEnd() {
+    Darwin.signal(SIGTERM, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+    source.setEventHandler { [dataRoot, backdropMine] in
+      for name in (try? FileManager.default.contentsOfDirectory(atPath: dataRoot)) ?? [] where name.hasPrefix(backdropMine) { try? FileManager.default.removeItem(atPath: "\(dataRoot)/\(name)") }
+      Darwin.signal(SIGTERM, SIG_DFL)
+      Darwin.kill(ProcessInfo.processInfo.processIdentifier, SIGTERM)
+    }
+    source.resume()
+    ending = source
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     purgeOrphanedBackdrops()
+    watchForEnd()
     installEditMenu()
     setupPanel()
     observeWorkspace()
@@ -1705,6 +1855,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     idleTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
       guard let self = self else { return }
       self.reapExpiredPreloads()
+      // No tab has asked for anything since: Herdr is gone, and nobody looks at the picture behind its dialog.
+      if Date().timeIntervalSince(self.lastActivity) > 25 { for tab in Array(self.backdropFiles.keys) { self.clearBackdropFile(for: tab) } }
       // Two parts of the app can each start a host at the same moment. The one the file names stays.
       if otherHost(self.stateFile) != nil { self.shutdownClean(); return }
       if self.slots.isEmpty && self.preloadedSlots.isEmpty && !self.downloads.busy && Date().timeIntervalSince(self.lastActivity) > IDLE_EXIT_SECONDS {
@@ -1880,6 +2032,8 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
 
   private func mountSlot(_ slot: TabSlot) {
     activeTabId = slot.tabId
+    // The page is on the screen again: also a picture of it that came too late for its dialog goes.
+    clearBackdropFile(for: slot.tabId)
     if panel.contentView !== slot.view {
       slot.view.frame = NSRect(origin: .zero, size: panel.frame.size)
       panel.contentView = slot.view
@@ -2150,9 +2304,13 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   /// port in its name, so that no host takes what is meant for another.
   private func watchFileAsks(port: Int) {
     let fm = FileManager.default
-    for old in (try? fm.contentsOfDirectory(atPath: dataRoot)) ?? [] where old.hasPrefix("files-") { try? fm.removeItem(atPath: "\(dataRoot)/\(old)") }
     filesRoot = "\(dataRoot)/files-\(port)"
-    for part in ["", "/ask", "/answer"] { try? fm.createDirectory(atPath: filesRoot + part, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+    // It says whose it is from its first moment on: another host that starts now removes what is nobody's.
+    let making = "\(dataRoot)/new-files-\(port)"
+    for old in [filesRoot, making] { try? fm.removeItem(atPath: old) }
+    for part in ["", "/ask", "/answer"] { try? fm.createDirectory(atPath: making + part, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+    fm.createFile(atPath: "\(making)/pid", contents: Data("\(ProcessInfo.processInfo.processIdentifier)".utf8))
+    try? fm.moveItem(atPath: making, toPath: filesRoot)
     let folder = Darwin.open("\(filesRoot)/ask", O_EVTONLY)
     guard folder >= 0 else { return }
     let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: folder, eventMask: .write, queue: .main)
@@ -2337,7 +2495,10 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       }
       let force = (body["force"] as? Bool == true)
       let ticket = body["agent"] as? String ?? "", byAgent = !ticket.isEmpty
-      if byAgent && agentsStopped {
+      // Its number is when the agent asked for the tab.
+      let asked = Date(timeIntervalSince1970: (Double(ticket.prefix { $0 != "-" }) ?? 0) / 1000)
+      let stopped = byAgent && (agentsStopped || asked < (try? FileManager.default.attributesOfItem(atPath: "\(dataRoot)/agents-stops")[.modificationDate] as? Date) ?? .distantPast)
+      if stopped {
         slot.say("Agent 已停止，所以没有打开这个网页。", fades: false)
       } else if !adoptedPreload || force {
         let targetChanged = (urlStr != nil && !urlStr!.isEmpty && urlStr != slot.currentUrl)
@@ -2348,7 +2509,7 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
         }
       }
       if byAgent {
-        slot.agentLeads = !agentsStopped
+        slot.agentLeads = !stopped
         slot.ticket = ticket
         slot.agentBegins()
         if let done = agentOpens.removeValue(forKey: ticket) { slot.agentRests(done) }
@@ -2486,23 +2647,16 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       backdropSeq += 1
       let seq = backdropSeq
       let safeId = sanitizeBackdropId(tid)
-      let outPath = "\(dataRoot)/backdrop-\(safeId)-\(seq).\(ext)"
-      let cfg = WKSnapshotConfiguration()
-      slot.webView.takeSnapshot(with: cfg) { [weak self] img, err in
+      let outPath = "\(dataRoot)/\(backdropMine)\(safeId)-\(seq).\(ext)"
+      backdropWanted[tid] = seq
+      slot.picture { [weak self] image, why in
         guard let self = self else {
           reply(500, jsonData(["error": "Daemon stopped"]))
           return
         }
-        guard let img = img else {
-          let msg = err?.localizedDescription ?? "Backdrop snapshot failed"
-          self.lastErrorText = msg
-          reply(500, jsonData(["error": msg]))
-          return
-        }
-        var proposed = NSRect(origin: .zero, size: img.size)
-        guard let cg = img.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else {
-          self.lastErrorText = "Backdrop cgImage unavailable"
-          reply(500, jsonData(["error": "Backdrop cgImage unavailable"]))
+        guard let cg = image else {
+          self.lastErrorText = why
+          reply(500, jsonData(["error": why]))
           return
         }
         let targetDir = self.dataRoot
@@ -2528,7 +2682,11 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
             _ = Darwin.rename(tmp, outPath)
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0
             DispatchQueue.main.async {
-              guard let self = self else { return }
+              guard let self = self, self.backdropWanted[tid] == seq else {
+                try? FileManager.default.removeItem(atPath: outPath)
+                reply(200, jsonData(["ok": false, "tabId": tid, "reason": "late"]))
+                return
+              }
               if let prev = self.backdropFiles[tid], prev != outPath {
                 try? FileManager.default.removeItem(atPath: prev)
               }
@@ -2600,12 +2758,14 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     lastActivity = Date()
     // What it still waits for when the person stops it, it does not get either.
     commands += 1
-    let command = commands
+    let command = commands, began = stops
     let done = { [weak self] (answer: [String: Any]) in
       guard let self = self, self.agentAsks.removeValue(forKey: command) != nil else { return }
-      reply(self.agentsStopped ? ["error": AGENT_STOPPED] : answer)
+      reply(self.stopped(since: began) ? ["error": AGENT_STOPPED] : answer)
     }
     agentAsks[command] = ("", done)
+    // page-cli.mjs waits a little longer than this. What an agent was told did not happen must not happen later.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 105) { done(["error": AGENT_SLOW]) }
     let what = body["do"] as? String ?? "", ticket = body["ticket"] as? String ?? ""
     if agentsStopped { sayStopped(in: slots[activeTabId]); done([:]); return }
     let tid = body["tab"] as? String ?? (what == "open" ? "" : activeTabId)
@@ -2620,9 +2780,13 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     guard let slot = slots[tid] else { done(["error": "There is no such web tab in Herdr."]); return }
     guard shows(slot) else { done(["error": AGENT_UNSEEN]); return }
     agentAsks[command] = (tid, done)
-    guard what == "open" else { slot.agentActs(what, body, done); return }
-    slot.hasWork { [weak self] holds in
-      guard self?.agentsStopped == false else { done([:]); return }
+    let go = { [weak self, weak slot] () -> String? in
+      guard let self = self, let slot = slot, slot.tabId == tid else { return AGENT_CLOSED }
+      return self.stopped(since: began) ? AGENT_STOPPED : !self.shows(slot) ? AGENT_UNSEEN : self.agentAsks[command] == nil ? AGENT_SLOW : nil
+    }
+    guard what == "open" else { slot.agentActs(what, body, go: go, done); return }
+    slot.hasWork(new: true) { holds in
+      if let why = go() { done(["error": why]); return }
       if !slot.popups.isEmpty { done(["error": AGENT_WINDOW]); return }
       if holds { done(["error": "\(AGENT_WORK) Or open the address in a new tab, without --tab."]); return }
       slot.load(urlStr: body["url"] as? String, filePath: body["file"] as? String, readRoot: nil)
@@ -2636,9 +2800,13 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
   func shows(_ slot: TabSlot) -> Bool { slot.tabId == activeTabId && desiredVisible && panel.isVisible }
 
   func stopAgents(in slot: TabSlot) {
-    agentsStopped = true
+    if !FileManager.default.createFile(atPath: "\(dataRoot)/agents-stopped", contents: Data(AGENT_STOPPED.utf8)) { unwritten.stopped = true }
+    let count = Darwin.open("\(dataRoot)/agents-stops", O_WRONLY | O_APPEND | O_CREAT, 0o600)
+    if count < 0 || Darwin.write(count, ".", 1) != 1 { unwritten.stops += 1 }
+    if count >= 0 { Darwin.close(count) }
     for one in slots.values { one.endAgent() }
-    for done in agentOpens.values { done([:]) }
+    // At once, also when a page is too busy to answer.
+    for ask in Array(agentAsks.values) { ask.done([:]) }
     agentOpens = [:]
     stoppedSaid = .distantPast
     sayStopped(in: slot)
@@ -2649,7 +2817,9 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     guard let slot = slot, stoppedCard?.superview == nil, Date().timeIntervalSince(stoppedSaid) > 60 else { return }
     stoppedSaid = Date()
     stoppedCard = slot.say("已停止。Agent 不能再看或操作网页。", buttons: ["关闭", "重新允许"], fades: false) { [weak self] in
-      if $0 == "重新允许" { self?.agentsStopped = false }
+      guard $0 == "重新允许", let self = self else { return }
+      self.unwritten.stopped = false
+      try? FileManager.default.removeItem(atPath: "\(self.dataRoot)/agents-stopped")
     }
   }
 
@@ -2742,12 +2912,14 @@ var windowList: () -> [[String: Any]]? = { CGWindowListCopyWindowInfo([.optionOn
 
 let AGENT_STOPPED = "The user stopped agents in the built-in browser. Do not try again. Only the user can allow it, with 重新允许 on a web page in Herdr."
 let AGENT_MOVED = "The page changed just now. Read it again."
-let AGENT_WORK = "That would wipe out what the user typed on this page and has not sent. Ask the user first."
-let AGENT_KEPT = "The page was to empty a form with what the user typed. It is still there. Look at the page, and ask the user."
+let AGENT_WORK = "That would wipe out text on this page that you did not write. It may be the user's, not sent yet: ask them first."
+let AGENT_CARD = "The user is filling in something that the page asked for. Wait until they are done, or ask them."
+let AGENT_KEPT = "The page was to empty a form with text that you did not write. It is still there. Look at the page, and ask the user."
 let AGENT_WINDOW = "A window of this page is open over it, and only the user can use or close it. Wait until it is gone, or ask the user."
 let AGENT_FILE = "The page asked for a file, and only the user can choose one. Ask the user to click it."
 let AGENT_CLOSED = "The user closed this tab."
 let AGENT_UNSEEN = "This page is not on the screen, and an agent works only where the user can see it. Ask the user to show the tab."
+let AGENT_SLOW = "The page does not answer. It may wait for the user: ask the user to look at it."
 let AGENT_WAITS = "The user has not answered the question on the page yet. Tell the user, and try again after that."
 func agentRefused(_ site: String) -> String { "The user did not allow agents on \(site). Do not ask for it again." }
 
@@ -2762,10 +2934,25 @@ func agentSite(_ scheme: String?, _ host: String?) -> String? {
 
 func holdsWork(_ answers: [[String: Any]]) -> Bool { answers.contains { $0["work"] as? Bool != false } }
 func sitesIn(_ sights: [[String: Any]]) -> Set<String> { Set(sights.flatMap { $0["sites"] as? [String] ?? [] }.compactMap { agentSite("https", $0) }) }
-func shownIn(_ sights: [[String: Any]]) -> Int { sights.reduce(0) { $0 + ($1["shown"] as? Int ?? 0) } }
 
 func isThisComputer(_ site: String) -> Bool {
   site.isEmpty || site == "localhost" || site == "::1" || site.range(of: #"^127\.\d+\.\d+\.\d+$"#, options: .regularExpression) != nil
+}
+
+/// Without the marks that nobody sees, and that turn the order of the letters around.
+func asWritten(_ name: String) -> String { String(String.UnicodeScalarView(name.unicodeScalars.filter { ![.control, .format].contains($0.properties.generalCategory) })) }
+
+/// The picture with these places, from its upper left corner, painted over.
+func covered(_ image: CGImage, _ places: [CGRect], scale: CGFloat) -> CGImage? {
+  let shown = places.map { CGRect(x: $0.minX * scale, y: CGFloat(image.height) - $0.maxY * scale, width: $0.width * scale, height: $0.height * scale) }.filter { $0.width > 0 && $0.height > 0 }
+  if shown.isEmpty { return image }
+  let whole = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+  func canvas(_ colors: CGColorSpace) -> CGContext? { CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0, space: colors, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) }
+  guard let to = image.colorSpace.flatMap(canvas) ?? CGColorSpace(name: CGColorSpace.sRGB).flatMap(canvas) else { return nil }
+  to.draw(image, in: whole)
+  to.setFillColor(CGColor(gray: 0.6, alpha: 1))
+  to.fill(shown)
+  return to.makeImage()
 }
 
 func savePicture(_ image: NSImage?, to path: String) -> [String: Any]? {
@@ -2776,7 +2963,7 @@ func savePicture(_ image: NSImage?, to path: String) -> [String: Any]? {
   return ["ok": true, "path": path, "bytes": png.count]
 }
 
-/// Runs in every page and frame before its own scripts do. It keeps what the person typed and what the page must not show an agent.
+/// Runs in every page and frame before its own scripts do. It knows what the page's own HTML and the agent put into fields: all else counts as the person's.
 let BOOT_JS = #"""
 (() => {
   if (window.__herdrWvBridgeInit) return;
@@ -2786,76 +2973,132 @@ let BOOT_JS = #"""
   const bridge = window.__herdrAnnotatorBridge = (payload) => {
     try { window.webkit.messageHandlers.herdrAnnotator.postMessage(String(payload)); } catch {}
   };
-  const own = window.__herdr = { agent: false, agentTypes: false, kept: false, form: null, cursor: null, shown: 0, agents: new WeakMap() };
+  const own = window.__herdr = { agent: false, agentActs: false, kept: false, typed: false, last: null, cursor: null, agreed: new Set(), words: new Set() };
   // The page's elements answer to their names on its document too, and on its forms: those are left out.
   const doc = own.doc = new Proxy({}, { get: (_, name) => { const is = Reflect.get(Document.prototype, name, document); return typeof is === "function" ? is.bind(document) : is; } });
   own.all = (root = doc) => [...root.querySelectorAll("*")].flatMap((el) => (el instanceof HTMLFormElement ? [] : el.shadowRoot ? [el, ...own.all(el.shadowRoot)] : [el]));
+  const of = own.of = (el, name) => Reflect.get(HTMLElement.prototype, name, el);
+  const up = own.up = (el) => of(el, "assignedSlot") ?? of(el, "parentElement") ?? Node.prototype.getRootNode.call(el).host;
+  const inner = own.inner = (el) => (el instanceof HTMLElement ? of(el, "innerText") : "");
 
-  // What fields hold or held last, for those that the page has replaced or emptied.
-  const typed = new Map(), typedBefore = [], secrets = new Map(), secretsBefore = [];
-  const tidy = () => {
-    for (const [now, before] of [[typed, typedBefore], [secrets, secretsBefore]]) {
-      for (const [el, text] of now) if (!el.isConnected) { now.delete(el); const held = text || own.text(el); if (held) before.push(held); }
-      before.splice(0, before.length - 20);
-    }
+  own.is = (el, css) => Element.prototype.matches.call(el, css);
+  own.field = (el) => el.isContentEditable || own.is(el, "textarea, select, input:not([type=button], [type=submit], [type=reset], [type=image], [type=hidden])");
+  // An editor is one field, however many elements it has.
+  own.host = (el) => { while (el.isContentEditable && up(el)?.isContentEditable) el = up(el); return el; };
+  own.fields = () => own.all().filter((el) => own.field(el) && own.host(el) === el);
+  // A tick or a choice always holds something, so it is the person's only when the person made it.
+  const choice = own.choice = (el) => own.is(el, "select, input:is([type=checkbox], [type=radio], [type=range], [type=color])");
+  const chosen = (el) => (/^(checkbox|radio)$/.test(el.type) ? el.checked : el instanceof HTMLSelectElement ? el.selectedIndex > 0 : el.value !== el.defaultValue);
+  own.same = (a, b) => a === b || (a.type === "radio" && b.type === "radio" && a.name === b.name && a.form === b.form);
+  own.text = (el) => {
+    if (el.isContentEditable) return [inner(el).trim(), ...[...el.querySelectorAll("img[src], video, audio, canvas, iframe, object, embed")].map((at) => at.src || at.localName)].join(" ").trim();
+    if (/^(checkbox|radio)$/.test(el.type)) return el.checked ? "checked" : "not checked";
+    return el instanceof HTMLSelectElement ? [...el.selectedOptions].map((o) => o.text).join(", ") : String(el.value ?? "");
   };
 
-  own.text = (el) => (el.isContentEditable ? el.innerText.trim() : "value" in el ? String(el.value) : null);
-  // Null is a field that can't be looked into: it may hold something.
+  // Which text is whose. An element that the page has replaced leaves its text to the one that took its place.
+  const given = new Map(), chose = new Set();
+  own.give = (el, text = own.text(el)) => {
+    if (choice(el)) for (const all of given.values()) all.delete(el);
+    if (text) given.set(text, (given.get(text) ?? new Set()).add(el));
+  };
   own.persons = (el) => {
-    tidy();
     const text = own.text(el);
-    if (text === "" || own.agents.get(el) === text) return false;
-    return typed.has(el) || typedBefore.includes(text) || [...typed.values()].includes(text) || [...typed.keys()].some((at) => at.isConnected && own.text(at) !== "" && (at.contains(el) || el.contains(at)));
+    if (!text || [...(given.get(text) ?? [])].some((at) => at === el || (!at.isConnected && !secrets.has(at) && !choice(el)))) return false;
+    return !choice(el) || [...chose].some((at) => own.same(at, el) || (!at.isConnected && chosen(el)));
   };
-  // The person typed in a part of the page that lets nobody look in, where it could be a password.
-  own.blind = () => [...typed.keys()].some((el) => el.isConnected && own.text(el) === null);
-  own.typedIn = (form) => [...typed.keys()].some((el) => el.form === form && own.persons(el));
-  own.work = (sent) => {
-    if (window.__herdrAnnotatorUnsent?.()) return true;
-    tidy();
-    const fields = typedBefore.length || [...typed].some(([el, text]) => text && !own.text(el)) ? own.all().filter((el) => typed.has(el) || el.matches("input, textarea, [contenteditable]")) : [...typed.keys()];
-    return fields.some((el) => el.id !== "__herdr_annotator_host" && own.persons(el) && !(sent && own.form && el.form === own.form));
+  // WebKit puts what the person wrote back into a page that they come back to or load again.
+  let started = false, restored = performance.getEntriesByType("navigation")[0]?.type !== "navigate";
+  // What a script puts into a field later may be what the person typed, drawn anew. Where no script may run nobody hears of the start, and what an editor held then is not known.
+  own.start = (late) => {
+    if (started) return;
+    started = true;
+    if (own.typed) return;
+    if (late) restored = true;
+    for (const el of own.fields()) { if (el.type === "password") own.secret(el); if (!el.isContentEditable) { if (!choice(el)) own.give(el, el.defaultValue); } else if (!late) own.give(el); }
   };
 
-  // A page can show a password as plain text, or put it in another field. It stays one.
-  own.words = () => [...new Set([...secrets.values(), ...secretsBefore])].filter((word) => word.length > 2);
+  const seen = own.seen = (el) => {
+    const r = el.getBoundingClientRect(), faint = !own.field(el);
+    // A field that is drawn by other means lies over the drawing with no colour of its own. A button like that is hidden.
+    return r.width > 0 && r.height > 0 && (el.checkVisibility?.({ checkOpacity: faint, opacityProperty: faint, checkVisibilityCSS: true, visibilityProperty: true }) ?? getComputedStyle(el).visibility === "visible");
+  };
+  // Text that is lost with the page: not what stood in a field before the person's first key.
+  // `blinds`: where the person typed in what can't be read, and the part of the page that shows it.
+  const stood = new Map(), blinds = new Map();
+  own.asked = (el) => own.persons(el) && !own.agreed.has(own.text(el));
+  own.unsent = (el) => own.asked(el) && (restored || (own.typed && stood.get(el) !== own.text(el)));
+  /** Is there anything here that the person would lose, but for these? */
+  own.work = (but = () => false) => Boolean(window.__herdrAnnotatorUnsent?.()) || [...blinds.values()].some((el) => el.isConnected && !own.agreed.has(el)) || own.fields().some((el) => own.unsent(el) && !but(el));
+  // The person said yes to one press, with what the page held then.
+  own.agree = () => { own.agreed = new Set([...blinds.values(), ...own.fields().filter(own.persons).map(own.text)]); };
+
+  // Passwords and codes, for people and for programs: an agent neither fills them in nor sees them, whoever wrote them.
+  const plain = (s) => s.replace(/([a-z\d])([A-Z])|([A-Z])([A-Z][a-z])/g, "$1$3 $2$4").replace(/[^\p{L}\p{N}]+/gu, " ").toLowerCase();
+  const SECRET = /password|passwd|passcode|passphrase|pwd|\bpass( ?(word|code|phrase))?\b|cvv|\b(pin|otp|otc|totp|mfa|2fa|cv[cn]|csc)\d*\b|\bpin ?code|\bsecret\b|captcha|\b(one ?time|security|verif\w*|check|auth\w*|log ?in|sign ?in|sms|access|confirm\w*|recovery|backup|activation|factor|card) ?(code|pin)\b|\b(api|private|secret|access|encryption) ?keys?\b|\b(api|access|auth) ?token\b|密\s?[码碼钥鑰]|口令|令牌|(验证|驗證|校验|校驗|动态|動態|安全|短信|短訊|簡訊|认证|認證|授权|授權|激活|登录|登錄|确认|確認)\s?[码碼]|[后後末]\s?[三3]\s?[位码碼]/;
+  own.names = (s) => SECRET.test(plain(s));
+  // What a field is called: its names, its labels, or the few words beside it.
+  own.called = (el) => {
+    const at = (name) => el.getAttribute(name) ?? "", root = el.getRootNode() === document ? doc : el.getRootNode();
+    let beside = el.isContentEditable ? null : up(el);
+    for (let n = 0; beside && n < 3 && !beside.textContent.trim(); n++) beside = up(beside);
+    const words = beside && beside.textContent.length < 1000 && beside.querySelectorAll("input, textarea, select, [contenteditable]").length < 2 ? inner(beside) : "";
+    return [...["autocomplete", "name", "id", "aria-label", "placeholder", "title"].map(at), ...at("aria-labelledby").split(/\s+/).map((id) => id && inner(root.getElementById?.(id))), ...[...(el.labels ?? [])].map(inner), words.length < 60 ? words : ""].join(" | ");
+  };
+  const secrets = new Set();
   own.secret = (el) => {
-    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return false;
-    if (secrets.has(el) || el.type === "password" || /password|one-time-code|cc-csc/i.test(el.getAttribute("autocomplete") ?? "") || (getComputedStyle(el).webkitTextSecurity ?? "none") !== "none") {
-      secrets.set(el, el.value || secrets.get(el) || "");
-      return true;
+    if (choice(el) || !own.field(el)) return false;
+    if (!secrets.has(el)) {
+      const called = own.called(el), digits = el.inputMode === "numeric" || /^(tel|number)$/.test(el.type);
+      if (el.type !== "password" && !/one-time-code|cc-csc/i.test(el.getAttribute("autocomplete") ?? "") && (getComputedStyle(el).webkitTextSecurity ?? "none") === "none" && !own.names(called) &&
+        !(digits && /\bcode\b|\d[ -]?(位|digit)|\bdigit \d/i.test(called) && !/\b(zip|post\w*|country|area|region|product|item|promo\w*|coupon|discount|order|bar|sort)\b/i.test(called)) &&
+        !(el.maxLength === 1 && (el.form ?? up(up(el) ?? el) ?? el).querySelectorAll('input[maxlength="1"]').length > 3)) return false;
+      secrets.add(el);
     }
-    return own.words().includes(el.value);
+    remember(el);
+    return true;
   };
-  const shows = new MutationObserver((all) => {
-    for (const { oldValue, target } of all) if (/^password$/i.test(oldValue ?? "")) { secrets.set(target, target.value || secrets.get(target) || ""); own.shown++; }
-  });
-  const watched = new WeakSet();
-  const look = (root) => {
-    if (!watched.has(root)) { watched.add(root); shows.observe(root, { subtree: true, attributes: true, attributeFilter: ["type"], attributeOldValue: true }); }
-    for (const el of (root === document ? doc : root).querySelectorAll("input[type=password i], input[autocomplete]")) own.secret(el);
-  };
-  own.look = () => { look(document); for (const el of own.all()) if (el.shadowRoot) look(el.shadowRoot); };
-  // Before the page's own button does it.
+  const remember = (el) => { const text = own.text(el); if (text.length > 5) own.words.add(text); };
+  // Before the page's own button shows or moves one.
   const touched = (ev) => {
-    look(document);
-    for (const at of ev.composedPath()) if (at instanceof ShadowRoot) look(at);
-    for (const el of secrets.keys()) own.secret(el);
-    tidy();
+    const el = ev.composedPath()[0];
+    if (el instanceof Element && own.field(el)) own.secret(own.host(el));
+    for (const at of secrets) if (at.isConnected) remember(at); else secrets.delete(at);
+  };
+
+  // Some pages draw what is typed themselves, and the field for it is too small or too pale to see: then the box around it is what holds the text.
+  const tiny = (el) => { const r = el.getBoundingClientRect(); return r.width < 12 || r.height < 8; };
+  const faint = (el) => { const s = getComputedStyle(el), p = up(el); return tiny(el) || !el.checkVisibility({ checkOpacity: true, opacityProperty: true }) || /^rgba.*, 0\)$|\/ 0\)$/.test(s.webkitTextFillColor) || Boolean(p && tiny(p) && getComputedStyle(p).overflow !== "visible"); };
+  const box = (el) => { while (up(el) && faint(el)) el = up(el); return el; };
+  own.hidden = (which = () => true) => [...new Set([...blinds.values()].filter((el) => el.isConnected).concat(own.fields().filter((el) => which(el) && own.text(el) && el.checkVisibility() && (own.persons(el) || own.secret(el)))).map(box))];
+  // Where that is in the picture of the whole page, or null when a page of another site lies between.
+  own.place = (el) => {
+    const range = doc.createRange();
+    range.selectNodeContents(el);
+    const all = [el.getBoundingClientRect(), range.getBoundingClientRect()].filter((r) => r.width || r.height);
+    if (!all.length) return [0, 0, 0, 0];
+    let [x, y, right, bottom] = [Math.min(...all.map((r) => r.left)), Math.min(...all.map((r) => r.top)), Math.max(...all.map((r) => r.right)), Math.max(...all.map((r) => r.bottom))];
+    for (let w = window; w !== top; w = w.parent) {
+      const f = w.frameElement;
+      if (!f) return null;
+      const r = f.getBoundingClientRect(), s = getComputedStyle(f), k = r.width / f.offsetWidth || 1, dx = r.left + (f.clientLeft + parseFloat(s.paddingLeft)) * k, dy = r.top + (f.clientTop + parseFloat(s.paddingTop)) * k;
+      [x, y, right, bottom] = [Math.max(r.left, dx + x * k), Math.max(r.top, dy + y * k), Math.min(r.right, dx + right * k), Math.min(r.bottom, dy + bottom * k)];
+    }
+    return [x - 2, y - 2, Math.max(0, right - x) + 4, Math.max(0, bottom - y) + 4];
   };
 
   own.active = () => { let at = doc.activeElement; while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement; return at; };
-  own.field = (el) => el.isContentEditable || el.matches("textarea, select, input:not([type=button], [type=submit], [type=reset], [type=image])");
   // Would keys write something here? Where that can't be looked into, yes.
   own.editing = () => {
     const at = own.active();
     if (!at || at instanceof HTMLFormElement) return false;
     if (/^I?FRAME$/.test(at.tagName)) { try { return at.contentWindow.__herdr.editing(); } catch { return true; } }
-    return own.field(at) || (at.localName.includes("-") && !at.shadowRoot);
+    if (own.field(at) || blinds.has(at)) return true;
+    // The cursor is in a closed part of the page when its host has it and could not have it itself.
+    return !at.matches("body, html") && (!at.matches("a, area, button, summary, input, dialog, audio, video, [tabindex]") || (doc.hasFocus() && !at.matches(":focus")));
   };
 
-  const person = (ev) => { if (ev.isTrusted) Object.assign(own, { agent: false, form: null, cursor: null }); };
+  const person = (ev) => { if (ev.isTrusted) Object.assign(own, { agent: false, cursor: null }); };
   const listeners = {
     keydown: (ev) => {
       person(ev);
@@ -2868,14 +3111,19 @@ let BOOT_JS = #"""
     focusin: touched,
     click: touched,
     input: (ev) => {
-      if (!ev.isTrusted || own.agentTypes) return;
-      const el = ev.composedPath()[0];
-      typed.set(el, "value" in el ? String(el.value) : el.isContentEditable ? el.textContent.trim() : "");
-      own.secret(el);
-      tidy();
+      if (!ev.isTrusted || own.agentActs) return;
+      const el = own.host(ev.composedPath()[0]), first = own.last !== el;
+      if (!own.typed) for (const at of own.fields()) if (at !== el) stood.set(at, own.text(at));
+      own.typed = true;
+      own.last = el;
+      if (!own.field(el)) { if (el.id !== "__herdr_annotator_host") blinds.set(el, el); } else if (choice(el)) { own.give(el, ""); chose.add(el); } else {
+        if (first || el.type === "password" || secrets.has(el)) own.secret(el);
+        if (first && el.type !== "file" && faint(el)) blinds.set(el, box(el));
+      }
+      own.agreed.delete(blinds.get(el));
     },
     // What an agent pressed empties a form with the person's words in it, and has not sent them.
-    reset: (ev) => { if (own.agent && ev.target !== own.form && own.typedIn(ev.target)) { ev.preventDefault(); own.kept = true; } },
+    reset: (ev) => { if (own.agent && own.fields().some((el) => el.form === ev.target && own.asked(el))) { ev.preventDefault(); own.kept = true; } },
     // The person comes back to the page with the keyboard, and their cursor is where it was before the agent worked.
     focus: (ev) => {
       if (ev.target !== window || !own.cursor) return;
@@ -2883,8 +3131,8 @@ let BOOT_JS = #"""
       own.cursor = null;
       if (el.isConnected && own.active() !== el) el.focus({ preventScroll: true });
     },
-    DOMContentLoaded: own.look,
-    load: (ev) => { if (ev.target === document) own.look(); },
+    // The page's own HTML is there now, and its later scripts have not run.
+    readystatechange: (ev) => { if (ev.target === document && document.readyState === "interactive") own.start(); },
   };
   if (window !== top) {
     const name = `${Math.random()}`, tell = (gone) => bridge(JSON.stringify({ action: "frame", name, gone }));
@@ -2895,43 +3143,42 @@ let BOOT_JS = #"""
   const on = EventTarget.prototype.addEventListener.bind(window);
   const listen = () => { for (const [name, does] of Object.entries(listeners)) on(name, does, true); };
   listen();
-  look(document);
   // document.open() takes every listener away.
   new MutationObserver(listen).observe(document, { childList: true });
 })();
 """#
 
-/// The body of a function of (what, site, ref, text, work). With an error, "page" is what the page says itself. Nothing it finds or does is written into the page's own code or marks.
+/// The body of a function of (what, site, ref, text, work, agreed, may). With an error, "page" is what the page says itself. Nothing it finds or does is written into the page's own code or marks.
 let AGENT_JS = #"""
 const own = window.__herdr;
-if (!own) return { error: "Nothing can be read on this page.", work: false };
-const { doc, field, secret } = own;
+if (!own) return { error: "Nothing can be read on this page.", work: false, cover: [] };
+const { doc, field, of, up, seen, inner } = own;
+if (document.readyState !== "loading") own.start(true);
 // The page may put an element in the place of document.title, and a password in its address.
-const here = () => ({ url: location.href.replace(/([?&#][^=&#]*(?:pass|pwd)[^=&#]*=)[^&#]+/gi, "$1…").slice(0, 2000), title: String(doc.title).slice(0, 300) });
+const decoded = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+const here = () => ({ url: location.href.replace(/([?&#;]([^=&#;]*)=)[^&#;]+/g, (all, start, name) => (own.names(decoded(name)) ? `${start}…` : all)).slice(0, 2000), title: String(doc.title).slice(0, 300) });
 if (what === "where") return { scheme: location.protocol, site: location.hostname, kept: own.kept, ...here() };
-if (what === "work") return { work: own.work(Boolean(work)) };
+if (what === "work") return { work: own.work() };
+if (what === "begin") { own.agreed = new Set(); return { work: own.work() }; }
+if (what === "typed") { own.agreed = new Set(); return { work: own.work() && (own.typed || Boolean(window.__herdrAnnotatorUnsent?.())) }; }
+if (what === "agree") { own.agree(); return { work: own.work() }; }
 
-const of = (el, name) => Reflect.get(HTMLElement.prototype, name, el);
-const up = (el) => of(el, "assignedSlot") ?? of(el, "parentElement") ?? Node.prototype.getRootNode.call(el).host;
 const has = (el, other) => Node.prototype.contains.call(el, other);
-const inner = (el) => (el instanceof HTMLElement ? of(el, "innerText") : "");
 const one = (s, n) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
 const input = (el) => el instanceof HTMLInputElement;
-// A field that is drawn by other means lies over the drawing with no colour of its own. A button like that is hidden.
-const seen = (el) => {
-  const r = el.getBoundingClientRect(), faint = !field(el);
-  return r.width > 0 && r.height > 0 && (el.checkVisibility?.({ checkOpacity: faint, opacityProperty: faint, checkVisibilityCSS: true, visibilityProperty: true }) ?? getComputedStyle(el).visibility === "visible");
-};
 // shortcut: a password that the page writes out as text is found when it stands alone in its element and is longer than 5. Look at parts of a text too if a page does that.
-const spelled = (every) => own.words().filter((word) => word.length > 5 && every.some((el) => !el.firstElementChild && el.textContent.trim() === word && seen(el)));
+const spelled = () => (own.words.size ? own.all() : []).filter((el) => !el.firstElementChild && own.words.has(el.textContent.trim()) && seen(el));
+
+if (what === "cover") {
+  const places = [...own.hidden(), ...spelled()].map(own.place), frames = own.all().filter((el) => /^(I?FRAME|OBJECT|EMBED)$/.test(el.tagName) && seen(el));
+  // A frame that can't tell where it is has the one it lies in covered whole.
+  return { cover: places.filter(Boolean), lost: places.includes(null), frames: frames.map(own.place).filter(Boolean) };
+}
 
 if (what === "sights") {
-  own.look();
-  const every = own.all(), sites = [];
-  const plain = (el) => secret(el) && el.type !== "password" && el.value && (getComputedStyle(el).webkitTextSecurity ?? "none") === "none" && seen(el);
-  if (every.some(plain) || spelled(every).length) return { error: "The page shows a password or a code as plain text. Take the picture when it is hidden again." };
-  if (own.blind()) return { error: "The user typed something in a part of this page that cannot be checked for passwords, so there is no picture of it. Ask the user to take it." };
-  for (const el of every) {
+  if (window.__herdrAnnotatorUnsent?.()) return { error: "The user is writing a note on this page. Take the picture when they are done." };
+  const sites = [];
+  for (const el of own.all()) {
     if (!el.matches("embed[src], object[data]") || !seen(el)) continue;
     const at = new URL(el.src || el.data, location.href);
     if (!/^https?:$/.test(at.protocol)) continue;
@@ -2939,75 +3186,121 @@ if (what === "sights") {
     // Nobody says where a file in the page came from in the end.
     if (at.origin === location.origin && at.href !== location.href && (await fetch(at, { redirect: "manual" }).catch(() => ({ type: "opaqueredirect" }))).type === "opaqueredirect") return { error: "The page shows a file that comes from another address than it says. Ask the user to open that file itself." };
   }
-  return { sites, shown: own.shown };
+  return { sites };
 }
 
 const at = /^https?:$/.test(location.protocol) ? location.hostname.toLowerCase().replace(/^\[|[\].]$/g, "") : location.protocol === "file:" ? "" : null;
 if (at !== site) return { error: "The page changed just now. Read it again." };
-const mine = own.mine ??= { byRef: new Map(), refs: new WeakMap() };
+const mine = own.mine ??= { byRef: new Map(), refs: new WeakMap(), wrote: new WeakMap() };
 // A box to tick is often hidden behind its label.
 const spot = (el) => (seen(el) ? el : [...(el.labels ?? [])].find(seen));
 const byId = (el, id) => { const root = el.getRootNode(); return (root === document ? doc : root).getElementById?.(id); };
-const named = (el) => one([el.getAttribute("aria-label"), ...(el.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => id && inner(byId(el, id))),
-  inner(el.labels?.[0]), field(el) ? "" : inner(el), el.placeholder,
-  ["submit", "button", "reset"].includes(el.type) && input(el) ? el.value : "", el.title, el.alt, el.querySelector("img[alt]")?.alt, el.getAttribute("name")].find((s) => one(s, 1)), 120);
-const kind = (el) => el.getAttribute("role")?.match(/^\s*([a-z]{1,30})\b/i)?.[1] || (input(el) ? (el.type === "text" ? "textbox" : el.type) : { A: "link", BUTTON: "button", SUMMARY: "button", SELECT: "select", TEXTAREA: "textbox" }[el.tagName]) || (el.isContentEditable ? "textbox" : "element");
-const holds = (el) => (input(el) && ["checkbox", "radio"].includes(el.type) ? (el.checked ? "checked" : "not checked") : el instanceof HTMLSelectElement ? el.selectedOptions[0]?.text : el.value) ?? "";
-const print = (el) => `${kind(el)} ${named(el)}`;
-// The text around it, which says what it is for: the same button can stand by another entry of a list by now.
-const texts = new Map();
-const words = (el) => {
-  if (texts.has(el)) return texts.get(el);
-  const walk = doc.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, (n) => (n.isContentEditable || /^(SCRIPT|STYLE)$/.test(n.tagName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT));
-  let text = "";
-  while (text.length < 1000 && walk.nextNode()) if (walk.currentNode.nodeType === Node.TEXT_NODE) text += ` ${walk.currentNode.data.slice(0, 1000)}`;
-  texts.set(el, text = one(text, 1000));
-  return text;
+
+// What the agent does not get, and what that stands in.
+const HELD = "(has text, not shown)", hidden = new Set(own.hidden((el) => !own.choice(el))), holders = new Set();
+for (const el of hidden) for (let p = up(el); p; p = up(p)) holders.add(p);
+const inside = (el) => { for (let p = el; p; p = up(p)) if (hidden.has(p)) return true; return false; };
+const secretWords = spelled().map((el) => el.textContent.trim());
+const hide = (s) => secretWords.reduce((all, word) => all.split(word).join("••••••"), s);
+// As innerText has it, without those.
+const shown = (el) => {
+  if (hidden.has(el)) return HELD;
+  if (!holders.has(el)) return inner(el);
+  return [...of(el, "childNodes")].map((n) => {
+    if (n.nodeType === Node.TEXT_NODE) return n.data.replace(/\s+/g, " ");
+    if (n.nodeName === "BR") return "\n";
+    if (n.nodeType !== Node.ELEMENT_NODE || /^(SELECT|TEXTAREA|IFRAME|OBJECT|VIDEO|AUDIO|CANVAS)$/.test(n.tagName)) return "";
+    const { display } = getComputedStyle(n);
+    return display === "none" ? "" : /inline|contents/.test(display) ? shown(n) : `\n${shown(n)}\n`;
+  }).join("");
 };
-const around = (el) => { for (let p = up(el); p && p !== doc.documentElement; p = up(p)) if (words(p) !== words(el)) return words(p); return ""; };
+const label = (el) => (el && !inside(el) ? shown(el).replaceAll(HELD, "") : "");
+const named = (el) => hide(one([el.getAttribute("aria-label"), ...(el.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => id && label(byId(el, id))),
+  label(el.labels?.[0]), field(el) ? "" : label(el), el.placeholder,
+  ["submit", "button", "reset"].includes(el.type) && input(el) ? el.value : "", el.title, el.alt, el.querySelector("img[alt]")?.alt, el.getAttribute("name")].find((s) => one(s, 1)), 120));
+const kind = (el) => el.getAttribute("role")?.match(/^\s*([a-z]{1,30})\b/i)?.[1] || (input(el) ? (el.type === "text" ? "textbox" : el.type) : { A: "link", BUTTON: "button", SUMMARY: "button", SELECT: "select", TEXTAREA: "textbox" }[el.tagName]) || (el.isContentEditable ? "textbox" : "element");
+const print = (el) => `${kind(el)} ${named(el)}`;
+const hold = (el) => (own.text(el) && (own.secret(el) || own.persons(el)) ? HELD : own.text(el));
+
+// What stands beside an element says what it is for: the same button can stand by another entry of a list by now. `all` is to compare, and not for the agent:
+// it has what the agent may not see, and in a field that the agent filled what stood there before.
+const over = (el) => of(el, "parentElement") ?? Node.prototype.getRootNode.call(el).host;
+const within = (el, p) => { while (el && el !== p) el = over(el); return Boolean(el); };
+const PRESS = "button, [role=button], input:is([type=button], [type=submit], [type=reset], [type=image])";
+const before = (el) => { const wrote = mine.wrote.get(el), now = own.text(el); return wrote?.text === now ? wrote.before : now; };
+const word = (n, all, presses) => {
+  if (n.nodeType === Node.TEXT_NODE) return n.data;
+  if (n.nodeType === Node.DOCUMENT_FRAGMENT_NODE) return "";
+  const name = (a) => Element.prototype.getAttribute.call(n, a) ?? "", img = n.localName === "img";
+  return [name("aria-label"), name("alt"), name("title"), input(n) && n.matches(PRESS) ? n.value : "", hidden.has(n) && !all ? HELD : field(n) ? (/^(checkbox|radio)$/.test(n.type) ? (n.value === "on" ? "" : n.value) : all ? before(n) : hold(n)) : "",
+    all ? name("href") : "", all && presses && input(n) && n.type === "hidden" ? n.value : "", all && img ? `${n.src.length} ${n.src.slice(-80)}` : "", n.shadowRoot ? line(walker(n.shadowRoot, presses), "nextNode", null, all, presses) : ""].join(" ");
+};
+const walker = (root, presses) => doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, (n) => {
+  const p = n.parentNode;
+  return /^(SCRIPT|STYLE|TEMPLATE|OPTION|OPTGROUP)$/i.test(n.nodeName) || (p !== root && p instanceof Element && (p.isContentEditable || p.localName === "textarea" || hidden.has(p))) || (!presses && n.nodeType === Node.ELEMENT_NODE && own.is(n, PRESS))
+    ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+});
+const line = (walk, step, skip, all, presses) => {
+  let text = "";
+  for (let n = walk[step](); n && text.length < 400; n = walk[step]()) if (!skip || !has(skip, n)) { const its = one(word(n, all, presses), 400); if (its) text = step === "nextNode" ? `${text} ${its}` : `${its} ${text}`; }
+  return text.trim();
+};
+/** The words before and after `el` in the part `p` of the page, no more than 400 letters each. */
+const beside = (p, el, all = true, presses = true) => {
+  let c = el;
+  while (c.getRootNode() !== p.getRootNode()) c = c.getRootNode().host;
+  return ["previousNode", "nextNode"].map((step) => { const walk = walker(p, presses); walk.currentNode = c; return line(walk, step, c, all, presses); }).join(" … ");
+};
+/** The row or group of `el`: the nearest part of the page that says more than its buttons do, and not the same as with its twins. */
+const group = (el, twins, tell) => {
+  const from = twins.map((t) => [t, t]);
+  let last = over(el);
+  for (let p = last; p && p !== doc.documentElement; p = over(p)) {
+    for (const t of from) t[1] = t[1] && over(t[1]);
+    if (twins.some((t) => within(t, p))) break;
+    last = p;
+    if (/[^\s…]/.test(beside(p, el, true, false)) && !from.some(([t, at]) => at && tell(at, t) === tell(p, el))) break;
+  }
+  const row = el.closest("tr, li, article, [role=row], [role=listitem], [role=article]");
+  return row && last && within(last, row) ? row : last;
+};
 
 if (what === "read") {
-  own.look();
-  const every = own.all(), hidden = spelled(every), hide = (s) => hidden.reduce((text, word) => text.split(word).join("••••••"), s);
-  const parts = [inner(doc.body), ...every.filter((el) => el.shadowRoot).flatMap((el) => [...el.shadowRoot.children].map(inner))];
+  const every = own.all();
+  const parts = [inside(doc.body) ? HELD : shown(doc.body), ...every.filter((el) => el.shadowRoot && !inside(el)).flatMap((el) => [...el.shadowRoot.children].filter((at) => getComputedStyle(at).display !== "none").map(shown))];
   const text = hide(parts.join("\n").replace(/\n{3,}/g, "\n\n").trim());
-  const controls = every.filter((el) => el.matches("a[href], button, input:not([type=hidden]), select, textarea, summary, [contenteditable]:not([contenteditable=false]), [onclick], [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option], [role=combobox], [role=textbox]") && spot(el));
-  const some = controls.slice(0, 300), prints = some.map(print), elements = [];
+  const controls = every.filter((el) => el.matches("a[href], button, input:not([type=hidden]), select, textarea, summary, [contenteditable]:not([contenteditable=false]), [onclick], [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=option], [role=combobox], [role=textbox]") && spot(el) && !(up(el) && inside(up(el))));
+  const some = controls.slice(0, 300), prints = some.map(print), elements = [], told = new Map();
+  const tell = (p, el) => { const its = told.get(el) ?? told.set(el, new Map()).get(el); return its.get(p) ?? its.set(p, beside(p, el)).get(p); };
   let room = 60000;
   for (const [i, el] of some.entries()) {
-    const ref = mine.refs.get(el) ?? `e${mine.byRef.size + 1}`, twice = prints.indexOf(prints[i]) !== prints.lastIndexOf(prints[i]);
-    const item = { ref, kind: kind(el), name: hide(named(el)), disabled: el.matches(":disabled"), ...(secret(el) ? { secret: true } : { holds: hide(one(holds(el), 200)) }),
+    const ref = mine.refs.get(el) ?? `e${mine.byRef.size + 1}`, is = field(el) ? hold(own.host(el)) : "";
+    const item = { ref, kind: kind(el), name: named(el), disabled: el.matches(":disabled"), ...(own.secret(el) ? { secret: true } : is === HELD ? { held: true } : { holds: hide(one(is, 200)) }),
       ...(el instanceof HTMLSelectElement ? { options: [...el.options].slice(0, 30).map((o) => one(o.text, 60)) } : {}) };
     if ((room -= JSON.stringify(item).length) < 0) break;
+    const by = group(el, some.filter((t, k) => k !== i && prints[k] === prints[i]), tell);
     mine.refs.set(el, ref);
-    mine.byRef.set(ref, { el: new WeakRef(el), print: prints[i], to: el.getAttribute("href"), around: twice || !field(el) ? around(el) : null });
+    mine.byRef.set(ref, { el: new WeakRef(el), print: prints[i], to: el.getAttribute("href"), by: by && new WeakRef(by), beside: by ? tell(by, el) : "" });
     elements.push(item);
   }
   return { ...here(), text: text.slice(0, 20000), length: text.length, elements, controls: controls.length, frames: every.filter((el) => /^I?FRAME$/.test(el.tagName) && seen(el)).length };
 }
 
+if (agreed) own.agree(); else own.agreed = new Set();
+const busy = own.editing();
+if (busy && doc.hasFocus()) return { error: "The cursor of the user is in a field of this page, and they may be typing. Wait until they are done, or ask them." };
 const was = mine.byRef.get(ref), el = was?.el.deref();
-const gone = { error: `There is no ${ref} on this page now. Read it again.` };
-if (!el?.isConnected || !spot(el)) return gone;
-if (secret(el) && what === "type") return { error: "This is a password or a code. Agents never fill one in: ask the user to." };
-const other = { error: `${ref} is not what it was when you read the page. Read it again.` };
-if (print(el) !== was.print || el.getAttribute("href") !== was.to) return other;
-if (was.around !== null && around(el) !== was.around) {
-  // A clock beside a button runs on by itself. Another entry with another number does not.
-  const shape = (s) => s.replace(/\d+/g, "0"), now = around(el), before = was.later;
-  was.later = null;
-  if (shape(now) === shape(was.around)) {
-    if (before && Date.now() - before.at < 3000 && before.text !== now) was.around = now;
-    else if (!before) { was.later = { text: now, at: Date.now() }; return { later: true }; }
-  }
-  if (now !== was.around) return { error: `What stands around ${ref} has changed, so it may be for something else now. Read it again.` };
-}
+if (!el?.isConnected || !spot(el)) return { error: `There is no ${ref} on this page now. Read it again.` };
+const host = own.host(el);
+if (own.secret(host) && what === "type") return { error: "This is a password or a code. Agents never fill one in: ask the user to." };
+if (print(el) !== was.print || el.getAttribute("href") !== was.to) return { error: `${ref} is not what it was when you read the page. Read it again.` };
+const by = was.by?.deref();
+if (was.by && !(by?.isConnected && within(el, by) && beside(by, el) === was.beside)) return { error: `What stands beside ${ref} has changed since you read the page, so it may be for something else now. Read the page again, or ask the user to click it if that always changes, as a clock does. What stands there now follows.`, page: by && within(el, by) ? hide(beside(by, el, false)) : "(nothing)" };
 let still = el;
 while (still && !still.inert) still = up(still);
 if (still || el.matches(":disabled")) return { error: `${ref} is disabled.` };
 if (input(el) && el.type === "file") return { error: "Only the user can choose a file. Ask the user to click it." };
-const busy = own.editing();
-if (busy && doc.hasFocus()) return { error: "The cursor of the user is in a field of this page, and they may be typing. Wait until they are done, or ask them." };
+const theirs = { error: `${ref} holds something that you did not put there. It may be the user's: leave it as it is, or ask them to change it.` };
 const cursor = own.active(), selection = getSelection(), range = cursor?.isContentEditable && selection.rangeCount ? selection.getRangeAt(0) : null;
 // The person's cursor goes back to where it was, also when they come back later.
 const giveBack = () => {
@@ -3020,12 +3313,18 @@ const giveBack = () => {
   }
   if (busy) own.cursor = cursor;
 };
-const begin = (form) => Object.assign(own, { agent: true, kept: false, cursor: null, form });
+// The last thing before anything happens. The host answers while this waits, so nothing comes in between, and the page hears nothing of it.
+const begin = () => { if (prompt(may) !== "yes") return false; Object.assign(own, { agent: true, kept: false, cursor: null }); return true; };
+const ended = { error: "The user stopped this, or went to another tab." };
 
 if (what === "click") {
-  if (el.closest('a[href]:not([href^="#"], [href^="javascript:" i], [download])') && (work || own.work())) return { error: "The user typed something on this page that is not sent yet, and a link would wipe it out. Ask the user first." };
-  if (el.type === "reset" && el.form && own.typedIn(el.form)) return { error: `The user typed something in this form, and ${ref} would empty it. Ask the user first.` };
+  const link = el.closest("a[href]:not([download])"), to = link?.getAttribute("href").trim() ?? "", leaves = link && !/^(#|javascript:)/i.test(to);
+  if (leaves && (work || own.work())) return { error: "There is text on this page that you did not write, and a link would wipe it out. It may be the user's, not sent yet: ask them first." };
+  if (el.type === "reset" && el.form && own.fields().some((at) => at.form === el.form && own.asked(at))) return { error: `This form holds something that you did not write, and ${ref} would empty it. Ask the user first.` };
+  const ticks = input(el) && ["checkbox", "radio"].includes(el.type) ? own.fields().filter((at) => own.same(at, el)) : [];
+  if (ticks.some(own.persons)) return theirs;
   const top = spot(el);
+  if (!begin()) return ended;
   top.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   const r = top.getClientRects()[0], x = r.x + r.width / 2, y = r.y + r.height / 2, root = top.getRootNode() === document ? doc : top.getRootNode();
   const over = () => { const is = root.elementFromPoint(x, y); return is && !has(top, is) && !has(is, top) ? is : null; };
@@ -3041,40 +3340,51 @@ if (what === "click") {
     while (p && !has(p, top) && !filled(p)) p = up(p);
     if (!p || has(p, top)) cover = null;
   }
-  if (cover) return { error: `Something lies over ${ref}, so the user could not click it either.`, page: one(inner(cover) || cover.tagName, 80) };
+  if (cover) return { error: `Something lies over ${ref}, so the user could not click it either.`, page: one(label(cover) || cover.tagName, 80) };
   let light = 1;
   for (let p = top; p; p = up(p)) light *= getComputedStyle(p).opacity;
   if (light < 0.1 && !field(el)) return { error: `${ref} is on the page but cannot be seen, so the user could not click it either.` };
-  begin(["submit", "image"].includes(el.type) ? el.form : null);
+  // A button may send what stands on the page, or throw it away. Not a tick, a field, or a place on this page.
+  const presses = !field(el) && el.localName !== "summary" && !(link && to.length > 1 && to[0] === "#" && byId(el, decoded(to.slice(1))));
+  const part = [el.closest("form, dialog, [role=dialog], [role=alertdialog]"), by === doc.body ? null : by].filter(Boolean), near = (at) => (at.form && at.form === el.form) || part.some((p) => within(at, p));
+  // A search that was typed is no letter, but for the button beside it.
+  const query = (at) => /\b(search|filter|find|query|q\b)|搜|查找|查询|筛选/i.test(`${at.type} ${own.called(at)}`);
+  if (presses && window.__herdrAnnotatorUnsent?.()) return { error: "The user is writing a note on this page. Wait until they are done, or ask them." };
+  if (presses && (work || own.work(query) || own.fields().some((at) => near(at) && own.asked(at)))) return { asks: named(el) };
   const how = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y };
+  // A tick that is set by click() counts as an event of the person elsewhere.
+  own.agentActs = true;
   try {
     for (const [name, Kind] of [["pointerdown", PointerEvent], ["mousedown", MouseEvent], ["pointerup", PointerEvent], ["mouseup", MouseEvent]]) el.dispatchEvent(new Kind(name, how));
     // As with a mouse in Safari, a button does not get the focus: the person's next Enter would press it again.
     if (!busy && field(el) && !["checkbox", "radio"].includes(el.type)) el.focus({ preventScroll: true });
     if (el.click) el.click(); else el.dispatchEvent(new MouseEvent("click", how));
-  } finally { giveBack(); }
+  } finally { own.agentActs = false; giveBack(); }
+  for (const at of ticks) own.give(at);
   return {};
 }
 
 if (what === "type") {
   if (el.readOnly) return { error: `${ref} can only be read.` };
-  if (own.persons(el)) return { error: `The user typed in ${ref}. Leave it as it is, or ask the user.` };
+  if (own.persons(host) || inside(host)) return theirs;
   const tell = (...names) => { for (const name of names) el.dispatchEvent(name === "input" ? new InputEvent(name, { bubbles: true, composed: true, inputType: "insertText", data: text }) : new Event(name, { bubbles: true, composed: true })); };
+  const stood = before(host), wrote = () => { own.give(host); mine.wrote.set(host, { text: own.text(host), before: stood }); };
+  own.last = null;
   if (el instanceof HTMLSelectElement) {
     const option = [...el.options].find((o) => o.text.trim() === text || o.value === text);
     if (!option) return { error: `${ref} has no option "${one(text, 60)}".` };
-    begin(null);
+    if (!begin()) return ended;
     el.value = option.value;
-    own.agents.set(el, el.value);
+    wrote();
     tell("input", "change");
     giveBack();
     return {};
   }
   if (!el.isContentEditable && !input(el) && !(el instanceof HTMLTextAreaElement) || ["checkbox", "radio", "button", "submit", "reset", "image"].includes(el.type)) return { error: `${ref} takes no text. Click it.` };
-  begin(null);
+  if (!begin()) return ended;
   try {
     if (el.isContentEditable) {
-      own.agentTypes = true;
+      own.agentActs = true;
       el.focus({ preventScroll: true });
       selection.selectAllChildren(el);
       // A page can send the cursor on as it comes.
@@ -3085,13 +3395,17 @@ if (what === "type") {
       // The field itself takes it, wherever the cursor is.
       const whole = input(el) ? text.replace(/\s*\n\s*/g, " ") : text;
       el.value = el.maxLength >= 0 ? whole.slice(0, el.maxLength) : whole;
-      own.agents.set(el, el.value);
+      wrote();
       tell("input", "change");
     }
-  } finally { own.agentTypes = false; giveBack(); }
-  own.agents.set(el, own.text(el));
-  const now = own.text(el);
-  return one(now, 1e6) === one(text, 1e6) ? {} : { error: `${ref} did not take the text as it is. What it holds now follows.`, page: secret(el) ? "" : one(now, 200) };
+  } finally { own.agentActs = false; giveBack(); }
+  wrote();
+  // A page may put it in order a moment later. What the person typed there since is theirs.
+  await new Promise((r) => setTimeout(r, 30));
+  if (own.last === host) return {};
+  if (own.last === null) wrote();
+  const now = el === host ? own.text(el) : inner(el);
+  return one(now, 1e6) === one(text, 1e6) ? {} : { error: `${ref} did not take the text as it is. What it holds now follows.`, page: own.secret(host) ? "" : one(now, 200) };
 }
 return { error: "Unknown command." };
 """#

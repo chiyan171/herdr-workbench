@@ -1300,7 +1300,7 @@ export function checkOverlayBackdropInvariants(repoRoot, swiftSrc = "", wvMainSr
     if (!bdBlock.includes("0o600") && !bdBlock.includes("posixPermissions")) {
       found.push({ file: relSwift, line: 1, rule: "LINT-OV-1", msg: "Write sensitive backdrop snapshots with 0600 permissions (and dataRoot 0700) before atomic rename inside /backdrop" });
     }
-    if (!bdBlock.includes(".png") || !swiftSrc.includes('hasSuffix(".png")')) {
+    if (!bdBlock.includes(".png") || !swiftSrc.includes('name.hasPrefix("backdrop-")')) {
       found.push({ file: relSwift, line: 1, rule: "LINT-OV-1", msg: "Default /backdrop to lossless PNG (0.000 RMSE, smaller than JPEG 0.82) and purge both .png and .jpg orphans" });
     }
     if (!swiftSrc.includes('"transitionSeq"') || !swiftSrc.includes('"panelFrameBackingPx"') || !swiftSrc.includes('"backingScale"')) {

@@ -88,6 +88,24 @@ private func run(_ ask: [String: Any], _ reply: @escaping (Any) -> Void) {
     NotificationCenter.default.post(name: hasKeys ? NSWindow.didBecomeKeyNotification : NSWindow.didResignKeyNotification, object: window)
     reply(["ok": true])
   case "choose": chosen = (ask["files"] as? [String] ?? []).map { URL(fileURLWithPath: $0) }; reply(["ok": true])
+  case "geometry":
+    window.contentView?.layoutSubtreeIfNeeded()
+    guard let card = views.compactMap({ $0 as? Card }).last, let root = window.contentView else { reply(["error": "no card"]); return }
+    let at = { (v: NSView) -> [Int] in let r = root.convert(v.bounds, from: v); return [r.minX, r.minY, r.width, r.height].map { Int($0.rounded()) } }
+    if ask["scroll"] as? Bool == true { card.buttons.last?.scrollToVisible(card.buttons.last!.bounds.insetBy(dx: 0, dy: -12)) }
+    reply(["root": at(root), "card": at(card), "buttons": card.buttons.map(at), "seen": card.buttons.allSatisfy { root.bounds.contains(root.convert($0.bounds, from: $0)) }])
+  case "colors":
+    // How many colours a part of a picture has, in the pixels of the page: over a field that is covered it is one.
+    guard let rep = (try? Data(contentsOf: URL(fileURLWithPath: ask["file"] as? String ?? ""))).flatMap(NSBitmapImageRep.init(data:)), let at = ask["at"] as? [Double], let page = web(window) else { reply(["error": "no picture"]); return }
+    let scale = Double(rep.pixelsWide) / page.bounds.width
+    var found: [String] = []
+    for x in Int(at[0] * scale)..<Int((at[0] + at[2]) * scale) {
+      for y in Int(at[1] * scale)..<Int((at[1] + at[3]) * scale) {
+        let color = rep.colorAt(x: x, y: y).map { "\($0.redComponent) \($0.greenComponent) \($0.blueComponent)" } ?? "none"
+        if !found.contains(color) { found.append(color) }
+      }
+    }
+    reply(["colors": found.count, "first": found.first ?? ""])
   case "shut": window.performClose(nil); reply(["ok": true])
   case "js":
     // For WebKit a script of the app is an act of the person.
@@ -114,6 +132,7 @@ private func answerChooser() {
   put(NSOpenPanel.self, "URLs", urls)
   let key: @convention(block) (NSWindow) -> Bool = { $0 is WebHostPanel && hasKeys && !$0.styleMask.contains(.titled) }
   put(NSWindow.self, "isKeyWindow", key)
+  put(WebHostPanel.self, "canBecomeKeyWindow", { _ in false } as @convention(block) (NSWindow) -> Bool)
   put(NSApplication.self, "activateIgnoringOtherApps:", still)
 }
 
