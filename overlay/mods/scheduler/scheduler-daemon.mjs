@@ -222,6 +222,15 @@ function processStart(pid) {
   return r.error ? NaN : Date.parse(win ? r.stdout.trim() : `${r.stdout.trim()} UTC`) || 0;
 }
 
+/** A live terminal, if the agent is still in it. A restart of the core, or a crash, can leave a shell there: it would run the prompt. */
+function agentTerminal(addr, bin) {
+  try {
+    const term = JSON.parse(spawnSync("hc", ["get", addr, "--json"], { encoding: "utf8", env: CHILD_ENV, timeout: 4000 }).stdout);
+    // A shell says no status. Not every agent does, but one the terminal was started with can't have become a shell.
+    return term.state === "live" && (term.status || path.basename(term.argv?.[0] ?? "").replace(/\.exe$/i, "") === bin) ? term : null;
+  } catch { return null; }
+}
+
 /** Signals the process group a command leads. False when nothing of it is left. */
 function signalGroup(proc, sig) {
   if (!(proc.pid > 1)) return false; // to kill(), 0 and -1 mean many programs
@@ -491,21 +500,25 @@ export async function createSchedulerDaemon({
             durationMs: 0,
           };
         } else {
-          let alive = false;
-          if (addr) {
-            const g = spawnSync("hc", ["get", addr, "--json"], { encoding: "utf8", env: CHILD_ENV, timeout: 4000 });
-            if (g.status === 0) {
-              try { alive = JSON.parse(g.stdout)?.state === "live"; } catch {}
-            }
-          }
-          if (!alive) {
+          const bin = job.agent === "antigravity" ? "agy" : job.agent;
+          let term = addr ? agentTerminal(addr, bin) : null;
+          if (!term) {
             const safeName = `sched-${job.id.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "task"}`;
-            const st = spawnSync("hc", ["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", job.cwd || HOME, "--name", safeName, "--", job.agent === "antigravity" ? "agy" : job.agent], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
+            let st;
+            for (const name of [["--name", safeName], []]) { // a shell left in the old terminal still has the name
+              st = spawnSync("hc", ["run", "--bg", "--json", "--no-parent", "--no-notify", "--cwd", job.cwd || HOME, ...name, "--", bin], { encoding: "utf8", env: CHILD_ENV, timeout: 8000 });
+              if (!`${st.stdout}${st.stderr}`.includes("name_taken")) break;
+            }
+            addr = null;
             if (st.status === 0) {
               try { const o = JSON.parse(st.stdout); addr = o?.address || o?.id || st.stdout.trim(); } catch { addr = st.stdout.trim(); }
               const liveJob = jobs.find((j) => j.id === jobId);
               if (liveJob) liveJob.liveTerminal = addr || null;
-              if (addr) await new Promise((r) => setTimeout(r, 1500));
+              // Up to 10 s for it to be ready. One that never says so gets the prompt then.
+              for (let i = 0; addr && !runState.cut && (i < 3 || (term && !term.status && i < 20)); i++) {
+                await new Promise((r) => setTimeout(r, 500));
+                term = agentTerminal(addr, bin);
+              }
             }
           }
           if (!addr) {
@@ -513,7 +526,13 @@ export async function createSchedulerDaemon({
           } else if (readActiveRestartLock(dataRoot, addr, Date.now())) {
             res = { code: 1, stdout: "", stderr: `Skipped live-terminal send: ${addr} entered restart`, timedOut: false, durationMs: 0 };
           } else {
-            res = await runCommand("hc", ["send", "--", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 15000 });
+            // The agent may have quit since that look. With --if, hc looks again as it types.
+            for (const guard of term?.status ? [["--if", "idle"], ["--if", "working"]] : term ? [[]] : []) {
+              res = await runCommand("hc", ["send", ...guard, "--", addr, job.prompt], { cwd: job.cwd || HOME, timeoutMs: 15000 });
+              if (!`${res.stdout}${res.stderr}`.includes("status_mismatch")) break;
+              res = null;
+            }
+            res ??= { code: 1, stdout: "", stderr: `没有发送。终端 ${addr} 里的 Agent 已退出或在等确认，请先看它`, timedOut: false, durationMs: 0 };
           }
         }
       } else {

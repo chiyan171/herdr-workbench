@@ -13,15 +13,28 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "sched-home-"));
 process.env.HOME = process.env.USERPROFILE = HOME;
 after(() => fs.rmSync(HOME, { recursive: true, force: true }));
 // Stands in for `hc`, with a file per terminal that says what `hc get` says. Like the real one it takes a text that begins
-// with "-" for an option unless "--" comes first. What is typed goes into <terminal>.typed.
+// with "-" for an option unless "--" comes first, types with --if only at that status, and gives no name twice.
+// What is typed goes into <terminal>.typed. <terminal>.now is what the terminal turns into right after a look at it.
 const HC = path.join(HOME, "hc");
 fs.mkdirSync(path.join(HOME, "bin"));
 fs.mkdirSync(HC);
 fs.writeFileSync(path.join(HOME, "bin/hc"), `#!/bin/sh
 cd '${HC}'; cmd=$1; shift
 case $cmd in
-get) cat "$1" ;;
+get) cat "$1" || exit 1; [ ! -e "$1.now" ] || mv "$1.now" "$1" ;;
+run)
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do [ "$1" = --name ] && name=$2; shift; done
+  [ -e "name-$name" ] && { echo '{"error":{"kind":"name_taken"}}' >&2; exit 1; }
+  new=n$(( $(ls | grep -c '^n[0-9]*$') + 1 ))
+  echo "{\\"state\\":\\"live\\",\\"argv\\":[\\"$2\\"],\\"reported\\":false,\\"status\\":null}" > $new
+  (sleep 2.5; echo "{\\"state\\":\\"live\\",\\"argv\\":[\\"$2\\"],\\"reported\\":true,\\"status\\":{\\"state\\":\\"idle\\"}}" > $new) >/dev/null 2>&1 &
+  echo "{\\"address\\":\\"$new\\"}" ;;
 send)
+  if [ "$1" = --if ]; then
+    [ "$3" = -- ] && at=$4 || at=$3
+    grep -q "\\"state\\":\\"$2\\"}" "$at" || { echo '{"error":{"kind":"status_mismatch"}}' >&2; exit 10; }
+    shift 2
+  fi
   [ "$1" = -- ] && shift || case "$2" in -*) echo "unexpected argument '$2' found" >&2; exit 2 ;; esac
   printf '%s\\n' "$2" >> "$1.typed" ;;
 esac
@@ -359,4 +372,38 @@ test("SR10: a prompt for a live terminal may begin with a dash", { skip: NO_SH }
   const res = await b.req("/jobs/run", { id, wait: true });
   assert.equal(res.status, "ok", res.record.summary);
   assert.equal(typed("t1"), "- check the PR\n--force it\n");
+});
+
+test("SR11: a prompt goes to an agent only, never into a shell that has taken its place", { skip: NO_SH }, async (t) => {
+  const b = box(t);
+  await b.open();
+  const SHELL = { state: "live", argv: ["/bin/zsh", "-l"], pid: 8, foreground: { name: "zsh", argv: ["/bin/zsh", "-l"], pid: 8 }, reported: false, status: null };
+  const at = (state) => ({ ...AGENT, status: { app: "claude-code", state } });
+  const run = async (addr, term, more) => {
+    terminal(addr, term);
+    const { id } = await live(b, `for ${addr}`, { liveTerminal: addr, ...more });
+    const res = await b.req("/jobs/run", { id, wait: true });
+    return { ...res, summary: res.record.summary, addr: res.job.liveTerminal };
+  };
+
+  // The core was restarted and opened a shell where the agent was, under the same address and name.
+  fs.writeFileSync(path.join(HC, "name-sched-shell"), "");
+  let res = await run("t2", SHELL, { id: "shell" });
+  assert.equal(typed("t2"), "", "the shell gets nothing");
+  assert.deepEqual([res.status, res.addr], ["ok", "n1"], res.summary);
+  assert.equal(typed("n1"), "for t2\n", "a new agent gets it, once it is ready");
+
+  // The agent quits between the look and the typing.
+  fs.writeFileSync(path.join(HC, "t3.now"), JSON.stringify(SHELL));
+  res = await run("t3", at("idle"));
+  assert.equal(typed("t3"), "");
+  assert.deepEqual([res.status, res.summary], ["error", "没有发送。终端 t3 里的 Agent 已退出或在等确认，请先看它"]);
+
+  res = await run("t4", at("blocked"));
+  assert.deepEqual([typed("t4"), res.status, res.addr], ["", "error", "t4"], "one that waits for an answer keeps its question");
+  assert.equal((await run("t5", at("working"))).status, "ok");
+  assert.equal(typed("t5"), "for t5\n");
+  // An agent that never says how it is works as before, as long as it is the terminal's own program.
+  res = await run("t6", { state: "live", argv: ["opencode"], reported: false, status: null }, { agent: "opencode" });
+  assert.deepEqual([typed("t6"), res.status, res.addr], ["for t6\n", "ok", "t6"]);
 });
