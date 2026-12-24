@@ -24,7 +24,7 @@ Preconditions: a fresh `up`, then `mkdir -p $D/lib && printf 'answer a\nanswer b
 - **Find.** `node $V key cmd-shift-f`, `node $V see "Type to search"`, `node $V type answer`, `node $V see "3 results in 2 files" 15`, `node $V shot search-results`.
 - **Open a result.** `node $V key down` twice with `node $V see "3 results"` after each, then `node $V key enter`. `node $V see "x.txt x"` shows the new tab.
 - **Close and reopen.** `node $V key cmd-shift-f`, `node $V gone "3 results"`, `node $V key cmd-shift-f`, `node $V see "3 results" 10`.
-- **From a terminal, or with the dock open.** On a fresh `up`, `node $V key cmd-shift-f`, `node $V see "Type to search"`. Known defect: the panel is hidden again at once, so `see` fails. The command palette does the same.
+- **From a terminal, or with the dock open.** On a fresh `up`, `node $V key cmd-shift-f`, `node $V see "Type to search"`: it opens in the right dock and takes the keyboard. Again: Files. The command palette opens it too. A probe between the key and the typing takes the keyboard away.
 - **Replace all, then undo.** **Not driven yet**: open the replace row with the arrow left of the field, type the new text, click the replace-all button and confirm. Check `cat $D/lib/x.txt`, then undo from the panel.
 - **Filters.** **Not driven yet**: the `Aa`, `ab` and `.*` buttons, and the `...` menu.
 

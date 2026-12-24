@@ -23,12 +23,12 @@ W.Text = class {
 const head = "const W = globalThis.__searchReplace, no = () => null, el = W.el;";
 const herdr = `${head}
   export const exec = (...a) => W.exec(...a), readTextFile = (...a) => W.read(...a), writeTextFile = (...a) => W.write(...a), notify = (n) => { W.said.push(n); };
-  export const home = () => W.tmp, appHome = () => W.tmp + "/app", window = () => ({ platform: "macos" }), shared = no, setShared = no, props = () => W.props;
-  export const spaces = () => [], panes = spaces, terminals = spaces, keys = spaces, focused = no, checking = () => false, layout = () => ({}), settings = layout;
-  export const theme = () => new Proxy({}, { get: () => "#808080" }), run = no, openOverlay = no, closeOverlay = no, nextCommand = () => new Promise(() => {});`;
+  export const home = () => W.tmp, appHome = () => W.tmp + "/app", window = () => ({ platform: "macos" }), shared = (k) => W.app?.shared[k] ?? null, setShared = (k, v) => { if (W.app) W.app.shared[k] = v; }, props = () => W.props;
+  export const spaces = () => W.app?.spaces ?? [], panes = () => W.app?.panes ?? [], terminals = () => [], keys = terminals, focused = () => W.app?.focused() ?? null, checking = () => false, layout = () => W.app?.layout ?? {}, settings = () => ({ zoom: 1 });
+  export const theme = () => new Proxy({}, { get: () => "#808080" }), run = (...a) => W.app?.run(...a), openOverlay = no, closeOverlay = no, layoutOptions = () => ({}), nextCommand = () => W.app?.next() ?? new Promise(() => {}), hc = no;`;
 const kit = `${head}
   export class View {}
-  export { el as div, el as svg, el as image, el as v_flex, el as h_flex, el as v_virtual_list, el as Input, el as Scrollbar, el as VirtualListScrollHandle, el as ScrollHandle };
+  export { el as div, el as svg, el as image, el as v_flex, el as h_flex, el as v_virtual_list, el as Input, el as Scrollbar, el as VirtualListScrollHandle, el as ScrollHandle, el as Button };
   export const InputState = W.Text;`;
 const url = (code) => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 registerHooks({ resolve: (spec, ctx, next) => (spec === "herdr" ? url(herdr) : spec === "gpui-kit" || spec === "gpui-base" ? url(kit) : next(spec, ctx)) });
@@ -38,6 +38,7 @@ const mods = "../overlay/mods";
 const ops = await import(`${mods}/project-search/ops.js`);
 const search = await import(`${mods}/project-search/search.js`);
 const { default: ProjectSearch } = await import(`${mods}/project-search/main.js`);
+const { default: Tabs } = await import(`${mods}/tabs-names/main.js`);
 const { runSearch } = await import(`${mods}/project-search/search-files.mjs`);
 const goTo = await import(`${mods}/go-to-file/ops.js`);
 const match = await import(`${mods}/go-to-file/match.js`);
@@ -294,3 +295,83 @@ for (const lister of [...Object.keys(listers), "node"]) {
     }
   });
 }
+
+// The app's own layout, with the real tab bar, which owns the right dock, and the real copy of
+// Search that takes its commands. A command runs to its end, then the tab bar draws.
+const LAYOUT = new URL("../overlay/layouts/herdr-powertools.json", import.meta.url);
+function appWith(tabs, active) {
+  const find = (node, id) => (node?.id === id ? node : (node?.children ?? []).map((c) => find(c, id)).find(Boolean));
+  const app = W.app = { shared: {}, waiting: {}, queue: [], ran: 0, layout: JSON.parse(fs.readFileSync(LAYOUT, "utf8")) };
+  app.panes = tabs.map(([tab, mod]) => ({ pane: `p-${tab}`, tab, mod, terminal: mod ? null : `t-${tab}`, cwd: "/w" }));
+  app.spaces = [{ id: "s1", name: "s", active: true, machine: null, folder: "/w", tabs: tabs.map(([id]) => ({ id, name: id, active: id === active })) }];
+  app.tab = () => app.spaces[0].tabs.find((t) => t.active).id;
+  app.focused = () => ({ space: "s1", tab: app.tab(), pane: `p-${app.tab()}`, cwd: "/w" });
+  app.run = (name, args) => { app.queue.push([name, args]); };
+  app.next = () => new Promise((resolve) => { app.waiting[app.mod] = resolve; });
+  const cx = { notify() {}, focus_handle: () => W.el, listener: (f) => f, spawn: (f) => { f(cx); }, sleep: (ms) => new Promise((r) => setTimeout(r, ms ? 5 : 0)), timer: { after() {}, every() {} } };
+  const start = (mod, view, props) => { app.mod = mod; W.props = props; view.init(props, cx); return view; };
+  const bar = start("tabs-names", new Tabs(), {});
+  start("project-search", new ProjectSearch(), find(app.layout, "search-keys").content.props);
+  app.dock = () => { const panel = find(app.layout, "panel"); return panel.hidden ? null : find(panel, "panel-body").active; };
+  app.wide = () => { const panel = find(app.layout, "wide-files-panel"); return panel.hidden ? null : find(panel, "wide-files-body").active; };
+  app.act = async (name) => {
+    app.run(name);
+    for (let quiet = 0; quiet < 3; quiet++) {
+      bar.render(cx);
+      while (app.queue.length) {
+        quiet = 0;
+        assert.ok(++app.ran < 200, "the commands go round in circles");
+        const [cmd, args] = app.queue.shift();
+        if (cmd === "layout.select") find(app.layout, args.stack).active = args.child;
+        else if (cmd === "layout.show" || cmd === "layout.hide") find(app.layout, args.id).hidden = cmd === "layout.hide";
+        else if (cmd === "tab.select") for (const t of app.spaces[0].tabs) t.active = t.id === args.id;
+        else { const [mod, command] = cmd.split("."); app.mod = mod; app.waiting[mod]?.(command); }
+        await cx.sleep(1);
+        bar.render(cx);
+      }
+      await cx.sleep(1);
+    }
+    return app.dock();
+  };
+  return app;
+}
+for (const command of ["project-search.toggle", "project-search.open"]) {
+  test(`SD1: ${command} shows Search in the right dock and it stays`, async () => {
+    let app = appWith([["term", null]], "term");
+    try {
+      assert.equal(app.dock(), null);
+      assert.equal(await app.act(command), "search", "with the dock closed");
+      assert.ok(app.shared["project-search.ask"], "it takes the keyboard");
+
+      app = appWith([["term", null]], "term");
+      assert.equal(await app.act("tabs-names.toggle-files"), "files");
+      assert.equal(await app.act(command), "search", "with Files in the dock");
+      assert.equal(await app.act("tabs-names.toggle-dock"), null);
+      assert.equal(await app.act("tabs-names.toggle-dock"), "search", "hidden and shown again, the dock still has it");
+      assert.equal(await app.act("tabs-names.toggle-git"), "changes");
+      assert.equal(await app.act(command), "search", "with Git in the dock");
+      assert.equal(await app.act("tabs-names.toggle-files"), null, "the Files button closes the panel that Search shares with it");
+    } finally { W.app = null; }
+  });
+}
+test("SD2: the key goes back to Files, and Search leaves a wide tab that covers the dock", async () => {
+  let app = appWith([["term", null]], "term");
+  try {
+    await app.act("project-search.toggle");
+    assert.equal(await app.act("project-search.toggle"), "files");
+    assert.equal(await app.act("project-search.toggle"), "search");
+
+    app = appWith([["term", null], ["git", "git-panel"]], "git");
+    assert.equal(await app.act("project-search.toggle"), "search");
+    assert.equal(app.tab(), "term");
+
+    app = appWith([["git", "git-panel"]], "git");
+    await app.act("project-search.open");
+
+    // The wide Files tab has a Search of its own.
+    app = appWith([["term", null], ["files", "file-editor"]], "files");
+    app.shared["file-editor.wideTree"] = { s1: true };
+    assert.deepEqual([await app.act("project-search.toggle"), app.wide(), app.tab()], [null, "wide-search", "files"]);
+    assert.deepEqual([await app.act("project-search.toggle"), app.wide(), app.tab()], [null, "wide-files", "files"]);
+  } finally { W.app = null; }
+});

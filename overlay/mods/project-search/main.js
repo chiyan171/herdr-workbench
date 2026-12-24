@@ -242,11 +242,17 @@ export default class ProjectSearch extends View {
     if (target?.panel === "wide-files-panel") {
       const spId = focused()?.space || spaces().find((s) => s.active)?.id;
       if (spId) setShared("file-editor.wideTree", { ...(shared("file-editor.wideTree") ?? {}), [spId]: true });
-    }
-    if (target?.stack && target.child) run("layout.select", { stack: target.stack, child: target.child });
-    if (target?.panel) run("layout.show", { id: target.panel });
+      run("layout.select", { stack: target.stack, child: target.child });
+      run("layout.show", { id: target.panel });
+    } else run("tabs-names.show-search");
     const a = shared(ASK);
     if (!a || Date.now() - (a.at ?? 0) > FRESH) setShared(ASK, { at: Date.now() });
+  }
+
+  // The right dock is the tab bar's (`tabs-names`): moved behind its back, it puts back what it remembers.
+  showFiles(back) {
+    if (back?.stack === "wide-files-body") run("layout.select", { stack: back.stack, child: back.child });
+    else run("tabs-names.show-files");
   }
 
   toggle(show, cx) {
@@ -259,10 +265,7 @@ export default class ProjectSearch extends View {
       if (a && Date.now() - a.at < FRESH) setShared(ASK, a);
       return this.summon(target);
     }
-    const back = findBlock(stack, target.child)?.content?.props?.back;
-    if (back?.stack && back.child) run("layout.select", { stack: back.stack, child: back.child });
-    else if (stack.children?.some(child => child.id === "files")) run("layout.select", { stack: target.stack, child: "files" });
-    else if (target.panel) run("layout.hide", { id: target.panel });
+    this.showFiles(findBlock(stack, target.child)?.content?.props?.back);
     const id = focused()?.pane, pane = panes().find(p => p.pane === id);
     if (pane) {
       run("pane.focus", { pane: id });
@@ -1000,7 +1003,7 @@ export default class ProjectSearch extends View {
             .tooltip("文件树视图")
             .on_click(() => {
               setShared("file-explorer.switchMode", { mode: "tree", at: Date.now() });
-              run("layout.select", { stack: this.back?.stack ?? "panel-body", child: this.back?.child ?? "files" });
+              this.showFiles(this.back);
             })
             .child("Files"))
           .child(h_flex().id("ps-mode-docs").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)
@@ -1008,7 +1011,7 @@ export default class ProjectSearch extends View {
             .tooltip("文档归类与搜索")
             .on_click(() => {
               setShared("file-explorer.switchMode", { mode: "docs", at: Date.now() });
-              run("layout.select", { stack: this.back?.stack ?? "panel-body", child: this.back?.child ?? "files" });
+              this.showFiles(this.back);
             })
             .child("Docs"))
           .child(h_flex().id("ps-mode-search").h(22).px(7).items_center().rounded(5).cursor_pointer().text_size(12)

@@ -132,6 +132,11 @@ export default class Tabs extends View {
               this.openToolTab("browser", command === "open-browser-tab" ? "open" : "toggle", cx);
             } else if (command === "dock-git" || command === "dock-sessions" || command === "dock-prompts" || command === "dock-scheduler" || command === "dock-browser") {
               this.dockToolToSidebar(command.slice(5), cx);
+            } else if (command === "show-search") {
+              const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
+              if (shownPanel(panel, body) !== "search") this.togglePanel("search", cx, true);
+            } else if (command === "show-files") {
+              this.openDockPanel("files", cx);
             } else if (command === "dock-files") {
               this.dockToolToSidebar("editor", cx);
             } else if (command === "open-files-wide") {
@@ -427,8 +432,9 @@ export default class Tabs extends View {
   }
 
   // names: the toolbar and the Git shortcut use the same panel switch. Search opens
-  // through `project-search`, which takes the keyboard; Git is the Changes slot's `git-panel`.
-  togglePanel(id, cx) {
+  // through `project-search`, which takes the keyboard (`asked`: it is the one asking); Git is
+  // the Changes slot's `git-panel`.
+  togglePanel(id, cx, asked = false) {
     const root = layout(), panel = findNode(root, "panel"), body = findNode(panel, "panel-body");
     if (!body) return;
     if (id === "git") {
@@ -470,7 +476,7 @@ export default class Tabs extends View {
       this._dockingUntil = Date.now() + 800;
       if (dec.backTabId) run("tab.select", { id: dec.backTabId });
       this.openDockPanel(dec.panelId, cx);
-      if (dec.panelId === "search") run("project-search.open");
+      if (dec.panelId === "search" && !asked) run("project-search.open");
     } else if (dec.action === "focus") {
       const pane = (panesByTab.get(dec.tabId) ?? [])[0];
       if (pane) run("pane.focus", { pane: pane.pane });
@@ -478,7 +484,7 @@ export default class Tabs extends View {
       this.closeDockPanel(slot, cx);
     } else if (dec.action === "search") {
       this.openDockPanel("search", cx);
-      run("project-search.open");
+      if (!asked) run("project-search.open");
     } else if (dec.action === "show-panel") {
       this.openDockPanel(dec.panelId, cx);
     }
