@@ -21,7 +21,6 @@ import {
   buildPureGitCheckoutSpec,
   makeBoundary,
   parseGitDiffWorkOutput,
-  parseGitHubRepoFromRemotes,
   parseGitSnapshotOutput,
   stripLocalProxyEnv,
 } from "../overlay/mods/git-panel/remote-batch.js";
@@ -214,22 +213,8 @@ test("RG5: git-diff 1-RTT work-list script returns exact staged/unstaged/untrack
   }
 });
 
-// RG6-RG7: Hub GitHub URL parsing, pure-Git PR/MR checkout refspecs, and local proxy stripping
-test("RG6-RG7: hub remote parsing, pure-Git PR/MR checkout specs, and remote proxy stripping", () => {
-  const remV = [
-    "upstream\thttps://github.com/org/parent.git (fetch)",
-    "origin\tgit@github.com:myorg/myrepo.git (fetch)",
-    "origin\tgit@github.com:myorg/myrepo.git (push)",
-  ].join("\n");
-  const parsed = parseGitHubRepoFromRemotes(remV);
-  assert.deepEqual(parsed, {
-    remoteName: "origin",
-    host: "github.com",
-    ownerRepo: "myorg/myrepo",
-    full: "myorg/myrepo",
-    url: "https://github.com/myorg/myrepo",
-  });
-
+// RG6-RG7: Pure-Git PR/MR checkout refspecs, and local proxy stripping
+test("RG6-RG7: pure-Git PR/MR checkout specs, and remote proxy stripping", () => {
   assert.deepEqual(buildPureGitCheckoutSpec("github", 42, "origin"), {
     remote: "origin",
     refspec: "refs/pull/42/head:refs/heads/pr-42",

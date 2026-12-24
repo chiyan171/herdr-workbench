@@ -229,7 +229,6 @@ export default class GitPanel extends View {
     this.standalone = Boolean(p?.standalone);
     this.pin = (!this.standalone && typeof p?.root === "string") ? { cwd: p.root, on: p.on ?? null } : null;
     this.initialTarget = (typeof p?.root === "string" && p.root) ? { cwd: p.root, on: p.on ?? null } : null;
-    this.remoteVText = "";
     this.ownTab = null;
     this.pending = {};
     this.handle = cx.focus_handle();
@@ -639,7 +638,6 @@ export default class GitPanel extends View {
           snapRemoteSig = snap.remoteSig || "";
           snapShallowSig = snap.shallowSig || "";
           snapSampledTips = Array.isArray(snap.sampledTips) ? snap.sampledTips : null;
-          this.remoteVText = snap.remotes.remoteVText || "";
           // Confirm repo identity before reusing (on, root) history window across subdirectories of the same repo!
           if (!this.root && rootHint && snap.at.root === rootHint.root) {
             hydrateRepoSnap(this, rootHint);
@@ -1016,8 +1014,8 @@ export default class GitPanel extends View {
     this.hubBusy = true; this.hubAt = Date.now();
     cx.spawn(async (cx) => {
       try {
-        const repo = this.hubRoot === root && this.hub?.repo ? this.hub.repo : await hub.repo(root, on, this.remoteVText);
-        const data = repo ? await hub.read(root, on, repo.localRepo ?? null) : {};
+        const repo = this.hubRoot === root && this.hub?.repo ? this.hub.repo : await hub.repo(root, on);
+        const data = repo ? await hub.read(root, on, repo.spec) : {};
         if (this.root === root) { this.hub = { repo, ...data }; this.hubRoot = root; cx.notify(); }
       } catch { /* no marks */ }
       this.hubBusy = false;

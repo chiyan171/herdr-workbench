@@ -33,6 +33,7 @@ const seen = execFileSync("ps", ["-axww", "-o", "args="], { encoding: "utf8" }).
 fs.appendFileSync(${JSON.stringify(at("calls"))}, JSON.stringify({ token: GH_TOKEN ?? GH_ENTERPRISE_TOKEN ?? GITLAB_TOKEN ?? null, host: GH_HOST ?? GITLAB_HOST ?? null, proxy: HTTPS_PROXY ?? null, args, seen }) + "\\n");
 const said = args.join(" "), pr = { number: 7, title: "T", state: "OPEN", updatedAt: "2026-01-01T00:00:00Z", headRefOid: "a", url: "https://x.test/7" };
 console.log(said.includes("graphql") ? JSON.stringify({ data: { viewer: { login: "me" }, rateLimit: { remaining: 9, resetAt: "" }, repository: { isPrivate: true, pullRequest: { ...pr, comments: { nodes: [] }, reviews: { nodes: [] }, commits: { nodes: [] } } } } })
+  : said.startsWith("repo view") ? JSON.stringify({ nameWithOwner: "acme/app", url: "https://github.com/acme/app" })
   : said.includes("list") ? JSON.stringify([pr]) : said.includes("--jq") ? "me" : JSON.stringify({ username: "me", login: "me" }));
 `);
 // A machine: it runs what follows \`--\` here, and keeps what everybody there could read.
@@ -58,7 +59,7 @@ W.exec = async (cmd, args, opts = {}) => {
 const herdr = `const W = globalThis.__account;
   export const exec = (...a) => W.exec(...a), home = () => W.home, appHome = () => W.app, window = () => ({ platform: W.platform }), shared = () => null, setShared = () => {};`;
 registerHooks({ resolve: (spec, ctx, next) => (spec === "herdr" ? { url: `data:text/javascript,${encodeURIComponent(herdr)}`, shortCircuit: true } : next(spec, ctx)) });
-const cli = await import("../overlay/mods/git-panel/forge-cli.js");
+const cli = await import("../overlay/mods/git-panel/forge-cli.js"), hub = await import("../overlay/mods/git-panel/hub.js");
 const lines = (f) => (fs.existsSync(at(f)) ? fs.readFileSync(at(f), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
 const left = () => fs.readdirSync(path.join(APP, "data/git-panel")).filter((f) => /^(env|curl|sync-job)-/.test(f));
 const realFetch = globalThis.fetch;
@@ -209,6 +210,33 @@ test("FA6: … and in the panel, over https, over gh, and in what it remembers",
   assert.deepEqual(left(), []);
 });
 
+test("FA6b: the marks beside the branches, and the log of a failed run, are read as the account of the repository", { skip: NO_SH }, async () => {
+  const look = async (cwd, on) => {
+    fs.rmSync(at("calls"), { force: true });
+    const { spec } = await hub.repo(cwd, on), marks = await hub.read(cwd, on, spec);
+    assert.equal(marks.prs.length, 1);
+    await hub.failedJobs({ id: 5 }, cwd, on, "github.com/acme/app");
+    assert.match(await hub.failedLog("9", cwd, on, "github.com/acme/app"), /me/);
+    const calls = lines("calls");
+    assert.deepEqual(calls.flatMap((c) => c.seen), []);
+    return { calls, tokens: [...new Set(calls.map((c) => c.token))] };
+  };
+  const mine = at("acme-app");
+  fs.mkdirSync(mine);
+  assert.deepEqual((await look(mine)).tokens, [null], "without an account gh answers with its own login");
+  await cli.saveForgeConfig(two({ "github.com/acme": "work" }));
+  assert.deepEqual((await look(mine)).tokens, [TOK.work]);
+  // A machine is not given the token: this computer asks, and says of which repository.
+  const { calls, tokens } = await look(mine, "box");
+  assert.deepEqual(tokens, [TOK.work]);
+  assert.ok(calls.every((c) => c.args.includes("--repo")));
+  assert.deepEqual(lines("there"), []);
+  // An account of another server is not asked, and the machine answers itself.
+  await cli.saveForgeConfig({ github: { activeProfileId: "ghes", profiles: [{ ...work, id: "ghes", host: "ghes.test" }] } });
+  assert.deepEqual((await look(mine, "box")).tokens, [null]);
+  assert.deepEqual(left(), []);
+});
+
 test("FA7: the account of a call that is not saved yet, and one on an SSH machine, stay out of the arguments too", { skip: NO_SH }, async () => {
   const tried = await cli.testForgeConnection("github", { ...work, proxy: "http://127.0.0.1:9" }, { cwd: HOME });
   assert.equal(tried.ok, true, tried.detail);
@@ -250,7 +278,9 @@ test("FA8: on Windows no shell sees the account", async () => {
     await cli.listItems("github", { cwd: "C:\\code\\app", repo: "acme/app" });
     const call = W.ran.find((r) => r[1]?.endsWith("env-run.mjs"));
     assert.deepEqual(call.slice(3, 6), [call[3], "pr", "list"]);
-    assert.ok(jobs[0].env.includes(`GH_TOKEN=${TOK.work}`), JSON.stringify(jobs));
+    await hub.read("C:\\code\\app", null, "github.com/acme/app");
+    assert.equal(jobs.length, 4);
+    assert.ok(jobs.every((j) => j.env.includes(`GH_TOKEN=${TOK.work}`)), JSON.stringify(jobs));
     assert.doesNotMatch(JSON.stringify(W.ran), /tok-|chmod/);
     assert.deepEqual(left(), []);
   } finally { W.home = HOME; }
