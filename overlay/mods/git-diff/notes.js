@@ -5,6 +5,8 @@
 //   or zero-Enter paste into the Agent input (`terminal.paste`) or copy to clipboard.
 // - Other mods open it with a text of their own for an Agent: { ask: { title, detail, prompt, picture? }, root, on }.
 //   The person adds a line and picks the Agent. `picture` is a file here that `prompt` names.
+// - A line of a pull request ({ pull: { places, range, file } }) can have a comment for the pull request too: a draft, which
+//   git-panel/pr-review.js sends. The person picks which of the two it is.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import { appHome, closeOverlay, exec, home, keys, notify, panes, run, setShared, shared, spaces, terminals, theme, window as app } from "herdr";
@@ -50,9 +52,9 @@ export default class ReviewNotes {
       this.field = this.input;
       bindEscape("git-diff", keys(), cx);
       openKept(this, ASK_DRAFTS, cx, (text) => this.input.set_value(text));
-    } else if (this.info.choices?.length) {
-      this.anchor = this.info.choices[this.info.choices.length - 1];
-      this.input = TextareaState.new({ placeholder: "输入针对该行的评审批注（Cmd+Enter 保存）…" });
+    } else if (this.info.choices?.length || this.info.pull?.places.length) {
+      this.choose(this.info.pull?.places.length ? "pull" : "agent");
+      this.input = TextareaState.new({ placeholder: this.info.pull ? "写下对这一行的意见（Cmd+Enter 保存）…" : "输入针对该行的评审批注（Cmd+Enter 保存）…" });
       this.input.on("change", (_e, cx) => cx.notify());
       this.input.on("submit", (e, cx) => { if (e.secondary) this.save(cx, false); });
       this.input.focus();
@@ -68,6 +70,21 @@ export default class ReviewNotes {
   close() {
     if (this.unsaved()) keepDraft(this.info.ask ? ASK_DRAFTS : DRAFTS, this.input.value());
     this.input?.release?.();
+  }
+
+  // Who the text is for: the pull request ("pull") or an "agent".
+  choose(to) {
+    this.to = to;
+    this.over = 0; // how many lines over the one clicked the comment is about, too
+    this.anchor = (to === "pull" ? this.info.pull.places : this.info.choices).at(-1);
+  }
+
+  saveDraft() {
+    const { range, file } = this.info.pull, { over, ...line } = this.anchor, state = read(this.info.key);
+    const draft = { id: Date.now().toString(36) + Math.random().toString(36).slice(2), body: this.input.value().trim(), ...review.draftAt(range, file, line, over[this.over - 1]) };
+    setShared(this.info.key, { ...state, drafts: [...(state.drafts ?? []), draft] });
+    this.saved = draft.body;
+    closeOverlay(this.id);
   }
 
   // leave-guard.js asks these before the note goes.
@@ -105,7 +122,7 @@ export default class ReviewNotes {
     if (!pending.length) return;
     const kind = this.info.source?.kind;
     // A commit, a comparison and a stash never change.
-    if (kind !== "branch" && kind !== "work") {
+    if (kind !== "branch" && kind !== "pr" && kind !== "work") {
       for (const n of pending) this.checked.set(n.id, { line: n.anchor?.line ?? 1 });
       return;
     }
@@ -121,6 +138,7 @@ export default class ReviewNotes {
   save(cx, sendNow = false) {
     const i = this.info, body = this.input.value().trim();
     if (!body) return;
+    if (this.to === "pull") { this.saveDraft(); return; }
     const state = read(i.key);
     const note = {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2),
@@ -349,6 +367,31 @@ export default class ReviewNotes {
     if (this.input) {
       const a = this.anchor;
       const hasBody = Boolean(this.input.value().trim());
+      if (i.pull) {
+        const name = `${i.source.provider === "gitlab" ? "MR !" : "PR #"}${i.source.number}`, places = i.pull.places, mine = this.to === "pull", first = a.over?.[this.over - 1];
+        const to = (id, label, can) => button("to-" + id, (this.to === id ? "✓ " : "") + label, t, (_e, cx) => { this.choose(id); this.input.focus(); cx.notify(); }, can);
+        panel.child(h_flex().flex_none().gap(6).items_center()
+          .child(to("pull", `评论 ${name}`, places.length > 0)).child(to("agent", "批注给 Agent", Boolean(i.choices?.length)))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(mine ? `先存为草稿，提交评审时才发到 ${i.source.repo}` : `只留在本机，不会发到 ${name}`)));
+        if (mine) {
+          const range = first ? `L${first.line}–L${a.line}` : `L${a.line}`;
+          return panel
+            .child(h_flex().flex_none().gap(6).items_center().child(div().flex_1().min_w(0).truncate().child(i.path || i.pull.file.path))
+              .children(places.length > 1 ? places.map((at) => button("side-" + at.side, (a === at ? "✓ " : "") + (at.side === "old" ? "旧 L" : "新 L") + at.line, t,
+                (_e, cx) => { this.anchor = at; this.over = 0; this.input.focus(); cx.notify(); })) : [])
+              .child(button("fewer", "−", t, (_e, cx) => { this.over--; cx.notify(); }, this.over > 0).tooltip("少选一行"))
+              .child(div().flex_none().text_color(t.muted).child(range))
+              .child(button("more", "＋", t, (_e, cx) => { this.over++; cx.notify(); }, this.over < a.over.length).tooltip("把上面一行也选进来")))
+            .child(v_flex().flex_none().text_color(t.dim)
+              .when(Boolean(first), (e) => e.child(div().truncate().child(first.text || "(empty line)")).when(this.over > 1, (x) => x.child(div().child("…"))))
+              .child(div().truncate().child(a.text || "(empty line)")))
+            .child(Textarea.new(this.input).flex_1().min_h(44).px(8).py(6).border_1().border_color(t.input).rounded(6).bg(t.background))
+            .child(h_flex().gap(6).justify_end()
+              .child(button("cancel", "取消", t, (_e, cx) => this.leave(cx)))
+              .child(button("save", `存为 ${name} 的草稿`, t, (_e, cx) => this.save(cx), hasBody, true)))
+            .when(Boolean(this.leaving), (e) => e.child(leaveQuestion(this, t)));
+        }
+      }
       return panel.child(title("添加代码批注"))
         .child(h_flex().gap(6).items_center().child(div().flex_1().min_w(0).truncate().child(i.path))
           .children(i.choices.map((at) => button("side-" + at.side, (a === at ? "✓ " : "") + at.side + " L" + at.line, t,
@@ -371,6 +414,7 @@ export default class ReviewNotes {
       ? `代码批注 · ${review.branchName(i.source.branch)}`
       : i.source?.kind === "work"
         ? "代码批注 · 未提交变更"
+        : i.source?.kind === "pr" ? `给 Agent 的批注 · ${i.source.provider === "gitlab" ? "MR !" : "PR #"}${i.source.number}`
         : `代码批注 · ${String(i.tip || i.source?.sha || "").slice(0, 8)}`;
 
     const buildPrompt = (structured) => review.formatReviewPrompt(

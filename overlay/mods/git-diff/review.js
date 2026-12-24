@@ -1,12 +1,14 @@
 // Branch review uses only full ref names and immutable commit IDs. All git reads are
 // supplied by the pane, which knows the repository and machine that opened it.
+import { prId, reviewKey } from "./pr-store.js";
+
 export const branchName = (ref) => ref.replace(/^refs\/(heads|remotes)\//, "");
-export const storeKey = (req) => "git-diff.review." + JSON.stringify([req.on ?? null, req.root, req.source.branch, req.source.base]);
+export const storeKey = (req) => (req.source.kind === "pr" ? reviewKey(req.source) : "git-diff.review." + JSON.stringify([req.on ?? null, req.root, req.source.branch, req.source.base]));
 export const oid = (s) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s || "");
 // What tells one source from another: in a viewed mark, and when a request for what is shown
 // comes again. A comparison of two commits is named by both: by the newer one alone it would
 // share the marks of that commit against its parent.
-export const sourceKey = (s) => (s.kind === "work" ? "work" : s.kind === "compare" ? `${s.from}..${s.to}` : s.sha);
+export const sourceKey = (s) => (s.kind === "work" ? "work" : s.kind === "compare" ? `${s.from}..${s.to}` : s.kind === "pr" ? prId(s) : s.sha);
 // The two revisions a commit, a stash or a comparison is read between: [older, newer]. The
 // older one is null for a first commit. A comparison takes commit IDs only: a request comes
 // from shared state, and what it names is an argument of git.
@@ -16,6 +18,10 @@ export function sourceEnds(s) {
   return [s.from, s.to];
 }
 export const patchArgs = (path, ...range) => ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "-U3", ...range, "--", path];
+
+// The diff of a pull request as its server makes it: a comment on a line that is not in that one is refused.
+export const pullPatchArgs = (f, ...range) => ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--diff-algorithm=myers", "--inter-hunk-context=0", "-U3",
+  ...range, "--", ...(f.from ? [f.from] : []), f.path];
 
 export async function range(git, source, checkpoint, scope = "auto") {
   const resolve = async (ref) => {
@@ -39,16 +45,37 @@ export async function range(git, source, checkpoint, scope = "auto") {
   return { tip, fork, checkpoint, since, incremental, from: incremental ? checkpoint.tip : fork, notice };
 }
 
-// --raw --no-abbrev --no-renames -z: modes and both blob IDs change whenever that
+// The two commits a pull request is compared between, { tip, fork }. Those that are not here yet come from `source.remote`
+// (checked by the Git panel). Of the refs only a private one is made, and it goes again. `pull`: see savedReview.
+export async function pullRange(git, source, pull) {
+  const { head: tip, base } = pull, name = source.provider === "gitlab" ? "MR" : "PR";
+  if (!oid(tip) || !oid(base)) throw new Error(`没有读到这个 ${name} 的提交`);
+  const here = async () => (await Promise.all([tip, base].map((id) => git(["cat-file", "-e", id + "^{commit}"])))).every((r) => r.code === 0);
+  if (!await here()) {
+    const from = source.provider === "gitlab" ? `refs/merge-requests/${Number(source.number)}/head` : `refs/pull/${Number(source.number)}/head`;
+    const to = `refs/herdr-tmp/pr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const got = await git(["fetch", "--no-tags", "--no-recurse-submodules", "--", source.remote, `+${from}:${to}`, base], { timeout: 300000 });
+    await git(["update-ref", "-d", to]);
+    if (got.code) throw new Error(`没有取到这个 ${name} 的提交：${got.stderr.trim().split("\n").at(-1)}`);
+    if (!await here()) throw new Error(`这个 ${name} 刚有了新的提交，请点“刷新”`);
+  }
+  if (source.provider === "gitlab") return { tip, fork: base };
+  const fork = (await git(["merge-base", base, tip])).stdout.trim();
+  if (!oid(fork)) throw new Error("本地的历史不完整，找不到两个分支的共同起点。请运行 git fetch --unshallow，再点“刷新”");
+  return { tip, fork };
+}
+
+// --raw --no-abbrev -z: modes and both blob IDs change whenever that
 // file's diff changes, including mode-only changes, binary files, and long lines.
+// A renamed file has two names, and `from` is the old one.
 export function rawFiles(text) {
   const fields = text.split("\0"), out = new Map();
   for (let i = 0; i + 1 < fields.length; i += 2) {
     const meta = fields[i];
     if (!meta.startsWith(":")) continue;
     const [oldMode, newMode, oldId, newId, mark] = meta.slice(1).split(" ");
-    const before = oldMode + ":" + oldId, after = newMode + ":" + newId;
-    out.set(fields[i + 1], { before, after, signature: before + " " + after, mark });
+    const before = oldMode + ":" + oldId, after = newMode + ":" + newId, from = mark[0] === "R" ? fields[++i] : null;
+    out.set(fields[i + 1], { before, after, signature: before + " " + after, mark: from ? "R" : mark, ...(from && { from }) });
   }
   return out;
 }
@@ -61,24 +88,44 @@ export function markSince(viewed, file, fullKey) {
     viewed[fullKey] = full.signature;
 }
 
-// Only changed lines can receive feedback. Keep their original text (tabs included)
-// and the nearest unchanged or changed lines on the same side within this hunk.
-export function anchors(patch) {
+// Only changed lines can receive feedback, and unchanged ones too with `context`. Keep their original text (tabs
+// included) and the nearest unchanged or changed lines on the same side within this hunk. `old` and `new` are the
+// line's number in both files as a diff counts them, `hunk` and `at` its place.
+export function anchors(patch, context = false) {
   const lines = new Map();
-  for (const hunk of patch.hunks) {
+  patch.hunks.forEach((hunk, h) => {
+    let old = hunk.old, next = hunk.next;
+    const all = hunk.lines.map(({ kind, original }, at) => ({ kind, original, at, old: kind === "+" ? old : old++, new: kind === "-" ? next : next++ }));
     for (const side of ["old", "new"]) {
       const take = side === "new" ? "+" : "-";
-      const list = hunk.lines.filter((l) => l.kind === take || l.kind === " ");
-      const start = side === "new" ? hunk.next : hunk.old;
-      for (let i = 0; i < list.length; i++) {
-        if (list[i].kind !== take || list[i].original == null) continue;
-        const at = { side, line: start + i, text: list[i].original,
-          before: list[i - 1]?.original ?? null, after: list[i + 1]?.original ?? null };
-        lines.set(side + at.line, at);
-      }
+      const list = all.filter((l) => l.kind === take || l.kind === " ");
+      list.forEach((l, i) => {
+        if ((l.kind !== take && !(context && side === "new")) || l.original == null) return;
+        const at = { side, line: l[side], text: l.original, before: list[i - 1]?.original ?? null, after: list[i + 1]?.original ?? null };
+        lines.set(side + at.line, context ? { ...at, kind: l.kind, old: l.old, new: l.new, hunk: h, at: l.at } : at);
+      });
     }
-  }
+  });
   return lines;
+}
+
+const MOST_LINES = 60; // of one comment
+
+// The lines over `line` in its hunk, the nearest first: a comment can begin at one of them. `lines`: anchors(…, true).
+export const linesOver = (line, lines) => [...lines.values()].filter((l) => l.hunk === line.hunk && l.at < line.at && l.at > line.at - MOST_LINES).sort((a, b) => b.at - a.at);
+
+const number = ({ kind, old, new: next }) => ({ kind, old, new: next });
+// A comment for the pull request, not sent yet. `start`: its first line when it has several.
+export const draftAt = (range, f, line, start) => ({
+  path: f.path, anchor: line, start: start ?? null, why: null,
+  at: { tip: range.tip, fork: range.fork, path: f.path, oldPath: f.from ?? f.path, line: number(line), start: start ? number(start) : null },
+});
+
+// The draft on the same lines of a newer version, or with `why` it has none there. `f`: its file now. `lines`: anchors(…, true).
+export function moveDraft(draft, range, f, lines) {
+  const line = f && relocate(draft.anchor, lines), start = draft.start && line && relocate(draft.start, lines);
+  if (line && (!draft.start || (start?.hunk === line.hunk && start.at < line.at))) return { ...draft, ...draftAt(range, f, line, start) };
+  return { ...draft, at: null, why: f ? "这一行在新的提交里变了，找不到原来的位置" : "这个文件已经不在差异里" };
 }
 
 // Where the line of a note is among `lines` now (from anchors), or null when that can't be told.
@@ -99,7 +146,7 @@ export function feedback(source, tip, notes) {
 // Universal notes store key across ALL diff modes (branch reuses legacy storeKey for 100% compatibility).
 export function notesStoreKey(req) {
   if (!req?.source) return null;
-  if (req.source.kind === "branch") return storeKey(req);
+  if (req.source.kind === "branch" || req.source.kind === "pr") return storeKey(req);
   return "git-diff.notes." + JSON.stringify([req.on ?? null, req.root ?? "", sourceKey(req.source)]);
 }
 
@@ -125,6 +172,8 @@ export function formatReviewPrompt(source, tip, notes, opts = {}) {
       ? `[Code Review · ${branchName(source.branch)} vs ${branchName(source.base)} @ ${String(tip || "").slice(0, 12)}]`
       : source.kind === "work"
         ? `[Code Review · Uncommitted changes${rootName ? ` (${rootName})` : ""}${tip ? ` @ ${String(tip).slice(0, 12)}` : ""}]`
+        : source.kind === "pr"
+          ? `[Code Review · ${source.provider === "gitlab" ? "GitLab MR !" : "GitHub PR #"}${Number(source.number)} (${source.repo}) @ ${String(tip || "").slice(0, 12)}]`
         : source.kind === "compare"
           ? `[Code Review · Compare ${String(source.from || "").slice(0, 7)}..${String(source.to || "").slice(0, 7)}]`
           : `[Code Review · ${source.kind === "stash" ? "Stash" : "Commit"} ${String(source.sha || tip || "").slice(0, 12)}]`;

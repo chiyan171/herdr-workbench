@@ -511,7 +511,13 @@ export function buildForgeAgentPrompt(item, { intent = "review", failed = [], re
   } else if (intent === "address-comments") {
     lines.push("", "## 任务目标", "逐条核查并解决以下评审意见，给出每条的修改说明。");
     const comments = (item.discussions ?? []).slice(-10).map((d, i) => `${i + 1}. @${d.author}: ${d.body.slice(0, 300)}`);
-    if (comments.length) lines.push("", "## 近期讨论/评审意见", ...quoted(comments));
+    if (item.threads) {
+      const room = Math.floor(12000 / Math.max(1, item.threads.length)), short = (text, most) => (text.length > most ? `${text.slice(0, most)}…（太长，全文见链接）` : text);
+      lines.push("", `## 评审讨论 (${item.threads.length})`, ...quoted(item.threads.flatMap((d, i) => [
+        `${i + 1}. ${d.path ? `${d.path}${d.line == null ? "" : `:${d.line}`}` : "整体"}${d.side === "old" ? "（旧代码的行）" : ""}${d.outdated ? "（已过期，行号是旧的）" : ""} ${d.comments[0].url}`,
+        ...d.comments.map((c) => `@${c.author}: ${short(c.body, Math.max(80, Math.floor(room / d.comments.length)))}`),
+      ])));
+    } else if (comments.length) lines.push("", "## 近期讨论/评审意见", ...quoted(comments));
   } else {
     lines.push("", "## 任务目标", "对该 PR/MR 进行全面 Code Review：检查正确性、边界条件、性能、安全隐患与回归风险，并按严重级别列出可执行修改建议。");
     if (item.files?.length) {

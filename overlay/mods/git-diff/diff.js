@@ -245,13 +245,13 @@ export function hash(text) {
   return h;
 }
 
-// `--numstat -z` (without renames): { path: { add, del, binary } }.
+// `--numstat -z`: { path: { add, del, binary } }. A renamed file has no path there, and then its old and its new one.
 export function parseNumstat(text) {
-  const out = {};
-  for (const entry of text.split("\0")) {
-    const [add, del, ...parts] = entry.split("\t");
+  const out = {}, entries = text.split("\0");
+  for (let i = 0; i < entries.length; i++) {
+    const [add, del, ...parts] = entries[i].split("\t");
     if (!parts.length) continue;
-    out[parts.join("\t")] = { add: Number(add) || 0, del: Number(del) || 0, binary: add === "-" };
+    out[parts.join("\t") || entries[i += 2]] = { add: Number(add) || 0, del: Number(del) || 0, binary: add === "-" };
   }
   return out;
 }

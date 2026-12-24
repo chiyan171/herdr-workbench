@@ -8,11 +8,13 @@ The Git tab lists the GitHub pull requests and GitLab merge requests of the repo
 - `pr-errors` says what is wrong when the CLI is offline, signed out or answers nonsense.
 - `pr-act` comments, approves, merges and closes.
 - `pr-create` opens a pull request from the current branch.
+- `pr-review` reads a pull request line by line: its real diff, the threads under their lines, comments kept as drafts and sent as one review.
 - `pr-agent` hands a pull request, or its failed checks with their logs, to an agent in the same repository.
 
 ## How to get to it (user POV)
 
 - Press `ctrl-cmd-g`, then click `GitHub PR` or `GitLab MR` beside `Git`. In the dock (`cmd-shift-g`) it is the `PR/MR` tab.
+- For the review: `变更文件`, then `逐行评审`. The diff opens beside the terminal. Click a line to comment on it, `C` or `讨论` for the threads, `提交评审` to send.
 
 ## Driving it with verify.mjs
 
@@ -45,6 +47,26 @@ git -C $D remote add origin https://github.com/o/r.git
 - **Comment and review.** **Not driven yet.** Select #8, type in `输入评论或评审意见…`, click `发表评论`. The log has `pr comment 8 --body …`. With mode `net` the text stays. On GitLab `✓ Approve` logs `mr approve` and then `mr note` with the text. When only the note fails, the toast says `已批准，但评论没有发出` and the text stays.
 - **To an agent.** Open the stub agent in `$D` and in a second repository with another `origin`, and look at the pull request of `$D` from either. `🤖 交 Agent Review` and `🤖 交 Agent 修 CI` type only into the agent of `$D`: `node $V hc read <terminal>` shows the prompt, the other terminal stays empty. With a second agent in a worktree of `$D` a card asks `发给哪个 Agent？`, and nothing is typed before the choice. With none, the toast says to open one in this repository. An agent in a folder of the same name on an SSH machine gets it only from the panel of that machine. For the CI button the stub's `pr view` needs a `statusCheckRollup` with a failed run (`detailsUrl` `https://github.com/o/r/actions/runs/11/job/22`), and `run view` prints the log. The buttons and the rows of the card need clicks, so they are **Not driven yet**; the sending behind them was.
 - **Files.** `变更文件` says `已显示 100 / 共 230` when `changedFiles` is more than the list. `加载 Patch Diff` shows the first 16000 characters, and says so above and below them when there are more.
+- **Review line by line.** `tests/forge-stub.mjs` answers `gh api` and `glab api` from one JSON file and refuses what the real ones refuse. The commits come from a bare repository through `core.sshCommand`. For GitLab: `refs/merge-requests/7/head`, `git@gitlab.com:o/r.git`, `"provider":"gitlab"`, and threads as GitLab's discussions with a `position`.
+
+  ```sh
+  git init -q --bare -b main $W/origin.git; git clone -q $D $W/fork; cd $W/fork      # commit a base, then a branch
+  git push -q $W/origin.git main; git push -q $W/origin.git feat:refs/pull/7/head
+  printf '#!/bin/sh\nexec git-upload-pack %s\n' $W/origin.git > $W/ssh.sh; chmod +x $W/ssh.sh
+  git -C $D remote add origin git@github.com:o/r.git; git -C $D config core.sshCommand $W/ssh.sh
+  # in the stub above:  "api "*) FORGE_STATE=$W/forge.json exec node <this checkout>/tests/forge-stub.mjs "$(basename "$0")" "$@";;
+  # $W/forge.json: {"me":"me","author":"alice","repo":"o/r","number":7,"title":"T","bare":"$W/origin.git","base":"<sha of main>","head":"<sha of feat>",
+  #   "threads":[{"id":"T1","path":"a.js","line":21,"isResolved":false,"isOutdated":false,"comments":[{"databaseId":1,"author":"bob","body":"Why?","createdAt":"2026-01-01T00:00:00Z","url":"https://github.com/o/r/pull/7#d1"}]}],
+  #   "reviews":[],"drafts":[],"viewed":{},"log":[],"faults":[],"next":100}
+  ```
+
+  - Without a click: before the pane is first opened write `$H/.config/herdr-app/data/git-diff/store.json`: `{"last":"<JSON of {root, on: null, source: {kind: \"pr\", provider: \"github\", repo: \"o/r\", number: 7, title: \"T\", remote: \"git@github.com:o/r.git\"}, path, group: null}>"}`. The running app writes this file again: later changes to it are lost.
+  - The pane shows `讨论 (n 未解决)` and each thread under its line. `git -C $D for-each-ref` is as before. `c` opens the threads. `node $V do git-diff.review-send` opens the drafts, `cmd-enter` the last step with the count and the pull request, `enter` sends. `reviews` in `$W/forge.json` has one review with every comment.
+  - A lost answer: `"faults":[{"match":"/reviews$","times":1,"how":"lost","blind":true}]` (GitLab: `bulk_publish`). It says that nobody knows, and the drafts stay. Take the fault away and send again: `上次其实已经发出，没有重复发送`, and still one review.
+  - After `node $V restart` the drafts are there. They are in `shared.json` under `git-diff.review.github%2Fo%2Fr%2F7`.
+  - On the SSH machine the commits land in the repository there, and `gh` runs here. Check with `git -C <remote repo> cat-file -t <head>`: the pane can show the clone of this computer and look the same.
+  - With clicks: `逐行评审`, a line, `＋` and `−` for more lines, `存为 PR #7 的草稿`, `回复、解决，或交给 Agent…` under a thread, `提交评审`, `确认提交`. All were driven, except `复制` (the person's clipboard), `网页` and `在网页查看` (they open a browser).
+  - `type "…" --at` does not reach a field in the dock while a terminal beside it prints. Click the field, then `type` plain ASCII.
 - **Merge and close.** **Not driven yet.** `Merge…` asks first and names the number; `确认合并` logs `pr merge 8 --merge`. `关闭` does not ask.
 - **Create.** **Not driven yet.** `+ PR`, a title, `提交 PR`. The repository needs a push remote on the same host.
 
