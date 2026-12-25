@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { registerHooks } from "node:module";
@@ -373,6 +374,37 @@ test("with two Herdr windows a page goes to its own, and to none it can't tell a
   assert.equal((await show()).visible, false);
   assert.match((await host("/state?tabId=a")).error, /认不出/);
   assert.equal((await probe({ home: await herdr({ HOME: "/opt/ana" }) })).home, "/opt/ana/.config/herdr-app");
+});
+
+test("the page gives way to whatever Herdr has open over it, and comes back", { skip, timeout: 60000 }, async (t) => {
+  // Herdr answers at the socket in its folder, one line for one line.
+  let over = [], silent = false, cut = false;
+  const herdr = net.createServer((c) => { c.on("error", () => {}); c.on("data", () => { if (silent) return; const said = `${JSON.stringify({ overlays: over, errors: [] })}\n`; if (!cut) return c.write(said); c.write(said.slice(0, 9)); setTimeout(() => c.write(said.slice(9)), 20); }); });
+  await new Promise((r) => herdr.listen(path.join(tmp, "herdr-app.sock"), r));
+  t.after(async () => { silent = true; herdr.close(); await probe({ herdrs: [] }); });
+  const p = spawn(process.execPath, ["-e", "console.log(1); setInterval(() => {}, 1000)"], { env: { HOME: "/opt/ana", HERDR_APP_HOME: tmp }, stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => p.kill());
+  await new Promise((r) => p.stdout.once("data", r));
+  await probe({ herdrs: [{ pid: p.pid, number: 900004, bounds: { X: -9000, Y: 0, Width: 1280, Height: 820 } }] });
+  await open(`${base}/plain`);
+  const sync = () => host("/sync", { tabId: "a", activeTabId: "a", visible: true, rect: { x: 300, y: 100, w: 900, h: 600, vpW: 1280, vpH: 820 } }), shown = async () => (await host("/health")).visible;
+  await sync();
+  await until("the page", shown);
+  for (const name of ["frame-palette", "go-to-file", "a-mod-of-somebody"]) {
+    over = ["toast-names", name];
+    await until(`the page to go for ${name}`, async () => !await shown());
+    await sync(); await sleep(150);
+    assert.equal(await shown(), false, "also when its tab asks for it");
+    cut = !cut; over = [];
+    await until("the page to come back", shown);
+  }
+  over = ["toast-names", "layout"];
+  await sleep(300);
+  assert.equal(await shown(), true, "a notice and a terminal in a window of its own can stay for long");
+  over = ["help"];
+  await until("the page to go", async () => !await shown());
+  silent = true;
+  await until("the page to come back when Herdr does not answer", shown);
 });
 
 const LONG = "<p style='height:3000px'>tall</p>";

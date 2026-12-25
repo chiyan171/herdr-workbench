@@ -38,6 +38,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **标记过的 Diff 不再丢失**: Files marked as seen in the list stay marked, a conflicting file is listed once, and control characters in a note never reach the terminal.
 - **网页批注能直接发送**: The first note can be sent at once, an old one sent again is complete, goes out once and shows its result. Pages keep their content security policy, a slow picture is not taken twice, and only Herdr's own old helper is ended.
 - **网页不会突然重载**: A busy computer no longer makes a page load again and lose what you filled in, nor starts a second page host. A host that cannot start is tried five times, and then the tab says why.
+- **网页不再挡住弹窗**: A shown page or HTML preview gives way while Go to File, the command palette, the settings, a menu or any other dialog is open, and comes back after it. Before, it lay on top of them.
 - **两个 Herdr 窗口不再抢网页**: A page shows only over the window it belongs to, a request on Windows is not sent twice, and the old helper ends before the new one starts.
 - **更新后定时后台换成新版本**: The scheduler no longer runs the old code until the next restart. Uninstalling or rolling back ends it and its macOS login item; tasks and history stay.
 - **定时任务不会重复执行**: Without an answer a task is neither run nor created a second time. The panel waits for a scheduler that starts slowly, a task that finished while the computer slept is not reported as out of time, and `多时刻` can always be chosen.

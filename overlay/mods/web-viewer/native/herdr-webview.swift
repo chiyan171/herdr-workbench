@@ -2048,9 +2048,29 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
     }
   }
 
+  /// Has Herdr a dialog, a menu or the palette open? The page is a window over Herdr's and would lie on top of it. Only Herdr knows of all of them:
+  /// its own and those of other people's mods tell nobody else.
+  private var covered = false
+  private var asking = false
+  private func askHerdr() {
+    if asking { return }
+    asking = true
+    let socket = "\(herdrAppHome)/herdr-app.sock"
+    DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+      // Not for a notice, nor for a terminal in a window of its own ("layout"): that can stay open for hours.
+      let open = overlays(of: socket).contains { !$0.hasPrefix("toast") && $0 != "layout" }
+      DispatchQueue.main.async {
+        guard let self = self else { return }
+        self.asking = false
+        if open != self.covered { self.covered = open; self.reconcileVisibilityAndFrame(forceOrder: !open) }
+      }
+    }
+  }
+
   /// A window moves while the mouse is held down, or just after that. Otherwise ten looks a second are enough.
   private func track() {
     ticks += 1
+    if ticks % 3 == 0 { askHerdr() }
     if ticks % 6 != 0, NSEvent.pressedMouseButtons == 0, Date().timeIntervalSince(movedAt) > 0.5 { return }
     reconcileVisibilityAndFrame(forceOrder: false)
   }
@@ -2159,6 +2179,11 @@ final class WebViewDaemon: NSObject, NSApplicationDelegate {
       desiredVisible = false
       if panel.isVisible { panel.orderOut(nil) }
       stopTrackingTimer()
+      return
+    }
+    if covered {
+      if panel.isVisible { panel.orderOut(nil) }
+      startTrackingTimer()
       return
     }
     let window = findHerdrWindow()
@@ -3114,6 +3139,25 @@ let AGENT_REFUSED = "The user did not allow agents on this site. Do not ask for 
 /// Why something did not happen, as an answer for the agent. In `page` are words that a page or a server chose, also the name of a site or a file: page-cli.mjs shows them as such.
 typealias No = [String: Any]
 func no(_ error: String, _ page: String = "") -> No { ["error": error, "page": page] }
+
+/// What Herdr has open over its window, by the names of the mods. None when it does not answer.
+func overlays(of socket: String) -> [String] {
+  var at = sockaddr_un(), wait = timeval(tv_sec: 0, tv_usec: 500_000), on: Int32 = 1
+  at.sun_family = sa_family_t(AF_UNIX)
+  guard socket.utf8.count < MemoryLayout.size(ofValue: at.sun_path) else { return [] }
+  withUnsafeMutableBytes(of: &at.sun_path) { $0.copyBytes(from: socket.utf8) }
+  let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+  guard fd >= 0 else { return [] }
+  defer { close(fd) }
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+  for side in [SO_RCVTIMEO, SO_SNDTIMEO] { setsockopt(fd, SOL_SOCKET, side, &wait, socklen_t(MemoryLayout<timeval>.size)) }
+  let there = withUnsafePointer(to: &at) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+  let ask = Array("{\"status\":true}\n".utf8)
+  guard there == 0, write(fd, ask, ask.count) == ask.count else { return [] }
+  var answer = Data(), part = [UInt8](repeating: 0, count: 65536)
+  while answer.last != 10, answer.count < 1 << 20 { let n = read(fd, &part, part.count); if n <= 0 { break }; answer.append(contentsOf: part[0..<n]) }
+  return (try? JSONSerialization.jsonObject(with: answer) as? [String: Any])?["overlays"] as? [String] ?? []
+}
 
 /// The host's name, empty for a local file, nil for what is no page of its own.
 func agentSite(_ scheme: String?, _ host: String?) -> String? {
