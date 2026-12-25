@@ -48,6 +48,95 @@ function cutOff(at, work) {
   try { return { value: work(), dead: n > at }; } catch (e) { if (n <= at) throw e; return { dead: true }; } finally { Object.assign(fs, real); }
 }
 
+test("IN1: whatever a person has, does and undoes, and wherever an install, a way back or an uninstall is cut off, their own things stay, each step is done whole or not at all, and the way back is exact", (t) => {
+  const SEED = 0x1001, seen = {};
+  for (let round = 0; round < 24; round++) {
+    const c = chance(SEED + round), { rnd, int, pick, some } = c, dir = box(t, "install"), app = path.join(dir, "app"), log = [];
+    const words = () => `${pick(["a", "b", "c"])}${int(1e6)}\n`, what = () => `seed ${SEED + round}: ${log.join(", ")}`;
+    // Three versions of the workbench, with other mods in each.
+    const overlays = ["v0", "v1", "v2"].map((v) => {
+      const root = path.join(dir, v), mods = some(MODS, 0.7);
+      for (const m of mods.length ? mods : ["m1"]) for (const f of ["main.js", ...some(["mod.json", "lib/x.js", "run.mjs"])]) put(path.join(root, "mods", m, f), words(), f === "run.mjs" ? 0o755 : 0o644);
+      put(path.join(root, LAYOUT), JSON.stringify({ id: v }));
+      put(path.join(root, "settings.json"), JSON.stringify({ theme: "ours", zoom: 9, layouts: { "herdr-powertools": { pane_gaps: "4" } } }));
+      put(path.join(root, "keys.json"), JSON.stringify({ global: Object.fromEntries(some(["cmd-1", "cmd-2", "cmd-n", "cmd-w"], 0.7).map((k) => [k, k === "cmd-n" ? "spaces-sidebar.new-space" : k === "cmd-w" ? "tabs-names.close-tab" : "ours.x"])) }));
+      return { root, mods: fs.readdirSync(path.join(root, "mods")) };
+    });
+    // What the person has: settings, keys, mods of their own, also one with a name of ours, and the data of the tools.
+    fs.mkdirSync(app);
+    if (rnd() < 0.7) put(path.join(app, "settings.json"), JSON.stringify({ theme: pick(["dark", "light"]), zoom: int(9), ...(rnd() < 0.5 && { layouts: { main: { x: 1 }, "herdr-powertools": { pane_gaps: "8" } } }) }));
+    if (rnd() < 0.7) put(path.join(app, "keys.json"), JSON.stringify({ global: { "cmd-1": "mine.y", ...(rnd() < 0.5 && { "cmd-n": pick(["space.new", "mine.z"]) }) }, "mod:mine": { "cmd-9": "mine.q" } }));
+    if (rnd() < 0.7) put(path.join(app, "shared.json"), JSON.stringify({ layout: pick(["main", "custom"]), seen: int(9) }));
+    if (rnd() < 0.3) put(path.join(app, LAYOUT), "theirs");
+    for (const m of some(["m1", "m2", "session-park"], 0.3)) put(path.join(app, "mods", m, "main.js"), `their ${m}`);
+    put(path.join(app, "mods/mine/main.js"), "mine");
+    for (const f of ["data/prompt-manager/store.json", "data/scheduler/jobs.json", "data/web-viewer/history.json"]) put(path.join(app, f), words());
+
+    let gens = [], base = new Map(), ghost = 4_000_000 + round * 1000;
+    const part = (now, rel) => Object.fromEntries(Object.entries(now).filter(([f]) => f === rel || f.startsWith(`${rel}/`)));
+    const swap = (now, old) => { const next = { ...now }; for (const [rel, files] of old) { for (const f of Object.keys(part(next, rel))) delete next[f]; Object.assign(next, files); } return next; };
+    // The app's own file says which layout is in use. The one the person had comes back when the workbench or its layout is gone.
+    let had;
+    const state = () => { const now = tree(app); if (now["shared.json"]) { const { "herdr-workbench.layoutBefore": _, ...rest } = json(path.join(app, "shared.json")); now["shared.json"] = JSON.stringify(rest); } return now; };
+    const layoutBack = (now, stays) => { const s = now["shared.json"] && JSON.parse(now["shared.json"]); return s?.layout !== "herdr-powertools" || stays && now[LAYOUT] ? now : { ...now, "shared.json": JSON.stringify({ ...s, layout: had ?? (now[LAYOUT] ? s.layout : "main") }) }; };
+    const install = (o, options) => {
+      const { id } = lib.createGenerationSnapshot(app, o.root, null, { ...options, beginInstallTx: true });
+      for (const sub of ["mods", "layouts"]) (function copy(at) { fs.mkdirSync(path.join(app, at), { recursive: true }); for (const e of fs.readdirSync(path.join(o.root, at), { withFileTypes: true })) { const rel = `${at}/${e.name}`; if (e.isDirectory()) copy(rel); else { fs.writeFileSync(path.join(app, rel), fs.readFileSync(path.join(o.root, rel))); fs.chmodSync(path.join(app, rel), fs.statSync(path.join(o.root, rel)).mode & 0o777); } } })(sub);
+      lib.mergeInstallConfigs({ targetDir: app, overlayDir: o.root, platform: "darwin" });
+      lib.writeRuntimeEnvironment(app);
+      lib.commitInstallTx(app, id, options);
+      return { ok: true };
+    };
+    for (let i = 0; i < 16; i++) {
+      const act = pick(["install", "install", "install", "install", "back", "back", "uninstall", "edit", "edit"]), before = state();
+      if (act === "edit") {
+        log.push("edit");
+        const s = json(path.join(app, "settings.json")) ?? {}, k = json(path.join(app, "keys.json")) ?? {};
+        pick([() => put(path.join(app, "settings.json"), JSON.stringify({ ...s, theme: words(), extra: int(99) })), () => put(path.join(app, "keys.json"), JSON.stringify({ ...k, global: { ...k.global, "cmd-1": `mine.${int(99)}`, "cmd-3": "mine.three" } })),
+          () => put(path.join(app, "mods/mine/main.js"), words()), () => put(path.join(app, "data/scheduler/jobs.json"), words())])();
+        continue;
+      }
+      const o = pick(overlays), heldLockPid = ++ghost, fault = act !== "install" && rnd() < 0.3 ? 1 + int(4) : 0, at = rnd() < 0.45 ? int(rnd() < 0.5 ? 30 : 160) : Infinity;
+      log.push(`${act}${act === "install" ? ` ${path.basename(o.root)}` : ""}${fault ? ` (fails at ${fault})` : ""}${at < Infinity ? ` (dies at ${at})` : ""}`);
+      lib.acquireTargetLock(app, { ownerPid: heldLockPid, timeoutMs: 0 }); // also from one that died with it
+      const run = cutOff(at, () => act === "install" ? install(o, { heldLockPid }) : act === "back" ? lib.rollbackLatestGeneration(app, { heldLockPid, faultAfterSwaps: fault }) : lib.uninstallWorkbench(app, o.root, { heldLockPid, faultAfterSwaps: fault }));
+      if (run.dead) { // it may die again while it mends that
+        const next = ++ghost;
+        while (cutOff(rnd() < 0.3 ? int(20) : Infinity, () => { lib.releaseTargetLock(app, { ownerPid: heldLockPid }); lib.acquireTargetLock(app, { ownerPid: next, timeoutMs: 0 }); lib.recoverInterruptedTx(app); }).dead);
+        lib.releaseTargetLock(app, { ownerPid: next });
+      } else lib.releaseTargetLock(app, { ownerPid: heldLockPid });
+      seen[`${act}${run.dead ? " cut off" : fault ? " failed" : ""}`] = (seen[`${act}${run.dead ? " cut off" : fault ? " failed" : ""}`] ?? 0) + 1;
+      const now = state(), same = (a, b) => { try { assert.deepEqual(a, b); return true; } catch { return false; } };
+      if (act === "install") {
+        const rels = [...new Set([...MANAGED, ...o.mods.map((m) => `mods/${m}`), "mods/session-park"])];
+        const layout = json(path.join(app, "shared.json"))?.layout, done = o.mods.every((m) => Object.entries(tree(path.join(o.root, "mods", m))).every(([f, x]) => now[`mods/${m}/${f}`] === x)) && now[LAYOUT] === tree(o.root)[LAYOUT] && layout === "herdr-powertools";
+        if (run.dead && same(now, before)) continue;
+        if (!done) assert.deepEqual(now, before, `${what()}: it is neither there nor undone`);
+        const was = (f) => before[f] ? JSON.parse(before[f].slice(4)) : {}, s = json(path.join(app, "settings.json")), k = json(path.join(app, "keys.json"));
+        for (const [key, v] of Object.entries(was("settings.json"))) if (key !== "layouts") assert.deepEqual(s[key], v, `${what()}: the setting ${key}`); else for (const [name, x] of Object.entries(v)) assert.deepEqual(s.layouts[name], x, `${what()}: the layout ${name}`);
+        for (const [scope, keys] of Object.entries(was("keys.json"))) for (const [key, v] of Object.entries(keys)) if (!/^(space\.new|tab\.close)$/.test(v)) assert.equal(k[scope]?.[key], v, `${what()}: the key ${key}`);
+        const known = [...rels, ...MODS.map((m) => `mods/${m}`), "shared.json"], rest = (x) => Object.fromEntries(Object.entries(x).filter(([f]) => !known.some((r) => f === r || f.startsWith(`${r}/`))));
+        assert.deepEqual(rest(now), rest(before), `${what()}: what is not ours`);
+        const was0 = before["shared.json"] && JSON.parse(before["shared.json"]).layout;
+        if (was0 !== layout) had = was0;
+        gens.push(rels.map((rel) => [rel, part(before, rel)]));
+        for (const rel of rels) if (!base.has(rel)) base.set(rel, part(before, rel));
+        if (gens.length > 10) gens.splice(1, 1); // the first one and the last nine
+      } else {
+        const want = !gens.length ? before : act === "back" ? layoutBack(swap(before, gens.at(-1)), gens.length > 1) : layoutBack(swap(before, base), false);
+        if (run.dead ? same(now, before) && !same(now, want) : fault && !run.value.ok) { assert.deepEqual(now, before, `${what()}: half undone`); continue; }
+        assert.deepEqual(now, want, `${what()}: not as it was`);
+        if (!run.dead) assert.equal(run.value.ok, act === "uninstall" || gens.length > 0, `${what()}: ${run.value.error}`);
+        if (run.dead && same(before, want) && fs.existsSync(path.join(app, "data/herdr-recovery/baseline.json")) && (act === "uninstall" || fs.readdirSync(path.join(app, "data/herdr-recovery/generations")).filter((g) => /^\d/.test(g)).length === gens.length)) continue; // nothing to see, and it was not done
+        if (act === "back") { gens.pop(); if (!gens.length) base = new Map(); } else { gens = []; base = new Map(); }
+      }
+      const kept = path.join(app, "data/herdr-recovery/generations");
+      assert.equal(fs.existsSync(kept) ? fs.readdirSync(kept).filter((g) => /^\d/.test(g)).length : 0, gens.length, `${what()}: ways back that are kept`);
+    }
+  }
+  for (const k of ["install", "install cut off", "back", "back cut off", "back failed", "uninstall", "uninstall cut off"]) assert.ok(seen[k] > 3, `${k}: ${JSON.stringify(seen)}`);
+});
+
 test("IN2: of installers that run at the same time one works on a folder, and one that died does not keep the others out", (t) => {
   const SEED = 0x1002, dir = box(t, "lock"), c = chance(SEED), { rnd, int, pick } = c;
   const live = [process.pid, process.ppid, 1]; let dead = 4_100_000, holder = 0; // 0: nobody, or one that is gone
