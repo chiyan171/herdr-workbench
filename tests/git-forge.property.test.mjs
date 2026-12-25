@@ -116,6 +116,13 @@ test("GF2: normalizeGithubPr & normalizeGitlabMr unify PR/MR models and filterFo
   assert.equal(filterForgeItems(items, { query: "perf" }).length, 1);
 });
 
+test("GF2b: the panel shows a failed check, also when the required ones passed", () => {
+  const github = normalizeGithubPr({ number: 1, statusCheckRollup: [{ name: "cla", status: "COMPLETED", conclusion: "SUCCESS" }, { name: "unit", status: "COMPLETED", conclusion: "FAILURE" }] });
+  assert.deepEqual([github.ciState, github.checks.map((c) => c.state)], ["fail", ["pass", "fail"]]);
+  const gitlab = (group) => normalizeGitlabMr({ iid: 1, head_pipeline: { id: 5, status: "success", detailed_status: { group } } }).checks[0].name;
+  assert.deepEqual([gitlab("success"), gitlab("success-with-warnings")], ["Pipeline #5", "Pipeline #5（有任务失败，但不是必需的）"]);
+});
+
 test("GF3: classifyForgeError & buildForgeAgentPrompt produce actionable diagnostics and prompts", () => {
   assert.equal(classifyForgeError("glab: command not found", 127, "gitlab").kind, "not-installed");
   assert.equal(classifyForgeError("HTTP 401 authentication required", 1, "github").kind, "not-authenticated");

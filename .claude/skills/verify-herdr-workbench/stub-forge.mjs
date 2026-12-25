@@ -7,7 +7,7 @@
 //     "old": false (a gh that does not know the field autoMergeRequest),
 //     "runs": [{ "databaseId": 11, "headSha": "<sha>", "status": "completed", "conclusion": "failure", "workflowName": "CI", "url": "https://github.com/o/r/actions/runs/11" }],
 //     "prs": { "7": { "state": "open" | "merged" | "closed", "conflict": false, "sha": "a1",
-//       "checks": [{ "name": "test", "id": 1, "state": "running" | "pass" | "fail", "required": false }],
+//       "checks": [{ "name": "test", "id": 1, "state": "running" | "pass" | "fail", "required": false, "may": false (GitLab: it may fail) }],
 //       "comments": [{ "id": 1, "by": "bob", "as": "NONE", "at": "2026-01-01T00:00:00Z", "body": "text",
 //                      "system": false (GitLab's own, as for an approval), "review": "APPROVED", "lines": [{ "path": "a.js", "line": 3, "body": "text" }] }] } } }  a review, when it has these
 // The sidebar asks for many branches at once, in many repositories: a pull request has "head": "f7" (its branch), "from": "o/r",
@@ -18,10 +18,10 @@ import path from "node:path";
 const [base, name, ...args] = process.argv.slice(2);
 const world = { me: "me", public: false, members: [], mode: "", log: "it broke", prs: {}, ...JSON.parse(fs.readFileSync(path.join(base, "forge.json"), "utf8")) };
 const query = args.find((a) => a.startsWith("query=")) ?? "";
-const batch = [...query.matchAll(/(r\d+): (?:repository\(owner: "(.*?)", name: "(.*?)"\)|project\(fullPath: "(.*?)"\))|(h\d*): \w+\((?:headRefName|sourceBranches): (\[.*?\]|".*?")|(n\d*): \w+\((?:number|iids): (\[.*?\]|\d+)/g)]
-  .reduce((repos, [, r, owner, name, full, h, heads, n, numbers]) => {
+const batch = [...query.matchAll(/(r\d+): (?:repository\(owner: "(.*?)", name: "(.*?)"\)|project\(fullPath: "(.*?)"\))|(h\d*): \w+\((?:headRefName|sourceBranches): (\[.*?\]|".*?"), first: (\d+)|(n\d*): \w+\((?:number|iids): (\[.*?\]|\d+)/g)]
+  .reduce((repos, [, r, owner, name, full, h, heads, first, n, numbers]) => {
     if (r) repos.push({ r, at: full ?? `${owner}/${name}`, asks: [] });
-    else repos.at(-1).asks.push(h ? { as: h, heads: [JSON.parse(heads)].flat() } : { as: n, numbers: [JSON.parse(numbers)].flat().map(String) });
+    else repos.at(-1).asks.push(h ? { as: h, heads: [JSON.parse(heads)].flat(), first: Number(first) } : { as: n, numbers: [JSON.parse(numbers)].flat().map(String) });
     return repos;
   }, []);
 const said = args.map((a) => (a.startsWith("query=") ? ["query", ...batch.map((b) => `${b.at}(${b.asks.flatMap((x) => x.heads ?? x.numbers)})`)].join(" ") : a)).join(" ");
@@ -47,12 +47,16 @@ const github = (n) => {
     files: [], commits: [], statusCheckRollup: p.checks.map(run),
   };
 };
+const pipeline = (checks) => {
+  const all = checks.map((c) => (c.may && c.state === "fail" ? "warn" : c.state)), status = all.includes("running") ? "running" : all.includes("fail") ? "failed" : "success";
+  return { status, group: status === "success" && all.includes("warn") ? "success-with-warnings" : status };
+};
 const gitlab = (n) => {
-  const p = of(n), all = p.checks.map((c) => c.state), status = all.includes("running") ? "running" : all.includes("fail") ? "failed" : "success";
+  const p = of(n), { status, group } = pipeline(p.checks);
   return {
     iid: Number(n), title: `Change ${n}`, description: "Body", state: p.state === "open" ? "opened" : p.state, has_conflicts: p.conflict, merge_status: p.conflict ? "cannot_be_merged" : "can_be_merged",
     sha: p.sha, source_branch: `f${n}`, target_branch: "main", author: { username: "alice" }, web_url: `https://gitlab.com/g/p/-/merge_requests/${n}`, updated_at: updated(p),
-    user_notes_count: p.comments.length, head_pipeline: all.length ? { id: 11, status, web_url: "https://gitlab.com/g/p/-/pipelines/11" } : null,
+    user_notes_count: p.comments.length, head_pipeline: p.checks.length ? { id: 11, project_id: 1, status, detailed_status: { group }, web_url: "https://gitlab.com/g/p/-/pipelines/11" } : null,
   };
 };
 // What the sidebar's request gets: every repository under its own name in the request, null for one nobody told us of.
@@ -62,15 +66,15 @@ function many() {
     const its = { state: "open", sha: "a1", checks: [], head: `f${n}`, from: at, draft: false, at: DAY, ...p }, all = its.checks.map((c) => c.state);
     return name === "glab"
       ? { iid: n, webUrl: `https://gitlab.com/${at}/-/merge_requests/${n}`, state: its.state === "open" ? "opened" : its.state, draft: its.draft, updatedAt: its.at, sourceBranch: its.head, diffHeadSha: its.sha, sourceProject: { fullPath: its.from },
-        headPipeline: all.length ? { status: all.includes("running") ? "RUNNING" : all.includes("fail") ? "FAILED" : "SUCCESS" } : null }
+        headPipeline: all.length ? { status: pipeline(its.checks).status.toUpperCase(), detailedStatus: { group: pipeline(its.checks).group } } : null }
       : { number: Number(n), url: `https://github.com/${at}/pull/${n}`, state: its.state.toUpperCase(), isDraft: its.draft, updatedAt: its.at, headRefName: its.head, headRefOid: its.sha, headRepository: { nameWithOwner: its.from },
         last: { nodes: [{ commit: { statusCheckRollup: all.length ? { state: all.includes("fail") ? "FAILURE" : all.includes("running") ? "PENDING" : "SUCCESS" } : null } }] }, commits: { nodes: [...its.shas ?? [], its.sha].map((oid) => ({ commit: { oid } })) } };
   };
   return { ...name === "gh" && { rateLimit: { remaining: world.remaining ?? 4990, resetAt: world.resetAt ?? DAY } }, ...Object.fromEntries(batch.map(({ r, at, asks }) => {
     const prs = known(at) && Object.entries(known(at)).map(([n, p]) => [n, pull(at, n, p)]);
-    return [r, prs ? Object.fromEntries(asks.map(({ as, heads, numbers }) => {
-      const hits = prs.filter(([n, p]) => (heads ? heads.includes(p.headRefName ?? p.sourceBranch) : numbers.includes(n))).map(([, p]) => p);
-      return [as, numbers && name === "gh" ? hits[0] ?? null : { nodes: hits }];
+    return [r, prs ? Object.fromEntries(asks.map(({ as, heads, numbers, first }) => {
+      const hits = prs.filter(([n, p]) => (heads ? heads.includes(p.headRefName ?? p.sourceBranch) : numbers.includes(n))).map(([, p]) => p).sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+      return [as, numbers && name === "gh" ? hits[0] ?? null : { nodes: hits.slice(0, first) }];
     })) : null];
   })) };
 }

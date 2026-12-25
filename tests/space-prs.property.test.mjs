@@ -67,6 +67,22 @@ test("SP2: one from a fork, and never a stranger's with the same name", { skip: 
   assert.deepEqual(refs(await r.prs("feat")), {}, "it is pushed to another repository");
 });
 
+test("SP2b: the newer ones of strangers with the same name do not hide it", { skip: NO_SH }, async () => {
+  const r = repo({ origin: "https://github.com/me/app.git", upstream: "https://github.com/acme/app.git" });
+  const others = Array.from({ length: 6 }, (_, i) => [20 + i, { head: "patch-1", from: `stranger${i}/app`, at: `2026-06-0${i + 1}T00:00:00Z` }]);
+  world({ "me/app": {}, "acme/app": { 8: { head: "patch-1", from: "me/app" }, ...Object.fromEntries(others) } });
+  r.branch("patch-1");
+  assert.deepEqual(refs(await r.prs("patch-1")), { "patch-1": "#8" });
+});
+
+test("SP2c: a check that failed is seen, also when the required ones passed", { skip: NO_SH }, async () => {
+  const r = repo({ origin: "https://github.com/acme/app.git", lab: "https://gitlab.com/g/p.git" });
+  world({ "acme/app": { 1: { head: "a", checks: [{ state: "pass", required: true }, { state: "fail" }] } }, "g/p": { 2: { head: "b", checks: [{ state: "pass" }, { state: "fail", may: true }] }, 3: { head: "c", checks: [{ state: "pass" }] } } });
+  r.refs("a", "b", "c");
+  const got = await r.prs("a", "b", "c");
+  assert.deepEqual([got.a.ci, got.b.ci, got.c.ci], ["fail", "part", "pass"]);
+});
+
 test("SP3: the branches that a worktree of a pull request makes, and what gh follows", { skip: NO_SH }, async () => {
   const r = repo({ origin: "https://github.com/me/app.git", "up-stream": "https://github.com/acme/app.git", lab: "https://gitlab.com/g/sub/p.git" });
   world({ "me/app": { 7: {}, 70: { head: "pr-7-fix" } }, "acme/app": { 7: { state: "merged" }, 12: {} }, "g/sub/p": { 7: { draft: true, checks: [{ state: "running" }] } } });
@@ -345,7 +361,7 @@ test("SP13: every state can be read without its color, and a click opens the pag
   view.prs = w.prs;
   const seen = {};
   for (const [name, pr] of Object.entries({
-    plain: {}, pass: { ci: "pass" }, fail: { ci: "fail" }, pending: { ci: "pending" }, draft: { draft: true, ci: "fail" }, merged: { state: "merged", ci: "pass" }, closed: { state: "closed", draft: true }, gitlab: { ref: "!4" },
+    plain: {}, pass: { ci: "pass" }, part: { ci: "part" }, fail: { ci: "fail" }, pending: { ci: "pending" }, draft: { draft: true, ci: "fail" }, merged: { state: "merged", ci: "pass" }, closed: { state: "closed", draft: true }, gitlab: { ref: "!4" },
   })) {
     w.prs.prs.set(`${g("r0").repo}\0b0`, { ref: "#12", state: "open", draft: false, ci: "", url: "https://github.com/o/r/pull/12", ...pr });
     const el = row("pr-a");
@@ -353,9 +369,10 @@ test("SP13: every state can be read without its color, and a click opens the pag
   }
   assert.deepEqual(seen, {
     plain: ["#12", "PR #12。点击在浏览器打开"], pass: ["#12 ✓", "PR #12：检查通过。点击在浏览器打开"], fail: ["#12 ✕", "PR #12：检查没有通过。点击在浏览器打开"], pending: ["#12 ●", "PR #12：检查还在跑。点击在浏览器打开"],
+    part: ["#12 !", "PR #12：必需的检查通过，有的任务失败。点击在浏览器打开"],
     draft: ["#12 草稿 ✕", "PR #12：草稿，检查没有通过。点击在浏览器打开"], merged: ["#12 已合并", "PR #12：已合并。点击在浏览器打开"], closed: ["#12 已关闭", "PR #12：已关闭。点击在浏览器打开"], gitlab: ["!4", "MR !4。点击在浏览器打开"],
   });
-  assert.equal(new Set(Object.values(seen).map(([text]) => text)).size, 8);
+  assert.equal(new Set(Object.values(seen).map(([text]) => text)).size, 9);
 
   const button = row("pr-a");
   cx.stopped = false; button.handlers["on_mouse_down:left"]({}, cx);

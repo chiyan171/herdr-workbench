@@ -21,7 +21,7 @@ export function newsOf({ told, onPass }, seen) {
     end,
     failing: end ? [] : seen.failing.filter((c) => !told.failing.includes(c.id)),
     conflict: !end && seen.conflict === true && !told.conflict,
-    passed: !end && onPass && seen.passed && !told.passed,
+    passed: !end && onPass && seen.passed && !told.passed, rest: seen.rest,
     talk: fresh.filter((c) => c.trusted), others: fresh.filter((c) => !c.trusted).length,
   };
   return end || news.failing.length || news.conflict || news.passed || news.talk.length ? news : null;
@@ -35,7 +35,7 @@ const knowing = (seen, { since = seen.newest, seen: ids = [], conflict = null } 
 
 const brief = (n, item) => [
   n.end && (item.state === "merged" ? "已合并" : "已关闭"), n.failing.length && `${n.failing.length} 个检查失败`,
-  n.conflict && "出现冲突", n.passed && "检查都通过了", n.talk.length && `${n.talk.length} 条新评论`,
+  n.conflict && "出现冲突", n.passed && (n.rest.length ? `必需的检查都通过了，另有 ${n.rest.length} 个没有通过` : "检查都通过了"), n.talk.length && `${n.talk.length} 条新评论`,
 ].filter(Boolean).join("、");
 
 const refuse = (message) => Object.assign(new Error(message), { statusCode: 400 });

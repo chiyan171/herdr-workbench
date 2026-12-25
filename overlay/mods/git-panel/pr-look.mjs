@@ -4,6 +4,7 @@
 //   { op: "who", provider, repo, machine }        logins: the accounts the person and the agent on `machine` write with
 //   { op: "look", provider, repo, number, own, seen, mark }
 //        item (as in forge-core.js), failing: [{ id, name, url }], conflict (null: not known), passed, quota,
+//        rest: [{ name, state }], with `passed` the checks that are not required and failed or still run,
 //        talk: [{ id, author, kind, at, text, trusted }] by others than `own`, newest: when the last comment came.
 //        GitLab: talk is null when nothing moved since the look that gave `mark`, and whom to trust is asked for new ones only.
 //   { op: "text", item, repo, news }              text: what to tell the agent, with the logs of news.failing
@@ -75,7 +76,7 @@ const MORE = `query($owner: String!, $name: String!, $number: Int!, $sha: GitObj
   repository(owner: $owner, name: $name) { object(oid: $sha) { ... on Commit { statusCheckRollup { contexts(first: 100, after: $after) { ${CHECKS} } } } } }
 }`;
 const FAILED = /^(FAILURE|ERROR|TIMED_OUT|STARTUP_FAILURE)$/; // not one that was cancelled, or waits for a person's approval
-const MAY_WRITE = ["OWNER", "MEMBER", "COLLABORATOR"];
+const INSIDE = ["OWNER", "MEMBER", "COLLABORATOR"]; // of the project. GitHub does not say who of them may write
 
 async function lookGithub() {
   const [owner, name] = parts;
@@ -92,7 +93,8 @@ async function lookGithub() {
   }
   const item = normalizeGithubPr({ ...pr, comments: null, reviews: null, statusCheckRollup: contexts.map((c) => ({ ...c, workflowName: c.checkSuite?.workflowRun?.workflow?.name })) });
   const needed = item.checks.filter((_c, i) => contexts[i].isRequired), count = needed.length ? needed : item.checks;
-  const own = new Set([...job.own, data.viewer.login.toLowerCase()]), trusts = (c) => data.repository.isPrivate || MAY_WRITE.includes(c.authorAssociation);
+  const well = (c) => c.state === "pass" || c.state === "neutral", passed = count.some((c) => c.state === "pass") && count.every(well);
+  const own = new Set([...job.own, data.viewer.login.toLowerCase()]), trusts = (c) => data.repository.isPrivate || INSIDE.includes(c.authorAssociation);
   const said = (c, kind, at, body) => ({ id: c.id, author: c.author?.login ?? "ghost", kind, at: Date.parse(at), text: body.slice(0, MOST_TEXT), trusted: trusts(c) });
   const talk = [
     ...pr.comments.nodes.map((c) => said(c, "评论", c.createdAt, c.body)),
@@ -104,7 +106,7 @@ async function lookGithub() {
   return {
     item, sha: pr.headRefOid,
     failing: item.checks.flatMap((c, i) => (FAILED.test(contexts[i].conclusion || contexts[i].state) ? [{ id: c.id ?? `${c.name} ${contexts[i].createdAt}`, name: c.name, url: c.url }] : [])),
-    passed: count.some((c) => c.state === "pass") && count.every((c) => c.state === "pass" || c.state === "neutral"),
+    passed, rest: passed ? item.checks.filter((c) => !well(c)).map(({ name, state }) => ({ name, state })) : [],
     conflict: { CONFLICTING: true, MERGEABLE: false }[pr.mergeable] ?? null,
     talk: talk.filter((c) => !own.has(c.author.toLowerCase())), newest: talk.at(-1)?.at ?? 0,
     quota: data.rateLimit && { remaining: data.rateLimit.remaining, resetAt: Date.parse(data.rateLimit.resetAt) },
@@ -136,10 +138,13 @@ async function lookGitlab() {
       trusted: !members || members.includes(n.author?.id),
     }));
   }
+  // Its jobs that may fail are what other servers call not required.
+  const rest = pipeline?.detailed_status?.group !== "success-with-warnings" ? [] : await api(`projects/${pipeline.project_id}/pipelines/${pipeline.id}/jobs?scope%5B%5D=failed&per_page=50`)
+    .then((jobs) => jobs.map((j) => ({ name: `${j.stage} / ${j.name}`, state: "fail" })), () => [{ name: item.checks[0].name, state: "fail" }]);
   return {
     item, sha: mr.sha, mark, talk, newest, quota: null,
     failing: pipeline?.status === "failed" ? item.checks.map(({ id, name, url }) => ({ id, name, url })) : [],
-    passed: pipeline?.status === "success",
+    passed: pipeline?.status === "success", rest,
     conflict: /^(unchecked|checking|cannot_be_merged_re)/.test(mr.merge_status) ? null : Boolean(mr.has_conflicts),
   };
 }
