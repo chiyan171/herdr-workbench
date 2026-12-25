@@ -11,7 +11,7 @@ import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { text } from "node:stream/consumers";
-import { accountEnv, readForgeConfig } from "./account-env.mjs";
+import { envFor, readForgeConfig, surroundings } from "./account-env.mjs";
 import { failedChecks, logEnd } from "./ci-logs.js";
 import { buildWatchPrompt, classifyForgeError, normalizeGithubPr, normalizeGitlabMr } from "./forge-core.js";
 import { findToolBin } from "./platform-runtime.js";
@@ -25,7 +25,7 @@ const host = parts.length > 2 ? parts.shift() : gitlab ? "gitlab.com" : "github.
 const MOST_TEXT = 2000; // of a comment
 
 const config = await readForgeConfig(path.join(APP_HOME, "data/git-panel/forge-config.json"), HOME);
-const env = { ...process.env, ...accountEnv(config, provider, repo) };
+const env = envFor(config, provider, repo);
 const bin = (await findToolBin(gitlab ? "glab" : "gh", { home: HOME, appHome: APP_HOME, platform: process.platform, noSubprocess: true })) || (gitlab ? "glab" : "gh");
 
 function run(program, args, { env: as = env, timeout = 25000 } = {}) {
@@ -51,7 +51,7 @@ async function who() {
   const login = (r) => { const u = json(r.stdout); return u?.login ?? u?.username; };
   const all = await Promise.all([
     run(bin, ask),
-    run(bin, ask, { env: process.env }), // the agent types `gh` itself, without the account of the panel
+    run(bin, ask, { env: surroundings(provider, host) }), // the agent types `gh` itself, without the account of the panel
     job.machine && run("hc", ["exec", "--on", job.machine, "--", gitlab ? "glab" : "gh", ...ask]),
   ]);
   return { logins: [...new Set([...all.filter(Boolean).map(login), ...config[provider].profiles.map((p) => p.username)].filter(Boolean).map((l) => l.toLowerCase()))] };

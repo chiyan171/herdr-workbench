@@ -18,6 +18,7 @@ after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 let busy = 0;
 const env = { ...process.env, LC_ALL: "C", GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" };
 W.exec = async (cmd, args, opts = {}) => {
+  if (/env-run\.mjs$/.test(args[0])) [cmd, args] = ["env", args.slice(2)]; // what it does with the account: forge-account.property.test.mjs
   const gh = args.findIndex((a) => /(^|\/)(gh|glab)$/.test(a));
   if (cmd !== "git" && (gh >= 0 || !["sh", "env"].includes(cmd))) {
     return W.forge && gh >= 0 ? { code: 0, stderr: "", stdout: await W.forge(args.slice(gh + 1), opts) } : { code: 127, stdout: "", stderr: `${cmd}: not found` };

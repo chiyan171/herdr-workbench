@@ -9,9 +9,9 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { accountEnv, readForgeConfig } from "./account-env.mjs";
+import { envFor, readForgeConfig } from "./account-env.mjs";
 import { accountHosts, accountOf } from "./forge-account.js";
-import { classifyForgeError, detectRemotes, parseRemoteUrl, repoMatchesConfiguredHost } from "./forge-core.js";
+import { classifyForgeError, detectRemotes, parseRemoteUrl } from "./forge-core.js";
 import { findToolBin } from "./platform-runtime.js";
 
 const HOME = os.homedir(), MIN = 60000;
@@ -72,18 +72,6 @@ function wantsOf(branch, { all, byName, at }, hosts) {
   const repos = [...new Map(all.map((r) => [r.spec.toLowerCase(), r])).values()];
   return repos.map((r) => ({ in: r, head, from: (pushed ? [pushed] : repos).filter((x) => x.instanceKey === r.instanceKey).map((x) => x.repoPath.toLowerCase()) }))
     .filter((want) => want.from.length);
-}
-
-// Nobody chose to ask these servers: a repository names them. A token of the surroundings that gh or glab would send to any
-// server goes only to the one that is named with it. (gh keeps GH_TOKEN for github.com by itself.)
-const LOOSE = {
-  github: { tokens: ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"], server: process.env.GH_HOST },
-  gitlab: { tokens: ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"], server: process.env.GITLAB_HOST || process.env.GITLAB_URI || process.env.GL_HOST },
-};
-function envFor(config, provider, repo) {
-  const env = { ...process.env }, { tokens, server } = LOOSE[provider];
-  if (!repoMatchesConfiguredHost(repo, server, provider)) for (const name of tokens) delete env[name];
-  return Object.assign(env, accountEnv(config, provider, repo));
 }
 
 const q = JSON.stringify; // a string of GraphQL is one of JSON

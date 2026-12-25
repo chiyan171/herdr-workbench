@@ -11,6 +11,9 @@ export function bindPlaces(provider, repo) {
   return parts.slice(1).map((_, i) => parts.slice(0, parts.length - i).join("/"));
 }
 
+/** The server that a call about `repo` goes to, "" when it names none. */
+export const serverOf = (provider, repo) => bindPlaces(provider, repo)[0]?.split("/")[0] ?? "";
+
 /** The account of `repo`. `config`: one provider's part of the config. `boundBy`: the place that chose it, null when it is just the active one. */
 export function accountOf(config, provider, repo) {
   for (const place of bindPlaces(provider, repo)) {

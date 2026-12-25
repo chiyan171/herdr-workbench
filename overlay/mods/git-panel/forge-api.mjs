@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { accountEnv, readForgeConfig } from "./account-env.mjs";
+import { envFor, readForgeConfig } from "./account-env.mjs";
 import { splitRepo } from "./review-core.js";
 
 export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -26,7 +26,7 @@ export function connect({ dir, bin, provider, repo }) {
   let accounts = null;
   const envOf = async (about) => {
     accounts ??= readForgeConfig(path.join(dir, "..", "forge-config.json")).catch(() => { throw new Trouble("refused", "读不到 Git 面板的账号，什么也没有发出"); });
-    return { ...process.env, ...accountEnv(await accounts, provider, about) };
+    return envFor(await accounts, provider, about);
   };
   /** Where the API has a repository of this server, by its path there. */
   const project = (where) => (gitlab ? `projects/${encodeURIComponent(where)}` : `repos/${where.split("/").map(encodeURIComponent).join("/")}`);

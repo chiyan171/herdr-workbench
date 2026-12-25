@@ -5,7 +5,7 @@ import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
 import { askHelper } from "./pr-store.js";
 const app = () => herdr.window?.();
-import { accountFor, accountHosts, accountOf, bindAccount, withFound } from "./forge-account.js";
+import { accountFor, accountHosts, accountOf, bindAccount, serverOf, withFound } from "./forge-account.js";
 import {
   buildForgeEnvPairs, classifyForgeError, detectRemotes,
   extractForgeImportSources, isCliMissingError,
@@ -159,17 +159,15 @@ export async function detectForgeImportSources(provider = "github", { force = fa
   if (key === "gitlab") {
     if (entry.cli.host && !entry.cli.token) {
       const glBin = await findBin("glab", null);
-      const glPromise = isWinPlatform(app()?.platform)
-        ? exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `$env:GLAB_CHECK_UPDATE='0'; $env:GLAB_SEND_TELEMETRY='false'; & ${psQuote(glBin)} auth status --hostname ${psQuote(entry.cli.host)} --show-token`], { cwd: h, timeout: 5000 })
-        : exec("env", ["GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false", glBin, "auth", "status", "--hostname", entry.cli.host, "--show-token"], { cwd: h, timeout: 5000 });
-      const r = await glPromise.catch(() => null);
+      const r = await runSecretEnvExec({ env: ["GLAB_CHECK_UPDATE=0", "GLAB_SEND_TELEMETRY=false"], provider: "gitlab", server: entry.cli.host },
+        glBin, ["auth", "status", "--hostname", entry.cli.host, "--show-token"], { cwd: h, timeout: 5000 }).catch(() => null);
       const comb = `${r?.stdout ?? ""}\n${r?.stderr ?? ""}`;
       const m = /keyring:\s*(\S+)/i.exec(comb) || /Token[^\n:]*:\s*(\S+)/i.exec(comb);
       if (m?.[1]) { entry.cli.token = m[1].trim(); entry.cli.source = "glab-keyring"; entry.cli.available = true; }
     }
   } else if (!entry.cli.token) {
     const ghBin = await findBin("gh", null);
-    const r = await exec(ghBin, ["auth", "token"], { cwd: h, timeout: 4000 }).catch(() => null);
+    const r = await exec(ghBin, ["auth", "token", "--hostname", entry.cli.host || "github.com"], { cwd: h, timeout: 4000 }).catch(() => null);
     if (r?.code === 0 && r.stdout?.trim()) {
       entry.cli.token = r.stdout.trim();
       entry.cli.source = entry.cli.source || "gh-keyring";
@@ -264,23 +262,13 @@ export async function findBin(name, on) {
   return binCache[name];
 }
 
-function runWinEnvExec(envPairs, bin, args, { cwd, timeout }) {
-  const assigns = [];
-  for (const pair of envPairs) {
-    const eq = pair.indexOf("=");
-    if (eq > 0) assigns.push(`$env:${pair.slice(0, eq)}=${psQuote(pair.slice(eq + 1))}`);
-  }
-  const cmd = `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${assigns.join("; ")}${assigns.length ? "; " : ""}& ${[bin, ...args].map(psQuote).join(" ")}`;
-  return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { cwd, timeout });
-}
-
-// For variables with a token or a proxy's password in them: see env-run.mjs.
-async function runSecretEnvExec(env, bin, args, { cwd, on, timeout }) {
+// Through env-run.mjs: `job` is what its file says besides how to run it.
+async function runSecretEnvExec(job, bin, args, { cwd, on, timeout }) {
   const at = { exec, home: home(), appHome: appHome(), platform: app()?.platform };
   const [node, hc] = await Promise.all([findNodeBin(at), on && findToolBin("hc", at)]);
   const file = privateFile("env");
   try {
-    await writePrivate(file, JSON.stringify({ env, ms: timeout - 500, on, cwd: cwd ?? "", hc: hc || "hc" }));
+    await writePrivate(file, JSON.stringify({ ...job, ms: timeout - 500, on, cwd: cwd ?? "", hc: hc || "hc" }));
     return await exec(node || "node", [`${appHome()}/mods/git-panel/env-run.mjs`, file, bin, ...args], { cwd: on ? home() : cwd, timeout });
   } finally {
     await unlink(file).catch(() => {});
@@ -292,11 +280,11 @@ export async function accountExec(provider, { on = null, cfg = null, repo = "" }
   // Never leak configured instance A's host/token into CLI calls targeting a different instance B!
   // Uses explicit structured `repo` parameter (never argv parsing) so `--body "--repo=..."` can never spoof host matching.
   const account = cfg ?? accountFor((await loadForgeConfig())[provider], provider, repo);
-  const envPairs = stripLocalProxyEnv(buildForgeEnvPairs(provider, account), Boolean(on));
-  if (account.token || account.proxy) return (bin, args, opts) => runSecretEnvExec(envPairs, bin, args, { ...opts, on });
-  return !on && isWinPlatform(app()?.platform)
-    ? (bin, args, opts) => runWinEnvExec(envPairs, bin, args, opts)
-    : (bin, args, opts) => exec("env", [...envPairs, bin, ...args], opts);
+  const env = stripLocalProxyEnv(buildForgeEnvPairs(provider, account), Boolean(on)), server = serverOf(provider, repo) || account.host || "";
+  // The shortest way, for a call with no secret in `env` and to github.com: gh gives that server no token of another one.
+  const plain = !account.token && !account.proxy && (on || !isWinPlatform(app()?.platform) && provider === "github" && /^(github\.com)?$/i.test(server));
+  return plain ? (bin, args, opts) => exec("env", [...env, bin, ...args], opts)
+    : (bin, args, opts) => runSecretEnvExec({ env, provider, server }, bin, args, { ...opts, on });
 }
 
 export async function runCli(provider, args, { cwd, on, timeout = TIMEOUT, cfg = null, localOnly = true, repo = "" } = {}) {

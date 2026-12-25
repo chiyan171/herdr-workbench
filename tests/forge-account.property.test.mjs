@@ -361,3 +361,42 @@ test("FA11: the server that glab knows goes to the active account only", async (
   assert.equal(accountEnv(config, "gitlab", "gitlab.com/x/p").GITLAB_TOKEN, undefined);
   if (!NO_SH) assert.deepEqual((await cli.loadForgeConfig(true)).gitlab.profiles.map((p) => [p.host, p.token]), config.gitlab.profiles.map((p) => [p.host, p.token]), "the panel finds the same");
 });
+
+test("FA12: a token of the surroundings goes to the server that is named with it, whoever asks", { skip: NO_SH }, async (t) => {
+  const clean = () => { for (const k of ["GITLAB_TOKEN", "GITLAB_HOST", "GH_ENTERPRISE_TOKEN", "GH_HOST"]) delete env[k]; };
+  t.after(clean);
+  const dir = path.join(APP, "data/git-panel/reviews"), job = at("job-loose");
+  fs.mkdirSync(dir, { recursive: true });
+  const ways = {
+    "pr-look.mjs": (provider, repo) => look({ provider, repo }),
+    "pr-look.mjs, for the agent": (provider, repo) => look({ op: "who", provider, repo }),
+    "review-cli.mjs": (provider, repo) => new Promise((done) => {
+      fs.writeFileSync(job, JSON.stringify({ op: "load", dir, id: "x", pr: { provider, repo, number: 1 }, bin: at("bin", provider === "gitlab" ? "glab" : "gh") }));
+      execFile(process.execPath, [fileURLToPath(new URL("git-panel/review-cli.mjs", MODS)), job], { env }, done);
+    }),
+    "the panel": (provider, repo) => cli.runCli(provider, ["api", "user"], { cwd: HOME, repo }),
+    "the panel, an account that is not saved": (provider, repo) => cli.runCli(provider, ["api", "user"], { cwd: HOME, cfg: { host: repo.split("/")[0], token: "" } }),
+  };
+  for (const [provider, own, more] of [["gitlab", "gitlab.corp", { GITLAB_TOKEN: "tok-loose", GITLAB_HOST: "https://gitlab.corp/" }], ["github", "ghe.corp", { GH_ENTERPRISE_TOKEN: "tok-loose", GH_HOST: "ghe.corp" }]]) {
+    clean(); Object.assign(env, more);
+    for (const [name, ask] of Object.entries(ways)) for (const [server, token] of [[own, "tok-loose"], ["other.test", null]]) {
+      fs.rmSync(at("calls"), { force: true });
+      await ask(provider, `${server}/o/r`);
+      const got = lines("calls");
+      assert.ok(got.length, name);
+      for (const c of got) assert.equal(c.token, token, `${name}: ${provider} on ${server}`);
+    }
+  }
+});
+
+test("FA13: on Windows a comment arrives as it was written, whoever is logged in", { skip: NO_SH }, async () => {
+  W.platform = "windows";
+  for (const body of ['Rename "foo" to "bar"', 'say "a b" twice', 'x " --repo "other/repo', "it's $env:PATH `n %PATH% \\", "two\nlines"]) {
+    fs.rmSync(at("calls"), { force: true });
+    await cli.commentItem("github", 7, body, { cwd: HOME, repo: "acme/app" });
+    const { args } = lines("calls")[0];
+    assert.equal(args[args.indexOf("--body") + 1], body);
+    assert.equal(args[args.indexOf("--repo") + 1], "acme/app");
+  }
+  assert.ok(!W.ran.some(([cmd]) => /powershell/i.test(cmd)));
+});
