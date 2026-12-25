@@ -8,6 +8,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+import { mulberry32 } from "./fuzz-rng.mjs";
 import { agentIn, GATES } from "../scripts/finish-work.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -239,6 +240,49 @@ test("FIN11: a branch made with hooks off belongs to whoever commits on it first
   const r = L.finish("t1", "quiet");
   assert.equal(r.code, 0, r.out);
   assert.equal(L.ok("git branch --format='%(refname:short)'"), "dev\nidle");
+});
+
+test("FIN12: whoever makes, merges, deletes and finishes what, no commit and no open file is lost, and a branch comes home only through its own session, whole and leaving nothing behind", posix, (t) => {
+  const SEED = 0xf12, seen = {};
+  for (let round = 0; round < 2; round++) {
+    const rnd = mulberry32(SEED + round), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)], L = lab(t), log = [], who = ["t1", "t2"], lanes = new Map();
+    const acts = ["make", "make, hooks off", "make, hooks off", "commit", "open file", "merge", "merge", "delete", "take away", "finish", "finish", "finish other"].map((act) => [rnd(), act]).sort(([a], [b]) => a - b).map(([, act]) => act);
+    const commit = (as, name) => { const file = `${name}-${log.length}.txt`; L.write(file, `${file}\n`, L.wt(name)); L.ok(`git add -A && git commit -qm ${file}`, { as, dir: L.wt(name) }); const b = lanes.get(name); b.owner ??= as; b.commits.push(L.ok("git rev-parse HEAD", { dir: L.wt(name) })); b.open = null; };
+    for (const [i, act] of ["make", "make, hooks off", ...acts].entries()) {
+      const as = pick(who), there = [...lanes].filter(([, b]) => !b.home);
+      const [name, b] = act.startsWith("make") || !there.length ? [`b${i}`] : pick(there);
+      log.push(`${as} ${b ? act : "make"} ${name}`); if (b) seen[act] = (seen[act] ?? 0) + 1;
+      const what = `seed ${SEED + round}: ${log.join(", ")}`;
+      if (!b) {
+        const off = act.endsWith("off");
+        L.ok(`git ${off ? "-c core.hooksPath=/dev/null " : ""}worktree add -q -b ${name} ../${name}`, { as });
+        lanes.set(name, { owner: off ? null : as, commits: [], open: null });
+        if (rnd() < 0.8) commit(pick(who), name);
+      } else if (act === "commit") commit(as, name);
+      else if (act === "open file") { b.open = `open ${i}\n`; L.write(`${name}-open.txt`, b.open, L.wt(name)); }
+      else if (act === "merge") L.agent(as, pick([`git merge -q ${name}`, `git merge -q --no-ff --no-edit ${name}`, `git fetch -q . ${name}:dev`]));
+      else if (act === "delete") L.agent(as, pick([`git branch -D ${name}`, `git update-ref -d refs/heads/${name}`]));
+      else if (act === "take away" && !b.owner) continue; // git asks no hook then: what nobody has on record is not held
+      else if (act === "take away") L.agent(as, `git worktree remove --force ../${name}; git branch -D ${name}`);
+      else {
+        const by = act === "finish" ? b.owner ?? as : who.find((x) => x !== b.owner), r = L.finish(by, name), may = by === b.owner && !b.open;
+        assert.equal(r.code, may ? 0 : 1, `${what} by ${by}\n${r.out}`);
+        if (may) {
+          b.home = true;
+          assert.deepEqual([fs.existsSync(L.wt(name)), L.sh(`git rev-parse -q --verify refs/heads/${name}`).code, L.sh(`git config --get-regexp '^branch\\.${name}\\.finish'`).code], [false, 1, 1], `${what}: something of it stays\n${r.out}`);
+        }
+      }
+      const all = L.ok("git rev-list --branches").split("\n"), dev = L.ok("git rev-list dev").split("\n");
+      for (const [n, x] of lanes) {
+        for (const c of x.commits) assert.deepEqual([all.includes(c), dev.includes(c)], [true, Boolean(x.home)], `${what}: a commit of ${n} is [still there, in the base]`);
+        if (x.home) continue;
+        assert.ok(fs.existsSync(L.wt(n)) || !x.commits.length && !x.open, `${what}: the folder of ${n} is gone`);
+        if (x.open) assert.equal(fs.readFileSync(path.join(L.wt(n), `${n}-open.txt`), "utf8"), x.open, `${what}: the open file of ${n}`);
+        else if (!fs.existsSync(L.wt(n)) || L.sh(`git rev-parse -q --verify refs/heads/${n}`).code) lanes.delete(n); // empty, and nobody misses it
+      }
+    }
+  }
+  for (const k of ["merge", "delete", "take away", "finish", "finish other"]) assert.ok(seen[k] > 0, JSON.stringify(seen));
 });
 
 test("FIN8: Claude is reminded once of committed work it left behind, and not while something still runs", posix, (t) => {

@@ -12,10 +12,11 @@ const execFileAsync = promisify(execFile);
 import { setTimeout as wait } from "node:timers/promises";
 
 import { windowsDocumentPath } from "../overlay/mods/file-explorer/docs.js";
+import { mulberry32 } from "./fuzz-rng.mjs";
 import { adaptKeysForPlatform, mergeKeys } from "../scripts/install-lib.mjs";
 import { runDoctor } from "../scripts/doctor.mjs";
 import {
-  daemonBaseUrl, daemonFetch, findNodeBin, isAbsPath, isWinPlatform, normSlash,
+  daemonBaseUrl, daemonFetch, findNodeBin, findToolBin, isAbsPath, isWinPlatform, normSlash,
   pathBase, pathParent, pathUnder, psQuote, readRuntimeEnv,
 } from "../overlay/mods/file-editor/platform-runtime.js";
 import * as search from "../overlay/mods/project-search/search.js";
@@ -257,6 +258,61 @@ test("WR5b: on Windows a request that changes something is sent once, also when 
     globalThis[nodeBin] = was;
     srv.closeAllConnections();
     srv.close();
+  }
+});
+
+test("WR5c: whichever of its two ways to a daemon fails, and however, a change arrives at most once, whole, and with an answer when a way works; a question is answered when any way works", async () => {
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-wr5c-")), nodeBin = Symbol.for("herdr.nodeBin.v1"), was = globalThis[nodeBin], { fetch } = globalThis;
+  globalThis[nodeBin] = "node";
+  // refused: it does not arrive. lost: it arrives, the answer does not. never: it arrives and nothing comes of it.
+  const WAYS = ["ok", "refused", "lost", "never"];
+  let arrived, ways;
+  globalThis.fetch = async (at, { method = "GET", body } = {}) => {
+    const { pathname } = new URL(at), way = pathname === "/health" ? ways.ask : ways.native;
+    if (way !== "refused" && pathname !== "/health") arrived.push([method, body]);
+    if (way === "never") return new Promise(() => {});
+    if (way !== "ok") throw new TypeError("fetch failed");
+    return Response.json({ by: "fetch" });
+  };
+  const exec = async (_node, [, arg]) => {
+    const spec = JSON.parse(arg.startsWith("@") ? fs.readFileSync(arg.slice(1), "utf8") : arg);
+    if (arg.length > 30000 || ways.rpc === "refused") return { code: 1, stdout: "" }; // Windows takes no longer command line
+    arrived.push([spec.method, spec.body]);
+    if (ways.rpc !== "ok") return { code: 1, stdout: "" };
+    return { code: 0, stdout: JSON.stringify({ ok: true, status: 200, text: '{"by":"node"}' }) };
+  };
+  try {
+    for (const platform of ["windows", "macos"]) for (const method of ["GET", "POST", "PUT", "DELETE"]) for (const size of [2, 40000]) for (const ask of WAYS) for (const native of WAYS) for (const rpc of ["ok", "refused", "lost"]) {
+      ways = { ask, native, rpc }; arrived = [];
+      const body = method === "GET" ? undefined : "看".repeat(size), what = JSON.stringify({ platform, method, size, ...ways });
+      const answer = await daemonFetch({ port: 1 }, "/x", { method, body }, { timeoutMs: 1000, sleepFn: () => wait(1), exec, appHome: app, platform }).then((r) => r.json(), () => null);
+      if (method !== "GET") assert.ok(arrived.length <= 1, `${what}: it arrived ${arrived.length} times`);
+      for (const [m, b] of arrived) assert.deepEqual([m, b ?? undefined], [method, body], `${what}: something else arrived`);
+      const works = platform !== "windows" ? native === "ok" : method === "GET" ? native === "ok" || rpc === "ok" : ask === "ok" ? native === "ok" : rpc === "ok";
+      assert.equal(Boolean(answer), works, `${what}: answered ${JSON.stringify(answer)}`);
+    }
+  } finally {
+    globalThis[nodeBin] = was; globalThis.fetch = fetch;
+    fs.rmSync(app, { recursive: true, force: true });
+  }
+});
+
+test("WR7b: a tool is the one the person's PATH gives first, and one of the usual folders only when the PATH has none", { skip: process.platform === "win32" && "the PATH is written another way there" }, async () => {
+  const SEED = 0x7b, rnd = mulberry32(SEED), root = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-wr7b-")), { PATH } = process.env, cache = Symbol.for("herdr.toolBins.v1"), was = globalThis[cache];
+  try {
+    for (let i = 0; i < 150; i++) {
+      const name = `herdr-tool-${i}`, home = path.join(root, String(i)), usual = [".local/bin", ".cargo/bin"].map((d) => path.join(home, d));
+      const onPath = [...["one", "two", "th ree"].map((d) => path.join(home, d)), ...usual.filter(() => rnd() < 0.3)].map((d) => [rnd(), d]).sort((a, b) => a[0] - b[0]).map(([, d]) => d);
+      const has = [...new Set([...onPath, ...usual])].filter(() => rnd() < 0.35);
+      for (const d of has) { fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, name), "", { mode: 0o755 }); }
+      process.env.PATH = onPath.map((d) => d + (rnd() < 0.2 ? "/" : "")).join(":") + (rnd() < 0.2 ? "::" : "");
+      delete globalThis[cache];
+      const dir = [...onPath, ...usual].find((d) => has.includes(d));
+      assert.equal(await findToolBin(name, { home, platform: "macos", noSubprocess: true }), dir ? path.join(dir, name) : null, `seed ${SEED}, case ${i}: PATH ${process.env.PATH}, in ${has}`);
+    }
+  } finally {
+    process.env.PATH = PATH; globalThis[cache] = was;
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
