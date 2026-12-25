@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "watch-home-"));
 process.env.HOME = process.env.USERPROFILE = HOME;
@@ -551,4 +552,74 @@ test("PW24: news longer than a command line arrives whole, and no file of it sta
   // Nowhere to put it: that is a text that was not sent, and no crash.
   const none = await sendText(run, path.join(b.dataRoot, "no such folder"), "idle", "t1", text);
   assert.deepEqual([none.code, JSON.parse(none.stderr).error.kind, seen.length], [1, "unavailable", 1]);
+});
+
+test("PW25: whatever comes between, each comment made while it is watched is told once, none after it was stopped, and a send that failed says why", { skip: NO_SH }, async (t) => {
+  const SEED = 0x9025, rnd = mulberry32(SEED), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)], id = encodeURIComponent("github:o/r:7"), seen = {};
+  for (let round = 0; round < 3; round++) {
+    t.mock.timers.reset();
+    const b = await box(t), log = [], owed = [];
+    let on = true, n = 0;
+    await b.watch();
+    // Asked for and stopped in one breath: the last word counts.
+    const words = async () => {
+      const last = [];
+      for (let i = 1 + int(4); i; i--) { on = rnd() < 0.5; last.push(on ? b.watch() : b.req("/watches/stop", { id })); log.push(on ? "start" : "stop"); await b.req("/health"); }
+      await Promise.all(last);
+      assert.deepEqual([Boolean(await b.one()), fs.readdirSync(path.join(b.dataRoot, "watches")).length], [on, on ? 1 : 0], `seed ${SEED}, round ${round}, ${log}: watched`);
+      if (last.length > 1 || !on) seen.words = (seen.words ?? 0) + 1;
+    };
+    const comment = () => { b.comment(++n); if (on) owed.push(`comment ${n}`); return n; };
+    for (let step = 0; step < 6; step++) {
+      const what = pick(["comment", "refused", "refused", "restart", "ahead", "words", "busy"]);
+      log.push(what); seen[what] = (seen[what] ?? 0) + 1;
+      if (what === "words") { await words(); if (on) await b.later(16); }
+      if (what === "comment") comment();
+      if (what === "refused" && on) {
+        await b.later(16);
+        const kind = pick(["held_up", "unread", "not_found", "unavailable"]), before = b.typed().length;
+        fs.writeFileSync(at("hc/t1.breaks"), kind);
+        comment();
+        await b.later(16);
+        const { note, sending } = await b.one();
+        assert.deepEqual([b.typed().length, sending, note.startsWith("没有发出：")], [before, null, true], `seed ${SEED}, round ${round}, ${log}, ${kind}: ${note}`);
+        // The person writes to the agent meanwhile. That turn is no sign that the text arrived.
+        b.agent({ turn: 50 + step });
+      }
+      if (what === "restart") { await b.daemon.close(); await b.open(); }
+      if (what === "ahead") { // the clock is wrong for a while, and somebody tells it to wait
+        const days = (1 + int(700)) * 1440;
+        b.forge.mode = pick(["limit", ""]); b.set({});
+        await b.later(days);
+        if (rnd() < 0.5) { await b.daemon.close(); await b.open(); }
+        b.forge.mode = ""; b.set({});
+        t.mock.timers.setTime(b.now -= days * MIN);
+        await b.later(0.1);
+      }
+      if (what === "busy") { b.is("working"); comment(); await b.later(16); b.is("idle"); }
+      if (rnd() < 0.4) await b.later(16);
+    }
+    for (let i = 0; i < 3; i++) await b.later(16);
+    const told = b.typed().join("\n"), times = Array.from({ length: n }, (_, i) => told.split(`comment ${i + 1}\n`).length - 1 + (told.endsWith(`comment ${i + 1}`) ? 1 : 0));
+    const want = Array.from({ length: n }, (_, i) => (owed.includes(`comment ${i + 1}`) ? 1 : 0));
+    // Stopped and asked for again, it begins with what is new then.
+    if (!log.includes("stop")) assert.deepEqual(times, want, `seed ${SEED}, round ${round}, ${log}: how often each was told\n${told}`);
+    else assert.ok(times.every((x, i) => x <= want[i]), `seed ${SEED}, round ${round}, ${log}: told ${times}, made while it was watched ${want}`);
+    await b.daemon.close();
+  }
+  for (const k of ["words", "refused", "ahead"]) assert.ok(seen[k] > 0, `${k}: ${JSON.stringify(seen)}`);
+});
+
+test("PW26: news of any length and with any text arrive whole, by a short command line, and leave no file", { skip: NO_SH }, async (t) => {
+  const SEED = 0x9026, rnd = mulberry32(SEED), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)], b = await box(t);
+  const { sendText } = await import("../overlay/mods/scheduler/pr-watch.mjs"), seen = [];
+  const run = (bin, args) => new Promise((resolve) => { seen.push(args.join(" ").length); execFile(bin, args, (e, stdout, stderr) => resolve({ code: e?.code ?? 0, stdout, stderr })); });
+  for (let i = 0; i < 14; i++) {
+    const text = `${pick(["-", "看 ", "--file x ", ""])}${Array.from({ length: int(pick([5, 400, 9000])) }, () => pick(["失败", "%PATH%", '"', "'", " & ", "\n", "$(id)", "log line ", "`", "--"])).join("")}END${i}`, what = `seed ${SEED}, case ${i}, ${text.length} characters`;
+    const r = await sendText(run, b.dataRoot, "idle,done,error", "t1", text);
+    assert.equal(r.code, 0, `${what}: ${r.stderr}`);
+    assert.ok(b.typed().at(-1) === text, `${what}: it got ${b.typed().at(-1)?.length}`);
+    assert.ok(seen.at(-1) < 1000, `${what}: a command line of ${seen.at(-1)} characters`);
+    assert.deepEqual(fs.readdirSync(b.dataRoot).filter((f) => f.startsWith("send-")), [], what);
+  }
 });

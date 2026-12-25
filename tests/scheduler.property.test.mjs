@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -24,6 +24,7 @@ import {
 import { buildModelCatalog, probeLocalModelEnv } from "../overlay/mods/scheduler/models.js";
 import { buildModelMenuRows, findMatchingWriter, schedulerAgentToTool, toolToSchedulerAgent } from "../overlay/mods/scheduler/agent-models.js";
 import { createSchedulerDaemon } from "../overlay/mods/scheduler/scheduler-daemon.mjs";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 test("SC1: non-contiguous windows + extraTimes + non-contiguous weekdays strictly skip gaps", () => {
   const sched = {
@@ -603,11 +604,16 @@ test("SC22: a prompt reaches each CLI as the prompt, however it begins, and noth
     assert.ok(typed.length + (input == null ? 0 : 1) === 1, `one prompt: ${JSON.stringify({ args, input })}`);
     return { prompt: (typed[0] ?? input).trim(), had };
   }
-  for (const agent of ["claude", "codex", "opencode", "pi", "antigravity"]) for (const prompt of ["check the PRs", "- check the PRs\n- then rest", "--help", "-p", "review", "update", "@notes.txt look", 'say "hi" & del %PATH%'])
+  const SEED = 0x5c22, { text, pick } = chance(SEED), keepsNothing = { claude: "--no-session-persistence", codex: "--ephemeral", opencode: "--archived", pi: "--no-session" };
+  const prompts = Array.from({ length: 60 }, () => `${pick(["-", "--", "-p", "--model x", "@", "=", "resume", "exec ", "看", "mcp", "\"", "'", "$"])}${text(["-", " ", "a", "\n", "--yolo", "@", "'", "\"", "%", "看一看", "{", "\\"], 8)}`.trim());
+  for (const agent of ["claude", "codex", "opencode", "pi", "antigravity"]) for (const prompt of ["check the PRs", "- check the PRs\n- then rest", "--help", "-p", "review", "update", "@notes.txt look", 'say "hi" & del %PATH%', ...prompts])
     for (const sessionMode of ["single-session", "ephemeral"]) for (const sessionId of [null, "ses_12345678"]) for (const [model, reasoningEffort, yolo] of [["", "", false], ["m-1", "high", true]]) {
       const job = { agent, prompt, sessionMode, sessionId, sessionInitialized: Boolean(sessionId), model, reasoningEffort, yolo, name: "--nightly" };
       const { prompt: got, had } = understood(buildRunSpec(job));
-      assert.equal(got, prompt, JSON.stringify(job));
+      const what = `seed ${SEED}: ${JSON.stringify(job)}`;
+      assert.equal(got, prompt, what);
+      if (sessionMode === "ephemeral" && keepsNothing[agent]) assert.ok(had.includes(keepsNothing[agent]), `${what}: leaves a conversation`);
+      if (agent === "codex") assert.ok(had.includes("--skip-git-repo-check"), `${what}: codex stops in a folder without git`);
       if (model) assert.ok(had.includes("--model"), agent);
       if (agent === "antigravity") assert.ok(had.includes("--output-format"), "it answers in JSON only when asked before the prompt");
     }
@@ -646,5 +652,183 @@ test("SC23: what has a time of day runs once a day, also when the clock is put f
   process.env.TZ = "America/Nuuk";
   for (const schedule of [{ mode: "times", times: ["23:30"], daysOfWeek: [6] }, { mode: "cron", expr: "30 23 * * 6" }]) {
     assert.deepEqual(computeNextRuns(schedule, new Date(2027, 2, 27, 12).getTime(), 2), [new Date(2027, 2, 28, 0, 0).getTime(), new Date(2027, 3, 3, 23, 30).getTime()]);
+  }
+});
+
+/** Random choices from a seed. */
+function chance(seed) {
+  const rnd = mulberry32(seed), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)];
+  return { rnd, int, pick, some: (list, p = 0.4) => list.filter(() => rnd() < p), text: (parts, n) => Array.from({ length: int(n + 1) }, () => pick(parts)).join("") };
+}
+const two = (n) => String(n).padStart(2, "0"), hm = (min) => `${two(Math.floor(min / 60))}:${two(min % 60)}`;
+
+/** The numbers a cron field stands for as `man 5 crontab` has it, or null. Tries every number instead of counting up. A step without an end goes to `last`: 7 is Sunday too. */
+function cronNumbers(field, min, max, last = max) {
+  const all = new Set();
+  for (const part of field.split(",")) {
+    const m = /^(?:(\*)|([0-9]+)(?:-([0-9]+))?)(?:\/([0-9]+))?$/.exec(part);
+    if (!m) return null;
+    const step = Number(m[4] ?? 1), from = m[1] ? min : Number(m[2]), to = m[1] ? last : m[3] ? Number(m[3]) : m[4] ? last : from;
+    if (!step || from < min || to > max || from > to) return null;
+    for (let n = min; n <= max; n++) if (n >= from && n <= to && (n - from) % step === 0) all.add(n);
+  }
+  return all;
+}
+
+test("SC24: any task is due at the minutes its schedule names and at no other, found with few looks, and what is no schedule is never due", (t) => {
+  const SEED = 0x5c24, { int, pick, some, rnd } = chance(SEED), MIN = 60000, DAYS = 9;
+  const Real = Date;
+  let looks = 0;
+  class Counted extends Real { constructor(...a) { super(...a); if (++looks > 600000) throw new Error("looks without end"); } }
+  const nextRuns = (...args) => { looks = 0; globalThis.Date = Counted; try { return computeNextRuns(...args); } finally { globalThis.Date = Real; } };
+  const range = (from, to) => { const a = from + int(to - from + 1), b = from + int(to - from + 1); return [Math.min(a, b), Math.max(a, b)]; };
+  const field = (from, to) => Array.from({ length: 1 + int(3) }, () => {
+    const [a, b] = range(from, to);
+    return pick(["*", `${a}`, `${a}`, `${a}-${b}`]) + pick(["", "", `/${1 + int(to)}`]);
+  }).join(",");
+  const spoil = (text) => { const at = int(text.length + 1); return text.slice(0, at) + pick(["-", "/", ",", ".", ".5", "+", "x", "e1", "0", "9", "*", "–"]) + text.slice(at + int(2)); };
+  const week = (days) => (d) => days.includes(d.getUTCDay());
+  const make = {
+    // The month days win over the weekdays: the form says "留空按星期".
+    times() { const days = some([0, 1, 2, 3, 4, 5, 6]), dom = some(Array.from({ length: 31 }, (_, i) => i + 1), pick([0, 0.2])), times = Array.from({ length: 1 + int(3) }, () => int(1440));
+      return { schedule: { mode: "times", times: times.map(hm), daysOfWeek: days, daysOfMonth: dom }, ok: days.length + dom.length > 0, due: (d, m) => times.includes(m) && (dom.length ? dom.includes(d.getUTCDate()) : week(days)(d)) }; },
+    windows() { const days = some([0, 1, 2, 3, 4, 5, 6]), wins = Array.from({ length: int(3) }, () => range(0, 1439)), extra = Array.from({ length: int(3) }, () => int(1440)), step = 1 + int(pick([20, 720]));
+      return { schedule: { mode: "windows", daysOfWeek: days, windows: wins.map(([a, b]) => ({ start: hm(a), end: hm(b) })), everyMinutes: step, extraTimes: extra.map(hm) }, ok: days.length > 0 && wins.length + extra.length > 0, due: (d, m) => week(days)(d) && (extra.includes(m) || wins.some(([a, b]) => m >= a && m <= b && (m - a) % step === 0)) }; },
+    interval() { const days = some([0, 1, 2, 3, 4, 5, 6]), step = 1 + int(1440);
+      return { schedule: { mode: "interval", everyMinutes: step, daysOfWeek: days }, ok: days.length > 0, due: (d, m) => week(days)(d) && m % step === 0 }; },
+    cron() {
+      const never = rnd() < 0.15; // the 30th of February
+      const lines = Array.from({ length: never ? 1 : 1 + int(2) }, () => { const f = [field(0, 59), field(0, 23), never ? pick(["30", "31", "30-31"]) : pick(["*", field(1, 31)]), never ? "2" : pick(["*", field(1, 12)]), never ? "*" : pick(["*", field(0, 7)])]; if (rnd() < 0.3) { const at = int(5); f[at] = spoil(f[at]); } return f; });
+      const sets = lines.map((f) => f.map((x, i) => cronNumbers(x, [0, 0, 1, 1, 0][i], [59, 23, 31, 12, 7][i], [59, 23, 31, 12, 6][i])));
+      return { schedule: { mode: "cron", expr: lines.map((f) => f.join(" ")).join("\n") }, ok: sets.every((s) => s.every(Boolean)), due: (d, m) => sets.some(([min, hour, dom, mon, dow], i) => {
+        const byDate = dom.has(d.getUTCDate()), byDay = dow.has(d.getUTCDay()) || (dow.has(7) && d.getUTCDay() === 0), anyDate = lines[i][2] === "*", anyDay = lines[i][4] === "*";
+        return min.has(m % 60) && hour.has(Math.floor(m / 60)) && mon.has(d.getUTCMonth() + 1) && (anyDate ? byDay : anyDay ? byDate : byDate || byDay);
+      }) };
+    },
+  };
+  const seen = { ok: 0, refused: 0, runs: 0, none: 0 };
+  // China's clock is never changed and always 8 hours ahead, so the wall clock is plain arithmetic.
+  inZones(t, ["Asia/Shanghai"], () => {
+    const AHEAD = 8 * 60 * MIN;
+    for (let i = 0; i < 700; i++) {
+      const mode = pick(["times", "windows", "interval", "cron", "cron"]), { schedule, ok, due } = make[mode](), from = Real.UTC(2027, int(12), 1 + int(31)) + int(86400000), count = 1 + int(6);
+      const what = `seed ${SEED}, case ${i}: ${JSON.stringify(schedule)} from ${new Real(from).toISOString()}, ${count} runs`;
+      assert.equal(validateSchedule(schedule) === null, ok, what);
+      const runs = nextRuns(schedule, from, count);
+      if (!ok) { assert.deepEqual(runs, [], what); seen.refused++; continue; }
+      seen.ok++;
+      const want = [], end = (Math.floor(from / MIN) + DAYS * 1440) * MIN;
+      for (let at = (Math.floor(from / MIN) + 1) * MIN; at <= end && want.length < count; at += MIN) { const d = new Real(at + AHEAD); if (due(d, d.getUTCHours() * 60 + d.getUTCMinutes())) want.push(at); }
+      assert.deepEqual(runs.filter((r) => r <= end), want, what);
+      assert.ok(runs.every((r) => { const d = new Real(r + AHEAD); return due(d, d.getUTCHours() * 60 + d.getUTCMinutes()); }), `${what}: a later run`);
+      assert.ok(looks < (mode === "cron" ? 20000 : 3500), `${what}: ${looks} looks`);
+      for (const at of [...runs, from + int(1e8)]) { const d = new Real(at + AHEAD); assert.equal(matchesSchedule(schedule, new Real(at)), due(d, d.getUTCHours() * 60 + d.getUTCMinutes()), `${what}: at ${new Real(at).toISOString()}`); }
+      seen.runs += runs.length; if (!runs.length) seen.none++;
+      const odd = pick([NaN, Infinity, -Infinity]);
+      assert.deepEqual(nextRuns(schedule, odd, count), [], `${what}: from ${odd}`);
+      const many = pick([Infinity, 1e12, 501.5]), long = i % 20 ? [] : nextRuns({ mode: "interval", everyMinutes: 1, daysOfWeek: [0, 1, 2, 3, 4, 5, 6] }, from, many);
+      assert.ok(long.length <= 500, `${what}: ${long.length} runs for a count of ${many}`);
+    }
+  });
+  for (const [k, n] of Object.entries(seen)) assert.ok(n > 25, `${k}: ${n} cases`);
+});
+
+test("SC25: a one-time task is due once, at the time that was written as this computer's clock shows it, and never at a day that does not exist", (t) => {
+  const SEED = 0x5c25, { int, pick, rnd } = chance(SEED), seen = { real: 0, no: 0, now: 0 };
+  // Zones that never change their clock: hours ahead of UTC.
+  const AHEAD = { "Asia/Shanghai": 8, "Asia/Kolkata": 5.5, "America/Phoenix": -7, "Pacific/Kiritimati": 14 };
+  inZones(t, Object.keys(AHEAD), (zone) => {
+    for (let i = 0; i < 400; i++) {
+      const y = 2026 + int(4), mo = 1 + int(rnd() < 0.1 ? 14 : 12), d = 1 + int(31), h = int(rnd() < 0.1 ? 27 : 24), mi = int(rnd() < 0.1 ? 70 : 60), sec = pick([null, 0, int(60)]), form = pick(["day", " ", "T"]);
+      const at = `${y}-${two(mo)}-${two(d)}` + (form === "day" ? "" : `${form}${pick([two(h), String(h)])}:${two(mi)}${sec === null ? "" : `:${two(sec)}`}`);
+      const days = mo > 12 ? 0 : [31, y % 4 ? 28 : 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1], real = d <= days && (form === "day" || (h < 24 && mi < 60));
+      const ms = Date.UTC(y, mo - 1, d) + (form === "day" ? 0 : ((h * 60 + mi) * 60 + (sec ?? 0)) * 1000) - AHEAD[zone] * 3600000;
+      const schedule = { mode: "once", at }, what = `seed ${SEED}, ${zone}, case ${i}: ${at}`;
+      assert.equal(validateSchedule(schedule) === null, real, what);
+      if (!real) { assert.deepEqual(computeNextRuns(schedule, 0, 5), [], what); seen.no++; continue; }
+      seen.real++;
+      assert.equal(matchesSchedule(schedule, new Date(ms)), true, what);
+      assert.equal(matchesSchedule(schedule, new Date(ms + pick([-1, 1]) * (60 + int(86400)) * 1000)), false, what);
+      const from = ms + pick([-1, 1]) * int(pick([60, 1e6])) * 1000, runs = computeNextRuns(schedule, from, 5);
+      assert.equal(runs.length, from < ms ? 1 : 0, `${what} from ${new Date(from).toISOString()}`);
+      if (runs.length) { assert.ok(runs[0] > from && Math.floor(runs[0] / 60000) === Math.floor(ms / 60000), `${what}: ${runs[0]} from ${from}`); if (Math.floor(from / 60000) === Math.floor(ms / 60000)) seen.now++; }
+      assert.deepEqual(computeNextRuns(schedule, pick([NaN, Infinity]), 5), [], `${what}: from no time`);
+    }
+  });
+  for (const [k, n] of Object.entries(seen)) assert.ok(n > 5, `${k}: ${n} cases`);
+});
+
+test("SC26: 打开会话 gives the shell of either system exactly the task's own words, and the rights the task has", () => {
+  const SEED = 0x5c26, { rnd, pick, text } = chance(SEED), cases = [];
+  const parts = ["a", "模型", " ", "'", "''", "’", "‘", "‚", "‛", '"', "$HOME", "$(id)", "`id`", ";", "&", "|", "\\", "#", "*", "~", "%PATH%", "\n", "-"];
+  /** The words PowerShell reads: it takes each of five signs for a quote, and two of them for one in the text. */
+  function powershell(line) {
+    const words = [], quote = "'‘’‚‛";
+    assert.ok(line.startsWith("& "), line);
+    for (let i = 2; i < line.length; i++) {
+      assert.ok(quote.includes(line[i]), `${line}: something outside of quotes at ${i}`);
+      let word = "";
+      for (i++; ; i++) { assert.ok(i < line.length, `${line}: no end`); if (quote.includes(line[i]) && !quote.includes(line[++i] ?? " ")) break; word += line[i]; }
+      words.push(word);
+      assert.ok(i >= line.length || line[i] === " ", `${line}: words run together at ${i}`);
+    }
+    return words;
+  }
+  for (let i = 0; i < 400; i++) {
+    const job = { agent: pick(["claude", "antigravity", "codex", "opencode", "pi"]), sessionId: `ses_${i}${text(parts, 2)}`, model: rnd() < 0.7 ? `m${text(parts, 5)}`.trim() : "", reasoningEffort: pick(["", "high", "max"]), cwd: `/work/${text(parts, 6)}`, yolo: pick([true, false]) };
+    const what = `seed ${SEED}, case ${i}: ${JSON.stringify(job)}`, win = buildInteractiveResumeArgv(job, { platform: pick(["windows", "win32"]) }), mac = buildInteractiveResumeArgv(job, { platform: "macos" });
+    assert.deepEqual([win.slice(0, -1), mac.slice(0, 2)], [["powershell.exe", "-NoExit", "-Command"], ["/bin/zsh", "-ilc"]], what);
+    const words = powershell(win.at(-1));
+    assert.ok(words.includes(job.sessionId), what);
+    if (job.model) assert.ok(words.some((w) => w === job.model || (job.agent === "opencode" && w === `${job.model}#${job.reasoningEffort}`)), what);
+    if (job.agent === "opencode") assert.ok(words.includes(job.cwd), what);
+    if (["claude", "antigravity", "codex"].includes(job.agent)) assert.equal(words.some((w) => w.startsWith("--dangerously-")), job.yolo, `${what}: the rights`);
+    cases.push({ what, words, line: mac[2].slice(0, mac[2].lastIndexOf("; exec /bin/zsh -il")) });
+  }
+  // The same words, as a real shell takes them.
+  const r = spawnSync("/bin/sh", ["-c", `f() { printf '%s\\0' "$@"; printf '\\001\\0'; }\n${cases.map((c) => `f ${c.line}`).join("\n")}`], { encoding: "utf8" });
+  const got = r.stdout.split("\x01\0").map((x) => x.split("\0").slice(0, -1));
+  cases.forEach((c, i) => assert.deepEqual(got[i], c.words, c.what));
+});
+
+test("SC27: the CLIs offered are the ones that are on this computer, wherever they were installed, also when Herdr was started from the Dock", async (t) => {
+  const SEED = 0x5c27, { rnd, pick, some, int } = chance(SEED), CLIS = ["claude", "codex", "agy", "pi", "opencode", "gemini"], dir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-cli-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const put = (file) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 }); };
+  const everywhere = CLIS.filter((c) => ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].some((d) => fs.existsSync(`${d}/${c}`))); // this computer has them for every home
+  const seen = { nvm: 0, windows: 0 };
+  for (let i = 0; i < 25; i++) {
+    const home = path.join(dir, `home ${i}`), version = `${18 + int(8)}.${int(20)}.${int(9)}`, here = some(CLIS), other = `${version.split(".")[0]}.99.0`;
+    fs.mkdirSync(home);
+    // nvm puts what `npm -g` installs beside its own Node, and only the version named as the default is on the PATH of a shell.
+    const nvm = rnd() < 0.5 ? path.join(home, ".nvm") : path.join(home, "my nvm"), env = { HOME: home, PATH: "/usr/bin:/bin", ...(nvm.endsWith("my nvm") && { NVM_DIR: nvm }) };
+    put(path.join(nvm, `versions/node/v${version}/bin/node`)); put(path.join(nvm, `versions/node/v${other}/bin/node`));
+    fs.mkdirSync(path.join(nvm, "alias"), { recursive: true });
+    fs.writeFileSync(path.join(nvm, "alias/default"), `${pick(["", "v"])}${version}\n`);
+    for (const c of here) { const at = pick(["nvm", ".local/bin", ".bun/bin", ".cargo/bin"]); put(at === "nvm" ? path.join(nvm, `versions/node/v${version}/bin`, c) : path.join(home, at, c)); if (at === "nvm") seen.nvm++; }
+    const hidden = pick(CLIS); put(path.join(nvm, `versions/node/v${other}/bin`, hidden));
+    const exec = async (bin, args, opts) => { const r = spawnSync(bin, args, { cwd: opts.cwd, env, encoding: "utf8" }); return { code: r.status, stdout: r.stdout }; };
+    const want = CLIS.filter((c) => here.includes(c) || everywhere.includes(c)), what = `seed ${SEED}, case ${i}: ${here} in ${home}`;
+    const { installedTools } = await probeLocalModelEnv({ homeDir: home, exec, readFile: fs.promises.readFile, force: true });
+    assert.deepEqual([...installedTools].sort(), (want.length ? want : ["claude", "codex"]).sort(), what);
+    // Windows has no sh.
+    const windows = async (bin, [name]) => { if (bin !== "where.exe") throw new Error(`${bin}: not found`); return here.includes(name) ? { code: 0, stdout: `C:\\npm\\${name}.cmd\r\n` } : { code: 1, stdout: "" }; };
+    const win = await probeLocalModelEnv({ homeDir: pick(["C:\\Home\\a", "D:/Home/a"]) + i, exec: windows, readFile: async () => { throw new Error("no file"); }, force: true });
+    assert.deepEqual([...win.installedTools].sort(), (here.length ? [...here] : ["claude", "codex"]).sort(), `${what}, on Windows`);
+    seen.windows++;
+  }
+  assert.ok(seen.nvm > 5, JSON.stringify(seen));
+});
+
+test("SC28: on Windows a command goes to PowerShell as it was written, and nowhere else", (t) => {
+  const SEED = 0x5c28, { text } = chance(SEED), was = Object.getOwnPropertyDescriptor(process, "platform");
+  t.after(() => Object.defineProperty(process, "platform", was));
+  for (const platform of ["win32", "darwin", "linux"]) for (let i = 0; i < 100; i++) {
+    Object.defineProperty(process, "platform", { ...was, value: platform });
+    const prompt = `dir${text([" ", "'", '"', "$env:A", ";", "|", "看", "\n", "%A%", "-"], 8)}.`, what = `seed ${SEED}, ${platform}, case ${i}: ${JSON.stringify(prompt)}`, { bin, args } = buildRunSpec({ agent: "shell", prompt });
+    if (platform !== "win32") { assert.deepEqual([bin, args], ["sh", ["-c", prompt]], what); continue; }
+    assert.equal(bin, "powershell.exe", what);
+    assert.equal(args[args.length - 2], "-Command", what);
+    assert.ok(args.at(-1).endsWith(`; ${prompt}`), what);
   }
 });
