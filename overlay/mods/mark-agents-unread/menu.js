@@ -11,11 +11,7 @@ import { buildSessionReference, formatHerdrLocation } from "./session-text.js";
 import { resolveLiveSessionId } from "./session-ref.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import {
-  MACHINE_META_KEY,
-  OPEN_ISOLATION_KEY,
-  classifySharedDefaultRisk,
-  isSharedDefaultSession,
-  normalizeMachineMetaMap,
+  MACHINE_META_KEY, OPEN_ISOLATION_KEY, classifySharedDefaultRisk, isSharedDefaultSession, normalizeMachineMetaMap,
 } from "./machine-meta.js";
 import { MUTED_AGENTS_KEY, isMachineMuted, normalizeMutedStore, toggleMutedMachine } from "./muted-agents.js";
 import { toggleMutedAgent } from "./muted-edit.js";

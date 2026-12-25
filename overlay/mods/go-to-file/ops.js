@@ -40,7 +40,6 @@ else
 fi
 { printf '%s\\n%s\\n' "$top" "$pre"; list_all | narrow "$@" | head -n "$n" | LC_ALL=C sort; echo; } | head -c "$c"`;
 
-export { LIST as LIST_SCRIPT };
 
 const listCache = globalThis[Symbol.for("go-to-file.listCache.v1")] instanceof Map
   ? globalThis[Symbol.for("go-to-file.listCache.v1")]

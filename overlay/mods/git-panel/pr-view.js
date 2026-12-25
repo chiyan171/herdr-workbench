@@ -407,7 +407,6 @@ export class ForgeController {
     const trouble = hostTrouble(this.cfgHost.value());
     if (trouble) { this.testResult = { ok: false, detail: `没有保存。${trouble}` }; cx.notify(); return; }
     this.commitFormToLocalProfiles();
-    const defHost = this.provider === "github" ? "github.com" : "";
     const activeId = this.cfgEditingId || this.cfgProfiles[0]?.id || "default";
     const defaultSyncDir = this.cfgSyncDir.value().trim();
     this.busy = "保存配置";

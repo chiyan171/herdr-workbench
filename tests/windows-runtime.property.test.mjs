@@ -16,11 +16,7 @@ import { runDoctor } from "../scripts/doctor.mjs";
 import { daemonBaseUrl, daemonFetch } from "../overlay/mods/file-editor/daemon-fetch.js";
 import { findNodeBin, isWinPlatform, psQuote, readRuntimeEnv } from "../overlay/mods/file-editor/platform-runtime.js";
 import {
-  isAbsPath,
-  normSlash,
-  pathBase,
-  pathParent,
-  pathUnder,
+  isAbsPath, normSlash, pathBase, pathParent, pathUnder,
 } from "../overlay/mods/file-editor/paths.js";
 import * as search from "../overlay/mods/project-search/search.js";
 import { classifyTarget } from "../overlay/mods/file-editor/link-target.js";

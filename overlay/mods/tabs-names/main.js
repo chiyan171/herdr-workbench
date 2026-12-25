@@ -843,7 +843,6 @@ export default class Tabs extends View {
     const enabled = dock.layoutSlots(body);
     // names: the Power Tools panel has a Search child and Git in the Changes slot,
     // and Editor (with File Editor installed and a tab selected) toggles a pane left of Files.
-    const search = findNode(body, "search")?.content?.mod === "project-search";
     const hasSessions = findNode(body, "sessions")?.content?.mod === "session-manager";
     const hasPrompts = findNode(body, "prompts")?.content?.mod === "prompt-manager";
     const hasScheduler = findNode(body, "scheduler")?.content?.mod === "scheduler";

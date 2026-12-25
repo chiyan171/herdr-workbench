@@ -8,15 +8,11 @@ import { spawn } from "node:child_process";
 import { deflateRawSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import {
-  RECENT_FALLBACK_LIMIT,
-  buildDocRowPlan,
-  buildIndexFromItems,
-  parseDocList,
-  rowKey,
-  sortComparator,
+  RECENT_FALLBACK_LIMIT, buildDocRowPlan, buildIndexFromItems, parseDocList, rowKey, sortComparator,
 } from "../overlay/mods/file-explorer/docs.js";
 import { indexDirectoryAsync } from "../overlay/mods/file-explorer/doc-index.mjs";
-import { sheetsFromHtml, shouldRetryDaemonError } from "../overlay/mods/docview/core.js";
+import { sheetsFromHtml } from "../overlay/mods/docview/office-html.js";
+import { shouldRetryDaemonError } from "../overlay/mods/docview/core.js";
 import { MAX_ENTRY_BYTES, extractEntry, openXlsxWorkbook, parseXlsxBuffer, readZipIndex } from "../overlay/mods/docview/ooxml.mjs";
 import { createHtmlDaemon } from "../overlay/mods/file-editor/html-daemon.mjs";
 

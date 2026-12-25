@@ -116,7 +116,6 @@ function rows(p, apps, adminer, ports) {
   const openOrchestrator = (mode, extra = {}) => () => setShared("agent-orchestrator.open", {
     mode, space: tg.id, folder: tg.folder || tg.open?.path || null, on: tg.on ?? null, branch: tg.branch || "", ...extra, at: Date.now(),
   });
-  const small = { width: 440, height: 260 };
   // Hide names: what the rows say; their acts use the real ones.
   const fake = names.hidden() ? names.folderNames(model.folders(m)) : null;
   if (p.menu === "space") {

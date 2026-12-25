@@ -227,4 +227,3 @@ export function levelColor(level, t) {
   return level === "ok" ? t.ansi2 : level === "tight" ? t.ansi3 : level === "none" ? t.dim : t.ansi1;
 }
 
-export { HOUR_MS };

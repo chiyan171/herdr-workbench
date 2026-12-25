@@ -19,16 +19,8 @@ import { openTunnel, tunnelTo } from "./port-tunnel.js";
 import { resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./open-command.js";
 import { OPEN_OVERLAYS_KEY } from "./overlay-guard.js";
 import {
-  OVERLAY_PREP_ACK_KEY,
-  OVERLAY_PREP_KEY,
-  WEB_PANEL_LIVE_KEY,
-  ackOverlayPrep,
-  clearWebPanelLive,
-  hasActiveOverlay,
-  isOverlayPrepPending,
-  modsBeside,
-  prepAckIdForHost,
-  setWebPanelLive,
+  OVERLAY_PREP_ACK_KEY, OVERLAY_PREP_KEY, WEB_PANEL_LIVE_KEY, ackOverlayPrep, clearWebPanelLive, hasActiveOverlay,
+  isOverlayPrepPending, modsBeside, prepAckIdForHost, setWebPanelLive,
 } from "./web-panel-guard.js";
 import {
   BACKDROP_MODES, computeAlignedBackdropBox, resolveBackdropFormat, resolveBackdropMode, snapRectToBackingPixels,
@@ -164,7 +156,6 @@ async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
     if (!r.ok) { const err = new Error(d?.error || `HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
     return d;
   } catch (e) {
-    const msg = String(e?.message ?? e ?? "");
     // On first attempt, retry ANY transport/timeout/401/403/5xx (incl. local proxy 502 on dead daemon port)
     if (retry && shouldRetryWebViewDaemonError(e)) {
       cachedDaemon = null;

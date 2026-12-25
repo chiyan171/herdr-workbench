@@ -270,7 +270,6 @@ export default class GitDiff extends View {
       const [names, stats] = await Promise.all([this.gitOf(req, [...DIFF, "--name-status", "-z", ...args]), this.gitOf(req, [...DIFF, "--numstat", "-z", ...args])]);
       if (s.turn && (names.code || stats.code)) throw new Error("这一轮的记录已经不在了。记录只保留 7 天、最近 50 轮，worktree 删掉时也会一起删掉");
       if (names.code !== 0) throw new Error(names.stderr.trim() || "git diff failed");
-      const counts = diff.parseNumstat(stats.stdout);
       // Only what `--numstat` lists too: without refreshing the index (which a read must not
       // do), `--name-status` also names files that were only touched.
       return { id, label, files: mapDiffFiles(names.stdout, stats.stdout) };

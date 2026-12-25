@@ -315,7 +315,7 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
   const rootCache = new Map(), realCache = new Map(), remoteAssetCache = new Map(), inFlight = new Map();
   const rootEpoch = new Map(), pathEpoch = new Map(), rootBumpSeq = new Map(), knownFileDeps = new Map();
   const rawPathRevalSeq = new Map(), realFileRevalSeq = new Map(), extPathBumpSeq = new Map(), extRootBumpSeq = new Map();
-  let globalRootSeq = 0, globalExtRootSeq = 0, globalExtPathSeq = 0, globalRevalSeq = 0;
+  let globalExtRootSeq = 0, globalExtPathSeq = 0, globalRevalSeq = 0;
   const getRootEpoch = (machine, root) => rootEpoch.get(`${machine}\0${root}`) || 0;
   const getRootBumpSeq = (machine, root) => rootBumpSeq.get(`${machine}\0${root}`) || 0;
   const getExtRootBumpSeq = (machine, root) => extRootBumpSeq.get(`${machine}\0${root}`) || 0;

@@ -88,16 +88,8 @@ import { pathBase, pathParent } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";
 import { OPEN_OVERLAYS_KEY, enterOverlay, leaveOverlay } from "./overlay-guard.js";
 import {
-  OVERLAY_PREP_ACK_KEY,
-  OVERLAY_PREP_KEY,
-  WEB_PANEL_LIVE_KEY,
-  ackOverlayPrep,
-  clearWebPanelLive,
-  hasActiveOverlay,
-  isOverlayPrepPending,
-  modsBeside,
-  prepAckIdForHost,
-  setWebPanelLive,
+  OVERLAY_PREP_ACK_KEY, OVERLAY_PREP_KEY, WEB_PANEL_LIVE_KEY, ackOverlayPrep, clearWebPanelLive, hasActiveOverlay,
+  isOverlayPrepPending, modsBeside, prepAckIdForHost, setWebPanelLive,
 } from "./web-panel-guard.js";
 import {
   BACKDROP_MODES, computeAlignedBackdropBox, resolveBackdropFormat, resolveBackdropMode, snapRectToBackingPixels,

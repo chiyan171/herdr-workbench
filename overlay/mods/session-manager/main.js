@@ -1475,7 +1475,6 @@ export default class SessionManager extends View {
   runBatchArchive(archiveFlag, cx) {
     const targets = this.sessions.filter((s) => this.selectedKeys.has(sessionItemKey(s)));
     if (!targets.length) return;
-    const targetKeys = new Set(targets.map(sessionItemKey));
     const itemsPayload = targets.map((s) => ({ agent: s.agent, id: s.id, machine: normalizeMachine(s.machine) }));
     const prevStates = targets.map((s) => ({ s, archived: s.archived, hidden: s.hidden }));
     const prevSelected = new Set(this.selectedKeys);

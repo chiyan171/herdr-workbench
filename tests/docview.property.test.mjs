@@ -8,10 +8,10 @@ import zlib from "node:zlib";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
-  CONVERT_IMAGES, IMAGES, LEGACY_OFFICE, NATIVE_IMAGES, clampView, displayWidth,
-  extractErrorLine, logicalBox, macFonts, needsRegistryWrite, parseDelimited,
-  resolveTargetMachine, sheetsFromHtml, shouldApplyExactUpgrade, shouldConsumeOpen, sizeFromBytes,
+  CONVERT_IMAGES, IMAGES, LEGACY_OFFICE, NATIVE_IMAGES, clampView, displayWidth, extractErrorLine, logicalBox,
+  needsRegistryWrite, parseDelimited, resolveTargetMachine, shouldApplyExactUpgrade, shouldConsumeOpen,
 } from "../overlay/mods/docview/core.js";
+import { macFonts, sheetsFromHtml, sizeFromBytes } from "../overlay/mods/docview/office-html.js";
 import { DOCVIEW_EXT } from "../overlay/mods/docview/link-target.js";
 import {
   parseDelimitedBuffer, parseDocxBuffer, parsePptxBuffer, parseXlsxBuffer, resolveZipPath,

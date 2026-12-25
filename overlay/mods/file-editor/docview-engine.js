@@ -5,8 +5,8 @@ import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import * as herdr from "herdr";
 import { appHome, exec, home, readTextFile, setShared, shared } from "herdr";
 import {
-  DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MARKDOWN,
-  address, columnName, extractErrorLine, parseDelimited, shouldRetryDaemonError,
+  DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS, MARKDOWN, address, columnName,
+  extractErrorLine, parseDelimited, shouldRetryDaemonError,
 } from "./docview-core.js";
 import { daemonFetch } from "./daemon-fetch.js";
 import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
