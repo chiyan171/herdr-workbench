@@ -8,6 +8,7 @@ import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 const W = globalThis.__noLossGit = { folder: null, overlays: [], shared: {}, exec: null, panes: [], terminals: [], notes: [], props: {}, ran: [] };
 
@@ -314,6 +315,31 @@ test("NLG4b: a push goes to the branch's own place, and to another branch only w
   p = await panel(r.root); W.overlays = [];
   p.push(cx); await settle();
   assert.deepEqual([W.overlays, there("alice/own"), there("own")], [[], r.git("rev-parse", "HEAD").out, ""], "its own name with a prefix is no question");
+});
+
+test("NLG4c: whatever a branch was made from, no push reaches another branch before the person said yes to that one", async () => {
+  const r = repo(), bare = `${r.root}.git`;
+  const heads = () => Object.fromEntries(r.git("ls-remote", "--heads", bare).out.split("\n").filter(Boolean).map((l) => l.split("\t").reverse()).map(([k, v]) => [k.slice(11), v]));
+  r.git("clone", "-q", "--bare", r.root, bare); r.git("remote", "add", "origin", bare);
+  for (let seed = 1; seed <= 6; seed++) {
+    const rand = mulberry32(seed), of = (list) => list[Math.floor(rand() * list.length)], name = of([`feat-${seed}`, `ann/fix-${seed}`]);
+    // What it follows, and whether that is its own place: its name with somebody's in front, or a branch that it was only made from.
+    const [there, own] = [[of(["develop", "release/2.0", "main", "qa", "Next"]), false], [of(["develop", "stable"]), false], [`bob/other-${seed}`, false], [`x${name}`, false], [`bob/${name}`, true], [name, true]][seed % 6];
+    if (!heads()[there]) r.git("push", "-q", bare, `main:refs/heads/${there}`);
+    r.git("fetch", "-q", "origin"); r.git("checkout", "-q", "-b", name, "--track", `origin/${there}`);
+    r.put(`f${seed}.txt`, "x\n"); r.git("add", "-A"); r.git("commit", "-qm", name);
+    const was = heads(), head = r.git("rev-parse", "HEAD").out, said = `seed ${seed}: ${name} follows ${there}`, p = await panel(r.root), byName = seed % 2 === 1;
+    W.overlays = [];
+    if (byName) p.ask({ op: "push", branch: name, remote: "origin", remoteBranch: there, track: false }, cx); else p.push(cx);
+    await settle();
+    assert.deepEqual(heads(), own ? { ...was, [there]: head } : was, `${said}, ${byName ? "sent there by name" : "the push button"}`);
+    assert.equal(W.overlays.length, own ? 0 : 1, said);
+    if (own) continue;
+    const { confirm } = W.overlays[0].props, to = byName ? there : name;
+    assert.ok(confirm.title.includes(byName ? there : `origin/${name}`), `${said}: ${confirm.title}`);
+    p.ask(confirm.request, cx); await settle();
+    assert.deepEqual(heads(), { ...was, [to]: head }, `${said}, after the yes`);
+  }
 });
 
 test("NLG5: a hunk of a file that is not in conflict can be staged from the diff during a merge", async () => {
