@@ -86,12 +86,12 @@ test("SP2c: a check that failed is seen, also when the required ones passed", { 
 
 test("SP2d: however many strangers use the name, a branch shows its own one, with what became of its checks", { skip: NO_SH }, async () => {
   for (let seed = 1; seed <= 4; seed++) {
-    const rand = mulberry32(seed), of = (list) => list[Math.floor(rand() * list.length)], gitlab = seed % 2 === 0, [mine, up] = gitlab ? ["me/p", "g/p"] : ["me/app", "acme/app"], host = gitlab ? "gitlab.com" : "github.com";
+    const rand = mulberry32(seed * 9973), of = (list) => list[Math.floor(rand() * list.length)], gitlab = seed % 2 === 0, [mine, up] = gitlab ? ["me/p", "g/p"] : ["me/app", "acme/app"], host = gitlab ? "gitlab.com" : "github.com";
     const r = repo({ origin: `https://${host}/${mine}.git`, upstream: `https://${host}/${up}.git` }), prs = {}, want = {};
     let n = 10;
     const branches = Array.from({ length: 10 }, (_, i) => `patch-${i}`);
     for (const head of branches) {
-      const checks = Array.from({ length: of([0, 1, 3]) }, () => ({ state: of(["pass", "pass", "pass", "fail", "running"]), may: gitlab && rand() < 0.7, required: rand() < 0.5 })), is = (state, may) => checks.some((c) => c.state === state && (!gitlab || c.may === may));
+      const checks = Array.from({ length: of([0, 1, 2, 3]) }, () => ({ state: of(["pass", "pass", "fail", "fail", "running"]), may: gitlab && rand() < 0.7, required: rand() < 0.5 })), is = (state, may) => checks.some((c) => c.state === state && (!gitlab || c.may === may));
       if (rand() < 0.8) {
         prs[++n] = { head, from: of([mine, mine.toUpperCase()]), checks };
         // GitHub says that one failed before it says that another one runs, GitLab the other way round.

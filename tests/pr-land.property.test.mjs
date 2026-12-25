@@ -358,9 +358,9 @@ const base = async (provider) => {
 
 both("whatever the server does and whoever pushes, only the commit that was seen is merged, and merged is said only of what is merged", async (provider) => {
   const w = await base(provider), gitlab = provider === "gitlab";
-  await Promise.all([...Array(14)].map(async (_, i) => {
-    const rand = mulberry32(i + 1), of = (list) => list[Math.floor(rand() * list.length)], checks = of([[], [], RUNNING, FAILED]), rules = { needs: rand() < 0.7, queue: !gitlab && rand() < 0.2 }, later = checks.length > 0 && (rules.needs || rand() < 0.5) || rules.queue, how = of(["merge", "squash"]);
-    const push = of([null, null, "before", "between"]), fault = of([null, null, "lost", gitlab || !later ? "lost" : "timeout"]), merge = later && !gitlab ? "graphql Enable$" : "^PUT ";
+  await Promise.all([...Array(16)].map(async (_, i) => {
+    const rand = mulberry32((i + 1) * 9973), of = (list) => list[Math.floor(rand() * list.length)], checks = of([[], [], RUNNING, FAILED]), rules = { needs: rand() < 0.7, queue: !gitlab && rand() < 0.2 }, later = checks.length > 0 && (rules.needs || rand() < 0.5) || rules.queue, how = of(["merge", "squash"]);
+    const push = of([null, null, "before", "between"]), fault = of(later && !gitlab ? [null, "timeout", "lost", "timeout"] : [null, null, "lost", "lost"]), merge = later && !gitlab ? "graphql Enable$" : "^PUT ";
     let sha;
     const x = alone(w, (S, { git, commit }) => {
       sha = git("rev-parse", "feat");
@@ -385,11 +385,11 @@ both("whatever the server does and whoever pushes, only the commit that was seen
 both("what takes a merged one back takes back all of it and nothing else, whatever is on the target and wherever the first try broke off", async (provider) => {
   const w = await base(provider), gitlab = provider === "gitlab";
   await Promise.all([...Array(8)].map(async (_, i) => {
-    const rand = mulberry32(i + 1), of = (list) => list[Math.floor(rand() * list.length)], after = Array.from({ length: Math.floor(rand() * 3) }, () => of(['Revert "something else"', "Another one", "Revert it"])), how = of(["merge", "squash"]);
+    const rand = mulberry32((i + 1) * 65537), of = (list) => list[Math.floor(rand() * list.length)], after = [...Array.from({ length: Math.floor(rand() * 3) }, () => "Another one"), ...(rand() < 0.7 ? [of(['Revert "something else"', "Revert it"])] : [])], how = of(["merge", "squash"]);
     const x = alone(w, () => {}), sha = x.git("rev-parse", "feat");
     assert.equal((await x.run("merge", { sha, later: false, method: how })).outcome, "merged");
     after.forEach((message, k) => x.git("update-ref", "refs/heads/main", x.commit(x.git("rev-parse", "main"), `after${k}.txt`, `${k}\n`, message)));
-    const fault = of([null, { how: "down", blind: true }, { how: "lost" }, ...(gitlab ? [{ how: "lost", blind: true }] : [{ how: "timeout" }])]), match = gitlab ? of(["/revert$", "^POST .*/repository/branches", "/revert$"]) : "graphql Revert$";
+    const fault = of([null, { how: "down", blind: true }, { how: "down", blind: true }, { how: "lost" }, ...(gitlab ? [{ how: "lost", blind: true }] : [{ how: "timeout" }])]), match = gitlab ? of(["/revert$", "^POST .*/repository/branches", "/revert$"]) : "graphql Revert$";
     if (fault) x.change({ faults: [{ match, times: 1, ...fault }] });
     const main = x.git("rev-parse", "main"), about = `seed ${i + 1}: ${how}, then ${JSON.stringify(after)}, ${fault ? `${match} ${JSON.stringify(fault)}` : "no fault"}`;
     let said = await x.run("revert");
