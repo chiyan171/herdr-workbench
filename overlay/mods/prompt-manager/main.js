@@ -449,7 +449,9 @@ export default class PromptManager extends View {
         return;
       }
       if (res?.ok) {
-        this.pendingConflictDrafts = (this.pendingConflictDrafts || []).filter((x) => x.seq !== seq);
+        // This save holds what the ones before it held, also those that failed.
+        this.pendingConflictDrafts = (this.pendingConflictDrafts || []).filter((x) => x.seq > seq);
+        this.takeBack = null;
         if (res.staleReceipt) return;
         const revOk = !Number.isSafeInteger(res.revision) || res.revision >= this.diskRevision;
         if (this.saveEpoch === epoch && revOk && !checking()) {
@@ -482,14 +484,19 @@ export default class PromptManager extends View {
           notify({ title: "Prompt 库已由外部更新", body: "已加载磁盘最新版本，避免覆盖并发更改，请重新确认修改。", level: "warning", timeout: 4500 });
         }
       } else {
-        this.pendingConflictDrafts = (this.pendingConflictDrafts || []).filter((x) => x.seq !== seq);
+        if (this.saveEpoch === epoch) {
+          // Of several saves that fail in a row, the first knows what is on the disk.
+          if (this.takeBack?.epoch !== epoch) this.takeBack = { epoch, run: onRollback };
+          if (this.saveSeq !== seq) return; // the next save holds this change too
+        }
         notify({ title: "Prompt 库保存失败", body: res?.error || "未知错误", level: "error" });
         if (onRollback && this.saveEpoch === epoch) {
-          onRollback();
+          this.takeBack.run();
+          this.takeBack = null;
           ++this.undoSeq;
           this.undoBanner = null;
           this.rebuildPrepared({ broadcast: true });
-          if (conflictDraft) this.reopenDraft(conflictDraft, cx);
+          this.restorePendingConflictDraft(epoch, null, { notifyUser: false, cx });
           cx.notify();
         }
       }

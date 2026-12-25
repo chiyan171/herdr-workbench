@@ -646,6 +646,7 @@ test("Prompts: whatever the size and the words of a library, Herdr lets it load,
     view.executeUndo(S.cx);
     assert.deepEqual([ids(view.store.trash), view.store.prompts.length], [ids(first), n - first.length], `${at}: undo gives back what went last`);
     await view.saveQueue;
+    await new Promise(setImmediate); // it hears of its save before the next library is there
     Object.assign(S, { write, exec });
   }
 });

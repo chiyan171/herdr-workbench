@@ -445,7 +445,7 @@ test("PM12: Host-contract invariants for prompt-manager/main.js (no exec stdin, 
   assert.equal(pmSrc.includes('pm-n-pin'), false, "redundant pinned tab must stay removed");
   assert.equal(pmSrc.includes('pm-n-pr'), false, "redundant principles tab must stay removed");
   assert.ok(pmSrc.includes('setShared("prompt-manager.rev"'), "mutations must broadcast rev for sidebar <-> wide tab sync");
-  assert.ok(pmSrc.includes("this.undoBanner = null;") && pmSrc.includes("onRollback()"), "save rollback must clear undoBanner");
+  assert.ok(pmSrc.includes("this.undoBanner = null;") && pmSrc.includes("this.takeBack.run()"), "save rollback must clear undoBanner");
   assert.equal(pmSrc.includes("ensureVarInput"), false, "main.js must NEVER lazily create InputState during render()");
   assert.ok(pmSrc.includes("this.varSlotInputs") && pmSrc.includes("syncVarSlots("), "variable fill-in inputs must use pre-allocated pool created in init()");
 });
