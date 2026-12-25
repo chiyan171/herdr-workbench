@@ -1,10 +1,12 @@
-// RS1-RS8: a restart brings back the conversation that was on the screen, with the flags the person gave, in the same shell,
+// RS1-RS9: a restart brings back the conversation that was on the screen, with the flags the person gave, in the same shell,
 // whatever the agent is, however it was started and however slow the terminal is.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { acquireRestartLock, readLockFile, releaseRestartLock, runEndDirectAction, runPreflightAction, runRetryLaunchAction, runShellWrappedRestart } from "../overlay/mods/session-manager/session-restart.mjs";
 import { AGENTS, NAMES, makeDesk, split } from "./agent-desk.mjs";
 import { dice } from "./fuzz-rng.mjs";
@@ -164,5 +166,22 @@ test("RS8: a terminal is restarted by one at a time, and by the next one when th
       }
       assert.deepEqual(Object.keys(readLockFile(file, now).locks).sort(), [...held].filter(([, h]) => h.until > now).map(([a]) => a).sort(), told);
     }
+  }
+});
+
+test("RS9: restarts that begin at the same moment all keep their lock, and of two on one terminal only one goes on", async () => {
+  const worker = fileURLToPath(new URL("../overlay/mods/session-manager/session-restart.mjs", import.meta.url));
+  for (const seed of [20272600, 20272601]) {
+    const d = dice(seed), file = path.join(HOME, `same-${seed}.json`), jobs = Array.from({ length: 10 }, (_, i) => ({ address: `t${d.int(7)}`, token: `w${i}` }));
+    const said = await Promise.all(jobs.map((job) => new Promise((done) => {
+      const req = path.join(HOME, `req-${seed}-${job.token}.json`);
+      fs.writeFileSync(req, JSON.stringify(job));
+      const p = spawn(process.execPath, [worker, file, "lock-acquire", req], { stdio: ["ignore", "pipe", "inherit"] });
+      let out = "";
+      p.stdout.on("data", (c) => { out += c; }).on("end", () => done(JSON.parse(out)));
+    })));
+    const won = jobs.filter((_, i) => said[i].ok), addresses = [...new Set(jobs.map((j) => j.address))].sort();
+    assert.deepEqual(won.map((j) => j.address).sort(), addresses, `seed ${seed}: ${JSON.stringify(jobs)}`);
+    assert.deepEqual(Object.keys(readLockFile(file).locks).sort(), addresses, `seed ${seed}`);
   }
 });
