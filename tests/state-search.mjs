@@ -46,6 +46,7 @@ export class Wrong extends Error { constructor(why, step) { super(why); this.ste
 /** Fails with the way to the violation. Else says in one line how far the search went. */
 export function holds(t, what, r) {
   if (r.violation) assert.fail(`${what}: ${r.violation.why}\n    ${r.violation.steps.join("\n    ")}`);
+  assert.ok(r.states > 9, `${what}: ${r.states} states, so nothing was tried`);
   t.diagnostic(`${what}: ${r.states} states, ${r.all ? "all there are" : `every way of up to ${r.depth} steps`}`);
 }
 /** The same search on code that was broken on purpose has to find something, or it shows nothing. */
