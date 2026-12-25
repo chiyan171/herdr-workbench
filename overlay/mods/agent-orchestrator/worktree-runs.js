@@ -30,7 +30,7 @@ export function parseWorktrees(text) {
 const said = (r, what) => (r.stderr || r.stdout || "").trim() || what;
 
 /** Runs a command of Herdr and returns what it made: { space, tab, terminal }. run() would not say. */
-async function herdr(command, args) {
+export async function herdr(command, args) {
   const r = await exec("herdr-app", ["do", command, JSON.stringify(args)], { timeout: 60000 });
   let made = null;
   try { made = JSON.parse(r.stdout); } catch {}

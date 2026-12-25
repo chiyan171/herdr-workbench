@@ -373,11 +373,23 @@ test("Handoff: the folder, the branch, the machine and the new tab are those of 
   assert.ok(!text.includes("branch-of-b") && !text.includes("beta.txt"));
   drawn(dialog).click("ao-ho-newtab");
   drawn(dialog).click("ao-ho-send");
-  const [cmd, tab] = W.runs.find(([name]) => name === "tab.new");
+  const [cmd, tab] = W.runs.find(([name]) => name === "tab.new"), made = W.herdr.at(-1).address;
   assert.deepEqual([cmd, tab.space, tab.folder], ["tab.new", "sp-a", a]);
-  W.terminals = () => [agent("tb", b), agent("ta", a), agent("new", a)];
+  // Another machine comes back at that moment, with agents that are new here too.
+  W.terminals = () => [agent("box/t9", "/srv/other"), agent("tb", b), agent("ta", a), agent(made, a)];
   await until(() => W.closed.includes("o1"), "the new agent is there");
-  await until(() => W.shared["agent-orchestrator.queues-state"].byTerminal.new, "the note goes to the new agent");
+  await until(() => W.shared["agent-orchestrator.queues-state"].byTerminal[made], "the note goes to the new agent");
+  assert.equal(W.shared["agent-orchestrator.queues-state"].byTerminal["box/t9"], undefined, "and to nobody else");
+  // Herdr refuses: the dialog says so and stays.
+  W.spaces = W.spaces.map((s) => ({ ...s, id: `${s.id}-gone` }));
+  const refused = open({ ...W.opened.at(-1).props, overlay: "o3" }), panes = W.panes;
+  await until(() => !refused.busy, "the preview is there");
+  drawn(refused).click("ao-ho-newtab");
+  W.exec = ((real) => (c, args, opts) => (c === "herdr-app" ? Promise.resolve({ code: 1, stdout: '{"error":"no window"}', stderr: "" }) : real(c, args, opts)))(W.exec);
+  drawn(refused).click("ao-ho-send");
+  await until(() => refused.error, "it says so");
+  assert.match(refused.error, /没有启动新 Agent：no window.*剪贴板/);
+  assert.ok(!W.closed.includes("o3") && W.panes === panes);
 
   // A terminal on another machine: git runs there.
   W.terminals = () => [agent("tb", b), agent("box/t1", "/srv/remote")];

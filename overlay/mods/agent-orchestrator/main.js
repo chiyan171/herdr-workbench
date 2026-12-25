@@ -39,7 +39,7 @@ import {
 import { sendToAgent } from "./send-to-agent.js";
 import { snapshot } from "./snapshot.js";
 import { limitKind, readLimits } from "./usage-limit.js";
-import { SH_WORKTREES, STEPS, WorktreeRuns, isWholeWorktreeStore, parseWorktrees, setupKey } from "./worktree-runs.js";
+import { SH_WORKTREES, STEPS, WorktreeRuns, herdr, isWholeWorktreeStore, parseWorktrees, setupKey } from "./worktree-runs.js";
 import { openTurns, TurnWatch } from "./turn-watch.js";
 import { losesMore, lossCount, lossList, worktreeLoss } from "./worktree-loss.js";
 import { scrollLane } from "./scroll-lane.js";
@@ -1255,32 +1255,22 @@ export default class AgentOrchestrator extends View {
       const place = terminalPlace(this.selectedTerminal);
       const argv = buildLaunchArgv(prof, { platform: resolveTargetPlatform({ on: place.on, folder: place.folder, appPlatform: app()?.platform }) });
       if (!argv) return;
-      const before = new Set((terminals() ?? []).map((t) => String(t.address ?? t.id ?? "")));
       cx.write_to_clipboard(prompt);
-      run("tab.new", { ...(place.space && { space: place.space }), ...(place.folder && { folder: place.folder }), name: `Handoff · ${prof.name}`, argv });
       this.busy = true;
+      this.error = null;
       this.statusMsg = `正在启动 ${prof.name} 并排队投递上下文…`;
       cx.notify();
       cx.spawn(async (cx) => {
         try {
-          let created = null;
-          for (let i = 0; i < 20; i++) {
-            await cx.sleep(250);
-            created = (terminals() ?? []).find((t) => {
-              const a = String(t.address ?? t.id ?? "");
-              return a && !before.has(a) && t.state !== "exited";
-            });
-            if (created) break;
-          }
-          if (created) {
-            this.sendOp({ kind: "enqueue", terminal: String(created.address ?? created.id), text: prompt });
-            notify({ title: "已启动新 Agent 并入队 Handoff", body: `${prof.name} 就绪后自动投递（同时已复制剪贴板）`, level: "success", timeout: 2800 });
-          } else {
-            notify({ title: "已启动新 Agent", body: "上下文已复制到剪贴板，可直接粘贴", level: "info", timeout: 2600 });
-          }
+          const { terminal } = await herdr("tab.new", { ...(place.space && { space: place.space }), ...(place.folder && { folder: place.folder }), name: `Handoff · ${prof.name}`, argv });
+          this.sendOp({ kind: "enqueue", terminal, text: prompt });
+          notify({ title: "已启动新 Agent 并入队 Handoff", body: `${prof.name} 就绪后自动投递（同时已复制剪贴板）`, level: "success", timeout: 2800 });
           this.handedNote = note;
           if (this.overlayId) closeOverlay(this.overlayId);
+        } catch (e) {
+          this.error = `没有启动新 Agent：${e?.message ?? e}。上下文已复制到剪贴板`;
         } finally {
+          this.statusMsg = null;
           this.busy = false;
           cx.notify();
         }
