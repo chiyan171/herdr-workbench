@@ -1909,6 +1909,86 @@ echo "{\\"type\\":\\"result\\",\\"result\\":\\"done\\",\\"session_id\\":\\"$id\\
   assert.deepEqual(Object.keys(seen).sort(), ["again", "agent", "choose", "fail", "rename", "reset", "stop", "switch", "well"]);
 });
 
+test("SR49: whatever terminal Herdr or its daemon was started from, a task gets the person's own programs first, and nothing that says it is another terminal", { skip: NO_SH }, async (t) => {
+  const SEED = 0x5449, { rnd, some, pick, int } = chance(SEED), CALLER = ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"], old = { ...process.env };
+  t.after(() => { for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k]; Object.assign(process.env, old); });
+  const put = (dir, name) => { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, name), `#!/bin/sh\necho '${dir}'\n`, { mode: 0o755 }); };
+  const usual = path.join(HOME, ".local/bin");
+  t.after(() => fs.rmSync(path.join(HOME, ".local"), { recursive: true, force: true }));
+  for (let i = 0; i < 5; i++) {
+    const b = box(t), own = path.join(b.dir, `my bin ${i}`), both = `both${int(1e6)}`, only = `only${int(1e6)}`, has = some(CALLER, 0.7);
+    for (const k of CALLER) if (has.includes(k)) process.env[k] = pick(["t80", "build-box/t1", "/tmp/a.sock", ""]); else delete process.env[k];
+    process.env.HC_SESSION = `s${i}`;
+    process.env.PATH = rnd() < 0.5 ? `${own}${path.delimiter}${old.PATH}` : `${old.PATH}${path.delimiter}${own}`;
+    put(own, both); put(usual, both); put(usual, only);
+    const daemon = await b.boot(), { id } = await b.save(`${both} > both; ${only} > only; env > env`), what = `seed ${SEED}, case ${i}: started with ${has}`;
+    assert.equal((await b.req("/jobs/run", { id, wait: true })).status, "ok", what);
+    assert.deepEqual([b.text("both").trim(), b.text("only").trim()], [own, usual], `${what}: whose program runs`);
+    assert.deepEqual(b.text("env").split("\n").filter((l) => /^HC_/.test(l)), [`HC_SESSION=s${i}`], what);
+    daemon.kill();
+  }
+});
+
+test("SR50: the login item starts this daemon wherever it lies, only when it did not end by itself, and switching it never ends the daemon", { skip: MAC }, async (t) => {
+  const SEED = 0x5450, { rnd, int, pick, text } = chance(SEED), b = box(t), launchctl = path.join(HOME, "bin/launchctl"), asked = path.join(HOME, "asked"), loaded = path.join(HOME, "loaded"), plist = path.join(HOME, "Library/LaunchAgents/dev.herdr.workbench.scheduler.plist");
+  // Never the real launchd. This one has the daemon while there is a file "loaded" with its program in it, and ends it when told to let go.
+  fs.writeFileSync(launchctl, `#!/bin/sh
+echo "$1" >> '${asked}'
+case $1 in print) [ -e '${loaded}' ] || exit 113; cat '${loaded}' ;; bootstrap) plutil -extract ProgramArguments.1 raw -o '${loaded}' "$3" ;; bootout) [ ! -e '${loaded}' ] || { rm '${loaded}'; echo ENDED >> '${asked}'; } ;; esac
+`, { mode: 0o755 });
+  assert.equal(spawnSync("sh", ["-c", "command -v launchctl"], { encoding: "utf8" }).stdout.trim(), launchctl);
+  t.after(() => { for (const f of [launchctl, asked, loaded, plist]) fs.rmSync(f, { force: true }); });
+  for (let i = 0; i < 12; i++) {
+    fs.rmSync(loaded, { force: true }); fs.rmSync(plist, { force: true }); fs.writeFileSync(asked, "");
+    const dir = `/opt/${text(["a", " ", "&", "<", ">", "'", '"', "é", "应用", "&amp;", "]]>"], 6)}x`, from = { stateFile: `${dir}/daemon.json`, dataRoot: `${dir}/data`, daemonScript: `${dir}/scheduler-daemon.mjs` };
+    for (let step = 0; step < 4; step++) {
+      const on = rnd() < 0.6, what = `seed ${SEED}, case ${i}, step ${step}, ${on ? "on" : "off"}: ${dir}`, status = setLaunchAgentEnabled(on, from);
+      assert.deepEqual([status.installed, fs.existsSync(plist)], [on, on], what);
+      assert.ok(!fs.readFileSync(asked, "utf8").includes("ENDED"), `${what}: the daemon is ended with its tasks`);
+      if (!on) continue;
+      assert.equal(status.loaded, true, what);
+      const item = JSON.parse(spawnSync("plutil", ["-convert", "json", "-o", "-", plist], { encoding: "utf8" }).stdout);
+      assert.deepEqual(item.ProgramArguments, [process.execPath, from.daemonScript, from.stateFile, from.dataRoot], what);
+      assert.deepEqual([item.RunAtLoad, item.KeepAlive], [true, { SuccessfulExit: false }], `${what}: one that ended well is not started again`);
+    }
+  }
+  // The panel asks for the list every few seconds, launchd is asked twice a minute at most.
+  clock(t, "2027-06-01T10:00:00");
+  await b.open();
+  fs.writeFileSync(plist, ""); fs.writeFileSync(asked, "");
+  let gone = 0;
+  for (let i = 0; i < 60; i++) { const ms = 1000 + int(6000); gone += ms; t.mock.timers.setTime(Date.now() + ms); await b.req(pick(["/jobs", "/health", "/launchagent"])); }
+  const times = fs.readFileSync(asked, "utf8").split("\n").filter(Boolean).length;
+  assert.ok(times >= 2 && times <= gone / 30000 + 1, `seed ${SEED}: asked ${times} times in ${gone / 1000} s`);
+});
+
+test("SR51: only a request that names this computer is answered, whatever name a web page has given it", async (t) => {
+  const SEED = 0x5451, { rnd, pick, text } = chance(SEED), b = box(t), http = await import("node:http");
+  await b.open();
+  const { port, token } = JSON.parse(b.text("daemon.json")), ours = ["127.0.0.1", "localhost", "LOCALHOST", "[::1]"];
+  const ask = (host) => new Promise((done, fail) => http.get({ host: "127.0.0.1", port, path: "/jobs", agent: false, headers: { host, "x-sched-token": token } }, (r) => { let s = ""; r.on("data", (d) => { s += d; }).on("end", () => done([r.statusCode, s])); }).on("error", fail));
+  for (let i = 0; i < 300; i++) {
+    const good = rnd() < 0.3, name = pick(ours), host = good ? name + pick(["", `:${port}`, ":1"]) : pick([`${name}.${text(["evil", ".", "a"], 3)}com`, `evil.com:${port}`, `${text(["x", "-", "1"], 4)}a${name}`, `${name}:${port}.evil.com`, `evil.com#${name}`, "0.0.0.0", "127.0.0.1@evil.com", "203.0.113.5:80"]);
+    const [status, body] = await ask(host);
+    assert.deepEqual([status, "jobs" in JSON.parse(body)], good ? [200, true] : [403, false], `seed ${SEED}, case ${i}: ${host}`);
+  }
+});
+
+test("SR52: programs that take long to answer hold up nobody else", { skip: NO_SH }, async (t) => {
+  const SEED = 0x5452, { rnd, int, pick } = chance(SEED), hc = path.join(HOME, "bin/hc"), real = fs.readFileSync(hc, "utf8"), hb = path.join(HOME, "bin/hb");
+  t.after(() => { fs.writeFileSync(hc, real, { mode: 0o755 }); fs.rmSync(hb, { force: true }); });
+  const b = box(t), ids = Array.from({ length: 8 }, (_, i) => `slow${i}`), log = [];
+  await b.boot();
+  for (const id of ids) await b.save("p", { id, ...pick([{ agent: "claude", sessionMode: "live-terminal", liveTerminal: `x-${id}` }, { agent: "codex", sessionMode: "live-terminal" }, { agent: "codex", sessionBindMode: "existing", sessionId: "thr_12345678" }]) });
+  for (const f of [hc, hb]) fs.writeFileSync(f, `#!/bin/sh\nsleep ${2 + int(2)}; exit 1\n`, { mode: 0o755 });
+  let slowest = 0, over = false;
+  const looks = (async () => { while (!over) { const at = performance.now(); await b.req("/jobs"); slowest = Math.max(slowest, performance.now() - at); await sleep(30); } })();
+  for (let i = 0; i < 12; i++) { const id = pick(ids), ep = pick(["/jobs/run", "/jobs/run", "/jobs/stop", "/jobs/reset-session"]); log.push(`${ep} ${id}`); b.req(ep, { id }).catch(() => {}); await sleep(int(400)); }
+  over = true; await looks;
+  assert.ok(slowest < 1500, `seed ${SEED}: ${Math.round(slowest)} ms without an answer during ${log.join(", ")}`);
+  for (const id of ids) await b.req("/jobs/stop", { id });
+});
+
 test("SR53: while nothing can be saved nothing runs by itself, the daemon stays and says why, and what came meanwhile runs once afterwards", { skip: NO_SH || (process.getuid() === 0 && "root may write anywhere") }, async (t) => {
   const SEED = 0x5453, { rnd, int, pick } = chance(SEED), out = fs.mkdtempSync(path.join(os.tmpdir(), "sched-out-")), seen = { due: 0, asked: 0 };
   t.after(() => fs.rmSync(out, { recursive: true, force: true }));
@@ -1949,4 +2029,27 @@ test("SR53: while nothing can be saved nothing runs by itself, the daemon stays 
     await b.daemon.close();
   }
   for (const [k, n] of Object.entries(seen)) assert.ok(n > 1, `${k}: ${n}`);
+});
+
+test("SR54: on Windows a CLI from npm is started as what its file starts, with any argument as it is, or the person reads what to do", (t) => {
+  const SEED = 0x5454, { rnd, int, pick, text } = chance(SEED), dir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-npm-")), seen = { script: 0, exe: 0, odd: 0, none: 0 };
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const put = (file, body) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, body); return file; };
+  // The end of what npm writes, for a script and for a program of its own, and of what pnpm writes.
+  const files = { npm: (at) => `@ECHO off\r\nSETLOCAL\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\${at}" %*\r\n`, bare: (at) => `@ECHO off\r\n"%dp0%\\${at}"   %*\r\n`, pnpm: (at) => `@SETLOCAL\r\n@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe"  "%~dp0\\${at}" %*\r\n) ELSE (\r\n  node  "%~dp0\\${at}" %*\r\n)\r\n` };
+  for (let i = 0; i < 60; i++) {
+    const root = path.join(dir, String(i)), bin = pick(["claude", "codex", "opencode", "pi"]), what = `seed ${SEED}, case ${i}: ${bin}`, args = Array.from({ length: int(5) }, () => text(["a", " ", "&", "%PATH%", '"', "^", "|", "<", "\\", "看", "calc", "'"], 6));
+    const dirs = ["one", "two", "three"].map((d) => path.join(root, d)), PATH = dirs.join(path.delimiter), kind = pick(["script", "script", "exe", "odd", "none"]), where = pick(dirs);
+    seen[kind]++;
+    const inner = ["node_modules", ...pick([["@openai", bin], [bin], ["my pkg", bin]]), "bin", `${bin}.${kind === "exe" ? "exe" : pick(["js", "mjs", "cjs"])}`];
+    if (kind !== "none") put(path.join(where, `${bin}.cmd`), kind === "odd" ? pick([`@volta run ${bin} %*\r\n`, "", "@node x.js\r\n"]) : pick([files.npm, files.bare, files.pnpm])(inner.join("\\")));
+    const target = put(path.join(where, ...inner), "process.stdout.write(JSON.stringify(process.argv.slice(2)));"), later = dirs[dirs.indexOf(where) + 1];
+    if (later && rnd() < 0.5) put(path.join(later, `${bin}.exe`), ""); // the first on the PATH counts
+    if (kind === "odd") { assert.throws(() => directCommand(bin, args, { platform: "win32", PATH }), (e) => e.message.includes(path.join(where, `${bin}.cmd`)) && e.message.includes(`重新安装 ${bin}`), what); continue; }
+    const got = directCommand(bin, args, { platform: "win32", PATH });
+    if (kind === "none") { assert.deepEqual(got, later && fs.existsSync(path.join(later, `${bin}.exe`)) ? [path.join(later, `${bin}.exe`), args] : [bin, args], what); continue; }
+    assert.deepEqual(got, kind === "exe" ? [target, args] : [process.execPath, [target, ...args]], what);
+    if (kind === "script" && i % 5 === 0) assert.deepEqual(JSON.parse(spawnSync(got[0], got[1], { encoding: "utf8" }).stdout), args, `${what}: the arguments`);
+  }
+  for (const [k, n] of Object.entries(seen)) assert.ok(n > 3, `${k}: ${n}`);
 });
