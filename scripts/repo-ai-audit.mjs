@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { SHARED_MIRRORS } from "./sync-shared.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -15,12 +16,9 @@ const CODE_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|jsx)$/i;
 const DOC_BASENAMES = new Set(["AGENTS.md", "CLAUDE.md", "CURSOR.md", ".cursorrules", "README.md", "GEMINI.md"]);
 const ROOT_INSTRUCTION_NAMES = new Set(["AGENTS.md", "CLAUDE.md", "CURSOR.md", ".cursorrules", "GEMINI.md"]);
 
-// Known intentional RC2 byte-identical helper copies across Herdr mods.
-const KNOWN_RC2_DUPLICATES = new Set([
-  "app-config.js",
-  "link-router.js",
-  "models.js",
-  "tab-tools.js",
+// Copies the mods must each have, and names every mod uses.
+const KNOWN_DUPLICATES = new Set([
+  ...SHARED_MIRRORS.map((g) => path.basename(g.source)),
   "main.js",
   "menu.js",
   "ops.js",
@@ -120,7 +118,7 @@ export function auditRepo(rootDir = DEFAULT_ROOT) {
     } else {
       activeCount++;
       activeBytes += f.size;
-      if (CODE_EXT_RE.test(f.name) && !KNOWN_RC2_DUPLICATES.has(f.name)) {
+      if (CODE_EXT_RE.test(f.name) && !KNOWN_DUPLICATES.has(f.name)) {
         const list = byBasename.get(f.name) || [];
         list.push(f.rel);
         byBasename.set(f.name, list);

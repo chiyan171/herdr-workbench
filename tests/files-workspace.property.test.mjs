@@ -34,28 +34,17 @@ import {
   shouldRetryWebViewDaemonError,
   shouldSendWebViewHeartbeat,
   WV_HEARTBEAT_INTERVAL_MS,
-  WV_FAILSAFE_TIMEOUT_MS,
-  decideWorkspaceFileOpen,
 } from "../overlay/mods/file-editor/workspace-core.js";
 import { shouldRetryWebViewDaemonError as wvShouldRetryDaemonError } from "../overlay/mods/web-viewer/core.js";
-import { clampView, logicalBox, shouldRetryDaemonError as dvShouldRetryDaemonError } from "../overlay/mods/file-editor/docview-core.js";
+import { clampView, logicalBox, shouldRetryDaemonError as dvShouldRetryDaemonError } from "../overlay/mods/file-editor/docview-view.js";
 import {
-  PANEL_TO_WIDE_KIND, TOOL_SPEC, WIDE_KIND_TO_PANEL, decidePanelAction,
-  findActiveWideKind, indexPanesByTab, shouldAutoHidePanelOnTab, shouldShowWideFilesPanel,
+  PANEL_TO_WIDE_KIND, TOOL_SPEC, WIDE_KIND_TO_PANEL, decidePanelAction, findActiveWideKind, indexPanesByTab,
+  shouldAutoHidePanelOnTab, shouldShowWideFilesPanel,
 } from "../overlay/mods/tabs-names/tab-tools.js";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const readRepo = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
-
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 // FW1: Unified document classification across code, Markdown, Office/PDF/Excel, local HTML, remote SSH, and external policy
 test("FW1: classifyWorkspaceDoc routes all workspace document types deterministically (1A)", () => {
@@ -211,47 +200,10 @@ test("FW3: shouldShowEmbeddedWebView & computeEmbeddedHtmlRect prevent native We
   assert.equal(tiny, null);
 });
 
-// FW4: Single outer Files tab A invariant under rapid clicks across 200 randomized spaces
-test("FW4: decideWorkspaceFileOpen guarantees at most 1 outer Files tab A per Space under rapid clicks", () => {
-  const rng = makeRng(424242);
-  for (let i = 0; i < 200; i++) {
-    const spId = `sp-${i % 7}`;
-    const hasExisting = rng() < 0.5;
-    const isPending = rng() < 0.5;
-    const now = 50000;
-    const pendingCreatedAt = isPending ? now - Math.floor(rng() * 1000) : 0;
-    const dec = decideWorkspaceFileOpen({
-      spaceId: spId,
-      existingWorkspaceTabId: hasExisting ? "t-files" : null,
-      pendingCreatedAt,
-      now,
-      dedupeMs: 1500,
-    });
-    if (hasExisting) {
-      assert.equal(dec.action, "reuse");
-      assert.equal(dec.tabId, "t-files");
-    } else if (isPending) {
-      assert.equal(dec.action, "queue", "rapid click while Files tab is booting MUST queue instead of spawning duplicate outer tab");
-    } else {
-      assert.equal(dec.action, "create");
-      assert.equal(dec.tabName, "Files");
-      assert.equal(dec.mod, "file-editor");
-    }
-  }
-});
-
-// FW5: Repo-wide structural contracts (zero legacy per-file tab spawning, byte-identical shared files)
+// FW5: Repo-wide structural contracts (zero legacy per-file tab spawning)
 test("FW5: all callers route into single outer Files tab A with zero legacy per-file herdr.fileTabs spawning", () => {
   assert.equal(TOOL_SPEC.editor.name, "Files");
   assert.equal(TOOL_SPEC.editor.mod, "file-editor");
-  assert.equal(readRepo("overlay/mods/tabs-names/tab-tools.js"), readRepo("overlay/mods/pane-names/tab-tools.js"));
-
-  // Byte-identical link-router.js across all 5 mods
-  const lrBase = readRepo("overlay/mods/file-editor/link-router.js");
-  for (const mod of ["docview", "editor-links", "git-panel", "web-viewer"]) {
-    assert.equal(readRepo(`overlay/mods/${mod}/link-router.js`), lrBase, `${mod}/link-router.js diverged`);
-  }
-
   // file-editor must never write herdr.fileTabs, must NOT duplicate tree code, and must include unified workspace engines
   const feMain = readRepo("overlay/mods/file-editor/main.js");
   assert.ok(!feMain.includes('setShared("herdr.fileTabs"'), "file-editor must not register per-file herdr.fileTabs");
@@ -428,7 +380,6 @@ test("FW9 [P2 HTML-SWITCH-NO-MIXUP]: 300-round fuzz (seed=2026121109) proves str
 // FW10 [P3 / 44e31da]: Full original DocView engine parity (Viewer + Strip + SheetView) & adversarial clampView/logicalBox fuzz
 test("FW10 [P3 DOCVIEW-FULL-ENGINE]: full docview Viewer/Strip/SheetView ported, simplified bridge deleted, 300-round clampView fuzz (seed=2026121110)", () => {
   assert.equal(fs.existsSync(path.join(ROOT, "overlay/mods/file-editor/docview-bridge.js")), false, "obsolete simplified docview-bridge.js must stay deleted");
-  assert.equal(readRepo("overlay/mods/file-editor/docview-core.js"), readRepo("overlay/mods/docview/core.js"), "docview-core.js must stay byte-identical with docview/core.js");
   const feMain = readRepo("overlay/mods/file-editor/main.js");
   assert.ok(!feMain.includes("Math.min(920"), "hardcoded 920px PDF width cap must remain deleted");
   for (const sym of ["DvViewer", "dvRenderStrip", "dvStripPlacement", "DvSheetView", "ensureDocViewSession", "docViewKey"]) {
@@ -609,6 +560,9 @@ function jMod(x, m) {
 }
 
 // FW14 [HEARTBEAT-LIVENESS]: 300-round fuzz (seed=2026121114) proving active embedded HTML tabs NEVER trip herdr-webview.swift's 8.0s failsafe
+// How long herdr-webview.swift waits for a sign of life before it hides the page.
+const WV_FAILSAFE_TIMEOUT_MS = 8000;
+
 test("FW14 [HEARTBEAT-LIVENESS]: 300-round fuzz (seed=2026121114) proves embedded HTML heartbeat stays strictly under 8s Swift failsafe", () => {
   assert.ok(WV_HEARTBEAT_INTERVAL_MS * 4 < WV_FAILSAFE_TIMEOUT_MS, "heartbeat cadence must have >=4x margin under 8s failsafe");
   const rng = makeRng(2026121114);
@@ -821,7 +775,6 @@ test("FW16 [1A+3A STRICT-5MOD-MUTEX]: 400-round stateful fuzz (seed=2026121116) 
 
 // FW17 [PERF-HISTORY-REGRESSION-GUARD]: Locks all historical Git speed optimizations (d3a364c, 7145d31, 13863cf, eff3267)
 test("FW17 [PERF-HISTORY-REGRESSION-GUARD]: dual daemon prewarm, speculative /preload+/prewarm, 502 retry & Frame-0 cache stay wired", () => {
-  assert.equal(readRepo("overlay/mods/docview/core.js"), readRepo("overlay/mods/file-editor/docview-core.js"), "docview-core.js must stay byte-identical");
   for (const status of [401, 403, 502, 503, 504]) {
     assert.equal(dvShouldRetryDaemonError(Object.assign(new Error(`HTTP ${status}`), { httpStatus: status })), true, `docview HTTP ${status} must retry`);
   }
@@ -831,9 +784,7 @@ test("FW17 [PERF-HISTORY-REGRESSION-GUARD]: dual daemon prewarm, speculative /pr
   assert.equal(dvShouldRetryDaemonError(new Error("host task limit")), false);
 
   const dvEng = readRepo("overlay/mods/file-editor/docview-engine.js");
-  const dvEngOrig = readRepo("overlay/mods/docview/engine.js");
   assert.ok(dvEng.includes('shared("docview.daemon")') && dvEng.includes("cachedDocPreviewSync"), "file-editor/docview-engine.js must share daemon & Frame-0 cache");
-  assert.ok(dvEngOrig.includes('shared("docview.daemon")') && dvEngOrig.includes("cachedDocPreviewSync"), "docview/engine.js must stay in parity");
 
   const feOps = readRepo("overlay/mods/file-explorer/ops.js");
   assert.ok(feOps.includes("/preload") && feOps.includes("/prewarm") && feOps.includes("enterWideFilesOnOpen"), "file-explorer/ops.js must run speculative preload & 1A auto-wide");
@@ -967,7 +918,7 @@ test("FW20 [DOCVIEW-DAEMON-LIFO-RESILIENCE & LRU]: 300-round fuzz (seed=20261211
   assert.ok(daemonSrc.includes("loInteractiveByKey") && daemonSrc.includes("cand.waiters <= 0"), "docview-daemon must refcount interactive waiters so deduped live callers are never falsely aborted");
   assert.ok(daemonSrc.includes("LO_CONCURRENCY = 2") && daemonSrc.includes("loProfSlot") && daemonSrc.includes('const jobProf = path.join(work, "prof")'), "docview-daemon must use 2-slot warm profile pool with isolated per-job fallback");
 
-  for (const rel of ["overlay/mods/file-editor/docview-engine.js", "overlay/mods/docview/engine.js"]) {
+  for (const rel of ["overlay/mods/file-editor/docview-engine.js"]) {
     const eng = readRepo(rel);
     assert.ok(eng.includes("const live = await readLiveDaemon(sleepFn);") && eng.includes("if (live && live.port === st.port) throw e;"), `${rel} must probe /health before deleting daemon.json on timeout`);
     assert.ok(eng.includes("*.work.*|*.tmp.*") && eng.includes('"$n" -gt 600'), `${rel} pruneCache() must skip active .work./.tmp. dirs and keep >=600 file budget`);

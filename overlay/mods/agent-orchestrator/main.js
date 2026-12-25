@@ -14,13 +14,15 @@ import {
 } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { boxText, draftState } from "./agent-draft.js";
-import { fileExists, findNodeBin, findToolBin, isWinPlatform, normSlash, pathBase } from "./platform-runtime.js";
+import { fileExists, findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
+import { normSlash, pathBase } from "./paths.js";
 import {
   buildLaunchArgv, deleteProfile, formatEnvText, isWholeProfilesStore, joinArgs, loadProfilesStore,
   parseEnvText, putBackProfile, resolvePickerProfiles, resolveTargetPlatform, splitArgs, upsertProfile,
 } from "./profiles-core.js";
 import {
-  GONE_KEEP_DAYS, LIMIT_GRACE_MS, beforeRemoval, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem, enqueueItemFront,
+  GONE_KEEP_DAYS, LIMIT_GRACE_MS, aheadOf, beforeRemoval, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem, enqueueItemFront,
   extractTerminalStatus, finishInFlight, hasActiveRestartLock, hasQueuedCompact, holdQueueForRestart,
   isLockActive, isWholeQueueStore, isReadyFor, limitReset, moveItem, moveQueue, normalizeQueueStore, observeTerminalStatus,
   putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, sentOf, setPaused, setWait,
@@ -603,7 +605,7 @@ export default class AgentOrchestrator extends View {
 
   /** The first prompt of a new agent waits in its queue until the agent is ready for it. */
   async queueTask({ id, agent, task }, cx) {
-    putBackItems(this.queueStore, agent, [{ id, text: task, createdAt: Date.now() }], 0, { created: madeAt(agent) });
+    putBackItems(this.queueStore, agent, [{ id, text: task, createdAt: Date.now() }], [], { created: madeAt(agent) });
     this.publishQueues();
     await this.saveQueuesDisk();
     // The tick saves again. Until then the list of worktrees keeps the task, or it is gone when Herdr closes.
@@ -699,7 +701,7 @@ export default class AgentOrchestrator extends View {
       this.tooLate(op.terminal, op.ids ?? []);
       qDirty = true;
     } else if (op.kind === "put-back") {
-      putBackItems(this.queueStore, op.terminal, op.items, op.at, op.was);
+      putBackItems(this.queueStore, op.terminal, op.items, op.ahead, op.was);
       const sent = sentOf(this.queueStore, op.items.map((x) => x.id)).length;
       if (sent) notify({ title: `${sent} 条没有放回，它们已经发出`, body: op.terminal, level: "warning" });
       qDirty = true;
@@ -950,7 +952,6 @@ export default class AgentOrchestrator extends View {
         if (probe.code !== 0) throw new Error((probe.stderr || "terminal unavailable").trim());
         let info = null;
         try { info = JSON.parse(probe.stdout); } catch { info = null; }
-        const st = extractTerminalStatus(info);
         const isLive = info?.state === "live" || info?.state == null;
         // Status transitioned right before send (e.g. working/blocked/restarting): requeue WITHOUT pausing.
         if (!isLive || (!now && !isReadyFor(item, info)) || hasActiveRestartLock(shared(SH_RESTARTING), addr, Date.now())) return putBack("终端已退出或正在重启");
@@ -1113,9 +1114,9 @@ export default class AgentOrchestrator extends View {
 
   removeQueued(op, items, at, cx) {
     const terminal = this.selectedTerminal;
-    const was = beforeRemoval(shared(SH_QSTATE)?.byTerminal?.[terminal]);
+    const entry = shared(SH_QSTATE)?.byTerminal?.[terminal], was = beforeRemoval(entry), ahead = entry ? aheadOf(entry, at) : [];
     this.sendOp({ ...op, terminal });
-    this.offerUndo("条指令", items[0].text, items.length, () => this.sendOp({ kind: "put-back", terminal, items, at, was }), cx);
+    this.offerUndo("条指令", items[0].text, items.length, () => this.sendOp({ kind: "put-back", terminal, items, ahead, was }), cx);
   }
 
   enqueueFromInput(cx) {

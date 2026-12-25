@@ -50,7 +50,8 @@ for (let attempt = 0; attempt < 10; attempt++) {
       if (bodyBuf !== null) req.write(bodyBuf);
       req.end();
     });
-    process.stdout.write(JSON.stringify(out));
+    // exit() drops what a pipe has not taken yet: a long answer would end after 64 KB.
+    await new Promise((done) => process.stdout.write(JSON.stringify(out), done));
     process.exit(0);
   } catch (e) {
     lastErr = e;

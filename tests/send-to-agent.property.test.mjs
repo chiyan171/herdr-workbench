@@ -98,7 +98,6 @@ test("a screenshot that takes long is taken once", async () => {
 globalThis[Symbol.for("herdr.toolBins.v1")] = new Map([["pdftotext", "pdftotext"], ["hc", "hc"]]);
 const terminal = (id, agent, more = {}) => ({ address: id, terminal: id, program: agent ? { name: "claude", agent: "claude" } : { name: "zsh" }, state: "live", status: "idle", title: id, ...more });
 const { default: FileEditor } = await import("../overlay/mods/file-editor/main.js");
-const { default: DocView } = await import("../overlay/mods/docview/main.js");
 const { default: GitDiff } = await import("../overlay/mods/git-diff/main.js");
 /** The dialog that was opened, as Herdr would open it. */
 function dialog() {
@@ -115,7 +114,6 @@ const sends = () => W.did.filter(([what, , args]) => what === "exec" && args[0]?
 const PAGE = { kind: "pages", page: 2, pages: 3, path: "/cache/p2.png", pdf: "/cache/a.pdf" };
 const ASK = {
   editor: (on) => new FileEditor().docViewAct({ path: "/w/doc/a.pdf", name: "a.pdf", on, dv: { preview: PAGE } }, "agent", cx),
-  docview: (on) => Object.assign(new DocView(), { file: { path: "/w/doc/a.pdf", on }, preview: PAGE, agent: { terminal: { pane: "p1", terminal: "t1" } } }).act("agent", cx),
 };
 const answers = (put = { code: 0, stdout: '{"path":"/tmp/on-box/p2.png"}', stderr: "" }) => async (cmd, args) => {
   W.did.push(["exec", cmd, args]);

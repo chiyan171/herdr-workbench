@@ -6,7 +6,6 @@
 import { splitRepo } from "./review-core.js";
 
 const normHostPort = (h) => String(h ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").toLowerCase();
-const normHost = (h) => normHostPort(h).replace(/:\d+$/, "");
 
 function splitHostPort(hostPort) {
   const s = normHostPort(hostPort);
@@ -687,30 +686,6 @@ export function maskForgeToken(token) {
   const prefixMatch = /^(glpat-|ghp_|gho_|ghu_|ghs_|github_pat_)/i.exec(s);
   const prefix = prefixMatch ? prefixMatch[1] : s.slice(0, 4);
   return `${prefix}••••••${s.slice(-4)}`;
-}
-
-export function upsertForgeProfile(providerCfg, patch, { setActive = true, defHost = "" } = {}) {
-  const base = normalizeProviderConfig(providerCfg, defHost);
-  const p = patch && typeof patch === "object" ? patch : {};
-  const wantId = String(p.id ?? "").trim();
-  const idx = wantId ? base.profiles.findIndex((x) => x.id === wantId) : -1;
-  const nextProfiles = base.profiles.slice();
-  let finalId = wantId;
-  if (idx >= 0) {
-    const merged = cleanForgeProfile({ ...nextProfiles[idx], ...p, id: nextProfiles[idx].id }, defHost, nextProfiles[idx].id);
-    nextProfiles[idx] = merged;
-    finalId = merged.id;
-  } else {
-    const baseId = wantId || `p-${Date.now().toString(36)}-${nextProfiles.length + 1}`;
-    const cleaned = cleanForgeProfile({ ...p, id: baseId }, defHost, baseId);
-    nextProfiles.push(cleaned);
-    finalId = cleaned.id;
-  }
-  return normalizeProviderConfig({
-    ...base,
-    activeProfileId: setActive ? finalId : base.activeProfileId,
-    profiles: nextProfiles,
-  }, defHost);
 }
 
 export function deleteForgeProfile(providerCfg, profileId, { defHost = "" } = {}) {

@@ -1,6 +1,6 @@
 // Warm persistent headless Chrome CDP + loopback server for instant HTML snapshots and Open in Browser.
 import http from "http"; import fs from "fs"; import path from "path"; import os from "os"; import zlib from "zlib";
-import { createHash, randomBytes } from "crypto"; import { execFile, execFileSync, spawn, spawnSync } from "child_process"; import { promisify } from "util"; import { fileURLToPath, pathToFileURL } from "url";
+import { createHash, randomBytes } from "crypto"; import { execFile, execFileSync, spawn, spawnSync } from "child_process"; import { promisify } from "util"; import { fileURLToPath } from "url";
 const shaOf = (buf) => createHash("sha256").update(buf || Buffer.alloc(0)).digest("hex").slice(0, 16);
 import { HTML_WIDTH, MAX_BYTES, buildHtmlCsp, clampHtmlHeight, pngSizeFromBytes, resolveProjectPath } from "./preview-core.js";
 const MERMAID_VENDOR_GZ = path.join(path.dirname(fileURLToPath(import.meta.url)), "vendor", "mermaid.min.js.gz");
@@ -202,9 +202,8 @@ const HC_BIN = (() => {
     : [path.join(os.homedir(), ".local/bin/hc"), "/opt/homebrew/bin/hc", "/usr/local/bin/hc"];
   return cands.find((p) => fs.existsSync(p)) || (process.platform === "win32" ? "hc.exe" : "hc");
 })();
-const REMOTE_LIMIT = 8 * 1024 * 1024 - 1, READ_REMOTE = 'root=$(realpath -- "$1") && file=$(realpath -- "$2") || exit 1; case "$file" in "${root%/}/"*) ;; *) exit 1 ;; esac; [ -f "$file" ] && head -c "$3" "$file"';
+const REMOTE_LIMIT = 8 * 1024 * 1024 - 1;
 const READ_REMOTE_GZ = 'root=$(realpath -- "$1") && file=$(realpath -- "$2") || exit 1; case "$file" in "${root%/}/"*) ;; *) exit 1 ;; esac; [ -f "$file" ] || exit 1; if [ "$4" = "1" ] && command -v gzip >/dev/null 2>&1; then printf "G\\0"; head -c "$3" "$file" | gzip -1 -c; else printf "R\\0"; head -c "$3" "$file"; fi';
-const REMOTE_META_AND_BODY = 'f=$(realpath -- "$1" 2>/dev/null || printf %s "$1"); d=$(dirname -- "$f"); r=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null || true); case "$d" in "$r"|"$r"/*) ;; *) r="$d" ;; esac; printf "%s\\0%s\\0---HERDR-BODY---\\0" "$f" "$r"; [ "$2" = "1" ] && [ -f "$f" ] && head -c "$3" "$f"';
 const REMOTE_META_AND_BODY_GZ = 'f=$(realpath -- "$1" 2>/dev/null || printf %s "$1"); d=$(dirname -- "$f"); r=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null || true); case "$d" in "$r"|"$r"/*) ;; *) r="$d" ;; esac; printf "%s\\0%s\\0---HERDR-BODY---\\0" "$f" "$r"; if [ "$2" = "1" ] && [ -f "$f" ]; then if command -v gzip >/dev/null 2>&1; then printf "G\\0"; head -c "$3" "$f" | gzip -1 -c; else printf "R\\0"; head -c "$3" "$f"; fi; fi';
 // 1-RTT batched revalidation script: resolves realpath+root, hashes up to 32 frozen sub-assets, and returns main HTML body.
 // Args: $1=filePath $2=limitPlusOne $3..=tracked asset absolute paths
@@ -316,7 +315,7 @@ export async function createHtmlDaemon({ stateFile, homeDir = os.homedir(), idle
   const rootCache = new Map(), realCache = new Map(), remoteAssetCache = new Map(), inFlight = new Map();
   const rootEpoch = new Map(), pathEpoch = new Map(), rootBumpSeq = new Map(), knownFileDeps = new Map();
   const rawPathRevalSeq = new Map(), realFileRevalSeq = new Map(), extPathBumpSeq = new Map(), extRootBumpSeq = new Map();
-  let globalRootSeq = 0, globalExtRootSeq = 0, globalExtPathSeq = 0, globalRevalSeq = 0;
+  let globalExtRootSeq = 0, globalExtPathSeq = 0, globalRevalSeq = 0;
   const getRootEpoch = (machine, root) => rootEpoch.get(`${machine}\0${root}`) || 0;
   const getRootBumpSeq = (machine, root) => rootBumpSeq.get(`${machine}\0${root}`) || 0;
   const getExtRootBumpSeq = (machine, root) => extRootBumpSeq.get(`${machine}\0${root}`) || 0;

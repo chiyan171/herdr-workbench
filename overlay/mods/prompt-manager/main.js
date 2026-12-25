@@ -17,7 +17,8 @@ import {
   renderPromptTemplate, slugifyCategoryId, todayIso, toggleBatchKey,
 } from "./core.js";
 import { formSaved, keepDraft, leaveForm, leaveKey, leaveQuestion, openKept } from "./leave-guard.js";
-import { findNodeBin, findToolBin } from "./platform-runtime.js";
+import { findNodeBin } from "./platform-runtime.js";
+import { findToolBin } from "./tool-bin.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;

@@ -14,7 +14,6 @@ import {
   recordSyncDirectory,
   resolveRepoCloneUrl,
   selectForgeProfile,
-  upsertForgeProfile,
 } from "../overlay/mods/git-panel/forge-core.js";
 import {
   buildGitAuthEnv,
@@ -75,14 +74,9 @@ test("RS1: v1->v2 multi-profile config migration, CRUD, switching, token masking
   assert.equal(v1.gitlab.profiles.length, 1);
   assert.equal(v1.gitlab.activeProfileId, v1.gitlab.profiles[0].id);
 
-  // Add second GitLab profile and switch between them
-  const added = upsertForgeProfile(v1.gitlab, {
-    id: "client-gl",
-    name: "客户 GitLab",
-    host: "git.client.example",
-    token: fakeGlB,
-    preferredProtocol: "ssh",
-  });
+  // Two GitLab profiles, and switching between them
+  const second = { id: "client-gl", name: "客户 GitLab", host: "git.client.example", token: fakeGlB, preferredProtocol: "ssh" };
+  const added = selectForgeProfile(normalizeForgeConfig({ v: 2, gitlab: { ...v1.gitlab, profiles: [...v1.gitlab.profiles, second] } }).gitlab, "client-gl");
   assert.equal(added.profiles.length, 2);
   assert.equal(added.activeProfileId, "client-gl");
   assert.equal(added.host, "git.client.example");

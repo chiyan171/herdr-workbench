@@ -14,7 +14,7 @@ import { promisify } from "node:util";
 import { accountEnv, envFor, readForgeConfig } from "../overlay/mods/git-panel/account-env.mjs";
 import { buildLaunchArgv } from "../overlay/mods/agent-orchestrator/profiles-core.js";
 import { accountFor, accountHosts, accountOf, bindAccount, bindPlaces, withFound } from "../overlay/mods/git-panel/forge-account.js";
-import { buildForgeEnvPairs, deleteForgeProfile, detectRemotes, extractLocalForgeDefaults, hostTrouble, normalizeForgeConfig, repoMatchesConfiguredHost, selectForgeProfile, tokenGoesTo, upsertForgeProfile } from "../overlay/mods/git-panel/forge-core.js";
+import { buildForgeEnvPairs, deleteForgeProfile, detectRemotes, extractLocalForgeDefaults, hostTrouble, normalizeForgeConfig, repoMatchesConfiguredHost, selectForgeProfile, tokenGoesTo } from "../overlay/mods/git-panel/forge-core.js";
 import { mulberry32 } from "./fuzz-rng.mjs";
 import { certificate } from "./tls.mjs";
 
@@ -123,9 +123,9 @@ test("FA2: without a binding every repository gets what it got before", () => {
 test("FA3: a binding ends with its account, and survives everything else that is done to the accounts", () => {
   let github = normalizeForgeConfig(two({ "github.com/acme": "work" })).github;
   github = bindAccount(github, "github.com/acme/mine", "me");
-  github = selectForgeProfile(upsertForgeProfile(github, { id: "work", token: "tok-new" }), "me");
+  github = selectForgeProfile(github, "me");
   assert.deepEqual(github.bindings, { "github.com/acme": "work", "github.com/acme/mine": "me" });
-  assert.equal(accountOf(github, "github", "acme/app").token, "tok-new");
+  assert.equal(accountOf(github, "github", "acme/app").token, TOK.work);
   assert.deepEqual(bindAccount(github, "github.com/acme", null).bindings, { "github.com/acme/mine": "me" });
   github = deleteForgeProfile(github, "work");
   assert.deepEqual(github.bindings, { "github.com/acme/mine": "me" });

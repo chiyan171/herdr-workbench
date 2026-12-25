@@ -7,7 +7,7 @@ import {
   writeRuntimeEnvironment,
 } from "./install-lib.mjs";
 import { agentGuide } from "../overlay/mods/powertools-settings/agent-guide.mjs";
-import { daemonBaseUrl } from "../overlay/mods/file-editor/platform-runtime.js";
+import { daemonBaseUrl } from "../overlay/mods/file-editor/daemon-fetch.js";
 
 const overlay = path.resolve(import.meta.dirname, "../overlay");
 

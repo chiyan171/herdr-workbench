@@ -29,7 +29,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, v_virtual_list, Input, InputState, VirtualListScrollHandle } from "gpui-base";
-import { appHome, spaces, panes, focused, exec, home, readTextFile, watchFolder, theme, settings, props, openOverlay, run, shared, setShared, nextCommand, checking, window as app } from "herdr";
+import { appHome, spaces, panes, exec, home, readTextFile, watchFolder, theme, settings, props, openOverlay, run, shared, setShared, nextCommand, checking, window as app } from "herdr";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
 import * as syntax from "./syntax.js";
@@ -41,7 +41,8 @@ import { guard } from "./git-guard.js";
 import FilePicker, { FILE_PICK } from "./file-picker.js";
 import ReviewNotes from "./notes.js";
 import Turns, { turnSaid, verbOf } from "./turns.js";
-import { findNodeBin, isWinPlatform, pathUnder } from "./platform-runtime.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { pathUnder } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";
 
 const MOD = "git-diff";
@@ -269,7 +270,6 @@ export default class GitDiff extends View {
       const [names, stats] = await Promise.all([this.gitOf(req, [...DIFF, "--name-status", "-z", ...args]), this.gitOf(req, [...DIFF, "--numstat", "-z", ...args])]);
       if (s.turn && (names.code || stats.code)) throw new Error("这一轮的记录已经不在了。记录只保留 7 天、最近 50 轮，worktree 删掉时也会一起删掉");
       if (names.code !== 0) throw new Error(names.stderr.trim() || "git diff failed");
-      const counts = diff.parseNumstat(stats.stdout);
       // Only what `--numstat` lists too: without refreshing the index (which a read must not
       // do), `--name-status` also names files that were only touched.
       return { id, label, files: mapDiffFiles(names.stdout, stats.stdout) };

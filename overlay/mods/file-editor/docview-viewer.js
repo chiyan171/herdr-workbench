@@ -4,7 +4,7 @@ import { div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { appHome, settings, theme } from "herdr";
 import { copyLocal, relAppPath } from "./docview-engine.js";
-import { MAX_ZOOM, clampView, logicalBox } from "./docview-core.js";
+import { MAX_ZOOM, clampView, logicalBox } from "./docview-view.js";
 import { DOC_ZOOM_STEPS, classifyDocOrientation, computeDocInitialScale, stepZoomPreset } from "./workspace-core.js";
 import { scrollLane } from "./scroll-lane.js";
 const pt = (p) => { if (!p) return null; const z = settings().zoom || 1; return { x: p.x / z, y: p.y / z }; };
