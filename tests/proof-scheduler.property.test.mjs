@@ -172,7 +172,7 @@ function model(module, { job = {}, ticks = [1, 4, 20], can = {} }) {
 }
 
 const REAL = await daemon();
-const RUNS = { can: { crash: 1, dies: 1, quit: 1, full: 2 } }, SKIP = { ...RUNS, job: { overlapPolicy: "skip" } }, QUEUE = { can: { ...RUNS.can, full: 0 }, job: { overlapPolicy: "queue" } };
+const RUNS = { can: { crash: 1, dies: 1, quit: 1, full: 2 } }, SKIP = { ...RUNS, job: { overlapPolicy: "skip" } }, QUEUE = { ...RUNS, job: { overlapPolicy: "queue" } };
 const PERSON = { job: { overlapPolicy: "queue" }, ticks: [1, 4], can: { switch: 2, run: 1 } };
 const CLOCK = { ticks: [1, 4, 20], can: { back: 2, crash: 1 } };
 const ONCE = { job: { schedule: { mode: "once", at: local(START + 3 * MIN) } }, ticks: [1, 20], can: { crash: 1, dies: 1, run: 1, full: 2, back: 1 } };
@@ -192,5 +192,6 @@ test("PS0: each of these rules, broken on purpose, is noticed", async () => {
   await broken("a few minutes back run a time again", "if (job.lastTriggeredSlot > curSlot + 5)", "if (job.lastTriggeredSlot > curSlot)", CLOCK, 5);
   await broken("a task that is switched off still runs", "(job?.enabled || queued === \"person\")", "true", PERSON, 4);
   await broken("a run that was queued goes without a word", "for (const [jobId, { queued }] of running) stopRun", "const queued = false; for (const jobId of running.keys()) stopRun", QUEUE, 3);
+  await broken("a full disk leaves the task running for good", "} finally { if (watched) endRun(jobId); }", "if (watched) endRun(jobId); } finally {}", QUEUE, 4);
   await broken("a one-time task that failed runs again", " || at <= job.lastTriggeredSlot", "", ONCE, 5);
 });

@@ -561,13 +561,14 @@ export async function createSchedulerDaemon({
       }
       await groupGone(proc);
     }
-    const job = jobs.find((j) => j.id === jobId);
-    if (job) job.runCount += 1;
-    recordRun(jobId, {
-      ts: watched ? Date.now() : startedAt, status, durationMs: watched ? Date.now() - startedAt : 0, manual, sessionId: job?.sessionId,
-      summary: rs.cut || (status === "timeout" ? "超过时限，已停止" : `执行途中定时后台意外退出，没收到结果${watched ? "" : nextToo(queued)}`),
-    }, { quiet: Boolean(rs.cut) && !closing });
-    if (watched) endRun(jobId);
+    try {
+      const job = jobs.find((j) => j.id === jobId);
+      if (job) job.runCount += 1;
+      recordRun(jobId, {
+        ts: watched ? Date.now() : startedAt, status, durationMs: watched ? Date.now() - startedAt : 0, manual, sessionId: job?.sessionId,
+        summary: rs.cut || (status === "timeout" ? "超过时限，已停止" : `执行途中定时后台意外退出，没收到结果${watched ? "" : nextToo(queued)}`),
+      }, { quiet: Boolean(rs.cut) && !closing });
+    } finally { if (watched) endRun(jobId); } // also when the disk is full, or the task counts as running for good
   }
 
   /** Ends the run of a task: nothing more of it starts. */
