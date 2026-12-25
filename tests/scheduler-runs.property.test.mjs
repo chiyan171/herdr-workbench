@@ -8,6 +8,7 @@ import path from "node:path";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 // The daemon looks for its login item in the home folder. It must not find the one of the person who runs the tests.
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "sched-home-"));
@@ -30,7 +31,7 @@ get)
 run)
   while [ $# -gt 0 ] && [ "$1" != -- ]; do [ "$1" = --name ] && name=$2; shift; done
   [ -e "name-$name" ] && { echo '{"error":{"kind":"name_taken"}}' >&2; exit 1; }
-  new=n$(( $(ls | grep -c '^n[0-9]*$') + 1 ))
+  i=$(( $(ls | grep -c '^n[0-9]*$') + 1 )); while ! mkdir "made$i" 2>/dev/null; do i=$((i + 1)); done; new=n$i
   echo "{\\"state\\":\\"live\\",\\"argv\\":[\\"$2\\"],\\"reported\\":false,\\"status\\":null}" > $new
   (sleep 2.5; echo "{\\"state\\":\\"live\\",\\"argv\\":[\\"$2\\"],\\"reported\\":true,\\"status\\":{\\"state\\":\\"idle\\"}}" > $new) >/dev/null 2>&1 &
   echo "{\\"address\\":\\"$new\\"}" ;;
@@ -1460,4 +1461,40 @@ test("SR39: a prompt longer than a command line reaches the agent whole, or the 
     assert.deepEqual([status, record.summary], ["error", `内容太长，${bin} 的命令行放不下。请缩短它，或把长的部分放进文件，让它去读`]);
     assert.ok(!fs.existsSync(b.file(`${bin}.in`)));
   }
+});
+
+/** Random choices from a seed. */
+function chance(seed) {
+  const rnd = mulberry32(seed), int = (n) => Math.floor(rnd() * n), pick = (list) => list[int(list.length)];
+  return { rnd, int, pick, some: (list, p = 0.4) => list.filter(() => rnd() < p), text: (parts, n) => Array.from({ length: int(n + 1) }, () => pick(parts)).join("") };
+}
+
+test("SR44: of whatever a run wrote, the person sees what the agent said last, and both ends of the rest, with no character broken", { skip: NO_SH }, async (t) => {
+  const SEED = 0x5444, { rnd, int, pick, text } = chance(SEED), b = box(t);
+  await b.open();
+  // Writes a file in pieces that end anywhere, also inside a character.
+  fs.writeFileSync(b.file("emit.mjs"), `import fs from "node:fs";
+const [file, size] = process.argv.slice(2), all = fs.readFileSync(file);
+for (let i = 0; i < all.length; i += Number(size)) await new Promise((r) => process.stdout.write(all.subarray(i, i + Number(size)), () => setTimeout(r, i % 50 ? 0 : 1)));
+`);
+  const word = ["汉字", "é", "😀", "a ", "报告", "- "];
+  const say = {
+    plain: (s) => s, claude: (s) => JSON.stringify({ type: "result", is_error: false, result: s }), codex: (s) => JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: s } }),
+    opencode: (s) => JSON.stringify({ type: "text", part: { type: "text", text: s } }), codex2: (s) => JSON.stringify({ type: "item.completed", item: { content: [{ text: s }] } }),
+  };
+  const after = { codex: '{"type":"turn.completed","usage":{"input_tokens":5}}', codex2: '{"type":"turn.completed","usage":{}}', opencode: '{"type":"step_finish","part":{"reason":"stop"}}' };
+  await Promise.all(Array.from({ length: 24 }, async (_, i) => {
+    const form = pick(Object.keys(say)), big = rnd() < 0.4, answer = `答案${i} ${text(word, 40)}`.trim(), noise = big ? pick(word).repeat(20) : "x", many = big ? int(60000) : int(200);
+    const lines = form === "claude" ? [] : ["开头", ...Array.from({ length: many }, (_, n) => form === "plain" ? `${n} ${noise}` : JSON.stringify({ type: "tool", output: `${n} ${noise}` }))];
+    const all = [...lines, say[form](answer), ...(after[form] ? [after[form]] : [])].join("\n") + "\n", size = big ? 4001 + int(60000) : 1 + int(400), what = `seed ${SEED}, case ${i}, ${form}, ${all.length} characters in pieces of ${size}`;
+    fs.writeFileSync(b.file(`out${i}`), all);
+    const { id } = await b.save(`'${process.execPath}' emit.mjs out${i} ${size}`);
+    const { record } = await b.req("/jobs/run", { id, wait: true }), kept = fs.readFileSync(path.join(b.dir, "outputs", id, record.output), "utf8");
+    const plain = answer.replace(/\s+/g, " ");
+    if (form === "plain") assert.ok(record.summary.includes(answer.slice(0, 30)), `${what}: the summary is ${record.summary}`);
+    else assert.equal(record.summary, plain.slice(0, 320), `${what}: the summary`);
+    assert.ok(!kept.includes("\uFFFD"), `${what}: a broken character in ${JSON.stringify(kept.slice(kept.indexOf("\uFFFD") - 30).slice(0, 60))}`);
+    assert.ok(kept.includes(answer.slice(-20)) && (form === "claude" || kept.includes("开头")), `${what}: an end is missing`);
+    assert.ok(Buffer.byteLength(all) > 900000 || kept.includes(all.trimEnd()), `${what}: it fits and is not whole`);
+  }));
 });

@@ -321,7 +321,8 @@ function keepEnds(head, tail) {
       text = text.slice(0, head) + text.slice(head + cut);
       left += cut;
     },
-    text: () => left ? `${text.slice(0, head)}\n…（中间省略 ${left} 个字符）…\n${text.slice(head)}` : text,
+    // An emoji is two units long, and one of them alone is no character.
+    text: () => left ? `${text.slice(0, head).replace(/[\ud800-\udbff]$/, "")}\n…（中间省略 ${left} 个字符）…\n${text.slice(head).replace(/^[\udc00-\udfff]/, "")}` : text,
   };
 }
 
@@ -482,9 +483,10 @@ export async function createSchedulerDaemon({
         .filter(([, body]) => body?.trim()).map(([head, body]) => `\n──── ${head} ────\n${body.trimEnd()}`),
     ].join("\n");
     const whole = Buffer.from(text), over = whole.length - MAX_OUTPUT_BYTES + 200;
-    const cutAt = MAX_OUTPUT_BYTES / 4;
+    const edge = (at) => { while ((whole[at] & 0xc0) === 0x80) at--; return at; }; // where a character begins
+    const cutAt = edge(MAX_OUTPUT_BYTES / 4), goesOn = edge(cutAt + over);
     const data = whole.length <= MAX_OUTPUT_BYTES ? whole
-      : Buffer.concat([whole.subarray(0, cutAt), Buffer.from(`\n…（中间省略 ${over} 字节）…\n`), whole.subarray(cutAt + over)]);
+      : Buffer.concat([whole.subarray(0, cutAt), Buffer.from(`\n…（中间省略 ${goesOn - cutAt} 字节）…\n`), whole.subarray(goesOn)]);
     const d = new Date(rec.ts), two = (n) => String(n).padStart(2, "0");
     const name = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}.${two(d.getMinutes())}.${two(d.getSeconds())}-${crypto.randomBytes(2).toString("hex")}.txt`;
     try {
