@@ -147,18 +147,20 @@ nohup "$1" "$4" "$3" </dev/null >/dev/null 2>&1 &`;
 
 async function daemonReq(method, ep, payload, retry = true, sleepFn = null) {
   const st = await ensureDaemon(sleepFn, !retry);
+  // Asked again when it is only slow, it would go back two pages.
+  const once = ep === "/action" || ep === "/annotate";
   try {
     const init = { method, headers: { "x-webview-token": st.token } };
     if (method === "POST") { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(payload ?? {}); }
     // Loopback herdr-webview replies in 1-6ms; 1500ms catches stale/dead cached ports fast on first attempt
-    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, init, retry ? 1500 : 5000, sleepFn);
+    const r = await fetchWithTimeout(`http://127.0.0.1:${st.port}${ep}`, init, retry && !once ? 1500 : 5000, sleepFn);
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { const err = new Error(d?.error || `HTTP ${r.status}`); err.httpStatus = r.status; throw err; }
     return d;
   } catch (e) {
     const msg = String(e?.message ?? e ?? "");
     // On first attempt, retry ANY transport/timeout/401/403/5xx (incl. local proxy 502 on dead daemon port)
-    if (retry && shouldRetryWebViewDaemonError(e)) {
+    if (retry && !(once && /fetch timeout/.test(msg)) && shouldRetryWebViewDaemonError(e)) {
       cachedDaemon = null;
       try { setShared("web.daemon", null); } catch {}
       return daemonReq(method, ep, payload, false, sleepFn);
@@ -231,7 +233,7 @@ export default class WebViewer extends View {
       this._tickCount += 1;
       if (app()?.visible === false) {
         // Still flush one visible->hidden transition so daemon hides cleanly & lastSyncSig resets to hidden
-        if (this.lastSyncSig.includes("|1|")) {
+        if (this.opened && !this.lastSyncSig.includes("|0|")) {
           this.scheduleSync(cx, false, { allowBind: Boolean(this._renderedOnce) });
         }
         return;
@@ -329,6 +331,10 @@ export default class WebViewer extends View {
     this._pollTimer?.cancel?.();
     this.urlInput?.release?.();
     this.releaseClaimedPane();
+    await this.closePage(cx);
+  }
+
+  async closePage(cx) {
     const tid = this.tabId;
     const sleepFn = cx?.sleep ? (ms) => cx.sleep(ms) : null;
     try {
@@ -519,6 +525,7 @@ export default class WebViewer extends View {
         clearWebPanelLive("web-viewer", this.tabId, shared, setShared);
       } finally {
         this.syncInFlight = false;
+        if (this.disposed) this.closePage(cx); // closed while the host was opening it
         cx.notify();
         // The timer asked again while this one was under way. Sent again each time, a slow answer would never end it.
         const next = this.pendingSync;
@@ -616,22 +623,26 @@ export default class WebViewer extends View {
     this.applyRemoteState(res);
   }
 
+  async command(ep, body, cx) {
+    const ask = () => daemonReq("POST", ep, { tabId: this.tabId, ...body }, true, (ms) => cx.sleep(ms));
+    try {
+      return await ask().catch(async (e) => {
+        if (e?.httpStatus !== 404 || !(this.targetUrl || this.targetFile) || this.disposed) throw e;
+        await this.ensureTabOpenForCommand(cx);
+        return ask();
+      });
+    } finally {
+      // It may have shown the page, and the person is in another tab by now, or has closed this one.
+      this.lastSyncSig = "";
+      if (this.disposed) this.closePage(cx);
+    }
+  }
+
   sendAction(action, cx, extra = {}) {
     if (this.cut) { if (action === "reload" && !this.connecting) this.reconnect(cx); return; }
     cx.spawn(async (cx) => {
       try {
-        let res;
-        try {
-          res = await daemonReq("POST", "/action", { tabId: this.tabId, action, ...extra }, true, (ms) => cx.sleep(ms));
-        } catch (e) {
-          if (e?.httpStatus === 404 && (this.targetUrl || this.targetFile)) {
-            await this.ensureTabOpenForCommand(cx);
-            res = await daemonReq("POST", "/action", { tabId: this.tabId, action, ...extra }, true, (ms) => cx.sleep(ms));
-          } else {
-            throw e;
-          }
-        }
-        this.applyRemoteState(res);
+        this.applyRemoteState(await this.command("/action", { action, ...extra }, cx));
         cx.notify();
       } catch (e) {
         notify({ title: "操作失败", body: String(e?.message ?? e), level: "warning", timeout: 2200 });
@@ -643,16 +654,7 @@ export default class WebViewer extends View {
     if (this.cut) return;
     cx.spawn(async (cx) => {
       try {
-        try {
-          await daemonReq("POST", "/annotate", { tabId: this.tabId, mode: "toggle" }, true, (ms) => cx.sleep(ms));
-        } catch (e) {
-          if (e?.httpStatus === 404 && (this.targetUrl || this.targetFile)) {
-            await this.ensureTabOpenForCommand(cx);
-            await daemonReq("POST", "/annotate", { tabId: this.tabId, mode: "toggle" }, true, (ms) => cx.sleep(ms));
-          } else {
-            throw e;
-          }
-        }
+        await this.command("/annotate", { mode: "toggle" }, cx);
       } catch (e) {
         notify({ title: "开启标注失败", body: String(e?.message ?? e), level: "error", timeout: 2600 });
       }
