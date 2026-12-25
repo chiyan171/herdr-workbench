@@ -9,6 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 
+import { mulberry32 } from "./fuzz-rng.mjs";
+
 const W = globalThis.__searchReplace = {};
 // Every element and handle: any call on it gives itself back.
 W.el = new Proxy(() => W.el, {
@@ -230,6 +232,102 @@ for (const [query, to, want] of [
 }
 
 // Decomposed letters, as Finder writes them, too.
+const SEEDS = [1, 2, 3, 4];
+const rnd = (seed) => { const r = mulberry32(seed); const int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)]; return { r, int, pick, some: (n, f) => Array.from({ length: n }, (_, i) => f(i)) }; };
+// What a name can be made of: letters git escapes, signs that mean something to a shell, a pattern or a filter, and line ends.
+const LETTERS = ["a", "B", "z", "7", "中", "说", "é", "e\u0301", "😀", " ", "-", "_", ".", "'", '"', "\t", "\n", "\\", "$", "`", "[", "]", "*", "?", "{", "}", "(", ")", "+", "|", "^", "&", ";", ":", ",", "%", "#", "@", "!", "~", "="];
+const oddName = ({ int, pick, some }) => { for (;;) { const n = some(1 + int(7), () => pick(LETTERS)).join(""); if (!/^\.*$/.test(n)) return n; } };
+// The Mac's disk takes "É" and "e\u0301" for one name, in small or capital letters.
+const fold = (p) => p.normalize("NFD").toLowerCase();
+function oddTree(g, count, text) {
+  const files = {}, taken = new Set(), dirs = ["", ...g.some(2, () => `${oddName(g)}d/`), `${oddName(g)}e/${oddName(g)}f/`];
+  while (Object.keys(files).length < count) {
+    const name = `${g.pick(dirs)}${oddName(g)}`;
+    if (taken.has(fold(name))) continue;
+    taken.add(fold(name)); files[name] = text(name);
+  }
+  return files;
+}
+const readAll = (root, files) => Object.fromEntries(Object.keys(files).map((f) => [f, fs.readFileSync(path.join(root, f), "utf8")]));
+
+// Lines as people and programs write them; only these end a line: a line feed, with or without a CR before it.
+const BITS = ["a", "b", "two", " ", "  ", "\t", "中", "é", "\f", "\v", "\u2028", "\u2029", "x1", "$", ";"];
+const QUERIES = ["\\s+$", "\\s", "\\s+", "^\\s+", "^[ab]", "[ab1]$", "^.+$", ".", "two\\s*", "^two\\s*$", "(a|中)+", "\\S+\\s*$"];
+for (const git of [true, false]) {
+  each(`SR8: over random trees, a replace changes each line of the project's own files by itself, and nothing outside or twice, ${git ? "a repository" : "a plain folder"}`, async (find) => {
+    for (const seed of SEEDS) {
+      const g = rnd(seed * 2 + git), eol = () => g.pick(["\n", "\r\n"]);
+      const text = () => g.some(g.int(6), () => g.some(g.int(5), () => g.pick(BITS)).join("") + eol()).join("") + g.pick(["", "end ", "a"]);
+      const files = oddTree(g, 7, text), root = project({ ...files, "was/a folder.txt": "a b \n" }, { git });
+      const out = path.join(root, "../outside"), outside = { "file.txt": "a two b \n", "deep/a folder.txt": "a two b \n" };
+      put(out, outside);
+      if (git) execFileSync("git", ["add", "-A"], { cwd: root });
+      // A folder that git still lists files of is a link by now; and links to files and folders in and out of the project.
+      fs.rmSync(path.join(root, "was"), { recursive: true });
+      fs.symlinkSync("../outside/deep", path.join(root, "was"));
+      const inside = Object.keys(files);
+      for (const [i, target] of [g.pick(inside), path.dirname(g.pick(inside)), "../outside", "../outside/file.txt", "nowhere"].entries()) fs.symlinkSync(target === "." ? inside[0] : target, path.join(root, `link ${i}`));
+
+      // Every query in turn, on the same files.
+      for (const query of QUERIES.filter((_q, i) => i % SEEDS.length === seed - 1).slice(0, git ? 3 : 1)) {
+        const rx = new RegExp(query, "gis"), to = g.pick(["", "_", "<中>"]);
+        const want = Object.fromEntries(Object.entries(files).map(([f, t]) => [f, t.split("\n").map((line) => {
+          const cr = line.endsWith("\r") ? "\r" : "";
+          return line.slice(0, line.length - cr.length).replace(rx, (hit) => (hit ? to : hit)) + cr;
+        }).join("\n")]));
+        const at = `seed ${seed}, ${JSON.stringify(query)} -> ${JSON.stringify(to)}`;
+        // The machine's language is not always set to UTF-8.
+        W.lang = g.pick(["C", "en_US.ISO8859-1", "zh_CN.GB2312", "en_US.UTF-8"]);
+        const found = await find(root, { query, regex: true, replacing: true, to }).finally(() => { W.lang = null; });
+        assert.equal(found.error, undefined, at);
+        assert.equal(new Set(paths(found).map(fold)).size, found.files.length, `${at}: a file is listed twice`);
+        const done = await ops.replace(root, null, plan(found));
+        assert.deepEqual(done.missed, [], at);
+        assert.deepEqual(readAll(out, outside), outside, `${at}: a file outside the project changed`);
+        assert.deepEqual(readAll(root, files), want, at);
+        assert.deepEqual(paths(found).map(fold).sort(), inside.filter((f) => want[f] !== files[f]).map(fold).sort(), `${at}: the files found`);
+        assert.equal((await ops.restore(null, done.changed)).restored, done.changed.length, at);
+        assert.deepEqual(readAll(root, files), files, `${at}: put back`);
+      }
+    }
+  });
+}
+
+test("SR10: over SSH, undo puts a file back whatever length the replace gave it", posix, async () => {
+  for (const seed of [1, 2, 3]) {
+    const g = rnd(seed), hits = 20 + g.int(200), to = "P".repeat(200 + g.int(3000));
+    // Read whole before, more than Herdr reads in one go after (1 MiB).
+    const grown = hits * (to.length - 6), size = Math.max(hits * 8, (1 << 20) - g.int(grown) - 1), text = `${"needle\n".repeat(hits)}${"x".repeat(size - hits * 7)}`;
+    const root = project({ "big.txt": text }), at = `seed ${seed}: ${size} bytes, ${hits} times ${to.length} letters`;
+    const done = await ops.replace(root, "box", plan(await engines.python(root, { ...O, query: "needle", replacing: true, to })));
+    assert.equal(done.changed.length, 1, at);
+    assert.ok(fs.statSync(path.join(root, "big.txt")).size > 1 << 20, at);
+    const undo = await ops.restore("box", done.changed);
+    assert.deepEqual([undo.restored, undo.missed], [1, []], at);
+    assert.equal(fs.readFileSync(path.join(root, "big.txt"), "utf8") === text, true, at);
+  }
+});
+
+test("SR11: the Node search names each file as ripgrep does, and only on Windows is a backslash a folder", posix, async () => {
+  // A ripgrep that says what it is told to.
+  const dir = path.join(W.tmp, "says"), said = path.join(dir, "said.ndjson"), was = [process.env.PATH, process.platform];
+  fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, "rg"), `#!/bin/sh\n/bin/cat "${said}"\n`, { mode: 0o755 }); fs.symlinkSync("rg", path.join(dir, "rg.exe"));
+  try {
+    process.env.PATH = `${dir}:${was[0]}`;
+    for (let seed = 1; seed <= 12; seed++) {
+      const g = rnd(seed), win = seed % 3 === 0, sep = win ? "\\" : "/";
+      // Windows allows none of these in a name.
+      const part = () => { for (;;) { const n = oddName(g); if (!win || !/[\\*?":|<>\t\n]/.test(n)) return n; } };
+      const names = [...new Set(g.some(6, () => g.some(1 + g.int(3), part).join("/")).concat(win ? [] : ["a\\b.txt"]))];
+      fs.writeFileSync(said, `${names.map((n) => JSON.stringify({ type: "match", data: { path: { text: `.${sep}${n.split("/").join(sep)}` }, lines: { text: "needle\\ \n" }, line_number: 1, absolute_offset: 0, submatches: [{ match: { text: "needle" }, start: 0, end: 6 }] } })).join("\n")}\n{"data":{},"type":"summary"}\n`);
+      Object.defineProperty(process, "platform", { value: win ? "win32" : was[1] });
+      const got = search.parse(runSearch(W.tmp, search.MOST, 3000000, search.args({ ...O, query: "needle" })).stdout);
+      assert.deepEqual(paths(got).sort(), names.sort(), `seed ${seed}, ${win ? "Windows" : "POSIX"}`);
+      assert.ok(got.files.every((f) => f.matches[0].full === "needle\\ "), `seed ${seed}: the text of a line stays`);
+    }
+  } finally { process.env.PATH = was[0]; Object.defineProperty(process, "platform", { value: was[1] }); }
+});
+
 const NAMES = ["中文 说明.txt", "深/文件夹/笔记.md", 'say "hi".txt', "it's.txt", "tab\there.txt", "new\nline.txt", "back\\slash.txt", "-dash.txt", "--help", " lead.txt", "cafe\u0301.txt", "😀.txt", "$HOME `x`.txt", "[id]/*.txt"];
 for (const git of [true, false]) {
   each(`SR6: a file is found, replaced in and put back whatever its name is, ${git ? "a repository" : "a plain folder"}`, async (find) => {
@@ -292,6 +390,31 @@ for (const lister of [...Object.keys(listers), "node"]) {
       const terms = match.parse(typed).terms, patterns = terms.map(match.pattern);
       const got = lister === "node" ? match.read(listProjectFiles(root, 100, 1e6, patterns), root) : await goTo.list(root, null, patterns);
       assert.deepEqual(got.paths, want, typed);
+    }
+  });
+}
+
+for (const lister of [...Object.keys(listers), "node"]) {
+  test(`GF3: over random trees, Go to File lists each file once by its own name, and finds it by any of its letters in order (${lister})`, posix, async () => {
+    for (const seed of SEEDS) {
+      const g = rnd(seed), git = seed % 2 === 1, files = oddTree(g, 12, () => "x"), root = project(files, { git }), names = Object.keys(files);
+      if (git) execFileSync("git", ["add", "--", ...names.filter((_n, i) => i % 2)], { cwd: root });
+      W.path = listers[lister];
+      // The Node program is asked on Windows, where no name has a line feed or a backslash.
+      const fits = (p) => lister !== "node" || !/[\n\\]/.test(p);
+      const run = async (patterns) => (lister === "node" ? match.read(listProjectFiles(root, 100, 1e6, patterns), root) : goTo.list(root, null, patterns));
+      const got = await run([]);
+      if (names.every(fits)) assert.deepEqual(same(got.paths), same(names), `seed ${seed}`);
+      else for (const n of names.filter(fits)) assert.ok(same(got.paths).includes(n.normalize("NFD")), `seed ${seed}: ${JSON.stringify(n)}`);
+      if (lister !== "node") for (const p of got.paths) assert.ok(fs.existsSync(path.join(root, p)), `seed ${seed}: ${JSON.stringify(p)} is not there`);
+      for (let i = 0; i < 5; i++) {
+        // Some letters of a name as typed: none of them a space, which parts two words.
+        const goal = g.pick(got.paths.filter(fits)), typed = [...goal.toLowerCase()].filter((c) => /[^\s:]/.test(c) && g.int(2)).slice(0, 8).join("") || "a";
+        const terms = match.parse(typed).terms;
+        const has = (p) => terms.every((t) => { let at = 0; const s = `./${p}`.toLowerCase(); return [...t].every((c) => { const k = s.indexOf(c, at); at = k + c.length; return k >= 0; }); });
+        const hits = (await run(terms.map(match.pattern))).paths;
+        assert.deepEqual(same(hits), same(got.paths.filter(has)), `seed ${seed}: typed ${JSON.stringify(typed)}`);
+      }
     }
   });
 }
@@ -373,5 +496,31 @@ test("SD2: the key goes back to Files, and Search leaves a wide tab that covers 
     app.shared["file-editor.wideTree"] = { s1: true };
     assert.deepEqual([await app.act("project-search.toggle"), app.wide(), app.tab()], [null, "wide-search", "files"]);
     assert.deepEqual([await app.act("project-search.toggle"), app.wide(), app.tab()], [null, "wide-files", "files"]);
+  } finally { W.app = null; }
+});
+
+test("SD3: whatever was opened, hidden and shown before, Search asked for is Search shown, beside a terminal or in the wide Files tab", async () => {
+  const STEPS = ["tabs-names.toggle-files", "tabs-names.toggle-dock", "tabs-names.toggle-git", "project-search.toggle", "project-search.open"];
+  try {
+    for (const [seed, wide] of [null, "git-panel", "session-manager", "prompt-manager", "scheduler", "file-editor"].entries()) {
+      const g = rnd(seed);
+      const app = appWith([["term", null], ...(wide ? [["wide", wide]] : [])], wide ? "wide" : "term"), did = [];
+      if (wide === "file-editor") app.shared["file-editor.wideTree"] = { s1: true };
+      const shown = () => (app.tab() === "wide" && wide === "file-editor" ? app.wide() === "wide-search" : app.dock() === "search" && app.tab() === "term");
+      for (let i = 0; i < 4; i++) {
+        const step = i % 2 ? g.pick(["project-search.open", "project-search.toggle"]) : g.pick(STEPS), before = shown();
+        did.push(step); await app.act(step);
+        const at = `seed ${seed}, a ${wide ?? "terminal"} tab, ${did.join(", ")}: dock ${app.dock()}, tab ${app.tab()}, wide ${app.wide()}`;
+        if (step === "project-search.open") assert.ok(shown(), `${at}: Search is not shown`);
+        if (step === "project-search.toggle") assert.equal(shown(), !before, at);
+        if (step.startsWith("project-search.") && !shown()) assert.equal(app.tab() === "wide" && wide === "file-editor" ? app.wide() : app.dock(), app.tab() === "wide" && wide === "file-editor" ? "wide-files" : "files", `${at}: it goes back to Files`);
+        // Hidden and shown again, the dock has what it had.
+        const had = app.dock();
+        if (i > 1 && app.tab() === "term" && had) {
+          await app.act("tabs-names.toggle-dock"); await app.act("tabs-names.toggle-dock");
+          assert.equal(app.dock(), had, `${at}: hidden and shown again`);
+        }
+      }
+    }
   } finally { W.app = null; }
 });
