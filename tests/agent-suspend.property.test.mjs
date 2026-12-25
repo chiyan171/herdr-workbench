@@ -1,4 +1,4 @@
-// SU1-SU5: a suspend and a resume bring every conversation back once, where it was, and nothing a person typed is run,
+// SU1-SU6: a suspend and a resume bring every conversation back once, where it was, and nothing a person typed is run,
 // whatever the agents are, however slow their shells are and wherever it was cut short.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -144,4 +144,18 @@ test("SU5: a conversation that can't be opened any more is not reported as start
     const { results } = await runSendBatchAction({ payload: { items, timings: TIMINGS }, runner: desk.runner });
     for (const [i, r] of results.entries()) assert.equal(r.ok, !gone.has(items[i].sessionId), `seed ${seed}, ${items[i].command}: ${r.reason}`);
   });
+});
+
+test("SU6: with its terminal gone a conversation opens in a new tab, by a command that its own machine can run", () => {
+  for (let i = 0; i < 200; i++) {
+    const seed = 20273500 + i, d = dice(seed), machine = d.pick(["", "box"]), agent = d.pick(NAMES), a = AGENTS[agent], id = d.uuid(), argv = [a.bin, ...a.resume(id)];
+    const spacesList = d.chance(0.5) ? [{ id: "s1", name: "app", folder: "/w/app", machine, tabs: [] }, { id: "s2", name: "other", folder: "/w/app", machine: machine ? "" : "box", tabs: [] }] : [];
+    const entry = { address: `${machine ? `${machine}/` : ""}t1`, space: "s1", spaceName: "app", machine, cwd: d.pick(["/w/app", "/w/my app"]), agent, sessionId: id, tabName: "t", resumeArgv: d.chance(0.7) ? argv : [], resumeCommand: argv.join(" ") };
+    const act = resolveSuspendedEntryAction(entry, { spacesList }), told = `seed ${seed}: ${JSON.stringify(entry)} gives ${JSON.stringify(act)}`;
+    assert.equal(act.action, spacesList.length ? "tab.new" : "space.new", told);
+    assert.equal(act.folder, entry.cwd, told);
+    assert.ok(act.argv.some((w) => w.includes(id)) || act.argv.includes(id), told);
+    // A Linux machine need not have zsh.
+    if (machine) assert.ok(act.argv[0] === "/bin/sh" && !/\/bin\/zsh/.test(act.argv.join(" ")), told);
+  }
 });

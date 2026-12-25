@@ -2839,9 +2839,10 @@ export function resolveSuspendedEntryAction(
     || (entry.spaceName && machineSpaces.find((s) => s.name === entry.spaceName))
     || null;
   const dir = normalizeDir(entry.cwd || entry.spaceFolder || matchSp?.folder || "");
+  const line = `${dir ? `cd ${shellQuote(dir)} && ` : ""}${entry.resumeCommand}`;
   const argv = entry.resumeArgv?.length
-    ? buildShellResumeArgv(entry.resumeArgv, dir)
-    : ["/bin/zsh", "-ilc", `${dir ? `cd ${shellQuote(dir)} && ` : ""}${entry.resumeCommand}; exec /bin/zsh -il`];
+    ? buildShellResumeArgv(entry.resumeArgv, dir, { platform: wantMachine ? "posix-remote" : "" })
+    : wantMachine ? ["/bin/sh", "-c", line] : ["/bin/zsh", "-ilc", `${line}; exec /bin/zsh -il`];
   const name = (entry.tabName || entry.title || "").slice(0, 48);
   if (matchSp) {
     return {
