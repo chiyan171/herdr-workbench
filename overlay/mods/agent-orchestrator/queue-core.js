@@ -283,6 +283,7 @@ export function putBackItems(store, addr, items, ahead, was) {
   if (!known) Object.assign(entry, was);
   else if (was?.lastError) halt(entry, was.lastError); // it may have been sent already
   else if (was?.created && was.created !== (entry.created ??= was.created)) halt(entry, REPLACED);
+  if (items.some((x) => store.unsure?.includes(x.id))) halt(entry, "放回的指令可能已经送到，确认后点「恢复队列」"); // deleted on its way, and nobody knows how that ended
   if (items.some((x) => x.id === entry.inFlightItem?.id)) delete entry.inFlightItem.dropped;
   const there = Object.values(store.byTerminal).flatMap((e) => [...e.items, e.inFlightItem]).map((x) => x?.id).concat(store.sent ?? []); // it may have gone to another terminal
   const back = items.filter((x) => !there.includes(x.id)), flight = entry.inFlightItem;
@@ -490,6 +491,7 @@ export function finishInFlight(store, addr, ok, err = null, itemToRequeue = null
   entry.inFlightItem = null;
   entry.idleSince = null;
   if (ok && prevItem) store.sent = [...(store.sent ?? []), prevItem.id].slice(-200); // longer than an undo is offered
+  if (!ok && prevItem?.dropped) store.unsure = [...(store.unsure ?? []), prevItem.id].slice(-200);
   if (!ok) {
     const restore = !prevItem?.dropped && (itemToRequeue || prevItem);
     if (restore && !entry.items.some((x) => x.id === restore.id)) {

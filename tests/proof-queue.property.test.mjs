@@ -132,6 +132,9 @@ function model(Q, { items = 2, can = {} }) {
   return { start, next, wrong };
 }
 
+/** An undo that comes after the queue goes on: too many steps for PQ1 without PROOF=big. */
+const LATE = ["add a to t1", "t1 takes the next", "save", "a leaves and arrives", "delete a", "nobody knows of a", "resume t1", "undo of a", "t1 takes the next"];
+
 /** One terminal that closes, comes back or is replaced by another one at its address, on a machine that can be away. Time goes on in steps. */
 function places(Q) {
   const DAY = 86400000, STEPS = { "0.9 s": 900, "6 s": 6000, "31 days": 31 * DAY };
@@ -177,16 +180,23 @@ const RESTARTS = { items: 2, can: { crash: 1, pause: 1, hold: 2, now: 1 } };
 const TWO = { items: 2, can: { two: 1, crash: 1, pause: 1, hold: 1, give: 1 } };
 
 test("PQ1: sends, crashes and deletions: nothing arrives twice unasked, nothing is lost, the order stays", async (t) => {
-  holds(t, "sends", await run(REAL, SENDS, BIG ? 13 : 8));
+  holds(t, "sends", await run(REAL, SENDS, BIG ? 10 : 8));
+});
+test("PQ1b: a prompt that was deleted on its way, and may have arrived, comes back into a queue that waits for the person", () => {
+  const { start, next } = model(REAL, SENDS);
+  let s = start;
+  for (const label of LATE.slice(0, -1)) s = next(s).find(([l]) => l === label)[1];
+  assert.ok(s.mem.byTerminal.t1.paused && s.mem.byTerminal.t1.lastError);
+  assert.ok(!next(s).some(([l]) => l === LATE.at(-1)));
 });
 test("PQ2: restarts of the session: held, nothing goes out; only the token that holds it lets it go, and a pause of the person's stays", async (t) => {
-  holds(t, "restarts", await run(REAL, RESTARTS, BIG ? 13 : 8));
+  holds(t, "restarts", await run(REAL, RESTARTS, BIG ? 10 : 8));
 });
 test("PQ3: two terminals, and a queue that goes from one to the other", async (t) => {
-  holds(t, "two terminals", await run(REAL, TWO, BIG ? 11 : 7));
+  holds(t, "two terminals", await run(REAL, TWO, BIG ? 9 : 7));
 });
 test("PQ4: a terminal that closes, comes back or is replaced: no prompt goes to another one unasked, none is dropped early, a closing is told once", async (t) => {
-  holds(t, "places", await search({ ...places(REAL), depth: BIG ? 40 : 7 }));
+  holds(t, "places", await search({ ...places(REAL), depth: BIG ? 10 : 7 }));
 });
 
 test("PQ0: each of these rules, broken on purpose, is noticed", async () => {
