@@ -23,7 +23,7 @@ import {
   GONE_KEEP_DAYS, LIMIT_GRACE_MS, beforeRemoval, canDrainTerminal, claimItem, claimNextItem, clearQueue, createQueueStore, editItem, enqueueItem, enqueueItemFront,
   extractTerminalStatus, finishInFlight, hasActiveRestartLock, hasQueuedCompact, holdQueueForRestart,
   isLockActive, isWholeQueueStore, isReadyFor, limitReset, moveItem, moveQueue, normalizeQueueStore, observeTerminalStatus,
-  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, setPaused, setWait,
+  putBackItems, queueCountsMap, releaseQueueRestartHold, removeItem, requeueInFlight, resolveHandoffDestination, sentOf, setPaused, setWait,
   stopAtLimit, trackGoneTerminals,
 } from "./queue-core.js";
 import {
@@ -625,8 +625,8 @@ export default class AgentOrchestrator extends View {
     cx.spawn(async (cx) => {
       try {
         const term = (terminals() ?? []).find((t) => t.address === addr);
-        const kind = limitKind(term), waits = waitsIn(this.queueStore.byTerminal[addr]), now = Date.now();
-        const [first, { stopped, windows }] = await Promise.all([inTheWay(addr, cx), kind === "claude" || kind && waits.length ? readLimits(term).catch(() => ({})) : {}]);
+        const waits = waitsIn(this.queueStore.byTerminal[addr]), now = Date.now();
+        const [first, { stopped, windows }] = await Promise.all([inTheWay(addr, cx), limitKind(term) ? readLimits(term).catch(() => ({})) : {}]);
         if (windows && waits.length) await this.noteReset(waits, windows, now, cx); // the one before it may have run into the next limit
         const entry = this.queueStore.byTerminal[addr];
         if (!entry || this.offerWait(addr, term, stopped, cx)) return;
@@ -646,6 +646,11 @@ export default class AgentOrchestrator extends View {
         this.looking.delete(addr);
       }
     });
+  }
+
+  tooLate(addr, ids) {
+    const sent = sentOf(this.queueStore, ids).length;
+    if (sent) notify({ title: `来不及删了，${ids.length > 1 ? `有 ${sent} 条` : "这一条"}已经发出`, body: addr, level: "warning" });
   }
 
   applyControllerOp(op, cx) {
@@ -673,14 +678,15 @@ export default class AgentOrchestrator extends View {
       if (setWait(this.queueStore, op.terminal, op.itemId, op.on)) qDirty = true;
       else if (op.on && !this.queueStore.byTerminal[op.terminal]?.items.some((x) => x.id === op.itemId)) notify({ title: "来不及等了，这一条已经发出或移走", body: op.terminal, level: "warning" });
     } else if (op.kind === "remove") {
-      if (removeItem(this.queueStore, op.terminal, op.itemId)) qDirty = true;
+      if (removeItem(this.queueStore, op.itemId)) qDirty = true;
+      this.tooLate(op.terminal, [op.itemId]);
     } else if (op.kind === "move") {
       if (moveItem(this.queueStore, op.terminal, op.itemId, op.delta)) qDirty = true;
     } else if (op.kind === "editing") {
       const entry = this.queueStore.byTerminal[op.terminal];
       if (entry) Object.assign(entry, { editing: op.itemId });
     } else if (op.kind === "edit") {
-      if (editItem(this.queueStore, op.terminal, op.itemId, op.text)) qDirty = true;
+      if (editItem(this.queueStore, op.itemId, op.text)) qDirty = true;
     } else if (op.kind === "send-now") {
       const item = claimItem(this.queueStore, op.terminal, op.itemId);
       if (item) this.deliverQueuedItem(op.terminal, item, cx, true);
@@ -690,9 +696,12 @@ export default class AgentOrchestrator extends View {
       if (moveQueue(this.queueStore, op.terminal, op.to)) qDirty = true;
     } else if (op.kind === "clear") {
       clearQueue(this.queueStore, op.terminal, op.ids);
+      this.tooLate(op.terminal, op.ids ?? []);
       qDirty = true;
     } else if (op.kind === "put-back") {
       putBackItems(this.queueStore, op.terminal, op.items, op.at, op.was);
+      const sent = sentOf(this.queueStore, op.items.map((x) => x.id)).length;
+      if (sent) notify({ title: `${sent} 条没有放回，它们已经发出`, body: op.terminal, level: "warning" });
       qDirty = true;
     } else if (op.kind === "pause") {
       setPaused(this.queueStore, op.terminal, op.paused);
@@ -960,11 +969,12 @@ export default class AgentOrchestrator extends View {
           return;
         }
         if (sendRes.code !== 0) throw new Error((sendRes.stderr || sendRes.stdout || `hc send exit ${sendRes.code}`).trim());
-        const entry = this.queueStore.byTerminal[addr];
+        const entry = this.queueStore.byTerminal[addr], dropped = entry?.inFlightItem?.dropped;
         finishInFlight(this.queueStore, addr, true);
         if (entry) entry.waiting = "";
         if (isCompact) cx.spawn((cx) => this.reportCompact(addr, item.text, sendRes, cx));
-        notify({ title: now ? "已发送" : "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
+        if (dropped) this.tooLate(addr, [item.id]);
+        else notify({ title: now ? "已发送" : "Prompt Queue 已自动投递", body: `${addr}: ${item.text.slice(0, 48)}`, level: "info", timeout: 2200 });
       } catch (e) {
         finishInFlight(this.queueStore, addr, false, String(e?.message ?? e), item);
         notify({ title: "Prompt Queue 投递失败（已暂停）", body: `${addr}: ${String(e?.message ?? e)}`, level: "warning", timeout: 3000 });
@@ -1026,7 +1036,7 @@ export default class AgentOrchestrator extends View {
       id: this.editingProfileId === "__NEW__" ? "" : this.editingProfileId,
       name: this.inName.value(),
       command: this.inCmd.value(),
-      args: splitArgs(this.inArgs.value()),
+      args: splitArgs(this.inArgs.value(), isWinPlatform(app()?.platform) || undefined),
       env: parseEnvText(this.inEnv.value()),
     };
     const res = upsertProfile(this.profilesStore, raw);

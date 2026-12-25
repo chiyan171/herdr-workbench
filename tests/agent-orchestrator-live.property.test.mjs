@@ -261,6 +261,32 @@ test("Prompt Queue: a log of 200 KB arrives whole, and a send that can't start i
   W.exec = exec;
 });
 
+test("Prompt Queue: a prompt deleted as it goes out is sent once, the person is told, and an undo does not send it again", POSIX, async () => {
+  open();
+  enqueue("only once");
+  await until(() => queued()?.inFlight, "on its way");
+  const { dispatchedAt: _at, at: _place, ...item } = queued().inFlightItem;
+  const op = (o) => { W.shared["agent-orchestrator.queue-op"] = [{ terminal: "t1", ...o }]; };
+  op({ kind: "remove", itemId: item.id });
+  await until(() => W.notes.some((n) => /来不及删了，这一条已经发出/.test(n.title)), "told");
+  op({ kind: "put-back", items: [item], at: 0, was: {} });
+  await until(() => W.notes.some((n) => /没有放回/.test(n.title)), "told that it is not put back");
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.deepEqual([person().got, queued()?.items ?? []], [["only once"], []]);
+
+  // Held back at the last moment, it stays deleted; undone before that, it stays.
+  for (const undo of [false, true]) {
+    atSend({ status: "blocked" });
+    enqueue(`held ${undo}`);
+    await until(() => queued()?.inFlightItem, "on its way");
+    const { dispatchedAt: _a, at: _b, ...held } = queued().inFlightItem;
+    W.shared["agent-orchestrator.queue-op"] = [{ kind: "remove", terminal: "t1", itemId: held.id }, ...(undo ? [{ kind: "put-back", terminal: "t1", items: [held], at: 0, was: {} }] : [])];
+    await until(() => !queued()?.inFlight, "back");
+    assert.deepEqual((queued()?.items ?? []).map((x) => x.text), undo ? ["held true"] : []);
+    person({ status: "idle" });
+  }
+});
+
 test("Prompt Queue: a snapshot of a turn that never answers, or fails, holds no item back", POSIX, async () => {
   const { exec } = W, asked = [];
   let answer = () => new Promise(() => {});
@@ -1305,6 +1331,9 @@ for (const shell of ["sh", "PowerShell"]) test(`Usage limit: what ${shell} reads
   assert.deepEqual((await l.read("codex")).windows, []);
   l.put(l.codex, codex(100) + l.line({ type: "x" }));
   assert.deepEqual((await l.read("codex")).windows.map((w) => [w.pct, w.resets]), [[100, until], [12, until + 9000000]]);
+  assert.equal((await l.read("codex")).stopped, until, "Codex notes no refusal: a window that is used up is one");
+  l.put(l.codex, codex(99));
+  assert.equal((await l.read("codex")).stopped, null);
   assert.deepEqual((await l.read("gemini")).windows, []);
   W.exec = exec;
 });
@@ -1373,6 +1402,18 @@ test("Usage limit: the reset can move, be unknown, or pass while the app is clos
   await until(() => person().got.length, "it goes at the next start");
   await new Promise((r) => setTimeout(r, 1200));
   assert.deepEqual(person().got, ["later"]);
+});
+
+test("Usage limit: Codex at its limit gets no prompt, although it reports idle", POSIX, async (t) => {
+  const l = await limits(t);
+  W.terminals = () => [l.term("codex")];
+  l.put(l.codex, l.line({ timestamp: new Date(Date.now() - 1000).toISOString(), payload: { rate_limits: { primary: { used_percent: 100, window_minutes: 300, resets_at: l.sec(HOUR) }, secondary: { used_percent: 12, window_minutes: 10080, resets_at: l.sec(90 * HOUR) } } } }));
+  open();
+  const dialog = open({ mode: "queue", overlay: "o1", terminal: "t1" });
+  for (const text of ["one", "two"]) { dialog.inQueueText.set_value(text); dialog.enqueueFromInput(cx); }
+  await until(() => queued()?.paused || person().got.length, "it stops");
+  assert.deepEqual([person().got, queued().items.length], [[], 2]);
+  assert.match(queued().lastError, /Codex 额度已用完，.*恢复/);
 });
 
 test("Usage limit: a queue stops before it loses the next prompt to the limit, and one click has it go on after the reset", POSIX, async (t) => {
