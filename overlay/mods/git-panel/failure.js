@@ -2,8 +2,9 @@
 // stay with it when the user moves to another space.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { closeOverlay, props, settings, theme } from "herdr";
+import { closeOverlay, props, setShared, settings, shared, theme } from "herdr";
 import { failedJobs, failedLog } from "./hub.js";
+import { placeOverlay } from "./overlay-guard.js";
 import { scrollLane } from "./scroll-lane.js";
 
 function button(t, id, label, click) {
@@ -64,6 +65,7 @@ export default class Failure {
       .track_focus(this.handle).on_key_down((e, cx) => {
         if (e.key === "escape") { cx.stop_propagation(); closeOverlay(this.overlay); }
       })
+      .on_window_mouse_move((e) => placeOverlay(this.overlay, "git-panel", e.bounds, shared, setShared))
       .child(h_flex().items_center().gap(8)
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(15).child(run.name || "Failed workflow"))
         .child(button(t, "ci-web", "Open on GitHub", (cx) => cx.open_url(run.url)))

@@ -6,7 +6,6 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
-  BACKDROP_COMMIT_WAIT_MS,
   BACKDROP_FORMATS,
   BACKDROP_MODES,
   BACKDROP_STATES,
@@ -81,8 +80,7 @@ test("OB2: Backdrop FSM + generation token drops stale slow captures, honors hid
   assert.equal(resolveBackdropMode("hide-only"), BACKDROP_MODES.HIDE_ONLY);
   assert.equal(resolveBackdropMode("bogus"), BACKDROP_MODES.EXACT);
   assert.equal(resolveBackdropFormat("jpg"), BACKDROP_FORMATS.JPG);
-  assert.equal(resolveBackdropFormat("bogus"), BACKDROP_FORMATS.PNG);
-  assert.ok(BACKDROP_COMMIT_WAIT_MS >= 30);
+  assert.equal(resolveBackdropFormat("bogus"), BACKDROP_FORMATS.TIFF);
 
   // Stale capture finishing AFTER popup closed must be ignored and flagged for unlink
   let st = createBackdropState();

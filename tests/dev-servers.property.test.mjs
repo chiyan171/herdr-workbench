@@ -196,25 +196,27 @@ test("the space's menu ends with its servers and the tunnels to its machine, and
 
 test("the tunnel uses the person's own way to the machine", () => {
   const to = { on: "box", host: "localhost", port: 5173 }, line = (m, platform = "macos") => { const c = sshCommand(m, to, 4000, platform); return c && [c.command, ...c.args]; };
-  const options = ["-N", "-T", "-L", "127.0.0.1:4000:localhost:5173"];
-  assert.deepEqual(line({ target: "vps" }).slice(0, 5), ["ssh", ...options]);
+  const options = ["-v", "-N", "-T", "-L", "127.0.0.1:4000:localhost:5173"];
+  assert.deepEqual(line({ target: "vps" }).slice(0, 6), ["ssh", ...options]);
   assert.deepEqual(line({ target: "vps" }).slice(-2), ["--", "vps"]);
   assert.deepEqual(line({ target: "can@192.0.2.7:2222" }).slice(-4), ["-p", "2222", "--", "can@192.0.2.7"]);
   const [sh, c, text] = line({ via: true, target: "/usr/bin/ssh -p 2222 -i 'my key' user@ip" });
   assert.deepEqual([sh, c], ["/bin/sh", "-c"]);
-  assert.match(text, /^exec \/usr\/bin\/ssh -N -T -L 127\.0\.0\.1:4000:localhost:5173 .* -p 2222 -i 'my key' user@ip$/);
-  assert.deepEqual([line({ via: true, target: '"C:\\Program Files\\OpenSSH\\ssh.exe" -p 22 "a b"@ip' }, "windows")[0], line({ via: true, target: "ssh.exe user@ip" }, "windows").at(-1)], ["C:\\Program Files\\OpenSSH\\ssh.exe", "user@ip"]);
+  assert.match(text, /^exec \/usr\/bin\/ssh -N -T -L 127\.0\.0\.1:4000:localhost:5173 .* -p 2222 -i 'my key' user@ip -v$/);
+  assert.deepEqual([line({ via: true, target: '"C:\\Program Files\\OpenSSH\\ssh.exe" -p 22 "a b"@ip' }, "windows")[0], line({ via: true, target: "ssh.exe user@ip" }, "windows").slice(-2)], ["C:\\Program Files\\OpenSSH\\ssh.exe", ["user@ip", "-v"]]);
   for (const target of ["fly ssh console -a app --pty=false -C", "wsl.exe -d Ubuntu -e sh -c", "docker exec -i box sh -c", "myssh box", "ssh"]) assert.equal(line({ via: true, target }), null, target);
 });
 
-// An ssh that listens and carries, and does what its last argument says.
+// An ssh that listens and carries, and does what the last argument before -v says. With -v it talks as the real one does (OpenSSH 10): the first of
+// the two lines comes before it has the port, the second after.
 const ssh = path.join(tmp, "bin/ssh");
 fs.mkdirSync(path.dirname(ssh));
 fs.writeFileSync(ssh, `#!${process.execPath}
 const net = require("net"), a = process.argv.slice(2), [, here, host, there] = a[a.indexOf("-L") + 1].split(":");
-const how = a.at(-1);
+const how = a.findLast((x) => x !== "-v"), say = (s) => { if (a.includes("-v") && how !== "mute") console.error(s); };
+say("OpenSSH_10.0p2, LibreSSL 3.3.6\\r\\ndebug1: Reading configuration data /etc/ssh/ssh_config\\r");
 if (how === "refused") { console.error("ssh: connect to host box port 22: Connection refused"); process.exit(255); }
-const go = () => net.createServer((c) => { const s = net.connect(Number(there), host); c.pipe(s).pipe(c); c.on("error", () => {}); s.on("error", () => c.destroy()); }).listen(Number(here), "127.0.0.1").on("error", (e) => { console.error("bind [127.0.0.1]:" + here + ": Address already in use"); process.exit(255); });
+const go = () => { say("debug1: Local forwarding listening on 127.0.0.1 port " + here + ".\\r"); net.createServer((c) => { const s = net.connect(Number(there), host); c.pipe(s).pipe(c); c.on("error", () => {}); s.on("error", () => c.destroy()); }).listen(Number(here), "127.0.0.1", () => say("debug1: Entering interactive session.\\r")).on("error", (e) => { console.error("bind [127.0.0.1]:" + here + ": Address already in use"); process.exit(255); }); };
 if (how === "slow") { console.log("Password:"); setTimeout(go, 5000); } else go();
 `, { mode: 0o755 });
 const machine = (name, how = "ok") => ({ name, via: true, target: `${ssh} -F /none ${how}` });
@@ -256,10 +258,10 @@ test("the same number is used here only when no program on this computer answers
 test("a tunnel ends with Herdr, says when it drops, and why it never came up", { skip: unix, timeout: 60000 }, async () => {
   await serve();
   const hold = (over) => {
-    const spec = { command: ssh, args: ["-L", `127.0.0.1:${over.local}:localhost:${port}`, "ok"], to: "box:1", app: process.pid, ...over };
+    const spec = { command: ssh, args: ["-v", "-L", `127.0.0.1:${over.local}:localhost:${port}`, "ok"], to: "box:1", app: process.pid, ...over };
     const c = start(process.execPath, [path.join(W.app, "mods/web-viewer/tunnel.mjs"), JSON.stringify(spec)], { stdio: ["ignore", "pipe", "pipe"] });
     c.text = "";
-    c.stdout.on("data", (d) => { c.text += d; });
+    for (const s of [c.stdout, c.stderr]) s.on("data", (d) => { c.text += d; });
     c.done = new Promise((r) => c.once("close", (code) => r(code)));
     return c;
   };
@@ -273,6 +275,18 @@ test("a tunnel ends with Herdr, says when it drops, and why it never came up", {
   spawnSync("pkill", ["-KILL", "-P", String(drop.pid)]);
   assert.equal(await drop.done, 1);
   assert.match(drop.text, /隧道断了/);
+  assert.doesNotMatch(drop.text, /debug1|OpenSSH_/, "what it says with -v is not for the person");
+  // A program of this computer takes the port while ssh still connects.
+  const wanted = await free(), late = hold({ local: wanted, args: ["-v", "-L", `127.0.0.1:${wanted}:localhost:${port}`, "slow"] });
+  await until("the question", () => late.text.includes("Password:"));
+  const taker = http.createServer((q, r) => r.end("not that machine")).listen(wanted, "127.0.0.1");
+  assert.equal(await late.done, 1);
+  taker.close(); taker.closeAllConnections();
+  assert.doesNotMatch(late.text, /隧道已通/);
+  assert.match(late.text, /already in use/);
+  const quiet = await free(), mute = hold({ local: quiet, args: ["-v", "-L", `127.0.0.1:${quiet}:localhost:${port}`, "mute"] });
+  await until("one that says nothing with -v", () => mute.text.includes("隧道已通"));
+  mute.kill();
   assert.equal(await hold({ command: path.join(tmp, "no-ssh"), local: 1 }).done, 1);
 
   W.machines = [machine("box", "refused"), { name: "fly", via: true, target: "fly ssh console -C" }];
@@ -297,7 +311,9 @@ test("a localhost link in a machine's terminal opens through a tunnel, any other
   await serve();
   assert.deepEqual([loopbackPort("http://localhost:5173"), loopbackPort("https://127.0.0.1:8443/a?b#c"), loopbackPort("http://[::1]:3000/x"), loopbackPort("http://0.0.0.0/?q")],
     [{ scheme: "http", port: 5173, path: "/" }, { scheme: "https", port: 8443, path: "/a?b#c" }, { scheme: "http", port: 3000, path: "/x" }, { scheme: "http", port: 80, path: "/?q" }]);
-  for (const other of ["http://localhost.evil.com:5173/", "http://localhost@evil.com/", "http://127.0.0.1.nip.io/", "http://192.0.2.2:5173/", "https://example.com/localhost:5173"]) assert.equal(loopbackPort(other), null, other);
+  // One host has many names, and a password in the address is not for whatever listens here.
+  for (const same of ["http://user:pw@localhost:3000/", "http://127.1:3000", "http://[::ffff:127.0.0.1]:3000", "http://0:3000/", "http://LOCALHOST.:3000", "http://app.localhost:3000"]) assert.deepEqual(loopbackPort(same), { scheme: "http", port: 3000, path: "/" }, same);
+  for (const other of ["http://[::ffff:8.8.8.8]:3000/", "http://[::2]:3000/", "ftp://localhost/", "http://localhost:99999/", "localhost:3000", "http://localhost.evil.com:5173/", "http://localhost@evil.com/", "http://127.0.0.1.nip.io/", "http://192.0.2.2:5173/", "https://example.com/localhost:5173"]) assert.equal(loopbackPort(other), null, other);
   W.machines = [machine("box")];
   W.spaces = [{ id: "box/s1", active: true, machine: "box", tabs: [] }];
   W.shared.set("web.engine", "external");

@@ -30,19 +30,20 @@ export const tunnelTo = (to) => (to ? openTunnels().find((t) => idOf(t) === idOf
 /**
  * The ssh command that carries `127.0.0.1:<local>` to the port, by the machine as `hc machine ls` has it: an ssh target, or
  * (`via`) the person's own command. Null when that command is not ssh.
- * Its own connection: in a shared one the port would stay open after this ssh ends.
+ * Its own connection: in a shared one the port would stay open after this ssh ends. With -v it says when it listens (tunnel.mjs).
  */
 export function sshCommand({ target, via }, { host, port }, local, platform) {
   const options = ["-N", "-T", "-L", `127.0.0.1:${local}:${host}:${port}`, "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=no", "-o", "ControlPath=none"];
   if (!via) {
     const [, where, sshPort] = /^([^:]*):(\d+)$/.exec(target) ?? [null, target, ""];
-    return { command: "ssh", args: [...options, ...(sshPort ? ["-p", sshPort] : []), "--", where] };
+    return { command: "ssh", args: ["-v", ...options, ...(sshPort ? ["-p", sshPort] : []), "--", where] };
   }
   const own = /^\s*("[^"]*[\\/]ssh(?:\.exe)?"|(?:[^\s"']*[\\/])?ssh(?:\.exe)?)\s+(\S.*)$/is.exec(target);
   if (!own) return null;
   // hc hands the line to sh, and on Windows to the program as it stands. So does this.
-  if (isWinPlatform(platform)) return { command: own[1].replaceAll('"', ""), args: [...options, own[2]], verbatim: true };
-  return { command: "/bin/sh", args: ["-c", `exec ${own[1]} ${options.join(" ")} ${own[2]}`] };
+  // -v at the end, as a -q of the person's would win over one before it.
+  if (isWinPlatform(platform)) return { command: own[1].replaceAll('"', ""), args: [...options, own[2], "-v"], verbatim: true };
+  return { command: "/bin/sh", args: ["-c", `exec ${own[1]} ${options.join(" ")} ${own[2]} -v`] };
 }
 
 async function ask(args) {

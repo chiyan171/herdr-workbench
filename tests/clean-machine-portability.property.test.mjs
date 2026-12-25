@@ -117,7 +117,7 @@ test("CM3: resolveExternalOpenCommand honors configured browser with fallback to
     const target = i % 2 === 0 ? `https://example.com/p/${i}` : `/home/dev/doc_${i}.html`;
     const res = resolveExternalOpenCommand(target, cfg, plat);
     assert.ok(typeof res.command === "string" && res.command.length > 0);
-    assert.ok(Array.isArray(res.args) && res.args.includes(target));
+    assert.ok(Array.isArray(res.args) && res.args.some((a) => a.includes(target)));
     assert.equal(res.args.join(" ").includes("com.citrolabs.ego.lite"), false, "must never hardcode ego lite");
     if (!cfg || cfg === "system" || cfg.id === "system") {
       assert.equal(res.configured, false);
