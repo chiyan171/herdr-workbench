@@ -360,5 +360,5 @@ if (isMain) {
   } else {
     process.stderr.write(`Unknown hc-stream command: ${cmd || ""}\n`);
   }
-  process.exit(code);
+  process.stdout.write("", () => process.exit(code)); // after all that was written has gone out
 }

@@ -559,7 +559,7 @@ export default class Agents extends View {
     const asked = pins.pending();
     // agents() may still include a previous foreground process after its shell returns.
     const all = terminals();
-    const restartingMap = shared("pane-names.restarting") ?? {};
+    const restartingMap = shared("session-manager.restarting") ?? {};
     const activeRestarts = new Set(
       Object.entries(restartingMap)
         .filter(([, meta]) => meta && Number(meta.expiresAt || 0) > now)

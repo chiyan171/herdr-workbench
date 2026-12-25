@@ -1097,6 +1097,16 @@ for (const modName of mods) {
   ]);
 }
 
+// LINT-SHARED-1: a mod reads no key of ours that nothing sets. Two reads used a name that was never written.
+{
+  const mods = fs.readdirSync(MODS_DIR), all = mods.flatMap((mod) => fs.readdirSync(path.join(MODS_DIR, mod)).filter((f) => /\.m?js$/.test(f))
+    .map((f) => [`overlay/mods/${mod}/${f}`, fs.readFileSync(path.join(MODS_DIR, mod, f), "utf8")]));
+  for (const [rel, src] of all) for (const m of src.matchAll(/(?<![\w.])shared\("([\w-]+)(\.[\w.-]+)"\)/g)) {
+    const key = m[1] + m[2];
+    if (mods.includes(m[1]) && !all.some(([, s]) => s.replaceAll(`shared("${key}")`, "").includes(key))) fail(rel, lineAt(src, m.index), "LINT-SHARED-1", `Reads "${key}", which no mod sets`);
+  }
+}
+
 // LINT-SSOT-1: All shared cross-mod mirror files must stay byte-identical (prevents copy-paste drift)
 for (const d of checkSharedMirrors(REPO_ROOT)) {
   fail(d.mirror, 1, "LINT-SSOT-1", `Shared mirror drifted from ${d.source} (${d.reason}) — run 'node scripts/sync-shared.mjs --sync'`);

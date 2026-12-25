@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".venv", "venv", "target", "dist", "build", ".cache"]);
+const AT_ONCE = 32;
 const normSlash = (p) => String(p ?? "").replace(/\\/g, "/");
 
 function findRg() {
@@ -136,7 +137,7 @@ function filterRgNdjson(stdout, maxMatches, maxBytes) {
   return chunks.join("");
 }
 
-export function runSearch(cwd, maxMatches = 2000, maxBytes = 3000000, rgArgs = []) {
+export async function runSearch(cwd, maxMatches = 2000, maxBytes = 3000000, rgArgs = []) {
   const rootDir = path.resolve(cwd);
   const rgBin = findRg();
   const rg = spawnSync(rgBin, rgArgs, {
@@ -183,17 +184,21 @@ export function runSearch(cwd, maxMatches = 2000, maxBytes = 3000000, rgArgs = [
   let totalMatches = 0;
   let truncated = false;
 
-  for (const rel of files) {
-    if (truncated) break;
-    if (!allow(rel)) continue;
+  const read = async (rel) => {
     const abs = path.join(rootDir, rel);
-    let buf;
     try {
-      if (linked(rel)) continue;
-      const st = fs.statSync(abs);
-      if (!st.isFile() || st.size === 0 || st.size > 4 * 1024 * 1024) continue;
-      buf = fs.readFileSync(abs);
-    } catch { continue; }
+      const st = await fs.promises.stat(abs);
+      return st.isFile() && st.size > 0 && st.size <= 4 * 1024 * 1024 ? await fs.promises.readFile(abs) : null;
+    } catch { return null; }
+  };
+  const want = files.filter((rel) => { try { return allow(rel) && !linked(rel); } catch { return false; } });
+  // Many at once: where a virus scanner looks at each file as it is opened, one after another took 10 times as long.
+  // Each is an open file, and past the system's limit a file would be left out unsaid.
+  let ahead = [];
+  for (let at = 0; at < want.length && !truncated; at++) {
+    if (at % AT_ONCE === 0) ahead = await Promise.all(want.slice(at, at + AT_ONCE).map(read));
+    const rel = want[at], buf = ahead[at % AT_ONCE];
+    if (!buf) continue;
     const probeLen = Math.min(buf.length, 8192);
     let isBin = false;
     for (let i = 0; i < probeLen; i++) if (buf[i] === 0) { isBin = true; break; }
@@ -239,8 +244,9 @@ export function runSearch(cwd, maxMatches = 2000, maxBytes = 3000000, rgArgs = [
 if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , cwd, maxMatchesArg, maxBytesArg, ...rgArgs] = process.argv;
   if (!cwd) process.exit(2);
-  const res = runSearch(cwd, Math.max(1, Number(maxMatchesArg) || 2000), Math.max(1024, Number(maxBytesArg) || 3000000), rgArgs);
+  process.env.UV_THREADPOOL_SIZE ??= String(AT_ONCE); // before the first read
+  const res = await runSearch(cwd, Math.max(1, Number(maxMatchesArg) || 2000), Math.max(1024, Number(maxBytesArg) || 3000000), rgArgs);
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.stderr) process.stderr.write(res.stderr);
-  process.exit(res.code);
+  process.exitCode = res.code; // exit() would drop what a pipe has not taken yet: the answer ended after 64 or 128 KB
 }
