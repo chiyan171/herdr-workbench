@@ -43,7 +43,9 @@ export function connect({ dir, bin, provider, repo }) {
         const status = Number(/HTTP (\d{3})/.exec(stderr)?.[1]) || 0;
         const reason = [words(said?.message ?? said?.error), words(said?.errors)].filter(Boolean).join("：") || stderr.trim().split("\n").at(-1) || `没有回应${error?.killed ? "（超时）" : ""}`;
         if (status === 401 || /auth login|not logged in/i.test(stderr)) return fail(new Trouble("refused", `${gitlab ? "glab" : "gh"} 没有登录，或登录已失效：在终端运行 ${gitlab ? "glab" : "gh"} auth login`, { status }));
-        if (status >= 400 && status < 500 || (!status && said?.errors)) return fail(new Trouble("refused", `${NAME} 拒绝了：${reason}`, { status: status || 200 }));
+        // GitHub answers so when it gave up waiting for its own work, which may well be done.
+        const gaveUp = !status && /something went wrong|timeout|timed out/i.test(reason);
+        if (status >= 400 && status < 500 || (!status && said?.errors && !gaveUp)) return fail(new Trouble("refused", `${NAME} 拒绝了：${reason}`, { status: status || 200 }));
         if (/dial tcp|no such host|connection refused|network is unreachable/i.test(stderr)) return fail(new Trouble("offline", `连不上 ${at.host}：${reason}`));
         fail(new Trouble("unknown", `${NAME} 没有正常回应：${reason}`, { status }));
       });

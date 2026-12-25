@@ -311,6 +311,7 @@ if (typeof fault?.how === "number") { save(); process.stdout.write('{"message":"
 try {
   const said = gitlab ? gitlabApi(method, where, what) : github(method, where, what);
   save();
+  if (fault?.how === "timeout") { process.stdout.write(JSON.stringify({ data: null, errors: [{ message: "Something went wrong while executing your query. This may be the result of a timeout, or it could be a GitHub bug." }] })); dies("gh: Something went wrong while executing your query."); }
   if (fault?.how === "lost") dies(`Post "https://api.${host}/": EOF`);
   if (said !== null) process.stdout.write(JSON.stringify(said));
   // Somebody pushes right after this call: { match, bare, branch, sha }.

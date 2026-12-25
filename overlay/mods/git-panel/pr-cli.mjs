@@ -306,13 +306,14 @@ async function revertGitlab(s) {
   const find = () => openOne({ from: here, branch, to: here, base: s.to }), before = await find();
   if (before) return { ...shown(before, here), existed: true };
   const tip = () => api("GET", `${at_}/branches/${name}`).catch((e) => { if (e.status === 404) return null; throw e; });
+  // Whether the branch has anything that its target has not. What its last commit is called says nothing: the target can end in a revert too.
+  const done = async () => (await api("GET", `${at_}/compare?from=${q(s.to)}&to=${name}`)).commits.length > 0;
   // A try that broke off can have left it.
-  let there = await tip();
-  if (!there) there = await api("POST", `${at_}/branches?branch=${name}&ref=${q(s.to)}`).catch(async (e) => (e.kind === "unknown" && await tip()) || Promise.reject(e));
-  const done = (b) => /^Revert "/.test(b?.commit?.message ?? "");
-  if (!done(there)) {
+  const left = await tip();
+  if (!left) await api("POST", `${at_}/branches?branch=${name}&ref=${q(s.to)}`).catch(async (e) => (e.kind === "unknown" && await tip()) || Promise.reject(e));
+  if (!left || !await done()) {
     try { await api("POST", `${at_}/commits/${sha}/revert`, { branch }); } catch (e) {
-      if (e.kind !== "unknown" || !done(await tip())) {
+      if (e.kind !== "unknown" || !await done()) {
         if (e.kind !== "unknown") await api("DELETE", `${at_}/branches/${name}`).catch(() => {});
         if (e.status === 404) throw new Trouble("refused", "这个 GitLab 没有撤回的接口。去网页上撤回，或在本地用 git revert");
         if (e.kind === "refused" && ![401, 403].includes(e.status)) throw new Trouble("refused", `不能自动撤回：${s.to} 后来改过同样的地方，或已经撤回过了。（${e.message}）`);
