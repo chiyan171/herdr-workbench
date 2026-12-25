@@ -910,7 +910,9 @@ test("GIT-6c: a text goes with the pull request it was written for and the commi
     let ctx = d.of(at);
     const id = () => { const it = f.items.find((x) => x.key === f.selectedKey); return `${it.repo} ${it.number}`; };
     const right = (said) => { w.draw(ctx); if (f.selectedKey) assert.equal(f.commentInput.value(), wrote.get(id()) ?? "", `seed ${seed}, ${said}: ${id()}`); };
-    const choose = async () => { ctx = d.of(at); w.draw(ctx); await w.calm(() => f.busy); if (d.yes(0.3)) { f.selectRepoScope(ctx, d.of(["all", "current"]), "", w.live); await w.calm(() => f.busy); } f.loadDetail(ctx, d.of(f.items).key, w.live); await w.calm(() => f.busy); w.draw(ctx); };
+    // Also while something is sent, which is not waited for.
+    const read = async () => { for (const end = Date.now() + 20000; (f.loading || f.detailLoading || !f.items.length) && Date.now() < end;) await new Promise((r) => setTimeout(r, 0)); };
+    const choose = async () => { ctx = d.of(at); w.draw(ctx); await read(); if (d.yes(0.3)) { f.selectRepoScope(ctx, d.of(["all", "current"]), "", w.live); await read(); } f.loadDetail(ctx, d.of(f.items).key, w.live); await read(); w.draw(ctx); };
     const write = () => { const text = d.yes(0.15) ? "" : `text ${++n}`; wrote.set(id(), text); f.commentInput.type(text); };
     await choose();
     for (let step = 1; step <= 9; step++) {
