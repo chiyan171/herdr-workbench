@@ -582,8 +582,8 @@ export async function createSchedulerDaemon({
     const sentAt = Date.now();
     let end = sent.started == null ? ["sent", `已送到终端 ${addr}。这个 Agent 不报告进度，结果请到终端里看`] : null, reached = true;
     while (!end && !runState.cut) {
-      // Asked once more when the time is up: this computer may have slept past the end of the turn.
-      const left = Math.max(1000, sentAt + limit - Date.now());
+      // Asked once more when the time is up: this computer may have slept past the end of the turn, also during the last question.
+      const asked = Date.now(), left = Math.max(1000, sentAt + limit - asked);
       const res = await hc("wait", "--json", "--timeout", String(Math.ceil(Math.min(left, 60000) / 1000)), addr);
       let now = null;
       try { now = JSON.parse(res.stdout); } catch {}
@@ -595,7 +595,7 @@ export async function createSchedulerDaemon({
         end = now.status === "blocked" ? ["blocked", `终端 ${addr} 里的 Agent 在等你确认，请去处理`]
           : now.status === "error" ? ["error", `终端 ${addr} 里的 Agent 报告出错`] : ["ok", `终端 ${addr} 里的 Agent 已做完`];
       } else if (now && now.status !== "working" && Date.now() - sentAt > 30000) end = ["error", `已送到终端 ${addr}，但 Agent 没有开始，请去看看`];
-      else if (Date.now() - sentAt >= limit) end = ["timeout", reached ? `${inTime}内没做完，终端 ${addr} 里的 Agent 还在继续` : `连不上终端 ${addr}，不知道有没有做完`];
+      else if (asked - sentAt >= limit) end = ["timeout", reached ? `${inTime}内没做完，终端 ${addr} 里的 Agent 还在继续` : `连不上终端 ${addr}，不知道有没有做完`];
       else if (now?.status !== "working") await pause(500);
     }
     // From here on nothing may be stopped any more, so not with runCommand.
