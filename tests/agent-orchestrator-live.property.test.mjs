@@ -1453,6 +1453,18 @@ test("Usage limit: the reset can move, be unknown, or pass while the app is clos
   assert.deepEqual(person().got, ["later"]);
 });
 
+test("Usage limit: whatever Codex has written down, it is at its limit exactly while a window is used up and has not begun anew", async () => {
+  const { readLimits } = await import("../overlay/mods/agent-orchestrator/usage-limit.js"), now = Date.now();
+  for (let seed = 4400; seed < 4700; seed++) {
+    const rng = mulberry32(seed), window = (minutes) => ({ used_percent: pick(rng, [0, 12, 99, 99.9, 100, 100, 104]), window_minutes: minutes, resets_at: Math.round(now / 1000) + Math.round((rng() < 0.3 ? -1 : 1) * (60 + rng() * 5e5)) });
+    const lines = Array.from({ length: 1 + Math.floor(rng() * 3) }, () => [window(300), window(10080)]);
+    W.exec = async () => ({ code: 0, stderr: "", stdout: lines.map(([primary, secondary], i) => `${JSON.stringify({ timestamp: new Date(now - (lines.length - i) * 600000).toISOString(), type: "event_msg", payload: { type: "token_count", rate_limits: { primary, secondary } } })}\n`).join("") });
+    const full = lines.at(-1).filter((w) => w.used_percent >= 100 && w.resets_at * 1000 > now).map((w) => w.resets_at * 1000);
+    const { stopped } = await readLimits({ address: "t1", program: { agent: true, key: "codex" }, foreground: { pid: 7 } });
+    assert.equal(stopped, full.length ? Math.max(...full) : null, `seed ${seed}: ${JSON.stringify(lines.at(-1))}`);
+  }
+});
+
 test("Usage limit: Codex at its limit gets no prompt, although it reports idle", POSIX, async (t) => {
   const l = await limits(t);
   W.terminals = () => [l.term("codex")];
@@ -1900,7 +1912,8 @@ test("Snapshot: it holds every file as it is this moment, also one that was chan
 });
 
 test("Dialogs: whatever is queued, adding says what will become of it and moves nothing, and each field takes the cursor from its edge", () => {
-  const rows = (view) => view.render(cx).kids.length;
+  // Which child of which child the button is.
+  const place = (view) => { const at = (n) => { if (n?.props?.id === "ao-q-enq") return []; for (const [i, k] of (n?.kids ?? []).entries()) { const rest = at(k); if (rest) return [i, ...rest]; } return null; }; return at(view.render(cx)); };
   for (let seed = 4000; seed < 4300; seed++) {
     const rng = mulberry32(seed), status = pick(rng, ["idle", "done", "working", "blocked", "error", ""]), paused = rng() < 0.5, items = Array.from({ length: Math.floor(rng() * 5) }, (_, i) => ({ id: `i${i}`, text: pick(rng, ["one", "two\nlines", "正文 😀"]) + i }));
     const program = pick(rng, [{ agent: true, key: "claude" }, { agent: true, key: "codex" }, { agent: true, key: "pi" }, { shell: true, key: "zsh" }]), st = program.shell ? "" : status, said = `seed ${seed}: ${JSON.stringify({ st, paused, items: items.length, program })}`;
@@ -1908,10 +1921,11 @@ test("Dialogs: whatever is queued, adding says what will become of it and moves 
     const view = open({ mode: "queue", overlay: "o1", terminal: "t1" }), says = drawn(view).text;
     assert.equal(says.includes("就绪）"), st === "idle" || st === "done", `it is called ready (${said})`);
     if (!st) assert.ok(says.includes("未检测到 Agent"), said);
-    const before = rows(view);
+    const before = place(view);
+    assert.ok(before, said);
     view.inQueueText.set_value("a new one");
     drawn(view).click("ao-q-enq");
-    assert.deepEqual([rows(view), drawn(view).text.includes("恢复后才会发送"), drawn(view).text.includes("自动发送")], [before, paused, !paused], `the button moves, or it promises what will not be (${said})`);
+    assert.deepEqual([place(view), drawn(view).text.includes("恢复后才会发送"), drawn(view).text.includes("自动发送")], [before, paused, !paused], `the button moves, or it promises what will not be (${said})`);
     if (items.length) {
       const it = pick(rng, items);
       drawn(view).click(`ao-qe-${it.id}`);

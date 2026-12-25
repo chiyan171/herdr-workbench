@@ -415,6 +415,7 @@ const terminal = (id, tab, name = "zsh") => ({ pane: `pane-${id}`, terminal: id,
  * whatever has the focus. `S.pasted` holds [terminal, text] of each.
  */
 async function promptPanel(tabs, { last = null, prompts = { "P-01": "echo one" }, dock = false } = {}) {
+  Object.assign(globalThis.__herdrPromptManagerCache ?? {}, { store: null, loaded: false, rev: 0 });
   fs.mkdirSync(path.dirname(LIBRARY), { recursive: true });
   fs.writeFileSync(LIBRARY, JSON.stringify({ revision: 1, categories: [{ id: "general", label: "General" }], prompts: Object.entries(prompts).map(([id, prompt]) => ({ id, title: `title of ${id}`, prompt, category: "general" })) }));
   const list = Object.keys(tabs).map((id, i) => ({ id, index: i + 1, name: String(i + 1), named: false, active: false }));
@@ -492,6 +493,39 @@ test("Prompts: a closed terminal gets nothing, and the panel says so or names th
   assert.deepEqual(S.pasted, []);
 });
 
+test("Prompts: whatever tabs and splits are open, the named terminal gets the text whole or nobody does, and it never runs", async () => {
+  const LINES_IN = ["\n", "\r", "\r\n", "\t", "\x07"], OK = (stdout) => Promise.resolve({ code: 0, stdout, stderr: "" });
+  for (let seed = 3400; seed < 3480; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], tabs = {}, takes = {};
+    for (let i = int(4) + (seed % 8 > 0); i > 0; i--) tabs[`tab${i}`] = Array.from({ length: 1 + int(3) }, (_, k) => terminal(`t${i}${k}`, `tab${i}`, pick(["zsh", "bash", "Claude Code"])));
+    const here = Object.values(tabs).flat(), dock = here.length > 0 && r() < 0.4, last = r() < 0.15 ? "t9" : here.length ? pick(here).terminal : null;
+    const words = pick(["echo one", "- a point", "正文"]), prompt = r() < 0.5 ? words : `${words}${pick(LINES_IN)}rm -rf build`, lines = prompt !== words;
+    const lib = { ok: true, store: { revision: 1, categories: [{ id: "general", label: "General" }], prompts: [{ id: "P-01", title: "One", prompt, category: "general" }] } }, { exec } = S;
+    S.exec = (_cmd, args) => (args.includes("load") ? OK(JSON.stringify(lib)) : args.includes("save") ? OK('{"ok":true,"revision":2}') : args.some((a) => String(a).endsWith("paste-mode.mjs")) ? OK(takes[args.at(-1)] ? "1" : "0") : OK(process.execPath));
+    for (const x of here) takes[x.terminal] = r() < 0.5;
+    const ui = await promptPanel(tabs, { last: dock && last === "t9" ? here[0].terminal : last, prompts: { "P-01": prompt }, dock });
+    const start = S.focused, used = S.shared["quick-actions.target"] = last && { terminal: last, space: "sp", tab: here.find((x) => x.terminal === last)?.tab };
+    ui.view.selectDetail("P-01", S.cx);
+    if (here.length > 1 && r() < 0.25) S.close(pick(here.filter((x) => x.pane !== start.pane)).terminal);
+    const open_ = here.filter((x) => S.panes.includes(x)), named = ui.text(/^填入到|^当前 Space/), case_ = `seed ${seed}: ${JSON.stringify({ tabs: open_.map((x) => x.terminal), last: used?.terminal, dock, prompt })}, "${named}"`;
+    const called = (x) => { const split = open_.filter((y) => y.tab === x.tab), name = `标签 ${Object.keys(tabs).indexOf(x.tab) + 1} · ${x.program.name}`; return `填入到 ${name}${split.length > 1 ? `（第 ${split.indexOf(x) + 1} 个终端，共 ${split.length} 个）` : ""}`; };
+    // Beside a terminal it is the one that has the focus, else the one that was used last.
+    const target = dock ? open_.find((x) => x.pane === start.pane) : open_.find((x) => x.terminal === last) ?? open_[0];
+    if (!target) assert.match(named, /只复制到剪贴板/, case_);
+    else if (dock || open_.some((x) => x.terminal === last)) assert.equal(named, called(target), `the terminal is named before the click (${case_})`);
+    const gets = open_.find((x) => called(x) === named), goes = gets && !dock && r() < 0.2;
+    if (goes) { const { run } = S; S.run = (...a) => { if (a[0] === "tab.select" || a[0] === "pane.focus") S.close(gets.terminal); return run(...a); }; }
+    S.clipboard = null;
+    const note = await ui.fill();
+    const may = gets && !goes && (!lines || takes[gets.terminal]);
+    assert.deepEqual(S.pasted, may ? [[gets.terminal, prompt]] : [], case_);
+    assert.equal(S.clipboard, prompt, `the text is on the clipboard as it was written (${case_})`);
+    assert.match(note.title, may ? /^已填入/ : /已复制到剪贴板/, case_);
+    if (gets && lines && !takes[gets.terminal]) assert.equal(S.focused, start, `the person stays where they were (${case_})`);
+    S.exec = exec;
+  }
+});
+
 const LINES = "echo one\necho two\necho three";
 
 test("Prompts: several lines are put in only where they can't run, else they wait on the clipboard", { skip: NO_SH }, async () => {
@@ -562,4 +596,92 @@ test("Prompts: a search of two words fits in a draw, in 1500 long prompts and in
   search("number absent");
   assert.ok(ui.shows("未找到匹配"));
   await ui.view.saveQueue;
+});
+
+test("Prompts: whatever the size and the words of a library, Herdr lets it load, draw and search, and all of it is saved", async () => {
+  const WORDS = ["plan", "Review", "正文", "Ｆｕｌｌ", "“quoted”", "code，and", "why", "number"], { write, exec } = S;
+  for (let seed = 3500; seed < 3503; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), pick = (list) => list[int(list.length)], n = 900 + int(700), size = 1000 + int(2000), saved = [];
+    const body = (i) => { let s = `#${i}# `; while (s.length < size) s += `${pick(WORDS)} ${pick(WORDS)}${i % 7} `.repeat(8); return s; };
+    const ui = await promptPanel({ one: [terminal("t1", "one")] }, { last: "t1", prompts: Object.fromEntries(Array.from({ length: n }, (_, i) => [`P-${i + 1}`, body(i + 1)])) });
+    // What Herdr's writeTextFile takes, and a script that notes what it was given.
+    const files = {};
+    S.write = async (p, text) => { if (Buffer.byteLength(text) > 1 << 20) throw new Error("Text file exceeds 1 MiB"); files[p] = text; };
+    S.exec = async (_cmd, args) => { if (args.includes("save")) saved.push(args.flatMap((a, i) => (args[i - 1] === "--in" ? [files[a]] : [])).join("")); return { code: 0, stdout: '{"ok":true,"revision":2}', stderr: "" }; };
+    const at = `seed ${seed}: ${n} prompts of ${size}`;
+    assert.ok(engineMs(() => ui.view.rebuildPrepared()) < WORK, `${at}: Herdr lets the load finish`);
+    const dock = await open("prompt-manager"), id = `P-${1 + int(n)}`;
+    ui.view.togglePin(ui.view.byId.get(id), S.cx);
+    assert.ok(engineMs(() => dock.view.render(S.cx)) < DRAW, `${at}: Herdr lets the other view draw`);
+    assert.equal(dock.view.byId.get(id).pinned, true, `${at}: and it shows the edit`);
+    await ui.view.saveQueue;
+    assert.ok(saved.length && JSON.parse(saved.at(-1)).prompts.every((p) => p.prompt === ui.view.byId.get(p.id).prompt) && !S.notes.some((x) => x.level === "error"), `${at}: all of it is saved`);
+    const fold = (s) => s.normalize("NFKC").toLowerCase().replace(/[“”]/g, '"').replace(/[，]/g, ",");
+    for (let q = 0; q < 4; q++) {
+      const query = [`#${1 + int(n)}#`, pick(WORDS), pick(WORDS)].slice(q % 2, 2 + (q > 1)).join(" ");
+      ui.view.searchInput.set_value(query);
+      assert.ok(engineMs(() => ui.view.render(S.cx)) < DRAW, `${at}: Herdr lets the search for ${query} draw`);
+      assert.deepEqual(ui.view.getPlan().items.map((p) => p.id).sort(), [...ui.view.byId.values()].filter((p) => fold(query).split(" ").every((w) => fold(`${p.title} ${p.prompt} general`).includes(w))).map((p) => p.id).sort(), `${at}: ${query} finds them all`);
+    }
+    // Hundreds go at once, over what was deleted before, and undo gives back those and nothing else.
+    const { view } = ui, all = [...view.byId.values()], ids = (list) => list.map((p) => p.id).sort(), first = all.slice(0, 1 + int(5)), more = all.slice(20);
+    view.deleteImmediate(first, S.cx);
+    view.undoBanner = null; // it goes after some seconds
+    view.deleteImmediate(more, S.cx);
+    assert.deepEqual(ids(view.store.trash), ids([...first, ...more]), `${at}: 回收站 has every one of ${more.length}`);
+    const banner = view.undoBanner;
+    view.switchScope("trash", { isThreePane: true });
+    assert.ok(engineMs(() => view.render(S.cx)) < DRAW, `${at}: Herdr lets 回收站 draw`);
+    const { spawn } = S.cx;
+    let beside = null; // work that a draw leaves for after it
+    S.cx.spawn = (fn) => { beside = fn; };
+    view.searchInput.set_value(`#${more[0].id.slice(2)}#`);
+    assert.ok(engineMs(() => view.render(S.cx)) < DRAW, `${at}: Herdr lets a search in 回收站 draw`);
+    S.cx.spawn = spawn;
+    await beside?.(S.cx);
+    assert.deepEqual([view.render(S.cx) && ids(view.getPlan().items)], [[more[0].id]], `${at}: and it finds the one`);
+    view.searchInput.set_value("");
+    view.switchScope("all", { isThreePane: true });
+    view.undoBanner = banner;
+    view.executeUndo(S.cx);
+    assert.deepEqual([ids(view.store.trash), view.store.prompts.length], [ids(first), n - first.length], `${at}: undo gives back what went last`);
+    await view.saveQueue;
+    Object.assign(S, { write, exec });
+  }
+});
+
+test("Prompts: it opens as wide as it was, a hair's breadth draws nothing again, and ✕ empties the search and nothing else", async () => {
+  const shape = (root) => { const out = []; (function walk(n) { if (!n?.kids) return; if (n.props.id || n.props.w) out.push([n.props.id, n.props.w]); n.kids.forEach(walk); })(root); return JSON.stringify(out); };
+  for (let seed = 3600; seed < 3614; seed++) {
+    const r = mulberry32(seed), int = (n) => Math.floor(r() * n), width = 300 + int(1300), wide = r() < 0.5, props = wide ? { standalone: true } : {}, n = 3 + int(9);
+    const ui = await promptPanel({ one: [terminal("t1", "one")] }, { last: "t1", dock: !wide, prompts: Object.fromEntries(Array.from({ length: n }, (_, i) => [`P-${i + 1}`, `text ${i % 3} number ${i}`])) });
+    let drew = 0, stopped = 0, at = null, typing = 0;
+    S.cx.notify = () => { drew++; };
+    S.cx.stop_propagation = () => { stopped++; };
+    const size = (v, w) => { drew = 0; v.render(S.cx).handlers.on_size_change({ width: w, height: 800 }, S.cx); return drew; }, said = `seed ${seed}: ${width} px${wide ? ", in a tab" : ""}`;
+    size(ui.view, width);
+    // Herdr tells a new view its width only after the first draw.
+    const { default: Mod } = await import("../overlay/mods/prompt-manager/main.js"), next = new Mod();
+    S.props = props;
+    next.init(props, S.cx);
+    const first = shape(next.render(S.cx));
+    assert.equal(size(next, width), 0, `nothing is drawn twice (${said})`);
+    assert.equal(shape(next.render(S.cx)), first, `it jumps as it opens (${said})`);
+    assert.equal(size(next, width + 0.1 + r() * 0.8), 0, `a part of a pixel (${said})`);
+    assert.equal(size(next, width + 40), 1, `another width (${said})`);
+
+    const { view } = ui, listed = () => view.getPlan().items.map((p) => p.id), all = listed(), one = `P-${1 + int(n)}`;
+    if (width > 900) view.selectDetail(one, S.cx); // a narrow panel shows either the list or one prompt
+    const beside = view.detailId;
+    assert.ok(!ui.has("pm-q-clr"), `nothing to empty (${said})`);
+    view.searchInput.set_value(`${["number", "text", "nothing like it", " "][int(4)]} ${int(4)}`);
+    Object.assign(view, { scroll: { scroll_to_item(i) { at = i; }, release() {} } });
+    view.searchInput.focus = () => { typing++; };
+    [drew, stopped] = [0, 0];
+    ui.click("pm-q-clr");
+    assert.deepEqual([view.searchInput.value(), listed(), view.detailId, ui.has("pm-q-clr")], ["", all, beside, false], `the whole list again, and the same prompt beside it (${said})`);
+    assert.equal(stopped, 1, `the click goes through to what is below (${said})`);
+    assert.deepEqual([at, typing, drew > 0], [0, 1, true], `the list begins at its top, and the person types on (${said})`);
+    await view.saveQueue;
+  }
 });

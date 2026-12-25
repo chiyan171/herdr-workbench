@@ -46,7 +46,7 @@ const START = 1_800_000_000_000, ADDRS = ["t1", "t2", "box/t1"];
 const MAIN = "/r/demo", token = (text) => /#\d+#/.exec(text)?.[0];
 /** Until every promise that can go on has gone on. Asked for from a promise, a tick comes after all of them; setImmediate takes ten times as long. */
 const calm = () => new Promise(process.nextTick);
-class Broken extends Error {}
+class Broken extends assert.AssertionError { constructor(message) { super({ message }); } }
 /** Kept in the world as well: thrown out of an exec(), it lands in a catch of the app and looks like a send that failed. */
 const must = (ok, what) => { if (!ok) throw G.w.broken ??= new Broken(what); };
 
@@ -559,6 +559,24 @@ test("Controller: what is asked for before the files are read waits, and a hundr
   assert.deepEqual(w.onDisk().t1.items.map((x) => x.text), ["from yesterday", "typed while it starts", "now at once", ...Array.from({ length: 100 }, (_, i) => `n${i}`)]);
   assert.ok(writes < 8, `${writes} writes`);
 }));
+
+test("Controller: however many changes come while the disk writes, it writes once at a time and all of them at the next, and loses none", async () => {
+  const rng = mulberry32(537);
+  for (let i = 0; i < 12; i++) await calmWorld(async (w, pass) => {
+    await pass(1000);
+    Object.assign(w.terms.get("t1"), { status: "working" });
+    await pass(2000);
+    const many = 20 + Math.floor(rng() * 100), gap = 20 + rng() * 100, slow = 500 + rng() * 4000, write = w.write.bind(w);
+    let writes = 0;
+    w.io = (fn) => w.later(slow, fn);
+    w.write = (...a) => { writes++; write(...a); };
+    for (let k = 0; k < many; k++) { add(w, "t1", `n${k}`); await pass(gap); }
+    const most = Math.ceil(many * gap / slow) + 2;
+    await pass(slow * 20);
+    assert.deepEqual(w.onDisk().t1.items.map((x) => x.text), Array.from({ length: many }, (_, k) => `n${k}`), `case ${i}`);
+    assert.ok(writes <= most, `case ${i}: ${writes} writes for ${many} changes in ${Math.round(many * gap)} ms, ${Math.round(slow)} ms each`);
+  });
+});
 
 test("Controller: a click on a queue that has stopped since does nothing, and says why", () => calmWorld(async (w, pass) => {
   await pass(1000);

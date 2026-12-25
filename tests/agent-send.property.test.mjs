@@ -293,7 +293,7 @@ esac
     const blind = !cut && !went && !leaves && !["sh", "npx"].includes(argv[0]) && r() < 0.25;
     const long = r() < 0.25 && !leaves && !cut, to = r() < 0.3 ? "m1/t1" : "t1", allowed = cut ? "idle,done,working" : pick(["idle,done", "idle,done,working"]);
     let text = Array.from({ length: 1 + int(6) }, () => pick(PIECES)).join("") + "end";
-    if (long) text = `${text}\n`.repeat(1 + Math.ceil((8000 + int(40000)) / text.length));
+    if (long) text = `${text}\n`.repeat(1 + Math.ceil((pick([8000, 33000]) + int(15000)) / text.length));
     const shell = `100 100 ${went ? 100 : 200} -zsh`, group = [`200 200 200 ${argv.join(" ")}`, ...(argv[0] === "sh" ? ["201 200 200 claude"] : argv[0] === "npx" ? ["201 200 200 node /x/bin/gemini"] : [])];
     fs.writeFileSync(path.join(box, "table"), blind ? "" : `${[shell, ...(went ? [] : group)].join("\n")}\n`);
     // The core still names what was there a moment ago.
@@ -325,8 +325,9 @@ esac
     assert.ok(!fs.existsSync(file), `the file with the text is taken away (${case_})`);
     fs.rmSync(box, { recursive: true });
   };
+  const cut = Array.from({ length: 8 }, (_, k) => one(7248 + k, k % 2 ? "waits" : "turn")); // each takes 1.5 s, most of it asleep
   for (let i = 0; i < 48; i += 8) await Promise.all(Array.from({ length: 8 }, (_, k) => one(7200 + i + k)));
-  await Promise.all(Array.from({ length: 8 }, (_, k) => one(7248 + k, k % 2 ? "waits" : "turn")));
+  await Promise.all(cut);
 });
 
 test("a grey hint in the box is never read as typed, typed text always is, and the paste mode is the last one set", { skip: process.platform === "win32" && "stand-ins in sh" }, async () => {

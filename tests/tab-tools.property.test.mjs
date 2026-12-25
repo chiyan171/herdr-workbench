@@ -826,12 +826,12 @@ const BOX = (text) => `Agent\n${"─".repeat(40)}\n❯ ${text}\n${"─".repeat(4
 
 /** Spaces, tabs, panes and the layout as Herdr keeps them, on a clock of its own. A new tab takes a while; a space goes with its last tab. */
 class World {
-  constructor(rng) {
+  constructor(rng, alone) {
     Object.assign(this, { rng, now: 1e12, jobs: [], overlays: [], waiting: [], n: 0, lost: [], told: [], sidebar: { id: "sidebar", hidden: false, size: { px: 268 } }, wideFiles: { id: "wide-files-panel", hidden: true } });
     this.dock = { hidden: true, active: "files", px: 300 };
     this.list = Array.from({ length: 1 + rng() * 3 }, (_, i) => ({ id: `s${i}`, name: `space ${i}`, active: i === 0, machine: null, folder: `/w${i}`, tabs: [] }));
     // A module's tab can be there from the last time, which nobody has kept track of.
-    for (const s of this.list) { this.add(s); if (rng() < 0.4) { const mod = this.pick(Object.keys(NAME_OF)); this.add(s, { mod, name: NAME_OF[mod] }); } if (rng() < 0.5) this.add(s); }
+    for (const s of this.list) { this.add(s, { agent: alone }); if (alone) continue; if (rng() < 0.4) { const mod = this.pick(Object.keys(NAME_OF)); this.add(s, { mod, name: NAME_OF[mod] }); } if (rng() < 0.5) this.add(s); }
   }
   pick(list) { return list[Math.floor(this.rng() * list.length)]; }
   add(s, { mod = null, name = null, props = null, agent = false } = {}) {
@@ -885,8 +885,8 @@ class World {
 }
 
 /** The title bar in a new world, `press` for a click on something in it and `rest` for a while in which nobody does anything. */
-async function titleBar(seed) {
-  const rng = mulberry32(seed), w = H.world = new World(rng), tick = () => new Promise(setImmediate);
+async function titleBar(seed, alone = false) {
+  const rng = mulberry32(seed), w = H.world = new World(rng, alone), tick = () => new Promise(setImmediate);
   Object.assign(H, { shared: {}, drew: [], scrolled: 0, platform: rng() < 0.5 ? "macos" : "windows", settings: { zoom: 1, workspace: { panels: [] } } });
   const cx = {
     notify() {}, stop_propagation() {}, focus_handle: () => ({ focus() {}, is_focused: () => false }),
@@ -926,8 +926,8 @@ test("TT18: whatever is clicked, however fast, a module is open once, the dock i
   t.after(() => { Date.now = now; });
   Date.now = () => H.world.now;
   const slots = Object.keys(MOD_OF), kinds = { editor: "files", git: "changes", sessions: "sessions", prompts: "prompts", scheduler: "scheduler", browser: "browser" };
-  for (let seed = 1; seed <= 80; seed++) {
-    const { rng, w, view, cx, draw, rest, press, tab, command } = await titleBar(seed), log = [];
+  for (let seed = 1; seed <= 100; seed++) {
+    const { rng, w, view, cx, draw, rest, press, tab, command } = await titleBar(seed, seed > 80), log = [];
     const said = (what) => `${what}. seed ${seed}: ${log.join(" ")}`;
     const work = new Map(); // the last tab of each space that is no module's
     const dock = () => { const d = H.shared["tabs-names.dock"]; return d && { open: d.open, active: d.active, width: d.width }; };

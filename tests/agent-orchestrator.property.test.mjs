@@ -630,7 +630,9 @@ test("AO12: a worktree gets one folder of its own beside the repository, in the 
   const rng = mulberry32(4212), odd = [..."ab/.-_ \\:*中#~^"];
   for (let i = 0; i < 2000; i++) {
     const win = rng() < 0.5, sep = win ? pick(rng, ["\\", "/"]) : "/", dirs = Array.from({ length: Math.floor(rng() * 3) }, () => pick(rng, ["work", "My Code", "中文", "a.b"]));
-    const parent = `${win ? "C:" : ""}${["", ...dirs].join(sep)}`, main = `${parent}${sep}app`, at = computeWorktreePath(main + (rng() < 0.2 ? sep : ""), word(rng, odd, 12)), said = `case ${i}: ${main} gives ${at}`;
+    const parent = `${win ? "C:" : ""}${["", ...dirs].join(sep)}`, main = `${parent}${sep}app`, given = [main + (rng() < 0.2 ? sep : ""), word(rng, odd, 12)];
+    assert.doesNotThrow(() => computeWorktreePath(...given), `case ${i}: ${given} has no place`);
+    const at = computeWorktreePath(...given), said = `case ${i}: ${main} gives ${at}`;
     const same = (p) => (win ? p.replaceAll("\\", "/") : p);
     assert.ok(same(at).startsWith(`${same(parent)}/app-wt-`), said);
     assert.match(same(at).slice(same(parent).length + 1), /^[A-Za-z0-9._-]+$/, said);
