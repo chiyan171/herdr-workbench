@@ -13,32 +13,11 @@ import {
   buildInPlaceReconnectCommand, canReconnectLiveTerminal, cleanSessionTitle,
   isLiveBackAtShell, isTerminalBusy, sessionItemKey,
 } from "./core.js";
-import { readRecords, withFileLock, writeJsonAtomic } from "./state-file.mjs";
+import { buildSafeEnv, sanitizeHcEnv } from "./hc-rpc.mjs";
+import { getSqlite, readRecords, withFileLock, writeJsonAtomic } from "./state-file.mjs";
 
 const execFileAsync = promisify(execFile);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-export const HC_CALLER_ENV_KEYS = ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"];
-
-export function sanitizeHcEnv(envObj) {
-  const out = { ...(envObj || {}) };
-  for (const k of HC_CALLER_ENV_KEYS) delete out[k];
-  return out;
-}
-
-function buildSafeEnv(homeDir = os.homedir(), baseEnv = process.env) {
-  const dirs = process.platform === "win32"
-    ? [
-      path.join(homeDir, "AppData", "Local", "Programs", "herdr-core"),
-      path.join(homeDir, "AppData", "Local", "Programs", "nodejs"),
-      path.join(homeDir, ".cargo", "bin"),
-      path.join(homeDir, ".local", "bin"),
-    ]
-    : ["/opt/homebrew/bin", "/usr/local/bin", `${homeDir}/.cargo/bin`, `${homeDir}/.local/bin`, "/usr/bin", "/bin"];
-  const extra = dirs.join(path.delimiter);
-  const cur = baseEnv?.PATH || baseEnv?.Path || "";
-  return sanitizeHcEnv({ ...baseEnv, PATH: cur ? `${cur}${path.delimiter}${extra}` : extra });
-}
 
 export async function reconnectLiveTerminal({
   address,
@@ -192,13 +171,6 @@ export async function reconnectLiveTerminal({
     };
   }
   return { ok: true, reconnected: true, code: "ok", reason: "", address: addr, command: cmd };
-}
-
-let sqliteMod = null;
-async function getSqlite() {
-  if (sqliteMod !== null) return sqliteMod;
-  try { sqliteMod = await import("node:sqlite"); } catch { sqliteMod = false; }
-  return sqliteMod;
 }
 
 function readJson(file, fallback) {

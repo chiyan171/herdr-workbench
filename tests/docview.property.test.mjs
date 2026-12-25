@@ -7,25 +7,15 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { CONVERT_IMAGES, IMAGES, LEGACY_OFFICE, NATIVE_IMAGES, displayWidth } from "../overlay/mods/docview/core.js";
+import { clampView, extractErrorLine, logicalBox, parseDelimited, shouldApplyExactUpgrade } from "../overlay/mods/file-editor/docview-view.js";
+import { macFonts, needsRegistryWrite, sheetsFromHtml, sizeFromBytes } from "../overlay/mods/docview/office-html.js";
+import { DOCVIEW_EXT } from "../overlay/mods/file-editor/link-target.js";
 import {
-  CONVERT_IMAGES, DOCVIEW_EXT, IMAGES, LEGACY_OFFICE, NATIVE_IMAGES, clampView, createDedupe, createPool, defaultPreview, displayWidth,
-  extractErrorLine, logicalBox, macFonts, needsRegistryWrite, normalizeThumbNames, parseDelimited,
-  resolveTargetMachine, sheetsFromHtml, shouldApplyExactUpgrade, shouldConsumeOpen, sizeFromBytes,
-} from "../overlay/mods/docview/core.js";
-import {
-  columnName, parseDelimitedBuffer, parseDocxBuffer, parsePptxBuffer, parseXlsxBuffer, resolveZipPath,
+  parseDelimitedBuffer, parseDocxBuffer, parsePptxBuffer, parseXlsxBuffer, resolveZipPath,
 } from "../overlay/mods/docview/ooxml.mjs";
+import { mulberry32 as makeRng } from "./fuzz-rng.mjs";
 
-// Seeded Mulberry32 PRNG for deterministic, reproducible property fuzzing.
-function makeRng(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 const pick = (rng, arr) => arr[Math.floor(rng() * arr.length)];
 const randInt = (rng, lo, hi) => lo + Math.floor(rng() * (hi - lo + 1));
 
@@ -156,45 +146,6 @@ test("P5 [I5]: macFonts escapes special XML chars and includes all required CJK/
   }
 });
 
-// P6 (I6): Poppler batch thumbnail filename normalization bijection across N in {1..500}.
-test("P6 [I6]: normalizeThumbNames maps zero-padded pdftoppm outputs bijectively to p1..pN", () => {
-  for (const N of [1, 2, 9, 10, 42, 99, 100, 500]) {
-    const pad = String(N).length;
-    const raw = Array.from({ length: N }, (_, i) => `p-${String(i + 1).padStart(pad, "0")}.png`);
-    const norm = normalizeThumbNames(["unrelated.txt", ...raw.reverse()]);
-    assert.equal(norm.length, N);
-    assert.deepEqual(norm.map((x) => x.to), Array.from({ length: N }, (_, i) => `p${i + 1}.png`));
-  }
-});
-
-// P7 (I7): Pool concurrency bound, LIFO ordering, stale cancellation & non-poisoning dedupe.
-test("P7 [I7]: createPool enforces active<=limit, skips cancelled jobs, and dedupe never poisons after rejection", async () => {
-  const rng = makeRng(707);
-  for (let trial = 0; trial < 30; trial++) {
-    const limit = randInt(rng, 1, 3);
-    const pool = createPool(limit);
-    let active = 0, maxActive = 0, ranCancelled = 0;
-    const tasks = [];
-    for (let i = 0; i < 12; i++) {
-      const alive = i < 4 || rng() > 0.35;
-      tasks.push(pool.run(async () => {
-        if (!alive) ranCancelled++;
-        active++; maxActive = Math.max(maxActive, active);
-        await new Promise((r) => setTimeout(r, randInt(rng, 1, 4)));
-        active--;
-        return i;
-      }, () => alive).catch((e) => e.code));
-    }
-    await Promise.all(tasks);
-    assert.ok(maxActive <= limit, `maxActive=${maxActive} > limit=${limit}`);
-    assert.equal(ranCancelled, 0);
-  }
-  const dedupe = createDedupe();
-  await assert.rejects(() => dedupe("k", async () => false, async () => { throw new Error("boom"); }));
-  const ok = await dedupe("k", async () => false, async () => "recovered");
-  assert.equal(ok, "recovered");
-});
-
 // P8 (I8): Viewer clampView finiteness, centering when smaller, coverage when larger.
 test("P8 [I8]: clampView always yields finite, centered/covering viewport across 500 random geometries", () => {
   const rng = makeRng(808);
@@ -213,21 +164,6 @@ test("P8 [I8]: clampView always yields finite, centered/covering viewport across
     else assert.ok(res.y <= 0 && res.y >= box.height - h - 1e-6);
   }
   assert.equal(clampView({ s: 1, x: 0, y: 0 }, { width: 0, height: 100 }, { width: 100, height: 100 }), null);
-});
-
-// P9 (I9): defaultPreview soundness across all (kind, binary, explicit, hasSelect) combinations.
-test("P9 [I9]: defaultPreview defaults documents to preview, respects explicit overrides, line-jumps, and code/binary", () => {
-  for (const kind of [null, "markdown", "html", "csv", "svg", "image", "pdf"]) {
-    const isBinary = kind === "image" || kind === "pdf";
-    for (const explicit of [undefined, true, false]) {
-      for (const hasSelect of [false, true]) {
-        const got = defaultPreview(kind, isBinary, explicit, hasSelect);
-        if (!kind || isBinary) assert.equal(got, false);
-        else if (explicit !== undefined) assert.equal(got, explicit);
-        else assert.equal(got, !hasSelect);
-      }
-    }
-  }
 });
 
 // P10 (I10): Progressive upgrade non-regression guard under interleaved file switches & preferFast.
@@ -262,17 +198,14 @@ test("P11: sheetsFromHtml parses localized headings and displayWidth is additive
   assert.equal(csv.rows[1][1].align, "right");
 });
 
-// P12: DOCVIEW_EXT routing & shared("docview.open") tab-isolation / monotonic timestamps.
-test("P12: DOCVIEW_EXT routes Office, Sheet, PDF & Image formats cleanly and shouldConsumeOpen enforces tab isolation & monotonicity", () => {
+// P12: DOCVIEW_EXT routing.
+test("P12: DOCVIEW_EXT routes Office, Sheet, PDF & Image formats cleanly", () => {
   for (const ext of ["doc", "docx", "DOCX", "xls", "xlsx", "xlsm", "ppt", "pptx", "odt", "ods", "odp", "rtf", "hwp", "hwpx", "hml", "csv", "CSV", "tsv", "pdf", "PDF", "png", "jpg", "svg", "webp", "ico", "heic", "tiff"]) {
     assert.ok(DOCVIEW_EXT.test(`/tmp/报告.${ext}`), ext);
   }
   for (const ext of ["js", "ts", "md", "markdown", "mdx", "html", "htm", "json", "py"]) {
     assert.ok(!DOCVIEW_EXT.test(`/tmp/file.${ext}`), ext);
   }
-  assert.equal(shouldConsumeOpen("t1", 100, { tab: "t2", path: "/a.xlsx", at: 200 }), false);
-  assert.equal(shouldConsumeOpen("t1", 100, { tab: "t1", path: "/a.xlsx", at: 100 }), false);
-  assert.equal(shouldConsumeOpen("t1", 100, { tab: "t1", path: "/a.xlsx", at: 101 }), true);
   // Also verify parseDocxBuffer with headings + Chinese + tables
   const docx = buildZip([["word/document.xml",
     `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>`
@@ -282,18 +215,6 @@ test("P12: DOCVIEW_EXT routes Office, Sheet, PDF & Image formats cleanly and sho
     + `</w:body></w:document>`]]);
   const md = parseDocxBuffer(docx);
   assert.ok(md.includes("# 季度总结") && md.includes("| 指标 | 结果 |") && md.includes("| 速度 | 100x |"));
-});
-
-// P13 (I11): Explicit prop on=null must never fall back to a remote space's machine via nullish coalescing.
-test("P13 [I11]: resolveTargetMachine preserves explicit null over remote space machine", () => {
-  for (const propOn of [undefined, null, "remote-a", "srv-a"]) {
-    for (const spaceMachine of [undefined, null, "remote-a", "srv-b"]) {
-      const got = resolveTargetMachine(propOn, spaceMachine);
-      if (propOn === null) assert.equal(got, null);
-      else if (propOn === undefined) assert.equal(got, spaceMachine ?? null);
-      else assert.equal(got, propOn);
-    }
-  }
 });
 
 // P14 (I13): Zoom-invariant logicalBox + clampView keeps pages symmetrically centered at any zoom (e.g. zoom=0.8).

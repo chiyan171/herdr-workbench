@@ -5,7 +5,7 @@
 //   { select }                  only move the selection
 // main.js applies an edit as one change, so one undo takes it back.
 
-import { scanLinks, autolinkMarkdown } from "./link-router.js";
+import { scanLinks, autolinkMarkdown } from "./link-scan.js";
 
 const WORD = /[\p{L}\p{N}_]/u;
 

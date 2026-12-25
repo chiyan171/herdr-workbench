@@ -12,7 +12,8 @@ import {
 } from "herdr";
 import { readFile, unlink } from "fs/promises";
 import { normalizeTargetUrl } from "./annotator-core.js";
-import { daemonBaseUrl, daemonFetch, findNodeBin, isWinPlatform } from "./platform-runtime.js";
+import { daemonBaseUrl, daemonFetch } from "./daemon-fetch.js";
+import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
 import { scrollLane } from "./scroll-lane.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
@@ -27,22 +28,6 @@ const stateFile = () => `${dataRoot()}/daemon.json`;
 const daemonScript = () => `${appHome()}/mods/browser-annotator/annotator-daemon.mjs`;
 
 const findNode = () => findNodeBin({ exec, home: home(), appHome: appHome(), platform: app()?.platform });
-
-function fetchWithTimeout(url, init = {}, ms = 5000, sleepFn = null) {
-  const opts = {};
-  if (init?.method) opts.method = String(init.method);
-  if (init?.headers && typeof init.headers === "object") {
-    const h = {};
-    for (const [k, v] of Object.entries(init.headers)) if (v !== undefined && v !== null) h[String(k)] = String(v);
-    opts.headers = h;
-  }
-  if (init?.body !== undefined) opts.body = init.body;
-  const req = fetch(url, opts);
-  const sleeper = typeof sleepFn === "function" ? sleepFn : sleepFn?.sleep?.bind(sleepFn);
-  if (!sleeper || !(ms > 0)) return req;
-  req.catch(() => {});
-  return Promise.race([req, sleeper(ms).then(() => { throw new Error(`fetch timeout (${ms}ms)`); })]);
-}
 
 const annRpcOpts = (sleepFn, timeoutMs) => ({ timeoutMs, sleepFn, exec, home: home(), appHome: appHome(), platform: app()?.platform });
 async function readLiveDaemon(sleepFn = null) {

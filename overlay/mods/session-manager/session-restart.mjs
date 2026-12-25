@@ -12,21 +12,17 @@
 //
 // Usage: node session-restart.mjs <lockFilePath> <action> <payloadFilePath>
 
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import {
   isConfirmedShell,
   isLiveBackAtShell,
 } from "./core.js";
-import { createFastHcRunner } from "./hc-rpc.mjs";
+import { buildSafeEnv, createFastHcRunner, sanitizeHcEnv } from "./hc-rpc.mjs";
 import {
-  HC_CALLER_ENV_KEYS,
   readJsonSafe,
-  sanitizeHcEnv,
   terminateAgentTerminal,
   writeJsonAtomic,
 } from "./session-suspend.mjs";
@@ -46,32 +42,7 @@ import {
   verifyRestartedSession,
 } from "./restart-core.js";
 
-const execFileAsync = promisify(execFile);
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
-const HC_STRIP_KEYS = ["HC_TERMINAL_ID", "HC_SCOPE", "HC_TERMINAL_SOCKET"];
-
-function buildSafeEnv(homeDir = os.homedir(), baseEnv = process.env) {
-  const dirs = process.platform === "win32"
-    ? [
-      path.join(homeDir, "AppData", "Local", "Programs", "herdr-core"),
-      path.join(homeDir, "AppData", "Local", "Programs", "nodejs"),
-      path.join(homeDir, ".cargo", "bin"),
-      path.join(homeDir, ".local", "bin"),
-    ]
-    : [
-      "/opt/homebrew/bin",
-      "/usr/local/bin",
-      `${homeDir}/.cargo/bin`,
-      `${homeDir}/.local/bin`,
-      "/usr/bin",
-      "/bin",
-    ];
-  const extra = dirs.join(path.delimiter);
-  const cur = baseEnv?.PATH || baseEnv?.Path || "";
-  const cleaned = sanitizeHcEnv({ ...baseEnv, PATH: cur ? `${cur}${path.delimiter}${extra}` : extra });
-  for (const k of [...HC_CALLER_ENV_KEYS, ...HC_STRIP_KEYS]) delete cleaned[k];
-  return cleaned;
-}
 
 function resolveBin(bin, mockBinDir = process.env.HERDR_RESTART_MOCK_BIN_DIR || "") {
   if (!mockBinDir) return bin;

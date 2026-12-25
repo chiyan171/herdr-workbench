@@ -14,10 +14,8 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { openXlsxWorkbook, parseDelimitedBuffer, parseDocxBuffer, parsePptxBuffer } from "./ooxml.mjs";
-import {
-  CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS,
-  MAC_FONTS_TAG, macFonts, needsRegistryWrite, sheetsFromHtml, sizeFromBytes,
-} from "./core.js";
+import { CONVERT_IMAGES, DELIMITED, FAST_DOCS, FAST_SHEETS, IMAGES, LEGACY_OFFICE, LEGACY_SHEETS } from "./core.js";
+import { MAC_FONTS_TAG, macFonts, needsRegistryWrite, sheetsFromHtml, sizeFromBytes } from "./office-html.js";
 
 const execFileAsync = promisify(execFile);
 const rawArgs = process.argv.slice(2);
@@ -38,7 +36,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cacheDir = path.join(dataRoot, "cache");
 const thumbsDir = path.join(dataRoot, "thumbs");
 const loDir = path.join(dataRoot, "libreoffice");
-const loProfile = path.join(loDir, "profile");
 const loFonts = path.join(loDir, "fonts.conf");
 const nativeBin = path.join(dataRoot, "herdr-docrender");
 const nativeSrc = path.join(__dirname, "native", "herdr-docrender.swift");

@@ -19,16 +19,16 @@
 // keys and passes nothing on, so they come as commands; Enter is the field's own `submit`.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { appHome, spaces, panes, focused, exec, theme, props, closeOverlay, run, shared, setShared, nextCommand, checking, window as app } from "herdr";
+import { spaces, panes, focused, exec, theme, props, closeOverlay, run, shared, setShared, nextCommand, checking, window as app } from "herdr";
 import * as match from "./match.js";
 import * as ops from "./ops.js";
 import * as fieldKeys from "./fieldkeys.js";
-import { openExternalTarget, pathBase } from "./platform-runtime.js";
+import { openExternalTarget } from "./open-external.js";
+import { pathBase } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";
 
 // The mod that shows a file, one pane a tab, and what it reads in shared state (its header).
 const EDITOR = "file-editor";
-const DOCVIEW = "docview";
 const PENDING_WORKSPACE_MS = 1500;
 function openInFilesWorkspace({ path, on = null, select = null, forceEditor = false }) {
   const sp = spaces().find((s) => s.active);
@@ -114,7 +114,7 @@ export default class GoToFile extends View {
     const pane = f?.pane ? here.find((p) => p.pane === f.pane) : null;
     // A terminal block of the layout is no pane: its machine is in its address.
     const on = (f && f.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine) ?? null;
-    const shown = tab ? (shared(`${EDITOR}.shown`)?.[tab] ?? shared(`${DOCVIEW}.shown`)?.[tab]) : null;
+    const shown = tab ? shared(`${EDITOR}.shown`)?.[tab] : null;
     const file = shown?.path && (shown.on ?? null) === on ? shown.path : null;
     let cwd = pane?.mod ? null : pane?.cwd || f?.cwd || null;
     if (pane?.mod) {

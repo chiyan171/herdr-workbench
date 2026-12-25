@@ -18,7 +18,6 @@ export const USABLE_DAY_MS = (24 - DAY_START_HOUR) * HOUR_MS;
 const PACE_MAX_DAYS = 10;
 // At or over this projected reading the pace is tight.
 export const PACE_TIGHT_AT = 85;
-export const PACE_SEGMENTS = 5;
 
 // The burst: the rate of the last stretch, shown only when it empties the limit soon.
 export const BURN_KEEP_MS = 90 * 60_000;

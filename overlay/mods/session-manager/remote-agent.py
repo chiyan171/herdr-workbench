@@ -138,14 +138,6 @@ def decode_file_uri(uri):
     return s
 
 
-def read_json(path_str, fallback):
-    try:
-        with open(path_str, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return fallback
-
-
 RECORD_LISTS = ("titles", "archived", "deleted", "pinned", "deletedMeta")
 
 
