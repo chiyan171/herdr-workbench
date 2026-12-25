@@ -301,3 +301,49 @@ test("TS36: a folder that the turn made into a link comes back, whatever lies wh
   f.put("f/mine", "mine\n"); f.put("g/mine.log", "mine\n");
   assert.deepEqual((await plan(f, v.id)).blocked, ["f", "g"].map((name) => ({ path: name, why: "那里现在是文件夹，里面有别的文件" })));
 });
+
+test("TS37: a computer that slept in the middle of a taking back, and wakes when another one has gone on, takes nothing with it", { ...posix, timeout: 300000 }, async () => {
+  // It stops right before or after its N-th file is taken away or put in its place. When it wakes, five minutes have gone.
+  const sleep = load('import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const { writeFileSync } = fs; let n = 0; const stop = () => { if (++n !== Number(process.env.AT)) return; writeFileSync(process.env.FLAG, ""); process.kill(process.pid, "SIGSTOP"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30); const now = Date.now; Date.now = () => now() + 300000; }; for (const f of ["renameSync", "linkSync"]) { const real = fs[f]; fs[f] = (a, b) => { const ours = Buffer.isBuffer(a) || Buffer.isBuffer(b); if (ours) stop(); const is = real(a, b); if (ours) stop(); return is; }; } syncBuiltinESMExports();');
+  let at = 0, done = false;
+  while (!done) {
+    const r = repo({ "a": "a\n", "b": "b\n", "gone": "g\n" }), t = await turn(r, () => { r.put("a", "MY-A\n"); r.put("b", "MY-B\n"); r.put("new", "MY-NEW\n"); fs.rmSync(r.at("gone")); });
+    const p = await plan(r, t.id), flag = path.join(tmp, `slept-${++at}`), lock = path.join(r.store(), "busy");
+    let child;
+    const first = tell("back", { root: r.root, id: t.id, agents: [], sure: p.sure }, { load: [sleep], more: { AT: String(at), FLAG: flag }, child: (c) => { child = c; } }).then((d) => { done = !fs.existsSync(flag); return d; });
+    while (!done && !fs.existsSync(flag)) await new Promise((go) => setTimeout(go, 5));
+    if (done) break;
+    fs.utimesSync(lock, Date.now() / 1000 - 300, Date.now() / 1000 - 300);
+    await ask("list", { cwd: r.root }, { load: [computer("other")] });
+    child.kill("SIGCONT");
+    await first;
+    const rows = await offered(r), there = Object.keys(files(r)).map(r.text).join("");
+    const has = (text) => there.includes(text) || rows.some((row) => { try { return run(r.root, [`--git-dir=${r.store()}`, "grep", "-h", text, row.start]); } catch { return false; } });
+    assert.deepEqual(["MY-A", "MY-B", "MY-NEW"].filter((text) => !has(text)), [], `step ${at}`);
+  }
+  assert.ok(at > 10, `it slept at ${at - 1} steps`);
+});
+
+// Killed right after the N-th file was taken away.
+const killAfter = load('import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const { renameSync } = fs; let n = 0; fs.renameSync = (a, b) => { renameSync(a, b); if (/\\/back\\/[^/]+\\/old\\//.test(b) && ++n === Number(process.env.AT)) process.kill(process.pid, "SIGKILL"); }; syncBuiltinESMExports();');
+const killed = async (r, id, at) => { const p = await plan(r, id); assert.match((await tell("back", { root: r.root, id, agents: [], sure: p.sure }, { load: [killAfter], more: { AT: String(at) } })).error, /^$/); };
+
+test("TS38: the cleaning that nobody sees puts a file back that a killed taking back holds, and never deletes it", posix, async () => {
+  const r = repo({ "a": "a\n", "novel.txt": "one\n" }), t = await turn(r, () => r.put("novel.txt", "one\nMY EVENING\n"));
+  await killed(r, t.id, 1);
+  assert.equal(r.text("novel.txt"), null);
+  for (const ms of [7 * DAY + 60000, 8 * DAY + 120000]) await ask("trim", { root: r.root, store: r.store(), base: r.root }, { load: [ahead(ms)] });
+  assert.equal(r.text("novel.txt"), "one\nMY EVENING\n");
+});
+
+test("TS39: a file that Git cannot read does not keep the others from coming back after a kill, nor stop the next taking back", posix, async () => {
+  const wide = (text) => Buffer.from(`\ufeff${text}`, "utf16le"), r = repo({ ".gitattributes": "*.txt working-tree-encoding=UTF-16LE-BOM text\n", "z": "z\n" });
+  fs.writeFileSync(r.at("a.txt"), wide("one\n")); r.git("add", "-A"); r.git("commit", "-qm", "x");
+  const t = await turn(r, () => { fs.writeFileSync(r.at("a.txt"), wide("one\nagent\n")); r.put("z", "MINE\n"); }), open = fs.openSync(r.at("a.txt"), "a");
+  await killed(r, t.id, 2);
+  fs.writeSync(open, Buffer.from([0x41])); fs.closeSync(open); // half a letter
+  const rows = await kept(r);
+  assert.deepEqual([r.text("z"), rows.map((x) => x.stuck ?? null), rows[0].late], ["MINE\n", [null, null], true]);
+  await takeBack(r, t.id);
+  assert.equal(r.text("z"), "z\n");
+});

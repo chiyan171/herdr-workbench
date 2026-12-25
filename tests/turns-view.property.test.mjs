@@ -474,3 +474,19 @@ test("TV12: a clock that was ahead does not keep old turns, and a turn that bega
   assert.match(Object.values(W.shared["git-diff.turns"].trouble)[0].error, /上一轮还没有记录完/);
   assert.deepEqual(limits, { start: 20000, end: 190000 }, "a little more than turns.mjs gives itself, which then says why");
 });
+
+test("TV13: when the line drops during a taking back, or right after it, the page says so and shows no list from before", posix, async () => {
+  const cut = (...commands) => async (...a) => { const c = a[1].at(-2); if (c === "back") { const done = await real(...a); if (!commands.includes(c)) return done; } if (commands.includes(c)) throw new Error("connection closed"); return real(...a); };
+  for (const [gone, said] of [[["back", "list"], /撤回中途断了.*列表也没有读到/], [["list"], /已撤回 1 个文件。.*没有读到每轮改动/]]) {
+    reset();
+    const r = repo({ "a.txt": "a\n" }), watch = new TurnWatch();
+    await turn(watch, r, () => r.put("a.txt", "agent\n"));
+    const list = await mount({ overlay: "o", turns: { root: r.root, on: null, tab: "tab" } });
+    await click(list, /^back-/);
+    W.exec = cut(...gone);
+    await click(list, "turn-yes");
+    assert.equal(r.text("a.txt"), "a\n");
+    assert.match(says(list), said);
+    assert.ok(!every(list.render(cx)).some((n) => /^back-/.test(n.id ?? "")), "no button for what may be done already");
+  }
+});

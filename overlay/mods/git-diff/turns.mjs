@@ -104,7 +104,7 @@ const same = (a, b) => Boolean(a && b) && a.ino === b.ino && a.dev === b.dev;
 function openStore(repo) {
   for (const dir of ["", "objects", "objects/info", "refs", "refs/turns", "back"]) {
     const full = path.join(repo.store, dir);
-    if (!stat(full)?.isDirectory()) remove(full); // a link leads to files that are not ours
+    if (stat(full) && !stat(full).isDirectory()) remove(full); // a link leads to files that are not ours. What cannot be looked at now stays
     fs.mkdirSync(full, { recursive: true, mode: 0o700 });
     for (const e of fs.readdirSync(full, { withFileTypes: true })) {
       // A Git that was killed leaves its lock, or half a file, which would stop every later one. Nothing here takes a minute.
@@ -429,8 +429,9 @@ async function sizesAt(repo, id) {
 async function trim(repo) {
   const at = Date.now(), file = path.join(repo.store, "old");
   if (command !== "trim" && stat(file) && Math.abs(age(file)) < HOUR) return { next: at + HOUR }; // it reads every folder of every turn
-  const was = parsed(text(file)) ?? {}, all = await records(repo), old = Object.fromEntries(all.filter(tooOld).map((r) => [r.id, Math.min(was[r.id] ?? at, at)]));
-  const kept = all.filter((r, i) => i < KEEP && !(at - old[r.id] >= DAY)), ids = new Set(kept.map((r) => r.id));
+  const was = parsed(text(file)) ?? {}, all = await (repo.root ? mend(repo) : records(repo)), old = Object.fromEntries(all.filter(tooOld).map((r) => [r.id, Math.min(was[r.id] ?? at, at)]));
+  // A taking back that is not finished can hold the only copy of a file, for as long as there is a place to put it back.
+  const kept = all.filter((r, i) => (r.begun && repo.root) || (i < KEEP && !(at - old[r.id] >= DAY))), ids = new Set(kept.map((r) => r.id));
   fs.writeFileSync(file, JSON.stringify(old));
   if (kept.length < all.length) await own(repo, ["update-ref", "--stdin"], { input: all.filter((r) => !ids.has(r.id)).map((r) => `delete ${ref(r.id)}\n`).join("") });
   const used = [path.basename(repo.desk), ...[...ids].map((id) => `at-${id}`)], loose = inside(repo.store).filter((name) => /^(desk|at)-/.test(name) && !used.includes(name)).map((name) => path.join(repo.store, name));
@@ -713,7 +714,7 @@ async function back(o) {
     }
     const { why, empty } = write(w, ready, dir);
     until = Math.max(until, Date.now() + 10000);
-    const done = await settle(repo, id, made, why).catch(() => null) ?? { left: [...w.rest, ...named([...why])], late: [] };
+    const done = (text(lockOf(repo)) === MINE ? await settle(repo, id, made, why).catch(() => null) : null) ?? { left: [...w.rest, ...named([...why])], late: [] };
     return { id, files: files.length + w.rest.length - done.left.length, left: done.left, late: done.late, empty, beside: files.filter((f) => f.from && !f.old && !why.has(f.name)).map((f) => show(f.name)) };
   } finally { if (repo && text(lockOf(repo)) === MINE) remove(lockOf(repo)); }
 }
@@ -743,8 +744,8 @@ function idOf(repo, full) {
 // The file `from` also at `to`, where nothing may be. It is the same file, not a copy, where the disk can do that.
 function clone(from, to) {
   if (stat(from).isSymbolicLink()) return fs.symlinkSync(fs.readlinkSync(from, "buffer"), to);
-  try { return fs.linkSync(from, to); } catch (e) { if (["EEXIST", "ENOSPC", "EDQUOT"].includes(e.code)) throw e; }
-  try { fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL); } catch (e) { if (e.code !== "EEXIST") remove(to); throw e; } // what was written so far
+  try { return fs.linkSync(from, to); } catch (e) { if (["EEXIST", "ENOENT", "ENOSPC", "EDQUOT"].includes(e.code)) throw e; }
+  try { fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL); } catch (e) { if (!["EEXIST", "ENOENT", "EACCES", "EPERM"].includes(e.code)) remove(to); throw e; } // what was written so far, never a file that was there
 }
 function place(from, to) {
   const link = (full) => (stat(full)?.isSymbolicLink() ? fs.readlinkSync(full, "latin1") : null);
@@ -784,12 +785,15 @@ function write({ repo, files, turn, first, last }, { marks }, dir) {
   for (const f of [...goes.filter(blocks), ...files.filter((f) => f.next), ...goes.filter((f) => !blocks(f))]) {
     const old = path.join(dir, "old", key(f.name));
     let name, away = false;
+    // This program stood still for so long, in a computer that slept, that another one went on here.
+    const held = () => { if (text(lockOf(repo)) !== MINE) throw new Error(BUSY); };
     const check = (full) => { const { id, sign: seen } = marks.get(f.name); if (sign(stat(full)) !== seen && idOf(repo, full) !== id) throw new Error("刚刚又改过"); };
     try {
       if (Date.now() > until) throw new Error("时间不够了");
+      held();
       if (!f.next && lacks && !blocks(f)) throw new Error("要找回的文件还没有都找回，先留着");
       name = enter(repo, f.name, f.next && dirs);
-      if (f.old) { check(name); rename(name, old); away = true; check(old); }
+      if (f.old) { check(name); rename(name, old); away = true; check(old); held(); }
       if (f.next) {
         if (stat(name)?.isDirectory()) hollow(name);
         place(path.join(dir, "new", key(f.name)), name);
@@ -807,6 +811,7 @@ function write({ repo, files, turn, first, last }, { marks }, dir) {
 
 // The file `old` goes back to where it was. That place can be taken by now: then beside it. If that fails too it stays, and is in the record.
 function putBack(repo, name, old) {
+  if (!stat(old)) return ""; // someone has put it back already
   for (const more of ["", ".herdr"]) try {
     const to = enter(repo, name + more);
     try { place(old, to); } catch (e) { if (stat(to)) throw e; rename(old, to); } // a full disk has no room for a link
@@ -837,7 +842,12 @@ async function mend(repo) {
   let all = await records(repo);
   const stuck = new Map(), late = (r) => { const old = path.join(shop(repo, r.id), "old"); return inside(old).length > 0 && r.marks.some(([name, , seen]) => { const st = stat(path.join(old, key(name))); return st && sign(st) !== seen; }); };
   const todo = atIt(repo) ? [] : all.filter((r) => r.kind === "back" && (r.begun || late(r)));
-  for (const r of todo) await settle(repo, r.id).catch((e) => stuck.set(r.id, `${r.begun ? "中途停下了，不知道做了哪些" : "以后收起来的文件又被写过，没能记下"}：${reason(e)}`));
+  // Two that finish one at once would take the file from each other.
+  const mine = todo.some((r) => r.begun) && text(lockOf(repo)) !== MINE;
+  if (mine) try { lock(repo); } catch { return all; }
+  try {
+    for (const r of todo) await settle(repo, r.id).catch((e) => stuck.set(r.id, `${r.begun ? "中途停下了，不知道做了哪些" : "以后收起来的文件又被写过，没能记下"}：${reason(e)}`));
+  } finally { if (mine && text(lockOf(repo)) === MINE) remove(lockOf(repo)); }
   if (todo.length) all = await records(repo);
   return all.map((r) => (stuck.has(r.id) ? { ...r, stuck: stuck.get(r.id) } : r));
 }
@@ -850,21 +860,27 @@ async function settle(repo, id, made, why = new Map()) {
   if (tip?.meta.kind !== "back") return null;
   const first = await read(repo, tip.parent), dir = shop(repo, id), { begun: open, skip = [], ...meta } = tip.meta, marks = new Map(meta.marks.map(([name, ...mark]) => [name, mark])), from = [], to = [], left = [...skip], late = [];
   const placed = (name, next) => { try { const at = enter(repo, name), is = stat(at), to = stat(next); return same(is, to) || (is.mode === to.mode && idOf(repo, at) === idOf(repo, next)); } catch { return false; } };
-  for (const f of await changes(repo, first.tree, tip.tree)) {
+  const all = await changes(repo, first.tree, tip.tree), undone = new Set();
+  // What hangs between goes back before anything is read: that can fail.
+  for (const f of open ? all : []) {
     const old = path.join(dir, "old", key(f.name)), next = path.join(dir, "new", key(f.name));
-    let did = true, had = [f.name, f.mode, f.old];
-    if (open) {
-      if (stat(old) && !stat(old).isFile() && !stat(old).isSymbolicLink()) putBack(repo, f.name, old); // a folder came in its place, right before a kill
-      const waits = Boolean(stat(next)) && !placed(f.name, next);
-      if (waits && stat(old)) putBack(repo, f.name, old); // it stopped between the two
-      did = !waits && (!f.old || Boolean(stat(old)));
-      if (!did) left.push({ path: show(f.name), why: why.get(f.name) ?? "中途停下了" });
-    }
+    if (stat(old) && !stat(old).isFile() && !stat(old).isSymbolicLink()) putBack(repo, f.name, old); // a folder came in its place, right before a kill
+    const waits = Boolean(stat(next)) && !placed(f.name, next);
+    if (waits && stat(old)) putBack(repo, f.name, old); // it stopped between the two
+    if (!waits && (!f.old || stat(old))) continue;
+    undone.add(f.name);
+    left.push({ path: show(f.name), why: why.get(f.name) ?? "中途停下了" });
+  }
+  for (const f of all) {
+    const old = path.join(dir, "old", key(f.name)), did = !undone.has(f.name);
+    let had = [f.name, f.mode, f.old];
     // What it holds is read once more by Git: what is written in between counts the next time.
     const st = stat(old), [id, seen] = marks.get(f.name) ?? [], is = st && sign(st) !== seen ? idOf(repo, old) : id;
     if (is !== id) {
-      const link = st.isSymbolicLink(), args = link ? ["--no-filters", "--stdin"] : [`--path=${show(f.name)}`, "--", old];
-      const { out } = await git([...noHook(repo), "hash-object", "-w", ...args], { cwd: repo.root, more: { GIT_OBJECT_DIRECTORY: path.join(repo.store, "objects") }, input: link ? fs.readlinkSync(old, "latin1") : "" });
+      const link = st.isSymbolicLink(), raw = link ? ["--stdin"] : ["--", old];
+      const write = (...how) => git([...noHook(repo), "hash-object", "-w", ...how, ...raw], { cwd: repo.root, more: { GIT_OBJECT_DIRECTORY: path.join(repo.store, "objects") }, input: link ? fs.readlinkSync(old, "latin1") : "" });
+      // Its filter can fail, on half a letter or without its program: then as it is.
+      const { out } = await (link ? write("--no-filters") : write(`--path=${show(f.name)}`).catch(() => write("--no-filters")));
       had = [f.name, link ? "120000" : f.mode.startsWith("100") ? f.mode : "100644", out.trim()];
       marks.set(f.name, [is, sign(st)]);
       late.push(show(f.name));
