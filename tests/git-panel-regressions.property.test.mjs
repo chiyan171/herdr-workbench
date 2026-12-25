@@ -796,7 +796,8 @@ test("GIT-5: files are listed by name whatever their case, folders first", () =>
   assert.deepEqual(flattenChangeTree(buildChangeTree([{ path: "in/sub/", mark: "U" }])).map((x) => [x.type, x.name, x.depth]), [["dir", "in", 0], ["file", "sub", 1]]);
 });
 
-test("GIT-8: every item of the Git menus does something, and a new worktree space opens its dialog", async () => {
+test("GIT-8: every item of the Git menus does something, and a new worktree space opens its dialog", async (t) => {
+  t.after(() => { W.props = {}; }); // or the panel of every later test is a menu
   const { default: Menu } = await import("../overlay/mods/git-panel/menu.js");
   const sha = "a".repeat(40), at = { root: "/r", on: "box", branch: "main", head: sha, remotes: ["origin", "up"], hub: "https://github.com/o/r" };
   const run = { url: "https://github.com/o/r/actions/runs/1", state: "fail", name: "ci", id: 1 };
