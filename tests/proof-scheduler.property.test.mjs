@@ -25,7 +25,7 @@ const STUBS = {
   globals: `${W} const R = globalThis.Date, P = globalThis.process;
     export class Date extends R { constructor(...a) { if (a.length) super(...a); else super(W().now); } static now() { return W().now; } }
     export const setTimeout = (fn, ms, ...a) => W().timer(fn, ms, a), clearTimeout = (t) => { if (t) t.off = true; }, setImmediate = (fn) => W().timer(fn, 0, []), setInterval = () => ({ unref() {} }), clearInterval = () => {};
-    export const process = { ...P, env: {}, argv: ["node", "test"], execPath: "/node", platform: "linux", pid: 7, on() {}, exit() {}, kill: (pid, sig) => W().kill(pid, sig) };`,
+    export const process = { __proto__: P, env: {}, argv: ["node", "test"], execPath: "/node", platform: "linux", get pid() { return W().me; }, on() {}, exit() { W().quit.push(W().me); }, kill: (pid, sig) => W().kill(pid, sig) };`,
 };
 const daemon = (change = []) => load("overlay/mods/scheduler/scheduler-daemon.mjs", { stubs: STUBS, globals: "Date, setTimeout, clearTimeout, setImmediate, setInterval, clearInterval, process",
   change: [["const running = new Map();", "const running = globalThis.__proof.W.running = new Map();"], ["const held = new Set();", "const held = globalThis.__proof.W.held = new Set();"], ...change] });
@@ -36,7 +36,7 @@ const two = (n) => String(n).padStart(2, "0"), local = (ms) => { const d = new R
 
 class World {
   constructor(module, job) {
-    Object.assign(this, { module, now: START, files: new Map(), timers: [], procs: new Map(), pid: 1000, full: false, log: [], starts: 0, manual: false });
+    Object.assign(this, { module, me: 7, quit: [], now: START, files: new Map(), timers: [], procs: new Map(), pid: 1000, full: false, log: [], starts: 0, manual: false });
     this.files.set("/d/s/jobs.json", JSON.stringify({ v: 1, jobs: [{ ...JOB, ...job }] }));
     this.once = job.schedule?.mode === "once" ? Math.floor(new RealDate(job.schedule.at.replace(" ", "T")).getTime() / MIN) : 0;
   }
@@ -45,10 +45,10 @@ class World {
     await calm();
     for (let t; (t = this.timers.find((x) => x.at <= this.now && !x.off));) { this.timers.splice(this.timers.indexOf(t), 1); t.fn(...t.a); await calm(); }
   }
-  async boot() {
+  async boot(stateFile = null) {
     if (this.blind) this.procs.clear(); // on a full disk nothing tells the next daemon what runs, and the tasks run all the same: said in scheduler-daemon.mjs
     this.timers = []; for (const p of this.procs.values()) p.removeAllListeners();
-    this.d = await this.module.createSchedulerDaemon({ stateFile: null, dataRoot: "/d/s", disableTick: true }); await this.settle(); }
+    this.d = await this.module.createSchedulerDaemon({ stateFile, dataRoot: "/d/s", disableTick: true }); await this.settle(); }
   spawn(bin) {
     if (bin !== "sh") return new EventEmitter(); // a notice of the system
     if (this.dies) throw new Dead();
@@ -61,7 +61,7 @@ class World {
     return p;
   }
   spawnSync(bin, args) { const p = this.procs.get(Number(args.at(-1))); return { stdout: p ? new RealDate(p.born).toUTCString().replace(" GMT", "") : "" }; }
-  kill(pid, sig) { if (!this.procs.has(Math.abs(pid))) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" }); if (sig === "SIGTERM") this.timer(() => this.gone(1), 10, []).dies = true; }
+  kill(pid, sig) { if (pid === 7 || pid === 8) return; if (!this.procs.has(Math.abs(pid))) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" }); if (sig === "SIGTERM") this.timer(() => this.gone(1), 10, []).dies = true; }
   gone(code) {
     const [p] = this.procs.values();
     if (!p) return;
@@ -183,6 +183,24 @@ for (const [id, what, bounds, deep] of [["PS1", "overlap skipped", SKIP, 5], ["P
     holds(t, what, await run(REAL, bounds, BIG ? deep + 2 : deep));
   });
 }
+
+/** Two daemons at work on the same files, as the race for an old boot lock allows (PL1): the runs of three times, and who is left. */
+async function twoDaemons(module) {
+  const w = G.W = new World(module, {}), start = () => w.boot("/d/s/daemon.json");
+  await start();
+  const first = w.d;
+  w.me = 8;
+  await start();
+  let runs = 0;
+  w.spawn = (bin) => { if (bin === "sh") runs++; return Object.assign(new EventEmitter(), { pid: 0, stdout: new EventEmitter(), stderr: new EventEmitter() }); };
+  w.now = START + 4 * MIN;
+  for (const [pid, d] of [[7, first], [8, w.d]]) { w.me = pid; if (!w.quit.includes(pid)) d.tick(); await w.settle(); }
+  return { runs, gone: w.quit };
+}
+test("PS6: of two daemons that both started, one goes at its first tick, before it runs anything", async () => {
+  assert.deepEqual(await twoDaemons(REAL), { runs: 1, gone: [7] });
+  assert.equal((await twoDaemons(await daemon([["if (replaced()) { close(true); return; }", ""]]))).runs, 2, "without that each time runs twice");
+});
 
 test("PS0: each of these rules, broken on purpose, is noticed", async () => {
   const broken = async (what, from, to, bounds, depth) => finds(what, await run(await daemon([[from, to]]), bounds, depth));

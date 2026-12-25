@@ -805,7 +805,17 @@ export async function createSchedulerDaemon({
     return "";
   }
 
+  /** Two daemons that both found the lock of one that was killed can both start. The state file names the last of them; it alone goes on. */
+  function replaced() {
+    const other = stateFile && readJsonSafe(stateFile, null)?.pid;
+    if (!other || other === process.pid) return false;
+    try { process.kill(other, 0); } catch (e) { if (e.code !== "EPERM") return false; }
+    return true;
+  }
+
   function tick() {
+    if (closing) return;
+    if (replaced()) { close(true); return; }
     try { prWatch.tick(); } catch {}
     if (damaged) loadJobs();
     const now = Date.now();
