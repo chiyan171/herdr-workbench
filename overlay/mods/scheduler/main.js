@@ -84,7 +84,7 @@ let daemonBootFailAt = 0;
 async function ensureDaemon(sleepFn) {
   const live = await readLiveDaemon(sleepFn);
   if (live) { daemonBootFailAt = 0; return live; }
-  if (Date.now() - daemonBootFailAt < 3000) throw new Error("scheduler-daemon 启动冷却中，请稍候");
+  if (Math.abs(Date.now() - daemonBootFailAt) < 3000) throw new Error("scheduler-daemon 启动冷却中，请稍候");
   if (!daemonBoot) {
     daemonBoot = (async () => {
       const node = await findNode();

@@ -2063,8 +2063,9 @@ test("SR54: on Windows a CLI from npm is started as what its file starts, with a
 });
 
 // The panel alone: the test plays the daemon and the clock. `answer(path, body)` gives what the daemon says, or a promise of it, or throws.
+const realFetch = globalThis.fetch;
 async function desk(t, answer, more = {}) {
-  const app = fs.mkdtempSync(path.join(os.tmpdir(), "sched-desk-")), state = path.join(app, "data/scheduler/daemon.json"), real = globalThis.fetch, going = new Set();
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), "sched-desk-")), state = path.join(app, "data/scheduler/daemon.json"), going = new Set();
   fs.mkdirSync(path.dirname(state), { recursive: true });
   const put = () => fs.writeFileSync(state, JSON.stringify({ v: 1, port: 1, token: "t" }));
   put();
@@ -2077,7 +2078,7 @@ async function desk(t, answer, more = {}) {
     const said = await answer(ep, init.body && JSON.parse(init.body));
     return said instanceof Response ? said : Response.json(said ?? {});
   };
-  t.after(() => { globalThis.fetch = real; for (const k of ["notes", "draws", "colours", "theme", "spaces", "overlay", "platform", "focus", "command", "spacesFail"]) delete ui[k]; fs.rmSync(app, { recursive: true, force: true }); });
+  t.after(() => { globalThis.fetch = realFetch; for (const k of ["notes", "draws", "colours", "theme", "spaces", "overlay", "platform", "focus", "command", "spacesFail"]) delete ui[k]; fs.rmSync(app, { recursive: true, force: true }); });
   const cx = {
     notify() { ui.draws++; }, stop_propagation() {}, open_url() {}, focus_handle: () => ({ focus() {} }),
     sleep: (ms) => new Promise((r) => { setTimeout(r, ms).unref(); }),
@@ -2454,6 +2455,41 @@ test("SR65: the part of the scheduler that is always there starts the daemon whe
   }
 });
 
+test("SR66: a daemon that needs up to 20 s to start is waited for without an error, and one that never does is said and not started over and over, also when the clock is set back", async (t) => {
+  const SEED = 0x5466, seen = { comes: 0, never: 0 };
+  let now = Date.now(), sleepers = [];
+  t.mock.method(Date, "now", () => now);
+  const later = (ms) => new Promise((done) => { sleepers.push({ at: now + ms, ms, done }); });
+  noPrograms(t);
+  for (let i = 0; i < 40; i++) {
+    const { rnd, int, pick } = chance(SEED + i), never = rnd() < 0.4, takes = never ? Infinity : int(19000), boots = [], what = `seed ${SEED + i}: it takes ${takes} ms`, errors = new Set();
+    now += pick([1e6, -1e6]); sleepers = [];
+    ui.exec = async (cmd, args) => { if (args.includes("sched-boot")) boots.push(now); return { code: 0, stdout: process.execPath, stderr: "" }; };
+    const p = await desk(t, (ep) => ep === "/jobs" ? { jobs: [{ id: "a", name: "nightly", agent: "shell", enabled: true, schedule: daily("09:00") }] } : { runs: [] }, { sleep: later }), said = globalThis.fetch;
+    globalThis.fetch = async (...a) => { if (!(now >= boots[0] + takes)) throw new TypeError("fetch failed"); return said(...a); };
+    // Meanwhile the panel looks every 5 s, and the person presses things.
+    const end = now + 70000; let look = now + 5000, press = now + int(9000);
+    while (now < end) {
+      // The clock goes on when the panel is done or naps between two looks, however long the disk takes.
+      for (const stuck = performance.now() + 5000; p.view._refreshing && !sleepers.some((s) => s.ms < 1000);) { assert.ok(performance.now() < stuck, `${what}: the panel does not nap`); await new Promise((r) => { setImmediate(r); }); }
+      errors.add(p.view.error);
+      sleepers.sort((a, b) => a.at - b.at);
+      const next = Math.min(sleepers[0]?.at ?? Infinity, look, press, end);
+      now = next;
+      if (next === look) { look += 5000; p.tick(); } else if (next === press) { press += 1000 + int(15000); p.view.refresh(p.cx); } else if (sleepers[0]?.at === next) sleepers.shift().done();
+    }
+    if (never) {
+      assert.ok(boots.length >= 2 && [...errors].some(Boolean), `${what}: it is said, and tried again`);
+      for (let k = 1; k < boots.length; k++) assert.ok(boots[k] - boots[k - 1] >= 23000, `${what}: started again after ${boots[k] - boots[k - 1]} ms`);
+    } else assert.deepEqual([boots.length, [...errors], p.view.jobs.map((j) => j.name)], [1, [null], ["nightly"]], what);
+    seen[never ? "never" : "comes"]++;
+    p.view.close();
+    // It ends whole, or the next one waits for its start.
+    for (const stuck = performance.now() + 5000; p.view._refreshing && performance.now() < stuck;) { now += 1000; sleepers.splice(0).forEach((s) => s.done()); await new Promise((r) => { setImmediate(r); }); }
+  }
+  assert.ok(seen.comes > 8 && seen.never > 8);
+});
+
 test("SR67: the command line tool, too, waits for a daemon that is slow to start", { skip: NO_SH }, async (t) => {
   const SEED = 0x5467, { int } = chance(SEED), dir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-cli-slow-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -2470,6 +2506,24 @@ test("SR67: the command line tool, too, waits for a daemon that is slow to start
     process.kill(pid); await until("it ends", () => !alive(pid));
     assert.equal(JSON.parse(r.stdout || "{}").jobs?.[0].name, `nightly ${i}`, `seed ${SEED}, ${takes} ms: ${r.stderr}`);
   }));
+});
+
+test("SR68: whatever the folder of Herdr is called, the panel starts the daemon there and goes on while it runs", { skip: NO_SH }, async (t) => {
+  const SEED = 0x5468, c = chance(SEED), dir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-odd-")), kids = [];
+  t.after(() => { for (const pid of kids) try { process.kill(pid); } catch {} fs.rmSync(dir, { recursive: true, force: true }); });
+  for (let i = 0; i < 5; i++) {
+    const app = path.join(dir, `${i}${c.text([" ", "'", '"', "$HOME", "`id`", "看", ";", "a"], 6)}`), what = `seed ${SEED}, case ${i}: ${JSON.stringify(app)}`, script = path.join(app, "mods/scheduler/scheduler-daemon.mjs");
+    fs.mkdirSync(path.dirname(script), { recursive: true });
+    fs.writeFileSync(script, `import http from "node:http"; import fs from "node:fs";
+      const s = http.createServer((q, r) => r.end(JSON.stringify(q.url === "/jobs" ? { jobs: [{ id: "a", name: process.argv[3], agent: "shell", schedule: { mode: "interval", everyMinutes: 5 } }] } : {})));
+      s.listen(0, "127.0.0.1", () => fs.writeFileSync(process.argv[2], JSON.stringify({ v: 1, pid: process.pid, port: s.address().port, token: "t" }))); setTimeout(() => process.exit(), 20000);`);
+    ui.appHome = app;
+    const { view, texts } = await mount(t, { standalone: true });
+    const state = path.join(app, "data/scheduler/daemon.json");
+    kids.push(JSON.parse(await until(`${what}: it is started`, () => { try { return fs.readFileSync(state, "utf8"); } catch { return ""; } })).pid);
+    await until(`${what}: the panel goes on: ${view.error}`, () => texts().includes(path.join(app, "data/scheduler")), 4000);
+    view.close();
+  }
 });
 
 test("SR69: a model picked in a menu goes to the form that opened this menu last, and to no other", async (t) => {
