@@ -1,57 +1,15 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle, InputState, Input } from "gpui-base";
-import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
-import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
+import { closeOverlay, hc, machines, props, run, setShared, shared, spaces } from "herdr";
 // names: a made-up machine name while shared `names.hidden` is on.
 import * as alias from "./alias.js";
 import { scrollLane } from "./scroll-lane.js";
 import { enterOverlay, leaveOverlay } from "./overlay-guard.js";
 
-export function formatShortcut(keys, mac) {
-  const labels = mac
-    ? { control: "⌃", alt: "⌥", shift: "⇧", platform: "⌘", function: "Fn" }
-    : { control: "Ctrl", alt: "Alt", shift: "⇧", platform: "Super", function: "Fn" };
-  const modifier = new Map([
-    ["ctrl", "control"], ["alt", "alt"], ["shift", "shift"], ["fn", "function"],
-    ["cmd", "platform"], ["super", "platform"], ["win", "platform"],
-    ["secondary", mac ? "platform" : "control"],
-  ]);
-  const keyLabels = new Map([...Object.entries(labels), ["escape", "Esc"], ["pageup", "Page Up"], ["pagedown", "Page Down"]]);
-  const lowerAscii = text => text.replace(/[A-Z]/g, letter => letter.toLowerCase());
-
-  return (keys ?? "").split(/\p{White_Space}+/u).filter(Boolean).map(stroke => {
-    const parts = stroke.split("-");
-    const held = new Set();
-    let key;
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      const lower = lowerAscii(part);
-      const mod = modifier.get(lower);
-      if (mod) {
-        held.add(mod);
-      } else if (i === parts.length - 1) {
-        if (/^[A-Z]$/.test(part)) held.add("shift");
-        key = lower;
-      } else if (parts[i + 1] === "" && stroke.endsWith("-")) {
-        key = "-";
-        break;
-      } else if (parts[i + 1].length > 1 && parts[i + 1].startsWith(">")) {
-        key = part;
-        i++;
-      } else {
-        return stroke;
-      }
-    }
-    // A modifier-only stroke presses the first held key in GPUI's priority order.
-    if (key === undefined) {
-      key = ["shift", "control", "alt", "platform", "function"].find(mod => held.has(mod));
-      if (key === undefined) return stroke;
-      held.delete(key);
-    }
-    const first = [...key][0] ?? "";
-    const label = keyLabels.get(key) ?? first.toUpperCase() + key.slice(first.length);
-    return [...Object.keys(labels).filter(mod => held.has(mod)).map(mod => labels[mod]), label].join(mac ? "" : " ");
-  }).join(", ");
+async function coreMachines() {
+  const result = await hc(["machine", "ls", "--json"]);
+  if (result.code !== 0) return null;
+  try { return (JSON.parse(result.stdout).machines ?? []).filter(m => !m.temporary); } catch { return null; }
 }
 
 export function icon(name, size) {
@@ -59,46 +17,25 @@ export function icon(name, size) {
 }
 
 export class SidebarMenu {
-  constructor(options, cx) {
-    this.options = options;
+  constructor(cx) {
     this.overlay = props()?.overlay ?? null;
     if (this.overlay) enterOverlay(this.overlay, shared, setShared);
     this.at = 0;
-    this.colors = false;
     this.focus = cx.focus_handle();
     this.focus.focus();
-    if (options.menu !== "space") {
-      this.scroll = ScrollHandle.new();
-      this.query = "";
-      this.searchInput = InputState.new({ value: "", placeholder: "搜索设备或分组…" });
-      this.searchInput.on("change", (_e, cx) => {
-        const next = this.searchInput.value();
-        if (next !== this.query) {
-          this.query = next;
-          this.at = 0;
-          cx.notify();
-        }
-      });
-      cx.spawn(async cx => {
-        try { this.coreMachines = await coreMachines(); cx.notify(); } catch {}
-      });
-      return;
-    }
-    const space = spaces().find(s => s.id === options.space);
-    const cwd = space && place(space, panes());
-    if (!cwd) return;
+    this.scroll = ScrollHandle.new();
+    this.query = "";
+    this.searchInput = InputState.new({ value: "", placeholder: "搜索设备或分组…" });
+    this.searchInput.on("change", (_e, cx) => {
+      const next = this.searchInput.value();
+      if (next !== this.query) {
+        this.query = next;
+        this.at = 0;
+        cx.notify();
+      }
+    });
     cx.spawn(async cx => {
-      try {
-        const on = space.machine;
-        const [top, common] = await Promise.all([
-          exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
-          exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
-        ]);
-        if (top.code === 0 && common.code === 0) {
-          this.git = common.stdout.replace(/\n$/, "") === `${top.stdout.replace(/\n$/, "")}/.git` ? "main" : "linked";
-          cx.notify();
-        }
-      } catch {}
+      try { this.coreMachines = await coreMachines(); cx.notify(); } catch {}
     });
   }
 
@@ -229,49 +166,13 @@ export class SidebarMenu {
     return [...out, ...footerActions];
   }
 
-  spaceItems() {
-    const { space: id } = this.options;
-    const command = (label, icon, name) => ({ label, icon, hint: formatShortcut(keys().find(b => b.section === "global"
-      && (b.action === name || b.action === `${name}:${id}`))?.keys, window()?.platform === "macos"), action: () => {
-      closeOverlay(props().overlay);
-      run(name, { id });
-    } });
-    const worktree = (label, action) => ({ label, icon: "git-branch", action: () => {
-      closeOverlay(props().overlay);
-      openOverlay({ mod: "worktree", kind: "dialog",
-        ...(action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }),
-        props: { space: id, action } });
-    } });
-    // Not Herdr's own dialog: that one doesn't say which ignored files go with it.
-    const remove = () => {
-      closeOverlay(props().overlay);
-      const s = spaces().find((s) => s.id === id);
-      if (s) setShared("agent-orchestrator.open", { mode: "worktree-close", space: id, folder: place(s, panes()), on: s.machine ?? null, at: Date.now() });
-    };
-    return [
-      command("Rename", "square-pen", "space.rename"),
-      ...(this.git ? [worktree("New worktree", "new"), worktree("Open worktree", "open")] : []),
-      ...(this.git === "linked" ? [{ label: "Remove worktree", icon: "git-branch", action: remove }] : []),
-      { label: "Color", icon: "circle-check", action: () => { this.colors = !this.colors; this.colorAt = -1; } },
-      { ...command("Close", "x", "space.close"), separated: true },
-    ];
-  }
-
-  chooseColor(token) {
-    const id = this.options.space;
-    if (spaces().some(s => s.id === id)) setShared("space.colors", { ...(shared("space.colors") ?? {}), [id]: token });
-    closeOverlay(props().overlay);
-  }
-
   render(t) {
-    const isSpace = this.options.menu === "space";
-    const menu = isSpace ? this.spaceItems() : this.machines();
+    const menu = this.machines();
     const selectable = menu.filter((item) => typeof item.action === "function");
     if (this.at >= selectable.length) this.at = Math.max(0, selectable.length - 1);
-    const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;
-    const showSearch = !isSpace && Boolean(this.searchInput) && (selectable.length > 5 || Boolean(this.query));
-    const scrollItems = isSpace ? menu : menu.filter((it) => !it.pinnedFooter);
-    const footerItems = isSpace ? [] : menu.filter((it) => it.pinnedFooter);
+    const showSearch = Boolean(this.searchInput) && (selectable.length > 5 || Boolean(this.query));
+    const scrollItems = menu.filter((it) => !it.pinnedFooter);
+    const footerItems = menu.filter((it) => it.pinnedFooter);
     const renderItems = (list, idPrefix) => list.flatMap((item, i) => {
       if (item.section) {
         return [v_flex().flex_none()
@@ -279,7 +180,6 @@ export class SidebarMenu {
           .child(div().px(8).pt(3).pb(2).text_size(10.5).font_medium().text_color(t.dim).child(item.section))];
       }
       const selIdx = selectable.indexOf(item);
-      const color = item.label === "Color";
       const row = h_flex().id(`${idPrefix}-${i}`).h(31).px(8).gap(9).rounded(7).items_center().flex_none()
         .text_color(t.foreground).when(selIdx === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
         .on_click((_e, cx) => {
@@ -291,17 +191,8 @@ export class SidebarMenu {
         .child(div().flex_1().min_w(0).truncate().child(item.label))
         .when(Boolean(item.pinned), el => el.child(icon("pin", 11).text_color(t.dim)))
         .when(Boolean(item.hint), el => el.child(div().flex_none().text_size(11).text_color(item.connected === false ? t.blocked : t.dim).child(item.hint)))
-        .when(item.checked, el => el.child(icon("check", 14)))
-        .when(color, el => el.child(icon(`chevron-${this.colors ? "down" : "right"}`, 11).text_color(t.dim)));
-      if (item.separated) return [v_flex().flex_none().child(div().mx(7).my(4).h(1).bg(t.border)).child(row)];
-      if (!color || !this.colors) return [row];
-      return [row, h_flex().h(33).px(6).gap(3).items_center().children(PALETTE.map(([token, name], j) =>
-        h_flex().id(`swatch-${token}`).size(28).items_center().justify_center().rounded(5)
-          .tooltip(name).cursor_pointer().hover(s => s.bg(t.hover))
-          .when(j === this.colorAt, el => el.bg(t.selected))
-          .on_click(() => this.chooseColor(token))
-          .child(h_flex().size(16).items_center().justify_center().rounded(4).bg(markFill(t, token))
-            .when(token === selected, el => el.child(icon("check", 11).text_color(t.chrome))))))];
+        .when(item.checked, el => el.child(icon("check", 14)));
+      return [row];
     });
     const listBody = renderItems(scrollItems, "menu-item");
     const footerBody = renderItems(footerItems, "menu-foot");
@@ -309,22 +200,15 @@ export class SidebarMenu {
     return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).rounded(10).bg(t.popover).text_size(12.8)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          if (this.colors) { this.colors = false; this.colorAt = -1; }
-          else if (this.query) { this.query = ""; try { this.searchInput?.set_value?.(""); } catch {} }
+          if (this.query) { this.query = ""; try { this.searchInput?.set_value?.(""); } catch {} }
           else closeOverlay(props().overlay);
         } else if ((e.key === "up" || e.key === "down") && selectable.length > 0) {
-          this.colorAt = -1;
           this.at = (this.at + (e.key === "down" ? 1 : selectable.length - 1)) % selectable.length;
           const targetItem = selectable[this.at];
           const rawIdx = scrollItems.indexOf(targetItem);
           if (rawIdx >= 0) this.scroll?.scroll_to_item(rawIdx);
-        } else if (this.colors && (e.key === "left" || e.key === "right")) {
-          const count = PALETTE.length;
-          this.colorAt = this.colorAt < 0 ? (e.key === "right" ? 0 : count - 1)
-            : (this.colorAt + (e.key === "right" ? 1 : count - 1)) % count;
         } else if (e.key === "enter") {
-          if (this.colors && this.colorAt >= 0) this.chooseColor(PALETTE[this.colorAt][0]);
-          else selectable[this.at]?.action();
+          selectable[this.at]?.action();
         } else return;
         cx.stop_propagation();
         cx.notify();

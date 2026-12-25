@@ -179,7 +179,7 @@ test("AS6: 100-agent deterministic fuzz & source wiring contract", () => {
     }
   }
 
-  // Verify wiring in mark-agents-unread & minimal compat in side-names
+  // Verify wiring in mark-agents-unread
   const mainSrc = fs.readFileSync(path.join(REPO, "overlay/mods/mark-agents-unread/main.js"), "utf8");
   assert.match(mainSrc, /buildAgentGroups/);
   assert.match(mainSrc, /resolveAutoUnfoldTargets/);
@@ -189,8 +189,6 @@ test("AS6: 100-agent deterministic fuzz & source wiring contract", () => {
   assert.match(mainSrc, /subHeader/);
   assert.match(mainSrc, /\.rounded\(10\)/);
   assert.doesNotMatch(mainSrc, /height:\s*140/);
-  const sideAgentsSrc = fs.readFileSync(path.join(REPO, "overlay/mods/side-names/agents.js"), "utf8");
-  assert.match(sideAgentsSrc, /space-priority/);
 });
 
 test("AS7: space-priority builds adaptive status sub-sections only for active spaces and preserves sub-agent urgency", () => {

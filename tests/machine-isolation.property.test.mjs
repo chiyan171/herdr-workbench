@@ -556,7 +556,7 @@ test("MI12: carry-over candidate collection, resume argv builders, remote shell 
   assert.deepEqual(groups[1].items.map((x) => x.address), ["devbox/t4"]);
 });
 
-test("MI13: machine-add-isolated mod contract and all 4 workbench entry points routed away from built-in machine-add", () => {
+test("MI13: machine-add-isolated mod contract and all 3 workbench entry points routed away from built-in machine-add", () => {
   const modJsonPath = path.join(REPO, "overlay/mods/machine-add-isolated/mod.json");
   const modMainPath = path.join(REPO, "overlay/mods/machine-add-isolated/main.js");
   assert.equal(fs.existsSync(path.join(REPO, "overlay/mods/machine-add")), false, "must not collide with built-in machine-add");
@@ -571,12 +571,11 @@ test("MI13: machine-add-isolated mod contract and all 4 workbench entry points r
   assert.match(modMain, /defaultIsolatedSessionName\(/);
   assert.match(modMain, /ma-isolate-toggle/);
 
-  // All 4 workbench entry points must target machine-add-isolated, with zero remaining built-in machine-add opens
+  // All 3 workbench entry points must target machine-add-isolated, with zero remaining built-in machine-add opens
   const entryFiles = [
     "overlay/mods/spaces-sidebar/menu.js",
     "overlay/mods/spaces-sidebar/main.js",
     "overlay/mods/side-names/menus.js",
-    "overlay/mods/side-names/spaces.js",
   ];
   for (const rel of entryFiles) {
     const src = fs.readFileSync(path.join(REPO, rel), "utf8");

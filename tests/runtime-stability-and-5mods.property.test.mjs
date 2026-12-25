@@ -265,9 +265,4 @@ test("RS6: close() cancels watchers/timers and releases UI handles across major 
   const ss = readMod("overlay/mods/spaces-sidebar/main.js");
   assert.match(ss, /close\s*\(\s*\)\s*\{[\s\S]*this\.watching[\s\S]*\.cancel\?\.\(\)/);
 
-  const sn = readMod("overlay/mods/side-names/spaces.js");
-  assert.match(sn, /close\s*\(\s*\)\s*\{[\s\S]*this\.watching[\s\S]*\.cancel\?\.\(\)/);
-
-  const snMain = readMod("overlay/mods/side-names/main.js");
-  assert.match(snMain, /close\s*\(\s*\)\s*\{[\s\S]*this\.spaces\?\.close\?\.\(\)/);
 });
