@@ -7,7 +7,10 @@ import { address, baseName, cachedPageSync, docPreviewEpoch, extension, invalida
 import { SheetView } from "./sheetview.js";
 import { Viewer, renderStrip, stripPlacement } from "./viewer.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import { autolinkMarkdown } from "./link-scan.js";
+import { classifyTarget } from "./link-target.js";
+import { openBuiltinWebOrHtml } from "./link-router.js";
+import { resolveRevealInFinderCommand, revealInFinderLabel } from "./open-command.js";
 import { fileExists, isWinPlatform } from "./platform-runtime.js";
 import { pathParent } from "./paths.js";
 import { scrollLane } from "./scroll-lane.js";

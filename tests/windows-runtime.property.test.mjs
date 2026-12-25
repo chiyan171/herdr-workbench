@@ -23,9 +23,9 @@ import {
   pathUnder,
 } from "../overlay/mods/file-editor/paths.js";
 import * as search from "../overlay/mods/project-search/search.js";
-import {
-  classifyTarget, isLocalOrLanUrl, resolveExternalOpenCommand, revealInFinderLabel,
-} from "../overlay/mods/file-editor/link-router.js";
+import { classifyTarget } from "../overlay/mods/file-editor/link-target.js";
+import { isLocalOrLanUrl } from "../overlay/mods/file-editor/link-router.js";
+import { resolveExternalOpenCommand, revealInFinderLabel } from "../overlay/mods/file-editor/open-command.js";
 import { parseWorktrees } from "../overlay/mods/git-panel/git.js";
 import { readShallowSig, runPinnedGitLog } from "../overlay/mods/git-panel/remote-batch.js";
 import { computeWorktreePath } from "../overlay/mods/agent-orchestrator/worktree-core.js";

@@ -6,9 +6,10 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { SHARED_MIRRORS, checkSharedMirrors } from "../scripts/sync-shared.mjs";
 import { DOC_CATEGORIES, DOCVIEW_EXT, IGNORE_DIRS } from "../overlay/mods/file-explorer/docs.js";
 import { CAT_IDS as IDX_CAT_IDS, EXT_TO_CI as IDX_EXT_TO_CI, IGNORE_DIRS as IDX_IGNORE_DIRS } from "../overlay/mods/file-explorer/doc-index.mjs";
-import { DOCVIEW_EXT as LINK_DOCVIEW_EXT } from "../overlay/mods/docview/link-router.js";
+import { DOCVIEW_EXT as LINK_DOCVIEW_EXT } from "../overlay/mods/docview/link-target.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MODS_DIR = path.join(REPO_ROOT, "overlay", "mods");
@@ -46,43 +47,21 @@ test("RC1: every mod has valid mod.json, valid JS/MJS syntax, and zero cross-mod
 
 // RC2: Byte-identical parity across all shared helper copies duplicated due to Herdr per-mod isolation
 test("RC2: duplicated helper files across mods remain byte-identical (zero silent drift)", () => {
-  const sharedGroups = {
-    "agent-targets.js": ["git-diff", "git-panel"],
-    "alias.js": ["agent-usage", "back-and-forward", "hide-names", "mark-agents-unread", "pane-names", "side-names", "spaces-sidebar", "tabs-names", "toast-names"],
-    "shortcut.js": ["file-editor", "file-explorer", "mark-agents-unread", "spaces-sidebar"],
-    "app-config.js": ["file-explorer", "powertools-settings", "project-search", "spaces-sidebar"],
-    "external-apps.js": ["file-explorer", "project-search", "spaces-sidebar"],
-    "fieldkeys.js": ["file-editor", "go-to-file", "project-search"],
-    "markdown-normalize.js": ["docview", "file-editor"],
-    "remote.js": ["file-editor", "project-search"],
-    "git-guard.js": ["git-diff", "git-panel"],
-    "lib.js": ["hopback", "hopback-continue"],
-    "link-router.js": ["docview", "editor-links", "file-editor", "git-panel", "web-viewer"],
-    "models.js": ["git-panel", "scheduler"],
-    "platform-runtime.js": [
-      "agent-orchestrator", "agent-usage", "browser-annotator", "docview", "editor-links",
-      "file-editor", "file-explorer", "git-diff", "git-panel", "go-to-file",
-      "pane-names", "powertools-settings", "project-search", "prompt-manager", "scheduler", "session-manager",
-    ],
-    "sidebar.js": ["side-names", "tabs-names"],
-    "tab-tools.js": ["pane-names", "tabs-names"],
-    "turn-ask.js": ["agent-orchestrator", "git-diff"],
-    "worktree-loss.js": ["agent-orchestrator", "git-panel"],
-  };
-  for (const [file, mods] of Object.entries(sharedGroups)) {
-    const hashes = new Map();
-    for (const m of mods) {
-      const p = path.join(MODS_DIR, m, file);
-      assert.ok(fs.existsSync(p), `expected ${m}/${file}`);
-      hashes.set(m, sha256File(p));
+  assert.deepEqual(checkSharedMirrors(REPO_ROOT), []);
+  // A copy that no group names would drift unseen.
+  const named = new Set(SHARED_MIRRORS.flatMap((g) => [g.source, ...g.mirrors])), first = new Map();
+  for (const m of listModDirs()) {
+    for (const f of fs.readdirSync(path.join(MODS_DIR, m)).filter((f) => /\.(js|mjs)$/.test(f))) {
+      const rel = `overlay/mods/${m}/${f}`, hash = sha256File(path.join(REPO_ROOT, rel));
+      const twin = first.get(hash);
+      if (twin) assert.ok(named.has(rel) && named.has(twin), `${rel} is a copy of ${twin}: name both in scripts/sync-shared.mjs`);
+      else first.set(hash, rel);
     }
-    const unique = new Set(hashes.values());
-    assert.equal(unique.size, 1, `${file} drifted across mods: ${JSON.stringify(Object.fromEntries(hashes))}`);
   }
 });
 
-// RC3: Single-source extension & ignore-dir parity across file-explorer/docs.js, doc-index.mjs, and link-router.js
-test("RC3: docs.js, doc-index.mjs, and link-router.js share identical extension & ignore tables", () => {
+// RC3: Single-source extension & ignore-dir parity across file-explorer/docs.js, doc-index.mjs, and link-target.js
+test("RC3: docs.js, doc-index.mjs, and link-target.js share identical extension & ignore tables", () => {
   assert.deepEqual([...IDX_IGNORE_DIRS].sort(), [...IGNORE_DIRS].sort());
   const expectedExts = new Map();
   for (const c of DOC_CATEGORIES) {
@@ -97,7 +76,7 @@ test("RC3: docs.js, doc-index.mjs, and link-router.js share identical extension 
     const cat = IDX_CAT_IDS[ci];
     if (cat !== "md" && cat !== "html") {
       assert.ok(DOCVIEW_EXT.test(`file.${ext}`), `docs.js DOCVIEW_EXT missing .${ext}`);
-      assert.ok(LINK_DOCVIEW_EXT.test(`file.${ext}`), `link-router.js DOCVIEW_EXT missing .${ext}`);
+      assert.ok(LINK_DOCVIEW_EXT.test(`file.${ext}`), `link-target.js DOCVIEW_EXT missing .${ext}`);
     }
   }
 });

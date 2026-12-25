@@ -39,7 +39,7 @@ import { applyWriterSelection, buildRemoteMenuPayload, computeGitHeaderState, ho
 import { ForgeController } from "./pr-view.js";
 import * as forgeCli from "./forge-cli.js";
 import { batchGitSnapshot, batchSurveyAndPeek, extractSampledTips, readShallowSig, runPinnedGitLog } from "./remote-batch.js";
-import { resolveRevealInFinderCommand } from "./link-router.js";
+import { resolveRevealInFinderCommand } from "./open-command.js";
 import { normSlash, pathBase, pathParent, pathUnder } from "./paths.js";
 import { openExternalTarget } from "./open-external.js";
 import { scrollLane } from "./scroll-lane.js";

@@ -1,15 +1,14 @@
-// Opens a port of this computer or of an SSH machine in the browser. A machine's port comes here through an SSH tunnel
-// (tunnel.mjs) in an hc terminal of its own, made only when the person opens that port, and used again for the same port.
-import { appHome, exec, hc, home, run, setShared, shared, terminals, window as app } from "herdr";
-import { openBuiltinWebOrHtml } from "./link-router.js";
+// A port of an SSH machine comes to this computer through an SSH tunnel (tunnel.mjs) in an hc terminal of its own, made
+// only when the person opens that port, and used again for the same port.
+import { appHome, exec, hc, home, run, terminals, window as app } from "herdr";
 import { findNodeBin, isWinPlatform } from "./platform-runtime.js";
 
 const LABEL = "herdr.tunnel", LOCAL = "herdr.tunnel.local", READY = "隧道已通";
-const platform = () => app()?.platform ?? "macos";
+export const platform = () => app()?.platform ?? "macos";
 
 /** { on, host, port }: a port of a machine. `host` is where it listens there, `localhost` for most. */
 const idOf = (to) => `${to.on} ${to.host} ${to.port}`;
-const labelOf = (to) => `${to.on}:${to.port}`;
+export const labelOf = (to) => `${to.on}:${to.port}`;
 /** The terminals' names are unique while they live, so two clicks at once can't make two tunnels. */
 function nameOf(to) {
   let h = 0;
@@ -95,16 +94,4 @@ export async function openTunnel(to) {
     await hc(["wait", address, "--output", READY, "--timeout", "2"]);
   }
   throw new Error("还没有连上。看看隧道的终端：ssh 要密码的话在那里输入，然后再打开一次。");
-}
-
-/** Opens a page of a port. `on` is null for this computer. Throws with a reason for the person. */
-export async function openPort({ on = null, host = "localhost", port, scheme = "http", path = "/", space = null }) {
-  const to = on ? { on, host, port } : null;
-  const where = to ? `127.0.0.1:${await openTunnel(to)}` : `${host}:${port}`;
-  const target = `${scheme}://${where}${path}`;
-  const done = await openBuiltinWebOrHtml({
-    kind: "web", target, space, exec, run, setShared, shared, appHome: appHome(), platform: platform(),
-    name: `🌐 ${to ? labelOf(to) : where}`, key: `${space?.id ?? ""}\nweb-browser\n${target}`, props: to ? { tunnel: to } : {},
-  });
-  if (done === "failed") throw new Error(`浏览器没有打开：${target}`);
 }

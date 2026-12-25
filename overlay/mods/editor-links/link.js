@@ -4,8 +4,9 @@
 //   localhost in a terminal of an SSH machine is that machine's -> through a tunnel.
 // - Unsupported document/binary formats & non-http(s) URI schemes -> external OS default app.
 import { appHome, notify, panes, setShared, shared, spaces, run, exec, home, window as app } from "herdr";
-import { classifyTarget, openBuiltinWebOrHtml, parseLinkPlace } from "./link-router.js";
-import { openPort } from "./port-tunnel.js";
+import { classifyTarget, parseLinkPlace } from "./link-target.js";
+import { openBuiltinWebOrHtml } from "./link-router.js";
+import { openPort } from "./open-port.js";
 import { fileExists, isWinPlatform } from "./platform-runtime.js";
 import { openExternalTarget } from "./open-external.js";
 

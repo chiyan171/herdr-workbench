@@ -1,6 +1,5 @@
 // Shared pure helper for extracting Agent session IDs, formatting Herdr terminal/pane locations,
 // and building copy-pasteable cross-session references for pasting into another Agent.
-// Keep byte-identical across mark-agents-unread, pane-names, and session-manager (enforced by LINT-RC2).
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 

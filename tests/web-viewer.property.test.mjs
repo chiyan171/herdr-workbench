@@ -13,9 +13,7 @@ import {
   shouldShowLiveWebView,
   webTabLabel,
 } from "../overlay/mods/web-viewer/core.js";
-import {
-  normalizeWebEngine, resolveBuiltinWebEngine,
-} from "../overlay/mods/editor-links/link-router.js";
+import { normalizeWebEngine, resolveBuiltinWebEngine } from "../overlay/mods/editor-links/link-router.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -272,7 +270,7 @@ test("WV4 [E2E]: real compiled Swift herdr-webview daemon enforces 0600 state, 4
   }
 });
 
-test("WV5 [CONTRACTS]: Swift host strips HC caller env, binds 127.0.0.1 only, and all 5 link-router.js copies stay byte-identical", () => {
+test("WV5 [CONTRACTS]: Swift host strips HC caller env, and binds 127.0.0.1 only", () => {
   const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, "overlay/mods/web-viewer/native/herdr-webview.swift"), "utf8");
   assert.ok(swiftSrc.includes('removeValue(forKey: "HC_TERMINAL_ID")'));
   assert.ok(swiftSrc.includes('removeValue(forKey: "HC_SCOPE")'));
@@ -280,11 +278,6 @@ test("WV5 [CONTRACTS]: Swift host strips HC caller env, binds 127.0.0.1 only, an
   assert.ok(swiftSrc.includes('inet_addr("127.0.0.1")'));
   assert.ok(swiftSrc.includes("0o600"));
 
-  const mods = ["editor-links", "docview", "file-editor", "git-panel", "web-viewer"];
-  const base = fs.readFileSync(path.join(REPO_ROOT, `overlay/mods/${mods[0]}/link-router.js`), "utf8");
-  for (const m of mods.slice(1)) {
-    assert.equal(fs.readFileSync(path.join(REPO_ROOT, `overlay/mods/${m}/link-router.js`), "utf8"), base, `${m}/link-router.js drifted`);
-  }
 });
 
 test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close executes without ReferenceError", async () => {
@@ -292,7 +285,8 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
   // Regression guard for isActiveSpace vs inActiveSpace ReferenceError
   assert.equal(/\bisActiveSpace\s*,/.test(mainSrc), false, "shorthand isActiveSpace must not appear when destructured as inActiveSpace");
   const coreMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/core.js")}`);
-  const routerMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/link-router.js")}`);
+  const openMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/open-command.js")}`);
+  const hostMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/host-files.js")}`);
   const overlayMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/overlay-guard.js")}`);
   const panelMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/web-panel-guard.js")}`);
   const backdropMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/backdrop-core.js")}`);
@@ -302,7 +296,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']herdr["'];\s*$/m, "")
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']fs\/promises["'];\s*$/m, "")
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']\.\/core\.js["'];\s*$/m, "")
-    .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/link-router\.js["'];\s*$/m, "")
+    .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/open-command\.js["'];\s*$/m, "")
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/(?:overlay-guard|web-panel-guard)\.js["'];\s*$/gm, "")
     .replace(/^import\s+\{[\s\S]*?\}\s+from\s+["']\.\/backdrop-core\.js["'];\s*$/m, "")
     .replace(/^import\s+\{[^}]*\}\s+from\s+["']\.\/port-tunnel\.js["'];\s*$/m, "") // tests/dev-servers has the tunnel
@@ -351,7 +345,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
     () => ({ visible: true, platform: "macos" }), async () => { throw new Error("ENOENT"); }, async () => {},
     coreMod.TOOLBAR_HEIGHT, coreMod.estimateStageRect, coreMod.normalizeWebInput, coreMod.rectSignature, coreMod.resolveOwnPane,
     coreMod.shouldCaptureOverlayBackdrop, coreMod.shouldResyncFromDaemonState, coreMod.shouldRetryWebViewDaemonError, coreMod.shouldShowLiveWebView, coreMod.shouldSkipWebSync, coreMod.webTabLabel,
-    routerMod.HOST_GAVE_UP, routerMod.WIDTH_NAMES, routerMod.countHostStart, routerMod.resolveExternalOpenCommand, routerMod.resolveRevealInFinderCommand, routerMod.revealInFinderLabel,
+    hostMod.HOST_GAVE_UP, hostMod.WIDTH_NAMES, hostMod.countHostStart, openMod.resolveExternalOpenCommand, openMod.resolveRevealInFinderCommand, openMod.revealInFinderLabel,
     overlayMod.OPEN_OVERLAYS_KEY, panelMod.OVERLAY_PREP_ACK_KEY, panelMod.OVERLAY_PREP_KEY, panelMod.WEB_PANEL_LIVE_KEY,
     panelMod.ackOverlayPrep, panelMod.clearWebPanelLive, panelMod.hasActiveOverlay, panelMod.isOverlayPrepPending, panelMod.modsBeside, panelMod.prepAckIdForHost, panelMod.setWebPanelLive,
     backdropMod.BACKDROP_MODES, backdropMod.computeAlignedBackdropBox, backdropMod.resolveBackdropFormat, backdropMod.resolveBackdropMode, backdropMod.snapRectToBackingPixels,
@@ -391,7 +385,7 @@ test("WV6 [VIEW-SMOKE]: WebViewer init/render/scheduleSync/on_size_change/close 
 });
 
 test("WV7 [ZERO-WASTED-PROBES-AND-PRELOAD]: openBuiltinWebOrHtml skips terminal-browser probe when native exists, fires /preload, and persists warm daemon", async () => {
-  const routerMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/web-viewer/link-router.js")}?v=${Date.now()}`);
+  const routerMod = await import(`file://${path.join(REPO_ROOT, "overlay/mods/git-panel/link-router.js")}?v=${Date.now()}`);
   const execCalls = [];
   const fetchCalls = [];
   const prevFetch = globalThis.fetch;

@@ -35,7 +35,7 @@ import {
   hydrateRepoSnap,
   serializeRepoSnapForDisk,
 } from "../overlay/mods/git-panel/git-state.js";
-import { autolinkMarkdown } from "../overlay/mods/file-editor/link-router.js";
+import { autolinkMarkdown } from "../overlay/mods/file-editor/link-scan.js";
 import {
   acquireTargetLock,
   commitInstallTx,
@@ -5043,7 +5043,7 @@ test("CA31 [R6-T112-COMMIT-PENDING-EIO-REACTIVATE-HIDE-DEDUPE-AND-GHES-TOKEN]: c
       await Promise.all(tasks.splice(0));
       assert.deepEqual([more, nativeVisible], [0, true]);
       // 5) A host that is not started any more is not asked for again, until the person does
-      const { HOST_GAVE_UP } = await import(${JSON.stringify(new URL("../overlay/mods/file-editor/link-router.js", import.meta.url).href)});
+      const { HOST_GAVE_UP } = await import(${JSON.stringify(new URL("../overlay/mods/file-editor/host-files.js", import.meta.url).href)});
       let asked = 0;
       globalThis.__FE31__.wvSync = globalThis.__FE31__.wvOpen = async () => { asked += 1; throw new Error(HOST_GAVE_UP); };
       docA.on = null; docA.wvOpened = false; fe.wvLastSig = "";

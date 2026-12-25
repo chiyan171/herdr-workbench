@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 
-import { autolinkMarkdown } from "../overlay/mods/git-panel/link-router.js";
+import { autolinkMarkdown } from "../overlay/mods/git-panel/link-scan.js";
 import {
   applyWriterSelection,
   deserializeRepoSnapFromDisk,

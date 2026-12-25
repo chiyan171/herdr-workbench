@@ -53,7 +53,10 @@ import { scanMarkdownBlocks } from "./markdown-images.mjs";
 import { closeMedia, closeMermaid, mediaFor, mermaidFor, prepareMedia, prepareMermaid, retryMedia, retryMermaid } from "./markdown-media.js";
 import { computeMermaidDisplaySize, hashMermaidDiagram, isDarkThemeColor } from "./mermaid-core.js";
 import { normalizeMarkdownForPreview } from "./markdown-normalize.js";
-import { HOST_GAVE_UP, WIDTH_NAMES, classifyTarget, openBuiltinWebOrHtml, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import { HOST_GAVE_UP, WIDTH_NAMES } from "./host-files.js";
+import { classifyTarget } from "./link-target.js";
+import { openBuiltinWebOrHtml } from "./link-router.js";
+import { resolveRevealInFinderCommand, revealInFinderLabel } from "./open-command.js";
 import {
   classifyWorkspaceDoc, computeEmbeddedHtmlRect, computeImageScale,
   computeMarkdownDiagramMaxWidth, computeMarkdownFrameWidth,
@@ -77,7 +80,7 @@ import { shouldApplyExactUpgrade as dvShouldApplyExactUpgrade } from "./docview-
 import { Viewer as DvViewer, markDecodedPath as dvMarkDecodedPath, renderStrip as dvRenderStrip, stripPlacement as dvStripPlacement } from "./docview-viewer.js";
 import { SheetView as DvSheetView } from "./docview-sheet.js";
 import { wvAction, wvAnnotate, wvBackdrop, wvClose, wvOpen, wvState, wvSync } from "./webview-bridge.js";
-import { autolinkMarkdown } from "./link-router.js";
+import { autolinkMarkdown } from "./link-scan.js";
 import { fileExists, isWinPlatform } from "./platform-runtime.js";
 import { openExternalTarget } from "./open-external.js";
 import { pathBase, pathParent } from "./paths.js";

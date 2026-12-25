@@ -4,8 +4,7 @@
 import { mkdir, readFile } from "fs/promises";
 import { appHome, exec, setShared, shared } from "herdr";
 import { daemonFetch } from "./daemon-fetch.js";
-import { askHost } from "./host-files.js";
-import { countHostStart } from "./link-router.js";
+import { askHost, countHostStart } from "./host-files.js";
 import { shouldRetryWebViewDaemonError } from "./workspace-core.js";
 
 // As in web-viewer/main.js.

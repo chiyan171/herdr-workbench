@@ -12,7 +12,9 @@ import {
   hostTrouble,
 } from "./forge-core.js";
 import * as forge from "./forge-cli.js";
-import { autolinkMarkdown, classifyTarget, openBuiltinWebOrHtml } from "./link-router.js";
+import { autolinkMarkdown } from "./link-scan.js";
+import { classifyTarget } from "./link-target.js";
+import { openBuiltinWebOrHtml } from "./link-router.js";
 import { openExternalTarget } from "./open-external.js";
 import { pathBase, pathParent } from "./paths.js";
 import { agentsFor, sendItemToAgent } from "./pr-agent.js";

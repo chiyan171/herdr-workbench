@@ -405,11 +405,10 @@ test("TT13 [I-RETURN-TAB]: isAnyToolTab recognizes all 6 tool tabs and Files is 
   assert.equal(PANEL_TO_WIDE_KIND.files, "editor");
 });
 
-// TT14: Cross-mod dock-* contracts & LINT-RC2 tab-tools parity
-test("TT14 [I-DOCK-CONTRACTS]: all 5 standalone modules expose dock-* buttons and tab-tools.js is byte-identical", () => {
+// TT14: Cross-mod dock-* contracts
+test("TT14 [I-DOCK-CONTRACTS]: all 5 standalone modules expose dock-* buttons", () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
-  assert.equal(read("overlay/mods/tabs-names/tab-tools.js"), read("overlay/mods/pane-names/tab-tools.js"), "LINT-RC2: tab-tools.js must be byte-identical");
 
   const tabsMain = read("overlay/mods/tabs-names/main.js");
   assert.match(tabsMain, /dockToolToSidebar\(/);

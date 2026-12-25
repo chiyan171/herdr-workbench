@@ -66,7 +66,34 @@ export const SHARED_MIRRORS = [
       "overlay/mods/editor-links/link-router.js",
       "overlay/mods/git-panel/link-router.js",
       "overlay/mods/spaces-sidebar/link-router.js",
-      "overlay/mods/web-viewer/link-router.js",
+    ],
+  },
+  {
+    name: "link-target.js",
+    source: "overlay/mods/file-editor/link-target.js",
+    mirrors: [
+      "overlay/mods/docview/link-target.js",
+      "overlay/mods/editor-links/link-target.js",
+      "overlay/mods/git-panel/link-target.js",
+    ],
+  },
+  {
+    name: "link-scan.js",
+    source: "overlay/mods/file-editor/link-scan.js",
+    mirrors: [
+      "overlay/mods/docview/link-scan.js",
+      "overlay/mods/git-panel/link-scan.js",
+    ],
+  },
+  {
+    name: "open-command.js",
+    source: "overlay/mods/file-editor/open-command.js",
+    mirrors: [
+      "overlay/mods/docview/open-command.js",
+      "overlay/mods/editor-links/open-command.js",
+      "overlay/mods/git-panel/open-command.js",
+      "overlay/mods/spaces-sidebar/open-command.js",
+      "overlay/mods/web-viewer/open-command.js",
     ],
   },
   {
@@ -81,6 +108,11 @@ export const SHARED_MIRRORS = [
       "overlay/mods/editor-links/port-tunnel.js",
       "overlay/mods/spaces-sidebar/port-tunnel.js",
     ],
+  },
+  {
+    name: "open-port.js",
+    source: "overlay/mods/spaces-sidebar/open-port.js",
+    mirrors: ["overlay/mods/editor-links/open-port.js"],
   },
   {
     name: "leave-guard.js",
@@ -303,6 +335,74 @@ export const SHARED_MIRRORS = [
       "overlay/mods/spaces-sidebar/overlay-guard.js",
       "overlay/mods/tabs-names/overlay-guard.js",
       "overlay/mods/workbench-new-menu/overlay-guard.js",
+    ],
+  },
+  {
+    name: "session-ref.js",
+    source: "overlay/mods/session-manager/session-ref.js",
+    mirrors: [
+      "overlay/mods/mark-agents-unread/session-ref.js",
+      "overlay/mods/pane-names/session-ref.js",
+      "overlay/mods/scheduler/session-ref.js",
+    ],
+  },
+  {
+    name: "sidebar.js",
+    source: "overlay/mods/tabs-names/sidebar.js",
+    mirrors: ["overlay/mods/side-names/sidebar.js"],
+  },
+  {
+    name: "lib.js",
+    source: "overlay/mods/hopback/lib.js",
+    mirrors: ["overlay/mods/hopback-continue/lib.js"],
+  },
+  {
+    name: "models.js",
+    source: "overlay/mods/git-panel/models.js",
+    mirrors: ["overlay/mods/scheduler/models.js"],
+  },
+  {
+    name: "shortcut.js",
+    source: "overlay/mods/file-editor/shortcut.js",
+    mirrors: [
+      "overlay/mods/file-explorer/shortcut.js",
+      "overlay/mods/mark-agents-unread/shortcut.js",
+      "overlay/mods/spaces-sidebar/shortcut.js",
+    ],
+  },
+  {
+    name: "remote.js",
+    source: "overlay/mods/file-editor/remote.js",
+    mirrors: ["overlay/mods/project-search/remote.js"],
+  },
+  {
+    name: "fieldkeys.js",
+    source: "overlay/mods/file-editor/fieldkeys.js",
+    mirrors: [
+      "overlay/mods/go-to-file/fieldkeys.js",
+      "overlay/mods/project-search/fieldkeys.js",
+    ],
+  },
+  {
+    name: "external-apps.js",
+    source: "overlay/mods/file-explorer/external-apps.js",
+    mirrors: [
+      "overlay/mods/project-search/external-apps.js",
+      "overlay/mods/spaces-sidebar/external-apps.js",
+    ],
+  },
+  {
+    name: "alias.js",
+    source: "overlay/mods/spaces-sidebar/alias.js",
+    mirrors: [
+      "overlay/mods/agent-usage/alias.js",
+      "overlay/mods/back-and-forward/alias.js",
+      "overlay/mods/hide-names/alias.js",
+      "overlay/mods/mark-agents-unread/alias.js",
+      "overlay/mods/pane-names/alias.js",
+      "overlay/mods/side-names/alias.js",
+      "overlay/mods/tabs-names/alias.js",
+      "overlay/mods/toast-names/alias.js",
     ],
   },
   {

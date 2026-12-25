@@ -209,18 +209,10 @@ test("FW3: shouldShowEmbeddedWebView & computeEmbeddedHtmlRect prevent native We
   assert.equal(tiny, null);
 });
 
-// FW5: Repo-wide structural contracts (zero legacy per-file tab spawning, byte-identical shared files)
+// FW5: Repo-wide structural contracts (zero legacy per-file tab spawning)
 test("FW5: all callers route into single outer Files tab A with zero legacy per-file herdr.fileTabs spawning", () => {
   assert.equal(TOOL_SPEC.editor.name, "Files");
   assert.equal(TOOL_SPEC.editor.mod, "file-editor");
-  assert.equal(readRepo("overlay/mods/tabs-names/tab-tools.js"), readRepo("overlay/mods/pane-names/tab-tools.js"));
-
-  // Byte-identical link-router.js across all 5 mods
-  const lrBase = readRepo("overlay/mods/file-editor/link-router.js");
-  for (const mod of ["docview", "editor-links", "git-panel", "web-viewer"]) {
-    assert.equal(readRepo(`overlay/mods/${mod}/link-router.js`), lrBase, `${mod}/link-router.js diverged`);
-  }
-
   // file-editor must never write herdr.fileTabs, must NOT duplicate tree code, and must include unified workspace engines
   const feMain = readRepo("overlay/mods/file-editor/main.js");
   assert.ok(!feMain.includes('setShared("herdr.fileTabs"'), "file-editor must not register per-file herdr.fileTabs");

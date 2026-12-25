@@ -39,7 +39,7 @@ import {
   rowMeta,
   shouldRefreshIndex,
 } from "../overlay/mods/file-explorer/docs.js";
-import { DOCVIEW_EXT as CORE_DOCVIEW_EXT } from "../overlay/mods/docview/link-router.js";
+import { DOCVIEW_EXT as CORE_DOCVIEW_EXT } from "../overlay/mods/docview/link-target.js";
 import {
   FAST_SHEETS,
   LEGACY_SHEETS,

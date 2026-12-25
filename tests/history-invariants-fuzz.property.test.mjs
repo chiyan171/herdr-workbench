@@ -14,7 +14,7 @@ import {
   filterForgeItems,
   parseRemoteUrl,
 } from "../overlay/mods/git-panel/forge-core.js";
-import { resolveRevealInFinderCommand, revealInFinderLabel } from "../overlay/mods/editor-links/link-router.js";
+import { resolveRevealInFinderCommand, revealInFinderLabel } from "../overlay/mods/editor-links/open-command.js";
 import { normalizeTargetUrl, parseAgentTerminals } from "../overlay/mods/browser-annotator/annotator-core.js";
 import { columnName } from "../overlay/mods/docview/core.js";
 import { colIndex, resolveZipPath } from "../overlay/mods/docview/ooxml.mjs";
@@ -145,21 +145,10 @@ test("HI-3 [I-HC-NO-CALLER-LEAK]: sanitizeHcEnv strips all caller env keys acros
 });
 
 // HI-4 [I-REVEAL-IN-FINDER-SAFE]: Adversarial paths, file:// URIs, option injection, Windows drive roots & 4-copy byte-identity (seed=0xec57a0c4)
-test("HI-4 [I-REVEAL-IN-FINDER-SAFE]: resolveRevealInFinderCommand safely handles 400 adversarial paths across platforms and all 4 copies stay identical", () => {
+test("HI-4 [I-REVEAL-IN-FINDER-SAFE]: resolveRevealInFinderCommand safely handles 400 adversarial paths across platforms", () => {
   const SEED = 0xec57a0c4;
   const rng = makeRng(SEED);
   const pick = (arr) => arr[Math.floor(rng() * arr.length)];
-
-  // Byte-identity across all 4 link-router.js copies
-  const copies = [
-    "overlay/mods/editor-links/link-router.js",
-    "overlay/mods/file-editor/link-router.js",
-    "overlay/mods/docview/link-router.js",
-    "overlay/mods/git-panel/link-router.js",
-  ].map((rel) => fs.readFileSync(path.join(REPO_ROOT, rel), "utf8"));
-  for (let i = 1; i < copies.length; i++) {
-    assert.equal(copies[i], copies[0], `link-router.js copy #${i} drifted from canonical`);
-  }
 
   // Adversarial rejections: control chars (\0, \r, \n), empty, leading-dash option injection
   for (const bad of ["", "   ", "\t\n", "/tmp/a\0b", "/tmp/a\nb", "/tmp/a\rb", "-R", "-a", "--args", "-foo.txt", null, undefined, 123]) {

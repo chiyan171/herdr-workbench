@@ -26,7 +26,7 @@ export const PROTECTED_INVARIANT_IDS = Object.freeze([
   ...idRange("LINT-PERF-", 1, 5), ...idRange("DV", 1, 11), ...idRange("FW", 18, 21), ...idRange("WV", 1, 12),
 ]);
 
-// IDs a doc names, ranges spelled out: "LINT-PERF-1..5", "DV1..DV11", "LINT-RC2".
+// IDs a doc names, ranges spelled out: "LINT-PERF-1..5", "DV1..DV11", "LINT-SSOT-1".
 export function citedInvariantIds(text) {
   const out = new Set();
   for (const m of String(text).matchAll(/\b(LINT-[A-Z0-9]+(?:-[A-Z0-9]+)*?-?|[A-Z]{2,3})(\d+)(?:\.\.(?:\1)?(\d+))?\b/g)) {
@@ -561,8 +561,8 @@ for (const mod of mods) {
       }
     }
 
-    // LINT-PERF-2: Reject dotall `[\s\S]*?` and lookbehind `(?<` in hot render parsers (forge-core.js & link-router.js)
-    if (rel === "overlay/mods/git-panel/forge-core.js" || file === "link-router.js") {
+    // LINT-PERF-2: Reject dotall `[\s\S]*?` and lookbehind `(?<` in hot render parsers (forge-core.js, link-target.js & link-scan.js)
+    if (rel === "overlay/mods/git-panel/forge-core.js" || file === "link-target.js" || file === "link-scan.js") {
       if (src.includes("[\\s\\S]*?") || /\(\?<[!=]/.test(src)) {
         fail(rel, 1, "LINT-PERF-2", "Dotall/lookbehind regex forbidden in hot render scanner; use strict linear O(N) scan");
       }
@@ -892,23 +892,6 @@ if (fs.existsSync(installShPath)) {
   const installSrc = fs.readFileSync(installShPath, "utf8");
   for (const v of checkInstallScriptInvariants(installSrc, "install.sh")) {
     fail(v.file, v.line, v.rule, v.msg);
-  }
-}
-
-// LINT-RC2: Byte-identical duplicated helper files across mods
-for (const [file, groupMods] of [
-  ["app-config.js", ["powertools-settings", "file-explorer", "project-search", "spaces-sidebar"]],
-  ["link-router.js", ["docview", "editor-links", "file-editor", "git-panel", "web-viewer"]],
-  ["models.js", ["git-panel", "scheduler"]],
-  ["tab-tools.js", ["pane-names", "tabs-names"]],
-  ["session-ref.js", ["session-manager", "mark-agents-unread", "pane-names", "scheduler"]],
-]) {
-  const base = fs.readFileSync(path.join(MODS_DIR, groupMods[0], file), "utf8");
-  for (let i = 1; i < groupMods.length; i++) {
-    const cur = fs.readFileSync(path.join(MODS_DIR, groupMods[i], file), "utf8");
-    if (cur !== base) {
-      fail(`overlay/mods/${groupMods[i]}/${file}`, 1, "LINT-RC2", `Drifted from overlay/mods/${groupMods[0]}/${file}`);
-    }
   }
 }
 

@@ -14,9 +14,9 @@ import {
   resolveOwnPane, shouldCaptureOverlayBackdrop, shouldResyncFromDaemonState, shouldRetryWebViewDaemonError,
   shouldShowLiveWebView, shouldSkipWebSync, webTabLabel,
 } from "./core.js";
-import { askHost } from "./host-files.js";
+import { HOST_GAVE_UP, WIDTH_NAMES, askHost, countHostStart } from "./host-files.js";
 import { openTunnel, tunnelTo } from "./port-tunnel.js";
-import { HOST_GAVE_UP, WIDTH_NAMES, countHostStart, resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./link-router.js";
+import { resolveExternalOpenCommand, resolveRevealInFinderCommand, revealInFinderLabel } from "./open-command.js";
 import { OPEN_OVERLAYS_KEY } from "./overlay-guard.js";
 import {
   OVERLAY_PREP_ACK_KEY,

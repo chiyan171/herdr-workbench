@@ -5,16 +5,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
-  DOCVIEW_EXT,
-  HTML_EXT,
-  EXTERNAL_ONLY_EXT,
-  classifyTarget,
-  scanLinks,
-  autolinkMarkdown,
-  revealInFinderLabel,
-  resolveRevealInFinderCommand,
-} from "../overlay/mods/editor-links/link-router.js";
+import { DOCVIEW_EXT, HTML_EXT, EXTERNAL_ONLY_EXT, classifyTarget } from "../overlay/mods/editor-links/link-target.js";
+import { scanLinks, autolinkMarkdown } from "../overlay/mods/docview/link-scan.js";
+import { revealInFinderLabel, resolveRevealInFinderCommand } from "../overlay/mods/editor-links/open-command.js";
 import * as edit from "../overlay/mods/file-editor/edit.js";
 import { DOC_CATEGORIES, DOCVIEW_EXT as FE_DOCVIEW_EXT, SOURCE_EDITABLE_EXT, isExternalOnlyFile } from "../overlay/mods/file-explorer/docs.js";
 import { activeWebUrlForTab, isWebTab } from "../overlay/mods/tabs-names/tab-tools.js";

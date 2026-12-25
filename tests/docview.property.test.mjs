@@ -12,7 +12,7 @@ import {
   extractErrorLine, logicalBox, macFonts, needsRegistryWrite, parseDelimited,
   resolveTargetMachine, sheetsFromHtml, shouldApplyExactUpgrade, shouldConsumeOpen, sizeFromBytes,
 } from "../overlay/mods/docview/core.js";
-import { DOCVIEW_EXT } from "../overlay/mods/docview/link-router.js";
+import { DOCVIEW_EXT } from "../overlay/mods/docview/link-target.js";
 import {
   parseDelimitedBuffer, parseDocxBuffer, parsePptxBuffer, parseXlsxBuffer, resolveZipPath,
 } from "../overlay/mods/docview/ooxml.mjs";
