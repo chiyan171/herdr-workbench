@@ -23,10 +23,10 @@ const FLAG = { claude: /^(--resume|-r)$/, codex: /^resume$/, antigravity: /^(--c
 export const split = (line) => [...line.matchAll(/(?:'[^']*'|\\.|[^\s'\\])+/g)].map(([w]) => w.replace(/'([^']*)'|\\(.)/g, (_m, a, b) => a ?? b));
 
 /**
- * `sendMs`: a send comes back this long after it was typed. `clearFails`: `clear` ends with an error, as without a terminfo
+ * `sendMs`: a send comes back this long after it was typed, as the core waits for a turn to start. `clearFails`: `clear` ends with an error, as without a terminfo
  * entry. `gone`: sessions that no agent can open any more.
  */
-export function makeDesk({ sendMs = 0, clearFails = false, gone = new Set() } = {}) {
+export function makeDesk({ sendMs = 5200, clearFails = false, gone = new Set() } = {}) {
   const tabs = new Map(), signals = [], sending = new Set();
   let pid = 1000;
   const at = (address) => tabs.get(String(address));
@@ -106,7 +106,7 @@ export function makeDesk({ sendMs = 0, clearFails = false, gone = new Set() } = 
   const runner = {
     hcGet: async (address) => (at(address) ? look(at(address)) : { state: "missing" }),
     hcRead: async (address, lines = 45) => { const t = at(address); return t ? [...t.screen.slice(0, -1), t.fg ? t.screen.at(-1) : (t.screen.at(-1) ?? "") + t.typed].slice(-Math.max(lines, 1)).join("\n") : ""; },
-    hcExec: async (args) => {
+    hcExec: async (args, timeoutMs = 4500) => {
       const [cmd, address] = args;
       if (cmd === "exec") {
         const script = args.at(-1), kill = /kill -(\w+) (?:-- -)?(\d+)/.exec(script), file = /sessions\/(\d+)\.json/.exec(script);
@@ -126,16 +126,17 @@ export function makeDesk({ sendMs = 0, clearFails = false, gone = new Set() } = 
       t.sent.push(line);
       if (t.fg || t.other) t.got.push(line);
       else { const all = t.typed + line; t.typed = ""; enter(t, all); }
-      // A slow one does not keep the test from ending.
-      const job = new Promise((r) => { const timer = setTimeout(r, sendMs); if (sendMs > 999) timer.unref(); }).then(() => { sending.delete(job); });
+      const job = new Promise((r) => setTimeout(r, Math.min(sendMs, timeoutMs))).then(() => { sending.delete(job); });
       sending.add(job);
       await job;
-      return ok();
+      return sendMs > timeoutMs ? no(`rpc timeout (${timeoutMs}ms) on terminal.send`) : ok();
     },
     hcKill: async (address) => { const t = at(address); if (!t) return { code: 0, alreadyGone: true, viaRpc: true }; t.closed = true; t.fg = null; return { code: 0, result: { state: "finished" }, viaRpc: true }; },
   };
   return {
     tabs, runner, signals, sending, kill: signal,
+    /** All terminals that have not ended, as `terminals()` lists them. */
+    terminals: () => [...tabs.values()].filter((t) => !t.closed).map(look).filter(Boolean),
     /**
      * A tab with `agent` in it, started with `argv`, that now talks in session `id` (none: nobody has said anything).
      * `above`: what stood on the screen before it. `lag`: looks that still show an agent that has left. `rc`: looks a slow
@@ -151,4 +152,31 @@ export function makeDesk({ sendMs = 0, clearFails = false, gone = new Set() } = 
       return t;
     },
   };
+}
+
+/**
+ * Runs `job` with waits that take no time: the clock jumps to the next one that is due when nothing else is left to do. So the
+ * workers wait as long as they really do, and a busy computer changes nothing.
+ */
+export async function noTime(job) {
+  const real = { setTimeout, clearTimeout }, { now } = Date, due = new Set(), turn = () => new Promise((r) => setImmediate(r));
+  let at = now(), done = false;
+  globalThis.setTimeout = (fn, ms, ...args) => { const t = { at: at + Math.max(Number(ms) || 0, 0), run: () => fn(...args), ref: () => t, unref: () => t }; due.add(t); return t; };
+  globalThis.clearTimeout = (t) => { due.delete(t); };
+  Date.now = () => at;
+  try {
+    const end = job().finally(() => { done = true; });
+    end.catch(() => {});
+    for (;;) {
+      await turn();
+      await turn();
+      if (done) return await end;
+      let next = null;
+      for (const t of due) if (!next || t.at < next.at) next = t;
+      if (!next) continue;
+      due.delete(next);
+      at = Math.max(at, next.at);
+      next.run();
+    }
+  } finally { Object.assign(globalThis, real); Date.now = now; }
 }
