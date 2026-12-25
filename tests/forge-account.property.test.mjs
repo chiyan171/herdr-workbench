@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -12,7 +13,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { accountEnv, readForgeConfig } from "../overlay/mods/git-panel/account-env.mjs";
 import { accountFor, accountHosts, accountOf, bindAccount, bindPlaces } from "../overlay/mods/git-panel/forge-account.js";
-import { buildForgeEnvPairs, deleteForgeProfile, detectRemotes, extractLocalForgeDefaults, normalizeForgeConfig, repoMatchesConfiguredHost, selectForgeProfile, upsertForgeProfile } from "../overlay/mods/git-panel/forge-core.js";
+import { buildForgeEnvPairs, deleteForgeProfile, detectRemotes, extractLocalForgeDefaults, normalizeForgeConfig, repoMatchesConfiguredHost, selectForgeProfile, tokenGoesTo, upsertForgeProfile } from "../overlay/mods/git-panel/forge-core.js";
+import { certificate } from "./tls.mjs";
 
 const HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "forge-account-"))), at = (...p) => path.join(HOME, ...p);
 after(() => fs.rmSync(HOME, { recursive: true, force: true }));
@@ -287,21 +289,55 @@ test("FA8: on Windows no shell sees the account", async () => {
   } finally { W.home = HOME; }
 });
 
-test("FA9: an attachment is fetched as the account of its repository, and a server it is sent on to gets no token", { skip: NO_SH }, async (t) => {
-  const got = [], serve = async (name, answer) => {
-    const s = http.createServer((q, r) => { got.push([name, q.headers.authorization ?? q.headers["private-token"] ?? null]); answer(r); });
+test("FA9: an attachment is fetched as the account of its repository, and only that account's own server gets the token", { skip: NO_SH }, async (t) => {
+  const got = [], tls = certificate(at(".")), serve = async (name, secure, answer) => {
+    const said = (q, r) => { got.push([name, q.headers.authorization ?? null]); answer(r); }, s = secure ? https.createServer(tls, said) : http.createServer(said);
     await new Promise((r) => s.listen(0, "127.0.0.1", r));
     t.after(() => s.close());
     return s.address().port;
   };
-  const store = await serve("store", (r) => r.end("picture"));
-  const forge = await serve("forge", (r) => r.writeHead(302, { location: `http://localhost:${store}/x` }).end());
-  await cli.saveForgeConfig({ gitlab: { activeProfileId: "a", profiles: [{ id: "a", host: "127.0.0.1", token: "glpat-a" }, { id: "b", host: "127.0.0.1", token: "glpat-b" }], bindings: { "127.0.0.1/team": "b" } } });
-  const { localPath } = await cli.downloadForgeAttachment("gitlab", { url: `http://127.0.0.1:${forge}/x.png`, name: "x", ext: "png" }, { repo: "127.0.0.1/team/app" });
-  assert.equal(fs.readFileSync(localPath, "utf8"), "picture");
-  assert.deepEqual(got, [["forge", "Bearer glpat-b"], ["store", null]]);
+  fs.writeFileSync(at(".curlrc"), "insecure\n");
+  t.after(() => fs.rmSync(at(".curlrc")));
+  const store = await serve("store", true, (r) => r.end("picture"));
+  const forge = await serve("forge", true, (r) => r.writeHead(302, { location: `https://127.0.0.1:${store}/x` }).end());
+  const plain = await serve("plain", false, (r) => r.end("picture")), own = `127.0.0.1:${forge}`;
+  const accounts = (host) => ({ gitlab: { activeProfileId: "a", profiles: [{ id: "a", host, token: "glpat-a" }, { id: "b", host, token: "glpat-b" }], bindings: { [`${host}/team`]: "b" } } });
+  const fetched = async (url, name, host) => {
+    got.length = 0;
+    const { localPath } = await cli.downloadForgeAttachment("gitlab", { url, name, ext: "png" }, { repo: `${host}/team/app` });
+    assert.equal(fs.readFileSync(localPath, "utf8"), "picture");
+    return got.map((g) => [...g]);
+  };
+  await cli.saveForgeConfig(accounts(own));
+  assert.deepEqual(await fetched(`https://${own}/x.png`, "x", own), [["forge", "Bearer glpat-b"], ["store", null]], "not to the server it is sent on to, which is only another port");
+  assert.deepEqual(await fetched(`https://127.0.0.1:${store}/y.png`, "y", own), [["store", null]], "another port is another server");
+  assert.ok((await fetched(`https://127.0.0.1:x@127.0.0.1:${store}/z.png`, "z", own)).every(([, a]) => !/glpat/.test(a)), "the name of the server as a user name");
+  await cli.saveForgeConfig(accounts(`127.0.0.1:${plain}`));
+  assert.deepEqual(await fetched(`http://127.0.0.1:${plain}/p.png`, "p", `127.0.0.1:${plain}`), [["plain", null]], "not over plain http");
   assert.doesNotMatch(JSON.stringify(W.ran), /glpat-/);
   assert.deepEqual(left(), []);
+});
+
+test("FA9b: whose server an address is", () => {
+  for (const [provider, host, address, goes] of [
+    ["github", "", "https://github.com/user-attachments/assets/1", true], ["github", "github.com", "https://raw.githubusercontent.com/o/r/main/a.png", true], ["github", "GitHub.com", "https://api.github.com/x", true],
+    ["github", "ghe.corp", "https://ghe.corp/a.png", true], ["github", "ghe.corp", "https://raw.githubusercontent.com/o/r/main/a.png", false], ["github", "ghe.corp", "https://github.com/a", false], ["github", "ghe.corp", "https://api.github.com/a", false],
+    ["github", "ghe.corp", "http://ghe.corp/a.png", false], ["github", "ghe.corp", "https://ghe.corp:x@evil.test/a.png", false], ["github", "ghe.corp", "https://ghe.corp@evil.test/a.png", false], ["github", "ghe.corp", "https://me@ghe.corp/a.png", false],
+    ["github", "ghe.corp", "https://evil.test\\@ghe.corp/a.png", false], ["github", "ghe.corp", "https://ghe.corp.evil.test/a", false], ["github", "ghe.corp", "https://evil.test/ghe.corp", false], ["github", "ghe.corp", "https://ghe.corp:8443/a", false],
+    ["gitlab", "gitlab.corp:8443", "https://gitlab.corp:8443/a", true], ["gitlab", "gitlab.corp:8443", "https://gitlab.corp/a", false], ["gitlab", "gitlab.corp", "https://GITLAB.corp:443/a", true], ["gitlab", "", "https://gitlab.com/a", true],
+    ["gitlab", "", "https://github.com/a", false], ["gitlab", "gitlab.corp", "ssh://gitlab.corp/a", false], ["gitlab", "gitlab.corp", "", false], ["gitlab", "gitlab.corp", "/uploads/a", false],
+  ]) assert.equal(tokenGoesTo(address, provider, host), goes, `${host || provider}: ${address}`);
+});
+
+test("FA9c: a GitLab server is asked with the one header that is dropped when it sends the question on", { skip: NO_SH }, async () => {
+  const seen = [];
+  globalThis.fetch = async (url, { headers }) => { seen.push([new URL(url).origin, headers]); return Response.json([]); };
+  await cli.saveForgeConfig({ gitlab: { activeProfileId: "a", profiles: [{ id: "a", host: "gitlab.corp", token: "glpat-a" }] } });
+  await cli.listItems("gitlab", { cwd: HOME, repo: "gitlab.corp/o/r" });
+  await cli.listRepos("gitlab", { cwd: HOME });
+  await cli.readMe("gitlab", { cwd: HOME, repo: "gitlab.corp/o/r" });
+  assert.equal(seen.length, 3);
+  for (const one of seen) assert.deepEqual(one, ["https://gitlab.corp", { Authorization: "Bearer glpat-a" }]);
 });
 
 test("FA10: accounts that are being written are waited for, and are never taken for none", { skip: NO_SH }, async () => {

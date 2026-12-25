@@ -92,6 +92,15 @@ export function repoMatchesConfiguredHost(repo, cfgHost, provider) {
   return repoHp === cfgHp;
 }
 
+/** Whether the token of the account on `host` may go to `address`, which a server or somebody's text chose: over https, to that server's own port and nowhere else. */
+export function tokenGoesTo(address, provider, host) {
+  try {
+    const at = new URL(address), own = new URL(`https://${normHostPort(host) || (provider === "gitlab" ? "gitlab.com" : "github.com")}`).host;
+    return at.protocol === "https:" && !at.username && !at.password
+      && (at.host === own || (own === "github.com" && ["api.github.com", "raw.githubusercontent.com"].includes(at.host)));
+  } catch { return false; }
+}
+
 export function detectRemotes(remoteVerboseText, configuredHosts = {}) {
   const seen = new Set();
   const list = [];

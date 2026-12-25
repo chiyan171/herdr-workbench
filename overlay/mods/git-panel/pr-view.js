@@ -1339,7 +1339,7 @@ export class ForgeController {
           .child(cfgField("配置名称（便于多 Token 快速区分，如 公司主账号 / 客户实例）", this.cfgName))
           .child(cfgField(isGl ? "GitLab 实例域名 (GITLAB_HOST)" : "GitHub 域名 (GH_HOST)", this.cfgHost))
           .child(cfgField(
-            isGl ? "个人访问令牌 GITLAB_TOKEN（默认脱敏掩码，仅保存在本机 0600 配置文件）" : "个人访问令牌 GH_TOKEN（默认脱敏掩码，仅保存在本机 0600 配置文件）",
+            isGl ? "个人访问令牌 GITLAB_TOKEN（只存在本机；在 SSH 机器上检出时，会临时交给那台机器用一次）" : "个人访问令牌 GH_TOKEN（只存在本机；在 SSH 机器上检出时，会临时交给那台机器用一次）",
             this.cfgToken,
             div().id(`fg-cfg-tok-vis-${this.provider}`).flex_none().px(5).py(2).rounded(4).text_size(10.5).text_color(t.muted).cursor_pointer()
               .hover((s) => s.bg(t.hover).text_color(t.foreground))

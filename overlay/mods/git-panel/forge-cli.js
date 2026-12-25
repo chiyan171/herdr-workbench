@@ -12,7 +12,7 @@ import {
   normalizeForgeConfig, normalizeGithubPr, normalizeGithubRepo,
   normalizeGitlabMr, normalizeGitlabRepo, recordSyncDirectory,
   repoMatchesConfiguredHost, resolveRepoCloneUrl, resolveVerifiedRemoteEntry,
-  selectForgeProfile,
+  selectForgeProfile, tokenGoesTo,
 } from "./forge-core.js";
 import { buildPureGitCheckoutSpec, stripLocalProxyEnv } from "./remote-batch.js";
 
@@ -327,7 +327,7 @@ export async function testForgeConnection(provider, cfg, { cwd, on } = {}) {
           return { ok: true, user: login, detail: `已连接 GitHub (${cfg.host || "github.com"}) · 账号 @${login}` };
         }
         if (cfg.host) {
-          const u = await fetchJson(`https://${cfg.host}/api/v4/user`, { "PRIVATE-TOKEN": cfg.token });
+          const u = await fetchJson(`https://${cfg.host}/api/v4/user`, gitlabHeaders(cfg.token));
           const user = String(u?.username || u?.name || "ok");
           return { ok: true, user, detail: `已连接 GitLab (${cfg.host}) · 账号 @${user}` };
         }
@@ -434,6 +434,8 @@ const githubHeaders = (token, accept = "application/vnd.github+json") => ({
   Accept: accept,
   "User-Agent": "herdr-git-panel",
 });
+// Not PRIVATE-TOKEN: only this header is dropped when a server sends the request on to another one.
+const gitlabHeaders = (token) => ({ Authorization: `Bearer ${token}` });
 const stripHostPrefix = (repo, host) => {
   const s = String(repo ?? "").trim();
   const h = String(host ?? "").trim();
@@ -518,7 +520,7 @@ export async function readMe(provider, { cwd, on, repo = "", force = false } = {
           const u = await fetchJson(`${apiHost}/user`, { Authorization: `Bearer ${fullCfg.token}`, Accept: "application/vnd.github+json", "User-Agent": "herdr-git-panel" });
           user = String(u?.login || "");
         } else if (fullCfg.host) {
-          const u = await fetchJson(`https://${fullCfg.host}/api/v4/user`, { "PRIVATE-TOKEN": fullCfg.token });
+          const u = await fetchJson(`https://${fullCfg.host}/api/v4/user`, gitlabHeaders(fullCfg.token));
           user = String(u?.username || u?.name || "");
         }
       } catch {}
@@ -580,7 +582,7 @@ export async function listItems(provider, { cwd, on, repo = "", state = "open", 
           } else {
             url = `https://${fullCfg.host}/api/v4/merge_requests?scope=all&state=${glState}&per_page=25`;
           }
-          const raw = await fetchJson(url, { "PRIVATE-TOKEN": fullCfg.token });
+          const raw = await fetchJson(url, gitlabHeaders(fullCfg.token));
           if (!Array.isArray(raw)) throw restStrictError("GitLab REST returned non-array MR list");
           return raw.map(normalizeGitlabMr);
         }
@@ -691,7 +693,7 @@ export async function listRepos(provider, { cwd, on, force = false } = {}) {
           return dedupe(raw.map(normalizeGithubRepo));
         }
         if (provider === "gitlab" && fullCfg.host) {
-          const hdrs = { "PRIVATE-TOKEN": fullCfg.token };
+          const hdrs = gitlabHeaders(fullCfg.token);
           const p1 = await fetchJson(`https://${fullCfg.host}/api/v4/projects?membership=true&simple=true&order_by=last_activity_at&sort=desc&per_page=100&page=1`, hdrs);
           if (!Array.isArray(p1)) throw restStrictError("GitLab REST projects page 1 non-array");
           let raw = p1;
@@ -810,7 +812,7 @@ export async function viewItem(provider, number, { cwd, on, repo = "", force = f
           return norm;
         }
         if (provider === "gitlab" && fullCfg.host) {
-          const hdrs = { "PRIVATE-TOKEN": fullCfg.token };
+          const hdrs = gitlabHeaders(fullCfg.token);
           const proj = encodeURIComponent(stripHostPrefix(repo, fullCfg.host));
           const base = `https://${fullCfg.host}/api/v4/projects/${proj}/merge_requests/${number}`;
           const [mr, ch, notes, commits, pipes] = await Promise.all([
@@ -865,7 +867,7 @@ export async function readItemDiff(provider, number, { cwd, on, repo = "" } = {}
       }
       if (provider === "gitlab" && fullCfg.host) {
         const proj = encodeURIComponent(stripHostPrefix(repo, fullCfg.host));
-        const ch = await fetchJson(`https://${fullCfg.host}/api/v4/projects/${proj}/merge_requests/${number}/changes`, { "PRIVATE-TOKEN": fullCfg.token });
+        const ch = await fetchJson(`https://${fullCfg.host}/api/v4/projects/${proj}/merge_requests/${number}/changes`, gitlabHeaders(fullCfg.token));
         if (Array.isArray(ch?.changes)) {
           return ch.changes.map((c) => `--- a/${c.old_path || c.new_path}\n+++ b/${c.new_path || c.old_path}\n${c.diff || ""}`).join("\n");
         }
@@ -1084,7 +1086,9 @@ function safeAttachName(name, ext) {
 }
 
 export async function downloadForgeAttachment(provider, attachment, { repo = "" } = {}) {
-  const url = String(attachment?.url ?? "").trim();
+  let url;
+  // curl gets the address as it was read here: the two may not agree on whose it is.
+  try { url = new URL(String(attachment?.url ?? "").trim()).href; } catch { url = ""; }
   if (!/^https?:\/\//i.test(url)) throw new Error("无效的附件地址");
   const fullCfg = accountOf((await loadForgeConfig())[provider], provider, repo);
   const dir = `${appHome()}/data/git-panel/attachments`;
@@ -1097,12 +1101,9 @@ export async function downloadForgeAttachment(provider, attachment, { repo = "" 
   if (exists) return { localPath, relPath };
 
   await mkdir(dir, { recursive: true }).catch(() => {});
-  const urlHost = (/^https?:\/\/([^/:]+)/i.exec(url)?.[1] ?? "").toLowerCase();
-  const cfgHost = String(fullCfg.host || (provider === "github" ? "github.com" : "")).toLowerCase();
-  const sameHost = Boolean(urlHost && cfgHost && (urlHost === cfgHost || (provider === "github" && (urlHost === "github.com" || urlHost === "api.github.com" || urlHost === "raw.githubusercontent.com"))));
-  const args = ["-fsSL", "--max-time", "30", "-o", `${localPath}.tmp`];
+  const args = ["-fsSL", "--globoff", "--max-time", "30", "-o", `${localPath}.tmp`];
   // Both servers take this header, and it is the one that curl drops when it is sent on to another server.
-  const secrets = [sameHost && fullCfg.token && `header = ${JSON.stringify(`Authorization: Bearer ${fullCfg.token}`)}`, fullCfg.proxy && `proxy = ${JSON.stringify(fullCfg.proxy)}`].filter(Boolean);
+  const secrets = [fullCfg.token && tokenGoesTo(url, provider, fullCfg.host) && `header = ${JSON.stringify(`Authorization: Bearer ${fullCfg.token}`)}`, fullCfg.proxy && `proxy = ${JSON.stringify(fullCfg.proxy)}`].filter(Boolean);
   const secretFile = secrets.length ? privateFile("curl") : "";
   if (secretFile) {
     await writePrivate(secretFile, secrets.join("\n"));
