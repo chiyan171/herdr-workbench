@@ -4,6 +4,7 @@ import { appHome, exec, home } from "herdr";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { fileExists, findNodeBin, findToolBin, isWinPlatform, psQuote } from "./platform-runtime.js";
 import { askHelper } from "./pr-store.js";
+import { splitRepo } from "./review-core.js";
 const app = () => herdr.window?.();
 import { accountFor, accountHosts, accountOf, bindAccount, serverOf, withFound } from "./forge-account.js";
 import {
@@ -977,24 +978,21 @@ export async function commentItem(provider, number, body, { cwd, on, repo = "" }
   return out;
 }
 
-// { noteError } when the review is in and its text is not.
-export async function reviewItem(provider, number, { action = "approve", body = "" } = {}, { cwd, on, repo = "" } = {}) {
-  if (provider === "github") {
-    const args = ["pr", "review", String(number)];
-    if (action === "approve") args.push("--approve");
-    else if (action === "request-changes") args.push("--request-changes");
-    else args.push("--comment");
-    if (body.trim()) args.push("--body", body.trim());
-    if (repo) args.push("--repo", repo);
-    await runCli("github", args, { cwd, on, repo });
-    clearForgeCache("list:github:"); clearForgeCache("view:github:");
-    return null;
-  }
-  const sub = action === "revoke" ? "revoke" : "approve";
-  const args = ["mr", sub, String(number)];
-  if (repo) args.push("-R", repo);
-  await runCli("gitlab", args, { cwd, on, repo });
-  clearForgeCache("list:gitlab:"); clearForgeCache("view:gitlab:");
+// `sha`: the commit the person saw, which is what gets the verdict. { noteError } when the review is in and its text is not.
+export async function reviewItem(provider, number, { action = "approve", body = "", sha } = {}, { cwd, on, repo }) {
+  if (!sha) throw new Error("还没有读到它的提交。先刷新，看过再评审");
+  const moved = (now) => new Error(`没有提交：你看过的是 ${sha.slice(0, 7)}${now ? `，现在是 ${now.slice(0, 7)}` : ""}，有新的提交。刷新看过再评审`);
+  try {
+    if (provider === "github") {
+      // `gh pr review` takes whatever commit is the newest and has no way to name one.
+      const at = splitRepo(provider, repo), api = (...args) => runCli("github", ["api", "--hostname", at.host, ...args], { cwd, on, repo }), item = `repos/${at.path}/pulls/${number}`;
+      const now = (await api(item, "--jq", ".head.sha")).trim();
+      if (now !== sha) throw moved(now);
+      await api("--method", "POST", `${item}/reviews`, "-f", `event=${action === "approve" ? "APPROVE" : "REQUEST_CHANGES"}`, "-f", `commit_id=${sha}`, "-f", `body=${body.trim()}`);
+      return null;
+    }
+    await runCli("gitlab", ["mr", "approve", String(number), "--sha", sha, "-R", repo], { cwd, on, repo }).catch((e) => { throw /\b409\b|does not match/i.test(e.message) ? moved() : e; });
+  } finally { clearForgeCache(`list:${provider}:`); clearForgeCache(`view:${provider}:`); }
   if (!body.trim()) return null;
   // glab approves without a text, so the text goes as a comment. By now the approval is through, whatever happens to it.
   return commentItem("gitlab", number, body, { cwd, on, repo }).then(() => null, (e) => ({ noteError: String(e?.message ?? e) }));

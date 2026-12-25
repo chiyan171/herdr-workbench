@@ -79,9 +79,9 @@ export function patchLines(patch) {
 const STATES = { comment: "COMMENTED", approve: "APPROVED", request_changes: "CHANGES_REQUESTED" };
 
 // Whether a review that GitHub has ({ state, body, comments: { totalCount, nodes: [{ path, body }] } }) is what was
-// sent: { event, body, comments: [{ path, body }] }.
+// sent: { event, body, comments: [{ path, body }] }. A push can have dismissed a verdict since.
 export function isSameReview(there, sent) {
-  if (there.state !== STATES[sent.event] || !sameText(there.body, sent.body) || there.comments.totalCount !== sent.comments.length) return false;
+  if ((there.state !== STATES[sent.event] && (there.state !== "DISMISSED" || sent.event === "comment")) || !sameText(there.body, sent.body) || there.comments.totalCount !== sent.comments.length) return false;
   const left = [...sent.comments];
   return there.comments.nodes.every((c) => {
     const at = left.findIndex((s) => s.path === c.path && sameText(s.body, c.body));

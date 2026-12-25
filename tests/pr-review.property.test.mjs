@@ -532,6 +532,69 @@ test("a GitLab without draft notes gets each comment once, also when the answer 
   assert.equal(w.mine().drafts.length, 0);
 });
 
+test("a review goes out once, also when the account changes before it is sent or after an answer got lost", posix, async () => {
+  for (const more of [{ provider: "github" }, { provider: "gitlab" }, { provider: "gitlab", noDrafts: true }]) {
+    const { provider } = more, publish = provider === "github" ? "POST .*/reviews$" : more.noDrafts ? "POST .*/discussions$" : "bulk_publish";
+    const said = (w) => (provider === "github" ? w.read().reviews.map((r) => [r.author, r.comments[0].body]) : w.read().threads.map((x) => [x.notes[0].author.username, x.notes[0].body]));
+    const be = (w, me) => { w.fault(); w.state.me = me; w.save(); };
+    // [who sends first, what becomes of it, who it is then, what is on the server in the end]
+    for (const [first, how, then, there] of [["work", "lost", "work", "work"], ["me", "lost", "work", "me"], ["me", "down", "work", "work"]]) {
+      const w = world(provider, more), d = await pane(w);
+      await comment(d, line("extra"), "once");
+      const view = await reviewDialog(d);
+      be(w, first); // the window read it as "me"
+      w.fault({ match: publish, times: 1, how, blind: true });
+      await submit(view);
+      assert.match(says(view), /还不知道这次有没有发出/);
+      be(w, then);
+      await submit(view);
+      assert.deepEqual([said(w), w.mine().drafts.length], [[[there, "once"]], 0], `${JSON.stringify(more)} ${first} ${how} ${then}`);
+    }
+  }
+});
+
+test("the last step is about one commit, and closes when another one is read under it", posix, async () => {
+  for (const provider of ["github", "gitlab"]) {
+    const w = world(provider), d = await pane(w), seen = w.state.head, view = await reviewDialog(d);
+    await click(view, "event-approve");
+    w.write("a.txt", w.many(60).toSpliced(29, 2, "thirty", "UNSEEN", "thirty one")); w.commit("pushed meanwhile");
+    await click(view, "refresh"); await click(view, "submit");
+    assert.match(says(view), new RegExp(`提交这次评审？.*提交 ${seen.slice(0, 7)} `, "s"));
+    d.render(cx); await settle(); view.render(cx); await settle(); // the reading ends
+    assert.match(says(view), /没有提交：刚读到新的提交/);
+    assert.ok(!find(view, "last-yes"));
+    assert.deepEqual([w.read().reviews.length, Boolean(w.state.approved)], [0, false]);
+    await click(view, "submit");
+    assert.match(says(view), new RegExp(`提交 ${w.state.head.slice(0, 7)} `));
+    await click(view, "last-yes");
+    assert.ok(provider === "github" ? w.read().reviews[0].sent.commit_id === w.state.head : w.read().approved);
+  }
+});
+
+test("an approval whose answer got lost and that a push took back is known, and said", posix, async () => {
+  const w = world(), d = await pane(w), view = await reviewDialog(d);
+  await click(view, "event-approve");
+  w.fault({ match: "POST .*/reviews$", times: 1, how: "lost", blind: true });
+  await submit(view);
+  assert.match(says(view), /还不知道这次有没有发出/);
+  w.fault(); w.state.reviews[0].state = "DISMISSED"; w.save();
+  await submit(view);
+  assert.match(says(view), /后来又有新的提交，服务器把它作废了/);
+  assert.equal(w.read().reviews.length, 1);
+});
+
+test("what is typed into a reply while it is sent stays", posix, async () => {
+  const w = world("github", { threads: [{ id: "T1", path: "a.txt", line: 30, isResolved: false, isOutdated: false, comments: [{ databaseId: 5, author: "bob", body: "why?", createdAt: "", url: "u" }] }] });
+  const d = await pane(w), view = await reviewDialog(d, "review");
+  await click(view, "reply-T1");
+  view.other.reply.type("first");
+  view.other.sendReply(cx);
+  view.other.reply.type("first, and a second thought");
+  await settle();
+  assert.match(says(view), /已回复/);
+  assert.deepEqual([view.other.reply.value(), w.mine().replies.T1, w.read().threads[0].comments.at(-1).body], ["first, and a second thought", "first, and a second thought", "first"]);
+});
+
 test("a pull request that is not cloned here keeps the patch view and says why; a clone opens the diff", posix, async () => {
   const forge = (remotes) => {
     const f = new ForgeController("github"), opened = [];

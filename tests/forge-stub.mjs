@@ -256,22 +256,23 @@ function gitlabApi(method, where, body) {
   }
   if (rest.startsWith("/draft_notes")) {
     if (S.noDrafts) refuse(404, "404 Not Found");
-    if (rest === "/draft_notes" && method === "GET") return list(S.drafts);
+    const mine = S.drafts.filter((d) => (d.by ?? S.me) === S.me); // nobody sees the drafts of another account
+    if (rest === "/draft_notes" && method === "GET") return list(mine);
     if (rest === "/draft_notes" && method === "POST") {
       only(body, ["note", "position", "in_reply_to_discussion_id", "resolve_discussion"], 400);
       if (!body.note?.trim()) refuse(400, "400 (Bad request) \"Note {:note=>[can't be blank]}\"");
       if (body.position) position(body.position);
-      S.drafts.push({ id: S.next++, note: body.note, position: body.position ?? null });
+      S.drafts.push({ id: S.next++, by: S.me, note: body.note, position: body.position ?? null });
       return S.drafts.at(-1);
     }
     if (rest === "/draft_notes/bulk_publish" && method === "POST") {
       only(body, ["note", "internal", "reviewer_state", "ids"], 400);
       if (body.reviewer_state && !["requested_changes", "reviewed"].includes(body.reviewer_state)) refuse(400, "reviewer_state does not have a valid value");
-      for (const d of [...S.drafts]) publish(d);
+      for (const d of mine) publish(d);
       if (body.reviewer_state && S.reviewer) S.reviewer = body.reviewer_state;
       return null;
     }
-    const one = /^\/draft_notes\/(\d+)(\/publish)?$/.exec(rest), d = one && S.drafts.find((x) => x.id === Number(one[1]));
+    const one = /^\/draft_notes\/(\d+)(\/publish)?$/.exec(rest), d = one && mine.find((x) => x.id === Number(one[1]));
     if (!d) refuse(404, "404 Draft Note Not Found");
     if (method === "PUT" && one[2]) { publish(d); return null; }
     if (method === "DELETE" && !one[2]) { S.drafts = S.drafts.filter((x) => x !== d); return null; }

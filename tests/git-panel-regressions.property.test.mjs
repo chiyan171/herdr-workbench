@@ -136,13 +136,17 @@ function repo(origin) {
 // The pull request view on some repositories, and what it sent to GitHub.
 async function forge(...repos) {
   const sent = [];
-  const pr = (at, number) => ({ number, title: `T${number}`, body: "", state: "OPEN", headRefName: "f", baseRefName: "main", author: { login: "a" }, updatedAt: "2026-01-01T00:00:00Z", url: `https://${at.includes(".com") ? "" : "github.com/"}${at}/pull/${number}`, comments: [], reviews: [], files: [], commits: [] });
+  const head = (number) => String(number).repeat(20);
+  const pr = (at, number) => ({ number, headRefOid: head(number), title: `T${number}`, body: "", state: "OPEN", headRefName: "f", baseRefName: "main", author: { login: "a" }, updatedAt: "2026-01-01T00:00:00Z", url: `https://${at.includes(".com") ? "" : "github.com/"}${at}/pull/${number}`, comments: [], reviews: [], files: [], commits: [] });
   let open = [50, 49], during = async () => {};
   W.forge = async (args) => {
     const said = args.join(" "), at = args[args.indexOf("--repo") + 1];
     if (/^pr list/.test(said)) return JSON.stringify(open.map((n) => pr(at, n)));
     if (/^pr view/.test(said)) return JSON.stringify(pr(at, Number(args[2])));
-    if (/^pr (comment|review)/.test(said)) { sent.push(said); await during(); }
+    const verdict = /^api --hostname (\S+) (?:--method POST )?repos\/(\S+)\/pulls\/(\d+)(\/reviews -f event=(\S+) -f commit_id=(\S+) -f body=([^]*))?/.exec(said);
+    if (verdict && !verdict[4]) return `${head(verdict[3])}\n`;
+    if (verdict) assert.equal(verdict[6], head(verdict[3]), "for the commit that shows");
+    if (verdict || /^pr comment/.test(said)) { sent.push(verdict ? `review ${verdict[3]} ${verdict[5]} ${verdict[7]}` : said); await during(); }
     return "[]";
   };
   W.spaces = [];
@@ -178,7 +182,7 @@ test("GIT-6: a comment stays with the pull request it was written for", async ()
     assert.equal(w.text(), "", what);
     w.sent.length = 0;
     await w.act(ctx, "rev-ap");
-    assert.match(w.sent[0] ?? "", new RegExp(`^pr review ${number} --approve`), what);
+    assert.match(w.sent[0] ?? "", new RegExp(`^review ${number} APPROVE `), what);
     await w.act(ctx, "send-cm");
     assert.equal(w.sent.length, 1, `${what}: an empty comment is not sent`);
     assert.doesNotMatch(w.sent[0], /For o/, what);
@@ -220,12 +224,34 @@ test("GIT-6: a comment sent while another pull request is shown is not offered a
     w.type("For 50");
     w.during(async () => { w.during(async () => {}); await w.show(here, 49); });
     await w.act(here, button);
-    assert.match(w.sent.at(-1), /^pr (comment|review) 50 .*For 50/);
+    assert.match(w.sent.at(-1), /^(pr comment|review) 50 .*For 50/);
     await w.show(here, 49);
     assert.equal(w.text(), "For 49");
     await w.show(here, 50);
     assert.equal(w.text(), "", button);
   }
+});
+
+test("GIT-6b: Approve and Request Changes are for the commit that shows, and not for one that came since", async () => {
+  const w = await forge(repo("https://github.com/o/r.git"), repo("https://gitlab.com/o/r.git")), [here, there] = w.places, seen = "50".repeat(20);
+  const answer = W.forge;
+  await w.show(here, 50);
+  assert.match(text({ node: find(w.draw(here), `fg-rev-ap-${w.f.selectedKey}`) }), /Approve 5050505/);
+  w.type("Looks good");
+  W.forge = async (args) => (args.includes(".head.sha") ? "beef".repeat(10) : answer(args));
+  for (const button of ["rev-ap", "rev-rc"]) {
+    w.sent.length = 0; W.notes = [];
+    await w.act(here, button);
+    assert.deepEqual([w.sent, w.text()], [[], "Looks good"]);
+    assert.match(W.notes.at(-1).body, /你看过的是 5050505，现在是 beefbee，有新的提交/);
+  }
+  W.forge = answer;
+  await w.act(here, "rev-ap");
+  assert.deepEqual(w.sent, ["review 50 APPROVE Looks good"]);
+  await assert.rejects(forgeCli.reviewItem("github", 50, { action: "approve" }, { cwd: here.root, on: null, repo: "o/r" }), /还没有读到它的提交/);
+  // GitLab compares the commit itself.
+  W.forge = async (args) => { assert.equal(args[args.indexOf("--sha") + 1], seen); throw new Error("PUT approve: 409 {message: SHA does not match HEAD of source branch}"); };
+  await assert.rejects(forgeCli.reviewItem("gitlab", 5, { action: "approve", sha: seen }, { cwd: there.root, on: null, repo: "gitlab.com/o/r" }), /你看过的是 5050505，有新的提交/);
 });
 
 test("GIT-6: Approve on GitLab sends the text as a comment, and keeps it when only the approval went through", async () => {
@@ -240,7 +266,7 @@ test("GIT-6: Approve on GitLab sends the text as a comment, and keeps it when on
   const draw = () => f.render(theme, here, true, cx);
   draw(); await settle(); // the list is read first: it is empty
   const approve = async (text) => {
-    f.items = [{ key: "gl-5", number: 5, title: "MR", state: "open", repo: "gitlab.com/o/r" }];
+    f.items = [{ key: "gl-5", number: 5, title: "MR", state: "open", repo: "gitlab.com/o/r", headSha: "c0ffee" }];
     f.selectedKey = "gl-5";
     draw();
     f.commentInput.type(text);
@@ -249,7 +275,7 @@ test("GIT-6: Approve on GitLab sends the text as a comment, and keeps it when on
     await settle();
     return said.filter((s) => /^mr (approve|note) 5/.test(s)).map((s) => s.split(" -R ")[0]);
   };
-  assert.deepEqual(await approve("Looks good"), ["mr approve 5", "mr note 5 -m Looks good"]);
+  assert.deepEqual(await approve("Looks good"), ["mr approve 5 --sha c0ffee", "mr note 5 -m Looks good"]);
   assert.equal(f.commentInput.value(), "", "sent, so it is not offered again");
   assert.match(W.notes[0].title, /成功/);
 
@@ -261,7 +287,7 @@ test("GIT-6: Approve on GitLab sends the text as a comment, and keeps it when on
   assert.match(W.notes[0].body, /503 from GitLab/);
 
   refuse = "mr approve";
-  assert.deepEqual(await approve("Kept too"), ["mr approve 5"]);
+  assert.deepEqual(await approve("Kept too"), ["mr approve 5 --sha c0ffee"]);
   assert.equal(f.commentInput.value(), "Kept too");
   assert.equal(W.notes[0].level, "error");
 });

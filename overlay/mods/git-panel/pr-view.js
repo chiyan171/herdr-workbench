@@ -1554,10 +1554,10 @@ export class ForgeController {
                     this.comment.sent(commentKey, [text]);
                   }, cx, { reloadDetail: true });
                 }, { accent: true, noNotify: true }))
-                .child(actBtn(`fg-rev-ap-${it.key}`, "✓ Approve", (cx) => {
+                .child(actBtn(`fg-rev-ap-${it.key}`, `✓ Approve ${it.headSha?.slice(0, 7) ?? ""}`, (cx) => {
                   const text = this.commentInput.value();
                   this.runAction(ctx, "Approve", async () => {
-                    const left = await forge.reviewItem(this.provider, it.number, { action: "approve", body: text }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
+                    const left = await forge.reviewItem(this.provider, it.number, { action: "approve", body: text, sha: it.headSha }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
                     if (left?.noteError) return { notice: { title: "已批准，但评论没有发出", body: `文字还在，可点「发表评论」重发。${left.noteError}`, level: "warning" } };
                     this.comment.sent(commentKey, [text]);
                   }, cx, { reloadList: true, reloadDetail: true });
@@ -1565,7 +1565,7 @@ export class ForgeController {
                 .when(!isGl, (x) => x.child(actBtn(`fg-rev-rc-${it.key}`, "Request Changes", (cx) => {
                   const text = this.commentInput.value() || "Please address the feedback.";
                   this.runAction(ctx, "Request Changes", async () => {
-                    await forge.reviewItem(this.provider, it.number, { action: "request-changes", body: text }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
+                    await forge.reviewItem(this.provider, it.number, { action: "request-changes", body: text, sha: it.headSha }, { cwd: ctx.root, on: ctx.on, repo: itemRepo });
                     this.comment.sent(commentKey, [text]);
                   }, cx, { reloadList: true, reloadDetail: true });
                 }, { danger: true }))))))
