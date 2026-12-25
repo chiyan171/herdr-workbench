@@ -823,16 +823,17 @@ export async function createSchedulerDaemon({
     const now = Date.now();
     const curSlot = Math.floor(now / 60000);
     const due = [];
+    let mended = false; // kept at once: the next daemon may start after a time that is still to come
     for (const job of jobs) {
       // Left by a clock that was ahead: the task would wait until then. A few minutes are one that was set right, and no reason to run twice.
-      if (job.lastTriggeredSlot > curSlot + 5) job.lastTriggeredSlot = curSlot - 1;
-      job.updatedAt = Math.min(job.updatedAt, now);
+      if (job.lastTriggeredSlot > curSlot + 5) { job.lastTriggeredSlot = curSlot - 1; mended = true; }
+      if (job.updatedAt > now) { job.updatedAt = now; mended = true; }
       if (!job.enabled || job.lastTriggeredSlot >= curSlot) continue;
       let what = "";
       try { what = dueNow(job, now, curSlot); } catch {} // the panel says what is wrong with its times
       if (what) due.push({ job, what, before: job.lastTriggeredSlot });
     }
-    if (!due.length && !saveError) return;
+    if (!due.length && !mended && !saveError) return;
     for (const { job } of due) job.lastTriggeredSlot = curSlot;
     // Noted before they start: a crash in between must not run them again.
     try { saveJobs(); } catch {

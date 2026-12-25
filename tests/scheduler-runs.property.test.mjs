@@ -1479,7 +1479,7 @@ function chance(seed) {
 
 test("SR40: whatever happens to the computer and to its tasks, each time that comes runs once or is said to be missed, a bad end is told, and nothing else runs", { skip: NO_SH }, async (t) => {
   t.after(hurry(globalThis, 4));
-  const SEEDS = [2, 23, 58], MIN = 60000;
+  const SEEDS = [23, 45, 58], MIN = 60000;
   const at = (min) => { const d = new Date(min * MIN), two = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`; };
   const minuteOf = (min) => { const d = new Date(min * MIN); return d.getHours() * 60 + d.getMinutes(); };
   const seen = { late: 0, again: 0, missed: 0, crash: 0, told: 0, quiet: 0, off: 0, ahead: 0, tried: 0, held: 0 };
