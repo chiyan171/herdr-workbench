@@ -8,6 +8,7 @@ import path from "node:path";
 import {
   buildForgeAgentPrompt,
   buildForgeEnvPairs,
+  buildWatchPrompt,
   classifyForgeError,
   detectRemotes,
   extractForgeAttachments,
@@ -15,6 +16,7 @@ import {
   extractLocalForgeDefaults,
   filterForgeItems,
   filterForgeRepos,
+  maskForgeToken,
   normalizeForgeConfig,
   normalizeForgeMarkdown,
   normalizeGithubPr,
@@ -23,6 +25,7 @@ import {
   normalizeGitlabRepo,
   parseRemoteUrl,
   resolveForgeRepoTarget,
+  resolveRepoCloneUrl,
   resolveSelectedItem,
   shortRepoName,
 } from "../overlay/mods/git-panel/forge-core.js";
@@ -40,6 +43,8 @@ import {
   resolveDefaultWriter,
 } from "../overlay/mods/git-panel/models.js";
 import { computeGitLayout } from "../overlay/mods/git-panel/refs-tree.js";
+import { withPlaces } from "../overlay/mods/git-panel/agent-targets.js";
+import { mulberry32 } from "./fuzz-rng.mjs";
 
 test("GF1: parseRemoteUrl & detectRemotes parse GitHub, GHE, GitLab.com, and nested subgroup self-hosted GitLab", () => {
   const ghSsh = parseRemoteUrl("git@github.com:org/repo.git");
@@ -606,5 +611,170 @@ test("AI commit discovery and execution share inherited NVM paths and preserve l
     assert.equal(execFileSync("/bin/sh", ["-c", RUN_WRITER_CMD, "writer", tool, ...args], opts), prompt);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- the faults of the past, as rules over made-up input
+
+const dice = (seed) => {
+  const r = mulberry32(seed), n = (k) => Math.floor(r() * k), of = (list) => list[n(list.length)];
+  return { r, n, of, yes: (p = 0.5) => r() < p, name: () => of(["app", "Tool", "my.site", "a-b_c", "x1", "forge", "github", "team"]) + of(["", n(90), "-x"]) };
+};
+
+test("GF20: a remote is known by its server and path, however its address is written, also on an account's own server", () => {
+  for (let seed = 1; seed <= 600; seed++) {
+    const d = dice(seed), gitlab = d.yes(), own = d.yes(0.6), provider = gitlab ? "gitlab" : "github";
+    // The name of an own server says nothing about what runs there: only the account knows.
+    const host = own ? d.of(["code.corp.test", "git.example.org", "scm", "vcs.lan"]) : `${provider}.com`, port = own && d.yes(0.4) ? String(2000 + d.n(60000)) : "";
+    const place = Array.from({ length: gitlab ? 2 + d.n(3) : 2 }, d.name).join("/"), web = port ? `${host}:${port}` : host;
+    const address = d.of([`https://${web}/${place}`, `https://me:x@${web}/${place}`, `ssh://git@${host}/${place}`, `ssh://git@${host}:22/${place}`, `git@${host}:${place}`, `${host}:${place}`]) + d.of(["", ".git", ".git/", "/"]);
+    const hosts = own ? { [provider]: d.of([web, `https://${web}`, `${web}/`, [`other.test`, web]]) } : {}, got = parseRemoteUrl(d.yes() ? address : ` ${address}\r`, hosts);
+    const said = `seed ${seed}: ${address} with ${JSON.stringify(hosts)}`;
+    assert.ok(got, `${said} is not known`);
+    assert.deepEqual([got.provider, got.hostPort.toLowerCase(), got.repoPath], [provider, web, place], said);
+    // The name it is called by leads back to the same place.
+    const parts = got.spec.split("/");
+    assert.equal((parts.length > 2 ? got.spec : `${provider}.com/${got.spec}`).toLowerCase(), `${web}/${place}`.toLowerCase(), said);
+    const listed = detectRemotes(`up\t${address} (fetch)\nup\t${address} (push)\n`, hosts);
+    assert.equal(listed[provider]?.spec, got.spec, said);
+  }
+});
+
+test("GF21: pull requests of one number in many repositories are each chosen alone", () => {
+  for (let seed = 1; seed <= 200; seed++) {
+    const d = dice(seed), gitlab = d.yes(), places = [...new Set(Array.from({ length: 2 + d.n(8) }, () => `${d.name()}/${d.name()}${d.yes(0.2) ? `/${d.name()}` : ""}`))].filter((p) => gitlab || p.split("/").length === 2), number = 1 + d.n(3);
+    const host = d.of(["", "code.corp.test"]) || (gitlab ? "gitlab.com" : "github.com");
+    const items = places.map((p) => (gitlab ? normalizeGitlabMr({ iid: number, title: p, web_url: `https://${host}/${p}/-/merge_requests/${number}` }) : normalizeGithubPr({ number, title: p, url: `https://${host}/${p}/pull/${number}` })));
+    for (const it of items) {
+      assert.equal(resolveSelectedItem(items, it.key)?.title, it.title, `seed ${seed}: ${it.key}`);
+      assert.equal(items.filter((x) => x.key === it.key).length, 1, `seed ${seed}: ${it.key} is chosen with others`);
+    }
+  }
+});
+
+test("GF22: whoever asks for the current repository gets it or is told that there is none, never all of them", () => {
+  const some = ["", "o/r", "code.corp.test/g/p"];
+  for (const repoMode of ["current", "all", "repo"]) for (const selectedRepo of some) for (const currentRemoteSpec of some) for (const cfgRepo of some) for (const explicitCurrent of [true, false]) {
+    const asked = { repoMode, selectedRepo, currentRemoteSpec, cfgRepo, explicitCurrent }, got = resolveForgeRepoTarget(asked), said = JSON.stringify(asked);
+    if (repoMode === "current") {
+      const its = currentRemoteSpec || cfgRepo; // the remote, or the repository that the account names
+      assert.equal(got.repo, its, said);
+      if (its || explicitCurrent) assert.equal(got.mode, "current", said);
+      assert.equal(got.missingCurrent, !its && explicitCurrent, said);
+    }
+    assert.equal(got.hasCurrentRemote, Boolean(currentRemoteSpec || cfgRepo), said);
+    assert.equal(got.isCrossRepo, got.mode === "all", said);
+  }
+});
+
+test("GF23: the token of glab is read from its file whatever the order, the line ends and the other servers in it", () => {
+  for (let seed = 1; seed <= 300; seed++) {
+    const d = dice(seed), end = d.of(["\n", "\r\n"]), all = ["gitlab.com", "code.corp.test", "gitlab.corp.test"].slice(0, 1 + d.n(3)), mine = d.of(all), tokens = {};
+    const lines = [`git_protocol: ssh`, `host: ${mine}`].sort(() => d.r() - 0.5);
+    if (d.yes()) lines.push("# hosts: of this computer");
+    lines.push("hosts:");
+    for (const host of all) {
+      tokens[host] = d.yes(0.8) ? `glpat-${host.length}${d.n(1e6)}` : "";
+      const about = [`api_host: ${host}`, `api_protocol: https`, `user: me`, `token: ${tokens[host] ? d.of([tokens[host], `"${tokens[host]}"`]) : '""'}`].sort(() => d.r() - 0.5);
+      if (d.yes(0.3)) about.splice(d.n(4), 0, "");
+      lines.push(`    ${host}:${d.of(["", " # mine"])}`, ...about.map((l) => (l ? `        ${l}` : l)));
+    }
+    const { cli } = extractForgeImportSources({ glabConfigYml: lines.join(end) + end }).gitlab;
+    assert.deepEqual([cli.host, cli.token], [mine, tokens[mine]], `seed ${seed}: ${JSON.stringify(lines)}`);
+  }
+});
+
+test("GF24: no line end and no NUL in an account makes a variable of its own, or an argument that no program can be given", () => {
+  for (let seed = 1; seed <= 400; seed++) {
+    const d = dice(seed), dirty = (s) => [...s].flatMap((c) => (d.yes(0.2) ? [c, d.of(["\n", "\r\n", "\0", "\r"])] : [c])).join("") + d.of(["", "\nGH_HOST=evil.test", "\0"]);
+    const provider = d.of(["github", "gitlab"]), clean = { host: d.of(["", "code.corp.test"]), token: "tok-1", proxy: d.of(["", "http://127.0.0.1:1"]) };
+    const pairs = buildForgeEnvPairs(provider, { ...clean, token: dirty(clean.token), proxy: clean.proxy && dirty(clean.proxy) });
+    assert.ok(pairs.every((p) => /^[A-Z_]+=[^\0\r\n]*$/.test(p)), `seed ${seed}: ${JSON.stringify(pairs)}`);
+    assert.deepEqual(pairs.map((p) => p.split("=")[0]), buildForgeEnvPairs(provider, clean).map((p) => p.split("=")[0]), `seed ${seed}`);
+  }
+});
+
+test("GF25: whatever is in an answer beside pull requests, the pull requests are found", () => {
+  for (let seed = 1; seed <= 300; seed++) {
+    const d = dice(seed), me = "me", want = [], list = Array.from({ length: d.n(20) }, (_, i) => {
+      if (d.yes(0.3)) return d.of([null, undefined, 0, "", "text", false, 7]);
+      const it = { refLabel: `#${i}`, number: i, title: d.of(["Fix it", "add"]), author: d.of(["me", "Me", "eve"]), draft: d.yes(), sourceBranch: "x", targetBranch: "main", ...(d.yes() && { reviewers: ["ME"], assignees: ["me"], labels: ["l"] }) };
+      return it;
+    }), role = d.of(["all", "draft", "authored", "review", "assigned"]), query = d.of(["", "fix", "L"]);
+    for (const it of list) {
+      if (!it || typeof it !== "object") continue;
+      const fits = { all: true, draft: it.draft, authored: it.author.toLowerCase() === "me", review: Boolean(it.reviewers), assigned: Boolean(it.assignees) }[role];
+      if (fits && (!query || (query === "fix" ? it.title === "Fix it" : Boolean(it.labels)))) want.push(it.number);
+    }
+    let got;
+    assert.doesNotThrow(() => { got = filterForgeItems(list, { role, query, me }); }, `seed ${seed}`);
+    assert.deepEqual(got.map((x) => x.number), want, `seed ${seed}: ${role} ${query}`);
+  }
+});
+
+test("GF26: a masked token shows at most its kind and its last four letters", () => {
+  for (let seed = 1; seed <= 400; seed++) {
+    const d = dice(seed), kind = d.of(["ghp_", "glpat-", "github_pat_", "gho_", ""]), secret = Array.from({ length: d.n(44) }, () => d.of([..."abcdefghijkmnopqrstuvwxyzABCDEFGH0123456789"])).join(""), token = kind + secret;
+    const shown = maskForgeToken(token);
+    if (!token) { assert.equal(shown, ""); continue; }
+    // Any five letters in a row of the secret part.
+    for (let i = kind ? kind.length : 4; i + 5 <= token.length; i++) assert.ok(!shown.includes(token.slice(i, i + 5)), `seed ${seed}: ${token} shows as ${shown}`);
+    assert.notEqual(shown, token, `seed ${seed}`);
+    if (token.length <= 10) assert.ok(![...secret].some((c) => shown.includes(c)), `seed ${seed}: a short one is not hinted at: ${shown}`);
+  }
+});
+
+test("GF27: a failed check is never left out: of GitHub's list, of GitLab's pipeline with warnings", () => {
+  const states = [["COMPLETED", "SUCCESS"], ["COMPLETED", "NEUTRAL"], ["COMPLETED", "SKIPPED"], ["IN_PROGRESS", ""], ["QUEUED", ""], ["COMPLETED", "FAILURE"], ["COMPLETED", "TIMED_OUT"], ["COMPLETED", "CANCELLED"], ["COMPLETED", "ACTION_REQUIRED"]];
+  for (let seed = 1; seed <= 300; seed++) {
+    const d = dice(seed), list = Array.from({ length: d.n(12) }, (_, i) => { const [status, conclusion] = states[d.n(d.of([5, 9]))]; return { name: `c${i}`, status, conclusion, detailsUrl: `https://ci.test/${i}` }; });
+    const got = normalizeGithubPr({ number: 1, statusCheckRollup: list }), bad = list.filter((c) => ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].includes(c.conclusion)).map((c) => c.name), runs = list.some((c) => !c.conclusion);
+    assert.deepEqual(got.checks.filter((c) => c.state === "fail").map((c) => c.name), bad, `seed ${seed}`);
+    assert.equal(got.ciState === "fail", bad.length > 0, `seed ${seed}`);
+    if (!bad.length) assert.equal(got.ciState === "running", runs, `seed ${seed}`);
+    const group = d.of(["success", "success-with-warnings"]), id = 1 + d.n(1e6), mr = normalizeGitlabMr({ iid: 1, [d.of(["head_pipeline", "pipeline"])]: { id, status: "success", detailed_status: { group } } });
+    assert.equal(/失败/.test(mr.checks[0].name), group !== "success", `seed ${seed}: ${mr.checks[0].name}`);
+    assert.ok(mr.checks[0].name.includes(String(id)));
+  }
+});
+
+test("GF29: an agent hears that all checks passed only when no check failed or runs, and the others by name", () => {
+  for (let seed = 1; seed <= 300; seed++) {
+    const d = dice(seed), provider = d.of(["github", "gitlab"]), rest = Array.from({ length: d.n(d.of([1, 25])) }, (_, i) => ({ name: `job-${i}`, state: d.of(["fail", "running"]) })), others = d.n(3);
+    const said = buildWatchPrompt({ provider, refLabel: "#1", title: "T", state: "open", sourceBranch: "f", targetBranch: "m", author: "a" }, { passed: true, rest, others });
+    assert.equal(/## 检查都通过了/.test(said), !rest.length, `seed ${seed}`);
+    for (const c of rest.slice(0, 20)) assert.match(said, new RegExp(`- ${c.name}：${c.state === "fail" ? "失败" : "还在跑"}`), `seed ${seed}`);
+    if (rest.length) assert.ok(said.includes(`另有 ${rest.length} 个`), `seed ${seed}`);
+    // GitHub does not tell who may write, so nobody is called that.
+    if (others) assert.equal(/写权限/.test(said), provider === "gitlab", `seed ${seed}: ${provider}`);
+  }
+});
+
+test("GF30: agents that can be picked never look the same", () => {
+  for (let seed = 1; seed <= 300; seed++) {
+    const d = dice(seed), titles = ["Claude", "Fix it"], spaces = Array.from({ length: 1 + d.n(3) }, (_, s) => ({ id: `s${s}`, name: d.of(["app", "app", "site"]), tabs: Array.from({ length: 1 + d.n(3) }, (_, i) => ({ id: `s${s}t${i}`, index: i + 1, name: d.of([String(i + 1), "agent", "agent"]), named: d.yes() })) }));
+    const tabs = spaces.flatMap((s) => s.tabs), panes = Array.from({ length: 2 + d.n(6) }, (_, i) => ({ terminal: `x${i}`, tab: d.of(tabs).id })).filter(() => d.yes(0.95));
+    const got = withPlaces(Array.from({ length: 8 }, (_, i) => ({ address: `x${i}`, title: d.of(titles) })), spaces, panes), seen = got.map((a) => `${a.title} · ${a.place}`);
+    assert.equal(new Set(seen).size, seen.length, `seed ${seed}: ${JSON.stringify(seen)}`);
+    for (const a of got) { const pane = panes.find((p) => p.terminal === a.address), s = pane && spaces.find((x) => x.tabs.some((t) => t.id === pane.tab)); if (s) assert.ok(a.place.includes(s.name), `seed ${seed}: ${a.place}`); }
+  }
+});
+
+test("GF31: a repository is cloned from the server that its name says, whatever account is in use", () => {
+  for (let seed = 1; seed <= 300; seed++) {
+    const d = dice(seed), provider = d.of(["github", "gitlab"]), home = `${provider}.com`, port = d.of(["", ":8443"]), host = d.of([home, `code.corp.test${port}`]), path = Array.from({ length: provider === "gitlab" ? 2 + d.n(3) : 2 }, d.name).join("/");
+    const spec = host === home && path.split("/").length === 2 && d.yes() ? path : `${host}/${path}`, repo = { provider, [d.of(["spec", "fullName"])]: spec + d.of(["", ".git"]) };
+    const account = { host: d.of(["", home, "other.test", "code.corp.test"]), preferredProtocol: d.of(["https", "ssh"]) }, protocol = d.of(["", "ssh", "https"]), url = resolveRepoCloneUrl(repo, account, protocol);
+    const ssh = (protocol || account.preferredProtocol) === "ssh", said = `seed ${seed}: ${JSON.stringify([repo, account, protocol])}`;
+    assert.equal(url, ssh ? `git@${host.split(":")[0]}:${path}.git` : `https://${host}/${path}.git`, said);
+  }
+});
+
+test("GF32: what an old gh does not know is named, and is taken for nothing else", () => {
+  for (let seed = 1; seed <= 200; seed++) {
+    const d = dice(seed), field = d.of(["autoMergeRequest", "statusCheckRollup", "headRefOid", "reviewDecision", "authError401", "rateLimit"]), provider = d.of(["github", "gitlab"]);
+    const known = ["additions", "author", "authentication", "body", "eof404"].slice(0, 1 + d.n(5)), got = classifyForgeError(`${d.of(["", "\n"])}Unknown JSON field: "${field}"\nAvailable fields:\n  ${known.join("\n  ")}`, 1, provider);
+    assert.equal(got.kind, "old-cli", `seed ${seed}: ${JSON.stringify(got)}`);
+    assert.ok(got.message.includes(field) && got.message.includes("更新"), `seed ${seed}: ${got.message}`);
   }
 });
