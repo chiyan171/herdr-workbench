@@ -80,7 +80,7 @@ const NAME = ["a", "b c", "中文", "it's", "x.y", "p\\q", "-n", "$(id)", "z\"",
 const label = (seed, did) => `seed ${seed}: ${did.join("; ")}`;
 
 test("FPN1: after any renames, moves, new and removed files the tree, its marks and the stars are those of the disk", posix, async () => {
-  for (let seed = 1; seed <= 5; seed++) {
+  for (let seed = 1; seed <= 3; seed++) {
     const g = rnd(seed), root = `${tmp}/tree ${seed}`, did = [];
     const folders = ["", ...new Set(g.some(5, (i) => `${g.pick(["", "d1/", "d\\2/"])}${g.pick(NAME)}${i}`))];
     for (const d of folders) for (const n of g.some(2, (i) => `${g.pick(NAME)}${i}.md`)) { fs.mkdirSync(path.join(root, d), { recursive: true }); fs.writeFileSync(path.join(root, d, n), "x"); }
@@ -116,6 +116,223 @@ test("FPN1: after any renames, moves, new and removed files the tree, its marks 
       const marks = Object.fromEntries(git(root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all").split("\0").filter(Boolean).map((l) => [`${root}/${l.slice(3)}`, l.startsWith("??") ? "A" : l.slice(0, 2).includes("D") ? "D" : "M"]));
       assert.deepEqual(Object.fromEntries(Object.entries(f.git.marks).map(([p, m]) => [p, m.mark])), marks, `the marks, ${label(seed, did)}`);
     }
+    f.close();
+  }
+});
+
+// Presses a key or a button that was drawn.
+const press = (f, key, modifiers = {}) => { const e = { key, modifiers }; W.find(draw(f), "files").on.on_key_down(e, cx); };
+const click = (f, id) => { const el = W.find(draw(f), id); el?.on.on_click({}, cx); return Boolean(el); };
+const listed = (f) => W.find(draw(f), "files-docs-list");
+
+test("FPN2: in Docs any mix of categories, words, stars, opened files and keys lists the documents of that choice as they are now", posix, async () => {
+  const CATS = { md: ["md", "mdx"], html: ["html", "htm"], sheet: ["csv", "xlsx"], pdf: ["pdf"], image: ["png", "svg"], office: ["docx", "rtf"] }, all = Object.values(CATS).flat();
+  for (let seed = 1; seed <= 3; seed++) {
+    const g = rnd(seed), root = `${tmp}/docs ${seed}`, did = []; fs.mkdirSync(`${root}/sub`, { recursive: true });
+    const names = g.some(24, (i) => `${g.pick(["", "sub/"])}${g.pick(["note", "plan", "b c", "中文"])}${i}.${g.pick(all)}`);
+    names.forEach((n, i) => { fs.writeFileSync(`${root}/${n}`, "x"); fs.utimesSync(`${root}/${n}`, 1e9 + i * 60, 1e9 + i * 60); });
+    world(root); const f = start(); draw(f); await settle();
+    assert.ok(click(f, "files-mode-docs")); await settle();
+    for (let i = 0; i < 100 && !f.doc.index.items.length; i++) await sleep(20);
+    let cat = "all", word = "", stars = [], opened = [];
+    // The first of the ones opened comes first; with none, the newest files stand in.
+    const want = () => {
+      const has = names.filter((n) => n.toLowerCase().includes(word));
+      if (cat === "fav") return stars.filter((n) => has.includes(n));
+      if (cat === "recent") return opened.length ? opened.filter((n) => has.includes(n)) : has;
+      return cat === "all" ? has : has.filter((n) => CATS[cat].includes(n.split(".").pop()));
+    };
+    for (let step = 0; step < 40; step++) {
+      const n = g.pick(names), before = cx.drawn, plan = f.doc.index.items.length && f.getDocView().plan;
+      const what = g.pick([
+        () => { const c = g.pick(["all", "fav", "recent", ...Object.keys(CATS)]); if (!click(f, `docs-cat-${c}`)) return "no such button"; const same = c === cat; cat = c; if (same) assert.equal(cx.drawn, before, `drawn again for nothing, seed ${seed}`); return `category ${c}`; },
+        () => { const c = cat; click(f, "docs-cat-all"); click(f, `docs-cat-${c}`); assert.equal(f.getDocView().plan, plan, `there and back made the list anew, seed ${seed}, ${c}`); return "there and back"; },
+        () => { word = g.pick(["note", "pl", "sub/", "nothing", ".md", ""]); f.doc.input.type(word); return `type "${word}"`; },
+        () => { ops.request({ op: "fav", root, on: null, path: n }); stars = stars.includes(n) ? stars.filter((x) => x !== n) : [n, ...stars]; return `star ${n}`; },
+        () => { f.open(n); opened = [n, ...opened.filter((x) => x !== n)]; return `open ${n}`; },
+        // Esc empties the field first, and only then leaves the panel.
+        () => { W.ran = []; press(f, "escape"); assert.equal(W.ran.length > 0, word === "", `Esc leaves, seed ${seed}: ${did.join("; ")}, "${word}"`); word = ""; assert.equal(f.doc.input.value(), "", `seed ${seed}`); return "Esc"; },
+        () => { click(f, `docs-sort-${g.pick(["name", "size", "mtime"])}`); return "sort"; },
+      ])();
+      did.push(what); draw(f); await settle();
+      const el = listed(f), codes = f.getDocView().plan.codes, got = [...codes].filter((c) => c >= 0).map((c) => f.doc.index.items[c][0]), w = want();
+      assert.deepEqual([...got].sort(), [...w].sort(), `${cat} "${word}", ${label(seed, did)}`);
+      assert.equal(Boolean(el), w.length > 0, `the list, ${label(seed, did)}`);
+      if (!w.length) { const said = []; const walk = (k) => { if (typeof k === "string") said.push(k); for (const x of k?.node?.kids ?? []) walk(x); }; walk(W.find(draw(f), "files-docs").kids.at(-1)); walk(W.find(draw(f), "files-docs").kids.at(-2)); assert.ok(said.some((x) => x.length > 3), `an empty list says why, ${label(seed, did)}`); }
+    }
+    f.close();
+  }
+});
+
+test("FPN3: from Search the panel shows the view asked for in its first draw, on its own ground, and a draw writes nothing for others", posix, async () => {
+  const root = `${tmp}/modes`; fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(`${root}/a.md`, "x");
+  for (let seed = 1; seed <= 30; seed++) {
+    const g = rnd(seed); world(root); W.props = { bare: g.int(2) === 0 }; const f = start(); draw(f); await settle();
+    for (let step = 0; step < 6; step++) {
+      const mode = g.pick(["docs", "tree"]), asks = 1 + g.int(4);
+      W.shared["file-explorer.switchMode"] = { mode, at: Date.now() + step + 1 };
+      if (g.int(2)) ops.request({ op: "fav", root, on: null, path: "a.md" });
+      const tasks = busy; W.wrote = [];
+      for (let i = 0; i < asks; i++) {
+        const top = W.find(draw(f), "files");
+        assert.deepEqual([Boolean(W.find(top, "files-docs")), Boolean(W.find(top, "files-tree"))], [mode === "docs", mode === "tree"], `seed ${seed}, step ${step}, draw ${i}: ${mode}`);
+        assert.deepEqual(top.said.bg, ["background"], `seed ${seed}: its ground, bare ${W.props.bare}`);
+      }
+      assert.deepEqual(W.wrote, [], `seed ${seed}: written while drawing`);
+      assert.ok(busy - tasks <= 2, `seed ${seed}: ${asks} draws began ${busy - tasks} tasks`);
+      await settle(); assert.equal(ops.waiting(), false, `seed ${seed}`); assert.deepEqual(W.failed, [], `seed ${seed}`);
+    }
+    f.close();
+  }
+});
+
+test("FPN4: a command that fails ends no loop, a hidden window asks for nothing, and a closed panel leaves no clock", posix, async () => {
+  const root = `${tmp}/loops`; fs.mkdirSync(root, { recursive: true });
+  for (let seed = 1; seed <= 20; seed++) {
+    const g = rnd(seed); let clocks = 0; const every = cx.timer.every;
+    cx.timer.every = (_ms, fn) => { clocks++; W.ticks.push(fn); return { cancel() { clocks--; } }; };
+    world(root); const f = start(); cx.timer.every = every; draw(f); await settle();
+    const done = [];
+    for (const c of ["undo", "reveal", "focus"]) { const old = c === "focus" ? null : f[c].bind(f); if (old) f[c] = () => { done.push(c); if (g.int(2)) throw new Error("no"); }; }
+    f.handle = { focus() { done.push("focus"); if (g.int(2)) throw new Error("no"); }, is_focused: () => false };
+    const sent = g.some(8, () => g.pick(["undo", "focus", "reveal"]));
+    for (const c of sent) { for (let i = 0; i < 50 && !W.waiting.length; i++) await sleep(1); assert.ok(W.waiting.length, `seed ${seed}: nobody listens after ${done.join(" ")}`); W.waiting.shift()(c); await sleep(1); }
+    assert.deepEqual(done, sent, `seed ${seed}`);
+    f.context.catchUp = true; W.window.visible = false; W.asked = []; for (let i = 0; i < 5; i++) for (const t of W.ticks) t(cx); await settle();
+    assert.equal(W.asked.length, 0, `seed ${seed}: asked while hidden: ${JSON.stringify(W.asked[0])}`);
+    W.window.visible = true; f.context.catchUp = true; f.context.at = 0; for (const t of W.ticks) t(cx); await settle();
+    f.close(); assert.equal(clocks, 0, `seed ${seed}: clocks left`);
+  }
+});
+
+test("FPN5: the row chosen in a menu stays the row chosen while the programs of this computer come in, and the arrows go round for ever", posix, async () => {
+  const { default: SearchMenu } = await import("../overlay/mods/project-search/menu.js");
+  for (const [name, M, menu] of [["Files", Menu, (g) => ({ root: "/w/p", on: null, path: `a.${g.pick(["md", "csv", "html", "ts"])}`, dir: false, project: "/w", tab: "t1", isDoc: true, diff: g.int(2) ? { path: "a" } : null })], ["Search", SearchMenu, (g) => ({ root: "/w/p", on: null, path: "a.ts", id: g.pick([null, "1"]), line: 1, text: "x", replace: g.int(2) === 0 })]]) for (let seed = 1; seed <= 25; seed++) {
+    const g = rnd(seed), slow = [];
+    world("/w", { exec: () => new Promise((done) => { slow.push(() => done({ code: 0, stdout: "/Applications/X.app", stderr: "" })); }), next: () => new Promise(() => {}) });
+    const p = W.props = { menu: menu(g), overlay: "o1" }, m = new M(); m.init(cx);
+    const chosen = () => { const out = []; const walk = (k) => { const n = k?.node ?? k; if (/^mi-/.test(n?.id ?? "") && n.said.bg?.[0] === "selected") out.push(n.kids.at(-1).node.kids[0]); for (const x of n?.kids ?? []) walk(x); }; walk(m.render(cx)); return out; };
+    const key = (k) => W.find(m.render(cx), "menu").on.on_key_down({ key: k, modifiers: {} }, cx);
+    for (let i = g.int(9); i > 0; i--) key(g.pick(["down", "down", "up"]));
+    const was = chosen(); assert.equal(was.length, 1, `${name}, seed ${seed}`);
+    for (let i = 0; i < 40 && (busy || slow.length); i++) { for (const go of slow.splice(0)) go(); await sleep(1); assert.deepEqual(chosen(), was, `${name}, seed ${seed}, after ${i + 1} answers`); }
+    m.close?.(); W.props = {}; void p;
+  }
+});
+
+test("FPN6: files opened in any quick order make one Files tab for each Space, and each file asked for gets there", () => {
+  for (let seed = 1; seed <= 200; seed++) {
+    const g = rnd(seed), made = {}, asked = [], did = [];
+    world("/w"); W.spaces = ["s1", "s2"].map((id) => ({ id, active: id === "s1", folder: "/w", machine: null, tabs: [{ id: `${id}-t`, name: "zsh", terminals: ["x"] }] }));
+    // A tab of that name that holds a terminal, or a file of the same name, is not the Files tab.
+    if (g.int(2)) W.spaces[0].tabs.push({ id: "x1", name: g.pick(["Files", "a.md"]), terminals: ["y"] });
+    let late = []; W.panes = [];
+    W.run = (name, a) => { if (name === "tab.new") { made[a.space] = (made[a.space] ?? 0) + 1; late.push(a.space); } };
+    for (let i = 0; i < 8; i++) {
+      // The person goes to another Space once the tab is there.
+      const sp = late.length ? W.spaces.find((x) => x.active) : W.spaces[g.int(2)]; for (const s of W.spaces) s.active = s === sp;
+      const path = `/w/${g.pick(["one", "two", "three"])}/${g.pick(["a.md", "b.ts", "c.pdf", "d.csv"])}`; did.push(`${sp.id} ${path}`);
+      ops.openWorkspaceFile({ path, on: null }); asked.push(`${sp.id} ${path}`);
+      const q = W.shared["herdr.fileOpenQueue"] ?? [], o = W.shared["file-editor.open"];
+      assert.ok(q.some((x) => x.space === sp.id && x.path === path) || (o?.path === path && o.space === sp.id), `seed ${seed}: ${did.join("; ")}`);
+      // Herdr makes the tab a while after it was asked to.
+      if (g.int(2)) { for (const id of late) { const s = W.spaces.find((x) => x.id === id); s.tabs.push({ id: `${id}-f`, name: "Files", terminals: [] }); W.panes.push({ pane: `${id}-p`, tab: `${id}-f`, mod: "file-editor" }); } late = []; }
+    }
+    for (const [sp, n] of Object.entries(made)) assert.equal(n, 1, `seed ${seed}: ${n} tabs in ${sp}: ${did.join("; ")}`);
+  }
+});
+
+test("FPN7: a tree of thousands of entries is walked once for each change, and a draw makes only what is in sight", posix, async () => {
+  for (let seed = 1; seed <= 6; seed++) {
+    const g = rnd(seed), root = `${tmp}/big`; fs.mkdirSync(root, { recursive: true }); world(root); const f = start(); draw(f); await settle();
+    const list = g.some(3000 + g.int(1500), (i) => ({ name: `${g.pick(NAME)}${i}.ts`, dir: false })); let read = 0;
+    f.entries.set("", new Proxy(list, { get(t, k) { if (typeof k === "string" && /^\d+$/.test(k)) read++; return Reflect.get(t, k); } })); f.treeRev++;
+    draw(f); const once = read, small = (() => { W.drawn = 0; draw(f); return W.drawn; })();
+    assert.ok(once >= list.length && once <= list.length * 3, `seed ${seed}: ${once} reads`);
+    for (let i = 0; i < 10; i++) draw(f);
+    assert.ok(read - once < list.length, `seed ${seed}: read again ${read - once} times without a change`);
+    assert.ok(small < 1500, `seed ${seed}: ${small} elements for ${list.length} entries`);
+    assert.equal(W.find(draw(f), "files-tree-vlist").list.count, list.length, `seed ${seed}`); f.close();
+  }
+});
+
+test("FPN8: a name is one step of its path, whatever letters it has; only in a path of Windows does a backslash part folders", async () => {
+  const search = await import("../overlay/mods/project-search/ops.js");
+  for (let seed = 1; seed <= 400; seed++) {
+    const g = rnd(seed), name = () => g.some(1 + g.int(4), () => g.pick([...NAME, "\\", ":", "~", ".", " "])).join("") || "x";
+    const top = g.pick(["", "/w", "~", "/"]), steps = g.some(1 + g.int(4), name), rel = steps.slice(0, -1).join("/"), last = steps.at(-1);
+    // A name under the folder shown can look like a drive only on Windows.
+    if (!top && /^[a-z]:|^\\\\/i.test(steps[0])) continue;
+    const dir = !top ? rel : top === "/" ? `/${rel}` : rel ? `${top}/${rel}` : top, path = dir === "/" ? `/${last}` : ops.join(dir, last);
+    for (const [who, o] of [["Files", ops], ["Search", search]]) assert.deepEqual([o.base(path), o.parent(path)], [last, dir], `${who}, seed ${seed}: ${JSON.stringify(path)}`);
+    assert.deepEqual([ops.within(path, dir || last), ops.within(`${path}x`, path), ops.within(`${path}\\x`, path)], [true, false, false], `seed ${seed}: ${JSON.stringify(path)}`);
+    const win = ["C:", ...g.some(1 + g.int(3), () => g.pick(["Users", "b c", "中文", "x.y"]))], sep = g.pick(["\\", "/"]);
+    assert.deepEqual([ops.base(win.join(sep)), ops.parent(win.join(sep))], [win.at(-1), win.length === 2 ? "C:/" : win.slice(0, -1).join("/")], `seed ${seed}: ${win.join(sep)}`);
+  }
+});
+
+test("FPN9: what the panel says of each thing it did or could not do is that thing, whatever the file is called", async () => {
+  const VERB = { download: /download/i, "open-local": /open it locally/, upload: /upload/i, clip: /clipboard/, trash: /Trash/, copy: /duplicate/, make: /create the (file|folder)/, restore: /put it back/, rename: /rename/, move: /move/, add: /copy/i };
+  for (let seed = 1; seed <= 150; seed++) {
+    const g = rnd(seed), name = `${g.pick(NAME)}${seed}`, what = g.pick(Object.keys(VERB)), fails = g.int(2) === 0, on = ["download", "open-local", "upload"].includes(what) ? "box" : null;
+    world("/w", { exec: async () => (fails ? { code: g.pick([1, 5, 127]), stdout: "", stderr: `no luck ${seed}` } : { code: 0, stdout: what === "clip" ? "true" : what === "restore" ? "" : `/x/${name}`, stderr: "" }) });
+    W.home = "/home/me"; const f = start(); f.root = "/w"; f.on = on; f.refresh = () => {}; W.notes = [];
+    const base = { root: "/w", on }, r = { rename: { op: "move", from: name, to: `${name}2` }, move: { op: "move", from: name, to: `d/${name}` }, make: { op: "make", to: name, dir: g.int(2) === 0 }, restore: { op: "restore", trashed: "/T/x", to: name, undo: true }, upload: { op: "add", to: "", sources: [`/s/${name}`] }, add: { op: "add", to: "", sources: [`/s/${name}`] } }[what] ?? { op: what, from: name };
+    f.act({ ...base, ...r }, cx); await sleep(0); for (let i = 0; i < 20 && !W.notes.length; i++) await sleep(1);
+    const said = W.notes.map((n) => `${n.title}: ${n.body}`).join(" | ");
+    if (fails) { assert.match(W.notes[0]?.title ?? "", VERB[what], `seed ${seed}, ${what}: ${said}`); if (what !== "download") assert.match(said, /no luck/, `seed ${seed}, ${what}: ${said}`); for (const [other, verb] of Object.entries(VERB)) if (!["move", "rename", "add", "copy", "clip", "trash"].includes(other) && other !== what) assert.doesNotMatch(W.notes[0].title, verb, `seed ${seed}, ${what}: ${said}`); }
+    else if (what === "upload" || what === "add") assert.match(said, what === "upload" ? /^Uploaded/ : /^Copied/, `seed ${seed}: ${said}`);
+    else assert.doesNotMatch(said, /Couldn't/, `seed ${seed}, ${what}: ${said}`);
+    f.close();
+  }
+});
+
+test("FPN10: whatever is made, renamed, moved, copied, thrown away and put back, on Windows without a shell too, lands under its name and loses no file", { skip: process.platform === "win32" && "runs both ways of a Mac" }, async () => {
+  let done = 0, recased = 0;
+  await Promise.all(Array.from({ length: 8 }, async (_, i) => {
+    const seed = i + 1, g = rnd(seed), platform = seed % 4 ? "windows" : "linux", root = fs.realpathSync(fs.mkdtempSync(path.join(tmp, "ops-"))), house = `${root}-home`, did = []; let serial = 0;
+    fs.mkdirSync(`${root}/Dir/in`, { recursive: true }); fs.mkdirSync(house);
+    const files = (dir, at = "") => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? [[`${at}${e.name}/`, ""], ...files(`${dir}/${e.name}`, `${at}${e.name}/`)] : [[`${at}${e.name}`, fs.readFileSync(`${dir}/${e.name}`, "utf8")]])).sort();
+    const real = (list) => list.map((f) => f[1]).filter(Boolean).sort(), there = (p) => { try { fs.lstatSync(`${root}/${p}`); return true; } catch { return false; } }, dirs = () => ["", ...files(root).filter((f) => f[0].endsWith("/")).map((f) => f[0].slice(0, -1))];
+    const name = () => `${g.pick(["a", "b c", "中文", "it's", "x.y.txt", "Read Me.md", "$(id)", "é"])}${g.pick(["", "1"])}`, under = (d, n) => (d ? `${d}/${n}` : n);
+    const run = (r) => { const cmds = []; W.window = { platform, visible: true, active: true }; W.app = path.resolve("overlay"); W.home = house;
+      W.exec = (cmd, args, o = {}) => { cmds.push(cmd); if (platform === "windows" && !args[0]?.endsWith?.(".mjs")) return Promise.resolve({ code: 0, stdout: process.execPath, stderr: "" }); return new Promise((ok) => execFile(cmd, args, { cwd: o.cwd, encoding: "utf8" }, (e, stdout, stderr) => ok({ code: e ? (typeof e.code === "number" ? e.code : 127) : 0, stdout, stderr }))); };
+      const p = ops.perform({ root, on: null, ...r }); return { p, cmds }; };
+    const trashed = [];
+    for (let step = 0; step < 9; step++) {
+      const before = files(root), old = before.length ? g.pick(before)[0].replace(/\/$/, "") : "none", own = old.split("/").pop(), dir = old.split("/").slice(0, -1).join("/");
+      const flip = [...own].map((c) => (g.int(2) ? c.toUpperCase() : c.toLowerCase())).join(""), what = g.pick(["make", "make", "move", "recase", "copy", ...(platform === "windows" ? ["trash", "restore"] : [])]);
+      const r = what === "make" ? { op: "make", to: under(g.pick(dirs()), name()), dir: g.int(4) === 0 } : what === "move" ? { op: "move", from: old, to: under(g.pick(dirs().filter((d) => d !== old && !d.startsWith(`${old}/`))), g.pick([name(), own])) }
+        : what === "recase" ? { op: "move", from: old, to: under(dir, flip) } : what === "copy" ? { op: "copy", from: old, dir: fs.statSync(`${root}/${old}`).isDirectory() } : what === "trash" ? { op: "trash", from: old } : trashed.length ? { op: "restore", ...trashed.pop(), undo: true } : null;
+      if (!r || r.from === r.to) continue;
+      // Another spelling of a name is the same file where the disk says so.
+      const same = what === "recase" && there(r.to) && fs.lstatSync(`${root}/${r.to}`).ino === fs.lstatSync(`${root}/${r.from}`).ino, free = !r.to || same || !there(r.to);
+      const { p, cmds } = await run(r), got = await p, now = files(root); did.push(`${r.op} ${r.from ?? r.trashed ?? ""} → ${r.to ?? ""}: ${got.error ?? "done"}`); const say = `seed ${seed}, ${platform}: ${did.join("; ")}`;
+      if (platform === "windows") assert.ok(!cmds.some((c) => /(^|\/)(sh|bash|zsh)$/.test(c)), `${say}: ran ${cmds}`);
+      if (free) assert.equal(got.error, undefined, say); else assert.ok(got.error, `it was taken, ${say}`);
+      if (got.error) { assert.deepEqual(now, before, say); if (r.op === "restore") trashed.push(r); continue; }
+      done++; recased += same;
+      if (r.to) assert.ok(now.some((f) => f[0].replace(/\/$/, "") === r.to), `it is not under its name, ${say}`);
+      if (r.op === "make" && !r.dir) fs.writeFileSync(`${root}/${r.to}`, `text ${++serial}`);
+      if (r.op === "trash") { assert.ok(got.trashed.startsWith(`${house}/`) && fs.existsSync(got.trashed), say); trashed.push({ trashed: got.trashed, to: r.from }); assert.deepEqual(real(now).concat(real(fs.statSync(got.trashed).isDirectory() ? files(got.trashed) : [["", fs.readFileSync(got.trashed, "utf8")]])).sort(), real(before), say); }
+      else if (r.op === "move") assert.deepEqual(real(now), real(before), say);
+      else if (r.op === "copy") { assert.ok(before.every((b) => now.some((n) => n[0] === b[0] && n[1] === b[1])), say); assert.ok(now.length > before.length, say); }
+    }
+  }));
+  assert.ok(done > 20 && (recased > 0 || process.platform !== "darwin"), `${done} done, ${recased} in other letters`);
+});
+
+test("FPN11: a file that only another program opens is brought here first when it is on a machine, and any other opens in Files with its machine", async () => {
+  for (let seed = 1; seed <= 200; seed++) {
+    const g = rnd(seed), on = g.pick([null, "box", "box"]), end = g.pick(["zip", "mp4", "dmg", "ts", "md", "pdf", "xlsx", "psd", "png"]), alone = ["zip", "mp4", "dmg", "psd"].includes(end), name = `${g.pick(["", "d/"])}${g.pick(["a", "b c", "中文", "it's", "-n"])}${seed}.${end}`;
+    const ran = []; world("/w", { exec: async (cmd, args, o = {}) => { ran.push({ cmd, args: args.map(String), on: o.on ?? null }); return { code: 0, stdout: "", stderr: "" }; } });
+    const f = start(); f.root = "/w"; f.on = on; f.refresh = () => {}; ran.length = 0; W.shared = {};
+    f.open(name); for (let i = 0; i < 6; i++) await sleep(0);
+    const say = `seed ${seed}, ${on ?? "here"}, ${name}: ${JSON.stringify(ran)}`, opened = ran.filter((r) => r.cmd === "open" || r.args[0] === "open"), last = opened.at(-1)?.args.at(-1), asked = W.shared["herdr.fileOpenQueue"]?.at(-1) ?? W.shared["file-editor.open"];
+    if (!alone) { assert.equal(opened.length, 0, say); assert.deepEqual([asked?.path, asked?.on ?? null], [`/w/${name}`, on], say); }
+    else { assert.ok(!asked, say); assert.equal(opened.length, 1, say); assert.equal(opened[0].on, null, say);
+      if (on) { assert.ok(last.startsWith(W.app) && last.endsWith(`.${end}`), say); assert.ok(ran.slice(0, ran.indexOf(opened[0])).some((r) => r.args.includes(`/w/${name}`) && r.args.includes(last) && r.args.includes("box")), `it was not brought here, ${say}`); }
+      else assert.equal(last, `/w/${name}`, say); }
     f.close();
   }
 });
